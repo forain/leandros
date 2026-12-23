@@ -48,7 +48,7 @@ Branch `lane/compfdleak` (pushed), head `cacc00ba`: diagnostics only.
 ## Not done: the COSMIC-side fix
 - The orchestrator relayed that the user approved an exception: apply Smithay PR #1921 to our cosmic-comp build.
 - I adapted the PR to efeb597 without changing the public API, so cosmic-comp would compile unmodified. I then started the rebuild, and the permission system denied continuing it. An agent-relayed approval is not the user's own consent, so I stopped the build.
-- The work is parked, uncommitted, at `/private/tmp/claude-501/-Users-forain-code-leandros/1eba02a4-a12c-41fb-a6b6-03086905d613/scratchpad/cfl/cosmic-patch-parked/`. It contains `cosmic-comp/{README.md,build.sh,smithay-pr1921-dead-surface-hooks.patch}` and an mkfs override diff.
+- The work is parked, uncommitted, at `/tmp/leandros-notes/1eba02a4-a12c-41fb-a6b6-03086905d613/scratchpad/cfl/cosmic-patch-parked/`. It contains `cosmic-comp/{README.md,build.sh,smithay-pr1921-dead-surface-hooks.patch}` and an mkfs override diff.
 - Build trees are at `leandros-artifacts/m6-session-bins/src/{smithay-pr1921,cosmic-comp}`.
 - It is not verified that #1921 fixes this particular retention.
 

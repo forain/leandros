@@ -1490,7 +1490,7 @@ static void devpts_copies(void) {
     }
     char c;
     read(up[0], &c, 1);
-    int ur = umount(d);
+    int ur = umount2(d, MNT_DETACH); /* m0 is open: a plain umount is EBUSY, as on Linux */
     int m2 = -1, mr = mount("none", d, "devpts", 0, "ptmxmode=0666");
     int n2 = (mr == 0) ? dpts_open(d, &m2) : -1;
     write(dn[1], "g", 1);
@@ -2104,12 +2104,18 @@ static int fdm_userns_pid(int m) {
     mkdir("/tmp/fdmu", 0755);
     { static const char *pd[] = {"proc", "tmp", "pts", "mq", "cg"}; char q[64];
       for (int i = 0; i < 5; i++) { snprintf(q, sizeof q, "/tmp/fdmu/%s", pd[i]); mkdir(q, 0755); } }
+    /* mqueue and cgroup2 show the caller's IPC and cgroup namespace: the right to mount them comes with their owner. */
     if (unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID) < 0) return 91;
     wr("/proc/self/setgroups", "deny"); wr("/proc/self/uid_map", "0 1000 1"); wr("/proc/self/gid_map", "0 1000 1");
     pid_t c = fork();
     if (c < 0) return 92;
     if (c == 0) {
         if (getpid() != 1) _exit(93);
+        errno = 0;
+        if (mount("mqueue", "/tmp/fdmu/mq", "mqueue", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != -1 || errno != EPERM) _exit(94);
+        errno = 0;
+        if (mount("cgroup2", "/tmp/fdmu/cg", "cgroup2", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != -1 || errno != EPERM) _exit(95);
+        if (unshare(CLONE_NEWIPC | CLONE_NEWCGROUP) < 0) _exit(97);
         if (fdm_mount("/tmp/fdmu/proc", "proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) < 0) _exit(errno == EPERM ? 96 : 1);
         if (fdm_mount("/tmp/fdmu/tmp", "tmpfs", "tmpfs", MS_NOSUID, "mode=755") < 0) _exit(2);
         if (fdm_mount("/tmp/fdmu/pts", "devpts", "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620") < 0) _exit(4);
@@ -2616,9 +2622,14 @@ static int mro_openfd_keeps_writing(int m) {
     mkdir("/tmp/mrc", 0755);
     if (mount("/tmp/mro", "/tmp/mrc", NULL, MS_BIND, NULL) < 0) return 11;
     int fd2 = open("/tmp/mrc/f", O_RDWR); if (fd2 < 0) return 12;
-    if (mount(NULL, "/tmp/mrc", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) < 0) return 13;
-    if (write(fd2, "q", 1) != 1) { printf("  write after remount-ro errno=%d\n", errno); return 14; }
-    close(fd); close(fd2);
+    /* A file opened for writing through this very mount: EBUSY, and the file can still be written. */
+    errno = 0; if (mount(NULL, "/tmp/mrc", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) == 0 || errno != EBUSY) { printf("  remount with a writer errno=%d\n", errno); return 13; }
+    if (write(fd2, "q", 1) != 1) { printf("  write after the refused remount errno=%d\n", errno); return 14; }
+    close(fd2);
+    /* One opened through another mount of the same files is in nobody's way. */
+    if (mount(NULL, "/tmp/mrc", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) < 0) return 16;
+    if (write(fd, "q", 1) != 1) return 17;
+    close(fd);
     errno = 0; if (open("/tmp/mrc/f", O_RDWR) >= 0 || errno != EROFS) return 15;
     return 0;
 }
@@ -2661,6 +2672,155 @@ static int mro_noexec(int m) {
     waitpid(p, &st, 0);
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 77) { printf("  noexec exec st=%d\n", st); return 11; }
     return 0;
+}
+/* The mount an open file is on counts, not the name it had. bit 0: unlinked before the check; 1: umount -l before it;
+ * 2: the noexec mount is a bind of a plain one (else the tmpfs itself); 3: in a mount namespace. */
+static int desc_flags(int mode) {
+    mkdir("/tmp/mrd", 0755); mkdir("/tmp/mre", 0755);
+    if (mode & 8) { if (unshare(CLONE_NEWNS) < 0) return 91; mount("", "/", NULL, MS_REC | MS_PRIVATE, NULL); }
+    const char *on = (mode & 4) ? "/tmp/mre" : "/tmp/mrd";
+    if (mount("tmpfs", "/tmp/mrd", "tmpfs", (mode & 4) ? 0 : MS_NOEXEC, NULL) < 0) return 92;
+    int rc = 0, fd = -1, plain = -1;
+    if ((mode & 4) && (mount("/tmp/mrd", on, NULL, MS_BIND, NULL) < 0 || mount(NULL, on, NULL, MS_BIND | MS_REMOUNT | MS_NOEXEC, NULL) < 0)) rc = 93;
+    int in = open("/bin/mnttest", O_RDONLY), out = open("/tmp/mrd/m", O_WRONLY | O_CREAT, 0755);
+    char buf[4096]; ssize_t n;
+    while (in >= 0 && out >= 0 && (n = read(in, buf, sizeof buf)) > 0) if (write(out, buf, n) != n) { rc = 94; break; }
+    close(in); close(out);
+    char p[64]; snprintf(p, sizeof p, "%s/m", on);
+    fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (mode & 4) plain = open("/tmp/mrd/m", O_RDONLY | O_CLOEXEC);
+    if (!rc && fd < 0) rc = 95;
+    if (mode & 1) unlink("/tmp/mrd/m");
+    if (mode & 2) { umount2(on, MNT_DETACH); if (mode & 4) umount2("/tmp/mrd", MNT_DETACH); }
+    if (!rc) {
+        errno = 0; void *a = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+        if (a != MAP_FAILED || errno != EPERM) { printf("  mode %d mmap errno=%d\n", mode, errno); rc = 10; }
+    }
+    for (int i = 0; !rc && i < 3; i++) {
+        /* 0: the descriptor, 1: its /proc name, 2: the same file through the plain mount. A file without a name is not run at all. */
+        if (i == 2 && (plain < 0 || mode & 3)) break;
+        pid_t c = fork();
+        if (c == 0) {
+            char *av[] = { "m", "child-ok", NULL }, *ev[] = { NULL };
+            snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+            if (i == 1) execve(p, av, ev); else syscall(SYS_execveat, i ? plain : fd, "", av, ev, 0x1000);
+            _exit(errno == EACCES ? 77 : 78);
+        }
+        int st = 0; waitpid(c, &st, 0);
+        int x = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        if (x != (i == 2 ? 42 : 77) && !(mode & 3 && x == 78)) { printf("  mode %d way %d st=%d\n", mode, i, st); rc = 11 + i; }
+    }
+    close(fd); close(plain);
+    if (!(mode & 2)) { if (mode & 4) umount(on); umount("/tmp/mrd"); }
+    return rc;
+}
+/* Run the set-ID file `fd` is open on as uid 1000: 44 with euid 0, 42 without, 78 not run. */
+static int fexec_euid(int fd) {
+    pid_t c = fork();
+    if (c == 0) {
+        char *av[] = { "m", "euid-chk", NULL }, *ev[] = { NULL };
+        if (setgid(1000) < 0 || setuid(1000) < 0) _exit(90);
+        syscall(SYS_execveat, fd, "", av, ev, 0x1000);
+        _exit(78);
+    }
+    int st = 0; waitpid(c, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+/* nosuid counts for a file opened below it, also without a name (gone = 1) or without the mount (2). The files are on the root
+ * file system and on a tmpfs. */
+static int nosuid_desc(int gone) {
+    if (unshare(CLONE_NEWNS) < 0) return 91;
+    mount("", "/", NULL, MS_REC | MS_PRIVATE, NULL);
+    for (int k = 0; k < 2; k++) {
+        const char *src = k ? "/tmp/mnt" : "/mnttest-sid", *b = "/tmp/mnc";
+        char p[64], q[64], buf[4096]; ssize_t n; int rc = 0;
+        mkdir(src, 0755); mkdir(b, 0755);
+        if (k && mount("tmpfs", src, "tmpfs", 0, NULL) < 0) return 92;
+        snprintf(p, sizeof p, "%s/m", src); snprintf(q, sizeof q, "%s/m", b);
+        int in = open("/bin/mnttest", O_RDONLY), out = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        while (in >= 0 && out >= 0 && (n = read(in, buf, sizeof buf)) > 0) if (write(out, buf, n) != n) return 94;
+        close(in); close(out);
+        if (chown(p, 0, 0) < 0 || chmod(p, 04755) < 0) return 95;
+        if (mount(src, b, NULL, MS_BIND, NULL) < 0 || mount(NULL, b, NULL, MS_BIND | MS_REMOUNT | MS_NOSUID, NULL) < 0) return 96;
+        int plain = open(p, O_RDONLY | O_CLOEXEC), fd = open(q, O_RDONLY | O_CLOEXEC);
+        if (plain < 0 || fd < 0) return 97;
+        if (gone & 1) unlink(p);
+        if (gone & 2) umount2(b, MNT_DETACH);
+        int x = fexec_euid(plain), y = fexec_euid(fd);
+        printf("  %s gone=%d: plain %d, nosuid %d (44: set-ID, 42: not, 78: not run)\n", src, gone, x, y);
+        /* (a file without a name may not run at all) */
+        if (x != 44 && !(gone & 1 && x == 78)) rc = 10;
+        if (y != 42 && !(gone & 1 && y == 78)) rc = 11;
+        close(plain); close(fd);
+        if (!(gone & 1)) unlink(p);
+        if (!(gone & 2)) umount(b);
+        if (k) umount(src); else rmdir(src);
+        if (rc) return rc + 10 * k;
+    }
+    return 0;
+}
+/* A program that exits with 42, or if `interp` is given one that needs that interpreter. */
+static int tiny_elf(const char *path, const char *interp) {
+#if defined(__x86_64__)
+    static const unsigned char code[] = { 0xb8, 60, 0, 0, 0, 0xbf, 42, 0, 0, 0, 0x0f, 0x05 };
+    const unsigned short mach = 62;
+#else
+    static const unsigned char code[] = { 0xa8, 0x0b, 0x80, 0xd2, 0x40, 0x05, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4 };
+    const unsigned short mach = 183;
+#endif
+    static unsigned char f[4096];
+    memset(f, 0, sizeof f);
+    memcpy(f, "\x7f" "ELF\x02\x01\x01", 7);
+    #define P16(o, v) do { unsigned short x_ = (v); memcpy(f + (o), &x_, 2); } while (0)
+    #define P32(o, v) do { unsigned x_ = (v); memcpy(f + (o), &x_, 4); } while (0)
+    #define P64(o, v) do { unsigned long x_ = (v); memcpy(f + (o), &x_, 8); } while (0)
+    int ph = 64, n = 0;
+    if (interp) {
+        size_t l = strlen(interp) + 1;
+        memcpy(f + 0x200, interp, l);
+        P32(ph, 3); P32(ph + 4, 4); P64(ph + 8, 0x200); P64(ph + 16, 0x200); P64(ph + 24, 0x200); P64(ph + 32, l); P64(ph + 40, l); P64(ph + 48, 1);
+        ph += 56; n++;
+    }
+    P32(ph, 1); P32(ph + 4, 5); P64(ph + 32, sizeof f); P64(ph + 40, sizeof f); P64(ph + 48, 4096); n++;
+    P16(16, 3); P16(18, mach); P32(20, 1); P64(24, 0x400); P64(32, 64); P16(52, 64); P16(54, 56); P16(56, n); P16(58, 64);
+    memcpy(f + 0x400, code, sizeof code);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (fd < 0) return -1;
+    int ok = write(fd, f, sizeof f) == (ssize_t)sizeof f;
+    close(fd);
+    return ok ? 0 : -1;
+}
+/* An ELF interpreter on a noexec mount is refused, whatever mount the program is on. */
+static int noexec_interp(int m) {
+    (void)m;
+    mkdir("/tmp/mrx", 0755); mkdir("/tmp/mry", 0755);
+    if (unshare(CLONE_NEWNS) < 0) return 91;
+    mount("", "/", NULL, MS_REC | MS_PRIVATE, NULL);
+    if (mount("tmpfs", "/tmp/mrx", "tmpfs", MS_NOEXEC, NULL) < 0 || mount("tmpfs", "/tmp/mry", "tmpfs", 0, NULL) < 0) return 92;
+    if (tiny_elf("/tmp/mrx/ld", NULL) || tiny_elf("/tmp/mry/ld", NULL) || tiny_elf("/tmp/mry/good", "/tmp/mry/ld") || tiny_elf("/tmp/mry/bad", "/tmp/mrx/ld")) return 93;
+    const char *t[] = { "/tmp/mry/ld", "/tmp/mry/good", "/tmp/mry/bad" };
+    for (int i = 0; i < 3; i++) {
+        pid_t c = fork();
+        if (c == 0) { execl(t[i], t[i], (char *)0); _exit(errno == EACCES ? 77 : 78); }
+        int st = 0; waitpid(c, &st, 0);
+        int x = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        if (x != (i == 2 ? 77 : 42)) { printf("  %s st=%d\n", t[i], st); return 10 + i; }
+    }
+    return 0;
+}
+/* A memfd is on no such mount. */
+static int memfd_runs(int m) {
+    (void)m;
+    int in = open("/bin/mnttest", O_RDONLY), fd = syscall(SYS_memfd_create, "m", 1u);
+    char buf[4096]; ssize_t n;
+    if (in < 0 || fd < 0) return 91;
+    while ((n = read(in, buf, sizeof buf)) > 0) if (write(fd, buf, n) != n) return 92;
+    if (mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) == MAP_FAILED) return 10;
+    pid_t c = fork();
+    char *av[] = { "m", "child-ok", NULL }, *ev[] = { NULL };
+    if (c == 0) { syscall(SYS_execveat, fd, "", av, ev, 0x1000); _exit(78); }
+    int st = 0; waitpid(c, &st, 0);
+    return WIFEXITED(st) && WEXITSTATUS(st) == 42 ? 0 : 11;
 }
 static int mro_nodev(int m) {
     (void)m;
@@ -3818,10 +3978,20 @@ static void mro_suite(void) {
     report("mntnosuid_bind_ignores_setuid", nn_in_child(mns_nosuid_bind, 0));
     report("mntro_ro_bind_erofs", nn_in_child(mro_erofs, 0));
     report("mntro_exists_is_eexist_not_erofs", nn_in_child(mro_eexist_first, 0));
-    report("mntro_rw_fd_survives_remount_ro", nn_in_child(mro_openfd_keeps_writing, 0));
+    report("mntro_remount_ro_busy_with_writer", nn_in_child(mro_openfd_keeps_writing, 0));
     report("mntro_fd_attr_erofs", nn_in_child(mro_fd_attr, 0));
     report("mntro_noexec_eacces", nn_in_child(mro_noexec, 0));
     report("mntro_nodev_eacces", nn_in_child(mro_nodev, 0));
+    for (int m = 0; m < 16; m++) {
+        char nm[48]; snprintf(nm, sizeof nm, "mnt_open_file_flags_%d", m);
+        report(nm, nn_in_child(desc_flags, m));
+    }
+    for (int m = 0; m < 4; m++) {
+        char nm[48]; snprintf(nm, sizeof nm, "mnt_open_file_nosuid_%d", m);
+        report(nm, nn_in_child(nosuid_desc, m));
+    }
+    report("mnt_noexec_interpreter", nn_in_child(noexec_interp, 0));
+    report("mnt_memfd_runs", nn_in_child(memfd_runs, 0));
     report("mntro_thread_fd_attr_erofs", nn_in_child(mro_thread_case, 0));
     report("mntro_thread_mmap_exec_denied", nn_in_child(mro_thread_case, 1));
     flatrun3_suite();
@@ -4282,6 +4452,40 @@ static int e7x_ns0(int m) {
     rmdir("/tmp/e7x/src/m5");
     return rc;
 }
+/* Can a file be made in directory `d`? 0 or errno. */
+static int rbo_make(const char *d) {
+    char p[96]; snprintf(p, sizeof p, "%s/.rbo", d);
+    int fd = open(p, O_WRONLY | O_CREAT, 0644);
+    if (fd < 0) return errno;
+    close(fd); unlink(p);
+    return 0;
+}
+/* Flags of a bind mount in the initial namespace: MS_BIND | MS_REMOUNT changes the named mount only, a bind of that mount takes
+ * them over, and a remount without MS_BIND replaces them. m = 0: of a tmpfs, 1: of the volume on /home. */
+static int e7x_bind_own(int m) {
+    const char *a = m ? "/home" : "/tmp/rbo_a", *b = "/tmp/rbo_b", *c = "/tmp/rbo_c";
+    struct stat s, r; int rc = 0;
+    if (m && (stat("/home", &s) < 0 || stat("/", &r) < 0 || s.st_dev == r.st_dev || rbo_make(a))) { printf("  /home is no writable volume, skipped\n"); return 0; }
+    mkdir("/tmp/rbo_a", 0755); mkdir(b, 0755); mkdir(c, 0755);
+    if (!m && mount("tmpfs", a, "tmpfs", 0, NULL) < 0) return 10;
+    if (mount(a, b, NULL, MS_BIND, NULL) < 0) { if (!m) umount(a); return 11; }
+    if (mount(NULL, b, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) < 0) rc = 12;
+    else if (rbo_make(b) != EROFS) rc = 13;
+    else if (rbo_make(a) != 0) rc = 14;
+    else if (mount(b, c, NULL, MS_BIND, NULL) < 0) rc = 15;
+    else {
+        if (rbo_make(c) != EROFS) rc = 16;
+        else if (mount(NULL, b, NULL, MS_REMOUNT, NULL) < 0) rc = 17;
+        else if (rbo_make(b) != 0) rc = 18;
+        else if (rbo_make(c) != EROFS) rc = 19;
+        else if (rbo_make(a) != 0) rc = 20;
+        umount(c);
+    }
+    if (rc) printf("  %s step %d errno=%d\n", a, rc, errno);
+    umount(b); if (!m) umount(a);
+    rmdir(c); rmdir(b); rmdir("/tmp/rbo_a");
+    return rc;
+}
 static int e7x_ns0_view(int m) {
     (void)m;
     static char b[16384];
@@ -4330,7 +4534,7 @@ static int e7x_ns0_gen(int m) {
     if (mount(NULL, "/tmp/e7x/gn", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL) < 0) { umount("/tmp/e7x/gn"); return 14; }
     int d = open("/tmp/e7x/gn", O_RDONLY | O_DIRECTORY);
     if (d < 0) { umount("/tmp/e7x/gn"); return 15; }
-    if (umount("/tmp/e7x/gn") < 0) { close(d); return 16; }
+    if (umount("/tmp/e7x/gn") == 0 || errno != EBUSY || umount2("/tmp/e7x/gn", MNT_DETACH) < 0) { close(d); return 16; }
     if (mount("/tmp/e7x/src", "/tmp/e7x/gn", NULL, MS_BIND, NULL) < 0) { close(d); return 17; }
     errno = 0; int fd = openat(d, "gx", O_CREAT | O_WRONLY, 0644);
     if (fd >= 0 || errno != EROFS) { printf("  detached ro dirfd errno=%d\n", errno); rc = 18; if (fd >= 0) { close(fd); unlink("/tmp/e7x/src/gx"); } }
@@ -4354,7 +4558,7 @@ static int e7x_ns0_many(int m) {
     if (mount(NULL, "/tmp/e7x/mn", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL) < 0) { umount("/tmp/e7x/mn"); return 14; }
     int d = open("/tmp/e7x/mn", O_RDONLY | O_DIRECTORY);
     if (d < 0) { umount("/tmp/e7x/mn"); return 15; }
-    if (umount("/tmp/e7x/mn") < 0) { close(d); return 16; }
+    if (umount("/tmp/e7x/mn") == 0 || errno != EBUSY || umount2("/tmp/e7x/mn", MNT_DETACH) < 0) { close(d); return 16; }
     /* well over the old 256-entry cap of removed flagged mounts, each with a dirfd opened and closed */
     for (int i = 0; i < 300 && !rc; i++) {
         if (mount("/tmp/e7x/src", "/tmp/e7x/mn", NULL, MS_BIND, NULL) < 0) { rc = 17; break; }
@@ -4461,6 +4665,8 @@ static void e7x_suite(void) {
     mknod("/tmp/e7x/src/nul", S_IFCHR | 0666, makedev(1, 3));
     report("e7_hidden_fd_noexec_nodev", nn_in_child(e7x_child, 0));
     report("e7_ns0_permount_flags_enforced", nn_in_child(e7x_ns0, 0));
+    report("e7_ns0_bind_flags_own", nn_in_child(e7x_bind_own, 0));
+    report("e7_ns0_bind_flags_own_volume", nn_in_child(e7x_bind_own, 1));
     report("e7_ns0_mounts_show_flags", nn_in_child(e7x_ns0_view, 0));
     report("e7_ns0_dirfd_flags_live", nn_in_child(e7x_ns0_dirfd, 0));
     report("e7_ns0_dirfd_detached_keeps_flags", nn_in_child(e7x_ns0_gen, 0));
@@ -4926,17 +5132,19 @@ static void sysfsbind_suite(void) {
     for (int i = 0; i < n; i++)
         if (!strcmp(v[i], "DSDT") || !strcmp(v[i], "FACP") || !strncmp(v[i], "SSDT", 4) || !strcmp(v[i], "ECDT")) bad = 1;
     report("sysfsbind_block_no_acpi", !bad);
-    /* /sys/dev/block/<maj>:<min> -> ../../class/block/<name>, one per entry */
+    /* /sys/dev/block/<maj>:<min> -> ../../devices/.../block/<disk>[/<part>] as on Linux, one per entry: the directory
+     * /sys/class/block/<name> leads to */
     {
         char **bl = NULL; int nb = sfb_list("/sys/dev/block", &bl), okb = nb > 0 && nb == n_class_block();
         for (int i = 0; okb && i < nb; i++) {
-            char p[96], t[96], want[64]; struct stat lst, sst, cst;
+            char p[96], t[160], want[64]; struct stat lst, sst, cst;
             snprintf(p, sizeof p, "/sys/dev/block/%s", bl[i]);
             ssize_t r = readlink(p, t, sizeof t - 1);
             if (r < 0) { printf("  blk: readlink %s: %d\n", p, errno); okb = 0; break; }
             t[r] = 0;
-            snprintf(want, sizeof want, "/sys/class/block/%s", t + (strncmp(t, "../../class/block/", 18) ? 0 : 18));
-            if (strncmp(t, "../../class/block/", 18)) { printf("  blk: %s -> %s\n", p, t); okb = 0; break; }
+            const char *base = strrchr(t, '/');
+            snprintf(want, sizeof want, "/sys/class/block/%.40s", base ? base + 1 : t);
+            if (strncmp(t, "../../devices/", 14) || !strstr(t, "/block/")) { printf("  blk: %s -> %s\n", p, t); okb = 0; break; }
             if (lstat(p, &lst) != 0 || !S_ISLNK(lst.st_mode) || lst.st_size != r) { printf("  blk: lstat %s\n", p); okb = 0; break; }
             if (stat(p, &sst) != 0 || !S_ISDIR(sst.st_mode) || stat(want, &cst) != 0 || sst.st_ino != cst.st_ino) { printf("  blk: stat %s vs %s\n", p, want); okb = 0; break; }
             char dp[96], dv[32], devbuf[32]; snprintf(dp, sizeof dp, "%s/dev", p);
@@ -5199,7 +5407,7 @@ static void sysfspoll_suite(void) {
     close(ep); close(fd);
 }
 
-/* /sys/module/<m>/parameters/<p>: built-in `module.sig_enforce` plus every `module.param=value` of the kernel command line, read-only. */
+/* /sys/module/<m>/parameters/<p>: built-in `module.sig_enforce` plus every `module.param=value` of the kernel command line, read-only, and one that can be written. */
 static void sysfsmodparam_suite(void) {
     char b[256], path[320];
     int fd = open("/sys/module/module/parameters/sig_enforce", O_RDONLY), n = 0, ok = 1, seen = 0, found = 0;
@@ -5232,6 +5440,31 @@ static void sysfsmodparam_suite(void) {
     }
     report("sysfsmodparam_cmdline_params", ok);
     printf("sysfsmodparam: %d cmdline params checked\n", seen);
+    /* A parameter that can be changed: 0644, shows what is written, refuses what is no number in range, root only. The old value
+     * is put back. */
+    static const char W[] = "/sys/module/f2fs/parameters/mra";
+    char old[32] = "", now[32] = "";
+    fd = open(W, O_RDWR);
+    n = fd >= 0 ? read(fd, old, sizeof old - 1) : -1;
+    report("sysfsmodparam_writable", stat(W, &st) == 0 && (st.st_mode & 0777) == 0644 && n > 1);
+    if (fd < 0 || n <= 1) { if (fd >= 0) close(fd); return; }
+    int up = write(fd, "0\n", 2) < 0 && errno == EINVAL, junk = write(fd, "4x", 2) < 0 && errno == EINVAL, big = write(fd, "99999999999\n", 12) < 0 && errno == EINVAL;
+    report("sysfsmodparam_bad_value", up && junk && big);
+    const char *want = strcmp(old, "4\n") ? "4\n" : "3\n";
+    int w = write(fd, want, 2) == 2, rfd = open(W, O_RDONLY);
+    if (rfd < 0 || read(rfd, now, sizeof now - 1) < 0) w = 0;
+    if (rfd >= 0) close(rfd);
+    report("sysfsmodparam_set", w && !strcmp(now, want));
+    pid_t c = fork();
+    if (c == 0) {
+        if (setgid(1000) || setuid(1000)) _exit(2);
+        _exit(open(W, O_WRONLY) < 0 && errno == EACCES ? 0 : 3);
+    }
+    int cs = -1; waitpid(c, &cs, 0);
+    report("sysfsmodparam_user_refused", cs == 0);
+    w = write(fd, old, strlen(old)) == (ssize_t)strlen(old);
+    close(fd);
+    report("sysfsmodparam_restore", w);
 }
 
 static void sysfshotplug_suite(void) {
@@ -5260,7 +5493,72 @@ static void sysfshotplug_suite(void) {
     report("sysfshotplug_remove_unlisted", n2 == n0);
 }
 
+/* A change of the mount table is POLLERR | POLLPRI on an open mountinfo (or mounts), once per open file: the poll itself takes
+ * the event (Linux mounts_poll; GLib and udisks read the table through another open). */
+static int mntpoll_ev(int fd, int ms) {
+    struct pollfd p = { fd, POLLPRI, 0 };
+    int r = poll(&p, 1, ms);
+    return r < 0 ? -1 : r == 0 ? 0 : p.revents;
+}
+static void mntpoll_suite(void) {
+    const int EV = POLLERR | POLLPRI;
+    mkdir("/tmp/mpoll", 0755);
+    static const char *F[] = { "/proc/self/mountinfo", "/proc/self/mounts", "/proc/mounts" };
+    for (unsigned i = 0; i < 3; i++) {
+        char n[64];
+        int fd = open(F[i], O_RDONLY | O_CLOEXEC);
+        int r0 = mntpoll_ev(fd, 0);
+        int m = mount("none", "/tmp/mpoll", "tmpfs", 0, NULL);
+        int r1 = mntpoll_ev(fd, 0), r2 = mntpoll_ev(fd, 0);
+        int u = umount("/tmp/mpoll");
+        int r3 = mntpoll_ev(fd, 0), r4 = mntpoll_ev(fd, 0);
+        if (r0 || m || r1 != EV || r2 || u || r3 != EV || r4) printf("  mntpoll %s: %d mount %d %#x %#x umount %d %#x %#x\n", F[i], r0, m, r1, r2, u, r3, r4);
+        snprintf(n, sizeof n, "mntpoll_once_%u", i);
+        report(n, fd >= 0 && !r0 && !m && r1 == EV && !r2 && !u && r3 == EV && !r4);
+        close(fd);
+    }
+    /* a sleeping poll and an epoll are woken */
+    int fd = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC), ep = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event e = { .events = EPOLLPRI }, got = { 0 };
+    epoll_ctl(ep, EPOLL_CTL_ADD, fd, &e);
+    for (int k = 0; k < 2; k++) {
+        pid_t c = fork();
+        if (c == 0) { usleep(300000); _exit(k ? umount("/tmp/mpoll") != 0 : mount("none", "/tmp/mpoll", "tmpfs", 0, NULL) != 0); }
+        int r = k ? (epoll_wait(ep, &got, 1, 5000) == 1 ? (int)got.events : 0) : mntpoll_ev(fd, 5000);
+        int st = -1; waitpid(c, &st, 0);
+        if (!k) (void)epoll_wait(ep, &got, 1, 0);
+        report(k ? "mntpoll_wakes_epoll" : "mntpoll_wakes_poll", st == 0 && r == EV);
+    }
+    /* a mount in another namespace is an event there and none here; an open file of that namespace gets it from outside too */
+    int c2p[2], p2c[2];
+    if (!pipe(c2p) && !pipe(p2c)) {
+        char ch = 0, path[64];
+        pid_t c = fork();
+        if (c == 0) {
+            int bad = unshare(CLONE_NEWNS) != 0 || mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0;
+            int mine = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
+            bad |= write(c2p[1], "a", 1) != 1 || read(p2c[0], &ch, 1) != 1;
+            bad |= mount("none", "/tmp/mpoll", "tmpfs", 0, NULL) != 0;
+            bad |= mntpoll_ev(mine, 0) != EV || mntpoll_ev(mine, 0) != 0;
+            bad |= write(c2p[1], "b", 1) != 1 || read(p2c[0], &ch, 1) != 1;
+            _exit(bad);
+        }
+        int r1 = read(c2p[0], &ch, 1);
+        snprintf(path, sizeof path, "/proc/%d/mountinfo", (int)c);
+        int other = open(path, O_RDONLY | O_CLOEXEC), own = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
+        int w1 = write(p2c[1], "x", 1), r2 = read(c2p[0], &ch, 1);
+        int eo = mntpoll_ev(other, 0), em = mntpoll_ev(own, 0), st = -1;
+        int w2 = write(p2c[1], "x", 1);
+        waitpid(c, &st, 0);
+        if (st || eo != EV || em) printf("  mntpoll ns: child %#x other %#x own %#x\n", st, eo, em);
+        report("mntpoll_other_namespace", r1 == 1 && r2 == 1 && w1 == 1 && w2 == 1 && st == 0 && eo == EV && em == 0);
+        close(other); close(own); close(c2p[0]); close(c2p[1]); close(p2c[0]); close(p2c[1]);
+    }
+    close(ep); close(fd); rmdir("/tmp/mpoll");
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "mntpoll")) { mntpoll_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "nscd")) { nscd_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "nsrun")) { nsrun_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "sysfshotplug")) { sysfshotplug_suite(); return fails ? 1 : 0; }
@@ -5309,6 +5607,7 @@ int main(int argc, char **argv) {
     tmpfs_ino_suite();
     nscd_suite();
     nsrun_suite();
+    mntpoll_suite();
     printf("%s\n", fails ? "mnttest: FAILED" : "mnttest: ALL PASSED");
     return fails ? 1 : 0;
 }

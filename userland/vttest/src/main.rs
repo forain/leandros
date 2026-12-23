@@ -42,6 +42,8 @@
 //!   and restore NOTHING. The deliberately unrecoverable machine that the project board
 //!   item 20's escape hatch (Ctrl+Alt+Esc) has to rescue; if it comes back
 //!   before `<ms>` elapses, the kernel brought it back.
+//! * `vttest consolehold <file>` — leave a process that keeps the console open
+//!   past the end of this login session and reports what is left of it.
 //! * `vttest state` — print the active VT, console mode, keyboard mode and
 //!   whether the keyboard is grabbable. What a rescue is checked against.
 //!
@@ -225,6 +227,7 @@ extern "C" {
 
     pub fn open(path: *const u8, oflag: c_int, ...) -> c_int;
     pub fn read(fd: c_int, buf: *mut c_void, count: size_t) -> ssize_t;
+    pub fn pread(fd: c_int, buf: *mut c_void, count: size_t, off: i64) -> ssize_t;
     pub fn write(fd: c_int, buf: *const c_void, count: size_t) -> ssize_t;
     pub fn close(fd: c_int) -> c_int;
     pub fn lseek(fd: c_int, off: i64, whence: c_int) -> i64;
@@ -241,6 +244,18 @@ extern "C" {
     pub fn __errno_location() -> *mut c_int;
     pub fn readlink(path: *const u8, buf: *mut u8, len: size_t) -> ssize_t;
     pub fn fork() -> c_int;
+    pub fn setuid(uid: u32) -> c_int;
+    pub fn setsid() -> c_int;
+    pub fn getsid(pid: c_int) -> c_int;
+    pub fn setpgid(pid: c_int, pgid: c_int) -> c_int;
+    pub fn tcgetpgrp(fd: c_int) -> c_int;
+    pub fn getpgrp() -> c_int;
+    pub fn dup(fd: c_int) -> c_int;
+    pub fn unlink(path: *const u8) -> c_int;
+    pub fn rename(from: *const u8, to: *const u8) -> c_int;
+    pub fn splice(fd_in: c_int, off_in: *mut i64, fd_out: c_int, off_out: *mut i64,
+                  len: size_t, flags: u32) -> ssize_t;
+    pub fn setgid(gid: u32) -> c_int;
     pub fn signal(sig: c_int, handler: usize) -> usize;
     pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
 }
@@ -2433,9 +2448,808 @@ unsafe fn t_text_cursor(tty0: c_int) -> bool {
     report(b"text_cursor", ok)
 }
 
+/// Changing a VT needs CAP_SYS_TTY_CONFIG or the VT as controlling terminal;
+/// reading its state does not.
+unsafe fn t_config_rights(tty0: c_int) -> bool {
+    const EPERM: c_int = 1;
+    let vt3 = open(b"/dev/tty3\0".as_ptr(), O_RDWR | O_NOCTTY);
+    if vt3 < 0 { return report(b"config_rights", false); }
+    let active = active_vt(tty0);
+    let child = fork();
+    if child == 0 {
+        // The console's own session, which the test may run in, may change VT 1.
+        if setsid() < 0 || setuid(1000) != 0 { exit(1); }
+        let mut step = 2;
+        for fd in [tty0, vt3] {
+            let mut mode = vt_mode { mode: VT_AUTO, waitv: 0, relsig: 0, acqsig: 0, frsig: 0, _guard: 0 };
+            let mode_p = &mut mode as *mut vt_mode as *mut c_void;
+            for (cmd, arg) in [
+                (VT_ACTIVATE, active as usize as *mut c_void), (VT_WAITACTIVE, active as usize as *mut c_void),
+                (VT_SETMODE, mode_p), (VT_RELDISP, 1usize as *mut c_void),
+                (KDSETMODE, KD_TEXT as *mut c_void), (KDSKBMODE, K_UNICODE as *mut c_void),
+                (KDSETLED, 0xffusize as *mut c_void), (KDSKBLED, core::ptr::null_mut()),
+            ] {
+                if ioctl(fd, cmd, arg) != -1 || errno() != EPERM { exit(step); }
+                step += 1;
+            }
+            if active_vt(fd) != active || get_mode(fd) < 0 { exit(step); }
+            step += 1;
+        }
+        exit(0);
+    }
+    let mut st: c_int = -1;
+    waitpid(child, &mut st, 0);
+    // VT 1 is always in use.
+    let busy = ioctl(tty0, 0x5608, 1usize as *mut c_void) == -1 && errno() == EBUSY;
+    close(vt3);
+    out(b"  failed step="); out_int((st >> 8) & 0xff); out(b" vt1 busy="); out_int(busy as c_int); out(b"\n");
+    report(b"config_rights", st == 0 && busy)
+}
+
+const EIO: c_int = 5;
+
+/// `fd` was hung up: read(2) and splice(2) from it are EOF, writes both ways
+/// and ioctls are EIO, poll says so. A bit per property that does not hold.
+unsafe fn hung_up_faults(fd: c_int) -> c_int {
+    let mut pp = [-1 as c_int; 2];
+    if pipe(pp.as_mut_ptr()) != 0 { return 1 << 7; }
+    let none = core::ptr::null_mut::<i64>();
+    let mut buf = [0u8; 8];
+    let mut tio = [0u8; 64];
+    let mut f = 0;
+    let mut p = pollfd { fd, events: POLLIN, revents: 0 };
+    if !(poll(&mut p, 1, 0) == 1 && p.revents & (POLLHUP | POLLERR) == POLLHUP | POLLERR) { f |= 1; }
+    if read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) != 0 { f |= 2; }
+    if splice(fd, none, pp[1], none, 8, 0) != 0 { f |= 4; }
+    if !(write(fd, b"x".as_ptr() as *const c_void, 1) == -1 && errno() == EIO) { f |= 8; }
+    write(pp[1], b"x".as_ptr() as *const c_void, 1);
+    if !(splice(pp[0], none, fd, none, 1, 0) == -1 && errno() == EIO) { f |= 16; }
+    if !(ioctl(fd, TCGETS, tio.as_mut_ptr() as *mut c_void) == -1 && errno() == EIO) { f |= 32; }
+    close(pp[0]);
+    close(pp[1]);
+    f
+}
+
+/// A background process that splices from its controlling terminal is stopped
+/// with SIGTTIN, as one that reads it. True as well when fd 0 is no terminal
+/// this process is in the foreground of: there is nothing to ask then.
+unsafe fn background_splice_stops() -> bool {
+    const SIGTTIN: c_int = 21;
+    const WUNTRACED: c_int = 2;
+    if tcgetpgrp(0) != getpgrp() { out(b"  background splice: no terminal on fd 0, skipped\n"); return true; }
+    let mut pp = [-1 as c_int; 2];
+    if pipe(pp.as_mut_ptr()) != 0 { return false; }
+    let child = fork();
+    if child == 0 {
+        signal(SIGTTIN, 0); // SIG_DFL
+        setpgid(0, 0);
+        splice(0, core::ptr::null_mut(), pp[1], core::ptr::null_mut(), 1, 0);
+        exit(0);
+    }
+    let mut st: c_int = 0;
+    let mut got = 0;
+    for _ in 0..100 {
+        got = waitpid(child, &mut st, WUNTRACED | 1);
+        if got != 0 { break; }
+        sleep_ms(50);
+    }
+    let stopped = got == child && st & 0xff == 0x7f && (st >> 8) & 0xff == SIGTTIN;
+    if got == 0 || stopped { kill(child, 9); waitpid(child, &mut st, 0); }
+    close(pp[0]);
+    close(pp[1]);
+    stopped
+}
+
+/// `consolehold <file>`: leave a process behind that keeps this session's
+/// console open, and when the session is over writes to <file> whether the
+/// console is hung up for it. For ttyhanguptest.py, which logs out and in.
+unsafe fn cmd_consolehold(path: *const u8) -> c_int {
+    const O_WRONLY: c_int = 1;
+    const O_CREAT: c_int = 0o100;
+    const O_TRUNC: c_int = 0o1000;
+    unlink(path);
+    let fd = dup(0);
+    if fd < 0 { return 1; }
+    let child = fork();
+    if child < 0 { return 1; }
+    if child != 0 { return 0; }
+    setsid();
+    signal(1, 1); // SIGHUP, SIG_IGN
+    let mut waited = 0;
+    loop {
+        let mut p = pollfd { fd, events: 0, revents: 0 };
+        poll(&mut p, 1, 500);
+        if p.revents & POLLHUP != 0 || waited == 240 { break; }
+        waited += 1;
+        sleep_ms(500);
+    }
+    let mut line = *b"faults=000 stdio=000\n";
+    for (at, f) in [(7, hung_up_faults(fd)), (17, hung_up_faults(1))] {
+        line[at] += (f / 100 % 10) as u8;
+        line[at + 1] += (f / 10 % 10) as u8;
+        line[at + 2] += (f % 10) as u8;
+    }
+    let tmp = b"/tmp/consolehold.new\0".as_ptr();
+    let o = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0o600 as c_int);
+    if o < 0 { exit(1); }
+    write(o, line.as_ptr() as *const c_void, line.len());
+    close(o);
+    exit((rename(tmp, path) != 0) as c_int)
+}
+
+/// The end of the session on a virtual console ends every descriptor opened on
+/// it, the next open is a working terminal, and a new login comes up there.
+unsafe fn t_session_end() -> bool {
+    const TIOCSCTTY: c_ulong = 0x540E;
+    let node = b"/dev/tty5\0".as_ptr();
+    let old = open(node, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if old < 0 { return report(b"session_end", false); }
+    let child = fork();
+    if child == 0 {
+        setsid();
+        let fd = open(node, O_RDWR | O_NOCTTY);
+        // 1: take it from the login that waits there.
+        exit((fd < 0 || ioctl(fd, TIOCSCTTY, 1usize as *mut c_void) != 0) as c_int);
+    }
+    let mut st: c_int = -1;
+    waitpid(child, &mut st, 0);
+    let faults = hung_up_faults(old) | if get_mode(old) < 0 { 0 } else { 64 };
+    close(old);
+    // A terminal nobody controls names the caller's own session.
+    let mine = getsid(0);
+    let (mut fresh, mut login) = (false, 0);
+    for _ in 0..300 { // init may be hanging it up for the next login meanwhile
+        let fd = open(node, O_RDWR | O_NOCTTY);
+        if fd >= 0 {
+            let mut sid: c_int = 0;
+            fresh = write(fd, b"\r\n".as_ptr() as *const c_void, 2) == 2;
+            if ioctl(fd, 0x5429, &mut sid as *mut c_int as *mut c_void) == 0 && sid != mine && sid != child { login = sid; }
+            close(fd);
+        }
+        if fresh && login > 1 { break; }
+        sleep_ms(50);
+    }
+    // Still there after the time in which init calls an exit immediate.
+    sleep_ms(3000);
+    let stays = login > 1 && kill(login, 0) == 0;
+    let bg = background_splice_stops();
+    out(b"  child="); out_int(st); out(b" faults="); out_int(faults);
+    out(b" fresh="); out_int(fresh as c_int); out(b" new login="); out_int(login);
+    out(b" stays="); out_int(stays as c_int); out(b" background splice="); out_int(bg as c_int); out(b"\n");
+    report(b"session_end", st == 0 && faults == 0 && fresh && stays && bg)
+}
+
+/// `/sys/class/tty/tty0/active` names the VT on screen to any user, and a
+/// switch makes it readable as POLLPRI, through a nested epoll too (the
+/// libseat stand-in's way to wait for it).
+unsafe fn t_sysfs_active(tty0: c_int) -> bool {
+    const EPOLLPRI: u32 = 2;
+    let mut p = [-1 as c_int; 2];
+    if pipe(p.as_mut_ptr()) != 0 { return report(b"sysfs_active", false); }
+    let child = fork();
+    if child == 0 {
+        close(p[0]);
+        if setuid(1000) != 0 { exit(1); }
+        let fd = open(b"/sys/class/tty/tty0/active\0".as_ptr(), 0);
+        if fd < 0 { exit(2); }
+        let ep = epoll_create1(0);
+        let mut ev = epoll_event { events: EPOLLPRI, data: epoll_data { fd } };
+        if epoll_ctl(ep, EPOLL_CTL_ADD, fd, &mut ev) != 0 { exit(3); }
+        let mut b = [0u8; 8];
+        if !(pread(fd, b.as_mut_ptr() as *mut c_void, 8, 0) == 5 && &b[..5] == b"tty1\n") { exit(4); }
+        if poll_in(ep, 0) { exit(5); } // nothing has happened yet
+        write(p[1], b"r".as_ptr() as *const c_void, 1);
+        if !poll_in(ep, 5000) { exit(6); }
+        if !(pread(fd, b.as_mut_ptr() as *mut c_void, 8, 0) == 5 && &b[..5] == b"tty3\n") { exit(7); }
+        if poll_in(ep, 0) { exit(8); } // reading it takes the event
+        exit(0);
+    }
+    close(p[1]);
+    let mut b = 0u8;
+    let ready = read(p[0], &mut b as *mut u8 as *mut c_void, 1) == 1;
+    if ready { sleep_ms(100); } // let it park
+    let moved = switch_to(tty0, 3);
+    let mut st: c_int = -1;
+    waitpid(child, &mut st, 0);
+    let back = switch_to(tty0, 1);
+    close(p[0]);
+    out(b"  failed step="); out_int((st >> 8) & 0xff); out(b"\n");
+    report(b"sysfs_active", ready && moved && back && st == 0)
+}
+
+/// An input device opened by a process of a graphical session belongs to that
+/// session's VT, whichever is on screen; without one, to the VT on screen.
+/// Told by the SYN_DROPPED a queue gets when its own VT comes forward.
+unsafe fn t_evdev_session_vt(tty0: c_int) -> bool {
+    let t4 = open(b"/dev/tty4\0".as_ptr(), O_RDWR | O_NOCTTY);
+    if t4 < 0 { return report(b"evdev_session_vt", false); }
+    let mut got = [-1 as c_int; 2];
+    for (i, graphics) in [false, true].iter().enumerate() {
+        let set = !graphics || set_mode(t4, KD_GRAPHICS) == 0;
+        let away = switch_to(tty0, 3);
+        let child = fork();
+        if child == 0 {
+            let k = kbd();
+            if k < 0 { exit(2); }
+            let mut buf = [0u8; 24];
+            poll_in(k, 0);
+            while read(k, buf.as_mut_ptr() as *mut c_void, 24) == 24 {}
+            if !switch_to(tty0, 4) { exit(3); }
+            // struct input_event: type at 16, code at 18.
+            let mut dropped = false;
+            while read(k, buf.as_mut_ptr() as *mut c_void, 24) == 24 {
+                dropped |= buf[16..20] == [0, 0, 3, 0]; // EV_SYN, SYN_DROPPED
+            }
+            exit(dropped as c_int);
+        }
+        let mut st: c_int = -1;
+        waitpid(child, &mut st, 0);
+        if set && away && st & 0x7f == 0 { got[i] = (st >> 8) & 0xff; }
+        switch_to(tty0, 1);
+    }
+    set_mode(t4, KD_TEXT);
+    close(t4);
+    out(b"  no session="); out_int(got[0]); out(b" session="); out_int(got[1]); out(b"\n");
+    report(b"evdev_session_vt", got == [0, 1])
+}
+
+/// 0: `fd` reads as an input device, 1: it was revoked, 2: neither.
+unsafe fn revoked(fd: c_int) -> c_int {
+    let mut buf = [0u8; 24];
+    let mut p = pollfd { fd, events: POLLIN, revents: 0 };
+    poll(&mut p, 1, 0);
+    let hup = p.revents & (POLLERR | POLLHUP) == POLLERR | POLLHUP;
+    loop {
+        let n = read(fd, buf.as_mut_ptr() as *mut c_void, 24);
+        if n == 24 { continue; }
+        return match (n < 0 && errno() == ENODEV, hup) { (true, true) => 1, (false, false) => 0, _ => 2 };
+    }
+}
+
+/// A process with an input device of its own: opened as `uid` and not used
+/// until asked for the verdict.
+struct Reader { ask: [c_int; 2], ans: [c_int; 2] }
+
+impl Reader {
+    unsafe fn new() -> Reader {
+        let mut r = Reader { ask: [-1; 2], ans: [-1; 2] };
+        pipe(r.ask.as_mut_ptr());
+        pipe(r.ans.as_mut_ptr());
+        r
+    }
+    /// Start it as a child of the caller; true once it has the device open.
+    unsafe fn start(&self, uid: u32) -> bool { self.try_start(uid) == 0 }
+    /// 0, or the errno its open got.
+    unsafe fn try_start(&self, uid: u32) -> c_int {
+        if fork() == 0 {
+            signal(1, 1); // SIGHUP, SIG_IGN: it may be in the foreground group of the terminal that is hung up
+            if uid != 0 { setgid(104); setuid(uid); } // group input
+            let k = kbd();
+            let mut b = [if k < 0 { errno() as u8 } else { 0 }];
+            write(self.ans[1], b.as_ptr() as *const c_void, 1);
+            if k < 0 { exit(1); }
+            read(self.ask[0], b.as_mut_ptr() as *mut c_void, 1);
+            b[0] = revoked(k) as u8;
+            write(self.ans[1], b.as_ptr() as *const c_void, 1);
+            exit(0);
+        }
+        self.answer()
+    }
+    /// One byte from the reader, or -1 when none comes.
+    unsafe fn answer(&self) -> c_int {
+        let mut b = [0u8; 1];
+        if !poll_in(self.ans[0], 5000) { return -1; }
+        if read(self.ans[0], b.as_mut_ptr() as *mut c_void, 1) == 1 { b[0] as c_int } else { -1 }
+    }
+    /// [`revoked`] of its device. Ends the reader.
+    unsafe fn verdict(&self) -> c_int {
+        write(self.ask[1], b"v".as_ptr() as *const c_void, 1);
+        let v = self.answer();
+        for fd in [self.ask[0], self.ask[1], self.ans[0], self.ans[1]] { close(fd); }
+        v
+    }
+}
+
+/// Begin a login session of uid 1000 (`/proc/self/loginuid`).
+unsafe fn new_login() -> bool {
+    let fd = open(b"/proc/self/loginuid\0".as_ptr(), O_RDWR);
+    let ok = fd >= 0 && write(fd, b"1000".as_ptr() as *const c_void, 4) == 4;
+    close(fd);
+    ok
+}
+
+/// The end of a graphical session revokes the input devices opened in it, used
+/// or not, by its process's children and by an orphan of its login session
+/// alike, and leaves a tool of the administrator alone. `end` 0: the session's process
+/// dies, 1: it sets KD_TEXT, and its own device stays.
+unsafe fn t_evdev_session_end(tty0: c_int) -> bool {
+    let mut got = [[-1 as c_int; 3]; 2];
+    let mut own = -1;
+    for end in 0..2 {
+        let (of_child, of_orphan, of_root) = (Reader::new(), Reader::new(), Reader::new());
+        let mut go = [-1 as c_int; 2];
+        let mut done = [-1 as c_int; 2];
+        if pipe(go.as_mut_ptr()) != 0 || pipe(done.as_mut_ptr()) != 0 { break; }
+        let mut b = 0u8;
+        let bp = &mut b as *mut u8 as *mut c_void;
+        let worker = fork();
+        if worker == 0 {
+            let t4 = open(b"/dev/tty4\0".as_ptr(), O_RDWR | O_NOCTTY);
+            let mine = kbd();
+            if t4 < 0 || mine < 0 || !new_login() || set_mode(t4, KD_GRAPHICS) != 0 { exit(8); }
+            write(done[1], b"r".as_ptr() as *const c_void, 1);
+            read(go[0], bp, 1); // the VT is on screen
+            if !of_child.start(1000) { exit(9); }
+            let c = fork();
+            if c == 0 { exit(!of_orphan.start(1000) as c_int); }
+            let mut st: c_int = -1;
+            waitpid(c, &mut st, 0);
+            if st != 0 { exit(10); }
+            write(done[1], b"r".as_ptr() as *const c_void, 1);
+            read(go[0], bp, 1);
+            if end == 0 { exit(0); }
+            set_mode(t4, KD_TEXT);
+            exit(revoked(mine));
+        }
+        let mut up = poll_in(done[0], 5000) && read(done[0], bp, 1) == 1 && switch_to(tty0, 4);
+        write(go[1], b"g".as_ptr() as *const c_void, 1);
+        up = up && poll_in(done[0], 10000) && read(done[0], bp, 1) == 1;
+        let ready = of_root.start(0);
+        write(go[1], b"g".as_ptr() as *const c_void, 1);
+        let mut st: c_int = -1;
+        waitpid(worker, &mut st, 0);
+        if end == 1 { own = st; }
+        let v = [of_child.verdict(), of_orphan.verdict(), of_root.verdict()];
+        if up && ready { got[end] = v; }
+        switch_to(tty0, 1);
+        for fd in [go[0], go[1], done[0], done[1]] { close(fd); }
+    }
+    while waitpid(-1, core::ptr::null_mut(), 1) > 0 {} // WNOHANG
+    out(b"  revoked (child, orphan, root): death=");
+    for v in got[0] { out_int(v); out(b" "); }
+    out(b"text=");
+    for v in got[1] { out_int(v); out(b" "); }
+    out(b"own="); out_int(own); out(b"\n");
+    report(b"evdev_session_end", got == [[1, 1, 0]; 2] && own == 0)
+}
+
+/// The end of a text login on a VT does the same.
+unsafe fn t_evdev_text_logout(tty0: c_int) -> bool {
+    const TIOCSCTTY: c_ulong = 0x540E;
+    let (of_user, of_root) = (Reader::new(), Reader::new());
+    let mut go = [-1 as c_int; 2];
+    let mut up = [-1 as c_int; 2];
+    if pipe(go.as_mut_ptr()) != 0 || pipe(up.as_mut_ptr()) != 0 { return report(b"evdev_text_logout", false); }
+    let mut b = 0u8;
+    let bp = &mut b as *mut u8 as *mut c_void;
+    let leader = fork();
+    if leader == 0 {
+        setsid();
+        let t3 = open(b"/dev/tty3\0".as_ptr(), O_RDWR | O_NOCTTY);
+        // 1: take it from the login that waits there.
+        if t3 < 0 || ioctl(t3, TIOCSCTTY, 1usize as *mut c_void) != 0 || !new_login() { exit(8); }
+        write(up[1], b"r".as_ptr() as *const c_void, 1);
+        read(go[0], bp, 1); // the VT is on screen
+        if !of_user.start(1000) { exit(9); }
+        write(up[1], b"r".as_ptr() as *const c_void, 1);
+        read(go[0], bp, 1);
+        exit(0);
+    }
+    let mut ready = poll_in(up[0], 5000) && read(up[0], bp, 1) == 1 && switch_to(tty0, 3);
+    write(go[1], b"g".as_ptr() as *const c_void, 1);
+    ready = ready && poll_in(up[0], 10000) && read(up[0], bp, 1) == 1 && of_root.start(0);
+    write(go[1], b"g".as_ptr() as *const c_void, 1);
+    waitpid(leader, core::ptr::null_mut(), 0);
+    sleep_ms(200); // the hangup may finish after the wait
+    let (user, root) = (of_user.verdict(), of_root.verdict());
+    switch_to(tty0, 1);
+    for fd in [go[0], go[1], up[0], up[1]] { close(fd); }
+    while waitpid(-1, core::ptr::null_mut(), 1) > 0 {} // WNOHANG
+    out(b"  ready="); out_int(ready as c_int);
+    out(b" user="); out_int(user); out(b" root="); out_int(root); out(b"\n");
+    report(b"evdev_text_logout", ready && user == 1 && root == 0)
+}
+
+/// The end of a text login ends the graphical session a program of it began on
+/// the VT, though the program lives on: text and default keyboard mode again,
+/// its keyboard revoked and not to be had again.
+unsafe fn t_text_logout_graphics(tty0: c_int) -> bool {
+    const TIOCSCTTY: c_ulong = 0x540E;
+    const NAME: &[u8] = b"text_logout_graphics";
+    let (mut go, mut up) = ([-1 as c_int; 2], [-1 as c_int; 2]);
+    if pipe(go.as_mut_ptr()) != 0 || pipe(up.as_mut_ptr()) != 0 { return report(NAME, false); }
+    let mut b = [255u8; 2];
+    let leader = fork();
+    if leader == 0 {
+        setsid();
+        let t3 = open(b"/dev/tty3\0".as_ptr(), O_RDWR | O_NOCTTY);
+        if t3 < 0 || ioctl(t3, TIOCSCTTY, 1usize as *mut c_void) != 0 || !new_login() { exit(8); }
+        if fork() == 0 {
+            setgid(104);
+            setuid(1000);
+            let set = set_mode(t3, KD_GRAPHICS) == 0 && ioctl(t3, KDSKBMODE, K_RAW as *mut c_void) == 0;
+            setsid(); // the hangup does not reach it
+            write(up[1], if set { b"y".as_ptr() } else { b"n".as_ptr() } as *const c_void, 1);
+            read(go[0], b.as_mut_ptr() as *mut c_void, 1); // the VT is on screen
+            let k = kbd();
+            write(up[1], if k >= 0 { b"y".as_ptr() } else { b"n".as_ptr() } as *const c_void, 1);
+            read(go[0], b.as_mut_ptr() as *mut c_void, 1); // the login is over
+            b = [revoked(k) as u8, if kbd() < 0 { errno() as u8 } else { 0 }];
+            write(up[1], b.as_ptr() as *const c_void, 2);
+            exit(0);
+        }
+        loop { sleep_ms(1000); }
+    }
+    let yes = |b: &mut [u8; 2]| poll_in(up[0], 5000) && read(up[0], b.as_mut_ptr() as *mut c_void, 1) == 1 && b[0] == b'y';
+    let mut ready = yes(&mut b) && switch_to(tty0, 3);
+    write(go[1], b"g".as_ptr() as *const c_void, 1);
+    ready = ready && yes(&mut b);
+    let t3 = open(b"/dev/tty3\0".as_ptr(), O_RDWR | O_NOCTTY);
+    let before = (get_mode(t3), kb_mode(t3));
+    close(t3);
+    kill(leader, 9);
+    waitpid(leader, core::ptr::null_mut(), 0);
+    sleep_ms(200); // the hangup may finish after the wait
+    let t3 = open(b"/dev/tty3\0".as_ptr(), O_RDWR | O_NOCTTY);
+    let after = (get_mode(t3), kb_mode(t3));
+    close(t3);
+    b = [255; 2];
+    write(go[1], b"g".as_ptr() as *const c_void, 1);
+    if poll_in(up[0], 5000) { read(up[0], b.as_mut_ptr() as *mut c_void, 2); }
+    switch_to(tty0, 1);
+    for fd in [go[0], go[1], up[0], up[1]] { close(fd); }
+    out(b"  ready="); out_int(ready as c_int);
+    out(b" mode="); out_int(before.0); out(b"->"); out_int(after.0);
+    out(b" keyboard="); out_int(before.1); out(b"->"); out_int(after.1);
+    out(b" revoked="); out_int(b[0] as c_int); out(b" again="); out_int(b[1] as c_int); out(b"\n");
+    report(NAME, ready && before == (KD_GRAPHICS as c_int, K_RAW as c_int)
+        && after == (KD_TEXT as c_int, K_UNICODE as c_int) && b == [1, EACCES as u8])
+}
+
+/// `vttest early`, for a boot in which no graphical session with a login id has
+/// begun yet (no greeter, nothing else of this suite first): a process without
+/// a login id opens the keyboard by the node's mode, one with an id is gated,
+/// and neither its login nor a text logout takes the device from the first.
+/// The first graphical session with an id ends that.
+unsafe fn cmd_early(tty0: c_int) -> i32 {
+    let (reader, mut up) = (Reader::new(), [-1 as c_int; 2]);
+    pipe(up.as_mut_ptr());
+    // Its own process, so that the caller's login id stays.
+    let ask = |what: u8| -> c_int {
+        let c = fork();
+        if c == 0 {
+            if !no_login() { exit(200); }
+            exit(if what == 0 { reader.try_start(1000) } else { open_as_user(0, what == 2) });
+        }
+        let mut st: c_int = -1;
+        waitpid(c, &mut st, 0);
+        st >> 8
+    };
+    // The text login is on the VT the reader's device belongs to.
+    switch_to(tty0, 3);
+    let before = [ask(0), ask(1), ask(2)];
+    let c = fork();
+    if c == 0 {
+        setsid();
+        let t3 = open(b"/dev/tty3\0".as_ptr(), O_RDWR | O_NOCTTY);
+        exit((t3 < 0 || ioctl(t3, 0x540E, 1usize as *mut c_void) != 0 || !new_login()) as c_int);
+    }
+    let mut text: c_int = -1;
+    waitpid(c, &mut text, 0);
+    sleep_ms(200); // the hangup may finish after the wait
+    let between = ask(1);
+    let worker = fork();
+    if worker == 0 {
+        let t4 = open(b"/dev/tty4\0".as_ptr(), O_RDWR | O_NOCTTY);
+        let ok = t4 >= 0 && new_login() && set_mode(t4, KD_GRAPHICS) == 0;
+        write(up[1], if ok { b"y".as_ptr() } else { b"n".as_ptr() } as *const c_void, 1);
+        loop { sleep_ms(1000); }
+    }
+    let mut b = 0u8;
+    let began = poll_in(up[0], 5000) && read(up[0], &mut b as *mut u8 as *mut c_void, 1) == 1 && b == b'y';
+    let after = [reader.verdict(), ask(1)];
+    kill(worker, 9);
+    waitpid(worker, core::ptr::null_mut(), 0);
+    switch_to(tty0, 1);
+    out(b"  before (reader, no id, id):");
+    for v in before { out(b" "); out_int(v); }
+    out(b" text login="); out_int(text); out(b" then="); out_int(between);
+    out(b" session="); out_int(began as c_int); out(b" revoked="); out_int(after[0]); out(b" again="); out_int(after[1]); out(b"\n");
+    let ok = report(b"evdev_before_logins", before == [0, 0, EACCES] && text == 0 && between == 0
+        && began && after == [1, EACCES]);
+    out(b"vttest: "); out_num(ok as usize); out(b"/1\n");
+    !ok as i32
+}
+
+/// Leave the caller's login session (`4294967295` is none; root only).
+unsafe fn no_login() -> bool {
+    let fd = open(b"/proc/self/loginuid\0".as_ptr(), O_RDWR);
+    let ok = fd >= 0 && write(fd, b"4294967295".as_ptr() as *const c_void, 10) == 10;
+    close(fd);
+    ok
+}
+
+/// `vttest kbdhold <file>`: open the keyboard and write to `file`, twice a
+/// second, a count and whether it is revoked and what a second open gets.
+unsafe fn cmd_kbdhold(path: *const u8) -> i32 {
+    let k = kbd();
+    let first = if k < 0 { errno() } else { 0 };
+    let f = open(path, O_RDWR | 0o100 | 0o1000, 0o644 as c_int); // O_CREAT | O_TRUNC
+    if f < 0 { return 1; }
+    let mut n = 0;
+    loop {
+        n += 1;
+        let again = kbd();
+        let e = if again < 0 { errno() } else { close(again); 0 };
+        for (name, v) in [(&b"n="[..], n), (b" first=", first), (b" revoked=", if k < 0 { -1 } else { revoked(k) }), (b" again=", e)] {
+            write(f, name.as_ptr() as *const c_void, name.len());
+            write_int(f, v);
+        }
+        write(f, b"\n".as_ptr() as *const c_void, 1);
+        sleep_ms(500);
+    }
+}
+
+unsafe fn write_int(fd: c_int, v: c_int) {
+    let (mut t, mut i, mut u) = ([0u8; 11], 11, v.unsigned_abs());
+    loop { i -= 1; t[i] = b'0' + (u % 10) as u8; u /= 10; if u == 0 { break; } }
+    if v < 0 { i -= 1; t[i] = b'-'; }
+    write(fd, t[i..].as_ptr() as *const c_void, t.len() - i);
+}
+
+/// A gamepad through /dev/uinput: `(uinput fd, N of its /dev/input/eventN)`.
+/// `letter`: with a letter key as well, which makes it a keyboard.
+unsafe fn make_pad(letter: bool) -> Option<(c_int, u8)> {
+    const UI_DEV_CREATE: c_ulong = 0x5501;
+    const UI_DEV_SETUP: c_ulong = 0x405c_5503;
+    const UI_SET_EVBIT: c_ulong = 0x4004_5564;
+    const UI_SET_KEYBIT: c_ulong = 0x4004_5565;
+    let before = nodes();
+    let u = open(b"/dev/uinput\0".as_ptr(), O_RDWR | O_NONBLOCK);
+    if u < 0 { return None; }
+    // struct uinput_setup: input_id, name[80], ff_effects_max.
+    let mut setup = [0u8; 92];
+    setup[0] = 3;
+    setup[8..14].copy_from_slice(b"vttest");
+    let ok = ioctl(u, UI_SET_EVBIT, 1usize as *mut c_void) == 0
+        && ioctl(u, UI_SET_KEYBIT, 0x130usize as *mut c_void) == 0
+        && (!letter || ioctl(u, UI_SET_KEYBIT, 30usize as *mut c_void) == 0)
+        && ioctl(u, UI_DEV_SETUP, setup.as_mut_ptr() as *mut c_void) == 0
+        && ioctl(u, UI_DEV_CREATE, core::ptr::null_mut()) == 0;
+    let new = nodes() & !before;
+    if !ok || new == 0 { close(u); return None; }
+    Some((u, new.trailing_zeros() as u8))
+}
+
+/// open(2) of /dev/input/eventN.
+unsafe fn open_event(n: u8) -> c_int {
+    let mut p = *b"/dev/input/event\0\0\0";
+    if n < 10 { p[16] = b'0' + n; } else { p[16] = b'1'; p[17] = b'0' + n - 10; }
+    open(p.as_ptr(), O_RDWR | O_NONBLOCK)
+}
+
+/// Bit N: /dev/input/eventN opens.
+unsafe fn nodes() -> u32 {
+    (0..16).filter(|&n| { let fd = open_event(n); if fd >= 0 { close(fd); } fd >= 0 }).fold(0, |m, n| m | 1 << n)
+}
+
+/// What uid 1000, in the caller's login session or in a new one (`login`),
+/// gets from opening node `n`: 0, or the errno.
+unsafe fn open_as_user(n: u8, login: bool) -> c_int {
+    let c = fork();
+    if c == 0 {
+        if login && !new_login() { exit(200); }
+        setgid(104);
+        setuid(1000);
+        exit(if open_event(n) < 0 { errno() } else { 0 });
+    }
+    let mut st: c_int = -1;
+    waitpid(c, &mut st, 0);
+    st >> 8
+}
+
+/// Keyboards open for the login session of the VT on screen, gamepads for that
+/// of any VT, and neither for another login. Root is not asked.
+unsafe fn t_evdev_login_gate(tty0: c_int) -> bool {
+    let (pad, combo) = (make_pad(false), make_pad(true));
+    let (Some((u1, pad)), Some((u2, combo))) = (pad, combo) else { return report(b"evdev_login_gate", false); };
+    let mut go = [-1 as c_int; 2];
+    let mut ans = [-1 as c_int; 2];
+    if pipe(go.as_mut_ptr()) != 0 || pipe(ans.as_mut_ptr()) != 0 { return report(b"evdev_login_gate", false); }
+    let worker = fork();
+    if worker == 0 {
+        let t4 = open(b"/dev/tty4\0".as_ptr(), O_RDWR | O_NOCTTY);
+        if t4 < 0 || !new_login() || set_mode(t4, KD_GRAPHICS) != 0 { exit(8); }
+        for _ in 0..2 {
+            let mut b = [0u8; 4];
+            read(go[0], b.as_mut_ptr() as *mut c_void, 1);
+            b = [open_as_user(0, false) as u8, open_as_user(pad, false) as u8,
+                 open_as_user(combo, false) as u8, open_as_user(0, true) as u8];
+            write(ans[1], b.as_ptr() as *const c_void, 4);
+        }
+        loop { sleep_ms(1000); }
+    }
+    let mut got = [[255u8; 4]; 2];
+    let mut other = [-1 as c_int; 2];
+    for (i, vt) in [1, 4].iter().enumerate() {
+        // The graphical session has set its mode once it answers the first time.
+        let there = switch_to(tty0, *vt);
+        write(go[1], b"g".as_ptr() as *const c_void, 1);
+        if there && poll_in(ans[0], 10000) { read(ans[0], got[i].as_mut_ptr() as *mut c_void, 4); }
+        other[i] = open_as_user(pad, true);
+    }
+    let root = open_event(0);
+    kill(worker, 9);
+    waitpid(worker, core::ptr::null_mut(), 0);
+    switch_to(tty0, 1);
+    for fd in [root, u1, u2, go[0], go[1], ans[0], ans[1]] { close(fd); }
+    let no = EACCES as u8;
+    for (name, g) in [(&b"  behind:"[..], got[0]), (&b"  shown:"[..], got[1])] {
+        out(name);
+        for v in g { out(b" "); out_int(v as c_int); }
+    }
+    out(b" (keyboard, pad, both, other login) no VT: "); out_int(other[0]); out(b" "); out_int(other[1]);
+    out(b" root="); out_int((root >= 0) as c_int); out(b"\n");
+    report(b"evdev_login_gate", got == [[no, 0, no, no], [0, 0, 0, no]] && other == [EACCES; 2] && root >= 0)
+}
+
+/// One user cannot take every reader's place, and a revoked one gives its own
+/// back. The places left are root's and other users'.
+unsafe fn t_evdev_reader_limit(tty0: c_int) -> bool {
+    const EMFILE: c_int = 24;
+    let mut p = [-1 as c_int; 2];
+    let mut go = [-1 as c_int; 2];
+    if pipe(p.as_mut_ptr()) != 0 || pipe(go.as_mut_ptr()) != 0 { return report(b"evdev_reader_limit", false); }
+    let worker = fork();
+    let mut b = [0u8; 3];
+    if worker == 0 {
+        let t4 = open(b"/dev/tty4\0".as_ptr(), O_RDWR | O_NOCTTY);
+        if t4 < 0 || !new_login() || set_mode(t4, KD_GRAPHICS) != 0 { exit(8); }
+        write(p[1], b.as_ptr() as *const c_void, 1);
+        read(go[0], b.as_mut_ptr() as *mut c_void, 1);
+        if fork() == 0 {
+            setgid(104);
+            setuid(1000);
+            let first = kbd();
+            let mut n = 1u8;
+            while n < 100 && kbd() >= 0 { n += 1; }
+            let full = errno() == EMFILE;
+            let freed = ioctl(first, EVIOCREVOKE, core::ptr::null_mut()) == 0 && revoked(first) == 1
+                && kbd() >= 0 && kbd() < 0 && revoked(first) == 1;
+            b = [n, full as u8, freed as u8];
+            write(p[1], b.as_ptr() as *const c_void, 3);
+            sleep_ms(10_000); // hold them while the caller looks
+            exit(0);
+        }
+        loop { sleep_ms(1000); }
+    }
+    let up = poll_in(p[0], 5000) && read(p[0], b.as_mut_ptr() as *mut c_void, 1) == 1 && switch_to(tty0, 4);
+    write(go[1], b"g".as_ptr() as *const c_void, 1);
+    b = [0; 3];
+    let told = poll_in(p[0], 10000) && read(p[0], b.as_mut_ptr() as *mut c_void, 3) == 3;
+    let root = nodes() & 1 != 0;
+    kill(worker, 9);
+    waitpid(worker, core::ptr::null_mut(), 0);
+    switch_to(tty0, 1);
+    for fd in [p[0], p[1], go[0], go[1]] { close(fd); }
+    out(b"  opens="); out_int(b[0] as c_int); out(b" EMFILE="); out_int(b[1] as c_int);
+    out(b" given back="); out_int(b[2] as c_int); out(b" root="); out_int(root as c_int); out(b"\n");
+    report(b"evdev_reader_limit", up && told && b[0] >= 16 && b[0] <= 32 && b[1] == 1 && b[2] == 1 && root)
+}
+
+/// The session's compositor, the first of it to open a keyboard, has places
+/// for its devices that the user's other programs cannot take.
+unsafe fn t_evdev_leader_places(tty0: c_int) -> bool {
+    const NAME: &[u8] = b"evdev_leader_places";
+    let (mut go, mut up) = ([-1 as c_int; 2], [-1 as c_int; 2]);
+    if pipe(go.as_mut_ptr()) != 0 || pipe(up.as_mut_ptr()) != 0 { return report(NAME, false); }
+    let mut b = [0u8; 2];
+    let worker = fork();
+    if worker == 0 {
+        let t4 = open(b"/dev/tty4\0".as_ptr(), O_RDWR | O_NOCTTY);
+        if t4 < 0 || !new_login() || set_mode(t4, KD_GRAPHICS) != 0 { exit(8); }
+        write(up[1], b.as_ptr() as *const c_void, 1);
+        read(go[0], b.as_mut_ptr() as *mut c_void, 1);
+        if fork() == 0 {
+            setgid(104);
+            setuid(1000);
+            let first = kbd();
+            let mut full = [-1 as c_int; 2];
+            pipe(full.as_mut_ptr());
+            let other = fork();
+            if other == 0 {
+                close(first); // or that open stays when the compositor closes it
+                let mut n = 0u8;
+                while n < 100 && kbd() >= 0 { n += 1; }
+                write(full[1], &n as *const u8 as *const c_void, 1);
+                loop { sleep_ms(1000); }
+            }
+            read(full[0], b.as_mut_ptr() as *mut c_void, 1);
+            close(first);
+            while b[1] < 16 && kbd() >= 0 { b[1] += 1; }
+            kill(other, 9);
+            write(up[1], b.as_ptr() as *const c_void, 2);
+            exit(0);
+        }
+        loop { sleep_ms(1000); }
+    }
+    let shown = poll_in(up[0], 5000) && read(up[0], b.as_mut_ptr() as *mut c_void, 1) == 1 && switch_to(tty0, 4);
+    write(go[1], b"g".as_ptr() as *const c_void, 1);
+    b = [0; 2];
+    let told = poll_in(up[0], 10000) && read(up[0], b.as_mut_ptr() as *mut c_void, 2) == 2;
+    kill(worker, 9);
+    waitpid(worker, core::ptr::null_mut(), 0);
+    switch_to(tty0, 1);
+    for fd in [go[0], go[1], up[0], up[1]] { close(fd); }
+    out(b"  others="); out_int(b[0] as c_int); out(b" compositor="); out_int(b[1] as c_int); out(b"\n");
+    report(NAME, shown && told && b == [16, 16])
+}
+
+/// An open is one client: the grab that one of the processes sharing it took
+/// goes when another one revokes it, and any of them may release it.
+unsafe fn t_shared_open_grab() -> bool {
+    let (a, b) = (kbd(), kbd());
+    if a < 0 || b < 0 { return report(b"shared_open_grab", false); }
+    let by_child = || {
+        let c = fork();
+        if c == 0 { exit((grab(a) != 0) as c_int); }
+        let mut st: c_int = -1;
+        waitpid(c, &mut st, 0);
+        st == 0
+    };
+    let took = by_child() && grab(b) < 0 && errno() == EBUSY;
+    let released = ungrab(a) == 0;
+    let again = by_child();
+    let revoke = ioctl(a, EVIOCREVOKE, core::ptr::null_mut()) == 0;
+    let free = grab(b) == 0;
+    ungrab(b);
+    close(a);
+    close(b);
+    out(b"  took="); out_int(took as c_int); out(b" released="); out_int(released as c_int);
+    out(b" again="); out_int(again as c_int); out(b" revoke="); out_int(revoke as c_int);
+    out(b" free="); out_int(free as c_int); out(b"\n");
+    report(b"shared_open_grab", took && released && again && revoke && free)
+}
+
+/// A grab taken on a VT that is not on screen does not keep the one on screen
+/// from its own.
+unsafe fn t_background_grab() -> bool {
+    let t4 = open(b"/dev/tty4\0".as_ptr(), O_RDWR | O_NOCTTY);
+    let front = kbd();
+    let mut p = [-1 as c_int; 2];
+    if t4 < 0 || front < 0 || pipe(p.as_mut_ptr()) != 0 { return report(b"background_grab", false); }
+    let mut b = [0u8; 1];
+    let child = fork();
+    if child == 0 {
+        close(p[0]);
+        let set = set_mode(t4, KD_GRAPHICS) == 0;
+        let k = kbd(); // the session's: after it began
+        let ok = set && ioctl(k, EVIOCGRAB, 1usize as *mut c_void) == 0;
+        write(p[1], if ok { b"y".as_ptr() } else { b"n".as_ptr() } as *const c_void, 1);
+        loop { sleep_ms(1000); }
+    }
+    close(p[1]);
+    let held = read(p[0], b.as_mut_ptr() as *mut c_void, 1) == 1 && b[0] == b'y';
+    let taken = ioctl(front, EVIOCGRAB, 1usize as *mut c_void) == 0;
+    ioctl(front, EVIOCGRAB, core::ptr::null_mut());
+    kill(child, 9);
+    waitpid(child, core::ptr::null_mut(), 0);
+    let text = get_mode(t4) == KD_TEXT as c_int;
+    for fd in [p[0], front, t4] { close(fd); }
+    out(b"  held="); out_int(held as c_int); out(b" taken="); out_int(taken as c_int); out(b" text again="); out_int(text as c_int); out(b"\n");
+    report(b"background_grab", held && taken && text)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     let argc = argc_c as isize;
+    // Before tty0, which a user may not open.
+    if argc > 2 && arg_eq(argv, 1, b"kbdhold") { return cmd_kbdhold(*argv.add(2)); }
+    if argc > 1 && arg_eq(argv, 1, b"kbd") {
+        let e = if kbd() < 0 { errno() } else { 0 };
+        out(b"vttest kbd: "); out_int(e); out(b"\n");
+        return 0;
+    }
     // O_RDWR, not O_RDONLY: the notification read and the console write both
     // go through this fd in the sub-commands.
     let tty0 = open(b"/dev/tty0\0".as_ptr(), O_RDWR);
@@ -2460,6 +3274,10 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         } else if arg_eq(argv, 1, b"chvt") && argc > 2 {
             // chvt <vt>: synchronous switch, for scripted VT checks (lane gamevt).
             if switch_to(tty0, arg_num(argv, 2)) { 0 } else { out(b"vttest chvt: switch failed\n"); 1 }
+        } else if arg_eq(argv, 1, b"consolehold") && argc > 2 {
+            cmd_consolehold(*argv.add(2))
+        } else if arg_eq(argv, 1, b"early") {
+            cmd_early(tty0)
         } else if arg_eq(argv, 1, b"kbdrep") {
             // kbdrate: set delay/period (ms), print what is in force.
             let mut r = kbd_repeat { delay: if argc > 2 { arg_num(argv, 2) as c_int } else { 0 },
@@ -2470,7 +3288,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
             if rc == 0 { 0 } else { 1 }
         } else {
             out(b"usage: vttest [hold <vt> <ms> | kbmode raw|xlate | gfx <ms> \
-                  | trap <ms> | state | kbdrep <delay> <period>]\n");
+                  | trap <ms> | state | early | kbd | kbdhold <file> | kbdrep <delay> <period>]\n");
             2
         };
         close(tty0);
@@ -2479,7 +3297,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     out(b"vttest: virtual consoles\n");
     let mut passed = 0usize;
-    let total = 56usize;
+    let total = 68usize;
 
     if t_open_and_state(tty0) { passed += 1; }
     if t_activate(tty0) { passed += 1; }
@@ -2537,6 +3355,18 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if t_latin_glyphs(tty0) { passed += 1; }
     if t_fb_tab_stops(tty0) { passed += 1; }
     if t_text_cursor(tty0) { passed += 1; }
+    if t_config_rights(tty0) { passed += 1; }
+    if t_session_end() { passed += 1; }
+    if t_sysfs_active(tty0) { passed += 1; }
+    if t_evdev_session_vt(tty0) { passed += 1; }
+    if t_evdev_session_end(tty0) { passed += 1; }
+    if t_evdev_text_logout(tty0) { passed += 1; }
+    if t_text_logout_graphics(tty0) { passed += 1; }
+    if t_background_grab() { passed += 1; }
+    if t_shared_open_grab() { passed += 1; }
+    if t_evdev_login_gate(tty0) { passed += 1; }
+    if t_evdev_reader_limit(tty0) { passed += 1; }
+    if t_evdev_leader_places(tty0) { passed += 1; }
 
     // Whatever happened, leave the machine usable: VT 1, text mode, the
     // default keyboard mode. A suite that fails halfway through a KD_GRAPHICS

@@ -21,7 +21,8 @@ firmware.lock: `# release vX.Y`, then `fw <arch> <name> <ver> <repo> <sha256 of 
 
 When nobody serves the pinned apk any more (Alpine edge deletes old versions), the listed files come one by one from the
 `file` URLs instead: upstream linux-firmware at the package's tag, or the RPi-Distro commits Alpine builds the Pi files
-from. Both stay available, so no copy of the firmware is kept anywhere in our repositories. The sha256 is checked on
+from. git.kernel.org refuses some machines, so a linux-firmware file has two more sources: the GitLab mirror of the same
+tree and the release archive on cdn.kernel.org. All stay available, so no copy of the firmware is kept anywhere in our repositories. The sha256 is checked on
 both ways, so the image is the same whichever way was used.
 
 Licences: Alpine's linux-firmware-* subpackages ship no licence text, but the redistribution terms of most blobs
@@ -34,6 +35,7 @@ The release is the one of ports/alpine/<arch>.lock; stdlib only (zstd via compre
 import hashlib
 import importlib.util
 import io
+import lzma
 import os
 import posixpath
 import re
@@ -107,6 +109,8 @@ def zstd_decompress(b):
 
 
 UPSTREAM = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain"
+MIRROR = "https://gitlab.com/kernel-firmware/linux-firmware/-/raw"          # the same tags; git.kernel.org refuses some machines (403)
+ARCHIVE = "https://cdn.kernel.org/pub/linux/kernel/firmware/linux-firmware-%s.tar.xz"   # the release, 650 MB: only when both refuse
 LICCACHE = os.path.join(FWCACHE, "upstream")
 
 
@@ -117,26 +121,70 @@ def upstream_tag(pkgs):
     return tags.pop()
 
 
+def lock_paths(tag):
+    """Paths in the linux-firmware tree that the lock names, of any tag: what one pass over the archive should keep."""
+    read_lock()
+    out = {"WHENCE"} | {"LICENSES/" + n for _, n in read_lock.lics}
+    for _, url in read_lock.files.values():
+        if url.startswith(UPSTREAM + "/"):
+            out.add(urllib.parse.unquote(url[len(UPSTREAM) + 1:].split("?")[0]))
+    return out
+
+
+def from_archive(tag, path):
+    """Bytes of `path` from the release archive, or None when it has no such file. One download serves every file the lock
+    names: they are kept in the cache, the archive is not."""
+    keep = os.path.join(LICCACHE, tag, ".archive")
+    f = os.path.join(keep, path)
+    if not os.path.exists(f):
+        url = ARCHIVE % tag
+        print("alpine_firmware: reading %s from %s (about 650 MB, once)" % (path, url), file=sys.stderr)
+        want = lock_paths(tag) | {path}
+
+        def go():
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "curl/8"}), timeout=60) as r, \
+                    tarfile.open(fileobj=r, mode="r|xz") as t:
+                for m in t:
+                    rel = m.name.partition("/")[2]
+                    if m.isreg() and rel in want:
+                        out = os.path.join(keep, rel)
+                        os.makedirs(os.path.dirname(out), exist_ok=True)
+                        lk.write_atomic(out, t.extractfile(m).read())
+        lk.netretry.retry(go, url)
+    if not os.path.exists(f):
+        return None
+    with open(f, "rb") as fh:
+        return fh.read()
+
+
+def upstream_get(tag, path, want=None):
+    """Bytes of a file of the linux-firmware tree at <tag>: git.kernel.org, its GitLab mirror, the release archive; None when
+    the tree has no such file. With `want` only bytes of that sha256 count, wherever they come from."""
+    q, tried = urllib.parse.quote(path), []
+    for url in ("%s/%s?h=%s" % (UPSTREAM, q, tag), "%s/%s/%s" % (MIRROR, tag, q), None):
+        try:
+            data = fetch_url(url) if url else from_archive(tag, path)
+        except (OSError, tarfile.TarError, lzma.LZMAError, EOFError) as ex:
+            tried.append("%s: %s" % (url or ARCHIVE % tag, ex))
+            continue
+        if data is None and not tried:
+            return None                  # the tree itself says so
+        if data is not None and want in (None, hashlib.sha256(data).hexdigest()):
+            return data
+        tried.append("%s: %s" % (url or ARCHIVE % tag, "no such file" if data is None else "wrong file: sha256 " + hashlib.sha256(data).hexdigest()))
+    die("cannot fetch linux-firmware %s %s%s\n%s" % (tag, path, " with sha256 " + want if want else "", "\n".join("  - " + t for t in tried)))
+
+
 def upstream_fetch(tag, name, want=None):
     """Upstream file at <tag> (cached); with `want` the sha256 must match."""
     f = os.path.join(LICCACHE, tag, name)
-    if os.path.exists(f) and want and lk.sha256_file(f) != want:
-        os.unlink(f)
-    if not os.path.exists(f):
-        path = "WHENCE" if name == "WHENCE" else "LICENSES/" + name
-        url = "%s/%s?h=%s" % (UPSTREAM, urllib.parse.quote(path), tag)
-        try:
-            data = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "curl/8"}), timeout=60).read()
-        except OSError as ex:
-            die("cannot fetch %s: %s" % (url, ex))
-        os.makedirs(os.path.dirname(f), exist_ok=True)
-        with open(f + ".tmp", "wb") as fh:
-            fh.write(data)
-        os.replace(f + ".tmp", f)
-    got = lk.sha256_file(f)
-    if want and got != want:
-        os.unlink(f)
-        die("%s@%s: sha256 %s != lock %s" % (name, tag, got, want))
+    if os.path.exists(f) and (not want or lk.sha256_file(f) == want):
+        return f
+    data = upstream_get(tag, "WHENCE" if name == "WHENCE" else "LICENSES/" + name, want)
+    if data is None:
+        die("linux-firmware %s has no %s" % (tag, name))
+    os.makedirs(os.path.dirname(f), exist_ok=True)
+    lk.write_atomic(f, data)
     return f
 
 
@@ -188,15 +236,24 @@ APORTS = "https://gitlab.alpinelinux.org/alpine/aports/-/raw"
 RPI = "https://raw.githubusercontent.com/RPi-Distro"
 
 
-def http_get(url):
-    """Bytes, or None when the server says the file does not exist."""
+def fetch_url(url):
+    """Bytes, or None when the server says the file does not exist; OSError otherwise."""
     try:
         return lk.netretry.retry(lambda: urllib.request.urlopen(
             urllib.request.Request(url, headers={"User-Agent": "curl/8"}), timeout=60).read(), url)
     except urllib.error.HTTPError as ex:
         if ex.code == 404:
             return None
-        die("cannot fetch %s: %s" % (url, ex))
+        raise
+
+
+def http_get(url, want=None):
+    """fetch_url(), an error ends the run. A linux-firmware file has two more sources (upstream_get)."""
+    if url.startswith(UPSTREAM + "/"):
+        path, _, tag = url[len(UPSTREAM) + 1:].partition("?h=")
+        return upstream_get(tag, urllib.parse.unquote(path), want)
+    try:
+        return fetch_url(url)
     except OSError as ex:
         die("cannot fetch %s: %s" % (url, ex))
 
@@ -309,10 +366,10 @@ def unpack(ents, apks):
 def from_permanent(arch, files):
     """Yield (entry, None, bytes) from the `file` URLs of the lock (hash checked by the caller)."""
     for e in files:
-        url = read_lock.files.get((arch, e["dest"]), ("", "-"))[1]
+        want, url = read_lock.files.get((arch, e["dest"]), ("", "-"))
         if url == "-":
             die("%s has no permanent source in firmware.lock" % e["dest"])
-        data = http_get(url)
+        data = http_get(url, want)
         if data is None:
             die("%s: %s is gone too" % (e["dest"], url))
         yield e, None, data

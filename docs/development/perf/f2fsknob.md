@@ -1,5 +1,7 @@
 # f2fsknob: f2fs on fscore (`fscore.fs=f2fs`) against the legacy path (2026-12-11)
 
+> **Historical numbers** (2026-12-11). The old f2fs path and the `fscore.fs=f2fs` switch are gone: f2fs always runs on fscore now, so the comparison cannot be repeated.
+
 Goal: with the knob on, every f2fs perfab row at least as fast as the legacy path, then make fscore the f2fs default.
 Result: most rows now are, the metadata-mutation rows are not, so **the default stays OFF** (`fscore.fs=f2fs` or
 mount option `fscore=1` turns it on; the revert-style default flip was built, passed the farm and was reverted).
@@ -85,7 +87,7 @@ invalidation ran meanwhile (`inval_seq == seq0 + 3`, the three of our own).
 Per-mount lock split (goal 1) was not done on purpose: every perfab row has ONE hot f2fs mount, so a per-mount lock is
 the same lock under the same contention; it only pays with several busy f2fs volumes. What moves the rows is fewer
 holds per op and a shared-read metadata cache (much bigger). Only `with_mount` / `lock_mounts` (22 + 15 sites), the
-checkpoint ordering (CP_MUTEX before F2FS_MOUNTS) and the `MountsGuard` HOLD_* statics would need touching.
+checkpoint ordering (the checkpoint mutex of the volume before F2FS_MOUNTS) and the `MountsGuard` HOLD_* statics would need touching.
 
 Numbers (x86_64 KVM, 5 reps interleaved, medians; off = `fscore.fs=-f2fs`; host load avg 2.3-3.0, other lanes' guests
 running): create_unlink_t1 14876 -> on 16881 (1.13, was 1.17), t4 63072 / 71903 (1.14, was 1.24), untar_sim 13 / 17

@@ -12,17 +12,20 @@ pub mod op {
     pub const INQUIRY_CANCEL: u16 = 0x0402;
     pub const CREATE_CONN: u16 = 0x0405;
     pub const DISCONNECT: u16 = 0x0406;
+    pub const CREATE_CONN_CANCEL: u16 = 0x0408;
     pub const ACCEPT_CONN: u16 = 0x0409;
     pub const REJECT_CONN: u16 = 0x040a;
     pub const LINK_KEY_REPLY: u16 = 0x040b;
     pub const LINK_KEY_NEG_REPLY: u16 = 0x040c;
     pub const PIN_CODE_REPLY: u16 = 0x040d;
+    pub const PIN_CODE_NEG_REPLY: u16 = 0x040e;
     pub const AUTH_REQUESTED: u16 = 0x0411;
     pub const SET_CONN_ENCRYPT: u16 = 0x0413;
     pub const REMOTE_NAME_REQ: u16 = 0x0419;
     pub const IO_CAP_REPLY: u16 = 0x042b;
     pub const IO_CAP_NEG_REPLY: u16 = 0x0434;
     pub const USER_CONFIRM_REPLY: u16 = 0x042c;
+    pub const USER_CONFIRM_NEG_REPLY: u16 = 0x042d;
     pub const USER_PASSKEY_NEG_REPLY: u16 = 0x042f;
     pub const SET_EVENT_MASK: u16 = 0x0c01;
     pub const RESET: u16 = 0x0c03;
@@ -37,8 +40,10 @@ pub mod op {
     pub const READ_LOCAL_FEATURES: u16 = 0x1003;
     pub const READ_BUFFER_SIZE: u16 = 0x1005;
     pub const READ_BD_ADDR: u16 = 0x1009;
+    pub const READ_ENC_KEY_SIZE: u16 = 0x1408;
     pub const LE_SET_EVENT_MASK: u16 = 0x2001;
     pub const LE_READ_BUFFER_SIZE: u16 = 0x2002;
+    pub const LE_SET_ADV_ENABLE: u16 = 0x200a;
     pub const LE_SET_SCAN_PARAMS: u16 = 0x200b;
     pub const LE_SET_SCAN_ENABLE: u16 = 0x200c;
 }
@@ -61,6 +66,7 @@ pub mod ev {
     pub const LINK_KEY_NOTIFY: u8 = 0x18;
     pub const INQUIRY_RESULT_RSSI: u8 = 0x22;
     pub const EXT_INQUIRY_RESULT: u8 = 0x2f;
+    pub const ENCRYPT_KEY_REFRESH: u8 = 0x30;
     pub const IO_CAP_REQUEST: u8 = 0x31;
     pub const IO_CAP_RESPONSE: u8 = 0x32;
     pub const USER_CONFIRM_REQUEST: u8 = 0x33;

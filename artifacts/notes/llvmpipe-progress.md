@@ -8,7 +8,7 @@ Repo is READ-ONLY. Outputs -> ~/code/leandros-artifacts/llvmpipe-lane/.
 ### Step 0 — env probe (2026-07-23)
 - Created llvmpipe-lane/ + notes/.
 - m3 baseline present: ~/code/leandros-artifacts/m3-gl-stack/ (sysroot-<arch>/, out/, toolchain/, NOTES.md).
-- Old Mesa checkout PRESENT: ~/.claude-forain/jobs/afde2e74/tmp/mesa-wave2/src/mesa (Mesa 25.3.6). Reuse candidate.
+- Old Mesa checkout PRESENT: ~/.claude/jobs/afde2e74/tmp/mesa-wave2/src/mesa (Mesa 25.3.6). Reuse candidate.
 - repo ports/mesa/ + ports/gl-stack/ present (read-only reference).
 - Docker daemon was NOT running; `open -a Docker` started it. Now UP: 29.6.2 Docker Desktop. Unblocked.
 - Host LLVM 22.1.5 is macOS/arm64 (llvm-config present) — NOT usable for musl target; confirms need for target-arch LLVM (via Alpine).

@@ -9,8 +9,7 @@ Full pthread support — `pthread_create`/`join`, mutexes, condition variables, 
 | Layer | What it provides |
 |---|---|
 | Kernel | `clone(CLONE_VM \| CLONE_THREAD \| CLONE_SETTLS \| CLONE_PARENT_SETTID \| CLONE_CHILD_CLEARTID …)`, `futex`, `set_tid_address`, `exit` (thread) / `exit_group`, `gettid`, `tgkill`/`tkill` |
-| musl ([../userland/libc.md](../userland/libc.md)) | musl pthreads on `futex`, a thread-local TSD map with destructor-on-exit, `pthread_cleanup_push`/`pop`, the raw thread-spawn path `rlct_clone` on both arches |
-| musl | its own pthreads on the same two syscalls, unmodified |
+| musl ([../userland/libc.md](../userland/libc.md)) | its own pthreads on these syscalls, unmodified |
 
 The kernel has no mutex, condvar or TSD syscalls of its own. A contended mutex, condvar wait/signal and TSD destructor ordering are exercised in QEMU on both targets.
 
@@ -21,7 +20,7 @@ The kernel has no mutex, condvar or TSD syscalls of its own. A contended mutex, 
 | Address space (`Arc<AddressSpace>`, one reference per thread) | Kernel stack, saved registers, FP/SIMD state |
 | fd tables, sockets, epoll instances | TLS base (`tpidr_el0` / `fs_base`), user GS base |
 | Signal dispositions, process-directed pending set | Signal mask, thread-directed pending set, alternate signal stack |
-| pid (the TGID), ppid, pgid, sid, exit status | tid, futex wait slot, restart block, `clear_child_tid`, rseq registration |
+| pid (the TGID), ppid, pgid, sid, exit status | tid, futex wait slot, restart block, `clear_child_tid`, robust list head, rseq registration |
 | POSIX timers, exe path | nice value (as on Linux) |
 
 cwd, root and umask are shared under `CLONE_FS` (every `pthread_create` passes it): tasks in one filesystem-context group (`Task::fs_id`) see each other's `chdir`, `chroot` and `umask`, and `unshare(CLONE_FS)` takes a thread out of its group. Without `CLONE_FS` (fork) the child gets copies.
@@ -32,7 +31,7 @@ cwd, root and umask are shared under `CLONE_FS` (every `pthread_create` passes i
 
 `sys_clone_or_fork` (in [kernel/src/syscall.rs](../../kernel/src/syscall.rs)) routes any `CLONE_VM` clone to `clone_thread` in [sched/src/clone.rs](../../sched/src/clone.rs). The child gets its own kernel stack with a copy of the parent's `UserFrame` (return value 0, SP replaced by `child_stack` if given), an aliased `Arc<AddressSpace>`, and:
 
-- **TLS**: the caller's *current* TLS base, overridden by `CLONE_SETTLS` when given. Linux `clone()` always inherits the live TLS base; `CLONE_SETTLS` only replaces it. Forcing 0 when the flag was absent broke vfork-style spawns: musl's `posix_spawn` fast path calls `clone(CLONE_VM|CLONE_VFORK|SIGCHLD)` with no TLS argument and expects the child to keep using the parent's TLS block (for `errno`) until it `execve`s, so the child null-dereferenced on its first thread-local access. The base is read from the live register (`current_tls_base`), not `Task::tls_base`, because that shadow field is never populated on AArch64.
+- **TLS**: the caller's *current* TLS base, overridden by `CLONE_SETTLS` when given. Linux `clone()` always inherits the live TLS base; `CLONE_SETTLS` only replaces it. Forcing 0 when the flag was absent broke vfork-style spawns: musl's `posix_spawn` fast path calls `clone(CLONE_VM|CLONE_VFORK|SIGCHLD)` with no TLS argument and expects the child to keep using the parent's TLS block (for `errno`) until it `execve`s, so the child null-dereferenced on its first thread-local access. The base is read from the live register (`current_tls_base`), for `fork` too: user mode sets it without a system call (`msr tpidr_el0`, `wrfsbase`), so the kernel keeps no copy in the `Task`. On x86-64 `CLONE_SETTLS` and `ARCH_SET_FS` refuse a non-canonical base with `EPERM`; loading one faults in the kernel.
 - **tgid**: the parent's with `CLONE_THREAD`; its own pid without (a vfork-style new process).
 - **Signal state**: the creator's signal mask (POSIX `pthread_create`); dispositions stay on the leader, so a `CLONE_THREAD` sibling's own table is never consulted.
 - **tid words**: `CLONE_PARENT_SETTID` and `CLONE_CHILD_SETTID` are written before the child is enqueued; `CLONE_CHILD_CLEARTID` is recorded as `clear_child_tid`.
@@ -41,7 +40,7 @@ On thread exit the kernel writes 0 to `clear_child_tid` and issues a `FUTEX_WAKE
 
 ### The futex table and the three-phase wait
 
-[sched/src/futex.rs](../../sched/src/futex.rs) keeps one global `FUTEX_TABLE` of `FutexWaiter { pid, uaddr, tgid, private, woken }`, sized to `MAX_TASKS`. A task waits on at most one futex, so the table can never be full; it used to be 256 entries and answered `EAGAIN` when full, which userspace reads as "value changed" and retries — a silent spin. Waiters are chained per address in 256 hash buckets, in arrival order (doubly linked, so freeing and re-keying a slot are O(1)), so `FUTEX_WAKE` and requeue walk one bucket rather than the whole table, which held 4096 slots at 32 B each, and `FUTEX_WAKE(n=1)` releases the longest waiter first (lane procmax, 2026-10-12).
+[sched/src/futex.rs](../../sched/src/futex.rs) keeps one global `FUTEX_TABLE` of `FutexWaiter { pid, uaddr, key, pi, woken, … }`, sized to `MAX_TASKS`. A plain wait takes one slot per task, so there is always one free; it used to be 256 entries and answered `EAGAIN` when full, which userspace reads as "value changed" and retries — a silent spin. Waiters are chained per key in 256 hash buckets, in arrival order (doubly linked, so freeing and re-keying a slot are O(1)), so `FUTEX_WAKE` and requeue walk one bucket rather than the whole table, and `FUTEX_WAKE(n=1)` releases the longest waiter first (lane procmax, 2026-10-12).
 
 The classic lost-wake race is: CPU A reads `*uaddr == val` and decides to sleep; CPU B changes the value and calls `FUTEX_WAKE` before A is findable; A sleeps until its timeout or forever. Linux closes it by comparing the user word *under* the hash-bucket lock. This kernel cannot: a read of user memory can take a demand-paging fault, and the fault handler re-enters the scheduler — the standing rule ([invariants.md](invariants.md)) is that user memory is never touched under a kernel spinlock. So the wait registers first and looks second:
 
@@ -49,11 +48,13 @@ The classic lost-wake race is: CPU A reads `*uaddr == val` and decides to sleep;
 2. **Re-check** — read `*uaddr` with no kernel lock held (a fault is serviceable) and compare with the expected value.
 3. **Commit** — take `FUTEX_TABLE` again. If the slot was claimed in the window (`woken`), a wake was aimed at this waiter: deregister and return 0. If the value moved, deregister and return `EAGAIN`. Otherwise mark the task `Blocked` under `RUN_QUEUE`, still inside the `FUTEX_TABLE` hold, and yield.
 
-`FUTEX_WAKE` therefore *claims* slots (`woken = true`) instead of freeing them; the waiter frees its own slot on every exit path, and `remove_waiter` covers a thread force-killed while parked. A claimed slot is invisible to further wakes, so one `FUTEX_WAKE(n=1)` never consumes two waiters. The `woken` flag also decides the return value: 0 if and only if a wake claimed the waiter; `ETIMEDOUT` only when none did *and* the deadline has passed. Lock order is always `FUTEX_TABLE → RUN_QUEUE`.
+Behind the `MAX_TASKS` plain slots lie 16384 more, in the same bucket chains, for waits that need more: a bit mask other than `FUTEX_BITSET_MATCH_ANY`, the target of `FUTEX_WAIT_REQUEUE_PI`, and `futex_waitv`, which takes one slot per futex. With none free such a call answers `ENOMEM`, and so it does for a user other than root who has 8192 of them, or as many as are still free. In a user namespace the user is the one who made the outermost namespace. A plain `FUTEX_WAIT` or `FUTEX_WAKE` never looks at a mask: a plain slot stands for "any bit", and the masked wake is a separate instance of the same code.
+
+`FUTEX_WAKE` therefore *claims* slots (`woken = true`) instead of freeing them; the waiter frees its own slot on every exit path, and `remove_waiter` covers a thread force-killed while parked or just before it parks (the dispatch loop reaps that one). If the killed thread had been woken to take a free PI lock, `remove_waiter` wakes the next locker in its place. A claimed slot is invisible to further wakes, so one `FUTEX_WAKE(n=1)` never consumes two waiters. The `woken` flag also decides the return value: 0 if and only if a wake claimed the waiter; `ETIMEDOUT` only when none did *and* the deadline has passed. Lock order is always `FUTEX_TABLE → RUN_QUEUE`.
 
 ### Keying
 
-A `FUTEX_PRIVATE_FLAG` futex is keyed by `(tgid, uaddr)` (`key_matches`): the threads of a group share one address space, and the same address in another process is a different futex. Shared (non-private) futexes match by address alone; a physical-address key is deferred.
+The key is `FutexKey` (`futex_key`, like Linux's `get_futex_key`). A `FUTEX_PRIVATE_FLAG` futex, or one in a private mapping, is keyed by (thread group, address): the same address in another process is a different futex. In a shared mapping the key is (object, offset): the shared anonymous object, the tmpfs/memfd object or the page-cache file, so mappings at different addresses meet. Only device memory and files without cached pages are keyed by physical address. A waiter holds no reference on the object; the identities of anonymous and tmpfs objects are serial numbers that are never used again, so a waiter whose mapping has gone can't be woken through a later object.
 
 ### Operations
 
@@ -63,12 +64,19 @@ A `FUTEX_PRIVATE_FLAG` futex is keyed by `(tgid, uaddr)` (`key_matches`): the th
 | `FUTEX_WAKE` | 1 | Wake up to `val` waiters on the key |
 | `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE` | 3, 4 | Wake `val`, move up to the limit to `uaddr2`; CMP compares `val3` first (`EAGAIN`) |
 | `FUTEX_LOCK_PI`, `FUTEX_UNLOCK_PI`, `FUTEX_TRYLOCK_PI`, `FUTEX_LOCK_PI2` | 6, 7, 8, 13 | Linux lock-word protocol without priority inheritance (below) |
-| `FUTEX_WAIT_BITSET` | 9 | **Absolute** deadline on `CLOCK_MONOTONIC`, or `CLOCK_REALTIME` with `FUTEX_CLOCK_REALTIME`; the bitset itself is not filtered (every libc here passes `FUTEX_BITSET_MATCH_ANY`) |
-| anything else (`WAKE_OP`, `WAKE_BITSET`, requeue-PI, …) | | `ENOSYS` |
+| `FUTEX_WAIT_BITSET` | 9 | **Absolute** deadline on `CLOCK_MONOTONIC`, or `CLOCK_REALTIME` with `FUTEX_CLOCK_REALTIME`; the mask in `val3` is kept with the waiter (0: `EINVAL`) |
+| `FUTEX_WAKE_BITSET` | 10 | Wake up to `val` waiters whose mask has a bit in common with `val3`; plain waiters have all bits |
+| `FUTEX_WAKE_OP` | 5 | Change `*uaddr2`, wake `val` waiters of `uaddr`, and `val2` of `uaddr2` if the old value compares. The change is made before the wakes, with no lock held |
+| `FUTEX_WAIT_REQUEUE_PI`, `FUTEX_CMP_REQUEUE_PI` | 11, 12 | A condition variable with a PI mutex (below) |
+| anything else | | `ENOSYS` |
+
+An unaligned word is `EINVAL` and one outside user space `EFAULT`, also for the wakes, which don't read it. As on Linux a wake count of 0 or less releases one waiter. The kernel exchanges a lock word (`FUTEX_UNLOCK_PI`, `FUTEX_CMP_REQUEUE_PI`) or the word of `FUTEX_WAKE_OP` with a bounded number of attempts, with chances for others to run in between; a word that never holds still gives `EAGAIN`.
+
+`futex_waitv(2)` (number 449) waits on up to 128 32-bit futexes, private or shared, with an absolute timeout on `CLOCK_MONOTONIC` or `CLOCK_REALTIME`, and returns the index of one that was woken (the last one if there are several, as on Linux). All its slots are registered before the values are read; a wake that reaches one of them goes before an error found at a later entry. Its entries are on the caller's kernel stack and in the futex table only, so `remove_waiter` is all the cleanup for a task killed in it.
 
 ### Timeouts
 
-`FUTEX_WAIT`'s timeout is a relative interval, converted exactly as `nanosleep` converts it (a 3 ms wait is 3 ms, not "0 ticks, wake at the next edge"). `FUTEX_WAIT_BITSET`'s is an absolute instant; a `FUTEX_CLOCK_REALTIME` deadline is translated onto the monotonic clock through the wall-clock offset once, at entry. A `BITSET` deadline already in the past is answered without parking, value check first (`EAGAIN` if the word moved, else `ETIMEDOUT`, as Linux).
+`FUTEX_WAIT`'s timeout is a relative interval, converted exactly as `nanosleep` converts it (a 3 ms wait is 3 ms, not "0 ticks, wake at the next edge"). `FUTEX_WAIT_BITSET`'s is an absolute instant; a `FUTEX_CLOCK_REALTIME` deadline is translated onto the monotonic clock through the wall-clock offset, again after a clock step. A `BITSET` deadline already in the past is answered without parking, value check first (`EAGAIN` if the word moved, else `ETIMEDOUT`, as Linux).
 
 Timed and untimed waiters take the same register-and-block path, so a cross-thread `FUTEX_WAKE` reaches a timed waiter exactly as it reaches an untimed one (it used to be left to time out). A timed waiter additionally records its deadline in `Task::poll_deadline`, so the poll-deadline service ([time.md](time.md#the-tick-and-one-shot-deadlines)) releases it at the timeout even if no wake ever comes.
 
@@ -87,9 +95,19 @@ Timed and untimed waiters take the same register-and-block path, so a cross-thre
 
 ### PI futexes
 
-musl uses `FUTEX_LOCK_PI` for every `PTHREAD_PRIO_INHERIT` mutex, and `pthread_mutexattr_setprotocol(PTHREAD_PRIO_INHERIT)` *probes* the call on a zero word: any failure makes the attribute call fail. libpulse's `pa_mutex_new` asserts on that failure and aborts, which is how Firefox's audio thread died the moment cubeb opened its PulseAudio backend (`161af5c`). The kernel implements Linux's lock word (owner tid in bits 0..29, `FUTEX_OWNER_DIED` bit 30, `FUTEX_WAITERS` bit 31): `LOCK_PI` sets `FUTEX_WAITERS` *before* any timeout verdict and parks expecting exactly that word, so an unlock between the two becomes `EAGAIN` and a retry, never a lost wake; `UNLOCK_PI` releases to 0 and wakes one waiter. `EDEADLK` if the caller already owns it, `ESRCH` if the owner tid names no task. What is **not** implemented is the priority inheritance itself (there is no RT class to boost into), fair ownership handoff, or robust lists (`FUTEX_OWNER_DIED` is preserved, never set).
+musl uses `FUTEX_LOCK_PI` for every `PTHREAD_PRIO_INHERIT` mutex, and `pthread_mutexattr_setprotocol(PTHREAD_PRIO_INHERIT)` *probes* the call on a zero word: any failure makes the attribute call fail. libpulse's `pa_mutex_new` asserts on that failure and aborts, which is how Firefox's audio thread died the moment cubeb opened its PulseAudio backend (`161af5c`). The kernel implements Linux's lock word (owner tid in bits 0..29, `FUTEX_OWNER_DIED` bit 30, `FUTEX_WAITERS` bit 31): `LOCK_PI` sets `FUTEX_WAITERS` *before* any timeout verdict and parks expecting exactly that word, so an unlock between the two becomes `EAGAIN` and a retry, never a lost wake; `UNLOCK_PI` hands the lock to the longest waiter by writing that thread's tid into the word, or releases it to 0 when nobody waits. `EDEADLK` if the caller already owns it, `ESRCH` if the owner tid names no task and nobody was waiting. What is **not** implemented is the priority inheritance itself (there is no RT class to boost into).
 
-`FUTEX_LOCK_PI` re-reads the word before it answers `ESRCH` for an owner that is no longer in the task table: the owner may have unlocked and then exited in between, so `ESRCH` is returned only while the word still names the dead owner; otherwise the lock is re-evaluated. Each retry needs another thread to have changed the word, so the loop cannot spin on a stable word (`75ed0e2d`, lane pihandoff; `futextest pi_dead_owner`, `pi_handoff`).
+### Robust lists
+
+`set_robust_list` registers a thread's list of held robust mutexes. When the thread exits, is killed or execs, [sched/src/robust.rs](../../sched/src/robust.rs) walks the list (at most 2048 entries): every lock word that still names the thread gets `FUTEX_OWNER_DIED`, and one waiter is woken, whose lock call returns `EOWNERDEAD`. A sibling killed by a group exit or exec never runs again, so the surviving thread walks its list while the address space is still there.
+
+When a task ends, whoever waits for a PI lock that it has is woken, and the first to get there takes the lock with `FUTEX_OWNER_DIED` in the word (Linux: `exit_pi_state_list`), so a lock without a robust list isn't lost when its owner is killed, also right after it was handed the lock. The table keeps the owner for each locker; for one that `FUTEX_CMP_REQUEUE_PI` moved it isn't known, so that one looks again at the end of any task. A task that takes a lock while others are queued becomes their owner in the table; where a new locker finds another owner on record, that record becomes "not known". The queued lockers are counted, and with none the end of a task costs one load. `futextest pi_owner_killed`, `requeue_pi_owner_killed`.
+
+`FUTEX_UNLOCK_PI` writes the word only while it names the caller or the waiter that the caller wrote there last. If that waiter is killed before it runs and another task takes the lock over, the unlock is done, and the new owner passes the lock on. `futextest pi_unlock_killed`.
+
+`FUTEX_LOCK_PI` sets `FUTEX_WAITERS` in the word before it answers `ESRCH` for an owner that is no longer in the task table, as Linux does: the owner may have unlocked and then exited in between, so `ESRCH` is returned only if the word still named the dead owner in that step; otherwise the lock is re-evaluated. Each retry needs another thread to have changed the word, so the loop cannot spin on a stable word (`75ed0e2d`, lane pihandoff; `futextest pi_dead_owner`, `pi_handoff`).
+
+**Requeue to a PI lock.** `FUTEX_CMP_REQUEUE_PI` turns waiters of `FUTEX_WAIT_REQUEUE_PI` into lockers of the word at `uaddr2`; each returns 0 when it owns the lock. It stops with `EINVAL` at a plain waiter or one that named another lock. The lock word is looked at after the move, since it can't be read under `FUTEX_TABLE`: a held lock gets `FUTEX_WAITERS`, so the owner's unlock hands it over; for a free lock the first locker is woken and takes it, so a third thread may get in before it (Linux gives it to the first waiter at once). A `FUTEX_WAKE` on a waiter that has not been requeued makes it return `EAGAIN`; Linux refuses the wake with `EINVAL`. A signal before the requeue follows the `FUTEX_WAIT` rules (Linux always restarts), after it the call returns `EAGAIN`.
 
 ### Restartable sequences (rseq)
 
@@ -150,21 +168,12 @@ Two harness traps cost a cycle each and are worth knowing before writing a futex
 
 Second, the `EINTR` the stress case saw came from a `SIGCHLD` handler *without* `SA_RESTART` left installed by an earlier test case; under load the forked child's exit landed on the correctly restarted wait. With `SIGCHLD` at `SIG_DFL` both arches give 0/100 `EINTR`. The investigation did find two real bugs next to the false one — a claimed wake could be turned into a restart and lost, and an ignored signal returned a spurious 0 — both fixed (`8002838`, `2f7d101`). The stress cases are now strict: a handled signal must give `EINTR` at the signal with the handler run once, an ignored one `ETIMEDOUT` at ≥ 350 ms.
 
-### Thread exit in the C library: what the kernel provides and what the libc must do
-
-Two October 2026 hangs and a leak were not kernel bugs, and are recorded here because the kernel contract they rest on is easy to forget.
-
-- **A thread's stack and TCB must be unmapped by someone.** the old libc never unmapped an exited thread's 1 MiB pthread stack or its TCB/TLS mapping: two VMAs and about 1 MiB of address space per thread, forever (`pthreadtest churn 5000` went 208 to 10208 VMAs and 113 MB to 5.29 GB of address space; `epolltest churn 25 tfork` managed only ~2k thread spawns in 45 s). The kernel side was fine: `set_tid_address` registers `Pthread::exit_tid`, and at thread exit the kernel zeroes it and futex-wakes it. musl now has `pthread_join` wait for `exit_tid == 0` and then unmap both; exited detached threads push themselves on a lock-free `ZOMBIES` list that the next `pthread_create`/`join` reaps once `exit_tid` is 0; an `EXITING` flag closes the detach-after-exit race. After the fix the same churn is flat at 8 VMAs and 9.5 MB, in 0.9 s.
-- **Exit-time signals and cancellation** are blocked by the libc while a thread tears down, `pthread_detach` no longer blocks, and a fork child drops the zombie list it inherited (lane threadleak2); `churn` has a cancel phase.
-- **`fork()` must hold the libc thread-map lock.** The old libc inserted into `OS_TID_TO_PTHREAD` (a futex mutex) after the `clone`, and the insert allocates, so the lock order is map then allocator. `fork()` took only the allocator lock (its atfork hook), so a forker thread holding the allocator across a ~57 ms fork let the main thread fork a child whose copy of the map was locked by a thread that did not exist there, and the child's first `pthread_create` waited forever. `fork()` now runs under `pthread::with_thread_map_locked` (musl `88bbaa57`). Nothing in the kernel log showed it.
-- The regress suite carries `/bin/pthreadtest churn 5000`, `/bin/epolltest churn 20` and `/bin/epolltest churn 20 tfork`.
-
 ## Limitations and open work
 
-- **Shared futexes are keyed by virtual address**, not physical page: two processes sharing a `MAP_SHARED` futex word at *different* addresses will not wake each other, and non-private waiters at the same address in unrelated processes can be woken spuriously (harmless — waiters re-check).
 - No robust-list support (`set_robust_list` is not implemented): a thread that dies holding a robust mutex is not recovered.
 - PI futexes have no priority inheritance and no fair handoff.
-- `FUTEX_WAKE_OP`, `FUTEX_WAKE_BITSET` and the requeue-PI operations return `ENOSYS`; no libc in the tree issues them today.
+- `futex_wake`, `futex_wait` and `futex_requeue` (454 to 456) are not implemented, nor are NUMA futexes.
+- The slots for masks, requeue-PI and `futex_waitv` are limited to 16384 for the system and 8192 for a user; Linux has no such limit.
 - A `CLOCK_REALTIME` `BITSET` deadline is translated to monotonic once, so a clock step while the waiter is stopped is not re-applied on the restart.
 - rseq: flags in the critical-section descriptor and in the area are ignored and the section still aborts. Linux 7.2 does the same (checked 2026-10-20); 6.x made unknown bits a SIGSEGV.
 
@@ -175,10 +184,11 @@ Two October 2026 hangs and a leak were not kernel bugs, and are recorded here be
 | Futex table, wait/wake/requeue, keying | [sched/src/futex.rs](../../sched/src/futex.rs) |
 | `sys_futex`, `futex_wait_timed`, PI futexes, `sys_clone_or_fork`, `sys_set_tid_address` | [kernel/src/syscall.rs](../../kernel/src/syscall.rs) |
 | `clone_thread` (TLS, tid words, vfork) | [sched/src/clone.rs](../../sched/src/clone.rs) |
+| Robust lists | [sched/src/robust.rs](../../sched/src/robust.rs) |
 | rseq registration, cpu_id updates, critical-section abort | [sched/src/rseq.rs](../../sched/src/rseq.rs) |
 | Restart block, `CLEARTID` wake on exit | [sched/src/lib.rs](../../sched/src/lib.rs) |
 
-Regression suites: `pthreadtest` (create/join, contended mutex, condvar, TSD destructors, cleanup handlers); `smpwaketest` (lost-wake probes under SMP load); `spawnwedge` (`CLONE_PARENT_SETTID` and fork/`posix_spawn` from threads); `sigtest` futex cases (`futex_wait_restart_stress`, `futex_timed_signal_stress`, `futex_wait_bitset_signal`, wake-race; `sigtest futex N` and `sigtest futexab N` run them in loops); `sigtest stoprem` (timed waits resume the original deadline after stop/continue); `wakepolltest` (`FUTEX_WAIT_BITSET` absolute and past-deadline); `timertest futex_wait_relative_3ms`; `syscalltest` rseq cases (registration rules, `cpu_id`, abort on signal and on preemption, `SIGSEGV` on a bad signature, fork/thread/exec lifetime).
+Regression suites: `futextest` (keying, robust lists, PI hand-off, `wake_bitset`, `wake_op`, `busy_word`, `requeue_pi`, `waitv`, `waitv_error`, `waitv_limit`, `waitv_killed`, `pi_owner_killed`, `pi_unlock_killed`, `requeue_pi_owner_killed`, `key_reuse`); `pthreadtest` (create/join, contended mutex, condvar, TSD destructors, cleanup handlers); `smpwaketest` (lost-wake probes under SMP load); `spawnwedge` (`CLONE_PARENT_SETTID` and fork/`posix_spawn` from threads); `sigtest` futex cases (`futex_wait_restart_stress`, `futex_timed_signal_stress`, `futex_wait_bitset_signal`, wake-race; `sigtest futex N` and `sigtest futexab N` run them in loops); `sigtest stoprem` (timed waits resume the original deadline after stop/continue); `wakepolltest` (`FUTEX_WAIT_BITSET` absolute and past-deadline); `timertest futex_wait_relative_3ms`; `syscalltest` rseq cases (registration rules, `cpu_id`, abort on signal and on preemption, `SIGSEGV` on a bad signature, fork/thread/exec lifetime).
 
 ## See also
 

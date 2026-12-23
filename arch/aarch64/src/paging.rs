@@ -88,25 +88,10 @@ pub unsafe fn map_range(pgd_phys: *mut u64, virt: usize, phys: usize, size: usiz
 /// keep only 48 bits of the address.
 pub unsafe fn map_4k(pgd_phys: *mut u64, virt: usize, phys: usize, flags: PageDescFlags) -> bool {
     if virt >= mm::vmm::USER_VA_END && flags.contains(PageDescFlags::USER) { return false; }
-    let pgd = mm::phys_to_virt(pgd_phys as usize) as *mut u64;
-    let l0 = (virt >> 39) & 0x1FF;
-    let l1 = (virt >> 30) & 0x1FF;
-    let l2 = (virt >> 21) & 0x1FF;
     let l3 = (virt >> 12) & 0x1FF;
-
-    let p1 = match ensure_table(pgd, l0) {
+    let p3 = match leaf_table(pgd_phys, virt) {
         Ensure::Table(p) => mm::phys_to_virt(p as usize) as *mut u64,
         Ensure::Block    => return true,  // already mapped by a larger block
-        Ensure::Oom      => return false,
-    };
-    let p2 = match ensure_table(p1, l1) {
-        Ensure::Table(p) => mm::phys_to_virt(p as usize) as *mut u64,
-        Ensure::Block    => return true,
-        Ensure::Oom      => return false,
-    };
-    let p3 = match ensure_table(p2, l2) {
-        Ensure::Table(p) => mm::phys_to_virt(p as usize) as *mut u64,
-        Ensure::Block    => return true,
         Ensure::Oom      => return false,
     };
 
@@ -123,6 +108,19 @@ pub unsafe fn map_4k(pgd_phys: *mut u64, virt: usize, phys: usize, flags: PageDe
     core::arch::asm!("dsb ishst", "isb", options(nostack, preserves_flags));
 
     true
+}
+
+/// The table that holds the 4 KiB descriptor of `virt`, made if absent.
+#[inline(always)]
+unsafe fn leaf_table(pgd_phys: *mut u64, virt: usize) -> Ensure {
+    let mut t = mm::phys_to_virt(pgd_phys as usize) as *mut u64;
+    for sh in [39usize, 30] {
+        t = match ensure_table(t, (virt >> sh) & 0x1FF) {
+            Ensure::Table(p) => mm::phys_to_virt(p as usize) as *mut u64,
+            other => return other,
+        };
+    }
+    ensure_table(t, (virt >> 21) & 0x1FF)
 }
 
 /// Unmap a single 4 KiB page and invalidate its TLB entry.
@@ -323,6 +321,31 @@ pub unsafe extern "C" fn arch_map_page(
     map_4k(page_table_root as *mut u64, virt, phys, translate_flags(flags))
 }
 
+/// `arch_map_page` for `n` consecutive pages from `virt` with the frames `frames[..n]`: one walk per page table and one
+/// barrier at the end (nobody can have used a page before the caller returns to user space; see `map_4k` for why no TLBI).
+/// Returns how many were mapped (fewer: no memory for a table).
+#[no_mangle]
+pub unsafe extern "C" fn arch_map_run(page_table_root: usize, virt: usize, frames: *const usize, n: usize, flags: u64) -> usize {
+    let bits = translate_flags(flags).bits() | 0b11;
+    let mut done = 0usize;
+    while done < n {
+        let va = virt + (done << 12);
+        let first = (va >> 12) & 0x1FF;
+        let take = (512 - first).min(n - done);
+        match leaf_table(page_table_root as *mut u64, va) {
+            Ensure::Table(p) => {
+                let pt = mm::phys_to_virt(p as usize) as *mut u64;
+                for i in 0..take { pt.add(first + i).write_volatile(*frames.add(done + i) as u64 | bits); }
+            }
+            Ensure::Block => {} // already mapped by a larger block
+            Ensure::Oom => break,
+        }
+        done += take;
+    }
+    core::arch::asm!("dsb ishst", "isb", options(nostack, preserves_flags));
+    done
+}
+
 /// Stack guard pages inside the kernel image (`.bss` stacks): clear the 4 KiB
 /// leaf of `va` and broadcast-invalidate it. False, and nothing changed, if
 /// the page is not mapped by a genuine 4 KiB descriptor (a block cannot be
@@ -344,6 +367,33 @@ pub unsafe extern "C" fn arch_unmap_guard_page(root: usize, va: usize) -> bool {
         t = mm::phys_to_virt((e & 0x0000_FFFF_FFFF_F000) as usize) as *mut u64;
     }
     false
+}
+
+/// Map `pages` pages from `virt` to the physical run from `phys`; the entries are not valid yet. One walk per leaf table
+/// (2 MiB) and one barrier for all, where `arch_map_page` pays for both on every page. Returns the pages mapped, fewer
+/// only when a table could not be allocated.
+#[no_mangle]
+pub unsafe extern "C" fn arch_map_block(page_table_root: usize, virt: usize, phys: usize, pages: usize, flags: u64) -> usize {
+    let bits = translate_flags(flags).bits() | 0b11;
+    let mut done = 0;
+    while done < pages {
+        let va = virt + (done << 12);
+        let first = (va >> 12) & 0x1FF;
+        let n = (512 - first).min(pages - done);
+        match leaf_table(page_table_root as *mut u64, va) {
+            Ensure::Table(p) => {
+                let t = mm::phys_to_virt(p as usize) as *mut u64;
+                // Volatile: one 8-byte store per entry, the hardware walker may read it.
+                for i in 0..n { t.add(first + i).write_volatile((phys + ((done + i) << 12)) as u64 | bits); }
+            }
+            Ensure::Block => {} // mapped by a larger block, as in map_4k
+            Ensure::Oom => break,
+        }
+        done += n;
+    }
+    // See map_4k: publishes the entries to this CPU's next walk.
+    core::arch::asm!("dsb ishst", "isb", options(nostack, preserves_flags));
+    done
 }
 
 #[no_mangle]
@@ -465,12 +515,40 @@ pub unsafe extern "C" fn arch_free_user_page_tables(pgd_phys: usize) -> usize {
             }
             mm::buddy::free(l2_phys, 0);
             freed += 1;
+            mm::vmm::teardown_tables_point();
         }
         mm::buddy::free(l1_phys, 0);
         freed += 1;
         pgd.add(i).write(0);
     }
     freed
+}
+
+/// Count the page-table pages below the user root, from address `from` on, looking into about `max` directories in one call. `*next`:
+/// where to go on, `usize::MAX` after the last one.
+#[no_mangle]
+pub unsafe extern "C" fn arch_count_user_tables(pgd_phys: usize, from: usize, max: usize, next: *mut usize) -> usize {
+    const ADDR: u64 = 0x0000_FFFF_FFFF_F000;
+    let is_table = |e: u64| e & PageDescFlags::VALID.bits() != 0 && e & 0b10 != 0;
+    let (mut n, mut seen) = (0usize, 0usize);
+    let t0 = mm::phys_to_virt(pgd_phys) as *const u64;
+    for i in (from >> 39)..512 {
+        let e0 = t0.add(i).read();
+        if !is_table(e0) { continue; }
+        let t1 = mm::phys_to_virt((e0 & ADDR) as usize) as *const u64;
+        let j0 = if i == from >> 39 { (from >> 30) & 511 } else { 0 };
+        if j0 == 0 { n += 1; }
+        for j in j0..512 {
+            let e1 = t1.add(j).read();
+            if !is_table(e1) { continue; }
+            if seen == max { *next = i << 39 | j << 30; return n - (j == 0) as usize; }
+            seen += 1;
+            let t2 = mm::phys_to_virt((e1 & ADDR) as usize) as *const u64;
+            n += 1 + (0..512).filter(|&k| is_table(t2.add(k).read())).count();
+        }
+    }
+    *next = usize::MAX;
+    n
 }
 
 // ── arch_prune_user_tables ───────────────────────────────────────────────────

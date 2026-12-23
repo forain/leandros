@@ -123,7 +123,7 @@ pub extern "C" fn kapi_current_tgid() -> u32 { sched::current_tgid() as u32 }
 pub extern "C" fn kapi_current_euid() -> u32 { sched::current_euid() as u32 }
 /// A SIGKILL is pending on the caller's process, or the process is ending.
 #[no_mangle]
-pub extern "C" fn kapi_fatal_signal_pending() -> bool { sched::signal::fatal_signal_pending() }
+pub extern "C" fn kapi_fatal_signal_pending() -> bool { sched::signal::fatal_signal_pending_fast() }
 /// Does the caller hold Linux capability `cap` (host namespace)?
 #[no_mangle]
 pub extern "C" fn kapi_host_capable(cap: u32) -> bool { sched::caps::host_capable(cap) }
@@ -167,6 +167,10 @@ pub extern "C" fn kapi_sleep_forbidden_reason(buf: *mut u8, cap: usize) -> isize
 
 #[no_mangle]
 pub extern "C" fn kapi_phys_end() -> u64 { mm::buddy::phys_end() as u64 }
+/// Give back up to `want` clean, unmapped page-cache pages below the physical address `limit`; returns how many. Task
+/// context, no spin lock held.
+#[no_mangle]
+pub extern "C" fn kapi_page_reclaim_below(want: usize, limit: u64) -> usize { mm::pagecache::reclaim_below(want, limit as usize) }
 /// Buddy orders at or above this are refused by `kapi_page_alloc`.
 #[no_mangle]
 pub extern "C" fn kapi_max_order() -> u32 { mm::buddy::MAX_ORDER as u32 }

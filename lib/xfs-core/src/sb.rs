@@ -185,7 +185,7 @@ impl Superblock {
             return Err(bad("blocksize"));
         }
         if self.sectlog < 9
-            || self.sectlog > self.blocklog
+            || self.sectlog > self.blocklog.min(15)
             || self.sectsize != 1u16 << self.sectlog
         {
             return Err(bad("sectsize"));

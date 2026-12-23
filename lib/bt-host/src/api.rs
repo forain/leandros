@@ -17,12 +17,18 @@ pub mod status {
     pub const TIMEOUT: u8 = 9;
     pub const LINK_LOST: u8 = 10;
     pub const LOCAL_CLOSE: u8 = 11;
+    /// The user has blocked the device.
+    pub const BLOCKED: u8 = 12;
+    /// The key or settings file cannot be read, so the change is not on disk.
+    /// It is made there once the file can be read.
+    pub const NOT_SAVED: u8 = 13;
 
     pub fn name(s: u8) -> &'static str {
         match s {
             0 => "ok", 1 => "no controller", 2 => "page timeout", 3 => "authentication failed",
             4 => "refused", 5 => "security block", 6 => "no resources", 7 => "busy",
-            8 => "bad request", 9 => "timeout", 10 => "link lost", 11 => "closed", _ => "error",
+            8 => "bad request", 9 => "timeout", 10 => "link lost", 11 => "closed", 12 => "blocked",
+            13 => "not saved, the file cannot be read", _ => "error",
         }
     }
 }
@@ -38,6 +44,9 @@ pub mod op {
     pub const REMOVE: u8 = 0x13;
     pub const INFO: u8 = 0x14;
     pub const DISCONNECT: u8 = 0x15;
+    pub const CANCEL_PAIR: u8 = 0x16;
+    pub const BLOCK: u8 = 0x17;
+    pub const POWER: u8 = 0x18;
     pub const CONNECT_RESULT: u8 = 0x81;
     pub const RECV: u8 = 0x83;
     pub const CLOSED: u8 = 0x84;
@@ -53,6 +62,12 @@ pub mod dev_flags {
     pub const CONNECTED: u8 = 2;
     pub const LE: u8 = 4;
     pub const LE_RANDOM: u8 = 8;
+    /// The device did not accept the stored key; it must be removed and paired again.
+    pub const KEY_REJECTED: u8 = 16;
+    /// The user has blocked the device.
+    pub const BLOCKED: u8 = 32;
+    /// Its input reports arrive: the HID interrupt channel is open.
+    pub const INPUT: u8 = 64;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +92,10 @@ pub enum Msg {
     Remove { addr: Addr },
     Info,
     Disconnect { addr: Addr },
+    /// Closes the open PAIR requests for `addr`.
+    CancelPair { addr: Addr },
+    Block { addr: Addr, on: bool },
+    Power { on: bool },
     // btd -> client
     ConnectResult { req: u16, status: u8, cid: u16, peer_mtu: u16 },
     Recv { cid: u16, data: Vec<u8> },
@@ -106,6 +125,9 @@ impl Msg {
             Msg::Remove { addr } => { out.push(op::REMOVE); out.extend_from_slice(&addr.0); }
             Msg::Info => out.push(op::INFO),
             Msg::Disconnect { addr } => { out.push(op::DISCONNECT); out.extend_from_slice(&addr.0); }
+            Msg::CancelPair { addr } => { out.push(op::CANCEL_PAIR); out.extend_from_slice(&addr.0); }
+            Msg::Block { addr, on } => { out.push(op::BLOCK); out.extend_from_slice(&addr.0); out.push(*on as u8); }
+            Msg::Power { on } => { out.push(op::POWER); out.push(*on as u8); }
             Msg::ConnectResult { req, status, cid, peer_mtu } => {
                 out.push(op::CONNECT_RESULT); w16(out, *req); out.push(*status); w16(out, *cid); w16(out, *peer_mtu);
             }
@@ -148,6 +170,9 @@ impl Msg {
             op::REMOVE => { need(6)?; Msg::Remove { addr: addr(0) } }
             op::INFO => Msg::Info,
             op::DISCONNECT => { need(6)?; Msg::Disconnect { addr: addr(0) } }
+            op::CANCEL_PAIR => { need(6)?; Msg::CancelPair { addr: addr(0) } }
+            op::BLOCK => { need(7)?; Msg::Block { addr: addr(0), on: p[6] != 0 } }
+            op::POWER => { need(1)?; Msg::Power { on: p[0] != 0 } }
             op::CONNECT_RESULT => { need(7)?; Msg::ConnectResult { req: le16(p, 0), status: p[2], cid: le16(p, 3), peer_mtu: le16(p, 5) } }
             op::RECV => { need(2)?; Msg::Recv { cid: le16(p, 0), data: p[2..].to_vec() } }
             op::CLOSED => { need(3)?; Msg::Closed { cid: le16(p, 0), reason: p[2] } }
@@ -185,5 +210,47 @@ impl FrameBuf {
         let m = Msg::decode(&self.buf[2..2 + len]);
         self.buf.drain(..2 + len);
         Some(m)
+    }
+}
+
+/// Frames waiting for one client. btd writes what the socket takes and keeps
+/// the rest here; a client that does not read long enough is disconnected.
+#[derive(Default)]
+pub struct OutQueue {
+    buf: Vec<u8>,
+    /// Bytes at the front of `buf` that are already written.
+    done: usize,
+}
+
+impl OutQueue {
+    /// Bytes that may wait: several times the longest device list.
+    pub const LIMIT: usize = 256 * 1024;
+
+    pub fn is_empty(&self) -> bool { self.done == self.buf.len() }
+    pub fn len(&self) -> usize { self.buf.len() - self.done }
+    /// Appends one frame; false (nothing queued) when the limit is reached.
+    #[must_use]
+    pub fn push(&mut self, m: &Msg) -> bool {
+        let start = self.buf.len();
+        m.encode(&mut self.buf);
+        if self.len() > Self::LIMIT { self.buf.truncate(start); return false; }
+        true
+    }
+    /// Hands the waiting bytes to `write` (returns how many it took) until it
+    /// takes none or nothing waits. Err: what `write` reported.
+    pub fn flush<E>(&mut self, mut write: impl FnMut(&[u8]) -> Result<usize, E>) -> Result<(), E> {
+        while !self.is_empty() {
+            let n = write(&self.buf[self.done..])?;
+            if n == 0 { break; }
+            self.done = (self.done + n).min(self.buf.len());
+        }
+        if self.is_empty() {
+            self.buf.clear();
+            self.done = 0;
+        } else if self.done > Self::LIMIT / 4 {
+            self.buf.drain(..self.done);
+            self.done = 0;
+        }
+        Ok(())
     }
 }

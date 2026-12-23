@@ -3,8 +3,8 @@
 //! `fscore::serve` now; this file only maps trait calls onto `xfs-core`.
 use super::*;
 use fscore::{
-    Attr, DirKind, DirSink, Entry, Errno, FsFeatures, FsInfo, Gen, Ino, StatFs, WritePolicy, XattrNs,
-    TTL_FOREVER, R,
+    Attr, Cx, DirKind, DirSink, Entry, Errno, Fh, FsFeatures, FsInfo, Gen, Ino, NewNode, OpenFlags, PostAttrs, RenameFlags, StatFs,
+    WritePolicy, XattrNs, TTL_FOREVER, R,
 };
 
 const SGI_ACL_FILE: &[u8] = b"SGI_ACL_FILE";
@@ -13,10 +13,9 @@ const ATTR_BAD: u8 = ATTR_PARENT | ATTR_INCOMPLETE;
 
 pub(crate) struct XfsFs {
     m: Arc<XMount>,
-    /// Recently listed directories keyed by inode (cookie = entry index + 1): a getdents sequence
-    /// reads the on-disk directory once, not once per buffer, and one directory being listed does
-    /// not evict another's snapshot (cookie 0 refreshes). Small LRU, most recent last.
-    dents: Mutex<Vec<(u64, Arc<Vec<xfs_core::read::DirEnt>>)>>,
+    /// The block maps of recently listed directories keyed by inode: a getdents sequence checks the map once, not once per
+    /// buffer (read-only mounts, the directory does not change). Small LRU, most recent last.
+    dirs: Mutex<Vec<(u64, Arc<ExtentMap>)>>,
     /// Parsed inodes the page-cache fills read through (one `read_run` per readahead run: the kernel's
     /// generic read path calls it per run, not once per read). The volume is read-only and fenced, so an
     /// inode never changes while mounted; cleared by drop_caches. Small LRU, most recent last.
@@ -24,9 +23,12 @@ pub(crate) struct XfsFs {
 }
 
 impl XfsFs {
-    pub(crate) fn new(m: &Arc<XMount>) -> XfsFs { XfsFs { m: m.clone(), dents: Mutex::new(Vec::new()), runs: Mutex::new(Vec::new()) } }
+    pub(crate) fn new(m: &Arc<XMount>) -> XfsFs { XfsFs { m: m.clone(), dirs: Mutex::new(Vec::new()), runs: Mutex::new(Vec::new()) } }
     fn mount(&self) -> R<Arc<XMount>> { Ok(self.m.clone()) }
+    fn rw(&self) -> R<&rw::Rw> { self.m.rw.as_ref().ok_or(fscore::EROFS) }
     fn run_inode(&self, ino: Ino) -> R<Arc<Inode>> {
+        // a read-write mount frees inodes and gives their numbers out again: only the snapshot cache follows that
+        if self.m.rw.is_some() { return self.m.iget(ino.0).map_err(|e| Errno(-e)); }
         if let Some(e) = self.runs.lock().iter().find(|e| e.0 == ino.0) { return Ok(e.1.clone()); }
         let ip = self.m.iget(ino.0).map_err(|e| Errno(-e))?;
         let mut g = self.runs.lock();
@@ -36,13 +38,17 @@ impl XfsFs {
     }
 }
 
-/// The attributes of `ip`. On a read-write mount an attribute fork outside the inode is read as the log sees it, with the
+/// Most bytes of attribute names one listing collects. A buffer for them is 64 KiB at most; there is room for names that the caller
+/// may not see.
+const LIST_MAX: usize = 1 << 20;
+
+/// The attributes of `ip` with their values, when they have to come from the log writer (None: read the volume). On a read-write mount an attribute fork outside the inode is read as the log sees it, with the
 /// inode, under the transaction mutex: its home blocks are stale until the log pushes them, and a stale ACL or file
 /// capability would keep granting what a chmod or chown just took away.
-fn attrs(m: &XMount, ip: &Inode) -> R<Vec<xfs_core::read::AttrEnt>> {
+fn attrs(m: &XMount, ip: &Inode) -> R<Option<Vec<xfs_core::read::AttrEnt>>> {
     if let Some(rw) = &m.rw {
         if ip.d.has_attr_fork() && ip.d.aformat != xfs_core::inode::FMT_LOCAL {
-            let r = rw.locked(true, |g| {
+            return rw.locked(true, |g| {
                 let Some(xl) = g.as_ref() else { return Err(fscore::EIO) };
                 match xfs_log::attr::attr_list(xl, ip.ino) {
                     Ok(v) => Ok(Some(v.into_iter().map(|a| xfs_core::read::AttrEnt { name: a.name, value: a.value, flags: a.flags }).collect())),
@@ -50,17 +56,16 @@ fn attrs(m: &XMount, ip: &Inode) -> R<Vec<xfs_core::read::AttrEnt>> {
                     Err(LogError::Unsupported(_)) => Ok(None),
                     Err(e) => Err(Errno(xfs_log::ops_ns::errno(&e))),
                 }
-            }).map_err(|e| Errno(-e))??;
-            if let Some(v) = r { return Ok(v); }
+            }).map_err(|e| Errno(-e))?;
         }
     }
-    m.fs.attr_list(ip).map_err(ferr)
+    Ok(None)
 }
 
 fn ferr(e: Error) -> Errno { Errno(-errno_of(e)) }
 fn ns_of(t: xfs_core::inode::Timestamp) -> i64 { t.sec.saturating_mul(1_000_000_000).saturating_add(t.nsec as i64) }
 
-fn attr_of(m: &XMount, ip: &Inode) -> Attr {
+pub(crate) fn attr_of(m: &XMount, ip: &Inode) -> Attr {
     let d = &ip.d;
     let rdev = if matches!(d.mode & S_IFMT, 0o020000 | 0o060000) {
         let (ma, mi) = ip.rdev(&m.fs.sb);
@@ -74,31 +79,42 @@ fn attr_of(m: &XMount, ip: &Inode) -> Attr {
     }
 }
 
-fn entry_of(m: &XMount, ip: &Inode) -> Entry {
+pub(crate) fn entry_of(m: &XMount, ip: &Inode) -> Entry {
     let attr = attr_of(m, ip);
     Entry { ino: Ino(ip.ino), gen: Gen(attr.gen), attr, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER }
 }
 
-fn dirkind(ftype: u8) -> DirKind {
+pub(crate) fn dirkind(ftype: u8) -> DirKind {
     match ftype { 1 => DirKind::Reg, 2 => DirKind::Dir, 3 => DirKind::Chr, 4 => DirKind::Blk, 5 => DirKind::Fifo,
                   6 => DirKind::Sock, 7 => DirKind::Lnk, _ => DirKind::Unknown }
 }
 
-/// The on-disk attribute that holds (`ns`, `name`) and how a value is turned into the wire form.
-fn want_attr(at: &xfs_core::read::AttrEnt, ns: XattrNs, name: &[u8]) -> bool {
-    if at.flags & ATTR_BAD != 0 { return false; }
-    let root = at.flags & ATTR_ROOT != 0;
-    let sec = at.flags & ATTR_SECURE != 0;
-    let acl = root && (at.name == SGI_ACL_FILE || at.name == SGI_ACL_DEFAULT);
+/// The namespace flags and the name that (`ns`, `name`) has on the volume; None: such an attribute does not exist.
+fn disk_name(ns: XattrNs, name: &[u8]) -> Option<(u8, &[u8])> {
     match ns {
-        XattrNs::User => !root && !sec && at.name == name,
-        XattrNs::Security => sec && at.name == name,
-        XattrNs::Trusted => root && !acl && at.name == name,
-        XattrNs::System => {
-            root && ((name == b"posix_acl_access" && at.name == SGI_ACL_FILE)
-                  || (name == b"posix_acl_default" && at.name == SGI_ACL_DEFAULT))
-        }
+        XattrNs::User => Some((0, name)),
+        XattrNs::Security => Some((ATTR_SECURE, name)),
+        XattrNs::Trusted => (name != SGI_ACL_FILE && name != SGI_ACL_DEFAULT).then_some((ATTR_ROOT, name)),
+        XattrNs::System => match name {
+            b"posix_acl_access" => Some((ATTR_ROOT, SGI_ACL_FILE)),
+            b"posix_acl_default" => Some((ATTR_ROOT, SGI_ACL_DEFAULT)),
+            _ => None,
+        },
     }
+}
+
+/// Add the full name of an attribute to a listxattr answer.
+fn list_name(out: &mut Vec<u8>, flags: u8, name: &[u8]) -> Result<()> {
+    if flags & ATTR_BAD != 0 { return Ok(()); }
+    let full;
+    let n: &[u8] = if flags & ATTR_ROOT != 0 && name == SGI_ACL_FILE { b"system.posix_acl_access" }
+        else if flags & ATTR_ROOT != 0 && name == SGI_ACL_DEFAULT { b"system.posix_acl_default" }
+        else { match xattr_full_name(flags, name) { Some(f) => { full = f; &full }, None => return Ok(()) } };
+    if out.len() + n.len() + 1 > LIST_MAX { return Err(Error::Unsupported("too many attribute names")); }
+    out.try_reserve(n.len() + 1).map_err(|_| Error::NoMemory)?;
+    out.extend_from_slice(n);
+    out.push(0);
+    Ok(())
 }
 
 impl fscore::SuperOps for XfsFs {
@@ -106,7 +122,8 @@ impl fscore::SuperOps for XfsFs {
         FsInfo {
             magic: XFS_SUPER_MAGIC as u32, name: "xfs",
             features: FsFeatures(if self.m.rw.is_some() { 0 } else { FsFeatures::RDONLY } | FsFeatures::XATTR | FsFeatures::ACL | FsFeatures::EXPORT | FsFeatures::BIGINO | FsFeatures::PCREAD),
-            wpolicy: WritePolicy::Through, blksize: BLOCK as u32, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255,
+            // `Back` on a read-write mount: the periodic flusher and umount call `sync_fs`. No page is ever dirty yet.
+            wpolicy: if self.m.rw.is_some() { WritePolicy::Back } else { WritePolicy::Through }, blksize: BLOCK as u32, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255,
         }
     }
     fn root(&self) -> Ino { self.mount().map(|m| Ino(m.fs.sb.rootino)).unwrap_or(Ino(0)) }
@@ -130,20 +147,45 @@ impl fscore::SuperOps for XfsFs {
     }
     fn sync_fs(&self, wait: bool) -> R<()> {
         match &self.m.rw {
-            // everything committed goes to the log, durably (the periodic flusher and the generic sync(2) path are lane W3)
-            Some(rw) if wait => rw.force().map_err(|e| Errno(-e)),
-            _ => Ok(()),
+            // everything committed goes to the log, durably (sync(2), syncfs, reboot, remount read-only)
+            Some(rw) if wait => names::force(rw),
+            // the periodic flusher: free what is no longer held, log what nobody synced for a while
+            Some(rw) => names::tick(&self.m, rw),
+            None => Ok(()),
         }
     }
+    fn bind_serve(&self, serve: alloc::sync::Weak<dyn core::any::Any + Send + Sync>) { if let Some(rw) = &self.m.rw { rw.names.pages.bind(serve); } }
+    /// Remount read-only and reboot. An unlinked file that is still open would have to be freed later, on a mount that must not
+    /// write any more: EBUSY.
+    fn finish(&self) -> R<()> {
+        let Some(rw) = &self.m.rw else { return Ok(()) };
+        // after a shutdown nothing can be freed any more: EIO, not "busy"
+        if rw.state.is_shutdown() { return Err(fscore::EIO); }
+        if !names::reap_all(&self.m, rw, false) { return Err(fscore::EBUSY); }
+        names::force(rw)
+    }
     fn trait_mutations(&self) -> bool { self.m.rw.is_some() }
-    fn shutdown(&self) { if let Some(rw) = &self.m.rw { rw::end(rw); } }
+    fn direct_open(&self) -> bool { true }
+    fn shutdown(&self) {
+        if let Some(rw) = &self.m.rw {
+            let _whole = kenv::Finish::new();
+            names::reap_all(&self.m, rw, true); // what is left keeps the log dirty (`rw::end`)
+            rw::end(rw);
+        }
+    }
     fn drop_block_caches(&self) { self.drop_block_caches_counted(); }
     fn drop_block_caches_counted(&self) -> (usize, usize) {
+        let dirs = core::mem::take(&mut *self.dirs.lock()); drop(dirs);
         let mut r = self.runs.lock(); let nr = r.len(); r.clear(); drop(r);
+        let nr = nr + self.m.rw.as_ref().map_or(0, |rw| rw.names.drop_dirs());
         { self.m.fs.forget_verified(); (self.m.fs.dev().drop_cache() + nr + self.m.drop_icache(), 0) }
     }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
         let m = self.mount()?;
+        if let Some(rw) = &m.rw {
+            // a number from outside: the home inode btree does not know what is new or freed
+            if !rw.read(|xl| xfs_log::ops_ns::inode_allocated(xl, ino.0)).map_err(|e| Errno(-e))? { return Err(fscore::ESTALE); }
+        }
         let ip = m.iget(ino.0).map_err(|e| if e == EIO { fscore::ESTALE } else { Errno(-e) })?;
         if ip.d.gen != gen.0 || ip.d.nlink == 0 { return Err(fscore::ESTALE); }
         Ok(attr_of(&m, &ip))
@@ -153,6 +195,7 @@ impl fscore::SuperOps for XfsFs {
 impl fscore::InodeOps for XfsFs {
     fn lookup(&self, dir: Ino, name: &[u8], _cx: &fscore::Cx) -> R<Entry> {
         let m = self.mount()?;
+        if let Some(rw) = &m.rw { return names::lookup(&m, rw, dir.0, name).map(|ip| entry_of(&m, &ip)); }
         let dp = m.iget(dir.0).map_err(|e| Errno(-e))?;
         let ent = m.fs.lookup(&dp, name).map_err(ferr)?.ok_or(fscore::ENOENT)?;
         let ip = m.iget(ent.ino).map_err(|e| Errno(-e))?;
@@ -163,7 +206,17 @@ impl fscore::InodeOps for XfsFs {
         let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
         Ok(attr_of(&m, &ip))
     }
-    fn setattr(&self, ino: Ino, sa: &fscore::SetAttr, _cx: &fscore::Cx) -> R<Attr> {
+    /// A pin is an open without a handle: an inode that loses its last name meanwhile stays until the unpin. A kill waits until
+    /// the task has given it back.
+    fn pin_inode(&self, ino: Ino, gen: Gen) -> R<bool> {
+        let Some(rw) = &self.m.rw else { return Ok(false) };
+        kenv::must_finish(true);
+        let r = names::open(&self.m, rw, ino.0, Some(gen.0)).map(|_| true);
+        if r.is_err() { kenv::must_finish(false); }
+        r
+    }
+    fn unpin_inode(&self, ino: Ino) { if let Some(rw) = &self.m.rw { names::close(&self.m, rw, ino.0); kenv::must_finish(false); } }
+    fn setattr(&self, ino: Ino, sa: &fscore::SetAttr, cx: &fscore::Cx) -> R<Attr> {
         // The caller's rights (ownership, CAP_FOWNER/CAP_CHOWN, the set-gid rule of chmod, write access for UTIME_NOW) are checked
         // by the generic serve layer before this call; the library applies the change and the set-id kill of a chown.
         use fscore::sa;
@@ -174,13 +227,15 @@ impl fscore::InodeOps for XfsFs {
         let now = kenv::realtime();
         let at = |ns: i64| (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000) as u32);
         let chown = sa.mask & (sa::UID | sa::GID) != 0;
+        // The bits that a call drops come from the file's present mode, not from the one the caller saw.
+        let drops = cx._rsvd & fscore::types::CX_KILLPRIV != 0 && sa.mask & !sa::IF_SAME == sa::MODE;
         let a = xfs_log::ops_ns::SetAttr {
-            mode: (sa.mask & sa::MODE != 0).then_some((sa.mode & 0o7777) as u16),
+            mode: (sa.mask & sa::MODE != 0 && !drops && !chown).then_some((sa.mode & 0o7777) as u16),
             uid: (sa.mask & sa::UID != 0).then_some(sa.uid),
             gid: (sa.mask & sa::GID != 0).then_some(sa.gid),
             atime: if sa.mask & sa::ATIME_NOW != 0 { Some(now) } else if sa.mask & sa::ATIME != 0 { Some(at(sa.atime_ns)) } else { None },
             mtime: if sa.mask & sa::MTIME_NOW != 0 { Some(now) } else if sa.mask & sa::MTIME != 0 { Some(at(sa.mtime_ns)) } else { None },
-            kill_suid: chown,
+            kill_suid: chown || drops,
             ..Default::default()
         };
         let cfg = xfs_log::ops_ns::NsCfg { read_only: false };
@@ -188,6 +243,8 @@ impl fscore::InodeOps for XfsFs {
             // The change can be several transactions (capability, ACL, inode). Whatever happened, the snapshot readers see goes
             // before the mutex does: after an error too, because an earlier step may be committed.
             let r = (|| {
+                names::live(xl, ino.0)?;
+                names::as_seen(xl, ino.0, sa)?;
                 if chown {
                     // a changed owner removes the file capabilities (Linux does it in the same operation)
                     match xfs_log::ops_ns::xattr_get(xl, ino.0, b"security.capability") {
@@ -208,68 +265,89 @@ impl fscore::InodeOps for XfsFs {
     }
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let m = self.mount()?;
-        let cached = if cookie == 0 { None } else { self.dents.lock().iter().find(|c| c.0 == dir.0).map(|c| c.1.clone()) };
-        let ents = match cached {
+        if let Some(rw) = &m.rw { return names::readdir(rw, dir.0, cookie, sink); }
+        let ip = m.iget(dir.0).map_err(|e| Errno(-e))?;
+        let cached = self.dirs.lock().iter().find(|c| c.0 == dir.0).map(|c| c.1.clone());
+        let map = match cached {
             Some(v) => v,
             None => {
-                let ip = m.iget(dir.0).map_err(|e| Errno(-e))?;
-                let v = Arc::new(m.fs.readdir(&ip).map_err(ferr)?);
-                let mut g = self.dents.lock();
-                g.retain(|c| c.0 != dir.0);
-                if g.len() >= 16 { g.remove(0); }
+                let v = Arc::new(m.fs.dir_map(&ip).map_err(ferr)?);
+                let mut g = self.dirs.lock();
+                let old = if g.len() >= 16 { Some(g.remove(0)) } else { None };
                 g.push((dir.0, v.clone()));
+                drop(g);
+                drop(old);
                 v
             }
         };
-        let mut i = cookie as usize;
-        while i < ents.len() {
-            let en = &ents[i];
-            if !sink.push(&en.name, Ino(en.ino), dirkind(en.ftype), (i + 1) as u64, None) { break; }
-            i += 1;
-        }
-        Ok(())
+        // the cookie is the place behind an entry
+        m.fs.readdir_from(&ip, &map, cookie, |en, behind| sink.push(en.name, Ino(en.ino), dirkind(en.ftype), behind, None)).map_err(ferr)
     }
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
         let m = self.mount()?;
         let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
         if !ip.d.is_symlink() { return Err(fscore::EINVAL); }
-        *out = m.fs.readlink(&ip).map_err(ferr)?;
+        *out = match &m.rw {
+            // a target in the inode is in the snapshot; one in a block may not be home yet
+            Some(rw) if ip.d.format != xfs_core::inode::FMT_LOCAL => names::readlink(rw, ino.0)?,
+            _ => m.fs.readlink(&ip).map_err(ferr)?,
+        };
         Ok(())
     }
-    fn create(&self, _: Ino, _: &[u8], _: fscore::NewNode<'_>, _: u32, _: &fscore::Cx) -> R<Entry> { Err(fscore::EROFS) }
-    fn link(&self, _: Ino, _: Ino, _: &[u8], _: &fscore::Cx) -> R<Entry> { Err(fscore::EROFS) }
-    fn unlink(&self, _: Ino, _: &[u8], _: bool, _: &fscore::Cx) -> R<()> { Err(fscore::EROFS) }
-    fn rename(&self, _: Ino, _: &[u8], _: Ino, _: &[u8], _: fscore::RenameFlags, _: &fscore::Cx) -> R<()> { Err(fscore::EROFS) }
+    fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> { self.create_x(dir, name, n, mode, cx).map(|r| r.0) }
+    fn create_x(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<(Entry, PostAttrs)> {
+        let rw = self.rw()?;
+        // an unnamed file is opened for writing, which this mount cannot do yet
+        if matches!(n, NewNode::Tmpfile) { return Err(fscore::EROFS); }
+        names::create(&self.m, rw, dir.0, name, n, mode, cx)
+    }
+    /// Opening the new file for writing would fail (see `open_gen`): refused before the name exists.
+    fn create_open(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>)> {
+        self.create_open_x(dir, name, mode, flags, cx).map(|(e, h, _)| (e, h))
+    }
+    fn create_open_x(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>, PostAttrs)> {
+        if flags as u64 & O_ACCMODE != 0 { return Err(fscore::EROFS); }
+        self.create_x(dir, name, NewNode::Reg, mode, cx).map(|(e, pa)| (e, None, pa))
+    }
+    fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> { self.link_x(ino, dir, name, cx).map(|r| r.0) }
+    fn link_x(&self, ino: Ino, dir: Ino, name: &[u8], _: &Cx) -> R<(Entry, PostAttrs)> { names::link(&self.m, self.rw()?, ino.0, dir.0, name) }
+    fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<()> { self.unlink_x(dir, name, rmdir, cx).map(|_| ()) }
+    fn unlink_x(&self, dir: Ino, name: &[u8], rmdir: bool, _: &Cx) -> R<PostAttrs> { names::unlink(&self.m, self.rw()?, dir.0, name, rmdir) }
+    fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> { self.rename_x(od, on, nd, nn, f, cx).map(|_| ()) }
+    fn rename_x(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, _: &Cx) -> R<PostAttrs> {
+        names::rename(&self.m, self.rw()?, od.0, on, nd.0, nn, f)
+    }
 
     fn xattr_get(&self, ino: Ino, ns: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> {
         let m = self.mount()?;
         let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
         if ip.d.forkoff == 0 { return Err(fscore::ENODATA); }
-        let attrs = attrs(&m, &ip)?;
-        for at in attrs.iter().filter(|a| want_attr(a, ns, name)) {
-            let v = if ns == XattrNs::System { fscore::acl::sgi_to_posix_max(&at.value, fscore::acl::SGI_MAX_V5)? } else { at.value.clone() };
-            out.clear();
-            out.extend_from_slice(&v);
-            return Ok(v.len());
-        }
-        Err(fscore::ENODATA)
+        let Some((flags, name)) = disk_name(ns, name) else { return Err(fscore::ENODATA) };
+        let v = match attrs(&m, &ip)? {
+            Some(l) => l.into_iter().find(|a| a.flags & (ATTR_ROOT | ATTR_SECURE | ATTR_BAD) == flags && a.name == name).map(|a| a.value),
+            None => m.fs.attr_get(&ip, flags, name).map_err(ferr)?,
+        };
+        let v = v.ok_or(fscore::ENODATA)?;
+        *out = if ns == XattrNs::System { fscore::acl::sgi_to_posix_max(&v, fscore::acl::SGI_MAX_V5)? } else { v };
+        Ok(out.len())
     }
     fn xattr_list(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
         let m = self.mount()?;
         let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
         if ip.d.forkoff == 0 { return Ok(()); }
-        for at in attrs(&m, &ip)? {
-            if at.flags & ATTR_BAD != 0 { continue; }
-            if at.flags & ATTR_ROOT != 0 && at.name == SGI_ACL_FILE { out.extend_from_slice(b"system.posix_acl_access\0"); continue; }
-            if at.flags & ATTR_ROOT != 0 && at.name == SGI_ACL_DEFAULT { out.extend_from_slice(b"system.posix_acl_default\0"); continue; }
-            let Some(full) = xattr_full_name(at.flags, &at.name) else { continue };
-            out.extend_from_slice(&full);
-            out.push(0);
-        }
-        Ok(())
+        let r = match attrs(&m, &ip)? {
+            Some(l) => l.iter().try_for_each(|a| list_name(out, a.flags, &a.name)),
+            None => m.fs.attr_names(&ip, |name, flags| list_name(out, flags, name)),
+        };
+        r.map_err(|e| if matches!(e, Error::Unsupported(_)) { fscore::errno::E2BIG } else { ferr(e) })
     }
-    fn xattr_set(&self, _: Ino, _: XattrNs, _: &[u8], _: &[u8], _: u32) -> R<()> { Err(fscore::EROFS) }
-    fn xattr_remove(&self, _: Ino, _: XattrNs, _: &[u8]) -> R<()> { Err(fscore::EROFS) }
+    fn xattr_set(&self, ino: Ino, ns: XattrNs, name: &[u8], v: &[u8], flags: u32) -> R<()> {
+        self.xattr_change(ino, ns, name, Some(v), flags, &fscore::SetAttr::default())
+    }
+    fn xattr_remove(&self, ino: Ino, ns: XattrNs, name: &[u8]) -> R<()> { self.xattr_change(ino, ns, name, None, 0, &fscore::SetAttr::default()) }
+    fn xattr_change(&self, ino: Ino, ns: XattrNs, name: &[u8], v: Option<&[u8]>, flags: u32, seen: &fscore::SetAttr) -> R<()> {
+        names::xattr(&self.m, self.rw()?, ino.0, ns, name, v.map(|v| (v, flags)), seen)
+    }
     fn acl_codec(&self) -> fscore::AclCodec { fscore::AclCodec::SgiAcl }
 }
 
@@ -277,15 +355,22 @@ impl fscore::FileOps for XfsFs {
     /// A read-write mount forces the log and flushes the device: a setattr that was acknowledged before this call is durable
     /// when it returns (there is no data write path yet, so the log is all there is to force).
     fn fsync(&self, _: Ino, _: fscore::Fh, _: bool) -> R<()> {
-        match &self.m.rw { Some(rw) => rw.force().map_err(|e| Errno(-e)), None => Ok(()) }
+        match &self.m.rw { Some(rw) => names::force(rw), None => Ok(()) }
     }
-    /// A read-write mount opens regular files for reading only: writing is not wired yet (EROFS).
-    fn open(&self, ino: Ino, flags: u32, _cx: &fscore::Cx) -> R<(fscore::Fh, fscore::OpenFlags)> {
-        if self.m.rw.is_some() && flags as u64 & O_ACCMODE != 0 && !self.m.iget(ino.0).map_err(|e| Errno(-e))?.d.is_dir() {
-            return Err(fscore::EROFS);
+    fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> { self.open_gen(ino, flags, None, cx) }
+    /// A read-write mount opens regular files for reading only: writing is not wired yet (EROFS). It counts the opens of an
+    /// inode, so that one without links is freed at its last close.
+    fn open_gen(&self, ino: Ino, flags: u32, gen: Option<u32>, _: &Cx) -> R<(Fh, OpenFlags)> {
+        if let Some(rw) = &self.m.rw {
+            let ip = names::open(&self.m, rw, ino.0, gen)?;
+            if flags as u64 & O_ACCMODE != 0 && !ip.d.is_dir() {
+                names::close(&self.m, rw, ino.0);
+                return Err(fscore::EROFS);
+            }
         }
         Ok(Default::default())
     }
+    fn release(&self, ino: Ino, _: Fh) { if let Some(rw) = &self.m.rw { names::close(&self.m, rw, ino.0); } }
     fn fallocate(&self, _: Ino, _: u32, _: u64, _: u64) -> R<()> { Err(fscore::EROFS) }
 }
 
@@ -294,4 +379,5 @@ impl fscore::AddressSpaceOps for XfsFs {
         let ip = self.run_inode(ino)?;
         self.m.fs.read_file(&ip, off, buf).map_err(ferr)
     }
+    fn cur_size(&self, ino: Ino) -> Option<R<u64>> { Some(fscore::InodeOps::getattr(self, ino).map(|a| a.size)) }
 }

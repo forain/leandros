@@ -4,8 +4,8 @@
 //! regular-file data lives in the shared page cache under `WritePolicy::Memory` (the pages are the
 //! data: dirty forever, never written back, never reclaimed). Requests go through
 //! `fscore::serve::Serve`, so permission, sticky, ACL, xattr-namespace and rename rules are the
-//! generic Linux ones of `serve/mutate.rs`; this file only stores. Selected by the kernel command
-//! line knob `tmpfs.memfs=1` (off by default; the old tmpfs stays). See docs/design/fscore-memfs.md.
+//! generic Linux ones of `serve/mutate.rs`; this file only stores. On by default; `tmpfs.memfs=0` on
+//! the kernel command line goes back to the old tmpfs in the VFS. See docs/design/fscore-memfs.md.
 #![no_std]
 extern crate alloc;
 
@@ -41,11 +41,29 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 /// `memfd.memfs=1`: memfd_create on the anonymous-file instance. Default OFF: measured slower than the VMO pool
 /// (docs/design/fscore-memfs.md, lane memfs2c) until the page-cache fault path catches up.
 static MEMFD_ON: AtomicBool = AtomicBool::new(false);
+/// `tmpfs.builtin=`: which of the tmpfs trees that exist from boot are memfs instances ([`BUILTIN_TMP`] and so on). Default
+/// none: they stay on the VFS pool until this has been through the full test run.
+static BUILTIN: AtomicU32 = AtomicU32::new(0);
+pub const BUILTIN_TMP: u32 = 1;
+pub const BUILTIN_SHM: u32 = 2;
+pub const BUILTIN_RUN: u32 = 4;
 
-/// Read the `tmpfs.memfs=` knob from the kernel command line.
+/// The value of `tmpfs.builtin=`: a comma list of `tmp`, `shm` and `run`, or `all`; anything else is ignored.
+fn parse_builtin(v: &str) -> u32 {
+    v.split(',').fold(0, |m, w| m | match w {
+        "tmp" => BUILTIN_TMP, "shm" => BUILTIN_SHM, "run" => BUILTIN_RUN,
+        "1" | "all" => BUILTIN_TMP | BUILTIN_SHM | BUILTIN_RUN,
+        _ => 0,
+    })
+}
+/// The built-in trees that are to be memfs instances (0 while memfs is off).
+pub fn builtin() -> u32 { if enabled() { BUILTIN.load(Ordering::Relaxed) } else { 0 } }
+
+/// Read the `tmpfs.memfs=`, `memfd.memfs=` and `tmpfs.builtin=` knobs from the kernel command line.
 pub fn set_cmdline(cmdline: &str) {
     for t in cmdline.split_ascii_whitespace() {
         if let Some(v) = t.strip_prefix("memfd.memfs=") { MEMFD_ON.store(!(v == "0" || v == "off"), Ordering::Relaxed); }
+        if let Some(v) = t.strip_prefix("tmpfs.builtin=") { BUILTIN.store(parse_builtin(v), Ordering::Relaxed); }
         if let Some(v) = t.strip_prefix("tmpfs.memfs=") { ENABLED.store(!(v == "0" || v == "off"), Ordering::Relaxed); }
     }
 }
@@ -192,6 +210,7 @@ const SEAL_SHRINK: u32 = 2;
 const SEAL_GROW: u32 = 4;
 const SEAL_WRITE: u32 = 8;
 const SEAL_FUTURE_WRITE: u32 = 0x10;
+const SEAL_EXEC: u32 = 0x20;
 const SEAL_KNOWN: u32 = 0x3f;
 
 fn gen_of(ino: u64) -> u32 { ((ino as u32) ^ ((ino >> 32) as u32)) | 1 }
@@ -217,6 +236,8 @@ impl St {
         let n = self.nodes.get(&ino)?;
         let mut a = n.attr;
         if a.kind() == S_IFREG { a.blocks = n.ext.n * 8; }
+        // Said here, the attributes are cached as they are; else every first use of an inode asks for the ACL as well.
+        if n.xattrs.is_empty() { a.attributes |= ATTR_NO_ACL; }
         Some(a)
     }
     fn entry(&self, ino: u64) -> Entry {
@@ -342,6 +363,9 @@ impl St {
     }
 }
 
+/// Bits `a..=b` (both below 64).
+fn bits(a: u64, b: u64) -> u64 { (u64::MAX >> (63 - (b - a))) << a }
+
 fn check_name(name: &[u8]) -> R<()> {
     if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') { return Err(EINVAL); }
     if name.len() > NAME_MAX { return Err(ENAMETOOLONG); }
@@ -368,305 +392,10 @@ impl MemFs {
         let mode = S_IFDIR | o.mode.unwrap_or(0o1777) as u32;
         let r = st.mk(mode, 1, uid, gid, 0);
         debug_assert_eq!(r, 1);
-        Arc::new(MemFs { st: Mutex::new(st), port: AtomicU32::new(0), ro: AtomicBool::new(false), anon: AtomicBool::new(false), sb: Once::new(), maps: Mappings::new() })
+        Arc::new(MemFs { st: Mutex::new(st), port: AtomicU32::new(0), ro: AtomicBool::new(false), anon: AtomicBool::new(false), sb: Once::new(), maps: Mappings::counted() })
     }
-    pub fn set_port(&self, p: u32) { self.port.store(p, Ordering::Relaxed); }
-    /// A read-only mount refuses every mutation with EROFS (`ro` mount flag, remount).
-    fn rw(&self) -> R<()> { if self.ro.load(Ordering::Relaxed) { Err(EROFS) } else { Ok(()) } }
-    fn sbid(&self) -> Option<SbId> {
-        if let Some(s) = self.sb.get() { return Some(*s); }
-        let p = self.port.load(Ordering::Relaxed);
-        if p == 0 { return None; }
-        let s = fscore::fast::sb_bound(p)?;
-        self.sb.call_once(|| s);
-        Some(s)
-    }
-    fn fm(&self) -> Option<Fm<'_>> {
-        Some(Fm { store: &KSTORE, aops: self, maps: &self.maps, sb: self.sbid()?, policy: WritePolicy::Memory })
-    }
-    fn key(&self, ino: u64) -> Option<u64> { fscore::fast::key_of(self.sbid()?, ino) }
-    fn drop_keys(&self, keys: &[u64]) {
-        for &i in keys { if let Some(k) = self.key(i) { KSTORE.drop_file(k); } }
-    }
-    fn io_of(&self, ino: Ino) -> R<Arc<RwLock<()>>> {
-        self.st.lock().nodes.get(&ino.0).map(|n| n.io.clone()).ok_or(ESTALE)
-    }
-    /// Mappings (pins) of any inode of this filesystem.
-    fn pins_total(&self) -> u64 { self.st.lock().nodes.values().map(|n| n.pins as u64).sum() }
-    /// Apply `size=`/`nr_inodes=` of a remount (Linux `shmem_reconfigure`): a limit below the current
-    /// use is EINVAL, and an unlimited mount cannot be limited retroactively.
-    fn reconfigure_opts(&self, o: &MountOpts) -> R<()> {
-        let mut s = self.st.lock();
-        if let Some(sz) = o.size_pages {
-            if sz != 0 && s.max_pages == 0 { return Err(EINVAL); }
-            if sz != 0 && sz < s.used { return Err(EINVAL); }
-        }
-        if let Some(n) = o.nr_inodes {
-            if n != 0 && s.max_inodes == 0 { return Err(EINVAL); }
-            if n != 0 && n < s.nodes.len() as u64 { return Err(EINVAL); }
-            if n != 0 && n.saturating_mul(INODE_COST) < s.ispace { return Err(EINVAL); }
-        }
-        if let Some(sz) = o.size_pages { s.max_pages = sz; }
-        if let Some(n) = o.nr_inodes { s.max_inodes = n; s.max_ispace = n.saturating_mul(INODE_COST); }
-        Ok(())
-    }
-    /// A shared mapping stores into page `pg` of `ino`: charge it (a page past EOF or past `size=`
-    /// is SIGBUS), so `st_blocks`, SEEK_DATA and `statfs` see mapped writes. F_SEAL_FUTURE_WRITE does not concern a
-    /// mapping that exists: `deny_map` kept every later one from being writable.
-    fn page_mkwrite(&self, ino: u64, pg: u64) -> bool {
-        if self.ro.load(Ordering::Relaxed) { return false; }
-        let mut s = self.st.lock();
-        match s.nodes.get(&ino) { Some(n) if n.seals & SEAL_WRITE == 0 && pg.saturating_mul(PG) < n.attr.size => {}, _ => return false }
-        s.charge_all(ino, pg, pg).is_ok()
-    }
-    /// Is page `pg` of `ino` already charged and writable by mapping (no new charge needed)?
-    fn page_charged(&self, ino: u64, pg: u64) -> bool {
-        if self.ro.load(Ordering::Relaxed) { return false; }
-        let s = self.st.lock();
-        match s.nodes.get(&ino) {
-            Some(n) => n.seals & SEAL_WRITE == 0 && pg.saturating_mul(PG) < n.attr.size && n.ext.hole_from(pg, pg).is_none(),
-            None => false,
-        }
-    }
-    /// Pages in use (statfs, tests).
-    pub fn used_pages(&self) -> u64 { self.st.lock().used }
-
-    fn size_and_reg(&self, ino: Ino) -> R<(u64, bool)> {
-        let s = self.st.lock();
-        let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
-        Ok((n.attr.size, n.attr.kind() == S_IFREG))
-    }
-
-    /// Positional read of regular file `ino` (also the page-fault and exec fill).
-    pub fn read_ino(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
-        let (size, reg) = self.size_and_reg(ino)?;
-        if !reg { return Err(if self.st.lock().nodes.get(&ino.0).map_or(false, |n| n.dir.is_some()) { EISDIR } else { EINVAL }); }
-        if len == 0 || off >= size { return Ok(0); }
-        let fm = self.fm().ok_or(EIO)?;
-        let r = filemap::read(&fm, ino, size, off, dst, len);
-        if r < 0 { Err(Errno((-r) as i32)) } else { Ok(r as usize) }
-    }
-
-    /// A write that finds no memory waits for the OOM killer with NO lock held (the inode `io` lock is a spin
-    /// RwLock: sleeping under it would park the holder behind its own spinners). Bounded to ~5 s; a fatal
-    /// signal or no victim gives up with ENOMEM. `write_once` leaves no reservation behind on failure.
-    fn write_at(&self, ino: Ino, off: u64, src: *const u8, len: usize, cx: &Cx, append: bool) -> R<(usize, u64)> {
-        let mut w = fscore::kstore::OomWait::new();
-        loop {
-            match self.write_once(ino, off, src, len, cx, append) {
-                Err(e) if e == ENOMEM && w.again() => {}
-                r => return r,
-            }
-        }
-    }
-
-    fn write_once(&self, ino: Ino, off: u64, src: *const u8, len: usize, cx: &Cx, append: bool) -> R<(usize, u64)> {
-        self.rw()?;
-        let io = self.io_of(ino)?;
-        let _io = io.write();
-        let mut len = len;
-        // Reserve: size check, page charge (a write that does not fit entirely is cut at the limit).
-        let (old, off, newly) = {
-            let mut s = self.st.lock();
-            let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
-            if n.attr.kind() != S_IFREG { return Err(if n.dir.is_some() { EISDIR } else { EINVAL }); }
-            if ino.0 >= KEY_LIMIT { return Err(EIO); }
-            let old = n.attr.size;
-            let off = if append { old } else { off };
-            if len == 0 { return Ok((0, off)); }
-            let end = off.checked_add(len as u64).filter(|&e| e <= i64::MAX as u64).ok_or(EFBIG)?;
-            if n.seals & (SEAL_WRITE | SEAL_FUTURE_WRITE) != 0 || (n.seals & SEAL_GROW != 0 && end > old) { return Err(EPERM); }
-            let (p0, p1) = (off / PG, (end - 1) / PG);
-            let (newly, last) = s.charge_upto(ino.0, p0, p1);
-            let Some(last) = last else { return Err(ENOSPC) };
-            if last < p1 { len = (((last + 1) * PG).saturating_sub(off)) as usize; }
-            if len == 0 { s.uncharge_ranges(ino.0, &newly); return Err(ENOSPC); }
-            let end = off + len as u64;
-            if append { s.nodes.get_mut(&ino.0).unwrap().attr.size = end.max(old); } // reserve the tail for racing appenders
-            (old, off, newly)
-        };
-        let fm = match self.fm() { Some(f) => f, None => { self.st.lock().uncharge_ranges(ino.0, &newly); return Err(EIO); } };
-        let r = filemap::write(&fm, ino, cx, old, off, src, len);
-        let done = if r > 0 { r as u64 } else { 0 };
-        let mut s = self.st.lock();
-        // Give back the pages past what landed.
-        let keep_last = if done == 0 { None } else { Some((off + done - 1) / PG) };
-        let back: Vec<(u64, u64)> = newly.iter().filter_map(|&(a, b)| match keep_last {
-            None => Some((a, b)),
-            Some(k) if b > k => Some((a.max(k + 1), b)),
-            _ => None,
-        }).collect();
-        s.uncharge_ranges(ino.0, &back);
-        let reaped = !s.nodes.contains_key(&ino.0);
-        if let Some(n) = s.nodes.get_mut(&ino.0) {
-            let t = now();
-            if r > 0 {
-                if off + done > n.attr.size { n.attr.size = off + done; }
-                n.attr.mtime_ns = t; n.attr.ctime_ns = t;
-            } else if append && n.attr.size == off + len as u64 {
-                n.attr.size = old; // the reserved tail never landed
-            }
-        }
-        drop(s);
-        if reaped { self.drop_keys(&[ino.0]); } // never leave pages cached under a reaped inode's key
-        if r < 0 { return Err(Errno((-r) as i32)); }
-        Ok((r as usize, off))
-    }
-
-    /// Drop the whole pages of `[off, off+len)` (and zero the partial edges that hold data). The
-    /// caller (the kernel) drops the range from every mapping afterwards.
-    fn punch(&self, ino: Ino, off: u64, len: u64) -> R<()> {
-        let io = self.io_of(ino)?;
-        let _io = io.write();
-        let end = off.saturating_add(len);
-        let first_full = (off + PG - 1) / PG;
-        let last_full_excl = end / PG;
-        let fm = self.fm().ok_or(EIO)?;
-        let key = fm.key(ino).ok_or(EIO)?;
-        let (head, tail, size) = {
-            let s = self.st.lock();
-            let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
-            let size = n.attr.size;
-            let end = end.min(size);
-            let head = if off % PG != 0 && off < end && n.ext.contains(off / PG) {
-                Some((off, (end.min(first_full * PG)) - off))
-            } else { None };
-            let tail = if end % PG != 0 && end / PG >= first_full && end > off && n.ext.contains(end / PG) {
-                Some((end / PG * PG, end - end / PG * PG))
-            } else { None };
-            (head, tail, size)
-        };
-        let zeros = [0u8; 4096];
-        let cx = Cx::root();
-        for (o, l) in [head, tail].into_iter().flatten() {
-            let mut done = 0u64;
-            while done < l {
-                let n = (l - done).min(4096);
-                let r = filemap::write(&fm, ino, &cx, size, o + done, zeros.as_ptr(), n as usize);
-                if r <= 0 { break; }
-                done += r as u64;
-            }
-        }
-        if last_full_excl > first_full {
-            KSTORE.invalidate_range(key, first_full, last_full_excl - 1);
-            let mut s = self.st.lock();
-            s.uncharge_ranges(ino.0, &[(first_full, last_full_excl - 1)]);
-        }
-        Ok(())
-    }
-}
-
-impl SuperOps for MemFs {
-    fn info(&self) -> FsInfo {
-        FsInfo { magic: MAGIC, name: "tmpfs", features: FsFeatures(FsFeatures::XATTR | FsFeatures::ACL | FsFeatures::PUNCH | FsFeatures::BIGINO),
-                 wpolicy: WritePolicy::Memory, blksize: 4096, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: NAME_MAX as u32 }
-    }
-    fn root(&self) -> Ino { Ino(1) }
-    fn statfs(&self) -> R<StatFs> {
-        let s = self.st.lock();
-        let mut f = StatFs { magic: MAGIC, bsize: 4096, frsize: 4096, namelen: NAME_MAX as u32, ..StatFs::default() };
-        if s.max_pages != 0 { f.blocks = s.max_pages; f.bfree = s.max_pages.saturating_sub(s.used); f.bavail = f.bfree; }
-        if s.max_inodes != 0 { f.files = s.max_inodes; f.ffree = s.max_inodes.saturating_sub(s.nodes.len() as u64); }
-        Ok(f)
-    }
-    fn sync_fs(&self, _wait: bool) -> R<()> { Ok(()) }
-    fn reconfigure(&self, ctx: &FsContext) -> R<()> {
-        self.reconfigure_opts(&parse_opts(&ctx.data_string())?)
-    }
-    fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
-        let s = self.st.lock();
-        let a = s.attr_of(ino.0).ok_or(ESTALE)?;
-        if a.gen != gen.0 { return Err(ESTALE); }
-        Ok(a)
-    }
-    fn trait_mutations(&self) -> bool { true }
-}
-
-impl InodeOps for MemFs {
-    fn lookup(&self, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
-        let s = self.st.lock();
-        let d = s.dir(dir)?;
-        let (_, ino) = d.names.get(name).ok_or(ENOENT)?;
-        Ok(s.entry(*ino))
-    }
-    fn getattr(&self, ino: Ino) -> R<Attr> { self.st.lock().attr_of(ino.0).ok_or(ESTALE) }
-    fn setattr(&self, ino: Ino, sa: &SetAttr, _cx: &Cx) -> R<Attr> {
-        self.rw()?;
-        let io = self.io_of(ino)?;
-        let _io = if sa.mask & sa::SIZE != 0 { Some(io.write()) } else { None };
-        let mut shrink: Option<u64> = None;
-        let mut grown = false;
-        let a = {
-            let mut s = self.st.lock();
-            let t = now();
-            let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
-            if sa.mask & sa::SIZE != 0 {
-                match n.attr.kind() { S_IFREG => {}, S_IFDIR => return Err(EISDIR), _ => return Err(EINVAL) }
-                if sa.size > i64::MAX as u64 { return Err(EFBIG); }
-            }
-            let old = n.attr.size;
-            if sa.mask & sa::SIZE != 0 && n.seals != 0 && ((sa.size < old && n.seals & SEAL_SHRINK != 0) || (sa.size > old && n.seals & SEAL_GROW != 0) || (sa.size != old && n.seals & SEAL_WRITE != 0)) { return Err(EPERM); }
-            let first_gone = (sa.size + PG - 1) / PG;
-            if sa.mask & sa::SIZE != 0 && sa.size < old {
-                let nn = s.nodes.get_mut(&ino.0).unwrap();
-                let gone = nn.ext.remove(first_gone, u64::MAX);
-                s.used -= gone;
-            }
-            let n = s.nodes.get_mut(&ino.0).unwrap();
-            if sa.mask & sa::SIZE != 0 {
-                if sa.size < old { shrink = Some(sa.size); } else if sa.size > old { grown = true; }
-                n.attr.size = sa.size;
-                if sa.size != old { n.attr.mtime_ns = t; }
-            }
-            if sa.mask & sa::MODE != 0 {
-                n.attr.mode = (n.attr.mode & S_IFMT) | (sa.mode & 0o7777);
-                if let Some(v) = n.xattrs.get_mut(&(3, b"posix_acl_access".to_vec())) { xattr::acl_chmod_rewrite(v, (sa.mode & 0o7777) as u16); }
-            }
-            if sa.mask & sa::UID != 0 { n.attr.uid = sa.uid; }
-            if sa.mask & sa::GID != 0 { n.attr.gid = sa.gid; }
-            if sa.mask & sa::ATIME != 0 { n.attr.atime_ns = sa.atime_ns; }
-            if sa.mask & sa::ATIME_NOW != 0 { n.attr.atime_ns = t; }
-            if sa.mask & sa::MTIME != 0 { n.attr.mtime_ns = sa.mtime_ns; }
-            if sa.mask & sa::MTIME_NOW != 0 { n.attr.mtime_ns = t; }
-            n.attr.ctime_ns = if sa.mask & sa::CTIME != 0 { sa.ctime_ns } else { t };
-            s.attr_of(ino.0).unwrap()
-        };
-        if let Some(fm) = self.fm() {
-            if let Some(sz) = shrink { filemap::truncate(&fm, ino, sz); }
-            else if grown { if let Some(k) = fm.key(ino) { KSTORE.note_size(k, sa.size); } }
-        }
-        Ok(a)
-    }
-    fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
-        let s = self.st.lock();
-        let d = s.dir(dir)?;
-        for (seq, (name, ino)) in d.order.range(cookie..) {
-            let ino = *ino;
-            if plus {
-                let e = s.entry(ino);
-                let kind = DirKind::from_mode(e.attr.mode);
-                if !sink.push(name, Ino(ino), kind, seq + 1, Some(e)) { break; }
-            } else {
-                let mode = s.nodes.get(&ino).map_or(0, |n| n.attr.mode);
-                if !sink.push(name, Ino(ino), DirKind::from_mode(mode), seq + 1, None) { break; }
-            }
-        }
-        Ok(())
-    }
-    fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
-        let s = self.st.lock();
-        let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
-        if n.attr.kind() != S_IFLNK { return Err(EINVAL); }
-        out.extend_from_slice(&n.link);
-        Ok(())
-    }
-    fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
-        self.create_x(dir, name, n, mode, cx).map(|r| r.0)
-    }
-    fn create_open_x(&self, dir: Ino, name: &[u8], mode: u32, _flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>, PostAttrs)> {
-        self.create_x(dir, name, NewNode::Reg, mode, cx).map(|(e, pa)| (e, None, pa))
-    }
-    fn create_x(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<(Entry, PostAttrs)> {
+    /// Make a node; `open`: with one open of it already counted, as `open` does.
+    fn make(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx, open: bool) -> R<(Entry, PostAttrs)> {
         self.rw()?;
         if !matches!(n, NewNode::Tmpfile) { check_name(name)?; }
         let mut s = self.st.lock();
@@ -721,7 +450,395 @@ impl InodeOps for MemFs {
             s.touch_dir(dir.0);
             pa.dir = s.attr_of(dir.0);
         }
+        if open { if let Some(n) = s.nodes.get_mut(&ino) { n.opens += 1; } }
         Ok((s.entry(ino), pa))
+    }
+    pub fn set_port(&self, p: u32) { self.port.store(p, Ordering::Relaxed); }
+    /// A read-only mount refuses every mutation with EROFS (`ro` mount flag, remount).
+    fn rw(&self) -> R<()> { if self.ro.load(Ordering::Relaxed) { Err(EROFS) } else { Ok(()) } }
+    fn sbid(&self) -> Option<SbId> {
+        if let Some(s) = self.sb.get() { return Some(*s); }
+        let p = self.port.load(Ordering::Relaxed);
+        if p == 0 { return None; }
+        let s = fscore::fast::sb_bound(p)?;
+        self.sb.call_once(|| s);
+        Some(s)
+    }
+    fn fm(&self) -> Option<Fm<'_>> {
+        Some(Fm { store: &KSTORE, aops: self, maps: &self.maps, sb: self.sbid()?, policy: WritePolicy::Memory })
+    }
+    fn key(&self, ino: u64) -> Option<u64> { fscore::fast::key_of(self.sbid()?, ino) }
+    fn drop_keys(&self, keys: &[u64]) {
+        for &i in keys { if let Some(k) = self.key(i) { KSTORE.drop_file(k); } }
+    }
+    fn io_of(&self, ino: Ino) -> R<Arc<RwLock<()>>> {
+        self.st.lock().nodes.get(&ino.0).map(|n| n.io.clone()).ok_or(ESTALE)
+    }
+    /// Mappings (pins) of any inode of this filesystem.
+    fn pins_total(&self) -> u64 { self.st.lock().nodes.values().map(|n| n.pins as u64).sum() }
+    /// Apply `size=`/`nr_inodes=` of a remount (Linux `shmem_reconfigure`): a limit below the current
+    /// use is EINVAL, and an unlimited mount cannot be limited retroactively.
+    fn reconfigure_opts(&self, o: &MountOpts) -> R<()> {
+        let mut s = self.st.lock();
+        if let Some(sz) = o.size_pages {
+            if sz != 0 && s.max_pages == 0 { return Err(EINVAL); }
+            if sz != 0 && sz < s.used { return Err(EINVAL); }
+        }
+        if let Some(n) = o.nr_inodes {
+            if n != 0 && s.max_inodes == 0 { return Err(EINVAL); }
+            if n != 0 && n < s.nodes.len() as u64 { return Err(EINVAL); }
+            if n != 0 && n.saturating_mul(INODE_COST) < s.ispace { return Err(EINVAL); }
+        }
+        if let Some(sz) = o.size_pages { s.max_pages = sz; }
+        if let Some(n) = o.nr_inodes { s.max_inodes = n; s.max_ispace = n.saturating_mul(INODE_COST); }
+        Ok(())
+    }
+    /// A shared mapping stores into page `pg` of `ino`: charge it (a page past EOF or past `size=`
+    /// is SIGBUS), so `st_blocks`, SEEK_DATA and `statfs` see mapped writes. F_SEAL_FUTURE_WRITE does not concern a
+    /// mapping that exists: `deny_map` kept every later one from being writable.
+    fn page_mkwrite(&self, ino: u64, pg: u64) -> bool {
+        if self.ro.load(Ordering::Relaxed) { return false; }
+        let mut s = self.st.lock();
+        match s.nodes.get(&ino) { Some(n) if n.seals & SEAL_WRITE == 0 && pg.saturating_mul(PG) < n.attr.size => {}, _ => return false }
+        s.charge_all(ino, pg, pg).is_ok()
+    }
+    /// Which of the `n` pages from `pg` on may a write fault next to them map writable (bit 0: `pg`)? Those already charged.
+    /// A memfd's whole window is charged at once, as far as the limit allows: its pages are in the cache already, nobody
+    /// looks for holes in it by name, and one fault then serves the window (Linux does the same with large folios).
+    /// The second value: something was charged.
+    fn pages_wnear(&self, ino: u64, pg: u64, n: usize) -> (u64, bool) {
+        if self.ro.load(Ordering::Relaxed) || n == 0 { return (0, false); }
+        let mut s = self.st.lock();
+        let Some(nd) = s.nodes.get(&ino) else { return (0, false) };
+        if nd.seals & SEAL_WRITE != 0 || pg.saturating_mul(PG) >= nd.attr.size { return (0, false); }
+        let last = (pg + n.min(64) as u64 - 1).min((nd.attr.size - 1) / PG);
+        let before = s.used;
+        if self.anon.load(Ordering::Relaxed) { let _ = s.charge_all(ino, pg, last); } // ENOSPC charges nothing
+        let ext = &s.nodes[&ino].ext;
+        let mut may = 0u64;
+        let mut p = pg;
+        while p <= last {
+            match ext.hole_from(p, last) {
+                None => { may |= bits(p - pg, last - pg); break; }
+                Some((a, b)) => { if a > p { may |= bits(p - pg, a - 1 - pg); } p = b + 1; }
+            }
+        }
+        (may, s.used != before)
+    }
+    /// Pages in use (statfs, tests).
+    pub fn used_pages(&self) -> u64 { self.st.lock().used }
+
+    fn size_and_reg(&self, ino: Ino) -> R<(u64, bool)> {
+        let s = self.st.lock();
+        let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
+        Ok((n.attr.size, n.attr.kind() == S_IFREG))
+    }
+
+    /// Positional read of regular file `ino` (also the page-fault and exec fill).
+    pub fn read_ino(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
+        let (size, reg) = self.size_and_reg(ino)?;
+        if !reg { return Err(if self.st.lock().nodes.get(&ino.0).map_or(false, |n| n.dir.is_some()) { EISDIR } else { EINVAL }); }
+        if len == 0 || off >= size { return Ok(0); }
+        let fm = self.fm().ok_or(EIO)?;
+        let r = filemap::read(&fm, ino, size, off, dst, len);
+        if r < 0 { Err(Errno((-r) as i32)) } else { Ok(r as usize) }
+    }
+
+    /// A write that finds no memory waits for the OOM killer with NO lock held (the inode `io` lock is a spin
+    /// RwLock: sleeping under it would park the holder behind its own spinners). Bounded to ~5 s; a fatal
+    /// signal or no victim gives up with ENOMEM. `write_once` leaves no reservation behind on failure.
+    ///
+    /// Nor is a page of the source brought in under that lock (it may be a mapped file whose filesystem sleeps): when
+    /// `write_once` stops at an absent page, the next bytes go through a buffer on the stack, filled with no lock held.
+    /// That is always progress, however often the page leaves again. The callers prefault the source, so it is rare; only
+    /// then can another write of the file come in between. The same holds for a page that another task is filling and does
+    /// not finish at once (EAGAIN of `write_once`): the wait for it is here, with no lock held.
+    fn write_at(&self, ino: Ino, off: u64, src: *const u8, len: usize, cx: &Cx, append: bool) -> R<(usize, u64)> {
+        let mut w = fscore::kstore::OomWait::new();
+        let mut done = 0usize;
+        let mut at = off;
+        // Returned offset: such that offset + count is the end of what was written last.
+        let ret = |done: usize, at: u64| Ok((done, at.wrapping_sub(done as u64)));
+        loop {
+            // SAFETY: `done <= len`.
+            let (n, want) = match self.write_once(ino, at, unsafe { src.add(done) }, len - done, cx, append) {
+                Ok((n, o, want)) => { at = o + n as u64; done += n; (n, want) }
+                Err(e) if e == ENOMEM && done == 0 && w.again() => continue,
+                Err(e) if e == EAGAIN && !KSTORE.fatal() => { KSTORE.wait(); continue; }
+                Err(e) if e == EFAULT => (0, 1),
+                Err(e) => return if done > 0 { ret(done, at) } else { Err(e) },
+            };
+            if n == want || done == len { return ret(done, at); } // all, or cut at the size limit
+            let mut b = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
+            let p = b.as_mut_ptr() as *mut u8;
+            let k = (len - done).min(4096);
+            let k = k - KSTORE.copy_from(p, unsafe { src.add(done) }, k);
+            if k == 0 { return if done > 0 { ret(done, at) } else { Err(EFAULT) }; }
+            loop {
+                match self.write_once(ino, at, p, k, cx, append) {
+                    Ok((n, o, _)) => { at = o + n as u64; done += n; if n < k || done == len { return ret(done, at); } break; }
+                    Err(e) if e == ENOMEM && done == 0 && w.again() => {}
+                    Err(e) if e == EAGAIN && !KSTORE.fatal() => KSTORE.wait(),
+                    Err(e) => return if done > 0 { ret(done, at) } else { Err(e) },
+                }
+            }
+        }
+    }
+
+    /// One write under the inode's `io` lock: (bytes that landed, where, bytes that fit under the size limit). Fewer than fit:
+    /// the source has an absent page there, or memory ran out.
+    fn write_once(&self, ino: Ino, off: u64, src: *const u8, len: usize, cx: &Cx, append: bool) -> R<(usize, u64, usize)> {
+        self.rw()?;
+        let io = self.io_of(ino)?;
+        let _io = io.write();
+        let mut len = len;
+        // Reserve: size check, page charge (a write that does not fit entirely is cut at the limit).
+        let (old, off, newly) = {
+            let mut s = self.st.lock();
+            let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
+            if n.attr.kind() != S_IFREG { return Err(if n.dir.is_some() { EISDIR } else { EINVAL }); }
+            if ino.0 >= KEY_LIMIT { return Err(EIO); }
+            let old = n.attr.size;
+            let off = if append { old } else { off };
+            if len == 0 { return Ok((0, off, 0)); }
+            let end = off.checked_add(len as u64).filter(|&e| e <= i64::MAX as u64).ok_or(EFBIG)?;
+            if n.seals & (SEAL_WRITE | SEAL_FUTURE_WRITE) != 0 || (n.seals & SEAL_GROW != 0 && end > old) { return Err(EPERM); }
+            let (p0, p1) = (off / PG, (end - 1) / PG);
+            let (newly, last) = s.charge_upto(ino.0, p0, p1);
+            let Some(last) = last else { return Err(ENOSPC) };
+            if last < p1 { len = (((last + 1) * PG).saturating_sub(off)) as usize; }
+            if len == 0 { s.uncharge_ranges(ino.0, &newly); return Err(ENOSPC); }
+            let end = off + len as u64;
+            if append { s.nodes.get_mut(&ino.0).unwrap().attr.size = end.max(old); } // reserve the tail for racing appenders
+            (old, off, newly)
+        };
+        let fm = match self.fm() { Some(f) => f, None => { self.st.lock().uncharge_ranges(ino.0, &newly); return Err(EIO); } };
+        let r = filemap::write(&fm, ino, cx, old, off, src, len);
+        let done = if r > 0 { r as u64 } else { 0 };
+        let mut rolled_back = false;
+        let mut s = self.st.lock();
+        // Give back the pages past what landed.
+        let keep_last = if done == 0 { None } else { Some((off + done - 1) / PG) };
+        let back: Vec<(u64, u64)> = newly.iter().filter_map(|&(a, b)| match keep_last {
+            None => Some((a, b)),
+            Some(k) if b > k => Some((a.max(k + 1), b)),
+            _ => None,
+        }).collect();
+        s.uncharge_ranges(ino.0, &back);
+        let reaped = !s.nodes.contains_key(&ino.0);
+        if let Some(n) = s.nodes.get_mut(&ino.0) {
+            let t = now();
+            if r > 0 {
+                if off + done > n.attr.size { n.attr.size = off + done; }
+                n.attr.mtime_ns = t; n.attr.ctime_ns = t;
+            }
+            if append && done < len as u64 && n.attr.size == off + len as u64 {
+                n.attr.size = old.max(off + done); // the rest of the reserved tail never landed
+                rolled_back = true;
+            }
+        }
+        drop(s);
+        // A reader may have told the cache the reserved size meanwhile, and cached zero pages there.
+        if rolled_back { filemap::truncate(&fm, ino, old.max(off + done)); }
+        if reaped { self.drop_keys(&[ino.0]); } // never leave pages cached under a reaped inode's key
+        if r < 0 { return Err(Errno((-r) as i32)); }
+        Ok((r as usize, off, len))
+    }
+
+    /// Drop the whole pages of `[off, off+len)` (and zero the partial edges that hold data). The
+    /// caller (the kernel) drops the range from every mapping afterwards. Waits as `write_at` does: with no lock held,
+    /// then from the start (what was zeroed already stays zero).
+    fn punch(&self, ino: Ino, off: u64, len: u64) -> R<()> {
+        let mut w = fscore::kstore::OomWait::new();
+        loop {
+            match self.punch_once(ino, off, len) {
+                Err(e) if e == EAGAIN && !KSTORE.fatal() => KSTORE.wait(),
+                Err(e) if e == ENOMEM && w.again() => {}
+                r => return r,
+            }
+        }
+    }
+    fn punch_once(&self, ino: Ino, off: u64, len: u64) -> R<()> {
+        let io = self.io_of(ino)?;
+        let _io = io.write();
+        let end = off.saturating_add(len);
+        let first_full = (off + PG - 1) / PG;
+        let last_full_excl = end / PG;
+        let fm = self.fm().ok_or(EIO)?;
+        let key = fm.key(ino).ok_or(EIO)?;
+        let (head, tail, size) = {
+            let s = self.st.lock();
+            let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
+            let size = n.attr.size;
+            let end = end.min(size);
+            let head = if off % PG != 0 && off < end && n.ext.contains(off / PG) {
+                Some((off, (end.min(first_full * PG)) - off))
+            } else { None };
+            let tail = if end % PG != 0 && end / PG >= first_full && end > off && n.ext.contains(end / PG) {
+                Some((end / PG * PG, end - end / PG * PG))
+            } else { None };
+            (head, tail, size)
+        };
+        let zeros = [0u8; 4096];
+        let cx = Cx::root();
+        for (o, l) in [head, tail].into_iter().flatten() {
+            let mut done = 0u64;
+            while done < l {
+                let n = (l - done).min(4096);
+                let r = filemap::write(&fm, ino, &cx, size, o + done, zeros.as_ptr(), n as usize);
+                if r < 0 { return Err(Errno((-r) as i32)); }
+                if r == 0 { return Err(EIO); }
+                done += r as u64;
+            }
+        }
+        if last_full_excl > first_full {
+            KSTORE.invalidate_range(key, first_full, last_full_excl - 1);
+            let mut s = self.st.lock();
+            s.uncharge_ranges(ino.0, &[(first_full, last_full_excl - 1)]);
+        }
+        Ok(())
+    }
+}
+
+impl SuperOps for MemFs {
+    fn info(&self) -> FsInfo {
+        FsInfo { magic: MAGIC, name: "tmpfs", features: FsFeatures(FsFeatures::XATTR | FsFeatures::ACL | FsFeatures::PUNCH | FsFeatures::BIGINO),
+                 wpolicy: WritePolicy::Memory, blksize: 4096, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: NAME_MAX as u32 }
+    }
+    fn root(&self) -> Ino { Ino(1) }
+    fn statfs(&self) -> R<StatFs> {
+        let s = self.st.lock();
+        let mut f = StatFs { magic: MAGIC, bsize: 4096, frsize: 4096, namelen: NAME_MAX as u32, ..StatFs::default() };
+        if s.max_pages != 0 { f.blocks = s.max_pages; f.bfree = s.max_pages.saturating_sub(s.used); f.bavail = f.bfree; }
+        if s.max_inodes != 0 { f.files = s.max_inodes; f.ffree = s.max_inodes.saturating_sub(s.nodes.len() as u64); }
+        Ok(f)
+    }
+    fn sync_fs(&self, _wait: bool) -> R<()> { Ok(()) }
+    fn reconfigure(&self, ctx: &FsContext) -> R<()> {
+        self.reconfigure_opts(&parse_opts(&ctx.data_string())?)
+    }
+    fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
+        let s = self.st.lock();
+        let a = s.attr_of(ino.0).ok_or(ESTALE)?;
+        if a.gen != gen.0 { return Err(ESTALE); }
+        Ok(a)
+    }
+    fn trait_mutations(&self) -> bool { true }
+}
+
+impl MemFs {
+    fn xattr_drop(&self, ino: Ino, ns: XattrNs, name: &[u8], seen: &SetAttr) -> R<()> {
+        self.rw()?;
+        let mut s = self.st.lock();
+        let n = s.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
+        if !seen.same(n.attr.uid, n.attr.gid, n.attr.mode) { return Err(EAGAIN); }
+        let key = (ns_idx(ns), name.to_vec());
+        let v = n.xattrs.remove(&key).ok_or(ENODATA)?;
+        if ns == XattrNs::User { n.ubytes -= v.len() + key.1.len(); }
+        n.attr.ctime_ns = now();
+        s.icharge(ino.0, -((XATTR_COST + (v.len() + key.1.len()) as u64) as i64));
+        Ok(())
+    }
+}
+impl InodeOps for MemFs {
+    fn lookup(&self, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
+        let s = self.st.lock();
+        let d = s.dir(dir)?;
+        let (_, ino) = d.names.get(name).ok_or(ENOENT)?;
+        Ok(s.entry(*ino))
+    }
+    fn getattr(&self, ino: Ino) -> R<Attr> { self.st.lock().attr_of(ino.0).ok_or(ESTALE) }
+    fn setattr(&self, ino: Ino, sa: &SetAttr, _cx: &Cx) -> R<Attr> {
+        self.rw()?;
+        let io = self.io_of(ino)?;
+        let _io = if sa.mask & sa::SIZE != 0 { Some(io.write()) } else { None };
+        let mut shrink: Option<u64> = None;
+        let mut grown = false;
+        let a = {
+            let mut s = self.st.lock();
+            let t = now();
+            let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
+            if !sa.same(n.attr.uid, n.attr.gid, n.attr.mode) { return Err(EAGAIN); }
+            if sa.mask & sa::SIZE != 0 {
+                match n.attr.kind() { S_IFREG => {}, S_IFDIR => return Err(EISDIR), _ => return Err(EINVAL) }
+                if sa.size > i64::MAX as u64 { return Err(EFBIG); }
+            }
+            let old = n.attr.size;
+            if sa.mask & sa::SIZE != 0 && n.seals != 0 && ((sa.size < old && n.seals & SEAL_SHRINK != 0) || (sa.size > old && n.seals & SEAL_GROW != 0) || (sa.size != old && n.seals & SEAL_WRITE != 0)) { return Err(EPERM); }
+            if sa.mask & sa::MODE != 0 && n.seals & SEAL_EXEC != 0 && (n.attr.mode ^ sa.mode) & 0o111 != 0 { return Err(EPERM); }
+            let first_gone = (sa.size + PG - 1) / PG;
+            if sa.mask & sa::SIZE != 0 && sa.size < old {
+                let nn = s.nodes.get_mut(&ino.0).unwrap();
+                let gone = nn.ext.remove(first_gone, u64::MAX);
+                s.used -= gone;
+            }
+            let n = s.nodes.get_mut(&ino.0).unwrap();
+            if sa.mask & sa::SIZE != 0 {
+                if sa.size < old { shrink = Some(sa.size); } else if sa.size > old { grown = true; }
+                n.attr.size = sa.size;
+                if sa.size != old { n.attr.mtime_ns = t; }
+            }
+            if sa.mask & sa::MODE != 0 {
+                n.attr.mode = (n.attr.mode & S_IFMT) | (sa.mode & 0o7777);
+                if let Some(v) = n.xattrs.get_mut(&(3, b"posix_acl_access".to_vec())) { xattr::acl_chmod_rewrite(v, (sa.mode & 0o7777) as u16); }
+            }
+            // A chown drops the set-id bits and the file capabilities of the inode as it is in this hold (Linux `notify_change`
+            // under the inode lock). After the mode: one that comes with the owner may be from an earlier look, and must not
+            // bring a bit back or leave one that a chmod set since.
+            let chown = sa.mask & (sa::UID | sa::GID) != 0;
+            let mut uncharge = 0i64;
+            if chown && n.attr.kind() != S_IFDIR {
+                n.attr.mode &= if n.attr.mode & 0o2010 == 0o2010 { !0o6000 } else { !0o4000 };
+                let key = (ns_idx(XattrNs::Security), b"capability".to_vec());
+                if let Some(v) = n.xattrs.remove(&key) { uncharge = (XATTR_COST + (v.len() + key.1.len()) as u64) as i64; }
+            }
+            if sa.mask & sa::UID != 0 { n.attr.uid = sa.uid; }
+            if sa.mask & sa::GID != 0 { n.attr.gid = sa.gid; }
+            if sa.mask & sa::ATIME != 0 { n.attr.atime_ns = sa.atime_ns; }
+            if sa.mask & sa::ATIME_NOW != 0 { n.attr.atime_ns = t; }
+            if sa.mask & sa::MTIME != 0 { n.attr.mtime_ns = sa.mtime_ns; }
+            if sa.mask & sa::MTIME_NOW != 0 { n.attr.mtime_ns = t; }
+            n.attr.ctime_ns = if sa.mask & sa::CTIME != 0 { sa.ctime_ns } else { t };
+            if uncharge != 0 { s.icharge(ino.0, -uncharge); }
+            s.attr_of(ino.0).unwrap()
+        };
+        if let Some(fm) = self.fm() {
+            if let Some(sz) = shrink { filemap::truncate(&fm, ino, sz); }
+            else if grown { if let Some(k) = fm.key(ino) { KSTORE.note_size(k, sa.size); } }
+        }
+        Ok(a)
+    }
+    fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
+        let s = self.st.lock();
+        let d = s.dir(dir)?;
+        for (seq, (name, ino)) in d.order.range(cookie..) {
+            let ino = *ino;
+            if plus {
+                let e = s.entry(ino);
+                let kind = DirKind::from_mode(e.attr.mode);
+                if !sink.push(name, Ino(ino), kind, seq + 1, Some(e)) { break; }
+            } else {
+                let mode = s.nodes.get(&ino).map_or(0, |n| n.attr.mode);
+                if !sink.push(name, Ino(ino), DirKind::from_mode(mode), seq + 1, None) { break; }
+            }
+        }
+        Ok(())
+    }
+    fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
+        let s = self.st.lock();
+        let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
+        if n.attr.kind() != S_IFLNK { return Err(EINVAL); }
+        out.extend_from_slice(&n.link);
+        Ok(())
+    }
+    fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
+        self.create_x(dir, name, n, mode, cx).map(|r| r.0)
+    }
+    fn create_open_x(&self, dir: Ino, name: &[u8], mode: u32, _flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>, PostAttrs)> {
+        self.make(dir, name, NewNode::Reg, mode, cx, true).map(|(e, pa)| (e, Some((Fh(1), OpenFlags(0))), pa))
+    }
+    fn create_x(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<(Entry, PostAttrs)> {
+        self.make(dir, name, n, mode, cx, false)
     }
     fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> {
         self.link_x(ino, dir, name, cx).map(|r| r.0)
@@ -846,13 +963,32 @@ impl InodeOps for MemFs {
         Ok(v.len())
     }
     fn xattr_set(&self, ino: Ino, ns: XattrNs, name: &[u8], v: &[u8], flags: u32) -> R<()> {
+        self.xattr_change(ino, ns, name, Some(v), flags, &SetAttr::default())
+    }
+    fn xattr_change(&self, ino: Ino, ns: XattrNs, name: &[u8], v: Option<&[u8]>, flags: u32, seen: &SetAttr) -> R<()> {
+        let Some(v) = v else { return self.xattr_drop(ino, ns, name, seen) };
         self.rw()?;
         if name.is_empty() { return Err(EINVAL); }
         if name.len() > 255 { return Err(ERANGE); }
         if v.len() > 65536 { return Err(E2BIG); }
+        // An access ACL and the mode are one thing: the mode shows its owner, mask and other entries, and an ACL that says no more
+        // than a mode is not stored. A set ACL replaces the old one, whatever the flags say (Linux `simple_set_acl`).
+        let access = ns == XattrNs::System && name == b"posix_acl_access";
+        let acl = if access || (ns == XattrNs::System && name == b"posix_acl_default") { Some(xattr::acl_validate(v).map_err(|_| EINVAL)?) } else { None };
+        let flags = if acl.is_some() { 0 } else { flags };
         let mut s = self.st.lock();
         let n = s.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
+        if !seen.same(n.attr.uid, n.attr.gid, n.attr.mode) { return Err(EAGAIN); }
         let key = (ns_idx(ns), name.to_vec());
+        let bits = acl.as_ref().filter(|_| access).map(|a| xattr::acl_mode_bits(a) as u32 & 0o777);
+        if let (Some(bits), Some(a)) = (bits, &acl) {
+            if xattr::acl_is_trivial(a) {
+                n.attr.mode = (n.attr.mode & !0o777) | bits;
+                n.attr.ctime_ns = now();
+                if let Some(o) = n.xattrs.remove(&key) { s.icharge(ino.0, -((XATTR_COST + (o.len() + key.1.len()) as u64) as i64)); }
+                return Ok(());
+            }
+        }
         let old = n.xattrs.get(&key).map(|o| o.len() + key.1.len());
         if flags & 1 != 0 && old.is_some() { return Err(EEXIST); }
         if flags & 2 != 0 && old.is_none() { return Err(ENODATA); }
@@ -867,6 +1003,7 @@ impl InodeOps for MemFs {
         let n = s.nodes.get_mut(&ino.0).unwrap();
         n.ubytes = ub;
         n.xattrs.insert(key, v.to_vec());
+        if let Some(bits) = bits { n.attr.mode = (n.attr.mode & !0o777) | bits; }
         n.attr.ctime_ns = now();
         s.icharge(ino.0, new_cost as i64 - old_cost as i64);
         Ok(())
@@ -882,19 +1019,12 @@ impl InodeOps for MemFs {
         Ok(())
     }
     fn xattr_remove(&self, ino: Ino, ns: XattrNs, name: &[u8]) -> R<()> {
-        self.rw()?;
-        let mut s = self.st.lock();
-        let n = s.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
-        let key = (ns_idx(ns), name.to_vec());
-        let v = n.xattrs.remove(&key).ok_or(ENODATA)?;
-        if ns == XattrNs::User { n.ubytes -= v.len() + key.1.len(); }
-        n.attr.ctime_ns = now();
-        s.icharge(ino.0, -((XATTR_COST + (v.len() + key.1.len()) as u64) as i64));
-        Ok(())
+        self.xattr_drop(ino, ns, name, &SetAttr::default())
     }
 }
 
 impl FileOps for MemFs {
+    fn open_plain(&self, ino: Ino, _flags: u32, _gen: u32) -> Option<R<(Fh, OpenFlags)>> { Some(self.open(ino, 0, &Cx::default())) }
     fn open(&self, ino: Ino, _flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
         let mut s = self.st.lock();
         let n = s.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
@@ -971,6 +1101,7 @@ impl AddressSpaceOps for MemFs {
     /// A cache miss: holes and never-written pages read as zeros (the caller zero-fills).
     fn read_run(&self, _ino: Ino, _off: u64, _buf: &mut [u8]) -> R<usize> { Ok(0) }
     fn read_pages(&self, _ino: Ino, _pgoff: u64, _bufs: &mut [&mut [u8; 4096]]) -> R<usize> { Ok(0) }
+    fn cur_size(&self, ino: Ino) -> Option<R<u64>> { Some(self.size_and_reg(ino).map(|x| x.0)) }
 }
 
 // ── mounts ──────────────────────────────────────────────────────────────────────────────────
@@ -979,12 +1110,13 @@ struct Mnt { port: u32, prefix: &'static str, fs: Arc<MemFs>, serve: Arc<fscore:
 static MOUNTS: Mutex<Vec<Arc<Mnt>>> = Mutex::new(Vec::new());
 /// Lazily unmounted (MNT_DETACH) mounts: gone from the path tree, alive until their last handle and
 /// mapping goes.
-static DETACHED: Mutex<Vec<Arc<Mnt>>> = Mutex::new(Vec::new());
+/// By port; a tree, so that it grows in small nodes under the lock.
+static DETACHED: Mutex<BTreeMap<u32, Arc<Mnt>>> = Mutex::new(BTreeMap::new());
 static DETACHED_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 fn mnt_by_port(p: u32) -> Option<Arc<Mnt>> {
     if let Some(m) = MOUNTS.lock().iter().find(|m| m.port == p) { return Some(m.clone()); }
-    if DETACHED_N.load(Ordering::Relaxed) != 0 { return DETACHED.lock().iter().find(|m| m.port == p).cloned(); }
+    if DETACHED_N.load(Ordering::Relaxed) != 0 { return DETACHED.lock().get(&p).cloned(); }
     None
 }
 
@@ -1006,10 +1138,10 @@ struct MemDetached(Arc<Mnt>);
 impl fscore::detach::Detached for MemDetached {
     fn port(&self) -> u32 { self.0.port }
     fn busy(&self) -> bool { !idle(&self.0) }
-    fn finalize(&self) {
+    fn finalize(self: Arc<Self>) {
         {
             let mut g = DETACHED.lock();
-            g.retain(|x| !Arc::ptr_eq(x, &self.0));
+            g.remove(&self.0.port);
             DETACHED_N.store(g.len(), Ordering::Relaxed);
         }
         finalize(&self.0);
@@ -1031,12 +1163,12 @@ fn dispatch(msg: &Message, caller: u32, port: u32) -> Message {
 
 /// Mount a fresh memfs at `prefix` (`uid`/`gid` already translated, `o.mode` default 1777).
 pub fn mount(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: bool, nodev: bool) -> isize {
-    mount_inner(prefix, o, uid, gid, rdonly, nodev, None, "tmpfs")
+    mount_inner(prefix, o, uid, gid, vfs_server::MountFlags { rdonly, nodev, ..Default::default() }, None, "tmpfs")
 }
 
 /// Prefix of the anonymous-file instance (memfd): internal, never exposed in any namespace listing; its files are
 /// unnamed (`O_TMPFILE` on its root) and addressed by the descriptor alone.
-pub const ANON_PREFIX: &str = "/.leandros-sb/memfd";
+pub const ANON_PREFIX: &str = vfs_server::MEMFD_MOUNT;
 static ANON_UP: spin::Mutex<bool> = spin::Mutex::new(false);
 
 /// The anonymous-file instance, created on first use. `None`: memfs is off or the instance cannot be made.
@@ -1045,74 +1177,96 @@ pub fn anon_prefix() -> Option<&'static str> {
     let mut up = ANON_UP.lock();
     if !*up {
         let o = MountOpts::default();
-        if mount_inner(ANON_PREFIX, &o, 0, 0, false, true, None, "tmpfs") != 0 { return None; }
+        if mount_inner(ANON_PREFIX, &o, 0, 0, vfs_server::MountFlags { nodev: true, ..Default::default() }, None, "tmpfs") != 0 { return None; }
         if let Some(m) = find_mnt(ANON_PREFIX) { m.fs.anon.store(true, Ordering::Relaxed); }
         *up = true;
     }
     Some(ANON_PREFIX)
 }
 
+/// Files alive in the anonymous-file instance (for /proc/kobjcount): every node but its root.
+pub fn anon_live() -> usize {
+    match find_mnt(ANON_PREFIX) { Some(m) => m.fs.st.lock().nodes.len().saturating_sub(1), None => 0 }
+}
+
 /// A fresh memfs on a hidden superblock root (`vfs::mnt::sb_create`): the caller exposes `sb_root` with
 /// `alias::add` / `mnt::add_mount`, so every mount namespace copy keeps its own reference to the instance.
 /// The instance is torn down by [`sb_destroy`] (the superblock's destroy hook).
-pub fn mount_hidden(sb: u32, sb_root: &[u8], o: &MountOpts, uid: u32, gid: u32, rdonly: bool, nodev: bool, nosuid: bool, noexec: bool) -> isize {
+pub fn mount_hidden(sb: u32, sb_root: &[u8], o: &MountOpts, uid: u32, gid: u32, fl: vfs_server::MountFlags) -> isize {
     let Ok(s) = core::str::from_utf8(sb_root) else { return -22 };
     let prefix: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(s).into_boxed_str());
-    let r = mount_inner(prefix, o, uid, gid, rdonly, nodev, Some(sb), "tmpfs");
-    if r == 0 { vfs_server::set_mount_nosuid(prefix, nosuid); vfs_server::set_mount_noexec(prefix, noexec); }
-    r
+    mount_inner(prefix, o, uid, gid, fl, Some(sb), "tmpfs")
+}
+
+/// Make root-owned directories in the fresh instance of superblock `sb`, parents first: `(path from its root, mode)`.
+pub fn seed_dirs(sb: u32, dirs: &[(&[u8], u32)]) -> R<()> {
+    let m = MOUNTS.lock().iter().find(|m| m.outer == sb).cloned().ok_or(ENOENT)?;
+    for (path, mode) in dirs {
+        let comps = dev_comps(path);
+        let Some((last, parents)) = comps.split_last() else { continue };
+        let dir = { let s = m.fs.st.lock(); dev_walk(&s, parents).ok_or(ENOENT)?.1 };
+        m.fs.create_x(Ino(dir), last, NewNode::Dir, *mode, &Cx::root())?;
+    }
+    m.serve.bump_ns_gen();
+    Ok(())
 }
 
 /// Superblock destroy hook of a hidden memfs: the last mount node went. Open handles and mappings keep the
 /// instance alive (detached) until they close.
 pub fn sb_destroy(sb_root: &[u8]) {
     let Ok(s) = core::str::from_utf8(sb_root) else { return };
-    vfs_server::set_mount_noexec(s, false);
-    unmount(s, false, true);
+    unmount(s, true);
 }
 
-fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: bool, nodev: bool, outer: Option<u32>, fstype: &'static str) -> isize {
+fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, fl: vfs_server::MountFlags, outer: Option<u32>, fstype: &'static str) -> isize {
+    // What can fail comes first, before anything can reach the mount.
+    let (slot, room) = match vfs_server::mount_slot().and_then(|s| Ok((s, fscore::serve::Room::take()?))) { Ok(x) => x, Err(e) => return e as isize };
     let fs = MemFs::new(o, uid, gid);
     let Some(p) = port::create(0) else { return -12 };
-    let sv = fscore::serve::Serve::new(fs.clone(), prefix);
-    fs.set_port(p);
-    fs.ro.store(rdonly, Ordering::Relaxed);
-    sv.nodev.store(nodev, Ordering::Relaxed);
-    sv.set_direct(true);
-    fscore::serve::register(p, sv.clone());
-    port::register_kernel_handler(p, dispatch);
     // One superblock-registry entry per instance (/proc/mntselftest sb_devs; its dev is the st_dev).
     let (sb, dev) = match outer {
         // Hidden instance: the caller's superblock entry owns the anonymous device.
         Some(o) => (0, vfs_server::mnt::sb_dev(o)),
-        None => {
-            let (sb, _) = vfs_server::mnt::sb_create(fstype, None);
-            vfs_server::mnt::sb_get(sb);
-            (sb, vfs_server::mnt::sb_dev(sb))
-        }
+        None => match vfs_server::mnt::sb_create(fstype, None) {
+            Ok((sb, _)) => { vfs_server::mnt::sb_get(sb); (sb, vfs_server::mnt::sb_dev(sb)) }
+            Err(e) => { port::close(p); return e as isize; }
+        },
     };
-    MOUNTS.lock().push(Arc::new(Mnt { port: p, prefix, fs, serve: sv, sb, outer: outer.unwrap_or(0) }));
-    vfs_server::register_mount_dev(prefix, p, fstype, fstype, dev);
-    vfs_server::set_mount_rdonly_by_port(p, rdonly);
+    let sv = fscore::serve::Serve::in_room(room, fs.clone(), prefix);
+    fs.set_port(p);
+    fs.ro.store(fl.rdonly, Ordering::Relaxed);
+    sv.set_direct(true);
+    let m = Arc::new(Mnt { port: p, prefix, fs, serve: sv.clone(), sb, outer: outer.unwrap_or(0) });
+    match fscore::room::lock_room(&MOUNTS, 1) {
+        Ok(mut g) => g.push(m),
+        Err(e) => { port::close(p); vfs_server::mnt::sb_put(sb); return e as isize; }
+    }
+    fscore::serve::register(p, sv);
+    port::register_kernel_handler(p, dispatch);
+    vfs_server::register_mount_dev(slot, prefix, p, fstype, fstype, dev, fl);
     if let Some(sb) = vfs_server::mount_sb_by_port(p) { fscore::fast::attach(p, sb, &MEMFS_FAST); }
     0
 }
 
 /// Does the memfs instance of superblock `sb` have an open file or a mapping (umount(2) without
-/// MNT_DETACH/MNT_FORCE of its last mount is EBUSY then)? False for a superblock that is not memfs.
+/// MNT_DETACH of its last mount is EBUSY then)? False for a superblock that is not memfs.
 pub fn sb_busy(sb: u32) -> bool {
     let m = { let g = MOUNTS.lock(); g.iter().find(|m| m.sb == sb || m.outer == sb).cloned() };
     m.map_or(false, |m| !idle(&m))
 }
 
-fn find_mnt(prefix: &str) -> Option<Arc<Mnt>> { MOUNTS.lock().iter().find(|m| m.prefix == prefix).cloned() }
+/// The memfs on top at `prefix`: other mounts may stand under it.
+fn find_mnt(prefix: &str) -> Option<Arc<Mnt>> { MOUNTS.lock().iter().rev().find(|m| m.prefix == prefix).cloned() }
 
 /// `MS_REMOUNT` of the memfs at `prefix`: `ro`/`nodev` and the `size=`/`nr_inodes=` of `data`.
-/// 0 or -errno: EBUSY going read-only with writers open, EINVAL for a limit below current use.
+/// 0 or -errno: EBUSY going read-only with a file open for writing or mapped shared and writable, EINVAL for a limit below current use.
 pub fn remount(prefix: &str, ro: bool, nodev: Option<bool>, data: &str) -> isize {
     let Some(m) = find_mnt(prefix) else { return -22 };
     let opts = if data.is_empty() { None } else { match parse_opts(data) { Ok(o) => Some(o), Err(e) => return e.neg() as isize } };
-    if ro && !m.fs.ro.load(Ordering::Relaxed) && m.serve.open_writers() > 0 { return -16; }
+    if ro && !m.fs.ro.load(Ordering::Relaxed) {
+        if m.serve.open_writers() > 0 { return -16; }
+        if fscore::fast::key_range_of_port(m.port).map_or(false, |(lo, hi)| sched::shared_writable_in(lo, hi)) { return -16; }
+    }
     if let Some(o) = &opts { if let Err(e) = m.fs.reconfigure_opts(o) { return e.neg() as isize; } }
     m.fs.ro.store(ro, Ordering::Relaxed);
     if let Some(nd) = nodev { m.serve.nodev.store(nd, Ordering::Relaxed); }
@@ -1134,25 +1288,27 @@ pub fn covers(path: &[u8]) -> bool {
     })
 }
 
+/// Is the mount served on `port` a memfs?
+pub fn serves(port: u32) -> bool { MOUNTS.lock().iter().any(|m| m.port == port) }
 /// True when a memfs mount is at `prefix`.
 pub fn is_mounted(prefix: &str) -> bool { MOUNTS.lock().iter().any(|m| m.prefix == prefix) }
 
-/// umount(2) of the memfs at `prefix`. Busy = an open file, a mapping or a task's cwd inside: EBUSY.
-/// `force` (MNT_FORCE) tears it down regardless; `detach` (MNT_DETACH) removes the path now and
+/// umount(2) of the memfs at `prefix`. Busy = an open file or a mapping: EBUSY (the caller looks for a task's cwd inside).
+/// MNT_FORCE changes nothing, as on Linux; `detach` (MNT_DETACH) removes the path now and
 /// keeps the filesystem alive until its last handle and mapping are gone.
-pub fn unmount(prefix: &str, force: bool, detach: bool) -> isize {
+pub fn unmount(prefix: &str, detach: bool) -> isize {
     let Some(m) = find_mnt(prefix) else { return -22 };
     let held = !idle(&m);
-    if !force && !detach && (held || sched::any_cwd_under(prefix.as_bytes())) { return -16; }
+    if !detach && held { return -16; }
     {
         let mut g = MOUNTS.lock();
         let Some(i) = g.iter().position(|x| Arc::ptr_eq(x, &m)) else { return -22 };
         g.remove(i);
     }
-    vfs_server::unregister_mount(prefix);
-    if detach && !force && held {
+    vfs_server::unregister_mount(prefix, m.port);
+    if detach && held {
         let mut g = DETACHED.lock();
-        g.push(m.clone());
+        g.insert(m.port, m.clone());
         DETACHED_N.store(g.len(), Ordering::Relaxed);
         drop(g);
         fscore::detach::register(Arc::new(MemDetached(m)));
@@ -1206,6 +1362,12 @@ impl fscore::fast::FastFs for MemFast {
         let Some(m) = mnt_by_port(port) else { return -9 };
         match m.fs.read_ino(Ino(ino), pos, dst, len) { Ok(n) => n as isize, Err(e) => e.neg() as isize }
     }
+    fn fault_fill(&self, port: u32, ino: u64, len: usize, pos: u64) -> Option<isize> {
+        let m = mnt_by_port(port)?;
+        let (size, reg) = m.fs.size_and_reg(Ino(ino)).ok()?;
+        if !reg { return None; }
+        filemap::populate(&m.fs.fm()?, Ino(ino), size, pos, len).map(|n| n as isize)
+    }
     fn exec_read(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
         self.pread(port, file_id, dst, len, pos, 0).unwrap_or(-9)
     }
@@ -1220,9 +1382,11 @@ impl fscore::fast::FastFs for MemFast {
         ok
     }
     fn wfault_around(&self, _port: u32) -> bool { true }
-    fn page_wnear(&self, port: u32, ino: u64, pgoff: u64) -> bool {
-        let Some(m) = mnt_by_port(port) else { return false };
-        m.fs.page_charged(ino, pgoff)
+    fn pages_wnear(&self, port: u32, ino: u64, pgoff: u64, n: usize) -> u64 {
+        let Some(m) = mnt_by_port(port) else { return 0 };
+        let (may, charged) = m.fs.pages_wnear(ino, pgoff, n);
+        if charged { m.serve.drop_inode(ino); } // st_blocks changed
+        may
     }
     fn seals(&self, port: u32, file_id: u64) -> Option<u32> {
         let m = mnt_by_port(port)?;
@@ -1242,6 +1406,9 @@ impl fscore::fast::FastFs for MemFast {
         let mut s = m.fs.st.lock();
         let Some(n) = s.nodes.get_mut(&ino) else { return -9 };
         if n.seals & SEAL_SEAL != 0 { return -1; }
+        // Linux: sealing an executable file's execute bits seals its contents too (W^X).
+        let all = fscore::fast::SEAL_CONTENTS;
+        if bits & SEAL_EXEC != 0 && n.attr.mode & 0o111 != 0 && bits & all != all { return fscore::fast::SEALS_MORE; }
         n.seals |= bits;
         0
     }
@@ -1267,11 +1434,14 @@ impl fscore::fast::FastFs for MemFast {
     fn dup_open(&self, port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> {
         mnt_by_port(port)?.serve.dup_file(file_id, flags, &fast_cx(pid))
     }
-    fn set_memfd_name(&self, port: u32, file_id: u64, name: &[u8]) {
-        let Some(m) = mnt_by_port(port) else { return };
+    fn set_memfd_name(&self, port: u32, file_id: u64, name: &[u8], seals: u32) {
+        let Some(m) = mnt_by_port(port).filter(|m| m.fs.anon.load(Ordering::Relaxed)) else { return };
         let ino = match m.serve.file(file_id) { Some((ino, false)) => ino, _ => return };
         let mut g = m.fs.st.lock();
-        if let Some(n) = g.nodes.get_mut(&ino) { n.mname = name[..name.len().min(32)].to_vec(); }
+        if let Some(n) = g.nodes.get_mut(&ino).filter(|n| n.seals == 0 && n.attr.size == 0) {
+            n.mname = name[..name.len().min(32)].to_vec();
+            n.seals = seals;
+        }
     }
     fn pin(&self, port: u32, ino: u64) {
         if let Some(m) = mnt_by_port(port) { if let Some(n) = m.fs.st.lock().nodes.get_mut(&ino) { n.pins += 1; } }
@@ -1393,7 +1563,7 @@ pub fn devtmpfs_init() -> isize {
     if DEV_FS.get().is_some() { return 0; }
     let mut o = MountOpts::default();
     o.mode = Some(0o755);
-    let r = mount_inner("/dev", &o, 0, 0, false, false, None, "devtmpfs");
+    let r = mount_inner("/dev", &o, 0, 0, Default::default(), None, "devtmpfs");
     if r != 0 { return r; }
     let Some(m) = find_mnt("/dev") else { return -2 };
     DEV_FS.call_once(|| m);

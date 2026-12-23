@@ -120,6 +120,104 @@ impl<'a> Gate<'a> {
     }
 }
 
+/// Does an ESP of the disk `dev` hold Windows' boot manager?
+fn starts_windows(dev: &str, g: &Gpt) -> Result<bool, String> {
+    let mut boots = Ok(false);
+    for (_, e) in g.used().into_iter().filter(|(_, e)| e.ptype == gpt::ESP_TYPE) {
+        match Dev::open_window(dev, e.first * g.ss, (e.last - e.first + 1) * g.ss, false).and_then(|d| esp::probe_shared(&d)) {
+            Ok(p) => if p.has_windows && boots.is_ok() { boots = Ok(true) },
+            Err(er) => boots = Err(format!("the ESP cannot be read: {er}")),
+        }
+    }
+    boots
+}
+
+/// Name and size of every disk but `target`.
+fn other_disks(target: &str) -> Vec<(String, u64)> {
+    // 0: a card reader without a card
+    crate::disks::whole_disks().into_iter().map(|n| { let s = plan::disk_size(&n); (n, s) }).filter(|(n, s)| crate::disks::node(n) != target && *s != 0).collect()
+}
+
+fn check_disk(name: &str, size: u64) -> Result<crate::windows::Check, String> {
+    let mut f = File::open(crate::disks::node(name)).map_err(|e| e.to_string())?;
+    let ss = lbs(&f);
+    crate::windows::check_other(&mut f, ss, size)
+}
+
+fn read_gpt(dev: &str) -> Result<(File, Gpt), String> {
+    let mut disk = File::open(dev).map_err(|e| format!("{dev}: {e}"))?;
+    let ss = lbs(&disk);
+    let len = disk.seek(SeekFrom::End(0)).map_err(|e| format!("{dev}: {e}"))?;
+    let g = Gpt::read(&mut disk, ss, len / ss)?;
+    Ok((disk, g))
+}
+
+/// W1: refuse while a Windows on the disk, or one on another disk that starts from this disk's ESP, is not cleanly shut down.
+fn windows_state(disk: &mut File, g: &Gpt, target: &str) -> crate::windows::Verdict {
+    let boots = starts_windows(target, g);
+    let others: Vec<_> = if boots == Ok(true) { other_disks(target).into_iter().map(|(n, s)| { let r = check_disk(&n, s); (n, r) }).collect() } else { Vec::new() };
+    crate::windows::verdict((target.trim_start_matches("/dev/"), &crate::windows::check(disk, g)), boots, &others)
+}
+
+/// Before the whole disk `target` is erased: say what is on it, then gate W2. Does its EFI partition start a Windows that is on
+/// another disk? Then the person has to agree, with `--erase-windows-boot` or at the terminal.
+pub fn erase_gate(o: &Opts, target: &str, out: &Out) -> Result<(), String> {
+    use crate::windows::{self, Erase, OtherDisk};
+    out.info(&format!("{target} will be erased; on it now: {}", match File::open(target) {
+        Ok(mut f) => { let (ss, n) = (lbs(&f), f.seek(SeekFrom::End(0)).unwrap_or(0)); crate::contents::describe(&mut f, ss, n) }
+        Err(e) => format!("it cannot be read ({e})"),
+    }));
+    let mut gate = Gate { out, failed: Vec::new() };
+    let table = read_gpt(target);
+    let start = File::open(target).map_err(|e| e.to_string()).and_then(|mut f| {
+        let n = f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+        crate::contents::head(&mut f, 0, n).map_err(|e| e.to_string())
+    });
+    let whole = start.as_ref().ok().and_then(|h| crate::contents::kind(h));
+    let found = match (windows::erase_by_sector0(start.as_deref().map_err(|e| e.clone()), table.as_ref().err().map(|e| e.as_str()), whole), table) {
+        (Some(e), _) => e,
+        (None, Err(e)) => return Err(e), // not reached: that is an answer above
+        (None, Ok((mut disk, g))) => {
+            let boots = starts_windows(target, &g);
+            let others: Vec<OtherDisk> = if boots == Ok(false) { Vec::new() } else { other_disks(target).into_iter().map(|(name, size)| {
+                let starts_itself = read_gpt(&crate::disks::node(&name)).is_ok_and(|(_, g)| starts_windows(&crate::disks::node(&name), &g) == Ok(true));
+                OtherDisk { check: check_disk(&name, size), name, starts_itself }
+            }).collect() };
+            windows::lost_by_erasing(&windows::check(&mut disk, &g), boots, &others)
+        }
+    };
+    let m = match found { Erase::Ask(m) => m, Erase::Fine(m) => { gate.na("W2", "Windows", &m); return Ok(()) } };
+    if o.erase_windows_boot {
+        gate.pass("W2", "Windows", &format!("accepted: {m}"));
+        return Ok(());
+    }
+    gate.fail("W2", "Windows", &format!("{m} (--erase-windows-boot accepts that)"));
+    use std::io::IsTerminal;
+    if !o.json && !o.dry_run && std::io::stdin().is_terminal() {
+        eprint!("Erase {target} all the same? Type yes: ");
+        let mut l = String::new();
+        if std::io::stdin().read_line(&mut l).is_ok() && l.trim() == "yes" { return Ok(()); }
+    }
+    Err("nothing was written: a Windows on another disk may start from this disk".into())
+}
+
+fn windows_gate(gate: &mut Gate, v: crate::windows::Verdict) {
+    use crate::windows::Verdict;
+    match v {
+        Verdict::Refuse(m) => gate.fail("W1", "Windows", &m),
+        Verdict::Pass(m) => gate.pass("W1", "Windows", &m),
+        Verdict::NotApplicable(m) => gate.na("W1", "Windows", &m),
+    }
+}
+
+/// Gate W1 alone, for `espctl repair-esp`, which writes to an ESP of the disk `target`. false: it refuses.
+pub fn check_windows(target: &str, out: &Out) -> Result<bool, String> {
+    let (mut disk, g) = read_gpt(target)?;
+    let mut gate = Gate { out, failed: Vec::new() };
+    windows_gate(&mut gate, windows_state(&mut disk, &g, target));
+    Ok(gate.failed.is_empty())
+}
+
 /// `BLKWRWIN` on `f` (a whole-disk node). Ranges are (start, len) in 512-byte
 /// units; an empty list closes the window.
 #[repr(C)]
@@ -423,6 +521,7 @@ pub fn install(o: &Opts) -> Result<(), String> {
     // to the shrunk filesystem, which opens the gap the v1a flow below installs into.
     let g_disk = g.clone();
     let mut g = g;
+    windows_gate(&mut gate, windows_state(&mut disk, &g_disk, &target));
     let mut sessb: Option<crate::shrink::SessB> = None;
     if o.after_shrink {
         match crate::shrink::session_b(&g_disk, &target, o.backup_root.as_deref()) {
@@ -478,6 +577,7 @@ pub fn install(o: &Opts) -> Result<(), String> {
         f.read_to_end(&mut v).map_err(|e| e.to_string())?;
         v
     };
+    let mut menu = true;
     match &esp_ent {
         None => gate.fail("G6", "ESP", &format!("{} EFI system partitions on the target (need exactly 1)", esps.len())),
         Some(e) => {
@@ -487,9 +587,14 @@ pub fn install(o: &Opts) -> Result<(), String> {
                 Ok(p) if !p.fat32 => gate.fail("G6", "ESP", "the ESP is not FAT32"),
                 Ok(p) if p.dirty => gate.fail("G6", "ESP", "the ESP has its dirty bit set (fsck it first)"),
                 Ok(p) if p.has_ours => gate.fail("G6", "ESP", "LeandrOS files already exist on the ESP (repair flow: leandros-install repair-esp)"),
-                Ok(p) if !p.has_entries_dir => gate.fail("G6", "ESP", "no /loader/entries (not a systemd-boot ESP)"),
+                Ok(p) if !p.has_entries_dir && !p.has_windows => gate.fail("G6", "ESP", "no /loader/entries (not a systemd-boot ESP) and no Windows boot manager"),
+                Ok(p) if !p.has_entries_dir && !o.windows => gate.fail("G6", "ESP", "only Windows boots from this ESP: LeandrOS would need a firmware boot entry that you add yourself (--windows accepts that)"),
                 Ok(p) if p.free_bytes < MIB + limine_bin.len() as u64 => gate.fail("G6", "ESP", "not enough free space on the ESP"),
-                Ok(p) => gate.pass("G6", "ESP", &format!("FAT32, clean, systemd-boot layout, {} KiB free, no LeandrOS files yet", p.free_bytes >> 10)),
+                Ok(p) => {
+                    menu = p.has_entries_dir;
+                    let kind = if menu { "systemd-boot layout" } else { "Windows boot manager" };
+                    gate.pass("G6", "ESP", &format!("FAT32, clean, {kind}, {} KiB free, no LeandrOS files yet", p.free_bytes >> 10));
+                }
             }
         }
     }
@@ -541,7 +646,7 @@ pub fn install(o: &Opts) -> Result<(), String> {
             &format!("p{} entry:\n  old: {}\n  new: {}", sb_.slot + 1, fmt(&old), fmt(&new)),
         );
     }
-    let shared = esp::shared_files(efi_name, &limine_bin, &boot_pu);
+    let shared = esp::shared_files(efi_name, &limine_bin, &boot_pu, menu);
     let esp_list: Vec<String> = shared.iter().map(|(p, d)| format!("{{\"path\":\"/{}\",\"bytes\":{}}}", esc(p), d.len())).collect();
     out.event(
         &format!(
@@ -555,6 +660,9 @@ pub fn install(o: &Opts) -> Result<(), String> {
         ),
     );
     crate::install::emit_setup(o, &out);
+    if !menu && o.dry_run {
+        out.info(&crate::windows::boot_help(efi_name));
+    }
     if o.dry_run {
         let (old, new) = esp::preview_conf_rw(&src_esp, &root_pu, &rw).map_err(|e| format!("boot ESP limine.conf: {}", e))?;
         out.event(
@@ -642,11 +750,11 @@ pub fn install(o: &Opts) -> Result<(), String> {
     }
     anchor_rw.sync_all().map_err(io)?;
     copy::flush_dev(&anchor_rw);
-    if let Some(st) = &o.setup {
+    {
         // The root partition is inside the still-open gap window.
         let pno = ng.used().iter().find(|(_, e)| e.first == layout.root.0).map_or(0, |(i, _)| *i as u32 + 1);
         let node = crate::setup::ensure_part_node(&target, pno, layout.root.0 * S, layout.root.1 * S)?;
-        crate::setup::apply(&node, st, &out).map_err(|e| format!("personalize: {}", e))?;
+        crate::setup::apply(&node, o.setup.as_ref(), &out)?;
         anchor_rw.sync_all().map_err(io)?;
         copy::flush_dev(&anchor_rw);
     }
@@ -664,6 +772,9 @@ pub fn install(o: &Opts) -> Result<(), String> {
 
     if let Some(sb_) = &sessb {
         crate::shrink::finish_b(&sb_.dir);
+    }
+    if !menu {
+        out.info(&crate::windows::boot_help(efi_name));
     }
     out.event(
         &format!(
@@ -781,6 +892,7 @@ pub fn reinstall(o: &Opts) -> Result<(), String> {
     if !gate.failed.iter().any(|f| f == "R2") {
         gate.pass("R2", "disk", "valid GPT (primary = backup), pure protective MBR, nothing mounted");
     }
+    windows_gate(&mut gate, windows_state(&mut disk, &g, &target));
     // R3: the set, by type GUID and attribute bit 63.
     let set = match find_set(&g) {
         Ok(s) => {
@@ -830,15 +942,19 @@ pub fn reinstall(o: &Opts) -> Result<(), String> {
     let src_esp = Dev::open_window(&sdisk, esp_part.start, esp_part.size, false).map_err(|e| format!("boot ESP: {}", e))?;
     let efi_name = crate::conf::EFI_NAME;
     let limine_bin = read_fat_file(&src_esp, &format!("EFI/BOOT/{}", efi_name)).map_err(|e| format!("boot ESP {}: {}", efi_name, e))?;
+    let mut menu = true;
     {
         let d = Dev::open_window(&target, set.esp.first * S, len(&set.esp), false).map_err(|e| e.to_string())?;
         match esp::probe_shared(&d) {
             Err(er) => gate.fail("R6", "ESP", &format!("cannot read the ESP: {}", er)),
             Ok(p) if !p.fat32 => gate.fail("R6", "ESP", "the ESP is not FAT32"),
             Ok(p) if p.dirty => gate.fail("R6", "ESP", "the ESP has its dirty bit set (fsck it first)"),
-            Ok(p) if !p.has_entries_dir => gate.fail("R6", "ESP", "no /loader/entries (not a systemd-boot ESP)"),
+            Ok(p) if !p.has_entries_dir && !p.has_windows => gate.fail("R6", "ESP", "no /loader/entries (not a systemd-boot ESP) and no Windows boot manager"),
             Ok(p) if p.free_bytes < MIB => gate.fail("R6", "ESP", "not enough free space on the ESP"),
-            Ok(p) => gate.pass("R6", "ESP", &format!("FAT32, clean, systemd-boot layout, {} KiB free", p.free_bytes >> 10)),
+            Ok(p) => {
+                menu = p.has_entries_dir;
+                gate.pass("R6", "ESP", &format!("FAT32, clean, {}, {} KiB free", if menu { "systemd-boot layout" } else { "Windows boot manager" }, p.free_bytes >> 10));
+            }
         }
     }
     // R7: backup space; R8: power.
@@ -858,7 +974,7 @@ pub fn reinstall(o: &Opts) -> Result<(), String> {
         return Err(format!("preflight failed: {}", gate.failed.join(",")));
     }
     let nvme = plan::bus_of(&tname) == "nvme";
-    let shared = esp::shared_files(efi_name, &limine_bin, &boot_pu);
+    let shared = esp::shared_files(efi_name, &limine_bin, &boot_pu, menu);
     let n = |e: &gpt::Entry| g.used().iter().find(|(_, x)| x.first == e.first).map_or(0, |(i, _)| i + 1);
     let act = |role: &str, e: &gpt::Entry, action: &str| {
         format!("{{\"role\":\"{}\",\"n\":{},\"first\":{},\"last\":{},\"partuuid\":\"{}\",\"action\":\"{}\"}}", role, n(e), e.first, e.last, pu(e), action)
@@ -979,9 +1095,9 @@ pub fn reinstall(o: &Opts) -> Result<(), String> {
     anchor_rw.sync_all().map_err(io)?;
     copy::flush_dev(&anchor_rw);
 
-    if let Some(st) = &o.setup {
+    {
         let node = crate::setup::ensure_part_node(&target, n(&set.root) as u32, set.root.first * S, len(&set.root))?;
-        crate::setup::apply(&node, st, &out).map_err(|e| format!("personalize: {}", e))?;
+        crate::setup::apply(&node, o.setup.as_ref(), &out)?;
         anchor_rw.sync_all().map_err(io)?;
         copy::flush_dev(&anchor_rw);
     }

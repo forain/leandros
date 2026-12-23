@@ -17,7 +17,7 @@ connected scan vanished, and the stale group key stayed for the next rekey inter
 - wifisim `gtk-rekey-during-scan`: group message 1 delivered while a connected scan waits must install the key.
   Red before the fix (`installs 3->3 ... dropped 1`), green after (`3->4 key 1->2, held 1`). aarch64 regress PASS.
 
-## Laptop trial (kernel eapoldrop-4c4dea6f = main 345bca30+ incl. this lane; iwlwifi.mgr=1), Anvara 60 s rekeys
+## Laptop trial (kernel eapoldrop-4c4dea6f = main 345bca30+ incl. this lane; iwlwifi.mgr=1), HomeAP 60 s rekeys
 | run | install intervals | undecrypted (mc) | eapol rx / held / dropped / qfull | ping loss, gaps>1 s |
 |---|---|---|---|---|
 | t1 15 min | 15 x 59-61 s | flat (0 new) | +16 / 0 / 0 / 0 | 2.2 %, 2 (2.0 s, 1.2 s; not at rekeys) |
@@ -32,4 +32,4 @@ connected scan vanished, and the stale group key stayed for the next rekey inter
 - Promoted: good = bbb44e1565b0 (eapoldrop-4c4dea6f).
 
 ## Open
-- Source of the 120 s waits in t2. Anvara rekey can go back to 3600 s.
+- Source of the 120 s waits in t2. HomeAP rekey can go back to 3600 s.

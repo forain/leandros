@@ -11,7 +11,7 @@ pub(super) fn new_table() -> Mutex<IrqfdTable> { Mutex::new(IrqfdTable::new()) }
 
 fn fd_slot(pid: u32, fd: u32) -> Result<usize, isize> {
     match vfs::vfs_get_node_kind(pid, fd as usize) {
-        Some(vfs::VnodeKind::EventFd { slot }) => Ok(slot),
+        Some(vfs::VnodeKind::EventFd { slot }) => Ok(slot.to_bits() as usize),
         Some(_) => Err(-22),
         None => Err(-9),
     }

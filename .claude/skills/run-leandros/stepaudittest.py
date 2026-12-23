@@ -35,9 +35,6 @@ def main(argv):
         env = dict(os.environ, LEANDROS_STEP_AUDIT="1", LEANDROS_APK_LOCKED="1", LEANDROS_KERNEL_TAG="stepaudit")
         for k in ("KMOD_ONLY", "KMOD_TEST", "KMOD_EXTRA", "LEANDROS_STEP_CACHE"):
             env.pop(k, None)
-        if "LEANDROS_M5_SHIP" not in env:   # not the ship tree other builds write to
-            env["LEANDROS_M5_SHIP"] = os.path.join(var, ".m5-ship")
-            shutil.copytree(os.path.expanduser("~/code/leandros-artifacts/m5-session-ship"), env["LEANDROS_M5_SHIP"], symlinks=True)
         r = subprocess.run(["./scripts/build-all.sh", "--arch", arch], cwd=var, env=env, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True, errors="replace")
         with open(os.path.join(var, "scripts/build-all.sh")) as f:

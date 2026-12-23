@@ -280,21 +280,19 @@ impl Vgic {
 
     /// Top-level MMIO. `vcpu` is the faulting vCPU. Returns false if gpa is not ours.
     pub fn mmio(&mut self, vcpu: usize, gpa: u64, len: usize, write: bool, val: &mut u64) -> bool {
-        self.mmio_mem(vcpu, gpa, len, write, val, &mut super::its::NoMem)
+        super::its::ItsOps::mmio_mem(self, vcpu, gpa, len, write, val, &mut super::its::NoMem)
     }
 
-    /// `mmio` with guest memory (ITS command queue, LPI property table).
-    pub fn mmio_mem(&mut self, vcpu: usize, gpa: u64, len: usize, write: bool, val: &mut u64, mem: &mut dyn super::its::GuestMem) -> bool {
-        let r = self.mmio_inner(vcpu, gpa, len, write, val, mem);
-        self.lpi_pending_sync(mem);
-        r
-    }
-
-    fn mmio_inner(&mut self, vcpu: usize, gpa: u64, len: usize, write: bool, val: &mut u64, mem: &mut dyn super::its::GuestMem) -> bool {
+    /// The part of a guest MMIO that needs no guest memory: everything but writes to the ITS (`ItsOps::its_mmio_write`).
+    /// The caller has to look at `its_work` afterwards.
+    pub fn mmio_state(&mut self, vcpu: usize, gpa: u64, len: usize, write: bool, val: &mut u64) -> bool {
         if !matches!(len, 1 | 2 | 4 | 8) || vcpu >= self.nr_vcpus {
             return false;
         }
-        if self.its_mmio(gpa, len, write, val, mem) { return true; }
+        if self.its_frame(gpa) {
+            if !write { self.its_mmio_read(gpa, len, val); }
+            return true;
+        }
         if let Some(b) = self.dist_base {
             let size = if self.version == Version::V3 { 0x1_0000 } else { 0x1000 };
             if gpa >= b && gpa < b + size {

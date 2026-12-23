@@ -30,10 +30,14 @@ pub struct Vm {
     pub tgid: u32,
     /// Page-table root of the creator's address space (the invalidate hook's key).
     pub as_root: usize,
+    /// The same address space by its number, which is never used again.
+    as_id: u64,
     pub ipa_bits: u32,
     pub slots: Mutex<SlotTable>,
-    /// Serializes `set_memory_region` (slot table + dirty bitmap), like Linux `slots_lock`.
-    pub slots_lock: Mutex<()>,
+    /// Serializes changes of the slot table and what belongs to it (dirty bitmap, MTE), like Linux `slots_lock`. It sleeps:
+    /// its holders look at the address space, fault in memory and copy from and to the user. Order: slots_lock, then the
+    /// address space, then `s2`, then `slots`; `vcpus` is taken for a moment and nothing but `arch` or `vgic` under it.
+    pub slots_lock: sleeplock::SleepLock,
     /// Dirty bitmap per memslot id (`Some` while the slot has LOG_DIRTY_PAGES; `dirty.rs`).
     pub dirty: Mutex<[Option<Vec<u64>>; KVM_NR_MEMSLOTS as usize]>,
     /// KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 enabled: GET_DIRTY_LOG does not clear/protect.
@@ -67,6 +71,16 @@ impl Vm {
 
     /// Unmap `[ipa, ipa+len)` from stage 2: TLBI first, then unpin the frames.
     pub fn unmap_ipa(&self, ipa: u64, len: u64) {
+        // A small range without an allocation (`mm::vmm::HOOK_SMALL`): write-back comes here when memory is short.
+        const SMALL: usize = 64;
+        if ipa % 4096 == 0 && len <= SMALL as u64 * 4096 {
+            let (mut pas, mut n) = ([0u64; SMALL], 0usize);
+            self.s2.lock().unmap(ipa, len, |pa| { pas[n] = pa; n += 1; });
+            if n == 0 { return; }
+            self.tlb_range(ipa, len);
+            for &pa in &pas[..n] { if !archm::is_gicv_pa(pa) { kenv::unpin_user_page(pa as usize); } }
+            return;
+        }
         let mut pas: Vec<u64> = Vec::new();
         self.s2.lock().unmap(ipa, len, |pa| pas.push(pa));
         if pas.is_empty() { return; }
@@ -99,13 +113,13 @@ pub(super) fn create(pid: u32, arg: usize) -> isize {
     let max = archm::ipa_max_bits();
     let want = match (arg & 0xff) as u32 { 0 => 40u32.min(max), b => b };
     if want < 32 || want > max { return -22; }
-    let Some(as_root) = kenv::as_root() else { return -22 };
+    let (Some(as_root), Some(as_id)) = (kenv::as_root(), kenv::as_id()) else { return -22 };
     let s2 = match Stage2::new(KFrames, want) { Ok(s) => s, Err((_, _)) => return -12 };
     let arch = archm::VmArch::new(&s2);
     let id = next_serial();
     let vm = Arc::new(Vm {
-        id, tgid: kenv::tgid_of(pid), as_root, ipa_bits: want,
-        slots: Mutex::new(SlotTable::new()), slots_lock: Mutex::new(()), dirty: Mutex::new([const { None }; KVM_NR_MEMSLOTS as usize]), manual_protect: AtomicBool::new(false), ring_bytes: AtomicU32::new(0), ring_bitmap: AtomicBool::new(false), dstats: dirty::Stats::default(), mte: AtomicBool::new(false), s2: Mutex::new(s2),
+        id, tgid: kenv::tgid_of(pid), as_root, as_id, ipa_bits: want,
+        slots: Mutex::new(SlotTable::new()), slots_lock: sleeplock::SleepLock::new(), dirty: Mutex::new([const { None }; KVM_NR_MEMSLOTS as usize]), manual_protect: AtomicBool::new(false), ring_bytes: AtomicU32::new(0), ring_bitmap: AtomicBool::new(false), dstats: dirty::Stats::default(), mte: AtomicBool::new(false), s2: Mutex::new(s2),
         arch, vcpus: Mutex::new([const { None }; KVM_MAX_VCPUS as usize]),
         ioevents: Mutex::new(Vec::new()), irqfds: super::irqfd::new_table(), routes: Mutex::new(::kvm::irqfd::Routes::new()), vgic_dev: AtomicU32::new(0), vgic: Mutex::new(None),
     });
@@ -114,9 +128,14 @@ pub(super) fn create(pid: u32, arg: usize) -> isize {
     install(pid, K_VM, id, Obj::Vm(vm))
 }
 
+impl Vm {
+    /// Is the caller the process that made the VM, still in the address space the memory slots are of (Linux: `kvm->mm`)?
+    pub fn owned(&self, pid: u32) -> bool { kenv::tgid_of(pid) == self.tgid && kenv::as_id() == Some(self.as_id) }
+}
+
 pub(super) fn ioctl(vm: &Arc<Vm>, pid: u32, cmd: usize, arg: usize) -> isize {
     use ::kvm::abi::ioctl::*;
-    if kenv::tgid_of(pid) != vm.tgid { return -5; } // EIO, as on Linux
+    if !vm.owned(pid) { return -5; } // EIO, as on Linux
     #[cfg(target_arch = "x86_64")]
     if let Some(r) = archm::vm_ioctl(vm, cmd, arg) { return r; }
     match cmd {

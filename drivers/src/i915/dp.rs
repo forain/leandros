@@ -47,6 +47,9 @@ pub struct DpCfg {
     pub force_lanes: u8,
     /// `i915.dp_tps3` != 0: use TPS3 at HBR2 when the sink supports it.
     pub tps3: bool,
+    /// `i915.dp_normal_late=1`: the idle pattern after training, pixels only once the transcoder
+    /// runs (Linux before gen9; gen9 sends pixels right after training, the default here).
+    pub normal_late: bool,
     /// PCI device id (selects the DDI_BUF_TRANS table).
     pub devid: u16,
 }
@@ -284,9 +287,13 @@ fn link_up(p: &mut HdmiPort, h: &dyn DispHw) -> Result<(), TrainErr> {
         return Err(e);
     }
     aux(io.write(DPCD_TRAIN_PAT, &[0]))?;
-    io.set_pattern(Pattern::Normal);
+    // A retrain happens with the transcoder on: pixels at once.
+    io.set_pattern(if cfg.normal_late && p.steps & S_TRANS == 0 { Pattern::Idle } else { Pattern::Normal });
     Ok(())
 }
+
+/// The switch to pixels that `normal_late` left for after the transcoder enable.
+pub(super) fn send_pixels(p: &HdmiPort, h: &dyn DispHw) { io_of(p, h).set_pattern(Pattern::Normal); }
 
 /// Steps 0-9' of the enable, including training with fallback.
 pub(super) fn pre_enable(p: &mut HdmiPort, h: &dyn DispHw) -> Result<(), ExtErr> {

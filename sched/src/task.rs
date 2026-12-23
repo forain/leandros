@@ -227,7 +227,7 @@ impl SigInfo {
     /// kept for callers with no `PosixTimer` in hand; `check_timers` and
     /// `service_timers_irq` build the real per-timer payload via `timer`.
     pub const TIMER: SigInfo =
-        SigInfo { si_code: SI_TIMER, si_pid: 0, si_uid: 0, si_status: 0, si_addr: 0, si_value: 0 };
+        SigInfo { si_code: SI_TIMER, si_pid: 0, si_uid: 0, si_status: 0, si_addr: 1, si_value: 0 };
 
     /// `kill(2)` / `killpg(2)` from process `pid` running as `uid`.
     pub const fn user(pid: Pid, uid: u32) -> SigInfo {
@@ -267,8 +267,11 @@ impl SigInfo {
     /// (`si_tid`/`si_overrun`/`si_value` in the SI_TIMER case).
     pub const fn timer(timerid: i32, overrun: i32, value: u64) -> SigInfo {
         SigInfo { si_code: SI_TIMER, si_pid: timerid, si_uid: overrun as u32, si_status: 0,
-                  si_addr: 0, si_value: value }
+                  si_addr: 1, si_value: value }
     }
+
+    /// Really from a timer: `rt_sigqueueinfo` may carry the same `si_code`, but never `si_addr`, which is not shown to user space here.
+    pub const fn is_timer(&self) -> bool { self.si_code == SI_TIMER && self.si_addr == 1 }
 }
 
 /// Number of `RLIMIT_*` resources (Linux `RLIM_NLIMITS`).
@@ -282,6 +285,9 @@ pub const RLIMIT_CORE: usize = 4;
 pub const RLIMIT_AS: usize = 9;
 pub const RLIMIT_NPROC: usize = 6;
 pub const RLIMIT_NOFILE: usize = 7;
+pub const RLIMIT_MEMLOCK: usize = 8;
+pub const RLIMIT_SIGPENDING: usize = 11;
+pub const RLIMIT_MSGQUEUE: usize = 12;
 pub const RLIMIT_NICE: usize = 13;
 pub const RLIMIT_RTPRIO: usize = 14;
 /// `/proc/sys/fs/nr_open`: the ceiling RLIMIT_NOFILE's hard limit may be
@@ -299,10 +305,14 @@ pub const NOFILE_DEFAULT_MAX: u64 = 524_288;
 /// RLIMIT_NPROC reports the real ceiling, `MAX_PROCESSES` (half the task
 /// table, as Linux defaults it to half of `threads-max`), and is enforced for
 /// non-root callers by `fork_admission`.
+/// RLIMIT_SIGPENDING is a quarter of the real-time signal queue (see `rtq`).
+/// RLIMIT_MSGQUEUE is Linux's default, for the message queues a user has made.
 /// RLIMIT_NOFILE starts at soft 1024 / hard 524288 and is enforced by the fd tables.
 pub const RLIMIT_DEFAULTS: [[u64; 2]; RLIM_NLIMITS] = {
     let mut l = [[RLIM_INFINITY, RLIM_INFINITY]; RLIM_NLIMITS];
     l[RLIMIT_NPROC] = [crate::runqueue::MAX_PROCESSES as u64, crate::runqueue::MAX_PROCESSES as u64];
+    l[RLIMIT_SIGPENDING] = [crate::rtq::PER_USER, crate::rtq::PER_USER];
+    l[RLIMIT_MSGQUEUE] = [819_200, 819_200];
     l[RLIMIT_NICE] = [0, 0];
     l[RLIMIT_RTPRIO] = [0, 0];
     l[RLIMIT_NOFILE] = [NOFILE_DEFAULT_CUR, NOFILE_DEFAULT_MAX];
@@ -359,6 +369,10 @@ pub struct Task {
     /// non-SIGCHLD child is a "clone child" that only `__WCLONE`/`__WALL`
     /// waits see.
     pub exit_signal:  u8,
+    /// Which program the process runs: a new number at every execve, the parent's after a fork (Linux `self_exec_id`).
+    pub exec_id:      u32,
+    /// The parent's `exec_id` when it made this process: `exit_signal` was meant for that program, another one gets SIGCHLD.
+    pub parent_exec_id: u32,
     /// sched_setaffinity(2) mask, CPU i = bit i; 0 = every CPU (never set).
     /// Stored and reported only: placement does not consult it yet.
     pub affinity:     u64,
@@ -486,6 +500,8 @@ pub struct Task {
     pub oom_score_adj: i32,
     /// personality(2) word, inherited by fork and kept across execve.
     pub persona: u32,
+    /// Login uid and session id, `/proc/<pid>/{loginuid,sessionid}`: see [`crate::audit`].
+    pub audit: (u32, u32),
     /// User namespace (0 = initial); one counted reference.
     pub userns: crate::ns::NsRef,
     /// Linux `mm->user_ns`: the user namespace of the task at exec (mm creation). Copied across
@@ -504,6 +520,8 @@ pub struct Task {
     /// cgroup namespace (0 = initial) and the cgroup this thread belongs to.
     pub cgns: crate::ns::NsRef,
     pub cgroup: crate::cgroup::CgId,
+    /// Kills of cgroups there had been when it came into `cgroup` (see `cgroup::killed`).
+    pub cgroup_since: u64,
     pub egid: u32,
     pub suid: u32,
     pub sgid: u32,
@@ -579,13 +597,9 @@ pub struct Task {
     pub heap_end:   usize,
 
     // ââ Architecture-specific TLS register âââââââââââââââââââââââââââââââââââ
-    /// x86-64: FS.base (thread-local storage pointer), saved/restored on switch.
-    /// AArch64: TPIDR_EL0, saved/restored on switch.
-    pub tls_base: u64,
-    /// x86-64: the user GS.base (arch_prctl ARCH_SET_GS). Loaded into the
-    /// GS_BASE MSR on every return to user mode on the CPU running the task
-    /// (see `arch_set_user_gs`). Unused on AArch64.
-    pub user_gs_base: u64,
+    // FS.base and GS.base (x86-64) and TPIDR_EL0 (AArch64) have no field here: user mode writes them without a system call, so
+    // only the register (`context::current_tls_base`, `current_gs_base`) or, for a task that is switched out, its `ctx` knows
+    // the value.
 
     // ââ Filesystem state ââââââââââââââââââââââââââââââââââââââââââââââââââââââ
     /// Current working directory, host-absolute and normalised; `None` is
@@ -598,6 +612,8 @@ pub struct Task {
     /// explicit `chroot(2)`. Storing it host-absolute lets the non-chrooted
     /// path skip every root-related step and behave exactly as before.
     pub root:     Option<alloc::sync::Arc<[u8]>>,
+    /// `crate::mount_ids_next` when `cwd` and when `root` was set: they cannot lie in a mount made later, whatever their path says.
+    pub fs_at:    (u64, u64),
     /// Set by the VFS around a dispatch whose paths were resolved in mount-namespace
     /// space: filesystems must not follow symlinks themselves (they fail closed).
     pub strict_links: bool,
@@ -685,7 +701,7 @@ pub struct Task {
     /// stack and dropped the Task, so wait4/SIGCHLD never precede the release.
     pub notice_deferred: bool,
     /// The parent notice built by `exit` for the deferred report (parent, status, uid, exit signal).
-    pub deferred_notice: Option<(Pid, crate::ExitStatus, u32, u8)>,
+    pub deferred_notice: Option<crate::ExitNotice>,
     /// L5.12: this group leader exited (`pthread_exit`) while other threads
     /// were still alive. It stays a Zombie in the run queue, so the
     /// process-level state it carries (pid == tgid, reply port, creds,
@@ -737,6 +753,17 @@ pub struct Task {
     /// The epoll syscall layer's per-thread interest snapshot (opaque here;
     /// `kernel/src/syscall.rs` `EpCache`). Dropped with the task.
     pub ep_cache: Option<alloc::boxed::Box<dyn core::any::Any + Send>>,
+    /// What the thread died with (`crate::task_kept_swap`), from its scheduler slot. Dropped with the task.
+    pub kept: Option<crate::TaskKept>,
+    /// The files an exec of this thread keeps from being written to while it loads them (`crate::exec_text_set`). Here
+    /// because a thread that dies in its exec does not unwind; dropped with the task.
+    pub exec_text: [Option<crate::ExeText>; 2],
+    /// What an exec of this thread has built so far, while it waits for something (`crate::exec_image_swap`). Here for the same
+    /// reason; dropped with the task.
+    pub exec_image: crate::ExecImage,
+    /// What a task killed inside a file-system call had borrowed (`fsctx::borrow_cred`), put here when it leaves its slot so
+    /// that the reaper drops it outside every lock. Nothing reads it.
+    pub borrowed_cred: Option<alloc::sync::Arc<xattr::Cred>>,
 
     // ââ lane percpu ââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
     /// Slot index in the run-queue table (`crate::slot::NO_SLOT` until
@@ -914,10 +941,12 @@ impl Task {
             c_maxrss_kb: 0,
             hwm_pages: 0,
             exit_signal: 17, // SIGCHLD
+            exec_id: 0,
+            parent_exec_id: 0,
             affinity: 0,
             pdeath_signal: 0,
             fs_id: 0,
-            start_ns: crate::monotonic_ns(),
+            start_ns: crate::boottime_ns(),
             saved_sigmask: None,
             restart_block: [0; 8],
             ctx: if entry == 0 {
@@ -961,6 +990,7 @@ impl Task {
             utsns: crate::ns::NsRef::INIT,
             cgns: crate::ns::NsRef::INIT,
             cgroup: 0,
+            cgroup_since: 0,
             egid: 0,
             suid: 0,
             sgid: 0,
@@ -973,6 +1003,7 @@ impl Task {
             child_subreaper: false,
             oom_score_adj: 0,
             persona: 0,
+            audit: crate::audit::NONE,
             rlimits: RLIMIT_DEFAULTS,
             signal_pending: 0,
             signal_mask: 0,
@@ -984,10 +1015,9 @@ impl Task {
             rseq: crate::rseq::RseqReg::NONE,
             heap_start: 0,
             heap_end: 0,
-            tls_base: 0,
-            user_gs_base: 0,
             cwd: None,  // "/"
             root: None, // not chrooted
+            fs_at: (0, 0),
             strict_links: false,
             exec_open: 0,
             exec_open_key: 0,
@@ -1018,6 +1048,10 @@ impl Task {
             seccomp: crate::seccomp::SeccompSlot::new(),
             listen: crate::PollListen::OFF,
             ep_cache: None,
+            kept: None,
+            exec_text: [None, None],
+            exec_image: crate::ExecImage::NONE,
+            borrowed_cred: None,
             slot: crate::slot::NO_SLOT,
             magic: crate::slot::TASK_MAGIC,
         };
@@ -1257,12 +1291,6 @@ impl Task {
         let heap_end_ptr = (dest as usize + core::mem::offset_of!(Task, heap_end)) as *mut usize;
         core::ptr::write_volatile(heap_end_ptr, 0);
 
-        let tls_base_ptr = (dest as usize + core::mem::offset_of!(Task, tls_base)) as *mut u64;
-        core::ptr::write_volatile(tls_base_ptr, 0);
-
-        let user_gs_ptr = (dest as usize + core::mem::offset_of!(Task, user_gs_base)) as *mut u64;
-        core::ptr::write_volatile(user_gs_ptr, 0);
-
         let umask_ptr = (dest as usize + core::mem::offset_of!(Task, umask)) as *mut u32;
         core::ptr::write_volatile(umask_ptr, 0o022);
 
@@ -1319,7 +1347,7 @@ impl Task {
         core::ptr::write_volatile(mm_released_ptr, false);
         let notice_deferred_ptr = (dest as usize + core::mem::offset_of!(Task, notice_deferred)) as *mut bool;
         core::ptr::write_volatile(notice_deferred_ptr, false);
-        let deferred_notice_ptr = (dest as usize + core::mem::offset_of!(Task, deferred_notice)) as *mut Option<(Pid, crate::ExitStatus, u32, u8)>;
+        let deferred_notice_ptr = (dest as usize + core::mem::offset_of!(Task, deferred_notice)) as *mut Option<crate::ExitNotice>;
         core::ptr::write(deferred_notice_ptr, None);
         let forced_exit_ptr = (dest as usize + core::mem::offset_of!(Task, forced_exit)) as *mut u32;
         core::ptr::write_volatile(forced_exit_ptr, 0);
@@ -1339,6 +1367,11 @@ impl Task {
         let ep_cache_ptr = (dest as usize + core::mem::offset_of!(Task, ep_cache))
             as *mut Option<alloc::boxed::Box<dyn core::any::Any + Send>>;
         core::ptr::write(ep_cache_ptr, None);
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, kept)) as *mut Option<crate::TaskKept>, None);
+        let exec_text_ptr = (dest as usize + core::mem::offset_of!(Task, exec_text)) as *mut [Option<crate::ExeText>; 2];
+        core::ptr::write(exec_text_ptr, [None, None]);
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, exec_image)) as *mut crate::ExecImage, crate::ExecImage::NONE);
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, borrowed_cred)) as *mut Option<alloc::sync::Arc<xattr::Cred>>, None);
 
         let msg2 = b"Task::new_kernel_inplace: completed\r\n";
         for &b in msg2 { arch_serial_putc(b); }
@@ -1377,10 +1410,12 @@ impl Task {
             c_maxrss_kb: 0,
             hwm_pages: 0,
             exit_signal: 17, // SIGCHLD
+            exec_id: 0,
+            parent_exec_id: 0,
             affinity: 0,
             pdeath_signal: 0,
             fs_id: 0,
-            start_ns: crate::monotonic_ns(),
+            start_ns: crate::boottime_ns(),
             saved_sigmask: None,
             restart_block: [0; 8],
             ctx: crate::context::CpuContext::new_user_task_with_pt(user_entry, user_sp, kernel_stack_virt + kernel_stack_size, page_table),
@@ -1421,6 +1456,7 @@ impl Task {
             utsns: crate::ns::NsRef::INIT,
             cgns: crate::ns::NsRef::INIT,
             cgroup: 0,
+            cgroup_since: 0,
             egid: 0,
             suid: 0,
             sgid: 0,
@@ -1433,6 +1469,7 @@ impl Task {
             child_subreaper: false,
             oom_score_adj: 0,
             persona: 0,
+            audit: crate::audit::NONE,
             rlimits: RLIMIT_DEFAULTS,
             signal_pending: 0,
             signal_mask: 0,
@@ -1444,10 +1481,9 @@ impl Task {
             rseq: crate::rseq::RseqReg::NONE,
             heap_start: 0,
             heap_end: 0,
-            tls_base: 0,
-            user_gs_base: 0,
             cwd: None,  // "/"
             root: None, // not chrooted
+            fs_at: (0, 0),
             strict_links: false,
             exec_open: 0,
             exec_open_key: 0,
@@ -1478,6 +1514,10 @@ impl Task {
             seccomp: crate::seccomp::SeccompSlot::new(),
             listen: crate::PollListen::OFF,
             ep_cache: None,
+            kept: None,
+            exec_text: [None, None],
+            exec_image: crate::ExecImage::NONE,
+            borrowed_cred: None,
             slot: crate::slot::NO_SLOT,
             magic: crate::slot::TASK_MAGIC,
         };

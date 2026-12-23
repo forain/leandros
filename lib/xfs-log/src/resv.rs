@@ -274,20 +274,27 @@ pub fn allocfree<D: LogDev>(xl: &XLog<D>, lv: &AgLv, k: u64) -> u64 {
     n + 3 + 6
 }
 
-/// Blocks of a new directory entry (only the short, block and leaf forms exist here: a directory
-/// that would need the node form is refused before the transaction): the directory grows by a data
-/// block, and the first growth past
-/// one block makes the leaf and free-index blocks too (the leaf form's three kinds of block), and
-/// their extents go into the block map.
+/// Most blocks one entry takes from, or gives back to, a directory `dp`: a data block, a free-index
+/// block, and in the node form one block per level of the tree (at most a leaf, five levels of nodes
+/// and a new root); a directory of one block grows to the leaf form or not at all.
+fn dir_blocks<D: LogDev>(xl: &XLog<D>, dp: u64) -> Result<u64> {
+    let ip = xl.inode_view(dp)?;
+    let one = xfs_core::util::be64(&ip, 56) <= xl.sb.blocksize as u64;
+    Ok(if one { 3 } else { 9 })
+}
+
+/// Blocks of a new directory entry: the directory's own (`dir_blocks`), and their extents go into the
+/// block map.
 pub fn dir_enter<D: LogDev>(xl: &XLog<D>, lv: &AgLv, dp: u64) -> Result<u64> {
-    const DIR_BLOCKS: u64 = 3;
-    Ok(DIR_BLOCKS + bmbt_need(xl, dp, DIR_BLOCKS)? + allocfree(xl, lv, DIR_BLOCKS))
+    let n = dir_blocks(xl, dp)?;
+    Ok(n + bmbt_need(xl, dp, n)? + allocfree(xl, lv, n))
 }
 
 /// Blocks a removed directory entry can need: a freed block in the middle of the directory splits
-/// an extent in two, and the free of the block.
+/// an extent in two, and the free of the block; the node form can free one per level besides.
 pub fn dir_remove<D: LogDev>(xl: &XLog<D>, lv: &AgLv, dp: u64) -> Result<u64> {
-    Ok(bmbt_need(xl, dp, 2)? + allocfree(xl, lv, 2))
+    let n = dir_blocks(xl, dp)?.saturating_sub(1);
+    Ok(bmbt_need(xl, dp, n)? + allocfree(xl, lv, n))
 }
 
 /// Blocks of a new inode: a whole chunk (the inode chunk's blocks) and the records of the chunk in

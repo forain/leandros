@@ -8,7 +8,8 @@
 //! [`TunBackend`] hook table the net server registers (`tunbe`), mirroring
 //! `drivers::netdev::set_link_hook`. With no backend TUNSETIFF is ENODEV.
 //!
-//! Locks: `OPENS` is a leaf. Backend hooks run with it released. `deliver`
+//! Locks: `OPENS` is a leaf. `ATTACH` (sleeping) is held around
+//! one whole TUNSETIFF. Backend hooks run with it released. `deliver`
 //! is called by the net daemon after the stack lock is dropped.
 
 use alloc::collections::VecDeque;
@@ -17,17 +18,35 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use ipc::Message;
 use spin::Mutex;
 
+pub use crate::vifsel::Owner;
+
 pub type TunHandle = u32;
 
-/// The interface side. `attach` creates (or re-attaches the persistent
-/// interface called) `name` in `netns` and returns (ifindex, final name);
-/// `input` hands the backend a frame the fd wrote (EIO when the link is
-/// down); `detach` runs when the fd closes: `keep` leaves the interface in
-/// place (TUNSETPERSIST), otherwise it is destroyed.
+/// The interface side. `attach` creates `name` in `netns` or re-attaches the
+/// persistent interface of that name, whose owner it hands back; the caller
+/// `by` must be allowed to. `input` hands the backend a frame the fd wrote (EIO
+/// when the link is down); `detach` runs when the fd closes: `keep` leaves the
+/// interface in place for that owner (TUNSETPERSIST), otherwise it is destroyed.
 pub struct TunBackend {
-    pub attach: fn(netns: u16, name: &[u8; 16], tap: bool, h: TunHandle) -> Result<(u32, [u8; 16]), i32>,
+    pub attach: fn(netns: u16, name: &[u8; 16], tap: bool, h: TunHandle, by: Caller) -> Result<([u8; 16], Option<Owner>), i32>,
     pub input: fn(h: TunHandle, frame: &[u8]) -> Result<(), i32>,
-    pub detach: fn(h: TunHandle, keep: bool),
+    pub detach: fn(h: TunHandle, keep: Option<Owner>),
+}
+
+/// The caller of TUNSETIFF: `capable` is CAP_NET_ADMIN over the namespace,
+/// `groups[..ngroups]` the effective group and the supplementary ones.
+#[derive(Clone, Copy)]
+pub struct Caller { pub capable: bool, pub euid: u32, pub groups: [u32; sched::task::NGROUPS_MAX + 1], pub ngroups: usize }
+
+impl Caller {
+    fn current(capable: bool) -> Caller {
+        let mut sup = [0u32; sched::task::NGROUPS_MAX];
+        let n = sched::groups_of(sched::current_pid(), &mut sup);
+        let mut groups = [0u32; sched::task::NGROUPS_MAX + 1];
+        groups[0] = sched::current_egid();
+        groups[1..=n].copy_from_slice(&sup[..n]);
+        Caller { capable, euid: sched::current_euid(), groups, ngroups: n + 1 }
+    }
 }
 
 static BACKEND: AtomicUsize = AtomicUsize::new(0);
@@ -54,6 +73,11 @@ pub fn device_port() -> Option<u32> {
 
 struct Attached { tap: bool, pi: bool, name: [u8; 16], persist: bool, owner: u32, group: u32 }
 
+impl Attached {
+    /// What `detach` leaves the interface with.
+    fn keep(&self) -> Option<Owner> { self.persist.then_some(Owner { uid: self.owner, gid: self.group }) }
+}
+
 struct TOpen {
     id: u32,
     /// The opener's netns, pinned for as long as the fd is open.
@@ -65,10 +89,9 @@ struct TOpen {
 
 static OPENS: Mutex<Vec<TOpen>> = Mutex::new(Vec::new());
 
-/// A persistent interface with no fd: keeps its netns alive and remembers
-/// who may re-attach it.
-struct Persist { ns: sched::ns::NsRef, name: [u8; 16], tap: bool, owner: u32, group: u32 }
-static PERSIST: Mutex<Vec<Persist>> = Mutex::new(Vec::new());
+/// One TUNSETIFF at a time, from finding the interface to storing the
+/// attachment (Linux holds the rtnl lock around tun_set_iff).
+static ATTACH: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
 
 fn wake_tag(open_id: u32) -> u64 { sched::poll_tag(sched::poll_class::NETCTL, open_id) }
 fn wake(mask: u64) {
@@ -87,10 +110,13 @@ pub fn deliver(h: TunHandle, frame: Vec<u8>) {
         let out = if a.pi {
             let et = if a.tap { if frame.len() >= 14 { u16::from_be_bytes([frame[12], frame[13]]) } else { 0 } }
                      else if frame.first().map_or(false, |b| b >> 4 == 6) { 0x86dd } else { 0x0800 };
-            let mut v = alloc::vec![0u8, 0, (et >> 8) as u8, et as u8];
+            let mut v = alloc::vec::Vec::new();
+            if v.try_reserve_exact(4 + frame.len()).is_err() { return; } // no memory: the frame is lost
+            v.extend_from_slice(&[0, 0, (et >> 8) as u8, et as u8]);
             v.extend_from_slice(&frame);
             v
         } else { frame };
+        if t.rq.try_reserve(1).is_err() { return; }
         t.rq.push_back(out);
         t.seq += 1;
         mask |= wake_tag(h);
@@ -136,10 +162,7 @@ fn handle_msg(msg: &Message, _caller: u32, _port: u32) -> Message {
             };
             if let Some(t) = t {
                 if let Some(a) = t.att {
-                    if let Some(b) = backend() { (b.detach)(open_id, a.persist); }
-                    if a.persist {
-                        PERSIST.lock().push(Persist { ns: t.ns, name: a.name, tap: a.tap, owner: a.owner, group: a.group });
-                    }
+                    if let Some(b) = backend() { (b.detach)(open_id, a.keep()); }
                 }
             }
             reply(0)
@@ -294,6 +317,7 @@ fn do_ioctl(cmd: u32, ptr: usize, open_id: u32) -> Result<i64, i32> {
             if (flags & IFF_TUN != 0) == (flags & IFF_TAP != 0) { return Err(22); }
             if flags & !(IFF_TUN | IFF_TAP | IFF_NO_PI) != 0 { return Err(22); } // VNET_HDR, MULTI_QUEUE, ...
             let tap = flags & IFF_TAP != 0;
+            let one = ATTACH.lock();
             if OPENS.lock().iter().any(|x| x.id == open_id && x.att.is_some()) { return Err(16); }
             let b = backend().ok_or(19)?; // ENODEV
             let mut name = [0u8; 16];
@@ -302,26 +326,19 @@ fn do_ioctl(cmd: u32, ptr: usize, open_id: u32) -> Result<i64, i32> {
             if name[..n].iter().any(|&c| c == b'/' || c == b' ') { return Err(22); }
             // CAP_NET_ADMIN over the netns owner's user namespace.
             let capable = sched::caps::ns_capable_in(sched::ns::owner_userns(1, ons), CAP_NET_ADMIN);
-            // Re-attach of a persistent interface by exact name.
-            let (mut owner, mut group, mut persist) = (u32::MAX, u32::MAX, false);
-            let pidx = if n > 0 && !name[..n].windows(2).any(|w| w == b"%d") {
-                PERSIST.lock().iter().position(|p| p.ns.id() == ons && p.name[..nlen(&p.name)] == name[..n])
-            } else { None };
-            if let Some(i) = pidx {
-                let (pt, po, pg) = { let p = PERSIST.lock(); (p[i].tap, p[i].owner, p[i].group) };
-                if pt != tap { return Err(22); }
-                let euid = sched::current_euid();
-                if !capable && po != euid { return Err(1); }
-                owner = po; group = pg; persist = true;
-            } else if !capable { return Err(1); }
-            let (_idx, fin) = (b.attach)(ons, &name, tap, open_id)?;
+            let by = Caller::current(capable);
+            let (fin, old) = (b.attach)(ons, &name, tap, open_id, by)?;
             crate::nlsock::poll_notify(); // NEWLINK before TUNSETIFF returns
-            if let Some(i) = pidx { PERSIST.lock().remove(i); }
-            {
-                let mut o = OPENS.lock();
-                let Some(t) = o.iter_mut().find(|x| x.id == open_id) else { drop(o); (b.detach)(open_id, false); return Err(9) };
-                t.att = Some(Attached { tap, pi: flags & IFF_NO_PI == 0, name: fin, persist, owner, group });
-            }
+            let o = old.unwrap_or(Owner { uid: u32::MAX, gid: u32::MAX });
+            let there = {
+                let mut opens = OPENS.lock();
+                match opens.iter_mut().find(|x| x.id == open_id) {
+                    Some(t) => { t.att = Some(Attached { tap, pi: flags & IFF_NO_PI == 0, name: fin, persist: old.is_some(), owner: o.uid, group: o.gid }); true }
+                    None => false,
+                }
+            };
+            if !there { (b.detach)(open_id, old); return Err(9); }
+            drop(one);
             let mut out = ifr;
             out[..16].copy_from_slice(&fin);
             if !sched::uaccess::write_user(ptr, out) { return Err(14); }

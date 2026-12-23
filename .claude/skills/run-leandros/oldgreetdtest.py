@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""oldgreetdtest.py -- a new kernel, login and sshd with a greetd that knows no login ids.
+
+Such a greetd neither writes /proc/self/loginuid nor holds its session's terminal in
+graphics mode. Its user's session must keep the input devices it has open, and be able to
+open them again, when somebody logs in over ssh; the ssh login itself gets none.
+
+The VM must be running (same LEANDROS_RUN_ID) without a greeter, and nothing before may have
+begun a graphical session, /bin/vttest included: the kernel changes its rule then. The old
+greetd is the image's own with the two path names replaced by ones that do not exist. Its
+session is `vttest kbdhold` in place of a compositor, so no GPU is needed.
+Prints `oldgreetd_<step>: PASS|FAIL`; exit 0 iff all passed.
+"""
+import os
+import re
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import driver  # noqa: E402
+import hostclean  # noqa: E402
+from sshsmoke import Ssh, target  # noqa: E402
+
+D = "/tmp/oldgreetd"
+CONF = f"""[terminal]
+vt = "none"
+switch = false
+[general]
+source_profile = false
+runfile = "{D}/run"
+[default_session]
+command = "/bin/sleep 86400"
+user = "root"
+[initial_session]
+command = "/bin/vttest kbdhold {D}/state/kbd"
+user = "leandro"
+"""
+# Shell: what follows runs for each session process, as /proc/<pid> in $p.
+EACH = ("for p in /proc/[0-9]*; do [ \"$(tr '\\0' ' ' < $p/cmdline 2>/dev/null | cut -d' ' -f1,2)\" = "
+        "'/bin/vttest kbdhold' ] && ")
+FAILS = []
+
+
+def step(name, ok, detail=""):
+    if not ok:
+        FAILS.append(name)
+    print(f"oldgreetd_{name}: {'PASS' if ok else 'FAIL'} {detail}".rstrip(), flush=True)
+    return ok
+
+
+def serial(cmd, timeout=60):
+    return driver.serial_run(cmd, timeout=timeout)["output"] or ""
+
+
+def state():
+    """The last whole line the session wrote: {n, first, revoked, again}, or {}."""
+    m = re.findall(r"n=(\d+) first=(-?\d+) revoked=(-?\d+) again=(-?\d+)", serial(f"tail -n 2 {D}/state/kbd"))
+    return dict(zip(("n", "first", "revoked", "again"), map(int, m[-1]))) if m else {}
+
+
+def works(s):
+    return bool(s) and (s["first"], s["revoked"], s["again"]) == (0, 0, 0)
+
+
+def later(than, secs=30):
+    """The state some rounds after round `than`."""
+    end = time.time() + secs
+    s = state()
+    while time.time() < end and s.get("n", 0) < than + 3:
+        time.sleep(1)
+        s = state()
+    return s if s.get("n", 0) >= than + 3 else {}
+
+
+def run():
+    out = serial(f"rm -rf {D}; mkdir -p {D}/state; chmod 777 {D}/state; "
+                 f"LC_ALL=C sed -e 's/self.loginuid/self.loginuix/g' -e 's/dev.tty/dev.txy/g' /bin/greetd > {D}/greetd; "
+                 f"chmod 755 {D}/greetd; echo SIZES $(wc -c < /bin/greetd) $(wc -c < {D}/greetd) "
+                 f"IDS $(grep -a -c self.loginuid {D}/greetd)")
+    m = re.search(r"SIZES (\d+) (\d+) IDS (\d+)", out)
+    if not step("made", bool(m) and m[1] == m[2] != "0" and m[3] == "0", m[0] if m else out[-200:]):
+        return
+    for line in CONF.splitlines():
+        serial(f"echo '{line}' >> {D}/conf")
+    # As init starts it: outside of any login.
+    serial(f"setsid sh -c 'echo 4294967295 > /proc/self/loginuid; echo $$ > {D}/pid; "
+           f"exec {D}/greetd -s {D}/sock -c {D}/conf' < /dev/null > {D}/log 2>&1 &")
+    s = later(0)
+    if not step("session_has_keyboard", works(s), f"{s or serial(f'cat {D}/log')[-300:]}"):
+        return
+    ids = re.findall(r"^ID (\d+) (\d+)", serial(EACH + "echo ID $(cat $p/loginuid) $(cat $p/sessionid); done"), re.M)
+    step("session_has_no_login_id", bool(ids) and all(i == ("4294967295",) * 2 for i in ids), str(ids))
+
+    tmp = tempfile.mkdtemp(prefix="oldgreetd-")
+    hostclean.track(tmp)
+    ssh = Ssh(*target(), tmp)
+    rc, got, err = ssh.run("leandro", "cat /proc/self/sessionid; echo; /bin/vttest kbd", password="leandro")
+    m = re.search(r"^(\d+)\s+vttest kbd: (\d+)", got)
+    step("ssh_login_has_id", rc == 0 and bool(m) and m[1] != "4294967295", f"rc={rc} {got.split()} {err.strip()[-120:]}")
+    step("ssh_login_gets_no_keyboard", bool(m) and m[2] == "13", m[2] if m else "")
+    s2 = later(s["n"] + 3)
+    step("session_keeps_keyboard", works(s2), str(s2))
+
+
+def main():
+    try:
+        run()
+    finally:
+        serial(f"[ -s {D}/pid ] && kill $(cat {D}/pid); sleep 1; {EACH}kill -9 ${{p#/proc/}}; done; rm -rf {D}")
+    print("oldgreetd", "FAIL" if FAILS else "PASS")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(hostclean.run(main))

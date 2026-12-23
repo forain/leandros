@@ -4,7 +4,7 @@
 # Usage: m4-sanity2.sh <arch>
 set -u
 ARCH="${1:-aarch64}"
-D=/Users/forain/code/leandros/.claude/skills/run-leandros/driver.py
+D=$HOME/code/leandros/.claude/skills/run-leandros/driver.py
 OUT=~/code/leandros-artifacts/notes/m4-screenshots
 mkdir -p "$OUT"
 

@@ -1,5 +1,8 @@
 # ports/cosmic-comp: upstream bug fixes
 
+> The image takes COSMIC from packages (`cosmic-leandros`, see [ports/alpine/world](../alpine/world)). This recipe is used only with
+> `LEANDROS_COSMIC_FROM_SOURCE=1` and needs the `m6-session-bins` directory, which is not published.
+
 Three patches on cosmic-comp `dec1ee86`. Each fixes a bug that upstream has too; neither
 dodges a cost of our own. COSMIC is otherwise built unmodified.
 

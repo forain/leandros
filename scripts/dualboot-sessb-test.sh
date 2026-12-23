@@ -18,6 +18,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 # QEMU-only test: the stick needs no Intel iris/ANV ship-set (write-usb.sh refuses otherwise)
 export LEANDROS_USB_ALLOW_GENERIC_GPU="${LEANDROS_USB_ALLOW_GENERIC_GPU:-1}"
+# the images may come from the farm's store, with new file times
+export LEANDROS_USB_ALLOW_OLD_IMAGE="${LEANDROS_USB_ALLOW_OLD_IMAGE:-1}"
 ARCH="${1:-aarch64}"
 case "$ARCH" in aarch64|x86_64) ;; *) echo "usage: $0 [aarch64|x86_64]"; exit 2 ;; esac
 . "$(cd "$(dirname "$0")" && pwd)/lib/fxdir.sh"

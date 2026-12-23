@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build vkrender for aarch64 WITHOUT a container.
 #
-# WHY THIS EXISTS (measured 2026-08-06 on forain@172.16.158.150):
+# WHY THIS EXISTS (measured 2026-08-06 on user@192.0.2.150):
 # the README's recipe is `docker run --platform linux/arm64 alpine:3.21`. That
 # recipe cannot run on the Linux box:
 #   * there is no docker, only podman;

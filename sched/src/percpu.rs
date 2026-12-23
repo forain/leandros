@@ -115,6 +115,10 @@ const PEXIT_SLOTS: usize = 256;
 const PEXIT_GEN_MASK: u64 = 0x3FFF_FFFF;
 /// `(tgid << 32) | (gen & PEXIT_GEN_MASK) << 2 | exited << 1 | reaped`.
 static PEXIT_CACHE: [AtomicU64; PEXIT_SLOTS] = [const { AtomicU64::new(0) }; PEXIT_SLOTS];
+/// Start time of the process a `PEXIT_CACHE` entry is about (0: nobody has the number), and the number of writes to the slot times
+/// two, odd during one. The writers hold RUN_QUEUE.
+static PEXIT_START: [AtomicU64; PEXIT_SLOTS] = [const { AtomicU64::new(0) }; PEXIT_SLOTS];
+static PEXIT_SEQ: [AtomicU32; PEXIT_SLOTS] = [const { AtomicU32::new(0) }; PEXIT_SLOTS];
 /// One fast answer in this many is re-derived under the lock and compared.
 const PEXIT_VERIFY_EVERY: u64 = 256;
 
@@ -133,28 +137,39 @@ fn pexit_pack(tgid: u32, gen: u32, a: (bool, bool)) -> u64 {
 }
 
 /// The cached answer for `tgid`, if it was computed at the current generation.
-/// Returns `(answer, verify)` — `verify` asks the caller to re-derive it
+/// Returns `((exited, reaped, start time), verify)` — `verify` asks the caller to re-derive it
 /// under the lock and report a mismatch with `pexit_check`.
-pub(crate) fn pexit_lookup(tgid: u32) -> Option<((bool, bool), bool)> {
+pub(crate) fn pexit_lookup(tgid: u32) -> Option<((bool, bool, u64), bool)> {
     let g = pexit_gen();
-    let e = PEXIT_CACHE[tgid as usize % PEXIT_SLOTS].load(Ordering::Acquire);
+    let i = tgid as usize % PEXIT_SLOTS;
+    let seq = PEXIT_SEQ[i].load(Ordering::Acquire);
+    let e = PEXIT_CACHE[i].load(Ordering::Acquire);
+    let start = PEXIT_START[i].load(Ordering::Acquire);
+    if seq & 1 != 0 || PEXIT_SEQ[i].load(Ordering::Relaxed) != seq { return None; }
     if (e >> 32) as u32 != tgid || ((e >> 2) & PEXIT_GEN_MASK) != (g as u64 & PEXIT_GEN_MASK) || e == 0 {
         return None;
     }
     let n = PEXIT_FAST.fetch_add(1, Ordering::Relaxed);
-    Some(((e & 2 != 0, e & 1 != 0), n % PEXIT_VERIFY_EVERY == PEXIT_VERIFY_EVERY - 1))
+    Some(((e & 2 != 0, e & 1 != 0, start), n % PEXIT_VERIFY_EVERY == PEXIT_VERIFY_EVERY - 1))
 }
 
-pub(crate) fn pexit_store(tgid: u32, gen: u32, a: (bool, bool)) {
+/// Under RUN_QUEUE.
+pub(crate) fn pexit_store(tgid: u32, gen: u32, a: (bool, bool, u64)) {
     bump(&PEXIT_SLOW);
-    PEXIT_CACHE[tgid as usize % PEXIT_SLOTS].store(pexit_pack(tgid, gen, a), Ordering::Release);
+    let i = tgid as usize % PEXIT_SLOTS;
+    let seq = PEXIT_SEQ[i].load(Ordering::Relaxed);
+    PEXIT_SEQ[i].store(seq.wrapping_add(1), Ordering::Relaxed);
+    // Release: whoever reads one of the new values finds the sequence number changed.
+    PEXIT_START[i].store(a.2, Ordering::Release);
+    PEXIT_CACHE[i].store(pexit_pack(tgid, gen, (a.0, a.1)), Ordering::Release);
+    PEXIT_SEQ[i].store(seq.wrapping_add(2), Ordering::Release);
 }
 
 /// A sampled fast answer was re-derived under the lock: `fast` vs `locked`
 /// at generation `gen_then` (when the fast answer was read) and `gen_now`
 /// (under the lock). Only a mismatch at an unchanged generation is a miss —
 /// a write in between legitimately changes the answer.
-pub(crate) fn pexit_check(fast: (bool, bool), locked: (bool, bool), gen_then: u32, gen_now: u32) {
+pub(crate) fn pexit_check(fast: (bool, bool, u64), locked: (bool, bool, u64), gen_then: u32, gen_now: u32) {
     if fast != locked && gen_then == gen_now { bump(&PEXIT_MISS); }
 }
 

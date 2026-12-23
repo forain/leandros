@@ -36,6 +36,8 @@ use super::{dump, log};
 
 const EPERM: i32 = 1;
 const ENOENT: i32 = 2;
+const EINTR: i32 = 4;
+const EBADF: i32 = 9;
 const EFAULT: i32 = 14;
 const EBUSY: i32 = 16;
 const EINVAL: i32 = 22;
@@ -166,6 +168,9 @@ struct State {
 
 static STATE: KMutex<State> = KMutex::new(State { opens: BTreeMap::new(), bos: BTreeMap::new(), next_obj: OBJ_BASE });
 
+/// Held while the soft CP runs a submission. Order: `RING`, then `STATE`.
+static RING: KMutex<()> = KMutex::new(());
+
 impl State {
     fn open(&mut self, open_id: u32) -> Result<&mut Open, i32> {
         if open_id == 0 { return Err(EINVAL); }
@@ -175,6 +180,10 @@ impl State {
                    va: BTreeMap::new(), seq: BTreeMap::new(), failed: BTreeMap::new() }
         }))
     }
+
+    /// The state of an open that already has one. For the end of a long operation: `open` would make a new one for a file
+    /// that was closed meanwhile, and nothing would remove it.
+    fn known(&mut self, open_id: u32) -> Result<&mut Open, i32> { self.opens.get_mut(&open_id).ok_or(EBADF) }
 
     fn obj_of(&mut self, open_id: u32, handle: u32) -> Result<u32, i32> {
         self.open(open_id)?.handles.get(&handle).copied().ok_or(ENOENT)
@@ -190,7 +199,7 @@ impl State {
             for o in self.opens.values_mut() { o.va.retain(|_, m| m.obj != obj); }
             crate::kenv::drm::offset_release(b.phys);
             if b.in_vram { VRAM_USED.fetch_sub(b.size, Ordering::Relaxed); } else { GTT_USED.fetch_sub(b.size, Ordering::Relaxed); }
-            crate::kenv::mm::pageref::free_block_pinned(b.phys as usize, b.order);
+            crate::kenv::drm::pages_free(b.phys as usize, b.order);
             ulog!(2, "bo {} freed ({} KiB)", obj, b.size >> 10);
         }
     }
@@ -304,6 +313,26 @@ fn info(a: u64) -> Result<usize, i32> {
 
 // ── GEM ──────────────────────────────────────────────────────────────────────
 
+/// A block of `1 << order` pages whose first `size` bytes (up to 1 GiB) are zero, cleared in steps. EINTR when the process
+/// is killed meanwhile, ENOMEM also above the user's share. Given back with `pages_free`. The caller is in a `must_finish` section and holds no lock.
+fn zeroed_block(order: usize, size: u64) -> Result<u64, i32> {
+    let phys = crate::kenv::mm::buddy::alloc(order).ok_or(ENOMEM)? as u64;
+    if !crate::kenv::drm::pages_charge(phys as usize, 1 << order) {
+        crate::kenv::mm::buddy::free(phys as usize, order);
+        return Err(ENOMEM);
+    }
+    for off in (0..size).step_by(1 << 20) {
+        let n = (size - off).min(1 << 20);
+        unsafe { core::ptr::write_bytes(crate::kenv::mm::phys_to_virt((phys + off) as usize) as *mut u8, 0, n as usize); }
+        crate::kenv::sched::kthread::cond_resched();
+        if crate::kenv::sched::signal::fatal_signal_pending_fast() {
+            crate::kenv::drm::pages_free(phys as usize, order);
+            return Err(EINTR);
+        }
+    }
+    Ok(phys)
+}
+
 fn gem_create(a: u64, open_id: u32) -> Result<usize, i32> {
     let c: GemCreateIn = read_user(a)?;
     // amdgpu_gem_create_ioctl: unknown flag or domain bits, zero size.
@@ -323,18 +352,29 @@ fn gem_create(a: u64, open_id: u32) -> Result<usize, i32> {
     let in_vram = want_vram && vram_fits;
     if want_vram && !vram_fits && c.domains & (AMDGPU_GEM_DOMAIN_GTT | AMDGPU_GEM_DOMAIN_CPU) == 0 { return Err(ENOMEM); }
     let order = (size / 4096).next_power_of_two().trailing_zeros() as usize;
-    let mut st = STATE.lock();
-    st.open(open_id)?;
-    let phys = crate::kenv::mm::buddy::alloc(order).ok_or(ENOMEM)? as u64;
-    unsafe { core::ptr::write_bytes(crate::kenv::mm::phys_to_virt(phys as usize) as *mut u8, 0, size as usize); }
-    if in_vram { VRAM_USED.fetch_add(size, Ordering::Relaxed); } else { GTT_USED.fetch_add(size, Ordering::Relaxed); }
-    let obj = st.next_obj;
-    st.next_obj += 1;
-    st.bos.insert(obj, Bo { phys, order, size, handles: 1, exports: 0, create: c, in_vram, tiling_flags: 0, meta_size: 0, meta: [0; 64], dead: false });
-    let o = st.open(open_id)?;
-    let h = alloc_handle(o);
-    o.handles.insert(h, obj);
-    drop(st);
+    STATE.lock().open(open_id)?;
+    // Between the allocation and the insert only this thread knows the block: a kill of the process must not take the
+    // thread away while it is off the CPU.
+    crate::kenv::sched::ksync::must_finish_begin();
+    let r = zeroed_block(order, size).and_then(|phys| {
+        let mut st = STATE.lock();
+        // Another thread may have closed the file meanwhile.
+        if st.known(open_id).is_err() {
+            drop(st);
+            crate::kenv::drm::pages_free(phys as usize, order);
+            return Err(EBADF);
+        }
+        if in_vram { VRAM_USED.fetch_add(size, Ordering::Relaxed); } else { GTT_USED.fetch_add(size, Ordering::Relaxed); }
+        let obj = st.next_obj;
+        st.next_obj += 1;
+        st.bos.insert(obj, Bo { phys, order, size, handles: 1, exports: 0, create: c, in_vram, tiling_flags: 0, meta_size: 0, meta: [0; 64], dead: false });
+        let o = st.known(open_id)?;
+        let h = alloc_handle(o);
+        o.handles.insert(h, obj);
+        Ok((phys, h))
+    });
+    crate::kenv::sched::ksync::must_finish_end();
+    let (phys, h) = r?;
     write_user::<u32>(a, h)?;
     write_user::<u32>(a + 4, 0)?;
     ulog!(2, "open {}: GEM_CREATE {} KiB domains {:#x} flags {:#x} -> handle {} ({}, phys {:#x})", open_id, size >> 10, c.domains, c.domain_flags,
@@ -560,19 +600,32 @@ fn bo_list_ioctl(a: u64, open_id: u32) -> Result<usize, i32> {
 
 /// A context's VM as `softcp::GpuMem`: VA -> mapping -> BO -> physical page (the GEM objects are
 /// contiguous system memory). Reads need PAGE_READABLE, writes PAGE_WRITEABLE, as the GPU's PTEs.
-struct VmMem<'a> {
-    va: &'a BTreeMap<u64, Mapping>,
-    bos: &'a BTreeMap<u32, Bo>,
+/// `STATE` is locked for one access at a time, so a long job stops nobody else. As on the GPU, a mapping removed
+/// under a running job is a VM fault.
+struct VmMem {
+    open_id: u32,
+    /// End of the submission (`JOB_TIMEOUT_NS`).
+    deadline: u64,
+    /// Bytes since the last look at the clock.
+    spent: u32,
 }
 
-impl VmMem<'_> {
+/// How long one submission may run, like a job under Linux `amdgpu.lockup_timeout`: then its fence gets -ETIME.
+const JOB_TIMEOUT_NS: u64 = 10_000_000_000;
+/// Bytes between two looks at the clock.
+const RESCHED_BYTES: u32 = 64 << 10;
+
+impl VmMem {
+    fn new(open_id: u32) -> Self { VmMem { open_id, deadline: crate::kenv::sched::monotonic_ns() + JOB_TIMEOUT_NS, spent: 0 } }
     /// Visit the physical chunks of [va, va+len); false when part of it is unmapped or lacks `need`.
     fn walk(&self, mut va: u64, mut len: usize, need: u32, mut f: impl FnMut(*mut u8, usize, usize)) -> bool {
+        let st = STATE.lock();
+        let Some(o) = st.opens.get(&self.open_id) else { return false };
         let mut done = 0usize;
         while len > 0 {
-            let Some((&s, m)) = self.va.range(..=va).next_back() else { return false };
+            let Some((&s, m)) = o.va.range(..=va).next_back() else { return false };
             if m.end <= va || m.flags & need == 0 { return false; }
-            let Some(b) = self.bos.get(&m.obj) else { return false };
+            let Some(b) = st.bos.get(&m.obj) else { return false };
             let off = m.offset + (va - s);
             let n = core::cmp::min(len as u64, m.end - va).min(b.size.saturating_sub(off)) as usize;
             if n == 0 { return false; }
@@ -587,7 +640,7 @@ impl VmMem<'_> {
 
 static UNKNOWN_SEEN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
-impl softcp::GpuMem for VmMem<'_> {
+impl softcp::GpuMem for VmMem {
     fn read(&self, va: u64, out: &mut [u8]) -> bool {
         let dst = out.as_mut_ptr();
         self.walk(va, out.len(), AMDGPU_VM_PAGE_READABLE, |p, at, n| unsafe { core::ptr::copy_nonoverlapping(p as *const u8, dst.add(at), n) })
@@ -600,6 +653,14 @@ impl softcp::GpuMem for VmMem<'_> {
         (crate::kenv::now_ns() as u128 * table::DEV_INFO.gpu_counter_freq as u128 / 1_000_000) as u64
     }
     fn relax(&mut self) { core::hint::spin_loop(); }
+    fn go_on(&mut self, bytes: u32) -> bool {
+        self.spent += bytes;
+        if self.spent < RESCHED_BYTES { return true; }
+        self.spent = 0;
+        crate::kenv::sched::kthread::cond_resched();
+        // A killed process does not wait for its job, and nobody waits for the job of a killed process.
+        crate::kenv::sched::monotonic_ns() < self.deadline && !crate::kenv::sched::signal::fatal_signal_pending_fast()
+    }
     /// Log each unknown PM4 opcode (0..255) or SDMA op (0x100 + op | sub << 8) once per boot.
     fn unknown(&mut self, sdma: bool, op: u32) {
         let bit = if sdma { 256 + (op as usize & 0xFF) } else { op as usize & 0xFF };
@@ -677,7 +738,6 @@ fn cs(a: u64, open_id: u32) -> Result<usize, i32> {
     // amdgpu_cs_pass1: a submission needs at least one IB; a gang is IBs of one context.
     if ibs.is_empty() { return Err(EINVAL); }
     let mut seq = 0;
-    let mut seqs: Vec<((u32, u32, u32, u32), u64)> = Vec::new();
     {
         let mut st = STATE.lock();
         let o = st.open(open_id)?;
@@ -695,36 +755,43 @@ fn cs(a: u64, open_id: u32) -> Result<usize, i32> {
                 _ => return Err(EINVAL),
             }
         }
-        for (i, ib) in ibs.iter().enumerate() {
-            let key = (c.ctx_id, ib.ip, ib.inst, ib.ring);
-            let s = o.seq.entry(key).or_insert(0);
-            *s += 1;
-            if i == 0 { seq = *s; }
-            seqs.push((key, *s));
-        }
     }
     for (h, pt) in ins { wait_in_syncobj(h, open_id, pt)?; }
     for (h, _) in &outs { if !crate::kenv::drm::syncobj_exists(*h, open_id) { return Err(ENOENT); } }
     // The soft CP runs every IB to completion inside this ioctl, so a fence is signalled the moment
     // the walk returns. An IB it could not finish leaves its error on the fence (WAIT_CS returns it).
+    // One submission at a time, like a ring; `STATE` stays free for everybody else.
     {
-        let mut st = STATE.lock();
-        let State { opens, bos, .. } = &mut *st;
-        let o = opens.get_mut(&open_id).ok_or(EINVAL)?;
-        for (ib, (key, s)) in ibs.iter().zip(seqs.iter()) {
-            let mut mem = VmMem { va: &o.va, bos };
+        // Up to JOB_TIMEOUT_NS for each submission ahead.
+        let Some(_ring) = RING.lock_killable() else { return Err(EINTR) };
+        let mut mem = VmMem::new(open_id);
+        for (i, ib) in ibs.iter().enumerate() {
             let limit = 1 << 22;
             let r = match ib.ip {
                 AMDGPU_HW_IP_GFX | AMDGPU_HW_IP_COMPUTE => softcp::run_pm4(&mut mem, ib.va, ib.bytes, limit),
                 AMDGPU_HW_IP_DMA => softcp::run_sdma(&mut mem, ib.va, ib.bytes, limit),
                 _ => softcp::Outcome::Done(softcp::Stats::default()), // VCN/JPEG: complete, no pixels
             };
+            // The sequence number appears with the end of the job: whoever finds it waits for a finished one.
+            let key = (c.ctx_id, ib.ip, ib.inst, ib.ring);
+            let s = {
+                let mut st = STATE.lock();
+                let o = st.known(open_id)?;
+                let s = o.seq.entry(key).or_insert(0);
+                *s += 1;
+                let s = *s;
+                if !r.is_done() {
+                    if o.failed.len() >= 256 { let k = *o.failed.keys().next().unwrap(); o.failed.remove(&k); }
+                    o.failed.insert((key.0, key.1, key.2, key.3, s), r.fence_error());
+                }
+                s
+            };
+            if crate::kenv::sched::signal::fatal_signal_pending_fast() { return Err(EINTR); }
+            if i == 0 { seq = s; }
             if let softcp::Outcome::Done(stt) = r {
                 ulog!(2, "open {}: soft CP ip {} ring {}: {} dwords, {} stores, {} fences, {} chains, {} skipped", open_id, ib.ip, ib.ring, stt.dwords, stt.stores, stt.fences, stt.chains, stt.skipped);
             } else {
                 ulog!(1, "open {}: soft CP ip {} ring {} seq {}: {:?} -> fence error {}", open_id, ib.ip, ib.ring, s, r, r.fence_error());
-                if o.failed.len() >= 256 { let k = *o.failed.keys().next().unwrap(); o.failed.remove(&k); }
-                o.failed.insert((key.0, key.1, key.2, key.3, *s), r.fence_error());
             }
         }
     }

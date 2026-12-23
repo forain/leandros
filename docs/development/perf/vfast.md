@@ -1,5 +1,7 @@
 # vfast: per-CPU routing memo for plain stat (lane vfaststat, vp3 of docs vfspath)
 
+> **Historical numbers** (December 2026). The design description is current; the numbers are from that day.
+
 `fscore::vfast` (servers/fscore/src/vfast.rs) remembers only the ROUTING decision of a plain `stat`/`lstat`/`statx` path:
 normalised namespace path -> (port, `Serve`, volume-relative path <= 31 B, `st_dev`, ENOENT-definitive). The file state
 comes from the `Serve`'s own per-CPU path cache through `Serve::stat_peek` (the `lc_get(PC_KEY)` that `walk_fast` already
@@ -28,7 +30,7 @@ its CPU's busy flag across `stat_peek` (kernel buffer only, no fault, no block).
 `vfs.fast=0|1|2` on the kernel command line (default 0 = off): 1 serves hits, 2 = verify: every hit is answered by the
 general (message) path, the two return values and all stat bytes are compared; a difference counts only if it survives two
 repeats and no routing input changed meanwhile (another task may change the tree between the two calls). Counters in
-`/proc/lockstat`: `vfast mode M hit H miss X mismatch N fills F neg_fills G peek_nopc P`. The first mismatch logs
+`/proc/lockstat`: `vfast mode M hit H miss X mismatch N fills F neg_fills G peek_nopc P open_hit O`. The first mismatch logs
 `[vfast] MISMATCH <path>` on the serial console.
 
 Limits of mode 2: the reference answer is the general path (`vfs::op::stat` -> `Serve::stat_direct`), which uses the SAME per-CPU
@@ -47,6 +49,24 @@ Mode 0 costs one `mode()` load in `stat_fast` and `vfs::op::stat` (no `rel_of`, 
 * pwrite through the `fscore::fast` path vs stale `stat` size/mtime (design risk 4): not reproducible. `vfstest vfast_tmpfs` and
   `vfast_f2fs` stat a file repeatedly, pwrite (extend, overwrite), stat again: size and mtime are current on both
   filesystems with the knob off and in verify mode.
+
+## Open
+
+`open`/`openat` of an existing file (`open_fast`) remembers the way to the mount in a table of its own (32 entries per CPU):
+namespace path -> (port, backing path up to 96 bytes, ns-0 mount id), valid under the same `VFAST_GEN`. It is filled by
+`vfs::op::open` after an open that worked, so every test about the path (reserved trees, alias table, bind mounts, mount flags,
+RAMFS and initrd names, the mount table) has been passed; the tests that are not about the path (inotify, device cgroups, pending
+/dev changes) run on every open. An open may sleep in the file system, so the table keeps no `Serve` pointer and nothing is called
+with its busy flag held. What a hit saves: `alias::translate_plain` (lock, scan, one or two `Vec`s for a path on a tmpfs mount),
+`reaches_mount_table` (two tree lookups for /home and /mnt) and `route_port`. `vfs.fast=2` compares every such open with the
+general path. Not measured yet:
+
+    scripts/perfab/perfab.sh --groups fs   # with FSROWS="stat_hot1 open_close1 open_close4", vfs.fast=0 against 1
+
+## Before the default can be 1
+
+Read again 2026-12-23: no writer of a routing input without a bump was found. Still to run: the suites `vfs mnt ns fsabi inotify f2fs`
+with `--cmdline vfs.fast=2` on both architectures (`mismatch 0` at the end of each), then the perfab rows above.
 
 ## Tests
 

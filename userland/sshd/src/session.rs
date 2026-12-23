@@ -7,7 +7,6 @@
 //! as greeter-launch and claude-run). Interactive shells get a pty from
 //! /dev/ptmx; exec and subsystems get pipes, stderr on extended data 1.
 
-use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 
@@ -140,39 +139,17 @@ pub(crate) fn open_pty(p: &PtyReq) -> std::io::Result<(OwnedFd, OwnedFd, String)
     }
 }
 
-/// May a dev password (equal to the user name) log in from `peer`? See
-/// `DevPasswordAuthentication` in sshd_config.
 pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-pub(crate) fn dev_password_allowed(policy: crate::DevPasswords, peer: SocketAddr) -> bool {
+/// May a development password (equal to the user name) log in on this system? See
+/// `DevPasswordAuthentication` in sshd_config.
+pub(crate) fn dev_password_allowed(policy: crate::DevPasswords) -> bool {
     use crate::DevPasswords::*;
     match policy {
         Yes => true,
         No => false,
-        Local => {
-            let ip = match peer.ip() {
-                std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                    Some(v4) => std::net::IpAddr::V4(v4),
-                    None => return v6.is_loopback(),
-                },
-                ip => ip,
-            };
-            match ip {
-                // Loopback; QEMU user networking (10.0.2.0/24, where a hostfwd
-                // connection appears from 10.0.2.2); and the macOS host under
-                // socket_vmnet's shared network, which is exactly 192.168.105.1
-                // (the bridge address the test harness connects from; see
-                // driver.py _socket_vmnet_prefix). Only the host itself, not
-                // the rest of that /24, since other VMs share it.
-                std::net::IpAddr::V4(v4) => {
-                    v4.is_loopback()
-                        || v4.octets()[..3] == [10, 0, 2]
-                        || v4.octets() == [192, 168, 105, 1]
-                }
-                _ => false,
-            }
-        }
+        Local => crate::access::vm_image(),
     }
 }

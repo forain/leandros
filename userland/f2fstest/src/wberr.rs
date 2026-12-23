@@ -1,7 +1,7 @@
 //! `f2fstest wberr DIR` (lane f2fswb): a background writeback failure (ENOSPC) is reported once per open file
 //! by fsync (per-inode errseq) and by syncfs (per-mount errseq), and never wedges the flusher.
 //!
-//! Fill the volume to ~98%, open a syncfs fd (`fd_a`) and an fsync fd (`fd_b`), dirty a sparse file larger than the
+//! Create the file for the failed write, fill the volume to ~98%, open a syncfs fd (`fd_a`) and an fsync fd (`fd_b`), dirty a sparse file larger than the
 //! free space through a shared mapping, unmap and close it, wait out the 1 s / 10 s flusher, then:
 //! syncfs(fd_a) = ENOSPC then 0; fsync(fd_b) = ENOSPC then 0; a file opened after that sees nothing; sync() returns.
 //! Prints `WBERR_PASS` or `FAIL ...`.
@@ -51,6 +51,10 @@ pub unsafe fn wberr(dir: &[u8]) -> i32 {
     for (i, &c) in dir.iter().enumerate().take(200) { db[i] = c; }
     mkdir(db.as_ptr(), 0o755);
     let b0 = match crate::statfs_bfree(db.as_ptr()) { Some(v) => v, None => { out(b"FAIL statfs\n"); return 1; } };
+    // Made before the volume is full: a new file needs a block for its inode, and there may be none left.
+    let pbig = path(&mut pb2, dir, b"big", None);
+    let fd_m = open(pbig, O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    if fd_m < 0 { out(b"FAIL create\n"); return 1; }
     let mut n = 0u64;
     loop {
         let free = crate::statfs_bfree(db.as_ptr()).unwrap_or(0);
@@ -62,10 +66,8 @@ pub unsafe fn wberr(dir: &[u8]) -> i32 {
     out(b"FILLED "); out_dec(n); out(b" free="); out_dec(free); out(b"\n");
     let pa = path(&mut pb, dir, b"f", Some(0));
     let fd_a = open(pa, O_RDWR, 0);
-    let pbig = path(&mut pb2, dir, b"big", None);
-    let fd_m = open(pbig, O_CREAT | O_RDWR | O_TRUNC, 0o644);
     let fd_b = open(pbig, O_RDWR, 0);
-    if fd_a < 0 || fd_m < 0 || fd_b < 0 { out(b"FAIL open\n"); return 1; }
+    if fd_a < 0 || fd_b < 0 { out(b"FAIL open\n"); return 1; }
     if rc(leandros_libc::syscall::syscall2(nr::FTRUNCATE, fd_m as usize, BIG)) != 0 { out(b"FAIL ftruncate\n"); return 1; }
     let m = mmap(core::ptr::null_mut(), BIG, PROT_RW, MAP_SHARED, fd_m, 0);
     if m.is_null() || m as isize == -1 { out(b"FAIL mmap\n"); return 1; }

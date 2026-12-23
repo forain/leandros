@@ -139,6 +139,7 @@ pub mod v3d_cpu;
 pub mod gpu_uapi;
 pub mod gpu_kms;
 pub mod drm_fmt;
+pub mod fx16;
 pub mod drm_quota;
 pub mod kms_class;
 /// Sync files and dma-buf implicit fences (zink on a GPU UAPI backend).
@@ -351,6 +352,8 @@ pub mod v3d;
 
 /// Block-device trait and types every backend implements (always built).
 pub mod blockdev;
+/// Discard geometry: what a device announces and how a range is cut to it (host-tested in drivers/flush-tests).
+pub mod discard;
 pub mod batch;
 /// Pure MBR/GPT parser (host-tested in drivers/partscan-tests).
 pub mod partscan;

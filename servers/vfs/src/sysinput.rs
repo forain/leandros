@@ -7,12 +7,12 @@
 //!
 //! NARROW ON PURPOSE (the 2026-09-15 /sys shadowing regression blacked out the
 //! desktop): only `/sys/class/input[/..]` and `/sys/dev/char/13:*` are claimed,
-//! and only while a table is registered. Everything else under /sys resolves
-//! from disk as before. The `/sys/dev/char` directory itself stays on disk, so
-//! a listing of it does not show the 13:* entries; lookups by number do.
+//! and only while a table is registered. `servers/sysfs` attaches them to its
+//! tree and serves everything else under /sys; the 13:* entries are part of the
+//! listing of `/sys/dev/char`.
 //!
-//! Layout (event N -> minor 64+N; directories are plain directories, the
-//! overlay has no symlinks):
+//! Layout (event N -> minor 64+N; `13:<minor>`, `device` and `subsystem` are
+//! symlinks, see `link`):
 //!
 //! ```text
 //! /sys/class/input/event<N> = /sys/dev/char/13:<64+N>

@@ -3080,6 +3080,8 @@ int main(int argc, char **argv) {
         printf("syscalltest: %d passed, %d failed, %d skipped\n", npass, nfail, nskip);
         return nfail ? 1 : 0;
     }
+#else
+    if (argc > 1 && !strncmp(argv[1], "--sysret-edge", 13)) { printf("sysret_edge: SKIP (an x86_64 instruction)\n"); return 0; }
 #endif
     if (argc > 1 && !strcmp(argv[1], "--rseq-exec-check")) return rseq_exec_check();
     if (argc > 1 && !strcmp(argv[1], "--exec-count-check")) return exec_count_check(argc, argv);

@@ -221,6 +221,12 @@ fn remount_ro_preparation_keeps_the_mount_writable_on_error() {
     assert_eq!(sv.prepare_ro_with(&st), Err(EBUSY), "a file open for writing");
     assert!(!sv.is_ro() && ram.probe.log.lock().is_empty());
     let (ram, sv, st) = serve_env();
+    st.mapped_rw.store(true, SeqCst);
+    assert_eq!(sv.prepare_ro_with(&st), Err(EBUSY), "a file mapped shared and writable, its descriptor closed");
+    assert!(!sv.is_ro() && ram.probe.log.lock().is_empty());
+    st.mapped_rw.store(false, SeqCst);
+    assert_eq!(sv.prepare_ro_with(&st), Ok(()), "unmapped");
+    let (ram, sv, st) = serve_env();
     ram.probe.sync_err.store(EIO.0, SeqCst);
     assert_eq!(sv.prepare_ro_with(&st), Err(EIO));
     assert!(!sv.is_ro());
@@ -247,7 +253,7 @@ fn umount_waits_for_a_running_sync_and_nothing_reaches_the_server_afterwards() {
     assert!(!done.load(SeqCst), "the teardown waits for the running sync");
     go.send(()).unwrap();
     assert_eq!(syncer.join().unwrap(), Ok(()));
-    assert_eq!(um.join().unwrap(), Ok(()));
+    assert_eq!(um.join().unwrap(), Some(Ok(())));
     assert_eq!(ram.probe.log.lock().clone(), vec!["sync(wait)", "sync(wait)"]);
     // from here on the server may be gone
     ram.probe.log.lock().clear();
@@ -256,6 +262,31 @@ fn umount_waits_for_a_running_sync_and_nothing_reaches_the_server_afterwards() {
     assert_eq!(sv.flush_tick_with(&*st, &mut fs, 10 * S), 0);
     assert_eq!(sv.finalize_with(&*st), Ok(()));
     assert!(ram.probe.log.lock().is_empty());
+}
+
+/// A server whose sync takes long (a FAT that fills a gap): the caller can be killed out of sync, syncfs, a remount and an unmount,
+/// and the mount is as it was; the sync of the teardown itself runs to the end.
+#[test]
+fn a_fatal_signal_ends_a_long_sync_in_the_server_and_leaves_the_mount() {
+    let (ram, sv, st) = serve_env();
+    ram.probe.sync_steps.store(3, SeqCst);
+    st.fatal.store(true, SeqCst);
+    assert_eq!(sv.sync_with(&st, true), Err(Errno(4)));
+    assert_eq!(sv.sync_before_umount_with(&st), Err(Errno(4)));
+    assert_eq!(sv.prepare_ro_with(&st), Err(Errno(4)));
+    assert!(!sv.is_ro() && ram.probe.log.lock().is_empty(), "nothing was finished");
+    st.fatal.store(false, SeqCst);
+    assert_eq!(sv.sync_with(&st, true), Ok(()));
+    assert_eq!(sv.sync_before_umount_with(&st), Ok(()));
+    assert_eq!(ram.probe.log.lock().clone(), vec!["sync(wait)", "sync(wait)"]);
+    // an error is the teardown's to report, it does not stop the unmount
+    ram.probe.sync_err.store(EIO.0, SeqCst);
+    assert_eq!(sv.sync_before_umount_with(&st), Ok(()));
+    ram.probe.sync_err.store(0, SeqCst);
+    st.fatal.store(true, SeqCst);
+    ram.probe.log.lock().clear();
+    assert_eq!(sv.umount_sync_with(&st), Some(Ok(())));
+    assert_eq!(ram.probe.log.lock().clone(), vec!["sync(wait)"]);
 }
 
 #[test]
@@ -306,7 +337,7 @@ fn a_page_that_cannot_be_written_fails_sync_finalize_and_remount_ro() {
     assert!(!ram.probe.log.lock().contains(&"finish"));
     // umount
     dirty_f(&ram, &st);
-    assert_eq!(sv.umount_sync_with(&st), Err(EIO));
+    assert_eq!(sv.umount_sync_with(&st), Some(Err(EIO)));
 }
 
 #[test]
@@ -392,6 +423,24 @@ fn a_store_that_cannot_tell_fails_the_sync() {
     assert_eq!(e.dirty_of(7), 3);
 }
 
+/// msync(MS_SYNC) has an inode only. On a mount that keeps its pages in memory it writes nothing and is no error.
+#[test]
+fn msync_writes_the_files_pages_through_their_own_file_system() {
+    let (ram, sv, st) = serve_env();
+    let ino = 2; // /f
+    assert_eq!(sv.msync_with(&st, ino), Ok(()), "no local read-write mount");
+    sv.set_local_rw();
+    dirty_f(&ram, &st);
+    ram.probe.log.lock().clear();
+    assert_eq!(sv.msync_with(&st, ino), Ok(()));
+    assert_eq!(ram.probe.log.lock().clone(), vec!["wp", "fsync"]);
+    dirty_f(&ram, &st);
+    ram.probe.wp_fail.store(ENOSPC.0, SeqCst);
+    assert_eq!(sv.msync_with(&st, ino), Err(ENOSPC));
+    ram.probe.wp_fail.store(0, SeqCst);
+    assert_eq!(sv.msync_with(&st, ino), Ok(()));
+}
+
 // ── fsync of one file ────────────────────────────────────────────────────────────────────────
 
 #[test]
@@ -474,7 +523,75 @@ fn a_change_past_the_read_only_check_ends_before_finish() {
     // from here on every change is refused, and refused ones do not leave the count raised
     let mut m = ipc::Message::empty(); m.tag = fscore::proto::VFS_MKDIR;
     assert_eq!(rv(&sv.handle(&PathHost, &m, 1)), EROFS.neg());
-    assert_eq!(sv.umount_sync_with(&*st), Ok(()));
+    assert_eq!(sv.umount_sync_with(&*st), Some(Ok(())));
+}
+
+/// Start a sync of `sv` that stays inside the server until the sender is used.
+fn held_sync(ram: &Arc<RamFs>, sv: &Arc<Serve>, st: &Arc<MemStore>) -> (std::thread::JoinHandle<R<()>>, mpsc::Sender<()>) {
+    let (entered, in_sync) = mpsc::channel::<()>();
+    let (go, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    *ram.probe.on_sync.lock() = Some(Arc::new(move || { let _ = entered.send(()); let _ = gate.lock().unwrap().recv(); }));
+    let (sv, st) = (sv.clone(), st.clone());
+    let t = std::thread::spawn(move || sv.sync_with(&*st, true));
+    in_sync.recv().unwrap();
+    *ram.probe.on_sync.lock() = None;
+    (t, go)
+}
+
+#[test]
+fn a_killed_umount_has_done_nothing_and_a_later_one_finishes() {
+    let (ram, sv, st) = serve_env();
+    let st = Arc::new(st);
+    let (syncer, go) = held_sync(&ram, &sv, &st);
+    assert_eq!(st.critical.load(SeqCst), 1, "a running sync is a critical section");
+    dirty_f(&ram, &st);
+    st.fatal.store(true, SeqCst);
+    // The other sync ends right after: whoever looks at `syncing` now would take the mount for finished.
+    let r = sv.umount_sync_with(&*st);
+    go.send(()).unwrap();
+    assert_eq!(syncer.join().unwrap(), Ok(()));
+    assert!(!sv.syncing());
+    assert_eq!(r, None, "the caller must not go on");
+    assert_eq!(ram.probe.log.lock().clone(), vec!["sync(wait)"], "nothing of the teardown has happened");
+    let key = fscore::filemap::Fm { store: &*st, aops: &*ram, maps: &Mappings::new(), sb: SB, policy: WritePolicy::Back }.key(Ino(2)).unwrap();
+    assert_eq!(st.dirty_in(key, key), 1, "the page is still to be written");
+    assert_eq!(sv.sync_with(&*st, true), Ok(()), "closing: refused, and not counted");
+    assert_eq!(st.critical.load(SeqCst), 0);
+    // The one that goes on has nobody to wait for: a fatal signal does not stop it.
+    assert_eq!(sv.umount_sync_with(&*st), Some(Ok(())));
+    assert_eq!(ram.probe.log.lock().clone(), vec!["sync(wait)", "wp", "sync(wait)"]);
+    assert_eq!(st.dirty_in(key, key), 0);
+}
+
+#[test]
+fn the_end_of_the_last_sync_wakes_the_reaper_of_a_detached_mount() {
+    use fscore::detach::{self, Detached};
+    static KICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    struct Lazy(Arc<Serve>, AtomicBool);
+    impl Detached for Lazy {
+        fn port(&self) -> u32 { 4_000_001 }
+        fn dev(&self) -> Option<usize> { Some(91) }
+        fn busy(&self) -> bool { self.0.syncing() }
+        // The first time it cannot finish and registers itself again.
+        fn finalize(self: Arc<Self>) { if !self.1.swap(true, SeqCst) { detach::register(self); } }
+    }
+    detach::set_kick_hook(|| { KICKS.fetch_add(1, SeqCst); });
+    let (ram, sv, st) = serve_env();
+    let st = Arc::new(st);
+    let (syncer, go) = held_sync(&ram, &sv, &st);
+    let m = Arc::new(Lazy(sv.clone(), AtomicBool::new(false)));
+    detach::register(m.clone()); // umount -l: nothing has closed the mount for new syncs
+    detach::reap();
+    assert!(detach::has(4_000_001), "a sync is inside");
+    let before = KICKS.load(SeqCst);
+    go.send(()).unwrap();
+    assert_eq!(syncer.join().unwrap(), Ok(()));
+    assert!(KICKS.load(SeqCst) > before, "nobody else would look at it again");
+    detach::reap();
+    assert!(m.1.load(SeqCst) && detach::has(4_000_001) && detach::dev_busy(91));
+    detach::reap();
+    assert!(!detach::has(4_000_001) && !detach::dev_busy(91));
 }
 
 #[test]
@@ -494,7 +611,7 @@ fn a_stuck_change_does_not_hold_the_reboot_the_remount_or_the_umount() {
     st.tick_ns.store(100_000_000, SeqCst);
     let _stuck = sv.changing().unwrap();
     dirty_f(&ram, &st);
-    assert_eq!(sv.umount_sync_with(&st), Err(EBUSY));
+    assert_eq!(sv.umount_sync_with(&st), Some(Err(EBUSY)));
     assert_eq!(ram.probe.log.lock().clone(), vec!["wp", "sync(wait)"]);
 }
 
@@ -586,6 +703,18 @@ fn flusher_writes_aged_pages_at_the_period_and_forces_the_log() {
     e.dirty(8, 1);
     assert_eq!(syncer::flush_tick(&e.fm(), &*e.ram, &mut st, 20 * S, false), 0);
     assert_eq!(syncer::flush_tick(&e.fm(), &*e.ram, &mut st, 25 * S, false), 1);
+}
+
+#[test]
+fn a_round_for_short_memory_writes_young_pages_and_leaves_the_log_alone() {
+    let e = env(256);
+    e.dirty(7, 3);
+    assert_eq!(syncer::flush_now(&e.fm(), true, 100), 0, "read-only");
+    assert_eq!(e.dirty_of(7), 3);
+    assert_eq!(syncer::flush_now(&e.fm(), false, 100), 3, "not one period old, written all the same");
+    assert_eq!(e.dirty_of(7), 0);
+    assert_eq!(e.log(), vec!["wp"], "no sync_fs: it frees no page");
+    assert_eq!(syncer::flush_now(&e.fm(), false, 100), 0, "nothing left: the caller goes on to the OOM killer");
 }
 
 #[test]

@@ -137,9 +137,11 @@ def main():
         # Layers on a tmpfs INSTANCE (fscore inodes): the legacy /tmp root has no redirect target.
         o = run("mkdir -p /mnt/mhb /mnt/ovm; mount -t tmpfs tmpfs /mnt/mhb; mkdir /mnt/mhb/l /mnt/mhb/u /mnt/mhb/w; echo lowerdata > /mnt/mhb/l/f; kmodctl load overlay; "
                 "mount -t overlay overlay -o lowerdir=/mnt/mhb/l,upperdir=/mnt/mhb/u,workdir=/mnt/mhb/w /mnt/ovm; echo MNT=$?; rm -f /tmp/mh.go; "
-                "/bin/ovltest maphold /mnt/ovm/f > /tmp/mh.out 2>&1 & sleep 2; cat /tmp/mh.out; umount /mnt/ovm; echo UM=$?; kmodctl rmmod overlay; echo RM=$?; "
-                "touch /tmp/mh.go; wait; echo W=$?; dd if=/mnt/mhb/u/f bs=1 count=6 2>/dev/null; echo; dd if=/mnt/mhb/u/f bs=1 skip=4096 count=5 2>/dev/null; echo; umount /mnt/mhb; echo MH_END", 200)
-        check("overlay=m: a redirected mapping outlives umount and rmmod (module holds no ref)", "READY" in o and "UM=0" in o and "RM=0" in o and "W=0" in o and re.search(r"^BEFORE\s*$", o, re.M) is not None and re.search(r"^AFTER\s*$", o, re.M) is not None, o.strip()[-300:])
+                "/bin/ovltest maphold /mnt/ovm/f > /tmp/mh.out 2>&1 & sleep 2; cat /tmp/mh.out; umount /mnt/ovm; echo UM=$?; umount -l /mnt/ovm; echo UML=$?; kmodctl rmmod overlay; "
+                "touch /tmp/mh.go; wait; echo W=$?; dd if=/mnt/mhb/u/f bs=1 count=6 2>/dev/null; echo; dd if=/mnt/mhb/u/f bs=1 skip=4096 count=5 2>/dev/null; echo; umount /mnt/mhb; "
+                "i=0; while grep -q '^overlay ' /proc/modules && [ $i -lt 10 ]; do kmodctl rmmod overlay; i=$((i+1)); sleep 1; done; echo LEFT=$(grep -c '^overlay ' /proc/modules); echo MH_END", 200)
+        check("overlay=m: a redirected mapping keeps the mount busy and outlives umount -l; the module can go afterwards", "READY" in o and re.search(r"UM=[1-9]", o) is not None
+              and "UML=0" in o and "LEFT=0" in o and "W=0" in o and re.search(r"^BEFORE\s*$", o, re.M) is not None and re.search(r"^AFTER\s*$", o, re.M) is not None, o.strip()[-300:])
         for i in range(3):
             o = run(SETUP + "; kmodctl load overlay; echo LD_RC=$?; ovmount; cat /mnt/ovm/f; kmodctl rmmod overlay; echo BUSY_RC=$?; umount /mnt/ovm; echo UM_RC=$?; kmodctl rmmod overlay; echo RM_RC=$?; "
                     "grep -c overlay /proc/filesystems; echo CY_END", 200)

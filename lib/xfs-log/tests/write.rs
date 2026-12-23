@@ -335,8 +335,8 @@ fn stale_record_of_the_previous_lap_does_not_hide_a_hole() {
     let mut i = 0u16;
     // every checkpoint is one 2-block record, so the records of two laps line up block for block
     let mut bump = |xl: &mut XLog<SimDev>| {
-        set_mode(xl, sb.rootino, 0o700 + (i % 8)).unwrap();
-        i += 1;
+        set_mode(xl, sb.rootino, 0o700 + i).unwrap();
+        i = (i + 1) % 8;
         xl.log_force().unwrap();
     };
     while xl.head().cycle == 3 {

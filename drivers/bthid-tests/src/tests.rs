@@ -285,3 +285,77 @@ fn sdp_pnp_ids_and_request() {
     assert_eq!(&r[5..10], &[0x35, 0x03, 0x19, 0x12, 0x00]);
     assert_eq!(sdp_hid_request(7, &[]), sdp_request(7, 0x1124, &[]));
 }
+
+#[test]
+fn sdp_answers_are_bounded() {
+    use crate::report::*;
+    let pdu = |n: usize, cont: &[u8]| {
+        let mut p = vec![7, 0, 1, 0, 0];
+        p.extend_from_slice(&(n as u16).to_be_bytes());
+        p.resize(7 + n, 0);
+        p.push(cont.len() as u8);
+        p.extend_from_slice(cont);
+        p
+    };
+    let mut acc = Vec::new();
+    assert_eq!(sdp_response(&pdu(10, &[1, 2]), &mut acc), Some(vec![1, 2]));
+    assert_eq!(sdp_response(&pdu(0, &[]), &mut acc), Some(vec![]));
+    assert_eq!(sdp_response(&pdu(0, &[1]), &mut acc), None, "no progress");
+    assert_eq!(sdp_response(&pdu(4, &[1; 17]), &mut acc), None);
+    let mut rounds = 0;
+    while sdp_response(&pdu(600, &[1]), &mut acc).is_some() { rounds += 1; assert!(rounds < 1000); }
+    assert!(acc.len() <= MAX_SDP_LISTS);
+}
+
+#[test]
+fn extreme_logical_ranges_do_not_overflow() {
+    // Array and hat fields with a logical range of the whole i32.
+    for usage in [&[0x05u8, 0x07, 0x19, 0, 0x29, 255][..], &[0x05, 0x01, 0x09, 0x39]] {
+        for app in [0x06u8, 0x05] {
+            for flags in [0u8, 2] {
+                let mut d = vec![0x05, 0x01, 0x09, app, 0xA1, 0x01];
+                d.extend_from_slice(usage);
+                d.extend_from_slice(&[0x17, 0, 0, 0, 0x80, 0x27, 0xFF, 0xFF, 0xFF, 0x7F, 0x75, 0x20, 0x95, 0x02, 0x81, flags, 0xC0]);
+                let mut h = HidDevice::new(1, 2, &d);
+                let _ = h.input(&[0xFF, 0xFF, 0xFF, 0x7F, 0, 0, 0, 0x80]);
+            }
+        }
+    }
+}
+
+#[test]
+fn descriptor_size_is_bounded_in_memory() {
+    use crate::report::*;
+    // As many large fields as fit: usage range of 1000 each, 1024 elements.
+    let mut d = vec![0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x75, 0x20, 0x96, 0x00, 0x04];
+    while d.len() < 2 * MAX_DESCRIPTOR { d.extend_from_slice(&[0x19, 0x01, 0x2A, 0xE8, 0x03, 0x81, 0x02]); }
+    let p = parse_descriptor(&d);
+    assert!(p.fields.len() <= MAX_FIELDS && p.fields.iter().map(|f| f.usages.len()).sum::<usize>() <= MAX_USAGES);
+    let mut h = HidDevice::new(1, 2, &d);
+    let _ = h.input(&[0xFF; 672]);
+    // Many small ones.
+    let mut d = vec![0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x75, 0x01, 0x95, 0x01];
+    for _ in 0..1000 { d.extend_from_slice(&[0x81, 0x02]); }
+    assert_eq!(parse_descriptor(&d).fields.len(), MAX_FIELDS);
+}
+
+#[test]
+fn random_input_does_not_panic() {
+    use crate::report::*;
+    let mut x = 0x1234_5678u32;
+    let mut rnd = move || { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x };
+    for _ in 0..3000 {
+        let mut d: Vec<u8> = [DESC_8BITDO, DESC_KBD, DESC_MOUSE][(rnd() % 3) as usize].to_vec();
+        for _ in 0..rnd() % 6 { let k = rnd() as usize % d.len(); d[k] = rnd() as u8; }
+        let (v, p) = [(1, 2), (0x054c, 0x05c4), (0x054c, 0x0ce6), (0x057e, 0x2009)][(rnd() % 4) as usize];
+        let mut h = HidDevice::new(v, p, &d);
+        for _ in 0..8 {
+            let mut r: Vec<u8> = (0..rnd() % 80).map(|_| rnd() as u8).collect();
+            if let Some(b) = r.first_mut() { *b = [0x01, 0x11, 0x31, 0x3F, 0x30, 0x02][(rnd() % 6) as usize]; }
+            let _ = h.input(&r);
+        }
+        let _ = h.release_all();
+        let s: Vec<u8> = (0..rnd() % 60).map(|_| [0x35, 0x36, 0x37, 0x09, 0x25, 0, 2, 6, 0x22, 0xFF, rnd() as u8][(rnd() % 11) as usize]).collect();
+        let _ = (sdp_hid_descriptor(&s), sdp_pnp_ids(&s), sdp_response(&s, &mut Vec::new()));
+    }
+}

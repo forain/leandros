@@ -18,6 +18,8 @@
 //!   execmt    a non-leader thread execve()s while siblings spin.
 //!   fair      2×ncpu spinners + yielders: every spinner progresses in every
 //!             250 ms window; spinners' CPU time within ±10 % of the mean.
+//!   latestart a waiting thread gets its turn although others keep arriving from
+//!             another CPU's queue.
 //!   reap      a storm of short children reaped by waitpid and by pidfd+poll.
 //!
 //! usage: schedstress [short|full] [case]      (default full, all cases)
@@ -70,6 +72,7 @@ extern "C" {
     fn eventfd(init: u32, flags: i32) -> i32;
     fn clock_gettime(clk: i32, ts: *mut Timespec) -> i32;
     fn sched_yield() -> i32;
+    fn sched_getcpu() -> i32;
     fn sched_setaffinity(pid: i32, sz: usize, mask: *const u64) -> i32;
     fn setpriority(which: i32, who: u32, prio: i32) -> i32;
     fn alarm(s: u32) -> u32;
@@ -847,6 +850,44 @@ fn case_pullchurn(c: &Ctx) -> bool {
     true
 }
 
+/// Tasks queued on a CPU that cannot switch must not wait for it: the holder of the disk lock keeps
+/// its CPU, with preemption off, until the device answers. Two hogs per CPU spin while one thread
+/// writes and syncs; no hog may stand still for a second. Runs only when named: it needs a disk
+/// with slow requests (heldcputest.py boots with `virtio_blk.inject_every`).
+fn case_heldcpu(c: &Ctx) -> bool {
+    use std::io::Write;
+    if c.ncpu < 2 { println!("  heldcpu: skipped (1 CPU)"); return true; }
+    let n = 2 * c.ncpu;
+    let stop = Arc::new(AtomicBool::new(false));
+    let ctr = counters(n);
+    let gap = counters(n);
+    let hs: Vec<_> = (0..n).map(|k| spawn_hog(k, None, 0, &stop, &ctr, &gap)).collect();
+    sleep_ms(500);
+    for g in gap.iter() { g.store(0, Ordering::Relaxed); }
+    let path = "/root/.heldcpu";
+    let (mut slow, mut writes) = (0u64, 0u64);
+    let mut err = None;
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(if c.short { 20 } else { 60 }) {
+        let w0 = Instant::now();
+        let r = std::fs::File::create(path).and_then(|mut f| { f.write_all(&[7u8; 65536])?; f.sync_all() });
+        if let Err(e) = r { err = Some(e); break; }
+        slow = slow.max(w0.elapsed().as_millis() as u64);
+        writes += 1;
+    }
+    // A hog that stands still right now has not recorded its gap yet: give it time to.
+    sleep_ms(200);
+    stop.store(true, Ordering::Release);
+    for h in hs { let _ = h.join(); }
+    let _ = std::fs::remove_file(path);
+    let gaps: Vec<u64> = gap.iter().map(|g| g.load(Ordering::Relaxed)).collect();
+    let worst = gaps.iter().copied().max().unwrap_or(0);
+    println!("  heldcpu: {} writes, slowest {} ms; {} hogs on {} CPUs, longest gaps {:?} ms", writes, slow, n, c.ncpu, gaps);
+    if let Some(e) = err { println!("heldcpu: FAIL write {}: {}", path, e); return false; }
+    if worst >= 1000 { println!("heldcpu: FAIL a hog stood still for {} ms (>= 1000) while a disk request took {} ms", worst, slow); return false; }
+    true
+}
+
 /// Pin the calling thread to the CPUs in `mask`.
 fn pin_mask(mask: u64) -> bool {
     let mut m = [0u64; 16];
@@ -857,44 +898,49 @@ fn pin_mask(mask: u64) -> bool {
 /// 2N nice-0 hogs, all with affinity limited to N=2 CPUs: the tick balance
 /// must settle (per-queue VT levels of equally loaded queues never converge,
 /// so a VT pull between them would churn forever) and shares stay within +-10%.
+/// A share is the CPU time the scheduler gave, not the loop count: two vCPUs do not run at the
+/// same speed (big and little host cores, a shared core), so equal CPU time gives unequal counts.
 fn case_pullchurn2(c: &Ctx) -> bool {
     if c.ncpu < 2 { println!("  pullchurn2: skipped (1 CPU)"); return true; }
     let stop = Arc::new(AtomicBool::new(false));
     let ctr = counters(4);
-    let gap = counters(4);
+    let cpu = counters(4);
     let mut hs: Vec<_> = (0..4).map(|k| {
-        let (s, ct, gp) = (stop.clone(), ctr.clone(), gap.clone());
+        let (s, ct, cp) = (stop.clone(), ctr.clone(), cpu.clone());
         thread::spawn(move || {
             pin_mask(0b11);
             let mut last = Instant::now();
             while !s.load(Ordering::Relaxed) {
                 for _ in 0..2000 { core::hint::spin_loop(); }
                 ct[k].fetch_add(1, Ordering::Relaxed);
-                let n = Instant::now();
-                let g = n.duration_since(last).as_millis() as u64;
-                if g > gp[k].load(Ordering::Relaxed) { gp[k].store(g, Ordering::Relaxed); }
-                last = n;
+                // Published every 5 ms: a sample is behind by no more than that.
+                if last.elapsed() >= Duration::from_millis(5) {
+                    cp[k].store(thread_cpu_ns(), Ordering::Relaxed);
+                    last = Instant::now();
+                }
             }
         })
     }).collect();
     sleep_ms(500);
     let a = pulls();
     let c0: Vec<u64> = (0..4).map(|k| ctr[k].load(Ordering::Relaxed)).collect();
+    let u0: Vec<u64> = (0..4).map(|k| cpu[k].load(Ordering::Relaxed)).collect();
     let t0 = Instant::now();
     sleep_ms(if c.short { 4000 } else { 8000 });
     let secs = t0.elapsed().as_secs_f64();
     let b = pulls();
-    let sh: Vec<f64> = (0..4).map(|k| (ctr[k].load(Ordering::Relaxed) - c0[k]) as f64).collect();
+    let sh: Vec<f64> = (0..4).map(|k| ((cpu[k].load(Ordering::Relaxed) - u0[k]) / 1_000_000) as f64).collect();
+    let loops: Vec<u64> = (0..4).map(|k| ctr[k].load(Ordering::Relaxed) - c0[k]).collect();
     stop.store(true, Ordering::Release);
     for h in hs.drain(..) { let _ = h.join(); }
     let (Some(a), Some(b)) = (a, b) else { println!("pullchurn2: FAIL cannot read /proc/rqhold"); return false; };
     let rate = ((b.0 - a.0) + (b.1 - a.1)) as f64 / secs;
     let mean = sh.iter().sum::<f64>() / 4.0;
     let dev = sh.iter().map(|x| (x - mean).abs() / mean.max(1.0)).fold(0.0, f64::max);
-    println!("  pullchurn2: cnt_pulls +{} vt_pulls +{} = {:.1}/s, shares {:?}, max dev {:.1}%", b.0 - a.0, b.1 - a.1, rate, sh, dev * 100.0);
+    println!("  pullchurn2: cnt_pulls +{} vt_pulls +{} = {:.1}/s, cpu ms {:?}, max dev {:.1}%, loops {:?}", b.0 - a.0, b.1 - a.1, rate, sh, dev * 100.0, loops);
     let mut ok = true;
     if rate > 5.0 { ok = false; println!("pullchurn2_rate: FAIL {:.1} balance pulls/s (> 5)", rate); }
-    if dev > 0.10 { ok = false; println!("pullchurn2_share: FAIL max share deviation {:.1}% (> 10%)", dev * 100.0); }
+    if dev > 0.10 { ok = false; println!("pullchurn2_share: FAIL max CPU time deviation {:.1}% (> 10%), cpu ms {:?}, loops {:?}", dev * 100.0, sh, loops); }
     ok
 }
 
@@ -936,6 +982,126 @@ fn case_twowake(c: &Ctx) -> bool {
     println!("  twowake: worst wake-to-first-run {} ms", worst);
     if worst > 100 { println!("twowake_latency: FAIL {} ms (> 100)", worst); return false; }
     true
+}
+
+/// Tasks that keep arriving from another CPU must not keep a waiting one off the
+/// CPU. Ten workers run 8 ms on CPU 1, go to sleep on CPU 0, and are sent back
+/// to CPU 1 by a change of their affinity plus a wake, so every wake crosses
+/// queues (a plain ping-pong does not: a lone wakee joins its waker's CPU). A
+/// nice 19 hog keeps CPU 0's queue moving while they sleep. They came back with
+/// credit for that time and went ahead of everything on CPU 1, for good.
+/// The victim is pinned to CPU 1 and woken once per round; its turn must come
+/// within a second (one 40 ms slice for each task there is 440 ms).
+fn case_latestart(c: &Ctx) -> bool {
+    if c.ncpu < 2 { println!("  latestart: skipped (1 CPU)"); return true; }
+    // CPU 1 full of workers is 125 wakes per second; much less leaves it idle
+    // at times and shows nothing: a busy host. Another try, then no verdict.
+    const MIN_PER_S: u64 = 80;
+    for _ in 0..3 {
+        let (waits, per_s) = latestart_run(c);
+        println!("  latestart: waits {:?} ms, {} wakes/s crossed to CPU 1", waits, per_s);
+        if per_s < MIN_PER_S { sleep_ms(1000); continue; }
+        // One slow round may be the host taking the vCPU away.
+        let worst = waits.iter().copied().max().unwrap_or(0);
+        let slow = waits.iter().filter(|&&w| w > LATE_LIMIT_MS).count();
+        if slow >= 2 || worst >= LATE_GIVE_UP_MS { println!("latestart_delay: FAIL worst {} ms, {} rounds over {} ms", worst, slow, LATE_LIMIT_MS); return false; }
+        return true;
+    }
+    println!("  latestart: SKIPPED, no verdict: under {} wakes/s crossed queues in 3 tries (busy host)", MIN_PER_S);
+    true
+}
+
+const LATE_LIMIT_MS: u64 = 1000;
+const LATE_GIVE_UP_MS: u64 = 3000;
+
+/// One try: the victim's wait in each round (ms), and the wakes per second that
+/// crossed to CPU 1.
+fn latestart_run(c: &Ctx) -> (Vec<u64>, u64) {
+    const WORKERS: usize = 10;
+    const BUSY: u32 = 1;
+    const ASLEEP: u32 = 0;
+    struct Worker { state: AtomicU32, tid: AtomicU32, slept_at: AtomicU64, runs: AtomicU64 }
+    let base = Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ws: Arc<Vec<Worker>> = Arc::new((0..WORKERS).map(|_| Worker {
+        state: AtomicU32::new(BUSY), tid: AtomicU32::new(0), slept_at: AtomicU64::new(0), runs: AtomicU64::new(0),
+    }).collect());
+    pin_self(Some(0)); // the threads below start here and inherit it
+    let (ctr, gap) = (counters(1), counters(1));
+    let hog = spawn_hog(0, Some(0), 19, &stop, &ctr, &gap);
+
+    // The victim sleeps on CPU 1 before the workers fill it.
+    let go = Arc::new(AtomicU32::new(0));
+    let ran = Arc::new(AtomicU32::new(0));
+    let victim = {
+        let (go, ran, stop) = (go.clone(), ran.clone(), stop.clone());
+        thread::spawn(move || {
+            pin_self(Some(1));
+            while !stop.load(Ordering::Relaxed) {
+                let done = ran.load(Ordering::Relaxed);
+                if go.load(Ordering::Acquire) == done { futex_wait(&go, done, 5000); continue; }
+                ran.store(go.load(Ordering::Acquire), Ordering::Release);
+            }
+        })
+    };
+    sleep_ms(50);
+    let mut hs = Vec::new();
+    for k in 0..WORKERS {
+        let (ws, stop) = (ws.clone(), stop.clone());
+        hs.push(thread::spawn(move || {
+            let w = &ws[k];
+            w.tid.store(gettid(), Ordering::Release);
+            while !stop.load(Ordering::Relaxed) {
+                // Sleep with CPU 0 as the home queue.
+                pin_self(Some(0));
+                while unsafe { sched_getcpu() } != 0 { unsafe { sched_yield(); } }
+                w.slept_at.store(base.elapsed().as_millis() as u64, Ordering::Relaxed);
+                w.state.store(ASLEEP, Ordering::Release);
+                while w.state.load(Ordering::Acquire) == ASLEEP && !stop.load(Ordering::Relaxed) { futex_wait(&w.state, ASLEEP, 2000); }
+                if unsafe { sched_getcpu() } == 1 { w.runs.fetch_add(1, Ordering::Relaxed); }
+                let t = thread_cpu_ns();
+                while thread_cpu_ns() - t < 8_000_000 { core::hint::spin_loop(); }
+            }
+        }));
+    }
+    // Sends the sleepers to CPU 1. 5 ms asleep: the futex wait has parked by then.
+    let sender = {
+        let (ws, stop) = (ws.clone(), stop.clone());
+        thread::spawn(move || while !stop.load(Ordering::Relaxed) {
+            for w in ws.iter() {
+                let slept = (base.elapsed().as_millis() as u64).saturating_sub(w.slept_at.load(Ordering::Relaxed));
+                if w.state.load(Ordering::Acquire) != ASLEEP || slept < 5 { continue; }
+                let mask = [2u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                unsafe { sched_setaffinity(w.tid.load(Ordering::Acquire) as i32, 128, mask.as_ptr()); }
+                w.state.store(BUSY, Ordering::Release);
+                futex_wake(&w.state, 1);
+            }
+            sleep_ms(1);
+        })
+    };
+    sleep_ms(300);
+    let crossed = |ws: &Vec<Worker>| ws.iter().map(|w| w.runs.load(Ordering::Relaxed)).sum::<u64>();
+    let (r0, t0) = (crossed(&ws), Instant::now());
+    let rounds = if c.short { 5 } else { 20 };
+    let mut waits = Vec::new();
+    for r in 1..=rounds {
+        let t = Instant::now();
+        go.store(r, Ordering::Release);
+        futex_wake(&go, 1);
+        while ran.load(Ordering::Acquire) != r && t.elapsed() < Duration::from_millis(LATE_GIVE_UP_MS) { sleep_ms(1); }
+        waits.push(t.elapsed().as_millis() as u64);
+        if ran.load(Ordering::Acquire) != r { break; }
+        sleep_ms(20);
+    }
+    let per_s = (crossed(&ws) - r0) * 1000 / (t0.elapsed().as_millis() as u64).max(1);
+    stop.store(true, Ordering::Relaxed);
+    go.fetch_add(1, Ordering::Release);
+    futex_wake(&go, 1);
+    for w in ws.iter() { w.state.store(BUSY, Ordering::Release); futex_wake(&w.state, 1); }
+    let _ = (hog.join(), victim.join(), sender.join());
+    for h in hs { let _ = h.join(); }
+    pin_self(None);
+    (waits, per_s)
 }
 
 fn case_heavylone(c: &Ctx) -> bool {
@@ -1091,17 +1257,17 @@ fn main() {
     let c = Ctx { short, ncpu };
     unsafe { alarm(if short { 600 } else { 3000 }); }
     println!("schedstress: {} mode, {} CPUs, pid {}", if short { "short" } else { "full" }, ncpu, unsafe { getpid() });
-    let cases: [(&str, fn(&Ctx) -> bool); 15] = [
+    let cases: [(&str, fn(&Ctx) -> bool); 17] = [
         ("pingpong", case_pingpong), ("signals", case_signals), ("stopcont", case_stopcont),
         ("exitgroup", case_exitgroup), ("forkmt", case_forkmt), ("execmt", case_execmt),
         ("fair", case_fair), ("reap", case_reap),
         ("pinstarve", case_pinstarve), ("nicemig", case_nicemig), ("pullchurn", case_pullchurn),
         ("pullchurn2", case_pullchurn2), ("twowake", case_twowake), ("heavylone", case_heavylone),
-        ("cputime", case_cputime),
+        ("cputime", case_cputime), ("heldcpu", case_heldcpu), ("latestart", case_latestart),
     ];
     let mut failures = 0;
     for (name, f) in cases {
-        if let Some(o) = &only { if o != name { continue; } }
+        if only.as_deref().map_or(name == "heldcpu", |o| o != name) { continue; }
         let t0 = Instant::now();
         let ok = f(&c);
         if ok { println!("{}: PASS ({} ms)", name, t0.elapsed().as_millis()); } else { failures += 1; }

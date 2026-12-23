@@ -42,7 +42,16 @@ pub struct Data {
     pub ipcns: crate::ns::NsId,
     pub umask: u32,
     pub cred: crate::CredSnap,
+    /// The credential the task runs file-system calls with instead of its own ([`borrow_cred`]). Part of the slot of this
+    /// task and of nothing keyed by its number: `on_remove` drops it on every way out of the run queue, a kill that
+    /// never unwinds the kernel stack included, so no later task can get it. Carried across publishes.
+    borrowed: Option<Arc<xattr::Cred>>,
+    /// File-system calls the task is in that were made by a stacking file system ([`Nested`]). Carried across publishes.
+    nested: u8,
 }
+
+/// Tasks with a borrowed credential (a cheap "anyone at all" gate).
+static BORROWS: AtomicU32 = AtomicU32::new(0);
 
 #[repr(C, align(64))]
 struct Cell {
@@ -63,7 +72,7 @@ impl Cell {
     fn unlock(&self) { self.lock.store(0, Ordering::Release); }
 }
 
-static CELLS: mm::tasktab::TaskArray<Cell, 1, MAX_TASKS> = mm::tasktab::TaskArray::new();
+static CELLS: mm::tasktab::TaskArray<Cell, {mm::tasktab::idx::FSCTX}, MAX_TASKS> = mm::tasktab::TaskArray::new();
 pub(crate) fn tasktab_register() { CELLS.register(); }
 /// A fresh window page is all zero; Rust does not promise that this reads as
 /// `None` for `Option<Data>` (`publish` would drop the "old" value). Boot check.
@@ -78,6 +87,10 @@ pub static MISS: AtomicU64 = AtomicU64::new(0);
 pub fn set_enabled(on: bool) { ENABLED.store(on, Ordering::Relaxed); }
 
 impl Data {
+    /// Does the task run file-system calls with a credential that is not its own ([`borrow_cred`])?
+    #[inline]
+    pub(crate) fn borrows(&self) -> bool { self.borrowed.is_some() }
+
     /// The working directory, "/" when unset.
     #[inline]
     pub fn cwd_arc(&mut self) -> Arc<[u8]> {
@@ -90,8 +103,8 @@ impl Data {
 
 fn build(t: &Task, old: Option<&mut Data>) -> Data {
     let cred = crate::cred_of_task(t);
-    let slash = old.and_then(|o| o.slash.take());
-    Data { root: t.root.clone(), cwd: t.cwd.clone(), slash, mntns: t.mntns.id(), netns: t.netns.id(), ipcns: t.ipcns.id(), umask: t.umask, cred }
+    let (slash, borrowed, nested) = old.map_or((None, None, 0), |o| (o.slash.take(), o.borrowed.take(), o.nested));
+    Data { root: t.root.clone(), cwd: t.cwd.clone(), slash, borrowed, nested, mntns: t.mntns.id(), netns: t.netns.id(), ipcns: t.ipcns.id(), umask: t.umask, cred }
 }
 
 /// Re-publish `t`'s mirrored fields. Call next to every write of `root`,
@@ -111,16 +124,20 @@ pub fn publish(t: &Task) {
     drop(old);
 }
 
-/// The task leaves its slot: drop the clones (decrements; the Task still owns its own).
-pub(crate) fn on_remove(idx: usize) {
+/// The task leaves its slot: drop the clones (decrements; the Task still owns its own). Returns the credential it had
+/// borrowed (killed inside a file-system call): perhaps the last reference, to be dropped without locks.
+pub(crate) fn on_remove(idx: usize) -> Option<Arc<xattr::Cred>> {
     let c = &CELLS[idx];
     let fl = crate::ksync::irq_save();
     c.lock();
     c.valid.store(false, Ordering::Release);
-    let old = unsafe { (*c.d.get()).take() };
+    let mut old = unsafe { (*c.d.get()).take() };
+    let borrowed = old.as_mut().and_then(|d| d.borrowed.take());
+    if borrowed.is_some() { BORROWS.fetch_sub(1, Ordering::Release); }
     c.unlock();
     crate::ksync::irq_restore(fl);
     drop(old);
+    borrowed
 }
 
 /// Tick checker: heal (and count) a cell that disagrees with its task.
@@ -181,6 +198,77 @@ pub fn with_current<R>(f: impl FnOnce(&mut Data) -> R) -> Option<R> {
     };
     crate::ksync::irq_restore(fl);
     r
+}
+
+/// Run `f` on the cell of slot `i` (IRQs off, the cell locked). `None`: no task there.
+fn with_slot<R>(i: usize, f: impl FnOnce(&mut Data) -> R) -> Option<R> {
+    let c = &CELLS[i];
+    c.lock();
+    let r = if c.valid.load(Ordering::Relaxed) { unsafe { (*c.d.get()).as_mut() }.map(f) } else { None };
+    c.unlock();
+    r
+}
+
+/// The calling task's file-system calls run with `new` from here on (`None` = its own credential); returns what it had
+/// before, to be put back. Not subject to `sched.fsctx=0`. Without a current task (early boot) nothing is recorded.
+pub fn borrow_cred(new: Option<Arc<xattr::Cred>>) -> Option<Arc<xattr::Cred>> {
+    let (mut new, mut done) = (new, false);
+    let fl = crate::ksync::irq_save();
+    if let Some(i) = crate::current_slot_idx_irqoff() {
+        done = with_slot(i, |d| {
+            core::mem::swap(&mut d.borrowed, &mut new);
+            match (new.is_some(), d.borrowed.is_some()) {
+                (false, true) => { BORROWS.fetch_add(1, Ordering::Release); }
+                (true, false) => { BORROWS.fetch_sub(1, Ordering::Release); }
+                _ => {}
+            }
+        }).is_some();
+    }
+    crate::ksync::irq_restore(fl);
+    if done { new } else { None }
+}
+
+/// The calling task is inside a call that a stacking file system makes to another one through the VFS. Each runs on the
+/// stack of the one before, whatever path led from one to the next, so they are counted where the call is made.
+pub struct Nested(());
+impl Nested {
+    /// None: `max` such calls are under way already.
+    pub fn enter(max: u8) -> Option<Nested> {
+        // Without a current task (early boot) nothing is counted, by the drop neither.
+        with_own(|d| { let ok = d.nested < max; if ok { d.nested += 1; } ok }).unwrap_or(true).then_some(Nested(()))
+    }
+}
+impl Drop for Nested { fn drop(&mut self) { with_own(|d| d.nested = d.nested.saturating_sub(1)); } }
+
+/// Run `f` on the calling task's cell. Not subject to `sched.fsctx=0`.
+fn with_own<R>(f: impl FnOnce(&mut Data) -> R) -> Option<R> {
+    let fl = crate::ksync::irq_save();
+    let r = crate::current_slot_idx_irqoff().and_then(|i| with_slot(i, f));
+    crate::ksync::irq_restore(fl);
+    r
+}
+
+/// The credential task `pid` has borrowed. Read from the slot the task itself occupies, never by its number alone.
+#[inline]
+pub fn borrowed_cred(pid: u32) -> Option<xattr::Cred> {
+    if BORROWS.load(Ordering::Acquire) == 0 { return None; }
+    borrowed_cred_slow(pid)
+}
+fn borrowed_cred_slow(pid: u32) -> Option<xattr::Cred> {
+    if is_current(pid) {
+        let fl = crate::ksync::irq_save();
+        let r = crate::current_slot_idx_irqoff().and_then(|i| with_slot(i, |d| d.borrowed.as_deref().copied()));
+        crate::ksync::irq_restore(fl);
+        if let Some(r) = r { return r; }
+    }
+    // A server thread asks for its client: RUN_QUEUE keeps the task in its slot meanwhile.
+    let rq = crate::RUN_QUEUE.lock();
+    let i = rq.find_pid(pid)?.slot;
+    if i == crate::slot::NO_SLOT { return None; }
+    let fl = crate::ksync::irq_save();
+    let r = with_slot(i as usize, |d| d.borrowed.as_deref().copied());
+    crate::ksync::irq_restore(fl);
+    r.flatten()
 }
 
 /// True when `pid` is the task running on this CPU (so its cell is the one `with_current` reads).

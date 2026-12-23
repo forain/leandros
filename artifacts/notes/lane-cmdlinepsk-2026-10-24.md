@@ -19,13 +19,13 @@
 - aarch64 regress: overall PASS.
 - Laptop: PSK copied in-guest from /proc/cmdline into /etc/leandros/wifi.conf (0600 root, 2 lines).
   Trial abdb6af670d0 (`#1 a32e554da6`, contains main 88ffeee9) with a PSK-free cmdline: 0 secret
-  tokens in /proc/cmdline, iwlwifi "credentials from /etc/leandros/wifi.conf: SSID 'Anvara'",
-  auto-joined "Anvara 5G", SSH fine. The stored netctl "Anvara" profile had no secret
-  (`connect` -> no-secret); saved it in-guest from wifi.conf (`netctl save Anvara`, new uuid
-  9cbc2450), then joined "Anvara" 2412 MHz and rejoined "Anvara 5G". PROMOTED: good=abdb6af670d0,
+  tokens in /proc/cmdline, iwlwifi "credentials from /etc/leandros/wifi.conf: SSID 'HomeAP'",
+  auto-joined "HomeAP 5G", SSH fine. The stored netctl "HomeAP" profile had no secret
+  (`connect` -> no-secret); saved it in-guest from wifi.conf (`netctl save HomeAP`, new uuid
+  9cbc2450), then joined "HomeAP" 2412 MHz and rejoined "HomeAP 5G". PROMOTED: good=abdb6af670d0,
   cmdline contains iwlwifi.mgr=1 and no wifi.* knob. Factory entry remains the fallback.
 
 ## Open
-- `netctl connect SSID` (explicit) first fails `unsupported-security` for both Anvara SSIDs
+- `netctl connect SSID` (explicit) first fails `unsupported-security` for both HomeAP SSIDs
   (WPA3 hidden sibling BSSs on the same AP?); the automatic attempt then succeeds.
-- Stale secret-less "Anvara" profile cd982814 still stored next to the new one.
+- Stale secret-less "HomeAP" profile cd982814 still stored next to the new one.

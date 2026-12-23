@@ -35,8 +35,8 @@ impl ArchBackend for StubArch {
 pub enum AttrOp { Set, Get, Has }
 
 /// An in-kernel device behind a KVM_CREATE_DEVICE fd (the vGIC).
-pub trait DeviceOps: Send {
-    fn attr(&mut self, op: AttrOp, a: &mut KvmDeviceAttr) -> Result<(), i32>;
+pub trait DeviceOps: Send + Sync {
+    fn attr(&self, op: AttrOp, a: &mut KvmDeviceAttr) -> Result<(), i32>;
 }
 
 /// kvm-vgic: creation of the in-kernel interrupt controller and its line inputs.

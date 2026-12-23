@@ -97,6 +97,10 @@ pub extern "C" fn arch_monotonic_ns() -> u64 {
     timer::monotonic_ns()
 }
 
+/// The counter behind the clocks, read in program order (`sched::set_clock_rate`).
+#[no_mangle]
+pub extern "C" fn arch_clock_count() -> u64 { timer::clock_count() }
+
 /// KVM steal time is an x86 paravirtual feature here: nothing is stolen as far
 /// as the aarch64 accounting is concerned.
 #[no_mangle]

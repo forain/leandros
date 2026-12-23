@@ -19,6 +19,7 @@
 extern crate leandros_libc;
 use leandros_libc::*;
 mod chrootsb;
+mod discard;
 use leandros_libc::syscall::{syscall1, syscall2, syscall3, syscall4, syscall5, syscall6};
 
 // chroot(2) and symlink(2) are not (yet) wrapped by leandros-libc, so this
@@ -915,8 +916,8 @@ unsafe fn test_proc_diskstats() -> bool {
     let a_cols = diskstats_cols();
     // Counter columns (0-based after the name): 0 reads, 3 read ms, 4 writes, 7 write ms,
     // 9 io ms, 15 flushes. Since boot there were reads, writes, flushes and time; none went
-    // backwards across the write+sync. Discards (11..14) stay 0: the block layer has no
-    // discard path, and merges (1, 5) stay 0: it never merges.
+    // backwards across the write+sync. Discards (11..14) are the business of `vfstest
+    // discard`; read merges (1) stay 0: the layer never merges reads.
     for c in [0usize, 4, 15] { if a_cols[c] == 0 { ok = false; } }
     if a_cols[3] == 0 && a_cols[7] == 0 { ok = false; }
     if a_cols[9] == 0 { ok = false; }
@@ -1201,6 +1202,7 @@ unsafe fn test_f2fs_chroot_abs_symlink(name: &[u8]) -> bool {
 pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *const u8) -> i32 {
     if argc >= 3 && *(*argv.add(1)) == b'c' && *(*argv.add(1)).add(8) == b'-' { return chrootsb::exe_mode((*(*argv.add(2)) - b'0') as i32); }
     if argc >= 2 && *(*argv.add(1)) == b'c' { return chrootsb::run(); }
+    if argc >= 4 && *(*argv.add(1)) == b'd' { return discard::run(*argv.add(2), *(*argv.add(3)) == b'y'); }
     let mut failures = 0;
     init_knobs(envp);
     if KNOB_ONLY_LEN != 0 {
@@ -1225,6 +1227,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_socket_sigpipe(b"socket_sigpipe\0") { failures += 1; }
     if !test_fifo_f2fs() { failures += 1; }
     if !test_dup2_last_ref_mounted(b"dup2_last_ref_mounted\0") { failures += 1; }
+    if !test_fd_int_args(b"fd_int_args\0") { failures += 1; }
     if !test_export_vs_sibling_close(b"export_vs_sibling_close\0") { failures += 1; }
     if !test_kobjcount(b"kobjcount_release\0") { failures += 1; }
     if !test_fifo_on(b"/home/.vfstest", b"fifo_f2fs_block\0", 0) { failures += 1; }
@@ -1239,14 +1242,17 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_fifo_on(b"/tmp", b"fifo_tmpfs_crossuser\0", 3) { failures += 1; }
     if !test_fifo_on(b"/tmp", b"fifo_tmpfs_poll\0", 4) { failures += 1; }
     if !test_fifo_on(b"/tmp", b"fifo_tmpfs_reuse\0", 5) { failures += 1; }
-    if !test_rename_unsupported_flags(b"/home/.vfstest", b"rename_flags_einval_f2fs\0") { failures += 1; }
-    if !test_rename_unsupported_flags(b"/tmp", b"rename_flags_einval_tmpfs\0") { failures += 1; }
+    if !test_rename_unsupported_flags(b"/home/.vfstest", b"rename_flags_einval_f2fs\0", &[4, 5, 3, 6, 8]) { failures += 1; }
+    if !test_rename_unsupported_flags(b"/tmp", b"rename_flags_einval_tmpfs\0", &[2, 4]) { failures += 1; }
+    if !test_rename_exchange(b"/home/.vfstest", b"rename_exchange_f2fs\0") { failures += 1; }
     if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_priv\0", 0) { failures += 1; }
     if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_priv\0", 0) { failures += 1; }
     if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_chdir\0", 1) { failures += 1; }
     if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_chdir\0", 1) { failures += 1; }
     if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_opath\0", 2) { failures += 1; }
     if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_opath\0", 2) { failures += 1; }
+    if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_deleted\0", 7) { failures += 1; }
+    if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_deleted\0", 7) { failures += 1; }
     if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_cpu\0", 3) { failures += 1; }
     if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_cpu\0", 3) { failures += 1; }
     if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_hup\0", 4) { failures += 1; }
@@ -1290,6 +1296,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_vfast_perm(b"/home/.vfstest", b"vfast_perm_f2fs\0") { failures += 1; }
     if !test_vfast_storm(b"/home/.vfstest", b"vfast_storm_f2fs\0") { failures += 1; }
     if !test_vfast_storm(b"/mnt", b"vfast_storm_mnt\0") { failures += 1; }
+    if !test_vfast_open(b"/tmp", b"vfast_open_tmpfs\0") { failures += 1; }
+    if !test_vfast_open(b"/home/.vfstest", b"vfast_open_f2fs\0") { failures += 1; }
+    if !test_ofd_many() { failures += 1; }
     // vp4 (vfastneg): definitive ENOENT of stat / access, on tmpfs, f2fs under /home and the root mount itself.
     if !test_vfast_neg(b"/tmp", b"vfast_neg_tmpfs\0") { failures += 1; }
     if !test_vfast_neg(b"/home/.vfstest", b"vfast_neg_f2fs\0") { failures += 1; }
@@ -1307,6 +1316,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_flock_conflict() { failures += 1; }
     if !test_fcntl_byte_range_conflict() { failures += 1; }
     if !test_mount_fd_share_stress() { failures += 1; }
+    if !test_reopen_while_renamed(b"reopen_renamed_file\0", false) { failures += 1; }
+    if !test_reopen_while_renamed(b"reopen_renamed_dir\0", true) { failures += 1; }
     if !test_ofd_locks(b"/tmp/vt_ofd_lock\0", b"ofd_locks_tmpfs\0") { failures += 1; }
     if !test_ofd_locks(b"/home/.vfstest/vt_ofd_lock\0", b"ofd_locks_f2fs\0") { failures += 1; }
     if !test_permission_enforced() { failures += 1; }
@@ -1557,10 +1568,10 @@ unsafe fn test_rename_replace(dir: &[u8], name: &[u8]) -> bool {
     report(name, noreplace_ok)
 }
 
-/// renameat2(RENAME_EXCHANGE / RENAME_WHITEOUT) on a filesystem that implements neither (f2fs, the
-/// old tmpfs) is EINVAL and overwrites nothing (lane memfs: a symlink out of memfs used to reach
-/// these with the flags ignored).
-unsafe fn test_rename_unsupported_flags(dir: &[u8], name: &[u8]) -> bool {
+/// renameat2 flags the filesystem does not implement (the old tmpfs: RENAME_EXCHANGE and RENAME_WHITEOUT; f2fs: only the
+/// latter), and combinations no filesystem takes, are EINVAL and overwrite nothing (lane memfs: a symlink out of memfs used
+/// to reach these with the flags ignored).
+unsafe fn test_rename_unsupported_flags(dir: &[u8], name: &[u8], flags: &[usize]) -> bool {
     let mut a = [0u8; 64]; let mut b = [0u8; 64];
     a[..dir.len()].copy_from_slice(dir); b[..dir.len()].copy_from_slice(dir);
     a[dir.len()..dir.len() + 6].copy_from_slice(b"/rx_a\0");
@@ -1571,17 +1582,86 @@ unsafe fn test_rename_unsupported_flags(dir: &[u8], name: &[u8]) -> bool {
         write(fd, d.as_ptr(), 3);
         close(fd);
     }
-    let rx = syscall5(SYS_RENAMEAT2, -100isize as usize, a.as_ptr() as usize, -100isize as usize, b.as_ptr() as usize, 2);
-    let rw = syscall5(SYS_RENAMEAT2, -100isize as usize, a.as_ptr() as usize, -100isize as usize, b.as_ptr() as usize, 4);
+    let refused = flags.iter().all(|&f| syscall5(SYS_RENAMEAT2, -100isize as usize, a.as_ptr() as usize, -100isize as usize, b.as_ptr() as usize, f)
+        == if f == 5 { -17 } else { -22 }); // NOREPLACE | WHITEOUT: that the new name exists is seen first, as on Linux
     let rb = |p: &[u8; 64]| -> [u8; 3] {
         let mut x = [0u8; 3];
         let fd = open(p.as_ptr(), O_RDONLY, 0);
         if fd >= 0 { read(fd, x.as_mut_ptr(), 3); close(fd); }
         x
     };
-    let ok = rx == -22 && rw == -22 && &rb(&a) == b"AAA" && &rb(&b) == b"BBB";
+    let ok = refused && &rb(&a) == b"AAA" && &rb(&b) == b"BBB";
     unlink(a.as_ptr()); unlink(b.as_ptr());
     report(name, ok)
+}
+
+/// renameat2(RENAME_EXCHANGE): the two names change places, whatever they are; `..`, link counts, open descriptors and
+/// what a lookup had cached follow. A missing name is ENOENT, a directory into itself EINVAL.
+unsafe fn test_rename_exchange(dir: &[u8], name: &[u8]) -> bool {
+    fn at(dir: &[u8], rel: &[u8]) -> [u8; 96] {
+        let mut p = [0u8; 96];
+        p[..dir.len()].copy_from_slice(dir);
+        p[dir.len()] = b'/';
+        p[dir.len() + 1..dir.len() + 1 + rel.len()].copy_from_slice(rel);
+        p
+    }
+    let xchg = |a: &[u8], b: &[u8]| {
+        let (a, b) = (at(dir, a), at(dir, b));
+        syscall5(SYS_RENAMEAT2, -100isize as usize, a.as_ptr() as usize, -100isize as usize, b.as_ptr() as usize, 2)
+    };
+    // (inode, link count), (0, 0) when the name is not there.
+    let id = |rel: &[u8]| -> (u64, u64) {
+        let p = at(dir, rel);
+        let mut st = [0u64; 24];
+        if syscall4(SYS_NEWFSTATAT_, AT_FDCWD as usize, p.as_ptr() as usize, st.as_mut_ptr() as usize, 0) < 0 { return (0, 0); }
+        #[cfg(target_arch = "x86_64")] let nlink = st[2];
+        #[cfg(target_arch = "aarch64")] let nlink = st[2] >> 32;
+        (st[1], nlink)
+    };
+    let clean = || {
+        for f in [&b"rxp/d/in"[..], b"rxq/f/in", b"rxp/f", b"rxp/d", b"rxq/f", b"rxp/g"] { let p = at(dir, f); unlink(p.as_ptr()); }
+        for d in [&b"rxp/d"[..], b"rxq/f", b"rxp/g", b"rxp", b"rxq"] { let p = at(dir, d); rmdir(p.as_ptr()); }
+    };
+    clean();
+    for d in [&b"rxp"[..], b"rxq", b"rxp/d"] { let p = at(dir, d); if mkdir(p.as_ptr(), 0o755) != 0 { return report(name, false); } }
+    for f in [&b"rxp/d/in"[..], b"rxq/f"] {
+        let p = at(dir, f);
+        let fd = open(p.as_ptr(), O_CREAT | O_RDWR, 0o644);
+        if fd < 0 { return report(name, false); }
+        close(fd);
+    }
+    let p = at(dir, b"rxq/f");
+    let held = open(p.as_ptr(), O_RDWR, 0);
+    let (d, f, inn, pi, qi) = (id(b"rxp/d"), id(b"rxq/f"), id(b"rxp/d/in"), id(b"rxp"), id(b"rxq"));
+    // A directory for a file in another directory.
+    let mut ok = held >= 0 && (pi.1, qi.1) == (3, 2) && xchg(b"rxp/d", b"rxq/f") == 0
+        && id(b"rxp/d") == f && id(b"rxq/f") == d && id(b"rxq/f/in") == inn && id(b"rxp/d/in") == (0, 0)
+        && id(b"rxq/f/..").0 == qi.0 && id(b"rxp").1 == 2 && id(b"rxq").1 == 3;
+    // The open file is the one that moved.
+    ok = ok && write(held, b"xyz".as_ptr(), 3) == 3 && {
+        let p = at(dir, b"rxp/d");
+        let fd = open(p.as_ptr(), O_RDONLY, 0);
+        let mut b = [0u8; 4];
+        let n = read(fd, b.as_mut_ptr(), 4);
+        close(fd);
+        n == 3 && &b[..3] == b"xyz"
+    };
+    close(held);
+    // In one directory, and back.
+    let p = at(dir, b"rxp/g");
+    ok = ok && mkdir(p.as_ptr(), 0o755) == 0;
+    let g = id(b"rxp/g");
+    ok = ok && xchg(b"rxp/g", b"rxp/d") == 0 && id(b"rxp/g") == f && id(b"rxp/d") == g && id(b"rxp").1 == 3
+        && xchg(b"rxp/d", b"rxp/g") == 0 && id(b"rxp/g") == g && id(b"rxp/d") == f;
+    // Refused, and nothing has changed.
+    ok = ok && xchg(b"rxp/d", b"rxp/no") == -2 && xchg(b"rxp/no", b"rxp/d") == -2
+        && xchg(b"rxq", b"rxq/f") == -22 && xchg(b"rxq/f", b"rxq") == -22 && id(b"rxp/d") == f && id(b"rxq/f") == d;
+    // A trailing slash counts for the file of that name: `rxp/d` is a file, `rxq/f` a directory.
+    ok = ok && xchg(b"rxp/d/", b"rxq/f") == -20 && xchg(b"rxq/f", b"rxp/d/") == -20 && id(b"rxp/d") == f
+        && xchg(b"rxp/d", b"rxq/f/") == 0 && id(b"rxp/d") == d && xchg(b"rxp/d/", b"rxq/f") == 0 && id(b"rxp/d") == f;
+    clean();
+    let p = at(dir, b"rxp");
+    report(name, ok && xstat_mode(p.as_ptr(), true) == -1)
 }
 
 /// An exclusive flock() must cause a non-blocking
@@ -1846,30 +1926,54 @@ unsafe fn test_sendfile_offset(root: &[u8], name: &[u8]) -> bool {
 #[cfg(target_arch = "aarch64")] const KO_IOCTL: usize = 29;
 #[cfg(target_arch = "x86_64")]  const KO_IOCTL: usize = 16;
 const KO_FSOPEN: usize = 430;
+#[cfg(target_arch = "aarch64")] const KO_EPOLL_CREATE1: usize = 20;
+#[cfg(target_arch = "x86_64")]  const KO_EPOLL_CREATE1: usize = 291;
+#[cfg(target_arch = "aarch64")] const KO_MEMFD: usize = 279;
+#[cfg(target_arch = "x86_64")]  const KO_MEMFD: usize = 319;
+#[cfg(target_arch = "aarch64")] const KO_INOTIFY_INIT1: usize = 26;
+#[cfg(target_arch = "x86_64")]  const KO_INOTIFY_INIT1: usize = 294;
+#[cfg(target_arch = "aarch64")] const KO_FANOTIFY_INIT: usize = 262;
+#[cfg(target_arch = "x86_64")]  const KO_FANOTIFY_INIT: usize = 300;
+#[cfg(target_arch = "aarch64")] const KO_MQ_OPEN: usize = 180;
+#[cfg(target_arch = "x86_64")]  const KO_MQ_OPEN: usize = 240;
+#[cfg(target_arch = "aarch64")] const KO_MQ_UNLINK: usize = 181;
+#[cfg(target_arch = "x86_64")]  const KO_MQ_UNLINK: usize = 241;
 
-/// `name count` lines of /proc/kobjcount, in file order: pipe eventfd timerfd bpfprog fsctx kvmobj.
-unsafe fn kobj_read() -> Option<[i64; 6]> {
+/// The lines of /proc/kobjcount this suite makes objects of, by the kind number of `kobj_make`.
+const KO_KINDS: [&[u8]; 13] = [b"pipe", b"eventfd", b"timerfd", b"bpfprog", b"fsctx", b"kvmobj",
+    b"epoll", b"memfd", b"inotify", b"fanotify", b"pty", b"mq", b"ns"];
+const KO_NS: usize = 12;
+type KoCounts = [i64; KO_KINDS.len()];
+
+/// The counts of /proc/kobjcount, -1 for a line that is missing.
+unsafe fn kobj_read() -> Option<KoCounts> {
     let fd = open(b"/proc/kobjcount\0".as_ptr(), O_RDONLY, 0);
     if fd < 0 { return None; }
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; 512];
     let n = read(fd, buf.as_mut_ptr(), buf.len());
     close(fd);
     if n <= 0 { return None; }
-    let mut out = [-1i64; 6];
-    let mut i = 0;
+    let mut out = [-1i64; KO_KINDS.len()];
     for line in buf[..n as usize].split(|&c| c == b'\n') {
-        if i >= 6 { break; }
-        if let Some(sp) = line.iter().position(|&c| c == b' ') {
-            let mut v = 0i64;
-            for &c in &line[sp + 1..] { if c.is_ascii_digit() { v = v * 10 + (c - b'0') as i64; } }
-            out[i] = v;
-            i += 1;
-        }
+        let Some(sp) = line.iter().position(|&c| c == b' ') else { continue };
+        let Some(k) = KO_KINDS.iter().position(|&n| n == &line[..sp]) else { continue };
+        out[k] = line[sp + 1..].iter().fold(0, |v, &c| if c.is_ascii_digit() { v * 10 + (c - b'0') as i64 } else { v });
     }
     Some(out)
 }
 
-/// Create one object of kind `k` (0 pipe, 1 eventfd, 2 timerfd, 3 bpf prog, 4 fsopen ctx, 5 kvm vm); returns the fds.
+/// Waits for the count of kind `k` to be `want`: what a process held is released a little after wait4 returns.
+unsafe fn kobj_settles(k: usize, want: i64) -> bool {
+    for _ in 0..2000 {
+        if kobj_read().map_or(false, |c| c[k] == want) { return true; }
+        sched_yield();
+    }
+    false
+}
+
+/// Create one object of kind `k` (0 pipe, 1 eventfd, 2 timerfd, 3 bpf prog, 4 fsopen ctx, 5 kvm vm, 6 epoll, 7 memfd,
+/// 8 inotify, 9 fanotify, 10 pty pair, 11 message queue (unlinked), 12 IPC namespace, which this process enters); returns
+/// the fds.
 unsafe fn kobj_make(k: usize, fds: &mut [i32; 2]) -> bool {
     *fds = [-1, -1];
     match k {
@@ -1888,6 +1992,28 @@ unsafe fn kobj_make(k: usize, fds: &mut [i32; 2]) -> bool {
             fds[0] = r as i32; r >= 0
         }
         4 => { let r = syscall2(KO_FSOPEN, b"tmpfs\0".as_ptr() as usize, 0) as isize; fds[0] = r as i32; r >= 0 }
+        6 => { let r = syscall1(KO_EPOLL_CREATE1, 0) as isize; fds[0] = r as i32; r >= 0 }
+        7 => { let r = syscall2(KO_MEMFD, b"kobj\0".as_ptr() as usize, 0) as isize; fds[0] = r as i32; r >= 0 }
+        8 => { let r = syscall1(KO_INOTIFY_INIT1, 0) as isize; fds[0] = r as i32; r >= 0 }
+        9 => { let r = syscall2(KO_FANOTIFY_INIT, 0, 0) as isize; fds[0] = r as i32; r >= 0 }
+        10 => {
+            fds[0] = open(b"/dev/ptmx\0".as_ptr(), O_RDWR | 0x100, 0); // O_NOCTTY
+            if fds[0] < 0 { return false; }
+            let unlock = 0i32;
+            syscall3(KO_IOCTL, fds[0] as usize, 0x4004_5431, &unlock as *const i32 as usize); // TIOCSPTLCK
+            let r = syscall3(KO_IOCTL, fds[0] as usize, 0x5441, O_RDWR as usize | 0x100) as isize; // TIOCGPTPEER
+            fds[1] = r as i32; r >= 0
+        }
+        11 => {
+            let q = b"vfstest_kobj\0".as_ptr() as usize;
+            let r = syscall4(KO_MQ_OPEN, q, (O_CREAT | O_RDWR) as usize, 0o600, 0) as isize;
+            fds[0] = r as i32;
+            r >= 0 && syscall1(KO_MQ_UNLINK, q) as isize == 0
+        }
+        KO_NS => {
+            if syscall1(SYS_UNSHARE_RAW, 0x0800_0000) as isize != 0 { return false; } // CLONE_NEWIPC
+            fds[0] = open(b"/proc/self/ns/ipc\0".as_ptr(), O_RDONLY, 0); fds[0] >= 0
+        }
         _ => {
             let kfd = open(b"/dev/kvm\0".as_ptr(), O_RDWR, 0);
             if kfd < 0 { return false; }
@@ -1898,51 +2024,77 @@ unsafe fn kobj_make(k: usize, fds: &mut [i32; 2]) -> bool {
     }
 }
 
+/// Every way the last descriptor of kind `k` can go returns the object.
+unsafe fn kobj_kind(k: usize, sink: i32) -> bool {
+    let mut ok = true;
+    let mut fds = [-1i32; 2];
+    if k == KO_NS {
+        // This process stays in the first namespace it makes; the count starts from there.
+        if !kobj_make(k, &mut fds) { return false; }
+        close(fds[0]);
+    }
+    let Some(base) = kobj_read().map(|c| c[k]) else { return false };
+    if base < 0 { return false; } // no such line
+    if !kobj_make(k, &mut fds) {
+        // Only these need something that a kernel or machine may not have.
+        if !matches!(KO_KINDS[k], b"bpfprog" | b"kvmobj" | b"fanotify") { return false; }
+        let line = [&b"kobjcount: SKIP "[..], KO_KINDS[k], &b" (cannot be made here)\n"[..]];
+        for s in line { write(1, s.as_ptr(), s.len()); }
+        return true;
+    }
+    // The object is counted at all (an old namespace went as this one came).
+    if k != KO_NS && !kobj_settles(k, base + 1) { ok = false; }
+    close(fds[0]); if fds[1] >= 0 { close(fds[1]); }
+    // 1) create + close in a loop (8 live at once, exceeding nothing, many rounds).
+    for _ in 0..20 {
+        let mut held = [[-1i32; 2]; 8];
+        for h in held.iter_mut() { if !kobj_make(k, h) { ok = false; } }
+        for h in held.iter() { if h[0] >= 0 { close(h[0]); } if h[1] >= 0 { close(h[1]); } }
+    }
+    // 2) dup2 over the last fd (and over a dup'd one).
+    for _ in 0..50 {
+        let mut f = [-1i32; 2];
+        if !kobj_make(k, &mut f) { ok = false; break; }
+        if f[1] >= 0 { close(f[1]); }
+        let d = dup(f[0]);
+        if dup3(sink, f[0], 0) != f[0] { ok = false; }
+        close(f[0]);
+        if d >= 0 { close(d); }
+    }
+    if !kobj_settles(k, base) { ok = false; }
+    // 3) the last fd goes away with the process (close-on-exit), including a forked holder.
+    let pid = fork();
+    if pid == 0 {
+        let mut f = [-1i32; 2];
+        for _ in 0..4 { kobj_make(k, &mut f); }
+        exit(0);
+    }
+    let mut st: i32 = -1;
+    wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+    ok && kobj_settles(k, base)
+}
+
 unsafe fn test_kobjcount(name: &[u8]) -> bool {
     let mut ok = true;
     let base = match kobj_read() { Some(b) => b, None => return report(name, false) };
-    let mut sink = open(b"/dev/null\0".as_ptr(), O_RDWR, 0);
-    for k in 0..6usize {
-        let mut fds = [-1i32; 2];
-        if !kobj_make(k, &mut fds) { continue; } // bpf / kvm may be unavailable: skip that kind
-        close(fds[0]); if fds[1] >= 0 { close(fds[1]); }
-        // 1) create + close in a loop (8 live at once, exceeding nothing, many rounds).
-        for _ in 0..20 {
-            let mut held = [[-1i32; 2]; 8];
-            for h in held.iter_mut() { if !kobj_make(k, h) { ok = false; } }
-            for h in held.iter() { if h[0] >= 0 { close(h[0]); } if h[1] >= 0 { close(h[1]); } }
+    let sink = open(b"/dev/null\0".as_ptr(), O_RDWR, 0);
+    for k in 0..KO_KINDS.len() {
+        let good = if k == KO_NS {
+            // In a process of its own: it leaves its IPC namespace.
+            let pid = fork();
+            if pid == 0 { exit(if kobj_kind(k, sink) { 0 } else { 1 }); }
+            pipe_wait_timeout(pid, 20_000) == Some(0)
+        } else {
+            kobj_kind(k, sink)
+        };
+        if !good || !kobj_settles(k, base[k]) {
+            ok = false;
+            write(1, b"INFO: kobjcount ".as_ptr(), 16);
+            write(1, KO_KINDS[k].as_ptr(), KO_KINDS[k].len());
+            write(1, b" wrong\n".as_ptr(), 7);
         }
-        // 2) dup2 over the last fd (and over a dup'd one).
-        for _ in 0..50 {
-            let mut f = [-1i32; 2];
-            if !kobj_make(k, &mut f) { ok = false; break; }
-            if f[1] >= 0 { close(f[1]); }
-            let d = dup(f[0]);
-            if dup3(sink, f[0], 0) != f[0] { ok = false; }
-            close(f[0]);
-            if d >= 0 { close(d); }
-        }
-        let mid = kobj_read().unwrap_or([-2; 6]);
-        if mid[k] != base[k] { ok = false; }
-        // 3) the last fd goes away with the process (close-on-exit), including a forked holder.
-        let pid = fork();
-        if pid == 0 {
-            let mut f = [-1i32; 2];
-            for _ in 0..4 { kobj_make(k, &mut f); }
-            exit(0);
-        }
-        let mut st: i32 = -1;
-        wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
-        // Teardown is asynchronous to wait4: give the VFS a few yields.
-        let mut now = kobj_read().unwrap_or([-2; 6]);
-        let mut spins = 0;
-        while now[k] != base[k] && spins < 2000 { sched_yield(); now = kobj_read().unwrap_or([-2; 6]); spins += 1; }
-        if now[k] != base[k] { ok = false; }
     }
-    if sink >= 0 { close(sink); sink = -1; }
-    let _ = sink;
-    let end = kobj_read().unwrap_or([-2; 6]);
-    if end != base { ok = false; }
+    if sink >= 0 { close(sink); }
     report(name, ok)
 }
 
@@ -2083,6 +2235,48 @@ unsafe fn test_mount_fd_share_stress() -> bool {
         if !good || st != 0 { ok = false; }
         if !ok { break; }
     }
+    report(name, ok)
+}
+
+/// open("/proc/self/fd/N") opens the file the descriptor has while another process keeps giving its name to another file.
+unsafe fn test_reopen_while_renamed(name: &[u8], dir: bool) -> bool {
+    let (a, b, c) = (b"/home/.vfstest/rn_a\0".as_ptr(), b"/home/.vfstest/rn_b\0".as_ptr(), b"/home/.vfstest/rn_c\0".as_ptr());
+    let clear = || for p in [a, b, c] { unlink(p); rmdir(p); };
+    clear();
+    let mut ok = true;
+    for p in [a, b] {
+        if dir { ok &= mkdir(p, 0o755) == 0; }
+        else { let f = open(p, O_CREAT | O_WRONLY, 0o644); ok &= f >= 0; close(f); }
+    }
+    let fd = open(a, O_RDONLY, 0);
+    let want = dev_ino_fd(fd);
+    ok &= fd >= 0;
+    let pid = if ok { fork() } else { -1 };
+    if pid == 0 { loop { rename(a, c); rename(b, a); rename(c, b); } }
+    if pid > 0 {
+        let mut p = [0u8; 40];
+        fmt_fd_path(&mut p, fd);
+        for _ in 0..2000 {
+            let n = open(p.as_ptr(), O_RDONLY, 0);
+            ok &= n >= 0 && dev_ino_fd(n) == want;
+            if n >= 0 { close(n); }
+            if !ok { break; }
+        }
+        syscall2(SYS_KILL_, pid as usize, 9);
+        wait4(pid, core::ptr::null_mut(), 0, core::ptr::null_mut());
+        ok &= open(p.as_ptr(), O_RDONLY | O_NOFOLLOW_X, 0) == -1 && get_errno() == 40;
+        // A directory is not made or emptied by an open.
+        if dir { ok &= open(p.as_ptr(), O_RDONLY | O_CREAT, 0o644) == -1 && get_errno() == 21; }
+        else {
+            // Without any name too.
+            clear();
+            let n = open(p.as_ptr(), O_RDONLY, 0);
+            ok &= n >= 0 && dev_ino_fd(n) == want;
+            if n >= 0 { close(n); }
+        }
+    } else { ok = false; }
+    if fd >= 0 { close(fd); }
+    clear();
     report(name, ok)
 }
 
@@ -3047,7 +3241,7 @@ const EINVAL_X: i32 = 22;
 /// Reviewer-found FIFO gaps (lane fsspecial2), on the filesystem rooted at `root`.
 /// `which`: 0 per-descriptor write right, 1 chdir/truncate never open a FIFO, 2 O_PATH is a path handle,
 /// 3 a blocked open burns no CPU, 4 POLLHUP is per open, 5 O_RDWR releases its writer on close and polls
-/// POLLOUT, 6 non-blocking read before any writer is EOF.
+/// POLLOUT, 6 non-blocking read before any writer is EOF, 7 a deleted FIFO or device opens through its O_PATH descriptor.
 unsafe fn test_fifo_extra(root: &[u8], name: &[u8], which: u32) -> bool {
     let mut ab = [0u8; 96]; let a = mkpath(&mut ab, root, b"/fx_a");
     unlink(a);
@@ -3139,6 +3333,37 @@ unsafe fn test_fifo_extra(root: &[u8], name: &[u8], which: u32) -> bool {
             close(rw); // the writer reference leaves with the descriptor, not with the last reader
             chk!(poll1_(r, 1) & 0x10 != 0);
             close(r);
+        }
+        7 => {
+            // An O_PATH descriptor still opens the FIFO or device it names when the name is gone.
+            let mut fb = [0u8; 40];
+            let p = open(a, O_PATH_X, 0);
+            chk!(p >= 0 && unlink(a) == 0);
+            fmt_fd_path(&mut fb, p);
+            chk!(open(fb.as_ptr(), O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == ENXIO_);
+            // Another O_PATH descriptor of it waits for nobody and is no reader.
+            let q = open(fb.as_ptr(), O_PATH_X, 0);
+            chk!(q >= 0 && open(fb.as_ptr(), O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == ENXIO_);
+            close(q);
+            let r = open(fb.as_ptr(), O_RDONLY | O_NONBLOCK, 0);
+            let w = open(fb.as_ptr(), O_WRONLY | O_NONBLOCK, 0);
+            chk!(r > p && w > p);
+            chk!(write(w, b"z".as_ptr(), 1) == 1 && read(r, buf.as_mut_ptr(), 8) == 1 && buf[0] == b'z');
+            close(w); close(r); close(p);
+            // The numbers of /dev/null; a nodev mount refuses it by either name.
+            chk!(syscall4(SYS_MKNODAT_, AT_FDCWD as usize, a as usize, 0o020666, (1 << 8) | 3) == 0);
+            let d = open(a, O_RDWR, 0);
+            let refused = d == -1 && get_errno() == EACCES;
+            chk!(d >= 0 || refused);
+            if d >= 0 { close(d); }
+            let p = open(a, O_PATH_X, 0);
+            chk!(p >= 0 && unlink(a) == 0);
+            fmt_fd_path(&mut fb, p);
+            let d = open(fb.as_ptr(), O_RDWR, 0);
+            if refused { chk!(d == -1 && get_errno() == EACCES); }
+            else { chk!(d > p && write(d, b"z".as_ptr(), 1) == 1 && read(d, buf.as_mut_ptr(), 8) == 0); }
+            if d >= 0 { close(d); }
+            close(p);
         }
         _ => {
             chk!(read(open(a, O_RDONLY | O_NONBLOCK, 0), buf.as_mut_ptr(), 8) == 0);
@@ -4352,6 +4577,14 @@ unsafe fn fsx_params_body() -> bool {
     let n = fsx_log(f, &mut b);
     ok = ok && fsx_stage(11, n > 0 && b[0] == b'e' && b[2] == b'f');
     close(f as i32); close(fd as i32);
+    // vfat is only read without fat.rw=1: CREATE says so, and with "ro" it has nothing against it. The device is opened by the
+    // attach, which this test leaves out.
+    let v = fsx_open(b"vfat\0");
+    if v == -19 { return ok; } // built without it
+    ok = ok && fsx_stage(12, v >= 0 && fsx_str(v, b"source\0", b"/dev/none\0") == 0 && fsx_cmd(v, FSC_CREATE) == FSX_NEG_EROFS);
+    let r = fsx_open(b"vfat\0");
+    ok = ok && fsx_stage(13, r >= 0 && fsx_str(r, b"source\0", b"/dev/none\0") == 0 && fsx_flag(r, b"ro\0") == 0 && fsx_cmd(r, FSC_CREATE) == 0);
+    close(v as i32); close(r as i32);
     ok
 }
 unsafe fn test_fsctx_params() -> bool { fsx_in_ns(b"fsctx_params\0", fsx_params_body) }
@@ -5824,6 +6057,92 @@ unsafe fn test_vfast_storm(root: &[u8], name: &[u8]) -> bool {
     report(name, ok)
 }
 
+/// One open of `path` for reading: its first byte, or the negative errno.
+unsafe fn first_byte(path: usize) -> isize {
+    let fd = open(path as *const u8, O_RDONLY, 0);
+    if fd < 0 { return -(get_errno() as isize); }
+    let mut c = [0u8; 1];
+    let r = read(fd, c.as_mut_ptr(), 1);
+    close(fd);
+    if r == 1 { c[0] as isize } else { -1000 }
+}
+
+/// A repeated open must see what changed since the last one: the file removed, made again or replaced by a rename, and another
+/// file at the same path because a filesystem was mounted on the directory or taken away. (The knob vfs.fast remembers the way
+/// from a path to its mount; the checks hold with it off too.)
+unsafe fn test_vfast_open(root: &[u8], name: &[u8]) -> bool {
+    let mut ok = true;
+    let mut b = [[0u8; 128]; 3];
+    let mut r0 = [0u8; 96];
+    let mut n = 0;
+    for &c in root { r0[n] = c; n += 1; }
+    for &c in b"/vfo" { r0[n] = c; n += 1; }
+    let base = &r0[..n];
+    let dir = ps_p(&mut b[0], base, b"");
+    let x = ps_p(&mut b[1], base, b"/x");
+    let y = ps_p(&mut b[2], base, b"/y");
+    macro_rules! chk { ($what:expr, $got:expr, $want:expr) => {
+        let g: isize = $got;
+        if g != $want { ok = false; ps_fail(b"vfopen", $what, g); }
+    } }
+    let put = |p: usize, c: u8| -> bool {
+        let fd = open(p as *const u8, O_CREAT | O_WRONLY | O_TRUNC, 0o644);
+        if fd < 0 { return false; }
+        let r = write(fd, &c, 1);
+        close(fd);
+        r == 1
+    };
+    unlink(x as *const u8);
+    unlink(y as *const u8);
+    rmdir(dir as *const u8);
+    if mkdir(dir as *const u8, 0o755) < 0 || !put(x, b'a') { return report(name, false); }
+    for _ in 0..4 { chk!(b"first file", first_byte(x), b'a' as isize); }
+    unlink(x as *const u8);
+    for _ in 0..3 { chk!(b"removed", first_byte(x), -2); }
+    chk!(b"made again", put(x, b'b') as isize, 1);
+    for _ in 0..3 { chk!(b"second file", first_byte(x), b'b' as isize); }
+    chk!(b"other file", put(y, b'c') as isize, 1);
+    chk!(b"rename", syscall4(SYS_RENAMEAT_PS, AT_FDCWD as usize, y, AT_FDCWD as usize, x) as isize, 0);
+    for _ in 0..3 { chk!(b"replaced", first_byte(x), b'c' as isize); }
+    for _ in 0..20 {
+        if syscall5(SYS_MOUNT_RAW, b"tmpfs\0".as_ptr() as usize, dir, b"tmpfs\0".as_ptr() as usize, 0, 0) != 0 { chk!(b"mount", 1, 0); break; }
+        for _ in 0..2 { chk!(b"empty mount", first_byte(x), -2); }
+        chk!(b"file on the mount", put(x, b'm') as isize, 1);
+        for _ in 0..3 { chk!(b"on the mount", first_byte(x), b'm' as isize); }
+        if syscall2(SYS_UMOUNT2, dir, 0) != 0 { chk!(b"umount", 1, 0); break; }
+        for _ in 0..3 { chk!(b"after umount", first_byte(x), b'c' as isize); }
+    }
+    unlink(x as *const u8);
+    rmdir(dir as *const u8);
+    report(name, ok)
+}
+
+/// 700 open file descriptions of one file, each with a lock (F_OFD_SETLK) on a byte of its own: no two may be taken for the same
+/// one, and closing one gives back its lock only. More of them than one block of the kernel's table holds.
+unsafe fn test_ofd_many() -> bool {
+    const N: usize = 700;
+    let path = b"/tmp/vt_ofdmany\0";
+    let mut fds = [-1i32; N];
+    let mut bad = 0isize;
+    unlink(path.as_ptr());
+    for (i, f) in fds.iter_mut().enumerate() {
+        *f = open(path.as_ptr(), O_CREAT | O_RDWR, 0o600);
+        if *f < 0 || ofd_lk(*f, 37, F_WRLCK, i as i64, 1, 0).0 != 0 { bad += 1; }
+    }
+    let probe = open(path.as_ptr(), O_RDWR, 0);
+    if probe < 0 { bad += 1; }
+    let locked = |i: usize| ofd_lk(probe, 36, F_WRLCK, i as i64, 1, 0).2.l_type != F_UNLCK;
+    for i in 0..N { if !locked(i) { bad += 1; } }
+    for f in fds.iter().skip(1).step_by(2) { close(*f); }
+    for i in 0..N { if locked(i) != (i % 2 == 0) { bad += 1; } }
+    for f in fds.iter().step_by(2) { close(*f); }
+    for i in 0..N { if locked(i) { bad += 1; } }
+    close(probe);
+    unlink(path.as_ptr());
+    if bad != 0 { ps_fail(b"ofdmany", b"wrong answers", bad); }
+    report(b"ofd_many\0", bad == 0)
+}
+
 /// Print the /vfm lines of /proc/self/mountinfo (mount id + fs) for the storm's failure detail.
 unsafe fn storm_dump_mountinfo() {
     let fd = open(b"/proc/self/mountinfo\0".as_ptr(), O_RDONLY, 0);
@@ -6174,6 +6493,8 @@ unsafe fn test_pipe_epipe(name: &[u8]) -> bool {
 
 #[cfg(target_arch = "aarch64")] const SYS_SENDTO_X: usize = 206;
 #[cfg(target_arch = "x86_64")]  const SYS_SENDTO_X: usize = 44;
+#[cfg(target_arch = "aarch64")] const SYS_SPLICE_X: usize = 76;
+#[cfg(target_arch = "x86_64")]  const SYS_SPLICE_X: usize = 275;
 
 /// writev of at most PIPE_BUF to a pipe with no reader (the atomic fast path): SIGPIPE kills by default, SIG_IGN
 /// leaves EPIPE; both also for a two-iovec vector. Each case is a forked child with a timeout.
@@ -6202,14 +6523,15 @@ unsafe fn test_writev_sigpipe(name: &[u8]) -> bool {
 }
 
 /// Stream socket whose peer is gone: write and send raise SIGPIPE; send with MSG_NOSIGNAL (0x4000) does not
-/// (EPIPE only); a datagram socketpair never raises it.
+/// (EPIPE only). splice(2) from a pipe into it raises it like a write. A datagram or seqpacket pair never raises it, and
+/// the seqpacket one still answers EPIPE.
 unsafe fn test_socket_sigpipe(name: &[u8]) -> bool {
     let mut ok = true;
-    // mode: 0 write, 1 send flags 0, 2 send MSG_NOSIGNAL, 3 stream writev
-    for mode in 0..4u32 {
+    // mode: 0 write, 1 send flags 0, 2 send MSG_NOSIGNAL, 3 stream writev, 4 splice, 5 splice with SIGPIPE ignored
+    for mode in 0..6u32 {
         let pid = fork();
         if pid == 0 {
-            pipe_sigpipe_disp(false);
+            pipe_sigpipe_disp(mode == 5);
             let mut sv = [0i32; 2];
             if syscall4(SYS_SOCKETPAIR_, 1, 1, 0, sv.as_mut_ptr() as usize) != 0 { exit(2); }
             close(sv[1]);
@@ -6218,27 +6540,95 @@ unsafe fn test_socket_sigpipe(name: &[u8]) -> bool {
                 0 => write(sv[0], buf.as_ptr(), buf.len()),
                 1 => syscall6(SYS_SENDTO_X, sv[0] as usize, buf.as_ptr() as usize, buf.len(), 0, 0, 0) as isize,
                 2 => syscall6(SYS_SENDTO_X, sv[0] as usize, buf.as_ptr() as usize, buf.len(), 0x4000, 0, 0) as isize,
+                4 | 5 => {
+                    let mut p = [0i32; 2];
+                    if pipe(p.as_mut_ptr()) != 0 || write(p[1], buf.as_ptr(), buf.len()) != buf.len() as isize { exit(3); }
+                    syscall6(SYS_SPLICE_X, p[0] as usize, 0, sv[0] as usize, 0, buf.len(), 0) as isize
+                }
                 _ => { let iov = [[buf.as_ptr() as usize, buf.len()]]; syscall3(SYS_WRITEV_, sv[0] as usize, iov.as_ptr() as usize, 1) as isize }
             };
             exit(if r == -(EPIPE as isize) || (r == -1 && get_errno() == EPIPE) { 0 } else { 1 });
         }
         let good = match pipe_wait_timeout(pid, 5000) {
             None => false,
-            Some(s) => if mode == 2 { s == 0 } else { (s & 0x7f) == 13 },
+            Some(s) => if mode == 2 || mode == 5 { s == 0 } else { (s & 0x7f) == 13 },
         };
         if !good { ok = false; }
     }
-    // datagram pair, peer closed: no signal whatever the result
-    let pid = fork();
-    if pid == 0 {
-        pipe_sigpipe_disp(false);
-        let mut sv = [0i32; 2];
-        if syscall4(SYS_SOCKETPAIR_, 1, 2, 0, sv.as_mut_ptr() as usize) != 0 { exit(2); }
-        close(sv[1]);
-        let buf = [0x41u8; 64];
-        let _ = write(sv[0], buf.as_ptr(), buf.len());
-        exit(0);
+    // datagram (2) and seqpacket (5) pairs, peer closed: no signal, and EPIPE from the seqpacket one
+    for ty in [2usize, 5] {
+        let pid = fork();
+        if pid == 0 {
+            pipe_sigpipe_disp(false);
+            let mut sv = [0i32; 2];
+            if syscall4(SYS_SOCKETPAIR_, 1, ty, 0, sv.as_mut_ptr() as usize) != 0 { exit(2); }
+            close(sv[1]);
+            let buf = [0x41u8; 64];
+            let r = write(sv[0], buf.as_ptr(), buf.len());
+            let epipe = r == -(EPIPE as isize) || (r == -1 && get_errno() == EPIPE);
+            exit(if ty == 2 || epipe { 0 } else { 1 });
+        }
+        if !matches!(pipe_wait_timeout(pid, 5000), Some(0)) { ok = false; }
     }
-    if !matches!(pipe_wait_timeout(pid, 5000), Some(0)) { ok = false; }
     report(name, ok)
+}
+
+#[cfg(target_arch = "x86_64")]  mod nrfd { pub const READ: usize = 0; pub const CLOSE: usize = 3; pub const FCNTL: usize = 72; pub const DUP3: usize = 292; pub const PIPE2: usize = 293; pub const PPOLL: usize = 271; pub const O_DIRECT: usize = 0o40000; }
+#[cfg(target_arch = "aarch64")] mod nrfd { pub const READ: usize = 63; pub const CLOSE: usize = 57; pub const FCNTL: usize = 25; pub const DUP3: usize = 24; pub const PIPE2: usize = 59; pub const PPOLL: usize = 73; pub const O_DIRECT: usize = 0o200000; }
+
+/// Descriptors, dup3/pipe2 flags and the F_DUPFD minimum are C ints: the upper half of the register does not count, and a
+/// negative number is an error, never "any free descriptor". The same for a pipe end and a socket.
+unsafe fn test_fd_int_args(name: &[u8]) -> bool {
+    use nrfd::*;
+    const UP: usize = 1 << 32;
+    const NEG: usize = usize::MAX;       // -1 as a 64-bit value
+    const NEG32: usize = 0xffff_ffff;    // -1 in the low half only
+    const CLOEXEC: usize = 0x80000;
+    let mut bad = 0;
+    let mut want = |what: &[u8], got: isize, w: isize| {
+        if got == w { return; }
+        bad += 1;
+        write(1, b"  fd_int_args: ".as_ptr(), 15); write(1, what.as_ptr(), what.len()); write(1, b" differs\n".as_ptr(), 9);
+    };
+    let (mut p, mut sv) = ([0i32; 2], [0i32; 2]);
+    if pipe(p.as_mut_ptr()) != 0 || syscall4(SYS_SOCKETPAIR_, 1, 1, 0, sv.as_mut_ptr() as usize) != 0 { return report(name, false); }
+    let free = dup(p[0]);
+    close(free);
+    for fd in [p[0] as usize, sv[0] as usize] {
+        for neg in [NEG, NEG32, UP | NEG32 - 1] {
+            want(b"dup3 onto a negative number", syscall3(DUP3, fd, neg, 0), -9);
+            want(b"dup3 of a negative number", syscall3(DUP3, neg, 200, 0), -9);
+            want(b"F_DUPFD from a negative number", syscall3(FCNTL, fd, 0, neg), -22);
+            want(b"close of a negative number", syscall1(CLOSE, neg), -9);
+            #[cfg(target_arch = "x86_64")]
+            {
+                want(b"dup2 onto a negative number", syscall2(33, fd, neg), -9);
+                want(b"dup2 of a negative number onto itself", syscall2(33, neg, neg), -9);
+            }
+        }
+        want(b"dup3 onto itself", syscall3(DUP3, fd, fd, 0), -22);
+        want(b"dup3 with an unknown flag", syscall3(DUP3, fd, 200, 1), -22);
+        #[cfg(target_arch = "x86_64")]
+        want(b"dup2 onto itself", syscall2(33, UP | fd, fd), fd as isize);
+        want(b"dup3 with upper halves", syscall3(DUP3, UP | fd, UP | 200, UP | CLOEXEC), 200);
+        want(b"F_GETFD", syscall3(FCNTL, UP | 200, UP | 1, 0), 1);
+        want(b"F_DUPFD with upper halves", syscall3(FCNTL, UP | 200, UP, UP | 300), 300);
+        want(b"close with an upper half", syscall1(CLOSE, UP | 200), 0);
+        want(b"close with an upper half (2)", syscall1(CLOSE, UP | 300), 0);
+        want(b"F_DUPFD of a closed descriptor", syscall3(FCNTL, 200, 0, NEG), -9);
+    }
+    let mut q = [0i32; 2];
+    want(b"pipe2 with an unknown flag", syscall2(PIPE2, q.as_mut_ptr() as usize, 1), -22);
+    want(b"pipe2", syscall2(PIPE2, q.as_mut_ptr() as usize, UP | CLOEXEC | 0o4000 | O_DIRECT), 0);
+    want(b"pipe2's read end", syscall3(READ, UP | q[0] as usize, q.as_mut_ptr() as usize, 1), -11);
+    close(q[0]); close(q[1]);
+    // struct pollfd: a negative fd is passed over, its revents are cleared
+    let mut pf = [-1i32, -1, i32::MIN, -1];
+    let ts = [0i64; 2];
+    want(b"ppoll of negative numbers", syscall5(PPOLL, pf.as_mut_ptr() as usize, UP | 2, ts.as_ptr() as usize, 0, 0), 0);
+    want(b"revents of a negative number", (pf[1] >> 16 | pf[3] >> 16) as isize, 0);
+    // nothing above left a descriptor behind
+    want(b"lowest free descriptor", dup(p[0]) as isize, free as isize);
+    for f in [free, p[0], p[1], sv[0], sv[1]] { close(f); }
+    report(name, bad == 0)
 }

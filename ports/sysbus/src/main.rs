@@ -16,8 +16,9 @@
 //!   leandros-sysbus svc-test client: portal/timedate1/switcheroo/a11y activation checks
 //!   leandros-sysbus networkmanager  org.freedesktop.NetworkManager over /dev/netctl
 //!                            (or a scripted mock: LEANDROS_NM_MOCK, see nm/mock.rs)
-//!   leandros-sysbus packagekit  org.freedesktop.PackageKit (apk backend; setuid leandros-pk-helper for writes)
+//!   leandros-sysbus packagekit  org.freedesktop.PackageKit (apk backend; sudo runs leandros-pk-helper for writes)
 //!   leandros-sysbus pkcon <args>  PackageKit command-line client (/usr/bin/pkcon); pk-test = its self-test
+//!   leandros-sysbus pk-auth-test   the password question of package changes (as root)
 //!   leandros-sysbus probe    client: exercises all of them, prints PASS/FAIL
 //!   leandros-sysbus portal <settings|screenshot|open-file|all> [timeout_s]
 //!                            client of org.freedesktop.portal.Desktop (ports/portal)
@@ -46,8 +47,11 @@ mod locale1;
 mod login1;
 mod nm;
 mod packagekit;
+mod pk_auth_test;
 mod pk_test;
+mod pkauth;
 mod pkcon;
+mod pkop;
 mod polkit;
 mod power_profiles;
 mod portal_probe;
@@ -80,10 +84,10 @@ pub(crate) fn log(service: &str, msg: std::fmt::Arguments<'_>) {
 /// shared by every worktree, so a sysbus rebuilt by a lane on an older tree
 /// would otherwise silently drop e.g. `bluez` or `power`. Add every new
 /// subcommand here.
-const SERVICES: &str = "leandros-sysbus-services:login1,locale1,upower,power-profiles,polkit,rtkit,networkmanager,packagekit,pk-test,pkcon,bluez,bluez-test,probe,power,portal,activate,timedate1,switcheroo,a11y,svc-test,activation-test,act-claim;";
+const SERVICES: &str = "leandros-sysbus-services:login1,locale1,upower,power-profiles,polkit,rtkit,networkmanager,packagekit,pk-test,pk-auth-test,pkcon,bluez,bluez-test,probe,power,portal,activate,timedate1,switcheroo,a11y,svc-test,activation-test,act-claim;";
 
 fn usage() -> ExitCode {
-    eprintln!("usage: leandros-sysbus <login1|locale1|upower|power-profiles|polkit|rtkit|timedate1|switcheroo|a11y|svc-test|activation-test|act-claim NAME MODE|networkmanager|packagekit|pk-test|pkcon ARGS|bluez|bluez-test|probe|power <PowerOff|Reboot|Halt|CanPowerOff|CanReboot|CanHalt>|portal [settings|screenshot|open-file|all] [timeout_s]|activate NAME TIMEOUT_S>");
+    eprintln!("usage: leandros-sysbus <login1|locale1|upower|power-profiles|polkit|rtkit|timedate1|switcheroo|a11y|svc-test|activation-test|act-claim NAME MODE|networkmanager|packagekit|pk-test|pk-auth-test|pkcon ARGS|bluez|bluez-test|probe|power <PowerOff|Reboot|Halt|CanPowerOff|CanReboot|CanHalt>|portal [settings|screenshot|open-file|all] [timeout_s]|activate NAME TIMEOUT_S>");
     eprintln!("{SERVICES}");
     ExitCode::from(2)
 }
@@ -92,6 +96,9 @@ fn main() -> ExitCode {
     let Some(which) = std::env::args().nth(1) else {
         return usage();
     };
+    if which == "pk-auth-test" {
+        return if pk_auth_test::main() { ExitCode::SUCCESS } else { ExitCode::from(1) };
+    }
     if which == "activation-test" || which == "act-claim" {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio");
         let ok = rt.block_on(async {

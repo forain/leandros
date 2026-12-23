@@ -52,4 +52,4 @@ All suites RC=0 on both arches. Counts are aarch64/HVF first, then x86_64/TCG wh
 pthreadtest `getrandom_distinct` and `getrandom_quality` both PASS. chi2(1 MiB) was 296 on aarch64 and 259 on x86_64.
 
 ## Host note
-The Mac disk filled up (120 MB free) during the first build-all. It failed in the coreutils x86 build (ENOSPC in the shared /Users/forain/code/coreutils target) and again while copying data1. To get the build through, both data1 images were replaced by APFS clones (`cp -c`) and the second build ran with a local `cp -c` tweak in build-all. That tweak was reverted and is not committed. Worth adopting: data1 is a byte copy of data0, and the full copy costs 3.4 GB per arch.
+The Mac disk filled up (120 MB free) during the first build-all. It failed in the coreutils x86 build (ENOSPC in the shared ~/code/coreutils target) and again while copying data1. To get the build through, both data1 images were replaced by APFS clones (`cp -c`) and the second build ran with a local `cp -c` tweak in build-all. That tweak was reverted and is not committed. Worth adopting: data1 is a byte copy of data0, and the full copy costs 3.4 GB per arch.

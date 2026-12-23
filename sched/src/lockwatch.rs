@@ -96,6 +96,26 @@ pub fn lock_stats(id: u8) -> (u64, u64, u64) {
 #[repr(align(64))]
 struct LockLine { holder: AtomicU8, cur_loc: AtomicUsize, cur_since: AtomicU64 }
 static LL: [LockLine; N_LOCKS] = [const { LockLine { holder: AtomicU8::new(0), cur_loc: AtomicUsize::new(0), cur_since: AtomicU64::new(0) } }; N_LOCKS];
+/// Locks of an id that has one for every object and is taken all the time ([`many`]): the ones this CPU holds, on a line of
+/// its own. `LL[id].holder` would be a line that all CPUs write although they use different locks, and name one of them
+/// only. Nobody holds more than two (a splice between two pipes).
+#[repr(align(64))]
+struct HeldLine([AtomicUsize; 2]);
+static MANY_HELD: [HeldLine; super::MAX_CPUS] = [const { HeldLine([const { AtomicUsize::new(0) }; 2]) }; super::MAX_CPUS];
+#[inline(always)]
+const fn many(id: u8) -> bool { id == L_PIPE_RINGS }
+/// `cpu` has the lock `m` of `id` now.
+#[inline(always)]
+fn set_holder<T>(id: u8, cpu: usize, m: &spin::Mutex<T>) {
+    if !many(id) { LL[id as usize].holder.store(cpu as u8 + 1, Ordering::Relaxed); return; }
+    if let Some(e) = MANY_HELD[cpu].0.iter().find(|e| e.load(Ordering::Relaxed) == 0) { e.store(m as *const _ as usize, Ordering::Relaxed); }
+}
+#[inline(always)]
+fn clear_holder<T>(id: u8, m: &spin::Mutex<T>) {
+    if !many(id) { LL[id as usize].holder.store(0, Ordering::Relaxed); return; }
+    let m = m as *const _ as usize;
+    if let Some(e) = MANY_HELD[me()].0.iter().find(|e| e.load(Ordering::Relaxed) == m) { e.store(0, Ordering::Relaxed); }
+}
 /// `WANT[cpu]` = lock id this CPU is spinning for right now, 0 = none.
 static WANT: [AtomicU8; super::MAX_CPUS] = [const { AtomicU8::new(0) }; super::MAX_CPUS];
 
@@ -505,8 +525,18 @@ fn me() -> usize {
     (unsafe { super::cpu_id() }).min(super::MAX_CPUS - 1)
 }
 
-/// Which CPU holds `id` (None = free). For the watchdog.
+/// Does `cpu` hold `id`? One load.
+#[inline]
+pub fn held_by(id: u8, cpu: usize) -> bool {
+    if many(id) { return MANY_HELD[cpu.min(super::MAX_CPUS - 1)].0.iter().any(|e| e.load(Ordering::Relaxed) != 0); }
+    LL[(id as usize).min(N_LOCKS - 1)].holder.load(Ordering::Relaxed) as usize == cpu + 1
+}
+
+/// Which CPU holds `id` (None = free). For the watchdog. Of an id with many locks: the first CPU that holds one.
 pub fn holder(id: u8) -> Option<usize> {
+    if many(id) {
+        return (0..super::MAX_CPUS).find(|&c| held_by(id, c));
+    }
     let h = LL[(id as usize).min(N_LOCKS - 1)].holder.load(Ordering::Relaxed);
     if h == 0 { None } else { Some(h as usize - 1) }
 }
@@ -590,16 +620,22 @@ pub fn force_release_held() -> u32 {
     if cpu >= super::MAX_CPUS { return 0; }
     let mut released = 0u32;
     for id in 1..N_LOCKS {
-        if LL[id].holder.load(Ordering::Relaxed) as usize != cpu + 1 { continue; }
+        if !held_by(id as u8, cpu) { continue; }
         let p = OWN_PTR[cpu][id].load(Ordering::Relaxed);
         let f = OWN_FN[cpu][id].load(Ordering::Relaxed);
         if p == 0 || f == 0 { continue; }
-        LL[id].holder.store(0, Ordering::Relaxed);
         // SAFETY: `f` is `force_unlock_erased::<T>` for the `spin::Mutex<T>`
-        // at `p` (a static), recorded by this CPU when it took the lock.
-        unsafe {
-            let f: unsafe fn(usize) = core::mem::transmute(f);
-            f(p);
+        // at `p` (a static), recorded by this CPU when it took the lock. All
+        // locks of a `many` id have the same type.
+        let f: unsafe fn(usize) = unsafe { core::mem::transmute(f) };
+        if many(id as u8) {
+            for e in &MANY_HELD[cpu].0 {
+                let p = e.swap(0, Ordering::Relaxed);
+                if p != 0 { unsafe { f(p); } }
+            }
+        } else {
+            LL[id].holder.store(0, Ordering::Relaxed);
+            unsafe { f(p); }
         }
         released |= 1 << id;
     }
@@ -629,6 +665,10 @@ impl<T, const ID: u8> TrackedMutex<T, ID> {
         Self { id: 0, inner: spin::Mutex::new(value) }
     }
 
+    /// The value of a lock nobody else can reach yet.
+    #[inline(always)]
+    pub fn get_mut(&mut self) -> &mut T { self.inner.get_mut() }
+
     #[inline(always)]
     fn lock_id(&self) -> u8 { if ID != 0 { ID } else { self.id } }
 
@@ -641,7 +681,7 @@ impl<T, const ID: u8> TrackedMutex<T, ID> {
         let id = self.lock_id() as usize;
         bump(&ACQ[cpu][id]);
         if let Some(guard) = self.inner.try_lock() {
-            LL[self.lock_id() as usize].holder.store(cpu as u8 + 1, Ordering::Relaxed);
+            set_holder(self.lock_id(), cpu, &self.inner);
             note_owner(cpu, self.lock_id(), &self.inner);
             let (site1, since) = on_acquire(self.lock_id(), loc);
             return TrackedGuard { id: self.lock_id(), site1, since, lock: &self.inner, guard };
@@ -663,7 +703,7 @@ impl<T, const ID: u8> TrackedMutex<T, ID> {
         WANT[cpu].store(0, Ordering::Relaxed);
         CONT[cpu][id].fetch_add(1, Ordering::Relaxed);
         CONT_NS[cpu][id].fetch_add(now_ns().saturating_sub(w0), Ordering::Relaxed);
-        LL[self.lock_id() as usize].holder.store(cpu as u8 + 1, Ordering::Relaxed);
+        set_holder(self.lock_id(), cpu, &self.inner);
         note_owner(cpu, self.lock_id(), &self.inner);
         let (site1, since) = on_acquire(self.lock_id(), loc);
         if id == L_RUN_QUEUE as usize {
@@ -683,7 +723,7 @@ impl<T, const ID: u8> TrackedMutex<T, ID> {
         assert_no_rq(self.lock_id());
         let guard = self.inner.try_lock()?;
         let cpu = me();
-        LL[self.lock_id() as usize].holder.store(cpu as u8 + 1, Ordering::Relaxed);
+        set_holder(self.lock_id(), cpu, &self.inner);
         note_owner(cpu, self.lock_id(), &self.inner);
         let (site1, since) = on_acquire(self.lock_id(), core::panic::Location::caller());
         Some(TrackedGuard { id: self.lock_id(), site1, since, lock: &self.inner, guard })
@@ -740,7 +780,7 @@ impl<'a, T> Drop for TrackedGuard<'a, T> {
         // drop after this body), so a new holder's store can never be wiped
         // by a late clear from the previous one.
         on_release(self.id, self.site1, self.since);
-        LL[self.id as usize].holder.store(0, Ordering::Relaxed);
+        clear_holder(self.id, self.lock);
     }
 }
 
@@ -774,14 +814,14 @@ impl<'a, T> TrackedGuard<'a, T> {
     pub fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
         assert!(self.id != L_RUN_QUEUE);
         on_release(self.id, self.site1, self.since);
-        LL[self.id as usize].holder.store(0, Ordering::Relaxed);
+        clear_holder(self.id, self.lock);
         // SAFETY: this guard owns the lock; it is re-taken (and the new
         // guard forgotten) before the old guard is used or dropped again.
         unsafe { self.lock.force_unlock(); }
         let r = f();
         let lock = self.lock;
         core::mem::forget(spin_acquire(self.id, || lock.try_lock(), || lock.is_locked()));
-        LL[self.id as usize].holder.store(me() as u8 + 1, Ordering::Relaxed);
+        set_holder(self.id, me(), self.lock);
         note_owner(me(), self.id, lock);
         let (site1, since) = on_acquire(self.id, core::panic::Location::caller());
         self.site1 = site1;

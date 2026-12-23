@@ -1,7 +1,7 @@
 # M8 cursor lane — implementation checkpoint
 
 Baseline: main @ 93e1a7a, clean tree.
-Spec: /Users/forain/code/leandros-artifacts/notes/m8-research/cursor-plane-findings.md
+Spec: ~/code/leandros-artifacts/notes/m8-research/cursor-plane-findings.md
 
 ## Status
 - [~] Stage 0: virtio-gpu cursor queue (GATE) — code written, aarch64 builds clean,
@@ -62,7 +62,7 @@ drm_device_interface.rs: constants + PROPS table added (uncommitted).
   uploading garbage.
   DRM_STATS now also prints curs_up= curs_mv= atomic=.
 - LAUNCHER changed (artifacts, not repo):
-  /Users/forain/code/leandros-artifacts/m6-session-data/start-cosmic-leandros
+  ~/code/leandros-artifacts/m6-session-data/start-cosmic-leandros
   SMITHAY_USE_LEGACY no longer defaults to 1; export it to fall back.
 
 ## Commits so far
@@ -73,7 +73,7 @@ Stage 4 edited (uncommitted): drm_tick throttle 2 -> 1 tick;
 evdev push_event timestamps from an inlined monotonic_us() (cannot import
 drivers::snd — drivers already depends on evdev-server, would be a cycle).
 DRM_STATS temporarily TRUE for measurement — MUST go back to false.
-Harness: /Users/forain/code/leandros-artifacts/m8_cursor.py
+Harness: ~/code/leandros-artifacts/m8_cursor.py
 
 ## 2026-08-02 RUN 1 (tag s1) — atomic path CONFIRMED LIVE, cursor plane NOT used
 DRMSTAT showed atomic=0x23 (35) == flips_sub, i.e. cosmic-comp DID take

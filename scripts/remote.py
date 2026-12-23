@@ -677,6 +677,26 @@ def bid_check(kernel, initrd):
         die(err)
 
 
+def greetd_check(t, kernel):
+    """Refuse a kernel that opens keyboards and mice only for the login session on screen
+    (/proc/<pid>/loginuid) on a root whose greetd starts none: its desktop would have no input.
+    Kernel and initrd do not carry greetd. A root without greetd has no desktop to lose."""
+    with open(kernel, "rb") as f:
+        if b"loginuid" not in f.read():
+            return
+    p = rrun(t, "test ! -e /bin/greetd || grep -a -q loginuid /bin/greetd; echo greetd=$?", what="greetd check")
+    out = p.stdout.decode(errors="replace").split()
+    if "greetd=0" in out:
+        return
+    if "greetd=1" not in out:
+        die("could not check /bin/greetd on the target; nothing was deployed")
+    build, sync = (("--arch aarch64", "pi-sync") if t.pi else ("--arch x86_64", "dev-sync"))
+    die("/bin/greetd on the target is older than this kernel: it does not write /proc/self/loginuid, and the\n"
+        "desktop would get no keyboard or mouse. Nothing was deployed. Update the root first, then deploy again:\n"
+        f"    ./scripts/build-all.sh {build} && python3 scripts/remote.py {sync}\n"
+        f"If {sync} reports greetd as REFUSED, do what it says there first.")
+
+
 def cmd_deploy_kernel(t, a):
     arch = a.arch or t.out("uname -m").strip()
     if arch not in ("x86_64", "aarch64"):
@@ -690,6 +710,7 @@ def cmd_deploy_kernel(t, a):
     remote_arch = t.out("uname -m").strip()
     if remote_arch != arch:
         die(f"the target runs {remote_arch}, not {arch}")
+    greetd_check(t, kernel)
     ks, is_ = sha256_file(kernel), sha256_file(initrd)
     age = (time.time() - os.path.getmtime(kernel)) / 60
     print(f"kernel {kernel}: {os.path.getsize(kernel)} bytes, sha256 {ks[:16]}..., built {age:.0f} min ago")
@@ -1038,6 +1059,7 @@ def cmd_pi_deploy(t, a):
     i = a.initrd or os.path.join(REPO, "initrd-aarch64.cpio")
     pi_check_elf(k)
     bid_check(k, i)
+    greetd_check(t, k)
     append = a.append
     if a.safe is not None:
         # tryboot.arm=<secs>: an unconfirmed kexec trial resets the Pi after <secs> (+60 s hardware backstop),

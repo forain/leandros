@@ -39,6 +39,7 @@ pub mod uvc;
 pub mod uvcenv;
 pub mod isocdesc;
 pub mod cfgdesc;
+pub mod binding;
 pub mod class;
 
 pub use descriptor::*;
@@ -135,7 +136,7 @@ pub unsafe fn probe_xhci(base: usize, len: usize) -> Result<usize, &'static str>
 }
 
 /// Linux sysfs name of a device: "1-3" on a root port, "1-3.1.2" behind hubs.
-fn sys_name(bus: u8, port: u8, route: u32) -> String {
+pub fn sys_name(bus: u8, port: u8, route: u32) -> String {
     let mut s = format!("{}-{}", bus, port);
     let mut r = route;
     while r & 0xF != 0 {
@@ -145,10 +146,19 @@ fn sys_name(bus: u8, port: u8, route: u32) -> String {
     s
 }
 
+/// Directory of a device below /sys/devices/platform (the tree is built in `servers/sysfs/src/devtree.rs`).
+pub fn sys_path(i: &UsbDeviceInfo) -> String { format!("usb{}/{}", i.bus, sys_name(i.bus, i.port, i.route)) }
+
+/// For a disk on interface `iface` of the device on (`bus`, `slot`): the interface's directory below /sys/devices, and the device's
+/// vendor and model strings. None when the device already left.
+pub fn disk_place(bus: u8, slot: u8, iface: u8) -> Option<(String, String, String)> {
+    let d = DEVICES.lock().iter().find(|d| d.bus == bus && d.slot == slot).cloned()?;
+    Some((format!("platform/{}/{}:1.{}", sys_path(&d), sys_name(d.bus, d.port, d.route), iface), d.manufacturer, d.product_name))
+}
+
 /// NETLINK_KOBJECT_UEVENT add/remove for a USB device (the usb_device kobject).
 fn uevent(action: &str, i: &UsbDeviceInfo) {
-    let name = sys_name(i.bus, i.port, i.route);
-    let path = format!("/devices/platform/usb{}/{}", i.bus, name);
+    let path = format!("/devices/platform/{}", sys_path(i));
     let minor = (i.bus as u32).saturating_sub(1) * 128 + (i.address as u32).saturating_sub(1);
     ipc::uevent::emit(action, &path, &[
         ("SUBSYSTEM", String::from("usb")),
@@ -156,6 +166,7 @@ fn uevent(action: &str, i: &UsbDeviceInfo) {
         ("MINOR", format!("{}", minor)),
         ("DEVNAME", format!("bus/usb/{:03}/{:03}", i.bus, i.address)),
         ("DEVTYPE", String::from("usb_device")),
+        ("DEVMODE", String::from("0600")), // the node is root's: raw access to every device on the bus
         ("PRODUCT", format!("{:x}/{:x}/0", i.vendor, i.product)),
         ("TYPE", format!("{:x}/0/0", i.class)),
         ("BUSNUM", format!("{:03}", i.bus)),
@@ -199,9 +210,10 @@ fn adopt(bus: u8, e: xhci::Enumerated, hot: bool) -> Option<XhciBulk> {
     }
     let is_bt = i.class == 0xE0;
     let (vid, pid) = (i.vendor, i.product);
-    uevent("add", &i);
-    DEVICES.lock().push(i);
+    // The event comes last: who gets it looks the device up in /sys.
+    DEVICES.lock().push(i.clone());
     devices_changed();
+    uevent("add", &i);
     let audio = match audio {
         Some(f) if is_bt && !cfg!(feature = "bt-module") => {
             usb_log!("[USB] bus {} slot {}: Bluetooth HCI function\n", bus, f.slot);
@@ -241,13 +253,14 @@ pub enum HotEvent {
 /// Configured hubs (bus, ports), polled by [`hotplug_scan`].
 static HUBS: Mutex<Vec<(u8, xhci::HubPorts)>> = Mutex::new(Vec::new());
 
-/// (bus, root port, route) whose device failed to enumerate: not retried
-/// until the port reports a disconnect or a connection change.
 /// `usb.tbxhci=0` (set by the kernel from the command line): skip the
 /// controller-gone guard in [`hotplug_scan`].
 pub static TBXHCI_GUARD_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Buses whose controller was seen reading all-ones.
 static GONE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+/// (bus, root port, route) whose device failed to enumerate or was removed
+/// on request: left alone until the port reports a disconnect or a
+/// connection change.
 static HOT_FAILED: Mutex<Vec<(u8, u8, u32)>> = Mutex::new(Vec::new());
 
 /// Whether `route` is `at` or a port below it (same root port).
@@ -270,6 +283,7 @@ fn detach(bus: u8, hc: &Controller, port: u8, route: u32, ev: &mut Vec<HotEvent>
         g
     };
     HUBS.lock().retain(|(b, h)| !(*b == bus && h.root_port == port && under(h.route, route)));
+    HOT_FAILED.lock().retain(|&(b, p, r)| !(b == bus && p == port && under(r, route)));
     if !gone.is_empty() { devices_changed(); }
     for i in &gone {
         xhci::mark_slot_gone(hc, i.slot);
@@ -338,6 +352,41 @@ fn scan_hubs(bus: u8, hc: &Controller, ev: &mut Vec<HotEvent>) -> usize {
     added
 }
 
+/// A device that is to leave the system although it stays plugged in ([`request_remove`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Removal { bus: u8, port: u8, route: u32, address: u8, detached: bool }
+static REMOVALS: Mutex<[Option<Removal>; 8]> = Mutex::new([None; 8]);
+
+/// Linux's `remove` attribute of a USB device: detach the device at (bus, root port, route) and everything behind it. The
+/// next [`hotplug_scan`] does it; the port is left alone until its connection changes. False: too many requests are
+/// waiting, try again. Success with a device that is not there any more: nothing to do.
+pub fn request_remove(bus: u8, port: u8, route: u32, address: u8) -> bool {
+    let mut r = REMOVALS.lock();
+    if r.iter().flatten().any(|x| (x.bus, x.port, x.route, x.address) == (bus, port, route, address)) { return true; }
+    let Some(free) = r.iter_mut().find(|x| x.is_none()) else { return false };
+    *free = Some(Removal { bus, port, route, address, detached: false });
+    true
+}
+
+/// True while a requested removal is not finished: the class drivers have let go of the device when it is.
+pub fn remove_pending(bus: u8, port: u8, route: u32, address: u8) -> bool {
+    REMOVALS.lock().iter().flatten().any(|x| (x.bus, x.port, x.route, x.address) == (bus, port, route, address))
+}
+
+/// Carry out the requested removals.
+fn scan_removals(ctrls: &[Controller], ev: &mut Vec<HotEvent>) {
+    let todo = *REMOVALS.lock();
+    for r in todo.into_iter().flatten().filter(|r| !r.detached) {
+        let there = DEVICES.lock().iter().any(|d| (d.bus, d.port, d.route, d.address) == (r.bus, r.port, r.route, r.address));
+        if let (true, Some(hc)) = (there, ctrls.get((r.bus as usize).wrapping_sub(1))) {
+            usb_log!("[USB] bus {} {}: removed on request\n", r.bus, loc_name(r.port, r.route));
+            detach(r.bus, hc, r.port, r.route, ev);
+            HOT_FAILED.lock().push((r.bus, r.port, r.route));
+        }
+        for x in REMOVALS.lock().iter_mut().flatten().filter(|x| **x == r) { x.detached = true; }
+    }
+}
+
 /// Compare every root port and hub port with the device list (lanes
 /// usbunplug, usbhot2): a port whose connection dropped, or whose
 /// connect-change latch (PORTSC.CSC, hub C_PORT_CONNECTION) shows a
@@ -345,19 +394,26 @@ fn scan_hubs(bus: u8, hc: &Controller, ev: &mut Vec<HotEvent>) -> usize {
 /// everything behind it; a newly connected port is enumerated.
 /// Sleeps (port reset, enumeration): task context only.
 pub fn hotplug_scan() -> Vec<HotEvent> {
+    // The caller has worked through the events of the last scan: the removals in it are finished.
+    for x in REMOVALS.lock().iter_mut().filter(|x| x.is_some_and(|r| r.detached)) { *x = None; }
     if PM_ACTIVE.load(core::sync::atomic::Ordering::Acquire) { return Vec::new(); }
     let ctrls: Vec<Controller> = CONTROLLERS.lock().clone();
     let mut ev = Vec::new();
+    scan_removals(&ctrls, &mut ev);
     for (i, hc) in ctrls.iter().enumerate() {
         let bus = (i + 1) as u8;
         if !TBXHCI_GUARD_OFF.load(core::sync::atomic::Ordering::Relaxed) {
-            if xhci::controller_gone(hc) {
+            // Reads all-ones, or the driver halted it after a fatal error:
+            // nothing on it answers any more, so its devices leave.
+            let dead = xhci::controller_dead(hc);
+            if dead || xhci::controller_gone(hc) {
                 let mut g = GONE.lock();
                 if !g.contains(&bus) {
                     g.push(bus);
                     drop(g);
-                    usb_log!("[USB] bus {} controller gone (reads all-ones); devices detached, scan paused\n", bus);
-                    let ports = xhci::root_ports(hc);
+                    usb_log!("[USB] bus {} controller {}; devices detached, scan paused\n", bus,
+                             if dead { "failed" } else { "gone (reads all-ones)" });
+                    let (ports, _) = xhci::root_hub_shape(hc);
                     for port in 1..=ports { detach(bus, hc, port, 0, &mut ev); }
                 }
                 continue;
@@ -398,6 +454,8 @@ pub fn controller_ports(index: usize) -> Option<(u8, bool)> {
     let hc = CONTROLLERS.lock().get(index).cloned()?;
     Some(xhci::root_hub_shape(&hc))
 }
+
+pub fn device_count() -> usize { DEVICES.lock().len() }
 
 pub fn devices() -> Vec<UsbDeviceInfo> {
     DEVICES.lock().clone()

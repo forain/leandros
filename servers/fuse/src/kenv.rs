@@ -24,6 +24,8 @@ mod imp {
     #[inline] pub fn wake_poll() { sched::wake_poll() }
     #[inline] pub fn wake_class(class: u32, index: u32) { sched::wake_poll_tagged(sched::poll_tag(class, index)) }
     #[inline] pub fn has_signal() -> bool { sched::has_deliverable_signal() }
+    /// The calling process is ending (`sched::signal::ending_signal_pending`).
+    #[inline] pub fn fatal() -> bool { sched::signal::ending_signal_pending() }
     #[inline] pub fn poll_prepare_until(ns: u64) { sched::block_on_poll_prepare_until(ns) }
     #[inline] pub fn poll_commit() { sched::block_on_poll_commit() }
     #[inline] pub fn poll_cancel() { sched::block_on_poll_cancel() }
@@ -33,17 +35,19 @@ mod imp {
     pub struct FillTok { pub seq: u64, pub ep: u64 }
 
     /// The kernel's `Serve` of this mount (direct calls).
-    pub struct ServeBind { serve: Once<Weak<Serve>>, port: AtomicU32 }
+    pub struct ServeBind { serve: Once<Weak<Serve>>, port: AtomicU32, sb: Once<SbId> }
     impl ServeBind {
-        pub fn new() -> Self { ServeBind { serve: Once::new(), port: AtomicU32::new(0) } }
+        pub fn new() -> Self { ServeBind { serve: Once::new(), port: AtomicU32::new(0), sb: Once::new() } }
         pub fn bind(&self, s: Weak<Serve>) { self.serve.call_once(|| s); }
         pub fn set_port(&self, p: u32) { self.port.store(p, Relaxed); }
         fn sv(&self) -> Option<Arc<Serve>> { self.serve.get().and_then(|w| w.upgrade()) }
-        /// Superblock id once the fast table attached the mount (page cache keys).
+        /// Superblock id once the fast table attached the mount (page cache keys). Kept here: the table forgets a mount that is gone.
         pub fn sb_id(&self) -> Option<SbId> {
+            if let Some(s) = self.sb.get() { return Some(*s); }
             let p = self.port.load(Relaxed);
             if p == 0 { return None; }
-            fscore::fast::sb_bound(p)
+            let s = fscore::fast::sb_bound(p)?;
+            Some(*self.sb.call_once(|| s))
         }
         pub fn bump_ns_gen(&self) { if let Some(s) = self.sv() { s.bump_ns_gen(); } }
         pub fn inval_inode(&self, ino: u64, off: u64, len: u64) { if let Some(s) = self.sv() { s.inval_inode(ino, off, len); } }
@@ -106,6 +110,8 @@ mod imp {
     #[inline] pub fn wake_poll() { unsafe { k::kapi_poll_wake() } }
     #[inline] pub fn wake_class(class: u32, index: u32) { unsafe { k::kapi_poll_wake_class(class, index) } }
     #[inline] pub fn has_signal() -> bool { unsafe { k::kapi_has_signal() != 0 } }
+    /// The calling process is ending (`sched::signal::ending_signal_pending`).
+    #[inline] pub fn fatal() -> bool { unsafe { k::kapi_has_signal() & 2 != 0 } }
     #[inline] pub fn poll_prepare_until(ns: u64) { unsafe { k::kapi_poll_prepare_until(ns) } }
     #[inline] pub fn poll_commit() { unsafe { k::kapi_poll_commit() } }
     #[inline] pub fn poll_cancel() { unsafe { k::kapi_poll_cancel() } }
@@ -156,3 +162,12 @@ mod imp {
 }
 
 pub use imp::*;
+
+/// While it lives the calling thread is not reaped where it waits: when another thread ends the process or runs execve, it leaves
+/// the kernel by itself first. A thread that has a request on its way, or holds what others wait for, needs one: nobody else
+/// cleans up after it. Every wait under it must look at [`fatal`].
+pub struct MustFinish(());
+impl MustFinish {
+    pub fn new() -> MustFinish { store().critical(true); MustFinish(()) }
+}
+impl Drop for MustFinish { fn drop(&mut self) { store().critical(false); } }

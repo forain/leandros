@@ -188,7 +188,7 @@ Two further fixes landed with the bring-up:
   Device memory (runs of `0xDEAD`/`0xD0D0` vendor IDs) and raises **asynchronous** external aborts.
   Those sit pending behind `DAIF.A` until the scheduler unmasks for userspace, then all land at once
   as `[EXC] ESR=0xBE000011` (SError) with `ELR` at the userspace entry point — **implicating init,
-  which is innocent**. The cost is the RP1 devices (USB, Ethernet), none of which have drivers yet.
+  which is innocent**. The cost is the RP1 devices (USB, Ethernet), which had no drivers then; today the board code trains the link ([PCIe and RP1](#pcie-and-rp1)).
 - **`--rpi5` did not compile**: `sdhci` lacked the `read_blocks`/`flush` that `servers/f2fs` reaches
   through the `drivers::blkdev` alias.
 
@@ -333,7 +333,8 @@ second flow built on the firmware's **tryboot** feature:
   next `reboot 1` from Pi OS boots the card's good slot (verified on the real Pi 2026-12-05). `/proc/tryboot` shows `state=off|armed|held|confirmed` with `deadline_s`, `left_s` and `holds`.
 - **A kexec-started kernel never arms the deadline.** After `pi-deploy` (kexec) the new kernel inherits `leandros.tryboot=1` in its command line but is not a firmware
   trial; it ignores the marker, so no reset into the other boot partition fires 15 minutes later. `remote.py` also drops `leandros.tryboot=` and
-  `tryboot.deadline=` when it reuses a command line (suite `kexectryboot`, both arches).
+  `tryboot.deadline=` when it reuses a command line (suite `kexectryboot`, both arches). A trial kernel clears the firmware's tryboot flag before a kexec, as
+  before a plain reset.
 ### Other boot media
 
 - `RPI5_USBROOT=1 ./scripts/build-all.sh --arch aarch64 --rpi5` builds the **USB-root profile** (`rpi5_usbroot`
@@ -460,7 +461,7 @@ firmware sets up HDMI then. `ports/greetd/data/gpu-env` selects the v3d path whe
 a non-software renderer and the Broadcom Vulkan ICD is in the image: GL is native `v3d`, and clients use wgpu on Vulkan
 (`v3dv`), because wgpu's GLES backend cannot run on v3d (it needs vertex-shader storage buffers, which v3d does
 not offer). The `v3dv` WSI needs a DRM display fd, and there is no separate display device, so a Mesa patch
-([ports/mesa/patches/0003-v3dv-single-device-display-fd.patch](../../ports/mesa/patches/0003-v3dv-single-device-display-fd.patch))
+([0003-v3dv-single-device-display-fd.patch](https://github.com/forain/leandros-apk/blob/main/leandros/mesa-leandros/0003-v3dv-single-device-display-fd.patch))
 opens the v3d primary node as the display fd; see [graphics/mesa.md](../graphics/mesa.md). The 1080p60 pixel clock is
 148500 kHz (lane pidisp: the firmware leaves `VERTA0.VFP` at 0 on the 2712 block, so the porch comes from the alt words). Measured on the card
 kernel (lane pimeasure): over 13154 flip events of an idle desktop none was 8 ms or more late (worst 4.9 ms, `missed` 0); a Firefox WebGL
@@ -494,7 +495,7 @@ What `pi.kms=2` provides:
   and sends the `change card0 drm` uevent so `cosmic-comp` rescans. `pi.kms.hpd=off` disables the thread, `pi.kms.hpdirq=0` keeps the pure poll.
 - **Planes.** CRTC A gets two overlay planes (zpos 1 and 2) and a cursor plane on top (up to 256x256 ARGB) after the primary in the same list; a cursor move rewrites
   only `POS0` of the live list, a geometry change builds a new one. The overlay zpos of CRTC A can be changed (stacking order in the list, cursor fixed on top;
-  DRM `zpos` writable only where a backend opts in). Unity-scale linear XRGB/ARGB8888 only. Knobs `pi.kms.cursor=0` and `pi.kms.overlays=0`.
+  DRM `zpos` writable only where a backend opts in). Unity-scale linear XRGB/ARGB8888 only. Knobs `pi.kms.cursor=0` and `pi.kms.overlays=0`; `pi.kms.yuv=1` adds NV12/P030 video buffers to the overlays (off by default, untested on hardware).
 - **HDMI1 as a second output (CRTC B).** `HDMI-A-2` on HVS channel 1 and PV1 (vblank SPI 110) with its own two overlays and cursor, `possible_crtcs` bit 1. HDMI0 and HDMI1 share
   the HSM and BVB firmware clocks, which are never retuned under a live HDMI0, so CRTC B runs only a mode of its sink whose pixel clock is the one HDMI0 runs now; every
   other mode is refused by the atomic check and not offered (at most four are listed). `pi.kms.crtcb=0` (or `pi.kms.hpd=off`) disables it.
@@ -550,7 +551,7 @@ decode on this board). `CONFIG_RPI_HEVC=y` is set in `configs/rpi5_defconfig` (a
   | `/dev/video20` | `rpi-hevc-dec (stateful)` | **Stateful**: HEVC on OUTPUT, NV12 on CAPTURE, the node FFmpeg's `hevc_v4l2m2m` and Firefox open |
 
   The stateful OUTPUT `sizeimage` scales with the frame (4 to 16 MiB) and honours a larger client request; a 10-bit (Main10) stream is refused at format negotiation
-  (the stateless path answers `EINVAL`), which is the signal for software fallback. A capture `TRY_FMT` returns at least the requested size.
+  (the stateless node offers no 10-bit format unless `hevc.main10=1`), which is the signal for software fallback. A capture `TRY_FMT` returns at least the requested size.
 - **Userspace.** The aarch64 image carries FFmpeg 9.1 with the Raspberry Pi patches (the `rpi-ffmpeg9` APK from the LeandrOS APK repository provides and replaces the `ffmpeg-lib*` names, `libavcodec.so.63`; x86_64 stays on Alpine's FFmpeg). `ffmpeg -c:v hevc_v4l2m2m` (stateful) and
   `-hwaccel drm` (stateless) give frame CRCs identical to software decode across a matrix of streams (CTB 16/32/64, WPP, slices, scaling lists, QP and deblocking offsets,
   1080p and 2160p). Firefox 161 loads the fork as `libavcodec.so.63`, receives DRM_PRIME frames, and plays HEVC in MP4/MKV with the RDD process near idle (2.4 % of a core against 63 % in
@@ -654,7 +655,7 @@ How the bring-up works and why it looks the way it does:
   supplicant only when `cap` lists `idsup`; this 7.45.265 build does not (the early symptom was
   `BCME_UNSUPPORTED -23` on `sup_wpa`/`WLC_SET_WSEC_PMK`). `wifi_crypto::Supplicant` (shared with
   iwlwifi) takes the EAPOL frames, answers message 2/4 through the firmware data path, and installs PTK and
-  GTK with `wsec_key`.
+  GTK with `wsec_key`; the same again when the access point starts a new handshake on a running link.
 - **AKM 6 / MFP.** The AP's RSN element is decoded at join. The auto choice is AKM 6 (SHA-256 KDF, AES-CMAC
   MIC, key descriptor v3, `wpa_auth` `0x8000`) if offered, else AKM 2 with MFPC if the AP and firmware
   both support it. IGTK is installed at key index 4/5. Knobs (all on `join`): `akm=auto|2|6`,
@@ -735,6 +736,7 @@ a real `SUBMIT_CL` queue (out-of-memory binner overflow, hang reset, multi-sync)
   `0x706d` (`POWUP|ISPOW|ISFUNC`, `POWOK` and `MRDONE` clear) with V3D answering behind it. The gate now
   requires the three bits that are set. The firmware's `SET_DOMAIN_STATE` is rejected on this board
   (`BadCode`); `v3d.pwr=fw` (off by default) tries it and `v3d.pwr=nogate` skips the island check.
+  `v3d.pwr=rst` (off by default, not yet tried on the board) resets the whole block through PM `V3DRSTN`, as Linux's reset controller does, when the SMS keeps its interrupt (SPI 281) asserted after its own reset; the boot log then has `[v3d] sms rst`.
 - **Mesa `v3d` renders GLES on the Pi** (`pigpu2`). It had fallen back to softpipe because the Pi root still
   carried the virtio-pci sysfs identity for card0/renderD128 and `pi-sync` skips `/sys/dev/char/226:*`.
   `scripts/pi-v3d-sysfs.sh` rewrites the identity to a platform device once per root. `es31test --fbo`
@@ -751,9 +753,9 @@ a real `SUBMIT_CL` queue (out-of-memory binner overflow, hang reset, multi-sync)
 - **Lost interrupts.** A core or hub SPI that is asserted while `INT_STS` is empty is stuck: the driver names it (`core=281 stuck`) and polls from then on. The tick also sweeps
   `INT_STS` in IRQ mode so a lost done interrupt cannot hang every job (`v3d.sweep=0` disables that, for diagnostics). A kexec under GPU load used to leave `SMS_REE_CS.INTERRUPT` latched;
   V3D now quiesces GMP AXI traffic before the boot SMS reset and in the kexec shutdown.
-- **Mesa limits for 4K.** `v3dv` reports 8192 and renders up to 7680 with Mesa patch `0004` and `V3D_WEBGPU_OVERRIDE=1`, which `gpu-env` exports on v3d (wgpu clients otherwise fail
-  device creation on the 4096 limit). cosmic-comp's blur capture asks GL for a 4140x2460 texture at 3840x2160, so patch `0005` and `ports/mesa/data/01-leandros-v3d.conf` (a `drirc.d`
-  file) raise the non-MSAA texture limit to 7680 for it; without that, every frame failed and the swapchain was re-created 40 times a second.
+- **Mesa limits for 4K.** `v3dv` reports 8192 and renders up to 7680 with `V3D_WEBGPU_OVERRIDE=1` (Mesa 26.3 and newer), which `gpu-env` exports on v3d (wgpu clients otherwise fail
+  device creation on the 4096 limit). cosmic-comp's blur capture asks GL for a 4140x2460 texture at 3840x2160, so patch `0004` of the `mesa-leandros` package (an
+  entry in Mesa's `drirc.d` defaults) raises the non-MSAA texture limit to 7680 for it; without that, every frame failed and the swapchain was re-created 40 times a second.
 
 ## KVM on the Pi
 
@@ -785,12 +787,12 @@ hypervisor on the real board. The kernel is not built that way by default (the K
 ## Board support: watchdog, panic, fan, identity
 
 - **Watchdog** (`piwdt`). The BCM2712 PM watchdog (`brcm,bcm2712-pm`, `0x10_7d200000`) is armed at boot (since lane pisdmisc at the very top of `init_task_main`, before the PCIe, SD, Wi-Fi and V3D bring-ups, and only once) with
-  its 15 s maximum and fed by cpu0's tick scan only while every busy CPU is still ticking; a CPU stuck with
+  its 15 s maximum and fed by cpu0's tick scan only while every busy CPU is still ticking and every idle one answers cpu0's kicks; a CPU stuck with
   interrupts masked therefore lets the board reset itself roughly a minute into the stall. `wdt.off=1`
   disables it. A serial reset (5x Ctrl-] or a BREAK) is also provided. After a kexec the FDT has no PM
   node, so arming now keys off the BCM2712 chip id plus a PM register sanity read (`piwdtdt`).
 - **Panic reset** (`piwdtpanic`). A panic used to leave the watchdog fed (the panicking CPU kept ticking).
-  The panic handler now stops feeding and resets the board after `panic.reset=<s>` seconds (default 5; 0 =
+  The panic handler now stops feeding and resets the board after `panic.reset=<s>` seconds (or Linux' `panic=<s>`; default 5; 0 =
   halt). `wdog.selftest=1|2` exercises the stuck-CPU and countdown paths.
 - **Fan** (`piboard`, `rp1_fan`): the curve follows the DTB cpu-thermal trips, ticks every second, forces full
   speed at 85 C; `fan=auto|off|0..4`. `/proc/thermal` has a `fan:` line with state, level and RPM

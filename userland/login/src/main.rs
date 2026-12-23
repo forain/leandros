@@ -11,6 +11,7 @@ extern crate leandros_libc;
 
 #[path = "../../../lib/shadowhash/shadowhash.rs"]
 mod shadowhash;
+mod acct;
 
 #[path = "../../../lib/utmpx/utmpx.rs"]
 mod utmpx;
@@ -30,6 +31,9 @@ const TCGETS:  usize = 0x5401;
 const TCSETSF: usize = 0x5404;
 const TIOCGPTN: usize = 0x8004_5430;
 const ECHO:    u32   = 0x0008;
+
+const EINTR: i32 = 4;
+const EAGAIN: i32 = 11;
 
 const MAX_ATTEMPTS: u32 = 3;
 
@@ -91,22 +95,25 @@ unsafe fn fail_delay() {
 
 /// Read a line from fd 0, optionally echoing typed characters. Handles
 /// backspace/DEL. Stops at '\n'/'\r' (not included in the returned length).
+/// Exits at EOF or a read error: nobody can answer any more, and init starts
+/// the next login (on a terminal that was hung up, a working one).
 unsafe fn read_line(buf: &mut [u8], echo: bool) -> usize {
     let mut len = 0;
     loop {
         let mut ch = [0u8; 1];
         let n = read(STDIN_FILENO, ch.as_mut_ptr(), 1);
-        if n == 0 {
-            // EOF on a scripted (pipe/socket) stdin: no one can answer, quit
-            // instead of spinning on the prompt. A terminal never reports it.
-            let mut line = [0u8; 32];
-            let l = utmpx::tty_line(0, &mut line);
-            if l == 0 || line.starts_with(b"pipe:") || line.starts_with(b"socket:") {
-                exit(1);
-            }
+        if n < 0 && matches!(*leandros_libc::errno::__errno_location(), EINTR | EAGAIN) {
+            continue;
         }
         if n <= 0 {
-            continue;
+            let mut line = [0u8; 32];
+            let l = utmpx::tty_line(0, &mut line);
+            if l != 0 && !line.starts_with(b"pipe:") && !line.starts_with(b"socket:") {
+                // ^D at the prompt: not one of the immediate failures after
+                // which init gives a terminal up (VT_LOGIN_QUICK_SECS).
+                leandros_libc::usleep(2_500_000);
+            }
+            exit(1);
         }
         let c = ch[0];
 
@@ -311,32 +318,25 @@ unsafe fn rehash_locked(username: &str, field: &[u8]) {
     write_str("(password hash upgraded to sha512-crypt)\n");
 }
 
-unsafe fn lookup_passwd(username: &str) -> Option<UserRec> {
-    let fd = open(b"/etc/passwd\0".as_ptr(), O_RDONLY, 0);
+/// Hand every line of `path` to `f` (see `acct::each_line`). False: not read to its end.
+unsafe fn each_line_of(path: &[u8], f: impl FnMut(&[u8]) -> bool) -> bool {
+    /// Longer than any account line, group member lists included.
+    static mut BUF: [u8; 32768] = [0; 32768];
+    let fd = open(path.as_ptr(), O_RDONLY, 0);
     if fd < 0 {
-        return None;
+        return false;
     }
-    let mut buf = [0u8; 4096];
-    let n = read(fd, buf.as_mut_ptr(), buf.len());
+    let buf = &mut *core::ptr::addr_of_mut!(BUF);
+    let ok = acct::each_line(buf, |d| read(fd, d.as_mut_ptr(), d.len()) as isize, f);
     close(fd);
-    if n <= 0 {
-        return None;
-    }
-    let content = core::str::from_utf8(&buf[..n as usize]).ok()?;
+    ok
+}
 
-    for line in content.lines() {
-        let mut fields = line.splitn(7, ':');
-        let name = fields.next().unwrap_or("");
-        if name != username {
-            continue;
-        }
-        let _passwd = fields.next().unwrap_or("");
-        let uid = parse_u32(fields.next().unwrap_or(""))?;
-        let gid = parse_u32(fields.next().unwrap_or(""))?;
-        let _gecos = fields.next().unwrap_or("");
-        let home = fields.next().unwrap_or("/");
-        let shell = fields.next().unwrap_or("/bin/brush");
-
+unsafe fn lookup_passwd(username: &str) -> Option<UserRec> {
+    let mut found = None;
+    let ok = each_line_of(b"/etc/passwd\0", |line| {
+        let Some([_, _, uid, gid, _, home, shell]) = acct::passwd_record(line, username) else { return true };
+        let (Some(uid), Some(gid)) = (parse_u32(uid), parse_u32(gid)) else { return false };
         let mut rec = UserRec {
             name: [0u8; 64], name_len: 0,
             uid, gid,
@@ -354,38 +354,31 @@ unsafe fn lookup_passwd(username: &str) -> Option<UserRec> {
         let slen = shell.len().min(rec.shell.len());
         rec.shell[..slen].copy_from_slice(&shell.as_bytes()[..slen]);
         rec.shell_len = slen;
-
-        return Some(rec);
-    }
-    None
+        found = Some(rec);
+        false
+    });
+    if ok { found } else { None }
 }
 
+/// The password field of the account; `None` (locked) when the file cannot be read or the line is
+/// damaged or longer than any hash.
 unsafe fn lookup_shadow(username: &str) -> Option<([u8; 128], usize)> {
-    let fd = open(b"/etc/shadow\0".as_ptr(), O_RDONLY, 0);
-    if fd < 0 {
-        return None;
-    }
-    let mut buf = [0u8; 4096];
-    let n = read(fd, buf.as_mut_ptr(), buf.len());
-    close(fd);
-    if n <= 0 {
-        return None;
-    }
-    let content = core::str::from_utf8(&buf[..n as usize]).ok()?;
-
-    for line in content.lines() {
-        let mut fields = line.splitn(3, ':');
-        let name = fields.next().unwrap_or("");
-        if name != username {
-            continue;
+    let mut found = None;
+    let ok = each_line_of(b"/etc/shadow\0", |line| {
+        // The first line of this account decides, also when it is damaged.
+        if !line.starts_with(username.as_bytes()) || line.get(username.len()).is_some_and(|&c| c != b':') {
+            return true;
         }
-        let hash = fields.next().unwrap_or("");
-        let mut out = [0u8; 128];
-        let hlen = hash.len().min(out.len());
-        out[..hlen].copy_from_slice(&hash.as_bytes()[..hlen]);
-        return Some((out, hlen));
-    }
-    None
+        if let Some(hash) = acct::shadow_field(line, username) {
+            let mut out = [0u8; 128];
+            if hash.len() <= out.len() {
+                out[..hash.len()].copy_from_slice(hash.as_bytes());
+                found = Some((out, hash.len()));
+            }
+        }
+        false
+    });
+    if ok { found } else { None }
 }
 
 fn parse_u32(s: &str) -> Option<u32> {
@@ -412,36 +405,18 @@ fn verify_password(hash_field: &str, password: &[u8]) -> bool {
 /// member list names the user, plus every group whose gid is the user's
 /// primary gid is left to setresgid. `initgroups(3)` without the libc.
 unsafe fn lookup_groups(username: &str, out: &mut [u32; 32]) -> usize {
-    let fd = open(b"/etc/group\0".as_ptr(), O_RDONLY, 0);
-    if fd < 0 {
-        return 0;
-    }
-    let mut buf = [0u8; 4096];
-    let n = read(fd, buf.as_mut_ptr(), buf.len());
-    close(fd);
-    if n <= 0 {
-        return 0;
-    }
-    let content = match core::str::from_utf8(&buf[..n as usize]) {
-        Ok(c) => c,
-        Err(_) => return 0,
-    };
     let mut count = 0usize;
-    for line in content.lines() {
+    each_line_of(b"/etc/group\0", |line| {
         // name:passwd:gid:member,member,...
-        let mut fields = line.splitn(4, ':');
-        let _name = fields.next().unwrap_or("");
-        let _pw = fields.next().unwrap_or("");
-        let gid = match parse_u32(fields.next().unwrap_or("")) {
-            Some(g) => g,
-            None => continue,
-        };
-        let members = fields.next().unwrap_or("");
-        if members.split(',').any(|m| m == username) && count < out.len() {
+        let Ok(line) = core::str::from_utf8(line) else { return true };
+        let mut fields = line.splitn(4, ':').skip(2);
+        let Some(gid) = parse_u32(fields.next().unwrap_or("")) else { return true };
+        if fields.next().unwrap_or("").split(',').any(|m| m == username) && count < out.len() {
             out[count] = gid;
             count += 1;
         }
-    }
+        true
+    });
     count
 }
 
@@ -460,6 +435,9 @@ unsafe fn do_login(rec: &UserRec) -> ! {
         }
     }
     leandros_libc::cgsession::join(rec.uid, rec.gid);
+    if !leandros_libc::cgsession::new_login(rec.uid) {
+        write_str("login: cannot set the login uid\n");
+    }
     // Supplementary groups first: setgroups needs root, which setresuid
     // below gives up.
     let name = core::str::from_utf8(&rec.name[..rec.name_len]).unwrap_or("");

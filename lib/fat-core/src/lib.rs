@@ -1,4 +1,4 @@
-//! FAT12/16/32 and exFAT on-disk formats, read side. no_std + alloc, no unsafe.
+//! FAT12/16/32 and exFAT on-disk formats: a reader for each and one writer (`rw`) for both. no_std + alloc, no unsafe.
 //!
 //! Source of truth: the public Microsoft FAT and exFAT specifications plus behaviour observed on images from
 //! mkfs.vfat, mkfs.exfat and mtools (black-box oracles). No Linux or dosfstools source was consulted.
@@ -17,16 +17,22 @@
 extern crate alloc;
 
 pub mod dev;
+pub mod dirmap;
 pub mod entry;
 pub mod error;
 pub mod exfat;
 pub mod fat;
+pub mod freemap;
 pub mod name;
+pub mod rw;
+pub mod shortname;
+pub mod stage;
 pub mod stream;
+pub mod table;
 pub mod time;
 pub mod util;
 
-pub use dev::BlockDev;
+pub use dev::{BlockDev, BlockDevMut};
 pub use entry::DirEntry;
 pub use error::{Error, Result};
 pub use stream::{Hint, Storage, Stream, Volume};

@@ -100,6 +100,7 @@ fn fadt_day_alrm() -> u8 {
 
 /// `state` = mem. `core_only`: pm_test=core, everything except the platform sleep.
 pub fn suspend(core_only: bool) -> i32 {
+    let _stay = sched::ksync::must_finish(); // the devices are resumed also when the process is killed
     if BUSY.swap(true, Ordering::AcqRel) { say("S3: busy"); return -16; }
     let r = suspend_inner(core_only);
     BUSY.store(false, Ordering::Release);
@@ -165,7 +166,7 @@ fn suspend_inner(core_only: bool) -> i32 {
     }
 
     unsafe { asm!("cli", options(nomem, nostack)); }
-    let mono = timer::monotonic_ns();
+    let (mono, raw) = (timer::monotonic_ns(), sched::monotonic_raw_ns());
     let rtc0 = rtc::epoch_secs();
     let io = unsafe { ioapic::pm_save() };
     unsafe { s3::save_ctx(); }
@@ -193,12 +194,14 @@ fn suspend_inner(core_only: bool) -> i32 {
     if state_lost {
         unsafe {
             if let Some(io) = io.as_ref() { s3::resume_irq_hw(io); } else { arch_x86_64::apic::init(); }
-            delta = s3::rebase_clock(mono);
+            s3::resume_pv();
+            delta = s3::rebase_clock(mono, raw);
             s3::restart_timer();
         }
-        if let Some(n) = rtc::epoch_secs() { sched::set_realtime_ns(n * 1_000_000_000); }
-        crate::vdso::publish();
     }
+    // The monotonic clock stood still from `mono` on, unless the sleep did not happen.
+    let slept = match (rtc0, rtc::epoch_secs()) { (Some(a), Some(b)) if state_lost => b.saturating_sub(a), _ => 0 };
+    sched::clock_slept(slept * 1_000_000_000); // also publishes the new TSC epoch
     let cn = addr_of_mut!(CANARY) as *mut u64;
     let bad = (0..512).filter(|&i| unsafe { cn.add(i).read_volatile() } != CANARY_PAT ^ i as u64).count();
     if bad != 0 {
@@ -207,7 +210,6 @@ fn suspend_inner(core_only: bool) -> i32 {
         loop { unsafe { asm!("cli; hlt", options(nomem, nostack)); } }
     }
     let woke = state_lost || WOKE_SEEN.load(Ordering::Relaxed);
-    let slept = match (rtc0, rtc::epoch_secs()) { (Some(a), Some(b)) => b.saturating_sub(a), _ => 0 };
     say(&format!("S3: {}; PM1_STS {:#06x} (RTC {} PWRBTN {} WAK {}), TSC delta {:#x}, slept ~{} s",
         if core_only { "core restore done" } else if state_lost { "RESUMED from S3" } else if woke { "WAK_STS set, state intact" } else { "sleep did NOT happen (fell through)" },
         sts, (sts >> 10) & 1, (sts >> 8) & 1, (sts >> 15) & 1, delta, slept));
@@ -220,6 +222,8 @@ fn suspend_inner(core_only: bool) -> i32 {
         }
     }
     unsafe { asm!("sti", options(nomem, nostack)); }
+    // Before anything sleeps: a timer armed later already sees the new clocks.
+    crate::syscall::clock_slept_waiters(slept * 1_000_000_000);
 
     // R5: _WAK only now: a real wake, or the platform ignored SLP_EN (Linux behaviour).
     if !core_only {

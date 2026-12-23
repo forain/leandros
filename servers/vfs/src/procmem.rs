@@ -47,7 +47,7 @@ impl W<'_> {
 struct Walk { ahead: VmaAhead, wide: bool, stats: Vec<VmaStat> }
 
 /// Next piece of `maps` or `smaps` of `pid`, or the whole of `smaps_rollup`. Mappings are named as on Linux: the file's path,
-/// a memfd as `/memfd:<name> (deleted)`, `[heap]` and `[stack]`. There is no vDSO. An address space that is gone ends the text.
+/// a memfd as `/memfd:<name> (deleted)`, `[heap]`, `[stack]`, `[vvar]` and `[vdso]`. An address space that is gone ends the text.
 ///
 /// The census runs under the target's address-space `busy` flag and only copies the per-VMA figures out; formatting and
 /// naming happen after it is released (naming takes registry and tmpfs locks, which are never taken under `busy`).
@@ -104,7 +104,7 @@ fn vma_name(v: &VmaStat, name: &mut Vec<u8>) -> Result<usize, i32> {
 
 fn maps_line(w: &mut W, v: &VmaStat, name: &mut Vec<u8>) -> Result<(), i32> {
     let n = vma_name(v, name)?;
-    // The fixed part is made in one go: three numbers of at most 16 digits and 15 characters between them.
+    // The fixed part is made in one go: three numbers of at most 16 digits, one of 10 and 14 characters between them.
     let (mut l, mut k) = ([b' '; 80], 0usize);
     let hex = |l: &mut [u8; 80], k: &mut usize, x: usize| {
         let d = (16 - x.leading_zeros() as usize / 4).max(8);
@@ -114,15 +114,29 @@ fn maps_line(w: &mut W, v: &VmaStat, name: &mut Vec<u8>) -> Result<(), i32> {
     hex(&mut l, &mut k, v.start);
     l[k] = b'-'; k += 1;
     hex(&mut l, &mut k, v.end);
-    l[k + 1] = if v.prot & 1 != 0 { b'r' } else { b'-' };
-    l[k + 2] = if v.prot & 2 != 0 { b'w' } else { b'-' };
-    l[k + 3] = if v.prot & 4 != 0 { b'x' } else { b'-' };
-    l[k + 4] = if v.shared { b's' } else { b'p' };
+    // The vDSO and its data page are device mappings here; they read as Linux's private ones.
+    let (vd, prot) = match v.start {
+        mm::vmm::VVAR_VA if v.device => (&b"[vvar]"[..], 1),
+        mm::vmm::VDSO_VA if v.device => (&b"[vdso]"[..], 5),
+        _ => (&b""[..], v.prot),
+    };
+    l[k + 1] = if prot & 1 != 0 { b'r' } else { b'-' };
+    l[k + 2] = if prot & 2 != 0 { b'w' } else { b'-' };
+    l[k + 3] = if prot & 4 != 0 { b'x' } else { b'-' };
+    l[k + 4] = if v.shared && vd.is_empty() { b's' } else { b'p' };
     k += 6;
     hex(&mut l, &mut k, if v.file_backed || v.vmo != 0 { v.file_off as usize } else { 0 });
-    l[k..k + 8].copy_from_slice(b" 00:00 0");
-    k += 8;
-    let label: &[u8] = if n > 0 { &name[..n] } else if v.is_stack { b"[stack]" } else if v.is_heap { b"[heap]" } else { b"" };
+    l[k..k + 7].copy_from_slice(b" 00:00 ");
+    k += 7;
+    // A System V segment: its identifier as the inode, its key as the name.
+    let mut seg = *b"/SYSV00000000 (deleted)";
+    let mut ino = v.sysv.map_or(0, |(_, id)| id.max(0) as u32);
+    let mut div = 1;
+    while ino / div >= 10 { div *= 10; }
+    while div != 0 { l[k] = b'0' + (ino / div) as u8; k += 1; ino %= div; div /= 10; }
+    if let Some((key, _)) = v.sysv { for i in 0..8 { seg[5 + i] = b"0123456789abcdef"[(key as u32 >> (28 - 4 * i) & 15) as usize]; } }
+    let label: &[u8] = if n > 0 { &name[..n] } else if !vd.is_empty() { vd } else if v.is_stack { b"[stack]" } else if v.is_heap { b"[heap]" }
+        else if v.sysv.is_some() { &seg } else { b"" };
     if label.is_empty() {
         l[k] = b'\n';
         w.s(&l[..k + 1]);
@@ -194,7 +208,7 @@ pub(crate) fn args_next(pid: u32, environ: bool, c: &mut SeqCur, out: &mut Vec<u
     }
 }
 
-/// All pieces of a producer as one [`Text`] (the paths that keep a snapshot in a tmpfs slot: `procfs.synth=0`).
+/// All pieces of a producer as one [`Text`] (`cmdline`, whose snapshot is kept in a tmpfs slot).
 pub(crate) fn whole(next: impl Fn(&mut SeqCur, &mut Vec<u8>) -> Result<bool, i32>) -> Text {
     let (mut t, mut c, mut b) = (Text::new(), SeqCur::default(), Vec::new());
     loop {

@@ -30,14 +30,17 @@ static LAST: [AtomicU64; MAX] = [const { AtomicU64::new(0) }; MAX];
 pub fn set_allowed(on: bool) { ALLOWED.store(on, Ordering::Relaxed); }
 
 /// KVM_FEATURE_STEAL_TIME (CPUID.40000001H:EAX bit 5) on a KVM host.
-fn available() -> bool {
+fn available() -> bool { kvm_features() & (1 << 5) != 0 }
+
+/// CPUID.40000001H:EAX, the KVM feature bits; 0 when the host is not KVM.
+pub(crate) fn kvm_features() -> u32 {
     use core::arch::x86_64::__cpuid;
-    if __cpuid(1).ecx & (1 << 31) == 0 { return false; }
+    if __cpuid(1).ecx & (1 << 31) == 0 { return 0; }
     let hv = __cpuid(0x4000_0000);
-    if hv.ebx != 0x4b4d_564b || hv.ecx != 0x564b_4d56 || hv.edx != 0x4d { return false; }
+    if hv.ebx != 0x4b4d_564b || hv.ecx != 0x564b_4d56 || hv.edx != 0x4d { return 0; }
     // Old KVM reports 0 as the top leaf and still has the features leaf (Linux does the same).
-    if hv.eax != 0 && hv.eax < 0x4000_0001 { return false; }
-    __cpuid(0x4000_0001).eax & (1 << 5) != 0
+    if hv.eax != 0 && hv.eax < 0x4000_0001 { return 0; }
+    __cpuid(0x4000_0001).eax
 }
 
 fn base() -> Option<usize> {
@@ -110,6 +113,15 @@ fn read(cpu: usize) -> u64 {
         }
     }
     LAST[cpu].load(Ordering::Relaxed)
+}
+
+/// Resume from S3, on the CPU itself: the vCPU reset cleared the MSR. The host adds to the value in the record, so the total
+/// goes on where it was.
+pub fn resume_self(cpu: usize) {
+    if cpu >= MAX || !REGISTERED[cpu].load(Ordering::Relaxed) { return; }
+    if let Some(phys) = base() {
+        unsafe { super::apic::wrmsr(MSR_KVM_STEAL_TIME, (phys + cpu * STRIDE) as u64 | 1); }
+    }
 }
 
 /// Stop the host writing this CPU's record (call on the CPU itself, on every

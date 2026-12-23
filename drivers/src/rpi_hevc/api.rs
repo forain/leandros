@@ -13,11 +13,15 @@ pub const SCALING_SIZE: usize = 1000;
 pub const DECODE_SIZE: usize = 328;
 
 pub enum Out<'a> {
-    /// `NV12_COL128`: the SAND frame as is (`sand::frame_bytes`).
+    /// `NV12_COL128` / `NV12_10_COL128`: the SAND frame as is (`sand::frame_bytes` / `sand30::frame_bytes`).
     Col128(&'a mut [u8]),
     /// Linear NV12: luma at 0 with `bpl`, interleaved chroma at `uv_off`.
     Nv12 { dst: &'a mut [u8], bpl: usize, uv_off: usize },
 }
+
+/// Memory behind one CAPTURE buffer (`phys` 0 = none or not contiguous).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CapBuf { pub phys: usize, pub cap: usize }
 
 /// One request's worth of input.
 pub struct FrameIn<'a> {
@@ -32,6 +36,13 @@ pub struct FrameIn<'a> {
     /// CAPTURE buffer to decode into, and the timestamp (ns) of every CAPTURE buffer's frame by index.
     pub cap_idx: usize,
     pub cap_ts: &'a [u64],
+    /// The CAPTURE format is `NV12_10_COL128` (10-bit samples); a stream of the other depth is refused.
+    pub sand30: bool,
+    /// Memory of the CAPTURE buffers by index, when the decoder may write `NV12_COL128` frames straight into
+    /// them and read references from them. Empty: it decodes into frames of its own and copies.
+    pub cap_bufs: &'a [CapBuf],
+    /// Set when the hardware may still write to CAPTURE memory after a failure: it must never be freed.
+    pub keep: &'a core::sync::atomic::AtomicBool,
 }
 
 pub type SerrorCheck = fn() -> Option<u64>;
@@ -88,12 +99,15 @@ pub enum RunError {
     /// the buffer(s) with `sizing::next_size` and run again, as Linux does.
     Exhausted { pu: bool, coeff: bool },
     Phase2Timeout(u32),
+    /// Phase (1 or 2) and its status register: a timeout, after which the decoder was reset. The job failed, the hardware is
+    /// idle and its buffers can be used again.
+    TimedOut(u8, u32),
     Serror(u64),
     /// A guard region was overwritten (the buffer name); the decoder is disabled until reboot.
     Overrun(&'static str),
-    /// The decoder was disabled by an earlier overrun or timeout.
+    /// The decoder was disabled by an earlier overrun or a timeout it was not reset after.
     Disabled,
-    /// A buffer the hardware would write is missing or too small.
+    /// A buffer the hardware would use is missing or too small.
     BadBuffer,
 }
 

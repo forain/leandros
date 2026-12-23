@@ -27,6 +27,7 @@
 use core::ffi::{c_char, c_void, CStr};
 use core::fmt;
 
+use crate::kenv::sched::ksync;
 use crate::nvlog;
 use crate::params::*;
 
@@ -83,6 +84,16 @@ pub type Result<T> = core::result::Result<T, RmError>;
 
 fn check(st: u32) -> Result<()> {
     if st == crate::NV_OK { Ok(()) } else { Err(RmError(st)) }
+}
+
+/// One call into RM. The thread may take RM's API and GPU locks and sleep with them (a contended lock is waited for on a
+/// semaphore that names no holder), so a kill of its process waits until the call is over: a thread reaped in the middle
+/// would leave the locks taken for ever. Every call a user thread makes goes through here.
+fn in_rm(f: impl FnOnce() -> u32) -> Result<()> {
+    ksync::must_finish_begin();
+    let st = f();
+    ksync::must_finish_end();
+    check(st)
 }
 
 /// `NV_ERR_GENERIC`, for failures detected on our side (bad argument sizes).
@@ -193,7 +204,7 @@ impl Client {
     pub fn new() -> Result<Client> {
         let mut h_client: Handle = 0;
         let mut h_obj: Handle = 0;
-        check(unsafe {
+        in_rm(|| unsafe {
             lnv_rm_alloc(0, 0, &mut h_obj, NV01_ROOT, &mut h_client as *mut Handle as *mut c_void,
                          core::mem::size_of::<Handle>() as u32)
         })?;
@@ -220,7 +231,7 @@ impl Client {
     /// the UAPI layer passes user blocks through here after copying them in).
     pub fn alloc_raw(&self, parent: Handle, class: u32, params: *mut c_void, size: u32) -> Result<Handle> {
         let mut h: Handle = 0;
-        check(unsafe { lnv_rm_alloc(self.h, parent, &mut h, class, params, size) })?;
+        in_rm(|| unsafe { lnv_rm_alloc(self.h, parent, &mut h, class, params, size) })?;
         Ok(h)
     }
 
@@ -228,7 +239,7 @@ impl Client {
     /// theirs).
     pub fn alloc_with_handle(&self, parent: Handle, handle: Handle, class: u32, params: *mut c_void, size: u32) -> Result<Handle> {
         let mut h = handle;
-        check(unsafe { lnv_rm_alloc(self.h, parent, &mut h, class, params, size) })?;
+        in_rm(|| unsafe { lnv_rm_alloc(self.h, parent, &mut h, class, params, size) })?;
         Ok(h)
     }
 
@@ -238,18 +249,18 @@ impl Client {
     }
 
     pub fn control_raw(&self, object: Handle, cmd: u32, params: *mut c_void, size: u32) -> Result<()> {
-        check(unsafe { lnv_rm_control(self.h, object, cmd, params, size) })
+        in_rm(|| unsafe { lnv_rm_control(self.h, object, cmd, params, size) })
     }
 
     /// NV01_FREE of `object` (and everything under it).
     pub fn free(&self, parent: Handle, object: Handle) -> Result<()> {
-        check(unsafe { lnv_rm_free(self.h, parent, object) })
+        in_rm(|| unsafe { lnv_rm_free(self.h, parent, object) })
     }
 
     /// NV04_DUP_OBJECT: duplicate `src_client`'s `src_object` under `parent`.
     pub fn dup(&self, parent: Handle, src_client: Handle, src_object: Handle) -> Result<Handle> {
         let mut h: Handle = 0;
-        check(unsafe { lnv_rm_dup_object(self.h, parent, &mut h, src_client, src_object, 0) })?;
+        in_rm(|| unsafe { lnv_rm_dup_object(self.h, parent, &mut h, src_client, src_object, 0) })?;
         Ok(h)
     }
 
@@ -259,7 +270,7 @@ impl Client {
     /// BAR1 window (reads are slow: uncached PCIe); USERMODE: its BAR0 page.
     pub fn map_cpu(&self, device: Handle, memory: Handle, offset: u64, length: u64, flags: u32) -> Result<*mut u8> {
         let mut p: *mut c_void = core::ptr::null_mut();
-        check(unsafe { lnv_rm_map_memory(self.h, device, memory, offset, length, &mut p, flags) })?;
+        in_rm(|| unsafe { lnv_rm_map_memory(self.h, device, memory, offset, length, &mut p, flags) })?;
         if p.is_null() {
             return Err(RmError(NV_ERR_GENERIC));
         }
@@ -267,7 +278,7 @@ impl Client {
     }
 
     pub fn unmap_cpu(&self, device: Handle, memory: Handle, ptr: *mut u8) -> Result<()> {
-        check(unsafe { lnv_rm_unmap_memory(self.h, device, memory, ptr as *mut c_void, 0) })
+        in_rm(|| unsafe { lnv_rm_unmap_memory(self.h, device, memory, ptr as *mut c_void, 0) })
     }
 
     /// NV04_MAP_MEMORY_DMA: map `memory` (`offset`, `length`) into the GPU VA
@@ -276,7 +287,7 @@ impl Client {
     pub fn map_dma_at(&self, device: Handle, virt: Handle, memory: Handle, offset: u64, length: u64,
                       flags: MapFlags, va_offset: u64) -> Result<u64> {
         let mut dma = va_offset;
-        check(unsafe { lnv_rm_map_memory_dma(self.h, device, virt, memory, offset, length, flags.0, &mut dma) })?;
+        in_rm(|| unsafe { lnv_rm_map_memory_dma(self.h, device, virt, memory, offset, length, flags.0, &mut dma) })?;
         Ok(dma)
     }
 
@@ -287,7 +298,7 @@ impl Client {
     }
 
     pub fn unmap_dma(&self, device: Handle, virt: Handle, memory: Handle, gpu_va: u64) -> Result<()> {
-        check(unsafe { lnv_rm_unmap_memory_dma(self.h, device, virt, memory, 0, gpu_va) })
+        in_rm(|| unsafe { lnv_rm_unmap_memory_dma(self.h, device, virt, memory, 0, gpu_va) })
     }
 
     /// Physical memory: vidmem (NV01_MEMORY_LOCAL_USER under `subdevice`) or
@@ -349,15 +360,14 @@ impl Client {
     pub fn destroy(self) -> Result<()> {
         let h = self.h;
         core::mem::forget(self);
-        check(unsafe { lnv_rm_free(h, 0, h) })
+        in_rm(|| unsafe { lnv_rm_free(h, 0, h) })
     }
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
-        let st = unsafe { lnv_rm_free(self.h, 0, self.h) };
-        if st != crate::NV_OK {
-            nvlog!("[nvrm] client {:#x}: free failed: {:?}\n", self.h, RmError(st));
+        if let Err(e) = in_rm(|| unsafe { lnv_rm_free(self.h, 0, self.h) }) {
+            nvlog!("[nvrm] client {:#x}: free failed: {:?}\n", self.h, e);
         }
     }
 }

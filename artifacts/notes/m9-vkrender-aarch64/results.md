@@ -4,7 +4,7 @@
 image on the scanout, and the census matches the prediction that was committed
 before QEMU was started.
 
-Host: `forain@172.16.158.150` (x86_64, so the aarch64 guest is TCG).
+Host: `user@192.0.2.150` (x86_64, so the aarch64 guest is TCG).
 Repo at `6beef3b`; criteria committed at `8634425` **before** the first capture.
 Fresh `f2fs-data0/1-aarch64.img` regenerated from `mkfs-f2fs-populated.py`
 immediately before the boot. One boot, three captures, no `vfstest`.

@@ -1,0 +1,13 @@
+# Host unit tests for the keyed rings of the task table (sched/src/ring.rs).
+#
+#   cd sched/ring-tests && cargo test --target x86_64-unknown-linux-gnu
+[package]
+name = "ring-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"

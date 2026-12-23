@@ -82,6 +82,8 @@ pub enum Poll {
 pub struct IntrPipe {
     hc: Arc<Hc>,
     slot: u8,
+    /// The device this pipe was opened on (`Slot::serial`).
+    serial: u32,
     dci: usize,
     ep_addr: u8,
     iface: u8,
@@ -133,7 +135,7 @@ impl IntrPipe {
         let hc = self.hc.clone();
         let Some(mut x) = hc.try_lock() else { return Poll::Busy };
         x.drain_events();
-        if x.dead || !x.port_connected(self.slot) {
+        if x.dead || !x.alive(self.slot, self.serial) {
             self.state = State::Dead;
             self.reported_gone = true;
             return Poll::Gone;
@@ -263,7 +265,7 @@ impl IntrPipe {
         if self.ctrl.is_some() || self.ctrl_broken || self.state == State::Dead { return false; }
         let hc = self.hc.clone();
         let Some(mut x) = hc.try_lock() else { return false };
-        if x.dead { return false; }
+        if x.dead || !x.alive(self.slot, self.serial) { return false; }
         self.ctrl = start_ctrl(&mut x, self.slot, 0x21, HID_SET_REPORT, 0x0200, self.iface as u16, Some(data));
         self.ctrl.is_some()
     }
@@ -326,37 +328,37 @@ fn report_ep(d: &HidIfaceDesc, speed: u8, dma32: bool) -> Result<Endpoint, &'sta
 /// contexts (one Configure Endpoint), SET_CONFIGURATION, then per interface
 /// SET_INTERFACE (alt ≠ 0), SET_PROTOCOL(boot), SET_IDLE(0) and, for a
 /// keyboard, an initial SET_REPORT with `leds`. Task context (blocking).
-pub(super) fn setup_hid(hc: &Arc<Hc>, slot: u8, speed: u8, config_value: u8,
+pub(super) fn setup_hid(hc: &Arc<Hc>, slot: u8, serial: u32, speed: u8, config_value: u8,
                         ifaces: &[HidIfaceDesc], leds: u8) -> Result<Vec<HidPipe>, &'static str> {
     let dma32 = hc.lock().dma32;
     let mut eps = Vec::with_capacity(ifaces.len());
     for d in ifaces { eps.push((dci_of(d.ep_addr), report_ep(d, speed, dma32)?)); }
-    configure_eps(hc, slot, eps)?;
-    control(hc, slot, 0x00, 9, config_value as u16, 0, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
+    configure_eps(hc, slot, serial, eps)?;
+    control_on(hc, slot, serial, 0x00, 9, config_value as u16, 0, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
         .map_err(|_| "SET_CONFIGURATION failed")?;
 
     let mut pipes = Vec::new();
     for d in ifaces {
         let i = d.iface as u16;
         if d.alt != 0 {
-            control(hc, slot, 0x01, 11, d.alt as u16, i, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
+            control_on(hc, slot, serial, 0x01, 11, d.alt as u16, i, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
                 .map_err(|_| "SET_INTERFACE failed")?;
         }
         // SET_PROTOCOL(boot). Mandatory for a boot-subclass interface; a
         // failure means its reports may not be in boot format, so skip it.
-        if control(hc, slot, 0x21, HID_SET_PROTOCOL, 0, i, CtrlData::None, ENUM_CTRL_TIMEOUT_MS).is_err() {
+        if control_on(hc, slot, serial, 0x21, HID_SET_PROTOCOL, 0, i, CtrlData::None, ENUM_CTRL_TIMEOUT_MS).is_err() {
             usb_log!("[USB-HID] slot {} interface {}: SET_PROTOCOL(boot) failed, interface skipped\n", slot, d.iface);
             continue;
         }
         // SET_IDLE(0): report only on change. Optional for mice — a STALL
         // here is normal and harmless.
-        let _ = control(hc, slot, 0x21, HID_SET_IDLE, 0, i, CtrlData::None, ENUM_CTRL_TIMEOUT_MS);
+        let _ = control_on(hc, slot, serial, 0x21, HID_SET_IDLE, 0, i, CtrlData::None, ENUM_CTRL_TIMEOUT_MS);
         if d.protocol == HID_PROTO_KEYBOARD {
-            let _ = control(hc, slot, 0x21, HID_SET_REPORT, 0x0200, i, CtrlData::Out(&[leds]), ENUM_CTRL_TIMEOUT_MS);
+            let _ = control_on(hc, slot, serial, 0x21, HID_SET_REPORT, 0x0200, i, CtrlData::Out(&[leds]), ENUM_CTRL_TIMEOUT_MS);
         }
         let dci = dci_of(d.ep_addr);
         let mut pipe = IntrPipe {
-            hc: hc.clone(), slot, dci, ep_addr: d.ep_addr, iface: d.iface,
+            hc: hc.clone(), slot, serial, dci, ep_addr: d.ep_addr, iface: d.iface,
             pending: Vec::with_capacity(NTDS), state: State::Running, recoveries: 0, cmd_deadline: 0,
             ctrl: None, ctrl_broken: false, reported_gone: false,
         };
@@ -378,13 +380,14 @@ pub fn open_on(f: &super::isoch::UsbFunction, d: &HidIfaceDesc) -> Result<IntrPi
     let (slot, speed) = (f.slot, f.speed);
     let dma32 = hc.lock().dma32;
     let dci = dci_of(d.ep_addr);
-    configure_eps(hc, slot, alloc::vec![(dci, report_ep(d, speed, dma32)?)])?;
+    f.check()?;
+    configure_eps(hc, slot, f.serial, alloc::vec![(dci, report_ep(d, speed, dma32)?)])?;
     if d.alt != 0 {
-        control(hc, slot, 0x01, 11, d.alt as u16, d.iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
+        control_on(hc, slot, f.serial, 0x01, 11, d.alt as u16, d.iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
             .map_err(|_| "SET_INTERFACE failed")?;
     }
     let mut pipe = IntrPipe {
-        hc: hc.clone(), slot, dci, ep_addr: d.ep_addr, iface: d.iface,
+        hc: hc.clone(), slot, serial: f.serial, dci, ep_addr: d.ep_addr, iface: d.iface,
         pending: Vec::with_capacity(NTDS), state: State::Running, recoveries: 0, cmd_deadline: 0,
         ctrl: None, ctrl_broken: false, reported_gone: false,
     };

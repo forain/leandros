@@ -102,8 +102,9 @@ pub fn with_own_image(bi: &boot::BootInfo, mut spans: Vec<(u64, u64)>) -> Vec<(u
     out
 }
 
+/// Does the non-empty range `[s, e)` lie in one of `spans`?
 pub fn within(spans: &[(u64, u64)], s: u64, e: u64) -> bool {
-    spans.iter().any(|&(a, b)| s >= a && e <= b)
+    s < e && spans.iter().any(|&(a, b)| s >= a && e <= b)
 }
 
 /// The parts of `[s, e)` outside `spans` (sorted, merged).

@@ -4,6 +4,7 @@ else does. Works in a small tree of its own. A check that this system cannot do 
 Usage: stepcache_test.py"""
 import concurrent.futures
 import contextlib
+import glob
 import io
 import os
 import re
@@ -45,13 +46,17 @@ class Tree:
         self.write(ext + "/tools/clang", "#!/bin/sh\n", 0o755)
         self.write(ext + "/tools/ld.lld", "#!/bin/sh\necho lld 1\n", 0o755)
         self.write(ext + "/include/stdarg.h", "1\n")
-        self.write("app/Cargo.toml", '[package]\nname = "app"\n[dependencies]\ndep = { path = "../lib/dep" }\n')
+        self.write("app/Cargo.toml", '[package]\nname = "app"\n[dependencies]\ndep = { path = "../lib/dep" }\nlinked = { path = "crates/linked" }\n')
         self.write("app/Cargo.lock", "lock 1\n")
         self.write("app/src/main.rs", "fn main() {}\n")
         self.write("app/src/inc.h", "#define A 1\n")
         self.write("app/own/Cargo.toml", '[package]\nname = "own"\n')
         self.write("lib/dep/Cargo.toml", '[package]\nname = "dep"\n')
         self.write("lib/dep/src/lib.rs", "// dep\n")
+        self.write("lib/linked/Cargo.toml", '[package]\nname = "linked"\n')
+        self.write("lib/linked/src/lib.rs", "// linked\n")
+        os.makedirs(self.path("app/crates"))
+        os.symlink("../../lib/linked", self.path("app/crates/linked"))
         self.write("data/golden.txt", "golden\n")      # known only through the dep-info file
         self.write("extra/build.sh", "# extra\n")
         self.write("other/unrelated.txt", "x\n")
@@ -155,8 +160,9 @@ def rules(top):
         "source_same_size_and_time": older("app/src/main.rs"),
         "header": edit("app/src/inc.h"),
         "lock_file": edit("app/Cargo.lock"),
-        "manifest": edit("app/Cargo.toml", '[package]\nname = "app"\nversion = "2"\n[dependencies]\ndep = { path = "../lib/dep" }\n'),
+        "manifest": edit("app/Cargo.toml", '[package]\nname = "app"\nversion = "2"\n[dependencies]\ndep = { path = "../lib/dep" }\nlinked = { path = "crates/linked" }\n'),
         "path_dependency": edit("lib/dep/src/lib.rs"),
+        "path_dependency_behind_a_link": edit("lib/linked/src/lib.rs"),
         "new_source_file": edit("app/src/new.rs"),
         "removed_source_file": lambda: os.unlink(t.path("app/src/new.rs")),
         "mode_of_a_source": lambda: os.chmod(t.path("extra/build.sh"), 0o755),
@@ -219,13 +225,18 @@ def rules(top):
         ran, out = t.step()
         check("runs_after_a_library_of_the_compiler_changed", ran is True and "compiler" in out, out)
         check("then_skipped_again_library", t.step()[0] is False)
-        real = subprocess.run(["rustup", "which", "rustc"], cwd=os.path.dirname(HERE), capture_output=True, text=True, errors="replace").stdout.strip() if shutil.which("rustup") else ""
-        if real:
-            r = subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {HERE!r}); import stepcache; print(stepcache.loaded_libraries({os.path.realpath(real)!r}))"],
-                               capture_output=True, text=True, errors="replace")
-            check("the_libraries_of_the_real_rustc_are_found", "librustc_driver" in r.stdout, r.stdout + r.stderr)
+    real = subprocess.run(["rustup", "which", "rustc"], cwd=os.path.dirname(HERE), capture_output=True, text=True, errors="replace").stdout.strip() if shutil.which("rustup") else ""
+    if real:
+        r = subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {HERE!r}); import stepcache; print(stepcache.loaded_libraries({os.path.realpath(real)!r}))"],
+                           capture_output=True, text=True, errors="replace")
+        check("the_libraries_of_the_real_rustc_are_found", "librustc_driver" in r.stdout, r.stdout + r.stderr)
+        # A toolchain either ships LLVM as a library of its own or has it inside librustc_driver.
+        if glob.glob(glob.escape(os.path.dirname(os.path.dirname(os.path.realpath(real)))) + "/lib/libLLVM*"):
+            check("the_llvm_of_the_real_rustc_is_found", "libLLVM" in r.stdout, r.stdout + r.stderr)
         else:
-            not_run("the_libraries_of_the_real_rustc_are_found", "no rustup")
+            not_run("the_llvm_of_the_real_rustc_is_found", "this toolchain ships no libLLVM")
+    else:
+        not_run("the_libraries_of_the_real_rustc_are_found", "no rustup")
     t.write(t.ext + "/fake/otool", "#!/bin/sh\necho \"$2:\"\ncase \"$2\" in */prog) printf '\\t@rpath/libA.dylib (compatibility version 1.0.0)\\n"
             "\\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\\n';; */libA.dylib) printf '\\t@loader_path/libB.dylib (compatibility version 1.0.0)\\n';; esac\n", 0o755)
     for f in ("mac/bin/prog", "mac/lib/libA.dylib", "mac/lib/libB.dylib"):
@@ -235,9 +246,10 @@ def rules(top):
                        cwd=t.top, capture_output=True, text=True, env={**t.env, "PATH": t.ext + "/fake:" + t.env["PATH"]})
     check("libraries_of_a_macos_program", r.stdout.strip() == "['libA.dylib', 'libB.dylib']", r.stdout + r.stderr)
 
-    t.write(t.ext + "/noldd/ldd", "#!/bin/sh\nexit 1\n", 0o755)
+    lister = "otool" if sys.platform == "darwin" else "ldd"
+    t.write(t.ext + "/noldd/" + lister, "#!/bin/sh\nexit 1\n", 0o755)
     p = t.tool("toolchain", PATH=t.ext + "/noldd:" + t.env["PATH"])
-    check("warns_when_ldd_names_nothing", sys.platform == "darwin" or p.returncode == 0 and "WARNING: ldd names no library" in p.stderr, p.stderr)
+    check("warns_when_ldd_names_nothing", p.returncode == 0 and f"WARNING: {lister} names no library" in p.stderr, p.stderr)
 
     # a sibling checkout behind an entry link: another target is another sibling
     beside = os.path.dirname(os.path.realpath(top))
@@ -335,9 +347,10 @@ def rules(top):
     packs("traced_run_after_that")
     packs("traced_runs_after_variable", PACK="1")
 
-    if not shutil.which("strace"):
-        not_run("audit_*", "strace is Linux only, and so is LEANDROS_STEP_AUDIT; steps are recorded without it"
-                if sys.platform == "darwin" else "no strace")
+    if sys.platform == "darwin":
+        not_run("audit_*", "strace is Linux only, and so is LEANDROS_STEP_AUDIT; steps are recorded without it")
+    elif not shutil.which("strace"):
+        check("audit_*", False, "strace is not installed: a Linux machine that builds needs it")
     else:   # the audit names what a step read and did not declare, and only that
         def audited(cmd, *opts):
             t.tool("check", "au", *opts, "--out", "au.out", "--", cmd)

@@ -36,6 +36,7 @@
 //!   * `KmsCursor` — a hardware cursor plane: the DRM cursor plane is exposed
 //!     while a backend is registered only when this is.
 
+use crate::fx16::Fx16;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use crate::DriverError;
@@ -133,6 +134,10 @@ pub struct KmsFlip {
     /// teardown or the console hand-off cancels it. `None`: the DRM layer
     /// waits the fences in the ioctl.
     pub queue_fenced: Option<fn(token: u32, src_x: u32, src_y: u32, ev: u32, ids: &[u64]) -> Result<(), DriverError>>,
+    /// Everything `queue` (`asyn`: `queue_async`) refuses about the framebuffer, without queueing:
+    /// the core asks before it applies any part of a commit, so a multi-CRTC commit pipe A cannot
+    /// take changes nothing (Linux `atomic_check`). `None`: nothing beyond the core's own checks.
+    pub flip_check: Option<fn(token: u32, src_x: u32, src_y: u32, asyn: bool) -> Result<(), DriverError>>,
 }
 
 /// Where a cursor image comes from: a backend framebuffer (`token`), or the
@@ -480,8 +485,9 @@ pub struct KmsPipe {
     /// The console owns the scanout again: turn the pipe off. Lock-free.
     pub console_restore: Option<fn()>,
     /// Pre-check of a flip `queue` would accept: an `Ok` here means `queue` with the same arguments
-    /// cannot fail (the core calls it for every touched pipe before queueing any, so a multi-CRTC
-    /// commit is all-or-nothing). `None`: nothing to check beyond what the core already does.
+    /// cannot fail (the core calls it for every touched pipe before applying anything, TEST_ONLY
+    /// included, so a multi-CRTC commit is all-or-nothing). `None`: nothing to check beyond what
+    /// the core already does.
     pub flip_check: Option<fn(token: u32, src_x: u32, src_y: u32) -> Result<(), DriverError>>,
 }
 
@@ -619,11 +625,11 @@ pub fn modes_a() -> ([KmsTiming; 32], usize) {
 /// Maximum overlay planes per CRTC the core exposes.
 pub const OVERLAY_MAX: usize = 4;
 
-/// One overlay plane's requested state (CRTC rectangle, source rectangle 16.16).
+/// One overlay plane's requested state (CRTC rectangle in pixels, source rectangle x, y, w, h).
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct KmsOverlayReq {
     pub token: u32,
-    pub src: [u32; 4],
+    pub src: [Fx16; 4],
     pub crtc_x: i32,
     pub crtc_y: i32,
     pub crtc_w: u32,
@@ -660,6 +666,26 @@ pub fn register_overlay(o: &'static KmsOverlay) { OVERLAY.store(o as *const KmsO
 pub fn overlay() -> Option<&'static KmsOverlay> {
     if !active() { return None; }
     let p = OVERLAY.load(Ordering::Acquire);
+    if p.is_null() { None } else { Some(unsafe { &*p }) }
+}
+
+/// For a driver that shows primary and overlays with one hardware update: the core hands over every overlay
+/// of a commit before the primary flips, so both change in the same frame. Without this table each overlay
+/// is `set` after the flips. Task context, no DRM lock held.
+pub struct KmsOverlayStage {
+    /// Note what the commit asks of overlay `idx`; refuses what `KmsOverlay::set` would.
+    pub stage: fn(crtc: usize, idx: usize, req: &KmsOverlayReq) -> Result<(), DriverError>,
+    /// The flips are queued: show what is still staged (a commit without a flip on `crtc`).
+    pub show: fn(crtc: usize) -> Result<(), DriverError>,
+    /// The commit failed: forget what is staged.
+    pub drop: fn(crtc: usize),
+}
+
+static OVERLAY_STAGE: AtomicPtr<KmsOverlayStage> = AtomicPtr::new(core::ptr::null_mut());
+pub fn register_overlay_stage(o: &'static KmsOverlayStage) { OVERLAY_STAGE.store(o as *const KmsOverlayStage as *mut KmsOverlayStage, Ordering::Release); }
+pub fn overlay_stage() -> Option<&'static KmsOverlayStage> {
+    overlay()?;
+    let p = OVERLAY_STAGE.load(Ordering::Acquire);
     if p.is_null() { None } else { Some(unsafe { &*p }) }
 }
 

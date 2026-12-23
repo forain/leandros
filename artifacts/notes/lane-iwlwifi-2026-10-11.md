@@ -73,7 +73,7 @@ If it still asserts, read UMAC `cmd_hdr` (bytes = cmd, group, seq) and LMAC
 
 ### earlier
 Head: `lane/iwlwifi` (see `git log`), worktree
-`/Users/forain/code/leandros/.claude/worktrees/agent-a5f024c96931546d4`.
+`~/code/leandros/.claude/worktrees/agent-a5f024c96931546d4`.
 Not pushed, not merged.
 
 Done + verified (2026-10-11, second session):

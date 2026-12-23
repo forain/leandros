@@ -41,6 +41,9 @@ extern "C" fn ks_abort_fill(key: u64, tok: u32, pg: u64, n: usize) { KSTORE.abor
 extern "C" fn ks_truncate(key: u64, size: u64) { KSTORE.truncate(key, size) }
 extern "C" fn ks_extend(key: u64, from: u64, upto: u64) { KSTORE.extend(key, from, upto) }
 extern "C" fn ks_note_size(key: u64, size: u64) { KSTORE.note_size(key, size) }
+extern "C" fn ks_shrink_seq(key: u64) -> u32 { KSTORE.shrink_seq(key) }
+extern "C" fn ks_set_size_if(key: u64, size: u64, seq: u32) -> u32 { KSTORE.set_size_if(key, size, seq) as u32 }
+extern "C" fn ks_note_grown_if(key: u64, size: u64, seq: u32) -> u32 { KSTORE.note_grown_if(key, size, seq) as u32 }
 extern "C" fn ks_update_cached(key: u64, pos: u64, src: *const u8, len: usize) {
     if len != 0 { KSTORE.update_cached(key, pos, unsafe { core::slice::from_raw_parts(src, len) }) }
 }
@@ -53,6 +56,7 @@ extern "C" fn ks_take_dirty(lo: u64, hi: u64, mapped: u32, max: usize, out: *mut
         n += 1;
     })
 }
+extern "C" fn ks_users(key: u64) -> u32 { mm::pagecache::users(key) }
 extern "C" fn ks_wb_epoch() -> u64 { KSTORE.wb_epoch() }
 extern "C" fn ks_take_dirty_from(key: u64, pgoff: u64, end: u64, hi: u64, mapped: u32, epoch: u64, out: *mut KWbPage, cap: usize) -> usize {
     let mut n = 0usize;
@@ -100,6 +104,8 @@ static KSTORE_OPS: KStoreOps = KStoreOps {
     invalidate_clean_range: ks_invalidate_clean_range, dirty_limit: ks_dirty_limit, drop_file: ks_drop_file, wait: ks_wait,
     copy_raw: ks_copy_raw, flush: ks_flush, critical: ks_critical, oom_stall: ks_oom_stall, fatal: ks_fatal,
     wb_epoch: ks_wb_epoch, take_dirty_from: ks_take_dirty_from,
+    shrink_seq: ks_shrink_seq, set_size_if: ks_set_size_if, note_grown_if: ks_note_grown_if,
+    users: ks_users,
 };
 
 #[no_mangle]
@@ -120,7 +126,21 @@ pub extern "C" fn kapi_poll_commit() { sched::block_on_poll_commit() }
 #[no_mangle]
 pub extern "C" fn kapi_poll_cancel() { sched::block_on_poll_cancel() }
 #[no_mangle]
-pub extern "C" fn kapi_has_signal() -> u32 { sched::has_deliverable_signal() as u32 }
+pub extern "C" fn kapi_has_signal() -> u32 {
+    if sched::signal::ending_signal_pending() { 3 } else { sched::has_deliverable_signal() as u32 }
+}
+
+/// Where the sleeping locks of the module file systems wait. One queue for all: a wake makes each waiter look at its own flag.
+static FS_WAITQ: sched::ksync::KWaitQueue = sched::ksync::KWaitQueue::new();
+#[no_mangle]
+pub extern "C" fn kapi_fs_wait_killable(cond: Option<extern "C" fn(usize) -> u32>, ctx: usize) -> u32 {
+    let Some(cond) = cond else { return 0 };
+    crate::syscall::ovl_wait(&FS_WAITQ, || cond(ctx) != 0) as u32
+}
+#[no_mangle]
+pub extern "C" fn kapi_fs_wait_wake() { FS_WAITQ.wake_all(); }
+#[no_mangle]
+pub extern "C" fn kapi_fs_dying() -> u32 { sched::signal::ending_signal_pending() as u32 }
 
 #[no_mangle]
 pub extern "C" fn kapi_cred_of(pid: u32, out: *mut xattr::Cred, size: usize) -> i32 {
@@ -286,6 +306,16 @@ pub extern "C" fn kapi_serve_append_write(sb: usize, ino: u64, fh: u64, src: *co
         Ok((w, o)) => { unsafe { *n = w; *off = o; } 0 }
         Err(e) => eno(e),
     }
+}
+/// `Serve::write_cached` of the mount: `src` may be user memory, no module lock but the writer's own is held.
+#[no_mangle]
+pub extern "C" fn kapi_serve_write_cached(sb: usize, ino: u64, cx: *const fscore::Cx, old: u64, pos: u64, src: *const u8, len: usize) -> i64 {
+    if cx.is_null() { return -22; }
+    match serve_of(sb) { Some(s) => s.write_cached(ino, unsafe { &*cx }, old, pos, src, len) as i64, None => -19 }
+}
+#[no_mangle]
+pub extern "C" fn kapi_serve_resize_cached(sb: usize, ino: u64, old: u64, new: u64) -> i32 {
+    match serve_of(sb) { Some(s) => { s.resize_cached(ino, old, new); 0 } None => -19 }
 }
 /// A write's set-id kill plus the chattr gate: `append` = the write lands at EOF (O_APPEND description).
 #[no_mangle]

@@ -1,7 +1,7 @@
 # lane/wifirx — 2026-10-17
 
 Symptom: on the laptop (EliteBook 840 G5, Intel 8265, legacy 54M association
-on 'Anvara' ch 1, -67 dBm), transfers into the laptop crawl (scp 16.7 MB in
+on 'HomeAP' ch 1, -67 dBm), transfers into the laptop crawl (scp 16.7 MB in
 93 s) and YouTube starts slowly. Base: local main 3f165a43; laptop ran
 `main-3f165a43` during the measurements (read-only, user playing YouTube).
 
@@ -88,7 +88,7 @@ smoltcp unit tests: 582/582 (crates.io Cargo.toml copy, host), 3 new/changed.
 `/proc/net/nic` (wifi0) `rx_quality:` and a `wlan rx:` line every 60 s:
 `data N retry N (P%); rb_max X/256 rb_high N; svc_gap_max N ms; rate 1M:.. 54M:..`
 - **retry %**: data frames the AP had to resend. High (>20 %) = the AP's
-  frames or our ACKs are lost on the air -> RF/channel (try Anvara 5G,
+  frames or our ACKs are lost on the air -> RF/channel (try HomeAP 5G,
   `iwlwifi.txant=b`, `btcoex=wifi`).
 - **rate**: the AP's rates to us. Mostly 1-11 M = the AP's rate control gave
   up on OFDM for us; mostly 36-54 M with a 1.6 Mbit/s result = airtime is
@@ -119,7 +119,7 @@ Legacy caps one AP->laptop frame per channel access with a 54M ceiling.
    + SSN, and a per-TID reorder buffer in the driver (the 8265 single RX
    queue does not reorder). This is the downlink win (AP->laptop A-MPDU).
 4. TX aggregation (ADDBA request, SCD agg queue, BA notifications) last.
-Also: try Anvara 5G (5 GHz, less contention) once the rx_quality numbers
+Also: try HomeAP 5G (5 GHz, less contention) once the rx_quality numbers
 are in.
 
 ## Tests

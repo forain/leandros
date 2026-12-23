@@ -1,6 +1,6 @@
 # M7t "null __DRI* extension" — ROOT-CAUSED to the kernel `mincore` stub (not a DRI driver)
 
-**Lane:** host-only, read-only. `/Users/forain/code/leandros` untouched. Offline disassembly of
+**Lane:** host-only, read-only. `~/code/leandros` untouched. Offline disassembly of
 the shipped aarch64 GL stack (Apple-LLVM objdump/readelf) + Mesa 25.3.6 source
 (`~/code/leandros-artifacts/llvmpipe-lane/src/mesa`) + the M7t on-target VMA/backtrace capture
 (`notes/m7t-logs/m7t-cap6-serial.log`).

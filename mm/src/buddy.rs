@@ -180,6 +180,17 @@ pub fn below_reserve(extra: usize) -> bool {
     free_pages() < reserve_pages() + extra
 }
 
+/// Has free memory reached the part of the reserve kept for allocations that cannot wait (its last quarter, about 1/128 of
+/// RAM, like Linux's distance from the low to the min watermark)? The kernel heap takes no page for a caller that may sleep
+/// from here on: it reclaims, waits for a victim of the OOM killer, and gets a page of this part only when that did not
+/// help (`slab::slow_path`). Interrupts, code under a spin lock, kernel threads and nofail scopes take it at once.
+#[inline]
+pub fn kernel_low() -> bool {
+    let min = reserve_pages() / 4;
+    // The per-CPU lists are counted only when it matters.
+    FREE_PAGES.load(Ordering::Relaxed) < min && free_pages() < min
+}
+
 static ADMIT_REFUSED: AtomicUsize = AtomicUsize::new(0);
 /// How many fork/clone/thread creations were refused for lack of memory.
 pub fn admit_refused() -> usize { ADMIT_REFUSED.load(Ordering::Relaxed) }
@@ -189,16 +200,31 @@ pub fn admit_refused() -> usize { ADMIT_REFUSED.load(Ordering::Relaxed) }
 /// beyond the reserve are not free, after giving back unmapped page cache.
 pub fn refuse_for_memory(extra: usize) -> bool {
     let need = reserve_pages() + extra;
-    if free_pages() >= need { return false; }
-    crate::pagecache::emergency_reclaim(need.min(4096));
-    if free_pages() >= need { return false; }
+    if free_pages() >= need || give_back(need) { return false; }
     ADMIT_REFUSED.fetch_add(1, Ordering::Relaxed);
     true
 }
 
 /// Memory parked behind unacked kernel-VA shootdowns (kva ranges/frames, kstack slots, module pages) is released (with a
 /// bounded wait) before a user allocation is refused or the OOM killer is reached.
-fn drain_kernel_parked() { crate::kva::drain(true); crate::kstack::drain(true); crate::kmodwin::try_drain(); }
+fn drain_kernel_parked() { crate::kva::drain(true); crate::kstack::drain(true); crate::kmodwin::try_drain(); crate::vheap::purge(false); }
+
+/// Memory that is free but for a late TLB flush, the kernel's and that of user unmaps: collect it, with a bounded wait.
+pub fn drain_parked() { drain_kernel_parked(); drain_late(); }
+
+/// The second step: what the first one only started or looked at, the freed heap blocks of scattered pages and late user unmaps.
+fn drain_late() { crate::vheap::purge(true); crate::vmm::drain_deferred_pages(true); }
+
+/// Fewer than `need` pages are free: give back what waits for a TLB flush and unmapped page cache. True when `need` are free
+/// then. Other CPUs are waited for only if the rest was not enough.
+fn give_back(need: usize) -> bool {
+    drain_kernel_parked();
+    crate::vmm::drain_deferred_pages(false);
+    crate::pagecache::emergency_reclaim(need.min(4096));
+    if free_pages() >= need { return true; }
+    drain_late();
+    free_pages() >= need
+}
 
 static USER_REFUSED: AtomicUsize = AtomicUsize::new(0);
 /// How many user-driven allocations were refused by the reserve.
@@ -211,16 +237,25 @@ pub fn user_refused() -> usize { USER_REFUSED.load(Ordering::Relaxed) }
 #[track_caller]
 pub fn alloc_user(order: usize) -> Option<usize> {
     let need = reserve_pages() + (1usize << order);
-    if free_pages() < need {
-        drain_kernel_parked();
-        crate::pagecache::emergency_reclaim(need.min(4096));
-        if free_pages() < need {
-            USER_REFUSED.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
+    if free_pages() < need && !give_back(need) && !dying_may_take(1 << order) {
+        USER_REFUSED.fetch_add(1, Ordering::Relaxed);
+        return None;
     }
     alloc(order)
 }
+
+/// A program being killed (the victim of the OOM killer, for one) that asks for `pages` in the middle of a system call has the
+/// reserve down to its last quarter, like Linux's `oom_reserves_allowed`: it ends when it gets them, and until then its own
+/// memory stays taken and another program would be stopped in its place.
+#[cold]
+fn dying_may_take(pages: usize) -> bool {
+    if free_pages() < reserve_pages() / 4 + pages || !crate::slab::task_dying() { return false; }
+    DYING_TOOK.fetch_add(pages, Ordering::Relaxed);
+    true
+}
+static DYING_TOOK: AtomicUsize = AtomicUsize::new(0);
+/// Pages of the reserve that tasks being killed took.
+pub fn dying_took() -> usize { DYING_TOOK.load(Ordering::Relaxed) }
 
 /// Could a user-driven fill of `pages` more frames finish without dipping into
 /// the reserve, counting the page cache that can be given back? Asked before
@@ -238,7 +273,7 @@ pub fn user_fill_fits(pages: usize, go_on: &mut dyn FnMut() -> bool) -> bool {
     let need = reserve_pages() + pages;
     let fits = || free_pages() + pc::reclaimable_pages() >= need;
     if fits() { return true; }
-    drain_kernel_parked();
+    drain_parked();
     let mut idle = 0;
     while !fits() {
         let free = free_pages();
@@ -261,10 +296,10 @@ pub fn user_budget(want: usize) -> usize {
     let res = reserve_pages();
     let free = free_pages();
     if free >= res + want { return want; }
-    drain_kernel_parked();
-    crate::pagecache::emergency_reclaim((res + want).min(4096));
+    give_back(res + want);
     let free = free_pages();
     if free > res { return (free - res).min(want); }
+    if dying_may_take(1) { return 1; }
     USER_REFUSED.fetch_add(1, Ordering::Relaxed);
     0
 }
@@ -772,7 +807,10 @@ fn note_failed() {
 pub fn alloc(order: usize) -> Option<usize> {
     if crate::kfail::fail_order(order) { return None; }
     let loc = core::panic::Location::caller();
-    let addr = match alloc_untracked(order).or_else(|| { pcp_drain_all(); alloc_untracked(order) }) {
+    let addr = match alloc_untracked(order).or_else(|| { pcp_drain_all(); alloc_untracked(order) })
+        // Kernel stacks behind a flush that is complete by now: no wait, no heap, try-locks only.
+        .or_else(|| { if crate::kstack::try_drain() { alloc_untracked(order) } else { None } })
+    {
         Some(a) => a,
         None => {
             // Out of blocks of this order: give back page-cache frames no one
@@ -805,8 +843,8 @@ pub fn try_alloc(order: usize) -> Option<usize> {
     let loc = core::panic::Location::caller();
     let addr = match alloc_untracked(order) {
         Some(a) => a,
-        None if order > 0 => { pcp_drain_all(); alloc_untracked(order)? }
-        None => return None,
+        // Also for a single page: the last ones may be in another CPU's list.
+        None => { pcp_drain_all(); alloc_untracked(order)? }
     };
     if TAGS.load(Ordering::Relaxed) != 0 {
         let slot = site_slot(loc);
@@ -962,6 +1000,21 @@ fn block_has_pcp_frame(addr: usize, order: usize) -> bool {
 #[inline]
 fn pcpbit_test(phys: usize) -> bool {
     pcpbit_word(phys).is_some_and(|w| w.load(Ordering::Acquire) & (1u64 << (phys / PAGE_SIZE % 64)) != 0)
+}
+
+/// True if the frame at `phys` is free right now: parked on a per-CPU list or inside a free block.
+/// Unlike a difference of two `free_pages()` readings this is not disturbed by other CPUs, but the
+/// frame may be handed out again at once: only `true` is a fact about an earlier free. For tests.
+pub fn frame_is_free(phys: usize) -> bool {
+    if !covered(phys) { return false; }
+    let _lists = crate::lockprof::lock(&FREE_LISTS, crate::lockprof::FREE_LISTS);
+    if pcpbit_test(phys) { return true; }
+    (0..MAX_ORDER).any(|o| {
+        let base = phys & !((PAGE_SIZE << o) - 1);
+        // SAFETY: `base` is covered (not above `phys`), the lists are locked, and a set head bit means
+        // that `base` is a free block, which holds its node.
+        unsafe { head_bit(base) && node_order(base) >= o }
+    })
 }
 
 const PCP_CPUS: usize = 64;
@@ -1125,6 +1178,7 @@ pub fn free(addr: usize, order: usize) {
         }
         // The block is ours (untagging needs no lock) until it is parked.
         untag_block(addr, 0);
+        crate::memcg::release(addr, 0);
         if pcp_free(addr) { return; }
     } else if CHECKS && block_has_pcp_frame(addr, order) {
         report_bad_free(addr, order, b"double free", loc); return;
@@ -1139,7 +1193,7 @@ pub fn free(addr: usize, order: usize) {
     // a racing double free has just been refused above (order 0: by the pcp
     // bit claimed in this call, which stays set until the frame is listed;
     // order > 0: by the head bit).
-    if order != 0 { untag_block(addr, order); }
+    if order != 0 { untag_block(addr, order); crate::memcg::release(addr, order); }
     free_locked(&mut lists, addr, order);
     if order == 0 { pcpbit_set(addr, false); }
 }

@@ -52,7 +52,7 @@ espctl (with `pi`) is installed as /usr/sbin/espctl in the ROOT image, not the i
 - Good promoted to ee9b3a680385 (lane/rpi5fix ee9b3a68 = main edc874b0 + Pi build fix), after checking uname, trial sha 16c6633579e284d2 and no =m. New espctl at /usr/local/sbin/espctl on the Pi root (the image's /usr/sbin copy is older).
 - Migration: `pi-card try` booted the factory kernel through the migrated tryboot.txt (TRY OK); `pi-card commit` wrote the `[all]` copy into config.txt sector 3.
 - `pi-card stage` -> s0 (k8=cf29b898, i8=d815db67, read back); `pi-card try` -> firmware booted ee9b3a6803 straight from slots/s0 (uptime ~30 s, no kexec, deadline armed, eth0 + wifi0, root f2fs); `pi-card commit` -> config.txt sector 0 `os_prefix=slots/s0/`, "[tryboot] confirmed: deadline disarmed".
-- Cold power cycle 2026-11-01: firmware booted ee9b3a6803 from config.txt alone (uptime 24 s at first SSH, no kexec/tryboot lines, root /dev/vdb f2fs, eth0 192.168.2.12 answers ping, Wi-Fi SSH). `espctl pi status`: config.txt sha8=3728c720, s0 state=good, cmdline copies match. Factory kernel.img untouched.
+- Cold power cycle 2026-11-01: firmware booted ee9b3a6803 from config.txt alone (uptime 24 s at first SSH, no kexec/tryboot lines, root /dev/vdb f2fs, eth0 198.51.100.12 answers ping, Wi-Fi SSH). `espctl pi status`: config.txt sha8=3728c720, s0 state=good, cmdline copies match. Factory kernel.img untouched.
 - Box regress main 7dfc27d2 (includes this lane, rpi5fix and f2fsnid): 66 suites, 0 bad, both arches.
 
 ## /proc/tryboot on the real card, 2026-11-02

@@ -1,0 +1,9 @@
+# Package changes from the desktop: sudo running /usr/libexec/leandros-pk-helper
+# (ports/sudo-rs/patches/0005, ports/sysbus). The password dialog has asked
+# already: only the password counts here, no fingerprint, and an account that has
+# no password is refused (no nullok).
+auth        required       pam_unix.so
+auth        required       pam_nologin.so
+account     include        base-account
+password    include        base-password
+session     include        base-session-noninteractive

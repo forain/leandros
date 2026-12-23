@@ -2,9 +2,9 @@
 
 Branch `lane/netroam` off local main `aac2e1e0`. Three bugs from the real
 laptop (EliteBook, `iwlwifi.mgr=1`, kernel main-aac2e1e0, boot10 klog): the
-user switched networks in the COSMIC applet ('Anvara' 172.16.149.179/16 ->
-'Anvara Starlink' 192.168.1.210/24 -> back), tried 'LEANDRO2026', and
-autoconnect then roamed between Anvara / Anvara Starlink / Anvara 5G.
+user switched networks in the COSMIC applet ('HomeAP' 192.0.2.179/16 ->
+'HomeAP Internet' 198.51.100.210/24 -> back), tried 'HomeMix2026', and
+autoconnect then roamed between HomeAP / HomeAP Internet / HomeAP 5G.
 
 ## Commits
 
@@ -77,11 +77,11 @@ binds (clients), connected sockets and address binds stay single-stack.
 
 ## Bug 2 — autoconnect roamed away / ping-pong
 
-Boot10: legacy 'Anvara' (cmdline `wifi.ssid`) had priority -1000, the
-applet-saved networks 0. After 'LEANDRO2026' failed, autoconnect chose
-'Anvara Starlink' (priority 0), whose AP deauthenticated during the
-handshake (reason 6, lines ~1219-1225), then legacy Anvara, then after the
-user's 'Anvara 5G' wrong-key attempt Starlink again, ...
+Boot10: legacy 'HomeAP' (cmdline `wifi.ssid`) had priority -1000, the
+applet-saved networks 0. After 'HomeMix2026' failed, autoconnect chose
+'HomeAP Internet' (priority 0), whose AP deauthenticated during the
+handshake (reason 6, lines ~1219-1225), then legacy HomeAP, then after the
+user's 'HomeAP 5G' wrong-key attempt Starlink again, ...
 
 Now (`wifi_mgr.rs`, docs/servers/netctl.md "Rules a client may rely on"):
 
@@ -104,7 +104,7 @@ so across reboots recency falls back to "legacy, then signal". At boot that
 picks the legacy network over equally-prioritised saved ones — what keeps
 SSH on the laptop's home network reachable before login.
 
-## Bug 3 — 'LEANDRO2026' rejected with a contradictory message
+## Bug 3 — 'HomeMix2026' rejected with a contradictory message
 
 `select_akm` (JOINABLE) refuses a WPA2-PSK BSS when: the AKM list has no
 plain PSK and only PSK-SHA256 (AKM 6, the radio has no `PSK_SHA256` cap) or
@@ -113,8 +113,8 @@ only FT-PSK (AKM 4); MFPR is set (no `PMF` cap); or the pairwise or the
 message printed `security_summary`, which calls all of PSK / PSK-SHA256 /
 FT-PSK "WPA2-PSK" — hence "offers WPA2-PSK which this interface cannot join".
 MFPC without MFPR was already joinable. The boot10 log has no RSN details,
-so which one 'LEANDRO2026' (02:00:00:00:10:16, ch 4/8/10, dual-band with
-LEANDRO20265G) uses is **not known yet**; the next laptop boot will say:
+so which one 'HomeMix2026' (02:00:00:00:10:16, ch 4/8/10, dual-band with
+HomeMix20265G) uses is **not known yet**; the next laptop boot will say:
 
 - every non-JOINABLE BSS logs once (per BSSID, again only when it changes):
   `[iwlwifi] not joinable: 'X' <bssid> ch N: RSN v1 group TKIP pairwise
@@ -166,28 +166,28 @@ rsn_log, join_col, sec_msgs.
 
 `LEANDROS_KERNEL_TAG=netroam-623ba1c5 ./scripts/build-all.sh --arch x86_64`
 in the worktree (build tag `netroam-623ba1c5` in the binary):
-`/Users/forain/code/leandros/.claude/worktrees/agent-a39d18300cf19c8dd/target/final-x86_64/kernel`
-and `/Users/forain/code/leandros/.claude/worktrees/agent-a39d18300cf19c8dd/initrd-x86_64.cpio`
+`~/code/leandros/.claude/worktrees/agent-a39d18300cf19c8dd/target/final-x86_64/kernel`
+and `~/code/leandros/.claude/worktrees/agent-a39d18300cf19c8dd/initrd-x86_64.cpio`
 (what `laptop-deploy-kernel` takes by default from that tree). Not deployed.
 
 ## Laptop test list (iwlwifi.mgr=1)
 
-1. Boot: `[iwlwifi] autoconnect: 'Anvara' (priority 0) via ... (the legacy
+1. Boot: `[iwlwifi] autoconnect: 'HomeAP' (priority 0) via ... (the legacy
    network)` (or the most recently used saved network). SSH from the Mac.
 2. Scan lines followed by `not joinable:` lines: **copy the one for
-   'LEANDRO2026' / 'LEANDRO20265G'** (group/pairwise/akm/MFPC/MFPR) — that is
+   'HomeMix2026' / 'HomeMix20265G'** (group/pairwise/akm/MFPC/MFPR) — that is
    the answer to bug 3. They are no longer in the applet's list.
-3. Applet: Anvara -> Anvara Starlink -> Anvara; after each switch `ssh` to
+3. Applet: HomeAP -> HomeAP Internet -> HomeAP; after each switch `ssh` to
    the current address answers (no "Connection refused"), also from the Mac
    while the switch happens (start an ssh mid-roam, ctrl-C it, ssh again).
 4. `cat /proc/net/tcp`: the `:0016` LISTEN row's rx_queue stays 0 when idle.
-5. Connect a network that fails (wrong password on Anvara 5G): autoconnect
+5. Connect a network that fails (wrong password on HomeAP 5G): autoconnect
    returns to the network you were on (`last connected N s ago`), not
    Starlink.
 6. If Starlink deauths during the handshake again: `<bssid>: failure 1 in a
    row, autoconnect skips it for 15 s`, then 60 s, 120 s, 300 s; no
    ping-pong; never leaves a working connection by itself.
-7. `netctl connect LEANDRO2026 <pass>` fails with the specific cause.
+7. `netctl connect HomeMix2026 <pass>` fails with the specific cause.
 8. Regression: wired + Wi-Fi together, `netcheck` both ways, Firefox.
 
 ## Open / follow-ups (also in TODO.md)

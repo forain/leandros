@@ -17,6 +17,7 @@ fn code(r: Result<(), BlkErr>) -> i32 {
         Err(BlkErr::BadBuffer) => -22,
         Err(BlkErr::NoDevice) => -19,
         Err(BlkErr::Hung) => -110,
+        Err(BlkErr::Unsupported) => -95,
         Err(_) => -5,
     }
 }
@@ -40,11 +41,25 @@ extern "C" fn rw_pages(ctx: usize, write: u32, lba: u64, pages: *const u64, npag
     let p = unsafe { core::slice::from_raw_parts(pages, npages as usize) };
     match dev(ctx).rw_pages(write != 0, lba, p) { None => kmod_abi::KBLK_NOZC, Some(r) => code(r) }
 }
+extern "C" fn discard(ctx: usize, lba: u64, nblk: u32) -> i32 { code(dev(ctx).discard(lba, nblk)) }
+extern "C" fn discard_limits(ctx: usize, out: *mut kmod_abi::KBlkDiscardLimits) -> i32 {
+    let Some(l) = dev(ctx).discard_limits() else { return -95 };
+    unsafe { *out = kmod_abi::KBlkDiscardLimits { granularity: l.granularity, alignment: l.alignment, max: l.max }; }
+    0
+}
 extern "C" fn flush(ctx: usize) -> i32 { code(dev(ctx).flush()) }
+extern "C" fn dma_epoch(ctx: usize) -> u64 { dev(ctx).dma_epoch() }
+extern "C" fn start_stop(ctx: usize, op: u32) -> i32 {
+    match dev(ctx).start_stop(op as u8) { None => -25, Some(Ok(left)) => left as i32, Some(Err(e)) => code(Err(e)) }
+}
 
 static OPS: KBlkOps = KBlkOps {
     size: core::mem::size_of::<KBlkOps>() as u32,
     read, write, try_write: Some(try_write), flush, inflight: None, wait_ns: None, rw_pages: Some(rw_pages),
+    dma_epoch: Some(dma_epoch),
+    discard: Some(discard),
+    discard_limits: Some(discard_limits),
+    start_stop: Some(start_stop),
 };
 
 fn put(dst: &mut [u8], s: &str) {
@@ -53,14 +68,37 @@ fn put(dst: &mut [u8], s: &str) {
 }
 
 /// Register `d` with the kernel block layer; returns its registry index.
-pub fn register(d: &'static dyn BlockDevice) -> Result<usize, BlkErr> {
+pub fn register(d: &'static dyn BlockDevice) -> Result<usize, BlkErr> { register_on_usb(d, 0) }
+
+/// [`register`] for a disk on the USB interface `handle` (`KUsbIf::handle`), which becomes its parent in /sys/devices.
+pub fn register_on_usb(d: &'static dyn BlockDevice, handle: u64) -> Result<usize, BlkErr> {
     let mut desc = KBlkDesc::zeroed();
     desc.sector_size = d.sector_size();
     desc.nsectors = d.capacity_sectors();
     desc.removable = d.removable() as u8;
     desc.read_only = d.read_only() as u8;
+    desc.usb_handle = handle;
     put(&mut desc.class, d.name_class());
     if let Some(n) = d.disk_name() { put(&mut desc.name, n); }
-    let ctx = alloc::boxed::Box::leak(alloc::boxed::Box::new(d)) as *const Dev as usize;
-    kmod_kapi::blk::register(&desc, &OPS, ctx).map(|i| i as usize).map_err(|_| BlkErr::Io)
+    if d.special() { desc.flags |= kmod_abi::KBLKF_SPECIAL; }
+    if d.logical_sector_size() == 512 && desc.sector_size != 512 { desc.flags |= kmod_abi::KBLKF_LBS512; }
+    let ctx = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(d)) as usize;
+    match kmod_kapi::blk::register(&desc, &OPS, ctx) {
+        Ok(i) => { CTX.lock().push((i as usize, ctx)); Ok(i as usize) }
+        Err(_) => { drop(unsafe { alloc::boxed::Box::from_raw(ctx as *mut Dev) }); Err(BlkErr::Io) }
+    }
+}
+
+/// `(registry index, ctx)` of the disks that are registered.
+static CTX: spin::Mutex<alloc::vec::Vec<(usize, usize)>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+/// Unplug disk `idx`. True: no request is inside its device any more and none will come, so it may be freed. False: one
+/// is still there after seconds; the device must stay.
+pub fn remove(idx: usize) -> bool {
+    if !kmod_kapi::blk::remove(idx as i64) { return false; }
+    let mut l = CTX.lock();
+    let ctx = l.iter().position(|c| c.0 == idx).map(|i| l.swap_remove(i).1);
+    drop(l);
+    if let Some(c) = ctx { drop(unsafe { alloc::boxed::Box::from_raw(c as *mut Dev) }); }
+    true
 }

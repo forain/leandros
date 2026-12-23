@@ -1,0 +1,60 @@
+#!/bin/sh
+# eudev's udevd: names disks and USB devices for udisks2 and the desktop (ports/udev). The kernel makes the nodes in /dev, so
+# nothing at boot waits for this service; when it fails, USB sticks are not shown and the rest works.
+# Opt-out: kernel command line `udev=0`, or a /etc/service/udevd/down file. Missing binary: stay down instead of looping.
+exec 2>&1
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# Coldplug: the events of the devices that were there before udevd. Then say that the data is complete (ports/udev/udev-env).
+if [ "$1" = coldplug ]; then
+    i=0
+    while [ ! -S /run/udev/control ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+    [ -S /run/udev/control ] || { echo "svc: udevd: no control socket after 5 s"; exit 0; }
+    udevadm trigger --type=devices --action=add --subsystem-match=block --subsystem-match=usb
+    udevadm settle --timeout=10 || echo "svc: udevd: events still pending after 10 s"
+    # Not when udevd was started again meanwhile: that one has its own.
+    [ -e "/run/udev/start.$3" ] && : > "/run/udev/ready.$2"
+    exit 0
+fi
+if grep -qw 'udev=0' /proc/cmdline; then
+    sv once .
+    exit 0
+fi
+if [ ! -x /sbin/udevd ]; then
+    echo "svc: udevd: /sbin/udevd is not installed, staying down"
+    sv once .
+    exit 0
+fi
+# /run can still have the data of an earlier boot.
+read -r boot < /proc/sys/kernel/random/boot_id
+rm -rf /run/udev
+mkdir -p /run/udev/rules.d
+: > "/run/udev/start.$$"
+# The disks the system was started from and runs from are not removable media, even when they are a USB stick or a card: udisks2 then
+# asks for `...-system` actions, which are root's (UDISKS_SYSTEM; Linux distributions leave it to the administrator).
+# Theirs are the mounts there are now, other than those below the places for media, and the disk the kernel says it was loaded from.
+{
+    while read -r id parent dev root dir rest; do
+        case $dir in /run/media/*|/media/*|/mnt|/mnt/*) continue ;; esac
+        p=$(readlink -f "/sys/dev/block/$dev")
+        if [ ! -d "$p" ]; then
+            # a device number of the file system's own: go by the source
+            src=${rest#* - * }
+            src=$(readlink -f "${src%% *}")
+            case $src in /dev/*) p=$(readlink -f "/sys/class/block/${src#/dev/}") ;; *) continue ;; esac
+            [ -d "$p" ] || continue
+        fi
+        [ -e "$p/partition" ] && p=${p%/*}
+        p=${p#/sys}
+        echo "ACTION!=\"remove\", SUBSYSTEM==\"block\", DEVPATH==\"$p|$p/*\", ENV{UDISKS_SYSTEM}=\"1\""
+    done < /proc/self/mountinfo | sort -u
+    # In the shell itself: the image has no sed.
+    while read -r line; do
+        case $line in *'[BLK] boot disk: '*) ;; *) continue ;; esac
+        id=${line##* }
+        case $id in ''|*[!0-9A-Fa-f-]*) ;; *) echo "ACTION!=\"remove\", SUBSYSTEM==\"block\", ENV{ID_PART_TABLE_UUID}==\"$id\", ENV{UDISKS_SYSTEM}=\"1\"" ;; esac
+        break
+    done < /proc/klog
+} > /run/udev/rules.d/75-system-disk.rules
+# Not `( ... ) &`: brush runs that inside this process, and it would end with the exec below.
+sh /etc/service/udevd/run coldplug "$boot" $$ &
+exec /sbin/udevd

@@ -1,0 +1,9 @@
+[package]
+name = "session-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Host-only test crate: the parts of login that need no system call (#[path]). Run:
+#   cargo test --manifest-path userland/session-tests/Cargo.toml --target <host-triple>
+[workspace]

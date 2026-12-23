@@ -3,6 +3,7 @@
 //!   usbfstest kbd <node>                 interrupt IN URB completes on a key press (host sends it)
 //!   usbfstest unplug <node>              pending interrupt URB, POLLHUP/ENODEV after device_del, reap after disconnect
 //!   usbfstest hold <node>                claim, leave an interrupt IN URB pending, sleep (rmmod EBUSY / idle CPU / unload after close)
+//!   usbfstest altset <node>              alternate settings that give one endpoint other packet sizes and types
 //!   usbfstest list                       print every node with vid:pid
 //!
 //! Output lines (PASS/FAIL <case>, *_READY, *_DONE fails=N) and exit codes are what
@@ -656,6 +657,110 @@ unsafe fn t_hold(path: *const u8) -> i32 {
     0
 }
 
+// ---- alternate settings (device: .claude/skills/run-leandros/usbaltdev.py) ----------------------------------------
+const ESHUTDOWN: i32 = 108;
+const EIO: i32 = 5;
+const ALT_IN: i32 = 0x81;
+const ALT_OUT: i32 = 0x02;
+
+/// `n` packets of `mps` bytes of setting `alt`, sequence numbers from `first` on.
+fn alt_data_ok(b: &[u8], alt: u8, mps: usize, first: u32) -> bool {
+    b.chunks(mps).enumerate().all(|(i, p)| {
+        p.len() == mps
+            && p[..4] == (first + i as u32).to_le_bytes()
+            && p[4] == alt
+            && p[5] == mps as u8
+            && p[6..].iter().enumerate().all(|(k, &x)| x == ((first as usize + i) * 7 + k) as u8)
+    })
+}
+
+/// Synchronous BULK: the byte count or -errno.
+unsafe fn sync_bulk(fd: c_int, ep: i32, b: &mut [u8], ms: u32) -> i32 {
+    let mut x = Bulk { ep: ep as u32, len: b.len() as u32, timeout: ms, data: b.as_mut_ptr() as *mut c_void };
+    let r = ioctl(fd, U_BULK, &mut x as *mut Bulk);
+    if r < 0 { -errno() } else { r }
+}
+
+unsafe fn set_alt(fd: c_int, alt: u32) -> i32 {
+    let mut s = SetIf { iface: 0, alt };
+    if ioctl(fd, U_SETINTERFACE, &mut s as *mut SetIf) < 0 { -errno() } else { 0 }
+}
+
+/// What the device says: (setting, refused requests, packets lost, bytes received).
+unsafe fn alt_state(fd: c_int) -> Option<(u8, u8, u16, u32)> {
+    let mut b = [0u8; 8];
+    let mut c = Ctrl { rt: 0xC0, rq: 1, v: 0, i: 0, l: 8, timeout: 2000, data: b.as_mut_ptr() as *mut c_void };
+    if ioctl(fd, U_CONTROL, &mut c as *mut Ctrl) != 8 { return None; }
+    Some((b[0], b[1], u16::from_le_bytes([b[2], b[3]]), u32::from_le_bytes([b[4], b[5], b[6], b[7]])))
+}
+
+/// Endpoint 81 has another packet size or type in every setting. A transfer that goes by the wrong one loses packets.
+unsafe fn t_altset(path: *const u8) -> i32 {
+    let Some(d) = opendev(path, cstr(path)) else { return 1 };
+    let fd = d.fd;
+    let mut buf = [0u8; 256];
+    let mut ifn = 0u32;
+    set_errno(0);
+    check!(set_alt(fd, 1) == -EINVAL, "SETINTERFACE without a claim -> EINVAL (errno {})", errno());
+    check!(ioctl(fd, U_CLAIM, &mut ifn as *mut u32) == 0, "CLAIMINTERFACE");
+    let r = sync_bulk(fd, ALT_IN, &mut buf[..128], 5000);
+    check!(r == 128 && alt_data_ok(&buf[..128], 0, 64, 0), "setting 0: two packets of 64 bytes ({})", r);
+
+    let r = set_alt(fd, 1);
+    check!(r == 0, "SETINTERFACE 1 ({})", r);
+    let r = sync_bulk(fd, ALT_IN, &mut buf[..64], 5000);
+    check!(r == 64 && alt_data_ok(&buf[..64], 1, 16, 0), "setting 1: four packets of 16 bytes on the same endpoint ({})", r);
+    let r = sync_bulk(fd, ALT_OUT, &mut buf[..40], 5000);
+    check!(r == 40, "setting 1: bulk OUT ({})", r);
+    let s = alt_state(fd);
+    check!(s == Some((1, 0, 0, 40)), "the device agrees: setting 1, nothing lost, 40 bytes received ({:?})", s);
+
+    check!(set_alt(fd, 9) == -EINVAL, "a setting that does not exist -> EINVAL");
+    let r = set_alt(fd, 3);
+    check!(r == -EIO, "a setting the device refuses -> EIO ({})", r);
+    let r = sync_bulk(fd, ALT_IN, &mut buf[..64], 5000);
+    check!(r == 64 && alt_data_ok(&buf[..64], 1, 16, 4), "after the refusal setting 1 goes on where it was ({})", r);
+
+    // Nothing more comes in setting 1: this one waits until the setting changes. Requests on endpoint 0 run beside it.
+    let mut u: Urb = core::mem::zeroed();
+    let mut c: [Urb; 8] = core::mem::zeroed();
+    let mut cb = [[0u8; 16]; 8];
+    check!(submit(fd, &mut u, 3, ALT_IN, buf.as_mut_ptr(), 64) == 0, "SUBMITURB that finds no data");
+    let mut sent = 0;
+    for (u, b) in c.iter_mut().zip(cb.iter_mut()) {
+        b[..8].copy_from_slice(&[0xC0, 1, 0, 0, 0, 0, 8, 0]);
+        if submit(fd, u, 2, 0, b.as_mut_ptr(), 16) == 0 { sent += 1; }
+    }
+    let r = set_alt(fd, 2);
+    check!(r == 0 && sent == 8, "SETINTERFACE 2 with transfers under way ({}, {} control URBs)", r, sent);
+    let mut back = 0;
+    while back < 9 && !reap(fd, 5000).is_null() { back += 1; }
+    check!(back == 9 && u.status == -ESHUTDOWN, "the waiting URB ends with -ESHUTDOWN (status {}, {} of 9 back)", u.status, back);
+    let good = c.iter().zip(cb.iter()).filter(|(u, b)| u.status == 0 && u.actual_length == 8 && matches!(b[8], 1 | 2)).count();
+    check!(good == 8, "control URBs beside the change are right ({} of 8)", good);
+
+    let r = sync_bulk(fd, ALT_IN, &mut buf[..64], 5000);
+    check!(r == 64 && alt_data_ok(&buf[..64], 2, 32, 0), "setting 2: the endpoint is an interrupt endpoint with 32 bytes ({})", r);
+    let r = sync_bulk(fd, ALT_OUT, &mut buf[..8], 1000);
+    check!(r == -EINVAL, "setting 2 has no bulk OUT -> EINVAL ({})", r);
+
+    // The next owner starts with setting 0, after a release and after a close.
+    check!(ioctl(fd, U_RELEASE, &mut ifn as *mut u32) == 0, "RELEASEINTERFACE");
+    let s = alt_state(fd);
+    check!(matches!(s, Some((0, 1, 0, 40))), "the release selects setting 0 ({:?})", s);
+    check!(ioctl(fd, U_CLAIM, &mut ifn as *mut u32) == 0 && set_alt(fd, 1) == 0, "claimed again, setting 1");
+    close(fd);
+    let Some(d) = opendev(path, cstr(path)) else { return 1 };
+    let s = alt_state(d.fd);
+    check!(matches!(s, Some((0, 1, 0, 40))), "the close selects setting 0 ({:?})", s);
+    check!(ioctl(d.fd, U_CLAIM, &mut ifn as *mut u32) == 0, "CLAIMINTERFACE after the close");
+    let r = sync_bulk(d.fd, ALT_IN, &mut buf[..128], 5000);
+    check!(r == 128 && alt_data_ok(&buf[..128], 0, 64, 0), "setting 0 again: packets of 64 bytes ({})", r);
+    close(d.fd);
+    say!("ALTSET_DONE fails={}", FAILS);
+    (FAILS != 0) as i32
+}
+
 unsafe fn t_list() -> i32 {
     let mut p = [0u8; 64];
     for b in 1..10 {
@@ -692,10 +797,13 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     if argc >= 3 && is(1, b"hold") {
         return t_hold(arg(2));
     }
+    if argc >= 3 && is(1, b"altset") {
+        return t_altset(arg(2));
+    }
     if argc >= 3 && is(1, b"unplug") {
         return t_unplug(arg(2));
     }
-    let m = b"usage: usbfstest list | storage <node> <pattern> | kbd <node> | unplug <node>\n";
+    let m = b"usage: usbfstest list | storage <node> <pattern> | kbd <node> | unplug <node> | altset <node>\n";
     write(2, m.as_ptr(), m.len());
     2
 }

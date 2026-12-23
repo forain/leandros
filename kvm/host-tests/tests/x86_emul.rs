@@ -892,3 +892,73 @@ fn walk_env_mmio_classification() {
     assert_eq!(e.resume(&mut r, &mut env, 0), Outcome::Done);
     assert_eq!(r.rip, 0x7fff_000a);
 }
+
+/// REP strings on devices the kernel serves itself, driven like the vCPU loop does: every pass is short, the guest can go
+/// on from the registers after it, and no device value is lost or read twice.
+#[test]
+fn rep_on_kernel_devices_is_bounded_and_restartable() {
+    /// Pages below 0x10000 are RAM, the rest a device.
+    struct Dev { ram: Vec<u8> }
+    impl Env for Dev {
+        fn read(&mut self, l: u64, n: usize) -> MemRes<u64> {
+            if l >= 0x10000 { return MemRes::Io(l); }
+            let mut v = 0;
+            for i in 0..n { v |= (self.ram[l as usize + i] as u64) << (8 * i); }
+            MemRes::Ok(v)
+        }
+        fn write(&mut self, l: u64, n: usize, v: u64) -> MemRes<()> {
+            if l >= 0x10000 { return MemRes::Io(l); }
+            for i in 0..n { self.ram[l as usize + i] = (v >> (8 * i)) as u8; }
+            MemRes::Ok(())
+        }
+    }
+    let dev = 0x10_0000u64;
+    // (code, RSI, RDI, device accesses of an iteration)
+    for (code, rsi, rdi, per) in [
+        ("f3 ab", 0, dev, 1u64),          // STOS to the device
+        ("f3 a5", dev, 0x100, 1),         // MOVS device -> RAM
+        ("f3 a5", 0x100, dev, 1),         // MOVS RAM -> device
+        ("f3 a5", dev, dev + 0x10000, 2), // MOVS device -> device
+        ("f3 6f", 0x100, 0, 1),           // OUTS from RAM
+        ("f3 6f", dev, 0, 2),             // OUTS from the device
+    ] {
+        let mut env = Dev { ram: (0..0x10000u32).map(|i| (i * 7) as u8).collect() };
+        let mut r = Regs::new(CpuMode::Long);
+        let count = 1000u64;
+        (r.gpr[RCX], r.gpr[RSI], r.gpr[RDI], r.gpr[RDX], r.rip) = (count, rsi, rdi, 0x99, 0x5000);
+        let (mut reads, mut writes, mut last) = (Vec::new(), Vec::new(), 0u64);
+        let mut passes = 0;
+        loop {
+            passes += 1;
+            let mut e = Emul::decode(CpuMode::Long, &hex(code)).unwrap();
+            let mut b = KernelBudget::default();
+            let mut served = 0;
+            let mut o = e.run(&mut r, &mut env);
+            let end = loop {
+                match o {
+                    Outcome::Io(q) if b.stop_before(&q) => break false,
+                    Outcome::Io(q) => {
+                        if q.write { writes.push((q.addr, q.data)); } else { last = q.addr ^ 0x5a5a_0000; reads.push(q.addr); }
+                        o = e.resume(&mut r, &mut env, last);
+                        b.served(&q);
+                        served += 1;
+                    }
+                    Outcome::Done => break true,
+                    o => panic!("{code}: {o:?}"),
+                }
+            };
+            assert!(served <= MAX_KERNEL_ACCESSES + 1, "{code}: {served}");
+            if end { break; }
+            assert_eq!(r.rip, 0x5000, "{code}");
+        }
+        assert!(passes as u64 >= count * per / (MAX_KERNEL_ACCESSES as u64 + 1), "{code}: {passes}");
+        assert_eq!((r.gpr[RCX], r.rip), (0, 0x5002), "{code}");
+        // Every device address once and in order.
+        let want: Vec<u64> = (0..count).map(|i| dev + i * 4).collect();
+        if rsi == dev { assert_eq!(reads, want, "{code}"); } else { assert!(reads.is_empty()); }
+        assert_eq!(reads.len() + writes.len(), (count * per) as usize, "{code}");
+        if rsi == dev && !writes.is_empty() {
+            for (i, w) in writes.iter().enumerate() { assert_eq!(w.1 & 0xffff_ffff, (want[i] ^ 0x5a5a_0000) & 0xffff_ffff, "{code} {i}"); }
+        }
+    }
+}

@@ -1,0 +1,7 @@
+[package]
+name = "mntopts"
+version.workspace = true
+edition.workspace = true
+description = "fstab lines and mount option lists (no_std, no allocation); used by mount(8) and init"
+
+[dependencies]

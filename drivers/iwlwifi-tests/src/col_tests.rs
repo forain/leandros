@@ -79,7 +79,7 @@ fn mimo2_column_ladder_has_low_two_stream_mcs() {
     assert_eq!(t[0] & RATE_MCS_STBC, 0);
 }
 
-/// -77 dBm, the 'Anvara 5G' position: SISO MCS 0-3 deliver 75 %, MCS 4+
+/// -77 dBm, the 'HomeAP 5G' position: SISO MCS 0-3 deliver 75 %, MCS 4+
 /// under 45 %; two streams deliver well up to MCS 10.
 #[test]
 fn col_search_switches_to_mimo2_when_it_delivers_more() {
@@ -127,4 +127,51 @@ fn col_search_keeps_short_gi_when_it_delivers_as_well() {
     run(&mut c, &mut now, 60, 1, &chan);
     assert_eq!(c.cur_col(), Col { mimo: false, sgi: true }, "{}", c.summary(now));
     assert!(c.summary(now).contains("col SISO-SGI"));
+}
+
+/// Whichever column is in use fades by a fifth, so the other one always looks
+/// better at the next probe: the switches must thin out instead of repeating
+/// every search period.
+#[test]
+fn col_search_does_not_flip_between_equal_columns() {
+    let mut c = ctl(ANT_AB, None);
+    c.enable_col_search(true, false);
+    let mut now = 0;
+    let mut kept_at = Vec::new();
+    for _ in 0..600 {
+        let here = c.cur_col().sgi;
+        let probing = c.col_probe.is_some();
+        // the column we settled in, or came from while probing, is the faded one
+        let faded = if probing { !here } else { here };
+        let before = c.col_kept;
+        run(&mut c, &mut now, 1, 1, &|id| {
+            let base = if mcs(id) <= 3 { 900 } else { 200 };
+            if sgi(id) == faded { base * 4 / 5 } else { base }
+        });
+        if c.col_kept > before { kept_at.push(now); }
+    }
+    // Free running this is a switch every 10-15 s, about 45 in ten minutes.
+    assert!(c.col_kept >= 2, "the case must flip at all: {}", c.summary(now));
+    assert!(c.col_kept <= 12, "{} switches at {:?}", c.col_kept, kept_at);
+    let gap = |w: &[u64]| w[1] - w[0];
+    assert!(gap(&kept_at[kept_at.len() - 2..]) > 2 * gap(&kept_at[..2]), "{kept_at:?}");
+}
+
+/// The hold ends early when the column we moved to stops delivering.
+#[test]
+fn col_search_returns_early_when_the_new_column_breaks() {
+    let mut c = ctl(ANT_AB, None);
+    c.enable_col_search(false, true);
+    let mut now = 0;
+    let two = |id: u16| -> u64 { match mcs(id) { 0..=3 => 750, 4..=7 => 400, 8..=10 => 900, _ => 300 } };
+    while !(c.cur_col().mimo && c.col_probe.is_none()) {
+        run(&mut c, &mut now, 1, 1, &two);
+        assert!(now < 60_000, "{}", c.summary(now));
+    }
+    let moved = now;
+    let one = |id: u16| -> u64 { match mcs(id) { 0..=7 => 800, 8 => 300, _ => 50 } };
+    while c.cur_col().mimo || c.col_probe.is_some() {
+        run(&mut c, &mut now, 1, 1, &one);
+        assert!(now < moved + COL_HOLD_MS, "{}", c.summary(now));
+    }
 }

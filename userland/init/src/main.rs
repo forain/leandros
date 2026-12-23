@@ -27,6 +27,39 @@ const O_CLOEXEC: usize = 0x8_0000;
 
 const TIOCSCTTY: usize = 0x540E;
 
+/// `vhangup(2)`: end every descriptor on the caller's controlling terminal.
+/// SIGHUP, which it sends to the session leader, is ignored meanwhile.
+unsafe fn vhangup() {
+    #[cfg(target_arch = "x86_64")]
+    const NR_VHANGUP: usize = 153;
+    #[cfg(target_arch = "aarch64")]
+    const NR_VHANGUP: usize = 58;
+    // struct sigaction { handler, flags, restorer, mask }
+    let ign: [usize; 4] = [1, 0, 0, 0];
+    let mut old: [usize; 4] = [0; 4];
+    const SIGHUP: usize = 1;
+    syscall4(nr::RT_SIGACTION, SIGHUP, ign.as_ptr() as usize, old.as_mut_ptr() as usize, 8);
+    syscall0(NR_VHANGUP);
+    syscall4(nr::RT_SIGACTION, SIGHUP, old.as_ptr() as usize, 0, 8);
+}
+
+/// Before a login on the serial console: end whatever an earlier session
+/// still has open on it. A child takes the terminal and hangs it up; the
+/// stdio init and its services have is the system console and stays.
+unsafe fn console_hangup() {
+    let pid = fork();
+    if pid == 0 {
+        setsid();
+        ioctl(0, TIOCSCTTY, 1);
+        vhangup();
+        exit(0);
+    }
+    if pid > 0 {
+        let mut st = 0i32;
+        wait4(pid, &mut st, 0, core::ptr::null_mut());
+    }
+}
+
 // ── Text logins on VT 2..6 ───────────────────────────────────────────────────
 //
 // Each of /dev/tty2../dev/tty6 is a terminal of its own (servers/tty/src/vt.rs,
@@ -66,9 +99,18 @@ unsafe fn spawn_vt_login(n: u8) -> i32 {
         setsid();
         let path: [u8; 10] = [b'/', b'd', b'e', b'v', b'/', b't', b't', b'y', b'0' + n, 0];
         const O_RDWR: i32 = 2;
+        // As agetty does: root's again whatever the last session made of it,
+        // then hung up, so nothing of that session shares it with this one.
+        chown(path.as_ptr(), 0, 5); // group tty
+        chmod(path.as_ptr(), 0o620);
+        let old = open(path.as_ptr(), O_RDWR, 0);
+        if old < 0 { exit(1); }
+        ioctl(old, TIOCSCTTY, 1);
+        vhangup();
+        close(old);
         let fd = open(path.as_ptr(), O_RDWR, 0);
         if fd < 0 { exit(1); }
-        ioctl(fd, TIOCSCTTY, 0);
+        ioctl(fd, TIOCSCTTY, 1);
         for t in 0..3 { if fd != t { dup3(fd, t, 0); } }
         if fd > 2 { close(fd); }
         // agetty's issue line: which terminal this is.
@@ -135,6 +177,9 @@ unsafe fn reap_vt_login(pid: i32) -> bool {
 //
 // Protocol: one line, "poweroff", "reboot" or "halt"; one line back, "ok" (the
 // shutdown begins once the connection is closed) or "denied"/"invalid".
+// A fourth request, "session <pid>", changes nothing: "ok" when that process
+// belongs to the active local session, else "denied". The polkit service
+// (ports/sysbus) asks it for the actions Linux allows with `allow_active`.
 
 const INITCTL_PATH: &[u8] = b"/run/user/initctl\0";
 
@@ -188,9 +233,51 @@ unsafe fn initctl_listen() -> i32 {
     fd
 }
 
-/// Accept at most one pending request. Returns the action when an authorised
-/// request came in (after answering "ok" and closing the connection).
+/// A connection to the control socket whose request line is not complete yet.
+#[derive(Clone, Copy)]
+struct CtlClient { fd: i32, pid: u32, uid: u32, have_cred: bool, since: u64, buf: [u8; 32], n: usize }
+
+/// Waiting connections in all, and of one user; root's take the place of another user's.
+const CTL_CLIENTS: usize = 8;
+const CTL_PER_USER: usize = 2;
+/// A client writes its line right after connecting; a slow one gets this long.
+const CTL_WAIT_MS: u64 = 500;
+static mut CTL_PENDING: [Option<CtlClient>; CTL_CLIENTS] = [None; CTL_CLIENTS];
+
+/// Serve the control socket without ever waiting for a client. Returns the action when an
+/// authorised request came in (after answering "ok" and closing the connection).
 unsafe fn initctl_poll(ctl: i32, dm_pid: i32, login_pid: i32) -> Option<PowerAction> {
+    let pending = &mut *core::ptr::addr_of_mut!(CTL_PENDING);
+    for _ in 0..CTL_CLIENTS {
+        let Some(c) = ctl_accept(ctl) else { break };
+        let same = pending.iter().flatten().filter(|p| p.uid == c.uid).count();
+        let slot = match pending.iter().position(|p| p.is_none()) {
+            Some(i) if c.uid == 0 || same < CTL_PER_USER => i,
+            None if c.uid == 0 => pending.iter().position(|p| p.is_some_and(|p| p.uid != 0)).unwrap_or(0),
+            _ => { close(c.fd); continue; }
+        };
+        if let Some(old) = pending[slot].replace(c) { close(old.fd); }
+    }
+    for slot in pending.iter_mut() {
+        let Some(c) = slot else { continue };
+        let mut done = false;
+        while c.n < c.buf.len() && !done {
+            let r = read(c.fd, c.buf.as_mut_ptr().add(c.n), c.buf.len() - c.n);
+            if r < 0 { break; }
+            c.n += r as usize;
+            done = r == 0 || c.buf[..c.n].contains(&b'\n');
+        }
+        if done || c.n == c.buf.len() || monotonic_ms().saturating_sub(c.since) >= CTL_WAIT_MS {
+            let c = *c;
+            *slot = None;
+            let action = ctl_request(&c, dm_pid, login_pid);
+            if action.is_some() { return action; }
+        }
+    }
+    None
+}
+
+unsafe fn ctl_accept(ctl: i32) -> Option<CtlClient> {
     const SOCK_NONBLOCK: usize = 0x800;
     let c = syscall4(nr::ACCEPT4, ctl as usize, 0, 0, SOCK_NONBLOCK | O_CLOEXEC) as i32;
     if c < 0 { return None; }
@@ -201,31 +288,30 @@ unsafe fn initctl_poll(ctl: i32, dm_pid: i32, login_pid: i32) -> Option<PowerAct
     const SO_PEERCRED: usize = 17;
     let have_cred = syscall5(nr::GETSOCKOPT, c as usize, SOL_SOCKET, SO_PEERCRED,
                              cred.as_mut_ptr() as usize, &mut clen as *mut u32 as usize) == 0;
-    // The request line: the client writes it right after connecting; give a
-    // slow one up to 500 ms, never block init on it.
-    let mut buf = [0u8; 32];
-    let mut n = 0usize;
-    let mut tries = 0;
-    while n < buf.len() && tries < 50 {
-        let r = read(c, buf.as_mut_ptr().add(n), buf.len() - n);
-        if r > 0 {
-            n += r as usize;
-            if buf[..n].contains(&b'\n') { break; }
-            continue;
-        }
-        if r == 0 { break; }
-        tries += 1;
-        usleep(10_000);
-    }
-    let line = &buf[..n];
+    // Without credentials the caller counts as nobody.
+    let uid = if have_cred { cred[1] } else { u32::MAX };
+    Some(CtlClient { fd: c, pid: cred[0], uid, have_cred, since: monotonic_ms(), buf: [0; 32], n: 0 })
+}
+
+/// Answer a request line (possibly incomplete) and close the connection.
+unsafe fn ctl_request(client: &CtlClient, dm_pid: i32, login_pid: i32) -> Option<PowerAction> {
+    let (c, pid, uid, have_cred) = (client.fd, client.pid, client.uid, client.have_cred);
+    let line = &client.buf[..client.n];
     let line = match line.iter().position(|&b| b == b'\n') { Some(i) => &line[..i], None => line };
+    if let Some(pid) = line.strip_prefix(b"session ") {
+        let yes = !pid.is_empty() && pid.iter().all(|b| b.is_ascii_digit())
+            && parse_u32(pid).map_or(false, |p| in_active_session(p, dm_pid, login_pid));
+        let answer: &[u8] = if yes { b"ok\n" } else { b"denied\n" };
+        write(c, answer.as_ptr(), answer.len());
+        close(c);
+        return None;
+    }
     let action = match line {
         b"poweroff" => Some(PowerAction::PowerOff),
         b"reboot" => Some(PowerAction::Reboot),
         b"halt" => Some(PowerAction::Halt),
         _ => None,
     };
-    let (pid, uid) = (cred[0], cred[1]);
     let action = match action {
         Some(a) => a,
         None => {
@@ -292,6 +378,82 @@ unsafe fn in_local_session(pid: u32, dm_pid: i32, login_pid: i32) -> bool {
         if sid > 1 && is_login(sid) { return true; }
         p = ppid;
         depth += 1;
+    }
+    false
+}
+
+/// The VT the graphical login runs on (`XDG_VTNR` in ports/greetd/data/profile).
+const DM_VT: u32 = 1;
+
+/// The VT on the screen, or `None` when there are no VTs.
+unsafe fn foreground_vt() -> Option<u32> {
+    const VT_GETSTATE: usize = 0x5603;
+    const O_NOCTTY: i32 = 0o400;
+    let fd = open(b"/dev/tty0\0".as_ptr(), O_NOCTTY | O_CLOEXEC as i32, 0);
+    if fd < 0 { return None; }
+    // struct vt_stat { unsigned short v_active, v_signal, v_state; }
+    let mut st = [0u16; 3];
+    let r = syscall3(nr::IOCTL, fd as usize, VT_GETSTATE, st.as_mut_ptr() as usize);
+    close(fd);
+    if r == 0 { Some(st[0] as u32) } else { None }
+}
+
+/// True when `pid` belongs to a local session (`in_local_session`) that is active, which for logind means: its VT is on the
+/// screen. The serial console has no VT and is always active.
+///
+/// The desktop starts programs detached: their parent is init and their session is their own, so nothing links them to their
+/// login. polkit has the same case with the services of `systemd --user` and takes the user's graphical session then; so does
+/// this, when the topmost ancestor belongs to the user (what came through sshd or another service has root's there).
+unsafe fn in_active_session(pid: u32, dm_pid: i32, login_pid: i32) -> bool {
+    let shown = |vt: u32| foreground_vt().map_or(true, |v| v == vt);
+    let dm = |p: u32| dm_pid > 0 && p == dm_pid as u32;
+    let Some(uid) = proc_uid(pid) else { return false };
+    let mut p = pid;
+    for _ in 0..64 {
+        let Some((_state, ppid, _pgid, sid)) = proc_stat(p) else { return false };
+        for q in [p, sid] {
+            if dm(q) { return shown(DM_VT); }
+            if login_pid > 0 && q == login_pid as u32 { return true; }
+            let vts = &*core::ptr::addr_of!(VT_LOGIN_PID);
+            if let Some(i) = vts.iter().position(|&v| v > 0 && v as u32 == q) {
+                return shown(VT_LOGIN_FIRST as u32 + i as u32);
+            }
+        }
+        if ppid <= 1 { break; }
+        p = ppid;
+    }
+    if dm_pid <= 0 || proc_uid(p) != Some(uid) || proc_stat(p).map_or(true, |s| s.1 != 1) || !shown(DM_VT) { return false; }
+    // Is the user logged in graphically: is one of the display manager's descendants theirs?
+    let fd = open(b"/proc\0".as_ptr(), O_RDONLY, 0);
+    if fd < 0 { return false; }
+    #[repr(align(8))]
+    struct Buf([u8; 2048]);
+    let mut buf = Buf([0; 2048]);
+    let mut found = false;
+    while !found {
+        let n = syscall3(nr::GETDENTS64, fd as usize, buf.0.as_mut_ptr() as usize, buf.0.len()) as isize;
+        if n <= 0 { break; }
+        let mut rest = &buf.0[..n as usize];
+        // struct linux_dirent64 { u64 ino; s64 off; u16 reclen; u8 type; char name[]; }
+        while rest.len() > 19 && !found {
+            let len = u16::from_ne_bytes([rest[16], rest[17]]) as usize;
+            if len <= 19 || len > rest.len() { break; }
+            let name = &rest[19..len];
+            let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+            rest = &rest[len..];
+            found = parse_u32(name).map_or(false, |q| proc_uid(q) == Some(uid) && descends(q, &dm));
+        }
+    }
+    close(fd);
+    found
+}
+
+/// One of `pid` and its ancestors is `of`.
+unsafe fn descends(pid: u32, of: &dyn Fn(u32) -> bool) -> bool {
+    let mut p = pid;
+    for _ in 0..64 {
+        if of(p) { return true; }
+        match proc_stat(p) { Some((_, up, _, _)) if up > 1 => p = up, _ => return false }
     }
     false
 }
@@ -447,7 +609,10 @@ unsafe fn shutdown_system(action: PowerAction, ctl: i32) -> ! {
     write_str(" ms\n");
 
     // 3. sync, then unmount every other f2fs volume and remount / read-only
-    //    (each commits a clean-unmount checkpoint).
+    //    (each commits a clean-unmount checkpoint). Forced: a file that is
+    //    still open or mapped for writing (a process that survived SIGKILL) must not
+    //    leave the volume unclean.
+    const FORCE_RO: &[u8] = b"f2fs_ro=force\0";
     write_str("[init] Syncing filesystems...\n");
     syscall0(nr::SYNC);
     let count = leandros_libc::devinfo::mounts_count();
@@ -461,7 +626,7 @@ unsafe fn shutdown_system(action: PowerAction, ctl: i32) -> ! {
         path[..mp.len()].copy_from_slice(mp);
         if mp == b"/" {
             write_str("[init] Remounting / read-only\n");
-            if syscall5(nr::MOUNT, 0, path.as_ptr() as usize, 0, MS_REMOUNT | MS_RDONLY, 0) < 0 {
+            if syscall5(nr::MOUNT, 0, path.as_ptr() as usize, 0, MS_REMOUNT | MS_RDONLY, FORCE_RO.as_ptr() as usize) < 0 {
                 write_str("[init] WARNING: remount of / read-only failed\n");
             }
         } else {
@@ -469,7 +634,7 @@ unsafe fn shutdown_system(action: PowerAction, ctl: i32) -> ! {
             out_bytes(&mp[..mp.len()]);
             write_str("\n");
             if syscall2(nr::UMOUNT2, path.as_ptr() as usize, 0) < 0 {
-                syscall5(nr::MOUNT, 0, path.as_ptr() as usize, 0, MS_REMOUNT | MS_RDONLY, 0);
+                syscall5(nr::MOUNT, 0, path.as_ptr() as usize, 0, MS_REMOUNT | MS_RDONLY, FORCE_RO.as_ptr() as usize);
             }
         }
     }
@@ -761,9 +926,9 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     // Alt-Del goes to init as SIGINT from now on, as every Linux init asks.
     let ctl = initctl_listen();
     syscall4(nr::REBOOT, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_CAD_OFF, 0);
-    // `thermal.test_noinit=1` (test knob): init ignores SIGUSR2 so the kernel's fallback power-off is exercised.
+    // `thermal.test_noinit=1` (test knob): init ignores SIGUSR2 and a critical battery, so the kernel's fallback power-off is exercised.
     let usr2_ignored = cmdline_has(b"thermal.test_noinit=1");
-    if usr2_ignored { write_str("[init] thermal.test_noinit=1: ignoring SIGUSR2\n"); }
+    if usr2_ignored { write_str("[init] thermal.test_noinit=1: ignoring SIGUSR2 and the battery\n"); }
     loop {
         if !usr2_ignored && sigusr2_pending() {
             write_str("[init] SIGUSR2 from the kernel (critical temperature or battery): power-off\n");
@@ -774,7 +939,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
                 shutdown_system(action, ctl);
             }
         }
-        battery_tick(ctl);
+        if !usr2_ignored { battery_tick(ctl); }
         let mut status = 0i32;
         // WNOHANG and a short sleep instead of a blocking wait4, so the
         // memory-pressure guard gets to run while nothing exits.
@@ -1045,11 +1210,11 @@ unsafe fn esp_boot_hook() {
 /// Run `/usr/sbin/shadowfix` (rewrites only short shadow lines, atomically,
 /// idempotent) and wait for it, killing it after 10 s (non-blocking waits only). Missing = nothing to do.
 unsafe fn shadow_fix() {
-    // An `apk upgrade linux-pam` on the live root reinstalls unix_chkpwd as
-    // Alpine ships it (2755 root:shadow); our shadow is 0600 root:root, so a
-    // non-root caller could no longer verify its own password. Restore the
-    // image arrangement (setuid root, 4755) every boot; chown first, it
-    // clears the setuid bit.
+    // Alpine's linux-pam installs unix_chkpwd 2755 root:shadow, on an `apk
+    // upgrade` of the live root too (linux-pam-leandros has the right mode).
+    // Our shadow is 0600 root:root, so a non-root caller could no longer
+    // verify its own password. Restore the image arrangement (setuid root,
+    // 4755) every boot; chown first, it clears the setuid bit.
     const CHK: &[u8] = b"/usr/sbin/unix_chkpwd\0";
     if exists(CHK) {
         chown(CHK.as_ptr(), 0, 0);
@@ -1125,8 +1290,9 @@ unsafe fn bt_services() {
     if BT_STARTED || !exists(b"/dev/hci0\0") { return; }
     BT_STARTED = true;
     if !exists(BTD_PATH) || cmdline_has(b"bt=0") { return; }
-    write_str("starting btd and bthid (/dev/hci0 is up)\n");
-    daemon_start(0);
+    write_str("Bluetooth: /dev/hci0 is up\n");
+    // Not when runit owns it.
+    if daemon_wanted(0) && DAEMONS[0].pid <= 0 { daemon_start(0); }
     // bthid may already be running (started without /dev/hci0, see
     // `start_bthid_early`).
     if daemon_wanted(1) && DAEMONS[1].pid <= 0 { daemon_start(1); }
@@ -1152,6 +1318,7 @@ const DAEMON_NAMES: [&str; NDAEMONS] = ["btd", "bthid", "netctl watch", "utmpd",
 static mut DAEMONS: [Daemon; NDAEMONS] = [Daemon { pid: 0, started: 0, quick: 0, respawn_at: 0 }; NDAEMONS];
 
 unsafe fn daemon_wanted(k: usize) -> bool {
+    if svc_owns_daemon(k) { return false; }
     match k {
         0 => exists(BTD_PATH) && exists(b"/dev/hci0\0") && !cmdline_has(b"bt=0"),
         1 => exists(BTHID_PATH) && !cmdline_has(b"bt=0") && !cmdline_has(b"bthid=0"),
@@ -1167,10 +1334,27 @@ unsafe fn daemon_wanted(k: usize) -> bool {
 
 const RUNSVDIR_PATH: &[u8] = b"/usr/sbin/runsvdir\0";
 
-/// Does runit own sshd this boot? True when runsvdir is wanted and /etc/service/sshd has a run script and
-/// no `down` file; init then does not start sshd itself (an image without runit keeps the built-in path).
+/// Does runit own a service this boot? True when runsvdir is wanted and the service has a run script and no
+/// `down` file; init then does not start the daemon itself (an image without runit keeps the built-in path).
+unsafe fn svc_owns(run: &[u8], down: &[u8]) -> bool {
+    daemon_wanted(6) && exists(run) && !exists(down)
+}
+
 unsafe fn svc_owns_sshd() -> bool {
-    daemon_wanted(6) && exists(b"/etc/service/sshd/run\0") && !exists(b"/etc/service/sshd/down\0")
+    svc_owns(b"/etc/service/sshd/run\0", b"/etc/service/sshd/down\0")
+}
+
+/// The same for the daemons of `DAEMONS` (never for runsvdir itself).
+unsafe fn svc_owns_daemon(k: usize) -> bool {
+    match k {
+        0 => svc_owns(b"/etc/service/btd/run\0", b"/etc/service/btd/down\0"),
+        1 => svc_owns(b"/etc/service/bthid/run\0", b"/etc/service/bthid/down\0"),
+        2 => svc_owns(b"/etc/service/netctl-watch/run\0", b"/etc/service/netctl-watch/down\0"),
+        3 => svc_owns(b"/etc/service/utmpd/run\0", b"/etc/service/utmpd/down\0"),
+        4 => svc_owns(b"/etc/service/klogpersist/run\0", b"/etc/service/klogpersist/down\0"),
+        5 => svc_owns(b"/etc/service/wdtd/run\0", b"/etc/service/wdtd/down\0"),
+        _ => false,
+    }
 }
 
 unsafe fn daemon_start(k: usize) {
@@ -1580,7 +1764,8 @@ unsafe fn sweep_strays(login_pid: i32, logger_pid: i32) {
 /// reparented it to init: `nohup job &` over ssh is orphaned as soon as its
 /// session closes, and `sweep_strays` used to SIGKILL it (with nothing in
 /// klog) the next time greetd exited, e.g. a migration script that stops the
-/// desktop and then runs a long `dd` (openbugs #89, lane ddkill).
+/// desktop and then runs a long `dd` (openbugs #89, lane ddkill). Only good for
+/// that sweep: a process chooses its own environment (see `spared_for_sshd`).
 unsafe fn from_ssh(pid: u32) -> bool {
     static mut ENV_BUF: [u8; 16384] = [0; 16384];
     let mut path = [0u8; 32];
@@ -1641,6 +1826,19 @@ unsafe fn proc_tgid(pid: u32) -> Option<u32> {
     let v: &[u8] = &line[5..];
     let start = v.iter().position(|&b| b != b'\t' && b != b' ')?;
     parse_u32(&v[start..])
+}
+
+/// The real uid from `/proc/<pid>/status` (`Uid:`).
+unsafe fn proc_uid(pid: u32) -> Option<u32> {
+    let mut path = [0u8; 32];
+    let mut p = 0;
+    for &b in b"/proc/" { path[p] = b; p += 1; }
+    p += fmt_u32(&mut path[p..], pid);
+    for &b in b"/status\0" { path[p] = b; p += 1; }
+    let mut buf = [0u8; 512];
+    let n = read_file(&path[..p], &mut buf);
+    let line = buf[..n].split(|&b| b == b'\n').find(|l| l.starts_with(b"Uid:"))?;
+    parse_u32(line[4..].split(|b| b.is_ascii_whitespace()).find(|f| !f.is_empty())?)
 }
 
 /// `/proc/nvrm_state` (absent | probing | ready | failed) equals `want`.
@@ -1734,10 +1932,11 @@ fn fmt_u32(out: &mut [u8], mut n: u32) -> usize {
 /// Fork the serial getty: a fresh session running /bin/login. Returns the
 /// child's pid, or -1 if the fork failed.
 unsafe fn spawn_login() -> i32 {
+    console_hangup();
     let pid = fork();
     if pid == 0 {
         run_session();
-        // run_session only returns if both execve attempts failed.
+        // run_session only returns if it could start nothing.
         exit(1);
     } else if pid < 0 {
         write_str("ERROR: fork failed in getty loop\n");
@@ -2039,7 +2238,11 @@ const MEM_GUARD_MAX_VICTIMS: u32 = 3;
 /// Executables killed only when nothing else in the session is left to
 /// pick: the compositor (every client dies with it) and greetd's own
 /// processes (the session worker; killing it ends the whole login).
-const MEM_GUARD_LAST: &[&[u8]] = &[b"cosmic-comp", b"greetd", b"sshd"];
+const MEM_GUARD_LAST: &[&[u8]] = &[b"cosmic-comp", b"greetd"];
+
+/// The program a remote login starts (its shell) is spared up to this size, so that the login stays
+/// usable; what the shell starts is not.
+const MEM_GUARD_SHELL_KIB: u64 = 64 << 10;
 
 /// Relieve memory pressure before the kernel's allocator fails under
 /// everything, the way the kernel OOM killer and systemd-oomd do.
@@ -2047,8 +2250,8 @@ const MEM_GUARD_LAST: &[&[u8]] = &[b"cosmic-comp", b"greetd", b"sshd"];
 /// When MemAvailable stays below the floor for `MEM_GUARD_PERSIST_MS`,
 /// the guard SIGKILLs the one process with the largest resident set
 /// (`/proc/<pid>/statm`) among those that belong to the graphical side:
-/// everything except init, the serial login's session, the log writer and
-/// greetd itself, with the compositor and greetd's session worker taken
+/// everything except init, the serial and VT logins' sessions, the log writer,
+/// sshd and the shells it starts, and greetd itself, with the compositor and greetd's session worker taken
 /// only if nothing else is left. It names the victim on the console and in
 /// greetd.log. If memory is still low after `MEM_GUARD_MAX_VICTIMS` such
 /// kills (or there is nothing to pick), it falls back to killing greetd,
@@ -2165,17 +2368,67 @@ unsafe fn pick_victim(dm_pid: i32, login_pid: i32, logger_pid: i32) -> Option<Vi
         if cur == me || cur as i32 == login_pid || cur as i32 == logger_pid || cur as i32 == dm_pid {
             continue;
         }
-        let (state, _ppid, _pgid, sid) = match proc_stat(cur) { Some(v) => v, None => continue };
+        let (state, ppid, _pgid, sid) = match proc_stat(cur) { Some(v) => v, None => continue };
         if state == b'Z' || login_sid == Some(sid) || is_vt_session(sid) { continue; }
         let rss_kib = match proc_rss_kib(cur) { Some(r) if r > 0 => r, _ => continue };
-        if from_ssh(cur) { continue; }
+        if spared_for_sshd(cur, ppid, rss_kib) { continue; }
         let mut v = Victim { pid: cur, rss_kib, comm: [0; 16], comm_len: 0 };
         v.comm_len = proc_comm(cur, &mut v.comm);
-        let is_last = MEM_GUARD_LAST.iter().any(|n| &v.comm[..v.comm_len] == *n);
+        let is_last = MEM_GUARD_LAST.iter().any(|n| &v.comm[..v.comm_len] == *n) && is_system_program(cur);
         let slot = if is_last { &mut best_last } else { &mut best };
         if slot.as_ref().map_or(true, |b| rss_kib > b.rss_kib) { *slot = Some(v); }
     }
     best.or(best_last)
+}
+
+/// sshd itself, or the shell of a remote login. Decided by the executable, the owner and the parent:
+/// environment and name are the process's own choice.
+unsafe fn spared_for_sshd(pid: u32, ppid: u32, rss_kib: u64) -> bool {
+    let root_sshd = |p: u32| p > 1 && is_sshd(p) && proc_ruid(p) == Some(0);
+    root_sshd(pid) || (root_sshd(ppid) && (is_sshd(pid) || rss_kib <= MEM_GUARD_SHELL_KIB))
+}
+
+unsafe fn is_sshd(pid: u32) -> bool {
+    let mut buf = [0u8; 128];
+    let n = proc_exe(pid, &mut buf);
+    // The kernel adds " (deleted)" after an update replaced the file.
+    buf[..n] == *b"/usr/sbin/sshd" || buf[..n].starts_with(b"/usr/sbin/sshd (")
+}
+
+/// The executable is in a directory only root can write to, or cannot be told.
+unsafe fn is_system_program(pid: u32) -> bool {
+    let mut buf = [0u8; 128];
+    let n = proc_exe(pid, &mut buf);
+    n == 0 || [&b"/bin/"[..], b"/sbin/", b"/usr/bin/", b"/usr/sbin/", b"/usr/libexec/"].iter().any(|d| buf[..n].starts_with(d))
+}
+
+/// The target of `/proc/<pid>/exe`; 0 when it cannot be read.
+unsafe fn proc_exe(pid: u32, out: &mut [u8]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    const READLINKAT: usize = 267;
+    #[cfg(not(target_arch = "x86_64"))]
+    const READLINKAT: usize = 78;
+    const AT_FDCWD: usize = -100isize as usize;
+    let mut path = [0u8; 32];
+    let mut p = 0;
+    for &b in b"/proc/" { path[p] = b; p += 1; }
+    p += fmt_u32(&mut path[p..], pid);
+    for &b in b"/exe\0" { path[p] = b; p += 1; }
+    let r = syscall4(READLINKAT, AT_FDCWD, path.as_ptr() as usize, out.as_mut_ptr() as usize, out.len());
+    if r > 0 { r as usize } else { 0 }
+}
+
+/// The real uid from `/proc/<pid>/status` (`Uid:`).
+unsafe fn proc_ruid(pid: u32) -> Option<u32> {
+    let mut path = [0u8; 32];
+    let mut p = 0;
+    for &b in b"/proc/" { path[p] = b; p += 1; }
+    p += fmt_u32(&mut path[p..], pid);
+    for &b in b"/status\0" { path[p] = b; p += 1; }
+    let mut buf = [0u8; 1024];
+    let n = read_file(&path[..p], &mut buf);
+    let line = buf[..n].split(|&b| b == b'\n').find(|l| l.starts_with(b"Uid:"))?;
+    parse_u32(line[4..].split(|&b| b == b' ' || b == b'\t').find(|f| !f.is_empty())?)
 }
 
 /// Resident set of `pid` in KiB (`/proc/<pid>/statm` field 2, pages).
@@ -2252,18 +2505,24 @@ unsafe fn write_pid_file(pid: u32) {
 }
 
 /// Runs in the forked child: become a session leader, claim the console as
-/// the controlling tty, then exec login (falling back to the raw shell so a
-/// broken image still boots).
+/// the controlling tty, then exec login. `init.shell=1` on the kernel command
+/// line starts a root shell instead when that fails, to repair an image without
+/// a working login; without it nobody gets in unasked.
 unsafe fn run_session() {
     setsid();
-    ioctl(0, TIOCSCTTY, 0);
+    ioctl(0, TIOCSCTTY, 1);
 
     let path = b"/bin/login\0";
     let argv: [*const u8; 2] = [path.as_ptr(), core::ptr::null()];
     let envp: [*const u8; 1] = [core::ptr::null()];
     execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
 
-    write_str("ERROR: execve /bin/login failed, falling back to /bin/shell\n");
+    if !cmdline_has(b"init.shell=1") {
+        write_str("ERROR: execve /bin/login failed (init.shell=1 on the kernel command line gives a root shell)\n");
+        usleep(5_000_000);
+        return;
+    }
+    write_str("ERROR: execve /bin/login failed, starting /bin/shell (init.shell=1)\n");
     let path = b"/bin/shell\0";
     let argv: [*const u8; 2] = [path.as_ptr(), core::ptr::null()];
     execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
@@ -2598,57 +2857,56 @@ unsafe fn mount_root() -> bool {
     }
 }
 
-/// Read `/etc/fstab` and mount every entry except the root ("/") one, which
-/// the hardcoded bootstrap mount above already handled. A failed mount only
-/// warns (whether or not it says `nofail`): init must reach a login prompt
-/// with or without the data disk.
+/// Mount what `/etc/fstab` lists, with its options, in the order of the lines as `mount -a` does: a bind mount or an
+/// overlay may need any earlier one, which its own mount point does not show. The root is mounted already (see the
+/// bootstrap mount above): when its entry asks for more than `rw`, it is remounted with that. Left out: `noauto`, swap, and `_netdev` (there is no network yet: `mount -a -O _netdev`
+/// once there is). A failed mount only warns (whether or not it says `nofail`): init must reach a login prompt with or
+/// without the data disk. Helpers (`/sbin/mount.<type>`) are not run here.
 unsafe fn mount_from_fstab() {
-    let fd = open(b"/etc/fstab\0".as_ptr(), O_RDONLY, 0);
-    if fd < 0 {
-        return;
-    }
-    let mut buf = [0u8; 4096];
-    let n = read(fd, buf.as_mut_ptr(), buf.len());
-    close(fd);
-    if n <= 0 {
-        return;
-    }
-    let content = core::str::from_utf8(&buf[..n as usize]).unwrap_or("");
-
-    for line in content.lines() {
-        let entry = match leandros_libc::fstab::parse_line(line) {
-            Some(e) => e,
-            None => continue,
+    use leandros_libc::fstab::{self, ms, user, Line, Parsed};
+    static mut TEXT: [u8; 65536] = [0; 65536];
+    let content = match fstab::read_text(b"/etc/fstab\0".as_ptr(), &mut *core::ptr::addr_of_mut!(TEXT)) {
+        Some(t) => t,
+        None => {
+            // ENOENT: no table, nothing to do.
+            if leandros_libc::get_errno() != 2 { write_str("WARNING: /etc/fstab cannot be used (unreadable, not text, or over 64 KiB)\n"); }
+            return;
+        }
+    };
+    for (line, entry) in fstab::entries(content) {
+        let entry = match entry {
+            Line::Entry(e) => e,
+            Line::Skip => continue,
+            Line::Bad(why) => { write_str("WARNING: /etc/fstab: "); write_str(why); write_str(": "); write_str(line); write_str("\n"); continue; }
         };
-        if entry.mountpoint() == "/" {
+        let mut p = Parsed::default();
+        if let Err(e) = p.add(entry.options.bytes()) {
+            write_str("WARNING: /etc/fstab: "); write_str(entry.mountpoint.as_str()); write_str(": "); write_str(e.text()); write_str(", not mounted\n");
             continue;
         }
-
-        write_str("Mounting ");
-        write_str(entry.device());
-        write_str(" at ");
-        write_str(entry.mountpoint());
-        write_str(" (");
-        write_str(entry.fstype());
-        write_str(")...\n");
-
-        let mut mp_buf = [0u8; 65];
-        let mp = entry.mountpoint();
-        mp_buf[..mp.len()].copy_from_slice(mp.as_bytes());
-        mkdir(mp_buf.as_ptr(), 0o755);
-
-        let mut dev_buf = [0u8; 65];
-        let dev = entry.device();
-        dev_buf[..dev.len()].copy_from_slice(dev.as_bytes());
-
-        let mut fst_buf = [0u8; 65];
-        let fst = entry.fstype();
-        fst_buf[..fst.len()].copy_from_slice(fst.as_bytes());
-
-        let r = mount(dev_buf.as_ptr(), mp_buf.as_ptr(), fst_buf.as_ptr(), 0, core::ptr::null());
-        if r < 0 {
-            let nofail = entry.options().split(',').any(|o| o == "nofail");
-            write_str(if nofail { "  WARNING: mount failed (nofail, continuing)\n" }
+        if entry.mountpoint.bytes() == b"/" {
+            if p.flags == 0 { continue; }
+            p.flags = (p.flags & !ms::BIND) | ms::REMOUNT;
+            write_str("Remounting / with the options of /etc/fstab (");
+            write_str(entry.options.as_str());
+            write_str(")\n");
+        } else {
+            if p.user & (user::NOAUTO | user::NETDEV) != 0 { continue; }
+            write_str("Mounting ");
+            write_str(entry.device.as_str());
+            write_str(" at ");
+            write_str(entry.mountpoint.as_str());
+            write_str(" (");
+            write_str(entry.fstype.as_str());
+            write_str(")...\n");
+            mkdir(entry.mountpoint.as_ptr(), 0o755);
+        }
+        // `loop`: a loop device on the file, open until the mount is done.
+        let root = entry.mountpoint.bytes() == b"/";
+        let file = if root { Ok(None) } else { leandros_libc::loopdev::for_mount(entry.device.as_ptr(), &mut p) };
+        let source = match &file { Ok(Some(a)) => a.dev.as_ptr(), _ => entry.device.as_ptr() };
+        if file.is_err() || fstab::mount_steps(source, entry.mountpoint.as_ptr(), entry.fstype.bytes(), &p) != 0 {
+            write_str(if p.user & user::NOFAIL != 0 { "  WARNING: mount failed (nofail, continuing)\n" }
                       else { "  WARNING: mount failed\n" });
         }
     }

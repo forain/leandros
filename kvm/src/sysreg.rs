@@ -4,7 +4,7 @@
 //! Errors are positive errno values (ENOENT, EINVAL); the ioctl layer negates.
 
 use crate::abi::{self, coreregs, decode_reg, sys, RegId, RegSize};
-use crate::hw::{HostRegs, VcpuHw};
+use crate::hw::{HostRegs, VcpuHw, HCR_TVM};
 
 pub const ENOENT: i32 = 2;
 pub const EINVAL: i32 = 22;
@@ -251,8 +251,9 @@ pub fn sanitize_id_mte(id: u64, host_val: u64, mte: bool) -> u64 {
         (6, _) => v = 0,
         // ID_AA64MMFR0: no FGT, no ECV.
         (7, 0) => v = clr(v, 63, 56),
-        // ID_AA64MMFR1: no TWED, HCX, TIDCP1.
+        // ID_AA64MMFR1: no LORegions, TWED, HCX, TIDCP1.
         (7, 1) => {
+            v = clr(v, 19, 16);
             v = clr(v, 35, 32);
             v = clr(v, 43, 40);
             v = clr(v, 55, 52);
@@ -501,10 +502,15 @@ pub fn set_one(hw: &mut VcpuHw, id: u64, val: Val) -> Result<(), i32> {
 
 // ------------------------------------------------------------- trapped MSR/MRS
 
+/// SCTLR_EL1.M and .C: MMU and data caches on.
+const SCTLR_M_C: u64 = 1 | 1 << 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrapResult {
     /// Emulated; the guest pc was advanced past the instruction.
     Handled,
+    /// Emulated like `Handled`, and the caller must clean and invalidate the guest's memory from the data caches.
+    FlushMemory,
     /// Inject an UNDEF (synchronous exception) into the guest.
     Undef,
 }
@@ -522,6 +528,19 @@ pub fn trap(hw: &mut VcpuHw, iss: u32) -> TrapResult {
     let enc = abi::sysreg_enc(op0 as u64, op1 as u64, crn as u64, crm as u64, op2 as u64);
     let id = abi::KVM_REG_ARM64 | ((RegSize::U64 as u64) << abi::KVM_REG_SIZE_SHIFT) | abi::KVM_REG_ARM64_SYSREG | enc;
     let e5 = (op0, op1, crn, crm, op2);
+
+    // DC ISW/CSW/CISW, and the tag forms for an MTE guest. A cache operation by set and way cannot be carried out for a
+    // guest (it reaches one CPU's caches only); what it is used for is to clean everything before the caches go off or on.
+    // So the first one cleans all guest memory, and from then on writes of the stage 1 controls trap until the caches are
+    // on: a change of the cache state cleans once more (Linux `kvm_set_way_flush`, `kvm_toggle_cache`).
+    if !read && (op0, op1, crn) == (1, 0, 7) && matches!(crm, 6 | 10 | 14) && (op2 == 2 || (matches!(op2, 4 | 6) && hw.mte.en != 0)) {
+        hw.pc = hw.pc.wrapping_add(4);
+        if hw.hcr & HCR_TVM != 0 { return TrapResult::Handled; }
+        hw.hcr |= HCR_TVM;
+        return TrapResult::FlushMemory;
+    }
+    let caches_on = |hw: &VcpuHw| hw.el1.sctlr & SCTLR_M_C == SCTLR_M_C;
+    let were_on = caches_on(hw);
 
     // Result of a read, or None for UNDEF; for writes Some(0) on accept.
     let wval = if rt == 31 { 0 } else { hw.gp[rt] };
@@ -544,11 +563,14 @@ pub fn trap(hw: &mut VcpuHw, iss: u32) -> TrapResult {
     } else if e5 == (2, 0, 1, 1, 4) {
         // OSLSR_EL1: OS lock model implemented, not locked
         if read { Some(0x8) } else { None }
+    } else if op0 == 2 && op1 == 1 {
+        // trace unit (CPTR_EL2.TTA): DFR0.TraceVer is hidden
+        None
     } else if op0 == 2 || e5 == (3, 0, 1, 0, 1) {
         // external debug registers and ACTLR_EL1: RAZ/WI
         Some(0)
     } else {
-        // PMU (crn 9), AMU, SPE, everything unknown: UNDEF
+        // PMU (crn 9), AMU, SPE, trace filter, RAS error records, LORegions, PAuth keys, everything unknown: UNDEF
         None
     };
     match out {
@@ -558,6 +580,11 @@ pub fn trap(hw: &mut VcpuHw, iss: u32) -> TrapResult {
                 hw.gp[rt] = v;
             }
             hw.pc = hw.pc.wrapping_add(4);
+            if !read && hw.hcr & HCR_TVM != 0 {
+                let on = caches_on(hw);
+                if on { hw.hcr &= !HCR_TVM; }
+                if on != were_on { return TrapResult::FlushMemory; }
+            }
             TrapResult::Handled
         }
     }

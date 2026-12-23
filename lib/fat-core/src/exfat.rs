@@ -377,7 +377,15 @@ impl<D: BlockDev> ExfatVolume<D> {
         read_stream_hint(self, s, off, buf, hint)
     }
     pub fn read_dir<'a>(&'a self, dir: &Stream) -> ExfatDirIter<'a, D> {
-        ExfatDirIter { slots: Slots::new(self, *dir), pending: None, fused: false, skipped: 0 }
+        ExfatDirIter { slots: Slots::new(self, *dir), pending: None, idx: 0, fused: false, skipped: 0 }
+    }
+    /// The directory whose clusters are `ext` (see `Slots::over`).
+    pub fn read_dir_over<'a>(&'a self, ext: &'a ExtMap) -> ExfatDirIter<'a, D> {
+        ExfatDirIter { slots: Slots::over(self, ext), pending: None, idx: 0, fused: false, skipped: 0 }
+    }
+    /// The allocation bitmap.
+    pub fn bitmap(&self) -> &Stream {
+        &self.bitmap
     }
     pub fn lookup(&self, dir: &Stream, name: &[u16]) -> Result<Option<DirEntry>> {
         for e in self.read_dir(dir) {
@@ -398,14 +406,18 @@ impl<D: BlockDev> ExfatVolume<D> {
         }
         Ok(b[0] >> (i % 8) & 1 != 0)
     }
-    /// Number of allocated clusters according to the bitmap.
+    /// Number of allocated clusters according to the bitmap. Reads as much of it as the volume has clusters, whatever its length says.
     pub fn count_allocated(&self) -> Result<u64> {
         let total = self.g.cluster_count as u64;
         let mut buf = [0u8; 4096];
         let mut off = 0u64;
         let mut n = 0u64;
-        while off < self.bitmap.len {
-            let got = read_stream(self, &self.bitmap, off, &mut buf)?;
+        let len = self.bitmap.len.min(total.div_ceil(8));
+        let mut hint = Hint::default();
+        while off < len {
+            let want = (len - off).min(buf.len() as u64) as usize;
+            let part = buf.get_mut(..want).ok_or(Error::OutOfRange)?;
+            let got = read_stream_hint(self, &self.bitmap, off, part, &mut hint)?;
             if got == 0 {
                 return Err(Error::ChainShort);
             }
@@ -464,7 +476,9 @@ impl<D: BlockDev> Volume for ExfatVolume<D> {
 
 pub struct ExfatDirIter<'a, D: BlockDev> {
     slots: Slots<'a, ExfatVolume<D>>,
-    pending: Option<(u64, [u8; 32])>,
+    pending: Option<(u64, [u8; 32], u32)>,
+    /// Index of the slot `pull` returned last.
+    idx: u32,
     fused: bool,
     /// Entry sets that were skipped as damaged.
     pub skipped: u32,
@@ -473,8 +487,15 @@ pub struct ExfatDirIter<'a, D: BlockDev> {
 impl<'a, D: BlockDev> ExfatDirIter<'a, D> {
     fn pull(&mut self) -> Result<Option<(u64, [u8; 32])>> {
         match self.pending.take() {
-            Some(x) => Ok(Some(x)),
-            None => self.slots.next_slot(),
+            Some((q, s, i)) => {
+                self.idx = i;
+                Ok(Some((q, s)))
+            }
+            None => {
+                let r = self.slots.next_slot();
+                self.idx = self.slots.index();
+                r
+            }
         }
     }
 
@@ -490,6 +511,7 @@ impl<'a, D: BlockDev> ExfatDirIter<'a, D> {
             if p[0] != 0x85 {
                 continue; // bitmap, upcase, label, deleted, stray secondary, anything else
             }
+            let slot = self.idx;
             let sc = p[1] as usize;
             if !(2..=18).contains(&sc) {
                 self.skipped += 1;
@@ -509,7 +531,7 @@ impl<'a, D: BlockDev> ExfatDirIter<'a, D> {
                         let t = s[0];
                         if t == 0 || t & 0xc0 == 0x80 {
                             // end marker or the next primary entry: the set is cut short
-                            self.pending = Some((q, s));
+                            self.pending = Some((q, s, self.idx));
                             aborted = true;
                             break;
                         }
@@ -526,14 +548,14 @@ impl<'a, D: BlockDev> ExfatDirIter<'a, D> {
                 self.skipped += 1;
                 continue;
             }
-            match self.make_entry(pos, &set[..(sc + 1) * 32], sc) {
+            match self.make_entry(pos, slot, &set[..(sc + 1) * 32], sc) {
                 Some(e) => return Ok(Some(e)),
                 None => self.skipped += 1,
             }
         }
     }
 
-    fn make_entry(&self, pos: u64, set: &[u8], sc: usize) -> Option<DirEntry> {
+    fn make_entry(&self, pos: u64, slot: u32, set: &[u8], sc: usize) -> Option<DirEntry> {
         if set_checksum(set) != u16le(set, 2) {
             return None;
         }
@@ -596,6 +618,7 @@ impl<'a, D: BlockDev> ExfatDirIter<'a, D> {
             pos,
             first_pos: pos,
             slots: sc as u32 + 1,
+            slot,
         })
     }
 

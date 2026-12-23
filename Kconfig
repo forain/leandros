@@ -38,28 +38,40 @@ config MODULES
 	  initrd or with finit_module(). Leave unset for an all-built-in kernel.
 
 config XFS_FS
-	tristate "XFS read-only filesystem server (xfs-server)"
+	tristate "XFS filesystem server, read-only by default (xfs-server)"
 	default y
 	help
-	  Mount XFS V5 volumes (mount -t xfs -o ro /dev/vdX /mnt). Read-only by construction: the
-	  server has no write path and fences the block device against every writer while mounted
-	  (write fence, design orch/designs/xfs.md section 2.6). Knobs on the kernel command line:
+	  Mount XFS V5 volumes (mount -t xfs -o ro /dev/vdX /mnt). Read-only by default: the block
+	  device is fenced against every writer while mounted. xfs.rw=1 with xfs.rw_uuid=<uuid> allows
+	  a read-write mount of the named volumes (built-in server only; so far it changes mode, owner
+	  and times, see docs/servers/filesystems.md). Other knobs on the kernel command line:
 	  xfs.mountro=1 (downgrade a rw mount instead of EROFS), xfs.dirty=norecovery (read a volume
 	  with a dirty log as it lies), xfs.cache_mb=N (metadata cache, default 8). =m builds xfs.ko (needs
 	  MODULES=y): mount -t xfs autoloads it; the xfs.* kernel command line knobs do not apply to the
 	  module (norecovery is a mount option), and rmmod is EBUSY while a volume is mounted.
 
 config FAT_FS
-	tristate "FAT12/16/32 (vfat) and exFAT read-only file systems (fat-server)"
+	tristate "FAT12/16/32 (vfat) and exFAT file systems (fat-server)"
 	default y
 	help
 	  Mount FAT sticks, cards and images (mount -t vfat, mount -t exfat, or mount without a type through
-	  blkid). Read-only by construction: a read-write mount is refused with EROFS (mount(8) falls back to
-	  read-only), the server has no write path, the device is fenced against every other writer while it
-	  is mounted, and not even the dirty flag is written. Linux mount options: uid, gid, umask, fmask,
+	  blkid). Read-only by default: a read-write mount is refused with EROFS (mount(8) falls back to
+	  read-only), the device is fenced against every other writer while it is mounted, and not even the
+	  dirty flag is written. fat.rw=1 on the kernel command line allows read-write mounts (=y only). Linux mount options: uid, gid, umask, fmask,
 	  dmask, utf8, iocharset=utf8, codepage=437, shortname, showexec, tz=UTC, time_offset, quiet, errors.
 	  Both types live in one module: =m builds fat.ko (needs MODULES=y), mount -t vfat|exfat autoloads
 	  it, and rmmod is EBUSY while a volume is mounted.
+
+config EXT4_FS
+	tristate "ext4, ext3 and ext2 file systems (ext4-server)"
+	default y
+	help
+	  Mount Linux disks (mount -t ext4, ext3 or ext2 -o ro). Read-only by default: a read-write mount is
+	  refused with EROFS (mount(8) falls back to read-only), and the device is fenced against every other writer while it
+	  is mounted. ext4.rw=1 on the kernel command line allows read-write mounts of ext4 volumes with a journal (=y only). A log that needs recovery is replayed in memory only
+	  (noload/norecovery: not at all). Metadata checksums are verified; unknown incompatible features refuse the mount.
+	  One module for the three types: =m builds ext4.ko (needs MODULES=y), mount -t ext4|ext3|ext2 autoloads it, and
+	  rmmod is EBUSY while a volume is mounted.
 
 config FUSE_FS
 	tristate "FUSE (filesystem in userspace): /dev/fuse and mount -t fuse"
@@ -78,6 +90,15 @@ config OVERLAY_FS
 	  =m builds overlay.ko (needs MODULES=y): mount -t overlay autoloads it (alias `fs overlay`); the
 	  kernel keeps the option parsing and the layer path resolution (it stages the layers for the module),
 	  rmmod is EBUSY while an overlay is mounted.
+
+config NFS_FS
+	bool "NFS version 4.2 client (mount -t nfs, mount -t nfs4)"
+	default n
+	help
+	  Mount directories of an NFS 4.2 server over TCP with AUTH_SYS: mount -t nfs4 <address>:/path /mnt.
+	  Resolving a server's name needs mount.nfs from nfs-utils. Off by default: it has only been tested against its own in-process server so far.
+	  Missing: byte-range locks on the server, delegations, Kerberos, TLS, versions 4.0 and 4.1.
+	  See docs/servers/nfs.md.
 
 config PCI
 	def_bool y

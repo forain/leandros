@@ -246,6 +246,8 @@ pub fn fs_hook(fstype: &str) -> bool {
     if super::disabled() || opt("kmod") == Some("0") { return false; }
     if !kmod_abi::alias::valid_fstype(fstype) { return false; }
     let Some(Some(name)) = with_aliases(|al| match_fs(al, fstype).map(String::from)) else { return false };
+    // One module can have several types (fat: vfat, exfat): the blacklist also takes the name of a type.
+    if blacklisted(fstype) { log(&alloc::format!("[kmod] fs {} Blacklisted\n", fstype)); return false; }
     match load_by_name(&name, Source::Initrd) {
         Ok(_) => { log(&alloc::format!("[kmod] fs {} -> {}\n", fstype, name)); true }
         Err(KmodErr::Exists) => true,

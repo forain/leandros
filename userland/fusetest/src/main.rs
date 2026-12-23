@@ -15,6 +15,12 @@ mod phase6;
 mod phase7;
 mod phase8;
 mod phase9;
+mod phase10;
+mod phase11;
+mod phase12;
+mod phase13;
+mod phase14;
+mod phase15;
 
 #[cfg(target_arch = "aarch64")] const SYS_NEWFSTATAT: usize = 79;
 #[cfg(target_arch = "x86_64")]  const SYS_NEWFSTATAT: usize = 262;
@@ -195,7 +201,9 @@ unsafe fn slurp(path: &[u8], buf: &mut [u8]) -> isize {
 #[no_mangle]
 pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *const u8) -> i32 {
     if let Some(c) = phase4::exec_child_main(argc, argv) { return c; }
-    if argc >= 2 { let p = *argv.add(1); if *p == b'b' && *p.add(1) == b'e' { bench(false); bench(true); return 0; } }
+    if argc >= 2 && **argv.add(1) == b'n' { return 0; } // "nothing" (phase 11)
+    if argc >= 2 { let p = *argv.add(1); if *p == b'b' && *p.add(1) == b'e' { bench(); return 0; } }
+    if argc >= 2 && { let p = *argv.add(1); *p == b'o' && *p.add(1) == b'o' } { return phase4::oom_write(); }
     // FUSE_FS=m: /dev/fuse does not exist before the module's first load; the first open of a 10:229 node loads it.
     #[cfg(target_arch = "x86_64")] const SYS_MKNODAT: usize = 259;
     #[cfg(target_arch = "aarch64")] const SYS_MKNODAT: usize = 33;
@@ -283,6 +291,17 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
 
     // Without allow_other only the mounting user may use the mount (root is no exception for others).
     verdict(b"allow_other_off_eacces", as_user(1000, || stat_mode_size(b"/tmp/fusemnt/hello\0").is_none()));
+    // Nor by a descriptor that was handed over.
+    let h = open(b"/tmp/fusemnt/hello\0".as_ptr(), O_RDONLY, 0);
+    let reopen = || {
+        let mut p = *b"/proc/self/fd/000\0";
+        for (i, d) in [100, 10, 1].iter().enumerate() { p[14 + i] = b'0' + (h / d % 10) as u8; }
+        let f = open(p.as_ptr(), O_RDONLY, 0);
+        if f >= 0 { close(f); } // it would keep the mount busy
+        f >= 0
+    };
+    verdict(b"allow_other_off_reopen", h >= 0 && reopen() && as_user(1000, || !reopen()));
+    if h >= 0 { close(h); }
 
     // statfs-free sanity: mount shows up
     let mut listed = false;
@@ -307,6 +326,12 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     phase5::phase5_dio_mmap();
     phase6::phase6();
     phase7::phase7();
+    phase10::phase10();
+    phase11::phase11();
+    phase12::phase12();
+    phase13::phase13();
+    phase14::phase14();
+    phase15::phase15();
     if unsafe { FAILS } != 0 { 1 } else { 0 }
 }
 
@@ -399,6 +424,7 @@ unsafe fn notify_inval_entry(fd: i32, parent: u64, name: &[u8], declared: u32) {
 }
 
 unsafe fn daemon2(fd: i32) -> ! {
+    let mut refused = 0u32; // replies with an error number that is none: EINVAL, and the request waits for a proper one
     static mut REQ: [u8; 70000] = [0; 70000];
     static mut OUT: [u8; 70000] = [0; 70000];
     loop {
@@ -528,7 +554,7 @@ unsafe fn daemon2(fd: i32) -> ! {
                 for i in 2..32 { l += LN[i]; f += FN[i]; if LN[i] != FN[i] { ok = false; if bad == 0 { bad = i as u32; } } }
                 let mut t = [0u8; 120]; let mut o = 0;
                 o = kv(&mut t, o, b"bad=", bad); o = kv(&mut t, o, b"bl=", LN[bad as usize]); o = kv(&mut t, o, b"bf=", FN[bad as usize]);
-                o = kv(&mut t, o, b"ok=", ok as u32); o = kv(&mut t, o, b"nl=", l); o = kv(&mut t, o, b"nf=", f); o = kv(&mut t, o, b"batch=", C.bforget);
+                o = kv(&mut t, o, b"ok=", ok as u32); o = kv(&mut t, o, b"nl=", l); o = kv(&mut t, o, b"nf=", f); o = kv(&mut t, o, b"batch=", C.bforget); o = kv(&mut t, o, b"refused=", refused);
                 let w = open(STAT_FILE.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o644);
                 if w >= 0 { write(w, t.as_ptr(), o); close(w); }
             }
@@ -540,7 +566,11 @@ unsafe fn daemon2(fd: i32) -> ! {
             HOLD = false; PEND[..16 + blen].copy_from_slice(&out[..16 + blen]); PEND_LEN = 16 + blen; PEND_UNIQ = uniq;
             continue;
         }
-        write(fd, out.as_ptr(), 16 + blen);
+        if write(fd, out.as_ptr(), 16 + blen) == -1 && get_errno() == 22 && (err > 0 || err <= -512) {
+            refused += 1;
+            p32(out, 0, 16); p32(out, 4, -5i32 as u32);
+            write(fd, out.as_ptr(), 16);
+        }
     }
 }
 
@@ -715,6 +745,7 @@ unsafe fn phase2() {
     if n > 0 { say(b"  "); say(&fb[..n as usize]); }
     verdict(b"fuse2_lookup_count_forget_balanced", n > 0 && kvget(&fb[..n as usize], b"ok=") == 1 && kvget(&fb[..n as usize], b"nl=") > 10);
     verdict(b"fuse2_batch_forget_used", n > 0 && kvget(&fb[..n as usize], b"batch=") >= 1);
+    verdict(b"fuse2_evil_bad_errno_refused", n > 0 && kvget(&fb[..n as usize], b"refused=") >= 2);
     kill_child(pid);
 }
 
@@ -724,17 +755,16 @@ unsafe fn now_ns() -> i64 {
     ts.tv_sec * 1_000_000_000 + ts.tv_nsec
 }
 
-/// `fusetest bench`: stat / open+read+close of a long-TTL file through the counting daemon, legacy path
-/// (`fscore=0`) against fscore::serve (`fscore=1`). Prints ns per operation.
-unsafe fn bench(serve: bool) {
+/// `fusetest bench`: stat / open+read+close of a long-TTL file through the counting daemon.
+/// Prints ns per operation.
+unsafe fn bench() {
     let fd = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
     if fd < 0 { return; }
     mkdir(MNT2.as_ptr(), 0o755);
     let pid = fork();
     if pid == 0 { daemon2(fd); }
-    let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other,fscore=0\0";
+    let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
     opts[3] = b'0' + (fd / 100 % 10) as u8; opts[4] = b'0' + (fd / 10 % 10) as u8; opts[5] = b'0' + (fd % 10) as u8;
-    if serve { opts[opts.len() - 2] = b'1'; }
     let r = mount(b"fuse2fs\0".as_ptr(), MNT2.as_ptr(), b"fuse.fuse2fs\0".as_ptr(), 2, opts.as_ptr());
     if r != 0 { kill_child(pid); return; }
     close(fd);
@@ -746,7 +776,7 @@ unsafe fn bench(serve: bool) {
     let mut buf = [0u8; 16];
     for _ in 0..1000 { let f = open(b"/tmp/fusemnt2/b\0".as_ptr(), O_RDONLY, 0); if f >= 0 { read(f, buf.as_mut_ptr(), 4); close(f); } }
     let t2 = now_ns();
-    say(if serve { b"bench fscore=1 stat_ns=" } else { b"bench fscore=0 stat_ns=" });
+    say(b"bench stat_ns=");
     num((t1 - t0) / n); say(b" open_read_close_ns="); num((t2 - t1) / 1000); say(b"\n");
     umount2(MNT2.as_ptr(), 0);
     kill_child(pid);

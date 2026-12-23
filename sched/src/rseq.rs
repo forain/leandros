@@ -153,13 +153,14 @@ fn cur_cid(cpu: usize) -> u32 {
 }
 
 /// Scheduler hook: `reg` is about to run on `cpu`. Three stores; the flag is
-/// what makes the next return to user space look at the area at all.
+/// what makes the next return to user space look at the area at all, and at
+/// the CPU limit of the task's cgroup if one applies (`limited`, `cgcpu`).
 #[inline]
-pub(crate) fn on_dispatch(cpu: usize, reg: &RseqReg) {
+pub(crate) fn on_dispatch(cpu: usize, reg: &RseqReg, limited: bool) {
     let cpu = cpu.min(MAX_CPUS - 1);
     CUR_ADDR[cpu].store(reg.addr, Ordering::Relaxed);
     CUR_SIG[cpu].store(reg.sig, Ordering::Relaxed);
-    RESUME[cpu].store(reg.addr != 0, Ordering::Relaxed);
+    RESUME[cpu].store(reg.addr != 0 || limited, Ordering::Relaxed);
 }
 
 /// Return-to-user hook (from `check_and_deliver_signals`): the cheap gate.
@@ -330,7 +331,7 @@ pub fn sys_rseq(addr: usize, len: usize, flags: usize, sig: usize) -> isize {
     // RESUME makes this very syscall's return publish the current CPU.
     let mut rq = crate::RUN_QUEUE.lock();
     if let Some(t) = rq.find_pid_mut(pid) { t.rseq = reg; crate::slot::publish(t); }
-    on_dispatch(cpu(), &reg);
+    on_dispatch(cpu(), &reg, false);
     cid_acquire(cpu(), crate::current_tgid());
     drop(rq);
     0

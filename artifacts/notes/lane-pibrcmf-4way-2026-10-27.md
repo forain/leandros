@@ -40,6 +40,6 @@ so reason 15 after three msg2 points at the MIC (PTK/PMK), not at an IE mismatch
 `cat /proc/net/nic` after `brcmfctl join`: `rsn_ap: group=4 pairwise=4 akm=... caps=0x.... mfpc=. mfpr=.`,
 `rsn_chosen: akm=6|2 ...`, `rsn_assoc_fw: 30..` (compare with `rsn_assoc_ours`), `eapol_msg1: ... (ver=2|3 ...)`,
 `secret: passphrase len=N edge_whitespace=0`. Success: `host supplicant: 4-way handshake complete`,
-`ctl join 'LEANDRO2026': OK`, `eapol_rx 2 eapol_tx 2`, three wsec_key calls (pairwise, group, igtk 4) under PMF.
+`ctl join 'HomeMix2026': OK`, `eapol_rx 2 eapol_tx 2`, three wsec_key calls (pairwise, group, igtk 4) under PMF.
 If `eapol_msg1` shows ver=2, `rsn_assoc_fw` equals what we sent, and it still fails with reason 15: check `secret`
 (length and edge whitespace) against the provisioned passphrase. That is cause (c).

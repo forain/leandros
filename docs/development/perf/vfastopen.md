@@ -1,4 +1,6 @@
-# vfastopen: typed kernel open + cheaper close (lane vp5 of orch/designs/vfspath.md, 2026-12-12)
+# vfastopen: typed kernel open + cheaper close (lane vp5, 2026-12-12)
+
+> **Historical numbers** (2026-12-12). `vfs.fastopen=0` still turns the typed open off for a new comparison.
 
 Base: main bf2cc3b9. x86_64 KVM, 4 vCPUs, `ec2bench fs CASE DIR 2`, median of 3 (one boot), ns/op, host load ~8-10 (other lanes + farm).
 tmpfs = `mount -t tmpfs /mnt/t`, f2fs = /home. "before" = the same kernel with `vfs.fastopen=0` (the typed open off).
@@ -53,6 +55,10 @@ f2fs rows were not run in perfab (no f2fs/xfs host images on this box: mkfs imag
 
 ## Deferred
 
-* vfast routing memo for open (the plain `route_port` is used; the memo only holds stat-filled entries).
 * f2fs t4: the shared f2fs mount lock in `open_slot`/`release` (4000+ ns), memfs `st` lock in open/release (global per instance).
-* A sharded `ofd` table (one global `OFDS` lock for alloc/put).
+
+Done since: the routing memo for open (`vfast.md`, "Open", only with `vfs.fast=1`), and the table of open file descriptions is in 8
+shards with a lock each (`servers/vfs/src/ofd.rs`): an open takes its slot from the shard of its CPU, so the four threads of
+`open_close_t4` no longer share the `OFDS` lock and the lines of neighbouring slots. It grows by 512 slots in a block of its own, made
+with no lock held, instead of moving one array that is above 32 KiB from the second step on. To be measured: perfab
+`open_close_t1`, `open_close_t4`.

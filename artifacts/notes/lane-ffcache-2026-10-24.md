@@ -4,7 +4,7 @@
 Firefox's parent opens a Cache morgue file on f2fs, dup()s it, sends the dup over SCM_RIGHTS and closes both fds.
 The VFS sent VFS_CLOSE to the mount server once no fd TABLE named (port, file_id), ignoring the copy queued on the
 socket (tmpfs had TMP_INFLIGHT; mounted files had nothing). The receiver installed a stale file_id: read returned 0
-(laptop) or another file's bytes (guard). Laptop trace: artifacts/remote-logs/20261024-151229-172.16.149.179/.
+(laptop) or another file's bytes (guard). Laptop trace: artifacts/remote-logs/20261024-151229-192.0.2.179/.
 
 ## Fix
 servers/vfs/src/lib.rs: MOUNT_INFLIGHT (port, file_id, count), counted by tmp_inflight_inc/dec; handle_close and

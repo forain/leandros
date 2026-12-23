@@ -14,7 +14,7 @@
 //! COHERENCY MODEL: write-through. Every change of a file's data runs under
 //! the filesystem lock, and at the end of the request (its final no-I/O
 //! round) the filesystem applies it to the cached pages as well:
-//!   * write(2)/pwrite: `wt_pin` + copy + `wt_done` — the cached pages of the
+//!   * write(2)/pwrite: `wt_update` — the cached pages of the
 //!     written range get the new bytes in place, so MAP_SHARED and private
 //!     mappings that still map the frame see the write, exactly as on Linux;
 //!     `extend` zeroes the gap a write past EOF leaves in the old last page;
@@ -82,6 +82,9 @@ const F_EXEC: u8 = 4;
 const F_STALE: u8 = 8;
 /// Hint: handed to a mapping, not seen unmapped by the hand since.
 const F_MAPPED: u8 = 16;
+/// AArch64: instruction fetch sees the frame's bytes on every CPU (Linux's `PG_dcache_clean`). Set under the cache lock by
+/// the first executable lookup, once the maintenance is complete; cleared by a store the kernel makes or lets through.
+const F_ICLEAN: u8 = 32;
 
 #[derive(Clone, Copy)]
 struct Page {
@@ -331,8 +334,15 @@ fn note_gone(p: &Page, fe: &mut FileEnt) {
 
 /// Make the bytes of a frame that changed in place visible to instruction
 /// fetch (AArch64; x86 keeps the I-cache coherent).
+pub(crate) fn sync_icache(phys: usize, off: usize, len: usize) {
+    clean_for_exec(phys, off, len);
+    invalidate_icache();
+}
+
+/// First half of [`sync_icache`]: write the bytes back to where instruction fetch reads. After the last frame of a
+/// batch, [`invalidate_icache`] once, before the first executable PTE of any of them.
 #[allow(unused_variables)]
-fn sync_icache(phys: usize, off: usize, len: usize) {
+pub(crate) fn clean_for_exec(phys: usize, off: usize, len: usize) {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         let base = crate::phys_to_virt(phys) + off;
@@ -341,8 +351,23 @@ fn sync_icache(phys: usize, off: usize, len: usize) {
             core::arch::asm!("dc cvau, {}", in(reg) line);
             line += 64;
         }
-        core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb");
     }
+}
+
+/// Drop the instruction caches of every CPU, once the cleans before it are done.
+pub(crate) fn invalidate_icache() {
+    #[cfg(target_arch = "aarch64")]
+    unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb"); }
+}
+
+/// The page is about to be mapped executable: write its bytes back unless that was done before. True: the caller must
+/// [`invalidate_icache`] before it drops the cache lock, so that whoever finds `F_ICLEAN` set may install an executable
+/// PTE at once.
+fn clean_first_exec(p: &mut Page) -> bool {
+    if !cfg!(target_arch = "aarch64") || p.flags & F_ICLEAN != 0 { return false; }
+    clean_for_exec(p.phys, 0, PAGE_SIZE);
+    p.flags |= F_ICLEAN;
+    true
 }
 
 /// Clean a freshly filled frame to the point of coherency, so a later
@@ -377,6 +402,44 @@ pub fn set_size(key: u64, size: u64) {
     let fe = c.files.entry(key).or_insert_with(FileEnt::new);
     fe.size = size;
     fe.size_known = true;
+}
+
+/// Shrink counters, one per hash slot of the key: [`truncate`] and [`drop_file`] move the file's counter under the cache
+/// lock, also when the cache does not track the file. Whoever wants to tell the cache a size it read without a lock that
+/// keeps the file from shrinking samples the counter first ([`shrink_seq`]) and hands the sample in with the size: a
+/// shrink that ran in between refuses it. Without that a reader could give the cache back the size from before a
+/// truncate, and pages past the new end could be filled behind the truncate's walk (a mapping would then read zeros
+/// there instead of getting SIGBUS). Linux has the mapping's invalidate lock for this.
+static SHRINK_SEQ: [AtomicU32; SHRINK_SLOTS] = [const { AtomicU32::new(0) }; SHRINK_SLOTS];
+const SHRINK_SLOTS: usize = 256;
+fn shrink_slot(key: u64) -> &'static AtomicU32 {
+    &SHRINK_SEQ[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize % SHRINK_SLOTS]
+}
+
+/// Sample for [`set_size_if`] / [`note_grown_if`]: take it before reading the size from the filesystem.
+pub fn shrink_seq(key: u64) -> u32 { shrink_slot(key).load(Ordering::SeqCst) }
+
+/// The file is (at least) `size` bytes long, read from the filesystem after `seq` was sampled: track the file with it,
+/// or raise the known size to it. False: the file shrank meanwhile, nothing was changed; read the size again.
+pub fn set_size_if(key: u64, size: u64, seq: u32) -> bool {
+    if key == 0 { return false; }
+    let mut c = cache_lock();
+    if shrink_slot(key).load(Ordering::SeqCst) != seq { return false; }
+    let fe = c.files.entry(key).or_insert_with(FileEnt::new);
+    if !fe.size_known || fe.size < size { fe.size = size; }
+    fe.size_known = true;
+    true
+}
+
+/// [`set_size_if`] of a write that ended at `size`: only for a file the cache tracks already.
+pub fn note_grown_if(key: u64, size: u64, seq: u32) -> bool {
+    let mut c = cache_lock();
+    if shrink_slot(key).load(Ordering::SeqCst) != seq { return false; }
+    if let Some(fe) = c.files.get_mut(&key) {
+        if fe.size_known && fe.size < size { fe.size = size; }
+        fe.atime_ok = 0;
+    }
+    true
 }
 
 /// The file's size changed to `size` (no-op unless the cache tracks it).
@@ -432,21 +495,32 @@ pub fn orphans(out: &mut Vec<u64>) {
 
 /// [`drop_file`] for every cached file whose key lies in `lo..=hi` (a whole mount's key range).
 pub fn drop_range(lo: u64, hi: u64) {
-    let keys: Vec<u64> = { let c = cache_lock(); c.files.range(lo..=hi).map(|(k, _)| *k).collect() };
-    for k in keys { drop_file(k); }
+    // One at a time, no list: an unmount must not fail for want of memory. Only forward, so it ends whatever is cached meanwhile.
+    let mut from = lo;
+    while from <= hi {
+        let k = match cache_lock().files.range(from..=hi).next() { Some((&k, _)) => k, None => return };
+        drop_file(k);
+        from = match k.checked_add(1) { Some(n) => n, None => return };
+    }
 }
+
+/// The first key from `from` on that the cache or a mapping knows.
+pub fn next_key(from: u64) -> Option<u64> { cache_lock().files.range(from..).next().map(|(k, _)| *k) }
 
 /// Forget the file: every cached page goes (frames a mapping still holds
 /// stay with it, detached), dirty data included — the file is gone or its
 /// identity is about to be reused. In-flight fills find no placeholder and
-/// discard what they read.
+/// discard what they read. While the file is mapped its key stays known (`next_key`), with an entry that says nothing else.
 pub fn drop_file(key: u64) {
     if key == 0 { return; }
     // No allocation proportional to the file size here: the owned page map is taken under the
     // lock and walked after it is released.
     let pages = {
         let mut c = cache_lock();
-        match c.files.remove(&key) {
+        shrink_slot(key).fetch_add(1, Ordering::SeqCst);
+        let users = c.files.get(&key).map_or(0, |fe| fe.users);
+        let old = if users == 0 { c.files.remove(&key) } else { c.files.insert(key, FileEnt { users, ..FileEnt::new() }) };
+        match old {
             Some(mut fe) => {
                 let pages = core::mem::take(&mut fe.pages);
                 for (_, p) in pages.iter() { note_gone(p, &mut fe); }
@@ -480,7 +554,13 @@ pub fn key_put(key: u64) {
     let last = {
         let mut c = cache_lock();
         match c.files.get_mut(&key) {
-            Some(fe) => { fe.users = fe.users.saturating_sub(1); fe.users == 0 }
+            Some(fe) => {
+                fe.users = fe.users.saturating_sub(1);
+                let last = fe.users == 0;
+                // What `drop_file` left.
+                if last && !fe.size_known && fe.pages.is_empty() && !fe.orphan { c.files.remove(&key); }
+                last
+            }
             None => false,
         }
     };
@@ -641,40 +721,46 @@ pub fn begin_fill(key: u64, pgoff: u64, want: usize) -> Option<(u32, usize)> {
 /// Every frame passed in is either taken by the cache or freed. Returns how
 /// many were published.
 pub fn end_fill(key: u64, token: u32, pgoff: u64, frames: &[usize], valid: usize) -> usize {
-    let mut freed: Vec<usize> = Vec::new();
-    let _ = freed.try_reserve(frames.len());
     let mut published = 0usize;
     let mut stale = 0usize;
-    {
-        let mut c = cache_lock();
-        match c.files.get_mut(&key) {
-            None => freed.extend_from_slice(frames),
-            Some(fe) => {
-                for (i, &phys) in frames.iter().enumerate() {
-                    let pg = pgoff + i as u64;
-                    let ours = matches!(fe.pages.get(&pg),
-                        Some(p) if p.state == ST_FILLING && p.token == token);
-                    if !ours { freed.push(phys); continue; }
-                    let p = fe.pages.get_mut(&pg).unwrap();
-                    FILLING.fetch_sub(1, Ordering::Relaxed);
-                    if p.flags & F_STALE != 0 || i * PAGE_SIZE >= valid {
-                        if p.flags & F_STALE != 0 { stale += 1; }
-                        fe.pages.remove(&pg);
-                        freed.push(phys);
-                        continue;
+    // One lock hold per 64 frames, the rejected ones in a bit mask: nothing here needs memory.
+    for (c64, chunk) in frames.chunks(64).enumerate() {
+        let mut freed = 0u64;
+        {
+            let mut c = cache_lock();
+            match c.files.get_mut(&key) {
+                None => freed = u64::MAX,
+                Some(fe) => {
+                    for (j, &phys) in chunk.iter().enumerate() {
+                        let i = c64 * 64 + j;
+                        let pg = pgoff + i as u64;
+                        let p = match fe.pages.get_mut(&pg) {
+                            Some(p) if p.state == ST_FILLING && p.token == token => p,
+                            _ => { freed |= 1 << j; continue; }
+                        };
+                        FILLING.fetch_sub(1, Ordering::Relaxed);
+                        if p.flags & F_STALE != 0 || i * PAGE_SIZE >= valid {
+                            if p.flags & F_STALE != 0 { stale += 1; }
+                            fe.pages.remove(&pg);
+                            freed |= 1 << j;
+                            continue;
+                        }
+                        p.phys = phys;
+                        p.state = ST_UPTODATE;
+                        p.flags = F_REF;
+                        published += 1;
+                        // Counted under the lock: whoever drops the page next must find it counted.
+                        CACHED.fetch_add(1, Ordering::Relaxed);
                     }
-                    p.phys = phys;
-                    p.state = ST_UPTODATE;
-                    p.flags = F_REF;
-                    published += 1;
                 }
             }
         }
+        if freed != 0 {
+            for (j, &phys) in chunk.iter().enumerate() { if freed & (1 << j) != 0 { crate::buddy::free(phys, 0); } }
+        }
     }
-    CACHED.fetch_add(published, Ordering::Relaxed);
     bump(&COUNTERS.fills, published);
     bump(&COUNTERS.stale, stale);
-    for phys in freed { crate::buddy::free(phys, 0); }
     published
 }
 
@@ -697,7 +783,8 @@ pub fn abort_fill(key: u64, token: u32, pgoff: u64, n: usize) {
 // ── mappings ──────────────────────────────────────────────────────────────────
 
 /// The cached frame for (`key`, `pgoff`), with a new reference taken for
-/// the caller's mapping. `exec`: the mapping is executable.
+/// the caller's mapping. `exec`: the mapping is executable; the frame then needs no further cache maintenance before its
+/// PTE is set.
 pub fn lookup(key: u64, pgoff: u64, exec: bool) -> Option<usize> {
     if key == 0 { return None; }
     let t = crate::lockprof::t0();
@@ -706,6 +793,7 @@ pub fn lookup(key: u64, pgoff: u64, exec: bool) -> Option<usize> {
     if p.state != ST_UPTODATE || p.phys == 0 { return None; }
     if p.flags & F_MAPPED == 0 { MAPPED.fetch_add(1, Ordering::Relaxed); }
     p.flags |= F_REF | F_MAPPED | if exec { F_EXEC } else { 0 };
+    if exec && clean_first_exec(p) { invalidate_icache(); }
     let phys = p.phys;
     crate::pageref::inc(phys);
     drop(c);
@@ -738,14 +826,17 @@ pub fn lookup_run(key: u64, pgoff: u64, exec: bool, out: &mut [usize]) -> usize 
     let mut c = cache_lock();
     let fe = match c.files.get_mut(&key) { Some(f) => f, None => return 0 };
     let mut n = 0usize;
+    let mut stale = false;
     for (&pg, p) in fe.pages.range_mut(pgoff..) {
         if pg != pgoff + n as u64 || n == out.len() { break; }
         if p.state != ST_UPTODATE || p.phys == 0 { break; }
         if p.flags & F_MAPPED == 0 { MAPPED.fetch_add(1, Ordering::Relaxed); }
         p.flags |= F_REF | F_MAPPED | if exec { F_EXEC } else { 0 };
+        if exec { stale |= clean_first_exec(p); }
         out[n] = p.phys;
         n += 1;
     }
+    if stale { invalidate_icache(); }
     if n != 0 { crate::pageref::inc_many(&out[..n]); }
     drop(c);
     crate::lockprof::done(crate::lockprof::S_CACHE_HOLD, t, n);
@@ -762,11 +853,31 @@ pub fn mark_dirty(key: u64, pgoff: u64, phys: usize) -> bool {
     let p = match fe.pages.get_mut(&pgoff) { Some(p) => p, None => return false };
     if p.state != ST_UPTODATE || p.phys != phys { return false; }
     p.seq = p.seq.wrapping_add(1);
+    p.flags &= !F_ICLEAN;
     if p.flags & F_DIRTY == 0 {
         p.flags |= F_DIRTY;
         fe.note_dirty();
     }
     true
+}
+
+/// [`mark_dirty`] for the pages from `pgoff` on whose bit is set in `may` (`frames[i]`: the frame of page `pgoff + i`), in one
+/// lock hold. Returns the bits of the pages that are dirty now; the others are not the cached frames (any more).
+pub fn mark_dirty_run(key: u64, pgoff: u64, frames: &[usize], may: u64) -> u64 {
+    if may == 0 || frames.is_empty() { return 0; }
+    let mut c = cache_lock();
+    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return 0 };
+    let n = frames.len().min(64);
+    let (mut done, mut fresh) = (0u64, 0usize);
+    for (&pg, p) in fe.pages.range_mut(pgoff..pgoff.saturating_add(n as u64)) {
+        let i = (pg - pgoff) as usize;
+        if may >> i & 1 == 0 || p.state != ST_UPTODATE || p.phys != frames[i] { continue; }
+        p.seq = p.seq.wrapping_add(1);
+        if p.flags & F_DIRTY == 0 { p.flags |= F_DIRTY; fresh += 1; }
+        done |= 1 << i;
+    }
+    for _ in 0..fresh { fe.note_dirty(); }
+    done
 }
 
 /// What [`mark_dirty_granted`] did.
@@ -800,6 +911,7 @@ pub fn mark_dirty_granted(key: u64, pgoff: u64, phys: usize, stamp: u64) -> Gran
     let clean = p.flags & F_DIRTY == 0;
     if clean && (p.token as u64) << 16 | p.seq as u64 != stamp { return Granted::Stale; }
     p.seq = p.seq.wrapping_add(1);
+    p.flags &= !F_ICLEAN;
     if clean {
         p.flags |= F_DIRTY;
         fe.note_dirty();
@@ -818,6 +930,7 @@ pub fn write_copy(key: u64, pgoff: u64, poff: usize, src: &[u8]) -> bool {
     // SAFETY: `p.phys` is a live cache frame (the lock keeps it from being freed).
     unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), (crate::phys_to_virt(p.phys) + poff) as *mut u8, src.len()); }
     p.seq = p.seq.wrapping_add(1);
+    p.flags &= !F_ICLEAN;
     p.flags |= F_REF;
     if p.flags & F_DIRTY == 0 {
         p.flags |= F_DIRTY;
@@ -833,11 +946,27 @@ pub fn dirty_at(key: u64, pgoff: u64) -> bool {
     let fe = match c.files.get_mut(&key) { Some(f) => f, None => return false };
     let p = match fe.pages.get_mut(&pgoff) { Some(p) if p.state == ST_UPTODATE && p.phys != 0 => p, _ => return false };
     p.seq = p.seq.wrapping_add(1);
+    p.flags &= !F_ICLEAN;
     if p.flags & F_DIRTY == 0 {
         p.flags |= F_DIRTY;
         fe.note_dirty();
     }
     true
+}
+
+/// [`dirty_at`] of `n` pages from `pgoff` on in one lock hold. Returns the pages dirtied, up to the first that is not cached.
+pub fn dirty_run(key: u64, pgoff: u64, n: usize) -> usize {
+    let mut c = cache_lock();
+    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return 0 };
+    for i in 0..n {
+        let p = match fe.pages.get_mut(&(pgoff + i as u64)) { Some(p) if p.state == ST_UPTODATE && p.phys != 0 => p, _ => return i };
+        p.seq = p.seq.wrapping_add(1);
+        if p.flags & F_DIRTY == 0 {
+            p.flags |= F_DIRTY;
+            fe.note_dirty();
+        }
+    }
+    n
 }
 
 /// PTEs write-protected by write-back before it copied a mapped page
@@ -963,41 +1092,61 @@ pub fn writeback_done(d: &DirtyPage, ok: bool) {
 
 /// A cached page pinned for a write-through copy.
 #[derive(Clone, Copy)]
-pub struct Pinned { pub pgoff: u64, pub phys: usize, pub exec: bool }
+struct Pinned { pgoff: u64, phys: usize, exec: bool }
+/// Pages pinned per cache-lock hold.
+const WT_RUN: usize = 32;
 
-/// A write of `len` bytes at `pos` is being applied (filesystem lock held,
-/// final round): pin the cached pages it overlaps for the caller to copy the
-/// new bytes into, and doom fills of those pages in flight.
-pub fn wt_pin(key: u64, pos: u64, len: usize, out: &mut Vec<Pinned>) {
+/// A write of `len` bytes at `pos` is being applied (filesystem lock held, final round): put the new bytes into the cached
+/// pages it overlaps and doom fills of those pages in flight. `copy(at, dst, n)` copies `n` bytes that start `at` bytes
+/// into the write to `dst`; it runs with the frame pinned and no lock held. Needs no memory: a write must not fail here.
+pub fn wt_update(key: u64, pos: u64, len: usize, mut copy: impl FnMut(usize, *mut u8, usize)) {
     if len == 0 { return; }
-    let first = pos / PAGE_SIZE as u64;
-    let last = (pos + len as u64 - 1) / PAGE_SIZE as u64;
+    let end = pos + len as u64;
+    let last = (end - 1) / PAGE_SIZE as u64;
+    let mut from = pos / PAGE_SIZE as u64;
+    while from <= last {
+        let mut pins = [Pinned { pgoff: 0, phys: 0, exec: false }; WT_RUN];
+        let n = wt_pin(key, from, last, &mut pins);
+        for p in &pins[..n] {
+            let pstart = p.pgoff * PAGE_SIZE as u64;
+            let lo = pos.max(pstart);
+            let hi = end.min(pstart + PAGE_SIZE as u64);
+            let (off, n) = ((lo - pstart) as usize, (hi - lo) as usize);
+            copy((lo - pos) as usize, (crate::phys_to_virt(p.phys) + off) as *mut u8, n);
+            // The new bytes must be visible to instruction fetch. A fault that made the page executable during the copy
+            // synced only what had landed by then.
+            if p.exec || (cfg!(target_arch = "aarch64") && mapped_exec(key, p)) { sync_icache(p.phys, off, n); }
+            crate::pageref::unref_or_free(p.phys, 0);
+        }
+        if n != 0 { bump(&COUNTERS.wrote_through, n); }
+        if n < WT_RUN { return; }
+        from = pins[n - 1].pgoff + 1;
+    }
+}
+
+/// Pin the first cached pages of `[first, last]`, as many as `out` holds; fewer: there are no more.
+fn wt_pin(key: u64, first: u64, last: u64, out: &mut [Pinned; WT_RUN]) -> usize {
     let mut c = cache_lock();
-    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return };
+    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return 0 };
     fe.atime_ok = 0;
-    let mut pins: Vec<usize> = Vec::new();
+    let mut phys = [0usize; WT_RUN];
+    let mut n = 0usize;
     for (&pg, p) in fe.pages.range_mut(first..=last) {
         if p.state == ST_FILLING { p.flags |= F_STALE; continue; }
         if p.phys == 0 { continue; }
-        out.push(Pinned { pgoff: pg, phys: p.phys, exec: p.flags & F_EXEC != 0 });
-        pins.push(p.phys);
+        out[n] = Pinned { pgoff: pg, phys: p.phys, exec: p.flags & F_EXEC != 0 };
+        phys[n] = p.phys;
+        n += 1;
+        if n == WT_RUN { break; }
     }
-    crate::pageref::inc_many(&pins);
+    crate::pageref::inc_many(&phys[..n]);
+    n
 }
 
-/// The caller copied the new bytes of [`wt_pin`]'s range into the pinned
-/// frames: make them visible to instruction fetch where needed, unpin.
-pub fn wt_done(pos: u64, len: usize, pins: &[Pinned]) {
-    for p in pins {
-        if p.exec {
-            let pstart = p.pgoff * PAGE_SIZE as u64;
-            let lo = pos.max(pstart);
-            let hi = (pos + len as u64).min(pstart + PAGE_SIZE as u64);
-            if hi > lo { sync_icache(p.phys, (lo - pstart) as usize, (hi - lo) as usize); }
-        }
-        crate::pageref::unref_or_free(p.phys, 0);
-    }
-    bump(&COUNTERS.wrote_through, pins.len());
+/// Is the pinned frame still the cached page, and has it been mapped executable?
+fn mapped_exec(key: u64, pin: &Pinned) -> bool {
+    let c = cache_lock();
+    c.files.get(&key).and_then(|f| f.pages.get(&pin.pgoff)).is_some_and(|p| p.phys == pin.phys && p.flags & F_EXEC != 0)
 }
 
 /// Zero `[from, upto)` of the cached page holding byte `from` (bytes past an
@@ -1059,9 +1208,15 @@ fn drop_pages(key: u64, first: u64, last: u64, keep_dirty: bool) {
 /// The file was truncated to `size`: pages wholly past it go (dirty or not;
 /// a mapping keeps its frame, detached), the tail of the new last page is
 /// zeroed, fills of affected pages in flight are doomed.
+///
+/// The walk is one forward pass with the lock dropped between chunks. No page can appear past `size` behind it: the known
+/// size is lowered first and `begin_fill` inserts nothing past it; it can rise again only through a writer or an extending
+/// truncate, which the filesystem keeps out until this returns (f2fs: the mount lock, tmpfs: the inode's `io` lock, FUSE:
+/// the inode gate), or through [`set_size_if`] / [`note_grown_if`], which refuse a size read before this call.
 pub fn truncate(key: u64, size: u64) {
     {
         let mut c = cache_lock();
+        shrink_slot(key).fetch_add(1, Ordering::SeqCst);
         let fe = match c.files.get_mut(&key) { Some(f) => f, None => return };
         if fe.size_known { fe.size = size; }
         fe.atime_ok = 0;
@@ -1168,7 +1323,10 @@ pub fn maybe_reclaim() {
 
 /// Clock eviction of up to `want` pages. Normal context only (it edits the
 /// index, which allocates and frees heap memory). Returns pages freed.
-pub fn reclaim_pages(want: usize) -> usize {
+pub fn reclaim_pages(want: usize) -> usize { reclaim_below(want, usize::MAX) }
+
+/// As [`reclaim_pages`], but only pages below the physical address `limit`.
+pub fn reclaim_below(want: usize, limit: usize) -> usize {
     // Fixed-size batches on the stack (3 KiB of a 128 KiB kernel stack): this runs exactly when memory is
     // short, so it must not allocate.
     const BATCH: usize = 128;
@@ -1207,7 +1365,7 @@ pub fn reclaim_pages(want: usize) -> usize {
                     scanned += 1;
                     if p.state != ST_UPTODATE { continue; }
                     if p.phys == 0 { victims.push((k, pg)); continue; }
-                    if p.flags & F_DIRTY != 0 { continue; }
+                    if p.phys >= limit || p.flags & F_DIRTY != 0 { continue; }
                     if crate::pageref::get(p.phys) > 1 {
                         if p.flags & F_MAPPED == 0 {
                             p.flags |= F_MAPPED;

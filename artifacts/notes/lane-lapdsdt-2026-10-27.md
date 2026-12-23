@@ -8,7 +8,7 @@ Done:
 - Interpreter: Sleep clamp 20 -> 100 ms (Stall/Sleep were already real delays, not no-ops). _REG(3,1) now also called on the PNP0C09 device itself.
 - Builds clean INTEL=1 x86_64 and aarch64 (no ^error). vfstest green on both under QEMU.
 
-Not done (laptop 172.16.149.179 unreachable for >30 min, ping 100% loss): trial deploy, DSDT/SSDT pull + iasl, BAT0/AC verification. DSDT findings: none yet.
+Not done (laptop 192.0.2.179 unreachable for >30 min, ping 100% loss): trial deploy, DSDT/SSDT pull + iasl, BAT0/AC verification. DSDT findings: none yet.
 Next: boot trial on laptop with acpi_power.trace=1 acpi_power.ecdump=1; cat /sys/firmware/acpi/tables/{DSDT,SSDT*} as root; iasl; classify the _BST/_PSR path per design section 3.
 Not merged: EC behavior change is unverified on hardware.
 

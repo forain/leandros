@@ -344,8 +344,8 @@ fn cpu_dirent(dev: u16, idx: usize, out: &mut [u8; NAME_LEN]) -> Option<(usize, 
 
 // ---------------------------------------------------------------------------
 // `/sys/dev/char`: the directory itself is generated so its listing shows the
-// DRM nodes (226:*, staged on disk) next to the evdev nodes (13:*, symlinks to
-// the class entries). Children other than `13:*` stay on disk.
+// DRM nodes (226:*, from the sysfs server's static tree) next to the evdev nodes
+// (13:*, symlinks to the class entries).
 
 const CHAR_CLS: u16 = 0xB;
 pub const LVL_CHAR: u8 = 0xB0;
@@ -369,7 +369,7 @@ fn chardir_dirent(idx: usize, out: &mut [u8; NAME_LEN]) -> Option<(usize, bool)>
     super::sysv4l::char_dirent(idx - n_input, out)
 }
 
-// `/sys/dev/block`: `<major>:<minor>` symlinks to `../../class/block/<name>`,
+// `/sys/dev/block`: `<major>:<minor>` symlinks to `../../devices/.../block/<name>`,
 // one per entry of `/sys/class/block`.
 const BLK_CLS: u16 = 0xA;
 pub const LVL_BLK: u8 = 0xA0;
@@ -425,11 +425,12 @@ pub fn link(path: &[u8], out: &mut [u8]) -> Option<usize> {
     if let Some((maj, min)) = blk_entry(path) {
         let mut nb = [0u8; super::block::NAME_MAX];
         let n = super::block::name_of_rdev(maj, min, &mut nb)?;
-        let pre = b"../../class/block/";
-        if pre.len() + n > out.len() { return None; }
+        let (pre, to) = (b"../../", super::block::sys_devpath(&nb[..n])?);
+        let end = pre.len() + to.len();
+        if end > out.len() { return None; }
         out[..pre.len()].copy_from_slice(pre);
-        out[pre.len()..pre.len() + n].copy_from_slice(&nb[..n]);
-        return Some(pre.len() + n);
+        out[pre.len()..end].copy_from_slice(to.as_bytes());
+        return Some(end);
     }
     if let Some(t) = super::sysdrm::link(path) {
         if t.len() > out.len() { return None; }
@@ -451,7 +452,7 @@ pub fn expand(path: &[u8], follow: bool) -> Result<Option<alloc::vec::Vec<u8>>, 
     let mut cur = path.to_vec();
     let mut hops = 0;
     let mut changed = false;
-    // The staged card links (`/sys/class/drm/card0`, `/sys/dev/char/226:0`)
+    // The card links (`/sys/class/drm/card0`, `/sys/dev/char/226:0`)
     // are followed here so the generated card directory (connectors) is seen
     // through them as well; the filesystem server would resolve them itself,
     // out of reach of the overlay.

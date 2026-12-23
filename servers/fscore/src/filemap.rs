@@ -22,7 +22,7 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::errno::*;
@@ -93,6 +93,12 @@ pub trait PageStore: Sync {
     fn extend(&self, key: u64, from: u64, upto: u64);
     /// Size grew/changed (no-op when the file is not tracked).
     fn note_size(&self, key: u64, size: u64);
+    /// Counter that every shrink of `key` ([`truncate`](Self::truncate), [`drop_file`](Self::drop_file)) moves.
+    fn shrink_seq(&self, key: u64) -> u32;
+    /// Track `key` with `size`, or raise its known size to it, unless the file shrank since `seq` was sampled (false).
+    fn set_size_if(&self, key: u64, size: u64, seq: u32) -> bool;
+    /// [`set_size_if`](Self::set_size_if) that leaves an untracked file alone (true).
+    fn note_grown_if(&self, key: u64, size: u64, seq: u32) -> bool;
     /// Copy `src` into the cached pages overlapping `[pos, pos+len)` and doom fills of them.
     fn update_cached(&self, key: u64, pos: u64, src: &[u8]);
     fn mark_dirty(&self, key: u64, pg: u64, phys: usize) -> bool;
@@ -109,6 +115,8 @@ pub trait PageStore: Sync {
         out[..v.len()].copy_from_slice(&v);
         v.len()
     }
+    /// Is a file with a key in `[lo, hi]` mapped shared and writable by any process? (going read-only is EBUSY then)
+    fn mapped_writable(&self, _lo: u64, _hi: u64) -> bool { false }
     /// A write-back pass begins: a number above every earlier one. Files that become dirty from now on are not the
     /// pass's: [`take_dirty_from`](Self::take_dirty_from) leaves them out.
     fn wb_epoch(&self) -> u64;
@@ -133,22 +141,32 @@ pub trait PageStore: Sync {
     fn dirty_limit(&self) -> usize;
     fn drop_file(&self, key: u64);
     /// Sleep a little (a fill of the first page is in flight elsewhere).
+    /// Let others run for a moment (sleeps where the context allows it). Never call it with a lock held, a `spin::RwLock`
+    /// included: those are not counted as a context that must not sleep.
     fn wait(&self);
     /// A fill was refused for lack of memory and the caller has already throttled and written back:
     /// let the OOM policy act. True: retry; false: give up with ENOMEM (this task is being killed,
     /// or nothing can be killed).
     fn oom_stall(&self) -> bool { false }
-    /// This task has a fatal signal pending (a stalled writer must stop writing back and exit).
+    /// The process of this task is ending (a stalled writer must stop writing back and exit, a reader stop waiting for a page).
     fn fatal(&self) -> bool { false }
     /// Monotonic nanoseconds (bounds the OOM stall); 0 = no clock, the stall then gives up at once.
     fn now_ns(&self) -> u64 { 0 }
     /// Copy kernel -> user-or-kernel `dst` / user-or-kernel `src` -> kernel `dst`; bytes NOT copied.
     fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize;
     fn copy_from(&self, dst: *mut u8, src: *const u8, len: usize) -> usize;
+    /// [`copy_from`](Self::copy_from) that never brings a page in (the caller holds a spin lock): it ends short instead and
+    /// may report some bytes more as not copied than there are.
+    fn copy_from_nofault(&self, dst: *mut u8, src: *const u8, len: usize) -> usize { self.copy_from(dst, src, len) }
     /// Make `len` bytes at `ptr` visible to the page's other users (D-cache clean).
     fn flush(&self, _ptr: *mut u8, _len: usize) {}
     /// Bracket a fill's I/O (the kernel keeps the thread from being cancelled midway).
     fn critical(&self, _enter: bool) {}
+    /// Dirty the `n` cached pages from `pg` on, whatever their frames (they were just filled). Returns how many, up to the
+    /// first that is not cached. (Last in the trait: modules are built against its order.)
+    fn dirty_run(&self, key: u64, pg: u64, n: usize) -> usize {
+        (0..n).take_while(|&i| self.dirty_at(key, pg + i as u64) == Some(true)).count()
+    }
 }
 
 // ── errseq ────────────────────────────────────────────────────────────────────────────────────
@@ -203,6 +221,10 @@ pub struct Mapping { pub err: ErrSeq }
 /// At most this many mappings per mount hold an unreported error (enforced by the sweeper, never by `get`).
 pub const MAP_CAP: usize = 4096;
 
+/// Live mappings of all mounts but those of FUSE (`/proc/f2fsstat` `filemaps`): what a drop forgets shows up here.
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+pub fn live_mappings() -> usize { LIVE.load(Ordering::Relaxed) }
+
 /// The inodes of one mount that have a [`Mapping`].
 pub struct Mappings {
     m: Mutex<BTreeMap<u64, Arc<Mapping>>>,
@@ -212,16 +234,33 @@ pub struct Mappings {
     /// Next base of a new mapping's sequence: above every count any dropped mapping reached, so an open file's
     /// sample of an old mapping never equals a value of its successor.
     gen: AtomicU32,
+    /// Where the live mappings are counted.
+    live: Option<&'static AtomicUsize>,
 }
 impl Mappings {
-    pub const fn new() -> Self { Mappings { m: Mutex::new(BTreeMap::new()), sb: ErrSeq::new(), gen: AtomicU32::new(1) } }
+    /// Not in [`live_mappings`]. For code that may be in a module: that has a copy of fscore, which may not have a counter of its own.
+    pub const fn new() -> Self { Self::with(None) }
+    /// Counted in [`live_mappings`]; for the kernel's own code.
+    pub const fn counted() -> Self { Self::with(Some(&LIVE)) }
+    const fn with(live: Option<&'static AtomicUsize>) -> Self { Mappings { m: Mutex::new(BTreeMap::new()), sb: ErrSeq::new(), gen: AtomicU32::new(1), live } }
     pub fn get(&self, ino: Ino) -> Arc<Mapping> {
         let mut g = self.m.lock();
         let base = self.gen.load(Ordering::Acquire);
-        g.entry(ino.0).or_insert_with(|| Arc::new(Mapping { err: ErrSeq::with_base(base) })).clone()
+        g.entry(ino.0).or_insert_with(|| {
+            if let Some(n) = self.live { n.fetch_add(1, Ordering::Relaxed); }
+            Arc::new(Mapping { err: ErrSeq::with_base(base) })
+        }).clone()
     }
     pub fn peek(&self, ino: Ino) -> Option<Arc<Mapping>> { self.m.lock().get(&ino.0).cloned() }
-    fn dropped(&self, m: &Mapping) { self.gen.fetch_max((m.err.count().wrapping_add(1)) & 0x7fff_ffff, Ordering::AcqRel); }
+    /// Forget every mapping (the mount is gone).
+    pub fn clear(&self) {
+        let old = core::mem::take(&mut *self.m.lock());
+        for m in old.values() { self.dropped(m); }
+    }
+    fn dropped(&self, m: &Mapping) {
+        if let Some(n) = self.live { n.fetch_sub(1, Ordering::Relaxed); }
+        self.gen.fetch_max((m.err.count().wrapping_add(1)) & 0x7fff_ffff, Ordering::AcqRel);
+    }
     pub fn forget(&self, ino: Ino) {
         if let Some(m) = self.m.lock().remove(&ino.0) { self.dropped(&m); }
     }
@@ -244,6 +283,10 @@ impl Mappings {
     }
 }
 
+impl Drop for Mappings {
+    fn drop(&mut self) { self.clear(); }
+}
+
 // ── context ───────────────────────────────────────────────────────────────────────────────────
 
 /// Everything the filemap needs about one mount.
@@ -258,7 +301,7 @@ pub struct Fm<'a> {
 
 impl<'a> Fm<'a> {
     pub fn key(&self, ino: Ino) -> Option<u64> { crate::fast::key_of(self.sb, ino.0) }
-    fn key_range(&self) -> Option<(u64, u64)> {
+    pub fn key_range(&self) -> Option<(u64, u64)> {
         Some((crate::fast::key_of(self.sb, 0)?, crate::fast::key_of(self.sb, INO_MASK)?))
     }
 }
@@ -309,21 +352,23 @@ fn fill(fm: &Fm, ino: Ino, key: u64, size: u64, pg: u64, req: usize, mode: Mode,
         else if fault || fm.aops.ra_fault_sizing() { st.ra_window(key, pg, req.min(RA_MAX), RA_MAX) }
         else { st.ra_window_read(key, pg, req.min(RA_MAX), RA_MAX) };
     if !st.make_room(want, fault) { return Err(FillErr::NoRoom); }
+    // From before the pages are marked busy until they are published or given up: others wait for them without a limit.
+    st.critical(true);
     let (token, n) = match st.begin_fill(key, pg, want) {
         Some(t) => t,
         None => {
-            // Past the cache's known EOF (a stale size) or busy/present: refresh the size, do not sleep.
+            st.critical(false);
+            // Past the cache's known EOF (one of the two sizes is stale) or busy/present: the caller settles the size.
             return match st.file_size(key) {
-                Some(cs) if pg * PAGE >= cs && pg * PAGE < size => { st.set_size(key, size); Err(FillErr::Resize) }
+                Some(cs) if pg * PAGE >= cs && pg * PAGE < size => Err(FillErr::Resize),
                 _ => Err(FillErr::Retry),
             };
         }
     };
     let (base, got_pages) = st.alloc_run(n);
-    if got_pages == 0 { st.abort_fill(key, token, pg, n); return Err(FillErr::NoRoom); }
+    if got_pages == 0 { st.abort_fill(key, token, pg, n); st.critical(false); return Err(FillErr::NoRoom); }
     if got_pages < n { st.abort_fill(key, token, pg + got_pages as u64, n - got_pages); }
     let n = got_pages;
-    st.critical(true);
     let ptr = st.page_ptr(base);
     // SAFETY: the run is `n` contiguous frames we own until published or freed.
     let buf = unsafe { core::slice::from_raw_parts_mut(ptr, n * PG) };
@@ -358,7 +403,21 @@ const PIN_RUN: usize = 64;
 static READPIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub fn set_readpin(on: bool) { READPIN.store(on, core::sync::atomic::Ordering::Relaxed); }
 
+/// Teach the cache the file's size, and return it. A size sampled without a lock that keeps the file from shrinking may
+/// be older than a truncate, and the cache must not grow back past that truncate: the size is read from the filesystem
+/// after the shrink counter and refused when the counter moved. `hint`: for a filesystem without
+/// [`AddressSpaceOps::cur_size`]. None: the file keeps shrinking under us (or is gone), do not cache.
+fn settle_size(fm: &Fm, ino: Ino, key: u64, hint: u64) -> Option<u64> {
+    for _ in 0..16 {
+        let seq = fm.store.shrink_seq(key);
+        let size = match fm.aops.cur_size(ino) { Some(r) => r.ok()?, None => hint };
+        if fm.store.set_size_if(key, size, seq) { return Some(size); }
+    }
+    None
+}
+
 /// Read `len` bytes at `pos` of a regular file of `size` bytes into `dst` (user or kernel memory).
+/// `size` may be a moment old: only the cache's own size decides which pages can be cached.
 /// Returns bytes read or -errno. `fault`: a mapping's page fill (must be cached, may exceed the cap).
 pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize, fault: bool) -> isize {
     if len == 0 || pos >= size { return 0; }
@@ -366,8 +425,12 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
     if !st.read_cache_enabled() { return read_uncached(fm, ino, size, pos, dst, len); }
     let Some(key) = fm.key(ino) else { return read_uncached(fm, ino, size, pos, dst, len); };
     // The cache entry's size is the filesystem's word (set under its lock by every size change).
-    if st.file_size(key).is_none() { st.set_size(key, size); }
-    let end = pos.saturating_add(len as u64).min(size);
+    let mut size = size;
+    if st.file_size(key).is_none() {
+        size = match settle_size(fm, ino, key, size) { Some(s) => s, None => return read_uncached(fm, ino, size, pos, dst, len) };
+        if pos >= size { return 0; }
+    }
+    let mut end = pos.saturating_add(len as u64).min(size);
     let mut cur = pos;
     let mut frames = [0usize; PIN_RUN];
     let pinrun = READPIN.load(core::sync::atomic::Ordering::Relaxed) && st.pins_cheap();
@@ -410,14 +473,29 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
                 st.unpin(&frames[..n]);
                 if short { return if cur > pos { tail(cur) } else { neg(EFAULT) }; }
             }
-            Run::Busy => st.wait(),
+            Run::Busy => {
+                // Somebody else's fill, for as long as the filesystem likes.
+                if st.fatal() { return if cur > pos { tail(cur) } else { neg(Errno(4)) }; }
+                st.wait();
+            }
             Run::Miss => {
                 let req = ((end - pg * PAGE + PAGE - 1) / PAGE) as usize;
                 match fill(fm, ino, key, size, pg, req, Mode::Read, false, fault) {
-                    Ok(_) | Err(FillErr::Resize) => {}
+                    Ok(_) => {}
+                    Err(FillErr::Resize) => {
+                        retries += 1;
+                        size = match settle_size(fm, ino, key, size) {
+                            Some(s) if retries <= 64 => s,
+                            _ => return uncached_rest(fm, ino, size, pos, cur, end, dst),
+                        };
+                        end = end.min(size);
+                        // The zeroed rest of the new last page may have been copied with the old size already.
+                        cur = cur.min(end.max(pos));
+                    }
                     Err(FillErr::Retry) => {
                         retries += 1;
                         if retries > 64 { return uncached_rest(fm, ino, size, pos, cur, end, dst); }
+                        if st.fatal() { return if cur > pos { tail(cur) } else { neg(Errno(4)) }; }
                         st.wait();
                     }
                     Err(FillErr::NoRoom) => return uncached_rest(fm, ino, size, pos, cur, end, dst),
@@ -445,6 +523,21 @@ pub fn fault(fm: &Fm, ino: Ino, size: u64, pg: u64, dst: *mut u8, len: usize) ->
     read_ex(fm, ino, size, pg * PAGE, dst, len.min(PG), true)
 }
 
+/// First half of a shared mapping's fault that missed the cache: fill from page `pos / PAGE` on, copying nothing (the mapping
+/// takes the cached frames). Returns the bytes of `[pos, pos + len)` that lie inside the file; the pages after the first may be
+/// missing from the cache. None: nothing was filled (no memory, somebody else is filling, an I/O error): read instead.
+pub fn populate(fm: &Fm, ino: Ino, size: u64, pos: u64, len: usize) -> Option<usize> {
+    let st = fm.store;
+    if pos % PAGE != 0 || !st.read_cache_enabled() { return None; }
+    if pos >= size { return Some(0); }
+    let key = fm.key(ino)?;
+    if st.file_size(key).is_none() { st.set_size(key, size); }
+    let n = (size - pos).min(len as u64) as usize;
+    if n == 0 { return None; }
+    fill(fm, ino, key, size, pos / PAGE, (n + PG - 1) / PG, Mode::Read, false, true).ok()?;
+    Some(n)
+}
+
 // ── write ─────────────────────────────────────────────────────────────────────────────────────
 
 const WT_CHUNK: usize = 1 << 20;
@@ -466,6 +559,7 @@ fn write_through(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *con
     let st = fm.store;
     if pos > old_size { st.extend(key, old_size, pos); }
     let mut done = 0usize;
+    let mut seq = st.shrink_seq(key);
     let mut bounce: Vec<u8> = Vec::new();
     if bounce.try_reserve_exact(len.min(WT_CHUNK)).is_err() { return neg(ENOMEM); }
     bounce.resize(len.min(WT_CHUNK), 0);
@@ -481,11 +575,22 @@ fn write_through(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *con
         };
         if w == 0 { break; }
         st.update_cached(key, cur, &bounce[..w]);
-        st.note_size(key, old_size.max(cur + w as u64));
+        // A truncate that ran beside this write (a filesystem without an inode lock around both) decides the size: the
+        // write's end may lie past it. The filesystem is asked then.
+        if !st.note_grown_if(key, cur + w as u64, seq) {
+            if st.file_size(key).is_some() { let _ = settle_size(fm, ino, key, 0); }
+            seq = st.shrink_seq(key);
+        }
         done += w;
         if w < n || left != 0 { break; }
     }
     done as isize
+}
+
+/// A writer's bytes. Memory-backed files are written under the inode's spin lock: no page may be read in there.
+#[inline]
+fn user_in(fm: &Fm, dst: *mut u8, src: *const u8, n: usize) -> usize {
+    if fm.policy == WritePolicy::Memory { fm.store.copy_from_nofault(dst, src, n) } else { fm.store.copy_from(dst, src, n) }
 }
 
 /// Fill page `pg` for a write: the user bytes land in the frame BEFORE it is published, so a lock-free
@@ -498,10 +603,10 @@ fn fill_write(fm: &Fm, ino: Ino, key: u64, pg: u64, mode: Mode, poff: usize, src
     let st = fm.store;
     // A write cannot be served uncached: it uses the fault policy (only a real shortage refuses).
     if !st.make_room(1, true) { return Err(FillErr::NoRoom); }
-    let (token, _) = st.begin_fill(key, pg, 1).ok_or(FillErr::Retry)?;
+    st.critical(true); // as in `fill`
+    let Some((token, _)) = st.begin_fill(key, pg, 1) else { st.critical(false); return Err(FillErr::Retry) };
     let (base, got_pages) = st.alloc_run(1);
-    if got_pages == 0 { st.abort_fill(key, token, pg, 1); return Err(FillErr::NoRoom); }
-    st.critical(true);
+    if got_pages == 0 { st.abort_fill(key, token, pg, 1); st.critical(false); return Err(FillErr::NoRoom); }
     let ptr = st.page_ptr(base);
     let buf = unsafe { core::slice::from_raw_parts_mut(ptr, PG) };
     let got = if mode == Mode::Zero { Ok(0) } else { fm.aops.read_run(ino, pg * PAGE, buf) };
@@ -510,7 +615,7 @@ fn fill_write(fm: &Fm, ino: Ino, key: u64, pg: u64, mode: Mode, poff: usize, src
         Err(e) => { st.abort_fill(key, token, pg, 1); st.critical(false); st.free_run(base, 1); return Err(FillErr::Io(e)); }
     };
     if mode == Mode::Zero { buf[..poff].fill(0); buf[poff + n..].fill(0); } else { buf[got..].fill(0); } // a new page: the span the copy overwrites needs no zeroing
-    let left = st.copy_from(unsafe { ptr.add(poff) }, src, n);
+    let left = user_in(fm, unsafe { ptr.add(poff) }, src, n);
     if left != 0 && mode == Mode::Zero {
         st.abort_fill(key, token, pg, 1); st.critical(false); st.free_run(base, 1);
         return Ok(0);
@@ -519,6 +624,47 @@ fn fill_write(fm: &Fm, ino: Ino, key: u64, pg: u64, mode: Mode, poff: usize, src
     st.end_fill(key, token, pg, &[base], PG);
     st.critical(false);
     Ok(n - left)
+}
+
+/// New whole pages written as one run by a memory-backed file.
+const WRITE_RUN: usize = 16;
+
+/// Whole new pages (`Memory`, all past the old end) filled from the caller's bytes as one run: one reservation, one publication
+/// and one dirty pass for up to `WRITE_RUN` pages. Returns the pages that are cached AND dirty; 0 or fewer than asked for: the
+/// caller goes on page by page, which also handles every error (no memory, a faulting source, a page someone else made).
+fn write_run(fm: &Fm, key: u64, pg: u64, src: *const u8, want: usize) -> usize {
+    let st = fm.store;
+    // The source is touched before any page is reserved. A source that maps this very range of the file finds its pages made here
+    // (or no file there yet) instead of waiting for a fill of our own.
+    for i in 0..want {
+        let mut b = 0u8;
+        if user_in(fm, &mut b, unsafe { src.add(i * PG) }, 1) != 0 { return 0; }
+    }
+    if !st.make_room(want, true) { return 0; }
+    st.critical(true); // as in `fill`
+    let Some((token, n)) = st.begin_fill(key, pg, want) else { st.critical(false); return 0 };
+    let (base, got) = st.alloc_run(n);
+    if got < n { st.abort_fill(key, token, pg + got as u64, n - got); }
+    if got == 0 { st.critical(false); return 0; }
+    let ptr = st.page_ptr(base);
+    // SAFETY: `got` contiguous frames that are ours until published or freed.
+    let left = user_in(fm, ptr, src, got * PG);
+    let whole = (got * PG - left.min(got * PG)) / PG;
+    if whole < got {
+        // Only whole pages are published: the rest of a frame holds whatever was there before.
+        st.abort_fill(key, token, pg + whole as u64, got - whole);
+        st.free_run(base + whole * PG, got - whole);
+    }
+    let mut done = 0;
+    if whole != 0 {
+        st.flush(ptr, whole * PG);
+        let mut frames = [0usize; WRITE_RUN];
+        for (i, f) in frames[..whole].iter_mut().enumerate() { *f = base + i * PG; }
+        st.end_fill(key, token, pg, &frames[..whole], whole * PG);
+        done = st.dirty_run(key, pg, whole);
+    }
+    st.critical(false);
+    done
 }
 
 fn write_cached(fm: &Fm, ino: Ino, key: u64, cx: &Cx, old_size: u64, pos: u64, src: *const u8, len: usize) -> isize {
@@ -534,6 +680,12 @@ fn write_cached(fm: &Fm, ino: Ino, key: u64, cx: &Cx, old_size: u64, pos: u64, s
     r
 }
 
+/// Rounds a write of a memory-backed file gives a page that someone else fills. It runs under the inode's spin lock, so
+/// it never sleeps here: after them it stops with EAGAIN (or the count so far), and the filesystem waits with no lock
+/// held. A fill only zeroes the page, so the rounds are enough unless the filler lost its CPU.
+const MEM_TRIES: u32 = 16;
+fn spin_a_moment() { for _ in 0..64 { core::hint::spin_loop(); } }
+
 fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const u8, len: usize) -> isize {
     let st = fm.store;
     let mem = fm.policy == WritePolicy::Memory;
@@ -543,8 +695,16 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
     let mut cur = pos;
     let mut size = old_size;
     while cur < end {
-        let pg = cur / PAGE;
         let poff = (cur % PAGE) as usize;
+        let run = ((end - cur) as usize / PG).min(WRITE_RUN);
+        if mem && poff == 0 && run > 1 && cur >= old_size {
+            let upto = size.max(cur + (run * PG) as u64);
+            if upto > size { st.set_size(key, upto); size = upto; }
+            let done = write_run(fm, key, cur / PAGE, unsafe { src.add((cur - pos) as usize) }, run);
+            cur += (done * PG) as u64;
+            if done == run { continue; }
+        }
+        let pg = cur / PAGE;
         let n = (PG - poff).min((end - cur) as usize);
         // The cache must know the file is long enough before a page past the old end is filled.
         let upto = size.max(cur + n as u64);
@@ -555,7 +715,7 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
         if !(poff == 0 && pg * PAGE >= old_size) {
             let mut bounce = core::mem::MaybeUninit::<[u8; PG]>::uninit();
             let bp = bounce.as_mut_ptr() as *mut u8;
-            if st.copy_from(bp, unsafe { src.add((cur - pos) as usize) }, n) == 0 {
+            if user_in(fm, bp, unsafe { src.add((cur - pos) as usize) }, n) == 0 {
                 let b = unsafe { core::slice::from_raw_parts(bp as *const u8, n) };
                 if st.write_copy(key, pg, poff, b) == Some(true) { cur += n as u64; continue; }
             }
@@ -566,16 +726,18 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
         let mut prefilled: Option<usize> = None;
         let copied = loop {
             attempts += 1;
-            if attempts > 64 { break Err(EIO); }
+            if attempts > if mem { MEM_TRIES } else { 64 } { break Err(if mem { EAGAIN } else { EIO }); }
             let mut one = [0usize; 1];
             match st.pin_run(key, pg, &mut one) {
-                Run::Busy => { st.wait(); continue; }
+                Run::Busy if mem => { spin_a_moment(); continue; }
+                // Someone reads the page in, which takes as long as the device needs.
+                Run::Busy => { attempts -= 1; if st.fatal() { break Err(EINTR); } st.wait(); continue; }
                 Run::Miss => {
                     match fill_write(fm, ino, key, pg, mode, poff, unsafe { src.add((cur - pos) as usize) }, n) {
                         Ok(0) if mode == Mode::Zero && n != 0 => break Ok(0), // faulting source, nothing cached
                         Ok(c) if c == n && st.dirty_at(key, pg) == Some(true) => break Ok(c),
                         Ok(c) => { prefilled = Some(c); continue; }
-                        Err(FillErr::Retry) | Err(FillErr::Resize) | Err(FillErr::Eof) => { st.wait(); continue; }
+                        Err(FillErr::Retry) | Err(FillErr::Resize) | Err(FillErr::Eof) => { if mem { spin_a_moment(); } else { st.wait(); } continue; }
                         Err(FillErr::NoRoom) => {
                             // A real shortage (the reserve). tmpfs holds a spin lock around this write, so it
                             // never waits here: memfs retries with nothing held. Others write back (the own
@@ -584,14 +746,19 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
                             // writer leaves at once: its memory may be what everyone waits for.
                             if mem || st.fatal() { break Err(ENOMEM); }
                             attempts -= 1;
-                            if writeback_sb(fm, WB_BATCH * 4).0 > 0 { stalls = 0; stall_end = 0; continue; }
-                            st.wait();
-                            stalls += 1;
-                            if stalls > 8 {
-                                let now = st.now_ns();
-                                if stall_end == 0 { stall_end = now + 5_000_000_000; }
-                                if now == 0 || now > stall_end || !st.oom_stall() { break Err(ENOMEM); }
+                            // Until this page is in, the file ends where the data landed so far does: a write-back now would
+                            // write the old last page to its full length, zero bytes that stay in the file if this write fails.
+                            st.set_size(key, if cur == pos { old_size } else { old_size.max(cur) });
+                            if writeback_sb(fm, WB_BATCH * 4).0 > 0 { stalls = 0; stall_end = 0; } else {
+                                st.wait();
+                                stalls += 1;
+                                if stalls > 8 {
+                                    let now = st.now_ns();
+                                    if stall_end == 0 { stall_end = now + 5_000_000_000; }
+                                    if now == 0 || now > stall_end || !st.oom_stall() { break Err(ENOMEM); }
+                                }
                             }
+                            st.set_size(key, size);
                             continue;
                         }
                         Err(FillErr::Io(e)) => break Err(e),
@@ -602,7 +769,7 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
             let frame = one[0];
             let c = match prefilled.take() {
                 Some(c) => c, // the bytes are already in the frame
-                None => n - st.copy_from(unsafe { st.page_ptr(frame).add(poff) }, unsafe { src.add((cur - pos) as usize) }, n),
+                None => n - user_in(fm, unsafe { st.page_ptr(frame).add(poff) }, unsafe { src.add((cur - pos) as usize) }, n),
             };
             let ok = c == 0 || st.mark_dirty(key, pg, frame);
             st.unpin(&one);
@@ -731,13 +898,13 @@ fn pass_in(fm: &Fm, mut scan: WbScan, max: usize, killable: bool, buf: &mut [WbP
             scan.end = fm.store.file_size(last.key).map_or(u64::MAX, |s| s.div_ceil(PAGE)).max(last.pgoff + 1);
         }
         (scan.key, scan.pgoff) = (last.key, last.pgoff + 1);
-        write_batch(fm, &buf[..n], pages, &mut r);
+        write_batch(fm, &buf[..n], pages, killable, &mut r);
     }
     r
 }
 
 /// Write the pages of one batch (sorted by key and page) and release their pins.
-fn write_batch(fm: &Fm, batch: &[WbPage], pages: &mut [DirtyPage], r: &mut Pass) {
+fn write_batch(fm: &Fm, batch: &[WbPage], pages: &mut [DirtyPage], killable: bool, r: &mut Pass) {
     let st = fm.store;
     st.mkclean(batch);
     let mut i = 0usize;
@@ -757,7 +924,11 @@ fn write_batch(fm: &Fm, batch: &[WbPage], pages: &mut [DirtyPage], r: &mut Pass)
             np += 1;
             live |= 1 << k;
         }
-        let res = if np == 0 { Ok(()) } else { fm.aops.writepages(ino, &pages[..np]) };
+        let res = match np {
+            0 => Ok(()),
+            _ if killable => fm.aops.writepages_killable(ino, &pages[..np], &|| st.fatal()),
+            _ => fm.aops.writepages(ino, &pages[..np]),
+        };
         for (k, d) in batch[i..j].iter().enumerate() {
             let was_live = live & (1 << k) != 0;
             match &res {
@@ -765,8 +936,12 @@ fn write_batch(fm: &Fm, batch: &[WbPage], pages: &mut [DirtyPage], r: &mut Pass)
                 Err(e) if was_live && *e == EAGAIN => { st.writeback_done(d, false); r.deferred += 1; }
                 Err(e) if was_live => {
                     r.err.get_or_insert(*e);
-                    fm.maps.get(ino).err.set(*e);
-                    fm.maps.sb.set(*e);
+                    // Two passes (msync and the flusher) may have written the same page. The one that finished first has
+                    // recorded the error and made the page clean: a second record would report one failure twice.
+                    if st.still_dirty(d.key, d.pgoff, d.phys) {
+                        fm.maps.get(ino).err.set(*e);
+                        fm.maps.sb.set(*e);
+                    }
                     st.writeback_done(d, true);
                     r.failed += 1;
                 }
@@ -839,6 +1014,11 @@ pub fn worker_step(fm: &Fm) -> usize {
 pub fn worker_loop(fm: &Fm, nap: &dyn Fn(), stop: &dyn Fn() -> bool) {
     while !stop() { if worker_step(fm) == 0 { nap(); } }
 }
+
+/// How many dirty pages a mount may have whose server is a process (FUSE): 1 % of the limit, as Linux gives such a mount
+/// (`max_ratio` 1 with `strictlimit`), so one that hangs keeps little memory. At least 4 MiB: less would only make every
+/// write wait.
+pub fn remote_dirty_max(st: &dyn PageStore) -> usize { (st.dirty_limit() / 100).max(1024).min(st.dirty_limit()) }
 
 /// Dirty throttle (`balance_dirty_pages`): above the limit the writer writes back this mount's other files
 /// itself (never `skip`, the inode being written: the caller holds its `io_lock`, so a filesystem's

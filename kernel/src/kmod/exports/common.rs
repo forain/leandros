@@ -2,9 +2,14 @@
 use super::*;
 
 /// Physical address of a DMA-able kernel virtual address. `u64::MAX` for anything outside the
-/// direct map: module statics and bss live in the module window and cannot be DMA targets.
+/// direct map: module statics and bss live in the module window and cannot be DMA targets, and heap memory above 4 KiB may
+/// consist of scattered pages (`mm::vheap`; that refusal is logged). Any range inside one direct-map block is contiguous.
 #[no_mangle]
 pub extern "C" fn kapi_virt_to_phys(va: usize) -> u64 {
+    if mm::vheap::in_window(va) {
+        mm::vheap::refuse(va, 0, None);
+        return u64::MAX;
+    }
     let base = mm::mm_get_hhdm_offset() as usize;
     if va < base || va - base >= (1usize << 44) { return u64::MAX; }
     mm::virt_to_phys(va) as u64
@@ -49,13 +54,15 @@ pub extern "C" fn kapi_iounmap(va: usize, _len: usize) { if va != 0 { let _ = mm
 #[no_mangle]
 pub extern "C" fn kapi_dma_sync(va: usize, len: usize, dir: u32) {
     if len == 0 || dir > 4 { return; }
+    // Cache maintenance goes by virtual address: scattered heap pages are as good as any.
+    let scattered = mm::vheap::in_window(va);
     if dir >= 3 {
-        if kapi_virt_to_phys(va) == u64::MAX && !mm::kva::in_window(va) { return; }
+        if !scattered && kapi_virt_to_phys(va) == u64::MAX && !mm::kva::in_window(va) { return; }
         #[cfg(target_arch = "aarch64")]
         { if dir == 3 { mm::dma_cache::clean_range(va, len); } else { mm::dma_cache::invalidate_range(va, len); } }
         return;
     }
-    if kapi_virt_to_phys(va) == u64::MAX { return; }
+    if !scattered && kapi_virt_to_phys(va) == u64::MAX { return; }
     if dir != 1 { mm::dma_cache::sync_for_device(va, len); }
     if dir != 0 { mm::dma_cache::sync_for_cpu(va, len); }
 }
@@ -64,7 +71,7 @@ pub extern "C" fn kapi_dma_sync(va: usize, len: usize, dir: u32) {
 #[no_mangle]
 pub extern "C" fn kapi_dma_coherent() -> bool { mm::dma_cache::coherent() }
 
-/// Sleeping mutex. The handle is permanent. 0 on failure.
+/// Sleeping mutex. The handle lives until `kapi_mutex_free`. 0 on failure.
 #[no_mangle]
 pub extern "C" fn kapi_mutex_new(_name: *const u8, _len: usize) -> usize {
     Box::into_raw(Box::new(sched::ksync::KRawMutex::new())) as usize
@@ -74,8 +81,15 @@ pub extern "C" fn kapi_mutex_lock(h: usize) { if h != 0 { unsafe { (*(h as *cons
 #[no_mangle]
 pub extern "C" fn kapi_mutex_unlock(h: usize) { if h != 0 { unsafe { (*(h as *const sched::ksync::KRawMutex)).unlock() } } }
 
+/// Free a mutex that nobody holds or waits for.
+#[no_mangle]
+pub extern "C" fn kapi_mutex_free(h: usize) { if h != 0 { drop(unsafe { Box::from_raw(h as *mut sched::ksync::KRawMutex) }) } }
 #[no_mangle]
 pub extern "C" fn kapi_mutex_trylock(h: usize) -> bool { h != 0 && unsafe { (*(h as *const sched::ksync::KRawMutex)).try_lock() } }
+
+/// Lock; false when the caller has been killed meanwhile.
+#[no_mangle]
+pub extern "C" fn kapi_mutex_lock_killable(h: usize) -> bool { h != 0 && unsafe { (*(h as *const sched::ksync::KRawMutex)).lock_killable() } }
 
 /// Counting semaphore with `n` initial permits. Permanent handle.
 #[no_mangle]

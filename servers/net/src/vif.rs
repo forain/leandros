@@ -37,10 +37,30 @@ pub(crate) fn ns_sids_dyn(ns: u16) -> Vec<Sid> {
     s.sids.iter().copied().filter(|&q| v[q as usize].as_ref().map_or(true, |x| x.master == NO_PEER)).collect()
 }
 
+/// The dynamic sid of `ns` with interface index `index`, lo included.
+pub(crate) fn sid_by_index(ns: u16, index: u32) -> Option<Sid> {
+    let n = NETNS.lock();
+    let st = n.get(&ns)?;
+    let v = VIFS.lock();
+    st.sids.iter().copied().find(|&s| v[s as usize].as_ref().map_or(false, |x| x.ifindex == index))
+}
+
+/// The interface index of a dynamic sid in its namespace.
+pub(crate) fn index_of(sid: Sid) -> Option<u32> { VIFS.lock().get(sid as usize)?.as_ref().map(|x| x.ifindex) }
+
 /// Every live dynamic sid, any namespace (for lookups by listener id, /proc).
 pub(crate) fn all_dyn_sids() -> Vec<Sid> {
     let v = VIFS.lock();
     (FIRST_DYN as usize..crate::iface::SHARD_BASE).filter(|&i| v[i].as_ref().map_or(false, |x| x.master == NO_PEER)).map(|i| i as Sid).collect()
+}
+
+/// The namespace of stack `sid` and its interface as packet filter rules see it.
+pub(crate) fn rule_if(sid: Sid) -> Option<(u16, crate::nfnl::Ifc)> {
+    if crate::iface::is_lo0(sid) { return Some((0, crate::nfnl::Ifc::LO)); }
+    if sid < FIRST_DYN { return Some((0, crate::fwd::nic_if(sid - 1))); }
+    let v = VIFS.lock();
+    let x = v[sid as usize].as_ref()?;
+    Some((x.netns, if x.kind == VifKind::Lo { crate::nfnl::Ifc::LO } else { crate::nfnl::Ifc::new(&x.name, x.ifindex) }))
 }
 
 /// The user namespace that owns `ns`, for the CAP_NET_ADMIN check
@@ -51,6 +71,10 @@ pub(crate) fn owner_userns(ns: u16) -> u16 { sched::ns::owner_userns(1, ns) }
 
 pub(crate) static VIFS: Mutex<VifTable> = Mutex::new([const { None }; MAX_STACKS]);
 pub(crate) static NETNS: Mutex<BTreeMap<u16, NetNsState>> = Mutex::new(BTreeMap::new());
+
+/// Traffic counters of the dynamic stacks by sid (frames with their Ethernet
+/// header, for a tun device the bare packets). `lo` is not counted.
+pub(crate) static VSTATS: [crate::iface::Stats; SHARD_BASE] = [const { crate::iface::Stats::new() }; SHARD_BASE];
 
 /// One bit per namespace id that died and is not reaped yet.
 static GONE: [AtomicU64; sched::ns::NS_MAX / 64] = [const { AtomicU64::new(0) }; sched::ns::NS_MAX / 64];
@@ -69,7 +93,8 @@ fn on_ns_gone(id: sched::ns::NsId) {
 
 /// Install the hook (once, from the daemon's start).
 pub(crate) fn init() {
-    sched::ns::set_ns_gone_hook(on_ns_gone);
+    sched::ns::add_ns_gone_hook(on_ns_gone);
+    sched::ns::set_new_net_hook(claim);
     sched::ns::set_lo_hook(set_lo);
     sched::ns::set_ifnames_hook(ifnames);
 }
@@ -111,7 +136,8 @@ pub(crate) fn lo_up_sid(ns: u16) -> Option<Sid> {
 }
 
 /// A previous owner of namespace id `ns` may not have been reaped yet: do it
-/// now, before the new owner creates or looks up any state under the id.
+/// now, before the new owner creates or looks up any state under the id. Runs
+/// when a namespace is created (the daemon can take up to a second).
 pub(crate) fn claim(ns: u16) {
     if reap(ns) { finish_dying(false); }
 }
@@ -145,7 +171,7 @@ pub(crate) fn set_lo(ns: u16, up: bool) {
         name[..2].copy_from_slice(b"lo");
         v[sid] = Some(Vif {
             netns: ns, ifindex: 1, name, kind: VifKind::Lo, admin_up: true, mtu: 65536, mac: [0; 6],
-            addrs: alloc::vec![([127, 0, 0, 1], 8)], addrs6: Vec::new(), routes6: Vec::new(), rxq: Default::default(), rxsrc: Default::default(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER,
+            addrs: alloc::vec![([127, 0, 0, 1], 8)], addrs6: Vec::new(), routes6: Vec::new(), rxq: Default::default(), rxsrc: Default::default(), own: Default::default(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER, persist: None, report: crate::vifsel::Report::LO,
         });
         st.lo = Some(sid as Sid);
         st.sids.insert(0, sid as Sid);
@@ -153,6 +179,8 @@ pub(crate) fn set_lo(ns: u16, up: bool) {
     };
     let mut st = crate::make_loopback_stack();
     st.interface.set_pmtu_scope(sid as u16);
+    if let Some(d) = st.loopback_dev.as_mut() { d.set_ns(ns); }
+    st.interface.set_net_ns(ns);
     smoltcp::pmtu::clear_scope(sid as u16);
     crate::bump_stack_gen();
     *crate::STACKS[sid as usize].lock() = Some(st);
@@ -167,6 +195,7 @@ pub(crate) fn set_lo(ns: u16, up: bool) {
 pub(crate) fn daemon_pass() {
     // A closed or exited process's netlink socket still holds its netns.
     crate::nlsock::prune();
+    crate::packet::prune();
     if ANY_GONE.swap(false, Ordering::AcqRel) {
         for (w, word) in GONE.iter().enumerate() {
             let mut bits = word.load(Ordering::Acquire);
@@ -194,6 +223,7 @@ pub(crate) fn free_vifs(list: &[(u16, Sid)]) {
     for &(_, sid) in list { crate::l2::forget(sid); }
     // No table lock is held: the stack locks are taken alone.
     for &(_, sid) in list { crate::bump_stack_gen(); *crate::STACKS[sid as usize].lock() = None; crate::bump_stack_gen(); }
+    for &(_, sid) in list { crate::mcast::forget_sid(sid, false); }
     // The VIFS slot (the sid allocator's "taken" mark) is released only after
     // the stack is gone: freeing it first let a new veth reuse the sid and have
     // its fresh stack wiped by this late `= None`.
@@ -201,6 +231,8 @@ pub(crate) fn free_vifs(list: &[(u16, Sid)]) {
     {
         let mut v = VIFS.lock();
         for &(_, sid) in list { if let Some(x) = v[sid as usize].take() { gone.push((x.netns, x.name)); } }
+        // A bridge may have lost its last port.
+        crate::vifsel::sync_carriers(&mut v);
     }
     for (ns, name) in gone { forget_ifctl(ns, &name); }
 }
@@ -360,6 +392,7 @@ fn finish_dying(force: bool) {
         for &sid in x.sids.iter() { crate::l2::forget(sid); }
         // No stack lock is held here (VIFS/NETNS are released).
         for &sid in x.sids.iter() { crate::bump_stack_gen(); *crate::STACKS[sid as usize].lock() = None; crate::bump_stack_gen(); }
+        for &sid in x.sids.iter() { crate::mcast::forget_sid(sid, false); }
         // Release the sids only now (see free_vifs): a reused sid must not lose its new stack.
         let mut gone: Vec<(u16, [u8; 16])> = Vec::new();
         {

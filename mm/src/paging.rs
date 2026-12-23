@@ -49,6 +49,7 @@ extern "C" {
     /// if an intermediate page-table node could not be allocated (OOM).
     /// Implemented by each arch crate and resolved at link time.
     fn arch_map_page(page_table_root: usize, virt: usize, phys: usize, flags: u64) -> bool;
+    fn arch_map_run(page_table_root: usize, virt: usize, frames: *const usize, n: usize, flags: u64) -> usize;
     /// Arch-provided: remove the mapping for `virt` and flush the TLB entry.
     fn arch_unmap_page(page_table_root: usize, virt: usize);
     fn arch_unmap_range(page_table_root: usize, virt: usize, pages: usize);
@@ -80,11 +81,15 @@ extern "C" {
     /// or 0 when any level is absent. A block/huge leaf is returned as is.
     fn arch_leaf_pte(root: usize, va: usize) -> u64;
     fn arch_unmap_guard_page(root: usize, va: usize) -> bool;
+    /// Arch-provided: map a physically contiguous run of pages; see [`map_block`].
+    fn arch_map_block(root: usize, va: usize, phys: usize, pages: usize, flags: u64) -> usize;
     fn arch_tlb_shootdown_kernel();
     /// Arch-provided: free every intermediate page-table node below the user
     /// root `page_table_root` (not the root itself, never the kernel's shared
     /// nodes). Returns the number of 4 KiB table pages released.
     fn arch_free_user_page_tables(page_table_root: usize) -> usize;
+    /// Arch-provided: see [`count_user_page_tables`].
+    fn arch_count_user_tables(page_table_root: usize, from: usize, max: usize, next: *mut usize) -> usize;
     /// Arch-provided: unlink every user page-table node (below the root) that
     /// covers part of `[va, end)` and holds no entry at all, bottom-up, and
     /// hand each unlinked node's physical address to `sink(ctx, phys)`. The
@@ -100,20 +105,48 @@ extern "C" {
     fn arch_user_reserved_range(i: usize, out: *mut usize) -> bool;
 }
 
+/// Page tables taken out of an address space, to be freed after the flush. The list is in the tables' own first entries, so an
+/// unmap needs no memory for it. A link is a page address: bit 0 is clear, which both architectures read as "not present"
+/// (a CPU may walk through an unlinked table until the flush).
+#[derive(Default)]
+pub struct TableList { head: usize }
+
+impl TableList {
+    pub fn is_empty(&self) -> bool { self.head == 0 }
+    /// Free the tables; how many there were. Every CPU must have flushed.
+    pub fn free(mut self) -> usize {
+        let mut n = 0;
+        while self.head != 0 {
+            let phys = self.head;
+            // SAFETY: an unlinked table nobody else uses; its first entry is the link.
+            self.head = unsafe { (crate::phys_to_virt(phys) as *const usize).read() };
+            // SAFETY: as above. The other entries are empty already.
+            unsafe { (crate::phys_to_virt(phys) as *mut usize).write(0); }
+            crate::buddy::free(phys, 0);
+            n += 1;
+        }
+        n
+    }
+}
+
 extern "C" fn push_table(ctx: *mut u8, phys: usize) {
-    let v = unsafe { &mut *(ctx as *mut alloc::vec::Vec<usize>) };
-    v.push(phys);
+    // SAFETY: `prune_user_page_tables` passes its list; `phys` is an empty table that is no longer linked.
+    unsafe {
+        let l = &mut *(ctx as *mut TableList);
+        (crate::phys_to_virt(phys) as *mut usize).write_volatile(l.head);
+        l.head = phys;
+    }
 }
 
 /// Unlink the page-table nodes left empty in `[va, end)` of the user root
-/// `page_table_root`, appending their physical addresses to `out`. The caller
+/// `page_table_root`, putting them on `out`. The caller
 /// must flush `[va, end)` on every CPU (`tlb_flush_range`) before freeing
 /// them: a walk cache may still point into an unlinked node until then.
 pub unsafe fn prune_user_page_tables(page_table_root: usize, va: usize, end: usize,
-                                     out: &mut alloc::vec::Vec<usize>) -> usize {
+                                     out: &mut TableList) -> usize {
     if va >= end { return 0; }
     arch_prune_user_tables(page_table_root, va, end, push_table,
-                           out as *mut alloc::vec::Vec<usize> as *mut u8)
+                           out as *mut TableList as *mut u8)
 }
 
 /// The `i`-th arch-reserved user range (see `arch_user_reserved_range`).
@@ -129,6 +162,14 @@ pub unsafe fn free_user_page_tables(page_table_root: usize) -> usize {
     arch_free_user_page_tables(page_table_root)
 }
 
+/// Page-table pages of a user address space (without the root) from address `from` on, in steps of about `max` directories of 1 GiB:
+/// the count and where to go on (`usize::MAX`: finished). The caller keeps the address space from changing during the call.
+pub unsafe fn count_user_page_tables(page_table_root: usize, from: usize, max: usize) -> (usize, usize) {
+    let mut next = usize::MAX;
+    let n = arch_count_user_tables(page_table_root, from, max, &mut next);
+    (n, next)
+}
+
 /// Map a single virtual page to a physical frame in the given address space.
 ///
 /// A user page ends below [`crate::vmm::USER_VA_END`], or this answers false
@@ -140,6 +181,18 @@ pub unsafe fn map_page(
     flags: PageFlags,
 ) -> bool {
     arch_map_page(page_table_root, virt, phys, flags.bits())
+}
+
+/// [`map_page`] for `frames.len()` consecutive absent pages from `virt`, walking down once per page table. Returns how many
+/// of them, from the first on, are mapped; fewer than asked: no memory for a page table.
+pub unsafe fn map_run(page_table_root: usize, virt: usize, frames: &[usize], flags: PageFlags) -> usize {
+    arch_map_run(page_table_root, virt, frames.as_ptr(), frames.len(), flags.bits())
+}
+
+/// [`map_page`] for `pages` consecutive pages that have no entry yet, mapped to a contiguous physical run: one walk per
+/// leaf table and one barrier. Returns how many were mapped (fewer: no memory for a table).
+pub unsafe fn map_block(page_table_root: usize, virt: usize, phys: usize, pages: usize, flags: PageFlags) -> usize {
+    arch_map_block(page_table_root, virt, phys, pages, flags.bits())
 }
 
 /// Unmap a virtual page and flush the TLB entry on the current CPU.
@@ -158,6 +211,40 @@ pub unsafe fn unmap_pages(page_table_root: usize, virt: usize, pages: usize) {
 /// be 4 KiB-mapped; false if it is inside a large page or unmapped already).
 pub fn unmap_image_guard(va: usize) -> bool {
     unsafe { arch_unmap_guard_page(arch_get_kernel_root(), va) }
+}
+
+/// Take the leaf table (2 MiB of addresses) that covers `va` out of a kernel window mapped with 4 KiB pages only. Its physical
+/// address, or `None` when there is none or it still has an entry (nothing is changed then). The caller keeps everyone from
+/// mapping there, flushes every CPU, and frees the page only after that flush is confirmed: a CPU may hold the pointer to it.
+pub fn unlink_leaf_table(root: usize, va: usize) -> Option<usize> {
+    const M: u64 = 0x0000_FFFF_FFFF_F000;
+    let mut t = crate::phys_to_virt(root) as *mut u64;
+    unsafe {
+        for sh in [39usize, 30] {
+            let e = t.add((va >> sh) & 0x1FF).read_volatile();
+            if e & 1 == 0 { return None; }
+            t = crate::phys_to_virt((e & M) as usize) as *mut u64;
+        }
+        let slot = t.add((va >> 21) & 0x1FF);
+        let e = slot.read_volatile();
+        // Bit 7: a 2 MiB page (x86_64); on aarch64 the bit is not set in a table entry.
+        if e & 1 == 0 || e & (1 << 7) != 0 { return None; }
+        let leaf = crate::phys_to_virt((e & M) as usize) as *const u64;
+        if (0..512).any(|i| leaf.add(i).read_volatile() != 0) { return None; }
+        slot.write_volatile(0);
+        Some((e & M) as usize)
+    }
+}
+
+/// Does a kernel window mapped with 4 KiB pages have a leaf table for `va`? For statistics.
+pub fn has_leaf_table(root: usize, va: usize) -> bool {
+    let mut t = crate::phys_to_virt(root) as *const u64;
+    for sh in [39usize, 30, 21] {
+        let e = unsafe { t.add((va >> sh) & 0x1FF).read_volatile() };
+        if e & 1 == 0 { return false; }
+        t = crate::phys_to_virt((e & 0x0000_FFFF_FFFF_F000) as usize) as *const u64;
+    }
+    true
 }
 
 /// Raw leaf PTE for `va` (0 if unmapped). For diagnostics and self-tests.

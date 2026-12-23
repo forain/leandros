@@ -25,7 +25,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 use crate::vmm::{AddressSpace, VmaRegion, MAP_SHARED};
-use crate::paging::{map_page, tlb_flush_as, PageFlags};
+use crate::paging::{map_page, tlb_flush_as, unmap_page, PageFlags};
 use crate::buddy::PAGE_SIZE;
 use crate::pageref;
 
@@ -84,6 +84,8 @@ pub fn clone_as_begin(src: &AddressSpace, new_page_table_root: usize) -> Option<
     dst.heap_start = src.heap_start;
     dst.heap_end   = src.heap_end;
     dst.stack_top  = src.stack_top;
+    dst.copy_flips(src);
+    dst.membarrier = core::sync::atomic::AtomicU32::new(src.membarrier.load(core::sync::atomic::Ordering::Relaxed));
     // Only as many slots as the parent really uses: its table is index-keyed and
     // keeps its trailing holes after munmap churn (1500 joined threads left a
     // 1 MiB table, copied into every child), and `AddressSpace::new` starts at
@@ -160,7 +162,7 @@ pub fn clone_as(src: &mut AddressSpace, new_page_table_root: usize) -> Option<Ad
 
 /// Clone up to `budget_pages` more pages. `Ok(true)` = done, `Ok(false)` = budget
 /// spent (the caller may drop the AS lock, then call again with the lock
-/// re-taken and `lock_epoch` unchanged), `Err(Shape)` = `src.regions` changed shape,
+/// re-taken and `shape` unchanged; pages may have come and gone, see `sched::aswalk` for what that takes), `Err(Shape)` = `src.regions` changed shape,
 /// `Err(Oom)` = no frame for a pinned page's copy (the caller fails the fork).
 ///
 /// `COW_LOCK` is taken per step: it guards the per-frame inc+downgrade
@@ -168,7 +170,7 @@ pub fn clone_as(src: &mut AddressSpace, new_page_table_root: usize) -> Option<Ad
 /// installed in `dst` up front (retain, `cow`, zeroed page vector) and filled in
 /// place, so `dst` is always droppable.
 pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: usize) -> Result<bool, CloneErr> {
-    let _cow_guard = crate::lockprof::lock(&COW_LOCK, crate::lockprof::COW_LOCK);
+    let cow_guard = crate::lockprof::lock(&COW_LOCK, crate::lockprof::COW_LOCK);
     // First step of a clone: close the holes in the parent's index-keyed table
     // (stable, so order is kept) and size the child's to match. 1500 joined
     // threads left ~3000 slots (1 MiB, 320 B each) for a handful of live VMAs, and
@@ -176,19 +178,14 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
     // across this: the clone holds the address-space lock, siblings are
     // quiesced, and `find_hint` re-checks what it names.
     if c.steps == 0 && c.region == 0 && c.page == 0 {
-        let mut w = 0;
-        for r in 0..src.regions.len() {
-            if src.regions[r].is_some() { if w != r { src.regions.swap(w, r); } w += 1; }
-        }
-        src.regions.truncate(w);
-        src.note_shape(); // slots moved
+        src.compact_slots();
+        let w = src.regions.len();
         // (no shrink_to_fit: a shrinking realloc can allocate and must not panic)
         c.dst.regions.truncate(w);
         c.dst.regions.resize(w, None);
     }
     if src.regions.len() != c.dst.regions.len() { return Err(CloneErr::Shape); }
     c.steps += 1;
-    c.dst.note_shape(); // this step fills slots of the child
     let src_root = src.root();
     let new_page_table_root = c.new_root;
     let mut spent = 0usize;
@@ -277,7 +274,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 prot: region.prot, map_flags: region.map_flags,
                 file_cap: region.file_cap, file_off: region.file_off,
                 file_len: region.file_len, cow: false, written: Vec::new(),
-                shm: None, shm_pgoff: 0, vmo: region.vmo, fa: region.fa,
+                shm: None, shm_pgoff: 0, vmo: region.vmo, via: region.via, fa: region.fa,
             });
             spent += n_pages;
             c.region += 1; c.page = 0;
@@ -286,8 +283,10 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
         }
 
         let downgraded = region.flags & !PageFlags::WRITABLE;
-        // PROT_NONE regions keep their frames but never have PTEs (see
-        // `AddressSpace::mprotect`); the frames are still shared CoW.
+        // PROT_NONE regions keep their frames without PTEs (see
+        // `AddressSpace::mprotect`); the frames are still shared CoW. While
+        // the range is being changed the parent may still have its old ones:
+        // they go here, before the frame is shared.
         let no_access = region.prot & crate::vmm::PROT_ACCESS == 0;
         let private_rw = !is_shared && region.flags.contains(PageFlags::WRITABLE);
 
@@ -347,6 +346,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                         }
                     };
                     if let Some(cp) = pinned_copy {
+                        if region.flags.contains(PageFlags::EXECUTE) { crate::pagecache::sync_icache(cp, 0, PAGE_SIZE); }
                         dst_lazy_pages[i] = cp;
                         dst_lazy_count += 1;
                         c.copied_pinned += 1;
@@ -363,7 +363,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 if !no_access { unsafe {
                     map_page(new_page_table_root, region.start + i * PAGE_SIZE, phys, install_flags);
                     map_page(src_root, region.start + i * PAGE_SIZE, phys, install_flags);
-                } }
+                } } else if !is_shared { unsafe { unmap_page(src_root, region.start + i * PAGE_SIZE); } }
             }
             c.shared_pages += n_pages;
             if private_rw { c.private_rw_pages += n_pages; }
@@ -376,7 +376,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             if crate::vmm::is_file_backed(region.file_cap) {
                 crate::vmm::file_retain(region.file_cap);
             }
-            crate::vmm::vmo_retain(region.vmo);
+            crate::vmm::vmo_retain(region.vmo, region.map_flags);
             *dst_slot = Some(VmaRegion {
                 start: region.start, end: region.end, phys: 0, flags: region.flags,
                 lazy: true, lazy_pages: dst_lazy_pages, lazy_count: dst_lazy_count,
@@ -384,7 +384,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 file_cap: region.file_cap, file_off: region.file_off,
                 file_len: region.file_len, cow: !is_shared,
                 written: dst_written,
-                shm: region.shm.clone(), shm_pgoff: region.shm_pgoff, vmo: region.vmo, fa: region.fa,
+                shm: region.shm.clone(), shm_pgoff: region.shm_pgoff, vmo: region.vmo, via: region.via, fa: region.fa,
             });
             if c.copied_pinned != pinned_before {
                 // A DMA-pinned page's child copy is no longer the backing object's frame.
@@ -408,7 +408,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 if crate::vmm::is_file_backed(region.file_cap) {
                     crate::vmm::file_retain(region.file_cap);
                 }
-                crate::vmm::vmo_retain(region.vmo);
+                crate::vmm::vmo_retain(region.vmo, region.map_flags);
                 if !is_shared { region.cow = true; }
                 *dst_slot = Some(VmaRegion {
                     start:      region.start,
@@ -431,9 +431,12 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                     shm:        region.shm.clone(),
                     shm_pgoff:  region.shm_pgoff,
                     vmo:        region.vmo,
+                    via:        region.via,
                     fa:         region.fa,
                 });
                 c.started = true;
+                // The tables of a large VMA cost time too, however few pages it has.
+                spent += region.lazy_pages.scan_cost(0, usize::MAX) + region.written.len() / 512;
             }
             let dst_region = dst_slot.as_mut().unwrap();
             // Read-only private file/VMO mapping: its clean pages are the backing's own and the
@@ -446,6 +449,12 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 // The child's table slot first (its chunk may need memory):
                 // nothing is referenced or copied yet when this fails.
                 if !dst_region.lazy_pages.try_prepare(i, i + 1) { return Err(CloneErr::Oom); }
+                // Written, or written back, since the child's bitmap was copied (between two steps).
+                let wr = region.is_written(i);
+                if wr != dst_region.is_written(i) {
+                    dst_region.set_written(i, wr);
+                    if wr && !dst_region.is_written(i) { return Err(CloneErr::Oom); }
+                }
                 if !is_shared {
                     // DMA-pinned private page: the parent keeps the frame and
                     // its mapping untouched; the child gets an eager copy.
@@ -454,6 +463,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                         Err(()) => return Err(CloneErr::Oom),
                     };
                     if let Some(cp) = pinned_copy {
+                        if region.flags.contains(PageFlags::EXECUTE) { crate::pagecache::sync_icache(cp, 0, PAGE_SIZE); }
                         dst_region.lazy_pages[i] = cp;
                         dst_region.lazy_count += 1;
                         dst_region.set_written(i, true);
@@ -482,12 +492,16 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                     if !is_shared {
                         map_page(src_root, region.start + i * PAGE_SIZE, phys, install_flags);
                     }
-                } }
+                } } else if !is_shared { unsafe { unmap_page(src_root, region.start + i * PAGE_SIZE); } }
             }
         }
         c.region += 1; c.page = 0; c.started = false;
         if spent >= budget_pages && c.region < src.regions.len() { return Ok(false); }
     }
+    // The steps filled the child's slots only; from here on it is a whole address space. Every page is shared by now, and
+    // nobody else sees the child: 25 000 mappings are not indexed with every other fork and copy-on-write fault waiting.
+    drop(cow_guard);
+    if !c.dst.index_like(src) { return Err(CloneErr::Oom); }
     Ok(true)
 }
 

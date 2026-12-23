@@ -1,5 +1,5 @@
 #!/bin/sh
-# watchdog feeder (init starts it today)
+# watchdog feeder (init starts it; it exits 0 when there is nothing to do, which runit would restart)
 # Disabled by default (`down` file): remove it to enable. Missing binary: stay down instead of looping.
 exec 2>&1
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin

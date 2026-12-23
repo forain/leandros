@@ -25,7 +25,7 @@ kernel fault. See [servers/README.md](../servers/README.md) for the server layer
 | [pci.rs](../../drivers/src/pci.rs) | Bus scan (cached), config space through port `0xCF8` (x86_64) or ECAM, ECAM from ACPI MCFG on x86_64, `PciFunction` with full 4 KiB config access | [below](#pci) |
 | [irq.rs](../../drivers/src/irq.rs) | `request_irq`/`free_irq`, x86_64 IDT vector allocator, MSI and MSI-X for any PCI function, aarch64 GIC lines | [below](#interrupts) |
 | [virtio.rs](../../drivers/src/virtio.rs) | Shared virtio PCI capability and virtqueue structures | [below](#virtio) |
-| [virtio_blk.rs](../../drivers/src/virtio_blk.rs) | Block devices, 512-byte sectors, one lock per disk, batched multi-block requests | [block devices](#block-devices) |
+| [virtio_blk.rs](../../drivers/src/virtio_blk.rs) | Block devices, 512-byte sectors, one lane per kind of request, batched multi-block requests | [block devices](#block-devices) |
 | [virtio_net.rs](../../drivers/src/virtio_net.rs) | Network device under smoltcp | [servers/networking.md](../servers/networking.md) |
 | [virtio_keyboard.rs](../../drivers/src/virtio_keyboard.rs) | virtio-input keyboard and tablet → evdev event0/event1 | [input.md](../input.md) |
 | [virtio_rng.rs](../../drivers/src/virtio_rng.rs) | Entropy for the kernel CSPRNG | [virtual-machines.md](virtual-machines.md#entropy) |
@@ -81,6 +81,12 @@ one lookup. Config space is reached through:
   Every MCFG record is kept (segment, start and end bus) and a function's page is found per bus range with start-bus-relative offsets. `PciFunction` carries a **segment**:
   `scan()` returns segment 0 only, and `scan_extra_segments()` enumerates the other MCFG segments separately (no driver binds them yet), because the legacy-addressed free
   functions cannot reach another segment.
+- **Scan on x86_64**: every bus from 0 to 255. In a virtual machine whose ACPI tables have no `_BBN` object (bus 0 is
+  the only root bus) the scan and the early USB handoff visit only bus 0 and the buses the numbered bridges lead to: each
+  probe of an empty slot is two VM exits, about 16000 for the flat scan. The boot log then has `[PCI] one root bus: scanned
+  N of 256 buses`. If the kernel cannot read one of the tables (a length below the header or of 4 MiB and more), it probes
+  every bus. A second root bus without `_BBN`, or with one only in a table that AML loads later, is not found that
+  way: `pci.scan=flat` probes every bus.
 - **aarch64**: the ECAM base from the device tree or ACPI; a config access to a bus beyond the ECAM window reads as absent instead of faulting. On `rpi5` it is zero (no ECAM): the
   BCM2712 root complex is brought up and link-trained by `brcmstb_pcie.rs` and RP1 sits behind it ([raspberry-pi-5.md](raspberry-pi-5.md#pcie-and-rp1)); scanning it
   as ECAM, as the very first bring-up did, produced asynchronous aborts that surfaced much later as an SError blamed on init
@@ -114,8 +120,8 @@ Drivers that do need interrupts use [irq.rs](../../drivers/src/irq.rs):
   **ITS** (lane a64its): the kernel builds the command queue and device/collection tables, maps the
   function's requester ID to a DeviceID through the ACPI IORT, and delivers each vector as an LPI.
   virtio-net and NVMe (`nvme.msix=1`) use it, `/proc/interrupts` lists the LPI counts, and
-  `gic.its=0` turns it off. Limits: a flat device table (DeviceID below 65536), delivery to the BSP
-  only, IORT SMMU chains are not followed, and HVF refuses an ITS so the Mac stays on INTx. Real
+  `gic.its=0` turns it off. The device table is two-level when a flat one would be too large, and a vector can be aimed
+  at any CPU (`request_msi` with a CPU; `nvme.irqaff=1` uses it), the boot CPU by default. Limits: DeviceIDs below 65536, IORT SMMU chains are not followed, and HVF refuses an ITS so the Mac stays on INTx. Real
   Graviton is unverified. Without an ITS `request_msi` returns `Unsupported` and drivers poll.
 - **Handler contract**: handlers run in hard-IRQ context with interrupts masked on whatever task was
   interrupted. They must not sleep; they may take `KSpinLock`s, wake waiters, queue work items, and
@@ -163,8 +169,16 @@ The block layer has a stable seam and two compile-time shapes:
 - **Runtime changes to the registry.** `BLKRRPART` and `BLKPG` add and delete partitions in the registry, so a partition created at run time is mountable by `/dev` name, `LABEL=` and `PARTUUID=`.
   A raw write to a block node sends its head, body and tail as one `write_blocks` request (only the partial first and last blocks are read first) with the same read-only and bounds checks.
 - **I/O counters.** Each device counts successful reads, writes and 512-byte sectors in the block driver itself (`iostats.rs`, shared by the runtime registry and the SD facade); a whole-disk row includes its
-  partitions. `/proc/diskstats` prints them in the Linux 5.5+ 17-field layout (the discard and flush fields are zero), which `btm` and `iostat`-style tools read.
+  partitions. `/proc/diskstats` prints them in the Linux 5.5+ 17-field layout (discards and flushes included), which `btm` and `iostat`-style tools read.
 
+- **virtio-blk lanes.** No lock covers a whole virtio disk while it works. Reads, writes, flushes and callers
+  that cannot sleep each have a lane (header page, 256 KiB bounce buffer, three descriptors) behind a FIFO
+  sleeping mutex held for one request, so a flush that keeps the host busy for seconds delays no reader. The
+  ring is behind a spinlock held for a few instructions, and any waiter files all completions it finds. The
+  lanes show up as `VIRTIO_BLK_RD`, `_WR`, `_FLUSH` and `_ATOMIC` in `[LOCKHOLD]`/`[LOCKWAIT]` lines. A flush
+  queued behind one that started after it was asked for is not sent again. A caller that may sleep gives its
+  CPU away once a request is 1 ms old; the atomic lane never does. With a queue below 12 descriptors or no
+  memory for the lanes, all requests share one lane.
 - **virtio-blk completion wait** is hybrid: the waiter polls the used ring for `virtio_blk.spin_us`
   microseconds (default 50) and only then parks (`wfi`/`hlt`) until the completion interrupt (MSI-X on
   x86_64, the shared INTx SPI on aarch64). Parking straight away was measured slower on aarch64 HVF
@@ -286,6 +300,7 @@ Kernel command-line knobs (`[iwlwifi] QoS/HT: …` in the boot log shows which a
 | `iwlwifi.htrate=0` | on | HT association, legacy TX rates |
 | `iwlwifi.txsgi=0\|1` | unset | short guard interval, tri-state and honoured by the rate-control column search: unset lets it try SGI when the AP receives it (HT only; VHT 80 stays long GI), `1` starts on SGI, `0` never uses it |
 | `iwlwifi.txmimo=0` | on | two-stream TX is on at both bands since lanes iwl5g and iwlmimo24 (2026-11-21; 2.4 GHz HT20 TX went from 35 to 59 Mbit/s on the laptop); `0` turns it off everywhere. It was opt-in (`txmimo=1`, MCS 12–15) because Bluetooth coexistence shares an antenna |
+| `iwlwifi.rscol=0` | on | rate control stays in its column instead of also trying short GI and two streams |
 | `iwlwifi.vht=0` / `iwlwifi.vhttx=0` | on / on | VHT at 80 MHz on 5 GHz where the AP and NVM allow it / VHT TX rates on a VHT link (5 GHz VHT80 2x2 verified on the laptop; TX had been stuck at HT40 single stream) |
 | `iwlwifi.tx40=0` | on | on a 40 MHz link, transmit HT at 20 MHz (receive stays 40 MHz) |
 | `iwlwifi.txstbc=0`, `iwlwifi.txldpc=0` | on | no STBC / no LDPC on transmit |
@@ -344,11 +359,11 @@ The NVMe driver keeps many commands in flight per controller: one I/O queue pair
 
 ## AMD GPU userspace (December 2026)
 
-On x86-64 the AMD userspace is the `mesa-leandros` packages (radeonsi, RADV, VA-API) with `libdrm_amdgpu` in the base libdrm. `amdgpu.fake=1` selects a fake kernel UAPI backend whose `INFO` answers were captured from a real Raphael iGPU: GEM, VA, context, BO list and command submission with signalled fences. Its soft command processor executes PM4 packet streams (`WRITE_DATA`, `COPY_DATA`, `WAIT_REG_MEM`, `RELEASE_MEM`, indirect buffers) and SDMA 5.2 copy, fill and fence, with layouts checked against Linux v6.12. This is a test backend, not hardware support; `amdgpu.uapi_log=1` logs the ioctls. No firmware or vendor BIOS image is shipped.
+On x86-64 the AMD userspace is the `mesa-leandros` packages (radeonsi, RADV, VA-API) with `libdrm_amdgpu` in the base libdrm. `amdgpu.fake=1` selects a fake kernel UAPI backend whose `INFO` answers were captured from a real Raphael iGPU: GEM, VA, context, BO list and command submission with signalled fences. Its soft command processor executes PM4 packet streams (`WRITE_DATA`, `COPY_DATA`, `WAIT_REG_MEM`, `RELEASE_MEM`, indirect buffers) and SDMA 5.2 copy, fill and fence, with layouts checked against Linux v6.12. One submission runs at a time; one that runs for more than 10 s is ended and its fence carries `ETIME`, like a hung ring on Linux; a kill of the process ends a running and a waiting submission at once. This is a test backend, not hardware support; `amdgpu.uapi_log=1` logs the ioctls. No firmware or vendor BIOS image is shipped.
 
 ## Watchdog
 
-`/dev/watchdog` implements the Linux uapi (`WDIOC_*`, magic close `V`; an unclean close keeps the deadline). Pi 5: the PM watchdog is fed by the kernel until userspace first opens the device, then `/bin/wdtd` (60 s timeout, pings every 10 s, supervised by init) feeds it; when userspace misses its timeout, or an unconfirmed `tryboot` trial passes its deadline plus 60 s, the kernel stops feeding after flushing the log. Other machines get a softdog kernel thread that restarts the machine; `wdt.user=0` removes the device. A hung-task detector reports runnable-but-unscheduled tasks and soft-lockup reports reach the kernel log; the `[WDOG]` stall line carries each CPU's last interrupt (see [../development/debugging.md](../development/debugging.md)). Suite `wdt`.
+`/dev/watchdog` implements the Linux uapi (`WDIOC_*`, magic close `V`; an unclean close keeps the deadline). Pi 5: the PM watchdog is fed by the kernel until userspace first opens the device, then `/bin/wdtd` (60 s timeout, pings every 10 s, supervised by init) feeds it. Every 30 s it writes 4 KiB to `/var/lib/wdtd/alive`: an I/O error or a hang withholds the ping, a full disk, a used-up quota or a read-only mount does not, as long as the disk still answers: an fsync of the directory after a new timestamp, and a 4 KiB direct read of the alive file and of `/bin/wdtd`. That is a good sign, not a proof. A dead disk can stay hidden when f2fs has the blocks in its block cache, when the root is an overlay (the lower layer's page cache answers) or when neither file is on that file system. Too little memory or too many open files withholds it only after 10 minutes without a check that got through; the reset then follows one timeout later. When userspace misses its timeout, or an unconfirmed `tryboot` trial passes its deadline plus 60 s, the kernel stops feeding after flushing the log. The AMD FCH watchdog (`wdt.fch=SECS`) works the same way and reports a reset it caused (`WDIOC_GETBOOTSTATUS` 32). On both boards a busy CPU that takes no timer tick for 45 s stops the feeding too, and so does an idle one that takes no interrupt at all for as long although cpu0 kicks it. A suspend stops the FCH timer last and the resume starts it first; if the hardware does not come back, the softdog takes over. Other machines get a softdog kernel thread that restarts the machine. A shutdown that hangs is cut off too: after 5 minutes (hardware watchdog, or a softdog that was armed), and 60 s after a restart the softdog itself asked for, which then resets without a sync; `wdt.user=0` removes the device. A hung-task detector reports runnable-but-unscheduled tasks and soft-lockup reports reach the kernel log; the `[WDOG]` stall line carries each CPU's last interrupt (see [../development/debugging.md](../development/debugging.md)). Suite `wdt`.
 
 ## Rules every driver follows
 

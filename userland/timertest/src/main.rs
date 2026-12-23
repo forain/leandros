@@ -22,6 +22,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, Ordering};
 
 mod posixtime;
+mod timex;
 
 type c_int = i32;
 type c_long = i64;
@@ -116,6 +117,8 @@ mod nr {
     pub const EPOLL_PWAIT2: i64 = 441;
     pub const GETTID: i64 = 186;
     pub const CLOCK_SETTIME: i64 = 227;
+    pub const ADJTIMEX: i64 = 159;
+    pub const CLOCK_ADJTIME: i64 = 305;
 }
 #[cfg(target_arch = "aarch64")]
 mod nr {
@@ -134,6 +137,8 @@ mod nr {
     pub const EPOLL_PWAIT2: i64 = 441;
     pub const GETTID: i64 = 178;
     pub const CLOCK_SETTIME: i64 = 112;
+    pub const ADJTIMEX: i64 = 171;
+    pub const CLOCK_ADJTIME: i64 = 266;
 }
 
 const TFD_TIMER_ABSTIME: i64 = 1;
@@ -226,6 +231,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
         return f;
     }
 
+    // `timertest adjtimex`: only the calls that steer the clock.
+    if argc > 1 && *(*argv.add(1)) == b'a' { return timex::all(); }
+
     if !test_timer_create_delete_slot_zero() { failures += 1; }
     if !test_timer_oneshot_signal_delivery() { failures += 1; }
     if !test_timer_periodic_overrun() { failures += 1; }
@@ -247,6 +255,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     if !test_timerfd_realtime_vs_monotonic() { failures += 1; }
     if !test_clock_nanosleep_realtime_abstime() { failures += 1; }
     if !test_timerfd_cancel_on_set() { failures += 1; }
+    if !test_timerfd_far_values() { failures += 1; }
+    if !test_timerfd_create_flags() { failures += 1; }
     if !test_itimer_subtick_arms_never_early() { failures += 1; }
     if !test_alarm_wakes_pause() { failures += 1; }
     if !test_setitimer_wakes_sigsuspend() { failures += 1; }
@@ -264,6 +274,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     if !posixtime::test_sigev_thread_callback() { failures += 1; }
     if !posixtime::test_clock_step_moves_realtime_waiters() { failures += 1; }
     if !posixtime::test_times_and_loadavg() { failures += 1; }
+    failures += timex::all();
 
     puts(b"--- timertest done ---\n\0".as_ptr());
     failures
@@ -1287,6 +1298,47 @@ unsafe fn tfd_readable(tfd: c_int, timeout_ms: c_int) -> bool {
 unsafe fn tfd_read(tfd: c_int) -> Result<u64, c_int> {
     let mut count: u64 = 0;
     if read(tfd, &mut count as *mut u64 as *mut u8, 8) == 8 { Ok(count) } else { Err(*__errno_location()) }
+}
+
+/// Values up to the end of the type: an interval that never ends gives one
+/// expiry and no second one, an instant or a delay that far away is not due.
+unsafe fn test_timerfd_far_values() -> bool {
+    let name = b"timerfd_far_values\0";
+    const FAR: timespec = timespec { tv_sec: i64::MAX, tv_nsec: 999_999_999 };
+    const NONE: timespec = timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ok = true;
+    for clk in [CLOCK_REALTIME, CLOCK_MONOTONIC] {
+        let tfd = syscall(nr::TIMERFD_CREATE, clk as c_long, TFD_NONBLOCK) as c_int;
+        if tfd < 0 { return report(name, false); }
+        for iv in [FAR, timespec { tv_sec: i64::MAX / 1_000_000_000, tv_nsec: 0 }, timespec { tv_sec: 18_446_744_073, tv_nsec: 0 }] {
+            let its = itimerspec { it_interval: iv, it_value: timespec { tv_sec: 0, tv_nsec: 20_000_000 } };
+            ok &= tfd_settime(tfd, 0, &its, core::ptr::null_mut()) == 0;
+            ok &= tfd_readable(tfd, 2000) && tfd_read(tfd) == Ok(1);
+            ok &= !tfd_readable(tfd, 100) && tfd_read(tfd).is_err();
+            ok &= tfd_gettime(tfd).map_or(false, |c| c.it_value.tv_sec > 1_000_000_000);
+        }
+        for flags in [0, TFD_TIMER_ABSTIME] {
+            let its = itimerspec { it_interval: NONE, it_value: FAR };
+            ok &= tfd_settime(tfd, flags, &its, core::ptr::null_mut()) == 0;
+            ok &= !tfd_readable(tfd, 100);
+        }
+        close(tfd);
+    }
+    report(name, ok)
+}
+
+/// timerfd_create takes TFD_NONBLOCK and TFD_CLOEXEC, anything else is EINVAL.
+unsafe fn test_timerfd_create_flags() -> bool {
+    const TFD_CLOEXEC: i64 = 0o2000000;
+    let good = syscall(nr::TIMERFD_CREATE, CLOCK_MONOTONIC as c_long, TFD_NONBLOCK | TFD_CLOEXEC) as c_int;
+    let mut ok = good >= 0;
+    close(good);
+    for f in [1i64, 0o2, 0o2000, 1 << 30] {
+        let r = syscall(nr::TIMERFD_CREATE, CLOCK_MONOTONIC as c_long, f | TFD_NONBLOCK) as c_int;
+        ok &= r == -22; // `syscall` gives the kernel's own result
+        if r >= 0 { close(r); }
+    }
+    report(b"timerfd_create_flags\0", ok)
 }
 
 /// Fork a child that waits on `tfd` (blocking read, or poll then read when

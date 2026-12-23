@@ -32,7 +32,7 @@ REPO = os.path.expanduser("~/code/leandros")
 ART = os.path.expanduser("~/code/leandros-artifacts")
 DRIVER = f"{REPO}/.claude/skills/run-leandros/driver.py"
 SCMRUN = f"{ART}/scmrun.py"
-SCRATCH = ("/private/tmp/claude-501/-Users-forain-code-leandros/"
+SCRATCH = ("/tmp/leandros-notes/"
            "07b19cad-edf7-479d-84b0-21f06bc8ec0a/scratchpad")
 RESULTS = f"{SCRATCH}/m9-vfstest-control.txt"
 FILES = ["kernel/src/syscall.rs", "userland/epolltest/src/main.rs"]

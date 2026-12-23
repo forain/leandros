@@ -176,7 +176,7 @@ normal run.
 - Nothing can bring the picture back once IOGPU has denied the process; the
   guest-side answer is "keep running", not "recover". A QEMU-side reset of
   the virgl renderer (new EGL display) would be the next step if it recurs.
-- x86_64/KVM not tested: the linux desktop (172.16.158.150) timed out on ssh.
+- x86_64/KVM not tested: the linux desktop (192.0.2.150) timed out on ssh.
 - x86_64/TCG `timertest` `timerfd_abstime_future` failed once in the full
   regress run and passed 3/3 on a rerun (TCG timing; no timer code touched).
 

@@ -34,6 +34,8 @@ pub const PM_PCI: u32 = 2;
 pub const PM_PCI_DEEP: u32 = 4;
 /// Real S3 (lane s3core): save PCI config without clobbering, restore everything unconditionally.
 pub const PM_S3: u32 = 8;
+/// The clocks count the hold time once more as time asleep, as after a real sleep (for tests).
+pub const PM_SLEPT: u32 = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -81,6 +83,19 @@ pub(crate) fn xhci_suspend(f: u32) -> Result<String, String> {
 pub(crate) fn xhci_resume(f: u32) -> Result<String, String> {
     if f & PM_S3 != 0 { return drivers::usb_hcd::pm_resume_s3(); }
     drivers::usb_hcd::pm_resume()
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn fch_wdt_suspend(_: u32) -> Result<String, String> {
+    Ok(String::from(if drivers::fch_wdt::pm_suspend() { "timer stopped" } else { "not armed" }))
+}
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn fch_wdt_resume(_: u32) -> Result<String, String> {
+    match drivers::fch_wdt::pm_resume() {
+        Ok(true) => Ok(String::from("timer started")),
+        Ok(false) => Ok(String::from("not armed")),
+        Err(e) => Err(alloc::format!("{}: software watchdog from now on", e)),
+    }
 }
 
 static PCI_SAVED: spin::Mutex<Option<alloc::vec::Vec<drivers::pci_pm::FnState>>> = spin::Mutex::new(None);
@@ -158,6 +173,8 @@ pub(crate) fn devs_resume(done: usize, flags: u32, out: &mut String) -> bool {
 /// waits at the block gate) and to the report string.
 pub fn freeze_cycle(flags: u32, hold_ms: u32) -> (bool, String) {
     let mut out = String::new();
+    // Whoever suspends the devices resumes them, killed or not; the hold ends early then.
+    let _stay = sched::ksync::must_finish();
     if BUSY.swap(true, Ordering::AcqRel) {
         line(&mut out, "busy: a cycle is already running");
         return (false, out);
@@ -181,7 +198,7 @@ pub fn freeze_cycle(flags: u32, hold_ms: u32) -> (bool, String) {
     if ok {
         line(&mut out, &alloc::format!("all devices quiesced after {} us", (sched::monotonic_ns() - t0) / 1000));
         let until = sched::monotonic_ns() + hold_ms as u64 * 1_000_000;
-        while sched::monotonic_ns() < until { sched::kthread::msleep(5); }
+        while sched::monotonic_ns() < until && !sched::signal::fatal_signal_pending() { sched::kthread::msleep(5); }
     }
     let steps = STEPS.lock();
     for d in steps[..done.min(steps.len())].iter().rev() {
@@ -203,8 +220,13 @@ pub fn sys_pm_test(arg: usize) -> isize {
     let mut req = PmTestReq { flags: 0, hold_ms: 0, buf: 0, buf_len: 0 };
     let n = core::mem::size_of::<PmTestReq>();
     if unsafe { sched::uaccess::copy_from_user(&mut req as *mut _ as *mut u8, arg, n) } != 0 { return -14; }
-    if req.hold_ms > 60_000 || req.flags & !(PM_XHCI_HALT | PM_PCI | PM_PCI_DEEP) != 0 { return -22; }
+    if req.hold_ms > 60_000 || req.flags & !(PM_XHCI_HALT | PM_PCI | PM_PCI_DEEP | PM_SLEPT) != 0 { return -22; }
     let (ok, rep) = freeze_cycle(req.flags, req.hold_ms);
+    if ok && req.flags & PM_SLEPT != 0 {
+        let ns = req.hold_ms as u64 * 1_000_000;
+        sched::clock_slept(ns);
+        crate::syscall::clock_slept_waiters(ns);
+    }
     if req.buf != 0 && req.buf_len > 0 {
         let mut v: Vec<u8> = rep.into_bytes();
         v.truncate(req.buf_len as usize - 1);

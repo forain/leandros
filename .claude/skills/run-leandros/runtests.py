@@ -24,15 +24,22 @@ Options:
                              mcfgseg  host:mcfgsegtest.py alone (x86_64 pxb-pcie expander: MCFG records logged, rng on bus 0x41 enumerated)
                              usbisoch host:usbisochtest.py alone (xHCI isoch OUT: 2 s 1 kHz sine to usb-audio, WAV checked)
                              blkbatch host:blkbatchtest.py alone (ktest=blkbatch: merged + batched writes on a scratch NVMe, verified)
-                             blkfua   host:blkfuatest.py (ktest=blkfua x2: raw_write_flags FUA/PREFLUSH order, crash cut, fault injection, owned write fence token; scratch NVMe and virtio-blk)
+                             blkfua   host:blkfuatest.py (ktest=blkfua x2: raw_write_flags FUA/PREFLUSH order, crash cut, fault injection, owned write fence token; scratch NVMe and virtio-blk; BLKDISCARD on both, FITRIM under writes, loop discard)
+                             heldcpu  host:heldcputest.py alone (a disk request that takes 2 s does not stop the tasks queued on that CPU)
                              blkslow  host:blkslowtest.py alone (3 s late virtio-blk request survives; page-in EIO = SIGBUS)
+                             s3gs     host:s3gstest.py alone (x86_64, nosmp pm.s3=1: a program's GS base over pm_test=core and a real S3)
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
                              blkflush host:blkflushtest.py + usbflushtest.py (usb-storage FUA/fsync; virtio-blk cache=writeback + nvme VWC=1: F_FLUSH / Flush+FUA used, fsync claim survives a SIGKILL x3)
                              blkpgreg host:blkpgregtest.py alone (runtime GPT + BLKRRPART/BLKPG: new partition mounts, EBUSY, delete -> ENXIO)
                              xfsro    host:xfsrotest.py alone (XFS read-only server, gate G1: factory images xs/xr/xsp mounted ro, tree vs the Linux oracle manifest, write fence)
-                             fatmod   host:fatmodtest.py (private FAT_FS=m build: fat.ko autoload by type vfat/exfat, EBUSY, reload x3, 200x race, blacklist, fatro under =m)
+                             fatmod   host:fatmodtest.py (private FAT_FS=m build: fat.ko autoload by type vfat/exfat, EBUSY, reload x3, 200x race, blacklist, fatro and fatrw under =m)
+                             fatrw    host:fatrwtest.py alone (vfat/exfat read-write with fat.rw=1: file operations, full volume, remount, power cut, fsck.fat / fsck.exfat on the host)
+                             udisks   host:udiskstest.py alone (udevd + udisks2 + gvfs without a desktop: a USB stick is listed, mounted by the login user, pulled; start with a failing udevd)
                              fatro    host:fatrotest.py alone (read-only vfat/exfat, images from fatimg.py: every file by sha256, mount options, names, statfs, damaged images, 200x mount)
+                             ext4mod  host:ext4modtest.py (private EXT4_FS=m build: ext4.ko autoload by type ext4/ext3/ext2, EBUSY, reload x3, 200x race, blacklist, ext4ro under =m)
+                             ext4rw   host:ext4rwtest.py alone (ext4 read-write with ext4.rw=1: file operations, 3000 names, ACL, full volume, remount, power cut; e2fsck -fn in the guest and on the host)
+                             ext4ro   host:ext4rotest.py alone (read-only ext4/ext3/ext2 on volumes the guest makes with mke2fs: every file by sha256, hashed directories, xattrs/ACL, dirty log vs e2fsck, options, refusals, damage, 200x mount)
                              xfsrwmnt host:xfsrwmnt.py alone (XFS read-write mount, xfs.rw=1: gate, owned write fence, setattr, fsync reaches the log, umount leaves a clean log; xfs.rw=0 images bit-identical; xfs_repair -n + Linux loop mount of the image FILES)
                              xfsrecov host:xfsrecov.py alone (XFS ro mount of DIRTY logs: in-memory replay, tree vs the Linux-recovered oracle, image hashes unchanged, write fence)
                              rpi5check host:rpi5checktest.py (cargo check of the --features rpi5 kernel)
@@ -50,6 +57,7 @@ Options:
                              fastbuild host:fastbuildtest.py (host only: a second build compiles nothing and takes seconds; every kind of kernel input compiles the kernel again, nothing else does)
                              fastbuildfull host:fastbuildtest.py --full (the same with every program and the root image; build machines only)
                              stepaudit host:stepaudittest.py (Linux build machines: every build step under strace reads only what it declared as input)
+                             regress2  second run beside regress: host:suitetest.py <suite> for the suites with a cmdline, RAM or devices of their own, timing suites
                              harness   host:harnesstest.py (line-buffering, auto -D on host tracing, quoted-command survival)
                              nvmeebs  host:nvmeebstest.py alone (Amazon EBS NVMe quirks via nvme.quirks=amzn: by-id links, writable root, 300 s stall cap)
                              stdev    host:stdevtest.py alone (two cloned f2fs mounts: distinct st_dev, cp -a works)
@@ -60,7 +68,7 @@ Options:
                              kexecel2 host:kexecel2test.py alone (aarch64 TCG virtualization=on: EL2 stub kexec chains non-KVM<->KVM, incl. a Limine E2H-drop first boot (case L); needs BUILD_KVM_SIBLING=1 build)
                              el2boot  /bin/true + "[el] running at EL1" on a non-KVM kernel (aarch64 TCG, virtualization=on, Limine entry E2H=1 MMU on)
                              kvmvhe   host:kvmvhetest.py alone (aarch64 TCG, needs a CONFIG_KVM=y kernel: virtualization=on, Limine + direct, "[el] running at EL2 (VHE)")
-                             kvmmte   kvmtest excmte alone (aarch64 TCG, CONFIG_KVM=y kernel: virt,virtualization=on,mte=on + -cpu max: KVM_CAP_ARM_MTE guest tags, tag check fault, TCO)
+                             kvmmte   kvmtest excmte and mteslots (aarch64 TCG, CONFIG_KVM=y kernel: virt,virtualization=on,mte=on + -cpu max: KVM_CAP_ARM_MTE guest tags, tag check fault, TCO)
                              kvmx86   kvmtest all on x86_64 (CONFIG_KVM=y, AMD SVM: nested `-cpu host,+svm` or TCG `-cpu max`; own VMM, userspace irqchip)
                              kvmgate  meta: kvm + kvmv2 + kvmmte + kvmvhe, each in its own runtests process (they set process-wide env), up to
                                       --shards at once; needs a CONFIG_KVM=y build (farm: RG_KCFG=kvm regress3.sh <ref> aarch64)
@@ -70,21 +78,26 @@ Options:
                              autologin (host:autologintest.py: greetd autologin off by default, on for a renamed account, logout returns to the greeter) | audio-session|ffaudio|video|clickmove|ccterm|bttest|udevhot|gpuev|minimize|notifpanel|coreutils  host:virglsessiontest.py <name> (virgl COSMIC session suites, own boot; coreutils = brush guest; `virgl` = the first four)
                              busdact  busd activation contract, no portal (slow service waited for, exit -> Spawn.ChildExited, never claims -> TimedOut at 120 s); ~2.5 min
                              portalshot host:portalshottest.py alone (live COSMIC session: portal Screenshot returns response 0 and a non-empty PNG)
-                             stoplock host:stoplocktest.py alone (reboot / power-off / kexec / panic while a stopped CPU holds the GPU, console and heap locks)
+                             stoplock host:stoplocktest.py alone (reboot / power-off / kexec / panic / kernel fault while a stopped CPU holds the GPU, console and heap locks)
                              irqpanic host:irqpanictest.py alone (ktest=irqpanic lockdep=strict: panic from IRQ context reaches the console; opt-in)
                              sleepstress host:sleepstresstest.py alone (ktest=sleepstress: timed sleepers never stall; opt-in)
                              ksyncsleep host:ksyncsleeptest.py alone (ktest=ksyncsleep: IRQ-driven waits made under a spin::Mutex complete; opt-in)
                              mkwrite  host:mkwritetest.py alone (ktest=mkwrite: the sleeping page_mkwrite protocol of shared file mappings; opt-in)
+                             lateflush host:lateflushtest.py alone (ktest=lateflush: pages behind a late TLB flush are collected before memory is refused; opt-in)
+                             pctrunc  host:pctrunctest.py alone (ktest=pctrunc: page-cache truncate against fills in flight and stale sizes; opt-in)
                              kstackguard host:kstackguardtest.py alone (ktest=kstackguard: guarded kernel stacks; opt-in)
+                             vheap    host:vheaptest.py alone (ktest=vheap: heap blocks made of scattered pages; opt-in)
                              kvalow   host:kvalowtest.py alone (ktest=kvalow: kva page tables under memory pressure with an unmap parked; opt-in)
+                             vmatable host:vmatabletest.py alone (ktest=vmatable: the VMA table and its index against a page model; opt-in)
+                             tlbpark  host:tlbparktest.py alone (ktest=tlbpark: kernel stacks behind a late TLB flush stay visible and bounded; opt-in)
                              kmodflush host:kmodflushtest.py alone (ktest=kmodflush: module window unmap from a process root flushes every CPU; opt-in)
                              tlback   host:tlbacktest.py alone (ktest=tlback: the TLB-flush ack runs with IRQs masked; opt-in)
                              kstackrace host:kstackracetest.py alone (ktest=kstackrace: concurrent kstack allocs into fresh 2 MiB regions; opt-in)
                              stackoverflow host:stackoverflowtest.py alone (ktest=stackoverflow: deliberate overflow must print the guard report; opt-in)
-                             kmodkapi host:kmodkapitest.py alone (kernel ktest=kmodkapi module-API self test; opt-in, not in the default run)
+                             kmodkapi host:kmodkapitest.py alone (kernel ktest=kmodkapi module-API self test)
                              instsetup host:instsetuptest.py alone (installer-setup-test.sh on nvme: --user/--timezone/--keymap/--lock-root install, opt-in, slow)
                              rawwrite host:rawwritetest.py alone (raw block-node write MB/s floors, aligned + unaligned head/tail, extra virtio-blk + NVMe disk, data exact)
-                             dbreinstall host:dbreinstalltest.py alone (dualboot-reinstall-test.sh: --mode dualboot --reinstall on the 60 GiB fixture, opt-in, slow; skips without the fixture)
+                             dbreinstall host:dbreinstalltest.py alone (dualboot-reinstall-test.sh: --mode dualboot --reinstall on the 60 GiB fixture, opt-in, slow; x86_64 only, needs the fixture)
                              guiwalk  host:ports/leandros-installer/test/guiwalk.py alone (installer GUI setup pages, GPU session, opt-in)
                              cmdline  host:cmdlinetest.py alone (>1500-byte kernel command line: the last knob reaches /proc/cmdline; over-long line warns)
                              rootstrict host:rootstricttest.py alone (named root= on a USB stick never falls back to vdb; rootwait, root.fail=reboot, hot-add, two sticks)
@@ -105,8 +118,13 @@ Options:
                              ssh      host:sshsmoke.py (the guest sshd from the host's ssh client)
                              sshfull  host:sshsmoke.py --full (keys, sftp/scp, git over ssh/https)
                              straysweep host:straysweeptest.py (greetd exit spares detached ssh jobs; implies --virgl: greetd needs a GL renderer)
+                             oldgreetd host:oldgreetdtest.py (a session of a greetd that writes no login id keeps its keyboard when somebody logs in over ssh; needs a boot without a greeter)
+                             memguard host:memguardtest.py (the memory guard kills the largest program of a remote login; implies --virgl)
+                             pkauth   leandros-sysbus pk-auth-test alone (the password question of package changes)
                              pktest   leandros-sysbus pk-test alone (PackageKit facade: install/remove htop over the network)
                              net      /bin/nettest alone
+                             unixsock /bin/scmtest and /bin/scmtest bind (AF_UNIX state checks)
+                             peercred /bin/scmtest and /bin/scmtest cred (SO_PEERCRED, getsockopt lengths)
                              udp      /bin/udptest alone
                              tcpresv  /bin/tcpresv alone (large TCP send/recv, peek, close/RST stress)
                              vfs      /bin/vfstest alone (flock, POSIX + OFD byte-range locks, renames, perms)
@@ -117,6 +135,7 @@ Options:
                              kparks   host:kparkstest.py alone
                              podpasta host:podpastatest.py alone (rootless podman on pasta: echo, host wget, -p port-forward, dns, churn, no leaks)
                              podsmoke host:podsmoketest.py alone (root podman run --rm alpine echo hi; skips without the alpine image)
+                             podovl   host:podovltest.py alone (podman --storage-driver overlay, root and rootless: native mount, writes, commit, no leaks)
                              podbridge host:podbridgetest.py alone (root podman default bridge: echo, host/bridge wget, dns, 20x churn, no leaks)
                              podpause host:podpausetest.py alone (podman pause/unpause freezes and resumes a container)
                              drm      /bin/drmsmoke + /bin/gpuprobe gl (needs --gpu virgl|venus)
@@ -151,11 +170,13 @@ Output: $FFSESSION_OUT (default /tmp/ffsession)/tests-<tag>/
   ledger RUNTESTS_FLAKE_LEDGER (default /data/bq-logs/flake-ledger.tsv: date, suite, arch, ref, tries).
   A failed attempt leaves no fail/ evidence of its own: a pass on retry leaves only the ledger row; if the last attempt
   fails too, its single fail/<NN>-<name>/ dir holds attempts-tail.txt (the earlier attempts' last 60 lines).
-  Commands in NO_RETRY (fpostest) are never retried: one failed attempt is the verdict.
+  Commands in NO_RETRY (fpostest, sockrace, f2fsdiotest) are never retried: one failed attempt is the verdict.
   RUNTESTS_FORCE_FAIL_ONCE=<regex> (tests only) fails the first attempt of matching commands.
 Exit status 0 iff every command returned 0 with a known status.
 LEANDROS_RUN_ID defaults to "runtests" (scopes driver.py's sockets/logs).
 """
+import ast
+import functools
 import json
 import platform
 import os
@@ -169,6 +190,9 @@ import tempfile
 import time
 
 os.environ.setdefault("LEANDROS_RUN_ID", "runtests")
+# The disks are copies that end with the run. A guest's fsync waited for the host's disk before: on test machines with an
+# SD card one flush took up to 60 s and more while other jobs wrote there, and logins, boots and timing checks failed.
+os.environ.setdefault("LEANDROS_DISK_CACHE", "unsafe")
 def pick_hostfwd_port(salt=""):
     """A host port for an auto-picked hostfwd rule. Below the ephemeral range
     (32768+, where outgoing connections and other QEMU forwards land), starting
@@ -289,6 +313,10 @@ SVC_CHECK = (
     "if [ -n \"$new\" ] && [ \"$new\" != \"$old\" ] && [ -d /proc/$new ]; then __r=1; break; fi; done; "
     "t sshd_restart_within_6s 'test $__r = 1'; echo \"svc: sshd restarted after ${__i}s (pid $old -> $new)\"; "
     "t sshd_listening 'wup sshd 5'; "
+    # Daemons that init hands over to runit: up, and started once (not by init as well).
+    "t utmpd_up 'wup utmpd 10'; t utmpd_once 'test $(grep -lx utmpd /proc/[0-9]*/comm | wc -l) = 1'; "
+    "t bthid_up 'grep -qwE \"bt=0|bthid=0\" /proc/cmdline || wup bthid 10'; "
+    "t netctl_watch_up 'test ! -e /dev/netctl || wup netctl-watch 10'; "
     "rm -rf $D/svctest-flap; rm -f $D/svctest-flap/starts; mkdir -p $D/svctest-flap; "
     "printf '#!/bin/sh\\necho x >> /etc/service/svctest-flap/starts\\nexit 1\\n' > $D/svctest-flap/run; chmod 755 $D/svctest-flap/run; "
     "__i=0; while [ $__i -lt 12 ] && [ ! -s $D/svctest-flap/starts ]; do sleep 1; __i=$((__i+1)); done; "
@@ -452,6 +480,7 @@ SPLIT_PARTS = [
         (SSHP + "quick,options,forwarding,accounts_extra,sshdcfg --sections match,forward", 0.145),
         (SSHP + "sshdcfg --sections certs,matchhost,principals", 0.196),
         (SSHP + "sshdcfg --sections revoked,env,rehash", 0.133),
+        (SSHP + "sshdcfg --sections access", 0.1),
         (SSHP + "sshdcfg2,privsep_isolation,privsep_hooks,privsep_grace --sections dflag,apc", 0.175),
         (SSHP + "sshdcfg2 --sections stream", 0.177),
         (SSHP + "privsep_stalled_monitor,privsep_highfd,privsep_perf,privsep_bulk,privsep_crash,privsep_count", 0.123)]),
@@ -480,10 +509,17 @@ ALONENEW = [
                 "/bin/loshardtest 4",
                 "/bin/memfstest",
                 "/bin/procdirfdtest",
+                "/bin/taskmaxtest devpts",   # suite taskmax has all cases; threads and procs need its 16 GB guest
+                "/bin/taskmaxtest limits",
+                "/bin/taskmaxtest loops",
+                "/bin/taskmaxtest mounts",
+                "/bin/taskmaxtest ptys",
                 "/bin/tcpstream 0",
                 "/bin/tcpstream 4",
                 "/bin/vdectest",
                 "host:blkbatchtest.py",
+                "host:blkfuatest.py --dev nvme",
+                "host:blkfuatest.py --dev virtio",
                 "host:blkmanytest.py",
                 "host:blkpgregtest.py",
                 "host:blkslowtest.py",
@@ -492,6 +528,7 @@ ALONENEW = [
                 "host:ec2inittest.py",
                 "host:irqctxtest.py",
                 "host:irqpanictest.py",
+                "host:heldcputest.py",
                 "host:kexecacpitest.py",
                 "host:kexecfdttest.py",
                 "host:kexectrybootest.py",
@@ -499,14 +536,20 @@ ALONENEW = [
                 "host:kstackguardtest.py",
                 "host:kmodflushtest.py",
                 "host:kstackracetest.py",
+                "host:vmatabletest.py",
+                "host:tlbparktest.py",
                 "host:tlbacktest.py",
+                "host:kmodkapitest.py",
                 "host:kvalowtest.py",
+                "host:vheaptest.py",
                 "host:ksyncsleeptest.py",
                 "host:ksynctest.py",
                 "host:linkmontest.py",
                 "host:bigmaptest.py",
                 "host:mcfgsegtest.py",
                 "host:mkwritetest.py",
+                "host:pctrunctest.py",
+                "host:lateflushtest.py",
                 "host:netidletest.py",
                 "host:netmetrictest.py",
                 "host:nettxtest.py --shape eth0:20000:20000:64:256:2",
@@ -524,9 +567,15 @@ ALONENEW = [
                 "host:stackoverflowtest.py",
                 "host:stdevtest.py",
                 "host:udppeertest.py",
+                "host:xfsnofailtest.py",
                 "host:xfsrotest.py",
+                "host:xfsrwmnt.py",
                 "host:fatrotest.py",
+                "host:fatrwtest.py",
                 "host:fatmodtest.py",
+                "host:ext4rotest.py",
+                "host:ext4rwtest.py",
+                "host:ext4modtest.py",
                 "host:v6injecttest.py",
 ]
 
@@ -534,6 +583,7 @@ ALONENEW = [
 ALONENIGHT = [
                 "host:autologintest.py",
                 "host:f2fscrashtest.py",
+                "host:f2fscrashtest.py --loop --iters 2",  # fsync of a loop device reaches its file
                 "host:f2fsogentest.py",
                 "host:f2fsorphantest.py",
                 "host:f2fsrfdroptest.py",
@@ -545,10 +595,39 @@ ALONENIGHT = [
                 "host:xfsrecov.py",
 ]
 
-# Pass alone, fail in parallel runs (kmodkapi k2b free-page count on x86_64 only, rootstrict b/e/g/h on both arches): out of every gate until fixed.
+# Failed in parallel runs (rootstrict read the console of the caller's guest too). Fixed; it moves to ALONENIGHT (up to 1 h)
+# after a parallel run has shown it.
 ALONEFLAKY = [
-                "host:kmodkapitest.py",
                 "host:rootstricttest.py",
+]
+
+# The second run beside regress: suites that need a kernel command line, RAM or devices of their own (regress has one VM
+# with one command line), timing suites, and programs that were in no suite. Not here: taskmax, whose guest has 16 GB.
+REGRESS2 = [
+                "/bin/ptytest",
+                "/bin/permtest",
+                "/bin/uptrtest",
+                "/bin/idletest",
+                "/bin/racetest",
+                "/bin/memfdbench",
+                "host:rawwritetest.py",
+                "host:suitetest.py oomtest",
+                "host:suitetest.py nitrox86",
+                "host:suitetest.py nitrolevel",
+                "host:suitetest.py cdev",
+                "host:suitetest.py vrr",
+                "host:suitetest.py drmfmts",
+                "host:suitetest.py amdfake",
+                "host:suitetest.py i915fake",
+                "host:suitetest.py i915fence",
+                "host:suitetest.py i915infence",
+                "host:suitetest.py i915crtc2",
+                "host:suitetest.py i915multi",
+                "host:suitetest.py i915hotplug",
+                "host:suitetest.py x86exit",
+                "host:suitetest.py x86exit --cmdline x86.sysret=0",
+                "host:suitetest.py wakelat",
+                "host:suitetest.py starve",
 ]
 
 # An overlay workdir whose directory got a recycled inode number (lane ovlwork): the `work` directory the mount makes
@@ -559,11 +638,32 @@ OVLREUSE = ("B=/home/.ovlreuse; hid=0; nl=0; i=0; while [ $i -lt 40 ]; do i=$((i
             "ls -d $B/W/work >/dev/null 2>&1 || hid=$((hid+1)); [ \"$(stat -c %h $B/W)\" = 3 ] || nl=$((nl+1)); "
             "umount $B/M; rm -rf $B 2>/dev/null; [ -d $B ] && { echo 2 > /proc/sys/vm/drop_caches; ls $B/W; rm -rf $B; }; sync; done; "
             "echo \"ovlreuse: hidden=$hid nlink=$nl of $i\"; [ $hid = 0 ] && [ $nl = 0 ]")
+# New objects on an overlay have the modes and ACLs they have on the plain file system, below a directory with a default ACL with
+# a named entry (a), without one (b), and with none. /home: layers are f2fs itself; /tmp: layers go through the VFS (`VfsFs`).
+# The image has find and diff only in busybox. Each listing has at least 100 lines (4 umasks, 4 directories, 6 objects), so two empty
+# ones do not pass for equal. (The shell has one umask for all of its subshells.)
+OVLMODE = ("find() { /bin/busybox.static find \"$@\"; }; diff() { /bin/busybox.static diff \"$@\"; }; "
+           "bad=0; for B in /home/.ovlmode /tmp/.ovlmode; do umount $B/M 2>/dev/null; rm -rf $B; mkdir -p $B/L/low $B/U $B/W $B/M $B/P/low; "
+           "mount -t overlay ovl -o lowerdir=$B/L,upperdir=$B/U,workdir=$B/W $B/M || bad=99; "
+           "for d in $B/P $B/M; do umask 022; mkdir $d/a $d/b; D=system.posix_acl_default; F=ffffffff; "
+           "/bin/xattr -W $D 0200000001000700${F}020007000700000004000500${F}10000700${F}20000000$F $d/a || bad=$((bad+1)); "
+           "/bin/xattr -W $D 0200000001000700${F}04000700${F}20000500$F $d/b || bad=$((bad+1)); "
+           "for m in 000 022 027 077; do for w in . low a b; do ( umask $m; cd $d/$w && : > f$m && mkdir d$m && mkfifo p$m && ln -s x l$m && mkdir -m 1777 s$m && : > d$m/f ) || bad=$((bad+1)); done; done; umask 022; "
+           "( cd $d && find . | sort | while read n; do stat -c '%n %a %F' $n; [ -L $n ] || for x in access default; do /bin/xattr -X system.posix_acl_$x $n 2>/dev/null; done; done ) > $d.txt; "
+           "n=$(wc -l < $d.txt); [ \"$n\" -ge 100 ] || { echo \"ovlmode: $d: only $n lines\"; bad=$((bad+1)); }; done; "
+           "diff $B/P.txt $B/M.txt || bad=$((bad+1)); "
+           "v=\"$(stat -c %a $B/M/f022) $(stat -c %a $B/M/low/d077) $(stat -c %a $B/M/a/f077) $(stat -c %a $B/M/b/f077)\"; [ \"$v\" = '644 700 660 664' ] || { echo \"modes: $v\"; bad=$((bad+1)); }; "
+           "echo \"ovlmode: $B: $n lines, bad=$bad\"; umount $B/M || bad=$((bad+1)); rm -rf $B; done; [ $bad = 0 ]")
 OVLLOOP = ("( while [ ! -e /tmp/.ovlstop ]; do sync; sleep 0.2; done ) & bad=0; i=0; while [ $i -lt 8 ]; do i=$((i+1)); "
            "/bin/ovltest > /tmp/.ovlout 2>&1 || { bad=$((bad+1)); grep 'FAIL\\|work_clean:' /tmp/.ovlout; }; done; "
            "touch /tmp/.ovlstop; wait; rm -f /tmp/.ovlstop /tmp/.ovlout; echo \"ovlloop: $bad of $i passes failed\"; [ $bad = 0 ]")
 
 SUITES = {
+    "regress2": REGRESS2,
+    # Need a host GPU: gpuq with --virgl or --venus, venustest with --venus. The programs v3dmmutest and hevcstatelesstest
+    # need a Raspberry Pi 5 (docs/graphics), so no suite here has them.
+    "gpuq": ["/bin/gpuqtest"],
+    "venustest": ["/bin/venustest"],
     "alonefast": ALONENEW,  # = the alonesuites commands inside regress
     "alonenew": ALONENEW + ALONENIGHT + ALONEFLAKY,
     "alonenight": ALONENIGHT,
@@ -573,10 +673,14 @@ SUITES = {
     "sysbus": [SYSBUS_CHECK],
     "e2fs": [E2FS_CHECK],
     "cosmicapk": [COSMICAPK_CHECK],
-    "priv": ["/bin/privtest"],
+    "priv": ["/bin/privtest", "/bin/permtest"],
     "memtest5": ["/bin/memtest"] * 5,
     "userlimit": ["/bin/memtest userlimit"],  # no mapping call reaches the end of the user address range (also in plain memtest)
     "memtest25": ["/bin/memtest"] * 25,
+    "farun": ["/bin/memtest farun", "/bin/memtest", "/bin/exectest"],  # mm.farun=1 mm.faadapt=1 (set below): file fault-around installed as one run
+    "tmpgrow": ["/bin/memtest tmpgrow"],  # private and shared maps of tmpfs files and memfds grown by mremap (also in memtest)
+    "execsync": ["/bin/memtest execsync"],  # code written before mprotect(PROT_EXEC), an executable mmap, or a page copied on write and then made executable, runs as written (also in plain memtest); can fail only on real aarch64 caches (KVM/HVF or a board), never under TCG
+    "tmplazy": ["/bin/memtest tmplazy", "/bin/exectest"],  # mm.tmplazy=1 (set below): private tmpfs maps alias the file on demand
     "bigmap": ["host:bigmaptest.py"],  # memtest bigmap in its own 768M guest: private tmpfs maps on fully fragmented memory, per-page copy path required (also in regress)
     "timertest5": ["/bin/timertest"] * 5,
     "schedstress3": ["/bin/schedstress short"] * 3,
@@ -590,8 +694,11 @@ SUITES = {
     # lane jobrepro: terminal job control alone (also part of regress).
     "job": ["/bin/jobtest"],
     # Console/VT writes and the syscall ABI, alone (lane kbound2 console write lock).
-    "vt": ["/bin/vttest"],
+    # Before vttest, whose graphical sessions end the state the first two are about.
+    "vt": ["host:oldgreetdtest.py", "/bin/vttest early", "/bin/vttest", "/bin/ptytest", "host:ttyhanguptest.py"],
     "syscall": ["/bin/syscalltest"],
+    "abi": ["/bin/abitest"],  # calls with an option number: the answer for one this kernel does not have
+    "membarrier": ["/bin/membartest"],  # membarrier(2): query, registration, store-buffer test
     "waitreap": ["/bin/sigchldtest", "/bin/waittest", "/bin/jobtest", "/bin/pthreadtest churn 500"],
     # lane futexpoll: futex + poll lost-wake guard alone.
     "futex": ["/bin/futextest"],
@@ -602,9 +709,13 @@ SUITES = {
     "x86exit": ["/bin/syscalltest --sysret-edge", "/bin/syscalltest --null-bench 200000 5", "/bin/sigtest", "/bin/sigtest2",
                 "/bin/forktest", "/bin/exectest", "/bin/pthreadtest", "/bin/futextest", "/bin/smpwaketest",
                 "/bin/kexectest", "/bin/suspendtest"],
+    # The clocks after a sleep of the machine: a freeze-only cycle whose hold time counts as sleep.
+    "sleepclocks": ["/bin/suspendtest --clocks", "/bin/timertest", "/bin/vdsotest"],
     "x86exitnull": ["/bin/syscalltest --null-bench 200000 5"],
     # MAP_FIXED / MREMAP_FIXED over >8 MiB vs a sibling thread's mmap (lane mmapfixrace).
     "mmapfixrace": ["/bin/mmapfixrace"],
+    # The NFS 4.2 client against a server inside the test (loopback TCP). Needs a --kconfig nfs build: other images do not have the program. Not run yet.
+    "nfs": ["/bin/nfstest"],
     # lane tlbreuse: use-after-unmap / reused-frame detector for TLB shootdown. Negative controls: --cmdline mm.pendcheck=2 or 4
     # (the run then passes only when the bug is detected; self-skips on kernels without the knob).
     "tlbreuse": ["/bin/tlbreuse 15"],
@@ -616,10 +727,14 @@ SUITES = {
     "odirect": ["/bin/f2fstest odirect /home"],
     # lane f2fsbusy: f2fs plain umount is EBUSY with an open fd / live mapping / cwd inside; dirty mmap data survives umount+remount.
     "umountbusy": ["/bin/f2fstest umountbusy /home"],
+    # card remount-ro-writable-mapping-busy: remount read-only is EBUSY with a file mapped shared and writable; f2fs_ro=force makes later stores SIGBUS.
+    "romap": ["/bin/f2fstest romap /home"],
+    # a process with two threads is killed while it mounts f2fs: the volume can be mounted again at once.
+    "mountkill": ["/bin/f2fstest mountkill /home"],
     # lane fsquick: 8 processes open/close/stat/create/unlink on f2fs /home for 60 s, watchdog on a hang.
     "f2fsstress": ["/bin/f2fstest stress /home 60 8"],
-    "regress": ["/bin/vttest", "host:failevidtest.py", "host:oomsplittest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/fusetest",
-                "/bin/polltest", "/bin/fdmaxtest", "/bin/mqtest", "/bin/pipebw", "/bin/forktest", "/bin/shmtest", "/bin/exectest", "/bin/exectest outdir", "/bin/execdev", "/bin/memfdtest", "/bin/conmontest", "/bin/exitracetest", "/bin/pthreadtest", "/bin/futextest", "/bin/mmapfixrace", "/bin/tlbreuse 15",
+    "regress": ["/bin/vttest", "host:failevidtest.py", "host:oomsplittest.py", "host:speedcontroltest.py", "host:cosmiccachetest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/scmtest bind", "/bin/scmtest cred", "/bin/fusetest",
+                "/bin/polltest", "/bin/fdmaxtest", "/bin/mqtest", "/bin/sysvtest", "/bin/pipebw", "/bin/forktest", "/bin/shmtest", "/bin/exectest", "/bin/exectest outdir", "/bin/execdev", "/bin/memfdtest", "/bin/conmontest", "/bin/exitracetest", "/bin/pthreadtest", "/bin/futextest", "/bin/mmapfixrace", "/bin/tlbreuse 15",
                 "/bin/epolltest", "/bin/wakepolltest", "/bin/strtest", "/bin/floattest", "/bin/uinputtest", RAWLINE_CHECK, SYSFS_CHECK, "/bin/mnttest sysfsbind",
                 # Unlinked file held only by a mapping is reclaimed (lane f2fsfu).
                 "/bin/f2fstest mmaporphan /root",
@@ -630,9 +745,13 @@ SUITES = {
                 "/bin/f2fstest orphanreuse /home/orphanreuse",
                 "/bin/f2fstest odirect /home",
                 "/bin/f2fstest umountbusy /home",
+                "/bin/f2fstest romap /home",
+                "/bin/f2fstest mountkill /home",
                 SYNCFILE_CHECK, CFGWRITE_CHECK, LONGLINE_CHECK,
                 # Privilege checks (credentials, set-id strip, fsuid, rlimits, mounts); was in no suite until lane privfix.
                 "/bin/privtest",
+                # Permission rules on f2fs /home and tmpfs: open, names, times, ACLs, pipes and FIFOs; was in no suite.
+                "/bin/permtest",
                 # Nested epoll sets on the ready list: LT/ET/ONESHOT/close/dup
                 # cases, and probes per call of a cosmic-comp-shaped set.
                 "/bin/epolltest cost",
@@ -649,6 +768,10 @@ SUITES = {
                 "mkdir -p /home/fpos && /bin/fpostest /home/fpos", "mkdir -p /tmp/fpos && /bin/fpostest /tmp/fpos",
                 "mkdir -p /home/fposo/l /home/fposo/u /home/fposo/w /home/fposo/m && mount -t overlay overlay -o lowerdir=/home/fposo/l,upperdir=/home/fposo/u,workdir=/home/fposo/w /home/fposo/m && { /bin/fpostest /home/fposo/m && /bin/fpostest -l /home/fposo/m; r=$?; umount /home/fposo/m; test $r = 0; }",
                 "mkdir -p /home/fpos /tmp/fpos && /bin/fpostest -l /home/fpos /tmp/fpos",
+                # A socket closed by one thread while another is inside a call on it (lane sockgen).
+                "/bin/sockrace",
+                # A loop device's file taken away or changed in use, and opens of a loop device being removed.
+                "mkdir -p /home/fposL /tmp/fposL && /bin/fpostest -L /home/fposL /tmp/fposL", "mkdir -p /home/fposM /tmp/fposM && /bin/fpostest -M /home/fposM /tmp/fposM",
                 # 5000 spawn/join + 2500 detached threads: VMAs/VmSize/RSS stay flat (lane threadleak).
                 "/bin/pthreadtest churn 5000",
                 # kmscube on the v3d UAPI stub (lane kmscube2, openbugs L11.8):
@@ -657,10 +780,11 @@ SUITES = {
                 # virtio-gpu PCI id before DRM_IOCTL_VERSION. Always disarmed.
                 # aarch64 only: the x86_64 megadriver has no v3d.
                 "if [ \"$(uname -m)\" = aarch64 ]; then drmsmoke --arm-v3d && MESA_LOADER_DRIVER_OVERRIDE=v3d kmscube -c 30; __k=$?; drmsmoke --disarm-v3d; test $__k = 0; fi",
-                "/bin/timertest", "/bin/vdsotest", "/bin/jobtest", "/bin/waittest",
-                "/bin/sigchldtest", "/bin/vfstest", "/bin/nettest", "/bin/ip6test", "/bin/netlinktest", "/bin/nfttest", "/bin/udpselftest", "/bin/udptest", "/bin/scmtest ping", "/bin/tcpresv", "/bin/pcachetest",
+                "/bin/timertest", "/bin/clocktest", "/bin/vdsotest", "/bin/jobtest", "/bin/waittest",
+                "/bin/sigchldtest", "/bin/vfstest", "/bin/nettest", "/bin/ip6test", "/bin/netlinktest", "/bin/pkttest", "/bin/nfttest", "/bin/udpselftest", "/bin/udptest", "/bin/scmtest ping", "/bin/scmtest mcastns", "/bin/tcpresv", "/bin/pcachetest",
                 "/bin/oomtest failsites", "/bin/oomtest sigorder", "/bin/oomtest procseq", "/bin/oomtest ckbuf read", "/bin/oomtest ckbuf queue", "/bin/oomtest ckbuf mounts",
-                "/bin/procmax", "/bin/syscalltest", "/bin/uaccesstest", "/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/chroottest", "/bin/sh -c 'mkdir -p /mnt/ctmp && mount -t tmpfs none /mnt/ctmp; /bin/chroottest -d /mnt/ctmp; r=$?; umount /mnt/ctmp; exit $r'", "/bin/vfstest chrootsb", "/bin/mnttest", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", OVLREUSE, "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/devmemtest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
+                "/bin/oomtest mntgrow user", "/bin/oomtest mntgrow ns", "/bin/oomtest mntgrow host", "/bin/oomtest mntgrow perm", "/bin/oomtest mntgrow mid", "/bin/oomtest mntgrow caches", "/bin/oomtest mntgrow race", "/bin/oomtest mntgrow names", "/bin/oomtest mntgrow f2fs",
+                "/bin/procmax", "/bin/syscalltest", "/bin/abitest", "/bin/membartest", "/bin/uaccesstest", "/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/chroottest", "/bin/sh -c 'mkdir -p /mnt/ctmp && mount -t tmpfs none /mnt/ctmp; /bin/chroottest -d /mnt/ctmp; r=$?; umount /mnt/ctmp; exit $r'", "/bin/vfstest chrootsb", "/bin/mnttest", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", OVLREUSE, "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/devmemtest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
                 # A real GLib GFileMonitor (musl, ports/pipewire/gfilemon.c) over inotify on tmpfs + f2fs (lane filemon).
                 "/usr/bin/gfilemon /run /root",
                 # kexec tool: load + unload only (non-destructive).
@@ -708,8 +832,11 @@ SUITES = {
                 "/usr/libexec/leandros-sysbus activation-test",
                 # PackageKit facade over apk (cosmic-store backend): activation,
                 # resolve/search/install/remove through pkcon's client code,
-                # non-wheel refusal of the setuid helper. Needs network.
+                # refusal of the helper to anybody but root. Needs network.
                 "/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus pk-test",
+                # The password question of package changes: own users, agent and a stand-in for apk in
+                # a mount namespace of its own. No network, no package is changed.
+                "/usr/libexec/leandros-sysbus pk-auth-test",
                 # Input on one evdev device wakes no waiter on another (QMP
                 # tablet motion vs a waiter parked on the keyboard).
                 "host:evherdtest.py",
@@ -749,11 +876,16 @@ SUITES = {
                 "host:blkfaulttest.py",
                 # cargo test of every stand-alone host test crate, which no build compiles (host only, no boot; ~40 s cold).
                 "host:hostunittest.py",
+                "host:hostcratetest.py",
+                "host:hostcratetest.py lib/xfs-core",
+                "host:hostcratetest.py lib/xfs-log",
                 # Every loadable module builds, links against the kernel export table and validates (host only, no boot; ~30 s warm; lane i915mod).
                 "host:kmodbuildtest.py",
                 # Private =m kernel: kmodctl load/unload of virtio_net, nvme (EBUSY while open), iwlwifi/brcmf (+sdhci on aarch64); booted build-id checked (~3 min; lane kmodint).
                 # Checkpoint tail under injected memory and write failures, judged by Linux (linuxtool); also suite "f2fstail".
                 "host:f2fstailtest.py",
+                # f2fs with blocks that cannot be read: every change, file data, the mount and its journal replay (Linux checks); also suite "f2fsreaderr".
+                "host:f2fsreaderrtest.py",
                 "host:kmodsuitetest.py",
                 # File-system module ABI: private =m kernel, hellofs load/mount/serve/EBUSY/device read/unload x3 (lane kfsabi).
                 "host:fsabitest.py",
@@ -766,7 +898,7 @@ SUITES = {
                 # overlay as a module (OVERLAY_FS=m): autoload, copy-up, EBUSY while mounted, ovltest, reload x3, race, blacklist (lane ovlmod).
                 "host:ovlmodtest.py",
                 # Console must not starve serial RX; NVMe MSI-X vectors (<30 s each; lane suitefail).
-                "host:uartgaptest.py", "host:conlosstest.py", "host:conlossnoisetest.py", "host:nvmemsixtest.py", "host:nvmedroptest.py", "host:zen4boottest.py", "host:reboottest.py", "host:wdttest.py", "host:usbstalltest.py", "host:espresettest.py", "host:a64acpitest.py", "host:cmdlinetest.py", "host:kerneltagtest.py",
+                "host:uartgaptest.py", "host:conlosstest.py", "host:conlossnoisetest.py", "host:nvmemsixtest.py", "host:nvmedroptest.py", "host:a64itstest.py", "host:zen4boottest.py", "host:reboottest.py", "host:wdttest.py", "host:usbstalltest.py", "host:espresettest.py", "host:a64acpitest.py", "host:cmdlinetest.py", "host:kerneltagtest.py",
                 # Out-of-tree host suites that were solo-green 3x x86_64 KVM + aarch64 TCG (lane hostcov 2026-11-22): USB unplug, F2FS checkpoint, power control (~2-5 min each).
                 "host:usbunplugtest.py", "host:f2fscptest.py", "host:powerctltest.py",
                 # Input event paths in the running VM (lane regresscov2; ~20 s total).
@@ -792,6 +924,7 @@ SUITES = {
                 # A late-answering virtio-blk lock holder must not leave other CPUs without timer ticks
                 # (lane f2fswatchdog; own boot, ~2.5 min).
                 "host:blkstealtest.py",
+                "host:f2fsdiotest.py", "host:f2fsdiotest.py --dev nvme",
                 "host:f2fsgctest.py",  # default factor 8: the 2026-11-15 statfs/ENOSPC bug only showed at churn round 27
                 # Vulkan swapchain on a Wayland surface presented to cosmic-comp (--venus, x86_64 only; own boot, ~3 min).
                 "host:vkwltest.py",
@@ -813,12 +946,16 @@ SUITES = {
     # cases resolve example.com, so the host needs internet access.
     "busdact": ["/usr/libexec/leandros-sysbus activation-test"],
     "leakdns": ["/bin/leakns 16", "/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus pk-test"],
+    "pkauth": ["/usr/libexec/leandros-sysbus pk-auth-test"],
     "pktest": ["/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus pk-test"],
     "net": ["/bin/nettest"],
+    "unixsock": ["/bin/scmtest", "/bin/scmtest bind"],
+    "peercred": ["/bin/scmtest", "/bin/scmtest cred"],
     "netlink": ["/bin/netlinktest"],
     "nft": ["/bin/nfttest"],
     "tun": ["/bin/tuntest"],
     "bridge": ["/bin/brtest"],
+    "packet": ["/bin/pkttest"],
     # socket_vmnet head-of-line guard (L5.13): wedges the shared bridge with a
     # client that never reads, checks driver.py's probe sees it and that it
     # heals. Not in regress: while it runs, every vmnet VM on this Mac is deaf.
@@ -832,7 +969,7 @@ SUITES = {
     # poll() cost bench (`pollbench`: ns per call, probes per woken call).
     "epollabi": ["/bin/epolltest abi", "/bin/polltest", "/bin/epolltest pollbench"],
     # UDP semantics and the EPOLLET edges of UDP/ICMP/TCP listeners (loopback).
-    "udp": ["/bin/udptest", "/bin/scmtest udpmax", "/bin/scmtest ping"],
+    "udp": ["/bin/udptest", "/bin/scmtest udpmax", "/bin/scmtest ping", "/bin/scmtest mcastns"],
     # Large TCP send/recv reserve/commit: byte-exact streams, close/RST stress, MSG_PEEK (lanes txresv/rxresv).
     "tcpresv": ["/bin/tcpresv"],
     "tcpstream": ["/bin/tcpstream 4"],
@@ -842,9 +979,11 @@ SUITES = {
     # Wakeup latency of every blocking path (lane wakeup): fork+wait, pipe/socket/poll/epoll RTT,
     # futex, signal, nanosleep, affinity. Fails on tick-quantised (>= ~2 ms) wakes.
     "wakelat": ["/bin/wakelat"],
+    # Boot self test of keyed poll wakes: a colliding key wakes nobody, the real one does (own boot: sched.keyselftest=1).
+    "keysel": ["/bin/sh -c 'i=0; while [ $i -lt 90 ]; do dmesg | grep -q \"KEYSELFTEST. result=\" && break; sleep 1; i=$((i+1)); done; dmesg | grep KEYSELFTEST; dmesg | grep -q \"KEYSELFTEST. result=PASS\"'"],
     # Scheduler fairness / latency across CPUs (lane starvefix): relative-lag migration must keep CPU hogs fair
     # (schedstress fair), wakes prompt, and no spinner starved.
-    "starve": ["/bin/schedstress short fair", "/bin/schedstress short pinstarve", "/bin/schedstress short nicemig", "/bin/schedstress short pullchurn", "/bin/schedstress short pullchurn2", "/bin/schedstress short twowake", "/bin/schedstress short heavylone", "/bin/schedstress short cputime", "/bin/schedstress short pingpong", "/bin/wakelat", "/bin/polltest", "/bin/smpwaketest"],
+    "starve": ["/bin/schedstress short fair", "/bin/schedstress short pinstarve", "/bin/schedstress short nicemig", "/bin/schedstress short pullchurn", "/bin/schedstress short pullchurn2", "/bin/schedstress short twowake", "/bin/schedstress short heavylone", "/bin/schedstress short latestart", "/bin/schedstress short cputime", "/bin/schedstress short pingpong", "/bin/wakelat", "/bin/polltest", "/bin/smpwaketest"],
     # Narrow poll parks of blocked /dev/netctl and console readers.
     "pollnarrow": ["host:pollnarrowtest.py"],
     # Narrow poll parks of TCP listeners, and their accept latency.
@@ -857,8 +996,12 @@ SUITES = {
     "kparks": ["host:kparkstest.py"],
     # Root `podman run --rm alpine echo hi` (skips without the LEANDROS_IMAGE_ARCHIVE image).
     "podsmoke": ["host:podsmoketest.py"],
+    # podman on the native overlay driver, root and rootless (needs LEANDROS_IMAGE_ARCHIVE image).
+    "podovl": ["host:podovltest.py"],
     "memfd": ["/bin/memfdtest"],
+    "memfdmemfs": ["/bin/memfdtest", "/bin/pcachetest quick", "/bin/scmtest"],  # memfd.memfs=1 (set below): memfds and their seals on memfs instead of the VMO pool
     "memfdbench": ["/bin/memfdbench"],
+    "tablebench": ["/bin/fdmaxtest tablebench"],  # timing, no gate: fork, unshare and exec with 20 and 10000 descriptors (null, sockets)
     # Root podman on the default bridge network (needs LEANDROS_IMAGE_ARCHIVE image).
     "podbridge": ["host:podbridgetest.py"],
     # podman pause/unpause freeze and resume a container (needs LEANDROS_IMAGE_ARCHIVE image).
@@ -878,13 +1021,19 @@ SUITES = {
     "pidnszap": ["/bin/nstest --zaptmo"],
     "pidnszaphost": ["host:pidnszaptest.py"],
     "mnt": ["/bin/mnttest", "grep -q tmpfs /proc/filesystems && grep -q xfs /proc/filesystems && grep -q nodev /proc/filesystems && ! grep -q ext2 /proc/filesystems"],
+    # mount(8): fstab options, mount -a, /sbin/mount.<type>, exit codes; per-mount flags shown and in force. Not run yet.
+    "mountopt": ["/bin/mountopt"],
     # FUSE on fscore::serve (lane fuse1): hello daemon + the counting/hostile daemon.
     "fuse": ["/bin/fusetest"],
+    "fuseoom": ["/bin/fusetest oom"],  # writes to a FUSE write-back mount while another process holds all memory (1G guest)
     # tmpfs on fscore (lane memfs): generic cases always, the memfs-only ones unless the kernel runs tmpfs.memfs=0 (memfs is the default; --cmdline tmpfs.memfs=0 exercises the pool path).
     "memfs": ["/bin/memfstest"],
+    # Everything tmpfs on memfs: memfds and the built-in /tmp, /dev/shm and /run too (own boot: memfd.memfs=1 tmpfs.builtin=all, set below).
+    "memfsall": ["/bin/memfstest", "/bin/memfdtest", "/bin/shmtest", "/bin/scmtest", "/bin/fpostest", "/bin/mnttest"],
     "nsrun": ["/bin/mnttest nsrun"],
     "ovl": ["/bin/ovltest", OVLREUSE],
     "ovlreuse": [OVLREUSE],
+    "ovlmode": [OVLMODE],
     # 5 x 8 ovltest passes (each < 60 s on aarch64 TCG) while a sibling keeps committing checkpoints (f2fs recycles inode numbers only then).
     "ovlloop": [": pass set %d; " % i + OVLLOOP for i in range(5)],
     "ovlmknod": ["/bin/ovlmknodtest"],
@@ -894,7 +1043,9 @@ SUITES = {
     "inotify": ["/bin/inotifytest"],
     "inotifyforce": ["/bin/inotifytest force"],
     "gfilemon": ["/usr/bin/gfilemon /run /root"],
-    "cgroup": ["/bin/cgtest"],
+    "cgroup": ["/bin/cgtest", "/bin/killmt 2000 cgroup"],
+    # The cpu controller of cgroup v2: cpu.stat, cpu.max, cpu.weight (measures CPU shares, so not in the default regress).
+    "cgcpu": ["/bin/cgtest cpu"],
     # The simulated Wi-Fi (kernel wifi_sim + wifi_mgr) self-test in its own boot.
     "wifisim": ["host:wifisimtest.py"],
     "psklog": ["host:psklogtest.py"],
@@ -929,12 +1080,14 @@ SUITES = {
     # lane nitrox86: x86_64 with no PIT/HPET/i8042/display (EC2 Nitro-like): login on serial, TSC stated, clock true (own boot).
     # lane vdso: vDSO time fast path (image, vs-syscall, threads/CPUs monotonic, settimeofday, fallback, fork/exec, vvar RO).
     "vdsotest": ["/bin/vdsotest"],
+    # CPU-time clocks of other threads and processes, CLOCK_TAI, clock_getres, timers on them.
+    "clocktest": ["/bin/clocktest"],
     "nitrox86": ["/bin/timertest", "host:nitrotest.py"],
     # lane ec2qemu: as nitrox86 with CPUID leaves 0x15/0x16 hidden (-cpu host,level=0xd): kvmclock must supply the TSC rate.
     "nitrolevel": ["/bin/timertest", "host:nitrolevel.py"],
     # kvm-plan: /dev/kvm API, memslot, MMIO/PSCI/vtimer/WFI exits, kick (aarch64 TCG, virtualization=on; GICv3 / GICv2 machine).
-    "kvm": ["/bin/kvmtest all"],
-    "kvmmte": ["/bin/kvmtest excmte"],  # lane kvmmte: guest MTE (KVM_CAP_ARM_MTE) on TCG `virt,virtualization=on,mte=on` + `-cpu max`
+    "kvm": ["/bin/kvmtest all", "/bin/pidwraptest kvmexec"],
+    "kvmmte": ["/bin/kvmtest excmte", "/bin/kvmtest mteslots"],  # lane kvmmte: guest MTE (KVM_CAP_ARM_MTE) on TCG `virt,virtualization=on,mte=on` + `-cpu max`
     # lane svmrun: x86_64 /dev/kvm on AMD SVM (own VMM, userspace irqchip); needs CONFIG_KVM=y and an SVM-capable outer CPU
     # (nested: `-cpu host,+svm` under KVM, or TCG `-cpu max`). SKIPs without SVM.
     "kvmx86": ["/bin/kvmtest all"],
@@ -944,6 +1097,8 @@ SUITES = {
     "el2boot": ["/bin/true", "/bin/sh -c 'dmesg | grep -q \"running at EL1\"'"],
     "usbisoch": ["host:usbisochtest.py"],
     "blkslow": ["host:blkslowtest.py"],
+    "s3gs": ["host:s3gstest.py"],
+    "heldcpu": ["host:heldcputest.py"],
     "blksteal": ["host:blkstealtest.py"],
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
@@ -957,8 +1112,16 @@ SUITES = {
     "xfsro": ["host:xfsrotest.py"],
     # lane fatread: read-only vfat and exfat (images from fatimg.py: every file by hash, options, names, statfs, fence, damaged images, 200x mount).
     "fatro": ["host:fatrotest.py"],
+    # vfat and exfat mounted read-write (fat.rw=1): file operations, full volume, remount, power cut, fsck on the host.
+    "fatrw": ["host:fatrwtest.py"],
     # lane fatread: vfat and exfat as the loadable module fat.ko (private FAT_FS=m variant): autoload by type, EBUSY, reload x3, 200x race, blacklist, fatro under =m.
     "fatmod": ["host:fatmodtest.py"],
+    # read-only ext4, ext3 and ext2 on volumes the guest makes itself (mke2fs, debugfs, e2fsck): content, log replay, refusals, fence, 200x mount.
+    "ext4ro": ["host:ext4rotest.py"],
+    # ext4 mounted read-write (ext4.rw=1): file operations, big directories, ACLs, full volume, remount, power cut; e2fsck is the judge.
+    "ext4rw": ["host:ext4rwtest.py"],
+    # the same types as the loadable module ext4.ko (private EXT4_FS=m variant), then ext4ro under =m.
+    "ext4mod": ["host:ext4modtest.py"],
     # lane xfsw7a: read-write mount of a volume that passes the gate (setattr only), fence, umount record, xfs.rw=0 unchanged.
     "xfsrwmnt": ["host:xfsrwmnt.py"],
     # lane xfsnofail: the rw mount's transaction mutex holds run in a nofail scope (pool of 1 MiB); chmod+fsync with order-0 blocks refused, no EIO
@@ -972,6 +1135,7 @@ SUITES = {
     "hdmiaud": ["host:hdmiaudtest.py"],
     # All stand-alone host test crates (drivers/*-tests, servers/*-tests, ...), hdmi-audio-tests included.
     "hostunit": ["host:hostunittest.py"],
+    "hostcrate": ["host:hostcratetest.py", "host:hostcratetest.py lib/xfs-core", "host:hostcratetest.py lib/xfs-log"],  # host tests of the crates of the system
     # every loadable module builds + links against the kernel export table (kapi drift guard, host only).
     "kmodbuild": ["host:kmodbuildtest.py"],
     # lane kmodsuite: private =m variant build; kmodctl load/unload of virtio_net x3, nvme (+EBUSY), iwlwifi/brcmf/ena/r8169/sdhci smoke.
@@ -1008,17 +1172,22 @@ SUITES = {
     "f2fsckpt": PARTS["host:f2fsckpttest.py"],
     "trialwatch": PARTS["host:trialwatchtest.py"],
     "f2fsgc": ["host:f2fsgctest.py"],
+    # Blocks freed under a running O_DIRECT read, on a small slow volume where they are used again at once (own boots).
+    "f2fsdio": ["host:f2fsdiotest.py", "host:f2fsdiotest.py --dev nvme"],
     "a64acpi": ["host:a64acpitest.py"],
     "blank": ["host:blanktest.py"],
     # lane taskmax: kernel limits sized for a 32-core farm host (5000 threads, 3000 processes, 32 loops, 64 mounts, 64 ptys).
     "taskmax": ["/bin/taskmaxtest"],
     # task-table grow failing half-way: rollback, EAGAIN, then growth again (cmdline tasktab.failgrow=100, set below).
     "tasktabinj": ["/bin/taskmaxtest tasktabinj"],
+    # fork, exit and wait must not get slower with the number of processes: medians at 1000 and ~16000 sleepers.
+    "forkscale": ["/bin/taskmaxtest forkscale"],
     # lane pidwrap: kernel.pid_max sysctl, pid wrap to 300, no live pid/pgid/sid reuse, EAGAIN when full, clone3 set_tid.
     "pidwrap": ["/bin/pidwraptest"],
     # lane procmem: memory exhaustion in a small guest (fork bomb, mmap hog, thread bomb) must fail with ENOMEM or an OOM kill, never panic.
-    "oomtest": ["/bin/oomtest"],
-    "oomfloor": ["/bin/oomtest tmpfs_floor_a", "/bin/oomtest tmpfs_floor_b", "/bin/oomtest tmpfs_wait", "/bin/oomtest tmpfs_pwrite"],  # lane bufwait: fast
+    "oomtest": ["/bin/oomtest part1", "/bin/oomtest part2", "/bin/oomtest part3", "/bin/oomtest part4"],  # all cases of a plain run; in one command they need more than 300 s on a Pi 5
+    "oomfloor": ["/bin/oomtest tmpfs_floor_a", "/bin/oomtest tmpfs_floor_b", "/bin/oomtest tmpfs_wait", "/bin/oomtest tmpfs_pwrite", "/bin/oomtest tmpfs_wait_ops"],  # lane bufwait: fast
+    "oomtables": ["/bin/oomtest sparse_tables"],  # kernel tables of large mappings count for their process (1G guest)
     "wrbench": ["/bin/oomtest wrbench"],  # lane bufwait perf gate: buffered write MB/s (tmpfs, f2fs), no pressure
     "oomkheap": ["/bin/oomtest kheap_pressure"],  # lane kallocpol: kernel-heap OOM with a hog holding the rest (1G guest, like oomtest)
     "oomkfrag": ["/bin/oomtest kfrag"],  # lane kpanic78k: fragmented memory + kernel heap pressure: socket table growth, big /proc reads, poll, exec, mmap answer data or ENOMEM, no panic  # NAMED ONLY (not in the default oomtest set): the worker still often dies of SIGSEGV when its map passes 340 MiB (87040 pages): the PageVec chunk table then needs more than one contiguous page = card oomaudit-l3-l7 (L6)
@@ -1026,20 +1195,36 @@ SUITES = {
     # (with `fleet run --cmdline serve.fastw=0` the writes of a loop device on overlay go to the mount as messages)
     "fpos": ["mkdir -p /home/fpos && /bin/fpostest /home/fpos", "mkdir -p /tmp/fpos && /bin/fpostest /tmp/fpos",
              "mkdir -p /home/fposo/l /home/fposo/u /home/fposo/w /home/fposo/m && mount -t overlay overlay -o lowerdir=/home/fposo/l,upperdir=/home/fposo/u,workdir=/home/fposo/w /home/fposo/m && { /bin/fpostest /home/fposo/m && /bin/fpostest -l /home/fposo/m; r=$?; umount /home/fposo/m; test $r = 0; }",
-             "mkdir -p /home/fpos /tmp/fpos && /bin/fpostest -l /home/fpos /tmp/fpos"],
-    "killmt": ["/bin/killmt 40 proclife", "/bin/pthreadtest churn 5000", "/bin/futextest", "/bin/sigtest", "/bin/sigtest2"],  # threads killed or exec'd while siblings are inside the kernel
+             "mkdir -p /home/fpos /tmp/fpos && /bin/fpostest -l /home/fpos /tmp/fpos",
+             "mkdir -p /home/fposL /tmp/fposL && /bin/fpostest -L /home/fposL /tmp/fposL", "mkdir -p /home/fposM /tmp/fposM && /bin/fpostest -M /home/fposM /tmp/fposM"],
+    "sysvipc": ["/bin/sysvtest"],  # System V IPC: segments, semaphores, message queues; also in regress
+    # a group kill leaves no wait node on a freed stack and reaps no lock holder; kill -9 of file lock and port waiters
+    "killwait": ["/bin/pthreadtest killwait"],
+    "killmt": ["/bin/killmt 40 proclife", "/bin/pthreadtest killwait", "/bin/pthreadtest churn 5000", "/bin/futextest", "/bin/sigtest", "/bin/sigtest2"],  # threads killed or exec'd while siblings are inside the kernel
+    "sockrace": ["/bin/sockrace"],  # a socket closed by one thread while another is inside a call on it: no other socket is touched
+    "socknomem": ["/bin/sockrace -c nomem"],  # sockets closed by close, exit and the collector while the heap refuses 1 KiB and more (kmem.failinj=1, set below)
+    "sockbench": ["/bin/sockrace -b"],  # speed test: ns per send+recv, alone, with a second thread, and a round trip between two threads
     "fposbench": ["/bin/fpostest -b /home"],  # speed test: ns per read/write/lseek/dup/close/fork/mmap/pipe on f2fs, alone, with a dup, with a second thread
     "oomsig": ["/bin/oomtest sigorder"],  # signals while no two pages in a row can be allocated (kmem.failinj=1, set below); also in regress
+    "oomkfragrep": ["/bin/oomtest kfrag"] * 10,  # ten times in one boot: each round starts with the fragmentation the last one left. Opt-in.
+    "oomkscatter": ["/bin/oomtest kscatter"],  # lane memfrag: no contiguous block for the kernel heap: VMA table above 512 KiB, fork, 1000 rounds, every page of a block refused once (kmem.failinj=1, set below)
     "oomkslow": ["/bin/oomtest kslow"],  # lane kallocpol: the allocator slow path fires (waits, kills the hog, succeeds) and stays out of atomic contexts (kmem.failinj=1, set below)
     "oomknofail": ["/bin/oomtest knofail"],  # lane nofailmm: the nofail scope: pool used / empty / refill fails / atomic context, and the same probes with scopes off must fail (kmem.failinj=1, set below)
     "procseq": ["/bin/oomtest procseq"],  # lane procbuf: /proc files made in page-sized pieces: same text for any read size, long tables whole, ENOMEM not panic (kmem.failinj=1, set below); also in regress
     "ckbuf": ["/bin/oomtest ckbuf read", "/bin/oomtest ckbuf queue", "/bin/oomtest ckbuf mounts"],  # lane inotifybuf: inotify and mount lists of any length without a block above 32 KiB (kmem.failinj=1, set below); also in regress
+    "mntgrow": ["/bin/oomtest mntgrow user", "/bin/oomtest mntgrow ns", "/bin/oomtest mntgrow host", "/bin/oomtest mntgrow perm", "/bin/oomtest mntgrow mid", "/bin/oomtest mntgrow caches", "/bin/oomtest mntgrow race", "/bin/oomtest mntgrow names", "/bin/oomtest mntgrow f2fs"],  # lane mountgrow: mount tables and fanotify permission events grow without a block above 32 KiB or give ENOMEM / EPERM (kmem.failinj=1, set below); also in regress
+    "shares": ["/bin/oomtest shares offsets", "/bin/oomtest shares pipes", "/bin/oomtest shares ptys", "/bin/oomtest shares ports", "/bin/oomtest shares locks",
+               "/bin/oomtest shares socks", "/bin/oomtest shares tmpfs"],  # tables of all users: one user takes its share, others still get places
     "procbench": ["/bin/oomtest procbench"],  # lane procbuf A/B microbench: ns per read of stat, maps, smaps; timing only (perfhost.sh)
     "openbench": ["/bin/oomtest openbench"],  # lane xfsnofail A/B microbench: open+close, fstat, stat from 1 process and from one per CPU; timing only (perfhost.sh)
-    "kallocab": ["/bin/oomtest abench"],  # lane kallocpol A/B microbench (pipe/epoll create+close, fork, fork+exec); timing, run under quiet.sh hold
+    "kallocab": ["/bin/oomtest abench"],  # lane kallocpol A/B microbench (pipe/epoll create+close, fork, fork+exec); timing: run it with `fleet perf`
     "kallocsmoke": ["/bin/forktest", "/bin/exectest", "/bin/pipebw", "/bin/epolltest", "/bin/mqtest"],  # lane kallocpol: fork/exec, pipe, epoll, mq without the whole regress
     "oomkfail": ["/bin/oomtest kfail"],   # kernel-heap fault injection over a syscall corpus (kmem.failinj=1, set below)
-    "oomfail": ["/bin/oomtest failinj", "/bin/oomtest failsites"],  # mm fault injection (mm.failinj=1; failsites also kmem.failinj=1, set below)
+    # Discovery, not a gate: every allocation of the corpus fails once, with no list of known sites; a site without an error path ends
+    # its process (KFAIL-KILLED), one under a spin lock still stops the kernel. Alone in its boot (knobs set below).
+    "oomkfailkill": ["/bin/oomtest kfail"],
+    "memcg": ["/bin/oomtest memcg", "/bin/cgtest"],  # memory.max of a cgroup, booted with memcg=1 (set below); cgtest again with accounting on
+    "oomfail": ["/bin/oomtest failinj", "/bin/oomtest failsites", "/bin/oomtest tmpfault", "/bin/pcachetest truncrace", "/bin/memfstest", "/bin/fdmaxtest"],  # mm fault injection (mm.failinj=1; failsites also kmem.failinj=1, set below)
     "oomklog": ["/bin/oomtest klog"],  # /proc/klog: content at 40/100/300 KiB of log, no 64 KiB+ heap request, ENOMEM not panic (mm.failinj=1)
     "portalshot": ["host:portalshottest.py"],
     "appstream": ["host:appstreamtest.py"],
@@ -1068,17 +1253,20 @@ SUITES = {
     "evbtn": ["host:evbtntest.py"],
     "evclock": ["host:evclocktest.py"],
     "f2fscp": ["host:f2fscptest.py"],
-    "f2fscrash": ["host:f2fscrashtest.py"],
-    "f2fsogen": ["host:f2fsogentest.py"],  # f2fs open must not return a nid-reused file (opendelay_us knob)
+    "f2fscrash": ["host:f2fscrashtest.py", "host:f2fscrashtest.py --loop --iters 2"],
+    "f2fsogen": ["host:f2fsogentest.py"],  # f2fs open must not return a nid-reused file (opendelay_us knob), nor may a change by path reach it (pindelay_us)
     "f2fsmag": ["host:f2fsmagtest.py"],  # open-slot magazine (f2fs.fastopen=3): parallel RO opens, unmount in flight, remount reuse
     "f2fsrfdrop": ["host:f2fsrfdroptest.py"],  # LRF1 data CRC: dropped data blocks (rfdrop hook), seal, overflow
     "f2fsscan": ["host:f2fsscantest.py"],  # lane f2fsscan: fsync roll-forward scan classifies by segment type (dentry bytes vs node footer, fallocate dnodes)
-    "f2fstail": ["host:f2fstailtest.py"],  # checkpoint tail under injected memory and write failures, checked by Linux (linuxtool); also in regress
+    "f2fstail": ["host:f2fstailtest.py"],  # checkpoint under injected memory, write and table read failures, checked by Linux (linuxtool); also in regress
+    "f2fsreaderr": ["host:f2fsreaderrtest.py"],  # requests and mounts with failing reads and wrong inode checksums, checked by Linux (linuxtool); also in regress
+    "f2fsdamage": ["host:f2fsdamagetest.py"],  # files with block addresses outside the main area, compressed files, a cut of inline data by path
     "f2fscrashlx": ["host:f2fscrashtest.py --linux --iters 6"],  # Linux recovery of the crashed image through linuxtool (native tools + a Linux VM for the mount); opt-in, not in regress
     "f2fscrashlxext": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lxext"],
     "f2fscrashlxbig": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lx2g"],
     "f2fscrashlxh1": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lxdir"],  # h1 undefined in TODO; mapped to lxdir
     "f2fscrashlxv": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lxext", "host:f2fscrashtest.py --linux --iters 4 --mkfs lx2g", "host:f2fscrashtest.py --linux --iters 4 --mkfs lxdir"],
+    "f2fscrash2": ["host:f2fscrashtest.py --beside --iters 4"],  # the root volume fsyncs at the same time
     "f2fsfull": ["host:f2fsfulltest.py"],
     "f2fsorphan": ["host:f2fsorphantest.py"],
     "f2fsowner": ["host:f2fsownertest.py --repair", "host:f2fsownertest.py --crash", "host:f2fsownertest.py --refuse",
@@ -1099,8 +1287,9 @@ SUITES = {
     "powerctl": ["host:powerctltest.py"],
     "batlow": ["host:batlowtest.py"],  # lane battlow: critical battery -> warning levels, grace period, clean power-off (x86_64 fake battery; aarch64 SKIP)
     "reboot": ["host:reboottest.py"],
-    # lane rebootlock: reboot / power-off / kexec / panic while a stopped CPU holds the GPU, console and heap locks (own boots).
+    # lane rebootlock: reboot / power-off / kexec / panic while a stopped CPU holds the GPU, console and heap locks; the last log lines survive a restart (own boots).
     "stoplock": ["host:stoplocktest.py"],
+    "stoprep": ["host:stoplocktest.py", "host:stackoverflowtest.py"] * 5,  # both failed once in a while. Opt-in.
     # lane piwdt: /dev/watchdog uapi + softdog reset (own boot) + host logic (sched/wdtcore-tests).
     "wdt": ["host:wdttest.py"],
     "conloss": ["host:conlosstest.py"],
@@ -1108,6 +1297,11 @@ SUITES = {
     "uartgap": ["host:uartgaptest.py"],
     "usbstall": ["host:usbstalltest.py"],
     "usbunplug": ["host:usbunplugtest.py"],
+    "blkevent": ["host:blkeventtest.py"],  # a stick is plugged in: block uevents, /sys/devices tree, uevent files
+    "udisks": ["host:udiskstest.py"],  # udevd, udisks2 and gvfs: a stick is listed, mounted by the user, pulled; start with a failing udevd
+    "usbmany": ["host:usbunplugtest.py many"],  # block registry slots are reused: 60 plug-ins of a stick with two partitions
+    # With --venus: a Venus session leaves no context, buffer or handle behind (the gpu_ lines of /proc/kobjcount).
+    "venusleak": ["/bin/sh -c 'g() { grep ^gpu_ /proc/kobjcount; }; a=$(g); /bin/venustest; r=$?; for i in 1 2 3 4 5 6 7 8 9 10; do b=$(g); [ \"$a\" = \"$b\" ] && break; sleep 1; done; echo before $a; echo after $b; [ $r = 0 ] && [ -n \"$a\" ] && [ \"$a\" = \"$b\" ]'"],
     # slow group: each boots its own VM and takes 2-6 min (too slow for regress,
     # which stays ~10 min); gate with `--suite slow` (box: regress2.sh <ref> <arch> --suite slow).
     # Per-suite timeouts live in HOST_TIMEOUTS.
@@ -1133,12 +1327,18 @@ SUITES = {
     "ksyncsleep": ["host:ksyncsleeptest.py"],
     # lane xfsw3: a write fault that needs the file system's sleeping page_mkwrite (ktest=mkwrite). Opt-in.
     "mkwrite": ["host:mkwritetest.py"],
+    "lateflush": ["host:lateflushtest.py"],  # ktest=lateflush: pages behind a late TLB flush are collected before memory is refused
+    "pctrunc": ["host:pctrunctest.py"],  # ktest=pctrunc: page-cache truncate against fills in flight and stale sizes
     # lane stackguard: guarded kernel stacks (ktest=kstackguard) and a deliberate overflow report (ktest=stackoverflow). Opt-in.
     "kstackguard": ["host:kstackguardtest.py"],
     "stackoverflow": ["host:stackoverflowtest.py"],
+    "vheap": ["host:vheaptest.py"],  # lane memfrag: ktest=vheap, heap blocks made of scattered pages (mm::vheap). Opt-in.
     "kvalow": ["host:kvalowtest.py"],  # lane tlbfix: ktest=kvalow, kva page tables under memory pressure with an unmap parked. Opt-in.
     "kmodflush": ["host:kmodflushtest.py"],  # lane tlbfix: ktest=kmodflush, module window unmap from a process root reaches CPUs idling on the kernel root. Opt-in.
     "tlback": ["host:tlbacktest.py"],  # lane tlbfix: ktest=tlback, the TLB-flush ack runs with IRQs masked (x86_64). Opt-in.
+    "vmatable": ["host:vmatabletest.py"],  # ktest=vmatable, the VMA table and its index against a page model. Opt-in.
+    "vmascale": ["/bin/memtest vmascale"],  # cost of mmap+munmap with 25 000 mappings; mprotect pieces join again (also in plain memtest)
+    "tlbpark": ["host:tlbparktest.py"],  # ktest=tlbpark, kernel stacks parked behind held TLB flushes. Opt-in.
     "kstackrace": ["host:kstackracetest.py"],  # lane kstackrace: ktest=kstackrace, concurrent first map of a fresh kstack region. Opt-in.
     "ksync": ["host:ksynctest.py"],
     "irqctx": ["host:irqctxtest.py"],  # ktest=irqctx: sleep-context checks, the OOM pick and nofail scopes. Also in regress.
@@ -1223,6 +1423,9 @@ SUITES = {
     # stay far under the 10 ms tick (wakelat limits, smpwaketest). The grep proves the MWAIT driver (not hlt) was active;
     # KVM needs `-overcommit cpu-pm=on` to expose MONITOR/MWAIT (set below if LEANDROS_QEMU_EXTRA is empty).
     "cpuidlepoll": ["/bin/sh -c 'grep -a \"C1 hint\" /proc/cpuidle'", "/bin/wakelat quick", "/bin/smpwaketest", "/bin/polltest"],
+    # The learning governor (teo) on the same forced MWAIT mode: only C1 and C1E exist in a guest, so this proves the
+    # bookkeeping on every idle entry and the wake-ups, not the choice (host tests in arch/x86_64/src/teo.rs do).
+    "cpuidleteo": ["/bin/sh -c 'grep -a \"governor: teo\" /proc/cpuidle && grep -a \"C1 hint\" /proc/cpuidle'", "/bin/wakelat quick", "/bin/smpwaketest", "/bin/polltest"],
     # amdgpu UAPI on the fake device (amdgpu.fake=1; amdfaketest replays the libdrm_amdgpu
     # init/BO/VA/CS/fence ioctl sequence against the values captured from the real GPU).
     "amdfake": ["/bin/amdfaketest"],
@@ -1271,26 +1474,40 @@ SUITES = {
     "sshstream10": [SSHP + "sshdcfg2 --sections stream"] * 10,
     "sshwhole": ["host:sshsmoke.py"],  # the unsplit run (all phases, one boot)
     "straysweep": ["host:straysweeptest.py"],
+    "oldgreetd": ["host:oldgreetdtest.py"],
+    "memguard": ["host:memguardtest.py"],
     "sshfull": ["host:sshsmoke.py --full"],
 }
 
 
 # Host scripts that boot their own VM and take longer than one command:
 # their timeout (seconds, before scaling) when it exceeds --timeout.
-HOST_TIMEOUTS = {"f2fstailtest.py": 1800, "usbfstest.py": 1800, "xfsrwmnt.py": 1800, "xfsnofailtest.py": 1800, "xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "f2fsownertest.py": 3600, "wdttest.py": 900,
+HOST_TIMEOUTS = {"f2fsdamagetest.py": 900, "f2fstailtest.py": 2400, "f2fsreaderrtest.py": 3000, "usbfstest.py": 1800, "xfsrwmnt.py": 1800, "xfsnofailtest.py": 1800, "xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "f2fsownertest.py": 3600, "wdttest.py": 900,
                  "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "f2fsumdltest.py": 900, "f2fsumlazytest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "f2fsscantest.py": 900, "portalshottest.py": 900,
-                 "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
-HOST_TIMEOUTS["stoplocktest.py"] = 1500
+                 "f2fscptest.py": 900, "f2fsorphantest.py": 1800, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
+HOST_TIMEOUTS["stoplocktest.py"] = 5400
+HOST_TIMEOUTS["wdttest.py"] = 2100  # wdtd on a full and a read-only disk, a hanging shutdown
+HOST_TIMEOUTS["a64itstest.py"] = 900  # three boots; about 6 minutes emulated
+HOST_TIMEOUTS["nvmemsixtest.py"] = 600
+HOST_TIMEOUTS["nvmedroptest.py"] = 600
 HOST_TIMEOUTS["fastbuildtest.py"] = 5400
 HOST_TIMEOUTS["stepaudittest.py"] = 7200
 HOST_TIMEOUTS["fatrotest.py"] = 1800
-HOST_TIMEOUTS["fatmodtest.py"] = 5400
-HOST_TIMEOUTS["batlowtest.py"] = 1500  # own line: the table above conflicts in every merge
+HOST_TIMEOUTS["f2fsdiotest.py"] = 1800
+HOST_TIMEOUTS["fatrwtest.py"] = 1800
+HOST_TIMEOUTS["udiskstest.py"] = 1800
+HOST_TIMEOUTS["fatmodtest.py"] = 7200
+HOST_TIMEOUTS["ext4rotest.py"] = 3600
+HOST_TIMEOUTS["ext4rwtest.py"] = 3600
+HOST_TIMEOUTS["ext4modtest.py"] = 7200
+HOST_TIMEOUTS["hostcratetest.py"] = 1800
+HOST_TIMEOUTS["suitetest.py"] = 1800
+HOST_TIMEOUTS["batlowtest.py"] = 2100  # own line: the table above conflicts in every merge
 
 
 # A failure of these is never load: they count lost and repeated bytes of races, so one bad attempt is a bug and a pass
 # on the retry must not hide it.
-NO_RETRY = re.compile(r"/bin/fpostest\b")
+NO_RETRY = re.compile(r"/bin/(fpostest|sockrace)\b|host:f2fsdiotest\.py")
 
 
 def flaky_evidence(rdir, cmd, attempt, r, fails):
@@ -1344,9 +1561,12 @@ def find_fails(out):
 
 # Host scripts that only make sense on one arch (they boot their own VM of that
 # arch). A run of the other arch reports them as a skip, not a failure.
-HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvmqemutest.py": "aarch64", "kvmqemux86test.py": "x86_64", "kexecacpitest.py": "x86_64", "kexecstealtest.py": "x86_64", "nvmemsixtest.py": "x86_64", "zen4boottest.py": "x86_64",
+HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvmqemutest.py": "aarch64", "kvmqemux86test.py": "x86_64", "kexecacpitest.py": "x86_64", "kexecstealtest.py": "x86_64", "zen4boottest.py": "x86_64",
                   "nitrotest.py": "x86_64", "nitrolevel.py": "x86_64", "a64itstest.py": "aarch64", "vkwltest.py": "x86_64", "vkwlload.py": "x86_64",
-                  "a64acpitest.py": "aarch64", "deadtimertest.py": "x86_64", "mcfgsegtest.py": "x86_64"}
+                  "a64acpitest.py": "aarch64", "deadtimertest.py": "x86_64", "mcfgsegtest.py": "x86_64",
+                  "hostcratetest.py": "x86_64",  # it tests the host build: once is enough, and Linux has mkfs.exfat, xfs_db, ...
+                  # its 60 GiB fixture is only on the x86_64 desktop
+                  "dbreinstalltest.py": "x86_64"}
 
 
 # Host scripts that drive a GPU session and refuse software rendering: they cannot run on a QEMU
@@ -1599,8 +1819,15 @@ def host_run(c, timeout, arch=None, scale=1.0):
     env = dict(os.environ)
     if arch:
         env["LEANDROS_TEST_ARCH"] = arch
-    priv = private_images(env, arch) if self_boots(c) else None
     own = self_boots(c)
+    priv = private_images(env, arch) if own else None
+    # The test gets this file's name while the shared VM is up. driver.py start writes to it instead of starting a second VM.
+    env.pop(driver.SHARED_VM_NOTE, None)
+    note = None
+    if not own and driver._qemu_pid() is not None:
+        note = env[driver.SHARED_VM_NOTE] = f"/tmp/leandros-{driver.RUN_ID or 'x'}-secondvm-{os.getpid()}.txt"
+        if os.path.exists(note):
+            os.unlink(note)
     held = [env.get(v) for v in ("LEANDROS_DISK_IMAGE", "LEANDROS_ROOT_IMAGE", "LEANDROS_VARS_FD")]
     if own:
         reap_leaked_qemu(held, _LAST_HOST["name"] or "an earlier test")
@@ -1624,6 +1851,9 @@ def host_run(c, timeout, arch=None, scale=1.0):
             if own:
                 reap_leaked_qemu(held, c)
         r = subprocess.CompletedProcess(argv, pr.returncode, out, "")
+        if note and os.path.exists(note):
+            return {"rc": r.returncode or 1, "status": "ok", "secs": round(time.time() - t0, 1), "output": out +
+                    f"\nFAIL {script}: it starts its own VM, but runtests did not know and has its shared VM up. Put SELF_BOOTS = True into the script.\n"}
         st = "skip" if SKIP_ALLOWED and script in HOST_NEEDS_GL and r.returncode == 0 and re.search(r"^\S+: SKIP \(", out, re.M) else "ok"
         # A podman suite with no OCI image in the build (no LEANDROS_IMAGE_ARCHIVE) is a
         # visible skip on every arch, never a silent 4 s "ok" that proves nothing.
@@ -1635,6 +1865,8 @@ def host_run(c, timeout, arch=None, scale=1.0):
         out = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         return {"rc": None, "status": "timeout", "output": out, "secs": round(time.time() - t0, 1)}
     finally:
+        if note and os.path.exists(note):
+            os.unlink(note)
         if priv:
             shutil.rmtree(priv, ignore_errors=True)
 
@@ -1731,15 +1963,39 @@ def boot_and_login(arch, mode, gpu, scale, run):
 def self_boots(c):
     """True for a `host:` script that starts (and stops) its own VM under its own
     LEANDROS_RUN_ID. Such a script must not run while runtests' VM is up: both
-    would open the same disk image and QEMU's write lock fails the second boot."""
-    if not c.startswith("host:"):
-        return False
-    try:
-        with open(os.path.join(HERE, c.split()[0][len("host:"):])) as f:
-            t = f.read()
-            return '"start"' in t or "cmd_start(" in t or "ffsession.py" in t or "SELF_BOOTS" in t  # ffsession.py boots its own VM
-    except OSError:
-        return False
+    would open the same disk image and QEMU's write lock fails the second boot.
+    A script states it with a top-level `SELF_BOOTS = True` (or False). Without that, the script and every module of this
+    directory it imports are searched for a VM start. A wrong answer fails the test: see SHARED_VM_NOTE."""
+    return c.startswith("host:") and script_boots(c.split()[0][len("host:"):])
+
+
+def _starts_vm(text):
+    return '"start"' in text or "cmd_start(" in text or "ffsession.py" in text   # ffsession.py boots its own VM
+
+
+@functools.lru_cache(maxsize=None)
+def script_boots(script):
+    todo, seen = [script], {"driver.py", "runtests.py"}   # these start VMs for others: importing them says nothing
+    while todo:
+        name = todo.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        try:
+            with open(os.path.join(HERE, name), encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            tree = ast.parse(text)
+        except (OSError, SyntaxError, ValueError):
+            continue
+        for n in tree.body:   # the answer of the test itself counts, not that of a module it imports
+            if name == script and isinstance(n, ast.Assign) and [getattr(x, "id", "") for x in n.targets] == ["SELF_BOOTS"]:
+                return bool(ast.literal_eval(n.value))
+        if _starts_vm(text):
+            return True
+        for n in ast.walk(tree):
+            mods = [a.name for a in n.names] if isinstance(n, ast.Import) else [n.module or ""] if isinstance(n, ast.ImportFrom) else []
+            todo += [m + ".py" for m in mods]
+    return False
 
 
 DUR_DEFAULT = 20.0   # seconds assumed for a command with no recorded duration
@@ -2095,8 +2351,12 @@ class FootTap:
 SMALL_RAM = {
     "oomtest": "1G",
     "oomfloor": "1G",
+    "oomtables": "1G",
     "oomkheap": "1G",
+    "fuseoom": "1G",
     "oomkfrag": "1G",
+    "oomkfragrep": "1G",
+    "oomkscatter": "1G",
     "oomkslow": "1G",
 }
 
@@ -2137,7 +2397,40 @@ def run_small_split(arch, tag, rest, others, small, cmds):
     return 0 if ok else 1
 
 
+def set_cmdline(img, cmdline):
+    """Write another kernel command line into a boot image (a function of its own: failevidtest has no image)."""
+    subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), img, cmdline], check=True, stdout=subprocess.DEVNULL)
+
+
+# Tests that must be the only client of the DRM card. The desktop starts on every card it can use, and a fake one from
+# the kernel command line counts: its compositor is then DRM master and VT 1 is in KD_GRAPHICS.
+#  * a commit or SET_MASTER of drmsmoke / i915test is refused (EACCES, EBUSY) on a correct kernel
+#  * vttest's graphics_mode and master_* cases fail for the same reason
+#  * the counts of window spans, blobs and free context slots (venustest, drmsmoke) see the compositor's own objects
+CARD_ALONE = re.compile(r"\b(venustest|drmsmoke|vttest|i915test|amdfaketest)\b")
+
+
+def needs_the_card_alone(gpu, cmdline, cmds):
+    has_card = gpu in ("venus", "virgl") or re.search(r"\b(i915|amdgpu)\.fake=[1-9]", cmdline or "")
+    return bool(has_card) and any(CARD_ALONE.search(c) for c in cmds)
+
+
+def not_in_full_run():
+    """{command: [suites]}: what no `regress` and no nightly run contains, so only somebody who names the suite runs it."""
+    full = set(SUITES["regress"]) | set(ALONENIGHT)
+    out = {}
+    for name, cmds in SUITES.items():
+        for c in cmds:
+            if c not in full:
+                out.setdefault(c, []).append(name)
+    return out
+
+
 def main(argv, _claimed=False):
+    if argv[:1] == ["--not-in-full-run"]:
+        for c, names in sorted(not_in_full_run().items(), key=lambda x: x[1]):
+            print(f"{','.join(names)}\t{c[:160]}")
+        return 0
     if len(argv) < 2 or argv[0] in ("-h", "--help"):
         print(__doc__)
         return 2
@@ -2188,7 +2481,7 @@ def main(argv, _claimed=False):
     small = list(dict.fromkeys(x for x in suites if x in SMALL_RAM))
     if small and (others or cmds or len(small) > 1) and not list_only:
         return run_small_split(arch, tag, rest, others, small, cmds)
-    if "straysweep" in suites and gpu == "none":
+    if {"straysweep", "memguard"} & set(suites) and gpu == "none":
         gpu = "virgl"  # the test needs greetd up; without a GL renderer init leaves the graphical login off
     if suites == ["kvmgate"]:
         if not kernel_has(arch, "KVM"):
@@ -2255,7 +2548,7 @@ def main(argv, _claimed=False):
         os.environ["LEANDROS_KVMQEMU_CASE"] = "mig"  # kvmqemutest.py: skip the boot cases, run the migrate case only
     if "kvmqemuv2" in suites:
         os.environ["LEANDROS_GIC"] = "2"  # kvmqemutest.py: GICv2 outer machine, nested gic-version=2
-    if "taskmax" in suites:
+    if "taskmax" in suites or "forkscale" in suites:
         os.environ.setdefault("LEANDROS_QEMU_MEM", "16G")  # 5000 threads + 3000 processes at once (a forked process costs ~2.5 MiB here; 8G ran out)
     if small:
         os.environ.setdefault("LEANDROS_QEMU_MEM", SMALL_RAM[small[0]])  # small on purpose; one suite here, see the split above
@@ -2267,12 +2560,16 @@ def main(argv, _claimed=False):
         cmdline = "timer.dead_delay=1 timer.fixmask=7 timer.tscdeadline=0"
     # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)
     if cmdline is None:
-        cmdline = " ".join(dict.fromkeys(k for n, k in (("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1")) if n in suites)) or None
+        cmdline = " ".join(dict.fromkeys(k for n, k in (("tmplazy", "mm.tmplazy=1"), ("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1"), ("memfdmemfs", "memfd.memfs=1")) if n in suites)) or None
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
+    if "memcg" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["memcg=1"]))
+    if "oomkfailkill" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1", "kalloc.kill=1", "kfail.noknown=1"]))
     if "tasktabinj" in suites and cmdline is None:
         cmdline = "tasktab.failgrow=100"  # alone only (case tasktab refuses a boot with it); 64 failures pass unseen (mapped headroom), the rest are EAGAINs
     if "pidnszap" in suites and cmdline is None:
         cmdline = "pidns.zaptest=1"
+    if "memfsall" in suites and cmdline is None:
+        cmdline = "memfd.memfs=1 tmpfs.builtin=all"
     if "vrr" in suites and cmdline is None:
         cmdline = "drm.vrrsim=1"
     if "drmfmts" in suites and cmdline is None:
@@ -2284,32 +2581,36 @@ def main(argv, _claimed=False):
     if "cpuidlepoll" in suites and cmdline is None:
         cmdline = "idle=mwait cpuidle.force=1 idle.max_latency_us=0"
         os.environ.setdefault("LEANDROS_QEMU_EXTRA", "-overcommit cpu-pm=on")
+    if "cpuidleteo" in suites and cmdline is None:
+        cmdline = "idle=mwait cpuidle.force=1 cpuidle.governor=teo"
+        os.environ.setdefault("LEANDROS_QEMU_EXTRA", "-overcommit cpu-pm=on")
     if "i915fake" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1"
     if "amdfake" in suites and cmdline is None:
         cmdline = "amdgpu.fake=1"
     if "i915crtc2" in suites and cmdline is None:
-        cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=1"
+        cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=1 nvrm.desktop=0"
+    # The suites that show pictures need card0 to themselves: no greeter (nvrm.desktop=0).
     if "i915multi" in suites and cmdline is None:
-        cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=3"
+        cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=3 nvrm.desktop=0"
     if "i915hotplug" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.extout=1 i915.pipeb_stub=4 nvrm.desktop=0"
     if "i915fence" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1 i915.fake_lat_us=2000"
     if ("vdec" in suites or "v4l2comp" in suites or "regress" in suites) and "vdec.test" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "vdec.test=1") if x)
-    if "regress" in suites and "mm.failinj" not in (cmdline or ""):
-        cmdline = " ".join(x for x in (cmdline, "mm.failinj=1 kmem.failinj=1") if x)  # the files oomtest failsites and sigorder write; idle until then
+    if "regress" in suites:
+        # The files oomtest failsites and sigorder write; idle until then. Each on its own: another suite of the run may have set one.
+        cmdline = " ".join(x for x in [cmdline] + [f"{k}=1" for k in ("mm.failinj", "kmem.failinj") if k + "=" not in (cmdline or "")] if x)
     if "uvc" in suites and "uvc.fake" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "uvc.fake=1 modules.load=uvc") if x)
     if "i915infence" in suites and cmdline is None:
-        cmdline = "i915.fake=2 i915.kms=1 i915.fake_exec_ms=300 i915.extout=1 i915.pipeb_stub=3"
-    # GPU-accounting suites (venustest/drmsmoke count window spans, blobs and
-    # free context slots) need to be the only GPU client: with a GPU device
-    # greetd starts COSMIC, whose cosmic-comp/wgpu contexts allocate the same
-    # resources concurrently and turn every count check into a false leak.
-    if gpu in ("venus", "virgl") and any(("venustest" in c or "drmsmoke" in c) for c in cmds) \
-            and "nvrm.desktop" not in (cmdline or ""):
+        cmdline = "i915.fake=2 i915.kms=1 i915.fake_exec_ms=300 i915.extout=1 i915.pipeb_stub=3 nvrm.desktop=0"
+    if "keysel" in suites and "sched.keyselftest" not in (cmdline or ""):
+        cmdline = " ".join(x for x in (cmdline, "sched.keyselftest=1") if x)
+    if "farun" in suites and "mm.farun" not in (cmdline or ""):
+        cmdline = " ".join(x for x in (cmdline, "mm.farun=1 mm.faadapt=1") if x)
+    if needs_the_card_alone(gpu, cmdline, cmds) and "nvrm.desktop" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "nvrm.desktop=0") if x)
     # venustest imports out-fence eventfds into syncobjs (phase 7f/7h): the sync-file gate is off on virtio by default.
     if gpu in ("venus", "virgl") and any(("venustest" in c or "drmsmoke" in c) for c in cmds) \
@@ -2349,8 +2650,7 @@ def main(argv, _claimed=False):
         if os.path.exists(img): os.unlink(img)
         if subprocess.run([*imgclone.CPC, src, img]).returncode != 0:
             shutil.copyfile(src, img)
-        subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), img, cmdline],
-                       check=True, stdout=subprocess.DEVNULL)
+        set_cmdline(img, cmdline)
         os.environ["LEANDROS_DISK_IMAGE"] = img
         print(f"runtests: cmdline {cmdline!r}", flush=True)
     print(f"runtests: arch={arch} accel={accel} gpu={gpu} scale={scale} "
@@ -2374,7 +2674,8 @@ def main(argv, _claimed=False):
         if not booted:
             all_ok = False
             continue
-        miss_seen = False
+        miss_seen = kill_seen = False
+        link_seen = False
         with open(os.path.join(rdir, "results.txt"), "w") as res:
             for c in cmds:
                 def attempt(c, first=True):
@@ -2502,17 +2803,37 @@ def main(argv, _claimed=False):
                 # shows up as `miss` > 0 in /proc/rqhold (cumulative since boot).
                 # Checked after each command that ran on this VM; the first
                 # command after which it is non-zero fails the run.
-                if not miss_seen and not self_boots(c) and driver._qemu_pid() is not None:
+                # The same for a group kill that freed the stack of a linked waiter or reaped a lock holder
+                # (sched/src/killcheck.rs).
+                if not (miss_seen and kill_seen and link_seen) and not self_boots(c) and driver._qemu_pid() is not None:
                     try:
-                        q = driver.serial_run("grep '^# sigfast' /proc/rqhold", timeout=60, arch=arch)
-                        m = re.search(r"\bmiss (\d+)\b(?: miss_pid (\S+))?", q["output"])
-                        if m and int(m.group(1)) > 0:
+                        q = driver.serial_run("grep -E '^# sigfast|link_bad' /proc/rqhold; grep '^kill_' /proc/leandros_asfree", timeout=60, arch=arch)
+                        left = [f"{k}={v}" for k, v in re.findall(r"^kill_(stale_nodes|pinned_reaped) (\d+)", q["output"], re.M) if int(v)]
+                        if left and not kill_seen:
+                            kill_seen = True
+                            all_ok = False
+                            print(f"=== group-kill guard: FAIL {' '.join(left)} (after {c})", flush=True)
+                            res.write(f"=== group-kill guard: FAIL after {c}\n{q['output']}\n")
+                            entry["results"].append({"cmd": "group-kill-guard", "rc": 1, "status": "ok",
+                                                     "secs": 0, "fails": ["kill_" + x.split("=")[0] for x in left]})
+                        m = re.search(r"# sigfast.*?\bmiss (\d+)\b(?: miss_pid (\S+))?", q["output"])
+                        if m and int(m.group(1)) > 0 and not miss_seen:
                             miss_seen = True
                             all_ok = False
                             print(f"=== sig_kick guard: FAIL miss={m.group(1)} (after {c}): {q['output'].strip()[-200:]}", flush=True)
                             res.write(f"=== sig_kick guard: FAIL after {c}\n{q['output']}\n")
                             entry["results"].append({"cmd": "sig_kick-guard", "rc": 1, "status": "ok",
                                                      "secs": 0, "fails": ["sig_kick_miss"]})
+                        # Task lists (children, threads, process groups): the checker repairs a wrong link, so
+                        # nothing else shows that a writer of ppid/tgid/pgid forgot RunQueue::relink.
+                        m = re.search(r"\blink_bad (\d+)\b", q["output"])
+                        if m and int(m.group(1)) > 0 and not link_seen:
+                            link_seen = True
+                            all_ok = False
+                            print(f"=== task list guard: FAIL link_bad={m.group(1)} (after {c})", flush=True)
+                            res.write(f"=== task list guard: FAIL after {c}\n{q['output']}\n")
+                            entry["results"].append({"cmd": "link_bad-guard", "rc": 1, "status": "ok",
+                                                     "secs": 0, "fails": ["link_bad"]})
                     except Exception:  # noqa: BLE001
                         pass
         if os.path.exists(driver.SERIAL_LOG):

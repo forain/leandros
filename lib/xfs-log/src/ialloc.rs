@@ -344,7 +344,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         let bs = self.xl.sb.blocksize as usize;
         for c in 0..nblocks / g.cl_blocks {
             let agbno = start + c * g.cl_blocks;
-            let mut data = vec![0u8; g.cl_blocks as usize * bs];
+            let mut data = try_zeroed(g.cl_blocks as usize * bs)?;
             let isz = self.xl.sb.inodesize as usize;
             for (k, ip) in data.chunks_mut(isz).enumerate() {
                 let ino = self.xl.sb.make_ino(agno, agbno * g.inopb + k as u32);
@@ -354,7 +354,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             self.xl.buf_init(self.tp, d, (g.cl_blocks as usize * bs / 512) as u32, BLFT_DINO, data)?;
         }
         if self.xl.ino_break != 2 {
-            self.xl.log_icreate(self.tp, agno, start, ninodes, nblocks, gen);
+            self.xl.log_icreate(self.tp, agno, start, ninodes, nblocks, gen)?;
         }
         Ok(())
     }
@@ -371,7 +371,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         let n = self.xl.sb.agcount;
         for i in 0..n {
             let agno = (pref + i) % n;
-            let had = self.tp.locked_ags().contains(&agno);
+            let had = self.tp.has_ag(agno);
             if self.xl.lock_ag(self.tp, agno).is_err() {
                 continue;
             }

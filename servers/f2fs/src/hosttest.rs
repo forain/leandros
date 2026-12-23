@@ -1,0 +1,374 @@
+//! The f2fs server on the host: a volume made by `scripts/mkfs-f2fs-home.py` on a RAM disk, driven through `F2fsFs`, checked by
+//! `scripts/fsck-f2fs.py`, and cut at every block written. x86_64 Linux only:
+//! `cargo test -p f2fs-server --target x86_64-unknown-linux-gnu` (needs python3).
+//!
+//! The server runs in kernel context, so the process pretends to be one: GS points at a per-CPU block of zeros (CPU 0, no
+//! task), `cli`/`sti` are skipped by a SIGSEGV handler, and `stubs` stands for the platform's functions.
+use super::*;
+use crate::fsimpl::F2fsFs;
+use drivers::blockdev::{BlkErr, BlockDevice};
+use fscore::*;
+use std::{format, path::PathBuf, prelude::v1::*, process::Command, sync::Mutex as Lock};
+
+extern "C" {
+    fn sigaction(sig: i32, act: *const u64, old: *mut u64) -> i32;
+    fn _exit(code: i32) -> !;
+    fn fork() -> i32;
+    fn waitpid(pid: i32, st: *mut i32, flags: i32) -> i32;
+}
+static PER_CPU: [u64; 1024] = [0; 1024];
+extern "C" fn on_segv(_sig: i32, _info: *const u8, uc: *mut u8) {
+    unsafe {
+        let rip = uc.add(168) as *mut u64; // ucontext_t.uc_mcontext.gregs[REG_RIP]
+        if matches!(*(*rip as *const u8), 0xFA | 0xFB) { *rip += 1; } else { _exit(139) }
+    }
+}
+fn kernel_like() {
+    unsafe {
+        let mut sa = [0u64; 19]; // struct sigaction: handler, mask[16], flags, restorer
+        sa[0] = on_segv as *const () as u64;
+        sa[17] = 4 | 0x4000_0000; // SA_SIGINFO | SA_NODEFER
+        assert_eq!(sigaction(11, sa.as_ptr(), core::ptr::null_mut()), 0);
+        let r: i64;
+        core::arch::asm!("syscall", inlateout("rax") 158i64 => r, in("rdi") 0x1001, in("rsi") PER_CPU.as_ptr(), out("rcx") _, out("r11") _);
+        assert_eq!(r, 0); // arch_prctl(ARCH_SET_GS)
+    }
+}
+
+/// A RAM disk that can record what is written, block by block.
+struct Disk { data: Lock<Vec<u8>>, log: Lock<Option<Vec<(usize, Vec<u8>)>>> }
+impl Disk {
+    fn image(&self) -> Vec<u8> { self.data.lock().unwrap().clone() }
+}
+impl BlockDevice for Disk {
+    fn sector_size(&self) -> u32 { 4096 }
+    fn capacity_sectors(&self) -> u64 { self.data.lock().unwrap().len() as u64 / 4096 }
+    fn read_sectors(&self, lba: u64, b: &mut [u8]) -> core::result::Result<(), BlkErr> {
+        let o = lba as usize * 4096;
+        b.copy_from_slice(&self.data.lock().unwrap()[o..o + b.len()]);
+        Ok(())
+    }
+    fn write_sectors(&self, lba: u64, b: &[u8]) -> core::result::Result<(), BlkErr> {
+        let o = lba as usize * 4096;
+        self.data.lock().unwrap()[o..o + b.len()].copy_from_slice(b);
+        if let Some(v) = &mut *self.log.lock().unwrap() { v.extend(b.chunks(4096).enumerate().map(|(i, c)| (o + i * 4096, c.to_vec()))); }
+        Ok(())
+    }
+    fn flush(&self) -> core::result::Result<(), BlkErr> { Ok(()) }
+    fn removable(&self) -> bool { false }
+    fn name_class(&self) -> &'static str { "vd" }
+}
+
+fn repo() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..") }
+/// Files of this run; removed with the value (not in a forked child, which leaves by `_exit`).
+struct Tmp(PathBuf);
+impl Drop for Tmp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+impl Tmp {
+    fn new() -> Tmp { let d = std::env::temp_dir().join(format!("f2fs-hosttest-{}", std::process::id())); std::fs::create_dir_all(&d).unwrap(); Tmp(d) }
+    fn mkfs(&self) -> Vec<u8> {
+        let p = self.0.join("new");
+        let o = Command::new("python3").arg(repo().join("scripts/mkfs-f2fs-home.py")).arg("create").arg(&p).args(["--size", "64M"]).output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+        std::fs::read(p).unwrap()
+    }
+    fn fsck(&self, img: &[u8], what: &str) {
+        let p = self.0.join("img");
+        std::fs::write(&p, img).unwrap();
+        let o = Command::new("python3").arg(repo().join("scripts/fsck-f2fs.py")).arg(&p).args(["--strict-links", "--strict-leaks"]).output().unwrap();
+        assert!(o.status.success(), "{what}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    }
+}
+
+fn mount_image(img: Vec<u8>) -> (&'static Disk, F2fsFs, u32) {
+    let d: &'static Disk = Box::leak(Box::new(Disk { data: Lock::new(img), log: Lock::new(None) }));
+    let port = crate::mount(drivers::blkdev::register(d).unwrap(), "/m", 0).expect("mount");
+    (d, F2fsFs::new(port, false), port)
+}
+/// `f` in a child process that has mounted `img`.
+fn after_crash(img: &[u8], f: impl Fn(&F2fsFs) -> i32 + std::panic::RefUnwindSafe) -> i32 { after_crash_on(img, |port| f(&F2fsFs::new(port, false))) }
+/// The same with the port of the mount.
+fn after_crash_on(img: &[u8], f: impl Fn(u32) -> i32 + std::panic::RefUnwindSafe) -> i32 {
+    match unsafe { fork() } {
+        0 => {
+            let r = std::panic::catch_unwind(|| f(mount_image(img.to_vec()).2)).unwrap_or(99);
+            unsafe { _exit(r) }
+        }
+        pid => { let mut st = 0; unsafe { assert_eq!(waitpid(pid, &mut st, 0), pid) }; assert_eq!(st & 0x7F, 0, "child died"); st >> 8 }
+    }
+}
+
+fn cx() -> Cx { Cx::default() }
+fn mk(f: &F2fsFs, d: Ino, n: &str, dir: bool) -> Ino { f.create(d, n.as_bytes(), if dir { NewNode::Dir } else { NewNode::Reg }, 0o755, &cx()).unwrap().ino }
+fn lk(f: &F2fsFs, d: Ino, n: &str) -> Option<Ino> { f.lookup(d, n.as_bytes(), &cx()).ok().map(|e| e.ino) }
+fn xchg(f: &F2fsFs, a: Ino, an: &str, b: Ino, bn: &str) -> R<()> { f.rename_x(a, an.as_bytes(), b, bn.as_bytes(), RenameFlags(RenameFlags::EXCHANGE), &cx()).map(|_| ()) }
+fn links(f: &F2fsFs, i: Ino) -> u32 { f.getattr(i).unwrap().nlink }
+
+/// One test: the GS base belongs to the thread that set it, the mounts to the process, and it forks.
+#[test]
+fn on_the_host() {
+    kernel_like();
+    rename_exchange();
+    full_volume();
+    overlay_replaces_a_whiteout_in_one_step();
+}
+
+/// An overlay with f2fs as its upper layer: a directory takes the place of a whiteout (mkdir, rename). The volume is committed
+/// and a crash follows after each step the overlay takes there: the lower directory never shows again.
+fn overlay_replaces_a_whiteout_in_one_step() {
+    use fscore::stack::Layer;
+    use overlay_server::OvlFs;
+    use std::sync::Arc;
+    type Shots = Arc<Lock<Vec<Vec<u8>>>>;
+    fn overlay(f: Arc<dyn Fs>, shots: Option<(&'static Disk, Shots)>) -> Arc<OvlFs> {
+        let r = f.root();
+        let at = |n: &[u8]| Layer::new(f.clone(), f.lookup(r, n, &cx()).unwrap().ino);
+        let mut up = at(b"up");
+        if let Some((disk, shots)) = shots {
+            let f = f.clone();
+            up.notify = Some(Arc::new(move |_, name| if name.is_some() { f.sync_fs(true).unwrap(); shots.lock().unwrap().push(disk.image()); }));
+        }
+        let mounter = Cx { caps: u64::MAX, ..cx() };
+        OvlFs::new_rw(vec![up, at(b"low")], false, mounter, at(b"work")).unwrap()
+    }
+    let tmp = Tmp::new();
+    let (disk, f, _) = mount_image(tmp.mkfs());
+    let r = f.root();
+    let low = mk(&f, r, "low", true);
+    for n in ["a", "b"] { let d = mk(&f, low, n, true); mk(&f, d, "x", false); }
+    mk(&f, r, "up", true);
+    mk(&f, r, "work", true);
+    let shots = Shots::default();
+    let o = overlay(Arc::new(f), Some((disk, shots.clone())));
+    let (c, root) = (cx(), o.root());
+    let ino = |n: &[u8]| o.lookup(root, n, &c).unwrap().ino;
+    for n in [&b"a"[..], b"b"] {
+        o.unlink(ino(n), b"x", false, &c).unwrap();
+        o.unlink(root, n, true, &c).unwrap();
+    }
+    o.create(root, b"new", NewNode::Dir, 0o755, &c).unwrap();
+    *shots.lock().unwrap() = vec![disk.image()];
+    o.create(root, b"a", NewNode::Dir, 0o755, &c).unwrap();
+    o.rename(root, b"new", root, b"b", RenameFlags(0), &c).unwrap();
+    let shots = core::mem::take(&mut *shots.lock().unwrap());
+    // Bit 0/1: `a`/`b` is there. 8: with what was in the lower one.
+    let seen: Vec<i32> = shots.iter().map(|img| after_crash_on(img, |port| {
+        let o = overlay(Arc::new(F2fsFs::new(port, false)), None);
+        let mut st = 0;
+        for (bit, n) in [&b"a"[..], b"b"].into_iter().enumerate() {
+            if let Ok(e) = o.lookup(o.root(), n, &cx()) { st |= 1 << bit; if o.lookup(e.ino, b"x", &cx()).is_ok() { st |= 8; } }
+        }
+        st
+    })).collect();
+    assert!(seen.first() == Some(&0) && seen.last() == Some(&3) && seen.windows(2).all(|w| w[0] & !w[1] == 0), "{seen:?}");
+}
+
+/// A write that finds no block answers ENOSPC, not 0, and leaves size and times alone; what fits is a short count first. Without
+/// the files as many blocks are free as before: a failed write loses none.
+fn full_volume() {
+    const O_WRONLY: u32 = 1;
+    let tmp = Tmp::new();
+    let (disk, f, _) = mount_image(tmp.mkfs());
+    let r = f.root();
+    let names = ["big", "small", "old", "rest"];
+    let free = || { f.sync_fs(true).unwrap(); f.statfs().unwrap().bfree };
+    let all = free();
+    let [big, small, old, rest] = names.map(|n| mk(&f, r, n, false));
+    let open = |i, fl| f.open(i, O_WRONLY | fl, &cx()).unwrap().0;
+    let (hb, hs, ho, hr) = (open(big, 0), open(small, 0), open(old, 0), open(rest, 0));
+    let hd = open(small, crate::O_DIRECT as u32);
+    let mem = vec![0x5Au8; 65 * BLOCK_SIZE];
+    let buf = &mem[mem.as_ptr().align_offset(BLOCK_SIZE)..][..64 * BLOCK_SIZE];
+    let write = |i, h, off, n: usize| f.write_file(i, h, off, buf.as_ptr(), n, &cx());
+    assert_eq!(write(old, ho, 0, 10 * BLOCK_SIZE), Ok(10 * BLOCK_SIZE));
+    // Until nothing fits; the end of the last write, which was short or whole.
+    let fill = |i, h, mut at: u64| loop {
+        match write(i, h, at, buf.len()) {
+            Ok(0) => std::panic!("a write of nothing at {at}"),
+            Ok(n) => at += n as u64,
+            Err(e) => { assert_eq!((e, f.getattr(i).unwrap().size), (ENOSPC, at)); break at }
+        }
+        assert!(at < 64 << 20);
+    };
+    let mut at = fill(big, hb, 0);
+    // Nine blocks free: a short count, then the error.
+    f.setattr(old, &SetAttr { mask: sa::SIZE, size: BLOCK_SIZE as u64, ..SetAttr::default() }, &cx()).unwrap();
+    f.sync_fs(true).unwrap(); // (a program's write does this itself)
+    let n = write(big, hb, at, buf.len()).unwrap();
+    assert!((8..=9).contains(&(n / BLOCK_SIZE)) && n % BLOCK_SIZE == 0, "{n}");
+    at = fill(big, hb, at + n as u64);
+
+    let before = f.getattr(small).unwrap();
+    let far = 8u64 << 20; // needs a node block, too
+    for off in [0, 1 << 20, far] {
+        assert_eq!(write(small, hs, off, 100), Err(ENOSPC));
+        assert_eq!(write(small, hd, off, BLOCK_SIZE), Err(ENOSPC));
+        assert_eq!(f.write_through(small, off, buf), Err(ENOSPC));
+    }
+    assert_eq!(f.write_append(small, hs, buf.as_ptr(), 100, &cx()), Err(ENOSPC));
+    assert_eq!(f.write_through(small, 1 << 50, buf), Err(EFBIG));
+    let after = f.getattr(small).unwrap();
+    assert_eq!((after.size, before.size), (0, 0));
+    assert_eq!((write(small, hs, 0, 0), write(old, ho, 0, BLOCK_SIZE)), (Ok(0), Ok(BLOCK_SIZE))); // needs no block
+    assert_eq!(f.getattr(big).unwrap().size, at);
+
+    // A reservation that does not fit whole, and a write into it that finds no block.
+    assert_eq!(f.fallocate_fh(rest, hr, 0, 0, far, &cx()), Err(ENOSPC));
+    let held = f.getattr(rest).unwrap().size;
+    assert_eq!(write(rest, hr, 0, BLOCK_SIZE), Err(ENOSPC));
+    assert_eq!(f.getattr(rest).unwrap().size, held);
+
+    f.sync_fs(true).unwrap();
+    tmp.fsck(&disk.image(), "a full volume");
+    for (i, h) in [(big, hb), (small, hs), (small, hd), (old, ho), (rest, hr)] { f.release(i, h); }
+    for n in names { f.unlink(r, n.as_bytes(), false, &cx()).unwrap(); }
+    assert_eq!(free(), all, "blocks are missing");
+    tmp.fsck(&disk.image(), "an emptied volume");
+}
+
+fn rename_exchange() {
+    let tmp = Tmp::new();
+    let (disk, f, port) = mount_image(tmp.mkfs());
+    let f = &f;
+    let r = f.root();
+    let (p, q) = (mk(f, r, "p", true), mk(f, r, "q", true));
+    let pd = mk(f, p, "d", true);
+    let k = mk(f, pd, "k", true);
+    let qf = mk(f, q, "f", false);
+    assert_eq!((links(f, p), links(f, q), links(f, pd)), (3, 2, 3));
+
+    // A directory for a file in another directory: `..` and the link counts follow. And back.
+    xchg(f, p, "d", q, "f").unwrap();
+    assert_eq!((lk(f, p, "d"), lk(f, q, "f"), lk(f, pd, "..")), (Some(qf), Some(pd), Some(q)));
+    assert_eq!((links(f, p), links(f, q), links(f, pd)), (2, 3, 3));
+    f.sync_fs(true).unwrap();
+    tmp.fsck(&disk.image(), "directory for file");
+    xchg(f, p, "d", q, "f").unwrap();
+    assert_eq!((links(f, p), links(f, q), lk(f, pd, "..")), (3, 2, Some(p)));
+    // In one directory.
+    let pf = mk(f, p, "g", false);
+    xchg(f, p, "g", p, "d").unwrap();
+    assert_eq!((lk(f, p, "g"), lk(f, p, "d"), links(f, p)), (Some(pd), Some(pf), 3));
+    // Two directories with different parents.
+    let qd = mk(f, q, "e", true);
+    xchg(f, p, "g", q, "e").unwrap();
+    assert_eq!((lk(f, qd, ".."), lk(f, pd, ".."), links(f, p), links(f, q)), (Some(p), Some(q), 3, 3));
+
+    // Refused: a missing name, a directory into itself from either side, other flags. Two names of one file: nothing to do.
+    assert_eq!((xchg(f, p, "no", q, "e"), xchg(f, q, "e", p, "no")), (Err(ENOENT), Err(ENOENT)));
+    assert_eq!((xchg(f, r, "q", pd, "k"), xchg(f, pd, "k", r, "q")), (Err(EINVAL), Err(EINVAL)));
+    for fl in [RenameFlags::WHITEOUT, RenameFlags::EXCHANGE | RenameFlags::NOREPLACE, 8] {
+        assert_eq!(f.rename(p, b"g", q, b"e", RenameFlags(fl), &cx()), Err(EINVAL));
+    }
+    f.link(qf, p, b"hl", &cx()).unwrap();
+    xchg(f, p, "hl", q, "f").unwrap();
+    assert_eq!((lk(f, p, "hl"), lk(f, q, "f"), links(f, qf)), (Some(qf), Some(qf), 2));
+
+    // Entries on every level of a large directory.
+    let big = mk(f, r, "big", true);
+    let name = |i: usize| format!("name-{i:05}");
+    let inos: Vec<Ino> = (0..900).map(|i| mk(f, big, &name(i), false)).collect();
+    for i in 0..450 { xchg(f, big, &name(i), big, &name(899 - i)).unwrap(); }
+    for i in 0..900 { assert_eq!(lk(f, big, &name(i)), Some(inos[899 - i])); }
+    f.sync_fs(true).unwrap();
+    tmp.fsck(&disk.image(), "large directory");
+
+    // Power cut after every block of the checkpoint that commits one exchange (directory `k` and file `pf`, different parents):
+    // the names are as before up to some block and changed from there on, and the volume is sound each time.
+    let mut img = disk.image();
+    *disk.log.lock().unwrap() = Some(Vec::new());
+    xchg(f, pd, "k", p, "d").unwrap();
+    f.sync_fs(true).unwrap();
+    let log = disk.log.lock().unwrap().take().unwrap();
+    let state = |g: &F2fsFs| match (lk(g, pd, "k"), lk(g, p, "d"), lk(g, k, ".."), links(g, pd), links(g, p)) {
+        s if s == (Some(k), Some(pf), Some(pd), 3, 3) => 0,
+        s if s == (Some(pf), Some(k), Some(p), 2, 4) => 1,
+        _ => 2,
+    };
+    let mut seen = vec![after_crash(&img, state)];
+    for (o, b) in &log {
+        img[*o..*o + b.len()].copy_from_slice(b);
+        seen.push(after_crash(&img, state));
+        tmp.fsck(&img, "cut");
+    }
+    let first = seen.iter().position(|s| *s == 1).expect("never committed");
+    assert!(first > 0 && seen[..first].iter().all(|s| *s == 0) && seen[first..].iter().all(|s| *s == 1), "{seen:?}");
+
+    // fsync of a file that was exchanged makes the exchange durable.
+    let (fh, _) = f.open(pf, 2, &cx()).unwrap();
+    xchg(f, pd, "k", p, "d").unwrap();
+    f.fsync(pf, fh, false).unwrap();
+    assert_eq!(after_crash(&disk.image(), state), 0);
+
+    // It takes no block: a full volume can do it.
+    let mut n = 0;
+    while f.create(r, format!("fill{n}").as_bytes(), NewNode::Reg, 0o644, &cx()).is_ok() {
+        n += 1;
+        if n % 500 == 0 { f.sync_fs(true).unwrap(); }
+    }
+    xchg(f, pd, "k", p, "d").unwrap();
+    f.sync_fs(true).unwrap();
+    assert_eq!(state(f), 1);
+    tmp.fsck(&disk.image(), "full volume");
+
+    // A directory whose entries are in its inode, as Linux makes them: they stay there. (Built by hand, so the last thing done.)
+    with_mount(port, |ms| {
+        let a = nat_lookup(ms, qd.0 as u32);
+        let b = ms.cache.get_mut(ms.dev, a as u64);
+        b[INO_INLINE] |= F2FS_INLINE_DENTRY;
+        let (st, en) = inline_area(b);
+        let (_, _, eo, no) = inline_dentry_layout(en - st);
+        b[st..en].fill(0);
+        for (slot, (n, i, ft)) in [(&b"."[..], qd, 2u8), (b"..", p, 2), (b"x", qf, 1)].into_iter().enumerate() {
+            b[st] |= 1 << slot;
+            let e = st + eo + slot * 11;
+            w32(b, e + 4, i.0 as u32);
+            w16(b, e + 8, n.len() as u16);
+            b[e + 10] = ft;
+            b[st + no + slot * 8..][..n.len()].copy_from_slice(n);
+        }
+    }).unwrap();
+    xchg(f, qd, "x", pd, "k").unwrap();
+    assert_eq!((lk(f, qd, "x"), lk(f, pd, "k"), lk(f, qd, ".")), (Some(pf), Some(qf), Some(qd)));
+    xchg(f, p, "g", r, "q").map(|_| ()).unwrap(); // `qd` moves up to the root, `q` below `p`
+    assert_eq!((lk(f, qd, ".."), lk(f, q, "..")), (Some(r), Some(p)));
+    assert!(with_mount(port, |ms| { let a = nat_lookup(ms, qd.0 as u32); lx_inline_dir(ms.cache.read(ms.dev, a as u64)) }).unwrap());
+}
+
+/// The platform's functions the server's crates call: one CPU, a clock that ticks when it is read, no console.
+mod stubs {
+    #[unsafe(no_mangle)] extern "C" fn arch_active_cpu_count() -> u64 { 1 }
+    #[unsafe(no_mangle)] extern "C" fn arch_core_of() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_cpu_id() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_cpuidle_kick() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_free_user_page_tables() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_get_current_root() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_get_kernel_root() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_interrupt_restore() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_interrupt_save() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_irqs_enabled() -> u64 { 1 }
+    #[unsafe(no_mangle)] extern "C" fn arch_map_block() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_map_page() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_map_run() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_monotonic_ns() -> u64 { use core::sync::atomic::*; static N: AtomicU64 = AtomicU64::new(1_000_000_000); N.fetch_add(1000, Ordering::Relaxed) }
+    #[unsafe(no_mangle)] extern "C" fn arch_send_resched_ipi() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_serial_putc() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_serial_write() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_timer_arm_deadline() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_timer_check_alive() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_tlb_flush_local_page() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_tlb_flush_poll() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_tlb_flush_range() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_tlb_flush_range_start() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_tlb_flush_wait() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_tlb_service_pending() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_tlb_shootdown_kernel_start() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_unmap_page() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_unmap_range() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_count_user_tables() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_leaf_pte() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_wedge_putc() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn iretq_to_user() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn restore_user_gs() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn serial_print() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn serial_write_byte_direct() -> u64 { 0 }
+}

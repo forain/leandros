@@ -218,6 +218,7 @@ pub fn generate(name: &[u8], out: &mut Text) -> bool {
         b"udp6" => inet6(&mut w, false),
         b"raw" => raw(&mut w),
         b"raw6" => raw6(&mut w),
+        b"packet" => crate::packet::proc_packet(&mut w, sched::ns::netns_of(sched::current_pid())),
         _ => return false,
     }
     true
@@ -283,7 +284,8 @@ fn route(w: &mut Out) {
 }
 
 /// /proc/net/dev. lo's traffic never leaves smoltcp's Loopback phy and is not
-/// counted; a netif counts frames at the driver boundary.
+/// counted; a netif counts frames at the driver boundary, a tun/tap, veth or
+/// bridge at its queues (`sysnet::links`). The reader's namespace only.
 fn dev(w: &mut Out) {
     let _ = w.write_str("Inter-|   Receive                                                |  Transmit\n");
     let _ = w.write_str(" face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n");
@@ -291,12 +293,8 @@ fn dev(w: &mut Out) {
         let _ = write!(w, "{:>6}: {:7} {:7} {:4} {:4} {:4} {:5} {:10} {:9} {:8} {:7} {:4} {:4} {:4} {:5} {:7} {:10}\n",
                        name, rb, rp, 0, rd, 0, 0, 0, 0, tb, tp, 0, td, 0, 0, 0, 0);
     };
-    line("lo", 0, 0, 0, 0, 0, 0);
-    for nif in drivers::netdev::iter() {
-        let st = &iface::STATS[nif.id as usize];
-        line(nif.name(),
-             st.rx_bytes.load(Ordering::Relaxed), st.rx_pkts.load(Ordering::Relaxed), st.rx_drop.load(Ordering::Relaxed),
-             st.tx_bytes.load(Ordering::Relaxed), st.tx_pkts.load(Ordering::Relaxed), st.tx_drop.load(Ordering::Relaxed));
+    for l in crate::sysnet::links(sched::ns::netns_of(sched::current_pid())) {
+        line(&l.name, l.rx[0], l.rx[1], l.rx[2], l.tx[0], l.tx[1], l.tx[2]);
     }
 }
 
@@ -533,7 +531,7 @@ fn unix(w: &mut Out) {
     for s in snaps.iter() {
         let ty = s.sock_type as u16;
         let row = match s.state {
-            SockState::UnixListening { bound_idx } => (SO_ACCEPTCON, ty, SS_UNCONNECTED, s.ofd, Some(bound_idx)),
+            SockState::UnixListening { bound_idx } => (if unix_listening(bound_idx) { SO_ACCEPTCON } else { 0 }, ty, SS_UNCONNECTED, s.ofd, Some(bound_idx)),
             SockState::UnixConnected { .. } => (0, ty, SS_CONNECTED, s.ofd, None),
             SockState::UnixPendingAccept { .. } => (0, ty, SS_CONNECTING, s.ofd, None),
             _ => (0, if ty == 0 { s.domain as u16 } else { ty }, SS_UNCONNECTED, s.ofd, None),

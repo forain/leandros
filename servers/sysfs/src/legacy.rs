@@ -12,6 +12,13 @@ use vfs_server::{block, sysclass};
 
 const BUF: usize = 16384;
 
+/// Registration number of the disk or partition below `/sys/class/block` that `rel` names or belongs to; 0: none.
+pub fn block_token(rel: &str) -> u64 {
+    let mut p = String::from("/sys/class/block/");
+    p.push_str(rel);
+    block::sysfs_node_id(p.as_bytes()).map_or(0, |(_, g)| g as u64)
+}
+
 /// Directory provider for the VFS-synthesised directory at `path`. `skip` are names the static tree
 /// already carries (the legacy listing repeats them).
 pub struct Legacy { pub path: String, pub skip: &'static [&'static str] }
@@ -48,7 +55,7 @@ pub fn node(path: &str) -> Option<Spec> {
     });
     let writable = sysclass::is_writable(p);
     let video = sysclass::is_video_writable(p);
-    if !writable && !video { return Some(Spec { kind: Kind::Attr { show: Some(show), store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false }); }
+    if !writable && !video { return Some(Spec { kind: Kind::Attr { show: Some(show), store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false }); }
     let pw: Vec<u8> = p.to_vec();
     let store: Store = Arc::new(move |data: &[u8], cx: &Cx| {
         if !sysclass::write_allowed(cx.userns == 0 && cx.caps & (1u64 << 1) != 0, /* CAP_DAC_OVERRIDE */ cx.fsgid, &cx.groups, writable, video) { return Err(EACCES); }
@@ -57,11 +64,11 @@ pub fn node(path: &str) -> Option<Spec> {
         if r < 0 { Err(Errno((-r) as i32)) } else { Ok(data.len()) }
     });
     Some(Spec { kind: Kind::Attr { show: Some(show), store: Some(store), size: 4096 },
-                mode: if video { 0o664 } else { 0o644 }, uid: 0, gid: if video { sysclass::VIDEO_GID } else { 0 }, gate: None, gate_wr: false })
+                mode: if video { 0o664 } else { 0o644 }, uid: 0, gid: if video { sysclass::VIDEO_GID } else { 0 }, gate: None, gate_wr: false, per_caller: false })
 }
 
 /// The `idx`-th raw entry name of directory `path`.
-fn raw_entry(path: &[u8], idx: usize) -> Option<Vec<u8>> {
+pub fn raw_entry(path: &[u8], idx: usize) -> Option<Vec<u8>> {
     let mut name = [0u8; sysclass::NAME_LEN];
     if sysclass::is_tables_dir(path) {
         let (n, _) = sysclass::dirent(sysclass::SC_TABLES, sysclass::LVL_SC_CLASS, idx, &mut name)?;

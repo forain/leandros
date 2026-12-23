@@ -18,8 +18,8 @@ use super::*;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use tundev::TunHandle;
-use vif::{VIFS, NETNS};
-use vifsel::{NetNsState, Vif, VifKind, NO_TUN, NO_PEER, RXQ_CAP, ns_sid_cap};
+use vif::{VIFS, NETNS, VSTATS};
+use vifsel::{sync_carriers, NetNsState, Report, Vif, VifKind, NO_TUN, NO_PEER, RXQ_CAP, ns_sid_cap};
 use iface::FIRST_DYN;
 
 const CAP_NET_ADMIN: u32 = 12;
@@ -32,35 +32,81 @@ fn peer_mac(mac: [u8; 6]) -> [u8; 6] { let mut m = mac; m[5] ^= 0x80; m }
 
 fn name_len(n: &[u8; 16]) -> usize { n.iter().position(|&b| b == 0).unwrap_or(16) }
 
+/// The link layer that packet sockets see on an interface of this kind.
+pub(crate) fn hat(k: VifKind) -> crate::packet::Hat {
+    match k {
+        VifKind::Lo => crate::packet::Hat::Loopback,
+        VifKind::Tun => crate::packet::Hat::None,
+        _ => crate::packet::Hat::Ether,
+    }
+}
+
+/// `x` as the interface of a tapped frame.
+pub(crate) fn at(x: &Vif) -> crate::packet::At {
+    crate::packet::At { ns: x.netns, ifindex: x.ifindex, hat: hat(x.kind), mac: x.mac, port: x.master != NO_PEER }
+}
+
+/// Why [`xmit`] didn't take a frame.
+pub(crate) enum Xmit { Full, Gone }
+
+/// Send `f`, which has an Ethernet header, out of interface `sid`, if that still is `ifindex` of namespace `ns`: a
+/// packet socket's way around the stack. As on Linux the frame is dropped without an error if the other end is down or
+/// can't take its size.
+pub(crate) fn xmit(sid: Sid, ns: u16, ifindex: u32, mut f: Vec<u8>) -> Result<(), Xmit> {
+    let (kind, tun) = {
+        let mut v = VIFS.lock();
+        let x = v[sid as usize].as_ref().filter(|x| x.netns == ns && x.ifindex == ifindex).ok_or(Xmit::Gone)?;
+        let (kind, tun, peer) = (x.kind, x.tun, x.peer);
+        if kind == VifKind::Veth && peer != NO_PEER {
+            let full = v[peer as usize].as_ref().is_some_and(|p| p.admin_up && p.rxq.len() >= RXQ_CAP);
+            if full { return Err(Xmit::Full); }
+        }
+        VSTATS[sid as usize].tx(if kind == VifKind::Tun { f.len().saturating_sub(14) } else { f.len() });
+        if kind == VifKind::Veth && peer != NO_PEER {
+            crate::l2::push(&mut v, peer, &f, NO_PEER);
+        }
+        if kind == VifKind::Bridge { crate::l2::forward_in(&mut v, sid, sid, alloc::vec![core::mem::take(&mut f)]); }
+        (kind, tun)
+    };
+    match kind {
+        VifKind::Tap if tun != NO_TUN => tundev::deliver(tun, f),
+        VifKind::Tun if tun != NO_TUN => { f.drain(..14.min(f.len())); tundev::deliver(tun, f) }
+        _ => {}
+    }
+    drivers::netdev::kick();
+    Ok(())
+}
+
 fn is_tun_kind(k: VifKind) -> bool { matches!(k, VifKind::Tap | VifKind::Tun | VifKind::Veth | VifKind::Bridge) }
 
 // ── hooks ────────────────────────────────────────────────────────────────────
 
-fn attach(ns: u16, name: &[u8; 16], tap: bool, h: TunHandle) -> Result<(u32, [u8; 16]), i32> {
+fn attach(ns: u16, name: &[u8; 16], tap: bool, h: TunHandle, by: tundev::Caller) -> Result<([u8; 16], Option<tundev::Owner>), i32> {
     let n = name_len(name);
     let kind = if tap { VifKind::Tap } else { VifKind::Tun };
     crate::vif::claim(ns);
     let base: Vec<u8> = if n == 0 { (if tap { b"tap%d" } else { b"tun%d" }).to_vec() } else { name[..n].to_vec() };
-    // Re-attach of a persistent interface by exact name.
-    let has_pct = base.windows(2).any(|w| w == b"%d");
-    if !has_pct {
-        let sid = {
-            let nss = NETNS.lock();
-            let v = VIFS.lock();
-            nss.get(&ns).and_then(|st| st.sids.iter().copied().find(|&s| {
-                v[s as usize].as_ref().map_or(false, |x| x.name[..name_len(&x.name)] == base[..])
-            }))
-        };
-        if let Some(sid) = sid {
-            let mut v = VIFS.lock();
-            let x = v[sid as usize].as_mut().ok_or(19)?;
-            if !is_tun_kind(x.kind) || x.kind != kind || x.tun != NO_TUN { return Err(16); } // EBUSY
+    // Re-attach of a persistent interface by exact name: found, checked and
+    // taken in one hold.
+    if !base.windows(2).any(|w| w == b"%d") {
+        let nss = NETNS.lock();
+        let mut v = VIFS.lock();
+        let sid = nss.get(&ns).and_then(|st| st.sids.iter().copied().find(|&s| {
+            v[s as usize].as_ref().map_or(false, |x| x.name[..name_len(&x.name)] == base[..])
+        }));
+        if let Some(x) = sid.and_then(|s| v[s as usize].as_mut()) {
+            if x.kind != kind { return Err(22); } // not a tun, or the other sort
+            if !by.capable && !x.persist.is_some_and(|o| o.admits(by.euid, &by.groups[..by.ngroups])) { return Err(1); }
+            if x.tun != NO_TUN { return Err(16); } // EBUSY
             x.tun = h;
-            return Ok((x.ifindex, x.name));
+            let r = (x.name, x.persist.take());
+            sync_carriers(&mut v);
+            return Ok(r);
         }
     }
+    if !by.capable { return Err(1); }
     // A new interface: a free name, a free sid, an ifindex.
-    let (sid, fin, ifindex, mac) = {
+    let (sid, fin, mac) = {
         let mut nss = NETNS.lock();
         let mut v = VIFS.lock();
         let st = nss.entry(ns).or_insert_with(|| NetNsState::new(ns));
@@ -89,16 +135,19 @@ fn attach(ns: u16, name: &[u8; 16], tap: bool, h: TunHandle) -> Result<(u32, [u8
         let ifindex = st.next_ifindex;
         st.next_ifindex += 1;
         let mac = [0x02, 0x00, 0x5e, 0x10, (sid as u8), 0x01];
+        VSTATS[sid].reset();
         v[sid] = Some(Vif { netns: ns, ifindex, name: fin, kind, admin_up: false, mtu: 1500, mac,
-                            addrs: Vec::new(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: h, pending: false, peer: NO_PEER, master: NO_PEER });
+                            addrs: Vec::new(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), own: VecDeque::new(), tun: h, pending: false, peer: NO_PEER, master: NO_PEER, persist: None,
+                            report: Report { name_type: 0, ..Report::new(kind, true, false) } });
+        sync_carriers(&mut v);
         st.sids.push(sid as Sid);
-        (sid as Sid, fin, ifindex, mac)
+        (sid as Sid, fin, mac)
     };
     make_stack(sid, mac);
-    Ok((ifindex, fin))
+    Ok((fin, None))
 }
 
-fn detach(h: TunHandle, keep: bool) {
+fn detach(h: TunHandle, keep: Option<tundev::Owner>) {
     let found = {
         let nss = NETNS.lock();
         let v = VIFS.lock();
@@ -107,23 +156,23 @@ fn detach(h: TunHandle, keep: bool) {
             .map(|s| (ns, s)))
     };
     let Some((ns, sid)) = found else { return };
-    if keep {
+    if keep.is_some() {
         let mut v = VIFS.lock();
-        if let Some(x) = v[sid as usize].as_mut() { x.tun = NO_TUN; x.rxq.clear(); x.rxsrc.clear(); }
+        if let Some(x) = v[sid as usize].as_mut() { x.tun = NO_TUN; x.persist = keep; x.rxq.clear(); x.rxsrc.clear(); x.own.clear(); }
+        sync_carriers(&mut v);
         drop(v);
         crate::nlsock::poll_notify();
         return;
     }
-    let mut gone_name = None;
     {
+        // Out of its namespace first: whoever takes it from there frees it (the reaper of a dead namespace, or this).
         let mut nss = NETNS.lock();
         let mut v = VIFS.lock();
-        if let Some(x) = v[sid as usize].take() { gone_name = Some(x.name); }
-        if let Some(st) = nss.get_mut(&ns) { st.sids.retain(|&s| s != sid); }
+        let Some(st) = nss.get_mut(&ns).filter(|st| st.sids.contains(&sid)) else { return };
+        st.sids.retain(|&s| s != sid);
+        if let Some(x) = v[sid as usize].as_mut() { x.tun = NO_TUN; }
     }
-    if let Some(name) = gone_name { crate::vif::forget_ifctl(ns, &name); }
-    // Neither table is held: the stack lock is taken alone.
-    *stack_for(sid) = None;
+    crate::vif::free_vifs(&[(ns, sid)]);
     crate::nlsock::poll_notify(); // DELLINK for the vanished tap
 }
 
@@ -135,7 +184,9 @@ fn input(h: TunHandle, frame: &[u8]) -> Result<(), i32> {
     let f = if x.kind == VifKind::Tun {
         if frame.is_empty() { return Err(22); }
         let et: u16 = if frame[0] >> 4 == 6 { 0x86dd } else { 0x0800 };
-        let mut f = alloc::vec![0u8; 14];
+        let mut f = Vec::new();
+        f.try_reserve_exact(14 + frame.len()).map_err(|_| 12)?;
+        f.resize(14, 0);
         f[0..6].copy_from_slice(&x.mac);
         f[6..12].copy_from_slice(&peer_mac(x.mac));
         f[12..14].copy_from_slice(&et.to_be_bytes());
@@ -143,9 +194,14 @@ fn input(h: TunHandle, frame: &[u8]) -> Result<(), i32> {
         f
     } else {
         if frame.len() < 14 { return Err(22); }
-        frame.to_vec()
+        crate::try_copy(frame).ok_or(12)?
     };
-    if x.rxq.len() < RXQ_CAP { x.rxq.push_back(f); }
+    let st = &VSTATS[sid as usize];
+    if x.rxq.len() < RXQ_CAP {
+        if x.rxq.try_reserve(1).is_err() { st.rx_drop.fetch_add(1, Ordering::Relaxed); return Err(12); }
+        st.rx(frame.len());
+        x.rxq.push_back(f);
+    } else { st.rx_drop.fetch_add(1, Ordering::Relaxed); }
     x.pending = true;
     drop(v);
     drivers::netdev::kick();
@@ -165,12 +221,14 @@ fn find_sid(h: TunHandle) -> Option<(Sid, u16)> {
 pub(crate) use framedev::FrameDev as TapDev;
 
 fn make_stack(sid: Sid, mac: [u8; 6]) {
-    let mut dev = TapDev { rx: VecDeque::new(), tx: Vec::new(), mtu: 1500 };
+    let ns = VIFS.lock()[sid as usize].as_ref().map_or(0, |x| x.netns);
+    let mut dev = TapDev::new(VecDeque::new(), 0, 1500);
     let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
-    config.random_seed = sched::ticks() ^ sched::monotonic_ns();
+    config.random_seed = crate::random_seed();
     let mut interface = Interface::new(config, &mut dev, stack_now());
     interface.set_igmp_v3(true);
     interface.set_pmtu_scope(sid as u16);
+    interface.set_net_ns(ns);
     smoltcp::pmtu::clear_scope(sid as u16);
     *stack_for(sid) = Some(NetStack {
         rdy: Default::default(),
@@ -179,6 +237,7 @@ fn make_stack(sid: Sid, mac: [u8; 6]) {
         dhcp_handle: None,
         loopback_dev: None,
         orphans: Vec::new(),
+        resets: crate::resetq::ResetQ::new(),
         pinned_dead: Vec::new(),
         icmp_peeked: alloc::collections::BTreeMap::new(),
         listens: Vec::new(),
@@ -194,7 +253,7 @@ fn make_stack(sid: Sid, mac: [u8; 6]) {
 }
 
 /// Take from `tx` the frames a stack built for one of its own interface
-/// addresses and queue them on its own receive side: an ARP request for an
+/// addresses and queue them on its own receive side (`Vif::own`): an ARP request for an
 /// own address is answered (with the interface MAC) and an IPv4 frame
 /// addressed to the interface's own MAC is received as sent, so a connect()
 /// to the netns's own address reaches its listener or an RST from it.
@@ -209,7 +268,7 @@ fn loop_own(sid: Sid, mac: [u8; 6], tx: &mut Vec<Vec<u8>>) {
         if f.len() < 14 { return true; }
         let et = u16::from_be_bytes([f[12], f[13]]);
         if et == 0x0806 && f.len() >= 42 && f[20..22] == [0, 1] && addrs.iter().any(|a| a[..] == f[38..42]) {
-            let mut r = alloc::vec![0u8; 42];
+            let Some(mut r) = crate::try_zeroed_vec(42) else { return false }; // lost, like the request on a wire
             r[0..6].copy_from_slice(&f[6..12]);
             r[6..12].copy_from_slice(&mac);
             r[12..14].copy_from_slice(&[0x08, 0x06]);
@@ -223,7 +282,7 @@ fn loop_own(sid: Sid, mac: [u8; 6], tx: &mut Vec<Vec<u8>>) {
             return false;
         }
         if et == 0x0800 && f[0] & 1 == 0 && f[0..6] == mac {
-            back.push(f.clone());
+            if let Some(f) = crate::try_copy(f) { back.push(f); }
             return false;
         }
         true
@@ -232,11 +291,32 @@ fn loop_own(sid: Sid, mac: [u8; 6], tx: &mut Vec<Vec<u8>>) {
     {
         let mut v = VIFS.lock();
         if let Some(x) = v[sid as usize].as_mut() {
-            for f in back { if x.rxq.len() < RXQ_CAP { x.rxq.push_back(f); } }
+            for f in back { if x.own.len() < RXQ_CAP { x.own.push_back(f); } }
             x.pending = true;
         }
     }
     drivers::netdev::kick();
+}
+
+/// The addresses no frame from outside may carry as its source on `sid`: the interface's own, and
+/// for a bridge of the initial namespace every other IPv4 one of the host.
+fn own_addrs(sid: Sid) -> (Vec<[u8; 4]>, Vec<[u8; 16]>) {
+    let mut own4 = Vec::new();
+    let host = {
+        let v = VIFS.lock();
+        let Some(x) = v[sid as usize].as_ref() else { return (own4, Vec::new()) };
+        own4.extend(x.addrs.iter().map(|&(a, _)| a));
+        x.netns == 0 && x.kind == VifKind::Bridge
+    };
+    if host { crate::iface::nic_addrs(&mut own4); host_vif_addrs(&mut own4); }
+    (own4, addrs6_of(sid).into_iter().map(|(a, _)| a).collect())
+}
+
+/// Append the IPv4 addresses of the initial namespace's virtual interfaces to `out`.
+pub(crate) fn host_vif_addrs(out: &mut Vec<[u8; 4]>) {
+    for x in VIFS.lock().iter().flatten() {
+        if x.netns == 0 && x.kind != VifKind::Lo { out.extend(x.addrs.iter().map(|&(a, _)| a)); }
+    }
 }
 
 /// Poll every up tun/tap stack once. Called from the daemon pass.
@@ -252,13 +332,14 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
     let mut dad_next: Option<u64> = None;
     for sid in sids {
         // Drain the vif's queue before the stack lock is taken.
-        let (rx, rxsrc, mtu, h, l3, mac, peer, kind, master) = {
+        let (rx, rxsrc, mut own, mtu, h, l3, mac, peer, kind, master, at) = {
             let mut v = VIFS.lock();
             let Some(x) = v[sid as usize].as_mut() else { continue };
             x.pending = false;
             let peer = if x.kind == VifKind::Veth { Some(x.peer) } else { None };
-            (core::mem::take(&mut x.rxq), core::mem::take(&mut x.rxsrc), x.mtu as usize, x.tun, x.kind == VifKind::Tun, x.mac, peer, x.kind, x.master)
+            (core::mem::take(&mut x.rxq), core::mem::take(&mut x.rxsrc), core::mem::take(&mut x.own), x.mtu as usize, x.tun, x.kind == VifKind::Tun, x.mac, peer, x.kind, x.master, at(x))
         };
+        if crate::packet::on(at.ns) { for f in &rx { crate::packet::tap(&at, f, false); } }
         // Frames to the bridge MAC for another network may be forwarded (fwd.rs).
         let rx = if kind == VifKind::Bridge { crate::fwd::divert(sid, rx, rxsrc) } else { rx };
         // A bridge port has no stack: what its peer sent goes into the switch.
@@ -266,10 +347,17 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
             if !rx.is_empty() { crate::l2::forward(master, sid, rx.into_iter().collect()); }
             continue;
         }
+        let local = own.len();
+        // What others sent must not carry an address of this end (rxcheck.rs).
+        if !rx.is_empty() {
+            let (own4, own6) = own_addrs(sid);
+            own.extend(rx.into_iter().filter(|f| !crate::rxcheck::from_itself(f, &own4, &own6)));
+        }
+        let rx = own;
         let (dadtx, dad_ch) = dad_step(sid, mac, &rx, sched::monotonic_ns() / 1_000_000, &mut dad_next);
         if dad_ch { resync(sid); }
         if let Some(w) = dad_next.take() { let d = smoltcp::time::Duration::from_millis(w); *next = Some(next.map_or(d, |n| n.min(d))); }
-        let mut dev = TapDev { rx, tx: Vec::new(), mtu };
+        let mut dev = TapDev::new(rx, local, mtu);
         {
             let mut g = stack_for(sid);
             if let Some(ref mut s) = *g {
@@ -287,21 +375,27 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
         let mut dev = dev;
         loop_own(sid, mac, &mut dev.tx);
         dev.tx.extend(dadtx);
+        // A tun device's neighbour discovery stays inside: its frames are shown where they leave.
+        if !l3 && crate::packet::on(at.ns) { for f in &dev.tx { crate::packet::tap(&at, f, true); } }
         // Stack lock released: the bridge's own frames enter the switch.
         if kind == VifKind::Bridge {
+            for f in &dev.tx { VSTATS[sid as usize].tx(f.len()); }
             if !dev.tx.is_empty() { crate::l2::forward(sid, sid, dev.tx); }
             continue;
         }
         // A veth end hands its frames to the other end.
         if let Some(p) = peer {
             if dev.tx.is_empty() { continue; }
+            for f in &dev.tx { VSTATS[sid as usize].tx(f.len()); }
             let mut v = VIFS.lock();
             let mtu_ok = |f: &Vec<u8>, m: usize| f.len() <= m + 14;
             if let Some(x) = v.get_mut(p as usize).and_then(|x| x.as_mut()) {
                 if x.admin_up && x.kind == VifKind::Veth {
                     let m = x.mtu as usize;
                     for f in dev.tx {
-                        if x.rxq.len() < RXQ_CAP && mtu_ok(&f, m) { x.rxq.push_back(f); }
+                        let st = &VSTATS[p as usize];
+                        if x.rxq.len() < RXQ_CAP && mtu_ok(&f, m) && x.rxq.try_reserve(1).is_ok() { st.rx(f.len()); x.rxq.push_back(f); }
+                        else { st.rx_drop.fetch_add(1, Ordering::Relaxed); }
                     }
                     x.pending = true;
                     drop(v);
@@ -314,7 +408,7 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
         if h == NO_TUN { continue; }
         for f in dev.tx {
             if f.len() < 14 { continue; }
-            if !l3 { tundev::deliver(h, f); continue; }
+            if !l3 { VSTATS[sid as usize].tx(f.len()); tundev::deliver(h, f); continue; }
             let et = u16::from_be_bytes([f[12], f[13]]);
             if let Some(na) = if et == 0x86dd { tun_ns_proxy(&f, peer_mac(mac)) } else { None } {
                 if !na.is_empty() {
@@ -326,7 +420,7 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
             } else if et == 0x0806 && f.len() >= 42 && f[20..22] == [0, 1] {
                 // ARP request for the peer: the fd's reader never sees L2.
                 let pm = peer_mac(mac);
-                let mut r = alloc::vec![0u8; 42];
+                let Some(mut r) = crate::try_zeroed_vec(42) else { continue };
                 r[0..6].copy_from_slice(&f[22..28]);
                 r[6..12].copy_from_slice(&pm);
                 r[12..14].copy_from_slice(&[0x08, 0x06]);
@@ -341,7 +435,11 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
                 drop(v);
                 drivers::netdev::kick();
             } else if et == 0x0800 || et == 0x86dd {
-                tundev::deliver(h, f[14..].to_vec());
+                if crate::packet::on(at.ns) { crate::packet::tap(&at, &f, true); }
+                VSTATS[sid as usize].tx(f.len() - 14);
+                let mut f = f;
+                f.drain(..14); // the reader gets the IP packet: no second buffer
+                tundev::deliver(h, f);
             }
         }
     }
@@ -371,7 +469,7 @@ pub fn sock_set(ns: u16, cmd: u32, ifr: &[u8; 40]) -> Option<i32> {
             0x8914 => { // SIFFLAGS
                 let f = u16::from_ne_bytes([ifr[16], ifr[17]]);
                 x.admin_up = f & 1 != 0;
-                if !x.admin_up { x.rxq.clear(); x.rxsrc.clear(); }
+                if !x.admin_up { x.rxq.clear(); x.rxsrc.clear(); x.own.clear(); }
             }
             0x8916 | 0x891c => { // SIFADDR / SIFNETMASK
                 let a = [ifr[20], ifr[21], ifr[22], ifr[23]];
@@ -392,6 +490,7 @@ pub fn sock_set(ns: u16, cmd: u32, ifr: &[u8; 40]) -> Option<i32> {
             }
             _ => return Some(-95),
         }
+        sync_carriers(&mut v);
     }
     // VIFS released: stack lock alone.
     if let Some(a) = new_addr { sync_addrs(sid, &a); }
@@ -420,9 +519,7 @@ pub(crate) fn links(ns: u16) -> Vec<rtnetlink::Link> {
                 index: x.ifindex,
                 name: alloc::string::String::from(core::str::from_utf8(&x.name[..name_len(&x.name)]).unwrap_or("?")),
                 mac: x.mac, mtu: x.mtu, up: x.admin_up,
-                running: x.admin_up && if x.kind == VifKind::Bridge { true } else if x.kind == VifKind::Veth {
-                    v.get(x.peer as usize).and_then(|p| p.as_ref()).map_or(false, |p| p.admin_up)
-                } else { x.tun != NO_TUN },
+                running: x.running(), oper: x.oper(),
                 tap: true, loopback: false,
                 addr: if x.admin_up { x.addrs.first().copied() } else { None },
                 veth: x.kind == VifKind::Veth,
@@ -815,9 +912,10 @@ pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
                 }
                 let x = v[sid as usize].as_mut().unwrap();
                 if let Some(m) = mtu { x.mtu = m; }
-                if let Some(m) = mac { x.mac = m; }
-                if let Some(n) = name.as_ref() { x.name = [0; 16]; x.name[..n.len()].copy_from_slice(n.as_bytes()); }
-                if let Some(u) = up { x.admin_up = u; if !u { x.rxq.clear(); x.rxsrc.clear(); } }
+                if let Some(m) = mac { x.mac = m; x.report.addr_type = 3; x.report.settled = true; }
+                if let Some(n) = name.as_ref() { x.report.name_type = 4; x.name = [0; 16]; x.name[..n.len()].copy_from_slice(n.as_bytes()); }
+                if let Some(u) = up { x.admin_up = u; if !u { x.rxq.clear(); x.rxsrc.clear(); x.own.clear(); } }
+                sync_carriers(&mut v);
             }
             if let Some(m) = mac {
                 if let Some(s) = stack_for(sid).as_mut() {
@@ -832,7 +930,9 @@ pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
             // (Linux `dev_change_net_namespace`: leaves its bridge, goes down,
             // loses its addresses, gets a new ifindex there).
             if !matches!(nsel, rtnetlink::PeerNs::Same) {
-                let tns = match resolve_peer_ns(&nsel, ns) { Ok(n) => n, Err(e) => return e };
+                let _f = sched::ksync::MustFinish::new();
+                let tref = match resolve_peer_ns(&nsel, ns) { Ok(n) => n, Err(e) => return e };
+                let tns = tref.id();
                 if tns != ns {
                     let e = move_link(ns, sid, tns);
                     if e != 0 { return e; }
@@ -955,18 +1055,19 @@ pub(crate) fn routes(ns: u16) -> Vec<rtnetlink::RouteEnt> {
 
 // ── veth pairs ───────────────────────────────────────────────────────────────
 
-/// The network namespace a peer end goes to (`IFLA_NET_NS_FD` / `IFLA_NET_NS_PID`).
-fn resolve_peer_ns(sel: &rtnetlink::PeerNs, cur: u16) -> Result<u16, i32> {
+/// The network namespace a peer end goes to (`IFLA_NET_NS_FD` / `IFLA_NET_NS_PID`), with a reference: hold a
+/// `MustFinish` meanwhile. `cur` is the caller's own.
+fn resolve_peer_ns(sel: &rtnetlink::PeerNs, cur: u16) -> Result<sched::ns::NsRef, i32> {
     match *sel {
-        rtnetlink::PeerNs::Same => Ok(cur),
+        rtnetlink::PeerNs::Same => Ok(sched::ns::NsRef::get(cur)),
         rtnetlink::PeerNs::Fd(fd) => match vfs::nsfd_target(sched::current_pid(), fd as usize) {
-            Ok((2, id)) => Ok(id),
+            Ok(t) if t.kind == 2 => Ok(sched::ns::NsRef::get(t.id())),
             Ok(_) => Err(22),
             Err(e) => Err(if e < 0 { -e } else { 9 }),
         },
         rtnetlink::PeerNs::Pid(p) => {
             let k = sched::pidns::from_cur(p).map_err(|_| 3)?;
-            Ok(sched::ns::netns_of(k))
+            sched::ns::grab_ref(k, 2).ok_or(3)
         }
     }
 }
@@ -1015,15 +1116,20 @@ fn move_link(ns: u16, sid: Sid, tns: u16) -> i32 {
         nss.get_mut(&tns).unwrap().sids.push(sid);
         let x = v[sid as usize].as_mut().unwrap();
         x.netns = tns; x.ifindex = ifindex; x.name = fin;
-        x.admin_up = false; x.addrs.clear(); x.rxq.clear(); x.rxsrc.clear();
+        x.admin_up = false; x.addrs.clear(); x.rxq.clear(); x.rxsrc.clear(); x.own.clear();
+        sync_carriers(&mut v);
     }
+    if let Some(s) = stack_for(sid).as_mut() { s.interface.set_net_ns(tns); }
     sync_addrs(sid, &[]);
+    crate::mcast::forget_sid(sid, true);
     0
 }
 
 fn veth_create(ns: u16, name: Option<alloc::string::String>, mtu: Option<u32>, mac: Option<[u8; 6]>, up: bool,
                master: Option<u32>, peer: rtnetlink::VethPeer) -> i32 {
-    let pns = match resolve_peer_ns(&peer.ns, ns) { Ok(n) => n, Err(e) => return e };
+    let _f = sched::ksync::MustFinish::new();
+    let pref = match resolve_peer_ns(&peer.ns, ns) { Ok(n) => n, Err(e) => return e };
+    let pns = pref.id();
     if pns != ns && !sched::caps::ns_capable_in(sched::ns::owner_userns(1, pns), CAP_NET_ADMIN) { return 1; }
     for m in [mtu, peer.mtu].into_iter().flatten() { if !(68..=65535).contains(&m) { return 22; } }
     crate::vif::claim(ns);
@@ -1044,12 +1150,15 @@ fn veth_create(ns: u16, name: Option<alloc::string::String>, mtu: Option<u32>, m
         let mb = peer.mac.unwrap_or([0x02, 0x00, 0x5e, 0x11, sb as u8, 0x02]);
         let ia = { let st = nss.get_mut(&ns).unwrap(); let i = st.next_ifindex; st.next_ifindex += 1; i };
         let ib = { let st = nss.get_mut(&pns).unwrap(); let i = st.next_ifindex; st.next_ifindex += 1; i };
-        let mk = |ns, ifindex, name, up, mtu: Option<u32>, mac, peer| Vif {
+        let mk = |ns, ifindex, name, up, mtu: Option<u32>, mac, peer, report| Vif {
             netns: ns, ifindex, name, kind: VifKind::Veth, admin_up: up, mtu: mtu.unwrap_or(1500), mac,
-            addrs: Vec::new(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: NO_TUN, pending: false, peer, master: NO_PEER,
+            addrs: Vec::new(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), own: VecDeque::new(), tun: NO_TUN, pending: false, peer, master: NO_PEER, persist: None, report,
         };
-        v[sa] = Some(mk(ns, ia, na, up, mtu, ma, sb as Sid));
-        v[sb] = Some(mk(pns, ib, nb, peer.up, peer.mtu, mb, sa as Sid));
+        VSTATS[sa].reset();
+        VSTATS[sb].reset();
+        v[sa] = Some(mk(ns, ia, na, up, mtu, ma, sb as Sid, Report::new(VifKind::Veth, name.is_some(), mac.is_some())));
+        v[sb] = Some(mk(pns, ib, nb, peer.up, peer.mtu, mb, sa as Sid, Report::new(VifKind::Veth, peer.name.is_some(), peer.mac.is_some())));
+        sync_carriers(&mut v);
         nss.get_mut(&ns).unwrap().sids.push(sa as Sid);
         nss.get_mut(&pns).unwrap().sids.push(sb as Sid);
         (sa as Sid, sb as Sid, ma, mb)
@@ -1075,13 +1184,17 @@ fn enslave(ns: u16, sid: Sid, br_index: u32) -> i32 {
         let Some(st) = nss.get(&ns) else { return 19 };
         let Some(b) = st.sids.iter().copied().find(|&s| v[s as usize].as_ref().map_or(false, |x| x.ifindex == br_index)) else { return 19 };
         if v[b as usize].as_ref().map_or(true, |x| x.kind != VifKind::Bridge) { return 22; }
+        let port_no = vifsel::free_port_no(&v, b);
         let Some(x) = v[sid as usize].as_mut() else { return 19 };
         if x.kind != VifKind::Veth { return 22; }
         if x.master == b { return 0; }
         if x.master != NO_PEER { return 16; } // EBUSY: enslaved to another master
         x.master = b;
+        x.report.port_no = port_no;
         x.addrs.clear();
-        x.rxq.clear(); x.rxsrc.clear();
+        x.rxq.clear(); x.rxsrc.clear(); x.own.clear();
+        if let Some(x) = v[b as usize].as_mut() { x.report.settled = true; }
+        sync_carriers(&mut v);
     }
     {
         let mut nss = NETNS.lock();
@@ -1090,6 +1203,7 @@ fn enslave(ns: u16, sid: Sid, br_index: u32) -> i32 {
     crate::l2::forget(sid);
     // No table lock is held: the stack lock is taken alone.
     *stack_for(sid) = None;
+    crate::mcast::forget_sid(sid, false);
     drivers::netdev::kick();
     0
 }
@@ -1101,8 +1215,10 @@ fn release(sid: Sid) -> i32 {
         let Some(x) = v[sid as usize].as_mut() else { return 19 };
         if x.master == NO_PEER { return 0; }
         x.master = NO_PEER;
-        x.rxq.clear(); x.rxsrc.clear();
-        x.mac
+        x.rxq.clear(); x.rxsrc.clear(); x.own.clear();
+        let mac = x.mac;
+        sync_carriers(&mut v);
+        mac
     };
     crate::l2::forget(sid);
     make_stack(sid, mac);
@@ -1125,10 +1241,13 @@ fn bridge_create(ns: u16, name: Option<alloc::string::String>, mtu: Option<u32>,
         let st = nss.get_mut(&ns).unwrap();
         let ifindex = st.next_ifindex;
         st.next_ifindex += 1;
+        VSTATS[sid].reset();
         v[sid] = Some(Vif {
             netns: ns, ifindex, name: nm, kind: VifKind::Bridge, admin_up: up, mtu: mtu.unwrap_or(1500), mac: m,
-            addrs: Vec::new(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER,
+            addrs: Vec::new(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), own: VecDeque::new(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER, persist: None,
+            report: Report::new(VifKind::Bridge, name.is_some(), mac.is_some()),
         });
+        sync_carriers(&mut v);
         st.sids.push(sid as Sid);
         (sid as Sid, m)
     };

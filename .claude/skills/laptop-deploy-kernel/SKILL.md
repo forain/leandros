@@ -42,6 +42,14 @@ default when the trial reached init. The reason line is in the previous boot's
 klog (`remote.py logs`). Tune with `--append 'netwatch.reach=600'`. Example:
 `remote.py deploy-kernel --reboot` (netwatch 180 + reach 300 implied).
 
+**greetd check.** Kernel and initrd do not carry greetd. A kernel that opens
+keyboards and mice only for the login session on screen needs a greetd that
+writes `/proc/self/loginuid`, else the desktop has no input. `deploy-kernel`
+refuses, before it uploads anything, when the target's `/bin/greetd` lacks the
+string `loginuid`. Update the root, then deploy again:
+`./scripts/build-all.sh --arch x86_64 && python3 scripts/remote.py dev-sync`.
+Never go around the refusal with `espctl install`.
+
 **f2fs roll-forward guard.** A kernel older than da51b45e (f2fsync) ignores the
 f2fs roll-forward fsync records, so after an unclean shutdown of a new kernel it
 would lose every acknowledged fsync of the last <=30 s. `deploy-kernel` reads the
@@ -55,7 +63,7 @@ f2fsync, so no knob is added; only the flashed `factory` entry (a3f226cc)
 predates it. It is never guarded, so booting factory after an unclean shutdown
 of a new kernel loses the last <=30 s of fsyncs until the stick is re-flashed.
 
-**systemd-boot dual boot (EliteBook NVMe).** The firmware boots systemd-boot whose default is Linux; LeandrOS is `leandros.conf`. The kernel has no EFI runtime SetVariable, so LeandrOS cannot set `LoaderEntryOneShot` itself. Use `--via-linux USER@HOST` (or `LEANDROS_DUALBOOT_LINUX=forain@172.16.149.179`) with `reboot` / `deploy-kernel --reboot`: after the trial is armed and LeandrOS reboots, remote.py waits for the Linux sshd, runs `sudo -n bootctl set-oneshot leandros.conf && sudo -n systemctl reboot`, then waits for LeandrOS as usual. Opt-in; a no-op when unset, and ignored on QEMU and the Pi.
+**systemd-boot dual boot (EliteBook NVMe).** The firmware boots systemd-boot whose default is Linux; LeandrOS is `leandros.conf`. The kernel has no EFI runtime SetVariable, so LeandrOS cannot set `LoaderEntryOneShot` itself. Use `--via-linux USER@HOST` (or `LEANDROS_DUALBOOT_LINUX=user@192.0.2.179`) with `reboot` / `deploy-kernel --reboot`: after the trial is armed and LeandrOS reboots, remote.py waits for the Linux sshd, runs `sudo -n bootctl set-oneshot leandros.conf && sudo -n systemctl reboot`, then waits for LeandrOS as usual. Opt-in; a no-op when unset, and ignored on QEMU and the Pi.
 
 
 Promote: `remote.py promote` (or `deploy-kernel --reboot --promote`, which
@@ -139,5 +147,8 @@ itself under ONE `lock3.sh laptop` hold and does deploy-kernel --reboot, checks
 panic/WDOG/oops, no netwatch reboot within its window) and `promote` in that
 same hold; on any failure nothing is promoted and it exits 1. Do not split
 deploy and promote into two lock holds.
+
+When the build also changes the root file system, add `--sync-root`: it runs `dev-sync` after the trial
+passed its checks and before the promote, so the good kernel never runs on a root that is still behind.
 
 `--trial-only` (`device-update.sh laptop <tag> --trial-only [--append ARGS] [--persist ARGS]`): same single lock hold and all checks, but NEVER promotes; prints `TRIAL OK (not promoted): ...` and leaves the good entry untouched (the trial boots once). Lanes use it to test on the device without promoting. `--append` adds trial-only cmdline args; `--persist` args survive a later `remote.py promote`.

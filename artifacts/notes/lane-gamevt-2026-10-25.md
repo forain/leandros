@@ -21,5 +21,5 @@
   RED with the CREATE_FB fix reverted (= main's kernel): MAME FAIL {0.0014, 0.0014, ...}, "could not create DRM framebuffer".
 
 ## Open
-- Laptop not run: remote.py needs LEANDROS_REMOTE=172.16.149.179 (my hold ran with it unset; nothing was deployed).
+- Laptop not run: remote.py needs LEANDROS_REMOTE=192.0.2.179 (my hold ran with it unset; nothing was deployed).
   Recipe: $SP/handoff/gamevt.md. Text-VT getty login not scripted (games run as root from ssh on the active VT2).

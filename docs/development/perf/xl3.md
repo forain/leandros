@@ -1,5 +1,7 @@
 # xl3: cross-L3 cache-line bouncing on the syscall / fs path (2026-12-10)
 
+> **Historical numbers** (2026-12-10). The profiling method is still valid.
+
 Evidence from lane t4mode: with a guest's two vCPUs on different L3 domains (host 7950X, CCD 0-7 / 8-15) our
 4-thread stat/open rows were 1.8-3.5x slower than same-L3 (Linux 1.1-1.5x). Goal: find the shared written lines.
 

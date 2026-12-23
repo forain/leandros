@@ -105,8 +105,10 @@ const DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT: u32 = 1 << 1;
 const DRM_CAP_SYNCOBJ: u64 = 0x13;
 const DRM_CAP_SYNCOBJ_TIMELINE: u64 = 0x14;
 
+const EINTR: i32 = 4;
 const EINVAL: i32 = 22;
 const ENOENT: i32 = 2;
+const ENOMEM: i32 = 12;
 const ETIME: i32 = 62;
 const ENOSYS: i32 = 38;
 const EACCES: i32 = 13;
@@ -488,6 +490,9 @@ extern "C" {
     // Used only by the fork-with-a-device-mapping check; same musl-linked
     // idiom as forktest.
     pub fn fork() -> i32;
+    pub fn setuid(uid: u32) -> i32;
+    pub fn mkdir(path: *const u8, mode: c_uint) -> c_int;
+    pub fn rmdir(path: *const u8) -> c_int;
     pub fn waitpid(pid: i32, stat_loc: *mut c_int, options: c_int) -> i32;
     pub fn _exit(status: c_int) -> !;
     pub fn usleep(usec: c_uint) -> c_int;
@@ -502,6 +507,8 @@ extern "C" {
     pub fn mmap(addr: *mut c_void, len: size_t, prot: c_int, flags: c_int,
                 fd: c_int, offset: i64) -> *mut c_void;
     pub fn munmap(addr: *mut c_void, len: size_t) -> c_int;
+    pub fn mremap(addr: *mut c_void, old: size_t, new: size_t, flags: c_int, ...) -> *mut c_void;
+    pub fn mprotect(addr: *mut c_void, len: size_t, prot: c_int) -> c_int;
     // Syncobj timeouts are ABSOLUTE CLOCK_MONOTONIC nanoseconds, so the test
     // has to read the same clock the kernel compares against.
     pub fn clock_gettime(clk_id: c_int, tp: *mut timespec) -> c_int;
@@ -915,7 +922,10 @@ unsafe fn spin_delay(iters: u64) {
 const LEAK_BUDGET_KIB: u64 = 256;
 
 /// `MemFree:` from /proc/meminfo, in KiB (buddy free pages x 4).
-unsafe fn mem_free_kib() -> u64 {
+unsafe fn mem_free_kib() -> u64 { meminfo_kib(b"MemFree:") }
+
+/// The line `key` of /proc/meminfo, in KiB; 0 if there is none.
+unsafe fn meminfo_kib(key: &[u8]) -> u64 {
     let fd = open(b"/proc/meminfo\0".as_ptr(), O_RDONLY);
     if fd < 0 { return 0; }
     let mut buf = [0u8; 512];
@@ -928,7 +938,6 @@ unsafe fn mem_free_kib() -> u64 {
     }
     close(fd);
     let text = &buf[..n];
-    let key = b"MemFree:";
     let mut i = 0usize;
     while i + key.len() <= text.len() {
         if &text[i..i + key.len()] == key {
@@ -1178,7 +1187,7 @@ unsafe fn fmts_cases(fd: c_int) -> i32 {
     const XR24: u32 = 0x3432_5258;
     const AR24: u32 = 0x3432_5241;
     const FB_MODIFIERS: u32 = 2;
-    const SAND128: u64 = (7u64 << 56) | (3 << 12);
+    const SAND128: u64 = (7u64 << 56) | 4;
     let mut failures = 0i32;
 
     let mut prim = [0u32; 16];
@@ -1537,6 +1546,107 @@ unsafe fn handle_scope_cases(fd: c_int) -> i32 {
     while c2 >= 0 && n < 70_000 && mk(c2) != 0 { n += 1; }
     if c2 >= 0 { close(c2); }
     check(b"PROP_BLOB_LIMIT_PER_OPEN", n >= 1024 && n < 70_000);
+
+    // Sync objects are counted per user over all of their opens, and come back with the open.
+    // A user of its own, so that the limit is not that of a running desktop.
+    let two = [open(b"/dev/dri/card0\0".as_ptr(), O_RDWR), open(b"/dev/dri/card0\0".as_ptr(), O_RDWR)];
+    let child = if two[0] >= 0 && two[1] >= 0 { fork() } else { -1 };
+    if child == 0 {
+        const LIMIT: u32 = 1 << 17;
+        let mk = |f: c_int| {
+            let mut c = DrmSyncobjCreate { handle: 0, flags: 0 };
+            if ioctl(f, DRM_IOCTL_SYNCOBJ_CREATE, &mut c as *mut _) != 0 { 0 } else { c.handle }
+        };
+        if setuid(54321) != 0 { _exit(2); }
+        let (mut n, mut last) = (0u32, 0u32);
+        while n <= LIMIT {
+            let s = mk(two[(n & 1) as usize]);
+            if s == 0 { break; }
+            last = s;
+            n += 1;
+        }
+        if n != LIMIT || errno() != 12 { _exit(3); }
+        let mut d = [last, 0u32]; // made through the second open
+        if ioctl(two[1], DRM_IOCTL_SYNCOBJ_DESTROY, d.as_mut_ptr()) != 0 { _exit(4); }
+        _exit(if mk(two[0]) != 0 && mk(two[0]) == 0 { 0 } else { 5 });
+    }
+    let mut st: c_int = 0;
+    let rc = if child > 0 && waitpid(child, &mut st, 0) == child && st & 0x7f == 0 { (st >> 8) & 0xff } else { 9 };
+    check(b"SYNCOBJ_LIMIT_PER_USER", rc == 0);
+
+    // Buffers of an ordinary user, whose pages are charged. Exit code 0 = right.
+    let buf = |f: c_int, mib: u32| {
+        let mut c = DrmModeCreateDumb::default();
+        c.width = 1024; c.height = 256 * mib; c.bpp = 32;
+        if ioctl(f, DRM_IOCTL_MODE_CREATE_DUMB, &mut c as *mut _) != 0 { 0 } else { c.handle }
+    };
+    let status = |child: i32| {
+        let mut st: c_int = 0;
+        if child > 0 && waitpid(child, &mut st, 0) == child && st & 0x7f == 0 { (st >> 8) & 0xff } else { 99 }
+    };
+
+    // A mapping outlives the handle: its pages keep their content and nobody else gets them.
+    let child = if two[0] >= 0 { fork() } else { -1 };
+    if child == 0 {
+        if setuid(54321) != 0 { _exit(2); }
+        let f = two[0];
+        let h = buf(f, 1);
+        let p = mapped(f, h);
+        if h == 0 || p.is_null() { _exit(3); }
+        let words = len / 4;
+        for i in 0..words { core::ptr::write_volatile(p.add(i), 0xC10_5ED0 ^ i as u32); }
+        destroy_dumb(f, h);
+        if !mapped(f, h).is_null() { _exit(4); }
+        for _ in 0..32 {
+            let h = buf(f, 1);
+            let q = mapped(f, h);
+            if h == 0 || q.is_null() { _exit(5); }
+            for i in 0..words { if core::ptr::read_volatile(q.add(i)) != 0 { _exit(6); } core::ptr::write_volatile(q.add(i), !0); }
+            munmap(q as *mut c_void, len);
+            destroy_dumb(f, h);
+        }
+        for i in 0..words { if core::ptr::read_volatile(p.add(i)) != 0xC10_5ED0 ^ i as u32 { _exit(7); } }
+        munmap(p as *mut c_void, len);
+        _exit(0);
+    }
+    check(b"DUMB_MAPPED_AFTER_CLOSE", status(child) == 0);
+
+    // The limit is three quarters of the memory; a buffer that is closed but still mapped counts.
+    // Only where that much is free with room to spare: running out of memory is another test.
+    const MIB: u32 = 4;
+    let (total, free) = (meminfo_kib(b"MemTotal:") >> 10, meminfo_kib(b"MemFree:") >> 10);
+    let limit = total / 4 * 3;
+    if free < limit + 384 {
+        puts(b"DUMB_PAGES_LIMIT_PER_USER: SKIP (too little free memory)\n\0".as_ptr());
+    } else {
+        let child = if two[1] >= 0 { fork() } else { -1 };
+        if child == 0 {
+            if setuid(54321) != 0 { _exit(2); }
+            let f = two[1];
+            let (mut sum, mut last, mut before) = (0u64, 0u32, 0u32);
+            while sum <= limit + 64 {
+                let h = buf(f, MIB);
+                if h == 0 { break; }
+                before = last;
+                last = h;
+                sum += MIB as u64;
+            }
+            if errno() != 12 || sum > limit + 1 || sum + 2 * (MIB as u64) < limit || before == 0 { _exit(3); }
+            // Closed and not mapped: its pages can be had again.
+            destroy_dumb(f, last);
+            if buf(f, MIB) == 0 { _exit(4); }
+            // Closed and mapped: not before the unmapping.
+            let p = mapped(f, before);
+            if p.is_null() { _exit(5); }
+            destroy_dumb(f, before);
+            if buf(f, MIB) != 0 || errno() != 12 { _exit(6); }
+            munmap(p as *mut c_void, len);
+            if buf(f, MIB) == 0 { _exit(7); }
+            _exit(0);
+        }
+        check(b"DUMB_PAGES_LIMIT_PER_USER", status(child) == 0);
+    }
+    for x in two { if x >= 0 { close(x); } }
 
     // PRIME calls on something that is no DRM node: ENOTTY.
     let prime = |f: c_int| {
@@ -2017,6 +2127,127 @@ unsafe fn maplife_check(fd: c_int, name: &[u8], base: *mut u8, n: usize, token: 
     fails
 }
 
+/// mremap of a dma-buf mapping: it may grow up to the end of the buffer and shows its frames there, but not past it (ENOMEM),
+/// and a refused one is left as it was. `size`: bytes of the buffer behind `fd`.
+unsafe fn dmabuf_grow(fd: c_int, size: usize) -> bool {
+    const MAYMOVE: c_int = 1;
+    let size = size.div_ceil(4096) * 4096;
+    if size < 2 * 4096 { return false; }
+    let all = mmap(core::ptr::null_mut(), size as size_t, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    let part = mmap(core::ptr::null_mut(), 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if all as isize == -1 || part as isize == -1 { return false; }
+    let last = (all as *mut u8).add(size - 4) as *mut u32;
+    let keep = last.read_volatile();
+    last.write_volatile(0xD3A8_0F01);
+    // From one page past the end, and by one page from the whole buffer.
+    let a = mremap(part, 4096, (size + 4096) as size_t, MAYMOVE);
+    let ea = errno();
+    let b = mremap(all, size as size_t, (size + 4096) as size_t, MAYMOVE);
+    let eb = errno();
+    let refused = a as isize == -1 && ea == ENOMEM && b as isize == -1 && eb == ENOMEM;
+    // Both are still there; up to the end it works.
+    let mut ok = false;
+    if refused {
+        (part as *mut u32).write_volatile((part as *mut u32).read_volatile());
+        let g = mremap(part, 4096, size as size_t, MAYMOVE);
+        ok = g as isize != -1 && ((g as *mut u8).add(size - 4) as *mut u32).read_volatile() == 0xD3A8_0F01;
+        if g as isize != -1 { munmap(g, size as size_t); }
+        last.write_volatile(keep);
+        munmap(all, size as size_t);
+    }
+    refused && ok
+}
+
+/// Write `text` to the file `path` (NUL-terminated).
+unsafe fn put(path: &[u8], text: &[u8]) -> bool {
+    let f = open(path.as_ptr(), O_WRONLY);
+    if f < 0 { return false; }
+    let n = write(f, text.as_ptr() as *const c_void, text.len());
+    close(f);
+    n == text.len() as isize
+}
+
+/// A process that waits for a sync object without a time limit can be frozen: its cgroup says so within a second. Thawed it
+/// waits on (after EINTR it asks again), and the signal ends the wait. None: no cgroup can be made here.
+unsafe fn syncobj_wait_frozen(fd: c_int) -> Option<bool> {
+    let dir = b"/sys/fs/cgroup/drmsmoke_frz\0";
+    let freeze = b"/sys/fs/cgroup/drmsmoke_frz/cgroup.freeze\0";
+    rmdir(dir.as_ptr()); // of an earlier run
+    if mkdir(dir.as_ptr(), 0o755) != 0 { return None; }
+    let mut c = DrmSyncobjCreate::default();
+    if ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &mut c as *mut _) != 0 { rmdir(dir.as_ptr()); return Some(false); }
+    let hs: [u32; 1] = [c.handle];
+    let child = fork();
+    if child == 0 {
+        // "0": the writer itself.
+        if !put(b"/sys/fs/cgroup/drmsmoke_frz/cgroup.procs\0", b"0") { _exit(2); }
+        loop {
+            let mut w = DrmSyncobjWait {
+                handles: hs.as_ptr() as u64,
+                timeout_nsec: i64::MAX,
+                count_handles: 1,
+                flags: DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+                first_signaled: 0,
+                pad: 0,
+            };
+            if ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &mut w as *mut _) == 0 { _exit(0); }
+            if errno() != EINTR { _exit(3); }
+        }
+    }
+    let mut ok = child > 0;
+    if ok {
+        usleep(300_000); // it sleeps in the wait
+        let t0 = monotonic_ns();
+        ok = put(freeze, b"1");
+        let mut frozen = false;
+        while ok && !frozen && monotonic_ns() - t0 < 1_000_000_000 {
+            usleep(10_000);
+            let mut b = [0u8; 256];
+            let f = open(b"/sys/fs/cgroup/drmsmoke_frz/cgroup.events\0".as_ptr(), O_RDONLY);
+            let n = if f >= 0 { read(f, b.as_mut_ptr() as *mut c_void, b.len()) } else { -1 };
+            if f >= 0 { close(f); }
+            frozen = n > 0 && b[..n as usize].windows(8).any(|w| w == b"frozen 1");
+        }
+        print_dec(b"  SYNCOBJ_FREEZE ms=", (monotonic_ns() - t0) / 1_000_000);
+        ok &= frozen;
+        ok &= put(freeze, b"0");
+        let mut a = DrmSyncobjArray { handles: hs.as_ptr() as u64, count_handles: 1, pad: 0 };
+        ok &= ioctl(fd, DRM_IOCTL_SYNCOBJ_SIGNAL, &mut a as *mut _) == 0;
+        let (mut st, t1): (c_int, u64) = (0, monotonic_ns());
+        let mut gone = false;
+        while !gone && monotonic_ns() - t1 < 3_000_000_000 {
+            usleep(10_000);
+            gone = waitpid(child, &mut st as *mut c_int, 1 /* WNOHANG */) == child;
+        }
+        if !gone { kill(child, 9); waitpid(child, &mut st as *mut c_int, 0); }
+        ok &= gone && st == 0;
+    }
+    let mut d = DrmSyncobjDestroy { handle: c.handle, pad: 0 };
+    ioctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &mut d as *mut _);
+    rmdir(dir.as_ptr());
+    Some(ok)
+}
+
+/// A mapping has no more rights than the open it comes from: a node opened read-only maps read-only, shared or private.
+/// None: this open cannot make a buffer.
+unsafe fn readonly_open_maps() -> Option<bool> {
+    let f = open(b"/dev/dri/card0\0".as_ptr(), O_RDONLY);
+    if f < 0 { return None; }
+    let mut c = DrmModeCreateDumb { width: 64, height: 64, bpp: 32, ..Default::default() };
+    if ioctl(f, DRM_IOCTL_MODE_CREATE_DUMB, &mut c as *mut _) != 0 { close(f); return None; }
+    let mut m = DrmModeMapDumb { handle: c.handle, ..Default::default() };
+    let mut ok = ioctl(f, DRM_IOCTL_MODE_MAP_DUMB, &mut m as *mut _) == 0;
+    for how in [MAP_SHARED, 2 /* MAP_PRIVATE */] {
+        let w = mmap(core::ptr::null_mut(), 4096, PROT_READ | PROT_WRITE, how, f, m.offset as i64);
+        ok &= w as isize == -1 && errno() == EACCES;
+    }
+    let p = mmap(core::ptr::null_mut(), 4096, PROT_READ, MAP_SHARED, f, m.offset as i64);
+    ok &= p as isize != -1 && mprotect(p, 4096, PROT_READ | PROT_WRITE) == -1 && errno() == EACCES;
+    if p as isize != -1 { munmap(p, 4096); }
+    close(f);
+    Some(ok)
+}
+
 // ── Lane drmtoken (L1.14): mmap tokens are scoped to the drm_file ─────────────
 // A creates a dumb BO and writes a secret; a forked child opens the node AFRESH
 // (its own drm_file, no handle on the BO), receives the token over a pipe and
@@ -2050,15 +2281,19 @@ unsafe fn tokenscope_cases(fd: c_int) -> (i32, i32) {
         close(fds[1]);
         let mut tok: u64 = 0;
         if read(fds[0], &mut tok as *mut u64 as *mut c_void, 8) != 8 { _exit(4); }
-        let mut b = open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR);
-        if b < 0 { b = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR); }
+        // MAP_DUMB is a card0 call; the render node is asked for the token as well, where there is one.
+        let b = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
         if b < 0 { _exit(4); }
+        let r = open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR);
         let mut rc = 0;
         // B holds no handle on A's BO: the token must not map.
-        let q = mmap(core::ptr::null_mut(), n as size_t, PROT_READ, MAP_SHARED, b, tok as i64);
-        if q as isize != -1 {
-            if *(q as *const u32) == secret { puts(b"drmsmoke: tokenscope: foreign open READ the secret\n\0".as_ptr()); }
-            rc |= 1;
+        for f in [b, r] {
+            if f < 0 { continue; }
+            let q = mmap(core::ptr::null_mut(), n as size_t, PROT_READ, MAP_SHARED, f, tok as i64);
+            if q as isize != -1 {
+                if *(q as *const u32) == secret { puts(b"drmsmoke: tokenscope: foreign open READ the secret\n\0".as_ptr()); }
+                rc |= 1;
+            }
         }
         // After a PRIME import B holds its own handle: map through it.
         let mut pi = DrmPrimeHandle::default();
@@ -2082,6 +2317,8 @@ unsafe fn tokenscope_cases(fd: c_int) -> (i32, i32) {
     let rc = if child > 0 && waitpid(child, &mut st, 0) == child && st & 0x7f == 0 { (st >> 8) & 0xff } else { 8 };
     if !report(b"TOKENSCOPE_FOREIGN_OPEN_REFUSED", rc & (1 | 4 | 8) == 0) { fails += 1; }
     if !report(b"TOKENSCOPE_PRIME_IMPORT_MAPS", rc & (2 | 4 | 8) == 0) { fails += 1; }
+    if !report(b"DMABUF_MREMAP_NOT_PAST_END", dmabuf_grow(ph.fd, c.size as usize)) { fails += 1; }
+    if let Some(ok) = readonly_open_maps() { if !report(b"READONLY_OPEN_MAPS_READONLY", ok) { fails += 1; } }
     close(ph.fd);
     let mut h = c.handle;
     ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut h as *mut u32);
@@ -2986,6 +3223,16 @@ unsafe fn hotplug_sim() -> i32 {
     usleep(600_000);
     if !report(b"HP_DP_SHORT_PULSE", ok && hs_link(fd, 0x102) == 0 && hs_proc_has(b"C DDI2/DPLL")) { failures += 1; }
 
+    // The link breaks for good: link-status goes BAD with a uevent. Writing GOOD (what a compositor
+    // does) once the sink trains again sets the same mode anew and the link is good.
+    hp_drain(hp);
+    let ok = fake(2, 4) && hp_wait(hp);
+    let bad = hs_link(fd, 0x102) == 1;
+    let mut fix = Ab::new();
+    fix.obj(0x102).prop(MC_P_LINK, 0);
+    let fixed = fake(2, 4) && fix.go(fd, MS) == 0;
+    if !report(b"HP_DP_LINK_BAD", ok && bad && fixed && hs_link(fd, 0x102) == 0 && hs_proc_has(b"C DDI2/DPLL")) { failures += 1; }
+
     // Unplug the lit HDMI sink: uevent + disconnected, the pipe stays until the compositor disables it.
     hp_drain(hp);
     let ok = fake(1, 0) && hp_wait(hp);
@@ -3095,6 +3342,8 @@ const MC_MULTI: u32 = 2;
 /// Commit user_data values the stub backend reads as fault knobs (drivers/src/drm_device_interface.rs).
 const MC_KNOB_C_QUEUE: u64 = 0x4B4D_5052_4543_4B01;
 const MC_KNOB_C_EVENT: u64 = 0x4B4D_5052_4543_4B02;
+const MC_KNOB_A_CHECK: u64 = 0x4B4D_5052_4543_4B03;
+const MC_KNOB_OV_SET: u64 = 0x4B4D_5052_4543_4B04;
 const MC_EXTOUT: u32 = 4;
 const MC_BOTH: u32 = 8;
 const MC_MIRROR: u32 = 16;
@@ -3304,6 +3553,37 @@ unsafe fn multi_mode(sel: u32) -> i32 {
             kn += 1;
         }
         if !report(b"ATOMIC_MULTI_PRECHECK", kok && kn == 2) { failures += 1; }
+
+        // Pipe A refusing its flip (fault knob) in a commit that also flips B: refused as a whole,
+        // B's flip is not queued. A framebuffer id that does not exist on A: the same, with no knob.
+        let mut aok = true;
+        for (fb_a, knob) in [(fba, MC_KNOB_A_CHECK), (0x7FFF_FFF0, 0)] {
+            let mut k = Ab::new();
+            k.plane(32, 2, fb1, 1280, 720).plane(30, 1, fb_a, 1280, 720);
+            let r = k.go_ud(fd, FL, knob);
+            let q = poll(&mut pfk as *mut _, 1, 150) == 0;
+            let mut bn = Ab::new();
+            bn.plane(32, 2, fb0, 1280, 720);
+            if r == 0 || !q || bn.go(fd, FL) != 0 || mc_events(fd, 1) != 0b010 { aok = false; }
+        }
+        if !report(b"ATOMIC_A_REFUSED_B_QUIET", aok) { failures += 1; }
+
+        // An overlay the driver refuses after the checks passed (fault knob). Nothing else in the
+        // commit: it fails and no event comes. With a flip of B already queued it succeeds, and B's
+        // event is delivered exactly once.
+        let ovl = |a: &mut Ab| {
+            a.obj(0x44);
+            let v: [u64; 10] = [2, fbo as u64, 0, 0, 64 << 16, 64 << 16, 10, 10, 64, 64];
+            for i in 0..10 { a.prop(MC_PP[i], v[i]); }
+        };
+        let mut o1 = Ab::new();
+        ovl(&mut o1);
+        let alone = o1.go_ud(fd, FL, MC_KNOB_OV_SET) != 0 && poll(&mut pfk as *mut _, 1, 150) == 0;
+        let mut o2 = Ab::new();
+        o2.plane(32, 2, fb1, 1280, 720);
+        ovl(&mut o2);
+        let late = o2.go_ud(fd, FL, MC_KNOB_OV_SET) == 0 && mc_events(fd, 1) == 0b010 && poll(&mut pfk as *mut _, 1, 150) == 0;
+        if !report(b"ATOMIC_OVERLAY_LATE_FAIL", alone && late) { failures += 1; }
 
         // 600 flips across A, B and C: each event carries its CRTC, sequences never go back.
         let (mut last, mut bad, mut n) = ([0u32; 3], false, 0u32);
@@ -4512,13 +4792,20 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         // Reply-needing commands: ADDFB2 over a fresh dumb buffer issues
         // RESOURCE_CREATE_2D and ATTACH_BACKING synchronously (the reply is
         // checked before the fb exists).
-        let mut sd = DrmModeCreateDumb::default();
-        sd.width = 64; sd.height = 64; sd.bpp = 32;
-        let mut sd_ok = ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut sd as *mut _) == 0;
+        // Even with no spin the host may answer before the first look at
+        // the ring, and that wait has nothing to park for: repeated until
+        // one parked, at most 64 times.
+        let mut sd_ok = true;
         let mut spin_saved: u64 = 0;
         let spin_forced = ioctl(fd, DRM_IOCTL_LEANDROS_GPU_PARK_SPIN, &mut spin_saved as *mut u64) == 0;
         let sync_t0 = monotonic_ns();
-        if sd_ok {
+        let mut sync_rounds = 0u64;
+        while sd_ok && sync_rounds < 64 {
+            sync_rounds += 1;
+            let mut sd = DrmModeCreateDumb::default();
+            sd.width = 64; sd.height = 64; sd.bpp = 32;
+            sd_ok = ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut sd as *mut _) == 0;
+            if !sd_ok { break; }
             let mut sfb = DrmModeFbCmd2::default();
             sfb.width = 64;
             sfb.height = 64;
@@ -4532,6 +4819,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
             }
             let mut dd = sd.handle;
             let _ = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut dd as *mut u32);
+            let mut st = [0u64; 8];
+            if ioctl(fd, DRM_IOCTL_LEANDROS_GPU_IRQ_STATS, st.as_mut_ptr()) != 0 || st[3] != st0[3] { break; }
         }
         let sync_us = monotonic_ns().wrapping_sub(sync_t0) / 1000;
         if spin_forced {
@@ -4541,6 +4830,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         print_dec(b"  GPU_IRQ park_spin_forced_to_0=", spin_forced as u64);
         print_dec(b"  GPU_IRQ park_spin_restored_us=", spin_saved);
         print_dec(b"  GPU_IRQ sync_addfb_rmfb_us=", sync_us);
+        print_dec(b"  GPU_IRQ sync_rounds=", sync_rounds);
 
         let mut st1 = [0u64; 8];
         let st1_ok = ioctl(fd, DRM_IOCTL_LEANDROS_GPU_IRQ_STATS, st1.as_mut_ptr()) == 0;
@@ -4792,6 +5082,10 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         }
     }
     if !report(b"SYNCOBJ_WAIT_WOKEN_BY_FORKED_SIGNAL", wake_ok) { failures += 1; }
+    match syncobj_wait_frozen(fd) {
+        None => report_skip(b"SYNCOBJ_WAIT_FREEZES (no cgroup can be made)"),
+        Some(ok) => if !report(b"SYNCOBJ_WAIT_FREEZES", ok) { failures += 1; },
+    }
 
     // ── Sync files (syncobj <-> sync_file, dma-buf implicit fences) ─────────
     //
@@ -5006,6 +5300,21 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         // checks below submit garbage command lists, which a real GPU would run (and hang on),
         // so they are skipped on hardware.
         let v3d_hw = feat_read && feat[1] == 1;
+        // The switch is the whole device's: another user may ask for what is so, not change it.
+        // Real hardware stays armed and ignores the request.
+        let child = fork();
+        if child == 0 {
+            let o = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+            if o < 0 || setuid(54321) != 0 { _exit(2); }
+            let mut cc = DrmSetClientCap { capability: DRM_CLIENT_CAP_LEANDROS_V3D, value: 1 };
+            if ioctl(o, DRM_IOCTL_SET_CLIENT_CAP, &mut cc as *mut _) != 0 { _exit(3); }
+            cc.value = 0;
+            let r = ioctl(o, DRM_IOCTL_SET_CLIENT_CAP, &mut cc as *mut _);
+            _exit(if v3d_hw { (r != 0) as c_int * 4 } else if r == -1 && errno() == 13 { 0 } else { 5 });
+        }
+        let mut st: c_int = -1;
+        let ok = child > 0 && waitpid(child, &mut st, 0) == child && st == 0;
+        if !report(b"V3D_SWITCH_OWNER_ONLY", ok) { failures += 1; }
         if v3d_hw {
             report_skip(b"V3D_SUBMIT_CL (garbage CL, real hardware)");
             report_skip(b"V3D_DISARM_RESTORES_IDENTITY (latched, real hardware)");

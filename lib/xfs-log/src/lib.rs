@@ -18,7 +18,9 @@ pub mod log;
 pub mod replay;
 pub mod space;
 pub mod write;
+pub mod da;
 pub mod dir;
+mod dirnode;
 pub mod ns;
 pub mod ops_ns;
 pub mod attr;
@@ -89,6 +91,7 @@ impl From<CoreError> for LogError {
     fn from(e: CoreError) -> Self {
         match e {
             CoreError::UnknownLogIncompat(b) => LogError::UnknownLogIncompat(b),
+            CoreError::NoMemory => LogError::NoMemory,
             e => LogError::Core(e),
         }
     }
@@ -134,6 +137,24 @@ pub(crate) fn try_zeroed(n: usize) -> Result<alloc::vec::Vec<u8>> {
     let mut v = alloc::vec::Vec::new();
     v.try_reserve_exact(n).map_err(|_| LogError::NoMemory)?;
     v.resize(n, 0);
+    Ok(v)
+}
+pub(crate) fn try_words(n: usize) -> Result<alloc::vec::Vec<u32>> {
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(n).map_err(|_| LogError::NoMemory)?;
+    v.resize(n, 0);
+    Ok(v)
+}
+/// Move `src` to the end of `v`.
+pub(crate) fn try_append<T>(v: &mut alloc::vec::Vec<T>, src: alloc::vec::Vec<T>) -> Result<()> {
+    v.try_reserve(src.len()).map_err(|_| LogError::NoMemory)?;
+    v.extend(src);
+    Ok(())
+}
+/// A one-element list.
+pub(crate) fn try_one<T>(t: T) -> Result<alloc::vec::Vec<T>> {
+    let mut v = try_with_cap(1)?;
+    v.push(t);
     Ok(v)
 }
 pub(crate) fn try_with_cap<T>(n: usize) -> Result<alloc::vec::Vec<T>> {

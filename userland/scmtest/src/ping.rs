@@ -55,6 +55,19 @@ pub unsafe fn run() -> i32 {
         let id = echo(fd, &p, 1, false);
         check(if v6 { b"ping6 echo\0" } else { b"ping echo\0" }, id.is_some());
         let m = [p.req, 0, 0, 0, 0x55, 0x66, 0, 9, b'x'];
+        if !v6 {
+            // Only an AF_INET address (ping_v4_sendmsg): EAFNOSUPPORT.
+            let mut other = true;
+            for s in [fd, fresh] {
+                for fam in [0, 10] {
+                    let mut q = peer(false);
+                    q.a[0] = fam;
+                    q.len = 28;
+                    other &= send(s, &q, &m, false) == -97 && send(s, &q, &m, true) == -97;
+                }
+            }
+            check(b"ping address family\0", other);
+        }
         let (mut short, mut kind, mut code) = (true, true, true);
         for s in [fd, fresh] {
             for msg in [false, true] {

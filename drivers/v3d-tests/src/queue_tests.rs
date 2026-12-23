@@ -217,6 +217,27 @@ fn dependencies_gate_bin_and_render() {
     assert_eq!(q.phase(), Some(Phase::Render));
 }
 
+/// The kick of an outside fence is a `service` without interrupt bits: both halves start on it, no tick needed.
+#[test]
+fn outside_fence_kick_starts_the_waiting_half() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    let mut j = job(10, true);
+    j.bin_deps = vec![3];
+    j.render_deps = vec![4];
+    q.push(j).unwrap();
+    q.service(&g, &e, 0);
+    assert_eq!(q.phase(), None);
+    e.done.borrow_mut().insert(3);
+    q.service(&g, &e, 0);
+    assert_eq!(q.phase(), Some(Phase::Bin));
+    q.service(&g, &e, INT_FLDONE);
+    q.service(&g, &e, 0); // some other flip
+    assert_eq!(q.phase(), Some(Phase::WaitRender));
+    e.done.borrow_mut().insert(4);
+    q.service(&g, &e, 0);
+    assert_eq!(q.phase(), Some(Phase::Render));
+}
+
 #[test]
 fn render_only_job_honours_bin_deps() {
     let (g, e, mut q) = (Gpu::new(), Env::new(), q());
@@ -228,6 +249,73 @@ fn render_only_job_honours_bin_deps() {
     e.done.borrow_mut().insert(3);
     q.service(&g, &e, 0);
     assert!(g.wrote(B::Core, CLE_CT1QEA));
+}
+
+#[test]
+fn render_dependency_that_never_signals_fails_the_job() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    q.add_chunk(0x10_0000);
+    let mut j = job(10, true);
+    j.render_deps = vec![4];
+    q.push(j).unwrap();
+    q.push(job(11, false)).unwrap();
+    q.service(&g, &e, 0);
+    q.service(&g, &e, INT_OUTOMEM);
+    q.service(&g, &e, INT_FLDONE);
+    assert_eq!(q.phase(), Some(Phase::WaitRender));
+    e.adv(DEP_TIMEOUT_NS - 1000);
+    q.tick(&g, &e);
+    assert_eq!(q.phase(), Some(Phase::WaitRender), "not yet due");
+    g.clear();
+    e.adv(2000);
+    q.tick(&g, &e);
+    assert_eq!((q.stats.dep_timeouts, q.stats.resets, q.stats.timeouts), (1, 0, 0));
+    assert_eq!(*e.signalled.borrow(), vec![10], "the fence still signals");
+    assert!(!q.take_retired().unwrap().ok);
+    assert_eq!(q.free_chunks(), 1, "the overflow chunk is back in the pool");
+    assert_eq!(q.phase(), Some(Phase::Render), "the next job runs");
+    assert!(g.wrote(B::Core, CLE_CT1QEA));
+}
+
+#[test]
+fn head_dependency_that_never_signals_fails_only_that_job() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    let (mut a, mut b, mut c) = (job(1, true), tfu_job(2), csd_job(3, 1));
+    a.bin_deps = vec![90];
+    b.bin_deps = vec![91];
+    c.bin_deps = vec![1];
+    for j in [a, b, c] { q.push(j).unwrap(); }
+    q.service(&g, &e, 0);
+    e.adv(DEP_TIMEOUT_NS);
+    q.tick(&g, &e);
+    assert_eq!(*e.signalled.borrow(), vec![1]);
+    // The second job's wait starts only now: it gets the whole time.
+    e.adv(DEP_TIMEOUT_NS / 2);
+    q.tick(&g, &e);
+    assert_eq!(*e.signalled.borrow(), vec![1]);
+    e.adv(DEP_TIMEOUT_NS);
+    q.tick(&g, &e);
+    assert_eq!(*e.signalled.borrow(), vec![1, 2]);
+    assert_eq!(q.phase(), Some(Phase::Csd));
+    assert_eq!((q.stats.dep_timeouts, q.stats.resets), (2, 0));
+}
+
+#[test]
+fn a_wait_that_ended_does_not_count_for_the_next_one() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    let mut j = job(10, true);
+    j.bin_deps = vec![3];
+    j.render_deps = vec![4];
+    q.push(j).unwrap();
+    q.service(&g, &e, 0);
+    e.adv(DEP_TIMEOUT_NS - 1000);
+    e.done.borrow_mut().insert(3);
+    q.tick(&g, &e);
+    q.service(&g, &e, INT_FLDONE);
+    e.adv(2000);
+    q.tick(&g, &e);
+    assert_eq!(q.phase(), Some(Phase::WaitRender));
+    assert_eq!(q.stats.dep_timeouts, 0);
 }
 
 #[test]
@@ -561,4 +649,112 @@ fn reset_during_a_client_job_returns_to_the_kernel_table_then_next_job_switches(
     q.service(&g, &e, 0);
     assert_eq!(*e.switches.borrow(), vec![PA_B, PA_A]);
     assert_eq!(q.cur_pt(), PA_A);
+}
+
+// ── jobs of several clients: a job that is not ready does not hold the pipeline ─────────────────
+
+fn of(mut j: ClJob, client: u32, keys: &[u64]) -> ClJob {
+    j.ctx = CtxRef { slot: client, gen: 1, pt_pa: 0x0110_0000 + client as u64 * 0x1_0000 };
+    j.keys = keys.to_vec();
+    j
+}
+fn after(mut j: ClJob, bin: &[u64], render: &[u64]) -> ClJob {
+    (j.bin_deps, j.render_deps) = (bin.to_vec(), render.to_vec());
+    j
+}
+
+#[test]
+fn a_waiting_job_does_not_stop_another_client() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    q.push(of(after(job(1, false), &[90], &[]), 1, &[])).unwrap();
+    q.push(of(job(2, false), 1, &[])).unwrap();
+    q.push(of(job(3, false), 2, &[])).unwrap();
+    q.service(&g, &e, 0);
+    assert_eq!(q.phase(), Some(Phase::Render));
+    q.service(&g, &e, INT_FRDONE);
+    assert_eq!(*e.signalled.borrow(), vec![3], "job 2 stays behind job 1 of its client");
+    assert_eq!((q.phase(), q.stats.overtakes), (None, 1));
+    e.done.borrow_mut().insert(90);
+    q.tick(&g, &e);
+    q.service(&g, &e, INT_FRDONE);
+    q.service(&g, &e, INT_FRDONE);
+    assert_eq!(*e.signalled.borrow(), vec![3, 1, 2]);
+    assert!(q.idle());
+}
+
+#[test]
+fn many_waiting_jobs_of_one_client_cost_the_others_no_time() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    let a = of(job(0, false), 1, &[]).ctx;
+    let mut f = 0;
+    while q.has_space_for(&a) { f += 1; q.push(of(after(job(f, false), &[1000 + f], &[]), 1, &[])).unwrap(); }
+    assert_eq!(f as usize, MAX_JOBS / 2, "a share, not the whole queue");
+    let t0 = e.now.get();
+    let b = of(job(100, true), 2, &[]);
+    assert!(q.has_space_for(&b.ctx));
+    q.push(b).unwrap();
+    q.service(&g, &e, 0);
+    q.service(&g, &e, INT_FLDONE);
+    q.service(&g, &e, INT_FRDONE);
+    assert_eq!(*e.signalled.borrow(), vec![100]);
+    assert!(e.now.get() - t0 < 100_000);
+}
+
+#[test]
+fn a_shared_bo_keeps_the_order_between_clients() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    q.push(of(after(job(1, false), &[90], &[]), 1, &[3, 7])).unwrap();
+    q.push(of(job(2, false), 2, &[1, 2, 7, 9])).unwrap();
+    q.push(of(job(3, false), 3, &[1, 8])).unwrap(); // shares a BO with job 2 only
+    q.push(of(job(4, false), 4, &[4, 5])).unwrap();
+    q.service(&g, &e, 0);
+    q.service(&g, &e, INT_FRDONE);
+    assert_eq!((e.signalled.borrow().clone(), q.phase()), (vec![4], None));
+    e.done.borrow_mut().insert(90);
+    q.tick(&g, &e);
+    for _ in 0..3 { q.service(&g, &e, INT_FRDONE); }
+    assert_eq!(*e.signalled.borrow(), vec![4, 1, 2, 3]);
+}
+
+#[test]
+fn a_waiting_render_half_makes_room_and_resumes_under_its_own_table() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    q.add_chunk(0x10_0000);
+    q.push(of(after(job(1, true), &[], &[90]), 1, &[])).unwrap();
+    q.service(&g, &e, 0);
+    q.service(&g, &e, INT_OUTOMEM);
+    q.service(&g, &e, INT_FLDONE);
+    assert_eq!(q.phase(), Some(Phase::WaitRender));
+    // Another job of this kind may not be set aside too; a ready one runs.
+    q.push(of(after(job(2, true), &[], &[91]), 2, &[])).unwrap();
+    q.service(&g, &e, 0);
+    assert_eq!(q.phase(), Some(Phase::WaitRender));
+    let c = of(job(3, true), 3, &[]);
+    let pt = c.ctx.pt_pa;
+    q.push(c).unwrap();
+    q.service(&g, &e, 0);
+    assert_eq!((q.phase(), q.cur_pt()), (Some(Phase::Bin), pt));
+    assert_eq!(q.free_chunks(), 0, "the overflow chunk stays with job 1");
+    q.service(&g, &e, INT_FLDONE);
+    e.done.borrow_mut().insert(90);
+    g.clear();
+    q.service(&g, &e, INT_FRDONE);
+    assert_eq!((q.phase(), q.cur_pt()), (Some(Phase::Render), of(job(0, true), 1, &[]).ctx.pt_pa));
+    assert!(!g.wrote(B::Core, CLE_CT0QEA), "its bin half does not run twice");
+    q.service(&g, &e, INT_FRDONE);
+    assert_eq!(*e.signalled.borrow(), vec![3, 1]);
+    assert_eq!(q.free_chunks(), 1);
+}
+
+#[test]
+fn waiting_jobs_of_several_clients_time_out_together() {
+    let (g, e, mut q) = (Gpu::new(), Env::new(), q());
+    for c in 1..=3u32 { q.push(of(after(job(c as u64, false), &[90], &[]), c, &[])).unwrap(); }
+    // Job 4 depends on job 1, a job of this queue: no clock of its own.
+    q.push(of(after(job(4, false), &[1], &[]), 4, &[])).unwrap();
+    q.service(&g, &e, 0);
+    e.adv(DEP_TIMEOUT_NS);
+    q.tick(&g, &e);
+    assert_eq!(*e.signalled.borrow(), vec![1, 2, 3]);
+    assert_eq!((q.stats.dep_timeouts, q.stats.resets, q.phase()), (3, 0, Some(Phase::Render)));
 }

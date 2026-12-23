@@ -382,3 +382,37 @@ fn virt_spec_ctrl_msr() {
     assert_eq!(m.read(MSR_VIRT_SPEC_CTRL, &off), Err(MsrErr::Gp));
     assert_eq!(m.write(MSR_VIRT_SPEC_CTRL, 0, false, &off), Err(MsrErr::Gp));
 }
+
+/// SPEC_CTRL and PRED_CMD keep only bits the host CPU has.
+#[test]
+fn speculation_bits_are_limited_to_the_host() {
+    let all = kvm::x86::cpuid::Entry { function: 0x8000_0008, index: 0, flags: 0, eax: 48, ebx: !0, ecx: 0, edx: 0 };
+    let mut f = MsrFeatures::from_cpuid(&[all]);
+    let mut m = MsrFile::new(&HostMsrs::default());
+    assert_eq!(m.write(MSR_SPEC_CTRL, 0x87, false, &f), Ok(Effect::None));
+    assert!(f.virt_ssbd);
+    f.limit_to_host(1 << 14 | 1 << 15); // IBRS and STIBP only
+    assert!(!f.virt_ssbd);
+    assert_eq!(m.write(MSR_SPEC_CTRL, 3, false, &f), Ok(Effect::None));
+    for v in [1u64 << 2, 1 << 7] { assert_eq!(m.write(MSR_SPEC_CTRL, v, true, &f), Err(MsrErr::Gp), "{v:#x}"); }
+    assert_eq!(m.write(MSR_PRED_CMD, 1, false, &f), Err(MsrErr::Gp));
+}
+
+/// KVM_GET/SET_MSRS of the speculation controls for a guest whose CPUID does not show them.
+#[test]
+fn userspace_reaches_the_speculation_msrs_without_guest_cpuid() {
+    let plain = kvm::x86::cpuid::Entry { function: 0x8000_0008, index: 0, flags: 0, eax: 48, ebx: 0, ecx: 0, edx: 0 };
+    let mut f = MsrFeatures::from_cpuid(&[plain]);
+    f.limit_to_host(1 << 14 | 1 << 24); // the host has IBRS and SSBD
+    let mut m = MsrFile::new(&HostMsrs::default());
+    for (msr, good, bad) in [(MSR_SPEC_CTRL, 5u64, 2u64), (MSR_VIRT_SPEC_CTRL, 4, 1)] {
+        assert_eq!(m.read_host(msr, &f), Ok(0));
+        assert_eq!(m.write(msr, good, true, &f), Ok(Effect::None));
+        assert_eq!(m.read_host(msr, &f), Ok(good));
+        assert_eq!(m.write(msr, bad, true, &f), Err(MsrErr::Gp), "a bit the host lacks");
+        assert_eq!(m.write(msr, 0, true, &f), Ok(Effect::None));
+        // The guest itself still gets #GP.
+        assert_eq!(m.read(msr, &f), Err(MsrErr::Gp));
+        assert_eq!(m.write(msr, 0, false, &f), Err(MsrErr::Gp));
+    }
+}

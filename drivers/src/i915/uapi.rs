@@ -472,6 +472,9 @@ struct Vm {
 struct Ctx {
     vm: u32,
     engines: Option<Vec<(u16, u16)>>,
+    /// How many times the engine map was set anew (24 bits): each time the
+    /// context gets new logical contexts.
+    maps: u32,
     priority: i64,
     recoverable: bool,
     bannable: bool,
@@ -494,7 +497,7 @@ struct Open {
     /// pipeline) iris had emitted once — renders went nowhere, readbacks
     /// read zeros (i915gltest comp-* after the blit case's killed hog).
     gen: u32,
-    /// The user whose process used it first: whose context slots these are (`ctxslots`).
+    /// The user whose process used it first: whose context memory it is (`ctxslots`).
     uid: u32,
     handles: BTreeMap<u32, u32>,
     ctxs: BTreeMap<u32, Ctx>,
@@ -535,7 +538,8 @@ static MMAP_TOKENS: spin::Mutex<BTreeMap<u64, u64>> = spin::Mutex::new(BTreeMap:
 /// only — it breaks iris).
 fn lrc_key(gen: u32, ctx_id: u32, ctx: &Ctx, slot: u32) -> super::exec::Key {
     let slot = if ctx.engines.is_some() && super::opt("i915.ctxslot") != Some(0) { slot } else { 0 };
-    (gen, ctx_id, slot)
+    // A map has at most 64 entries (I915_EXEC_RING_MASK).
+    (gen, ctx_id, ctx.maps << 8 | slot)
 }
 
 /// Forget the fake-mode register files of an open's contexts (`ctx` None:
@@ -545,7 +549,7 @@ fn st_drop_fake_regs(gen: u32, ctx: Option<u32>) {
 }
 
 fn new_ctx(vm: u32) -> Ctx {
-    Ctx { vm, engines: None, priority: 0, recoverable: true, bannable: true, persistence: true, ringsize: 16 << 10,
+    Ctx { vm, engines: None, maps: 0, priority: 0, recoverable: true, bannable: true, persistence: true, ringsize: 16 << 10,
           banned: false, guilty: 0 }
 }
 
@@ -627,7 +631,7 @@ impl State {
             MMAP_TOKENS.lock().remove(&b.phys);
             // A CPU mapping pins each frame it maps (`mmap_pin`): those pages
             // go back to the allocator when the last mapping does.
-            crate::kenv::mm::pageref::free_block_pinned(b.phys as usize, b.order);
+            crate::kenv::drm::pages_free(b.phys as usize, b.order);
             ulog!(2, "bo {} freed ({} KiB)", obj, b.size >> 10);
         }
     }
@@ -906,11 +910,10 @@ fn gem_create(a: u64, open_id: u32, ext: bool) -> Result<usize, i32> {
         st.reap();
     }
     // A large object takes long to clear: not with the state locked.
-    let phys = crate::kenv::mm::buddy::alloc(order).ok_or(ENOMEM)? as u64;
-    unsafe { ptr::write_bytes(crate::kenv::mm::phys_to_virt(phys as usize) as *mut u8, 0, 4096usize << order); }
+    let phys = crate::kenv::drm::pages_alloc(order).ok_or(ENOMEM)? as u64;
     let mut st = STATE.lock();
     if let Err(e) = st.open(open_id) {
-        crate::kenv::mm::buddy::free(phys as usize, order);
+        crate::kenv::drm::pages_free(phys as usize, order);
         return Err(e);
     }
     // A dma-buf records only a bare object number, and the DRM layer's
@@ -1250,14 +1253,16 @@ fn ctx_setparam_ioctl(a: u64, open_id: u32) -> Result<usize, i32> {
     let mut st = STATE.lock();
     let mut ctx = st.ctx(open_id, p.ctx_id)?.clone();
     apply_param(&mut st, open_id, &mut ctx, &p, &bytes)?;
+    if p.param == CONTEXT_PARAM_ENGINES { ctx.maps = (ctx.maps + 1) & 0xFF_FFFF; }
     *st.ctx(open_id, p.ctx_id)? = ctx;
     if p.param == CONTEXT_PARAM_ENGINES {
         // Linux replaces the context's engines with new logical contexts
-        // (fresh state); ours are created again at the next submission.
+        // (fresh state). So do we: `lrc_key` names new ones from now on, and the
+        // old ones go when their requests are done.
         let gen = st.open(open_id)?.gen;
-        drop(st);
-        super::exec::release(|k| k.0 == gen && k.1 == p.ctx_id);
-        st_drop_fake_regs(gen, Some(p.ctx_id));
+        // Under STATE: not between another thread's `admit` and `submit`.
+        super::exec::release(gen, Some(p.ctx_id));
+        st.fake_regs.retain(|&(_, k), _| !(k.0 == gen && k.1 == p.ctx_id));
     }
     Ok(0)
 }
@@ -1325,7 +1330,7 @@ fn ctx_destroy(a: u64, open_id: u32) -> Result<usize, i32> {
     let c = o.ctxs.remove(&d.ctx_id).ok_or(ENOENT)?;
     st.vm_unref(c.vm);
     drop(st);
-    super::exec::release(|k| k.0 == gen && k.1 == d.ctx_id);
+    super::exec::release(gen, Some(d.ctx_id));
     st_drop_fake_regs(gen, Some(d.ctx_id));
     Ok(0)
 }
@@ -1615,7 +1620,7 @@ fn execbuffer2(a: u64, open_id: u32) -> Result<usize, i32> {
         let (gen, uid) = { let o = st.open(open_id)?; (o.gen, o.uid) };
         let key = lrc_key(gen, ctx_id, &ctx, plan.engine);
         st.ctx(open_id, ctx_id)?; // not destroyed since the lookup
-        super::exec::admit(eng, key, uid).map_err(|e| why(e, "exec: too many contexts", ctx_id as u64))?;
+        super::exec::admit(eng, key, uid, ctx.ringsize as u32).map_err(|e| why(e, "exec: no memory for the context", ctx_id as u64))?;
         let seq = SUBMITTED[eng].fetch_add(1, Ordering::AcqRel) + 1;
         let fence = fence_id(eng, seq);
         let start = batch_off + plan.batch_start as u64;
@@ -1645,7 +1650,7 @@ fn execbuffer2(a: u64, open_id: u32) -> Result<usize, i32> {
     let (gen, uid) = { let o = st.open(open_id)?; (o.gen, o.uid) };
     let key = lrc_key(gen, ctx_id, &ctx, plan.engine);
     st.ctx(open_id, ctx_id)?;
-    super::exec::admit(eng, key, uid).map_err(|e| why(e, "exec: too many contexts", ctx_id as u64))?;
+    super::exec::admit(eng, key, uid, ctx.ringsize as u32).map_err(|e| why(e, "exec: no memory for the context", ctx_id as u64))?;
     let seq = SUBMITTED[eng].fetch_add(1, Ordering::AcqRel) + 1;
     let fence = fence_id(eng, seq);
     let start = batch_off + plan.batch_start as u64;
@@ -1955,7 +1960,7 @@ fn release_open(open_id: u32) {
     let live = st.bos.len();
     st.fake_regs.retain(|&(_, k), _| k.0 != gen);
     drop(st);
-    super::exec::release(|k| k.0 == gen);
+    super::exec::release(gen, None);
     ulog!(2, "open {}: closed ({} handles, {} contexts; {} objects live)", open_id, nh, nc, live);
 }
 

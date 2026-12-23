@@ -22,6 +22,14 @@ pub fn cp437_to_utf16(b: u8) -> u16 {
     }
 }
 
+/// The code page 437 byte of a UTF-16 unit, if it has one.
+pub fn utf16_to_cp437(c: u16) -> Option<u8> {
+    if c < 0x80 {
+        return Some(c as u8);
+    }
+    CP437_HI.iter().position(|h| *h as u32 == c as u32).map(|i| i as u8 + 0x80)
+}
+
 /// UTF-16 to UTF-8, an unpaired surrogate becoming U+FFFD.
 pub fn utf16_lossy(u: &[u16]) -> String {
     char::decode_utf16(u.iter().copied()).map(|r| r.unwrap_or('\u{fffd}')).collect()

@@ -1,5 +1,7 @@
 # devtmpfs on memfs + a device-number table (FS plan lane 15)
 
+> **Record.** Built; `/dev` is always a memfs instance now and the `devtmpfs.memfs=` knob is gone. Some names below differ from the code. Current description: [VFS](../servers/vfs.md).
+
 Base: `lane/fusemmap` 1d747fcf. Reference semantics: Linux `drivers/base/devtmpfs.c`, `fs/char_dev.c`
 (`cdev_map`). Goal: /dev becomes an ordinary memfs instance and a device is reached by (type, rdev) from
 ANY filesystem's node. Steps S1..S5; this file records the design parts S1 implements and what S1 did.
@@ -179,8 +181,16 @@ served only by the memfs devtmpfs. The mode/owner of every /dev node is the node
 decide the open for registered devices too (cdevtest `dev_node_owner`, `dev_dyn_chmod`); `dyn_dev_meta` is only the
 creation-time default (`desired()`) plus the legacy non-/dev and pipewire-IPC checks.
 
-**S5 (optional) `devorigin`** — record the opening node (dev, ino, path) in the OFD for device fds; fstat and
-/proc/self/fd readlink use it (removes the fixed_ino trick and the mknod'd-console deviation).
+**S5 `devorigin`** — DONE for nodes of served mounts (memfs /dev, f2fs, ...). The open answers the device number together with
+the node's inode and generation (`fscore::serve::DevNode`; in a message reply behind the result code), and the description keeps
+them (`ofd::alloc_dev`): fstat asks that inode for its attributes, so it reports the identity, mode, owner and times of the node
+that was opened, also of a copy made by mknod. A path is stored only where the kind of the device does not tell it (block and
+registered devices, `/dev/console`, `/dev/random`, mknod copies): an open of `/dev/null` allocates nothing. An unlinked node reads
+as `<path> (deleted)`; its fstat falls back to what the kind of the device tells. A rename of the
+node or of a directory above it moves the stored path along (`ofd::renamed`; a node opened by the name its kind tells gets one then);
+in a mount through which no device was ever opened a rename looks at no description.
+Not covered: nodes of the tmpfs pool (`/tmp`, `/dev/shm`, `/run`), pty ends (their pair is the identity) and `/dev/tty`, which still
+reports the terminal it stands for (Linux: the 5:0 node). Tests: cdevtest `dev_fd_identity`, `dev_fd_copy`, `dev_fd_rename`.
 
 ## Open perf profile (lane openfast2, 2026-12-11)
 
@@ -212,7 +222,13 @@ Findings:
   (new disks, removed disks) runs only when the open returns ENOENT or a block node, then retries once. Exact:
   a missing node or a node that may have gone away is the only place a stale registry is visible.
 - What is left (~3 %): `walk_fast` hit (hash, per-CPU cache CAS, 120-byte `Node` copies), the `SERVES` read lock in
-  `with_direct`. A per-CPU /dev node memo validated by `cgen`/epoch would remove both.
+  `with_direct`.
+- Since then (card devtmpfs-open-perf, not measured yet) a character device that everybody may open in the asked mode is answered by
+  `vfast::dev_open`: one pointer per CPU to the /dev `Serve` and its per-CPU path cache, which `cgen` and the epoch keep valid. That
+  skips the `SERVES` lock, the reference count on the `Serve`, the credentials cell and the general open. Every other case (block
+  nodes, 0600/0620/0660 nodes, chroot, a miss) goes the way above. To measure: `/bin/cdevtest bench`, min of 5 boots, this branch
+  against its base, x86 KVM and aarch64 (not TCG); `/dev/null` should gain, no row may lose more than 2 %. There is no memfs=0 any more
+  to compare with.
 
 
 ## Default node modes (lane devmodes)
@@ -227,4 +243,4 @@ stdio, and Firefox/ffmpeg decode users are in `video`.
 node's own mode and owner (`dyn_dev_node_meta`: the node is looked up by its registered path on the /dev mount), so
 chmod/chown of `/dev/pipewire` etc. take effect; the by-number table is only the fallback. A failing
 `devtmpfs_init` now panics at boot instead of leaving a degraded /dev.
-Tests: `cdevtest` `dev_default_modes`.
+Tests: `cdevtest` `dev_default_modes`, `dev_open_warm`.

@@ -21,7 +21,7 @@ Old-kernel side of every kexec is clean: `[brcmf] shutdown: disassoc ok WLC_DOWN
 The pikexecwifi fix (WL_REG_ON low in quiesce_phase1, 200 ms off on boot) works; the
 pikexecdma/dma2 ordering does not touch SDIO (brcmf runs in phase 1, before Device/Bus stages).
 
-The failing boot 30527, join sequence (the SSID 'Anvara' has 3 BSSes):
+The failing boot 30527, join sequence (the SSID 'HomeAP' has 3 BSSes):
 1. 02:00:00:00:10:12 ch1 -56 dBm: `AP rejected (reason 2) after message 2` -> DEAUTH_BY_AP, BSS backoff 15 s.
    (This BSS does this on EVERY boot, cold boots too: lines 4577, 9137, 11344 ... — environmental.)
 2. 02:00:00:00:10:13 ch6 -67 dBm: `Assoc { status: 1 }` -> ASSOC_REJECTED, BSS backoff 15 s.
@@ -82,14 +82,14 @@ Host (drivers/brcmf-tests/src/net_tests.rs, which already drives wifi_mgr):
 Pi (fast-worker, pi-remote skill; do not hold the Pi longer than needed):
 1. `pi-deploy` the trial build (rpi5) and kexec into it from good 902a07c4.
 2. trial -> trial kexec x3. After each: `cat /proc/net/...`/netctl status shows wifi0 with
-   172.16.162.184 within 60 s; serial/klog must show
+   192.0.2.184 within 60 s; serial/klog must show
    - old kernel: `[brcmf] shutdown: disassoc ok WLC_DOWN ok`, `[REBOOT] brcmf: disassoc+down ...WL_REG_ON low`,
      `[kexec] quiesced: dma40 xhci0 xhci1 gem`, `[kexec] bus quiesced: pcie-perst`
-   - new kernel: `[sdio] chipid=0x15264345 ... ok`, `[brcmf] init ok`, `[brcmf] connected to 'Anvara'`,
+   - new kernel: `[sdio] chipid=0x15264345 ... ok`, `[brcmf] init ok`, `[brcmf] connected to 'HomeAP'`,
      `[NET] DHCP configured, address: ... (wifi0)`.
    - if a weak BSS hits the timeout: `wrong-key verdict on 02:00:00:00:10:14 (1 of 2 BSSes), not blocking`
      followed by another `autoconnect:` line and a successful connect within ~20 s.
-   Unwanted: `profile 'Anvara' blocked`, no `autoconnect:` line after a failure, `fail fw HT clock timeout`.
+   Unwanted: `profile 'HomeAP' blocked`, no `autoconnect:` line after a failure, `fail fw HT clock timeout`.
 3. Note: the failure is intermittent (1/3 before); 3 green kexecs is weak evidence alone — T1 is the
    real proof. If time allows, force it: boot with `wifi.wrongkey_bss=1` once and confirm the old
    symptom can recur (optional).

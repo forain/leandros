@@ -38,6 +38,19 @@ pub unsafe fn tlbi_vmid(vttbr: u64) {
     });
 }
 
+/// Invalidate the stage-1 (and combined) entries of the VMID in `vttbr` on this CPU only, and its instruction cache:
+/// another vCPU of the same VM ran here last, and a guest may give one ASID different meanings on different
+/// vCPUs (Linux `__kvm_flush_cpu_context`).
+///
+/// # Safety
+/// As [`tlbi_vmid`].
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn tlbi_local_vcpu(vttbr: u64) {
+    in_guest_regime(vttbr, || {
+        asm!("tlbi vmalle1", "ic iallu", "dsb nsh", "isb", options(nostack));
+    });
+}
+
 /// Invalidate every EL1&0 stage-1+2 entry of every VMID, all CPUs (VMID generation rollover).
 ///
 /// # Safety

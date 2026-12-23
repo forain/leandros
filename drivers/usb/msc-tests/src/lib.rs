@@ -21,9 +21,14 @@ extern crate alloc;
 #[path = "../../src/cfgdesc.rs"]
 pub mod cfgdesc;
 
+#[path = "../../src/binding.rs"]
+pub mod binding;
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod cfgdesc_tests;
+#[cfg(test)]
+mod binding_tests;
 #[cfg(test)]
 mod hubproto_tests;

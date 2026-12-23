@@ -726,6 +726,54 @@ pub fn fw_run(code: &[u32], t: &mut dyn FwTarget, max_steps: usize) -> bool {
     true
 }
 
+// ── TX padding ──────────────────────────────────────────────────────────────
+
+/// Shortest Ethernet frame without FCS. Every frame is padded to it (some
+/// revisions do not pad by themselves).
+pub const ETH_ZLEN: usize = 60;
+/// Linux RTL_MIN_PATCH_LEN: the shortest UDP datagram (header included) the
+/// RTL8125A/B sends correctly to a PTP port.
+const MIN_PATCH_LEN: usize = 47;
+
+/// Offset of the UDP header in an Ethernet frame (one VLAN tag allowed), or
+/// None when it is not UDP. Like Linux's `rtl_skb_is_udp()`, IPv6 extension
+/// headers are not followed.
+fn udp_offset(f: &[u8]) -> Option<usize> {
+    let mut l3 = 14;
+    let mut proto = u16::from_be_bytes([*f.get(12)?, *f.get(13)?]);
+    if proto == 0x8100 || proto == 0x88a8 {
+        proto = u16::from_be_bytes([*f.get(16)?, *f.get(17)?]);
+        l3 = 18;
+    }
+    let (next, hdr) = match proto {
+        0x0800 => (*f.get(l3 + 9)?, (*f.get(l3)? & 0x0f) as usize * 4),
+        0x86dd => (*f.get(l3 + 6)?, 40),
+        _ => return None,
+    };
+    let l4 = l3 + hdr;
+    if next == 17 && hdr >= 20 && l4 <= f.len() { Some(l4) } else { None }
+}
+
+/// Length to which frame `f` must be zero-padded before it is posted, never
+/// less than `f.len()`: Linux `rtl_quirk_packet_padto()`. MAC versions 61 and
+/// 63 (RTL8125A/B) mishandle short UDP datagrams to the PTP ports 319/320 and
+/// UDP datagrams cut short inside the header (`rtl8125_quirk_udp_padto()`).
+pub fn tx_padto(ver: u8, f: &[u8]) -> usize {
+    let len = f.len();
+    let mut padto = len.max(ETH_ZLEN);
+    if (61..=63).contains(&ver) && len < 128 + MIN_PATCH_LEN {
+        if let Some(l4) = udp_offset(f) {
+            let dgram = len - l4;
+            if (4..MIN_PATCH_LEN).contains(&dgram) {
+                let dport = u16::from_be_bytes([f[l4 + 2], f[l4 + 3]]);
+                if dport == 319 || dport == 320 { padto = padto.max(l4 + MIN_PATCH_LEN); }
+            }
+            padto = padto.max(l4 + 8);
+        }
+    }
+    padto
+}
+
 // ── link status ─────────────────────────────────────────────────────────────
 
 /// PHYstatus register (0x6c) bits.

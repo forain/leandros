@@ -326,7 +326,7 @@ impl MockBackend {
         let uid = unsafe { libc::getuid() };
         let dir = std::env::var("LEANDROS_NM_MOCK_DIR").unwrap_or_else(|_| format!("/tmp/leandros-nm-mock-{uid}"));
         let _ = std::fs::create_dir_all(&dir);
-        let store = DirStore { dir: dir.into(), create: true };
+        let store = DirStore { dir: dir.into() };
         let writable = std::env::var("LEANDROS_NM_MOCK_RO").map(|v| v != "1").unwrap_or(true);
         let wired_flags = iface_flags::ADMIN_UP | iface_flags::CARRIER | iface_flags::RADIO_ON
             | iface_flags::RADIO_HW_ON | iface_flags::READY;

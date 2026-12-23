@@ -148,6 +148,10 @@ def main():
         # the whole fuse suite under =m
         o = run("kmodctl load fuse; /bin/fusetest > /tmp/ft.out 2>&1; echo FT_RC=$?; echo PASSES=$(grep -c ': PASS' /tmp/ft.out); grep ': FAIL' /tmp/ft.out; grep -E ': (PASS|FAIL)' /tmp/ft.out | tail -n 2; echo FT_END", 580)
         mp = re.search(r"PASSES=(\d+)", o)
+        if ": FAIL" in o:   # what the test printed before each failed check; one call each, a line of the log is cut at 500 characters
+            run("grep ': FAIL' /tmp/ft.out | head -n 6")
+            for k in range(1, 7):
+                run(f"grep -B3 ': FAIL' /tmp/ft.out | tail -n +{k * 8 - 7} | head -n 8")
         check("fusetest: every check passes with FUSE_FS=m", "FT_RC=0" in o and mp is not None and int(mp.group(1)) >= 80 and ": FAIL" not in o.split("PASSES=", 1)[-1], o.strip()[-300:])
         o = run("kmodctl rmmod fuse; echo FTRM_RC=$?; grep -c '^fuse ' /proc/modules")
         check("rmmod after the suite (no connection or mount left behind)", "FTRM_RC=0" in o, o.strip()[-120:])

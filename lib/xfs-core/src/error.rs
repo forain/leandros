@@ -20,5 +20,7 @@ pub enum Error {
     UnknownLogIncompat(u32),
     /// Known but unsupported feature or format (V4, METADIR, ZONED, NEEDSREPAIR, ...).
     Unsupported(&'static str),
+    /// An allocation sized by the volume failed.
+    NoMemory,
 }
 pub type Result<T> = core::result::Result<T, Error>;

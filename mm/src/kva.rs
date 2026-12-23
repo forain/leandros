@@ -39,7 +39,7 @@ const PAGE: usize = 4096;
 pub const KVA_BASE: usize = 0xffff_f000_0000_0000;
 pub const KVA_SIZE: usize = 256 << 30;
 /// The top 16 GiB of the window belong to `kstack` (guarded kernel stacks);
-/// the ioremap/vmap allocator never hands them out.
+/// the ioremap/vmap allocator never hands them out, nor the task tables (`tasktab`) and the scattered heap (`vheap`) below them.
 pub const KSTACK_RESERVE: usize = 16 << 30;
 
 /// Cache attribute of a mapping.
@@ -91,9 +91,9 @@ struct State {
     mapped_pages: usize,
     /// Unmaps whose shootdown not every CPU acknowledged in time. Each waits on its OWN ticket (acks
     /// latch); its VA range and frames are reused/freed only after the ticket completes.
+    /// They stay in here while CPUs wait for them (each on a copy of the ticket), so every CPU that needs
+    /// memory finds them. Oldest first.
     parked: Vec<Parked>,
-    /// Frames freed by `free_frames` while a drain had every parked entry taken out.
-    orphans: Vec<(usize, usize, FreeFn)>,
 }
 
 /// How a parked buddy block is finally released.
@@ -103,11 +103,15 @@ pub fn buddy_free(p: usize, o: usize) { crate::buddy::free(p, o); }
 struct Parked {
     t: crate::paging::FlushTicket,
     /// (offset from KVA_BASE, pages incl. guard)
-    ranges: Vec<(usize, usize)>,
+    range: Option<(usize, usize)>,
     /// (phys, order, free fn)
     frames: Vec<(usize, usize, FreeFn)>,
 }
 static PARKED_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Frames given up for good: a flush that never completed and no memory to remember it.
+static LOST_FRAMES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub fn lost_frames() -> usize { LOST_FRAMES.load(core::sync::atomic::Ordering::Relaxed) }
 
 /// Test knob: treat every kva unmap shootdown as unacked (it is parked until a later drain polls it).
 static FORCE_UNACKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -117,11 +121,15 @@ static HOLD_PARKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicB
 pub fn set_hold_parked(on: bool) { HOLD_PARKED.store(on, core::sync::atomic::Ordering::Relaxed); }
 /// Frames currently parked behind an unacked shootdown.
 pub fn parked_frames() -> usize { STATE.lock().parked.iter().flat_map(|p| p.frames.iter()).map(|&(_, o, _)| 1usize << o).sum() }
+/// Is `phys` a block of the newest parked entry? (tests)
+pub fn newest_parked_has(phys: usize) -> bool {
+    STATE.lock().parked.last().is_some_and(|p| p.frames.iter().any(|f| f.0 == phys))
+}
 /// VA ranges currently parked behind an unacked shootdown.
-pub fn parked() -> usize { STATE.lock().parked.iter().map(|p| p.ranges.len()).sum() }
+pub fn parked() -> usize { STATE.lock().parked.iter().filter(|p| p.range.is_some()).count() }
 
 static STATE: Mutex<State> = Mutex::new(State {
-    ready: false, cursor: 0, live: Vec::new(), free: Vec::new(), reuse: Vec::new(), mapped_pages: 0, parked: Vec::new(), orphans: Vec::new(),
+    ready: false, cursor: 0, live: Vec::new(), free: Vec::new(), reuse: Vec::new(), mapped_pages: 0, parked: Vec::new(),
 });
 
 /// Create the window's top-level table entry in the kernel root. Call once,
@@ -153,7 +161,7 @@ fn alloc_range(st: &mut State, pages: usize) -> Option<usize> {
             return Some(KVA_BASE + off);
         }
     }
-    let total = (KVA_SIZE - KSTACK_RESERVE - crate::tasktab::SIZE) / PAGE;
+    let total = (KVA_SIZE - KSTACK_RESERVE - crate::tasktab::SIZE - crate::vheap::SIZE) / PAGE;
     if st.cursor / PAGE + need <= total {
         let off = st.cursor;
         st.cursor += need * PAGE;
@@ -279,64 +287,111 @@ pub fn unmap_and_free(va: usize, frames: &[(usize, usize)]) -> bool {
     let root = crate::paging::get_kernel_root();
     for i in 0..r.pages { unsafe { crate::paging::unmap_page(root, r.va + i * PAGE); } }
     let mut t = flush_kernel_start(r.va, r.pages);
-    let acked = !FORCE_UNACKED.load(core::sync::atomic::Ordering::Relaxed) && crate::paging::flush_wait(&mut t);
-    {
-        let mut st = STATE.lock();
-        st.mapped_pages -= r.pages;
-        if acked { release_ready(&mut st.reuse, r.va - KVA_BASE, r.pages + 1); }
-        else {
-            st.parked.push(Parked {
-                t, ranges: alloc::vec![(r.va - KVA_BASE, r.pages + 1)],
-                frames: frames.iter().map(|&(p, o)| (p, o, buddy_free as FreeFn)).collect(),
-            });
-            PARKED_LEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if !FORCE_UNACKED.load(core::sync::atomic::Ordering::Relaxed) && crate::paging::flush_poll(&mut t) {
+        // Nobody to wait for (one CPU, or AArch64).
+        {
+            let mut st = STATE.lock();
+            st.mapped_pages -= r.pages;
+            release_ready(&mut st.reuse, r.va - KVA_BASE, r.pages + 1);
         }
-    }
-    if acked {
         for &(p, o) in frames { buddy_free(p, o); }
         drain(false);
+        return true;
+    }
+    let mut list: Vec<(usize, usize, FreeFn)> = Vec::new();
+    let have = list.try_reserve_exact(frames.len()).is_ok();
+    if have { list.extend(frames.iter().map(|&(p, o)| (p, o, buddy_free as FreeFn))); }
+    let rest = if have { park(t, Some((r.va - KVA_BASE, r.pages + 1)), list, r.pages) } else { Err(t) };
+    match rest {
+        Ok(mut mine) => {
+            // Others see the entry from here on; whoever finds the flush complete first releases it.
+            if !FORCE_UNACKED.load(core::sync::atomic::Ordering::Relaxed) {
+                let _ = crate::paging::flush_wait(&mut mine);
+                drain(false);
+            }
+        }
+        // No memory to remember it: wait here, and never give out what a CPU may still reach.
+        Err(mut t) => {
+            STATE.lock().mapped_pages -= r.pages;
+            if wait_long(&mut t) {
+                release_ready(&mut STATE.lock().reuse, r.va - KVA_BASE, r.pages + 1);
+                for &(p, o) in frames { buddy_free(p, o); }
+            } else {
+                LOST_FRAMES.fetch_add(frames.iter().map(|&(_, o)| 1usize << o).sum(), core::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
     true
 }
 
-/// Hand over buddy blocks `(phys, order)` whose kernel mapping is gone but whose flush `t` timed out:
-/// they are freed by a later [`drain`], once every CPU of the ticket has acknowledged.
-pub fn park_frames(t: crate::paging::FlushTicket, frames: Vec<(usize, usize)>) {
-    STATE.lock().parked.push(Parked {
-        t, ranges: Vec::new(), frames: frames.into_iter().map(|(p, o)| (p, o, buddy_free as FreeFn)).collect(),
-    });
-    PARKED_LEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+fn copy_ticket(t: &crate::paging::FlushTicket) -> crate::paging::FlushTicket {
+    crate::paging::FlushTicket { mask: t.mask, root: t.root, gens: t.gens }
 }
 
-/// Put the older `keep` entries in front of `cur` (entries pushed meanwhile) so `cur.last()` stays the newest.
-pub fn restore_order<T>(mut keep: Vec<T>, cur: &mut Vec<T>) { keep.append(cur); *cur = keep; }
+fn wait_long(t: &mut crate::paging::FlushTicket) -> bool { (0..64).any(|_| crate::paging::flush_wait(t)) }
 
-/// Release parked unmaps whose flush has completed. `wait`: bounded wait for the others (no lock held;
-/// the buddy calls it before refusing memory). Cheap when nothing is parked.
+/// Put a started flush and what it protects on the list; `unmapped` pages leave the count of mapped ones. Gives back
+/// a copy of the ticket to wait on, or the ticket itself when there is no memory for the entry (nothing changed then).
+fn park(t: crate::paging::FlushTicket, range: Option<(usize, usize)>, frames: Vec<(usize, usize, FreeFn)>, unmapped: usize)
+    -> Result<crate::paging::FlushTicket, crate::paging::FlushTicket> {
+    let mine = copy_ticket(&t);
+    let mut st = STATE.lock();
+    if st.parked.try_reserve(1).is_err() { return Err(t); }
+    st.mapped_pages -= unmapped;
+    st.parked.push(Parked { t, range, frames });
+    PARKED_LEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    Ok(mine)
+}
+
+/// Hand over single pages whose kernel mapping is gone but whose flush `t` timed out:
+/// they are freed by a later [`drain`], once every CPU of the ticket has acknowledged.
+pub fn park_frames(t: crate::paging::FlushTicket, pages: impl ExactSizeIterator<Item = usize> + Clone) {
+    let mut list: Vec<(usize, usize, FreeFn)> = Vec::new();
+    let r = if list.try_reserve_exact(pages.len()).is_ok() {
+        list.extend(pages.clone().map(|p| (p, 0, buddy_free as FreeFn)));
+        park(t, None, list, 0)
+    } else { Err(t) };
+    if let Err(mut t) = r {
+        if wait_long(&mut t) { for p in pages { buddy_free(p, 0); } }
+        else { LOST_FRAMES.fetch_add(pages.len(), core::sync::atomic::Ordering::Relaxed); }
+    }
+}
+
+/// Take the first parked entry whose flush has completed off the list. Its range is free again; its frames are the
+/// caller's to release, except those that go straight to the buddy: these are free before anybody else can look at
+/// the list, so a CPU short of memory sees them either parked or free.
+fn take_done(st: &mut State) -> Option<Vec<(usize, usize, FreeFn)>> {
+    if HOLD_PARKED.load(core::sync::atomic::Ordering::Relaxed) { return None; }
+    let i = st.parked.iter_mut().position(|p| crate::paging::flush_poll(&mut p.t))?;
+    let mut p = st.parked.remove(i); // keeps the order: the last one stays the newest
+    PARKED_LEN.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    if let Some((off, n)) = p.range { release_ready(&mut st.reuse, off, n); }
+    p.frames.retain(|&(ph, o, f)| {
+        let plain = core::ptr::fn_addr_eq(f, buddy_free as FreeFn);
+        if plain { buddy_free(ph, o); }
+        !plain
+    });
+    Some(p.frames)
+}
+
+/// Release parked unmaps whose flush has completed. `wait`: bounded wait for the others, the oldest first, until one
+/// wait times out: a wedged CPU must not stall every ticket (no lock held; the buddy calls it before refusing memory).
+/// Cheap when nothing is parked.
 pub fn drain(wait: bool) {
     if PARKED_LEN.load(core::sync::atomic::Ordering::Relaxed) == 0 || FORCE_UNACKED.load(core::sync::atomic::Ordering::Relaxed) { return; }
-    let list = core::mem::take(&mut STATE.lock().parked);
-    let mut keep = Vec::new();
-    let mut done = Vec::new();
-    let mut late: Vec<(usize, usize, FreeFn)> = Vec::new();
-    let mut timed_out = false;
-    for mut p in list {
-        // After the first timeout only poll the rest: a wedged CPU must not stall every ticket.
-        let ok = if HOLD_PARKED.load(core::sync::atomic::Ordering::Relaxed) { false }
-            else if wait && !timed_out { crate::paging::flush_wait(&mut p.t) } else { crate::paging::flush_poll(&mut p.t) };
-        if ok { done.push(p); } else { timed_out = true; keep.push(p); }
-    }
-    PARKED_LEN.fetch_sub(done.len(), core::sync::atomic::Ordering::Relaxed);
-    {
+    loop {
         let mut st = STATE.lock();
-        for p in &done { for &(off, n) in &p.ranges { release_ready(&mut st.reuse, off, n); } }
-        // Older kept entries go BEFORE anything pushed during the drain: last_mut() must stay the newest ticket.
-        restore_order(keep, &mut st.parked);
-        let orph = core::mem::take(&mut st.orphans);
-        match st.parked.last_mut() { Some(p) => { p.frames.extend(orph); } None => { late = orph; } }
+        if let Some(rest) = take_done(&mut st) {
+            drop(st);
+            for (ph, o, f) in rest { f(ph, o); }
+            continue;
+        }
+        if !wait { return; }
+        let Some(p) = st.parked.first() else { return };
+        let mut t = copy_ticket(&p.t);
+        drop(st);
+        if HOLD_PARKED.load(core::sync::atomic::Ordering::Relaxed) || !crate::paging::flush_wait(&mut t) { return; }
     }
-    for p in done { for &(ph, o, f) in &p.frames { f(ph, o); } }
-    for &(ph, o, f) in &late { f(ph, o); }
 }
 
 /// For owners whose frames are released apart from the unmap (mapping and pages have separate
@@ -346,8 +401,13 @@ pub fn drain(wait: bool) {
 pub fn free_frames(phys: usize, order: usize, f: FreeFn) {
     {
         let mut st = STATE.lock();
-        if let Some(p) = st.parked.last_mut() { p.frames.push((phys, order, f)); return; }
-        if PARKED_LEN.load(core::sync::atomic::Ordering::Relaxed) != 0 { st.orphans.push((phys, order, f)); return; }
+        if let Some(p) = st.parked.last_mut() {
+            if p.frames.try_reserve(1).is_ok() { p.frames.push((phys, order, f)); return; }
+            // No memory to remember it: wait for everything that is parked now (that ticket covers it all).
+            let mut t = copy_ticket(&p.t);
+            drop(st);
+            if !wait_long(&mut t) { LOST_FRAMES.fetch_add(1 << order, core::sync::atomic::Ordering::Relaxed); return; }
+        }
     }
     f(phys, order);
 }

@@ -8,7 +8,7 @@
    box/regress.sh -> ssh quoting (printf %q round trip)
 Usage: harnesstest.py [arch]   (arch ignored)
 """
-import contextlib, io, os, shutil, signal, socket, subprocess, sys, tempfile, threading
+import contextlib, io, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 # A run id of its own, before driver is imported: this also runs beside a live VM of the caller (suite hostunit), and
@@ -66,6 +66,13 @@ calls.clear()
 os.environ.pop("RUNTESTS_AUTO_HOSTFWD")  # user-pinned rule: no silent re-pick
 check("hostfwd_pinned_not_retried", not runtests.boot_and_login("aarch64", "tcg", "none", 1, 1) and sum(1 for c in calls if c[0] == "start") == 2)
 runtests.subprocess.run = _real_run
+
+# The desktop stays off for tests that need the DRM card for themselves, also when the card is a fake one.
+alone = runtests.needs_the_card_alone
+check("fake_card_runs_without_the_desktop", all(alone("none", "i915.fake=2 i915.kms=1", runtests.SUITES[s]) for s in
+      ("i915fake", "i915crtc2", "i915multi", "i915hotplug", "i915fence", "i915infence")) and alone("none", "amdgpu.fake=1", runtests.SUITES["amdfake"]))
+check("real_card_runs_without_the_desktop", alone("virgl", None, ["/bin/vttest"]) and alone("venus", "", ["/bin/venustest"]))
+check("no_card_or_no_such_test_changes_nothing", not alone("none", "vdec.test=1", ["/bin/vttest"]) and not alone("virgl", None, ["/bin/true"]))
 
 # The monitor of a QEMU that ends: a fake one, with a real process in the place of QEMU.
 tmp = tempfile.mkdtemp(prefix="hmon")
@@ -156,6 +163,82 @@ for name, code, want in (("that_powered_off", "", "exit code 0"), ("that_crashed
     check(f"hard_kill_reports_a_qemu_{name}", f"ended by itself, {want}" in str(r) and "assertion failed" in str(r))
 check("hard_kill_reports_that_none_was_started", "no QEMU to kill" in str(driver.hard_kill()))
 shutil.rmtree(tmp)
+
+# LEANDROS_DISK_CACHE: only the virtio disks get the mode, and one that names its own keeps it.
+_disks = ["-drive", "if=pflash,unit=0,format=raw,file=/fw", "-drive", "if=none,id=d0,format=raw,file=/a", "-drive", "if=none,id=d1,cache=none,file=/b"]
+_env = {k: os.environ.pop(k, None) for k in ("LEANDROS_DISK_CACHE", "LEANDROS_USB_STICK")}
+_plain = driver._disk_args(list(_disks))
+os.environ["LEANDROS_DISK_CACHE"] = "unsafe"
+_cached = driver._disk_args(list(_disks))
+del os.environ["LEANDROS_DISK_CACHE"]
+os.environ.update({k: v for k, v in _env.items() if v is not None})
+check("disk_cache_mode_of_the_virtio_disks", len(_plain) == len(_cached) and "cache=unsafe" not in " ".join(_plain)
+      and [b for a, b in zip(_plain, _cached) if a != b] == ["if=none,id=d0,format=raw,file=/a,cache=unsafe"])
+# Which host tests start their own VM: declared, or found through imports. A test that starts one while the shared VM is
+# up fails, and a second try to start shows why the first one failed.
+check("own_vm_found_through_an_import", runtests.self_boots("host:kvalowtest.py aarch64"))
+check("own_vm_declared", all(runtests.self_boots("host:" + s) for s in ("deadtimertest.py", "instsetuptest.py", "xfsnofailtest.py", "uartgaptest.py")))
+check("importing_the_driver_alone_is_no_own_vm", not runtests.self_boots("host:evclocktest.py") and not runtests.self_boots("/bin/sh"))
+_tests = {c.split()[0][len("host:"):] for v in runtests.SUITES.values() for c in v if c.startswith("host:")}
+check("no_marker_left_in_a_comment", not [s for s in _tests - {"harnesstest.py"} if re.search(r"^ *#.*SELF_BOOTS|SELF_BOOTS:", open(os.path.join(HERE, s), encoding="utf-8").read(), re.M)])
+_d = tempfile.mkdtemp()
+_note = os.path.join(_d, "note")
+_run = lambda env: subprocess.run([sys.executable, os.path.join(HERE, "driver.py"), "start", "x86_64"], capture_output=True, text=True, errors="replace",
+                                  env={**{k: v for k, v in os.environ.items() if k != driver.SHARED_VM_NOTE}, "LEANDROS_RUN_ID": f"harness-2nd-{os.getpid()}", **env})
+_r = _run({driver.SHARED_VM_NOTE: _note})
+check("a_start_beside_the_shared_vm_is_refused", _r.returncode == 1 and "SELF_BOOTS = True" in _r.stderr and os.path.exists(_note))
+_tag = f"/tmp/leandros-harness-2nd-{os.getpid()}"
+with open(_tag + "-start-error.log", "w") as f:
+    f.write("the first reason")
+with open(PIDF := _tag + "-qemu.pid", "w") as f:
+    f.write(str(os.getpid()))
+_r = _run({})
+check("a_second_start_tells_why_the_first_failed", _r.returncode == 1 and "already running" in _r.stdout and "the first reason" in _r.stdout)
+for f in (_tag + "-start-error.log", PIDF):
+    os.unlink(f)
+shutil.rmtree(_d)
+
+# The wait for the login prompt: goes on past its time while the boot prints something new, and only then.
+def _boot(lines, step, **kw):
+    """The wait's answer for a guest that prints `lines` one by one, and the seconds it took."""
+    a, b = socket.socketpair()
+    stop = threading.Event()
+
+    def guest():
+        for l in lines:
+            if stop.wait(step):
+                return
+            b.sendall(l.encode())
+        stop.wait(20)
+    th = threading.Thread(target=guest)
+    old = driver._connect_with_retry, driver.SERIAL_LOG, driver._qemu_pid
+    driver._connect_with_retry, driver.SERIAL_LOG, driver._qemu_pid = lambda p: a, os.devnull, lambda: 1
+    t0 = time.time()
+    try:
+        th.start()
+        return driver._read_serial_until(["login: "], at_prompt=True, **kw), time.time() - t0
+    finally:
+        stop.set()
+        th.join()
+        b.close()
+        driver._connect_with_retry, driver.SERIAL_LOG, driver._qemu_pid = old
+
+
+_words = ["mounting root\n", "starting udev\n", "network up\n", "starting greetd\n", "getty\n", "login: "]
+_kw = {"timeout": 0.6, "limit": 6, "quiet": 1.5}
+check("slow_boot_that_gets_on_is_waited_for", (_boot(_words, 0.4, **_kw)[0] or "").endswith("login: "))
+check("without_a_limit_it_is_not", _boot(_words, 0.4, timeout=0.6)[0] is None)
+_r, _t = _boot([f"[{i}.000001] [WDOG] cpu{i % 4} stuck for {i} s at 0x{i * 77:x}\n" for i in range(99)], 0.2, **_kw)
+check("counters_of_a_hung_boot_are_no_progress", _r is None and _t < 4)
+_r, _t = _boot([f"line {'x' * i}\n" for i in range(99)], 0.2, **{**_kw, "limit": 3})
+check("the_limit_holds", _r is None and 2.5 < _t < 5)
+# A read can end anywhere in a banner of init's: only the login prompt ends the wait, and only a shell's prompt is one.
+_banner = "\n######\n## NO GPU RENDERER: the graphical login was NOT started.\n## Details: /var/log/greetd.log.\n######\nStarting getty loop...\n\nLeandrOS\n\n"
+check("no_part_of_a_banner_is_a_prompt", not [i for i in range(len(_banner) + 1) if driver._at_prompt(_banner[:i].encode())])
+check("a_banner_after_the_password_is_no_prompt", not driver._login_prompt_seen(_banner.encode()))
+check("shell_prompts_are_seen", all(driver._at_prompt(b"\n" + p) for p in (b"brush-0.5# ", b"# ", b"$ ", b"user@host:~$ "))
+      and driver._login_prompt_seen(b"\n" + _banner.encode() + b"brush-0.5# "))
+check("a_start_waits_for_the_login_behind_a_banner", (_boot(["\n######\n## ", "NO GPU RENDERER\n######\n", "login: "], 0.7, timeout=6)[0] or "").endswith("login: "))
 
 # None of this may touch the files of a VM the caller has running.
 if caller:

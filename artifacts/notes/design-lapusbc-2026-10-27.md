@@ -4,7 +4,7 @@ Branch `lane/lapusbc` = main c5b3fd62, no commits (no code written). Worktree ..
 
 ## Root cause / findings (the premise is mostly REFUTED)
 
-- The 3a:00.0 xHCI is **already a running bus**. Laptop klog (artifacts/remote-logs/20261027-224342-172.16.149.179/klog-current.txt:342-344):
+- The 3a:00.0 xHCI is **already a running bus**. Laptop klog (artifacts/remote-logs/20261027-224342-192.0.2.179/klog-current.txt:342-344):
   ```
   [XHCI] 3a:00.0 8086:15db BAR0 0xe5f00000 (64 KiB)
   [XHCI] bus 2: xHCI 1.10, 4 ports, 64 of 64 slots, 32-byte contexts, 64-bit DMA, 34 scratchpad pages

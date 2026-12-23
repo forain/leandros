@@ -62,24 +62,33 @@ fn deps(hs: &[u32], open_id: u32) -> Result<Vec<u64>, DriverError> {
     Ok(v)
 }
 
-fn hold_all(handles: &[u32], open_id: u32) -> Result<Vec<u32>, DriverError> {
+/// References on the BOs of a job, and the sorted keys the queue orders jobs of different clients by.
+fn hold_all(handles: &[u32], open_id: u32) -> Result<(Vec<u32>, Vec<u64>), DriverError> {
     let mut held = Vec::with_capacity(handles.len());
+    let mut keys = Vec::with_capacity(handles.len());
     for &h in handles {
         match kenv::bo_hold(h, open_id) {
-            o if o > 0 => held.push(o as u32),
-            0 => {}
+            o if o > 0 => { held.push(o as u32); keys.push(o as u64); }
+            // A dumb BO: no object, but its handle names it for every client.
+            0 => keys.push(1 << 32 | h as u64),
             _ => {
                 for &o in held.iter() { kenv::bo_unref(o); }
                 return Err(DriverError::NotFound);
             }
         }
     }
-    Ok(held)
+    keys.sort_unstable();
+    keys.dedup();
+    Ok((held, keys))
 }
 
 fn reap() { submit::reap(&mut |obj| kenv::bo_unref(obj)); }
 
 /// Queue the job (waiting up to 2 s for room), then attach the fence everywhere.
+/// How long a submit waits for room. A job in the queue may wait `DEP_TIMEOUT_NS` for a fence before
+/// it is given up and leaves; only a queue that does not move after that is EBUSY.
+const SUBMIT_WAIT_NS: u64 = queue::DEP_TIMEOUT_NS + 2_000_000_000;
+
 fn enqueue(mut job: queue::ClJob, out: &[u32], handles: &[u32], open_id: u32) -> Result<usize, DriverError> {
     // The job runs under its client's page table; ENOMEM (no table for a new client) fails the
     // submit, it never falls back to a shared table.
@@ -98,7 +107,7 @@ fn enqueue(mut job: queue::ClJob, out: &[u32], handles: &[u32], open_id: u32) ->
         }
         reap();
         let now = kenv::sched::monotonic_ns();
-        let late = now - t0 > 2_000_000_000;
+        let late = now - t0 > SUBMIT_WAIT_NS;
         if late || kenv::queue_wait(now + 1_000_000) {
             for &o in job.bos.iter() { kenv::bo_unref(o); }
             mmu::ctx_release(job.ctx);
@@ -125,11 +134,11 @@ fn submit_cl(arg: usize, open_id: u32) -> Result<usize, DriverError> {
         if !kenv::syncobj_exists(h, open_id) { return Err(DriverError::NotFound); }
     }
     let handles = if a.bo_handle_count == 0 { Vec::new() } else { read_handles(a.bo_handles, a.bo_handle_count)? };
-    let held = hold_all(&handles, open_id)?;
+    let (held, keys) = hold_all(&handles, open_id)?;
     let job = queue::ClJob {
         bcl_start: a.bcl_start, bcl_end: a.bcl_end, rcl_start: a.rcl_start, rcl_end: a.rcl_end,
         qma: a.qma, qms: a.qms, qts: a.qts, bin_deps, render_deps,
-        flush_cache: a.flags & SUBMIT_CL_FLUSH_CACHE != 0, bos: held, ..Default::default()
+        flush_cache: a.flags & SUBMIT_CL_FLUSH_CACHE != 0, bos: held, keys, ..Default::default()
     };
     enqueue(job, &plan.out, &handles, open_id)
 }
@@ -140,7 +149,7 @@ fn enqueue_single(mut job: queue::ClJob, plan: &submit::SyncPlan, handles: &[u32
     for &h in plan.out.iter() {
         if !kenv::syncobj_exists(h, open_id) { return Err(DriverError::NotFound); }
     }
-    job.bos = hold_all(handles, open_id)?;
+    (job.bos, job.keys) = hold_all(handles, open_id)?;
     enqueue(job, &plan.out, handles, open_id)
 }
 
@@ -229,6 +238,7 @@ extern "C" fn submit_(nr: u32, arg: usize, open_id: u32) -> i64 {
 }
 extern "C" fn reap_() { reap() }
 extern "C" fn tick() { submit::tick() }
+extern "C" fn fence_kick() { submit::fence_kick() }
 extern "C" fn wait_bo(fence: u64, timeout_ns: u64) -> bool {
     let deadline = kenv::sched::monotonic_ns().saturating_add(timeout_ns);
     loop {
@@ -244,5 +254,5 @@ extern "C" fn wait_bo(fence: u64, timeout_ns: u64) -> bool {
 
 pub static TABLE: KV3dOps = KV3dOps {
     size: core::mem::size_of::<KV3dOps>(),
-    active, map_bo, free_obj, close_open, param, submit: submit_, reap: reap_, tick, wait_bo,
+    active, map_bo, free_obj, close_open, param, submit: submit_, reap: reap_, tick, wait_bo, fence_kick,
 };

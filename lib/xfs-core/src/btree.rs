@@ -413,6 +413,21 @@ impl BmbtRec {
     }
 }
 
+/// File blocks an extent can map: the offset field has 54 bits.
+pub const MAX_FILE_BLOCKS: u64 = 1 << 54;
+
+/// Highest level the root of an extent btree can have on a volume with this block size: blocks are at least half full, and
+/// a fork has at most 2^48 extents.
+pub fn bmbt_max_level(blocksize: u32) -> u16 {
+    let min = ((blocksize as u64).saturating_sub(LBLOCK_HDR_SIZE as u64) / 16 / 2).max(2);
+    let (mut n, mut l) = ((1u64 << 48).div_ceil(min), 0);
+    while n > 1 {
+        n = n.div_ceil(min);
+        l += 1;
+    }
+    l + 1
+}
+
 /// Root of an extent btree inside an inode fork (book: "B+tree Extent List",
 /// xfs_bmdr_block: level, numrecs, then keys, then pointers, sized by the fork length).
 #[derive(Debug, Clone, Copy)]

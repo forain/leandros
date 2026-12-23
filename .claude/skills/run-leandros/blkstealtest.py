@@ -32,7 +32,7 @@ LO, HI = float(os.environ.get("BLKSTEAL_LO", "2.0")), float(os.environ.get("BLKS
 CONTROL = os.environ.get("BLKSTEAL_CONTROL") == "1"   # run on main: passes only if RED
 MSGS = []
 HOST = os.environ.get("BLKSTEAL_HOST") == "1"
-# Every K-th request answers late: the holder of the device lock is "descheduled" for 2.5 s.
+# Every K-th request answers late: the holder of that lane is "descheduled" for 2.5 s.
 CMDLINE = f"virtio_blk.inject_every={os.environ.get('BLKSTEAL_EVERY', '250')}:{os.environ.get('BLKSTEAL_MS', '2500')} virtio_blk.slow_ms=60000"
 CPUBASE = int(os.environ.get("BLKSTEAL_CPUBASE", "24"))
 

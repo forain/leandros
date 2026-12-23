@@ -59,10 +59,10 @@
 1970-01-01T00:01:04.789999Z  INFO cosmic-greeter: cosmic_session: \x1b[2m1970-01-01T00:01:04.789999Z\x1b[0m \x1b[33m WARN\x1b[0m \x1b[2mcosmic_text::font::system\x1b[0m\x1b[2m:\x1b[0m failed to get system locale, falling back to en-US
 1970-01-01T00:01:04.789999Z  INFO cosmic-greeter: cosmic_session: \x1b[2m1970-01-01T00:01:04.789999Z\x1b[0m \x1b[33m WARN\x1b[0m \x1b[2mfontdb\x1b[0m\x1b[2m:\x1b[0m Fallback to loading from known font dir paths.
 1970-01-01T00:01:05.114861Z  WARN cosmic-files-applet: cosmic_session:   \x1b[32m INFO\x1b[0m  \x1b[32mCurrent Locale: []\x1b[0m
-1970-01-01T00:01:05.114968Z  WARN cosmic-files-applet: cosmic_session:     \x1b[2;3mat\x1b[0m /Users/forain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/i18n-embed-0.16.0/src/requester.rs:299 \x1b[2;3mon\x1b[0m main
+1970-01-01T00:01:05.114968Z  WARN cosmic-files-applet: cosmic_session:     \x1b[2;3mat\x1b[0m ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/i18n-embed-0.16.0/src/requester.rs:299 \x1b[2;3mon\x1b[0m main
 1970-01-01T00:01:05.115005Z  WARN cosmic-files-applet: cosmic_session: 
 1970-01-01T00:01:05.115316Z  WARN cosmic-files-applet: cosmic_session:   \x1b[32m INFO\x1b[0m  \x1b[32mSelecting translations for domain "cosmic_files"\x1b[0m
-1970-01-01T00:01:05.115382Z  WARN cosmic-files-applet: cosmic_session:     \x1b[2;3mat\x1b[0m /Users/forain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/i18n-embed-0.16.0/src/lib.rs:602 \x1b[2;3mon\x1b[0m main
+1970-01-01T00:01:05.115382Z  WARN cosmic-files-applet: cosmic_session:     \x1b[2;3mat\x1b[0m ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/i18n-embed-0.16.0/src/lib.rs:602 \x1b[2;3mon\x1b[0m main
 1970-01-01T00:01:05.115431Z  WARN cosmic-files-applet: cosmic_session: 
 1970-01-01T00:01:05.369999Z  INFO cosmic-panel: cosmic_session::notifications: \x1b[2m1970-01-01T00:01:05.349999Z\x1b[0m \x1b[32m INFO\x1b[0m Watching panel config entries for changes Config { system_path: None, user_path: Some("/root/.config/cosmic/com.system76.CosmicPanel/v1"), previous: None }
 1970-01-01T00:01:05.409999Z  INFO cosmic-panel: cosmic_session::notifications: \x1b[2m1970-01-01T00:01:05.409999Z\x1b[0m \x1b[32m INFO\x1b[0m Watching panel config entry: Config { system_path: None, user_path: Some("/root/.config/cosmic/com.system76.CosmicPanel.Panel/v1"), previous: None }
@@ -72,10 +72,10 @@
 1970-01-01T00:01:05.745982Z  WARN cosmic-files-applet: cosmic_session:     \x1b[2;3mat\x1b[0m src/lib.rs:50 \x1b[2;3mon\x1b[0m main
 1970-01-01T00:01:05.746013Z  WARN cosmic-files-applet: cosmic_session: 
 1970-01-01T00:01:05.753321Z  WARN cosmic-files-applet: cosmic_session:   \x1b[33m WARN\x1b[0m  \x1b[33mfailed to get system locale, falling back to en-US\x1b[0m
-1970-01-01T00:01:05.753424Z  WARN cosmic-files-applet: cosmic_session:     \x1b[2;3mat\x1b[0m /Users/forain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cosmic-text-0.19.0/src/font/system.rs:423 \x1b[2;3mon\x1b[0m main
+1970-01-01T00:01:05.753424Z  WARN cosmic-files-applet: cosmic_session:     \x1b[2;3mat\x1b[0m ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cosmic-text-0.19.0/src/font/system.rs:423 \x1b[2;3mon\x1b[0m main
 1970-01-01T00:01:05.753462Z  WARN cosmic-files-applet: cosmic_session: 
 1970-01-01T00:01:05.759179Z  WARN cosmic-files-applet: cosmic_session:   \x1b[33m WARN\x1b[0m  \x1b[33mFallback to loading from known font dir paths.\x1b[0m
-1970-01-01T00:01:05.759230Z  WARN cosmic-files-applet: cosmic_session:     \x1b[2;3mat\x1b[0m /Users/forain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/fontdb-0.23.0/src/lib.rs:466 \x1b[2;3mon\x1b[0m main
+1970-01-01T00:01:05.759230Z  WARN cosmic-files-applet: cosmic_session:     \x1b[2;3mat\x1b[0m ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/fontdb-0.23.0/src/lib.rs:466 \x1b[2;3mon\x1b[0m main
 1970-01-01T00:01:05.759283Z  WARN cosmic-files-applet: cosmic_session: 
 1970-01-01T00:01:05.949999Z  INFO cosmic-panel: cosmic_session::notifications: \x1b[2m1970-01-01T00:01:05.944546Z\x1b[0m \x1b[32m INFO\x1b[0m Connecting to notifications daemon
 1970-01-01T00:01:06.260863Z  WARN cosmic-idle: cosmic_session: [1970-01-01T00:01:06Z ERROR cosmic_settings_config::shortcuts] failed to read system shortcuts config 'system_actions': NoConfigDirectory

@@ -1,0 +1,24 @@
+# NFS 4.2 client protocol: XDR, ONC RPC over TCP, COMPOUND, sessions, lease and state recovery. no_std + alloc, no unsafe.
+# The kernel's sockets, clock and threads are behind two traits (`env::Conn`, `env::Env`), so the whole client runs on the host.
+#
+# Written from RFC 5531, 8881, 7862, 7863 and 8276.
+#
+# Host tests (the repo's .cargo config defaults to the kernel target):
+#   cargo test -p nfs4 --features mock --target x86_64-unknown-linux-gnu
+[package]
+name = "nfs4"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[features]
+# An in-process NFS 4.2 server and a host `Env` (std), for tests only.
+mock = []
+
+[dependencies]
+spin = { workspace = true }
+
+[[test]]
+name = "client"
+required-features = ["mock"]

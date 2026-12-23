@@ -9,7 +9,7 @@
 #     root type (boot partition retyped) -> R3, both refused and the clone is byte-identical;
 #  4. real run: dry run prints the plan and writes nothing; `--reinstall --yes` rewrites;
 #  5. host asserts: GPT byte-identical, p2 + home unchanged, foreign ESP files unchanged,
-#     root == the stick's root (done.root_sha256), fsck-f2fs clean, cp.next_free_nid > max
+#     root != the stick's root (own identity), fsck-f2fs clean, cp.next_free_nid > max
 #     live nid, fixture checker passes; the target is read-only again;
 #  6. boot LeandrOS (same PARTUUIDs, /home/keep.txt still there) and Linux (LINUX-DUALBOOT-OK).
 # Env: FX_DIR, LEANDROS_INSTALL_BIN.
@@ -18,6 +18,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 # QEMU-only test: the stick needs no Intel iris/ANV ship-set (write-usb.sh refuses otherwise)
 export LEANDROS_USB_ALLOW_GENERIC_GPU="${LEANDROS_USB_ALLOW_GENERIC_GPU:-1}"
+# the images may come from the farm's store, with new file times
+export LEANDROS_USB_ALLOW_OLD_IMAGE="${LEANDROS_USB_ALLOW_OLD_IMAGE:-1}"
 ARCH="${1:-aarch64}"
 case "$ARCH" in aarch64|x86_64) ;; *) echo "usage: $0 [aarch64|x86_64]"; exit 2 ;; esac
 . "$(cd "$(dirname "$0")" && pwd)/lib/fxdir.sh"
@@ -197,9 +199,10 @@ grep -q 'username cannot change while keeping home' "$WORK/bob.log" || { tail -4
 grep -q '"ev":"done"\|"name":"backup"' "$WORK/bob.log" && fail "bob refusal came after the write started"
 ok "reinstall --user bob over the kept alice home refused: username cannot change while keeping home"
 fi
+HK0="$(r 'cat /etc/ssh/ssh_host_ed25519_key.pub')"; [ "${#HK0}" -gt 30 ] || fail "no host key on the stick"
 r "$LI install --mode dualboot --target /dev/nvme0n1 --reinstall --yes --json $S2" > "$WORK/reinstall.log" || { tail -5 "$WORK/reinstall.log"; fail "reinstall failed"; }
 DONE2="$(grep '"ev":"done"' "$WORK/reinstall.log" | tail -1)"; [ -n "$DONE2" ] || { tail -3 "$WORK/reinstall.log"; fail "no done event"; }
-for s in backup boot log root verify esp; do grep -q "\"name\":\"$s\",\"pct\":100" "$WORK/reinstall.log" || fail "step $s did not finish"; done
+for s in backup boot log root verify identity esp; do grep -q "\"name\":\"$s\",\"pct\":100" "$WORK/reinstall.log" || fail "step $s did not finish"; done
 grep -q '"name":"gpt"' "$WORK/reinstall.log" && fail "a gpt step ran"
 grep -q '"name":"home"' "$WORK/reinstall.log" && fail "a home step ran without --wipe-home"
 ok "all steps finished; no gpt/home step"
@@ -214,10 +217,10 @@ echo "== phase 6: host asserts"
 [ "$(esp_snap "$IMG")" = "$E0" ] && ok "foreign ESP files unchanged" || fail "foreign ESP files changed"
 [ "$(hpart "$IMG" 5)" != "$R_DAMAGED" ] && ok "root p5 was rewritten"
 BYTES=$(extract_root "$IMG" "$WORK/root.img")
-if [ -z "$SETUP" ]; then
-[ "$(head -c "$BYTES" "$WORK/root.img" | shasum -a 256 | cut -d' ' -f1)" = "$RSHA" ] || fail "the installed root differs from the copy source (done.root_sha256)"
-ok "installed root == the stick's root (sha256 $RSHA)"
-else ok "personalized reinstall: root differs from the stick root by design (account/time zone applied); fsck below"; fi
+# The installer compared the copy with its source (step verify, above); after that it removed the stick's identity
+# from the copy, so the root must differ from done.root_sha256. The fsck and the comparison after the boot follow.
+[ "$(head -c "$BYTES" "$WORK/root.img" | shasum -a 256 | cut -d' ' -f1)" != "$RSHA" ] || fail "the installed root still equals the stick's root (step identity did nothing)"
+ok "installed root: verified copy with an identity of its own"
 python3 "$ROOT/scripts/fsck-f2fs.py" "$WORK/root.img" > "$WORK/fsck.log" 2>&1 || { tail -8 "$WORK/fsck.log"; fail "fsck-f2fs.py on the reinstalled root"; }
 ok "fsck-f2fs.py: $(tail -1 "$WORK/fsck.log" | cut -c1-90)"
 read -r CUR TOP <<<"$(cursor "$WORK/root.img")"
@@ -232,6 +235,8 @@ boot_vm after --boot-disk="$IMG,nvme"
 CMD=$(r 'cat /proc/cmdline'); echo "$CMD" | grep -qi "root=PARTUUID=$ROOT_PU" && ok "root=PARTUUID=$ROOT_PU (unchanged)" || fail "cmdline root"
 echo "$CMD" | grep -q 'blk.rw=' && ok "blk.rw= on the cmdline" || fail "blk.rw= missing"
 r 'cat /home/keep.txt' | grep -q reinstall-keep && ok "/home/keep.txt survived" || fail "home file lost"
+HK1="$(r 'cat /etc/ssh/ssh_host_ed25519_key.pub')"
+[ "${#HK1}" -gt 30 ] && [ "$HK1" != "$HK0" ] && ok "own host key" || fail "the reinstalled system has the stick's host key, or none"
 if [ -n "$SETUP" ]; then
 r 'cat /home/alice/keep.txt; stat -c "own=%u:%g" /home/alice/keep.txt; id alice; cat /etc/timezone; ls /home | tr "\n" " "' > "$WORK/alice.out"
 grep -q 'alice-keep' "$WORK/alice.out" && grep -q 'own=1000:1000' "$WORK/alice.out" || { cat "$WORK/alice.out"; fail "/home/alice/keep.txt lost or re-owned"; }

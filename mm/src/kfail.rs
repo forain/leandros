@@ -8,6 +8,13 @@
 //! * `size S [K]`: every heap allocation of at least S bytes from that tgid fails (simulated fragmentation), after the first K of
 //!   them (memory that runs out in the middle of a call)
 //! * `order K`: every kernel-class buddy allocation of order >= K from that tgid fails
+//! * `pages`: every such allocation fails, single pages (user memory too) included (`order 0` disarms, like `0`).
+//!   A heap request of up to 32 KiB outside a nofail scope still gets its block when the caches have none: most such callers
+//!   cannot take a null, and without the injection they wait for memory. `nth` and `size` fail those
+//! * `scatter K`: heap requests above 4 KiB of order >= K from that tgid find no contiguous block, as on fragmented memory, and get
+//!   scattered pages (mm::vheap); other buddy allocations of order >= K fail
+//! * `scatterfail N`: the N-th page from now on that a heap block of scattered pages asks for is refused, once (any task; 0: off)
+//! * `pages N`: the next N such allocations fail, memory is not short; reading shows how many are left
 //! * `atomic 1|0`: also fail allocations made in interrupt context while the interrupted task is that tgid
 //!
 //! Probes of the allocator slow path (lane kallocpol). Unlike the modes above, which are injections the slow path
@@ -53,7 +60,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, AtomicU32, Ordering::Relaxed};
 /// `kmem.failinj=1` at boot: the control file exists.
 pub static ENABLED: AtomicBool = AtomicBool::new(false);
 pub static ARMED: AtomicBool = AtomicBool::new(false);
-static MODE: AtomicU32 = AtomicU32::new(0); // 0 nth, 1 size, 2 order, 3 retry probe, 4 starve probe
+static MODE: AtomicU32 = AtomicU32::new(0); // 0 nth, 1 size, 2 order, 3 retry probe, 4 starve probe, 5 nofail force, 6 scatter
 static TGID: AtomicU32 = AtomicU32::new(0);
 static LEFT: AtomicUsize = AtomicUsize::new(0);
 static SIZE: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -90,6 +97,30 @@ fn injected_slow(size: usize) -> Option<*mut u8> {
     if hit(size, usize::MAX) { Some(core::ptr::null_mut()) } else { None }
 }
 
+/// How the heap serves a request above its size classes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Large { Usual, Contiguous, Scattered }
+
+/// `Usual` unless an injection or a probe is armed for this task.
+#[inline(always)]
+pub fn large(order: usize) -> Large { if ARMED.load(Relaxed) { large_slow(order) } else { Large::Usual } }
+#[cold]
+#[inline(never)]
+fn large_slow(order: usize) -> Large {
+    if tgid() != TGID.load(Relaxed) || crate::atomic_pool::in_irq_context() { return Large::Usual; }
+    match MODE.load(Relaxed) {
+        6 if order >= ORDER.load(Relaxed) => Large::Scattered,
+        6 => Large::Usual,
+        _ => Large::Contiguous,
+    }
+}
+
+static SCATTER_LEFT: AtomicUsize = AtomicUsize::new(0);
+/// Must this page for a block of scattered pages be refused?
+pub fn fail_scatter() -> bool {
+    SCATTER_LEFT.load(Relaxed) != 0 && SCATTER_LEFT.fetch_update(Relaxed, Relaxed, |l| l.checked_sub(1)) == Ok(1)
+}
+
 /// Should this kernel-class buddy allocation of `order` fail now?
 #[inline(always)]
 pub fn fail_order(order: usize) -> bool { ARMED.load(Relaxed) && hit(0, order) }
@@ -99,8 +130,21 @@ pub fn fail_order(order: usize) -> bool { ARMED.load(Relaxed) && hit(0, order) }
 /// OOM killer for an injected failure, as Linux's failslab does.
 #[cold]
 pub fn order_injected(order: usize) -> bool {
-    ARMED.load(Relaxed) && MODE.load(Relaxed) == 2 && order >= ORDER.load(Relaxed)
+    ARMED.load(Relaxed) && matches!(MODE.load(Relaxed), 2 | 6) && order >= ORDER.load(Relaxed)
         && (ATOMIC.load(Relaxed) || !crate::atomic_pool::in_irq_context()) && tgid() == TGID.load(Relaxed)
+}
+
+/// Tasks inside [`let_through`].
+static THROUGH: AtomicUsize = AtomicUsize::new(0);
+/// `pages` mode: run the heap allocation `f` without the refusal. Another task of the same process may slip through meanwhile.
+/// None: not in that mode.
+#[cold]
+pub fn let_through(f: impl FnOnce() -> Option<*mut u8>) -> Option<*mut u8> {
+    if MODE.load(Relaxed) != 2 || ORDER.load(Relaxed) != 0 { return None; }
+    THROUGH.fetch_add(1, Relaxed);
+    let p = f();
+    THROUGH.fetch_sub(1, Relaxed);
+    p
 }
 
 fn note(size: usize, order: usize) {
@@ -129,7 +173,7 @@ fn hit(size: usize, order: usize) -> bool {
         3 => return order != usize::MAX && (order == ORDER.load(Relaxed) || ORDER.load(Relaxed) == usize::MAX) && LEFT.fetch_update(Relaxed, Relaxed, |l| l.checked_sub(1)).is_ok(),
         4 => return order == ORDER.load(Relaxed) && crate::buddy::below_reserve(64),
         5 => return false, // `nofail force`: see `injected_slow`
-        _ => order != usize::MAX && order >= ORDER.load(Relaxed),
+        _ => order != usize::MAX && order >= ORDER.load(Relaxed) && THROUGH.load(Relaxed) == 0,
     };
     if go {
         if m == 0 { ARMED.store(false, Relaxed); }
@@ -441,7 +485,16 @@ fn inject(tg: u32, cmd: &[u8]) -> Result<(), ()> {
         (b"atomic", Some(v)) => { ATOMIC.store(parse_num(v).ok_or(())? != 0, Relaxed); return Ok(()); }
         (b"nth", Some(v)) => (0, parse_num(v).ok_or(())?),
         (b"size", Some(v)) => (1, parse_num(v).ok_or(())?),
+        (b"scatterfail", Some(v)) => { SCATTER_LEFT.store(parse_num(v).ok_or(())?, Relaxed); return Ok(()); }
+        (b"scatter", Some(v)) => (6, parse_num(v).ok_or(())?),
         (b"order", Some(v)) => (2, parse_num(v).ok_or(())?),
+        (b"pages", Some(v)) => { arm_retry(tg, usize::MAX, parse_num(v).ok_or(())?); return Ok(()); }
+        (b"pages", None) => {
+            ARMED.store(false, Relaxed);
+            MODE.store(2, Relaxed); TGID.store(tg, Relaxed); SHOWN.store(0, Relaxed); ORDER.store(0, Relaxed);
+            ARMED.store(true, Relaxed);
+            return Ok(());
+        }
         (v, None) => (0, parse_num(v).ok_or(())?),
         _ => return Err(()),
     };
@@ -462,7 +515,7 @@ pub fn status() -> [usize; 4 + NF] {
     let mut s = [0usize; 4 + NF];
     let on = ARMED.load(Relaxed);
     let m = MODE.load(Relaxed);
-    s[0] = if on && m == 0 { LEFT.load(Relaxed) } else { 0 };
+    s[0] = if on && (m == 0 || m == 3) { LEFT.load(Relaxed) } else { 0 };
     s[1] = if on && m == 1 { SIZE.load(Relaxed) } else { 0 };
     s[2] = if on && m == 2 { ORDER.load(Relaxed) } else { 0 };
     s[3] = LASTLEFT.load(Relaxed);

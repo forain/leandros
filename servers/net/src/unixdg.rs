@@ -24,7 +24,7 @@ pub(super) struct DgMsg {
     /// The sender's bound name as getsockname reports it; empty = unnamed.
     pub from: Vec<u8>,
     pub cred: Ucred,
-    pub fds: Vec<XferFd>,
+    pub fds: FdBatch,
 }
 
 struct Inbox {
@@ -118,11 +118,16 @@ pub(super) fn create(sid: u64, peer: u64) {
 /// The last reference to the address went away: drop the queue (and the fds
 /// it holds) and wake everything parked on it.
 pub(super) fn destroy(sid: u64) {
-    let ib = UNIX_INBOX.lock().remove(&sid);
+    let ib = {
+        let mut m = UNIX_INBOX.lock();
+        let mut ib = m.remove(&sid);
+        for d in ib.iter_mut().flat_map(|ib| ib.q.iter_mut()) { d.fds.unqueued(); }
+        ib
+    };
     if let Some(ib) = ib {
         for m in ib.q {
             wmem_release(m.sender, m.data.len() + DGRAM_OVERHEAD);
-            for x in m.fds { xfer_drop(x); }
+            fds_release(m.fds);
         }
         sched::wake_poll_key(rd_key(sid));
         sched::wake_poll_key(wr_key(sid));
@@ -136,7 +141,7 @@ fn is_full(ib: &Inbox, n: usize) -> bool {
 
 /// Queue `msg` for `dst`. Errors hand the message back (the caller drops
 /// its fds with no lock held).
-fn push(my_sid: u64, dst: u64, msg: DgMsg) -> Result<usize, (i32, DgMsg)> {
+fn push(my_sid: u64, dst: u64, mut msg: DgMsg) -> Result<usize, (i32, DgMsg)> {
     let n = msg.data.len();
     let sender = msg.sender;
     let limit = unix_sndbuf(sender); // takes the options lock: before UNIX_INBOX
@@ -151,6 +156,7 @@ fn push(my_sid: u64, dst: u64, msg: DgMsg) -> Result<usize, (i32, DgMsg)> {
     if !wmem_charge(sender, n + DGRAM_OVERHEAD, limit) { return Err((-11, msg)); }
     ib.charge += n + DGRAM_OVERHEAD;
     ib.seq = ib.seq.wrapping_add(1);
+    msg.fds = msg.fds.queued();
     ib.q.push_back(msg);
     drop(m);
     sched::wake_poll_key(rd_key(dst));
@@ -164,12 +170,13 @@ pub(super) fn pop(sid: u64, peek: bool) -> Pop {
     let Some(ib) = m.get_mut(&sid) else { return Pop::Gone };
     if peek {
         return match ib.q.front() {
-            Some(h) => Pop::Msg(DgMsg { sender: h.sender, data: h.data.clone(), from: h.from.clone(), cred: h.cred, fds: Vec::new() }),
+            Some(h) => Pop::Msg(DgMsg { sender: h.sender, data: h.data.clone(), from: h.from.clone(), cred: h.cred, fds: FdBatch(None) }),
             None => Pop::Empty { shut: ib.shut_rd },
         };
     }
     match ib.q.pop_front() {
-        Some(h) => {
+        Some(mut h) => {
+            h.fds.unqueued();
             ib.charge = ib.charge.saturating_sub(h.data.len() + DGRAM_OVERHEAD);
             ib.seq = ib.seq.wrapping_add(1);
             drop(m);
@@ -279,8 +286,8 @@ pub(super) fn autobind(pid: u32, fd: usize) -> Result<(), i32> {
             if tries > 0x10_0000 { return Err(-98); }
         }
         let Some(idx) = bound.iter().position(|b| !b.in_use) else { return Err(-12) };
-        bound[idx] = BoundPath { in_use: true, path: pbytes, path_len: 6, sock_id, is_abstract: true,
-                                 sock_type: SOCK_DGRAM as u8, netns: nsid, refs: 1,
+        bound[idx] = BoundPath { in_use: true, path: pbytes, path_len: 6, sock_id, shut: 0, is_abstract: true,
+                                 sock_type: SOCK_DGRAM as u8, listening: false, cred: PeerId::NONE, netns: nsid, refs: 1,
                                  _owner_pid: pid, _owner_sock: slot };
         idx
     };
@@ -339,9 +346,7 @@ pub(super) fn getpeername(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usi
 /// shutdown() of a datagram socket (bound or not): the UDP-style bits.
 pub(super) fn shutdown(e: &SockEntry, how: usize) -> Message {
     let bits = match how { SHUT_RD => SHUT_RD_BIT, SHUT_WR => SHUT_WR_BIT, _ => SHUT_RD_BIT | SHUT_WR_BIT };
-    let mut o = sock_opts(e.ofd);
-    o.shut |= bits;
-    set_sock_opts(e.ofd, o);
+    set_shut(e.ofd, |b| b | bits);
     if bits & SHUT_RD_BIT != 0 {
         let (sid, _) = my_name(e);
         if sid != 0 {
@@ -397,10 +402,14 @@ fn send_data(pid: u32, fd: usize, e: &SockEntry, data: Vec<u8>, name: Option<(us
     let me = sock_entry(pid, fd).unwrap_or_else(|| e.clone());
     let (my_sid, from) = my_name(&me);
     let cred = explicit.unwrap_or(Ucred { pid, uid: sched::ruid_of(pid), gid: sched::rgid_of(pid) });
+    let fds = match FdBatch::new(pid, fds) {
+        Ok(b) => b,
+        Err((er, fds)) => { drop_fds(fds); return err_reply(er); }
+    };
     match push(my_sid, dst, DgMsg { sender: ofd, data, from, cred, fds }) {
         Ok(n) => val_reply(n as u64),
         Err((er, m)) => {
-            drop_fds(m.fds);
+            fds_release(m.fds);
             let mut o = sock_opts(ofd);
             if er == -11 && o.dg_wait != dst {
                 o.dg_wait = dst;
@@ -456,6 +465,7 @@ pub(super) fn sendmsg(pid: u32, fd: usize, e: SockEntry, msghdr_ptr: usize, syn:
     }
     let data = match gather_iovs(iov_ptr, iovcnt, one, |t| t <= UNIX_DGRAM_MAX) { Ok(d) => d, Err(er) => return err_reply(er) };
     let mut batch: Vec<XferFd> = Vec::new();
+    if batch.try_reserve_exact(nfd).is_err() { return err_reply(-12); }
     for i in 0..nfd {
         match xfer_export(pid, fd_nums[i] as usize) {
             Some(tf) => batch.push(tf),
@@ -472,13 +482,13 @@ pub(super) fn recv(sid: u64, buf_ptr: usize, len: usize, addr_ptr: usize, addrle
     match pop(sid, peek) {
         Pop::Msg(m) => {
             let n = m.data.len().min(len);
-            if n > 0 && !dcopy_out(buf_ptr, &m.data[..n]) { drop_fds(m.fds); return err_reply(-14); }
+            if n > 0 && !dcopy_out(buf_ptr, &m.data[..n]) { fds_release(m.fds); return err_reply(-14); }
             if addr_ptr != 0 && addrlen_ptr != 0 {
                 if m.from.is_empty() { wr_user(addrlen_ptr, 0u32); }
                 else { put_sockaddr_un(addr_ptr, addrlen_ptr, &m.from); }
             }
             let full = m.data.len();
-            drop_fds(m.fds);
+            fds_release(m.fds);
             val_reply((if flags & MSG_TRUNC as usize != 0 { full } else { n }) as u64)
         }
         Pop::Empty { shut: true } => val_reply(0),
@@ -508,7 +518,7 @@ pub(super) fn recvmsg(pid: u32, e: &SockEntry, sid: u64, msghdr_ptr: usize, syn:
     for &(b, l) in iovs.iter() {
         if off >= full { break; }
         let k = l.min(full - off);
-        if k > 0 && !ucopy_out(b, &m.data[off..off + k]) { drop_fds(m.fds); return err_reply(-14); }
+        if k > 0 && !ucopy_out(b, &m.data[off..off + k]) { fds_release(m.fds); return err_reply(-14); }
         off += k;
     }
     if !syn {
@@ -518,7 +528,7 @@ pub(super) fn recvmsg(pid: u32, e: &SockEntry, sid: u64, msghdr_ptr: usize, syn:
         }
     }
     let cred = if sock_opts(e.ofd).passcred { Some(m.cred) } else { None };
-    let fds = if m.fds.is_empty() { None } else { Some(m.fds) };
+    let fds = if m.fds.is_empty() { None } else { Some(m.fds.into_vec()) };
     let (ctrl_written, ctrunc) = deliver_scm(pid, fds, cred, ctrl_ptr, ctrl_cap, flags);
     let truncated = full > off;
     let mflags = (if truncated { MSG_TRUNC } else { 0 }) | (if ctrunc { MSG_CTRUNC } else { 0 });
@@ -548,27 +558,29 @@ pub(super) fn handle_sendmsg(pid: u32, msg: &Message) -> Option<Message> {
     Some(sendmsg(pid, fd, e, mh, false, None, iov, cnt, &ctrl, unix_addr_arg(msg, 6)))
 }
 
-/// GC view of the inboxes: for each bound datagram socket (by `BoundPath`
-/// index) the graph nodes of the sockets queued as SCM_RIGHTS in its inbox.
-/// Caller holds BOUND_PATHS (passed in); UNIX_INBOX is the innermost lock.
-pub(super) fn gc_edges(bp: &[BoundPath]) -> Vec<(usize, Vec<usize>)> {
-    let m = UNIX_INBOX.lock();
-    let mut out = Vec::new();
-    for (bi, b) in bp.iter().enumerate() {
-        if !b.in_use { continue; }
-        let Some(ib) = m.get(&b.sock_id) else { continue };
-        let t: Vec<usize> = ib.q.iter().flat_map(|d| d.fds.iter()).filter_map(gc_target).collect();
-        if !t.is_empty() { out.push((bi, t)); }
-    }
-    out
-}
+/// The inboxes as the collector sees them, locked. Caller holds BOUND_PATHS;
+/// UNIX_INBOX is the innermost lock.
+pub(super) struct GcInboxes(spin::MutexGuard<'static, BTreeMap<u64, Inbox>>);
 
-/// Lift every queued fd out of the inbox of `sid` (the GC found it
-/// unreachable). The datagrams stay, without their descriptors.
-pub(super) fn gc_take(sid: u64) -> Vec<XferFd> {
-    let mut out = Vec::new();
-    if let Some(ib) = UNIX_INBOX.lock().get_mut(&sid) {
-        for d in ib.q.iter_mut() { out.append(&mut d.fds); }
+impl GcInboxes {
+    pub(super) fn lock() -> Self { Self(UNIX_INBOX.lock()) }
+
+    /// The graph nodes of the sockets queued as SCM_RIGHTS in the inbox of `sid`.
+    pub(super) fn each(&self, sid: u64, f: impl FnMut(usize)) {
+        if let Some(ib) = self.0.get(&sid) { ib.q.iter().flat_map(|d| d.fds.iter()).filter_map(gc_target).for_each(f); }
     }
-    out
+
+    /// Lift the queued fds out of the inbox of `sid` (the GC found it
+    /// unreachable) into `out` from `k` on; false when it is full. The
+    /// datagrams stay, without their descriptors.
+    pub(super) fn take(&mut self, sid: u64, out: &mut [FdBatch], k: &mut usize) -> bool {
+        let Some(ib) = self.0.get_mut(&sid) else { return true };
+        for d in ib.q.iter_mut().filter(|d| !d.fds.is_empty()) {
+            if *k == out.len() { return false; }
+            d.fds.unqueued();
+            out[*k] = core::mem::take(&mut d.fds);
+            *k += 1;
+        }
+        true
+    }
 }

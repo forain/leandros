@@ -1,4 +1,4 @@
-# XFS test images and Linux oracles (design: orch/designs/xfs.md, stage G0)
+# XFS test images and Linux oracles (stage G0)
 
 Images are made with Linux `mkfs.xfs` and populated/dirtied with Linux loop mounts (sudo,
 own images only; never a device, never the real /data). Linux and xfsprogs are oracles only.
@@ -10,15 +10,30 @@ own images only; never a device, never the real /data). Linux and xfsprogs are o
   reflinks, specials, bigtime extremes), clean unmount.
 - `dirty.sh IMG [seed] [ops]` concurrent random workload then `shutdown -f`: dirty log.
 - `oracle.sh version|repair|logstate|dump|log|tree|replay|all IMG [OUTDIR]`
+- The crash suites unmount through `xfs_umount` (`lib.sh`: waits until the image's loop device is released) and check through
+  `xfs_repair_n`; when repair finds something, `IMAGE.evidence.txt` holds the loop devices, the mounts, the kernel's messages of
+  that mount, a second run and whether the image changed between the two.
 - `factory.sh [NDIRTY]` end to end (XFS_XL=1 adds xl).
 
 Images go to `$XFS_IMG_DIR` (default `$XFSIMG`, the variable of the run-leandros suites, else `~/xfsimg`), never into the repo. Not done here:
-aged images, Linux KVM guest and XFS_DEBUG kernel, `xmeta` (needs the user's OK for the freeze).
+`xmeta` (needs the user's OK for the freeze).
+
+### Debug guest and aged images
+
+- `dbgguest.sh kernel SRC` builds a Linux kernel with `CONFIG_XFS_DEBUG` and `CONFIG_XFS_ONLINE_SCRUB` from a source tree outside
+  the repo; `dbgguest.sh check IMG` (or `oracle.sh debug IMG`) boots it in KVM over a copy of the image: mount with replay,
+  `xfs_scrub -n`, unmount, then `xfs_repair -n`. Any XFS assertion, WARN, corruption message or finding fails.
+  `dbgguest.sh selftest` checks the judge of the guest's log without a guest.
+- `ageimg.sh tools SRC` builds `fsstress` and `fsx` from an upstream xfstests checkout outside the repo; `ageimg.sh age xs OUT [SEED]`
+  makes an aged clean image, `ageimg.sh dirty IMG OUT [SEED]` a dirty one by SIGKILLing the guest inside fsstress.
+- Kernel, tools, initramfs and logs live in `$XFS_ORACLE_DIR` (default `$XFS_IMG_DIR/oracle`).
 
 `fmt-test.sh` runs the `lib/xfs-core` host tests (on-disk format crate, lane xfsfmt): every
 structure of `xs`/`xm`/xdirty parsed and CRC-verified, fields cross-checked against `xfs_db`
 print output, the whole directory tree/attrs/symlinks/parent pointers/rmap against the Linux
-mount manifest, plus corrupt-CRC / misplaced-block / unknown-feature refusals.
+mount manifest, plus corrupt-CRC / misplaced-block / unknown-feature refusals. `--test damaged` needs no image: volumes made in
+memory with right checksums and wrong contents must be refused after few reads and with little memory (the write library has the
+same in `lib/xfs-log/tests/damaged.rs`, on `xs.img`).
 
 ## Log parser and in-memory replay (lane xfslogrd, `lib/xfs-log`)
 
@@ -120,7 +135,7 @@ whether a device has a volatile cache at all.
   next one. Intent ids increase, so intents reach the log in creation order. An intent holds the AIL
   tail until its done item is checkpointed. `buf_inval` logs cancel items for freed tree blocks;
   `log_inode_fork` logs the data fork extent list (ILOG_DEXT) until the inode is home.
-- Review fixes (lane xfsalloc2, review `orch/designs/xfsalloc-review.md`): MF1 busy extents: `free_now` marks the
+- Review fixes (lane xfsalloc2): MF1 busy extents: `free_now` marks the
   freed range busy (per transaction, moved to the log at commit, cleared when `log_force` made a checkpoint
   durable); `pick` trims busy blocks off the candidate record, the AGFL refill skips them, and when that leaves
   nothing and committed frees are not durable yet the log is forced and the pick retried. MF2: after the intents'
@@ -297,7 +312,7 @@ replay order and pointer-only inode bufs, no ICREATE LSN guard, all-ones block L
 ## Hostile input (lane xfsharden)
 
 `servers/xfs` is linked into the kernel (panic = abort) and `xfs.dirty=recover` is the default, so every field of a
-dirty log is untrusted input. Review: `orch/designs/xfsint-review2.md` (M1-M5, T1-T7) and `xfsint-review.md` (MF1).
+dirty log is untrusted input.
 
 What the recovery now guarantees (`lib/xfs-log`: log.rs, items.rs, replay.rs):
 - Record headers: `h_len` and `h_size` <= 256 KiB, sizes in u64 math, fallible allocation, the log must lie inside the
@@ -413,24 +428,35 @@ unbroken.
 - bmbt blocks in the rmapbt: adjacent records of one owner with the bmbt flag are merged (and split on partial unmap) without
   a file offset; `xfs_repair -n` reports "Incorrect reverse-mapping ... len 2" otherwise.
 
-## Directories and namespace operations (lane xfsdir, `lib/xfs-log/src/{dir,ns}.rs`)
+## Directories and namespace operations (lane xfsdir, `lib/xfs-log/src/{dir,dirnode,da,ns}.rs`)
 
 `Dir` (dir2 in core: entries per data block with their offsets, leaf tables rebuilt from them) is loaded from the
 buffer cache, mutated by `add`/`remove`/`replace`/`set_parent` (which pick the form: short form when the entries fit
 the inode's data fork, block form when they fit one block with its leaf table, else the leaf form with one leaf1 block
-and a best-free table) and written back by `dir_store` in the caller's transaction (blocks allocated/freed through
+and a best-free table, and the node form when that table outgrows its block) and written back by `dir_store` in the caller's transaction (blocks allocated/freed through
 bmap, freed blocks cancelled, only changed byte ranges logged, short-form bytes logged as ILOG_DDATA). `ns.rs` has the
 operations; every one plans first so a refusal changes nothing, takes all AG locks in ascending order up front, and
 keeps Linux's link counts (dir = 2 + subdirectories). `inactivate` is two transactions like Linux's: blocks freed while
 the inode is still on the AGI unlinked list, then off the list and freed.
 
+The node form (`dirnode.rs`, over the da btree of `da.rs`) is the only one not loaded as a whole: a lookup, an add or a
+removal reads the tree path, one data block and the free index, edits copies of them, and `node_store` logs the 128-byte
+chunks that differ. Our removals leave no stale leaf entries; those of Linux go when their leaf block changes. A directory
+goes back to the leaf form when its table fits with a quarter of the block to spare. Directories with a btree format data
+fork are written too.
+
 - `dirimg.sh OUT [xg]`: base image, 4 KiB blocks, no parent pointers (mkimg kind `xg`), Linux-made short/block/leaf
   directories, a symlink and a fifo. (mkfs.xfs refuses directory blocks below 4 KiB, so 1 KiB-block images have
-  dirblklog 2, which the writer refuses.)
-- `xfsdir-test.sh [N] [JOBS] [SEED]`: cargo tests (`tests/dir.rs`: form transitions both ways, node-form refusal leaves the
-  log usable, error cases) + the crash matrix of the xfsinode lane applied to the workload of `examples/xfsdir.rs`
+  dirblklog 2, which the writer refuses.) `dirnodeimg.sh OUT [N]`: a node-form directory made by mkfs.xfs from a protofile.
+- `xfsnames-test.sh [RUNS] [ROUNDS]` (no root): the kernel's XFS server with many threads on one read-write mount (`servers/xfs/tests/names.rs`,
+  feature `host`: disks in memory, `src/kenv_host.rs`): changes, lookups, listings, opens and syncs at once, `rm -r` of a large
+  directory, a change beside a sync, unlinked open files; each test ends with `xfs_repair -n` and a second mount of the result. The old order of
+  noting a change, an open that ignores the generation, a lookup that does not start over and a listing that stops when the
+  directory shrinks are each caught.
+- `xfsdir-test.sh [N] [JOBS] [SEED]`: cargo tests (`tests/dir.rs`: form transitions both ways up to the node form, 1000
+  names of one hash, a node-form directory made by mkfs.xfs, error cases) + the crash matrix of the xfsinode lane applied to the workload of `examples/xfsdir.rs`
   (grow, mixed, drain; scenarios big = one directory driven through every form and back, tiny = constant log tail pushing,
-  keep = the tree stays and only inactivations finish). Checks per case: our replay = a tree state at or after the last durable
+  keep = the tree stays and only inactivations finish, node = one directory of more than 5000 entries). Checks per case: our replay = a tree state at or after the last durable
   operation (paths, inodes, types, link counts read by xfs-core), Linux replays, `find` on the live mount == our reader, repair -n
   clean, no leaked inode, counters == xfs_db; clean unmounts mount clean. `XFSDIR_BREAK_CHECK=1` runs broken variants.
 - Not caught: the missing cancel item of a freed directory block (break 3 was removed): needs a workload that reuses a freed
@@ -514,3 +540,7 @@ errno per line (documented differences are written in the script as `=> LINUX/OU
 xfs-core does, `xfs_repair -n` clean. N seeded workloads with a crash at a random log write are replayed by this crate
 (replay, then replay + reclaim of the unlinked lists) and by Linux; clean-unmount seeds must mount without replay.
 `XFSNS_BREAK=1` (no unlinked list) must be caught.
+
+`xfsext-test.sh`: files with a huge number of extents. The host tests `extedit` and `extstore` (skipped without an image) and the
+reservation tests of `src/bmap.rs` on an image made with an `mkfs.xfs` prototype file (no mount, no root); then `xfs_repair -n`
+of the image with the edited file, of the same file cut short, and of a volume after such a file was removed.

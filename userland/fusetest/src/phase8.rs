@@ -24,12 +24,13 @@ unsafe fn ovl_syncfs(opts: &[u8]) -> isize {
 pub(super) const RELEASED: &[u8] = b"/tmp/fuse-released\0";
 
 /// A daemon whose root holds the files "hang" (node 2: its OPEN is never answered), "rhang" (3: its READs are never
-/// answered) and "stream" (4: the same, opened with FOPEN_STREAM; WRITEs are answered). A RELEASE of 3 or 4 leaves the
-/// file `RELEASED`.
-pub(super) unsafe fn daemon8(fd: i32) -> ! {
+/// answered), "stream" (4: the same, opened with FOPEN_STREAM; WRITEs are answered) and "page" (5: like 3, but a page
+/// long, so that a mapping of it has something to wait for) and "trunc" (6: only an OPEN with O_TRUNC is never answered). A
+/// RELEASE of 3 to 6 leaves the file `RELEASED`. `init`: the flags the daemon answers INIT with.
+pub(super) unsafe fn daemon8(fd: i32, init: u32) -> ! {
     static mut REQ: [u8; 70000] = [0; 70000];
     static mut OUT: [u8; 256] = [0; 256];
-    let at = |b: &mut [u8], n: u64| { p64(b, 0, n); p32(b, 60, if n == 1 { 0o040755 } else { 0o100644 }); p32(b, 64, 1); p32(b, 80, 4096); };
+    let at = |b: &mut [u8], n: u64| { p64(b, 0, n); p64(b, 8, if n == 5 { 4096 } else { 0 }); p32(b, 60, if n == 1 { 0o040755 } else { 0o100644 }); p32(b, 64, 1); p32(b, 80, 4096); };
     loop {
         let n = read(fd, (&raw mut REQ).cast::<u8>(), 70000);
         if n < 40 { exit(0); }
@@ -39,11 +40,11 @@ pub(super) unsafe fn daemon8(fd: i32) -> ! {
         for x in out.iter_mut() { *x = 0; }
         let (mut err, mut blen) = (0i32, 0usize);
         match op {
-            26 => { p32(&mut out[16..], 0, 7); p32(&mut out[16..], 4, 31); p32(&mut out[16..], 8, 65536); p32(&mut out[16..], 20, 65536); blen = 64; }
+            26 => { p32(&mut out[16..], 0, 7); p32(&mut out[16..], 4, 31); p32(&mut out[16..], 8, 65536); p32(&mut out[16..], 12, init); p32(&mut out[16..], 20, 65536); blen = 64; }
             2 | 36 | 42 => continue,
-            1 => if let (1, Some(i)) = (node, [&b"hang\0"[..], b"rhang\0", b"stream\0"].iter().position(|x| *x == &rq[40..])) { p64(&mut out[16..], 0, 2 + i as u64); p64(&mut out[16..], 16, 1000); p64(&mut out[16..], 24, 1000); at(&mut out[56..], 2 + i as u64); blen = 128; } else { err = -2; },
+            1 => if let (1, Some(i)) = (node, [&b"hang\0"[..], b"rhang\0", b"stream\0", b"page\0", b"trunc\0"].iter().position(|x| *x == &rq[40..])) { p64(&mut out[16..], 0, 2 + i as u64); p64(&mut out[16..], 16, 1000); p64(&mut out[16..], 24, 1000); at(&mut out[56..], 2 + i as u64); blen = 128; } else { err = -2; },
             3 => { p64(&mut out[16..], 0, 1000); at(&mut out[32..], node); blen = 104; }
-            14 if node == 2 => continue,
+            14 if node == 2 || node == 6 && u32at(rq, 40) & O_TRUNC as u32 != 0 => continue,
             15 => continue,
             16 => { p32(&mut out[16..], 0, u32at(rq, 40 + 16)); blen = 8; }
             14 if node >= 3 => { p64(&mut out[16..], 0, 1); p32(&mut out[16..], 8, if node == 4 { 1 | 16 } else { 1 }); blen = 16; }
@@ -72,7 +73,7 @@ unsafe fn umount_with_hung_lower(name: &[u8], how: i32) {
     mkdir(M8.as_ptr(), 0o755);
     let fd = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
     let dp = fork();
-    if dp == 0 { daemon8(fd); }
+    if dp == 0 { daemon8(fd, 0); }
     let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
     opts[3] = b'0' + (fd / 100 % 10) as u8; opts[4] = b'0' + (fd / 10 % 10) as u8; opts[5] = b'0' + (fd % 10) as u8;
     let m = mount(b"hang8\0".as_ptr(), M8.as_ptr(), b"fuse.hang8\0".as_ptr(), 0, opts.as_ptr());

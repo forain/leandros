@@ -7,7 +7,7 @@ samples taken since the previous read: `cpu tgid pid sc mode pc` (mode `u` user,
 masked): use `/proc/sysstat` for the user/kernel split and pcsample for where user time goes.
 
 `scripts/pcprof.py` symbolises a capture on the host from the binaries in the build output
-(`ports/firefox/out/<arch>` etc. mirrors the guest root) and the `/proc/<pid>/maps` captured at
+(any directory that mirrors the guest root) and the `/proc/<pid>/maps` captured at
 the same time:
 
 ```sh
@@ -16,7 +16,7 @@ cat /proc/pcsample >/dev/null; sleep 15; cat /proc/pcsample > /tmp/pcs.txt
 for p in $(ls /proc); do [ -r /proc/$p/maps ] && { echo "=== MAPS $p"; cat /proc/$p/maps; }; done >> /tmp/pcs.txt
 cat /tmp/pcs.txt
 # on the host:
-scripts/pcprof.py post.txt --root ports/firefox/out/aarch64 --tgid <content pid> --bucket 0x1000 --disasm 4
+scripts/pcprof.py post.txt --root <guest root copy> --tgid <content pid> --bucket 0x1000 --disasm 4
 ```
 
 It prints samples per thread and mode, per mapped file, the hottest symbols and addresses and
@@ -33,3 +33,19 @@ per `requestAnimationFrame`, `console.log("CANVASPERF fps=N")` each second. Run 
 the FPS lines land in `ff.log`, and `canvasperf-post.sh` writes them to `/tmp/canvasperf.txt` in the guest
 and prints them, so they are in `post.txt` (the guest has no sed/awk: average the last 8 samples on the host).
 x86_64 KVM guest, virgl, 2026-12-03 (lane conwriters): ~7.5 fps steady (7.1-7.9; 3-6.5 in the first 5 s).
+
+## Slower code, or only code that lies elsewhere
+
+A change moves every function behind it. A hot loop that then crosses a cache or fetch line can be some percent slower or
+faster although nobody touched it, and in opposite directions on different processors. `scripts/speed-control.py` makes the
+control that tells the two apart: the base's code, linked so that each function lies where the new kernel has it.
+
+```
+python3 scripts/speed-control.py x86_64 <base kernel> <new kernel> <checkout of the base>   # rewrites its linkers/x86_64.ld
+# build that checkout as usual, then measure it against the new kernel
+python3 scripts/speed-control.py --check <base kernel> <new kernel> <control kernel>
+```
+
+The kernels are the unstripped files `target/final-<arch>/kernel`. What the new kernel loses to the base but not to the
+control comes from where the code lies. All three must be built on the same kind of host. Only the kernel of the disk image is
+placed, not the direct-boot kernel. The rewritten linker script is thrown away and never merged.

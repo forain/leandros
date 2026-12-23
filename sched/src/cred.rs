@@ -1,9 +1,9 @@
 //! Credential-based permission checks — Linux credentials(7), kill(2),
 //! setpgid(2), setreuid(2), setpriority(2), setrlimit(2), sched_setscheduler(2).
 //!
-//! There are no capability sets: root (euid 0) holds every capability and
-//! everyone else holds none, so "CAP_KILL", "CAP_SYS_NICE", … all read
-//! `euid == 0` here.
+//! "CAP_KILL", "CAP_SYS_NICE", … are the caller's effective capabilities
+//! ([`crate::caps`]): over the target's user namespace (`cap_over`), or in the
+//! initial one (`host_cap`).
 //!
 //! Every check runs under one RUN_QUEUE hold together with the lookup of the
 //! target, so the answer cannot go stale between "may I?" and "do it" for the
@@ -14,7 +14,7 @@
 //! subject to these checks — exactly as in-kernel `send_sig` is not on Linux.
 
 use crate::task::{self, Pid, Task, TaskState};
-use crate::{runqueue, RUN_QUEUE, current_pid, deliver_signal, deliver_signal_process, init_pid};
+use crate::{runqueue, RUN_QUEUE, current_pid, deliver_process_when, deliver_thread_when, init_pid};
 
 const EPERM: isize = -1;
 const ESRCH: isize = -3;
@@ -30,17 +30,43 @@ struct Caller { tgid: Pid, sid: Pid, uid: u32, euid: u32, gid: u32, pidns: crate
     /// `caps::ns_capable_in` cannot be called).
     cns: crate::ns::NsId, caps: u64 }
 
-fn caller(rq: &runqueue::RunQueue) -> Option<Caller> {
-    rq.find_pid(current_pid()).map(|t| Caller {
+fn caller(rq: &runqueue::RunQueue) -> Option<Caller> { rq.find_pid(current_pid()).map(who) }
+
+fn who(t: &Task) -> Caller {
+    Caller {
         tgid: t.tgid, sid: t.sid,
         uid: t.uid, euid: t.euid, gid: t.gid, pidns: t.pidns.id(),
         cns: t.userns.id(), caps: t.caps[0],
-    })
+    }
+}
+
+/// A thread or process that is ending, as the sender of the PR_SET_PDEATHSIG signals of its children.
+pub(crate) struct Dying(Caller);
+
+impl Dying {
+    /// `pid` itself, or the thread that ends it.
+    pub fn of(rq: &runqueue::RunQueue, pid: Pid) -> Option<Dying> { rq.find_pid(pid).map(who).or_else(|| caller(rq)).map(Dying) }
+    /// May it send `sig` to the process of leader `t` (Linux group_send_sig_info)?
+    pub fn may(&self, t: &Task, sig: u32) -> bool { may_signal(&self.0, t, sig) && !crate::pidns::init_drops(self.0.pidns, t, sig) }
+    pub fn info(&self, tn: crate::ns::NsId) -> task::SigInfo {
+        crate::pidns::fix_info(task::SigInfo::user(self.0.tgid, self.0.uid), tn, self.0.pidns)
+    }
+}
+
+/// Whether `c` may (still) send `sig` to process `pid`, in the hold in which the signal is posted.
+fn ok_now(rq: &runqueue::RunQueue, c: &Caller, pid: Pid, sig: u32) -> isize {
+    rq.find_pid(pid).map_or(ESRCH, |t| ok_for(c, t, sig))
+}
+fn ok_for(c: &Caller, t: &Task, sig: u32) -> isize {
+    // Not visible to the caller, or an init that ignores the signal: then it is not the process that was looked up.
+    if !crate::pidns::is_ancestor_or_eq(c.pidns, t.pidns.id()) || crate::pidns::init_drops(c.pidns, t, sig) { return ESRCH; }
+    if may_signal(c, t, sig) { 0 } else { EPERM }
 }
 
 const CAP_KILL: u32 = 5;
 const CAP_SYS_PTRACE: u32 = 19;
 const CAP_SYS_NICE: u32 = 23;
+const CAP_SYS_RESOURCE: u32 = 24;
 
 /// Linux `ns_capable(target->cred->user_ns, cap)` for the caller snapshot: host root, or the cap
 /// in the caller's own namespace when it is the TARGET's namespace or an ancestor of it (or the
@@ -62,6 +88,29 @@ fn may_signal(c: &Caller, t: &Task, sig: u32) -> bool {
     sig == SIGCONT && t.sid == c.sid
 }
 
+/// Who pays for a place in a table of all users ([`crate::share`]) that the calling task takes: its real user, or for a task in a
+/// user namespace the creator of the outermost one, so that a range of subordinate ids gives no more shares. Takes no lock of
+/// the scheduler. Before the first task, and with the credential snapshots switched off, the kernel pays.
+pub fn payer() -> crate::share::Payer { payer_and_owner().0 }
+
+/// [`payer`], and with one look the user and group that a new object of the calling task belongs to (its fsuid and fsgid).
+/// None for the owner: the task runs with a borrowed credential, or has no published one.
+pub fn payer_and_owner() -> (crate::share::Payer, Option<(u32, u32)>) {
+    const LIFTS: u64 = 1 << crate::caps::CAP_SYS_ADMIN | 1 << crate::caps::CAP_SYS_RESOURCE;
+    let (uid, ns, caps, owner) = crate::fsctx::with_current(|d| (d.cred.ruid, d.cred.userns, d.cred.caps[0],
+        if d.borrows() { None } else { Some((d.cred.fsuid, d.cred.fsgid)) })).unwrap_or((0, 0, LIFTS, None));
+    (payer_of(uid, ns, caps & LIFTS != 0), owner)
+}
+
+fn payer_of(uid: u32, mut ns: crate::ns::NsId, lifts: bool) -> crate::share::Payer {
+    if ns == 0 { return crate::share::Payer { uid, privileged: lifts }; }
+    loop {
+        let up = crate::ns::parent(ns);
+        if up == 0 { return crate::share::Payer { uid: crate::ns::owner(ns).0, privileged: false }; }
+        ns = up;
+    }
+}
+
 /// Permission and existence check for a process-directed signal (`kill(pid)`,
 /// `rt_sigqueueinfo`). 0 = allowed, else -ESRCH / -EPERM. `sig == 0` (the
 /// existence probe) is checked like any other signal, as on Linux.
@@ -72,41 +121,42 @@ const DROPPED: isize = isize::MIN;
 
 /// `kill_check` plus the target's pid namespace and the caller's (for `si_pid`).
 /// A target outside the caller's namespace subtree does not exist (ESRCH).
-fn kill_check_ns(tgid: Pid, sig: u32) -> (isize, crate::ns::NsId, crate::ns::NsId) {
+fn kill_check_ns(tgid: Pid, sig: u32) -> (isize, crate::ns::NsId, Option<Caller>) {
     let rq = RUN_QUEUE.lock();
-    let c = match caller(&rq) { Some(c) => c, None => return (ESRCH, 0, 0) };
+    let c = match caller(&rq) { Some(c) => c, None => return (ESRCH, 0, None) };
     match rq.find_pid(tgid) {
         Some(t) if t.pid == t.tgid && !crate::reaped_zombie(t) => {
             let tn = t.pidns.id();
-            if !crate::pidns::is_ancestor_or_eq(c.pidns, tn) { return (ESRCH, tn, c.pidns); }
+            if !crate::pidns::is_ancestor_or_eq(c.pidns, tn) { return (ESRCH, tn, None); }
             let r = if may_signal(&c, t, sig) { 0 } else { EPERM };
             // A namespace init without a handler ignores this signal: dropped, success.
-            if r == 0 && sig != 0 && crate::pidns::init_drops(c.pidns, t, sig) { return (DROPPED, tn, c.pidns); }
-            (r, tn, c.pidns)
+            if r == 0 && sig != 0 && crate::pidns::init_drops(c.pidns, t, sig) { return (DROPPED, tn, None); }
+            (r, tn, Some(c))
         }
         // A zombie whose slot is already recycled (lane exitorder): Linux
         // kill() succeeds on an unreaped zombie and the signal is dropped.
-        None if crate::absent_zombie(tgid) => (DROPPED, 0, c.pidns),
-        _ => (ESRCH, 0, c.pidns),
+        None if crate::absent_zombie(tgid) => (DROPPED, 0, None),
+        _ => (ESRCH, 0, None),
     }
 }
 
 /// `kill(pid > 0, sig)`.
 pub fn kill_process(tgid: Pid, sig: u32, info: task::SigInfo) -> isize {
-    let (r, tn, sn) = kill_check_ns(tgid, sig);
+    let (r, tn, c) = kill_check_ns(tgid, sig);
     if r == DROPPED { return 0; }
     if r != 0 || sig == 0 { return r; }
-    deliver_signal_process(tgid, sig, crate::pidns::fix_info(info, tn, sn))
+    let Some(c) = c else { return ESRCH };
+    deliver_process_when(tgid, sig, crate::pidns::fix_info(info, tn, c.pidns), |rq| ok_now(rq, &c, tgid, sig))
 }
 
 /// `tkill(tid)` / `tgkill(tgid, tid)` (`tgid == None` for tkill): the thread
 /// must exist (and belong to `tgid`), then the usual kill permission against
 /// its process. Signal 0 stops after the checks.
 pub fn kill_thread(tgid: Option<Pid>, tid: Pid, sig: u32, info: task::SigInfo) -> isize {
-    let (tn, sn);
+    let (tn, c, group);
     {
         let rq = RUN_QUEUE.lock();
-        let c = match caller(&rq) { Some(c) => c, None => return ESRCH };
+        c = match caller(&rq) { Some(c) => c, None => return ESRCH };
         let t = match rq.find_pid(tid) { Some(t) => t, None => return ESRCH };
         if crate::reaped_zombie(t) { return ESRCH; }
         if let Some(g) = tgid { if t.tgid != g { return ESRCH; } }
@@ -115,10 +165,13 @@ pub fn kill_thread(tgid: Option<Pid>, tid: Pid, sig: u32, info: task::SigInfo) -
         if !may_signal(&c, owner, sig) { return EPERM; }
         if sig != 0 && crate::pidns::init_drops(c.pidns, owner, sig) { return 0; }
         tn = t.pidns.id();
-        sn = c.pidns;
+        group = t.tgid;
     }
     if sig == 0 { return 0; }
-    deliver_signal(tid, sig, crate::pidns::fix_info(info, tn, sn))
+    deliver_thread_when(tid, sig, crate::pidns::fix_info(info, tn, c.pidns), |rq| match rq.find_pid(tid) {
+        Some(t) if t.tgid == group => ok_for(&c, rq.find_pid(group).unwrap_or(t), sig),
+        _ => ESRCH,
+    })
 }
 
 /// `kill(-pgid, sig)` / `killpg`: every process in the group the caller may
@@ -130,12 +183,11 @@ pub fn kill_pgrp_checked(pgid: Pid, sig: u32, info: task::SigInfo) -> isize {
     if targets.try_reserve_exact(runqueue::MAX_TASKS).is_err() { return -12; } // ENOMEM
     let mut found = false;
     let mut dropped = false;
-    let sn;
+    let c;
     {
         let rq = RUN_QUEUE.lock();
-        let c = match caller(&rq) { Some(c) => c, None => return ESRCH };
-        sn = c.pidns;
-        for i in rq.live_slots() {
+        c = match caller(&rq) { Some(c) => c, None => return ESRCH };
+        for i in rq.pgrp_slots(pgid) {
             if let Some(t) = rq.get(i) {
                 if t.pgid != pgid || t.pid != t.tgid || crate::reaped_zombie(t) { continue; }
                 if !crate::pidns::is_ancestor_or_eq(c.pidns, t.pidns.id()) { continue; }
@@ -152,7 +204,9 @@ pub fn kill_pgrp_checked(pgid: Pid, sig: u32, info: task::SigInfo) -> isize {
     if targets.is_empty() { return if dropped { 0 } else { EPERM }; }
     if sig != 0 {
         for &(pid, tn) in targets.iter() {
-            let _ = deliver_signal_process(pid, sig, crate::pidns::fix_info(info, tn, sn));
+            let _ = deliver_process_when(pid, sig, crate::pidns::fix_info(info, tn, c.pidns), |rq| {
+                if rq.find_pid(pid).is_some_and(|t| t.pgid != pgid) { ESRCH } else { ok_now(rq, &c, pid, sig) }
+            });
         }
     }
     0
@@ -168,11 +222,10 @@ pub fn kill_all_checked(sig: u32, info: task::SigInfo) -> isize {
     let mut targets: alloc::vec::Vec<(Pid, crate::ns::NsId)> = alloc::vec::Vec::new();
     if targets.try_reserve_exact(runqueue::MAX_TASKS).is_err() { return -12; } // ENOMEM
     let mut count = 0;
-    let sn;
+    let c;
     {
         let rq = RUN_QUEUE.lock();
-        let c = match caller(&rq) { Some(c) => c, None => return ESRCH };
-        sn = c.pidns;
+        c = match caller(&rq) { Some(c) => c, None => return ESRCH };
         for i in rq.live_slots() {
             if let Some(t) = rq.get(i) {
                 if t.pid != t.tgid || t.tgid == init || t.tgid == c.tgid || crate::reaped_zombie(t) { continue; }
@@ -191,7 +244,7 @@ pub fn kill_all_checked(sig: u32, info: task::SigInfo) -> isize {
     if count == 0 { return ESRCH; }
     if sig != 0 {
         for &(pid, tn) in targets.iter() {
-            let _ = deliver_signal_process(pid, sig, crate::pidns::fix_info(info, tn, sn));
+            let _ = deliver_process_when(pid, sig, crate::pidns::fix_info(info, tn, c.pidns), |rq| ok_now(rq, &c, pid, sig));
         }
     }
     0
@@ -239,7 +292,7 @@ pub fn set_pgid_checked(pid_raw: i32, pgid_raw: i32) -> isize {
     if t_sid == t_tgid { return EPERM; } // a session leader cannot move
     if pgid != pid {
         let mut ok = false;
-        for i in rq.live_slots() {
+        for i in rq.pgrp_slots(pgid) {
             if let Some(t) = rq.get(i) {
                 if t.pgid == pgid && t.sid == c.sid { ok = true; break; }
             }
@@ -252,10 +305,11 @@ pub fn set_pgid_checked(pid_raw: i32, pgid_raw: i32) -> isize {
         if !ok { ok = crate::exit_logged_pgid(pgid, c.sid); }
         if !ok { return EPERM; }
     }
-    for i in rq.live_slots() {
+    for i in rq.thread_slots(t_tgid) {
         if let Some(t) = rq.get_mut(i) {
             if t.tgid == t_tgid { t.pgid = pgid; }
         }
+        rq.relink(i);
     }
     0
 }
@@ -391,7 +445,7 @@ pub fn sched_affinity_of(pid: Pid) -> Result<u64, isize> {
 
 /// prlimit64(2) / getrlimit / setrlimit. `pid` 0 = the caller. Reading
 /// another process needs the same real/effective/saved uid AND gid as ours
-/// (Linux `check_prlimit_permission`), or root. A new limit with cur > max
+/// (Linux `check_prlimit_permission`), or CAP_SYS_RESOURCE in its user namespace. A new limit with cur > max
 /// is EINVAL; raising a hard limit is root-only (CAP_SYS_RESOURCE).
 /// Returns the old limit (or the error) — the old value is valid on success.
 pub fn prlimit(pid: Pid, res: usize, new: Option<[u64; 2]>) -> Result<[u64; 2], isize> {
@@ -406,7 +460,7 @@ pub fn prlimit(pid: Pid, res: usize, new: Option<[u64; 2]>) -> Result<[u64; 2], 
     let tgid = if pid == 0 { c.tgid } else {
         match rq.find_pid(pid) {
             Some(t) => {
-                if t.tgid != c.tgid && !cap_over(&c, t, CAP_SYS_PTRACE)
+                if t.tgid != c.tgid && !cap_over(&c, t, CAP_SYS_RESOURCE)
                     && !(c.uid == t.uid && c.uid == t.euid && c.uid == t.suid
                          && c.gid == t.gid && c.gid == t.egid && c.gid == t.sgid) {
                     return Err(EPERM);
@@ -419,7 +473,7 @@ pub fn prlimit(pid: Pid, res: usize, new: Option<[u64; 2]>) -> Result<[u64; 2], 
     let l = match rq.find_pid_mut(tgid) { Some(l) => l, None => return Err(ESRCH) };
     let old = l.rlimits[res];
     if let Some(nl) = new {
-        if nl[1] > old[1] && !host_cap(&c, 24) { return Err(EPERM); }
+        if nl[1] > old[1] && !host_cap(&c, CAP_SYS_RESOURCE) { return Err(EPERM); }
         l.rlimits[res] = nl;
         if res == task::RLIMIT_CPU && nl[0] != task::RLIM_INFINITY {
             super::CPU_RLIMIT_SET.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -491,15 +545,10 @@ pub fn ipc_send_check(owner: Pid) -> isize {
     let rq = RUN_QUEUE.lock();
     let c = match rq.find_pid(current_pid()) { Some(t) => t, None => return EPERM };
     let t = match rq.find_pid(owner) { Some(t) => t, None => return EPERM };
-    if t.tgid == c.tgid { return 0; }
-    if crate::caps::capable_snap(c.userns.id(), c.euid, c.caps[0], t.userns.id(), CAP_SYS_PTRACE) { return 0; }
-    let u = c.euid;
-    let g = c.egid;
-    if t.uid == u && t.euid == u && t.suid == u && t.gid == g && t.egid == g && t.sgid == g {
-        0
-    } else {
-        EPERM
-    }
+    let ids_ok = t.uid == c.euid && t.euid == c.euid && t.suid == c.euid
+              && t.gid == c.egid && t.egid == c.egid && t.sgid == c.egid;
+    // Not the dumpable flag: nothing of the target's memory is read.
+    if t.tgid == c.tgid || ptrace_cap(c, t.userns.id()) || (ids_ok && caps_within(c.caps[0], c, t)) { 0 } else { EPERM }
 }
 
 /// Linux `ns_capable(ns, CAP_SYS_PTRACE)` for the caller `c`: host root, or the cap over `ns`.
@@ -515,47 +564,71 @@ fn ptrace_gate(rq: &runqueue::RunQueue, c: &task::Task, t: &task::Task, ids_ok: 
     leader.dumpable || ptrace_cap(c, leader.mm_userns.id())
 }
 
-/// Linux `__ptrace_may_access(target, PTRACE_MODE_ATTACH_REALCREDS)`, the
-/// check pidfd_getfd(2) applies: the caller's own thread group always; else
-/// the caller's REAL uid must be the target's real, effective and saved uid,
-/// its real gid the target's real, effective and saved gid, and the target
-/// must be dumpable (it has not changed ids or exec'd a set-ID image since its
-/// last ordinary exec). Root (CAP_SYS_PTRACE) passes both. 0 = allowed, else
-/// -EPERM, or -ESRCH for a target that is gone.
-///
-/// The old rule ("same real uid") let a user take descriptors out of a
-/// set-user-ID program it started (real uid = the user, effective = root).
-pub fn ptrace_attach_check(target: Pid) -> isize {
-    let rq = RUN_QUEUE.lock();
-    let c = match rq.find_pid(current_pid()) { Some(t) => t, None => return ESRCH };
-    let t = match rq.find_pid(target) { Some(t) => t, None => return ESRCH };
-    if t.tgid == c.tgid { return 0; }
-    let (u, g) = (c.uid, c.gid);
-    let ids_ok = t.uid == u && t.euid == u && t.suid == u
-              && t.gid == g && t.egid == g && t.sgid == g;
-    if ptrace_gate(&rq, c, t, ids_ok) { 0 } else { EPERM }
+/// The capability rule (Linux `cap_ptrace_access_check`): who looks into `t` gets at everything `t` may do. So `c` is in the
+/// same user namespace and `t`'s permitted capabilities are among `caps`, or it has CAP_SYS_PTRACE in `t`'s user namespace.
+/// Equal ids are not enough: a process inside a namespace has the ids of its user outside.
+fn caps_within(caps: u64, c: &task::Task, t: &task::Task) -> bool {
+    (c.userns.id() == t.userns.id() && t.caps[1] & !caps == 0) || ptrace_cap(c, t.userns.id())
 }
 
-/// Linux `ptrace_may_access(target, PTRACE_MODE_ATTACH_FSCREDS)` (what `lock_trace`, i.e. /proc/<pid>/syscall, asks). Same id and
-/// dumpability rule as the READ mode; the kernel has no Yama, so the two modes differ only in name. 0 = allowed, -EACCES, -ESRCH.
-pub fn ptrace_attach_fscreds_check(caller_pid: Pid, target: Pid) -> isize { ptrace_read_check(caller_pid, target) }
+/// How a process looks into another one (Linux PTRACE_MODE_*). READ and ATTACH differ for Yama only, which is not here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PtraceMode {
+    /// Files of /proc: the filesystem ids and the effective capabilities.
+    ReadFs, AttachFs,
+    /// System calls: the real ids and the permitted capabilities.
+    ReadReal, AttachReal,
+}
+
+/// Linux `__ptrace_may_access`: may `c` look into `t`? The one answer for every way into another process, in the caller's
+/// RUN_QUEUE hold.
+/// - The own thread group: always.
+/// - The caller's uid and gid are the target's real, effective AND saved ones (a set-user-ID program that the caller started
+///   has only the real one), or the caller has CAP_SYS_PTRACE in the target's user namespace.
+/// - The target is dumpable: it hasn't changed ids or executed a set-ID or unreadable image since its last ordinary exec.
+///   Or the caller has CAP_SYS_PTRACE in the user namespace the image belongs to.
+/// - `caps_within`.
+pub(crate) fn may_access(rq: &runqueue::RunQueue, c: &task::Task, t: &task::Task, mode: PtraceMode) -> bool {
+    if t.tgid == c.tgid { return true; }
+    let (u, g, caps) = match mode {
+        PtraceMode::ReadFs | PtraceMode::AttachFs => (c.fsuid, c.fsgid, c.caps[0]),
+        PtraceMode::ReadReal | PtraceMode::AttachReal => (c.uid, c.gid, c.caps[1]),
+    };
+    let ids_ok = t.uid == u && t.euid == u && t.suid == u && t.gid == g && t.egid == g && t.sgid == g;
+    ptrace_gate(rq, c, t, ids_ok) && caps_within(caps, c, t)
+}
+
+/// Linux `ptrace_may_access`: may `caller` look into `target` (both thread ids)? 0, -EPERM, or -ESRCH for a target that is gone.
+pub fn ptrace_may_access(caller: Pid, target: Pid, mode: PtraceMode) -> isize {
+    let rq = RUN_QUEUE.lock();
+    let c = match rq.find_pid(caller) { Some(t) => t, None => return ESRCH };
+    let t = match rq.find_pid(target) { Some(t) => t, None => return ESRCH };
+    if may_access(&rq, c, t, mode) { 0 } else { EPERM }
+}
+
+/// [`ptrace_may_access`] of the calling thread for a system call that takes something out of `target` (pidfd_getfd).
+pub fn ptrace_attach_check(target: Pid) -> isize { ptrace_may_access(current_pid(), target, PtraceMode::AttachReal) }
+
+/// The same for a system call that only looks (setns with a pidfd, get_robust_list).
+pub fn ptrace_read_real_check(target: Pid) -> isize { ptrace_may_access(current_pid(), target, PtraceMode::ReadReal) }
+
+/// [`ptrace_may_access`] for a file of /proc/<target>: 0, -EACCES or -ESRCH.
+pub fn ptrace_read_check(caller: Pid, target: Pid) -> isize { proc_answer(ptrace_may_access(caller, target, PtraceMode::ReadFs)) }
+
+/// The same for what `lock_trace` guards on Linux, /proc/<pid>/syscall.
+pub fn ptrace_attach_fscreds_check(caller: Pid, target: Pid) -> isize { proc_answer(ptrace_may_access(caller, target, PtraceMode::AttachFs)) }
+
+fn proc_answer(r: isize) -> isize { if r == EPERM { EACCES } else { r } }
+
+/// Does someone with the filesystem user id `fsuid`, in the process of thread `who`, have the owner's rights on a file of
+/// /proc/<target>? The owner is the one that stat shows, so root for a target that isn't dumpable. The own process always has
+/// them. Without the capability to override, which the caller looks at.
+pub fn proc_owner_or_self(who: Pid, fsuid: u32, target: Pid) -> bool {
+    crate::tgid_of(who) == crate::tgid_of(target) || proc_dump_owner(target).0 == fsuid
+}
 
 /// True when the calling thread is privileged (euid 0) — the gate for the
 /// Leandros-private debug/bring-up syscalls (SYS_SPAWN, SYS_DBG_SERIAL_WRITE).
 pub fn current_is_root() -> bool {
     RUN_QUEUE.lock().find_pid(current_pid()).map(|t| t.euid == 0 && t.userns.id() == 0).unwrap_or(false)
-}
-
-/// Linux `ptrace_may_access(target, PTRACE_MODE_READ_FSCREDS)`, the gate on opening another
-/// task's /proc/<pid>/ns/*: own thread group; CAP_SYS_PTRACE in the target's user namespace;
-/// else the caller's fsuid/fsgid must equal the target's real, effective and saved ids and the
-/// target must be dumpable. 0 = allowed, -EACCES denied, -ESRCH target gone.
-pub fn ptrace_read_check(caller_pid: Pid, target: Pid) -> isize {
-    let rq = RUN_QUEUE.lock();
-    let c = match rq.find_pid(caller_pid) { Some(t) => t, None => return ESRCH };
-    let t = match rq.find_pid(target) { Some(t) => t, None => return ESRCH };
-    if t.tgid == c.tgid { return 0; }
-    let (u, g) = (c.fsuid, c.fsgid);
-    let ids_ok = t.uid == u && t.euid == u && t.suid == u && t.gid == g && t.egid == g && t.sgid == g;
-    if ptrace_gate(&rq, c, t, ids_ok) { 0 } else { EACCES }
 }

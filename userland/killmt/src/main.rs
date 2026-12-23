@@ -52,6 +52,8 @@
 //! Process-lifetime modes (src/proclife.rs, also run by default, all four as
 //! `killmt N proclife`): exit_settle, exec_kill, exec_exit, exec_state.
 //!
+//! cgroup modes (src/cgroups.rs, by name; all three as `killmt N cgroup`): cg_owner, cg_move, cg_kill.
+//!
 //! Extra modes (by name only): single_sleep / single_spin / single_pipe (one
 //! thread, SIGKILLed), and two memory baselines with no kill at all —
 //!   exec_plain        — a single-threaded child execve()s this binary, which
@@ -74,7 +76,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod fsmark;
 mod proclife;
+mod cgroups;
 
 extern "C" {
     fn fork() -> i32;
@@ -768,12 +772,23 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("--exec-child") { exec_child_main(&args); }
     if args.get(1).map(|s| s.as_str()) == Some("--exec-spin") { proclife::exec_spin_main(&args); }
+    if args.get(1).map(|s| s.as_str()) == Some("--exec-kidwait") { proclife::exec_kidwait_main(&args); }
     if args.get(1).map(|s| s.as_str()) == Some("--exec-state") { proclife::exec_state_main(&args); }
+    if args.get(1).map(|s| s.as_str()) == Some("--own-table") { proclife::own_table_main(&args); }
     if args.get(1).map(|s| s.as_str()) == Some("--exec-plain") {
         let fd: i32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(-1);
         unsafe { write(fd, b"OK\n".as_ptr(), 3); close(fd); _exit(42); }
     }
     let iters: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(100);
+    if let Some(failures) = args.get(2).and_then(|n| cgroups::run(n, iters)) {
+        println!("--- killmt done --- failures={}", failures);
+        unsafe { _exit(failures); }
+    }
+    if args.get(2).map(|s| s.as_str()) == Some("fsmark") {
+        let r = fsmark::run(iters, args.get(3).map_or("/mnt/a", |s| s.as_str()));
+        match &r { Ok(s) => println!("fsmark: PASS ({})", s), Err(e) => println!("fsmark: FAIL {}", e) }
+        unsafe { _exit(r.is_err() as i32); }
+    }
     // Lane proclife's modes run by name, or all three as `proclife`; the
     // default battery runs them after the classic modes.
     let mut extra: Vec<&str> = match args.get(2).map(|s| s.as_str()) {

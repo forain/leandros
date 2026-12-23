@@ -21,8 +21,13 @@ NSLOTS = WINDOW_SIZE // SLOT
 RESERVED_FROM = NSLOTS - 2  # 1022-1023: ktest/testblob
 ALLOW_DEPS = {"nvidia-rm", "netctl-abi", "kmod-abi", "kmod-rt", "kmod-kapi", "kmod-gpu", "spin", "bitflags", "leandros-lib",
               "lock_api", "scopeguard", "kmod-fs", "fscore", "xattr",
-              "fscrc", "xfs-server", "xfs-core", "xfs-log", "fat-server", "fat-core", "fuse-server", "overlay-server", "hevcparse", "kvm"}
+              "fscrc", "xfs-server", "xfs-core", "xfs-log", "fat-server", "fat-core", "ext4-server", "ext4-core", "fuse-server", "overlay-server", "hevcparse", "kvm"}
 FORBIDDEN_CRATES = ["mm", "sched", "drivers", "usb", "kernel", "vfs", "boot", "ipc"]
+# fscore is linked into the kernel and into every file-system module. Its code may exist twice, its writable statics (mount
+# tables, hooks, counters) may not: the module's copy would silently differ from the kernel's.
+# In a v0 name the first crate is the one that defines the symbol. A later fscore is only a type or trait in the path: a static
+# in a module's own `impl InodeOps for ...` is the module's.
+SHARED_STATE = re.compile(r"^(_ZN6fscore|_R(?:N[a-zA-Z]|[MX](?:s[0-9a-zA-Z]*_)?)*C(?:s[0-9a-zA-Z]*_)?6fscore)")
 FLAG_SOFTFLOAT_CHECKED, FLAG_PERMANENT, FLAG_UNLOADABLE = 1, 2, 4
 
 
@@ -126,6 +131,8 @@ def check_lib(arch, crate, spec, archive, nm, extra=()):
             undef.add(sym)
         elif ty not in ("a", "N", "n", "-"):
             defined.add(sym)
+            if ty in "bBdDsS" and SHARED_STATE.match(sym):
+                die("fscore-state", f"the module has its own copy of the fscore static `{sym}`")
             if legacy.match(sym) or v0.match(sym):
                 die("duplicate-global", f"defined symbol `{sym}` belongs to a kernel crate")
     # Foreign archives linked into the module (modules/<name>/link-extra): their definitions satisfy the staticlib's

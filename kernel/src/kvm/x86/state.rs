@@ -53,7 +53,8 @@ pub struct XState {
     pub efer: u64,
     pub apic_base: u64,
     pub xcr0: u64,
-    pub dr: [u64; 4],
+    /// The debug register intercepts are off for the next entry (the guest accessed one): DR0-3 are read back after it.
+    pub dr_open: bool,
     pub tsc_khz: u32,
     /// IA32_TSC_ADJUST (the TSC offset itself lives in the VMCB).
     pub tsc_adjust: u64,
@@ -63,6 +64,8 @@ pub struct XState {
     pub pv_ver: u32,
     pub pv_stamp: u64,
     pub pv_gen: u32,
+    /// Host CPU the record was made on: without a common TSC it is worth nothing on another one.
+    pub pv_cpu: usize,
     pub pv_dirty: bool,
     /// KVM_KVMCLOCK_CTRL: report PVCLOCK_GUEST_STOPPED in the next record.
     pub guest_stopped: bool,
@@ -76,7 +79,10 @@ pub struct XState {
     pub irq_pending: Option<u8>,
     pub pending: Pending,
     pub mce_cap: u64,
+    /// Log lines this vCPU has caused, a budget for each kind.
     pub unknown_msr_logged: u32,
+    pub invalid_logged: u32,
+    pub emul_logged: u32,
     pub mp_state: u32,
     pub fault_once: bool,
     /// The CPU saves the next RIP on instruction intercepts (NRIPS).
@@ -108,6 +114,8 @@ pub fn host_osxsave() -> bool {
     unsafe { core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)); }
     cr4 & (1 << 18) != 0
 }
+/// The XCR0 bits a guest may enable: what the host itself runs with (without XSAVE: x87 and SSE, stored only).
+pub fn host_xcr0() -> u64 { if host_osxsave() { xgetbv0() } else { 3 } }
 /// Mask of the XSAVE components the FP swap covers (x87, SSE, YMM_Hi128 where the host enabled AVX); 0 = FXSAVE only.
 pub fn fp_mask() -> u64 { if host_osxsave() { xgetbv0() & FP_MASK_ALL } else { 0 } }
 
@@ -122,6 +130,15 @@ pub unsafe fn fp_load(buf: *const u8) {
     else { core::arch::asm!("fxrstor64 [{}]", in(reg) buf, options(nostack)); }
 }
 
+/// The CPU's MXCSR_MASK (0 on CPUs from before DAZ).
+pub fn mxcsr_mask() -> u32 {
+    #[repr(C, align(16))]
+    struct Fx([u32; 128]);
+    let mut b = Fx([0; 128]);
+    unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) b.0.as_mut_ptr(), options(nostack)); }
+    b.0[7]
+}
+
 pub fn rdtsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 
 impl XState {
@@ -134,9 +151,9 @@ impl XState {
         let hw = svm::HwVcpu::new(vmcb.va(), vmcb.pa as u64, ((vm.id as u64) << 8) | 1);
         let mut st = Box::new(XState {
             vmcb, iopm, msrpm, fp_guest, fp_host, hw: Hw(hw), cpuid: Vec::new(), msrs: MsrFile::new(&HostMsrs::default()),
-            mf: MsrFeatures::default(), efer: 0, apic_base: 0xfee0_0900 | if id == 0 { 0 } else { 0 }, xcr0: 1, dr: [0; 4],
-            tsc_khz: 0, tsc_adjust: 0, pv_time: 0, pv_ver: 0, pv_stamp: 0, pv_gen: 0, pv_dirty: false, guest_stopped: false, wall_gpa: 0, wall_dirty: false, ev: KvmVcpuEvents::default(), nmi_pending: 0, nmi_masked: false, irq_pending: None,
-            pending: Pending::None, mce_cap: msr::MCG_CTL_P | msr::DEFAULT_MCE_BANKS, unknown_msr_logged: 0,
+            mf: MsrFeatures::default(), efer: 0, apic_base: 0xfee0_0900 | if id == 0 { 0 } else { 0 }, xcr0: 1, dr_open: false,
+            tsc_khz: 0, tsc_adjust: 0, pv_time: 0, pv_ver: 0, pv_stamp: 0, pv_gen: 0, pv_cpu: 0, pv_dirty: false, guest_stopped: false, wall_gpa: 0, wall_dirty: false, ev: KvmVcpuEvents::default(), nmi_pending: 0, nmi_masked: false, irq_pending: None,
+            pending: Pending::None, mce_cap: msr::MCG_CTL_P | msr::DEFAULT_MCE_BANKS, unknown_msr_logged: 0, invalid_logged: 0, emul_logged: 0,
             mp_state: KVM_MP_STATE_RUNNABLE, fault_once: false, nrips: true, id, halted: false, eoi_exit: None,
         });
         if let Some(c) = kenv::x86::caps() {
@@ -181,7 +198,8 @@ impl XState {
         c.tsc_offset = tsc_offset;
         c.intercepts[vmcb::W_EXC] = (1 << 1) | (1 << 17) | (1 << 18); // #DB #AC #MC
         c.intercepts[vmcb::W3] = w3::INTR | w3::NMI | w3::CPUID | w3::HLT | w3::IOIO_PROT | w3::MSR_PROT | w3::SHUTDOWN
-            | w3::INVD | w3::PAUSE;
+            | w3::INVD | w3::PAUSE | w3::RDPMC | w3::INVLPGA;
+        c.intercepts[vmcb::W_DR] = !0;
         c.intercepts[vmcb::W4] = w4::VMRUN | w4::VMMCALL | w4::VMLOAD | w4::VMSAVE | w4::STGI | w4::CLGI | w4::SKINIT
             | w4::XSETBV | w4::WBINVD | w4::MONITOR | w4::MWAIT | w4::MWAIT_COND | w4::RDPRU;
         // A guest must never MONITOR/MWAIT on host hardware (cpuidle L6a): both intercepts stay on.
@@ -214,6 +232,8 @@ impl XState {
         self.hw.0.virt_ssbd = false;
         self.spec_passthrough(false);
         self.hw.0.tsc_aux = 0;
+        self.hw.0.dr = [0; 4];
+        self.dr_open = false;
         self.hw.0.flush = true;
         self.ev = KvmVcpuEvents::default();
         self.nmi_pending = 0;
@@ -333,13 +353,13 @@ impl XState {
             || (::kvm::x86::lapic::MSR_X2APIC_BASE..=::kvm::x86::lapic::MSR_X2APIC_LAST).contains(&idx)
     }
 
-    pub fn msr_read(&mut self, vm: &Vm, idx: u32) -> Result<u64, ()> {
+    pub fn msr_read(&mut self, vm: &Vm, idx: u32, host: bool) -> Result<u64, ()> {
         use ::kvm::x86::msr::{MsrErr, Route};
         if Self::apic_msr(idx) && apic::on(vm) {
             let n = apic::now(self.vmcb().control.tsc_offset);
             return apic::with(vm, self.id as usize, |l| l.msr_read(idx, n)).unwrap().map_err(|_| ());
         }
-        match self.msrs.read(idx, &self.mf) {
+        match if host { self.msrs.read_host(idx, &self.mf) } else { self.msrs.read(idx, &self.mf) } {
             // Under passthrough the MSR store is stale: the live value is the one read back at the last exit.
             Ok(_) if idx == msr::MSR_SPEC_CTRL && self.hw.0.spec_pass => return Ok(self.hw.0.spec_ctrl),
             Ok(v) => return Ok(v),
@@ -381,7 +401,7 @@ impl XState {
             };
         }
         match self.msrs.write(idx, val, host, &self.mf) {
-            Ok(Effect::Ibpb) => { unsafe { core::arch::asm!("wrmsr", in("ecx") 0x49u32, in("eax") 1u32, in("edx") 0u32, options(nomem, nostack)); } return Ok(()); }
+            Ok(Effect::Ibpb) => { if kenv::x86::caps().map_or(false, |c| c.ibpb) { unsafe { core::arch::asm!("wrmsr", in("ecx") 0x49u32, in("eax") 1u32, in("edx") 0u32, options(nomem, nostack)); } } return Ok(()); }
             Ok(Effect::None) => {
                 if idx == msr::MSR_SPEC_CTRL {
                     self.hw.0.spec_ctrl = val;
@@ -419,7 +439,8 @@ impl XState {
                     msr::MSR_FS_BASE => { if !canon(val) { return Err(()); } s.fs.base = val }
                     msr::MSR_GS_BASE => { if !canon(val) { return Err(()); } s.gs.base = val }
                     msr::MSR_KERNEL_GS_BASE => { if !canon(val) { return Err(()); } s.kernel_gs_base = val }
-                    msr::MSR_TSC_AUX => self.hw.0.tsc_aux = val,
+                    // AMD has no upper half: a write drops it (Linux too).
+                    msr::MSR_TSC_AUX => self.hw.0.tsc_aux = val as u32 as u64,
                     msr::MSR_SYSENTER_CS => s.sysenter_cs = val,
                     msr::MSR_SYSENTER_ESP => s.sysenter_esp = val,
                     msr::MSR_SYSENTER_EIP => s.sysenter_eip = val,
@@ -444,6 +465,8 @@ impl XState {
 
     // ---- events ------------------------------------------------------------------------------
     pub fn queue_exception(&mut self, nr: u8, err: Option<u32>) {
+        // Real mode has no error codes (Linux clears it at injection too).
+        let err = err.filter(|_| self.vmcb().save.cr0 & 1 != 0);
         self.ev.exception.injected = 1;
         self.ev.exception.nr = nr;
         self.ev.exception.has_error_code = err.is_some() as u8;

@@ -1,7 +1,6 @@
 //! Const-constructible sync primitives over the kapi mutex/semaphore/hrtimer handles (K2b), so a
 //! module can keep them in `static`s like the built-in driver does. Handles are created lazily on
-//! first use with a CAS: a loser of the race hands its own handle back (the kernel handle table is
-//! permanent, so the loser's is simply never used; `HANDLE_LEAKS` counts them for ktest).
+//! first use with a CAS: a loser of the race never uses its own handle (it is lost; `HANDLE_LEAKS` counts them for ktest).
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -50,9 +49,20 @@ impl<T> KMutex<T> {
         unsafe { sys::kapi_mutex_lock(h) };
         KMutexGuard { m: self, h }
     }
+    /// `None`: the caller has been killed and leaves the kernel.
+    pub fn lock_killable(&self) -> Option<KMutexGuard<'_, T>> {
+        let h = self.handle();
+        if unsafe { sys::kapi_mutex_lock_killable(h) } { Some(KMutexGuard { m: self, h }) } else { None }
+    }
     pub fn try_lock(&self) -> Option<KMutexGuard<'_, T>> {
         let h = self.handle();
         if unsafe { sys::kapi_mutex_trylock(h) } { Some(KMutexGuard { m: self, h }) } else { None }
+    }
+}
+impl<T> Drop for KMutex<T> {
+    fn drop(&mut self) {
+        let h = *self.h.get_mut();
+        if h != 0 { unsafe { sys::kapi_mutex_free(h) } }
     }
 }
 impl<T> Deref for KMutexGuard<'_, T> { type Target = T; fn deref(&self) -> &T { unsafe { &*self.m.v.get() } } }

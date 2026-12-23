@@ -20,7 +20,7 @@ const MAP_ANONYMOUS: i32 = 0x20;
 const PAGE:          usize = 4096;
 
 #[no_mangle]
-pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *const u8) -> i32 {
+pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *const u8) -> i32 {
     if argc >= 4 && cstr_eq(*argv.add(1), b"asfreechild") {
         // The exec'd image of `test_asfree_exec`: report, wait for the go byte, exit.
         let (wfd, gfd) = (parse_cnum(*argv.add(2)), parse_cnum(*argv.add(3)));
@@ -29,6 +29,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         read(gfd, b.as_mut_ptr(), 1);
         return 0;
     }
+    if argc >= 3 && cstr_eq(*argv.add(1), b"growchild") { return grow_child(*argv.add(2), envp); }
     if argc >= 2 && cstr_eq(*argv.add(1), b"lateleader") {
         return if test_late_leader_all() { 0 } else { 1 };
     }
@@ -47,6 +48,10 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         if *a == b'l' && *a.add(1) == b'z' && *a.add(2) == 0 { lazy_child(false); }
         if *a == b'l' && *a.add(1) == b'z' && *a.add(2) == b'k' && *a.add(3) == 0 { lazy_child(true); }
         if *a == b'n' && *a.add(1) == b'o' && *a.add(2) == b'p' && *a.add(3) == 0 { return 0; }
+        // `memtest farun`: fault-around runs at their edges (boot with mm.farun=1, suite `farun`).
+        if *a == b'f' && *a.add(1) == b'a' && *a.add(2) == b'r' { return if test_fault_run_edges() { 0 } else { 1 }; }
+        // `memtest tmplazy`: private tmpfs maps as aliases of the file (boot with mm.tmplazy=1, suite `tmplazy`).
+        if *a == b't' && *a.add(1) == b'm' && *a.add(2) == b'p' && *a.add(3) == b'l' { return if test_private_tmpfs_lazy() { 0 } else { 1 }; }
         // `memtest leak`: only the per-death residual check.
         if *a == b'l' && *a.add(1) == b'e' && *a.add(2) == b'a' && *a.add(3) == b'k' {
             if argc >= 3 { ALT_TRUE = *argv.add(2); }
@@ -73,6 +78,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             if !test_private_map_takes_stale_cache() { f += 1; }
             return f;
         }
+        // `memtest execsync`: only the check that code made executable by mprotect is the code in memory.
+        if cstr_eq(a, b"execsync") { return if test_mprotect_exec_fresh_code() { 0 } else { 1 }; }
         // `memtest vmreuse`: only the VA-reuse and page-table-pruning checks.
         if *a == b'v' && *a.add(1) == b'm' && *a.add(2) == b'r' {
             let mut f = 0;
@@ -80,16 +87,30 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             if !test_munmap_frees_page_tables() { f += 1; }
             return f;
         }
+        // `memtest tmpgrow`: only the grown maps of tmpfs objects.
+        if cstr_eq(a, b"tmpgrow") {
+            let mut f = 0;
+            if !test_private_alias_grow() { f += 1; }
+            if !test_sealed_memfd_grow() { f += 1; }
+            if !test_shared_grow_reaches_file() { f += 1; }
+            if !test_grow_past_eof() { f += 1; }
+            if !test_shared_map_past_eof() { f += 1; }
+            if !test_big_private_past_eof() { f += 1; }
+            return f;
+        }
         // `memtest mremap`: only the truncate / mremap / maps checks.
         if *a == b'm' && *a.add(1) == b'r' && *a.add(2) == b'e' {
             let mut f = 0;
             if !test_truncate_mapped_sigbus() { f += 1; }
             if !test_truncate_followups() { f += 1; }
+            if !test_fork_truncate_private_copy() { f += 1; }
             if !test_mremap_linux_semantics() { f += 1; }
             if !test_prot_none_moves_nothing_behind() { f += 1; }
+            if !test_mprotect_hole() { f += 1; }
             if !test_proc_maps_names() { f += 1; }
             if !test_mremap_preserves_data() { f += 1; }
             if !test_mremap_nomove() { f += 1; }
+            if !test_mremap_after_flips() { f += 1; }
             if !test_stack_demand_paged() { f += 1; }
             if !test_proc_rss_file_written() { f += 1; }
             return f;
@@ -102,6 +123,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             if !test_teardown_irq_latency() { f += 1; }
             if !test_fork_smaps_irq_latency() { f += 1; }
             if !test_mincore_hole_huge_munmap() { f += 1; }
+            if !test_range_calls() { f += 1; }
             return f;
         }
         // `memtest waitexact [N]`: only wait_releases_memory_exactly, N times (flake repro loop).
@@ -120,6 +142,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             for _ in 0..n { if !test_asfree_reaper_close() { f += 1; } }
             return f;
         }
+        // `memtest vmascale`: only the big VMA table.
+        if *a == b'v' && *a.add(1) == b'm' && *a.add(2) == b'a' { return !test_vma_scale() as i32 + !test_mprotect_toggle() as i32; }
         // `memtest userlimit`: only the end of the user address range.
         if cstr_eq(a, b"userlimit") { return if test_user_address_limit() { 0 } else { 1 }; }
         // `memtest df [1|2|3]`: only the direction-flag check, or one part of it.
@@ -153,6 +177,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     if !test_slab_reclaims_empty_pages() { failures += 1; }
     if !test_stack_demand_paged() { failures += 1; }
     if !test_mincore_hole_huge_munmap() { failures += 1; }
+    if !test_range_calls() { failures += 1; }
+    if !test_range_moves() { failures += 1; }
     if !test_big_private_file_map() { failures += 1; }
     if !test_private_tmpfs_fragmented() { failures += 1; }
     if !test_private_tmpfs_ops() { failures += 1; }
@@ -164,12 +190,14 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     if !test_stack_overflow_segv() { failures += 1; }
     if !test_prot_none_faults() { failures += 1; }
     if !test_mremap_nomove() { failures += 1; }
+    if !test_mremap_after_flips() { failures += 1; }
     if !test_big_lazy_reservations() { failures += 1; }
     if !test_mmap_hint_is_only_a_hint() { failures += 1; }
     if !test_mmap_skips_occupied_ranges() { failures += 1; }
     if !test_mmap_fixed_noreplace() { failures += 1; }
     if !test_user_address_limit() { failures += 1; }
     if !test_el0_cache_maintenance() { failures += 1; }
+    if !test_mprotect_exec_fresh_code() { failures += 1; }
     if !test_direction_flag_kernel_entry() { failures += 1; }
     if !test_madvise_dontneed() { failures += 1; }
     if !test_pagecache_shared_across_processes() { failures += 1; }
@@ -198,12 +226,22 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     if !test_munmap_frees_page_tables() { failures += 1; }
     if !test_truncate_mapped_sigbus() { failures += 1; }
     if !test_truncate_followups() { failures += 1; }
+    if !test_fork_truncate_private_copy() { failures += 1; }
     if !test_mremap_linux_semantics() { failures += 1; }
+    if !test_private_alias_grow() { failures += 1; }
+    if !test_sealed_memfd_grow() { failures += 1; }
+    if !test_shared_grow_reaches_file() { failures += 1; }
+    if !test_grow_past_eof() { failures += 1; }
+    if !test_shared_map_past_eof() { failures += 1; }
+    if !test_big_private_past_eof() { failures += 1; }
     if !test_prot_none_moves_nothing_behind() { failures += 1; }
+    if !test_mprotect_hole() { failures += 1; }
     if !test_proc_maps_names() { failures += 1; }
     if !test_evdev_copy_unfaulted() { failures += 1; }
     if !test_proc_reader_vs_busy() { failures += 1; }
     if !test_teardown_irq_latency() { failures += 1; }
+    if !test_vma_scale() { failures += 1; }
+    if !test_mprotect_toggle() { failures += 1; }
 
     puts(b"--- memtest done ---\0".as_ptr());
     failures
@@ -1174,7 +1212,7 @@ unsafe fn test_slab_reclaims_empty_pages() -> bool {
             if p as isize == -1 { exit(0); }
             *p.add(REGION - PAGE) = 1;
             // A read-only page after each region: adjacent identical private anonymous
-            // VMAs are merged on mmap (lane lockprof, `merge_anon_prev`), which would
+            // VMAs are merged on mmap (lane lockprof, `merge_anon`), which would
             // fold all the regions into one VMA and one page vector. The guard keeps
             // them 2000 separate VMAs, each with its own 64-entry vector.
             let g = mmap(core::ptr::null_mut(), PAGE, PROT_READ,
@@ -1294,6 +1332,36 @@ unsafe fn test_stack_overflow_segv() -> bool {
     report(name, st & 0x7f == 11)
 }
 
+/// mprotect over a hole is ENOMEM; the part before the hole has changed, the part behind it hasn't. Over nothing: ENOMEM.
+unsafe fn test_mprotect_hole() -> bool {
+    const MAP_FIXED: i32 = 0x10;
+    let name = b"mprotect_hole\0";
+    let p = mmap(core::ptr::null_mut(), 3 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    if p as isize == -1 { return report(name, false); }
+    for i in 0..3 { core::ptr::write_volatile(p.add(i * PAGE), 1); }
+    munmap(p.add(PAGE) as _, PAGE);
+    let over = mprotect_raw(p, 3 * PAGE, PROT_READ);
+    let none = mprotect_raw(p.add(PAGE), PAGE, PROT_READ);
+    static mut AT: *mut u8 = core::ptr::null_mut();
+    unsafe fn store() -> i32 { core::ptr::write_volatile(AT, 2); 0 }
+    AT = p;
+    let first = in_child(store);
+    AT = p.add(2 * PAGE);
+    let last = in_child(store);
+    // A mapping behind the hole that can't become writable doesn't count: the first page (read-only by now) changes back.
+    let fd = open(b"/bin/memtest\0".as_ptr(), 0 /* O_RDONLY */, 0);
+    let ro = mmap(p.add(2 * PAGE) as _, PAGE, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0) as *mut u8 == p.add(2 * PAGE);
+    close(fd);
+    let refused = mprotect_raw(p.add(2 * PAGE), PAGE, PROT_READ | PROT_WRITE);
+    let behind = mprotect_raw(p, 3 * PAGE, PROT_READ | PROT_WRITE);
+    AT = p;
+    let again = in_child(store);
+    munmap(p as _, PAGE);
+    munmap(p.add(2 * PAGE) as _, PAGE);
+    report(name, over == -12 && none == -12 && first & 0x7f == 11 && last == 0
+        && ro && refused == -13 && behind == -12 && again == 0)
+}
+
 unsafe fn mprotect_raw(p: *mut u8, len: usize, prot: i32) -> isize {
     syscall3(nr::MPROTECT, p as usize, len, prot as usize)
 }
@@ -1351,6 +1419,33 @@ unsafe fn test_mremap_nomove() -> bool {
     say_kb(b" r3=", (-r3) as usize);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     report(name, r1 == -12 && still == 7 && r2 == p as isize + PAGE as isize && r3 == -14)
+}
+
+/// A page in the middle that was made read-only and writable again and again does not keep mremap from moving the whole
+/// mapping, in this process or in a child, and /proc/self/maps shows one mapping after it.
+unsafe fn test_mremap_after_flips() -> bool {
+    let name = b"mremap_after_flips\0";
+    const MREMAP_MAYMOVE: usize = 1;
+    let p = mmap(core::ptr::null_mut(), 8 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    if p as isize == -1 { return report(name, false); }
+    for i in 0..8 { core::ptr::write_volatile(p.add(i * PAGE), i as u8 + 1); }
+    let mut ok = true;
+    for _ in 0..10 {
+        ok &= mprotect_raw(p.add(3 * PAGE), PAGE, PROT_READ) == 0 && mprotect_raw(p.add(3 * PAGE), PAGE, PROT_READ | PROT_WRITE) == 0;
+    }
+    let grow = || {
+        let q = syscall5(nr::MREMAP, p as usize, 8 * PAGE, 4096 * PAGE, MREMAP_MAYMOVE, 0);
+        if q < 0 { return false; }
+        let q = q as *mut u8;
+        let good = (0..8).all(|i| core::ptr::read_volatile(q.add(i * PAGE)) == i as u8 + 1) && count_maps_in(q as usize, q as usize + 4096 * PAGE) == 1;
+        munmap(q as _, 4096 * PAGE) == 0 && good
+    };
+    let c = fork();
+    if c == 0 { exit(if grow() { 0 } else { 1 }); }
+    let mut st = -1;
+    ok &= c > 0 && wait4(c, &mut st, 0, core::ptr::null_mut()) == c && st == 0;
+    ok &= grow();
+    report(name, ok)
 }
 
 /// Large demand-paged reservations cost nothing until touched (Firefox).
@@ -1608,6 +1703,82 @@ unsafe fn test_el0_cache_maintenance() -> bool {
 
 #[cfg(not(target_arch = "aarch64"))]
 unsafe fn test_el0_cache_maintenance() -> bool { true }
+
+/// Code the kernel put into a private mapping of a file (read(2) or a page copy, never this process's own
+/// stores) and that becomes executable by mprotect only: the CPU must run these bytes without any cache maintenance
+/// here, as on Linux. Each round uses other code, so an instruction cache that still holds the frames' old contents
+/// answers with an old number. Three ways to the executable page: `mprotect`; a mapping that is executable from the start,
+/// of file pages that were already cached and then written over; a store into a writable private mapping, which gives the
+/// process its own copy of the page, and then `mprotect` (a writable and executable mapping is refused here, W^X). Emulated CPUs have no such cache; this can only fail on real ones (or under KVM/HVF).
+unsafe fn test_mprotect_exec_fresh_code() -> bool {
+    let mut ok = true;
+    for (how, name) in [&b"mprotect_exec_fresh_code\0"[..], &b"mmap_exec_fresh_code\0"[..], &b"cow_exec_fresh_code\0"[..]].iter().enumerate() {
+        ok &= exec_fresh_code(how, name);
+    }
+    ok
+}
+
+unsafe fn exec_fresh_code(how: usize, name: &[u8]) -> bool {
+    const MPROTECT: usize = 0;
+    const COPY: usize = 2;
+    const PROT_EXEC: i32 = 4;
+    const PAGES: usize = 16;
+    const ROUNDS: usize = 200;
+    let buf = mmap(core::ptr::null_mut(), PAGES * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if buf as isize == -1 { return report(name, false); }
+    let mut ok = true;
+    // tmpfs: an eager copy; a disk file: pages of the page cache.
+    'all: for path in [&b"/tmp/.memtest-execsync\0"[..], &b"/root/.memtest-execsync\0"[..]] {
+        for round in 0..ROUNDS {
+            let fd = open(path.as_ptr(), 0o1102, 0o600); // O_RDWR | O_CREAT | O_TRUNC
+            if fd < 0 { ok = false; puts(b"  cannot create the file\0".as_ptr()); break 'all; }
+            // Old code first, read back so that it is cached; the write below goes over it in place.
+            if how != MPROTECT {
+                write(fd, buf, PAGES * PAGE);
+                lseek(fd, 0, 0);
+                read(fd, buf, PAGES * PAGE);
+                lseek(fd, 0, 0);
+            }
+            for pg in 0..PAGES {
+                let want = (round * PAGES + pg) as u32 & 0x7fff;
+                let c = buf.add(pg * PAGE);
+                #[cfg(target_arch = "x86_64")] { // mov eax, imm32; ret
+                    *c = 0xb8;
+                    core::ptr::write_unaligned(c.add(1) as *mut u32, want);
+                    *c.add(5) = 0xc3;
+                }
+                #[cfg(target_arch = "aarch64")] { // mov w0, #imm16; ret
+                    *(c as *mut u32) = 0x5280_0000 | want << 5;
+                    *(c as *mut u32).add(1) = 0xd65f_03c0;
+                }
+            }
+            let mut done = 0usize;
+            while done < PAGES * PAGE {
+                let n = write(fd, buf.add(done), PAGES * PAGE - done);
+                if n <= 0 { break; }
+                done += n as usize;
+            }
+            let prot = match how { MPROTECT => PROT_READ, COPY => PROT_READ | PROT_WRITE, _ => PROT_READ | PROT_EXEC };
+            let p = mmap(core::ptr::null_mut(), PAGES * PAGE, prot, MAP_PRIVATE, fd, 0);
+            close(fd);
+            unlink(path.as_ptr());
+            if done != PAGES * PAGE || p as isize == -1 { ok = false; puts(b"  cannot write or map the file\0".as_ptr()); break 'all; }
+            if how != 1 { for pg in 0..PAGES { core::ptr::read_volatile(p.add(pg * PAGE)); } } // resident before the mprotect or the store
+            if how == COPY { for pg in 0..PAGES { core::ptr::write_volatile(p.add(pg * PAGE + PAGE / 2), 1); } }
+            if (how == MPROTECT || how == COPY) && mprotect_raw(p, PAGES * PAGE, PROT_READ | PROT_EXEC) != 0 {
+                ok = false; puts(b"  mprotect refused\0".as_ptr()); munmap(p, PAGES * PAGE); break 'all;
+            }
+            for pg in 0..PAGES {
+                let f: extern "C" fn() -> i32 = core::mem::transmute(p.add(pg * PAGE));
+                if f() as usize != (round * PAGES + pg) & 0x7fff { ok = false; }
+            }
+            munmap(p, PAGES * PAGE);
+            if !ok { puts(b"  old instructions ran\0".as_ptr()); break 'all; }
+        }
+    }
+    munmap(buf, PAGES * PAGE);
+    report(name, ok)
+}
 
 // ── x86-64 RFLAGS.DF on kernel entry (2026-10-02) ───────────────────────────
 //
@@ -1960,6 +2131,54 @@ unsafe fn test_pagecache_shared_across_processes() -> bool {
     unlink(path.as_ptr());
     write(STDOUT_FILENO, b"  child_status=".as_ptr(), 15); print_dec(status as usize);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    report(name, ok)
+}
+
+/// Fault-around runs at their edges: a run across a page-table boundary (2 MiB), up to the end of the mapping, into pages
+/// already present and past pages with private copies; then a store after mprotect must copy, not write the page cache.
+unsafe fn test_fault_run_edges() -> bool {
+    let name = b"fault_run_edges\0";
+    const PAGES: usize = 96;
+    const HUGE: usize = 2 << 20;
+    const MAP_FIXED: i32 = 0x10;
+    const SEED: usize = 21;
+    let path = b"/root/.memtest-farun\0";
+    let fd = pc_make_file(path, PAGES, SEED);
+    if fd < 0 { return report(name, false); }
+    let mut ok = true;
+    let mut chk = |good: bool, m: &[u8]| if !good { ok = false; puts(m.as_ptr()); };
+    // Every page into the page cache.
+    let w = mmap(core::ptr::null_mut(), PAGES * PAGE, PROT_READ, MAP_PRIVATE, fd, 0);
+    if w as isize == -1 { close(fd); unlink(path.as_ptr()); return report(name, false); }
+    pc_touch(w, PAGES);
+    let area = mmap(core::ptr::null_mut(), 3 * HUGE, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if area as isize == -1 { close(fd); unlink(path.as_ptr()); return report(name, false); }
+    let edge = (area as usize + HUGE + HUGE - 1) & !(HUGE - 1);
+    // `before` pages of the mapping lie below the 2 MiB boundary; the first touch is `first`.
+    for before in [1usize, 5, 15, 16, 17, 40] {
+        for first in [0usize, 1, 3] {
+            let at = (edge - before * PAGE) as *mut u8;
+            let p = mmap(at, PAGES * PAGE, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0);
+            if p != at { chk(false, b"  fixed map failed\0"); continue; }
+            // A page in the middle of the first window is present already; the run must stop there and go on after it.
+            let _ = core::ptr::read_volatile(p.add((first + 7) * PAGE));
+            let _ = core::ptr::read_volatile(p.add(first * PAGE));
+            chk((0..PAGES).all(|pg| pc_page_ok(p, SEED, pg)), b"  wrong data across the boundary\0");
+            // Clean pages stay copy-on-write after mprotect.
+            chk(mprotect_raw(p, PAGES * PAGE, PROT_READ | PROT_WRITE) == 0, b"  mprotect failed\0");
+            for pg in [0usize, before - 1, before, before + 1, PAGES - 1] { core::ptr::write_volatile(p.add(pg * PAGE), 0xEE); }
+            chk((0..PAGES).all(|pg| pc_page_ok(w, SEED, pg)), b"  a private store reached the page cache\0");
+            // Around private copies: drop everything but nothing of the copies' neighbours may be stale.
+            chk(madvise_raw(p, before * PAGE, MADV_DONTNEED) == 0, b"  madvise failed\0");
+            chk((0..before).all(|pg| pc_page_ok(p, SEED, pg)), b"  wrong data after MADV_DONTNEED\0");
+            chk(core::ptr::read_volatile(p.add(before * PAGE)) == 0xEE, b"  a run replaced a private copy\0");
+            munmap(p, PAGES * PAGE);
+        }
+    }
+    munmap(area, 3 * HUGE);
+    munmap(w, PAGES * PAGE);
+    close(fd);
+    unlink(path.as_ptr());
     report(name, ok)
 }
 
@@ -3549,6 +3768,319 @@ unsafe fn child_signal(f: impl FnOnce()) -> i32 {
     wait_status(pid) & 0x7f
 }
 
+/// A fork races an ftruncate of a file whose pages past the new end the parent has private copies of. Once both are done
+/// neither the parent nor the child may still have such a page: SIGBUS, and the copies below the new end stay.
+unsafe fn test_fork_truncate_private_copy() -> bool {
+    let name = b"fork_truncate_private_copy\0";
+    const PAGES: usize = 512;
+    const KEEP: usize = 8;
+    let path = b"/root/.memtest-forktrunc\0";
+    let fd = pc_make_file(path, KEEP, 9);
+    if fd < 0 { return report(name, false); }
+    let flags = mmap(core::ptr::null_mut(), PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0) as *mut u32;
+    if flags as isize == -1 { close(fd); unlink(path.as_ptr()); return report(name, false); }
+    let (go, done) = (flags, flags.add(1));
+    let (mut kept, mut lost, mut broken) = (0usize, 0usize, false);
+    for round in 0..200usize {
+        if syscall2(SYS_FTRUNCATE_NR, fd as usize, PAGES * PAGE) != 0 { broken = true; break; }
+        let p = mmap(core::ptr::null_mut(), PAGES * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) as *mut u8;
+        if p as isize == -1 { broken = true; break; }
+        for pg in 0..PAGES { core::ptr::write_volatile(p.add(pg * PAGE), 0xC0); }
+        core::ptr::write_volatile(go, 0);
+        core::ptr::write_volatile(done, 0);
+        let cutter = fork();
+        if cutter == 0 {
+            while core::ptr::read_volatile(go) == 0 { core::hint::spin_loop(); }
+            for _ in 0..round * 200 { core::hint::spin_loop(); } // move the truncate through the fork
+            let ok = syscall2(SYS_FTRUNCATE_NR, fd as usize, KEEP * PAGE) == 0;
+            core::ptr::write_volatile(done, 1);
+            exit(if ok { 0 } else { 1 });
+        }
+        if cutter < 0 { broken = true; munmap(p as _, PAGES * PAGE); break; }
+        core::ptr::write_volatile(go, 1);
+        let child = fork();
+        if child == 0 {
+            while core::ptr::read_volatile(done) == 0 { core::hint::spin_loop(); }
+            if (0..KEEP).any(|pg| core::ptr::read_volatile(p.add(pg * PAGE)) != 0xC0) { exit(2); }
+            let _ = core::ptr::read_volatile(p.add((KEEP + round % (PAGES - KEEP)) * PAGE));
+            exit(0); // the copy past the end is still there
+        }
+        let st = wait_status(child);
+        if child < 0 || wait_status(cutter) != 0 { broken = true; }
+        if st & 0x7f != 7 { if st == 0 { kept += 1; } else { lost += 1; } }
+        if child_signal(|| { let _ = core::ptr::read_volatile(p.add((PAGES - 1) * PAGE)); }) != 7 { kept += 1; }
+        munmap(p as _, PAGES * PAGE);
+        if broken { break; }
+    }
+    if broken { puts(b"  setup failed\0".as_ptr()); }
+    if kept != 0 { puts(b"  a private copy past the new end survived\0".as_ptr()); }
+    if lost != 0 { puts(b"  a private copy below the new end was lost\0".as_ptr()); }
+    munmap(flags as _, PAGE);
+    close(fd);
+    unlink(path.as_ptr());
+    report(name, !broken && kept == 0 && lost == 0)
+}
+
+#[cfg(target_arch = "x86_64")] const SYS_SETUID_NR: usize = 105;
+#[cfg(target_arch = "aarch64")] const SYS_SETUID_NR: usize = 146;
+#[cfg(target_arch = "x86_64")] const SYS_FCNTL_NR: usize = 72;
+#[cfg(target_arch = "aarch64")] const SYS_FCNTL_NR: usize = 25;
+
+/// Private mappings of a tmpfs file keep their own pages after growing. Runs this program from a copy on /tmp
+/// ([`grow_child`]); needs a few MiB.
+unsafe fn test_private_alias_grow() -> bool {
+    let name = b"private_alias_grow\0";
+    let path = b"/tmp/.mt-grow\0";
+    unlink(path.as_ptr());
+    let src = open(b"/proc/self/exe\0".as_ptr(), 0, 0);
+    let dst = open(path.as_ptr(), 0x40 | 0x1 | 0x200, 0o555);
+    let buf = malloc(64 * PAGE);
+    let mut ok = src >= 0 && dst >= 0;
+    while ok {
+        let n = read(src, buf, 64 * PAGE);
+        if n == 0 { break; }
+        if n < 0 || write(dst, buf, n as usize) != n { ok = false; }
+    }
+    free(buf);
+    if src >= 0 { close(src); }
+    if dst >= 0 { close(dst); }
+    if !ok { puts(b"  cannot copy the program to /tmp\0".as_ptr()); unlink(path.as_ptr()); return report(name, false); }
+    let pid = fork();
+    if pid == 0 {
+        if leandros_libc::syscall::syscall1(SYS_SETUID_NR, 65534) != 0 { exit(90); }
+        let argv = [path.as_ptr(), b"growchild\0".as_ptr(), path.as_ptr(), core::ptr::null()];
+        let envp = [core::ptr::null::<u8>()];
+        execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        exit(91);
+    }
+    let st = wait_status(pid);
+    unlink(path.as_ptr());
+    if st != 0 { write(STDOUT_FILENO, b"  child_status=".as_ptr(), 15); print_dec(st as usize); write(STDOUT_FILENO, b"\n".as_ptr(), 1); }
+    report(name, st == 0)
+}
+
+/// `memtest growchild FILE`: the checks of [`test_private_alias_grow`], in the program started from FILE. Exit 0: passed.
+unsafe fn grow_child(path: *const u8, envp: *const *const u8) -> i32 {
+    const N: usize = 8;
+    let say = |m: &[u8]| { puts(m.as_ptr()); };
+    // The page with the program headers (AT_PHDR) is the first of the file.
+    let mut v = envp;
+    while !(*v).is_null() { v = v.add(1); }
+    let mut aux = v.add(1) as *const usize;
+    let mut base = 0usize;
+    while *aux != 0 { if *aux == 3 { base = *aux.add(1) & !(PAGE - 1); } aux = aux.add(2); }
+    let w = open(path, 0x2, 0);
+    if w >= 0 { say(b"  the file is writable, the test proves nothing\0"); return 2; }
+    let fd = open(path, 0, 0);
+    let (orig, now) = (malloc(N * PAGE), malloc(N * PAGE));
+    if base == 0 || fd < 0 || !pread_all(fd, 0, orig, N * PAGE) || memcmp(base as *const u8, orig, 64) != 0 { say(b"  setup failed\0"); return 3; }
+    let area = mmap(core::ptr::null_mut(), 2 * N * PAGE, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if area as isize == -1 { return 3; }
+    munmap(area, 2 * N * PAGE); // room to grow in place
+    let a = area as usize;
+    let mut bad = 0;
+    // The mapping has its own copy of the page.
+    let mut check = |pg: usize, byte: u8, what: &[u8]| {
+        let p = area.add(pg * PAGE);
+        core::ptr::write_volatile(p.add(77), byte);
+        let seen = core::ptr::read_volatile(p.add(77)) == byte && memcmp(p.add(78), orig.add(pg * PAGE + 78), PAGE - 78) == 0;
+        let same = pread_all(fd, 0, now, N * PAGE) && memcmp(now, orig, N * PAGE) == 0;
+        if !seen { bad += 1; puts(what.as_ptr()); say(b"    wrong bytes in the mapping\0"); }
+        if !same { bad += 1; puts(what.as_ptr()); say(b"    file content differs\0"); }
+    };
+    // Every byte stored differs from the file's.
+    let other = |pg: usize| !*orig.add(pg * PAGE + 77);
+    // 1. Move with growth. Page 0 of the program is put back at once.
+    if mprotect_raw(base as *mut u8, PAGE, PROT_READ | PROT_WRITE) != 0 { say(b"  mprotect failed\0"); return 4; }
+    let q = syscall5(nr::MREMAP, base, PAGE, 2 * PAGE, MREMAP_MAYMOVE | MREMAP_FIXED, a);
+    let back = mmap(base as *mut u8, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | 0x10, -1, 0);
+    if back as usize == base { memcpy(back, orig, PAGE); }
+    if q != a as isize || back as usize != base { say(b"  mremap (move) failed\0"); return 5; }
+    check(1, other(1), b"  move with growth:\0");
+    check(0, other(0), b"  page that was there before:\0");
+    // 2. Growth in place.
+    if syscall5(nr::MREMAP, a, 2 * PAGE, 3 * PAGE, 0, 0) != a as isize { say(b"  mremap (in place) failed\0"); return 6; }
+    // 3. ... stored to by a fork child first, then here.
+    let pid = fork();
+    if pid == 0 {
+        core::ptr::write_volatile(area.add(2 * PAGE + 77), !other(2) ^ 1);
+        let grown = syscall5(nr::MREMAP, a, 3 * PAGE, 4 * PAGE, 0, 0) == a as isize;
+        if grown { core::ptr::write_volatile(area.add(3 * PAGE + 77), other(3)); }
+        exit(if grown { 0 } else { 1 });
+    }
+    if wait_status(pid) != 0 { say(b"  fork child failed\0"); return 7; }
+    check(2, other(2), b"  growth in place, and in a fork child:\0");
+    // 4. What is left of a partly unmapped mapping.
+    munmap(area, PAGE);
+    if syscall5(nr::MREMAP, a + PAGE, 2 * PAGE, 3 * PAGE, 0, 0) != (a + PAGE) as isize { say(b"  mremap (after munmap) failed\0"); return 8; }
+    check(3, other(3), b"  growth after a partial munmap:\0");
+    // 5. mprotect before and after the growth.
+    if mprotect_raw(area.add(PAGE), 3 * PAGE, PROT_READ) != 0
+        || syscall5(nr::MREMAP, a + PAGE, 3 * PAGE, 4 * PAGE, 0, 0) != (a + PAGE) as isize
+        || mprotect_raw(area.add(PAGE), 4 * PAGE, PROT_READ | PROT_WRITE) != 0 { say(b"  mremap (read-only) failed\0"); return 9; }
+    check(4, other(4), b"  mprotect after the growth:\0");
+    // 6. read(2) into a new page. mprotect left one mapping again or several: grow the last page.
+    if syscall5(nr::MREMAP, a + 4 * PAGE, PAGE, 2 * PAGE, 0, 0) != (a + 4 * PAGE) as isize { say(b"  mremap (last page) failed\0"); return 10; }
+    if !pread_all(fd, 0, area.add(5 * PAGE), 64) { say(b"  read into the new page failed\0"); return 11; }
+    check(5, other(5), b"  read(2) into the new page:\0");
+    if bad == 0 { 0 } else { 20 }
+}
+
+/// The same for a large map of a memfd. Only the last page of the map is kept; the memfd itself takes 257 MiB for a
+/// moment, like the other `big_private` tests.
+unsafe fn test_sealed_memfd_grow() -> bool {
+    let name = b"sealed_memfd_grow\0";
+    const MIB: usize = 1 << 20;
+    let len = 256 * MIB + PAGE;
+    let say = |m: &[u8]| { puts(m.as_ptr()); };
+    let fd = syscall2(SYS_MEMFD_CREATE_NR, b"memtest-grow\0".as_ptr() as usize, 2 /* MFD_ALLOW_SEALING */) as i32;
+    let mut ok = fd >= 0 && syscall2(SYS_FTRUNCATE_NR, fd as usize, 257 * MIB) == 0
+        && fd_fill_page(fd, len / PAGE - 1, 0x31) && fd_fill_page(fd, len / PAGE, 0x32)
+        && syscall3(SYS_FCNTL_NR, fd as usize, 1033 /* F_ADD_SEALS */, 0xf /* SEAL, SHRINK, GROW, WRITE */) == 0;
+    if !ok { say(b"  setup failed\0"); if fd >= 0 { close(fd); } return report(name, false); }
+    let p = mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) as *mut u8;
+    if p as isize == -1 { say(b"  map failed\0"); close(fd); return report(name, false); }
+    munmap(p as _, len - PAGE);
+    let last = p.add(len - PAGE);
+    let q = syscall5(nr::MREMAP, last as usize, PAGE, 2 * PAGE, MREMAP_MAYMOVE, 0);
+    if q <= 0 { say(b"  mremap failed\0"); ok = false; munmap(last as _, PAGE); } else {
+        let q = q as usize as *mut u8;
+        if *q != 0x31 || *q.add(PAGE) != 0x32 { say(b"  wrong data\0"); ok = false; }
+        core::ptr::write_volatile(q.add(PAGE), 0xEE);
+        core::ptr::write_volatile(q, 0xED);
+        let mut b = [0u8; 1];
+        if !pread_all(fd, len, b.as_mut_ptr(), 1) || b[0] != 0x32 { say(b"  new page: memfd content differs\0"); ok = false; }
+        if !pread_all(fd, len - PAGE, b.as_mut_ptr(), 1) || b[0] != 0x31 { say(b"  old page: memfd content differs\0"); ok = false; }
+        munmap(q as _, 2 * PAGE);
+    }
+    close(fd);
+    report(name, ok)
+}
+
+/// The other side of it: the pages a MAP_SHARED mapping grows by, in place or by a move, are the file's. A store there reaches
+/// the file, and a write(2) of the file shows there.
+unsafe fn test_shared_grow_reaches_file() -> bool {
+    let name = b"shared_grow_reaches_file\0";
+    let say = |m: &[u8]| { puts(m.as_ptr()); };
+    let fd = syscall2(SYS_MEMFD_CREATE_NR, b"memtest-shgrow\0".as_ptr() as usize, 0) as i32;
+    let area = mmap(core::ptr::null_mut(), 8 * PAGE, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if fd < 0 || area as isize == -1 || !(0..3).all(|i| fd_fill_page(fd, i, 0x41 + i as u8)) { say(b"  setup failed\0"); return report(name, false); }
+    munmap(area, 4 * PAGE); // room for the mapping and its growth in place; the rest stays as a wall
+    let p = mmap(area, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | 0x10, fd, 0);
+    let mut ok = p == area;
+    if !ok { say(b"  map failed\0"); }
+    // `pg` was not mapped before: the file's byte is there, a store lands in the file, a write shows in the mapping.
+    let page_ok = |m: *mut u8, pg: usize| -> bool {
+        let at = m.add(pg * PAGE);
+        let mut b = [0u8; 2];
+        let old = *at == 0x41 + pg as u8;
+        core::ptr::write_volatile(at.add(9), 0xC0 + pg as u8);
+        let stored = pread_all(fd, pg * PAGE + 9, b.as_mut_ptr(), 2) && b == [0xC0 + pg as u8, 0x41 + pg as u8];
+        let shown = lseek(fd, (pg * PAGE + 20) as _, SEEK_SET) >= 0 && write(fd, b"w".as_ptr(), 1) == 1 && core::ptr::read_volatile(at.add(20)) == b'w';
+        old && stored && shown
+    };
+    if ok {
+        if syscall5(nr::MREMAP, p as usize, PAGE, 2 * PAGE, 0, 0) != p as isize { say(b"  mremap (in place) failed\0"); ok = false; }
+        else if !page_ok(p, 1) { say(b"  grown in place: the new page is not the file's\0"); ok = false; }
+    }
+    if ok {
+        let q = syscall5(nr::MREMAP, p as usize, 2 * PAGE, 3 * PAGE, MREMAP_MAYMOVE | MREMAP_FIXED, area as usize + 4 * PAGE);
+        if q != (area as usize + 4 * PAGE) as isize { say(b"  mremap (move) failed\0"); ok = false; }
+        else {
+            let q = q as usize as *mut u8;
+            if !page_ok(q, 2) { say(b"  grown by a move: the new page is not the file's\0"); ok = false; }
+            if *q.add(PAGE + 9) != 0xC1 { say(b"  the page from before the move changed\0"); ok = false; }
+        }
+    }
+    munmap(area, 8 * PAGE);
+    close(fd);
+    report(name, ok)
+}
+
+/// A mapping grown past the end of its memfd: the new pages are SIGBUS and the file gets no memory for them; when the file
+/// grows they are its pages.
+unsafe fn test_grow_past_eof() -> bool {
+    let name = b"grow_past_eof\0";
+    const NEW: usize = 4096; // pages
+    let say = |m: &[u8]| { puts(m.as_ptr()); };
+    let fd = syscall2(SYS_MEMFD_CREATE_NR, b"memtest-eof\0".as_ptr() as usize, 0) as i32;
+    if fd < 0 || !fd_fill_page(fd, 0, 0x51) { say(b"  setup failed\0"); return report(name, false); }
+    let p = mmap(core::ptr::null_mut(), PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if p as isize == -1 || *p != 0x51 { say(b"  map failed\0"); close(fd); return report(name, false); }
+    let mut ok = true;
+    let free0 = free_ram();
+    let q = syscall5(nr::MREMAP, p as usize, PAGE, (1 + NEW) * PAGE, MREMAP_MAYMOVE, 0);
+    if q <= 0 { say(b"  mremap failed\0"); munmap(p, PAGE); close(fd); return report(name, false); }
+    let q = q as usize as *mut u8;
+    let used = free0.saturating_sub(free_ram());
+    if used > NEW * PAGE / 2 { say_kb(b"  the growth took kib=", used >> 10); write(STDOUT_FILENO, b"\n".as_ptr(), 1); ok = false; }
+    if *q != 0x51 || file_size(fd) != PAGE { say(b"  the old page or the size changed\0"); ok = false; }
+    if child_signal(|| core::ptr::write_volatile(q.add(3 * PAGE), 1)) != 7 { say(b"  a store past the end is not SIGBUS\0"); ok = false; }
+    if !fd_fill_page(fd, 3, 0x54) || *q.add(3 * PAGE) != 0x54 || *q.add(PAGE) != 0 { say(b"  the file grew, the mapping does not show it\0"); ok = false; }
+    munmap(q, (1 + NEW) * PAGE);
+    close(fd);
+    report(name, ok)
+}
+
+/// A shared mapping made longer than its tmpfs file or memfd: pages wholly past the end are SIGBUS for reads and writes, the
+/// file gets no memory for them, the rest of its last page is zeros, and what the file grows by shows up in the mapping.
+unsafe fn test_shared_map_past_eof() -> bool {
+    let name = b"shared_map_past_eof\0";
+    let say = |m: &[u8]| { puts(m.as_ptr()); };
+    let mut ok = true;
+    for memfd in [true, false] {
+        let fd = if memfd { syscall2(SYS_MEMFD_CREATE_NR, b"memtest-past\0".as_ptr() as usize, 0) as i32 }
+                 else { open(b"/tmp/memtest-past\0".as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o600) };
+        if fd < 0 || write(fd, b"0123456789".as_ptr(), 10) != 10 { say(b"  setup failed\0"); return report(name, false); }
+        let p = mmap(core::ptr::null_mut(), 8 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        let far = mmap(core::ptr::null_mut(), PAGE, PROT_READ, MAP_SHARED, fd, (16 * PAGE) as _);
+        if p as isize == -1 || far as isize == -1 { say(b"  map failed\0"); close(fd); return report(name, false); }
+        if *p != b'0' || *p.add(10) != 0 || *p.add(PAGE - 1) != 0 { say(b"  the last page is wrong\0"); ok = false; }
+        if child_signal(|| { core::ptr::read_volatile(p.add(PAGE)); }) != 7 { say(b"  a read past the end is not SIGBUS\0"); ok = false; }
+        if child_signal(|| core::ptr::write_volatile(p.add(7 * PAGE), 1)) != 7 { say(b"  a store past the end is not SIGBUS\0"); ok = false; }
+        if child_signal(|| { core::ptr::read_volatile(far); }) != 7 { say(b"  a map that starts past the end is not SIGBUS\0"); ok = false; }
+        if file_size(fd) != 10 { say(b"  the size changed\0"); ok = false; }
+        if syscall2(SYS_FTRUNCATE_NR, fd as usize, 3 * PAGE) != 0 || *p.add(2 * PAGE) != 0 { say(b"  the grown file is not in the mapping\0"); ok = false; }
+        *p.add(PAGE) = 0x77;
+        let mut b = [0u8; 1];
+        if lseek(fd, PAGE as _, SEEK_SET) < 0 || read(fd, b.as_mut_ptr(), 1) != 1 || b[0] != 0x77 { say(b"  a store did not reach the file\0"); ok = false; }
+        if child_signal(|| { core::ptr::read_volatile(p.add(3 * PAGE)); }) != 7 { say(b"  the page after the new end is not SIGBUS\0"); ok = false; }
+        munmap(p, 8 * PAGE);
+        munmap(far, PAGE);
+        close(fd);
+        if !memfd { unlink(b"/tmp/memtest-past\0".as_ptr()); }
+    }
+    report(name, ok)
+}
+
+/// A private mapping too big to be copied at mmap time, of a two-page memfd: SIGBUS past the end, a store stays private, and
+/// neither the map nor its accesses give the file memory for pages it does not have.
+unsafe fn test_big_private_past_eof() -> bool {
+    let name = b"big_private_past_eof\0";
+    let len: usize = 300 << 20;
+    let say = |m: &[u8]| { puts(m.as_ptr()); };
+    let fd = syscall2(SYS_MEMFD_CREATE_NR, b"memtest-bigpast\0".as_ptr() as usize, 0) as i32;
+    if fd < 0 || !fd_fill_page(fd, 0, 0x21) || !fd_fill_page(fd, 1, 0x22) { say(b"  setup failed\0"); return report(name, false); }
+    let free0 = meminfo_kb(b"MemFree:");
+    let p = mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if p as isize == -1 { say(b"  map failed\0"); close(fd); return report(name, false); }
+    let mut ok = true;
+    // Eager, the map took 300 MiB; 100 MiB leaves room for what else runs.
+    if meminfo_kb(b"MemFree:") + (100 << 10) < free0 { say(b"  the map took memory for pages past the end\0"); ok = false; }
+    if *p != 0x21 || *p.add(PAGE) != 0x22 { say(b"  wrong data\0"); ok = false; }
+    if child_signal(|| { core::ptr::read_volatile(p.add(2 * PAGE)); }) != 7 { say(b"  a read past the end is not SIGBUS\0"); ok = false; }
+    if child_signal(|| core::ptr::write_volatile(p.add(len - PAGE), 1)) != 7 { say(b"  a store past the end is not SIGBUS\0"); ok = false; }
+    core::ptr::write_volatile(p.add(PAGE), 0x99);
+    let mut b = [0u8; 1];
+    if !pread_all(fd, PAGE, b.as_mut_ptr(), 1) || b[0] != 0x22 { say(b"  a private store reached the file\0"); ok = false; }
+    if !fd_fill_page(fd, 2, 0x23) || *p.add(2 * PAGE) != 0x23 { say(b"  the grown file is not in the mapping\0"); ok = false; }
+    if *p.add(PAGE) != 0x99 { say(b"  the private store is gone\0"); ok = false; }
+    if file_size(fd) != 3 * PAGE { say(b"  the size changed\0"); ok = false; }
+    munmap(p, len);
+    close(fd);
+    report(name, ok)
+}
+
 /// Write `byte` over page `pg` of `fd` through write(2).
 unsafe fn fd_fill_page(fd: i32, pg: usize, byte: u8) -> bool {
     let buf = malloc(PAGE);
@@ -4138,7 +4670,7 @@ unsafe fn cq_line(tag: &[u8]) -> bool {
 }
 
 /// Shared page of the teardown test: [0] stop, [1] window-open time (ns, 0 = closed), [2..] max
-/// gap per spinner (ns), [64] victim's exit start (ns).
+/// gap per spinner (ns), [64] victim's exit start (ns), [65] latest tick while the victim filled its memory (ms).
 unsafe fn spinner(shared: *mut u64, slot: usize) -> ! {
     let mut prev = now_ns();
     loop {
@@ -4182,6 +4714,10 @@ unsafe fn test_teardown_irq_latency() -> bool {
             if p as isize == -1 { exit(1); }
             let mut o = 0; while o < CHUNK { core::ptr::write_volatile(p.add(o), 1); o += PAGE; }
         }
+        // Reading resets the kernel's counter. The seconds of page faults before this point are not the teardown under
+        // test: on a loaded host a vCPU that is off its CPU for 260 ms at any time in them failed the test. The
+        // spinners' gaps count from here on too.
+        core::ptr::write_volatile(shared.add(65), late_tick_max_ms().unwrap_or(0) as u64);
         core::ptr::write_volatile(shared.add(64), now_ns());
         core::ptr::write_volatile(shared.add(1), now_ns());
         exit(0);
@@ -4194,6 +4730,7 @@ unsafe fn test_teardown_irq_latency() -> bool {
     for i in 0..SPIN { wait4(sp[i], core::ptr::null_mut(), 0, core::ptr::null_mut()); }
     let t_exit = core::ptr::read_volatile(shared.add(64));
     let teardown = if t_exit == 0 { 0 } else { t_reaped.saturating_sub(t_exit) };
+    let late_fill = core::ptr::read_volatile(shared.add(65));
     let mut worst = 0u64;
     for i in 0..SPIN { worst = worst.max(core::ptr::read_volatile(shared.add(2 + i))); }
     munmap(shared as *mut u8, PAGE);
@@ -4204,6 +4741,7 @@ unsafe fn test_teardown_irq_latency() -> bool {
         Some(l) => say_kb(b" late_tick_max_ms=", l),
         None => { write(STDOUT_FILENO, b" late_tick_max_ms=?".as_ptr(), 19); }
     }
+    say_kb(b" late_tick_while_filling_ms=", late_fill as usize);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     let _ = cq_line(b"  cq");
     let victim_ok = (st & 0x7f) == 0 && ((st >> 8) & 0xff) == 0;
@@ -4213,6 +4751,107 @@ unsafe fn test_teardown_irq_latency() -> bool {
     // out most of the teardown.
     report(name, victim_ok && t_exit != 0 && late.map_or(true, |l| l <= 250)
                  && worst < 100_000_000.max(teardown / 2))
+}
+
+/// Best time in ns of `n` rounds of 64 one-page mmap+munmap pairs, per pair; 0 on failure.
+unsafe fn mmap_pair_ns(n: usize) -> u64 {
+    let mut best = u64::MAX;
+    for _ in 0..n {
+        let t0 = now_ns();
+        for _ in 0..64 {
+            let p = mmap(core::ptr::null_mut(), PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if p as isize == -1 || munmap(p, PAGE) != 0 { return 0; }
+        }
+        best = best.min((now_ns() - t0) / 64);
+    }
+    best.max(1)
+}
+
+/// A process with 25 000 mappings (rustc) must not pay for all of them on every mmap and munmap: the pair may cost at
+/// most four times what it costs with a handful. Then mprotect makes the pieces equal, and they are few again.
+unsafe fn test_vma_scale() -> bool {
+    let name = b"vma_scale\0";
+    const MAPS: usize = 25_000;
+    let few = mmap_pair_ns(20);
+    let base = mmap(core::ptr::null_mut(), MAPS * PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if base as isize == -1 { return report(name, false); }
+    let mut ok = true;
+    let t0 = now_ns();
+    // Every second page gets another protection: MAPS mappings.
+    let mut i = 1;
+    while i < MAPS { if mprotect_raw(base.add(i * PAGE), PAGE, PROT_READ | PROT_WRITE) != 0 { ok = false; break; } i += 2; }
+    let cut = (now_ns() - t0) / (MAPS as u64 / 2);
+    let many = mmap_pair_ns(20);
+    let t1 = now_ns();
+    let mut i = 1;
+    while i < MAPS { if mprotect_raw(base.add(i * PAGE), PAGE, PROT_READ) != 0 { ok = false; break; } i += 2; }
+    let join = (now_ns() - t1) / (MAPS as u64 / 2);
+    // One mapping again: a page in the middle can be read, and the whole range goes with one call.
+    if core::ptr::read_volatile(base.add(MAPS / 2 * PAGE)) != 0 { ok = false; }
+    let maps = count_maps_in(base as usize, base as usize + MAPS * PAGE);
+    if munmap(base, MAPS * PAGE) != 0 { ok = false; }
+    say_kb(b"  mmap+munmap ns: few=", few as usize);
+    say_kb(b" many=", many as usize);
+    say_kb(b" mprotect ns: cut=", cut as usize);
+    say_kb(b" join=", join as usize);
+    say_kb(b" mappings left=", maps);
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    report(name, ok && few != 0 && many != 0 && many <= few * 4 && maps == 1)
+}
+
+/// Nanoseconds of one mprotect when the last page but one of `pages` resident pages loses and regains write access.
+unsafe fn toggle_ns(pages: usize) -> u64 {
+    let p = mmap(core::ptr::null_mut(), pages * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if p as isize == -1 { return 0; }
+    for i in 0..pages { core::ptr::write_volatile(p.add(i * PAGE), 1); }
+    let at = p.add((pages - 2) * PAGE);
+    let (mut best, mut ok) = (u64::MAX, true);
+    for _ in 0..20 {
+        let t0 = now_ns();
+        for _ in 0..32 {
+            ok &= mprotect_raw(at, PAGE, PROT_READ) == 0 && mprotect_raw(at, PAGE, PROT_READ | PROT_WRITE) == 0;
+        }
+        best = best.min((now_ns() - t0) / 64);
+    }
+    ok &= core::ptr::read_volatile(at) == 1 && munmap(p, pages * PAGE) == 0;
+    if ok { best.max(1) } else { 0 }
+}
+
+/// One page of a large resident region changes its protection and back (a JIT, a guard page): the call may not walk the
+/// other pages. 256 MiB may cost at most four times what 1 MiB costs.
+unsafe fn test_mprotect_toggle() -> bool {
+    let name = b"mprotect_toggle\0";
+    let big = (free_ram() / 4).min(256 << 20) / PAGE;
+    if big < (32 << 20) / PAGE { puts(b"  not enough RAM: skipped\0".as_ptr()); return report(name, true); }
+    let (few, many) = (toggle_ns(256), toggle_ns(big));
+    say_kb(b"  mprotect ns: in 1 MiB=", few as usize);
+    say_kb(b" in a large region=", many as usize);
+    say_kb(b" pages=", big);
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    report(name, few != 0 && many != 0 && many <= few * 4)
+}
+
+/// Lines of /proc/self/maps that overlap `[lo, hi)`.
+unsafe fn count_maps_in(lo: usize, hi: usize) -> usize {
+    let fd = open(b"/proc/self/maps\0".as_ptr(), 0, 0);
+    if fd < 0 { return usize::MAX; }
+    let mut buf = [0u8; 4096];
+    let (mut n, mut nums, mut cur, mut field) = (0usize, [0usize; 2], 0usize, 0usize);
+    loop {
+        let r = read(fd, buf.as_mut_ptr(), buf.len());
+        if r <= 0 { break; }
+        for &c in &buf[..r as usize] {
+            match c {
+                b'\n' => { if nums[0] < hi && nums[1] > lo { n += 1; } field = 0; cur = 0; }
+                b'-' if field == 0 => { nums[0] = cur; cur = 0; field = 1; }
+                b' ' if field == 1 => { nums[1] = cur; field = 2; }
+                _ if field < 2 => cur = cur * 16 + (c as char).to_digit(16).unwrap_or(0) as usize,
+                _ => {}
+            }
+        }
+    }
+    close(fd);
+    n
 }
 
 /// L1.13: fork() of a big resident address space and a /proc/self/smaps read
@@ -4344,6 +4983,208 @@ unsafe fn test_mincore_hole_huge_munmap() -> bool {
     say_kb(b" bad=", bad);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     report(name, bad == 0 && lost < 2 * MIB)
+}
+
+/// madvise, mprotect, fork and munmap over ranges that take the kernel several holds (`mm::vmm::WALK_BUDGET` pages each): the
+/// same result as in one go, and a time that depends on the resident pages, not on the size of the range.
+unsafe fn test_range_calls() -> bool { bounded_isolated(b"range_calls\0", range_calls, 60) }
+
+unsafe fn range_calls() -> bool {
+    let name = b"range_calls\0";
+    let mut ok = true;
+    let mut check = |c: bool, m: &[u8]| { if !c { ok = false; puts(m.as_ptr()); } };
+    const RW: i32 = PROT_READ | PROT_WRITE;
+    let val = |i: usize| (i % 251) as u8 + 1;
+
+    // 1. Many resident pages, two mappings and a hole between them.
+    const N: usize = 9000;
+    const HOLE: usize = 5000;
+    let p = mmap(core::ptr::null_mut(), N * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    if p as isize == -1 { return report(name, false); }
+    for i in 0..N { *p.add(i * PAGE) = val(i); }
+    let holds = |lo: usize, hi: usize, zero: bool| (lo..hi).filter(|&i| i != HOLE)
+        .all(|i| core::ptr::read_volatile(p.add(i * PAGE)) == if zero { 0 } else { val(i) });
+    check(mprotect_raw(p, N * PAGE, 0) == 0 && mprotect_raw(p, N * PAGE, PROT_READ) == 0, b"  mprotect failed\0");
+    check(holds(0, N, false), b"  mprotect: contents changed\0");
+    let pid = fork();
+    if pid == 0 {
+        // Read-only up to the last page: the write must fail.
+        core::ptr::write_volatile(p.add((N - 1) * PAGE), 1);
+        exit(0);
+    }
+    let st = wait_status(pid);
+    check(st & 0x7f == 11, b"  mprotect: the last page is still writable\0");
+    check(mprotect_raw(p, N * PAGE, RW) == 0, b"  mprotect back failed\0");
+    for i in 0..N { *p.add(i * PAGE + 1) = 7; }
+    munmap(p.add(HOLE * PAGE) as _, PAGE);
+    check(madvise_raw(p.add(100 * PAGE), (N - 200) * PAGE, MADV_DONTNEED) == -12, b"  madvise over a hole: not ENOMEM\0");
+    check(holds(0, 100, false) && holds(N - 100, N, false), b"  madvise: a page outside the range changed\0");
+    check(holds(100, N - 100, true), b"  madvise: a page of the range was kept\0");
+    munmap(p as _, N * PAGE);
+
+    // 2. Shared anonymous memory keeps its contents, for the other process too.
+    let s = mmap(core::ptr::null_mut(), N * PAGE, RW, MAP_SHARED | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    if s as isize == -1 { return report(name, false); }
+    for i in 0..N { *s.add(i * PAGE) = val(i); }
+    let pid = fork();
+    if pid == 0 {
+        if madvise_raw(s, N * PAGE, MADV_DONTNEED) != 0 { exit(2); }
+        for i in 0..N { if core::ptr::read_volatile(s.add(i * PAGE)) != val(i) { exit(3); } }
+        exit(if munmap(s as _, N * PAGE) == 0 { 0 } else { 4 });
+    }
+    check(wait_status(pid) == 0, b"  shared: wrong in the child\0");
+    check((0..N).all(|i| *s.add(i * PAGE) == val(i)), b"  shared: contents lost\0");
+    munmap(s as _, N * PAGE);
+
+    // 3. Large ranges with two resident pages each.
+    const MAPS: usize = 16;
+    const LEN: usize = 32 << 30;
+    const LIMIT_NS: u64 = 100_000_000;
+    let mut maps = [core::ptr::null_mut::<u8>(); MAPS];
+    let mut best = [u64::MAX; 4];
+    for _ in 0..3 {
+        for m in maps.iter_mut() {
+            *m = mmap(core::ptr::null_mut(), LEN, RW, MAP_PRIVATE | MAP_ANONYMOUS | 0x4000, -1, 0) as *mut u8;
+            if *m as isize == -1 { puts(b"  no address space\0".as_ptr()); return report(name, false); }
+            **m = 1;
+            *m.add(LEN - PAGE) = 2;
+        }
+        let mut t = [0u64; 5];
+        t[0] = now_ns();
+        for m in maps { check(mprotect_raw(m, LEN, PROT_READ) == 0 && mprotect_raw(m, LEN, RW) == 0, b"  large: mprotect failed\0"); }
+        t[1] = now_ns();
+        let pid = fork();
+        if pid == 0 { exit(if maps.iter().all(|m| **m == 1 && *m.add(LEN - PAGE) == 2) { 0 } else { 1 }); }
+        check(wait_status(pid) == 0, b"  large: wrong in the child\0");
+        t[2] = now_ns();
+        for m in maps { check(madvise_raw(m, LEN, MADV_DONTNEED) == 0, b"  large: madvise failed\0"); }
+        t[3] = now_ns();
+        check(maps.iter().all(|m| **m == 0 && *m.add(LEN - PAGE) == 0), b"  large: madvise kept a page\0");
+        let t3 = now_ns();
+        for m in maps { check(munmap(m as _, LEN) == 0, b"  large: munmap failed\0"); }
+        t[4] = now_ns() - t3 + t[3];
+        for i in 0..4 { best[i] = best[i].min(t[i + 1] - t[i]); }
+    }
+    let labels: [&[u8]; 4] = [b"  us: mprotect=", b" fork=", b" madvise=", b" munmap="];
+    for (l, &ns) in labels.iter().zip(best.iter()) { say_kb(l, (ns / 1000) as usize); }
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    check(best.iter().all(|&ns| ns < LIMIT_NS), b"  large: too slow\0");
+    report(name, ok)
+}
+
+/// The same for what takes page-table entries or VMAs along: munmap of a shared mapping, a shrinking break, mremap, and a fork while
+/// somebody else looks at this address space all the time.
+unsafe fn test_range_moves() -> bool { bounded_isolated(b"range_moves\0", range_moves, 60) }
+
+unsafe fn range_moves() -> bool {
+    let name = b"range_moves\0";
+    let mut ok = true;
+    let mut check = |c: bool, m: &[u8]| { if !c { ok = false; puts(m.as_ptr()); } };
+    const RW: i32 = PROT_READ | PROT_WRITE;
+    const N: usize = 9000;
+    let val = |i: usize| (i % 251) as u8 + 1;
+    let same = |p: *mut u8, lo: usize, hi: usize| (lo..hi).all(|i| core::ptr::read_volatile(p.add(i * PAGE)) == val(i));
+    // mprotect of a page that isn't mapped is ENOMEM.
+    let gone = |p: *mut u8, n: usize| (0..n).step_by(511).chain([n - 1]).all(|i| mprotect_raw(p.add(i * PAGE), PAGE, PROT_READ) == -12);
+
+    // 1. munmap in the middle of a mapping of a memfd: the ends stay, and so does the object.
+    let mfd = syscall2(SYS_MEMFD_CREATE_NR, b"memtest-range\0".as_ptr() as usize, 0) as i32;
+    if mfd < 0 { return report(name, false); }
+    syscall2(SYS_FTRUNCATE_NR, mfd as usize, N * PAGE);
+    let s = mmap(core::ptr::null_mut(), N * PAGE, RW, MAP_SHARED, mfd, 0) as *mut u8;
+    if s as isize == -1 { return report(name, false); }
+    for i in 0..N { *s.add(i * PAGE) = val(i); }
+    check(munmap(s.add(3 * PAGE) as _, (N - 6) * PAGE) == 0, b"  shared: munmap failed\0");
+    check(same(s, 0, 3) && same(s, N - 3, N), b"  shared: a page outside the range changed\0");
+    check(gone(s.add(3 * PAGE), N - 6), b"  shared: a part of the range is still mapped\0");
+    munmap(s as _, N * PAGE);
+
+    // 2. The same object moved whole, then grown by many pages; still the same object.
+    let s = mmap(core::ptr::null_mut(), N * PAGE, RW, MAP_SHARED, mfd, 0) as *mut u8;
+    let room = mmap(core::ptr::null_mut(), 2 * N * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    if s as isize == -1 || room as isize == -1 { return report(name, false); }
+    check(same(s, 0, N), b"  shared: contents lost\0");
+    for i in 0..2 * N { *room.add(i * PAGE) = 0xEE; }
+    syscall2(SYS_FTRUNCATE_NR, mfd as usize, 2 * N * PAGE);
+    let q = syscall5(nr::MREMAP, s as usize, N * PAGE, 2 * N * PAGE, MREMAP_MAYMOVE | MREMAP_FIXED, room as usize) as *mut u8;
+    check(q == room, b"  shared: mremap failed\0");
+    if q == room {
+        check(same(q, 0, N), b"  shared: wrong after the move\0");
+        check((N..2 * N).all(|i| *q.add(i * PAGE) == 0), b"  shared: the new pages are not empty\0");
+        check(gone(s, N), b"  shared: the old range is still mapped\0");
+        *q.add((2 * N - 1) * PAGE) = 0x5A;
+        let mut b = 0u8;
+        check(pread_all(mfd, (2 * N - 1) * PAGE, &mut b, 1) && b == 0x5A, b"  shared: a new page is not the object's\0");
+    }
+    munmap(room as _, 2 * N * PAGE);
+    close(mfd);
+
+    // 3. Private pages shared copy-on-write with a child move; each side keeps its own.
+    let p = mmap(core::ptr::null_mut(), N * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    let wall = mmap(p.add(N * PAGE), PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | 0x10_0000, -1, 0);
+    if p as isize == -1 { return report(name, false); }
+    for i in 0..N { *p.add(i * PAGE) = val(i); }
+    let pid = fork();
+    if pid == 0 {
+        let q = syscall5(nr::MREMAP, p as usize, N * PAGE, (N + 8) * PAGE, MREMAP_MAYMOVE, 0) as *mut u8;
+        if (q as isize) < 0 { exit(2); }
+        if !same(q, 0, N) || *q.add((N + 7) * PAGE) != 0 { exit(3); }
+        if !gone(p, N) { exit(4); }
+        for i in 0..N { *q.add(i * PAGE) = 0x77; }
+        if (0..N).any(|i| *q.add(i * PAGE) != 0x77) { exit(5); }
+        exit(0);
+    }
+    check(wait_status(pid) == 0, b"  private: wrong in the child\0");
+    check(same(p, 0, N), b"  private: a store of the child is seen here\0");
+
+    // 4. The break up and down again.
+    let old = syscall3(nr::BRK, 0, 0, 0) as usize;
+    let new = (old + PAGE - 1 & !(PAGE - 1)) + N * PAGE;
+    if syscall3(nr::BRK, new, 0, 0) as usize == new {
+        let h = (new - N * PAGE) as *mut u8;
+        for i in 0..N { *h.add(i * PAGE) = val(i); }
+        check(syscall3(nr::BRK, h as usize + PAGE, 0, 0) as usize == h as usize + PAGE, b"  brk: the shrink failed\0");
+        check(same(h, 0, 1) && gone(h.add(PAGE), N - 1), b"  brk: wrong after the shrink\0");
+        check(syscall3(nr::BRK, new, 0, 0) as usize == new, b"  brk: does not grow again\0");
+        check((1..N).all(|i| *h.add(i * PAGE) == 0), b"  brk: old contents after growing again\0");
+        syscall3(nr::BRK, old, 0, 0);
+    } else { check(false, b"  brk: no room\0"); }
+
+    // 5. fork while two other processes read this one's /proc files.
+    let mut path = [0u8; 32];
+    let me = getpid() as usize;
+    let mut readers = [0i32; 2];
+    for (k, r) in readers.iter_mut().enumerate() {
+        *r = fork();
+        if *r == 0 {
+            let mut n = 0;
+            for &c in b"/proc/" { path[n] = c; n += 1; }
+            let mut div = 1; while me / div >= 10 { div *= 10; }
+            while div > 0 { path[n] = b'0' + (me / div % 10) as u8; n += 1; div /= 10; }
+            for &c in if k == 0 { &b"/smaps\0"[..] } else { &b"/status\0"[..] } { path[n] = c; n += 1; }
+            let mut buf = [0u8; 4096];
+            loop {
+                let fd = open(path.as_ptr(), 0, 0);
+                if fd < 0 { exit(0); }
+                while read(fd, buf.as_mut_ptr(), buf.len()) > 0 {}
+                close(fd);
+            }
+        }
+    }
+    for round in 0..20u8 {
+        *p.add(5 * PAGE + 1) = round;
+        let pid = fork();
+        if pid == 0 {
+            if !same(p, 0, N) || *p.add(5 * PAGE + 1) != round { exit(1); }
+            for i in 0..N { *p.add(i * PAGE) = 0x33; }
+            exit(0);
+        }
+        if wait_status(pid) != 0 || !same(p, 0, N) { check(false, b"  fork: wrong while the address space is being read\0"); break; }
+    }
+    for r in readers { if r > 0 { syscall2(nr::KILL, r as usize, 9); wait_status(r); } }
+    munmap(p as _, N * PAGE);
+    if wall as isize != -1 { munmap(wall, PAGE); }
+    report(name, ok)
 }
 
 /// `prefill_paged` of /proc/kmemstat: private file copies made of single frames (None: the kernel does not count them).
@@ -4745,6 +5586,76 @@ unsafe fn private_map_ops(mib: usize, rounds: usize) -> bool {
     ok
 }
 
+#[cfg(target_arch = "x86_64")] const SYS_FALLOCATE_TL: usize = 285;
+#[cfg(target_arch = "aarch64")] const SYS_FALLOCATE_TL: usize = 47;
+
+/// `mm.tmplazy=1`: a private map of a small tmpfs file behaves as on Linux: SIGBUS past EOF, write(2) shows in pages not
+/// stored to, MADV_DONTNEED gives the file's bytes again, a truncate takes the private copies past the new end too, a hole
+/// punch does not, a tail grown by mremap never lets a store through to the file, and mapping alone costs no memory.
+unsafe fn test_private_tmpfs_lazy() -> bool {
+    let name = b"private_tmpfs_lazy\0";
+    let say = |m: &[u8]| { puts(m.as_ptr()); };
+    const N: usize = 40; // more than one fault-around window
+    let path = b"/tmp/.tmplazy\0";
+    let fd = pc_make_file(path, N, 0x31);
+    if fd < 0 { say(b"  create failed\0"); return report(name, false); }
+    let mut ok = true;
+    let mut chk = |good: bool, m: &[u8]| if !good { ok = false; puts(m.as_ptr()); };
+    let byte = |pg: usize| { let mut b = [0u8; 1]; if pread_all(fd, pg * PAGE, b.as_mut_ptr(), 1) { b[0] as i32 } else { -1 } };
+    let p = mmap(core::ptr::null_mut(), (N + 2) * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) as *mut u8;
+    if p as isize == -1 { say(b"  map failed\0"); close(fd); unlink(path.as_ptr()); return report(name, false); }
+    let rd = |pg: usize| core::ptr::read_volatile(p.add(pg * PAGE)) as i32;
+    chk((0..N).all(|i| rd(i) == byte(i)), b"  wrong data\0");
+    chk(child_signal(|| { let _ = rd(N); }) == 7, b"  read past EOF did not SIGBUS\0");
+    chk(child_signal(|| { core::ptr::write_volatile(p.add((N + 1) * PAGE), 1); }) == 7, b"  store past EOF did not SIGBUS\0");
+    // A private store, and a later write(2) to both kinds of pages.
+    let b3 = byte(3);
+    core::ptr::write_volatile(p.add(3 * PAGE), 0xEE);
+    chk(rd(3) == 0xEE && byte(3) == b3, b"  private store reached the file\0");
+    chk(fd_fill_page(fd, 3, 0x51) && fd_fill_page(fd, 4, 0x52), b"  write failed\0");
+    chk(rd(3) == 0xEE, b"  write(2) replaced a private copy\0");
+    chk(rd(4) == 0x52, b"  write(2) not visible in a clean page\0");
+    chk(madvise_raw(p, N * PAGE, MADV_DONTNEED) == 0 && rd(3) == 0x51 && rd(4) == 0x52, b"  MADV_DONTNEED: not the file\0");
+    // Punch pages 5 and 6: 5 has a private copy.
+    core::ptr::write_volatile(p.add(5 * PAGE), 0xE5);
+    let _ = rd(6);
+    chk(syscall5(SYS_FALLOCATE_TL, fd as usize, 3, 5 * PAGE, 2 * PAGE, 0) == 0, b"  punch failed\0");
+    chk(rd(5) == 0xE5, b"  punch took a private copy\0");
+    chk(rd(6) == 0, b"  punched page is not zero\0");
+    // Truncate below a private copy, then grow back.
+    core::ptr::write_volatile(p.add(20 * PAGE), 0xE0);
+    chk(syscall2(SYS_FTRUNCATE_NR, fd as usize, 10 * PAGE) == 0, b"  truncate failed\0");
+    chk(child_signal(|| { let _ = rd(20); }) == 7, b"  private copy past the new end did not SIGBUS\0");
+    chk(child_signal(|| { let _ = rd(12); }) == 7, b"  clean page past the new end did not SIGBUS\0");
+    chk(rd(9) == byte(9), b"  page before the new end lost\0");
+    chk(syscall2(SYS_FTRUNCATE_NR, fd as usize, N * PAGE) == 0 && rd(20) == 0 && rd(12) == 0, b"  regrown pages are not zeros\0");
+    munmap(p as _, (N + 2) * PAGE);
+    // mremap: the new pages are the file's, and stay private.
+    let p = mmap(core::ptr::null_mut(), 8 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) as *mut u8;
+    let q = syscall5(nr::MREMAP, p as usize, 8 * PAGE, 16 * PAGE, MREMAP_MAYMOVE, 0);
+    if q > 0 {
+        let q = q as usize as *mut u8;
+        let b9 = byte(9);
+        chk(core::ptr::read_volatile(q.add(9 * PAGE)) as i32 == b9, b"  mremap tail: wrong data\0");
+        core::ptr::write_volatile(q.add(9 * PAGE), 0xD9);
+        core::ptr::write_volatile(q.add(10 * PAGE), 0xDA);
+        chk(byte(9) == b9 && byte(10) == 0, b"  mremap tail: store reached the file\0");
+        munmap(q as _, 16 * PAGE);
+    } else { chk(false, b"  mremap failed\0"); }
+    // 64 MiB mapped, one page touched.
+    chk(syscall2(SYS_FTRUNCATE_NR, fd as usize, 64 << 20) == 0, b"  growing failed\0");
+    let free0 = free_ram();
+    let p = mmap(core::ptr::null_mut(), 64 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) as *mut u8;
+    if p as isize == -1 { chk(false, b"  64 MiB map failed\0"); } else {
+        core::ptr::write_volatile(p.add(30 << 20), 1);
+        chk(free_ram() + (16 << 20) > free0, b"  the map was copied\0");
+        munmap(p as _, 64 << 20);
+    }
+    close(fd);
+    unlink(path.as_ptr());
+    report(name, ok)
+}
+
 /// [`private_map_ops`] with contiguous memory at hand (the fragmented case is part of `private_tmpfs_fragmented`).
 unsafe fn test_private_tmpfs_ops() -> bool {
     report(b"private_tmpfs_ops\0", private_map_ops(8, 12))
@@ -4917,8 +5828,8 @@ unsafe fn test_big_shared_map() -> bool {
     report(b"big_shared_map\0", ok)
 }
 
-/// ftruncate below an aliased private map: pages the mapper CoW'd keep their
-/// data (Linux); untouched pages past the new EOF are SIGBUS.
+/// ftruncate below an aliased private map: SIGBUS past the new EOF, for the pages the mapper CoW'd too (Linux's truncate
+/// unmaps private copies, as `truncate_mapped_sigbus` checks for other files); a copy below the new end stays.
 unsafe fn test_big_private_truncate() -> bool {
     const MIB: usize = 1 << 20;
     let size = 300 * MIB;
@@ -4933,8 +5844,10 @@ unsafe fn test_big_private_truncate() -> bool {
     if bad(p) { say(b"  private map failed\0"); close(fd); unlink(path.as_ptr()); return report(b"big_private_truncate\0", false); }
     let cowed = [4 * PAGE, 10 * PAGE, size / 2];
     for &o in &cowed { core::ptr::write_volatile(p.add(o), 0x5A); }
+    core::ptr::write_volatile(p.add(PAGE), 0x5B);
     if syscall2(SYS_FTRUNCATE_NR, fd as usize, 2 * PAGE) != 0 { say(b"  shrink failed\0"); ok = false; }
-    for &o in &cowed { if core::ptr::read_volatile(p.add(o)) != 0x5A { say(b"  CoW'd page lost by truncate\0"); ok = false; } }
+    for &o in &cowed { if child_signal(|| { let _ = core::ptr::read_volatile(p.add(o)); }) != 7 { say(b"  CoW'd page past EOF not SIGBUS\0"); ok = false; } }
+    if core::ptr::read_volatile(p.add(PAGE)) != 0x5B { say(b"  CoW'd page below EOF lost by truncate\0"); ok = false; }
     // An untouched page past EOF is SIGBUS.
     let pid = fork();
     if pid == 0 {
@@ -4950,9 +5863,8 @@ unsafe fn test_big_private_truncate() -> bool {
     report(b"big_private_truncate\0", ok)
 }
 
-/// fork() of an aliased private map, then ftruncate in the parent: the
-/// parent's CoW'd page P and the child's own CoW'd page Q both survive in the
-/// child; an untouched page past EOF is SIGBUS.
+/// fork() of an aliased private map, then ftruncate in the parent: past EOF everything is SIGBUS in both, the parent's
+/// CoW'd page P and the child's own CoW'd page Q included; the CoW'd pages below EOF stay, each side's its own.
 unsafe fn test_big_private_fork_truncate() -> bool {
     const MIB: usize = 1 << 20;
     let size = 300 * MIB;
@@ -4969,14 +5881,17 @@ unsafe fn test_big_private_fork_truncate() -> bool {
     if bad(p) || bad(flag) { say(b"  map failed\0"); close(fd); unlink(path.as_ptr()); return report(name, false); }
     let (pp, qq, rr) = (4 * PAGE, 10 * PAGE, 20 * PAGE);
     core::ptr::write_volatile(p.add(pp), 0xA1);
+    core::ptr::write_volatile(p, 0xA0);
     let pid = fork();
     if pid == 0 {
         let mut bits = 0u8;
         core::ptr::write_volatile(p.add(qq), 0xB2);
+        core::ptr::write_volatile(p.add(PAGE), 0xB1);
         core::ptr::write_volatile(flag, 1);
         while core::ptr::read_volatile(flag) != 2 {}
-        if core::ptr::read_volatile(p.add(qq)) != 0xB2 { bits |= 1; }
-        if core::ptr::read_volatile(p.add(pp)) != 0xA1 { bits |= 2; }
+        if child_signal(|| { let _ = core::ptr::read_volatile(p.add(qq)); }) != 7 { bits |= 1; }
+        if child_signal(|| { let _ = core::ptr::read_volatile(p.add(pp)); }) != 7 { bits |= 2; }
+        if core::ptr::read_volatile(p.add(PAGE)) != 0xB1 || core::ptr::read_volatile(p) != 0xA0 { bits |= 4; }
         core::ptr::write_volatile(flag.add(1), bits);
         core::ptr::write_volatile(flag, 3);
         let _ = core::ptr::read_volatile(p.add(rr));
@@ -4984,12 +5899,14 @@ unsafe fn test_big_private_fork_truncate() -> bool {
     }
     while core::ptr::read_volatile(flag) != 1 {}
     if syscall2(SYS_FTRUNCATE_NR, fd as usize, 2 * PAGE) != 0 { say(b"  shrink failed\0"); ok = false; }
-    if core::ptr::read_volatile(p.add(pp)) != 0xA1 { say(b"  parent P lost\0"); ok = false; }
+    if child_signal(|| { let _ = core::ptr::read_volatile(p.add(pp)); }) != 7 { say(b"  parent P past EOF not SIGBUS\0"); ok = false; }
+    if core::ptr::read_volatile(p) != 0xA0 || core::ptr::read_volatile(p.add(PAGE)) != 0 { say(b"  parent's pages below EOF wrong\0"); ok = false; }
     core::ptr::write_volatile(flag, 2);
     while core::ptr::read_volatile(flag) != 3 {}
     let bits = core::ptr::read_volatile(flag.add(1));
-    if bits & 1 != 0 { say(b"  child Q lost by parent truncate\0"); ok = false; }
-    if bits & 2 != 0 { say(b"  child inherited P lost by truncate\0"); ok = false; }
+    if bits & 1 != 0 { say(b"  child Q past EOF not SIGBUS\0"); ok = false; }
+    if bits & 2 != 0 { say(b"  child inherited P past EOF not SIGBUS\0"); ok = false; }
+    if bits & 4 != 0 { say(b"  child's copies below EOF lost\0"); ok = false; }
     let mut st: i32 = 0;
     wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
     if st & 0x7f != 7 { say(b"  untouched page past EOF not SIGBUS\0"); ok = false; }

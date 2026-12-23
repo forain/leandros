@@ -24,6 +24,7 @@ extern crate alloc;
 
 pub mod clone;
 pub mod oom;
+pub mod audit;
 pub mod asfree;
 pub mod aswalk;
 pub mod wedge;
@@ -34,7 +35,10 @@ pub mod playstat;
 pub mod context;
 pub mod caps;
 pub mod fsctx;
+pub mod held;
 pub mod ns;
+pub mod cgcpu;
+pub mod cgweight;
 pub mod cgroup;
 pub mod pidns;
 pub mod cred;
@@ -48,9 +52,11 @@ pub mod wakestat;
 pub mod pcsample;
 pub mod sysacct;
 pub mod runqueue;
+pub mod ring;
 pub mod signal;
 pub mod random;
 pub mod rseq;
+pub mod membarrier;
 pub mod rtq;
 pub mod bpfcg;
 pub mod seccomp;
@@ -59,18 +65,23 @@ pub mod uaccess;
 // Kernel facilities for in-kernel drivers (lane kfacil, 2026-10-07): IRQ
 // context queries, sleeping locks, kernel threads with arguments, a work
 // queue and high-resolution timers. See artifacts/notes/lane-kfacil-2026-10-07.md.
+pub mod conline;
 pub mod irqctx;
 pub mod spinheld;
 pub mod lockdep;
 pub mod kmodgen;
+mod killcheck;
 pub mod ksync;
 pub mod kthread;
 pub mod workqueue;
 pub mod hrtimer;
+pub mod clock;
+pub mod ntp;
 /// Sleeping FIFO mutex with hold/wait accounting for locks held across device I/O (F2FS_MOUNTS).
 pub mod iolock;
 pub mod percpu;
 pub mod uidcount;
+pub mod share;
 pub mod slot;
 pub mod cpuq;
 pub use percpu::{SchedStatsLine, wake_up_an_idle_cpu_sync, flush_sync_kick};
@@ -78,7 +89,8 @@ pub use percpu::{SchedStatsLine, wake_up_an_idle_cpu_sync, flush_sync_kick};
 pub use clone::{fork_current, fork_current_with, ForkOpts, clone_thread};
 pub use signal::{check_and_deliver_signals, restore_signal_frame, sys_sigaction, sys_sigprocmask, sys_sigaltstack, has_deliverable_signal, reset_handlers_on_exec, fault_signal, force_sigsys_seccomp};
 pub use futex::{futex_wait, futex_wake, futex_requeue, futex_wait_keyed, futex_wait_intr, FUTEX_INTERRUPTED, futex_wake_keyed, futex_requeue_keyed};
-pub use futex::{futex_wait_intr_realtime, futex_has_waiters, task_exists as futex_task_exists, futex_wait_pi, futex_unlock_pi, FUTEX_HANDOFF, futex_key, FutexKey};
+pub use futex::{futex_wait_bitset, futex_wake_bitset, futex_wait_requeue_pi, futex_requeue_pi, FUTEX_REQUEUED, futex_wait_multiple, WaitvEntry};
+pub use futex::{futex_has_waiters, futex_pi_queued, futex_pi_leave, futex_pi_taken, owner_alive as futex_owner_alive, task_exists as futex_task_exists, futex_wait_pi, futex_unlock_pi, FUTEX_HANDOFF, futex_key, FutexKey};
 pub use task::{SigInfo, SI_USER, SI_KERNEL, SI_TIMER, SI_TKILL, CLD_EXITED, CLD_KILLED, CLD_DUMPED,
                CLD_STOPPED, CLD_CONTINUED,
                SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, BUS_ADRERR, ILL_ILLOPC, FPE_INTDIV, FPE_FLTINV,
@@ -89,6 +101,7 @@ use spin::Mutex;
 use task::{Pid, Task, TaskState};
 use context::CpuContext;
 use runqueue::RunQueue;
+use ring::{Node, Nodes, Ring};
 
 static RUN_QUEUE:       lockwatch::TrackedMutex<RunQueue> =
     lockwatch::TrackedMutex::new(lockwatch::L_RUN_QUEUE, RunQueue::new());
@@ -138,11 +151,15 @@ static TASK_EXIT_HOOK:  AtomicPtr<()>   = AtomicPtr::new(core::ptr::null_mut());
 /// space. Registered by the kernel to run the same fd/pipe/socket teardown
 /// the `EXIT` syscall performs — see `register_exit_teardown_hook`.
 static EXIT_TEARDOWN_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+/// See [`register_group_settled_hook`].
+static GROUP_SETTLED_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 /// Optional hook called with the tgid of a process that just exited as its
 /// group's last thread, after it is marked zombie and outside the run-queue
 /// lock. The terminal layer uses it to hang up the controlling terminal of a
 /// session the process led (`sid == tgid`).
 static SESSION_LEADER_EXIT_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+/// Gives back a thread's own descriptor table (`fdkey`), nothing else.
+static OWN_TABLE_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
 // ── Exit-code log ────────────────────────────────────────────────────────────
 
@@ -263,12 +280,16 @@ struct ExitRecord {
     /// The process's exit signal: not SIGCHLD makes it a "clone child" that
     /// only `__WCLONE`/`__WALL` waits collect (see [`WaitWhat::clone`]).
     exit_signal: u8,
+    /// See `Task::parent_exec_id`.
+    parent_exec_id: u32,
     /// Lane waitreap: not reportable yet (the dying task's kernel stack and
     /// Task are still being freed by its CPU); `release_exit_hold` clears it.
     hold: bool,
     /// The process's start time: `/proc/<pid>` identity (`process_start_ns`) must not change when the task leaves the run queue,
     /// or its synth directory is taken for a reused pid's and retired while the zombie is still there.
     start_ns: u64,
+    /// The process's own `(cpu_ns, sys_ns)`, without the children it waited for (`process_clock`).
+    own_cpu: (u64, u64),
 }
 
 /// A process's lifetime totals as its parent's `wait` collects them: CPU time
@@ -312,10 +333,10 @@ fn group_acct(rq: &runqueue::RunQueue, tgid: Pid) -> ChildAcct {
         a.minflt += as_.min_flt.load(Ordering::Relaxed);
         a.majflt += as_.maj_flt.load(Ordering::Relaxed);
     }
-    for i in rq.live_slots() {
+    for i in rq.thread_slots(tgid) {
         if let Some(t) = rq.get(i) {
             if t.tgid == tgid {
-                a.cpu_ns += t.cpu_ns(); a.sys_ns += t.sys_ns();
+                a.cpu_ns += cpu_ns_now(t); a.sys_ns += t.sys_ns();
                 let (v, iv, _, _) = t.thread_rusage();
                 a.nvcsw += v; a.nivcsw += iv;
             }
@@ -346,7 +367,7 @@ fn exit_acct(rq: &mut runqueue::RunQueue, pid: Pid, is_process: bool) -> ChildAc
     let tgid = t.tgid;
     if is_process || pid == tgid { return group_acct(rq, tgid); }
     let (v, iv, _, _) = t.thread_rusage();
-    let moved = (t.cpu_ns() + t.dead_cpu_ns, t.sys_ns() + t.dead_sys_ns,
+    let moved = (cpu_ns_now(t) + t.dead_cpu_ns, t.sys_ns() + t.dead_sys_ns,
                  ChildAcct { cpu_ns: t.c_cpu_ns, sys_ns: t.c_sys_ns, minflt: t.c_minflt, majflt: t.c_majflt,
                              nvcsw: t.c_nvcsw, nivcsw: t.c_nivcsw, maxrss_kb: t.c_maxrss_kb },
                  (v + t.dead_nvcsw, iv + t.dead_nivcsw));
@@ -371,10 +392,19 @@ fn exit_acct(rq: &mut runqueue::RunQueue, pid: Pid, is_process: bool) -> ChildAc
 /// execute process `rustc`". Unconsumed process records now live in their own
 /// pool and are never overwritten; only already-reported records and thread
 /// exits go through the ring.
+///
+/// The pool is indexed by pid and by parent (`zby_pid`, `zby_parent`), so an exit, a
+/// wait and a lookup of one record do not pass the other zombies.
 struct ExitLog {
     zombies: [Option<ExitRecord>; MAX_ZOMBIE_RECORDS],
     /// Bit `i` set ⇔ `zombies[i].is_some()`.
     zused:   [u64; MAX_ZOMBIE_RECORDS / 64],
+    /// Rings over the pool's slots, by `pid` and by `parent_tgid` (oldest
+    /// exit first): kept by `insert`, `consume_zombie` and `reparent`.
+    zby_pid:    Ring<ZOMBIE_HEADS>,
+    zby_parent: Ring<ZOMBIE_HEADS>,
+    zn_pid:     ZombieNodes,
+    zn_parent:  ZombieNodes,
     recent:  [Option<ExitRecord>; EXIT_RECENT_LEN],
     ridx:    usize,
     /// A process record ever spilled into `recent` (pool full): from then on
@@ -382,11 +412,23 @@ struct ExitLog {
     spilled: bool,
 }
 
+/// Hash buckets of each index over the zombie pool.
+const ZOMBIE_HEADS: usize = MAX_ZOMBIE_RECORDS / 2;
+struct ZombieNodes([Node; MAX_ZOMBIE_RECORDS]);
+impl Nodes for ZombieNodes {
+    #[inline(always)]
+    fn node(&self, i: usize) -> &Node { &self.0[i] }
+}
+
 impl ExitLog {
     const fn new() -> Self {
         Self {
             zombies: [const { None }; MAX_ZOMBIE_RECORDS],
             zused: [0; MAX_ZOMBIE_RECORDS / 64],
+            zby_pid: Ring::new(),
+            zby_parent: Ring::new(),
+            zn_pid: ZombieNodes([const { Node::new() }; MAX_ZOMBIE_RECORDS]),
+            zn_parent: ZombieNodes([const { Node::new() }; MAX_ZOMBIE_RECORDS]),
             recent: [const { None }; EXIT_RECENT_LEN],
             ridx: 0,
             spilled: false,
@@ -404,6 +446,8 @@ impl ExitLog {
                 if *w != u64::MAX {
                     let i = k * 64 + (!*w).trailing_zeros() as usize;
                     self.zused[k] |= 1u64 << (i % 64);
+                    self.zby_pid.set(&self.zn_pid, i, rec.pid);
+                    self.zby_parent.set(&self.zn_parent, i, rec.parent_tgid);
                     self.zombies[i] = Some(rec);
                     ZOMBIE_RECORDS.fetch_add(1, Ordering::Relaxed);
                     percpu::pexit_bump();
@@ -435,11 +479,58 @@ impl ExitLog {
         })
     }
 
+    /// Pool slots of the exited children of `parent_tgid`, oldest exit first;
+    /// with `only`, just the slot of that pid, whoever its parent is.
+    fn zombies_of(&self, parent_tgid: Pid, only: Option<Pid>) -> impl Iterator<Item = usize> + '_ {
+        let mut at = match only {
+            Some(pid) => self.zby_pid.find(&self.zn_pid, pid),
+            None => self.zby_parent.find(&self.zn_parent, parent_tgid),
+        };
+        core::iter::from_fn(move || {
+            let i = at?;
+            at = if only.is_some() { None } else { Ring::<ZOMBIE_HEADS>::next(&self.zn_parent, i) };
+            Some(i)
+        })
+    }
+
+    /// The unconsumed record of process `pid` (the pool, plus the ring if a
+    /// record ever spilled there).
+    fn pending_of(&self, pid: Pid) -> Option<&ExitRecord> {
+        if let Some(i) = self.zby_pid.find(&self.zn_pid, pid) { return self.zombies[i].as_ref(); }
+        if !self.spilled { return None; }
+        self.recent.iter().filter_map(|e| e.as_ref()).find(|r| r.is_process && !r.consumed && r.pid == pid)
+    }
+
+    fn pending_of_mut(&mut self, pid: Pid) -> Option<&mut ExitRecord> {
+        if let Some(i) = self.zby_pid.find(&self.zn_pid, pid) { return self.zombies[i].as_mut(); }
+        if !self.spilled { return None; }
+        self.recent.iter_mut().filter_map(|e| e.as_mut()).find(|r| r.is_process && !r.consumed && r.pid == pid)
+    }
+
+    /// The exited children of `from` become `to`'s. True if there were any.
+    fn reparent(&mut self, from: Pid, to: Pid) -> bool {
+        let mut any = false;
+        if from == to { return any; }
+        while let Some(i) = self.zby_parent.find(&self.zn_parent, from) {
+            if let Some(r) = self.zombies[i].as_mut() { r.parent_tgid = to; }
+            self.zby_parent.set(&self.zn_parent, i, to);
+            any = true;
+        }
+        if self.spilled {
+            for r in self.recent.iter_mut().filter_map(|e| e.as_mut()) {
+                if r.is_process && !r.consumed && r.parent_tgid == from { r.parent_tgid = to; any = true; }
+            }
+        }
+        any
+    }
+
     /// Hand zombie record `i` to a waiter: it leaves the pool and is kept in
     /// the ring (consumed) for `get_exit_code`.
     fn consume_zombie(&mut self, i: usize) {
         if let Some(mut rec) = self.zombies[i].take() {
             self.zused[i / 64] &= !(1u64 << (i % 64));
+            self.zby_pid.set(&self.zn_pid, i, 0);
+            self.zby_parent.set(&self.zn_parent, i, 0);
             ZOMBIE_RECORDS.fetch_sub(1, Ordering::Relaxed);
             rec.consumed = true;
             runqueue::TASK_GEN.fetch_add(1, Ordering::Release);
@@ -507,17 +598,16 @@ fn parent_of_exit(rq: &RunQueue, ppid: Pid) -> Pid {
 }
 
 fn exit_record_held(pid: Pid) -> bool {
-    EXIT_LOG.lock().any_pending(|r| r.pid == pid && r.is_process && r.hold)
+    EXIT_LOG.lock().pending_of(pid).map_or(false, |r| r.hold)
 }
 
 fn hold_exit_record(pid: Pid) {
-    EXIT_LOG.lock().for_each_pending(|r| if r.pid == pid && r.is_process { r.hold = true; });
+    if let Some(r) = EXIT_LOG.lock().pending_of_mut(pid) { r.hold = true; }
 }
 
 /// Make `pid`'s held exit record reportable; returns its parent tgid.
 fn release_exit_hold(pid: Pid) -> Option<Pid> {
-    let mut parent = None;
-    EXIT_LOG.lock().for_each_pending(|r| if r.pid == pid && r.is_process { r.hold = false; parent = Some(r.parent_tgid); });
+    let parent = EXIT_LOG.lock().pending_of_mut(pid).map(|r| { r.hold = false; r.parent_tgid });
     percpu::pexit_bump();
     parent
 }
@@ -531,10 +621,11 @@ fn log_exit(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_tg
 fn log_exit_q(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_tgid: Pid, pgid: Pid,
             is_process: bool, consumed: bool, quiet: bool) {
     let acct = exit_acct(rq, pid, is_process);
-    let (exit_signal, sid, start_ns) = rq.find_pid(pid).map_or((17, 0, 0), |t| (t.exit_signal, t.sid, t.start_ns));
+    let (exit_signal, parent_exec_id, sid, start_ns) = rq.find_pid(pid).map_or((17, 0, 0, 0), |t| (t.exit_signal, t.parent_exec_id, t.sid, t.start_ns));
     // Linux do_notify_parent: only a SIGCHLD child is auto-reaped.
-    let consumed = consumed || (is_process && exit_signal == 17 && parent_autoreaps(rq, parent_tgid));
-    EXIT_LOG.lock().insert(ExitRecord { pid, status, parent_tgid, pgid, sid, is_process, consumed, acct, exit_signal, hold: false, start_ns });
+    let consumed = consumed || (is_process && exit_signal_for(rq, parent_tgid, exit_signal, parent_exec_id) == 17 && parent_autoreaps(rq, parent_tgid));
+    let own_cpu = rq.find_pid(pid).map_or((0, 0), |t| (acct.cpu_ns.saturating_sub(t.c_cpu_ns), acct.sys_ns.saturating_sub(t.c_sys_ns)));
+    EXIT_LOG.lock().insert(ExitRecord { pid, status, parent_tgid, pgid, sid, is_process, consumed, acct, exit_signal, parent_exec_id, hold: false, start_ns, own_cpu });
     // /proc visibility of an exited process (a zombie until waited for) follows this record: the name-resolution memo must see it.
     runqueue::TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
     // A parent parked in wait4 on this child: every exit passes through here
@@ -556,9 +647,22 @@ fn log_exit_q(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_
 /// What a pidfd for process `tgid` reports: `(exited, reaped)`. Exited means
 /// no thread of the group is still running (Linux `thread_group_exited`);
 /// reaped means a waiter has consumed the leader's exit, or the leader is gone
-/// from the run queue altogether (pids are never reused, so an absent leader
-/// is a dead one).
+/// from the run queue altogether.
 pub fn process_exit_state(tgid: Pid) -> (bool, bool) {
+    let (exited, reaped, _) = exit_state_and_start(tgid);
+    (exited, reaped)
+}
+
+/// [`process_exit_state`] of the process that started at `start_ns` ([`process_is`]): once it has been reaped the answer stays
+/// `(true, true)`, whoever has the number.
+pub fn process_exit_state_of(pid: Pid, start_ns: u64) -> (bool, bool) {
+    let reused = PIDS_REUSED.load(Ordering::Acquire);
+    let (exited, reaped, start) = exit_state_and_start(pid);
+    if reused && start != start_ns { (true, true) } else { (exited, reaped) }
+}
+
+/// [`process_exit_state`], and the start time of the process that has the number (0: nobody).
+fn exit_state_and_start(tgid: Pid) -> (bool, bool, u64) {
     // Lane percpu: pidfd probes (~9 k/s on the laptop desktop) answered from
     // the generation-tagged cache without RUN_QUEUE; one in 256 fast answers
     // is re-derived under the lock as a check (`pexit_miss`, must stay 0).
@@ -567,7 +671,9 @@ pub fn process_exit_state(tgid: Pid) -> (bool, bool) {
     if let Some((a, false)) = fast { return a; }
     let rq = RUN_QUEUE.lock();
     let gen = percpu::pexit_gen();
-    let a = process_exit_state_locked(&rq, tgid);
+    let (exited, reaped) = process_exit_state_locked(&rq, tgid);
+    let start = rq.find_pid(tgid).map(|t| t.start_ns).or_else(|| exit_logged_start(tgid)).unwrap_or(0);
+    let a = (exited, reaped, start);
     match fast {
         Some((f, true)) => percpu::pexit_check(f, a, gen_then, gen),
         _ => percpu::pexit_store(tgid, gen, a),
@@ -608,7 +714,7 @@ fn process_exit_state_locked(rq: &RunQueue, tgid: Pid) -> (bool, bool) {
 /// address space live (killmt `exit_settle`).
 fn group_settled(rq: &RunQueue, tgid: Pid) -> bool {
     if as_drop_pending(tgid) { return false; }
-    for i in rq.live_slots() {
+    for i in rq.thread_slots(tgid) {
         if let Some(t) = rq.get(i) {
             if t.tgid != tgid { continue; }
             if t.state == TaskState::Zombie && t.mm_released { continue; }
@@ -644,6 +750,7 @@ fn reap_delayed_leader(rq: &mut RunQueue, tgid: Pid) -> Option<alloc::boxed::Box
 /// releases the reply port owned by `tgid`, free the kernel stack, drop the
 /// Box and with it the leader's Arc on the address space).
 fn finish_reaped_leader(t: alloc::boxed::Box<Task>, sole: bool) {
+    if t.group_killed { futex::remove_waiter(t.pid); }
     strict_gone(&t);
     let hook_ptr = TASK_EXIT_HOOK.load(Ordering::Acquire);
     if !hook_ptr.is_null() {
@@ -665,7 +772,13 @@ fn finish_reaped_leader(t: alloc::boxed::Box<Task>, sole: bool) {
 
 /// No slot of `rq` holds the very address space of `t` (a removed Task).
 fn removed_space_unshared(rq: &RunQueue, t: &Task) -> bool {
-    let mine = match t.address_space.as_ref() { Some(a) => alloc::sync::Arc::as_ptr(a), None => return false };
+    let mine = match t.address_space.as_ref() {
+        // Every slot that uses a space holds a reference: with ours the only one,
+        // there is nobody to look for.
+        Some(a) if alloc::sync::Arc::strong_count(a) == 1 => return true,
+        Some(a) => alloc::sync::Arc::as_ptr(a),
+        None => return false,
+    };
     for i in rq.live_slots() {
         if let Some(o) = rq.get(i) {
             if o.address_space.as_ref()
@@ -708,65 +821,85 @@ fn as_drop_pending(tgid: Pid) -> bool {
     AS_DROP_TGID.iter().any(|a| a.load(Ordering::Acquire) == tgid)
 }
 
+/// What a process that ended tells its parent: `(parent_tgid, status, uid, exit_signal, parent_exec_id)`.
+pub(crate) type ExitNotice = (Pid, ExitStatus, u32, u8, u32);
+
+/// Linux do_notify_parent: the exit signal was meant for the program that made the child. If the parent runs another one by now it
+/// gets SIGCHLD.
+fn exit_signal_for(rq: &RunQueue, parent: Pid, exit_signal: u8, parent_exec_id: u32) -> u8 {
+    if exit_signal != 17 && rq.find_pid(parent).is_some_and(|p| p.exec_id != parent_exec_id) { 17 } else { exit_signal }
+}
+
 /// Lane proclife: the parent notification of a process that has just become
-/// reportable (`group_settled`): `(parent_tgid, status, uid)`, or None if
+/// reportable (`group_settled`), or None if
 /// there is nothing to report (no exit pending for `tgid`, or no parent).
-/// `uid` stands in when the leader's slot is gone. The last field is the
-/// signal to send (the leader's `exit_signal`; 0 = none). Call with RUN_QUEUE
-/// held.
-fn group_exit_notice(rq: &RunQueue, tgid: Pid, uid: u32) -> Option<(Pid, ExitStatus, u32, u8)> {
+/// `uid` stands in when the leader's slot is gone; an `exit_signal` of 0 sends
+/// nothing. Call with RUN_QUEUE held.
+fn group_exit_notice(rq: &RunQueue, tgid: Pid, uid: u32) -> Option<ExitNotice> {
     if let Some(l) = rq.find_pid(tgid) {
         if l.eff_state() != TaskState::Zombie || l.wait_reported || l.ppid == 0 { return None; }
         let parent = rq.find_pid(l.ppid).map(|p| p.tgid).unwrap_or(l.ppid);
-        return Some((parent, ExitStatus { code: l.exit_code, term_signal: l.term_signal }, l.uid, l.exit_signal));
+        return Some((parent, ExitStatus { code: l.exit_code, term_signal: l.term_signal }, l.uid, l.exit_signal, l.parent_exec_id));
     }
-    let log = EXIT_LOG.lock();
-    let mut hit = None;
-    for i in log.zombie_slots() {
-        if let Some(r) = &log.zombies[i] {
-            if r.pid == tgid && r.is_process { hit = Some((r.parent_tgid, r.status, uid, r.exit_signal)); break; }
-        }
-    }
-    hit
+    EXIT_LOG.lock().pending_of(tgid).map(|r| (r.parent_tgid, r.status, uid, r.exit_signal, r.parent_exec_id))
 }
 
 /// The parent recorded for `tgid`'s exit right now (None: no record).
 fn exit_logged_parent(tgid: Pid) -> Option<Pid> {
-    let mut hit = None;
-    EXIT_LOG.lock().any_pending(|e| {
-        if e.pid == tgid && e.is_process { hit = Some(e.parent_tgid); true } else { false }
-    });
-    hit
+    EXIT_LOG.lock().pending_of(tgid).map(|e| e.parent_tgid)
 }
 
 /// Lane waitreap: the deferred task is gone (or no drop will run): make its
-/// held exit record reportable, wake the waiters and send the notice. The
-/// parent comes from the record; when no pending record is left (auto-reaped)
-/// the logged parent, then the one captured at exit.
-fn release_deferred_report(d: (Pid, Option<(Pid, ExitStatus, u32, u8)>, Pid)) {
+/// held exit record reportable, wake the waiters and send the notice, all in
+/// one RUN_QUEUE hold. The parent comes from the record; when no pending record
+/// is left (auto-reaped) the logged parent, then the one captured at exit.
+fn release_deferred_report(d: (Pid, Option<ExitNotice>, Pid)) {
     let (dtgid, dn, dparent) = d;
+    let mut rq = RUN_QUEUE.lock();
     let parent = release_exit_hold(dtgid)
         .or_else(|| exit_logged_parent(dtgid))
         .unwrap_or(dn.map_or(dparent, |n| n.0));
-    wake_poll_key_soon(poll_key(poll_class::WAIT, parent));
-    wake_poll_key_soon(poll_key(poll_class::PIDFD, dtgid));
-    if let Some(mut n) = dn {
-        n.0 = parent;
-        if let Some(wq) = workqueue::system() {
-            let _ = wq.queue_fn(move || send_group_exit_notice(dtgid, n));
-        }
-    }
+    rq.unblock_port_keyed(POLL_WAIT_CHANNEL, poll_key(poll_class::WAIT, parent));
+    rq.unblock_port_keyed(POLL_WAIT_CHANNEL, poll_key(poll_class::PIDFD, dtgid));
+    let resumed = dn.and_then(|n| post_exit_signal(&mut rq, dtgid, (parent, n.1, n.2, n.3, n.4)));
+    drop(rq);
+    exit_signal_resumed(resumed);
 }
 
-/// Send a settled process's SIGCHLD and wake its waiters (no locks held).
-fn send_group_exit_notice(tgid: Pid, n: (Pid, ExitStatus, u32, u8)) {
-    let (parent, status, uid, exit_sig) = n;
-    wake_poll_key(poll_key(poll_class::WAIT, parent));
-    wake_poll_key(poll_key(poll_class::PIDFD, tgid));
-    // The clone's exit signal: SIGCHLD unless clone/clone3 asked for another,
-    // 0 for none at all.
-    if exit_sig != 0 {
-        let _ = deliver_signal_process(parent, exit_sig as u32, SigInfo::child(tgid, uid, status));
+/// Post the exit signal of process `tgid` to its parent: SIGCHLD unless
+/// clone/clone3 asked for another, 0 for none.
+///
+/// Call it in the RUN_QUEUE hold that makes the exit reportable, never later:
+/// wait4 takes the same lock, so whoever collects the child already has the
+/// signal pending, as on Linux (`do_notify_parent` runs under the lock wait4
+/// needs). It used to go out from a worker afterwards, and a parent that had
+/// long collected the child, and maybe installed a SIGCHLD handler since, got
+/// a signal for a child it no longer had. Never earlier either: a handler that
+/// polls wait(WNOHANG) must find the child reportable.
+///
+/// `si_code`/`si_status` come from `ExitStatus`, as `wait4`'s packed status and
+/// `waitid`'s siginfo do: all three describe the same death and must agree.
+///
+/// Process-directed: it goes to any thread of the parent that has not masked it
+/// (tokio blocks SIGCHLD on the main thread). The result is for
+/// `exit_signal_resumed`, once the lock is released.
+fn post_exit_signal(rq: &mut RunQueue, tgid: Pid, n: ExitNotice) -> Option<(Pid, Pid, u32)> {
+    let (parent, status, uid, exit_sig, parent_exec_id) = n;
+    let exit_sig = exit_signal_for(rq, parent, exit_sig, parent_exec_id);
+    if exit_sig == 0 || exit_sig > 64 { return None; }
+    let (_, _, resumed) = post_signal_process(rq, parent, exit_sig as u32, SigInfo::child(tgid, uid, status));
+    // signalfd / sigtimedwait readers of the parent.
+    rq.unblock_port_keyed(POLL_WAIT_CHANNEL, signal_wake_key(parent));
+    resumed
+}
+
+/// The exit signal was SIGCONT and resumed a stopped parent: that parent's own
+/// parent is told by a worker (it takes RUN_QUEUE again). No locks held.
+fn exit_signal_resumed(resumed: Option<(Pid, Pid, u32)>) {
+    if let Some((tgid, ppid, uid)) = resumed {
+        if let Some(wq) = workqueue::system() {
+            let _ = wq.queue_fn(move || notify_continued(tgid, ppid, uid));
+        }
     }
 }
 
@@ -794,7 +927,7 @@ pub fn pidfd_target_check(pid: Pid) -> Result<(), isize> {
 /// zombie's slot is gone but the zombie, as userspace sees it, is not. Call
 /// with RUN_QUEUE held (the lock order of `wait_scan`).
 fn exit_logged_unconsumed(tgid: Pid) -> bool {
-    EXIT_LOG.lock().any_pending(|e| e.pid == tgid)
+    EXIT_LOG.lock().pending_of(tgid).is_some()
 }
 
 /// `(parent_tgid, pgid, sid)` of process `tgid` when it is a zombie whose
@@ -809,11 +942,7 @@ fn exit_logged_unconsumed(tgid: Pid) -> bool {
 /// to "R (running)" for a pid absent from the run queue (syscalltest
 /// pidfd_wake_conmon "proc_state=R" on x86_64 KVM).
 fn exit_logged_zombie(tgid: Pid) -> Option<(Pid, Pid, Pid)> {
-    let mut hit = None;
-    EXIT_LOG.lock().any_pending(|e| {
-        if e.pid == tgid && e.is_process && !e.consumed { hit = Some((e.parent_tgid, e.pgid, e.sid)); true } else { false }
-    });
-    hit
+    EXIT_LOG.lock().pending_of(tgid).map(|e| (e.parent_tgid, e.pgid, e.sid))
 }
 
 /// kill(2) target check for a process absent from the run queue: true when
@@ -833,24 +962,18 @@ pub(crate) fn exit_logged_pgid(pgid: Pid, sid: Pid) -> bool {
 /// The session of an exited, not yet waited-for process (getsid(2) on a
 /// zombie). Call with RUN_QUEUE held.
 pub(crate) fn exit_logged_sid(pid: Pid) -> Option<Pid> {
-    let mut sid = None;
-    EXIT_LOG.lock().any_pending(|e| if e.pid == pid && e.is_process { sid = Some(e.sid); true } else { false });
-    sid
+    EXIT_LOG.lock().pending_of(pid).map(|e| e.sid)
 }
 
 /// The process group of an exited, not yet waited-for process (getpgid(2)
 /// on a zombie). Call with RUN_QUEUE held.
 pub(crate) fn exit_logged_pgid_of(pid: Pid) -> Option<Pid> {
-    let mut pgid = None;
-    EXIT_LOG.lock().any_pending(|e| if e.pid == pid && e.is_process { pgid = Some(e.pgid); true } else { false });
-    pgid
+    EXIT_LOG.lock().pending_of(pid).map(|e| e.pgid)
 }
 
 pub fn get_exit_code(pid: Pid) -> Option<i32> {
     let log = EXIT_LOG.lock();
-    for i in log.zombie_slots() {
-        if let Some(r) = &log.zombies[i] { if r.pid == pid { return Some(r.status.code); } }
-    }
+    if let Some(r) = log.pending_of(pid) { return Some(r.status.code); }
     for entry in log.recent.iter().filter_map(|e| e.as_ref()) {
         if entry.pid == pid { return Some(entry.status.code); }
     }
@@ -1071,7 +1194,7 @@ static CURRENT_SLOT: [crate::Pad<AtomicUsize>; MAX_CPUS] = [const { crate::Pad(A
 /// Per slot: parent tgid of a thread-group LEADER (0 = unknown / not a
 /// leader). Written by `RunQueue::note_ppid` under RUN_QUEUE; read lock-free by
 /// [`current_leader_ppid_fast`] so `getppid` skips the global lock (lane scwork).
-pub(crate) static SLOT_PPID: mm::tasktab::TaskArray<AtomicU32, 2, {runqueue::MAX_TASKS}> = mm::tasktab::TaskArray::new();
+pub(crate) static SLOT_PPID: mm::tasktab::TaskArray<AtomicU32, {mm::tasktab::idx::SLOT_PPID}, {runqueue::MAX_TASKS}> = mm::tasktab::TaskArray::new();
 
 /// The running task's parent tgid, when it is a thread-group leader whose
 /// mirror is set; `None` -> take the locked path.
@@ -1186,7 +1309,7 @@ static IDLE_SINCE: [crate::Pad<AtomicU64>; MAX_CPUS] = [const { crate::Pad(Atomi
 /// The running task's signal hint is clear: no signal work can be pending
 /// for it (see `Task::sig_hint`). `false` = unknown, check under RUN_QUEUE.
 #[inline]
-pub(crate) fn current_sig_quiet() -> bool {
+pub fn current_sig_quiet() -> bool {
     let cpu = unsafe { cpu_id() }.min(MAX_CPUS - 1);
     let p = CURRENT_SIGHINT[cpu].load(Ordering::Relaxed);
     !p.is_null() && unsafe { (*p).load(Ordering::Acquire) } == 0
@@ -1201,7 +1324,6 @@ extern "C" {
     fn arch_set_kernel_stack(rsp: u64);
     /// x86-64: the user GS.base the next return to user mode on this CPU
     /// loads. AArch64: no-op.
-    fn arch_set_user_gs(base: u64);
     #[cfg(not(target_arch = "x86_64"))]
     fn arch_cpu_id() -> usize;
     fn arch_timer_check_alive() -> bool;
@@ -1215,6 +1337,8 @@ extern "C" {
     fn arch_timer_arm_deadline(deadline_ns: u64);
     /// Monotonic nanoseconds since boot (sub-tick), for CPU-time accounting.
     fn arch_monotonic_ns() -> u64;
+    /// The free-running counter behind it, read in program order.
+    fn arch_clock_count() -> u64;
     /// Cumulative hypervisor steal ns of a CPU (x86 KVM; 0 elsewhere); the
     /// `_self` form is called by the CPU itself and registers it on first use.
     fn arch_steal_ns_self(cpu: usize) -> u64;
@@ -1396,7 +1520,7 @@ pub fn quiesce_thread_group(tgid: Pid, except: Pid) -> bool {
     {
         let rq = RUN_QUEUE.lock();
         let mut has_sibling = false;
-        for i in rq.live_slots() {
+        for i in rq.thread_slots(tgid) {
             if let Some(t) = rq.get(i) {
                 if t.tgid == tgid && t.pid != except { has_sibling = true; break; }
             }
@@ -1423,7 +1547,7 @@ pub fn quiesce_thread_group(tgid: Pid, except: Pid) -> bool {
         let mut running_cpu: Option<usize> = None;
         {
             let rq = RUN_QUEUE.lock();
-            for i in rq.live_slots() {
+            for i in rq.thread_slots(tgid) {
                 if let Some(t) = rq.get(i) {
                     if t.tgid == tgid && t.pid != except {
                         if let Some(c) = t.on_cpu() { running_cpu = Some(c); break; }
@@ -1567,6 +1691,7 @@ fn alloc_pid_inner(may_take_one: bool) -> Option<Pid> {
             let mut sets = PID_SETS.lock();
             pidmap_rebuild(&mut sets, max);
             drop(sets);
+            PIDS_REUSED.store(true, Ordering::Release);
             PID_WRAPPED.store(true, Ordering::Relaxed);
             rebuilt = true;
             pid = RESERVED_PIDS;
@@ -1593,6 +1718,7 @@ fn alloc_pid_inner(may_take_one: bool) -> Option<Pid> {
                 if m.bits[w] == !0u64 { *pid_guard = (w as Pid + 1) * 64; }
                 continue;
             }
+            if pid_held(pid) { continue; }
             pidmap_set(&mut m, pid);
         }
         // A pid clone3's set_tid chose ahead of the counter is skipped.
@@ -1633,10 +1759,10 @@ pub fn reserve_pid(want: Pid) -> Result<(), isize> {
                 if t.pid == want || t.tgid == want || t.pgid == want || t.sid == want { return Err(-17); }
             }
         }
-        let mut zombie = false;
-        EXIT_LOG.lock().for_each_pending(|rec| if rec.pid == want { zombie = true; });
-        if zombie { return Err(-17); }
+        if EXIT_LOG.lock().pending_of(want).is_some() { return Err(-17); }
     }
+    if want < *next { PIDS_REUSED.store(true, Ordering::Release); }
+    if pid_held(want) { return Err(-17); }
     let wrapped = PID_WRAPPED.load(Ordering::Relaxed);
     if wrapped { let mut m = PIDMAP.lock(); pidmap_set(&mut m, want); }
     if want >= *next && !wrapped {
@@ -1662,7 +1788,7 @@ pub(crate) fn new_fs_id() -> u32 {
 /// Live (non-zombie) threads of thread group `tgid`.
 pub fn thread_count(tgid: Pid) -> usize {
     let rq = RUN_QUEUE.lock();
-    rq.live_slots().filter_map(|i| rq.get(i))
+    rq.thread_slots(tgid).filter_map(|i| rq.get(i))
         .filter(|t| t.tgid == tgid && t.state != TaskState::Zombie).count()
 }
 
@@ -1752,7 +1878,7 @@ static SUBREAPERS: AtomicBool = AtomicBool::new(false);
 pub fn set_child_subreaper(on: bool) {
     let tgid = tgid_of(current_pid());
     let mut rq = RUN_QUEUE.lock();
-    for i in rq.live_slots() {
+    for i in rq.thread_slots(tgid) {
         if let Some(t) = rq.get_mut(i) { if t.tgid == tgid { t.child_subreaper = on; } }
     }
     if on { SUBREAPERS.store(true, Ordering::Relaxed); }
@@ -1774,13 +1900,13 @@ pub fn personality(want: u32) -> u32 {
 pub fn oom_score_adj_of(pid: Pid) -> Option<i32> { RUN_QUEUE.lock().find_pid(pid).map(|t| t.oom_score_adj) }
 
 /// Write /proc/<pid>/oom_score_adj on every thread of `pid`'s group. Lowering
-/// the value needs CAP_SYS_RESOURCE (Linux oom_score_adj_min rule).
-pub fn set_oom_score_adj(caller: Pid, pid: Pid, v: i32) -> isize {
+/// the value needs CAP_SYS_RESOURCE (Linux oom_score_adj_min rule). ESRCH when `pid` is not the task that started at `start` any more.
+pub fn set_oom_score_adj(caller: Pid, pid: Pid, start: u64, v: i32) -> isize {
     if !(-1000..=1000).contains(&v) { return -22; }
     let cap = RUN_QUEUE.lock().find_pid(caller).map_or(false, |t| t.userns.id() == 0 && t.caps[0] >> 24 & 1 != 0); // CAP_SYS_RESOURCE in the initial userns (Linux capable())
     let mut rq = RUN_QUEUE.lock();
-    let tgid = match rq.find_pid(pid) { Some(t) => { if v < t.oom_score_adj && !cap { return -13; } t.tgid } None => return -3 };
-    for i in rq.live_slots() {
+    let tgid = match rq.find_pid(pid).filter(|t| t.start_ns == start) { Some(t) => { if v < t.oom_score_adj && !cap { return -13; } t.tgid } None => return -3 };
+    for i in rq.thread_slots(tgid) {
         if let Some(t) = rq.get_mut(i) { if t.tgid == tgid { t.oom_score_adj = v; } }
     }
     0
@@ -1800,9 +1926,9 @@ fn reparent_children(dead_tgid: Pid) {
     let mut cands = [0 as Pid; signal::ORPHAN_MAX_GROUPS];
     let mut nc = 0usize;
     // Children found are moved in batches of `BATCH` per RUN_QUEUE hold: a
-    // moved child names init, so the next pass skips it, and the stack cost
+    // moved child leaves this process's ring for init's, and the stack cost
     // stays 256 B where a `[Pid; MAX_TASKS]` buffer was 16 KiB at 4096 tasks.
-    // Nearly every exit has no children at all and finishes in one pass.
+    // Nearly every exit has no children at all: an empty ring.
     const BATCH: usize = 64;
     let mut first = true;
     loop {
@@ -1811,26 +1937,20 @@ fn reparent_children(dead_tgid: Pid) {
         let mut more = false;
         let mut rq = RUN_QUEUE.lock();
         let (my_pgid, my_sid) = rq.find_pid(dead_tgid).map(|t| (t.pgid, t.sid)).unwrap_or((0, 0));
-        for i in rq.live_slots() {
-            let (pid, tgid, ppid) = match rq.get(i) { Some(t) => (t.pid, t.tgid, t.ppid), None => continue };
-            if pid != tgid || pid == dead_tgid { continue; }
-            let parent_tgid = rq.find_pid(ppid).map(|p| p.tgid).unwrap_or(ppid);
-            if parent_tgid == dead_tgid {
-                if n < BATCH { batch[n] = pid; n += 1; } else { more = true; break; }
-            }
+        for i in rq.child_slots(dead_tgid) {
+            let pid = match rq.get(i) { Some(t) => t.pid, None => continue };
+            if pid == dead_tgid { continue; }
+            if n < BATCH { batch[n] = pid; n += 1; } else { more = true; break; }
         }
         if first {
             // Children that already exited but were never waited for: init
             // collects those too, as it does on Linux (their records would
             // otherwise hold zombie-pool slots for ever).
             first = false;
-            let mut handed = false;
-            EXIT_LOG.lock().for_each_pending(|rec| {
-                if rec.parent_tgid == dead_tgid { rec.parent_tgid = init; handed = true; }
-            });
+            let handed = EXIT_LOG.lock().reparent(dead_tgid, init);
             if handed { wake_poll_key_soon(poll_key(poll_class::WAIT, init)); }
         }
-        let mut pdeath = [(0 as Pid, 0u8); BATCH];
+        let mut pdeath = [(0 as Pid, 0u64, 0u8, 0 as ns::NsId); BATCH];
         let mut npd = 0usize;
         for &pid in &batch[..n] {
             if let Some(i) = rq.find_pid_idx(pid) {
@@ -1853,11 +1973,12 @@ fn reparent_children(dead_tgid: Pid) {
         }
         // PR_SET_PDEATHSIG (Linux forget_original_parent): every thread of
         // a moved child that set it gets one process-directed signal.
-        collect_pdeath(&rq, &batch[..n], &mut pdeath, &mut npd);
+        let sender = cred::Dying::of(&rq, dead_tgid);
+        collect_pdeath(&rq, sender.as_ref(), &batch[..n], &mut pdeath, &mut npd);
         drop(rq);
         // PR_SET_PDEATHSIG: the parent died (Linux forget_original_parent).
-        for &(pid, sig) in &pdeath[..npd] {
-            let _ = deliver_signal_process(pid, sig as u32, SigInfo::user(dead_tgid, 0));
+        for &(pid, start, sig, tn) in &pdeath[..npd] {
+            if let Some(s) = &sender { let _ = deliver_signal_to(pid, start, sig as u32, s.info(tn)); }
         }
         if !more { break; }
     }
@@ -1879,10 +2000,12 @@ pub(crate) fn thread_children_on_exit(pid: Pid, tgid: Pid, last: bool) {
         let mut kids = [0 as Pid; BATCH];
         let mut nk = 0usize;
         let mut more = false;
-        let mut pdeath = [(0 as Pid, 0u8); BATCH];
+        let mut pdeath = [(0 as Pid, 0u64, 0u8, 0 as ns::NsId); BATCH];
         let mut npd = 0usize;
+        let sender;
         {
             let mut rq = RUN_QUEUE.lock();
+            sender = cred::Dying::of(&rq, pid);
             // Linux find_alive_thread: the leader if it is still running,
             // else the first live thread of the group.
             let mut new_parent = tgid;
@@ -1891,7 +2014,7 @@ pub(crate) fn thread_children_on_exit(pid: Pid, tgid: Pid, last: bool) {
                     .map_or(false, |l| l.pid != pid && l.state != TaskState::Zombie && !l.exiting);
                 if !leader_ok {
                     let mut found = 0 as Pid;
-                    for i in rq.live_slots() {
+                    for i in rq.thread_slots(tgid) {
                         if let Some(t) = rq.get(i) {
                             if t.tgid == tgid && t.pid != pid && !t.exiting && t.state != TaskState::Zombie {
                                 found = t.pid;
@@ -1903,9 +2026,11 @@ pub(crate) fn thread_children_on_exit(pid: Pid, tgid: Pid, last: bool) {
                     new_parent = found;
                 }
             }
-            for i in rq.live_slots() {
+            // A leader is named by the children it forked itself and by
+            // those that were handed to it.
+            for i in if pid == tgid { rq.child_slots(tgid) } else { rq.forked_slots(pid) } {
                 if let Some(t) = rq.get_mut(i) {
-                    if t.ppid != pid || t.tgid == tgid || t.pid != t.tgid { continue; }
+                    if t.ppid != pid || t.tgid == tgid { continue; }
                     if nk == BATCH { more = true; break; }
                     t.ppid = new_parent;
                     kids[nk] = t.pid; nk += 1;
@@ -1913,24 +2038,30 @@ pub(crate) fn thread_children_on_exit(pid: Pid, tgid: Pid, last: bool) {
                 rq.note_ppid(i);
             }
             // The whole-process case: `reparent_children` delivers (once).
-            if !last { collect_pdeath(&rq, &kids[..nk], &mut pdeath, &mut npd); }
+            if !last { collect_pdeath(&rq, sender.as_ref(), &kids[..nk], &mut pdeath, &mut npd); }
         }
-        for &(child, sig) in &pdeath[..npd] {
-            let _ = deliver_signal_process(child, sig as u32, SigInfo::user(pid, 0));
+        for &(child, start, sig, tn) in &pdeath[..npd] {
+            if let Some(s) = &sender { let _ = deliver_signal_to(child, start, sig as u32, s.info(tn)); }
         }
         if !more { break; }
     }
 }
 
 /// Every live thread of the processes in `kids` that set PR_SET_PDEATHSIG
-/// contributes `(tgid, sig)`; Linux sends one process-directed signal per
-/// such thread.
-fn collect_pdeath<const N: usize>(rq: &RunQueue, kids: &[Pid], out: &mut [(Pid, u8); N], n: &mut usize) {
+/// contributes `(tgid, its start time, sig, its pid namespace)`; Linux sends one
+/// process-directed signal per such thread, if the dying parent may send it.
+fn collect_pdeath<const N: usize>(rq: &RunQueue, from: Option<&cred::Dying>, kids: &[Pid],
+                                  out: &mut [(Pid, u64, u8, ns::NsId); N], n: &mut usize) {
+    let Some(from) = from else { return };
     if kids.is_empty() { return; }
-    for i in rq.live_slots() {
-        if let Some(t) = rq.get(i) {
-            if t.pdeath_signal != 0 && t.state != TaskState::Zombie && *n < N && kids.contains(&t.tgid) {
-                out[*n] = (t.tgid, t.pdeath_signal); *n += 1;
+    for &kid in kids {
+        for i in rq.thread_slots(kid) {
+            if let Some(t) = rq.get(i) {
+                if t.pdeath_signal != 0 && t.state != TaskState::Zombie && *n < N {
+                    let l = rq.find_pid(t.tgid).unwrap_or(t);
+                    if !from.may(l, t.pdeath_signal as u32) { continue; }
+                    out[*n] = (t.tgid, l.start_ns, t.pdeath_signal, l.pidns.id()); *n += 1;
+                }
             }
         }
     }
@@ -2007,7 +2138,7 @@ pub fn current_sid_pgid() -> (Pid, Pid) {
 pub fn pgrp_in_session(pgid: Pid, sid: Pid) -> bool {
     if pgid == 0 { return false; }
     let rq = RUN_QUEUE.lock();
-    for i in rq.live_slots() {
+    for i in rq.pgrp_slots(pgid) {
         if let Some(t) = rq.get(i) {
             if t.pid == t.tgid && t.pgid == pgid && t.sid == sid
                 && t.state != TaskState::Zombie {
@@ -2082,7 +2213,7 @@ fn with_process_as_n<R>(pid: Pid, count: bool, f: impl FnOnce(&mm::vmm::AddressS
         };
         let mut n = 0u32;
         if count {
-            for i in rq.live_slots() {
+            for i in rq.thread_slots(tgid) {
                 if let Some(x) = rq.get(i) {
                     if x.tgid == tgid && x.state != TaskState::Zombie { n += 1; }
                 }
@@ -2177,6 +2308,18 @@ pub fn proc_mem_of(pid: Pid) -> Option<(mm::vmm::MemCounters, u32)> {
     with_process_as(pid, |a| a.mem_counters())
 }
 
+/// Page-table pages of process `pid`, counted with interrupts let in between the parts (0: no address space).
+pub fn proc_page_tables(pid: Pid) -> usize {
+    let (mut n, mut at) = (0, 0);
+    while at != usize::MAX {
+        let Some(((some, next), _)) = with_process_as_n(pid, false, |a| a.page_table_pages(at)) else { break };
+        n += some;
+        at = next;
+        if at != usize::MAX { irq_window(); }
+    }
+    n
+}
+
 /// `/proc/<pid>/maps`, `smaps`, `smaps_rollup`: one `emit` per VMA from `cur` on, in address order.
 ///
 /// Chunked: the target's AS lock is dropped (and an IRQ window opened) every
@@ -2211,6 +2354,34 @@ pub fn zap_backing_all(file_cap: usize, vmo: u64, from: u64, to: u64) -> usize {
     // unlocked and installs after we pass its address space must see this.
     mm::vmm::backing_shrink_begin();
     aswalk::for_each(aswalk::Kind::Zap, |a| a.zap_backing(file_cap, vmo, from, to))
+}
+
+/// Does any process have a file with a page-cache key in `[lo, hi]` mapped shared and writable (or so that mprotect may make it
+/// writable)? A mount that goes read-only asks for its files. Also true when it cannot be told, because forks come without
+/// a break. Same locking rules as [`zap_backing_all`].
+pub fn shared_writable_in(lo: u64, hi: u64) -> bool { aswalk::any(|a| a.maps_maywrite_in(lo, hi)).unwrap_or(true) }
+
+/// [`zap_backing_all`] for every file mapping of page-cache key `key`, whichever cap it has (a file mapped by way of several mounts).
+pub fn zap_backing_key_all(key: u64, from: u64, to: u64) -> usize {
+    mm::vmm::backing_shrink_begin();
+    aswalk::for_each(aswalk::Kind::Zap, |a| a.zap_backing_key(key, from, to))
+}
+
+/// Shared mappings of the files `caps` (sorted) in any process that are or can become writable
+/// ([`mm::vmm::AddressSpace::shared_may_write`]). Same locking rules as [`zap_backing_all`].
+pub fn shared_may_write_all(caps: &[usize]) -> usize {
+    if caps.is_empty() { return 0; }
+    aswalk::for_each(aswalk::Kind::Protect, |a| a.shared_may_write(caps))
+}
+
+/// Does a process map a built-in memory file that was opened through mount `via` ([`mm::vmm::AddressSpace::mapped_via`])? Same
+/// locking rules as [`shared_may_write_all`].
+pub fn mapped_via(via: u64, write: bool) -> bool {
+    mm::vmm::ANY_VIA.load(Ordering::SeqCst) && aswalk::for_each(aswalk::Kind::Protect, |a| a.mapped_via(via, write)) > 0
+}
+/// Does a process map a built-in memory file opened through a mount that `f` accepts?
+pub fn mapped_via_any(f: &dyn Fn(u64) -> bool) -> bool {
+    mm::vmm::ANY_VIA.load(Ordering::SeqCst) && aswalk::for_each(aswalk::Kind::Protect, |a| a.mapped_via_any(f)) > 0
 }
 
 /// Drop the resident pages of every file mapping of page-cache key `key` whose file bytes start in
@@ -2272,7 +2443,7 @@ pub fn thread_ids_from(tgid: Pid, from: Pid, out: &mut [Pid]) -> usize {
     let mut n = 0usize;
     {
         let rq = RUN_QUEUE.lock();
-        for i in rq.live_slots() {
+        for i in rq.thread_slots(tgid) {
             if let Some(t) = rq.get(i) {
                 if t.tgid == tgid && t.pid >= from && t.pid != 0 && n < out.len() {
                     out[n] = t.pid; n += 1;
@@ -2453,12 +2624,16 @@ pub fn current_tgid() -> Pid {
     tgid_of(current_pid())
 }
 
+/// The thread group this CPU runs, without a lock; 0 in the scheduler's own context.
+pub fn cached_tgid() -> Pid { CURRENT_TGID[unsafe { cpu_id() }].load(Ordering::Relaxed) }
+
 pub fn ticks() -> u64 {
     TIMER_TICKS.load(Ordering::Relaxed)
 }
 
 /// CLOCK_MONOTONIC in nanoseconds: the architecture's free-running counter
-/// (CNTVCT_EL0 / TSC) against the boot epoch, sub-tick, never decreasing.
+/// (CNTVCT_EL0 / TSC) against the boot epoch at the rate adjtimex gave the
+/// clock (`clock.rs`), sub-tick, never decreasing.
 ///
 /// This is THE monotonic source for every timed wait in the kernel. Every
 /// `poll_deadline`, `NEXT_POLL_DEADLINE`, timerfd deadline and futex timeout
@@ -2475,30 +2650,41 @@ pub fn monotonic_ns() -> u64 {
     unsafe { arch_monotonic_ns() }
 }
 
-/// `(mult, shift)` turning counter cycles into nanoseconds as
-/// `(cycles * mult) >> shift` (128-bit product) for a counter running at
-/// `freq_hz`. `mult` is rounded UP, so a cycle count obtained by rounding a
-/// nanosecond deadline up converts back to at least that deadline. The shift
-/// is the largest (<= 63) for which `mult` still fits 64 bits. The kernel's
-/// `monotonic_ns` and the vDSO use this same pair, so both read identical
-/// values from one counter reading.
-pub fn clock_mult_shift(freq_hz: u64) -> (u64, u32) {
-    let f = freq_hz.max(1) as u128;
-    let mut s = 63u32;
-    loop {
-        let m = (((1_000_000_000u128) << s) + f - 1) / f;
-        if m < (1u128 << 64) { return (m as u64, s); }
-        s -= 1;
-    }
+pub use clock::clock_mult_shift;
+fn clock_cpu() -> u32 { unsafe { cpu_id() as u32 } }
+
+/// CLOCK_MONOTONIC_RAW: the counter against the boot epoch at its own rate,
+/// whatever rate `set_clock_rate` gave the other clocks.
+pub fn monotonic_raw_ns() -> u64 {
+    clock::CLOCK.raw_now(|| unsafe { arch_clock_count() }).unwrap_or_else(monotonic_ns)
 }
 
-/// Publication hook: the kernel's vDSO data page refreshes itself when the
-/// wall-clock offset steps.
+/// Publication hook of the kernel's vDSO data page. It runs the change it is
+/// given while its readers wait and shows the state after it, so that no reading
+/// through one way is behind an earlier one through the other.
+type ClockPublish = fn(&mut dyn FnMut());
 static CLOCK_PUBLISH: AtomicUsize = AtomicUsize::new(0);
-pub fn register_clock_publish(f: fn()) { CLOCK_PUBLISH.store(f as usize, Ordering::Release); }
-fn clock_publish() {
+pub fn register_clock_publish(f: ClockPublish) { CLOCK_PUBLISH.store(f as usize, Ordering::Release); }
+fn clock_publish_with(change: &mut dyn FnMut()) {
     let f = CLOCK_PUBLISH.load(Ordering::Acquire);
-    if f != 0 { let f: fn() = unsafe { core::mem::transmute(f) }; f(); }
+    if f != 0 { let f: ClockPublish = unsafe { core::mem::transmute(f) }; f(change); } else { change(); }
+}
+/// Refresh the vDSO data page. Also from the timer interrupt.
+pub fn clock_publish() { clock_publish_with(&mut || {}) }
+
+/// Let every clock but CLOCK_MONOTONIC_RAW gain `rate` (ns << 32 per second;
+/// lose, below 0) against the counter from now on. Deadlines stay as they are:
+/// a CPU whose one-shot timer was armed for the old rate arms it again when it
+/// fires early, and its 100 Hz tick bounds how late it can be.
+pub fn set_clock_rate(rate: i64) {
+    static WRITER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    clock_publish_with(&mut || {
+        let irq = ksync::irq_save();
+        while WRITER.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { core::hint::spin_loop(); }
+        clock::CLOCK.set_rate(|| unsafe { arch_clock_count() }, rate);
+        WRITER.store(false, Ordering::Release);
+        ksync::irq_restore(irq);
+    });
 }
 
 /// Monotonic microseconds from the architectural counter (generic-timer count on aarch64, the
@@ -2545,12 +2731,55 @@ pub fn set_realtime_ns(realtime_ns: u64) {
     clock_publish();
 }
 
+/// Step the wall clock to another offset from CLOCK_MONOTONIC.
+pub fn set_realtime_offset_ns(off: i64) {
+    REALTIME_OFFSET_NS.store(off, Ordering::Relaxed);
+    clock_publish();
+}
+
 /// Convert an absolute CLOCK_REALTIME instant into the monotonic reading the
 /// wait machinery compares against (saturating at 0 = already due).
 #[inline]
 pub fn realtime_to_monotonic_ns(realtime_ns: u64) -> u64 {
     let off = REALTIME_OFFSET_NS.load(Ordering::Relaxed);
     (realtime_ns as i64).saturating_sub(off).max(0) as u64
+}
+
+/// How long the machine has been asleep (S3) since boot. CLOCK_BOOTTIME counts
+/// it, CLOCK_MONOTONIC does not.
+static SLEPT_NS: AtomicU64 = AtomicU64::new(0);
+
+pub fn slept_ns() -> u64 { SLEPT_NS.load(Ordering::Relaxed) }
+
+/// CLOCK_BOOTTIME: `monotonic_ns` plus the time asleep.
+#[inline]
+pub fn boottime_ns() -> u64 { monotonic_ns().saturating_add(slept_ns()) }
+
+/// The monotonic reading at the CLOCK_BOOTTIME instant `ns` if the machine does
+/// not sleep any more (0 = already due).
+#[inline]
+pub fn boottime_to_monotonic_ns(ns: u64) -> u64 { ns.saturating_sub(slept_ns()) }
+
+/// The machine was asleep for `ns` while the monotonic clock stood still: move
+/// CLOCK_BOOTTIME and CLOCK_REALTIME on. Only the clocks: whoever waits for one
+/// of them is moved by the kernel's `clock_slept_waiters`. Any context.
+pub fn clock_slept(ns: u64) {
+    SLEPT_NS.fetch_add(ns, Ordering::Relaxed);
+    REALTIME_OFFSET_NS.fetch_add(ns as i64, Ordering::Relaxed);
+    clock_publish();
+}
+
+/// The wall-clock second the machine was booted (`btime` of /proc/stat).
+pub fn boot_epoch_secs() -> u64 {
+    REALTIME_OFFSET_NS.load(Ordering::Relaxed).saturating_sub(slept_ns() as i64).max(0) as u64 / 1_000_000_000
+}
+
+/// Set in `Task::rt_wait` when the instant is one of CLOCK_BOOTTIME.
+const WAIT_BOOTTIME: u64 = 1 << 63;
+
+/// The monotonic deadline of a `Task::rt_wait` instant.
+fn wait_to_monotonic_ns(at: u64) -> u64 {
+    if at & WAIT_BOOTTIME != 0 { boottime_to_monotonic_ns(at & !WAIT_BOOTTIME) } else { realtime_to_monotonic_ns(at) }
 }
 
 /// Nanosecond clock source registered by the kernel at boot, used to stamp
@@ -2591,9 +2820,28 @@ pub fn clock_ts() -> (i64, i64) {
 /// answer "where did this signal come from?", because the pre-`SigInfo`
 /// behaviour — a zeroed payload — is indistinguishable from a genuine
 /// `SI_USER` `kill()` and silently misreports every other origin.
-pub fn deliver_signal(pid: Pid, signo: u32, info: task::SigInfo) -> isize {
+pub fn deliver_signal(pid: Pid, signo: u32, info: task::SigInfo) -> isize { deliver_thread_when(pid, signo, info, |_| 0) }
+
+/// `deliver_signal` to thread `tid` of process `tgid`, if it is still the one that started at `start_ns` ([`thread_start`]).
+pub fn deliver_signal_thread(tgid: Pid, tid: Pid, start_ns: u64, signo: u32, info: task::SigInfo) -> isize {
+    deliver_thread_when(tid, signo, info, |rq| if same_thread(rq, tgid, tid, start_ns) { 0 } else { -3 })
+}
+
+/// When thread `tid` of process `tgid` started: with the number it names the thread for good. None: no such thread.
+pub fn thread_start(tgid: Pid, tid: Pid) -> Option<u64> {
+    RUN_QUEUE.lock().find_pid(tid).filter(|t| t.tgid == tgid).map(|t| t.start_ns)
+}
+fn same_thread(rq: &RunQueue, tgid: Pid, tid: Pid, start_ns: u64) -> bool {
+    rq.find_pid(tid).is_some_and(|t| t.tgid == tgid && t.start_ns == start_ns)
+}
+
+/// `deliver_signal`, if `ok` answers 0 in the same hold of RUN_QUEUE; else its errno. A number that was looked up in an earlier hold may
+/// belong to somebody else by now.
+pub(crate) fn deliver_thread_when(pid: Pid, signo: u32, info: task::SigInfo, ok: impl FnOnce(&RunQueue) -> isize) -> isize {
     let (ret, woke, resumed) = {
         let mut rq = RUN_QUEUE.lock();
+        let e = ok(&rq);
+        if e != 0 { return e; }
         let r = post_signal_thread(&mut rq, pid, signo, info);
         if r.1 { sync_flush(&mut rq); }
         r
@@ -2631,17 +2879,17 @@ pub fn signal_wake_key(tgid: Pid) -> u64 { poll_key(poll_class::SIGNALFD, tgid) 
 /// (`None`): its parent notification needs task context, as for the process
 /// variant. `Some(1)` = an instance was already pending on this thread, so
 /// this one coalesced into it (a POSIX timer counts that as an overrun).
-pub fn try_deliver_signal(pid: Pid, signo: u32, info: task::SigInfo) -> Option<isize> {
+pub fn try_deliver_signal(tgid: Pid, pid: Pid, start_ns: u64, signo: u32, info: task::SigInfo) -> Option<isize> {
     if signo == 0 || signo > 64 { return Some(-22); }
     if signo == signal::SIGCONT { return None; }
     let bit = 1u64 << (signo - 1);
     let mut rq = RUN_QUEUE.try_lock_spin(TICK_LOCK_WAIT_NS)?;
+    if !same_thread(&rq, tgid, pid, start_ns) { return Some(-3); }
     let already = if rtq::is_rt(signo) {
         rt_timer_pending(&rq, pid, false, signo, &info)
     } else {
         rq.find_pid(pid).map_or(false, |t| t.signal_pending & bit != 0)
     };
-    let tgid = rq.find_pid(pid).map_or(pid, |t| t.tgid);
     let (ret, woke, _) = post_signal_thread(&mut rq, pid, signo, info);
     let ret = if ret == 0 && already { 1 } else { ret };
     let woken = rq.unblock_port_keyed(POLL_WAIT_CHANNEL, signal_wake_key(tgid));
@@ -2700,15 +2948,20 @@ fn post_signal_thread(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32, info: t
     }
     // A real-time signal already pending on the thread queues another
     // instance behind it (see `rtq`); a POSIX timer's never does — it counts
-    // an overrun instead. A full queue drops the instance: EAGAIN for the
-    // senders that carry their own siginfo (sigqueue, tgkill), silently for
-    // kill(2), as Linux does.
-    let mut rt_full = false;
+    // an overrun instead. Above the limit of the receiving user EAGAIN for
+    // the senders that carry their own siginfo (sigqueue, tgkill), while a
+    // kill(2) makes the signal pending without a payload, as Linux does.
+    let mut info = info;
     if signo > 0 && signo <= 64 && rtq::is_rt(signo) {
         let already = rq.find_pid(pid).map_or(false, |t| t.signal_pending & (1 << (signo - 1)) != 0);
-        if already && !rt_timer_pending(rq, pid, false, signo, &info)
-            && !rq.rtq.push(pid, false, signo, info) {
-            rt_full = true;
+        if info.is_timer() {
+            if already && !rt_timer_pending(rq, pid, false, signo, &info) { rq.rtq.push_timer(pid, false, signo, info); }
+        } else if let Some(payer) = sigq_payer(rq, pid) {
+            let room = if already { rq.rtq.push(pid, false, signo, info, payer) } else { rq.rtq.fits(payer) };
+            if !room {
+                if info.si_code != task::SI_USER { return (-11, woke, resumed); } // EAGAIN
+                info = task::SigInfo::NONE;
+            }
         }
     }
     let ret = if let Some(t) = rq.find_pid_mut(pid) {
@@ -2737,7 +2990,7 @@ fn post_signal_thread(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32, info: t
                 t.set_state(TaskState::Ready);
                 woke = true;
             }
-            if rt_full && info.si_code < 0 { -11 } else { 0 } // EAGAIN
+            0
         } else {
             -22 // EINVAL
         }
@@ -2772,10 +3025,110 @@ fn sigkill_target(rq: &runqueue::RunQueue, pid: Pid, signo: u32) -> Pid {
             && rq.find_pid(tgid).map_or(false, |l| l.signal_actions[(signo - 1) as usize].handler == 0);
         if !fatal { return pid; }
     }
+    // A thread inside `exit` never returns to user mode, so it would never act
+    // on the SIGKILL, and its siblings would live on: another thread takes it.
+    // (Linux marks the whole group at send time for `kill`; a `tgkill` at an
+    // exiting thread it lets go. Here kernel senders name threads too, so both
+    // end the process.)
+    let gone = signo == signal::SIGKILL && !can_take_signal(t);
     match rq.find_pid(tgid).map(|l| l.group_exit_owner) {
         Some(o) if o != 0 && o != pid && rq.find_pid(o).is_some() => o,
+        _ if gone => pick_signal_thread(rq, tgid, 1 << (signo - 1))
+            .and_then(|i| rq.get(i)).filter(|t| can_take_signal(t))
+            .map_or(pid, |t| t.pid),
         _ => pid,
     }
+}
+
+/// False once a thread is inside `exit` (or dead): it takes no signal any more
+/// (Linux `wants_signal`: not `PF_EXITING`).
+fn can_take_signal(t: &task::Task) -> bool {
+    !t.exiting && t.state != TaskState::Zombie
+}
+
+/// The slot of the thread of `tgid` that signal `bit` should wake: a sleeping
+/// one with it unmasked, else any with it unmasked. A thread already inside
+/// `exit` only when there is no other: the whole group is leaving then.
+fn pick_signal_thread(rq: &runqueue::RunQueue, tgid: Pid, bit: u64) -> Option<usize> {
+    let unblockable = signal::UNBLOCKABLE & bit != 0;
+    let mut chosen = None;
+    let mut best = 0u8;
+    for i in rq.thread_slots(tgid) {
+        let Some(t) = rq.get(i) else { continue };
+        if t.tgid != tgid || t.state == TaskState::Zombie || !(unblockable || t.signal_mask & bit == 0) {
+            continue;
+        }
+        let rank = if t.exiting { 1 } else if t.state != TaskState::Blocked { 2 } else { 3 };
+        if rank > best {
+            chosen = Some(i);
+            best = rank;
+            if rank == 3 { break; }
+        }
+    }
+    chosen
+}
+
+/// Does the group throw `signo` away when it is delivered (SIG_IGN, or SIG_DFL
+/// of a signal ignored by default)?
+fn group_discards(rq: &runqueue::RunQueue, tgid: Pid, signo: u32) -> bool {
+    let bit = 1u64 << (signo - 1);
+    signal::UNBLOCKABLE & bit == 0 && rq.find_pid(tgid).map_or(false, |l| {
+        let h = l.signal_actions[(signo - 1) as usize].handler;
+        h == 1 || (h == 0 && signal::SIGDFL_IGNORE & bit != 0 && signo != signal::SIGCONT)
+    })
+}
+
+/// Thread `pid` has just been marked `exiting` and its group lives on: pass on
+/// the signals it was meant to take. Returns what `post_signal_thread` does,
+/// without the error.
+///
+/// - Its own SIGKILL and SIGSTOP (`post_signal_process` queues them on one
+///   thread, for the whole process) and any other unmasked signal that ends
+///   the process are posted to another thread. The rest of its own signals die
+///   with it.
+/// - A process-level signal stays on the leader, but `pid` may be the only
+///   thread that was woken for it: wake another (Linux
+///   `retarget_shared_pending`).
+fn hand_on_signals(rq: &mut runqueue::RunQueue, pid: Pid, tgid: Pid) -> (bool, Option<(Pid, Pid, u32)>) {
+    let mut woke = false;
+    let mut resumed = None;
+    let Some((own, mask)) = rq.find_pid(pid).map(|t| (t.signal_pending, t.signal_mask)) else {
+        return (false, None);
+    };
+    let shared = rq.find_pid(tgid).map_or(0, |l| l.shared_signal_pending);
+    let mut bits = own & (signal::UNBLOCKABLE | !mask);
+    while bits != 0 {
+        let bit = bits & bits.wrapping_neg();
+        bits &= !bit;
+        let signo = bit.trailing_zeros() + 1;
+        let fatal = signal::default_terminates(signo)
+            && rq.find_pid(tgid).map_or(false, |l| l.signal_actions[(signo - 1) as usize].handler == 0);
+        if signal::UNBLOCKABLE & bit == 0 && !fatal { continue; }
+        let Some(to) = pick_signal_thread(rq, tgid, bit).and_then(|i| rq.get(i))
+            .filter(|t| can_take_signal(t)).map(|t| t.pid) else { continue };
+        let Some(t) = rq.find_pid_mut(pid) else { break };
+        let info = t.signal_info[(signo - 1) as usize];
+        t.signal_pending &= !bit;
+        let (_, w, r) = post_signal_thread(rq, to, signo, info);
+        woke |= w;
+        resumed = resumed.or(r);
+    }
+    let mut bits = shared & !mask;
+    while bits != 0 {
+        let bit = bits & bits.wrapping_neg();
+        bits &= !bit;
+        if group_discards(rq, tgid, bit.trailing_zeros() + 1) { continue; }
+        let Some(i) = pick_signal_thread(rq, tgid, bit) else { continue };
+        if let Some(t) = rq.get_mut(i) {
+            if !can_take_signal(t) { continue; }
+            t.sig_kick();
+            if t.state == TaskState::Blocked {
+                t.set_state(TaskState::Ready);
+                woke = true;
+            }
+        }
+    }
+    (woke, resumed)
 }
 
 /// Job-control side effects of *generating* `signo` for thread group `tgid`,
@@ -2804,7 +3157,7 @@ fn on_signal_generated(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32)
     let bit = 1u64 << (signo - 1);
     if signo == signal::SIGCONT || signo == signal::SIGKILL {
         let mut made_ready = false;
-        for i in rq.live_slots() {
+        for i in rq.thread_slots(tgid) {
             if let Some(t) = rq.get_mut(i) {
                 if t.tgid != tgid { continue; }
                 // The cgroup freezer outlives SIGCONT; only SIGKILL breaks it.
@@ -2835,7 +3188,7 @@ fn on_signal_generated(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32)
     }
     if signal::SIGDFL_STOP & bit != 0 {
         let cont = 1u64 << (signal::SIGCONT - 1);
-        for i in rq.live_slots() {
+        for i in rq.thread_slots(tgid) {
             if let Some(t) = rq.get_mut(i) {
                 if t.tgid == tgid { t.signal_pending &= !cont; }
             }
@@ -2852,7 +3205,7 @@ pub fn freeze_group(tgid: Pid) {
     {
         let mut rq = RUN_QUEUE.lock();
         let mut n = 0;
-        for i in rq.live_slots() {
+        for i in rq.thread_slots(tgid) {
             let park = match rq.get_mut(i) {
                 Some(t) => {
                     if t.tgid != tgid || t.state == TaskState::Zombie { continue; }
@@ -2861,13 +3214,13 @@ pub fn freeze_group(tgid: Pid) {
                     slot::mark_sb_slow(t.slot);
                     t.sig_kick();
                     // A sleeping-lock holder parks at its switch-back once it has let go.
-                    ksync::klocks_held(t.pid) == 0 && matches!(t.state, TaskState::Ready | TaskState::Blocked)
+                    !ksync::pinned(t) && matches!(t.state, TaskState::Ready | TaskState::Blocked)
                 }
                 None => false,
             };
             if !park { continue; }
             match rq.try_park(i, TaskState::Stopped) {
-                Ok(()) => { if let Some(t) = rq.get_mut(i) { signal::clear_block_fields(t); } }
+                Ok(()) => { if let Some(t) = rq.get_mut(i) { signal::stopped_or_on(t); } }
                 Err(cpu) => { if n < kick.len() { kick[n] = Some(cpu); n += 1; } }
             }
         }
@@ -2879,7 +3232,7 @@ pub fn freeze_group(tgid: Pid) {
 pub fn thaw_group(tgid: Pid) {
     let mut rq = RUN_QUEUE.lock();
     let job_stopped = rq.find_pid(tgid).map_or(false, |l| l.stop_signal != 0);
-    for i in rq.live_slots() {
+    for i in rq.thread_slots(tgid) {
         if let Some(t) = rq.get_mut(i) {
             if t.tgid != tgid || !t.frozen { continue; }
             t.frozen = false;
@@ -2898,7 +3251,7 @@ pub fn thaw_group(tgid: Pid) {
 /// True once every live thread of `tgid` is parked (or none are left).
 pub fn group_all_stopped(tgid: Pid) -> bool {
     let rq = RUN_QUEUE.lock();
-    for i in rq.live_slots() {
+    for i in rq.thread_slots(tgid) {
         if let Some(t) = rq.get(i) {
             if t.tgid == tgid && t.state != TaskState::Zombie && t.state != TaskState::Stopped { return false; }
         }
@@ -2927,10 +3280,54 @@ fn notify_continued(tgid: Pid, ppid: Pid, uid: u32) {
 /// preferring one already Blocked (so the delivery also wakes it); only if
 /// every thread blocks it do we fall back to the leader, leaving it pending
 /// until some thread unblocks it — again exactly POSIX.
-pub fn deliver_signal_process(tgid: Pid, signo: u32, info: task::SigInfo) -> isize {
+pub fn deliver_signal_process(tgid: Pid, signo: u32, info: task::SigInfo) -> isize { deliver_process_when(tgid, signo, info, |_| 0) }
+
+/// `deliver_signal_process`, if `tgid` is still the process that started at `start_ns` ([`process_start_ns`]); else ESRCH.
+pub fn deliver_signal_to(tgid: Pid, start_ns: u64, signo: u32, info: task::SigInfo) -> isize {
+    deliver_process_when(tgid, signo, info, |rq| if same_process(rq, tgid, start_ns) { 0 } else { -3 })
+}
+
+fn same_process(rq: &RunQueue, tgid: Pid, start_ns: u64) -> bool {
+    rq.find_pid(tgid).map(|t| t.start_ns).or_else(|| exit_logged_start(tgid)) == Some(start_ns)
+}
+
+/// A process as something keeps it that sends a signal later: its number, when it started, and the program it ran.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ProcRef { tgid: Pid, start_ns: u64, exec_id: u32 }
+
+impl ProcRef {
+    pub fn current() -> Option<ProcRef> {
+        let rq = RUN_QUEUE.lock();
+        let t = rq.find_pid(current_pid())?;
+        let start_ns = rq.find_pid(t.tgid).map(|l| l.start_ns).or_else(|| exit_logged_start(t.tgid))?;
+        Some(ProcRef { tgid: t.tgid, start_ns, exec_id: t.exec_id })
+    }
+    pub fn tgid(&self) -> Pid { self.tgid }
+    /// The same process, whatever program it runs now.
+    pub fn same_process(&self, o: &ProcRef) -> bool { self.tgid == o.tgid && self.start_ns == o.start_ns }
+    /// The signal, if the process is still there and runs the same program (Linux `notify_self_exec_id`). `info` names the caller,
+    /// who is shown as the receiver's pid namespace sees it.
+    pub fn signal(&self, signo: u32, mut info: task::SigInfo) -> isize {
+        let (tn, sn) = (pidns::pidns_of(self.tgid), pidns::pidns_of(current_pid()));
+        info.si_pid = pidns::view(tn, info.si_pid as Pid, sn) as i32;
+        deliver_process_when(self.tgid, signo, info, |rq| {
+            let runs = |t: &Task| t.tgid == self.tgid && t.exec_id == self.exec_id;
+            let ok = same_process(rq, self.tgid, self.start_ns) && match rq.find_pid(self.tgid) {
+                Some(l) => runs(l),
+                None => rq.live_slots().any(|i| rq.get(i).is_some_and(|t| runs(t))),
+            };
+            if ok { 0 } else { -3 }
+        })
+    }
+}
+
+/// See [`deliver_thread_when`].
+pub(crate) fn deliver_process_when(tgid: Pid, signo: u32, info: task::SigInfo, ok: impl FnOnce(&RunQueue) -> isize) -> isize {
     if signo == 0 || signo > 64 { return -22; }
     let (ret, woke, resumed) = {
         let mut rq = RUN_QUEUE.lock();
+        let e = ok(&rq);
+        if e != 0 { return e; }
         let r = post_signal_process(&mut rq, tgid, signo, info);
         if r.1 { sync_flush(&mut rq); }
         r
@@ -2962,7 +3359,7 @@ pub fn try_deliver_signal_process(tgid: Pid, signo: u32, info: task::SigInfo) ->
     let already = if rtq::is_rt(signo) {
         rt_timer_pending(&rq, tgid, true, signo, &info)
     } else {
-        rq.live_slots().any(|i| rq.get(i).map_or(false, |t|
+        rq.thread_slots(tgid).any(|i| rq.get(i).map_or(false, |t|
             t.tgid == tgid && (t.signal_pending | t.shared_signal_pending) & bit != 0))
     };
     let (ret, woke, _) = post_signal_process(&mut rq, tgid, signo, info);
@@ -2989,7 +3386,6 @@ fn post_signal_process(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32, info:
     // pending set: for these two, any live thread in the group is a valid
     // target. Belt and braces on the one pair of signals that must never fail.
     let unblockable = signal::UNBLOCKABLE & bit != 0;
-    let mut rt_full = false;
     let resumed;
     let ret = {
         // SIGCONT/SIGKILL: resume a stopped group first, so the thread chosen
@@ -2998,21 +3394,8 @@ fn post_signal_process(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32, info:
         resumed = r;
         woke |= made_ready;
         // Prefer a Blocked thread with the signal unmasked; otherwise any
-        // unmasked thread; otherwise the leader.
-        let mut chosen: Option<usize> = None;
-        let mut chosen_blocked = false;
-        for i in rq.live_slots() {
-            if let Some(t) = rq.get(i) {
-                if t.tgid == tgid && t.state != TaskState::Zombie && (unblockable || (t.signal_mask & bit) == 0) {
-                    let blocked = t.state == TaskState::Blocked;
-                    if chosen.is_none() || (blocked && !chosen_blocked) {
-                        chosen = Some(i);
-                        chosen_blocked = blocked;
-                        if blocked { break; }
-                    }
-                }
-            }
-        }
+        // unmasked thread; otherwise the leader. A thread inside `exit` last.
+        let mut chosen = pick_signal_thread(rq, tgid, bit);
         // The signal is queued at the PROCESS level — on the leader's
         // `shared_signal_pending` — whichever thread is chosen, as Linux keeps
         // it on `signal->shared_pending` and only picks a thread to wake
@@ -3051,13 +3434,11 @@ fn post_signal_process(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32, info:
                     // earlier process-level one is coalesced with this one.
                     // A timer's coalesces with its own pending instance.
                     let coalesce = rt_timer_pending(rq, tgid, true, signo, &info);
-                    if !coalesce && !rq.rtq.push(tgid, true, signo, info) {
-                        // Pool full: the old one-slot behaviour if the slot is free.
-                        match rq.get_mut(li) {
-                            Some(l) if (l.signal_pending | l.shared_signal_pending) & bit == 0 =>
-                                l.signal_info[idx] = info,
-                            _ => if info.si_code < 0 && info.si_code != task::SI_TIMER { rt_full = true; },
-                        }
+                    if info.is_timer() {
+                        if !coalesce { rq.rtq.push_timer(tgid, true, signo, info); }
+                    } else if !sigq_payer(rq, tgid).map_or(false, |p| rq.rtq.push(tgid, true, signo, info, p))
+                        && info.si_code != task::SI_USER {
+                        return (-11, woke, resumed); // EAGAIN; a kill goes through without its payload
                     }
                     if let Some(l) = rq.get_mut(li) { l.shared_signal_pending |= bit; }
                 } else if let Some(l) = rq.get_mut(li) {
@@ -3087,10 +3468,7 @@ fn post_signal_process(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32, info:
                 // discarded on the next return to user space, as before;
                 // sigwait / signalfd consumers mask it and are woken by
                 // the signal key instead.
-                let discarded = !unblockable && rq.find_pid(tgid).map_or(false, |l| {
-                    let h = l.signal_actions[idx].handler;
-                    h == 1 || (h == 0 && signal::SIGDFL_IGNORE & bit != 0 && signo != signal::SIGCONT)
-                });
+                let discarded = group_discards(rq, tgid, signo);
                 if let Some(slot) = chosen.filter(|_| !discarded) {
                     if let Some(t) = rq.get_mut(slot) {
                         if t.state == TaskState::Blocked {
@@ -3099,7 +3477,7 @@ fn post_signal_process(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32, info:
                         }
                     }
                 }
-                if rt_full { -11 } else { 0 } // EAGAIN: sigqueue's RT queue is full
+                0
             }
             // SIGKILL/SIGSTOP, or no leader slot left (the group is going
             // away): the chosen thread's own set.
@@ -3159,16 +3537,23 @@ pub fn exists_probe(pid: Pid) -> isize {
 /// `pgid` — kill(-pgid) / killpg semantics. One delivery per process; the
 /// per-thread routing happens at handler-delivery time via the shared
 /// TGID action table.
-pub fn kill_pgrp(pgid: Pid, signo: u32, info: task::SigInfo) -> isize {
+pub fn kill_pgrp(pgid: Pid, signo: u32, info: task::SigInfo) -> isize { kill_pgrp_of(pgid, None, signo, info) }
+
+/// `kill_pgrp` for a terminal's foreground group: only members of the terminal's session `sid`. The group may be gone, and its number
+/// the one of a group elsewhere.
+pub fn kill_pgrp_in(pgid: Pid, sid: Pid, signo: u32, info: task::SigInfo) -> isize { kill_pgrp_of(pgid, Some(sid), signo, info) }
+
+fn kill_pgrp_of(pgid: Pid, sid: Option<Pid>, signo: u32, info: task::SigInfo) -> isize {
+    let member = |t: &Task| t.pgid == pgid && t.pid == t.tgid && sid.map_or(true, |s| t.sid == s);
     // Collect targets first: deliver_signal takes the RUN_QUEUE lock itself.
     // On the heap, reserved before the lock (16 KiB as a stack array).
     let mut targets: alloc::vec::Vec<Pid> = alloc::vec::Vec::new();
     if targets.try_reserve_exact(runqueue::MAX_TASKS).is_err() { return -12; } // ENOMEM
     {
         let rq = RUN_QUEUE.lock();
-        for i in rq.live_slots() {
+        for i in rq.pgrp_slots(pgid) {
             if let Some(t) = rq.get(i) {
-                if t.pgid == pgid && t.pid == t.tgid && targets.len() < targets.capacity() {
+                if member(t) && targets.len() < targets.capacity() {
                     targets.push(t.pid);
                 }
             }
@@ -3178,7 +3563,7 @@ pub fn kill_pgrp(pgid: Pid, signo: u32, info: task::SigInfo) -> isize {
     if signo == 0 { return 0; } // existence probe only
     for &pid in targets.iter() {
         // Process-directed (killpg): route to an unmasked thread per process.
-        let _ = deliver_signal_process(pid, signo, info);
+        let _ = deliver_process_when(pid, signo, info, |rq| if rq.find_pid(pid).is_some_and(member) { 0 } else { -3 });
     }
     0
 }
@@ -3292,11 +3677,11 @@ fn accept_pending_signal_locked(signo: u32) -> task::SigInfo {
 /// is an overrun, never a second instance. Always false for other senders.
 fn rt_timer_pending(rq: &runqueue::RunQueue, owner: Pid, shared: bool, signo: u32,
                     info: &task::SigInfo) -> bool {
-    if info.si_code != task::SI_TIMER { return false; }
+    if !info.is_timer() { return false; }
     let bit = 1u64 << (signo - 1);
     let in_slot = !shared && rq.find_pid(owner).map_or(false, |t| {
         let s = t.signal_info[(signo - 1) as usize];
-        t.signal_pending & bit != 0 && s.si_code == task::SI_TIMER && s.si_pid == info.si_pid
+        t.signal_pending & bit != 0 && s.is_timer() && s.si_pid == info.si_pid
     });
     in_slot || rq.rtq.has_timer(owner, shared, signo, info.si_pid)
 }
@@ -3326,20 +3711,77 @@ pub(crate) fn rt_take_private(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32)
 }
 
 /// Consume the oldest process-level pending instance of RT signal `signo`
-/// for group `tgid` (from the queue; the leader's slot only when a full
-/// queue left it there), keeping the leader's shared bit while more remain.
+/// for group `tgid` from the queue (nothing there: a kill that found no
+/// room, see `rtq`), keeping the leader's shared bit while more remain.
 pub(crate) fn rt_take_shared(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32) -> task::SigInfo {
     let bit = 1u64 << (signo - 1);
-    let idx = (signo - 1) as usize;
     let popped = rq.rtq.pop(tgid, true, signo);
-    let more = rq.rtq.has(tgid, true, signo);
-    match rq.find_pid_mut(tgid) {
-        Some(l) => {
-            let info = popped.unwrap_or(l.signal_info[idx]);
-            if !more { l.shared_signal_pending &= !bit; }
-            info
+    if !rq.rtq.has(tgid, true, signo) {
+        if let Some(l) = rq.find_pid_mut(tgid) { l.shared_signal_pending &= !bit; }
+    }
+    popped.unwrap_or(task::SigInfo::NONE)
+}
+
+/// Whom an instance queued for `pid` is charged to: its real user, with the RLIMIT_SIGPENDING of its process.
+fn sigq_payer(rq: &runqueue::RunQueue, pid: Pid) -> Option<rtq::Payer> {
+    let t = rq.find_pid(pid)?;
+    let limit = rq.find_pid(t.tgid).map_or(0, |l| l.rlimits[task::RLIMIT_SIGPENDING][0]);
+    Some((t.userns.id(), t.uid, limit))
+}
+
+/// Queue an instance that was just taken from another place of the queue: no limit of the process applies.
+fn rt_requeue(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32, info: task::SigInfo) {
+    if info.is_timer() { rq.rtq.push_timer(pid, false, signo, info); }
+    else if let Some(payer) = sigq_payer(rq, pid) { rq.rtq.push_back(pid, false, signo, info, payer); }
+}
+
+/// `/proc/<pid>/status` SigQ: what is charged to the real user of `pid`, and its limit.
+pub fn sigq_of(pid: Pid) -> Option<(u32, u64)> {
+    let rq = RUN_QUEUE.lock();
+    let (ns, uid, limit) = sigq_payer(&rq, pid)?;
+    Some((rq.rtq.charged(ns, uid), limit))
+}
+
+/// Room in the signal queue for a new POSIX timer of the calling process, for [`sigq_timer_gone`]. `None`: at the limit (EAGAIN).
+pub fn sigq_timer_new() -> Option<u16> {
+    let mut rq = RUN_QUEUE.lock();
+    let payer = sigq_payer(&rq, current_pid())?;
+    rq.rtq.reserve(payer)
+}
+
+/// Timer `timerid` of process `tgid` is gone: give its room back and drop the signal it may still have in the queue. `target`: the
+/// thread it signals and when that started, `(0, 0)` for the process.
+pub fn sigq_timer_gone(tgid: Pid, target: (Pid, u64), signo: u32, timerid: i32, token: u16) {
+    let mut rq = RUN_QUEUE.lock();
+    if rtq::is_rt(signo) {
+        if target.0 != 0 {
+            if same_thread(&rq, tgid, target.0, target.1) { rq.rtq.drop_timer(target.0, false, signo, timerid); }
+        } else if rq.rtq.has_timer(tgid, true, signo, timerid) {
+            rq.rtq.drop_timer(tgid, true, signo, timerid);
+            if !rq.rtq.has(tgid, true, signo) {
+                if let Some(l) = rq.find_pid_mut(tgid) { l.shared_signal_pending &= !(1u64 << (signo - 1)); }
+            }
         }
-        None => popped.unwrap_or(task::SigInfo::NONE),
+    }
+    rq.rtq.unreserve(token);
+}
+
+/// execve, once the caller is the only thread: signals of the old program's timers that are still pending go with the timers (Linux
+/// `flush_itimer_signals`).
+pub fn drop_timer_signals() {
+    let pid = current_pid();
+    let mut rq = RUN_QUEUE.lock();
+    for signo in 1..=64u32 {
+        let bit = 1u64 << (signo - 1);
+        let rt = rtq::is_rt(signo);
+        loop {
+            let Some(t) = rq.find_pid_mut(pid) else { return };
+            let set = if rt { t.signal_pending } else { t.signal_pending | t.shared_signal_pending };
+            if set & bit == 0 || !t.signal_info[(signo - 1) as usize].is_timer() { break; }
+            if rt { rt_take_private(&mut rq, pid, signo); continue; }
+            t.signal_pending &= !bit;
+            t.shared_signal_pending &= !bit;
+        }
     }
 }
 
@@ -3349,7 +3791,7 @@ pub(crate) fn rt_give_private(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32,
     let bit = 1u64 << (signo - 1);
     let pending = rq.find_pid(pid).map_or(false, |t| t.signal_pending & bit != 0);
     if pending {
-        let _ = rq.rtq.push(pid, false, signo, info);
+        rt_requeue(rq, pid, signo, info);
     } else if let Some(t) = rq.find_pid_mut(pid) {
         t.signal_info[(signo - 1) as usize] = info;
         t.signal_pending |= bit;
@@ -3419,35 +3861,26 @@ pub fn cwd_arc_of(pid: Pid) -> Option<alloc::sync::Arc<[u8]>> {
     Some(cwd.unwrap_or_else(|| alloc::sync::Arc::from(&b"/"[..])))
 }
 
-/// True when any task's cwd is `prefix` or below it (umount busy check).
-/// An exited task waiting to be reaped holds no cwd or root (Linux drops its `fs_struct` in `do_exit`).
-pub fn any_cwd_under(prefix: &[u8]) -> bool {
-    let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && match &t.cwd {
-        Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
-        None => false,
-    });
-    r
-}
+/// Counts every mount made: the ids of the mounts in mount namespaces, and for all when they were made, against cwds and roots.
+static MOUNT_IDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1000);
+/// `n` new mount ids; the first one.
+pub fn mount_ids(n: usize) -> u64 { MOUNT_IDS.fetch_add(n as u64, Ordering::SeqCst) }
+/// The id the next mount gets.
+fn mount_ids_next() -> u64 { MOUNT_IDS.load(Ordering::SeqCst) }
 
-/// Like [`any_cwd_under`], restricted to tasks in mount namespace `mntns` (cwd strings of other namespaces are not comparable).
-pub fn any_cwd_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool {
-    let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns && match &t.cwd {
-        Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
-        None => false,
-    });
-    r
-}
+/// Has a task of mount namespace `mntns` its cwd or its root (a chroot keeps a mount alive like a cwd does) in the mount at `prefix`?
+/// They are kept as paths. One that was set before the mount was made lies below it, not in it: `made` is the mount's count plus one,
+/// or 0 when that is not known (then the path alone counts). An exited task waiting to be reaped holds no cwd or root (Linux drops
+/// its `fs_struct` in `do_exit`).
+pub fn cwd_or_root_in(prefix: &[u8], mntns: ns::NsId, made: u64) -> bool { cwd_or_root_holder(prefix, mntns, made).is_some() }
 
-/// True when any task of mount namespace `mntns` is chrooted to `prefix` or below it (umount busy check; a chroot
-/// whose root lies inside the mount keeps it alive like a cwd does).
-pub fn any_root_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool {
+/// The first task that makes [`cwd_or_root_in`] true, and whether by its root (else its cwd).
+pub fn cwd_or_root_holder(prefix: &[u8], mntns: ns::NsId, made: u64) -> Option<(Pid, bool)> {
+    let within = |p: &Option<alloc::sync::Arc<[u8]>>, at: u64| at >= made
+        && p.as_ref().map_or(false, |c| c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'));
     let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns && match &t.root {
-        Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
-        None => false,
-    });
+    let r = rq.iter_tasks().filter(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns)
+        .find_map(|t| if within(&t.cwd, t.fs_at.0) { Some((t.pid, false)) } else if within(&t.root, t.fs_at.1) { Some((t.pid, true)) } else { None });
     r
 }
 
@@ -3703,7 +4136,8 @@ pub fn set_root(path: &[u8]) -> bool {
     if new.is_some() { ANY_ROOT.store(true, Ordering::Release); }
     let ok = {
         let mut rq = RUN_QUEUE.lock();
-        for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.root, new.clone())); fsctx::publish(t); })
+        let at = mount_ids_next();
+        for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.root, new.clone())); t.fs_at.1 = at; fsctx::publish(t); })
     };
     drop(old); // free outside RUN_QUEUE
     ok
@@ -3785,10 +4219,25 @@ pub fn set_cwd(path: &[u8]) -> bool {
         let mut rq = RUN_QUEUE.lock();
         // CLONE_FS: the threads of a process (and any CLONE_FS child) share
         // one working directory.
-        for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.cwd, new.clone())); fsctx::publish(t); })
+        let at = mount_ids_next();
+        for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.cwd, new.clone())); t.fs_at.0 = at; fsctx::publish(t); })
     };
     drop(old); // free outside RUN_QUEUE
     ok
+}
+
+/// Set the working directory back to `to` if it still is `from`: another thread may have changed it meanwhile.
+pub fn restore_cwd(from: &[u8], to: &alloc::sync::Arc<[u8]>) {
+    let new = if to.len() <= 1 { None } else { Some(to.clone()) };
+    let pid = current_pid();
+    let mut old: alloc::vec::Vec<Option<alloc::sync::Arc<[u8]>>> = alloc::vec::Vec::new();
+    {
+        let mut rq = RUN_QUEUE.lock();
+        if rq.find_pid(pid).map_or(false, |t| t.cwd.as_deref().unwrap_or(b"/") == from) {
+            for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.cwd, new.clone())); fsctx::publish(t); });
+        }
+    }
+    drop(old); // free outside RUN_QUEUE
 }
 
 /// Returns the current thread's configured alternate signal stack as
@@ -3825,30 +4274,19 @@ pub fn set_current_altstack(sp: usize, size: usize, flags: u32) {
 /// setpgid on a child that has already exited but is not yet reaped: only the
 /// exit record remains (see `cred::set_pgid_checked`).
 pub(crate) fn set_pgid_exited_child(pid: Pid, pgid: Pid, parent_tgid: Pid) -> bool {
-    let mut found = false;
-    EXIT_LOG.lock().for_each_pending(|rec| {
-        if rec.pid == pid && rec.parent_tgid == parent_tgid {
-            rec.pgid = pgid;
-            found = true;
-        }
-    });
-    found
+    match EXIT_LOG.lock().pending_of_mut(pid) {
+        Some(rec) if rec.parent_tgid == parent_tgid => { rec.pgid = pgid; true }
+        _ => false,
+    }
 }
 
 pub fn set_pgid(pid: Pid, pgid: Pid) -> bool {
     let mut rq = RUN_QUEUE.lock();
-    if let Some(t) = rq.find_pid_mut(pid) {
-        t.pgid = pgid;
+    if let Some(i) = rq.find_pid_idx(pid) {
+        rq.set_pgid(i, pgid);
         return true;
     }
-    let mut found = false;
-    EXIT_LOG.lock().for_each_pending(|rec| {
-        if rec.pid == pid {
-            rec.pgid = pgid;
-            found = true;
-        }
-    });
-    found
+    EXIT_LOG.lock().pending_of_mut(pid).map(|rec| rec.pgid = pgid).is_some()
 }
 
 pub fn euid_of(pid: Pid) -> u32 {
@@ -3949,6 +4387,7 @@ pub fn exec_commit_ids(euid: Option<u32>, egid: Option<u32>, secure: bool) {
             if let Some(u) = euid { t.euid = u; }
             if let Some(g) = egid { t.egid = g; }
             t.suid = t.euid;
+            t.exec_id = EXEC_IDS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             caps::on_exec(t, euid.is_some() || egid.is_some());
             t.sgid = t.egid;
             t.fsuid = t.euid;
@@ -3964,9 +4403,12 @@ pub fn exec_commit_ids(euid: Option<u32>, egid: Option<u32>, secure: bool) {
     if changed { cred::bump_gen(); }
 }
 
+/// See `Task::exec_id`.
+static EXEC_IDS: AtomicU32 = AtomicU32::new(0);
+
 /// Run `f` on every live task of thread group `tgid` (RUN_QUEUE held).
 fn for_each_thread_mut(rq: &mut runqueue::RunQueue, tgid: Pid, mut f: impl FnMut(&mut task::Task)) {
-    for i in rq.live_slots() {
+    for i in rq.thread_slots(tgid) {
         if let Some(t) = rq.get_mut(i) { if t.tgid == tgid { f(t); } }
     }
 }
@@ -3977,10 +4419,14 @@ fn dump_ids(t: &task::Task) -> [u32; 4] { [t.euid, t.egid, t.fsuid, t.fsgid] }
 
 /// Tail of every set*id change on the calling task (`before` = its
 /// `dump_ids` before the change): Linux `commit_creds` drops dumpable for
-/// the whole process when an effective or filesystem id moved.
+/// the whole process, and the thread's parent-death signal, when an effective
+/// or filesystem id moved.
 pub(crate) fn commit_id_change(rq: &mut runqueue::RunQueue, pid: Pid, before: [u32; 4]) {
     let (tgid, after) = match rq.find_pid(pid) { Some(t) => { fsctx::publish(t); (t.tgid, dump_ids(t)) }, None => return };
-    if after != before { for_each_thread_mut(rq, tgid, |t| t.dumpable = false); }
+    if after != before {
+        for_each_thread_mut(rq, tgid, |t| t.dumpable = false);
+        if let Some(t) = rq.find_pid_mut(pid) { t.pdeath_signal = 0; }
+    }
     cred::bump_gen();
 }
 
@@ -4168,6 +4614,11 @@ pub fn cred_snap_of(pid: Pid) -> Option<CredSnap> {
     rq.find_pid(pid).map(cred_of_task)
 }
 
+/// Real, effective and saved uids and gids of `pid`; `None` for an unknown pid.
+pub fn res_ids_of(pid: Pid) -> Option<([u32; 3], [u32; 3])> {
+    RUN_QUEUE.lock().find_pid(pid).map(|t| ([t.uid, t.euid, t.suid], [t.gid, t.egid, t.sgid]))
+}
+
 /// The [`CredSnap`] of a task (RUN_QUEUE held).
 pub(crate) fn cred_of_task(t: &task::Task) -> CredSnap {
     CredSnap {
@@ -4189,16 +4640,17 @@ pub fn setsid() -> isize {
     let pid = current_pid();
     let mut rq = RUN_QUEUE.lock();
     let tgid = match rq.find_pid(pid) { Some(t) => t.tgid, None => return -3 };
-    for i in rq.live_slots() {
+    for i in rq.pgrp_slots(tgid) {
         if let Some(t) = rq.get(i) {
             if t.pgid == tgid && t.state != TaskState::Zombie { return -1; }
         }
     }
     if EXIT_LOG.lock().any_pending(|e| e.pgid == tgid) { return -1; }
-    for i in rq.live_slots() {
+    for i in rq.thread_slots(tgid) {
         if let Some(t) = rq.get_mut(i) {
             if t.tgid == tgid { t.sid = tgid; t.pgid = tgid; }
         }
+        rq.relink(i);
     }
     tgid as isize
 }
@@ -4251,7 +4703,7 @@ pub fn cpu_rlimit_check() {
         let Some([soft, hard]) = rq.find_pid(tgid).map(|l| l.rlimits[task::RLIMIT_CPU]) else { return };
         if soft == task::RLIM_INFINITY && hard == task::RLIM_INFINITY { return; }
         let mut used = rq.find_pid(tgid).map_or(0, |l| l.dead_cpu_ns);
-        for i in rq.live_slots() {
+        for i in rq.thread_slots(tgid) {
             if let Some(t) = rq.get(i) {
                 if t.tgid == tgid { used = used.saturating_add(t.cpu_ns()); }
             }
@@ -4402,6 +4854,8 @@ pub mod poll_class {
     /// key and the net daemon wakes it whenever a queued connection becomes
     /// ready for accept(), and when the listener goes away.
     pub const LISTEN: u32 = 20;
+    /// NFS client events (calls in flight, session slots, recovery): index = the event's number.
+    pub const NFS: u32 = 21;
     /// A socket's state, indexed by its open file description (servers/net
     /// `sock_state_key`): what a socket with no smoltcp object yet (unbound,
     /// bound but not listening, an ICMP socket before its first send) is
@@ -4440,6 +4894,8 @@ pub mod poll_class {
     pub const SYSFS: u32 = 32;
     /// A module-served character device with keyed polls (`kapi_chrdev_wake`), indexed by the VFS open id.
     pub const CHRDEV: u32 = 33;
+    /// A thread that waits in semop, msgsnd or msgrcv, indexed by its tid.
+    pub const SYSVIPC: u32 = 34;
 }
 
 /// Bumped by every producer whose object's poll tag itself changes (a
@@ -4812,30 +5268,40 @@ pub fn block_on_poll_prepare_masked(deadline: u64, mask: u64) {
 /// clock step re-translates its deadline (`realtime_waiters_clock_was_set`).
 /// The waiter calls [`realtime_wait_done`] once its park is over.
 pub fn block_on_poll_prepare_realtime(rt_ns: u64, mask: u64) {
+    prepare_until(rt_ns.clamp(1, !WAIT_BOOTTIME), mask);
+}
+
+/// The same until the CLOCK_BOOTTIME instant `ns`, which a sleep of the machine
+/// brings nearer.
+pub fn block_on_poll_prepare_boottime(ns: u64, mask: u64) {
+    prepare_until(ns.min(!WAIT_BOOTTIME) | WAIT_BOOTTIME, mask);
+}
+
+fn prepare_until(at: u64, mask: u64) {
     let pid = current_pid();
-    let deadline = realtime_to_monotonic_ns(rt_ns).max(1);
+    let deadline = wait_to_monotonic_ns(at).max(1);
     {
         let mut rq = RUN_QUEUE.lock();
         rq.block_on_port_until(pid, POLL_WAIT_CHANNEL, deadline, mask);
-        if let Some(t) = rq.find_pid_mut(pid) { t.rt_wait = rt_ns.max(1); }
+        if let Some(t) = rq.find_pid_mut(pid) { t.rt_wait = at; }
     }
     register_poll_deadline(deadline);
 }
 
-/// The calling task is no longer waiting for a wall-clock instant.
+/// The calling task is no longer waiting for a wall-clock or boot-time instant.
 pub fn realtime_wait_done() {
     let pid = current_pid();
     if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) { t.rt_wait = 0; }
 }
 
-/// The wall clock was stepped (`clock_settime`/`settimeofday`): move every
-/// parked wall-clock waiter's deadline to its instant's new monotonic
+/// The wall clock was stepped (`clock_settime`/`settimeofday`) or the machine
+/// was asleep: move every parked wall-clock and boot-time waiter's deadline to its instant's new monotonic
 /// reading, and arm the earliest. A waiter whose instant has now passed is
 /// released by the deadline service; one whose instant moved later simply
 /// stays parked longer (Linux re-programs absolute CLOCK_REALTIME hrtimers
 /// the same way in `clock_was_set`).
 pub fn realtime_waiters_clock_was_set() {
-    let min = RUN_QUEUE.lock().retarget_rt_waiters(realtime_to_monotonic_ns);
+    let min = RUN_QUEUE.lock().retarget_rt_waiters(wait_to_monotonic_ns);
     if min != u64::MAX {
         NEXT_POLL_DEADLINE.fetch_min(min, Ordering::Relaxed);
         register_poll_deadline(min);
@@ -5185,6 +5651,26 @@ pub fn ep_cache_put(c: alloc::boxed::Box<dyn core::any::Any + Send>) {
 /// Take back what `ep_cache_put` stored.
 pub fn ep_cache_get() -> Option<alloc::boxed::Box<dyn core::any::Any + Send>> {
     ep_cache_swap_current(None)
+}
+
+/// Something a call has registered elsewhere and must give back: `undo(a, b)` runs when this is dropped. In the thread's
+/// scheduler slot ([`task_kept_swap`]) that happens also when the thread is killed in the call and never returns. `undo`
+/// runs where dead tasks are freed: it does not sleep and takes no scheduler lock (wake with `request_poll_wake_key`).
+pub struct TaskKept { undo: fn(u64, u64), a: u64, b: u64 }
+impl TaskKept {
+    pub fn new(undo: fn(u64, u64), a: u64, b: u64) -> TaskKept { TaskKept { undo, a, b } }
+    /// It has been given back.
+    pub fn forget(self) { core::mem::forget(self) }
+}
+impl Drop for TaskKept { fn drop(&mut self) { (self.undo)(self.a, self.b) } }
+/// Put `k` into the running thread's scheduler slot; what was there comes back. Takes no lock.
+pub fn task_kept_swap(k: Option<TaskKept>) -> Option<TaskKept> {
+    let fl = ksync::irq_save();
+    let cpu = unsafe { cpu_id() };
+    let i = if cpu < MAX_CPUS { CURRENT_SLOT[cpu].load(Ordering::Relaxed) } else { usize::MAX };
+    let r = if i < runqueue::MAX_TASKS { slot::kept_swap(i, k) } else { if let Some(k) = k { k.forget(); } None };
+    ksync::irq_restore(fl);
+    r
 }
 
 /// Wake every task blocked on the poll wait-channel. Callers (edge publishers
@@ -5626,7 +6112,7 @@ pub fn timer_deadline_irq() -> u64 {
     let now = monotonic_ns();
     // High-resolution timers share the per-CPU one-shot: service them first,
     // then fold their next expiry into what the arch re-arms for.
-    let next_hr = hrtimer::service(now);
+    let next_hr = hrtimer::service(now).min(cgcpu::deadline_irq(unsafe { cpu_id() }, now));
     let hook = DEADLINE_HOOK.load(Ordering::Acquire);
     if hook == 0 { return next_hr; }
     let f: fn(u64) -> u64 = unsafe { core::mem::transmute(hook) };
@@ -5696,10 +6182,7 @@ pub fn task_rows(out: &mut [TaskCensusRow]) -> usize {
                 if t.blocked_futex != 0 {
                     if let Some(leader) = rq.find_pid(t.tgid) {
                         if let Some(as_) = leader.address_space.as_ref() {
-                            if let Some(pa) = as_.virt_to_phys(t.blocked_futex) {
-                                out[n].futex_val = unsafe {
-                                    core::ptr::read_volatile(mm::phys_to_virt(pa) as *const u32) } as u64;
-                            }
+                            if let Some(v) = AsPeek::new(as_).and_then(|a| a.u32_at(t.blocked_futex)) { out[n].futex_val = v as u64; }
                         }
                     }
                 }
@@ -5713,18 +6196,19 @@ pub fn task_rows(out: &mut [TaskCensusRow]) -> usize {
 /// Poor man's backtrace for every parked thread of `tgid`: scan up to `words`
 /// u64s above the saved user SP and report those that land inside an
 /// executable VMA of the group's address space, plus every VMA once.
-/// Physical reads only (page-table walk via `virt_to_phys`); never faults.
+/// Reads through the VMA table and the direct map; never faults. False: a lock is taken, try again later.
 pub fn dump_group_stacks(tgid: Pid, words: usize) -> bool {
     let rq = match RUN_QUEUE.try_lock() { Some(r) => r, None => return false };
     let leader = match rq.find_pid(tgid) { Some(t) => t, None => return true };
     let as_ = match leader.address_space.as_ref() { Some(a) => a, None => return true };
+    let Some(as_) = AsPeek::new(as_) else { return false };
     for r in as_.regions.iter().filter_map(|r| r.as_ref()) {
         mm::gap2::s("[VMAP] "); mm::gap2::h(r.start); mm::gap2::s("-"); mm::gap2::h(r.end);
         mm::gap2::kv(" prot=", r.prot as usize); mm::gap2::kv(" cap=", r.file_cap);
         mm::gap2::kv(" foff=", r.file_off as usize); mm::gap2::kv(" lazy=", r.lazy as usize);
         mm::gap2::nl();
     }
-    for i in rq.live_slots() {
+    for i in rq.thread_slots(tgid) {
         let t = match rq.get(i) { Some(t) => t, None => continue };
         if t.tgid != tgid || !matches!(t.state, task::TaskState::Blocked) || t.on_cpu().is_some() || t.kernel_stack == 0 { continue; }
         let top = t.kernel_stack + KERNEL_STACK_SIZE;
@@ -5738,8 +6222,7 @@ pub fn dump_group_stacks(tgid: Pid, words: usize) -> bool {
         let mut n = 0usize;
         let mut va = sp & !7;
         while n < words {
-            let pa = match as_.virt_to_phys(va) { Some(p) => p, None => break };
-            let w = unsafe { core::ptr::read_volatile(mm::phys_to_virt(pa) as *const usize) };
+            let Some(w) = as_.word_at(va) else { break };
             if w >= 0x1000 && as_.find(w).map(|r| r.prot & 0x4 != 0).unwrap_or(false) {
                 mm::gap2::s(" "); mm::gap2::h(w);
             }
@@ -5771,9 +6254,55 @@ pub static SC_FOCUS2_TGID: AtomicU32 = AtomicU32::new(0);
 const EXE_PATH_MAX: usize = 4096;
 /// `vfs::MntRec`.
 pub type ExeMnt = (u16, u32, u8);
+/// Files one [`ExeText`] can name: the program and what it is on the layers below (overlay on overlay).
+pub const EXE_TEXT_FILES: usize = 3;
+/// A share in "this file is running, nobody writes to it" (the VFS keeps the count, see its `exec_text_hold`). While an
+/// exec loads the program it is in the thread's `Task` ([`exec_text_set`]), then in the process's `EXE_PATHS` entry: cloned
+/// by fork, dropped by the next exec or the exit. `hold` and `put` are called with `EXE_PATHS` locked and where a dead task
+/// is freed, so they take no lock but their own.
+pub struct ExeText { slots: [u32; EXE_TEXT_FILES], hold: fn(u32), put: fn(u32) }
+impl ExeText {
+    const NONE: u32 = u32::MAX;
+    pub fn new(hold: fn(u32), put: fn(u32)) -> ExeText { ExeText { slots: [Self::NONE; EXE_TEXT_FILES], hold, put } }
+    /// Takes over one reference to `slot`. At most EXE_TEXT_FILES of them.
+    pub fn add(&mut self, slot: u32) {
+        match self.slots.iter_mut().find(|s| **s == Self::NONE) { Some(s) => *s = slot, None => (self.put)(slot) }
+    }
+    fn each(&self, f: fn(u32)) { for &s in &self.slots { if s != Self::NONE { f(s) } } }
+}
+impl Clone for ExeText {
+    fn clone(&self) -> ExeText { self.each(self.hold); ExeText { slots: self.slots, hold: self.hold, put: self.put } }
+}
+impl Drop for ExeText { fn drop(&mut self) { self.each(self.put) } }
+
+/// [`exec_text_set`]: the program.
+pub const EXEC_PROGRAM: usize = 0;
+/// [`exec_text_set`]: the ELF interpreter, held only while it loads.
+pub const EXEC_INTERP: usize = 1;
+/// Keep `text` in the calling thread's `Task` during its exec, in place of what was there. An exec can end at any point
+/// without running the drops of its locals (another thread ends the process, or execs first); the `Task` is always freed.
+pub fn exec_text_set(which: usize, text: Option<ExeText>) {
+    let pid = current_pid();
+    let old = RUN_QUEUE.lock().find_pid_mut(pid).map(|t| core::mem::replace(&mut t.exec_text[which], text));
+    drop(old); // after the lock
+}
+
+/// The address space an exec is filling, and its reference to a file that no mapping in there holds yet.
+pub struct ExecImage { pub space: Option<alloc::boxed::Box<mm::vmm::AddressSpace>>, pub file: Option<TaskKept> }
+impl ExecImage { pub const NONE: ExecImage = ExecImage { space: None, file: None }; }
+/// Keep `image` in the calling thread's `Task`; what was there comes back. For the parts of an exec that may wait: a thread
+/// that dies there never drops its locals, and the image and the files it maps would stay for good. While the image is
+/// changed it is with the exec, in a `ksync::must_finish` section, so that nobody frees one that is half changed.
+pub fn exec_image_swap(mut image: ExecImage) -> ExecImage {
+    let pid = current_pid();
+    if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) { core::mem::swap(&mut t.exec_image, &mut image); }
+    image
+}
+
 struct ExePaths {
-    /// The path, the mount it was run from (the VFS's `MntRec`), and the (st_dev, st_ino) of the file, when exec knew it.
-    map: alloc::collections::BTreeMap<Pid, (alloc::boxed::Box<[u8]>, Option<ExeMnt>, Option<(u64, u64)>)>,
+    /// The path, the mount it was run from (the VFS's `MntRec`), and the (st_dev, st_ino) of the file, when exec knew it,
+    /// and the hold on the file.
+    map: alloc::collections::BTreeMap<Pid, (alloc::boxed::Box<[u8]>, Option<ExeMnt>, Option<(u64, u64)>, Option<ExeText>)>,
 }
 impl ExePaths {
     #[inline]
@@ -5789,16 +6318,21 @@ static EXE_PATHS: Mutex<ExePaths> = Mutex::new(ExePaths { map: alloc::collection
 
 /// Record `tgid`'s executable path (bytes truncated to EXE_PATH_MAX). Replaces
 /// any existing entry for the tgid.
-pub fn set_exe_path(tgid: Pid, bytes: &[u8]) { set_exe_path_of(tgid, bytes, None, None) }
+pub fn set_exe_path(tgid: Pid, bytes: &[u8]) { set_exe_path_as(tgid, bytes, None, None, false) }
 
-/// [`set_exe_path`] of a program run from the mount `mnt`, which is the file `id` (st_dev, st_ino).
-pub fn set_exe_path_of(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>, id: Option<(u64, u64)>) {
+/// [`set_exe_path`] for the caller's exec of a program from the mount `mnt`, which is the file `id` (st_dev, st_ino). The
+/// process takes over the hold on its file ([`exec_text_set`]).
+pub fn set_exe_path_of(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>, id: Option<(u64, u64)>) { set_exe_path_as(tgid, bytes, mnt, id, true) }
+
+fn set_exe_path_as(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>, id: Option<(u64, u64)>, exec: bool) {
     if tgid == 0 { return; }
     bump_exec_seq(tgid);
     clear_comm(tgid); // exec resets the thread name to the new image's basename
     let n = bytes.len().min(EXE_PATH_MAX);
     let path: alloc::boxed::Box<[u8]> = bytes[..n].into();
-    let old = EXE_PATHS.lock().map.insert(tgid, (path, mnt, id));
+    // Last, so that nothing sleeps while only this frame has it.
+    let text = if exec { RUN_QUEUE.lock().find_pid_mut(current_pid()).and_then(|t| t.exec_text[EXEC_PROGRAM].take()) } else { None };
+    let old = EXE_PATHS.lock().map.insert(tgid, (path, mnt, id, text));
     drop(old);
 }
 
@@ -5806,7 +6340,7 @@ pub fn set_exe_path_of(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>, id: Option<
 /// that mount. All are of the same program, whatever the process executes meanwhile.
 pub fn exe_path_of(tgid: Pid, out: &mut [u8]) -> Option<(usize, Option<ExeMnt>, Option<(u64, u64)>)> {
     let t = EXE_PATHS.lock();
-    let (p, m, id) = t.map.get(&tgid).filter(|_| tgid != 0)?;
+    let (p, m, id, _) = t.map.get(&tgid).filter(|_| tgid != 0)?;
     let n = p.len().min(out.len());
     out[..n].copy_from_slice(&p[..n]);
     Some((n, *m, *id))
@@ -5859,6 +6393,8 @@ pub struct TaskBrief {
     pub state: u8,
     pub on_cpu: Option<usize>,
     pub blocked_on: Option<u32>,
+    /// Sleeping locks held or queued for.
+    pub klocks: u32,
 }
 
 /// Snapshot of `pid` without waiting on the run queue for long (a bounded
@@ -5873,11 +6409,11 @@ pub fn task_brief(pid: Pid) -> Option<TaskBrief> {
                 TaskState::Blocked => b'S',
                 TaskState::Ready | TaskState::Running => b'R',
             };
-            return Some(TaskBrief { tgid: t.tgid, state, on_cpu: t.on_cpu(), blocked_on: t.blocked_on });
+            return Some(TaskBrief { tgid: t.tgid, state, on_cpu: t.on_cpu(), blocked_on: t.blocked_on, klocks: ksync::klocks_held(t) });
         }
         core::hint::spin_loop();
     }
-    Some(TaskBrief { tgid: pid, state: b'?', on_cpu: None, blocked_on: None })
+    Some(TaskBrief { tgid: pid, state: b'?', on_cpu: None, blocked_on: None, klocks: 0 })
 }
 
 // ── Thread names (/proc/<tid>/comm, prctl PR_SET_NAME/PR_GET_NAME) ──────────
@@ -6126,11 +6662,48 @@ pub fn set_mm_arg_field(field: MmArgField, addr: usize) -> isize {
 /// Per-process-group generation: a fresh value at fork (new group) and at every execve. `/proc/<pid>/{environ,maps,..}` handles
 /// keep it with their open-time permission decision, so a read after the target exec'd (its mm was replaced) sees nothing.
 /// Heap map keyed by tgid like `EXE_PATHS`; never read under another lock.
-static EXEC_SEQ: Mutex<alloc::collections::BTreeMap<Pid, u32>> = Mutex::new(alloc::collections::BTreeMap::new());
+/// The flag: an execve is changing what the process is, see [`exec_change_begin`].
+static EXEC_SEQ: Mutex<alloc::collections::BTreeMap<Pid, (u32, bool)>> = Mutex::new(alloc::collections::BTreeMap::new());
 static EXEC_CTR: AtomicU32 = AtomicU32::new(0);
-pub fn bump_exec_seq(tgid: Pid) { let v = EXEC_CTR.fetch_add(1, Ordering::Relaxed).wrapping_add(1); EXEC_SEQ.lock().insert(tgid, v); }
+/// Those who wait in [`exec_seq_settled`].
+static EXEC_WQ: ksync::KWaitQueue = ksync::KWaitQueue::new();
+fn next_exec_seq() -> u32 { EXEC_CTR.fetch_add(1, Ordering::Relaxed).wrapping_add(1) }
+pub fn bump_exec_seq(tgid: Pid) { let v = next_exec_seq(); EXEC_SEQ.lock().entry(tgid).or_insert((v, false)).0 = v; }
+/// From here to the switch to the new address space the parts of `tgid` belong to two images: its ids and the dumpable flag are
+/// the new ones, its program and memory not yet. A question for the rights to look into it waits (Linux holds exec_update_lock).
+/// Nothing in between may fail, or wait for another process.
+pub fn exec_change_begin(tgid: Pid) { let v = next_exec_seq(); EXEC_SEQ.lock().insert(tgid, (v, true)); }
+fn exec_change_end(tgid: Pid) {
+    let v = next_exec_seq();
+    EXEC_SEQ.lock().insert(tgid, (v, false));
+    EXEC_WQ.wake_all();
+}
 /// The exec generation of group `tgid` (0 = none recorded).
-pub fn exec_seq(tgid: Pid) -> u32 { EXEC_SEQ.lock().get(&tgid).copied().unwrap_or(0) }
+pub fn exec_seq(tgid: Pid) -> u32 { EXEC_SEQ.lock().get(&tgid).map_or(0, |e| e.0) }
+/// The generation to take before a check of the rights to look into `tgid`: never one of the middle of an execve, whose end is
+/// waited for. None when the caller is being killed, or after two seconds.
+pub fn exec_seq_settled(tgid: Pid) -> Option<u32> {
+    let look = || match EXEC_SEQ.lock().get(&tgid) { Some(&(_, true)) => None, Some(&(v, false)) => Some(v), None => Some(0) };
+    let mut r = look();
+    if r.is_none() {
+        EXEC_WQ.wait_event_killable_deadline(|| { r = look(); r.is_some() }, monotonic_ns().saturating_add(2_000_000_000));
+    }
+    r
+}
+
+/// What `read` finds out about thread `tid` after `check` (0 or an errno) allowed it, both of one image of its process: an execve
+/// in between, and both are done again. Err: the errno of `check`, or EINTR for a caller that is being killed.
+pub fn of_one_image<T>(tid: Pid, check: impl Fn() -> isize, mut read: impl FnMut() -> T) -> Result<T, isize> {
+    let tgid = tgid_of(tid);
+    loop {
+        let seq = exec_seq_settled(tgid).ok_or(-4isize)?;
+        let r = check();
+        if r != 0 { return Err(r); }
+        let v = read();
+        if exec_seq(tgid) == seq { return Ok(v); }
+        if signal::fatal_signal_pending() { return Err(-4); }
+    }
+}
 
 /// Release `tgid`'s executable-path slot (process leader exit).
 pub fn clear_exe_path(tgid: Pid) {
@@ -6266,22 +6839,48 @@ pub fn wait_try(sel: WaitSel, caller_tgid: Pid, what: WaitWhat) -> WaitTry {
     wait_scan(sel, caller_tgid, true, what)
 }
 
-/// Filter `wait_scan` on the parent-tgid mirror (`RunQueue::note_ppid`);
-/// a filtered scan that finds no child at all re-runs unfiltered.
-const W4_INDEX: bool = true;
+/// A wait that finds no child is repeated once in this many times over the whole
+/// task table, to check the child ring (`W4_FALLBACK` counts these; a child
+/// that only the walk finds is reported on the console).
+const W4_VERIFY_EVERY: u64 = 64;
 
 fn wait_scan(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat) -> WaitTry {
     playstat::W4_CALLS.fetch_add(1, Ordering::Relaxed);
-    let r = wait_scan_inner(sel, caller_tgid, consume, what, W4_INDEX);
-    if W4_INDEX && matches!(r, WaitTry::NoChildren) {
-        playstat::W4_FALLBACK.fetch_add(1, Ordering::Relaxed);
-        return wait_scan_inner(sel, caller_tgid, consume, what, false);
+    let mut rq = RUN_QUEUE.lock();
+    let r = wait_scan_inner(&mut rq, sel, caller_tgid, consume, what, true);
+    if !matches!(r, WaitTry::NoChildren) { return r; }
+    static NONE: AtomicU64 = AtomicU64::new(0);
+    if NONE.fetch_add(1, Ordering::Relaxed) % W4_VERIFY_EVERY != 0 { return r; }
+    playstat::W4_FALLBACK.fetch_add(1, Ordering::Relaxed);
+    // In the same hold: another thread of the caller may fork, or a child be handed
+    // to it, as soon as the lock is free, and that is no wrong ring.
+    let full = wait_scan_inner(&mut rq, sel, caller_tgid, consume, what, false);
+    drop(rq);
+    if !matches!(full, WaitTry::NoChildren) {
+        runqueue::LINK_BAD.fetch_add(1, Ordering::Relaxed);
+        klog_line(format_args!("[SCHED] wait: a child of {} was not in its ring\n", caller_tgid));
     }
-    r
+    full
 }
 
-fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat,
-                   filtered: bool) -> WaitTry {
+/// The slots `wait_scan` looks at for live children: one for a given pid, else the
+/// caller's child ring, or the whole table to check that ring.
+enum WaitSlots { One(Option<usize>), Ring(runqueue::RingWalk), All(runqueue::LiveSlots) }
+
+impl Iterator for WaitSlots {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            WaitSlots::One(i) => i.take(),
+            WaitSlots::Ring(r) => r.next(),
+            WaitSlots::All(l) => l.next(),
+        }
+    }
+}
+
+/// One scan in the caller's RUN_QUEUE hold.
+fn wait_scan_inner(rq: &mut RunQueue, sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat,
+                   by_index: bool) -> WaitTry {
     let matches = |pid: Pid, pgid: Pid| -> bool {
         match sel {
             WaitSel::Pid(p)  => pid == p,
@@ -6290,22 +6889,71 @@ fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat
         }
     };
 
-    // Both phases run under the RUN_QUEUE lock, taking EXIT_LOG inside it —
+    // Both phases run under one RUN_QUEUE hold, taking EXIT_LOG inside it —
     // the same lock order as the scheduler's zombie reap (which logs the
     // exit and removes the slot under RUN_QUEUE). Scanning the two under
     // separate lock acquisitions had a TOCTOU: a child reaped between the
     // exit-log read and the queue read appeared in neither, and a blocking
     // wait4 spuriously returned ECHILD for a child that just exited.
-    let mut rq = RUN_QUEUE.lock();
-
-    // Phase 1: live (or zombie-but-unrecycled) children on the run queue.
     let mut found_live = false;
+    // Phase 1: already-recycled children in the exit log. First, because it
+    // is where nearly every exit is by the time the parent looks, and it costs
+    // the exited children only, not the running ones. A wait without WEXITED
+    // looks for those of them that still have a running thread.
+    {
+        let mut log = EXIT_LOG.lock();
+        let mut hit = None;
+        for i in log.zombies_of(caller_tgid, match sel { WaitSel::Pid(p) => Some(p), _ => None }) {
+            if let Some(e) = &log.zombies[i] {
+                if e.parent_tgid == caller_tgid && matches(e.pid, e.pgid) && what.eligible(e.exit_signal) {
+                    // Leader recycled, a thread still on its way out.
+                    if e.hold || !group_settled(rq, e.pid) { found_live = true; continue; }
+                    if !what.exited { continue; }
+                    hit = Some((i, e.pid, e.status, e.acct));
+                    break;
+                }
+            }
+        }
+        if let Some((i, pid, status, acct)) = hit {
+            if consume {
+                log.consume_zombie(i);
+                drop(log);
+                credit_child(rq, caller_tgid, acct);
+            }
+            return WaitTry::Reaped(pid, status, acct);
+        }
+        if log.spilled {
+            for entry in log.recent.iter_mut().filter_map(|e| e.as_mut()) {
+                if entry.consumed || !entry.is_process { continue; }
+                if entry.parent_tgid != caller_tgid || !what.eligible(entry.exit_signal) { continue; }
+                if matches(entry.pid, entry.pgid) {
+                    if entry.hold || !group_settled(rq, entry.pid) { found_live = true; continue; }
+                    if !what.exited { continue; }
+                    let (pid, status, acct) = (entry.pid, entry.status, entry.acct);
+                    if consume {
+                        entry.consumed = true;
+                        runqueue::TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
+                        percpu::pexit_bump();
+                        drop(log);
+                        credit_child(rq, caller_tgid, acct);
+                    }
+                    return WaitTry::Reaped(pid, status, acct);
+                }
+            }
+        }
+    }
+
+    // Phase 2: live (or zombie-but-unrecycled) children on the run queue.
     let mut zombie: Option<(usize, Pid, ExitStatus)> = None;
     let mut stopped: Option<(usize, Pid, u32)> = None;
     let mut continued: Option<(usize, Pid)> = None;
     let mut derefs = 0u64;
-    for i in rq.live_slots() {
-        if filtered && rq.parent_tgid_hint(i) != caller_tgid { continue; }
+    let slots = match sel {
+        _ if !by_index => WaitSlots::All(rq.live_slots()),
+        WaitSel::Pid(p) => WaitSlots::One(rq.find_pid_idx(p)),
+        _ => WaitSlots::Ring(rq.child_slots(caller_tgid)),
+    };
+    for i in slots {
         derefs += 1;
         let (pid, tgid, ppid, pgid, state, status, reported, stop_sig, stop_reported, cont_pending, exit_sig) =
             match rq.get(i) {
@@ -6326,13 +6974,13 @@ fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat
         let deferred = state == TaskState::Zombie && rq.get(i).map_or(false, |t| t.notice_deferred);
         if deferred { found_live = true; unsettled = true; }
         else if state == TaskState::Zombie {
-            // `group_settled` walks the run queue: skip it once its answer
-            // can no longer change the result (lane playcost3).
+            // `group_settled` walks the threads of the group: skip it once its
+            // answer can no longer change the result (lane playcost3).
             let moot = zombie.is_some() && found_live && !what.stopped && !what.continued;
             if !reported && !moot {
                 // A zombie leader whose threads are not all done yet is still
                 // a running child to the parent (`group_settled`).
-                if !group_settled(&rq, pid) { found_live = true; unsettled = true; }
+                if !group_settled(rq, pid) { found_live = true; unsettled = true; }
                 else if zombie.is_none() { zombie = Some((i, pid, status)); }
             }
             // Reported zombies are logically reaped already — skip.
@@ -6357,59 +7005,15 @@ fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat
             if consume {
                 if let Some(t) = rq.get_mut(i) { t.wait_reported = true; runqueue::TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release); }
                 percpu::pexit_bump();
-                a = group_acct(&rq, pid);
-                credit_child(&mut rq, caller_tgid, a);
+                a = group_acct(rq, pid);
+                credit_child(rq, caller_tgid, a);
             }
             return WaitTry::Reaped(pid, status, a);
         }
-
-        // Phase 2: already-recycled children in the exit log (still under the
-        // run-queue lock, so a concurrent reap cannot slip between the phases).
-        {
-            let mut log = EXIT_LOG.lock();
-            let mut hit = None;
-            for i in log.zombie_slots() {
-                if let Some(e) = &log.zombies[i] {
-                    if e.parent_tgid == caller_tgid && matches(e.pid, e.pgid) && what.eligible(e.exit_signal) {
-                        // Leader recycled, a thread still on its way out.
-                        if e.hold || !group_settled(&rq, e.pid) { found_live = true; continue; }
-                        hit = Some((i, e.pid, e.status, e.acct));
-                        break;
-                    }
-                }
-            }
-            if let Some((i, pid, status, acct)) = hit {
-                if consume {
-                    log.consume_zombie(i);
-                    drop(log);
-                    credit_child(&mut rq, caller_tgid, acct);
-                }
-                return WaitTry::Reaped(pid, status, acct);
-            }
-            if log.spilled {
-                for entry in log.recent.iter_mut().filter_map(|e| e.as_mut()) {
-                    if entry.consumed || !entry.is_process { continue; }
-                    if entry.parent_tgid != caller_tgid || !what.eligible(entry.exit_signal) { continue; }
-                    if matches(entry.pid, entry.pgid) {
-                        if entry.hold || !group_settled(&rq, entry.pid) { found_live = true; continue; }
-                        let (pid, status, acct) = (entry.pid, entry.status, entry.acct);
-                        if consume {
-                            entry.consumed = true;
-                            runqueue::TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
-                            percpu::pexit_bump();
-                            drop(log);
-                            credit_child(&mut rq, caller_tgid, acct);
-                        }
-                        return WaitTry::Reaped(pid, status, acct);
-                    }
-                }
-            }
-        }
-    } else if zombie.is_some() {
-        // A terminated child the caller did not ask about (waitid without
-        // WEXITED) still counts as an existing child.
-        found_live = true;
     }
+    // Without WEXITED an exited child does not count, wherever its record is: it
+    // can neither stop nor continue any more. With no other child that is ECHILD
+    // (Linux `wait_task_zombie`).
     if let Some((i, pid, sig)) = stopped {
         if consume {
             if let Some(t) = rq.get_mut(i) { t.stop_reported = true; }
@@ -6427,12 +7031,19 @@ fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat
 }
 
 /// CPU nanoseconds consumed by one task (`Task::cpu_ns`), 0 if unknown.
-pub fn thread_cpu_ns(pid: Pid) -> u64 {
+pub fn thread_cpu_ns(pid: Pid) -> u64 { thread_cpu_ns_when(pid, |_| true) }
+
+/// [`thread_cpu_ns`] of thread `tid` of process `tgid`, 0 once it is gone ([`thread_start`]).
+pub fn thread_cpu_ns_of(tgid: Pid, tid: Pid, start_ns: u64) -> u64 {
+    thread_cpu_ns_when(tid, |t| t.tgid == tgid && t.start_ns == start_ns)
+}
+
+fn thread_cpu_ns_when(pid: Pid, ok: impl FnOnce(&Task) -> bool) -> u64 {
     // cpu_ns_live runs under the RUN_QUEUE guard: its high-water update must
     // not land after `on_insert` reset the slot for a new thread.
     let rq = RUN_QUEUE.lock();
     let slot = match rq.find_pid(pid) {
-        Some(t) if t.slot != slot::NO_SLOT => t.slot as usize,
+        Some(t) if t.slot != slot::NO_SLOT && ok(t) => t.slot as usize,
         _ => return 0,
     };
     // Includes the dispatch in flight, like CLOCK_THREAD_CPUTIME_ID.
@@ -6442,13 +7053,79 @@ pub fn thread_cpu_ns(pid: Pid) -> u64 {
 /// Cumulative hypervisor steal time of `cpu` in ns (0 without KVM steal time).
 pub fn cpu_steal_ns(cpu: usize) -> u64 { unsafe { arch_steal_ns(cpu) } }
 
-/// `(cpu_ns, sys_ns)` of every live task of a thread group, summed (see
-/// `process_cpu_ns`; `sys_ns` is the in-syscall part, `sysacct`).
-pub fn process_cpu_sys_ns(tgid: Pid) -> (u64, u64) {
+/// CPU nanoseconds of `t` up to now, the stretch it is running included (`slot::cpu_ns_live`). `t` comes from the run
+/// queue, whose guard the caller holds: the slot must not get another task meanwhile.
+fn cpu_ns_now(t: &Task) -> u64 {
+    if t.slot == slot::NO_SLOT { return 0; }
+    slot::cpu_ns_live(t.slot as usize, unsafe { arch_monotonic_ns() }, |c| unsafe { arch_steal_ns(c) })
+}
+
+/// CPU nanoseconds of thread group `tgid` up to now, its reaped threads' included.
+fn group_cpu_now(rq: &runqueue::RunQueue, tgid: Pid) -> u64 {
+    let mut c = rq.find_pid(tgid).map_or(0, |l| l.dead_cpu_ns);
+    for i in rq.thread_slots(tgid) {
+        if let Some(t) = rq.get(i) {
+            if t.tgid == tgid { c = c.saturating_add(cpu_ns_now(t)); }
+        }
+    }
+    c
+}
+
+/// `(cpu_ns, sys_ns)` of every live task of a thread group, summed, up to each one's last switch: the split into
+/// user and system time is known only then (`sys_ns` is the in-syscall part, `sysacct`). For the time up to now see
+/// `process_cpu_ns`.
+pub fn process_cpu_sys_ns(tgid: Pid) -> (u64, u64) { group_cpu_sys(&RUN_QUEUE.lock(), tgid) }
+
+/// The CPU time of a pid that may name no process: None then, and for a thread that is not a group's leader. All of it
+/// up to now, or (`user`) that spent in user mode, up to the last switch of each thread.
+/// A zombie nobody has waited for keeps its times, as on Linux.
+pub fn process_clock(tgid: Pid, user: bool) -> Option<u64> {
+    let user_of = |(c, s): (u64, u64)| c.saturating_sub(s);
     let rq = RUN_QUEUE.lock();
+    if let Some(t) = rq.find_pid(tgid) {
+        if t.tgid != tgid { return None; }
+        return Some(if user { user_of(group_cpu_sys(&rq, tgid)) } else { group_cpu_now(&rq, tgid) });
+    }
+    drop(rq);
+    let mut hit = None;
+    EXIT_LOG.lock().any_pending(|e| { if e.pid == tgid && e.is_process && !e.consumed { hit = Some(e.own_cpu); true } else { false } });
+    hit.map(|t| if user { user_of(t) } else { t.0 })
+}
+
+/// CPU nanoseconds of thread `tid` if it is one of group `tgid`: all of them up to now, like `thread_cpu_ns`, or
+/// (`user`) those spent in user mode, up to its last switch.
+pub fn thread_clock(tid: Pid, tgid: Pid, user: bool) -> Option<u64> {
+    let rq = RUN_QUEUE.lock();
+    let t = rq.find_pid(tid).filter(|t| t.tgid == tgid && t.slot != slot::NO_SLOT)?;
+    if user { return Some(t.cpu_ns().saturating_sub(t.sys_ns())); }
+    Some(cpu_ns_now(t))
+}
+
+/// Who is behind a pid whose CPU time a timer measures.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ClockTask {
+    /// A thread or process that can still run, and when it started: a later one with the same pid started at another time.
+    Runs(u64),
+    /// A process that has ended and was not waited for yet.
+    Ended,
+    Gone,
+}
+
+/// Process `id`, or with a `group` other than 0 thread `id` of that group.
+pub fn clock_task(id: Pid, group: Pid) -> ClockTask {
+    {
+        let rq = RUN_QUEUE.lock();
+        if let Some(t) = rq.find_pid(id) {
+            return if t.tgid == if group != 0 { group } else { id } { ClockTask::Runs(t.start_ns) } else { ClockTask::Gone };
+        }
+    }
+    if group == 0 && process_start_ns(id).is_some() { ClockTask::Ended } else { ClockTask::Gone }
+}
+
+fn group_cpu_sys(rq: &runqueue::RunQueue, tgid: Pid) -> (u64, u64) {
     // Threads already reaped are kept on the leader (`exit_acct`).
     let (mut c, mut s) = rq.find_pid(tgid).map_or((0, 0), |l| (l.dead_cpu_ns, l.dead_sys_ns));
-    for i in rq.live_slots() {
+    for i in rq.thread_slots(tgid) {
         if let Some(t) = rq.get(i) {
             if t.tgid == tgid { c = c.saturating_add(t.cpu_ns()); s = s.saturating_add(t.sys_ns()); }
         }
@@ -6469,7 +7146,7 @@ pub fn process_child_acct(tgid: Pid) -> ChildAcct {
 pub fn process_csw(tgid: Pid) -> (u64, u64) {
     let rq = RUN_QUEUE.lock();
     let (mut v, mut iv) = rq.find_pid(tgid).map_or((0, 0), |l| (l.dead_nvcsw, l.dead_nivcsw));
-    for i in rq.live_slots() {
+    for i in rq.thread_slots(tgid) {
         if let Some(t) = rq.get(i) {
             if t.tgid == tgid { let r = t.thread_rusage(); v += r.0; iv += r.1; }
         }
@@ -6572,8 +7249,8 @@ pub fn task_waits(out: &mut alloc::vec::Vec<TaskWait>) {
                 now.saturating_sub(t.sc_saved_t0())
             } else { 0 };
             // Futex waiters (lane futwhy): the word, its value, the user PC/SP.
-            // Page-table walk through the leader's address space and a trap
-            // frame read only: no mm/VMA lock, no fault, nothing that blocks.
+            // Only a try of the address space's lock and a trap frame read: no
+            // fault, nothing that blocks. A busy space leaves the value out.
             let (mut fut, mut fval, mut urip, mut ursp) = (0usize, u64::MAX, 0u64, 0u64);
             if matches!(t.state, TaskState::Blocked) && t.on_cpu().is_none()
                 && t.blocked_futex != 0 && t.kernel_stack != 0 {
@@ -6584,12 +7261,10 @@ pub fn task_waits(out: &mut alloc::vec::Vec<TaskWait>) {
                 { urip = f.rip; ursp = f.rsp; }
                 #[cfg(target_arch = "aarch64")]
                 { urip = f.elr_el1; ursp = f.sp_el0; }
-                let pa = rq.find_pid(t.tgid)
+                let v = rq.find_pid(t.tgid)
                     .and_then(|l| l.address_space.as_ref())
-                    .and_then(|a| a.virt_to_phys(fut));
-                if let Some(pa) = pa {
-                    fval = unsafe { core::ptr::read_volatile(mm::phys_to_virt(pa) as *const u32) } as u64;
-                }
+                    .and_then(|a| AsPeek::new(a)?.u32_at(fut));
+                if let Some(v) = v { fval = v as u64; }
             }
             out.push(TaskWait { pid: t.pid, tgid: t.tgid, state, sc: t.sc_saved_nr(), in_sc_ns,
                 port: t.blocked_on.unwrap_or(0), listen: t.listen.on, poll_mask: t.poll_mask,
@@ -6603,13 +7278,12 @@ pub fn thread_cpu_sys_ns(pid: Pid) -> (u64, u64) {
     RUN_QUEUE.lock().find_pid(pid).map(|t| (t.cpu_ns(), t.sys_ns())).unwrap_or((0, 0))
 }
 
-/// CPU nanoseconds consumed by every live task of a thread group. Exited
-/// threads are not folded in (no accounting survives a slot's recycling), so
-/// this is a floor for a group that has lost threads.
+/// CPU nanoseconds consumed by a thread group up to now, the stretches its
+/// threads are running included, as `thread_cpu_ns` counts them for one.
 pub fn process_cpu_ns(tgid: Pid) -> u64 {
     // Reaped threads count too (`dead_cpu_ns`, kept on the leader), as
     // Linux's CLOCK_PROCESS_CPUTIME_ID and `times(2)` count them.
-    process_cpu_sys_ns(tgid).0
+    group_cpu_now(&RUN_QUEUE.lock(), tgid)
 }
 
 /// When process `tgid` was created, in `monotonic_ns()` nanoseconds: its
@@ -6619,10 +7293,57 @@ pub fn process_start_ns(tgid: Pid) -> Option<u64> {
     let rq = RUN_QUEUE.lock();
     if let Some(t) = rq.find_pid(tgid) { return Some(t.start_ns); }
     drop(rq);
-    // An exited, unreaped process (a zombie) keeps the identity it had.
-    let mut hit = None;
-    EXIT_LOG.lock().any_pending(|e| { if e.pid == tgid && e.is_process && !e.consumed && e.start_ns != 0 { hit = Some(e.start_ns); true } else { false } });
-    hit
+    exit_logged_start(tgid)
+}
+
+/// An exited, unreaped process (a zombie) keeps the identity it had.
+fn exit_logged_start(tgid: Pid) -> Option<u64> {
+    EXIT_LOG.lock().pending_of(tgid).map(|e| e.start_ns).filter(|&s| s != 0)
+}
+
+/// Is `pid` still the process that started at `start_ns` ([`process_start_ns`])? A pid number may be given out again once its
+/// process has been reaped; the pair is never the same twice. A zombie nobody has waited for is still the process.
+pub fn process_is(pid: Pid, start_ns: u64) -> bool {
+    !PIDS_REUSED.load(Ordering::Acquire) || start_ns != 0 && exit_state_and_start(pid).2 == start_ns
+}
+
+/// Set before a pid number can be handed out a second time. Until then a number alone names one process.
+static PIDS_REUSED: AtomicBool = AtomicBool::new(false);
+
+/// Pid numbers that a [`ProcessHold`] keeps from being handed out.
+static PID_HOLDS: Mutex<alloc::vec::Vec<Pid>> = Mutex::new(alloc::vec::Vec::new());
+fn pid_held(pid: Pid) -> bool { PID_HOLDS.lock().contains(&pid) }
+
+/// While it exists, a pid number means the process it was taken for, or nobody: the process may die and be reaped, but its number is
+/// not given to another one. For the short time in which a system call works on a process by number; never across a wait for
+/// user space or for the process itself.
+pub struct ProcessHold(Pid);
+
+impl ProcessHold {
+    /// ESRCH when `pid` is no longer the process started at `start_ns`, ENOMEM without memory.
+    pub fn take(pid: Pid, start_ns: u64) -> Result<ProcessHold, isize> {
+        // Held to the end even when the caller's group is killed meanwhile: `drop` must run.
+        ksync::must_finish_begin();
+        {
+            let mut h = PID_HOLDS.lock();
+            if h.try_reserve(1).is_err() { drop(h); ksync::must_finish_end(); return Err(-12); }
+            h.push(pid);
+        }
+        let hold = ProcessHold(pid);
+        // Looked at after the number is held: from here on nobody else can get it.
+        if process_is(pid, start_ns) { Ok(hold) } else { Err(-3) }
+    }
+    pub fn pid(&self) -> Pid { self.0 }
+}
+
+impl Drop for ProcessHold {
+    fn drop(&mut self) {
+        {
+            let mut h = PID_HOLDS.lock();
+            if let Some(i) = h.iter().position(|&p| p == self.0) { h.swap_remove(i); }
+        }
+        ksync::must_finish_end();
+    }
 }
 
 /// The calling task's blocked-signal mask.
@@ -6729,7 +7450,23 @@ static KALLOC_SLOW_HOOKS: mm::slab::SlowHooks = mm::slab::SlowHooks {
     // Counted like a sleeping lock: a task whose group is killed meanwhile still finishes the allocation.
     hold: |on| if on { ksync::must_finish_begin() } else { ksync::must_finish_end() },
     now_ns: || unsafe { arch_monotonic_ns() },
+    may_dip: kalloc_may_dip,
+    dying: signal::fatal_signal_pending,
 };
+
+static MEMCG_HOOKS: mm::memcg::Hooks = mm::memcg::Hooks {
+    current: cgroup::current,
+    dying: signal::fatal_signal_pending,
+    refused: |cg| { let _ = with_current_slot(|s| s.mem_refused.store(cg as u32, Ordering::Relaxed)); },
+};
+/// `memcg=1`: memory accounting and limits per cgroup.
+pub fn memcg_init() -> bool { mm::memcg::init(&MEMCG_HOOKS) }
+
+/// May the running task take the last part of the memory reserve without waiting? Kernel threads: writing back and freeing
+/// what others wait for is their work. Tasks being killed: they give their memory back when they reach their end.
+fn kalloc_may_dip() -> bool {
+    RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.kthread) || signal::fatal_signal_pending()
+}
 
 pub fn yield_now(reason: &str) {
     let id = unsafe { cpu_id() };
@@ -6758,16 +7495,16 @@ pub fn yield_now(reason: &str) {
 // its timers are checked on that group's own returns to user space (the
 // syscall return and the tick's preemption return both run
 // `check_and_deliver_signals`). The timer owner (the tty server's timer
-// table) registers the groups that have one armed; every other return pays
-// one relaxed load.
-const CPU_TIMER_SLOTS: usize = 64;
-static CPU_TIMER_TGIDS: [AtomicU32; CPU_TIMER_SLOTS] = [const { AtomicU32::new(0) }; CPU_TIMER_SLOTS];
-/// `monotonic_ns` of each registered group's last check (rate limit).
-static CPU_TIMER_LAST: [AtomicU64; CPU_TIMER_SLOTS] = [const { AtomicU64::new(0) }; CPU_TIMER_SLOTS];
-/// Registered groups; `u32::MAX` once the table overflowed (then every
-/// return checks — slower, never wrong).
+// table) counts the armed ones per group; without any, a return pays one
+// relaxed load.
+/// Armed timers of the groups whose tgid falls into each bucket: a group that
+/// shares one with another is checked for nothing now and then, never missed.
+const CPU_TIMER_BUCKETS: usize = 1024;
+static CPU_TIMER_ARMED: [AtomicU32; CPU_TIMER_BUCKETS] = [const { AtomicU32::new(0) }; CPU_TIMER_BUCKETS];
+/// Armed timers in all.
 static CPU_TIMER_N: AtomicU32 = AtomicU32::new(0);
-static CPU_TIMER_OVERFLOW: AtomicU32 = AtomicU32::new(0);
+/// The group each CPU checked last, and when (`monotonic_ns`): the rate limit.
+static CPU_TIMER_LAST: [Pad<(AtomicU32, AtomicU64)>; MAX_CPUS] = [const { Pad((AtomicU32::new(0), AtomicU64::new(0))) }; MAX_CPUS];
 static CPU_TIMER_HOOK: AtomicUsize = AtomicUsize::new(0);
 /// Checks closer together than this are skipped: CPU time is accounted at
 /// dispatch granularity (a tick at most) anyway.
@@ -6787,7 +7524,7 @@ pub fn register_timer_dequeue_hook(f: fn(Pid, i32) -> i32) {
 /// overruns up to the dequeue, not up to the expiry that queued it). No
 /// locks held.
 pub fn finish_dequeued(mut info: task::SigInfo) -> task::SigInfo {
-    if info.si_code == task::SI_TIMER {
+    if info.is_timer() {
         let h = TIMER_DEQUEUE_HOOK.load(Ordering::Acquire);
         if h != 0 {
             let f: fn(Pid, i32) -> i32 = unsafe { core::mem::transmute(h) };
@@ -6803,28 +7540,16 @@ pub fn register_cpu_timer_hook(f: fn(Pid)) {
     CPU_TIMER_HOOK.store(f as usize, Ordering::Release);
 }
 
-/// Record whether thread group `tgid` has a CPU-clock timer armed. Callers
-/// serialize per group (the timer table's lock).
+/// A timer on the CPU time of thread group `tgid` was armed, or disarmed. The
+/// caller reports every change of every timer, once.
 pub fn cpu_timers_note(tgid: Pid, armed: bool) {
-    if tgid == 0 { return; }
-    let pos = CPU_TIMER_TGIDS.iter().position(|s| s.load(Ordering::Relaxed) == tgid);
-    match (armed, pos) {
-        (true, None) => {
-            for (i, s) in CPU_TIMER_TGIDS.iter().enumerate() {
-                if s.compare_exchange(0, tgid, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-                    CPU_TIMER_LAST[i].store(0, Ordering::Relaxed);
-                    CPU_TIMER_N.fetch_add(1, Ordering::Release);
-                    return;
-                }
-            }
-            CPU_TIMER_OVERFLOW.store(1, Ordering::Release);
-        }
-        (false, Some(i)) => {
-            if CPU_TIMER_TGIDS[i].compare_exchange(tgid, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-                CPU_TIMER_N.fetch_sub(1, Ordering::Release);
-            }
-        }
-        _ => {}
+    let b = &CPU_TIMER_ARMED[tgid as usize % CPU_TIMER_BUCKETS];
+    if armed {
+        b.fetch_add(1, Ordering::AcqRel);
+        CPU_TIMER_N.fetch_add(1, Ordering::Release);
+    } else {
+        b.fetch_sub(1, Ordering::AcqRel);
+        CPU_TIMER_N.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -6832,9 +7557,7 @@ pub fn cpu_timers_note(tgid: Pid, armed: bool) {
 /// thread's group has a CPU-clock timer armed.
 #[inline]
 pub fn cpu_timer_check() {
-    if CPU_TIMER_N.load(Ordering::Relaxed) == 0 && CPU_TIMER_OVERFLOW.load(Ordering::Relaxed) == 0 {
-        return;
-    }
+    if CPU_TIMER_N.load(Ordering::Relaxed) == 0 { return; }
     cpu_timer_check_slow();
 }
 
@@ -6843,17 +7566,12 @@ fn cpu_timer_check_slow() {
     let pid = current_pid();
     if pid == 0 { return; }
     let tgid = current_tgid();
+    if CPU_TIMER_ARMED[tgid as usize % CPU_TIMER_BUCKETS].load(Ordering::Relaxed) == 0 { return; }
     let now = monotonic_ns();
-    let hit = match CPU_TIMER_TGIDS.iter().position(|s| s.load(Ordering::Relaxed) == tgid) {
-        Some(i) => {
-            let last = CPU_TIMER_LAST[i].load(Ordering::Relaxed);
-            if now.saturating_sub(last) < CPU_TIMER_PERIOD_NS { return; }
-            CPU_TIMER_LAST[i].store(now, Ordering::Relaxed);
-            true
-        }
-        None => CPU_TIMER_OVERFLOW.load(Ordering::Relaxed) != 0,
-    };
-    if !hit { return; }
+    let (last_tgid, last) = &CPU_TIMER_LAST[unsafe { cpu_id() }.min(MAX_CPUS - 1)].0;
+    if last_tgid.load(Ordering::Relaxed) == tgid && now.saturating_sub(last.load(Ordering::Relaxed)) < CPU_TIMER_PERIOD_NS { return; }
+    last_tgid.store(tgid, Ordering::Relaxed);
+    last.store(now, Ordering::Relaxed);
     let h = CPU_TIMER_HOOK.load(Ordering::Acquire);
     if h != 0 {
         let f: fn(Pid) = unsafe { core::mem::transmute(h) };
@@ -6960,6 +7678,9 @@ static WD_SEEN: [[AtomicU32; MAX_CPUS]; MAX_CPUS] =
     [const { [const { AtomicU32::new(0) }; MAX_CPUS] }; MAX_CPUS];
 static WD_AGE: [[AtomicU32; MAX_CPUS]; MAX_CPUS] =
     [const { [const { AtomicU32::new(0) }; MAX_CPUS] }; MAX_CPUS];
+/// cpu0 only: the target's `irqctx::irq_count` at the last scan, and the scans it has been unchanged while cpu0 kicked it.
+static WD_IRQ_SEEN: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+static WD_IRQ_AGE: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 const WD_SCAN_TICKS: u32 = 50;   // scan every 0.5 s of the observer's ticks
 const WD_STALL_SCANS: u32 = 4;   // report after 2 s without a tick
 const WD_REPEAT_SCANS: u32 = 20; // then every 10 s while it lasts
@@ -7253,9 +7974,7 @@ fn wdog_selftest_stall() {
         for &b in b"\n[WDOG] selftest: cpu1 stalls with IRQs masked FOREVER (wdog.selftest=2); expect a hardware-watchdog reset\n" {
             unsafe { arch_serial_putc(b) }
         }
-        // Count as busy, not idle: the tick may have interrupted the idle
-        // loop, and an idle-flagged CPU is excluded from the stuck test.
-        IDLE_SINCE[1].store(0, Ordering::Relaxed);
+        // The tick may have interrupted the idle loop: the CPU stays flagged idle then, and `wdog_irq_age_secs` must tell.
         loop { core::hint::spin_loop(); }
     }
     for &b in b"\n[WDOG] selftest: cpu1 stalls with IRQs masked until reported (wdog.selftest=1)\n" {
@@ -7280,7 +7999,14 @@ pub fn wdog_tick_age_secs(cpu: usize) -> u32 {
     if cpu == 0 || cpu >= MAX_CPUS { return 0; }
     WD_AGE[0][cpu].load(Ordering::Relaxed).saturating_mul(WD_SCAN_TICKS) / 100
 }
-/// True while `cpu` is parked in its idle loop.
+/// Seconds for which `cpu` took no interrupt at all although cpu0 kicked it twice a second (`watchdog_scan` does that to a CPU
+/// without ticks for 2 s). An idle CPU whose timer sleeps answers the kick; one that hangs with interrupts masked, in an
+/// interrupt handler above the idle loop for example, does not.
+pub fn wdog_irq_age_secs(cpu: usize) -> u32 {
+    if cpu == 0 || cpu >= MAX_CPUS { return 0; }
+    WD_IRQ_AGE[cpu].load(Ordering::Relaxed).saturating_mul(WD_SCAN_TICKS) / 100
+}
+/// True while `cpu` is in its idle loop, or in an interrupt it took there.
 pub fn cpu_idle(cpu: usize) -> bool {
     cpu < MAX_CPUS && IDLE_SINCE[cpu].load(Ordering::Relaxed) != 0
 }
@@ -7332,6 +8058,13 @@ fn watchdog_scan(me: usize) {
             let age = WD_AGE[me][j].load(Ordering::Relaxed).wrapping_add(1);
             WD_AGE[me][j].store(age, Ordering::Relaxed);
         }
+        if me == 0 {
+            let irqs = irqctx::irq_count(j);
+            let kicked = WD_AGE[0][j].load(Ordering::Relaxed) > WD_STALL_SCANS;
+            let same = irqs == WD_IRQ_SEEN[j].load(Ordering::Relaxed);
+            WD_IRQ_SEEN[j].store(irqs, Ordering::Relaxed);
+            WD_IRQ_AGE[j].store(if same && kicked { WD_IRQ_AGE[j].load(Ordering::Relaxed).saturating_add(1) } else { 0 }, Ordering::Relaxed);
+        }
     }
     // Pass 2: report. Only the lowest-numbered CPU that saw everything below
     // it tick in this scan speaks, so a stall is one line per period rather
@@ -7378,7 +8111,7 @@ fn watchdog_scan(me: usize) {
         s(" (seen from cpu"); pn(me as u32); s(")\n");
         // Every tracked lock this CPU holds: the other half of a deadlock.
         for id in 1..lockwatch::N_LOCKS as u8 {
-            if lockwatch::holder(id) == Some(j) {
+            if lockwatch::held_by(id, j) {
                 s("[WDOG]   cpu"); pn(j as u32); s(" holds "); s(lockwatch::name(id)); s("\n");
             }
         }
@@ -7490,7 +8223,8 @@ pub fn timer_tick_irq(elapsed: u64) {
     // bounds the deferral even for a waker that neither blocks nor returns.
     percpu::flush_sync_kick();
     // Lane percpu: this CPU's next pick runs the tick balance.
-    cpuq::BALANCE_DUE[id.min(MAX_CPUS - 1)].store(true, Ordering::Relaxed);
+    // Still due from the last tick: no pick happened here in between.
+    if cpuq::BALANCE_DUE[id.min(MAX_CPUS - 1)].swap(true, Ordering::Relaxed) { cpuq::tick_without_pick(id.min(MAX_CPUS - 1)); }
     // ksync wakes an IRQ could not deliver, and hrtimers whose one-shot
     // interrupt was armed on a CPU that has not taken it yet (fallback: at
     // most one tick late). Each is one relaxed load when idle.
@@ -7656,6 +8390,13 @@ pub fn preempt_check() {
     }
 }
 
+/// `preempt_check` for a vCPU thread about to enter its guest: that is its way out of the kernel, so a cgroup that has
+/// used up its `cpu.max` stops it here.
+pub fn preempt_check_vcpu() {
+    preempt_check();
+    cgcpu::throttle_resume();
+}
+
 /// Acquire exclusive access to the address space of `pid`'s thread-group
 /// leader and return a raw pointer to it, with the run-queue lock
 /// RELEASED.  Pair with `unlock_address_space`.
@@ -7802,9 +8543,9 @@ fn handle_page_fault_inner(addr: usize, is_write: bool) -> bool {
     }
     let tgid = CURRENT_TGID[id].load(Ordering::Relaxed);
     let t0 = unsafe { arch_monotonic_ns() };
-    let r = page_fault(addr, is_write, false);
-    sysacct::note_ns_n(tgid, sysacct::NR_UFAULT, unsafe { arch_monotonic_ns() }.saturating_sub(t0),
-                       1 + mm::vmm::fault_extra() as u64);
+    let mut pages = 1;
+    let r = page_fault_pages(addr, is_write, false, &mut pages);
+    sysacct::note_ns_n(tgid, sysacct::NR_UFAULT, unsafe { arch_monotonic_ns() }.saturating_sub(t0), pages);
     r
 }
 
@@ -7814,6 +8555,18 @@ fn handle_page_fault_inner(addr: usize, is_write: bool) -> bool {
 /// on failure: the caller's own access reports the bad pointer.
 pub fn prefault_user_page(addr: usize) -> bool {
     page_fault(addr, false, true)
+}
+
+/// [`prefault_user_page`] for an access the caller repeats only a few times (a hypervisor's pin): like a real access it
+/// faults until the page is there and, for `write`, private. So without memory it waits, or the OOM policy decides.
+/// False: the access is not allowed, nothing can be killed, or this task is being killed. May sleep: no spin lock held.
+pub fn prefault_user_page_for(addr: usize, write: bool) -> bool {
+    loop {
+        if !page_fault(addr, write, true) { return false; }
+        // `None`: the address space is going away.
+        match with_current_address_space_mut(|a| a.page_ready(addr, write)) { Some(false) => {} r => return r.is_some() }
+        if signal::fatal_signal_pending() { return false; }
+    }
 }
 
 /// Pin `out.len()` consecutive user pages starting at the page-aligned `ptr` of the current
@@ -7887,7 +8640,11 @@ pub fn prefault_current_range(ptr: usize, len: usize, read_only: bool) {
     }
 }
 
-fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
+fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool { page_fault_pages(addr, is_write, quiet, &mut 1) }
+
+/// `pages`: set to the number of pages a fault handled without I/O mapped. Read under the address-space lock: once that
+/// is dropped, another fault on this CPU may have replaced `mm::vmm::fault_extra`.
+fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -> bool {
     fn print_str(s: &str) {
         extern "C" { fn arch_serial_putc(c: u8); }
         for &b in s.as_bytes() {
@@ -7940,6 +8697,7 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             // minflt: counted under `busy`, so the address space is ours.
             if matches!(f, mm::vmm::Fault::Handled) {
                 let n = 1 + mm::vmm::fault_extra() as u64;
+                *pages = n;
                 let _ = with_current_slot(|s| {
                     if !s.mm_borrowed.load(Ordering::Relaxed) { unsafe { (*as_ptr).min_flt.fetch_add(n, Ordering::Relaxed); } }
                     s.minflt.fetch_add(n, Ordering::Relaxed)
@@ -7953,16 +8711,22 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             pk = prof::F_FILE;
             mm::vmm::file_retain(p.cap);
             unsafe { unlock_address_space(as_ptr); }
+            let inject = pagein_eio_injected(pid);
+            // A shared mapping of a memory-backed file needs its pages in the cache, not a copy of them.
+            let mut filled = if inject { None } else { mm::vmm::file_fill(&p) };
             // No memory for even one page: the OOM policy below decides (it never aborts the kernel).
-            if let Some(mut bounce) = p.bounce() {
+            if let Some(mut bounce) = if filled.is_some() { Some(alloc::vec::Vec::new()) } else { p.bounce() } {
             // Major only if the read reached a device: a page-cache hit (or
             // a memory-backed file) is a minor fault, as on Linux.
             let mut attempt = 0u32;
             let f = loop {
             let io0 = current_block_reads();
-            let got = if p.len == 0 { 0 } else if pagein_eio_injected(pid) {
+            let got = if p.len == 0 { 0 } else if inject {
                 -5 // EIO, injected (mm.pagein_eio=<comm>)
-            } else {
+            } else if let Some(n) = filled.take() { n } else {
+                if bounce.is_empty() {
+                    match p.bounce() { Some(b) => bounce = b, None => break mm::vmm::Fault::Oom }
+                }
                 mm::vmm::file_read(p.cap, p.pos, bounce.as_mut_ptr(), p.len)
             };
             let major = current_block_reads() != io0;
@@ -7990,10 +8754,11 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
                 // path above.
                 None => (mm::vmm::Fault::Handled, false),
             };
-            // A shared page the read left out of the page cache: re-read a few times, then SIGBUS.
+            // A shared page that is not in the page cache after the read: read it again, and SIGBUS after so many times that nobody
+            // who only drops clean pages (drop_caches in a loop) can be the reason: the file system bypasses the cache.
             if !miss { break f; }
             attempt += 1;
-            if attempt >= 8 { break mm::vmm::Fault::Bus; }
+            if attempt >= 200 { break mm::vmm::Fault::Bus; }
             yield_now("nocache_retry");
             };
             drop(bounce);
@@ -8029,14 +8794,26 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             mm::vmm::file_release(p.cap);
             f
         }
-        mm::vmm::FaultPlan::Vmo(p) => {
+        mm::vmm::FaultPlan::Vmo(mut p) => {
             pk = prof::F_VMO;
             unsafe { unlock_address_space(as_ptr); }
             let mut frames = [0usize; mm::vmm::VMO_FAULT_AROUND];
             let win_off = p.off - (p.page_va - p.win_va) as u64;
-            let n = mm::vmm::vmo_pages(p.vmo, win_off, &mut frames[..p.win_n.min(mm::vmm::VMO_FAULT_AROUND)]);
+            let (mut n, mut nomem) = mm::vmm::vmo_pages(p.vmo, win_off, &mut frames[..p.win_n.min(mm::vmm::VMO_FAULT_AROUND)]);
+            if n < p.win_n && p.page_va > p.win_va && n <= (p.page_va - p.win_va) / mm::buddy::PAGE_SIZE {
+                // The batch ended before the page itself, at a hole that got no page: that says nothing about this one.
+                for &f in &frames[..n] { mm::pageref::unref_or_free(f, 0); }
+                p.win_va = p.page_va;
+                p.win_n = 1;
+                (n, nomem) = mm::vmm::vmo_pages(p.vmo, p.off, &mut frames[..1]);
+            }
             let frames = &frames[..n];
-            match lock_leader_address_space(pid) {
+            // No memory for the page itself: the OOM policy below, as for any other page. (The object's end and a full
+            // tmpfs are SIGBUS.)
+            if nomem && n <= (p.page_va - p.win_va) / mm::buddy::PAGE_SIZE {
+                for &f in frames { mm::pageref::unref_or_free(f, 0); }
+                mm::vmm::Fault::Oom
+            } else { match lock_leader_address_space(pid) {
                 Some(a) => {
                     let f = unsafe { (*a).install_vmo_fault(&p, frames) };
                     if matches!(f, mm::vmm::Fault::Handled) {
@@ -8052,7 +8829,7 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
                     for &f in frames { mm::pageref::unref_or_free(f, 0); }
                     mm::vmm::Fault::Handled
                 }
-            }
+            } }
         }
     };
     if pt0 != 0 { prof::fault(pk, unsafe { arch_monotonic_ns() }.saturating_sub(pt0)); }
@@ -8072,7 +8849,11 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             // the same fault would come back forever. Bound that: the same task at
             // the same page failing again with frames available is retried a few
             // times, then fails like an OOM with nothing to kill.
-            if !mm::buddy::below_reserve(64) {
+            // A page the limit of the task's cgroup refused: that cgroup's own OOM killer.
+            let over = if mm::memcg::on() { with_current_slot(|s| s.mem_refused.swap(0, Ordering::Relaxed)).unwrap_or(0) } else { 0 };
+            if over != 0 {
+                if oom::on_memcg_oom(over as u16) { return true; }
+            } else if !mm::buddy::below_reserve(64) {
                 if oom_heap_retry(pid, addr) { yield_now("oom: heap retry"); return true; }
             } else if oom::on_fault_oom() { return true; }
             if current_tgid() == 1 { yield_now("oom: init waits"); return true; }
@@ -8160,7 +8941,7 @@ fn report_segv(pid: Pid, addr: usize, is_write: bool) {
         let (tgid, state) = rq.find_pid(pid).map(|t| (t.tgid, t.state as u32)).unwrap_or((pid, 9));
         let owner = rq.find_pid(tgid).map(|l| l.group_exit_owner).unwrap_or(u32::MAX as Pid);
         let mut n = 0usize;
-        for i in rq.live_slots() {
+        for i in rq.thread_slots(tgid) {
             if let Some(t) = rq.get(i) { if t.tgid == tgid { n += 1; } }
         }
         (tgid, state, owner, n)
@@ -8357,10 +9138,7 @@ pub fn dump_tasks() {
             // THAT thread". Read through the leader's VMA tables (no fault
             // possible), never through the user mapping.
             let leader_as = rq.find_pid(t.tgid).and_then(|l| l.address_space.as_ref());
-            if let Some(phys) = leader_as.and_then(|a| a.virt_to_phys(t.blocked_futex)) {
-                let v = unsafe { (mm::phys_to_virt(phys) as *const u32).read_volatile() };
-                print_str("="); ph(v as usize);
-            }
+            if let Some(v) = leader_as.and_then(|a| AsPeek::new(a)?.u32_at(t.blocked_futex)) { print_str("="); ph(v as usize); }
             // A timed waiter's deadline, in ms of CLOCK_MONOTONIC: against
             // `tick=` × 10 at the top of the dump this shows a wait that will
             // outlive its caller's intent (the FUTEX_WAIT_BITSET absolute/
@@ -8407,13 +9185,12 @@ pub fn dump_tasks() {
             let is_term = DUMP_X86_RET && EXE_PATHS.try_lock().map_or(false, |tb| tb.get(t.tgid).map_or(false, |e|
                 e.ends_with(b"cosmic-term")));
             if DUMP_X86_RET && is_term && t.state == TaskState::Blocked && (f.rax == 0x119 || f.rax == 0xca) {
-                if let Some(a) = rq.find_pid(t.tgid).and_then(|l| l.address_space.as_ref()) {
+                if let Some(a) = rq.find_pid(t.tgid).and_then(|l| l.address_space.as_ref()).and_then(|a| AsPeek::new(a)) {
                     print_str("\n[TASKS]   ret:");
                     let mut shown = 0;
                     for i in 0..2048usize {
                         let va = f.rsp as usize + i * 8;
-                        let phys = match a.virt_to_phys(va) { Some(p) => p, None => break };
-                        let v = unsafe { (mm::phys_to_virt(phys) as *const u64).read_volatile() } as usize;
+                        let Some(v) = a.word_at(va) else { break };
                         if let Some(r) = a.find(v) {
                             if r.prot & mm::vmm::PROT_EXEC != 0 && mm::vmm::is_file_backed(r.file_cap) {
                                 print_str(" "); ph(v); print_str("@"); ph(r.start);
@@ -8442,13 +9219,12 @@ pub fn dump_tasks() {
             // rather than faulting. Values that look like text/stack addresses
             // only, to keep the noise down.
             if t.blocked_futex != 0 {
-                let leader_as = rq.find_pid(t.tgid).and_then(|l| l.address_space.as_ref());
+                let leader_as = rq.find_pid(t.tgid).and_then(|l| l.address_space.as_ref()).and_then(|a| AsPeek::new(a));
                 print_str("\n[TASKS]   stack:");
                 for i in 0..48usize {
                     let va = f.sp_el0 as usize + i * 8;
-                    if let Some(phys) = leader_as.and_then(|a| a.virt_to_phys(va)) {
-                        let v = unsafe { (mm::phys_to_virt(phys) as *const u64).read_volatile() };
-                        if v >= 0x10000 && v < 0x0000_8000_0000_0000 { print_str(" "); ph(v as usize); }
+                    if let Some(v) = leader_as.as_ref().and_then(|a| a.word_at(va)) {
+                        if v >= 0x10000 && v < 0x0000_8000_0000_0000 { print_str(" "); ph(v); }
                     }
                 }
             }
@@ -8458,7 +9234,7 @@ pub fn dump_tasks() {
             // caller can be symbolised offline against the library it came
             // from. The wait with no wake is then named by fd and by frame.
             if t.state == TaskState::Blocked && f.x[8] == 0x49 && t.poll_deadline == u64::MAX {
-                if let Some(a) = rq.find_pid(t.tgid).and_then(|l| l.address_space.as_ref()) {
+                if let Some(a) = rq.find_pid(t.tgid).and_then(|l| l.address_space.as_ref()).and_then(|a| AsPeek::new(a)) {
                     print_str("\n[TASKS]   pollfds n="); pn(f.x[1] as u32); print_str(":");
                     for i in 0..(f.x[1] as usize).min(16) {
                         let mut pf = [0u8; 8];
@@ -8470,8 +9246,7 @@ pub fn dump_tasks() {
                     let mut shown = 0;
                     for i in 0..1024usize {
                         let va = f.sp_el0 as usize + i * 8;
-                        let phys = match a.virt_to_phys(va) { Some(p) => p, None => break };
-                        let v = unsafe { (mm::phys_to_virt(phys) as *const u64).read_volatile() } as usize;
+                        let Some(v) = a.word_at(va) else { break };
                         if let Some(r) = a.find(v) {
                             if r.prot & mm::vmm::PROT_EXEC != 0 && mm::vmm::is_file_backed(r.file_cap) {
                                 print_str(" "); ph(v); print_str("@"); ph(r.start);
@@ -8793,7 +9568,9 @@ const TASKTAB_HEADROOM: usize = 64;
 pub fn tasktab_init() -> bool {
     slot::SCHED.register();
     fsctx::tasktab_register();
+    held::tasktab_register();
     SLOT_PPID.register();
+    runqueue::LINKS.register();
     signal::tasktab_register();
     cpuq::LAST_PULL.register();
     let ok = mm::tasktab::init();
@@ -8963,6 +9740,7 @@ pub fn set_percpu_check_ticks(n: u64) { PERCPU_CHECK_TICKS.store(n, Ordering::Re
 /// waits at most that long), `sched.check=N` on the kernel cmdline sets N
 /// (1 = every tick, as before), `sched.check=0` turns it off.
 fn percpu_check() {
+    cgweight::tick();
     static LAST: AtomicU64 = AtomicU64::new(0);
     let period = PERCPU_CHECK_TICKS.load(Ordering::Relaxed);
     if period == 0 { return; }
@@ -8972,12 +9750,18 @@ fn percpu_check() {
         || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
     }
-    let mut rq = RUN_QUEUE.lock();
-    let mut guards: [Option<cpuq::RqGuard>; MAX_CPUS] = [const { None }; MAX_CPUS];
-    cpuq::lock_all(&mut guards);
-    rq.check_all(&guards);
-    drop(guards);
-    drop(rq);
+    // A large table goes in slices: with every scheduler lock held for the whole
+    // of it, all CPUs would wait for milliseconds.
+    let mut at = Some(0);
+    while let Some(from) = at {
+        if from != 0 { irq_window(); }
+        let mut rq = RUN_QUEUE.lock();
+        let mut guards: [Option<cpuq::RqGuard>; MAX_CPUS] = [const { None }; MAX_CPUS];
+        cpuq::lock_all(&mut guards);
+        at = rq.check_all(&guards, from);
+        drop(guards);
+        drop(rq);
+    }
 }
 
 fn scheduler_run_loop() -> ! {
@@ -9054,8 +9838,8 @@ fn scheduler_run_loop() -> ! {
             let kernel_stack_top_virt = d.kst + KERNEL_STACK_SIZE;
             let page_table = d.pt;
             let as_ptr = d.as_ptr as *mut mm::vmm::AddressSpace;
-            unsafe { arch_set_user_gs(d.gs); }
-            rseq::on_dispatch(id, &rseq::RseqReg { addr: d.rseq_addr, len: 0, sig: d.rseq_sig });
+            let limited = cgcpu::limited(d.cg);
+            rseq::on_dispatch(id, &rseq::RseqReg { addr: d.rseq_addr, len: 0, sig: d.rseq_sig }, limited);
             if d.rseq_addr != 0 { rseq::cid_acquire(id, tgid); }
             CURRENT_SIGHINT[id].store(d.sighint as *mut AtomicU32, Ordering::Relaxed);
             CURRENT_SECCOMP[id].store(d.seccomp as *mut seccomp::SeccompSlot, Ordering::Relaxed);
@@ -9065,6 +9849,7 @@ fn scheduler_run_loop() -> ! {
             DISPATCH_NS[id].store(dispatched_ns, Ordering::Relaxed);
             let steal0 = unsafe { arch_steal_ns_self(id) };
             slot::mark_dispatch(idx, dispatched_ns, steal0, id);
+            if limited { cgcpu::on_dispatch(d.cg, id, dispatched_ns); }
             // Reopen the syscall the task was switched out in (if any): the
             // per-CPU syscall number follows the task, so the watchdog, the
             // PC sampler and the syscall-time census name the right one.
@@ -9145,6 +9930,9 @@ fn scheduler_run_loop() -> ! {
             let cur_sc = CUR_SYSCALL[id].swap(NO_SYSCALL, Ordering::Relaxed);
             let (sys, nr, acc, t0) = sysacct::on_switch_back(id, cur_sc, out_ns);
             slot::account(idx, run_ns, sys, nr, acc, t0);
+            CPU_SYS_NS[id].fetch_add(if page_table == 0 { run_ns } else { sys.min(run_ns) }, Ordering::Relaxed);
+            // Charged to the cgroup the task was in when it was dispatched.
+            if limited { cgcpu::charge(d.cg, id, run_ns, out_ns); }
             {
                 // ru_nvcsw / ru_nivcsw (Linux: a switch-out still runnable,
                 // sched_yield included, is involuntary).
@@ -9204,7 +9992,7 @@ fn scheduler_run_loop() -> ! {
             // released under RQ[id] (taken inside TASKS), as on the fast
             // path; the slot is then removed after RQ[id] is dropped (TASKS
             // still held: nothing can touch an off-CPU Zombie meanwhile).
-            let mut late_notice: Option<(Pid, (Pid, ExitStatus, u32, u8))> = None;
+            let mut late_notice: Option<(Pid, ExitNotice)> = None;
             let mut late_leader: Option<alloc::boxed::Box<Task>> = None;
             let mut zombie_sole = false;
             let mut leader_sole = false;
@@ -9217,7 +10005,7 @@ fn scheduler_run_loop() -> ! {
             let mut wake: Option<(Pid, Pid)> = None;
             // Lane waitreap: (uid, parent tgid) of a finished task whose exit is
             // reported only once its stack is freed and its Task dropped.
-            let mut reap_deferred: Option<(Pid, Option<(Pid, ExitStatus, u32, u8)>, Pid)> = None;
+            let mut reap_deferred: Option<(Pid, Option<ExitNotice>, Pid)> = None;
             let zombie = {
                 let mut rq = RUN_QUEUE.lock();
                 let mut runnable = false;
@@ -9235,8 +10023,8 @@ fn scheduler_run_loop() -> ! {
                         // until SIGCONT. The flag stays set; the stop happens
                         // at a later switch-out or at the signal check on the
                         // way back to user space.
-                        let klocks = ksync::klocks_held(t.pid);
-                        if t.stop_pending && klocks == 0
+                        let pinned = ksync::pinned(t);
+                        if t.stop_pending && !pinned
                             && matches!(t.state, TaskState::Ready | TaskState::Blocked)
                         {
                             t.set_state(TaskState::Stopped);
@@ -9249,10 +10037,11 @@ fn scheduler_run_loop() -> ! {
                         // for whatever wait it parked in); it parks for good
                         // at its return to user space and the killer's next
                         // round reaps it (`GroupKillStep::Deferred`).
-                        if t.state == TaskState::Zombie && t.group_killed && klocks != 0 {
+                        if t.state == TaskState::Zombie && t.group_killed && pinned {
                             t.set_state(TaskState::Ready);
                             percpu::pexit_bump();
                         }
+                        if t.state == TaskState::Zombie && t.group_killed { killcheck::note_reap(t); }
                         if !t.stop_pending && !t.group_killed {
                             s.sb_slow.store(0, Ordering::Relaxed);
                         }
@@ -9366,6 +10155,8 @@ fn scheduler_run_loop() -> ! {
 
             if let Some(l) = late_leader.take() { finish_reaped_leader(l, leader_sole); }
             if let Some(t) = zombie {
+                // Killed on its way into a futex wait: still in the table.
+                if t.group_killed { futex::remove_waiter(t.pid); } else { futex::owner_died(t.pid); }
                 if asfree::any_armed() { asfree::drop_delay(t.tgid); }
                 // This CPU ran the task to its death and holds the only
                 // reference now — safe to run the exit hook and free its
@@ -9393,6 +10184,7 @@ fn scheduler_run_loop() -> ! {
                 if recheck.is_some() {
                     let mut relead: Option<alloc::boxed::Box<Task>> = None;
                     let mut relead_sole = false;
+                    let mut resumed = None;
                     {
                         let mut rq = RUN_QUEUE.lock();
                         AS_DROP_TGID[id].store(0, Ordering::Release);
@@ -9413,6 +10205,11 @@ fn scheduler_run_loop() -> ! {
                                     }
                                 }
                                 late_notice = group_exit_notice(&rq, ztgid, zuid).map(|n| (ztgid, n));
+                                // Reportable from this hold on, unless the
+                                // leader's drop below marked the group again.
+                                if AS_DROP_TGID[id].load(Ordering::Relaxed) == 0 {
+                                    resumed = late_notice.take().and_then(|(g, n)| post_exit_signal(&mut rq, g, n));
+                                }
                                 wake = Some((zparent, ztgid));
                             } else if zdone {
                                 wake = Some((zparent, ztgid));
@@ -9421,9 +10218,11 @@ fn scheduler_run_loop() -> ! {
                     }
                     if let Some(l) = relead.take() {
                         finish_reaped_leader(l, relead_sole);
-                        let _rq = RUN_QUEUE.lock();
+                        let mut rq = RUN_QUEUE.lock();
                         AS_DROP_TGID[id].store(0, Ordering::Release);
+                        if let Some((g, n)) = late_notice.take() { resumed = post_exit_signal(&mut rq, g, n); }
                     }
+                    exit_signal_resumed(resumed);
                     // `group_settled` (a pidfd's "exited") may have changed.
                     percpu::pexit_bump();
                 } else if drop_marked {
@@ -9445,15 +10244,11 @@ fn scheduler_run_loop() -> ! {
                     wake_poll_key_soon(poll_key(poll_class::WAIT, parent));
                     wake_poll_key_soon(poll_key(poll_class::PIDFD, tgid));
                 }
+                // Only the settle-at-removal case above leaves one (kernel
+                // threads, which have no notice).
                 if let Some((tgid, n)) = late_notice.take() {
-                    // SIGCHLD needs task context (it takes RUN_QUEUE and may
-                    // wake the parent's threads): a worker sends it. The wait
-                    // channel is lock-free and goes now.
-                    wake_poll_key_soon(poll_key(poll_class::WAIT, n.0));
-                    wake_poll_key_soon(poll_key(poll_class::PIDFD, tgid));
-                    if let Some(wq) = workqueue::system() {
-                        let _ = wq.queue_fn(move || send_group_exit_notice(tgid, n));
-                    }
+                    let resumed = post_exit_signal(&mut RUN_QUEUE.lock(), tgid, n);
+                    exit_signal_resumed(resumed);
                 }
             } else if drop_marked {
                 // `rq.remove` returned nothing: no drop will run, so the mark
@@ -9473,13 +10268,16 @@ fn scheduler_run_loop() -> ! {
             }
             // x86_64: HLT by default, POLL/MWAIT by knob (arch cpuidle);
             // aarch64: wfi. Entered and left with IRQs masked.
+            let idle_acc = &CPU_IDLE_NS[id.min(MAX_CPUS - 1)];
+            let before = idle_acc.load(Ordering::Relaxed);
+            idle_acc.store(NAPPING | (before.wrapping_sub(t_idle) & !NAPPING), Ordering::Relaxed);
             unsafe { arch_cpu_idle(id); }
             // Woken from idle (any interrupt): cheap dead-local-tick check (one
             // rdtsc on the live path, see timer::check_alive).
             #[cfg(target_arch = "x86_64")]
             unsafe { arch_timer_check_alive(); }
             let idle_ns = unsafe { arch_monotonic_ns() }.saturating_sub(t_idle);
-            CPU_IDLE_NS[id.min(MAX_CPUS - 1)].fetch_add(idle_ns, Ordering::Relaxed);
+            idle_acc.store(before + idle_ns, Ordering::Relaxed);
             if idlestat::enabled() {
                 idlestat::on_idle(id, idle_ns);
             }
@@ -9487,12 +10285,33 @@ fn scheduler_run_loop() -> ! {
     }
 }
 
-/// Nanoseconds each CPU has spent parked in the idle instruction (hlt/wfi).
+/// Nanoseconds each CPU has spent parked in the idle instruction (hlt/wfi). Written by that CPU only. While it is parked: `NAPPING`
+/// and, modulo 2^63, that sum minus the time the nap began, so that one load tells a reader the sum with the running nap in it.
 static CPU_IDLE_NS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
-/// Cumulative idle nanoseconds of `cpu` (feeds /proc/stat and /proc/uptime).
+/// Nanoseconds each CPU ran system calls and tasks without a user address space. Written by that CPU at switch-back.
+static CPU_SYS_NS: [Pad<AtomicU64>; MAX_CPUS] = [const { Pad(AtomicU64::new(0)) }; MAX_CPUS];
+/// Cumulative kernel nanoseconds of `cpu` (/proc/stat); what runs there right now counts once it is switched out.
+pub fn cpu_sys_ns(cpu: usize) -> u64 { CPU_SYS_NS[cpu.min(MAX_CPUS - 1)].load(Ordering::Relaxed) }
+
+const NAPPING: u64 = 1 << 63;
+
+/// Cumulative idle nanoseconds of `cpu` (feeds /proc/stat), a nap that is not over included.
 pub fn cpu_idle_ns(cpu: usize) -> u64 {
-    CPU_IDLE_NS[cpu.min(MAX_CPUS - 1)].load(Ordering::Relaxed)
+    let acc = &CPU_IDLE_NS[cpu.min(MAX_CPUS - 1)];
+    let mut v = acc.load(Ordering::Acquire);
+    let now = loop {
+        if v & NAPPING == 0 { return v; }
+        let now = monotonic_ns();
+        // The nap must still be on after the clock was read, or time after its end would count.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let w = acc.load(Ordering::Acquire);
+        if w == v { break now; }
+        v = w;
+    };
+    let sum = v.wrapping_add(now) & !NAPPING;
+    // More than there was time for: the first nap began after `now` by the clock of that CPU.
+    if sum > now { 0 } else { sum }
 }
 
 /// Run the registered fd/pipe/socket teardown for `pid`, if one is installed.
@@ -9505,6 +10324,16 @@ fn run_exit_teardown(pid: Pid) {
     if !hook_ptr.is_null() {
         let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
         hook(pid);
+    }
+}
+
+/// Run the registered hook for group `tgid`, whose other members are all gone. [`run_exit_teardown`] misses a member that
+/// was on a CPU when it was killed: that CPU's dispatch loop reaps it, where nothing may sleep.
+fn run_group_settled(tgid: Pid) {
+    let hook_ptr = GROUP_SETTLED_HOOK.load(Ordering::Acquire);
+    if !hook_ptr.is_null() {
+        let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
+        hook(tgid);
     }
 }
 
@@ -9550,7 +10379,7 @@ fn exit_group_as(code: i32, signo: u32) -> ! {
     };
     if signo != 0 && signo <= 64 {
         let mut rq = RUN_QUEUE.lock();
-        for i in rq.live_slots() {
+        for i in rq.thread_slots(tgid) {
             if let Some(t) = rq.get_mut(i) {
                 if t.tgid == tgid { t.term_signal = signo as u8; }
             }
@@ -9669,6 +10498,8 @@ fn claim_group_exit_locked(rq: &mut runqueue::RunQueue, pid: Pid) -> GroupExitCl
 /// the other CPU may in turn be waiting on *this* CPU for a TLB-shootdown
 /// acknowledgement — a bare IRQ-off spin here would deadlock the pair.
 fn run_group_kill(code: i32) {
+    let tgid = tgid_of(current_pid());
+    let mut any = false;
     let mut deferred = DeferWait::new();
     loop {
         match kill_next_group_member(code) {
@@ -9677,6 +10508,32 @@ fn run_group_kill(code: i32) {
             GroupKillStep::Kicking     => { irq_window(); core::hint::spin_loop(); }
             GroupKillStep::Deferred(t) => deferred.wait(t),
         }
+        any = true;
+    }
+    if any { run_group_settled(tgid); }
+    // After the holds: a socket that a dead thread still held would stay open.
+    drop_tables_left(tgid);
+}
+
+/// The caller ended all other threads of group `tgid`. One that was running
+/// was removed by its CPU's dispatch loop, which can close nothing: if it had
+/// a descriptor table of its own (`unshare(CLONE_FILES)`), that table and its
+/// files are still there. The caller, in task context, gives them back.
+fn drop_tables_left(tgid: Pid) {
+    // A pass takes the thread's entry out, so this ends; the bound is only
+    // for a kernel without the hook.
+    for _ in 0..=fdkey::SLOTS {
+        let Some(tid) = fdkey::left_by(tgid, current_pid()) else { break };
+        // Only the table: the task is gone, its number may be another's.
+        run_own_table_hook(tid);
+    }
+}
+
+fn run_own_table_hook(tid: Pid) {
+    let hook_ptr = OWN_TABLE_HOOK.load(Ordering::Acquire);
+    if !hook_ptr.is_null() {
+        let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
+        hook(tid);
     }
 }
 
@@ -9700,8 +10557,11 @@ impl DeferWait {
             irqctx::raw_log(": waiting "); irqctx::raw_dec(now.saturating_sub(self.since) / 1_000_000);
             irqctx::raw_log(" ms for thread "); irqctx::raw_dec(target as u64);
             irqctx::raw_log(" to leave the kernel (");
-            irqctx::raw_dec(ksync::klocks_held(target) as u64);
-            irqctx::raw_log(" sleeping lock(s) held/queued)\n");
+            let (locks, node) = RUN_QUEUE.lock().find_pid(target).map_or((0, false), |t| (ksync::klocks_held(t), ksync::wait_node_linked(t)));
+            irqctx::raw_dec(locks as u64);
+            irqctx::raw_log(" sleeping lock(s) held/queued");
+            if node { irqctx::raw_log(", asleep on a semaphore or wait queue"); }
+            irqctx::raw_log(")\n");
         }
         let deadline = now.saturating_add(1_000_000);
         if irqctx::can_sleep() {
@@ -9723,9 +10583,9 @@ fn wake_deferred_siblings() {
     {
         let mut rq = RUN_QUEUE.lock();
         let Some(tgid) = rq.find_pid(me).map(|t| t.tgid) else { return };
-        for i in rq.live_slots() {
+        for i in rq.thread_slots(tgid) {
             if let Some(t) = rq.get_mut(i) {
-                if t.tgid == tgid && t.pid != me && t.state == TaskState::Blocked && ksync::klocks_held(t.pid) != 0 {
+                if t.tgid == tgid && t.pid != me && t.state == TaskState::Blocked && ksync::pinned(t) {
                     t.set_state(TaskState::Ready);
                     woke = true;
                 }
@@ -9855,6 +10715,8 @@ pub fn dethread_current_group() {
             GroupKillStep::Deferred(t) => deferred.wait(t),
         }
     }
+    run_group_settled(tgid);
+    drop_tables_left(tgid);
     exit_if_forced();
 }
 
@@ -9927,10 +10789,16 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
                 me.sig_kick();
             }
             rq.note_ppid(me_idx);
-            // Children this thread forked now resolve to the new tgid.
-            for i in rq.live_slots() {
-                if rq.get(i).map_or(false, |t| t.ppid == pid) { rq.note_ppid(i); }
+            // The process goes on under a new tgid: its children, running
+            // and exited, go with it, whichever thread forked them.
+            for i in rq.child_slots(tgid) {
+                // The caller itself: a thread's `ppid` is the thread that created
+                // it. As its own child it would keep wait(-1) from ECHILD.
+                if i == me_idx { continue; }
+                if let Some(t) = rq.get_mut(i) { t.ppid = pid; }
+                rq.note_ppid(i);
             }
+            EXIT_LOG.lock().reparent(tgid, pid);
             rq.note_leader_promoted();
             pid_tgid_insert(pid, pid);
             CURRENT_TGID[cpu].store(pid, Ordering::Relaxed);
@@ -9941,8 +10809,9 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
     // Lane loginhang: a leader inside kernel code holding (or queued for) a
     // sleeping lock is not taken over in place (see `GroupKillStep::Deferred`).
     if let Some(l) = rq.get(lidx) {
-        if ksync::klocks_held(l.pid) != 0 { return GroupKillStep::Deferred(l.pid); }
+        if ksync::pinned(l) { return GroupKillStep::Deferred(l.pid); }
     }
+    let was = rq.get(lidx).map_or(TaskState::Zombie, |l| l.state);
     let had_vfork = {
         // Off-CPU (Ready, Blocked or parked Stopped): nothing executes on
         // its stack. Zombie from here on, in the same hold that removes it
@@ -9966,6 +10835,12 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
             trigger_preempt(lcpu);
             return GroupKillStep::Kicking;
         }
+        // As in `kill_next_group_member`: it may have run since the look above.
+        if was != TaskState::Zombie && ksync::pinned(leader) {
+            leader.set_state(TaskState::Ready);
+            return GroupKillStep::Deferred(tgid);
+        }
+        killcheck::note_reap(leader);
         leader.exit_code = 0;
         core::mem::replace(&mut leader.vfork_pending, false)
     };
@@ -9981,6 +10856,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
          l.reply_port, l.wait_reported)
     };
     let rlimits = rq.get(lidx).unwrap().rlimits; // per process: lives on the leader
+    let start_ns = rq.get(lidx).unwrap().start_ns; // so does the start time: it is the same process (Linux de_thread)
     // The old leader never runs its own exit: the caller walks its robust
     // list (owner TID `tgid`) before the address space is replaced.
     robust::stash(tgid, tgid, core::mem::take(&mut rq.get_mut(lidx).unwrap().robust_list));
@@ -9996,12 +10872,13 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
         while both != 0 {
             let b = both.trailing_zeros();
             both &= both - 1;
-            let _ = rq.rtq.push(tgid, false, b + 1, info[b as usize]);
+            rt_requeue(&mut rq, tgid, b + 1, info[b as usize]);
         }
     }
     {
         let me = rq.get_mut(me_idx).unwrap();
         me.rlimits = rlimits;
+        me.start_ns = start_ns;
         me.pid  = tgid;
         me.ppid = ppid; me.pgid = pgid; me.sid = sid;
         // The thread's exit_signal was 0: as the leader it reports with
@@ -10047,12 +10924,11 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
     rq.note_ppid(me_idx);
     rq.note_ppid(lidx);
     rq.reindex(lidx);
-    // Children forked by this thread name its old tid as parent.
-    for i in rq.live_slots() {
-        if let Some(t) = rq.get_mut(i) {
-            if t.ppid == old_pid && t.pid != old_pid { t.ppid = tgid; }
-        }
-    }
+    // Children forked by this thread name its old tid as parent: `rq.remove`
+    // below, which retires that tid, makes them name the process.
+    // A descriptor table of its own follows its task: the caller keeps its
+    // table for the new image, the leader's is closed with the leader.
+    fdkey::exchange(old_pid, tgid);
     CURRENT_PID[cpu].store(tgid, Ordering::Relaxed);
     // `me.reply_port` was just overwritten with the leader's (above): the
     // per-CPU cache `current_reply_port()`/IPC reply path reads is keyed by
@@ -10076,6 +10952,8 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
     // keyed by `tgid`, which now names the (running) caller, and a stale
     // slot would swallow a future wake for the new image.
     futex::remove_waiter(tgid);
+    // The caller's own old number names nobody any more.
+    futex::owner_died(old_pid);
 
     if let Some(t) = reaped {
         strict_gone(&t);
@@ -10126,7 +11004,7 @@ pub fn exit(code: i32) -> ! {
     // and parks for its loop. Turning itself into a Zombie here made a
     // leader's exit during an exec takeover a *process* exit: the parent was
     // told the process died, and the exec'd image lost its pid.
-    let (tgid, last) = {
+    let (tgid, last, woke, resumed) = {
         let mut rq = RUN_QUEUE.lock();
         let tgid = rq.find_pid(pid).map(|t| t.tgid).unwrap_or(pid);
         let owner = rq.find_pid(tgid).map(|l| l.group_exit_owner).unwrap_or(0);
@@ -10136,7 +11014,7 @@ pub fn exit(code: i32) -> ! {
         }
         if let Some(t) = rq.find_pid_mut(pid) { t.exiting = true; }
         let mut last = true;
-        for i in rq.live_slots() {
+        for i in rq.thread_slots(tgid) {
             if let Some(t) = rq.get(i) {
                 if t.tgid == tgid && t.pid != pid && !t.exiting && t.state != TaskState::Zombie {
                     last = false;
@@ -10144,10 +11022,19 @@ pub fn exit(code: i32) -> ! {
                 }
             }
         }
-        (tgid, last)
+        // From here on nobody picks this thread for a signal; what it was
+        // already picked for goes to a thread that stays.
+        let (woke, resumed) = if last { (false, None) } else { hand_on_signals(&mut rq, pid, tgid) };
+        if woke { sync_flush(&mut rq); }
+        (tgid, last, woke, resumed)
     };
+    if woke { wake_up_an_idle_cpu_sync(); }
+    if let Some((tgid, ppid, uid)) = resumed { notify_continued(tgid, ppid, uid); }
     if pid != tgid { run_exit_teardown(pid); }
     if last { run_exit_teardown(tgid); }
+    // A leader that leaves before its threads: the process's resources stay, a
+    // descriptor table of its own goes with it as any thread's.
+    else if pid == tgid && fdkey::any() { run_own_table_hook(pid); }
 
     // `exithold` knob (lane grpkilltest): park here, so that a group kill finds
     // this thread inside exit() before every step below.
@@ -10164,13 +11051,19 @@ pub fn exit(code: i32) -> ! {
 
     let clear_addr = {
         let rq = RUN_QUEUE.lock();
-        rq.find_pid(pid).map(|t| t.clear_child_tid).unwrap_or(0)
+        // Only if somebody else still uses the memory, as Linux's mm_release: the word of a lone process in shared
+        // memory keeps its value.
+        rq.find_pid(pid).filter(|t| t.address_space.as_ref().map_or(true, |a| alloc::sync::Arc::strong_count(a) > 1))
+            .map(|t| t.clear_child_tid).unwrap_or(0)
     };
     if clear_addr != 0 {
         let zero = 0u32;
-        let written = with_current_address_space_mut(|as_| {
+        let clear = || with_current_address_space_mut(|as_| {
             as_.write_user_buf(clear_addr, &zero.to_ne_bytes())
         }).unwrap_or(false);
+        // Not at once: the page is absent, or a clean page of a file that its filesystem prepares first. Both sleep, so
+        // they are done with the address space unlocked.
+        let written = clear() || { uaccess::prefault(clear_addr, 4, false); clear() };
         if written {
             futex_wake(clear_addr, 1);
         }
@@ -10182,7 +11075,7 @@ pub fn exit(code: i32) -> ! {
     release_exiting_address_space(pid);
     if asfree::any_armed() { asfree::exit_race(pid, tgid); }
 
-    let (notice, reaped_leader) = {
+    let reaped_leader = {
         let mut rq = RUN_QUEUE.lock();
         let (uid, had_vfork) = match rq.find_pid_mut(pid) {
             Some(t) => {
@@ -10218,7 +11111,7 @@ pub fn exit(code: i32) -> ! {
                     if !lb.wait_reported && lb.ppid != 0 {
                         dn = Some((parent_of_exit(&rq, lb.ppid),
                                    ExitStatus { code: lb.exit_code, term_signal: lb.term_signal },
-                                   lb.uid, lb.exit_signal));
+                                   lb.uid, lb.exit_signal, lb.parent_exec_id));
                     }
                 }
                 None => if pid != tgid { dn = group_exit_notice(&rq, tgid, uid); },
@@ -10229,8 +11122,8 @@ pub fn exit(code: i32) -> ! {
             // reportable (`notice_deferred`, or the held record).
             if let Some(t) = rq.find_pid_mut(pid) { t.notice_deferred = true; t.deferred_notice = dn; }
             if l.is_some() { hold_exit_record(tgid); }
-            (None, l)
-        } else { (None, None) }
+            l
+        } else { None }
     };
     // Task context with no pending drop of its own: the leader's space was
     // taken by `release_exiting_address_space` above (`finish_reaped_leader`
@@ -10267,28 +11160,16 @@ pub fn exit(code: i32) -> ! {
     // Ignored by default (SIGCHLD is in the default-ignore set), but it wakes
     // a parent blocked in read/epoll_wait with EINTR — which is exactly how
     // tokio's child-reaping learns the child is gone.
+    // The dispatch loop sends it once this task is gone (`post_exit_signal`).
+    //
     // A pidfd poller waits for the whole group to be gone. The leader is the
     // common last thread out and gets the immediate wake; any other thread's
     // exit may be the last one too (the leader can pthread_exit first), and
     // that rarer case is paid by the next tick. `log_exit` backs both.
     let pidfd_key = poll_key(poll_class::PIDFD, tgid);
     if pid == tgid { wake_poll_key(pidfd_key); } else { request_poll_wake_key(pidfd_key); }
-    if let Some(n) = notice {
-        // Process-directed: deliver to any parent thread that hasn't masked
-        // SIGCHLD (tokio blocks it on the main thread), not blindly the leader.
-        // Sent once the whole group is done (`group_settled`), not when the
-        // leader exits: a SIGCHLD-driven reaper that polls wait(WNOHANG) on
-        // the signal must find the child reportable.
-        //
-        // `si_code`/`si_status` come from `ExitStatus`, never recomputed here.
-        // This is the *third* consumer of "did the child exit or was it
-        // killed?", after `wait4`'s packed status and `waitid`'s siginfo, and
-        // those two already drifted once (si_code was hardcoded `CLD_EXITED`
-        // while `wait_status()` reported the kill). A SIGCHLD handler that
-        // switches on `si_code` and a `waitpid` caller that decodes the packed
-        // status are looking at the same death and must agree.
-        send_group_exit_notice(tgid, n);
-    }
+    // A leader that leaves before its threads isn't reaped for long.
+    futex::owner_died(pid);
     // A sleeping lock above may have parked this task Blocked and woken it
     // Ready: re-assert Zombie so the dispatch loop reaps it at this switch-out.
     if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) {
@@ -10340,7 +11221,7 @@ fn release_exiting_address_space(pid: Pid) {
     let taken = 'retry: loop {
         let mut rq = RUN_QUEUE.lock();
         let tgid = match rq.find_pid(pid) { Some(t) => t.tgid, None => return };
-        for i in rq.live_slots() {
+        for i in rq.thread_slots(tgid) {
             if let Some(t) = rq.get(i) {
                 // L5.12: a delayed leader (exited ahead of us) uses nothing.
                 if t.tgid == tgid && t.pid != pid
@@ -10400,10 +11281,11 @@ fn release_exiting_address_space(pid: Pid) {
             Some(a) => alloc::sync::Arc::as_ptr(a),
             None => return,
         };
+        let refs = rq.find_pid(pid).and_then(|t| t.address_space.as_ref()).map_or(0, alloc::sync::Arc::strong_count);
         if legacy {
-            if rq.find_pid(pid).and_then(|t| t.address_space.as_ref())
-                .map_or(true, |a| alloc::sync::Arc::strong_count(a) != 1) { return; }
-        } else {
+            if refs != 1 { return; }
+        } else if refs != 1 {
+            // (With ours the only reference no other slot can hold it.)
             for i in rq.live_slots() {
                 if let Some(o) = rq.get(i) {
                     if o.pid != pid && o.address_space.as_ref()
@@ -10518,8 +11400,8 @@ pub enum GroupKillStep {
     /// spin; its own dispatch loop will reap it once it stops running.
     Kicking,
     /// Every remaining member is inside kernel code holding (or queued for) a
-    /// sleeping lock (`ksync::klocks_held`): `F2FS_MOUNTS`, a USB disk lock,
-    /// an RM mutex. Reaping it in place would leave that lock owned by a dead
+    /// sleeping lock, or asleep on a semaphore or wait queue
+    /// (`ksync::pinned`): `F2FS_MOUNTS`, a USB disk lock, an RM mutex. Reaping it in place would leave that lock owned by a dead
     /// pid (or its wait node linked from a freed kernel stack) for ever. It is
     /// left running; it finishes its kernel work, and parks at its return to
     /// user space (`signal::deliver_pending_signals` sees the group dying),
@@ -10565,10 +11447,11 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
     };
 
     // Lane loginhang: a member holding (or queued for) a sleeping kernel lock
-    // is skipped (`Deferred`) — see `GroupKillStep::Deferred`. With the run
-    // queue held, an off-CPU member cannot start running, so its count cannot
-    // rise between this check and the reap; an on-CPU member that takes a lock
-    // after being marked is caught by the dispatch loop's reap (`group_killed`).
+    // is skipped (`Deferred`) — see `GroupKillStep::Deferred`. A Ready member
+    // can be picked by another CPU until it is marked Zombie (a pick does not
+    // take the run queue), so an off-CPU one is looked at again after the
+    // mark; an on-CPU member that takes a lock after being marked is caught by
+    // the dispatch loop's reap (`group_killed`).
     //
     // The leader goes last: reaping it tears down the process's fd table
     // (`run_exit_teardown(tgid)`), and a deferred sibling finishing an `open`
@@ -10578,7 +11461,7 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
     let mut target: Option<usize> = None;
     let mut leader: Option<usize> = None;
     let mut deferred: Pid = 0;
-    for i in rq.live_slots() {
+    for i in rq.thread_slots(tgid) {
         if let Some(t) = rq.get(i) {
             if t.tgid == tgid && t.pid != pid && t.pid != skip {
                 // Lane groupkillexit: a member already inside `exit` (and not yet a
@@ -10588,7 +11471,7 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
                 // shared-memory TID word) depend on. It cannot return to user
                 // mode, so waiting for it (`Deferred`) is safe. A Zombie one (a
                 // delayed leader, or a member past its steps) is reaped as before.
-                if ksync::klocks_held(t.pid) != 0 || (t.exiting && t.state != TaskState::Zombie) {
+                if ksync::pinned(t) || (t.exiting && t.state != TaskState::Zombie) {
                     if deferred == 0 { deferred = t.pid; }
                     continue;
                 }
@@ -10605,10 +11488,21 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
         (None, None) => return GroupKillStep::Done,
     };
 
+    if asfree::any_armed() { killcheck::kill_gap(tgid); }
     let (tpid, on_cpu, tppid, tpgid, t_is_proc, t_reported, t_term_signal, had_vfork, unmasked_pending) = {
         let t = rq.get_mut(idx).unwrap();
         let unmasked_pending = t.signal_pending & !t.blocked_signals();
+        let was = t.state;
         t.set_state(TaskState::Zombie);
+        if t.on_cpu().is_none() {
+            // Nobody can pick it any more. It may have run since the look above, taken a lock and been switched out.
+            // One that was a Zombie has ended and must not run again (its count can be another pid's).
+            if was != TaskState::Zombie && ksync::pinned(t) {
+                t.set_state(TaskState::Ready);
+                return GroupKillStep::Deferred(t.pid);
+            }
+            killcheck::note_reap(t);
+        }
         t.group_killed = true;
         t.exit_code = exit_code;
         // It never runs its own exit: the survivor walks its robust list.
@@ -10702,39 +11596,9 @@ pub fn set_clear_child_tid(tidptr: usize) {
     }
 }
 
-pub fn set_fs_base(addr: u64) {
-    let pid = current_pid();
-    if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) {
-        t.tls_base = addr;
-        #[cfg(target_arch = "x86_64")]
-        { t.ctx.fs_base = addr; }
-        #[cfg(target_arch = "aarch64")]
-        { t.ctx.tpidr_el0 = addr; }
-    }
-}
-
-/// arch_prctl(ARCH_SET_GS): record the calling thread's user GS base and make
-/// this CPU's next return to user mode load it.
-pub fn set_user_gs_base(addr: u64) {
-    let pid = current_pid();
-    if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) {
-        t.user_gs_base = addr;
-        slot::publish(t);
-    }
-    unsafe { arch_set_user_gs(addr); }
-}
-
-pub fn get_user_gs_base() -> u64 {
-    let pid = current_pid();
-    RUN_QUEUE.lock().find_pid(pid).map(|t| t.user_gs_base).unwrap_or(0)
-}
-
-pub fn get_fs_base() -> u64 {
-    let pid = current_pid();
-    RUN_QUEUE.lock().find_pid(pid).map(|t| t.tls_base).unwrap_or(0)
-}
-
+/// `stay`: the caller's section around `new_as`. It ends when the new space is the task's and the old one is freed.
 pub fn replace_address_space(
+    stay: ksync::MustFinish,
     new_as: mm::vmm::AddressSpace,
     pt_root: usize,
     heap_start: usize,
@@ -10789,20 +11653,15 @@ pub fn replace_address_space(
             t.page_table    = pt_root;
             t.heap_start    = heap_start;
             t.heap_end      = heap_start;
-            // Reset the TLS base so the new program starts with a clean slate.
-            // The hardware register is zeroed in arch_execve_return, but ctx.tpidr_el0
-            // (AArch64) / ctx.fs_base (x86-64) holds the kernel-visible copy used by
-            // cpu_switch_to.  If a timer IRQ fires between eret and the new program's
-            // static_init, cpu_switch_to restores from ctx, overwriting the zeroed
-            // hardware register with the previous program's stale TLS pointer.
-            t.tls_base = 0;
-            t.user_gs_base = 0;
+            // The new program starts with a TLS base of 0 (Linux `start_thread`). The
+            // register is what counts: the next switch away from this task saves it
+            // over the copy in ctx. arch_execve_return zeroes tpidr_el0 on aarch64;
+            // on x86-64 the FS and GS bases are cleared here.
             slot::publish(t);
-            unsafe { arch_set_user_gs(0); }
             #[cfg(target_arch = "aarch64")]
             { t.ctx.tpidr_el0 = 0; }
             #[cfg(target_arch = "x86_64")]
-            { t.ctx.fs_base = 0; }
+            { t.ctx.fs_base = 0; t.ctx.gs_base = 0; context::set_current_gs_base(0); unsafe { core::arch::asm!("wrfsbase {}", in(reg) 0u64, options(nomem, nostack, preserves_flags)); } }
             // The TID-clear address belongs to the old image (Linux drops it
             // in `mm_release` on exec). Left in place, `exit` would write a
             // zero into whatever the new image put at that address; the new
@@ -10828,6 +11687,8 @@ pub fn replace_address_space(
         };
         (displaced, sole)
     };
+    // The process is the new image in all its parts.
+    exec_change_end(current_tgid());
 
     extern "C" {
         fn arch_execve_return(entry: usize, user_sp: usize) -> !;
@@ -10864,6 +11725,7 @@ pub fn replace_address_space(
             }
             drop(old);
         }
+        drop(stay);
         prof::stamp(54);
 
         // A non-canonical ELF entry would #GP the iretq in ring 0.
@@ -10970,6 +11832,36 @@ fn foreign_range_ok(a: &mm::vmm::AddressSpace, va: usize, len: usize, write: boo
     true
 }
 
+/// A look into an address space for the diagnostic listings, which hold RUN_QUEUE or run in an interrupt and so may not
+/// wait: None if the space is locked this moment or torn down. Without the lock the VMA table, and the frames that it
+/// names, can go away under the reader.
+struct AsPeek<'a>(&'a mm::vmm::AddressSpace);
+impl<'a> AsPeek<'a> {
+    fn new(a: &'a mm::vmm::AddressSpace) -> Option<AsPeek<'a>> {
+        if a.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { return None; }
+        let g = AsPeek(a);
+        if a.closed.load(Ordering::Acquire) { None } else { Some(g) }
+    }
+    fn u32_at(&self, va: usize) -> Option<u32> {
+        let mut b = [0u8; 4];
+        if self.0.read_user_buf(va, &mut b) { Some(u32::from_ne_bytes(b)) } else { None }
+    }
+    fn word_at(&self, va: usize) -> Option<usize> {
+        let mut b = [0u8; 8];
+        if self.0.read_user_buf(va, &mut b) { Some(usize::from_ne_bytes(b)) } else { None }
+    }
+}
+impl core::ops::Deref for AsPeek<'_> {
+    type Target = mm::vmm::AddressSpace;
+    fn deref(&self) -> &mm::vmm::AddressSpace { self.0 }
+}
+impl Drop for AsPeek<'_> {
+    fn drop(&mut self) {
+        self.0.lock_epoch.fetch_add(1, Ordering::Relaxed);
+        self.0.busy.store(false, Ordering::Release);
+    }
+}
+
 /// Copy `src` to user address `dst` of process `pid`. False = EFAULT.
 pub fn copy_to_task(pid: Pid, dst: usize, src: &[u8]) -> bool {
     if src.is_empty() { return true; }
@@ -11017,6 +11909,11 @@ pub fn register_session_leader_exit_hook(hook: fn(u32)) {
     SESSION_LEADER_EXIT_HOOK.store(hook as *mut (), Ordering::Release);
 }
 
+/// `hook(tid)` closes the descriptor table that only `tid` has, if any.
+pub fn register_own_table_hook(hook: fn(u32)) {
+    OWN_TABLE_HOOK.store(hook as *mut (), Ordering::Release);
+}
+
 pub fn register_task_exit_hook(hook: fn(u32)) {
     TASK_EXIT_HOOK.store(hook as *mut (), Ordering::Release);
 }
@@ -11033,6 +11930,13 @@ pub fn register_task_exit_hook(hook: fn(u32)) {
 /// the context the `EXIT` syscall already calls `vfs_close_all_current()` from.
 pub fn register_exit_teardown_hook(hook: fn(u32)) {
     EXIT_TEARDOWN_HOOK.store(hook as *mut (), Ordering::Release);
+}
+
+/// Register what a thread group's killer (exit_group, a fatal signal, execve) runs once every other thread of the group is
+/// gone: `hook(tgid)` releases what those threads held by themselves and could not give back. It runs in the killer's
+/// context and may sleep.
+pub fn register_group_settled_hook(hook: fn(u32)) {
+    GROUP_SETTLED_HOOK.store(hook as *mut (), Ordering::Release);
 }
 
 /// Write the current task's executable path to the raw UART as ` (<path>)`
@@ -11126,24 +12030,25 @@ pub(crate) fn klog_line(args: core::fmt::Arguments) {
 /// absolute path here (keyed by the calling task); the VFS then re-dispatches
 /// the operation on that path (Linux: `/var/run -> /run`).
 pub const LINK_REDIRECT_ERR: i32 = -4101;
-static LINK_REDIRECT: spin::Mutex<alloc::vec::Vec<(u32, alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>> =
+static LINK_REDIRECT: spin::Mutex<alloc::vec::Vec<(u32, alloc::vec::Vec<u8>, alloc::vec::Vec<u8>, u32)>> =
     spin::Mutex::new(alloc::vec::Vec::new());
 
 /// `walked` is the path the server was resolving (a create's parent, say),
 /// `to` where its symlink resolution led; the caller appends whatever tail of
-/// its own path `walked` did not cover.
-pub fn link_redirect_set(walked: &[u8], to: &[u8]) {
+/// its own path `walked` did not cover. `links`: how many the whole walk has
+/// followed up to there.
+pub fn link_redirect_set(walked: &[u8], to: &[u8], links: u32) {
     let me = current_pid();
     let mut t = LINK_REDIRECT.lock();
     t.retain(|e| e.0 != me);
-    t.push((me, walked.to_vec(), to.to_vec()));
+    t.push((me, walked.to_vec(), to.to_vec(), links));
 }
 
-/// (walked, to) of this task's pending redirect.
-pub fn link_redirect_take() -> Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)> {
+/// (walked, to, links) of this task's pending redirect.
+pub fn link_redirect_take() -> Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>, u32)> {
     let me = current_pid();
     let mut t = LINK_REDIRECT.lock();
     let i = t.iter().position(|e| e.0 == me)?;
     let e = t.swap_remove(i);
-    Some((e.1, e.2))
+    Some((e.1, e.2, e.3))
 }

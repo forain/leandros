@@ -479,6 +479,84 @@ mod tests {
         assert_eq!(fw_validate(&[act(FW_PHY_SKIPN, 5, 0)]), Err("skip out of range"));
     }
 
+    /// Ethernet frame with an IPv4 or IPv6 header and `l4` as its payload.
+    fn ip_frame(v6: bool, vlan: bool, proto: u8, l4: &[u8]) -> Vec<u8> {
+        let mut f = vec![0x02u8; 12];
+        if vlan { f.extend([0x81, 0x00, 0x00, 0x05]); }
+        if v6 {
+            f.extend([0x86, 0xdd]);
+            let mut h = [0u8; 40];
+            h[0] = 0x60;
+            h[6] = proto;
+            f.extend(h);
+        } else {
+            f.extend([0x08, 0x00]);
+            let mut h = [0u8; 20];
+            h[0] = 0x45;
+            h[9] = proto;
+            f.extend(h);
+        }
+        f.extend(l4);
+        f
+    }
+    fn udp(dport: u16, total: usize) -> Vec<u8> {
+        let mut d = vec![0u8; total];
+        if total >= 4 { d[2..4].copy_from_slice(&dport.to_be_bytes()); }
+        d
+    }
+
+    #[test]
+    fn tx_padding_matches_rtl_quirk_packet_padto() {
+        // Every chip: the Ethernet minimum, and nothing above it.
+        for ver in [17, 34, 46, 63] {
+            assert_eq!(tx_padto(ver, &[0u8; 14]), 60);
+            assert_eq!(tx_padto(ver, &[0u8; 60]), 60);
+            assert_eq!(tx_padto(ver, &[0u8; 1514]), 1514);
+        }
+        for port in [319u16, 320] {
+            for (v6, vlan, l4) in [(false, false, 34), (false, true, 38), (true, false, 54), (true, true, 58)] {
+                // A PTP datagram shorter than 47 bytes grows to 47.
+                let f = ip_frame(v6, vlan, 17, &udp(port, 30));
+                assert_eq!(tx_padto(63, &f), l4 + 47);
+                assert_eq!(tx_padto(61, &f), l4 + 47);
+                // Not on other chips, and not when it is long enough.
+                assert_eq!(tx_padto(46, &f), f.len().max(60));
+                assert_eq!(tx_padto(64, &f), f.len().max(60));
+                let g = ip_frame(v6, vlan, 17, &udp(port, 47));
+                assert_eq!(tx_padto(63, &g), g.len());
+            }
+        }
+        // Other ports and protocols are left alone.
+        let f = ip_frame(true, false, 17, &udp(53, 30));
+        assert_eq!(tx_padto(63, &f), f.len());
+        let f = ip_frame(true, false, 6, &udp(319, 30));
+        assert_eq!(tx_padto(63, &f), f.len());
+        // A datagram cut inside its header is padded to a whole header.
+        let f = ip_frame(true, false, 17, &udp(319, 3));
+        assert_eq!(tx_padto(63, &f), 54 + 8);
+        // Cut-off and nonsense headers never index past the frame.
+        let f = ip_frame(false, true, 17, &udp(319, 30));
+        for n in 0..f.len() { assert!(tx_padto(63, &f[..n]) >= n.max(60)); }
+        let mut bad = f.clone();
+        for b in 0..=255u8 { bad[18] = b; assert!(tx_padto(63, &bad) >= bad.len()); }
+    }
+
+    /// The module autoloads for every PCI id the driver itself accepts.
+    #[test]
+    fn module_aliases_cover_the_driver_ids() {
+        let hex_after = |src: &str, pat: &str| -> Vec<u16> {
+            src.match_indices(pat).map(|(i, _)| u16::from_str_radix(&src[i + pat.len()..i + pat.len() + 4], 16).unwrap()).collect()
+        };
+        let drv = include_str!("../../src/r8169.rs");
+        let table = drv.lines().find(|l| l.starts_with("const IDS:")).unwrap();
+        let mut ids = hex_after(table, "(0x");
+        let mut aliases = hex_after(include_str!("../../../modules/r8169/src/lib.rs"), "kmod_rt::pci(0x10ec, 0x");
+        ids.sort();
+        aliases.sort();
+        assert!(ids.contains(&0x8125) && ids.len() >= 6);
+        assert_eq!(ids, aliases);
+    }
+
     #[test]
     fn phystatus_and_mac() {
         assert_eq!(decode_phystatus(0x13), (true, 1000, true));

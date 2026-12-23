@@ -8,9 +8,20 @@ use super::*;
 // ---- sched ----
 #[inline(always)] pub fn tgid_of(pid: u32) -> u32 { sched::tgid_of(pid) }
 #[inline(always)] pub fn monotonic_ns() -> u64 { sched::monotonic_ns() }
+/// At the rate of the counter, whatever adjtimex does.
+#[inline(always)] pub fn monotonic_raw_ns() -> u64 { sched::monotonic_raw_ns() }
 #[inline(always)] pub fn realtime_ns() -> u64 { sched::realtime_ns() }
-#[inline(always)] pub fn preempt_check() { sched::preempt_check() }
-#[inline(always)] pub fn has_deliverable_signal() -> bool { sched::signal::has_deliverable_signal() }
+#[inline(always)] pub fn preempt_check() { sched::preempt_check_vcpu() }
+/// Linux `signal_pending()`: a deliverable signal, the exit of the thread group, or a group stop. A thread inside
+/// [`must_finish`] is neither reaped nor stopped in place, so every wait and loop here has to end on all three.
+#[inline(always)] pub fn signal_pending() -> bool { sched::signal::has_deliverable_signal() || sched::signal::stop_or_exit_pending() }
+/// Linux `fatal_signal_pending()`: SIGKILL or the exit of the thread group. No lock while the thread has no signal work.
+#[inline(always)] pub fn fatal_signal_pending() -> bool { sched::signal::fatal_signal_pending_fast() }
+/// Root on the host (CAP_SYS_ADMIN outside any user namespace): /dev/kvm itself is open to every user.
+#[inline(always)] pub fn host_admin() -> bool { sched::caps::host_capable(21) }
+/// Begin / end a section that must run to its end: a kill of the group waits for it instead of throwing the kernel stack
+/// away with the references and locks on it.
+#[inline(always)] pub fn must_finish(on: bool) { if on { sched::ksync::must_finish_begin() } else { sched::ksync::must_finish_end() } }
 #[inline(always)] pub unsafe fn cpu_id() -> usize { unsafe { sched::cpu_id() } }
 #[inline(always)] pub fn set_vcpu_in_guest(in_guest: bool) {
     sched::set_current_vcpu_mode(if in_guest { sched::task::VCPU_IN_GUEST } else { sched::task::VCPU_OUTSIDE })
@@ -20,7 +31,7 @@ use super::*;
 #[inline(always)] pub fn block_on_poll_cancel() { sched::block_on_poll_cancel() }
 #[inline(always)] pub fn wake_poll_tagged(tag: u64) { sched::wake_poll_tagged(tag) }
 #[inline(always)] pub fn yield_now(reason: &str) { sched::yield_now(reason) }
-#[inline(always)] pub fn prefault_user_page(hva: usize) { sched::prefault_user_page(hva); }
+#[inline(always)] pub fn prefault_user_page(hva: usize, write: bool) -> bool { sched::prefault_user_page_for(hva, write) }
 #[inline(always)] pub fn set_kick_hook(f: fn(usize)) { sched::set_kvm_kick_hook(f) }
 #[inline(always)] pub fn irq_save() -> usize { sched::ksync::irq_save() }
 #[inline(always)] pub fn irq_restore(flags: usize) { sched::ksync::irq_restore(flags) }
@@ -30,6 +41,7 @@ use super::*;
 // ---- address space (closures flattened) ----
 /// Page-table root of the current address space (`None` = no address space).
 #[inline(always)] pub fn as_root() -> Option<usize> { sched::with_current_address_space(|a| a.root()) }
+#[inline(always)] pub fn as_id() -> Option<u64> { sched::with_current_address_space(|a| a.id) }
 
 pub const PIN_OK: u8 = 0;
 pub const PIN_BAD: u8 = 1;
@@ -84,6 +96,8 @@ pub mod x86 {
     #[inline(always)] pub fn ibpb_exit_count() -> u64 { svm::ibpb_exit_count() }
     #[inline(always)] pub fn kick(cpu: usize) { svm::kick(cpu) }
     #[inline(always)] pub fn arm_deadline(ns: u64) { arch_x86_64::timer::arm_deadline(ns) }
+    /// The TSCs of all CPUs are one clock.
+    #[inline(always)] pub fn tsc_coherent() -> bool { arch_x86_64::timer::tsc_coherent() }
     #[inline(always)]
     pub unsafe fn run(hw: &mut svm::HwVcpu, check: bool, abort: Option<&dyn Fn() -> bool>) -> Result<svm::RunOut, svm::RunErr> {
         unsafe { svm::run(hw, check, abort) }
@@ -129,6 +143,7 @@ pub mod a64 {
     #[inline(always)] pub unsafe fn tlbi_ipa(vttbr: u64, ipa: u64) { unsafe { akvm::tlb::tlbi_ipa(vttbr, ipa) } }
     #[inline(always)] pub unsafe fn tlbi_range(vttbr: u64, ipa: u64, len: u64) { unsafe { akvm::tlb::tlbi_range(vttbr, ipa, len) } }
     #[inline(always)] pub unsafe fn tlbi_vmid(vttbr: u64) { unsafe { akvm::tlb::tlbi_vmid(vttbr) } }
+    #[inline(always)] pub unsafe fn tlbi_local_vcpu(vttbr: u64) { unsafe { akvm::tlb::tlbi_local_vcpu(vttbr) } }
     #[inline(always)] pub fn bhb_init() -> ::kvm::bhb::Mitigation { akvm::bhb::init() }
     #[inline(always)] pub fn gich_va() -> usize { akvm::vgic_hw::gich_va() }
     #[inline(always)] pub fn set_gich_va(va: usize) { akvm::vgic_hw::set_gich_va(va) }

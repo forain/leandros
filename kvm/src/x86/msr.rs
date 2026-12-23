@@ -135,6 +135,8 @@ pub struct MsrFeatures {
     pub virt_ssbd: bool,
     pub arch_cap: bool,
     pub rdtscp: bool,
+    /// SPEC_CTRL bits the host CPU has (`limit_to_host`): userspace may set them whatever the guest's CPUID says.
+    pub host_spec: u64,
     /// MAXPHYADDR the guest sees (Fn8000_0008 EAX[7:0]).
     pub phys_bits: u8,
 }
@@ -162,6 +164,18 @@ impl MsrFeatures {
             m.virt_ssbd = e.ebx & (1 << 25) != 0;
         }
         m
+    }
+
+    /// Drop the speculation controls the host CPU does not have (`ebx` = the host's Fn8000_0008 EBX).
+    pub fn limit_to_host(&mut self, ebx: u32) {
+        self.ibpb &= ebx & (1 << 12) != 0;
+        self.ibrs &= ebx & (1 << 14) != 0;
+        self.stibp &= ebx & (1 << 15) != 0;
+        self.ssbd &= ebx & (1 << 24) != 0;
+        self.psfd &= ebx & (1 << 28) != 0;
+        self.virt_ssbd &= ebx & (1 << 24) != 0; // the host turns it into SPEC_CTRL.SSBD
+        self.host_spec = [(14, SPEC_CTRL_IBRS), (15, SPEC_CTRL_STIBP), (24, SPEC_CTRL_SSBD), (28, SPEC_CTRL_PSFD)].iter()
+            .fold(0, |m, &(b, v)| if ebx & (1 << b) != 0 { m | v } else { m });
     }
 
     fn spec_ctrl_mask(&self) -> u64 {
@@ -257,6 +271,16 @@ impl MsrFile {
         match idx { 0x250 => Some(0), 0x258 => Some(1), 0x259 => Some(2), 0x268..=0x26f => Some(3 + (idx - 0x268) as usize), _ => None }
     }
 
+    /// KVM_GET_MSRS. As on Linux it does not depend on the guest's CPUID for the speculation controls: QEMU saves every MSR
+    /// of the index list and stops with an assertion on one that fails.
+    pub fn read_host(&self, idx: u32, f: &MsrFeatures) -> Result<u64, MsrErr> {
+        match idx {
+            MSR_SPEC_CTRL => Ok(self.spec_ctrl),
+            MSR_VIRT_SPEC_CTRL => Ok(self.virt_spec_ctrl),
+            _ => self.read(idx, f),
+        }
+    }
+
     pub fn read(&self, idx: u32, f: &MsrFeatures) -> Result<u64, MsrErr> {
         if let Some(r) = route(idx) { return Err(MsrErr::Elsewhere(r)); }
         if is_pmu_raz_wi(idx) { return Ok(0); }
@@ -291,12 +315,12 @@ impl MsrFile {
         if is_pmu_raz_wi(idx) { return Ok(Effect::None); }
         match idx {
             MSR_PATCH_LEVEL => { if host_initiated { self.patch_level = v; } }
-            MSR_SPEC_CTRL if f.spec_ctrl_mask() != 0 => {
-                if v & !f.spec_ctrl_mask() != 0 { return Err(MsrErr::Gp); }
+            MSR_SPEC_CTRL if f.spec_ctrl_mask() != 0 || host_initiated => {
+                if v & !(f.spec_ctrl_mask() | if host_initiated { f.host_spec } else { 0 }) != 0 { return Err(MsrErr::Gp); }
                 self.spec_ctrl = v;
             }
-            MSR_VIRT_SPEC_CTRL if f.virt_ssbd => {
-                if v & !SPEC_CTRL_SSBD != 0 { return Err(MsrErr::Gp); }
+            MSR_VIRT_SPEC_CTRL if f.virt_ssbd || host_initiated => {
+                if v & !(if f.virt_ssbd { SPEC_CTRL_SSBD } else { f.host_spec & SPEC_CTRL_SSBD }) != 0 { return Err(MsrErr::Gp); }
                 self.virt_spec_ctrl = v;
             }
             MSR_PRED_CMD if f.ibpb => {

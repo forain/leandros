@@ -214,8 +214,8 @@ unsafe fn early_quiesce_one(pci: &PciDevice) {
 /// BIOS handoff, halt, HCRST on the controller mapped at `base`. Returns
 /// what was done (for the log line).
 unsafe fn early_halt_reset(base: usize, len: usize) -> &'static str {
-    let r = |off: usize| core::ptr::read_volatile((base + off) as *const u32);
-    let w = |off: usize, v: u32| core::ptr::write_volatile((base + off) as *mut u32, v);
+    let r = |off: usize| mmio_r32(base + off);
+    let w = |off: usize, v: u32| mmio_w32(base + off, v);
     let cap = r(0);
     if cap == 0xFFFF_FFFF { return "no response (all-ones), bus mastering off"; }
     let op = (cap & 0xFF) as usize;
@@ -572,14 +572,18 @@ fn early_line(args: core::fmt::Arguments) {
 ///   1 s, then USBLEGCTLSTS = 0 (`ehci_bios_handoff`).
 /// Does not halt or reset anything (the xHCI driver does that at probe) and
 /// never changes bus mastering. Legacy config-space access (0xCF8/0xCFC),
-/// every bus; nothing is allocated. With Fast Boot OFF an HP EliteBook's
+/// every bus (in a VM with one root bus those that exist, `pci::init_root_buses`); nothing is allocated. With Fast Boot OFF an HP EliteBook's
 /// firmware enumerates USB fully and keeps legacy keyboard/storage
 /// emulation in SMM until this point; with Fast Boot ON it skips USB, so the
 /// handoff is a no-op there (BIOS-owned clear).
 #[cfg(target_arch = "x86_64")]
 pub fn early_handoff_all() {
     let mut seen = 0u32;
+    // With one root bus only the buses a bridge leads to: such a bus is always higher than the bridge's own.
+    let mut walk = [!crate::pci::single_root(); 256];
+    walk[0] = true;
     for bus in 0..=255u8 {
+        if !walk[bus as usize] { continue; }
         for dev in 0..32u8 {
             let id0 = unsafe { pci_read_config_32(bus, dev, 0, 0) };
             if id0 & 0xFFFF == 0xFFFF { continue; }
@@ -588,6 +592,7 @@ pub fn early_handoff_all() {
             for func in 0..nf {
                 let id = unsafe { pci_read_config_32(bus, dev, func, 0) };
                 if id & 0xFFFF == 0xFFFF { continue; }
+                if let Some(b) = crate::pci::bus_behind(bus, dev, func) { walk[b as usize] = true; }
                 let cc = unsafe { pci_read_config_32(bus, dev, func, 0x08) } >> 8;
                 match cc {
                     0x0C0330 => { seen += 1; unsafe { early_xhci_handoff(bus, dev, func) } }

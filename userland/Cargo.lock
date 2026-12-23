@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "abitest"
+version = "0.1.0"
+
+[[package]]
 name = "amdfaketest"
 version = "0.1.0"
 
@@ -154,6 +158,7 @@ name = "kmodtools"
 version = "0.1.0"
 dependencies = [
  "leandros-libc",
+ "modconf",
 ]
 
 [[package]]
@@ -187,6 +192,7 @@ version = "0.1.0"
 dependencies = [
  "ipc",
  "libm",
+ "mntopts",
 ]
 
 [[package]]
@@ -209,6 +215,12 @@ version = "0.1.0"
 dependencies = [
  "leandros-libc",
 ]
+
+[[package]]
+name = "libc"
+version = "0.2.192"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libm"
@@ -254,6 +266,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "membartest"
+version = "0.1.0"
+
+[[package]]
 name = "memfstest"
 version = "0.1.0"
 dependencies = [
@@ -279,6 +295,14 @@ name = "mmapbench"
 version = "0.1.0"
 
 [[package]]
+name = "mntopts"
+version = "0.1.0"
+
+[[package]]
+name = "modconf"
+version = "0.1.0"
+
+[[package]]
 name = "mount"
 version = "0.1.0"
 dependencies = [
@@ -300,6 +324,13 @@ dependencies = [
 [[package]]
 name = "netctl-abi"
 version = "0.1.0"
+
+[[package]]
+name = "nettest"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "pcachetest"
@@ -404,6 +435,10 @@ name = "strtest"
 version = "0.1.0"
 
 [[package]]
+name = "sysvtest"
+version = "0.1.0"
+
+[[package]]
 name = "timertest"
 version = "0.1.0"
 
@@ -442,6 +477,10 @@ dependencies = [
 
 [[package]]
 name = "v3dbocnt"
+version = "0.1.0"
+
+[[package]]
+name = "v3dcputest"
 version = "0.1.0"
 
 [[package]]

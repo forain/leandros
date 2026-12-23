@@ -1,7 +1,7 @@
 //! `rxcheck.rs`: ports of a frame, neighbour discovery messages, domain lists.
 
 use crate::frames;
-use crate::rxcheck::{domain_list, l4_ports, nd_message};
+use crate::rxcheck::{domain_list, from_itself, l4_ports, nd_message};
 
 fn ip4(ihl: u8, proto: u8, frag: u16, l4: &[u8]) -> Vec<u8> {
     let mut f = vec![0u8; 14 + ihl as usize * 4];
@@ -77,4 +77,52 @@ fn domain_lists() {
     for n in 0..l.len() { assert!(domain_list(&l[..n], 8).len() <= 1); }
     assert!(domain_list(&[64, b'a'], 8).is_empty());
     assert!(domain_list(&[0xc0, 0x0c], 8).is_empty());
+}
+
+/// Packets that name a loopback address, or an own one as the source, are no other host's.
+#[test]
+fn sources_of_this_host() {
+    let own4 = [[192, 168, 1, 2], [10, 88, 0, 1], [0, 0, 0, 0]];
+    let v4 = |src: [u8; 4], dst: [u8; 4]| {
+        let mut f = ip4(5, 17, 0, &[0; 8]);
+        f[26..30].copy_from_slice(&src);
+        f[30..34].copy_from_slice(&dst);
+        f
+    };
+    let me = own4[0];
+    for (src, dst, refused) in [
+        (me, me, true), (own4[1], me, true), ([127, 0, 0, 1], me, true), ([127, 9, 9, 9], me, true),
+        ([192, 168, 1, 3], [127, 0, 0, 1], true), (me, [224, 0, 0, 251], true),
+        ([192, 168, 1, 3], me, false), ([192, 168, 1, 3], own4[1], false), ([128, 0, 0, 1], me, false),
+        ([0, 0, 0, 0], [255, 255, 255, 255], false), // DHCP
+    ] {
+        let f = v4(src, dst);
+        assert_eq!(from_itself(&f, &own4, &[]), refused, "{src:?} {dst:?}");
+        for n in 0..34 { assert!(!from_itself(&f[..n], &own4, &[])); }
+    }
+    let a6 = |last: u8| { let mut a = [0u8; 16]; a[0] = 0xfe; a[1] = 0x80; a[15] = last; a };
+    let mut lo = [0u8; 16];
+    lo[15] = 1;
+    let v6 = |src: [u8; 16], dst: [u8; 16], next: u8, hop: u8| {
+        let mut f = vec![0u8; 54];
+        f[12] = 0x86; f[13] = 0xdd; f[14] = 0x60; f[20] = next; f[21] = hop;
+        f[22..38].copy_from_slice(&src);
+        f[38..54].copy_from_slice(&dst);
+        f
+    };
+    let own6 = [a6(1), a6(2)];
+    for (src, dst, next, hop, refused) in [
+        (lo, a6(1), 17, 64, true), (a6(9), lo, 17, 64, true), (lo, a6(1), 58, 255, true),
+        (a6(1), a6(1), 6, 64, true), (a6(2), a6(1), 58, 64, true),
+        (a6(1), a6(1), 58, 255, false), // a neighbour advertisement for an address both hold
+        (a6(9), a6(1), 6, 64, false), ([0; 16], a6(1), 58, 255, false),
+    ] {
+        let f = v6(src, dst, next, hop);
+        assert_eq!(from_itself(&f, &own4, &own6), refused, "{src:x?} {dst:x?} {next}");
+        for n in 0..54 { assert!(!from_itself(&f[..n], &own4, &own6)); }
+    }
+    // ARP is not looked at.
+    let mut arp = v4(me, me);
+    arp[13] = 6;
+    assert!(!from_itself(&arp, &own4, &own6));
 }

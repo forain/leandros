@@ -1,8 +1,8 @@
 # lane/futexsig — FUTEX_WAIT vs signals (2026-09-27)
 
 Branch `lane/futexsig` from `origin/lane/sigmisc` 8183717. Mac worktree `~/code/leandros-futexsig` (aarch64/HVF),
-desktop worktree `/run/media/forain/samsung970pro512/leandros-siblings/leandros-futexsig` (x86_64/KVM).
-Scratch on the desktop: `/run/media/forain/samsung970pro512/futexsig-tmp/` (x1/x2 test runs, s1..s5 sessions).
+desktop worktree `/mnt/disk/leandros-siblings/leandros-futexsig` (x86_64/KVM).
+Scratch on the desktop: `/mnt/disk/futexsig-tmp/` (x1/x2 test runs, s1..s5 sessions).
 
 ## Verdict: the "SA_RESTART lost under load" premise is REFUTED. Two real futex bugs found near it and FIXED.
 

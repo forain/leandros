@@ -18,14 +18,13 @@
  * tablet: absolute ABS 0..32767 + BTN_LEFT, no INPUT_PROP_DIRECT, hence
  * ID_INPUT_MOUSE) are always present. A drm-only monitor never fires.
  *
- * SYSPATH CONTRACT (matches the plan's future synthetic sysfs):
+ * SYSPATH CONTRACT (paths of the kernel's sysfs, except the platform GPU):
  *   /sys/class/drm/<name>    for drm nodes   (e.g. /sys/class/drm/card0)
  *   /sys/class/input/<name>  for input nodes (e.g. /sys/class/input/event0)
  *   Parent input devices live at /sys/class/input/input<N>; the drm nodes'
  *   parent is a synthetic platform GPU at /sys/devices/platform/gpu.
- * When the kernel grows a real read-only synthetic sysfs, replace the static
- * table below with a directory scan of /sys/class/{drm,input}; every getter
- * here already keys off these exact paths.
+ * The kernel serves a real sysfs now (servers/sysfs). Only backlight devices are
+ * scanned from it here; the drm nodes still come from the static table below.
  *
  * DERIVATION OF THE IMPORT SET (documented in NOTES.md):
  *   - libinput 1.27.1  (src tree)  grep 'udev_[a-z_]+'  (real libudev calls only)

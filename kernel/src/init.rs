@@ -23,6 +23,8 @@ fn task_exit_cleanup(pid: u32) {
     ipc::port::release_by_owner(pid);
     evdev_server::release_pid(pid);
     vfs_server::mnt::callctx_exit(pid);
+    vfs_server::lock_waiter_gone(pid);
+    crate::loopdisk::task_gone(pid);
 }
 
 /// The main entry point for the kernel's init task.
@@ -37,6 +39,29 @@ fn nvme_ident(d: &drivers::blockdev::DiskDesc) -> Option<vfs_server::block::Disk
         model: i.model, mlen: i.mlen, serial: i.serial, slen: i.slen,
         ebs: i.ebs, elen: i.elen, amzn: i.amzn, nsid,
     })
+}
+
+/// A write to `/sys/.../remove` of a USB device (`sysfs_server::usb::remove_attr`): commit the write caches of the disks on
+/// it, as Linux does when a drive that still answers leaves, then have the hot-plug thread detach it and wait for that.
+fn usb_remove(bus: u8, port: u8, route: u32, address: u8) -> i32 {
+    let mut at = alloc::format!("platform/usb{bus}/{bus}-{port}");
+    let mut r = route;
+    while r & 0xF != 0 { at.push_str(&alloc::format!(".{}", r & 0xF)); r >>= 4; }
+    for i in (0..drivers::blkdev::device_count()).filter_map(drivers::blkdev::id_at) {
+        let on_it = drivers::blkdev::describe(i).is_some_and(|d| d.parent.is_none()
+            && d.sys_parent.strip_prefix(at.as_str()).is_some_and(|x| x.starts_with(['/', '.'])));
+        if on_it { drivers::blkdev::flush(i); }
+    }
+    while !usb::request_remove(bus, port, route, address) {
+        if sched::has_deliverable_signal() { return -4; }
+        sched::kthread::msleep(50);
+    }
+    // Longer only while a request on the drive hangs: the removal goes on without the caller then.
+    for _ in 0..1500 {
+        if !usb::remove_pending(bus, port, route, address) || sched::has_deliverable_signal() { break; }
+        sched::kthread::msleep(20);
+    }
+    0
 }
 
 pub fn init_task_main(boot_info: &boot::BootInfo) {
@@ -101,8 +126,6 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         }
     }
     crate::fstype::init();
-    #[cfg(feature = "drv-fuse-fs")]
-    fuse_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     f2fs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     memfs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     // /dev is a memfs instance (docs/design/devtmpfs.md).
@@ -112,6 +135,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         if r != 0 { panic!("devtmpfs: mounting /dev on memfs failed (rc={}); refusing to boot with a degraded /dev", r); }
         serial_print_str("[INIT] devtmpfs on memfs\n");
     }
+    // tmpfs.builtin=: /tmp, /dev/shm and /run on memfs instances (docs/design/fscore-memfs.md).
+    if crate::syscall::mount_builtin_tmpfs() != 0 { serial_print_str("[INIT] built-in tmpfs trees on memfs\n"); }
     #[cfg(feature = "drv-fuse-fs")]
     if let Some(p) = fuse_server::init(0) {
         serial_print_str("[INIT] fuse server port: ");
@@ -207,10 +232,12 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // backend crosses the boundary as this vtable — the same shape the DRM
     // dmabuf hook uses. Registered here because this crate is the one place
     // that already depends on both.
-    // procfs: partial synth mount at /proc (families moved off the VFS intercepts; procfs.synth=0 leaves it all to the old path).
-    procfs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
+    // procfs: partial synth mount at /proc (families moved off the VFS intercepts).
     if procfs_server::mount() != 0 { serial_print_str("[procfs] mount failed\n"); }
     mm::kstack::set_trace(crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|w| w == "kstack.trace=1")));
+    if crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|w| w == "memcg=1")) && !sched::memcg_init() {
+        serial_print_str("[memcg] no memory for the page table of the accounting: memory.max is not enforced\n");
+    }
     // sysfs: the synthetic tree (fscore::synth) at /sys, replacing the staged-on-disk skeleton.
     {
         sysfs_server::kern::TEST_ATTR.store(crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|w| w == "sysfs.test=1")), core::sync::atomic::Ordering::Relaxed);
@@ -262,11 +289,13 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         serial_print_str("\n");
     }
     static DISK_OPS: vfs_server::block::DiskOps = vfs_server::block::DiskOps {
-        disk_count: || drivers::blkdev::device_count(),
+        disk_slots: || drivers::blkdev::device_count(),
+        disk_at: |slot| drivers::blkdev::id_at(slot),
         // Names, parents and sizes straight from the registry (no I/O): the
         // VFS mirrors every disk and kernel-scanned partition, including ones
         // a USB disk registers long after boot.
-        describe: |i| drivers::blkdev::describe(i).map(|d| vfs_server::block::DiskInfo {
+        // (Not a mounted loop device: that has its node.)
+        describe: |i| drivers::blkdev::describe(i).filter(|d| d.class != "loop").map(|d| vfs_server::block::DiskInfo {
             name: d.name,
             nlen: d.nlen,
             parent: d.parent,
@@ -284,8 +313,10 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
             gone: d.gone,
             special: d.special,
             ident: nvme_ident(&d),
+            sys_parent: d.sys_parent,
+            product: d.product,
         }),
-        removed_gen: || drivers::blkdev::removed_generation(),
+        registry_gen: || drivers::blkdev::registry_generation(),
         busy: |i| drivers::blkdev::busy_range(i),
         busy_hits: |i, off, len| drivers::blkdev::busy_hits(i, off, len),
         part_add: |i, pno, start, bytes| drivers::blkdev::part_add(i, pno, start, bytes).is_ok(),
@@ -294,6 +325,18 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         part_mounted: |i, pno| drivers::blkdev::part_indices(i).into_iter().any(|x| {
             (pno == 0 || drivers::blkdev::describe(x).map_or(false, |d| d.pno == pno)) && (f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x))
         }),
+        mounted_hits: |i, off, len| core::iter::once(i).chain(drivers::blkdev::part_indices(i)).any(|x| {
+            drivers::blkdev::describe(x).map_or(false, |d| off < d.start_bytes.saturating_add(d.bytes) && d.start_bytes < off.saturating_add(len))
+                && (f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x))
+        }),
+        start_stop: |i, cdb| {
+            let Some(op) = drivers::blockdev::start_stop_op(&cdb) else { return -25 };
+            let _claim = if op & 1 == 0 { match drivers::blkdev::claim_eject(i) { Some(c) => Some(c), None => return -16 } } else { None };
+            let mounted = |x: usize| f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x);
+            // Linux lets a disk go with its mounts (only a CD drive answers EBUSY); here nothing is lost by accident.
+            if op & 1 == 0 && (drivers::blkdev::busy_range(i).is_some() || mounted(i) || drivers::blkdev::part_indices(i).into_iter().any(mounted)) { return -16; }
+            drivers::blkdev::start_stop(i, op)
+        },
         read_blocks: |i, blk, buf| drivers::blkdev::read_blocks(i, blk, buf),
         write_block: |i, blk, buf| match <&[u8; 4096]>::try_from(buf) {
             Ok(b) => drivers::blkdev::write_block(i, blk, b),
@@ -309,6 +352,20 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         flush: |i| drivers::blkdev::flush(i),
         io_stats: |i| drivers::blkdev::io_stats(i),
         io_merges: |i| drivers::blkdev::io_write_merges(i),
+        io_discards: |i| drivers::blkdev::io_discards(i),
+        discard_info: |i| drivers::blkdev::discard_info(i),
+        discard: |i, off, len, allowed| {
+            use drivers::blockdev::{BlkErr, RawWriteErr as E};
+            match drivers::blkdev::raw_discard(i, off, len, allowed) {
+                Ok(()) => 0,
+                Err(E::Io(BlkErr::Unsupported)) => -95,
+                Err(E::ReadOnly | E::Io(BlkErr::ReadOnly)) => -1,
+                Err(E::Fenced) => -16,
+                Err(E::Unaligned | E::OutOfRange) => -22,
+                Err(E::NoDevice | E::Io(BlkErr::NoDevice)) => -6,
+                Err(_) => -5,
+            }
+        },
         set_rw: |i| match drivers::blkdev::describe(i) {
             Some(d) if d.class == "nvme" && d.parent.is_none() =>
                 core::str::from_utf8(&d.name[..d.nlen as usize])
@@ -317,6 +374,9 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
             // (granted) card, so BLKWRWIN may open a window there (window-only).
             #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
             Some(d) if d.class == "mmcblk" && d.parent.is_none() => drivers::sdhci::window_grantable(),
+            // The SDHCI module exposes the whole card only when it is LeandrOS's own.
+            #[cfg(not(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci")))]
+            Some(d) if d.class == "mmcblk" && d.parent.is_none() => true,
             _ => false,
         },
         set_ro: |i| match drivers::blkdev::describe(i) {
@@ -327,6 +387,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         },
     };
     vfs_server::block::init(&DISK_OPS);
+    vfs_server::alias::MAPPED.call_once(|| |id| crate::syscall::mapped_through(u16::MAX, id));
+    vfs_server::mnt::MAPPED.call_once(|| crate::syscall::mapped_in_ns);
 
     // ── USB ───────────────────────────────────────────────────────────────────
     usb::xhci::isoch::set_cmdline(crate::boot_cmdline().unwrap_or(""));
@@ -342,8 +404,9 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     sysfs_server::usb::set_source(|| usb::devices().into_iter().map(|d| sysfs_server::usb::Dev {
         bus: d.bus, port: d.port, route: d.route, address: d.address, vendor: d.vendor, product: d.product,
         speed_mbps: match d.speed { 2 => "1.5", 1 => "12", 3 => "480", 4 => "5000", 5 => "10000", _ => "unknown" },
-        class: d.class, manufacturer: d.manufacturer, product_name: d.product_name,
+        class: d.class, manufacturer: d.manufacturer, product_name: d.product_name, storage: d.mass_storage.then_some(d.interface),
     }).collect());
+    sysfs_server::usb::set_remover(usb_remove);
     drivers::usb_hcd::init();
     // USB Bluetooth (btusb + Intel firmware): a kthread that registers
     // /dev/hci0 once the controller is set up ([btusb] lines).
@@ -373,6 +436,13 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     arch_x86_64::psmouse::init();
     vfs_server::set_kernel_cmdline(crate::boot_cmdline().unwrap_or("")); // /proc/cmdline
     vfs_server::set_proc_pcipm(drivers::pci::pm_report); // /proc/pcipm
+    vfs_server::set_kernel_obj_count(|| (crate::syscall::epoll_live(), memfs_server::anon_live())); // /proc/kobjcount
+    vfs_server::set_kobj_extra(|w| { // /proc/kobjcount: USB and GPU objects
+        let _ = write!(w, "usb_dev {}\n", usb::device_count());
+        crate::kmod::exports::usb_counts(w);
+        let (ctxs, objs, handles) = drivers::drm_device_interface::obj_counts();
+        let _ = write!(w, "gpu_ctx {}\ngpu_bo {}\ngpu_handle {}\n", ctxs, objs, handles);
+    });
     vfs_server::set_char_autoload(Some(crate::kmod::autoload::char_hook)); // open of an unclaimed char node (lane fsautoload)
     #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
     vfs_server::set_proc_sd(drivers::sdhci::proc_text); // /proc/leandros_sd

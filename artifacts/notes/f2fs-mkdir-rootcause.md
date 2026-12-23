@@ -1,8 +1,8 @@
 # f2fs runtime-mkdir `?---------` corruption — static root cause
 
 HOST-ONLY read-only analysis. Repo untouched. Sources:
-- Kernel/server: `/Users/forain/code/leandros/servers/f2fs/src/lib.rs`
-- mkfs: `/Users/forain/code/leandros/scripts/mkfs-f2fs-populated.py`
+- Kernel/server: `~/code/leandros/servers/f2fs/src/lib.rs`
+- mkfs: `~/code/leandros/scripts/mkfs-f2fs-populated.py`
 - Observations: `~/code/leandros-artifacts/notes/m6-progress.md` (BUG B lines 74-77; ?-type lines 103-118, 955-960, 983-993, 1031-1033)
 
 ---

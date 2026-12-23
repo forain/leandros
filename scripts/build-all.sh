@@ -89,21 +89,11 @@ python3 "$ROOT_DIR/scripts/alpine-pins.py" ensure || exit 1
 COSMIC_FROM_SOURCE="${LEANDROS_COSMIC_FROM_SOURCE:-0}"
 export LEANDROS_COSMIC_FROM_SOURCE="$COSMIC_FROM_SOURCE"
 
-# Per-worktree m5 ship tree (sysbus/busd outputs, fonts): concurrent worktree
-# builds used to overwrite each other's ../leandros-artifacts/m5-session-ship
-# ("STALE leandros-sysbus"). The main checkout keeps the shared path; any other
-# worktree gets m5-session-ship-<dirname>, APFS-cloned from the shared tree on
-# first use. An explicit LEANDROS_M5_SHIP wins. Remove the clone with the worktree.
-if [[ -z "${LEANDROS_M5_SHIP:-}" ]]; then
-    _m5_main="$HOME/code/leandros-artifacts/m5-session-ship"
-    _gc="$(git -C "$ROOT_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || _gc=""
-    if [[ -n "$_gc" && "$(cd "$ROOT_DIR" && pwd -P)" != "$(cd "$(dirname "$_gc")" && pwd -P)" && -d "$_m5_main" ]]; then
-        _m5_wt="$_m5_main-$(basename "$ROOT_DIR")"
-        [[ -d "$_m5_wt" ]] || { cp -cpR "$_m5_main" "$_m5_wt" 2>/dev/null || cp -a "$_m5_main" "$_m5_wt"; }
-        export LEANDROS_M5_SHIP="$_m5_wt"
-        echo "m5 ship tree (per-worktree): $LEANDROS_M5_SHIP"
-    fi
-fi
+# Every source tree has its own m5 ship tree (sysbus/busd outputs, fonts): two builds on one machine used to overwrite
+# each other's staging, or stopped with "File exists". Only the main checkout uses the shared one: scripts/m5-ship-dir.sh.
+LEANDROS_M5_SHIP="$("$ROOT_DIR/scripts/m5-ship-dir.sh" --create "$ROOT_DIR")" || exit 1
+export LEANDROS_M5_SHIP
+echo "m5 ship tree: $LEANDROS_M5_SHIP"
 
 # sibling_dir NAME: the shared sibling checkout `../NAME`. A git worktree that
 # lives elsewhere (e.g. under .claude/worktrees/) has no such sibling, so fall
@@ -153,6 +143,9 @@ source "$ROOT_DIR/scripts/lib/deny-warnings.sh"
 
 # virtio-gpu facade seam (modsplit-vg): callers go through drivers::vgpu.
 "$ROOT_DIR/scripts/check-vgpu-seam.sh" >/dev/null || { "$ROOT_DIR/scripts/check-vgpu-seam.sh"; echo "vgpu seam check failed"; exit 1; }
+
+# The lock files fit their manifests: cargo would silently rewrite a stale one here and take newer crates.
+"$ROOT_DIR/scripts/check-cargo-locks.sh" || { echo "stale lock file: see above"; exit 1; }
 
 # Pure kvm crate stays stateless (modsplit2 K1): no statics, it is built into the kernel and the kvm module.
 "$ROOT_DIR/scripts/check-kvm-nostatics.sh" >/dev/null || { "$ROOT_DIR/scripts/check-kvm-nostatics.sh"; echo "kvm no-statics check failed"; exit 1; }
@@ -272,8 +265,6 @@ kconfig_features() {
 # OpenRM (drivers/nvidia, modules/nvidia): libnvrm.a. build.sh is incremental (seconds when up to date)
 # and fetches the pinned source + firmware on first use.
 build_openrm() {
-    ( source "$ROOT_DIR/ports/openrm/version.sh"; [[ -f "$OPENRM_FW_DIR/gsp_ga10x.bin" ]] ) \
-        || "$ROOT_DIR/ports/openrm/fetch.sh"
     "$ROOT_DIR/ports/openrm/build.sh"
 }
 
@@ -283,6 +274,8 @@ build_openrm() {
 KTAG_REV="$(git -C "$ROOT_DIR" rev-parse --short=10 HEAD 2>/dev/null || echo nogit)"
 git -C "$ROOT_DIR" diff --quiet HEAD -- 2>/dev/null || KTAG_REV="$KTAG_REV-dirty"
 KTAG_TIME="$(date -u +%Y%m%dT%H%MZ)"
+# The root image carries the time of its commit, not of the build, so two builds of one commit are equal.
+KTAG_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT_DIR" log -1 --format=%ct 2>/dev/null || date +%s)}"
 
 # Cargo compares the content of the sources, not their times: a file put back with an old time (mv x.bak x, cp -p) would
 # otherwise leave the old binary, and a checkout that only renews times would compile everything again. Every cargo call
@@ -291,7 +284,7 @@ KTAG_TIME="$(date -u +%Y%m%dT%H%MZ)"
 export CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true
 
 # kernel_ld_sum <linker script> [second linker script]: checksum over what the kernel's links read beside the objects
-kernel_ld_sum() { cat "$@" "$ROOT_DIR/scripts/kernel-link.sh" | cksum; }
+kernel_ld_sum() { cat "$@" "$ROOT_DIR/scripts/kernel-link.sh" "$ROOT_DIR/scripts/kernel-order.py" "$ROOT_DIR/linkers/hot-order.txt" | cksum; }
 
 # kernel_cargo <target dir> <features argument> <linker script> [second linker script]: one kernel compile and link in
 # <target dir>. A second script gives a second kernel from the same objects (scripts/kernel-link.sh). Cargo decides what
@@ -302,6 +295,7 @@ kernel_cargo() {
     [[ "$2" != *nvidia* ]] || nvrm="$("$ROOT_DIR/ports/openrm/libnvrm-paths.sh" "$arch" --sum)"
     sum="$(kernel_ld_sum "$3" ${4:+"$4"})"
     LEANDROS_KERNEL_LD="$3" LEANDROS_KERNEL_LD2="${4:-}" LEANDROS_KERNEL_LD_SUM="$sum" \
+    LEANDROS_KERNEL_ORDER="$ROOT_DIR/linkers/hot-order.txt" \
     LEANDROS_NVRM_SUM="$nvrm" \
     RUSTFLAGS="-C linker=$ROOT_DIR/scripts/kernel-link.sh -C link-arg=-T$3 -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -C link-arg=--build-id=sha1 $STACK_SIZES_FLAG" \
     cargo build -p kernel $2 --target "$target_spec" --target-dir "$1" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec
@@ -486,13 +480,11 @@ create_disk_image() {
     local temp_fat="temp_fat_$arch.img"
     rm -f "$temp_fat"
     mkfs.fat -C "$temp_fat" 491520 -F 32 -n LEANDROS >/dev/null 2>&1
-    mmd -i "$temp_fat" ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine
+    mmd -i "$temp_fat" ::/EFI ::/EFI/BOOT
     
     local boot_efi
     boot_efi=$([[ "$arch" == "aarch64" ]] && echo "BOOTAA64.EFI" || echo "BOOTX64.EFI")
     mcopy -oi "$temp_fat" "$limine_dir/$boot_efi" ::/EFI/BOOT/"$boot_efi"
-    mcopy -oi "$temp_fat" "$limine_dir/limine-bios.sys" ::/boot/limine/limine-bios.sys
-    mcopy -oi "$temp_fat" "$limine_dir/limine-bios.sys" ::/limine-bios.sys
     mcopy -oi "$temp_fat" "target/final-$arch/kernel" ::/kernel.elf
     # Use uncompressed for now as our simple parser doesn't handle .gz
     mcopy -oi "$temp_fat" "initrd-$arch.cpio" ::/initrd.gz
@@ -500,8 +492,10 @@ create_disk_image() {
     # mkfs-f2fs-populated.py writes), so extra virtio disks a test adds
     # cannot reorder which disk becomes /dev/root. Only this image's copy:
     # write-usb.sh adds root=PARTUUID= to the stick's copy of the repo file.
+    # leandros.vmimage=1 marks an image built for a virtual machine: sshd accepts the
+    # development passwords only there (userland/sshd/src/access.rs). No other image gets it.
     local qemu_conf="limine-qemu-$arch.conf"
-    awk '{ print } /^[ \t]*path:.*kernel/ && !done { print "\tcmdline: root=LABEL=leandros-root"; done = 1 }' \
+    awk '{ print } /^[ \t]*path:.*kernel/ && !done { print "\tcmdline: root=LABEL=leandros-root leandros.vmimage=1"; done = 1 }' \
         limine/limine.conf > "$qemu_conf"
     grep -q "root=LABEL=leandros-root" "$qemu_conf" || { echo "limine.conf: no kernel path line" >&2; exit 1; }
     mcopy -oi "$temp_fat" "$qemu_conf" ::/limine.conf
@@ -518,15 +512,7 @@ create_disk_image() {
     python3 scripts/sparseimg.py inject "$image_name" "$temp_fat" $((2048 * 512))
     rm -f "$temp_fat"
     
-    if [[ "$arch" == "x86_64" ]]; then
-        if [[ ! -x "$limine_dir/limine" ]]; then   # the binary release has its source only; step() sees the tool appear
-            echo "  no $limine_dir/limine: $image_name boots with UEFI only"
-        elif ! "$limine_dir/limine" bios-install "$image_name" >/dev/null 2>&1; then
-            echo "⚠️  limine bios-install failed: $image_name boots with UEFI only"
-            [[ -z "${STEP_NAME:-}" ]] || : > "$ROOT_DIR/target/steps/$STEP_NAME.failed"
-        fi
-    fi
-
+    # UEFI only: `limine bios-install` refuses a GPT disk without a BIOS boot partition. write-usb.sh makes sticks for old BIOSes.
     convert_to_vdi "$arch"
 }
 
@@ -752,21 +738,13 @@ build_gstreamer() {
     if [[ "${LEANDROS_GSTREAMER_REBUILD:-0}" != 1 && -f "$stamp" ]] \
        && leandros_port_fresh "$port" "$arch"; then
         echo "  up to date ($port/out/$arch)"
-        # ports/gstreamer/build.sh merges its -dev tree into the m3 cross sysroot only on a
-        # rebuild; an out/ seeded from another checkout, or a fresh artifacts dir, would leave
-        # cosmic-player without glib-2.0.pc. Same no-clobber merge, here on the fresh path.
-        local sys="${LEANDROS_ARTIFACTS:-$HOME/code/leandros-artifacts}/m3-gl-stack/sysroot-$arch"
-        if [[ -d "$port/out/$arch.sysroot" && -d "$sys" && ! -f "$sys/usr/lib/pkgconfig/gstreamer-1.0.pc" ]]; then
-            leandros_sysroot_merge "$port/out/$arch.sysroot" "$sys" && echo "  sysroot merged into $sys"
-        fi
         return 0
     fi
     stage_container_port "$port" "$arch" gstreamer GStreamer GSTREAMER
 }
 
 # Function to stage libflatpak (ports/libflatpak): Alpine 3.24 flatpak's libflatpak.so.0
-# + closure for cosmic-store's `flatpak` feature, plus its -dev tree merged into the
-# cross sysroot. Same rules as GStreamer; LEANDROS_LIBFLATPAK_REBUILD=1 forces it,
+# + closure for cosmic-store's `flatpak` feature. Same rules as GStreamer; LEANDROS_LIBFLATPAK_REBUILD=1 forces it,
 # LEANDROS_SKIP_LIBFLATPAK=1 skips it (cosmic-store then needs the feature removed).
 build_libflatpak() {
     local arch="$1"
@@ -780,10 +758,6 @@ build_libflatpak() {
     if [[ "${LEANDROS_LIBFLATPAK_REBUILD:-0}" != 1 && -f "$stamp" ]] \
        && leandros_port_fresh "$port" "$arch"; then
         echo "  up to date ($port/out/$arch)"
-        local sys="${LEANDROS_ARTIFACTS:-$HOME/code/leandros-artifacts}/m3-gl-stack/sysroot-$arch"
-        if [[ -d "$port/out/$arch.sysroot" && -d "$sys" && ! -f "$sys/usr/lib/pkgconfig/flatpak.pc" ]]; then
-            leandros_sysroot_merge "$port/out/$arch.sysroot" "$sys" && echo "  sysroot merged into $sys"
-        fi
         return 0
     fi
     stage_container_port "$port" "$arch" libflatpak libflatpak LIBFLATPAK
@@ -1028,6 +1002,14 @@ build_mmapfixrace() {
     "$ROOT_DIR/userland/mmapfixrace/build.sh" "$arch"
 }
 
+# Function to build nfstest -- the kernel's NFS client against a server of its own over loopback (userland/nfstest).
+# Same shape as killmt.
+build_nfstest() {
+    local arch="$1"
+    echo "🧱 Building $arch nfstest..."
+    "$ROOT_DIR/userland/nfstest/build.sh" "$arch"
+}
+
 # Function to build tlbreuse -- adversarial use-after-unmap test for deferred TLB
 # shootdown (userland/tlbreuse, plain C).
 build_tlbreuse() {
@@ -1047,6 +1029,14 @@ build_futextest() {
         return 0
     fi
     "$ROOT_DIR/userland/futextest/build.sh" "$arch"
+}
+
+# Function to build pkttest -- AF_PACKET sockets (userland/pkttest). Same shape
+# as futextest.
+build_pkttest() {
+    local arch="$1"
+    echo "📦 Building $arch pkttest..."
+    "$ROOT_DIR/userland/pkttest/build.sh" "$arch"
 }
 
 # Function to build schedstress -- scheduler stress test (userland/
@@ -1103,6 +1093,14 @@ build_fpostest() {
     local arch="$1"
     echo "Building $arch fpostest..."
     "$ROOT_DIR/userland/fpostest/build.sh" "$arch"
+}
+
+# Function to build sockrace -- a socket closed while another thread uses it
+# (userland/sockrace). Same shape as oomtest.
+build_sockrace() {
+    local arch="$1"
+    echo "Building $arch sockrace..."
+    "$ROOT_DIR/userland/sockrace/build.sh" "$arch"
 }
 
 # Function to build greetd-login -- start a desktop session from a root
@@ -1179,6 +1177,14 @@ build_sudo_rs() {
     CARGO_BUILD_WARNINGS=allow "$ROOT_DIR/ports/sudo-rs/build.sh" "$arch"
     # pam_rundir.so: the XDG_RUNTIME_DIR session module su/sudo's pam.d names.
     ARCHES="$arch" "$ROOT_DIR/ports/pam-rundir/build.sh"
+}
+
+# Function to build mountopt -- mount(8) options, fstab and the flags in mountinfo (userland/mountopt).
+# Same shape as killmt.
+build_mountopt() {
+    local arch="$1"
+    echo "🧱 Building $arch mountopt..."
+    "$ROOT_DIR/userland/mountopt/build.sh" "$arch"
 }
 
 # Function to build sudotest -- the su/sudo regression test (userland/sudotest).
@@ -1281,17 +1287,11 @@ build_grep() {
     "$ROOT_DIR/userland/grep/build.sh" "$arch"
 }
 
-# Function to build the input-stack ABI shims (libseat, libudev). These are
-# tracked C source (ports/input-stack/shims) that the image previously packed
-# as a prebuilt blob from ~/code/leandros-artifacts/m4-input-ship because
-# nothing in build-all.sh ever invoked the build script; wiring it in here
-# closes that drift hole. Builds both arches in one call; degrades to a
-# warning (not a failure) if the musl toolchain is unavailable, matching the other
-# out-of-repo build dependencies below.
+# Function to build the input-stack ABI shims (libseat, libudev) from ports/input-stack/shims, for the arches whose
+# musl toolchain this run set up. It fails when it cannot: the image has no other copy of them.
 build_input_stack_shims() {
     echo "🔌 Building input-stack shims (libseat, libudev)..."
-    # the arches whose musl toolchain this run set up (a stale sysroot of the other arch must not skip the step);
-    # required: falling back to the old m4-input-ship libudev blob loses input hotplug
+    # named, because a stale sysroot of the other arch must not skip the step
     LEANDROS_SHIMS_REQUIRED=1 ./ports/input-stack/build-shims.sh $_tc_arches
 }
 
@@ -1315,11 +1315,11 @@ stage_dbus_session() {
     # One job per port (BUILD_JOBS>1 runs them concurrently; they are independent builds with their own
     # target dirs). busd then sysbus stay in one job: sysbus's .service files land in the busd package dir.
     echo "🚌 Building + staging D-Bus session package ($arch)..."
-    local ship="${LEANDROS_M5_SHIP:-$HOME/code/leandros-artifacts/m5-session-ship}/$arch/usr"
+    local ship="$LEANDROS_M5_SHIP/$arch/usr"
     par_run port_busd_sysbus step "dbus-$arch" --own ports/sysbus/target --own ports/busd/.work/busd-0.5.0 --in ports/busd --in ports/dbus --crate ports/sysbus \
         --depinfo "ports/sysbus/target/$arch-unknown-linux-musl/release/*.d" \
         --out "$ship/libexec/busd" --out "$ship/bin/dbus-run-session" --out "$ship/share/dbus-1" \
-        --out "$ship/libexec/leandros-sysbus" --out "$ship/libexec/leandros-pk-helper" --out "$ship/bin/busctl" --out "$ship/bin/pkcon" \
+        --out "$ship/libexec/leandros-sysbus" --out "$ship/libexec/leandros-pk-helper" --out "$ship/lib/polkit-1/polkit-agent-helper-1" --out "$ship/bin/busctl" --out "$ship/bin/pkcon" \
         -- _dbus_ports "$arch"
     # Alpine appstream snapshot for cosmic-store's PackageKit backend (kept when fresh or offline).
     par_run port_appstream _port_step appstream-alpine "$arch" "cosmic-store would list no Alpine apps"
@@ -1413,7 +1413,7 @@ step() {
     LEANDROS_STEP_TRACE="$ROOT_DIR/target/steps/$STEP_NAME.trace" "$@"
     step_record
 }
-step_record() { # a failure the build goes on after (an optional port, limine bios-install) is no good run: try again next time
+step_record() { # a failure the build goes on after (an optional port) is no good run: try again next time
     if [[ -f "$ROOT_DIR/target/steps/$STEP_NAME.failed" ]]; then
         rm -f "$ROOT_DIR/target/steps/$STEP_NAME.failed"
         echo "  $STEP_NAME: not recorded, a part that may fail did"
@@ -1464,13 +1464,14 @@ par_wait() { # wait for every par_run job, print their logs in start order, fail
 
 phase input_stack_shims build_input_stack_shims
 
-# Build-time Alpine -dev packages (dbus, xkbcommon, libinput, libevdev, mtdev, pixman, libdisplay-info) for
-# the cross sysroot (ports/alpine/devworld); the same package versions the image ships, pinned in <arch>.devlock.
+# The dynamic cross sysroot of this tree's locks: base files + Alpine -dev packages (ports/alpine/devworld, pinned in
+# <arch>.devlock, the versions the image ships). Made when missing, in a folder of its own named by its content; the
+# builds that link against it ask for it themselves (scripts/toolchain/dyn/sysroot.sh). Here it only fails early.
 stage_alpine_dev_sysroot() {
-    local arch="$1" sys="${LEANDROS_ARTIFACTS:-$HOME/code/leandros-artifacts}/m3-gl-stack/sysroot-$1"
-    echo "📚 Merging Alpine -dev packages into the $arch cross sysroot..."
-    [[ -d "$sys" ]] || { echo "  no sysroot $sys; skipped"; return 0; }
-    python3 "$ROOT_DIR/scripts/alpine-dev.py" merge "$arch" "$sys"
+    local arch="$1" base="${LEANDROS_ARTIFACTS:-$HOME/code/leandros-artifacts}/m3-gl-stack/sysroot-$1"
+    echo "📚 Dynamic $arch cross sysroot..."
+    [[ -d "$base" ]] || { echo "  no $base; skipped"; return 0; }
+    ./scripts/toolchain/dyn/sysroot.sh "$arch"
 }
 for arch in aarch64 x86_64; do
     [[ "$ARCH" == both || "$ARCH" == "$arch" ]] && phase "alpine_dev_$arch" stage_alpine_dev_sysroot "$arch"
@@ -1480,6 +1481,13 @@ done
 if [[ -d "$(sibling_dir doomgeneric)" ]]; then
     phase soundfont python3 "$ROOT_DIR/scripts/soundfont.py"
 fi
+
+# NVIDIA's GSP firmware is in every x86_64 image (the packer takes it from the cache). NVIDIA ships it only inside the driver
+# installer (358 MB, downloaded once per machine, pinned hashes); it is never part of this repository.
+fetch_gsp_firmware() {
+    "$ROOT_DIR/ports/openrm/fetch.sh" firmware || port_failed openrm-firmware x86_64 "the GSP firmware cannot be fetched"
+}
+[[ "$ARCH" == aarch64 || "${KMOD_ONLY:-}" == 1 ]] || phase gsp_firmware fetch_gsp_firmware
 
 # Determine architectures to build
 if [[ "$ARCH" == "both" ]]; then
@@ -1518,8 +1526,15 @@ for arch in "${ARCHS[@]}"; do
     phase build_coreutils build_coreutils "$arch"
     phase build_spawnwedge crate_step userland/spawnwedge build_spawnwedge "$arch"
     phase build_killmt crate_step userland/killmt build_killmt "$arch"
+    phase build_mountopt crate_step userland/mountopt build_mountopt "$arch"
     phase build_futextest crate_step userland/futextest build_futextest "$arch"
+    phase build_pkttest crate_step userland/pkttest build_pkttest "$arch"
     phase build_mmapfixrace crate_step userland/mmapfixrace build_mmapfixrace "$arch"
+    # Only an image whose kernel has the NFS client gets its test.
+    if [[ -n "$(for f in "$ROOT_DIR/.config" $(printf "$ROOT_DIR/configs/%s.config " $KCONFIG_FRAGS); do [[ -f "$f" ]] && grep '^CONFIG_NFS_FS=y' "$f"; done || true)" ]]; then
+        export LEANDROS_NFSTEST=1
+        phase build_nfstest crate_step userland/nfstest build_nfstest "$arch"
+    fi
     phase build_tlbreuse crate_step userland/tlbreuse build_tlbreuse "$arch"
     phase build_schedstress crate_step userland/schedstress build_schedstress "$arch"
     phase build_nmtest crate_step userland/nmtest build_nmtest "$arch"
@@ -1528,6 +1543,7 @@ for arch in "${ARCHS[@]}"; do
     phase build_pidwraptest crate_step userland/pidwraptest build_pidwraptest "$arch"
     phase build_oomtest crate_step userland/oomtest build_oomtest "$arch"
     phase build_fpostest crate_step userland/fpostest build_fpostest "$arch"
+    phase build_sockrace crate_step userland/sockrace build_sockrace "$arch"
     phase build_blanktest crate_step userland/blanktest build_blanktest "$arch"
     phase build_mintest crate_step userland/mintest build_mintest "$arch"
     phase build_greetdlogin crate_step userland/greetdlogin build_greetdlogin "$arch"
@@ -1561,7 +1577,7 @@ for arch in "${ARCHS[@]}"; do
     python3 "$ROOT_DIR/scripts/kmod/bidcheck.py" build "$arch"
     disk_out=(--out "leandros-limine-$arch.img"); command -v VBoxManage >/dev/null 2>&1 && disk_out+=(--out "leandros-limine-$arch.vdi")
     phase create_disk_image step "disk-$arch" --in "target/final-$arch/kernel" --in "initrd-$arch.cpio" --in limine/limine.conf \
-        --in scripts/sparseimg.py --in "$LIMINE_DIR" --in "${LEANDROS_REMOTE_KEY:-$HOME/.ssh/leandros_remote}.pub" \
+        --in scripts/sparseimg.py --in "$LIMINE_DIR/BOOTX64.EFI" --in "$LIMINE_DIR/BOOTAA64.EFI" --in "${LEANDROS_REMOTE_KEY:-$HOME/.ssh/leandros_remote}.pub" \
         "${disk_out[@]}" -- create_disk_image "$arch" "$LIMINE_DIR"
     [[ "${KMOD_ONLY:-}" == "1" ]] && continue
     echo "💾 Creating populated F2FS images for $arch..."
@@ -1574,7 +1590,7 @@ for arch in "${ARCHS[@]}"; do
     # The packer reports what it read. The image also names the revision (aarch64 /boot/pi/*/info).
     root_out=(--out "f2fs-data0-$arch.img" --out "f2fs-data0-$arch.img.gpu")
     [[ "${LEANDROS_IMAGE_STRICT:-0}" == 0 ]] || root_out+=(--out "f2fs-data0-$arch.img.files")
-    LEANDROS_BUILD_REV="$KTAG_REV" phase mkfs_f2fs_populated step "root-$arch" --trace yes --in "target/final-$arch" --in scripts/f2fslx \
+    LEANDROS_BUILD_REV="$KTAG_REV" SOURCE_DATE_EPOCH="$KTAG_EPOCH" phase mkfs_f2fs_populated step "root-$arch" --trace yes --in "target/final-$arch" --in scripts/f2fslx \
         "${root_out[@]}" -- \
         python3 scripts/mkfs-f2fs-populated.py "f2fs-data0-$arch.img" "$arch"
     # The persistent /home volume (vdc): user data, so never rewritten by a

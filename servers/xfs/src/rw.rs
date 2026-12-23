@@ -12,6 +12,12 @@ use super::*;
 use xfs_log::{LogDev, LogError, LogState, XLog};
 
 /// The device of the log writer.
+///
+/// Memory below `blk_write` (called with the transaction mutex held, in the nofail scope): the log writer hands over at most one
+/// log record (33 KiB) or one metadata buffer (`MAX_BUF_BB`: 512 KiB) per call. The block layer allocates nothing for it, and of the drivers only
+/// NVMe does: one list entry per command (`exec_reqs`), a few hundred bytes for that length. virtio-blk, USB storage, SDHCI and
+/// module disks copy through buffers made when the disk was found. So no request there is larger than the pool serves (32 KiB);
+/// a caller that writes file data through here in one long call would have to split it.
 pub(crate) struct KDev {
     blk: SharedBlk,
     dev: usize,
@@ -65,6 +71,8 @@ pub(crate) struct Rw {
     max_hold: AtomicUsize,
     /// Entries that found the pool too low and had to refill first.
     refills: AtomicUsize,
+    /// Names: directory snapshots, open and unlinked inodes (`names.rs`).
+    pub names: names::Names,
 }
 
 /// The pool of a read-write mount: 32 blocks of 32 KiB (1 MiB, 256 pages).
@@ -79,7 +87,7 @@ const ENTER_WAIT_NS: u64 = 2_000_000_000;
 const ENTER_PAUSE_MAX_MS: u64 = 64;
 
 impl Rw {
-    pub(crate) fn new(xl: XLog<KDev>, pool: kenv::NoPool) -> Rw {
+    pub(crate) fn new(xl: XLog<KDev>, pool: kenv::NoPool, names: names::Names) -> Rw {
         let state = xl.state();
         let rw = Rw {
             tx: kenv::TxMutex::new(None),
@@ -91,6 +99,7 @@ impl Rw {
             pool,
             max_hold: AtomicUsize::new(0),
             refills: AtomicUsize::new(0),
+            names,
         };
         rw.publish(&xl);
         *rw.tx.lock() = Some(xl);
@@ -163,9 +172,19 @@ impl Rw {
         }
     }
 
+    /// Run `f` on the log writer's state without changing it: what the readers use on a snapshot miss. It works after a
+    /// shutdown (reads go on); EIO after umount.
+    pub(crate) fn read<R>(&self, f: impl FnOnce(&XLog<KDev>) -> core::result::Result<R, LogError>) -> core::result::Result<R, i32> {
+        self.locked(true, |g| match g.as_ref() {
+            Some(xl) => f(xl).map_err(|e| -xfs_log::ops_ns::errno(&e)),
+            None => Err(EIO),
+        })?
+    }
+
     /// Run `f` as the one transaction user. EIO after a shutdown (checked before the mutex is taken) and after umount.
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut XLog<KDev>) -> core::result::Result<R, LogError>) -> core::result::Result<R, i32> {
-        self.with_mode(true, f)
+        // Noted in the same hold, after the change: a log force either finds the note, or runs after this hold and logs the change.
+        self.with_mode(true, |xl| { let r = f(xl); self.names.note_change(); r })
     }
 
     fn with_mode<R>(&self, strict: bool, f: impl FnOnce(&mut XLog<KDev>) -> core::result::Result<R, LogError>) -> core::result::Result<R, i32> {
@@ -181,6 +200,9 @@ impl Rw {
         })?
     }
 
+    /// Give page cache back and sleep about `ms` milliseconds. No lock held.
+    pub(crate) fn wait_for_memory(&self, ms: u64) { kenv::nopool_coalesce(&self.pool, ms); }
+
     /// Force the log and flush the device: everything committed so far is durable when this returns Ok.
     pub(crate) fn force(&self) -> core::result::Result<(), i32> {
         self.with_mode(false, |xl| {
@@ -192,17 +214,24 @@ impl Rw {
 
 /// End of the mount (umount): the clean unmount record, or the log as it is after a shutdown. Drops the log writer, which
 /// lifts the fence. Idempotent.
+/// An unlinked inode that could not be freed leaves the log dirty too, with every change in it: the recovery frees the inode, but
+/// after a clean unmount nobody would look for it.
 pub(crate) fn end(rw: &Rw) {
+    let _whole = kenv::Finish::new();
     // Taken out under the scope, and the end runs inside it too: it writes the log and allocates like any transaction.
     let _ = rw.locked_mode(false, true, |g| end_locked(rw, g.take()));
 }
 
 fn end_locked(rw: &Rw, taken: Option<XLog<KDev>>) {
     let Some(mut xl) = taken else { return };
-    let ended = if xl.tx_count() == 0 && !xl.is_shutdown() { xfs_log::rwgate::Ended::Clean } else { xfs_log::rwgate::end_mount(&mut xl) };
+    let ended = if !rw.names.none_unlinked() {
+        kenv::log("[XFS] an unlinked inode could not be freed\n");
+        if !xl.is_shutdown() { let _ = xl.log_force().and_then(|_| xl.dev.flush()); }
+        xfs_log::rwgate::Ended::Dirty
+    } else if xl.tx_count() == 0 && !xl.is_shutdown() { xfs_log::rwgate::Ended::Clean } else { xfs_log::rwgate::end_mount(&mut xl) };
     match ended {
         xfs_log::rwgate::Ended::Clean => kenv::log("[XFS] read-write mount ended, log clean\n"),
-        xfs_log::rwgate::Ended::Dirty => kenv::log("[XFS] read-write mount ended with the log DIRTY (shutdown or failed unmount): the next mount replays it\n"),
+        xfs_log::rwgate::Ended::Dirty => kenv::log("[XFS] read-write mount ended with the log DIRTY (shutdown, failed unmount or an inode left): the next mount replays it\n"),
     }
     drop(xl);
     kenv::log("[XFS] nofail pool: largest hold ");

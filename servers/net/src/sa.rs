@@ -62,6 +62,34 @@ pub fn parse_for(domain: usize, ptr: usize, len: usize) -> Result<SockAddr, i32>
     Ok(a)
 }
 
+/// The wildcard address and the port of a `sockaddr_in` whose family is
+/// AF_UNSPEC; None when it is too short or names an address.
+pub fn unspec_any(ptr: usize, len: usize) -> Option<SockAddr> {
+    if len < SIN_LEN { return None; }
+    let b = sched::uaccess::read_user::<[u8; 8]>(ptr)?;
+    (b[4..] == [0; 4]).then(|| SockAddr { ip: IpAddress::v4(0, 0, 0, 0), port: u16::from_be_bytes([b[2], b[3]]), scope: 0 })
+}
+
+/// bind() or connect() of an inet socket with an address of another family:
+/// EINVAL when it is too short for the socket's own, else EAFNOSUPPORT (Linux).
+pub fn wrong_family(domain: u8, len: usize) -> i32 {
+    let need = if domain as usize == AF_INET6 { SIN6_MIN } else { SIN_LEN };
+    if len < need { -22 } else { -97 }
+}
+
+/// The destination of a datagram sent by a socket of `domain`. An AF_INET
+/// socket sends to AF_INET addresses only (Linux udp_sendmsg, raw_sendmsg:
+/// EAFNOSUPPORT); AF_UNSPEC counts as AF_INET there if `unspec`.
+pub fn parse_dest(domain: usize, ptr: usize, len: usize, unspec: bool) -> Result<SockAddr, i32> {
+    if domain != AF_INET { return parse(ptr, len); }
+    if len < 8 { return Err(-22); }
+    let mut b = [0u8; 8];
+    if !crate::ucopy_in(&mut b, ptr) { return Err(-14); }
+    let fam = u16::from_ne_bytes([b[0], b[1]]) as usize;
+    if fam != AF_INET && !(unspec && fam == 0) { return Err(-97); }
+    Ok(SockAddr { ip: IpAddress::Ipv4(Ipv4Address([b[4], b[5], b[6], b[7]])), port: u16::from_be_bytes([b[2], b[3]]), scope: 0 })
+}
+
 /// Build the sockaddr for `ep` as seen by a socket of `domain`.
 pub fn encode(domain: usize, ip: IpAddress, port: u16, scope: u32) -> ([u8; SIN6_LEN], usize) {
     let mut sa = [0u8; SIN6_LEN];

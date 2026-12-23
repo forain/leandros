@@ -14,7 +14,7 @@ Implementation lanes:
 | Lane | Part |
 |---|---|
 | L1 | The interface registry (`drivers/src/netdev.rs`) and one IP stack per interface (`servers/net`) |
-| L2 | The device itself (`servers/net/src/netctl.rs`) |
+| L2 | The device itself (`servers/net/src/netctl/`) |
 | L3 | The Wi-Fi backends behind [`drivers/src/wifi_api.rs`](../../drivers/src/wifi_api.rs) |
 | L4 | The NM shim |
 
@@ -23,7 +23,7 @@ Implementation lanes:
 | Piece | Summary |
 |---|---|
 | Node | `/dev/netctl`, char **10:242**, `root:netdev 0664`. `netdev` is gid **108** |
-| Commands | ioctls, type `'N'`. Seven read ioctls (any open) and five mutating ioctls (write-capable open only) |
+| Commands | ioctls, type `'N'`. Seven read ioctls (any open) and seven mutating ioctls (write-capable open only) |
 | State | `read(2)` of fixed **64-byte** event records. Every open starts with a full snapshot, then deltas. `poll`/`epoll` give `POLLIN` |
 | Overflow | Lossless. The queue is dropped, then `RESYNC` and a fresh snapshot follow |
 | Profiles | `/etc/leandros/network/profiles.{a,b}`, A/B slots, `seq` + CRC-32, newest valid wins. Userland writes them, the kernel reads them |
@@ -37,7 +37,7 @@ The kernel checks once, at `open(2)`, as Linux does for a device node:
 - **`O_RDONLY`**: anyone. A read-only open can read events, use every `NETCTL_GET_*` ioctl and `NETCTL_REQUEST_SNAPSHOT`.
 - **`O_WRONLY` / `O_RDWR`**: needs euid 0, or gid 108 as the egid or among the supplementary groups. Otherwise open fails with **`EACCES`**. This is the ordinary VFS mode check on the node's `root:netdev 0664` metadata (`dyn_dev_meta`).
 - The device server records at `VFS_OPEN` whether the open is write-capable (access mode ≠ `O_RDONLY`).
-  - A **mutating ioctl** (nr ≥ `0x20`: `SCAN`, `CONNECT`, `DISCONNECT`, `SET_RADIO`, `RELOAD_PROFILES`, `SET_METRIC`) on a read-only open answers **`EPERM`**.
+  - A **mutating ioctl** (nr ≥ `0x20`: `SCAN`, `CONNECT`, `DISCONNECT`, `SET_RADIO`, `RELOAD_PROFILES`, `SET_METRIC`, `NETWATCH_DISARM`) on a read-only open answers **`EPERM`**.
   - This is enforced in the device server itself. It does not rely on the VFS refusing anything.
 - Nothing is re-checked per call. A descriptor passed with `SCM_RIGHTS` or inherited by `fork` keeps the capability of its open. Removing a user from `netdev` takes effect at their next login.
 - There is no broker. The NM shim runs as the session user and opens the node with that user's credentials, so it cannot launder authority. A `netdev` member who bypasses the shim and talks to the node directly is doing exactly what membership allows.
@@ -97,7 +97,7 @@ The kernel checks once, at `open(2)`, as Linux does for a device node:
 | Field | Direction | Meaning |
 |---|---|---|
 | `ifindex` | in | Filter; 0 = all |
-| `elem_size` | in | The caller's element stride; 0 = the kernel's own. Must be at least the ABI-1 element size |
+| `elem_size` | in | The caller's element stride; 0 = the kernel's own. From the ABI-1 element size up to 4096, else `EINVAL` |
 | `elem_size` | out | The kernel's element size |
 | `cap` | in | Number of elements the buffer holds |
 | `buf` | in | Pointer to the buffer |
@@ -248,6 +248,8 @@ offset size field
 
 ### Snapshot on open
 
+The node has 64 opens in all; a user other than root gets at most 16 of them (`EMFILE`), and 8 are kept for root.
+
 Every `open(2)` gets a complete snapshot before any delta, so a late opener has full state with no race against a separate query. This applies to read-only opens too. Every snapshot record carries the `SNAPSHOT` flag, and the block appears in this order:
 
 1. `SNAPSHOT_BEGIN`, with reason `OPEN`, `abi_version`, `writable` and the counts.
@@ -355,7 +357,7 @@ Saved connections live in `/etc/leandros/network/profiles.a` and `profiles.b`:
 
 | Path | Owner and mode |
 |---|---|
-| The directory `/etc/leandros/network/` | `root:netdev 0770` (members write the slots and may create files here, e.g. a lock file) |
+| The directory `/etc/leandros/network/` | `root:netdev 0770` (members replace the slots, so they create files here) |
 | Each slot file | `root:netdev 0660` |
 
 mkfs pre-creates both slots, empty. **A zero-length slot counts as absent:** with every existing slot empty, `status` is `NO_FILE` (not `CORRUPT`). One empty slot plus one invalid slot is `CORRUPT`.
@@ -428,10 +430,12 @@ Bytes of an entry beyond 288 are ignored, so entries may grow.
 1. Read both slots.
 2. Take `seq = max(valid seq) + 1`.
 3. Serialize the full new list (`profiles::serialize`).
-4. Write it to the slot that is **not** the current winner: `open(O_WRONLY|O_TRUNC)`, write, `fsync`, close.
+4. Write it to the slot that is **not** the current winner, always as a new file: relative to the opened directory, create `profiles.X.new` with `O_CREAT|O_EXCL|O_NOFOLLOW`, give it the directory's group and mode 0660, write, `fsync`, `renameat` over the slot. An existing slot is never opened for writing.
 5. Issue `NETCTL_RELOAD_PROFILES`.
 
-Two concurrent writers serialize with `flock(LOCK_EX)` on `profiles.a` when the VFS provides it. Otherwise the last writer wins, and a writer re-reads after its reload and retries if its `seq` lost. Writers preserve entries and `global_flags` they do not understand by round-tripping the list.
+`netctl` and the NetworkManager shim open a slot with `O_NOFOLLOW`, for reading and for writing. The kernel reads the slots by their path and follows a link like any other open; it takes a file only when its magic, version, length and checksum are right, and reports nothing else of its content. For the programs, a name that is not a regular file with one link counts as an invalid slot, and the next write replaces it. A slot that belongs to neither root nor the directory's group, or that others may write, is an error, and so is a directory that is not root's.
+
+Two concurrent writers serialize with `flock(LOCK_EX)` on `profiles.a` when the VFS provides it; since a write replaces the file, the holder checks after locking that the name still means the locked file, and opens it again if not. Otherwise the last writer wins, and a writer re-reads after its reload and retries if its `seq` lost. Writers preserve entries and `global_flags` they do not understand by round-tripping the list.
 
 **Legacy credentials.** `/etc/leandros/wifi.conf` (`ssid=`/`psk=` lines) and the `wifi.ssid=`/`wifi.psk=` cmdline keep working. This keeps SSH reachable before login on the laptop. The kernel merges them as one extra profile:
 

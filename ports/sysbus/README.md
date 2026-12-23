@@ -5,7 +5,8 @@ Minimal `org.freedesktop.login1`, `org.freedesktop.locale1` and
 binary; `argv[1]` picks the service. busd starts each one on first use via the
 `.service` files in `ports/dbus/session-pkg/services/`.
 
-LeandrOS has no system bus. `start-cosmic-leandros` points
+The session does not use the system bus (a `dbus-daemon` under runit, for services
+that need one). `start-cosmic-leandros` points
 `DBUS_SYSTEM_BUS_ADDRESS` at the session busd, so these "system" services run
 there, as the session user. Anything that needs root fails with an error and
 never pretends to succeed:
@@ -40,11 +41,13 @@ binary is missing or older than these sources.
 cosmic-store: a PackageKit facade over apk (`src/packagekit.rs`). Resolve,
 GetPackages, GetUpdates, SearchNames and GetDetails run `apk.static` read-only
 as the session user; RefreshCache, InstallPackages, RemovePackages and
-UpdatePackages exec the set-user-ID-root `/usr/libexec/leandros-pk-helper`
-(`src/bin/leandros-pk-helper.rs`), which authorises root or the `wheel` group,
-validates names and runs `/usr/sbin/apk` (a refusal is `ErrorCode`
-not-authorized). InstallFiles and GetDetailsLocal answer not-supported. Every
+UpdatePackages run `/usr/libexec/leandros-pk-helper` as root through sudo
+(`src/bin/leandros-pk-helper.rs`), which validates names and runs
+`/usr/sbin/apk`. All but RefreshCache ask for the user's password in
+cosmic-osd's dialog (`src/pkauth.rs`, `src/pkop.rs`,
+`src/bin/polkit-agent-helper-1.rs`; a refusal is `ErrorCode` not-authorized). InstallFiles and GetDetailsLocal answer not-supported. Every
 transaction logs one line to stderr. `/usr/bin/pkcon` is a client
 (`leandros-sysbus pkcon search name|resolve|install|remove|get-packages|get-updates|refresh|get-details`),
-and `leandros-sysbus pk-test` is the self-test (`pktest` suite; needs network).
+and `leandros-sysbus pk-test` is the self-test (`pktest` suite; needs network);
+`leandros-sysbus pk-auth-test` checks the password question (`pkauth` suite).
 The Alpine appstream snapshot comes from `ports/appstream-alpine/build.sh`.

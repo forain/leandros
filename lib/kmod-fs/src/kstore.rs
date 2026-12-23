@@ -14,8 +14,14 @@ fn from_k(k: &KWbPage) -> WbPage { WbPage { key: k.key, pgoff: k.pgoff, phys: k.
 
 impl ModKStore {
     pub const fn new(ops: &'static KStoreOps) -> Self { ModKStore { ops } }
+    /// The kernel's table has `shrink_seq`, `set_size_if` and `note_grown_if`.
+    fn has_shrink(&self) -> bool { self.ops.size as usize >= core::mem::offset_of!(KStoreOps, note_grown_if) + 8 }
     /// The kernel's table has `wb_epoch` and `take_dirty_from`.
     fn has_scan(&self) -> bool { self.ops.size as usize >= core::mem::offset_of!(KStoreOps, take_dirty_from) + 8 }
+    /// The file is mapped somewhere (true when the kernel cannot say).
+    pub fn is_mapped(&self, key: u64) -> bool {
+        (self.ops.size as usize) < core::mem::offset_of!(KStoreOps, users) + 8 || (self.ops.users)(key) != 0
+    }
     /// The kernel's table (module side only: needs the `kapi_kstore_ops` symbol).
     pub fn from_kernel() -> Self { ModKStore { ops: unsafe { &*crate::abi::sys_fsk::kapi_kstore_ops() } } }
 }
@@ -66,6 +72,16 @@ impl PageStore for ModKStore {
     fn truncate(&self, key: u64, size: u64) { (self.ops.truncate)(key, size) }
     fn extend(&self, key: u64, from: u64, upto: u64) { (self.ops.extend)(key, from, upto) }
     fn note_size(&self, key: u64, size: u64) { (self.ops.note_size)(key, size) }
+    fn shrink_seq(&self, key: u64) -> u32 { if self.has_shrink() { (self.ops.shrink_seq)(key) } else { 0 } }
+    fn set_size_if(&self, key: u64, size: u64, seq: u32) -> bool {
+        if !self.has_shrink() { self.set_size(key, size); return true; }
+        (self.ops.set_size_if)(key, size, seq) != 0
+    }
+    fn note_grown_if(&self, key: u64, size: u64, seq: u32) -> bool {
+        if self.has_shrink() { return (self.ops.note_grown_if)(key, size, seq) != 0; }
+        if self.file_size(key).map_or(false, |s| s < size) { self.note_size(key, size); }
+        true
+    }
     fn update_cached(&self, key: u64, pos: u64, src: &[u8]) { (self.ops.update_cached)(key, pos, src.as_ptr(), src.len()) }
     fn mark_dirty(&self, key: u64, pg: u64, phys: usize) -> bool { (self.ops.mark_dirty)(key, pg, phys) != 0 }
     fn take_dirty(&self, lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<WbPage>) {

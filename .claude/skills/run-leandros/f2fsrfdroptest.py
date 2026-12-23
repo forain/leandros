@@ -15,7 +15,7 @@ CRC32c per newly bound data block and the mount verifies the LAST record only.
      must have counted rf_seal >= 1.
   C  overflow: an fsync of 4 MiB fresh data does not fit the entries: rf_flushed_mode >= 1,
      and the file is whole after a crash.
-  R2 eviction of an unsealed block (lane f2fsr2), cases R2-D1..R2-D4:
+  R2 eviction of an unsealed block (lane f2fsr2), cases R2-D1..R2-D5:
      D1 `f2fs.evictu=1 f2fs.rfaudit=1`: f gets 8 KiB and a completed fsync, block 0 is overwritten
         (O_DIRECT, no fsync), new blocks are written (take_slot evicts the unsealed dirty block, sealing the
         last record first), power cut. f is whole after mount (rf_drop 0, rf_evict_seal >= 1, rf_audit 0).
@@ -24,6 +24,8 @@ CRC32c per newly bound data block and the mount verifies the LAST record only.
         and f still holds P1 after a reboot.
      D4 soak with `f2fs.growfail=1` and a small cache: a log append and a bulk writer; no write in
         place of an unsealed block, rf_audit 0, fsck clean.
+     D5 `f2fs.victimfail=1`: the device refuses the write-back of an evicted block (no slot for the request):
+        EIO, the mount goes read-only, reads go on, and f still holds P1 after a reboot, fsck clean.
 Exit 0 iff everything passes.
 """
 import hashlib
@@ -318,6 +320,8 @@ def main(argv):
         eio = not re.search(r"FSYNC_RC=0", o)
         mk_eio = not re.search(r"MK_RC=0", o) and "MK_RC=" in o
         syncf = re.search(r"SYNCF_RC=(\d+)", o)
+        hit = "VF=1:1" in run("echo VF=$(dmesg | grep -c 'victimfail hi[t]'):$(dmesg | grep -c 'write-back faile[d]')")["output"] if mode == "D5" else True
+        alive = "RD=1" in run("echo RD=$(ls /mnt/cr | grep -c '^f$')")["output"] if mode == "D5" else True
         hard_kill()
         boot("")
         if not mount():
@@ -335,18 +339,24 @@ def main(argv):
         else:
             # After the drop the mount is fail-stop: fsync AND a later mutating request return EIO
             # (never success), and the acked P1 survives.
-            ok = eio and mk_eio and m2[0] == m1s
+            ok = eio and mk_eio and m2[0] == m1s and hit and alive
             fl = (f"fsync {'EIO' if eio else 'OK'}, mkdir {'EIO' if mk_eio else 'OK'}, syncfs rc {syncf.group(1) if syncf else '?'}, "
-                  f"f {'==' if m2[0] == m1s else '!='} P1")
+                  f"f {'==' if m2[0] == m1s else '!='} P1" + ("" if mode != "D5" else f", failure hit {hit}, still readable {alive}"))
         print(f"R2-{mode}: {'PASS' if ok else 'FAIL'} ({fl})", flush=True)
         if not ok:
             fails.append(f"R2-{mode}: {fl}")
         run("umount /mnt/cr; echo U")
         hard_kill()
+        if mode == "D5":
+            fk, ftxt = ct.fsck(img, False)
+            print(f"R2-D5: fsck {'PASS' if fk else 'FAIL'}", flush=True)
+            if not fk:
+                fails.append(f"R2-D5: fsck {ftxt}")
 
     r2_case("D1", "f2fs.evictu=1 f2fs.rfaudit=1", "D1")
     r2_case("D2", "f2fs.evictu=1 f2fs.eseal=0 f2fs.rfaudit=1", "D2")
     r2_case("D3", "f2fs.evictu=1 f2fs.evictu_disarm=1", "D3")
+    r2_case("D5", "f2fs.victimfail=1", "D5")
 
     # ── R2-D4: soak, the cache cannot grow ─────────────────────────────────────────────
     fresh_img()

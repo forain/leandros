@@ -9,12 +9,16 @@
 //! Authorization answers are the conservative polkit answer for "no rule
 //! grants this": a subject running as uid 0 is authorized (polkit always
 //! authorizes root), and anyone else is not authorized and not offered a
-//! challenge. A challenge would need polkit-agent-helper-1 to verify a
-//! password, and LeandrOS does not ship one. So no caller is ever granted
-//! more than its uid already has.
+//! challenge. So no caller is ever granted more than its uid already has.
+//!
+//! The agent's dialog is used all the same, by the PackageKit facade: `Current` of the interface
+//! org.leandros.AuthenticationAgents names the agent, and packagekit.rs calls it. Nothing is
+//! authorized by that: sudo checks the password (src/bin/polkit-agent-helper-1.rs). Only cosmic-osd
+//! can register, and the first one stays as long as it is on the bus.
 //!
 //! On the system bus (lane fp-bus) the caller is usually a `system-bus-name`; its uid comes from the
-//! broker. fprintd's verify/enroll actions are granted to any local uid, see `authorize`.
+//! broker. fprintd's verify/enroll actions are granted to any login user, mounting removable media to one whose process belongs
+//! to the active local session, see `authorize`. init knows the sessions (`session <pid>` on `/run/user/initctl`).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -25,6 +29,10 @@ const NAME: &str = "org.freedesktop.PolicyKit1";
 const PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
 
 type Subject = (String, HashMap<String, OwnedValue>);
+
+/// polkit's AuthorizationResult (is_authorized, is_challenge, details). `CheckAuthorization` returns one value, this struct; without the
+/// outer tuple the reply would carry its three fields as three values, which libpolkit does not read.
+type Answer = ((bool, bool, HashMap<String, String>),);
 
 fn log(msg: std::fmt::Arguments<'_>) {
     crate::log("polkit", msg)
@@ -83,19 +91,107 @@ async fn bus_name_uid(conn: &zbus::Connection, subject: &Subject) -> Option<u32>
     zbus::fdo::DBusProxy::new(conn).await.ok()?.get_connection_unix_user(name).await.ok()
 }
 
+/// The process behind a subject, when it can be named without a doubt. The bus is asked for a `system-bus-name`; for a
+/// `unix-process` the start time was compared by `subject_uid`.
+async fn subject_pid(conn: &zbus::Connection, subject: &Subject) -> Option<u32> {
+    match subject.0.as_str() {
+        "unix-process" => subject.1.get("pid").and_then(|v| {
+            u32::try_from(v.clone()).ok().or_else(|| i32::try_from(v.clone()).ok().and_then(|x| u32::try_from(x).ok()))
+        }),
+        "system-bus-name" => {
+            let name: String = subject.1.get("name").and_then(|v| String::try_from(v.clone()).ok())?;
+            let name = zbus::names::BusName::try_from(name).ok()?;
+            zbus::fdo::DBusProxy::new(conn).await.ok()?.get_connection_unix_process_id(name).await.ok()
+        }
+        _ => None,
+    }
+}
+
+/// Start time and real uid of a process.
+fn proc_id(pid: u32) -> Option<(u64, u32)> {
+    let start = stat_start_time(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?;
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let uid = status.lines().find_map(|l| l.strip_prefix("Uid:"))?.split_whitespace().next()?.parse().ok()?;
+    Some((start, uid))
+}
+
+/// Ask init whether `pid` belongs to the active local session. Blocking; init answers within its supervisor tick (~250 ms).
+fn init_says_active(pid: u32) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut s) = std::os::unix::net::UnixStream::connect(crate::login1::INITCTL) else { return false };
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    if s.write_all(format!("session {pid}\n").as_bytes()).is_err() {
+        return false;
+    }
+    let mut reply = String::new();
+    let _ = s.read_to_string(&mut reply);
+    reply.trim() == "ok"
+}
+
+/// Does the subject, which runs as `uid`, belong to the active local session? No when anything about it is unclear.
+async fn in_active_session(conn: &zbus::Connection, subject: &Subject, uid: u32) -> bool {
+    let Some(pid) = subject_pid(conn, subject).await else { return false };
+    let Some(before) = proc_id(pid).filter(|p| p.1 == uid) else { return false };
+    let yes = tokio::task::spawn_blocking(move || init_says_active(pid)).await.unwrap_or(false);
+    // still the same process, and not another one that got its number
+    yes && proc_id(pid) == Some(before) && subject_pid(conn, subject).await == Some(pid)
+}
+
 /// Regular login uids: not system accounts, not nobody (65534) or the invalid uid.
 fn is_user_uid(uid: u32) -> bool {
     (1000..60000).contains(&uid)
 }
 
-/// Static rule table. polkit always authorizes root. fprintd's actions: verifying and enrolling are granted to
+/// What udisks2 asks before a user at the machine mounts, ejects or switches off a stick or a card. Its policy file says yes
+/// for the active local session (`allow_active`) and the administrator's password for everyone else, e.g. over ssh; there is no
+/// way to ask for one here, so that is a no. Disks that are built in, and the one the system runs from (`UDISKS_SYSTEM`, see
+/// ports/udev), ask `filesystem-mount-system` instead, which stays root-only, as do
+/// formatting and mounting at a place of one's own choice; so nobody opens the EFI partition or another system this way.
+const REMOVABLE_MEDIA: [&str; 3] = [
+    "org.freedesktop.udisks2.filesystem-mount",
+    "org.freedesktop.udisks2.eject-media",
+    "org.freedesktop.udisks2.power-off-drive",
+];
+
+const MOUNT: &str = "org.freedesktop.udisks2.filesystem-mount";
+
+/// What a user may mount. `id.type` is what udev found on the disk, not what the caller asked for. That udisks2 then uses the driver of
+/// that name is the matter of ports/udev/udisks2/mount_options.conf, which has the same list.
+const USER_FILE_SYSTEMS: [&str; 3] = ["vfat", "exfat", "ext4"];
+
+/// Is the volume in `details` one that `fstab` names? udisks2 mounts such a one where the file says and with its options, so without
+/// `nosuid,nodev`, and a label is whatever somebody wrote on the stick: it is the administrator's.
+fn in_fstab(fstab: &str, details: &HashMap<String, String>) -> bool {
+    let is = |k: &str, v: &str| details.get(k).is_some_and(|d| d.eq_ignore_ascii_case(v));
+    let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    fstab.lines().filter_map(|l| l.split_whitespace().next()).filter(|s| !s.starts_with('#')).any(|source| {
+        let source = source.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\");
+        let tag = source.split_once('=').map(|(t, v)| (t, v.trim_matches(|c| c == '"' || c == '\'')));
+        match tag {
+            Some(("LABEL", v)) => is("id.label", v),
+            Some(("UUID", v)) => is("id.uuid", v),
+            Some(("PARTLABEL", v)) => is("partition.name", v),
+            Some(("PARTUUID", v)) => is("partition.uuid", v),
+            _ => source.starts_with("/dev/") && details.get("device").is_some_and(|d| real(d) == real(&source)),
+        }
+    })
+}
+
+/// Is it a volume that a user may mount?
+fn user_volume(details: &HashMap<String, String>, fstab: &str) -> bool {
+    details.get("id.type").is_some_and(|t| USER_FILE_SYSTEMS.contains(&t.as_str())) && !in_fstab(fstab, details)
+}
+
+/// Static rule table; `active`: the caller belongs to the active local session. Removable media: see [`REMOVABLE_MEDIA`]; which volumes
+/// may be mounted is [`user_volume`]'s matter. polkit always authorizes root. fprintd's actions: verifying and enrolling are granted to
 /// root and regular user uids only (not nobody, greeter-style or system uids). Enroll acts on the caller's own
 /// prints: fprintd only acts on another user after `setusername`, which stays root-only, so a non-root caller can
 /// never enroll for someone else. Everything else: root only.
-fn authorize(action_id: &str, uid: Option<u32>) -> bool {
+fn authorize(action_id: &str, uid: Option<u32>, active: bool) -> bool {
     match (action_id, uid) {
         (_, Some(0)) => true,
         ("net.reactivated.fprint.device.verify" | "net.reactivated.fprint.device.enroll", Some(u)) => is_user_uid(u),
+        (a, Some(u)) if REMOVABLE_MEDIA.contains(&a) => active && is_user_uid(u),
         _ => false,
     }
 }
@@ -104,31 +200,72 @@ struct Authority {
     agents: Mutex<Vec<(Subject, String, String)>>,
 }
 
+/// The session's dialog, by either name of the directory.
+const AGENT_EXE: [&str; 2] = ["/usr/bin/cosmic-osd", "/bin/cosmic-osd"];
+
+async fn on_the_bus(conn: &zbus::Connection, name: &str) -> bool {
+    let Ok(name) = zbus::names::BusName::try_from(name) else { return false };
+    match zbus::fdo::DBusProxy::new(conn).await {
+        Ok(bus) => bus.name_has_owner(name).await.unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+impl Authority {
+    async fn register(&self, conn: &zbus::Connection, subject: Subject, locale: String, path: String, sender: Option<String>) -> zbus::fdo::Result<()> {
+        let denied = |m: &str| Err(zbus::fdo::Error::AccessDenied(m.into()));
+        let Some(sender) = sender else { return denied("no sender") };
+        let name = zbus::names::BusName::try_from(sender.as_str()).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        let pid = zbus::fdo::DBusProxy::new(conn).await?.get_connection_unix_process_id(name).await?;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap_or_default();
+        if !AGENT_EXE.iter().any(|a| exe == std::path::Path::new(a)) {
+            log(format_args!("agent refused: {sender} pid {pid} {}", exe.display()));
+            return denied("only cosmic-osd is an authentication agent here");
+        }
+        let others: Vec<String> = self.agents.lock().unwrap().iter().map(|a| a.2.clone()).filter(|s| *s != sender).collect();
+        let mut gone = Vec::new();
+        for o in others {
+            if on_the_bus(conn, &o).await {
+                log(format_args!("agent refused: {sender}, {o} is registered"));
+                return denied("an authentication agent is registered already");
+            }
+            gone.push(o);
+        }
+        let mut agents = self.agents.lock().unwrap();
+        // Another one may have come while the bus was asked.
+        if agents.iter().any(|a| a.2 != sender && !gone.contains(&a.2)) {
+            return denied("an authentication agent is registered already");
+        }
+        log(format_args!("agent registered: {sender} {path} ({} {locale})", subject.0));
+        agents.clear();
+        agents.push((subject, path, sender));
+        Ok(())
+    }
+}
+
 #[zbus::interface(name = "org.freedesktop.PolicyKit1.Authority")]
 impl Authority {
-    fn register_authentication_agent(
+    async fn register_authentication_agent(
         &self,
+        #[zbus(connection)] conn: &zbus::Connection,
         subject: Subject,
         locale: String,
         object_path: String,
         #[zbus(header)] hdr: zbus::message::Header<'_>,
-    ) {
-        let sender = hdr.sender().map(|s| s.to_string()).unwrap_or_default();
-        log(format_args!("agent registered: {sender} {object_path} ({} {locale})", subject.0));
-        let mut agents = self.agents.lock().unwrap();
-        agents.retain(|a| a.2 != sender);
-        agents.push((subject, object_path, sender));
+    ) -> zbus::fdo::Result<()> {
+        self.register(conn, subject, locale, object_path, hdr.sender().map(|s| s.to_string())).await
     }
 
-    fn register_authentication_agent_with_options(
+    async fn register_authentication_agent_with_options(
         &self,
+        #[zbus(connection)] conn: &zbus::Connection,
         subject: Subject,
         locale: String,
         object_path: String,
         _options: HashMap<String, OwnedValue>,
         #[zbus(header)] hdr: zbus::message::Header<'_>,
-    ) {
-        self.register_authentication_agent(subject, locale, object_path, hdr)
+    ) -> zbus::fdo::Result<()> {
+        self.register(conn, subject, locale, object_path, hdr.sender().map(|s| s.to_string())).await
     }
 
     fn unregister_authentication_agent(
@@ -149,21 +286,31 @@ impl Authority {
         #[zbus(connection)] conn: &zbus::Connection,
         subject: Subject,
         action_id: String,
-        _details: HashMap<String, String>,
+        details: HashMap<String, String>,
         _flags: u32,
         _cancellation_id: String,
-    ) -> (bool, bool, HashMap<String, String>) {
+    ) -> Answer {
         let uid = match subject_uid(&subject) {
             Some(u) => Some(u),
             None => bus_name_uid(conn, &subject).await,
         };
-        let authorized = authorize(&action_id, uid);
+        let active = match uid {
+            Some(u) if u != 0 && REMOVABLE_MEDIA.contains(&action_id.as_str()) => in_active_session(conn, &subject, u).await,
+            _ => false,
+        };
+        let authorized = authorize(&action_id, uid, active)
+            && (uid == Some(0)
+                || action_id != MOUNT
+                || match std::fs::read_to_string("/etc/fstab") {
+                    Ok(t) => user_volume(&details, &t),
+                    Err(e) => e.kind() == std::io::ErrorKind::NotFound && user_volume(&details, ""),
+                });
         log(format_args!(
             "CheckAuthorization {action_id} subject={} uid={uid:?} -> {}",
             subject.0,
             if authorized { "yes" } else { "no" }
         ));
-        (authorized, false, HashMap::new())
+        ((authorized, false, HashMap::new()),)
     }
 
     fn cancel_check_authorization(&self, _cancellation_id: String) {}
@@ -200,9 +347,34 @@ impl Authority {
     }
 }
 
+/// Where the session's password dialog is, for services of the same session.
+struct Agents;
+
+#[zbus::interface(name = "org.leandros.AuthenticationAgents")]
+impl Agents {
+    /// Bus name and object path of the agent.
+    async fn current(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
+    ) -> zbus::fdo::Result<(String, String)> {
+        let authority = server.interface::<_, Authority>(PATH).await?;
+        let agent = {
+            let a = authority.get().await;
+            let a = a.agents.lock().unwrap();
+            a.first().map(|(_, path, sender)| (sender.clone(), path.clone()))
+        };
+        match agent {
+            Some(a) if on_the_bus(conn, &a.0).await => Ok(a),
+            _ => Err(zbus::fdo::Error::Failed("no authentication agent is registered".into())),
+        }
+    }
+}
+
 pub async fn serve(builder: zbus::connection::Builder<'_>) -> zbus::Result<zbus::Connection> {
     builder
         .serve_at(PATH, Authority { agents: Mutex::new(Vec::new()) })?
+        .serve_at(PATH, Agents)?
         .name(NAME)?
         .build()
         .await
@@ -210,7 +382,7 @@ pub async fn serve(builder: zbus::connection::Builder<'_>) -> zbus::Result<zbus:
 
 #[cfg(test)]
 mod tests {
-    use super::{authorize, stat_start_time, subject_uid, Subject};
+    use super::*;
     use std::collections::HashMap;
     use zbus::zvariant::Value;
 
@@ -247,30 +419,96 @@ mod tests {
     }
 
     #[test]
+    fn a_process_is_known_by_start_time_and_uid() {
+        let me = proc_id(std::process::id()).unwrap();
+        // SAFETY: plain libc getter.
+        assert_eq!(me.1, unsafe { libc::getuid() });
+        assert_eq!(proc_id(u32::MAX), None);
+    }
+
+    #[test]
+    fn users_may_mount_removable_media_only() {
+        let u = Some(1000);
+        for a in ["filesystem-mount", "eject-media", "power-off-drive"] {
+            let a = format!("org.freedesktop.udisks2.{a}");
+            assert!(authorize(&a, u, true) && authorize(&a, Some(0), false));
+            assert!(!authorize(&a, u, false), "not from a session that is remote or not on the screen");
+            assert!(!authorize(&a, Some(65534), true) && !authorize(&a, None, true));
+        }
+        for a in ["filesystem-mount-system", "filesystem-mount-other-seat", "filesystem-fstab", "modify-device", "modify-device-system", "open-device"] {
+            assert!(!authorize(&format!("org.freedesktop.udisks2.{a}"), u, true));
+        }
+    }
+
+    fn volume(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn users_mount_the_listed_file_systems_only() {
+        for t in ["vfat", "exfat", "ext4"] {
+            assert!(user_volume(&volume(&[("id.type", t)]), ""));
+        }
+        for t in ["xfs", "f2fs", "btrfs", "ntfs", "ext2", "VFAT", "auto", ""] {
+            assert!(!user_volume(&volume(&[("id.type", t)]), ""), "{t}");
+        }
+        assert!(!user_volume(&volume(&[("id.label", "vfat")]), ""), "nothing was found on the disk");
+    }
+
+    #[test]
+    fn volumes_of_fstab_are_the_administrators() {
+        let v = volume(&[
+            ("id.type", "vfat"),
+            ("id.label", "My Stick"),
+            ("id.uuid", "12AB-34CD"),
+            ("partition.uuid", "1ead0001-01"),
+            ("partition.name", "data"),
+            ("device", "/dev/null"),
+        ]);
+        for l in ["LABEL=My\\040Stick /home", "UUID=\"12ab-34cd\" /x", "PARTUUID=1ead0001-01 /x", "PARTLABEL=data /x", " /dev/null /x"] {
+            assert!(!user_volume(&v, &format!("# comment\n\n{l} auto defaults 0 0\n")), "{l}");
+        }
+        assert!(user_volume(&v, "#LABEL=My\\040Stick /a\nLABEL=other /b\nproc /proc proc\n/dev/zero /c\n"));
+    }
+
+    #[test]
+    fn the_answer_is_one_struct() {
+        let wire = |m: zbus::Result<zbus::Message>| {
+            let m = m.unwrap();
+            let d = m.data();
+            d.windows(10).any(|w| w == b"(bba{ss})\0")
+        };
+        let build = || zbus::Message::signal("/a", "a.b", "C").unwrap();
+        let a: Answer = ((true, false, HashMap::new()),);
+        assert!(wire(build().build(&a)));
+        assert!(!wire(build().build(&a.0)), "control: three values");
+    }
+
+    #[test]
     fn system_and_nobody_uids_get_nothing() {
         for u in [1u32, 999, 65534, u32::MAX] {
-            assert!(!authorize("net.reactivated.fprint.device.verify", Some(u)));
-            assert!(!authorize("net.reactivated.fprint.device.enroll", Some(u)));
+            assert!(!authorize("net.reactivated.fprint.device.verify", Some(u), false));
+            assert!(!authorize("net.reactivated.fprint.device.enroll", Some(u), false));
         }
     }
 
     #[test]
     fn root_is_always_authorized() {
-        assert!(authorize("net.reactivated.fprint.device.setusername", Some(0)));
-        assert!(authorize("org.example.anything", Some(0)));
+        assert!(authorize("net.reactivated.fprint.device.setusername", Some(0), false));
+        assert!(authorize("org.example.anything", Some(0), false));
     }
 
     #[test]
     fn fprint_verify_and_enroll_open_to_local_users() {
-        assert!(authorize("net.reactivated.fprint.device.verify", Some(1000)));
-        assert!(authorize("net.reactivated.fprint.device.enroll", Some(1000)));
+        assert!(authorize("net.reactivated.fprint.device.verify", Some(1000), false));
+        assert!(authorize("net.reactivated.fprint.device.enroll", Some(1000), false));
     }
 
     #[test]
     fn everything_else_is_root_only_or_unknown_caller_denied() {
-        assert!(!authorize("net.reactivated.fprint.device.setusername", Some(1000)));
-        assert!(!authorize("org.freedesktop.login1.reboot", Some(1000)));
-        assert!(!authorize("net.reactivated.fprint.device.verify", None));
-        assert!(!authorize("org.example.anything", None));
+        assert!(!authorize("net.reactivated.fprint.device.setusername", Some(1000), false));
+        assert!(!authorize("org.freedesktop.login1.reboot", Some(1000), false));
+        assert!(!authorize("net.reactivated.fprint.device.verify", None, false));
+        assert!(!authorize("org.example.anything", None, false));
     }
 }

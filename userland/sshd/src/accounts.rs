@@ -115,25 +115,152 @@ pub fn verify_password(user: &User, password: &str) -> bool {
     crate::shadowhash::verify(&field, password.as_bytes())
 }
 
-/// StrictModes, as OpenSSH: the file and every directory from it up to the
-/// home must be owned by the user or root and not writable by group/other.
-fn strict_ok(path: &Path, user: &User) -> Result<(), String> {
-    let home = Path::new(&user.home);
-    let mut p: Option<&Path> = Some(path);
-    while let Some(cur) = p {
-        let md = fs::metadata(cur).map_err(|e| format!("{}: {e}", cur.display()))?;
-        if md.uid() != user.uid && md.uid() != 0 {
-            return Err(format!("bad ownership of {}", cur.display()));
-        }
-        if md.mode() & 0o022 != 0 {
-            return Err(format!("bad modes for {} ({:o})", cur.display(), md.mode() & 0o7777));
-        }
-        if cur == home {
-            break;
-        }
-        p = cur.parent();
+/// StrictModes, as OpenSSH: owned by the user or root and not writable by group/other.
+fn strict_md(path: &Path, md: &fs::Metadata, user: &User) -> Result<(), String> {
+    if md.uid() != user.uid && md.uid() != 0 {
+        return Err(format!("bad ownership of {}", path.display()));
+    }
+    if md.mode() & 0o022 != 0 {
+        return Err(format!("bad modes for {} ({:o})", path.display(), md.mode() & 0o7777));
     }
     Ok(())
+}
+
+/// The largest key or principals file that is read.
+const KEY_FILE_MAX: u64 = 1 << 20;
+
+/// Read a key or principals file with the rights this process has now: the opened file must be a
+/// regular one of at most `KEY_FILE_MAX` bytes, and it and every directory of its real path, up to
+/// the home or `/`, must pass `strict_md`. `Ok(None)`: no such file.
+fn read_strict(path: &Path, user: &User) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let f = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(err(e)),
+    };
+    let md = f.metadata().map_err(err)?;
+    if !md.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    strict_md(path, &md, user)?;
+    if md.len() > KEY_FILE_MAX {
+        return Err(format!("{} is larger than {KEY_FILE_MAX} bytes", path.display()));
+    }
+    let real = fs::canonicalize(path).map_err(err)?;
+    let home = fs::canonicalize(&user.home).ok();
+    let mut dir = real.parent();
+    while let Some(d) = dir {
+        strict_md(d, &fs::metadata(d).map_err(|e| format!("{}: {e}", d.display()))?, user)?;
+        if home.as_deref() == Some(d) {
+            break;
+        }
+        dir = d.parent();
+    }
+    let mut data = Vec::new();
+    // One byte more than allowed: a file that grew meanwhile is refused, not cut.
+    f.take(KEY_FILE_MAX + 1).read_to_end(&mut data).map_err(err)?;
+    if data.len() as u64 > KEY_FILE_MAX {
+        return Err(format!("{} is larger than {KEY_FILE_MAX} bytes", path.display()));
+    }
+    Ok(Some(data))
+}
+
+/// Fork a child that takes the user's identity and runs `body` with the write end of a pipe;
+/// returns what it wrote, at most about `limit` bytes. `None`: the child did not get that far or
+/// did not end by itself. `login`: it is a login session of its own.
+pub fn as_user_child(user: &User, login: bool, limit: usize, body: impl FnOnce(std::os::fd::RawFd)) -> Option<Vec<u8>> {
+    let groups = groups_of(user);
+    let (uid, gid) = (user.uid, user.gid);
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        return None;
+    }
+    if pid == 0 {
+        unsafe {
+            libc::close(fds[0]);
+            if login {
+                crate::cgsession::new_login(uid);
+            }
+            if uid != 0
+                && (libc::setgroups(groups.len() as _, groups.as_ptr()) != 0
+                    || libc::setresgid(gid, gid, gid) != 0
+                    || libc::setresuid(uid, uid, uid) != 0
+                    || libc::getuid() != uid
+                    || libc::geteuid() != uid
+                    || libc::setuid(0) == 0)
+            {
+                libc::_exit(1)
+            }
+        }
+        body(fds[1]);
+        unsafe { libc::_exit(0) }
+    }
+    unsafe { libc::close(fds[1]) };
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = unsafe { libc::read(fds[0], buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if n <= 0 || out.len() > limit {
+            break;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+    }
+    let mut st = 0;
+    unsafe {
+        libc::close(fds[0]);
+        while libc::waitpid(pid, &mut st, 0) < 0
+            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {}
+    }
+    (st == 0).then_some(out)
+}
+
+/// Write all of `data` to `fd` (in the child of `as_user_child`).
+pub fn write_all_fd(fd: std::os::fd::RawFd, mut data: &[u8]) {
+    while !data.is_empty() {
+        let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+        if n > 0 {
+            data = &data[n as usize..];
+        } else if n == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return;
+        }
+    }
+}
+
+/// `read_strict` with the user's identity, as text. The first byte of the child's answer says what
+/// follows: `d` the data, `n` nothing (no such file), `e` the reason of a refusal.
+fn read_user_file(path: &Path, user: &User) -> Result<Option<String>, String> {
+    let out = as_user_child(user, false, KEY_FILE_MAX as usize + 1, |w| match read_strict(path, user) {
+        Ok(Some(d)) => {
+            write_all_fd(w, b"d");
+            write_all_fd(w, &d);
+        }
+        Ok(None) => write_all_fd(w, b"n"),
+        Err(why) => write_all_fd(w, format!("e{why}").as_bytes()),
+    })
+    .unwrap_or_default();
+    match out.split_first() {
+        Some((b'd', d)) => match std::str::from_utf8(d) {
+            Ok(t) => Ok(Some(t.to_string())),
+            Err(_) => Err(format!("{} is not a text file", path.display())),
+        },
+        Some((b'n', _)) => Ok(None),
+        Some((b'e', why)) => Err(String::from_utf8_lossy(why).into_owned()),
+        _ => Err(format!("{}: cannot read it as {}", path.display(), user.name)),
+    }
 }
 
 /// The text form of an address, an IPv4-mapped IPv6 one as plain IPv4.
@@ -170,8 +297,7 @@ pub fn principals_path(user: &User, file: &str) -> Result<PathBuf, String> {
 /// The file and its directories obey StrictModes. `Ok(None)` = no line matches.
 pub fn principals_match(user: &User, file: &str, cert_principals: &[String]) -> Result<Option<KeyOpts>, String> {
     let path = principals_path(user, file)?;
-    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    strict_ok(&path, user)?;
+    let text = read_user_file(&path, user)?.ok_or_else(|| format!("{}: no such file", path.display()))?;
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let (opts, names) = if line.split_whitespace().count() > 1 {
             let (o, n) = split_options(line);
@@ -524,12 +650,11 @@ fn parse_options(opts: &str) -> Result<KeyOpts, String> {
 /// line's options. Lines with options this server does not implement are
 /// skipped, so a restricted key never gets an unrestricted login.
 pub fn key_authorized(user: &User, file: &str, key: &PublicKey) -> Result<Option<KeyOpts>, String> {
+    if file.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
     let path = authorized_keys_path(user, file);
-    let text = match fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(_) => return Ok(None),
-    };
-    strict_ok(&path, user)?;
+    let Some(text) = read_user_file(&path, user)? else { return Ok(None) };
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -551,11 +676,18 @@ pub fn key_authorized(user: &User, file: &str, key: &PublicKey) -> Result<Option
 
 /// The `cert-authority` lines of the user's authorized_keys: (CA key, line options).
 pub fn cert_authorities(user: &User, file: &str) -> Vec<(PublicKey, KeyOpts)> {
-    let path = authorized_keys_path(user, file);
-    let Ok(text) = fs::read_to_string(&path) else { return Vec::new() };
-    if strict_ok(&path, user).is_err() {
+    if file.eq_ignore_ascii_case("none") {
         return Vec::new();
     }
+    let path = authorized_keys_path(user, file);
+    let text = match read_user_file(&path, user) {
+        Ok(Some(t)) => t,
+        Ok(None) => return Vec::new(),
+        Err(why) => {
+            crate::log(&format!("authorized_keys of {} ignored: {why}", user.name));
+            return Vec::new();
+        }
+    };
     let mut out = Vec::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let (opts, rest) = split_options(line);
@@ -742,4 +874,81 @@ pub fn principals_match_text(user: &User, text: &str, cert_principals: &[String]
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Home(PathBuf, User);
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A home of the user the test runs as. The directories above it are not checked, so it can be
+    /// in the temporary directory.
+    fn home(name: &str) -> Home {
+        let base = std::env::temp_dir().join(format!("sshd-unit-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join(".ssh")).unwrap();
+        let base = fs::canonicalize(&base).unwrap();
+        for d in [base.clone(), base.join(".ssh")] {
+            fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let user = User { name: "t".into(), uid, gid, home: base.display().to_string(), shell: "/bin/sh".into() };
+        Home(base, user)
+    }
+
+    fn put(p: &Path, text: &[u8], mode: u32) {
+        fs::write(p, text).unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn key_file_rules() {
+        let h = home("rules");
+        let f = h.0.join(".ssh/authorized_keys");
+        assert_eq!(read_strict(&f, &h.1), Ok(None));
+        put(&f, b"text\n", 0o600);
+        assert_eq!(read_strict(&f, &h.1), Ok(Some(b"text\n".to_vec())));
+        put(&f, b"text\n", 0o620);
+        assert!(read_strict(&f, &h.1).unwrap_err().contains("bad modes"));
+        put(&f, b"text\n", 0o600);
+        fs::set_permissions(h.0.join(".ssh"), fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(read_strict(&f, &h.1).unwrap_err().contains("bad modes"));
+    }
+
+    #[test]
+    fn a_link_is_judged_by_its_real_path() {
+        let h = home("link");
+        let f = h.0.join(".ssh/authorized_keys");
+        fs::create_dir(h.0.join("open")).unwrap();
+        fs::set_permissions(h.0.join("open"), fs::Permissions::from_mode(0o777)).unwrap();
+        put(&h.0.join("open/keys"), b"k\n", 0o600);
+        std::os::unix::fs::symlink("../open/keys", &f).unwrap();
+        assert!(read_strict(&f, &h.1).unwrap_err().contains("bad modes"));
+        fs::set_permissions(h.0.join("open"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(read_strict(&f, &h.1), Ok(Some(b"k\n".to_vec())));
+    }
+
+    #[test]
+    fn only_regular_files_of_a_sane_size() {
+        let h = home("kind");
+        let f = h.0.join(".ssh/authorized_keys");
+        std::os::unix::fs::symlink("/dev/zero", &f).unwrap();
+        assert!(read_strict(&f, &h.1).unwrap_err().contains("not a regular file"));
+        fs::remove_file(&f).unwrap();
+        let c = std::ffi::CString::new(f.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(read_strict(&f, &h.1).unwrap_err().contains("not a regular file"));
+        fs::remove_file(&f).unwrap();
+        put(&f, b"", 0o600);
+        fs::OpenOptions::new().write(true).open(&f).unwrap().set_len(KEY_FILE_MAX + 1).unwrap();
+        assert!(read_strict(&f, &h.1).unwrap_err().contains("larger"));
+    }
 }

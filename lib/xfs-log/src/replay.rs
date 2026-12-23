@@ -314,6 +314,38 @@ pub fn lsn_off(b: &[u8]) -> Option<usize> {
     Some(off)
 }
 
+/// Where a recognised self-describing block says what it is: the offsets of its own block address (`None`: an AG
+/// header or the superblock, which hold no address) and of the filesystem's uuid. `meta_uuid`: the
+/// volume has the META_UUID feature (the superblock then carries the metadata uuid in a field of its own).
+pub(crate) fn id_offs(b: &[u8], meta_uuid: bool) -> Option<(Option<usize>, usize)> {
+    lsn_off(b)?;
+    Some(match be32(b, 0) {
+        SB_MAGIC => (None, if meta_uuid { 248 } else { 32 }),
+        AGF_MAGIC => (None, 64),
+        AGI_MAGIC => (None, 296),
+        AGFL_MAGIC => (None, 8),
+        MAGIC_BNOBT | MAGIC_CNTBT | MAGIC_INOBT | MAGIC_FINOBT | MAGIC_RMAPBT | MAGIC_REFCBT => (Some(16), 32),
+        MAGIC_BMBT => (Some(24), 40),
+        DIR3_BLOCK_MAGIC | DIR3_DATA_MAGIC | DIR3_FREE_MAGIC => (Some(8), 24),
+        ATTR_RMT_MAGIC | SYMLINK_RMT_MAGIC => (Some(40), 16),
+        _ => (Some(16), 32),
+    })
+}
+
+/// The LSN of the block read from `daddr`, when it really is metadata of this filesystem at this place. A freed
+/// block can hold old file data (an image of another XFS volume, or a copy of this one's metadata) that
+/// has a known magic: its LSN field says nothing about the change to replay, and trusting it would drop the change.
+/// The address is checked as well as the uuid: a block that names another place was not written here by the log. (Stricter than
+/// Linux's recovery, which asks for less; a change that is applied although it was home already does no harm.)
+fn own_lsn(sb: &Superblock, daddr: u64, b: &[u8]) -> Option<u64> {
+    let meta_uuid = sb.features_incompat & xfs_core::feature::INCOMPAT_META_UUID != 0;
+    let (bo, uo) = id_offs(b, meta_uuid)?;
+    if b.get(uo..uo + 16)? != &sb.block_uuid()[..] || bo.is_some_and(|o| be64(b, o) != daddr) {
+        return None;
+    }
+    block_lsn(b)
+}
+
 /// CRC field offset of a recognised self-describing block.
 pub fn crc_off(b: &[u8]) -> Option<usize> {
     if b.len() < 16 {
@@ -470,7 +502,7 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
         }
         let mut buf = self.read(b.blkno, b.len)?;
         if b.flags & BLF_INODE_BUF == 0 {
-            if let Some(bl) = block_lsn(&buf) {
+            if let Some(bl) = own_lsn(self.sb, b.blkno, &buf) {
                 // derived: a block whose LSN field is all ones (remote attribute value blocks are
                 // written outside the log and carry no LSN) never wins the comparison: Linux replays
                 // over it (xd2-1: a leaf block replayed over a stale remote-value block).
@@ -621,7 +653,9 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
             if be16(d, 0) != DINODE_MAGIC {
                 return Err(LogError::Corrupt("inode magic on disk"));
             }
-            if d[4] == 3 && be64(d, 112) >= lsn {
+            // an inode of another volume or another place (old file data) has no say, as in `own_lsn`
+            let own = d[4] == 3 && be64(d, 152) == it.ino && d[160..176] == sb.block_uuid()[..];
+            if own && be64(d, 112) >= lsn {
                 self.stats.inodes_skipped_lsn += 1;
                 return Ok(());
             }

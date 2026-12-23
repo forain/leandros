@@ -30,6 +30,7 @@ const CAP_BPF: u32 = 39;
 
 const EPERM: isize = -1;
 const E2BIG: isize = -7;
+const ENOMEM: isize = -12;
 const EFAULT: isize = -14;
 const EINVAL: isize = -22;
 const ENOSPC: isize = -28;
@@ -93,7 +94,9 @@ fn prog_load(a: &Attr) -> isize {
     // The license string must be readable (Linux strncpy_from_user -> EFAULT).
     let mut lic = [0u8; 1];
     if license == 0 || unsafe { ua::copy_from_user(lic.as_mut_ptr(), license, 1) } != 0 { return EFAULT; }
-    let mut raw: Vec<u8> = alloc::vec![0u8; cnt as usize * 8];
+    let mut raw: Vec<u8> = Vec::new();
+    if raw.try_reserve_exact(cnt as usize * 8).is_err() { return ENOMEM; }
+    raw.resize(cnt as usize * 8, 0);
     if unsafe { ua::copy_from_user(raw.as_mut_ptr(), insns, raw.len()) } != 0 { return EFAULT; }
     let prog = match bpfcg::Program::load(&raw) {
         Ok(p) => p,
@@ -119,7 +122,7 @@ fn prog_load(a: &Attr) -> isize {
 }
 
 /// Resolve the cgroup directory fd and attach type shared by ATTACH/DETACH/QUERY.
-fn target(fd: u32, atype: u32) -> Result<sched::cgroup::CgId, isize> {
+fn target(fd: u32, atype: u32) -> Result<sched::cgroup::Held, isize> {
     if atype != BPF_CGROUP_DEVICE { return Err(EINVAL); }
     vfs::cgroup_of_fd(sched::current_pid(), fd as usize).map_err(|e| e as isize)
 }
@@ -133,7 +136,7 @@ fn prog_attach(a: &Attr) -> isize {
     let replace = if flags & bpfcg::BPF_F_REPLACE != 0 {
         match vfs::bpf_prog_of_fd(me, a.u32(16) as usize) { Ok(i) => Some(i), Err(e) => return e as isize }
     } else { None };
-    match bpfcg::attach(cg, prog, flags, replace) { Ok(()) => 0, Err(e) => e as isize }
+    match bpfcg::attach(cg.id(), prog, flags, replace) { Ok(()) => 0, Err(e) => e as isize }
 }
 
 fn prog_detach(a: &Attr) -> isize {
@@ -144,7 +147,7 @@ fn prog_detach(a: &Attr) -> isize {
         Err(_) if a.u32(4) == 0 => None,
         Err(e) => return e as isize,
     };
-    match bpfcg::detach(cg, prog) { Ok(()) => 0, Err(e) => e as isize }
+    match bpfcg::detach(cg.id(), prog) { Ok(()) => 0, Err(e) => e as isize }
 }
 
 fn prog_get_fd_by_id(a: &Attr) -> isize {
@@ -164,7 +167,7 @@ fn prog_query(a: &Attr, uattr: usize, size: usize) -> isize {
     let qflags = a.u32(8);
     if qflags & !BPF_F_QUERY_EFFECTIVE != 0 { return EINVAL; }
     let cg = match target(a.u32(0), a.u32(4)) { Ok(c) => c, Err(e) => return e };
-    let (aflags, ids) = match bpfcg::query(cg, qflags & BPF_F_QUERY_EFFECTIVE != 0) {
+    let (aflags, ids) = match bpfcg::query(cg.id(), qflags & BPF_F_QUERY_EFFECTIVE != 0) {
         Ok(v) => v, Err(e) => return e as isize,
     };
     let (user_ids, user_cnt) = (a.u64(16) as usize, a.u32(24) as usize);

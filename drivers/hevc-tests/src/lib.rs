@@ -1,4 +1,4 @@
-//! Host tests for the HEVC phase-1 command builder; `job.rs` and `regs.rs` are included verbatim.
+//! Host tests for the HEVC phase-1 command builder; the `rpi_hevc` files are included verbatim.
 extern crate alloc;
 
 #[path = "../../src/rpi_hevc/regs.rs"]
@@ -11,7 +11,16 @@ pub mod sand30;
 pub mod sizing;
 #[path = "../../src/rpi_hevc/job.rs"]
 pub mod job;
+#[path = "../../src/rpi_hevc/ctrl.rs"]
+pub mod ctrl;
+#[cfg(test)]
+mod ctrl_tests;
 
+#[path = "../../src/rpi_hevc/front.rs"]
+pub mod front;
+
+#[cfg(test)]
+mod front_ts_tests;
 #[cfg(test)]
 mod sand30_tests;
 
@@ -20,6 +29,25 @@ mod tests {
     use super::job::*;
     use super::sizing::{pu_coeff_sizes, round_up_size};
     use super::regs::*;
+
+    #[test]
+    fn direct_capture_needs_reach_alignment_and_a_guard() {
+        use super::sizing::{direct_guard, sand_frame_bytes, GUARD_MAX, GUARD_MIN};
+        const LIM: usize = 1 << 32;
+        let fb = sand_frame_bytes(1920, 1080);
+        // 1080p in a 4 MiB block: room for the largest guard
+        assert_eq!(direct_guard(0x4000_0000, 4 << 20, fb, LIM), Some(GUARD_MAX));
+        assert_eq!(direct_guard(0x4000_0000, fb + GUARD_MIN, fb, LIM), Some(GUARD_MIN));
+        assert_eq!(direct_guard(0x4000_0000, fb + GUARD_MIN - 1, fb, LIM), None);
+        assert_eq!(direct_guard(0x4000_0000, fb - 1, fb, LIM), None);
+        // the last block below 4 GiB, then the first one the core cannot reach
+        assert_eq!(direct_guard(LIM - (4 << 20), 4 << 20, fb, LIM), Some(GUARD_MAX));
+        assert_eq!(direct_guard(LIM, 4 << 20, fb, LIM), None);
+        assert_eq!(direct_guard(LIM - 4096, 4 << 20, fb, LIM), None);
+        assert_eq!(direct_guard(0, 4 << 20, fb, LIM), None);
+        assert_eq!(direct_guard(0x4000_0040, 4 << 20, fb, LIM), None);
+        assert_eq!(direct_guard(usize::MAX & !4095, 4 << 20, fb, LIM), None);
+    }
 
     fn sps(w: u32, h: u32) -> Sps {
         Sps { chroma_format_idc: 1, width: w, height: h, log2_min_cb_minus3: 0, log2_diff_max_min_cb: 3,
@@ -124,6 +152,134 @@ mod tests {
         let mut sl = islice();
         sl.data_byte_offset = 200;
         assert_eq!(build_plan(&sps(64, 64), &pps(1, 1), &[], None, &[sl], &[0], 19, 1).unwrap_err(), JobError::BadParam);
+    }
+
+    fn plan1(sp: &Sps, pp: &Pps, s: &[Slice]) -> Result<Plan, JobError> {
+        let dpb = [DpbEntry::default(); 16];
+        build_plan(sp, pp, &dpb, None, s, &vec![0; s.len()], 1, 1)
+    }
+    fn pslice() -> Slice { Slice { slice_type: SLICE_P, ..islice() } }
+
+    /// Each case changes one field of a valid picture; the limit itself passes, the next value does not.
+    #[test]
+    fn parameter_ranges() {
+        let bad = Err(JobError::BadParam);
+        let run = |f: &dyn Fn(&mut Sps, &mut Pps, &mut Slice)| {
+            let (mut sp, mut pp, mut s) = (sps(256, 192), pps(4, 3), pslice());
+            f(&mut sp, &mut pp, &mut s);
+            plan1(&sp, &pp, &[s]).map(|_| ())
+        };
+        assert_eq!(run(&|_, _, _| ()), Ok(()));
+        // SPS
+        assert_eq!(run(&|s, _, _| s.width = 252), bad);
+        assert_eq!(run(&|s, _, _| s.log2_min_tb_minus2 = 1), bad);
+        assert_eq!(run(&|s, _, _| s.log2_diff_max_min_tb = 4), bad);
+        assert_eq!(run(&|s, _, _| s.max_th_depth_inter = 4), Ok(()));
+        assert_eq!(run(&|s, _, _| s.max_th_depth_inter = 5), bad);
+        assert_eq!(run(&|s, _, _| s.max_th_depth_intra = 5), bad);
+        assert_eq!(run(&|s, _, _| s.separate_colour_plane = true), Err(JobError::Unsupported));
+        assert_eq!(run(&|s, _, _| { s.pcm = true; s.log2_diff_max_min_pcm_cb = 2 }), Ok(()));
+        assert_eq!(run(&|s, _, _| { s.pcm = true; s.log2_diff_max_min_pcm_cb = 3 }), bad);
+        assert_eq!(run(&|s, _, _| { s.pcm = true; s.pcm_bit_depth_luma_minus1 = 8 }), bad);
+        // PPS
+        assert_eq!(run(&|_, p, _| p.diff_cu_qp_delta_depth = 3), Ok(()));
+        assert_eq!(run(&|_, p, _| p.diff_cu_qp_delta_depth = 4), bad);
+        assert_eq!(run(&|_, p, _| p.cb_qp_offset = 13), bad);
+        assert_eq!(run(&|_, p, _| p.log2_parallel_merge_level_minus2 = 5), bad);
+        assert_eq!(run(&|_, p, _| p.col_bd = vec![0, 1, 4]), Ok(()));
+        assert_eq!(run(&|_, p, _| p.col_bd = vec![0, 9, 4]), bad);
+        assert_eq!(run(&|_, p, _| p.row_bd = vec![0, 2, 2, 3]), bad);
+        assert_eq!(run(&|_, p, _| { p.col_bd = vec![0, 1, 4]; p.entropy_coding_sync = true }), Err(JobError::Unsupported));
+        // Slice
+        assert_eq!(run(&|_, _, s| s.slice_type = 3), bad);
+        assert_eq!(run(&|_, _, s| s.qp_delta = 25), Ok(()));
+        assert_eq!(run(&|_, _, s| s.qp_delta = 26), bad);
+        assert_eq!(run(&|_, _, s| s.qp_delta = -26), Ok(()));
+        assert_eq!(run(&|_, _, s| s.qp_delta = -27), bad);
+        assert_eq!(run(&|_, _, s| s.cr_qp_offset = -13), bad);
+        assert_eq!(run(&|_, p, s| { p.cb_qp_offset = 6; s.cb_qp_offset = 6 }), Ok(()));
+        assert_eq!(run(&|_, p, s| { p.cb_qp_offset = 6; s.cb_qp_offset = 7 }), bad);
+        assert_eq!(run(&|_, p, s| { p.cr_qp_offset = -12; s.cr_qp_offset = -1 }), bad);
+        assert_eq!(run(&|_, p, s| { p.cr_qp_offset = -12; s.cr_qp_offset = 12 }), Ok(()));
+        assert_eq!(run(&|_, _, s| s.tc_offset_div2 = 7), bad);
+        assert_eq!(run(&|_, _, s| s.num_ref_idx_active_minus1[0] = 14), Ok(()));
+        assert_eq!(run(&|_, _, s| s.num_ref_idx_active_minus1[0] = 15), bad);
+        assert_eq!(run(&|_, _, s| s.five_minus_max_num_merge_cand = 5), bad);
+        assert_eq!(run(&|_, _, s| s.dependent = true), bad);
+    }
+
+    #[test]
+    fn weight_denominators() {
+        let run = |luma: u32, delta: i32, weighted: bool| {
+            let mut pp = pps(1, 1);
+            pp.weighted_pred = weighted;
+            let mut s = pslice();
+            s.weights.luma_log2_denom = luma;
+            s.weights.delta_chroma_log2_denom = delta;
+            plan1(&sps(64, 64), &pp, &[s]).is_ok()
+        };
+        assert!(run(7, 0, true) && run(7, -7, true) && run(0, 7, true));
+        assert!(!run(8, 0, true) && !run(7, 1, true) && !run(0, -1, true) && !run(255, -128, true));
+        // Not used without weighted prediction, so whatever it holds is fine.
+        assert!(run(255, 100, false));
+    }
+
+    #[test]
+    fn collocated_picture_must_be_an_active_reference() {
+        let mut sp = sps(64, 64);
+        sp.temporal_mvp = true;
+        let run = |sp: &Sps, f: &dyn Fn(&mut Slice)| {
+            let mut s = pslice();
+            s.temporal_mvp = true;
+            s.num_ref_idx_active_minus1 = [1, 0];
+            f(&mut s);
+            plan1(sp, &pps(1, 1), &[s]).map(|p| p.dpbno_col)
+        };
+        assert_eq!(run(&sp, &|s| s.collocated_ref_idx = 1), Ok(Some(0)));
+        assert_eq!(run(&sp, &|s| s.collocated_ref_idx = 2), Err(JobError::BadParam));
+        // List 1 of a B slice has one entry here.
+        assert_eq!(run(&sp, &|s| { s.slice_type = SLICE_B; s.collocated_ref_idx = 1 }), Err(JobError::BadParam));
+        assert_eq!(run(&sp, &|s| { s.slice_type = SLICE_B; s.collocated_ref_idx = 1; s.collocated_from_l0 = true }), Ok(Some(0)));
+        // An intra picture may carry the flag; it has no collocated picture.
+        assert_eq!(run(&sp, &|s| { s.slice_type = SLICE_I; s.collocated_ref_idx = 9 }), Ok(None));
+        // The slice flag without the SPS flag.
+        assert_eq!(run(&sps(64, 64), &|_| ()), Err(JobError::BadParam));
+    }
+
+    #[test]
+    fn slices_come_in_decoding_order() {
+        let at = |a: u32| Slice { segment_addr: a, ..islice() };
+        let (sp, pp) = (sps(256, 192), pps(4, 3));
+        assert!(plan1(&sp, &pp, &[at(0), at(3), at(8)]).is_ok());
+        assert!(plan1(&sp, &pp, &[at(0), at(8), at(3)]).is_err());
+        assert!(plan1(&sp, &pp, &[at(0), at(0)]).is_err());
+        // With two tile columns CTB 4 (row 1, left tile) is decoded before CTB 2 (row 0, right tile).
+        let mut pt = pps(4, 3);
+        pt.col_bd = vec![0, 2, 4];
+        assert!(plan1(&sp, &pt, &[at(0), at(4), at(2)]).is_ok());
+        assert!(plan1(&sp, &pt, &[at(0), at(2), at(4)]).is_err());
+    }
+
+    #[test]
+    fn negative_qp_of_a_10_bit_picture() {
+        let mut sp = sps(64, 64);
+        sp.bit_depth_luma_minus8 = 2;
+        sp.bit_depth_chroma_minus8 = 2;
+        let p = plan1(&sp, &pps(1, 1), &[Slice { qp_delta: -38, ..islice() }]).unwrap();
+        assert_eq!(p.cmds.iter().find(|c| c.addr == RPI_QP).unwrap().data, 0);
+        assert!(plan1(&sp, &pps(1, 1), &[Slice { qp_delta: -39, ..islice() }]).is_err());
+    }
+
+    #[test]
+    fn reset_is_proven_by_cleared_registers_only() {
+        use super::sizing::reset_proven;
+        assert!(reset_proven(true, &[0x40, 0, 7], &[0, 0, 0]));
+        assert!(!reset_proven(false, &[0x40, 0, 7], &[0, 0, 0]), "the clock never went off");
+        assert!(!reset_proven(true, &[0x40, 0, 7], &[0x40, 0, 7]), "only paused");
+        assert!(!reset_proven(true, &[0x40, 0, 7], &[0, 0, 7]), "one register survived");
+        assert!(!reset_proven(true, &[0, 0, 0], &[0, 0, 0]), "nothing to tell by");
+        assert!(!reset_proven(true, &[1, 0], &[0]));
+        assert!(!reset_proven(true, &[1], &[0xffff_ffff]), "the block does not answer");
     }
 
     #[test]

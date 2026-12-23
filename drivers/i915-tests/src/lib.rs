@@ -644,6 +644,58 @@ mod tests {
         assert_eq!(csb_status_str(0), "none");
     }
 
+    const IDLE: u32 = CSB_ACTIVE_IDLE | CSB_COMPLETE;
+
+    #[test]
+    fn an_idle_event_ends_the_request_it_belongs_to() {
+        let mut w = IdleWatch::default();
+        let a = w.start();
+        assert_eq!(w.event(CSB_IDLE_ACTIVE, a), Idle::No);
+        assert_eq!(w.event(IDLE, a), Idle::Running);
+        w.end(true);
+        assert_eq!(w.event(IDLE, a), Idle::No, "nothing runs");
+    }
+
+    #[test]
+    fn a_late_idle_event_is_not_for_the_next_request() {
+        let mut w = IdleWatch::default();
+        let a = w.start();
+        w.end(false);
+        let b = w.start();
+        assert_ne!(a, b);
+        assert_eq!(w.event(IDLE, a), Idle::Earlier);
+        assert_eq!(w.event(IDLE, b), Idle::Running);
+        // Before the next request starts.
+        w.end(false);
+        assert_eq!(w.event(IDLE, b), Idle::Earlier);
+        // An unknown id does not end a request while an earlier one is open.
+        w.start();
+        w.end(false);
+        let d = w.start();
+        assert_eq!(w.event(IDLE, 0), Idle::No);
+        // The end of this one ends the wait for the earlier one too.
+        assert_eq!(w.event(IDLE, d), Idle::Running);
+        w.end(true);
+        let e = w.start();
+        assert_eq!(w.event(IDLE, e), Idle::Running);
+    }
+
+    #[test]
+    fn a_reset_forgets_and_ids_stay_in_their_field() {
+        let mut w = IdleWatch::default();
+        w.start();
+        w.end(false);
+        w.start();
+        w.reset();
+        assert_eq!(w.event(IDLE, 0x100), Idle::No);
+        let mut before = 0;
+        for _ in 0..(1u32 << 21) + 10 {
+            let id = w.start();
+            assert!(id >= 0x100 && id < 1 << 21 && id != before);
+            before = id;
+        }
+    }
+
     // ── hang detector ───────────────────────────────────────────────────────
 
     #[test]
@@ -1654,6 +1706,32 @@ mod ytiled_tests {
                 assert_eq!(w[l], 1 << 31 | (ln as u32) << 14 | b as u32, "{clk} {htot} {width} level {l}");
             }
         }
+    }
+
+    /// Gen9 memory bandwidth workaround for X-tiled planes: 15 us on top of every level's latency,
+    /// numbers from the Linux formulas (method 1 below one line time, else the smaller method).
+    #[test]
+    fn x_tiled_wm_has_the_latency_workaround() {
+        let w = crate::ddb::skl_plane_wm_x(&LAT, EDP.0, EDP.1, EDP.2, 446);
+        // 17 us: ceil(2 lines) * 15 = 30 blocks, method 1 gives ceil(19.72) = 20; + 1
+        assert_eq!(w[0], 1 << 31 | 2 << 14 | 21);
+        // 19 us at level 1: ceil(22.04) = 23, + 1, + 1 (Display WA #1126)
+        assert_eq!(w[1], 1 << 31 | 2 << 14 | 25);
+        for &(clk, htot, width) in &[EDP, HDMI] {
+            for ddb in [300u32, 446, 578, 892] {
+                let m = skl_plane_wm_scanout(&LAT, clk, htot, width, ddb);
+                let x = crate::ddb::skl_plane_wm_x(&LAT, clk, htot, width, ddb);
+                if crate::ddb::skl_plane_wm_y_rc(&LAT, clk, htot, width, ddb, true)[0] >> 31 == 0 { continue; }
+                for i in 0..8 {
+                    if m[i] >> 31 == 0 { break; }
+                    assert!(x[i] >> 31 != 0 && m[i] & 0x3FF >= x[i] & 0x3FF && m[i] >> 14 & 0x1F >= x[i] >> 14 & 0x1F);
+                }
+            }
+        }
+        // a level the pcode calls unusable stays unusable
+        let mut lat = LAT;
+        lat[3] = 0;
+        assert!(crate::ddb::skl_plane_wm_x(&lat, EDP.0, EDP.1, EDP.2, 892)[3..].iter().all(|&v| v == 0));
     }
 
     #[test]

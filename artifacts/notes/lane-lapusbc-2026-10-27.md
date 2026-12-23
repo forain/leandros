@@ -1,6 +1,6 @@
 # lane lapusbc - USB-C ports via the Alpine Ridge xHCI (2026-10-27)
 
-Status: PARTIAL (code merged, QEMU green on both arches; laptop trial NOT run - laptop 172.16.149.179 was down/unreachable).
+Status: PARTIAL (code merged, QEMU green on both arches; laptop trial NOT run - laptop 192.0.2.179 was down/unreachable).
 
 Implemented per design-lapusbc-2026-10-27.md:
 - D1: `[XHCI] bus N root hub: USB3 ports a-b, USB2 ports c-d; PORTSC p1 0x.. ...` (drivers/usb/src/xhci/mod.rs `log_root_hub`).

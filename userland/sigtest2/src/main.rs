@@ -3,7 +3,8 @@
 //!
 //!  1. `fork()` and `pthread_create()` hand the new task the creator's signal
 //!     mask (`clone.rs` used to zero it, so the "block in main, then spawn
-//!     workers" signalfd pattern silently fell apart).
+//!     workers" signalfd pattern silently fell apart). A handler runs with its
+//!     own signal blocked unless SA_NODEFER is set, and with `sa_mask` always.
 //!  2. A user-mode CPU fault reaches an installed SIGSEGV handler carrying a
 //!     `siginfo_t` (`si_code` SEGV_MAPERR/SEGV_ACCERR, `si_addr`), and the
 //!     handler can `siglongjmp` out. Without a handler — or with SIGSEGV
@@ -88,6 +89,7 @@ const SIG_BLOCK:   c_int = 0;
 const SIG_UNBLOCK: c_int = 1;
 
 const SA_SIGINFO: c_int = 0x0000_0004;
+const SA_NODEFER: c_int = 0x4000_0000;
 
 const SEGV_MAPERR: c_int = 1;
 const SEGV_ACCERR: c_int = 2;
@@ -173,6 +175,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     // 1. mask inheritance
     if !test_fork_inherits_mask() { failures += 1; }
     if !test_pthread_inherits_mask() { failures += 1; }
+    if !test_handler_mask(b"handler_mask\0", 0) { failures += 1; }
+    if !test_handler_mask(b"handler_mask_nodefer\0", SA_NODEFER) { failures += 1; }
     // 2. faults reach handlers
     if !test_segv_handler_siginfo_and_siglongjmp() { failures += 1; }
     if !test_segv_accerr_on_readonly_page() { failures += 1; }
@@ -880,4 +884,47 @@ unsafe fn test_masks_read_back() -> bool {
         Some(0) => report(name, true),
         _ => fail_at(name, 2),
     }
+}
+
+/// The signals blocked while `hm_usr1` ran, how often `hm_usr2` had run by its end, and in all.
+static HM_MASK: AtomicU64 = AtomicU64::new(0);
+static HM_INSIDE: AtomicUsize = AtomicUsize::new(0);
+static HM_USR2: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn hm_usr2(_sig: c_int) { HM_USR2.fetch_add(1, Ordering::SeqCst); }
+
+extern "C" fn hm_usr1(_sig: c_int) {
+    unsafe {
+        let mut now: [sigset_t; 16] = [0; 16];
+        sigprocmask(SIG_BLOCK, core::ptr::null(), now.as_mut_ptr());
+        HM_MASK.store(now[0], Ordering::SeqCst);
+        kill(getpid(), SIGUSR2);
+        HM_INSIDE.store(HM_USR2.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+}
+
+/// `sa_mask` counts whether or not SA_NODEFER is set; the flag is only about the handler's own signal. A signal of
+/// `sa_mask` sent by the handler waits until it has returned, and then the old mask is back.
+unsafe fn test_handler_mask(name: &[u8], flags: c_int) -> bool {
+    let bit = |s: c_int| 1u64 << (s - 1);
+    HM_USR2.store(0, Ordering::SeqCst);
+    let mut act = zeroed_sigaction(Some(hm_usr1));
+    act.sa_flags = flags;
+    act.sa_mask = bit(SIGUSR2);
+    let other = zeroed_sigaction(Some(hm_usr2));
+    if sigaction(SIGUSR1, &act, core::ptr::null_mut()) != 0
+        || sigaction(SIGUSR2, &other, core::ptr::null_mut()) != 0 { return fail_at(name, 1); }
+    kill(getpid(), SIGUSR1);
+    let seen = HM_MASK.load(Ordering::SeqCst);
+    let mut now: [sigset_t; 16] = [0; 16];
+    sigprocmask(SIG_BLOCK, core::ptr::null(), now.as_mut_ptr());
+    let dfl = zeroed_sigaction(sig_dfl());
+    sigaction(SIGUSR1, &dfl, core::ptr::null_mut());
+    sigaction(SIGUSR2, &dfl, core::ptr::null_mut());
+    if seen & bit(SIGUSR2) == 0 { return fail_at(name, 2); }
+    if (seen & bit(SIGUSR1) == 0) != (flags & SA_NODEFER != 0) { return fail_at(name, 3); }
+    if HM_INSIDE.load(Ordering::SeqCst) != 0 { return fail_at(name, 4); }
+    if HM_USR2.load(Ordering::SeqCst) != 1 { return fail_at(name, 5); }
+    if now[0] & (bit(SIGUSR1) | bit(SIGUSR2)) != 0 { return fail_at(name, 6); }
+    report(name, true)
 }

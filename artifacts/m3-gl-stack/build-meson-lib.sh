@@ -3,7 +3,7 @@
 # Produces dynamic .so via zig cc (shared-lib path is fine; only *executables* need the
 # musl-dyn-link.sh workaround). Usage: build-meson-lib.sh <component> <arch>
 set -e
-D=/Users/forain/.claude-forain/jobs/afde2e74/tmp/m3-gl-stack
+D=$HOME/.claude/jobs/afde2e74/tmp/m3-gl-stack
 comp="$1"; arch="$2"
 [ -n "$comp" ] && [ -n "$arch" ] || { echo "usage: build-meson-lib.sh <comp> <arch>"; exit 2; }
 export PATH="/opt/homebrew/opt/bison/bin:$PATH"

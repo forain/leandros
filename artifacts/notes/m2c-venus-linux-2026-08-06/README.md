@@ -1,6 +1,6 @@
 # M2c — Venus/Vulkan investigation on the Linux box, 2026-08-06
 
-Ran on `forain@172.16.158.150`: EndeavourOS, virglrenderer 1.3.0, QEMU 11.0.1,
+Ran on `user@192.0.2.150`: EndeavourOS, virglrenderer 1.3.0, QEMU 11.0.1,
 AMD Ryzen 9 7950X (RADV RAPHAEL_MENDOCINO). Guest: LeandrOS commit `245615b`
 on the `aarch64-kernel-softfloat` branch (aarch64 kernel built softfloat, per
 the M7z4/M2 FP-SIMD fix). QEMU device line for all runs:

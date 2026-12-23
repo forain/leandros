@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "nfstest"
+version = "0.1.0"
+edition = "2021"
+description = "The kernel's NFS 4.2 client against the test server of lib/nfs4 over loopback TCP"
+
+# Standalone, outside the userland workspace: needs std threads and musl.
+# Built by build.sh exactly like userland/killmt.
+[[bin]]
+name = "nfstest"
+path = "src/main.rs"
+
+[dependencies]
+nfs4 = { path = "../../lib/nfs4", features = ["mock"] }
+
+[profile.release]
+panic = "abort"
+opt-level = 2

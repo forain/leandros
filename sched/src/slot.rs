@@ -22,8 +22,9 @@
 //! - `cpu`, `on_rq`, `q_gen`, `vr`, `vd`: under `RQ[cpu]` (`cpu` of an
 //!   unqueued, off-CPU task is also changed by wake placement, which holds
 //!   TASKS and the target queue).
-//! - `weight`: copy of `Task::weight` for the queues; written under TASKS +
-//!   `RQ[cpu]` (renice) or before the task is inserted.
+//! - `weight`: `Task::weight` for the queues, scaled by the cgroup's share
+//!   (`cgweight`; usually not at all); written under `RQ[cpu]` or before the
+//!   task is inserted. `w_base` is the unscaled one.
 //! - `sb_slow`: "the switch-back must take TASKS" (stop_pending,
 //!   group_killed, or a non-owner moved the task out of Ready while it ran);
 //!   set under TASKS, cleared by the slow switch-back under TASKS.
@@ -41,7 +42,7 @@
 //!
 //! All counters are printed by `fmt_stats` into `/proc/rqhold`.
 
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::runqueue::MAX_TASKS;
 use crate::task::{Task, TaskState};
 
@@ -85,6 +86,10 @@ pub struct SchedSlot {
     /// EEVDF virtual runtime / deadline (NICE0 tick units, see task.rs).
     pub vr: AtomicU64,
     pub vd: AtomicU64,
+    /// The home queue's reference (`min_vr`) when the task last left Ready: its
+    /// credit on another queue at the next wake is measured against this one
+    /// (`RqGuard::wake_ref`), so sleeping earns none.
+    pub leave_ref: AtomicU64,
     // ── line 2: dispatch mirror ──
     pub m_ctx: AtomicUsize,
     pub m_kst: AtomicUsize,
@@ -92,7 +97,6 @@ pub struct SchedSlot {
     pub m_as: AtomicUsize,
     pub m_sighint: AtomicUsize,
     pub m_seccomp: AtomicUsize,
-    pub m_gs: AtomicU64,
     pub m_rseq_addr: AtomicUsize,
     pub m_rseq_sig: AtomicU32,
     pub m_reply: AtomicU32,
@@ -107,6 +111,17 @@ pub struct SchedSlot {
     /// `monotonic_ns()` at that syscall's entry (lane procfix `sc_saved_t0`).
     pub sc_t0: AtomicU64,
     pub sc_nr: AtomicU32,
+    /// `Task::cgroup`. The one mirrored field that also changes while the task runs (a move, under TASKS): the
+    /// dispatch in flight stays charged to the cgroup it began in.
+    pub m_cg: AtomicU16,
+    /// The task waits for the next period of its cgroup's `cpu.max` (`cgcpu::throttle`; written by the task).
+    pub thr: AtomicU8,
+    /// `cpu_ns` and `sys_ns` when the task joined its cgroup: that part was charged to the cgroup it left
+    /// (`cg_time`). Written under TASKS.
+    pub cg_cpu0: AtomicU64,
+    pub cg_sys0: AtomicU64,
+    /// When the hung-ready watchdog last reported the task (`scan_check`).
+    pub hung_said: AtomicU64,
     /// Dispatch-in-flight state, on its own cache line (see `RunAcct`).
     pub run: RunAcct,
     // ── line 4: per-thread rusage (lane procfs) ──
@@ -122,9 +137,18 @@ pub struct SchedSlot {
     /// The task runs on another process's address space (vfork child before
     /// exec): its faults are its own, not the lender's `min_flt`/`maj_flt`.
     pub mm_borrowed: core::sync::atomic::AtomicBool,
+    /// A `ksync` wait list names a node on this task's kernel stack (`ksync::NodeOnStack`). Written by the task alone.
+    pub wait_node: core::sync::atomic::AtomicBool,
+    /// `Task::weight`; `weight` is this one scaled by the task's cgroup (`cgweight`), usually the same. Written under
+    /// `RQ[cpu]`.
+    pub w_base: AtomicU32,
+    /// Sleeping locks the task holds or is queued for, and its `must_finish_begin` sections (`ksync::klocks_held`).
+    pub klocks: AtomicU32,
     /// Block-device reads this thread issued (`note_block_read`): what tells
     /// a major fault from a page-cache hit.
     pub io_rd: AtomicU64,
+    /// The cgroup whose memory limit refused this thread a page (`mm::memcg`), until the fault has dealt with it; 0 = none.
+    pub mem_refused: AtomicU32,
     /// sched_setaffinity mask mirror (CPU i = bit i; 0 = every CPU).
     pub aff: AtomicU64,
     /// The thread's epoll snapshot (lane percpu2; was `Task::ep_cache`
@@ -134,6 +158,8 @@ pub struct SchedSlot {
     /// which runs only after the guard was released (AcqRel CAS in
     /// `release`, Acquire load in `on_remove`), so the two never overlap.
     ep_cache: core::cell::UnsafeCell<Option<alloc::boxed::Box<dyn core::any::Any + Send>>>,
+    /// What the running call must give back (`crate::task_kept_swap`). Owner-only and moved out like `ep_cache`.
+    kept: core::cell::UnsafeCell<Option<crate::TaskKept>>,
     /// Listener wake mailbox (lane percpu4): the wakes a parked epoll/poll
     /// listener had received when it was made Ready, moved out of
     /// `Task::listen.ring` by `Task::set_state` (Blocked -> Ready of a
@@ -149,7 +175,7 @@ pub struct SchedSlot {
     lm: core::cell::UnsafeCell<(u32, crate::WakeRing)>,
 }
 
-// SAFETY: every field but `ep_cache` and `lm` is atomic; `ep_cache` is
+// SAFETY: every field but `ep_cache`, `kept` and `lm` is atomic; `ep_cache` and `kept` are
 // owner-only (see its doc), so no two CPUs ever access it at the same time;
 // `lm` is published through `lm_full` (see its doc).
 unsafe impl Sync for SchedSlot {}
@@ -161,7 +187,7 @@ impl SchedSlot {
 const _: () = assert!(core::mem::offset_of!(SchedSlot, nvcsw) % 64 == 0);
 
 /// Per-slot scheduler state, in the task-table window (`mm::tasktab`); grows with the slots in use.
-pub static SCHED: mm::tasktab::TaskArray<SchedSlot, 0, MAX_TASKS> = mm::tasktab::TaskArray::new();
+pub static SCHED: mm::tasktab::TaskArray<SchedSlot, {mm::tasktab::idx::SCHED}, MAX_TASKS> = mm::tasktab::TaskArray::new();
 
 /// `Task::slot` of a task not (yet) in the table.
 pub const NO_SLOT: u16 = u16::MAX;
@@ -249,6 +275,7 @@ pub(crate) fn note_state(idx: u16, old: TaskState, new: TaskState) {
         R4_LAST_ST.store(((old as u32) << 8) | new as u32, Ordering::Relaxed);
     } else if s.on_rq.load(Ordering::Relaxed) != 0 {
         g.remove(i);
+        g.note_leave(i);
         R4_DEQ.fetch_add(1, Ordering::Relaxed);
     }
     drop(g);
@@ -341,7 +368,7 @@ pub static GEN_MISS: AtomicU64 = AtomicU64::new(0);
 
 /// Nanoseconds per 100 Hz tick: vruntime is charged `VT_PER_TICK` per tick
 /// of real CPU time (nice 0), measured in ns.
-const NS_PER_TICK: u64 = 10_000_000;
+pub(crate) const NS_PER_TICK: u64 = 10_000_000;
 
 #[inline]
 pub(crate) fn vr(idx: usize) -> u64 { SCHED[idx].vr.load(Ordering::Relaxed) }
@@ -357,6 +384,18 @@ pub(crate) fn place(idx: usize, min_vr: u64) {
     let v = s.vr.load(Ordering::Relaxed).max(min_vr);
     s.vr.store(v, Ordering::Relaxed);
     s.vd.store(v + Task::slice_vt(weight(idx)), Ordering::Relaxed);
+}
+
+/// Give slot `idx` the queue weight `w`: what is left of its slice stays the same in real time.
+/// The caller holds `RQ[cpu]`.
+pub(crate) fn reweigh(idx: usize, w: u32) {
+    let s = &SCHED[idx];
+    let old = weight(idx);
+    if old == w { return; }
+    let v = s.vr.load(Ordering::Relaxed);
+    let left = s.vd.load(Ordering::Relaxed).saturating_sub(v);
+    s.vd.store(v.saturating_add((left as u128 * old as u128 / w.max(1) as u128) as u64), Ordering::Relaxed);
+    s.weight.store(w.max(1), Ordering::Relaxed);
 }
 
 /// Charge a dispatch that ran `run_ns`. A minimum of one unit (~10 µs) per
@@ -389,10 +428,13 @@ pub(crate) const YL_MAX_RUN_NS: u64 = 1_000_000;
 pub(crate) fn account(idx: usize, run_ns: u64, sys: u64, nr: u32, acc: u64, t0: u64) {
     let s = &SCHED[idx];
     let c = s.cpu_ns.load(Ordering::Relaxed) + run_ns;
-    s.cpu_ns.store(c, Ordering::Relaxed);
-    // After cpu_ns: a reader that saw the old run_t0 and the new cpu_ns sees
-    // run_t0 change on its re-read and retries (`running_elapsed`).
-    s.run.run_t0.store(0, Ordering::Release);
+    // run_t0 first, and cpu_ns with Release: a reader (`cpu_ns_live`) that had
+    // the old run_t0 and sees the new cpu_ns finds run_t0 changed when it reads
+    // it again, and retries. The other way round it would count this stretch
+    // twice. In between it misses the stretch, and `hw` keeps the clock from
+    // going back.
+    s.run.run_t0.store(0, Ordering::Relaxed);
+    s.cpu_ns.store(c, Ordering::Release);
     s.sys_ns.store((s.sys_ns.load(Ordering::Relaxed) + sys).min(c), Ordering::Relaxed);
     s.sc_nr.store(nr, Ordering::Relaxed);
     s.sc_ns.store(acc, Ordering::Relaxed);
@@ -403,11 +445,24 @@ pub(crate) fn account(idx: usize, run_ns: u64, sys: u64, nr: u32, acc: u64, t0: 
     s.yl.store((s.yl.load(Ordering::Relaxed) >= 2 && run_ns < YL_MAX_RUN_NS) as u8, Ordering::Relaxed);
 }
 
+/// `(user_ns, sys_ns)` slot `idx` has used in its present cgroup, from its totals `cpu` and `sys`. `leave`: it moves to
+/// another one now, which starts at zero. The caller holds TASKS.
+pub(crate) fn cg_time(idx: usize, cpu: u64, sys: u64, leave: bool) -> (u64, u64) {
+    let s = &SCHED[idx];
+    let c = cpu.saturating_sub(s.cg_cpu0.load(Ordering::Relaxed));
+    let y = sys.saturating_sub(s.cg_sys0.load(Ordering::Relaxed)).min(c);
+    if leave {
+        s.cg_cpu0.store(cpu, Ordering::Relaxed);
+        s.cg_sys0.store(sys, Ordering::Relaxed);
+    }
+    (c - y, y)
+}
+
 // ── Dispatch mirror ─────────────────────────────────────────────────────────
 
 /// The dispatch values derived from `t`, in mirror order.
 #[inline]
-fn values(t: &Task) -> [u64; 10] {
+fn values(t: &Task) -> [u64; 9] {
     let as_ptr = t.address_space.as_ref()
         .map_or(0usize, |a| alloc::sync::Arc::as_ptr(a) as usize);
     [
@@ -417,15 +472,14 @@ fn values(t: &Task) -> [u64; 10] {
         as_ptr as u64,
         ((t.rseq.addr as u64) ^ ((t.rseq.sig as u64) << 48)),
         &t.sig_hint as *const _ as u64,
-        t.user_gs_base,
         t.reply_port as u64,
         t.pid as u64,
-        t.tgid as u64,
+        t.tgid as u64 | (t.cgroup as u64) << 32,
     ]
 }
 
 #[inline]
-fn mirror(idx: usize) -> [u64; 10] {
+fn mirror(idx: usize) -> [u64; 9] {
     let s = &SCHED[idx];
     [
         s.m_ctx.load(Ordering::Relaxed) as u64,
@@ -434,10 +488,9 @@ fn mirror(idx: usize) -> [u64; 10] {
         s.m_as.load(Ordering::Relaxed) as u64,
         (s.m_rseq_addr.load(Ordering::Relaxed) as u64) ^ ((s.m_rseq_sig.load(Ordering::Relaxed) as u64) << 48),
         s.m_sighint.load(Ordering::Relaxed) as u64,
-        s.m_gs.load(Ordering::Relaxed),
         s.m_reply.load(Ordering::Relaxed) as u64,
         s.m_pid.load(Ordering::Relaxed) as u64,
-        s.m_tgid.load(Ordering::Relaxed) as u64,
+        s.m_tgid.load(Ordering::Relaxed) as u64 | (s.m_cg.load(Ordering::Relaxed) as u64) << 32,
     ]
 }
 
@@ -456,11 +509,11 @@ pub fn publish(t: &Task) {
     s.m_rseq_sig.store(t.rseq.sig, Ordering::Relaxed);
     s.m_sighint.store(&t.sig_hint as *const _ as usize, Ordering::Relaxed);
     s.m_seccomp.store(&t.seccomp as *const _ as usize, Ordering::Relaxed);
-    s.m_gs.store(t.user_gs_base, Ordering::Relaxed);
     s.m_reply.store(t.reply_port, Ordering::Relaxed);
     s.m_pid.store(t.pid, Ordering::Relaxed);
     s.mm_borrowed.store(t.mm_borrowed, Ordering::Relaxed);
     s.m_pidns.store(t.pidns.id() as u32, Ordering::Relaxed);
+    s.m_cg.store(t.cgroup, Ordering::Relaxed);
     s.m_tgid.store(t.tgid, Ordering::Release);
 }
 
@@ -471,7 +524,7 @@ pub fn check_mirror(idx: usize, t: &Task) {
     let v = values(t);
     let m = mirror(idx);
     if v != m {
-        let f = (0..10).find(|&i| v[i] != m[i]).unwrap_or(0);
+        let f = (0..9).find(|&i| v[i] != m[i]).unwrap_or(0);
         MIRROR_MISS.fetch_add(1, Ordering::Relaxed);
         MIRROR_MISS_FIELD.store(f as u32 + 1, Ordering::Relaxed);
         publish(t);
@@ -486,13 +539,13 @@ pub(crate) struct Dispatch {
     pub as_ptr: usize,
     pub sighint: usize,
     pub seccomp: usize,
-    pub gs: u64,
     pub rseq_addr: usize,
     pub rseq_sig: u32,
     pub reply: u32,
     pub pid: u32,
     pub tgid: u32,
     pub pidns: u32,
+    pub cg: u16,
 }
 
 #[inline]
@@ -502,10 +555,10 @@ pub(crate) fn dispatch_values(idx: usize) -> Dispatch {
     Dispatch {
         ctx: s.m_ctx.load(Ordering::Relaxed), kst: s.m_kst.load(Ordering::Relaxed),
         pt: s.m_pt.load(Ordering::Relaxed), as_ptr: s.m_as.load(Ordering::Relaxed),
-        sighint: s.m_sighint.load(Ordering::Relaxed), seccomp: s.m_seccomp.load(Ordering::Relaxed), gs: s.m_gs.load(Ordering::Relaxed),
+        sighint: s.m_sighint.load(Ordering::Relaxed), seccomp: s.m_seccomp.load(Ordering::Relaxed),
         rseq_addr: s.m_rseq_addr.load(Ordering::Relaxed), rseq_sig: s.m_rseq_sig.load(Ordering::Relaxed),
         reply: s.m_reply.load(Ordering::Relaxed), pid: s.m_pid.load(Ordering::Relaxed), tgid,
-        pidns: s.m_pidns.load(Ordering::Relaxed),
+        pidns: s.m_pidns.load(Ordering::Relaxed), cg: s.m_cg.load(Ordering::Relaxed),
     }
 }
 
@@ -528,7 +581,10 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     crate::cpuq::LAST_PULL[idx].store(0, Ordering::Relaxed);
     s.sb_slow.store(0, Ordering::Relaxed);
     s.yl.store(0, Ordering::Relaxed);
-    s.weight.store(t.weight.max(1), Ordering::Relaxed);
+    s.wait_node.store(false, Ordering::Relaxed);
+    s.klocks.store(0, Ordering::Relaxed);
+    s.w_base.store(t.weight.max(1), Ordering::Relaxed);
+    s.weight.store(crate::cgweight::effective(t.weight, t.cgroup), Ordering::Relaxed);
     s.vr.store(0, Ordering::Relaxed);
     s.vd.store(0, Ordering::Relaxed);
     s.cpu_ns.store(0, Ordering::Relaxed);
@@ -538,7 +594,11 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     s.sc_ns.store(0, Ordering::Relaxed);
     s.sc_t0.store(0, Ordering::Relaxed);
     s.sc_nr.store(crate::NO_SYSCALL, Ordering::Relaxed);
+    s.thr.store(0, Ordering::Relaxed);
+    s.cg_cpu0.store(0, Ordering::Relaxed);
+    s.cg_sys0.store(0, Ordering::Relaxed);
     for c in [&s.nvcsw, &s.nivcsw, &s.minflt, &s.majflt, &s.io_rd] { c.store(0, Ordering::Relaxed); }
+    s.mem_refused.store(0, Ordering::Relaxed);
     s.lm_full.store(0, Ordering::Relaxed);
     s.state.store(state_code(t.state), Ordering::Release);
     s.ready_since.store(crate::monotonic_ns(), Ordering::Relaxed);
@@ -557,13 +617,15 @@ pub(crate) fn on_remove(idx: usize, t: &mut Task) {
         panic!("[SCHED] slot {} (pid {}) freed while claimed by cpu {}", idx, t.pid, oc - 1);
     }
     s.gen.fetch_add(1, Ordering::Release);
-    crate::fsctx::on_remove(idx);
+    if let Some(c) = crate::fsctx::on_remove(idx) { t.borrowed_cred = Some(c); }
     s.state.store(0, Ordering::Release);
     // The epoll snapshot goes with the box (dropped by the reaper outside
     // every lock); the slot is clean for its next task.
     // SAFETY: the run guard is clear (checked above), so the owner is gone.
     let c = unsafe { (*s.ep_cache.get()).take() };
     if c.is_some() { t.ep_cache = c; }
+    // SAFETY: as above.
+    t.kept = unsafe { (*s.kept.get()).take() };
     t.slot = NO_SLOT;
 }
 
@@ -612,6 +674,12 @@ pub(crate) fn ep_cache_swap(idx: usize, c: Option<alloc::boxed::Box<dyn core::an
     unsafe { core::mem::replace(&mut *SCHED[idx].ep_cache.get(), c) }
 }
 
+/// [`ep_cache_swap`] for `SchedSlot::kept`.
+pub(crate) fn kept_swap(idx: usize, k: Option<crate::TaskKept>) -> Option<crate::TaskKept> {
+    // SAFETY: owner-only field, see `SchedSlot::ep_cache`.
+    unsafe { core::mem::replace(&mut *SCHED[idx].kept.get(), k) }
+}
+
 /// Dispatch claims the run guard of `idx` for `cpu` (under `RQ[cpu]`).
 /// Panics on a double run or a poisoned task.
 #[inline]
@@ -656,11 +724,12 @@ pub(crate) fn scan_check(idx: usize, t: &Task, now_ns: u64, idle_cpu: bool, filt
     crate::fsctx::check(idx, t);
     if t.state == TaskState::Ready && s.on_cpu.load(Ordering::Relaxed) == 0 && idle_cpu && !filtered {
         let since = s.ready_since.load(Ordering::Relaxed);
-        if now_ns.saturating_sub(since) > 1_000_000_000 {
+        // Reported once per second per task. `ready_since` stays as it is: the pick reads it (`RqGuard::overdue`).
+        if now_ns.saturating_sub(since.max(s.hung_said.load(Ordering::Relaxed))) > 1_000_000_000 {
             HUNG_READY.fetch_add(1, Ordering::Relaxed);
             HUNG_READY_PID.store(t.pid, Ordering::Relaxed);
             crate::cpuq::READY_WAIT_MAX_NS.fetch_max(now_ns.saturating_sub(since), Ordering::Relaxed);
-            s.ready_since.store(now_ns, Ordering::Relaxed); // once per second per task
+            s.hung_said.store(now_ns, Ordering::Relaxed);
             // At most one console line a second in all: this runs under
             // every scheduler lock and a serial line is slow (TCG).
             static LAST_PRINT: AtomicU64 = AtomicU64::new(0);
@@ -689,11 +758,11 @@ pub(crate) fn scan_check(idx: usize, t: &Task, now_ns: u64, idle_cpu: bool, filt
 
 pub fn fmt_stats(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     let l = |c: &AtomicU64| c.load(Ordering::Relaxed);
-    write!(f, " dispatches {} mirror_miss {} mirror_field {} state_miss {} hung_ready {} hung_pid {} rqmiss {} rqmiss_pid {} woken_late {} rq_bad {} gen_miss {} stale {} sb_fast {} sb_slow {} r4_deq {} r4_running {}",
+    write!(f, " dispatches {} mirror_miss {} mirror_field {} state_miss {} hung_ready {} hung_pid {} rqmiss {} rqmiss_pid {} woken_late {} rq_bad {} gen_miss {} link_bad {} stale {} sb_fast {} sb_slow {} r4_deq {} r4_running {}",
         l(&DISPATCHES), l(&MIRROR_MISS), MIRROR_MISS_FIELD.load(Ordering::Relaxed),
         l(&STATE_MISS), l(&HUNG_READY), HUNG_READY_PID.load(Ordering::Relaxed),
         l(&RQMISS), RQMISS_PID.load(Ordering::Relaxed), l(&WOKEN_LATE), l(&RQ_BAD), l(&GEN_MISS),
-        l(&STALE), l(&SB_FAST), l(&SB_SLOW), l(&R4_DEQ), l(&R4_RUNNING))?;
+        l(&crate::runqueue::LINK_BAD), l(&STALE), l(&SB_FAST), l(&SB_SLOW), l(&R4_DEQ), l(&R4_RUNNING))?;
     write!(f, " fsctx_miss {}", crate::fsctx::MISS.load(Ordering::Relaxed))?;
     let l4 = R4_LAST.load(Ordering::Relaxed);
     if l4 != 0 {

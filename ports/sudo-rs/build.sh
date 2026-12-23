@@ -52,7 +52,7 @@ fi
 
 source "$ROOT_DIR/scripts/lib/realpam.sh"
 realpam_stub "$arch" "$WORK/linkstub-$arch"
-DYN_TC="$ROOT_DIR/scripts/toolchain/dyn" sh "$ROOT_DIR/scripts/toolchain/dyn/gen-cargo-config.sh" "$SRC" >/dev/null
+DYN_TC="$ROOT_DIR/scripts/toolchain/dyn" sh "$ROOT_DIR/scripts/toolchain/dyn/gen-cargo-config.sh" "$SRC" "$arch" >/dev/null
 sed -i "s|^rustflags = \[|rustflags = [\n  \"-L\", \"native=$WORK/linkstub-$arch\",|" "$SRC/.cargo/config.toml"
 
 target_triple="${arch}-unknown-linux-musl"

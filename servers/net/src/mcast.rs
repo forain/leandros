@@ -48,11 +48,24 @@ static MEMB: Mutex<alloc::collections::BTreeMap<u32, alloc::vec::Vec<G>>> =
     Mutex::new(alloc::collections::BTreeMap::new());
 static NOALL: Mutex<alloc::collections::BTreeSet<u32>> = Mutex::new(alloc::collections::BTreeSet::new());
 
-/// Stack `sid` was removed: the memberships on it go.
-pub(crate) fn forget_sid(sid: Sid) {
-    let mut g = GROUPS.lock();
-    for v in g.values_mut() { v.retain(|e| e.1 != sid); }
-    g.retain(|_, v| !v.is_empty());
+/// Interface `sid` goes or changes its network namespace: the memberships on
+/// it end, with their filters. `alive`: its stack stays, so it leaves the
+/// groups too. Call it when no socket can find the interface any more.
+pub(crate) fn forget_sid(sid: Sid, alive: bool) {
+    loop {
+        let mut g = GROUPS.lock();
+        let Some(group) = g.values().flatten().find(|e| e.1 == sid).map(|e| e.0) else { break };
+        for (&ofd, v) in g.iter_mut() {
+            let Some(i) = v.iter().position(|&e| e == (group, sid)) else { continue };
+            v.remove(i);
+            drop_filter(ofd, group, sid);
+            memb_del(ofd, group);
+        }
+        g.retain(|_, v| !v.is_empty());
+        if alive { let _ = interface_set(sid, group, false); }
+    }
+    igmp3::forget(sid);
+    mld2::forget(sid);
 }
 
 pub(crate) fn set_all(ofd: u32, on: bool) {
@@ -72,22 +85,19 @@ fn memb_del(ofd: u32, group: G) {
     }
 }
 
-/// The interface a membership request names (Linux ip_mc_find_dev): by
-/// index, else by address, else the one the group routes through.
-fn interface_of(group: G, addr: [u8; 4], ifindex: i32) -> Result<Sid, i32> {
+/// The interface of namespace `ns` a membership request names (Linux
+/// ip_mc_find_dev): by index, else by address, else the one the group routes
+/// through.
+fn interface_of(ns: u16, group: G, addr: [u8; 4], ifindex: i32) -> Result<Sid, i32> {
     const ENODEV: i32 = -19;
-    if ifindex > 0 {
-        let sid = (ifindex - 1) as usize;
-        if sid >= iface::SHARD_BASE || stack_for(sid as Sid).is_none() { return Err(ENODEV); }
-        return Ok(sid as Sid);
-    }
-    if addr != [0; 4] {
-        let a = IpAddress::Ipv4(smoltcp::wire::Ipv4Address(addr));
-        if iface::is_loopback(a) { return Ok(LO); }
-        return iface::holder_of(a).ok_or(ENODEV);
-    }
-    let g = ipaddr(&group);
-    iface::route_select(0, g).or_else(iface::default_sid).ok_or(ENODEV)
+    let sid = if ifindex != 0 {
+        iface::sid_in_ns(ns, ifindex)
+    } else if addr != [0; 4] {
+        iface::sid_of_addr(ns, IpAddress::Ipv4(smoltcp::wire::Ipv4Address(addr)))
+    } else {
+        iface::route_select(ns, ipaddr(&group)).or_else(|| if ns == 0 { iface::default_sid() } else { None })
+    };
+    sid.ok_or(ENODEV)
 }
 
 /// Make stack `sid`'s interface a member of `group` (or stop being one).
@@ -108,7 +118,7 @@ fn interface_set(sid: Sid, group: G, join: bool) -> Result<(), i32> {
     } else if sid >= iface::FIRST_DYN {
         // A tap/tun/veth stack: the IGMPv3 reporter sends through the stack's
         // own device; a v1/v2-compat report from here has no wire to take.
-        let mut dev = framedev::FrameDev { rx: Default::default(), tx: alloc::vec::Vec::new(), mtu: 1500 };
+        let mut dev = framedev::FrameDev::new(Default::default(), 0, 1500);
         if join { s.interface.join_multicast_group(&mut dev, g, now) }
         else { s.interface.leave_multicast_group(&mut dev, g, now) }
     } else {
@@ -154,10 +164,10 @@ pub(crate) enum SrcOp { Add, Drop, Block, Unblock }
 /// from `group`. `Add` on a group not yet joined joins it in include mode;
 /// the others need a prior membership (EINVAL). Include and exclude
 /// (blocked) lists cannot be mixed while non-empty (EINVAL).
-pub(crate) fn source(ofd: u32, op: SrcOp, group: G, addr: [u8; 4], ifindex: i32, src: G) -> Result<(), i32> {
+pub(crate) fn source(ns: u16, ofd: u32, op: SrcOp, group: G, addr: [u8; 4], ifindex: i32, src: G) -> Result<(), i32> {
     const EINVAL: i32 = -22; const EADDRINUSE: i32 = -98; const EADDRNOTAVAIL: i32 = -99; const ENOBUFS: i32 = -105;
     if is_mcast(&src) { return Err(EINVAL); }
-    let sid = interface_of(group, addr, ifindex)?;
+    let sid = interface_of(ns, group, addr, ifindex)?;
     let mut g = GROUPS.lock();
     let member = g.get(&ofd).map_or(false, |m| m.contains(&(group, sid)));
     if !member {
@@ -234,9 +244,9 @@ pub(crate) fn src_accepts(owner: u32, group: G, src: G) -> bool {
 /// IP_MSFILTER set (RFC 3678 setipv4sourcefilter): replace the source list
 /// of an existing membership. Include with no sources hears nothing;
 /// exclude with none is the plain any-source membership.
-pub(crate) fn msfilter_set(ofd: u32, group: G, addr: [u8; 4], ifindex: i32, include: bool, srcs: &[G]) -> Result<(), i32> {
+pub(crate) fn msfilter_set(ns: u16, ofd: u32, group: G, addr: [u8; 4], ifindex: i32, include: bool, srcs: &[G]) -> Result<(), i32> {
     const EINVAL: i32 = -22; const EADDRNOTAVAIL: i32 = -99; const ENOBUFS: i32 = -105;
-    let sid = interface_of(group, addr, ifindex).map_err(|_| EADDRNOTAVAIL)?;
+    let sid = interface_of(ns, group, addr, ifindex).map_err(|_| EADDRNOTAVAIL)?;
     let g = GROUPS.lock();
     if !g.get(&ofd).map_or(false, |m| m.contains(&(group, sid))) { return Err(EADDRNOTAVAIL); }
     if srcs.iter().any(is_mcast) { return Err(EINVAL); }
@@ -254,9 +264,9 @@ pub(crate) fn msfilter_set(ofd: u32, group: G, addr: [u8; 4], ifindex: i32, incl
 }
 
 /// IP_MSFILTER get: (include, sources) of a membership.
-pub(crate) fn msfilter_get(ofd: u32, group: G, addr: [u8; 4], ifindex: i32) -> Result<(bool, alloc::vec::Vec<G>), i32> {
+pub(crate) fn msfilter_get(ns: u16, ofd: u32, group: G, addr: [u8; 4], ifindex: i32) -> Result<(bool, alloc::vec::Vec<G>), i32> {
     const EADDRNOTAVAIL: i32 = -99;
-    let sid = interface_of(group, addr, ifindex).map_err(|_| EADDRNOTAVAIL)?;
+    let sid = interface_of(ns, group, addr, ifindex).map_err(|_| EADDRNOTAVAIL)?;
     let g = GROUPS.lock();
     if !g.get(&ofd).map_or(false, |m| m.contains(&(group, sid))) { return Err(EADDRNOTAVAIL); }
     let fl = FILTERS.lock();
@@ -309,8 +319,8 @@ fn note(g: &Groups, sid: Sid, group: G) {
 }
 
 /// IP_ADD_MEMBERSHIP for description `ofd`.
-pub(crate) fn join(ofd: u32, group: G, addr: [u8; 4], ifindex: i32) -> Result<(), i32> {
-    let sid = interface_of(group, addr, ifindex)?;
+pub(crate) fn join(ns: u16, ofd: u32, group: G, addr: [u8; 4], ifindex: i32) -> Result<(), i32> {
+    let sid = interface_of(ns, group, addr, ifindex)?;
     let mut g = GROUPS.lock();
     join_locked(&mut g, ofd, group, sid)?;
     note(&g, sid, group);
@@ -334,8 +344,8 @@ fn join_locked(g: &mut Groups, ofd: u32, group: G, sid: Sid) -> Result<(), i32> 
 /// IP_DROP_MEMBERSHIP for description `ofd`: the membership of `group` on
 /// the interface named (by index, else address); with neither, the first
 /// membership of that group (Linux ip_mc_leave_group).
-pub(crate) fn leave(ofd: u32, group: G, addr: [u8; 4], ifindex: i32) -> Result<(), i32> {
-    let want = if ifindex > 0 || addr != [0; 4] { Some(interface_of(group, addr, ifindex).map_err(|_| -99i32)?) } else { None };
+pub(crate) fn leave(ns: u16, ofd: u32, group: G, addr: [u8; 4], ifindex: i32) -> Result<(), i32> {
+    let want = if ifindex > 0 || addr != [0; 4] { Some(interface_of(ns, group, addr, ifindex).map_err(|_| -99i32)?) } else { None };
     let mut g = GROUPS.lock();
     let Some(mine) = g.get_mut(&ofd) else { return Err(-99) }; // EADDRNOTAVAIL
     let Some(i) = mine.iter().position(|&(gr, s)| gr == group && want.map_or(true, |w| w == s)) else { return Err(-99) };

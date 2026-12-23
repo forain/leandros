@@ -7,6 +7,7 @@
 //!   - Slab/slub-style object allocator
 
 #![no_std]
+#![feature(allocator_api)] // Arc::try_new
 
 pub mod atomic_pool;
 pub mod lockprof;
@@ -25,9 +26,12 @@ pub mod shmem;
 pub mod pagevec;
 pub mod failinj;
 pub mod kfail;
+pub mod memcg;
 pub mod shrink;
 pub mod paging;
 pub mod slab;
+pub mod vheap;
+pub mod vmaindex;
 pub mod vmm;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -45,8 +49,32 @@ pub fn phys_to_virt(phys: usize) -> usize {
     phys + HHDM_OFFSET.load(Ordering::Relaxed)
 }
 
+/// Physical address of a direct-map address. For a heap block made of scattered pages (`vheap`) the answer holds up to the end of
+/// that page only, and the call is logged but NOT refused (there is no error to return here): any caller that has a length, a
+/// device's buffer above all, uses [`virt_to_phys_range`], which refuses.
+#[track_caller]
 pub fn virt_to_phys(virt: usize) -> usize {
-    virt - HHDM_OFFSET.load(Ordering::Relaxed)
+    if vheap::in_window(virt) { return scattered_phys(virt); }
+    direct_to_phys(virt)
+}
+
+/// [`virt_to_phys`] for an address known to lie in the direct map (the allocators' own blocks).
+#[inline(always)]
+pub(crate) fn direct_to_phys(virt: usize) -> usize { virt - HHDM_OFFSET.load(Ordering::Relaxed) }
+
+#[cold]
+#[track_caller]
+fn scattered_phys(virt: usize) -> usize {
+    vheap::refuse(virt, 0, Some(core::panic::Location::caller()));
+    vheap::phys_of(virt).unwrap_or(0)
+}
+
+/// Physical address of `[virt, virt + len)` when it is contiguous. `None`, and a line in the log, when it is not: heap memory
+/// above 4 KiB may consist of scattered pages.
+#[track_caller]
+pub fn virt_to_phys_range(virt: usize, len: usize) -> Option<usize> {
+    if vheap::in_window(virt) { return vheap::phys_range(virt, len, core::panic::Location::caller()); }
+    Some(direct_to_phys(virt))
 }
 
 #[no_mangle]

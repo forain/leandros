@@ -1,7 +1,7 @@
 # lane/zinkverify — gpuirq re-run on x86_64/KVM Zink, audio re-run, spin-before-park
 
 Machine: linux desktop (x86_64 KVM + RADV, aarch64 TCG). Worktree
-`/run/media/forain/samsung970pro512/leandros-siblings/leandros-zinkverify`, branch
+`/mnt/disk/leandros-siblings/leandros-zinkverify`, branch
 `lane/zinkverify` = `93184de` (on `fc5a6bc`). Pushed.
 
 ## Method
@@ -41,4 +41,4 @@ DRMSTAT gains `park_phase wh0..wh4` at the end of the line.
 ## Left open
 - The parked wait still holds `VIRTIO_GPU`. Moving the wait out to the call sites is still the real fix, but after this change it matters only for the slow tail.
 - `SYNC_CMD_PARKED`/`CTRLQ_PARKED` counts waits that were allowed to park, not waits that actually parked.
-- `audio-glitch-test.sh` has `cd /Users/forain/code/leandros` hardcoded, so it cannot run on the Linux machines unless that path is patched.
+- `audio-glitch-test.sh` has `cd ~/code/leandros` hardcoded, so it cannot run on the Linux machines unless that path is patched.

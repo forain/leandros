@@ -364,8 +364,8 @@ fn test_handle_valid_arp_request(#[case] medium: Medium) {
 
     let mut eth_bytes = vec![0u8; 42];
 
-    let local_ip_addr = Ipv4Address([0x7f, 0x00, 0x00, 0x01]);
-    let remote_ip_addr = Ipv4Address([0x7f, 0x00, 0x00, 0x02]);
+    let local_ip_addr = Ipv4Address([192, 168, 1, 1]);
+    let remote_ip_addr = Ipv4Address([192, 168, 1, 2]);
     let local_hw_addr = EthernetAddress([0x02, 0x02, 0x02, 0x02, 0x02, 0x02]);
     let remote_hw_addr = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x00, 0x00]);
 
@@ -421,7 +421,7 @@ fn test_handle_other_arp_request(#[case] medium: Medium) {
 
     let mut eth_bytes = vec![0u8; 42];
 
-    let remote_ip_addr = Ipv4Address([0x7f, 0x00, 0x00, 0x02]);
+    let remote_ip_addr = Ipv4Address([192, 168, 1, 2]);
     let remote_hw_addr = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x00, 0x00]);
 
     let repr = ArpRepr::EthernetIpv4 {
@@ -457,7 +457,7 @@ fn test_handle_other_arp_request(#[case] medium: Medium) {
     assert_eq!(
         iface.inner.lookup_hardware_addr(
             MockTxToken,
-            &IpAddress::Ipv4(Ipv4Address([0x7f, 0x00, 0x00, 0x01])),
+            &IpAddress::Ipv4(Ipv4Address([192, 168, 1, 1])),
             &IpAddress::Ipv4(remote_ip_addr),
             &mut iface.fragmenter,
         ),
@@ -473,8 +473,8 @@ fn test_arp_flush_after_update_ip(#[case] medium: Medium) {
 
     let mut eth_bytes = vec![0u8; 42];
 
-    let local_ip_addr = Ipv4Address([0x7f, 0x00, 0x00, 0x01]);
-    let remote_ip_addr = Ipv4Address([0x7f, 0x00, 0x00, 0x02]);
+    let local_ip_addr = Ipv4Address([192, 168, 1, 1]);
+    let remote_ip_addr = Ipv4Address([192, 168, 1, 2]);
     let local_hw_addr = EthernetAddress([0x02, 0x02, 0x02, 0x02, 0x02, 0x02]);
     let remote_hw_addr = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x00, 0x00]);
 
@@ -483,7 +483,7 @@ fn test_arp_flush_after_update_ip(#[case] medium: Medium) {
         source_hardware_addr: remote_hw_addr,
         source_protocol_addr: remote_ip_addr,
         target_hardware_addr: EthernetAddress::default(),
-        target_protocol_addr: Ipv4Address([0x7f, 0x00, 0x00, 0x01]),
+        target_protocol_addr: Ipv4Address([192, 168, 1, 1]),
     };
 
     let mut frame = EthernetFrame::new_unchecked(&mut eth_bytes);
@@ -524,7 +524,7 @@ fn test_arp_flush_after_update_ip(#[case] medium: Medium) {
     );
 
     // Update IP addrs to trigger ARP cache flush
-    let local_ip_addr_new = Ipv4Address([0x7f, 0x00, 0x00, 0x01]);
+    let local_ip_addr_new = Ipv4Address([192, 168, 1, 3]);
     iface.update_ip_addrs(|addrs| {
         addrs.iter_mut().next().map(|addr| {
             *addr = IpCidr::Ipv4(Ipv4Cidr::new(local_ip_addr_new, 24));
@@ -973,7 +973,7 @@ fn test_icmp_reply_size(#[case] medium: Medium) {
     );
 }
 
-// LEANDROS: an ARP request from 127.0.0.2 / 52:54:00:00:00:00 at `ms`, which
+// LEANDROS: an ARP request from 192.168.1.2 / 52:54:00:00:00:00 at `ms`, which
 // fills the neighbor cache.
 #[cfg(feature = "medium-ethernet")]
 fn leandros_arp_fill(iface: &mut Interface, sockets: &mut SocketSet<'_>, ms: i64) {
@@ -981,9 +981,9 @@ fn leandros_arp_fill(iface: &mut Interface, sockets: &mut SocketSet<'_>, ms: i64
     let repr = ArpRepr::EthernetIpv4 {
         operation: ArpOperation::Request,
         source_hardware_addr: EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x00, 0x00]),
-        source_protocol_addr: Ipv4Address([0x7f, 0x00, 0x00, 0x02]),
+        source_protocol_addr: Ipv4Address([192, 168, 1, 2]),
         target_hardware_addr: EthernetAddress::default(),
-        target_protocol_addr: Ipv4Address([0x7f, 0x00, 0x00, 0x01]),
+        target_protocol_addr: Ipv4Address([192, 168, 1, 1]),
     };
     let mut frame = EthernetFrame::new_unchecked(&mut eth_bytes);
     frame.set_dst_addr(EthernetAddress::BROADCAST);
@@ -1006,8 +1006,8 @@ fn leandros_arp_fill(iface: &mut Interface, sockets: &mut SocketSet<'_>, ms: i64
 #[cfg(feature = "medium-ethernet")]
 fn test_stale_neighbor_used_while_refreshing(#[case] medium: Medium) {
     let (mut iface, mut sockets, _device) = setup(medium);
-    let local = IpAddress::Ipv4(Ipv4Address([0x7f, 0x00, 0x00, 0x01]));
-    let remote = IpAddress::Ipv4(Ipv4Address([0x7f, 0x00, 0x00, 0x02]));
+    let local = IpAddress::Ipv4(Ipv4Address([192, 168, 1, 1]));
+    let remote = IpAddress::Ipv4(Ipv4Address([192, 168, 1, 2]));
     let remote_hw =
         HardwareAddress::Ethernet(EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x00, 0x00]));
     leandros_arp_fill(&mut iface, &mut sockets, 0);
@@ -1061,7 +1061,7 @@ fn test_stale_neighbor_used_while_refreshing(#[case] medium: Medium) {
 fn test_neighbor_refreshed_by_ipv4_traffic(#[case] medium: Medium) {
     use crate::wire::Icmpv4Packet;
     let (mut iface, mut sockets, _device) = setup(medium);
-    let remote = IpAddress::Ipv4(Ipv4Address([0x7f, 0x00, 0x00, 0x02]));
+    let remote = IpAddress::Ipv4(Ipv4Address([192, 168, 1, 2]));
     leandros_arp_fill(&mut iface, &mut sockets, 0);
 
     let echo = Icmpv4Repr::EchoRequest {
@@ -1070,8 +1070,8 @@ fn test_neighbor_refreshed_by_ipv4_traffic(#[case] medium: Medium) {
         data: &[0u8; 8],
     };
     let ip = Ipv4Repr {
-        src_addr: Ipv4Address([0x7f, 0x00, 0x00, 0x02]),
-        dst_addr: Ipv4Address([0x7f, 0x00, 0x00, 0x01]),
+        src_addr: Ipv4Address([192, 168, 1, 2]),
+        dst_addr: Ipv4Address([192, 168, 1, 1]),
         next_header: IpProtocol::Icmp,
         payload_len: echo.buffer_len(),
         hop_limit: 64,

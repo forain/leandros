@@ -218,7 +218,7 @@ pub fn dev_open(pid: u32, is_blk: bool, maj: u32, min: u32, flags: u32, via: Opt
 pub fn dev_open_nocg(pid: u32, is_blk: bool, maj: u32, min: u32, flags: u32, via: Option<&[u8]>) -> Result<VnodeKind, i32> {
     if is_blk {
         return match block::dev_for_rdev(maj, min) {
-            Some(dev) => Ok(block_open(dev, flags)),
+            Some(dev) => block_open(dev, flags, || block::dev_for_rdev(maj, min)),
             None => Err(-6), // ENXIO
         };
     }
@@ -236,10 +236,9 @@ pub fn dev_open_nocg(pid: u32, is_blk: bool, maj: u32, min: u32, flags: u32, via
     }
 }
 
-/// A raw block device node (or `/dev/loop-control`).
-pub fn block_open(dev: u16, flags: u32) -> VnodeKind {
-    let pos = if flags & O_APPEND != 0 { block::dev_size(dev) } else { 0 };
-    VnodeKind::BlockDev { dev, pos }
+/// A raw block device node (or `/dev/loop-control`); `lookup` is what found it (see `block::open_node`).
+pub fn block_open(dev: u16, flags: u32, lookup: impl Fn() -> Option<u16>) -> Result<VnodeKind, i32> {
+    block::open_node(dev, flags, lookup).ok_or(-6) // ENXIO
 }
 
 /// Every open of the multiplexor is a new pair; a devpts instance's ptmx allocates in that
@@ -249,9 +248,12 @@ pub fn ptmx_open(pid: u32, inst: u32, flags: u32) -> Result<VnodeKind, i32> {
         return Err(-13); // EACCES
     }
     match tty_server::pty::alloc_in(inst) {
-        Some(pair) => { pts_meta_init(pair, pid); Ok(VnodeKind::Pty { pair: pair as u16, is_master: true }) }
+        Ok(pair) => { pts_meta_init(pair, pid); Ok(VnodeKind::Pty { pair, is_master: true, gen: 0 }) }
         // ENOSPC, as Linux's devpts answers at its pty limit.
-        None => { report_pool_full("pty", tty_server::pty::MAX_PTYS); Err(-28) }
+        Err(e) => {
+            if e == sched::share::Refused::Full { report_pool_full("pty", tty_server::pty::MAX_PTYS); }
+            Err(-28)
+        }
     }
 }
 
@@ -277,22 +279,22 @@ fn builtin_open(b: Bi, pid: u32, flags: u32, via: Option<&[u8]>) -> Result<Vnode
             // the console object for a session whose ctty is the console. A daemon or
             // `setsid` child has none: ENXIO. O_PATH only names the node and succeeds.
             let sid = sched::current_sid();
-            match tty_server::pty::ctty_for_sid(sid) {
-                _ if flags & O_PATH != 0 => VnodeKind::DevStdio { target_fd: TTY_NODE_FD },
-                Some(n) => {
-                    if let Err(e) = tty_server::pty::slave_open(n) { return Err(e); }
-                    VnodeKind::Pty { pair: n as u16, is_master: false }
-                }
-                None if tty_server::console_is_ctty_of(sid) => VnodeKind::DevStdio { target_fd: 0 },
-                None => return Err(-6), // ENXIO
+            if flags & O_PATH != 0 { return Ok(VnodeKind::DevStdio { target_fd: TTY_NODE_FD, gen: 0 }); }
+            match tty_server::pty::open_ctty(sid) {
+                Some(Ok((n, gen))) => VnodeKind::Pty { pair: n, is_master: false, gen },
+                Some(Err(e)) => return Err(e),
+                None => match tty_server::console_ctty_gen(sid) {
+                    Some(gen) => VnodeKind::DevStdio { target_fd: 0, gen },
+                    None => return Err(-6), // ENXIO
+                },
             }
         }
         // Always the machine console, never a pty.
-        Bi::Console => VnodeKind::DevStdio { target_fd: 0 },
+        Bi::Console => VnodeKind::DevStdio { target_fd: 0, gen: 0 },
         Bi::Vt(vt) if vt >= 2 => {
             // VT 2..6 carries a text session of its own: the fd is that pty pair's slave.
             match tty_server::vt::session_open(vt as usize) {
-                Ok(pair) => VnodeKind::Pty { pair: pair as u16, is_master: false },
+                Ok((pair, gen)) => VnodeKind::Pty { pair, is_master: false, gen },
                 Err(e) => return Err(e),
             }
         }
@@ -305,7 +307,7 @@ fn builtin_open(b: Bi, pid: u32, flags: u32, via: Option<&[u8]>) -> Result<Vnode
             return ptmx_open(pid, inst, flags);
         }
         Bi::LoopControl => match block::dev_for_rdev(10, 237) {
-            Some(dev) => block_open(dev, flags),
+            Some(dev) => block_open(dev, flags, || Some(dev))?,
             None => return Err(-6),
         },
     })
@@ -327,7 +329,7 @@ fn port_open(pid: u32, port: u32, dev_id: u32, notify_open: bool, flags: u32) ->
         let r = call_port(port, m);
         let rv = i64::from_le_bytes(r.data[0..8].try_into().unwrap_or([0u8; 8]));
         if rv < 0 {
-            if let Some(i) = device_open_idx(open_id) { DEVICE_OPEN_REFS.lock()[i] = 0; }
+            device_open_free(open_id);
             return Err(rv as i32);
         }
     }

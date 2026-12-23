@@ -46,6 +46,7 @@ const PROT_READ: c_int = 1;
 const PROT_WRITE: c_int = 2;
 const MAP_SHARED: c_int = 1;
 const ENOENT: i32 = 2;
+const EACCES: i32 = 13;
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
 
@@ -709,6 +710,50 @@ unsafe fn ctx_engine_slots(fd: c_int) {
     let _ = (gem_close(fd, bh), gem_close(fd, dh));
 }
 
+/// A new engine map gives a context new logical contexts, also while requests of
+/// the old ones wait: the next request does not see their registers.
+unsafe fn ctx_new_engine_map(fd: c_int) {
+    const GPR0: u32 = 0x2600; // RCS CS_GPR0 (low dword)
+    const OLD: u32 = 0xE0E0_0005;
+    let mut engines = [0u16; 8]; // u64 extensions, then (class, instance) x2: rcs0, rcs0
+    let mut cc = CtxCreateExt::default();
+    let (bh, dh) = (gem_create(fd, 4096), gem_create(fd, 4096));
+    let (bp, dp) = (map(fd, bh, 4096), map(fd, dh, 4096));
+    if io(fd, I915_GEM_CONTEXT_CREATE_EXT, &mut cc).is_err() || bh == 0 || dh == 0 || bp.is_null() || dp.is_null() {
+        report(b"ctx_new_engine_map", false);
+        return;
+    }
+    let mut set = || {
+        let mut p = CtxParam { ctx: cc.id, size: 16, param: 0xa, value: engines.as_mut_ptr() as u64 };
+        io(fd, I915_GEM_CONTEXT_SETPARAM, &mut p).is_ok()
+    };
+    for (k, v) in [(0x22 << 23) | 1, GPR0, OLD, 0x0A << 23].into_iter().enumerate() { *bp.add(k) = v; }
+    for (n, at) in [(0u64, 64usize), (1, 128)] {
+        let va = DST_VA + n * 4;
+        for (k, v) in [(0x24 << 23) | 2, GPR0, va as u32, (va >> 32) as u32, 0x0A << 23].into_iter().enumerate() { *bp.add(at + k) = v; }
+    }
+    *dp = 0;
+    *dp.add(1) = OLD;
+    let run = |start: u32| {
+        let mut objs = [obj(bh, CB_VA, false), obj(dh, DST_VA, true)];
+        let mut eb = Execbuf2 { buffers: objs.as_mut_ptr() as u64, count: 2, start,
+            flags: EXEC_NO_RELOC | EXEC_BATCH_FIRST, rsvd1: cc.id as u64, ..Default::default() };
+        io(fd, I915_GEM_EXECBUFFER2_WR, &mut eb).is_ok()
+    };
+    let mut ok = set();
+    for _ in 0..200 { ok &= run(0); }
+    ok &= run(256) && set() && run(512) && wait_bo(fd, dh);
+    let (old, new) = (core::ptr::read_volatile(dp), core::ptr::read_volatile(dp.add(1)));
+    note(b"  CS_GPR0 before the new map", old as u64);
+    note(b"  CS_GPR0 after it", new as u64);
+    report(b"ctx_new_engine_map", ok && old == OLD && new != OLD);
+    let mut cd = HandleVal { handle: cc.id, val: 0 };
+    let _ = io(fd, I915_GEM_CONTEXT_DESTROY, &mut cd);
+    munmap(bp as *mut c_void, 4096);
+    munmap(dp as *mut c_void, 4096);
+    let _ = (gem_close(fd, bh), gem_close(fd, dh));
+}
+
 // ── wakebench (lane/gpuwake) ─────────────────────────────────────────────────
 //
 // `i915test wakebench [N]`: a forked waiter parks in TIMELINE_WAIT
@@ -718,53 +763,93 @@ unsafe fn ctx_engine_slots(fd: c_int) {
 // the wake pattern that was a system-wide herd before lane/gpuwake. Read
 // /proc/wakestat and /proc/lockstat around it. Fails only if a wait fails.
 
-/// One open file can have so many contexts that ran something, then ENOSPC. A
-/// destroyed context makes room, and another open file is not affected.
+/// One open file can have so much memory in contexts that ran something, then
+/// ENOMEM. A destroyed context makes room, and other open files are not
+/// affected. With several open files there are more such contexts than places in
+/// the global GTT: each keeps its registers.
 unsafe fn ctx_limit() {
-    const MOST: usize = 384; // drivers/src/i915/ctxslots.rs PER_OPEN
-    const ENOSPC: i32 = 28;
-    let (a, b) = (open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR), open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR));
-    let run = |fd: c_int, bh: u32, ctx: u32| -> i32 {
-        let mut o = [obj(bh, CB_VA, false)];
-        let mut eb = Execbuf2 { buffers: o.as_mut_ptr() as u64, count: 1, flags: EXEC_NO_RELOC | EXEC_BATCH_FIRST | 1, rsvd1: ctx as u64, ..Default::default() };
+    const ENOMEM: i32 = 12;
+    const GPR0: u32 = 0x2600; // RCS CS_GPR0 (low dword)
+    const STEP: usize = 8; // dwords from batch to batch
+    const N: usize = 1100; // more than the 1024 places
+    const FDS: usize = 4;
+    // (open file, context)
+    static mut IDS: [(usize, u32); N] = [(0, 0); N];
+    let ids = &mut *core::ptr::addr_of_mut!(IDS);
+    // drivers/src/i915/ctxslots.rs `total` and `per_open`, in contexts with a 16 KiB ring (144 KiB each).
+    let most = (meminfo_kib(b"MemTotal:").min(2 << 20) / 8 / 3 / 144) as usize;
+    let run = |fd: c_int, bh: u32, dh: u32, start: usize, ctx: u32| -> i32 {
+        let mut o = [obj(bh, CB_VA, false), obj(dh, DST_VA, true)];
+        let mut eb = Execbuf2 { buffers: o.as_mut_ptr() as u64, count: 2, start: start as u32 * 4,
+            flags: EXEC_NO_RELOC | EXEC_BATCH_FIRST | 1, rsvd1: ctx as u64, ..Default::default() };
         io(fd, I915_GEM_EXECBUFFER2_WR, &mut eb).err().unwrap_or(0)
     };
-    let batch = |fd: c_int| -> u32 {
-        let h = gem_create(fd, 4096);
-        let p = map(fd, h, 4096);
-        if h == 0 || p.is_null() { return 0; }
-        *p = 0x0A << 23;
-        munmap(p as *mut c_void, 4096);
-        h
+    // Batch i loads CS_GPR0 with a value of its own, batch N + i stores it to dword i.
+    let val = |i: usize| 0x5A00_0000 | i as u32;
+    let bytes = 2 * N * STEP * 4;
+    let objects = |fd: c_int| -> (u32, u32, *mut u32) {
+        let (bh, dh) = (gem_create(fd, bytes as u64), gem_create(fd, N as u64 * 4));
+        let (p, d) = (map(fd, bh, bytes), map(fd, dh, N * 4));
+        if bh == 0 || dh == 0 || p.is_null() || d.is_null() { return (0, 0, core::ptr::null_mut()); }
+        for i in 0..N {
+            let (l, s, va) = (p.add(i * STEP), p.add((N + i) * STEP), DST_VA + i as u64 * 4);
+            for (k, v) in [(0x22 << 23) | 1, GPR0, val(i), 0x0A << 23].into_iter().enumerate() { *l.add(k) = v; }
+            for (k, v) in [(0x24 << 23) | 2, GPR0, va as u32, (va >> 32) as u32, 0x0A << 23].into_iter().enumerate() { *s.add(k) = v; }
+            *d.add(i) = 0;
+        }
+        munmap(p as *mut c_void, bytes);
+        (bh, dh, d)
     };
     let new = |fd: c_int| -> u32 {
         let mut cc = CtxCreateExt::default();
         if io(fd, I915_GEM_CONTEXT_CREATE_EXT, &mut cc).is_ok() { cc.id } else { 0 }
     };
-    let (ba, bb) = (batch(a), batch(b));
-    let (mut ran, mut last, mut e) = (0, 0, 0);
-    while e == 0 && ran <= MOST {
-        let c = new(a);
-        if c == 0 { e = -1; break; }
-        e = run(a, ba, c);
-        if e == 0 { ran += 1; last = c; }
+    let mut fds = [-1; FDS];
+    let mut objs = [(0u32, 0u32, core::ptr::null_mut::<u32>()); FDS];
+    for f in 0..FDS {
+        fds[f] = open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR);
+        objs[f] = objects(fds[f]);
     }
-    note(b"contexts of one open file that ran", ran as u64);
-    report(b"ctx_limit_enospc", ran == MOST && e == ENOSPC);
-    report(b"ctx_limit_other_open_runs", run(b, bb, new(b)) == 0);
-    let mut d = HandleVal { handle: last, val: 0 };
-    let gone = io(a, I915_GEM_CONTEXT_DESTROY, &mut d).is_ok() && wait_bo(a, ba);
-    // Hardware frees the place when it sees that the last request is done.
-    let mut e = ENOSPC;
-    let c = new(a);
+    let setup = objs.iter().all(|o| o.0 != 0);
+    report(b"ctx_limit_setup", setup);
+    if !setup { for fd in fds { close(fd); } return; }
+    let (mut ran, mut last) = (0, 0);
+    for f in 0..FDS {
+        let (from, mut e) = (ran, 0);
+        while e == 0 && ran < N {
+            let c = new(fds[f]);
+            if c == 0 { e = -1; break; }
+            e = run(fds[f], objs[f].0, objs[f].1, ran * STEP, c);
+            if e == 0 { ids[ran] = (f, c); ran += 1; }
+        }
+        if f == 0 {
+            last = ran.saturating_sub(1);
+            note(b"contexts of one open file that ran", ran as u64);
+            // MemTotal can differ a little from what the driver counts.
+            report(b"ctx_limit_enomem", e == ENOMEM && ran.abs_diff(most) <= 1 + most / 50);
+        }
+        if f == 1 { report(b"ctx_limit_other_open_runs", ran > from); }
+    }
+    note(b"contexts of all open files that ran", ran as u64);
+    if ran < N { out(b"    fewer contexts than places in the global GTT: this machine has too little memory to test eviction\n"); }
+    let mut errs = 0u64;
+    for i in 0..ran { let (f, c) = ids[i]; if run(fds[f], objs[f].0, objs[f].1, (N + i) * STEP, c) != 0 { errs += 1; } }
+    for f in 0..FDS { if !wait_bo(fds[f], objs[f].1) { errs += 1; } }
+    let kept = (0..ran).filter(|&i| core::ptr::read_volatile(objs[ids[i].0].2.add(i)) == val(i)).count();
+    note(b"contexts that kept their registers", kept as u64);
+    report(b"ctx_evicted_keep_state", ran > 0 && errs == 0 && kept == ran);
+    let mut d = HandleVal { handle: ids[last].1, val: 0 };
+    let gone = io(fds[0], I915_GEM_CONTEXT_DESTROY, &mut d).is_ok();
+    // Hardware frees the memory when it sees that the last request is done.
+    let mut e = ENOMEM;
+    let c = new(fds[0]);
     for _ in 0..100 {
-        e = run(a, ba, c);
-        if e != ENOSPC { break; }
+        e = run(fds[0], objs[0].0, objs[0].1, 0, c);
+        if e != ENOMEM { break; }
         sleep_ms(10);
     }
     report(b"ctx_limit_destroy_makes_room", gone && e == 0);
-    close(a);
-    close(b);
+    for f in 0..FDS { munmap(objs[f].2 as *mut c_void, N * 4); close(fds[f]); }
 }
 
 unsafe fn sleep_ms(ms: u64) {
@@ -1319,9 +1404,13 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     // ADDFB2 of an i915 object (LINEAR XR24, larger than any GOP mode the
     // laptop or QEMU boots with) binds it into the scanout GGTT window; an
     // X-tiled modifier is accepted at a 512-byte pitch (IN_FORMATS offers LINEAR and X_TILED); RMFB
-    // unbinds and drops the framebuffer's reference.
+    // unbinds and drops the framebuffer's reference. All on card0: the render
+    // node refuses mode setting calls (EACCES), as on Linux.
     let mut cap = GetCap { capability: 0x10 /* ADDFB2_MODIFIERS */, value: 0 };
     if io(fd, DRM_IOCTL_GET_CAP, &mut cap).is_ok() && cap.value == 1 {
+        let rfd = fd;
+        let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+        report(b"kms_open_card0", fd >= 0);
         let (w, hgt, pitch) = (2560u32, 1600u32, 10240u32);
         let fbh = gem_create(fd, pitch as u64 * hgt as u64);
         let mut fc = FbCmd2 { width: w, height: hgt, pixel_format: 0x3432_5258, flags: 2, ..Default::default() };
@@ -1329,6 +1418,10 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         fc.pitches[0] = pitch;
         let added = io(fd, DRM_IOCTL_MODE_ADDFB2, &mut fc).is_ok() && fc.fb_id != 0;
         report(b"kms_addfb2_linear", added);
+        let mut fr = FbCmd2 { width: w, height: hgt, pixel_format: 0x3432_5258, flags: 2, ..Default::default() };
+        fr.handles[0] = fbh;
+        fr.pitches[0] = pitch;
+        report(b"kms_addfb2_render_node_eacces", io(rfd, DRM_IOCTL_MODE_ADDFB2, &mut fr) == Err(EACCES));
         let mut ft = FbCmd2 { width: w, height: hgt, pixel_format: 0x3432_5258, flags: 2, ..Default::default() };
         ft.handles[0] = fbh;
         ft.pitches[0] = pitch;
@@ -1378,6 +1471,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         let mut id = fc.fb_id;
         report(b"kms_rmfb", added && io(fd, DRM_IOCTL_MODE_RMFB, &mut id).is_ok());
         let _ = gem_close(fd, fbh);
+        close(fd);
         kms_async();
         FAILS += vbltest::run(b"/dev/dri/card0\0") as i32;
     } else {
@@ -1395,7 +1489,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     churn(fd, CHURN_ITERS);
 
-    if exec_ran { coherency(fd); ctx_limit(); }
+    if exec_ran { coherency(fd); ctx_new_engine_map(fd); ctx_limit(); }
 
     // ── teardown ─────────────────────────────────────────────────────────────
     if !bp.is_null() { munmap(bp as *mut c_void, 4096); }
@@ -2289,11 +2383,12 @@ fn fd_ino(fd: c_int) -> u64 {
     b[1] // st_ino
 }
 
-fn mem_free_kib() -> u64 {
+fn mem_free_kib() -> u64 { meminfo_kib(b"MemFree:") }
+
+fn meminfo_kib(key: &[u8]) -> u64 {
     let mut buf = [0u8; 512];
     let n = read_file(b"/proc/meminfo\0", &mut buf);
     let t = &buf[..n];
-    let key = b"MemFree:";
     let Some(at) = t.windows(key.len()).position(|w| w == key) else { return 0 };
     let mut v = 0u64;
     for &c in &t[at + key.len()..] {

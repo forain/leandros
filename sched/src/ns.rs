@@ -119,6 +119,7 @@ fn put(mut id: NsId) {
                 }
             }
         }
+        MNT_GEN[id as usize].fetch_add(1, AcqRel);
         // A cgroup namespace unpins its root cgroup (its owner userns, held as
         // PARENT, is released by the loop below).
         if CGNS_FLAG[id as usize].swap(0, AcqRel) != 0 {
@@ -128,9 +129,12 @@ fn put(mut id: NsId) {
         // owning user namespace (setns lane).
         let ou = OWNER_UNS[id as usize].swap(0, AcqRel);
         if ou != 0 { put(ou); }
-        let h = GONE_HOOK.load(Acquire);
-        if h != 0 {
-            // SAFETY: only `set_ns_gone_hook` stores here, always a `fn(NsId)`.
+        ERA[id as usize].fetch_add(1, AcqRel);
+        if SLOT_KIND[id as usize].load(Acquire) == IPC_CLASS { IPC_GONE.store(true, Release); }
+        for h in &GONE_HOOKS {
+            let h = h.load(Acquire);
+            if h == 0 { break; }
+            // SAFETY: only `add_ns_gone_hook` stores here, always a `fn(NsId)`.
             let f: fn(NsId) = unsafe { core::mem::transmute(h) };
             f(id);
         }
@@ -324,13 +328,36 @@ static MNT_LIVE: AtomicU32 = AtomicU32::new(0);
 #[inline]
 pub fn mnt_active() -> bool { MNT_LIVE.load(Relaxed) != 0 }
 
-static GONE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// How many flat or user namespaces have had each id and are gone.
+static ERA: [AtomicU32; NS_MAX] = [const { AtomicU32::new(0) }; NS_MAX];
+const IPC_CLASS: u8 = 7;
+static IPC_GONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Register the callback run when the last reference to a (non-mount)
+/// A name for the namespace that has `id` now, for objects that belong to it: a later one with the same id has another.
+/// Not for mount namespaces.
+pub fn key_of(id: NsId) -> u64 { (ERA[id as usize].load(Acquire) as u64) << 16 | id as u64 }
+/// Is the namespace of that name still there?
+pub fn key_live(key: u64) -> bool { key_of(key as NsId) == key }
+/// True once after IPC namespaces have gone: their objects are to be removed.
+pub fn take_ipc_gone() -> bool { IPC_GONE.load(Relaxed) && IPC_GONE.swap(false, AcqRel) }
+
+static GONE_HOOKS: [core::sync::atomic::AtomicUsize; 4] = [const { core::sync::atomic::AtomicUsize::new(0) }; 4];
+
+/// Register a callback run when the last reference to a (non-mount)
 /// namespace id drops, for any kind: the id is free again. It can run in any
 /// context (possibly under the run queue), so it must not block or take
 /// scheduler locks: record the id and reap later.
-pub fn set_ns_gone_hook(f: fn(NsId)) { GONE_HOOK.store(f as usize, Release); }
+pub fn add_ns_gone_hook(f: fn(NsId)) {
+    let free = GONE_HOOKS.iter().any(|h| h.compare_exchange(0, f as usize, AcqRel, Acquire).is_ok());
+    assert!(free, "too many namespace hooks");
+}
+
+static NEW_NET_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Register the callback run in the creating task for each new network
+/// namespace, before anybody can use it: the id may have been another one's
+/// a moment ago, and what is still kept for that one has to go first.
+pub fn set_new_net_hook(f: fn(NsId)) { NEW_NET_HOOK.store(f as usize, Release); }
 
 /// Owner user namespace recorded for namespace `id`.
 pub fn owner_user(id: NsId) -> NsId { if id == 0 { 0 } else { OWNER_USER[id as usize].load(Acquire) } }
@@ -378,10 +405,15 @@ pub fn swap_mntns(n: NsRef) -> Result<NsRef, isize> {
     }
 }
 
-/// Reuse generation of each mount namespace slot: bumped by `reap` before the tree is freed, so a token that names (slot, generation)
-/// can tell its namespace is gone even after the slot was handed to another namespace.
+/// Reuse generation of each namespace slot: bumped when the namespace ends (a mount namespace: by `reap` before the tree is freed),
+/// so a token that names (slot, generation) can tell its namespace is gone even after the slot was handed to another namespace.
 static MNT_GEN: [AtomicU32; NS_MAX] = [ZERO32; NS_MAX];
 pub fn mntns_gen(ns: NsId) -> u32 { MNT_GEN[ns as usize].load(Acquire) }
+
+/// Changes of each mount namespace's table so far (Linux `mnt_namespace::event`). A slot's next user goes on counting.
+static MNT_EVENTS: [AtomicU64; NS_MAX] = [ZERO64; NS_MAX];
+pub fn mnt_event(ns: NsId) { if let Some(e) = MNT_EVENTS.get(ns as usize) { e.fetch_add(1, AcqRel); } }
+pub fn mnt_events(ns: NsId) -> u64 { MNT_EVENTS.get(ns as usize).map_or(0, |e| e.load(Acquire)) }
 
 /// Mount namespace of `pid` (0 = initial, also when `pid` is unknown).
 pub fn mntns_of(pid: u32) -> NsId {
@@ -433,6 +465,12 @@ pub fn new_flat(owner: NsId, class: u8) -> Result<NsRef, isize> {
             LO_UP[id].store(0, Release);
             netctl_reset(id);
             SLOT_USER[id].store(0, Release);
+            let h = if class == 3 { NEW_NET_HOOK.load(Acquire) } else { 0 };
+            if h != 0 {
+                // SAFETY: only `set_new_net_hook` stores here, always a `fn(NsId)`.
+                let f: fn(NsId) = unsafe { core::mem::transmute(h) };
+                f(id as NsId);
+            }
             return Ok(NsRef(id as NsId));
         }
     }
@@ -564,6 +602,15 @@ pub fn owner(id: NsId) -> (u32, u32) {
 }
 /// Live non-initial namespaces (debug/leak checks).
 pub fn live_count() -> usize { (1..NS_MAX).filter(|&i| { let r = REFS[i].load(Relaxed); r != 0 && r != DYING }).count() }
+
+/// Whom what the calling thread takes from the whole system is charged to: the user of the initial namespace who made
+/// the outermost user namespace it is in, since that one can have many mapped ids; its own uid if that was root.
+pub fn charged_uid() -> u32 {
+    let mut n = current_userns();
+    let mut owner = 0;
+    while n != 0 { owner = OWNER_EUID[n as usize].load(Acquire); n = PARENT[n as usize].load(Acquire); }
+    if owner != 0 { owner } else { crate::current_uid() }
+}
 
 /// User namespace of the calling thread.
 pub fn current_userns() -> NsId { userns_of(crate::current_pid()) }
@@ -787,12 +834,16 @@ pub struct Cr(NsId, u32, u32, u64); // user namespace, euid, egid, effective cap
 /// Identity of a process frozen at open() time, like Linux `file->f_cred` of a
 /// map file or sysctl, plus the target namespace captured at open (a counted reference,
 /// so the slot cannot be reused under the fd) and the target thread group.
-pub struct Opener { cr: Cr, fsuid: u32, _own: NsRef, net: NsRef, tns: NsRef, tgid: u32 }
+pub struct Opener { cr: Cr, fsuid: u32, _own: NsRef, tns: NsRef, tgid: u32 }
 impl Opener {
     pub fn euid(&self) -> u32 { self.cr.1 }
+    pub fn egid(&self) -> u32 { self.cr.2 }
+    /// Effective capabilities, in its own user namespace.
+    pub fn caps(&self) -> u64 { self.cr.3 }
     pub fn fsuid(&self) -> u32 { self.fsuid }
+    /// The process the file is about: for [`opener`], who opened it.
+    pub fn target(&self) -> u32 { self.tgid }
     pub fn userns(&self) -> NsId { self.cr.0 }
-    pub fn netns(&self) -> NsId { self.net.id() }
     /// `caps::pid_capable_in` with what the task had then.
     pub fn capable(&self, target: NsId, cap: u32) -> bool { crate::caps::capable_snap(self.cr.0, self.cr.1, self.cr.3, target, cap) }
 }
@@ -804,7 +855,7 @@ pub fn snapshot(pid: u32, target: u32) -> Option<Opener> {
     let rq = crate::RUN_QUEUE.lock();
     let o = rq.find_pid(pid)?;
     let t = rq.find_pid(target)?;
-    Some(Opener { cr: Cr(o.userns.id(), o.euid, o.egid, o.caps[0]), fsuid: o.fsuid, _own: o.userns.clone(), net: o.netns.clone(), tns: t.userns.clone(), tgid: target })
+    Some(Opener { cr: Cr(o.userns.id(), o.euid, o.egid, o.caps[0]), fsuid: o.fsuid, _own: o.userns.clone(), tns: t.userns.clone(), tgid: target })
 }
 
 fn writer_info(pid: u32) -> Option<Cr> {
@@ -1033,6 +1084,17 @@ pub fn hold_checked(kind: u8, id: NsId) -> bool {
         if r.compare_exchange(v, v + 1, AcqRel, Relaxed).is_ok() { return true; }
     }
 }
+/// A number that names namespace `id` (which the caller's task is in, or holds) for as long as the system runs: never 0, and
+/// never another namespace's, also when the slot is used again.
+pub fn token(id: NsId) -> u64 { 1 | (id as u64) << 16 | (MNT_GEN[id as usize].load(Acquire) as u64) << 32 }
+/// The namespace of link `kind` that [`token`] named, held; None when it has ended.
+pub fn by_token(kind: u8, tok: u64) -> Option<NsRef> {
+    let id = (tok >> 16) as u16;
+    if tok & 1 == 0 || !hold_checked(kind, id) { return None; }
+    let r = NsRef(id);
+    // Held now, so the generation stands still.
+    if MNT_GEN[id as usize].load(Acquire) == (tok >> 32) as u32 { Some(r) } else { None }
+}
 /// Drop a reference taken by `hold_raw`.
 pub fn put_raw(id: NsId) { drop(NsRef(id)); }
 
@@ -1040,14 +1102,17 @@ pub fn put_raw(id: NsId) { drop(NsRef(id)); }
 /// reading it. `None` when the task does not exist. Kinds without a per-task
 /// table (mnt, uts, cgroup) yield the initial namespace 0.
 pub fn grab(pid: u32, kind: usize) -> Option<NsId> {
+    grab_ref(pid, kind).map(|r| { let id = r.id(); core::mem::forget(r); id })
+}
+/// [`grab`], the reference as a value.
+pub fn grab_ref(pid: u32, kind: usize) -> Option<NsRef> {
     let rq = crate::RUN_QUEUE.lock();
     let t = rq.find_pid(pid)?;
     let id = match kind {
         0 => t.userns.id(), 1 => t.pidns.id(), 2 => t.netns.id(), 3 => t.ipcns.id(),
         7 => t.pidns_child.id(), 5 => t.utsns.id(), 4 => t.mntns.id(), 6 => t.cgns.id(), _ => 0,
     };
-    core::mem::forget(NsRef::get(id));
-    Some(id)
+    Some(NsRef::get(id))
 }
 
 pub const CLONE_NEWNS: usize = 0x0002_0000;
@@ -1257,7 +1322,7 @@ pub fn setns_pid(tgid: u32, flags: usize, alone: bool, chrooted: bool) -> isize 
     if flags == 0 || flags & !KNOWN != 0 { return -22; }
     // Linux validate_nsset: the right to look into the process, as for its
     // /proc/<pid>/ns files.
-    let r = crate::cred::ptrace_attach_check(tgid);
+    let r = crate::cred::ptrace_read_real_check(tgid);
     if r < 0 { return r; }
     let mut items = alloc::vec::Vec::new();
     {
@@ -1448,6 +1513,22 @@ fn if_exists(ns: NsId, name: &[u8]) -> bool {
         if i > 64 { return false; }
     }
 }
+/// `idx`-th link of netns `ns` that has per-interface sysctls of its own (`lo` has static ones), for listing `conf/`.
+pub fn ifctl_link(ns: NsId, idx: usize, out: &mut [u8; 16]) -> usize {
+    let (mut i, mut n) = (0, 0);
+    while i <= 64 {
+        let l = if_name(ns, i, out);
+        if l == 0 { break; }
+        if &out[..l] != b"lo" { if n == idx { return l; } n += 1; }
+        i += 1;
+    }
+    0
+}
+/// Does `ifctl_link` list `name` in netns `ns`?
+pub fn ifctl_has(ns: NsId, name: &[u8]) -> bool { name != b"lo" && if_exists(ns, name) }
+/// File names below `/proc/sys/net/<ipv>/conf/<if>/` (`ipv`: "ipv4" or "ipv6").
+pub fn ifctl_fields(ipv: &str) -> impl Iterator<Item = &'static str> + '_ { IF_FIELDS.iter().filter(move |f| f.0 == ipv).map(|f| f.1) }
+
 fn static_field(ns: NsId, scope: &str, ipv: &str, field: &str) -> u32 {
     let mut buf = [0u8; 64]; let mut n = 0;
     for part in [ipv, "/conf/", scope, "/", field] { for &c in part.as_bytes() { buf[n] = c; n += 1; } }

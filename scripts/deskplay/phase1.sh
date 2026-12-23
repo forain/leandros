@@ -1,8 +1,9 @@
 #!/bin/bash
 # deskplay phase 1: login, 3 Firefox launches on the pinned stream, 11-min heartbeat across them
 set -u
-SP=/private/tmp/claude-501/-Users-forain-code-leandros/3a5d881b-73e3-4b64-8356-b3e09ebd0877/scratchpad; D=$SP/deskplay
-cd "$(dirname "$0")/../.."; export LEANDROS_REMOTE="${LEANDROS_REMOTE:-172.16.149.179}"
+SP="${DESKPLAY_DIR:-${TMPDIR:-/tmp}}";   # holds laptop-login.env and deskplay/ (dp.sh, hb.sh)
+D=$SP/deskplay
+cd "$(dirname "$0")/../.."; : "${LEANDROS_REMOTE:?set LEANDROS_REMOTE to the address of the machine}"; export LEANDROS_REMOTE
 R="python3 scripts/remote.py"
 scripts/desktop-login.sh $SP/laptop-login.env 2>&1 | tail -n 3
 $R push $D/dp.sh /tmp/dp.sh 2>&1 | tail -n 1
@@ -20,7 +21,7 @@ for r in 1 2 3; do
   $R run "sh /tmp/dp.sh measure r$r 2 30" 2>&1 | tail -n 1
   [ $r -lt 3 ] && $R run 'sh /tmp/dp.sh kill' 2>&1 | tail -n 1
 done
-kill $HB 2>/dev/null; pkill -f "ping -i 1 -t 720 172.16.149.179" 2>/dev/null; wait $HB 2>/dev/null
+kill $HB 2>/dev/null; pkill -f "ping -i 1 -t 720 $LEANDROS_REMOTE" 2>/dev/null; wait $HB 2>/dev/null
 echo "invalid runs: $(cat $D/invalid 2>/dev/null | tr '\n' ' ')"
 
 $R run 'sh /tmp/dp.sh snap tail; sh /tmp/dp.sh blank status' 2>&1 | tail -n 2

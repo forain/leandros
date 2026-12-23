@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "abi-noop"
+version = "0.1.0"
+
+[[package]]
 name = "adler"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -175,6 +179,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ext4-core"
+version = "0.1.0"
+dependencies = [
+ "fscrc",
+]
+
+[[package]]
+name = "ext4-server"
+version = "0.1.0"
+dependencies = [
+ "drivers",
+ "ext4-core",
+ "fscore",
+ "kmod-fs",
+ "kmod-rt",
+ "mm",
+ "sched",
+ "spin",
+ "xattr",
+]
+
+[[package]]
 name = "f2fs-server"
 version = "0.1.0"
 dependencies = [
@@ -183,6 +209,7 @@ dependencies = [
  "fscrc",
  "ipc",
  "mm",
+ "overlay-server",
  "sched",
  "spin",
  "vfs-server",
@@ -201,8 +228,10 @@ dependencies = [
  "fat-core",
  "fscore",
  "kmod-fs",
+ "kmod-kapi",
  "kmod-rt",
  "mm",
+ "sched",
  "spin",
 ]
 
@@ -275,6 +304,7 @@ dependencies = [
 name = "kernel"
 version = "0.1.0"
 dependencies = [
+ "abi-noop",
  "arch-aarch64",
  "arch-x86_64",
  "bitflags 2.11.1",
@@ -283,6 +313,7 @@ dependencies = [
  "drm-server",
  "elf",
  "evdev-server",
+ "ext4-server",
  "f2fs-server",
  "fat-server",
  "fscore",
@@ -299,6 +330,7 @@ dependencies = [
  "miniz_oxide",
  "mm",
  "net-server",
+ "nfs-client",
  "nvidia-rm",
  "overlay-server",
  "pipewire-server",
@@ -345,6 +377,14 @@ version = "0.1.0"
 dependencies = [
  "kmod-rt",
  "mm",
+]
+
+[[package]]
+name = "kmod-badfscore"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "kmod-rt",
 ]
 
 [[package]]
@@ -430,6 +470,18 @@ dependencies = [
  "kmod-kapi",
  "kmod-rt",
  "leandros-lib",
+ "spin",
+]
+
+[[package]]
+name = "kmod-ext4"
+version = "0.1.0"
+dependencies = [
+ "ext4-server",
+ "fscore",
+ "kmod-fs",
+ "kmod-kapi",
+ "kmod-rt",
  "spin",
 ]
 
@@ -978,15 +1030,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "mntopts"
+version = "0.1.0"
+
+[[package]]
+name = "modconf"
+version = "0.1.0"
+
+[[package]]
 name = "net-server"
 version = "0.1.0"
 dependencies = [
+ "abi-noop",
  "drivers",
  "ipc",
  "mm",
  "netctl-abi",
  "sched",
  "smoltcp",
+ "sockfilter",
  "spin",
  "vfs-server",
 ]
@@ -994,6 +1056,27 @@ dependencies = [
 [[package]]
 name = "netctl-abi"
 version = "0.1.0"
+
+[[package]]
+name = "nfs-client"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "ipc",
+ "net-server",
+ "nfs4",
+ "sched",
+ "spin",
+ "vfs-server",
+ "xattr",
+]
+
+[[package]]
+name = "nfs4"
+version = "0.1.0"
+dependencies = [
+ "spin",
+]
 
 [[package]]
 name = "nvidia-rm"
@@ -1091,6 +1174,7 @@ dependencies = [
  "mm",
  "seccomp-bpf",
  "spin",
+ "xattr",
 ]
 
 [[package]]
@@ -1114,6 +1198,10 @@ dependencies = [
  "heapless",
  "managed",
 ]
+
+[[package]]
+name = "sockfilter"
+version = "0.1.0"
 
 [[package]]
 name = "spin"
@@ -1149,6 +1237,7 @@ dependencies = [
  "ipc",
  "sched",
  "spin",
+ "tty-server",
  "vfs-server",
 ]
 
@@ -1203,6 +1292,7 @@ dependencies = [
 name = "vfs-server"
 version = "0.1.0"
 dependencies = [
+ "abi-noop",
  "fscore",
  "ipc",
  "mm",

@@ -1,5 +1,7 @@
 # fork / exec cost (lane forkmeasure, 2026-12-12)
 
+> **Historical numbers** (2026-12-12). The method and `scripts/forkexec` still work; take new numbers before quoting any.
+
 Goal: `fork_exec_wait` was 0.42x Linux in perfab (174 us vs 73 us). Method: in-guest microbench
 `scripts/forkexec/forkbench.c` (variants built by `scripts/forkexec/build.sh`, driver `run-guest.sh`), x86_64 KVM guest
 (2 vCPU, pinned, perfab `L` guest), `sched.prof=1`, median of 3 boots. Iterations: fork/vfork 20000, spawn/exec 3000

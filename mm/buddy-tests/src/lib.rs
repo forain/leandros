@@ -32,9 +32,12 @@ pub mod pagecache {
 
 // Nothing is parked, pinned or failed on purpose here.
 pub mod kva { pub fn drain(_wait: bool) {} }
-pub mod kstack { pub fn drain(_wait: bool) {} }
+pub mod kstack { pub fn drain(_wait: bool) {} pub fn try_drain() -> bool { false } }
 pub mod kmodwin { pub fn try_drain() {} }
-pub mod slab { pub fn mag_drain_all() {} }
+pub mod vmm { pub fn drain_deferred_pages(_wait: bool) {} }
+pub mod vheap { pub fn purge(_wait: bool) {} }
+pub mod memcg { pub fn release(_addr: usize, _order: usize) {} }
+pub mod slab { pub fn mag_drain_all() {} pub fn task_dying() -> bool { false } }
 pub mod kfail { pub fn fail_order(_order: usize) -> bool { false } }
 pub mod pageref {
     pub fn any_pinned(_phys: usize, _len: usize) -> bool { false }
@@ -47,8 +50,10 @@ pub extern "C" fn serial_write_byte_direct(b: u8) {
     let _ = std::io::stderr().write_all(&[b]);
 }
 
+/// The CPU the code under test believes to run on.
+pub static CPU: AtomicUsize = AtomicUsize::new(0);
 #[no_mangle]
-pub extern "C" fn arch_cpu_id() -> usize { 0 }
+pub extern "C" fn arch_cpu_id() -> usize { CPU.load(Ordering::Relaxed) }
 
 #[cfg(test)]
 mod tests {
@@ -202,5 +207,18 @@ mod tests {
             buddy::free(x, 0);
             buddy::free(y, 0);
         }
+
+        // The last free page is in another CPU's list: an opportunistic single page finds it too.
+        let mut all = Vec::new();
+        for order in (0..buddy::MAX_ORDER).rev() {
+            while let Some(a) = buddy::try_alloc(order) { all.push((a, order)); }
+        }
+        let (last, order) = all.pop().expect("something was free");
+        for k in 1..1usize << order { all.push((last + (k << 12), 0)); }
+        CPU.store(1, Ordering::Relaxed);
+        buddy::free(last, 0);
+        CPU.store(0, Ordering::Relaxed);
+        assert_eq!(buddy::try_alloc(0), Some(last), "page in another CPU's list not found");
+        assert_eq!(buddy::try_alloc(0), None);
     }
 }

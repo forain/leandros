@@ -11,7 +11,7 @@ repo, arch, dir_ = sys.argv[1:4]
 spec = importlib.util.spec_from_file_location("lk", repo + "/scripts/alpine-lock.py")
 lk = importlib.util.module_from_spec(spec); spec.loader.exec_module(lk)
 lock, _, _ = lk.read_lock(arch)
-p = lock["linux-pam"]
+p = lock.get("linux-pam-leandros") or lock["linux-pam"]     # ours is Alpine's with another mode of unix_chkpwd
 tree = lk.extract_one(arch, p)
 for so in ("libpam.so.0", "libpam_misc.so.0"):
     src = os.path.realpath(os.path.join(tree, "usr/lib", so))

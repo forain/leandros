@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """hostunittest - `cargo test` of every stand-alone host test crate (drivers/*-tests, servers/*-tests, ...), and
-harnesstest.py, the unit tests of the harness itself.
+harnesstest.py, the unit tests of the harness itself, and the tests of the build and device scripts (SCRIPTS, SCRIPT_TESTS).
 
 These crates include kernel sources verbatim and are in no workspace, so no build compiles them: four of them had
-stopped compiling unnoticed. Host only, no boot.
+stopped compiling unnoticed. Host only, no boot; the script tests need no container and no other machine.
 Usage: hostunittest.py [arch] [crate directory ...]   (arch ignored; default: all; REPO=<checkout> for another tree,
        HOSTUNIT_TARGET_DIR for the build output, default target/host-unit)
 """
@@ -15,6 +15,15 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.environ.get("REPO", os.path.abspath(os.path.join(HERE, "../../..")))
 CARGO = os.path.join(HERE, "../../../scripts/lib/deny-warnings/cargo")   # shows a denied warning as an error
+
+# Python unittest files of scripts that are installed in the image
+SCRIPT_TESTS = ["ports/apk/claude_code_install_test.py"]
+
+
+# Not here: stepcache_test.py and test-build-guards.sh (fastbuildtest.py runs them); the *-test.sh that boot or build images.
+SCRIPTS = ("alpine_dev_test.py", "alpine_pins_test.py", "imgmanifest_test.py", "m5-ship-dir-test.sh", "netretry-test.sh", "pi_card_test.py", "pi_sync_test.py",
+           "pkgcache-test.sh", "remote_persist_test.py", "remote_via_linux_test.py", "sparseimg_gpt_test.py", "stale_check_test.py",
+           "test_pi_sync_gate.py")
 
 
 def crates():
@@ -49,6 +58,21 @@ def main():
         if r.returncode:
             bad += 1
             print(r.stdout[-2500:] + r.stderr[-1500:])
+        for t in SCRIPTS:
+            r = subprocess.run([sys.executable if t.endswith(".py") else "bash", os.path.join(REPO, "scripts", t)], cwd=REPO,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+            print(f"{'PASS' if r.returncode == 0 else 'FAIL'} hostunit_scripts_{re.sub('[-.]', '_', t)}", flush=True)
+            if r.returncode:
+                bad += 1
+                print(r.stdout[-2500:] + r.stderr[-1500:])
+        for t in SCRIPT_TESTS:
+            r = subprocess.run([sys.executable, os.path.join(REPO, t)], capture_output=True, text=True, errors="replace")
+            n = re.search(r"^Ran (\d+) test", r.stderr, re.M)
+            ok = r.returncode == 0 and n is not None and int(n[1]) > 0
+            print(f"{'PASS' if ok else 'FAIL'} hostunit_{os.path.basename(t)[:-3]} ({n[1] if n else 0} run)", flush=True)
+            if not ok:
+                bad += 1
+                print(r.stdout[-1500:] + r.stderr[-2500:])
     return 1 if bad else 0
 
 

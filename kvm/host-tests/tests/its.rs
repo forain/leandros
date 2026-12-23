@@ -506,3 +506,201 @@ fn iidr_restore_write_does_not_enable_and_qemu_order_restores() {
     g.its_msi(5, 5).unwrap();
     g.its_msi(9, 1).unwrap();
 }
+
+/// A page-sized window repeated over all of guest memory, so that every address is readable (contents: `page`).
+struct Everywhere { page: Vec<u8> }
+impl GuestMem for Everywhere {
+    fn read(&mut self, gpa: u64, buf: &mut [u8]) -> bool {
+        let o = (gpa & 0xfff) as usize;
+        buf.copy_from_slice(&self.page[o..o + buf.len()]);
+        true
+    }
+    fn write(&mut self, _gpa: u64, _buf: &[u8]) -> bool { true }
+}
+
+#[test]
+fn invall_reads_the_property_table() {
+    let mut g = gic(2);
+    let mut m = mem();
+    setup(&mut g, &mut m, 1, 8192 + 700, 1);
+    m.bytes[(PROP - QUEUE) as usize + 700] = 0x40; // disabled, priority 0x40
+    run(&mut g, &mut m, &[cmd(0x0d, 0, 0, 3)]);
+    assert!(!g.lpis[&8892].irq.enabled);
+    assert_eq!(g.lpis[&8892].irq.prio, 0x40);
+    m.bytes[(PROP - QUEUE) as usize + 700] = 0x81;
+    run(&mut g, &mut m, &[cmd(0x0d, 0, 0, 3)]);
+    assert!(g.lpis[&8892].irq.enabled);
+    assert_eq!(g.lpis[&8892].irq.prio, 0x80);
+}
+
+#[test]
+fn guest_cannot_move_creadr() {
+    let mut g = gic(1);
+    let mut m = mem();
+    setup(&mut g, &mut m, 0, 8200, 0);
+    w(&mut g, &mut m, ITS + 0x90, 8, 0);
+    assert_eq!(r(&mut g, ITS + 0x90, 8), 4 * 32);
+    // save/restore does
+    g.its_attr_access(GRP_ITS_REGS, 0x90, &mut 0x40, true, &mut NoMem).unwrap();
+    assert_eq!(r(&mut g, ITS + 0x90, 8), 0x40);
+}
+
+#[test]
+fn a_long_command_queue_runs_in_bounded_passes() {
+    let mut g = gic(1);
+    let mut m = mem();
+    setup(&mut g, &mut m, 0, 8200, 0);
+    // 20000 mapped LPIs make every command expensive: 126 INVALLs do not fit in one pass.
+    for i in 0..20000u32 { g.lpis.insert(10000 + i, Lpi { irq: g.lpis[&8200].irq, vcpu: 0 }); }
+    let first = r(&mut g, ITS + 0x90, 8) as usize / 32;
+    for i in 0..120 { put(&mut m, first + i, cmd(0x0d, 0, 0, 3)); }
+    let end = ((first + 120) * 32) as u64;
+    w(&mut g, &mut m, ITS + 0x88, 8, end);
+    assert!(g.its_queued());
+    let mut last = r(&mut g, ITS + 0x90, 8);
+    assert!(last > first as u64 * 32 && last < end);
+    let mut passes = 1;
+    while g.its_step(&mut m) {
+        let now = r(&mut g, ITS + 0x90, 8);
+        assert!(now > last && (now - last) / 32 <= (ITS_PASS_WORK / 20000 + 1) as u64);
+        last = now;
+        passes += 1;
+    }
+    assert!(passes >= 10, "{passes}");
+    assert_eq!(r(&mut g, ITS + 0x90, 8), end);
+}
+
+#[test]
+fn an_unreadable_queue_stops_until_the_next_doorbell() {
+    let mut g = gic(1);
+    let mut m = mem();
+    setup(&mut g, &mut m, 0, 8200, 0);
+    let mut v = 5 * 32u64;
+    assert!(g.mmio_mem(0, ITS + 0x88, 8, true, &mut v, &mut NoMem));
+    assert!(!g.its_queued(), "must not be retried for ever");
+    assert_eq!(r(&mut g, ITS + 0x90, 8), 4 * 32);
+    put(&mut m, 4, cmd(0x05, 0, 0, 0));
+    w(&mut g, &mut m, ITS + 0x88, 8, 5 * 32);
+    assert_eq!(r(&mut g, ITS + 0x90, 8), 5 * 32);
+}
+
+#[test]
+fn event_mappings_are_limited() {
+    let mut g = gic(1);
+    let mut m = mem();
+    setup(&mut g, &mut m, 0, 8200, 0);
+    // Two devices with 2^16 events each, every event mapped to the same LPI.
+    run(&mut g, &mut m, &[cmd(0x08, 6, 15, 1 << 63 | 0x1000), cmd(0x08, 7, 15, 1 << 63 | 0x1000)]);
+    let mut done = 0u64;
+    for dev in [6u64, 7] {
+        for eid in 0..65536u64 / 100 {
+            let cmds: Vec<[u64; 4]> = (0..100).map(|k| cmd(0x0a, dev, (eid * 100 + k) | 8300 << 32, 3)).collect();
+            w(&mut g, &mut m, ITS, 4, 0);
+            w(&mut g, &mut m, ITS + 0x80, 8, QUEUE | 1u64 << 63); // queue back to slot 0
+            for (i, c) in cmds.iter().enumerate() { put(&mut m, i, *c); }
+            w(&mut g, &mut m, ITS + 0x88, 8, 100 * 32);
+            w(&mut g, &mut m, ITS, 4, 1);
+            while g.its_step(&mut m) {}
+            done += 100;
+        }
+    }
+    assert!(done > MAX_ITES as u64);
+    // The last event was not mapped: its MSI finds nothing. An early one still works.
+    assert!(g.its_msi(7, 65499).is_err());
+    assert!(g.its_msi(6, 5).is_ok());
+    // Unmapping device 6 makes room again.
+    run(&mut g, &mut m, &[cmd(0x08, 6, 15, 0), cmd(0x0a, 7, 65499 | 8301 << 32, 3)]);
+    while g.its_step(&mut m) {}
+    assert!(g.its_msi(7, 65499).is_ok());
+}
+
+#[test]
+fn restore_of_endless_tables_is_refused() {
+    let mut g = gic(1);
+    let mut m = Everywhere { page: vec![0; 4096] };
+    // Every device-table entry: valid, next = 1, 16 event-id bits, an ITT without a single used entry.
+    for i in 0..256 { m.page[i * 8..i * 8 + 8].copy_from_slice(&dte_encode(1, 0x800, 16).to_le_bytes()); }
+    g.its_attr_access(GRP_ITS_REGS, 0x100, &mut (1u64 << 63 | 0x4000_0000 | 7), true, &mut m).unwrap();
+    assert_eq!(g.its_attr_access(GRP_CTRL, CTRL_ITS_RESTORE_TABLES, &mut 0, true, &mut m), Err(EINVAL));
+}
+
+/// ITT of device 6 in the test below: 1024 events of 8 bytes.
+const ITT2: u64 = QUEUE + 0x7_0000;
+
+/// The vGIC state behind a "lock", and guest memory that must not be touched while it is held: an access can sleep.
+struct Locked { g: Vgic, held: std::rc::Rc<std::cell::Cell<bool>> }
+impl VgicCell for Locked {
+    fn with<R>(&mut self, f: impl FnOnce(&mut Vgic) -> R) -> R {
+        assert!(!self.held.replace(true), "nested");
+        let r = f(&mut self.g);
+        self.held.set(false);
+        r
+    }
+}
+struct Sleepy { m: Mem, held: std::rc::Rc<std::cell::Cell<bool>>, accesses: usize }
+impl GuestMem for Sleepy {
+    fn read(&mut self, gpa: u64, buf: &mut [u8]) -> bool { assert!(!self.held.get()); self.accesses += 1; self.m.read(gpa, buf) }
+    fn write(&mut self, gpa: u64, buf: &[u8]) -> bool { assert!(!self.held.get()); self.accesses += 1; self.m.write(gpa, buf) }
+}
+impl Sleepy {
+    fn count(&mut self) -> usize { core::mem::take(&mut self.accesses) }
+}
+
+#[test]
+fn guest_memory_is_never_touched_under_the_lock() {
+    let held = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut g = gic(2);
+    let mut m = mem();
+    tables_up(&mut g, &mut m);
+    populate(&mut g, &mut m); // device 5, LPIs on, queue running
+    for i in 0..300u32 { m.bytes[(PROP - QUEUE) as usize + 1000 + i as usize] = 0xa1; }
+    let mut g = Locked { g, held: held.clone() };
+    let mut m = Sleepy { m, held, accesses: 0 };
+    // Each batch of commands goes to the start of the queue.
+    let queue = |g: &mut Locked, m: &mut Sleepy, cmds: &[[u64; 4]]| {
+        for (i, c) in cmds.iter().enumerate() { put(&mut m.m, i, *c); }
+        for (off, len, v) in [(0, 4, 0), (0x80, 8, QUEUE | 1u64 << 63), (0x88, 8, cmds.len() as u64 * 32), (0, 4, 1)] {
+            assert!(g.mmio_mem(0, ITS + off, len, true, &mut { v }, m));
+        }
+        while g.its_step(m) {}
+        assert!(m.count() >= cmds.len());
+        assert_eq!(r(&mut g.g, ITS + 0x90, 8), cmds.len() as u64 * 32);
+    };
+    queue(&mut g, &mut m, &[cmd(0x08, 6, 9, 1 << 63 | ITT2)]); // MAPD dev 6, 1024 events
+    let mapti: Vec<[u64; 4]> = (0..300u64).map(|e| cmd(0x0a, 6, e * 2 | (9192 + e) << 32, 4)).collect();
+    for c in mapti.chunks(100) { queue(&mut g, &mut m, c); }
+    let lpis = g.g.lpis.len();
+    assert!(lpis >= 300);
+    for i in 0..300 { m.m.bytes[(PROP - QUEUE) as usize + 1000 + i] = 0x81; }
+    queue(&mut g, &mut m, &[cmd(0x0d, 0, 0, 4), cmd(0x0c, 6, 598, 0)]); // INVALL, INV
+    assert!((9192..9492).all(|i| g.g.lpis[&i].irq.enabled && g.g.lpis[&i].irq.prio == 0x80));
+
+    for e in 0..300 { g.g.its_msi(6, e * 2).unwrap(); }
+    g.its_attr_access(GRP_CTRL, CTRL_ITS_SAVE_TABLES, &mut 0, true, &mut m).unwrap();
+    assert!(m.count() > 300);
+    g.save_pending_tables(&mut m).unwrap();
+    assert!(m.count() >= 300);
+    g.its_attr_access(GRP_CTRL, CTRL_ITS_RESET, &mut 0, true, &mut m).unwrap();
+    tables_up(&mut g.g, &mut m.m);
+    g.its_attr_access(GRP_CTRL, CTRL_ITS_RESTORE_TABLES, &mut 0, true, &mut m).unwrap();
+    assert!(m.count() > 300);
+    assert_eq!(g.g.lpis.len(), lpis);
+    assert!((9192..9492).all(|i| g.g.lpis[&i].irq.enabled && g.g.lpis[&i].irq.latch));
+}
+
+#[test]
+fn an_msi_between_enable_and_table_read_is_kept() {
+    let mut g = gic(2);
+    let mut m = mem();
+    tables_up(&mut g, &mut m);
+    populate(&mut g, &mut m); // event 5 of device 5 -> LPI 8300 on vCPU 0
+    w(&mut g, &mut m, REDIST, 4, 0);
+    g.lpis.get_mut(&8300).unwrap().irq.latch = true; // left over from before
+    assert!(g.mmio_state(0, REDIST, 4, true, &mut 1));
+    assert!(g.its_work());
+    assert!(!g.lpis[&8300].irq.latch, "the table replaces the old latch");
+    g.its_msi(5, 5).unwrap();
+    g.lpi_pending_sync(&mut m);
+    assert!(!g.its_work());
+    assert!(g.lpis[&8300].irq.latch);
+}

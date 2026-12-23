@@ -10,23 +10,41 @@
 use super::*;
 use crate::rtnetlink as rt;
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 pub const NETLINK_KOBJECT_UEVENT: usize = 15;
 const MSG_TRUNC_F: usize = 0x20;
 const MAX_QUEUED: usize = 64;
 const MAX_QUEUED_NF: usize = 4096;
+/// Most uevents a socket can queue, however large its receive buffer (`set_rcvbuf`).
+const MAX_QUEUED_UEV: usize = 8192;
+
+/// One queued datagram. Its address and credentials are the sender's: the kernel is port 0, pid 0, uid 0.
+#[derive(Clone)]
+struct Dgram { data: Arc<Vec<u8>>, from: u32, groups: u32, cred: Ucred }
+impl From<Vec<u8>> for Dgram {
+    fn from(d: Vec<u8>) -> Dgram { Dgram { data: Arc::new(d), from: 0, groups: 0, cred: Ucred { pid: 0, uid: 0, gid: 0 } } }
+}
 
 struct NlSock {
     pid: u32,
+    /// `pid` is taken (bound, or used to send): no other socket of this protocol and namespace gets it.
+    bound: bool,
+    /// Uevents the socket can queue.
+    cap: usize,
     /// Network namespace the socket was created in.
     ns: sched::ns::NsRef,
+    /// Whoever opened the socket had CAP_NET_ADMIN over that namespace.
+    opener_admin: bool,
     groups: u32,
     /// Netlink protocol (NETLINK_ROUTE or NETLINK_NETFILTER).
     proto: usize,
     /// connect(2) destination (pid, groups); only the kernel (pid 0) is meaningful.
     peer: Option<(u32, u32)>,
-    q: VecDeque<Vec<u8>>,
+    q: VecDeque<Dgram>,
+    /// Bytes of the queued uevents (`enqueue`).
+    qbytes: usize,
     /// SO_PASSCRED: recvmsg attaches the sender's credentials (the kernel's: pid 0, uid 0).
     passcred: bool,
     /// Bumped on every enqueue: the poll edge sequence.
@@ -56,16 +74,34 @@ static V6_SUBS: AtomicU32 = AtomicU32::new(0);
 static NL: Mutex<BTreeMap<u32, NlSock>> = Mutex::new(BTreeMap::new());
 static NL_EVER: AtomicU32 = AtomicU32::new(0);
 
-/// A new netlink description `ofd` owned by process `tgid`.
+/// Does the calling task have CAP_NET_ADMIN over network namespace `ns`?
+fn task_admin(ns: u16) -> bool { sched::caps::ns_capable_in(sched::ns::owner_userns(1, ns), 12) }
+
+/// A new netlink description `ofd` owned by process `tgid`, the caller.
 pub fn create(ofd: u32, tgid: u32, netns: u16, proto: usize) {
+    let opener_admin = task_admin(netns);
     let mut m = NL.lock();
     m.retain(|&k, _| vfs::ofd::live(k));
     // Linux autobind: nl_portid is the pid as the creator sees it (task_tgid_vnr).
     // bwrap checks nlmsg_pid == getpid() inside its new pid namespace.
     let vn = sched::pidns::pidns_of(tgid);
     let portid = if vn != 0 { sched::pidns::to_v(vn, tgid) } else { tgid };
-    m.insert(ofd, NlSock { pid: portid, ns: sched::ns::NsRef::get(netns), groups: 0, proto, peer: None, q: VecDeque::new(), passcred: false, gen: 0, overrun: false });
+    m.insert(ofd, NlSock { pid: portid, bound: false, cap: MAX_QUEUED, ns: sched::ns::NsRef::get(netns), opener_admin, groups: 0, proto, peer: None, q: VecDeque::new(), qbytes: 0, passcred: false, gen: 0, overrun: false });
     NL_EVER.store(1, Ordering::Release);
+}
+
+/// Is port `pid` free for socket `me` (Linux: one socket per port, protocol and network namespace)?
+fn port_free(m: &BTreeMap<u32, NlSock>, me: u32, pid: u32) -> bool {
+    let Some(s) = m.get(&me) else { return true };
+    !m.iter().any(|(&k, o)| k != me && o.bound && o.pid == pid && o.proto == s.proto && o.ns.id() == s.ns.id() && vfs::ofd::live(k))
+}
+
+/// Linux `netlink_autobind`: the first socket of a process gets its pid as port, further ones a number that is no pid.
+fn autobind(m: &mut BTreeMap<u32, NlSock>, ofd: u32) {
+    static ROVER: AtomicU32 = AtomicU32::new(0u32.wrapping_sub(4097));
+    let Some((mut pid, false)) = m.get(&ofd).map(|s| (s.pid, s.bound)) else { return };
+    while !port_free(m, ofd, pid) { pid = ROVER.fetch_sub(1, Ordering::Relaxed) | 1 << 31; }
+    if let Some(s) = m.get_mut(&ofd) { s.pid = pid; s.bound = true; }
 }
 
 /// Drop the netlink sockets whose description is gone (every holder closed or
@@ -101,9 +137,14 @@ pub fn bind(ofd: u32, addr_ptr: usize, addrlen: usize) -> Message {
     if u16::from_ne_bytes([sa[0], sa[1]]) as usize != rt::AF_NETLINK { return err_reply(-22); }
     let pid = u32::from_ne_bytes([sa[4], sa[5], sa[6], sa[7]]);
     let groups = u32::from_ne_bytes([sa[8], sa[9], sa[10], sa[11]]);
-    if let Some(s) = NL.lock().get_mut(&ofd) {
-        if pid != 0 { s.pid = pid; }
-        s.groups = groups;
+    {
+        let mut m = NL.lock();
+        if pid == 0 { autobind(&mut m, ofd); } else if !port_free(&m, ofd, pid) { return err_reply(-98); }
+        if let Some(s) = m.get_mut(&ofd) {
+            if pid != 0 && s.bound && s.pid != pid { return err_reply(-22); }
+            if pid != 0 { s.pid = pid; s.bound = true; }
+            s.groups = groups;
+        }
     }
     note_subs();
     ok_reply()
@@ -116,7 +157,9 @@ pub fn connect(ofd: u32, addr_ptr: usize, addrlen: usize) -> Message {
     if u16::from_ne_bytes([sa[0], sa[1]]) as usize != rt::AF_NETLINK { return err_reply(-97); }
     let pid = u32::from_ne_bytes([sa[4], sa[5], sa[6], sa[7]]);
     let groups = u32::from_ne_bytes([sa[8], sa[9], sa[10], sa[11]]);
-    if let Some(s) = NL.lock().get_mut(&ofd) { s.peer = Some((pid, groups)); }
+    let mut m = NL.lock();
+    autobind(&mut m, ofd);
+    if let Some(s) = m.get_mut(&ofd) { s.peer = Some((pid, groups)); }
     ok_reply()
 }
 
@@ -148,9 +191,8 @@ fn nltrace() -> bool {
 }
 
 fn trace_out(line: &str) {
-    extern "C" { fn arch_serial_putc(c: u8); }
-    for &b in line.as_bytes() { unsafe { arch_serial_putc(b); } }
-    unsafe { arch_serial_putc(b'\n'); }
+    sched::conline::puts(line);
+    sched::conline::puts("\n");
 }
 
 /// Attribute types at one level of `b` (nested ones as `t{..}` one level deep).
@@ -210,12 +252,88 @@ fn trace_rep(replies: &[Vec<u8>], ns: u16) {
     }
 }
 
+/// Queue `d` for `s`. False when the queue is full or there is no memory.
+fn enqueue(s: &mut NlSock, d: Dgram) -> bool {
+    let bytes = s.qbytes + d.data.len();
+    let ok = s.q.len() < s.cap && bytes <= (s.cap * 768).max(212_992) && s.q.try_reserve(1).is_ok();
+    if ok { s.q.push_back(d); s.qbytes = bytes; s.gen += 1; }
+    ok
+}
+
+/// A uevent from user space: udevd hands events to its workers (by port) and the finished ones to everybody who listens to
+/// group 2 (libudev). As on Linux only CAP_NET_ADMIN over the network namespace may send, so a listener can believe the
+/// credentials. A listener whose queue is full gets ENOBUFS at its next receive; a full queue of a single addressee is EAGAIN here.
+fn uevent_send(ofd: u32, ns: u16, data: Vec<u8>, (port, groups): (u32, u32)) -> Message {
+    let n = data.len() as u64;
+    if (port, groups) == (0, 0) { return val_reply(n); } // to the kernel, which takes no requests here
+    if !sched::caps::ns_capable_in(sched::ns::owner_userns(1, ns), 12) { return err_reply(-1); }
+    let me = sched::current_pid();
+    let cred = Ucred { pid: sched::tgid_of(me), uid: sched::ruid_of(me), gid: sched::rgid_of(me) };
+    // Linux sends to the lowest group of the mask only.
+    let group = groups & groups.wrapping_neg();
+    let mut keys = Vec::new();
+    let mut rc = 0;
+    {
+        let data = Arc::new(data);
+        let mut m = NL.lock();
+        autobind(&mut m, ofd);
+        let from = m.get(&ofd).map_or(0, |s| s.pid);
+        for (&k, s) in m.iter_mut() {
+            if k == ofd || group == 0 || s.groups & group == 0 || s.proto != NETLINK_KOBJECT_UEVENT || s.ns.id() != ns { continue; }
+            if !enqueue(s, Dgram { data: data.clone(), from, groups: group, cred }) { s.overrun = true; s.gen += 1; }
+            if keys.try_reserve(1).is_ok() { keys.push(sock_state_key(k)); }
+        }
+        if port != 0 {
+            let to = m.iter_mut().find(|(&k, s)| s.bound && s.pid == port && s.proto == NETLINK_KOBJECT_UEVENT && s.ns.id() == ns && vfs::ofd::live(k));
+            match to {
+                Some((&k, s)) => {
+                    if !enqueue(s, Dgram { data, from, groups: 0, cred }) { rc = -11; }
+                    if keys.try_reserve(1).is_ok() { keys.push(sock_state_key(k)); }
+                }
+                None => rc = -111, // ECONNREFUSED
+            }
+        }
+    }
+    if !keys.is_empty() { sock_state_moved(&keys); }
+    if rc != 0 { err_reply(rc) } else { val_reply(n) }
+}
+
+/// Where a send goes, as (port, groups), and whether the send itself says so. As in Linux netlink_sendmsg an address is a
+/// whole `sockaddr_nl` or EINVAL; without one it is the connected destination, else the kernel.
+fn dest(ofd: u32, ptr: usize, len: usize) -> Result<((u32, u32), bool), i32> {
+    if ptr == 0 || len == 0 { return Ok((NL.lock().get(&ofd).and_then(|s| s.peer).unwrap_or((0, 0)), false)); }
+    if len < 12 { return Err(-22); }
+    let mut sa = [0u8; 12];
+    if !ucopy_in(&mut sa, ptr) { return Err(-14); }
+    if u16::from_ne_bytes([sa[0], sa[1]]) as usize != rt::AF_NETLINK { return Err(-22); }
+    Ok(((u32::from_ne_bytes([sa[4], sa[5], sa[6], sa[7]]), u32::from_ne_bytes([sa[8], sa[9], sa[10], sa[11]])), true))
+}
+
+/// SO_RCVBUF / SO_RCVBUFFORCE (`force`) on a netlink socket: how many uevents may wait. A small one counts 768 bytes, as on Linux.
+pub fn set_rcvbuf(ofd: u32, bytes: u32, force: bool) -> Message {
+    let mut m = NL.lock();
+    let Some(s) = m.get_mut(&ofd) else { return err_reply(-9) };
+    if force && !sched::caps::ns_capable_in(0, 12) { return err_reply(-1); }
+    let bytes = if force { bytes } else { bytes.min(212_992) } as usize;
+    s.cap = (bytes * 2 / 768).clamp(MAX_QUEUED, MAX_QUEUED_UEV);
+    ok_reply()
+}
+
 /// A request arrived: queue the replies and wake pollers. Returns the length.
-pub fn send(ofd: u32, data: &[u8]) -> Message {
-    let (pid, ns, proto) = match NL.lock().get(&ofd) { Some(s) => (s.pid, s.ns.id(), s.proto), None => return err_reply(-9) };
-    if proto == NETLINK_KOBJECT_UEVENT { return val_reply(data.len() as u64); } // receive-only
+/// `named`: the send gave the destination `to` itself.
+fn send(ofd: u32, data: Vec<u8>, (to, named): ((u32, u32), bool)) -> Message {
+    let (pid, ns, proto, opener_admin) = {
+        let mut m = NL.lock();
+        autobind(&mut m, ofd);
+        match m.get(&ofd) { Some(s) => (s.pid, s.ns.id(), s.proto, s.opener_admin), None => return err_reply(-9) }
+    };
+    if proto == NETLINK_KOBJECT_UEVENT { return uevent_send(ofd, ns, data, to); }
+    let data = &data[..];
+    // A change needs the rights of the sender and, unless the send names its
+    // destination, of the opener of the socket, which may have been handed on
+    // (Linux __netlink_ns_capable, NETLINK_SKB_DST).
+    let admin = (named || opener_admin) && task_admin(ns);
     if proto == crate::nfnl::NETLINK_NETFILTER {
-        let admin = sched::caps::ns_capable_in(sched::ns::owner_userns(1, ns), 12);
         let replies = crate::nfnl::handle(ns, pid, admin, data);
         if nltrace() {
             use alloc::format;
@@ -225,6 +343,7 @@ pub fn send(ofd: u32, data: &[u8]) -> Message {
                 trace_out(&format!("nfnl {} {} {}", tag, d.len(), hx));
             }
         }
+        let replies: Vec<Dgram> = replies.into_iter().map(Dgram::from).collect();
         let mut m = NL.lock();
         if let Some(s) = m.get_mut(&ofd) {
             for r in replies { if s.q.len() >= MAX_QUEUED_NF { break; } s.q.push_back(r); }
@@ -243,12 +362,13 @@ pub fn send(ofd: u32, data: &[u8]) -> Message {
     routes6.extend(crate::tunbe::routes6(ns));
     let env = rt::Env { addrs6: &addrs6, routes6: &routes6, route6: &|d| if ns == 0 { crate::ip6::lookup6(d) } else { None }, links: &links, routes: &routes, route: &|d| if ns == 0 { rt::route_lookup(d) } else { None }, lo_set: &lo_set,
         apply: &|op| crate::tunbe::rtnl_apply(ns, op),
-        admin: sched::caps::ns_capable_in(sched::ns::owner_userns(1, ns), 12) };
+        admin };
     let tr = nltrace();
     if tr { trace_req(data, ns, pid); }
     let replies = rt::handle_request_env(data, pid, &env);
     if tr { trace_rep(&replies, ns); }
     if !replies.is_empty() {
+        let replies: Vec<Dgram> = replies.into_iter().map(Dgram::from).collect();
         let mut m = NL.lock();
         if let Some(s) = m.get_mut(&ofd) {
             for r in replies {
@@ -266,37 +386,44 @@ pub fn send(ofd: u32, data: &[u8]) -> Message {
 /// The longest request one send takes: Linux netlink_sendmsg's `sk_sndbuf - 32`.
 fn max_req(ofd: u32) -> usize { unix_sndbuf(ofd).saturating_sub(32) }
 
-pub fn send_buf(ofd: u32, buf_ptr: usize, len: usize) -> Message {
+pub fn send_buf(ofd: u32, buf_ptr: usize, len: usize, addr_ptr: usize, addrlen: usize) -> Message {
     if len > max_req(ofd) { return err_reply(-90); }
+    let to = match dest(ofd, addr_ptr, addrlen) { Ok(t) => t, Err(e) => return err_reply(e) };
     let Some(mut data) = crate::try_zeroed_vec(len) else { return err_reply(-105) };
     if !dcopy_in(&mut data, buf_ptr) { return err_reply(-14); }
-    send(ofd, &data)
+    send(ofd, data, to)
 }
 
 pub fn send_msg(ofd: u32, msghdr_ptr: usize) -> Message {
+    let name = match (rd_usize(msghdr_ptr), sched::uaccess::read_user::<u32>(msghdr_ptr + 8)) { (Ok(p), Some(l)) => (p, l as usize), _ => return err_reply(-14) };
+    let to = match dest(ofd, name.0, name.1) { Ok(t) => t, Err(e) => return err_reply(e) };
     let iov_ptr = match rd_usize(msghdr_ptr + 16) { Ok(v) => v, Err(_) => return err_reply(-14) };
     let iovcnt = match rd_usize(msghdr_ptr + 24) { Ok(v) => v, Err(_) => return err_reply(-14) };
     let max = max_req(ofd);
     match gather_iovs(iov_ptr, iovcnt, None, |t| t <= max) {
-        Ok(data) => send(ofd, &data),
+        Ok(data) => send(ofd, data, to),
         Err(e) => err_reply(e),
     }
 }
 
 /// The next datagram (a copy; `peek` leaves it queued), or -EAGAIN.
-fn next(ofd: u32, peek: bool) -> Result<Vec<u8>, i32> {
+fn next(ofd: u32, peek: bool) -> Result<Dgram, i32> {
     let mut m = NL.lock();
     let s = m.get_mut(&ofd).ok_or(-9)?;
     if s.overrun { s.overrun = false; return Err(-105); }
-    if peek { s.q.front().cloned().ok_or(-11) } else { s.q.pop_front().ok_or(-11) }
+    if peek { return s.q.front().cloned().ok_or(-11); }
+    let d = s.q.pop_front().ok_or(-11)?;
+    s.qbytes = s.qbytes.saturating_sub(d.data.len());
+    Ok(d)
 }
 
 pub fn recv(ofd: u32, buf_ptr: usize, len: usize, addr_ptr: usize, addrlen_ptr: usize, flags: usize) -> Message {
-    let d = match next(ofd, flags & MSG_PEEK != 0) { Ok(d) => d, Err(e) => return err_reply(e) };
+    let g = match next(ofd, flags & MSG_PEEK != 0) { Ok(d) => d, Err(e) => return err_reply(e) };
+    let d = &g.data;
     let n = d.len().min(len);
     if n > 0 && !dcopy_out(buf_ptr, &d[..n]) { return err_reply(-14); }
     if addr_ptr != 0 && addrlen_ptr != 0 {
-        let sa = rt::sockaddr_nl(0, src_groups(ofd));
+        let sa = rt::sockaddr_nl(g.from, g.groups);
         let cap = sched::uaccess::read_user::<u32>(addrlen_ptr).unwrap_or(0) as usize;
         if !ucopy_out(addr_ptr, &sa[..cap.min(12)]) || !wr_user(addrlen_ptr, 12u32) { return err_reply(-14); }
     }
@@ -310,7 +437,8 @@ pub fn recv_msg(ofd: u32, msghdr_ptr: usize, flags: usize) -> Message {
     };
     // Before a datagram is taken: a bad vector must not lose it.
     let iovs = match read_iovs(iov_ptr, iovcnt) { Ok(v) => v, Err(e) => return err_reply(e) };
-    let d = match next(ofd, flags & MSG_PEEK != 0) { Ok(d) => d, Err(e) => return err_reply(e) };
+    let g = match next(ofd, flags & MSG_PEEK != 0) { Ok(d) => d, Err(e) => return err_reply(e) };
+    let d = &g.data;
     let mut off = 0usize;
     for &(b, l) in iovs.iter() {
         if off >= d.len() { break; }
@@ -320,30 +448,31 @@ pub fn recv_msg(ofd: u32, msghdr_ptr: usize, flags: usize) -> Message {
     }
     if name_ptr != 0 {
         let cap = sched::uaccess::read_user::<u32>(msghdr_ptr + 8).unwrap_or(0) as usize;
-        let sa = rt::sockaddr_nl(0, src_groups(ofd));
+        let sa = rt::sockaddr_nl(g.from, g.groups);
         if !ucopy_out(name_ptr, &sa[..cap.min(12)]) || !wr_user(msghdr_ptr + 8, 12u32) { return err_reply(-14); }
     }
     let truncated = off < d.len();
     let mut ctl = 0usize;
     let mut ctrunc = false;
     if NL.lock().get(&ofd).map_or(false, |s| s.passcred) {
-        // struct cmsghdr { len=CMSG_LEN(12), SOL_SOCKET, SCM_CREDENTIALS } + struct ucred { pid 0, uid 0, gid 0 }: sent by the kernel.
+        // struct cmsghdr { len=CMSG_LEN(12), SOL_SOCKET, SCM_CREDENTIALS } + struct ucred, in the ids of the receiver's
+        // namespaces (all 0: sent by the kernel).
         let (cptr, ccap) = (rd(32).unwrap_or(0), rd(40).unwrap_or(0));
         if cptr != 0 && ccap >= 28 {
             let mut c = [0u8; 28];
             c[..8].copy_from_slice(&28usize.to_ne_bytes());
             c[8..12].copy_from_slice(&1i32.to_ne_bytes());
             c[12..16].copy_from_slice(&2i32.to_ne_bytes());
+            let vn = sched::pidns::pidns_of(sched::current_pid());
+            let pid = if vn != 0 && g.cred.pid != 0 { sched::pidns::to_v(vn, g.cred.pid) } else { g.cred.pid };
+            c[16..20].copy_from_slice(&pid.to_ne_bytes());
+            c[20..24].copy_from_slice(&sched::ns::view_id(0, g.cred.uid).to_ne_bytes());
+            c[24..28].copy_from_slice(&sched::ns::view_id(1, g.cred.gid).to_ne_bytes());
             if ucopy_out(cptr, &c) { ctl = if ccap >= 32 { 32 } else { 28 }; }
         } else { ctrunc = true; }
     }
     unsafe { write_msg_tail(msghdr_ptr, ctl, (if truncated { MSG_TRUNC } else { 0 }) | if ctrunc { 8 } else { 0 }); }
     val_reply(if flags & MSG_TRUNC_F != 0 { d.len() } else { off } as u64)
-}
-
-/// Source nl_groups of a received datagram: kernel uevents come from multicast group 1.
-fn src_groups(ofd: u32) -> u32 {
-    NL.lock().get(&ofd).map_or(0, |s| if s.proto == NETLINK_KOBJECT_UEVENT { 1 } else { 0 })
 }
 
 /// SO_PASSCRED on a netlink socket.
@@ -354,6 +483,7 @@ pub fn set_passcred(ofd: u32, on: bool) {
 /// Multicast one encoded kernel uevent to the init-namespace sockets bound to group 1.
 pub fn uevent_deliver(msg: &[u8]) {
     let mut keys = Vec::new();
+    let msg = Dgram { groups: 1, ..Dgram::from(msg.to_vec()) };
     {
         let mut m = NL.lock();
         for (&ofd, s) in m.iter_mut() {
@@ -361,8 +491,9 @@ pub fn uevent_deliver(msg: &[u8]) {
             // init netns and netns owned by the init userns (rootful containers); rootless ones get none.
             let id = s.ns.id();
             if id != 0 && sched::ns::owner_userns(2, id) != 0 { continue; }
-            if s.q.len() < MAX_QUEUED { s.q.push_back(msg.to_vec()); } else { s.overrun = true; }
-            s.gen += 1; keys.push(sock_state_key(ofd));
+            // No memory counts as an overrun: the reader gets ENOBUFS and knows it missed one (Linux).
+            if !enqueue(s, msg.clone()) { s.overrun = true; s.gen += 1; }
+            keys.push(sock_state_key(ofd));
         }
     }
     if !keys.is_empty() { sock_state_moved(&keys); }
@@ -451,6 +582,7 @@ pub fn poll_notify() {
         for r in oldr { if !cur.r6.contains(r) { ev.push((GRP_IPV6_ROUTE, with_hdr(rt::route6_msg(r, 0, 0, false, None), 25))); } }
         for r in &cur.r6 { if !oldr.contains(r) { ev.push((GRP_IPV6_ROUTE, with_hdr(rt::route6_msg(r, 0, 0, false, None), 24))); } }
         SNAP.lock().insert(ns, cur);
+        let ev: Vec<(u32, Dgram)> = ev.into_iter().map(|(g, m)| (g, Dgram::from(m))).collect();
         let mut keys = Vec::new();
         {
             let mut m = NL.lock();

@@ -10,13 +10,17 @@
 extern crate alloc;
 
 pub mod f2fs;
-pub mod dmi;
+pub mod devtree;
+mod dmi;
 pub mod kern;
 pub mod legacy;
+pub mod net;
+pub mod params;
 pub mod powercap;
 pub mod thermal;
 pub mod tree;
 pub mod usb;
+pub mod vt;
 
 use alloc::sync::Arc;
 use ipc::{port, Message};
@@ -29,7 +33,7 @@ static MOUNT: Mutex<Option<Mnt>> = Mutex::new(None);
 
 /// Registry roots (relative to the mount) refreshed for each `vfs_server::sysfs_ev` area.
 const AREAS: &[(u32, &[&str])] = &[
-    (vfs_server::sysfs_ev::BLOCK, &["class/block", "dev/block", "dev/char"]),
+    (vfs_server::sysfs_ev::BLOCK, &["class/block", devtree::ROOTS[0], devtree::ROOTS[1], "dev/block", "dev/char"]),
     (vfs_server::sysfs_ev::INPUT, &["class/input", "dev/char"]),
     (vfs_server::sysfs_ev::DRM, &["class/drm", "devices", "dev/char"]),
     (vfs_server::sysfs_ev::V4L, &["class/video4linux", "class/media", "dev/char"]),
@@ -38,7 +42,7 @@ const AREAS: &[(u32, &[&str])] = &[
     (vfs_server::sysfs_ev::ACPI, &["firmware/acpi/tables"]),
     (vfs_server::sysfs_ev::MODULE, &["module"]),
     (vfs_server::sysfs_ev::F2FS, &["fs/f2fs"]),
-    (vfs_server::sysfs_ev::USB, &["bus/usb/devices"]),
+    (vfs_server::sysfs_ev::USB, &["bus/usb/devices", devtree::ROOTS[0]]),
     (vfs_server::sysfs_ev::POWERCAP, &["class/powercap"]),
     (vfs_server::sysfs_ev::THERMAL, &["class/thermal", "class/hwmon", "devices/virtual/thermal", "devices/virtual/hwmon"]),
 ];
@@ -73,6 +77,8 @@ fn copy(dst: *mut u8, src: *const u8, len: usize) -> usize {
 pub fn mount(rpi5: bool) -> isize {
     let mut g = MOUNT.lock();
     if g.is_some() { return 0; }
+    let (slot, room) = match vfs_server::mount_slot().and_then(|s| Ok((s, fscore::serve::Room::take()?))) { Ok(x) => x, Err(e) => return e as isize };
+    let (sb, _) = match vfs_server::mnt::sb_create("sysfs", None) { Ok(x) => x, Err(e) => return e as isize };
     let fs = Synth::with_copy("sysfs", copy, copy);
     fs.set_waker(|ino| sched::wake_poll_key_soon(sched::poll_key(sched::poll_class::SYSFS, ino as u32)));
     tree::build(&fs, rpi5);
@@ -80,16 +86,17 @@ pub fn mount(rpi5: bool) -> isize {
     f2fs::build(&fs);
     dmi::build(&fs);
     usb::build(&fs);
-    let Some(p) = port::create(0) else { return -12 };
-    let sv = fscore::serve::Serve::new(fs.clone(), "/sys");
+    net::build(&fs);
+    vt::build(&fs);
+    let Some(p) = port::create(0) else { vfs_server::mnt::sb_put(sb); return -12 };
+    let sv = fscore::serve::Serve::in_room(room, fs.clone(), "/sys");
     sv.canon.store(true, core::sync::atomic::Ordering::Relaxed);
     fscore::serve::register(p, sv.clone());
     fscore::serve::set_poll_port(p);
     port::register_kernel_handler(p, dispatch);
-    let (sb, _) = vfs_server::mnt::sb_create("sysfs", None);
     vfs_server::mnt::sb_get(sb);
     let dev = vfs_server::mnt::sb_dev(sb);
-    vfs_server::register_mount_dev("/sys", p, "sysfs", "sysfs", dev);
+    vfs_server::register_mount_dev(slot, "/sys", p, "sysfs", "sysfs", dev, Default::default());
     *g = Some(Mnt { port: p, fs });
     0
 }

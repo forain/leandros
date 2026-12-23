@@ -2,6 +2,7 @@
 // Lane veth: veth_pair, veth_dellink, veth_nsgone, veth_naming.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/netlink.h>
@@ -15,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/types.h>
@@ -1324,6 +1326,49 @@ static int nat_bindable(int p) {
     close(fd);
     return r == 0;
 }
+/* Bursts of echo requests from many ping sockets at once: the replies fill the NIC's receive queue
+ * with frames that all go on to this container. The kernel took each of them one call deeper, and
+ * 64 in a row did not fit on its stack. Every reply must still come in the order it was asked for. */
+static int g_fwd_burst;
+#define BURST_SOCKS 48
+#define BURST_EACH 4
+static int fwd_burst(const char *gw) {
+    static int fd[BURST_SOCKS];
+    struct sockaddr_in to = { .sin_family = AF_INET };
+    inet_pton(AF_INET, gw, &to.sin_addr);
+    int ok = 1, got = 0, sent = 0, order = 1;
+    for (int i = 0; i < BURST_SOCKS; i++) {
+        fd[i] = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, IPPROTO_ICMP);
+        if (fd[i] < 0) { printf("DETAIL burst: socket %d errno %d\n", i, errno); ok = 0; }
+    }
+    for (int round = 0; ok && round < 25; round++) {
+        int out = 0, in = 0, last[BURST_SOCKS];
+        for (int i = 0; i < BURST_SOCKS; i++) last[i] = -1;
+        for (int k = 0; k < BURST_EACH; k++)
+            for (int i = 0; i < BURST_SOCKS; i++) {
+                unsigned char pk[8] = { 8, 0, 0, 0, 0x55, i, round, k };
+                if (sendto(fd[i], pk, 8, 0, (struct sockaddr *)&to, sizeof to) == 8) out++;
+            }
+        struct pollfd p[BURST_SOCKS];
+        for (int i = 0; i < BURST_SOCKS; i++) p[i] = (struct pollfd){ fd[i], POLLIN, 0 };
+        /* A lost reply ends the round after the timeout: ICMP may lose frames under load. */
+        while (in < out && poll(p, BURST_SOCKS, 1000) > 0)
+            for (int i = 0; i < BURST_SOCKS; i++) {
+                unsigned char rb[64];
+                while ((p[i].revents & POLLIN) && recv(fd[i], rb, sizeof rb, 0) >= 8) {
+                    if (rb[0] != 0 || rb[6] != round) continue; /* late reply of an earlier round */
+                    if (rb[7] <= last[i]) order = 0;
+                    last[i] = rb[7];
+                    in++;
+                }
+            }
+        sent += out; got += in;
+    }
+    for (int i = 0; i < BURST_SOCKS; i++) if (fd[i] >= 0) close(fd[i]);
+    printf("DETAIL burst: %d requests, %d replies, order %s\n", sent, got, order ? "kept" : "BROKEN");
+    /* and forwarding still works afterwards */
+    return ok && order && got > 0 && got >= sent / 2 && icmp_ping(gw);
+}
 static int fwd_body(void) {
     g_ip = "10.97.0.2";
     int s = nl_sock();
@@ -1351,13 +1396,16 @@ static int fwd_body(void) {
         ok = tcp_dns_fd(fd);
         close(fd);
     }
-    else if (g_fwd_mode == 3) { /* UDP to a closed port beyond the NAT: the ICMP port-unreachable must come back */
-        char gw[32]; fwd_gateway(gw);
-        int u = socket(AF_INET, SOCK_DGRAM, 0);
-        struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(9) };
-        inet_pton(AF_INET, gw, &a.sin_addr);
+    else if (g_fwd_mode == 3) {
+        /* TTL 2, which is 1 behind the forwarder: the next hop's ICMP time-exceeded must come back. Not a closed port of
+         * the gateway: slirp on a Linux host sends that port-unreachable from 127.0.0.1, which no receiver takes. */
+        int u = socket(AF_INET, SOCK_DGRAM, 0), ttl = 2, on = 1;
+        struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(7001) };
+        inet_pton(AF_INET, "203.0.113.9", &a.sin_addr);
         struct timeval tv = { 3, 0 };
         setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        setsockopt(u, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl);
+        setsockopt(u, IPPROTO_IP, IP_RECVERR, &on, sizeof on);
         ok = 0;
         if (u >= 0 && !connect(u, (struct sockaddr *)&a, sizeof a)) {
             char b[8];
@@ -1366,8 +1414,8 @@ static int fwd_body(void) {
                 ssize_t sn = send(u, "x", 1, 0), se = errno;
                 ssize_t rn = recv(u, b, sizeof b, 0);
                 int e = errno;
-                if (rn < 0 && e == ECONNREFUSED) ok = 1;
-                else printf("DETAIL icmperr %s:9 try %d: send=%zd(errno %zd) recv=%zd errno=%d after %ld ms\n", gw, k, sn, sn < 0 ? se : 0, rn, rn < 0 ? e : 0, mono_ms() - ts);
+                if (rn < 0 && e == EHOSTUNREACH) ok = 1;
+                else printf("DETAIL icmperr try %d: send=%zd(errno %zd) recv=%zd errno=%d after %ld ms\n", k, sn, sn < 0 ? se : 0, rn, rn < 0 ? e : 0, mono_ms() - ts);
             }
         }
         if (u >= 0) close(u);
@@ -1386,7 +1434,7 @@ static int fwd_body(void) {
         close(fd);
         ok = 1;
     }
-    else { char gw[32]; fwd_gateway(gw); ok = icmp_ping(gw); }
+    else { char gw[32]; fwd_gateway(gw); ok = icmp_ping(gw); if (ok && g_fwd_burst) ok = fwd_burst(gw); }
     return ok == g_fwd_expect ? 0 : 4 + ok;
 }
 /* Attacker netns: takes the victim's MAC and the victim-network address, then pings the bridge to get learned. */
@@ -1539,7 +1587,7 @@ static void fwd_case(const char *name, int mode, int ipfwd) {
     else if (mode == 2) snprintf(msg, sizeof msg, "%s: TCP DNS query to the resolver%s is answered through NAT", name, g_http ? " and an HTTP GET" : "");
     else if (mode >= 4) snprintf(msg, sizeof msg, "%s: flow holder exited cleanly", name);
     else if (mode == 0 && ipfwd) snprintf(msg, sizeof msg, "%s: UDP DNS query to the resolver is answered through NAT", name);
-    else if (mode == 3 && ipfwd) snprintf(msg, sizeof msg, "%s: ICMP port-unreachable for a NATed UDP flow reaches the container (ECONNREFUSED)", name);
+    else if (mode == 3 && ipfwd) snprintf(msg, sizeof msg, "%s: ICMP time-exceeded for a NATed UDP flow reaches the container (EHOSTUNREACH)", name);
     else if (mode == 1 && ipfwd) snprintf(msg, sizeof msg, "%s: ICMP echo to the default gateway is answered through NAT", name);
     else snprintf(msg, sizeof msg, "%s: ip_forward=0 means no reply (nothing forwarded)", name);
     if (rc != 0 && mode < 4) {
@@ -2076,6 +2124,13 @@ static void nftnat_internal(void) { g_fwd_nft = FN_RULES_FMT_A; g_fwd_expect_ovr
 static void nftnat_masq_ok(void) { g_fwd_nft = FN_RULES_FMT_B; fwd_case("nftnat_masq_ok", 0, 1); g_fwd_nft = NULL; }
 static void fwd_udp(void) { fwd_case("fwd_udp", 0, 1); }
 static void fwd_ping(void) { fwd_case("fwd_ping", 1, 1); }
+static void fwd_burst_ping(void) {
+    g_fwd_burst = 1; g_fwd_msg = "bursts of echo requests are answered through NAT, in order";
+    fwd_case("fwd_burst", 1, 1);
+    g_fwd_burst = 0; g_fwd_msg = NULL;
+    /* 64 is the most the kernel takes in one go; how close a run gets depends on the host. */
+    printf("fwd_burst: longest run of forwarded frames in one receive: %ld\n", stat_get("rx_run"));
+}
 static void fwd_off(void) { fwd_case("fwd_off", 0, 0); }
 static void fwd_icmperr(void) { fwd_case("fwd_icmperr", 3, 1); }
 static void fwd_tcp(void) { fwd_case("fwd_tcp", 2, 1); }
@@ -2095,13 +2150,13 @@ static const char FR_RULES_ON[] =
  " chain POSTROUTING { type nat hook postrouting priority srcnat; policy accept;\n  ip saddr 10.97.0.0/24 masquerade\n }\n}\n";
 static void nftfwd_related_off(void) {
     g_fwd_nft = FR_RULES_OFF; g_fwd_expect_ovr = 0;
-    g_fwd_msg = "ICMP port-unreachable (ct state related) is dropped by the default-drop policy";
+    g_fwd_msg = "ICMP time-exceeded (ct state related) is dropped by the default-drop policy";
     fwd_case("nftfwd_related_drop", 3, 1);
     g_fwd_nft = NULL; g_fwd_expect_ovr = -1; g_fwd_msg = NULL;
 }
 static void nftfwd_related_on(void) {
     g_fwd_nft = FR_RULES_ON;
-    g_fwd_msg = "ICMP port-unreachable is delivered by `ct state related accept` under a default-drop policy (ECONNREFUSED)";
+    g_fwd_msg = "ICMP time-exceeded is delivered by `ct state related accept` under a default-drop policy (EHOSTUNREACH)";
     fwd_case("nftfwd_related_accept", 3, 1);
     g_fwd_nft = NULL; g_fwd_msg = NULL;
 }
@@ -2381,13 +2436,14 @@ static void rel6_case(const char *name, const char *rules, int expect, const cha
     link_del(s, bidx);
     close(s);
 }
-/* hop limit 1: the forwarder itself answers with time exceeded; that locally generated error leaves through OUTPUT as `ct state related` */
+/* hop limit 1: the forwarder itself answers with time exceeded; that locally generated error leaves through OUTPUT as `ct state related`.
+ * Neighbour discovery is untracked, so a default-drop OUTPUT needs a rule for it, as on Linux: without one the container has no next hop. */
 static const char FR6_RULES_OUT_OFF[] =
  "table inet netavark {\n chain FORWARD { type filter hook forward priority filter; policy accept;\n }\n"
- " chain OUTPUT { type filter hook output priority filter; policy drop;\n  ct state new accept\n  ct state established accept\n }\n}\n";
+ " chain OUTPUT { type filter hook output priority filter; policy drop;\n  icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept\n  ct state new accept\n  ct state established accept\n }\n}\n";
 static const char FR6_RULES_OUT_ON[] =
  "table inet netavark {\n chain FORWARD { type filter hook forward priority filter; policy accept;\n }\n"
- " chain OUTPUT { type filter hook output priority filter; policy drop;\n  ct state new accept\n  ct state established,related accept\n }\n}\n";
+ " chain OUTPUT { type filter hook output priority filter; policy drop;\n  icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept\n  ct state new accept\n  ct state established,related accept\n }\n}\n";
 static void nftfwd6_local_te_off(void) { g_r6_hl = 1; rel6_case("nftfwd6_local_te_drop", FR6_RULES_OUT_OFF, 0, "the local ICMPv6 time-exceeded is dropped by a default-drop OUTPUT policy without `ct state related`"); g_r6_hl = 2; }
 static void nftfwd6_local_te_on(void) { g_r6_hl = 1; rel6_case("nftfwd6_local_te_accept", FR6_RULES_OUT_ON, 1, "the local ICMPv6 time-exceeded passes OUTPUT with `ct state related accept`"); g_r6_hl = 2; }
 /* ---- IPv4: TTL 1 is answered by the forwarder with time exceeded, which leaves through OUTPUT as `ct state related` --- */
@@ -2751,6 +2807,152 @@ static void listener_leak(void) {
     lk_variant("listener_leak_childns", 7793, 1, 1, 0);
     lk_variant("listener_leak_childns_killed", 7794, 1, 1, 1);
 }
+/* ---- /sys/class/net (card sys-class-net) ---------------------------------- */
+
+static char *sf_read(const char *path, char *b, int n) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { snprintf(b, n, "open errno %d", errno); return b; }
+    ssize_t r = read(fd, b, n - 1);
+    if (r < 0) snprintf(b, n, "read errno %d", errno);
+    else { b[r] = 0; if (r && b[r - 1] == '\n') b[r - 1] = 0; }
+    close(fd);
+    return b;
+}
+static int sf_is(const char *link, const char *attr, const char *want) {
+    char path[128], b[256];
+    snprintf(path, sizeof path, "/sys/class/net/%s/%s", link, attr);
+    if (!strcmp(sf_read(path, b, sizeof b), want)) return 1;
+    printf("sysfs_net %s: \"%s\", expected \"%s\"\n", path, b, want);
+    return 0;
+}
+static int sf_isnum(const char *link, const char *attr, long want) {
+    char w[32]; snprintf(w, sizeof w, "%ld", want);
+    return sf_is(link, attr, w);
+}
+static int sf_link(const char *path, const char *want) {
+    char b[256];
+    ssize_t n = readlink(path, b, sizeof b - 1);
+    b[n > 0 ? n : 0] = 0;
+    if (!strcmp(b, want)) return 1;
+    printf("sysfs_net %s -> \"%s\", expected \"%s\"\n", path, b, want);
+    return 0;
+}
+static long sf_num(const char *link, const char *attr) {
+    char path[128], b[64], *e;
+    snprintf(path, sizeof path, "/sys/class/net/%s/%s", link, attr);
+    long v = strtol(sf_read(path, b, sizeof b), &e, 10);
+    return *e || e == b ? -1 : v;
+}
+/* Entries of `dir` ("." and ".." not counted); *hit = `name` is one of them. */
+static int sf_list(const char *dir, const char *name, int *hit) {
+    DIR *d = opendir(dir);
+    int n = 0; *hit = 0;
+    if (!d) return -1;
+    for (struct dirent *e; (e = readdir(d)); ) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        n++;
+        if (!strcmp(e->d_name, name)) *hit = 1;
+    }
+    closedir(d);
+    return n;
+}
+/* LeandrOS shows the reader's namespace in every /sys. A sysfs of Linux shows the one it was mounted from. */
+static void sf_fresh(void) { mount("sysfs", "/sys", "sysfs", 0, NULL); }
+
+/* The operational state follows a change a little later on Linux. */
+static int sf_wait(const char *link, const char *state) {
+    char path[128], b[32];
+    snprintf(path, sizeof path, "/sys/class/net/%s/operstate", link);
+    for (int i = 0; i < 150 && strcmp(sf_read(path, b, sizeof b), state); i++) usleep(20000);
+    return sf_is(link, "operstate", state);
+}
+static void sysfs_net_body(void) {
+    int s = nl_sock(), hit;
+    CHECK("sysfs_net_create", br_new(s, "sfbr0", NULL) == 0 && veth_new(s, "sfa", "sfb", -1) == 0);
+    struct brinfo br, a;
+    int bi = link_info(s, "sfbr0", &br), pi = 0;
+    int ai = link_info(s, "sfa", &a), bidx = link_get(s, "sfb", &pi, NULL);
+    if (access("/sys/class/net/sfbr0", F_OK)) sf_fresh();
+    CHECK("sysfs_net_links", sf_link("/sys/class/net/sfa", "../../devices/virtual/net/sfa")
+          && sf_link("/sys/class/net/lo", "../../devices/virtual/net/lo")
+          && sf_link("/sys/class/net/sfa/subsystem", "../../../../class/net"));
+    CHECK("sysfs_net_list", sf_list("/sys/class/net", "sfb", &hit) == 4 && hit
+          && sf_list("/sys/devices/virtual/net", "sfb", &hit) == 4 && hit);
+    CHECK("sysfs_net_lo", sf_is("lo", "type", "772") && sf_is("lo", "address", "00:00:00:00:00:00") && sf_is("lo", "mtu", "65536")
+          && sf_is("lo", "ifindex", "1") && sf_is("lo", "flags", "0x8") && sf_is("lo", "speed", "read errno 22"));
+    char mac[18], ue[64], id[20];
+    snprintf(mac, sizeof mac, "%02x:%02x:%02x:%02x:%02x:%02x", a.mac[0], a.mac[1], a.mac[2], a.mac[3], a.mac[4], a.mac[5]);
+    snprintf(ue, sizeof ue, "INTERFACE=sfa\nIFINDEX=%d", ai);
+    CHECK("sysfs_net_veth", sf_is("sfa", "address", mac) && sf_is("sfa", "addr_len", "6") && sf_is("sfa", "broadcast", "ff:ff:ff:ff:ff:ff")
+          && sf_is("sfa", "type", "1") && sf_is("sfa", "mtu", "1500") && sf_isnum("sfa", "ifindex", ai) && sf_isnum("sfa", "iflink", bidx)
+          && sf_isnum("sfb", "iflink", pi) && sf_is("sfa", "uevent", ue));
+    CHECK("sysfs_net_down", sf_is("sfa", "flags", "0x1002") && sf_is("sfa", "operstate", "down") && sf_is("sfa", "carrier", "read errno 22")
+          && sf_is("sfa", "duplex", "read errno 22") && sf_is("sfa", "name_assign_type", "3") && sf_is("sfa", "addr_assign_type", "1")
+          && sf_is("lo", "name_assign_type", "2") && sf_is("lo", "operstate", "down"));
+    /* Up without a carrier: the peer is down. A new bridge has one until it gets a port. */
+    CHECK("sysfs_net_no_carrier", link_set_up(s, bi) == 0 && link_set_up(s, ai) == 0 && sf_wait("sfa", "lowerlayerdown") && sf_is("sfa", "carrier", "0")
+          && sf_is("sfa", "duplex", "full") && sf_is("sfa", "speed", "10000") && sf_wait("sfbr0", "unknown") && sf_is("sfbr0", "carrier", "1")
+          && sf_is("sfbr0", "duplex", "unknown") && sf_is("sfbr0", "speed", "-1"));
+    long cc = sf_num("sfa", "carrier_changes");
+    CHECK("sysfs_net_enslave", link_set_master(s, ai, bi) == 0 && sf_wait("sfbr0", "down") && sf_is("sfbr0", "carrier", "0") && link_set_up(s, bidx) == 0);
+    sf_wait("sfa", "up");
+    CHECK("sysfs_net_up", sf_is("sfa", "flags", "0x1303") && sf_is("sfb", "flags", "0x1003") && sf_is("sfa", "operstate", "up") && sf_is("sfa", "carrier", "1")
+          && sf_is("sfa", "duplex", "full") && sf_is("sfa", "speed", "10000") && sf_isnum("sfa", "carrier_changes", cc + 1)
+          && sf_wait("sfbr0", "up") && sf_is("sfbr0", "speed", "10000"));
+    link_info(s, "sfbr0", &br);
+    snprintf(id, sizeof id, "8000.%02x%02x%02x%02x%02x%02x", br.mac[0], br.mac[1], br.mac[2], br.mac[3], br.mac[4], br.mac[5]);
+    snprintf(ue, sizeof ue, "DEVTYPE=bridge\nINTERFACE=sfbr0\nIFINDEX=%d", bi);
+    CHECK("sysfs_net_bridge", sf_is("sfbr0", "bridge/bridge_id", id) && sf_isnum("sfbr0", "bridge/ageing_time", br.ageing)
+          && sf_isnum("sfbr0", "bridge/forward_delay", br.fwd) && sf_isnum("sfbr0", "bridge/stp_state", br.stp) && sf_is("sfbr0", "uevent", ue));
+    CHECK("sysfs_net_port", sf_list("/sys/class/net/sfbr0/brif", "sfa", &hit) == 1 && hit && sf_link("/sys/class/net/sfbr0/brif/sfa", "../../sfa/brport")
+          && sf_link("/sys/class/net/sfa/master", "../sfbr0") && sf_link("/sys/class/net/sfa/brport/bridge", "../../sfbr0")
+          && sf_is("sfa", "brport/port_no", "0x1") && sf_is("sfa", "brport/port_id", "0x8001")
+          && access("/sys/class/net/sfb/brport", F_OK) != 0 && access("/sys/class/net/sfb/bridge", F_OK) != 0);
+    /* Something to count: an ARP request for a neighbour that doesn't exist. */
+    long rx0 = sf_num("sfa", "statistics/rx_packets"), tx0 = sf_num("sfb", "statistics/tx_packets");
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(9) };
+    inet_pton(AF_INET, "10.97.0.2", &to.sin_addr);
+    int sent = addr_add(s, bidx, "10.97.0.1", 24) == 0 && sendto(u, "x", 1, 0, (struct sockaddr *)&to, sizeof to) == 1;
+    for (int i = 0; i < 150 && sf_num("sfa", "statistics/rx_packets") <= rx0; i++) usleep(20000);
+    long rb = sf_num("sfa", "statistics/rx_bytes"), rp = sf_num("sfa", "statistics/rx_packets");
+    CHECK("sysfs_net_statistics", sent && rx0 >= 0 && tx0 >= 0 && rp > rx0 && sf_num("sfb", "statistics/tx_packets") > tx0 && rb >= 42 * rp
+          && sf_is("sfa", "statistics/tx_errors", "0") && sf_list("/sys/class/net/sfa/statistics", "rx_dropped", &hit) >= 23 && hit);
+    close(u);
+    /* The names of another namespace. */
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+        if (unshare(CLONE_NEWNET | CLONE_NEWNS)) _exit(2);
+        if (!access("/sys/class/net/sfa", F_OK)) sf_fresh();
+        if (access("/sys/class/net/sfa", F_OK) == 0) _exit(3);
+        if (access("/sys/devices/virtual/net/sfbr0", F_OK) == 0) _exit(4);
+        _exit(sf_list("/sys/class/net", "lo", &hit) == 1 && hit ? 0 : 5);
+    }
+    int other = wait_child(c);
+    if (other) printf("sysfs_net: the other namespace: %d\n", other);
+    CHECK("sysfs_net_other_namespace", other == 0 && access("/sys/class/net/sfa/mtu", R_OK) == 0);
+    int fd = open("/sys/class/net/sfa/mtu", O_RDONLY | O_CLOEXEC);
+    char x[8];
+    CHECK("sysfs_net_gone", link_del(s, ai) == 0 && access("/sys/class/net/sfa", F_OK) != 0 && access("/sys/devices/virtual/net/sfb", F_OK) != 0
+          && fd >= 0 && read(fd, x, sizeof x) < 0 && errno == ENODEV && sf_wait("sfbr0", "down") && sf_list("/sys/class/net/sfbr0/brif", "sfa", &hit) == 0);
+    close(fd); close(s);
+}
+/* In a network namespace of its own, so also without root where user namespaces are allowed. */
+static void sysfs_net(void) {
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+        npass = nfail = 0;
+        if (unshare((geteuid() ? CLONE_NEWUSER : 0) | CLONE_NEWNET | CLONE_NEWNS)) { printf("sysfs_net: unshare errno %d\n", errno); fflush(stdout); _exit(99); }
+        mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
+        sysfs_net_body();
+        fflush(stdout);
+        _exit(nfail);
+    }
+    CHECK("sysfs_net", wait_child(c) == 0);
+}
+
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-h") && i + 1 < argc) g_http = argv[++i];
@@ -2770,6 +2972,7 @@ int main(int argc, char **argv) {
     if (want("veth_setlink_move")) veth_setlink_move();
     if (want("veth_nsgone")) veth_nsgone();
     if (want("bridge_l2")) bridge_l2();
+    if (want("sysfs_net")) sysfs_net();
     if (want("nftnat_local_redirect")) nftnat_local();
     if (want("nftnat_hairpin")) nftnat_hairpin();
     if (want("nftnat_cross_netns")) nftnat_cross();
@@ -2805,6 +3008,7 @@ int main(int argc, char **argv) {
     if (want("routed_l3_off")) routed_off();
     if (want("ifctl_recreate")) ifctl_recreate();
     if (want("fwd_ping")) fwd_ping();
+    if (want("fwd_burst")) fwd_burst_ping();
     if (want("fwd_off")) fwd_off();
     if (want("fwd_icmperr")) fwd_icmperr();
     if (want("fwd_tcp")) fwd_tcp();

@@ -32,8 +32,6 @@ use sched::{
     replace_address_space,
     with_current_address_space, with_current_address_space_mut
 };
-#[cfg(target_arch = "x86_64")]
-use sched::{set_fs_base, get_fs_base};
 use sched::uaccess as ua;
 use mm::paging::PageFlags;
 use elf;
@@ -41,6 +39,8 @@ use vfs_server as vfs;
 /// Sync-file / dma-buf fence ioctls (fd-minting, so answered here like PRIME).
 #[path = "syncfile_ioctl.rs"]
 mod syncfile_ioctl;
+#[path = "sysvipc.rs"]
+pub(crate) mod sysvipc;
 #[path = "v4l2/mod.rs"]
 pub(crate) mod v4l2;
 #[cfg(feature = "drv-kvm")]
@@ -183,19 +183,60 @@ struct ExecFileEntry {
     refs:    u32,
 }
 
+/// Change the file of the image that the calling exec has in its `Task`. In a `must_finish` section.
+fn exec_file_swap(file: Option<sched::TaskKept>) -> Option<sched::TaskKept> {
+    let mut image = sched::exec_image_swap(sched::ExecImage::NONE);
+    let old = core::mem::replace(&mut image.file, file);
+    drop(sched::exec_image_swap(image));
+    old
+}
+
+/// The new image of the calling exec is in the thread's `Task` (`sched::exec_image_swap`) while this lives, as the exec may
+/// wait and the thread may be killed there. An exec that fails meanwhile drops this and with it the image.
+struct ExecParked(());
+impl ExecParked {
+    fn new(stay: sched::ksync::MustFinish, space: alloc::boxed::Box<mm::vmm::AddressSpace>) -> ExecParked {
+        drop(sched::exec_image_swap(sched::ExecImage { space: Some(space), file: None }));
+        drop(stay);
+        ExecParked(())
+    }
+    /// The image again, to change it, and the reference [`interp_lazy`] left with it. A kill waits until the first is dropped.
+    fn back(self) -> (sched::ksync::MustFinish, alloc::boxed::Box<mm::vmm::AddressSpace>, Option<sched::TaskKept>) {
+        let stay = sched::ksync::must_finish();
+        core::mem::forget(self);
+        let image = sched::exec_image_swap(sched::ExecImage::NONE);
+        (stay, image.space.expect("exec: the image is in the Task"), image.file)
+    }
+}
+impl Drop for ExecParked {
+    fn drop(&mut self) {
+        let _stay = sched::ksync::must_finish();
+        drop(sched::exec_image_swap(sched::ExecImage::NONE));
+    }
+}
+
 const MAX_EXEC_FILES: usize = 64;
 static EXEC_FILES: spin::Mutex<[Option<ExecFileEntry>; MAX_EXEC_FILES]> =
     spin::Mutex::new([None; MAX_EXEC_FILES]);
 
-fn exec_file_register(port: u32, file_id: u32) -> Option<usize> {
+fn exec_file_register(port: u32, file_id: u32, mnt: (u16, u32)) -> Option<usize> {
     // By inode first, like a private file mapping: one registry entry per
     // executable however many processes run it, and its pages shared
     // through the page cache (`mm::pagecache`) with every other mapping of
     // the same file. The open-file slot is released. The per-open table
     // below is only the fallback when the inode registry cannot take it.
     if !fscore::fast::can_exec(port) { return None; }
+    if fscore::fast::remote(port) {
+        // The image's page faults read through the very handle that exec opened and checked (Linux keeps the struct file in
+        // the VMA); it is released from a sleepable context (`drain_map_holds`), so there is no per-open fallback here.
+        let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
+        let cap = mmap_file_register(port, sb, ino, MapVia { mnt, port })?;
+        // Closing one more handle waits for the daemon, and the exec cannot be killed here.
+        if !mmap_file_adopt(cap, port, file_id as u64) { MAP_HOLD_DROP.lock().push((port, file_id as u64)); }
+        return Some(cap);
+    }
     if let Some(cap) = fscore::fast::ino_of(port, file_id as u64)
-        .and_then(|(sb, ino)| mmap_file_register(port, sb, ino))
+        .and_then(|(sb, ino)| mmap_file_register(port, sb, ino, MapVia { mnt, port }))
     {
         fscore::fast::close(port, file_id as u64);
         return Some(cap);
@@ -220,9 +261,18 @@ fn exec_file_register(port: u32, file_id: u32) -> Option<usize> {
         crate::serial_print_str("\n[EXEC] EXEC_FILES full: further exec images are backed by inode (MMAP_FILES)\n");
     }
     let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
-    let cap = mmap_file_register(port, sb, ino)?;
+    let cap = mmap_file_register(port, sb, ino, MapVia { mnt, port })?;
     fscore::fast::close(port, file_id as u64);
     Some(cap)
+}
+
+/// Can the open file `file_id` back a demand-paged executable image? On a REMOTE mount (FUSE) not when it is a DIRECT_IO file,
+/// whose reads bypass the page cache (as in `sys_mmap`), or when the mount has no open-file table.
+fn exec_lazy_ok(port: u32, file_id: u64) -> bool {
+    if !fscore::fast::can_exec(port) { return false; }
+    if !fscore::fast::remote(port) { return true; }
+    let of = fscore::fast::open_flags(port, file_id);
+    (of & fscore::OpenFlags::DIRECT_IO == 0 || of & fscore::OpenFlags::DIO_MMAP != 0) && fscore::fast::ino_of(port, file_id).is_some()
 }
 
 /// mm file-read hook.  Runs in page-fault context: everything below is a
@@ -295,8 +345,19 @@ const MMAP_CAP_BASE: usize = 0x1_0000;
 // up in `MmapFiles::by_key` rather than scanning the table.
 const MAX_MMAP_FILES: usize = 1 << 20;
 
+/// Where a mapped file was opened, which its mapping keeps busy after the descriptor is closed (Linux: the VMA's `struct file`
+/// holds the mount). An inode mapped by way of two mounts has two registry entries, with one page-cache key.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct MapVia {
+    /// The mount the open recorded, as `vfs::ofd::mnt_of` says it; (0, 0): none, the file system's own mount.
+    pub mnt:  (u16, u32),
+    /// The mount port of the open file: another one than the inode's when an overlay maps a layer's file.
+    pub port: u32,
+}
+
 #[derive(Clone, Copy)]
 struct MmapFileEntry {
+    via:  MapVia,
     port: u32,
     sb:   u32,
     ino:  u64,
@@ -312,8 +373,8 @@ struct MmapFileEntry {
 
 struct MmapFiles {
     v:      alloc::vec::Vec<Option<MmapFileEntry>>,
-    /// (SbId, ino) -> index of its live entry.
-    by_key: alloc::collections::BTreeMap<(u32, u64), usize>,
+    /// (SbId, ino, where it was opened) -> index of its live entry.
+    by_key: alloc::collections::BTreeMap<(u32, u64, MapVia), usize>,
     /// Indexes of `None` entries, for reuse.
     free:   alloc::vec::Vec<usize>,
 }
@@ -327,10 +388,16 @@ impl MmapFiles {
     /// Clear entry `i` (its last reference went).
     fn remove(&mut self, i: usize) {
         if let Some(Some(e)) = self.v.get(i).copied() {
-            self.by_key.remove(&(e.sb, e.ino));
+            self.by_key.remove(&(e.sb, e.ino, e.via));
             self.v[i] = None;
             self.free.push(i);
         }
+    }
+    /// The live entries of an inode, one for each mount it is mapped by way of.
+    fn of_inode(&self, sb: u32, ino: u64) -> impl Iterator<Item = usize> + '_ {
+        const LO: MapVia = MapVia { mnt: (0, 0), port: 0 };
+        const HI: MapVia = MapVia { mnt: (u16::MAX, u32::MAX), port: u32::MAX };
+        self.by_key.range((sb, ino, LO)..=(sb, ino, HI)).map(|(_, &i)| i)
     }
 }
 
@@ -338,11 +405,11 @@ static MMAP_FILES: spin::Mutex<MmapFiles> = spin::Mutex::new(MmapFiles {
     v: alloc::vec::Vec::new(), by_key: alloc::collections::BTreeMap::new(), free: alloc::vec::Vec::new(),
 });
 
-/// Cap for (SbId, ino) on the mount at `port`, taking one reference (the caller's creation ref).
-pub(crate) fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64) -> Option<usize> {
+/// Cap for (SbId, ino) on the mount at `port`, opened by way of `via`, taking one reference (the caller's creation ref).
+pub(crate) fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64, via: MapVia) -> Option<usize> {
     let sb = sb.0;
     let mut tbl = MMAP_FILES.lock();
-    if let Some(&i) = tbl.by_key.get(&(sb, ino)) {
+    if let Some(&i) = tbl.by_key.get(&(sb, ino, via)) {
         if let Some(e) = tbl.v[i].as_mut() { e.refs += 1; }
         return Some(MMAP_CAP_BASE + i);
     }
@@ -355,8 +422,8 @@ pub(crate) fn mmap_file_register(port: u32, sb: fscore::SbId, ino: u64) -> Optio
         }
     };
     let Some(key) = fscore::fast::key_of(fscore::SbId(sb), ino) else { tbl.free.push(i); return None; };
-    tbl.v[i] = Some(MmapFileEntry { port, sb, ino, key, refs: 1, hold: 0, hold_w: false });
-    tbl.by_key.insert((sb, ino), i);
+    tbl.v[i] = Some(MmapFileEntry { via, port, sb, ino, key, refs: 1, hold: 0, hold_w: false });
+    tbl.by_key.insert((sb, ino, via), i);
     fscore::fast::pin(port, ino);
     drop(tbl);
     mm::pagecache::key_get(key);
@@ -399,6 +466,15 @@ fn mmap_file_hold(cap: usize, port: u32, file_id: u64, pid: u32, acc: u32, want_
     };
     if old != 0 { MAP_HOLD_DROP.lock().push((port, old - 1)); }
     true
+}
+
+/// Hand the open file `file_id` (read access) over to registry entry `cap` of a REMOTE mount as the handle its faults read
+/// through. False: the entry has one already, the caller closes this one.
+fn mmap_file_adopt(cap: usize, port: u32, file_id: u64) -> bool {
+    match MMAP_FILES.lock().v.get_mut(cap - MMAP_CAP_BASE) {
+        Some(Some(e)) if e.hold == 0 && e.port == port => { e.hold = file_id + 1; e.hold_w = false; true }
+        _ => false,
+    }
 }
 
 /// msync(MS_SYNC) of the shared mappings of cache key `key` on a REMOTE mount: fsync through the held handle.
@@ -461,13 +537,22 @@ fn exec_file_mkwrite_sleep(cap: usize, pgoff: u64) -> bool {
     fscore::fast::page_mkwrite_sleep(e.port, e.ino, pgoff) >= 0
 }
 
-/// mm hook: may a fault-around neighbour be mapped writable now (its page is already charged)?
-fn exec_file_wnear(cap: usize, pgoff: u64) -> bool {
-    if cap < MMAP_CAP_BASE { return false; }
+/// mm hook: which of the `n` fault-around neighbours from `pgoff` on may be mapped writable now (bit 0: `pgoff`)?
+fn exec_file_wnear(cap: usize, pgoff: u64, n: usize) -> u64 {
+    if cap < MMAP_CAP_BASE { return 0; }
     let i = cap - MMAP_CAP_BASE;
-    if i >= MAX_MMAP_FILES { return false; }
-    let e = match MMAP_FILES.lock()[i] { Some(e) => e, None => return false };
-    fscore::fast::page_wnear(e.port, e.ino, pgoff)
+    if i >= MAX_MMAP_FILES { return 0; }
+    let e = match MMAP_FILES.lock()[i] { Some(e) => e, None => return 0 };
+    fscore::fast::pages_wnear(e.port, e.ino, pgoff, n)
+}
+
+/// mm hook: cache the pages of a shared mapping's fault without copying them out (see `mm::vmm::FileFillFn`).
+fn exec_file_fill(cap: usize, offset: u64, len: usize) -> isize {
+    if cap < MMAP_CAP_BASE { return -1; }
+    let i = cap - MMAP_CAP_BASE;
+    if i >= MAX_MMAP_FILES { return -1; }
+    let e = match MMAP_FILES.lock()[i] { Some(e) if e.hold == 0 => e, _ => return -1 };
+    fscore::fast::fault_fill(e.port, e.ino, len, offset).unwrap_or(-1)
 }
 
 /// mm hook: memory-backed (memfs) files map write-fault neighbours writable in one fault.
@@ -479,9 +564,49 @@ fn exec_file_wfault_around(cap: usize) -> bool {
     fscore::fast::wfault_around(e.port)
 }
 
-/// True when a live mapping (or one being set up) still names a file of the mount on `port`.
+/// Number of program images held open on the mount on `port`.
+fn exec_files_on_port(port: u32) -> usize { EXEC_FILES.lock().iter().flatten().filter(|e| e.port == port).count() }
+
+/// Can somebody still write to the volume on `port`: a file open for writing (through any of its mounts), a shared
+/// mapping of a file opened for writing, a deleted file still in use. Linux refuses to remount it read-only then
+/// (`sb_prepare_remount_readonly`). Takes address spaces: no filesystem lock held.
+fn f2fs_has_writers(port: u32) -> bool {
+    fscore::serve::get(port).map_or(false, |s| s.open_writers() > 0) || mapped_for_write(|e| e.port == port) || f2fs_server::has_held_orphans(port)
+}
+
+/// Is a file whose registry entry `sel` accepts mapped shared from a descriptor that could write? Takes address spaces.
+fn mapped_for_write(sel: impl Fn(&MmapFileEntry) -> bool) -> bool {
+    let mut caps: Vec<usize> = Vec::new();
+    {
+        let tbl = MMAP_FILES.lock();
+        let n = tbl.v.iter().flatten().filter(|e| sel(e)).count();
+        if caps.try_reserve_exact(n).is_err() { return true; } // cannot tell: as if there were one
+        caps.extend(tbl.v.iter().enumerate().filter(|(_, e)| e.as_ref().map_or(false, &sel)).map(|(i, _)| MMAP_CAP_BASE + i));
+    }
+    sched::shared_may_write_all(&caps) > 0
+}
+
+/// True when a live mapping (or one being set up) still names a file of the mount on `port`, or one an overlay on `port` opened.
 pub(crate) fn mmap_files_on_port(port: u32) -> bool {
-    MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port)
+    MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port || e.via.port == port)
+}
+
+/// Is a file mapped that was opened through mount `mnt` of namespace `ns` (`vfs::ofd::mnt_of`), its descriptor closed or not?
+/// Takes address spaces: no filesystem lock held.
+pub(crate) fn mapped_through(ns: u16, mnt: u32) -> bool {
+    MMAP_FILES.lock().v.iter().flatten().any(|e| e.via.mnt == (ns, mnt)) || sched::mapped_via(via_word((ns, mnt)), false)
+}
+/// Is a file mapped that was opened through a mount with an id in `first..first + n` of any namespace but the first?
+pub(crate) fn mapped_in_ns(first: u32, n: u32) -> bool {
+    let is = |ns: u16, id: u32| ns != 0 && ns != u16::MAX && id.wrapping_sub(first) < n;
+    MMAP_FILES.lock().v.iter().flatten().any(|e| is(e.via.mnt.0, e.via.mnt.1)) || sched::mapped_via_any(&|v| is((v >> 32) as u16, v as u32))
+}
+/// The mount as a mapping of a built-in memory file has it (`VmaRegion::via`): these have no entry in `MMAP_FILES`.
+fn via_word(mnt: (u16, u32)) -> u64 { (mnt.0 as u64) << 32 | mnt.1 as u64 }
+
+/// Is a file of the f2fs volume on `port` mapped that was not opened through one of its further mounts (ns-0 ids `further`)?
+fn mmap_files_of_first_mount(port: u32, further: &[u32]) -> bool {
+    MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port && !(e.via.mnt.0 == u16::MAX && further.contains(&e.via.mnt.1)))
 }
 
 pub(crate) fn mmap_file_ref(cap: usize, inc: bool) {
@@ -559,13 +684,25 @@ fn file_name_from_fd(cap: usize, pid: u32, fd: usize, file: &vfs::FileRef) {
     if n > 0 { file_name_note(cap, &kb[..(n as usize).min(HOST_PATH_MAX)]); }
 }
 
-/// The registered cap of inode (port, ino) with a reference taken, if
-/// anything maps it (`mmap_file_ref(cap, false)` releases it).
+/// A registered cap of inode (sb, ino) with a reference taken, if
+/// anything maps it (`mmap_file_ref(cap, false)` releases it). There may be more of them: see [`mmap_zap`].
 fn mmap_cap_get(sb: fscore::SbId, ino: u64) -> Option<usize> {
     let mut tbl = MMAP_FILES.lock();
-    let i = *tbl.by_key.get(&(sb.0, ino))?;
+    let i = tbl.of_inode(sb.0, ino).next()?;
     tbl.v.get_mut(i)?.as_mut()?.refs += 1;
     Some(MMAP_CAP_BASE + i)
+}
+
+/// The file behind `cap` ([`mmap_cap_get`]) lost its bytes from `from` on: no mapping of it keeps such a page.
+fn mmap_zap(cap: usize, from: u64) {
+    let more = {
+        let tbl = MMAP_FILES.lock();
+        tbl[cap - MMAP_CAP_BASE].filter(|e| tbl.of_inode(e.sb, e.ino).nth(1).is_some()).map(|e| e.key)
+    };
+    match more {
+        Some(key) => sched::zap_backing_key_all(key, from, u64::MAX),
+        None => sched::zap_backing_all(cap, 0, from, u64::MAX),
+    };
 }
 
 /// The registry entries the mappings of open file `file_id` can be under, each with a reference: the file's own and, on a
@@ -579,17 +716,20 @@ fn mmap_caps_get(port: u32, file_id: u64) -> [Option<usize>; 2] {
     [own, real]
 }
 
-/// Wire the mm crate's file-backed-VMA hooks to the registry above.
+/// Wire the mm crate's file-backed-VMA and shared memory hooks to the registry above and to System V IPC.
 /// Called once from kernel init, before userspace starts.
 pub fn init_exec_file_backing() {
+    sysvipc::init();
     mm::vmm::set_file_backing_hooks(exec_file_read, exec_file_retain, exec_file_release);
     mm::vmm::set_device_vma_hooks(drivers::drm_device_interface::hostvis_vma_retain,
                                   drivers::drm_device_interface::hostvis_vma_release);
+    mm::pageref::set_release_hook(drivers::drm_device_interface::lingering_kick);
     mm::vmm::set_file_key_hook(exec_file_key);
     mm::vmm::set_file_mkwrite_hook(exec_file_mkwrite);
     mm::vmm::set_file_mkwrite_sleep_hooks(exec_file_mkwrite_gate, exec_file_mkwrite_sleep);
     mm::vmm::set_file_wfault_around_hook(exec_file_wfault_around);
     mm::vmm::set_file_wnear_hook(exec_file_wnear);
+    mm::vmm::set_file_fill_hook(exec_file_fill);
     mm::vmm::set_vmo_page_hook(vfs::vmo_fault_frames);
     mm::vmm::set_vmo_ref_hooks(vfs::vmo_retain, vfs::vmo_release);
     mm::vmm::set_file_name_hook(exec_file_name);
@@ -655,19 +795,6 @@ fn prefault_user(ptr: usize, len: usize) {
 /// would be wasted.
 fn prefault_user_ro(ptr: usize, len: usize) {
     sched::prefault_current_range(ptr, len, true);
-}
-
-/// Bytes of a read/write buffer worth prefaulting for `fd`: a pipe read
-/// delivers at most PIPE_READ_MAX and a pipe write accepts at most the ring,
-/// so prefaulting a 1 MiB buffer per call is pure overhead (256 pages x VMA scans).
-fn pipe_prefault_len(pid: u32, fd: usize, count: usize, write: bool) -> usize {
-    // One lookup less for every small read and write: nothing to cut there.
-    let most = if write { vfs::PIPE_RING_SIZE } else { vfs::PIPE_READ_MAX };
-    if count <= most || vfs::is_handle(fd) { return count; }
-    match vfs::pipe_end_of(pid, fd) {
-        Some(_) => most,
-        None => count,
-    }
 }
 
 // ── VFS call helper ───────────────────────────────────────────────────────────
@@ -898,6 +1025,8 @@ mod nr {
     pub const NANOSLEEP:      usize = 101;
     pub const GETTIMEOFDAY:   usize = 169;
     pub const SETTIMEOFDAY:   usize = 170;
+    pub const ADJTIMEX:       usize = 171;
+    pub const CLOCK_ADJTIME:  usize = 266;
     pub const CLOCK_SETTIME:  usize = 112;
     pub const SYSINFO:        usize = 179;
     pub const GETRLIMIT:      usize = 163;
@@ -971,6 +1100,7 @@ mod nr {
     pub const FACCESSAT:      usize = 48;
     pub const FACCESSAT2:     usize = 439;
     pub const FCHMODAT2:      usize = 452;
+    pub const FUTEX_WAITV:    usize = 449;
     pub const STATFS:         usize = 43;
     pub const FSTATFS:        usize = 44;
     pub const FSYNC:          usize = 82;
@@ -980,13 +1110,16 @@ mod nr {
     pub const MKNOD:          usize = 33;
     pub const MKNODAT:        usize = 33;  // same on AArch64
     // poll / select / epoll (AArch64)
-    pub const SELECT:         usize = 270;
+    // No select here: only pselect6.
     pub const PSELECT6:       usize = 72;
     pub const EPOLL_CREATE1:  usize = 20;
     pub const EPOLL_CTL:      usize = 21;
     pub const EPOLL_PWAIT:    usize = 22;
     pub const EPOLL_PWAIT2:   usize = 441;
     pub const EVENTFD2:       usize = 19;
+    pub const MSGGET: usize = 186; pub const MSGCTL: usize = 187; pub const MSGRCV: usize = 188; pub const MSGSND: usize = 189;
+    pub const SEMGET: usize = 190; pub const SEMCTL: usize = 191; pub const SEMTIMEDOP: usize = 192; pub const SEMOP: usize = 193;
+    pub const SHMGET: usize = 194; pub const SHMCTL: usize = 195; pub const SHMAT: usize = 196; pub const SHMDT: usize = 197;
     pub const MQ_OPEN: usize = 180; pub const MQ_UNLINK: usize = 181; pub const MQ_TIMEDSEND: usize = 182;
     pub const MQ_TIMEDRECEIVE: usize = 183; pub const MQ_NOTIFY: usize = 184; pub const MQ_GETSETATTR: usize = 185;
     pub const SIGNALFD4:      usize = 74;
@@ -1175,6 +1308,8 @@ mod nr {
     pub const NANOSLEEP:      usize = 35;
     pub const GETTIMEOFDAY:   usize = 96;
     pub const SETTIMEOFDAY:   usize = 164;
+    pub const ADJTIMEX:       usize = 159;
+    pub const CLOCK_ADJTIME:  usize = 305;
     pub const CLOCK_SETTIME:  usize = 227;
     pub const SYSINFO:        usize = 99;
     pub const TIME:           usize = 201;
@@ -1265,6 +1400,7 @@ mod nr {
     pub const FACCESSAT:      usize = 269;
     pub const FACCESSAT2:     usize = 439;
     pub const FCHMODAT2:      usize = 452;
+    pub const FUTEX_WAITV:    usize = 449;
     pub const STATFS:         usize = 137;
     pub const FSTATFS:        usize = 138;
     pub const FSYNC:          usize = 74;
@@ -1284,6 +1420,9 @@ mod nr {
     pub const EPOLL_PWAIT:    usize = 281;
     pub const EPOLL_PWAIT2:   usize = 441;
     pub const EVENTFD2:       usize = 290;
+    pub const MSGGET: usize = 68; pub const MSGSND: usize = 69; pub const MSGRCV: usize = 70; pub const MSGCTL: usize = 71;
+    pub const SEMGET: usize = 64; pub const SEMOP: usize = 65; pub const SEMCTL: usize = 66; pub const SEMTIMEDOP: usize = 220;
+    pub const SHMGET: usize = 29; pub const SHMAT: usize = 30; pub const SHMCTL: usize = 31; pub const SHMDT: usize = 67;
     pub const MQ_OPEN: usize = 240; pub const MQ_UNLINK: usize = 241; pub const MQ_TIMEDSEND: usize = 242;
     pub const MQ_TIMEDRECEIVE: usize = 243; pub const MQ_NOTIFY: usize = 244; pub const MQ_GETSETATTR: usize = 245;
     pub const SIGNALFD4:      usize = 289;
@@ -1505,8 +1644,9 @@ const ERESTARTNOHAND: isize = -514;
 const ERESTART_RESTARTBLOCK: isize = -516;
 
 /// `restart_block[0]` kinds (0 = nothing to resume).
-const RB_FUTEX:     u64 = 1; // [uaddr, val, private, deadline, realtime?, realtime deadline]
+const RB_FUTEX:     u64 = 1; // [uaddr, val, private, deadline, realtime?, realtime deadline, mask]
 const RB_NANOSLEEP: u64 = 2; // [deadline, rmtp]
+const RB_NANOSLEEP_BOOT: u64 = 5; // [CLOCK_BOOTTIME deadline, rmtp]
 const RB_POLL:      u64 = 3; // [fds_ptr, nfds, deadline (u64::MAX = none), sigmask, wb]
 const RB_SELECT:    u64 = 4; // [nfds, rfds, wfds, efds, deadline (u64::MAX = none), sigmask, wb]
 
@@ -1538,12 +1678,13 @@ fn sys_restart_syscall() -> isize {
                 let cur = ur::<u32>(uaddr);
                 return if cur != val { -11 } else { -110 }; // EAGAIN / ETIMEDOUT
             }
-            futex_wait_timed(uaddr, val, b[3] != 0, deadline, rt)
+            futex_wait_timed(uaddr, val, b[3] != 0, deadline, rt, b[7] as u32)
         }
         RB_NANOSLEEP => {
             if monotonic_ns() >= b[1] { return 0; }
             sleep_until_ns(b[1], b[2] as usize, true)
         }
+        RB_NANOSLEEP_BOOT => sleep_until_boottime_ns(b[1], b[2] as usize, true),
         RB_POLL => {
             let nfds = b[2] as usize;
             if nfds != 0 && !validate_user_buf(b[1] as usize, nfds.saturating_mul(8)) { return -14; }
@@ -1716,10 +1857,11 @@ fn gd_fd_kind(pid: u32, fd: usize) -> u32 {
     if fd >= EPOLL_FD_BASE { return 11 << 24; }
     if fd >= net_server::SOCK_FD_BASE { return 10 << 24; }
     match vfs::vfs_get_node_kind(pid, fd) {
-        Some(vfs::VnodeKind::Pipe { ring, .. }) => (1 << 24) | ring as u32,
-        Some(vfs::VnodeKind::Pty { pair, .. }) => (2 << 24) | pair as u32,
-        Some(vfs::VnodeKind::EventFd { slot }) => (3 << 24) | slot as u32,
-        Some(vfs::VnodeKind::TimerFd { slot }) => (4 << 24) | slot as u32,
+        // The low bits of the generation above the 17 of the index.
+        Some(vfs::VnodeKind::Pipe { ring, .. }) => (1 << 24) | ((ring.to_bits() >> 32) as u32 & 0x7f) << 17 | ring.index() as u32,
+        Some(vfs::VnodeKind::Pty { pair, .. }) => (2 << 24) | pair.slot() as u32,
+        Some(vfs::VnodeKind::EventFd { slot }) => (3 << 24) | slot.index() as u32,
+        Some(vfs::VnodeKind::TimerFd { slot }) => (4 << 24) | slot.index() as u32,
         Some(vfs::VnodeKind::DynamicDevice { dev_id, .. }) => (5 << 24) | dev_id,
         Some(vfs::VnodeKind::SignalFd { .. }) => 6 << 24,
         Some(vfs::VnodeKind::Inotify { .. }) => 7 << 24,
@@ -1851,7 +1993,10 @@ pub fn dispatch(
         let focus = if f != 0 && tg == f { 1u8 } else if f2 != 0 && tg == f2 { 2 } else { 0 };
         (pid, focus, if focus != 0 { monotonic_ns() } else { 0 })
     } else { (0, 0u8, 0) };
-    let ret = dispatch_inner(number, a0, a1, a2, a3, a4, a5, frame_ptr);
+    // Out here: every call would pay for the hold's end in each of the dispatcher's returns.
+    let (h0, h1, h2, held) = fd_handle_args(number, a0, a1, a2);
+    let ret = dispatch_inner(number, h0, h1, h2, a3, a4, a5, frame_ptr);
+    drop(held);
     if gd_stats() {
         gd_inc(K_SC);
         gd_scn(number);
@@ -2374,13 +2519,13 @@ fn log_enosys(number: usize) -> isize {
     -38
 }
 
+/// `a0`, `a1` and `a2` have gone through [`fd_handle_args`].
 fn dispatch_inner(
     number: usize,
     a0: usize, a1: usize, a2: usize,
     a3: usize, a4: usize, a5: usize,
     frame_ptr: usize,
 ) -> isize {
-    let (a0, a2) = fd_handle_args(number, a0, a2);
     if let Some(e) = not_a_socket(number, a0) { return e; }
     // Calls that make the kernel allocate on a user's behalf without bound
     // (pipe/socket/eventfd/epoll/... objects) fail with ENOMEM once only the
@@ -2395,7 +2540,7 @@ fn dispatch_inner(
         SYS_IPC_SEND => sys_send(a0, a1, a2),
         SYS_IPC_RECV => sys_recv(a0, a1),
         SYS_IPC_CALL => sys_call(a0, a1, a2),
-        SYS_PORT_CREATE => match port::create(current_pid()) {
+        SYS_PORT_CREATE => match port::create_for_user(current_pid()) {
             Some(p) => p as isize,
             None    => enomem_site("port_create/table-full"),
         },
@@ -2470,13 +2615,7 @@ fn dispatch_inner(
             // The fd table must be duplicated BEFORE the child is enqueued:
             // on SMP another CPU can run the child immediately, and its
             // first fd-allocating syscall would otherwise see an empty table.
-            let mut child = 0u32;
-            let ret = sched::fork_current(frame_ptr, |child_pid| {
-                child = child_pid;
-                fork_dup_tables(parent_pid, child_pid);
-            });
-            if ret < 0 { undo_unborn_child(child); }
-            ret
+            sched::fork_current(frame_ptr, |child_pid| fork_dup_tables(parent_pid, child_pid), undo_unborn_child)
         }
 
         // ── Time ─────────────────────────────────────────────────────────────
@@ -2495,6 +2634,7 @@ fn dispatch_inner(
         // ── Threads ────────────────────────────────────────────────────────────
         SET_TID_ADDR => sys_set_tid_address(a0),
         FUTEX        => sys_futex(a0, a1, a2, a3, a4, a5),
+        FUTEX_WAITV  => sys_futex_waitv(a0, a1, a2, a3, a4),
         RESTART_SYSCALL => sys_restart_syscall(),
         SET_ROBUST_LIST => sched::robust::set(a0, a1),
         GET_ROBUST_LIST => sys_get_robust_list(a0, a1, a2),
@@ -2518,6 +2658,7 @@ fn dispatch_inner(
         NEWFSTATAT  => sys_newfstatat(a0, a1, a2, a3),
         LSEEK       => sys_lseek(a0, a1, a2),
         IOCTL       => sys_ioctl(a0, a1, a2, frame_ptr),
+        FCNTL if is_dupfd(a1) => sys_dupfd(a0, a1, a2),
         FCNTL       => sys_fcntl(a0, a1, a2),
         PIPE2       => sys_pipe2(a0, a1),
         FLOCK       => sys_flock(a0, a1),
@@ -2540,9 +2681,9 @@ fn dispatch_inner(
         EPOLL_WAIT  => sys_epoll_wait(a0, a1, a2, a3),
         GETDENTS64  => sys_getdents64(a0, a1, a2),
         DUP         => sys_dup(a0),
-        DUP3        => sys_dup3(a0, a1, a2),
+        DUP3        => user_dup3(a0, a1, a2),
         #[cfg(not(target_arch = "aarch64"))]
-        DUP2        => sys_dup3(a0, a1, 0),  // dup2(old,new) == dup3(old,new,0)
+        DUP2        => user_dup2(a0, a1),
         READLINKAT  => sys_readlinkat(a0, a1, a2, a3),
         PPOLL       => sys_ppoll(a0, a1, a2, a3, a4),
         #[cfg(not(target_arch = "aarch64"))]
@@ -2669,9 +2810,9 @@ fn dispatch_inner(
         #[cfg(not(target_arch = "aarch64"))]
         ACCESS      => sys_faccessat(AT_FDCWD, a0, a1, 0),
 
-        MOUNT       => sys_mount(a0, a1, a2, a3, a4),
-        UMOUNT2     => sys_umount2(a0, a1),
-        PIVOT_ROOT  => sys_pivot_root(a0, a1),
+        MOUNT       => mnt_event(sys_mount(a0, a1, a2, a3, a4)),
+        UMOUNT2     => mnt_event(sys_umount2(a0, a1)),
+        PIVOT_ROOT  => mnt_event(sys_pivot_root(a0, a1)),
 
         // ── Socket syscalls ───────────────────────────────────────────────────
         SOCKET      => sys_socket(a0, a1, a2),
@@ -2707,6 +2848,8 @@ fn dispatch_inner(
         GETTIMEOFDAY => sys_gettimeofday(a0, a1),
         SETTIMEOFDAY => sys_settimeofday(a0, a1),
         CLOCK_SETTIME => sys_clock_settime(a0, a1),
+        ADJTIMEX => crate::timex::sys_adjtimex(a0),
+        CLOCK_ADJTIME => crate::timex::sys_clock_adjtime(a0 as i32, a1),
         SYSINFO      => sys_sysinfo(a0),
         SENDFILE     => sys_sendfile(a0, a1, a2, a3),
         // copy_file_range(fd_in, off_in, fd_out, off_out, len, flags) puts the
@@ -2719,7 +2862,7 @@ fn dispatch_inner(
         MEMFD_CREATE => sys_memfd_create(a0, a1),
         // splice(2) moves file -> pipe -> stdout for uutils `cat`; see
         // sys_splice for why it returns short counts instead of looping.
-        SPLICE       => { let r = sys_splice(a0, a1, a2, a3, a4, a5); if r == -32 && !vfs::is_handle(a2) { sigpipe_if(a2, r, 0) } else { r } }
+        SPLICE       => sigpipe_if(a2, sys_splice(a0, a1, a2, a3, a4, a5), 0),
         TEE          => sigpipe_if(a1, sys_tee(a0, a1, a2, a3), 0),
         VMSPLICE     => sys_vmsplice(a0, a1, a2, a3),
         SETITIMER    => sys_setitimer(a0, a1, a2),
@@ -2746,6 +2889,7 @@ fn dispatch_inner(
         TIME         => sys_time(a0),
 
         // ── poll / select / epoll (Phase 9) ───────────────────────────────────
+        #[cfg(not(target_arch = "aarch64"))]
         SELECT   => sys_select(a0, a1, a2, a3, a4, false, 0),
         PSELECT6 => sys_select(a0, a1, a2, a3, a4, true, a5),
         EPOLL_CREATE1  => sys_epoll_create1(a0),
@@ -2759,6 +2903,18 @@ fn dispatch_inner(
         MQ_TIMEDRECEIVE => sys_mq_timedreceive(a0, a1, a2, a3, a4),
         MQ_NOTIFY      => sys_mq_notify(a0, a1),
         MQ_GETSETATTR  => sys_mq_getsetattr(a0, a1, a2),
+        MSGGET         => sysvipc::msgget(a0, a1),
+        MSGSND         => sysvipc::msgsnd(a0, a1, a2, a3),
+        MSGRCV         => sysvipc::msgrcv(a0, a1, a2, a3, a4),
+        MSGCTL         => sysvipc::msgctl(a0, a1, a2),
+        SEMGET         => sysvipc::semget(a0, a1, a2),
+        SEMOP          => sysvipc::semtimedop(a0, a1, a2, 0),
+        SEMTIMEDOP     => sysvipc::semtimedop(a0, a1, a2, a3),
+        SEMCTL         => sysvipc::semctl(a0, a1, a2, a3),
+        SHMGET         => sysvipc::shmget(a0, a1, a2),
+        SHMAT          => sysvipc::shmat(a0, a1, a2),
+        SHMDT          => sysvipc::shmdt(a0),
+        SHMCTL         => sysvipc::shmctl(a0, a1, a2),
         SIGNALFD4      => sys_signalfd4(a0, a1, a2, a3),
 
         // ── Scheduling policy/affinity ────────────────────────────────────────
@@ -2768,7 +2924,12 @@ fn dispatch_inner(
         SCHED_GETPARAM     => sys_sched_getparam(a0, a1),
         SCHED_SETAFFINITY  => sys_sched_setaffinity(a0, a1, a2),
         SCHED_GETAFFINITY  => sys_sched_getaffinity(a0, a1, a2),
-        SCHED_GET_PRIORITY_MAX | SCHED_GET_PRIORITY_MIN => 0,
+        // FIFO and RR have 1 to 99, the other classes only 0.
+        SCHED_GET_PRIORITY_MAX | SCHED_GET_PRIORITY_MIN => match a0 as i32 {
+            1 | 2 => if number == SCHED_GET_PRIORITY_MAX { 99 } else { 1 },
+            0 | 3 | 5 | 6 => 0,
+            _ => -22,
+        },
         SETPRIORITY        => sys_setpriority(a0, a1, a2),
         GETPRIORITY        => sys_getpriority(a0, a1),
         GETCPU             => sys_getcpu(a0, a1, a2),
@@ -2781,7 +2942,7 @@ fn dispatch_inner(
         CAPSET => sys_capset(a0, a1),
 
         // ── Modern Linux (stubs) ──────────────────────────────────────────────
-        MEMBARRIER  => 0,
+        MEMBARRIER  => sched::membarrier::sys_membarrier(a0 as u32, a1 as u32),
         // NUMA memory policy on a single-node machine (node 0 only).
         GET_MEMPOLICY => sys_get_mempolicy(a0, a1, a2, a3, a4),
         SET_MEMPOLICY => sys_set_mempolicy(a0, a1, a2),
@@ -2824,15 +2985,19 @@ fn dispatch_inner(
         RT_TGSIGQUEUEINFO => sys_rt_sigqueueinfo(Some(a0), a1, a2, a3),
 
         // ── Privilege ─────────────────────────────────────────────────────────
+        VHANGUP => {
+            if !sched::caps::host_capable(sched::caps::CAP_SYS_TTY_CONFIG) { return -1; }
+            tty_server::vhangup();
+            0
+        }
         // Root-only operations this kernel does not implement: an unprivileged
         // caller gets Linux's answer (EPERM — the capability check comes before
         // anything else there), root gets ENOSYS.
-        ACCT | VHANGUP | SWAPON | SWAPOFF | KEXEC_LOAD => {
-            // Linux: acct/CAP_SYS_PACCT, vhangup/CAP_SYS_TTY_CONFIG, swapon+swapoff/CAP_SYS_ADMIN,
+        ACCT | SWAPON | SWAPOFF | KEXEC_LOAD => {
+            // Linux: acct/CAP_SYS_PACCT, swapon+swapoff/CAP_SYS_ADMIN,
             // kexec_load/CAP_SYS_BOOT, each in the initial user namespace.
             let cap = match number {
                 ACCT => sched::caps::CAP_SYS_PACCT,
-                VHANGUP => sched::caps::CAP_SYS_TTY_CONFIG,
                 KEXEC_LOAD => sched::caps::CAP_SYS_BOOT,
                 _ => sched::caps::CAP_SYS_ADMIN,
             };
@@ -2891,8 +3056,8 @@ fn dispatch_inner(
         // New mount API: open_tree/move_mount/mount_setattr, and the fs_context
         // calls fsopen/fsconfig/fsmount/fspick (docs/design/fscore-mount.md).
         OPEN_TREE => sys_open_tree(a0, a1, a2),
-        MOVE_MOUNT => sys_move_mount(a0, a1, a2, a3, a4),
-        MOUNT_SETATTR => sys_mount_setattr(a0, a1, a2, a3, a4),
+        MOVE_MOUNT => mnt_event(sys_move_mount(a0, a1, a2, a3, a4)),
+        MOUNT_SETATTR => mnt_event(sys_mount_setattr(a0, a1, a2, a3, a4)),
         FSOPEN => sys_fsopen(a0, a1),
         FSCONFIG => sys_fsconfig(a0, a1, a2, a3, a4),
         FSMOUNT => sys_fsmount(a0, a1, a2),
@@ -2981,6 +3146,9 @@ fn sys_recv(port_id: usize, msg_ptr: usize) -> isize {
                     block_on_port_cancel();
                     return -9; // EBADF — port was closed
                 }
+                // A killed process must not stay here for a message that never comes. The scan of its threads only when this
+                // one has signal work at all: a kill marks and wakes every thread.
+                if !sched::current_sig_quiet() && sched::signal::fatal_signal_pending() { block_on_port_cancel(); return -4; }
                 block_on_port_commit();
                 // After being woken (either by a send or by release_by_owner),
                 // re-check port existence before looping back to recv_as.
@@ -3045,7 +3213,8 @@ const MAP_MAX_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
 /// cost nothing until touched: the VMA is one record, page tables and frames
 /// appear per faulted page, and the per-VMA frame table (`mm::pagevec`) is
 /// chunked, so an untouched span allocates nothing and a touched one pays
-/// 8 bytes per 2 MiB of span for the chunk directory. The limits only bound
+/// 24 bytes per 2 MiB of span up to the highest touched page for the chunk
+/// directory, which counts for the process (the OOM score). The limits only bound
 /// virtual-address consumption: SpiderMonkey reserves ~2 GiB of JIT code
 /// space and up to ~8 GiB per wasm memory with MAP_NORESERVE, and musl's
 /// ld.so maps a library's whole span from its file before overlaying the
@@ -3072,17 +3241,20 @@ fn mmap_fixup(as_: &mut mm::vmm::AddressSpace, at: usize, len: usize, prot: usiz
     false
 }
 
-/// What mprotect may never give a new mapping, because of the file and how it was opened.
+/// What mprotect may never give a new mapping, because of the file and how it was opened; and the mount it was opened through.
 #[derive(Clone, Copy)]
 struct MmapBars {
     exec: bool,
     write: bool,
     /// A shared mapping of a file that may be written: the state of the seals it was checked against (`vfs::seal_seq`).
     seal: Option<u32>,
+    /// The mount of a tmpfs file, which is not in its record.
+    via: u64,
 }
 impl MmapBars {
     fn sealed_since(self) -> bool { self.seal.map_or(false, |s| !vfs::seal_seq_is(s)) }
     fn set(self, as_: &mut mm::vmm::AddressSpace, at: usize, len: usize) -> bool {
+        if self.via != 0 { as_.set_via(at, self.via); }
         (!self.exec || as_.mark_noexec_mount(at, len)) && (!self.write || as_.mark_nomaywrite(at, len))
     }
 }
@@ -3117,6 +3289,10 @@ const MMAP_SLOW_NS: u64 = 500_000_000;
 /// File mappings at least this long are reported as `[MMAP-BIG]`.
 const MMAP_BIG_LEN: usize = 4 << 20;
 
+/// `mm.tmplazy=1`: private maps of tmpfs files are copy-on-write aliases of the file, faulted in on demand. Off: they are
+/// copied whole at mmap time (up to 256 MiB; larger ones are always aliases).
+pub static TMP_PRIVATE_LAZY: AtomicBool = AtomicBool::new(false);
+
 /// Largest single VFS read the eager file-mmap copy issues before opening an
 /// interrupt window (see the copy loop in `sys_mmap_inner`). 512 KiB is a few
 /// ms of f2fs/virtio-blk on KVM and well under a tick-watchdog period on TCG.
@@ -3150,12 +3326,22 @@ fn shared_write_sealed(kind: Option<vfs::VnodeKind>) -> bool {
 
 fn sys_mmap(addr: usize, len: usize, prot: usize,
             flags: usize, fd: usize, off: usize) -> isize {
+    let r = sys_mmap_fd(addr, len, prot, flags, fd, off);
+    if flags & 0x10 != 0 { replaced_flush(); } // MAP_FIXED
+    r
+}
+
+fn sys_mmap_fd(addr: usize, len: usize, prot: usize,
+               flags: usize, fd: usize, off: usize) -> isize {
+    let fd = int_arg(fd);
     if flags & 0x20 != 0 { return sys_mmap_of(addr, len, prot, flags, fd, off, &vfs::FileRef::none()); }
     // One lookup for the whole call: another thread may give the number to another file meanwhile, and the checks
     // must be those of the file that is mapped. The reference goes when the mapping has one of its own.
     let pid = current_pid();
     loop {
         let file = vfs::fd_ref(pid, fd);
+        // As Linux, for every kind of file and before any other check: what was opened with O_PATH is not mapped.
+        if file.path_only() { return -9; } // EBADF
         let r = sys_mmap_of(addr, len, prot, flags, fd, off, &file);
         if r == MMAP_AGAIN && sched::signal::fatal_signal_pending() { return -4; } // no caller sees it
         if r != MMAP_AGAIN && (r != -9 || !vfs::fd_moved(pid, fd, &file)) { return r; }
@@ -3165,6 +3351,8 @@ fn sys_mmap(addr: usize, len: usize, prot: usize,
 /// What [`sys_mmap_of`] says when a file was sealed while it mapped one: check the seals and map again.
 const MMAP_AGAIN: isize = -4096;
 
+fn is_block_device(kind: Option<vfs::VnodeKind>) -> bool { matches!(kind, Some(vfs::VnodeKind::BlockDev { .. })) }
+
 /// [`sys_mmap`] of `file`, which `fd` named (nothing for MAP_ANONYMOUS).
 fn sys_mmap_of(addr: usize, len: usize, prot: usize,
                flags: usize, fd: usize, off: usize, file: &vfs::FileRef) -> isize {
@@ -3172,14 +3360,19 @@ fn sys_mmap_of(addr: usize, len: usize, prot: usize,
     let t0 = monotonic_ns();
     // A file on a noexec mount cannot be mapped executable (Linux: EPERM),
     // private or shared. The VMA remembers it so mprotect refuses too.
-    let noexec_file = !file.is_none() && vfs::fd_on_noexec_mount(current_pid(), fd, file);
+    let noexec_file = !file.is_none() && vfs::file_on_noexec_mount(file);
     if noexec_file && prot & 4 != 0 { return -1; } // EPERM
     // A MAP_SHARED mapping of a file that was not opened for writing can never become writable (Linux clears
     // VM_MAYWRITE): mprotect(PROT_WRITE) on it is EACCES, whatever the file system.
     let shared = flags & 0x01 != 0 && !file.is_none();
     let seal = if shared && file.is_file() && file.open_flags() & 3 != 0 { Some(vfs::seal_seq()) } else { None };
-    let write = shared && (file.open_flags() & 3 == 0 || (prot & 2 == 0 && shared_write_sealed(file.kind())));
-    let bars = MmapBars { exec: noexec_file, write, seal: if write { None } else { seal } };
+    let write = shared && !matches!(file.kind(), Some(vfs::VnodeKind::SockAlias { .. }))
+        && (file.open_flags() & 3 == 0 || is_block_device(file.kind()) || (prot & 2 == 0 && shared_write_sealed(file.kind())));
+    let via = match file.kind() {
+        Some(vfs::VnodeKind::TmpFile { .. }) => file.mnt().or_else(|| vfs::fd_mnt(current_pid(), fd)).map_or(0, via_word),
+        _ => 0,
+    };
+    let bars = MmapBars { exec: noexec_file, write, seal: if write { None } else { seal }, via };
     let mut r = sys_mmap_inner(addr, len, prot, flags, fd, off, file, bars, &mut tr);
     if r == -12 && bars.sealed_since() { return MMAP_AGAIN; }
     // These two are mapped as anonymous memory or by the KVM module, which know no bars.
@@ -3259,7 +3452,7 @@ fn mmap_anon(virt: usize, len: usize, place: MmapCand, flags: usize,
         };
         // Record the real protection: PROT_NONE (thread-stack guards,
         // reservations) must fault, not read as zero (see the fault path).
-        Some((as_.map_lazy(at, len, page_flags, is_shared) && { as_.set_prot(at, prot as u32 & 7); if !is_shared { as_.merge_anon_prev(at); } true }, at))
+        Some((as_.map_lazy(at, len, page_flags, is_shared) && { as_.set_prot(at, prot as u32 & 7); if !is_shared { as_.merge_anon(at, at + len); } true }, at))
     });
     tr.map_ns = monotonic_ns().wrapping_sub(tm);
     match mapped {
@@ -3379,17 +3572,19 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     let pid = current_pid();
 
     const PROT_WRITE: usize = 0x2;
-    const O_ACCMODE: u32 = 3;
+    const O_WRONLY: u32 = 1;
     const O_RDWR: u32 = 2;
-    const O_PATH: u32 = 0o10000000;
     let kind = file.kind();
-    let acc = file.open_flags() & O_ACCMODE;
+    let acc = file.access_mode();
     // As Linux, whatever the file system: a mapping needs a file that may be read, a writable shared one a file that
     // may be written too.
     if file.is_file() {
-        if file.open_flags() & O_PATH != 0 { return -9; } // EBADF
         if !file.allows(false) || flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && acc != O_RDWR { return -13; } // EACCES
     }
+
+    // A block device has no page cache, so a shared mapping of one is a copy like a private one. Good for reading; a store
+    // would never reach the device and msync would say it had. Refused, so programs fall back to pwrite.
+    if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && is_block_device(kind) { return -19; } // ENODEV
 
     // Step 1: Check if the fd is a device supporting direct mmap via ioctl 0x1007
     // /dev/zero maps as anonymous memory (the offset is ignored), as on
@@ -3410,12 +3605,21 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     }
     // Set from slot 1 of the device's 0x1007 reply; see MMAP_HINT_UNCACHED.
     let mut dev_uncached = false;
-    let mut v4l2_pins: Option<Vec<usize>> = None;
+    // Frames with a reference for this mapping already.
+    let mut own_pins: Option<Vec<usize>> = None;
+    // A packet socket: its receive ring.
+    if let Some(vfs::VnodeKind::SockAlias { sock }) = kind {
+        match net_server::packet::mmap(pid, sock, off, len) {
+            Some(Ok(f)) => { phys_addr = f[0]; own_pins = Some(f); }
+            Some(Err(e)) => return e,
+            None => {}
+        }
+    }
     // /dev/video0: the V4L2 layer hands out its frame buffers directly.
     if let Some(vfs::VnodeKind::DynamicDevice { port, dev_id, open_id }) = kind {
         if vfs::dynamic_device_major(port, dev_id) == Some(v4l2::VIDEO_MAJOR) {
             match v4l2::mmap_frames(dev_id, open_id, off, len) {
-                Ok(f) => { phys_addr = f[0]; v4l2_pins = Some(f); }
+                Ok(f) => { phys_addr = f[0]; own_pins = Some(f); }
                 Err(e) => return e,
             }
         }
@@ -3497,7 +3701,14 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
 
     if phys_addr != 0 {
         // This is a device mapping — map the physical address directly.
-        if eager_too_big { return -22; }
+        // MAP_PRIVATE gets no copy here: its stores reach the device as well, so it needs a file opened for writing too.
+        let bars = MmapBars { write: acc != O_RDWR, ..bars };
+        let refused = if acc == O_WRONLY || bars.write && prot & PROT_WRITE != 0 { -13 } // EACCES
+            else if eager_too_big { -22 } else { 0 };
+        if refused != 0 {
+            for p in own_pins.into_iter().flatten() { mm::pageref::unref_or_free(p, 0); }
+            return refused;
+        }
         //
         // Offset 0 of a DRM node is the firmware framebuffer: no page past its end.
         if off == 0 {
@@ -3532,7 +3743,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         // framebuffer, host-visible window, GPU apertures) keep the plain
         // device mapping. Asked before the AS hold (the BO maps are never
         // taken under it).
-        let pinned = v4l2_pins.take().or_else(|| match kind {
+        let pinned = own_pins.take().or_else(|| match kind {
             Some(vfs::VnodeKind::DynamicDevice { open_id, .. }) =>
                 drivers::drm_device_interface::mmap_pin_frames(phys_addr, len, open_id as u32),
             _ => None,
@@ -3581,7 +3792,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                 match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
             };
             let ok = match &pinned {
-                None => as_.map_device(at, phys_addr, len, dev_flags),
+                None => as_.map_device(at, phys_addr, len, dev_flags, !bars.write),
                 Some(frames) => {
                     // Consumes the pins on success and on failure alike.
                     pins_consumed = true;
@@ -3626,40 +3837,50 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // path too (git maps a whole packfile that way; it was EINVAL above
     // 256 MiB). Aliasing the VMO frames is Linux's own behaviour for unmodified
     // private pages, and it needs no contiguous copy block. The VMA is a CoW
-    // region (map_private_vmo_frames): a store, also after mprotect(PROT_WRITE)
+    // region (map_private_vmo_lazy): a store, also after mprotect(PROT_WRITE)
     // or from a PROT_WRITE map, copies the page and never reaches the file.
-    let tmp_private_big_ro = flags & MAP_SHARED == 0 && eager_too_big
-        && off % mm::buddy::PAGE_SIZE == 0 && len <= ANON_MAP_MAX_BYTES;
-    if flags & MAP_SHARED != 0 || tmp_private_big_ro {
-        if let Some(vfs::VnodeKind::TmpFile { idx, .. }) = kind {
+    let tmp_private = flags & MAP_SHARED == 0 && off % mm::buddy::PAGE_SIZE == 0 && len <= ANON_MAP_MAX_BYTES;
+    let tmp_private_big_ro = tmp_private && eager_too_big;
+    // `mm.tmplazy=1`: a private map of any size is such an alias, and its pages are found on first touch: nothing is copied
+    // here, later write(2)s show in the pages it has not stored to, and past EOF it is SIGBUS.
+    let tmp_private_lazy = tmp_private && TMP_PRIVATE_LAZY.load(Ordering::Relaxed);
+    // Lazy (lane mmapB): the VMA only names the object; pages are found on first touch outside the tmpfs locks, so a
+    // 4 MiB map is O(1) here instead of 1024 allocs + zeroing + PTEs. A page past EOF is SIGBUS at the access and costs the
+    // file nothing. Dma-buf and borrowed objects keep the eager path below.
+    let shared = flags & MAP_SHARED != 0;
+    let lazy_vmo = match kind {
+        Some(vfs::VnodeKind::TmpFile { idx, .. }) if (shared && len <= ANON_MAP_MAX_BYTES) || tmp_private_big_ro || tmp_private_lazy => vfs::tmp_lazy_prepare(idx, off, len),
+        _ => None,
+    };
+    if let Some(vmo_id) = lazy_vmo {
+        tr.kind = 3;
+        if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
+        let placed = with_current_address_space_mut(|as_| {
+            let at = if flags & MAP_FIXED != 0 {
+                as_.unmap_range(virt, len);
+                virt
+            } else {
+                match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
+            };
+            let ok = if shared { as_.map_shared_vmo_lazy(at, len, page_flags, vmo_id, off as u64) }
+                     else { as_.map_private_vmo_lazy(at, len, page_flags, vmo_id, off as u64) };
+            let ok = mmap_fixup(as_, at, len, prot, bars, ok);
+            if ok && shared && matches!(kind, Some(vfs::VnodeKind::TmpFile { writable: true, .. })) { as_.mark_writer(at); }
+            Some((ok, at))
+        });
+        return match placed {
+            Some(Some((true, at))) => at as isize,
+            Some(Some((false, _))) => enomem_map_site("mmap/vmo-lazy"),
+            _ => enomem_site("mmap/vmo-lazy/no-room"),
+        };
+    }
+    if shared || tmp_private_big_ro {
+        if let Some(vfs::VnodeKind::TmpFile { idx, writable, .. }) = kind {
             // MAP_SHARED aliases the VMO frames with no copy, so the eager
             // ceiling does not apply (only the address-space cap does).
             if len > ANON_MAP_MAX_BYTES { return -22; }
             tr.kind = 3;
-            // Lazy MAP_SHARED (lane mmapB): the VMA only names the object;
-            // pages are found on first touch outside the tmpfs locks, so a
-            // 4 MiB map is O(1) here instead of 1024 allocs + zeroing + PTEs.
-            // Dmabuf/borrowed objects and ranges past EOF keep the eager path.
-            if flags & MAP_SHARED != 0 {
-                if let Some(vmo_id) = vfs::tmp_lazy_prepare(idx, off, len) {
-                    if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
-                    let placed = with_current_address_space_mut(|as_| {
-                        let at = if flags & MAP_FIXED != 0 {
-                            as_.unmap_range(virt, len);
-                            virt
-                        } else {
-                            match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
-                        };
-                        let ok = as_.map_shared_vmo_lazy(at, len, page_flags, vmo_id, off as u64);
-                        Some((mmap_fixup(as_, at, len, prot, bars, ok), at))
-                    });
-                    return match placed {
-                        Some(Some((true, at))) => at as isize,
-                        Some(Some((false, _))) => enomem_map_site("mmap/shared-vmo-lazy"),
-                        _ => enomem_site("mmap/shared-vmo-lazy/no-room"),
-                    };
-                }
-            }
+            // Left here: borrowed dma-buf objects.
             let ta = monotonic_ns();
             let acquired = vfs::vmo_acquire_frames(idx, off, len);
             tr.io_ns += monotonic_ns().wrapping_sub(ta);
@@ -3691,6 +3912,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                         // /proc/<pid>/maps find it through this.
                         let ok = mmap_fixup(as_, at, len, prot, bars, ok);
                         if ok { as_.set_vmo(at, vmo_id, off as u64); }
+                        if ok && writable { as_.mark_writer(at); }
                         Some((ok, at))
                     });
                     // No room: nothing consumed the pins (same as the no-AS case).
@@ -3755,22 +3977,24 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // `pcache=0` a writable MAP_SHARED is the old eager private copy.
     let acc_rdwr = file.mounted().is_some() && acc == O_RDWR;
     // A REMOTE file system (FUSE): a DIRECT_IO file cannot be shared-mapped (Linux: ENODEV, unless the daemon negotiated
-    // FUSE_DIRECT_IO_ALLOW_MMAP, which sets DIO_MMAP) and a private map of one stays an eager copy (its reads bypass the cache).
+    // FUSE_DIRECT_IO_ALLOW_MMAP, which sets DIO_MMAP). A private map of one is demand-paged like any other, never read here:
+    // mmap(2) must not wait for the daemon's READ. Its pages come fresh: what the cache still held goes first.
     let mut remote_port = None;
-    let mut remote_dio = false;
     if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
         if fscore::fast::remote(port) {
             remote_port = Some(port);
             let of = fscore::fast::open_flags(port, file_id as u64);
-            remote_dio = of & fscore::OpenFlags::DIRECT_IO != 0 && of & fscore::OpenFlags::DIO_MMAP == 0;
-            if remote_dio && flags & MAP_SHARED != 0 { return -19; } // ENODEV
+            if of & fscore::OpenFlags::DIRECT_IO != 0 {
+                if flags & MAP_SHARED == 0 { fscore::fast::map_direct(port, file_id as u64); }
+                else if of & fscore::OpenFlags::DIO_MMAP == 0 { return -19; } // ENODEV
+            }
         }
     }
     if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
         if fscore::fast::no_map(port, file_id as u64) { return -19; } // ENODEV: generated procfs file
     }
     let shared_cached = flags & MAP_SHARED != 0 && acc_rdwr && mm::pagecache::read_cache_enabled();
-    if (flags & MAP_SHARED == 0 || prot & PROT_WRITE == 0 || shared_cached) && off % page == 0 && !remote_dio {
+    if (flags & MAP_SHARED == 0 || prot & PROT_WRITE == 0 || shared_cached) && off % page == 0 {
         if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
             // A stacking fs (overlay): map the REAL layer file (Linux `ovl_mmap`), so mapped stores reach the real fs's
             // write-back and every reader of that file. `shared` is MAP_SHARED on an O_RDWR fd, not `prot & PROT_WRITE`
@@ -3794,11 +4018,17 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                 Some(Err(e)) => return e,
                 None => {}
             }
+            let mnt = match file.mnt().or_else(|| vfs::fd_mnt(pid, fd)) {
+                // A record without a mount of its own: the file system's first one, as `ofd::writer_on_first` takes it.
+                Some((u16::MAX, m)) if !vfs::alias::is_gen(m) && m != vfs::MNT_GONE.1 => (0, 0),
+                m => m.unwrap_or((0, 0)),
+            };
+            let via = MapVia { mnt, port };
             let (port, cap_src) = match tgt {
                 Some((rp, sb, ino)) => (rp, Some((sb, ino))),
                 None => (port, fscore::fast::ino_of(port, file_id as u64)),
             };
-            if let Some(cap) = cap_src.and_then(|(sb, ino)| mmap_file_register(port, sb, ino))
+            if let Some(cap) = cap_src.and_then(|(sb, ino)| mmap_file_register(port, sb, ino, via))
             {
                 // A remote file's mapping keeps a handle of its own: faults read through it and write-back
                 // finds it after the descriptor is closed (Linux keeps the struct file in the VMA).
@@ -4036,9 +4266,12 @@ fn sys_msync(addr: usize, len: usize, flags: usize) -> isize {
     };
     let mut rc = 0isize;
     for key in keys {
-        let (port, _) = fscore::fast::port_ino_of_key(key);
+        let (port, ino) = fscore::fast::port_ino_of_key(key);
         let r = if port != 0 && fscore::fast::remote(port) {
             if flags & MS_SYNC != 0 { mmap_msync_remote(key) } else { mmap_msync_remote_async(key) }
+        } else if let Some(sv) = fscore::serve::get(port).filter(|sv| sv.info.name != "f2fs") {
+            // MS_ASYNC starts nothing, as on Linux.
+            if flags & MS_SYNC != 0 { sv.msync(ino).map_or_else(|e| e.neg() as isize, |_| 0) } else { 0 }
         } else {
             f2fs_server::pcache_msync(key, flags & MS_SYNC != 0)
         };
@@ -4072,69 +4305,107 @@ fn sys_unmap_mem(virt: usize, size: usize) -> isize {
 }
 
 /// Pages released per address-space hold by [`unmap_chunked`] (8 MiB).
-const UNMAP_CHUNK_PAGES: usize = 2048;
+const UNMAP_CHUNK_PAGES: usize = mm::vmm::WALK_BUDGET;
 
 /// munmap without one unbounded IRQs-off hold: the resident pages of private
 /// lazy mappings in the range are dropped [`UNMAP_CHUNK_PAGES`] at a time
-/// (`strip_range`, one hold and one TLB shootdown each, an interrupt window
-/// between holds, so siblings spinning on the busy flag get in too), then the
-/// now nearly empty VMAs go in one short final `unmap`. A sibling thread
-/// touching the range between holds sees the same thing as touching it just
-/// before munmap began; nothing outside the range is affected.
+/// (`drop_pages`, one hold and one TLB shootdown each, an interrupt window
+/// between holds, so siblings spinning on the busy flag get in too). Then the
+/// VMAs go, with the pages that could not be dropped ahead of them, from the
+/// top down (`unmap_tail`), and last the page tables of a very large range
+/// (`prune_step`). A sibling thread touching the range between holds sees the
+/// same thing as touching it just before or just after the munmap; nothing
+/// outside the range is affected, and a part that is gone is not looked at
+/// again, so what a sibling maps there stays.
 fn unmap_chunked(virt: usize, size: usize) -> bool { unmap_chunked_inner(virt, size, false) }
 
-/// [`unmap_chunked`] for MAP_FIXED / MREMAP_FIXED destinations: the final hold
-/// leaves a PROT_NONE placeholder VMA instead of a hole, so a sibling thread's
-/// non-fixed mmap cannot be placed in the range before the caller's in-hold
-/// `unmap_range` + map (which replaces the placeholder atomically). Every
-/// caller goes straight from here to that hold, and a failed map there leaves
-/// the range unmapped, as on Linux.
+/// [`unmap_chunked`] for MAP_FIXED / MREMAP_FIXED destinations: each hold that
+/// removes VMAs leaves a PROT_NONE placeholder VMA instead of a hole, so a
+/// sibling thread's non-fixed mmap cannot be placed in the range before the
+/// caller's in-hold `unmap_range` + map (which replaces the placeholder
+/// atomically). Every caller goes straight from here to that hold, and a
+/// failed map there leaves the range unmapped, as on Linux.
 fn unmap_chunked_reserve(virt: usize, size: usize) { let _ = unmap_chunked_inner(virt, size, true); }
 
 fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) -> bool {
     let page = mm::buddy::PAGE_SIZE;
     let chunk = UNMAP_CHUNK_PAGES * page;
+    // The tables of so much are few enough to go along with the VMAs.
+    const TABLES_ALONG: usize = 1 << 30;
     // The caller's address-space root, noted inside the holds it already takes (no extra lock round).
     let mut root = 0usize;
+    let start = virt & !(page - 1);
+    let end = virt.saturating_add(size).saturating_add(page - 1) & !(page - 1);
     if size > chunk {
-        let end = virt.saturating_add(size);
         // The final unmap may need up to two VMA slots for its edge splits. Reserve them
         // before the strip loop drops any page, so ENOMEM happens before any change.
-        if with_current_address_space_mut(|as_| as_.reserve_vma_slots(virt & !(page - 1), end)) == Some(false) {
+        if with_current_address_space_mut(|as_| as_.reserve_vma_slots(start, end)) == Some(false) {
             return false;
         }
-        let mut at = virt & !(page - 1);
+        let mut at = start;
+        let mut width = usize::MAX;
         while at < end {
-            let n = (end - at).min(chunk);
-            let _ = with_current_address_space_mut(|as_| {
+            let next = with_current_address_space_mut(|as_| {
                 root = as_.root();
                 let t0 = sched::monotonic_ns();
-                let r = as_.strip_range(at, n);
+                let r = as_.drop_pages(at, end, &mut width, false);
                 sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
                 r
             });
             // The shootdown wait happens here, with the AS lock dropped.
             mm::vmm::drain_deferred_own(root);
             irq_window();
-            at += n;
+            at = next.unwrap_or(end);
         }
     }
-    let ok = with_current_address_space_mut(|as_| {
-        root = as_.root();
-        let t0 = sched::monotonic_ns();
-        let ok = as_.unmap(virt, size);
-        if ok && reserve {
-            let pf = PageFlags::PRESENT | PageFlags::USER;
-            if as_.map_lazy(virt, size, pf, false) { as_.set_prot(virt, 0); }
+    let along = end - start <= TABLES_ALONG;
+    let (mut top, mut width, mut ok) = (end, usize::MAX, true);
+    while top > start && ok {
+        let left = with_current_address_space_mut(|as_| {
+            root = as_.root();
+            let t0 = sched::monotonic_ns();
+            let left = if size > chunk { as_.unmap_tail(start, top, along, &mut width) } else { as_.unmap(start, end - start).then_some(start) };
+            if let Some(lo) = left.filter(|_| reserve) {
+                let pf = PageFlags::PRESENT | PageFlags::USER;
+                if as_.map_lazy(lo, top - lo, pf, false) {
+                    as_.set_prot(lo, 0);
+                    // One placeholder in the end, whatever the number of holds.
+                    if top < end { as_.merge_anon(top, top); }
+                }
+            }
+            sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
+            if sched::prof::on() { sched::prof::asc(5, sched::monotonic_ns().wrapping_sub(t0)); sched::prof::asc(6, 1); }
+            left
+        });
+        let td = if sched::prof::on() { sched::monotonic_ns() } else { 0 };
+        mm::vmm::drain_deferred_own(root);
+        if td != 0 { sched::prof::asc(7, sched::monotonic_ns().wrapping_sub(td)); }
+        match left {
+            None => break, // no address space
+            Some(None) => ok = false,
+            Some(Some(lo)) => top = lo,
         }
-        sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
-        if sched::prof::on() { sched::prof::asc(5, sched::monotonic_ns().wrapping_sub(t0)); sched::prof::asc(6, 1); }
-        ok
-    }).unwrap_or(true);
-    let td = if sched::prof::on() { sched::monotonic_ns() } else { 0 };
-    mm::vmm::drain_deferred_own(root);
-    if td != 0 { sched::prof::asc(7, sched::monotonic_ns().wrapping_sub(td)); }
+        if top > start { irq_window(); }
+    }
+    if ok && !along { free_empty_tables(start, end); }
     ok
+}
+
+/// The page tables of `[at, end)` that hold no entry any more go, in bounded holds.
+fn free_empty_tables(mut at: usize, end: usize) {
+    let mut root = 0usize;
+    while at < end {
+        let next = with_current_address_space_mut(|as_| { root = as_.root(); as_.prune_step(at, end) });
+        mm::vmm::drain_deferred_own(root);
+        irq_window();
+        at = next.unwrap_or(end);
+    }
+}
+
+/// After a call that replaced mappings: what was there is out of reach of every thread when the call returns, as after munmap.
+fn replaced_flush() {
+    if !mm::vmm::deferred_waiting() { return; }
+    if let Some(root) = with_current_address_space(|a| a.root()) { mm::vmm::drain_deferred_own(root); }
 }
 
 /// mremap(2), Linux semantics.
@@ -4189,12 +4460,16 @@ fn sys_mremap(
         if new_addr < old_addr + old_len && new_addr + new_len > old_addr { return -22; }
     }
 
-    if new_len > old_len && !vm_limits_admit(new_len - old_len, false) { return -12; } // RLIMIT_AS
+    // The range must be one VMA: join what mprotect left apart.
+    if with_current_address_space(|a| a.unjoined(old_addr, old_addr + old_len)).unwrap_or(false) { join_vmas(old_addr, old_addr + old_len); }
     let src = match with_current_address_space(|a| a.mremap_source(old_addr, old_len)) {
         Some(Ok(s)) => s,
         Some(Err(e)) => return e,
         None => return -14,
     };
+    // RLIMIT_AS, and RLIMIT_DATA for a private writable mapping.
+    let more = if dontunmap { new_len } else { new_len.saturating_sub(old_len) };
+    if more != 0 && !vm_limits_admit(more, src.data) { return -12; }
 
     // Shrink: the tail goes, and without MREMAP_FIXED that is all.
     if new_len < old_len {
@@ -4204,22 +4479,19 @@ fn sys_mremap(
     let cur_len = old_len.min(new_len);
     if new_len == old_len && !fixed && !dontunmap { return old_addr as isize; }
 
-    // A tmpfs/memfd mapping's frames are installed at map time, so its new
-    // pages are the object's own frames, taken here, before the address
-    // space (VFS locks are never taken under its `busy`).
     let grow = new_len - cur_len;
-    let tail: alloc::vec::Vec<usize> = if grow > 0 && src.vmo != 0 {
-        match vfs::vmo_acquire_frames_by_id(src.vmo, src.vmo_off as usize + cur_len, grow) {
-            Some(f) => f,
-            None => return -12,
-        }
-    } else { alloc::vec::Vec::new() };
+    if grow > 0 && src.vmo != 0 && !vfs::vmo_may_map_to(src.vmo, (src.vmo_off as usize).saturating_add(new_len)) { return -12; }
 
     // L1.13: the checks above are done, so empty a MREMAP_FIXED destination in
     // bounded holds before the single move hold.
     if fixed && new_len > UNMAP_CHUNK_PAGES * PAGE { unmap_chunked_reserve(new_addr, new_len); }
-    let hold_t0 = monotonic_ns();
-    let r = with_current_address_space_mut(|as_| -> isize {
+    // A large mapping moves in three parts: its page-table entries go in bounded holds (a sibling that touches a page meanwhile
+    // gets the entry back), then the VMA moves in one short hold, then the entries come in at the new place.
+    let large = cur_len > UNMAP_CHUNK_PAGES * PAGE;
+    const NOT_YET: isize = isize::MIN;
+    let (mut hold_t0, mut hold_us) = (0u64, 0u64);
+    let mut attempt = |cleared: bool| with_current_address_space_mut(|as_| -> isize {
+        hold_t0 = monotonic_ns();
         // A sibling thread may have changed the range while it was unlocked.
         match as_.mremap_source(old_addr, cur_len) {
             Ok(s) if s.vmo == src.vmo && s.vmo_off == src.vmo_off => {}
@@ -4227,18 +4499,37 @@ fn sys_mremap(
             Err(e) => return e,
         }
         if !fixed && !dontunmap && grow > 0 {
-            let r = as_.mremap_grow(old_addr, cur_len, new_len, &tail);
+            let r = as_.mremap_grow(old_addr, cur_len, new_len);
             if r >= 0 || r == -14 || flags & MREMAP_MAYMOVE == 0 { return r; }
         }
+        if large && !cleared && !src.device { return NOT_YET; }
         let dest = if fixed {
             as_.unmap_range(new_addr, new_len);
             new_addr
         } else {
             match mmap_place(as_, 0, new_len, MmapCand::Any) { Some(a) => a, None => return -12 }
         };
-        as_.mremap_move(old_addr, cur_len, dest, new_len, &tail, dontunmap)
+        let r = as_.mremap_move(old_addr, cur_len, dest, new_len, dontunmap);
+        hold_us = monotonic_ns().saturating_sub(hold_t0) / 1000;
+        r
     }).unwrap_or(-14);
-    let hold_us = monotonic_ns().saturating_sub(hold_t0) / 1000;
+    let mut r = attempt(false);
+    if r == NOT_YET {
+        let (mut at, mut width) = (old_addr, usize::MAX);
+        while at < old_addr + cur_len {
+            at = with_current_address_space_mut(|as_| as_.drop_entries(at, old_addr + cur_len, &mut width)).unwrap_or(usize::MAX);
+            irq_window();
+        }
+        free_empty_tables(old_addr, old_addr + cur_len);
+        r = attempt(true);
+        if r >= 0 {
+            let (mut at, to, mut width) = (r as usize, r as usize + cur_len, usize::MAX);
+            while at < to {
+                at = with_current_address_space_mut(|as_| as_.mprotect_pages(at, to, &mut width)).unwrap_or(usize::MAX);
+                irq_window();
+            }
+        }
+    }
     if hold_us > 5000 {
         extern "C" { fn arch_serial_putc(c: u8); fn print_number(n: u32); }
         let ps = |s: &str| for &b in s.as_bytes() { unsafe { arch_serial_putc(b) } };
@@ -4246,7 +4537,9 @@ fn sys_mremap(
         ps(" hold_us="); unsafe { print_number(hold_us as u32) };
         ps("\n");
     }
-    if r < 0 { vfs::vmo_release_frames(&tail); }
+    // A destination that was emptied ahead of a move that then failed must not keep its placeholder.
+    if r < 0 && fixed && new_len > UNMAP_CHUNK_PAGES * PAGE { unmap_chunked(new_addr, new_len); }
+    replaced_flush();
     r
 }
 
@@ -4469,6 +4762,7 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
     if options & (WEXITED | WSTOPPED | WCONTINUED) == 0 { return -22; } // EINVAL
     // idtype: 0=P_ALL, 1=P_PID, 2=P_PGID, 3=P_PIDFD
     let mut pidfd_nonblock = false;
+    let mut pidfd_start = None;
     let sel = match idtype {
         0 => sched::WaitSel::Any,
         1 => match sched::pidns::from_cur(id as u32) { Ok(k) => sched::WaitSel::Pid(k), Err(_) => return -10 },
@@ -4476,7 +4770,8 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
         3 => {
             // The process the pidfd names; an O_NONBLOCK pidfd makes a wait
             // for a still-running child EAGAIN instead of blocking (Linux).
-            let pid = match vfs::pidfd_target(current_pid(), id) { Ok(p) => p, Err(e) => return e as isize };
+            let (pid, start) = match vfs::pidfd_target(current_pid(), id) { Ok(p) => p, Err(e) => return e as isize };
+            pidfd_start = Some((pid, start));
             pidfd_nonblock = vfs::fd_nonblock(current_pid(), id);
             sched::WaitSel::Pid(pid)
         }
@@ -4516,7 +4811,16 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
     };
 
     loop {
-        let r = if nowait { sched::wait_peek(sel, caller_tgid, what) } else { sched::wait_try(sel, caller_tgid, what) };
+        let r = {
+            // Reaped by another thread, and its number given to a new child: not the one asked for. The number stays with it while
+            // the wait looks, not while it sleeps.
+            let _hold = match pidfd_start.map(|(p, s)| sched::ProcessHold::take(p, s)) {
+                Some(Err(-3)) => return -10,
+                Some(Err(e)) => return e,
+                h => h,
+            };
+            if nowait { sched::wait_peek(sel, caller_tgid, what) } else { sched::wait_try(sel, caller_tgid, what) }
+        };
         match r {
             sched::WaitTry::Reaped(pid, status, _) => {
                 // si_code and si_status both come from ExitStatus so a waitid
@@ -4701,6 +5005,43 @@ const CLOCK_MONOTONIC_RAW:      usize = 4;
 const CLOCK_REALTIME_COARSE:    usize = 5;
 const CLOCK_MONOTONIC_COARSE:   usize = 6;
 const CLOCK_BOOTTIME:           usize = 7;
+const CLOCK_REALTIME_ALARM:     usize = 8;
+const CLOCK_BOOTTIME_ALARM:     usize = 9;
+const CLOCK_TAI:                usize = 11;
+
+/// The CPU time clock behind a negative clock id: what it counts (`tty_server::CK_*`), of which thread or process, and
+/// its reading.
+struct CpuClock { kind: u8, id: u32, ns: u64 }
+
+/// Resolve a clock id of pthread_getcpuclockid(3)/clock_getcpuclockid(3): `!pid << 3`, bit 2 for one thread instead of
+/// a process, bits 0-1 what is counted (0 user + system, 1 user, 2 run time). Pid 0 is the caller. As on Linux
+/// (`pid_for_clock`) the time of any process the caller can see is readable, that of a thread only from its own
+/// process; everything else names no clock. `gettime`: clock_gettime alone also takes the caller's own tid for its
+/// process.
+fn cpu_clock(clkid: i32, gettime: bool) -> Option<CpuClock> {
+    if clkid >= 0 || clkid & 3 == 3 { return None; }
+    let (thread, user) = (clkid & 4 != 0, clkid & 3 == 1);
+    let (me, group) = (current_pid(), sched::current_tgid());
+    let id = match !(clkid >> 3) as u32 {
+        0 => if thread { me } else { group },
+        v => match sched::pidns::from_cur(v).ok()? {
+            p if !thread && gettime && p == me => group,
+            p => p,
+        },
+    };
+    let ns = if thread {
+        sched::thread_clock(id, group, user)?
+    } else {
+        sched::process_clock(id, user)?
+    };
+    let kind = match (thread, user) {
+        (false, false) => tty_server::CK_PROF,
+        (false, true)  => tty_server::CK_VIRT,
+        (true, false)  => tty_server::CK_THREAD,
+        (true, true)   => tty_server::CK_THREAD_VIRT,
+    };
+    Some(CpuClock { kind, id, ns })
+}
 
 /// Read a user `struct timespec { tv_sec: i64, tv_nsec: i64 }` as nanoseconds.
 /// `Err(-EFAULT)` for a bad pointer, `Err(-EINVAL)` for a negative field or
@@ -4735,17 +5076,23 @@ pub fn clock_ns_for_sched() -> u64 { realtime_ns() }
 /// sys_clock_gettime(clkid, tp_ptr).
 ///
 /// CLOCK_REALTIME (and _COARSE) is the wall clock; the CPU-time clocks are
-/// real (see `Task::cpu_ns`); MONOTONIC, MONOTONIC_RAW, MONOTONIC_COARSE and
-/// BOOTTIME are all `monotonic_ns` (nothing here suspends, and the raw clock
-/// is not slewed). Unknown ids are EINVAL, as on Linux.
+/// real (see `Task::cpu_ns`); MONOTONIC and MONOTONIC_COARSE are
+/// `monotonic_ns`, BOOTTIME adds the time asleep; MONOTONIC_RAW is the counter at its
+/// own rate, which adjtimex does not touch; TAI is the wall clock plus the
+/// seconds adjtimex was told (0 until then). Negative ids are CPU-time clocks of
+/// other threads and processes (`cpu_clock`). Unknown ids are EINVAL, as on Linux.
 fn sys_clock_gettime(clkid: usize, tp_ptr: usize) -> isize {
+    let clkid = clkid as i32 as usize; // clockid_t is an int
     if !validate_user_ptr_aligned(tp_ptr, 16, 8) { return -14; }
     let ns = match clkid {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => realtime_ns(),
+        CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_REALTIME_ALARM => realtime_ns(),
         CLOCK_PROCESS_CPUTIME_ID => sched::process_cpu_ns(sched::current_tgid()),
         CLOCK_THREAD_CPUTIME_ID  => sched::thread_cpu_ns(current_pid()),
-        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => monotonic_ns(),
-        _ => return -22, // EINVAL
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_COARSE => monotonic_ns(),
+        CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM => sched::boottime_ns(), // goes on while the machine sleeps
+        CLOCK_MONOTONIC_RAW => sched::monotonic_raw_ns(),
+        CLOCK_TAI => (realtime_ns() as i64).saturating_add(crate::timex::tai_offset_ns()).max(0) as u64,
+        _ => match cpu_clock(clkid as i32, true) { Some(c) => c.ns, None => return -22 }, // EINVAL
     };
     if !write_user_timespec(tp_ptr, ns) { return -14; }
     0
@@ -4760,24 +5107,27 @@ fn pidfd_reaped_wake(pid: u32) {
 }
 
 /// sys_clock_settime(clkid, tp_ptr) — step the wall clock (root only). Only
-/// CLOCK_REALTIME is settable; the monotonic and CPU clocks are EINVAL.
+/// CLOCK_REALTIME is settable; the other clocks are EINVAL, a CPU-time clock
+/// named by pid EPERM.
 fn sys_clock_settime(clkid: usize, tp_ptr: usize) -> isize {
-    if clkid != CLOCK_REALTIME { return -22; }
+    let clkid = clkid as i32 as usize;
+    if clkid != CLOCK_REALTIME { return if cpu_clock(clkid as i32, false).is_some() { -1 } else { -22 }; }
     let ns = match read_user_timespec(tp_ptr) { Ok(n) => n, Err(e) => return e };
     // Linux settime_ns/do_sys_settimeofday64: CAP_SYS_TIME in the initial userns.
     if !sched::caps::host_capable(sched::caps::CAP_SYS_TIME) { return -1; } // EPERM
-    step_realtime_ns(ns);
+    crate::timex::set_time(ns);
     0
 }
 
-/// Step the wall clock (clock_settime / settimeofday) and tell the absolute
+/// Step the wall clock to the offset `new` from the monotonic one (clock_settime,
+/// settimeofday, ADJ_SETOFFSET, a leap second; `timex` holds its lock, so there
+/// is one step at a time) and tell the absolute
 /// CLOCK_REALTIME timerfds: they follow the wall instant, and the
 /// TFD_TIMER_CANCEL_ON_SET ones are cancelled and woken (Linux
 /// `clock_was_set` → `timerfd_clock_was_set`).
-fn step_realtime_ns(ns: u64) {
+pub fn step_realtime(new: i64) {
     let old = sched::realtime_offset_ns();
-    sched::set_realtime_ns(ns);
-    let new = sched::realtime_offset_ns();
+    sched::set_realtime_offset_ns(new);
     vfs::timerfd_clock_was_set(old, new);
     // Absolute CLOCK_REALTIME POSIX timers, and the threads parked until a
     // wall-clock instant (FUTEX_WAIT_BITSET|FUTEX_CLOCK_REALTIME,
@@ -4787,7 +5137,22 @@ fn step_realtime_ns(ns: u64) {
     sched::realtime_waiters_clock_was_set();
     // Raspberry Pi 5: keep the firmware RTC in step (Linux rtc-rpi via hwclock -w).
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
-    drivers::rpi_misc::rtc_set_secs(ns / 1_000_000_000);
+    drivers::rpi_misc::rtc_set_secs(sched::realtime_ns() / 1_000_000_000);
+}
+
+/// The machine was asleep for `ns` (`sched::clock_slept` has moved the clocks):
+/// everything that waits for CLOCK_BOOTTIME or for a wall-clock instant is that
+/// much nearer, and what became due expires now (Linux `timekeeping_resume`,
+/// `clock_was_set`, `timerfd_resume`). Task context.
+pub fn clock_slept_waiters(ns: u64) {
+    if ns == 0 { return; }
+    let new = sched::realtime_offset_ns();
+    let old = new.saturating_sub(ns as i64);
+    vfs::timerfd_clock_was_set(old, new);
+    vfs::timerfd_slept(ns);
+    tty_server::timers_clock_was_set(old, new);
+    tty_server::timers_slept(ns);
+    sched::realtime_waiters_clock_was_set();
 }
 
 /// sys_settimeofday(tv_ptr, tz_ptr) — step the wall clock from a `struct
@@ -4799,7 +5164,7 @@ fn sys_settimeofday(tv_ptr: usize, _tz_ptr: usize) -> isize {
     let tv_usec = match sched::uaccess::read_user::<i64>(tv_ptr + 8) { Some(v) => v, None => return -14 };
     if tv_sec < 0 || tv_usec < 0 || tv_usec >= 1_000_000 { return -22; }
     if !sched::caps::host_capable(sched::caps::CAP_SYS_TIME) { return -1; } // EPERM
-    step_realtime_ns((tv_sec as u64).saturating_mul(1_000_000_000) + (tv_usec as u64) * 1_000);
+    crate::timex::set_time((tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(tv_usec as u64 * 1_000));
     0
 }
 
@@ -4840,7 +5205,7 @@ fn sys_getrandom(buf_ptr: usize, count: usize, flags: usize) -> isize {
 /// sys_prctl(option, arg2..5) — process control.
 ///
 /// PR_SET_NAME (15) / PR_GET_NAME (16): per-thread name (sched::set_comm/comm_of).
-/// All others: return 0 (silently ignore).
+/// An option without an arm gets its answer from the table in `abi_noop`.
 fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isize {
     const PR_GET_SECCOMP: usize = 21;
     const PR_SET_SECCOMP: usize = 22;
@@ -4863,6 +5228,11 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
     const PR_SET_CHILD_SUBREAPER: usize = 36;
     const PR_GET_CHILD_SUBREAPER: usize = 37;
     const PR_CAP_AMBIENT: usize = 47;
+    const PR_GET_TIMING: usize = 13;
+    const PR_SET_TIMING: usize = 14;
+    const PR_GET_TIMERSLACK: usize = 30;
+    const PR_MCE_KILL_GET: usize = 34;
+    const PR_GET_THP_DISABLE: usize = 42;
     match option {
         PR_GET_KEEPCAPS => sched::caps::keepcaps(),
         PR_SET_KEEPCAPS => sched::caps::set_keepcaps(arg2),
@@ -4932,6 +5302,13 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
         // real one, so its page_size() was 0 and bottom showed every
         // process's memory as 0 B. On EINVAL it reads /proc/self/auxv.
         PR_GET_AUXV => -22,
+        // Statistical timing (0) is the only kind, here as on Linux.
+        PR_GET_TIMING => 0,
+        PR_SET_TIMING => if arg2 == 0 { 0 } else { -22 },
+        // The default of Linux in nanoseconds; setting it has no effect.
+        PR_GET_TIMERSLACK => 50_000,
+        PR_MCE_KILL_GET => 2, // PR_MCE_KILL_DEFAULT
+        PR_GET_THP_DISABLE => 0,
         // Accepted silently before set-ID exec existed; now that execve can
         // grant privileges it has to be honoured (exec_setid). Linux: only
         // the value 1 with the remaining arguments zero, and never unset.
@@ -4955,7 +5332,7 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
             2 => sched::seccomp::set_mode_filter(0, a3),
             _ => -22,
         },
-        _ => 0, // silently accept anything else
+        _ => abi_noop::prctl(option) as isize,
     }
 }
 
@@ -4990,7 +5367,15 @@ pub(crate) fn clock_resolution_ns() -> u64 {
 /// timestamps closer together than 10 ms are indistinguishable, which is
 /// exactly the false belief that stalled Mesa's ring notification.
 /// Always under a second, so the seconds field is zero by construction.
-fn sys_clock_getres(_clkid: usize, res_ptr: usize) -> isize {
+/// All clocks here come from the one counter, so they share its resolution
+/// (Linux reports its tick for the COARSE clocks). An id without a clock is
+/// EINVAL, also with a NULL `res`: that is how clock_getcpuclockid(3) asks
+/// whether a process exists.
+fn sys_clock_getres(clkid: usize, res_ptr: usize) -> isize {
+    match clkid as i32 {
+        0..=9 | 11 => {}
+        id => if cpu_clock(id, false).is_none() { return -22; } // EINVAL
+    }
     if res_ptr != 0 {
         if !validate_user_buf(res_ptr, 16) { return -14; }
         if !ua::write_user::<[i64; 2]>(res_ptr, [0i64, clock_resolution_ns() as i64]) { return -14; }
@@ -5075,10 +5460,10 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: usize) -> isize
     loop {
         // The reference is not moved out of the loop: that would be block copies in every call.
         let file = vfs::fd_ref(pid, fd);
-        let r = pwrite_at(pid, fd, &file, buf_ptr, count, offset, 0);
+        let r = pwrite_at(pid, fd, &file, buf_ptr, count, offset, 0, false);
         if r == -9 && vfs::fd_moved(pid, fd, &file) { continue; }
         if (r == -14 || r == 0) && count > 1 {
-            return write_retry_prefix(r, buf_ptr, count, &mut |l| pwrite_at(pid, fd, &file, buf_ptr, l, offset, 0)).0;
+            return write_retry_prefix(r, buf_ptr, count, &mut |l| pwrite_at(pid, fd, &file, buf_ptr, l, offset, 0, false)).0;
         }
         return r;
     }
@@ -5090,13 +5475,21 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: usize) -> isize
 /// `ap` is the per-call append override of pwritev2: 0 follows the descriptor's
 /// O_APPEND, 1 (RWF_NOAPPEND) writes at `offset` even on an O_APPEND descriptor,
 /// 2 (RWF_APPEND) writes at end-of-file whatever the descriptor says.
-fn pwrite_at(pid: u32, fd: usize, r: &vfs::FileRef, buf_ptr: usize, count: usize, offset: usize, ap: u64) -> isize {
+/// `nowait` (RWF_NOWAIT): EAGAIN while somebody else is appending, as Linux says when the inode is locked.
+fn pwrite_at(pid: u32, fd: usize, r: &vfs::FileRef, buf_ptr: usize, count: usize, offset: usize, ap: u64, nowait: bool) -> isize {
     if (offset as isize) < 0 { return -22; }
     // A file on a mounted volume: positional (see sys_pread64). An O_APPEND
     // descriptor appends, as on Linux.
     const O_APPEND: u32 = 0o2000;
     if !r.allows(true) { return -9; }
-    if let (Some((port, file_id)), Some(flags)) = (r.mounted(), r.regular_flags()) {
+    let flags = r.regular_flags();
+    // Not every file system finds the end and writes there in one step (overlay, FUSE).
+    let lock = |r: &vfs::FileRef| match append_lock_of(r.append_key(ap)) {
+        Some(m) if nowait => m.try_lock().map(Some).ok_or(-11),
+        m => Ok(m.map(|m| m.lock())),
+    };
+    let append = match lock(r) { Ok(g) => g, Err(e) => return e };
+    if let (Some((port, file_id)), Some(flags)) = (r.mounted(), flags) {
         if let Some(n) = fscore::fast::pwrite(port, file_id as u64, buf_ptr as *const u8, count, offset as u64,
                                               match ap { 1 => false, 2 => true, _ => flags & O_APPEND != 0 }, pid) {
             if n > 0 && vfs::inotify::files_watched() { vfs::inotify_fd_event(pid, fd, vfs::inotify::IN_MODIFY, Some(r)); }
@@ -5110,9 +5503,11 @@ fn pwrite_at(pid: u32, fd: usize, r: &vfs::FileRef, buf_ptr: usize, count: usize
         let n = vfs_reply_val(&vfs::handle_held(&m, pid, r));
         if n as i64 != vfs::ERR_NOT_POSITIONAL { return n; }
     }
+    drop(append);
     // Get current position; nobody else may use it until it is back.
     let pos = match vfs::fd_pos_lock_on(pid, fd, r) { Ok(g) => g, Err(e) => return e };
     let r = pos.on(r);
+    let _append = match lock(r) { Ok(g) => g, Err(e) => return e };
     let cur_msg = make_vfs_msg(vfs::VFS_LSEEK, &[fd as u64, 0u64, 1 /* SEEK_CUR */]);
     let cur = vfs_reply_val(&vfs::handle_held(&cur_msg, pid, r));
     if cur < 0 { return if fd <= 2 && !vfs::fd_redirected(pid, fd) { count as isize } else { cur }; }
@@ -5184,15 +5579,15 @@ fn rw_clamp(buf_ptr: usize, count: usize) -> usize {
 
 /// One read or write of `len` bytes at `base` on `fd` that never blocks: a
 /// socket gets MSG_DONTWAIT, a VFS object one VFS_READ/VFS_WRITE whose EAGAIN
-/// is returned instead of waited on (RWF_NOWAIT at the file position).
-fn rw_nowait(fd: usize, file: &vfs::FileRef, base: usize, len: usize, write: bool) -> isize {
+/// is returned instead of waited on (RWF_NOWAIT at the file position). `ap`: `PosGuard::append_arg`.
+fn rw_nowait(fd: usize, file: &vfs::FileRef, base: usize, len: usize, write: bool, ap: u64) -> isize {
     const MSG_DONTWAIT: usize = 0x40;
     if is_sock_handle(fd) {
         return if write { sys_sendto(fd, base, len, MSG_DONTWAIT, 0, 0) }
                else { sys_recvfrom(fd, base, len, MSG_DONTWAIT, 0, 0) };
     }
     let op = if write { vfs::VFS_WRITE } else { vfs::VFS_READ };
-    let msg = make_vfs_msg(op, &[fd as u64, base as u64, len as u64]);
+    let msg = make_vfs_msg(op, &[fd as u64, base as u64, len as u64, ap]);
     vfs_reply_val(&vfs::handle_held(&msg, current_pid(), file))
 }
 
@@ -5248,10 +5643,16 @@ fn rw_vectored_on(fd: usize, file: &vfs::FileRef, iov_ptr: usize, iovcnt: usize,
     if pos == -1 && !nowait {
         // The descriptor's own position, blocking as the descriptor says.
         if write && file.is_none() && fd > 2 && !is_sock_handle(fd) { return -9; } // what is opened there from now on is another file
-        total = if write { writev_on(fd, file, iov_ptr, iovcnt) } else { sys_readv(fd, iov_ptr, iovcnt) };
+        total = if write { writev_on(fd, file, iov_ptr, iovcnt, ap) } else { sys_readv(fd, iov_ptr, iovcnt) };
         if total < 0 { return total; }
     } else {
-        let _pos = if pos == -1 && !is_sock_handle(fd) { match vfs::fd_pos_lock_on(pid, fd, file) { Ok(g) => Some(g), Err(e) => return e } } else { None };
+        let mut at_pos = if pos == -1 && !is_sock_handle(fd) { match vfs::fd_pos_lock_on(pid, fd, file) { Ok(g) => g, Err(e) => return e } } else { vfs::PosGuard::none() };
+        at_pos.override_append(file, if pos == -1 { ap } else { 0 });
+        // Somebody else is appending: EAGAIN, as Linux says when the inode is locked.
+        let _append = match append_lock_for(&at_pos) {
+            Some(m) if write => match m.try_lock() { Some(g) => Some(g), None => return -11 },
+            _ => None,
+        };
         for i in 0..iovcnt {
             let (base, len) = iov_at(iov_ptr, i);
             let len = iov_budget(len, total as usize);
@@ -5267,14 +5668,14 @@ fn rw_vectored_on(fd: usize, file: &vfs::FileRef, iov_ptr: usize, iovcnt: usize,
             if write { prefault_user_ro(base, len); } else { prefault_user(base, len); }
             let total0 = total;
             let xfer = |len: usize| -> isize { if pos == -1 {
-                rw_nowait(fd, file, base, len, write)
+                rw_nowait(fd, file, base, len, write, at_pos.append_arg())
             } else {
                 // A positional transfer never waits on readiness, only on the
                 // disk, which RWF_NOWAIT tolerates: it is a promise not to
                 // block on locks or data that is not there yet, not one of
                 // zero I/O.
                 let at = (pos as usize).saturating_add(total0 as usize);
-                if write { pwrite_at(pid, fd, file, base, len, at, ap) } else { pread_at(pid, fd, file, base, len, at) }
+                if write { pwrite_at(pid, fd, file, base, len, at, ap, nowait) } else { pread_at(pid, fd, file, base, len, at) }
             } };
             let mut n = xfer(len);
             if write && (n == -14 || n == 0) {
@@ -5311,13 +5712,13 @@ fn rw_vectored_on(fd: usize, file: &vfs::FileRef, iov_ptr: usize, iovcnt: usize,
 /// fdatasync is still treated like fsync: the checkpoint is all-or-nothing,
 /// so collapsing them is conservative, never wrong.
 fn sys_fsync(fd: usize, kind: u64) -> isize {
-    on_file(fd, |pid, file| {
+    on_open_file(fd, |pid, file| {
         let msg = make_vfs_msg(vfs::VFS_FSYNC, &[fd as u64, kind]);
         let mut r = vfs_reply_val(&vfs::handle_held(&msg, pid, file));
         // An overlay holds no data of its own: syncfs goes to the mounts of its layers (Linux `ovl_sync_fs`).
         if kind == vfs::FSYNC_KIND_SYNCFS && r == 0 {
             if let Some((port, _)) = file.mounted() {
-                let mut ports = OVL_MOUNTS.lock().iter().find(|m| m.1 == port).map_or(Vec::new(), |m| m.2.clone());
+                let mut ports = OVL_MOUNTS.lock().iter().find(|m| m.port == port && !m.volatile_).map_or(Vec::new(), |m| m.layers.clone());
                 ports.sort_unstable();
                 ports.dedup();
                 for p in ports { let e = vfs::sync_port(p) as isize; if e < 0 && r == 0 { r = e; } }
@@ -5340,6 +5741,9 @@ fn sys_sync_file_range(fd: usize, off: i64, len: i64, flags: usize) -> isize {
 /// sync() — flush every mounted filesystem. Cannot fail.
 fn sys_sync() -> isize {
     sync_all();
+    // What is being unmounted took no sync: its data is on the disk when the unmount is through. Not in `sync_all`: a reboot
+    // waits for these itself, with a limit.
+    fscore::detach::wait_begun(&mut || !sched::signal::fatal_signal_pending() && { sched::kthread::msleep(2); true });
     0
 }
 
@@ -5379,7 +5783,7 @@ fn ftruncate_on(pid: u32, fd: usize, file: &vfs::FileRef, length: usize) -> isiz
     for cap in mapped.into_iter().flatten() {
         if r == 0 {
             let from = (length as u64).saturating_add(4095) & !4095;
-            sched::zap_backing_all(cap, 0, from, u64::MAX);
+            mmap_zap(cap, from);
         }
         mmap_file_ref(cap, false);
     }
@@ -5448,6 +5852,7 @@ fn sys_times(buf_ptr: usize) -> isize {
 /// sys_poll(fds_ptr, nfds, timeout_ms) — old-style poll syscall.
 #[cfg(not(target_arch = "aarch64"))]
 fn sys_poll(fds_ptr: usize, nfds: usize, timeout_ms: isize) -> isize {
+    let nfds = nfds as u32 as usize; // `unsigned int`
     // `poll(NULL, 0, ms)` is a portable sleep: nothing to probe, but the
     // timeout still has to elapse (it used to return 0 at once).
     if nfds > vfs::fd_limit(current_pid()) { return -22; } // EINVAL: > RLIMIT_NOFILE
@@ -5476,6 +5881,7 @@ fn sys_poll(fds_ptr: usize, nfds: usize, timeout_ms: isize) -> isize {
 /// block-then-ppoll(unblocking mask) pattern: the signal stayed blocked and
 /// the wait ran to its timeout.
 fn sys_ppoll(fds_ptr: usize, nfds: usize, timeout_ptr: usize, sigmask_ptr: usize, sigsetsize: usize) -> isize {
+    let nfds = nfds as u32 as usize; // `unsigned int`
     if nfds > vfs::fd_limit(current_pid()) { return -22; } // EINVAL: > RLIMIT_NOFILE
     let sz = nfds.saturating_mul(8);
     if nfds != 0 && !user_readable(fds_ptr, sz) { return -14; }
@@ -5942,7 +6348,8 @@ const TIMER_ABSTIME: usize = 1;
 /// sys_clock_nanosleep(clockid, flags, rqtp, rmtp).
 ///
 /// The relative form is `sys_nanosleep` on every clock (a relative interval
-/// is the same length on the wall clock and the monotonic one). With
+/// is the same length on the wall clock and the monotonic one) but
+/// CLOCK_BOOTTIME, whose sleeps include the time the machine sleeps. With
 /// `TIMER_ABSTIME` the deadline is an instant on `clockid`: CLOCK_REALTIME is
 /// translated onto the monotonic clock through the current offset, everything
 /// else is read as monotonic. This used to dispatch straight to
@@ -5951,6 +6358,14 @@ const TIMER_ABSTIME: usize = 1;
 /// seconds into the future became a sleep of however long the machine has
 /// been up plus a few seconds, and a wall-clock deadline became decades.
 fn sys_clock_nanosleep(clkid: usize, flags: usize, rqtp_ptr: usize, rmtp_ptr: usize) -> isize {
+    // The _ALARM clocks need CAP_WAKE_ALARM, as in Linux once the time was read.
+    if matches!(clkid as i32, 8 | 9) && rqtp_ptr != 0 {
+        if let Err(e) = read_user_timespec(rqtp_ptr) { return e; }
+        if !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) { return -1; } // EPERM
+    }
+    // CLOCK_REALTIME_ALARM runs on CLOCK_REALTIME.
+    let clkid = if clkid as i32 == 8 { CLOCK_REALTIME } else { clkid };
+    if matches!(clkid as i32, 7 | 9) { return boottime_nanosleep(flags & TIMER_ABSTIME == 0, rqtp_ptr, rmtp_ptr); }
     if flags & TIMER_ABSTIME == 0 {
         return sys_nanosleep(rqtp_ptr, rmtp_ptr);
     }
@@ -5985,6 +6400,40 @@ fn sleep_until_realtime_ns(rt_ns: u64) -> isize {
         if monotonic_ns() >= deadline { return 0; }
         sched::block_on_poll_prepare_realtime(rt_ns, sched::POLL_MASK_TIMED_ONLY);
         if monotonic_ns() >= sched::realtime_to_monotonic_ns(rt_ns) || interrupted() {
+            sched::block_on_poll_cancel();
+        } else {
+            sched::block_on_poll_commit();
+        }
+        sched::realtime_wait_done();
+    }
+}
+
+/// clock_nanosleep on CLOCK_BOOTTIME (the _ALARM variant does not wake the machine).
+fn boottime_nanosleep(relative: bool, rqtp_ptr: usize, rmtp_ptr: usize) -> isize {
+    if rqtp_ptr == 0 { return 0; }
+    let ns = match read_user_timespec(rqtp_ptr) { Ok(n) => n, Err(e) => return e };
+    if relative {
+        if ns == 0 { return 0; }
+        sleep_until_boottime_ns(sched::boottime_ns().saturating_add(ns), rmtp_ptr, true)
+    } else {
+        sleep_until_boottime_ns(ns, 0, false)
+    }
+}
+
+/// [`sleep_until_ns`] with a CLOCK_BOOTTIME deadline.
+fn sleep_until_boottime_ns(at: u64, rmtp_ptr: usize, relative: bool) -> isize {
+    loop {
+        if sched::boottime_ns() >= at { return 0; }
+        if interrupted() {
+            if !relative { return ERESTARTNOHAND; }
+            if rmtp_ptr != 0 && validate_user_buf(rmtp_ptr, 16) {
+                let _ = write_user_timespec(rmtp_ptr, at.saturating_sub(sched::boottime_ns()));
+            }
+            sched::set_restart_block([RB_NANOSLEEP_BOOT, at, rmtp_ptr as u64, 0, 0, 0, 0, 0]);
+            return ERESTART_RESTARTBLOCK;
+        }
+        sched::block_on_poll_prepare_boottime(at, sched::POLL_MASK_TIMED_ONLY);
+        if sched::boottime_ns() >= at || interrupted() {
             sched::block_on_poll_cancel();
         } else {
             sched::block_on_poll_commit();
@@ -6053,8 +6502,8 @@ fn sys_sysinfo(info_ptr_user: usize) -> isize {
     let info_ptr = kb.as_mut_ptr() as usize;
 
 
-    let ticks = ticks();
-    let uptime = (ticks / 100) as i64;
+    // CLOCK_BOOTTIME rounded up, as Linux.
+    let uptime = sched::boottime_ns().div_ceil(1_000_000_000) as i64;
     // Free memory estimate from buddy allocator.
     let free_pages = mm::buddy::free_pages();
     let total_pages = mm::buddy::total_pages();
@@ -6169,14 +6618,13 @@ fn sys_getppid() -> isize {
 // ── Thread primitives (futex, TID address, TLS base) ──────────────────────────
 
 /// get_robust_list(2): the robust-list head of thread `tid` (0 = self).
-/// Another thread's only within the caller's group, or for root (Linux
-/// asks ptrace_may_access).
+/// Another process's: as Linux, `ptrace_may_access`.
 fn sys_get_robust_list(tid: usize, head_ptr: usize, len_ptr: usize) -> isize {
     let Ok(tid) = sched::pidns::from_cur(tid as u32) else { return -3 };
-    if tid != 0 && sched::tgid_of(tid) != sched::current_tgid() && !sched::caps::host_capable(sched::caps::CAP_SYS_PTRACE) {
-        return -1; // EPERM
-    }
-    let Some(head) = sched::robust::get(tid) else { return -3 }; // ESRCH
+    let head = if tid == 0 { sched::robust::get(0) } else {
+        match sched::of_one_image(tid, || sched::cred::ptrace_read_real_check(tid), || sched::robust::get(tid)) { Ok(h) => h, Err(e) => return e }
+    };
+    let Some(head) = head else { return -3 }; // ESRCH
     if !sched::uaccess::write_user::<usize>(head_ptr, head)
         || !sched::uaccess::write_user::<usize>(len_ptr, sched::robust::HEAD_LEN) {
         return -14;
@@ -6198,18 +6646,29 @@ fn sys_set_tid_address(tidptr: usize) -> isize {
 ///
 /// `realtime` is the original absolute CLOCK_REALTIME deadline of a
 /// FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME wait: the restart re-translates
-/// it onto the monotonic clock instead of reusing `deadline`.
-fn futex_wait_timed(uaddr: usize, val: u32, private: bool, deadline: u64, realtime: Option<u64>) -> isize {
+/// it onto the monotonic clock instead of reusing `deadline`. `mask` is the
+/// waiter's bit set (all ones for FUTEX_WAIT).
+fn futex_wait_timed(uaddr: usize, val: u32, private: bool, deadline: u64, realtime: Option<u64>, mask: u32) -> isize {
     // A wall-clock deadline follows clock steps while parked.
-    let r = match realtime {
-        Some(rt) => sched::futex_wait_intr_realtime(uaddr, val, rt, private),
-        None => sched::futex_wait_intr(uaddr, val, Some(deadline), private),
-    };
+    let r = sched::futex_wait_bitset(uaddr, val, Some(deadline), realtime, private, mask);
     if r != sched::FUTEX_INTERRUPTED { return r; }
     sched::set_restart_block([RB_FUTEX, uaddr as u64, val as u64, private as u64, deadline,
-                              realtime.is_some() as u64, realtime.unwrap_or(0), 0]);
+                              realtime.is_some() as u64, realtime.unwrap_or(0), mask as u64]);
     ERESTART_RESTARTBLOCK
 }
+
+/// Is `uaddr` an address for a futex word? It has to be in user space even for a
+/// wake, which doesn't read it: the kernel's own futexes have keys as well. NULL is
+/// left to the access, since a private wake on it is no error.
+fn futex_word_ok(uaddr: usize) -> Result<(), isize> {
+    if uaddr & 3 != 0 { return Err(-22); }
+    if !ua::user_range_ok(uaddr, 4) { return Err(-14); }
+    Ok(())
+}
+
+/// How many waiters FUTEX_WAKE and its relatives release for the count `n`:
+/// Linux compares after each wake, so 0 and negative counts stand for one.
+fn futex_wake_count(n: u32) -> u32 { (n as i32).max(1) as u32 }
 
 fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: usize, val3: usize) -> isize {
     // Strip FUTEX_PRIVATE_FLAG (128) and FUTEX_CLOCK_REALTIME (256). The
@@ -6228,11 +6687,11 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
     // reuses freed ranges per address space two processes running the same
     // code lay their heaps out at the same addresses (lane vmreuse2).
     let private = op & FUTEX_PRIVATE_FLAG != 0;
+    if let Err(e) = futex_word_ok(uaddr) { return e; }
     match cmd {
-        // FUTEX_WAIT and FUTEX_WAIT_BITSET: the bitset form is only ever
-        // called with FUTEX_BITSET_MATCH_ANY by the libcs in this tree (musl,
-        // musl, Rust std), so the mask itself is not filtered on — the extra
-        // uaddr2/val3 args aren't even consulted for it.
+        // FUTEX_WAIT and FUTEX_WAIT_BITSET. The bitset form has a mask in
+        // val3 that FUTEX_WAKE_BITSET compares with its own; the libcs pass
+        // FUTEX_BITSET_MATCH_ANY, which waits exactly like FUTEX_WAIT.
         //
         // The two differ in what the timeout MEANS, and that difference is
         // load-bearing: FUTEX_WAIT takes a RELATIVE interval, FUTEX_WAIT_BITSET
@@ -6262,7 +6721,8 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
             // deliberately does NOT happen under the FUTEX_TABLE lock: the
             // read can take a demand-paging fault, and `handle_page_fault`
             // re-enters the scheduler.  See the sched::futex module docs.
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
+            let mask = if cmd == FUTEX_WAIT_BITSET { val3 as u32 } else { u32::MAX };
+            if mask == 0 { return -22; }
             // timeout_ptr is a `struct timespec`; NULL means no timeout (block
             // indefinitely). Converted to an absolute `monotonic_ns` deadline.
             let mut realtime = None;
@@ -6297,8 +6757,8 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
             // Timed, either form: EINTR if a handler runs, else a restart on
             // the same absolute deadline (a CLOCK_REALTIME BITSET one is
             // re-translated from the wall clock on the restart).
-            if let Some(d) = deadline { return futex_wait_timed(uaddr, val as u32, private, d, realtime); }
-            let r = sched::futex_wait_intr(uaddr, val as u32, deadline, private);
+            if let Some(d) = deadline { return futex_wait_timed(uaddr, val as u32, private, d, realtime, mask); }
+            let r = sched::futex_wait_bitset(uaddr, val as u32, None, None, private, mask);
             if r != sched::FUTEX_INTERRUPTED { return r; }
             // Released by a deliverable signal with no wake claimed
             // (futex_wait_intr decides that under the same FUTEX_TABLE hold
@@ -6321,12 +6781,56 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
         }
         1 => {
             // FUTEX_WAKE: wake up to `val` tasks sleeping on `uaddr`.
-            sched::futex_wake_keyed(uaddr, val as u32, private) as isize
+            sched::futex_wake_keyed(uaddr, futex_wake_count(val as u32), private)
+        }
+        10 => {
+            // FUTEX_WAKE_BITSET: only waiters whose mask meets val3.
+            if val3 as u32 == 0 { return -22; }
+            sched::futex_wake_bitset(uaddr, futex_wake_count(val as u32), private, val3 as u32)
+        }
+        5 => {
+            if let Err(e) = futex_word_ok(uaddr2) { return e; }
+            futex_wake_op(uaddr, uaddr2, val as u32, timeout_ptr as u32, val3 as u32, private)
+        }
+        11 => {
+            // FUTEX_WAIT_REQUEUE_PI: the timeout is absolute, as for
+            // FUTEX_WAIT_BITSET.
+            if let Err(e) = futex_word_ok(uaddr2) { return e; }
+            if uaddr == uaddr2 { return -22; }
+            let mut realtime = None;
+            let mut deadline = None;
+            if timeout_ptr != 0 {
+                let ns = match read_user_timespec(timeout_ptr) { Ok(n) => n, Err(e) => return e };
+                if op & FUTEX_CLOCK_REALTIME != 0 { realtime = Some(ns); }
+                let d = if realtime.is_some() { sched::realtime_to_monotonic_ns(ns) } else { ns };
+                if d <= monotonic_ns() {
+                    return match ua::load_user_u32(uaddr) { None => -14, Some(v) if v != val as u32 => -11, _ => -110 };
+                }
+                deadline = Some(d);
+            }
+            match sched::futex_wait_requeue_pi(uaddr, val as u32, deadline, realtime, private, uaddr2) {
+                sched::FUTEX_HANDOFF => 0,
+                sched::FUTEX_REQUEUED => match futex_lock_pi(uaddr2, private, deadline, false, true) {
+                    // Not restartable any more: the caller has to look at its condition again.
+                    ERESTARTSYS => -11,
+                    r => r,
+                },
+                // A plain wake, without the lock.
+                0 => -11,
+                sched::FUTEX_INTERRUPTED => ERESTARTSYS,
+                r => r,
+            }
+        }
+        12 => {
+            // FUTEX_CMP_REQUEUE_PI: wakes exactly one, moves up to val2 more.
+            if let Err(e) = futex_word_ok(uaddr2) { return e; }
+            if val as u32 != 1 || (timeout_ptr as i32) < 0 || uaddr == uaddr2 { return -22; }
+            futex_cmp_requeue_pi(uaddr, uaddr2, timeout_ptr as u32, val3 as u32, private)
         }
         3 | 4 => {
             // FUTEX_REQUEUE = 3, FUTEX_CMP_REQUEUE = 4
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
-            if !validate_user_ptr_aligned(uaddr2, 4, 4) { return -14; }
+            if let Err(e) = futex_word_ok(uaddr2) { return e; }
+            if (val as i32) < 0 || (timeout_ptr as i32) < 0 { return -22; }
             if cmd == 4 {
                 let current = match sched::uaccess::read_user::<u32>(uaddr) { Some(v) => v, None => return -14 };
                 if current != val3 as u32 {
@@ -6338,7 +6842,6 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
         // FUTEX_LOCK_PI = 6, FUTEX_UNLOCK_PI = 7, FUTEX_TRYLOCK_PI = 8,
         // FUTEX_LOCK_PI2 = 13: see futex_lock_pi.
         6 | 13 => {
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
             // LOCK_PI's timeout is an absolute CLOCK_REALTIME instant (the
             // flag is implied); LOCK_PI2's is CLOCK_MONOTONIC unless
             // FUTEX_CLOCK_REALTIME is passed.
@@ -6352,17 +6855,113 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
                     ns
                 })
             };
-            futex_lock_pi(uaddr, private, deadline, false)
+            futex_lock_pi(uaddr, private, deadline, false, false)
         }
         8 => {
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
-            futex_lock_pi(uaddr, private, None, true)
+            futex_lock_pi(uaddr, private, None, true, false)
         }
         7 => {
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
             futex_unlock_pi(uaddr, private)
         }
         _ => -38, // ENOSYS
+    }
+}
+
+/// FUTEX_WAKE_OP: change the word at `uaddr2` as `enc` says, wake up to `n`
+/// waiters of `uaddr`, and up to `n2` of `uaddr2` if the old value compares.
+///
+/// Linux holds both hash buckets over all of it. Here the change comes first
+/// and with no lock held; whoever waited before it is queued by then, so the
+/// same waiters are found.
+fn futex_wake_op(uaddr: usize, uaddr2: usize, n: u32, n2: u32, enc: u32, private: bool) -> isize {
+    // op:4 (bit 3: shift the operand), cmp:4, oparg:12 and cmparg:12, both signed.
+    let sext12 = |v: u32| ((v << 20) as i32) >> 20;
+    let mut arg = sext12(enc >> 12);
+    if enc >> 31 != 0 { arg = 1i32 << (arg & 31); }
+    // Bad addresses are reported before anything is changed.
+    if let Err(e) = sched::futex_key(uaddr, private) { return e; }
+    if let Err(e) = sched::futex_key(uaddr2, private) { return e; }
+    // Killed after the change and before the wakes, the caller would leave the
+    // waiters of another process asleep. The exchange has a bound, since the
+    // word can be changed all the time; outside of the section it goes on.
+    let mut tries = 0u32;
+    sched::ksync::must_finish_begin();
+    let r = loop {
+        if tries == 1 << 17 { break -11; }
+        tries += 1;
+        if tries % 128 == 0 {
+            sched::ksync::must_finish_end();
+            sched::kthread::cond_resched();
+            if sched::signal::stop_or_exit_pending() { return -11; }
+            sched::ksync::must_finish_begin();
+        }
+        let Some(old) = ua::load_user_u32(uaddr2) else { break -14 };
+        let new = match (enc >> 28) & 7 {
+            0 => arg as u32,
+            1 => old.wrapping_add(arg as u32),
+            2 => old | arg as u32,
+            3 => old & !(arg as u32),
+            4 => old ^ arg as u32,
+            _ => break -38,
+        };
+        match ua::cmpxchg_user_u32(uaddr2, old, new) {
+            None => break -14,
+            Some(seen) if seen == old => {}
+            Some(_) => continue,
+        }
+        break futex_wake_op_wakes(uaddr, uaddr2, n, n2, old as i32, enc, private);
+    };
+    sched::ksync::must_finish_end();
+    r
+}
+
+/// The second half of [`futex_wake_op`], with the word's `old` value.
+fn futex_wake_op_wakes(uaddr: usize, uaddr2: usize, n: u32, n2: u32, old: i32, enc: u32, private: bool) -> isize {
+    let cmparg = ((enc << 20) as i32) >> 20;
+    let hit = match (enc >> 24) & 15 {
+        0 => old == cmparg,
+        1 => old != cmparg,
+        2 => old < cmparg,
+        3 => old <= cmparg,
+        4 => old > cmparg,
+        5 => old >= cmparg,
+        _ => return -38,
+    };
+    let a = sched::futex_wake_keyed(uaddr, futex_wake_count(n), private);
+    if a < 0 || !hit { return a; }
+    let b = sched::futex_wake_keyed(uaddr2, futex_wake_count(n2), private);
+    if b < 0 { a } else { a + b }
+}
+
+/// futex_waitv(2): wait on up to 128 futexes at once. Returns the index of one
+/// that was woken; EAGAIN if a word doesn't have its expected value. The
+/// timeout is absolute on `clockid`.
+fn sys_futex_waitv(waiters: usize, nr: usize, flags: usize, timeout_ptr: usize, clockid: usize) -> isize {
+    const WAITV_MAX: usize = 128;
+    const FUTEX2_SIZE_U32: u32 = 2;
+    const FUTEX2_PRIVATE: u32 = 128;
+    let nr = nr as u32 as usize;
+    if flags as u32 != 0 || nr == 0 || nr > WAITV_MAX || waiters == 0 { return -22; }
+    let (mut deadline, mut realtime) = (None, None);
+    if timeout_ptr != 0 {
+        let clockid = clockid as i32;
+        if clockid != 0 && clockid != 1 { return -22; } // CLOCK_REALTIME, CLOCK_MONOTONIC
+        let ns = match read_user_timespec(timeout_ptr) { Ok(n) => n, Err(e) => return e };
+        if clockid == 0 { realtime = Some(ns); } else { deadline = Some(ns); }
+    }
+    let mut ents = [sched::WaitvEntry::EMPTY; WAITV_MAX];
+    for (i, e) in ents[..nr].iter_mut().enumerate() {
+        // struct futex_waitv { u64 val; u64 uaddr; u32 flags; u32 __reserved; }
+        let Some([val, uaddr, fl]) = ua::read_user::<[u64; 3]>(waiters + i * 24) else { return -14 };
+        // __reserved is the upper half. Only 32-bit words, no NUMA variant.
+        if fl >> 32 != 0 || fl as u32 & !FUTEX2_PRIVATE != FUTEX2_SIZE_U32 || val > u32::MAX as u64 { return -22; }
+        if uaddr & 3 != 0 { return -22; }
+        if !validate_user_buf(uaddr as usize, 4) { return -14; }
+        *e = sched::WaitvEntry::new(uaddr as usize, val as u32, fl as u32 & FUTEX2_PRIVATE != 0);
+    }
+    match sched::futex_wait_multiple(&mut ents[..nr], deadline, realtime) {
+        sched::FUTEX_INTERRUPTED => ERESTARTSYS,
+        r => r,
     }
 }
 
@@ -6397,10 +6996,12 @@ const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
 /// FUTEX_LOCK_PI / LOCK_PI2 (`try` = false) and FUTEX_TRYLOCK_PI (`try` =
 /// true). Returns 0 with the word = our TID (| FUTEX_WAITERS when others are
 /// still queued, | FUTEX_OWNER_DIED if it was set); EDEADLK if we already own
-/// it; ESRCH if the owner TID names no task; EAGAIN (trylock) when held;
+/// it; ESRCH if the owner TID names no task (or one that has ended) and nobody
+/// was waiting for it: a dead owner's lock goes to a waiter, with
+/// FUTEX_OWNER_DIED (`queued`: we have waited already); EAGAIN (trylock) when held;
 /// ETIMEDOUT at the deadline; a restartable interruption on a signal (musl
 /// retries EINTR itself).
-fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: bool) -> isize {
+fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: bool, mut queued: bool) -> isize {
     let ktid = current_pid() as u32;
     // The tid written to the word is the caller's own view (1 for a pid-ns init).
     let tid = sched::pidns::self_v(ktid);
@@ -6409,7 +7010,27 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
     let cas = |old: u32, new: u32| -> Result<bool, isize> {
         match ua::cmpxchg_user_u32(uaddr, old, new) { Some(s) => Ok(s == old), None => Err(-14) }
     };
+    // Take the word. Those who stay queued (FUTEX_WAITERS) wait for us then,
+    // which must be on record before a kill can end us.
+    let take = |old: u32, new: u32| -> Result<bool, isize> {
+        if new & FUTEX_WAITERS == 0 { return cas(old, new); }
+        let _end = sched::ksync::MustFinish::new();
+        let r = cas(old, new);
+        if r == Ok(true) { sched::futex_pi_taken(uaddr, private); }
+        r
+    };
+    // A locker that has waited stays in the queue until it returns: with the lock, or without it.
+    struct Leave(bool, usize, bool);
+    impl Drop for Leave { fn drop(&mut self) { if self.0 { sched::futex_pi_leave(self.1, self.2); } } }
+    let mut waited = Leave(queued, uaddr, private);
+    let mut rounds = 0u32;
     loop {
+        // The word can be changed all the time: stay interruptible.
+        rounds = rounds.wrapping_add(1);
+        if rounds % 128 == 0 {
+            sched::kthread::cond_resched();
+            if sched::has_deliverable_signal() || sched::signal::stop_or_exit_pending() { return ERESTARTSYS; }
+        }
         let w = match ua::load_user_u32(uaddr) { Some(v) => v, None => return -14 };
         let owner = w & FUTEX_TID_MASK;
         if owner == 0 {
@@ -6417,23 +7038,34 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
             // queued, so our unlock comes through the kernel and wakes them.
             let mut new = tid | (w & FUTEX_OWNER_DIED);
             if sched::futex_has_waiters(uaddr, private, ktid) { new |= FUTEX_WAITERS; }
-            match cas(w, new) { Ok(true) => return 0, Ok(false) => {}, Err(e) => return e }
+            match take(w, new) { Ok(true) => return 0, Ok(false) => {}, Err(e) => return e }
             continue;
         }
         if owner == tid { return -35; } // EDEADLK
         if try_only { return -11; }     // EWOULDBLOCK
         let owner_k = match sched::pidns::from_cur(owner) { Ok(k) => k, Err(e) => return e };
-        if !sched::futex_task_exists(owner_k) {
+        if !sched::futex_owner_alive(owner_k) {
             // The word was loaded before the lookup: the owner may have
             // unlocked and exited in between. ESRCH only if the word still
-            // names the dead owner (Linux); otherwise re-evaluate. Each
-            // retry needs another thread to have changed the word, so the
-            // loop progresses with them and cannot spin on a stable word.
-            match ua::load_user_u32(uaddr) {
-                Some(w2) if w2 != w => continue,
-                Some(_) => return -3, // ESRCH
-                None => return -14,
+            // names the dead owner, and with FUTEX_WAITERS set in it (Linux);
+            // otherwise re-evaluate. Each retry needs another thread to have
+            // changed the word, so the loop progresses with them and cannot
+            // spin on a stable word.
+            let marked = w | FUTEX_WAITERS;
+            match cas(w, marked) { Ok(true) => {}, Ok(false) => continue, Err(e) => return e }
+            // It died with waiters: one of them, or we, get the lock from it
+            // (Linux: exit_pi_state_list). Without any it is ESRCH.
+            // A waiter leaves the queue only after the word names it. So look at the word again after the queue:
+            // one may have got the lock since the exchange above.
+            if !queued && !sched::futex_pi_queued(uaddr, private, ktid) {
+                match ua::load_user_u32(uaddr) {
+                    None => return -14,
+                    Some(v) if v == marked => return -3,
+                    Some(_) => continue,
+                }
             }
+            let waiters = if sched::futex_has_waiters(uaddr, private, ktid) { FUTEX_WAITERS } else { 0 };
+            match take(marked, tid | FUTEX_OWNER_DIED | waiters) { Ok(true) => return 0, Ok(false) => continue, Err(e) => return e }
         }
         // Held: make the owner's unlock come to the kernel, then park
         // expecting exactly that word. FUTEX_WAITERS goes in BEFORE any
@@ -6448,16 +7080,71 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
         if let Some(d) = deadline {
             if monotonic_ns() >= d { return -110; } // ETIMEDOUT
         }
-        match sched::futex_wait_pi(uaddr, expected, deadline, private) {
+        let kept = core::mem::replace(&mut waited.0, true);
+        match sched::futex_wait_pi(uaddr, expected, deadline, private, owner_k, kept) {
             // FUTEX_UNLOCK_PI handed us the lock: the word is ours already.
             sched::FUTEX_HANDOFF => return 0,
-            // Woken by an unlock, or the word moved before we parked: retry.
-            0 | -11 => continue,
+            // Woken by an unlock or the end of the owner, or the word moved before we parked: retry.
+            0 => queued = true,
+            -11 => continue,
             sched::FUTEX_INTERRUPTED => return ERESTARTSYS,
             -110 => return -110,
             r => return r,
         }
     }
+}
+
+/// Make the owner of the PI lock word at `uaddr` unlock through the kernel.
+/// `Ok(false)`: nobody owns it. ESRCH if the owner's TID names no task, EAGAIN if
+/// the word kept changing.
+fn futex_pi_mark(uaddr: usize) -> Result<bool, isize> {
+    for _ in 0..128 {
+        let w = ua::load_user_u32(uaddr).ok_or(-14isize)?;
+        let owner = w & FUTEX_TID_MASK;
+        if owner == 0 { return Ok(false); }
+        if !sched::futex_owner_alive(sched::pidns::from_cur(owner)?) {
+            // As in futex_lock_pi: only if the word still names it, and marked.
+            if ua::cmpxchg_user_u32(uaddr, w, w | FUTEX_WAITERS).ok_or(-14isize)? == w { return Err(-3); }
+            continue;
+        }
+        if w & FUTEX_WAITERS != 0 { return Ok(true); }
+        if ua::cmpxchg_user_u32(uaddr, w, w | FUTEX_WAITERS).ok_or(-14isize)? == w { return Ok(true); }
+    }
+    Err(-11)
+}
+
+/// FUTEX_CMP_REQUEUE_PI: the waiters of FUTEX_WAIT_REQUEUE_PI on `uaddr` become
+/// lockers of the PI lock at `uaddr2`, so that each returns owning it, one after
+/// the other. Returns how many were moved.
+///
+/// The lock word can't be read under the futex table's lock, so it is looked at
+/// after the move: a held lock gets FUTEX_WAITERS, and its owner's unlock hands
+/// it to the first locker; for a free one the first locker is woken and takes
+/// it. An unlock that ran in between either found the moved waiters or wakes one
+/// of them after it has released the word (`sched::futex_unlock_pi`).
+fn futex_cmp_requeue_pi(uaddr: usize, uaddr2: usize, nr_requeue: u32, cmp: u32, private: bool) -> isize {
+    match ua::load_user_u32(uaddr) {
+        None => return -14,
+        Some(v) if v != cmp => return -11,
+        _ => {}
+    }
+    if !sched::futex_has_waiters(uaddr, private, 0) { return 0; }
+    // Errors of the lock word are reported before anybody is moved.
+    if let Err(e) = futex_pi_mark(uaddr2) { return e; }
+    // A kill between the move and the wake would leave the others asleep.
+    sched::ksync::must_finish_begin();
+    let (moved, err) = sched::futex_requeue_pi(uaddr, uaddr2, nr_requeue.saturating_add(1), private);
+    if moved > 0 {
+        let wake = match futex_pi_mark(uaddr2) {
+            Ok(true)  => 0,
+            Ok(false) => 1,
+            // Each of them gets the error from its own attempt to lock.
+            Err(_)    => u32::MAX,
+        };
+        if wake > 0 { sched::futex_wake_keyed(uaddr2, wake, private); }
+    }
+    sched::ksync::must_finish_end();
+    if err != 0 { err } else { moved as isize }
 }
 
 /// FUTEX_UNLOCK_PI: EPERM unless the caller owns the word; otherwise hand it
@@ -6476,23 +7163,19 @@ fn sys_arch_prctl(code: usize, addr: usize) -> isize {
         const ARCH_GET_FS: usize = 0x1003;
         const ARCH_GET_GS: usize = 0x1004;
         match code {
-            // A per-thread user GS base, restored on every return to user
-            // mode. wasm2c "segue" sandboxes (Firefox's RLBox libraries) put
+            // A per-thread user GS base. wasm2c "segue" sandboxes (Firefox's RLBox libraries) put
             // their memory base here and abort when this fails.
             ARCH_SET_GS => {
                 if addr >= 0x0000_8000_0000_0000 { return -1; } // EPERM: not a user address
-                sched::set_user_gs_base(addr as u64);
+                sched::context::set_current_gs_base(addr as u64);
                 0
             }
             ARCH_GET_GS => {
-                if !validate_user_ptr_aligned(addr, 8, 8) { return -14; }
-                let base = sched::get_user_gs_base();
-                let _ = sched::uaccess::write_user::<u64>(addr, base);
-                0
+                if sched::uaccess::write_user::<u64>(addr, sched::context::current_gs_base()) { 0 } else { -14 }
             }
             ARCH_SET_FS => {
-                set_fs_base(addr as u64);
-                // Immediately write to hardware for the current task.
+                // The register refuses a non-canonical address with #GP, here and at every switch back to the task.
+                if addr >= 0x0000_8000_0000_0000 { return -1; } // EPERM: not a user address
                 unsafe {
                     core::arch::asm!(
                         "wrfsbase {v}",
@@ -6503,10 +7186,7 @@ fn sys_arch_prctl(code: usize, addr: usize) -> isize {
                 0
             }
             ARCH_GET_FS => {
-                if !validate_user_ptr_aligned(addr, 8, 8) { return -14; }
-                let base = get_fs_base();
-                let _ = sched::uaccess::write_user::<u64>(addr, base);
-                0
+                if sched::uaccess::write_user::<u64>(addr, sched::context::current_tls_base()) { 0 } else { -14 }
             }
             _ => -22, // EINVAL
         }
@@ -6517,28 +7197,74 @@ fn sys_arch_prctl(code: usize, addr: usize) -> isize {
 
 // ── Memory stubs (Phase 6 will expand) ───────────────────────────────────────
 
+/// Join the equal VMAs of the caller in and beside `[start, end)`, in bounded holds.
+fn join_vmas(start: usize, end: usize) {
+    let mut at = Some(start);
+    while let Some(a) = at {
+        at = with_current_address_space_mut(|as_| as_.merge_anon_step(a, end)).flatten();
+        if at.is_some() { irq_window(); if sched::signal::fatal_signal_pending() { return; } }
+    }
+}
+
 fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
     if addr == 0 || len == 0 { return -22; }
     let a0 = addr & !(4096 - 1);
-    let e0 = a0.saturating_add((len + 4095) & !4095);
+    let mut e0 = a0.saturating_add((len + 4095) & !4095);
+    let (mut at, mut width) = (e0, usize::MAX);
+    let mut hole = false;
+    let data_lim = if prot & 2 != 0 { sched::current_rlimit(sched::task::RLIMIT_DATA) } else { sched::task::RLIM_INFINITY };
+    let mut join = None; // where to go on joining VMAs, once the pages are done
+    let (mut alone, mut gone) = (false, None); // see `protect_again`
     // One hold for the checks and the change: another thread may put a mapping with other limits there in between.
-    with_current_address_space_mut(|as_| {
+    let r = with_current_address_space_mut(|as_| {
+        // The change goes up to the first hole, which makes the answer ENOMEM. What is behind the hole isn't looked at.
+        let end = as_.mapped_until(a0, e0);
+        if end == a0 { return -12; }
         // PROT_EXEC on a mapping of a file from a noexec mount: EACCES (mmap itself says EPERM).
-        if prot & 4 != 0 && as_.range_noexec_mount(addr, len) { return -13; }
-        if prot & 2 != 0 && as_.range_nomaywrite(addr, len) { return -13; }
+        if prot & 4 != 0 && as_.range_noexec_mount(a0, end - a0) { return -13; }
+        if prot & 2 != 0 && as_.range_nomaywrite(a0, end - a0) { return -13; }
+        // Private pages that become writable count for RLIMIT_DATA.
+        if data_lim != sched::task::RLIM_INFINITY {
+            let new = as_.not_data_pages(a0, end);
+            if new != 0 && ((as_.mem_counters().data + new) as u64).saturating_mul(4096) > data_lim { return -12; }
+        }
         // A split that cannot get a VMA slot (table full / heap exhausted) is ENOMEM, reported before the protection changes.
-        if !as_.reserve_vma_slots(a0, e0) { return -12; }
-        if as_.mprotect(addr, len, prot as u32) { 0 } else { -22 } // EINVAL
-    }).unwrap_or(-1)
+        if !as_.reserve_vma_slots(a0, end) { return -12; }
+        if !as_.mprotect_begin(a0, end - a0, prot as u32) { return -22; } // EINVAL
+        hole = end < e0;
+        e0 = end;
+        at = as_.mprotect_pages(a0, e0, &mut width);
+        (alone, gone) = as_.protect_again(a0, e0);
+        if at >= e0 && !alone { join = as_.merge_anon_step(a0, e0); } // pieces an earlier mprotect cut may be equal again
+        0
+    }).unwrap_or(-1);
+    // A range with many resident pages, or many pieces, takes more holds.
+    while r == 0 && (at < e0 || join.is_some()) {
+        irq_window();
+        if sched::signal::fatal_signal_pending() { return -4; } // EINTR, never seen by user space
+        (at, join) = with_current_address_space_mut(|as_| {
+            if at >= e0 { return (e0, join.and_then(|j| as_.merge_anon_step(j, e0))); }
+            let next = as_.mprotect_pages(at, e0, &mut width);
+            (next, if next >= e0 && !alone { as_.merge_anon_step(a0, e0) } else { None })
+        }).unwrap_or((e0, None));
+    }
+    if let Some((s, e)) = gone { join_vmas(s, e); }
+    if r == 0 && hole { -12 } else { r }
 }
 
 /// `madvise(2)`. MADV_DONTNEED really drops the pages (see
-/// `AddressSpace::discard_range`); every other advice is a hint this kernel
-/// may ignore, MADV_FREE included (its contract allows the old data to stay).
+/// `AddressSpace::discard_range`). Advice without an implementation gets its
+/// answer from `abi_noop`: hints are accepted (MADV_FREE included, its contract
+/// allows the old data to stay), advice with a promised effect is EINVAL.
 fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
     const MADV_DONTNEED: usize = 4;
     const MADV_DONTFORK: usize = 10;
     const MADV_DOFORK: usize = 11;
+    // Linux looks at the advice before the range.
+    if !matches!(advice, 0..=2 | MADV_DONTNEED | MADV_DONTFORK | MADV_DOFORK) {
+        let r = abi_noop::madvise(advice);
+        return if r != 0 { r as isize } else if addr & 0xFFF != 0 { -22 } else { 0 };
+    }
     if addr & 0xFFF != 0 { return -22; } // EINVAL
     // Linux: a DONTFORK range is not inherited by the child, DOFORK restores it.
     if (advice == MADV_DONTFORK || advice == MADV_DOFORK) && len != 0 {
@@ -6555,12 +7281,26 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
             None    => -22,
         };
     }
-    if advice != MADV_DONTNEED || len == 0 { return 0; }
-    match with_current_address_space_mut(|as_| as_.discard_range(addr, len)) {
-        Some(true)  => 0,
-        Some(false) => -12, // ENOMEM: part of the range is not mapped
-        None        => -22,
+    if len == 0 { return 0; }
+    let Some(end) = len.checked_add(0xFFF).and_then(|l| addr.checked_add(l & !0xFFF)) else { return -22 };
+    // Bounded holds, as in `unmap_chunked`. A hole does not stop the call, it only makes the answer ENOMEM.
+    let (mut at, mut width, mut covered, mut root) = (addr, usize::MAX, None, 0usize);
+    while at < end {
+        let step = with_current_address_space_mut(|as_| {
+            root = as_.root();
+            if covered.is_none() { covered = Some(as_.covers(addr, end)); }
+            as_.drop_pages(at, end, &mut width, true)
+        });
+        let Some(next) = step else { return -22 };
+        at = next;
+        // After the last hold too: when the call returns no thread reaches the old pages.
+        mm::vmm::drain_deferred_own(root);
+        if at < end {
+            if sched::signal::fatal_signal_pending() { return -4; } // EINTR, never seen by user space
+            irq_window();
+        }
     }
+    if covered == Some(true) { 0 } else { -12 } // ENOMEM: part of the range is not mapped
 }
 
 /// `brk(2)` has no errno. Failure is "the returned break is not the one you
@@ -6580,6 +7320,17 @@ fn sys_brk(new_end: usize) -> isize {
                 let heap_over = lim != sched::task::RLIM_INFINITY
                     && (new_end - start) as u64 > lim;
                 if heap_over || !vm_limits_admit(grow, false) { return cur as isize; }
+            }
+        }
+    }
+    // A large shrink: what is above the new break goes in bounded holds first. The break itself moves last, so that until then
+    // nothing else is placed there.
+    if new_end != 0 {
+        if let Some((start, cur)) = with_current_address_space(|a| (a.heap_start, a.heap_end)) {
+            let page = mm::buddy::PAGE_SIZE;
+            let to = new_end.saturating_add(page - 1) & !(page - 1);
+            if start != 0 && new_end >= start && to < cur && cur - to > UNMAP_CHUNK_PAGES * page && !unmap_chunked(to, cur - to) {
+                return cur as isize;
             }
         }
     }
@@ -6652,7 +7403,10 @@ fn sys_mincore(addr: usize, length: usize, vec: usize) -> isize {
         }).unwrap_or(-12); // no current address space
         if r != 0 { return r; }
         done += n;
-        if done < pages { irq_window(); }
+        if done < pages {
+            irq_window();
+            if sched::signal::fatal_signal_pending() { return -4; } // EINTR, never seen by user space
+        }
     }
     let _ = end;
     0
@@ -6674,9 +7428,8 @@ const EXEC_ARG_MAX:   usize = USER_STACK_SIZE / 4;
 const MAX_ARG_STRLEN: usize = 32 * 4096;
 
 /// argv or envp as collected during execve, before the address space is
-/// replaced. Lives in a static (EXEC_ARGV/EXEC_ENVP) because
-/// replace_address_space never returns, so a local's heap would never be
-/// freed; `release` trims what a huge exec grew it to.
+/// replaced. One for each execve ([`ExecArgs`]): reading the strings faults
+/// user pages in, which can take as long as the file behind them.
 struct ExecStrBuf {
     data:    Vec<u8>,    // the strings, each NUL-terminated
     end:     usize,      // == data.len()
@@ -6693,6 +7446,17 @@ impl ExecStrBuf {
     /// Bytes this buffer will take on the new stack: strings plus pointers.
     fn footprint(&self) -> usize { self.end + self.count * core::mem::size_of::<usize>() }
 
+    /// Memory it takes, in bytes.
+    fn bytes(&self) -> usize {
+        self.data.capacity() + (self.offsets.capacity() + self.lengths.capacity()) * core::mem::size_of::<usize>()
+    }
+
+    /// Room for `n` more bytes and one more string.
+    fn room(&mut self, n: usize) -> bool {
+        self.data.try_reserve(n).is_ok() && self.offsets.try_reserve(1).is_ok() && self.lengths.try_reserve(1).is_ok()
+    }
+
+    /// The string from `start` on is complete ([`room`](Self::room) was made for it).
     fn commit(&mut self, start: usize) {
         self.offsets.push(start);
         self.lengths.push(self.data.len() - start - 1);
@@ -6702,7 +7466,7 @@ impl ExecStrBuf {
 
     /// Read one null-terminated C string from user-space `ptr` into the buffer.
     /// `budget` is what argv + envp may still take (see EXEC_ARG_MAX).
-    /// Err(-7) E2BIG when it does not fit, Err(-14) EFAULT on a bad pointer.
+    /// Err(-7) E2BIG when it does not fit, Err(-14) EFAULT on a bad pointer, Err(-12) ENOMEM.
     ///
     /// The user pointer is NEVER raw-dereferenced: each page-bounded chunk is
     /// first faulted in (`prefault_user`, backing a demand-paged .rodata/.data
@@ -6730,6 +7494,7 @@ impl ExecStrBuf {
                 as_.read_user_buf(read_from, &mut buf[..chunk])
             }).unwrap_or(false);
             if !ok { self.data.truncate(start); return Err(-14); }
+            if !self.room(chunk) { self.data.truncate(start); return Err(-12); }
             if let Some(z) = buf[..chunk].iter().position(|&b| b == 0) {
                 self.data.extend_from_slice(&buf[..=z]);
                 if self.data.len() - start + ptr_cost > budget {
@@ -6745,35 +7510,52 @@ impl ExecStrBuf {
 
     /// Append one string that already lives in kernel memory — the
     /// interpreter, its optional argument and the script path a `#!` line
-    /// puts in front of the caller's argv. Returns false when it does not fit.
-    fn push_bytes(&mut self, s: &[u8]) -> bool {
-        if s.len() >= MAX_ARG_STRLEN || self.footprint() + s.len() + 1 + 8 > EXEC_ARG_MAX { return false; }
+    /// puts in front of the caller's argv. E2BIG when it does not fit, ENOMEM.
+    fn push_bytes(&mut self, s: &[u8]) -> Result<(), isize> {
+        if s.len() >= MAX_ARG_STRLEN || self.footprint() + s.len() + 1 + 8 > EXEC_ARG_MAX { return Err(-7); }
+        if !self.room(s.len() + 1) { return Err(-12); }
         let start = self.data.len();
         self.data.extend_from_slice(s);
         self.data.push(0);
         self.commit(start);
-        true
-    }
-
-    fn reset(&mut self) {
-        self.data.clear(); self.offsets.clear(); self.lengths.clear();
-        self.end = 0; self.count = 0;
-    }
-
-    /// Empty the buffer and give back what an unusually large exec grew it
-    /// to; the common few-KiB case keeps its allocation.
-    fn release(&mut self) {
-        self.reset();
-        if self.data.capacity() > 64 * 1024 { self.data = Vec::new(); }
-        if self.offsets.capacity() > 1024 { self.offsets = Vec::new(); self.lengths = Vec::new(); }
+        Ok(())
     }
 }
 
-/// A sleeping lock (lane fsio): argv/envp collection prefaults user pages,
-/// and a fault on an absent demand-paged page reads the file through the
-/// sleeping `F2FS_MOUNTS`; a spinlock held across that park would leave
-/// every other execve spinning with IRQs masked.
-static EXEC_ARGV: sched::ksync::KMutex<ExecStrBuf> = sched::ksync::KMutex::new(ExecStrBuf::new());
+/// The argument and environment strings of one execve. No lock: another
+/// execve never waits for the faults of this one. The memory counts as
+/// anonymous pages of the caller until the new image has them (Linux
+/// `acct_arg_size`). A kill of the thread group is taken after the drop,
+/// because a task ended while it waits for a page would free none of it;
+/// the wait itself ends with the kill. Drop it before the address space is
+/// replaced, which never returns.
+struct ExecArgs { argv: ExecStrBuf, envp: ExecStrBuf, pages: usize }
+
+impl ExecArgs {
+    fn new() -> Self {
+        sched::ksync::must_finish_begin();
+        Self { argv: ExecStrBuf::new(), envp: ExecStrBuf::new(), pages: 0 }
+    }
+
+    /// Bring the caller's count up to date.
+    fn account(&mut self) {
+        let now = (self.argv.bytes() + self.envp.bytes()).div_ceil(mm::buddy::PAGE_SIZE);
+        if now > self.pages {
+            let more = now - self.pages;
+            if with_current_address_space(|a| { a.arg_pages.fetch_add(more, Ordering::Relaxed); }).is_some() { self.pages = now; }
+        }
+    }
+}
+
+impl Drop for ExecArgs {
+    fn drop(&mut self) {
+        let n = self.pages;
+        if n != 0 { with_current_address_space(|a| { a.arg_pages.fetch_sub(n, Ordering::Relaxed); }); }
+        self.argv = ExecStrBuf::new();
+        self.envp = ExecStrBuf::new();
+        sched::ksync::must_finish_end();
+    }
+}
 
 // ── `#!` scripts (Linux binfmt_script) ───────────────────────────────────────
 
@@ -6881,7 +7663,10 @@ impl ExecProbe {
             if p.honoured { return Err(-13); }
             let kp = KPath::resolved(path.as_bytes());
             let mut pst = [0u8; STAT_SIZE];
-            let m = make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, pst.as_mut_ptr() as u64]);
+            let m = match proc_own_file_fd(path.as_bytes()) {
+                Some(h) => make_vfs_msg(vfs::VFS_FSTAT, &[h as u64, pst.as_mut_ptr() as u64]),
+                None => make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, pst.as_mut_ptr() as u64]),
+            };
             let r = vfs_reply_val(&vfs::handle(&m, pid));
             if r < 0 { return Err(errno(r)); }
             if stat_ident(&pst).2 & S_IFMT_X != S_IFREG_X { return Err(-13); }
@@ -6897,6 +7682,22 @@ impl ExecProbe {
         if fd < 0 { return Err(errno(fd)); }
         p.fd = fd as usize;
         p.load(fallback_ident)
+    }
+    /// The path of the held file: to show, not to open.
+    fn name(&self) -> KPath {
+        let host = open_host_path(self.key, self.fd).unwrap_or_else(|| b"/".to_vec());
+        let at = FdPlace { pid: self.key, fd: usize::MAX, kind: vfs::vfs_get_node_kind(self.key, self.fd), host: None, mnt: vfs::fd_mnt_rec(self.key, self.fd) };
+        let mns = sched::current_mntns();
+        if mns != 0 {
+            if let Ok(o) = vfs::outside_object(&host, Some(vfs::read_stat_id(self.st.as_ptr() as usize))) {
+                let mut kp = KPath::raw(&o);
+                kp.set_outside(Some(&at), vfs::mnt::Outside::object(&o));
+                return kp;
+            }
+        }
+        let mut kp = KPath::raw(&host);
+        kp.set_via(at.via(mns, None));
+        kp
     }
     /// The rest of an open: a regular file, the one that `ident` describes if given; stat and the first bytes.
     fn load(self, ident: Option<(u64, u64, u32, u32, u32)>) -> Result<ExecProbe, isize> {
@@ -6920,17 +7721,45 @@ impl Drop for ExecProbe {
     }
 }
 
+/// Keeps a file the calling thread's exec loads from being opened for writing (ETXTBSY), until this is dropped or, for the
+/// program, until the process that runs it takes over (`sched::set_exe_path_of`). The hold itself is in the thread's
+/// `Task`: an exec whose process ends meanwhile never drops its locals.
+struct ExecText(usize);
+impl ExecText {
+    /// Hold `p`'s file; an error if somebody has it open for writing.
+    fn hold(&self, p: &ExecProbe) -> Result<(), isize> {
+        // The hold is nobody's until the `Task` has it: a kill waits that long.
+        sched::ksync::must_finish_begin();
+        let held = vfs::exec_text_hold(p.key, p.fd).map(|t| sched::exec_text_set(self.0, t));
+        sched::ksync::must_finish_end();
+        held?;
+        if vfs::exec_text_busy(p.key, p.fd) { return Err(-26); } // ETXTBSY
+        Ok(())
+    }
+}
+impl Drop for ExecText { fn drop(&mut self) { sched::exec_text_set(self.0, None); } }
+
 /// Open the ELF interpreter (PT_INTERP) `path`, the backing path of `kp`, with the checks of the program itself, as
 /// Linux does (`open_exec`): the caller may execute it, and its mount is not noexec. The probe is what gets mapped.
-fn open_elf_interp(kp: &KPath, path: &str, pid: u32) -> Result<ExecProbe, isize> {
-    if vfs::path_on_noexec_mount(kp.bytes()) { return Err(-13); }
+fn open_elf_interp(kp: &KPath, path: &str, pid: u32, text: &ExecText) -> Result<ExecProbe, isize> {
+    if path_noexec(kp) { return Err(-13); }
     let perm = exec_permitted(kp, pid);
     if perm != 0 { return Err(perm); }
     let mut p = ExecProbe::open(path, pid).map_err(|e| if e == 0 { -2 } else { e })?;
-    if held_mount(&p).0 { return Err(-13); }
+    if held_mount(&p, kp).0 { return Err(-13); }
     let perm = held_exec_perm(&mut p, pid);
     if perm != 0 { return Err(perm); }
+    text.hold(&p)?;
     Ok(p)
+}
+
+/// The errno of an ELF interpreter that does not load: ELIBBAD, or EIO when it is shorter than an ELF header, as on Linux.
+fn interp_errno(e: elf::ElfError) -> isize {
+    match e {
+        elf::ElfError::TooShort => -5,
+        elf::ElfError::MappingFailed => -12,
+        _ => -80,
+    }
 }
 
 /// Execute permission of the caller on the HELD inode (mode, owner, group, the
@@ -6962,24 +7791,50 @@ fn held_inode_perm(p: &mut ExecProbe, pid: u32) -> isize {
         Err(e) => e,
     }
 }
-/// Host path of the held file (VFS_FD_PATH through the private table): where the open actually landed, symlinks
-/// resolved.
-fn held_host_path(p: &ExecProbe) -> Option<alloc::vec::Vec<u8>> {
+/// Host path of the file `fd` of table `key` (VFS_FD_PATH): where the open actually landed, symlinks resolved.
+fn open_host_path(key: u32, fd: usize) -> Option<alloc::vec::Vec<u8>> {
     let mut out = try_zeroed(HOST_PATH_MAX)?;
-    let msg = make_vfs_msg(vfs::VFS_FD_PATH, &[p.fd as u64, out.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
-    let n = vfs_reply_val(&vfs::handle(&msg, p.key));
+    let msg = make_vfs_msg(vfs::VFS_FD_PATH, &[fd as u64, out.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
+    let n = vfs_reply_val(&vfs::handle(&msg, key));
     if n <= 0 || n as usize > HOST_PATH_MAX || out[0] != b'/' { return None; }
     out.truncate(n as usize);
     Some(out)
 }
-/// (noexec, nosuid) of the mount the held file is on, symlinks resolved (Linux `path_noexec`, `mnt_may_suid` on the final
-/// file): the one it was opened through, and the one its path is on. A file without a path counts as nosuid.
-fn held_mount(p: &ExecProbe) -> (bool, bool) {
-    let (noexec, nosuid) = mnt_exec_flags(vfs::fd_mnt_rec(p.key, p.fd));
-    match held_host_path(p) {
-        Some(h) => (noexec || vfs::path_on_noexec_mount(&h), nosuid || vfs::path_on_nosuid_mount(&h)),
-        None => (noexec, true),
+/// (noexec, nosuid) of the mount the held file is on (Linux `path_noexec`, `mnt_may_suid` on the final file): the one it was
+/// opened through, and the file system itself, whatever became of its name. `kp` is the path it was opened by: it says the
+/// mount when the open recorded none. A file on no mount (a memfd) counts as nosuid.
+fn held_mount(p: &ExecProbe, kp: &KPath) -> (bool, bool) {
+    let rec = vfs::fd_mnt_rec(p.key, p.fd);
+    let (noexec, nosuid) = mnt_exec_flags(rec);
+    let own = vfs::fd_mount_flags(p.key, p.fd);
+    let nosuid = nosuid || own & vfs::mnt::MNT_NOSUID != 0;
+    // A bind or alias mount of namespace 0 decides about noexec alone.
+    match kp.mnt0.filter(|m| rec.is_none() && open_host_path(p.key, p.fd).map_or(false, |h| vfs::alias::holds_landed(m.0, kp.bytes(), &h))) {
+        Some((id, fl)) => (fl & vfs::mnt::MNT_NOEXEC != 0, nosuid || vfs::alias::is_gen(id) && !vfs::alias::honours_suid(id)),
+        None => (noexec || own & vfs::mnt::MNT_NOEXEC != 0, nosuid),
     }
+}
+/// The mount of a program image for [`MapVia`]: what the open of `fd` of table `key` recorded, else what the path `kp` says.
+fn exec_mnt(key: u32, fd: usize, kp: &KPath) -> (u16, u32) {
+    if let Some(m) = vfs::fd_mnt_rec(key, fd) { return if m.1 == vfs::MNT_GONE.1 { (0, 0) } else { (m.0, m.1) }; }
+    match kp.mnt0 {
+        Some((id, _)) if vfs::alias::is_gen(id) && open_host_path(key, fd).map_or(false, |h| vfs::alias::holds_landed(id, kp.bytes(), &h)) => (u16::MAX, id),
+        None if kp.mnt_id != 0 => (sched::current_mntns(), kp.mnt_id),
+        _ => (0, 0),
+    }
+}
+/// MNT_NOEXEC on a mount `kp` goes through.
+fn path_noexec(kp: &KPath) -> bool {
+    // The file's mount (mount namespaces other than the host's).
+    if mnt_exec_flags(kp.via).0 || kp.mnt_id != 0 && vfs::mnt::flags_of(kp.tree().0, kp.mnt_id) & vfs::mnt::MNT_NOEXEC != 0 { return true; }
+    // A path below a dirfd hidden from this namespace keeps its originating mount's flags.
+    if kp.ctx_pid != 0 {
+        if let Some(cx) = vfs::mnt::callctx_get(kp.ctx_pid, kp.ptr()) {
+            if cx.hidden_flags.map_or(false, |f| f & vfs::mnt::MNT_NOEXEC != 0) { return true; }
+        }
+    }
+    // A bind mount or a further mount of a volume has its own answer.
+    match kp.mnt0 { Some((_, fl)) => fl & vfs::mnt::MNT_NOEXEC != 0, None => vfs::path_on_noexec_mount(kp.bytes()) }
 }
 /// The held inode is the one `kp` names now (st_dev + st_ino of a path stat as the caller).
 fn held_is_path(p: &ExecProbe, kp: &KPath, pid: u32) -> bool {
@@ -7057,26 +7912,19 @@ fn parse_shebang(buf: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
 /// binary; here it is applied to `#!` scripts, whose exec bit is the only
 /// thing that distinguishes a program from a data file the interpreter
 /// would otherwise happily run.
-/// The execute-permission gate for execve: `access(X_OK)` on the file, as the
-/// caller (owner/group/other bits, a stored ACL, supplementary groups; root
+/// The execute-permission gate for execve: `faccessat2(X_OK, AT_EACCESS)` on the file, as the
+/// caller with its file system ids (owner/group/other bits, a stored ACL, supplementary groups; root
 /// still needs at least one x bit). Used for the `#!` script and, since the
 /// ELF loader never asked, for the final binary as well — a 0644 ELF used to
 /// exec fine for anyone who could read it. A filesystem that cannot answer
 /// (ENOSYS: the initrd) falls back to the stat mode bits.
 fn exec_permitted(kp: &KPath, pid: u32) -> isize {
     const X_OK: u64 = 1;
-    // MS_NOEXEC on the file's mount (mount namespaces other than the host's).
-    if mnt_exec_flags(kp.via).0 || kp.mnt_id != 0 && vfs::mnt::flags_of(kp.tree(), kp.mnt_id) & vfs::mnt::MNT_NOEXEC != 0 { return -13; }
-    // A path below a dirfd hidden from this namespace keeps its originating mount's flags.
-    if kp.ctx_pid != 0 {
-        if let Some(cx) = vfs::mnt::callctx_get(kp.ctx_pid, kp.ptr()) {
-            if cx.hidden_flags.map_or(false, |f| f & vfs::mnt::MNT_NOEXEC != 0) { return -13; }
-        }
-    }
-    let amsg = make_vfs_msg(vfs::VFS_ACCESS, &[kp.ptr() as u64, X_OK]);
+    if path_noexec(kp) { return -13; }
+    let amsg = make_vfs_msg(vfs::VFS_ACCESS, &[kp.ptr() as u64, X_OK, 1 /* not the real ids */]);
     let ar = vfs_reply_val(&vfs::handle(&amsg, pid));
     // Only a refusal is an answer: a missing file (ENOENT) or a filesystem
-    // that cannot say (ENOSYS) leaves the loader to report its own errno.
+    // that cannot say (ENOSYS) leaves the open to report its own errno.
     if ar != -38 { return if ar == -13 { -13 } else { 0 }; }
     let mut stat_buf = [0u8; STAT_SIZE];
     let msg = make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, stat_buf.as_mut_ptr() as u64]);
@@ -7088,7 +7936,7 @@ fn exec_permitted(kp: &KPath, pid: u32) -> isize {
 fn path_ignores_setid(kp: &KPath) -> bool {
     let mut crossed = false;
     let _ = backing_walk(kp.ns_bytes(), &mut crossed);
-    crossed || mnt_exec_flags(kp.via).1 || kp.tree() != sched::current_mntns() || vfs::path_on_nosuid_mount(kp.bytes())
+    crossed || mnt_exec_flags(kp.via).1 || kp.tree().0 != sched::current_mntns() || vfs::path_on_nosuid_mount(kp.bytes())
 }
 
 /// The ids a set-user-ID / set-group-ID file grants on exec, unless its mount is nosuid (`path_ignores_setid`): `(Some(owner),
@@ -7132,8 +7980,6 @@ fn exec_setid(kp: &KPath, pid: u32, fst: Option<&[u8; STAT_SIZE]>) -> (Option<u3
 fn setid_unsafe_share(su: Option<u32>, sg: Option<u32>) -> bool {
     (su.is_some() || sg.is_some()) && sched::fs_shared_outside_group() && !sched::caps::ns_capable(7)
 }
-
-static EXEC_ENVP: sched::ksync::KMutex<ExecStrBuf> = sched::ksync::KMutex::new(ExecStrBuf::new());
 
 /// sys_execve(path_ptr, argv_ptr, envp_ptr) — Phase 3 ABI (VFS path lookup).
 ///
@@ -7221,51 +8067,28 @@ fn exec_header_held(key: u32, fd: usize, tmp: bool, first: &[u8]) -> Option<allo
     Some(hdr)
 }
 
-/// Read all of an open fd (closed on return). The eager exec image comes from
-/// here so set-id stays bound to the inode the fd names.
-fn read_fd_whole(fd_usize: usize) -> Option<alloc::vec::Vec<u8>> {
-    let size = sys_lseek(fd_usize, 0, 2 /* SEEK_END */);
-    if size < 0 {
-        let _ = sys_close(fd_usize);
-        return None;
-    }
-    let size_usize = size as usize;
-    // The eager whole-file read trusts the size the filesystem reports; a FUSE daemon can claim
-    // anything. Beyond EAGER_READ_MAX (1 GiB) or when the allocation fails the read is refused
-    // (None: the exec falls through to its error path) instead of aborting on OOM.
-    const EAGER_READ_MAX: usize = 1 << 30;
-    let mut buf = alloc::vec::Vec::<u8>::new();
-    if size_usize > EAGER_READ_MAX || buf.try_reserve_exact(size_usize).is_err() {
-        let _ = sys_close(fd_usize);
-        return None;
-    }
-    buf.resize(size_usize, 0);
-    let _ = sys_lseek(fd_usize, 0, 0 /* SEEK_SET */);
-
-    let mut total_read = 0;
-    while total_read < size_usize {
-        let r = sys_read_impl(fd_usize, buf.as_mut_ptr().wrapping_add(total_read) as usize, size_usize - total_read, true);
-        if r <= 0 {
-            let _ = sys_close(fd_usize);
-            return None;
-        }
-        total_read += r as usize;
-    }
-    
-    let _ = sys_close(fd_usize);
-    Some(buf)
-}
-
 /// The dynamic interpreter held as `p`, for demand paging: its ELF headers, and a
 /// private-mmap registry cap (one reference, the caller's) naming its inode.
 /// None when its mount cannot do that (or the registry is full): the caller
 /// falls back to the eager loader.
-fn interp_lazy(p: &ExecProbe) -> Option<(usize, alloc::vec::Vec<u8>)> {
+/// The reference to the registry entry stays in the `Task`, for [`ExecParked::back`]: the caller has the image there.
+fn interp_lazy(p: &ExecProbe, kp: &KPath) -> Option<(usize, alloc::vec::Vec<u8>)> {
     let Some(vfs::VnodeKind::MountedFile { port, file_id }) = vfs::vfs_get_node_kind(p.key, p.fd) else { return None };
-    if !fscore::fast::can_exec(port) { return None; }
+    if !exec_lazy_ok(port, file_id as u64) { return None; }
     let hdr = exec_header_held(p.key, p.fd, false, &p.buf)?;
     let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
-    Some((mmap_file_register(port, sb, ino)?, hdr))
+    let via = MapVia { mnt: exec_mnt(p.key, p.fd, kp), port };
+    let stay = sched::ksync::must_finish();
+    let cap = mmap_file_register(port, sb, ino, via)?;
+    drop(exec_file_swap(Some(sched::TaskKept::new(|cap, _| exec_file_release(cap as usize), cap as u64, 0))));
+    drop(stay);
+    // A remote file's mappings need an open handle of their own.
+    if fscore::fast::remote(port) && !mmap_file_hold(cap, port, file_id as u64, p.pid, 0, false) {
+        let _stay = sched::ksync::must_finish();
+        drop(exec_file_swap(None));
+        return None;
+    }
+    Some((cap, hdr))
 }
 
 /// A host-absolute *namespace* path as the calling task sees it: the chroot
@@ -7288,7 +8111,7 @@ fn sys_execve(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> isize {
     // execve follows a final /proc magic link like open does:
     // `execv("/proc/self/exe")` re-runs the binary itself (and fd/N of a
     // mounted file runs that file) instead of failing on the link.
-    let kpath = match follow_magic_final(kpath) { Ok(p) => p, Err(e) => return e };
+    let kpath = match follow_magic_final_open(kpath) { Ok(p) => p, Err(e) => return e };
     sys_execve_kp(kpath, (AT_FDCWD, path_ptr), argv_ptr, envp_ptr, false)
 }
 
@@ -7316,14 +8139,11 @@ fn sys_execveat(dirfd: usize, path_ptr: usize, argv_ptr: usize, envp_ptr: usize,
         const F_GETFD: usize = 1;
         let cloexec = sys_fcntl(fd_handle(dirfd), F_GETFD, 0);
         if cloexec < 0 { return -9; } // EBADF
-        // A tmpfs inode (a memfd is nameless; its path may be a stale
-        // pool path) is exec'd through the VFS' by-identity route.
+        // An inode of tmpfs (a memfd is nameless; its path may be a stale
+        // pool path) or a mounted filesystem is exec'd through the VFS'
+        // by-identity route.
         let at = FdPlace::of(dirfd);
-        let by_id = match at.kind {
-            Some(vfs::VnodeKind::TmpFile { .. }) => true,
-            Some(vfs::VnodeKind::MountedFile { port, file_id }) => fscore::fast::memfd_name(port, file_id as u64).is_some(),
-            _ => false,
-        };
+        let by_id = matches!(at.kind, Some(vfs::VnodeKind::TmpFile { .. } | vfs::VnodeKind::MountedFile { .. }));
         let kp = if by_id {
             let mut kp = KPath::raw(alloc::format!("/proc/self/fd/{}", dirfd).as_bytes());
             kp.set_via(at.unrecorded());
@@ -7341,11 +8161,11 @@ fn sys_execveat(dirfd: usize, path_ptr: usize, argv_ptr: usize, envp_ptr: usize,
         let link = if kp.outside {
             let mut b = [0u8; 8];
             vfs_reply_val(&vfs::handle(&make_vfs_msg(vfs::VFS_READLINK, &[kp.ptr() as u64, b.as_mut_ptr() as u64, 8]), current_pid())) >= 0
-        } else { ns_readlink(kp.ns_bytes()).is_ok() };
+        } else { ns_readlink(kp.ns_bytes(), false).is_ok() };
         if link { return -40; }
         return sys_execve_kp(kp, (dirfd, path_ptr), argv_ptr, envp_ptr, false);
     }
-    let kp = match follow_magic_final(kp) { Ok(p) => p, Err(e) => return e };
+    let kp = match follow_magic_final_open(kp) { Ok(p) => p, Err(e) => return e };
     sys_execve_kp(kp, (dirfd, path_ptr), argv_ptr, envp_ptr, false)
 }
 
@@ -7372,7 +8192,7 @@ fn ns_follow_links(kp: KPath) -> Result<KPath, isize> { ns_follow_links_ex(kp, t
 /// (AF_UNIX bind names the socket node itself).
 fn ns_follow_links_ex(kp: KPath, follow: bool) -> Result<KPath, isize> {
     let cur = sched::current_mntns();
-    let mns = kp.tree();
+    let (mns, foreign) = kp.tree();
     if kp.outside {
         let Some(cx) = vfs::mnt::callctx_get(kp.ctx_pid, kp.ptr()) else { return Err(-2) };
         let Some(o) = cx.out.clone() else { return Err(-2) };
@@ -7387,7 +8207,7 @@ fn ns_follow_links_ex(kp: KPath, follow: bool) -> Result<KPath, isize> {
         })?);
     }
     if mns == 0 { return Ok(kp); }
-    let nsb = match kp.ns.as_ref() { Some(n) => n.clone(), None => return Ok(kp) };
+    let nsb = match foreign.or_else(|| kp.ns.clone()) { Some(n) => n, None => return Ok(kp) };
     match vfs::ns_resolve_links(mns, &nsb, follow) {
         Ok(Some((end, nsp, _, _))) if nsp != nsb || end != mns => {
             let mut k = if end == cur { KPath::from_ns(nsp)? } else { KPath::from_ns_mnt(nsp, end)? };
@@ -7402,8 +8222,21 @@ fn ns_follow_links_ex(kp: KPath, follow: bool) -> Result<KPath, isize> {
 
 fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: usize, fd_cloexec: bool) -> isize {
     sched::prof::stamp(21);
-    let mut kpath = match ns_follow_links(kpath) { Ok(k) => k, Err(e) => return e };
     let pid = current_pid();
+    // The file of a descriptor is opened at once, by handle; its name is only what /proc/<pid>/exe shows.
+    let mut by_fd: Option<ExecProbe> = None;
+    let link = match proc_own_mounted_fd(kpath.bytes()) {
+        Some(fd) => alloc::format!("/proc/self/fd/{}", fd),
+        None => alloc::string::String::new(),
+    };
+    let own = !link.is_empty();
+    let mut kpath = if own {
+        match ExecProbe::open(&link, pid) {
+            Ok(p) => { let k = p.name(); by_fd = Some(p); k }
+            Err(0) => return -2,
+            Err(e) => return e,
+        }
+    } else { match ns_follow_links(kpath) { Ok(k) => k, Err(e) => return e } };
     // A memfd image stays the task's /proc/self/exe past the close-on-exec
     // sweep: pin it now (dropped again on any early return).
     let mut memfd_ref = match proc_own_fd(kpath.bytes()) {
@@ -7412,7 +8245,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     };
 
     // MS_NOEXEC (Linux `path_noexec`): the file named, script or binary.
-    if vfs::path_on_noexec_mount(kpath.bytes()) { return -13; } // EACCES
+    if path_noexec(&kpath) { return -13; } // EACCES
     // FAN_OPEN_EXEC_PERM listeners may veto the exec (FAN_DENY / FAN_DENY_ERRNO).
     { let fr = vfs::fan_exec_perm(kpath.bytes()); if fr != 0 { return fr as isize; } }
 
@@ -7432,30 +8265,39 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // The program's mount, and whether it ignores set-ID bits.
     let mut nosuid = false;
     let mut exe_mnt: Option<vfs::MntRec> = None;
+    let text = ExecText(sched::EXEC_PROGRAM);
     loop {
         let cur = match core::str::from_utf8(kpath.bytes()) {
             Ok(s) => s,
             Err(_) => return -2,
         };
-        // Path search + ACLs, as the caller; the held inode is checked below.
-        { let perm = exec_permitted(&kpath, pid); if perm != 0 { return perm; } }
-        let mut p = match ExecProbe::open(cur, pid) {
-            Ok(p) => p,
-            Err(0) => break, // no such file: the initrd is asked below
-            Err(e) => return e,
+        let mut p = match by_fd.take() {
+            Some(p) => p,
+            None => {
+                // Path search + ACLs, as the caller; the held inode is checked below.
+                { let perm = exec_permitted(&kpath, pid); if perm != 0 { return perm; } }
+                match ExecProbe::open(cur, pid) {
+                    Ok(p) => p,
+                    Err(0) => break, // no such file: the initrd is asked below
+                    Err(e) => return e,
+                }
+            }
         };
         // The mount the held file is on (a file or directory symlink into one is not caught by the path).
-        let (noexec, held_nosuid) = held_mount(&p);
+        let (noexec, held_nosuid) = held_mount(&p, &kpath);
         if noexec { return -13; } // EACCES
-        if p.buf.len() < 2 || &p.buf[..2] != b"#!" { nosuid = held_nosuid; exe_mnt = vfs::fd_mnt_rec(p.key, p.fd); probe = Some(p); break; }
-        // A script: its fd is not needed again, only its first line.
+        // Script, binary or interpreter: not while somebody has it open for writing.
         let perm = held_exec_perm(&mut p, pid);
+        if perm != 0 { return perm; }
+        if let Err(e) = text.hold(&p) { return e; }
+        if p.buf.len() < 2 || &p.buf[..2] != b"#!" { nosuid = held_nosuid; exe_mnt = vfs::fd_mnt_rec(p.key, p.fd); probe = Some(p); break; }
+        sched::exec_text_set(sched::EXEC_PROGRAM, None); // the interpreter runs, not the script
+        // A script: its fd is not needed again, only its first line.
         let head = &p.buf[..p.buf.len().min(SHEBANG_BUF)];
         if fd_cloexec && depth == 0 { return -2; } // ENOENT, as Linux
         if depth >= SHEBANG_MAX_DEPTH { return -40; } // ELOOP
-        if perm != 0 { return perm; }
         // ...and a `#!` interpreter on a noexec mount is refused too.
-        if vfs::path_on_noexec_mount(kpath.bytes()) { return -13; } // EACCES
+        if path_noexec(&kpath) { return -13; } // EACCES
         let (interp, iarg) = match parse_shebang(head) {
             Some(x) => x,
             None => return -8, // ENOEXEC
@@ -7467,7 +8309,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         // chrooted caller must get the jail-relative form, or the interpreter
         // re-resolves "<root>/<root>/script" and fails with ENOENT.
         // A path outside the caller's tree has no name there: the one of the call then.
-        next.push(if depth > 0 || (kpath.in_own_tree() && kpath.below_root()) { jail_relative(kpath.ns_bytes()) } else {
+        // Nor by a name when a descriptor led to it: that may be another file's by the time the interpreter opens it.
+        next.push(if depth > 0 || (!own && kpath.in_own_tree() && kpath.below_root()) { jail_relative(kpath.ns_bytes()) } else {
             match script_name(at.0, at.1) { Ok(n) => n, Err(e) => return e }
         });
         // The previous level's interpreter name (head_args[0]) is the file we
@@ -7482,23 +8325,19 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         depth += 1;
     }
     let script = !head_args.is_empty();
+    // What is loaded was opened by its descriptor.
+    let own = own && !script;
 
     // The binary itself (or the script's interpreter) needs execute permission:
     // the path was checked before the open (a missing file still reports ENOENT,
-    // exec_permitted only rules when the file exists); the inode actually held,
-    // whose set-id bits count and which is loaded, is checked here.
-    {
-        if vfs::path_on_noexec_mount(kpath.bytes()) { return -13; } // EACCES
-        if let Some(p) = probe.as_mut() {
-            let perm = held_exec_perm(p, pid);
-            if perm != 0 { return perm; }
-        }
-    }
+    // exec_permitted only rules when the file exists), and the loop above checked
+    // the inode actually held, whose set-id bits count and which is loaded.
+    if vfs::path_on_noexec_mount(kpath.bytes()) { return -13; } // EACCES
     // Set-user-ID / set-group-ID (Linux `bprm_fill_uid`): taken from the
     // file actually loaded (the held inode), the interpreter of a `#!` script,
     // never the script itself. Applied past the point of no return below.
-    nosuid |= path_ignores_setid(&kpath);
-    let exe_mnt = exe_mnt.or_else(|| kpath.mnt()).or(if nosuid { Some(MNT_GONE) } else { None });
+    nosuid |= !own && path_ignores_setid(&kpath);
+    let mut exe_mnt = exe_mnt.or_else(|| kpath.mnt()).or(if nosuid { Some(MNT_GONE) } else { None });
     let (mut setid_uid0, mut setid_gid0) = if nosuid { (None, None) } else { exec_setid(&kpath, pid, probe.as_ref().map(|p| &p.st)) };
     if setid_uid0.is_some() || setid_gid0.is_some() {
         if let Some(p) = probe.as_mut() {
@@ -7506,7 +8345,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
             // check as the caller even when the open was honoured, and to be the inode the path names (else the image
             // runs without it).
             if p.honoured { let r = held_inode_perm(p, pid); if r != 0 { return r; } }
-            if !held_is_path(p, &kpath, pid) { setid_uid0 = None; setid_gid0 = None; }
+            if !own && !held_is_path(p, &kpath, pid) { setid_uid0 = None; setid_gid0 = None; }
         }
     }
     // Linux `would_dump`: an image the caller may not read is not dumpable.
@@ -7532,20 +8371,24 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // Fallback: the eager whole-file loader, for ramfs/initrd binaries and
     // for anything the header probe rejects.
     let mut exec_cap: usize = 0;
+    // From the moment something is made that only this frame knows, a kill waits, until it is in the `Task` (`ExecParked`).
+    let mut stay = None;
     let mut header_data: Option<alloc::vec::Vec<u8>> = None;
     let probe_kind = probe.as_ref().and_then(|p| vfs::vfs_get_node_kind(p.key, p.fd));
     let mounted = matches!(probe_kind, Some(vfs::VnodeKind::MountedFile { .. }));
     let tmpkind = matches!(probe_kind, Some(vfs::VnodeKind::TmpFile { .. }));
-    // A mount that cannot back a demand-paged image (FUSE) keeps its held handle for the eager read.
-    let can_lazy = match probe_kind { Some(vfs::VnodeKind::MountedFile { port, .. }) => fscore::fast::can_exec(port), _ => false };
+    // A file that cannot back a demand-paged image (FUSE with DIRECT_IO) keeps its held handle for the eager read.
+    let can_lazy = match probe_kind { Some(vfs::VnodeKind::MountedFile { port, file_id }) => exec_lazy_ok(port, file_id as u64), _ => false };
     let mut stolen_lost = false;
     let main_hdr = if mounted && can_lazy {
         probe.as_ref().and_then(|p| exec_header_held(p.key, p.fd, false, &p.buf).map(|h| (p.key, p.fd, h)))
     } else { None };
     if let Some((key, fd, hdr)) = main_hdr {
         // The private table is only ours: the steal cannot see another file.
+        let mnt = exec_mnt(key, fd, &kpath);
+        stay = Some(sched::ksync::must_finish());
         match vfs::steal_mounted_file(key, fd) {
-            Some((port, file_id)) => match exec_file_register(port, file_id) {
+            Some((port, file_id)) => match exec_file_register(port, file_id, mnt) {
                 Some(cap) => {
                     file_name_note(cap, kpath.bytes());
                     exec_cap = cap;
@@ -7553,11 +8396,12 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
                 }
                 None => {
                     // Registry full — close the stolen mount file, fall back.
+                    stay = None;
                     fscore::fast::close(port, file_id as u64);
-                    stolen_lost = true; // the held handle is gone: the eager read reopens the path
+                    stolen_lost = true; // the held handle is gone: the eager read opens the path again
                 }
             },
-            None => {}
+            None => stay = None,
         }
     }
 
@@ -7566,6 +8410,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // The held handle stays open (tmp_hold) until the image is loaded.
     let mut tmp_img: Option<u64> = None; // vmo
     let mut tmp_hold: Option<ExecProbe> = None;
+    let img_via = match &probe { Some(p) if tmpkind => via_word(exec_mnt(p.key, p.fd, &kpath)), _ => 0 };
     if exec_cap == 0 && tmpkind {
         if let Some(p) = probe.take() {
             if let Some(hdr) = exec_header_held(p.key, p.fd, true, &p.buf) {
@@ -7579,19 +8424,30 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         }
     }
     let lazy_hdr = exec_cap != 0 || tmp_img.is_some();
-    // Eager fallback (overlay, xfs, FUSE, devtmpfs, ...): read the image THROUGH
+    // Eager fallback (FUSE with DIRECT_IO, devtmpfs, ...): read the image THROUGH
     // the held handle, the very inode whose permissions and set-id bits were
     // checked, so a swap on the path can neither run another file nor lend it
     // set-id. Without a probe (initrd) the path is read and no set-id is given.
     let mut eager_data: Option<alloc::vec::Vec<u8>> = None;
     let mut eager_ok = false;
     if !lazy_hdr {
-        if let Some(p) = probe.as_ref().filter(|_| !stolen_lost) {
+        if stolen_lost {
+            // Opened anew, this may be another file: checked like the first one, and run without set-id.
+            let mut p = match ExecProbe::open(if own { &link } else { path }, pid) { Ok(p) => p, Err(e) => return if e == 0 { -2 } else { e } };
+            // By the descriptor only if it still has that file.
+            if own && Some(vfs::read_stat_id(p.st.as_ptr() as usize)) != exe_id { return -23; } // ENFILE
+            let perm = held_exec_perm(&mut p, pid);
+            if perm != 0 { return perm; }
+            let (noexec, held_nosuid) = held_mount(&p, &kpath);
+            if noexec { return -13; }
+            if let Err(e) = text.hold(&p) { return e; }
+            exe_mnt = vfs::fd_mnt_rec(p.key, p.fd).or(exe_mnt).or(if held_nosuid { Some(MNT_GONE) } else { None });
+            nodump |= p.unreadable;
+            probe = Some(p);
+        }
+        if let Some(p) = probe.as_ref() {
             eager_data = held_whole(p.key, p.fd);
-            eager_ok = eager_data.is_some();
-        } else {
-            let efd = open_kernel_path(path, 0 /* O_RDONLY */, 0);
-            if efd >= 0 { eager_data = read_fd_whole(efd as usize); }
+            eager_ok = eager_data.is_some() && !stolen_lost;
         }
     }
     drop(probe); // closed before the load
@@ -7632,12 +8488,10 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     if !lazy_hdr && elf_len == 0 { return -22; }
 
     // The image and its interpreter are loaded into the new address space
-    // BEFORE argv/envp are collected. The collection holds the global
-    // EXEC_ARGV/EXEC_ENVP buffers, and the loaders' file I/O (headers; the
-    // eager fallback's whole-file reads) used to run under them, making
-    // every other execve in the system wait on it. The new address space is
+    // BEFORE argv/envp are collected. The new address space is
     // private to this call until replace_address_space, so no lock is needed.
     // ── Load ELF into fresh address space ─────────────────────────────────────
+    let stay = stay.unwrap_or_else(sched::ksync::must_finish);
     let pt_root = unsafe { arch_alloc_page_table_root() };
     if pt_root == 0 {
         if exec_cap != 0 { exec_file_release(exec_cap); }
@@ -7706,6 +8560,9 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // below runs the loader again and would otherwise reset heap_start to sit
     // after INTERP_BASE (768 MiB) instead of after the ~2 MiB main image.
     let main_heap = new_as.heap_start;
+    // A program in a built-in memory file keeps the mount it was started through busy. One of a file system does
+    // so with its MMAP_FILES entry; the EXEC_FILES entry it has instead when that table takes no more knows its port only.
+    if img_via != 0 { new_as.set_image_via(img_via); }
 
     // ── Dynamic interpreter (PT_INTERP) ────────────────────────────────────────
     // A dynamic binary names an interpreter (musl's ld.so, itself ET_DYN). The
@@ -7715,12 +8572,11 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // static-PIE (ET_DYN, no PT_INTERP) binaries have no interpreter: the kernel
     // enters their own entry directly and AT_BASE stays 0 (musl's rcrt1
     // self-relocates from AT_PHDR).
+    let mut parked = ExecParked::new(stay, new_as);
     let mut entry   = elf_info.entry;   // no-interp default: jump straight in
     let mut at_base = 0u64;
     if let Some((ioff, ilen)) = elf_info.interp {
-        if ilen == 0 || ioff.saturating_add(ilen) > elf_bytes.len() {
-            drop(new_as); return -8;
-        }
+        if ilen == 0 || ioff.saturating_add(ilen) > elf_bytes.len() { return -8; }
         let raw = &elf_bytes[ioff..ioff + ilen];
         let plen = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
         // Copy the path out of the header buffer so nothing borrows it across
@@ -7730,17 +8586,17 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         // musl, not the image's libc (a different musl build/revision and
         // file). For an unjailed task this is the same absolute path as
         // before.
-        if plen == 0 || plen >= KPATH_MAX { drop(new_as); return -8; }
+        if plen == 0 || plen >= KPATH_MAX { return -8; }
         // In a mount namespace the interpreter's symlinks resolve in
         // namespace space too (an absolute link is anchored at the pivoted
         // root, never at the host volume).
         let interp_kp = match resolve_ns(&raw[..plen]).and_then(KPath::from_ns).and_then(ns_follow_links) {
             Ok(k) => k,
-            Err(_) => { drop(new_as); return -2; }
+            Err(e) => return e,
         };
         let interp_path = match core::str::from_utf8(interp_kp.bytes()) {
             Ok(s) => s,
-            Err(_) => { drop(new_as); return -8; }
+            Err(_) => return -8,
         };
 
         // Preferred: demand-paged, like the main image. The interpreter is
@@ -7749,7 +8605,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         // of them, no open-file slot held) rather than EXEC_FILES. Nothing is
         // read here beyond its headers; the eager whole-file read and copy
         // below (~1 MiB of libc per exec) is only the fallback.
-        let ip = match open_elf_interp(&interp_kp, interp_path, pid) {
+        let itext = ExecText(sched::EXEC_INTERP);
+        let ip = match open_elf_interp(&interp_kp, interp_path, pid, &itext) {
             Ok(p) => p,
             Err(e) => {
                 if e == -2 {
@@ -7757,33 +8614,35 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
                     serial_print_str(interp_path);
                     serial_print_str("\n");
                 }
-                drop(new_as); return e;
+                return e;
             }
         };
         nodump |= ip.unreadable;
-        if let Some((icap, ihdr)) = interp_lazy(&ip) {
+        if let Some((icap, ihdr)) = interp_lazy(&ip, &interp_kp) {
+            let (stay, mut new_as, file) = parked.back();
             let r = elf::load_lazy(&ihdr, &mut new_as, icap, INTERP_BASE);
-            mmap_file_ref(icap, false); // the VMAs hold their own references
+            drop(file); // the VMAs hold their own references
+            parked = ExecParked::new(stay, new_as);
             match r {
                 Ok(ii) => { entry = ii.entry; at_base = INTERP_BASE as u64; }
-                Err(_) => { drop(new_as); return -8; }
+                Err(e) => return interp_errno(e),
             }
         } else {
         match held_whole(ip.key, ip.fd) {
-            Some(ibytes) => match elf::load(&ibytes, &mut new_as, INTERP_BASE) {
-                Ok(ii) => { entry = ii.entry; at_base = INTERP_BASE as u64; }
-                Err(_) => { drop(new_as); return -8; }
-            },
-            None => { drop(new_as); return -8; }
+            Some(ibytes) => {
+                let (stay, mut new_as, _) = parked.back();
+                let r = elf::load(&ibytes, &mut new_as, INTERP_BASE);
+                parked = ExecParked::new(stay, new_as);
+                match r {
+                    Ok(ii) => { entry = ii.entry; at_base = INTERP_BASE as u64; }
+                    Err(e) => return interp_errno(e),
+                }
+            }
+            None => return -5, // EIO
         }
         }
     }
     sched::prof::stamp(36);
-    // Pin the heap to the main image regardless of whether the interpreter load
-    // moved it.
-    new_as.heap_start = main_heap;
-    new_as.heap_end   = main_heap;
-
     // The loaders are done with the file bytes (eager: copied into the new
     // address space; lazy: only the header was ever read).  Free the buffers
     // explicitly: replace_address_space below never returns, so destructors
@@ -7793,15 +8652,12 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     drop(header_data);
 
     // ── Collect argv / envp strings ───────────────────────────────────────────
-    let mut argv = EXEC_ARGV.lock();
-    let mut envp = EXEC_ENVP.lock();
-    argv.reset();
-    envp.reset();
+    let mut args = ExecArgs::new();
 
     let t_pre = mm::paging::tlbstat::now_ns();
     // A script's rewritten head goes first (see the `#!` loop above).
     for a in &head_args {
-        if !argv.push_bytes(a) { return -7; } // E2BIG
+        if let Err(e) = args.argv.push_bytes(a) { return e; }
     }
     drop(head_args);
     // Read argv[] then envp[] from user space (NULL-terminated pointer
@@ -7832,12 +8688,14 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
             };
             if str_ptr == 0 { break; }
             if !is_env && script && i == 0 { i += 1; continue; }
-            let budget = EXEC_ARG_MAX.saturating_sub(argv.footprint() + envp.footprint());
-            let buf = if is_env { &mut *envp } else { &mut *argv };
+            let budget = EXEC_ARG_MAX.saturating_sub(args.argv.footprint() + args.envp.footprint());
+            let buf = if is_env { &mut args.envp } else { &mut args.argv };
             if let Err(e) = buf.push_cstr(str_ptr, budget) { return e; }
+            args.account();
             i += 1;
         }
     }
+    let (argv, envp) = (&args.argv, &args.envp);
     let argc = argv.count;
     let envc = envp.count;
     {
@@ -7857,6 +8715,12 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // at every exec — ~8 MiB of untouched RSS per process.
     let stack_flags = PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE;
     let stack_size = exec_stack_size();
+    // From here to the finished stack nothing waits for anybody.
+    let (stay, mut new_as, _) = parked.back();
+    // Pin the heap to the main image regardless of whether the interpreter load
+    // moved it.
+    new_as.heap_start = main_heap;
+    new_as.heap_end   = main_heap;
     if !new_as.map_lazy(USER_STACK_TOP - stack_size, stack_size, stack_flags, false) {
         let r = enomem_map_site("execve/user-stack");
         drop(new_as); return r;
@@ -8042,11 +8906,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     }
     drop(frame);
 
-    // Release argv/envp buffers before the AS swap.
-    argv.release();
-    envp.release();
-    drop(argv);
-    drop(envp);
+    // Free the argv/envp buffers before the AS swap.
+    drop(args);
 
     sched::prof::stamp(38);
     // ── VFS lifecycle and address space replacement ────────────────────────────
@@ -8074,57 +8935,63 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // its current tid (the dethread may give it the leader's), the killed
     // siblings' lists right after, both while the old address space is
     // still mapped (Linux: exec_mm_release).
+    let parked = ExecParked::new(stay, new_as);
     sched::robust::release_current();
     sched::prof::stamp(56);
-    let pre_tid = current_pid();
+    let old_tid = current_pid();
+    vfs::sysvipc::sem::exec_begin();
     sched::dethread_current_group();
+    vfs::sysvipc::sem::exec_end(old_tid);
+    // A table of the caller's own is named by its tid, which may be a new one now.
+    let my_tid = current_pid();
     sched::prof::stamp(41);
     // exec unshares: an owner whose table CLONE_FILES children share keeps a
     // private copy (they keep the original); a task on someone else's table
     // (or a private one shared with other processes) leaves it with a copy.
     let exec_tgid = sched::current_tgid();
+    let mut fd_err = 0;
     if sched::fdkey::any() {
-        match sched::fdkey::override_of(pre_tid) {
-            None => {
-                if let Some(n) = fd_detach_sharers(exec_tgid) {
-                    if vfs::copy_fd_table(n, exec_tgid, exec_tgid) { fd_redup_handles(exec_tgid, n, exec_tgid); }
-                }
-            }
-            Some(k) => {
-                let _g = FD_RENAME.lock();
-                let k = sched::fdkey::override_of(pre_tid).unwrap_or(k); // its owner may have left it meanwhile
-                let shared = if k & sched::fdkey::FD_KEY_PRIVATE != 0 { sched::fdkey::users(k, exec_tgid) > 1 }
-                             else { k != exec_tgid };
-                if shared && vfs::copy_fd_table(k, exec_tgid, exec_tgid) {
-                    let _ = sched::fdkey::drop(pre_tid);
-                    fd_redup_handles(exec_tgid, k, exec_tgid);
+        // A kill waits: until the copy has the process's name nobody else could give it back.
+        sched::ksync::must_finish_begin();
+        match sched::fdkey::override_of(my_tid) {
+            None => if let Err(e) = fd_leave_to_sharers(exec_tgid) { fd_err = e; },
+            // The caller's table is not the one named by the tgid. With the
+            // other threads gone that one is used by CLONE_FILES children only,
+            // who take it over, or by nobody.
+            Some(_) => {
+                if fd_detach_sharers(exec_tgid).is_none() { close_table(exec_tgid); }
+                let k = vfs::tbl_key(exec_tgid);
+                // A private table that only the caller names moves as it is: nobody else can join it.
+                let sole = k & sched::fdkey::FD_KEY_PRIVATE != 0 && sched::fdkey::users(k, exec_tgid) == 1;
+                match if sole { Ok(Some(k)) } else { fd_copy_own(exec_tgid) } {
+                    // The caller goes on naming its table: the end of the process lets go of it.
+                    Err(e) => fd_err = e,
+                    Ok(new) => {
+                        // First the new table gets its name: a kill during the close below finds it as the process's own.
+                        if let Some(n) = new { fd_rename_table(n, exec_tgid, || true); }
+                        // Named until here, so the table outlived its copy; its other users may have gone meanwhile.
+                        if sole { let _ = sched::fdkey::drop(my_tid); } else { close_own_table(my_tid); }
+                        // By the tgid, which leads to the new table only now.
+                        if new.is_some() { fd_limit_sync(exec_tgid); }
+                    }
                 }
             }
         }
+        sched::ksync::must_finish_end();
     }
-    if let Some((key, tgid, _)) = sched::fdkey::drop(pre_tid) {
-        let nm = make_vfs_msg(net_server::NET_CLOSE_ALL, &[tgid as u64]);
-        let _ = net_server::handle(&nm, tgid);
-        epoll_close_all(tgid);
-        let m = make_vfs_msg(vfs::VFS_CLOSE_ALL, &[tgid as u64]);
-        let _ = vfs::handle(&m, tgid);
-        vfs::rekey_table(key, tgid);
-        net_server::rekey_table(key, tgid);
-        epoll_rekey(key, tgid);
+    if fd_err < 0 {
+        // No memory for the copy, and no way back to the old image: the process ends, as on Linux, rather than run the
+        // new one with descriptors missing or shared.
+        drop(parked);
+        drop(kpath);
+        drop(memfd_ref);
+        sched::exit_group_signal(11);
     }
     sched::prof::stamp(42);
     sched::robust::release_orphans(sched::current_tgid());
     let pid = current_pid();
-    // The new image's credentials: the set-ID bits of the file, and the
-    // saved ids following the effective ones (see exec_setid).
-    sched::prof::stamp(55);
-    // Asked again now that this is the only thread: until the dethread a
-    // sibling could still have made a CLONE_FS child.
-    let (setid_uid, setid_gid) = if setid_unsafe_share(setid_uid, setid_gid) { (None, None) } else { (setid_uid, setid_gid) };
-    sched::exec_commit_ids(setid_uid, setid_gid, at_secure || nodump);
-    // Linux clears the parent-death signal when exec changes credentials.
-    if setid_uid.is_some() || setid_gid.is_some() { sched::set_pdeath_signal(0); }
-
+    // The descriptors of the old image go while the process still has its old ids and dumpable flag, as on Linux: nobody gets the
+    // rights of the new image and finds them. Closing may wait (a FUSE daemon that is told), so it is not in the part below.
     // VFS_EXEC_CLOEXEC takes the owning pid explicitly and so bypasses the
     // tgid canonicalization vfs::handle applies to ordinary calls. fd tables
     // are keyed by tgid, so an execve issued from a non-leader thread (a tokio
@@ -8132,7 +8999,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // leaking every close-on-exec fd, including the pipe ends whose closure is
     // what signals EOF to the reader. sys_clone_or_fork already gets this right.
     let fd_owner = sched::tgid_of(pid);
-    // The old address space is gone from here: /proc/<pid>/{environ,maps} handles opened before see an empty file. Before the
+    // /proc/<pid>/{environ,maps} handles opened before see an empty file from here. Before the
     // close-on-exec sweep, so a process that waits for a cloexec fd to close and then reads one sees the new generation.
     sched::bump_exec_seq(fd_owner);
     trace_fd("execve cloexec-sweep", pid as usize, fd_owner as usize, 0, 0);
@@ -8147,6 +9014,18 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // which the sweeps above just closed if it was set; drop the descriptors
     // left naming nothing.
     vfs::prune_handles(fd_owner, |h| handle_alive(fd_owner, h));
+
+    // The new image's credentials: the set-ID bits of the file, and the
+    // saved ids following the effective ones (see exec_setid).
+    sched::prof::stamp(55);
+    // Asked again now that this is the only thread: until the dethread a
+    // sibling could still have made a CLONE_FS child.
+    let (setid_uid, setid_gid) = if setid_unsafe_share(setid_uid, setid_gid) { (None, None) } else { (setid_uid, setid_gid) };
+    // Until `replace_address_space` has switched the memory, the question who may look into this process waits.
+    sched::exec_change_begin(fd_owner);
+    sched::exec_commit_ids(setid_uid, setid_gid, at_secure || nodump);
+    // Linux clears the parent-death signal when exec changes credentials.
+    if setid_uid.is_some() || setid_gid.is_some() || at_secure { sched::set_pdeath_signal(0); }
 
     // A CLONE_VFORK child stops borrowing the parent's address space here —
     // release the parent from its vfork suspension (POSIX: parent resumes on
@@ -8186,18 +9065,21 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // signal_hook_registry chained to itself on the next signal — an unbounded,
     // stack-exhausting recursion that blocked the COSMIC session launcher.
     sched::reset_handlers_on_exec(fd_owner);
+    // The timers of timer_create(2) end with the program that made them; alarm(2) and setitimer(2) go on.
+    tty_server::exec_timers(fd_owner);
 
     // Unbox in an inner scope: `replace_address_space` never returns, so a
     // `Box` still alive in this frame is never deallocated — `*new_as` as the
     // argument moved the value out but left the 56-byte box allocation to a
     // scope end that never comes, one slab object per exec.
+    let (stay, new_as, _) = parked.back();
     let new_as: mm::vmm::AddressSpace = { let b = new_as; *b };
     // `replace_address_space` never returns, so nothing this frame still owns
     // is ever dropped: the resolved path (one or two small Vecs) leaked on
     // every successful exec until 2026-10-23 (openbugs L1.9).
     drop(kpath);
     sched::prof::stamp(40);
-    replace_address_space(new_as, pt_root, heap_start, entry, user_sp);
+    replace_address_space(stay, new_as, pt_root, heap_start, entry, user_sp);
 }
 
 // ── I/O syscalls ──────────────────────────────────────────────────────────────
@@ -8495,19 +9377,30 @@ fn read_input_byte() -> Option<u8> {
     }
 }
 
+/// Drop what was typed on the console and not read yet: a hangup's flush. The
+/// events go through the keymap like a reader's, so it knows which modifier
+/// keys are down. Bounded, so somebody typing cannot hold it up.
+fn console_flush_input() {
+    for _ in 0..4096 {
+        if read_input_byte().is_none() { break; }
+    }
+}
+
 /// sys_write(fd, buf, count) — write bytes to a file descriptor.
 ///
 /// fd 1/2 write directly to serial.  All other fds route through VFS.
 /// O_APPEND serialisation (see `vfs::PosGuard::append_key`). Every write to an
-/// O_APPEND regular file takes one of these sleeping locks, and `sys_writev`
-/// holds it across the whole vector, so no other append can land between two
-/// of its iovecs. Hashed: unrelated files may share a lock, which only costs
+/// O_APPEND regular file takes one of these sleeping locks (after the position
+/// lock, before every file system lock), and `sys_writev` holds it across the
+/// whole vector, so no other append can land between two of its iovecs. Hashed: unrelated files may share a lock, which only costs
 /// a short wait.
 static APPEND_LOCKS: [sched::ksync::KMutex<()>; 16] =
     [const { sched::ksync::KMutex::new(()) }; 16];
 
-fn append_lock_for(g: &vfs::PosGuard) -> Option<&'static sched::ksync::KMutex<()>> {
-    g.append_key().map(|k| {
+fn append_lock_for(g: &vfs::PosGuard) -> Option<&'static sched::ksync::KMutex<()>> { append_lock_of(g.append_key()) }
+
+fn append_lock_of(key: Option<u32>) -> Option<&'static sched::ksync::KMutex<()>> {
+    key.map(|k| {
         let h = k.wrapping_mul(0x9E37_79B9) >> 28;
         &APPEND_LOCKS[h as usize & 15]
     })
@@ -8575,6 +9468,14 @@ fn console_wlock_key(tty: usize) -> u64 { sched::poll_key(sched::poll_class::CON
 /// ending the process. The last two post nothing to this thread, so plain
 /// `interrupted()` misses them.
 fn tty_interrupted() -> bool { interrupted() || sched::signal::stop_or_exit_pending() }
+
+/// What a write to the console descriptor `fd` must pass first: EIO when the
+/// login session it belongs to was hung up, else the TOSTOP job-control gate
+/// (SIGTTOU to a background writer of its controlling console).
+fn console_out_gate(pid: u32, fd: usize) -> isize {
+    if vfs::fd_console_hung(pid, fd) { return -5; }
+    tty_server::console_write_check()
+}
 
 struct ConsoleWriteGuard(usize);
 impl Drop for ConsoleWriteGuard {
@@ -8646,6 +9547,8 @@ fn console_write_from_user(pid: u32, fd: usize, buf_ptr: usize, count: usize) ->
     let mut bounce = [0u8; CONSOLE_BOUNCE];
     let mut held = 0usize;
     let mut done = 0usize;
+    // Asked again per chunk: a hangup ends a write that is under way.
+    let gen = vfs::fd_console_gen(pid, fd);
     while done < count {
         // A signal ends a long write with the partial count (Linux do_tty_write).
         if done > 0 && tty_interrupted() { break; }
@@ -8657,6 +9560,8 @@ fn console_write_from_user(pid: u32, fd: usize, buf_ptr: usize, count: usize) ->
             if done == 0 { return -14; }
             break;
         }
+        // After the copy, which may have waited for a page.
+        if tty_server::console_hung(gen) { return if done == 0 { -5 } else { done as isize }; }
         done += n;
         held = console_emit_chunk(&mut bounce, held + n, done == count);
     }
@@ -8673,6 +9578,7 @@ fn console_writev_from_user(pid: u32, fd: usize, iov_ptr: usize, iovcnt: usize) 
     let mut total = 0usize;
     let mut bounce = [0u8; CONSOLE_BOUNCE];
     let mut held = 0usize;
+    let gen = vfs::fd_console_gen(pid, fd); // see console_write_from_user
     'iov: for i in 0..iovcnt {
         if total == MAX_RW_COUNT { break; }
         let iov_addr = iov_ptr + i * 16;
@@ -8694,6 +9600,7 @@ fn console_writev_from_user(pid: u32, fd: usize, iov_ptr: usize, iovcnt: usize) 
                 if total == 0 { return -14; }
                 break 'iov;
             }
+            if tty_server::console_hung(gen) { return if total == 0 { -5 } else { total as isize }; }
             total += n;
             pos += n;
             held += n;
@@ -8717,14 +9624,14 @@ fn sys_write_impl(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::F
 }
 
 /// SIGPIPE for an EPIPE result `r` of a write to `fd`: a pipe end, or a
-/// stream/seqpacket socket unless `flags` has MSG_NOSIGNAL. Call once per
-/// syscall on the way out; returns `r`.
+/// stream socket unless `flags` has MSG_NOSIGNAL. Call once per syscall on the
+/// way out; returns `r`.
 fn sigpipe_if(fd: usize, r: isize, flags: usize) -> isize {
     const MSG_NOSIGNAL: usize = 0x4000;
     if r != -32 { return r; }
     let pid = current_pid();
     let hit = if is_sock_handle(fd) {
-        flags & MSG_NOSIGNAL == 0 && !net_server::sock_is_dgram(pid, fd)
+        flags & MSG_NOSIGNAL == 0 && net_server::sock_is_stream(pid, fd)
     } else {
         vfs::pipe_end_of(pid, fd).is_some()
     };
@@ -8736,6 +9643,11 @@ fn sigpipe_if(fd: usize, r: isize, flags: usize) -> isize {
 /// something else while it waited (`vfs::fd_moved`): begin again. Never returned to user space.
 const FD_MOVED: isize = -1012;
 
+/// [`on_file`] for a call that Linux refuses on an O_PATH descriptor (EBADF); its *at form with AT_EMPTY_PATH and the path
+/// /proc/self/fd/N are not refused.
+fn on_open_file(fd: usize, f: impl Fn(u32, &vfs::FileRef) -> isize) -> isize {
+    on_file(fd, |pid, file| if file.path_only() { -9 } else { f(pid, file) })
+}
 /// A call on the file `fd` names now: `f` works on that file to its end, also when another thread closes the number
 /// meanwhile and it (or the file's place in a server's table) goes to something else.
 fn on_file(fd: usize, f: impl Fn(u32, &vfs::FileRef) -> isize) -> isize {
@@ -8751,14 +9663,16 @@ fn on_file(fd: usize, f: impl Fn(u32, &vfs::FileRef) -> isize) -> isize {
 /// `held`: the caller (writev) holds the position and append locks; the open file, and `PosGuard::append_arg`.
 fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::FileRef, u64)>) -> isize {
     let count = rw_clamp(buf_ptr, count);
-    if count == 0 { return 0; }
-
-    if !validate_user_buf(buf_ptr, count) { return -14; }
+    if count == 0 {
+        // Nothing to write, except on a socket that works by message: there an empty one is sent, as on Linux.
+        if !is_sock_handle(fd) || net_server::sock_is_stream(current_pid(), fd) { return 0; }
+    } else if !validate_user_buf(buf_ptr, count) { return -14; }
     // Fault the source in before it reaches VFS/f2fs: taking a demand-page
     // fault inside the filesystem (its lock held) would deadlock, and the
     // fd 1/2 fast path's read_user_buf would fail with EFAULT on a
     // never-touched page (e.g. a .rodata string of a demand-paged binary).
-    prefault_user(buf_ptr, pipe_prefault_len(current_pid(), fd, count, true));
+    // Not for a pipe: it takes what it needs, see `vfs::PosGuard::is_pipe`.
+    let prefault = || prefault_user(buf_ptr, count);
     let pid = current_pid();
     let is_file = held.map_or(false, |r| r.0.is_held()); // then the number says nothing
     match fd {
@@ -8770,12 +9684,11 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::
         // dup2'd back onto 1/2) is console output too.
         f if !is_file && ((matches!(f, 1 | 2) && !vfs::fd_redirected(pid, f))
             || (f < net_server::SOCK_FD_BASE && vfs::fd_console_may(pid, f, true))) => {
-            // Job control (TOSTOP): a background writer of its controlling
-            // console takes SIGTTOU; see console_read_check for the shape.
-            let jc = tty_server::console_write_check();
+            let jc = console_out_gate(pid, fd);
             if jc != 0 { return jc; }
 
             trace_fd_route(fd, "console");
+            prefault();
             console_write_from_user(pid, fd, buf_ptr, count)
         }
 
@@ -8784,6 +9697,7 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::
         // driver writes its self-pipe (a socketpair end) with plain write().
         // Blocking sockets loop on a full ring; O_NONBLOCK ones see EAGAIN.
         f if is_sock_handle(f) => {
+            prefault();
             let msg = make_vfs_msg(net_server::NET_SEND,
                 &[fd as u64, buf_ptr as u64, count as u64, 0, 0, 0]);
             net_block_lazy(pid, fd, false, true,
@@ -8793,12 +9707,14 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::
         _ => {
             trace_fd_route(fd, "vfs");
             if let Some((r, ap)) = held {
+                if !r.is_pipe() { prefault(); }
                 let nonblock = r.flags().map_or_else(|| vfs::fd_nonblock(pid, fd), |f| f & 0o4000 != 0);
                 return vfs_write(pid, fd, r, ap, nonblock, buf_ptr, count);
             }
             // The guard stays where the lookup wrote it: moving it out would be block copies in every pipe write.
             let got = vfs::fd_pos_lock(pid, fd, false);
             let (g, nonblock) = match &got { Ok((g, nb)) => (g, *nb), Err(e) => return *e };
+            if !g.is_pipe() { prefault(); }
             let _append = append_lock_for(g).map(|m| m.lock());
             let r = vfs_write(pid, fd, g, g.append_arg(), nonblock, buf_ptr, count);
             if r == -9 && vfs::fd_moved(pid, fd, g) { FD_MOVED } else { r }
@@ -8820,8 +9736,7 @@ fn vfs_write(pid: u32, fd: usize, file: &vfs::FileRef, ap: u64, nonblock: bool, 
     if !nonblock && !file.is_held() && count > vfs::PIPE_BUF && vfs::pipe_end_of(pid, fd).map_or(false, |(_, w)| w) {
         let mut done = 0usize;
         while done < count {
-            let rem = count - done;
-            prefault_user(buf_ptr + done, rem.min(vfs::PIPE_RING_SIZE));
+            let rem = count - done; // absent pages: the VFS brings them in when its copy meets one
             let m = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, (buf_ptr + done) as u64, rem as u64, ap]);
             let mut n = block_until_ready(false,
                 || vfs_reply_val(&vfs::handle_held(&m, pid, file)),
@@ -8915,15 +9830,18 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
                 && vfs::fd_vt_number(current_pid(), f) != Some(0)) => {
             if count == 0 { return 0; }
             if !is_kernel && !validate_user_buf(buf_ptr, count) { return -14; }
+            // A descriptor of a login session that was hung up reads EOF.
+            // This and the next check hold for a kernel buffer too (splice):
+            // it is the caller's descriptor either way.
+            let gen = vfs::fd_console_gen(current_pid(), f);
+            if tty_server::console_hung(gen) { return 0; }
             // Job control: a background process of the console's session
             // reading its controlling terminal is stopped with SIGTTIN (EIO if
             // it cannot be) before any input is consumed. The stop runs
             // inside the check; it returns once the group is continued in
             // the foreground, or with the errno to report.
-            if !is_kernel {
-                let jc = tty_server::console_read_check();
-                if jc != 0 { return jc; }
-            }
+            let jc = tty_server::console_read_check();
+            if jc != 0 { return jc; }
             // Edge-triggered epoll consumers (crossterm/mio's TTY reader is
             // exactly this) set O_NONBLOCK and expect a "readable" epoll
             // notification to be followed by read-until-EAGAIN, not a
@@ -8947,6 +9865,9 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
             let mut spins = 0u32;
             // Yield-loop until evdev has at least one key event.
             let first = loop {
+                // Before each look at the queue: the input typed after a
+                // hangup belongs to the next login.
+                if tty_server::console_hung(gen) { return 0; }
                 match read_input_byte() {
                     Some(b) => break b,
                     None    => {
@@ -8976,7 +9897,7 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
                             // input, signals and the deadline reach it.
                             console_read_park(monotonic_ns() + CONSOLE_READ_BACKSTOP_NS);
                             if console_input_pending() || evdev_server::has_key_event(0)
-                                || interrupted() {
+                                || interrupted() || tty_server::console_hung(gen) {
                                 sched::block_on_poll_cancel();
                             } else {
                                 sched::block_on_poll_commit();
@@ -8993,7 +9914,7 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
             kbuf[0] = first;
             let mut n = 1usize;
             // Drain any additional bytes that arrived without blocking.
-            while n < count {
+            while n < count && !tty_server::console_hung(gen) {
                 match read_input_byte() {
                     Some(b) => { kbuf[n] = b; n += 1; }
                     None    => break,
@@ -9012,7 +9933,7 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
             // delay readline/vim use.
             const ESC_COALESCE_TICKS: u64 = 3;
             let mut deadline = ticks().wrapping_add(ESC_COALESCE_TICKS);
-            while n < count && console_ends_mid_escape(&kbuf[..n]) {
+            while n < count && !tty_server::console_hung(gen) && console_ends_mid_escape(&kbuf[..n]) {
                 match read_input_byte() {
                     Some(b) => {
                         kbuf[n] = b; n += 1;
@@ -9025,6 +9946,9 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
                     }
                 }
             }
+            // Hung up while the bytes were collected: they may be the next
+            // login's, so this reader does not get them.
+            if tty_server::console_hung(gen) { return 0; }
             if is_kernel {
                 unsafe { core::ptr::copy_nonoverlapping(kbuf.as_ptr(), buf_ptr as *mut u8, n); }
             } else {
@@ -9058,29 +9982,29 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
                 || net_reply_val(&net_server::handle(&msg, pid)))
         }
         _ => {
+            if !is_kernel && count != 0 && !validate_user_buf(buf_ptr, count) { return -14; }
+            let pid = current_pid();
+            let got = vfs::fd_pos_lock(pid, fd, false); // borrowed, not moved out: see sys_write_inner
+            let (g, nonblock) = match &got { Ok((g, nb)) => (g, *nb), Err(e) => return *e };
+            let file = &**g;
             let mut count = count;
-            if !is_kernel {
-                if count != 0 && !validate_user_buf(buf_ptr, count) { return -14; }
-                if count != 0 && !user_buf_writable(buf_ptr, count) {
+            // A pipe checks and brings in the pages it fills itself.
+            if !is_kernel && count != 0 && !g.is_pipe() {
+                if !user_buf_writable(buf_ptr, count) {
                     // Linux copies up to the fault: a short count, EFAULT only for 0 bytes.
                     count = user_prefix_len(buf_ptr, count, true);
                     if count == 0 { return -14; }
                 }
                 // Demand-page any not-yet-faulted pages in the destination buffer
                 // so the VFS can copy directly without taking a kernel-mode fault.
-                if count != 0 {
-                    prefault_user(buf_ptr, pipe_prefault_len(current_pid(), fd, count, false));
-                }
+                prefault_user(buf_ptr, count);
             }
-            let pid = current_pid();
             let msg = make_vfs_msg(vfs::VFS_READ, &[fd as u64, buf_ptr as u64, count as u64]);
             // Pipe read: VFS returns -EAGAIN when write end is open but empty.
             // Block (park on the fd's wake tag) until data arrives or the write
             // end closes — but only for blocking fds. O_NONBLOCK readers (e.g.
             // an evdev poll loop) must see EAGAIN, or a single read() call
             // never returns while the device stays empty.
-            let got = vfs::fd_pos_lock(pid, fd, false); // borrowed, not moved out: see sys_write_inner
-            let (file, nonblock) = match &got { Ok((g, nb)) => (&**g, *nb), Err(e) => return *e };
             let r = block_until_ready(nonblock,
                 || vfs_reply_val(&vfs::handle_held(&msg, pid, file)),
                 || vfs_block_hint(pid, fd, file, false));
@@ -9095,11 +10019,53 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> isize {
 
 /// sys_writev(fd, iov, iovcnt) — scatter-gather write.
 fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
-    loop { let r = writev_on(fd, &vfs::FileRef::none(), iov_ptr, iovcnt); if r != FD_MOVED { return r; } }
+    loop { let r = writev_on(fd, &vfs::FileRef::none(), iov_ptr, iovcnt, 0); if r != FD_MOVED { return r; } }
 }
 
-/// [`sys_writev`] on the open file `r` when the call has it already.
-fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isize {
+/// `(major, minor)` of /dev/fuse, and the largest message a daemon can write to it.
+const FUSE_DEV: (u32, u32) = (10, 229);
+const FUSE_MSG_MAX: usize = 4 << 20;
+
+/// There is no memory for the FUSE reply of `total` bytes in this iovec array. The daemon will not send it again, so the one
+/// who asked gets ENOMEM instead of waiting for ever: the reply's header alone, with that error.
+#[cold]
+fn fuse_reply_nomem(pid: u32, fd: usize, r: &vfs::FileRef, iov_ptr: usize, total: usize) {
+    let Some([base, len]) = ua::read_user::<[usize; 2]>(iov_ptr) else { return };
+    // fuse_out_header { u32 len; i32 error; u64 unique }. Daemons send it as one piece.
+    if len < 16 || !validate_user_buf(base, 16) { return; }
+    let Some([lens, unique]) = ua::read_user::<[u64; 2]>(base) else { return };
+    if lens as u32 as usize != total || unique == 0 { return; }
+    let m = [16 | ((-12i32) as u32 as u64) << 32, unique];
+    let _ = vfs_write(pid, fd, r, 0, true, m.as_ptr() as usize, 16);
+}
+
+/// Sum of the lengths of an iovec array; None: EFAULT.
+fn iov_total(iov_ptr: usize, iovcnt: usize) -> Option<usize> {
+    let mut total = 0usize;
+    for i in 0..iovcnt { total = total.saturating_add(ua::read_user::<[usize; 2]>(iov_ptr + i * 16)?[1]); }
+    Some(total)
+}
+
+/// The `total` bytes an iovec array names (`iov_total`), in one kernel buffer.
+fn gather_iov(iov_ptr: usize, iovcnt: usize, total: usize) -> Result<Vec<u8>, isize> {
+    let mut kbuf = try_zeroed(total).ok_or(-12isize)?;
+    let mut off = 0usize;
+    for i in 0..iovcnt {
+        let [base, len] = ua::read_user::<[usize; 2]>(iov_ptr + i * 16).ok_or(-14isize)?;
+        if len == 0 { continue; }
+        // The array changed since it was added up.
+        if len > total - off { return Err(-14); }
+        if !validate_user_buf(base, len) { return Err(-14); }
+        prefault_user(base, len);
+        let to = &mut kbuf[off..off + len];
+        if !with_current_address_space(|as_| as_.read_user_buf(base, to)).unwrap_or(false) { return Err(-14); }
+        off += len;
+    }
+    Ok(kbuf)
+}
+
+/// [`sys_writev`] on the open file `r` when the call has it already; `ap`: `PosGuard::override_append`.
+fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize, ap: u64) -> isize {
     if iovcnt == 0 { return 0; }
     // Each `struct iovec` is { base: *const u8 (8 bytes), len: usize (8 bytes) }.
     let e = check_iov(iov_ptr, iovcnt);
@@ -9114,8 +10080,8 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     let console = !r.is_held() && ((matches!(fd, 1 | 2) && !vfs::fd_redirected(pid, fd))
         || (fd < net_server::SOCK_FD_BASE && vfs::fd_console_may(pid, fd, true)));
     if console {
-        // Same TOSTOP job-control gate as sys_write's console arm.
-        let jc = tty_server::console_write_check();
+        // Same gate as sys_write's console arm.
+        let jc = console_out_gate(pid, fd);
         if jc != 0 { return jc; }
         // Gather every iovec into ONE kernel buffer, then hand the console a
         // single write. musl's stdio and tracing's fmt layer both emit a log
@@ -9133,10 +10099,23 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     // gathered iovecs as a single record (a tap frame, a datagram, a message):
     // pasta writes each tap frame as three iovecs (eth, IP, TCP header), and
     // one write per iovec delivered three runt frames.
-    if let (false, Some(tp)) = (r.is_held(), net_server::tundev::device_port()) {
-        if let Some(vfs::VnodeKind::DynamicDevice { port, open_id, .. }) = vfs::vfs_get_node_kind(pid, fd) {
-            if port == tp {
+    if !r.is_held() {
+        if let Some(vfs::VnodeKind::DynamicDevice { port, open_id, dev_id }) = vfs::vfs_get_node_kind(pid, fd) {
+            if net_server::tundev::device_port() == Some(port) {
                 return vfs_reply_val(&net_server::tundev::writev(open_id, iov_ptr, iovcnt));
+            }
+            // A reply of a FUSE daemon: header and data in one message.
+            if vfs::dynamic_device_number(port, dev_id) == Some(FUSE_DEV) {
+                let total = match iov_total(iov_ptr, iovcnt) { Some(n) => n, None => return -14 };
+                if total > FUSE_MSG_MAX { return -22; }
+                let kbuf = match gather_iov(iov_ptr, iovcnt, total) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if e == -12 { fuse_reply_nomem(pid, fd, r, iov_ptr, total); }
+                        return e;
+                    }
+                };
+                return vfs_write(pid, fd, r, 0, true, kbuf.as_ptr() as usize, total);
             }
         }
     }
@@ -9161,30 +10140,9 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     // A pipe write of at most PIPE_BUF bytes is atomic: gather it and hand the
     // ring one write, so another writer's bytes cannot land between iovecs.
     if !r.is_held() && matches!(vfs::pipe_end_of(pid, fd), Some((_, true))) {
-        let mut total = 0usize;
-        let mut ok = iovcnt <= 1024;
-        if ok {
-            for i in 0..iovcnt {
-                match ua::read_user::<[usize; 2]>(iov_ptr + i * 16) {
-                    Some([_, len]) => total = total.saturating_add(len),
-                    None => return -14,
-                }
-            }
-            ok = total > 0 && total <= vfs::PIPE_BUF;
-        }
-        if ok {
-            let Some(mut kbuf) = try_zeroed(total) else { return -12 };
-            let mut off = 0usize;
-            for i in 0..iovcnt {
-                let [base, len] = match ua::read_user::<[usize; 2]>(iov_ptr + i * 16) { Some(v) => v, None => return -14 };
-                if len == 0 { continue; }
-                if !validate_user_buf(base, len) { return -14; }
-                prefault_user(base, len);
-                let o = off;
-                let good = with_current_address_space(|as_| as_.read_user_buf(base, &mut kbuf[o..o + len])).unwrap_or(false);
-                if !good { return -14; }
-                off += len;
-            }
+        let total = match iov_total(iov_ptr, iovcnt) { Some(n) => n, None => return -14 };
+        if total > 0 && total <= vfs::PIPE_BUF {
+            let kbuf = match gather_iov(iov_ptr, iovcnt, total) { Ok(b) => b, Err(e) => return e };
             let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, kbuf.as_ptr() as u64, total as u64]);
             let now;
             let file = if r.is_none() { now = vfs::fd_ref(pid, fd); &now } else { r };
@@ -9203,7 +10161,8 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     // one contiguous append (it used to be one independent append per
     // iovec, and a concurrent appender could land between them). The same
     // holds for the position of a shared description.
-    let pos = if is_sock_handle(fd) { vfs::PosGuard::none() } else { match vfs::fd_pos_lock_on(pid, fd, r) { Ok(g) => g, Err(e) => return e } };
+    let mut pos = if is_sock_handle(fd) { vfs::PosGuard::none() } else { match vfs::fd_pos_lock_on(pid, fd, r) { Ok(g) => g, Err(e) => return e } };
+    pos.override_append(r, ap);
     let file = pos.on(r);
     let _append = append_lock_for(&pos).map(|m| m.lock());
     let mut total: isize = sock_skip as isize;
@@ -9303,11 +10262,13 @@ fn readv_once(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
                 if !validate_user_buf(base, len) { return -14; }
                 let full = len;
                 let mut len = len;
-                if !user_buf_writable(base, len) {
-                    len = user_prefix_len(base, len, true);
-                    if len == 0 { return if total > 0 { total } else { -14 }; }
+                if !file.is_pipe() {
+                    if !user_buf_writable(base, len) {
+                        len = user_prefix_len(base, len, true);
+                        if len == 0 { return if total > 0 { total } else { -14 }; }
+                    }
+                    prefault_user(base, len);
                 }
-                prefault_user(base, pipe_prefault_len(pid, fd, len, false));
                 let msg = make_vfs_msg(vfs::VFS_READ, &[fd as u64, base as u64, len as u64]);
                 // Blocking pipe: park on EAGAIN (EINTR = short read if partial).
                 let n = block_until_ready(nonblock,
@@ -9350,9 +10311,18 @@ fn sys_tkill(tid: usize, sig: usize) -> isize {
 /// check. `si_pid`/`si_uid`/`si_value` travel to the handler as given.
 fn sys_rt_sigqueueinfo(tgid_opt: Option<usize>, pid: usize, sig: usize, uinfo: usize) -> isize {
     if sig > 64 { return -22; } // EINVAL
-    if !validate_user_buf(uinfo, 32) { return -14; } // EFAULT
+    match read_siginfo(uinfo) { Ok(raw) => queue_siginfo(tgid_opt, pid, sig, &raw), Err(e) => e }
+}
+
+/// The part of a user's `siginfo_t` that `sigqueue` sends.
+fn read_siginfo(uinfo: usize) -> Result<[u8; 32], isize> {
     let mut raw = [0u8; 32];
-    if unsafe { ua::copy_from_user(raw.as_mut_ptr(), uinfo, 32) } != 0 { return -14; }
+    if !validate_user_buf(uinfo, 32) || unsafe { ua::copy_from_user(raw.as_mut_ptr(), uinfo, 32) } != 0 { return Err(-14); }
+    Ok(raw)
+}
+
+/// Second half of [`sys_rt_sigqueueinfo`]: doesn't touch user memory.
+fn queue_siginfo(tgid_opt: Option<usize>, pid: usize, sig: usize, raw: &[u8; 32]) -> isize {
     let rd32 = |o: usize| i32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
     let code = rd32(8);
     let pid_i = pid as u32 as i32;
@@ -9993,30 +10963,96 @@ fn fd_private() -> bool {
 /// Re-create every descriptor of `tid`'s table as its own handle: a socket or
 /// epoll handle is owned by exactly one descriptor (dup makes a new handle),
 /// so a copied table must not share handle numbers with its source.
-fn fd_redup_handles(tid: u32, src: u32, dst: u32) {
-    for (fd, h) in vfs::handle_fds(tid) {
-        let d = dup_handle_across(src, dst, h);
-        if d >= 0 { let _ = vfs::install_handle_at(tid, fd, d as usize); }
-        else { let m = make_vfs_msg(vfs::VFS_CLOSE, &[fd as u64]); let _ = vfs::handle(&m, tid); }
+/// Negative: there was no room for one of them; the copy is of no use then.
+fn fd_redup_handles(src: u32, dst: u32) -> isize {
+    let Some(all) = vfs::handle_fds(dst) else { return -12 };
+    let mut err = 0;
+    // To the end in any case: no entry of the copy may go on naming a handle of the source.
+    for (fd, h) in all {
+        let d = if err == 0 { dup_handle_across(src, dst, h) } else { err };
+        vfs::renumber_handle(dst, fd, (d >= 0).then_some(d as usize));
+        // Only a shortage ends the copy. What cannot be duplicated (closed meanwhile, no description) is left out, as in fork.
+        if d == -12 || d == -24 { err = d; }
+    }
+    err
+}
+
+/// Held while a table that others name changes its key, and while a table is copied: the key read for the copy stays that
+/// table's until the end of it.
+static FD_RENAME: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
+
+/// The table `from` becomes `to`, if `rename` says so, which changes the key in its users: fd table, sockets and epoll holds in
+/// one step. Every lock is held until the end, and each lookup reads its key under the lock of what it looks in.
+fn fd_rename_table(from: u32, to: u32, rename: impl Fn() -> bool) -> bool {
+    // A table that is locked again at every try is waited for with the other locks held in the end.
+    const TRIES: u32 = 16;
+    let mut n = 0;
+    loop {
+        let r = epoll_rekey_if(from, to, || net_server::rekey_table_if(from, to,
+            || vfs::rekey_table_if(from, to, n >= TRIES, &rename)));
+        if let Some(r) = r { return r; }
+        n += 1;
+        vfs::table_settle(from);
     }
 }
 
-/// Held while a table that others name changes its key, and while a sharer copies the table to leave it: the key read for
-/// the copy stays that table's until the end of it.
-static FD_RENAME: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
+/// The table of process `tgid` was a copy that belonged to nobody: a limit set meanwhile (prlimit) missed it.
+fn fd_limit_sync(tgid: u32) {
+    let limit = || sched::rlimit_of(tgid, sched::task::RLIMIT_NOFILE).min(sched::task::NR_OPEN as u64) as usize;
+    let mut l = limit();
+    loop {
+        vfs::set_fd_limit(tgid, l);
+        let now = limit();
+        if now == l { return; }
+        l = now; // set between the two: that call may have come before this one
+    }
+}
 
 /// The owner of the plain process table `tgid` stops owning it while CLONE_FILES
 /// children still share it: the table moves to a private key those children
-/// now name (and the last of them frees). Returns that key.
+/// now name (and the last of them frees). Returns that key; the table may be
+/// gone by then.
 fn fd_detach_sharers(tgid: u32) -> Option<u32> {
     if !sched::fdkey::any() || !sched::fdkey::has_sharers(tgid) { return None; }
     let _g = FD_RENAME.lock();
     let n = sched::fdkey::alloc_key();
-    vfs::rekey_table(tgid, n);
-    net_server::rekey_table(tgid, n);
-    epoll_rekey(tgid, n);
-    if sched::fdkey::rekey_shared(tgid, n) { Some(n) }
-    else { vfs::rekey_table(n, tgid); net_server::rekey_table(n, tgid); epoll_rekey(n, tgid); None }
+    fd_rename_table(tgid, n, || sched::fdkey::rekey_shared(tgid, n)).then_some(n)
+}
+
+/// Copy the calling thread's table, whatever its key is, into a new one that
+/// nobody names yet. The caller must still use its table, by its entry in
+/// `fdkey` or as the owner, so that no other user's end closes it meanwhile.
+/// Until `fd_rename_table` or `vfs::set_table_owner` the copy doesn't belong
+/// to the process, whose record locks its end would release. Ok(None): the
+/// caller has no table. Err: no memory; nothing is left of the copy.
+fn fd_copy_own(tgid: u32) -> Result<Option<u32>, isize> {
+    let g = FD_RENAME.lock();
+    let n = sched::fdkey::alloc_key();
+    if !vfs::copy_fd_table(tgid, n, n)? { return Ok(None); }
+    let e = fd_redup_handles(vfs::tbl_key(tgid), n);
+    drop(g);
+    if e < 0 { close_table(n); return Err(e); }
+    Ok(Some(n))
+}
+
+/// The single thread of process `tgid` leaves the process's table to the
+/// CLONE_FILES children that share it and goes on with a copy. false: none
+/// does. Err: no memory; everything is as it was.
+fn fd_leave_to_sharers(tgid: u32) -> Result<bool, isize> {
+    if !sched::fdkey::has_sharers(tgid) { return Ok(false); }
+    // First the copy: once the children have the table, their end closes it.
+    let new = fd_copy_own(tgid)?;
+    let left = fd_detach_sharers(tgid).is_some();
+    match new {
+        Some(n) if left => {
+            fd_rename_table(n, tgid, || true);
+            fd_limit_sync(tgid);
+        }
+        // The children went meanwhile: the table is the caller's alone.
+        Some(n) => close_table(n),
+        None => {}
+    }
+    Ok(left)
 }
 
 /// CLONE_FILES for a non-thread child: it names the creator's fd table.
@@ -10025,37 +11061,48 @@ fn fd_share_with(parent_pid: u32, child_pid: u32) -> bool {
 }
 
 fn fd_unshare_current() -> isize {
+    // A kill waits: until the thread names its copy nobody else could give it back.
+    sched::ksync::must_finish_begin();
+    let r = fd_unshare_own();
+    sched::ksync::must_finish_end();
+    r
+}
+
+fn fd_unshare_own() -> isize {
     let tid = current_pid();
     let tgid = sched::current_tgid();
     let old = vfs::tbl_key(tgid);
     // The owner of a table CLONE_FILES children share: they keep the original,
     // the caller continues on a copy.
     if old == tgid && sched::fdkey::thread_group_single(tgid) {
-        if let Some(n) = fd_detach_sharers(tgid) {
-            if vfs::copy_fd_table(n, tgid, tgid) { fd_redup_handles(tgid, n, tgid); }
-            return 0;
-        }
+        match fd_leave_to_sharers(tgid) { Ok(true) => return 0, Ok(false) => {} Err(e) => return e }
     }
-    let _g = FD_RENAME.lock();
-    let old = vfs::tbl_key(tgid); // the owner may have left the table meanwhile
-    let owner = if old & sched::fdkey::FD_KEY_PRIVATE != 0 { tgid } else { old };
-    if sched::fdkey::users(old, owner) <= 1 { return 0; }
-    let new = sched::fdkey::alloc_key();
-    if !vfs::copy_fd_table(tgid, new, tgid) { return 0; }
-    if !sched::fdkey::set(tid, new, tgid) {
-        let m = make_vfs_msg(vfs::VFS_CLOSE_ALL, &[new as u64]);
-        let _ = vfs::handle(&m, tid);
-        return -12;
+    // The owner may have left the table meanwhile: its key and its users belong together.
+    let users = {
+        let _g = FD_RENAME.lock();
+        let old = vfs::tbl_key(tgid);
+        let owner = if old & sched::fdkey::FD_KEY_PRIVATE != 0 { tgid } else { old };
+        sched::fdkey::users(old, owner)
+    };
+    if users <= 1 { return 0; }
+    let new = match fd_copy_own(tgid) { Ok(Some(n)) => n, Ok(None) => return 0, Err(e) => return e };
+    // Still an owner of its own: a copy thrown away must not release the record locks of the process.
+    match sched::fdkey::replace(tid, new, tgid) {
+        None => { close_table(new); return -12; }
+        // The other users of a private table went meanwhile.
+        Some((k, true)) if k & sched::fdkey::FD_KEY_PRIVATE != 0 => { vfs::set_table_owner(new, tgid); close_table(k) }
+        Some(_) => vfs::set_table_owner(new, tgid),
     }
-    fd_redup_handles(tid, old, new);
+    fd_limit_sync(tgid);
     0
 }
 
 /// sys_unshare(flags). CLONE_FS: the calling thread stops sharing cwd, root
 /// and umask with the threads (and CLONE_FS children) it shared them with.
-/// CLONE_SYSVSEM is accepted for a single-threaded caller, for which it
-/// changes nothing. CLONE_FILES gives the calling thread a private copy of
-/// the fd table it shares (`fd_unshare_current`). Namespaces are EINVAL (none
+/// CLONE_SYSVSEM: it gives up the SEM_UNDO list it shares with them, as with a
+/// new IPC namespace (`vfs::sysvipc::sem::leave`). CLONE_FILES gives the
+/// calling thread a private copy of the fd table it shares
+/// (`fd_unshare_current`). Namespaces are EINVAL (none
 /// are implemented), unknown bits too.
 fn sys_unshare(flags: usize) -> isize {
     let flags = flags as u32 as usize;
@@ -10068,6 +11115,10 @@ fn sys_unshare(flags: usize) -> isize {
     if flags & (CLONE_THREAD | CLONE_SIGHAND | CLONE_VM) != 0 && !alone { return -22; }
     // CLONE_NEWNS needs CAP_SYS_ADMIN in the (possibly new) user namespace.
     if flags & CLONE_NEWNS != 0 && flags & CLONE_NEWUSER == 0 && !sched::caps::ns_capable(21) { return -1; }
+    // The undo list goes with CLONE_SYSVSEM, and names semaphores of the namespace that CLONE_NEWIPC leaves.
+    let undo = if flags & (CLONE_SYSVSEM | CLONE_NEWIPC) != 0 {
+        match vfs::sysvipc::sem::leave_place() { Ok(p) => Some(p), Err(e) => return e }
+    } else { None };
     let flat = flags & (CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS);
     if flat != 0 && flags & CLONE_NEWUSER == 0 && !sched::caps::ns_capable(21) { return -1; } // CAP_SYS_ADMIN
     // Linux allows these from a multithreaded caller: the namespace is per thread (Go's LockOSThread + unshare).
@@ -10089,6 +11140,7 @@ fn sys_unshare(flags: usize) -> isize {
         let r = sched::ns::unshare_flat(flat & CLONE_NEWNET != 0, flat & CLONE_NEWIPC != 0);
         if r < 0 { return r; }
     }
+    if let Some(p) = undo { vfs::sysvipc::sem::leave(p, alone); }
     if flags & CLONE_NEWUTS != 0 {
         let r = sched::ns::unshare_uts();
         if r < 0 { return r; }
@@ -10265,7 +11317,10 @@ fn vfs_open_resolved(path_ptr: usize, flags: usize, mode: usize) -> isize {
                 if vfs::fifo_wait_ready(w) || interrupted() { sched::block_on_poll_cancel(); }
                 else { sched::block_on_poll_commit(); }
             }
-            return match vfs::fifo_wait_install(pid, w, flags as u32) { Ok(n) => n as isize, Err(e) => e as isize };
+            return match vfs::fifo_wait_install(pid, w, flags as u32) {
+                Ok(n) => { vfs::inotify_fifo_opened(path_ptr); n as isize }
+                Err(e) => e as isize,
+            };
         }
     }
     // open(O_TRUNC) of a mapped f2fs file empties it like ftruncate(0), so
@@ -10274,7 +11329,7 @@ fn vfs_open_resolved(path_ptr: usize, flags: usize, mode: usize) -> isize {
     if fd >= 0 && flags & O_TRUNC != 0 {
         if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = vfs::vfs_get_node_kind(pid, fd as usize) {
             for cap in mmap_caps_get(port, file_id as u64).into_iter().flatten() {
-                sched::zap_backing_all(cap, 0, 0, u64::MAX);
+                mmap_zap(cap, 0);
                 mmap_file_ref(cap, false);
             }
         }
@@ -10375,6 +11430,9 @@ fn open_fast(dirfd: usize, path_ptr: usize, flags: usize) -> Option<isize> {
     let abs = raw[0] == b'/';
     if !abs && dirfd as u32 as i32 as isize as usize != AT_FDCWD { return None; }
     if path_needs_walk(&raw[..rn]).0 { return None; }
+    // One mount's own read-only state, which matters to opens for writing only. (With a nosymfollow mount somewhere the walk below
+    // ends at the first link: that one may lead there.)
+    if flags & 3 != 0 && vfs::own_flags() & 1 != 0 { return None; }
     let mut out = [0u8; 256];
     let on = sched::with_fs_borrowed(|root, cwd, mns| {
         if mns != 0 || root.map_or(false, |r| r.len() > 1) { return None; }
@@ -10382,13 +11440,17 @@ fn open_fast(dirfd: usize, path_ptr: usize, flags: usize) -> Option<isize> {
     })??;
     let ns = &out[..on];
     if ns.starts_with(b"/proc") && (on == 5 || ns[5] == b'/') { return None; }
+    // Only an open that got past everything below is remembered, so a hit needs none of it.
+    let fast = fscore::vfast::mode() != 0;
+    let g0 = if fast { fscore::vfast::gen() } else { 0 };
+    if fast { if let Some(r) = vfs::op::vfast_open(ns, flags as u32) { return Some(r); } }
     if vfs::op::open_early_decline(ns) { return None; }
     // The backing path through the ns-0 alias mounts and the mount the path lies in (what the general path records on
     // the fd), from one pass over the alias table. A bind mount or a flagged (ro/nodev) mount: general path.
     let (tr, mid) = vfs::alias::translate_plain(ns)?;
     let backing: &[u8] = tr.as_deref().unwrap_or(ns);
     if tr.is_some() && (backing.starts_with(b"/proc") || backing.len() >= HOST_PATH_MAX) { return None; }
-    match vfs::op::open(backing, mid, flags as u32) {
+    match vfs::op::open(ns, g0, backing, mid, flags as u32) {
         vfs::op::OpenRes::Done(r) => Some(r),
         vfs::op::OpenRes::Slow => None,
     }
@@ -10421,7 +11483,7 @@ fn open_verify(fd1: isize, dirfd: usize, path_ptr: usize, flags: usize, mode: us
             same = r1 == r2 && (r1 < 0 || a == b);
         }
     }
-    if fd2 >= 0 { sys_close(fd2 as usize); }
+    if fd2 >= 0 { close_opened(fd2 as usize); }
     if !same && fscore::vfast::note_mismatch() == 0 {
         let mut kb = [0u8; 256];
         let n = copy_user_cstr_small(path_ptr, &mut kb).unwrap_or(0);
@@ -10461,15 +11523,14 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> isize
 fn lstat_magic_link(ns: &[u8], statbuf_ptr: usize) -> Option<isize> {
     if let Some((pid, k)) = proc_ns_link(ns) {
         if sched::exists_probe(pid) != 0 { return Some(-2); }
-        if !proc_ns_link_allowed(pid) { return Some(-13); }
         let (u, g) = sched::cred::ids_of(pid).map(|(u, g)| (u[1], g[1])).unwrap_or((0, 0));
         vfs::write_stat_full(statbuf_ptr, 0o120777, 1, 0, 0x7200_0000_0000u64 | ((pid as u64) << 8) | k as u64, u, g);
         return Some(0);
     }
     if !is_magic_link(ns) { return None; }
-    let mut denied = false;
-    let walked = backing_walk_d(ns, &mut false, &mut denied);
-    if denied { return Some(-13); }
+    let mut err = 0;
+    let walked = backing_walk_d(ns, &mut false, &mut err);
+    if err != 0 { return Some(err); }
     let b = walked.unwrap_or_else(|| ns.to_vec());
     let mut found = None;
     for (k, what) in [&b"exe"[..], b"cwd", b"root", b"fd"].iter().enumerate() {
@@ -10477,7 +11538,7 @@ fn lstat_magic_link(ns: &[u8], statbuf_ptr: usize) -> Option<isize> {
     }
     let (k, pid, rest) = found?;
     if sched::exists_probe(pid) != 0 { return Some(-2); }
-    if k != 3 && !proc_link_allowed(pid) { return Some(-13); }
+    if k != 3 { if let Err(e) = proc_link_token(pid) { return Some(e); } }
     let mut mode = 0o120777;
     let mut ino = 0x7000_0000_0000u64 | ((pid as u64) << 8) | k as u64;
     if k == 3 {
@@ -10516,6 +11577,7 @@ fn creat_slash_check(dirfd: usize, path_ptr: usize) -> Option<isize> {
     let name = &t[at.map_or(0, |i| i + 1)..];
     if name == b"." || name == b".." { return None; }
     let parent: &[u8] = match at { Some(i) => &t[..=i], None => b"./" };
+    if raw[0] != b'/' && dirfd_is_link(dirfd) { return Some(-20); }
     Some(match resolve_at_ns_ex(dirfd, parent, PathMode::Follow) { Ok(_) => -21, Err(e) => e })
 }
 
@@ -10535,28 +11597,42 @@ fn proc_own_anon_fd(ns_path: &[u8]) -> Option<usize> {
     Some(h)
 }
 
-/// `/proc/<own>/fd/N` naming a tmpfs inode (a regular file, or a mknod'ed
-/// device node, which is a tmpfs entry with a device type): the VFS handle.
-/// chmod/chown through the magic link act on the inode, as on Linux, even for
-/// an O_PATH descriptor (crun: openat(O_PATH|O_NOFOLLOW) of a fresh mknod'ed
-/// /dev/null, then fchmodat(procfd, "self/fd/N")). The VFS cannot resolve the
-/// /proc spelling as a path, so this goes through fchmod/fchown on the handle.
-/// `/proc/<own>/fd/N` naming an unlinked file of a mounted filesystem ("<path> (deleted)"): the VFS
-/// handle. stat describes the open inode, as on Linux; the dead path has nothing to resolve.
-fn proc_own_deleted_fd(ns_path: &[u8]) -> Option<usize> {
-    let (fd, below) = proc_own_fd(ns_path)?;
-    if !below.is_empty() || fd >= net_server::SOCK_FD_BASE { return None; }
-    if !matches!(vfs::vfs_get_node_kind(current_pid(), fd), Some(vfs::VnodeKind::MountedFile { .. })) { return None; }
-    let h = fd_handle(fd);
-    let host = fd_host_path(h)?;
-    if host.ends_with(b" (deleted)") { Some(h) } else { None }
-}
-
-fn proc_own_tmp_inode_fd(ns_path: &[u8]) -> Option<usize> {
+/// `/proc/<own>/fd/N` naming an inode of tmpfs or a mounted filesystem (a file, directory or
+/// device node, with or without a name) or a pty: the VFS handle. The calls through the magic
+/// link act on the inode, as on Linux, even for an O_PATH descriptor (crun:
+/// openat(O_PATH|O_NOFOLLOW) of a fresh mknod'ed /dev/null, then fchmodat(procfd, "self/fd/N")).
+/// So they go to the call's form for a descriptor, never by the file's name, which may be another
+/// file's by then.
+fn proc_own_file_fd(ns_path: &[u8]) -> Option<usize> {
     let (fd, below) = proc_own_fd(ns_path)?;
     if !below.is_empty() || fd >= net_server::SOCK_FD_BASE { return None; }
     match vfs::vfs_get_node_kind(current_pid(), fd) {
-        Some(vfs::VnodeKind::TmpFile { .. }) => Some(fd_handle(fd)),
+        Some(vfs::VnodeKind::TmpFile { .. } | vfs::VnodeKind::MountedFile { .. } | vfs::VnodeKind::Pty { .. }) => Some(fd_handle(fd)),
+        _ => None,
+    }
+}
+
+/// `/proc/<own>/fd/N` naming a pipe or FIFO: its VFS handle. chmod and chown change its inode (fchmod / fchown).
+fn proc_own_pipe_fd(ns_path: &[u8]) -> Option<usize> {
+    let (fd, below) = proc_own_fd(ns_path)?;
+    if !below.is_empty() || fd >= net_server::SOCK_FD_BASE { return None; }
+    own_pipe(fd)
+}
+fn own_pipe(fd: usize) -> Option<usize> {
+    matches!(vfs::vfs_get_node_kind(current_pid(), fd), Some(vfs::VnodeKind::Pipe { .. })).then(|| fd_handle(fd))
+}
+
+/// `/dev/stdin`, `/dev/stdout` or `/dev/stderr`, links to `/proc/self/fd/N` on Linux, naming a pipe or FIFO: as `proc_own_pipe_fd`.
+fn dev_std_pipe_fd(path: &[u8]) -> Option<usize> {
+    own_pipe([&b"/dev/stdin"[..], b"/dev/stdout", b"/dev/stderr"].iter().position(|n| *n == path)?)
+}
+
+/// `/proc/<own>/fd/N` naming a file of a mounted filesystem (no memfd): N.
+fn proc_own_mounted_fd(ns_path: &[u8]) -> Option<usize> {
+    let (fd, below) = proc_own_fd(ns_path)?;
+    if !below.is_empty() || fd >= net_server::SOCK_FD_BASE { return None; }
+    match vfs::vfs_get_node_kind(current_pid(), fd) {
+        Some(vfs::VnodeKind::MountedFile { port, file_id }) if fscore::fast::memfd_name(port, file_id as u64).is_none() => Some(fd),
         _ => None,
     }
 }
@@ -10596,59 +11672,45 @@ fn fd_dir_kpath(at: &FdPlace) -> Option<KPath> {
 /// `/proc/<pid>/fd/N`, which the VFS reopens itself) is returned unchanged.
 fn follow_magic_final(kp: KPath) -> Result<KPath, isize> { follow_magic_final_x(kp, false) }
 
-/// `follow_magic_final` for an open: an fd link whose file lost its name reopens by handle
-/// (`/proc/self/fd/N` passed through to the VFS). Never for exec or path operations: those must
-/// apply the mount's noexec/nosuid flags, which a by-handle reopen cannot see.
+/// `follow_magic_final` for an open: an fd link to a file on a mounted filesystem stays `/proc/self/fd/N`, and the VFS opens
+/// that file by handle, with the flags of the descriptor's mount. A name found for it may be another file's by the time it is
+/// opened. The same for O_TMPFILE, which makes a file in that directory, and for exec.
 fn follow_magic_final_open(kp: KPath) -> Result<KPath, isize> { follow_magic_final_x(kp, true) }
 
-fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
+fn follow_magic_final_x(kp: KPath, open: bool) -> Result<KPath, isize> {
     let b = kp.bytes();
+    // The name below is for the VFS only (it numbers processes as the caller sees them); no caller has it.
+    if b.starts_with(b"/proc/.memfd-exe") { return Err(-2); }
     if let Some((pid, rest)) = proc_magic(b, b"exe") {
         if rest.is_empty() {
             if sched::exists_probe(pid) != 0 { return Err(-2); }
-            if !proc_link_allowed(pid) { return Err(-13); }
-            let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return Err(-12) };
-            let (n, m, id) = sched::exe_path_of(sched::tgid_of(pid), &mut kb).unwrap_or((0, None, None));
-            let mut kp = match &kb[..n] {
-                b"" => KPath::raw(b"/bin/init"),
-                p if p.starts_with(b"/memfd:") => KPath::raw(alloc::format!("/proc/.memfd-exe/{}", sched::tgid_of(pid)).as_bytes()),
-                p if sched::current_mntns() != 0 => KPath::resolved(&vfs::outside_object(p, id).map_err(|e| e as isize)?),
-                p => KPath::raw(p),
-            };
-            // A program without a record was run in namespace 0.
-            kp.set_via(m.or(if sched::current_mntns() != 0 { Some(MNT_GONE) } else { None }));
-            return Ok(kp);
+            return proc_linked(pid, || {
+                let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return Err(-12) };
+                let (n, m, id) = sched::exe_path_of(sched::tgid_of(pid), &mut kb).unwrap_or((0, None, None));
+                let mut kp = match &kb[..n] {
+                    b"" => KPath::raw(b"/bin/init"),
+                    p if p.starts_with(b"/memfd:") => KPath::raw(alloc::format!("/proc/.memfd-exe/{}", sched::pidns::out(sched::tgid_of(pid))).as_bytes()),
+                    p if sched::current_mntns() != 0 => KPath::resolved(&vfs::outside_object(p, id).map_err(|e| e as isize)?),
+                    p => KPath::raw(p),
+                };
+                // A program without a record was run in namespace 0.
+                kp.set_via(m.or(if sched::current_mntns() != 0 { Some(MNT_GONE) } else { None }));
+                Ok(kp)
+            });
         }
     }
-    if let Some((pid, rest)) = proc_magic(b, b"cwd") {
-        if rest.is_empty() {
-            if sched::exists_probe(pid) == 0 && !proc_root_allowed(pid) { return Err(-13); }
-            let c = sched::cwd_arc_of(pid).ok_or(-2isize)?;
-            return KPath::from_ns(c.to_vec());
+    // Of another process in a different mount namespace (a Flatpak sandbox, its xdg-dbus-proxy): the open lands in THAT
+    // namespace's tree, as on Linux, so xdg-desktop-portal can read `<root>/.flatpak-info` for every caller. The link text
+    // (readlink) stays refused: it cannot be written in our view. A chrooted target's root is its root inside its namespace.
+    for (what, is_root) in [(&b"cwd"[..], false), (b"root", true)] {
+        if let Some((pid, b"")) = proc_magic(b, what) {
+            let Some(h) = proc_hop(pid, is_root) else { return Err(-2) };
+            let (dir, tm) = h?;
+            return if tm != sched::current_mntns() { KPath::from_ns_mnt(dir.to_vec(), tm) } else { KPath::from_ns(dir.to_vec()) };
         }
     }
-    if let Some((pid, rest)) = proc_magic(b, b"root") {
-        if rest.is_empty() {
-            if sched::exists_probe(pid) != 0 { return Err(-2); }
-            if !proc_link_allowed(pid) { return Err(-13); }
-            // Another process in a different mount namespace (a Flatpak
-            // sandbox, its xdg-dbus-proxy): the open lands on the root of
-            // THAT namespace's tree, as on Linux, so xdg-desktop-portal can
-            // read `<root>/.flatpak-info` for every caller. The link text
-            // (readlink) stays refused: it cannot be written in our view.
-            let tm = sched::ns::mntns_of(pid);
-            if tm != sched::current_mntns() {
-                if tm == 0 { return Err(-13); }
-                // A chrooted target lands on its fs root inside its namespace.
-                let r = sched::root_arc_of(pid).map(|r| r.to_vec()).unwrap_or_else(|| b"/".to_vec());
-                return KPath::from_ns_mnt(r, tm);
-            }
-            let r = sched::root_arc_of(pid).map(|r| r.to_vec()).unwrap_or_else(|| b"/".to_vec());
-            return KPath::from_ns(r);
-        }
-    }
-    // /proc/<own pid>/fd/N naming a file on a mounted filesystem: reopen it
-    // by its path. The VFS reopens tmpfs files and memfds itself (by
+    // /proc/<own pid>/fd/N naming a file on a mounted filesystem: its path, for
+    // all but an open. The VFS reopens tmpfs files and memfds itself (by
     // identity, which a path cannot do for an unlinked memfd), so those keep
     // the /proc path; another process's table is not reachable from here.
     if let Some((fd, below)) = proc_own_fd(b) {
@@ -10659,9 +11721,15 @@ fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
                 at.kind,
                 Some(vfs::VnodeKind::MountedFile { port, file_id }) if fscore::fast::memfd_name(port, file_id as u64).is_none());
             if mounted {
+                if open {
+                    // The VFS takes the mount from the descriptor, with the file.
+                    let mut k = KPath::raw(alloc::format!("/proc/self/fd/{}", fd).as_bytes());
+                    k.set_via(at.unrecorded());
+                    return Ok(k);
+                }
                 let mns = sched::current_mntns();
                 if mns != 0 {
-                    // Reopen through the namespace tree so ro/nodev/mask and
+                    // Resolve through the namespace tree so ro/nodev/mask and
                     // link resolution apply, then prove it is the same file.
                     if let Some(p) = fd_ns_path(mns, &at, b"") {
                         let mut kp2 = KPath::from_ns_mnt(p, mns)?;
@@ -10669,34 +11737,17 @@ fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
                         let m1 = make_vfs_msg(vfs::VFS_FSTAT, &[fd as u64, a.as_mut_ptr() as u64]);
                         let m2 = make_vfs_msg(vfs::VFS_STAT, &[kp2.ptr() as u64, b2.as_mut_ptr() as u64]);
                         if vfs_reply_val(&vfs::handle_held(&m1, current_pid(), &file)) < 0 { return Err(-2); }
-                        // The dead name (unlinked or replaced) no longer reaches the file: the VFS reopens it by
-                        // handle (same inode, the caller's access checked against it) through /proc/self/fd/N.
-                        let by_handle = || {
-                            if !by_handle_ok { return Err(-2); }
-                            let mut k = KPath::raw(alloc::format!("/proc/self/fd/{}", fd).as_bytes());
-                            k.set_via(at.unrecorded());
-                            Ok(k)
-                        };
                         let r = vfs_reply_val(&vfs::handle(&m2, current_pid()));
-                        if r == -2 { return by_handle(); }
                         if r < 0 { return Err(r); }
-                        if vfs::read_stat_id(a.as_ptr() as usize) != vfs::read_stat_id(b2.as_ptr() as usize) { return by_handle(); }
+                        // The name is another file's by now.
+                        if vfs::read_stat_id(a.as_ptr() as usize) != vfs::read_stat_id(b2.as_ptr() as usize) { return Err(-2); }
                         kp2.set_via(at.via(mns, Some(kp2.mnt_id)));
                         return Ok(kp2);
                     }
                 }
-                if mns != 0 {
-                    return match KPath::of_file(&at) {
-                        Err(-2) if by_handle_ok => {
-                            let mut k = KPath::raw(alloc::format!("/proc/self/fd/{}", fd).as_bytes());
-                            k.set_via(at.unrecorded());
-                            Ok(k)
-                        }
-                        r => r,
-                    };
-                }
+                if mns != 0 { return KPath::of_file(&at); }
                 if let Some(host) = at.host.as_deref() {
-                    // Unlinked or replaced: its dead path no longer names the file, the VFS reopens by handle.
+                    // Unlinked or replaced: its dead path no longer names the file.
                     let mut hk = KPath::raw(host);
                     let (mut a, mut b2) = ([0u8; STAT_SIZE], [0u8; STAT_SIZE]);
                     let m1 = make_vfs_msg(vfs::VFS_FSTAT, &[fd as u64, a.as_mut_ptr() as u64]);
@@ -10704,8 +11755,7 @@ fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
                     if vfs_reply_val(&vfs::handle_held(&m1, current_pid(), &file)) >= 0 {
                         let r = vfs_reply_val(&vfs::handle(&m2, current_pid()));
                         if r == -2 || (r >= 0 && vfs::read_stat_id(a.as_ptr() as usize) != vfs::read_stat_id(b2.as_ptr() as usize)) {
-                            if !by_handle_ok { return Err(-2); }
-                            return Ok(KPath::raw(alloc::format!("/proc/self/fd/{}", fd).as_bytes()));
+                            return Err(-2);
                         }
                     }
                     hk.set_via(at.via(mns, None));
@@ -10814,6 +11864,7 @@ fn sys_openat2(dirfd: usize, path_ptr: usize, how_ptr: usize, size: usize) -> is
     }
     let raw = match copy_user_path(path_ptr) { Ok(v) => v, Err(e) => return e };
     if raw.is_empty() { return -2; }
+    if raw[0] != b'/' && dirfd_is_link(dirfd) { return -20; }
     // O_NOFOLLOW (and O_PATH|O_NOFOLLOW) acts on a final symlink itself.
     let follow_final = flags & O_NOFOLLOW == 0;
     let ns = match resolve_scoped(dirfd, None, &raw, resolve, follow_final) { Ok(p) => p, Err(e) => return e };
@@ -10853,9 +11904,16 @@ fn ns_lstat(ns: &[u8]) -> Result<(u32, u64), isize> {
     Ok((vfs::read_stat_mode(st.as_ptr() as usize), dev))
 }
 
-/// The body of symlink `ns` (namespace path).
-fn ns_readlink(ns: &[u8]) -> Result<Vec<u8>, isize> {
+/// The body of symlink `ns` (namespace path). `follow`: to follow it, which is ELOOP when its mount is nosymfollow.
+fn ns_readlink(ns: &[u8], follow: bool) -> Result<Vec<u8>, isize> {
     let kp = KPath::from_ns(ns.to_vec())?;
+    if follow {
+        let mns = kp.tree().0;
+        let no = if kp.via.map_or(false, |m| vfs::mnt_rec_flags(m) & vfs::mnt::MNT_NOSYMFOLLOW != 0) { true }
+            else if mns != 0 { vfs::mnt::flags_of(mns, kp.mnt_id) & vfs::mnt::MNT_NOSYMFOLLOW != 0 }
+            else { kp.mnt0.map_or_else(|| vfs::path_on_nosymfollow_mount(kp.bytes()), |m| m.1 & vfs::mnt::MNT_NOSYMFOLLOW != 0) };
+        if no { return Err(-40); }
+    }
     let Some(mut buf) = try_zeroed(KPATH_MAX) else { return Err(-12) };
     let m = make_vfs_msg(vfs::VFS_READLINK, &[kp.ptr() as u64, buf.as_mut_ptr() as u64, KPATH_MAX as u64]);
     let r = vfs_reply_val(&vfs::handle(&m, current_pid()));
@@ -10933,7 +11991,7 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
         cur = base.clone();
     }
     push_path(&mut todo, raw);
-    let mut hops = 0u32;
+    let (mut hops, mut swapped) = (0u32, 0u32);
 
     while let Some(comp) = todo.pop() {
         if comp == b"." { continue; }
@@ -10973,11 +12031,15 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
             if resolve & RESOLVE_NO_SYMLINKS != 0 { return Err(-40); } // ELOOP
             hops += 1;
             if hops > MAXSYMLINKS { return Err(-40); }
+            let mut target = match ns_readlink(&next, true) {
+                // Another file has the name by now.
+                Err(-22 | -2) if swapped < 100 => { swapped += 1; hops -= 1; todo.push(comp); continue; }
+                r => r?,
+            };
             if is_last {
                 let (d, l) = (KPath::from_ns(cur.clone())?, KPath::from_ns(next.clone())?);
-                vfs::link_follow_check(d.bytes(), l.bytes()).map_err(|e| e as isize)?;
+                if !vfs::link_follow_check(d.bytes(), l.bytes(), &mut target).map_err(|e| e as isize)? { todo.push(comp); continue; }
             }
-            let target = ns_readlink(&next)?;
             if target.first() == Some(&b'/') {
                 if resolve & RESOLVE_BENEATH != 0 { return Err(-18); }
                 cur = anchor.clone();
@@ -10997,13 +12059,20 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
 /// the caller's to remove). epoll_ctl on an alias registers the socket it
 /// names (see `sock_alias_args`), so those registrations are keyed by the
 /// hidden number: drop them first, before the number can be reused.
-fn close_sock_alias_target(pid: u32, sock: usize) {
+/// `maybe_held`: a running call may hold the socket (`vfs::take_handle`).
+fn close_sock_alias_target(pid: u32, sock: usize, maybe_held: bool) {
     if !fd_private() { epoll_release_fd(pid, ep_cur(), sock); }
-    let msg = make_vfs_msg(net_server::NET_CLOSE, &[sock as u64]);
+    let msg = make_vfs_msg(net_server::NET_CLOSE, &[sock as u64, !maybe_held as u64]);
     let _ = net_server::handle(&msg, pid);
 }
 
-fn sys_close(fd: usize) -> isize {
+fn sys_close(fd: usize) -> isize { close_fd(fd, false) }
+
+/// Close a descriptor that the kernel opened itself for the length of a call: the process keeps its POSIX locks on that
+/// file, which the program never opened here.
+fn close_opened(fd: usize) -> isize { close_fd(fd, true) }
+
+fn close_fd(fd: usize, internal: bool) -> isize {
     let pid = current_pid();
     let h = fd_handle(fd);
     if h == vfs::BAD_FD { return -9; } // a raw handle number is no descriptor
@@ -11016,22 +12085,32 @@ fn sys_close(fd: usize) -> isize {
     // close is EBADF, and the next open may reuse it, as on Linux.
     if fd <= 2 && !vfs::fd_redirected(pid, fd) {
         if !fd_private() { epoll_release_fd(pid, ep_cur(), fd); }
-        vfs::close_console(pid, fd);
-        return 0;
+        // False: another thread put a file there or closed it since the look above.
+        if vfs::close_console(pid, fd) || !vfs::fd_redirected(pid, fd) { return 0; }
     }
     if is_sock_handle(h) || is_epoll_handle(h) {
-        // A socket or epoll fd: the handle behind it first (its epoll
-        // registrations, keyed by the handle, go with it), then the entry.
-        close_handle(pid, h);
-    } else {
+        // A socket or epoll fd: the entry first, so that no other thread can
+        // reach the handle by this number any more (`fd_handle_held`) or
+        // close it a second time, then the handle (its epoll registrations,
+        // keyed by the handle, go with it).
+        let _end = MustFinish::new();
+        if let Some((h, maybe_held)) = vfs::take_handle(pid, fd) {
+            close_handle(pid, h, maybe_held);
+            return 0;
+        }
+        // Not a socket any more: closed by another thread, or a file that its
+        // dup2 put there, which is closed below.
+    }
+    if !fd_private() {
         // The fd's epoll registrations go BEFORE the close: once the VFS frees
         // the number, a sibling thread can be handed it for a new file and
         // register that — a forget after the close would then delete the
         // newcomer's registration (measured: a notify/mio waker lost that way
         // hung cosmic-term's exit in tokio's blocking-pool shutdown).
-        if !fd_private() { epoll_release_fd(pid, ep_cur(), fd); }
+        epoll_release_fd(pid, ep_cur(), fd);
     }
-    vfs::op::close(pid, fd)
+    // Also closes a socket that a dup2 of another thread put there after the look above.
+    vfs::op::close(pid, fd, internal)
 }
 
 /// Real Linux `struct stat` size: 144 bytes on x86-64, but only 128 on
@@ -11143,13 +12222,15 @@ fn may_mount() -> bool {
 /// O_PATH and mounts on the link). The VFS answers with the backing path, so
 /// it is mapped back through the caller's tree; a backing path with no name in
 /// the namespace (the hidden superblock space) never leaks out: EINVAL.
-/// `MS_RDONLY|MS_NODEV|MS_NOEXEC` of a mount(2) flags word as ns-0 mount flags.
+/// ro, nodev, noexec and the atime mode of a mount(2) flags word as ns-0 mount flags.
 fn ns0_mnt_flags(flags: usize) -> u8 {
-    let mut f = 0u8;
-    if flags & 1 != 0 { f |= vfs::mnt::MNT_RDONLY; }
-    if flags & 4 != 0 { f |= vfs::mnt::MNT_NODEV; }
-    if flags & 8 != 0 { f |= vfs::mnt::MNT_NOEXEC; }
-    f
+    vfs::ms_to_mnt(0, flags, false) & !vfs::mnt::MNT_NOSUID // every alias mount is nosuid by itself
+}
+
+/// The flags of an MS_REMOUNT of the ns-0 alias/bind mount at exactly `mp`: replaced, but for an atime mode the call
+/// does not name.
+fn ns0_remount_flags(mp: &[u8], flags: usize) -> u8 {
+    vfs::ms_to_mnt(vfs::alias::shown_flags(mp), flags, true) & !vfs::mnt::MNT_NOSUID
 }
 
 fn mstr_kpath(m: MStr) -> Result<KPath, isize> {
@@ -11168,14 +12249,15 @@ fn resolve_mount_target(target_m: MStr) -> Result<Vec<u8>, isize> {
 fn fd_mount_ns_path(fd: usize) -> Result<Vec<u8>, isize> {
     // A detached tree (open_tree clone) that move_mount has attached: the
     // descriptor names the moved mount at its new place.
-    if let Ok((4, id)) = vfs::nsfd_target(current_pid(), fd) {
-        if let Some((ns, p)) = vfs::mnt::attached_at(id as sched::ns::NsId) {
+    let nsfd = vfs::nsfd_target(current_pid(), fd);
+    if let Some(t) = nsfd.as_ref().ok().filter(|t| t.kind == 4) {
+        if let Some((ns, p)) = vfs::mnt::attached_at(t.id()) {
             if ns == sched::current_mntns() { return Ok(p); }
         }
     }
     // A descriptor opened on a bound nsfs file (bwrap's /run/.userns) is an
     // anon_inode with no backing path: it names the mount it was opened through.
-    if vfs::nsfd_target(current_pid(), fd).is_ok() {
+    if nsfd.is_ok() {
         let mns = sched::current_mntns();
         if let Some((n, m)) = vfs::fd_mnt(current_pid(), fd) {
             if mns != 0 && n as sched::ns::NsId == mns {
@@ -11183,17 +12265,25 @@ fn fd_mount_ns_path(fd: usize) -> Result<Vec<u8>, isize> {
             }
         }
     }
-    let mut host = fd_host_path(fd).ok_or(-2isize)?;
+    let at = FdPlace::of(fd);
+    let mns = sched::current_mntns();
+    if mns == 0 {
+        // Only a mount of this namespace can be bound or mounted on, by the name it has here: that has its flags.
+        if at.mnt.map_or(false, |m| !vfs::mnt_rec_mounted(m)) { return Err(-22); }
+        if let Some(n) = at.name_in_mount() { return Ok(n); }
+        // (It has none below the caller's root, or something is mounted over it.)
+        if at.mnt.map_or(false, |m| m.0 == u16::MAX && vfs::alias::is_gen(m.1) && vfs::mnt_rec_flags(m) != 0) { return Err(-22); }
+    }
+    let mut host = at.host.clone().ok_or(-2isize)?;
     // A cgroup2 directory reports its absolute cgroup path, but the tree is
     // served relative to the reader's cgroup namespace root: a descriptor
     // anywhere in it names the mount point /sys/fs/cgroup.
     if vfs::cgroupfs::is_path(&host) { host.truncate(vfs::cgroupfs::ROOT.len()); }
-    let mns = sched::current_mntns();
     // The mount the descriptor was opened through names it (bwrap 0.12 mounts
     // onto O_PATH fds of /newroot/<x>, whose backing is also visible under /oldroot).
     let via = if mns != 0 {
-        match vfs::fd_mnt(current_pid(), fd) {
-            Some((n, m)) if n as sched::ns::NsId == mns && m != 0 => vfs::mnt::reverse_via(mns, &host, m),
+        match at.mnt {
+            Some((n, m, _)) if n as sched::ns::NsId == mns && m != 0 => vfs::mnt::reverse_via(mns, &host, m),
             _ => None,
         }
     } else { None };
@@ -11230,7 +12320,11 @@ fn mount_target_kpath(target_m: MStr) -> Result<KPath, isize> {
 
 /// A path for mount calls, which work on the caller's mount tree: EINVAL for one outside it, as Linux
 /// for a detached mount and one of another namespace.
-fn in_tree(kp: KPath) -> Result<KPath, isize> { if kp.in_own_tree() { Ok(kp) } else { Err(-22) } }
+fn in_tree(kp: KPath) -> Result<KPath, isize> {
+    // (In namespace 0 the path alone does not tell: `KPath::via`.)
+    let there = sched::current_mntns() != 0 || kp.via.map_or(true, vfs::mnt_rec_mounted);
+    if there && kp.in_own_tree() { Ok(kp) } else { Err(-22) }
+}
 
 /// A MS_BIND source spelled `/proc/self/fd/N` where N is an opened nsfs file
 /// (bwrap's `--bind /proc/self/ns/user /run/.userns` opens the source O_PATH and
@@ -11247,6 +12341,13 @@ fn nsfd_bind_source(source_m: MStr) -> Option<Vec<u8>> {
         if let Some((n, b"")) = proc_own_fd(rp.bytes()) { fd = Some(n); }
     }
     vfs::nsfd_bind_source(current_pid(), fd?)
+}
+
+/// Result `r` of a syscall that changes the caller's mount table (nothing propagates to other namespaces): success wakes whoever
+/// polls the `mountinfo` or `mounts` file of a process in it.
+fn mnt_event(r: isize) -> isize {
+    if r == 0 { procfs_server::mounts_changed(sched::current_mntns()); }
+    r
 }
 
 fn sys_mount(source_ptr: usize, target_ptr: usize, fstype_ptr: usize, flags: usize, data_ptr: usize) -> isize {
@@ -11270,7 +12371,6 @@ fn do_mount(
     // honoured: f2fs commits a clean-unmount checkpoint on the way to
     // read-only (init's last step before reboot(2)).
     const MS_RDONLY:  usize = 1;
-    const MS_NOSUID:  usize = 2;
     const MS_REMOUNT: usize = 32;
     // A task in a mount namespace of its own mounts into that namespace's
     // tree only (and needs CAP_SYS_ADMIN over the namespace's owner).
@@ -11299,43 +12399,92 @@ fn do_mount(
         // A tmpfs root (/tmp, /dev/shm, /run/user): nosuid/nodev/noexec.
         if vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
         let t = if t.len() > 1 { t.trim_end_matches('/') } else { t };
+        // MS_REMOUNT|MS_BIND changes the flags of that one mount and never the file system below it, which a bind of a
+        // whole mount (`t` is then the mount point of its source) would otherwise reach.
+        let alias_mp = {
+            let n = target_path.ns_bytes();
+            if n.len() > 1 && n.ends_with(b"/") { &n[..n.len() - 1] } else { n }
+        };
+        if flags & 4096 != 0 && vfs::alias::is_mountpoint(alias_mp) {
+            let fl = ns0_remount_flags(alias_mp, flags);
+            if let Some(id) = vfs::alias::id_at(alias_mp).filter(|&id| fl & vfs::mnt::MNT_RDONLY != 0 && vfs::alias::flags_by_id(id).map_or(false, |f| f & vfs::mnt::MNT_RDONLY == 0)) {
+                if !mount_to_ro(&|| mnt_has_writers(u16::MAX, id), &|ro| vfs::alias::set_ro(id, ro)) { return -16; }
+            }
+            vfs::alias::set_flags(alias_mp, fl);
+            // Every other alias is nosuid by itself; a further mount of an f2fs volume has the flag of its own.
+            if vfs::alias::f2fs_source_at(alias_mp).is_some() { vfs::alias::set_suid(alias_mp, flags & 2 == 0); } // MS_NOSUID
+            return 0;
+        }
+        // The same on the mount point of a file system: read-only is then a matter of this mount.
+        if flags & 4096 != 0 {
+            let Some(e) = vfs::top_mount_at(t) else { return -22 };
+            let writers = || vfs::ofd::writer_on_first(e.port) || mapped_for_write(|m| m.via == MapVia { mnt: (0, 0), port: e.port });
+            if flags & MS_RDONLY != 0 && !e.mnt_ro && !mount_to_ro(&writers, &|ro| vfs::set_mount_ro(e.port, ro)) { return -16; }
+            vfs::set_mount_flags(e.port, vfs::MountFlags::from_ms(flags));
+            vfs::set_mount_atime(e.port, flags, true);
+            vfs::set_mount_own(e.port, Some(flags & MS_RDONLY != 0), flags & vfs::MS_NOSYMFOLLOW != 0);
+            return 0;
+        }
         let data = || -> Result<alloc::string::String, isize> {
             let data = if data_m.is_null() { Vec::new() } else { data_m.copy(1024)? };
             let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
             core::str::from_utf8(&data[..end]).map(alloc::string::String::from).map_err(|_| -22isize)
         };
-        // A further mount of an f2fs volume (lane f2fsdblmnt2): the read-only state belongs to the shared instance.
-        if vfs::mount_at_prefix(t).is_none() {
-            let inst = vfs::alias::f2fs_source_at(target_path.ns_bytes())
-                .and_then(|src| vfs::mounts().find(|e| e.prefix.as_bytes() == &src[..]));
+        // A further mount of an f2fs volume (lane f2fsdblmnt2): the read-only state belongs to the shared instance, the other
+        // flags to this mount. Asked by the name the caller sees: `t` is where the volume's first mount stands.
+        // (MS_REMOUNT | MS_BIND changes the flags of this mount alone, above.)
+        {
+            let inst = vfs::alias::f2fs_source_at(alias_mp)
+                .and_then(|(src, dev)| vfs::mounts().find(|e| e.prefix.as_bytes() == &src[..] && e.device.as_bytes() == &dev[..]));
             if let Some(e) = inst {
+                // The volume and the mount say the same afterwards, also when the process is killed.
+                let _stay = sched::ksync::must_finish();
                 let r = remount_f2fs(e.prefix, e.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
-                if r == 0 { vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags)); }
+                if r == 0 {
+                    vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags));
+                    vfs::alias::set_suid(alias_mp, flags & 2 == 0); // MS_NOSUID
+                }
                 return r;
             }
         }
-        let entry = match vfs::mount_at_prefix(t) {
+        let entry = match vfs::top_mount_at(t) {
             Some(e) => e,
             // An alias mount (proc/devtmpfs/sysfs/bind) has no flags to
             // change; anything else is not a mount point.
             None if vfs::alias::is_mountpoint(target_path.ns_bytes()) => {
                 // Per-mount flags of an ns-0 alias/bind mount (replaced, as a Linux remount does).
-                vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags));
+                vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags));
                 return 0;
             }
             None => return -22, // EINVAL: not a mount point
         };
+        // The file system and the mount table say the same afterwards, also when the process is killed.
+        let _stay = sched::ksync::must_finish();
         // proc and the like have no handler: nothing to commit.
         let r = crate::fstype::get(entry.fstype).and_then(|ty| ty.def().remount)
             .and_then(|f| f(entry.prefix, entry.port, flags & MS_RDONLY != 0, Some(flags), &data)).unwrap_or(0);
         // A remount's flags replace the old ones, nosuid included; a refused one changes nothing.
-        if r == 0 { vfs::set_mount_nosuid(entry.prefix, flags & MS_NOSUID != 0); }
+        if r == 0 {
+            // The flags are those of the mount named. A bind mount of another mount leaves its source's alone; a tmpfs
+            // instance keeps them with its hidden mount (enforced there) and with the alias (listed there).
+            let alias = vfs::alias::is_mountpoint(alias_mp);
+            if !alias || vfs::mnt::is_sb_path(entry.prefix.as_bytes()) {
+                vfs::set_mount_flags(entry.port, vfs::MountFlags::from_ms(flags));
+                vfs::set_mount_atime(entry.port, flags, flags & 32 != 0);
+                vfs::set_mount_own(entry.port, Some(false), flags & vfs::MS_NOSYMFOLLOW != 0); // the volume has the state now
+            }
+            if alias { vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags)); }
+        }
         return r;
     }
     const MS_BIND: usize = 4096;
     // The mount point is a real path — resolve it against the cwd (and the
     // caller's chroot) so `mount /dev/vda mnt` and `mount /dev/vda /mnt` agree.
     let target_path = match mount_target_kpath(target_m) { Ok(p) => p, Err(e) => return e };
+
+    // A bind of a place onto itself covers nothing.
+    if covers_shared_volume(&target_path)
+        && !(flags & MS_BIND != 0 && mount_target_kpath(source_m).is_ok_and(|s| s.ns_bytes() == target_path.ns_bytes())) { return -16; } // EBUSY
 
     // Alias mounts: a bind mount, or one of the filesystems this kernel serves
     // under a fixed prefix (proc, devtmpfs, sysfs, devpts). Mounting one
@@ -11347,6 +12496,7 @@ fn do_mount(
         match fstype_m.short() { Ok(v) => v, Err(e) => return e }
     };
     if flags & MS_BIND == 0 { if let Err(e) = mount_data_check(&fstype_raw, data_m) { return e; } }
+    let mut bind_fl = 0u8; // the flags of the mount that is bound
     let alias_src: Option<(Vec<u8>, &'static str)> = if flags & MS_BIND != 0 {
         let mut src_opt = None;
         let nsb = match nsfd_bind_source(source_m) {
@@ -11377,6 +12527,7 @@ fn do_mount(
             Ok(None) => {}
         }
         let Some(src) = src_opt else { return -2 };
+        bind_fl = src.mnt0.map_or_else(|| vfs::path_mount_flags(src.bytes()), |m| m.1);
         Some((src.bytes().to_vec(), "none"))
     } else {
         match &fstype_raw[..] {
@@ -11428,9 +12579,12 @@ fn do_mount(
         } else { src };
         // MS_BIND copies the source mount's flags (flags in the same call are
         // ignored, as on Linux); a fresh mount takes the ones asked for.
-        let new_fl = if flags & MS_BIND != 0 { vfs::alias::flags_at(&src) } else { ns0_mnt_flags(flags) };
+        let new_fl = if flags & MS_BIND != 0 { bind_fl } else { ns0_mnt_flags(flags) };
+        const MS_REC: usize = 0x4000;
+        // What is mounted below has its own flags: with MS_REC, and in /dev or /sys mounted on their own place.
+        let whole = if flags & MS_BIND != 0 { flags & MS_REC != 0 } else { mp == &src[..] };
         return match vfs::alias::add(mp, &src, fstype, &device) {
-            Ok(()) => { if new_fl != 0 { vfs::alias::set_flags(mp, new_fl); } if fstype == "cgroup2" { vfs::cgroupfs::set_mounted(); } 0 }
+            Ok(()) => { if whole { vfs::alias::set_recursive(mp); } if new_fl != 0 { vfs::alias::set_flags(mp, new_fl); } if fstype == "cgroup2" { vfs::cgroupfs::set_mounted(); } 0 }
             Err(e) => {
                 if let Some(id) = vfs::devpts::inst_of_backing(&src) { vfs::devpts::discard(id); }
                 e as isize
@@ -11452,10 +12606,22 @@ fn do_mount(
         Err(_) => return -22, // EINVAL
     };
 
-    // Resolve the type in the registry; each type mounts itself.
+    // Resolve the type in the registry; each type mounts itself. The device's "being mounted" mark, the pin of the type and a
+    // half-built mount are undone, or completed, by this thread only: also when the process is killed.
+    let _stay = sched::ksync::must_finish();
     let ty = match crate::fstype::get_or_load(fstype_str) { Some(t) => t, None => return -19 }; // ENODEV
     let mount = match ty.def().mount { Some(f) => f, None => return -22 }; // EINVAL: registered, not mountable
+    let _loops = crate::loopdisk::Mounting;
     mount(&MountCall { source: source_str, target: &target_path, target_str, fstype: fstype_str, flags, data: data_m, ex })
+}
+
+/// Is `target` a mount point of an f2fs volume that is mounted at another place as well? The volume's further mounts are known by the
+/// path of its first one, so what covers that would show in all of them, and one made on a further mount lands on the first. Linux
+/// allows such a mount; here it is EBUSY.
+fn covers_shared_volume(target: &KPath) -> bool {
+    let Ok(t) = core::str::from_utf8(target.bytes()) else { return false };
+    let t = if t.len() > 1 { t.trim_end_matches('/') } else { t };
+    vfs::top_mount_at(t).is_some_and(|e| e.fstype == "f2fs" && f2fs_server::has_other_mounts(e.prefix, e.port))
 }
 
 /// The decoded arguments of a mount(2) handed to a type's `mount` entry point.
@@ -11469,6 +12635,41 @@ pub(crate) struct MountCall<'a> {
     ex: &'a MountExtra,
 }
 
+/// The built-in tmpfs trees that are memfs instances (`tmpfs.builtin=`): mount point and superblock. Written once, at boot.
+static BUILTIN_TMPFS: spin::Once<Vec<(&'static [u8], u32)>> = spin::Once::new();
+
+/// Is the instance made at boot still what is mounted at `mp`? (After umount and mount it is a tmpfs like any other.)
+fn builtin_tmpfs_at(mp: &[u8]) -> bool {
+    BUILTIN_TMPFS.get().map_or(false, |v| v.iter().any(|&(m, sb)| m == mp && vfs::alias::tmpfs_sb_at(mp).map_or(false, |x| x.0 == sb)))
+}
+
+/// Put a memfs instance on each built-in tmpfs tree `tmpfs.builtin=` names, before any program runs. A tree whose instance
+/// cannot be made stays on the VFS pool. Returns the trees that were replaced.
+pub(crate) fn mount_builtin_tmpfs() -> usize {
+    let want = memfs_server::builtin();
+    if want == 0 { return 0; }
+    let trees: [(u32, &'static [u8], u16, &[(&[u8], u32)]); 3] = [
+        (memfs_server::BUILTIN_TMP, b"/tmp", 0o1777, &[]),
+        (memfs_server::BUILTIN_SHM, b"/dev/shm", 0o1777, &[]),
+        (memfs_server::BUILTIN_RUN, b"/run", 0o755, &[(b"user", 0o755), (b"user/0", 0o700)]),
+    ];
+    let mut done = Vec::new();
+    for (bit, mp, mode, dirs) in trees {
+        if want & bit == 0 { continue; }
+        let o = memfs_server::MountOpts { mode: Some(mode), ..Default::default() };
+        let Ok((sb, root)) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy)) else { continue };
+        vfs::mnt::sb_get(sb); // dropped below: a tree that is not mounted goes with it
+        if memfs_server::mount_hidden(sb, &root, &o, 0, 0, vfs::MountFlags::from_ms(0)) == 0
+            && memfs_server::seed_dirs(sb, dirs).is_ok() && vfs::alias::add(mp, &root, "tmpfs", b"tmpfs").is_ok()
+        { done.push((mp, sb)); }
+        vfs::mnt::sb_put(sb);
+    }
+    let n = done.len();
+    if n != 0 { vfs::set_tmpfs_replaced(); }
+    BUILTIN_TMPFS.call_once(|| done);
+    n
+}
+
 /// tmpfs. The tmpfs roots are built in: mounting tmpfs onto one sets its nosuid/nodev/noexec
 /// flags (its contents stay). Elsewhere: a fresh instance, exposed as an alias mount.
 pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
@@ -11478,10 +12679,12 @@ pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
     // alias holds the reference that keeps it alive; umount frees it.
     let mp = target_path.ns_bytes();
     if mp == b"/" { return -16; } // EBUSY
+    if builtin_tmpfs_at(mp) { vfs::alias::set_flags(mp, (flags & 0x0e) as u8); return 0; }
     match kpath_is_dir(target_path) { Ok(true) => {} Ok(false) => return -20, Err(e) => return e }
     let (sb, root) = match tmpfs_new_instance(flags, data_m, ex) { Ok(x) => x, Err(e) => return e };
     vfs::mnt::sb_get(sb); // creator's reference, dropped below
     let r = vfs::alias::add(mp, &root, "tmpfs", b"tmpfs");
+    if r.is_ok() && ns0_mnt_flags(flags) != 0 { vfs::alias::set_flags(mp, ns0_mnt_flags(flags)); }
     vfs::mnt::sb_put(sb);
     return match r { Ok(()) => 0, Err(e) => e as isize };
 
@@ -11489,7 +12692,15 @@ pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
 
 #[cfg(feature = "drv-fuse-fs")]
 pub(crate) fn mount_fuse(c: &MountCall<'_>) -> isize {
-    sys_mount_fuse(c.source, c.target.bytes(), c.fstype, c.flags, c.data, c.ex)
+    fn any_dev(_: usize) -> bool { true }
+    // `fuseblk`: the source is a block device, and the mount claims it (Linux `get_tree_bdev`).
+    let mut _claim = None;
+    let dev = if c.fstype == "fuseblk" || c.fstype.starts_with("fuseblk.") {
+        let d = match blk_mount_args(c, any_dev) { Ok((d, _, _, c)) => { _claim = Some(c); d } Err(e) => return e };
+        if f2fs_server::dev_mounted(d) || f2fs_server::dev_detached(d) || crate::fstype::dev_mounted(d) { return -16; } // EBUSY
+        Some(d)
+    } else { None };
+    sys_mount_fuse(c.source, c.target.bytes(), c.fstype, c.flags, c.data, c.ex, dev)
 }
 
 /// Resolve the block device of a block-backed mount (`probe` = the type's superblock test), apply
@@ -11509,12 +12720,14 @@ fn mount_point_static(target_str: &str) -> &'static str {
     }
 }
 
-fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize, bool, &'static str), isize> {
+/// Device, read-only, mount point, and the claim on the disk that keeps an eject away: hold it until the mount is in its file
+/// system's table.
+fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize, bool, &'static str, drivers::blkdev::DiskClaim), isize> {
     let (source_str, target_str, flags) = (c.source, c.target_str, c.flags);
     const MS_RDONLY: usize = 1;
     // Source forms: `/dev/root` (resolved now — see blkdev::resolve_root),
-    // `/dev/<registry name>` (vdb, sda2, …), `LABEL=`/`PARTUUID=`, or a bare
-    // registry index.
+    // `/dev/<registry name>` (vdb, sda2, …), `LABEL=`/`UUID=`/`PARTUUID=`, or a
+    // bare registry slot number.
     let dev_idx = if source_str == "/dev/root" {
         match drivers::blkdev::resolve_root(crate::boot_cmdline(), crate::boot_disk()) {
             Ok(i) => {
@@ -11529,7 +12742,7 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
             Err(drivers::blkdev::RootErr::Ambiguous) => return Err(-76), // ENOTUNIQ
         }
     } else if let Some(r) = drivers::blkdev::resolve_source(source_str, crate::boot_cmdline(), crate::boot_disk()) {
-        // `LABEL=<f2fs label>` / `PARTUUID=<id>`: fstab's /home entry is
+        // `LABEL=<f2fs label>` / `UUID=<id>` / `PARTUUID=<id>`: fstab's /home entry is
         // `LABEL=leandros-home`, on QEMU's vdc or a stick's home partition.
         match r {
             Ok(i) => {
@@ -11544,17 +12757,20 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
             Err(drivers::blkdev::RootErr::Ambiguous) => return Err(-76), // ENOTUNIQ
         }
     } else if let Some(name) = source_str.strip_prefix("/dev/") {
-        match drivers::blkdev::lookup_name(name) {
-            Some(i) => i,
-            None => return Err(-6), // ENXIO, as an out-of-range /dev/vdX always was
+        match crate::loopdisk::find(name).unwrap_or_else(|| drivers::blkdev::lookup_name(name).ok_or(-6)) {
+            Ok(i) => i,
+            Err(e) => return Err(e), // ENXIO, as an out-of-range /dev/vdX always was
         }
-    } else if let Ok(idx) = source_str.parse::<usize>() {
-        idx
+    } else if let Ok(slot) = source_str.parse::<usize>() {
+        match drivers::blkdev::id_at(slot) { Some(i) => i, None => return Err(-6) } // ENXIO
+    } else if ["LABEL=", "UUID=", "PARTLABEL=", "PARTUUID=", "ID="].iter().any(|t| source_str.starts_with(t)) {
+        return Err(-2); // ENOENT: a name for a device, but none that this kernel can look up
     } else {
         return Err(-22); // EINVAL
     };
 
-    if dev_idx >= drivers::blkdev::device_count() {
+    let Some(claim) = drivers::blkdev::claim_mount(dev_idx) else { return Err(-16) }; // EBUSY
+    if drivers::blkdev::describe(dev_idx).map_or(true, |d| d.gone) {
         return Err(-6); // ENXIO
     }
 
@@ -11580,17 +12796,43 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
     // was gone, so every later stat/open/getdents64 under it failed in
     // `call_port` (it was reported as ENOMEM). Only init, which never
     // exits, had working mounts.
-    Ok((dev_idx, read_only, mount_point))
+    Ok((dev_idx, read_only, mount_point, claim))
 }
 
 // ── overlay (lane ovl1) ──────────────────────────────────────────────────────────────────────
 
-/// Mounted overlays: mount point -> ports of the layer mounts they pin, and the mount id of the credential
-/// registered for the generic (VFS path) layer adapter.
-static OVL_MOUNTS: spin::Mutex<Vec<(&'static str, u32, Vec<u32>, u32)>> = spin::Mutex::new(Vec::new());
+/// A mounted overlay.
+struct OvlMnt {
+    /// Mount point (backing path; a hidden superblock root for a mount made in a mount namespace).
+    mp: &'static str,
+    port: u32,
+    /// Ports of the layer mounts it pins.
+    layers: Vec<u32>,
+    /// Mount id of the credential registered for the layer accesses (`vfs::ovl::register`).
+    mid: u32,
+    /// Hidden superblocks (a namespace's tmpfs) its layers live on, one reference each.
+    sbs: Vec<vfs::mnt::SbId>,
+    /// `volatile`: syncfs does not reach the layers.
+    volatile_: bool,
+    /// 1 + that of the deepest layer (Linux `s_stack_depth`; `vfs::ovl::MAX_DEPTH`).
+    depth: u8,
+    /// Its superblock is gone, but there was no memory to take it down: [`ovl_retry_left`] does.
+    left: bool,
+}
+impl OvlMnt {
+    /// The overlay is gone: give back what it held. Not under the `OVL_MOUNTS` lock.
+    fn release(self) {
+        for p in self.layers { fscore::stack::unpin_port(p); }
+        vfs::ovl::unregister(self.mid);
+        for sb in self.sbs { vfs::mnt::sb_put(sb); }
+    }
+}
+static OVL_MOUNTS: spin::Mutex<Vec<OvlMnt>> = spin::Mutex::new(Vec::new());
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
 static OVL_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x100);
 
 /// Lexically normalise an absolute path (`.`, `..`, `//`).
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
 fn ovl_normalize(p: &[u8]) -> Vec<u8> {
     let mut st: Vec<&[u8]> = Vec::new();
     for c in p.split(|&b| b == b'/') {
@@ -11602,10 +12844,50 @@ fn ovl_normalize(p: &[u8]) -> Vec<u8> {
     o
 }
 
+/// How many overlays the mount served on `port` is made of: 0 when it is none. As on Linux a FUSE mount counts as 0, whatever
+/// its daemon reads from: the daemon's calls run in its own threads.
+fn ovl_depth(port: u32) -> u8 {
+    if !fscore::serve::get(port).is_some_and(|s| s.info.name == "overlay") { return 0; }
+    OVL_MOUNTS.lock().iter().find(|m| m.port == port).map_or(vfs::ovl::MAX_DEPTH, |m| m.depth)
+}
+
+/// The mount a layer directory `kp` lies on.
+struct OvlLayerMnt {
+    /// Its id, to compare two layers by.
+    id: u32,
+    rdonly: bool,
+}
+
+/// Linux `clone_private_mount` of a layer directory: EINVAL when the mount it lies on is unbindable, is not one of the
+/// caller's namespace, or has locked children below the directory. Its nosuid, nodev and noexec are, as on Linux, not
+/// those of the overlay: that has the flags of its own mount, and `nodev` always when a user namespace mounted it.
+fn ovl_layer_mnt(kp: &KPath) -> Result<OvlLayerMnt, isize> {
+    let fs_ro = vfs::path_on_rdonly_mount(kp.bytes());
+    let mns = sched::current_mntns();
+    let (id, flags) = if mns == 0 {
+        vfs::alias::mount_at(kp.ns_bytes()).unwrap_or((0, 0))
+    } else {
+        let mut m = vfs::mnt::private_clone(mns, kp.ns_bytes()).map_err(|e| e as isize)?;
+        if m.2 != kp.bytes() {
+            // Reached through a link of /proc: the mount is the one the directory has a name on in this namespace.
+            let p = vfs::mnt::reverse(mns, kp.bytes(), 0).ok_or(-22isize)?;
+            m = vfs::mnt::private_clone(mns, &p).map_err(|e| e as isize)?;
+            if m.2 != kp.bytes() { return Err(-22); }
+        }
+        (m.0, m.1)
+    };
+    Ok(OvlLayerMnt { id, rdonly: fs_ro || flags & vfs::mnt::MNT_RDONLY != 0 })
+}
+
 /// One overlay layer directory (`path`, relative to the caller's cwd or absolute, symlinks followed) as a stacking
 /// `Layer`. A mount served by fscore is used directly; any other mount (the legacy f2fs, the built-in tmpfs roots)
-/// goes through the generic `VfsFs` adapter over the VFS path operations. Err = errno.
-fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs::VfsFs>) -> Result<(fscore::stack::Layer, Vec<u8>), isize> {
+/// goes through the generic `VfsFs` adapter over the VFS path operations, and so does every layer unless `direct`:
+/// the trait calls of a layer check no permissions, so only a mounter that passes every check anyway may use them. A layer
+/// on an overlay always goes through the adapter, whose numbers and calls are independent of the overlay below.
+/// Err = errno.
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
+fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs::VfsFs>, run: &fscore::stack::RunAsFn, direct: bool) -> Result<(fscore::stack::Layer, Vec<u8>, OvlLayerMnt), isize> {
+    let in_ns = sched::current_mntns() != 0;
     let mut abs: Vec<u8> = Vec::new();
     if !path.starts_with('/') {
         match sched::current_cwd_arc() { Some(c) => abs.extend_from_slice(&c), None => abs.push(b'/') }
@@ -11614,24 +12896,27 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
     abs.extend_from_slice(path.as_bytes());
     let mut hops = 0;
     loop {
-        let kp = KPath::from_ns(ovl_normalize(&abs))?;
+        // In a mount namespace links are followed in its own path space first (what the link says there is not a backing
+        // path); the walk below then meets none.
+        let kp = ns_follow_links(KPath::from_ns(ovl_normalize(&abs))?)?;
+        let mut mnt = ovl_layer_mnt(&kp)?;
         let bp = kp.bytes().to_vec();
         let (port, plen) = vfs::route_port_of(&bp).unwrap_or((0, 0));
-        let Some(sv) = fscore::serve::get(port) else {
+        let Some(sv) = fscore::serve::get(port).filter(|s| direct && s.info.name != "overlay") else {
             // Not an fscore mount: the generic VFS-path adapter, with the same symlink following (`ovl.vfsfs=0` on the
             // kernel command line refuses it, as before lane ovl2).
             if crate::boot_cmdline().map_or(false, |c| c.split_whitespace().any(|w| w == "ovl.vfsfs=0")) { return Err(-22); }
             let mut cur = bp.clone();
             loop {
-                let ino = ad.ino_of(&cur);
+                let ino = ad.ino_of(&cur).map_err(|e| e.neg() as isize)?;
                 let a = fscore::InodeOps::getattr(&**ad, ino).map_err(|e| e.neg() as isize)?;
                 if a.kind() == fscore::S_IFLNK {
                     hops += 1;
-                    if hops > 40 { return Err(-40); }
+                    if hops > 40 || in_ns { return Err(-40); } // in_ns: a link put there since the resolution above
                     let cut = cur.iter().rposition(|&c| c == b'/').unwrap_or(0).max(1);
-                    vfs::link_follow_check(&cur[..cut], &cur).map_err(|e| e as isize)?;
                     let mut t = Vec::new();
                     fscore::InodeOps::readlink(&**ad, ino, &mut t).map_err(|e| e.neg() as isize)?;
+                    if !vfs::link_follow_check(&cur[..cut], &cur, &mut t).map_err(|e| e as isize)? { continue; }
                     let mut n = if t.first() == Some(&b'/') { t } else {
                         let mut d = cur.clone();
                         while d.last().map_or(false, |&c| c != b'/') { d.pop(); }
@@ -11639,7 +12924,9 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
                         d
                     };
                     n = ovl_normalize(&n);
-                    cur = KPath::from_ns(n)?.bytes().to_vec();
+                    let kp = KPath::from_ns(n)?;
+                    mnt = ovl_layer_mnt(&kp)?;
+                    cur = kp.bytes().to_vec();
                     continue;
                 }
                 if !a.is_dir() { return Err(-20); }
@@ -11657,8 +12944,8 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
                         _ => None,
                     }
                 });
-                let layer = fscore::stack::Layer { fs: ad.clone() as alloc::sync::Arc<dyn fscore::Fs>, root: ino, read: None, port, notify: None, real: Some(real) };
-                return Ok((layer, cur));
+                let layer = fscore::stack::Layer { fs: ad.clone() as alloc::sync::Arc<dyn fscore::Fs>, root: ino, read: None, port, notify: None, real: Some(real), run_as: None, by_path: true };
+                return Ok((layer, cur, mnt));
             }
         };
         // Walk the components below the mount, following symlinks inside it (an absolute target restarts the resolution).
@@ -11672,7 +12959,7 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
             let e = sv.fs.lookup(cur, &comp, cx).map_err(|e| e.neg() as isize)?;
             if e.attr.kind() == fscore::S_IFLNK {
                 hops += 1;
-                if hops > 40 { return Err(-40); }
+                if hops > 40 || in_ns { return Err(-40); }
                 if pending.is_empty() {
                     let d = sv.fs.getattr(cur).map_err(|e| e.neg() as isize)?;
                     let d = xattr::FileMeta { mode: d.mode as u16, uid: d.uid, gid: d.gid };
@@ -11696,79 +12983,179 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
         let a = sv.fs.getattr(ino).map_err(|e| e.neg() as isize)?;
         if !a.is_dir() { return Err(-20); }
         let sv2 = sv.clone();
+        let remote = fscore::fast::remote(port);
         let read: fscore::stack::ReadFn = alloc::sync::Arc::new(move |i, off, dst, len| {
+            // A remote file system (FUSE) reads through an open file only: one of its own for this read, as the mounter.
+            if remote {
+                let cx = crate::fstype::remote_cx(current_pid());
+                let (fh, _) = sv2.fs.open(i, 0, &cx)?;
+                let r = sv2.fs.read_file(i, fh, off, dst, len, &cx);
+                sv2.fs.release(i, fh);
+                return r;
+            }
             let r = sv2.read_at(i.0, off, dst, len);
             if r < 0 { Err(fscore::Errno(-r as i32)) } else { Ok(r as usize) }
         });
         let sv3 = sv.clone();
         let notify: fscore::stack::NotifyFn = alloc::sync::Arc::new(move |i, n| match n { Some(n) => sv3.inval_entry(i, n), None => sv3.drop_inode(i) });
         // A FUSE layer (remote) keeps its own mapping handle: no redirect.
-        let real: Option<fscore::stack::RealFn> = if fscore::fast::remote(port) { None } else {
+        let real: Option<fscore::stack::RealFn> = if remote { None } else {
             let sv4 = sv.clone();
             Some(alloc::sync::Arc::new(move |i, _fh| sv4.sb_id().map(|s| fscore::stack::RealTarget::Ino { port, sb: fscore::SbId(s), ino: i.0 })))
         };
-        return Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port, notify: Some(notify), real }, bp));
+        let run_as = Some(fscore::stack::RunAs { run: run.clone(), always: remote });
+        return Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port, notify: Some(notify), real, run_as, by_path: remote }, bp, mnt));
     }
 }
 
-/// mount -t overlay. With `upperdir`/`workdir` the overlay is writable (copy-up, whiteouts, dirops); layers may be on
-/// any mounted file system. Without an upper layer, or with `ro`, it is read-only.
+/// CONFIG_OVERLAY_FS=n: no such file system, also when a module of that name registers (it was built for another kernel).
+#[cfg(not(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs")))]
+pub(crate) fn mount_overlay(_c: &MountCall<'_>) -> isize { -19 }
+#[cfg(not(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs")))]
+fn ovl_mount_at(_data_m: MStr, _flags: usize, _target: &str, _hidden: bool) -> Result<(&'static str, Option<(fscore::stack::Layer, fscore::Cx)>), isize> { Err(-19) }
+
+/// A killable wait on `q`: until `cond()` (true), or a signal the thread will die of is pending (false).
+pub(crate) fn ovl_wait(q: &sched::ksync::KWaitQueue, mut cond: impl FnMut() -> bool) -> bool {
+    let mut ok = false;
+    q.wait_event_killable_deadline(|| { ok = cond(); ok || sched::signal::ending_signal_pending() }, u64::MAX);
+    ok
+}
+
+/// Sleeping and waking for the overlay's own locks (=m: `kapi_fs_wait_killable`, `kapi_fs_wait_wake`).
+#[cfg(feature = "drv-overlay-fs")]
+struct OvlWaits;
+#[cfg(feature = "drv-overlay-fs")]
+static OVL_WAITQ: sched::ksync::KWaitQueue = sched::ksync::KWaitQueue::new();
+#[cfg(feature = "drv-overlay-fs")]
+impl overlay_server::Waits for OvlWaits {
+    fn critical(&self, on: bool) { if on { sched::ksync::must_finish_begin() } else { sched::ksync::must_finish_end() } }
+    fn wait(&self, cond: &mut dyn FnMut() -> bool) -> bool { ovl_wait(&OVL_WAITQ, cond) }
+    fn killed(&self) -> bool { sched::signal::ending_signal_pending() }
+    fn wake(&self) { OVL_WAITQ.wake_all(); }
+}
+
+/// mount -t overlay in the initial mount namespace.
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
 pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
-    let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
-    let Ok(ds) = core::str::from_utf8(&data) else { return -22 };
-    let o = match overlay_server::parse_opts(ds) { Ok(o) => o, Err(e) => { return e.neg() as isize } };
+    match ovl_mount_at(c.data, c.flags, c.target_str, false) {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
+/// mount -t overlay in mount namespace `mns` at its path `tns`: the overlay is made on a hidden superblock root and
+/// attached to that namespace's tree only; it lives until its last mount node goes.
+fn mount_overlay_ns(mns: sched::ns::NsId, tns: &[u8], source_m: MStr, flags: usize, data_m: MStr, mflags: u8) -> isize {
+    let device = if source_m.is_null() { Vec::new() } else { match source_m.short() { Ok(v) => v, Err(e) => return e } };
+    let device: &[u8] = if device.is_empty() { b"overlay" } else { &device };
+    fn destroy(root: &[u8]) { ovl_prune_stale(); if let Ok(r) = core::str::from_utf8(root) { ovl_take_down(r); } }
+    let (sb, root) = match vfs::mnt::sb_create("overlay", Some(destroy)) { Ok(x) => x, Err(e) => return e as isize };
+    let r = match core::str::from_utf8(&root) { Ok(r) => ovl_mount_at(data_m, flags, r, true), Err(_) => Err(-22) };
+    let r = r.and_then(|(_, marked)| vfs::mnt::add_mount(mns, tns, &root, sb, "overlay", device, mflags).map_err(|e| {
+        // The mounter's credential is still registered here: the overlay goes with its superblock, below.
+        if let Some((work, cx)) = marked { overlay_server::unmark_volatile(&work, &cx); }
+        e as isize
+    }));
+    // Without a mount node the superblock has no reference: putting it takes the overlay down again.
+    match r { Ok(_) => 0, Err(e) => { vfs::mnt::sb_put(sb); e } }
+}
+
+/// Is the overlay on hidden superblock `sb` in use (open file, mapping)? False for any other superblock.
+fn ovl_sb_busy(sb: vfs::mnt::SbId) -> bool {
+    let Some(root) = vfs::mnt::sb_root(sb) else { return false };
+    let Ok(root) = core::str::from_utf8(&root) else { return false };
+    let Some(port) = OVL_MOUNTS.lock().iter().find(|m| m.mp == root).map(|m| m.port) else { return false };
+    crate::fstype::serve_busy(port)
+}
+
+/// Build and serve an overlay at backing path `target`. With `upperdir`/`workdir` it is writable (copy-up, whiteouts,
+/// dirops); layers may be on any mounted file system. Without an upper layer, or with `ro`, it is read-only.
+/// `hidden`: `target` is a hidden superblock root (a mount namespace's overlay).
+/// Returns its mount point and, when it marked the workdir (`volatile`), what `overlay_server::unmark_volatile` takes.
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
+fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Result<(&'static str, Option<(fscore::stack::Layer, fscore::Cx)>), isize> {
+    ovl_prune_stale();
+    // Linux takes one page of options; containers/storage's four absolute paths are already past 256 bytes.
+    let data = if data_m.is_null() { Vec::new() } else { data_m.copy(4096)? };
+    let Ok(ds) = core::str::from_utf8(&data) else { return Err(-22) };
+    let o = match overlay_server::parse_opts(ds) { Ok(o) => o, Err(e) => { return Err(e.neg() as isize) } };
     let cred = vfs::cred_of(current_pid());
-    let mut cx = fscore::Cx { pid: current_pid(), fsuid: cred.euid, fsgid: cred.egid, ..fscore::Cx::default() };
-    if cred.euid == 0 { cx.caps = u64::MAX; }
-    // The mounter's credential for the adapter's path operations.
+    // The mounter's credential, for as long as the mount lives: layers are accessed as the pseudo-pid it is registered
+    // for (Linux: `ofs->creator_cred`). The mounter's own pid would not do: mount(8) exits, and its number is then
+    // nobody's, which `cred_of` takes for root, or some other user's process.
     let mid = OVL_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    vfs::ovl::register(mid, cred);
-    let ad = vfs::ovl::vfsfs::VfsFs::new(vfs::ovl::pseudo_pid(mid));
-    let fail = |e: isize| -> isize { vfs::ovl::unregister(mid); e };
+    let pseudo = vfs::ovl::register(mid, cred);
+    let mut cx = fscore::Cx { pid: pseudo, fsuid: cred.euid, fsgid: cred.egid, caps: cred.caps, userns: cred.view.ns as u32, ..fscore::Cx::default() };
+    cx.set_groups(cred.groups());
+    let direct = cred.host_root;
+    let run: fscore::stack::RunAsFn = alloc::sync::Arc::new(move |f| { let _as_mounter = vfs::ovl::enter(pseudo); f() });
+    let ad = vfs::ovl::vfsfs::VfsFs::new(pseudo);
+    // Superblocks of a namespace's tmpfs that hold a layer: they live as long as the overlay does.
+    let sbs: core::cell::RefCell<Vec<vfs::mnt::SbId>> = core::cell::RefCell::new(Vec::new());
+    let hold = |bp: &[u8]| if hidden { if let Some(sb) = vfs::mnt::sb_get_of_path(bp) { sbs.borrow_mut().push(sb); } };
+    let fail = |e: isize| -> Result<(&'static str, Option<(fscore::stack::Layer, fscore::Cx)>), isize> {
+        vfs::ovl::unregister(mid);
+        for sb in sbs.take() { vfs::mnt::sb_put(sb); }
+        Err(e)
+    };
     let mut layers: Vec<fscore::stack::Layer> = Vec::new();
     let mut work: Option<fscore::stack::Layer> = None;
     if let Some(u) = &o.upper {
         let w = o.work.as_deref().unwrap_or("");
-        let (ul, ub) = match ovl_layer(u, &cx, &ad) { Ok(x) => x, Err(e) => { return fail(e) } };
-        let (wl, wb) = match ovl_layer(w, &cx, &ad) { Ok(x) => x, Err(e) => { return fail(e) } };
+        let (ul, ub, um) = match ovl_layer(u, &cx, &ad, &run, direct) { Ok(x) => x, Err(e) => { return fail(e) } };
+        let (wl, wb, wm) = match ovl_layer(w, &cx, &ad, &run, direct) { Ok(x) => x, Err(e) => { return fail(e) } };
         let under = |a: &[u8], b: &[u8]| a == b || (a.starts_with(b) && (b == b"/" || a.get(b.len()) == Some(&b'/')));
+        // Linux `ovl_mount_dir_check`, `ovl_get_workdir`: EINVAL for a read-only mount and for two different ones.
+        if um.rdonly || wm.rdonly || um.id != wm.id { return fail(-22); }
+        // Nor can an overlay be the upper layer.
+        if ovl_depth(ul.port) != 0 || ovl_depth(wl.port) != 0 { return fail(-22); }
         if ul.port != wl.port || under(&ub, &wb) || under(&wb, &ub) { return fail(-22); }
+        hold(&ub);
         ad.set_statfs_path(&ub);
         layers.push(ul);
         work = Some(wl);
     }
+    let mut depth = 1u8;
     for l in &o.lower {
-        let (ll, _lb) = match ovl_layer(l, &cx, &ad) { Ok(x) => x, Err(e) => { return fail(e) } };
-        // No overlay on overlay (design sec. 3.2 step 2).
-        if fscore::serve::get(ll.port).map_or(false, |s| s.info.name == "overlay") { return fail(-22); }
+        let (ll, lb, _) = match ovl_layer(l, &cx, &ad, &run, direct) { Ok(x) => x, Err(e) => { return fail(e) } };
+        hold(&lb);
+        depth = depth.max(ovl_depth(ll.port) + 1);
+        if depth > vfs::ovl::MAX_DEPTH { return fail(-22); }
         layers.push(ll);
     }
     let has_upper = o.upper.is_some();
     let ports: Vec<u32> = layers.iter().map(|l| l.port).collect();
-    let userxattr = o.userxattr || (has_upper && cred.euid != 0);
-    let want_ro = c.flags & 1 != 0;
-    let mp = mount_point_static(c.target_str);
-    let ro = !has_upper || c.flags & 1 != 0;
+    // trusted.* belongs to CAP_SYS_ADMIN in the initial user namespace.
+    let userxattr = o.userxattr || (has_upper && !cred.host_sysadmin());
+    if o.metacopy && userxattr { return fail(-22); }
+    let want_ro = flags & 1 != 0;
+    let ro = !has_upper || want_ro;
+    let volatile_ = o.volatile_ && !ro;
+    let marked = if volatile_ { work.clone().map(|w| (w, cx)) } else { None };
     #[cfg(feature = "drv-overlay-fs")]
     let (ty, built) = {
-        let built = match work {
-            Some(w) if !want_ro => overlay_server::OvlFs::new_rw(layers, userxattr, cx, w),
-            _ => overlay_server::OvlFs::new(layers, has_upper, userxattr, cx),
-        };
+        let built = overlay_server::OvlFs::new_for(layers, has_upper, userxattr, cx, work, want_ro);
         let fs = match built { Ok(f) => f, Err(e) => { return fail(e.neg() as isize) } };
         fs.set_redirect(o.redirect_on, o.redirect_follow);
+        fs.set_waits(alloc::sync::Arc::new(OvlWaits));
+        fs.set_metacopy(o.metacopy);
         let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
         (ty, fs)
     };
     #[cfg(feature = "drv-overlay-fs")]
     let fs2 = built.clone();
     #[cfg(feature = "drv-overlay-fs")]
-    let make = |_port: u32| Ok(built as alloc::sync::Arc<dyn fscore::Fs>);
+    let make = |_port: u32| {
+        // The last thing that can fail: a mount that is refused leaves no mark.
+        if volatile_ { built.set_volatile().map_err(|e| e.neg() as i32)?; }
+        Ok(built as alloc::sync::Arc<dyn fscore::Fs>)
+    };
     // CONFIG_OVERLAY_FS=m: the layers are staged for the module's get_tree (`kapi_ovl_stage_*`); the module builds the OvlFs.
     #[cfg(feature = "mod-overlay-fs")]
     let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
     #[cfg(feature = "mod-overlay-fs")]
-    let token = ovl_stage_put(layers, if want_ro { None } else { work }, has_upper, userxattr, want_ro, cx, 8 | (o.redirect_on as u32) | ((o.redirect_follow as u32) << 1));
+    let token = ovl_stage_put(layers, work, has_upper, userxattr, want_ro, cx, 8 | (o.redirect_on as u32) | ((o.redirect_follow as u32) << 1),
+        (if volatile_ { kmod_fs::abi::OVL_F_VOLATILE } else { 0 }) | (if o.metacopy { kmod_fs::abi::OVL_F_METACOPY } else { 0 }));
     #[cfg(feature = "mod-overlay-fs")]
     let make = |_port: u32| {
         let Some(fst) = ty.def().module.clone() else { return Err(-22) };
@@ -11778,8 +13165,19 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
         ovl_stage_drop(token);
         r
     };
-    match crate::fstype::serve_mount(&ty, None, mp, ro, false, make) {
+    let mp = mount_point_static(target);
+    // In a mount namespace nosuid, nodev and noexec are those of the mount node, not of the file system behind it.
+    let fl = if hidden { vfs::MountFlags::default() } else { vfs::MountFlags::from_ms(flags) };
+    match crate::fstype::serve_mount(&ty, None, mp, vfs::MountFlags { rdonly: ro, ..fl }, false, make) {
         Ok(port) => {
+            // Linux SB_I_NODEV: device nodes on a file system mounted from a user namespace do not open, whatever the flags of
+            // a mount of it are or become.
+            if cred.view.ns != 0 {
+                if let Some(sv) = fscore::serve::get(port) {
+                    sv.nodev.store(true, core::sync::atomic::Ordering::Relaxed);
+                    sv.untrusted.store(true, core::sync::atomic::Ordering::Relaxed);
+                }
+            }
             // Pages of a file written through the overlay leave the overlay's page cache (it caches by overlay inode).
             // (=m: the module installs the same hook through `kapi_serve_pc_inval` once the mount is bound.)
             #[cfg(feature = "drv-overlay-fs")]
@@ -11789,26 +13187,28 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
                 }
             }));
             for p in &ports { fscore::stack::pin_port(*p); }
-            OVL_MOUNTS.lock().push((mp, port, ports, mid));
-            vfs::set_mount_nosuid(mp, c.flags & MS_NOSUID_BIT != 0);
-            0
+            let m = OvlMnt { mp, port, layers: ports, mid, sbs: sbs.take(), volatile_, depth, left: false };
+            OVL_MOUNTS.lock().push(m);
+            // (In a mount namespace the flags are those of the mount node.)
+            if !hidden { new_mount_extras(port, flags); }
+            Ok((mp, marked))
         }
-        Err(e) => { vfs::ovl::unregister(mid); e as isize }
+        Err(e) => fail(e as isize),
     }
 }
 
 /// A staged `mount -t overlay` for the module: the layers (top first), the workdir layer and the mounter's context.
 #[cfg(feature = "mod-overlay-fs")]
-struct OvlStage { layers: Vec<Option<fscore::stack::Layer>>, work: Option<fscore::stack::Layer>, has_upper: bool, userxattr: bool, want_ro: bool, cx: fscore::Cx, seen: Vec<usize>, redir: u32 }
+struct OvlStage { layers: Vec<Option<fscore::stack::Layer>>, work: Option<fscore::stack::Layer>, has_upper: bool, userxattr: bool, want_ro: bool, cx: fscore::Cx, seen: Vec<usize>, redir: u32, flags: u64 }
 #[cfg(feature = "mod-overlay-fs")]
 static OVL_STAGE: spin::Mutex<Vec<(u64, OvlStage)>> = spin::Mutex::new(Vec::new());
 #[cfg(feature = "mod-overlay-fs")]
 static OVL_TOKEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 #[cfg(feature = "mod-overlay-fs")]
-fn ovl_stage_put(layers: Vec<fscore::stack::Layer>, work: Option<fscore::stack::Layer>, has_upper: bool, userxattr: bool, want_ro: bool, cx: fscore::Cx, redir: u32) -> u64 {
+fn ovl_stage_put(layers: Vec<fscore::stack::Layer>, work: Option<fscore::stack::Layer>, has_upper: bool, userxattr: bool, want_ro: bool, cx: fscore::Cx, redir: u32, flags: u64) -> u64 {
     let t = OVL_TOKEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    OVL_STAGE.lock().push((t, OvlStage { layers: layers.into_iter().map(Some).collect(), work, has_upper, userxattr, want_ro, cx, seen: Vec::new(), redir }));
+    OVL_STAGE.lock().push((t, OvlStage { layers: layers.into_iter().map(Some).collect(), work, has_upper, userxattr, want_ro, cx, seen: Vec::new(), redir, flags }));
     t
 }
 #[cfg(feature = "mod-overlay-fs")]
@@ -11819,7 +13219,7 @@ pub(crate) fn ovl_stage_info(t: u64, out: &mut kmod_fs::abi::KOvlStage) -> i32 {
     let g = OVL_STAGE.lock();
     let Some((_, st)) = g.iter().find(|e| e.0 == t) else { return -2 };
     let full = kmod_fs::abi::KOvlStage { size: core::mem::size_of::<kmod_fs::abi::KOvlStage>() as u32, nlayers: st.layers.len() as u32,
-        has_upper: st.has_upper as u32, has_work: st.work.is_some() as u32, userxattr: st.userxattr as u32, want_ro: st.want_ro as u32, cx: st.cx, redir: st.redir };
+        has_upper: st.has_upper as u32, has_work: st.work.is_some() as u32, userxattr: st.userxattr as u32, want_ro: st.want_ro as u32, cx: st.cx, redir: st.redir, flags: st.flags };
     // Size handshake: write only what the module's struct holds (`size` 0 = the v4 layout, which is the whole struct today).
     let n = (out.size as usize).min(core::mem::size_of::<kmod_fs::abi::KOvlStage>());
     let n = if n == 0 { core::mem::size_of::<kmod_fs::abi::KOvlStage>() } else { n };
@@ -11843,6 +13243,8 @@ pub(crate) fn ovl_stage_layer(t: u64, idx: u32, out: &mut kmod_fs::abi::KLayer) 
     } else { (&kmod_fs::shim::OPS as *const kmod_fs::abi::KFsOps, 0) };
     let root = l.root.0;
     let port = l.port;
+    let by_path = l.by_path as u32;
+    let (has_ra, always) = l.run_as.as_ref().map_or((false, 0), |r| (true, r.always as u32));
     let l_real = l.real.is_some();
     let ctx = Box::into_raw(Box::new(l)) as usize;
     extern "C" fn rd(ctx: usize, ino: u64, off: u64, dst: *mut u8, len: usize) -> i64 {
@@ -11871,9 +13273,14 @@ pub(crate) fn ovl_stage_layer(t: u64, idx: u32, out: &mut kmod_fs::abi::KLayer) 
             None => 1,
         }
     }
+    extern "C" fn ra(ctx: usize, f: extern "C" fn(usize), arg: usize) {
+        let l = unsafe { &*(ctx as *const fscore::stack::Layer) };
+        match &l.run_as { Some(r) => (r.run)(&mut || f(arg)), None => f(arg) }
+    }
     let real = l_real.then_some(rl as extern "C" fn(usize, u64, u64, *mut kmod_fs::abi::KRealTarget) -> i32);
     let full = kmod_fs::abi::KLayer { size: core::mem::size_of::<kmod_fs::abi::KLayer>() as u32, port, ops, sb, fs_id, root, ctx,
-        read: Some(rd), notify: Some(nt), release: Some(rel), real };
+        read: Some(rd), notify: Some(nt), release: Some(rel), real,
+        run_as: has_ra.then_some(ra as extern "C" fn(usize, extern "C" fn(usize), usize)), run_always: always, by_path };
     // Size handshake: the kernel never writes more than the module's declared size (`size` 0 = the v4 length, up to `real`).
     let v4 = core::mem::offset_of!(kmod_fs::abi::KLayer, real);
     let n = match out.size as usize { 0 => v4, s => s.min(core::mem::size_of::<kmod_fs::abi::KLayer>()) };
@@ -11885,47 +13292,66 @@ pub(crate) fn ovl_stage_layer(t: u64, idx: u32, out: &mut kmod_fs::abi::KLayer) 
 
 /// `rp` is a pinned layer port of the overlay mount served on `ovl_port`.
 fn ovl_layer_port_ok(ovl_port: u32, rp: u32) -> bool {
-    OVL_MOUNTS.lock().iter().any(|m| m.1 == ovl_port && m.2.contains(&rp))
+    OVL_MOUNTS.lock().iter().any(|m| m.port == ovl_port && m.layers.contains(&rp))
+}
+
+/// Take down the overlay on the hidden superblock root `root`, which nothing leads to any more.
+fn ovl_take_down(root: &str) {
+    if umount_overlay_at(root, 2) != Some(-12) { return; } // MNT_DETACH
+    // ENOMEM: nothing happened. Nobody else will ask for it again, so it is noted for the next look at the overlays.
+    if let Some(m) = OVL_MOUNTS.lock().iter_mut().find(|m| m.mp == root) { m.left = true; }
+}
+
+/// Try again to take down the overlays that memory was missing for ([`OvlMnt::left`]).
+fn ovl_retry_left() {
+    // Each once: one that fails again is marked again, and waits for the next call.
+    let mut n = OVL_MOUNTS.lock().iter().filter(|m| m.left).count();
+    while n > 0 {
+        n -= 1;
+        let Some(mp) = OVL_MOUNTS.lock().iter_mut().find(|m| m.left).map(|m| { m.left = false; m.mp }) else { return };
+        ovl_take_down(mp);
+    }
 }
 
 /// Drop overlay records whose mount is gone without passing through `umount_overlay` (torn down under a covering
 /// umount, a namespace exit, ...): their layer pins would keep the lower filesystems EBUSY forever (umountbusy after
 /// ovltest). The mount list is read per entry, never under the OVL_MOUNTS lock.
 pub(crate) fn ovl_prune_stale() {
-    let ports: Vec<u32> = OVL_MOUNTS.lock().iter().map(|m| m.1).collect();
+    ovl_retry_left();
+    let ports: Vec<u32> = OVL_MOUNTS.lock().iter().map(|m| m.port).collect();
     for p in ports {
         if crate::fstype::serve_port_live(p) { continue; }
         let mut g = OVL_MOUNTS.lock();
-        if let Some(i) = g.iter().position(|m| m.1 == p) {
-            let (_, _, lp, mid) = g.remove(i);
+        if let Some(i) = g.iter().position(|m| m.port == p) {
+            let m = g.remove(i);
             drop(g);
-            for q in lp { fscore::stack::unpin_port(q); }
-            vfs::ovl::unregister(mid);
+            m.release();
         }
     }
 }
 
 pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
     ovl_prune_stale();
+    umount_overlay_at(target, flags)
+}
+fn umount_overlay_at(target: &str, flags: usize) -> Option<isize> {
     let t = target.trim_end_matches('/');
     // By port, not by index: another overlay may be mounted or unmounted while this umount sleeps.
-    let port = OVL_MOUNTS.lock().iter().find(|m| m.0 == t).map(|m| m.1)?;
-    let r = crate::fstype::umount_serve(target, flags)?;
+    let port = vfs::top_mount_at(t)?.port;
+    if !OVL_MOUNTS.lock().iter().any(|m| m.port == port) { return None; } // another type's
+    let r = crate::fstype::umount_serve_port(target, port, flags)?;
     if r == 0 {
         // Lazily detached with open files: the overlay lives on in the detach registry, so its layers stay pinned (and keep
         // authorizing redirects); the entry gets a private key so the path can be mounted again, and `ovl_prune_stale` drops
         // it once the server is gone.
         if crate::fstype::serve_port_live(port) {
-            if let Some(e) = OVL_MOUNTS.lock().iter_mut().find(|m| m.1 == port) {
-                e.0 = alloc::boxed::Box::leak(alloc::format!("\u{0}detached/{}", port).into_boxed_str());
+            if let Some(e) = OVL_MOUNTS.lock().iter_mut().find(|m| m.port == port) {
+                e.mp = alloc::boxed::Box::leak(alloc::format!("\u{0}detached/{}", port).into_boxed_str());
             }
             return Some(0);
         }
-        let e = { let mut g = OVL_MOUNTS.lock(); g.iter().position(|m| m.1 == port).map(|i| g.remove(i)) };
-        if let Some((_, _, ports, mid)) = e { // None: `ovl_prune_stale` of another umount was faster
-            for p in ports { fscore::stack::unpin_port(p); }
-            vfs::ovl::unregister(mid);
-        }
+        let e = { let mut g = OVL_MOUNTS.lock(); g.iter().position(|m| m.port == port).map(|i| g.remove(i)) };
+        if let Some(m) = e { m.release(); } // None: `ovl_prune_stale` of another umount was faster
     }
     Some(r)
 }
@@ -11933,7 +13359,7 @@ pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
 
 #[cfg(feature = "drv-xfs-fs")]
 pub(crate) fn mount_xfs(c: &MountCall<'_>) -> isize {
-    let (dev_idx, read_only, mount_point) = match blk_mount_args(c, xfs_server::probe) { Ok(x) => x, Err(e) => return e };
+    let (dev_idx, read_only, mount_point, _claim) = match blk_mount_args(c, xfs_server::probe) { Ok(x) => x, Err(e) => return e };
     let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
     let knobs = xfs_server::Knobs::from_cmdline(crate::boot_cmdline().unwrap_or(""))
         .with_options(core::str::from_utf8(&data).unwrap_or(""));
@@ -11942,16 +13368,21 @@ pub(crate) fn mount_xfs(c: &MountCall<'_>) -> isize {
     // owner, and the caller is usually a short-lived `mount` process.
     // `xfs.rw=1` and a volume that passes the read-write gate: the file system owns the write fence (raised before it read
     // the volume) and the mount is not read-only. Everything else is the read-only mount of before.
-    match crate::fstype::serve_mount_ex(&ty, Some(dev_idx), mount_point, true, true, |_port| {
+    match crate::fstype::serve_mount_ex(&ty, Some(dev_idx), mount_point, vfs::MountFlags { rdonly: true, ..vfs::MountFlags::from_ms(c.flags) }, true, |_port| {
         xfs_server::get_tree_ex(dev_idx, read_only, knobs).map(|m| crate::fstype::ServeBuilt {
             fs: m.fs, ro: Some(m.ro), fence: Some(!m.owns_fence),
         })
     }) {
-        Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); 0 }
+        Ok(port) => { new_mount_extras(port, c.flags); 0 }
         Err(e) => e as isize,
     }
 }
-const MS_NOSUID_BIT: usize = 2;
+/// The access-time mode and `nosymfollow` of a mount(2) flags word for the new mount served on `port`; the server took the other
+/// flags when it was made.
+fn new_mount_extras(port: u32, flags: usize) {
+    vfs::set_mount_atime(port, flags, false);
+    if flags & vfs::MS_NOSYMFOLLOW != 0 { vfs::set_mount_own(port, None, true); }
+}
 
 /// mount(2) of a type a loadable module registered (`kapi_fs_register`): resolve the device when the
 /// type wants one (or `source` names `/dev/...`), build the superblock through the type's `get_tree`
@@ -11959,33 +13390,69 @@ const MS_NOSUID_BIT: usize = 2;
 pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get(c.fstype) { Some(t) => t, None => return -19 };
     let Some(fst) = ty.def().module.clone() else { return -22 };
-    mount_fstype(c, &ty, &*fst)
+    // A type that can write is asked to when this mount wants it and the administrator allowed it; get_tree sees `ctx.rdonly`.
+    let rw = fst.flags().has(fscore::FsTypeFlags::RW) && fs_rw_allowed(c.fstype);
+    let tree: RwTree<'_> = &|_, x| fst.get_tree(x);
+    mount_fstype(c, &ty, &*fst, rw.then_some(tree))
+}
+
+/// `<type>.rw=1` on the kernel command line (`fat.rw=1` for vfat and exfat): this type may be mounted read-write.
+fn fs_rw_allowed(fstype: &str) -> bool {
+    let n = if matches!(fstype, "vfat" | "exfat") { "fat" } else { fstype };
+    crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t.strip_prefix(n) == Some(".rw=1"))
 }
 
 /// `vfat` / `exfat` built into the kernel (CONFIG_FAT_FS=y): the same `FsType` the loadable module registers, mounted by
-/// the module path (device resolved from the source, read-only only, device fenced).
+/// the module path (device resolved from the source, read-only only, device fenced). With `fat.rw=1` on the kernel command line
+/// a read-write request is served too; the file system then owns the device's write fence.
 #[cfg(feature = "drv-fat-fs")]
 pub(crate) fn mount_vfat(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get("vfat") { Some(t) => t, None => return -19 };
-    mount_fstype(c, &ty, &fat_server::FatType::VFAT)
+    mount_fstype(c, &ty, &fat_server::FatType::VFAT, fs_rw_allowed("vfat").then_some(&|d, x| fat_server::get_tree_rw(d, x, false)))
 }
 #[cfg(feature = "drv-fat-fs")]
 pub(crate) fn mount_exfat(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get("exfat") { Some(t) => t, None => return -19 };
-    mount_fstype(c, &ty, &fat_server::FatType::EXFAT)
+    mount_fstype(c, &ty, &fat_server::FatType::EXFAT, fs_rw_allowed("exfat").then_some(&|d, x| fat_server::get_tree_rw(d, x, true)))
 }
 
-fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore::FsType) -> isize {
+/// `ext4` / `ext3` / `ext2` built into the kernel (CONFIG_EXT4_FS=y), mounted like the FAT types above. With `ext4.rw=1` on the kernel command
+/// line an `ext4` read-write request is served too.
+#[cfg(feature = "drv-ext4-fs")]
+pub(crate) fn mount_ext(c: &MountCall<'_>) -> isize {
+    use ext4_server::ExtType;
+    let fst = match c.fstype { "ext4" => &ExtType::EXT4, "ext3" => &ExtType::EXT3, "ext2" => &ExtType::EXT2, _ => return -19 };
+    let ty = match crate::fstype::get(c.fstype) { Some(t) => t, None => return -19 };
+    mount_fstype(c, &ty, fst, (c.fstype == "ext4" && fs_rw_allowed("ext4")).then_some(&ext4_server::get_tree_rw))
+}
+
+/// `nfs` / `nfs4` (CONFIG_NFS_FS=y): one client that speaks version 4.2; the source is `server:/path`, resolved by mount.nfs.
+#[cfg(feature = "drv-nfs-fs")]
+pub(crate) fn mount_nfs(c: &MountCall<'_>) -> isize {
+    let ty = match crate::fstype::get("nfs") { Some(t) => t, None => return -19 };
+    mount_fstype(c, &ty, &nfs_client::NfsType("nfs"), None)
+}
+#[cfg(feature = "drv-nfs-fs")]
+pub(crate) fn mount_nfs4(c: &MountCall<'_>) -> isize {
+    let ty = match crate::fstype::get("nfs4") { Some(t) => t, None => return -19 };
+    mount_fstype(c, &ty, &nfs_client::NfsType("nfs4"), None)
+}
+
+/// Builds the read-write instance of a type that is `RDONLY_ONLY` without it, on the block device given; it owns the device's write fence.
+type RwTree<'a> = &'a dyn Fn(usize, &fscore::FsContext) -> fscore::R<alloc::sync::Arc<dyn fscore::Fs>>;
+
+fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore::FsType, rw: Option<RwTree<'_>>) -> isize {
     fn any_dev(_: usize) -> bool { true }
     let fl = fst.flags();
     let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
-    let (dev, read_only, mount_point) = if fl.has(fscore::FsTypeFlags::REQUIRES_DEV) || c.source.starts_with("/dev/") {
-        match blk_mount_args(c, any_dev) { Ok((d, ro, mp)) => (Some(d), ro, mp), Err(e) => return e }
+    let (dev, read_only, mount_point, _claim) = if fl.has(fscore::FsTypeFlags::REQUIRES_DEV) || c.source.starts_with("/dev/") {
+        match blk_mount_args(c, any_dev) { Ok((d, ro, mp, c)) => (Some(d), ro, mp, Some(c)), Err(e) => return e }
     } else {
-        (None, c.flags & 1 != 0, mount_point_static(c.target_str))
+        (None, c.flags & 1 != 0, mount_point_static(c.target_str), None)
     };
     let ro_only = fl.has(fscore::FsTypeFlags::RDONLY_ONLY);
-    if ro_only && !read_only { return -30; } // EROFS
+    let rw = rw.filter(|_| !read_only).zip(dev);
+    if ro_only && !read_only && rw.is_none() { return -30; } // EROFS
     let mut ctx = fscore::FsContext::new(c.fstype);
     ctx.source = Some(alloc::string::String::from(c.source));
     ctx.rdonly = read_only;
@@ -11997,17 +13464,36 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
             None => ctx.params.push((alloc::string::String::from(opt), None)),
         }
     }
-    match crate::fstype::serve_mount(ty, dev, mount_point, read_only, ro_only,
-                                     |_port| fst.get_tree(&ctx).map_err(|e| -e.0)) {
-        Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); vfs::set_mount_noexec(mount_point, c.flags & 8 != 0); 0 }
+    let fl = vfs::MountFlags { rdonly: read_only, ..vfs::MountFlags::from_ms(c.flags) };
+    let r = match rw {
+        Some((tree, d)) => crate::fstype::serve_mount_ex(ty, dev, mount_point, fl, false,
+            |_port| tree(d, &ctx).map(|fs| crate::fstype::ServeBuilt { fs, ro: None, fence: Some(false) }).map_err(|e| -e.0)),
+        None => crate::fstype::serve_mount(ty, dev, mount_point, fl, ro_only, |_port| fst.get_tree(&ctx).map_err(|e| -e.0)),
+    };
+    match r {
+        Ok(port) => {
+            // /proc/mounts names the source as it was given: a server's directory (as umount.nfs and findmnt expect), or what a
+            // FUSE daemon calls itself. Kept for good, like the mount point. A block device has its own name there.
+            if dev.is_none() && !c.source.is_empty() { vfs::set_mount_source_by_port(port, alloc::boxed::Box::leak(c.source.into())); }
+            if c.ex.userns != 0 { vfs::set_mount_untrusted(port); } // as in sys_mount_fuse, which a FUSE module does not use
+            new_mount_extras(port, c.flags);
+            0
+        }
         Err(e) => e as isize,
     }
 }
 
 pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
-    let (dev_idx, read_only, mount_point) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
+    // A mount is made whole or not at all, also when the process is killed meanwhile.
+    let _finish = sched::ksync::MustFinish::new();
+    let (dev_idx, read_only, mount_point, _claim) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
+    if !crate::loopdisk::f2fs_ok(dev_idx) {
+        crate::serial_print_str("[F2FS] mount: the file of this loop device is on f2fs, overlay or FUSE itself, or its place is not known; not supported\n");
+        return -95; // EOPNOTSUPP
+    }
     let f2fs_data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
-    if f2fs_server::dev_detached(dev_idx) { return -16; } // a lazily unmounted volume still holds the device
+    // a lazily unmounted volume still holds the device, or another type has it (fuseblk takes any)
+    if f2fs_server::dev_detached(dev_idx) || crate::fstype::dev_mounted(dev_idx) { return -16; }
     // One volume, one instance (Linux get_tree_bdev reuses the superblock): a second mount of a mounted device with the
     // same read-only state shows the same instance at the new mount point; the opposite state is EBUSY. The decision
     // and the attachment are made under the f2fs mount-table lock.
@@ -12015,12 +13501,14 @@ pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     if f2fs_server::dev_mounted(dev_idx) {
         match kpath_is_dir(c.target) { Ok(true) => {} Ok(false) => return -20, Err(e) => return e }
     }
-    match f2fs_server::mount_shared(dev_idx, mount_point, c.target.ns_bytes(), read_only, c.flags & MS_NOSUID_BIT != 0, data) {
-        f2fs_server::MountRes::New(_) => {
-            vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0);
+    match f2fs_server::mount_shared(dev_idx, mount_point, c.target.ns_bytes(), vfs::MountFlags { rdonly: read_only, ..vfs::MountFlags::from_ms(c.flags) }, data) {
+        f2fs_server::MountRes::New(port) => { new_mount_extras(port, c.flags); 0 }
+        f2fs_server::MountRes::Attached => {
+            // The further mount's own flags (its nosuid is set with the attachment).
+            let fl = ns0_mnt_flags(c.flags & !1 | read_only as usize);
+            if fl != 0 { vfs::alias::set_flags(c.target.ns_bytes(), fl); }
             0
         }
-        f2fs_server::MountRes::Attached => 0,
         f2fs_server::MountRes::Busy => -16, // EBUSY
         f2fs_server::MountRes::Failed(e) => e,
     }
@@ -12036,7 +13524,7 @@ fn mnt_may_mount(mns: sched::ns::NsId) -> bool {
 
 /// What an open_tree/move_mount/mount_setattr operand names: a path in the
 /// caller's mount namespace, or a detached tree (an open_tree clone fd).
-enum TreeSrc { Path(Vec<u8>), Anon(sched::ns::NsId) }
+enum TreeSrc { Path(Vec<u8>), Anon(vfs::NsHold) }
 
 fn tree_src(dfd: usize, path_ptr: usize, empty_ok: bool) -> Result<TreeSrc, isize> {
     let raw = copy_user_path(path_ptr)?;
@@ -12045,8 +13533,8 @@ fn tree_src(dfd: usize, path_ptr: usize, empty_ok: bool) -> Result<TreeSrc, isiz
         if !empty_ok { return Err(-2); }
         if dfd_i as isize as usize == AT_FDCWD { return Ok(TreeSrc::Path(resolve_ns(b".")?)); }
         if dfd_i < 0 { return Err(-9); }
-        if let Ok((4, id)) = vfs::nsfd_target(current_pid(), dfd_i as usize) {
-            if vfs::mnt::is_anon(id as sched::ns::NsId) && vfs::mnt::attached_at(id as sched::ns::NsId).is_none() { return Ok(TreeSrc::Anon(id as sched::ns::NsId)); }
+        if let Ok(t) = vfs::nsfd_target(current_pid(), dfd_i as usize) {
+            if t.kind == 4 && vfs::mnt::is_anon(t.id()) && vfs::mnt::attached_at(t.id()).is_none() { return Ok(TreeSrc::Anon(t)); }
         }
         return Ok(TreeSrc::Path(fd_mount_ns_path(dfd_i as usize)?));
     }
@@ -12077,7 +13565,7 @@ fn sys_open_tree(dfd: usize, path_ptr: usize, flags: usize) -> isize {
         if flags & AT_EMPTY_PATH != 0 && copy_user_path(path_ptr).map_or(false, |p| p.is_empty()) {
             let fd = dfd as u32 as i32;
             if fd < 0 { return -9; }
-            return sys_fcntl(fd as usize, if flags & OPEN_TREE_CLOEXEC != 0 { 1030 } else { 0 }, 0);
+            return sys_dupfd(fd as usize, if flags & OPEN_TREE_CLOEXEC != 0 { F_DUPFD_CLOEXEC } else { F_DUPFD }, 0);
         }
         return sys_openat(dfd, path_ptr, of, 0);
     }
@@ -12128,12 +13616,13 @@ fn sys_move_mount(from_dfd: usize, from_ptr: usize, to_dfd: usize, to_ptr: usize
     let tdir = match kpath_is_dir(&tk) { Ok(d) => d, Err(e) => return e };
     // A detached tree is consumed by its first move_mount.
     if flags & F_EMPTY_PATH != 0 && (from_dfd as u32 as i32) >= 0 {
-        if let Ok((4, id)) = vfs::nsfd_target(current_pid(), from_dfd as u32 as usize) {
-            if vfs::mnt::attached_at(id as sched::ns::NsId).is_some() { return -22; }
+        if let Ok(t) = vfs::nsfd_target(current_pid(), from_dfd as u32 as usize) {
+            if t.kind == 4 && vfs::mnt::attached_at(t.id()).is_some() { return -22; }
         }
     }
     match tree_src(from_dfd, from_ptr, flags & F_EMPTY_PATH != 0) {
-        Ok(TreeSrc::Anon(id)) => {
+        Ok(TreeSrc::Anon(t)) => {
+            let id = t.id();
             if vfs::mnt::anon_is_dir(id) != tdir { return if tdir { -20 } else { -21 }; }
             match vfs::mnt::move_attach(mns, id, &to) { Ok(()) => 0, Err(e) => e as isize }
         }
@@ -12242,9 +13731,9 @@ fn sys_fsconfig(fd: usize, cmd: usize, key_ptr: usize, val_ptr: usize, aux: usiz
     let mut set_pin_key = false;
     let res = vfs::fsctx::with(id, |c| {
         if c.phase != Phase::Config && c.phase != Phase::Reconfig { return -16; } // EBUSY
-        // What attach will accept: source and fuse data go through a 256-byte copy, other
-        // option strings through 1024.
-        let cap = if c.ty.name.starts_with("fuse") { 256 } else { 1024 };
+        // What attach will accept: source and fuse data go through a 256-byte copy, overlay's
+        // options through a page, other option strings through 1024.
+        let cap = if c.ty.name.starts_with("fuse") { 256 } else if c.ty.name == "overlay" { 4096 } else { 1024 };
         if key == "source" && val.len() >= 256 { return -36; }
         if cmd != SET_FLAG && c.cx.data_string().len() + key.len() + val.len() + 2 >= cap { return -36; }
         let t = c.ty.params;
@@ -12265,12 +13754,38 @@ fn sys_fsconfig(fd: usize, cmd: usize, key_ptr: usize, val_ptr: usize, aux: usiz
     res
 }
 
+/// Does a read-write mount of `source` as file system `ty` end with EROFS, because the type (without its `.rw=1`) or the
+/// device is only read? The volume is opened when the mount is attached, but a caller that wants to try again read-only
+/// (libmount does) has to hear of it from FSCONFIG_CMD_CREATE, as on Linux: the context is used up afterwards. (A read-only loop device is
+/// still found out about at the attach.)
+fn write_refused(ty: &str, source: Option<&str>) -> bool {
+    use fscore::{FsType, FsTypeFlags};
+    let (flags, can_rw) = match ty {
+        #[cfg(feature = "drv-fat-fs")]
+        "vfat" | "exfat" => (fat_server::FatType::VFAT.flags(), true),
+        #[cfg(feature = "drv-ext4-fs")]
+        "ext4" | "ext3" | "ext2" => (ext4_server::ExtType::EXT4.flags(), ty == "ext4"),
+        _ => {
+            let Some(t) = crate::fstype::get(ty) else { return false };
+            match t.def().module.clone() {
+                Some(m) => { let f = m.flags(); let rw = f.has(FsTypeFlags::RW); (f, rw) }
+                None if t.def().flags & crate::fstype::NODEV != 0 => return false,
+                None => (FsTypeFlags(0), true),
+            }
+        }
+    };
+    if flags.has(FsTypeFlags::RDONLY_ONLY) && !(can_rw && fs_rw_allowed(ty)) { return true; }
+    source.and_then(|s| s.strip_prefix("/dev/")).and_then(drivers::blkdev::lookup_name).is_some_and(drivers::blkdev::read_only)
+}
+
 /// FSCONFIG_CMD_CREATE: the type-level checks mount(2) makes (a source for device-backed
-/// types; CAP_SYS_ADMIN in the initial user namespace unless the type is FS_USERNS_MOUNT).
+/// types; CAP_SYS_ADMIN in the initial user namespace unless the type is FS_USERNS_MOUNT; EROFS, see `write_refused`).
 fn fsctx_create(id: u32, phase: vfs::fsctx::Phase) -> isize {
     use vfs::fsctx::Phase;
     if phase != Phase::Config { return -16; }
     let denied = !may_mount();
+    let Some((ty, source, ro)) = vfs::fsctx::with(id, |c| (c.ty.name, c.cx.source.clone(), c.cx.ro_req == Some(true))) else { return -9 };
+    let no_write = !ro && write_refused(ty, source.as_deref());
     vfs::fsctx::with(id, |c| {
         let flags = c.ty.flags;
         let r = if flags & fscore::FsTypeFlags::REQUIRES_DEV != 0 && c.cx.source.is_none() {
@@ -12279,6 +13794,8 @@ fn fsctx_create(id: u32, phase: vfs::fsctx::Phase) -> isize {
             c.cx.log_error("Operation not permitted"); -1
         } else if flags & fscore::FsTypeFlags::USERNS_MOUNT == 0 && !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) {
             c.cx.log_error("Operation not permitted"); -1
+        } else if no_write {
+            c.cx.log_error("Can't be mounted read-write"); -30
         } else { 0 };
         c.phase = if r == 0 { Phase::Created } else { Phase::Failed };
         r
@@ -12310,7 +13827,7 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
             // Option-only reconfigure: the mounted type applies them (tmpfs/memfs knows how).
             let t = core::str::from_utf8(&target).unwrap_or("");
             let data = || Ok(mdata.clone());
-            let hit = vfs::mount_at_prefix(t);
+            let hit = vfs::top_mount_at(t);
             match hit.and_then(|e| crate::fstype::get(e.fstype).and_then(|ty| ty.def().reconf.map(|f| f(e.prefix, &data)))) {
                 Some(Some(r)) => r,
                 _ => 0,
@@ -12319,12 +13836,13 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
         None => 0,
         Some(ro) if mns != 0 => {
             let (set, clr) = if ro { (vfs::mnt::MNT_RDONLY, 0) } else { (0, vfs::mnt::MNT_RDONLY) };
-            match vfs::mnt::setattr(mns, &target, set, clr, 0, false) { Ok(()) => 0, Err(e) => e as isize }
+            ns_setattr(mns, Ok(&target[..]), set, clr, 0, false)
         }
         Some(ro) => {
             let t = core::str::from_utf8(&target).unwrap_or("");
-            if let Some(e) = vfs::mount_at_prefix(t) {
+            if let Some(e) = vfs::top_mount_at(t) {
                 let data = || Ok(mdata.clone());
+                let _stay = sched::ksync::must_finish(); // as in mount(2) with MS_REMOUNT
                 match crate::fstype::get(e.fstype).and_then(|ty| ty.def().remount.and_then(|f| f(e.prefix, e.port, ro, None, &data))) {
                     Some(r) => r,
                     None => -95,
@@ -12372,6 +13890,7 @@ fn sys_fsmount(fs_fd: usize, flags: usize, attr: usize) -> isize {
     if attr & 0x10 != 0 { m |= MS_NOATIME_F; }
     if attr & 0x20 != 0 { m |= MS_STRICTATIME_F; }
     if attr & 0x80 != 0 { m |= MS_NODIRATIME_F; }
+    if attr & 0x200000 != 0 { m |= vfs::MS_NOSYMFOLLOW; }
     let nid = match vfs::fsctx::create(ty, &name, Phase::Mount, Vec::new(), owner) { Ok(i) => i, Err(e) => { vfs::fsctx::drop_pins(pins.into_iter().map(|p| p.1)); return e as isize } };
     vfs::fsctx::with(nid, |c| { c.cx = cx; c.mflags = m; c.pins = pins; });
     let fd = vfs::install_fsctx(current_pid(), nid, flags & FSMOUNT_CLOEXEC != 0);
@@ -12398,7 +13917,7 @@ fn sys_fspick(dfd: usize, path_ptr: usize, flags: usize) -> isize {
         vfs::mnt::mount_info_at(mns, &target).map(|i| i.0)
     } else {
         let t = core::str::from_utf8(&target).unwrap_or("");
-        vfs::mount_at_prefix(t).map(|e| e.fstype)
+        vfs::top_mount_at(t).map(|e| e.fstype)
             .or_else(|| vfs::mnt::ns0::mount_info(&target).map(|i| i.0))
     };
     let (fstype, ty) = match fstype.and_then(|f| crate::fstype::get(f).map(|t| (f, t.def().entry))) { Some(x) => x, None => return -22 };
@@ -12476,6 +13995,7 @@ fn fsctx_setattr(cid: u32, set: u8, clr: u8, prop: usize, rec: bool) -> isize {
             | if v & vfs::mnt::MNT_NOATIME != 0 { MS_NOATIME_F } else { 0 }
             | if v & vfs::mnt::MNT_NODIRATIME != 0 { MS_NODIRATIME_F } else { 0 }
             | if v & vfs::mnt::MNT_STRICTATIME != 0 { MS_STRICTATIME_F } else { 0 }
+            | if v & vfs::mnt::MNT_NOSYMFOLLOW != 0 { vfs::MS_NOSYMFOLLOW } else { 0 }
     };
     let st = vfs::fsctx::with(cid, |c| match c.phase {
         Phase::Mount => { if prop != 0 { return Err(-22); } c.mflags = (c.mflags & !conv(clr)) | conv(set); Ok(None) }
@@ -12489,11 +14009,40 @@ fn fsctx_setattr(cid: u32, set: u8, clr: u8, prop: usize, rec: bool) -> isize {
             if ns == 0 { return newmnt_ns0(); }
             vfs::mnt::reap();
             if id == 0 { return -22; }
-            match vfs::mnt::setattr_id(ns, id, set, clr, prop, rec) { Ok(()) => 0, Err(e) => e as isize }
+            let r = ns_setattr(ns, Err(id), set, clr, prop, rec);
+            if r == 0 && ns != sched::current_mntns() { procfs_server::mounts_changed(ns); }
+            r
         }
         Some(Err(e)) => e,
         None => -9,
     }
+}
+
+/// Make a mount that is read-write read-only with `set(true)`: false, and nothing changed, while `writers` are on it (Linux
+/// `mnt_hold_writers`). Asked again once it is read-only: a file opened in between is found then. (An open that passed the
+/// check of the flag before and has no descriptor yet is not.)
+fn mount_to_ro(writers: &dyn Fn() -> bool, set: &dyn Fn(bool)) -> bool {
+    if writers() { return false; }
+    set(true);
+    if writers() { set(false); return false; }
+    true
+}
+
+/// Is a file open for writing, or mapped shared and writable, that was opened through mount `id` of namespace `ns` (u16::MAX: a
+/// bind or alias mount of the first one)?
+fn mnt_has_writers(ns: u16, id: u32) -> bool {
+    vfs::ofd::writer_through(ns, id) || mapped_for_write(|m| m.via.mnt == (ns, id)) || sched::mapped_via(via_word((ns, id)), true)
+}
+
+/// Change the flags and the propagation of a mount of namespace `ns`, named by its path or its id (`rec`: and of those below).
+/// EBUSY, with nothing changed, when that makes a mount read-only that has a file open for writing.
+fn ns_setattr(ns: sched::ns::NsId, at: Result<&[u8], u32>, set: u8, clr: u8, prop: usize, rec: bool) -> isize {
+    const RO: u8 = vfs::mnt::MNT_RDONLY;
+    let ids = if set & RO != 0 { vfs::mnt::to_rdonly(ns, at, rec) } else { Vec::new() };
+    let ro = |on: bool| for &id in &ids { let _ = vfs::mnt::setattr_id(ns, id, if on { RO } else { 0 }, if on { 0 } else { RO }, 0, false); };
+    if !ids.is_empty() && !mount_to_ro(&|| ids.iter().any(|&id| mnt_has_writers(ns, id)), &ro) { return -16; }
+    let r = match at { Ok(path) => vfs::mnt::setattr(ns, path, set, clr, prop, rec), Err(id) => vfs::mnt::setattr_id(ns, id, set, clr, prop, rec) };
+    match r { Ok(()) => 0, Err(e) => { ro(false); e as isize } }
 }
 
 fn sys_mount_setattr(dfd: usize, path_ptr: usize, flags: usize, attr_ptr: usize, size: usize) -> isize {
@@ -12510,27 +14059,24 @@ fn sys_mount_setattr(dfd: usize, path_ptr: usize, flags: usize, attr_ptr: usize,
     let (set, clr, prop, userns) = (a[0], a[1], a[2], a[3]);
     if userns != 0 { return -22; } // idmapped mounts: not supported here
     if prop & !MS_PROP != 0 || prop.count_ones() > 1 { return -22; }
-    // MOUNT_ATTR_RDONLY/NOSUID/NODEV/NOEXEC/NOATIME/STRICTATIME/NODIRATIME.
-    // MOUNT_ATTR_NOSYMFOLLOW (0x200000) is not implemented: clearing it is a no-op, setting it is EINVAL.
-    let clr = clr & !0x200000;
+    // MOUNT_ATTR_RDONLY/NOSUID/NODEV/NOEXEC/NOATIME/STRICTATIME/NODIRATIME/NOSYMFOLLOW.
     // Access-time bits: 0x10 noatime, 0x20 strictatime, 0x40 (clear only) the relatime slot; relatime itself
     // is "no bit set" under a cleared MOUNT_ATTR__ATIME (0x70), which is how crun asks for it.
     let conv = |v: u64| -> Option<u8> {
-        if v & !(0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80) != 0 { return None; }
+        if v & !(0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200000) != 0 { return None; }
         let mut r = (v & 0xf) as u8;
         if v & 0x10 != 0 { r |= vfs::mnt::MNT_NOATIME; }
         if v & 0x20 != 0 { r |= vfs::mnt::MNT_STRICTATIME; }
-        if v & 0x40 != 0 { r |= vfs::mnt::MNT_RELATIME; }
+        if v & 0x200000 != 0 { r |= vfs::mnt::MNT_NOSYMFOLLOW; }
         if v & 0x80 != 0 { r |= vfs::mnt::MNT_NODIRATIME; }
         Some(r)
     };
     if set & 0x40 != 0 || (set & 0x30 == 0x30) { return -22; }
     let atime_replace = clr & 0x70 != 0;
     let (set_c, clr_c) = match (conv(set), conv(clr)) { (Some(s), Some(c)) => (s, c), _ => return -22 };
-    let atime_bits = vfs::mnt::MNT_NOATIME | vfs::mnt::MNT_STRICTATIME | vfs::mnt::MNT_RELATIME;
-    let (mut set, mut clr) = (set_c, clr_c);
+    let atime_bits = vfs::mnt::MNT_NOATIME | vfs::mnt::MNT_STRICTATIME;
+    let (set, mut clr) = (set_c, clr_c);
     if atime_replace {
-        if set & atime_bits == 0 { set |= vfs::mnt::MNT_RELATIME; }
         clr |= atime_bits;
         clr &= !(set & atime_bits);
     }
@@ -12544,13 +14090,14 @@ fn sys_mount_setattr(dfd: usize, path_ptr: usize, flags: usize, attr_ptr: usize,
     let mns = sched::current_mntns();
     if mns == 0 { return newmnt_ns0(); }
     vfs::mnt::reap();
+    let _tree; // held until the end
     let (ns, path) = match tree_src(dfd, path_ptr, flags & AT_EMPTY_PATH != 0) {
         Ok(TreeSrc::Path(p)) => { if !may_mount() { return -1; } (mns, p) }
-        Ok(TreeSrc::Anon(id)) => { if !mnt_may_mount(id) { return -1; } (id, b"/".to_vec()) }
+        Ok(TreeSrc::Anon(t)) => { let id = t.id(); if !mnt_may_mount(id) { return -1; } _tree = t; (id, b"/".to_vec()) }
         Err(e) => return e,
     };
     if vfs::mnt::is_sb_path(&path) { return -2; }
-    match vfs::mnt::setattr(ns, &path, set, clr, prop as usize, flags & AT_RECURSIVE != 0) { Ok(()) => 0, Err(e) => e as isize }
+    ns_setattr(ns, Ok(&path[..]), set, clr, prop as usize, flags & AT_RECURSIVE != 0)
 }
 
 /// stat(2) the backing file of `kp`: Ok(is_dir).
@@ -12581,13 +14128,13 @@ fn tmpfs_new_instance(flags: usize, data_m: MStr, ex: &MountExtra) -> Result<(u3
         // tmpfs on the fscore traits, behind a hidden superblock root: each mount-namespace copy keeps its instance.
         let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
         let mo = core::str::from_utf8(&data[..end]).map_err(|_| fscore::EINVAL).and_then(memfs_server::parse_opts).map_err(|e| e.neg() as isize)?;
-        let (sb, root) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy));
-        let r = memfs_server::mount_hidden(sb, &root, &mo, uid, gid, flags & 1 != 0, flags & 4 != 0, flags & 2 != 0, flags & 8 != 0);
+        let (sb, root) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy)).map_err(|e| e as isize)?;
+        let r = memfs_server::mount_hidden(sb, &root, &mo, uid, gid, vfs::MountFlags::from_ms(flags));
         if r != 0 { vfs::mnt::sb_put(sb); return Err(r); }
         return Ok((sb, root));
     }
     let mode = o.mode.unwrap_or(0o1777);
-    let (sb, _) = vfs::mnt::sb_create("tmpfs", Some(vfs::tmpfs_instance_destroy));
+    let (sb, _) = vfs::mnt::sb_create("tmpfs", Some(vfs::tmpfs_instance_destroy)).map_err(|e| e as isize)?;
     let root = match vfs::tmpfs_instance_create(sb, uid, gid, mode) {
         Ok(r) => r,
         Err(e) => { vfs::mnt::sb_put(sb); return Err(e as isize); }
@@ -12615,12 +14162,13 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
         return vfs::mnt::set_propagation(mns, &target, flags) as isize;
     }
     // MS_REMOUNT (bind or not): the mount at the target gets exactly the new
-    // ro/nosuid/nodev/noexec set (clearing a locked flag is EPERM); fds opened
-    // read-write before keep working.
+    // ro/nosuid/nodev/noexec/nosymfollow set, and the access-time mode if it
+    // names one (changing a locked flag is EPERM); fds opened read-write
+    // before keep working.
     if flags & MS_REMOUNT != 0 && flags & MS_MOVE == 0 {
         let target = match resolve_mount_target(target_m) { Ok(p) => p, Err(e) => return e };
-        let set = (flags & 0x0f) as u8;
-        return match vfs::mnt::setattr(mns, &target, set, !set & 0x0f, 0, flags & MS_REC != 0) { Ok(()) => 0, Err(e) => e as isize };
+        let (set, clr) = vfs::ms_set_clear(flags);
+        return ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
     }
     if flags & (MS_REMOUNT | MS_MOVE) != 0 || (flags & MS_PROPAGATION != 0 && flags & MS_BIND == 0) { return -22; }
     let target = match mount_target_kpath(target_m) { Ok(p) => p, Err(e) => return e };
@@ -12664,8 +14212,11 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
     }
     let fstype = match fstype_m.short() { Ok(v) => v, Err(e) => return e };
     if !tdir { return -20; }
+    // An unregistered type loads its module, as in the initial namespace: `mnt_may_mount` passed above.
+    let Some(ty) = core::str::from_utf8(&fstype).ok().and_then(crate::fstype::get_or_load) else { return -19 }; // ENODEV
+    if sched::ns::current_userns() != 0 && ty.def().entry.flags & fscore::FsTypeFlags::USERNS_MOUNT == 0 { return -1; } // EPERM
     if let Err(e) = mount_data_check(&fstype, data_m) { return e; }
-    let mflags0 = (flags as u8 & 0x0f) | vfs::mnt::MNT_RELATIME;
+    let mflags0 = vfs::ms_to_mnt(0, flags, false);
     match &fstype[..] {
         b"tmpfs" => {}
         b"proc" | b"sysfs" => {
@@ -12678,6 +14229,10 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
             return match vfs::mnt::add_mount(mns, &tns, root, 0, fs, fs.as_bytes(), mflags0) { Ok(_) => 0, Err(e) => e as isize };
         }
         b"mqueue" | b"cgroup2" => {
+            // They show the caller's IPC or cgroup namespace: Linux asks for CAP_SYS_ADMIN over its owner.
+            let owner = if &fstype[..] == b"mqueue" { sched::ns::owner_userns(3, sched::ns::ipcns_of(current_pid())) }
+                        else { sched::ns::cgns_owner(sched::ns::current_cgns()) };
+            if !sched::caps::ns_capable_in(owner, 21) { return -1; } // EPERM
             let (fs, root): (&'static str, &[u8]) = if &fstype[..] == b"mqueue" { ("mqueue", b"/dev/mqueue") } else { ("cgroup2", b"/sys/fs/cgroup") };
             return match vfs::mnt::add_mount(mns, &tns, root, 0, fs, fs.as_bytes(), mflags0) {
                 Ok(_) => { if fs == "cgroup2" { vfs::cgroupfs::set_mounted(); } 0 }
@@ -12693,12 +14248,14 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
                 Err(e) => { vfs::devpts::discard(id); e as isize }
             };
         }
+        b"overlay" => {
+            if crate::fstype::get_or_load("overlay").is_none() { return -19; } // ENODEV
+            return mount_overlay_ns(mns, &tns, source_m, flags, data_m, mflags0);
+        }
         _ => return -22, // EINVAL
     }
     let (sb, root) = match tmpfs_new_instance(flags, data_m, ex) { Ok(x) => x, Err(e) => return e };
-    // Per-mount flags share their bit values with MS_RDONLY/NOSUID/NODEV/NOEXEC.
-    let mflags = (flags as u8 & 0x0f) | vfs::mnt::MNT_RELATIME;
-    let r = vfs::mnt::add_mount(mns, &tns, &root, sb, "tmpfs", b"tmpfs", mflags);
+    let r = vfs::mnt::add_mount(mns, &tns, &root, sb, "tmpfs", b"tmpfs", mflags0);
     // The instance lives while a mount holds a reference; a failed attach
     // leaves it with none, so putting it destroys it.
     match r { Ok(_) => 0, Err(e) => { vfs::mnt::sb_put(sb); e as isize } }
@@ -12716,10 +14273,18 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
     if flags & MNT_EXPIRE != 0 && flags & (MNT_FORCE | MNT_DETACH) != 0 { return -22; }
     if flags & MNT_EXPIRE != 0 { return -22; }
     let target = match resolve_user_path(target_ptr).and_then(|p| ns_follow_links_ex(p, flags & UMOUNT_NOFOLLOW == 0)).and_then(in_tree) { Ok(p) => p, Err(e) => return e };
-    // The last mount of a memfs instance is busy while one of its files is open or mapped, or a task's cwd is inside.
-    if flags & (MNT_FORCE | MNT_DETACH) == 0 {
-        if let Some((sb, local)) = vfs::mnt::sole_sb_at(mns, target.ns_bytes()) {
-            if local == 1 && (memfs_server::sb_busy(sb) || sched::any_cwd_under(target.ns_bytes())) { return -16; }
+    // Any mount is busy while a file opened through it is open or mapped, and while a task of this namespace has its cwd or
+    // root inside.
+    if flags & MNT_FORCE != 0 && sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) && vfs::mnt::may_umount(mns, target.ns_bytes()) {
+        umount_force_begin(&target, true);
+    }
+    if flags & MNT_DETACH == 0 {
+        let t = target.ns_bytes();
+        if let Some(id) = vfs::mnt::umountable_at(mns, t) {
+            if vfs::ofd::opened_through(mns, id) || mapped_through(mns, id) || cwd_or_root_in(t, mns, vfs::mnt::made(mns, id)) { return -16; }
+        }
+        if let Some((sb, local)) = vfs::mnt::sole_sb_at(mns, t) {
+            if local == 1 && (memfs_server::sb_busy(sb) || ovl_sb_busy(sb)) { return -16; }
         }
     }
     match vfs::mnt::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0) {
@@ -12731,9 +14296,7 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
 
 /// mount(2) of a FUSE filesystem: `data` names the daemon's /dev/fuse fd.
 #[cfg(feature = "drv-fuse-fs")]
-fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra) -> isize {
-    const MS_RDONLY: usize = 1;
-    const MS_NOSUID: usize = 2;
+fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra, dev: Option<usize>) -> isize {
     let data = if data_m.is_null() { Vec::new() } else { match data_m.short() { Ok(v) => v, Err(e) => return e } };
     let opts = match core::str::from_utf8(&data).ok().and_then(fuse_server::parse_opts) { Some(o) => o, None => return -22 };
     let pid = current_pid();
@@ -12754,10 +14317,31 @@ fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_
     };
     let source: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(source).into_boxed_str());
     let fst: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(fstype).into_boxed_str());
-    let r = fuse_server::mount(open_id, prefix, source, fst, &opts, flags & MS_RDONLY != 0);
+    let r = fuse_server::mount(open_id, prefix, source, fst, &opts, vfs::MountFlags::from_ms(flags), dev, &|port| {
+        // A context that a user namespace made (fsopen there, attached here by the host's root) brings the nodes and set-ID
+        // files of a daemon nobody vouches for. Without `default_permissions` opening them is not checked, as on Linux.
+        if ex.userns != 0 { vfs::set_mount_untrusted(port); }
+        new_mount_extras(port, flags);
+    });
     if r == 0 { crate::fstype::start_remote_flusher(); }
-    if r == 0 { vfs::set_mount_nosuid(prefix, flags & MS_NOSUID != 0); vfs::set_mount_noexec(prefix, flags & 8 != 0); }
     r
+}
+
+/// Has a task of namespace `mns` its cwd or root in the mount at `at`, `made` as in `sched::cwd_or_root_in`? Not asked for "/", which
+/// every task is below.
+pub(crate) fn cwd_or_root_in(at: &[u8], mns: sched::ns::NsId, made: u64) -> bool {
+    let at = at.strip_suffix(b"/").unwrap_or(at);
+    !at.is_empty() && sched::cwd_or_root_in(at, mns, made)
+}
+
+/// MNT_FORCE, before any check whether the mount is busy: the file system of the mount at `target` ends the calls that wait for
+/// its server, whichever of its mounts that is (Linux `umount_begin` of the superblock). `other`: `target` is a bind mount or a
+/// namespace's copy, so its backing path may lie anywhere in the file system; else it must be the mount point of one.
+fn umount_force_begin(target: &KPath, other: bool) {
+    let b = target.bytes();
+    if let Some((port, plen)) = vfs::route_port_of(b) {
+        if other || plen == b.len() { crate::fstype::umount_begin(port); }
+    }
 }
 
 fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
@@ -12765,28 +14349,26 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     if mns != 0 { return sys_umount_ns(mns, target_ptr, umount_flags); }
     if !may_mount() { return -1; } // EPERM (CAP_SYS_ADMIN over the mntns owner)
     let target_path = match resolve_user_path(target_ptr) { Ok(p) => p, Err(e) => return e };
-    // A tmpfs (memfs) instance's last mount is busy while a file of it is open or mapped, or a task's cwd is inside
-    // (MNT_DETACH / MNT_FORCE skip the check).
-    if umount_flags & 3 == 0 {
-        if let Some((sb, refs)) = vfs::alias::tmpfs_sb_at(target_path.ns_bytes()) {
-            if refs <= 1 && (memfs_server::sb_busy(sb) || sched::any_cwd_under(target_path.ns_bytes())) { return -16; }
+    // Only MNT_DETACH skips the checks. MNT_FORCE is for file systems that wait for a server (`umount_serve_port`, FUSE): there it
+    // ends the waiting calls; a local file system in use stays EBUSY, as on Linux.
+    let lazy = umount_flags & 2 != 0;
+    if umount_flags & 1 != 0 { umount_force_begin(&target_path, vfs::alias::is_mountpoint(target_path.ns_bytes())); }
+    // An alias mount (bind, tmpfs, devpts, a further f2fs mount) is busy while a file opened through it is open or mapped,
+    // and while a task's cwd or root is inside.
+    if !lazy {
+        if let Some(id) = vfs::alias::id_at(target_path.ns_bytes()) {
+            if vfs::alias::open_refs(id) != 0 || mapped_through(u16::MAX, id) || cwd_or_root_in(target_path.ns_bytes(), mns, vfs::alias::made(id)) { return -16; }
         }
     }
+    if !lazy && vfs::alias::tmpfs_sb_at(target_path.ns_bytes()).map_or(false, |(sb, refs)| refs <= 1 && memfs_server::sb_busy(sb)) { return -16; }
     // A mount an overlay is stacked on is busy (Linux: the overlay holds a reference to it).
-    if umount_flags & 3 == 0 {
+    if !lazy {
         if let Some((port, plen)) = vfs::route_port_of(target_path.bytes()) {
             if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) { ovl_prune_stale(); }
             if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) {
                 return -16;
             }
         }
-    }
-    // A further mount of an f2fs volume (lane f2fsdblmnt2) is busy, like the volume's first mount, while a task's
-    // cwd or root lies below it: cwds are paths, and one left below a vanished mount point names another directory.
-    if umount_flags & 3 == 0 && vfs::alias::f2fs_source_at(target_path.ns_bytes()).is_some() {
-        let t = target_path.ns_bytes();
-        let t = if t.len() > 1 && t.ends_with(b"/") { &t[..t.len() - 1] } else { t };
-        if sched::any_cwd_under_ns(t, mns) || sched::any_root_under_ns(t, mns) { return -16; }
     }
     // An alias mount (a chroot's /proc, a bind mount) is named by where the
     // caller sees it, i.e. its namespace path.
@@ -12796,10 +14378,14 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
         Err(_) => return -22, // EINVAL
     };
 
+    // A mount that has left its list is finished by this thread, also when the process is killed. What waits for a daemon or for
+    // somebody's sync ends then.
+    let _stay = sched::ksync::must_finish();
     let mut r = None;
     crate::fstype::for_each(&mut |d| {
         if r.is_none() { if let Some(u) = d.umount { r = u(target_str, umount_flags); } }
     });
+    crate::loopdisk::reap();
     // EINVAL: nothing mounted there -- unless the name does not exist at all (ENOENT, a dangling link).
     // Only asked on this failure path: a stat of a live mount point could call into its own server.
     r.unwrap_or_else(|| if umount_flags & 8 == 0 { follow_exists(&target_path).err().unwrap_or(-22) } else { -22 })
@@ -12807,69 +14393,190 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
 
 pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isize> {
     let t = target_str.trim_end_matches('/');
-    if !memfs_server::is_mounted(t) { return None; }
-    let r = memfs_server::unmount(t, umount_flags & 1 != 0, umount_flags & 2 != 0);
+    let e = vfs::top_mount_at(t).filter(|e| memfs_server::serves(e.port))?;
+    if umount_flags & 2 == 0 && cwd_or_root_in(t.as_bytes(), sched::current_mntns(), e.made) { return Some(-16); }
+    let r = memfs_server::unmount(t, umount_flags & 2 != 0);
     if r == 0 {
-        vfs::set_mount_noexec(t, false); vfs::inotify_unmounted(target_str.as_bytes());
+        vfs::inotify_unmounted(target_str.as_bytes());
         if fscore::detach::count() != 0 { crate::fsdetach::start_reaper(); crate::fstype::reap_detached(); } // a detached memfs is reaped by the shared reaper too
     }
     Some(r)
 }
 
 #[cfg(feature = "drv-fuse-fs")]
+pub(crate) fn remount_fuse(_prefix: &str, port: u32, ro: bool, flags: Option<usize>, _data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
+    if flags.unwrap_or(0) & 4096 != 0 { return Some(0); } // remount,bind means the one mount (see `remount_serve`)
+    if ro { drain_map_holds(); } // handles of files that are unmapped by now are no writers
+    Some(fuse_server::remount(port, ro))
+}
+
+/// A lazily unmounted mount of the built-in FUSE server.
+#[cfg(feature = "drv-fuse-fs")]
+struct FuseDetached(fuse_server::Gone);
+#[cfg(feature = "drv-fuse-fs")]
+impl fscore::detach::Detached for FuseDetached {
+    fn port(&self) -> u32 { self.0.port }
+    fn busy(&self) -> bool { self.0.used() || mmap_files_on_port(self.0.port) }
+    fn finalize(self: alloc::sync::Arc<Self>) {
+        // What is written may wait for the daemon: not in the task that reaps for everybody.
+        let g = self.0;
+        if !crate::fstype::spawn_unmount(alloc::boxed::Box::new(move || g.finish())) { g.finish(); }
+    }
+}
+
+#[cfg(feature = "drv-fuse-fs")]
 pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize> {
-    if !vfs::mount_at_prefix(target_str).is_some_and(|e| e.fstype.starts_with("fuse")) { return None; }
+    let Some(e) = vfs::top_mount_at(target_str).filter(|e| e.fstype.starts_with("fuse")) else { return None };
     // The handles unmapped files kept open count as open files: release them first.
-    if umount_flags & 3 == 0 { drain_map_holds(); }
-    // MNT_FORCE (1) | MNT_DETACH (2)
-    let r = fuse_server::unmount(target_str, umount_flags & 3 != 0);
-    if r == 0 { vfs::set_mount_noexec(target_str.trim_end_matches('/'), false); }
+    if umount_flags & 2 == 0 {
+        if cwd_or_root_in(target_str.as_bytes(), sched::current_mntns(), e.made) { return Some(-16); }
+        drain_map_holds();
+    }
+    // MNT_FORCE ended the connection already (`fuse_server::umount_begin`); it does not take away a mount in use.
+    let (gone, later, _stay) = match fuse_server::unmount(target_str, umount_flags & 2 != 0) { Ok(g) => g, Err(e) => return Some(e as isize) };
+    // Lazy: files and mappings keep the file system until the last one goes, and what is written may take the daemon a while.
+    let d = FuseDetached(gone);
+    if umount_flags & 2 != 0 && (later || fscore::detach::Detached::busy(&d)) {
+        fscore::detach::register(alloc::sync::Arc::new(d));
+        crate::fsdetach::start_reaper();
+        crate::fstype::reap_detached(); // the last holder may have gone in the meantime
+    } else { gone.finish(); }
+    let r = 0;
     if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
     Some(r)
 }
 
-/// umount of an f2fs volume. Without MNT_FORCE / MNT_DETACH an open file, a live mapping, a task's cwd or chroot root
+/// What keeps an f2fs volume from a plain umount, checked in the order the umount cares about.
+enum MountHolder { File, Mapping, Overlay, Cwd(u32), Root(u32) }
+
+fn f2fs_holder(port: u32, target: &str) -> Option<MountHolder> {
+    drain_map_holds();
+    let t = target.trim_end_matches('/').as_bytes(); // "/" -> "": every cwd/root is below it
+    let mns = sched::current_mntns();
+    if fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) { return Some(MountHolder::File); }
+    if mmap_files_on_port(port) { return Some(MountHolder::Mapping); }
+    if fscore::stack::pinned(port) { return Some(MountHolder::Overlay); }
+    sched::cwd_or_root_holder(t, mns, vfs::mount_made(target, port)).map(|(p, root)| if root { MountHolder::Root(p) } else { MountHolder::Cwd(p) })
+}
+
+/// One log line naming what made a plain umount EBUSY (a holder may be gone before anybody can look in /proc).
+/// At most one a second.
+fn report_busy_umount(port: u32, target: &str, why: &MountHolder) {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let (now, last) = (sched::monotonic_ns(), LAST.load(Relaxed));
+    if last != 0 && now.saturating_sub(last) < 1_000_000_000 { return; }
+    if LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() { return; }
+    struct Line { b: [u8; 384], n: usize }
+    impl core::fmt::Write for Line {
+        fn write_str(&mut self, t: &str) -> core::fmt::Result {
+            for c in t.chars() {
+                let k = c.len_utf8();
+                if self.n + k > self.b.len() { return Err(core::fmt::Error); }
+                c.encode_utf8(&mut self.b[self.n..]);
+                self.n += k;
+            }
+            Ok(())
+        }
+    }
+    let mut l = Line { b: [0; 384], n: 0 };
+    let show = |p: &[u8]| -> [u8; 128] {
+        let mut o = [0u8; 128];
+        for (d, &c) in o.iter_mut().zip(p) { *d = if (0x20..0x7f).contains(&c) { c } else { b'?' }; }
+        o
+    };
+    use core::fmt::Write;
+    let _ = write!(l, "[UMOUNT] {} is busy: ", target);
+    let _ = match why {
+        MountHolder::File => {
+            let sv = fscore::serve::get(port);
+            let n = sv.as_ref().map_or(0, |s| s.open_files());
+            match sv.and_then(|s| s.an_open_file()) {
+                Some((ino, p, len)) => {
+                    let p = show(&p[..len]);
+                    write!(l, "{} open file(s), one is inode {} ({})", n, ino, core::str::from_utf8(&p[..len]).unwrap_or("?"))
+                }
+                None => write!(l, "an open file, closed by now"),
+            }
+        }
+        MountHolder::Mapping => {
+            let m = MMAP_FILES.lock().v.iter().enumerate().find_map(|(i, e)| e.as_ref().filter(|e| e.port == port).map(|e| (i, e.ino, e.refs)));
+            match m {
+                Some((i, ino, refs)) => {
+                    let mut b = [0u8; 128];
+                    let len = exec_file_name(MMAP_CAP_BASE + i, &mut b);
+                    let p = show(&b[..len]);
+                    write!(l, "a mapping of inode {} ({}), {} reference(s)", ino, core::str::from_utf8(&p[..len]).unwrap_or("?"), refs)
+                }
+                None => write!(l, "a mapping, gone by now"),
+            }
+        }
+        MountHolder::Overlay => write!(l, "an overlay is stacked on it"),
+        MountHolder::Cwd(p) | MountHolder::Root(p) => {
+            let mut c = [0u8; 15];
+            let n = sched::comm_of(*p, &mut c).min(15);
+            let s = show(&c[..n]);
+            write!(l, "the {} of task {} ({})", if matches!(why, MountHolder::Cwd(_)) { "working directory" } else { "root" },
+                p, core::str::from_utf8(&s[..n]).unwrap_or("?"))
+        }
+    };
+    if l.n == l.b.len() { l.n -= 1; }
+    l.b[l.n] = b'\n';
+    l.n += 1;
+    crate::serial_print_str(core::str::from_utf8(&l.b[..l.n]).unwrap_or("[UMOUNT] busy\n"));
+}
+
+/// umount of an f2fs volume. Without MNT_DETACH an open file, a live mapping, a task's cwd or chroot root
 /// inside, or an overlay stacked on it is EBUSY (what xfs/serve do). Every dirty page, mapped ones included, is written
 /// back BEFORE the mount lock is taken (writepages takes it); the TOCTOU between check and teardown is accepted.
+/// MNT_FORCE does not skip the check (a deleted file that is still open would lose its blocks); it only lets a volume go whose
+/// dirty pages cannot be written any more.
 pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize> {
-    let port = f2fs_server::port_of_prefix(target_str)?;
+    // The mount on top of the name, for every step below: other mounts may stand under it.
+    let port = vfs::top_mount_at(target_str).filter(|e| e.fstype == "f2fs")?.port;
     let (force, detach) = (umount_flags & 1 != 0, umount_flags & 2 != 0);
-    let plain = !force && !detach;
+    let plain = !detach;
     // Another mount of the volume (a second mount of the device, lane f2fsdblmnt2) keeps it: this mount point only
-    // goes away, and only a task whose cwd/root lies below THIS mount point makes that busy (open files are the volume's).
-    if f2fs_server::has_other_mounts(target_str) {
+    // goes away, and only a cwd or root below THIS mount point or a file opened through it makes that busy.
+    let left = || if let Some(p) = vfs::mount_prefix_by_port(port) {
+        vfs::inotify_mount_moved(target_str.as_bytes(), p.as_bytes());
+    };
+    if f2fs_server::has_other_mounts(target_str, port) {
         if plain {
             let t = target_str.trim_end_matches('/');
             let mns = sched::current_mntns();
-            if sched::any_cwd_under_ns(t.as_bytes(), mns) || sched::any_root_under_ns(t.as_bytes(), mns) { return Some(-16); }
+            if sched::cwd_or_root_in(t.as_bytes(), mns, vfs::mount_made(target_str, port)) { return Some(-16); }
+            // Open files record the further mount they were opened through; the rest came through this one. Program
+            // images record none: not counted. The further mounts first: a close in between then only hides a file.
+            let further = vfs::mounts().find(|e| e.port == port).map_or(Vec::new(), |e| vfs::alias::f2fs_ids_of(e.prefix.as_bytes(), e.device.as_bytes()));
+            let others = further.iter().map(|&id| vfs::alias::open_refs(id)).sum::<usize>() + exec_files_on_port(port);
+            if fscore::serve::get(port).map_or(0, |s| s.open_files()) > others || mmap_files_of_first_mount(port, &further) { return Some(-16); }
         }
-        if let Some(r) = f2fs_server::leave_shared(target_str) {
-            if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
+        if let Some(r) = f2fs_server::leave_shared(target_str, port) {
+            if r == 0 { left(); }
             return Some(r);
         }
     }
-    let busy = || {
-        drain_map_holds();
-        let t = target_str.trim_end_matches('/'); // "/" -> "": every cwd/root is below it
-        let mns = sched::current_mntns();
-        fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port) || fscore::stack::pinned(port)
-            || sched::any_cwd_under_ns(t.as_bytes(), mns) || sched::any_root_under_ns(t.as_bytes(), mns)
+    let busy = || match f2fs_holder(port, target_str) {
+        Some(why) => { report_busy_umount(port, target_str, &why); true }
+        None => false,
     };
     if plain && busy() { return Some(-16); }
     // MNT_DETACH with a holder (open file or mapping): the volume leaves the path tree now and stays fully live until
     // the last holder goes (fscore::detach); only then flush, checkpoint, unfence. "/" is torn down at once as before.
-    if detach && !force && target_str != "/" {
+    if detach && target_str != "/" {
         drain_map_holds();
         if (fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port))
-            && crate::fsdetach::detach_f2fs(target_str, port) {
-            vfs::set_mount_noexec(target_str.trim_end_matches('/'), false);
+            && crate::fsdetach::detach_f2fs(target_str, port, force) {
             vfs::inotify_unmounted(target_str.as_bytes());
             crate::fstype::reap_detached(); // the last holder may have gone in the meantime
             return Some(0);
         }
         // detach_rekey refuses when an alias joined meanwhile: leave the shared instance, never tear it down.
-        if f2fs_server::has_other_mounts(target_str) {
-            return Some(f2fs_server::leave_shared(target_str).unwrap_or(-16));
+        if f2fs_server::has_other_mounts(target_str, port) {
+            let r = f2fs_server::leave_shared(target_str, port).unwrap_or(-16);
+            if r == 0 { left(); }
+            return Some(r);
         }
     }
     let range = fscore::fast::key_range_of_port(port);
@@ -12881,7 +14588,7 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
         if plain && busy() { return Some(-16); }
         if !range.map_or(false, |(lo, hi)| mm::pagecache::dirty_in(lo, hi) != 0) { break; }
     }
-    match f2fs_server::unmount_ex(target_str) {
+    match f2fs_server::unmount_ex(target_str, port) {
         Some(0) => {
             // The old superblock's cached pages are dead; drop_file detaches frames a mapping still holds.
             if let Some((lo, hi)) = range { mm::pagecache::drop_range(lo, hi); }
@@ -12896,7 +14603,6 @@ pub(crate) fn remount_tmpfs(prefix: &str, _port: u32, ro: bool, flags: Option<us
     if !memfs_server::is_mounted(prefix) { return None; }
     let ds = match data() { Ok(d) => d, Err(e) => return Some(e) };
     let r = memfs_server::remount(prefix, ro, flags.map(|f| f & 4 != 0), &ds);
-    if r == 0 { if let Some(f) = flags { vfs::set_mount_noexec(prefix, f & 8 != 0); } }
     Some(r)
 }
 
@@ -12909,9 +14615,16 @@ pub(crate) fn reconf_tmpfs(prefix: &str, data: &dyn Fn() -> Result<alloc::string
 pub(crate) fn remount_f2fs(_prefix: &str, port: u32, ro: bool, _flags: Option<usize>, data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
     // `f2fs_owner=check|repair` (lane f2fsowner): scan the volume's NAT owners, on the read-write side of the switch
     // (a repair of a read-only mount is EROFS). Host CAP_SYS_ADMIN, whichever remount path led here.
+    // `f2fs_ro=force`: read-only although files are open for writing (EBUSY without it, as on Linux). The emergency remount
+    // of the last step of a shutdown, and of the installer that copies the running root.
     let mut owner = None;
+    let mut force = false;
     if let Ok(ds) = data() {
         for o in ds.split(',') {
+            if let Some(v) = o.strip_prefix("f2fs_ro=") {
+                if v != "force" { return Some(-22); }
+                force = true;
+            }
             match o.strip_prefix("f2fs_owner=") {
                 Some("check") => owner = Some(false),
                 Some("repair") => owner = Some(true),
@@ -12922,7 +14635,9 @@ pub(crate) fn remount_f2fs(_prefix: &str, port: u32, ro: bool, _flags: Option<us
     }
     if owner.is_some() && !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) { return Some(-1); }
     let scan = || owner.map_or(0, |repair| f2fs_server::owner_scan_by_port(port, repair) as isize);
-    let switch = || f2fs_server::remount_by_port(port, ro) as isize;
+    let writers = || f2fs_has_writers(port);
+    let busy: Option<&dyn Fn() -> bool> = if force { None } else { Some(&writers) };
+    let switch = || f2fs_server::remount_by_port(port, ro, busy) as isize;
     Some(if ro { match scan() { 0 => switch(), e => e } } else { match switch() { 0 => scan(), e => e } })
 }
 
@@ -12969,7 +14684,8 @@ const BLKDEV_INFO_SIZE: usize = 24;
 
 fn sys_blkdev_info(index: usize, out_ptr: usize) -> isize {
     if !validate_user_buf(out_ptr, BLKDEV_INFO_SIZE) { return -14; } // EFAULT
-    let info = match drivers::blkdev::info(index) {
+    // User space counts slots (SYS_BLKDEV_COUNT of them); an empty one is ENODEV.
+    let info = match drivers::blkdev::id_at(index).and_then(drivers::blkdev::info) {
         Some(i) => i,
         None => return -19, // ENODEV
     };
@@ -12985,8 +14701,8 @@ fn sys_blkdev_info(index: usize, out_ptr: usize) -> isize {
 }
 
 fn sys_blkdev_name(index: usize, out_ptr: usize) -> isize {
-    let d = match drivers::blkdev::describe(index) {
-        Some(d) if !d.gone => d,
+    let d = match drivers::blkdev::id_at(index).and_then(drivers::blkdev::describe) {
+        Some(d) => d,
         _ => return -19, // ENODEV (never registered, or unplugged)
     };
     let name = d.name();
@@ -13246,7 +14962,7 @@ fn fstatat_into(
 fn fstatat_general(dirfd: usize, path_ptr: usize, statbuf_ptr: usize, flags: usize, user_dest: bool) -> isize {
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW == 0 {
-        if let Some(fd) = proc_own_tmpfs_dir_fd(path.ns_bytes()).or_else(|| proc_own_anon_fd(path.ns_bytes())).or_else(|| proc_own_deleted_fd(path.ns_bytes())).or_else(|| proc_own_tmp_inode_fd(path.ns_bytes())) {
+        if let Some(fd) = proc_own_file_fd(path.ns_bytes()).or_else(|| proc_own_tmpfs_dir_fd(path.ns_bytes())).or_else(|| proc_own_anon_fd(path.ns_bytes())) {
             return fstat_into(fd, statbuf_ptr, user_dest);
         }
     }
@@ -13303,7 +15019,7 @@ fn fstatat_general(dirfd: usize, path_ptr: usize, statbuf_ptr: usize, flags: usi
     if trace { sc_stat_path_trace(path.bytes(), sr, t1 - t0, t2 - t1, monotonic_ns() - t2); }
     if fd < 0 { return fd; }
     let r = fstat_into(fd as usize, statbuf_ptr, user_dest);
-    let cmsg = make_vfs_msg(vfs::VFS_CLOSE, &[fd as u64]);
+    let cmsg = make_vfs_msg(vfs::VFS_CLOSE, &[fd as u64, 1 /* internal */]);
     let _ = vfs::handle(&cmsg, pid);
     r
 }
@@ -13393,35 +15109,54 @@ fn net_fd_nonblock(pid: u32, fd: usize) -> bool {
     v >= 0 && v & 0x800 != 0
 }
 
+/// fcntl commands that a socket, an epoll or the console descriptor has no arm for.
+fn fcntl_rest(cmd: usize) -> isize {
+    match cmd {
+        1025 => 2,             // F_GETLEASE: F_UNLCK, there are no leases
+        1031 | 1032 => -9,     // F_SETPIPE_SZ / F_GETPIPE_SZ: not a pipe
+        1033 | 1034 => -22,    // F_ADD_SEALS / F_GET_SEALS: not a memfd
+        _ => abi_noop::fcntl(cmd) as isize,
+    }
+}
+
+/// fcntl(F_DUPFD_QUERY): 1 when descriptor `arg` names the same open file as
+/// `fd` (an already translated descriptor), 0 when not, EBADF when either is
+/// closed. EINVAL, as from a kernel without the command, when the kernel
+/// keeps no identity for one of the two files.
+fn fcntl_dupfd_query(fd: usize, arg: usize) -> isize {
+    let tgid = sched::current_tgid();
+    let other = fd_handle(arg as u32 as usize);
+    let bad = |f: usize| f >= vfs::FD_NUMBER_CEIL && !is_sock_handle(f) && !is_epoll_handle(f);
+    if bad(fd) || bad(other) { return -9; }
+    let (Some(a), Some(b)) = (fd_open_ofd(tgid, fd), fd_open_ofd(tgid, other)) else { return -9 };
+    if fd == other { return 1; }
+    if is_epoll_handle(fd) || is_epoll_handle(other) {
+        let (x, y) = (epoll_inst_for(fd, tgid), epoll_inst_for(other, tgid));
+        return (x.is_some() && x == y) as isize;
+    }
+    if is_sock_handle(fd) != is_sock_handle(other) { return 0; }
+    // The console a process starts with is one open file behind 0, 1 and 2.
+    let console = |f: usize| f <= 2 && !vfs::fd_redirected(tgid, f);
+    if console(fd) && console(other) { return 1; }
+    if a == 0 || b == 0 { return -22; }
+    (a == b) as isize
+}
+
+/// (F_DUPFD and F_DUPFD_CLOEXEC: [`sys_dupfd`].)
 fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
     let pid = current_pid();
-    if is_epoll_handle(fd) {
-        const F_DUPFD: usize = 0;
-        const F_DUPFD_CLOEXEC: usize = 1030;
-        let r = epoll_fcntl(fd, cmd, arg);
-        // F_DUPFD{,_CLOEXEC} made a new epoll handle: give it a descriptor.
-        if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) && r >= 0 {
-            return publish_handle(pid, r as usize, arg);
-        }
-        return r;
-    }
+    let cmd = cmd as u32 as usize;
+    // F_SETFD, F_SETFL, F_SETPIPE_SZ and F_ADD_SEALS take an `int`; the other commands a pointer or a pid.
+    let arg = if matches!(cmd, 2 | 4 | 1031 | 1033) { arg as u32 as usize } else { arg };
+    const F_DUPFD_QUERY: usize = 1027;
+    if cmd == F_DUPFD_QUERY { return fcntl_dupfd_query(fd, arg); }
+    if is_epoll_handle(fd) { return epoll_fcntl(fd, cmd, arg); }
     if is_sock_handle(fd) {
-        const F_DUPFD: usize = 0;
         const F_GETFD: usize = 1;
         const F_SETFD: usize = 2;
         const F_GETFL: usize = 3;
         const F_SETFL: usize = 4;
-        const F_DUPFD_CLOEXEC: usize = 1030;
         return match cmd {
-            F_DUPFD | F_DUPFD_CLOEXEC => {
-                // Linux checks the minimum before duplicating anything.
-                if arg >= vfs::fd_limit(pid) { return -22; } // EINVAL
-                let msg = make_vfs_msg(net_server::NET_DUP,
-                    &[fd as u64, (cmd == F_DUPFD_CLOEXEC) as u64]);
-                let d = net_reply_val(&net_server::handle(&msg, pid));
-                if d < 0 { return d; }
-                publish_handle(pid, d as usize, arg)
-            }
             // Status flags in the caller's layout, as for a VFS fd below.
             F_SETFL => {
                 let msg = make_vfs_msg(net_server::NET_SETFL, &[fd as u64, open_flags_from_user(arg) as u64]);
@@ -13445,7 +15180,7 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
                 let msg = make_vfs_msg(net_server::NET_GETFD, &[fd as u64]);
                 net_reply_val(&net_server::handle(&msg, pid))
             }
-            _ => 0,
+            _ => fcntl_rest(cmd),
         };
     }
     // Only the implicit console has the per-process stdio flags; an fd 0-2
@@ -13453,17 +15188,6 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
     if fd <= 2 && !vfs::fd_redirected(pid, fd) {
         const F_GETFL: usize = 3;
         const F_SETFL: usize = 4;
-        const F_DUPFD:         usize = 0;
-        const F_DUPFD_CLOEXEC: usize = 1030;
-        // Duplicating stdio must produce a real new fd (a /dev/std* proxy in
-        // the VFS), not the 0 the catch-all below returns. std's
-        // `BorrowedFd::try_clone_to_owned` is F_DUPFD_CLOEXEC, and answering it
-        // with "0" hands the caller a second alias for stdin that it will later
-        // close — which is how a redirect could wedge the shell's own console.
-        if cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC {
-            let msg = make_vfs_msg(vfs::VFS_FCNTL, &[fd as u64, cmd as u64, arg as u64]);
-            return vfs_reply_val(&vfs::handle(&msg, pid));
-        }
         return match cmd {
             F_GETFL => {
                 // STDIO_FLAGS is per-process (TGID); F_SETFL's set_stdio_flags
@@ -13472,7 +15196,7 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
                 stdio_flags(sched::tgid_of(pid)) as isize
             }
             F_SETFL => { set_stdio_flags(pid, arg as u32); 0 }
-            _ => 0, // F_GETFD/F_SETFD/etc: no real close-on-exec semantics needed for stdio
+            _ => fcntl_rest(cmd), // F_GETFD/F_SETFD among them: no real close-on-exec semantics needed for stdio
         };
     }
     // F_GETFL/F_SETFL carry open(2) status flags: translate them between the
@@ -13487,10 +15211,12 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
     r
 }
 
-fn sys_fchmod(fd: usize, mode: usize) -> isize {
-    let msg = make_vfs_msg(vfs::VFS_FCHMOD, &[fd as u64, mode as u64]);
-    on_file(fd, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file)))
+fn sys_fchmod(fd: usize, mode: usize) -> isize { on_open_file(fd, |pid, file| fchmod_on(pid, fd, file, mode)) }
+fn fchmod_on(pid: u32, fd: usize, file: &vfs::FileRef, mode: usize) -> isize {
+    vfs_reply_val(&vfs::handle_held(&make_vfs_msg(vfs::VFS_FCHMOD, &[fd as u64, mode as u64]), pid, file))
 }
+/// chmod of the file that `fd` names, also when it is an O_PATH descriptor.
+fn chmod_named(fd: usize, mode: usize) -> isize { on_file(fd, |pid, file| fchmod_on(pid, fd, file, mode)) }
 
 /// fchmodat2(dirfd, path, mode, flags): fchmodat with the flags argument the
 /// original syscall never had. musl tries it first for any flagged fchmodat
@@ -13502,7 +15228,7 @@ fn sys_fchmodat2(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> is
     if flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD {
         let empty = path_ptr == 0
             || (copy_user_path(path_ptr).map_or(false, |p| p.is_empty()));
-        if empty { return sys_fchmod(dirfd, mode); }
+        if empty { return chmod_named(dirfd, mode); }
     }
     sys_fchmodat(dirfd, path_ptr, mode, flags & AT_SYMLINK_NOFOLLOW)
 }
@@ -13510,16 +15236,13 @@ fn sys_fchmodat2(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> is
 fn sys_fchmodat(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> isize {
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW == 0 {
-        if let Some(h) = proc_own_tmpfs_dir_fd(path.ns_bytes()) {
-            return sys_fchmod(h, mode);
+        if let Some(h) = proc_own_file_fd(path.ns_bytes()).or_else(|| proc_own_pipe_fd(path.ns_bytes())).or_else(|| dev_std_pipe_fd(path.bytes())).or_else(|| proc_own_tmpfs_dir_fd(path.ns_bytes())) {
+            return chmod_named(h, mode);
         }
         if let Some(fd) = proc_own_anon_fd(path.ns_bytes()) {
             let mut kb = [0u64; STAT_SIZE.div_ceil(8)];
             let r = fstat_into(fd, kb.as_mut_ptr() as usize, false);
             return if r >= 0 { 0 } else { r };
-        }
-        if let Some(h) = proc_own_tmp_inode_fd(path.ns_bytes()) {
-            return sys_fchmod(h, mode);
         }
     }
     let path = if flags & AT_SYMLINK_NOFOLLOW == 0 {
@@ -13572,6 +15295,7 @@ fn sys_setxattr(
     is_fd: bool,
     nofollow: bool,
 ) -> isize {
+    if is_fd && vfs::fd_ref(current_pid(), target).path_only() { return -9; } // EBADF
     if size > xattr::XATTR_SIZE_MAX { return -7; } // E2BIG
 
     let kname = match copy_xattr_name(name) { Ok(n) => n, Err(e) => return e };
@@ -13584,13 +15308,10 @@ fn sys_setxattr(
     }
 
     let pid = current_pid();
-    let kp;
-    let arg0 = if is_fd {
-        target as u64
-    } else {
-        kp = match resolve_user_path(target) { Ok(p) => p, Err(e) => return e };
-        kp.ptr() as u64
-    };
+    let kp = if is_fd { None } else { match resolve_user_path(target) { Ok(p) => Some(p), Err(e) => return e } };
+    let own = kp.as_ref().filter(|_| !nofollow).and_then(|k| proc_own_file_fd(k.ns_bytes()));
+    let (target, is_fd) = own.map_or((target, is_fd), |h| (h, true));
+    let arg0 = match &kp { Some(k) if !is_fd => k.ptr() as u64, _ => target as u64 };
     let tag = if is_fd {
         vfs::VFS_FSETXATTR
     } else if nofollow {
@@ -13614,6 +15335,7 @@ fn sys_getxattr(
     is_fd: bool,
     nofollow: bool,
 ) -> isize {
+    if is_fd && vfs::fd_ref(current_pid(), target).path_only() { return -9; } // EBADF
     let kname = match copy_xattr_name(name) { Ok(n) => n, Err(e) => return e };
 
     // Filled with the xattr/mount locks held: bounced, copied out below.
@@ -13624,13 +15346,10 @@ fn sys_getxattr(
     kval.resize(size, 0);
 
     let pid = current_pid();
-    let kp;
-    let arg0 = if is_fd {
-        target as u64
-    } else {
-        kp = match resolve_user_path(target) { Ok(p) => p, Err(e) => return e };
-        kp.ptr() as u64
-    };
+    let kp = if is_fd { None } else { match resolve_user_path(target) { Ok(p) => Some(p), Err(e) => return e } };
+    let own = kp.as_ref().filter(|_| !nofollow).and_then(|k| proc_own_file_fd(k.ns_bytes()));
+    let (target, is_fd) = own.map_or((target, is_fd), |h| (h, true));
+    let arg0 = match &kp { Some(k) if !is_fd => k.ptr() as u64, _ => target as u64 };
     let tag = if is_fd {
         vfs::VFS_FGETXATTR
     } else if nofollow {
@@ -13647,6 +15366,7 @@ fn sys_getxattr(
 /// NUL-joined names or -errno. `size == 0` is a length query, same as
 /// getxattr above.
 fn sys_listxattr(target: usize, list: usize, size: usize, is_fd: bool, nofollow: bool) -> isize {
+    if is_fd && vfs::fd_ref(current_pid(), target).path_only() { return -9; } // EBADF
     let size = size.min(xattr::XATTR_SIZE_MAX);
     if size > 0 && !validate_user_buf(list, size) { return -14; } // EFAULT
     let mut klist: Vec<u8> = Vec::new();
@@ -13654,13 +15374,10 @@ fn sys_listxattr(target: usize, list: usize, size: usize, is_fd: bool, nofollow:
     klist.resize(size, 0);
 
     let pid = current_pid();
-    let kp;
-    let arg0 = if is_fd {
-        target as u64
-    } else {
-        kp = match resolve_user_path(target) { Ok(p) => p, Err(e) => return e };
-        kp.ptr() as u64
-    };
+    let kp = if is_fd { None } else { match resolve_user_path(target) { Ok(p) => Some(p), Err(e) => return e } };
+    let own = kp.as_ref().filter(|_| !nofollow).and_then(|k| proc_own_file_fd(k.ns_bytes()));
+    let (target, is_fd) = own.map_or((target, is_fd), |h| (h, true));
+    let arg0 = match &kp { Some(k) if !is_fd => k.ptr() as u64, _ => target as u64 };
     let tag = if is_fd {
         vfs::VFS_FLISTXATTR
     } else if nofollow {
@@ -13675,16 +15392,14 @@ fn sys_listxattr(target: usize, list: usize, size: usize, is_fd: bool, nofollow:
 
 /// removexattr(path, name) / lremovexattr / fremovexattr → 0 or -errno.
 fn sys_removexattr(target: usize, name: usize, is_fd: bool, nofollow: bool) -> isize {
+    if is_fd && vfs::fd_ref(current_pid(), target).path_only() { return -9; } // EBADF
     let kname = match copy_xattr_name(name) { Ok(n) => n, Err(e) => return e };
 
     let pid = current_pid();
-    let kp;
-    let arg0 = if is_fd {
-        target as u64
-    } else {
-        kp = match resolve_user_path(target) { Ok(p) => p, Err(e) => return e };
-        kp.ptr() as u64
-    };
+    let kp = if is_fd { None } else { match resolve_user_path(target) { Ok(p) => Some(p), Err(e) => return e } };
+    let own = kp.as_ref().filter(|_| !nofollow).and_then(|k| proc_own_file_fd(k.ns_bytes()));
+    let (target, is_fd) = own.map_or((target, is_fd), |h| (h, true));
+    let arg0 = match &kp { Some(k) if !is_fd => k.ptr() as u64, _ => target as u64 };
     let tag = if is_fd {
         vfs::VFS_FREMOVEXATTR
     } else if nofollow {
@@ -13699,13 +15414,15 @@ fn sys_removexattr(target: usize, name: usize, is_fd: bool, nofollow: bool) -> i
 
 fn sys_fchown(fd: usize, uid: usize, gid: usize) -> isize {
     let (uid, gid) = match chown_kids(uid, gid) { Some(v) => v, None => return -22 }; // EINVAL: unmapped in the caller's userns
-    fchown_kids(fd, uid, gid)
+    on_open_file(fd, |pid, file| fchown_on(pid, fd, file, uid, gid))
+}
+fn fchown_on(pid: u32, fd: usize, file: &vfs::FileRef, uid: usize, gid: usize) -> isize {
+    vfs_reply_val(&vfs::handle_held(&make_vfs_msg(vfs::VFS_FCHOWN, &[fd as u64, uid as u64, gid as u64]), pid, file))
 }
 
-/// fchown with ids already translated by `chown_kids`.
+/// chown of the file that `fd` names, also when it is an O_PATH descriptor, with ids already translated by `chown_kids`.
 fn fchown_kids(fd: usize, uid: usize, gid: usize) -> isize {
-    let msg = make_vfs_msg(vfs::VFS_FCHOWN, &[fd as u64, uid as u64, gid as u64]);
-    on_file(fd, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file)))
+    on_file(fd, |pid, file| fchown_on(pid, fd, file, uid, gid))
 }
 
 /// chown family ids are taken in the caller's namespace view; an id with no
@@ -13730,7 +15447,7 @@ fn sys_fchownat(dirfd: usize, path_ptr: usize, uid: usize, gid: usize, flags: us
     }
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW == 0 {
-        if let Some(h) = proc_own_tmp_inode_fd(path.ns_bytes()) {
+        if let Some(h) = proc_own_file_fd(path.ns_bytes()).or_else(|| proc_own_pipe_fd(path.ns_bytes())).or_else(|| dev_std_pipe_fd(path.bytes())) {
             return fchown_kids(h, uid, gid);
         }
     }
@@ -13801,7 +15518,8 @@ fn utimens_resolve(sec: i64, nsec: i64, now: (i64, i64)) -> Result<(i64, i64, bo
 /// Send a resolved `VFS_UTIMENS`/`VFS_LUTIMENS`/`VFS_FUTIMENS`.
 fn utimens_send(tag: u64, target: u64, at: (i64, i64, bool), mt: (i64, i64, bool)) -> isize {
     let mut flags = 0u64;
-    if at.2 || mt.2 { flags |= vfs::UTIMENS_EXPLICIT; }
+    // Write permission is enough for "both now" only: one time left alone counts as chosen (Linux ATTR_TIMES_SET).
+    if at.2 || mt.2 || at.1 == vfs::UTIME_OMIT || mt.1 == vfs::UTIME_OMIT { flags |= vfs::UTIMENS_EXPLICIT; }
     let pid = current_pid();
     let msg = make_vfs_msg(tag, &[target, at.0 as u64, at.1 as u64, mt.0 as u64, mt.1 as u64, flags]);
     if tag == vfs::VFS_FUTIMENS { return on_file(target as usize, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file))); }
@@ -13831,9 +15549,13 @@ fn sys_utimensat(dirfd: usize, path_ptr: usize, times_ptr: usize, flags: usize) 
         // futimens(fd, times): Linux accepts a NULL path here (glibc/musl
         // both use it) and acts on the descriptor.
         if dirfd == AT_FDCWD { return -14; } // EFAULT, as Linux
-        return utimens_send(vfs::VFS_FUTIMENS, dirfd as u64, at, mt);
+        // (Not on an O_PATH descriptor.)
+        return on_open_file(dirfd, |_, _| utimens_send(vfs::VFS_FUTIMENS, dirfd as u64, at, mt));
     }
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
+    if flags & AT_SYMLINK_NOFOLLOW == 0 {
+        if let Some(h) = proc_own_file_fd(path.ns_bytes()) { return utimens_send(vfs::VFS_FUTIMENS, h as u64, at, mt); }
+    }
     let tag = if flags & AT_SYMLINK_NOFOLLOW != 0 { vfs::VFS_LUTIMENS } else { vfs::VFS_UTIMENS };
     utimens_send(tag, path.ptr() as u64, at, mt)
 }
@@ -13866,11 +15588,15 @@ fn sys_utimes(dirfd: usize, path_ptr: usize, times_ptr: usize, is_utime: bool) -
     let at = match utimens_resolve(ts[0], ts[1], now) { Ok(v) => v, Err(e) => return e };
     let mt = match utimens_resolve(ts[2], ts[3], now) { Ok(v) => v, Err(e) => return e };
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
+    if let Some(h) = proc_own_file_fd(path.ns_bytes()) { return utimens_send(vfs::VFS_FUTIMENS, h as u64, at, mt); }
     utimens_send(vfs::VFS_UTIMENS, path.ptr() as u64, at, mt)
 }
 
 fn sys_flock(fd: usize, op: usize) -> isize {
     let pid = current_pid();
+    if is_sock_handle(fd) { return vfs::flock_sock(pid, net_server::fd_ofd(sched::tgid_of(pid), fd), op as u32); }
+    if is_epoll_handle(fd) { return -37; } // ENOLCK: it has no description that could own one
+    if vfs::fd_ref(pid, fd).path_only() { return -9; } // EBADF
     let msg = make_vfs_msg(vfs::VFS_FLOCK, &[fd as u64, op as u64]);
     vfs_reply_val(&vfs::handle(&msg, pid))
 }
@@ -13886,16 +15612,23 @@ fn sys_flock(fd: usize, op: usize) -> isize {
 fn sys_pipe2(pipefd_ptr: usize, flags: usize) -> isize {
     // int pipefd[2] — two ints (4 bytes each) packed at pipefd_ptr, copied out
     // before the descriptors exist. A bad pointer is EFAULT and no pipe.
+    const O_CLOEXEC:  usize = 0o2000000;
+    const O_NONBLOCK: usize = 0o4000;
+    const O_DIRECT:   usize = 0o40000;
+    const O_EXCL:     usize = 0o200; // O_NOTIFICATION_PIPE
+    // pipe2's O_DIRECT is one of the bits whose value differs on aarch64.
+    let oflags = open_flags_from_user(flags as u32 as usize);
+    if oflags & !(O_CLOEXEC | O_NONBLOCK | O_DIRECT | O_EXCL) != 0 { return -22; }
+    if oflags & O_EXCL != 0 { return -65; } // ENOPKG: Linux without watch queues
     if pipefd_ptr == 0 || !validate_user_buf(pipefd_ptr, 8) { return -14; }
     let mut fds = [0u32; 2];
-    // pipe2's O_DIRECT is one of the bits whose value differs on aarch64.
     // The store must not wait (see `pipe_new`), so it reads no page in: if one is missing, that is done before the next try.
     // Memory that may not be written stays EFAULT.
     let head = (4096 - pipefd_ptr % 4096).min(8);
     let mut r = -14;
     for i in 0..8 {
         if i > 0 { prefault_user(pipefd_ptr, 8); }
-        r = vfs::pipe_new(current_pid(), open_flags_from_user(flags) as u32, |f| {
+        r = vfs::pipe_new(current_pid(), oflags as u32, |f| {
             fds = f;
             let b = (f[0] as u64 | (f[1] as u64) << 32).to_ne_bytes();
             // Nearly always the page is there and may be written.
@@ -13934,26 +15667,68 @@ fn is_sock_handle(h: usize) -> bool { (net_server::SOCK_FD_BASE..net_server::SOC
 #[inline]
 fn is_epoll_handle(h: usize) -> bool { (EPOLL_FD_BASE..EPOLL_FD_BASE + MAX_EPOLL_FDS).contains(&h) }
 
+/// The sockets a call holds (Linux `fdget`, `net_server::hold`): when several threads share the fd table, another one may
+/// close the descriptor while the call runs or sleeps. The socket and its handle stay until the call is over.
+struct SockHold([usize; 2]);
+impl Drop for SockHold {
+    #[inline]
+    fn drop(&mut self) { for h in self.0 { if h != 0 { net_server::unhold(h); } } }
+}
+
+/// [`fd_handle`], and the call's hold on that socket (0: no need to).
+#[inline]
+fn fd_handle_held(fd: usize) -> (usize, usize) { vfs::resolve_held(sched::current_tgid(), fd, false, net_server::hold) }
+
+/// The value of a C `int` argument: the low half of its register, sign-extended.
+#[inline]
+fn int_arg(v: usize) -> usize { v as i32 as isize as usize }
+
 /// Translate the fd arguments of the syscalls that take a descriptor and act
 /// on what it names (I/O, socket calls, fcntl/ioctl/fstat, epoll) into the
-/// handle they name, once, at the boundary. close, dup and dup2/dup3 are not
-/// translated here: they act on the descriptor number itself.
+/// handle they name, once, at the boundary. close, dup, dup2/dup3
+/// and fcntl(F_DUPFD) are not translated here: they act on the descriptor number itself.
 /// poll/select readiness is translated per fd in the probe functions.
-fn fd_handle_args(number: usize, a0: usize, a2: usize) -> (usize, usize) {
+///
+/// In the calls listed here a descriptor (and AT_FDCWD) is a C `int`: only the
+/// low half of its register counts, whatever a raw caller left in the upper one
+/// (`int_arg`; `sys_mmap` does its own). Not listed, so still the whole
+/// register: fanotify_mark, move_mount, fsconfig, mq_*.
+#[inline]
+fn fd_handle_args(number: usize, a0: usize, a1: usize, a2: usize) -> (usize, usize, usize, SockHold) {
+    let int = int_arg;
+    let none = || SockHold([0; 2]);
     match number {
+        FCNTL if is_dupfd(a1 as u32 as usize) => (int(a0), a1 as u32 as usize, a2 as u32 as usize, none()),
         READ | WRITE | READV | WRITEV | PREAD64 | PWRITE64 | PREADV | PWRITEV | PREADV2
         | PWRITEV2 | FSTAT | LSEEK | IOCTL
         | FCNTL | FLOCK | FSYNC | FDATASYNC | FTRUNCATE | FSTATFS | FCHMOD | FCHOWN
-        | NEWFSTATAT | STATX | SENDFILE | FALLOCATE
+        | NEWFSTATAT | STATX | FALLOCATE
         | BIND | LISTEN | ACCEPT | ACCEPT4 | CONNECT | SENDTO | RECVFROM | SENDMSG
         | RECVMSG | SENDMMSG | RECVMMSG | SHUTDOWN | GETSOCKNAME | GETPEERNAME | SETSOCKOPT | GETSOCKOPT
         | EPOLL_PWAIT | EPOLL_PWAIT2 | VMSPLICE
-            => (fd_handle(a0), a2),
+            => { let (h, held) = fd_handle_held(int(a0)); (h, a1, a2, SockHold([held, 0])) }
+        SENDFILE => { let (h, held) = fd_handle_held(int(a0)); (h, int(a1), a2, SockHold([held, 0])) }
         // splice(fd_in, off_in, fd_out, ...): either end may be a socket.
-        EPOLL_CTL | SPLICE => (fd_handle(a0), fd_handle(a2)),
+        EPOLL_CTL | SPLICE => {
+            let ((h0, held0), (h2, held2)) = (fd_handle_held(int(a0)), fd_handle_held(int(a2)));
+            (h0, a1, h2, SockHold([held0, held2]))
+        }
         #[cfg(not(target_arch = "aarch64"))]
-        EPOLL_WAIT => (fd_handle(a0), a2),
-        _ => (a0, a2),
+        EPOLL_WAIT => (fd_handle(int(a0)), a1, a2, none()),
+        CLOSE | DUP | GETDENTS64 | FCHDIR | SYNCFS | SIGNALFD4 | TIMERFD_SETTIME | TIMERFD_GETTIME
+        | PIDFD_SEND_SIGNAL | SETNS | FSETXATTR | FGETXATTR | FLISTXATTR | FREMOVEXATTR
+        | OPENAT | OPENAT2 | READLINKAT | MKDIRAT | UNLINKAT | MKNODAT | FACCESSAT | FACCESSAT2
+        | FCHMODAT | FCHMODAT2 | FCHOWNAT | UTIMENSAT | EXECVEAT | NAME_TO_HANDLE_AT | OPEN_BY_HANDLE_AT
+        | INOTIFY_ADD_WATCH | INOTIFY_RM_WATCH | POSIX_FADVISE | READAHEAD | SYNC_FILE_RANGE | FINIT_MODULE
+            => (int(a0), a1, a2, none()),
+        #[cfg(not(target_arch = "aarch64"))]
+        GETDENTS | FUTIMESAT => (int(a0), a1, a2, none()),
+        DUP3 | TEE | PIDFD_GETFD => (int(a0), int(a1), a2, none()),
+        #[cfg(not(target_arch = "aarch64"))]
+        DUP2 => (int(a0), int(a1), a2, none()),
+        SYMLINKAT => (a0, int(a1), a2, none()),
+        COPY_FILE_RANGE | LINKAT | RENAMEAT | RENAMEAT2 => (int(a0), a1, int(a2), none()),
+        _ => (a0, a1, a2, none()),
     }
 }
 
@@ -13963,23 +15738,40 @@ fn fd_handle_args(number: usize, a0: usize, a2: usize) -> (usize, usize) {
 /// return the result.
 fn publish_handle(pid: u32, h: usize, min: usize) -> isize {
     let fd = vfs::install_handle(pid, h, min);
-    if fd < 0 { close_handle(pid, h); }
+    if fd < 0 { close_handle(pid, h, true); }
     fd
 }
 
-/// Close a socket or epoll handle that no descriptor names (any more).
-fn close_handle(pid: u32, h: usize) {
+/// While it lives, a sibling's exit_group or execve waits for this thread instead of removing it: a handle that is out of the
+/// fd table but not closed yet would stay open for good. Only for stretches that end by themselves.
+struct MustFinish;
+impl MustFinish {
+    fn new() -> Self { sched::ksync::must_finish_begin(); Self }
+}
+impl Drop for MustFinish {
+    fn drop(&mut self) { sched::ksync::must_finish_end(); }
+}
+
+/// Close a socket or epoll handle that no descriptor names (any more); `maybe_held` as for `close_sock_alias_target`.
+fn close_handle(pid: u32, h: usize, maybe_held: bool) {
     if is_epoll_handle(h) {
         let _ = sys_epoll_close(h);
     } else if is_sock_handle(h) {
-        close_sock_alias_target(pid, h);
+        close_sock_alias_target(pid, h, maybe_held);
     }
+}
+
+/// [`close_handle`] for the VFS, whose close and dup2 can find a socket or
+/// epoll fd that another thread put at the number. Only for the caller's own
+/// table: `sys_epoll_close` closes in the calling process.
+fn close_displaced(pid: u32, h: usize, maybe_held: bool) {
+    if sched::tgid_of(pid) == sched::current_tgid() { close_handle(pid, h, maybe_held); }
 }
 
 /// Is handle `h` still open in thread group `tgid` (after an exec sweep or a
 /// fork that did not copy it)?
 fn handle_alive(tgid: u32, h: usize) -> bool {
-    if is_epoll_handle(h) { epoll_inst_for(h, ep_key(tgid)).is_some() }
+    if is_epoll_handle(h) { epoll_inst_for(h, tgid).is_some() }
     else if is_sock_handle(h) { net_server::sock_is_open(tgid, h) }
     else { true }
 }
@@ -14001,7 +15793,7 @@ const ANON_INODE_INO: u64 = 0x5000_0000;
 fn handle_stat(pid: u32, h: usize) -> Option<(u32, u64, u64)> {
     const S_IFSOCK: u32 = 0o140000;
     if is_epoll_handle(h) {
-        return epoll_inst_for(h, ep_key(pid)).map(|_| (0o600, ANON_INODE_INO, ANON_INODE_DEV));
+        return epoll_inst_for(h, pid).map(|_| (0o600, ANON_INODE_INO, ANON_INODE_DEV));
     }
     if is_sock_handle(h) {
         return net_server::fd_ofd(pid, h).map(|ofd| (S_IFSOCK | 0o777, ofd as u64, SOCKFS_DEV));
@@ -14027,33 +15819,94 @@ fn not_a_socket(number: usize, fd: usize) -> Option<isize> {
     // Epoll fds live above the socket range, in their own table: an open one
     // is a non-socket too, a closed (or never-held) number is EBADF.
     if is_epoll_handle(fd) {
-        return Some(if epoll_inst_for(fd, ep_cur()).is_some() { -88 } else { -9 });
+        return Some(if epoll_inst_for(fd, sched::current_tgid()).is_some() { -88 } else { -9 });
     }
     if is_sock_handle(fd) { return None; }
     Some(if vfs::fd_ofd(current_pid(), fd).is_some() { -88 } else { -9 }) // ENOTSOCK / EBADF
 }
 
+/// Did a dup of `oldfd`, seen as `h`, answer EBADF only because another thread
+/// put a file of another kind there meanwhile? Then the caller looks again:
+/// Linux finds the old file or the new one, never none.
+#[cold]
+fn dup_source_moved(oldfd: usize, h: usize) -> bool {
+    fd_handle(oldfd) != h
+}
+
+/// dup2(oldfd, newfd): dup3 without flags, but a descriptor may be put onto
+/// itself. A negative `newfd` is past every limit: EBADF.
+#[cfg(not(target_arch = "aarch64"))]
+fn user_dup2(oldfd: usize, newfd: usize) -> isize {
+    if oldfd != newfd && newfd >= vfs::fd_limit(current_pid()) { return -9; }
+    sys_dup3(oldfd, newfd, 0)
+}
+
+/// dup3(oldfd, newfd, flags) as user space calls it: its argument checks, in
+/// Linux's order.
+fn user_dup3(oldfd: usize, newfd: usize, flags: usize) -> isize {
+    const O_CLOEXEC: usize = 0x8_0000;
+    let flags = flags as u32 as usize;
+    if flags & !O_CLOEXEC != 0 || oldfd == newfd { return -22; }
+    if newfd >= vfs::fd_limit(current_pid()) { return -9; }
+    sys_dup3(oldfd, newfd, flags)
+}
+
 fn sys_dup(oldfd: usize) -> isize {
     let pid = current_pid();
-    // A socket or epoll fd duplicates as a new handle on the same object,
-    // published at the lowest free number.
-    let h = fd_handle(oldfd);
-    if is_sock_handle(h) || is_epoll_handle(h) {
-        let d = dup_handle(pid, h, false);
-        if d < 0 { return d; }
-        return publish_handle(pid, d as usize, 0);
+    loop {
+        // A socket or epoll fd duplicates as a new handle on the same object,
+        // published at the lowest free number.
+        let (h, held) = fd_handle_held(oldfd);
+        let _held = SockHold([held, 0]);
+        let r = if is_sock_handle(h) || is_epoll_handle(h) {
+            let d = dup_handle(pid, h, false);
+            if d >= 0 { return publish_handle(pid, d as usize, 0); }
+            d
+        } else {
+            // dup() picks the lowest free fd — that's VFS_ALLOC_FD. (VFS_DUP2 targets a
+            // specific newfd and rejects the u64::MAX "any" sentinel as out of range.)
+            let msg = make_vfs_msg(vfs::VFS_ALLOC_FD, &[oldfd as u64]);
+            vfs_reply_val(&vfs::handle(&msg, pid))
+        };
+        if r != -9 || !dup_source_moved(oldfd, h) { return r; }
     }
-    // dup() picks the lowest free fd — that's VFS_ALLOC_FD. (VFS_DUP2 targets a
-    // specific newfd and rejects the u64::MAX "any" sentinel as out of range.)
-    let msg = make_vfs_msg(vfs::VFS_ALLOC_FD, &[oldfd as u64]);
-    vfs_reply_val(&vfs::handle(&msg, pid))
+}
+
+const F_DUPFD: usize = 0;
+const F_DUPFD_CLOEXEC: usize = 1030;
+
+/// Is `cmd` one of the fcntl commands that duplicate the descriptor?
+#[inline]
+fn is_dupfd(cmd: usize) -> bool { cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC }
+
+/// fcntl(fd, F_DUPFD or F_DUPFD_CLOEXEC, min) on the descriptor number itself:
+/// the lowest free number from `min` on. The console (an unredirected fd 0-2)
+/// gives a real new descriptor too, a /dev/std* proxy in the VFS: std's
+/// `BorrowedFd::try_clone_to_owned` relies on it.
+fn sys_dupfd(fd: usize, cmd: usize, min: usize) -> isize {
+    let pid = current_pid();
+    loop {
+        let (h, held) = fd_handle_held(fd);
+        let _held = SockHold([held, 0]);
+        let r = if is_sock_handle(h) || is_epoll_handle(h) {
+            // Linux checks the minimum before duplicating anything.
+            if min >= vfs::fd_limit(pid) { return -22; } // EINVAL
+            let d = dup_handle(pid, h, cmd == F_DUPFD_CLOEXEC);
+            if d >= 0 { return publish_handle(pid, d as usize, min); }
+            d
+        } else {
+            let msg = make_vfs_msg(vfs::VFS_FCNTL, &[fd as u64, cmd as u64, min as u64]);
+            vfs_reply_val(&vfs::handle(&msg, pid))
+        };
+        if r == -9 && dup_source_moved(fd, h) { continue; }
+        trace_fd("fcntl", fd, cmd, min, r);
+        return r;
+    }
 }
 
 /// A second handle on the object socket/epoll handle `h` names, with its own
 /// FD_CLOEXEC (`cloexec`). The caller gives it a descriptor (or closes it).
 fn dup_handle(pid: u32, h: usize, cloexec: bool) -> isize {
-    const F_DUPFD: usize = 0;
-    const F_DUPFD_CLOEXEC: usize = 1030;
     if is_epoll_handle(h) {
         return epoll_fcntl(h, if cloexec { F_DUPFD_CLOEXEC } else { F_DUPFD }, 0);
     }
@@ -14072,50 +15925,43 @@ fn dup_handle(pid: u32, h: usize, cloexec: bool) -> isize {
 fn sys_dup3(oldfd: usize, newfd: usize, flags: usize) -> isize {
     let pid = current_pid();
     const O_CLOEXEC: usize = 0x8_0000;
-    if newfd != usize::MAX {
-        let old = fd_handle(oldfd);
-        if oldfd == newfd {
-            // dup2(fd, fd) is a no-op on an open fd; let the VFS answer it
-            // (it also knows the untracked console fds).
-        } else if is_sock_handle(old) || is_epoll_handle(old) {
+    // newfd == u64::MAX: any free number, as sys_dup.
+    if newfd == usize::MAX { return sys_dup(oldfd); }
+    loop {
+        let (old, held) = fd_handle_held(oldfd);
+        let _held = SockHold([held, 0]);
+        // Whatever sits on newfd goes in the same step in which the new entry
+        // comes: the VFS closes it, a socket or epoll fd with its handle. The
+        // epoll registrations of an ordinary file, keyed by the number, go
+        // before that (Linux keys them by file, and the file that lands on
+        // newfd was never registered).
+        let forget = || if !fd_private() { epoll_release_fd(pid, ep_cur(), newfd); };
+        let r = if oldfd != newfd && (is_sock_handle(old) || is_epoll_handle(old)) {
             // A socket or epoll fd onto `newfd`: a new handle on the same
             // object, installed there. (Firefox's child launch: dup2(ipc_socket,
             // 3), then execve; a failed dup2 there is `_exit(127)`.)
             if newfd >= vfs::fd_limit(pid) { return -9; } // EBADF: past RLIMIT_NOFILE
-            let cloexec = flags & O_CLOEXEC != 0;
-            let dup = dup_handle(pid, old, cloexec);
-            if dup < 0 { return dup; }
-            // Whatever sat on newfd goes, as dup2 does: a socket or epoll fd
-            // with its handle, an ordinary file with its epoll registrations.
-            let target = fd_handle(newfd);
-            if target != newfd { close_handle(pid, target); }
-            else if vfs::vfs_get_node_kind(pid, newfd).is_some() {
-                if !fd_private() { epoll_release_fd(pid, ep_cur(), newfd); }
+            let _end = MustFinish::new();
+            let dup = dup_handle(pid, old, flags & O_CLOEXEC != 0);
+            if dup >= 0 {
+                forget();
+                let r = vfs::install_handle_at(pid, newfd, dup as usize);
+                if r < 0 { close_handle(pid, dup as usize, true); }
+                trace_fd("dup3 handle", oldfd, newfd, flags, r);
+                return r;
             }
-            let r = vfs::install_handle_at(pid, newfd, dup as usize);
-            if r < 0 { close_handle(pid, dup as usize); }
-            trace_fd("dup3 handle", oldfd, newfd, flags, r);
-            return r;
-        } else if vfs::vfs_get_node_kind(pid, oldfd).is_some()
-            || (oldfd <= 2 && !vfs::fd_redirected(pid, oldfd)) {
-            // Overwriting a socket or epoll fd with an ordinary one: its
-            // handle goes too.
-            let target = fd_handle(newfd);
-            if target != newfd && newfd < vfs::fd_limit(pid) { close_handle(pid, target); }
-        }
+            dup
+        } else {
+            // dup2(fd, fd) is a no-op on an open fd; the VFS answers it too
+            // (it knows the untracked console fds).
+            if newfd != oldfd && vfs::vfs_get_node_kind(pid, oldfd).is_some() { forget(); }
+            let msg = make_vfs_msg(vfs::VFS_DUP2, &[oldfd as u64, newfd as u64, flags as u64]);
+            vfs_reply_val(&vfs::handle(&msg, pid))
+        };
+        if r == -9 && dup_source_moved(oldfd, old) { continue; }
+        trace_fd("dup3", oldfd, newfd, flags, r);
+        return r;
     }
-    // If newfd == u64::MAX this is sys_dup (allocate any free fd).
-    let tag = if newfd == usize::MAX { vfs::VFS_ALLOC_FD } else { vfs::VFS_DUP2 };
-    // dup2/dup3 onto an open newfd closes the file that was there: its epoll
-    // registrations go with it, before the number is reused (Linux keys them
-    // by file, and the file that lands on newfd was never registered).
-    if newfd != usize::MAX && newfd != oldfd && vfs::vfs_get_node_kind(pid, oldfd).is_some() {
-        if !fd_private() { epoll_release_fd(pid, ep_cur(), newfd); }
-    }
-    let msg = make_vfs_msg(tag, &[oldfd as u64, newfd as u64, flags as u64]);
-    let r = vfs_reply_val(&vfs::handle(&msg, pid));
-    trace_fd("dup3", oldfd, newfd, flags, r);
-    r
 }
 
 fn sys_getdents64(fd: usize, buf_ptr: usize, count: usize) -> isize {
@@ -14224,24 +16070,48 @@ fn sys_linkat(
     const AT_SYMLINK_FOLLOW: usize = 0x400;
     const AT_EMPTY_PATH: usize = 0x1000;
     // linkat(fd, "", .., AT_EMPTY_PATH) and linkat(AT_FDCWD, "/proc/self/fd/N", .., AT_SYMLINK_FOLLOW) name the open file
-    // itself (the way an O_TMPFILE descriptor gets its name).
+    // itself (the way an O_TMPFILE descriptor gets its name). `/proc/<pid>/fd/N` of another process does too, for a caller
+    // that may look into that process.
+    let (mut bare, mut of) = (false, None);
     let by_fd: Option<usize> = match copy_user_path(oldpath_ptr) {
-        Ok(raw) if raw.is_empty() && flags & AT_EMPTY_PATH != 0 => Some(olddirfd as u32 as usize),
-        Ok(raw) if flags & AT_SYMLINK_FOLLOW != 0 => match proc_own_fd(&raw) { Some((fd, b"")) => Some(fd), _ => None },
+        Ok(raw) if raw.is_empty() && flags & AT_EMPTY_PATH != 0 => { bare = true; Some(olddirfd as u32 as usize) }
+        Ok(raw) if flags & AT_SYMLINK_FOLLOW != 0 => match proc_any_fd(&raw) {
+            Some((pid, fd, b"")) => { if sched::tgid_of(pid) != sched::current_tgid() { of = Some(pid); } Some(fd) }
+            _ => None,
+        },
         _ => None,
     };
-    let old = match by_fd {
-        Some(fd) => match KPath::of_file(&FdPlace::of(fd)) { Ok(p) => p, Err(e) => return e },
-        None => match resolve_at_path(olddirfd, oldpath_ptr) { Ok(p) => p, Err(e) => return e },
+    let new = |old: &KPath, src: u64, file: Option<&vfs::FileRef>| {
+        let new = match resolve_at_path_ex(newdirfd, newpath_ptr, PathMode::Create) { Ok(p) => p, Err(e) => return e };
+        let msg = make_vfs_msg(vfs::VFS_LINK, &[old.ptr() as u64, new.ptr() as u64, src, bare as u64]);
+        match file {
+            Some(f) => vfs_reply_val(&vfs::handle_held(&msg, current_pid(), f)),
+            None => vfs_reply_val(&vfs::handle(&msg, current_pid())),
+        }
     };
-    let new = match resolve_at_path_ex(newdirfd, newpath_ptr, PathMode::Create) { Ok(p) => p, Err(e) => return e };
-    let msg = make_vfs_msg(vfs::VFS_LINK, &[old.ptr() as u64, new.ptr() as u64]);
-    vfs_reply_val(&vfs::handle(&msg, current_pid()))
+    let Some(fd) = by_fd else {
+        return match resolve_at_path(olddirfd, oldpath_ptr) { Ok(old) => new(&old, 0, None), Err(e) => e };
+    };
+    // That file is linked, never another one that has its name by then. The name is for the mounts, and tmpfs needs the one it
+    // has now: it may be renamed meanwhile, so an answer that there is none is asked for again.
+    let mut r = -2;
+    for _ in 0..8 {
+        let (file, at) = match of {
+            None => FdPlace::held(fd),
+            Some(pid) if sched::exists_probe(pid) != 0 => return -2,
+            Some(pid) => match proc_linked(pid, || Ok(FdPlace::held_of(pid, fd))) { Ok(f) if f.1.kind.is_some() => f, Ok(_) => return -2, Err(e) => return e },
+        };
+        let own = matches!(at.kind, Some(vfs::VnodeKind::MountedFile { .. } | vfs::VnodeKind::TmpFile { .. }));
+        r = match KPath::of_file(&at) { Ok(old) => new(&old, if own { fd as u64 + 1 } else { 0 }, Some(&file).filter(|_| own)), Err(e) => e };
+        if r != -2 || !own { break; }
+    }
+    r
 }
 
 fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> isize {
     const AT_REMOVEDIR: usize = 0x200;
     let path = match resolve_at_path_ex(dirfd, path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
+    if path.other_root { return -16; } // EBUSY
     let pid = current_pid();
     let tag = if flags & AT_REMOVEDIR != 0 { vfs::VFS_RMDIR } else { vfs::VFS_UNLINK };
     let msg = make_vfs_msg(tag, &[path.ptr() as u64]);
@@ -14259,9 +16129,9 @@ fn sys_chdir(path_ptr: usize) -> isize {
     let magic = proc_magic(path.bytes(), b"cwd").map_or(false, |(_, r)| r.is_empty())
         || proc_magic(path.bytes(), b"root").map_or(false, |(_, r)| r.is_empty());
     let path = match follow_magic_final(path) { Ok(p) => p, Err(e) => return e };
-    if magic { sched::set_cwd(path.ns_bytes()); return 0; }
+    if magic && !path.outside && path.tree().0 == sched::current_mntns() { sched::set_cwd(path.ns_bytes()); return 0; }
     // The cwd is a path of the caller's mount tree.
-    if !path.in_own_tree() { return -2; }
+    if !path.in_own_tree() { return if magic { -13 } else { -2 }; }
 
     // Check the target exists by opening it O_RDONLY. Probe the *resolved*
     // path: re-resolving the user pointer here would repeat the work, and
@@ -14279,7 +16149,7 @@ fn sys_chdir(path_ptr: usize) -> isize {
     let omsg = make_vfs_msg(vfs::VFS_OPEN, &[path.ptr() as u64, 0u64, 0]);
     let fd = vfs_reply_val(&vfs::handle(&omsg, pid));
     if fd < 0 { return fd; }
-    sys_close(fd as usize);
+    close_opened(fd as usize);
 
     sched::set_cwd(path.ns_bytes());
     0
@@ -14292,28 +16162,60 @@ fn sys_chdir(path_ptr: usize) -> isize {
 /// the fd's absolute path the same way and adopt it, after confirming it
 /// really is a directory (fchdir on a regular file is ENOTDIR, as on Linux).
 fn sys_fchdir(fd: usize) -> isize {
-    let at = FdPlace::of(fd);
-    // The cwd is kept as a path of the caller's tree, and a directory on a mount that is gone has none: another name of it
-    // would lead `..` and the mounts below somewhere else.
-    if at.mnt_gone(sched::current_mntns()) { return -2; }
-    let base = match at.abs() { Some(b) => b, None => return -9 }; // EBADF
+    if dirfd_is_link(fd) { return -20; }
+    // The working directory is kept as a path: one that leads to the descriptor's directory once it is set. (Another directory
+    // may get the name in between; the descriptor's name follows a rename.)
+    let old = sched::current_cwd_arc();
+    for _ in 0..8 {
+        let mut set = None;
+        match fchdir_once(fd, &mut set) { Ok(true) => return 0, Ok(false) => {} Err(e) => return e }
+        if let (Some(p), Some(o)) = (&set, &old) { sched::restore_cwd(p, o); }
+    }
+    -2
+}
+
+/// Ok(false): the name of the directory leads elsewhere by now, and the working directory may be wrong. `set`: what it was set to.
+fn fchdir_once(fd: usize, set: &mut Option<Vec<u8>>) -> Result<bool, isize> {
+    let (file, at) = FdPlace::held(fd);
+    // A directory on a mount that is gone has no path in the caller's tree: another name of it would lead `..` and the mounts
+    // below somewhere else.
+    if at.mnt_gone(sched::current_mntns()) { return Err(-2); }
+    let Some(base) = at.abs() else { return Err(-9) }; // EBADF
     // fd_abs_path answers in the caller's chrooted view ("/" for the jail
     // root), but the cwd is stored host-absolute: re-anchor it under the
     // jail, or a jailed fchdir(open("/")) put the cwd at the REAL root -- a
     // jail escape, and why apk's fchdir(root_fd); chroot(".") inside an
     // Alpine chroot ran its package scripts against the host. Unjailed this
     // is the same normalised absolute path.
-    let kp = match resolve_ns(&base).and_then(KPath::from_ns) { Ok(k) => k, Err(e) => return e };
+    let kp = resolve_ns(&base).and_then(KPath::from_ns)?;
 
     const S_IFMT: u32 = 0o170000;
     const S_IFDIR: u32 = 0o040000;
-    let mut stat_buf = [0u8; STAT_SIZE];
-    let msg = make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, stat_buf.as_mut_ptr() as u64]);
-    if vfs_reply_val(&vfs::handle(&msg, current_pid())) < 0 { return -9; } // EBADF
-    if vfs::read_stat_mode(stat_buf.as_ptr() as usize) & S_IFMT != S_IFDIR { return -20; } // ENOTDIR
-
+    let mut st = [0u8; STAT_SIZE];
+    let msg = make_vfs_msg(vfs::VFS_FSTAT, &[fd as u64, st.as_mut_ptr() as u64]);
+    // (Not every generated directory has an identity.)
+    let id = if matches!(at.kind, Some(vfs::VnodeKind::MountedFile { .. })) && vfs_reply_val(&vfs::handle_held(&msg, current_pid(), &file)) >= 0 {
+        if vfs::read_stat_mode(st.as_ptr() as usize) & S_IFMT != S_IFDIR { return Err(-20); } // ENOTDIR
+        Some(vfs::read_stat_id(st.as_ptr() as usize))
+    } else { None };
+    let named = || {
+        let mut st = [0u8; STAT_SIZE];
+        let msg = make_vfs_msg(vfs::VFS_STAT, &[kp.ptr() as u64, st.as_mut_ptr() as u64]);
+        let r = vfs_reply_val(&vfs::handle(&msg, current_pid()));
+        // Or something is mounted there by now, and the directory still has its name in its file system.
+        let same = id.map_or(true, |i| i == vfs::read_stat_id(st.as_ptr() as usize)
+            || at.host.as_deref().map_or(false, |h| vfs::outside_object(h, id).map_or(false, |o| o == h)));
+        (r, vfs::read_stat_mode(st.as_ptr() as usize), same)
+    };
+    match named() {
+        (r, _, _) if r < 0 => return if id.is_some() { Ok(false) } else { Err(-9) }, // EBADF
+        (_, m, same) if same && m & S_IFMT != S_IFDIR => return Err(-20), // ENOTDIR
+        (_, _, false) => return Ok(false),
+        _ => {}
+    }
     sched::set_cwd(kp.ns_bytes());
-    0
+    *set = Some(kp.ns_bytes().to_vec());
+    Ok(id.is_none() || matches!(named(), (0.., _, true)))
 }
 
 fn sys_getcwd(buf_ptr: usize, size: usize) -> isize {
@@ -14478,6 +16380,9 @@ fn sys_faccessat(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> is
 
 fn sys_faccessat_general(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> isize {
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
+    if flags & AT_SYMLINK_NOFOLLOW == 0 {
+        if let Some(h) = proc_own_file_fd(path.ns_bytes()) { return vfs::fd_access(current_pid(), h, mode as u32, flags & 0x200 /* AT_EACCESS */ != 0); }
+    }
     // access(2) checks what a final magic link (`/proc/self/exe`) names,
     // unless AT_SYMLINK_NOFOLLOW asks for the link itself.
     let path = if flags & AT_SYMLINK_NOFOLLOW == 0 {
@@ -14531,7 +16436,18 @@ fn sys_faccessat_general(dirfd: usize, path_ptr: usize, mode: usize, flags: usiz
     0
 }
 
+/// A link of another process was read while it executed a new image: the caller asks for the rights again. No errno.
+const LINK_STALE: isize = isize::MIN;
+
 fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -> isize {
+    loop {
+        let r = readlinkat_once(dirfd, path_ptr, buf_ptr, size);
+        if r != LINK_STALE { return r; }
+        if sched::signal::fatal_signal_pending() { return -4; }
+    }
+}
+
+fn readlinkat_once(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -> isize {
     if size == 0 || !validate_user_buf(buf_ptr, size) { return -14; }
     prefault_user(buf_ptr, size);
 
@@ -14553,7 +16469,11 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     // The magic links. Each answers with a path as the CALLER sees it (its
     // chroot stripped, alias mounts mapped back), as Linux's d_path does
     // relative to the reader's root.
+    // The answer goes out only for the image that `allowed` was asked about.
+    let tok = core::cell::Cell::new(None::<u64>);
+    let allowed = |pid: u32| proc_link_token(pid).map(|t| tok.set(t));
     let reply = |bytes: &[u8]| -> isize {
+        if tok.get().is_some_and(|t| !vfs_server::proc_token_live(t)) { return LINK_STALE; }
         let n = bytes.len().min(size);
         if unsafe { sched::uaccess::copy_to_user(buf_ptr, bytes.as_ptr(), n) } != 0 { return -14; }
         n as isize
@@ -14568,20 +16488,24 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     if let Some((pid, rest)) = proc_magic(path, b"exe") {
         if rest.is_empty() {
             if sched::exists_probe(pid) != 0 { return -2; }
-            if !proc_link_allowed(pid) { return -13; }
+            if let Err(e) = allowed(pid) { return e; }
             // A leaderless group (leader pthread_exited) has no exe, as on Linux.
             if sched::leaderless(sched::tgid_of(pid)) { return -2; }
             let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return -12 };
-            return match sched::exe_path(sched::tgid_of(pid), &mut kb) {
-                Some(len) => reply(&host_to_view(&kb[..len])),
-                None      => reply(b"/bin/init"),
+            // A file bound over another name is one file with two names: the one it was run by.
+            return match sched::exe_path_of(sched::tgid_of(pid), &mut kb) {
+                Some((len, m, _)) => reply(&host_to_view_hint(&kb[..len], match m { Some((ns, id, _)) if ns == sched::current_mntns() => id, _ => 0 })),
+                None => reply(b"/bin/init"),
             };
         }
     }
     // /proc/<pid>/cwd and /proc/<pid>/root.
     if let Some((pid, rest)) = proc_magic(path, b"cwd") {
         if rest.is_empty() {
-            if sched::exists_probe(pid) == 0 && !proc_root_allowed(pid) { return -13; }
+            if sched::exists_probe(pid) == 0 {
+                if let Err(e) = allowed(pid) { return e; }
+                if !proc_same_mntns(pid) { return -13; }
+            }
             return match sched::cwd_arc_of(pid) {
                 Some(c) => reply(&jail_relative(&c)),
                 None => -2,
@@ -14590,7 +16514,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     }
     if let Some((pid, k)) = proc_ns_link(path) {
         if sched::exists_probe(pid) != 0 { return -2; }
-        if !proc_ns_link_allowed(pid) { return -13; }
+        if let Err(e) = allowed(pid) { return e; }
         let mut b = [0u8; 48];
         let name = sched::ns::NS_NAMES[k];
         let mut n = name.len();
@@ -14606,7 +16530,8 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     if let Some((pid, rest)) = proc_magic(path, b"root") {
         if rest.is_empty() {
             if sched::exists_probe(pid) != 0 { return -2; }
-            if !proc_root_allowed(pid) { return -13; }
+            if let Err(e) = allowed(pid) { return e; }
+            if !proc_same_mntns(pid) { return -13; }
             return match sched::root_arc_of(pid) {
                 Some(r) => reply(&jail_relative(&r)),
                 None => reply(&jail_relative(b"/")),
@@ -14615,7 +16540,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     }
 
     // /proc/<pid>/fd/N → resolve fd N in that process's table via VFS. Another
-    // process needs the ptrace-style check (same euid, or root); a leaderless
+    // process needs the check of every such link; a leaderless
     // group has no table (ENOENT), as on Linux.
     if let Some((pid, rest)) = proc_magic(path, b"fd") {
         let num_str = rest.strip_prefix(b"/").unwrap_or(b"");
@@ -14624,10 +16549,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
         if valid && sched::exists_probe(pid) == 0 {
             if sched::leaderless(pid) { return -2; }
             let tgt = sched::tgid_of(pid);
-            if tgt != sched::current_tgid() {
-                let c = sched::euid_of(current_pid());
-                if !sched::caps::host_capable(sched::caps::CAP_SYS_PTRACE) && c != sched::euid_of(tgt) { return -13; }
-            }
+            if let Err(e) = allowed(pid) { return e; }
             let mut fd = 0usize;
             for &d in num_str { fd = fd * 10 + (d - b'0') as usize; }
             let me = if tgt == sched::current_tgid() { current_pid() } else { tgt };
@@ -14765,6 +16687,11 @@ pub(crate) struct KPath {
     /// Thread pid under which a `vfs::mnt::CALLCTX` entry for `ptr()` is
     /// registered (0 = none: the ns-0 path takes no extra work).
     ctx_pid: u32,
+    /// The alias or bind mount of namespace 0 that the path lies in, `(id, flags)`. None: the file system has the flags.
+    mnt0: Option<(u32, u8)>,
+    /// A place where something is mounted in another namespace, which the way there leads into: what is mounted there must not
+    /// be removed by it.
+    other_root: bool,
     /// The mount of a descriptor or program whose /proc link (or number) led here: the path does not show it.
     via: Option<vfs::MntRec>,
     /// Outside the caller's mount tree (`vfs::mnt::CallCtx::out`): `ns_bytes` names nothing there.
@@ -14783,7 +16710,7 @@ impl KPath {
         let mut buf = Vec::with_capacity(bytes.len() + 1);
         buf.extend_from_slice(bytes);
         buf.push(0);
-        KPath { buf, ns: None, mnt_id: 0, ns_prefix_len: 0, ctx_pid: 0, via: None, outside: false }
+        KPath { buf, ns: None, mnt_id: 0, ns_prefix_len: 0, ctx_pid: 0, mnt0: None, other_root: false, via: None, outside: false }
     }
 
     /// The backing path of one object whose symlinks were resolved already. For a task in a mount namespace nothing follows
@@ -14826,23 +16753,35 @@ impl KPath {
     /// Where the steps of a path that leads through descriptors and links outside the caller's tree end: a loop, since each
     /// step may lead to the next descriptor. ELOOP after as many as a path may have symlinks.
     fn from_next(mut next: Next) -> Result<KPath, isize> {
+        let cur = sched::current_mntns();
         let mut via = None;
         let mut dir: Option<(FdPlace, Option<u32>)> = None;
-        for _ in 0..=PATH_HOPS_MAX {
+        // The path in the caller's namespace, once a link has led into another one: that is what chdir records.
+        let mut own: Option<Vec<u8>> = None;
+        let mut links = 0;
+        loop {
             let (ns, mns) = match next {
                 Next::At(ns, mns, v) => { via = v.or(via); (ns, mns) }
                 Next::Is(kp) => return Ok(kp.on_mnt(via)),
             };
-            match fd_step(&ns, mns)? {
-                Some((n, d)) => (next, dir) = (n, d),
+            if ns.len() >= HOST_PATH_MAX { return Err(-36); }
+            match path_step(&ns, mns)? {
+                Some((n, d)) => {
+                    links += proc_links(&ns);
+                    if links > MAX_LINKS { return Err(-40); }
+                    // What is left of the mount of the descriptor before this one.
+                    if let Some((at, _)) = dir.take() { via = via.or(at.via(cur, None).and_then(vfs::mnt_rec_left)); }
+                    if let Next::At(_, to, _) = &n { if *to == cur { own = None; } else if mns == cur { own = Some(ns); } }
+                    (next, dir) = (n, d);
+                }
                 None => {
-                    let kp = if mns == 0 { KPath::from_ns0(ns)? } else { KPath::from_tree(ns, mns)? };
+                    let mut kp = if mns == 0 { KPath::from_ns0(ns)? } else { KPath::from_tree(ns, mns)? };
+                    if own.is_some() { kp.ns = own; }
                     let below = dir.and_then(|(at, base)| at.via_below(mns, base, kp.mnt_id));
                     return Ok(kp.on_mnt(below.or(via)));
                 }
             }
         }
-        Err(-40)
     }
     /// With the mount `m` it was reached through, if nothing nearer is known.
     fn on_mnt(mut self, m: Option<vfs::MntRec>) -> KPath {
@@ -14857,7 +16796,8 @@ impl KPath {
         // that depends on fd N staying open.
         let xl = vfs::alias::translate(&ns);
         let p = xl.as_deref().unwrap_or(&ns);
-        if let Some((b, via)) = proc_fd_below(p) {
+        // (With another link below it the walk below goes on.)
+        if let Some((b, via)) = proc_fd_below(p).filter(|(b, _)| !proc_link_left(b)) {
             if b.len() >= HOST_PATH_MAX { return Err(-36); }
             let root = sched::current_root_arc();
             let ns = vfs::alias::reverse(&b, root.as_deref()).unwrap_or_else(|| b.clone());
@@ -14866,27 +16806,41 @@ impl KPath {
             kp.set_via(via);
             return Ok(kp);
         }
-        // Per-mount flags of the ns-0 mount the path lies in (ro/nodev/noexec).
-        // Looked up BEFORE the backing walk and re-checked after it: the walk
-        // translates through the alias table, so a mount lazily detached between
-        // the walk and a later lookup would leave a path that resolved through
-        // the mount with no mount (and no flags) recorded on the fd. Mount ids
-        // are never reused, so the same id on both sides means the mount was
-        // live across the whole walk.
-        let (mut denied, mut via) = (false, None);
-        let mut mnt0 = vfs::alias::mount_at(&ns);
-        let mut walked = backing_walk_ns0(&ns, &mut false, &mut denied, &mut via);
-        if denied { return Err(-13); }
-        if mnt0.is_some() {
-            for _ in 0..8 {
-                let again = vfs::alias::mount_at(&ns);
-                if again.map(|m| m.0) == mnt0.map(|m| m.0) { break; }
-                mnt0 = again;
-                walked = backing_walk_ns0(&ns, &mut false, &mut denied, &mut via);
-                if denied { return Err(-13); }
-            }
-        }
-        let (mid0, fl) = mnt0.unwrap_or((0, 0));
+        // Per-mount flags of the ns-0 mount the path lies in (ro/nodev/noexec):
+        // the path as written, or what the last /proc/<pid>/{root,cwd} or fd/N link on
+        // the way makes of it. Looked up BEFORE the backing walk and re-checked
+        // after it: the walk translates through the alias table, so a mount
+        // lazily detached between the walk and a later lookup would leave a path
+        // that resolved through the mount with no mount (and no flags) recorded
+        // on the fd. Mount ids are never reused, so the same id on both sides
+        // means the mount was live across the whole walk.
+        let mut at: Option<Vec<u8>> = None; // where the path lies, when a link led there
+        let mut tries = 0;
+        let mut other_root = false;
+        let (walked, mnt0, other): (_, _, Option<vfs::MntRec>) = loop {
+            let before = vfs::alias::mount_at(at.as_deref().unwrap_or(&ns));
+            let (mut err, mut hop) = (0, None);
+            let walked = backing_walk_ns0(&ns, &mut false, &mut err, &mut hop);
+            if err != 0 { return Err(err); }
+            let to = match hop {
+                // The walk took the mount and the path from one lookup.
+                Some(ProcHop { ns: p, mnt: HopMnt::Other(m, top) }) => { at = Some(p); other_root = top; break (walked, None, Some(m)); }
+                Some(ProcHop { ns: p, mnt: HopMnt::At(m) }) => { at = Some(p); break (walked, m, None); }
+                Some(h) => Some(h.ns),
+                None => None,
+            };
+            let after = vfs::alias::mount_at(to.as_deref().unwrap_or(&ns));
+            tries += 1;
+            let same = to == at && after.map(|m| m.0) == before.map(|m| m.0);
+            at = to;
+            if same || tries > 8 { break (walked, after, None); }
+        };
+        // A disk mounted on a directory of that mount, or the target of a /proc link, is not on it.
+        let mnt0 = mnt0.filter(|m| {
+            let p = at.as_deref().unwrap_or(&ns);
+            let t = vfs::alias::translate(p);
+            !vfs::mnt::proc_link(t.as_deref().unwrap_or(p)) && vfs::alias::holds(m.0, walked.as_deref().unwrap_or(&ns))
+        });
         let mut kp = match walked { Some(b) => {
             if b.len() >= HOST_PATH_MAX || ns.len() >= HOST_PATH_MAX { return Err(-36); }
             let mut kp = KPath::raw(&b);
@@ -14896,12 +16850,15 @@ impl KPath {
             if ns.len() >= HOST_PATH_MAX { return Err(-36); }
             KPath::raw(&ns)
         } };
-        if mid0 != 0 {
+        kp.mnt0 = mnt0;
+        kp.other_root = other_root;
+        // (`mnt0` is for the mounts of this namespace.)
+        kp.set_via(other);
+        if let Some((mid0, fl)) = mnt0 {
             let pid = current_pid();
             vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: Vec::new(), mnt_id: mid0, hidden_flags: Some(fl), ns: None, via: None, out: None });
             kp.ctx_pid = pid;
         }
-        kp.set_via(via);
         Ok(kp)
     }
 
@@ -14913,10 +16870,11 @@ impl KPath {
 
     /// The last step of [`KPath::from_ns_mnt`].
     fn from_tree(ns: Vec<u8>, mns: sched::ns::NsId) -> Result<KPath, isize> {
-        let (mut denied, mut crossed) = (false, false);
+        let cur = sched::current_mntns();
+        let (mut err, mut crossed) = (0, false);
         let (mut mid, mut plen, mut via) = (0u32, 0usize, None);
-        let backing = backing_walk_m(&ns, &mut crossed, &mut denied, mns, &mut mid, &mut plen, &mut via);
-        if denied { return Err(-13); }
+        let backing = backing_walk_m(&ns, &mut crossed, &mut err, mns, &mut mid, &mut plen, &mut via);
+        if err != 0 { return Err(err); }
         // Fail closed: a task whose mount tree is missing never sees the host view.
         let backing = match backing { Some(b) => b, None => return Err(-2) };
         if backing.len() >= HOST_PATH_MAX || ns.len() >= HOST_PATH_MAX { return Err(-36); }
@@ -14925,7 +16883,7 @@ impl KPath {
         kp.ns_prefix_len = plen;
         let pid = current_pid();
         vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: ns.clone(), mnt_id: mid, hidden_flags: None,
-            ns: if mns != sched::current_mntns() { Some(mns) } else { None }, via: None, out: None });
+            ns: if mns != cur { Some(mns) } else { None }, via: None, out: None });
         kp.ctx_pid = pid;
         kp.set_via(via);
         kp.ns = Some(ns);
@@ -14934,17 +16892,31 @@ impl KPath {
 
     /// The path was reached through a descriptor or program on mount `m` (None: nothing to say): its flags apply to the
     /// call too, and a descriptor opened by this path belongs to it.
+    /// For a task of namespace 0 an alias or bind mount of that namespace is then the one the path lies in, whatever name
+    /// leads there; unless something else is mounted further down, which has flags of its own.
     fn set_via(&mut self, m: Option<vfs::MntRec>) {
-        let Some(m) = m else { return };
+        let Some(mut m) = m else { return };
+        if m.0 == u16::MAX && vfs::alias::is_gen(m.1) && sched::current_mntns() == 0 {
+            if vfs::alias::holds(m.1, self.bytes()) {
+                let fl = vfs::mnt_rec_flags(m);
+                (self.via, self.mnt0, self.ctx_pid) = (Some(m), Some((m.1, fl)), current_pid());
+                vfs::mnt::callctx_set(self.ctx_pid, vfs::mnt::CallCtx { ptr: self.ptr(), ns_path: Vec::new(), mnt_id: m.1, hidden_flags: Some(fl), ns: None, via: None, out: None });
+                return;
+            }
+            m = match vfs::mnt_rec_left(m) { Some(l) => l, None => return };
+        }
         self.via = Some(m);
         if self.ctx_pid == 0 { self.ctx_pid = current_pid(); }
         vfs::mnt::callctx_via(self.ctx_pid, self.ptr(), m);
     }
-    /// The mount namespace whose tree the path is in: the caller's own, except below a directory of another one.
-    fn tree(&self) -> sched::ns::NsId {
+    /// The mount namespace whose tree the path is in, and the path there if that is not the caller's own.
+    fn tree(&self) -> (sched::ns::NsId, Option<Vec<u8>>) {
         let cur = sched::current_mntns();
-        if self.ctx_pid == 0 { return cur; }
-        vfs::mnt::callctx_get(self.ctx_pid, self.ptr()).and_then(|c| c.ns).unwrap_or(cur)
+        if self.ctx_pid == 0 { return (cur, None); }
+        match vfs::mnt::callctx_get(self.ctx_pid, self.ptr()) {
+            Some(vfs::mnt::CallCtx { ns: Some(n), ns_path, .. }) if n != cur => (n, Some(ns_path)),
+            _ => (cur, None),
+        }
     }
     /// The mount the path is on, as a descriptor opened by it remembers it. None: none that has a record.
     fn mnt(&self) -> Option<vfs::MntRec> {
@@ -14958,7 +16930,7 @@ impl KPath {
 
     /// Is `ns_bytes` a name in the caller's own mount tree (in a mount namespace: below its root)?
     fn in_own_tree(&self) -> bool {
-        !self.outside && self.tree() == sched::current_mntns() && (sched::current_mntns() == 0 || self.below_root())
+        !self.outside && self.tree().0 == sched::current_mntns() && (sched::current_mntns() == 0 || self.below_root())
     }
     fn below_root(&self) -> bool { sched::current_root_arc().map_or(true, |r| r.len() <= 1 || vfs::alias::under(self.ns_bytes(), &r)) }
 
@@ -14983,34 +16955,32 @@ fn proc_ns_link(p: &[u8]) -> Option<(u32, usize)> {
 
 /// `/proc/<pid|self|thread-self>/<what>` → (pid, rest after `<what>`).
 /// ptrace-read check for exe/cwd/root of another process (`vfs_server::proc_ptrace_gate`).
-fn proc_link_allowed(pid: u32) -> bool {
+/// The token of the target's image (`vfs_server::proc_token_live`), None for the own process, or the errno: EACCES, ENOENT for a
+/// target that is gone, EINTR for a caller that is being killed.
+fn proc_link_token(pid: u32) -> Result<Option<u64>, isize> {
     // Linux proc_fd_access_allowed: ptrace_may_access(READ_FSCREDS), the one helper every /proc/<pid> gate shares.
-    sched::tgid_of(pid) == sched::current_tgid() || vfs_server::proc_ptrace_gate(current_pid() as u32, pid).is_ok()
+    if sched::tgid_of(pid) == sched::current_tgid() { return Ok(None); }
+    vfs_server::proc_ptrace_gate(current_pid() as u32, pid).map(Some).map_err(|e| e as isize)
 }
 
-/// lstat/readlink of `/proc/<pid>/ns/*`: still the old same-euid-or-CAP_SYS_PTRACE rule (nstest's setns cases read the
-/// namespace links of a child that dropped ids from root and is therefore not dumpable). procsyn9 moves it to the gate.
-fn proc_ns_link_allowed(pid: u32) -> bool {
-    let tgt = sched::tgid_of(pid);
-    if tgt == sched::current_tgid() { return true; }
-    sched::caps::host_capable(sched::caps::CAP_SYS_PTRACE) || sched::euid_of(current_pid()) == sched::euid_of(tgt)
+/// What `f` reads of process `pid` for one of its links. Err: the errno of the check. An execve in between: both again, so
+/// that the answer is of the image the rights were asked for.
+fn proc_linked<T>(pid: u32, mut f: impl FnMut() -> Result<T, isize>) -> Result<T, isize> {
+    loop {
+        let tok = proc_link_token(pid)?;
+        let r = f();
+        if tok.map_or(true, vfs_server::proc_token_live) { return r; }
+        if sched::signal::fatal_signal_pending() { return Err(-4); }
+    }
 }
 
-/// `proc_link_allowed` for the /proc/<pid>/{root,cwd} links, which are path
-/// strings of the target's mount namespace: until they can be translated
-/// through that namespace's tree, a link into a different mount namespace is
-/// refused (EACCES) instead of being resolved in the caller's view.
-fn proc_root_allowed(pid: u32) -> bool {
-    proc_link_allowed(pid) && sched::ns::mntns_of(pid) == sched::current_mntns()
+/// See `vfs_server::proc_hop`.
+fn proc_hop(pid: u32, is_root: bool) -> Option<Result<(alloc::sync::Arc<[u8]>, sched::ns::NsId), isize>> {
+    vfs_server::proc_hop(pid, is_root).map(|r| r.map_err(|e| e as isize))
 }
 
-/// The `/proc/<pid>/root/<rest>` hop (not cwd): allowed into the caller's own
-/// mount namespace or into another non-zero one, whose tree translates the rest.
-fn proc_root_hop_allowed(pid: u32) -> bool {
-    if !proc_link_allowed(pid) { return false; }
-    let tm = sched::ns::mntns_of(pid);
-    tm == sched::current_mntns() || tm != 0
-}
+/// Is the text of a link of `pid` a path of the caller's tree? In another namespace it would name another directory.
+fn proc_same_mntns(pid: u32) -> bool { sched::ns::mntns_of(pid) == sched::current_mntns() }
 
 fn proc_magic<'a>(p: &'a [u8], what: &[u8]) -> Option<(u32, &'a [u8])> {
     let rest = p.strip_prefix(b"/proc/")?;
@@ -15043,52 +17013,104 @@ fn backing_of(ns: &[u8]) -> Option<Vec<u8>> {
 /// [`backing_of`], also reporting in `crossed` whether any step of the walk
 /// went through an alias mount (all of which are nosuid).
 fn backing_walk(ns: &[u8], crossed: &mut bool) -> Option<Vec<u8>> {
-    backing_walk_d(ns, crossed, &mut false)
+    backing_walk_d(ns, crossed, &mut 0)
 }
 
-/// [`backing_walk`], also reporting in `denied` that a `/proc/<pid>/{root,cwd}`
-/// hop named another user's process (the readlink gate, `proc_link_allowed`).
-fn backing_walk_d(ns: &[u8], crossed: &mut bool, denied: &mut bool) -> Option<Vec<u8>> {
+/// [`backing_walk`], also reporting in `err` why the walk failed: EACCES, a
+/// `/proc/<pid>/{root,cwd}` hop named another user's process (the readlink
+/// gate, `proc_linked`); ELOOP, too many links.
+fn backing_walk_d(ns: &[u8], crossed: &mut bool, err: &mut isize) -> Option<Vec<u8>> {
     let mns = sched::current_mntns();
-    if mns != 0 { return backing_walk_m(ns, crossed, denied, mns, &mut 0, &mut 0, &mut None); }
-    backing_walk_ns0(ns, crossed, denied, &mut None)
+    if mns != 0 { return backing_walk_m(ns, crossed, err, mns, &mut 0, &mut 0, &mut None); }
+    backing_walk_ns0(ns, crossed, err, &mut None)
+}
+
+/// Links that one path may lead through, as on Linux.
+const MAX_LINKS: u32 = 40;
+
+/// Is `p` a path through a `/proc/<pid>/{root,cwd}` or (own) `fd/N` link that is still to be followed?
+fn proc_link_left(p: &[u8]) -> bool {
+    [&b"root"[..], b"cwd"].iter().any(|w| proc_magic(p, w).map_or(false, |(_, rest)| !rest.is_empty()))
+        || proc_own_fd(p).map_or(false, |(_, below)| !below.is_empty())
+}
+
+/// The mount namespace, and the path in it, that `ns` in namespace `mns` through a `/proc/<pid>/{root,cwd}` link stands for.
+/// None: it is no such path, or the caller may not follow the link (`backing_walk_m` decides).
+fn proc_dir_target(ns: &[u8], mns: sched::ns::NsId) -> Option<(sched::ns::NsId, Vec<u8>)> {
+    if !ns.split(|&c| c == b'/').any(|c| c == b"root" || c == b"cwd") { return None; }
+    let x = vfs::mnt::translate(mns, ns)?;
+    let hit = proc_magic(&x.backing, b"root").map(|h| (h, true)).or_else(|| proc_magic(&x.backing, b"cwd").map(|h| (h, false)));
+    let ((pid, rest), is_root) = hit.filter(|h| !(h.0).1.is_empty())?;
+    let (base, to) = proc_hop(pid, is_root)?.ok()?;
+    let mut v = Vec::with_capacity(base.len() + rest.len());
+    if *base != b"/"[..] { v.extend_from_slice(&base); }
+    v.extend_from_slice(rest);
+    if vfs::mnt::is_sb_path(&v) { None } else { Some((to, v)) }
+}
+
+/// How many links the first step of such a path is: `/proc/self` is one itself.
+fn proc_links(p: &[u8]) -> u32 { if p.starts_with(b"/proc/self/") || p.starts_with(b"/proc/thread-self/") { 2 } else { 1 } }
+
+/// Where the last /proc link of a walk in namespace 0 led.
+struct ProcHop {
+    /// The path that link and the rest after it stand for: a namespace path, behind an fd link a backing path.
+    ns: Vec<u8>,
+    mnt: HopMnt,
+}
+
+/// The mount that path lies in.
+enum HopMnt {
+    /// One of namespace 0, to be looked up by the path.
+    Look,
+    /// One of namespace 0, `(id, flags)`: that of a descriptor. None: the file system has the flags.
+    At(Option<(u32, u8)>),
+    /// One of another mount namespace, or one that is not known any better. And: the path is where it is mounted.
+    Other(vfs::MntRec, bool),
+}
+
+impl HopMnt {
+    /// The mount a descriptor was opened on, with its flags as they are now or, if it is gone, were at the open.
+    fn of(m: Option<vfs::MntRec>) -> HopMnt {
+        match m {
+            Some(m) if m.0 == u16::MAX && vfs::alias::is_gen(m.1) => HopMnt::At(Some((m.1, vfs::mnt_rec_flags(m)))),
+            Some(m) => HopMnt::Other(m, false),
+            None => HopMnt::At(None),
+        }
+    }
+}
+
+/// Translate one path through mount namespace `mns`'s tree; the first call
+/// records the final mount id and mountpoint prefix length.
+fn mnt_xlate(mns: sched::ns::NsId, p: &[u8], crossed: &mut bool, mid: &mut u32, plen: &mut usize, first: bool) -> Option<Vec<u8>> {
+    let x = vfs::mnt::translate(mns, p)?;
+    *crossed |= x.flags & vfs::mnt::MNT_NOSUID != 0;
+    if first { *mid = x.mnt_id; *plen = x.ns_prefix_len; }
+    Some(x.backing)
 }
 
 /// [`backing_walk_d`] for a task in mount namespace `mns` != 0.
-/// `via`: the mount the path ends on when its last hop was the root of a process in another mount namespace. A descriptor
+/// `via`: the mount the path ends on when its last hop was the root or cwd of a process in another mount namespace. A descriptor
 /// opened by the path belongs to it, so what is opened below that is resolved in the other tree too ([`tree_below`]).
-fn backing_walk_m(ns: &[u8], crossed: &mut bool, denied: &mut bool, mns: sched::ns::NsId,
+fn backing_walk_m(ns: &[u8], crossed: &mut bool, err: &mut isize, mns: sched::ns::NsId,
                   mid: &mut u32, plen: &mut usize, via: &mut Option<vfs::MntRec>) -> Option<Vec<u8>> {
     *via = None;
-    let x = vfs::mnt::translate(mns, ns);
-    if let Some(x) = &x {
-        *crossed |= x.flags & vfs::mnt::MNT_NOSUID != 0;
-        (*mid, *plen) = (x.mnt_id, x.ns_prefix_len);
-    }
-    let mut cur: Option<Vec<u8>> = x.map(|x| x.backing);
-    for _ in 0..4 {
+    let mut cur: Option<Vec<u8>> = mnt_xlate(mns, ns, crossed, mid, plen, true);
+    let mut links = 0;
+    loop {
         let p: &[u8] = cur.as_deref().unwrap_or(ns);
-        if let Some((b, m)) = proc_fd_below(p) {
-            *crossed |= mnt_exec_flags(m).1;
-            if via.is_some() { *via = m; }
-            return Some(b);
-        }
+        if !proc_link_left(p) { break; }
+        links += proc_links(p);
+        if links > MAX_LINKS { *err = -40; return Some(b"/.leandros-hidden".to_vec()); }
+        if let Some((b, m)) = proc_fd_below(p) { *crossed |= mnt_exec_flags(m).1; if via.is_some() { *via = m; } cur = Some(b); continue; }
         let hit = proc_magic(p, b"root").map(|(pid, rest)| (pid, rest, true))
             .or_else(|| proc_magic(p, b"cwd").map(|(pid, rest)| (pid, rest, false)));
         let (pid, rest, is_root) = match hit { Some(h) if !h.1.is_empty() => h, _ => break };
-        let allowed = if is_root { proc_root_hop_allowed(pid) } else { proc_root_allowed(pid) };
-        if sched::exists_probe(pid) == 0 && !allowed { *denied = true; break; }
-        let tm = if is_root && sched::exists_probe(pid) == 0 { sched::ns::mntns_of(pid) } else { sched::current_mntns() };
-        let cross = tm != sched::current_mntns();
-        let base: alloc::sync::Arc<[u8]> = if is_root {
-            match sched::root_arc_of(pid) {
-                Some(r) => r,
-                None if sched::exists_probe(pid) == 0 => alloc::sync::Arc::from(&b"/"[..]),
-                None => break,
-            }
-        } else {
-            match sched::cwd_arc_of(pid) { Some(c) => c, None => break }
+        let (base, tm) = match proc_hop(pid, is_root) {
+            Some(Ok(h)) => h,
+            Some(Err(e)) => { *err = e; break; }
+            None => break,
         };
+        let cross = tm != sched::current_mntns();
         let mut v = Vec::with_capacity(base.len() + rest.len());
         if &*base != b"/" { v.extend_from_slice(&base); }
         v.extend_from_slice(rest);
@@ -15103,60 +17125,54 @@ fn backing_walk_m(ns: &[u8], crossed: &mut bool, denied: &mut bool, mns: sched::
     cur
 }
 
-/// The ns-0 body of [`backing_walk_d`]: identity plus the alias table. `via`: see [`backing_walk_m`].
-fn backing_walk_ns0(ns: &[u8], crossed: &mut bool, denied: &mut bool, via: &mut Option<vfs::MntRec>) -> Option<Vec<u8>> {
-    *via = None;
+/// The ns-0 body of [`backing_walk_d`]: identity plus the alias table. `hop`: set when the path leads through a
+/// `/proc/<pid>/{root,cwd}` or `fd/N` link, whose target is on a mount of its own.
+fn backing_walk_ns0(ns: &[u8], crossed: &mut bool, err: &mut isize, hop: &mut Option<ProcHop>) -> Option<Vec<u8>> {
     *crossed |= vfs::alias::crosses(ns);
     let mut cur: Option<Vec<u8>> = vfs::alias::translate(ns);
-    for _ in 0..4 {
+    let mut links = 0;
+    loop {
         let p: &[u8] = cur.as_deref().unwrap_or(ns);
+        if !proc_link_left(p) { break; }
+        links += proc_links(p);
+        if links > MAX_LINKS { *err = -40; return Some(b"/.leandros-hidden".to_vec()); }
         if let Some((b, m)) = proc_fd_below(p) {
             *crossed |= mnt_exec_flags(m).1;
-            if via.is_some() { *via = m; }
-            return Some(b);
+            *hop = Some(ProcHop { ns: b.clone(), mnt: HopMnt::of(m) });
+            cur = Some(b);
+            continue;
         }
         let hit = proc_magic(p, b"root").map(|(pid, rest)| (pid, rest, true))
             .or_else(|| proc_magic(p, b"cwd").map(|(pid, rest)| (pid, rest, false)));
         let (pid, rest, is_root) = match hit { Some(h) if !h.1.is_empty() => h, _ => break };
-        let allowed = if is_root { proc_root_hop_allowed(pid) } else { proc_root_allowed(pid) };
-        if sched::exists_probe(pid) == 0 && !allowed { *denied = true; break; }
-        let tm = if is_root && sched::exists_probe(pid) == 0 { sched::ns::mntns_of(pid) } else { sched::current_mntns() };
-        let cross = tm != sched::current_mntns();
-        let base: alloc::sync::Arc<[u8]> = if is_root {
-            match sched::root_arc_of(pid) {
-                Some(r) => r,
-                None if sched::exists_probe(pid) == 0 => alloc::sync::Arc::from(&b"/"[..]),
-                None => break,
-            }
-        } else {
-            match sched::cwd_arc_of(pid) { Some(c) => c, None => break }
+        let (base, tm) = match proc_hop(pid, is_root) {
+            Some(Ok(h)) => h,
+            Some(Err(e)) => { *err = e; break; }
+            None => break,
         };
+        let cross = tm != sched::current_mntns();
         let mut v = Vec::with_capacity(base.len() + rest.len());
         if &*base != b"/" { v.extend_from_slice(&base); }
         v.extend_from_slice(rest);
+        let mut mnt = HopMnt::Look;
         let t = if cross {
-            // Another namespace's tree: translate through it (fail closed).
-            match vfs::mnt::translate(tm, &v) {
-                Some(x) => {
-                    *crossed |= x.flags & vfs::mnt::MNT_NOSUID != 0;
-                    *via = Some((tm, x.mnt_id, x.flags));
-                    x.backing
-                }
-                None => { *via = None; return Some(b"/.leandros-hidden".to_vec()) }
+            // Another namespace's tree: translate through it (fail closed). What names the hidden pool by itself is ENOENT; a
+            // file on a tmpfs of that tree has its backing path there.
+            match vfs::mnt::translate(tm, &v).filter(|_| !vfs::mnt::is_sb_path(&v)) {
+                Some(x) => { *crossed |= x.flags & vfs::mnt::MNT_NOSUID != 0; mnt = HopMnt::Other((tm, x.mnt_id, x.flags), v.len() > 1 && x.ns_prefix_len == v.len()); x.backing }
+                None => return Some(b"/.leandros-hidden".to_vec()),
             }
         } else {
-            *via = None;
             *crossed |= vfs::alias::crosses(&v);
             // A root/cwd on a tmpfs mount (a chroot into one) translates to its hidden superblock path:
             // that is the mount's own backing, valid. Only a hop that names the pool by itself is hidden.
             match vfs::alias::translate(&v) {
                 Some(x) => x,
                 None if vfs::mnt::is_sb_path(&v) => return Some(b"/.leandros-hidden".to_vec()),
-                None => v,
+                None => v.clone(),
             }
         };
-        // Another namespace's tree: a path into its hidden pool is never handed out (ENOENT).
-        if cross && vfs::mnt::is_sb_path(&t) { *via = None; return Some(b"/.leandros-hidden".to_vec()); }
+        *hop = Some(ProcHop { ns: v, mnt });
         cur = Some(t);
     }
     cur
@@ -15212,16 +17228,22 @@ fn fd_ns_path(mns: sched::ns::NsId, at: &FdPlace, below: &[u8]) -> Option<Vec<u8
     Some(p)
 }
 
-/// The backing path of `fd` when the caller is in a mount namespace and the
-/// descriptor's object has no name there (opened before a pivot_root or in
-/// another namespace). Such a descriptor still refers to its object, so
+/// The backing path of `fd` when the descriptor's object has no name in the caller's mount namespace (opened before a
+/// pivot_root or in another namespace) or lies outside its chroot. Such a descriptor still refers to its object, so
 /// relative lookups go below its backing path; that path is never spelled
 /// into the namespace tree, where it could name a different file.
 fn fd_hidden_host(mns: sched::ns::NsId, at: &FdPlace) -> Option<Vec<u8>> {
     if mns == 0 {
-        // ns 0: a dirfd opened through a flagged (ro/nodev/noexec) alias or bind
-        // mount keeps those flags; below it, walk by backing path like a hidden fd.
+        // ns 0: a dirfd opened through a flagged (ro/nodev/noexec) alias or bind mount keeps those flags. While the mount
+        // is there, the path in it says so and shows what is mounted below; afterwards walk by backing path, like a
+        // hidden fd.
+        if at.name_in_mount().is_some() { return None; }
         if at.mnt.map_or(false, |m| m.0 == u16::MAX && vfs::mnt_rec_flags(m) & vfs::alias::ENFORCED != 0) { return at.host.clone(); }
+        // Outside the caller's chroot: no path the caller can spell leads there.
+        let root = sched::current_root_arc().filter(|r| r.len() > 1)?;
+        let host = at.host.as_deref()?;
+        let name = vfs::alias::reverse(host, Some(&*root)).or_else(|| if vfs::mnt::is_sb_path(host) { vfs::alias::reverse(host, None) } else { None });
+        if !vfs::alias::under(name.as_deref().unwrap_or(host), &root) { return at.host.clone(); }
         return None;
     }
     let host = at.host.clone()?;
@@ -15257,7 +17279,7 @@ fn fd_object(at: &FdPlace) -> Result<Vec<u8>, isize> {
     let host = at.host.as_deref().ok_or(-2isize)?;
     let mut st = [0u8; STAT_SIZE];
     let m = make_vfs_msg(vfs::VFS_FSTAT, &[at.fd as u64, st.as_mut_ptr() as u64]);
-    let id = if vfs_reply_val(&vfs::handle(&m, current_pid())) >= 0 { Some(vfs::read_stat_id(st.as_ptr() as usize)) } else { None };
+    let id = if vfs_reply_val(&vfs::handle(&m, at.pid)) >= 0 { Some(vfs::read_stat_id(st.as_ptr() as usize)) } else { None };
     vfs::outside_object(host, id).map_err(|e| e as isize)
 }
 
@@ -15273,7 +17295,8 @@ fn outside_below(host: &[u8], rel: &[u8], at: &FdPlace) -> Result<Next, isize> {
         let root = root.filter(|r| vfs::alias::under(&base, r));
         let is_root = root.is_some();
         let floor = root.unwrap_or_else(|| base.clone());
-        (base, vfs::mnt::Outside { floor, is_root, covers })
+        let nosymfollow = at.mnt.map_or(false, |m| vfs::mnt_rec_flags(m) & vfs::mnt::MNT_NOSYMFOLLOW != 0);
+        (base, vfs::mnt::Outside { floor, is_root, covers, nosymfollow })
     };
     outside_next(vfs::outside_walk(&base, rel, &o, false).map_err(|e| e as isize)?, false, at.via(sched::current_mntns(), None), |kp| kp.set_outside(Some(at), o))
 }
@@ -15303,26 +17326,30 @@ enum Next {
     At(Vec<u8>, sched::ns::NsId, Option<vfs::MntRec>),
     Is(KPath),
 }
-/// Steps of one path, as many as symlinks (Linux MAXSYMLINKS).
-const PATH_HOPS_MAX: u32 = 40;
 
 /// `/proc/self/fd/N/<below>`: the directory the fd names lives in the
 /// mount the fd was opened through, not in /proc. Resolve it as the
 /// namespace path it really is, so links, ro/nodev and masking apply.
+/// The same for a directory behind `/proc/<pid>/{root,cwd}`, which may lead into another namespace: the flags are those of the
+/// mount in the tree where the path ends (in namespace 0 `backing_walk_ns0` finds them).
 /// With the directory and the mount its name leads through, when its flags may count. None: `ns` is no such path.
-fn fd_step(ns: &[u8], mns: sched::ns::NsId) -> Result<Option<(Next, Option<(FdPlace, Option<u32>)>)>, isize> {
+fn path_step(ns: &[u8], mns: sched::ns::NsId) -> Result<Option<(Next, Option<(FdPlace, Option<u32>)>)>, isize> {
     // The procfs may be mounted elsewhere (in a chroot).
     let xl = if proc_own_fd(ns).is_some() || !ns.windows(4).any(|w| w == b"/fd/") { None }
         else if mns == 0 { vfs::alias::translate(ns) } else { vfs::mnt::translate(mns, ns).map(|x| x.backing) };
-    let Some((fd, below)) = proc_own_fd(xl.as_deref().unwrap_or(ns)) else { return Ok(None) };
-    if below.is_empty() { return Ok(None); }
+    let Some((fd, below)) = proc_own_fd(xl.as_deref().unwrap_or(ns)).filter(|f| !f.1.is_empty()) else {
+        return Ok(if mns == 0 { None } else { proc_dir_target(ns, mns).map(|(to, p)| (Next::At(p, to, None), None)) });
+    };
     let at = FdPlace::of(fd);
     if let Some(n) = tree_below(below, &at) { return Ok(Some((n?, None))); }
     if mns == 0 { return Ok(None); }
-    if let Some(p) = fd_ns_path(mns, &at, below) {
-        let base = fd_ns_path(mns, &at, b"").and_then(|b| vfs::mnt::translate(mns, &b)).map(|x| x.mnt_id);
-        return Ok(Some((Next::At(p, mns, None), Some((at, base)))));
+    // (The descriptor is the caller's, also in another namespace's tree: it has its mount.)
+    let cur = sched::current_mntns();
+    if let Some(p) = if cur != 0 { fd_ns_path(cur, &at, below) } else { None } {
+        let base = fd_ns_path(cur, &at, b"").and_then(|b| vfs::mnt::translate(cur, &b)).map(|x| x.mnt_id);
+        return Ok(Some((Next::At(p, cur, None), Some((at, base)))));
     }
+    if mns != cur { return Ok(Some((hidden_below(at.host.clone().ok_or(-2isize)?, below, &at)?, None))); }
     if let Some(h) = fd_hidden_host(mns, &at) { return Ok(Some((hidden_below(h, below, &at)?, None))); }
     Ok(None)
 }
@@ -15365,7 +17392,8 @@ fn tree_below(rel: &[u8], at: &FdPlace) -> Option<Result<Next, isize>> {
 /// (A task and a descriptor of namespace 0; else [`outside_below`].)
 fn hidden_below(mut host: Vec<u8>, rel: &[u8], at: &FdPlace) -> Result<Next, isize> {
     let rel = match rel.iter().position(|&b| b == 0) { Some(n) => &rel[..n], None => rel };
-    if sched::current_mntns() != 0 || at.mnt.map_or(false, |(n, _, _)| n != 0 && n != u16::MAX) { return outside_below(&host, rel, at); }
+    if sched::current_mntns() != 0 || sched::current_root_arc().map_or(false, |r| r.len() > 1)
+        || at.mnt.map_or(false, |(n, _, _)| n != 0 && n != u16::MAX) { return outside_below(&host, rel, at); }
     let base = host.len();
     for comp in rel.split(|&b| b == b'/') {
         if comp.is_empty() || comp == b"." { continue; }
@@ -15389,12 +17417,11 @@ fn hidden_below(mut host: Vec<u8>, rel: &[u8], at: &FdPlace) -> Result<Next, isi
     kp.set_via(at.via(sched::current_mntns(), None));
     // The fd keeps its vfsmount: enforce that mount's flags (live if the mount
     // still exists, else as recorded at open). Opened outside any mount-ns
-    // tree (ns 0): no per-mount flags.
-    if let Some(m) = at.mnt {
+    // tree (ns 0): no per-mount flags. (`set_via` has done it for an alias or bind mount.)
+    if let Some(m) = at.mnt.filter(|m| m.0 != u16::MAX || !vfs::alias::is_gen(m.1)) {
         let fl = vfs::mnt_rec_flags(m);
         if fl & (vfs::mnt::MNT_RDONLY | vfs::mnt::MNT_NODEV | vfs::mnt::MNT_NOEXEC) != 0 {
             let pid = current_pid();
-            vfs::mnt::callctx_clear(pid, kp.ptr());
             vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: Vec::new(), mnt_id: m.1, hidden_flags: Some(fl), ns: None, via: kp.via, out: None });
             kp.ctx_pid = pid;
         }
@@ -15406,6 +17433,12 @@ fn hidden_below(mut host: Vec<u8>, rel: &[u8], at: &FdPlace) -> Result<Next, isi
 /// the caller's own descriptor table only (`self`, `thread-self` or a pid of
 /// the calling thread group).
 fn proc_own_fd(p: &[u8]) -> Option<(usize, &[u8])> {
+    let (pid, fd, below) = proc_any_fd(p)?;
+    (sched::tgid_of(pid) == sched::current_tgid()).then_some((fd, below))
+}
+
+/// `/proc/<pid>/fd/N[/rest]` of any process → (pid, N, rest). The caller checks that it may look there.
+fn proc_any_fd(p: &[u8]) -> Option<(u32, usize, &[u8])> {
     let (pid, rest) = proc_magic(p, b"fd")?;
     let rest = rest.strip_prefix(b"/")?;
     let (num, below) = match rest.iter().position(|&b| b == b'/') {
@@ -15413,10 +17446,9 @@ fn proc_own_fd(p: &[u8]) -> Option<(usize, &[u8])> {
         None => (rest, &b""[..]),
     };
     if num.is_empty() || num.len() >= 10 || !num.iter().all(|d| d.is_ascii_digit()) { return None; }
-    if sched::tgid_of(pid) != sched::current_tgid() { return None; }
     let mut fd = 0usize;
     for &d in num { fd = fd * 10 + (d - b'0') as usize; }
-    Some((fd, below))
+    Some((pid, fd, below))
 }
 
 /// A host-absolute (backing) path as the calling task sees it: alias mounts
@@ -15588,7 +17620,8 @@ fn fd_host_path(fd: usize) -> Option<Vec<u8>> { FdPlace::of(fd).host }
 
 /// What a descriptor names, from one lookup: by the next one another thread may have given the number to another file.
 struct FdPlace {
-    /// The number; by now it may name another file.
+    /// The process whose descriptor it is, and the number; by now that may name another file.
+    pid: u32,
     fd: usize,
     kind: Option<vfs::VnodeKind>,
     /// The host-absolute (backing) path it was opened by.
@@ -15601,17 +17634,31 @@ impl FdPlace {
     fn of(fd: usize) -> FdPlace { FdPlace::held(fd).1 }
 
     /// With the reference to the file, for a caller that has more to ask.
-    fn held(fd: usize) -> (vfs::FileRef, FdPlace) {
+    fn held(fd: usize) -> (vfs::FileRef, FdPlace) { FdPlace::held_by(current_pid(), fd) }
+
+    /// A descriptor of process `pid`.
+    fn held_by(pid: u32, fd: usize) -> (vfs::FileRef, FdPlace) {
         // Descriptors the VFS does not own at all (sockets, epoll) would be
         // misinterpreted as VFS fd numbers — reject them up front.
-        if fd >= net_server::SOCK_FD_BASE { return (vfs::FileRef::none(), FdPlace { fd, kind: None, host: None, mnt: None }); }
-        let (file, mnt) = vfs::fd_ref_mnt(current_pid(), fd);
-        let host = FdPlace::host_of(fd, &file);
-        let kind = file.kind();
-        (file, FdPlace { fd, kind, host, mnt })
+        if fd >= net_server::SOCK_FD_BASE { return (vfs::FileRef::none(), FdPlace { pid, fd, kind: None, host: None, mnt: None }); }
+        FdPlace::at(pid, fd, vfs::fd_ref_mnt(pid, fd))
     }
 
-    fn host_of(fd: usize, file: &vfs::FileRef) -> Option<Vec<u8>> {
+    /// The same of a descriptor of process `pid`, for a caller with the rights to look into it.
+    fn held_of(pid: u32, fd: usize) -> (vfs::FileRef, FdPlace) {
+        if fd >= net_server::SOCK_FD_BASE { return (vfs::FileRef::none(), FdPlace { pid, fd, kind: None, host: None, mnt: None }); }
+        let (file, mnt) = vfs::fd_ref_held(pid, fd);
+        if file.is_none() { return (file, FdPlace { pid, fd, kind: None, host: None, mnt: None }); }
+        FdPlace::at(pid, fd, (file, mnt))
+    }
+
+    fn at(pid: u32, fd: usize, (file, mnt): (vfs::FileRef, Option<vfs::MntRec>)) -> (vfs::FileRef, FdPlace) {
+        let host = FdPlace::host_of(pid, fd, &file);
+        let kind = file.kind();
+        (file, FdPlace { pid, fd, kind, host, mnt })
+    }
+
+    fn host_of(pid: u32, fd: usize, file: &vfs::FileRef) -> Option<Vec<u8>> {
         // Only the console has a name without being in the table.
         if file.is_none() && fd > 2 { return None; }
         let mut out: Vec<u8> = Vec::new();
@@ -15619,7 +17666,7 @@ impl FdPlace {
         out.resize(HOST_PATH_MAX, 0);
         let msg = make_vfs_msg(vfs::VFS_FD_PATH,
                                &[fd as u64, out.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
-        let n = vfs_reply_val(&vfs::handle_held(&msg, current_pid(), file));
+        let n = vfs_reply_val(&vfs::handle_held(&msg, pid, file));
         if n <= 0 { return None; }
         let n = n as usize;
         // Only a real absolute path can serve as a resolution base; the synthetic
@@ -15640,8 +17687,23 @@ impl FdPlace {
         match self.mnt { Some((n, m, _)) if n == mns => m, _ => 0 }
     }
 
+    /// The namespace path in the alias or bind mount of namespace 0 it was opened through, below the caller's root.
+    /// None: there is no such mount, or none any more, or the path is another file by now.
+    fn name_in_mount(&self) -> Option<Vec<u8>> {
+        if sched::current_mntns() != 0 { return None; }
+        let (u16::MAX, id, _) = self.mnt? else { return None };
+        vfs::alias::name_in(id, self.host.as_deref()?, sched::current_root_arc().as_deref())
+    }
+
     /// See [`fd_abs_path`].
     fn abs(&self) -> Option<Vec<u8>> {
+        // Through the bind or other alias mount it was opened on, not by the source of that mount: the flags differ.
+        if let Some(p) = self.name_in_mount() {
+            return Some(match sched::current_root_arc() {
+                Some(r) if r.len() > 1 => if p.len() == r.len() { b"/".to_vec() } else { p[r.len()..].to_vec() },
+                _ => p,
+            });
+        }
         // Name the fd through the mount it was opened on: bwrap's openat_in_root
         // on /newroot after the rbind of /oldroot/ must not resolve via /oldroot.
         Some(view_of(self.host.as_deref()?, self.hint(sched::current_mntns()), true))
@@ -15739,10 +17801,27 @@ fn path_walk(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], mode: PathMode, dir
 fn resolve_at_path_ex(dirfd: usize, path_ptr: usize, mode: PathMode) -> Result<KPath, isize> {
     let raw = copy_user_path(path_ptr)?;
     if raw.is_empty() { return Err(-2); }
+    loop {
+        if let Some(r) = resolve_at_path_once(dirfd, &raw, mode) { return r; }
+        if sched::signal::fatal_signal_pending() { return Err(-4); }
+    }
+}
+
+/// None: the mount that `dirfd` was opened through was taken away meanwhile. The name led through it, so it says nothing now;
+/// the next look finds the directory without the mount.
+fn resolve_at_path_once(dirfd: usize, raw: &[u8], mode: PathMode) -> Option<Result<KPath, isize>> {
+    let (mut dir, mut in_mount) = (None, false);
+    let r = resolve_at_path_in(dirfd, raw, mode, &mut dir, &mut in_mount);
+    if in_mount && dir.is_some_and(|at| at.name_in_mount().is_none()) { return None; }
+    Some(r)
+}
+
+fn resolve_at_path_in(dirfd: usize, raw: &[u8], mode: PathMode, dir: &mut Option<FdPlace>, in_mount: &mut bool) -> Result<KPath, isize> {
     let d = dirfd as u32 as i32 as isize as usize;
-    let mut dir: Option<FdPlace> = None;
     if d != AT_FDCWD && raw.first() != Some(&b'/') {
+        if dirfd_is_link(d) { return Err(-20); }
         let at = &*dir.insert(FdPlace::of(d));
+        *in_mount = at.name_in_mount().is_some();
         // The detached mount from fsmount(2) of a generated filesystem (crun mounts a private
         // procfs this way and reads /proc/sys/kernel/cap_last_cap below it): look below it by
         // the filesystem's backing root, as for a /proc descriptor of another namespace.
@@ -15752,13 +17831,13 @@ fn resolve_at_path_ex(dirfd: usize, path_ptr: usize, mode: PathMode) -> Result<K
                 (vfs::fsctx::Phase::Mount, b"sysfs") => Some(&b"/sys"[..]),
                 _ => None,
             }).flatten();
-            if let Some(b) = base { return KPath::from_next(hidden_below(b.to_vec(), &raw, at)?); }
+            if let Some(b) = base { return KPath::from_next(hidden_below(b.to_vec(), raw, at)?); }
         }
-        if let Some(n) = tree_below(&raw, at) { return KPath::from_next(n?); }
-        if let Some(h) = fd_hidden_host(sched::current_mntns(), at) { return KPath::from_next(hidden_below(h, &raw, at)?); }
+        if let Some(n) = tree_below(raw, at) { return KPath::from_next(n?); }
+        if let Some(h) = fd_hidden_host(sched::current_mntns(), at) { return KPath::from_next(hidden_below(h, raw, at)?); }
     }
-    let mut kp = KPath::from_ns(resolve_at_ns_in(dirfd, &raw, mode, dir.as_ref())?)?;
-    if let Some(at) = &dir {
+    let mut kp = KPath::from_ns(resolve_at_ns_in(dirfd, raw, mode, dir.as_ref())?)?;
+    if let Some(at) = &*dir {
         // The name of the directory may not lead through the mount it was opened through (namespace 0 names a bind mount's
         // files by their source; the mount may be gone or of another namespace).
         let mns = sched::current_mntns();
@@ -15778,8 +17857,23 @@ fn resolve_at_path_ex(dirfd: usize, path_ptr: usize, mode: PathMode) -> Result<K
     Ok(kp)
 }
 
+/// Is `fd` an O_PATH|O_NOFOLLOW descriptor of a symlink? It is no directory: a lookup below it is ENOTDIR, while its name put in
+/// front of the path would be followed. The stat is only made for a descriptor opened with these two flags.
+fn dirfd_is_link(fd: usize) -> bool {
+    const O_PATH: usize = 0o10000000;
+    let fd = fd as u32 as i32 as isize as usize;
+    if fd == AT_FDCWD || fd >= net_server::SOCK_FD_BASE { return false; }
+    let both = (O_PATH | OPEN_O_NOFOLLOW) as u32;
+    if vfs::fd_flags(current_pid(), fd).map_or(true, |f| f & both != both) { return false; }
+    let mut st = [0u8; STAT_SIZE];
+    let msg = make_vfs_msg(vfs::VFS_FSTAT, &[fd as u64, st.as_mut_ptr() as u64]);
+    vfs_reply_val(&vfs::handle(&msg, current_pid())) >= 0
+        && vfs::read_stat_mode(st.as_ptr() as usize) & 0o170000 == 0o120000
+}
+
 /// The namespace path `raw` names relative to `dirfd` (see resolve_at_path).
 fn resolve_at_ns(dirfd: usize, raw: &[u8]) -> Result<Vec<u8>, isize> {
+    if raw.first() != Some(&b'/') && dirfd_is_link(dirfd) { return Err(-20); }
     resolve_at_ns_ex(dirfd, raw, PathMode::Follow)
 }
 
@@ -15908,7 +18002,11 @@ fn read_user_short_str(ptr: usize) -> Result<Vec<u8>, isize> {
 /// no knowledge of the VFS, which is why this goes through a function pointer.
 pub fn init_exit_teardown() {
     sched::register_exit_teardown_hook(vfs_close_all_for);
-    sched::register_session_leader_exit_hook(tty_server::pty::session_leader_exited);
+    sched::register_group_settled_hook(net_server::drop_holds);
+    vfs::set_handle_close_hook(close_displaced);
+    sched::register_own_table_hook(close_own_table);
+    sched::register_session_leader_exit_hook(tty_server::session_leader_exited);
+    tty_server::register_console_flush(console_flush_input);
 }
 
 /// Close all FDs, sockets, TTY handles and epoll instances owned by `pid`.
@@ -15917,28 +18015,36 @@ pub fn init_exit_teardown() {
 /// (`EXIT_GROUP` below) can release a *sibling* thread's resources too — that
 /// thread never gets to run its own `EXIT` syscall, since it's being killed
 /// out from under it.
-/// A fork/vfork whose `before_enqueue` hook already duplicated the parent's fd
-/// and socket tables for `child`, and which then failed (the task table was
-/// full at enqueue): release everything the hook took, or those tables stay
-/// claimed by a pid that never ran. `child == 0`: the hook never ran.
+/// A fork/vfork whose `before_enqueue` hook duplicated the parent's fd
+/// and socket tables for `child`, or a part of them, and which then failed (no
+/// memory, the task table was full at enqueue): release everything the hook
+/// took, or those tables stay claimed by a pid that never ran.
 fn undo_unborn_child(child: u32) {
-    if child == 0 { return; }
     vfs_close_all_for(child);
     sched::clear_exe_path(child);
 }
 
-fn vfs_close_all_for(pid: u32) {
-    // A thread's private fd table dies with its last user.
-    if let Some((key, _tgid, last)) = sched::fdkey::drop(pid) {
+/// Close every descriptor of table `key` (a tgid or a private id) and the table.
+fn close_table(key: u32) {
+    let nm = make_vfs_msg(net_server::NET_CLOSE_ALL, &[key as u64]);
+    let _ = net_server::handle(&nm, key);
+    epoll_close_all(key);
+    let m = make_vfs_msg(vfs::VFS_CLOSE_ALL, &[key as u64]);
+    let _ = vfs::handle(&m, key);
+}
+
+/// Thread `tid` ends, or is gone: its private fd table dies with its last user.
+fn close_own_table(tid: u32) {
+    if let Some((key, _tgid, last)) = sched::fdkey::drop(tid) {
         // (A plain key names another process's table: its owner frees it.)
-        if last && key & sched::fdkey::FD_KEY_PRIVATE != 0 {
-            let nm = make_vfs_msg(net_server::NET_CLOSE_ALL, &[key as u64]);
-            let _ = net_server::handle(&nm, pid);
-            epoll_close_all(key);
-            let m = make_vfs_msg(vfs::VFS_CLOSE_ALL, &[key as u64]);
-            let _ = vfs::handle(&m, pid);
-        }
+        if last && key & sched::fdkey::FD_KEY_PRIVATE != 0 { close_table(key); }
     }
+}
+
+fn vfs_close_all_for(pid: u32) {
+    // The semaphore adjustments of its SEM_UNDO operations.
+    vfs::sysvipc::sem::exit(pid);
+    close_own_table(pid);
     // CLONE_FILES children still on this process's table take it over.
     let handed_over = sched::tgid_of(pid) == pid && fd_detach_sharers(pid).is_some();
     if !handed_over {
@@ -15999,6 +18105,11 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     let console_proxy = fd > 2 && fd < net_server::SOCK_FD_BASE
         && vfs::fd_is_console_stdio(pid, fd)
         && vfs::fd_vt_number(pid, fd).is_none();
+    // A console descriptor of a login session that was hung up answers no
+    // terminal ioctl any more (Linux hung_up_tty_ioctl).
+    if (console_proxy || fd <= 2) && vfs::fd_console_hung(pid, fd) {
+        return if cmd == 0x5410 { ENOTTY } else { -5 }; // TIOCSPGRP
+    }
     let fd = if console_proxy { 0 } else { fd };
 
     if cmd == FIONREAD && fd == 0 {
@@ -16084,7 +18195,11 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         && net_server::rtnetlink::is_if_ioctl(cmd as u32)
     {
         use net_server::rtnetlink as nl;
-        let links = nl::current_links(sched::ns::netns_of(pid as u32));
+        // The socket's namespace, not the caller's (Linux sock_net).
+        // `ns_ref` keeps it to the end, also when the socket is closed meanwhile.
+        let Some(ns_ref) = net_server::fd_netns(pid, fd) else { return -9 };
+        let ns = ns_ref.id();
+        let links = nl::current_links(ns);
         if cmd as u32 == nl::SIOCGIFCONF {
             // struct ifconf { int ifc_len; (pad) char *ifc_buf; }
             if arg == 0 { return -14; }
@@ -16101,10 +18216,10 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         }
         if arg == 0 || !validate_user_buf(arg, nl::IFREQ_LEN) { return -14; }
         let mut ifr = match sched::uaccess::read_user::<[u8; nl::IFREQ_LEN]>(arg) { Some(v) => v, None => return -14 };
-        // A tun/tap of the caller's netns (/dev/net/tun): flags, address,
+        // A tun/tap of that netns (/dev/net/tun): flags, address,
         // netmask and MTU are set on its vif; any other name falls through.
         if matches!(cmd as u32, 0x8914 | 0x8916 | 0x891c | 0x8922) {
-            if let Some(r) = net_server::tunbe::sock_set(sched::ns::netns_of(pid as u32), cmd as u32, &ifr) {
+            if let Some(r) = net_server::tunbe::sock_set(ns, cmd as u32, &ifr) {
                 return r as isize;
             }
         }
@@ -16112,7 +18227,6 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
             // Only a netns's own `lo` has an admin state to set (the same
             // LO_UP netlink RTM_NEWLINK uses); needs CAP_NET_ADMIN over the
             // netns owner's user namespace.
-            let ns = sched::ns::netns_of(pid as u32);
             let owner = sched::ns::owner_userns(2, ns);
             if !sched::caps::ns_capable_in(owner, 12) { return -1; }
             let n = ifr[..16].iter().position(|&b| b == 0).unwrap_or(16);
@@ -16140,7 +18254,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     }
 
     // File-range ioctls (lane fsrange): chattr flags, FIEMAP and the reflink family on a regular file.
-    if matches!(cmd, 0x8008_6601 | 0x4008_6602 | 0xc020_660b | 0x4004_9409 | 0x4020_940d | 0xc018_9436) {
+    if matches!(cmd, 0x8008_6601 | 0x4008_6602 | 0xc020_660b | 0xc018_5879 | 0x4004_9409 | 0x4020_940d | 0xc018_9436) {
         let file = vfs::fd_ref(pid, fd);
         if file.regular_flags().is_some() {
             let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);
@@ -16686,6 +18800,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         }
         vfs::eventfd_note(pid, efd as usize, vfs::EVFD_ORIGIN_FENCE, fence, user_backtrace(frame_ptr));
         if let Some(vfs::VnodeKind::EventFd { slot }) = vfs::vfs_get_node_kind(pid, efd as usize) {
+            let slot = slot.to_bits() as usize;
             if fence != 0 {
                 vfs::eventfd_slot_ref(slot);
                 if !drivers::drm_device_interface::out_fence_register(fence, slot as u64) {
@@ -16780,7 +18895,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // under a terminal emulator has its stdio. The fallback is wrong because
     // the TTY server holds no pty state at all; `pty::ioctl` is the only thing
     // that can answer TIOCGPTN, TIOCSPTLCK or a per-pair termios.
-    if let Some(vfs::VnodeKind::Pty { pair, is_master }) = vfs::vfs_get_node_kind(pid, fd) {
+    if let Some(vfs::VnodeKind::Pty { pair, is_master, gen }) = vfs::vfs_get_node_kind(pid, fd) {
         // TIOCGPTPEER returns a *new fd*, so it cannot be answered by the pty
         // pool the way every other command here is — the VFS owns fd tables.
         // Intercepted for the same reason DRM_IOCTL_PRIME_HANDLE_TO_FD is.
@@ -16797,16 +18912,18 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         // as a terminal: the VT/KD set is answered for THAT VT, as Linux does
         // on any VT fd. The two command tables are disjoint (0x56xx/0x4Bxx vs
         // 0x54xx), so nothing a pty answers is shadowed.
-        let vt_n = tty_server::pty::vt_of(pair as usize);
+        let vt_n = tty_server::pty::vt_of(pair);
         if vt_n != 0 && !is_master && tty_server::vt::owns_ioctl(cmd) {
+            if tty_server::pty::slave_hung(pair, gen) { return -5; } // EIO
             let len = tty_server::vt::ioctl_arg_len(cmd);
             if arg != 0 && !validate_user_buf(arg, len) { return -14; }
             return unsafe { tty_server::vt::ioctl(vt_n, cmd, arg) };
         }
+        if cmd == TIOCSCTTY && ctty_fd_write_only(pid, fd) { return -1; } // EPERM
         // `pty::ioctl` copies through its argument with the pool lock held,
         // so it is handed a kernel bounce buffer, never the user pointer.
         return tty_ioctl_bounce(cmd, arg, |karg| unsafe {
-            tty_server::pty::ioctl(pair as usize, is_master, cmd, karg)
+            tty_server::pty::ioctl(pair, is_master, gen, cmd, karg)
         });
     }
 
@@ -16841,15 +18958,35 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // fd_is_console_stdio is false exactly when 0/1/2 has been redirected onto
     // a real VFS object (file, pipe, directory), and true for the console and
     // for console proxies — including the fd>2 ones the remap above folded to 0.
-    if fd <= 2 && !console_proxy && !vfs::fd_is_console_stdio(pid, fd) {
-        return ENOTTY;
-    }
+    //
+    // The TTY server does not look at the descriptor: one that is not open is
+    // EBADF, whatever the command. The console on 0/1/2 may have no table entry,
+    // and a socket or an epoll instance arrives as its handle: both are open.
+    let console = fd <= 2 && (console_proxy || vfs::fd_is_console_stdio(pid, fd));
+    if !console && !vfs::is_handle(fd) && vfs::fd_ofd(pid, fd).is_none() { return -9; }
+    if fd <= 2 && !console { return ENOTTY; }
 
+    if cmd == TIOCSCTTY && fd <= 2 && ctty_fd_write_only(pid, fd) { return -1; } // EPERM
     // termios/winsize are copied with CONSOLE_TERMIOS held: bounce them.
-    tty_ioctl_bounce(cmd, arg, |karg| {
+    let r = tty_ioctl_bounce(cmd, arg, |karg| {
         let msg = make_vfs_msg(tty_server::TTY_IOCTL, &[fd as u64, cmd as u64, karg as u64]);
         net_reply_val(&tty_server::handle(&msg, pid))
-    })
+    });
+    if cmd == 0x540E && r == 0 { // TIOCSCTTY
+        if let Some(gen) = tty_server::console_ctty_gen(sched::current_sid()) {
+            vfs::console_ctty_taken(pid, gen);
+        }
+    }
+    r
+}
+
+const TIOCSCTTY: usize = 0x540E;
+
+/// Linux `tiocsctty()`: a descriptor that cannot read takes no controlling
+/// terminal without CAP_SYS_ADMIN.
+fn ctty_fd_write_only(pid: u32, fd: usize) -> bool {
+    vfs::fd_flags(pid, fd).is_some_and(|f| f & 3 == 1)
+        && !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN)
 }
 
 /// Size of the object a terminal ioctl's `arg` points at, and whether the
@@ -16904,16 +19041,23 @@ fn tty_ioctl_bounce(cmd: usize, arg: usize, f: impl FnOnce(usize) -> isize) -> i
 /// TAI variants) count real time — a REALTIME timer's TIMER_ABSTIME values are
 /// wall-clock instants that follow clock steps — and
 /// CLOCK_PROCESS_CPUTIME_ID / CLOCK_THREAD_CPUTIME_ID count the process's /
-/// calling thread's CPU time. The clocks Linux cannot arm a timer on
-/// (MONOTONIC_RAW, the _COARSE ones) are EOPNOTSUPP; unknown ids, and the
-/// dynamic per-pid CPU clocks (negative ids, unsupported here), EINVAL.
+/// calling thread's CPU time; negative ids that of another thread or process
+/// (`cpu_clock`). The clocks Linux cannot arm a timer on (MONOTONIC_RAW, the
+/// _COARSE ones, clocks behind a descriptor) are EOPNOTSUPP; unknown ids EINVAL.
 fn sys_timer_create(clockid: usize, sigevent_ptr: usize, timerid_ptr: usize) -> isize {
-    match clockid as i32 {
-        0 | 1 | 2 | 3 | 7 | 11 => {}
-        8 | 9 => if !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) { return -1; } // EPERM
+    // What the timer counts, and of which thread or process.
+    let (clock, clock_of) = match clockid as i32 {
+        0 | 1 | 7 | 11 => (tty_server::CK_MONO, 0),
+        2 => (tty_server::CK_PROF, sched::current_tgid()),
+        3 => (tty_server::CK_THREAD, current_pid()),
+        8 | 9 => {
+            if !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) { return -1; } // EPERM
+            (tty_server::CK_MONO, 0)
+        }
         4 | 5 | 6 => return -95, // EOPNOTSUPP
-        _ => return -22,
-    }
+        id if id < 0 && id & 7 == 3 => return -95,
+        id => match cpu_clock(id, false) { Some(c) => (c.kind, c.id), None => return -22 },
+    };
     // struct sigevent: sigev_value(8) + sigev_signo(4) + sigev_notify(4) +
     // sigev_notify_thread_id(4) + ... . We read the first 20 bytes: value,
     // signo, notify, and (for SIGEV_THREAD_ID) the target tid.
@@ -16959,7 +19103,7 @@ fn sys_timer_create(clockid: usize, sigevent_ptr: usize, timerid_ptr: usize) -> 
     let pid = current_pid();
     let msg = make_vfs_msg(tty_server::TIMER_CREATE,
         &[signo as u64, timerid_ptr as u64, sigev_value, target_tid as u64,
-          clockid as u64, pid as u64]);
+          clockid as u32 as u64, clock_of as u64, clock as u64]);
     let reply = tty_server::handle(&msg, pid);
     net_reply_val(&reply)
 }
@@ -17390,7 +19534,10 @@ fn sys_sendto(sockfd: usize, buf_ptr: usize, len: usize,
 fn sys_recvfrom(sockfd: usize, buf_ptr: usize, len: usize,
                 flags: usize, addr_ptr: usize, addrlen_ptr: usize) -> isize {
     let len = len.min(MAX_RW_COUNT);
-    if len != 0 && !validate_user_buf(buf_ptr, len) { return -14; }
+    // recv(fd, NULL, n, MSG_TRUNC) throws `n` bytes of a TCP stream away (pasta). For any other socket the copy to NULL faults.
+    const MSG_TRUNC: usize = 0x20;
+    let discard = buf_ptr == 0 && flags & MSG_TRUNC != 0;
+    if len != 0 && !discard && !validate_user_buf(buf_ptr, len) { return -14; }
     let pid = current_pid();
     let msg = make_vfs_msg(net_server::NET_RECV,
         &[sockfd as u64, buf_ptr as u64, len as u64,
@@ -17519,7 +19666,7 @@ fn sys_socketpair(domain: usize, sock_type: usize, protocol: usize, sv_ptr: usiz
     // closes both.
     let (ha, hb) = (r as usize & 0xffff_ffff, r as usize >> 32);
     let fa = publish_handle(pid, ha, 0);
-    if fa < 0 { close_handle(pid, hb); return fa; }
+    if fa < 0 { close_handle(pid, hb, true); return fa; }
     let fb = publish_handle(pid, hb, 0);
     if fb < 0 { let _ = sys_close(fa as usize); return fb; }
     if !sched::uaccess::write_user(sv_ptr, [fa as u32, fb as u32]) { let _ = sys_close(fa as usize); let _ = sys_close(fb as usize); return -14; }
@@ -17584,7 +19731,7 @@ struct EpollInterest {
     data:   u64,
     in_use: bool,
     /// Edge-trigger bookkeeping: the VFS object event-seq (see PipeRing::seq /
-    /// EVENTFD_SEQ) last delivered for this interest. An EPOLLET fd re-fires
+    /// eventfd counter) last delivered for this interest. An EPOLLET fd re-fires
     /// only when its seq advances past this, so a permanently-level-ready fd
     /// (pipe at EOF, mio's never-drained eventfd waker) can't pin tokio's
     /// reactor in a 0-timeout epoll spin, yet no genuine edge is ever dropped.
@@ -17647,6 +19794,9 @@ struct EpollInstance {
     /// instance (mio/tokio clone their registry handle this way); the
     /// instance is only torn down when the last alias closes.
     refs:      u32,
+    /// Sleeping `epoll_wait` calls ([`EpHold`]). Like Linux's `struct file` under such a call, the instance outlives its last
+    /// number until they return.
+    waits:     u32,
     /// High-water mark: one past the highest interest slot ever used by this
     /// instance, so the probe loops can stop there instead of walking all
     /// `MAX_EPOLL_INTERESTS`.
@@ -17672,7 +19822,7 @@ impl EpollInstance {
     const fn empty() -> Self {
         Self { owner_pid: 0, owner_tgid: 0,
                interests: alloc::vec::Vec::new(),
-               in_use: false, refs: 0, hi: 0, id: 0 }
+               in_use: false, refs: 0, waits: 0, hi: 0, id: 0 }
     }
 }
 
@@ -17687,6 +19837,35 @@ fn ep_index(id: u64) -> usize { id as usize & (MAX_EPOLL_INSTANCES - 1) }
 /// Instance `id`, unless it is gone.
 fn ep_at(ep: &[EpollInstance], id: u64) -> Option<&EpollInstance> { ep.get(ep_index(id)).filter(|e| e.in_use && e.id == id) }
 fn ep_at_mut(ep: &mut [EpollInstance], id: u64) -> Option<&mut EpollInstance> { ep.get_mut(ep_index(id)).filter(|e| e.in_use && e.id == id) }
+/// An `epoll_wait` that sleeps keeps its instance. The thread may be killed in its sleep and never return: then the undo in
+/// its scheduler slot ([`sched::TaskKept`]) gives the instance back, so slot and count change together under the lock.
+struct EpHold(u64);
+impl EpHold {
+    /// None: the instance is gone.
+    fn new(id: u64) -> Option<EpHold> {
+        let mut ep = EPOLL_INSTANCES.lock();
+        ep_at_mut(&mut ep, id)?.waits += 1;
+        if let Some(old) = sched::task_kept_swap(Some(sched::TaskKept::new(ep_hold_undo, id, 0))) { old.forget(); }
+        Some(EpHold(id))
+    }
+}
+impl Drop for EpHold {
+    fn drop(&mut self) {
+        let mut ep = EPOLL_INSTANCES.lock();
+        if let Some(k) = sched::task_kept_swap(None) { k.forget(); }
+        ep_wait_over(&mut ep, self.0);
+    }
+}
+fn ep_hold_undo(id: u64, _: u64) { ep_wait_over(&mut EPOLL_INSTANCES.lock(), id); }
+fn ep_wait_over(ep: &mut [EpollInstance], id: u64) {
+    let Some(e) = ep_at_mut(ep, id) else { return };
+    e.waits = e.waits.saturating_sub(1);
+    if e.refs == 0 && e.waits == 0 { ep_free(e); }
+}
+fn ep_free(e: &mut EpollInstance) {
+    *e = EpollInstance::empty();
+    sched::wakestat::EP_LIVE.fetch_sub(1, Ordering::Relaxed);
+}
 /// Registration slot `i` of instance `id`. None: past the last one, or the instance is gone.
 fn ep_item(id: u64, i: usize) -> Option<EpollInterest> {
     let ep = EPOLL_INSTANCES.lock();
@@ -17774,18 +19953,20 @@ impl EpollFdTable {
     }
 
     /// A fresh entry for instance `inst`, held by `tgid` (the caller takes the
-    /// instance reference). None: the table is full.
-    fn alloc(&mut self, inst: u64, tgid: u32, cloexec: bool) -> Option<usize> {
+    /// instance reference). EMFILE: the table is full; ENOMEM.
+    fn alloc(&mut self, inst: u64, tgid: u32, cloexec: bool) -> Result<usize, isize> {
         let i = match self.t.iter().position(|e| !e.in_use) {
             Some(i) => i,
             None => {
-                if self.t.len() >= MAX_EPOLL_FDS || self.t.try_reserve(1).is_err() { return None; }
+                if self.t.len() >= MAX_EPOLL_FDS { return Err(-24); }
+                if self.t.len() == self.t.capacity()
+                    && (mm::failinj::fail(mm::failinj::FDTAB) || self.t.try_reserve(1).is_err()) { return Err(-12); }
                 self.t.push(EpollFdEntry::EMPTY);
                 self.t.len() - 1
             }
         };
         self.t[i] = EpollFdEntry { in_use: true, inst, cloexec, tgid, extra: 0 };
-        Some(i)
+        Ok(i)
     }
 
     /// Give `tgid` a copy of entry `i` (fork).
@@ -17821,12 +20002,27 @@ impl EpollFdTable {
         Some(usize::MAX)
     }
 
-    /// Every entry index `tgid` holds, with its FD_CLOEXEC.
-    fn held_by(&self, tgid: u32) -> alloc::vec::Vec<(usize, bool)> {
-        let mut v: alloc::vec::Vec<(usize, bool)> = self.t.iter().enumerate()
-            .filter(|(_, e)| e.in_use && e.tgid == tgid).map(|(i, e)| (i, e.cloexec)).collect();
-        v.extend(self.extra.iter().filter(|h| h.tgid == tgid).map(|h| (h.idx as usize, h.cloexec)));
-        v
+    /// The lowest number from `from` on that `tgid` holds.
+    fn next_held_by(&self, tgid: u32, from: usize) -> Option<usize> {
+        let own = self.t.iter().enumerate().skip(from).find(|(_, e)| e.in_use && e.tgid == tgid).map(|(i, _)| i);
+        let copy = self.extra.iter().filter(|h| h.tgid == tgid && h.idx as usize >= from).map(|h| h.idx as usize).min();
+        own.into_iter().chain(copy).min()
+    }
+
+    /// Give `child`, a new process, a copy of every entry `parent` holds. false: no memory, and nothing done.
+    fn fork(&mut self, parent: u32, child: u32) -> bool {
+        let old = self.extra.len();
+        let n = self.t.iter().filter(|e| e.in_use && e.tgid == parent).count()
+            + self.extra.iter().filter(|h| h.tgid == parent).count();
+        if n == 0 { return true; }
+        if mm::failinj::fail(mm::failinj::FDTAB) || self.extra.try_reserve(n).is_err() { return false; }
+        for i in 0..self.t.len() {
+            if self.t[i].in_use && self.t[i].tgid == parent { let c = self.t[i].cloexec; self.add_holder(i, child, c); }
+        }
+        for k in 0..old {
+            if self.extra[k].tgid == parent { let h = self.extra[k]; self.add_holder(h.idx as usize, child, h.cloexec); }
+        }
+        true
     }
 
     /// Some holder of any number on instance `slot` (to re-home an instance
@@ -17859,12 +20055,14 @@ fn epoll_inst_of(epfd: usize) -> Option<u64> {
     if e.in_use { Some(e.inst) } else { None }
 }
 
-/// Resolve an epoll fd to its instance for thread group `tgid`: None
-/// (EBADF) unless `tgid` holds the number — it created it, dup'd it, or
-/// inherited it across fork.
-fn epoll_inst_for(epfd: usize, tgid: u32) -> Option<u64> {
+/// Resolve an epoll fd to its instance for process `pid` (or the table with
+/// that private key): None (EBADF) unless it holds the number — it created it,
+/// dup'd it, or inherited it across fork. The holder id is read under the lock
+/// (`epoll_rekey_if`), so pass the process and not an id read before.
+fn epoll_inst_for(epfd: usize, pid: u32) -> Option<u64> {
     let i = epoll_fd_index(epfd)?;
-    EPOLL_FDS.lock().inst_for(i, tgid)
+    let t = EPOLL_FDS.lock();
+    t.inst_for(i, ep_key(pid))
 }
 
 /// fork/vfork: the child (`child`, its own thread group) gets a copy of
@@ -17878,12 +20076,15 @@ fn epoll_inst_for(epfd: usize, tgid: u32) -> Option<u64> {
 /// parent's does; the net server does not copy inet and listening sockets,
 /// so their descriptors are dropped from the child's table here. (All three
 /// fork paths go through this one function so none can miss a step.)
-fn fork_dup_tables(parent_pid: u32, child_pid: u32) {
+/// Negative: no memory; the caller gives back what is there (`undo_unborn_child`).
+fn fork_dup_tables(parent_pid: u32, child_pid: u32) -> isize {
     let msg = make_vfs_msg(vfs::VFS_FORK_DUP, &[parent_pid as u64, child_pid as u64]);
-    let _ = vfs::handle(&msg, parent_pid);
+    let r = net_reply_val(&vfs::handle(&msg, parent_pid));
+    if r < 0 { return r; }
     let nmsg = make_vfs_msg(net_server::NET_FORK_DUP, &[parent_pid as u64, child_pid as u64]);
-    let _ = net_server::handle(&nmsg, parent_pid);
-    epoll_fork_dup(parent_pid, child_pid);
+    let r = net_reply_val(&net_server::handle(&nmsg, parent_pid));
+    if r < 0 { return r; }
+    if !epoll_fork_dup(parent_pid, child_pid) { return -12; }
     vfs::exe_pin_inherit(sched::tgid_of(parent_pid), child_pid);
     stdio_flags_fork(sched::tgid_of(parent_pid), child_pid);
     vfs::prune_handles(child_pid, |h| handle_alive(child_pid, h));
@@ -17891,16 +20092,25 @@ fn fork_dup_tables(parent_pid: u32, child_pid: u32) {
     // reference on every handle of the parent's PROCESS, but the child only
     // inherited the fd table of the forking thread (a thread that unshared
     // its table has a different one). Release what the child cannot name.
-    let named = vfs::table_handles(child_pid);
-    for fd in net_server::open_sock_fds(child_pid) {
-        if !named.contains(&fd) {
+    let Some(mut named) = vfs::handle_fds(child_pid) else { return -12 };
+    named.sort_unstable_by_key(|&(_, h)| h);
+    let is_named = |h: usize| named.binary_search_by_key(&h, |&(_, h)| h).is_ok();
+    let mut from = 0;
+    loop {
+        let mut fds = [0usize; 32];
+        let n = net_server::open_sock_fds_from(child_pid, from, &mut fds);
+        if n == 0 { break; }
+        from = fds[n - 1] + 1;
+        for &fd in fds[..n].iter().filter(|&&fd| !is_named(fd)) {
             let m = make_vfs_msg(net_server::NET_CLOSE, &[fd as u64]);
             let _ = net_server::handle(&m, child_pid);
         }
     }
-    let held = { EPOLL_FDS.lock().held_by(child_pid) };
-    for (i, _) in held {
-        if !named.contains(&(EPOLL_FD_BASE + i)) { let _ = epoll_fd_drop(i, child_pid); }
+    let mut from = 0;
+    loop {
+        let Some(i) = EPOLL_FDS.lock().next_held_by(child_pid, from) else { return 0 };
+        if !is_named(EPOLL_FD_BASE + i) { let _ = epoll_fd_drop(i, || child_pid); }
+        from = i + 1;
     }
 }
 
@@ -17914,33 +20124,31 @@ fn ep_key(pid: u32) -> u32 {
 fn ep_cur() -> u32 { vfs::tbl_key(sched::current_tgid()) }
 
 /// The fd table `from` becomes `to`: its epoll holds and instance ownership follow.
-fn epoll_rekey(from: u32, to: u32) {
+/// If `rename` says so; it runs with both epoll locks held (they come before the net server's and the fd tables'). Returns its
+/// answer; None: not now (see `vfs::rekey_table_if`).
+fn epoll_rekey_if(from: u32, to: u32, rename: impl Fn() -> Option<bool>) -> Option<bool> {
     let mut ep = EPOLL_INSTANCES.lock();
     let mut t = EPOLL_FDS.lock();
+    if !rename()? { return Some(false); }
     for e in t.t.iter_mut() { if e.in_use && e.tgid == from { e.tgid = to; } }
     for h in t.extra.iter_mut() { if h.tgid == from { h.tgid = to; } }
     for inst in ep.iter_mut() {
         if inst.in_use && inst.owner_tgid == from { inst.owner_tgid = to; inst.owner_pid = to; }
     }
+    Some(true)
 }
 
 /// Duplicate handle `h` of table `src` into table `dst` (a split fd table:
 /// every descriptor gets its own handle). Returns the new handle.
 fn dup_handle_across(src: u32, dst: u32, h: usize) -> isize {
     if is_epoll_handle(h) {
-        let cx = EPOLL_FDS.lock().held_by(src).iter().any(|&(i, c)| c && EPOLL_FD_BASE + i == h);
-        return epoll_dup_into(h, src, dst, cx);
+        let cx = epoll_fd_index(h).and_then(|i| EPOLL_FDS.lock().held(i, src)) == Some(true);
+        return epoll_dup_into(h, || src, || dst, cx);
     }
-    let cx = net_server::sock_cloexec(src, h);
-    let d = net_server::dup_in(src, h, cx);
-    if d < 0 { return d; }
-    net_server::move_slot(src, d as usize, dst)
+    net_server::dup_across(src, h, dst)
 }
 
-fn epoll_fork_dup(parent: u32, child: u32) {
-    let mut t = EPOLL_FDS.lock();
-    for (i, cloexec) in t.held_by(parent) { t.add_holder(i, child, cloexec); }
-}
+fn epoll_fork_dup(parent: u32, child: u32) -> bool { EPOLL_FDS.lock().fork(parent, child) }
 
 /// fcntl on an epoll fd. Supports the dup commands mio/tokio actually use;
 /// flag commands are accepted as no-ops (epoll fds carry no meaningful
@@ -17950,11 +20158,11 @@ fn epoll_fcntl(epfd: usize, cmd: usize, arg: usize) -> isize {
     const F_GETFD: usize = 1;
     const F_SETFD: usize = 2;
     const F_DUPFD_CLOEXEC: usize = 1030;
-    let tgid = sched::current_tgid();
     let i = match epoll_fd_index(epfd) { Some(i) => i, None => return -9 };
     match cmd {
         F_GETFD | F_SETFD => {
             let mut t = EPOLL_FDS.lock();
+            let tgid = ep_cur();
             let c = match t.held(i, tgid) { Some(c) => c, None => return -9 };
             if cmd == F_SETFD { t.set_cloexec(i, tgid, arg & 1 != 0); 0 } else { c as isize }
         }
@@ -17962,29 +20170,34 @@ fn epoll_fcntl(epfd: usize, cmd: usize, arg: usize) -> isize {
             if arg >= vfs::fd_limit(sched::current_pid()) { return -22; } // EINVAL
             let mut ep = EPOLL_INSTANCES.lock();
             let mut t = EPOLL_FDS.lock();
+            let tgid = ep_cur();
             let inst = match t.inst_for(i, tgid) { Some(s) => s, None => return -9 };
             let Some(e) = ep_at_mut(&mut ep, inst) else { return -9 };
             match t.alloc(inst, tgid, cmd == F_DUPFD_CLOEXEC) {
-                Some(n) => { e.refs += 1; (EPOLL_FD_BASE + n) as isize }
-                None => -24, // EMFILE
+                Ok(n) => { e.refs += 1; (EPOLL_FD_BASE + n) as isize }
+                Err(er) => er,
             }
         }
-        _ => if EPOLL_FDS.lock().held(i, tgid).is_some() { 0 } else { -9 }, // F_GETFL/F_SETFL
+        // F_GETFL/F_SETFL among them
+        _ => {
+            let held = { let t = EPOLL_FDS.lock(); t.held(i, ep_cur()).is_some() };
+            if held { fcntl_rest(cmd) } else { -9 }
+        }
     }
 }
 
 /// A new epoll handle for thread group `dst` on the instance that handle `h`
 /// names in thread group `src` (pidfd_getfd). EBADF unless `src` holds `h`.
 /// The caller gives the new handle a descriptor (or closes it).
-fn epoll_dup_into(h: usize, src: u32, dst: u32, cloexec: bool) -> isize {
+fn epoll_dup_into(h: usize, src: impl FnOnce() -> u32, dst: impl FnOnce() -> u32, cloexec: bool) -> isize {
     let i = match epoll_fd_index(h) { Some(i) => i, None => return -9 };
     let mut ep = EPOLL_INSTANCES.lock();
     let mut t = EPOLL_FDS.lock();
-    let inst = match t.inst_for(i, src) { Some(s) => s, None => return -9 };
+    let inst = match t.inst_for(i, src()) { Some(s) => s, None => return -9 };
     let Some(e) = ep_at_mut(&mut ep, inst) else { return -9 };
-    match t.alloc(inst, dst, cloexec) {
-        Some(n) => { e.refs += 1; (EPOLL_FD_BASE + n) as isize }
-        None => -24, // EMFILE
+    match t.alloc(inst, dst(), cloexec) {
+        Ok(n) => { e.refs += 1; (EPOLL_FD_BASE + n) as isize }
+        Err(er) => er,
     }
 }
 
@@ -17993,9 +20206,16 @@ fn epoll_dup_into(h: usize, src: u32, dst: u32, cloexec: bool) -> isize {
 /// by holder, so without this every EPOLL_CLOEXEC instance survived exec and
 /// held its slot of the global pool until the process exited.
 fn epoll_exec_cloexec(tgid: u32) {
-    let fds: alloc::vec::Vec<usize> = EPOLL_FDS.lock().held_by(tgid).into_iter()
-        .filter(|&(_, c)| c).map(|(i, _)| i).collect();
-    for i in fds { let _ = epoll_fd_drop(i, tgid); }
+    let mut from = 0;
+    loop {
+        let (i, cloexec) = {
+            let t = EPOLL_FDS.lock();
+            let Some(i) = t.next_held_by(tgid, from) else { return };
+            (i, t.held(i, tgid) == Some(true))
+        };
+        if cloexec { let _ = epoll_fd_drop(i, || tgid); }
+        from = i + 1;
+    }
 }
 
 /// First epoll handle (see `vfs::EPOLL_HANDLE_BASE`): above every descriptor
@@ -18089,20 +20309,25 @@ const EPOLL_EVENT_DATA_OFF: usize = 8;
 static EPOLL_INSTANCES: sched::lockwatch::TrackedMutex<alloc::vec::Vec<EpollInstance>, { sched::lockwatch::L_EPOLL }> =
     sched::lockwatch::TrackedMutex::new_typed(alloc::vec::Vec::new());
 
+/// Live epoll instances (for /proc/kobjcount).
+pub fn epoll_live() -> usize { EPOLL_INSTANCES.lock().iter().filter(|e| e.in_use).count() }
+
 /// Close an epoll fd alias: drop its fd entry; release the instance slot
 /// (and all interests with it) when the last alias goes away.
 fn sys_epoll_close(epfd: usize) -> isize {
     match epoll_fd_index(epfd) {
-        Some(i) => epoll_fd_drop(i, ep_cur()),
+        Some(i) => epoll_fd_drop(i, ep_cur),
         None => -9,
     }
 }
 
-/// Drop `tgid`'s copy of epoll fd index `i`; the instance goes with the
+/// Drop the copy of epoll fd index `i` that the table `key()` has (asked under
+/// the locks, see `epoll_rekey_if`); the instance goes with the
 /// last reference to it (every number aliasing it, in every process).
-fn epoll_fd_drop(i: usize, tgid: u32) -> isize {
+fn epoll_fd_drop(i: usize, key: impl FnOnce() -> u32) -> isize {
     let mut ep = EPOLL_INSTANCES.lock();
     let mut t = EPOLL_FDS.lock();
+    let tgid = key();
     match t.drop_holder(i, tgid) {
         None => -9, // EBADF
         Some(usize::MAX) => {
@@ -18112,7 +20337,7 @@ fn epoll_fd_drop(i: usize, tgid: u32) -> isize {
         }
         Some(slot) => {
             ep[slot].refs = ep[slot].refs.saturating_sub(1);
-            if ep[slot].refs == 0 { ep[slot] = EpollInstance::empty(); }
+            if ep[slot].refs == 0 { if ep[slot].waits == 0 { ep_free(&mut ep[slot]); } }
             else if ep[slot].owner_tgid == tgid { epoll_rehome(&mut ep[slot], slot, &t, tgid); }
             epoll_renest(&mut ep[..], &t, EPOLL_FD_BASE + i, slot);
             0
@@ -18164,8 +20389,13 @@ fn epoll_rehome(inst: &mut EpollInstance, slot: usize, t: &EpollFdTable, gone: u
 /// closing its epoll fds would leak instance slots (there are only
 /// MAX_EPOLL_INSTANCES of them for the whole system).
 fn epoll_close_all(tgid: u32) {
-    let held = { EPOLL_FDS.lock().held_by(tgid) };
-    for (i, _) in held { let _ = epoll_fd_drop(i, tgid); }
+    // One at a time: a process also ends when there is no memory for a list.
+    let mut from = 0;
+    loop {
+        let Some(i) = EPOLL_FDS.lock().next_held_by(tgid, from) else { return };
+        let _ = epoll_fd_drop(i, || tgid);
+        from = i + 1;
+    }
 }
 
 /// One serial line per table, the first time a global epoll table runs dry.
@@ -18292,12 +20522,13 @@ fn sys_epoll_create1(flags: usize) -> isize {
     }
     // Owner is the thread group, not the creating thread: the instance must
     // survive its creator thread's exit and be cleaned up with the process.
-    let pid = ep_cur();
     let mut ep = EPOLL_INSTANCES.lock();
     let mut t = EPOLL_FDS.lock();
+    let pid = ep_cur();
     let i = match ep.iter().position(|e| !e.in_use) {
         Some(i) => i,
-        None if ep.len() < MAX_EPOLL_INSTANCES && ep.try_reserve(1).is_ok() => {
+        None if ep.len() < MAX_EPOLL_INSTANCES => {
+            if ep.try_reserve(1).is_err() { return -12; }
             ep.push(EpollInstance::empty());
             ep.len() - 1
         }
@@ -18305,9 +20536,10 @@ fn sys_epoll_create1(flags: usize) -> isize {
     };
     let id = ep_id(i);
     match t.alloc(id, pid, flags & EPOLL_CLOEXEC != 0) {
-        Some(fd_idx) => {
+        Ok(fd_idx) => {
             ep[i] = EpollInstance::empty();
             ep[i].in_use    = true;
+            sched::wakestat::EP_LIVE.fetch_add(1, Ordering::Relaxed);
             ep[i].owner_pid  = pid;
             ep[i].owner_tgid = pid;
             ep[i].refs      = 1;
@@ -18315,7 +20547,8 @@ fn sys_epoll_create1(flags: usize) -> isize {
             drop(t); drop(ep);
             publish_handle(current_pid(), fd_idx + EPOLL_FD_BASE, 0)
         }
-        None => { drop(t); drop(ep); report_epoll_full("fd", MAX_EPOLL_FDS); -23 } // ENFILE: global table
+        Err(-12) => -12,
+        Err(_) => { drop(t); drop(ep); report_epoll_full("fd", MAX_EPOLL_FDS); -23 } // ENFILE: global table
     }
 }
 
@@ -18331,7 +20564,7 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
     // process (real POSIX fd-table semantics) — see the identical comment on
     // sys_epoll_wait's check for the bug this fixes — and by a fork child's
     // copy of the number (`epoll_fork_dup`).
-    let tgid = ep_cur();
+    let tgid = sched::current_tgid();
     // The event is read before EPOLL_INSTANCES is taken, fault-tolerantly: a
     // fault under that lock stalls every epoll caller, and a bad pointer is
     // EFAULT, not a killed caller holding it. (Not necessarily 8-byte
@@ -18580,7 +20813,7 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
     if !validate_user_buf(events_ptr, maxevents * EPOLL_EVENT_SIZE) { return -14; }
 
     // Held by the caller's thread group: its creator, a dup, or a fork copy.
-    let inst = match epoll_inst_for(epfd, ep_cur()) {
+    let inst = match epoll_inst_for(epfd, sched::current_tgid()) {
         Some(s) => s,
         None => return -9, // EBADF
     };
@@ -18622,6 +20855,7 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
         return epoll_wait_ready(pid, epfd, inst, events_ptr, maxevents, infinite, deadline);
     }
     let mut gd_woke = 0u64;
+    let mut hold: Option<EpHold> = None;
     loop {
         let gen0 = poll_gen();
         // ---- PROBE ---- per-interest snapshot: hold EPOLL_INSTANCES only to
@@ -18693,6 +20927,8 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
         // NOT park narrow — poll_mask 0 is immune even to a broadcast wake, a
         // hang. Fall back to broadcast.
         // (`block_on_poll_prepare_set` parks an empty set broadcast.)
+        if hold.is_none() { hold = EpHold::new(inst); }
+        if hold.is_none() { return -9; } // closed before the sleep
         if gd_stats() && (set.mask() == 0 || set.mask() == sched::POLL_TAG_ALL) { gd_inc(K_PARKALL); }
         sched::block_on_poll_prepare_set(if infinite { u64::MAX } else { deadline }, &set);
         if poll_gen() != gen0
@@ -19182,6 +21418,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, inst: u64, events_ptr: usize, maxeven
     let mut woke_ring; // that wake named registrations (else: an unattributed full re-probe)
     let mut last_ring = sched::WakeRing::EMPTY; // that wake's ring (EP_NAMELESS)
     let st = ws::ep_stat(c.inst, sched::current_tgid(), epfd as u32);
+    let mut hold: Option<EpHold> = None;
     loop {
         let gen0 = EPOLL_CTL_GEN.load(Ordering::Acquire);
         let mut dirty = false;
@@ -19398,6 +21635,11 @@ fn epoll_wait_ready(pid: u32, epfd: usize, inst: u64, events_ptr: usize, maxeven
             }
             continue;
         }
+        if hold.is_none() { hold = EpHold::new(inst); }
+        if hold.is_none() { // closed before the sleep: EBADF
+            sched::poll_listen_store(Some(c));
+            return -9;
+        }
         // ---- BLOCK ---- unless a wake is already waiting (one RUN_QUEUE
         // hold, so none falls between the look and the sleep).
         if woke {
@@ -19598,6 +21840,10 @@ fn probe_interest(pid: u32, inst: u64, it: &EpollInterest, depth: u32) -> (u32, 
     };
     let holder = if (it.fd as usize) < net_server::SOCK_FD_BASE { vfs::ofd_holder(owner, it.ofd) }
                  else { net_server::ofd_holder(owner, it.ofd) };
+    // The table got another key meanwhile (`epoll_rekey_if`): look there.
+    if holder.is_none() && ep_at(&EPOLL_INSTANCES.lock(), inst).is_some_and(|e| e.owner_tgid != owner) {
+        return probe_interest(pid, inst, it, depth);
+    }
     match holder {
         Some((t, f)) if f <= u32::MAX as usize => {
             {
@@ -20169,17 +22415,20 @@ fn select_any_ready(pid: u32, nfds: usize, rfds: usize, wfds: usize, efds: usize
 /// (VFS for fd < `net_server::SOCK_FD_BASE`, net otherwise) or, for fd 0-2,
 /// the same evdev/serial/always-writable checks the console already used.
 /// Returns the fd's true POLLIN/POLLOUT/POLLERR/POLLHUP/POLLNVAL state.
-fn poll_fd_state(pid: u32, fd: usize) -> u32 { poll_fd_state_nested(pid, fd, 0) }
+fn poll_fd_state(pid: u32, fd: usize) -> u32 { poll_fd_state_nested(pid, fd, 0, 0) }
 
 /// `poll_fd_state` with the nested-epoll recursion depth threaded through.
 /// `depth` is 0 for a poll/select/epoll_wait interest named directly by
-/// userspace, and one higher for each epoll fd traversed to reach it.
-fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32) -> u32 {
+/// userspace, and one higher for each epoll fd traversed to reach it. `events`: what the caller waits for (0: not known),
+/// for a file system that passes it on; the answer is the whole state.
+fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32, events: u32) -> u32 {
     // An ordinary descriptor: one fd-table pass (`vfs::poll_fd_direct`).
-    if let Some((ev, _, _)) = vfs::poll_fd_direct(pid, fd, 0) { return ev; }
+    if let Some((ev, _, _)) = vfs::poll_fd_direct(pid, fd, 0, events) { return ev; }
     let fd = vfs::resolve_fd(pid, fd);
     const POLLIN:   u32 = 0x0001;
     const POLLOUT:  u32 = 0x0004;
+    const POLLERR:  u32 = 0x0008;
+    const POLLHUP:  u32 = 0x0010;
     const POLLNVAL: u32 = 0x0020;
 
     // A pty end on 0/1/2 — a shell's stdio under a terminal emulator is
@@ -20200,6 +22449,8 @@ fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32) -> u32 {
     let console0 = fd <= 2 && vfs::fd_is_console_stdio(pid, fd);
     let kind0 = if console0 { vfs::vfs_get_node_kind(pid, fd) } else { None };
     let is_vt0 = matches!(kind0, Some(vfs::VnodeKind::DevVt { vt: 0, .. }));
+    // Of a login session that was hung up: Linux hung_up_tty_poll.
+    if console0 && vfs::fd_console_hung(pid, fd) { return POLLIN | POLLOUT | POLLERR | POLLHUP; }
     if fd == 0 && console0 && !is_vt0 {
         return if console_input_pending()
             || evdev_server::has_key_event(0) || crate::serial_has_data() { POLLIN } else { 0 };
@@ -20214,6 +22465,7 @@ fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32) -> u32 {
     // VT-change edge the VFS answers, not console input.
     if fd < net_server::SOCK_FD_BASE && vfs::fd_is_console_stdio(pid, fd)
         && !is_vt0 && vfs::fd_vt_number(pid, fd) != Some(0) {
+        if vfs::fd_console_hung(pid, fd) { return POLLIN | POLLOUT | POLLERR | POLLHUP; }
         return if console_input_pending()
             || evdev_server::has_key_event(0) || crate::serial_has_data() {
             POLLIN | POLLOUT
@@ -20232,7 +22484,7 @@ fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32) -> u32 {
     // `poll_fd()` IS an epoll fd) returned from `dispatch(100ms)` ~4600×/s in
     // the COSMIC panel.
     if is_epoll_handle(fd) {
-        let inst = match epoll_inst_for(fd, ep_key(pid)) { Some(s) => s, None => return POLLNVAL };
+        let inst = match epoll_inst_for(fd, pid) { Some(s) => s, None => return POLLNVAL };
         {
             // Scoped: the lock must be dropped before the recursive probe —
             // epoll_any_ready_nested re-takes it per interest (invariant
@@ -20269,7 +22521,7 @@ fn probe_fd_events_nested(pid: u32, fd: usize, requested: u32, depth: u32) -> u3
     const POLLERR:  u32 = 0x0008;
     const POLLHUP:  u32 = 0x0010;
     const POLLNVAL: u32 = 0x0020;
-    let state = poll_fd_state_nested(pid, fd, depth);
+    let state = poll_fd_state_nested(pid, fd, depth, requested);
     (state & requested) | (state & (POLLERR | POLLHUP | POLLNVAL))
 }
 
@@ -20308,7 +22560,7 @@ fn probe_fd_events_seq_inner(pid: u32, fd: usize, requested: u32, depth: u32, wa
     const POLLNVAL_D: u32 = 0x0020;
     // An ordinary descriptor: one fd-table pass (`vfs::poll_fd_direct`),
     // answered as the VFS_POLL arm at the bottom would.
-    if let Some((state, seq, tag)) = vfs::poll_fd_direct(pid, fd, want_ofd) {
+    if let Some((state, seq, tag)) = vfs::poll_fd_direct(pid, fd, want_ofd, requested) {
         let masked = (state & requested) | (state & (POLLERR_D | POLLHUP_D | POLLNVAL_D));
         return Some((masked, Some(seq), tag));
     }
@@ -20605,7 +22857,7 @@ fn sys_fanotify_mark(fd: usize, flags: usize, mask: usize, dirfd: usize, path_pt
 
 /// name_to_handle_at(dirfd, path, handle, mount_id, flags): the same
 /// FILEID_LEANDROS handle fanotify FID records carry (type 0x4c, 12 bytes:
-/// st_ino u64 + generation 0). Filesystems that cannot be watched: EOPNOTSUPP.
+/// st_ino u64 + generation u32). Filesystems that cannot be watched: EOPNOTSUPP.
 fn sys_name_to_handle_at(dirfd: usize, path_ptr: usize, fh_ptr: usize, mnt_ptr: usize, flags: usize) -> isize {
     const AT_SYMLINK_FOLLOW: usize = 0x400;
     const AT_HANDLE_FID: usize = 0x200;
@@ -20621,13 +22873,21 @@ fn sys_name_to_handle_at(dirfd: usize, path_ptr: usize, fh_ptr: usize, mnt_ptr: 
         else if sched::current_mntns() != 0 { let at = FdPlace::of(d); if at.host.is_none() { return -9; } match fd_object(&at) { Ok(h) => h, Err(e) => return e } }
         else { match fd_host_path(d) { Some(h) => h, None => return -9 } }
     } else {
+        let follow = flags & AT_SYMLINK_FOLLOW != 0;
         let kp = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
-        let kp = if flags & AT_SYMLINK_FOLLOW != 0 { match follow_magic_final(kp) { Ok(p) => p, Err(e) => return e } } else { kp };
-        let kp = match ns_follow_links_ex(kp, flags & AT_SYMLINK_FOLLOW != 0) { Ok(p) => p, Err(e) => return e };
+        // Namespace 0 has no mount tree for `ns_follow_links_ex` to walk: its links are followed name by name here. Not below
+        // /proc, whose links can name a file directly.
+        let plain = sched::current_mntns() == 0 && kp.tree().0 == 0 && !kp.outside && !vfs::alias::under(kp.bytes(), b"/proc");
+        let kp = if plain {
+            match resolve_scoped(dirfd, None, &raw, 0, follow || path_needs_walk(&raw).1).and_then(KPath::from_ns) { Ok(p) => p, Err(e) => return e }
+        } else {
+            let kp = if follow { match follow_magic_final(kp) { Ok(p) => p, Err(e) => return e } } else { kp };
+            match ns_follow_links_ex(kp, follow) { Ok(p) => p, Err(e) => return e }
+        };
         kp.buf[..kp.buf.len() - 1].to_vec()
     };
     let fid = flags & AT_HANDLE_FID != 0;
-    // procfs, devpts, mqueue, fuse: no export operations -> EOPNOTSUPP unless
+    // procfs, devpts, mqueue, overlayfs: no export operations -> EOPNOTSUPP unless
     // AT_HANDLE_FID (identity-only handle).
     // Resolved above: a link that appears now is not followed.
     let was = sched::set_strict_links(true);
@@ -20645,10 +22905,9 @@ fn sys_name_to_handle_at(dirfd: usize, path_ptr: usize, fh_ptr: usize, mnt_ptr: 
 }
 
 /// open_by_handle_at(mount_fd, handle, flags): CAP_DAC_READ_SEARCH; the
-/// owning filesystem finds the inode by number (f2fs, tmpfs; sysfs/cgroup2
-/// through the issued-handle table); ESTALE when the inode is gone or reused,
-/// EOPNOTSUPP on filesystems without export operations (procfs, devpts, mqueue,
-/// fuse). `mount_fd` names the filesystem (its st_dev).
+/// owning filesystem finds the inode by number; ESTALE when the inode is gone
+/// or reused, EOPNOTSUPP on filesystems without export operations (procfs,
+/// devpts, mqueue, overlayfs). `mount_fd` names the filesystem (its st_dev).
 fn sys_open_by_handle_at(mount_fd: usize, fh_ptr: usize, flags: usize) -> isize {
     if !sched::caps::host_capable_of(current_pid(), 2 /*CAP_DAC_READ_SEARCH*/) { return -1; }
     if !validate_user_buf(fh_ptr, 20) { return -14; }
@@ -20656,12 +22915,18 @@ fn sys_open_by_handle_at(mount_fd: usize, fh_ptr: usize, flags: usize) -> isize 
     if nb != 12 || ty != 0x4c { return -22; }
     let ino: u64 = ur(fh_ptr + 8);
     let d = mount_fd as u32 as i32 as isize as usize;
-    let mp = if d == AT_FDCWD { match resolve_ns(b".").and_then(KPath::from_ns) { Ok(k) => k.buf[..k.buf.len() - 1].to_vec(), Err(e) => return e } }
+    let mut cwd = None;
+    let mp = if d == AT_FDCWD { match resolve_ns(b".").and_then(KPath::from_ns) { Ok(k) => cwd.insert(k).bytes().to_vec(), Err(e) => return e } }
              else { match fd_host_path(d) { Some(h) => h, None => return -9 } };
     let gen: u32 = ur(fh_ptr + 16);
     if vfs::fh_fs(&mp) == vfs::FhFs::NoExport { return -95; }
     match vfs::fh_lookup(&mp, vfs::fh_dev(&mp), ino, gen) {
-        Some(p) => { let kp = KPath::raw(&p); vfs_open_resolved(kp.ptr(), open_flags_from_user(flags), 0) }
+        Some(p) => {
+            // As on Linux the file is opened on the mount that `mount_fd` names.
+            let mut kp = KPath::raw(&p);
+            kp.set_via(if d == AT_FDCWD { cwd.and_then(|c| c.mnt()) } else { FdPlace::of(d).via(sched::current_mntns(), None) });
+            vfs_open_resolved(kp.ptr(), open_flags_from_user(flags), 0)
+        }
         None => -116,
     }
 }
@@ -20676,6 +22941,18 @@ fn sys_inotify_rm_watch(fd: usize, wd: usize) -> isize {
 
 /// memfd_create(name_ptr, flags) → writable anonymous fd backed by a TmpFile.
 fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
+    const MFD_NOEXEC_SEAL: usize = 8;
+    const MFD_EXEC: usize = 0x10;
+    // MFD_CLOEXEC, MFD_ALLOW_SEALING, MFD_HUGETLB (ordinary pages here) with its size field.
+    const MFD_KNOWN: usize = 1 | 2 | 4 | MFD_NOEXEC_SEAL | MFD_EXEC | 0x3f << 26;
+    let flags = flags as u32 as usize;
+    if flags & !MFD_KNOWN != 0 || flags & 4 == 0 && flags >> 26 != 0 { return -22; }
+    if flags & (MFD_NOEXEC_SEAL | MFD_EXEC) == MFD_NOEXEC_SEAL | MFD_EXEC { return -22; }
+    // MFD_NOEXEC_SEAL: not executable, and sealed so that it stays that way.
+    let noexec = flags & MFD_NOEXEC_SEAL != 0;
+    let mode = if noexec { 0o666u64 } else { 0o777 };
+    const F_SEAL_EXEC: u32 = 0x20;
+    let seals = if noexec { F_SEAL_EXEC } else { 0 };
     vfs::exe_pin_gc(0); // release memfd-exe pins of tasks that moved on
     // A memfd must be a DISTINCT anonymous inode every call, even when two calls
     // pass identical names (Linux semantics — the name is only a debug label).
@@ -20711,10 +22988,10 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
         const O_TMPFILE_RDWR: u64 = 0o20200000 | 0x2; // __O_TMPFILE | O_DIRECTORY | O_RDWR
         let mut p = [0u8; 40];
         p[..root.len()].copy_from_slice(root.as_bytes());
-        let msg = make_vfs_msg(vfs::VFS_OPEN, &[p.as_ptr() as u64, O_TMPFILE_RDWR, 0o777u64]);
+        let msg = make_vfs_msg(vfs::VFS_OPEN, &[p.as_ptr() as u64, O_TMPFILE_RDWR, mode]);
         let fd = vfs_reply_val(&vfs::handle(&msg, pid));
         if fd >= 0 {
-            vfs::mark_memfd(pid, fd as usize, &name[..name.len().min(32)]);
+            vfs::mark_memfd(pid, fd as usize, &name[..name.len().min(32)], b"", seals);
             if flags & 1 != 0 { let _ = sys_fcntl(fd_handle(fd as usize), 2 /*F_SETFD*/, 1); } // MFD_CLOEXEC
             return fd;
         }
@@ -20737,14 +23014,13 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
             while v > 0 && d < 20 { digits[d] = b'0' + (v % 10) as u8; d += 1; v /= 10; }
             for i in (0..d).rev() { if plen < 79 { path[plen] = digits[i]; plen += 1; } }
         }
-        let _ = plen;
         let msg = make_vfs_msg(vfs::VFS_OPEN, &[
             path.as_ptr() as u64,
             O_RDWR | O_CREAT | O_EXCL, // fresh inode; O_EXCL guarantees empty, so
                                        // no O_TRUNC (which a sealed reopen would
                                        // reject). O_RDWR keeps the wl_shm
                                        // read()-coherence path legal (K1).
-            0o777u64, // Linux memfd inodes are 0777 (exec of a memfd needs x)
+            mode, // Linux memfd inodes are 0777 (exec of a memfd needs x)
         ]);
         let fd = vfs_reply_val(&vfs::handle(&msg, pid));
         if fd == EEXIST {
@@ -20754,7 +23030,7 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
         if fd >= 0 {
             // Mark the inode as a memfd: creates an empty seal-capable VMO so the
             // file is genuinely shareable and F_ADD_SEALS/F_GET_SEALS are honored.
-            vfs::mark_memfd(pid, fd as usize, &name[..name.len().min(32)]);
+            vfs::mark_memfd(pid, fd as usize, &name[..name.len().min(32)], &path[b"/tmp/".len()..plen], seals);
             if flags & 1 != 0 { let _ = sys_fcntl(fd_handle(fd as usize), 2 /*F_SETFD*/, 1); } // MFD_CLOEXEC
             // [GAP2] Name the memfd, its owner pid and its tmpfs slot, so every
             // later [G2*] line can be attributed to a process and a pool. Also
@@ -20802,13 +23078,17 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
 }
 
 fn sys_timerfd_create(clockid: usize, flags: usize) -> isize {
-    // CLOCK_REALTIME or CLOCK_MONOTONIC (Linux also takes BOOTTIME and the
-    // _ALARM variants; nothing here suspends, so BOOTTIME is MONOTONIC).
-    let clockid = match clockid {
-        CLOCK_REALTIME => CLOCK_REALTIME,
-        CLOCK_MONOTONIC | CLOCK_BOOTTIME => CLOCK_MONOTONIC,
+    // The _ALARM variants (8, 9) run on their clock but do not wake the machine.
+    let clockid = match clockid as i32 {
+        8 | 9 if !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) => return -1, // EPERM
+        0 | 8 => CLOCK_REALTIME,
+        1 => CLOCK_MONOTONIC,
+        7 | 9 => CLOCK_BOOTTIME,
         _ => return -22, // EINVAL
     };
+    const TFD_NONBLOCK: u32 = 0x800;
+    const TFD_CLOEXEC: u32 = 0x80000;
+    if flags as u32 & !(TFD_NONBLOCK | TFD_CLOEXEC) != 0 { return -22; }
     let pid = current_pid();
     // flags carries TFD_NONBLOCK/TFD_CLOEXEC (== O_NONBLOCK/O_CLOEXEC). It MUST
     // be recorded on the fd: the `polling` crate (calloop's poller) creates its
@@ -21019,27 +23299,26 @@ fn select_wait(nfds: usize, rfds: usize, wfds: usize, efds: usize, deadline: u64
 /// what cosmic-config/atomicwrites does for every state write; ignoring the
 /// dirfds resolved those names against the cwd and answered ENOENT).
 ///
-/// RENAMEAT2 flag support: RENAME_NOREPLACE passes through to the filesystem;
-/// RENAME_EXCHANGE / RENAME_WHITEOUT answer EINVAL, which is exactly what
-/// Linux reports for a filesystem without support — callers (rustix,
-/// atomicwrites) treat that as "fall back to plain rename".
+/// The filesystem decides which of the renameat2 flags it has (EXCHANGE: memfs, f2fs, fuse; WHITEOUT: memfs, fuse) and
+/// answers EINVAL to the others, like Linux: callers (rustix, atomicwrites) treat that as "fall back to plain rename".
 fn sys_renameat(olddirfd: usize, old_path_ptr: usize,
                 newdirfd: usize, new_path_ptr: usize, flags: usize) -> isize {
-    const RENAME_NOREPLACE: usize = 1;
+    // NOREPLACE (1) | EXCHANGE (2) | WHITEOUT (4); EXCHANGE goes with neither of the others.
+    if flags & !7 != 0 || (flags & 2 != 0 && flags & 5 != 0) { return -22; } // EINVAL
     let old = match resolve_at_path_ex(olddirfd, old_path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
     let new = match resolve_at_path_ex(newdirfd, new_path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
-    // A destination spelled with a trailing slash names a directory: a source that is not one (a symlink included,
-    // it is not followed) is ENOTDIR, before anything is renamed (the slash is gone from the resolved path).
-    if let Ok(nraw) = copy_user_path(new_path_ptr) {
-        if nraw.len() > 1 && nraw.last() == Some(&b'/') {
-            if let Ok((m, _)) = ns_lstat(old.ns_bytes()) {
+    if old.other_root || new.other_root { return -16; } // EBUSY
+    // A name spelled with a trailing slash is that of a directory: a file that is not one (a symlink included, it is not
+    // followed) is ENOTDIR, before anything is renamed (the slash is gone from the resolved path). It is the file that has
+    // the name, or, for the new name of a plain rename, the one that gets it.
+    for (ptr, file) in [(old_path_ptr, &old), (new_path_ptr, if flags & 2 != 0 { &new } else { &old })] {
+        let Ok(raw) = copy_user_path(ptr) else { continue };
+        if raw.len() > 1 && raw.last() == Some(&b'/') {
+            if let Ok((m, _)) = ns_lstat(file.ns_bytes()) {
                 if m & 0o170000 != 0o040000 { return -20; }
             }
         }
     }
-    // EXCHANGE (2) / WHITEOUT (4) only where the filesystem implements them (memfs); EINVAL elsewhere.
-    let extra_ok = flags & !(RENAME_NOREPLACE | 6) == 0 && memfs_server::covers(old.bytes()) && memfs_server::covers(new.bytes());
-    if flags & !RENAME_NOREPLACE != 0 && !extra_ok { return -22; } // EINVAL
     let pid = current_pid();
     let msg = make_vfs_msg(vfs::VFS_RENAME,
                            &[old.ptr() as u64, new.ptr() as u64, flags as u64]);
@@ -21050,10 +23329,15 @@ fn sys_renameat(olddirfd: usize, old_path_ptr: usize,
 fn sys_truncate(path_ptr: usize, length: usize) -> isize {
     let path = match resolve_user_path(path_ptr) { Ok(p) => p, Err(e) => return e };
     let pid = current_pid();
+    let own = proc_own_file_fd(path.ns_bytes());
+    let path = if own.is_some() { match follow_magic_final_open(path) { Ok(p) => p, Err(e) => return e } } else { path };
     // truncate(2) of a FIFO is EINVAL (Linux); opening it O_RDWR would register both ends on it.
     {
         let mut st = [0u8; STAT_SIZE];
-        let smsg = make_vfs_msg(vfs::VFS_STAT, &[path.ptr() as u64, st.as_mut_ptr() as u64]);
+        let smsg = match own {
+            Some(h) => make_vfs_msg(vfs::VFS_FSTAT, &[h as u64, st.as_mut_ptr() as u64]),
+            None => make_vfs_msg(vfs::VFS_STAT, &[path.ptr() as u64, st.as_mut_ptr() as u64]),
+        };
         if vfs_reply_val(&vfs::handle(&smsg, pid)) >= 0 && vfs::read_stat_mode(st.as_ptr() as usize) & 0o170000 == 0o010000 {
             return -22; // EINVAL
         }
@@ -21062,7 +23346,7 @@ fn sys_truncate(path_ptr: usize, length: usize) -> isize {
     let fd = vfs_reply_val(&vfs::handle(&omsg, pid));
     if fd < 0 { return fd; }
     let r = sys_ftruncate(fd as usize, length);
-    let cmsg = make_vfs_msg(vfs::VFS_CLOSE, &[fd as u64]);
+    let cmsg = make_vfs_msg(vfs::VFS_CLOSE, &[fd as u64, 1 /* internal */]);
     let _ = vfs::handle(&cmsg, pid);
     r
 }
@@ -21082,7 +23366,8 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
     use fscore::range as rg;
     let pid = current_pid();
     if flags != 0 { return -22; }
-    if fd_in >= net_server::SOCK_FD_BASE || fd_out >= net_server::SOCK_FD_BASE { return -22; }
+    // Negative, or a raw handle number: no descriptor.
+    if fd_in >= net_server::SOCK_FD_BASE || fd_out >= net_server::SOCK_FD_BASE { return -9; }
     let (fin, fout) = (vfs::fd_ref(pid, fd_in), vfs::fd_ref(pid, fd_out));
     let (fi, fo) = match (vfs::copy_facts_on(&fin), vfs::copy_facts_on(&fout)) {
         (Some(a), Some(b)) => (a, b),
@@ -21147,7 +23432,7 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
         if r == 0 { break; }
         let mut put = 0usize;
         while put < r as usize {
-            let w = pwrite_at(pid, fd_out, &fout, bp + put, r as usize - put, (off_out as u64 + done + put as u64) as usize, 0);
+            let w = pwrite_at(pid, fd_out, &fout, bp + put, r as usize - put, (off_out as u64 + done + put as u64) as usize, 0, false);
             if w <= 0 {
                 if done + put as u64 == 0 { return if w < 0 { w } else { -5 }; }
                 break;
@@ -21210,6 +23495,10 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
         return -22; // EINVAL
     }
 
+    // Linux copies to no file that is open for appending: EINVAL, and the caller
+    // goes on with read and write.
+    if fout.open_flags() & 0o2000 != 0 && fout.open_flags() & 3 != 0 { return -22; }
+
     // ── Console endpoints ─────────────────────────────────────────────────────
     // VFS's alloc_fd deliberately never hands out fds 0-2, so *any* VFS_READ /
     // VFS_WRITE naming one answers EBADF. sys_read/sys_write dodge that with a
@@ -21247,7 +23536,7 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
         pos = off as u64;
     }
     if out_console {
-        let jc = tty_server::console_write_check();
+        let jc = console_out_gate(pid, out_fd);
         if jc != 0 { return jc; }
     }
 
@@ -21259,6 +23548,7 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
     let mut err: isize = 0;
     const KILL_CHECK: usize = 256 * 1024; // the check takes the run queue lock and looks at every task
     let mut check = KILL_CHECK;
+    let out_gen = if out_console { vfs::fd_console_gen(pid, out_fd) } else { 0 };
 
     while transferred < count {
         // A SIGKILL ends a long copy between chunks: the process cannot end before the two files are let go.
@@ -21284,13 +23574,19 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
             // Per chunk, not per transfer: the source (a pipe, a socket) may
             // block, and must not do so holding the tty's write lock.
             match if transferred > 0 && tty_interrupted() { Err(ERESTARTSYS) } else { console_write_lock(pid, out_fd) } {
+                Ok(_wl) if tty_server::console_hung(out_gen) => -5, // hung up while the source blocked
                 Ok(_wl) => { console_write_user(&buf[..n as usize]); n }
                 Err(e) => e,
             }
         } else {
-            let wmsg = make_vfs_msg(vfs::VFS_WRITE,
-                &[out_fd as u64, buf_ptr as u64, n as u64]);
-            match vfs::fd_pos_lock_on(pid, out_fd, fout) { Ok(_pos) => vfs_reply_val(&vfs::handle_held(&wmsg, pid, fout)), Err(e) => e }
+            match vfs::fd_pos_lock_on(pid, out_fd, fout) {
+                Ok(pos) => {
+                    let _append = append_lock_for(&pos).map(|m| m.lock()); // O_APPEND was set after the check above
+                    let wmsg = make_vfs_msg(vfs::VFS_WRITE, &[out_fd as u64, buf_ptr as u64, n as u64, pos.append_arg()]);
+                    vfs_reply_val(&vfs::handle_held(&wmsg, pid, fout))
+                }
+                Err(e) => e,
+            }
         };
         // What was read but not written goes back: a retry (EAGAIN, or the
         // restart after ERESTARTSYS) must not skip it. (Positional reads
@@ -21333,9 +23629,11 @@ fn splice_write_out(pid: u32, fd: usize, buf: &[u8]) -> isize {
 fn splice_write_once(pid: u32, fd: usize, buf: &[u8]) -> isize {
     if (matches!(fd, 1 | 2) && !vfs::fd_redirected(pid, fd))
         || (fd < net_server::SOCK_FD_BASE && vfs::fd_console_may(pid, fd, true)) {
-        let jc = tty_server::console_write_check();
+        let jc = console_out_gate(pid, fd);
         if jc != 0 { return jc; }
         let _wl = match console_write_lock(pid, fd) { Ok(g) => g, Err(e) => return e };
+        // The lock may have been waited for.
+        if vfs::fd_console_hung(pid, fd) { return -5; }
         console_write_user(buf);
         return buf.len() as isize;
     }
@@ -21346,8 +23644,9 @@ fn splice_write_once(pid: u32, fd: usize, buf: &[u8]) -> isize {
         || net_reply_val(&net_server::handle(&msg, pid)));
     }
     if fd >= EPOLL_FD_BASE { return -22; }
-    let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, ptr, buf.len() as u64]);
     let (file, nonblock) = match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e };
+    let _append = append_lock_for(&file).map(|m| m.lock()); // O_APPEND was set after the check in sys_splice
+    let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, ptr, buf.len() as u64, file.append_arg()]);
     let r = block_until_ready(nonblock,
         || vfs_reply_val(&vfs::handle_held(&msg, pid, &file)),
         || vfs_block_hint(pid, fd, &file, true));
@@ -21418,11 +23717,13 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
         return -29;
     }
     if len == 0 { return 0; }
+    // As on Linux nothing but a pipe takes a splice when it is open for appending.
+    if pout.is_none() && fd_out < net_server::SOCK_FD_BASE && vfs::fd_flags(pid, fd_out).map_or(false, |f| f & 0o2000 != 0 && f & 3 != 0) { return -22; }
     let len = len.min(SPLICE_CHUNK);
     let pipe_nonblock = |fd: usize| flags & SPLICE_F_NONBLOCK != 0 || vfs::fd_nonblock(pid, fd);
     // Read end waits for data (PIPE), write end for space (PIPE_WR).
-    let tag = |ring: usize| sched::poll_tag(sched::poll_class::PIPE, ring as u32);
-    let wtag = |ring: usize| sched::poll_tag(sched::poll_class::PIPE_WR, ring as u32);
+    let tag = |ring: vfs::RingId| sched::poll_tag(sched::poll_class::PIPE, ring.index() as u32);
+    let wtag = |ring: vfs::RingId| sched::poll_tag(sched::poll_class::PIPE_WR, ring.index() as u32);
 
     let r = match (pin, pout) {
         (Some((rin, _)), Some((rout, _))) => {
@@ -21471,12 +23772,12 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
             }
         }
         (Some((rin, _)), None) => {
-            // pipe -> file/socket/console: peek, write, then consume what the
+            // pipe -> file/socket/console: take, write, then tell what the
             // destination took, so a short or failed write loses nothing.
             let nonblock = pipe_nonblock(fd_in);
             let Some(mut kbuf) = try_zeroed(len) else { return -12 };
             loop {
-                let n = match vfs::pipe_peek(rin, kbuf.as_mut_ptr(), len) {
+                let n = match vfs::pipe_take(rin, kbuf.as_mut_ptr(), len) {
                     Ok(0) => break 0,
                     Ok(n) => n,
                     Err(-11) if !nonblock => {
@@ -21487,11 +23788,11 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
                     Err(e) => break e as isize,
                 };
                 let w = match oout {
-                    Some(off) => pwrite_at(pid, fd_out, &vfs::fd_ref(pid, fd_out), kbuf.as_ptr() as usize, n, off as usize, 0),
+                    Some(off) => pwrite_at(pid, fd_out, &vfs::fd_ref(pid, fd_out), kbuf.as_ptr() as usize, n, off as usize, 0, false),
                     None => splice_write_out(pid, fd_out, &kbuf[..n]),
                 };
+                vfs::pipe_taken(rin, w.max(0) as usize);
                 if w < 0 { break if w == -11 { SPLICE_OTHER_EAGAIN } else { w }; }
-                vfs::pipe_consume(rin, w as usize);
                 if let Some(o) = oout.as_mut() { *o += w as u64; }
                 break w;
             }
@@ -21518,7 +23819,7 @@ fn sys_tee(fd_in: usize, fd_out: usize, len: usize, flags: usize) -> isize {
     };
     if len == 0 { return 0; }
     let nonblock = flags & SPLICE_F_NONBLOCK != 0 || vfs::fd_nonblock(pid, fd_in) || vfs::fd_nonblock(pid, fd_out);
-    let mask = sched::poll_tag(sched::poll_class::PIPE, rin as u32) | sched::poll_tag(sched::poll_class::PIPE_WR, rout as u32);
+    let mask = sched::poll_tag(sched::poll_class::PIPE, rin.index() as u32) | sched::poll_tag(sched::poll_class::PIPE_WR, rout.index() as u32);
     loop {
         match vfs::pipe_to_pipe(rin, rout, len.min(SPLICE_CHUNK), true) {
             Ok(n) => return n as isize,
@@ -21532,15 +23833,48 @@ fn sys_tee(fd_in: usize, fd_out: usize, len: usize, flags: usize) -> isize {
 }
 
 /// vmsplice(fd, iov, nr_segs, flags): user memory into a pipe's write end,
-/// or out of its read end. No page gifting here — it is a writev/readv on
-/// the pipe, with SPLICE_F_NONBLOCK answered up front.
+/// or out of its read end. No page gifting here: the bytes are copied. As on
+/// Linux it waits only until it can move something, and moves what fits (or
+/// what is there).
 fn sys_vmsplice(fd: usize, iov: usize, nr_segs: usize, flags: usize) -> isize {
     if flags & !SPLICE_F_ALL != 0 { return -22; }
     let pid = current_pid();
-    let (ring, is_write) = match vfs::pipe_end_of(pid, fd) { Some(p) => p, None => return -9 };
-    if nr_segs == 0 { return 0; }
-    if flags & SPLICE_F_NONBLOCK != 0 && !vfs::pipe_ready(ring, is_write) { return -11; }
-    if is_write { sys_writev(fd, iov, nr_segs) } else { sys_readv(fd, iov, nr_segs) }
+    let (ring, is_write, nonblock) = {
+        let f = vfs::fd_ref(pid, fd); // the number is looked up once
+        match f.kind() {
+            Some(vfs::VnodeKind::Pipe { ring, is_write, .. }) => (ring, is_write, (flags & SPLICE_F_NONBLOCK | f.open_flags() as usize & 0o4000) != 0),
+            _ => return -9,
+        }
+    };
+    let e = check_iov(iov, nr_segs);
+    if e != 0 { return e; }
+    let class = if is_write { sched::poll_class::PIPE_WR } else { sched::poll_class::PIPE };
+    let mut done = 0usize;
+    let r = 'segs: {
+        for i in 0..nr_segs {
+            let (base, len) = iov_at(iov, i);
+            let (mut at, len) = (0, iov_budget(len, done));
+            if len != 0 && !validate_user_buf(base, len) { break 'segs -14; }
+            while at < len {
+                let r = if is_write {
+                    vfs::pipe_space(ring).and_then(|n| if n == 0 { Err(-11) } else { vfs::pipe_write(ring, base + at, n.min(len - at)) })
+                } else { vfs::pipe_read(ring, base + at, len - at) };
+                match r {
+                    Ok(0) => break 'segs 0,
+                    Ok(n) => { at += n; done += n; }
+                    Err(-11) if done == 0 && !nonblock => {
+                        let e = splice_park(sched::poll_tag(class, ring.index() as u32), || vfs::pipe_ready(ring, is_write));
+                        if e != 0 { break 'segs e; }
+                    }
+                    Err(e) => break 'segs e as isize,
+                }
+            }
+        }
+        0
+    };
+    if done > 0 { return done as isize; }
+    if r == -32 { let _ = sched::deliver_signal(pid, 13, sched::task::SigInfo::KERNEL); } // SIGPIPE
+    r
 }
 
 // ── pidfd ─────────────────────────────────────────────────────────────────────
@@ -21573,15 +23907,22 @@ fn sys_setns(fd: usize, nstype: usize) -> isize {
     let me = current_pid();
     let alone = sched::thread_count(sched::current_tgid()) <= 1;
     let chrooted = sched::current_root_arc().is_some();
-    match vfs::nsfd_target(me, fd) {
-        Ok((kind, id)) => return sched::ns::setns_fd(kind as usize, id, nstype, alone, chrooted),
-        Err(-9) => return -9,
-        Err(_) => {}
-    }
-    match vfs::pidfd_target(me, fd) {
-        Ok(tgid) => sched::ns::setns_pid(tgid, nstype, alone, chrooted),
-        Err(e) => e as isize,
-    }
+    let undo = match vfs::sysvipc::sem::leave_place() { Ok(p) => p, Err(e) => return e };
+    let ipcns = sched::ns::ipcns_of(me);
+    let r = match vfs::nsfd_target(me, fd) {
+        Ok(t) => sched::ns::setns_fd(t.kind as usize, t.id(), nstype, alone, chrooted),
+        Err(-9) => -9,
+        Err(_) => match vfs::pidfd_target(me, fd) {
+            Ok((tgid, start)) => match sched::ProcessHold::take(tgid, start) {
+                Ok(h) => sched::ns::setns_pid(h.pid(), nstype, alone, chrooted),
+                Err(e) => e,
+            },
+            Err(e) => e as isize,
+        },
+    };
+    // The undo list names semaphores of the namespace that was left.
+    if sched::ns::ipcns_of(me) != ipcns { vfs::sysvipc::sem::leave(undo, alone); }
+    r
 }
 
 /// pidfd_send_signal(pidfd, sig, info, flags): kill(2) / rt_sigqueueinfo(2)
@@ -21590,8 +23931,17 @@ fn sys_setns(fd: usize, nstype: usize) -> isize {
 /// signal; ESRCH once it has been reaped.
 fn sys_pidfd_send_signal(pidfd: usize, sig: usize, info: usize, flags: usize) -> isize {
     if flags != 0 { return -22; }
-    let pid = match vfs::pidfd_target(current_pid(), pidfd) { Ok(p) => p, Err(e) => return e as isize };
+    let (pid, start) = match vfs::pidfd_target(current_pid(), pidfd) { Ok(p) => p, Err(e) => return e as isize };
     if sig > 64 { return -22; }
+    // Before the hold, which must not wait for a page of the caller.
+    let raw = if info == 0 { None } else {
+        match read_siginfo(info) {
+            Ok(r) if i32::from_le_bytes([r[0], r[1], r[2], r[3]]) as usize != sig => return -22,
+            Ok(r) => Some(r),
+            Err(e) => return e,
+        }
+    };
+    let _hold = match sched::ProcessHold::take(pid, start) { Ok(h) => h, Err(e) => return e };
     match sched::process_exit_state(pid) {
         (_, true) => return -3,    // ESRCH: reaped
         (true, false) => return 0, // zombie: nothing left to signal
@@ -21601,11 +23951,9 @@ fn sys_pidfd_send_signal(pidfd: usize, sig: usize, info: usize, flags: usize) ->
     // namespace; the pidfd holds a kernel pid. Not visible from here: ESRCH.
     let pid = sched::pidns::out(pid);
     if pid == 0 { return -3; }
-    if info == 0 { return sys_kill(pid as usize, sig); }
-    match sched::uaccess::read_user::<i32>(info) {
-        Some(signo) if signo as usize != sig => -22,
-        Some(_) => sys_rt_sigqueueinfo(None, pid as usize, sig, info),
-        None => -14,
+    match raw {
+        None => sys_kill(pid as usize, sig),
+        Some(raw) => queue_siginfo(None, pid as usize, sig, &raw),
     }
 }
 
@@ -21615,22 +23963,33 @@ fn sys_pidfd_send_signal(pidfd: usize, sig: usize, info: usize, flags: usize) ->
 /// (`sched::cred::ptrace_attach_check`).
 fn sys_pidfd_getfd(pidfd: usize, targetfd: usize, flags: usize) -> isize {
     if flags != 0 { return -22; }
-    let pid = match vfs::pidfd_target(current_pid(), pidfd) { Ok(p) => p, Err(e) => return e as isize };
+    let (pid, start) = match vfs::pidfd_target(current_pid(), pidfd) { Ok(p) => p, Err(e) => return e as isize };
+    let _hold = match sched::ProcessHold::take(pid, start) { Ok(h) => h, Err(e) => return e };
     if sched::process_exit_state(pid).1 { return -3; }
-    let r = sched::cred::ptrace_attach_check(pid);
-    if r != 0 { return r; }
-    // `targetfd` is a descriptor of the target's table. An epoll fd there is
-    // a handle entry naming an instance: give the caller its own handle on
-    // that instance, then a descriptor for it. Sockets and every VFS kind go
-    // as an SCM_RIGHTS transfer (which resolves a socket descriptor itself).
-    let h = vfs::resolve_user_fd(pid, targetfd);
-    if is_epoll_handle(h) {
-        let me = current_pid();
-        let d = epoll_dup_into(h, pid, sched::current_tgid(), true);
-        if d < 0 { return d; }
-        return publish_handle(me, d as usize, 0);
+    // The check and the descriptor must belong to the same image of the target. An execve moves the generation before the new
+    // image runs: both again then (Linux holds exec_update_lock).
+    loop {
+        let Some(seq) = sched::exec_seq_settled(pid) else { return -4 };
+        let r = sched::cred::ptrace_attach_check(pid);
+        if r != 0 { return r; }
+        let same = || sched::exec_seq(pid) == seq;
+        // `targetfd` is a descriptor of the target's table. An epoll fd there is
+        // a handle entry naming an instance: give the caller its own handle on
+        // that instance, then a descriptor for it. Sockets and every VFS kind go
+        // as an SCM_RIGHTS transfer (which resolves a socket descriptor itself).
+        let h = vfs::resolve_user_fd(pid, targetfd);
+        if is_epoll_handle(h) {
+            let me = current_pid();
+            let d = epoll_dup_into(h, || ep_key(pid), ep_cur, true);
+            if !same() {
+                if d >= 0 { close_handle(me, d as usize, true); }
+                continue;
+            }
+            if d < 0 { return d; }
+            return publish_handle(me, d as usize, 0);
+        }
+        if let Some(r) = net_server::dup_fd_across(pid, targetfd, sched::current_tgid(), same) { return r; }
     }
-    net_server::dup_fd_across(pid, targetfd, sched::current_tgid())
 }
 
 /// sys_setitimer(which, new_ptr, old_ptr) — set an interval timer:
@@ -21952,6 +24311,9 @@ fn do_clone(req: CloneReq, frame_ptr: usize) -> isize {
     let flags = req.flags;
     // A pidfd names a process; thread pidfds (PIDFD_THREAD) are not offered.
     if flags & CLONE_PIDFD != 0 && flags & CLONE_THREAD != 0 { return -22; }
+    // As for ARCH_SET_FS: loading a non-canonical FS base would fault in the context switch to the child.
+    #[cfg(target_arch = "x86_64")]
+    if flags & CLONE_SETTLS != 0 && req.tls >= 0x0000_8000_0000_0000 { return -1; } // EPERM
     // Linux's copy_process consistency rules.
     if flags & CLONE_THREAD != 0 && flags & CLONE_SIGHAND == 0 { return -22; }
     if flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0 { return -22; }
@@ -21978,6 +24340,8 @@ fn do_clone(req: CloneReq, frame_ptr: usize) -> isize {
     if flags & (CLONE_THREAD | CLONE_PARENT) != 0 && cur_pidns_child != cur_pidns { return -22; }
     if flags & CLONE_PARENT != 0 && cur_pidns != 0 && sched::pidns::self_v(sched::current_tgid()) == 1 { return -22; }
     if req.set_tid.is_some() && cur_pidns_child != 0 { return -22; }
+    // The SEM_UNDO list names semaphores of the parent's namespace.
+    if flags & CLONE_NEWIPC != 0 && flags & CLONE_SYSVSEM != 0 { return -22; }
     // NEWNET/NEWIPC: need CAP_SYS_ADMIN in the (possibly new) user namespace;
     // a thread or a shared-VM child cannot get its own.
     if flags & (CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS) != 0 {
@@ -22060,14 +24424,16 @@ fn do_clone(req: CloneReq, frame_ptr: usize) -> isize {
 fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -> isize {
     let CloneReq { flags, stack: child_stack, ptid, ctid, tls, .. } = *req;
 
-    // The tid words are stored through the VMA tables inside clone_thread
-    // (no user access under RUN_QUEUE), which cannot fault a lazy page in.
-    // Make them resident here, with no lock held. musl's `&new->tid` shares
-    // a page with the `struct pthread` it has just initialised, so this is
-    // normally a no-op, but a pointer into an untouched mapping would
-    // otherwise be silently skipped.
+    // The tid words are stored under RUN_QUEUE, where no page can be brought
+    // in (`TidWords` in sched::clone lets go of the lock for that). Make them
+    // resident here, with no lock held: normally a no-op, as musl's
+    // `&new->tid` shares a page with the `struct pthread` it has just
+    // initialised.
     if flags & CLONE_PARENT_SETTID != 0 { prefault_user(ptid, 4); }
     if flags & CLONE_CHILD_SETTID  != 0 { prefault_user(ctid, 4); }
+
+    // The child's SEM_UNDO list, if it is not simply that of its process.
+    let mut undo = match vfs::sysvipc::sem::clone_place(flags & CLONE_THREAD != 0, flags & CLONE_SYSVSEM != 0) { Ok(p) => p, Err(e) => return e };
 
     // The child got a copy of the parent's fd table, placeholder pidfd
     // included; Linux installs the pidfd after copying the table, so the
@@ -22086,9 +24452,10 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
         // A vfork-style child gets its own fd table (below): EAGAIN up front
         // when the vfs pool has none left, as for fork.
         if flags & CLONE_THREAD == 0 && !vfs::fd_table_slot_free() { return -11; }
-        let mut child = 0u32;
-        let mut threaded = 0u32;
         let ret = clone_thread(flags, req.set_tid, child_stack, tls, ptid, ctid, frame_ptr, req.mntns, |child_pid| {
+            if let Some(mut p) = undo.take() {
+                p.give(child_pid, if flags & CLONE_THREAD != 0 { parent_pid } else { child_pid });
+            }
             // Real CLONE_THREAD siblings (pthread_create) share the leader's
             // tgid and, today, have no fd table of their own at all — every
             // VFS call from such a thread already resolves fds by its own
@@ -22103,24 +24470,23 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
             // first fd syscall — VFS_FORK_DUP is exactly fork_current's own
             // fix for the identical fork() case (see the FORK arm above).
             if flags & CLONE_THREAD == 0 {
-                child = child_pid;
                 if flags & CLONE_FILES != 0 && fd_share_with(parent_pid, child_pid) {
                     vfs::fd_table_shared(parent_pid);
                     stdio_flags_fork(sched::tgid_of(parent_pid), child_pid);
                 } else {
-                    fork_dup_tables(parent_pid, child_pid);
+                    let e = fork_dup_tables(parent_pid, child_pid);
+                    if e < 0 { return e; }
                 }
                 drop_child_pidfd(child_pid);
             } else {
                 vfs::fd_table_shared(parent_pid);
                 // A thread joins its creator's private fd table, if any.
-                if sched::fdkey::any() && sched::fdkey::inherit(current_pid(), child_pid) { threaded = child_pid; }
+                if sched::fdkey::any() { sched::fdkey::inherit(current_pid(), child_pid); }
             }
+            0
+        }, |child_pid| {
+            if flags & CLONE_THREAD == 0 { undo_unborn_child(child_pid); } else { let _ = sched::fdkey::drop(child_pid); vfs::sysvipc::sem::exit(child_pid); }
         });
-        if ret < 0 {
-            undo_unborn_child(child);
-            if threaded != 0 { let _ = sched::fdkey::drop(threaded); }
-        }
         ret
     } else {
         // fd tables are keyed by tgid, so the parent must be identified by its
@@ -22143,28 +24509,24 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
             ipcns: req.ipcns,
             utsns: req.utsns,
             cgns: req.cgns,
+            ptid: if flags & CLONE_PARENT_SETTID != 0 { ptid } else { 0 },
+            set_ctid: if flags & CLONE_CHILD_SETTID != 0 { ctid } else { 0 },
+            clear_ctid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
         };
         // Duplicate the fd table before the child becomes runnable (see the
         // FORK arm of syscall_dispatch for the SMP race this prevents).
-        let mut child = 0u32;
         let ret = sched::fork_current_with(frame_ptr, opts, |child_pid| {
-            child = child_pid;
+            if let Some(mut p) = undo.take() { p.give(child_pid, child_pid); }
             if flags & CLONE_FILES != 0 && fd_share_with(parent_pid, child_pid) {
                 vfs::fd_table_shared(parent_pid);
                 stdio_flags_fork(sched::tgid_of(parent_pid), child_pid);
             } else {
-                fork_dup_tables(parent_pid, child_pid);
+                let e = fork_dup_tables(parent_pid, child_pid);
+                if e < 0 { return e; }
             }
             drop_child_pidfd(child_pid);
-        });
-        if ret < 0 { undo_unborn_child(child); }
-        // CLONE_PARENT_SETTID on a plain fork names a word in the PARENT's
-        // memory (the child got its own copy at fork), and only the parent
-        // returns here with a positive pid.
-        if ret > 0 && flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
-            let tid = (ret as u32).to_ne_bytes();
-            let _ = with_current_address_space_mut(|as_| as_.write_user_buf(ptid, &tid));
-        }
+            0
+        }, undo_unborn_child);
         ret
     }
 }
@@ -22176,36 +24538,32 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
 
 const MQ_NONBLOCK: u32 = 0o4000;
 
+/// The end of an mq call's wait. Read first, as on Linux; the calls copy user memory with the queue paused or let go:
+/// the task could not be killed otherwise while a page comes.
+fn mq_deadline(ts_ptr: usize) -> Result<u64, isize> {
+    if ts_ptr == 0 { return Ok(u64::MAX); }
+    read_user_timespec(ts_ptr).map(sched::realtime_to_monotonic_ns)
+}
+
 /// Retry `op` until it stops answering EAGAIN: fail at once for an O_NONBLOCK
 /// mqd, else park until the queue changes, a signal arrives (EINTR) or the
 /// absolute CLOCK_REALTIME timeout `ts_ptr` (0 = none) passes (ETIMEDOUT).
-fn mq_blocking<T>(slot: usize, fdflags: u32, ts_ptr: usize, recv: bool,
-                  mut op: impl FnMut() -> Result<T, isize>) -> Result<T, isize> {
-    let mut deadline = u64::MAX;
-    let mut parsed = false;
+fn mq_blocking<T>(q: &mut vfs::mqueue::MqRef, deadline: u64, recv: bool,
+                  mut op: impl FnMut(vfs::SlotId) -> Result<T, isize>) -> Result<T, isize> {
     loop {
-        match op() { Err(-11) => {} other => return other }
-        if fdflags & MQ_NONBLOCK != 0 { return Err(-11); }
-        if !parsed {
-            parsed = true;
-            if ts_ptr != 0 {
-                match read_user_timespec(ts_ptr) {
-                    Ok(ns) => deadline = sched::realtime_to_monotonic_ns(ns),
-                    Err(e) => return Err(e),
-                }
-            }
-        }
+        match op(q.id()) { Err(-11) => {} other => return other }
+        if q.flags() & MQ_NONBLOCK != 0 { return Err(-11); }
         if monotonic_ns() >= deadline { return Err(-110); } // ETIMEDOUT
         if interrupted() { return Err(-4); }
-        if recv { vfs::mqueue::recv_waiter(slot, true); }
+        q.pause(recv);
         sched::block_on_poll_prepare_until(deadline);
-        let (r, w, _) = vfs::mqueue::readiness(slot);
+        let (r, w, _) = vfs::mqueue::readiness(q.id());
         if (if recv { r } else { w }) || monotonic_ns() >= deadline || interrupted() {
             sched::block_on_poll_cancel();
         } else {
             sched::block_on_poll_commit();
         }
-        if recv { vfs::mqueue::recv_waiter(slot, false); }
+        q.resume();
     }
 }
 
@@ -22226,28 +24584,36 @@ fn sys_mq_unlink(name_ptr: usize) -> isize {
 }
 
 fn sys_mq_timedsend(fd: usize, msg_ptr: usize, len: usize, prio: usize, ts_ptr: usize) -> isize {
-    // Linux do_mq_timedsend order: EINVAL for the priority, EBADF for the fd
+    // Linux order: the timeout, EINVAL for the priority, EBADF for the fd
     // and for a queue not open for writing, then EMSGSIZE, then the copy.
+    let deadline = match mq_deadline(ts_ptr) { Ok(d) => d, Err(e) => return e };
     if prio >= 32768 { return -22; } // MQ_PRIO_MAX
-    let (slot, fl) = match vfs::mqueue::lookup_fd(current_pid(), fd) { Ok(v) => v, Err(e) => return e };
-    if fl & 3 == 0 { return -9; } // O_RDONLY
+    let mut q = match vfs::mqueue::MqRef::of_fd(current_pid(), fd) { Ok(q) => q, Err(e) => return e };
+    let fl = q.flags();
+    if !matches!(fl & 3, 1 | 2) { return -9; } // not open for writing
     if len > (1 << 20) { return -90; }
     // EMSGSIZE against the queue's mq_msgsize before the copy buffer exists.
-    if vfs::mqueue::msgsize_of(slot).map_or(false, |m| len as i64 > m) { return -90; }
+    if vfs::mqueue::msgsize_of(q.id()).map_or(false, |m| len as i64 > m) { return -90; }
+    q.pause(false);
     let Some(mut data) = try_zeroed(len) else { return -12 };
     if len > 0 {
         if !validate_user_buf(msg_ptr, len) { return -14; }
         if unsafe { sched::uaccess::copy_raw(data.as_mut_ptr(), msg_ptr as *const u8, len) } != 0 { return -14; }
     }
-    match mq_blocking(slot, fl, ts_ptr, false, || vfs::mqueue::try_send(slot, fl, &data, prio as u32)) {
+    q.resume();
+    match mq_blocking(&mut q, deadline, false, |id| vfs::mqueue::try_send(id, fl, &mut data, prio as u32)) {
         Ok(()) => 0,
         Err(e) => e,
     }
 }
 
 fn sys_mq_timedreceive(fd: usize, buf_ptr: usize, len: usize, prio_ptr: usize, ts_ptr: usize) -> isize {
-    let (slot, fl) = match vfs::mqueue::lookup_fd(current_pid(), fd) { Ok(v) => v, Err(e) => return e };
-    match mq_blocking(slot, fl, ts_ptr, true, || vfs::mqueue::try_recv(slot, fl, len)) {
+    let deadline = match mq_deadline(ts_ptr) { Ok(d) => d, Err(e) => return e };
+    let mut q = match vfs::mqueue::MqRef::of_fd(current_pid(), fd) { Ok(q) => q, Err(e) => return e };
+    let fl = q.flags();
+    let r = mq_blocking(&mut q, deadline, true, |id| vfs::mqueue::try_recv(id, fl, len));
+    drop(q);
+    match r {
         Ok((data, prio)) => {
             if !data.is_empty() {
                 if !validate_user_buf(buf_ptr, data.len()) { return -14; }
@@ -22262,30 +24628,34 @@ fn sys_mq_timedreceive(fd: usize, buf_ptr: usize, len: usize, prio_ptr: usize, t
 
 fn sys_mq_notify(fd: usize, sev_ptr: usize) -> isize {
     let pid = current_pid();
-    let (slot, _) = match vfs::mqueue::lookup_fd(pid, fd) { Ok(v) => v, Err(e) => return e };
-    if sev_ptr == 0 { return vfs::mqueue::notify(pid, slot, None); }
+    let of_fd = || vfs::mqueue::MqRef::of_fd(pid, fd);
+    if sev_ptr == 0 { return match of_fd() { Ok(q) => vfs::mqueue::notify(q.id(), None), Err(e) => e }; }
     // struct sigevent { sigev_value (8), sigev_signo (4), sigev_notify (4), ... }
     let w = match ua::read_user::<[u64; 2]>(sev_ptr) { Some(v) => v, None => return -14 };
     let (value, signo, notify) = (w[0], (w[1] & 0xffff_ffff) as u32, (w[1] >> 32) as u32);
-    match notify {
-        0 => { if signo == 0 || signo > 64 { return -22; } vfs::mqueue::notify(pid, slot, Some((signo, value))) }
-        1 => vfs::mqueue::notify(pid, slot, Some((0, 0))), // SIGEV_NONE
-        _ => -22, // SIGEV_THREAD is a libc helper thread; not served here
-    }
+    let how = match notify {
+        0 if signo != 0 && signo <= 64 => (signo, value),
+        1 => (0, 0), // SIGEV_NONE
+        _ => return -22, // SIGEV_THREAD is a libc helper thread; not served here
+    };
+    match of_fd() { Ok(q) => vfs::mqueue::notify(q.id(), Some(how)), Err(e) => e }
 }
 
 fn sys_mq_getsetattr(fd: usize, new_ptr: usize, old_ptr: usize) -> isize {
     let pid = current_pid();
-    let (slot, fl) = match vfs::mqueue::lookup_fd(pid, fd) { Ok(v) => v, Err(e) => return e };
-    if new_ptr != 0 && !validate_user_buf(new_ptr, 64) { return -14; }
-    if old_ptr != 0 {
-        let (maxmsg, msgsize, cur) = vfs::mqueue::attr(slot);
-        let a: [i64; 8] = [(fl & MQ_NONBLOCK) as i64, maxmsg, msgsize, cur, 0, 0, 0, 0];
-        if !ua::write_user::<[i64; 8]>(old_ptr, a) { return -14; }
-    }
+    let mut new = None;
     if new_ptr != 0 {
-        let n = match ua::read_user::<[i64; 8]>(new_ptr) { Some(v) => v, None => return -14 };
-        vfs::mqueue::set_nonblock(pid, fd, n[0] as u32 & MQ_NONBLOCK != 0);
+        if !validate_user_buf(new_ptr, 64) { return -14; }
+        let Some(n) = ua::read_user::<[i64; 8]>(new_ptr) else { return -14 };
+        if n[0] as u32 & !MQ_NONBLOCK != 0 { return -22; }
+        new = Some(n[0] as u32 & MQ_NONBLOCK != 0);
     }
+    let old = {
+        let q = match vfs::mqueue::MqRef::of_fd(pid, fd) { Ok(q) => q, Err(e) => return e };
+        let (maxmsg, msgsize, cur) = vfs::mqueue::attr(q.id());
+        if let Some(on) = new { vfs::mqueue::set_nonblock(pid, fd, on); }
+        [(q.flags() & MQ_NONBLOCK) as i64, maxmsg, msgsize, cur, 0, 0, 0, 0]
+    };
+    if old_ptr != 0 && !ua::write_user::<[i64; 8]>(old_ptr, old) { return -14; }
     0
 }

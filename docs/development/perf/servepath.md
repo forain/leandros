@@ -1,5 +1,7 @@
 # servepath: cutting the vfs -> fscore dispatch cost of metadata ops (2026-12-11)
 
+> **Historical numbers** (2026-12-11). `fscore.fs=f2fs` in the method is the default now and the switch is gone.
+
 Goal: `stat_hot_t1` <= 1.5 us on tmpfs (memfs) and f2fs (`fscore.fs=f2fs`), no row worse. Start: tmpfs 2.4-2.5 us, f2fs
 1.9 us (Linux 0.85); open_close 3.3-3.5 us (Linux 1.3).
 

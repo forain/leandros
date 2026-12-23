@@ -20,6 +20,14 @@ PI_DIR=${PI_DIR:-/boot/pi}
 PUSH="python3 $(cd "$(dirname "$0")" && pwd)/pi-serial-push.py"
 REV=$(git -C "$(dirname "$0")" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 
+# As remote.py's greetd_check: a greetd that writes no login id leaves the desktop of such a kernel without input.
+if grep -a -q loginuid "$KERNEL"; then
+  $PUSH --cmd "test ! -e /bin/greetd || grep -a -q loginuid /bin/greetd" || {
+    echo "/bin/greetd on the Pi was not found to write /proc/self/loginuid: the desktop would get no keyboard or mouse." >&2
+    echo "Nothing was deployed. Update the root first (remote.py pi-sync, or a new card), then deploy again." >&2
+    exit 1
+  }
+fi
 $PUSH --cmd "mkdir -p $PI_DIR/trial"
 $PUSH "$KERNEL" "$PI_DIR/trial/kernel"
 $PUSH "$INITRD" "$PI_DIR/trial/initrd"

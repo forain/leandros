@@ -8,12 +8,14 @@
 //   184 mdscr  192 csselr  200 par  208 vmpidr  216 vpidr  224 cntvoff  232 vttbr
 //   240 tpidr_el0  248 host PSTATE.PAN
 //   256 Spectre-BHB word (mode | k << 8, see kvm::bhb::pack)
-//   (272 bytes)
+//   264 host gcr_el1  272 host rgsr_el1  280 host tfsre0_el1 (saved only for an MTE guest)
+//   (288 bytes)
 // VcpuHw: gp 0, sp_el0 248, sp_el1 256, pc 264, pstate 272, el1 288.. (El1Regs is align 16; first 26 u64 switched), hcr 1056,
 // vttbr 1064, vmpidr 1072, cntvoff 1080, vtcr 1088 (asserted in ctx.rs).
 
-.equ F_SIZE,   272
+.equ F_SIZE,   288
 .equ F_BHB,    256
+.equ F_MTE,    264
 .equ F_HW,     0
 .equ F_X19,    8
 .equ F_OUT,    104
@@ -49,8 +51,8 @@
 .equ HW_MTE,   1096            // MteRegs: gcr 0, rgsr 8, tfsr 16, tfsre0 24, en 32
 
 // guest constants (see kvm::hw)
-.equ G_CPTR,    0x300000
-.equ G_MDCR,    0xE60
+.equ G_CPTR,    0x50300000
+.equ G_MDCR,    0x84E60
 .equ G_CNTHCTL, 0x400
 
 // Host EL2 state saved to / restored from the frame (sp-relative).
@@ -182,10 +184,13 @@ kvm_enter_raw:
     msr  cntvoff_el2, x2
     GUEST_EL1_LOAD
     // MTE guest (KVM_CAP_ARM_MTE): GCR/RGSR have no EL12 alias and are reached by their EL1 names, TFSR is
-    // TFSR_EL12, TFSRE0 is EL0's. EL2 accesses them untrapped (HCR_EL2.ATA only gates EL1/EL0). The host
-    // kernel does not use MTE, so its own values are not saved.
+    // TFSR_EL12, TFSRE0 is EL0's. EL2 accesses them untrapped (HCR_EL2.ATA only gates EL1/EL0). GCR, RGSR and
+    // TFSRE0 are also what a host process with MTE would use: the host's values are kept in the frame.
     ldr  x2, [x0, #(HW_MTE + 32)]
     cbz  x2, 60f
+    HOST_SAVE S3_0_C1_C0_6, F_MTE
+    HOST_SAVE S3_0_C1_C0_5, F_MTE+8
+    HOST_SAVE S3_0_C5_C6_1, F_MTE+16
     G_LOADM S3_0_C1_C0_6,  0
     G_LOADM S3_0_C1_C0_5,  8
     G_LOADM S3_5_C5_C6_0, 16
@@ -199,10 +204,11 @@ kvm_enter_raw:
     msr  elr_el2, x2
     ldr  x2, [x0, #HW_PSTATE]
     msr  spsr_el2, x2
-    mov  x2, #G_CPTR
+    movz x2, #(G_CPTR >> 16), lsl #16
     msr  cptr_el2, x2
     // HPMN = 0 is UNPREDICTABLE on a core with counters (A76): keep the host's value.
-    mov  x2, #G_MDCR
+    movz x2, #(G_MDCR & 0xffff)
+    movk x2, #(G_MDCR >> 16), lsl #16
     ldr  x3, [sp, #F_MDCR]
     and  x3, x3, #0x1f
     orr  x2, x2, x3
@@ -307,6 +313,12 @@ kvm_exit_common:
     G_SAVEM S3_0_C1_C0_5,  8
     G_SAVEM S3_5_C5_C6_0, 16
     G_SAVEM S3_0_C5_C6_1, 24
+    mrs  x4, tpidr_el2             // frame
+    ldp  x2, x3, [x4, #F_MTE]
+    msr  S3_0_C1_C0_6, x2
+    msr  S3_0_C1_C0_5, x3
+    ldr  x2, [x4, #(F_MTE + 16)]
+    msr  S3_0_C5_C6_1, x2
 61:
 
     // syndrome -> RawExit

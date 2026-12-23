@@ -1,7 +1,7 @@
 # M1 exit-gate progress (wltest)
 
 ## Build: DONE both arches (static ET_EXEC, rs backend)
-- Project: /Users/forain/.claude-forain/jobs/afde2e74/tmp/m1-wltest
+- Project: ~/.claude/jobs/afde2e74/tmp/m1-wltest
 - wayland-server 0.31.13 + wayland-client 0.31.14 pure-rs backend; rustix+linux-raw-sys => RAW syscalls.
 
 ## KERNEL FINDING #1: FIONBIO on socket fds -> ENOTTY  [FIX APPLIED, building]

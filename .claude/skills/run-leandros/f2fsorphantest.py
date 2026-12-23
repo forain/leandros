@@ -46,6 +46,9 @@ def stop_caller_vm(caller):
         subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "driver.py"), "stop"],
                        env=dict(os.environ, LEANDROS_RUN_ID=caller), capture_output=True, timeout=120)
 
+sys.path.insert(0, os.path.join(REPO, "scripts"))
+import f2fslx  # noqa: E402
+
 spec = importlib.util.spec_from_file_location("fsckf2fs", os.path.join(REPO, "scripts", "fsck-f2fs.py"))
 fsckmod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fsckmod)
@@ -316,7 +319,8 @@ def main(argv):
         if rf:
             check(f"rsvcut {mode}: fsync record rolled forward", any("fsync record(s)" in l for l in log), "\n".join(log)[-300:])
 
-    for mode, want in (("new", "SYNCED"), ("inplace", "SYNCED"), ("punch", "SYNCED"), ("orphan", "HELD")):
+    for mode, want in (("new", "SYNCED"), ("inplace", "SYNCED"), ("punch", "SYNCED"), ("multi", "SYNCED"),
+                       ("orphan", "HELD")):
         rsv_case(mode, want)
         boot()
         base = len(dmesg().splitlines())
@@ -344,6 +348,128 @@ def main(argv):
     driver.cmd_stop()
     rc, o = fsck_out(img, strict=True)
     check("rsvcut ro: fsck --strict-leaks", rc == 0, o.strip()[-300:])
+
+    # Phase 8 (f2fs-reserve-count-trust): a count that cannot be trusted. The volume holds reservations
+    # (the rc-* files) and a clean checkpoint; the commit block is edited as another writer would leave it.
+    def cp_edit(how):
+        """how: `old` (a kernel that did not count reservations: block count without them, no mark),
+        `range` (block count beyond the volume), `low` (count too low, but vouched for), `linux` (Linux wrote it
+        after a kernel that vouched for the count), `linuxold` (after one that did not). Returns the
+        reservations the untouched checkpoint vouched for."""
+        with open(img, "r+b") as f:
+            f.seek(1024)
+            sb = f.read(100)
+            cpb, pack = struct.unpack_from("<I", sb, 76)[0], struct.unpack_from("<I", sb, 52)[0] // 2 * 512
+
+            def rd(n):
+                f.seek(n * 4096)
+                return bytearray(f.read(4096))
+            at = max((cpb, cpb + pack), key=lambda n: struct.unpack_from("<Q", rd(n), 0)[0])
+            total = struct.unpack_from("<I", rd(at), 136)[0]
+            n = f2fslx.resv_mark(rd(at))
+            for blk in (at, at + total - 1):
+                b = rd(blk)
+                valid = struct.unpack_from("<Q", b, 16)[0]
+                if how.startswith("linux"):
+                    struct.pack_into("<Q", b, 0, struct.unpack_from("<Q", b, 0)[0] + 1)  # a new version, the rest carried on
+                else:
+                    struct.pack_into("<Q", b, 16, 1 << 40 if how == "range" else valid - (n or 0))
+                if how in ("old", "linuxold"):
+                    b[2064:2076] = bytes(12)
+                elif how == "low":
+                    f2fslx.mark_resv(b, 0)
+                f2fslx.seal_cp(b)
+                f.seek(blk * 4096)
+                f.write(b)
+        return n
+
+    for how in ("linux", "linuxold", "old", "range", "low"):
+        n = cp_edit(how)
+        check(f"resvcount {how}: the checkpoint held reservations", bool(n), str(n))
+        boot()
+        base = len(dmesg().splitlines())
+        check(f"resvcount {how}: mount", "MOUNT_OK" in mount())
+        if how == "low":
+            # Trusted at mount (reservecheck shows the mismatch); giving the blocks back proves it wrong.
+            r = run("rm /mnt/op/rcm-0 && sync && echo RM_OK", 120)
+            check("resvcount low: remove a reserved file", "RM_OK" in r, r.strip()[-160:])
+            check("resvcount low: underflow reported", "more reserved blocks released" in "\n".join(dmesg().splitlines()[base:]))
+        else:
+            r = run("echo x > /mnt/op/after-count && sync && echo W_OK", 120)
+            check(f"resvcount {how}: write", "W_OK" in r, r.strip()[-160:])
+        log = dmesg().splitlines()[base:]
+        walks = sum("reservations recounted from the NAT" in l for l in log)
+        if how == "linux":
+            check("resvcount linux: taken as Linux wrote it", walks == 0 and any("foreign checkpoint" in l for l in log), "\n".join(log)[-300:])
+            rsv_lines(how, "mount", base)
+        else:
+            check(f"resvcount {how}: recounted once", walks == 1, "\n".join(log)[-300:])
+        check(f"resvcount {how}: umount", "UMOUNT_OK" in run("umount /mnt/op && echo UMOUNT_OK", 120))
+        base = len(dmesg().splitlines())
+        check(f"resvcount {how}: mount again", "MOUNT_OK" in mount())
+        rsv_lines(how, "second mount", base)
+        run("umount /mnt/op", 120)
+        driver.cmd_stop()
+        rc, o = fsck_out(img, strict=True)
+        check(f"resvcount {how}: fsck --strict-leaks", rc == 0, o.strip()[-300:])
+
+    # A node block that cannot be read during that walk: the count stays the checkpoint's, and the volume can still be
+    # written. The sector is good again at the next boot, which counts.
+    def file_inode_block():
+        """Block of the inode of a regular file that no mount reads by itself."""
+        v = fsckmod.Vol(img)
+        for nid in range(4, 455 * 8):
+            a = v.nat(nid)
+            if a not in (0, 0xffffffff) and v.nat_ino(nid) == nid:
+                b = v.blk(a)
+                if struct.unpack_from("<H", b, 0)[0] & 0o170000 == 0o100000:
+                    return a
+        return None
+
+    n = cp_edit("old")
+    bad = file_inode_block()
+    check("resvcount bad sector: a reservation and an inode to spoil", bool(n) and bool(bad), f"{n} {bad}")
+    cfg = img + ".blkdebug"
+    with open(cfg, "w") as f:
+        f.write(f'[inject-error]\nevent = "read_aio"\niotype = "read"\nsector = "{(bad or 0) * 8}"\nerrno = "5"\n'
+                'immediately = "off"\nonce = "off"\n')
+    good_drive = os.environ["LEANDROS_QEMU_EXTRA"]
+    os.environ["LEANDROS_QEMU_EXTRA"] = (extra0 + f" -drive if=none,id=orphdisk,driver=raw,file.driver=blkdebug,file.config={cfg},"
+                                         f"file.image.driver=file,file.image.filename={img} -device {pci}").strip()
+    boot()
+    check("resvcount bad sector: mount", "MOUNT_OK" in mount())
+    log = dmesg()
+    check("resvcount bad sector: the walk hit it", "reservations could not be counted" in log, log[-300:])
+    r = run("echo x > /mnt/op/after-bad && sync && echo y >> /mnt/op/after-bad && sync && echo W_OK", 120)
+    check("resvcount bad sector: still writable", "W_OK" in r, r.strip()[-160:])
+    check("resvcount bad sector: not stopped", not any("[F2FS]" in l and "read-only" in l for l in dmesg().splitlines()))
+    check("resvcount bad sector: umount", "UMOUNT_OK" in run("umount /mnt/op && echo UMOUNT_OK", 120))
+    driver.cmd_stop()
+    os.environ["LEANDROS_QEMU_EXTRA"] = good_drive
+    os.unlink(cfg)
+    boot()
+    base = len(dmesg().splitlines())
+    check("resvcount bad sector: mount on a good disk", "MOUNT_OK" in mount())
+    check("resvcount bad sector: counted now", any("recounted from the NAT" in l for l in dmesg().splitlines()[base:]))
+    r = run("cat /mnt/op/after-bad | wc -l; umount /mnt/op && echo UMOUNT_OK", 120)
+    check("resvcount bad sector: both lines are there", "2" in r.split() and "UMOUNT_OK" in r, r.strip()[-160:])
+    driver.cmd_stop()
+    rc, o = fsck_out(img, strict=True)
+    check("resvcount bad sector: fsck --strict-leaks", rc == 0, o.strip()[-300:])
+
+    # A replay that leaves the volume over-full with reservations still restores every name.
+    rsv_case("full", "SYNCED")
+    boot()
+    base = len(dmesg().splitlines())
+    check("rsvcut full: remount", "MOUNT_OK" in mount())
+    rsv_lines("full", "mount", base, rf=True)
+    r = run("ls /mnt/op/rcf-a /mnt/op/rcf-b > /dev/null && echo BOTH; ls /mnt/op/rcf-d*/new | wc -l", 120)
+    check("rsvcut full: reserved files and all 11 new names", "BOTH" in r and "11" in r.split(), r.strip()[-200:])
+    r = run("rm /mnt/op/rcf-a /mnt/op/rcf-b && umount /mnt/op && echo UMOUNT_OK", 120)
+    check("rsvcut full: remove both and umount", "UMOUNT_OK" in r, r.strip()[-160:])
+    driver.cmd_stop()
+    rc, o = fsck_out(img, strict=True)
+    check("rsvcut full: fsck --strict-leaks", rc == 0, o.strip()[-300:])
 
     print("f2fsorphantest:", "PASS" if not fails else f"FAIL ({', '.join(fails)})", flush=True)
     return 0 if not fails else 1

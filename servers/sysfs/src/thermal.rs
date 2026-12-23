@@ -15,6 +15,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use fscore::synth::{DirProvider, Gate, ShowTok, Spec, StoreTok, Synth};
+use crate::tree::provide;
 use fscore::{Access, Errno, EAGAIN, EACCES, EINVAL, ESTALE};
 use vfs_server::systherm::{self, HWMON, NAME_LEN, ZONE};
 
@@ -155,8 +156,8 @@ impl DirProvider for ObjDir {
 }
 
 pub fn build(s: &Arc<Synth>) {
-    let _ = s.add_path("devices/virtual/thermal", Spec::dir_with(Arc::new(VirtDir(ZONE))));
-    let _ = s.add_path("devices/virtual/hwmon", Spec::dir_with(Arc::new(VirtDir(HWMON))));
-    let _ = s.add_path("class/thermal", Spec::dir_with(Arc::new(ClassDir(ZONE))));
-    let _ = s.add_path("class/hwmon", Spec::dir_with(Arc::new(ClassDir(HWMON))));
+    provide(s, "devices/virtual/thermal", Arc::new(VirtDir(ZONE)));
+    provide(s, "devices/virtual/hwmon", Arc::new(VirtDir(HWMON)));
+    provide(s, "class/thermal", Arc::new(ClassDir(ZONE)));
+    provide(s, "class/hwmon", Arc::new(ClassDir(HWMON)));
 }

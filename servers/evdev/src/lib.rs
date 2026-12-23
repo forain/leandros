@@ -183,10 +183,23 @@ const CLIENT_EVENTS: usize = 256;
 /// 16 -> 64 (lane pools, 2026-10-19), and a full pool now refuses the new
 /// open instead of evicting the least recently used one: with 16 slots a
 /// seventeenth reader (a second session, `evtest`, libinput's probe) silently
-/// took a LIVE compositor's keyboard queue away from it. A pid-keyed queue
-/// (the one kind no VFS_CLOSE names) is retired by `release_pid` when its
-/// task exits, so nothing needs eviction to come back.
-pub const MAX_CLIENTS: usize = 64;
+/// took a LIVE compositor's keyboard queue away from it. A close or a
+/// revocation gives the place back, so nothing needs eviction to come back.
+///
+/// 64 -> 80 for the places kept for compositors, below.
+pub const MAX_CLIENTS: usize = 80;
+
+/// Of those, how many the unprivileged users have together; the rest is for
+/// the console and for privileged openers.
+const USER_CLIENTS: usize = MAX_CLIENTS - 16;
+/// How many a user's compositor ([`EvdevState::leaders`]) has for itself: one
+/// for every node, so that it can open them again after a switch whatever the
+/// user's other programs hold.
+const LEADER_CLIENTS: usize = MAX_DEVICES;
+/// What all other opens of the users have together, which leaves room for two
+/// compositors, and those of each user alone.
+const SHARED_CLIENTS: usize = USER_CLIENTS - 2 * LEADER_CLIENTS;
+const CLIENTS_PER_USER: usize = SHARED_CLIENTS / 2;
 
 /// `open_id` marking the in-kernel console drain's queue. The VFS allocates
 /// real open ids from 1 upward out of a 1024-entry table, so `u32::MAX` can
@@ -208,28 +221,22 @@ struct EvClient {
     /// VFS per-open cookie (`VnodeKind::DynamicDevice::open_id`), or
     /// `CONSOLE_OPEN_ID` for the console tap.
     ///
-    /// 0 means the request carried no cookie and the queue is keyed by `pid`
-    /// alone. The VFS forwards `open_id` in message slot 4 for ioctls only;
-    /// until it does the same for VFS_READ/VFS_POLL (see the integration note
-    /// on `client_key`), a reader is identified by its process, which is
-    /// per-*process* rather than per-*open* but already separates the
-    /// consumers that were robbing each other.
     open_id: u32,
     pid: u32,
-    /// VT this queue was registered on (1-based, as [`tty_server::vt::active`]
+    /// VT this queue belongs to (1-based, as [`tty_server::vt::active`]
     /// reports it), or **0 for a queue that follows the active VT** rather than
-    /// being pinned to one.
+    /// being pinned to one. See [`open_node`].
     ///
-    /// A compositor opens its input devices while it is foreground, so the VT
-    /// that was active at registration is the VT it belongs to; `broadcast`
-    /// then skips it while some other VT is on screen. The console tap keeps 0
+    /// That is the VT of the session the reader runs in, whichever is on screen
+    /// when it opens the device; for a privileged one outside of a graphical
+    /// session, the VT that was active then. `broadcast` then skips the queue while some
+    /// other VT is on screen. The console tap keeps 0
     /// by definition — the in-kernel line discipline *is* whichever VT is
     /// active, so it can never be off-screen.
     ///
-    /// The failure mode this tag has is worth naming: a device opened while
-    /// backgrounded gets tagged with the background VT and goes silent until
-    /// that VT comes back. That is why registration logs the tag — the symptom
-    /// is "input stopped working", and only the tag says why.
+    /// The failure mode this tag has is worth naming: a queue goes silent
+    /// while another VT is on screen. That is why registration logs the tag —
+    /// the symptom is "input stopped working", and only the tag says why.
     vt: u32,
     events: [input_event; CLIENT_EVENTS],
     head: usize,
@@ -242,13 +249,25 @@ struct EvClient {
     dropped: u64,
     /// Last time this queue was read/polled, for LRU reclamation.
     touched: u64,
-    /// `EVIOCREVOKE` was issued on this open. Linux's `evdev_revoke`: the
-    /// description is dead for good — no further events, and every read,
-    /// ioctl and write answers ENODEV, poll POLLERR|POLLHUP — while the fd
-    /// itself stays open until its holder closes it. This is how a seat
-    /// manager takes the keyboard away from a session it switched away from
-    /// without trusting that session to give it back.
+    /// The device was unplugged: no further events, and every read, ioctl and
+    /// write answers ENODEV, poll POLLERR|POLLHUP, until the fd is closed; the
+    /// place is kept until then so that the node's number is not reused.
+    ///
+    /// An open that was revoked (`EVIOCREVOKE`, or the end of its session)
+    /// answers the same, but has no queue at all any more: see `is_revoked`.
     revoked: bool,
+    /// Opened outside of a graphical session by a privileged process (a tool
+    /// of the administrator): a login or a logout on its VT leaves it alone.
+    system: bool,
+    /// Opened in the graphical session of its VT, not in a text login there.
+    graphical: bool,
+    /// The user its place counts for, by login uid; None for the console and
+    /// for privileged openers.
+    user: Option<u32>,
+    /// It has one of the [`LEADER_CLIENTS`] places.
+    leader: bool,
+    /// Opened by the node's mode alone, see [`open_node`].
+    early: bool,
     /// Clock id selected with EVIOCSCLOCKID, plus one; 0 = never set, which
     /// means CLOCK_MONOTONIC. Events are stamped monotonic at push time and
     /// converted by `restamp` when read.
@@ -271,6 +290,11 @@ impl EvClient {
             dropped: 0,
             touched: 0,
             revoked: false,
+            system: false,
+            graphical: false,
+            user: None,
+            leader: false,
+            early: false,
             clk: 0,
         }
     }
@@ -370,6 +394,11 @@ impl EvdevDevice {
                product: 0, name: [0; NAME_MAX], name_len: 0 }
     }
     fn grabbed(&self) -> bool { self.grab_open != 0 || self.grab_pid != 0 }
+    /// Does the open `(open_id, pid)` hold the grab? An open is one client
+    /// whichever process that shares it asks, so `pid` counts only without id.
+    fn held_by(&self, open_id: u32, pid: u32) -> bool {
+        self.grabbed() && self.grab_open == open_id && (open_id != 0 || self.grab_pid == pid)
+    }
     fn ungrab(&mut self) { self.grab_open = 0; self.grab_pid = 0; self.grab_vt = 0; }
 }
 
@@ -383,11 +412,19 @@ fn client_matches(c: &EvClient, open_id: u32, pid: u32) -> bool {
                 else { c.open_id == 0 && c.pid == pid }
 }
 
+/// Does a queue of VT `vt` (0: of whichever is active) get events while
+/// `active_vt` is on screen?
+fn on_screen(vt: u32, active_vt: u32) -> bool { active_vt == 0 || vt == 0 || vt == active_vt }
+
 struct EvdevState {
     devs: [EvdevDevice; MAX_DEVICES],
     clients: [EvClient; MAX_CLIENTS],
     /// Monotonic counter stamped into `EvClient::touched`.
     tick: u64,
+    /// The compositor of the graphical session on each VT, as `(login session,
+    /// thread group)`: the first process of the login to open a keyboard,
+    /// mouse or touchpad, as long as it lives.
+    leaders: [(u32, u32); tty_server::vt::VT_COUNT],
 }
 
 impl EvdevState {
@@ -396,6 +433,7 @@ impl EvdevState {
             devs: [const { EvdevDevice::empty() }; MAX_DEVICES],
             clients: [const { EvClient::empty() }; MAX_CLIENTS],
             tick: 0,
+            leaders: [(0, 0); tty_server::vt::VT_COUNT],
         }
     }
 
@@ -404,28 +442,42 @@ impl EvdevState {
         self.clients.iter().position(|c| c.dev_id == dev && client_matches(c, open_id, pid))
     }
 
-    /// Same, registering a queue if this is the first request from that open.
-    fn find_or_register(&mut self, dev: u32, open_id: u32, pid: u32) -> Option<usize> {
+    /// Same, for a request: the queue is in use.
+    fn reader(&mut self, dev: u32, open_id: u32, pid: u32) -> Option<usize> {
         self.tick = self.tick.wrapping_add(1);
-        if let Some(i) = self.find(dev, open_id, pid) {
-            self.clients[i].touched = self.tick;
-            return Some(i);
-        }
+        let i = self.find(dev, open_id, pid)?;
+        self.clients[i].touched = self.tick;
+        Some(i)
+    }
+
+    /// The queue of a new open. Made here and nowhere else, so that an open
+    /// whose queue is gone stays without one. False: no place for it.
+    fn register(&mut self, dev: u32, open_id: u32, pid: u32, o: Opener) -> bool {
         // A removed node takes no new readers (its fds answer ENODEV).
-        if !self.devs.get(dev as usize).map_or(false, |d| d.in_use) { return None; }
-        // Pool exhausted: refuse (the callers answer ENOMEM / no events).
-        // Every queue in use belongs to an open that is still open (VFS_CLOSE
-        // retires it) or to a task still alive (`release_pid` retires a
-        // pid-keyed one), so evicting any of them would rob a live reader.
+        if !self.devs.get(dev as usize).map_or(false, |d| d.in_use) { return false; }
+        let mut leader = false;
+        if let Some(uid) = o.user {
+            if let Some((seen, new)) = o.leads {
+                let l = &mut self.leaders[o.vt as usize - 1];
+                if *l == seen { *l = new; }
+                leader = *l == new;
+            }
+            let count = |leader, user: Option<u32>| self.clients.iter().filter(|c| c.in_use && c.leader == leader
+                && c.user.is_some() && (user.is_none() || c.user == user)).count();
+            leader = leader && count(true, None) < 2 * LEADER_CLIENTS && count(true, Some(uid)) < LEADER_CLIENTS;
+            if !leader && (count(false, None) >= SHARED_CLIENTS || count(false, Some(uid)) >= CLIENTS_PER_USER) {
+                return false;
+            }
+        }
+        // Pool exhausted: refuse. Every queue in use belongs to an open that
+        // is still open (VFS_CLOSE retires it), so evicting any of them would
+        // rob a live reader.
         let slot = match self.clients.iter().position(|c| !c.in_use) {
             Some(i) => i,
-            None => { report_clients_full(); return None; }
+            None => { report_clients_full(); return false; }
         };
+        self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
-        // The VT this open belongs to, decided ONCE, here. The console tap
-        // follows the active VT instead of being pinned to one — see
-        // `EvClient::vt`.
-        let vt = if open_id == CONSOLE_OPEN_ID { 0 } else { tty_server::vt::active() as u32 };
         let c = &mut self.clients[slot];
         // Reset the bookkeeping only — `events` is 6 KiB and unreachable while
         // `count` is 0, so zeroing it would just be a memset on the open path.
@@ -433,7 +485,7 @@ impl EvdevState {
         c.dev_id = dev;
         c.open_id = open_id;
         c.pid = pid;
-        c.vt = vt;
+        c.vt = o.vt;
         c.head = 0;
         c.count = 0;
         c.seq = 0;
@@ -441,9 +493,13 @@ impl EvdevState {
         c.dropped = 0;
         c.touched = tick;
         c.revoked = false;
+        c.system = o.system;
+        c.graphical = o.graphical;
+        c.user = o.user;
+        c.leader = leader;
+        c.early = o.early;
         c.clk = 0;
-        log_registration(dev, open_id, pid, vt);
-        Some(slot)
+        true
     }
 
     /// Deliver one event to every queue open on `dev`. Returns true if any of
@@ -480,7 +536,10 @@ impl EvdevState {
                 (self.devs[dev as usize].grab_open, self.devs[dev as usize].grab_pid);
             match self.clients.iter()
                       .position(|c| c.dev_id == dev && client_matches(c, g_open, g_pid)) {
-                Some(i) => Some(i),
+                // Exclusive among the readers of its own VT: a session in the
+                // background takes nothing from the one on screen.
+                Some(i) if on_screen(self.clients[i].vt, active_vt) => Some(i),
+                Some(_) => None,
                 None => { self.devs[dev as usize].ungrab(); None }
             }
         } else {
@@ -494,7 +553,7 @@ impl EvdevState {
             if c.open_id == CONSOLE_OPEN_ID && !console_ok { continue; }
             if !users && c.open_id != CONSOLE_OPEN_ID { continue; }
             if !exempt {
-                if active_vt != 0 && c.vt != 0 && c.vt != active_vt {
+                if !on_screen(c.vt, active_vt) {
                     tty_server::vt::stats::EV_VT_FILTERED
                         .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     continue;
@@ -521,36 +580,30 @@ impl EvdevState {
     ///
     /// Returns 0, or a negative errno.
     fn set_grab(&mut self, dev: u32, open_id: u32, pid: u32, want: bool) -> i32 {
-        if self.find(dev, open_id, pid).map_or(false, |i| self.clients[i].revoked) {
-            return -19; // ENODEV
-        }
+        if self.is_revoked(dev, open_id, pid) { return -19; } // ENODEV
         let d = &self.devs[dev as usize];
         let (g_open, g_pid) = (d.grab_open, d.grab_pid);
-        let held_by_caller = g_open == open_id && g_pid == pid;
+        let held_by_caller = d.held_by(open_id, pid);
 
         if !want {
             // Only the holder releases, as on Linux (`evdev_ungrab` answers
             // EINVAL to anyone else, including a caller that never grabbed).
-            if !d.grabbed() || !held_by_caller { return -22; } // EINVAL
+            if !held_by_caller { return -22; } // EINVAL
             self.devs[dev as usize].ungrab();
             return 0;
         }
 
         if d.grabbed() && !held_by_caller {
-            // Contested — unless the recorded holder no longer exists, in
-            // which case the stale grab loses rather than locking the node out
-            // of every future grab.
+            // Contested — unless the recorded holder no longer exists or its
+            // VT is not on screen, in which case its grab loses rather than
+            // locking the node out of every future grab.
+            let front = tty_server::vt::active() as u32;
             let live = self.clients.iter()
-                .any(|c| c.dev_id == dev && client_matches(c, g_open, g_pid));
+                .any(|c| c.dev_id == dev && client_matches(c, g_open, g_pid) && on_screen(c.vt, front));
             if live { return -16; } // EBUSY
             self.devs[dev as usize].ungrab();
         }
 
-        // Register the caller's queue up front. A grab whose holder has no
-        // queue resolves to nothing in `broadcast`, and `broadcast` would then
-        // (correctly) drop the grab on the very first event — a grab that
-        // reported success and did not hold is worse than one that failed.
-        if self.find_or_register(dev, open_id, pid).is_none() { return -12; } // ENOMEM
         let vt = tty_server::vt::active() as u32;
         let d = &mut self.devs[dev as usize];
         d.grab_open = open_id;
@@ -570,27 +623,24 @@ impl EvdevState {
     }
 
     /// `EVIOCREVOKE` — kill the open `(open_id, pid)` on `dev`, as Linux's
-    /// `evdev_revoke`: mark it, drop whatever it had queued, release its grab
-    /// if it held one. Returns 0 or a negative errno.
+    /// `evdev_revoke`: its queue goes, with whatever it held, and leaves its
+    /// place to others; its grab is released. The fd stays open and answers as
+    /// `is_revoked` says. Returns 0 or a negative errno.
     fn revoke(&mut self, dev: u32, open_id: u32, pid: u32) -> i32 {
-        let i = match self.find_or_register(dev, open_id, pid) {
-            Some(i) => i,
-            None => return -12, // ENOMEM
-        };
-        if self.clients[i].revoked { return -19; } // ENODEV, like any later ioctl
-        let c = &mut self.clients[i];
-        c.revoked = true;
-        c.head = 0;
-        c.count = 0;
-        c.seq = c.seq.wrapping_add(1);
+        if self.is_revoked(dev, open_id, pid) { return -19; } // ENODEV, like any later ioctl
+        if let Some(i) = self.find(dev, open_id, pid) {
+            self.clients[i].in_use = false;
+            self.clients[i].count = 0;
+        }
         let d = &mut self.devs[dev as usize];
-        if d.grabbed() && d.grab_open == open_id && d.grab_pid == pid { d.ungrab(); }
+        if d.held_by(open_id, pid) { d.ungrab(); }
         0
     }
 
-    /// True when `(open_id, pid)` names a revoked open on `dev`.
+    /// True when `(open_id, pid)` names a revoked open on `dev`, or one whose
+    /// device is gone: every open has a queue until then.
     fn is_revoked(&self, dev: u32, open_id: u32, pid: u32) -> bool {
-        self.find(dev, open_id, pid).map_or(false, |i| self.clients[i].revoked)
+        self.find(dev, open_id, pid).map_or(true, |i| self.clients[i].revoked)
     }
 }
 
@@ -604,9 +654,6 @@ extern "C" {
     /// Monotonic nanoseconds since boot, sub-tick resolution, never decreasing —
     /// the same clock `clock_gettime(CLOCK_MONOTONIC)` reports to userspace.
     fn arch_monotonic_ns() -> u64;
-    /// Raw UART byte, the same seam `mm::gap2` writes through. Used only by
-    /// `log_registration`, which runs in task context.
-    fn arch_serial_putc(c: u8);
 }
 
 /// Total events ever handed to `push_event`, across every device. A guest-side
@@ -1462,10 +1509,169 @@ fn eviocgabs(dev_id: usize, abs: usize, arg_ptr: usize, pid: u32) -> Message {
 /// would fall back to the pid arm of `client_matches` and quietly key that one
 /// call differently from the other two.
 ///
-/// The pid fallback (`open_id == 0`) is still live for the in-kernel console
-/// tap and for any future proxy that has no cookie to send.
+/// A request without a cookie (`open_id == 0`) names no open and gets ENODEV.
 fn client_key(msg: &Message) -> (u32, u32) {
     (arg(msg, 4) as u32, arg(msg, 3) as u32)
+}
+
+/// Who opens a node, as far as its queue is concerned.
+#[derive(Clone, Copy)]
+struct Opener {
+    vt: u32, system: bool, graphical: bool, user: Option<u32>, early: bool,
+    /// It may be its session's compositor: the entry of `EvdevState::leaders`
+    /// it replaces or has, and its own.
+    leads: Option<((u32, u32), (u32, u32))>,
+}
+
+/// The in-kernel console drain: it follows the VT on screen.
+const CONSOLE_OPENER: Opener = Opener { vt: 0, system: true, graphical: false, user: None, early: false, leads: None };
+
+/// open(2) of node `dev` by task `pid`, after the check of the node's mode.
+/// 0, or a negative errno.
+///
+/// Stricter than Linux, where the mode decides alone and logind keeps users
+/// out of group `input`: a keyboard, a mouse or a touchpad opens only for a
+/// privileged process (CAP_SYS_ADMIN) or for one that belongs to the login
+/// session (`/proc/<pid>/sessionid`) of the VT on screen. A gamepad opens for
+/// the login session of any VT. A login without a VT, as over ssh, and a
+/// service have neither: EACCES.
+///
+/// For a process without a login id the node's mode decides alone until a
+/// graphical session with one begins (`tty_server::vt::logins_kept`): the
+/// kernel may have been put on a system whose greetd knows none, and then the
+/// compositor has none. What is opened that way ends with it, see
+/// [`evdev_logins_kept`].
+///
+/// The queue belongs to that session's VT, or for a privileged opener to its
+/// graphical session's, else to the VT on screen.
+fn open_node(dev: u32, open_id: u32, pid: u32) -> i32 {
+    use core::sync::atomic::Ordering;
+    let pad = uinput::is_gamepad(dev as usize);
+    loop {
+        // The session is found through the task table, outside of the state
+        // lock; when one began or ended meanwhile, look again.
+        let sessions = SESSION_GEN.load(Ordering::SeqCst);
+        let o = if sched::caps::host_capable_of(pid, sched::caps::CAP_SYS_ADMIN) {
+            let g = tty_server::vt::graphical_vt_of(pid);
+            Opener { vt: g.unwrap_or_else(tty_server::vt::active) as u32,
+                     system: g.is_none(), graphical: g.is_some(), user: None, early: false, leads: None }
+        } else if let Some((uid, login)) = sched::audit::of(pid).filter(|a| a.1 != sched::audit::UNSET) {
+            let Some((vt, graphical)) = tty_server::vt::vt_of_login(login) else { return -13 };
+            if !pad && vt != tty_server::vt::active() { return -13; }
+            let me = (login, sched::tgid_of(pid));
+            let leads = if graphical { leader_on(vt) } else { None }.and_then(|l| {
+                let alive = l.0 == login && sched::audit::session_of(l.1) == Some(login);
+                (l == me || (!alive && !pad)).then_some((l, me))
+            });
+            Opener { vt: vt as u32, system: false, graphical, user: Some(uid), early: false, leads }
+        } else {
+            if tty_server::vt::logins_kept() { return -13; }
+            report_no_logins();
+            let g = tty_server::vt::graphical_vt_of(pid);
+            Opener { vt: g.unwrap_or_else(tty_server::vt::active) as u32, system: false,
+                     graphical: g.is_some(), user: Some(sched::euid_of(pid)), early: true, leads: None }
+        };
+        let f = unsafe { arch_interrupt_save() };
+        let done = {
+            let mut st = STATE.lock();
+            (SESSION_GEN.load(Ordering::SeqCst) == sessions).then(|| st.register(dev, open_id, pid, o))
+        };
+        unsafe { arch_interrupt_restore(f); }
+        match done {
+            Some(true) => { log_registration(dev, open_id, pid, o.vt); return 0; }
+            Some(false) => return -24, // EMFILE: no place
+            None => {}
+        }
+    }
+}
+
+/// [`EvdevState::leaders`] of VT `vt` (1-based).
+fn leader_on(vt: usize) -> Option<(u32, u32)> {
+    let f = unsafe { arch_interrupt_save() };
+    let l = STATE.lock().leaders.get(vt - 1).copied();
+    unsafe { arch_interrupt_restore(f); }
+    l
+}
+
+/// Once: input devices open by the mode of their nodes for now.
+fn report_no_logins() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if REPORTED.swap(true, Ordering::Relaxed) { return; }
+    sched::conline::puts("\n[EVDEV] no graphical session has a login id yet: without one, input devices open by file mode alone (if the desktop runs, its greetd does not write /proc/self/loginuid)\n");
+}
+
+/// The first graphical session with a login id has begun: what was opened by
+/// the node's mode alone is revoked, but for a graphical session's devices.
+/// Called by `tty_server::vt` in task context with no lock held.
+#[no_mangle]
+pub extern "C" fn evdev_logins_kept() {
+    SESSION_GEN.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    let mut woken = 0u32;
+    for i in 0..MAX_CLIENTS {
+        let f = unsafe { arch_interrupt_save() };
+        {
+            let mut st = STATE.lock();
+            let c = &st.clients[i];
+            let (dev, open_id, pid) = (c.dev_id, c.open_id, c.pid);
+            if c.in_use && c.early && !c.graphical && st.revoke(dev, open_id, pid) == 0 { woken |= 1 << dev; }
+        }
+        unsafe { arch_interrupt_restore(f); }
+    }
+    for dev in 0..MAX_DEVICES as u32 {
+        if woken & (1 << dev) != 0 { wake_dev(dev); }
+    }
+}
+
+/// Moves whenever a session begins or ends on some VT.
+static SESSION_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// A session on VT `vt` begins or ends (`what`: `tty_server::vt::TEXT_ENDS` and
+/// its neighbours): revoke, as logind does with `EVIOCREVOKE`, the devices
+/// opened on that VT until now. Who may open one afterwards is for
+/// [`open_node`] to say.
+///
+/// The devices of the graphical session's process `owner` (0: it is dead) stay,
+/// those of its session too when it begins, and a [`EvClient::system`] one
+/// always. The end of a text login leaves a graphical session's alone, which
+/// may have begun meanwhile, and those of processes without a login id: the
+/// compositor of an older greetd has no other mark.
+///
+/// Called by `tty_server::vt` in task context with no lock held.
+#[no_mangle]
+pub extern "C" fn evdev_vt_session(vt: u32, owner: u32, what: u32) {
+    use tty_server::vt::{GRAPHICAL_STARTS, TEXT_ENDS};
+    SESSION_GEN.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    let mut woken = 0u32;
+    for i in 0..MAX_CLIENTS {
+        let f = unsafe { arch_interrupt_save() };
+        let key = {
+            let st = STATE.lock();
+            let c = &st.clients[i];
+            (c.in_use && c.vt == vt && !c.revoked && !c.system).then_some((c.dev_id, c.open_id, c.pid))
+        };
+        unsafe { arch_interrupt_restore(f); }
+        let Some((dev, open_id, pid)) = key else { continue };
+        let stays = owner != 0 && (sched::tgid_of(pid) == owner
+            || (what == GRAPHICAL_STARTS && tty_server::vt::graphical_vt_of(pid) == Some(vt as usize)));
+        let f = unsafe { arch_interrupt_save() };
+        {
+            let mut st = STATE.lock();
+            let c = &mut st.clients[i];
+            // Still the same open, and decided on what it is now.
+            if c.dev_id == dev && c.vt == vt && client_matches(c, open_id, pid) {
+                if stays { c.graphical |= what == GRAPHICAL_STARTS; }
+                else if !(what == TEXT_ENDS && (c.graphical || c.early)) && st.revoke(dev, open_id, pid) == 0 {
+                    tty_server::vt::stats::EV_REVOKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    woken |= 1 << dev;
+                }
+            }
+        }
+        unsafe { arch_interrupt_restore(f); }
+    }
+    for dev in 0..MAX_DEVICES as u32 {
+        if woken & (1 << dev) != 0 { wake_dev(dev); }
+    }
 }
 
 pub fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
@@ -1489,14 +1695,12 @@ pub fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
 
     match tag {
         vfs_server::VFS_OPEN => {
-            // Hot-plugged nodes see every open (register_device_notify_open),
-            // so the queue exists from open(2) on: a slot is then reused only
-            // after every fd of the old device is closed.
+            // Every node sees every open (register_device_notify_open), so the
+            // queue exists from open(2) on: it ends with the session it was
+            // opened in, and a hot-plugged node's slot is reused only after
+            // every fd of the old device is closed.
             let (open_id, pid) = client_key(msg);
-            let f = unsafe { arch_interrupt_save() };
-            let ok = STATE.lock().find_or_register(dev_id as u32, open_id, pid).is_some();
-            unsafe { arch_interrupt_restore(f); }
-            if ok { val_reply(0) } else { err_reply(-24) } // EMFILE: queue pool full
+            match open_node(dev_id as u32, open_id, pid) { 0 => val_reply(0), e => err_reply(e) }
         }
         vfs_server::VFS_READ => {
             let buf_ptr = arg(msg, 1) as usize;
@@ -1517,17 +1721,14 @@ pub fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
                 {
                     let f = unsafe { arch_interrupt_save() };
                     let mut st = STATE.lock();
-                    let slot = match st.find_or_register(dev_id as u32, open_id, pid) {
-                        Some(s) => s,
-                        None => { drop(st); unsafe { arch_interrupt_restore(f); } break; }
-                    };
-                    if st.clients[slot].revoked {
+                    let slot = st.reader(dev_id as u32, open_id, pid).filter(|&s| !st.clients[s].revoked);
+                    let Some(slot) = slot else {
                         drop(st);
                         unsafe { arch_interrupt_restore(f); }
                         tty_server::vt::stats::EV_REVOKED_REFUSALS
                             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                         return err_reply(-19); // ENODEV
-                    }
+                    };
                     while n < 8 && total_copied + (n + 1) * event_size <= count {
                         match st.clients[slot].pop() {
                             Some(ev) => { chunk[n] = ev; n += 1; }
@@ -1606,42 +1807,14 @@ pub fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
             }
 
             if cmd == 0x541B { // FIONREAD (type 'T', not 'E')
-                // The caller's OWN queue depth, REGISTERING one if this open has
-                // none yet. This arm used to take the non-registering `find`, on
-                // the reasoning that a probe must not cost one of the 16 slots
-                // and every reader reaches VFS_READ/VFS_POLL anyway. The second
-                // half of that is false, and it is false in a way that closes a
-                // loop: a client that asks FIONREAD *before every read* — which
-                // is a normal shape, and the one doomgeneric uses
-                // (`leandros_sdl.c` SDL_PollEvent, and the DRM backend's
-                // DG_GetKey) — never reaches VFS_READ at all, because the read
-                // is what it is gating. No queue, so FIONREAD answers 0; it
-                // answers 0, so no read; no read, so no queue. Permanently deaf,
-                // with every counter reporting healthy: `evpush` climbs,
-                // `broadcast` runs, and the events go to the queues of the
-                // clients that DID poll. Before the per-open queues (0bb50b8)
-                // this arm read a shared per-device ring that `push_event`
-                // filled whether or not anyone had registered, so the pattern
-                // worked by accident of that design.
-                //
-                // Registering here is also what makes the answer honest: FIONREAD
-                // promises "this many bytes are waiting for you", and only a
-                // queue that exists can accumulate them. The slot cost is real
-                // but bounded the same way every other registration is: the
-                // queue lives exactly as long as the open (VFS_CLOSE) or the
-                // task (`release_pid`), and a full pool refuses new opens
-                // rather than evicting a live one.
-                //
-                // The first FIONREAD on a fresh open still answers 0, correctly:
-                // the queue starts empty and collects from that moment. A caller
-                // that asks again next frame sees the events. It also fixes the
-                // VT tag, which `find_or_register` assigns at registration —
-                // pinned to the VT the client was actually on when it first
-                // asked, instead of never being assigned at all.
+                // The caller's OWN queue depth. The queue exists since the open,
+                // so a client that asks before every read and never reads while
+                // the answer is 0 (doomgeneric: `leandros_sdl.c` SDL_PollEvent,
+                // the DRM backend's DG_GetKey) sees its events too.
                 let f = unsafe { arch_interrupt_save() };
                 let queued = {
                     let mut st = STATE.lock();
-                    st.find_or_register(dev_id as u32, open_id, pid)
+                    st.reader(dev_id as u32, open_id, pid)
                       .map_or(0, |i| st.clients[i].count)
                 };
                 unsafe { arch_interrupt_restore(f); }
@@ -1745,11 +1918,11 @@ pub fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
                     if !matches!(clk, 0 | 1 | 7) { return err_reply(-22); } // REALTIME, MONOTONIC, BOOTTIME
                     let f = unsafe { arch_interrupt_save() };
                     let mut st = STATE.lock();
-                    let slot = st.find_or_register(dev_id as u32, open_id, pid);
+                    let slot = st.reader(dev_id as u32, open_id, pid);
                     if let Some(i) = slot { st.clients[i].clk = clk + 1; }
                     drop(st);
                     unsafe { arch_interrupt_restore(f); }
-                    if slot.is_some() { val_reply(0) } else { err_reply(-12) }
+                    if slot.is_some() { val_reply(0) } else { err_reply(-19) }
                 }
                 0x90 => { // EVIOCGRAB — ENFORCED (former work-tracker item 20)
                     // `_IOW('E', 0x90, int)`, but the int is passed BY VALUE:
@@ -1816,9 +1989,9 @@ pub fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
             let f = unsafe { arch_interrupt_save() };
             let (count, seq, revoked) = {
                 let mut st = STATE.lock();
-                match st.find_or_register(dev_id as u32, open_id, pid) {
+                match st.reader(dev_id as u32, open_id, pid) {
                     Some(i) => (st.clients[i].count, st.clients[i].seq, st.clients[i].revoked),
-                    None => (0, 0, false),
+                    None => (0, 0, true),
                 }
             };
             unsafe { arch_interrupt_restore(f); }
@@ -1875,33 +2048,13 @@ fn report_clients_full() {
     use core::sync::atomic::{AtomicBool, Ordering};
     static REPORTED: AtomicBool = AtomicBool::new(false);
     if REPORTED.swap(true, Ordering::Relaxed) { return; }
-    for &b in b"\n[EVDEV] client pool full (MAX_CLIENTS) -- new open refused, no live queue evicted\n" {
-        unsafe { arch_serial_putc(b); }
-    }
+    sched::conline::puts("\n[EVDEV] client pool full (MAX_CLIENTS) -- new open refused, no live queue evicted\n");
 }
 
-/// Retire the pid-keyed queues of task `pid` (it has exited). Such a queue
-/// (`open_id == 0`) is never named by a VFS_CLOSE, so without this it would
-/// hold its pool slot forever. Called from the kernel's task-exit hook.
+/// Task `pid` has exited: retire what hotplug readers it had. Called from the
+/// kernel's task-exit hook. The event queues go with their opens (VFS_CLOSE).
 pub fn release_pid(pid: u32) {
-    if pid == 0 { return; }
-    hp_release_pid(pid);
-    let f = unsafe { arch_interrupt_save() };
-    {
-        let mut st = STATE.lock();
-        for i in 0..MAX_CLIENTS {
-            let c = &st.clients[i];
-            if !(c.in_use && c.open_id == 0 && c.pid == pid) { continue; }
-            let dev = c.dev_id as usize;
-            st.clients[i].in_use = false;
-            st.clients[i].count = 0;
-            if dev < MAX_DEVICES {
-                let d = &mut st.devs[dev];
-                if d.grab_open == 0 && d.grab_pid == pid { d.ungrab(); }
-            }
-        }
-    }
-    unsafe { arch_interrupt_restore(f); }
+    if pid != 0 { hp_release_pid(pid); }
 }
 
 /// Pop one event for the in-kernel console (`read_input_byte`).
@@ -1971,13 +2124,14 @@ pub fn has_key_event(dev_id: u32) -> bool {
 /// EVIOCSCLOCKID. `clk` is the open's (`EvClient::clk`): the requested id plus one, 0 for
 /// never set (monotonic, the historical default here; Linux defaults to
 /// REALTIME but every libinput client sets its clock explicitly). Only
-/// CLOCK_REALTIME needs shifting; nothing here suspends, so BOOTTIME is
-/// monotonic.
+/// CLOCK_REALTIME and CLOCK_BOOTTIME (ahead by the time asleep) need shifting.
 fn restamp(evs: &mut [input_event], clk: u32) {
-    if clk != 1 { return; } // CLOCK_REALTIME (0) + 1
-    let mono = unsafe { arch_monotonic_ns() } as i128;
-    let real = sched::realtime_ns() as i128;
-    let off_us = (real - mono) / 1_000;
+    let off_us = match clk {
+        1 => (sched::realtime_ns() as i128 - unsafe { arch_monotonic_ns() } as i128) / 1_000, // CLOCK_REALTIME (0) + 1
+        8 => sched::slept_ns() as i128 / 1_000, // CLOCK_BOOTTIME (7) + 1
+        _ => 0,
+    };
+    if off_us == 0 { return; }
     for e in evs.iter_mut() {
         let us = e.time.tv_sec as i128 * 1_000_000 + e.time.tv_usec as i128 + off_us;
         let us = if us < 0 { 0 } else { us };
@@ -2073,7 +2227,10 @@ fn push_event_ex(dev_id: u32, type_: u16, code: u16, value: i32, users: bool) {
     // clause the first compositor to take the display would cut off the only
     // way to drive a headless boot.
     let serial_byte = dev_id == DEV_KEYBOARD as u32 && type_ == EV_KEY && value == 2;
-    let console_ok = serial_byte || tty_server::vt::console_keyboard_active();
+    // The console on screen, read once: every reader below decides on the same
+    // one, so a key that arrives during a switch has one destination.
+    let front = tty_server::vt::front();
+    let console_ok = serial_byte || front.keyboard_is_console();
 
     // Widen the serial exemption from the key to its whole FRAME — see
     // `LAST_KB_SERIAL`. Deliberately NOT folded into `console_ok`: the console
@@ -2094,9 +2251,6 @@ fn push_event_ex(dev_id: u32, type_: u16, code: u16, value: i32, users: bool) {
     };
 
     // Which VT the event belongs to, for the per-client gate in `broadcast`.
-    // One relaxed atomic load; safe from this IRQ context for the same reason
-    // `chord_key` is.
-    //
     // SERIAL IS EXEMPT HERE TOO (`serial_frame`, computed above), for the reason
     // above and one more. The console
     // tap already survives the gate by carrying `vt == 0`, so the exemption is
@@ -2114,7 +2268,7 @@ fn push_event_ex(dev_id: u32, type_: u16, code: u16, value: i32, users: bool) {
     // predicate) and the cost of it is one extra repeat event, not a stuck key:
     // the key-down that started the repeat was gated, and xkb ignores a repeat
     // for a key it never saw pressed.
-    let active_vt = tty_server::vt::active() as u32;
+    let active_vt = front.vt() as u32;
 
     // Text sessions on VT 2..6 (`vt::kbd_event`): a keyboard key typed while
     // one of them is on screen is translated into that session's input queue
@@ -2122,7 +2276,7 @@ fn push_event_ex(dev_id: u32, type_: u16, code: u16, value: i32, users: bool) {
     // modifiers are tracked from every edge whatever VT is up. Serial bytes are
     // never routed — they belong to the serial console wherever the display is.
     let console_ok = if dev_id == DEV_KEYBOARD as u32 && type_ == EV_KEY && !serial_byte {
-        if tty_server::vt::kbd_event(code, value, console_ok, now_us * 1_000) {
+        if tty_server::vt::kbd_event(front, code, value, console_ok, now_us * 1_000) {
             // A text VT's key: its session reader parks on its pty, which
             // only `wake_vt_sessions` (at the flush) names.
             VT_WAKE_PENDING.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -2238,8 +2392,7 @@ pub fn cleanup_pid(pid: u32) {
     for (d, (g_open, g_pid)) in holders.iter().enumerate() {
         if *g_open == 0 && *g_pid == 0 { continue; }
         // The grab is keyed by open, not by pid, so the pid it belongs to is
-        // whichever client answers that key — `grab_pid` alone is only
-        // authoritative for a pid-keyed queue.
+        // whichever client answers that key.
         let owner = st.clients.iter()
             .find(|c| c.dev_id == d as u32 && client_matches(c, *g_open, *g_pid))
             .map(|c| c.pid);
@@ -2264,18 +2417,7 @@ pub fn cleanup_pid(pid: u32) {
 /// diagnostic const the way `[EVSTAT]` is: a diagnostic you have to rebuild to
 /// enable is not there when the report arrives.
 fn log_registration(dev: u32, open_id: u32, pid: u32, vt: u32) {
-    fn s(m: &str) { for &b in m.as_bytes() { unsafe { arch_serial_putc(b) } } }
-    fn d(mut v: u64) {
-        let mut buf = [0u8; 20];
-        let mut i = buf.len();
-        loop {
-            i -= 1;
-            buf[i] = b'0' + (v % 10) as u8;
-            v /= 10;
-            if v == 0 { break; }
-        }
-        for &b in &buf[i..] { unsafe { arch_serial_putc(b) } }
-    }
+    use sched::conline::{dec as d, puts as s};
     s("[EVDEV] register dev="); d(dev as u64);
     s(" open=");
     if open_id == CONSOLE_OPEN_ID { s("console"); } else { d(open_id as u64); }
@@ -2296,10 +2438,12 @@ pub fn init(owner_pid: u32) -> Option<u32> {
         // on the keyboard node only: `read_input_byte` is the sole caller of
         // pop_event and only ever asks for device 0, and a tap on the tablet
         // would just accumulate motion nobody pops.
-        st.find_or_register(DEV_KEYBOARD as u32, CONSOLE_OPEN_ID, 0);
+        st.register(DEV_KEYBOARD as u32, CONSOLE_OPEN_ID, 0, CONSOLE_OPENER);
     }
-    vfs_server::register_device("/dev/input/event0", port_id, 0, 13, 64);
-    vfs_server::register_device("/dev/input/event1", port_id, 1, 13, 65);
+    // With the open: a queue belongs to the session that opened the device,
+    // however late its first read comes.
+    vfs_server::register_device_notify_open("/dev/input/event0", port_id, 0, 13, 64);
+    vfs_server::register_device_notify_open("/dev/input/event1", port_id, 1, 13, 65);
     vfs_server::register_device_notify_open("/dev/input/hotplug", port_id, HOTPLUG_DEV_ID, 10, 240);
     vfs_server::register_device_notify_open("/dev/uinput", port_id, uinput::UINPUT_DEV_ID, 10, 223);
     // Kernel-only: VFS_READ / VFS_IOCTL copy to and from the task named in
@@ -2641,12 +2785,9 @@ fn hp_release_pid(pid: u32) {
 pub fn hotplug_events() -> u64 { HP_EVENTS.load(core::sync::atomic::Ordering::Relaxed) }
 
 fn crate_log(what: &[u8], path: &str, name: &str) {
-    for &b in what { unsafe { arch_serial_putc(b) }; }
-    for &b in path.as_bytes() { unsafe { arch_serial_putc(b) }; }
-    if !name.is_empty() {
-        for &b in b" (" { unsafe { arch_serial_putc(b) }; }
-        for &b in name.as_bytes() { unsafe { arch_serial_putc(b) }; }
-        unsafe { arch_serial_putc(b')') };
-    }
-    unsafe { arch_serial_putc(b'\n') };
+    use sched::conline::{piece, puts};
+    piece(what);
+    puts(path);
+    if !name.is_empty() { puts(" ("); puts(name); puts(")"); }
+    puts("\n");
 }

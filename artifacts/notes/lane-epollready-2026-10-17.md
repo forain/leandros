@@ -212,7 +212,7 @@ HUP (if that changes, wake `poll_tag(UNIX, conn)`).
    the serial shell takes ~50 min; use a small page (anim.html) instead.
 
 Scratch (A/B images, scripts, logs):
-/private/tmp/claude-501/-Users-forain-code-leandros/d7f39651-5cb0-4edb-ab21-fbb65b064269/scratchpad/epr2/
+/tmp/leandros-notes/d7f39651-5cb0-4edb-ab21-fbb65b064269/scratchpad/epr2/
 - `legacy-<arch>.img` (`epoll.ready=0`), `ws-{new,leg}-aarch64.img`
   (`sched.wakestat=1` [+ `epoll.ready=0`]): rebuild after a rebuild with
   `scripts/set-image-cmdline.sh <copy> "<cmdline>"`.

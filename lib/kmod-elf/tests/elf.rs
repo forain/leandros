@@ -20,6 +20,7 @@ fn p32(v: &mut [u8], o: usize, x: u32) { v[o..o + 4].copy_from_slice(&x.to_le_by
 fn p64(v: &mut [u8], o: usize, x: u64) { v[o..o + 8].copy_from_slice(&x.to_le_bytes()) }
 fn g64(v: &[u8], o: usize) -> u64 { u64::from_le_bytes(v[o..o + 8].try_into().unwrap()) }
 const H: usize = 4096; // file offset of the KmodHeader
+const EXIT: usize = core::mem::offset_of!(KmodHeader, exit);
 
 #[test]
 fn layout_and_sizes() {
@@ -92,6 +93,14 @@ fn one_negative_per_variant() {
         neg(m, |v| v[H] ^= 1, ElfErr::Magic);
         neg(m, |v| p32(v, H + 8, kmod_abi::KMOD_ABI_VERSION + 1), ElfErr::AbiVersion);
         neg(m, |v| p64(v, H + 64, 0), ElfErr::InitNotRx);
+        neg(m, |v| p64(v, H + EXIT, 1), ElfErr::ExitNotRx);
+        neg(m, |v| { let ro = g64(v, ph(0) + 16); p64(v, H + EXIT, ro); }, ElfErr::ExitNotRx);
+        neg(m, |v| { let t = g64(v, ph(1) + 16) + g64(v, ph(1) + 40); p64(v, H + EXIT, t); }, ElfErr::ExitNotRx);
+        // in the text it is fine
+        let mut img = good(m);
+        let t = g64(&img, ph(1) + 16);
+        p64(&mut img, H + EXIT, t);
+        assert_eq!(validate(&img, &expect(m)).unwrap().hdr.exit, t);
     }
     // outside-window and build-id come from the expectation
     for m in MS {

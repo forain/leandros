@@ -197,7 +197,7 @@ uses `READ/WRITE(10)` or `(16)` past 2^32 sectors in chunks of at most 120 KiB, 
 three more; `ILLEGAL REQUEST`, `DATA PROTECT` and `Disconnected` are not retried.
 
 [usb_storage.rs](../../drivers/src/usb_storage.rs) wraps each LUN as a `BlockDevice` named `sdX`,
-flagged removable, and registers it with `blkdev`, which scans its partitions (`sda1`, `sda2`, …).
+flagged removable when the device says so (INQUIRY RMB: sticks and card readers, not USB hard disks), and registers it with `blkdev`, which scans its partitions (`sda1`, `sda2`, …).
 It runs in the kernel init task after `usb_hcd::init()`, so the stick is registered before init's
 first `/dev/root` attempt.
 
@@ -221,7 +221,7 @@ The PC's stick is a cheap USB 2.0 drive: a small write command takes 0.5 to 1.3 
 
 - A read queues **ahead of every queued write or flush** on the disk lock (`LockClass::Prio`), so it waits only for the one write command already on the wire. The old scheme helped only a read that was already waiting when a writer queued, and never for writers that may not sleep (boot 16: 2135 ms of lock wait behind two queued 1 s writes). A queued write is overtaken by at most 64 reads, then later reads queue behind it.
 - A sleepable write longer than one SCSI command hands the disk to waiting reads between commands and re-queues ahead of the other writes. A write or flush that may sleep also parks (at most 50 ms per request) while reads are queued.
-- Every write registers its LBA range before queueing; a read overlapping a registered write waits for it first, so a read never overtakes a write to the same blocks. `SYNCHRONIZE CACHE` stays write-class. Split writes were considered and left out: the cost is per command, not per byte.
+- Every write registers its LBA range before queueing; a read overlapping a registered write waits for it first, so a read never overtakes a write to the same blocks. `SYNCHRONIZE CACHE` stays write-class. Only a disk whose caching mode page has WCE set gets one (`ScsiDisk::write_cache`); a stick without that page counts as write through, as in Linux, and is not flushed. Split writes were considered and left out: the cost is per command, not per byte.
 - `KRawMutex::lock_class` queues a waiter by class (`Fifo`, `Prio` with a bypass bound, `Resume`), and callers that may not sleep are queued too and spin on their own entry.
 - A disk-lock wait of 300 ms or more prints `[IOWAIT]` (at most one per second); the `[usbms]` summary every 5 s splits lock waits into reads and writes (count, average, max) and names the three tasks blocked longest ([debugging.md](../development/debugging.md#storage-stalls-hung-lockhold-iowait-and-the-five-second-summaries)).
 
@@ -584,6 +584,12 @@ and EC GPE clearing (other GPE methods only with `acpi_power.gpe=1`). It exposes
   from sysfs, which is what the COSMIC battery applet shows. A battery reporting `now==0 && full==0` (a failed EC
   read) is treated as absent.
 - `/sys/class/leds/<vendor>::kbd_backlight` (lane kbdlight, 2026-11-26): a hardware driver registers get/set callbacks with `kbd_register`; `acpi_power.fake=1` serves a fake `hp::kbd_backlight` (max 2) for tests, and `brightness_hw_changed` reports a change the hardware made (the Fn key). UPower's `KbdBacklight` serves the first `kbd_backlight` LED and is not exported when there is none, as upowerd does, so the COSMIC applet hides the slider instead of showing NaN %. This unit has no keyboard-backlight driver yet; only the plumbing exists.
+- a power-off at critical battery: init does it; when the level has held for 60 s and init has not, the kernel asks init
+  once more and powers off itself 20 s later. 50 s after that request the power is cut whatever the shutdown is doing.
+  **The cut does not look at whether the sync still makes progress**, so a very slow disk with much to write can lose the
+  last writes, as in a power failure (f2fs recovers to its last checkpoint and fsyncs). That is on purpose: the battery
+  would do the same a little later. The critical-temperature power-off uses the same path (`hw_protection_poweroff`, first
+  step `thermal.emergency_ms`, 20 s)
 - an "ACPI Power Buttons" evdev switch device (lid as `SW_LID`, power button), and PS/2 E0 20/2E/30 as mute and volume
   keys. The HP brightness keys arrive as PS/2 set-1 `E0 12`/`E0 17` and map to `KEY_BRIGHTNESSDOWN`/`UP` (lane `bkeys`);
   other unmapped scancodes log `kbd: unmapped sc e0 xx dn|up` (rate-limited). `brightness` is writable by root and, since
@@ -792,4 +798,15 @@ A Ryzen 7000 desktop (Raphael iGPU) is a bring-up target. The kernel handles wha
 
 ### RTL8125B (10ec:8125, MAC version 63; lane r8125, 2026-12-06)
 
-Ported from Linux `drivers/net/ethernet/realtek/r8169_main.c` (`rtl_chip_infos[]` 0x7cf/0x641, `rtl_hw_init_8125`, `rtl_hw_start_8125`, `rtl_hw_start_8125b` + `rtl_hw_start_8125_common`, `rtl_init_rxcfg`, `rtl_wait_txrx_fifo_empty`, `rtl_get_events`/`rtl_ack_events`/`rtl_irq_enable` with `IntrMask_8125`/`IntrStatus_8125` (32-bit, 0x38/0x3c), `rtl8169_doorbell` with `TxPoll_8125` (0x90), `rtl_set_eee_txidle_timer`, `rtl_read_mac_address` MAC0_BKP), `r8169_phy_config.c` (`rtl8125b_hw_phy_config`, `rtl8125_phy_param`, `rtl8125_config_eee_phy`) and `drivers/net/phy/realtek/realtek_main.c` (`rtl822x_config_aneg`/`get_features` for the 2.5GBASE-T advertisement, `rtlgen_decode_physr` for the resolved speed). The tables live in `drivers/src/r8169_hw.rs` (host-tested in `drivers/r8169-tests`); the register sequences in `drivers/src/r8169.rs`. Link and speed come from the PHY (BMSR link bit and RTL_PHYSR), not the MAC's PHYstatus register. The PHY patch `rtl_nic/rtl8125b-2.fw` is staged from Alpine's `linux-firmware-rtl_nic` (`ports/alpine/firmware.list`; no blob is committed, the Realtek licence travels with the package) and runs through the same interpreter as the 8168 patches. ASPM/LTR (`rtl_enable_ltr`), RSS, multi-vector MSI-X, WoL and checksum/TSO offload are not ported. QEMU has no RTL8125 model, so it is only provable on the desktop (checklist: `artifacts/notes/r8125-window-checklist.md`).
+Ported from Linux `drivers/net/ethernet/realtek/r8169_main.c` (`rtl_chip_infos[]` 0x7cf/0x641, `rtl_hw_init_8125`, `rtl_hw_start_8125`, `rtl_hw_start_8125b` + `rtl_hw_start_8125_common`, `rtl_init_rxcfg`, `rtl_wait_txrx_fifo_empty`, `rtl_get_events`/`rtl_ack_events`/`rtl_irq_enable` with `IntrMask_8125`/`IntrStatus_8125` (32-bit, 0x38/0x3c), `rtl8169_doorbell` with `TxPoll_8125` (0x90), `rtl_set_eee_txidle_timer`, `rtl_read_mac_address` MAC0_BKP), `r8169_phy_config.c` (`rtl8125b_hw_phy_config`, `rtl8125_phy_param`, `rtl8125_config_eee_phy`) and `drivers/net/phy/realtek/realtek_main.c` (`rtl822x_config_aneg`/`get_features` for the 2.5GBASE-T advertisement, `rtlgen_decode_physr` for the resolved speed). The tables live in `drivers/src/r8169_hw.rs` (host-tested in `drivers/r8169-tests`); the register sequences in `drivers/src/r8169.rs`. Link and speed come from the PHY (BMSR link bit and RTL_PHYSR), not the MAC's PHYstatus register. The PHY patch `rtl_nic/rtl8125b-2.fw` is staged from Alpine's `linux-firmware-rtl_nic` (`ports/alpine/firmware.list`; no blob is committed, the Realtek licence travels with the package) and runs through the same interpreter as the 8168 patches. ASPM/LTR (`rtl_enable_ltr`), RSS, multi-vector MSI-X, WoL and checksum/TSO offload are not ported. Short UDP datagrams to the PTP ports 319/320 are padded as in `rtl8125_quirk_udp_padto`. `modules/r8169` carries the 10ec:8125 alias too. QEMU has no RTL8125 model, so it is only provable on the desktop.
+
+Trial steps (desktop, cable in the 8125 port, `r8169.debug=1` for the first boot):
+
+1. `dmesg | grep '\[r8169\]'` shows, in order: `found 10ec:8125 ... (rev 05`, `chip RTL8125B XID 641 MAC version 63`, a MAC address `from IDR` (or `MAC0_BKP`), `interrupt: MSI`, `firmware: ... rtl8125b-2.fw loaded`, `PHY configured`, `autonegotiation started (10/100/1000/2500)`, `eth0: link up 2500 Mbps full-duplex` (1000 on a gigabit port). An unknown revision or another XID: note `TxConfig` and stop.
+2. Pull and plug the cable: `link down`, then `link up`, and a new DHCP lease. Renegotiate on the switch side (2.5G to 1G): the speed in `/proc/net/nic` follows.
+3. 100 pings to the gateway without loss, also with `-s 1400`; ssh in and out; `nettest`.
+4. `iperf3` 30 s in each direction: no `RX stall`, `RX backlog`, `TX timeout` or `timeout waiting for` lines; `rx_missed` in `/proc/net/nic` stays near 0.
+5. 10 minutes idle, then ping again. Then kexec or reboot, and the NIC comes up again (a chip reset with DMA still running shows up here).
+6. With `CONFIG_R8169=m`: the module loads by its alias, and `rmmod r8169; modprobe r8169` brings the link back.
+
+If something is off: `r8169.fw=0`, `r8169.speed=100`, `r8169.msi=0`, `r8169.eee=1`, one at a time.

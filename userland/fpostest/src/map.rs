@@ -8,6 +8,7 @@ extern "C" {
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
     fn mount(src: *const std::ffi::c_char, dir: *const std::ffi::c_char, fs: *const std::ffi::c_char, fl: u64, data: *const u8) -> i32;
     fn umount2(dir: *const std::ffi::c_char, fl: i32) -> i32;
+    fn unshare(flags: i32) -> i32;
     fn getrlimit(what: i32, r: *mut [u64; 2]) -> i32;
     fn setrlimit(what: i32, r: *const [u64; 2]) -> i32;
 }
@@ -19,6 +20,7 @@ const X: i32 = 4;
 const SHARED: i32 = 1;
 const PRIVATE: i32 = 2;
 const EPERM: i32 = 1;
+const ENOENT: i32 = 2;
 const EBADF: i32 = 9;
 const EACCES: i32 = 13;
 const EFAULT: i32 = 14;
@@ -145,6 +147,48 @@ fn bar(o: &mut Out, what: String, fd: i32, fl: i32, then: i32) {
     o.say(given == 0 && moved < n / 2 && seen > n / 100, &what, "threads", format!("{n} mappings, mprotect refused {seen} times, granted {given} times, {moved} at another address"));
 }
 
+/// A file on a noexec mount cannot be mapped executable, however long its path is, without a name, and in a mount namespace.
+fn noexec(o: &mut Out, dir: &str) {
+    let refused = |nx: &str| -> Result<String, i32> {
+        let c = CString::new(nx).unwrap();
+        std::fs::create_dir_all(nx).map_err(|e| e.raw_os_error().unwrap_or(-1))?;
+        if unsafe { mount(c"none".as_ptr(), c.as_ptr(), c"tmpfs".as_ptr(), 8, std::ptr::null()) } != 0 { return Err(errno()); }
+        let p = format!("{nx}/a");
+        let f = file(&p, b'A');
+        let ex = || {
+            let m = unsafe { mmap(std::ptr::null_mut(), LEN, R | X, PRIVATE, f, 0) };
+            if m as isize == -1 { errno() } else { unsafe { munmap(m, LEN); } 0 }
+        };
+        let named = ex();
+        let _ = std::fs::remove_file(&p);
+        let s = format!("{named} {}", ex());
+        unsafe { close(f); umount2(c.as_ptr(), 0); }
+        Ok(s)
+    };
+    let top = format!("{dir}/fpos-nx");
+    let long = format!("{top}/{}/{}", "a".repeat(120), "b".repeat(120));
+    let want = format!("{EPERM} {EPERM}");
+    for (name, ns) in [("a short mount point", false), ("a long mount point", false), ("a short one in a mount namespace", true), ("a long one in a mount namespace", true)] {
+        let at = if name.contains("long") { &long } else { &top };
+        let mut fds = [0i32; 2];
+        unsafe { pipe(fds.as_mut_ptr()); }
+        // In a child: it leaves its mount namespace.
+        let k = unsafe { fork() };
+        if k == 0 {
+            const CLONE_NEWNS: i32 = 0x20000;
+            let s = if ns && (unsafe { unshare(CLONE_NEWNS) } != 0 || unsafe { mount(c"none".as_ptr(), c"/".as_ptr(), std::ptr::null(), 0x4_4000, std::ptr::null()) } != 0) { format!("no {}", errno()) }
+                    else { match refused(at) { Ok(s) => s, Err(e) => format!("no {e}") } };
+            unsafe { write(fds[1], s.as_ptr(), s.len()); _exit(0); }
+        }
+        let mut b = [0u8; 64];
+        let n = unsafe { close(fds[1]); let n = read(fds[0], b.as_mut_ptr(), 64); close(fds[0]); waitpid(k, std::ptr::null_mut(), 0); n.max(0) as usize };
+        let s = String::from_utf8_lossy(&b[..n]).into_owned();
+        if s == format!("no {EPERM}") { println!("{dir} mapswap noexec, {name}: INFO not root, not run"); continue; }
+        o.say(s == want, &format!("{dir} mapswap noexec, {name}"), "threads", format!("mmap with PROT_EXEC, and without a name: {s:?}, expected {want:?}"));
+    }
+    let _ = std::fs::remove_dir_all(&top);
+}
+
 pub fn swaps(o: &mut Out, dir: &str) {
     let (pa, pb) = (format!("{dir}/fpos-a"), format!("{dir}/fpos-b"));
     let (a, b) = (file(&pa, b'A'), file(&pb, b'B'));
@@ -181,6 +225,7 @@ pub fn swaps(o: &mut Out, dir: &str) {
         if e == EPERM { println!("{dir} mapswap noexec: INFO not root, not run"); } else { o.say(false, &w("noexec"), "threads", format!("mount: errno {e}")); }
     }
     let _ = std::fs::remove_dir(&nx);
+    noexec(o, dir);
     for f in [a, b, ro_a, ro_b, ma, mb, sa, sb] { unsafe { close(f); } }
     let _ = (std::fs::remove_file(&pa), std::fs::remove_file(&pb));
 }
@@ -215,6 +260,31 @@ pub fn access(o: &mut Out, dir: &str) {
     }
     unsafe { close(k); close(m); close(m2); }
     let _ = std::fs::remove_file(&p);
+    path_handles(o, dir);
+}
+
+/// A descriptor opened with O_PATH only names its file: mmap says EBADF whatever the file is, and before it looks at the
+/// length. Devices that are not there are passed over; /dev/zero always is.
+fn path_handles(o: &mut Out, dir: &str) {
+    let zero = opn("/dev/zero", O_RDWR);
+    let again = format!("/proc/self/fd/{zero}");
+    let mut bad = Vec::new();
+    for p in ["/dev/zero", &again, "/dev/null", "/dev/fb0", "/dev/dri/card0", "/dev/dri/renderD128", "/dev/video0", "/dev/snd/controlC0", dir] {
+        let c = std::ffi::CString::new(p).unwrap();
+        let fd = unsafe { open(c.as_ptr(), O_PATH, 0) };
+        if fd < 0 {
+            if errno() != ENOENT || p == "/dev/zero" || p == again { bad.push(format!("open {p}: errno {}", errno())); }
+            continue;
+        }
+        for (len, prot, fl) in [(LEN, R, SHARED), (LEN, R, PRIVATE), (LEN, R | W, SHARED), (LEN, R | W, PRIVATE), (0, R, SHARED)] {
+            let a = unsafe { mmap(std::ptr::null_mut(), len, prot, fl, fd, 0) };
+            let e = if a as isize == -1 { errno() } else { unsafe { munmap(a, len); } 0 };
+            if e != EBADF { bad.push(format!("{p} len {len} prot {prot} flags {fl}: errno {e} instead of {EBADF}")); }
+        }
+        unsafe { close(fd); }
+    }
+    unsafe { close(zero); }
+    o.say(bad.is_empty(), &format!("{dir} mapaccess path handles"), "threads", bad.join(", "));
 }
 
 /// pipe() fails more often than there are pipes in the system, then one more must work.
@@ -360,4 +430,49 @@ pub fn bench(p: &str, name: &str, line: &mut String) {
     }
     unsafe { close(fd); close(m); }
     for (w, b) in ["mapfile", "mapfiletouch", "mapmemfd", "mapmemfdtouch", "newpipe"].iter().zip(best) { *line += &format!(" {name}_{w}={b:.1}"); }
+}
+
+/// One thread reads a file into (or writes it from) a shared mapping of a memfd while another takes the mapping away. The
+/// call ends with what it moved or EFAULT, and the file can be used on.
+pub fn buffer_goes(o: &mut Out, dir: &str, wr: bool) {
+    const SIZE: usize = 1 << 20;
+    const N: u64 = 400;
+    let p = format!("{dir}/fpos-a");
+    let fd = opn(&p, O_RDWR | O_CREAT | O_TRUNC);
+    write_all(fd, &vec![b'A'; SIZE]);
+    let (t, at, ret) = (Turn::new(), AtomicU64::new(0), AtomicU64::new(0));
+    let (mut n, mut part, mut odd, mut aim) = (0u64, 0, 0, 0u64);
+    std::thread::scope(|s| {
+        s.spawn(|| t.serve(N, || {
+            let m = at.load(SeqCst) as *mut u8;
+            let r = unsafe { if wr { pwrite(fd, m, SIZE, 0) } else { pread(fd, m, SIZE, 0) } };
+            ret.store(if r < 0 { -(errno() as i64) } else { r as i64 } as u64, SeqCst);
+        }));
+        let since = std::time::Instant::now();
+        for i in 1..=N {
+            if since.elapsed().as_secs() < 4 {
+                let f = memfd(b'A', false);
+                assert!(unsafe { ftruncate(f, SIZE as i64) } == 0, "ftruncate: errno {}", errno());
+                let m = unsafe { mmap(std::ptr::null_mut(), SIZE, R | W, SHARED, f, 0) };
+                assert!(m as isize != -1, "mmap: errno {}", errno());
+                unsafe { m.write_bytes(b'A', SIZE); }
+                at.store(m as u64, SeqCst);
+                let t0 = std::time::Instant::now();
+                t.start(i);
+                if i <= 3 { t.wait(i); aim = t0.elapsed().as_nanos() as u64; } else { dup::spin(aim * (i % 20) / 20); }
+                // Nothing else may get the address while the call still uses it.
+                assert!(unsafe { mmap(m, SIZE, 0, PRIVATE | 0x20 | 0x10, -1, 0) } == m, "mmap: errno {}", errno());
+                t.wait(i);
+                let r = ret.load(SeqCst) as i64;
+                if r != SIZE as i64 { part += 1; if r != -(EFAULT as i64) && !(0..SIZE as i64).contains(&r) { odd += 1; } }
+                unsafe { munmap(m, SIZE); close(f); }
+                n = i;
+            } else { at.store(0, SeqCst); t.start(i); t.wait(i); } // too slow: the remaining calls fail at once
+        }
+    });
+    let whole = slurp(&p) == vec![b'A'; SIZE];
+    unsafe { close(fd); }
+    let _ = std::fs::remove_file(&p);
+    o.say(odd == 0 && whole && part > 0, &format!("{dir} bufgone {}", if wr { "write" } else { "read" }), "threads",
+          format!("{n} calls, {part} ended early, {odd} with an odd result, the file is {}", if whole { "right" } else { "WRONG" }));
 }

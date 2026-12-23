@@ -132,6 +132,22 @@ fn inherit_signal_actions(child: &mut task::Task, parent_tgid: u32) {
     }
 }
 
+/// A child whose tables exist (`before_enqueue`) but which is in no run queue yet. Dropped as it is, it gives them back.
+struct Unborn<U: FnOnce(u32)> { pid: u32, undo: Option<U> }
+
+impl<U: FnOnce(u32)> Unborn<U> {
+    fn new(pid: u32, undo: U) -> Self { crate::ksync::must_finish_begin(); Self { pid, undo: Some(undo) } }
+    /// It is in the run queue.
+    fn born(mut self) { self.undo = None; }
+}
+
+impl<U: FnOnce(u32)> Drop for Unborn<U> {
+    fn drop(&mut self) {
+        if let Some(u) = self.undo.take() { u(self.pid); }
+        crate::ksync::must_finish_end();
+    }
+}
+
 /// Perform a POSIX `fork()`.
 ///
 /// `frame_ptr` — virtual address of the `UserFrame` saved on the parent's
@@ -143,13 +159,17 @@ fn inherit_signal_actions(child: &mut task::Task, parent_tgid: u32) {
 /// child the instant it is enqueued, and if the child's first syscall
 /// (`pipe()`, `open()`) beats the fd-table clone, the VFS creates a fresh
 /// empty table and hands the child fd 0/1 for regular files — aliasing
-/// stdin/stdout.
+/// stdin/stdout.  A negative result fails the fork with that errno.
+///
+/// `undo` gives back what `before_enqueue` took, when it or anything after it
+/// fails.  From the one to the other, or to the child in the run queue, a kill
+/// of the parent's group waits for this thread: nobody else knows the child.
 ///
 /// Returns the child PID (> 0) to the parent, or a negative `errno` on error:
 /// * `-12` ENOMEM  — OOM or run queue full
 /// * `-38` ENOSYS  — architecture not supported
-pub fn fork_current(frame_ptr: usize, before_enqueue: impl FnOnce(u32)) -> isize {
-    fork_current_with(frame_ptr, ForkOpts::default(), before_enqueue)
+pub fn fork_current(frame_ptr: usize, before_enqueue: impl FnOnce(u32) -> isize, undo: impl FnOnce(u32)) -> isize {
+    fork_current_with(frame_ptr, ForkOpts::default(), before_enqueue, undo)
 }
 
 /// The clone(2)/clone3(2) options a copy-the-address-space fork honours.
@@ -180,11 +200,18 @@ pub struct ForkOpts {
     /// Mount namespace for the child; 0 = inherit the parent's.
     pub mntns: crate::ns::NsId,
     pub utsns: crate::ns::NsId,
+    /// CLONE_PARENT_SETTID: the word in the parent's memory that gets the child's tid (0 = none). It and
+    /// `set_ctid` should be present: they are stored under a spin lock at first; an address that cannot be stored to is ignored, as on Linux.
+    pub ptid: usize,
+    /// CLONE_CHILD_SETTID: the word in the child's memory that gets its tid (0 = none).
+    pub set_ctid: usize,
+    /// CLONE_CHILD_CLEARTID: the word that is set to 0 when the child ends (0 = none).
+    pub clear_ctid: usize,
 }
 
 impl Default for ForkOpts {
     fn default() -> Self {
-        ForkOpts { vfork: false, child_stack: 0, tls: None, exit_signal: 17, set_tid: None, share_fs: false, userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, mntns: 0, cgns: 0 }
+        ForkOpts { vfork: false, child_stack: 0, tls: None, exit_signal: 17, set_tid: None, share_fs: false, userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, mntns: 0, cgns: 0, ptid: 0, set_ctid: 0, clear_ctid: 0 }
     }
 }
 
@@ -199,13 +226,55 @@ fn join_fs_group(rq: &mut crate::runqueue::RunQueue, parent: u32, child: &mut ta
     child.cwd = p.cwd.clone();
     child.root = p.root.clone();
     child.umask = p.umask;
+    child.fs_at = p.fs_at;
+}
+
+/// The tid words that clone stores in the caller's memory: (address or 0, value). Linux stores them when nothing can fail
+/// any more and before the child runs, and ignores an address that cannot be stored to. That moment is a hold of
+/// RUN_QUEUE, where no page can be brought in; if one is missing or was written back, the hold is given up for it.
+struct TidWords { words: [(usize, u32); 2], tries: u32 }
+
+impl TidWords {
+    fn new(words: [(usize, u32); 2]) -> Self {
+        let mut t = TidWords { words, tries: 0 };
+        // A word in two pages is stored whole or not at all: both must be writable.
+        if t.words.iter().any(|w| w.0 % mm::buddy::PAGE_SIZE > mm::buddy::PAGE_SIZE - 4) { t.keep_writable(); }
+        t
+    }
+    fn keep_writable(&mut self) {
+        for w in self.words.iter_mut().filter(|w| w.0 != 0) {
+            if super::with_current_address_space_mut(|a| a.range_writable(w.0, 4)) != Some(true) { w.0 = 0; }
+        }
+    }
+    /// With RUN_QUEUE held, in the hold that enqueues the child. False: let go of it, call [`Self::page_in`], start over.
+    /// Each word is for itself: one that cannot be stored to does not keep the other from being stored.
+    fn store(&mut self) -> bool {
+        for w in self.words.iter_mut().filter(|w| w.0 != 0) {
+            if crate::uaccess::write_user_u32_nofault(w.0, w.1) { w.0 = 0; }
+        }
+        self.tries >= 8 || self.words.iter().all(|w| w.0 == 0)
+    }
+    /// Make the pages present and writable, as the caller's own store would; forget a word whose memory may not be written.
+    fn page_in(&mut self) {
+        // Reading a file may sleep, and a thread killed meanwhile has a half made child to give back.
+        let _finish = crate::ksync::MustFinish::new();
+        self.tries += 1;
+        for &(va, _) in &self.words { super::prefault_current_range(va, 4, false); }
+        self.keep_writable();
+    }
+}
+
+/// Will the hold of RUN_QUEUE that was to enqueue a child of `parent` refuse it?
+fn refused_locked(rq: &crate::runqueue::RunQueue, parent: u32, new_process: bool, pidns: crate::ns::NsId) -> bool {
+    super::group_exiting_locked(rq, parent) || super::admit_locked(rq, new_process) != 0
+        || (pidns != 0 && crate::ns::pid_dead_in_chain(pidns))
 }
 
 /// [`fork_current`] with clone flags applied (see [`ForkOpts`]).
-pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl FnOnce(u32)) -> isize {
+pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl FnOnce(u32) -> isize, undo: impl FnOnce(u32)) -> isize {
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        let _ = (frame_ptr, opts, before_enqueue);
+        let _ = (frame_ptr, opts, before_enqueue, undo);
         return -38; // ENOSYS on other architectures
     }
 
@@ -298,18 +367,25 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // CLONE_CHUNK_PAGES pages. Siblings stay quiesced for the whole loop,
         // so only a foreign locker can touch the AS in between; the lock
         // epoch catches that and the clone restarts (a dropped partial
-        // child undoes its own refcounts). The third attempt is one hold.
+        // child undoes its own refcounts). From the third attempt on only a
+        // change of the VMAs does that: others may lock this address space
+        // all the time (`/proc`). Pages they touch in between are copied as
+        // they are found; what a walk over all address spaces did meanwhile
+        // is done to the child again, by a mark taken before the copy.
         const CLONE_CHUNK_PAGES: usize = 2048;
         let mut as_raw_ptr = as_raw_ptr;
         let mut root = child_pt;
         let mut restarts = 0u32;
         let mut holds = 0usize;
         let mut vanished = false;
+        let mut early_mark = None;
         let cloned = 'outer: loop {
-            let budget = if restarts >= 2 { usize::MAX } else { CLONE_CHUNK_PAGES };
+            let lenient = restarts >= 2;
+            drop(early_mark.take());
+            if lenient { early_mark = Some(crate::aswalk::ForkMark::take(unsafe { &*as_raw_ptr })); }
             let mut cur = match unsafe { mm::cow::clone_as_begin(&*as_raw_ptr, root) } { Some(c) => c, None => break 'outer None };
             loop {
-                match unsafe { mm::cow::clone_as_step(&mut *as_raw_ptr, &mut cur, budget) } {
+                match unsafe { mm::cow::clone_as_step(&mut *as_raw_ptr, &mut cur, CLONE_CHUNK_PAGES) } {
                     Ok(true) => {
                         holds += cur.steps;
                         break 'outer Some(unsafe { mm::cow::clone_as_finish(&*as_raw_ptr, cur) });
@@ -321,13 +397,18 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                     Err(mm::cow::CloneErr::Shape) => { holds += cur.steps; drop(cur); restarts += 1; break; }
                 }
                 let epoch = unsafe { (*as_raw_ptr).lock_epoch.load(core::sync::atomic::Ordering::Relaxed) };
+                let shape = unsafe { (*as_raw_ptr).shape() };
                 unsafe { super::unlock_address_space(as_raw_ptr); }
                 super::irq_window();
+                // Being killed: nobody will see the child or this answer.
+                if super::signal::fatal_signal_pending() { holds += cur.steps; drop(cur); vanished = true; break 'outer None; }
                 as_raw_ptr = match super::lock_leader_address_space(parent_pid) {
                     Some(p) => p,
                     None => { holds += cur.steps; drop(cur); vanished = true; break 'outer None; }
                 };
-                if unsafe { (*as_raw_ptr).lock_epoch.load(core::sync::atomic::Ordering::Relaxed) } != epoch.wrapping_add(1) {
+                let changed = if lenient { unsafe { (*as_raw_ptr).shape() != shape } }
+                    else { unsafe { (*as_raw_ptr).lock_epoch.load(core::sync::atomic::Ordering::Relaxed) != epoch.wrapping_add(1) } };
+                if changed {
                     holds += cur.steps; drop(cur); restarts += 1; break;
                 }
             }
@@ -346,7 +427,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             return -3; // ESRCH — the task exited while the clone was unlocked
         }
         // Still under the parent's `busy`: which walks over all address spaces the child is up to date with.
-        let walks = crate::aswalk::ForkMark::take(unsafe { &*as_raw_ptr });
+        let mut walks = early_mark.unwrap_or_else(|| crate::aswalk::ForkMark::take(unsafe { &*as_raw_ptr }));
         unsafe { super::unlock_address_space(as_raw_ptr); }
         if quiesced { super::unquiesce_thread_group(); }
         FORK_HOLDS.store(holds, core::sync::atomic::Ordering::Relaxed);
@@ -429,21 +510,21 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         let (pmm, caps, puser, oom_adj, persona, pnet, pipc, pmnt, putsns) = {
             let rq = super::RUN_QUEUE.lock();
             match rq.find_pid(parent_pid) {
-                Some(t) => (t.mm_userns.id(), t.caps, t.userns.id(), t.oom_score_adj, t.persona,
+                Some(t) => (t.mm_userns.id(), t.caps, t.userns.id(), t.oom_score_adj, (t.persona, t.audit),
                             t.netns.id(), t.ipcns.id(), t.mntns.id(), t.utsns.id()),
-                None => (0, crate::caps::ROOT_CAPS, 0, 0, 0, 0, 0, 0, 0),
+                None => (0, crate::caps::ROOT_CAPS, 0, 0, (0, crate::audit::NONE), 0, 0, 0, 0),
             }
         };
         let pmnt = if opts.mntns != 0 { opts.mntns } else { pmnt };
         let putsns = if opts.utsns != 0 { opts.utsns } else { putsns };
-        let (pcg, pcgns) = super::RUN_QUEUE.lock().find_pid(parent_pid)
-            .map(|t| (t.cgroup, t.cgns.id())).unwrap_or((0, 0));
+        let pcgns = super::RUN_QUEUE.lock().find_pid(parent_pid)
+            .map(|t| t.cgns.id()).unwrap_or(0);
         let pcgns = if opts.cgns != 0 { opts.cgns } else { pcgns };
         let pnet = if opts.netns != 0 { opts.netns } else { pnet };
         let pipc = if opts.ipcns != 0 { opts.ipcns } else { pipc };
         let (caps, puser) = if opts.userns != 0 { (crate::caps::userns_root_caps(caps[3]), opts.userns) } else { (caps, puser) };
-        let (heap_start, heap_end, pid, parent_tgid, pgid, sid, uid, gid, euid, egid, suid, sgid, cwd, tls_base,
-             nice, umask, root, signal_mask, groups, altstack, no_new_privs) = {
+        let (heap_start, heap_end, pid, parent_tgid, pgid, sid, uid, gid, euid, egid, suid, sgid, cwd,
+             nice, (umask, fs_at), root, signal_mask, groups, altstack, no_new_privs) = {
             let rq = super::RUN_QUEUE.lock();
             if let Some(t) = rq.find_pid(parent_pid) {
                 let leader = rq.find_pid(t.tgid).unwrap_or(t);
@@ -453,8 +534,8 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                     .map(|a| (a.heap_start, a.heap_end))
                     .unwrap_or((0, 0));
                 (hs, he, t.pid, t.tgid, t.pgid, t.sid,
-                 t.uid, t.gid, t.euid, t.egid, t.suid, t.sgid, t.cwd.clone(), t.tls_base,
-                 t.priority, t.umask, t.root.clone(), t.signal_mask, (t.ngroups, t.groups),
+                 t.uid, t.gid, t.euid, t.egid, t.suid, t.sgid, t.cwd.clone(),
+                 t.priority, (t.umask, t.fs_at), t.root.clone(), t.signal_mask, (t.ngroups, t.groups),
                  (t.altstack_sp, t.altstack_size, t.altstack_flags),
                  (t.no_new_privs, t.fsuid, t.fsgid, t.dumpable))
             } else {
@@ -472,28 +553,16 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // this the child's first #[thread_local] access (errno, etc.) reads
         // through a null TLS base and faults.
         //
-        // On x86-64 the kernel maintains the TLS base itself (arch_prctl
-        // ARCH_SET_FS traps into set_fs_base), so Task::tls_base is
-        // authoritative and used directly.
-        //
-        // On AArch64 there is NO such trap: musl (and any libc that follows
-        // the aarch64 ABI) installs the main thread's TLS with a bare
-        // `msr tpidr_el0` from EL0, which the kernel never observes, so the
-        // Task::tls_base shadow field stays 0 for the whole process lifetime
-        // (see context::current_tls_base's doc comment). Copying that 0 into
-        // the child gives it a NULL TLS base. The live register is the only
-        // source of truth, so read it directly — exactly as clone_thread
-        // already does for its vfork-style fallback. This was masked for the
-        // common fork-then-immediately-execve case (arch_execve_return zeroes
-        // tpidr_el0 anyway, and musl's raw fork+exec child touches no TLS),
-        // but Rust std's fork+exec child runs #[thread_local]-touching Rust
-        // code *between* fork and execve, so it faulted on the null base
-        // (e.g. brush -c spawning an external command).
+        // The live register is the only source of truth on both architectures:
+        // user mode sets it without the kernel noticing (`msr tpidr_el0` on
+        // AArch64, `wrfsbase` on x86-64, where CR4.FSGSBASE is on). Linux
+        // saves the register first, too (`current_save_fsgs`). A copy kept in
+        // the Task gave the child a stale or null TLS base.
+        let tls_base = opts.tls.unwrap_or_else(crate::context::current_tls_base);
         #[cfg(target_arch = "x86_64")]
-        { child_ctx.fs_base = opts.tls.unwrap_or(tls_base); }
+        { child_ctx.fs_base = tls_base; child_ctx.gs_base = crate::context::current_gs_base(); }
         #[cfg(target_arch = "aarch64")]
-        { child_ctx.tpidr_el0 = opts.tls.unwrap_or_else(crate::context::current_tls_base); }
-        let tls_base = opts.tls.unwrap_or(tls_base);
+        { child_ctx.tpidr_el0 = tls_base; }
 
         crate::prof::stamp(48);
         // ── Step 7: build and enqueue child task ──────────────────────────────
@@ -502,9 +571,6 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             child_pid, 0, stack_base_virt, stack_size, child_pt,
         );
         child.ctx           = child_ctx;
-        child.tls_base      = tls_base;
-        // fork copies the user GS base along with everything else (Linux).
-        child.user_gs_base  = super::get_user_gs_base();
         child_as.owner_tgid.store(child_pid as usize, core::sync::atomic::Ordering::Relaxed);
         child.address_space = Some(alloc::sync::Arc::new(child_as));
         child.ppid          = pid;
@@ -516,7 +582,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         child.gid           = gid;
         child.euid          = euid;
         child.caps          = caps;
-        child.oom_score_adj = oom_adj; child.persona = persona;
+        child.oom_score_adj = oom_adj; (child.persona, child.audit) = persona;
         child.userns        = crate::ns::NsRef::get(puser);
         child.mm_userns     = crate::ns::NsRef::get(pmm);
         child.pidns         = crate::ns::NsRef::get(pidns_target);
@@ -526,7 +592,6 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         child.mntns         = crate::ns::NsRef::get(pmnt);
         child.utsns         = crate::ns::NsRef::get(putsns);
         child.cgns          = crate::ns::NsRef::get(pcgns);
-        child.cgroup        = pcg;
         child.egid          = egid;
         child.suid          = suid;
         child.sgid          = sgid;
@@ -552,6 +617,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         child.umask         = umask;
         // A chrooted parent's children stay in the jail.
         child.root          = root;
+        child.fs_at         = fs_at;
         // POSIX fork(2): the child inherits the calling *thread's* signal
         // mask and the process's signal dispositions; only the pending set
         // starts empty (which `Task::new_kernel` already guarantees).
@@ -587,21 +653,58 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
 
         // Give the caller its chance to set up per-child kernel state (VFS
         // fd table) while the child is still invisible to other CPUs.
-        before_enqueue(child_pid);
-        if crate::asfree::any_armed() { crate::asfree::fork_hold(parent_tgid); }
+        let unborn = Unborn::new(child_pid, undo);
+        let e = before_enqueue(child_pid);
+        if e < 0 {
+            drop(child);
+            super::free_kstack(stack_base_virt);
+            return e;
+        }
+        if crate::asfree::any_armed() { crate::asfree::fork_hold(parent_tgid); crate::killcheck::fork_point(parent_tgid); }
+
+        // The tid words. The parent's is stored after the copy, so the child does not see it in memory that is not shared.
+        let own = (opts.ptid, child_pid);
+        let mut shared = (0, 0);
+        if opts.set_ctid != 0 {
+            // The child's own view: 1 when it is about to become a namespace init.
+            let v = if pidns_target != 0 && crate::ns::pid_init(pidns_target) == 0 { 1 } else { child_pid };
+            if let Some(a) = child.address_space.as_ref() {
+                // SAFETY: nobody else can reach the child's space: it is in no slot and never ran.
+                let a = unsafe { &mut *(alloc::sync::Arc::as_ptr(a) as *mut mm::vmm::AddressSpace) };
+                // Shared memory is stored to through the parent: a file's page may need its filesystem first, and the
+                // walks over all address spaces do not find the child yet.
+                match a.find(opts.set_ctid).map(|r| r.map_flags & mm::vmm::MAP_SHARED != 0) {
+                    Some(true) => shared = (opts.set_ctid, v),
+                    Some(false) => { let _ = a.write_user_buf(opts.set_ctid, &v.to_ne_bytes()); }
+                    None => {}
+                }
+            }
+        }
+        child.clear_child_tid = opts.clear_ctid;
+        let mut words = TidWords::new([own, shared]);
 
         crate::prof::stamp(49);
         child.exit_signal = opts.exit_signal;
-        let (mut protected, mut zapped) = (false, false);
+        let (mut protected, mut zaps) = (false, 0u32);
         let mut rq = loop {
             let rq = super::lock_rq_room(1);
             use crate::aswalk::{Kind, FORKS_REDONE};
             let protect = !protected && walks.missed(Kind::Protect);
-            let zap = !zapped && walks.missed(Kind::Zap);
-            if !(protect || zap) { break rq; }
+            let zap = zaps < 8 && walks.missed(Kind::Zap);
+            if !(protect || zap) {
+                if refused_locked(&rq, parent_pid, true, pidns_target) || words.store() { break rq; }
+                drop(rq);
+                match child.address_space.as_ref() {
+                    Some(a) => walks.paused(a, || words.page_in()),
+                    None => words.page_in(),
+                }
+                continue;
+            }
             // A write-back or a truncate went through all processes while this child was in none of them. Do to the
-            // whole child what the walk did to its pages; after that no walk of that kind has anything to do in it.
+            // whole child what the walk did to its pages. After that no write-back has anything to do in it; a truncate
+            // begun since can have left private copies past a newer end, so that one is looked for again (bounded).
             drop(rq);
+            if zap { walks.renew(Kind::Zap); }
             if let Some(a) = child.address_space.as_ref() {
                 // SAFETY: nobody else can reach the child's space: it is in no slot and never ran.
                 let a = unsafe { &mut *(alloc::sync::Arc::as_ptr(a) as *mut mm::vmm::AddressSpace) };
@@ -609,12 +712,16 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                 if zap { a.zap_all_refaultable(); }
             }
             protected |= protect;
-            zapped |= zap;
+            zaps += zap as u32;
             if protect { FORKS_REDONE[Kind::Protect as usize].fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
             if zap { FORKS_REDONE[Kind::Zap as usize].fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
         };
         if opts.share_fs { join_fs_group(&mut rq, parent_pid, &mut child); }
-        if let Some(p) = rq.find_pid(parent_pid) { child.seccomp.inherit_from(&p.seccomp); }
+        if let Some(p) = rq.find_pid(parent_pid) {
+            child.seccomp.inherit_from(&p.seccomp);
+            child.exec_id = p.exec_id;
+            child.parent_exec_id = p.exec_id;
+        }
         if super::group_exiting_locked(&rq, parent_pid) {
             // Lane exitexec: see `group_exiting_locked`.
             drop(rq);
@@ -640,6 +747,13 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             super::free_kstack(stack_base_virt);
             return -12; // ENOMEM
         }
+        if crate::cgroup::join_parent(&rq, parent_pid, &mut child) != 0 {
+            drop(rq);
+            drop(child);
+            super::free_kstack(stack_base_virt);
+            return -11; // EAGAIN: pids.max
+        }
+        let killed = crate::cgroup::killed(&child);
         crate::pidns::claim_init(pidns_target, child_pid);
         if !rq.enqueue(child) {
             if pidns_target != 0 { crate::ns::set_pid_dead(pidns_target); }
@@ -652,7 +766,10 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             super::free_kstack(stack_base_virt);
             return -11; // EAGAIN
         }
+        // The caller's cgroup is being killed: a child nobody has listed goes with it.
+        if killed { let _ = super::post_signal_process(&mut rq, child_pid, 9, crate::task::SigInfo::KERNEL); }
         drop(rq);
+        unborn.born();
         drop(walks); // the child is where a walk finds it; the wait below may last for ever
         super::wake_up_an_idle_cpu();
         crate::prof::stamp(50);
@@ -701,7 +818,7 @@ fn vfork_wait(child_pid: u32) {
 /// then parks in `__tl_lock` holding `__malloc_lock`, and the process wedges
 /// — cosmic-comp's first keybinding spawn.
 ///
-/// `before_enqueue` mirrors `fork_current`'s hook of the same name: it runs
+/// `before_enqueue` and `undo` mirror `fork_current`'s: the first runs
 /// with the child's PID after construction but before the child is made
 /// runnable, so the caller can duplicate per-process kernel-side state (the
 /// VFS fd table) with no window for the child to run a syscall against a
@@ -717,7 +834,8 @@ pub fn clone_thread(
     ctid:        usize,
     frame_ptr:   usize,
     mntns:       crate::ns::NsId,
-    before_enqueue: impl FnOnce(u32),
+    before_enqueue: impl FnOnce(u32) -> isize,
+    undo:        impl FnOnce(u32),
 ) -> isize {
     #[allow(dead_code)]
     const CLONE_SETTLS:         usize = 0x0008_0000;
@@ -776,7 +894,7 @@ pub fn clone_thread(
         // Real Linux clone() always inherits the caller's *current* TLS base
         // into the child; CLONE_SETTLS only *overrides* it with a caller-
         // supplied one, it's never the difference between "some TLS" and
-        // "no TLS" (see fork_current's identical t.tls_base carry-over,
+        // "no TLS" (see the same step in fork_current,
         // which covers the CLONE_VM-clear fork() case). Forcing 0 here for
         // any clone() that omits CLONE_SETTLS broke vfork()-style spawns —
         // musl's Command::spawn() posix_spawn fast path calls
@@ -784,10 +902,7 @@ pub fn clone_thread(
         // expecting the child to keep running with the parent's live TLS
         // block (e.g. for errno) until it execve()s or _exit()s. Zeroing it
         // null-derefs on the child's very first thread-local access.
-        // Read the register directly (crate::context::current_tls_base), not
-        // Task::tls_base — that shadow field is never populated on AArch64
-        // (see current_tls_base's doc comment), and reading it here would
-        // silently reintroduce the same null-TLS crash on that arch alone.
+        // The register, not a copy in the Task: see `current_tls_base`.
         let child_tls = if flags & CLONE_SETTLS != 0 { tls as u64 } else { crate::context::current_tls_base() };
 
         #[cfg(target_arch = "aarch64")]
@@ -818,6 +933,8 @@ pub fn clone_thread(
             }
             child_ctx.rsp = child_ksp as u64;
             child_ctx.fs_base = child_tls;
+            // A thread starts with its creator's GS base, as on Linux.
+            child_ctx.gs_base = crate::context::current_gs_base();
         }
 
         // ── Collect parent credentials and page table ─────────────────────────
@@ -825,17 +942,17 @@ pub fn clone_thread(
         let pmm = super::RUN_QUEUE.lock().find_pid(parent_pid).map(|t| t.mm_userns.id()).unwrap_or(0);
         let (caps, puser) = super::RUN_QUEUE.lock().find_pid(parent_pid)
             .map(|t| (t.caps, t.userns.id())).unwrap_or((crate::caps::ROOT_CAPS, 0));
-        let (oom_adj, persona) = super::RUN_QUEUE.lock().find_pid(parent_pid).map(|t| (t.oom_score_adj, t.persona)).unwrap_or((0, 0));
+        let (oom_adj, persona) = super::RUN_QUEUE.lock().find_pid(parent_pid).map(|t| (t.oom_score_adj, (t.persona, t.audit))).unwrap_or((0, (0, crate::audit::NONE)));
         let (pnet, pipc) = super::RUN_QUEUE.lock().find_pid(parent_pid)
             .map(|t| (t.netns.id(), t.ipcns.id())).unwrap_or((0, 0));
         let pmnt = super::RUN_QUEUE.lock().find_pid(parent_pid).map(|t| t.mntns.id()).unwrap_or(0);
         // CLONE_NEWNS|CLONE_VM (not a thread): the child starts in the new tree.
         let pmnt = if mntns != 0 { mntns } else { pmnt };
         let putsns = super::RUN_QUEUE.lock().find_pid(parent_pid).map(|t| t.utsns.id()).unwrap_or(0);
-        let (pcg, pcgns) = super::RUN_QUEUE.lock().find_pid(parent_pid)
-            .map(|t| (t.cgroup, t.cgns.id())).unwrap_or((0, 0));
+        let pcgns = super::RUN_QUEUE.lock().find_pid(parent_pid)
+            .map(|t| t.cgns.id()).unwrap_or(0);
         let (page_table, parent_tgid, pgid, sid, uid, gid, euid, egid, suid, sgid, heap_start, heap_end,
-             cwd, leader_as, nice, umask, root, signal_mask, groups,
+             cwd, leader_as, nice, (umask, fs_at), root, signal_mask, groups,
              no_new_privs) = {
             let rq = super::RUN_QUEUE.lock();
             match rq.find_pid(parent_pid) {
@@ -851,7 +968,7 @@ pub fn clone_thread(
                     // note at the assignment).
                     (t.page_table, t.tgid, t.pgid, t.sid,
                      t.uid, t.gid, t.euid, t.egid, t.suid, t.sgid, hs, he, t.cwd.clone(),
-                     leader.address_space.clone(), t.priority, t.umask, t.root.clone(),
+                     leader.address_space.clone(), t.priority, (t.umask, t.fs_at), t.root.clone(),
                      t.signal_mask, (t.ngroups, t.groups),
                      (t.no_new_privs, t.fsuid, t.fsgid, t.dumpable))
                 }
@@ -863,28 +980,20 @@ pub fn clone_thread(
         };
 
 
-        // Write child PID to ctid (CLONE_CHILD_SETTID) and ptid
-        // (CLONE_PARENT_SETTID). Both land before the child is enqueued, so
-        // neither side can observe a stale word: under CLONE_VM the parent's
-        // store is the child's view too.
-        // The caller prefaults the words. A bad pointer is ignored, as on Linux.
-        let put = |va: usize, v: u32| {
-            let _ = super::with_current_address_space_mut(|a| a.write_user_buf(va, &v.to_ne_bytes()));
-        };
-        if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
-            // The child's own view: 1 when it is about to become a namespace init.
-            put(ctid, if pidns_target != 0 && crate::ns::pid_init(pidns_target) == 0 { 1 } else { child_pid });
-        }
-        if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 { put(ptid, child_pid); }
+        // The tid words (CLONE_PARENT_SETTID, CLONE_CHILD_SETTID) are stored before the child is enqueued, so neither side
+        // can observe a stale one: under CLONE_VM the parent's store is the child's view too. The child's own number is
+        // 1 when it is about to become a namespace init, and comes second, as on Linux.
+        let mut words = TidWords::new([
+            (if flags & CLONE_PARENT_SETTID != 0 { ptid } else { 0 }, child_pid),
+            (if flags & CLONE_CHILD_SETTID != 0 { ctid } else { 0 },
+             if pidns_target != 0 && crate::ns::pid_init(pidns_target) == 0 { 1 } else { child_pid }),
+        ]);
 
         // ── Build and enqueue child task ──────────────────────────────────────
         let mut child = task::Task::new_kernel(
             child_pid, 0, stack_base_virt, stack_size, page_table,
         );
         child.ctx        = child_ctx;
-        child.tls_base   = child_tls;
-        // A thread starts with its creator's GS base, as on Linux.
-        child.user_gs_base = super::get_user_gs_base();
         child.ppid       = parent_pid;
         child.tgid       = if flags & CLONE_THREAD != 0 { parent_tgid } else { child_pid };
         // Every child aliases the same Arc — not a copy: the whole point of
@@ -915,7 +1024,7 @@ pub fn clone_thread(
         child.uid        = uid;  child.gid  = gid;
         child.euid       = euid; child.egid = egid;
         child.caps       = caps;
-        child.oom_score_adj = oom_adj; child.persona = persona;
+        child.oom_score_adj = oom_adj; (child.persona, child.audit) = persona;
         child.userns     = crate::ns::NsRef::get(puser);
         child.mm_userns  = crate::ns::NsRef::get(pmm);
         child.pidns      = crate::ns::NsRef::get(pidns_target);
@@ -925,7 +1034,6 @@ pub fn clone_thread(
         child.mntns      = crate::ns::NsRef::get(pmnt);
         child.utsns      = crate::ns::NsRef::get(putsns);
         child.cgns       = crate::ns::NsRef::get(pcgns);
-        child.cgroup     = pcg;
         child.suid       = suid; child.sgid = sgid;
         child.ngroups    = groups.0; child.groups = groups.1;
         (child.no_new_privs, child.fsuid, child.fsgid, child.dumpable) = no_new_privs;
@@ -940,6 +1048,7 @@ pub fn clone_thread(
         child.weight     = task::nice_to_weight(nice);
         child.umask      = umask;
         child.root       = root;
+        child.fs_at      = fs_at;
         // A new thread starts with its creator's signal mask (POSIX
         // pthread_create), and so does a vfork-style child (fork semantics).
         // Dispositions live on the thread-group leader, so a CLONE_THREAD
@@ -967,15 +1076,30 @@ pub fn clone_thread(
         if flags & CLONE_THREAD == 0 {
             super::inherit_exe_path(parent_tgid, child_pid);
         }
-        before_enqueue(child_pid);
+        let unborn = Unborn::new(child_pid, undo);
+        let e = before_enqueue(child_pid);
+        if e < 0 {
+            drop(child);
+            super::free_kstack(stack_base_virt);
+            return e;
+        }
 
         // A new process reports its exit with the CSIGNAL byte (SIGCHLD for
         // fork/vfork, anything for clone, 0 for none); a thread never does.
         child.mm_borrowed = flags & CLONE_THREAD == 0 && flags & CLONE_VM != 0;
         child.exit_signal = if flags & CLONE_THREAD == 0 { (flags & 0xff) as u8 } else { 0 };
-        let mut rq = super::lock_rq_room(1);
+        let mut rq = loop {
+            let rq = super::lock_rq_room(1);
+            if refused_locked(&rq, parent_pid, flags & CLONE_THREAD == 0, pidns_target) || words.store() { break rq; }
+            drop(rq);
+            words.page_in();
+        };
         if flags & CLONE_FS != 0 { join_fs_group(&mut rq, parent_pid, &mut child); }
-        if let Some(p) = rq.find_pid(parent_pid) { child.seccomp.inherit_from(&p.seccomp); }
+        if let Some(p) = rq.find_pid(parent_pid) {
+            child.seccomp.inherit_from(&p.seccomp);
+            child.exec_id = p.exec_id;
+            child.parent_exec_id = if flags & CLONE_THREAD == 0 { p.exec_id } else { p.parent_exec_id };
+        }
         if super::group_exiting_locked(&rq, parent_pid) {
             // Lane exitexec: see `group_exiting_locked`.
             drop(rq);
@@ -998,6 +1122,13 @@ pub fn clone_thread(
             super::free_kstack(stack_base_virt);
             return -12; // ENOMEM
         }
+        if crate::cgroup::join_parent(&rq, parent_pid, &mut child) != 0 {
+            drop(rq);
+            drop(child);
+            super::free_kstack(stack_base_virt);
+            return -11; // EAGAIN: pids.max
+        }
+        let killed = crate::cgroup::killed(&child);
         crate::pidns::claim_init(pidns_target, child_pid);
         if !rq.enqueue(child) {
             if pidns_target != 0 { crate::ns::set_pid_dead(pidns_target); }
@@ -1006,7 +1137,10 @@ pub fn clone_thread(
             super::free_kstack(stack_base_virt);
             return -11; // EAGAIN
         }
+        // The caller's cgroup is being killed: a child nobody has listed goes with it.
+        if killed && flags & CLONE_THREAD == 0 { let _ = super::post_signal_process(&mut rq, child_pid, 9, crate::task::SigInfo::KERNEL); }
         drop(rq);
+        unborn.born();
         super::wake_up_an_idle_cpu();
 
         // CLONE_VFORK: suspend the parent until the child execve()s or

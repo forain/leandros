@@ -41,7 +41,7 @@ nftables
 tzdata
 # Desktop input/GL userland that used to be cross-built (ports/input-stack, ports/gl-stack/build-kmscube.sh):
 # libinput's libevdev/mtdev/pixman/libxkbcommon/libdisplay-info (+ XKB data, libinput quirks) and kmscube.
-# libdrm is held (ours); libudev/libseat are the LeandrOS shims. Mesa comes from the mesa-leandros APKs below.
+# libdrm.so.2 is held (nothing pulls the package by itself): world.aarch64 names it, x86_64 gets it from radeonsi. libudev/libseat are the LeandrOS shims. Mesa comes from the mesa-leandros APKs below.
 libxkbcommon
 xkeyboard-config
 libinput-libs
@@ -80,3 +80,9 @@ runit
 cosmic-leandros
 # Desktop portal frontend with the Camera/PipeWire loop-leave fix; provides Alpine's xdg-desktop-portal at the same version.
 xdg-desktop-portal-leandros
+
+# USB sticks and camera cards in the desktop: eudev's udevd (service udevd) names them, udisks2 mounts them, gvfs shows them to
+# cosmic-files. eudev-libs is not here: libudev.so.1 is the LeandrOS shim, the real one goes to /usr/lib/eudev (private.list).
+eudev
+udisks2
+gvfs

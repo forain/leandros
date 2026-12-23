@@ -229,8 +229,11 @@ for f in "$KERNEL" "$INITRD" "$F2FS_IMG" "$LIMINE_CONF" \
 done
 
 # Refuse stale pieces: the root image must not predate the kernel it boots
-# with, or the stick ships a userland built against an older ABI.
-if [[ "$F2FS_IMG" -ot "$KERNEL" ]]; then
+# with, or the stick ships a userland built against an older ABI. File times
+# mean nothing for images that were unpacked from the farm's store, so the QEMU
+# tests set LEANDROS_USB_ALLOW_OLD_IMAGE=1 (the farm has checked that the files
+# belong to one build).
+if [[ "$F2FS_IMG" -ot "$KERNEL" && "${LEANDROS_USB_ALLOW_OLD_IMAGE:-0}" != 1 ]]; then
     die "$F2FS_IMG is older than $KERNEL — rerun ./scripts/build-all.sh"
 fi
 
@@ -252,9 +255,8 @@ for t in mkfs.fat mmd mcopy python3 dd; do
     command -v "$t" >/dev/null || die "'$t' not found (macOS: brew install dosfstools mtools; Linux: apt install dosfstools mtools)"
 done
 
-# The binary release ships limine.c, not a host binary. build-all.sh calls
-# "$LIMINE_DIR/limine" with `|| true`, so on a host without one its images
-# silently lack the BIOS stage — here BIOS boot is a goal, so build it.
+# The binary release ships limine.c, not a host binary. build-all.sh's image is
+# UEFI only and needs none; here BIOS boot is a goal, so build it.
 LIMINE_TOOL="$LIMINE_DIR/limine"
 if [[ "$ARCH" == x86_64 && ! -x "$LIMINE_TOOL" ]]; then
     echo "🔧 Building the limine host tool..."

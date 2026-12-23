@@ -6,10 +6,9 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 W="${PERFAB_DIR:?set PERFAB_DIR}"; export PERFAB_DIR="$W"
-# one quiet-lock hold around both runs (the farm queue yields meanwhile); perfab.sh sees QUIET_HELD and does not wrap again
-PERFAB_QUIET="${PERFAB_QUIET-$HOME/code/leandros-artifacts/orch/box/quiet.sh}"
-if [[ -z "${QUIET_HELD:-}" && -n "$PERFAB_QUIET" && -x "$PERFAB_QUIET" ]]; then
-    export QUIET_HELD=1; exec "$PERFAB_QUIET" hold knobcheck "$0" "$@"
+# one hold of the machine around both runs; perfab.sh sees QUIET_HELD and does not ask again
+if [[ -z "${QUIET_HELD:-}" && -n "${PERFAB_QUIET-1}" && "${PERFAB_QUIET-1}" != 0 ]]; then
+    exec "$HERE/fleet-hold.sh" knobcheck "$0" "$@"
 fi
 declare -A MED
 for mode in off on; do

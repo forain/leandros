@@ -157,12 +157,16 @@ pub(crate) trait M2mDriver: Sync {
     fn release(&self, _open: u32) {}
     /// CAPTURE pixel formats, preferred first: (fourcc, description).
     fn cap_formats(&self) -> &'static [(u32, &'static str)] { &[(FOURCC_NV12, "Y/UV 4:2:0")] }
+    /// `cap_formats` under the control values `ctrls` of a context (a stateless decoder offers what fits the SPS).
+    fn cap_formats_for(&self, _ctrls: &[(u32, Vec<u8>)]) -> &'static [(u32, &'static str)] { self.cap_formats() }
     /// CAPTURE layout for one of `cap_formats`: (bytesperline, sizeimage, width, height).
     fn cap_layout_for(&self, _fourcc: u32, w: u32, h: u32) -> (u32, u32, u32, u32) { self.cap_layout(w, h) }
     /// The driver decodes whole requests itself through `decode` (stateless hardware decoders).
     fn hooked(&self) -> bool { false }
     /// Decode one request into the CAPTURE buffer; false = the frame failed.
     fn decode(&self, _j: &mut DecodeJob) -> bool { false }
+    /// CAPTURE buffers are allocated below this physical address (what the hardware reaches).
+    fn cap_limit(&self) -> usize { usize::MAX }
 }
 
 /// One request of a `hooked` stateless decoder.
@@ -175,6 +179,11 @@ pub(crate) struct DecodeJob<'a> {
     pub cap_idx: usize,
     /// Timestamp (ns) of the frame each CAPTURE buffer last held, by index.
     pub cap_ts: &'a [u64],
+    /// (physical address, bytes) of every CAPTURE buffer by index; (0, 0) = in two planes, or an imported
+    /// dma-buf (which is handed back at DQBUF, while later pictures may still refer to its frame).
+    pub caps: &'a [(usize, usize)],
+    /// Set by the driver: the hardware may still write to the CAPTURE buffers, never free them.
+    pub keep: bool,
     pub dst: &'a mut [u8],
     pub fourcc: u32,
     pub bpl: u32,
@@ -383,6 +392,18 @@ fn clamp_dim(v: u32) -> u32 { v.clamp(16, MAX_DIM) }
 
 impl Ctx {
     fn q(&mut self, out: bool) -> &mut Queue { if out { &mut self.out } else { &mut self.cap } }
+
+    fn cap_fmts(&self) -> &'static [(u32, &'static str)] { self.drv.cap_formats_for(&self.cur) }
+
+    /// After a control change: a CAPTURE format that no longer fits gives way to the preferred one, unless
+    /// buffers of it exist.
+    fn refit_cap(&mut self) {
+        let fmts = self.cap_fmts();
+        if self.cap.bufs.is_empty() && !fmts.iter().any(|f| f.0 == self.cap.fourcc) {
+            self.cap.fourcc = fmts[0].0;
+            self.set_cap_dims();
+        }
+    }
 
     /// Recompute the CAPTURE format from the visible size.
     fn set_cap_dims(&mut self) {
@@ -719,11 +740,19 @@ fn schedule(c: &mut Ctx) {
             let cap_ts: Vec<u64> = c.cap.bufs.iter().map(|b| b.ts_sec.wrapping_mul(1_000_000_000).wrapping_add(b.ts_usec.wrapping_mul(1000))).collect();
             let drv = c.drv;
             let (fourcc, bpl, size, w, h, open) = (c.cap.fourcc, c.cap.bpl, c.cap.size, c.vis_w, c.vis_h, c.open);
+            let caps: Vec<(usize, usize)> = c.cap.bufs.iter().map(|b| if !b.mem.is_own() || !b.mem2.is_empty() { (0, 0) } else { (b.mem.phys, b.mem.capacity()) }).collect();
+            let mut keep = false;
             let ok = c.cap.fits(ci as usize) && {
                 let b = &c.out.bufs[oi as usize];
                 let src = b.mem.bytes(b.used as usize);
-                c.cap.with_image(ci as usize, |dst| drv.decode(&mut DecodeJob { open, src, ctrls: &ctrls, cap_idx: ci as usize, cap_ts: &cap_ts, dst, fourcc, bpl, w, h }))
+                c.cap.with_image(ci as usize, |dst| {
+                    let mut j = DecodeJob { open, src, ctrls: &ctrls, cap_idx: ci as usize, cap_ts: &cap_ts, caps: &caps, keep: false, dst, fourcc, bpl, w, h };
+                    let ok = drv.decode(&mut j);
+                    keep = j.keep;
+                    ok
+                })
             };
+            if keep { for b in &c.cap.bufs { b.mem.pin_forever(); } }
             finish_cap(c, ci, if ok { size } else { 0 }, if ok { 0 } else { BUF_FLAG_ERROR }, ts);
             finish_out(c, oi, if ok { 0 } else { BUF_FLAG_ERROR });
             note_wake(open_key(c.open));
@@ -957,7 +986,7 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             let idx = g32(&b, 0) as usize;
             if idx != 0 && out { return EINVAL; }
             // Multi-planar formats are offered to the _MPLANE types only.
-            let Some(&(cap_fc, cap_desc)) = c.drv.cap_formats().iter().filter(|f| mp || !is_mplane(f.0)).nth(idx) else { return EINVAL };
+            let Some(&(cap_fc, cap_desc)) = c.cap_fmts().iter().filter(|f| mp || !is_mplane(f.0)).nth(idx) else { return EINVAL };
             for x in &mut b[8..] { *x = 0; }
             if out {
                 p32(&mut b, 8, if c.drv.stateless() { 1 } else { 1 | 8 }); // COMPRESSED [| DYN_RESOLUTION]
@@ -972,7 +1001,7 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
         VIDIOC_ENUM_FRAMESIZES => {
             let mut b = match rd::<44>(arg) { Ok(b) => b, Err(e) => return e };
             let pf = g32(&b, 4);
-            if g32(&b, 0) != 0 || (pf != c.drv.coded_fourcc() && !c.drv.cap_formats().iter().any(|f| f.0 == pf)) { return EINVAL; }
+            if g32(&b, 0) != 0 || (pf != c.drv.coded_fourcc() && !c.cap_fmts().iter().any(|f| f.0 == pf)) { return EINVAL; }
             for x in &mut b[8..] { *x = 0; }
             p32(&mut b, 8, 3); // STEPWISE
             for (o, v) in [(12, 16u32), (16, MAX_DIM), (20, 1), (24, 16), (28, MAX_DIM), (32, 1)] { p32(&mut b, o, v); }
@@ -1004,9 +1033,9 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
                 t.w = w; t.h = h; t.bpl = 0; t.size = out_sizeimage(c.drv.out_size(w, h), req_size);
                 if cmd == VIDIOC_S_FMT { c.out.mp = mp; set_out_fmt(c, w, h, req_size); }
             } else {
-                let mut fcc = c.drv.cap_formats().iter().map(|f| f.0).find(|&f| f == _fc).unwrap_or(c.cap.fourcc);
+                let mut fcc = c.cap_fmts().iter().map(|f| f.0).find(|&f| f == _fc).unwrap_or(c.cap.fourcc);
                 if is_mplane(fcc) && !mp {
-                    fcc = c.drv.cap_formats().iter().map(|f| f.0).find(|&f| !is_mplane(f)).unwrap_or(FOURCC_NV12);
+                    fcc = c.cap_fmts().iter().map(|f| f.0).find(|&f| !is_mplane(f)).unwrap_or(FOURCC_NV12);
                 }
                 // TRY_FMT never answers with less than the asked size (Linux decoders clamp the request, they do not
                 // report the stale current one): rpi-ffmpeg's check_size rejects a TRY_FMT result smaller than the
@@ -1056,9 +1085,10 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             let mut got = 0;
             for _ in 0..n {
                 let mems = if memory == MEMORY_DMABUF { Ok((Mem::empty(), Mem::empty())) } else {
-                    Mem::alloc(size).and_then(|m1| {
+                    let limit = if out { usize::MAX } else { c.drv.cap_limit() };
+                    Mem::alloc_below(size, limit).and_then(|m1| {
                         if size2 == 0 { return Ok((m1, Mem::empty())); }
-                        match Mem::alloc(size2) { Ok(m2) => Ok((m1, m2)), Err(e) => { m1.release(); Err(e) } }
+                        match Mem::alloc_below(size2, limit) { Ok(m2) => Ok((m1, m2)), Err(e) => { m1.release(); Err(e) } }
                     })
                 };
                 match mems {
@@ -1474,6 +1504,7 @@ fn ext_ctrls(c: &mut Ctx, pid: u32, cmd: usize, arg: usize) -> isize {
             }
         } else {
             for (id, v) in updates { c.cur.retain(|(i, _)| *i != id); c.cur.push((id, v)); }
+            c.refit_cap();
         }
     }
     let _ = try_;

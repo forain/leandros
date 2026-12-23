@@ -17,6 +17,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -35,6 +36,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/uio.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -657,6 +659,57 @@ static int ub_listing(void) {
     return r;
 }
 PCASE(proc_listing, ub_listing)
+
+/* /proc/1 of a new pid namespace and of the outer one are two directories: neither is served as the other, and what
+ * one side opened stays the process it is while the other side looks at its own. */
+static int g_dir1, g_comm1;
+static char g_text1[64];
+static ino_t g_ino1;
+static int same_outer1(void)
+{
+    char b[64] = {0};
+    struct stat sb;
+    if (pread(g_comm1, b, sizeof b - 1, 0) <= 0 || strcmp(b, g_text1)) { printf("proc_dirs: outer comm now '%s'\n", b); return 0; }
+    return fstat(g_dir1, &sb) == 0 && sb.st_ino == g_ino1;
+}
+static int ib_dirs(void)
+{
+    char b[64];
+    struct stat sb;
+    if (prctl(PR_SET_NAME, "nsinner1") != 0) return 1;
+    for (int i = 0; i < 50; i++) {
+        if (slurp("/proc/1/comm", b, sizeof b) <= 0) return 2;
+        if (strcmp(b, "nsinner1\n")) { printf("proc_dirs: inner comm '%s'\n", b); return 3; }
+        if (stat("/proc/1", &sb) != 0 || sb.st_ino == g_ino1) return 4;
+        /* the listing reports the number stat reports */
+        DIR *d = opendir("/proc");
+        struct dirent *e;
+        int seen = 0;
+        while (d && (e = readdir(d))) if (!strcmp(e->d_name, "1")) seen = e->d_ino == sb.st_ino ? 1 : -1;
+        if (d) closedir(d);
+        if (seen != 1) return 5;
+        if (!same_outer1()) return 6;
+    }
+    int fd = open("/proc/1/task", O_RDONLY | O_DIRECTORY);
+    if (fd < 0 || fstatat(fd, "1", &sb, 0) != 0) return 7;
+    close(fd);
+    return 0;
+}
+static int ub_dirs(void)
+{
+    struct stat sb;
+    CHECK((g_dir1 = open("/proc/1", O_RDONLY | O_DIRECTORY)) >= 0 && fstat(g_dir1, &sb) == 0);
+    g_ino1 = sb.st_ino;
+    CHECK((g_comm1 = open("/proc/1/comm", O_RDONLY)) >= 0 && pread(g_comm1, g_text1, sizeof g_text1 - 1, 0) > 0);
+    CHECK(strcmp(g_text1, "nsinner1\n") != 0);
+    CHECK(in_init(ib_dirs) == 0);
+    char b[64];
+    CHECK(slurp("/proc/1/comm", b, sizeof b) > 0 && strcmp(b, g_text1) == 0);
+    CHECK(same_outer1());
+    close(g_dir1); close(g_comm1);
+    return 0;
+}
+PCASE(proc_dirs_per_pidns, ub_dirs)
 
 /* Outside reader sees host pid + 1, and three levels when nested. */
 static int ub_status_views(void)
@@ -1582,6 +1635,29 @@ static int ub_proc_magic_ns(void)
 }
 PCASE(proc_magic_pidns, ub_proc_magic_ns)
 
+/* A program bound over another file is one file with two names: /proc/<pid>/exe says the one it was run by. */
+static int ub_exe_bound(void)
+{
+    static char self[PATH_MAX];
+    const char *over = "/tmp/nst_exe_over";
+    alarm(20);
+    CHECK(realpath("/bin/nstest", self) != 0);
+    CHECK(map_self_1000() == 0);   /* without an id of its own it makes no file (EOVERFLOW), as on Linux */
+    CHECK(unshare(CLONE_NEWNS) == 0 && mount(0, "/", 0, MS_REC | MS_PRIVATE, 0) == 0);
+    int f = open(over, O_CREAT | O_WRONLY, 0755);
+    CHECK(f >= 0 && close(f) == 0);
+    CHECK(mount(self, over, 0, MS_BIND, 0) == 0);
+    const char *run[] = { self, over, self };
+    for (int i = 0; i < 3; i++) {
+        pid_t p = fork();
+        if (p == 0) { execl(run[i], "nstest", "--exe", run[i], (char *)0); _exit(9); }
+        CHECK(child_ok(p) == 0);
+    }
+    CHECK(umount(over) == 0 && unlink(over) == 0);
+    return 0;
+}
+PCASE(proc_exe_bound, ub_exe_bound)
+
 static void *leaderless_thr(void *a) { (void)a; for (;;) pause(); return 0; }
 /* pidsec G3: a member whose main thread exited (thread still runs) dies with the ns init. */
 static int ub_zap_leaderless(void)
@@ -1837,6 +1913,7 @@ static int tr_child(void)
 }
 static int t_id_translate(void)
 {
+    unlink(NSF); /* of an earlier run */
     int fd = open(NSF, O_WRONLY | O_CREAT | O_TRUNC, 0666); CHECK(fd >= 0); close(fd);
     CHECK(chown(NSF, 1000, 1000) == 0 && chmod(NSF, 0666) == 0);
     CHECK(drop_to(1000) == 0);
@@ -2638,7 +2715,59 @@ static int t_scm_cred_plain_send(void)
     return 0;
 }
 
-/* Data queued before SO_PASSCRED is switched on still reports the sender's creds. */
+/* An empty datagram is a message: poll says so, and recvmsg gives 0 and the sender. */
+static int t_scm_cred_empty(void)
+{
+    int sp[2], types[2] = { SOCK_DGRAM, SOCK_SEQPACKET };
+    for (int i = 0; i < 2; i++) {
+        CHECK(socketpair(AF_UNIX, types[i], 0, sp) == 0 && set_passcred(sp[0]) == 0);
+        for (int k = 0; k < 2; k++) {
+            pid_t c = fork();
+            CHECK(c >= 0);
+            if (c == 0) _exit((k ? send(sp[1], "", 0, 0) : write(sp[1], "", 0)) == 0 ? 0 : 2);
+            CHECK(child_ok(c) == 0);
+            struct pollfd p = { .fd = sp[0], .events = POLLIN };
+            CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLIN);
+            char d, cb[CMSG_SPACE(sizeof(struct ucred))];
+            struct iovec iov = { &d, 0 };
+            struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cb, .msg_controllen = sizeof cb };
+            struct ucred u = { 0 };
+            CHECK(recvmsg(sp[0], &m, MSG_DONTWAIT) == 0);
+            struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+            CHECK(h && h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_CREDENTIALS);
+            memcpy(&u, CMSG_DATA(h), sizeof u);
+            CHECK(u.pid == c && u.uid == getuid());
+            errno = 0; CHECK(recvmsg(sp[0], &m, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+        }
+        /* Between two messages with data each one keeps its own sender. */
+        CHECK(send(sp[1], "a", 1, 0) == 1);
+        pid_t c = fork();
+        CHECK(c >= 0);
+        if (c == 0) _exit(write(sp[1], NULL, 0) == 0 ? 0 : 2);
+        CHECK(child_ok(c) == 0);
+        CHECK(send(sp[1], "b", 1, 0) == 1);
+        for (int k = 0; k < 3; k++) {
+            char d = 0, cb[CMSG_SPACE(sizeof(struct ucred))];
+            struct iovec iov = { &d, 1 };
+            struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cb, .msg_controllen = sizeof cb };
+            struct ucred u = { 0 };
+            CHECK(recvmsg(sp[0], &m, MSG_DONTWAIT) == (k != 1) && d == "a\0b"[k]);
+            struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+            CHECK(h && h->cmsg_type == SCM_CREDENTIALS);
+            memcpy(&u, CMSG_DATA(h), sizeof u);
+            CHECK(u.pid == (k == 1 ? c : getpid()));
+        }
+        close(sp[0]); close(sp[1]);
+    }
+    /* A stream has no messages: nothing arrives. */
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0 && set_passcred(sp[0]) == 0);
+    struct pollfd p = { .fd = sp[0], .events = POLLIN };
+    CHECK(write(sp[1], "", 0) == 0 && send(sp[1], "", 0, 0) == 0 && poll(&p, 1, 0) == 0);
+    close(sp[0]); close(sp[1]);
+    return 0;
+}
+
+/* Data queued before SO_PASSCRED is switched on names nobody: pid 0 and the overflow ids (seen on Linux 7.3). */
 static int t_scm_cred_late_enable(void)
 {
     int sp[2], types[2] = { SOCK_STREAM, SOCK_DGRAM };
@@ -2647,7 +2776,7 @@ static int t_scm_cred_late_enable(void)
         CHECK(socketpair(AF_UNIX, types[i], 0, sp) == 0);
         CHECK(send(sp[1], "x", 1, 0) == 1 && set_passcred(sp[0]) == 0);
         memset(&u, 0, sizeof u);
-        CHECK(cred_recv(sp[0], &u) == 0 && u.pid == getpid());
+        CHECK(cred_recv(sp[0], &u) == 0 && u.pid == 0 && u.uid == 65534 && u.gid == 65534);
         close(sp[0]); close(sp[1]);
     }
     return 0;
@@ -3865,11 +3994,11 @@ static int run_userns_cases(void)
         { "pidns_leak", t_pidns_leak }, { "fork_enomem", t_fork_enomem },
         { "init_ignores_inside", t_init_ignores_inside }, { "init_blocked_queued", t_init_blocked_queued }, { "init_kill_outside", t_init_kill_outside },
         { "init_handler", t_init_handler }, { "orphan_to_init", t_orphan_to_init },
-        { "init_death_kills", t_init_death_kills }, { "proc_magic_pidns", t_proc_magic_pidns },
+        { "init_death_kills", t_init_death_kills }, { "proc_magic_pidns", t_proc_magic_pidns }, { "proc_exe_bound", t_proc_exe_bound },
         { "zap_leaderless", t_zap_leaderless }, { "zap_forkrace", t_zap_forkrace }, { "kill_minus1_scoped", t_kill_minus1_scoped },
         { "sid_pgid", t_sid_pgid }, { "byid_calls", t_byid_calls }, { "peercred", t_peercred },
         { "proc_self_tgid", t_proc_self_tgid }, { "proc_self_init", t_proc_self_init },
-        { "proc_listing", t_proc_listing }, { "status_views", t_status_views },
+        { "proc_listing", t_proc_listing }, { "proc_dirs_per_pidns", t_proc_dirs_per_pidns }, { "status_views", t_status_views },
         { "ff_seq_identity", t_ff_seq_identity }, { "ff_seq_nsroot", t_ff_seq_nsroot }, { "ns_links", t_ns_links }, { "void_root_link", t_void_root_link },
         { "setid_guard", t_setid_guard }, { "root_einval", t_root_einval }, { "id_translate", t_id_translate },
         { "procsysnet_defaults", t_procsysnet_defaults }, { "procsysnet_ifdirs", t_procsysnet_ifdirs }, { "ip_forward_fanout", t_ip_forward_fanout }, { "ifdir_isolated", t_ifdir_isolated }, { "procsysnet_netns_isolated", t_procsysnet_netns_isolated }, { "procsysnet_root_write", t_procsysnet_root_write }, { "procsysnet_unpriv_denied", t_procsysnet_unpriv_denied }, { "procsys_user_open_gate", t_procsys_user_open_gate }, { "procsysnet_port_start", t_procsysnet_port_start }, { "procsysnet_ping_range", t_procsysnet_ping_range }, { "netns_sendfam", t_netns_sendfam }, { "netns_sees_only_lo", t_netns_sees_only_lo }, { "netns_lo_up_ack", t_netns_lo_up_ack }, { "netns_siocsifflags_lo", t_netns_siocsifflags_lo }, { "netns_siocsifflags_lo_userns", t_netns_siocsifflags_lo_userns }, { "netns_ipcns", t_netns_ipcns }, { "netns_isolate_reverse", t_netns_isolate_reverse },
@@ -3886,7 +4015,7 @@ static int run_userns_cases(void)
         { "setns_ioctl", t_setns_ioctl }, { "setns_pidfd", t_setns_pidfd }, { "setns_pidfd_gate", t_setns_pidfd_gate }, { "setns_fd_holds", t_setns_fd_holds }, { "setns_uts", t_setns_uts },
         { "scm_cred_into_pidns", t_scm_cred_into_pidns }, { "scm_cred_from_pidns", t_scm_cred_from_pidns },
         { "scm_cred_self_in_pidns", t_scm_cred_self_in_pidns }, { "scm_cred_unmapped", t_scm_cred_unmapped },
-        { "scm_cred_forge", t_scm_cred_forge }, { "scm_cred_accept_inherit", t_scm_cred_accept_inherit },
+        { "scm_cred_forge", t_scm_cred_forge }, { "scm_cred_empty", t_scm_cred_empty }, { "scm_cred_accept_inherit", t_scm_cred_accept_inherit },
         { "scm_cred_plain_send", t_scm_cred_plain_send }, { "scm_cred_late_enable", t_scm_cred_late_enable }, { "unix_dgram_sendto", t_unix_dgram_sendto }, { "unix_dgram_connect", t_unix_dgram_connect }, { "unix_dgram_filter", t_unix_dgram_filter }, { "unix_dgram_peer_gone", t_unix_dgram_peer_gone }, { "unix_dgram_trunc_peek", t_unix_dgram_trunc_peek }, { "unix_dgram_poll_block", t_unix_dgram_poll_block }, { "unix_dgram_rights", t_unix_dgram_rights }, { "unix_dgram_gc_cycle", t_unix_dgram_gc_cycle }, { "unix_dgram_gc_live", t_unix_dgram_gc_live }, { "unix_dgram_wmem", t_unix_dgram_wmem }, { "unix_dgram_types", t_unix_dgram_types }, { "unix_dgram_autobind", t_unix_dgram_autobind }, { "unix_dgram_syslog", t_unix_dgram_syslog }, { "sigsys_in_pidns", t_sigsys_in_pidns }, { "timer_sig_in_pidns", t_timer_sig_in_pidns },
         { "uts_unpriv", t_uts_unpriv }, { "uts_copy_inherit", t_uts_copy_inherit }, { "uts_host_userns_eperm", t_uts_in_host_userns },
         { "prio_user_scoped", t_prio_user_scoped }, { "timer_thread_id", t_timer_thread_id }, { "tty_pgrp_view", t_tty_pgrp_view },
@@ -4436,6 +4565,13 @@ int main(int argc, char **argv)
         if (prctl(PR_SET_DUMPABLE, 0)) return 5;
         if (write(atoi(argv[2]), &c, 1) != 1) return 6;
         if (read(atoi(argv[3]), &c, 1) < 0) return 7;
+        return 0;
+    }
+    if (argc > 2 && !strcmp(argv[1], "--exe")) { // is /proc/self/exe argv[2]?
+        char b[256]; ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
+        if (n < 0) return 5;
+        b[n] = 0;
+        if (strcmp(b, argv[2])) { printf("  /proc/self/exe is %s, run as %s\n", b, argv[2]); fflush(stdout); return 6; }
         return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "--euid")) return print_euid();

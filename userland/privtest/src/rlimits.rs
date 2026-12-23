@@ -131,6 +131,12 @@ pub unsafe fn rlimit_child_cases(_a: *mut c_void) {
         if sh == MAP_FAILED { f |= 8; }
         let ok = sc!(SYS_BRK, cur + 4096);
         if ok != cur + 4096 { f |= 16; } // small growth is fine
+        // Read-only private pages count from the moment they become writable; a small part of them is fine.
+        if mprotect(ro, 128 << 20, PROT_READ | PROT_WRITE) == 0 || errno() != ENOMEM { f |= 32; }
+        if mprotect(ro, 1 << 20, PROT_READ | PROT_WRITE) != 0 { f |= 64; }
+        // A writable private mapping grows within the limit only.
+        let small = mmap(core::ptr::null_mut(), 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if small == MAP_FAILED || sc!(SYS_MREMAP, small, 1 << 20, 128 << 20, 1) > 0 || sc!(SYS_MREMAP, small, 1 << 20, 2 << 20, 1) <= 0 { f |= 128; }
         _exit(f);
     }
     st = wait_ms(k, 10000);

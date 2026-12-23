@@ -1,5 +1,7 @@
 # synth: synthetic-tree filesystem and sysfs on it (lane kernfs, 2026-12-09)
 
+> **Record.** Built; `/sys` and `/proc` are on it. Current description: [fscore](../servers/fscore.md).
+
 `fscore::synth` (`servers/fscore/src/synth.rs`, host-tested in `servers/fscore/tests/synth.rs`) is the shared base for
 filesystems whose content is generated, not stored (Linux kernfs). `servers/sysfs` is its first user; procfs (lane 17)
 reuses it unchanged, so nothing sysfs-specific is in `synth`.
@@ -88,8 +90,12 @@ regression test stays); the fix `mnttest mountinfo_*` (nested `strtok`) and the 
 mount) are from this lane.
 
 ## Not done (open)
-* `/sys/fs/f2fs/<dev>/` is read-only (`servers/sysfs/src/f2fs.rs`: cp_version, features, free_segments, main_blkaddr, read_only, segment_count_main, valid_blocks, valid_nodes; list from `f2fs_server::sysfs_mounts`, refreshed by `sysfs_ev::F2FS` on mount/unmount); no writable tunables. `/sys/kernel/mm/transparent_hugepage` (no consumer).
-* Module parameters: `/sys/module/<m>/parameters/<p>` are read-only and come from `module.param=value` tokens of the kernel
-  command line plus `module.sig_enforce` (`arch_kmod_params`); a built-in module with parameters has only `parameters/`. No writable
-  parameters, and an =m module cannot register its own yet.
+* `/sys/fs/f2fs/<dev>/` is read-only (`servers/sysfs/src/f2fs.rs`: cp_version, features, free_segments, main_blkaddr, read_only, segment_count_main, valid_blocks, valid_nodes; list from `f2fs_server::sysfs_mounts`, refreshed by `sysfs_ev::F2FS` on mount/unmount). `/sys/kernel/mm/transparent_hugepage` (no consumer).
+* Module parameters: `/sys/module/<m>/parameters/<p>` come from `module.param=value` tokens of the kernel command line plus
+  `module.sig_enforce` (`arch_kmod_params`), read-only, and from the table in `servers/sysfs/src/params.rs`: `vfs.fast`, `f2fs.mra` and
+  `f2fs.fsync_delay_ms` are 0644, show the value in force and can be written by root of the initial user namespace (EINVAL for
+  anything but a decimal number in range). A built-in module with parameters has only `parameters/`. An =m module cannot register
+  its own yet.
+* f2fs `gc_urgent` and the other cleaner tunables of Linux have nothing to act on here: blocks are updated in place and there is no
+  segment cleaner.
 * Attribute `show` snapshots are kept per handle; only the requested window is copied out of the lock.

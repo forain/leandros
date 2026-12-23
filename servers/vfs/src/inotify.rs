@@ -125,14 +125,16 @@ static COOKIE: AtomicU32 = AtomicU32::new(1);
 /// Counting bloom over the hash of each watch's directory path.
 static DIR_BLOOM: [AtomicU16; BLOOM] = [const { AtomicU16::new(0) }; BLOOM];
 
-struct Watch { wd: i32, mask: u32, ignore: u32, surv: bool, ino: Id, isdir: bool, multi: bool, mount: bool, fs: bool, dev: u64, path: Vec<u8>, hash: u64 }
+struct Watch { gen: u32, wd: i32, mask: u32, ignore: u32, surv: bool, ino: Id, isdir: bool, multi: bool, mount: bool, fs: bool, dev: u64, path: Vec<u8>, hash: u64 }
 /// What the indexes (and the MULTI/FANM counters) need to forget a watch.
 #[derive(Clone, Copy)]
 struct Wk { hash: u64, ino: Id, multi: bool, mount: bool }
 impl Watch { fn k(&self) -> Wk { Wk { hash: self.hash, ino: self.ino, multi: self.multi, mount: self.mount } } }
-struct Ev { ino: Id, named: bool, wd: i32, mask: u32, cookie: u32, name: Vec<u8> }
+/// `gen` (of `ino`) is what the mark recorded, 0 where it did not: the inode may be gone when the event is read.
+struct Ev { gen: u32, ino: Id, named: bool, wd: i32, mask: u32, cookie: u32, name: Vec<u8> }
 struct Pend { id: u32, fd: i32, verdict: u32, errno: i32 }
-struct Instance { fid: u32, fan: bool, perm: bool, owner: u32, pend: Vec<Pend>, evflags: u32, next_wd: i32, queue: VecDeque<Ev>, bytes: usize, seq: u64, watches: Vec<Watch>, charge: Vec<UKey> }
+/// `over`: an overflow event is in the queue (Linux keeps one). `heads`: how often the head of the queue went.
+struct Instance { over: bool, heads: u64, fid: u32, fan: bool, perm: bool, owner: u32, pend: Vec<Pend>, evflags: u32, next_wd: i32, queue: VecDeque<Ev>, bytes: usize, seq: u64, watches: Vec<Watch>, charge: Vec<UKey> }
 struct State {
     insts: BTreeMap<u32, Instance>,
     by_path: BTreeMap<u64, Vec<(u32, i32)>>,
@@ -225,14 +227,15 @@ fn push(i: &mut Instance, mut ev: Ev) -> bool {
         if t.wd == ev.wd && t.mask == ev.mask && t.cookie == ev.cookie && t.name == ev.name { EV_COALESCED.fetch_add(1, Relaxed); return false; }
     }
     // This runs under a spin lock, where a large block may be refused at once. A queue that cannot grow is a full queue, as on Linux
-    // when an event cannot be allocated. The second slot is the one the overflow event then takes.
+    // when an event cannot be allocated. The second slot is the one the overflow event then takes: without one in the queue, a slot is
+    // always free (`create`, `perm_queue`).
     let grown = i.queue.try_reserve(2).is_ok();
-    if !grown && i.queue.len() == i.queue.capacity() { EV_OVERFLOW.fetch_add(1, Relaxed); return false; }
     if !grown || i.queue.len() >= MAX_QUEUED.load(Relaxed) {
-        if i.queue.back().map_or(false, |t| t.mask == IN_Q_OVERFLOW) { return false; }
+        if i.over || i.queue.len() == i.queue.capacity() { return false; }
         EV_OVERFLOW.fetch_add(1, Relaxed);
+        i.over = true;
         i.bytes += unit;
-        i.queue.push_back(Ev { wd: -1, mask: IN_Q_OVERFLOW, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
+        i.queue.push_back(Ev { gen: 0, wd: -1, mask: IN_Q_OVERFLOW, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
         i.seq += 1;
         return true;
     }
@@ -243,20 +246,32 @@ fn push(i: &mut Instance, mut ev: Ev) -> bool {
     true
 }
 
+/// Take the head of the queue.
+fn pop(i: &mut Instance) -> Option<Ev> {
+    let e = i.queue.pop_front()?;
+    i.heads += 1;
+    if e.mask & IN_Q_OVERFLOW != 0 { i.over = false; }
+    Some(e)
+}
+
 fn name_len(name: &[u8]) -> usize { if name.is_empty() { 0 } else { (name.len() + 1 + 15) & !15 } }
 fn ev_len(e: &Ev) -> usize { 16 + name_len(&e.name) }
 
 // ── instances ────────────────────────────────────────────────────────────────
 
-/// Create the instance for description `inst`. False at the instance limit.
-pub fn create(inst: u32, chain: &[UKey]) -> bool {
+/// Create the instance for description `inst`. EMFILE at the instance limit, ENOMEM.
+pub fn create(inst: u32, chain: &[UKey]) -> Result<(), i32> {
+    // Room for an event and an overflow event from the start.
+    let mut queue = VecDeque::new();
+    queue.try_reserve(2).map_err(|_| -12)?;
+    let charge = chain.to_vec();
     let mut st = STATE.lock();
-    if st.insts.len() >= MAX_INSTANCES { return false; }
+    if st.insts.len() >= MAX_INSTANCES { return Err(-24); }
     let max = MAX_USER_INST.load(Relaxed);
-    if chain.iter().any(|k| st.uc.get(k).map_or(0, |e| e.0) >= max) { return false; }
+    if chain.iter().any(|k| st.uc.get(k).map_or(0, |e| e.0) >= max) { return Err(-24); }
     uc_adj(&mut st.uc, chain, 1, 0);
-    st.insts.insert(inst, Instance { fid: 0, fan: false, perm: false, owner: 0, pend: Vec::new(), evflags: 0, next_wd: 1, queue: VecDeque::new(), bytes: 0, seq: 0, watches: Vec::new(), charge: chain.to_vec() });
-    true
+    st.insts.insert(inst, Instance { over: false, heads: 0, fid: 0, fan: false, perm: false, owner: 0, pend: Vec::new(), evflags: 0, next_wd: 1, queue, bytes: 0, seq: 0, watches: Vec::new(), charge });
+    Ok(())
 }
 
 /// The last reference to description `inst` is gone: drop its watches.
@@ -271,6 +286,13 @@ pub fn released(inst: u32) {
         ARMED.fetch_sub(n as u32, Relaxed);
         uc_adj(&mut st.uc, &i.charge, -1, -(n as isize));
     }
+}
+
+/// Live (inotify, fanotify) instances (for /proc/kobjcount).
+pub fn live_count() -> (usize, usize) {
+    let st = STATE.lock();
+    let fan = st.insts.values().filter(|i| i.fan).count();
+    (st.insts.len() - fan, fan)
 }
 
 pub fn exists(inst: u32) -> bool { STATE.lock().insts.contains_key(&inst) }
@@ -297,7 +319,7 @@ pub fn add(inst: u32, path: &[u8], mask: u32, id: Id, nlink: u64, isdir: bool) -
     while i.watches.iter().any(|w| w.wd == wd) { wd = if wd == i32::MAX { 1 } else { wd + 1 }; }
     i.next_wd = if wd == i32::MAX { 1 } else { wd + 1 };
     let h = fnv(path);
-    let w = Watch { wd, mask: ev_mask, ignore: 0, surv: false, ino: id, isdir, multi: nlink > 1 && !isdir, mount: false, fs: false, dev: 0, path: path.to_vec(), hash: h };
+    let w = Watch { gen: 0, wd, mask: ev_mask, ignore: 0, surv: false, ino: id, isdir, multi: nlink > 1 && !isdir, mount: false, fs: false, dev: 0, path: path.to_vec(), hash: h };
     let k = w.k();
     i.watches.push(w);
     st.nwatches += 1;
@@ -336,8 +358,9 @@ fn wdrop(st: &mut State, inst: u32, p: usize) {
 }
 
 /// fanotify_mark ADD/REMOVE on an inode (`mount == false`) or on the mount
-/// rooted at `path`. `mask` is the fanotify mask (events | ONDIR | ON_CHILD).
-pub fn fan_mark(inst: u32, remove: bool, path: &[u8], mask: u32, id: Id, nlink: u64, isdir: bool, mount: bool, fs: bool, dev: u64, ignore: bool, surv: bool) -> Result<(), i32> {
+/// rooted at `path`. `mask` is the fanotify mask (events | ONDIR | ON_CHILD);
+/// `gen` the generation of an inode mark's inode, for the handles in its events.
+pub fn fan_mark(inst: u32, remove: bool, path: &[u8], mask: u32, id: Id, gen: u32, nlink: u64, isdir: bool, mount: bool, fs: bool, dev: u64, ignore: bool, surv: bool) -> Result<(), i32> {
     let mut st = STATE.lock();
     let st = &mut *st;
     let i = match st.insts.get_mut(&inst) { Some(i) if i.fan => i, _ => return Err(-22) };
@@ -368,7 +391,7 @@ pub fn fan_mark(inst: u32, remove: bool, path: &[u8], mask: u32, id: Id, nlink: 
     let mut wd = i.next_wd;
     while i.watches.iter().any(|w| w.wd == wd) { wd = if wd == i32::MAX { 1 } else { wd + 1 }; }
     i.next_wd = if wd == i32::MAX { 1 } else { wd + 1 };
-    let w = Watch { wd, mask: if ignore { mask & (FAN_ONDIR | FAN_ON_CHILD) } else { mask }, ignore: if ignore { mask & (FAN_EVENTS | FAN_PERM) } else { 0 }, surv: ignore && surv, ino: if mount { (0, 0) } else { id }, isdir, multi: !mount && nlink > 1 && !isdir, mount, fs: mount && fs, dev, path: path.to_vec(), hash: fnv(path) };
+    let w = Watch { gen, wd, mask: if ignore { mask & (FAN_ONDIR | FAN_ON_CHILD) } else { mask }, ignore: if ignore { mask & (FAN_EVENTS | FAN_PERM) } else { 0 }, surv: ignore && surv, ino: if mount { (0, 0) } else { id }, isdir, multi: !mount && nlink > 1 && !isdir, mount, fs: mount && fs, dev, path: path.to_vec(), hash: fnv(path) };
     let k = w.k();
     i.watches.push(w);
     st.nwatches += 1;
@@ -388,8 +411,8 @@ pub fn fan_flush(inst: u32, mount: bool) {
     }
 }
 
-/// A fanotify event taken off the queue by its reader.
-pub struct FanEv { pub mask: u32, pub path: Vec<u8>, pub epid: u32, pub ino: Id, pub named: bool, wd: i32 }
+/// A fanotify event for its reader. `head`: the state of the queue it was seen in.
+pub struct FanEv { pub gen: u32, pub mask: u32, pub path: Vec<u8>, pub epid: u32, pub ino: Id, pub named: bool, wd: i32, head: u64 }
 impl FanEv {
     /// Id of the pending decision of a permission event, else 0.
     pub fn permid(&self) -> u32 { if self.mask & FAN_PERM != 0 { (-self.wd) as u32 } else { 0 } }
@@ -399,17 +422,27 @@ impl FanEv {
 pub fn fan_read(inst: u32) -> Result<FanEv, i32> {
     let mut st = STATE.lock();
     let i = st.insts.get_mut(&inst).ok_or(-22)?;
-    let e = i.queue.pop_front().ok_or(-11)?;
+    let e = pop(i).ok_or(-11)?;
     i.bytes = i.bytes.saturating_sub(24);
-    Ok(FanEv { mask: e.mask, path: e.name, epid: e.cookie, ino: e.ino, named: e.named, wd: e.wd })
+    Ok(FanEv { gen: e.gen, mask: e.mask, path: e.name, epid: e.cookie, ino: e.ino, named: e.named, wd: e.wd, head: i.heads })
 }
 
-/// Put an event back at the head of the queue (it did not fit the reader's buffer).
-pub fn fan_unread(inst: u32, e: FanEv) {
+/// A copy of the oldest event, which stays in the queue until [`fan_take`]. Err(-11) when there is none.
+pub fn fan_peek(inst: u32) -> Result<FanEv, i32> {
+    let st = STATE.lock();
+    let i = st.insts.get(&inst).ok_or(-22)?;
+    let e = i.queue.front().ok_or(-11)?;
+    Ok(FanEv { gen: e.gen, mask: e.mask, path: fscore::room::copy(&e.name)?, epid: e.cookie, ino: e.ino, named: e.named, wd: e.wd, head: i.heads })
+}
+
+/// Take the event [`fan_peek`] gave. False: another reader took it meanwhile.
+pub fn fan_take(inst: u32, e: &FanEv) -> bool {
     let mut st = STATE.lock();
-    let Some(i) = st.insts.get_mut(&inst) else { return };
-    i.bytes += 24;
-    i.queue.push_front(Ev { wd: e.wd, mask: e.mask, cookie: e.epid, name: e.path, ino: e.ino, named: e.named });
+    let Some(i) = st.insts.get_mut(&inst).filter(|i| i.heads == e.head) else { return false };
+    let old = pop(i);
+    i.bytes = i.bytes.saturating_sub(24);
+    drop(st);
+    old.is_some()
 }
 
 /// Does mount mark `w` cover an object whose mount is rooted at `root` on
@@ -434,7 +467,7 @@ fn fan_mount(path: &[u8], mask: u32, named: bool) {
                 if w.mount && w.ignore & mask != 0 && mnt_match(w, &root, dev) { break; }
                 if !w.mount || w.mask & mask & (FAN_EVENTS | FAN_FID_EVENTS) == 0 { continue; }
                 if mask & IN_ISDIR != 0 && w.mask & FAN_ONDIR == 0 { continue; }
-                if mnt_match(w, &root, dev) { evs.push(Ev { wd: w.wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS) | (mask & IN_ISDIR), cookie: pid as u32, name: path.to_vec(), ino: (0, 0), named }); break; }
+                if mnt_match(w, &root, dev) { evs.push(Ev { gen: 0, wd: w.wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS) | (mask & IN_ISDIR), cookie: pid as u32, name: path.to_vec(), ino: (0, 0), named }); break; }
             }
             for e in evs { hit |= push(i, e); }
             if hit { keys.push(key(inst)); }
@@ -469,7 +502,7 @@ pub fn rm(inst: u32, wd: i32) -> Result<(), i32> {
         let p = match i.watches.iter().position(|w| w.wd == wd) { Some(p) => p, None => return Err(-22) };
         let w = i.watches.remove(p);
         track(w.mask, 0);
-        push(i, Ev { wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
+        push(i, Ev { gen: 0, wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
         let ch = i.charge.clone();
         index_del(st, inst, wd, w.k());
         st.nwatches -= 1;
@@ -510,7 +543,7 @@ pub fn read(inst: u32, max: usize, out: &mut [u8]) -> Result<usize, i32> {
             if at == 0 { return Err(-22); }
             break;
         }
-        let e = i.queue.pop_front().unwrap();
+        let Some(e) = pop(i) else { break };
         i.bytes -= n;
         let o = &mut out[at..at + n];
         o[..4].copy_from_slice(&e.wd.to_le_bytes());
@@ -586,20 +619,22 @@ pub fn dirent_id(parent: &[u8], name: &[u8], mask: u32, cookie: u32, id: Option<
             }
             let oneshot = w.mask & IN_ONESHOT != 0;
             let wmask = w.mask;
-            let w_ino = w.ino;
+            let (w_ino, w_gen) = (w.ino, w.gen);
             let wk = w.k();
             let ev = if i.fan {
                 let mut full = parent.to_vec();
                 if !is_self { if full != b"/" { full.push(b'/'); } full.extend_from_slice(name); }
-                Ev { wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS | IN_ISDIR), cookie: pid, name: full, ino: w_ino, named: !is_self }
+                Ev { gen: w_gen, wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS | IN_ISDIR), cookie: pid, name: full, ino: w_ino, named: !is_self }
             } else {
-                Ev { wd, mask, cookie, name: name.to_vec(), ino: (0, 0), named: false }
+                // Only fanotify says that what moved is a directory (Linux `inotify_handle_inode_event`).
+                let mask = if mask & IN_MOVE_SELF != 0 { mask & !IN_ISDIR } else { mask };
+                Ev { gen: 0, wd, mask, cookie, name: name.to_vec(), ino: (0, 0), named: false }
             };
             let changed = push(i, ev);
             if oneshot {
                 track(wmask, 0);
                 i.watches.retain(|w| w.wd != wd);
-                push(i, Ev { wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
+                push(i, Ev { gen: 0, wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
                 gone.push((inst, wd, wk, i.charge.clone()));
             }
             if changed || oneshot {
@@ -635,8 +670,9 @@ pub fn removed_id(path: &[u8], isdir: bool, id: Option<Id>) {
             let w = i.watches.remove(p);
             track(w.mask, 0);
             let ifan = i.fan;
-            if w.mask & IN_DELETE_SELF != 0 { push(i, Ev { wd, mask: IN_DELETE_SELF | if isdir { IN_ISDIR } else { 0 }, cookie: if ifan { sched::tgid_of(sched::current_pid()) as u32 } else { 0 }, name: if ifan { path.to_vec() } else { Vec::new() }, ino: w.ino, named: false }); }
-            push(i, Ev { wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
+            // As with IN_MOVE_SELF only fanotify hears that it was a directory (Linux `inotify_handle_inode_event`).
+            if w.mask & IN_DELETE_SELF != 0 { push(i, Ev { gen: w.gen, wd, mask: IN_DELETE_SELF | if isdir && ifan { IN_ISDIR } else { 0 }, cookie: if ifan { sched::tgid_of(sched::current_pid()) as u32 } else { 0 }, name: if ifan { path.to_vec() } else { Vec::new() }, ino: w.ino, named: false }); }
+            push(i, Ev { gen: 0, wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
             keys.push(key(inst));
             let ch = i.charge.clone();
             index_del(st, inst, wd, w.k());
@@ -648,20 +684,27 @@ pub fn removed_id(path: &[u8], isdir: bool, id: Option<Id>) {
     wake(&keys);
 }
 
+/// Where `p` is after `old` was renamed to `new` (`exchange`: and `new` to `old`); None when it did not move.
+fn moved_path(p: &[u8], old: &[u8], new: &[u8], exchange: bool) -> Option<Vec<u8>> {
+    let to = |from: &[u8], to: &[u8]| {
+        let rest = p.strip_prefix(from)?;
+        (rest.is_empty() || rest[0] == b'/').then(|| [to, rest].concat())
+    };
+    to(old, new).or_else(|| if exchange { to(new, old) } else { None })
+}
+
 /// `old` (a file or directory) was renamed to `new`: every watch on it or
 /// below it keeps following (design §2.2), and so do the open-file notes.
-pub fn renamed(old: &[u8], new: &[u8]) {
-    notes_renamed(old, new);
+/// `exchange`: `new` became `old` in the same step.
+pub fn renamed(old: &[u8], new: &[u8], exchange: bool) {
+    notes_renamed(old, new, exchange);
     if !armed() { return; }
     let mut st = STATE.lock();
     let st = &mut *st;
     let mut moves: Vec<(u32, i32, Wk, Wk)> = Vec::new();
     for (&inst, i) in st.insts.iter_mut() {
         for w in i.watches.iter_mut() {
-            let hit = w.path == old || (w.path.len() > old.len() && w.path.starts_with(old) && w.path[old.len()] == b'/');
-            if !hit { continue; }
-            let mut np = new.to_vec();
-            np.extend_from_slice(&w.path[old.len()..]);
+            let Some(np) = moved_path(&w.path, old, new, exchange) else { continue };
             let nh = fnv(&np);
             let ok = w.k();
             w.path = np;
@@ -726,8 +769,8 @@ pub fn unmounted(prefix: &[u8]) {
                 if !hit { k += 1; continue; }
                 let w = i.watches.remove(k);
                 track(w.mask, 0);
-                push(i, Ev { wd: w.wd, mask: IN_UNMOUNT, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
-                push(i, Ev { wd: w.wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
+                push(i, Ev { gen: 0, wd: w.wd, mask: IN_UNMOUNT, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
+                push(i, Ev { gen: 0, wd: w.wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
                 dead.push((inst, w.wd, w.k()));
                 let ch = i.charge.clone();
                 uc_adj(&mut st.uc, &ch, 0, -1);
@@ -775,13 +818,10 @@ pub fn note_unlink(path: &[u8], id: Option<Id>) -> bool {
     any
 }
 
-fn notes_renamed(old: &[u8], new: &[u8]) {
+fn notes_renamed(old: &[u8], new: &[u8], exchange: bool) {
     let mut ns = NOTES.lock();
     for n in ns.values_mut() {
-        let hit = n.path == old || (n.path.len() > old.len() && n.path.starts_with(old) && n.path[old.len()] == b'/');
-        if !hit { continue; }
-        let mut np = new.to_vec();
-        np.extend_from_slice(&n.path[old.len()..]);
+        let Some(np) = moved_path(&n.path, old, new, exchange) else { continue };
         n.hash = fnv(&np);
         n.phash = split(&np).map_or(0, |(p, _)| fnv(p));
         n.path = np;
@@ -813,7 +853,8 @@ fn pkey(inst: u32) -> u64 { sched::poll_key(sched::poll_class::INOTIFY, inst | 0
 /// directory mark with ON_CHILD on its parent, or a covering mount mark)
 /// whether the access `mask` (FAN_OPEN_PERM / FAN_ACCESS_PERM) may proceed.
 /// Blocks the caller until each verdict arrives; a group that closes, or
-/// stays silent for `PERM_TIMEOUT_NS`, allows. The group's own thread group
+/// stays silent for `PERM_TIMEOUT_NS`, allows. A group whose event finds no memory
+/// refuses at once with EPERM, as on Linux. The group's own thread group
 /// never waits on it (Linux gives the listener's event fds FMODE_NONOTIFY;
 /// here the whole listener process is exempt, which can never deadlock).
 pub fn fan_perm(path: &[u8], mask: u32, isdir: bool) -> i32 {
@@ -821,10 +862,10 @@ pub fn fan_perm(path: &[u8], mask: u32, isdir: bool) -> i32 {
     let pid = sched::tgid_of(sched::current_pid()) as u32;
     let parent = split(path).map(|(p, _)| p);
     let (root, dev) = crate::fan_mount_of(path);
-    let mut waits: Vec<(u32, u32)> = Vec::new();
+    let mut ask: Vec<u32> = Vec::new();
     {
-        let mut st = STATE.lock();
-        for (&inst, i) in st.insts.iter_mut() {
+        let st = STATE.lock();
+        for (&inst, i) in st.insts.iter() {
             if !i.perm || i.owner == pid { continue; }
             if i.watches.iter().any(|w| !w.mount && w.path == path && w.ignore & mask != 0) { continue; }
             let hit = i.watches.iter().any(|w| {
@@ -833,13 +874,15 @@ pub fn fan_perm(path: &[u8], mask: u32, isdir: bool) -> i32 {
                 if w.mount { return mnt_match(w, &root, dev); }
                 w.path == path || (w.isdir && w.mask & FAN_ON_CHILD != 0 && parent == Some(&w.path[..]))
             });
-            if !hit { continue; }
-            let id = loop { let c = PERM_ID.fetch_add(1, Relaxed) & 0x7fff_ffff; if c != 0 { break c; } };
-            i.pend.push(Pend { id, fd: -1, verdict: 0, errno: 0 });
-            i.queue.push_back(Ev { wd: -(id as i32), mask: (mask & FAN_PERM) | if isdir { IN_ISDIR } else { 0 }, cookie: pid, name: path.to_vec(), ino: (0, 0), named: false });
-            i.bytes += 24;
-            i.seq += 1;
-            waits.push((inst, id));
+            if hit { ask.push(inst); }
+        }
+    }
+    let mut waits: Vec<(u32, u32)> = Vec::with_capacity(ask.len());
+    for inst in ask {
+        match perm_queue(inst, path, (mask & FAN_PERM) | if isdir { IN_ISDIR } else { 0 }, pid) {
+            Ok(Some(id)) => waits.push((inst, id)),
+            Ok(None) => {} // the group is gone
+            Err(()) => { for (inst, id) in waits { perm_drop(inst, id); } return -1; }
         }
     }
     if waits.is_empty() { return 0; }
@@ -847,6 +890,31 @@ pub fn fan_perm(path: &[u8], mask: u32, isdir: bool) -> i32 {
     let mut rc = 0;
     for (inst, id) in waits { let e = perm_wait(inst, id); if e != 0 && rc == 0 { rc = e; } }
     rc
+}
+
+/// Queue a permission event of `inst`: the id of the decision to wait for, None when the group is gone, Err without memory. The memory
+/// is taken without the lock. One slot more than needed stays free for an overflow event.
+fn perm_queue(inst: u32, path: &[u8], mask: u32, pid: u32) -> Result<Option<u32>, ()> {
+    let name = fscore::room::copy(path).map_err(|_| ())?;
+    let (mut queue, mut pend) = (VecDeque::new(), Vec::new());
+    loop {
+        let mut st = STATE.lock();
+        let Some(i) = st.insts.get_mut(&inst) else { return Ok(None) };
+        let want = i.queue.len() + 2;
+        if i.queue.capacity() < want && queue.capacity() >= want { queue.append(&mut i.queue); core::mem::swap(&mut queue, &mut i.queue); }
+        if i.queue.capacity() >= want && fscore::room::fits(&mut i.pend, &mut pend, 1) {
+            let id = loop { let c = PERM_ID.fetch_add(1, Relaxed) & 0x7fff_ffff; if c != 0 { break c; } };
+            i.pend.push(Pend { id, fd: -1, verdict: 0, errno: 0 });
+            i.queue.push_back(Ev { gen: 0, wd: -(id as i32), mask, cookie: pid, name, ino: (0, 0), named: false });
+            i.bytes += 24;
+            i.seq += 1;
+            return Ok(Some(id));
+        }
+        let np = i.pend.len() + 1;
+        drop(st);
+        queue = VecDeque::from(fscore::room::grown(want).map_err(|_| ())?);
+        pend = fscore::room::grown(np).map_err(|_| ())?;
+    }
 }
 
 /// Verdict of one pending event: Some(allow) once decided, the group gone
@@ -864,7 +932,7 @@ fn perm_drop(inst: u32, id: u32) {
     let mut st = STATE.lock();
     if let Some(i) = st.insts.get_mut(&inst) {
         i.pend.retain(|e| e.id != id);
-        if let Some(p) = i.queue.iter().position(|e| e.wd == -(id as i32) && e.mask & FAN_PERM != 0) { i.queue.remove(p); i.bytes = i.bytes.saturating_sub(24); }
+        if let Some(p) = i.queue.iter().position(|e| e.wd == -(id as i32) && e.mask & FAN_PERM != 0) { i.queue.remove(p); i.heads += 1; i.bytes = i.bytes.saturating_sub(24); }
     }
 }
 
@@ -937,7 +1005,7 @@ pub fn fan_rename(old: &[u8], new: &[u8], isdir: bool) {
             });
             if !hit { continue; }
             let wd = i.watches.iter().find(|w| w.mask & FAN_RENAME != 0).map_or(0, |w| w.wd);
-            if push(i, Ev { wd, mask: FAN_RENAME | if isdir { IN_ISDIR } else { 0 }, cookie: pid, name: name.clone(), ino: (0, 0), named: true }) { keys.push(key(inst)); }
+            if push(i, Ev { gen: 0, wd, mask: FAN_RENAME | if isdir { IN_ISDIR } else { 0 }, cookie: pid, name: name.clone(), ino: (0, 0), named: true }) { keys.push(key(inst)); }
         }
     }
     wake(&keys);
@@ -961,7 +1029,7 @@ pub fn fan_open_exec(path: &[u8]) {
                 w.path == path || (w.isdir && w.mask & FAN_ON_CHILD != 0 && parent == Some(&w.path[..]))
             }).map(|w| w.wd);
             let Some(wd) = wd else { continue };
-            if push(i, Ev { wd, mask: FAN_OPEN_EXEC, cookie: pid, name: path.to_vec(), ino: (0, 0), named: false }) { keys.push(key(inst)); }
+            if push(i, Ev { gen: 0, wd, mask: FAN_OPEN_EXEC, cookie: pid, name: path.to_vec(), ino: (0, 0), named: false }) { keys.push(key(inst)); }
         }
     }
     wake(&keys);

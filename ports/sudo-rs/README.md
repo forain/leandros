@@ -35,6 +35,12 @@ exactly as `VAR=value` arguments would, so the policy decides as ogsudo does:
 allowed with SETENV (which `ALL` implies), refused otherwise. `PATH` stays
 `secure_path`'s and `SUDO_*` stay sudo's.
 
+**A PAM service for package changes** (`patches/0005-package-helper-service.patch`).
+Upstream always uses the service `sudo`. For the command
+`/usr/libexec/leandros-pk-helper` it is `leandros-packages`: the desktop's dialog has
+asked for the password already, so there is no fingerprint slot in that stack and an
+account without a password is refused.
+
 The service stacks are ordinary PAM files, shipped from `ports/pam-rundir/data/`
 as `/etc/pam.d/{sudo,sudo-i,su,su-l}`:
 
@@ -52,7 +58,8 @@ as `/etc/pam.d/{sudo,sudo-i,su,su-l}`:
 - `/etc/sudoers` (0440 root, from `data/sudoers`): `Defaults env_reset`, a `secure_path`, `env_keep`
   adding `WAYLAND_DISPLAY` and the session/locale variables (sudo-rs keeps
   `DISPLAY`, `XAUTHORITY`, `XDG_CURRENT_DESKTOP` by default),
-  `timestamp_timeout=5`, `root ALL=(ALL:ALL) ALL`, `%wheel ALL=(ALL:ALL) ALL`.
+  `timestamp_timeout=5`, `root ALL=(ALL:ALL) ALL`, `%wheel ALL=(ALL:ALL) ALL`,
+  and no password for exactly `leandros-pk-helper update` (the store's refresh of the package lists).
 - `wheel` is gid 10; `leandro` is a member (alongside audio, video, input, netdev).
 - `/etc/shells` (`data/shells`) lists `/bin/sh` and `/bin/brush` (`su -s` checks it for non-root
   callers).

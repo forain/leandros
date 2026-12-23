@@ -56,7 +56,7 @@ Zink was opt-in (`LEANDROS_ZINK=1`) until 2026-09-25, when GPU rendering became 
 Four independent blockers stood in the way:
 
 1. **The device.** OVMF needs VGA registers, so `virtio-gpu-gl-pci` could not be used on x86_64, and the runner's GL branch was dead code because `grep virtio-vga` also matches `virtio-vga-gl`. `virtio-vga-gl` satisfies both (`84f1d56`).
-2. **The guest driver.** Every Mesa in the tree was softpipe-only; it was rebuilt as `virgl,softpipe` — no LLVM needed.
+2. **The guest driver.** Every Mesa in the tree was softpipe-only; virgl had to be built in (it needs no LLVM).
 3. **Kernel gates.** The 3D gates demanded `VIRGL && RESOURCE_BLOB && CONTEXT_INIT`, and `virtio-vga-gl` without Venus offers no blob support, so every context was refused. The gate had to be fixed in both `ctx_create` and `submit_3d` (fixing only the first produced a context refused at its first draw). Upstream Linux creates a default capset-0 context lazily on the first `EXECBUFFER` and Mesa's virgl relies on it; `ctx_ensure()` does the same.
 4. **The DRM driver name.** card0 reported `leandros-drm` precisely so Mesa's loader would fall through to software; with virgl in the megadriver everything worked and Mesa still said `renderer: "softpipe"`. card0 now reports `virtio_gpu` ([drm-kms.md](drm-kms.md#driver-identity)).
 
@@ -81,7 +81,7 @@ guest Mesa virgl → virtio-gpu-gl → virglrenderer 1.3.0 → libepoxy (EGL on 
 
 The `--angle-vulkan` variant is the one the runner prefers (`~/.local/qemu-gpu-gles31` before `~/.local/qemu-gpu`), because wgpu — and so every libcosmic client — needs GLES 3.1 with storage buffers. ANGLE's Metal backend stops at ES 3.0 upstream; ANGLE on MoltenVK was capped at ES 2.0 by a single missing extension, `VK_EXT_provoking_vertex` (Metal has no last-vertex convention), and lifting that cap on Apple gives ES 3.1 with 19 vertex and 23 fragment SSBOs on an M4 Max, at the cost of flat varyings taking the first vertex. Apple's desktop GL 4.1 was a dead end (no SSBOs, no compute). The display is `egl-headless` with the pixels over VNC; the runner opens a Screen Sharing viewer.
 
-Patches carried for this host (in [`scripts/mac-qemu-gpu/patches`](../../scripts/mac-qemu-gpu/patches) and [`ports/mesa/patches`](../../ports/mesa/patches)):
+Patches carried for this host (in [`scripts/mac-qemu-gpu/patches`](../../scripts/mac-qemu-gpu/patches) and [`mesa-leandros`](https://github.com/forain/leandros-apk/tree/main/leandros/mesa-leandros)):
 
 | Patch | Problem it fixes |
 |---|---|
@@ -114,13 +114,13 @@ Frame rates come from [`scripts/zinkbench.py`](../../scripts/zinkbench.py) (80 s
 
 ## Limitations and open work
 
-- Some upstream COSMIC defects remain visible on the GPU path (a cosmic-term exit use-after-free in iced's SCTK thread; cosmic-workspaces screencopy crashes under overview stress); policy is not to patch COSMIC except for approved correctness fixes such as the `weak_window` closed-window texture leak fix.
+- Some upstream COSMIC defects remain visible on the GPU path (a cosmic-term exit use-after-free in iced's SCTK thread; cosmic-workspaces screencopy crashes under overview stress); policy is not to patch COSMIC except for approved correctness fixes ([Desktop](../desktop/README.md#few-cosmic-source-patches)).
 - On the Mac, a Firefox content-area paint freeze appears in some long video runs on aarch64 (decode continues, no GPU errors); not root-caused.
 - virgl contexts are created with the debug name `leandros-venus` regardless of capset.
 
 ## Code and tests
 
-- [`ports/greetd/data/gpu-env`](../../ports/greetd/data/gpu-env), [`ports/mesa/gpuprobe.c`](../../ports/mesa/gpuprobe.c) — renderer selection and verification.
+- [`ports/greetd/data/gpu-env`](../../ports/greetd/data/gpu-env), [`ports/gputests/gpuprobe.c`](../../ports/gputests/gpuprobe.c) — renderer selection and verification.
 - [`scripts/run-qemu.sh`](../../scripts/run-qemu.sh) — device selection, host workarounds; [`scripts/mac-qemu-gpu/`](../../scripts/mac-qemu-gpu) — the Mac GPU QEMU.
 - [`scripts/zinkbench.py`](../../scripts/zinkbench.py), [`scripts/gpuirqbench.py`](../../scripts/gpuirqbench.py) — benchmarks.
 - [`userland/drmsmoke`](../../userland/drmsmoke/src/main.rs), [`userland/venustest`](../../userland/venustest).

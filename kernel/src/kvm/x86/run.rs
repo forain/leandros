@@ -2,7 +2,7 @@
 use super::state::*;
 use super::*;
 use ::kvm::abi::exit as kx;
-use ::kvm::x86::emul::{self, CpuMode, Emul, Outcome, WalkEnv};
+use ::kvm::x86::emul::{self, CpuMode, Emul, KernelBudget, Outcome, WalkEnv};
 use ::kvm::x86::events;
 use ::kvm::x86::vmcb::{self, exit as xc, int_ctl, w3, VmcbSeg};
 use ::kvm::x86::walk::GuestPhys;
@@ -54,7 +54,7 @@ fn is_mmio(vm: &Vm, gpa: u64) -> bool {
 /// KVM_RUN.
 pub(super) fn run(vm: &Arc<Vm>, v: &Arc<Vcpu>) -> isize {
     let run = run_ptr(v);
-    let mut guard = v.run.lock();
+    let mut guard = match v.run.lock_for_run() { Ok(g) => g, Err(e) => return e };
     let RunState { total_exits, st } = &mut *guard;
     if st.is_none() {
         match XState::new(vm, v.id) { Ok(s) => *st = Some(s), Err(e) => return e }
@@ -120,7 +120,10 @@ fn complete_pending(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmR
 }
 
 fn finish_emul(vm: &Arc<Vm>, st: &mut XState, run: *mut KvmRun, v: &Arc<Vcpu>, mut emul: Emul, mut regs: emul::Regs, mut o: Outcome) -> Flow {
+    // Over the budget the guest goes on from the registers reached so far: the run loop sees signals and reschedules.
+    let mut budget = KernelBudget::default();
     loop {
+        if matches!(&o, Outcome::Io(req) if budget.stop_before(req)) { o = Outcome::Restart; }
         match o {
             Outcome::Done | Outcome::Restart => { st.apply_emul_regs(&regs); return Flow::Resume; }
             Outcome::Exception(e) => {
@@ -135,7 +138,7 @@ fn finish_emul(vm: &Arc<Vm>, st: &mut XState, run: *mut KvmRun, v: &Arc<Vcpu>, m
                 let isio = |gpa: u64| is_mmio(vm, gpa);
                 let mut env = WalkEnv { mem: &mut mem, cfg, is_mmio: &isio };
                 o = emul.resume(&mut regs, &mut env, 0);
-                continue;
+                budget.served(&req);
             }
             Outcome::Io(req) if !req.pio && apic_mmio(vm, st, req.addr) => {
                 let data = apic_mmio_access(vm, st, &req);
@@ -144,6 +147,7 @@ fn finish_emul(vm: &Arc<Vm>, st: &mut XState, run: *mut KvmRun, v: &Arc<Vcpu>, m
                 let isio = |gpa: u64| is_mmio(vm, gpa);
                 let mut env = WalkEnv { mem: &mut mem, cfg, is_mmio: &isio };
                 o = emul.resume(&mut regs, &mut env, data);
+                budget.served(&req);
             }
             Outcome::Io(req) => {
                 st.apply_emul_regs(&regs);
@@ -258,6 +262,14 @@ fn prepare_entry(vm: &Vm, st: &mut XState, run: *mut KvmRun) {
         let c = &mut st.vmcb().control;
         if st.nmi_masked { c.intercepts[vmcb::W3] |= w3::IRET; } else { c.intercepts[vmcb::W3] &= !w3::IRET; }
     }
+    // DR0-3: loaded while the guest has a breakpoint enabled or may access them; otherwise the first access exits.
+    {
+        let v = st.vmcb();
+        let (open, bp) = (st.dr_open, v.save.dr7 & 0xff != 0);
+        v.control.intercepts[vmcb::W_DR] = if open { 0 } else { !0 };
+        st.hw.0.dr_load = open || bp;
+        st.hw.0.dr_save = open;
+    }
     // One event per VMRUN.
     match events::events_to_inject(&st.ev) {
         Some(e) => { let (w, err) = events::encode(&e); let c = &mut st.vmcb().control; c.event_inj = w; c.event_inj_err = err; }
@@ -265,10 +277,13 @@ fn prepare_entry(vm: &Vm, st: &mut XState, run: *mut KvmRun) {
     }
 }
 
+/// KVM_RUN has to return -EINTR: a signal, a stop or the end of the process, or a waiter of `RunLock` with a signal.
+fn must_leave(v: &Vcpu) -> bool { v.run.asked_to_leave() || kenv::signal_pending() }
+
 fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun, total: &mut u64) -> isize {
     loop {
         kenv::preempt_check();
-        if unsafe { (*run).immediate_exit } != 0 || kenv::has_deliverable_signal() {
+        if unsafe { (*run).immediate_exit } != 0 || must_leave(v) {
             unsafe { set_exit(run, kx::KVM_EXIT_INTR); }
             return -EINTR;
         }
@@ -286,7 +301,7 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun, tota
         v.in_guest.store(true, Ordering::SeqCst);
         kenv::set_vcpu_in_guest(true);
         core::sync::atomic::fence(Ordering::SeqCst);
-        let abort_now = || v.req.load(Ordering::SeqCst) != 0 || unsafe { (*run).immediate_exit } != 0 || kenv::has_deliverable_signal();
+        let abort_now = || v.req.load(Ordering::SeqCst) != 0 || unsafe { (*run).immediate_exit } != 0 || must_leave(v);
         let mut ran = false;
         let mut err = None;
         if !abort_now() {
@@ -305,6 +320,7 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun, tota
             return internal_error_ret(run, &[0xdead_0000, 0]);
         }
         if !ran { continue; }
+        st.dr_open = false;
         *total += 1;
         // Whatever was injected has been consumed; EXITINTINFO says what is still undelivered.
         st.ev.exception.injected = 0; st.ev.interrupt.injected = 0; st.ev.nmi.injected = 0;
@@ -374,9 +390,9 @@ fn apic_prepare(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState) -> Prep {
 
 /// Sleep this vCPU's thread until `deadline_ns` (monotonic, u64::MAX = none), a kick, a signal or immediate_exit.
 fn block_until(v: &Vcpu, deadline_ns: u64, run: *mut KvmRun) {
-    kenv::block_on_poll_prepare_masked(deadline_ns, v.wait_tag);
+    kenv::block_on_poll_prepare_masked(deadline_ns.min(kenv::monotonic_ns().saturating_add(super::super::MAX_BLOCK_NS)), v.wait_tag);
     // Re-check after publishing "blocked": a kick that raced us is not lost.
-    if v.req.load(Ordering::SeqCst) != 0 || kenv::has_deliverable_signal() || unsafe { (*run).immediate_exit } != 0 {
+    if v.req.load(Ordering::SeqCst) != 0 || must_leave(v) || unsafe { (*run).immediate_exit } != 0 {
         kenv::block_on_poll_cancel();
         return;
     }
@@ -445,7 +461,7 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -
         xc::MSR => {
             let idx = st.gpr(1) as u32;
             if i1 & 1 == 0 {
-                match st.msr_read(vm, idx) {
+                match st.msr_read(vm, idx, false) {
                     Ok(x) => { st.set_gpr(0, x & 0xffff_ffff); st.set_gpr(2, x >> 32); advance(st); }
                     Err(()) => msr_gp(st, idx, false),
                 }
@@ -473,7 +489,8 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -
         xc::IRET => { st.nmi_masked = false; st.vmcb().control.intercepts[vmcb::W3] &= !w3::IRET; Flow::Resume }
         xc::XSETBV => {
             let val = (st.gpr(2) << 32) | (st.gpr(0) & 0xffff_ffff);
-            if st.gpr(1) as u32 != 0 || val & 1 == 0 || val & !::kvm::x86::cpuid::XCR0_SUPPORTED != 0 || (val & 4 != 0 && val & 2 == 0) {
+            // The intercept comes before the CPL check.
+            if st.vmcb().save.cpl != 0 || st.gpr(1) as u32 != 0 || !::kvm::x86::cpuid::xcr0_valid(val, host_xcr0()) {
                 st.queue_exception(13, Some(0));
             } else {
                 st.xcr0 = val;
@@ -496,14 +513,19 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -
             Flow::Resume
         }
         xc::WBINVD | xc::INVD => { advance(st); Flow::Resume }
-        xc::MONITOR | xc::MWAIT | xc::VMRUN | xc::VMLOAD | xc::VMSAVE | xc::STGI | xc::CLGI | xc::SKINIT | xc::RDPRU => {
+        xc::MONITOR | xc::MWAIT | xc::VMRUN | xc::VMLOAD | xc::VMSAVE | xc::STGI | xc::CLGI | xc::SKINIT | xc::RDPRU | xc::INVLPGA => {
             st.queue_exception(6, None);
             Flow::Resume
         }
+        // A debug register access: let the guest do it itself for one entry.
+        0x20..=0x3f => { st.dr_open = true; Flow::Resume }
+        // The PMU is the host's (the guest has none); INVLPGA is an SVM instruction, and SVM is hidden.
+        xc::RDPMC => { st.queue_exception(13, Some(0)); Flow::Resume }
         0x41 => { st.queue_exception(1, None); Flow::Resume }          // #DB: reflect
         0x51 => { st.queue_exception(17, Some(0)); Flow::Resume }      // #AC: reflect
         xc::INVALID => {
-            if st.unknown_msr_logged < 4 {
+            if st.invalid_logged < 4 {
+                st.invalid_logged += 1;
                 let chk = *st.vmcb();
                 serial_print_str(&alloc::format!("[KVM] VMEXIT_INVALID: {:?}\n", vmcb::check(&chk, st.maxphys() as u32, 8)));
             }
@@ -564,15 +586,18 @@ fn emulate(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -> Fl
         }
         Err(e) => {
             let rip = st.vmcb().save.rip;
-            serial_print_str(&alloc::format!("[KVM] emulation failed at rip {:#x}: {:?}\n", rip, e));
+            if st.emul_logged < 8 {
+                st.emul_logged += 1;
+                serial_print_str(&alloc::format!("[KVM] emulation failed at rip {:#x}: {:?}\n", rip, e));
+            }
             return internal_error(run, SUBERR_EMULATION, &[rip, 1]);
         }
     };
     let mut regs = regs;
     let isio = |gpa: u64| is_mmio(vm, gpa);
     let mut env = WalkEnv { mem: &mut mem, cfg, is_mmio: &isio };
-    let mut o = em.run(&mut regs, &mut env);
-    while matches!(o, Outcome::Restart) { o = em.run(&mut regs, &mut env); }
+    // Restart (a batch of a long REP is done) goes back into the guest, not round here.
+    let o = em.run(&mut regs, &mut env);
     finish_emul(vm, st, run, v, em, regs, o)
 }
 

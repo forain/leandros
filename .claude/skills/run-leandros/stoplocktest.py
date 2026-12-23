@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""stoplocktest.py [aarch64|x86_64] [--only gpu,all,panic,cross] -- the machine goes down although a stopped CPU holds locks.
+"""stoplocktest.py [aarch64|x86_64] [--only gpu,all,panic,fault,nested,restart,cross,resetlog] -- the machine goes down although a stopped CPU holds locks.
 
 Reboot, power-off, kexec and panic stop the other CPUs wherever they are (NMI / SGI). A CPU stopped inside the
 virtio-gpu lock used to hang the reboot for good: the next kernel line waited for that lock on its way to the
@@ -10,11 +10,21 @@ right before the stop. Own boots, each on a clone of the images:
   all    hold=gpu,fb,console,heap:  the same after a kexec with the locks held
   panic  hold=heap, then all four:  the panic report is complete on serial, location and backtrace included
          no lock held:              the report is on the screen as well
+  fault  the same for a kernel fault outside panic!() (`fault.test`): hold=irqoff (a CPU that spins with interrupts
+         masked; aarch64 cannot stop it and names it), all four locks, none. Nothing may be printed after the report:
+         the other CPUs used to run on and their watchdog reported the halted one
+  nested the same kernel fault, and the way out of it faults too (`stop.test_fault`): before anything is stopped (with a
+         CPU stopped the hard way), in the report, and at both places. The other CPUs are stopped and the end is reached
+  restart  panic=3 on a panic, panic=-1 on a fault: the report is complete first, then the machine boots again; also with
+         every lock held by a stopped CPU, and (x86_64) when the reset itself faults (`stop.test_fault=restart`). (The
+         fault part has the opposite: one of its boots runs with panic=0 and must stay.)
 
   cross  hold=panic (x86_64):       the reboot's stop NMI hits a CPU that is already panicking: it still reports
+  resetlog  ramlog=<free RAM>:      after `reboot` the next boot prints the device hooks' lines as `[prevreset]`, once only
 
 Every step with a hold also requires the kernel's own `[STOPTEST] cpuNN holds <locks>` line: without it nothing was tested.
 """
+import glob
 import os
 import re
 import shutil
@@ -38,6 +48,7 @@ import driver  # noqa: E402
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 PUSH = [sys.executable, os.path.join(REPO, "scripts/pi-serial-push.py"), "--port", "unix:" + driver.SERIAL_SOCK]
 ALL = "gpu,fb,console,heap"
+KEPT = os.path.splitext(driver.SERIAL_FULL_LOG)[0] + "-failed-"  # + the case + ".log"
 RES = []
 
 
@@ -111,8 +122,21 @@ class Vm:
     def __exit__(self, *_):
         try:
             drv("stop", timeout=120)
+            keep_log()
         finally:
             shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+def keep_log():
+    """The next case writes over the serial log, so a failed one keeps a copy. runtests puts every log of this run id
+    into the evidence of a failed suite."""
+    bad = next((n for n, v in RES[keep_log.seen:] if not v), None)
+    keep_log.seen = len(RES)
+    if bad and size():
+        shutil.copyfile(driver.SERIAL_FULL_LOG, KEPT + re.sub(r"\W+", "-", bad) + ".log")
+
+
+keep_log.seen = 0
 
 
 def login(scale):
@@ -131,7 +155,13 @@ def reboot(name, arch, hold, scale):
     send("reboot", arch, scale)
     ok = wait_for(lambda: "other CPUs stopped" in log(m) and "login:" in log(m).split("other CPUs stopped", 1)[1], 150 * scale)
     t = log(m)
-    return verdict(f"{name} reboot", ok and held(t, hold) and stopped(t), "" if ok else tail(t)) and login(scale)
+    # The next cycle writes over the log: say here which line is missing.
+    why = tail(t) if not ok else "; lines: " + " | ".join(l.strip() for l in t.splitlines() if "[STOPTEST]" in l or "[POWER]" in l)[-600:]
+    good = bool(ok and held(t, hold) and stopped(t))
+    if not verdict(f"{name} reboot", good, "" if good else why):
+        return False
+    # The caller goes on with the power-off only when this is true: a skipped case has to show.
+    return login(scale) or verdict(f"{name} login after the reboot", False, "power-off not tried")
 
 
 def poweroff(name, arch, hold, scale):
@@ -231,14 +261,87 @@ def panic(name, arch, hold):
             screen_check(name)
 
 
+def fault(name, arch, hold):
+    # panic=0 must keep the machine where it is; without the option it stays too.
+    with Vm(arch, "fault.test=60000" + (" panic=0" if hold == "irqoff" else "") + (f" stop.test_hold={hold}" if hold else "")):
+        scale = driver.wait_scale(arch, "uefi")
+        what = r"\*\*\* KERNEL EXCEPTION \*\*\*" if arch == "x86_64" else r"\[EXC\] EL1 Sync Fault!"
+        end = re.compile(r"fault\.test: deliberate kernel fault.*?--- KERNEL PANIC ---.*?" + what
+                         + r".*?bt:( [0-9a-f]{16})+\r?\n-{20}\r?\n", re.S)
+        ok = wait_for(lambda: end.search(log()), 240 * scale)
+        t = log()
+        verdict(f"{name} report complete", ok and (not hold or held(t, hold)), "" if ok else tail(t))
+        if not ok:
+            return
+        named = "CPUs that did not stop" in t
+        verdict(f"{name} every CPU stopped or named", named == (hold == "irqoff" and arch == "aarch64"))
+        m = end.search(t).end()
+        time.sleep(15)
+        # The board's reset policy and the log writer may still speak.
+        late = [l for l in log()[m:].splitlines() if l.strip() and not l.startswith(("[WDT]", "[KLOG]"))]
+        verdict(f"{name} nothing runs afterwards", not late, "; ".join(late[:2]))
+        if not hold:
+            screen_check(name)
+
+
+def nested(name, arch, where, hold):
+    """`begin`: both faults are reported. `report`: the second one, the first report is what broke. Both: neither."""
+    with Vm(arch, f"fault.test=60000 stop.test_fault={where}" + (f" stop.test_hold={hold}" if hold else "")):
+        scale = driver.wait_scale(arch, "uefi")
+        end = re.compile(r"fault\.test: deliberate kernel fault.*?--- KERNEL PANIC ---(.*?)--- NESTED KERNEL PANIC ---\r?\n", re.S)
+        m = wait_for(lambda: end.search(log()), 240 * scale)
+        t = log()
+        want = [a for w, a in (("begin", "fffffffffffff000"), ("begin", "ffffffffffffe000"), ("report", "ffffffffffffe000")) if where == w]
+        ok = m and (not hold or held(t, hold)) and all(a in m.group(1).lower() for a in want)
+        if not verdict(f"{name} reported", ok, "" if ok else tail(t)):
+            return
+        verdict(f"{name} every CPU stopped", "CPUs that did not stop" not in t)
+        time.sleep(15)
+        late = [l for l in log()[m.end():].splitlines() if l.strip() and not l.startswith(("[WDT]", "[KLOG]"))]
+        verdict(f"{name} nothing runs afterwards", not late, "; ".join(late[:2]))
+
+
+def restart(name, arch, what, secs, hold="", broken=False):
+    """panic=<s>: the report is complete, the log is saved, then the machine restarts and boots again."""
+    with Vm(arch, f"{what}.test=60000 panic={secs}" + (f" stop.test_hold={hold}" if hold else "")
+            + (" stop.test_fault=restart" if broken else "")):
+        scale = driver.wait_scale(arch, "uefi")
+        order = re.compile(r"--- KERNEL PANIC ---.*?\n-{20}\r?\n.*?\[PANIC\] restart in " + str(max(secs, 0))
+                           + r" s.*?\[PANIC\] restarting"
+                           + (r".*?--- NESTED KERNEL PANIC ---" if broken else "") + r".*?login:", re.S)
+        ok = wait_for(lambda: order.search(log()), 420 * scale)
+        ok = ok and (not hold or held(log(), hold))
+        verdict(f"{name} restarts after the report", ok, "" if ok else tail(log()))
+
+
+RAMLOG = {"x86_64": "0x0b000000", "aarch64": "0x4b000000"}
+
+
+def resetlog(name, arch):
+    """What the kernel says after its last flush to the disk reaches the next boot (kexec/prevlog.rs, on by itself on the Pi)."""
+    with Vm(arch, f"ramlog={RAMLOG[arch]}") as vm:
+        scale = driver.wait_scale(arch, "uefi")
+        if not verdict(f"{name} boot", vm.rc == 0 and login(scale), "" if vm.rc == 0 else vm.out[-200:]):
+            return
+        verdict(f"{name} cold boot shows none", "[prevreset]" not in log())
+        m = size()
+        send("reboot", arch, scale)
+        wait_for(lambda: re.search(r"\[prevreset\] end[\s\S]*login:", log(m)), 150 * scale)
+        t = log(m)
+        ok = re.search(r"\[prevreset\] [^\r\n]*device-shutdown: ", t) and re.search(r"\[prevreset\] end", t)
+        verdict(f"{name} hooks in the next boot", bool(ok), "" if ok else tail(t))
+
+
 def main(argv):
-    arch, only = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), ["gpu", "all", "panic", "cross"]
+    arch, only = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), ["gpu", "all", "panic", "fault", "nested", "restart", "cross", "resetlog"]
     it = iter(argv)
     for a in it:
         if a in ("aarch64", "x86_64"):
             arch = a
         elif a == "--only":
             only = next(it).split(",")
+    for old in glob.glob(glob.escape(KEPT) + "*.log"):
+        os.unlink(old)
     if "gpu" in only:
         cycle("gpu", arch, "gpu", False)
     if "all" in only:
@@ -247,8 +350,24 @@ def main(argv):
         panic("panic heap", arch, "heap")
         panic("panic all", arch, ALL)
         panic("panic free", arch, "")
+    if "fault" in only:
+        fault("fault irqoff", arch, "irqoff")
+        fault("fault all", arch, ALL)
+        fault("fault free", arch, "")
+    if "nested" in only:
+        nested("nested begin", arch, "begin", "irqoff" if arch == "x86_64" else ALL)
+        nested("nested report", arch, "report", "")
+        nested("nested both", arch, "begin,report", "")
+    if "restart" in only:
+        restart("restart panic", arch, "panic", 3)
+        restart("restart fault", arch, "fault", -1)
+        restart("restart all", arch, "panic", 1, hold=ALL)
+        if arch == "x86_64":  # aarch64 has PSCI alone: a fault there ends in the hardware watchdog, or stays
+            restart("restart broken", arch, "fault", -1, broken=True)
     if "cross" in only and arch == "x86_64":  # aarch64: the panicking CPU has the stop SGI masked
         cross("cross", arch)
+    if "resetlog" in only:
+        resetlog("resetlog", arch)
     ok = bool(RES) and all(v for _, v in RES)
     print(f"stoplocktest {arch}: {'PASS' if ok else 'FAIL ' + ', '.join(n for n, v in RES if not v)}")
     return 0 if ok else 1

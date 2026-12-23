@@ -22,12 +22,52 @@ pub mod latestack;
 #[path = "../../src/lotap.rs"]
 #[allow(dead_code)] // shared source: the kernel build checks it
 pub(crate) mod lotap;
+#[path = "../../src/listenq.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
+pub(crate) mod listenq;
 #[path = "../../src/pollwake.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod pollwake;
 #[path = "../../src/sockfree.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod sockfree;
+#[cfg(test)]
+#[path = "../../src/raopt.rs"]
+mod raopt; // its tests are in the file
+#[cfg(test)]
+#[path = "../../src/rtnetlink.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it; its tests are in the file
+mod rtnetlink;
+#[path = "../../src/nfeval.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
+pub(crate) mod nfeval;
+#[path = "../../src/nfpkt.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
+pub(crate) mod nfpkt;
+#[path = "../../src/ctshare.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
+pub(crate) mod ctshare;
+#[path = "../../src/tcptrack.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
+pub(crate) mod tcptrack;
+#[path = "../../src/nftrack.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
+pub(crate) mod nftrack;
+#[path = "../../src/nfhook.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
+pub(crate) mod nfhook;
+#[path = "../../src/nfnl.rs"]
+#[allow(dead_code, unused_imports)] // shared source: the kernel build checks it
+pub(crate) mod nfnl;
+/// What `nfnl` needs of the interface table.
+mod vif { pub(crate) fn claim(_ns: u16) {} }
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn console_line(_msg: &str) {}
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn flow_seed() -> u64 { 0x5eed }
+#[path = "../../src/resetq.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
+pub(crate) mod resetq;
 #[path = "../../src/msgvec.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod msgvec;
@@ -41,11 +81,15 @@ mod msgvec_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod seqno_tests;
+#[cfg(test)]
 mod rxcheck_tests;
 #[cfg(test)]
 mod input_tests;
 #[cfg(test)]
 mod addrcheck_tests;
+#[cfg(test)]
+mod listenq_tests;
 #[cfg(test)]
 mod latestack_tests;
 #[cfg(test)]
@@ -53,11 +97,34 @@ mod dhcp6time_tests;
 #[cfg(test)]
 mod sockpin_tests;
 #[cfg(test)]
+mod resetq_tests;
+#[cfg(test)]
 mod lotap_tests;
 #[cfg(test)]
 mod loplace_tests;
 #[cfg(test)]
 mod pollwake_tests;
+#[cfg(test)]
+mod rxnext_tests;
+#[cfg(test)]
+mod loarp_tests;
+#[path = "../../src/rxturn.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
+pub(crate) mod rxturn;
+#[cfg(test)]
+mod rxturn_tests;
+#[cfg(test)]
+mod nfnl_tests;
+#[cfg(test)]
+mod ctshare_tests;
+#[cfg(test)]
+mod tcptrack_tests;
+#[cfg(test)]
+mod nftrack_tests;
+#[cfg(test)]
+mod nfhook_tests;
+#[cfg(test)]
+mod netavark21;
 
 pub mod frames {
     pub const AP: [u8; 6] = [0x02, 0xa0, 0xb1, 0xc2, 0xd3, 0xe4];

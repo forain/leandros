@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""f2fstailtest.py [aarch64|x86_64] -- the Linux tail of a checkpoint pack when memory or a write fails.
+"""f2fstailtest.py [aarch64|x86_64] -- a checkpoint when memory, a write or a read of its tables fails.
 
 Linux takes the newest checkpoint pack only if its footer (the pack's last block) matches the commit block, and loads the
 summaries of the open segments from the tail. A commit that lands on a stale tail makes Linux fall back to the older pack
@@ -13,6 +13,10 @@ one failure injected through /proc/sys/vm/failnth:
   f2fstailio  (boot with f2fs.cpfail=2, every commit is an emergency one) a write of a tail block fails: that commit must
               not land when the retry fails too ("N+": the N-th and every later write; 1 is a summary, 7 the footer), and
               must be whole when the retry works
+  f2fsmeta    a read of a SIT block fails while the checkpoint is built (512 MiB: five SIT blocks; the clean ones are dropped
+              first). What it could not read looks free, so nothing may be written: the operation fails and the volume
+              stays at the state before. coldtrim: the read fails in the search for free blocks of an FITRIM on a disk
+              that really discards; no file may lose a block
 Then real Linux checks a copy: fsck.f2fs clean, and after a mount every file is there with the right content: the state
 after the last round if the operation said it succeeded, else that or the state before it. umount(2) does not report a
 failed last write (nor does it on Linux): there the kernel log must, and the volume may be at the state before. Site
@@ -43,7 +47,11 @@ BOOTS = [
                       ("blkbatch", "1+", "bigsync")]),
     ("mm.failinj=1 f2fs.cpfail=2", [("none", 0, "umount"), ("f2fstailio", 7, "umount"), ("f2fstailio", 1, "sync"),
                                     ("f2fstailio", "1+", "umount"), ("f2fstailio", "7+", "umount"),
-                                    ("f2fstailio", "1+", "sync"), ("f2fstailio", "7+", "sync")]),
+                                    ("f2fstailio", "1+", "sync"), ("f2fstailio", "7+", "sync"),
+                                    ("f2fsmeta", 1, "coldsync")]),
+    ("mm.failinj=1", [("none", 0, "coldsync"), ("f2fsmeta", 1, "coldsync"), ("f2fsmeta", 2, "coldsync"), ("f2fsmeta", 4, "coldsync"),
+                      ("f2fsmeta", "1+", "coldumount")]),
+    ("mm.failinj=1", [("none", 0, "coldtrim"), ("f2fsmeta", "1+", "coldtrim")]),
 ]
 
 
@@ -106,14 +114,14 @@ def main():
         extra, imgs = base_extra, []
         for c in range(len(cases)):
             img = os.path.join(out, f"b{b}c{c}.img")
-            subprocess.run([sys.executable, os.path.join(REPO, "scripts", "mkfs-f2fs-home.py"), "create", img, "--size", "64M"],
+            subprocess.run([sys.executable, os.path.join(REPO, "scripts", "mkfs-f2fs-home.py"), "create", img, "--size", "512M" if "cold" in cases[c][2] else "64M"],
                            check=True, stdout=subprocess.DEVNULL)
             set_label(img, f"tail{b}{c}")
             if cases[c][0] in ("f2fswb", "blkbatch"):
                 pci = f"nvme,drive=tl{c},serial=tail{c}"
             else:
                 pci = f"virtio-blk-pci,drive=tl{c}" + (",disable-legacy=on" if arch == "aarch64" else "")
-            extra += f" -drive if=none,id=tl{c},format=raw,file={img} -device {pci}"
+            extra += f" -drive if=none,id=tl{c},format=raw,discard=unmap,file={img} -device {pci}"
             imgs.append(img)
         os.environ["LEANDROS_QEMU_EXTRA"] = extra.strip()
         boot = os.path.join(out, "boot.img")
@@ -146,9 +154,9 @@ def main():
             if not m:
                 bad = ["the guest part did not finish: " + o[-300:]]
             else:
-                io_fails = site == "f2fstailio" and str(n).endswith("+")
-                lost = io_fails and op == "umount"
-                bad = linux_check(imgs[c], m.group(1) == "ok" and not lost, op.startswith("big"))
+                io_fails = site == "f2fsmeta" or site == "f2fstailio" and str(n).endswith("+")
+                lost = io_fails and op.endswith("umount")
+                bad = linux_check(imgs[c], (m.group(1) == "ok" and not lost) or op == "coldtrim", op.startswith("big"))
                 if logged[c] != int(lost):
                     bad.append(f"{logged[c]} failed umount checkpoints in the kernel log, want {int(lost)}")
                 if n and m.group(2) == "0":
@@ -158,7 +166,7 @@ def main():
             fails += bool(bad)
             names += [f"{site}/{n}/{op}"] if bad else []
             # Failures again at the end: the harness shows only the last lines.
-            line = (f"tail {site} n={n} {op}{' (emergency commits)' if b else ''}: {'FAIL ' + '; '.join(bad) if bad else 'PASS'}"
+            line = (f"tail {site} n={n} {op}{' (emergency commits)' if 'cpfail' in BOOTS[b][0] else ''}: {'FAIL ' + '; '.join(bad) if bad else 'PASS'}"
                     + (f" ({m.group(0)})" if m else ""))
             print(line, flush=True)
             if bad:

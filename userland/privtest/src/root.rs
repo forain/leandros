@@ -3,9 +3,9 @@
 //! cases in a child that drops to PRIVTEST_UID.
 
 use crate::sys::*;
-use crate::{drop_and_run, Ctx};
+use crate::{drop_and_run, CapData, CapHdr, Ctx};
 use core::ffi::c_void;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// kill(-pgrp) where the group mixes a root process and one of ours:
 /// delivered to ours, EPERM swallowed, return 0, root process untouched.
@@ -178,9 +178,6 @@ unsafe fn root_audio_cases() {
     if b >= 0 { close(b); }
 }
 
-#[repr(C)]
-struct CapHdr { version: u32, pid: i32 }
-
 unsafe fn root_cases(c: &Ctx) {
     out!("-- root cases (pid {})\n", getpid());
     root_audio_cases();
@@ -321,7 +318,7 @@ unsafe fn root_setid_exec_cases() {
 // ── set-ID bits stripped by writes (Linux file_remove_privs) ───────────────
 // A write, ftruncate or O_TRUNC open by anyone but root clears S_ISUID, and
 // S_ISGID when group execute is set. Root (CAP_FSETID) keeps them.
-struct WrArg { path: *const u8, how: i32 } // 0 write, 1 ftruncate, 2 O_TRUNC
+struct WrArg { path: *const u8, how: i32 } // 0 write, 1 ftruncate, 2 O_TRUNC, 3 fallocate
 unsafe fn wr_as_user(a: *mut c_void) {
     let w = &*(a as *const WrArg);
     if drop_to(u(), g()) != 0 { _exit(90); }
@@ -329,6 +326,7 @@ unsafe fn wr_as_user(a: *mut c_void) {
     if fd < 0 { _exit(91); }
     if w.how == 0 && write(fd, b"x".as_ptr() as *const c_void, 1) != 1 { _exit(92); }
     if w.how == 1 && ftruncate(fd, 0) != 0 { _exit(93); }
+    if w.how == 3 && fallocate(fd, 0, 0, 4096) != 0 { _exit(94); }
     close(fd);
 }
 unsafe fn mode_of(p: *const u8) -> u32 { let mut st = Stat::new(); if stat(p, &mut st) == 0 { st.mode() & 0o7777 } else { 0 } }
@@ -337,8 +335,8 @@ unsafe fn setid_write_cases_in(dir: &str, fs: &str) {
     let mut fd = open(f.p(), O_CREAT | O_WRONLY | O_TRUNC, 0o600u32);
     if fd < 0 { skip(bf!(96, "setid_write_{}", fs).s(), "cannot create the file"); return; }
     close(fd);
-    let how = ["write", "ftruncate", "otrunc"];
-    for h in 0..3 {
+    let how = ["write", "ftruncate", "otrunc", "fallocate"];
+    for h in 0..4 {
         let mut w = WrArg { path: f.p(), how: h };
         chmod(f.p(), 0o6777);
         let st = in_child(wr_as_user, &mut w as *mut WrArg as *mut c_void);
@@ -364,6 +362,90 @@ unsafe fn root_setid_write_cases() {
     if mkdir(b"/var/tmp\0".as_ptr(), 0o1777) == 0 { chmod(b"/var/tmp\0".as_ptr(), 0o1777); }
     setid_write_cases_in("/var/tmp", "disk");
     setid_write_cases_in("/tmp", "tmpfs");
+}
+
+// ── a new owner does not take over set-ID bits and file capabilities ────────
+// Linux chown_common: everything but a directory loses S_ISUID, S_ISGID when the
+// group may execute, and security.capability, root's chown included.
+extern "C" {
+    fn fallocate(fd: i32, mode: i32, off: i64, len: i64) -> i32;
+    fn lchown(p: *const u8, u: u32, g: u32) -> i32;
+    fn fchownat(dir: i32, p: *const u8, u: u32, g: u32, flags: i32) -> i32;
+    fn setxattr(p: *const u8, name: *const u8, val: *const u8, size: usize, flags: i32) -> i32;
+    fn getxattr(p: *const u8, name: *const u8, val: *mut u8, size: usize) -> isize;
+}
+const CAP_NAME: *const u8 = b"security.capability\0".as_ptr();
+/// Revision 2, permitted: CAP_NET_BIND_SERVICE.
+unsafe fn set_filecap(p: *const u8) -> bool {
+    let v: [u8; 20] = [0, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    setxattr(p, CAP_NAME, v.as_ptr(), v.len(), 0) == 0 && has_filecap(p)
+}
+unsafe fn has_filecap(p: *const u8) -> bool { let mut b = [0u8; 64]; getxattr(p, CAP_NAME, b.as_mut_ptr(), b.len()) > 0 }
+unsafe fn chown_as(how: usize, p: *const u8, uid: u32, gid: u32) -> i32 {
+    match how {
+        0 => chown(p, uid, gid),
+        1 => lchown(p, uid, gid),
+        2 => { let fd = open(p, O_RDONLY); if fd < 0 { return -1; } let r = fchown(fd, uid, gid); close(fd); r }
+        _ => fchownat(-100, p, uid, gid, 0),
+    }
+}
+unsafe fn setid_chown_cases_in(dir: &str, fs: &str) {
+    let f = bf!(128, "{}/privtest-ch.{}", dir, getpid());
+    let fd = open(f.p(), O_CREAT | O_WRONLY | O_TRUNC, 0o600u32);
+    if fd < 0 { skip(bf!(96, "setid_chown_{}", fs).s(), "cannot create the file"); return; }
+    let wrote = write(fd, b"body".as_ptr() as *const c_void, 4) == 4;
+    close(fd);
+    let how = ["chown", "lchown", "fchown", "fchownat"];
+    for h in 0..4 {
+        let ok = chown(f.p(), u(), g()) == 0 && chmod(f.p(), 0o6755) == 0 && mode_of(f.p()) == 0o6755;
+        let n = bf!(96, "{}_drops_setid_{}", how[h], fs);
+        check(n.s(), ok && chown_as(h, f.p(), 0, 0) == 0 && mode_of(f.p()) == 0o755, "mode not 0755 after the owner changed");
+        // S_ISGID without group execute is not set-group-ID: it stays.
+        let ok = chmod(f.p(), 0o6745) == 0 && mode_of(f.p()) == 0o6745;
+        let n = bf!(96, "{}_keeps_sgid_without_gx_{}", how[h], fs);
+        check(n.s(), ok && chown_as(h, f.p(), 0, 0) == 0 && mode_of(f.p()) == 0o2745, "mode not 02745 after the owner changed");
+        let n = bf!(96, "{}_drops_filecap_{}", how[h], fs);
+        if !set_filecap(f.p()) { skip(n.s(), "security.capability cannot be set here"); }
+        else { check(n.s(), chown_as(h, f.p(), 0, 0) == 0 && !has_filecap(f.p()), "the file capabilities survived"); }
+    }
+    let mut b = [0u8; 8];
+    let fd = open(f.p(), O_RDONLY);
+    let n = bf!(96, "chown_keeps_content_{}", fs);
+    check(n.s(), wrote && fd >= 0 && read(fd, b.as_mut_ptr() as *mut c_void, 8) == 4 && b[..4] == *b"body", "the content changed");
+    if fd >= 0 { close(fd); }
+    // One that names no owner and no group drops them too.
+    let ok = chown(f.p(), 0, 0) == 0 && chmod(f.p(), 0o6755) == 0 && mode_of(f.p()) == 0o6755;
+    let n = bf!(96, "chown_of_nothing_drops_setid_{}", fs);
+    check(n.s(), ok && chown(f.p(), u32::MAX, u32::MAX) == 0 && mode_of(f.p()) == 0o755, "mode not 0755 after chown(-1, -1)");
+    let n = bf!(96, "chown_of_nothing_drops_filecap_{}", fs);
+    if !set_filecap(f.p()) { skip(n.s(), "security.capability cannot be set here"); }
+    else { check(n.s(), chown(f.p(), u32::MAX, u32::MAX) == 0 && !has_filecap(f.p()), "the file capabilities survived"); }
+    // Whoever writes, root too.
+    let how = ["write", "ftruncate", "otrunc", "fallocate"];
+    for h in 0..4 {
+        let n = bf!(96, "{}_drops_filecap_{}", how[h], fs);
+        if !set_filecap(f.p()) { skip(n.s(), "security.capability cannot be set here"); continue; }
+        let fd = open(f.p(), O_WRONLY | if h == 2 { O_TRUNC } else { 0 });
+        let ok = fd >= 0 && match h {
+            0 => write(fd, b"x".as_ptr() as *const c_void, 1) == 1,
+            1 => ftruncate(fd, 0) == 0,
+            3 => fallocate(fd, 0, 0, 4096) == 0,
+            _ => true,
+        };
+        if fd >= 0 { close(fd); }
+        check(n.s(), ok && !has_filecap(f.p()), "the file capabilities survived");
+    }
+    unlink(f.p());
+    let d = bf!(128, "{}/privtest-chd.{}", dir, getpid());
+    let ok = mkdir(d.p(), 0o755) == 0 && chmod(d.p(), 0o6755) == 0 && chown(d.p(), u(), g()) == 0;
+    let n = bf!(96, "chown_keeps_directory_bits_{}", fs);
+    check(n.s(), ok && mode_of(d.p()) == 0o6755, "a directory lost its bits");
+    rmdir(d.p());
+}
+unsafe fn root_setid_chown_cases() {
+    if mkdir(b"/var/tmp\0".as_ptr(), 0o1777) == 0 { chmod(b"/var/tmp\0".as_ptr(), 0o1777); }
+    setid_chown_cases_in("/var/tmp", "disk");
+    setid_chown_cases_in("/tmp", "tmpfs");
 }
 
 // ── chmod by a non-member of the file's group drops S_ISGID ─────────────────
@@ -571,6 +653,8 @@ unsafe fn root_nosuid_cases() {
 // of the target's real/effective/saved ids, and the target dumpable. Same
 // real uid alone (a set-user-ID program the user started) is not enough.
 const TARGET_FD: i32 = 40;
+const F_SETFD: i32 = 2;
+const FD_CLOEXEC: i32 = 1;
 unsafe fn spawn_target(mode: i32) -> pid_t {
     let (uu, gg) = (u(), g());
     let mut fds = [0i32; 2];
@@ -627,6 +711,220 @@ unsafe fn root_pidfd_getfd_cases() {
     if ok { add_fail(in_child(getfd_as_user, &mut t as *mut [pid_t; 5] as *mut c_void)); }
     else { skip("pidfd_getfd", "target setup failed"); }
     for m in 1..=4 { if t[m] > 0 { reap(t[m]); } }
+}
+
+// ── One rule for looking into another process ────────────────────────────────
+// ptrace_may_access, over all ways in: files and links of /proc/<pid>, pidfd_getfd, get_robust_list. Equal ids are not
+// enough: the target must be dumpable, and have no capability and no user namespace that the caller doesn't.
+const CAP_DAC_OVERRIDE: u32 = 1;
+const CAP_NET_RAW: u32 = 13;
+const CAP_SYS_PTRACE: u32 = 19;
+const CAP_SYS_RESOURCE: u32 = 24;
+const CLONE_NEWUSER: i64 = 0x1000_0000;
+const PR_SET_KEEPCAPS: i32 = 8;
+/// Exactly the capabilities `mask` (permitted and effective).
+unsafe fn only_caps(mask: u32) -> bool {
+    let mut hdr = CapHdr { version: 0x20080522, pid: 0 };
+    let mut data = [CapData { eff: 0, perm: 0, inh: 0 }; 2];
+    data[0].eff = mask; data[0].perm = mask;
+    sc!(SYS_CAPSET, &mut hdr as *mut CapHdr, data.as_mut_ptr()) == 0
+}
+/// A process of the test user with TARGET_FD open. 0: an ordinary one; 1: not dumpable; 2: with CAP_NET_RAW; 3: in a user
+/// namespace of its own.
+unsafe fn spawn_access_target(kind: i32) -> pid_t {
+    let mut fds = [0i32; 2];
+    let mut ch = 0u8;
+    if pipe(fds.as_mut_ptr()) < 0 { return -1; }
+    let p = fork();
+    if p == 0 {
+        close(fds[0]);
+        let mut ok = true;
+        if kind == 2 { ok = prctl(PR_SET_KEEPCAPS, 1usize, 0usize, 0usize, 0usize) == 0; }
+        ok = ok && drop_to(u(), g()) == 0;
+        if kind == 2 { ok = ok && only_caps(1 << CAP_NET_RAW); }
+        ok = ok && prctl(PR_SET_DUMPABLE, (kind != 1) as usize, 0usize, 0usize, 0usize) == 0;
+        if kind == 3 { ok = ok && sc!(SYS_UNSHARE, CLONE_NEWUSER) == 0; }
+        let mut pp = [0i32; 2];
+        ok = ok && pipe(pp.as_mut_ptr()) == 0 && dup2(pp[0], TARGET_FD) == TARGET_FD;
+        write(fds[1], if ok { b"y".as_ptr() } else { b"n".as_ptr() } as *const c_void, 1);
+        close(fds[1]);
+        loop { pause(); }
+    }
+    close(fds[1]);
+    if p > 0 { read(fds[0], &mut ch as *mut u8 as *mut c_void, 1); }
+    close(fds[0]);
+    if ch != b'y' { if p > 0 { reap(p); } return -1; }
+    p
+}
+/// Every way into `t`: all of them work, or all are refused, /proc with EACCES and the system calls with EPERM.
+unsafe fn ways_in(what: &str, t: pid_t, allowed: bool) {
+    let (file, call) = if allowed { (0, 0) } else { (EACCES, EPERM) };
+    let mut link = [0u8; 64];
+    let env = open(bf!(64, "/proc/{}/environ", t).p(), O_RDONLY);
+    expect(bf!(64, "access_{}_environ", what).s(), env as i64, file);
+    if env >= 0 { close(env); }
+    let maps = open(bf!(64, "/proc/{}/maps", t).p(), O_RDONLY);
+    expect(bf!(64, "access_{}_maps", what).s(), maps as i64, file);
+    if maps >= 0 { close(maps); }
+    for name in ["exe", "ns/net", "ns/user"] {
+        let r = readlink(bf!(64, "/proc/{}/{}", t, name).p(), link.as_mut_ptr(), link.len());
+        expect(bf!(64, "access_{}_link_{}", what, name).s(), r as i64, file);
+    }
+    let r = readlink(bf!(64, "/proc/{}/fd/{}", t, TARGET_FD).p(), link.as_mut_ptr(), link.len());
+    expect(bf!(64, "access_{}_link_fd", what).s(), r as i64, file);
+    let (mut head, mut len) = (0usize, 0usize);
+    expect(bf!(64, "access_{}_robust_list", what).s(),
+           sc!(SYS_GET_ROBUST_LIST, t, &mut head as *mut usize, &mut len as *mut usize), call);
+    expect(bf!(64, "access_{}_getfd", what).s(), getfd_of(t), call);
+}
+/// The list of descriptors has mode 0500 and no other rule: 0, or the errno of the open.
+unsafe fn open_fd_list(t: pid_t) -> i64 {
+    let fd = open(bf!(64, "/proc/{}/fd", t).p(), O_RDONLY);
+    let e = errno();
+    if fd >= 0 { close(fd); }
+    set_errno(e);
+    fd as i64
+}
+unsafe fn open_oom_adj(t: pid_t) -> i64 {
+    let fd = open(bf!(64, "/proc/{}/oom_score_adj", t).p(), O_WRONLY);
+    let e = errno();
+    if fd >= 0 { close(fd); }
+    set_errno(e);
+    fd as i64
+}
+unsafe fn access_as_user(a: *mut c_void) {
+    let t = &*(a as *const [pid_t; 4]);
+    if drop_to(u(), g()) != 0 { check("access_drop", false, "drop failed"); return; }
+    ways_in("same_user", t[0], true);
+    ways_in("undumpable", t[1], false);
+    ways_in("more_caps", t[2], false);
+    // The user who made the namespace has every capability in it.
+    ways_in("own_userns", t[3], true);
+    expect("fd_list_same_user_ok", open_fd_list(t[0]), 0);
+    expect("fd_list_undumpable_eacces", open_fd_list(t[1]), EACCES);
+    expect("fd_list_more_caps_ok", open_fd_list(t[2]), 0);
+    expect("oom_adj_same_user_ok", open_oom_adj(t[0]), 0);
+    expect("oom_adj_undumpable_eacces", open_oom_adj(t[1]), EACCES);
+}
+unsafe fn access_from_userns(a: *mut c_void) {
+    let t = &*(a as *const [pid_t; 4]);
+    if drop_to(u(), g()) != 0 || sc!(SYS_UNSHARE, CLONE_NEWUSER) != 0 { check("access_userns", false, "setup failed"); return; }
+    ways_in("from_userns", t[0], false);
+}
+unsafe fn access_with_ptrace_cap(a: *mut c_void) {
+    let t = &*(a as *const [pid_t; 4]);
+    // The second one for the file rights of root without capabilities on another user's files.
+    if !only_caps(1 << CAP_SYS_PTRACE | 1 << CAP_DAC_OVERRIDE) { check("access_capset", false, "capset failed"); return; }
+    ways_in("cap_undumpable", t[1], true);
+    ways_in("cap_more_caps", t[2], true);
+    let mut old = Rlimit { cur: 0, max: 0 };
+    expect("prlimit_other_ptrace_cap_eperm", prlimit(t[0], RLIMIT_NOFILE, core::ptr::null(), &mut old) as i64, EPERM);
+}
+unsafe fn prlimit_with_resource_cap(a: *mut c_void) {
+    let t = &*(a as *const [pid_t; 4]);
+    if !only_caps(1 << CAP_SYS_RESOURCE) { check("access_capset", false, "capset failed"); return; }
+    let mut old = Rlimit { cur: 0, max: 0 };
+    expect("prlimit_other_resource_cap_ok", prlimit(t[0], RLIMIT_NOFILE, core::ptr::null(), &mut old) as i64, 0);
+}
+/// A page of memory behind this descriptor, which goes through every execve: the rounds the other process has looked, and whether
+/// it has stopped.
+const ROUNDS_FD: i32 = 41;
+unsafe fn rounds() -> Option<&'static [AtomicU32; 2]> {
+    let p = mmap(core::ptr::null_mut(), 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ROUNDS_FD, 0);
+    if p as isize == -1 { None } else { Some(&*(p as *const [AtomicU32; 2])) }
+}
+/// `privtest --exec-hidden N`: not dumpable, then with a close-on-exec TARGET_FD, then N-1 of itself. Nobody else may ever get
+/// TARGET_FD: the image that has it is not dumpable, and the next one is, but does not have it.
+///
+/// An image is dumpable at its start. Whoever was allowed in then may still be on the way in when the same image has become not
+/// dumpable and made its descriptor (on Linux too: only an execve waits for him). So the descriptor is made after the others
+/// have ended a whole round that began later.
+pub unsafe fn exec_hidden(left: *const u8) -> i32 {
+    if prctl(PR_SET_DUMPABLE, 0usize, 0usize, 0usize, 0usize) != 0 { return 2; }
+    let mut n = 0u32;
+    let mut i = 0;
+    while (*left.add(i)).is_ascii_digit() { n = n * 10 + (*left.add(i) - b'0') as u32; i += 1; }
+    if n == 0 { return 0; }
+    let Some(s) = rounds() else { return 7 };
+    let from = s[0].load(Ordering::SeqCst);
+    let mut ms = 0;
+    while s[0].load(Ordering::SeqCst).wrapping_sub(from) < 2 && s[1].load(Ordering::SeqCst) == 0 {
+        if ms == 60_000 { return 8; }
+        usleep(if ms < 100 { 50 } else { 1000 });
+        ms += 1;
+    }
+    let mut pp = [0i32; 2];
+    if pipe(pp.as_mut_ptr()) != 0 || dup2(pp[0], TARGET_FD) != TARGET_FD { return 3; }
+    for fd in [pp[0], pp[1], TARGET_FD] { if fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 { return 4; } }
+    // An empty list, whose address the next image doesn't have either: its own is null.
+    static mut LIST: [usize; 3] = [0; 3];
+    let list = &raw mut LIST;
+    (*list)[0] = list as usize;
+    if sc!(SYS_SET_ROBUST_LIST, list as usize, core::mem::size_of::<[usize; 3]>()) != 0 { return 6; }
+    let mut me = [0u8; 256];
+    crate::self_path(&mut me);
+    let next = bf!(16, "{}", n - 1);
+    let av = [b"privtest\0".as_ptr(), b"--exec-hidden\0".as_ptr(), next.p(), core::ptr::null()];
+    execv(me.as_ptr(), av.as_ptr());
+    5
+}
+unsafe fn look_during_exec(a: *mut c_void) {
+    let t = *(a as *const pid_t);
+    if drop_to(u(), g()) != 0 { check("access_drop", false, "drop failed"); return; }
+    let Some(s) = rounds() else { check("exec_race_rounds", false, "no shared page"); return; };
+    let (mut refused, mut got, mut links, mut lists, mut ended) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    let mut link = [0u8; 64];
+    let path = bf!(64, "/proc/{}/fd/{}", t, TARGET_FD);
+    loop {
+        let r = getfd_of(t);
+        let e = errno();
+        if r >= 0 { got += 1; }
+        if r < 0 && e == EPERM { refused += 1; ended = 0; } else { ended += 1; }
+        // The end: no process, or (a zombie on some kernels) never again one that refuses.
+        if r < 0 && e == ESRCH || ended > 50_000 { break; }
+        if readlink(path.p(), link.as_mut_ptr(), link.len()) >= 0 { links += 1; }
+        let (mut head, mut len) = (0usize, 0usize);
+        if sc!(SYS_GET_ROBUST_LIST, t, &mut head as *mut usize, &mut len as *mut usize) == 0 && head != 0 { lists += 1; }
+        s[0].fetch_add(1, Ordering::SeqCst);
+    }
+    out!("   refused {}, descriptors {}, links {}, robust lists {}\n", refused, got, links, lists);
+    check("exec_race_looked", refused > 0, "the target was never seen while not dumpable");
+    check("exec_race_no_descriptor", got == 0, "a descriptor of the image that is not dumpable came out");
+    check("exec_race_no_robust_list", lists == 0, "the robust list of the image that is not dumpable was read");
+    check("exec_race_no_link", links == 0, "a link of the image that is not dumpable was read");
+}
+unsafe fn root_exec_race_case() {
+    let m = sc!(SYS_MEMFD_CREATE, b"rounds\0".as_ptr(), 0) as i32;
+    if m < 0 || ftruncate(m, 4096) != 0 || dup2(m, ROUNDS_FD) != ROUNDS_FD { skip("exec_race", "no shared memory"); return; }
+    close(m);
+    let Some(s) = rounds() else { skip("exec_race", "no shared memory"); close(ROUNDS_FD); return; };
+    let mut t = fork();
+    if t == 0 {
+        if drop_to(u(), g()) != 0 { _exit(6); }
+        _exit(exec_hidden(b"300\0".as_ptr()));
+    }
+    if t < 0 { skip("exec_race", "fork failed"); close(ROUNDS_FD); return; }
+    add_fail(in_child(look_during_exec, &mut t as *mut pid_t as *mut c_void));
+    // However it ended: nobody waits for more rounds.
+    s[1].store(1, Ordering::SeqCst);
+    close(ROUNDS_FD);
+    let mut st = 0;
+    waitpid(t, &mut st, 0);
+    check("exec_race_target_done", wifexited(st) && wexitstatus(st) == 0, "the chain of execs did not come to its end");
+}
+unsafe fn root_access_cases() {
+    let mut t = [0 as pid_t; 4];
+    for (k, p) in t.iter_mut().enumerate() { *p = spawn_access_target(k as i32); }
+    let ok = t.iter().all(|&p| p > 0);
+    check("access_targets", ok, "a target could not be set up");
+    if ok {
+        let a = &mut t as *mut [pid_t; 4] as *mut c_void;
+        for f in [access_as_user as unsafe fn(*mut c_void), access_from_userns, access_with_ptrace_cap, prlimit_with_resource_cap] {
+            add_fail(in_child(f, a));
+        }
+    }
+    for p in t { if p > 0 { reap(p); } }
+    root_exec_race_case();
 }
 
 // ── fsuid / fsgid ────────────────────────────────────────────────────────────
@@ -686,9 +984,54 @@ unsafe fn fsuid_user_child(_a: *mut c_void) {
     check("setfsuid_user_refused", setfsuid(0) == uu as i32 && setfsuid(u32::MAX) == uu as i32, "unprivileged setfsuid(0) took effect");
     check("setfsgid_user_refused", setfsgid(0) == gg as i32 && setfsgid(u32::MAX) == gg as i32, "unprivileged setfsgid(0) took effect");
 }
+/// What a thread is to do: take these filesystem ids, then make a pipe.
+struct PipeMaker { uid: u32, gid: u32, fds: [i32; 2] }
+extern "C" fn pipe_maker(a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let m = &mut *(a as *mut PipeMaker);
+        setfsgid(m.gid);
+        setfsuid(m.uid);
+        if pipe(m.fds.as_mut_ptr()) != 0 { m.fds = [-1; 2]; }
+    }
+    core::ptr::null_mut()
+}
+/// Do both ends of the pipe belong to `uid` and `gid`? Closes them.
+unsafe fn pipe_owned_by(fds: [i32; 2], uid: u32, gid: u32) -> bool {
+    let mut ok = true;
+    for fd in fds {
+        let mut st = Stat::new();
+        ok &= fd >= 0 && fstat(fd, &mut st) == 0 && st.uid() == uid && st.gid() == gid;
+        if fd >= 0 { close(fd); }
+    }
+    ok
+}
+// A pipe belongs to the filesystem ids of the thread that makes it, not to those of the thread group's leader.
+unsafe fn fsuid_pipe_child(_a: *mut c_void) {
+    extern "C" {
+        fn pthread_create(t: *mut usize, attr: *const c_void, f: extern "C" fn(*mut c_void) -> *mut c_void, arg: *mut c_void) -> i32;
+        fn pthread_join(t: usize, ret: *mut *mut c_void) -> i32;
+    }
+    let (uu, gg) = (u(), g());
+    let by_thread = |uid, gid| {
+        let mut m = PipeMaker { uid, gid, fds: [-1; 2] };
+        let mut t = 0usize;
+        let ran = pthread_create(&mut t, core::ptr::null(), pipe_maker, &mut m as *mut PipeMaker as *mut c_void) == 0
+            && pthread_join(t, core::ptr::null_mut()) == 0;
+        if ran { m.fds } else { [-1; 2] }
+    };
+    let mut own = [-1i32; 2];
+    check("pipe_of_thread_with_own_fsuid", pipe_owned_by(by_thread(uu, gg), uu, gg), "not owned by the thread's fsuid/fsgid");
+    check("pipe_of_leader_beside_it", pipe(own.as_mut_ptr()) == 0 && pipe_owned_by(own, 0, 0), "not owned by the leader's ids");
+    setfsgid(gg);
+    setfsuid(uu);
+    check("pipe_of_root_thread", pipe_owned_by(by_thread(0, 0), 0, 0), "not owned by the thread's fsuid/fsgid");
+    own = [-1; 2];
+    check("pipe_of_leader_with_own_fsuid", pipe(own.as_mut_ptr()) == 0 && pipe_owned_by(own, uu, gg), "not owned by the leader's fsuid/fsgid");
+}
 unsafe fn root_fsuid_cases(c: &mut Ctx) {
     add_fail(in_child(fsuid_root_child, c as *mut Ctx as *mut c_void));
     add_fail(in_child(fsuid_user_child, core::ptr::null_mut()));
+    add_fail(in_child(fsuid_pipe_child, core::ptr::null_mut()));
 }
 
 /// The root-mode run; returns the failure count.
@@ -715,10 +1058,12 @@ pub unsafe fn root_main(c: &mut Ctx) -> i32 {
     root_cases(c);
     root_setid_exec_cases();
     root_setid_write_cases();
+    root_setid_chown_cases();
     root_nosuid_cases();
     root_sgid_chmod_cases();
     root_tmpfs_flag_cases();
     root_pidfd_getfd_cases();
+    root_access_cases();
     root_fsuid_cases(c);
     crate::hardening::root_hardening_cases();
     crate::sticky::root_sticky_cases();

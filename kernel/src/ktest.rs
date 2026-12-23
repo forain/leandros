@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 23] = ["mkwrite", "msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback"];
+const EXTRA: [&str; 29] = ["vheap", "mkwrite", "msrcall", "blkbatch", "blkfua", "blkreuse", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback", "lateflush", "pctrunc", "vmatable", "tlbpark"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -78,6 +78,8 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "irqctx" => t_irqctx(),
             "kstackguard" => t_kstackguard(),
             "kstackrace" => t_kstackrace(),
+            "vmatable" => t_vmatable(),
+            "tlbpark" => t_tlbpark(),
             "stackoverflow" => t_stackoverflow(),
             "ksyncsleep" => t_ksyncsleep(),
             "lockdep" => t_lockdep(),
@@ -99,10 +101,14 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "gpulock" => t_gpulock(),
             "kvmmem" => t_kvmmem(),
             "mkwrite" => t_mkwrite(),
+            "pctrunc" => t_pctrunc(),
+            "lateflush" => t_lateflush(),
             "blkbatch" => t_blkbatch(),
             "blkfua" => t_blkfua(),
+            "blkreuse" => t_blkreuse(),
             "pinrace" => t_pinrace(),
             "kvalow" => t_kvalow(),
+            "vheap" => t_vheap(),
             "kmodflush" => t_kmodflush(),
             "tlback" => t_tlback(),
             "irqpanic" => t_irqpanic(),
@@ -178,6 +184,212 @@ fn t_kstackrace() -> T {
     t
 }
 
+// ── vmatable ─────────────────────────────────────────────────────────────────
+/// `ktest=vmatable`: random mmap, munmap, mprotect, mremap, store and fork on a scratch address space, compared with a
+/// plain model of its pages: which are mapped, how, what they hold, where the first free range is; and the index, the
+/// free slots and the resident count agree with the table after every step.
+fn t_vmatable() -> T {
+    use mm::vmm::{AddressSpace, MMAP_BASE};
+    const PG: usize = 4096;
+    const N: usize = 384; // pages of the window
+    let mut t = T::new("vmatable");
+    let root = unsafe { sched::arch_alloc_page_table_root() };
+    if root == 0 { t.check(false, "page table root"); return t; }
+    let Some(mut a) = AddressSpace::try_new(root) else { t.check(false, "address space"); return t; };
+    // (protection, value of the first word) per page
+    let mut m: Vec<Option<(u32, u64)>> = alloc::vec![None; N];
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 11) as usize % n };
+    let flags = |p: u32| {
+        use mm::paging::PageFlags as F;
+        let mut f = F::PRESENT | F::USER;
+        if p & 2 != 0 { f |= F::WRITABLE; }
+        f
+    };
+    let (mut bad, mut most, mut forks, mut moves) = (0usize, 0usize, 0usize, 0usize);
+    for step in 0..6000u64 {
+        let at = rnd(N);
+        let n = 1 + rnd(24.min(N - at));
+        let va = MMAP_BASE + at * PG;
+        let hole = m[at..at + n].iter().all(|p| p.is_none());
+        let full = m[at..at + n].iter().all(|p| p.is_some());
+        let prot = [1u32, 3, 3, 0][rnd(4)];
+        match rnd(9) {
+            0 | 1 | 2 => {
+                let ok = a.map_lazy(va, n * PG, flags(prot), false);
+                if ok != hole { bad += 1; }
+                if ok { a.set_prot(va, prot); a.merge_anon(va, va + n * PG); for p in &mut m[at..at + n] { *p = Some((prot, 0)); } }
+            }
+            3 => {
+                if !a.unmap_range(va, n * PG) { bad += 1; }
+                for p in &mut m[at..at + n] { *p = None; }
+            }
+            4 | 5 => {
+                // Says whether there was anything to change.
+                if a.mprotect(va, n * PG, prot) != m[at..at + n].iter().any(|p| p.is_some()) { bad += 1; }
+                a.merge_anon(va, va + n * PG);
+                for p in m[at..at + n].iter_mut().flatten() { p.0 = prot; }
+            }
+            6 | 7 => for i in at..at + n {
+                if let Some((3, v)) = &mut m[i] {
+                    *v = step + 1;
+                    if !a.write_user_buf(MMAP_BASE + i * PG, &(step + 1).to_le_bytes()) { bad += 1; }
+                }
+            },
+            _ => {
+                // Move a range that lies in one mapping to a hole.
+                let to = rnd(N - n + 1);
+                if full && a.find(va).is_some_and(|r| r.end >= va + n * PG) && m[to..to + n].iter().all(|p| p.is_none()) {
+                    let d = MMAP_BASE + to * PG;
+                    if a.mremap_move(va, n * PG, d, n * PG, false) != d as isize { bad += 1; }
+                    else { for i in 0..n { m[to + i] = m[at + i].take(); } moves += 1; }
+                }
+            }
+        }
+        if step % 500 == 499 {
+            let r = unsafe { sched::arch_alloc_page_table_root() };
+            match if r != 0 { mm::cow::clone_as(&mut a, r) } else { None } {
+                Some(c) => {
+                    forks += 1;
+                    if !c.table_consistent() || c.regions.iter().flatten().count() != a.regions.iter().flatten().count() { bad += 1; }
+                    if step % 1000 == 999 { drop(core::mem::replace(&mut a, c)); } // go on with the child
+                }
+                None => t.check(false, "fork of the scratch space"),
+            }
+        }
+        if !a.table_consistent() { bad += 1; }
+        most = most.max(a.regions.iter().flatten().count());
+        if step % 16 == 0 {
+            for (i, p) in m.iter().enumerate() {
+                let r = a.find(MMAP_BASE + i * PG);
+                if r.map(|r| r.prot) != p.map(|p| p.0) { bad += 1; }
+                // Pages nobody wrote have no frame; the others hold their value.
+                if let Some((q, v)) = p { if *v != 0 && *q != 0 {
+                    let mut b = [0u8; 8];
+                    if !a.read_user_buf(MMAP_BASE + i * PG, &mut b) || u64::from_le_bytes(b) != *v { bad += 1; }
+                } }
+            }
+            let run = (0..N).find(|&i| (0..n).all(|k| i + k >= N || m[i + k].is_none())).unwrap_or(N);
+            if a.find_free_range(n * PG) != Some(MMAP_BASE + run * PG) { bad += 1; }
+        }
+        if bad != 0 { say!("vmatable: first difference at step {}", step); break; }
+    }
+    t.check(bad == 0, &format!("table, index and model agree ({} differences)", bad));
+    t.check(most > 20 && forks == 12 && moves > 20, &format!("the run was not trivial ({} mappings at most, {} forks, {} moves)", most, forks, moves));
+    // Pieces that become equal again are one mapping again.
+    a.unmap_range(MMAP_BASE, N * PG);
+    t.check(a.regions.iter().flatten().count() == 0 && a.table_consistent(), "all unmapped");
+    let ok = a.map_lazy(MMAP_BASE, 64 * PG, flags(3), false);
+    for i in 0..64 { a.write_user_buf(MMAP_BASE + i * PG, &(i as u64 + 1).to_le_bytes()); }
+    for i in (0..64).step_by(2) { a.mprotect(MMAP_BASE + i * PG, PG, 1); }
+    let cut = a.regions.iter().flatten().count();
+    for i in (0..64).step_by(2) { let v = MMAP_BASE + i * PG; a.mprotect(v, PG, 3); a.merge_anon(v, v + PG); }
+    let left = a.regions.iter().flatten().count();
+    let same = (0..64).all(|i| { let mut b = [0u8; 8]; a.read_user_buf(MMAP_BASE + i * PG, &mut b) && u64::from_le_bytes(b) == i as u64 + 1 });
+    t.check(ok && cut == 64 && left == 1 && same && a.table_consistent(), &format!("mprotect: {} pieces, {} after they are equal again, data kept: {}", cut, left, same));
+    // Pages whose protection goes back and forth stay by themselves, but only the last few; the others are joined again.
+    a.unmap_range(MMAP_BASE, N * PG);
+    let ok = a.map_lazy(MMAP_BASE, 64 * PG, flags(3), false);
+    let (mut most, mut kept) = (0, 0);
+    for page in (1..64).step_by(2) {
+        let v = MMAP_BASE + page * PG;
+        for i in 0..8 {
+            a.mprotect(v, PG, if i % 2 == 0 { 1 } else { 3 });
+            let (alone, gone) = a.protect_again(v, v + PG);
+            if alone { kept += 1; } else { a.merge_anon(v, v + PG); }
+            if let Some((s, e)) = gone { a.merge_anon(s, e); }
+        }
+        most = most.max(a.regions.iter().flatten().count());
+    }
+    t.check(ok && kept == 32 * 5 && most <= 1 + 2 * 8 && a.unjoined(MMAP_BASE, MMAP_BASE + 64 * PG) && a.table_consistent(),
+        &format!("one page back and forth: {} calls without a join, {} pieces at most", kept, most));
+    a.merge_anon(MMAP_BASE, MMAP_BASE + 64 * PG);
+    t.check(a.regions.iter().flatten().count() == 1, "and one mapping again when it is asked for");
+    // More pieces than one hold joins: it takes several, and the table is right after each.
+    a.unmap_range(MMAP_BASE, N * PG);
+    const PIECES: usize = 2 * mm::vmm::WALK_BUDGET + 100;
+    let ok = a.map_lazy(MMAP_BASE, PIECES * PG, flags(3), false);
+    for i in (0..PIECES).step_by(2) { a.mprotect(MMAP_BASE + i * PG, PG, 1); }
+    a.mprotect(MMAP_BASE, PIECES * PG, 3);
+    let cut = a.regions.iter().flatten().count();
+    let (mut holds, mut good, mut at) = (0, true, Some(MMAP_BASE));
+    while let Some(v) = at {
+        at = a.merge_anon_step(v, MMAP_BASE + PIECES * PG);
+        holds += 1;
+        good &= a.table_consistent() && holds < 10;
+        if !good { break; }
+    }
+    let left = a.regions.iter().flatten().count();
+    t.check(ok && cut == PIECES && left == 1 && good && holds == 3, &format!("{} equal pieces: {} left after {} holds", cut, left, holds));
+    a.unmap_range(MMAP_BASE, PIECES * PG);
+    t
+}
+
+// ── tlbpark ──────────────────────────────────────────────────────────────────
+/// `ktest=tlbpark`: freed kernel stacks whose TLB flush is not acknowledged (here: every ticket is held) stay in the
+/// table where every CPU finds them, also while another CPU waits for them; the table is bounded; none of their frames
+/// is handed out before; and all come back when the flushes complete.
+fn t_tlbpark() -> T {
+    use mm::kstack::{self, Kind};
+    let mut t = T::new("tlbpark");
+    if !kstack::ready() { t.skip("kstack region not ready"); return t; }
+    let batches = kstack::max_batches();
+    // Enough to fill the table and leave a rest for the cache.
+    let n = batches * 32 + 160;
+    let mut held = Vec::new();
+    for _ in 0..n { match kstack::alloc(Kind::Task) { Some(b) => held.push(b), None => break } }
+    t.check(held.len() == n, &format!("{} of {} stacks allocated", held.len(), n));
+    kstack::drain(true);
+    kstack::set_hold_parked(true);
+    for b in held.drain(..) { kstack::free(b); }
+    let (nb, ns, nc) = (kstack::parked_batches(), kstack::parked(), kstack::cached());
+    say!("tlbpark: {} batches {} stacks parked, {} cached (table {})", nb, ns, nc, batches);
+    t.check(nb == batches && ns == batches * 32, "table full, not beyond its bound");
+    t.check(nc >= 64, "the rest stays in the cache");
+
+    // A CPU that waits for the batches must not hide them from this one.
+    let (stop, rounds) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+    let (s2, r2) = (stop.clone(), rounds.clone());
+    let th = kthread::spawn("ktest-tlbpark", move || {
+        while !s2.load(Ordering::Acquire) { mm::kstack::drain(true); r2.fetch_add(1, Ordering::Relaxed); kthread::cond_resched(); }
+    });
+    t.check(th.is_some(), "spawn");
+    let mut w = 0;
+    while rounds.load(Ordering::Relaxed) == 0 && w < 500 { kthread::msleep(2); w += 1; }
+    let (t0, mut looks, mut hidden) = (now(), 0u64, 0u64);
+    while now() - t0 < 300_000_000 {
+        looks += 1;
+        if kstack::parked_batches() != batches { hidden += 1; }
+        if looks % 64 == 0 { kthread::cond_resched(); }
+    }
+    t.check(hidden == 0, &format!("parked batches visible all the time ({} of {} looks missed them)", hidden, looks));
+
+    let mut got = Vec::new();
+    for _ in 0..256 { match mm::buddy::alloc(5) { Some(p) => got.push(p), None => break } }
+    let reused = got.iter().filter(|&&p| kstack::is_parked_frame(p)).count();
+    t.check(reused == 0, &format!("no frame of a parked stack handed out ({} of {})", reused, got.len()));
+    for p in got { mm::buddy::free(p, 5); }
+    // A new stack comes from the cache, not from the table.
+    let b = kstack::alloc(Kind::Task);
+    t.check(b.is_some() && kstack::parked() == batches * 32, "stacks are still allocated while the table is full");
+    if let Some(b) = b { kstack::free(b); }
+
+    stop.store(true, Ordering::Release);
+    if let Some(th) = th { t.check(th.join_timeout(5_000_000_000), "waiter ends"); }
+    let free0 = mm::buddy::free_pages();
+    kstack::set_hold_parked(false);
+    // Each free of a stack unmaps one batch while the cache is too long.
+    for _ in 0..1000 {
+        kstack::drain(true);
+        if kstack::parked() == 0 && kstack::cached() < 64 { break; }
+        if let Some(b) = kstack::alloc(Kind::Task) { kstack::free(b); }
+    }
+    t.check(kstack::parked() == 0 && kstack::cached() < 64, &format!("all came back: {} parked, {} cached", kstack::parked(), kstack::cached()));
+    let freed = mm::buddy::free_pages().saturating_sub(free0);
+    t.check(freed >= batches * 32 * 32 * 3 / 4, &format!("{} pages free again", freed));
+    t
+}
+
 // ── kstackguard / stackoverflow (lane stackguard) ───────────────────────────
 
 /// `ktest=kstackguard`: the stack region is up, a task stack is mapped over
@@ -201,6 +413,50 @@ fn t_kstackguard() -> T {
         }
         None => t.check(false, "alloc a task stack"),
     }
+    // Page tables of slots that are all free go back, and come back with their guards.
+    let late = || mm::paging::tlbstat::TIMEOUTS.load(Ordering::Relaxed);
+    let late0 = late();
+    let (tf0, own0) = (mm::kstack::tables_freed(), kstack_pages());
+    for round in 0..4 {
+        // Rounds 2 and 3: no contiguous block for a stack.
+        mm::kstack::set_no_blocks(round >= 2);
+        let s0 = mm::kstack::scattered();
+        let held = kstack_churn(&mut t);
+        let made = mm::kstack::scattered() - s0;
+        t.check(if round < 2 { made == 0 } else { made >= 800 }, &format!("round {}: {} stacks made of single pages", round, made));
+        let ok = held.iter().all(|&b| {
+            let size = mm::kstack::TASK_SIZE;
+            for a in (b + 8..b + size).step_by(4096) { unsafe { (a as *mut usize).write_volatile(a); } }
+            (b + 8..b + size).step_by(4096).all(|a| unsafe { (a as *const usize).read_volatile() } == a)
+                && mm::paging::leaf_pte(root, b - 8) == 0 && mm::paging::leaf_pte(root, b + size) == 0
+        });
+        t.check(ok, &format!("round {}: {} stacks work, nothing is mapped below and above them", round, held.len()));
+        for b in held { mm::kstack::free(b); }
+        t.check(kstack_settle(), "ready for the next round");
+    }
+    // A CPU stack (256 KiB) made of single pages.
+    let cpu = mm::kstack::alloc_cpu();
+    t.check(cpu.map_or(false, |b| mm::kstack::in_region(b) && mm::paging::leaf_pte(root, b) != 0
+        && mm::paging::leaf_pte(root, b + mm::kstack::CPU_SIZE - 8) != 0 && mm::paging::leaf_pte(root, b - 8) == 0),
+        "a guarded CPU stack made of single pages");
+    if let Some(b) = cpu { mm::kstack::free_cpu(b); }
+    mm::kstack::set_no_blocks(false);
+    let mut settled = kstack_settle();
+    // Batches that wait for their flush at the same time leave tables of groups they emptied together; those go when the groups
+    // are used and emptied again.
+    let mut again = 0;
+    while settled && mm::kstack::tables().1 > 4 && again < 8 {
+        for b in kstack_churn(&mut t) { mm::kstack::free(b); }
+        settled = kstack_settle();
+        again += 1;
+    }
+    say!("kstackguard: {} flushes a CPU was late for, {} more rounds for the page tables", late() - late0, again);
+    let (tf, lost) = (mm::kstack::tables_freed() - tf0, kstack_pages() - own0);
+    // 800 stacks need 200 tables; at most 64 stacks stay cached.
+    t.check(tf >= 4 * 100, &format!("page tables given back ({})", tf));
+    // The cache keeps up to 64 stacks; the boot goes on beside this test, so some new tasks may be there too.
+    t.check(lost <= 128 * 32, &format!("pages held by kernel stacks: {} more than before", lost));
+    t.check(settled && mm::kstack::tables().1 <= 4, &format!("no stack parked, {:?} page tables (all, unused)", mm::kstack::tables()));
     let g = core::ptr::addr_of!(crate::EARLY_STACK) as usize;
     let boot_guarded = mm::paging::leaf_pte(root, g) == 0;
     say!("kstackguard: boot stack guard page {}", if boot_guarded { "unmapped" } else { "NOT unmapped (large-page image mapping)" });
@@ -208,6 +464,42 @@ fn t_kstackguard() -> T {
     mm::kstack::render(&mut s);
     for l in s.lines() { say!("kstackguard: {}", l); }
     t
+}
+
+/// Wait until no unmapped stack waits for its flush and the cache has its normal length; false after 10 s. One `drain` is not
+/// enough: it gives up after one bounded wait (a few ms), and a CPU answers later than that when the host of a virtual machine
+/// does not run it. The stacks stay allocated until it has answered.
+fn kstack_settle() -> bool {
+    use mm::kstack;
+    let t0 = sched::monotonic_ns();
+    loop {
+        kstack::drain(true);
+        if kstack::parked() == 0 {
+            if kstack::cached() < 64 { return true; }
+            // The cache grew while too many batches waited: each free unmaps one more.
+            if let Some(b) = kstack::alloc(kstack::Kind::Task) { kstack::free(b); }
+        }
+        if sched::monotonic_ns() - t0 > 10_000_000_000 { return false; }
+        kthread::msleep(2);
+    }
+}
+
+/// Pages the stack allocator holds now, from the page allocator's own books.
+fn kstack_pages() -> isize {
+    let mut n = 0;
+    mm::buddy::site_census(&mut |f, _, live, _| if f.ends_with("kstack.rs") { n += live; });
+    n
+}
+
+/// 800 stacks made and freed, which leaves groups of slots without a page table; then 200 made again and returned.
+fn kstack_churn(t: &mut T) -> Vec<usize> {
+    let make = |n: usize| (0..n).filter_map(|_| mm::kstack::alloc(mm::kstack::Kind::Task)).collect::<Vec<_>>();
+    let all = make(800);
+    t.check(all.len() == 800, "800 task stacks");
+    for b in all { mm::kstack::free(b); }
+    // Else the 200 may all come from a cache that grew behind late flushes, and none is made.
+    t.check(kstack_settle(), "the freed stacks are flushed and the cache is short again");
+    make(200)
 }
 
 #[allow(unconditional_recursion)] // runs into the stack guard on purpose (ktest=stackoverflow)
@@ -226,8 +518,14 @@ fn so_recurse(depth: usize) -> usize {
 fn t_stackoverflow() -> T {
     let mut t = T::new("stackoverflow");
     say!("stackoverflow: recursing on a {} KiB kernel stack until the guard (the kernel should stop with a stack-overflow report)", sched::KERNEL_STACK_SIZE / 1024);
-    let r = so_recurse(0);
-    t.check(r == usize::MAX, "returned from unbounded recursion (guard did not fire)");
+    // On a stack of single pages, in a group whose page table was given back and made again.
+    mm::kstack::set_no_blocks(true);
+    let tf0 = mm::kstack::tables_freed();
+    let _held = kstack_churn(&mut t);
+    say!("stackoverflow: {} page tables were given back before", mm::kstack::tables_freed() - tf0);
+    let th = kthread::spawn("ktest-overflow", || { core::hint::black_box(so_recurse(0)); });
+    if let Some(th) = th { th.join_timeout(20_000_000_000); }
+    t.check(false, "returned from unbounded recursion (guard did not fire)");
     t
 }
 
@@ -691,6 +989,9 @@ fn t_irqctx() -> T {
         let n = mm::slab::nofail::waiting_ids(&mut ids);
         t.check(!ids[..n].contains(&(sched::current_pid() as usize)), "oom: a nofail scope that is not waiting for memory does not shield its group");
     } else { t.check(false, "oom: no memory for the nofail pool of the held-group test"); }
+    // The task that waits for memory in a scope is itself the last victim: it is given up, another process is judged.
+    let wrong = sched::oom::self_held_failures();
+    t.check(wrong.is_empty(), &format!("oom: a victim that waits inside its own nofail scope is given up ({:?})", wrong));
     t
 }
 
@@ -769,6 +1070,10 @@ fn t_lockdep() -> T {
     let prev = sched::lockdep::mode();
     sched::lockdep::set_mode(1);
     sched::lockdep::selftest_mark(true);
+    let f = sched::ksync::irq_save();
+    let clean = sched::lockdep::selftest_irq_inside();
+    sched::ksync::irq_restore(f);
+    t.check(clean, "an interrupt inside the checker leaves no entry or save counted");
     let n0 = sched::lockdep::nreports();
     // Pretend handler: A then B (counts as IRQ context), then a plain spin lock.
     let f = sched::ksync::irq_save();
@@ -1046,6 +1351,20 @@ fn t_kthread() -> T {
     let mut tasks1 = sched::task_census().0;
     while tasks1 > tasks0 && now() - a < 2_000_000_000 { kthread::msleep(10); tasks1 = sched::task_census().0; }
     t.check(tasks1 <= tasks0, &format!("exited kthreads reaped (tasks {} -> {})", tasks0, tasks1));
+    // Console lines written in pieces by four threads that sleep between the pieces stay whole.
+    let ths: Vec<_> = (0..4u64).filter_map(|i| kthread::spawn("ktest-line", move || for j in 0..5u64 {
+        sched::conline::puts("[KTEST-LINE] "); sched::conline::dec(i);
+        kthread::msleep(2);
+        sched::conline::puts(" x "); sched::conline::dec(j);
+        kthread::msleep(2);
+        sched::conline::puts(" end\n");
+    })).collect();
+    for th in &ths { th.join_timeout(2_000_000_000); }
+    let mut log = Vec::new();
+    let read = crate::klog::tail_chunks(32 << 10, &mut |c| { if log.try_reserve(c.len()).is_err() { return false; } log.extend_from_slice(c); true });
+    let log = String::from_utf8_lossy(&log);
+    let whole = (0..20u64).filter(|n| { let l = format!("[KTEST-LINE] {} x {} end", n / 5, n % 5); log.lines().any(|x| x.ends_with(l.as_str())) }).count();
+    t.check(read && whole == 20, &format!("console lines written in pieces stay whole ({} of 20)", whole));
     let a = now();
     kthread::msleep(25);
     let dt = now() - a;
@@ -1182,6 +1501,14 @@ extern "C" fn hr_worker(ctx: usize) {
 
 fn t_hrtimer() -> T {
     let mut t = T::new("hrtimer");
+    // What a clock reading costs in the kernel, best of five runs (info).
+    let cost = |get: fn() -> u64| (0..5).map(|_| {
+        let t0 = sched::monotonic_raw_ns();
+        for _ in 0..50_000 { core::hint::black_box(get()); }
+        (sched::monotonic_raw_ns() - t0) * 10 / 50_000
+    }).min().unwrap_or(0);
+    let (m, r) = (cost(sched::monotonic_ns), cost(sched::monotonic_raw_ns));
+    say!("CLOCKCOST ns: monotonic_ns={}.{} monotonic_raw_ns={}.{}", m / 10, m % 10, r / 10, r % 10);
     let s = Arc::new(HrState { fired_at: AtomicU64::new(0), count: AtomicU32::new(0), task_ctx: AtomicU32::new(0) });
     let ctx = Arc::as_ptr(&s) as usize;
     let mut late = Vec::new();
@@ -1377,6 +1704,174 @@ fn t_kvalow() -> T {
     t
 }
 
+// ── lateflush: user pages that wait for a late TLB flush are collected before memory is refused ─────────────────────
+// Opt-in (`ktest=lateflush`). Memory is squeezed to the reserve while an unmap of 1024 pages is queued.
+fn t_lateflush() -> T {
+    let mut t = T::new("lateflush");
+    const N: usize = 1024;
+    let mut frames: Vec<usize> = Vec::new();
+    for _ in 0..N { match mm::buddy::alloc(0) { Some(f) => frames.push(f), None => break } }
+    if frames.len() != N { for f in frames { mm::buddy::free(f, 0); } t.skip("no memory"); return t; }
+    mm::vmm::set_hold_deferred(true);
+    mm::vmm::test_defer(frames);
+    let res = mm::buddy::reserve_pages();
+    let (mut head, mut grabbed) = (0usize, 0usize); // a list through the grabbed blocks: no heap use while squeezed
+    let mut keep = |p: usize, order: usize| {
+        let hv = mm::phys_to_virt(p) as *mut usize;
+        unsafe { hv.write(head); hv.add(1).write(order); }
+        head = p;
+        grabbed += 1;
+        if grabbed % 128 == 0 { kthread::msleep(1); } // threads run with IRQs masked: let the tick through
+    };
+    while mm::buddy::free_pages() > res + 2048 { match mm::buddy::alloc(9) { Some(p) => keep(p, 9), None => break } }
+    // To the first refusal, page cache included.
+    let mut refused = false;
+    for _ in 0..1 << 20 { match mm::buddy::alloc_user(0) { Some(p) => keep(p, 0), None => { refused = true; break } } }
+    let held = mm::vmm::deferred_len() != 0;
+    mm::vmm::set_hold_deferred(false);
+    let got = mm::buddy::alloc_user(0);
+    let rest = mm::vmm::deferred_len();
+    if let Some(p) = got { mm::buddy::free(p, 0); }
+    while head != 0 {
+        let hv = mm::phys_to_virt(head) as *const usize;
+        let (next, order) = unsafe { (hv.read(), hv.add(1).read()) };
+        mm::buddy::free(head, order);
+        head = next;
+    }
+    t.check(refused && held, "memory is refused while the flush is not complete, and the pages stay queued");
+    t.check(got.is_some(), "the same request gets memory once the flush is complete");
+    t.check(rest == 0, "the queue was emptied for it");
+    t
+}
+
+// ── vheap: heap blocks made of scattered pages ─────────────────────────────
+
+static VH_PTR: AtomicUsize = AtomicUsize::new(0);
+static VH_IRQ: AtomicU32 = AtomicU32::new(0);
+const VH_IRQ_SIZE: usize = 300 * 4096;
+/// In IRQ context: a new block is refused, giving one back works.
+extern "C" fn vh_irq_cb(_c: usize) {
+    let refused = mm::vheap::alloc(8192).is_none();
+    let p = VH_PTR.swap(0, Ordering::AcqRel);
+    if p != 0 { unsafe { mm::vheap::free(p as *mut u8, VH_IRQ_SIZE); } }
+    VH_IRQ.store(1 | (refused as u32) << 1, Ordering::Release);
+}
+
+static VH_BAD: AtomicU32 = AtomicU32::new(0);
+static VH_DONE: AtomicU32 = AtomicU32::new(0);
+/// Blocks of changing size, each word of each page stamped and checked: a stale translation or a block given out twice shows.
+fn vh_stress(id: usize) {
+    for round in 0..1000usize {
+        let n = 2 + (round * 7 + id * 3) % 15;
+        let Some(p) = mm::vheap::alloc(n * 4096) else { VH_BAD.fetch_add(1, Ordering::Relaxed); continue };
+        let w = p as *mut usize;
+        let stamp = |i: usize| id << 48 | round << 24 | i;
+        for i in (0..n * 512).step_by(64) { unsafe { w.add(i).write_volatile(stamp(i)); } }
+        if round % 16 == 0 { kthread::yield_now(); }
+        for i in (0..n * 512).step_by(64) { if unsafe { w.add(i).read_volatile() } != stamp(i) { VH_BAD.fetch_add(1, Ordering::Relaxed); break; } }
+        unsafe { mm::vheap::free(p, n * 4096); }
+    }
+    VH_DONE.fetch_add(1, Ordering::Release);
+}
+
+fn t_vheap() -> T {
+    use mm::vheap::{self, phys_of};
+    const P: usize = 4096;
+    let mut t = T::new("vheap");
+    let settle = || { let t0 = now(); while { vheap::purge(true); vheap::stats()[6] != 0 } && now() - t0 < 5_000_000_000 { kthread::msleep(2); } };
+    // Pages the window's code holds, whatever the rest of the system does meanwhile.
+    let own = || { let mut n = 0isize; mm::buddy::site_census(&mut |f, _, live, _| if f.ends_with("vheap.rs") { n += live; }); n };
+    settle();
+    let base = vheap::stats();
+    // Contents, addresses, guard page. A neighbour of the block's pages is held so that they are not all adjacent.
+    let mut held = Vec::new();
+    let mut found = None;
+    for _ in 0..64 {
+        let Some(p) = vheap::alloc(4 * P + 1) else { break };
+        let v = p as usize;
+        if (1..5).any(|i| phys_of(v + i * P) != phys_of(v).map(|a| a + i * P)) { found = Some(v); break; }
+        held.push(p);
+        held.push(vheap::alloc(P).unwrap_or(core::ptr::null_mut()));
+    }
+    t.check(found.is_some(), "a block of 5 pages that are not adjacent");
+    let Some(v) = found else { return t };
+    for i in 0..5 * 512 { unsafe { (v as *mut usize).add(i).write_volatile(i ^ 0x5a5a); } }
+    t.check((0..5 * 512).all(|i| phys_of(v + i * 8).map_or(false, |a| unsafe { (mm::phys_to_virt(a) as *const usize).read_volatile() } == i ^ 0x5a5a)),
+        "each page is where the page tables say");
+    t.check(phys_of(v + 5 * P).is_none(), "an unmapped page follows the block");
+    let r0 = vheap::stats()[7];
+    t.check(mm::virt_to_phys_range(v + P + 16, 100) == phys_of(v + P + 16), "physical address of a range inside one page");
+    t.check(vheap::stats()[7] == r0, "that is not refused");
+    t.check(mm::virt_to_phys_range(v, 5 * P).is_none() && vheap::stats()[7] == r0 + 1, "a range over pages that are not adjacent is refused and counted");
+    t.check(crate::kmod::exports::virt_to_phys_for_test(v) == u64::MAX && vheap::stats()[7] == r0 + 2, "a module gets no physical address");
+    // Free: nothing comes back before the flush is confirmed.
+    vheap::set_hold(true);
+    unsafe { vheap::free(v as *mut u8, 4 * P + 1); }
+    vheap::purge(true);
+    let pend = vheap::stats()[6];
+    let other = vheap::alloc(4 * P + 1);
+    t.check(phys_of(v).is_none() && pend >= 5 && other.map_or(false, |o| o as usize != v),
+        "until the flush is confirmed the pages stay and the address is not used again");
+    vheap::set_hold(false);
+    if let Some(o) = other { unsafe { vheap::free(o, 4 * P + 1); } }
+    for (i, p) in held.drain(..).enumerate() { if !p.is_null() { unsafe { vheap::free(p, if i % 2 == 0 { 4 * P + 1 } else { P }); } } }
+    settle();
+    t.check(vheap::stats()[6] == 0 && vheap::stats()[2] == base[2], "all given back after the flush");
+    // Interrupt context.
+    let big = vheap::alloc(VH_IRQ_SIZE);
+    t.check(big.is_some(), "a block of 300 pages");
+    VH_PTR.store(big.map_or(0, |p| p as usize), Ordering::Release);
+    let tm = HrTimer::new(vh_irq_cb, 0, TimerMode::Irq);
+    tm.start(2_000_000, 0);
+    let t0 = now();
+    while VH_IRQ.load(Ordering::Acquire) == 0 && now() - t0 < 1_000_000_000 { kthread::msleep(2); }
+    let s = vheap::stats();
+    t.check(VH_IRQ.load(Ordering::Acquire) == 3 && s[5] == base[5] + 1, "in an interrupt: a new block is refused and counted, freeing works");
+    // Freeing with a spin lock held does not sleep, and the pages do not pile up although nobody there may wait for a flush.
+    {
+        let l = KSpinLock::new(0u32);
+        let v0 = irqctx::sleep_violations();
+        let late = || mm::paging::tlbstat::TIMEOUTS.load(Ordering::Relaxed);
+        let (l0, mut most) = (late(), 0);
+        for _ in 0..40 {
+            let Some(p) = vheap::alloc(VH_IRQ_SIZE) else { break };
+            let g = l.lock();
+            unsafe { vheap::free(p, VH_IRQ_SIZE); }
+            drop(g);
+            most = most.max(vheap::stats()[6]);
+            kthread::msleep(1);
+        }
+        t.check(irqctx::sleep_violations() == v0 && (most <= 900 || late() != l0),
+            &format!("40 x 300 pages freed under a spin lock: no sleep, at most {} pages wait ({} flushes a CPU did not answer in time)", most, late() - l0));
+    }
+    settle();
+    t.check(vheap::stats()[6] == 0, "blocks freed in atomic context are collected later");
+    // The window is limited: the last requests fail, and work again after blocks are given back.
+    let f0 = vheap::stats()[4];
+    let mut all = Vec::new();
+    // About 1 GiB of memory nobody touched before (the host may have to find each page) and back: in steps, others run in between.
+    while let Some(p) = vheap::alloc(16 << 20) { all.push(p); if all.len() == 1024 { break; } kthread::msleep(1); }
+    let n = all.len();
+    t.check(n > 0 && n < 1024 && vheap::stats()[4] > f0, &format!("the window or memory runs out with an ordinary failure ({} x 16 MiB)", n));
+    for p in all { unsafe { vheap::free(p, 16 << 20); } kthread::msleep(1); }
+    settle();
+    let again = vheap::alloc(16 << 20);
+    t.check(again.is_some(), "after that a large block works again");
+    if let Some(p) = again { unsafe { vheap::free(p, 16 << 20); } }
+    settle();
+    // Four threads, 1000 rounds each.
+    let own0 = own();
+    for id in 1..=4usize { if kthread::spawn("vheapt", move || vh_stress(id)).is_none() { VH_DONE.fetch_add(1, Ordering::Release); VH_BAD.fetch_add(1, Ordering::Relaxed); } }
+    let t0 = now();
+    while VH_DONE.load(Ordering::Acquire) < 4 && now() - t0 < 60_000_000_000 { kthread::msleep(5); }
+    settle();
+    let (bad, done, s) = (VH_BAD.load(Ordering::Relaxed), VH_DONE.load(Ordering::Acquire), vheap::stats());
+    let lost = own() - own0;
+    t.check(bad == 0 && done == 4, &format!("4 threads x 1000 rounds: contents right ({} wrong, {} threads done)", bad, done));
+    t.check(s[2] == base[2] && s[6] == 0 && lost == 0, &format!("no page lost ({} live, {} pending, {} more pages in use)", s[2] as isize - base[2] as isize, s[6], lost));
+    t
+}
+
 // ── kmodflush: module-window unmap from a process root reaches CPUs idling on the kernel root ───────────────
 // Opt-in (`ktest=kmodflush`). The old unmap flushed "this root" and "every CPU on a user root": with the caller on a
 // process root (x86_64 `get_kernel_root` is just the current CR3) neither ticket reached a CPU idle on the kernel root,
@@ -1512,11 +2007,13 @@ fn kmodplat_checks(t: &mut T) {
     for n in ["kapi_plat_register", "kapi_plat_unregister", "kapi_dtb_blob", "kapi_board_mac", "kapi_soc_stepping", "kapi_board_soc",
               "kapi_serror_checkpoint", "kapi_vmap", "kapi_vunmap", "kapi_dma_quiesce_register",
               "kapi_dma40_claim", "kapi_dma40_release", "kapi_dma40_start_cyclic", "kapi_dma40_stop", "kapi_dma40_position",
-              "kapi_dma40_periods", "kapi_dma40_poll", "kapi_dma40_polled", "kapi_hdmi_sink_info", "kapi_pi5_pins"] {
+              "kapi_dma40_periods", "kapi_dma40_poll", "kapi_dma40_polled", "kapi_hdmi_sink_info", "kapi_pi5_pins", "kapi_proc_sd_register"] {
         t.check(exports::lookup(n).is_some(), "plat/board export in KSYMTAB");
     }
     // The Wi-Fi pins are for the module named brcmf only.
     t.check(exports::kapi_pi5_pins(KmodId(60020), 2, 0, core::ptr::null_mut()) == -1, "pi5_pins refused for a module not named brcmf");
+    extern "C" fn no_text(_: usize, _: *mut u8, _: usize) -> isize { 0 }
+    t.check(exports::kapi_proc_sd_register(KmodId(60020), no_text, 0) == -1, "/proc/leandros_sd refused for a module not named sdhci");
     // The built-in shutdown hook seam: replace-by-name, per-phase lookup, unregister.
     {
         use drivers::kenv::pm;
@@ -1645,7 +2142,7 @@ fn t_kmodkapi() -> T {
         t.check(a.is_some(), concat!($n, " in KSYMTAB"));
         match a { Some(a) => Some(unsafe { core::mem::transmute::<usize, $ty>(a) }), None => None }
     }}; }
-    t.check(exports::ksymtab().len() == exports::NEXPORTS, "ksymtab length == NEXPORTS (count derived from the table)");
+    t.check(exports::ksymtab().len() == exports::NEXPORTS, &format!("ksymtab length {} == {} (the sum of all tables)", exports::ksymtab().len(), exports::NEXPORTS));
     say!("kmodkapi: {} exports", exports::NEXPORTS);
     t.check(exports::lookup("kapi_wifi_register").is_some(), "kapi_wifi_register in KSYMTAB");
     for n in ["kapi_drm_register", "kapi_drm_offset_alloc", "kapi_drm_offset_release", "kapi_fence_wait", "kapi_syncobj_install",
@@ -1708,7 +2205,27 @@ fn t_kmodkapi() -> T {
         use kmod_abi::{KBlkDesc, KBlkOps};
         let r = crate::kmod::exports::kapi_blk_register(KmodId(0), core::ptr::null::<KBlkDesc>(), core::ptr::null::<KBlkOps>(), 0);
         t.check(r == -22, "kapi_blk_register null desc/ops -> -22");
+        extern "C" fn io(_: usize, _: u64, _: *mut u8, _: u32) -> i32 { -5 }
+        extern "C" fn flush(_: usize) -> i32 { 0 }
+        let ops = KBlkOps { size: core::mem::size_of::<KBlkOps>() as u32, read: io, write: io, try_write: None, flush, inflight: None, wait_ns: None, rw_pages: None, dma_epoch: None, discard: None, discard_limits: None, start_stop: None };
+        let mut d = KBlkDesc::zeroed();
+        d.size = kmod_abi::KBLK_DESC_V0_SIZE as u32 - 1;
+        t.check(crate::kmod::exports::kapi_blk_register(KmodId(0), &d, &ops, 0) == -22, "kapi_blk_register short desc -> -22");
         t.check(crate::kmod::exports::kapi_blk_remove(-1) == -22, "kapi_blk_remove(-1) -> -22");
+    {
+        // What a file-system module that writes uses: a stale fence id reaches no device, and a scope ends with its token.
+        use crate::kmod::exports as x;
+        t.check(x::kapi_blk_write(0, 0, [0u8; 512].as_ptr(), 512, 0) == -30 && x::kapi_blk_fence_release(0) == -2, "a write without a fence is EROFS");
+        let pool = x::kapi_nofail_new(2);
+        t.check(pool != 0 && x::kapi_nofail_refill(pool) == 0, "no-fail pool made and filled");
+        let tok = x::kapi_nofail_enter(pool, 1, 0);
+        let (inside, again) = (x::kapi_nofail_state(), x::kapi_nofail_enter(pool, 0, 0));
+        x::kapi_nofail_exit(tok);
+        x::kapi_nofail_exit(tok);
+        let after = x::kapi_nofail_state();
+        x::kapi_nofail_free(pool);
+        t.check(tok != 0 && inside & 1 != 0 && again == 0 && after & 1 == 0, &format!("no-fail scope: token {} inside {} nested {} after {}", tok, inside, again, after));
+    }
     }
     kmodplat_checks(&mut t);
     let find = sym!("kapi_pci_find", sys::PciFindFn);
@@ -2031,7 +2548,7 @@ fn kmodkapi_l7a(t: &mut T) {
         t.check(ualt(0xdead, 1, 1) == -19, "usb_set_alt bad handle -> -19");
         t.check(ucfg(0xdead, b4.as_mut_ptr(), 4) == -19, "usb_cfg bad handle -> -19");
         t.check(uopen(0xdead, 1, 1, 0x81, 4096, 64, true) == -19, "usb_isoch_open bad handle -> -19");
-        t.check(usub(0xdead) == 1, "usb_isoch_submit bad pipe -> busy");
+        t.check(usub(0xdead) == 2, "usb_isoch_submit bad pipe -> gone");
         t.check(urap(0xdead, b4.as_mut_ptr(), 4) == -11, "usb_isoch_reap bad pipe -> -11");
         ucls(0xdead);
         t.check(exports::usb_claimed() == 0 && exports::usb_pipes() == 0, "no handles leaked");
@@ -2179,10 +2696,11 @@ fn t_kmodload() -> T {
     let bid = kmod::buildid::build_id();
     let slot_a = (kmodwin::BASE + kmodwin::TEST_SLOT_OFF) as u64;
     let slot_b = slot_a + kmodwin::SLOT_ALIGN as u64;
+    let base_pages = kmodwin::present_pages();
     let ping = exports::lookup("kapi_ktest_ping");
     t.check(ping.is_some(), "kapi_ktest_ping found by KSYMTAB walk");
     let ping = ping.unwrap_or(0) as u64;
-    t.check(exports::ksymtab().len() == exports::NEXPORTS, "ksymtab length == NEXPORTS");
+    t.check(exports::ksymtab().len() == exports::NEXPORTS, "ksymtab length == NEXPORTS (the sum of all tables)");
 
     // positive
     let tc = kmod_elf::text_tailcall(M, ping);
@@ -2192,6 +2710,9 @@ fn t_kmodload() -> T {
     let id = kmod::load_image(&ok_img, Source::Ktest);
     t.check(id.is_ok(), "load_image Ok");
     let id = id.unwrap_or(kmod_abi::KmodId(0));
+    // The image has three segments (header and rodata, text, data and bss) of less than a page each.
+    let mapped = kmodwin::present_pages();
+    t.check(mapped == base_pages + 3, &format!("the module maps its 3 pages and no more ({} -> {})", base_pages, mapped));
     let (c1, own, csz, abi, _cl) = exports::ping_state();
     t.check(c1 == c0 + 1, "init ran once (ping +1)");
     t.check(own == id.0 && csz == 48 && abi == 1, "init got the right ctx (owner, size 48, abi 1)");
@@ -2318,6 +2839,9 @@ fn t_kmodload() -> T {
     let mut left = false;
     kmod::for_each(&mut |m| { if kmod::name_str(&m.name) == "kt_fail" { left = true; } });
     t.check(!left, "failed module dropped from the registry");
+    // The one live module stays; everything else this test loaded is gone again.
+    let end_pages = kmodwin::present_pages();
+    t.check(end_pages == base_pages + 3, &format!("no window page leaked ({} at the start, 3 of kt_ok, {} now)", base_pages, end_pages));
     t
 }
 
@@ -2418,12 +2942,27 @@ fn t_kva() -> T {
         kva::free_frames(q, 0, kva::buddy_free);
         t.check(kva::parked_frames() == base_parked, "free_frames frees at once when acked");
     }
-    // Drain ordering: entries kept by a drain go BEFORE those pushed meanwhile, so the newest ticket stays last
-    // (frames attached via last_mut() must belong to the newest ticket).
+    // The newest parked entry stays the last one through drains: frames handed over later are attached to it, and
+    // its flush began after all others.
     {
-        let mut cur = alloc::vec![3u32, 4];
-        kva::restore_order(alloc::vec![1u32, 2], &mut cur);
-        t.check(cur == [1, 2, 3, 4] && cur.last() == Some(&4), "drain keeps the newest parked ticket last");
+        let base_parked = kva::parked_frames();
+        kva::set_hold_parked(true);
+        let mut frs = Vec::new();
+        for _ in 0..3 {
+            let p = mm::buddy::alloc(0).unwrap();
+            kva::set_force_unacked(true);
+            let ok = kva::vmap(&[p as u64], CacheMode::WriteBack).map_or(false, |v| kva::unmap_and_free(v, &[(p, 0)]));
+            kva::set_force_unacked(false);
+            t.check(ok, "unmap to park");
+            kva::drain(true); // completes nothing: held
+            t.check(kva::newest_parked_has(p), "the newest parked entry is last after a drain");
+            frs.push(p);
+        }
+        t.check(kva::parked_frames() == base_parked + 3, "three entries stay parked while held");
+        kva::set_hold_parked(false);
+        kva::drain(true);
+        t.check(kva::parked_frames() == 0 && kva::parked() == 0, "all released after the hold");
+        t.check(kva::lost_frames() == 0, "no frame given up");
     }
     let (live1, pages1, _) = kva::stats();
     t.check(live1 == live0 && pages1 == pages0, &format!("no mappings leaked ({} -> {} live)", live0, live1));
@@ -2444,6 +2983,29 @@ fn t_pci() -> T {
         if f.read32(0) != legacy || f.vendor_id() != d.vendor_id || f.device_id() != d.device_id { ok_id = false; }
     }
     t.check(ok_id, "PciFunction::read32/16 agree with the legacy accessors on every function");
+    // Readers on all CPUs at once, through both interfaces: a pair of address and data accesses must not be torn (needs
+    // two CPUs to say anything).
+    {
+        let ids: Arc<Vec<(u8, u8, u8, u32)>> = Arc::new(devs.iter().filter(|d| d.segment == 0)
+            .map(|d| (d.bus, d.dev, d.func, d.vendor_id as u32 | (d.device_id as u32) << 16)).collect());
+        let (bad, done) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let mut ths = Vec::new();
+        for i in 0..4usize {
+            let (ids, bad, done) = (ids.clone(), bad.clone(), done.clone());
+            ths.extend(kthread::spawn("ktest-pci", move || {
+                for n in 0..4000usize {
+                    let (b, d, f, id) = ids[(i + n) % ids.len()];
+                    let v = if (i + n) % 2 == 0 { unsafe { pci::pci_read_config_32(b, d, f, 0) } } else { PciFunction::new(b, d, f).read32(0) };
+                    if v != id { bad.fetch_add(1, Ordering::AcqRel); }
+                    if n % 64 == 0 { kthread::cond_resched(); }
+                }
+                done.fetch_add(1, Ordering::AcqRel);
+            }));
+        }
+        for th in &ths { th.join_timeout(30_000_000_000); }
+        t.check(ths.len() == 4 && done.load(Ordering::Acquire) == 4 && bad.load(Ordering::Acquire) == 0,
+            &format!("4 threads read config space at once: {} of 16000 reads wrong", bad.load(Ordering::Acquire)));
+    }
     // Capabilities of the first virtio device.
     if let Some(d) = devs.iter().find(|d| d.vendor_id == 0x1af4) {
         let f = d.function();
@@ -2946,7 +3508,7 @@ mod k2a {
     extern "C" fn event(_c: usize, ev: u32) { HITS.fetch_add(ev, Ordering::SeqCst); }
     extern "C" fn busy(_c: usize) -> bool { true }
     extern "C" fn wait(_c: usize, ns: u64) -> bool { ns == 7 }
-    pub static FL: KKmsFlipOps = KKmsFlipOps { size: core::mem::size_of::<KKmsFlipOps>() as u32, queue, event, busy, wait_idle: wait, queue_async: None, frame: None, wait_frame: None, vblank_enable: None, queue_fenced: None };
+    pub static FL: KKmsFlipOps = KKmsFlipOps { size: core::mem::size_of::<KKmsFlipOps>() as u32, queue, event, busy, wait_idle: wait, queue_async: None, frame: None, wait_frame: None, vblank_enable: None, queue_fenced: None, flip_check: None };
     extern "C" fn cset(_c: usize, s: *const KKmsCursorSrc, x: i32, y: i32) -> bool { let s = unsafe { &*s }; s.token == 3 && s.width == 64 && x == -4 && y == 5 }
     extern "C" fn cmove(_c: usize, x: i32, _y: i32) { HITS.fetch_add(x as u32, Ordering::SeqCst); }
     extern "C" fn chide(_c: usize) { HITS.fetch_add(100_000, Ordering::SeqCst); }
@@ -2970,7 +3532,7 @@ mod k2a {
     pub static P2: KKmsPipe2Ops = KKmsPipe2Ops {
         size: core::mem::size_of::<KKmsPipe2Ops>() as u32, name: NAME.as_ptr(), name_len: 9, modeset: pmodeset, disable: pdisable,
         queue, event, busy, wait_idle: wait, mode: pmode, dumb_ok: true, has_cursor: true,
-        queue_fenced: None, frame: None, wait_frame: None, vblank_enable: None, console_restore: None,
+        queue_fenced: None, frame: None, wait_frame: None, vblank_enable: None, console_restore: None, flip_check: None,
     };
 
     // KDrmOps with the tail
@@ -3015,12 +3577,12 @@ fn kmodkapi_kms_abi(t: &mut T) {
     use core::mem::{offset_of, size_of};
     t.check(size_of::<KKmsTiming>() == 24 && size_of::<KKmsConnInfo>() == 264, "kms abi: KKmsTiming = 24, KKmsConnInfo = 264");
     t.check(size_of::<KKmsBackendOps>() == 80, "kms abi: KKmsBackendOps = 80");
-    t.check(size_of::<KKmsFlipOps>() == 80 && offset_of!(KKmsFlipOps, queue_async) == 40
-        && offset_of!(KKmsFlipOps, vblank_enable) == 64 && offset_of!(KKmsFlipOps, queue_fenced) == 72, "kms abi: KKmsFlipOps = 80, appended fields at 40/64/72");
+    t.check(size_of::<KKmsFlipOps>() == 88 && offset_of!(KKmsFlipOps, queue_async) == 40
+        && offset_of!(KKmsFlipOps, vblank_enable) == 64 && offset_of!(KKmsFlipOps, queue_fenced) == 72 && offset_of!(KKmsFlipOps, flip_check) == 80, "kms abi: KKmsFlipOps = 88, appended fields at 40/64/72/80");
     t.check(size_of::<KKmsCursorOps>() == 32, "kms abi: KKmsCursorOps = 32");
     t.check(size_of::<KKmsOutputsOps>() == 48 && offset_of!(KKmsOutputsOps, ext_edid) == 40, "kms abi: KKmsOutputsOps = 48, ext_edid at 40");
-    t.check(size_of::<KKmsPipe2Ops>() == 128 && offset_of!(KKmsPipe2Ops, queue_fenced) == 88
-        && offset_of!(KKmsPipe2Ops, console_restore) == 120, "kms abi: KKmsPipe2Ops = 128, appended fields from 88");
+    t.check(size_of::<KKmsPipe2Ops>() == 136 && offset_of!(KKmsPipe2Ops, queue_fenced) == 88
+        && offset_of!(KKmsPipe2Ops, console_restore) == 120 && offset_of!(KKmsPipe2Ops, flip_check) == 128, "kms abi: KKmsPipe2Ops = 136, appended fields from 88");
     t.check(size_of::<KKmsPipesOps>() == 24 && size_of::<KKmsOutputsXOps>() == 16 && size_of::<KKmsModesetAOps>() == 24, "kms abi: Pipes/OutputsX/ModesetA = 24/16/24");
     t.check(size_of::<KKmsOverlayOps>() == 40, "kms abi: KKmsOverlayOps = 40");
     // Every table a module hands over carries its own size: the ktest tables do.
@@ -3034,7 +3596,7 @@ fn kmodkapi_k2a(t: &mut T) {
     use core::sync::atomic::Ordering;
     let owner = KmodId(60020);
     let reg = |k: u32, p: *const u8| exports::kapi_kms_register(owner, k, p, 0xC0DE);
-    for n in ["kapi_kms_register", "kapi_kms_set_internal_panel", "kapi_drm_hotplug", "kapi_ext_present_stats", "kapi_tmpfs_census"] {
+    for n in ["kapi_kms_register", "kapi_kms_set_internal_panel", "kapi_drm_hotplug", "kapi_drm_link_bad", "kapi_ext_present_stats", "kapi_tmpfs_census"] {
         t.check(exports::lookup(n).is_some(), "k2a export in KSYMTAB");
     }
     t.check(reg(KIND_BACKEND, core::ptr::null()) == -22 && reg(99, &k2a::BE as *const _ as *const u8) == -22, "k2a: null table / bad kind = -22");
@@ -3119,7 +3681,7 @@ extern "C" fn kt_bl_set(_ctx: usize, duty: u32) -> bool { KT_BL_DUTY.store(duty,
 fn kmodkapi_k2b(t: &mut T) {
     use crate::kmod::{exports, registry};
     use kmod_abi::{KBootFb, KmodId, RegKind};
-    for n in ["kapi_boot_fb", "kapi_backlight_register", "kapi_page_ref_many", "kapi_page_free_pinned", "kapi_mem_info", "kapi_irq_save", "kapi_irq_restore"] {
+    for n in ["kapi_boot_fb", "kapi_backlight_register", "kapi_page_ref_many", "kapi_page_free_pinned", "kapi_gpu_pages_alloc", "kapi_gpu_pages_charge", "kapi_gpu_pages_zero", "kapi_mem_info", "kapi_irq_save", "kapi_irq_restore"] {
         t.check(exports::lookup(n).is_some(), "k2b export in KSYMTAB");
     }
     // boot framebuffer
@@ -3147,38 +3709,40 @@ fn kmodkapi_k2b(t: &mut T) {
     registry::release_all(b);
     t.check(drivers::power_sysfs::bl_count(b.0 as u32) == 0, "k2b: second owner withdrawn");
 
-    // page references: the checks below compare buddy::free_pages(), a global counter that every CPU moves. On aarch64
-    // SMP the ktest thread runs while init and the servers still start (a 32-page allocation landed between two
-    // reads), so wait until the counter has stood still for 3 samples 10 ms apart (bounded: 1.2 s, under the 2 s tick watchdog) before measuring.
-    // Busy-wait, not msleep: a sleeping ktest thread sometimes never came back on x86 KVM.
-    {
-        let (mut last, mut calm) = (mm::buddy::free_pages(), 0);
-        for _ in 0..120 {
-            kthread::udelay(10_000);
-            let now = mm::buddy::free_pages();
-            if now == last { calm += 1; if calm >= 3 { break; } } else { calm = 0; last = now; }
-        }
-    }
-    let p = exports::kapi_page_alloc(1, 0);
-    t.check(p != 0, "k2b: page_alloc order 1");
-    if p != 0 {
+    // page references. Whether a page came back is asked of that very page: the count of free pages is
+    // moved by every CPU, and init and the servers still start while this runs. A freed page can still be
+    // handed out again before we look, or wait for an unfinished kernel unmap (kva::free_frames), so a
+    // round that does not see it free is repeated; a page that is never given back fails every round.
+    let (mut half, mut whole, mut single) = (false, false, false);
+    for round in 0..50 {
+        if round != 0 { kthread::udelay(10_000); }
+        let p = exports::kapi_page_alloc(1, 0);
+        if p == 0 { t.check(false, "k2b: page_alloc order 1"); break; }
         let p0 = p as usize;
         let frames = [p0];
         exports::kapi_page_ref_many(frames.as_ptr(), 1);
         exports::kapi_page_ref_many(core::ptr::null(), 4);
-        t.check(mm::pageref::get(p0) == 2 && mm::pageref::get(p0 + 4096) == 1, "k2b: ref_many counts the listed frame only");
-        let free0 = mm::buddy::free_pages();
-        t.check(exports::kapi_page_free_pinned(p, 1), "k2b: free_pinned reports a still-held page");
-        let (rf, f1) = (mm::pageref::get(p0), mm::buddy::free_pages());
-        t.check(rf == 1 && f1 == free0 + 1, &format!("k2b: free_pinned dropped our ref and freed the unheld page (ref {}, free {} -> {})", rf, free0, f1));
+        let refs = (mm::pageref::get(p0), mm::pageref::get(p0 + 4096));
+        let held = exports::kapi_page_free_pinned(p, 1);
+        let left = mm::pageref::get(p0);
+        half |= mm::buddy::frame_is_free(p0 + 4096);
+        let kept = !mm::buddy::frame_is_free(p0);
         exports::kapi_page_free(p, 0);
-        let f2 = mm::buddy::free_pages();
-        t.check(f2 == free0 + 2, &format!("k2b: last holder frees the held page (free {} -> {})", free0, f2));
-    }
-    let q = exports::kapi_page_alloc(0, 0);
-    if q != 0 {
-        let fq = mm::buddy::free_pages();
-        t.check(!exports::kapi_page_free_pinned(q, 0) && mm::buddy::free_pages() == fq + 1, "k2b: free_pinned on an unshared block frees it whole");
+        whole |= mm::buddy::frame_is_free(p0);
+        let q = exports::kapi_page_alloc(0, 0);
+        let q_held = q != 0 && exports::kapi_page_free_pinned(q, 0);
+        single |= q == 0 || mm::buddy::frame_is_free(q as usize);
+        // These do not depend on other CPUs: every round must get them right.
+        let sure = refs == (2, 1) && held && left == 1 && kept && !q_held;
+        if !sure || (half && whole && single) || round == 49 {
+            t.check(refs == (2, 1), "k2b: ref_many counts the listed frame only");
+            t.check(held, "k2b: free_pinned reports a still-held page");
+            t.check(left == 1 && kept, &format!("k2b: free_pinned dropped our ref and kept the held page (ref {}, kept {})", left, kept));
+            t.check(half, &format!("k2b: free_pinned freed the unheld page ({} rounds)", round + 1));
+            t.check(whole, &format!("k2b: last holder frees the held page ({} rounds)", round + 1));
+            t.check(!q_held && single, "k2b: free_pinned on an unshared block frees it whole");
+            break;
+        }
     }
 
     // memory totals
@@ -3211,7 +3775,7 @@ fn kmodkapi_nv(t: &mut T) {
               "kapi_sleep_ns", "kapi_cond_resched", "kapi_active_cpu_count", "kapi_realtime_ns", "kapi_current_tgid", "kapi_current_euid",
               "kapi_host_capable", "kapi_exe_path", "kapi_must_finish_begin", "kapi_must_finish_end", "kapi_in_irq", "kapi_atomic_depth", "kapi_sleep_forbidden_reason", "kapi_phys_end",
               "kapi_max_order", "kapi_kva_in_window", "kapi_kva_stats", "kapi_atomic_alloc", "kapi_atomic_free", "kapi_fb_hw_hold", "kapi_nv_bringup",
-              "kapi_fb_hw_held", "kapi_fb_scanout_claim", "kapi_fb_scanout_release", "kapi_nvrm_state_set", "kapi_nvrm_state_finish_probing",
+              "kapi_fb_hw_held", "kapi_fb_scanout_claim", "kapi_fb_scanout_release", "kapi_nvrm_state_set", "kapi_nvrm_state_finish_probing", "kapi_page_reclaim_below",
               "kapi_fatal_signal_pending", "kapi_late_start_register", "kapi_gpu_kexec_register", "kapi_rsdp_phys", "kapi_klog_flush", "kapi_alloc_bo_obj",
               "kapi_fence_wait_stats_take", "kapi_ext_frame_stats_take", "kapi_sync_file_pending", "kapi_tsc_khz", "kapi_msi_set_masked", "kapi_cpu_id"] {
         t.check(exports::lookup(n).is_some(), "nv export in KSYMTAB");
@@ -3416,7 +3980,7 @@ fn t_mkwrite() -> T {
     if root == 0 || port == 0 { t.skip("no page table root or port"); return t; }
     let sb = fscore::SbId(0x7f_fff0);
     fscore::fast::attach(port, sb, &MKFS);
-    let Some(cap) = crate::syscall::mmap_file_register(port, sb, 5) else { t.check(false, "register the file"); return t };
+    let Some(cap) = crate::syscall::mmap_file_register(port, sb, 5, crate::syscall::MapVia { mnt: (0, 0), port }) else { t.check(false, "register the file"); return t };
     let key = fscore::fast::key_of(sb, 5).unwrap_or(0);
     pc::set_size(key, 4 * P as u64);
     let fill = |pg: u64| -> bool {
@@ -3469,16 +4033,86 @@ fn t_mkwrite() -> T {
     t.check(r.map_or(false, |r| a.install_file_fault(&r, &data, P as isize) == Fault::Handled) && !a.nocache_miss
         && a.virt_to_phys(va).is_some() && pc::dirty_in(key, key) == 0, "the read maps it read-only, clean");
     t.check(a.prefault_range(va, 8) == Some(va) && a.prefault_range_ro(va, 8).is_none(), "prefault for a kernel store hands it to the unlocked path");
+    t.check(a.page_ready(va, false) && !a.page_ready(va, true), "a clean file page is ready to read, not to write");
     t.check(!a.write_user_buf(va, &[1, 2, 3]) && pc::dirty_in(key, key) == 0, "a locked kernel store is refused, not lost");
     let p = plan(&mut a, va);
     t.check(p.map_or(false, |p| a.finish_mkwrite(va, &p) == Fault::Handled) && a.write_user_buf(va, &[1, 2, 3]) && pc::dirty_in(key, key) == 1, "after the call it goes through, page dirty");
+    t.check(a.page_ready(va, true), "and is ready to write");
 
+    clean();
+
+    // Between the holds of a large mprotect: the VMA has its new protection, the PTEs are still the old ones.
+    #[cfg(target_arch = "x86_64")]
+    let writable = |a: &AddressSpace, va: usize| { let e = mm::paging::leaf_pte(a.root(), va); e != 0 && e & 2 != 0 };
+    #[cfg(target_arch = "aarch64")]
+    let writable = |a: &AddressSpace, va: usize| { let e = mm::paging::leaf_pte(a.root(), va); e != 0 && e & (1 << 7) == 0 };
+    let rw = mm::vmm::PROT_READ | mm::vmm::PROT_WRITE;
+    for prot in [mm::vmm::PROT_READ, 0] {
+        a.wrprotect_cached(key, &[0]);
+        let p = plan(&mut a, base);
+        t.check(p.map_or(false, |p| a.finish_mkwrite(base, &p) == Fault::Handled) && writable(&a, base), "written page, writable");
+        t.check(a.mprotect_begin(base, P, prot), "first half of mprotect");
+        clean();
+        a.wrprotect_cached(key, &[0]);
+        t.check(!writable(&a, base), "written back meanwhile: no store without a fault");
+        t.check(a.mprotect(base, P, rw) && !writable(&a, base), "writable again: the first store still asks");
+    }
+    let anon = 0x6000_0000usize;
+    let child_root = unsafe { arch_alloc_page_table_root() };
+    t.check(child_root != 0 && a.map_lazy(anon, P, flags, false) && a.prefault_range(anon, 8).is_none() && writable(&a, anon), "anonymous page");
+    t.check(a.mprotect_begin(anon, P, 0), "first half of mprotect(PROT_NONE)");
+    if child_root != 0 {
+        let c = mm::cow::clone_as(&mut a, child_root);
+        t.check(c.is_some() && mm::paging::leaf_pte(a.root(), anon) == 0, "forked meanwhile: the parent keeps no entry of the shared page");
+    }
     clean();
     drop(a);
     crate::syscall::mmap_file_ref(cap, false);
     pc::drop_file(key);
     fscore::fast::detach(port);
     ipc::port::close(port);
+    t
+}
+
+/// `ktest=pctrunc`: a truncate against fills in flight and against a size read before it (`mm::pagecache`), on a file of
+/// several drop chunks (128 pages each) and several publish chunks (64).
+fn t_pctrunc() -> T {
+    use mm::pagecache as pc;
+    const P: usize = 4096;
+    const N: usize = 300;
+    let mut t = T::new("pctrunc");
+    let Some(key) = fscore::fast::key_of(fscore::SbId(0x7f_fff1), 5) else { t.skip("no key"); return t };
+    let mut frames: Vec<usize> = Vec::new();
+    for _ in 0..N { match mm::buddy::alloc(0) { Some(f) => frames.push(f), None => break } }
+    if frames.len() != N { for f in frames { mm::buddy::free(f, 0); } t.skip("no memory"); return t; }
+    let present = |from: usize| (from..N).filter(|&pg| pc::pin_page(key, pg as u64).map(|f| pc::unpin(&[f])).is_some()).count();
+    pc::drop_file(key);
+    pc::set_size(key, (N * P) as u64);
+    let old = pc::shrink_seq(key);
+    let fill = pc::begin_fill(key, 0, N);
+    t.check(fill.map_or(false, |f| f.1 == N), "placeholders for the whole file");
+    pc::truncate(key, (10 * P + 5) as u64);
+    let tok = fill.map_or(0, |f| f.0);
+    t.check(pc::end_fill(key, tok, 0, &frames, N * P) == 10, "a fill from before the truncate publishes only whole pages before the new end");
+    t.check(present(0) == 10, "no other page is there");
+    t.check(!pc::set_size_if(key, (N * P) as u64, old) && pc::file_size(key) == Some((10 * P + 5) as u64), "a size read before the truncate is refused");
+    t.check(!pc::note_grown_if(key, (N * P) as u64, old), "so is the end of a write from before it");
+    t.check(pc::begin_fill(key, 11, 1).is_none(), "nothing can be filled past the end");
+    let now = pc::shrink_seq(key);
+    t.check(pc::set_size_if(key, 1, now) && pc::file_size(key) == Some((10 * P + 5) as u64), "a refresh never lowers the size");
+    t.check(pc::set_size_if(key, (N * P) as u64, now) && pc::file_size(key) == Some((N * P) as u64), "a fresh size is taken");
+    // Cached to the end, then cut: every page of every chunk goes.
+    let fill = pc::begin_fill(key, 10, N - 10);
+    let more: Vec<usize> = (10..N).filter_map(|_| mm::buddy::alloc(0)).collect();
+    if more.len() == N - 10 {
+        t.check(fill.map_or(0, |f| pc::end_fill(key, f.0, 10, &more, N * P)) == N - 10 && present(0) == N, "the whole file cached");
+    } else { for f in more { mm::buddy::free(f, 0); } }
+    pc::truncate(key, P as u64);
+    t.check(present(1) == 0 && present(0) == 1, "a truncate over several chunks leaves nothing behind it");
+    // An inode that is gone: its number may come back as another file.
+    let s = pc::shrink_seq(key);
+    pc::drop_file(key);
+    t.check(!pc::set_size_if(key, P as u64, s) && pc::file_size(key).is_none(), "a size of the dropped file is refused");
     t
 }
 
@@ -3489,6 +4123,44 @@ fn kvmmem_hook(as_id: usize, _va: usize, len: usize) {
         KVMMEM_CALLS.fetch_add(1, Ordering::Relaxed);
         KVMMEM_BYTES.fetch_add(len, Ordering::Relaxed);
     }
+}
+
+/// Write-back makes a page read-only again: the hook hears of that page and of no other.
+fn t_kvmmem_writeback(t: &mut T, a: &mut mm::vmm::AddressSpace, told: impl Fn() -> (usize, usize)) {
+    use mm::pagecache as pc;
+    use mm::paging::PageFlags;
+    use mm::vmm::{Fault, FaultPlan};
+    const P: usize = 4096;
+    let port = ipc::port::create(0).unwrap_or(0);
+    if port == 0 { t.check(false, "a port"); return; }
+    let sb = fscore::SbId(0x7f_fff1);
+    fscore::fast::attach(port, sb, &MKFS);
+    let Some(cap) = crate::syscall::mmap_file_register(port, sb, 6, crate::syscall::MapVia { mnt: (0, 0), port }) else { t.check(false, "register the file"); return };
+    let key = fscore::fast::key_of(sb, 6).unwrap_or(0);
+    pc::set_size(key, 3 * P as u64);
+    let filled = (0..3).all(|pg| match (pc::begin_fill(key, pg, 1), mm::buddy::alloc(0)) {
+        (Some((tok, 1)), Some(f)) => pc::end_fill(key, tok, pg, &[f], P) == 1,
+        _ => false,
+    });
+    let base = 0x7000_0000usize;
+    let flags = PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE;
+    t.check(filled && a.map_shared_file(base, 3 * P, flags, cap, 0), "shared mapping of a file");
+    let stored = [base, base + 2 * P].iter().all(|&va| match a.plan_user_page_fault(va, true) {
+        FaultPlan::Mkwrite(p) => a.finish_mkwrite(va, &p) == Fault::Handled,
+        _ => false,
+    });
+    t.check(stored && pc::dirty_in(key, key) == 2, "two of its pages written");
+    let (c, b) = told();
+    t.check(a.wrprotect_cached(key, &[1]) == 0 && told() == (c, b), "write-back of a page never written: no call");
+    t.check(a.wrprotect_cached(key, &[0, 1, 2]) == 2 && told() == (c + 2, b + 2 * P), "write-back calls the hook for the pages it protects");
+    let mut v = Vec::new();
+    pc::take_dirty(key, key, true, 16, &mut v);
+    for d in &v { pc::writeback_done(d, true); }
+    a.unmap_range(base, 3 * P);
+    crate::syscall::mmap_file_ref(cap, false);
+    pc::drop_file(key);
+    fscore::fast::detach(port);
+    ipc::port::close(port);
 }
 
 fn t_kvmmem() -> T {
@@ -3547,13 +4219,70 @@ fn t_kvmmem() -> T {
     mm::vmm::unpin_user_page(pe);
     t.check(pe != 0 && !mm::pageref::is_pinned(pe) && mm::pageref::pinned_total() == 0, "unpin releases it");
 
+    // A write pin of a copy-on-write page without memory for the copy: refused. `pinmem` boots with kmem.failinj=1.
+    let ro = 0x7000_0000usize;
+    match mm::buddy::alloc(0) {
+        Some(f) if mm::kfail::ENABLED.load(Ordering::Relaxed) => {
+            let tg = sched::current_tgid() as u32;
+            mm::pageref::inc(f); // ours, as the file's; the first one goes to the mapping
+            t.check(as_.map_private_vmo_frames(ro, &[f], flags), "map a shared frame privately");
+            // Nothing but the pins until page allocations work again: a report may allocate.
+            let armed = mm::kfail::command(tg, b"pages").is_ok();
+            let w = as_.pin_user_page(ro, true);
+            let d = as_.pin_user_page_dma(ro, true);
+            let _ = mm::kfail::command(tg, b"0");
+            t.check(as_.page_ready(ro, false) && !as_.page_ready(ro, true), "the page is ready to read, not to write");
+            let r = as_.pin_user_page(ro, false);
+            t.check(armed, "page allocations failed meanwhile");
+            t.check(w.is_none() && d.is_none(), "write pin without memory for the copy is refused");
+            t.check(r == Some(f), "read pin takes the shared frame");
+            for p in [w, d, r].into_iter().flatten() { mm::vmm::unpin_user_page(p); }
+            let w = as_.pin_user_page(ro, true);
+            t.check(as_.page_ready(ro, true), "after the copy it is ready to write");
+            t.check(w.map_or(false, |p| p != f), "with memory the write pin gets a private copy");
+            t.check(mm::pageref::get(f) == 1, "the shared frame has only its owner left");
+            if let Some(p) = w {
+                t.check(as_.pin_user_page(ro, true) == Some(p), "a second write pin takes the same copy");
+                mm::vmm::unpin_user_page(p); mm::vmm::unpin_user_page(p);
+            }
+            as_.unmap_range(ro, 4096);
+            mm::pageref::unref_or_free(f, 0);
+        }
+        Some(f) => { mm::buddy::free(f, 0); say!("kvmmem: kmem.failinj=1 not set, the failed copy is not tested"); }
+        None => t.check(false, "a frame for the failed copy"),
+    }
+
     // MADV_DONTFORK marks the VMA; DOFORK clears it
     t.check(as_.map_lazy(base, 4 * 4096, flags, false), "remap 4 lazy pages");
+    // a hole punched into the file behind a mapping: its pages are told, no others (an object id nobody has)
+    as_.set_vmo(base, u64::MAX, 0);
+    let (c3, b3) = (KVMMEM_CALLS.load(Ordering::Relaxed), KVMMEM_BYTES.load(Ordering::Relaxed));
+    as_.zap_backing(0, u64::MAX, 4096, 2 * 4096);
+    t.check(KVMMEM_CALLS.load(Ordering::Relaxed) == c3 + 1 && KVMMEM_BYTES.load(Ordering::Relaxed) - b3 == 4096, "a hole in the file calls the hook for its page");
+    as_.set_vmo(base, 0, 0);
     t.check(as_.set_dontfork(base + 4096, 2 * 4096, true) == 0, "set_dontfork on the middle pages");
     let df = |a: &AddressSpace, va| a.find(va).map_or(false, |r| r.map_flags & mm::vmm::MAP_DONTFORK != 0);
     t.check(!df(&as_, base) && df(&as_, base + 4096) && df(&as_, base + 2 * 4096) && !df(&as_, base + 3 * 4096), "only the middle range is DONTFORK");
     t.check(as_.set_dontfork(base + 4096, 2 * 4096, false) == 0 && !df(&as_, base + 4096), "DOFORK clears it");
     t.check(as_.set_dontfork(base, 16 * 4096, true) == -12 && df(&as_, base), "DONTFORK over a partly unmapped range: ENOMEM, mapped part still applied");
+
+    // one page changes: a store takes a private copy of a page shared since a fork
+    let told = || (KVMMEM_CALLS.load(Ordering::Relaxed), KVMMEM_BYTES.load(Ordering::Relaxed));
+    let cb = 0x6000_0000usize;
+    let child_root = unsafe { arch_alloc_page_table_root() };
+    t.check(child_root != 0 && as_.map_lazy(cb, 2 * 4096, flags, false) && as_.prefault_range(cb, 2 * 4096).is_none(), "two pages to share");
+    if child_root != 0 {
+        let child = mm::cow::clone_as(&mut as_, child_root);
+        let old = as_.pin_user_page(cb, false).unwrap_or(0);
+        t.check(child.is_some() && old != 0 && mm::pageref::sharers(old) == 2, "read pin of a page shared with a child");
+        let (c, b) = told();
+        let done = as_.prefault_range(cb, 8).is_none();
+        t.check(done && as_.virt_to_phys(cb).map_or(false, |p| p & !4095 != old), "the store gets a frame of its own");
+        t.check(told() == (c + 1, b + 4096), "the new frame of a copied page calls the hook");
+        if old != 0 { mm::vmm::unpin_user_page(old); }
+        drop(child);
+    }
+    t_kvmmem_writeback(&mut t, &mut as_, told);
 
     KVMMEM_AS.store(0, Ordering::Relaxed);
     drop(as_);
@@ -3724,6 +4453,58 @@ impl drivers::blockdev::BlockDevice for MockNative {
     }
 }
 
+/// `ktest=blkreuse`: a disk with two partitions is plugged in and out far more often than either block
+/// registry has slots, and freed each time. Every round it gets its nodes, and an index of an earlier round never works again.
+fn t_blkreuse() -> T {
+    use drivers::blkdev;
+    use vfs_server::block;
+    const ROUNDS: usize = 400;
+    let mut t = T::new("blkreuse");
+    let sec = alloc::vec![0x5Au8; 512];
+    let mut old: Vec<usize> = Vec::new();
+    let (mut names, mut done) = (None, 0);
+    for round in 0..ROUNDS {
+        let dev = alloc::sync::Arc::new(MockPlain(MockCore::new(128)));
+        let seen = alloc::sync::Arc::downgrade(&dev);
+        // Every other round a request is still in the device at the unplug: it is freed after that, not before.
+        let inside = (round % 2 == 1).then(|| dev.clone());
+        let d = match blkdev::register_plugged(dev) {
+            Ok(d) => d,
+            Err(drivers::blockdev::BlkErr::Unsupported) => { t.skip("no runtime block registry on this build (SD-card facade)"); return t; }
+            Err(e) => { t.check(false, &format!("round {}: register: {:?}", round, e)); break; }
+        };
+        let (Ok(p1), Ok(p2)) = (blkdev::part_add(d, 1, 8 * 512, 16 * 512), blkdev::part_add(d, 2, 32 * 512, 64 * 512)) else {
+            t.check(false, &format!("round {}: partitions added", round)); break;
+        };
+        let paths = blkdev::family_paths(d);
+        let first: &Vec<&'static str> = names.get_or_insert_with(|| paths.clone());
+        let nodes: Vec<Option<u16>> = paths.iter().map(|p| block::lookup_dev_node(p.as_bytes())).collect();
+        let good = [d, p1, p2].iter().all(|i| !old.contains(i))
+            && paths.len() == 3 && paths.iter().all(|p| first.contains(p))
+            && nodes.iter().all(|n| n.is_some())
+            && blkdev::io_stats(p1)[2] == 0
+            && blkdev::raw_write(p1, 0, &sec, false) && blkdev::io_stats(p1)[2] == 1
+            && blkdev::part_indices(d).len() == 2
+            && blkdev::lookup_name(&paths[0][5..]).is_some();
+        if !good { t.check(false, &format!("round {}: disk {} parts {} {} paths {:?} nodes {:?} writes {}", round, d, p1, p2, paths, nodes, blkdev::io_stats(p1)[2])); break; }
+        let (_, quiet) = blkdev::remove_disk_sync(d, 0);
+        let kept = quiet == inside.is_none() && seen.strong_count() == inside.is_some() as usize;
+        drop(inside);
+        if !kept || seen.strong_count() != 0 {
+            t.check(false, &format!("round {}: the disk object: quiet {}, {} references left", round, quiet, seen.strong_count())); break;
+        }
+        // The old indices are dead now and stay so when their slots have new owners.
+        for i in [d, p1, p2] { old.push(i); }
+        let dead = old.iter().all(|&i| !blkdev::raw_write(i, 0, &sec, false) && blkdev::describe(i).map_or(true, |x| x.gone))
+            && blkdev::remove_disk(old[0]) == 0
+            && paths.iter().all(|p| block::lookup_dev_node(p.as_bytes()).is_none());
+        if !dead { t.check(false, &format!("round {}: an old index or node still works", round)); break; }
+        done += 1;
+    }
+    t.check(done == ROUNDS, &format!("{} of {} plug-ins", done, ROUNDS));
+    t
+}
+
 /// `ktest=blkfua`: `blkdev::raw_write_flags` and the owned write fence, on memory disks with a volatile
 /// cache (event order, crash cut, fault injection) and, with `ktest.blkdev=<name>`, on a real scratch disk.
 fn t_blkfua() -> T {
@@ -3851,9 +4632,9 @@ fn t_blkfua() -> T {
     blkdev::remove_disk(inat);
     // 7. A real scratch disk, when one was given.
     if let Some(want) = crate::boot_cmdline().and_then(|c| opt(c, "ktest.blkdev")) {
-        // The scratch disk is exactly 256 MiB; `want=virtio` picks the virtio disk of that size (the
+        // The scratch disk is exactly 264 MiB (blkfuatest.py); `want=virtio` picks the virtio disk of that size (the
         // boot image and the others are never written).
-        let scratch = |i: usize| blkdev::raw_geometry(i).map_or(false, |g| g.1 == 256 << 20);
+        let scratch = |i: usize| blkdev::raw_geometry(i).map_or(false, |g| g.1 == 264 << 20);
         let mut idx = None;
         for _ in 0..200 {
             idx = if want == "virtio" { ["vda", "vdb", "vdc", "vdd", "vde", "vdf", "vdg", "vdh"].iter().filter_map(|n| blkdev::lookup_name(n)).find(|&i| scratch(i)) } else { blkdev::lookup_name(want) };
@@ -3861,7 +4642,7 @@ fn t_blkfua() -> T {
             kthread::msleep(100);
         }
         let Some(idx) = idx else { t.check(false, &format!("disk {} appears", want)); return t; };
-        if !scratch(idx) || blkdev::describe(idx).map_or(true, |d| d.parent.is_some()) { t.check(false, "ktest.blkdev is a whole 256 MiB scratch disk"); return t; }
+        if !scratch(idx) || blkdev::describe(idx).map_or(true, |d| d.parent.is_some()) { t.check(false, "ktest.blkdev is a whole 264 MiB scratch disk"); return t; }
         let ss = blkdev::raw_geometry(idx).map_or(512, |g| g.0 as usize);
         let off = 64 * 1024u64;
         let d: Vec<u8> = (0..ss).map(|i| (i as u8) ^ 0x5C).collect();

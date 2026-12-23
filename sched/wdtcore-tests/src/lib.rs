@@ -114,6 +114,20 @@ mod tests {
         assert_eq!(b[25], 0);
     }
 
+    #[test]
+    fn a_shutdown_deadline_replaces_the_feeders() {
+        // no shutdown: only an armed, overdue feeder stops the feed
+        assert!(may_feed(false, 0, 0, u64::MAX));
+        assert!(may_feed(true, 60_000, 0, 59_999));
+        assert!(!may_feed(true, 60_000, 0, 60_000));
+        // the feeder closed the device before reboot(2): the shutdown is still bounded
+        assert!(may_feed(false, 0, 300_000, 299_999));
+        assert!(!may_feed(false, 0, 300_000, 300_000));
+        // a feeder that still pings cannot extend it, a killed one cannot shorten it
+        assert!(!may_feed(true, 900_000, 300_000, 300_000));
+        assert!(may_feed(true, 10_000, 300_000, 200_000));
+    }
+
     const S: u64 = 1_000_000_000;
 
     #[test]

@@ -117,8 +117,7 @@ pub mod drivers {
 }
 
 pub mod mm {
-    pub use kmod_kapi::mm::{phys_to_virt, pageref};
-    pub fn virt_to_phys(v: usize) -> usize { kmod_kapi::mm::virt_to_phys(v) }
+    pub use kmod_kapi::mm::{phys_to_virt, virt_to_phys_range, pageref};
     pub mod kva {
         pub use kmod_kapi::mm::kva::{ioremap, CacheMode};
         fn code(m: CacheMode) -> u32 { match m { CacheMode::Uncached => 0, CacheMode::WriteCombining => 1, CacheMode::WriteBack => 2 } }
@@ -159,6 +158,7 @@ pub mod sched {
     pub mod ksync {
         pub use super::super::prims::{deadline_after, KCompletion, KRawMutex, KRawRwLock, KSemaphore, RawSpinLock};
         pub use kmod_kapi::nv::LazyMutex as KMutex;
+        pub use kmod_kapi::nv::{must_finish_begin, must_finish_end};
     }
     pub mod irqctx {
         pub use kmod_kapi::nv::{atomic_depth, can_sleep, in_irq};

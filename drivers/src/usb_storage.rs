@@ -76,7 +76,7 @@
 //! prints an `[IOWAIT]` line (rate-limited) naming the waiter, what was on
 //! the wire when it started waiting and how many writes and reads went first.
 
-use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
@@ -274,10 +274,18 @@ struct UsbDisk {
     sector_size: u32,
     sectors: u64,
     read_only: bool,
+    /// INQUIRY RMB (`BlockDevice::removable`).
+    removable: bool,
     /// One "write refused" log line per disk, not one per block.
     warned_ro: AtomicBool,
     /// WRITE commands may carry FUA (MODE SENSE DPOFUA, not refused since).
     fua_ok: AtomicBool,
+    /// UNMAP geometry (`usb-storage.discard=1` and the device announces it), and that the device refused it since.
+    unmap: Option<crate::blockdev::DiscardLimits>,
+    no_unmap: AtomicBool,
+    /// `ScsiDisk::has_volatile_cache`, readable without the disk lock: false
+    /// once the device refused SYNCHRONIZE CACHE.
+    volatile_cache: AtomicBool,
     index: usize,
     rd: DirStats,
     wr: DirStats,
@@ -319,7 +327,7 @@ struct UsbDisk {
     inflight_bytes: AtomicU32,
     inflight_pid: AtomicU32,
     /// Unplugged (lane usbunplug): every request fails at once. The object
-    /// itself stays alive (leaked) for files still open on it.
+    /// lives until the last request on it has returned.
     gone: AtomicBool,
     /// Registry index of the whole disk (`usize::MAX` before registration).
     blk_idx: AtomicUsize,
@@ -327,6 +335,10 @@ struct UsbDisk {
     bus: u8,
     /// xHCI slot id (unique per device, also behind hubs).
     slot: u8,
+    /// `BlockDevice::sys_parent`: the interface's directory below /sys/devices (`sysfs_server::devtree`).
+    sys_parent: alloc::string::String,
+    vendor: alloc::string::String,
+    model: alloc::string::String,
 }
 
 /// `usb-storage.fua=0` on the kernel command line disables FUA on every stick (write +
@@ -420,12 +432,13 @@ fn push_comm(s: &mut alloc::string::String, pid: u32) {
 }
 
 fn op_name(op: u8) -> &'static str {
-    match op { OP_READ => "READ", OP_WRITE => "WRITE", OP_FLUSH => "SYNCHRONIZE CACHE", _ => "none" }
+    match op { OP_READ => "READ", OP_WRITE => "WRITE", OP_FLUSH => "SYNCHRONIZE CACHE", OP_UNMAP => "UNMAP", _ => "none" }
 }
 
 const OP_READ: u8 = 1;
 const OP_WRITE: u8 = 2;
 const OP_FLUSH: u8 = 3;
+const OP_UNMAP: u8 = 4;
 
 /// One in-flight USB disk request, for the hung-task detector.
 pub struct Inflight {
@@ -440,7 +453,7 @@ pub struct Inflight {
 /// Every USB disk request in flight right now (lock-free snapshot).
 pub fn inflight(now: u64) -> Vec<Inflight> {
     let mut v = Vec::new();
-    let disks: Vec<&'static UsbDisk> = match DISKS.try_lock() { Some(d) => d.clone(), None => return v };
+    let disks: Vec<Arc<UsbDisk>> = match DISKS.try_lock() { Some(d) => d.clone(), None => return v };
     for d in disks {
         let op = d.inflight_op.load(Ordering::Acquire);
         if op == 0 { continue; }
@@ -459,7 +472,7 @@ pub fn inflight(now: u64) -> Vec<Inflight> {
 /// `(disk, owner pid, waiters)` of every USB disk lock that is held.
 pub fn lock_owners() -> Vec<(usize, u32, usize)> {
     let mut v = Vec::new();
-    let disks: Vec<&'static UsbDisk> = match DISKS.try_lock() { Some(d) => d.clone(), None => return v };
+    let disks: Vec<Arc<UsbDisk>> = match DISKS.try_lock() { Some(d) => d.clone(), None => return v };
     for d in disks {
         let o = d.disk.owner_raw();
         if o != 0 { v.push((d.index, o - 1, d.disk.waiters_snapshot().0)); }
@@ -497,7 +510,7 @@ pub fn task_disk_wait_ns(pid: u32) -> u64 {
 }
 
 /// Every registered disk, for the periodic summary.
-static DISKS: spin::Mutex<Vec<&'static UsbDisk>> = spin::Mutex::new(Vec::new());
+static DISKS: spin::Mutex<Vec<Arc<UsbDisk>>> = spin::Mutex::new(Vec::new());
 
 /// Log (at most once per reason, and every 1024th time after) that a block
 /// request reached the stick in a context that may not sleep: such a request
@@ -792,6 +805,8 @@ impl UsbDisk {
 }
 
 impl BlockDevice for UsbDisk {
+    fn sys_parent(&self) -> &str { &self.sys_parent }
+    fn product(&self) -> (&str, &str) { (&self.vendor, &self.model) }
     fn sector_size(&self) -> u32 { self.sector_size }
     fn capacity_sectors(&self) -> u64 { self.sectors }
 
@@ -832,15 +847,19 @@ impl BlockDevice for UsbDisk {
 
     fn supports_fua(&self) -> bool { self.fua_ok.load(Ordering::Relaxed) }
 
+    fn has_volatile_cache(&self) -> bool { self.volatile_cache.load(Ordering::Relaxed) }
+
     /// FUA rides on the WRITE command when the device reported DPOFUA (no
-    /// extra command); PREFLUSH is SYNCHRONIZE CACHE before the write, a
-    /// no-op once the device refused it. A device that refuses the FUA bit
-    /// drops back to write + SYNCHRONIZE CACHE. Plain writes are untouched.
+    /// extra command); PREFLUSH is SYNCHRONIZE CACHE before the write. A
+    /// device that refuses the FUA bit drops back to write + SYNCHRONIZE
+    /// CACHE. One that refuses SYNCHRONIZE CACHE is a write-through device
+    /// (`flush` says so once in the log): a completed write counts as
+    /// durable, no flush is sent. Plain writes are untouched.
     fn write_sectors_flags(&self, lba: u64, buf: &[u8], flags: u32) -> Result<(), BlkErr> {
-        if flags & WRITE_PREFLUSH != 0 { self.flush()?; }
+        if flags & WRITE_PREFLUSH != 0 && self.has_volatile_cache() { self.flush()?; }
         let fua = flags & WRITE_FUA != 0;
         self.write_inner(lba, buf, fua && self.supports_fua())?;
-        if fua && !self.supports_fua() { self.flush()?; }
+        if fua && !self.supports_fua() && self.has_volatile_cache() { self.flush()?; }
         Ok(())
     }
 
@@ -866,7 +885,6 @@ impl BlockDevice for UsbDisk {
         self.alive()?;
         let w = IoWindow::new();
         if w.open { self.nosleep.fetch_add(1, Ordering::Relaxed); }
-        let was = g.sync_cache_unsupported();
         self.begin(OP_FLUSH, 0, 0);
         let r = g.flush();
         self.end();
@@ -874,17 +892,62 @@ impl BlockDevice for UsbDisk {
             log_err("flush failed", e);
             map_err(e)
         });
-        let now_unsupported = !was && g.sync_cache_unsupported();
+        let refused = !g.has_volatile_cache() && self.volatile_cache.swap(false, Ordering::Relaxed);
         drop(w);
         drop(g);
         self.report_wait(note);
-        if now_unsupported {
-            serial_debug("[USB-MSC] SYNCHRONIZE CACHE not usable on this device; flush is a no-op\n");
+        if refused {
+            log_line(format_args!("[USB-MSC] disk {} (bus {} slot {}): SYNCHRONIZE CACHE not usable; assuming drive cache: write through. \
+                Data the device itself still caches is lost if it loses power\n", self.index, self.bus, self.slot));
         }
         r
     }
 
-    fn removable(&self) -> bool { true }
+    fn discard_limits(&self) -> Option<crate::blockdev::DiscardLimits> {
+        self.unmap.filter(|_| !self.read_only && !self.no_unmap.load(Ordering::Acquire))
+    }
+
+    fn discard(&self, lba: u64, nsect: u32) -> Result<(), BlkErr> {
+        self.alive()?;
+        if self.discard_limits().is_none() { return Err(BlkErr::Unsupported); }
+        // Write class: it never overtakes a write queued before it.
+        let (mut g, note) = self.lock(OP_UNMAP, lba, 0, LockClass::Fifo);
+        self.alive()?;
+        let w = IoWindow::new();
+        if w.open { self.nosleep.fetch_add(1, Ordering::Relaxed); }
+        self.begin(OP_UNMAP, lba, 0);
+        let r = g.unmap_blocks(lba, nsect);
+        self.end();
+        drop(w);
+        drop(g);
+        self.report_wait(note);
+        match r {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                if !self.no_unmap.swap(true, Ordering::AcqRel) { serial_debug("[USB-MSC] the device refused UNMAP; discard is off\n"); }
+                Err(BlkErr::Unsupported)
+            }
+            Err(e) => { log_err("unmap failed", e); Err(map_err(e)) }
+        }
+    }
+
+    fn start_stop(&self, op: u8) -> Option<Result<bool, BlkErr>> {
+        if let Err(e) = self.alive() { return Some(Err(e)); }
+        // Write class: it never overtakes a queued write.
+        let (mut g, note) = self.lock(OP_FLUSH, 0, 0, LockClass::Fifo);
+        if let Err(e) = self.alive() { return Some(Err(e)); }
+        self.begin(OP_FLUSH, 0, 0);
+        let r = g.start_stop(op);
+        self.end();
+        drop(g);
+        self.report_wait(note);
+        Some(r.map_err(|e| {
+            log_err("START STOP UNIT failed", e);
+            map_err(e)
+        }))
+    }
+
+    fn removable(&self) -> bool { self.removable }
     fn name_class(&self) -> &'static str { "sd" }
 }
 
@@ -909,7 +972,7 @@ const TOP_WAIT_REPORT_NS: u64 = 100_000_000;
 /// bottleneck. "behind <= N wr": the most write commands any read waited
 /// for (1 = only the one already on the wire, the design goal).
 pub fn stats_report(window_ns: u64) {
-    let disks: Vec<&'static UsbDisk> = DISKS.lock().clone();
+    let disks: Vec<Arc<UsbDisk>> = DISKS.lock().clone();
     for d in disks {
         let (rc, rb, rns, rmax, rh) = d.rd.take();
         let (wc, wb, wns, wmax, wh) = d.wr.take();
@@ -1009,7 +1072,9 @@ struct Waiting {
 fn new_scsi(t: XhciBulk) -> ScsiDisk<XhciBulk> {
     let (vid, pid) = t.vid_pid();
     let mut disk = ScsiDisk::new(t, delay_ms);
+    disk.set_ids(vid, pid);
     disk.set_no_fua(fua_disabled() || usb::msc::scsi::broken_fua(vid, pid));
+    disk.set_want_unmap(crate::nvidia_probe::cmdline_opt("usb-storage.discard").map_or(false, |v| v != 0));
     disk.set_atomic_probe(|| !sched::irqctx::can_sleep());
     disk.set_ready_timeout_ms(PROBE_READY_MS);
     let f = NOTREADY_UNTIL_NS.load(Ordering::Relaxed);
@@ -1075,13 +1140,21 @@ fn poll_waiting(waiting: &mut Vec<Waiting>) {
     }
 }
 
+/// Take `d` out of the list; the old list entry goes after the lock.
+fn forget_disk(d: &Arc<UsbDisk>) {
+    let mut l = DISKS.lock();
+    let old = l.iter().position(|x| Arc::ptr_eq(x, d)).map(|i| l.remove(i));
+    drop(l);
+    drop(old);
+}
+
 /// The device on (bus, slot) is gone: fail its disks, wait for the request
 /// on the wire (it sees the disconnect and fails), drop the block entries,
 /// then free the xHCI slot.
 fn unplug(bus: u8, slot: u8, waiting: &mut Vec<Waiting>) {
     waiting.retain(|w| w.loc != (bus, slot));
-    let disks: Vec<&'static UsbDisk> = DISKS.lock().iter().copied()
-        .filter(|d| d.bus == bus && d.slot == slot && !d.gone.load(Ordering::Acquire)).collect();
+    let disks: Vec<Arc<UsbDisk>> = DISKS.lock().iter()
+        .filter(|d| d.bus == bus && d.slot == slot && !d.gone.load(Ordering::Acquire)).cloned().collect();
     for d in disks {
         d.gone.store(true, Ordering::Release);
         let t0 = sched::monotonic_ns();
@@ -1091,6 +1164,8 @@ fn unplug(bus: u8, slot: u8, waiting: &mut Vec<Waiting>) {
         let k = if idx != usize::MAX { blkdev::remove_disk(idx) } else { 0 };
         log_line(format_args!("[USB-MSC] disk {} (bus {} slot {}) unplugged: {} block entries removed, in-flight request drained in {} ms\n",
                               d.index, bus, slot, k, ms));
+        // The disk is freed with the last request that is still on its way out of it.
+        forget_disk(&d);
     }
     usb::release_slot(bus, slot);
 }
@@ -1130,6 +1205,8 @@ fn publish(mut disk: ScsiDisk<XhciBulk>, loc: (u8, u8)) -> bool {
     {
 
         let fua_ok = disk.supports_fua();
+        let unmap = disk.unmap().map(|u| crate::blockdev::DiscardLimits { granularity: u.granularity, alignment: u.alignment, max: u.max });
+        let volatile_cache = disk.has_volatile_cache();
         let (ss, sectors, ro, lun) = (disk.sector_size(), disk.capacity_sectors(), disk.read_only(), disk.lun());
         serial_debug("[USB-MSC] interface ");
         log_dec(iface as u64);
@@ -1140,15 +1217,22 @@ fn publish(mut disk: ScsiDisk<XhciBulk>, loc: (u8, u8)) -> bool {
         serial_debug(" x ");
         log_dec(ss as u64);
         serial_debug(if ro { "-byte sectors, write-protected" } else { "-byte sectors" });
-        serial_debug(if fua_ok { ", FUA\n" } else { "\n" });
-        let index = DISKS.lock().len();
-        let dev: &'static UsbDisk = Box::leak(Box::new(UsbDisk {
+        serial_debug(if fua_ok { ", FUA" } else { "" });
+        serial_debug(if unmap.is_some() { ", UNMAP\n" } else { "\n" });
+        let removable = disk.removable();
+        let index = { let l = DISKS.lock(); (0..).find(|i| l.iter().all(|d| d.index != *i)).unwrap_or(0) };
+        let (sys_parent, vendor, model) = usb::disk_place(loc.0, loc.1, iface).unwrap_or_default();
+        let dev = Arc::new(UsbDisk {
             disk: KMutex::new(disk),
             sector_size: ss,
             sectors,
             read_only: ro,
+            removable,
             warned_ro: AtomicBool::new(false),
             fua_ok: AtomicBool::new(fua_ok),
+            unmap,
+            no_unmap: AtomicBool::new(false),
+            volatile_cache: AtomicBool::new(volatile_cache),
             index,
             rd: DirStats::new(),
             wr: DirStats::new(),
@@ -1176,12 +1260,16 @@ fn publish(mut disk: ScsiDisk<XhciBulk>, loc: (u8, u8)) -> bool {
             blk_idx: AtomicUsize::new(usize::MAX),
             bus: loc.0,
             slot: loc.1,
-        }));
-        DISKS.lock().push(dev);
-        match blkdev::register(dev) {
+            sys_parent,
+            vendor,
+            model,
+        });
+        DISKS.lock().push(dev.clone());
+        match blkdev::register_plugged(dev.clone()) {
             Ok(idx) => { dev.blk_idx.store(idx, Ordering::Release); true }
             Err(e) => {
                 log_line(format_args!("[USB-MSC] block registration failed: {:?}\n", e));
+                forget_disk(&dev);
                 false
             }
         }
@@ -1193,7 +1281,7 @@ fn publish(mut disk: ScsiDisk<XhciBulk>, loc: (u8, u8)) -> bool {
 /// capacity as before. A disk that does not is marked gone: no further I/O,
 /// no writes (lane s3xhci).
 pub fn pm_resume_check() -> Result<alloc::string::String, alloc::string::String> {
-    let disks: Vec<&'static UsbDisk> = DISKS.lock().clone();
+    let disks: Vec<Arc<UsbDisk>> = DISKS.lock().clone();
     let mut bad = alloc::string::String::new();
     let mut ok = 0;
     for d in disks {

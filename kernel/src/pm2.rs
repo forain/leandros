@@ -30,7 +30,7 @@ pub struct Dev {
 
 const NONE: Dev = Dev { name: "", phase: 0, suspend: None, resume: None, shutdown: None, block_shutdown: None, kexec: None };
 
-/// Suspend order; resume runs it backwards. PCI is last: it runs after every driver quiesced.
+/// Suspend order; resume runs it backwards. PCI is last: it runs after every driver quiesced (then only the hardware watchdog).
 const SUSPEND_ORDER: [u32; 7] = [ph::INPUT, ph::GPU, ph::NET, ph::WIFI, ph::BLOCK, ph::USB, ph::PCI];
 const SHUTDOWN_ORDER: [u32; 3] = [ph::SOUND, ph::NET, ph::WIFI];
 const KEXEC_ORDER: [u32; 5] = [ph::CONSOLE, ph::BLOCK, ph::GPU, ph::NET, ph::WIFI];
@@ -66,6 +66,9 @@ static BUILTIN: &[Dev] = &[
           block_shutdown: Some(drivers::nvme::shutdown_all), kexec: Some(drivers::nvme::kexec_disable), ..NONE },
     Dev { name: "xhci", phase: ph::USB, suspend: Some(crate::pm::xhci_suspend), resume: Some(crate::pm::xhci_resume), ..NONE },
     Dev { name: "pci", phase: ph::PCI, suspend: Some(crate::pm::pci_suspend), resume: Some(crate::pm::pci_resume), ..NONE },
+    // After PCI: the watchdog stops last and starts first, so it covers the other hooks (its registers are plain MMIO).
+    #[cfg(target_arch = "x86_64")]
+    Dev { name: "fch-wdt", phase: ph::PCI, suspend: Some(crate::pm::fch_wdt_suspend), resume: Some(crate::pm::fch_wdt_resume), ..NONE },
 ];
 
 /// One suspendable device in the order it ran.

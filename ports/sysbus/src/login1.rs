@@ -61,7 +61,7 @@ fn not_supported(what: &str) -> zbus::fdo::Error {
 }
 
 /// init's control socket (userland/init, "Shutdown and reboot").
-const INITCTL: &str = "/run/user/initctl";
+pub(crate) const INITCTL: &str = "/run/user/initctl";
 
 fn initctl_available() -> bool {
     use std::os::unix::fs::FileTypeExt;

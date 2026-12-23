@@ -73,3 +73,15 @@ fn sizes() {
     assert_eq!(p010_layout(1920, 1080), (3840, 3840 * 1080, 3840 * 1080 * 3 / 2));
     assert_eq!(p010_layout(101, 51).2, 202 * 51 + 202 * 26);
 }
+
+/// The decoder programs one column stride and one chroma offset for both depths.
+#[test]
+fn both_depths_share_the_column_geometry() {
+    for (w, h) in [(208, 120), (1280, 720), (1920, 1080), (3840, 2160), (4096, 2176)] {
+        assert_eq!(col_stride(h), super::sand::col_stride(h));
+        assert_eq!(luma_rows(h), super::sand::luma_rows(h));
+        // What the V4L2 node reports is Linux's sizeimage for that column height.
+        assert_eq!(frame_bytes(w, h), linux_sizeimage(w, h, col_rows(h)));
+        assert!(frame_bytes(w, h) > super::sand::frame_bytes(w, h));
+    }
+}

@@ -2,6 +2,13 @@
 //! signalling + basic-mode channels, pairing (SSP just-works / numeric
 //! comparison auto-accept, legacy PIN 0000), LE ATT/SMP stubs.
 //!
+//! Security rules (docs/servers/bluetooth.md section H): pairing of any kind and
+//! any change of a stored key need an open PAIR request for that address; every
+//! channel except SDP to an unbonded device needs a *secure* link, i.e. one
+//! where we authenticated the peer with the stored key, encryption is on and the
+//! encryption key is long enough. A bonded device that fails this is
+//! disconnected and its key kept.
+//!
 //! Drive it with [`Host::on_packet`] (H4 packets read from /dev/hci0),
 //! [`Host::request`] (client messages) and [`Host::tick`] (monotonic ms);
 //! drain [`Host::take_out`] (H4 packets to write), [`Host::take_event`]
@@ -9,7 +16,8 @@
 //! [`Host::take_keys_dirty`] (link-key file contents to persist).
 use crate::api::{dev_flags, op as aop, status, DeviceInfo, Msg};
 use crate::hci::{self, ev, op};
-use crate::keys::{Key, KeyStore};
+use crate::keys::{self, Key, KeyStore};
+use crate::settings::Settings;
 use crate::{le16, Addr};
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -22,6 +30,7 @@ pub type Owner = u32;
 
 pub const OUR_MTU: u16 = 672;
 pub const PSM_SDP: u16 = 0x0001;
+pub const PSM_HID_INTERRUPT: u16 = 0x0013;
 const CID_SIG: u16 = 0x0001;
 const CID_ATT: u16 = 0x0004;
 const CID_LE_SIG: u16 = 0x0005;
@@ -34,9 +43,56 @@ pub const INCOMING_GRACE_MS: u64 = 20_000;
 /// How long a 0x0b (ACL exists) create waits for the controller's incoming Connection Complete.
 const CROSS_WAIT_MS: u64 = 10_000;
 const NOBODY: Owner = 0;
+/// Shortest accepted BR/EDR encryption key in bytes (Linux HCI_MIN_ENC_KEY_SIZE).
+pub const MIN_KEY_SIZE: u8 = 7;
+/// How long a PAIR request stays open.
+pub const PAIR_WINDOW_MS: u64 = 55_000;
+/// How long an open channel may wait for its link to become secure again.
+const UNSECURED_MS: u64 = 10_000;
+/// HCI "Authentication Failure", the reason given when we end an insecure link.
+const REASON_AUTH: u8 = 0x05;
+/// HCI "Remote User Terminated Connection", for links ended on request or idle.
+const REASON_USER: u8 = 0x13;
+/// When the controller is busy with the peer's own security procedure: retry ours
+/// after this long, at most this often.
+const SEC_RETRY_MS: u64 = 500;
+const SEC_RETRIES: u8 = 10;
+/// HCI "Remote Device Terminated due to Power Off".
+const REASON_POWER_OFF: u8 = 0x15;
+/// How long the links may take to go down before the radio goes off.
+const POWER_OFF_MS: u64 = 2000;
+/// Some controllers lose commands in the first 100 ms after a reset.
+const RESET_SETTLE_MS: u64 = 150;
+/// How long a link we end may take to go down.
+const LEAVE_MS: u64 = 10_000;
+/// Remembered devices; beyond that the oldest one that is neither paired nor connected goes.
+pub const MAX_DEVICES: usize = 256;
+/// L2CAP channels one device may have at a time.
+pub const MAX_CHANS_PER_DEVICE: usize = 16;
+/// Channels, open PAIR requests and listened PSMs of all clients together.
+pub const MAX_CHANS: usize = 512;
+const MAX_PAIRS: usize = 64;
+const MAX_LISTENS: usize = 64;
+/// What one client may have of these.
+pub const MAX_CHANS_PER_CLIENT: usize = 32;
+pub const MAX_PAIRS_PER_CLIENT: usize = 4;
+pub const MAX_LISTENS_PER_CLIENT: usize = 4;
+/// Changes remembered while a file cannot be read.
+const MAX_UNSAVED: usize = 1024;
+/// L2CAP bytes that may wait for one device. More is dropped, echo answers first.
+pub const MAX_TXQ: usize = 64 * 1024;
+const SCAN_OFF: u8 = 0;
+/// Page scan without inquiry scan: connectable, not discoverable.
+const SCAN_PAGE: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum State { Init, Ready, Dead }
+pub enum State {
+    Init,
+    Ready,
+    /// Switched off by the user: the controller is reset and idle.
+    Off,
+    Dead,
+}
 
 #[derive(Default, Clone, Debug)]
 pub struct Info {
@@ -66,22 +122,62 @@ pub struct Device {
     pub rssi: i8,
     pub psrm: u8,
     pub clock: Option<u16>,
+    /// The device did not accept the stored key at its last connection.
+    pub key_rejected: bool,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 enum LinkState { Connecting, Up }
 
+/// One outgoing L2CAP PDU, cut into ACL packets.
+struct TxPdu {
+    frags: VecDeque<Vec<u8>>,
+    bytes: usize,
+    /// Its first packet is on the way: the rest has to follow.
+    started: bool,
+    kind: Pdu,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+enum Pdu {
+    /// Signalling, LE, and channels that need no secure link.
+    Plain,
+    /// An echo answer: the first to go when the queue is full.
+    Echo,
+    /// Channel data that leaves on a secure link only.
+    Secure,
+}
+
 struct Link {
+    txq: VecDeque<TxPdu>,
     addr: Addr,
     handle: u16,
     le: bool,
     state: LinkState,
     since: u64,
+    /// We authenticated the peer (Authentication Complete for our own request).
     authenticated: bool,
     encrypted: bool,
+    /// The encryption key size was read and is long enough.
+    key_ok: bool,
     auth_pending: bool,
     enc_pending: bool,
+    size_pending: bool,
+    /// The encryption key changed while its size was being read: read it again.
+    size_again: bool,
     auth_retried: bool,
+    /// The open PAIR request replaces a key the peer no longer accepts.
+    repair: bool,
+    /// We are ending this link: it never counts as secure again.
+    refused: bool,
+    leaving_at: u64,
+    /// We have cancelled this connection attempt.
+    cancelled: bool,
+    /// Security step to repeat at this time (0: none), and how often it was repeated.
+    sec_retry_at: u64,
+    sec_tries: u8,
+    /// When a secure link stopped being secure (0: it did not).
+    unsecured_at: u64,
     rx: Vec<u8>,
     last_activity: u64,
     outstanding: u16,
@@ -131,6 +227,21 @@ pub struct Host {
     pub name: String,
     pub devices: Vec<Device>,
     pub keys: KeyStore,
+    settings: Settings,
+    settings_dirty: bool,
+    /// The file could not be read: nothing is written until it can be, and
+    /// what was changed meanwhile is applied to it then.
+    keys_unread: bool,
+    settings_unread: bool,
+    unsaved_removes: Vec<Addr>,
+    unsaved_blocks: Vec<(Addr, bool)>,
+    unsaved_power: Option<bool>,
+    /// Switching off: when the radio goes off at the latest (0: not switching off).
+    off_by: u64,
+    /// In State::Off: when the controller was reset.
+    off_at: u64,
+    /// Initialising after State::Off; clients still see the radio as off.
+    waking: bool,
     now: u64,
     init_step: usize,
     cmdq: VecDeque<Vec<u8>>,
@@ -144,10 +255,14 @@ pub struct Host {
     listens: Vec<(u16, Owner)>,
     keys_dirty: bool,
     scan: Option<Scan>,
-    pairs: Vec<(Owner, Addr)>,
+    /// Open PAIR requests: (client, device, end of the window).
+    pairs: Vec<(Owner, Addr, u64)>,
+    /// The scan-enable value last written.
+    scan_mode: u8,
     next_cid: u16,
     next_ident: u8,
-    acl_txq: VecDeque<(u16, bool, Vec<u8>)>,
+    /// The link served last, for taking turns.
+    tx_turn: u16,
     acl_avail: u16,
     le_avail: u16,
     /// Idle limit (ms) for a BR/EDR link nobody uses.
@@ -170,20 +285,66 @@ fn hex(b: &[u8]) -> String {
 impl Host {
     /// `now`: the same monotonic ms clock later passed to [`Host::tick`].
     pub fn new(name: &str, keys: KeyStore, now: u64) -> Host {
+        Host::with_settings(name, keys, Settings::default(), now)
+    }
+    pub fn with_settings(name: &str, keys: KeyStore, settings: Settings, now: u64) -> Host {
         let mut h = Host {
+            settings, settings_dirty: false, keys_unread: false, settings_unread: false,
+            unsaved_removes: Vec::new(), unsaved_blocks: Vec::new(), unsaved_power: None, off_by: 0, off_at: 0, waking: false,
             state: State::Init, info: Info::default(), name: String::from(name), devices: Vec::new(), keys,
             now, init_step: 0, cmdq: VecDeque::new(), inflight: None, credits: 1, out: VecDeque::new(),
             events: VecDeque::new(), logs: VecDeque::new(), links: Vec::new(), chans: Vec::new(),
-            listens: Vec::new(), keys_dirty: false, scan: None, pairs: Vec::new(), next_cid: FIRST_DYN_CID,
-            next_ident: 1, acl_txq: VecDeque::new(), acl_avail: 0, le_avail: 0,
+            listens: Vec::new(), keys_dirty: false, scan: None, pairs: Vec::new(), scan_mode: SCAN_OFF, next_cid: FIRST_DYN_CID,
+            next_ident: 1, tx_turn: 0, acl_avail: 0, le_avail: 0,
             idle_ms: IDLE_DISCONNECT_MS, incoming_grace_ms: INCOMING_GRACE_MS,
             trace: false, accept_central: true, tx_blocked_logged: false,
         };
         for k in h.keys.keys.clone() {
             h.devices.push(Device { addr: k.addr, name: k.name, psrm: 1, ..Default::default() });
         }
+        for a in h.settings.blocked.clone() { h.remember(a); }
         h.init_next();
         h
+    }
+
+    // ── files that could not be read ───────────────────────────────────────
+    /// The key file could not be read (whole). Until [`Host::keys_read`] a
+    /// change of the keys is answered with NOT_SAVED and nobody can pair.
+    pub fn set_keys_unread(&mut self) { self.keys_unread = true; }
+    /// The settings file could not be read (whole): nobody knows who is
+    /// blocked, so the radio stays off until [`Host::settings_read`].
+    pub fn set_settings_unread(&mut self) {
+        self.settings_unread = true;
+        self.settings.powered = false;
+    }
+    /// The key file could be read after all.
+    pub fn keys_read(&mut self, mut keys: KeyStore) {
+        self.keys_unread = false;
+        self.keys_dirty = false;
+        for a in core::mem::take(&mut self.unsaved_removes) { self.keys_dirty |= keys.remove(a); }
+        self.keys = keys;
+        for k in self.keys.keys.clone() {
+            self.remember(k.addr);
+            if let Some(d) = self.devices.iter_mut().find(|d| d.addr == k.addr && d.name.is_empty()) { d.name = k.name; }
+        }
+        self.sync_scan_mode();
+        self.pump_cmds();
+    }
+    /// The settings file could be read after all.
+    pub fn settings_read(&mut self, settings: Settings) {
+        self.settings_unread = false;
+        self.settings = settings.clone();
+        for (a, on) in core::mem::take(&mut self.unsaved_blocks) { self.settings.block(a, on); }
+        if let Some(on) = self.unsaved_power.take() { self.settings.powered = on; }
+        self.settings_dirty = self.settings != settings;
+        for a in self.settings.blocked.clone() { self.remember(a); }
+        self.power_tick();
+        self.sync_scan_mode();
+        self.pump_cmds();
+    }
+    fn unsaved_block(&mut self, a: Addr, on: bool) {
+        self.unsaved_blocks.retain(|b| b.0 != a);
+        if self.unsaved_blocks.len() < MAX_UNSAVED { self.unsaved_blocks.push((a, on)); }
     }
 
     // ── outputs ────────────────────────────────────────────────────────────
@@ -192,17 +353,27 @@ impl Host {
     #[cfg(test)]
     pub(crate) fn test_set_acl_avail(&mut self, n: u16) { self.acl_avail = n; }
     #[cfg(test)]
+    pub(crate) fn test_tx_bytes(&self) -> usize { self.links.iter().flat_map(|l| &l.txq).map(|p| p.bytes).sum() }
+    #[cfg(test)]
     pub(crate) fn test_new_connecting(&mut self, a: Addr) { self.new_link(a, false, LinkState::Connecting); }
     pub fn take_log(&mut self) -> Option<String> { self.logs.pop_front() }
     /// The link-key file contents when they changed since the last call.
     pub fn take_keys_dirty(&mut self) -> Option<String> {
-        if !self.keys_dirty { return None; }
+        if !self.keys_dirty || self.keys_unread { return None; }
         self.keys_dirty = false;
         Some(self.keys.serialize())
     }
+    /// The settings file contents when they changed since the last call.
+    pub fn take_settings_dirty(&mut self) -> Option<String> {
+        if !self.settings_dirty || self.settings_unread { return None; }
+        self.settings_dirty = false;
+        Some(self.settings.serialize())
+    }
     /// True while timers matter (btd polls with a short timeout only then).
     pub fn busy(&self) -> bool {
-        self.inflight.is_some() || self.scan.is_some()
+        self.inflight.is_some() || (self.state == State::Ready && !self.settings.powered)
+            || (self.state == State::Off && self.settings.powered) || self.scan.is_some() || !self.pairs.is_empty()
+            || self.links.iter().any(|l| l.unsecured_at != 0 || l.sec_retry_at != 0 || l.refused)
             || self.chans.iter().any(|c| c.state != ChanState::Open)
             || self.links.iter().any(|l| l.state == LinkState::Connecting
                 || (!l.le && !self.chans.iter().any(|c| c.addr == l.addr)))
@@ -232,6 +403,7 @@ impl Host {
         loop {
             let Some(&o) = INIT.get(self.init_step) else {
                 self.state = State::Ready;
+                if self.settings.powered { self.waking = false; }
                 let i = &self.info;
                 let s = format!("ready bdaddr={} hci_ver={} lmp_subver=0x{:04x} manufacturer={} acl={}x{} le={}",
                     i.addr, i.hci_ver, i.lmp_subver, i.manufacturer, i.acl_mtu, i.acl_pkts, i.le());
@@ -260,7 +432,7 @@ impl Host {
                     n
                 }
                 op::WRITE_PAGE_TIMEOUT => 0x2000u16.to_le_bytes().to_vec(),
-                op::WRITE_SCAN_ENABLE => vec![3],
+                op::WRITE_SCAN_ENABLE => { self.scan_mode = self.wanted_scan_mode(); vec![self.scan_mode] }
                 _ => Vec::new(),
             };
             self.send_cmd(o, &p);
@@ -326,7 +498,36 @@ impl Host {
                 }
             }
             op::AUTH_REQUESTED | op::SET_CONN_ENCRYPT if st != 0 && params.len() >= 2 => {
+                if st == 0x0c {
+                    // Command disallowed: the peer's own procedure is still running.
+                    if let Some(i) = self.acl_by_handle(le16(&params, 0)) {
+                        let at = self.now + SEC_RETRY_MS;
+                        let l = &mut self.links[i];
+                        if l.sec_tries < SEC_RETRIES {
+                            l.sec_tries += 1;
+                            l.sec_retry_at = at;
+                            if o == op::AUTH_REQUESTED { l.auth_pending = false; } else { l.enc_pending = false; }
+                            return;
+                        }
+                    }
+                }
                 self.security_failed(le16(&params, 0), st);
+            }
+            op::READ_ENC_KEY_SIZE if params.len() >= 2 => {
+                let size = match st {
+                    // The controller has no such command: nothing to compare (as Linux).
+                    0x01 => Some(16),
+                    0 if r.len() >= 3 && le16(r, 0) & 0x0fff == le16(&params, 0) => Some(r[2]),
+                    _ => None,
+                };
+                self.key_size(le16(&params, 0), size);
+            }
+            op::RESET => self.off_at = self.now,
+            op::DISCONNECT if st != 0 && params.len() >= 2 => {
+                // No such connection any more.
+                if let Some(i) = self.link_by_handle(le16(&params, 0)) {
+                    if self.links[i].refused { self.link_down(i, status::LINK_LOST); }
+                }
             }
             op::INQUIRY if st != 0 => {
                 if let Some(s) = self.scan.as_mut() { s.inquiry = false; }
@@ -351,6 +552,7 @@ impl Host {
             Some(&hci::H4_ACL) if pkt.len() >= 5 => self.on_acl(pkt),
             _ => {}
         }
+        self.sync_scan_mode();
         self.pump_cmds();
         self.pump_acl();
     }
@@ -409,8 +611,9 @@ impl Host {
             ev::CONN_REQUEST => {
                 need!(10);
                 let a = Addr::from_slice(p);
-                let existing = self.links.iter().position(|l| l.addr == a);
-                let ok = p[9] == 1 && self.state == State::Ready
+                let existing = self.links.iter().position(|l| l.addr == a && !l.le);
+                let known = self.on() && !self.blocked(a) && (self.bonded(a) || self.pairing(a) || existing.is_some());
+                let ok = p[9] == 1 && self.state == State::Ready && known
                     && existing.map_or(true, |i| self.links[i].state == LinkState::Connecting && !self.links[i].accepting);
                 if ok {
                     let i = match existing {
@@ -432,7 +635,8 @@ impl Host {
                     // Duplicate request while we are already accepting: nothing to do.
                 } else {
                     let mut c = a.0.to_vec();
-                    c.push(0x0d);
+                    if !known { self.log(format!("incoming connection from {} refused: {}", a, if self.blocked(a) { "blocked" } else { "not paired" })); }
+                    c.push(if known { 0x0d } else { 0x0f });
                     self.send_cmd(op::REJECT_CONN, &c);
                 }
             }
@@ -467,17 +671,21 @@ impl Host {
                 l.handle = new_h;
                 l.state = LinkState::Up;
                 l.encrypted = p[10] != 0;
+                l.authenticated = false;
+                l.key_ok = false;
                 l.last_activity = now;
                 l.up_at = now;
                 l.paging = false;
                 l.accepting = false;
                 l.expect_until = 0;
+                l.cancelled = false;
                 let (h, incoming) = (l.handle, l.incoming);
                 self.log(format!("connected {} handle 0x{:03x}", a, h));
                 self.link_event(a, true, incoming);
                 self.advance(a);
-                if incoming && self.keys.get(a).is_some() {
-                    if let Some(i) = self.up_link(a) { self.start_security(i); }
+                if let Some(i) = self.up_link(a) {
+                    if self.links[i].refused { self.drop_link(i, REASON_AUTH, status::AUTH_FAILED); }
+                    else if incoming && self.bonded(a) { self.start_security(i); }
                 }
             }
             ev::DISCONN_COMPLETE => {
@@ -492,7 +700,8 @@ impl Host {
             ev::AUTH_COMPLETE => {
                 need!(3);
                 let h = le16(p, 1) & 0x0fff;
-                let Some(i) = self.link_by_handle(h) else { return };
+                let Some(i) = self.acl_by_handle(h) else { return };
+                if !self.links[i].auth_pending { return; }
                 self.links[i].auth_pending = false;
                 let a = self.links[i].addr;
                 if p[0] == 0 {
@@ -500,12 +709,11 @@ impl Host {
                     self.links[i].last_activity = self.now;
                     self.start_security(i);
                     self.advance(a);
-                } else if p[0] == 0x06 && !self.links[i].auth_retried && self.keys.get(a).is_some() {
-                    // Our stored key is stale (the peer forgot us): drop it and pair afresh.
-                    self.log(format!("{}: stale link key, re-pairing", a));
-                    self.keys.remove(a);
-                    self.keys_dirty = true;
-                    self.links[i].auth_retried = true;
+                } else if matches!(p[0], 0x05 | 0x06) && self.pairing(a) && self.bonded(a) && !self.links[i].repair {
+                    // The user asked to pair and the device has forgotten us: pair afresh.
+                    // The old key stays until the new one arrives.
+                    self.log(format!("{}: stored key not accepted, pairing again as requested", a));
+                    self.links[i].repair = true;
                     self.start_security(i);
                 } else {
                     self.security_failed(h, p[0]);
@@ -514,25 +722,43 @@ impl Host {
             ev::ENCRYPT_CHANGE => {
                 need!(4);
                 let h = le16(p, 1) & 0x0fff;
-                let Some(i) = self.link_by_handle(h) else { return };
+                let Some(i) = self.acl_by_handle(h) else { return };
                 self.links[i].enc_pending = false;
                 self.links[i].last_activity = self.now;
-                if p[0] == 0 && p[3] == 0 {
-                    let a = self.links[i].addr;
+                let a = self.links[i].addr;
+                if p[0] != 0 { return self.security_failed(h, p[0]); }
+                if p[3] == 0 {
                     self.log(format!("{}: encryption off", a));
-                }
-                if p[0] == 0 && p[3] != 0 {
+                    let was = self.secure(i);
+                    let now = self.now.max(1);
                     let l = &mut self.links[i];
-                    l.encrypted = true;
-                    l.authenticated = true;
-                    let a = l.addr;
-                    self.log(format!("{}: encrypted", a));
-                    self.advance(a);
-                } else if p[0] != 0 {
-                    self.security_failed(h, p[0]);
+                    l.encrypted = false;
+                    l.key_ok = false;
+                    // The peer proves itself again before the link is used again.
+                    l.authenticated = false;
+                    if was { l.unsecured_at = now; }
                 } else {
-                    self.links[i].encrypted = false;
+                    // Keys made with Secure Connections belong to AES-CCM links only.
+                    if p[3] != 2 && self.keys.get(a).is_some_and(|k| k.needs_aes()) {
+                        self.log(format!("{}: weaker encryption than the stored key requires", a));
+                        return self.security_failed(h, REASON_AUTH);
+                    }
+                    self.links[i].encrypted = true;
+                    self.links[i].key_ok = false;
+                    self.links[i].size_again = self.links[i].size_pending;
                 }
+                if self.bonded(a) || self.pairing(a) { self.start_security(i); }
+                self.advance(a);
+            }
+            ev::ENCRYPT_KEY_REFRESH => {
+                need!(3);
+                let h = le16(p, 1) & 0x0fff;
+                let Some(i) = self.acl_by_handle(h) else { return };
+                if p[0] != 0 { return self.security_failed(h, p[0]); }
+                // A new encryption key: the link is secure again once its size is known.
+                if self.secure(i) { self.links[i].unsecured_at = self.now.max(1); }
+                self.links[i].key_ok = false;
+                if self.links[i].size_pending { self.links[i].size_again = true; } else if self.links[i].encrypted { self.read_key_size(i); }
             }
             ev::NUM_COMPLETED => {
                 need!(1);
@@ -546,7 +772,14 @@ impl Host {
             }
             ev::PIN_REQUEST => {
                 need!(6);
-                self.log(format!("{}: legacy PIN request, replying 0000", Addr::from_slice(p)));
+                let a = Addr::from_slice(p);
+                self.touch(a);
+                // A PIN makes the weakest kind of key: it never replaces a better one.
+                if !self.pairing(a) || self.keys.get(a).is_some_and(|k| k.strength() > keys::strength(0)) {
+                    self.log(format!("{}: PIN pairing refused", a));
+                    return self.send_cmd(op::PIN_CODE_NEG_REPLY, &p[..6]);
+                }
+                self.log(format!("{}: legacy PIN request, replying 0000", a));
                 let mut c = p[..6].to_vec();
                 c.push(4);
                 let mut pin = [0u8; 16];
@@ -558,8 +791,10 @@ impl Host {
                 need!(6);
                 let a = Addr::from_slice(p);
                 self.touch(a);
-                self.log(format!("{}: link key requested, {}", a, if self.keys.get(a).is_some() { "stored key sent" } else { "none" }));
-                match self.keys.get(a).map(|k| k.key) {
+                let repair = self.pairing(a) && self.links.iter().any(|l| l.addr == a && !l.le && l.repair);
+                let key = if repair { None } else { self.keys.get(a).map(|k| k.key) };
+                self.log(format!("{}: link key requested, {}", a, if key.is_some() { "stored key sent" } else { "none" }));
+                match key {
                     Some(k) => {
                         let mut c = p[..6].to_vec();
                         c.extend_from_slice(&k);
@@ -573,8 +808,26 @@ impl Host {
                 let a = Addr::from_slice(p);
                 let mut key = [0u8; 16];
                 key.copy_from_slice(&p[6..22]);
+                // "Changed combination key" says nothing about its origin: keep the old type.
+                let ktype = match p[22] { 6 => self.keys.get(a).map_or(0, |k| k.ktype), t => t };
+                let weaker = self.keys.get(a).is_some_and(|k| keys::strength(ktype) < k.strength());
+                if !self.pairing(a) || keys::strength(ktype) == 0 || weaker {
+                    self.log(format!("{}: new link key (type {}) refused: {}", a, p[22],
+                        if weaker { "weaker than the stored one, remove the device first" }
+                        else if self.pairing(a) { "unusable type" } else { "nobody asked to pair" }));
+                    if let Some(i) = self.links.iter().position(|l| l.addr == a && !l.le) {
+                        self.links[i].refused = true;
+                        if self.links[i].state == LinkState::Up {
+                            let h = self.links[i].handle;
+                            self.security_failed(h, REASON_AUTH);
+                            if !self.bonded(a) { if let Some(i) = self.up_link(a) { self.drop_link(i, REASON_AUTH, status::AUTH_FAILED); } }
+                        }
+                    }
+                    return;
+                }
+                for l in self.links.iter_mut().filter(|l| l.addr == a && !l.le) { l.repair = false; }
                 let name = self.devices.iter().find(|d| d.addr == a).map(|d| d.name.clone()).unwrap_or_default();
-                self.keys.set(Key { addr: a, key, ktype: p[22], name });
+                self.keys.set(Key { addr: a, key, ktype, name });
                 self.keys_dirty = true;
                 if !self.devices.iter().any(|d| d.addr == a) {
                     self.devices.push(Device { addr: a, psrm: 1, ..Default::default() });
@@ -585,9 +838,7 @@ impl Host {
                 need!(6);
                 let a = Addr::from_slice(p);
                 self.touch(a);
-                let wanted = self.pairs.iter().any(|q| q.1 == a)
-                    || self.chans.iter().any(|c| c.addr == a && c.req.is_some() && c.state != ChanState::Open);
-                if !wanted {
+                if !self.pairing(a) {
                     self.log(format!("{}: pairing refused (nobody asked for it)", a));
                     let mut c = p[..6].to_vec();
                     c.push(0x18);
@@ -607,8 +858,13 @@ impl Host {
             ev::USER_CONFIRM_REQUEST => {
                 need!(10);
                 let v = u32::from_le_bytes([p[6], p[7], p[8], p[9]]);
-                self.touch(Addr::from_slice(p));
-                self.log(format!("{}: confirm {:06} auto-accepted", Addr::from_slice(p), v));
+                let a = Addr::from_slice(p);
+                self.touch(a);
+                if !self.pairing(a) {
+                    self.log(format!("{}: confirmation refused (nobody asked to pair)", a));
+                    return self.send_cmd(op::USER_CONFIRM_NEG_REPLY, &p[..6]);
+                }
+                self.log(format!("{}: confirm {:06} auto-accepted", a, v));
                 self.send_cmd(op::USER_CONFIRM_REPLY, &p[..6]);
             }
             ev::USER_PASSKEY_REQUEST => {
@@ -657,17 +913,22 @@ impl Host {
         let (i, mut changed) = match self.devices.iter().position(|d| d.addr == a) {
             Some(i) => (i, false),
             None => {
-                self.devices.push(Device { addr: a, ..Default::default() });
+                if self.devices.len() >= MAX_DEVICES {
+                    let old = self.devices.iter().position(|d| !self.bonded(d.addr) && !self.blocked(d.addr) && !self.links.iter().any(|l| l.addr == d.addr));
+                    if let Some(k) = old { self.devices.remove(k); }
+                }
+                self.devices.push(Device { addr: a, le, ..Default::default() });
                 (self.devices.len() - 1, true)
             }
         };
         let d = &mut self.devices[i];
-        d.le = le;
+        // A dual-mode device also advertises: it stays a BR/EDR device.
+        d.le &= le;
         d.random = random;
         if !le { d.psrm = psrm; d.class = class; d.clock = clock; }
         if rssi != -127 { d.rssi = rssi; }
         if let Some(n) = name {
-            let n = String::from_utf8_lossy(n).into_owned();
+            let n: String = String::from_utf8_lossy(n).chars().filter(|c| !c.is_control()).collect();
             if !n.is_empty() && n != d.name { d.name = n; changed = true; }
         }
         let name = d.name.clone();
@@ -686,14 +947,20 @@ impl Host {
         let d = &self.devices[i];
         let mut flags = 0;
         if self.keys.get(d.addr).is_some() { flags |= dev_flags::PAIRED; }
-        if self.links.iter().any(|l| l.addr == d.addr && l.state == LinkState::Up) { flags |= dev_flags::CONNECTED; }
+        // A bonded device counts as connected once it has proved to be that device.
+        let bonded = self.bonded(d.addr);
+        if (0..self.links.len()).any(|i| self.links[i].addr == d.addr && self.links[i].state == LinkState::Up
+            && (self.links[i].le || !bonded || self.secure(i))) { flags |= dev_flags::CONNECTED; }
+        if self.chans.iter().any(|c| c.addr == d.addr && c.psm == PSM_HID_INTERRUPT && c.state == ChanState::Open) { flags |= dev_flags::INPUT; }
+        if d.key_rejected { flags |= dev_flags::KEY_REJECTED; }
+        if self.blocked(d.addr) { flags |= dev_flags::BLOCKED; }
         if d.le { flags |= dev_flags::LE; }
         if d.random { flags |= dev_flags::LE_RANDOM; }
         DeviceInfo { addr: d.addr, flags, rssi: d.rssi, class: d.class, name: d.name.clone() }
     }
 
     fn req_scan(&mut self, owner: Owner, secs: u8) {
-        if self.state != State::Ready { return self.result(owner, aop::SCAN, status::NOT_READY); }
+        if !self.on() { return self.result(owner, aop::SCAN, status::NOT_READY); }
         if secs == 0 {
             if let Some(s) = self.scan.take() {
                 if s.inquiry { self.send_cmd(op::INQUIRY_CANCEL, &[]); }
@@ -759,8 +1026,10 @@ impl Host {
     // ── links and security ─────────────────────────────────────────────────
     fn new_link(&mut self, a: Addr, le: bool, state: LinkState) -> usize {
         self.links.push(Link {
+            txq: VecDeque::new(),
             addr: a, handle: 0xffff, le, state, since: self.now, authenticated: false, encrypted: false,
-            auth_pending: false, enc_pending: false, auth_retried: false, rx: Vec::new(),
+            key_ok: false, auth_pending: false, enc_pending: false, size_pending: false, size_again: false, auth_retried: false,
+            repair: false, refused: false, leaving_at: 0, cancelled: false, sec_retry_at: 0, sec_tries: 0, unsecured_at: 0, rx: Vec::new(),
             last_activity: self.now, outstanding: 0, paging: false, accepting: false, incoming: false,
             used: false, up_at: self.now, expect_until: 0,
         });
@@ -787,17 +1056,53 @@ impl Host {
         self.links.iter().position(|l| l.handle == h && l.state == LinkState::Up)
     }
 
+    fn acl_by_handle(&self, h: u16) -> Option<usize> { self.link_by_handle(h).filter(|&i| !self.links[i].le) }
+
+    /// The controller is up and the user has not switched it off.
+    fn on(&self) -> bool { self.state == State::Ready && self.settings.powered }
+    fn blocked(&self, a: Addr) -> bool { self.settings.is_blocked(a) }
+    fn remember(&mut self, a: Addr) {
+        if !self.devices.iter().any(|d| d.addr == a) {
+            self.devices.push(Device { addr: a, psrm: 1, ..Default::default() });
+        }
+    }
+    fn bonded(&self, a: Addr) -> bool { self.keys.get(a).is_some() }
+    /// The user has asked to pair with `a` and that request is still open.
+    fn pairing(&self, a: Addr) -> bool { self.pairs.iter().any(|p| p.1 == a) }
+    /// The peer is the bonded device and nobody else can read or write the link.
+    fn secure(&self, i: usize) -> bool {
+        let l = &self.links[i];
+        !l.le && !l.refused && l.authenticated && l.encrypted && l.key_ok && self.bonded(l.addr)
+    }
+    /// SDP is public, but a bonded device proves itself for it too.
+    fn needs_secure(&self, a: Addr, psm: u16) -> bool { psm != PSM_SDP || self.bonded(a) }
+
+    /// Connectable only while a bonded device may call or a pairing is open.
+    fn wanted_scan_mode(&self) -> u8 {
+        let callers = self.keys.keys.iter().any(|k| !self.blocked(k.addr)) || !self.pairs.is_empty();
+        if callers && self.settings.powered { SCAN_PAGE } else { SCAN_OFF }
+    }
+    fn sync_scan_mode(&mut self) {
+        let m = self.wanted_scan_mode();
+        if self.state != State::Ready || m == self.scan_mode { return; }
+        self.scan_mode = m;
+        self.send_cmd(op::WRITE_SCAN_ENABLE, &[m]);
+    }
+
     fn up_link(&self, a: Addr) -> Option<usize> {
         let mut best: Option<usize> = None;
         for (i, l) in self.links.iter().enumerate() {
-            if l.addr == a && l.state == LinkState::Up && best.map_or(true, |b| l.up_at >= self.links[b].up_at) { best = Some(i); }
+            if l.addr == a && !l.le && l.state == LinkState::Up && best.map_or(true, |b| l.up_at >= self.links[b].up_at) { best = Some(i); }
         }
         best
     }
 
     /// Finds or pages the BR/EDR link to `a`.
     fn ensure_link(&mut self, a: Addr) -> Option<usize> {
-        if let Some(i) = self.links.iter().position(|l| l.addr == a) { return Some(i); }
+        // On a link we are ending the caller waits: link_down pages again for it.
+        if let Some(i) = self.links.iter().position(|l| l.addr == a && !l.le) { return Some(i); }
+        // A new attempt: what the last one said about the key no longer counts.
+        if let Some(d) = self.devices.iter_mut().find(|d| d.addr == a) { d.key_rejected = false; }
         let d = self.devices.iter().find(|d| d.addr == a);
         if d.is_some_and(|d| d.le) { return None; }
         let (psrm, clock) = d.map(|d| (d.psrm, d.clock.map(|c| c | 0x8000).unwrap_or(0))).unwrap_or((1, 0));
@@ -812,31 +1117,166 @@ impl Host {
         Some(i)
     }
 
+    /// Takes the next step towards a secure link: authenticate, encrypt, check the key size.
     fn start_security(&mut self, i: usize) {
         let l = &mut self.links[i];
-        if l.auth_pending || l.enc_pending || l.encrypted { return; }
+        if l.refused || l.auth_pending || l.enc_pending || l.size_pending { return; }
+        l.sec_retry_at = 0;
         let h = l.handle.to_le_bytes();
         if !l.authenticated {
             l.auth_pending = true;
             self.send_cmd(op::AUTH_REQUESTED, &h);
-        } else {
+        } else if !l.encrypted {
             l.enc_pending = true;
             self.send_cmd(op::SET_CONN_ENCRYPT, &[h[0], h[1], 1]);
+        } else if !l.key_ok {
+            self.read_key_size(i);
         }
     }
+
+    fn read_key_size(&mut self, i: usize) {
+        self.links[i].size_pending = true;
+        let h = self.links[i].handle.to_le_bytes();
+        self.send_cmd(op::READ_ENC_KEY_SIZE, &h);
+    }
+
+    /// The controller's answer to READ_ENC_KEY_SIZE (None: it could not say).
+    fn key_size(&mut self, h: u16, size: Option<u8>) {
+        let Some(i) = self.acl_by_handle(h) else { return };
+        self.links[i].size_pending = false;
+        let a = self.links[i].addr;
+        // The encryption changed meanwhile: this answer is about the old key.
+        let again = core::mem::take(&mut self.links[i].size_again);
+        if !self.links[i].encrypted { return self.start_security(i); }
+        if again { return self.read_key_size(i); }
+        if !size.is_some_and(|n| (MIN_KEY_SIZE..=16).contains(&n)) {
+            self.log(format!("{}: encryption key size {} refused", a, size.unwrap_or(0)));
+            return self.security_failed(h, REASON_AUTH);
+        }
+        self.links[i].key_ok = true;
+        if self.secure(i) {
+            self.links[i].unsecured_at = 0;
+            self.log(format!("{}: encrypted, {}-byte key", a, size.unwrap_or(0)));
+            if let Some(d) = self.devices.iter_mut().find(|d| d.addr == a) { d.key_rejected = false; }
+        } else {
+            self.start_security(i);
+        }
+        self.advance(a);
+        self.pump_acl(); // data that waited for this
+    }
+
+    /// Ends an Up link. Its users hear `st` now; whoever asks for the device
+    /// from here on waits for the next link.
+    fn drop_link(&mut self, i: usize, reason: u8, st: u8) {
+        if self.links[i].leaving_at != 0 { return; }
+        self.links[i].refused = true;
+        self.links[i].leaving_at = self.now.max(1);
+        self.links[i].txq.clear();
+        let (a, h) = (self.links[i].addr, self.links[i].handle.to_le_bytes());
+        if !self.links[i].le { self.fail_users(a, st); }
+        self.send_cmd(op::DISCONNECT, &[h[0], h[1], reason]);
+    }
+
+    /// Closes every channel and pairing on `a` with `st`.
+    fn fail_users(&mut self, a: Addr, st: u8) {
+        let mut evs = Vec::new();
+        for c in self.chans.iter().filter(|c| c.addr == a) {
+            match (c.state, c.req) {
+                (ChanState::Open, _) => evs.push((c.owner, Msg::Closed { cid: c.cid, reason: st })),
+                (ChanState::Closing, _) | (_, None) => {}
+                (_, Some(r)) => evs.push((c.owner, Msg::ConnectResult { req: r, status: st, cid: 0, peer_mtu: 0 })),
+            }
+        }
+        self.chans.retain(|c| c.addr != a);
+        for (o, m) in evs { self.emit(o, m); }
+        self.end_pairing(a, st);
+    }
+
+    fn end_pairing(&mut self, a: Addr, st: u8) {
+        let done: Vec<Owner> = self.pairs.iter().filter(|p| p.1 == a).map(|p| p.0).collect();
+        self.pairs.retain(|p| p.1 != a);
+        for o in done { self.result(o, aop::PAIR, st); }
+    }
+
+    /// Ends whatever there is with `a`.
+    fn end_device(&mut self, a: Addr, reason: u8, st: u8) {
+        self.fail_users(a, st);
+        for i in 0..self.links.len() {
+            if self.links[i].addr != a { continue; }
+            if self.links[i].state == LinkState::Up { self.drop_link(i, reason, st); continue; }
+            // Not up yet: if it still comes up it is ended at once.
+            self.links[i].refused = true;
+            if self.links[i].paging { self.links[i].cancelled = true; self.send_cmd(op::CREATE_CONN_CANCEL, &a.0); }
+        }
+    }
+
+    // ── power ──────────────────────────────────────────────────────────────
+    fn set_power(&mut self, on: bool) {
+        if self.settings.powered == on { return; }
+        self.settings.powered = on;
+        self.settings_dirty = true;
+        self.log(format!("power {}", if on { "on" } else { "off" }));
+        self.power_tick();
+    }
+
+    /// Moves the controller towards the state the user asked for.
+    fn power_tick(&mut self) {
+        match (self.state, self.settings.powered) {
+            (State::Ready, true) if self.off_by != 0 => self.off_by = 0, // changed their mind in time
+            (State::Ready, false) if self.off_by == 0 => {
+                self.off_by = self.now + POWER_OFF_MS;
+                if let Some(s) = self.scan.take() {
+                    if s.inquiry { self.send_cmd(op::INQUIRY_CANCEL, &[]); }
+                    if s.le { self.send_cmd(op::LE_SET_SCAN_ENABLE, &[0, 0]); }
+                    self.result(s.owner, aop::SCAN, status::NOT_READY);
+                }
+                self.sync_scan_mode();
+                if self.info.le() { self.send_cmd(op::LE_SET_ADV_ENABLE, &[0]); }
+                let mut all: Vec<Addr> = self.links.iter().map(|l| l.addr).collect();
+                all.extend(self.chans.iter().map(|c| c.addr));
+                all.extend(self.pairs.iter().map(|p| p.1));
+                for a in all { self.end_device(a, REASON_POWER_OFF, status::NOT_READY); }
+            }
+            (State::Ready, false) => {
+                let quiet = self.links.is_empty() && self.cmdq.is_empty() && self.inflight.is_none();
+                if !quiet && self.now < self.off_by { return; }
+                while !self.links.is_empty() { self.link_down(0, status::NOT_READY); }
+                self.off_by = 0;
+                self.cmdq.clear();
+                // A reset controller is in standby: no scan, no links, no advertising.
+                self.state = State::Off;
+                self.scan_mode = SCAN_OFF;
+                self.off_at = self.now;
+                self.send_cmd(op::RESET, &[]);
+                self.log(String::from("radio off"));
+            }
+            (State::Off, true) if self.inflight.is_none() && self.cmdq.is_empty() && self.now >= self.off_at + RESET_SETTLE_MS => {
+                self.state = State::Init;
+                self.waking = true;
+                self.init_step = 0;
+                self.init_next();
+            }
+            _ => {}
+        }
+    }
+
+    /// Somebody still wants the link to `a`.
+    fn wanted(&self, a: Addr) -> bool { self.pairing(a) || self.chans.iter().any(|c| c.addr == a) }
 
     /// Moves channels and pairings on `a` forward once the link allows it.
     fn advance(&mut self, a: Addr) {
         let Some(li) = self.up_link(a) else { return };
-        let enc = self.links[li].encrypted;
+        if self.links[li].refused { return; }
+        let enc = self.secure(li);
+        let bonded = self.bonded(a);
         let handle = self.links[li].handle;
-        let needs_sec = self.pairs.iter().any(|p| p.1 == a)
-            || self.chans.iter().any(|c| c.addr == a && c.state == ChanState::WaitLink && c.psm != PSM_SDP);
+        let needs_sec = self.pairing(a)
+            || self.chans.iter().any(|c| c.addr == a && c.state == ChanState::WaitLink && self.needs_secure(a, c.psm));
         if needs_sec && !enc { self.start_security(li); }
         let now = self.now;
         let mut reqs = Vec::new();
         for c in self.chans.iter_mut() {
-            if c.addr == a && c.state == ChanState::WaitLink && (enc || c.psm == PSM_SDP) {
+            if c.addr == a && c.state == ChanState::WaitLink && (enc || (c.psm == PSM_SDP && !bonded)) {
                 c.state = ChanState::WaitConnRsp;
                 c.deadline = now + 10_000;
                 c.ident = self.next_ident;
@@ -869,16 +1309,23 @@ impl Host {
     }
 
     fn security_failed(&mut self, h: u16, hci_st: u8) {
-        let Some(i) = self.link_by_handle(h) else { return };
+        let Some(i) = self.acl_by_handle(h) else { return };
         let a = self.links[i].addr;
         self.links[i].auth_pending = false;
         self.links[i].enc_pending = false;
+        self.links[i].size_pending = false;
+        if matches!(hci_st, 0x23 | 0x2a) && !self.links[i].auth_retried {
+            // Both sides started a security procedure at the same time.
+            self.links[i].auth_retried = true;
+            return self.start_security(i);
+        }
         let st = match hci_st { 0x05 | 0x06 | 0x18 | 0x29 | 0x25 | 0x26 => status::AUTH_FAILED, s => hci::status_of(s) };
         self.log(format!("{}: authentication failed 0x{:02x}", a, hci_st));
-        let failed: Vec<(Owner, u16, u16)> = self.chans.iter()
-            .filter(|c| c.addr == a && c.state == ChanState::WaitLink && c.psm != PSM_SDP)
+        let bonded = self.bonded(a);
+        let waits = |c: &Chan| c.addr == a && c.state == ChanState::WaitLink && (bonded || c.psm != PSM_SDP);
+        let failed: Vec<(Owner, u16, u16)> = self.chans.iter().filter(|c| waits(c))
             .map(|c| (c.owner, c.req.unwrap_or(0), c.cid)).collect();
-        self.chans.retain(|c| !(c.addr == a && c.state == ChanState::WaitLink && c.psm != PSM_SDP));
+        self.chans.retain(|c| !waits(c));
         let blocked: Vec<(u16, u16, u8)> = self.chans.iter()
             .filter(|c| c.addr == a && c.state == ChanState::WaitSecurity).map(|c| (c.cid, c.rcid, c.ident)).collect();
         self.chans.retain(|c| !(c.addr == a && c.state == ChanState::WaitSecurity));
@@ -890,9 +1337,15 @@ impl Host {
             self.sig_raw(handle, 0x03, ident, &r);
         }
         for (o, r, _) in failed { self.emit(o, Msg::ConnectResult { req: r, status: st, cid: 0, peer_mtu: 0 }); }
-        let done: Vec<Owner> = self.pairs.iter().filter(|p| p.1 == a).map(|p| p.0).collect();
-        self.pairs.retain(|p| p.1 != a);
-        for o in done { self.result(o, aop::PAIR, st); }
+        self.end_pairing(a, st);
+        if bonded {
+            // Not (provably) the bonded device: keep its key, end the link, tell the user.
+            if matches!(hci_st, 0x05 | 0x06) {
+                self.log(format!("{}: the stored key was not accepted; if the device was reset, remove it and pair it again", a));
+                if let Some(d) = self.devices.iter_mut().find(|d| d.addr == a) { d.key_rejected = true; }
+            }
+            if let Some(i) = self.acl_by_handle(h) { self.drop_link(i, REASON_AUTH, st); }
+        }
     }
 
     fn link_down(&mut self, i: usize, st: u8) {
@@ -903,59 +1356,103 @@ impl Host {
         } else {
             self.acl_avail = (self.acl_avail + l.outstanding).min(self.info.acl_pkts);
         }
-        if l.state == LinkState::Up { self.acl_txq.retain(|q| q.0 != l.handle); }
-        let mut evs = Vec::new();
-        for c in self.chans.iter().filter(|c| c.addr == a) {
-            match (c.state, c.req) {
-                (ChanState::Open, _) => evs.push((c.owner, Msg::Closed { cid: c.cid, reason: st })),
-                (ChanState::Closing, _) | (_, None) => {}
-                (_, Some(r)) => evs.push((c.owner, Msg::ConnectResult { req: r, status: st, cid: 0, peer_mtu: 0 })),
-            }
-        }
-        self.chans.retain(|c| c.addr != a);
-        let done: Vec<Owner> = self.pairs.iter().filter(|p| p.1 == a).map(|p| p.0).collect();
-        self.pairs.retain(|p| p.1 != a);
-        for o in done { evs.push((o, Msg::Result { op: aop::PAIR, status: st })); }
-        for (o, m) in evs { self.emit(o, m); }
-        if !l.le && l.state == LinkState::Up { self.link_event(a, false, l.incoming); }
+        if l.le { return; } // channels and pairings belong to BR/EDR links
+        // Requests that came after we had ended or cancelled this link get a new one.
+        let again = (l.leaving_at != 0 || l.cancelled) && self.wanted(a) && self.on();
+        if !again { self.fail_users(a, st); }
+        if l.state == LinkState::Up { self.link_event(a, false, l.incoming); }
+        if again && self.ensure_link(a).is_none() { self.fail_users(a, st); }
     }
 
     // ── ACL ────────────────────────────────────────────────────────────────
     fn send_l2cap(&mut self, handle: u16, le: bool, cid: u16, payload: &[u8]) {
-        let mut pdu = Vec::with_capacity(4 + payload.len());
+        self.queue_l2cap(handle, le, cid, payload, Pdu::Plain);
+    }
+
+    /// PDUs waiting on all links.
+    fn tx_waiting(&self) -> usize { self.links.iter().map(|l| l.txq.len()).sum() }
+
+    fn queue_l2cap(&mut self, handle: u16, le: bool, cid: u16, payload: &[u8], kind: Pdu) {
+        let mtu = if le && self.info.le_mtu > 0 { self.info.le_mtu } else { self.info.acl_mtu };
+        let mtu = if mtu == 0 { 27 } else { mtu as usize };
+        let Some(i) = self.link_by_handle(handle).filter(|&i| self.links[i].leaving_at == 0) else { return };
+        let bytes = 4 + payload.len();
+        let l = &mut self.links[i];
+        let mut waiting: usize = l.txq.iter().map(|p| p.bytes).sum();
+        if waiting + bytes > MAX_TXQ && !l.txq.is_empty() {
+            // The device does not take what it asks for.
+            l.txq.retain(|p| p.kind != Pdu::Echo || p.started);
+            waiting = l.txq.iter().map(|p| p.bytes).sum();
+            if kind == Pdu::Echo || (waiting + bytes > MAX_TXQ && !l.txq.is_empty()) {
+                let a = l.addr;
+                if self.trace { self.log(format!("{}: {} bytes waiting, dropping {}", a, waiting, bytes)); }
+                return;
+            }
+        }
+        let mut pdu = Vec::with_capacity(bytes);
         pdu.extend_from_slice(&(payload.len() as u16).to_le_bytes());
         pdu.extend_from_slice(&cid.to_le_bytes());
         pdu.extend_from_slice(payload);
-        let mtu = if le && self.info.le_mtu > 0 { self.info.le_mtu } else { self.info.acl_mtu };
-        let mtu = if mtu == 0 { 27 } else { mtu as usize };
-        for (n, chunk) in pdu.chunks(mtu).enumerate() {
-            let pb = if n > 0 { 0b01 } else if le { 0b00 } else { 0b10 };
-            self.acl_txq.push_back((handle, le, hci::acl(handle, pb, chunk)));
-        }
+        let frags = pdu.chunks(mtu).enumerate().map(|(n, chunk)| {
+            hci::acl(handle, if n > 0 { 0b01 } else if le { 0b00 } else { 0b10 }, chunk)
+        }).collect();
+        self.links[i].txq.push_back(TxPdu { frags, bytes, started: false, kind });
         self.pump_acl();
     }
 
+    /// Packets one link may have in the controller at a time. One always stays
+    /// free, so that a device that takes nothing does not stop the others.
+    fn tx_share(&self, le_pool: bool) -> u16 {
+        let total = if le_pool { self.info.le_pkts } else { self.info.acl_pkts };
+        let n = self.links.iter().filter(|l| l.state == LinkState::Up && (l.le && self.info.le_pkts > 0) == le_pool).count();
+        (total.saturating_sub(1) / (n as u16).max(1)).max(1)
+    }
+
+    /// The PDU link `i` sends next. The first one stays once it has been
+    /// started. Data that needs a secure link waits while the link is not.
+    fn next_pdu(&self, i: usize) -> Option<usize> {
+        let q = &self.links[i].txq;
+        let secure = self.secure(i);
+        let may = |p: &TxPdu| secure || p.kind != Pdu::Secure;
+        if q.front()?.started { return may(&q[0]).then_some(0); }
+        q.iter().position(may)
+    }
+
+    /// Sends what the controller has room for, one packet from each link in turn.
     fn pump_acl(&mut self) {
-        while let Some((h, le, _)) = self.acl_txq.front() {
-            let (h, le) = (*h, *le);
-            let pool = if le && self.info.le_pkts > 0 { &mut self.le_avail } else { &mut self.acl_avail };
-            if *pool == 0 {
-                if !self.tx_blocked_logged {
-                    self.tx_blocked_logged = true;
-                    let (q, n) = (self.acl_txq.len(), self.info.acl_pkts);
-                    self.log(format!("acl tx blocked: 0/{} credits, q={}", n, q));
-                }
-                break;
-            }
+        let shares = [self.tx_share(false), self.tx_share(true)];
+        let split = self.info.le_pkts > 0;
+        let le_pool = |l: &Link| l.le && split;
+        loop {
+            let (acl, le) = (self.acl_avail, self.le_avail);
+            let ready = |l: &Link| l.state == LinkState::Up
+                && l.outstanding < shares[le_pool(l) as usize] && if le_pool(l) { le > 0 } else { acl > 0 };
+            // The next handle after the one served last, else the lowest.
+            let turn = self.tx_turn;
+            let next = (0..self.links.len()).filter(|&i| ready(&self.links[i]) && self.next_pdu(i).is_some())
+                .min_by_key(|&i| (self.links[i].handle <= turn, self.links[i].handle));
+            let Some((i, k)) = next.and_then(|i| Some((i, self.next_pdu(i)?))) else { break };
+            let pool = if le_pool(&self.links[i]) { &mut self.le_avail } else { &mut self.acl_avail };
             *pool -= 1;
+            let av = *pool;
             self.tx_blocked_logged = false;
-            let (_, _, pkt) = self.acl_txq.pop_front().unwrap();
-            if self.trace {
-                let av = if le && self.info.le_pkts > 0 { self.le_avail } else { self.acl_avail };
-                self.logs.push_back(format!("acl> h=0x{:03x} avail={} {}", h, av, hex(&pkt)));
-            }
-            if let Some(l) = self.links.iter_mut().find(|l| l.handle == h && l.state == LinkState::Up) { l.outstanding += 1; }
+            let l = &mut self.links[i];
+            let h = l.handle;
+            if k > 0 { if let Some(p) = l.txq.remove(k) { l.txq.push_front(p); } }
+            let Some(p) = l.txq.front_mut() else { break };
+            p.started = true;
+            let pkt = p.frags.pop_front();
+            if p.frags.is_empty() { l.txq.pop_front(); }
+            l.outstanding += 1;
+            self.tx_turn = h;
+            let Some(pkt) = pkt else { break };
+            if self.trace { self.logs.push_back(format!("acl> h=0x{:03x} avail={} {}", h, av, hex(&pkt))); }
             self.out.push_back(pkt);
+        }
+        if self.acl_avail == 0 && !self.tx_blocked_logged && self.tx_waiting() > 0 {
+            self.tx_blocked_logged = true;
+            let (q, n) = (self.tx_waiting(), self.info.acl_pkts);
+            self.log(format!("acl tx blocked: 0/{} credits, q={}", n, q));
         }
     }
 
@@ -985,15 +1482,29 @@ impl Host {
         let le = self.links[i].le;
         self.links[i].last_activity = self.now;
         let mut rx = core::mem::take(&mut self.links[i].rx);
-        if pb == 0b01 { rx.extend_from_slice(data); } else { rx.clear(); rx.extend_from_slice(data); }
-        let mut pdus = Vec::new();
-        while rx.len() >= 4 {
-            let l = le16(&rx, 0) as usize + 4;
-            if rx.len() < l { break; }
-            pdus.push(rx.drain(..l).collect::<Vec<u8>>());
+        if pb == 0b01 {
+            // Nothing to continue: the start was dropped or never came.
+            if rx.is_empty() { return; }
+            rx.extend_from_slice(data);
+        } else {
+            rx.clear();
+            rx.extend_from_slice(data);
         }
-        if let Some(i) = self.link_by_handle(h) { self.links[i].rx = rx; }
-        for p in pdus { self.on_l2cap(h, le, le16(&p, 2), &p[4..]); }
+        if rx.len() >= 4 {
+            let want = le16(&rx, 0) as usize + 4;
+            if want > OUR_MTU as usize + 4 {
+                // Longer than we ever allowed: skip it and its continuations.
+                self.log(format!("{}: {}-byte PDU dropped", self.links[i].addr, want - 4));
+                if !le && le16(&rx, 2) == CID_SIG && rx.len() >= 6 {
+                    let m = OUR_MTU.to_le_bytes();
+                    self.sig_raw(h, 0x01, rx[5], &[1, 0, m[0], m[1]]); // signalling MTU exceeded
+                }
+                return;
+            }
+            if rx.len() == want { return self.on_l2cap(h, le, le16(&rx, 2), &rx[4..]); }
+            if rx.len() > want { return; } // more than it announced
+        }
+        self.links[i].rx = rx;
     }
 
     fn on_l2cap(&mut self, h: u16, le: bool, cid: u16, p: &[u8]) {
@@ -1021,9 +1532,11 @@ impl Host {
             CID_SMP if le && !p.is_empty() => {
                 if p[0] == 0x01 || p[0] == 0x0b { self.send_l2cap(h, true, CID_SMP, &[0x05, 0x05]); }
             }
-            c if c >= FIRST_DYN_CID => {
-                let Some(a) = self.links.iter().find(|l| l.handle == h).map(|l| l.addr) else { return };
-                if let Some(ch) = self.chans.iter().find(|ch| ch.cid == c && ch.addr == a && ch.state == ChanState::Open) {
+            c if c >= FIRST_DYN_CID && !le => {
+                let Some(li) = self.acl_by_handle(h) else { return };
+                let (a, secure) = (self.links[li].addr, self.secure(li));
+                if let Some(ch) = self.chans.iter().find(|ch| ch.cid == c && ch.addr == a && ch.state == ChanState::Open
+                    && (secure || !self.needs_secure(a, ch.psm))) {
                     let (o, cid) = (ch.owner, ch.cid);
                     self.emit(o, Msg::Recv { cid, data: p.to_vec() });
                 }
@@ -1037,7 +1550,7 @@ impl Host {
         let mut p = vec![code, ident];
         p.extend_from_slice(&(d.len() as u16).to_le_bytes());
         p.extend_from_slice(d);
-        self.send_l2cap(h, false, CID_SIG, &p);
+        self.queue_l2cap(h, false, CID_SIG, &p, if code == 0x09 { Pdu::Echo } else { Pdu::Plain });
     }
 
     fn sig(&mut self, h: u16, code: u8, d: &[u8]) -> u8 {
@@ -1110,10 +1623,31 @@ impl Host {
                     r.extend_from_slice(&[2, 0, 0, 0]);
                     return self.sig_raw(h, 0x03, id, &r);
                 };
+                let Some(li) = self.up_link(a) else { return };
+                // Source CID outside the dynamic range, or already in use.
+                let bad = if scid < FIRST_DYN_CID { 6 } else if self.chans.iter().any(|c| c.addr == a && c.rcid == scid) { 7 } else { 0 };
+                if bad != 0 {
+                    let mut r = vec![0, 0];
+                    r.extend_from_slice(&scid.to_le_bytes());
+                    r.extend_from_slice(&[bad, 0, 0, 0]);
+                    return self.sig_raw(h, 0x03, id, &r);
+                }
+                if self.links[li].refused || (psm != PSM_SDP && !self.bonded(a) && !self.pairing(a)) {
+                    self.log(format!("{}: refusing psm 0x{:04x}: not paired", a, psm));
+                    let mut r = vec![0, 0];
+                    r.extend_from_slice(&scid.to_le_bytes());
+                    r.extend_from_slice(&[3, 0, 0, 0]); // security block
+                    return self.sig_raw(h, 0x03, id, &r);
+                }
+                if self.chans.iter().filter(|c| c.addr == a).count() >= MAX_CHANS_PER_DEVICE || self.chans.len() >= MAX_CHANS {
+                    let mut r = vec![0, 0];
+                    r.extend_from_slice(&scid.to_le_bytes());
+                    r.extend_from_slice(&[4, 0, 0, 0]); // no resources
+                    return self.sig_raw(h, 0x03, id, &r);
+                }
                 let cid = self.alloc_cid();
-                let li = self.up_link(a);
-                if psm != PSM_SDP && li.is_some_and(|li| !self.links[li].encrypted) {
-                    // Not encrypted yet: answer "pending, authentication" and secure the link first.
+                if self.needs_secure(a, psm) && !self.secure(li) {
+                    // Not secure yet: answer "pending, authentication" and secure the link first.
                     self.chans.push(Chan {
                         cid, rcid: scid, psm, addr: a, owner, req: None, state: ChanState::WaitSecurity,
                         peer_mtu: OUR_MTU, deadline: now + 10_000, ident: id,
@@ -1122,7 +1656,7 @@ impl Host {
                     r.extend_from_slice(&scid.to_le_bytes());
                     r.extend_from_slice(&[1, 0, 1, 0]);
                     self.sig_raw(h, 0x03, id, &r);
-                    self.start_security(li.unwrap());
+                    self.start_security(li);
                     return;
                 }
                 self.chans.push(Chan {
@@ -1152,6 +1686,7 @@ impl Host {
                 }
                 if st != ChanState::WaitConnRsp { return; }
                 match result {
+                    0 if dcid < FIRST_DYN_CID => self.fail_chan(ci, status::REFUSED),
                     0 => {
                         let c = &mut self.chans[ci];
                         c.rcid = dcid;
@@ -1284,8 +1819,17 @@ impl Host {
         match m {
             Msg::Connect { req, addr, psm } => {
                 let fail = |s: &mut Self, st| s.emit(owner, Msg::ConnectResult { req, status: st, cid: 0, peer_mtu: 0 });
-                if self.state != State::Ready { return fail(self, status::NOT_READY); }
+                if !self.on() { return fail(self, status::NOT_READY); }
+                if self.blocked(addr) { return fail(self, status::BLOCKED); }
                 if psm & 0x0101 != 0x0001 { return fail(self, status::BAD_REQUEST); }
+                if psm != PSM_SDP && !self.bonded(addr) && !self.pairing(addr) {
+                    // A connection never pairs by itself: that takes a PAIR request.
+                    self.log(format!("connect {} psm 0x{:04x}: not paired", addr, psm));
+                    return fail(self, status::AUTH_FAILED);
+                }
+                if self.chans.len() >= MAX_CHANS || self.chans.iter().filter(|c| c.owner == owner).count() >= MAX_CHANS_PER_CLIENT {
+                    return fail(self, status::NO_RESOURCES);
+                }
                 if self.ensure_link(addr).is_none() { return fail(self, status::REFUSED); }
                 let cid = self.alloc_cid();
                 self.chans.push(Chan {
@@ -1298,6 +1842,7 @@ impl Host {
                 let st = match self.listens.iter().find(|l| l.0 == psm) {
                     Some(l) if l.1 != owner => status::BUSY,
                     Some(_) => status::OK,
+                    None if self.listens.len() >= MAX_LISTENS || self.listens.iter().filter(|l| l.1 == owner).count() >= MAX_LISTENS_PER_CLIENT => status::NO_RESOURCES,
                     None => { self.listens.push((psm, owner)); status::OK }
                 };
                 self.result(owner, aop::LISTEN, st);
@@ -1308,9 +1853,14 @@ impl Host {
                 if data.len() > self.chans[ci].peer_mtu as usize {
                     return self.log(format!("cid 0x{:04x}: dropping {} bytes > peer mtu {}", cid, data.len(), self.chans[ci].peer_mtu));
                 }
+                let (a, psm) = (self.chans[ci].addr, self.chans[ci].psm);
+                if self.needs_secure(a, psm) && !self.up_link(a).is_some_and(|i| self.secure(i)) {
+                    return self.log(format!("cid 0x{:04x}: dropping {} bytes, the link is not secure", cid, data.len()));
+                }
                 if let Some(h) = self.chan_handle(ci) {
                     let r = self.chans[ci].rcid;
-                    self.send_l2cap(h, false, r, &data);
+                    let kind = if self.needs_secure(a, psm) { Pdu::Secure } else { Pdu::Plain };
+                    self.queue_l2cap(h, false, r, &data, kind);
                 }
             }
             Msg::Close { cid } => {
@@ -1327,40 +1877,94 @@ impl Host {
                 self.result(owner, aop::DEVICES, status::OK);
             }
             Msg::Pair { addr } => {
-                if self.state != State::Ready { return self.result(owner, aop::PAIR, status::NOT_READY); }
+                if !self.on() { return self.result(owner, aop::PAIR, status::NOT_READY); }
+                if self.blocked(addr) { return self.result(owner, aop::PAIR, status::BLOCKED); }
+                // A key that is not saved, or replaces one we have not seen, is no pairing.
+                if self.keys_unread { return self.result(owner, aop::PAIR, status::NOT_SAVED); }
+                if self.pairs.len() >= MAX_PAIRS || self.pairs.iter().filter(|p| p.0 == owner).count() >= MAX_PAIRS_PER_CLIENT { return self.result(owner, aop::PAIR, status::NO_RESOURCES); }
                 if self.ensure_link(addr).is_none() { return self.result(owner, aop::PAIR, status::REFUSED); }
-                self.pairs.push((owner, addr));
+                self.pairs.push((owner, addr, self.now + PAIR_WINDOW_MS));
                 self.advance(addr);
             }
             Msg::Remove { addr } => {
                 let had = self.keys.remove(addr);
                 if had { self.keys_dirty = true; }
-                if let Some(i) = self.up_link(addr) {
-                    let h = self.links[i].handle.to_le_bytes();
-                    self.send_cmd(op::DISCONNECT, &[h[0], h[1], 0x13]);
+                // Forgetting a device forgets that it was blocked.
+                let was_blocked = self.blocked(addr);
+                if was_blocked { self.settings.block(addr, false); self.settings_dirty = true; }
+                if self.keys_unread && !self.unsaved_removes.contains(&addr) && self.unsaved_removes.len() < MAX_UNSAVED {
+                    self.unsaved_removes.push(addr);
                 }
+                if self.settings_unread { self.unsaved_block(addr, false); }
+                self.end_pairing(addr, status::LOCAL_CLOSE);
+                if let Some(i) = self.up_link(addr) { self.drop_link(i, REASON_USER, status::LINK_LOST); }
                 self.devices.retain(|d| d.addr != addr);
-                self.result(owner, aop::REMOVE, if had { status::OK } else { status::BAD_REQUEST });
+                let st = if self.keys_unread || self.settings_unread { status::NOT_SAVED }
+                    else if had || was_blocked { status::OK } else { status::BAD_REQUEST };
+                self.result(owner, aop::REMOVE, st);
             }
             Msg::Disconnect { addr } => {
                 let st = match self.up_link(addr) {
-                    Some(i) => {
-                        let h = self.links[i].handle.to_le_bytes();
-                        self.send_cmd(op::DISCONNECT, &[h[0], h[1], 0x13]);
-                        status::OK
-                    }
+                    Some(i) => { self.drop_link(i, REASON_USER, status::LINK_LOST); status::OK }
                     None => status::BAD_REQUEST,
                 };
                 self.result(owner, aop::DISCONNECT, st);
             }
+            Msg::CancelPair { addr } => {
+                let open = self.pairing(addr);
+                self.end_pairing(addr, status::LOCAL_CLOSE);
+                if open && !self.wanted(addr) {
+                    if let Some(i) = self.up_link(addr) {
+                        if !self.secure(i) { self.drop_link(i, REASON_USER, status::LOCAL_CLOSE); }
+                    } else if let Some(l) = self.links.iter_mut().find(|l| l.addr == addr && !l.le && l.paging) {
+                        l.cancelled = true;
+                        self.send_cmd(op::CREATE_CONN_CANCEL, &addr.0);
+                    }
+                }
+                self.result(owner, aop::CANCEL_PAIR, if open { status::OK } else { status::BAD_REQUEST });
+            }
+            Msg::Block { addr, on } => {
+                let mut st = status::OK;
+                if self.blocked(addr) != on {
+                    if self.settings.block(addr, on) {
+                        self.settings_dirty = true;
+                        self.log(format!("{}: {}", addr, if on { "blocked" } else { "no longer blocked" }));
+                        if on {
+                            self.remember(addr);
+                            self.end_device(addr, REASON_USER, status::BLOCKED);
+                        }
+                    } else {
+                        st = status::NO_RESOURCES;
+                    }
+                }
+                if self.settings_unread {
+                    self.unsaved_block(addr, on);
+                    if st == status::OK { st = status::NOT_SAVED; }
+                }
+                self.result(owner, aop::BLOCK, st);
+            }
+            Msg::Power { on } if self.settings_unread => {
+                self.unsaved_power = Some(on);
+                self.result(owner, aop::POWER, status::NOT_SAVED);
+            }
+            Msg::Power { on } => {
+                self.set_power(on);
+                self.result(owner, aop::POWER, status::OK);
+            }
             Msg::Info => {
                 let i = &self.info;
-                let st = match self.state { State::Init => 0, State::Ready => 1, State::Dead => 2 };
+                let st = match self.state {
+                    State::Init if !self.waking => 0,
+                    State::Ready if self.settings.powered => 1,
+                    State::Dead => 2,
+                    _ => 3,
+                };
                 let m = Msg::InfoRsp { addr: i.addr, hci_ver: i.hci_ver, lmp_subver: i.lmp_subver, manufacturer: i.manufacturer, state: st, name: self.name.clone() };
                 self.emit(owner, m);
             }
             _ => self.result(owner, 0, status::BAD_REQUEST),
         }
+        self.sync_scan_mode();
         self.pump_cmds();
     }
 
@@ -1379,31 +1983,41 @@ impl Host {
             }
             i += 1;
         }
+        self.sync_scan_mode();
     }
 
     // ── time ───────────────────────────────────────────────────────────────
     pub fn tick(&mut self, now: u64) {
         self.now = now;
-        if let Some((o, t, _)) = &self.inflight {
+        if let Some((o, t, p)) = &self.inflight {
             if now.saturating_sub(*t) > CMD_TIMEOUT_MS {
-                let o = *o;
+                let (o, p) = (*o, p.clone());
                 self.log(format!("command 0x{:04x} timed out", o));
                 self.inflight = None;
                 self.credits = 1;
                 if self.state == State::Init { self.init_result(o, 0xff, &[]); }
+                else if p.len() >= 2 && matches!(o, op::AUTH_REQUESTED | op::SET_CONN_ENCRYPT | op::READ_ENC_KEY_SIZE) {
+                    self.security_failed(le16(&p, 0), 0x22);
+                }
             }
+        }
+        while let Some(k) = self.pairs.iter().position(|p| now >= p.2) {
+            let (o, a, _) = self.pairs.remove(k);
+            self.log(format!("{}: pairing timed out", a));
+            self.result(o, aop::PAIR, status::TIMEOUT);
         }
         let mut ci = 0;
         while ci < self.chans.len() {
             if now >= self.chans[ci].deadline {
                 let (up, out, q) = (self.links.iter().filter(|l| l.state == LinkState::Up).count(),
-                    self.links.iter().map(|l| l.outstanding as u32).sum::<u32>(), self.acl_txq.len());
+                    self.links.iter().map(|l| l.outstanding as u32).sum::<u32>(), self.tx_waiting());
                 let (hh, av, tot) = (self.links.iter().find(|l| l.addr == self.chans[ci].addr).map_or(0, |l| l.handle), self.acl_avail, self.info.acl_pkts);
                 self.log(format!("cid 0x{:04x}: timeout in {:?} h=0x{:03x} avail={}/{} outstanding={} txq={} links_up={}",
                     self.chans[ci].cid, self.chans[ci].state, hh, av, tot, out, q, up));
                 if self.acl_avail == 0 && tot > 0 && self.links.iter().all(|l| l.outstanding == 0) {
                     self.log(format!("ACL credit leak, restoring {}", tot));
                     self.acl_avail = tot;
+                    self.pump_acl();
                 }
                 self.fail_chan(ci, status::TIMEOUT);
             } else {
@@ -1424,20 +2038,34 @@ impl Host {
                 continue;
             }
             let a = l.addr;
+            if l.unsecured_at != 0 && now.saturating_sub(l.unsecured_at) > UNSECURED_MS {
+                self.links[li].unsecured_at = 0;
+                self.log(format!("{}: the link did not become secure again, disconnecting", a));
+                self.drop_link(li, REASON_AUTH, status::AUTH_FAILED);
+                li += 1;
+                continue;
+            }
+            if l.leaving_at != 0 && now.saturating_sub(l.leaving_at) > LEAVE_MS {
+                self.log(format!("{}: no answer to our disconnect", a));
+                self.link_down(li, status::LINK_LOST);
+                continue;
+            }
+            if l.sec_retry_at != 0 && now >= l.sec_retry_at { self.start_security(li); }
+            let l = &self.links[li];
             let grace = l.incoming && !l.used && self.keys.get(a).is_some();
             let limit = if grace { self.incoming_grace_ms } else { self.idle_ms };
-            let idle = l.state == LinkState::Up && !l.le && !l.auth_pending && !l.enc_pending
+            let idle = l.state == LinkState::Up && !l.le && !l.refused && !l.auth_pending && !l.enc_pending && !l.size_pending
                 && now.saturating_sub(l.last_activity.max(if grace { l.up_at } else { 0 })) > limit
                 && !self.chans.iter().any(|c| c.addr == a) && !self.pairs.iter().any(|p| p.1 == a);
             if idle {
-                let h = self.links[li].handle.to_le_bytes();
-                self.links[li].last_activity = now;
                 self.log(format!("{}: idle {} ms, disconnecting", a, limit));
-                self.send_cmd(op::DISCONNECT, &[h[0], h[1], 0x13]);
+                self.drop_link(li, REASON_USER, status::LINK_LOST);
             }
             li += 1;
         }
         self.scan_tick();
+        self.power_tick();
+        self.sync_scan_mode();
         self.pump_cmds();
         self.pump_acl();
     }

@@ -1,5 +1,7 @@
 # Range operations (lane fsrange)
 
+> **Record.** Built. Current description: [Filesystems](../servers/filesystems.md).
+
 fallocate, copy_file_range, the reflink ioctls, FIEMAP and SEEK_DATA/SEEK_HOLE
 (fscommon.md sec. 3/4, lane row 9). The pure Linux rules live in `servers/fscore/src/range.rs`
 (host-tested: `cargo test --lib range`); the VFS and the f2fs server act on the verdicts.
@@ -18,8 +20,12 @@ f2fs (`servers/f2fs`, `handle_fallocate`):
   user_blocks - valid - reserved; reserving and ordinary writes (once any reservation exists) return ENOSPC
   when valid + reserved reaches the cap. A write into a `NEW_ADDR` slot allocates the real (zeroed) block and
   consumes the reservation (i_blocks unchanged); punch/truncate refund it (`free_block(NEW_ADDR)`).
-  The checkpoint's `valid_block_count` is valid + reserved (as Linux); at mount a mismatch with the SIT
-  sum, a roll-forward or an orphan reap triggers `count_reserved_blocks` (NAT walk with `slot_span`).
+  The checkpoint's `valid_block_count` is valid + reserved (as Linux). The commit block also says that they
+  are in it, and how many (`servers/f2fs/src/resv.rs`): a mount then takes the surplus over the SIT sum as the
+  count, and roll-forward and the orphan reap adjust it. Linux and `fsck.f2fs` keep the count too, so their
+  checkpoint is trusted unless a kernel from before the mark wrote the volume last before them
+  (`resv::linux_keeps_it`). Without the mark, when it does not fit, or after a SIT repair, the mount counts with a NAT walk
+  (`count_reserved_blocks`). A release of more than is counted is logged and the next checkpoint walks first.
   `scripts/fsck-f2fs.py` counts `NEW_ADDR` in i_blocks and valid_block_count, as owner of no block.
 * PUNCH_HOLE|KEEP_SIZE frees whole blocks and zeroes the partial edge blocks; ZERO_RANGE does the
   same (a hole reads as zeros) and, without KEEP_SIZE, moves EOF to the range end. COLLAPSE/INSERT: EOPNOTSUPP.
@@ -73,6 +79,7 @@ itself (its fallocate handler checks the bits), tmpfs has none.
 Tests: vfstest (`fallocate_*`, `falloc_*`, `cfr_*`, `seek_data_hole`, `chattr_immutable`,
 `chattr_append`, `fiemap_count_cap`, `seek_sparse_1t`). Crash: `f2fscrash` (Z ops).
 Tests also: vfstest `falloc_reserve_f2fs`; f2fsorphantest phase 5 (`f2fstest fallocdur_write/verify`, power cut after fsync).
-Not done: unaligned punches / indirect-node files in `f2fscrash`, tests for inline-data inodes and
-`NEW_ADDR` slots (only Linux-formatted images contain them), `fsck.f2fs` interop of punched files,
+`f2fscrash` also reserves half of the punched ranges again (`NEW_ADDR` slots at any crash point) and keeps one of its
+rewritten files behind a hole below an indirect node; with `--linux` the crashed images go through `fsck.f2fs`.
+Not done: unaligned punches in `f2fscrash`, tests for inline-data inodes (only Linux-formatted images contain them),
 remap_range implementors, tmpfs chattr flags, a per-write (not per-open) immutable check.

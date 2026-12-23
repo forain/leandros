@@ -178,6 +178,12 @@ pub fn min_disk_bytes(root_bytes: u64) -> u64 {
     ESP_BYTES + MIB + root_bytes + MIN_HOME_BYTES + LOG_BYTES + MIB
 }
 
+/// Is the disk plugged into USB? /sys/class/block/<disk> leads to `/sys/devices/platform/usb1/...`.
+fn on_usb(name: &str) -> bool {
+    std::fs::canonicalize(format!("/sys/class/block/{}", name))
+        .map_or(false, |p| p.iter().any(|c| c.to_str().and_then(|c| c.strip_prefix("usb")).map_or(false, |b| !b.is_empty() && b.bytes().all(|x| x.is_ascii_digit()))))
+}
+
 pub fn gather(allow_removable: bool, root_bytes: u64) -> Vec<DiskInfo> {
     let names = disks::whole_disks();
     let boot = boot_root_part(&names).map(|(d, _)| d);
@@ -185,7 +191,8 @@ pub fn gather(allow_removable: bool, root_bytes: u64) -> Vec<DiskInfo> {
     let mut v = Vec::new();
     for n in &names {
         let size = disk_size(n);
-        let removable = sys_u64(n, "removable").unwrap_or(0) != 0;
+        // sysfs `removable` is 0 for a USB hard disk or SSD: what hangs on USB counts as removable here too.
+        let removable = sys_u64(n, "removable").unwrap_or(0) != 0 || on_usb(n);
         let ro = sys_u64(n, "ro").unwrap_or(0) != 0;
         let bus = bus_of(n);
         let is_boot = boot.as_deref() == Some(n.as_str());

@@ -50,6 +50,11 @@
 //!     (4-aligned), addr hi, 32-bit seq; a 64-bit fence is a second FENCE packet at addr + 4.
 //!   * TRAP: header + `INT_CONTEXT` dword (:4238), 2 dwords. NOP: header with `COUNT [29:16]` further
 //!     dwords (`sdma_v5_2_ring_insert_nop`, sdma_v5_2.c:253; navi10_sdma_pkt_open.h:4452).
+//!   * WRITE linear (`sdma_v5_2_vm_write_pte`): header (WRITE, sub 0), dst lo/hi, `COUNT = dwords - 1`
+//!     (20 bits), then the data.
+//!   * POLL_REGMEM (`sdma_v5_2_ring_emit_pipeline_sync`): header with FUNC [30:28] and MEM_POLL bit 31, addr
+//!     lo/hi, reference, mask, interval/retry count; 6 dwords, FUNC as in WAIT_REG_MEM.
+//!   * TIMESTAMP GET (sub 1) and GET_GLOBAL (sub 2): header, addr lo (8-aligned)/hi; 3 dwords, stores 64 bits.
 //!
 //! Pure: the host tests in drivers/amdgpu-tests drive it over a sparse byte map.
 
@@ -63,6 +68,9 @@ pub trait GpuMem {
     fn timestamp(&self) -> u64 { 0 }
     /// Between two polls of a WAIT_REG_MEM.
     fn relax(&mut self) {}
+    /// About `bytes` more were moved or parsed, `STEP` at most: a chance to give up the CPU. False = stop here, the job
+    /// has reached its time limit.
+    fn go_on(&mut self, _bytes: u32) -> bool { true }
     /// A PM4 opcode / SDMA op the walker only skipped (or could not size); called every time.
     fn unknown(&mut self, _sdma: bool, _op: u32) {}
 
@@ -93,7 +101,7 @@ pub enum Outcome {
     Fault { va: u64, stats: Stats },
     /// A packet that cannot be sized, runs past its IB, or has an invalid field.
     Bad { va: u64, dw: u32, stats: Stats },
-    /// More than `limit` dwords: a loop or a runaway submission.
+    /// More than `limit` dwords, or `GpuMem::go_on` said stop: a loop or a runaway submission.
     Runaway(Stats),
     /// A WAIT_REG_MEM whose condition never became true within the poll bound.
     Timeout { va: u64, stats: Stats },
@@ -167,7 +175,7 @@ pub fn run_pm4(mem: &mut dyn GpuMem, va: u64, bytes: u32, limit: u32) -> Outcome
             cur = stack[depth];
             continue;
         }
-        if st.dwords >= limit { return Outcome::Runaway(st); }
+        if st.dwords >= limit || !mem.go_on(16) { return Outcome::Runaway(st); }
         let pc = cur.pc;
         let h = rd!(pc);
         let ty = h >> 30;
@@ -196,6 +204,7 @@ pub fn run_pm4(mem: &mut dyn GpuMem, va: u64, bytes: u32, limit: u32) -> Outcome
                 let a = addr(rd!(pc + 8), rd!(pc + 12));
                 if is_mem_dst(dst_sel) {
                     for i in 0..(len - 4) as u64 {
+                        if i % 256 == 255 && !mem.go_on(STEP) { return Outcome::Runaway(st); }
                         let v = rd!(pc + 16 + i * 4);
                         wr!(if one_addr { a } else { a + i * 4 }, v);
                     }
@@ -296,8 +305,13 @@ pub const SDMA_OP_COPY: u32 = 1;
 pub const SDMA_OP_WRITE: u32 = 2;
 pub const SDMA_OP_FENCE: u32 = 5;
 pub const SDMA_OP_TRAP: u32 = 6;
+pub const SDMA_OP_POLL_REGMEM: u32 = 8;
 pub const SDMA_OP_CONST_FILL: u32 = 11;
+pub const SDMA_OP_TIMESTAMP: u32 = 13;
 pub const SDMA_SUBOP_COPY_LINEAR: u32 = 0;
+pub const SDMA_SUBOP_WRITE_LINEAR: u32 = 0;
+pub const SDMA_SUBOP_TIMESTAMP_GET: u32 = 1;
+pub const SDMA_SUBOP_TIMESTAMP_GET_GLOBAL: u32 = 2;
 
 /// `SDMA_PKT_COPY_LINEAR`: 7 dwords (`sdma_v5_2_emit_copy_buffer`), COUNT = bytes - 1.
 pub const SDMA_COPY_LINEAR_DW: u32 = 7;
@@ -310,29 +324,42 @@ pub const SDMA_TRAP_DW: u32 = 2;
 
 pub const fn sdma_hdr(op: u32, sub: u32, extra: u32) -> u32 { op | sub << 8 | extra << 16 }
 
-fn copy_bytes(mem: &mut dyn GpuMem, src: u64, dst: u64, n: u64) -> Result<(), u64> {
-    let mut buf = [0u8; 1024];
+/// Bytes a copy or fill moves between two looks at the clock (`GpuMem::go_on`).
+pub const STEP: u32 = 1024;
+
+/// Why a copy or fill ended early.
+enum Stop { Fault(u64), TooLong }
+impl Stop {
+    fn outcome(self, stats: Stats) -> Outcome {
+        match self { Stop::Fault(va) => Outcome::Fault { va, stats }, Stop::TooLong => Outcome::Runaway(stats) }
+    }
+}
+
+fn copy_bytes(mem: &mut dyn GpuMem, src: u64, dst: u64, n: u64) -> Result<(), Stop> {
+    let mut buf = [0u8; STEP as usize];
     let backwards = dst > src && dst < src + n; // overlap with the destination ahead: memmove order
     let mut done = 0u64;
     while done < n {
         let c = core::cmp::min(buf.len() as u64, n - done);
         let off = if backwards { n - done - c } else { done };
-        if !mem.read(src + off, &mut buf[..c as usize]) { return Err(src + off); }
-        if !mem.write(dst + off, &buf[..c as usize]) { return Err(dst + off); }
+        if !mem.read(src + off, &mut buf[..c as usize]) { return Err(Stop::Fault(src + off)); }
+        if !mem.write(dst + off, &buf[..c as usize]) { return Err(Stop::Fault(dst + off)); }
         done += c;
+        if !mem.go_on(c as u32) { return Err(Stop::TooLong); }
     }
     Ok(())
 }
 
-fn fill_bytes(mem: &mut dyn GpuMem, dst: u64, n: u64, pat: [u8; 4]) -> Result<(), u64> {
-    let mut buf = [0u8; 1024];
+fn fill_bytes(mem: &mut dyn GpuMem, dst: u64, n: u64, pat: [u8; 4]) -> Result<(), Stop> {
+    let mut buf = [0u8; STEP as usize];
     for (i, b) in buf.iter_mut().enumerate() { *b = pat[i % 4]; }
     let mut done = 0u64;
     while done < n {
         let c = core::cmp::min(buf.len() as u64, n - done);
-        // 1024 is a multiple of 4, so the dword pattern phase restarts cleanly.
-        if !mem.write(dst + done, &buf[..c as usize]) { return Err(dst + done); }
+        // STEP is a multiple of 4, so the dword pattern phase restarts cleanly.
+        if !mem.write(dst + done, &buf[..c as usize]) { return Err(Stop::Fault(dst + done)); }
         done += c;
+        if !mem.go_on(c as u32) { return Err(Stop::TooLong); }
     }
     Ok(())
 }
@@ -345,7 +372,7 @@ pub fn run_sdma(mem: &mut dyn GpuMem, va: u64, bytes: u32, limit: u32) -> Outcom
     macro_rules! bad { ($pc:expr, $dw:expr) => { return Outcome::Bad { va: $pc, dw: $dw, stats: st } }; }
     macro_rules! rd { ($a:expr) => { match mem.read32($a) { Some(v) => v, None => return Outcome::Fault { va: $a, stats: st } } }; }
     while pc < end {
-        if st.dwords >= limit { return Outcome::Runaway(st); }
+        if st.dwords >= limit || !mem.go_on(16) { return Outcome::Runaway(st); }
         let h = rd!(pc);
         let (op, sub) = (h & 0xFF, (h >> 8) & 0xFF);
         let len = match op {
@@ -355,6 +382,12 @@ pub fn run_sdma(mem: &mut dyn GpuMem, va: u64, bytes: u32, limit: u32) -> Outcom
             SDMA_OP_CONST_FILL if sub == 0 => SDMA_CONST_FILL_DW,
             SDMA_OP_FENCE => SDMA_FENCE_DW,
             SDMA_OP_TRAP => SDMA_TRAP_DW,
+            SDMA_OP_WRITE if sub == SDMA_SUBOP_WRITE_LINEAR => {
+                if pc + 16 > end { bad!(pc, h); }
+                4 + (rd!(pc + 12) & 0xF_FFFF) + 1
+            }
+            SDMA_OP_POLL_REGMEM if sub == 0 => 6,
+            SDMA_OP_TIMESTAMP if matches!(sub, SDMA_SUBOP_TIMESTAMP_GET | SDMA_SUBOP_TIMESTAMP_GET_GLOBAL) => 3,
             _ => { mem.unknown(true, op | sub << 8); st.unknown += 1; bad!(pc, h) }
         };
         if pc + len as u64 * 4 > end { bad!(pc, h); }
@@ -365,7 +398,7 @@ pub fn run_sdma(mem: &mut dyn GpuMem, va: u64, bytes: u32, limit: u32) -> Outcom
                 let n = (rd!(pc + 4) & 0x3F_FFFF) as u64 + 1;
                 let src = rd!(pc + 12) as u64 | (rd!(pc + 16) as u64) << 32;
                 let dst = rd!(pc + 20) as u64 | (rd!(pc + 24) as u64) << 32;
-                if let Err(a) = copy_bytes(mem, src, dst, n) { return Outcome::Fault { va: a, stats: st }; }
+                if let Err(e) = copy_bytes(mem, src, dst, n) { return e.outcome(st); }
                 st.stores += 1;
             }
             SDMA_OP_CONST_FILL => {
@@ -373,7 +406,7 @@ pub fn run_sdma(mem: &mut dyn GpuMem, va: u64, bytes: u32, limit: u32) -> Outcom
                 let dst = rd!(pc + 4) as u64 | (rd!(pc + 8) as u64) << 32;
                 let pat = rd!(pc + 12).to_le_bytes();
                 let n = (rd!(pc + 16) & 0x3F_FFFF) as u64 + 1;
-                if let Err(a) = fill_bytes(mem, dst, n, pat) { return Outcome::Fault { va: a, stats: st }; }
+                if let Err(e) = fill_bytes(mem, dst, n, pat) { return e.outcome(st); }
                 st.stores += 1;
             }
             SDMA_OP_FENCE => {
@@ -384,7 +417,34 @@ pub fn run_sdma(mem: &mut dyn GpuMem, va: u64, bytes: u32, limit: u32) -> Outcom
                 st.stores += 1;
                 st.fences += 1;
             }
-            _ => st.skipped += 1, // NOP, TRAP (the interrupt is the fence's business, not ours)
+            SDMA_OP_WRITE => {
+                let dst = rd!(pc + 4) as u64 | (rd!(pc + 8) as u64) << 32;
+                if dst & 3 != 0 { bad!(pc, h); }
+                for i in 0..(len - 4) as u64 {
+                    if i % 256 == 255 && !mem.go_on(STEP) { return Outcome::Runaway(st); }
+                    let v = rd!(pc + 16 + i * 4);
+                    let a = dst.wrapping_add(i * 4);
+                    if !mem.write32(a, v) { return Outcome::Fault { va: a, stats: st }; }
+                    st.stores += 1;
+                }
+            }
+            SDMA_OP_POLL_REGMEM if h & (1 << 31) != 0 => {
+                let a = addr(rd!(pc + 4), rd!(pc + 8));
+                let (rf, mask) = (rd!(pc + 12), rd!(pc + 16));
+                let mut met = false;
+                for _ in 0..WAIT_POLLS {
+                    match cmp((h >> 28) & 7, rd!(a) & mask, rf) { Some(true) => { met = true; break } Some(false) => mem.relax(), None => bad!(pc, h) }
+                }
+                if !met { return Outcome::Timeout { va: pc, stats: st }; }
+            }
+            SDMA_OP_TIMESTAMP => {
+                let a = rd!(pc + 4) as u64 | (rd!(pc + 8) as u64) << 32;
+                if a & 7 != 0 { bad!(pc, h); }
+                let t = mem.timestamp();
+                if !mem.write64(a, t) { return Outcome::Fault { va: a, stats: st }; }
+                st.stores += 1;
+            }
+            _ => st.skipped += 1, // a register poll (HDP flush), NOP, TRAP (the interrupt is the fence's business, not ours)
         }
         pc += len as u64 * 4;
     }

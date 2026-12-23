@@ -1,4 +1,4 @@
-abi 1.65
+abi 1.73
 slot 0 kill_sb fn(usize) offset 8
 slot 1 info fn(usize, *mut KFsInfo) offset 16
 slot 2 root fn(usize) -> u64 offset 24
@@ -70,7 +70,16 @@ slot 61 writeback fn(usize, u64, u32) -> i64 offset 496
 slot 62 flush_pages fn(usize, u64) offset 504
 slot 63 finish fn(usize) -> i32 offset 512
 slot 64 page_mkwrite fn(usize, u64, u64) -> i32 offset 520
-KFsOps size 528
+slot 65 umount_begin fn(usize) offset 528
+slot 66 stat_ino fn(usize, u64) -> u64 offset 536
+slot 67 pin_inode fn(usize, u64, u32) -> i32 offset 544
+slot 68 unpin_inode fn(usize, u64) offset 552
+slot 69 xattr_change fn(usize, u64, u32, *const u8, usize, *const u8, usize, u32, *const SetAttr)
+-> i32 offset 560
+slot 70 map_direct fn(usize, u64) offset 568
+slot 71 late_sample fn(usize, u64) -> u32 offset 576
+slot 72 late_error fn(usize, u64, *mut u32) -> i32 offset 584
+KFsOps size 592
 fscore Attr size 88
 fscore SetAttr size 48
 fscore Entry size 120
@@ -171,7 +180,7 @@ KWbPage.pgoff 8
 KWbPage.phys 16
 KWbPage.seq 24
 KWbPage.mapped 28
-KStoreOps size 304
+KStoreOps size 336
 KStoreOps.size 0
 KStoreOps._pad 4
 KStoreOps.read_cache_enabled 8
@@ -211,6 +220,10 @@ KStoreOps.oom_stall 272
 KStoreOps.fatal 280
 KStoreOps.wb_epoch 288
 KStoreOps.take_dirty_from 296
+KStoreOps.shrink_seq 304
+KStoreOps.set_size_if 312
+KStoreOps.note_grown_if 320
+KStoreOps.users 328
 KChrOps size 56
 KChrOps.size 0
 KChrOps.flags 4
@@ -224,7 +237,7 @@ KChrFd size 16
 KChrFd.open_id 0
 KChrFd._pad 4
 KChrFd.ctx 8
-KLayer size 80
+KLayer size 96
 KLayer.size 0
 KLayer.port 4
 KLayer.ops 8
@@ -236,7 +249,9 @@ KLayer.read 48
 KLayer.notify 56
 KLayer.release 64
 KLayer.real 72
-KOvlStage size 192
+KLayer.run_as 80
+KLayer.run_always 88
+KOvlStage size 200
 KOvlStage.size 0
 KOvlStage.nlayers 4
 KOvlStage.has_upper 8
@@ -244,6 +259,8 @@ KOvlStage.has_work 12
 KOvlStage.userxattr 16
 KOvlStage.want_ro 20
 KOvlStage.cx 24
+KOvlStage.redir 184
+KOvlStage.flags 192
 KPostAttrs size 280
 KPostAttrs.size 0
 KPostAttrs.valid 4

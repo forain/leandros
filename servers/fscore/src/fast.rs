@@ -27,6 +27,9 @@ pub trait FastFs: Sync {
     fn ino_of(&self, _port: u32, _file_id: u64) -> Option<u64> { None }
     /// Fill `dst` from inode `ino` for a page fault (mapping holds a pin, no descriptor).
     fn fault_page(&self, _port: u32, _ino: u64, _dst: *mut u8, _len: usize, _pos: u64) -> isize { EBADF }
+    /// [`fault_page`](Self::fault_page) that only puts the pages into the page cache: a shared mapping maps those frames and has
+    /// no use for a copy. The valid bytes; None: not supported or not possible now, the caller reads with `fault_page`.
+    fn fault_fill(&self, _port: u32, _ino: u64, _len: usize, _pos: u64) -> Option<isize> { None }
     /// Read through an open-file slot a demand-paged exec image keeps (the per-open fallback).
     fn exec_read(&self, _port: u32, _file_id: u64, _dst: *mut u8, _len: usize, _pos: u64) -> isize { EBADF }
     /// May executables / mappings be demand-paged from this filesystem at all.
@@ -43,6 +46,10 @@ pub trait FastFs: Sync {
     fn fsync_file(&self, _port: u32, _file_id: u64, _datasync: bool) -> isize { -38 }
     /// msync(MS_ASYNC) on a remote file: start write-back of its dirty pages (no fsync to the server).
     fn flush_file(&self, _port: u32, _file_id: u64) -> isize { 0 }
+    /// Reads through open-file slot `file_id` leave the access time alone (a file on a noatime mount).
+    fn set_noatime(&self, _port: u32, _file_id: u64) {}
+    /// A private mapping of the DIRECT_IO file `file_id` follows: drop its cached pages (`FileSystem::map_direct`).
+    fn map_direct(&self, _port: u32, _file_id: u64) {}
     /// Close an open-file slot (callable where sleeping is not allowed).
     fn close(&self, _port: u32, _file_id: u64) {}
     /// A stacking fs (overlay): the real file behind open-file slot `file_id` for a mapping. None: not stacking
@@ -60,23 +67,31 @@ pub trait FastFs: Sync {
     fn page_mkwrite_sleep(&self, _port: u32, _ino: u64, _pgoff: u64) -> isize { 0 }
     /// Memory-backed (no write-back): a write fault may map the fault-around neighbours writable at once.
     fn wfault_around(&self, _port: u32) -> bool { false }
-    /// A fault-around neighbour may be mapped writable without a store: only when its page is already
-    /// charged (never charge a page nobody wrote: SEEK_DATA / st_blocks / statfs must not see it).
-    fn page_wnear(&self, _port: u32, _ino: u64, _pgoff: u64) -> bool { false }
+    /// Which of the `n` (at most 64) fault-around neighbours from page `pgoff` on may be mapped writable without a store of
+    /// their own (bit 0: `pgoff`): pages that are already charged. A page of a file with a name is never charged here, SEEK_DATA,
+    /// st_blocks and statfs would show a page nobody wrote.
+    fn pages_wnear(&self, _port: u32, _ino: u64, _pgoff: u64, _n: usize) -> u64 { 0 }
     /// memfd seals of the file behind open-file slot `file_id` (None: not a seal-capable file => EINVAL).
     fn seals(&self, _port: u32, _file_id: u64) -> Option<u32> { None }
     /// `F_ADD_SEALS`: 0 or a negative errno (EINVAL: not seal-capable / unknown bit, EPERM: sealed with F_SEAL_SEAL,
-    /// EBUSY: F_SEAL_WRITE with a writable shared mapping alive).
+    /// EBUSY: F_SEAL_WRITE with a writable shared mapping alive), or [`SEALS_MORE`].
     fn add_seals(&self, _port: u32, _file_id: u64, _bits: u32) -> isize { -22 }
     /// mmap of the open file: true = refuse with EPERM (shared writable mapping of a file with F_SEAL_WRITE or
     /// F_SEAL_FUTURE_WRITE).
     fn deny_map(&self, _port: u32, _file_id: u64, _shared_write: bool) -> bool { false }
     /// memfd label of the file (for `/proc/self/exe` = "/memfd:<name> (deleted)").
     fn memfd_name(&self, _port: u32, _file_id: u64) -> Option<([u8; 32], usize)> { None }
-    fn set_memfd_name(&self, _port: u32, _file_id: u64, _name: &[u8]) {}
+    /// Name a new anonymous file and give it its first seals (memfd_create). Nothing happens to any other file.
+    fn set_memfd_name(&self, _port: u32, _file_id: u64, _name: &[u8], _seals: u32) {}
     /// A second open-file slot on the same inode with access mode `flags & 3` (exe pin of an anonymous file).
     fn dup_open(&self, _port: u32, _file_id: u64, _flags: u32, _pid: u32) -> Option<u64> { None }
 }
+
+/// The seals of the contents of a memfd: F_SEAL_SHRINK, F_SEAL_GROW, F_SEAL_WRITE and F_SEAL_FUTURE_WRITE.
+pub const SEAL_CONTENTS: u32 = 2 | 4 | 8 | 0x10;
+/// Answer of [`FastFs::add_seals`] to F_SEAL_EXEC of an executable file without all of [`SEAL_CONTENTS`]: nothing was added,
+/// ask again with those. (The caller has to look for writable mappings before F_SEAL_WRITE.)
+pub const SEALS_MORE: isize = -4103;
 
 /// Page-cache key of `(sb, ino)`: 24 bits of superblock id over 40 bits of inode number, so keys of
 /// different filesystems and inodes can never overlap. None when either does not fit (the caller
@@ -85,6 +100,9 @@ pub fn key_of(sb: SbId, ino: u64) -> Option<u64> {
     if ino >= 1u64 << 40 || sb.0 as u64 + 1 >= 1u64 << 24 { return None; }
     Some(((sb.0 as u64 + 1) << 40) | ino)
 }
+#[cfg(any(feature = "kernel", test))]
+#[cfg_attr(not(feature = "kernel"), allow(dead_code))]
+mod slots;
 #[cfg(feature = "kernel")]
 mod table;
 /// The per-boot port -> backend table and the direct-call entry points (kernel only: it is global state

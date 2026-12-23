@@ -130,10 +130,14 @@ const ADM_IDENTIFY: u8 = 0x06;
 const ADM_SET_FEATURES: u8 = 0x09;
 const ADM_GET_FEATURES: u8 = 0x0A;
 const ADM_ABORT: u8 = 0x0C;
+/// PCI command register, bus master enable.
+const PCI_CMD_BUS_MASTER: u16 = 1 << 2;
 
 const IO_FLUSH: u8 = 0x00;
 const IO_WRITE: u8 = 0x01;
 const IO_READ: u8 = 0x02;
+/// Dataset Management (ONCS bit 2); sent for a discard only.
+const IO_DSM: u8 = 0x09;
 
 const FEAT_POWER_MGMT: u32 = 0x02;
 const FEAT_NUM_QUEUES: u32 = 0x07;
@@ -235,6 +239,9 @@ static ZC_OK: AtomicBool = AtomicBool::new(true);
 static SERIAL: AtomicBool = AtomicBool::new(false);
 /// `nvme.io_timeout=<seconds>`: I/O command timeout override (0 = default).
 static IO_TIMEOUT_S: AtomicU64 = AtomicU64::new(0);
+/// `nvme.noreset=<controller>` (test only): a reset of that controller counts as failed although it stopped, so it is
+/// given up as one that hangs would be.
+static NO_RESET: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn parse_cmdline(cmdline: &str) {
     for tok in cmdline.split_ascii_whitespace() {
@@ -244,6 +251,9 @@ fn parse_cmdline(cmdline: &str) {
             "nvme.quirks=amzn" => QUIRK_AMZN.store(true, Ordering::Relaxed),
             t if t.starts_with("nvme.io_timeout=") => {
                 if let Ok(v) = t[16..].parse::<u64>() { IO_TIMEOUT_S.store(v, Ordering::Relaxed); }
+            }
+            t if t.starts_with("nvme.noreset=") => {
+                if let Ok(v) = t[13..].parse::<u64>() { NO_RESET.store(v, Ordering::Relaxed); }
             }
             // `blk.rw=` makes the controller writable; the block registry then
             // confines writes to the listed partitions (see blkdev::policy_ro).
@@ -669,8 +679,9 @@ struct Core {
     dead: AtomicBool,
     /// Bumped by every completed reset.
     gen: AtomicU32,
-    /// Bumped each time a reset saw CC.EN = 0 take effect (CSTS.RDY clear): no command of an
-    /// earlier generation can still be DMAing afterwards.
+    /// Bumped each time the controller is known to have stopped: a reset saw CC.EN = 0 take effect
+    /// (CSTS.RDY clear), or a dead controller lost bus mastering (`CtrlState::fence`). No command
+    /// queued before can still be DMAing afterwards.
     disabled: AtomicU64,
     /// Shutdown started: new I/O is refused, in-flight I/O drains.
     closing: AtomicBool,
@@ -990,6 +1001,7 @@ impl Drop for IoWindow {
 
 /// Mutable controller state: only touched with `Ctrl::st` held.
 struct CtrlState {
+    pci: PciFunction,
     regs: usize,
     stride: usize,
     admin: Queue,
@@ -1102,6 +1114,8 @@ struct Ctrl {
     rtd3e_us: u32,
     timeout_ms: u64,
     vwc: bool,
+    /// Dataset Management supported (ONCS bit 2).
+    dsm: bool,
     /// Amazon (EBS / instance-store) controller.
     amzn: bool,
     /// I/O command timeout before a controller reset.
@@ -1158,29 +1172,46 @@ impl CtrlState {
                 }
                 Err(why) => {
                     nlog!("nvme{}: controller reset failed: {}; controller marked dead", self.index, why);
-                    self.dead = true;
-                    self.can_reset = false;
-                    self.kill();
                     return r;
                 }
             }
         }
     }
 
-    /// The controller is gone: refuse everything and fail whatever waits.
+    /// The controller is gone: cut its DMA off, refuse everything and fail whatever waits. In this
+    /// order: a waiter that sees `dead` or an aborted slot must already find the fence counted.
     fn kill(&mut self) {
+        self.dead = true;
+        self.can_reset = false;
+        if !self.fence() {
+            nlog!("nvme{}: bus mastering cannot be turned off; the pages of commands in flight stay pinned", self.index);
+        }
         self.core.dead.store(true, Ordering::SeqCst);
         for q in self.ioqs { q.quiesce(); }
+    }
+
+    /// Stop the DMA of a controller that did not answer a reset: clear Bus Master Enable, as Linux does
+    /// with `pci_disable_device` when it gives a controller up. The read back is not answered before the
+    /// memory writes the function sent earlier have arrived. A function that no longer answers at all
+    /// (configuration space and registers read all-ones) is off the bus. True, and counted in
+    /// `Core::disabled`, when the controller can reach memory no more.
+    fn fence(&mut self) -> bool {
+        if self.pci.command() != 0xFFFF { self.pci.set_bus_master(false); }
+        let c = self.pci.command();
+        let stopped = if c == 0xFFFF { self.r32(REG_CSTS) == 0xFFFF_FFFF } else { c & PCI_CMD_BUS_MASTER == 0 };
+        if stopped { self.core.disabled.fetch_add(1, Ordering::SeqCst); }
+        stopped
     }
 
     /// Controller reset: refuse new commands, disable, forget every in-flight one
     /// (their owners resubmit), re-initialise the admin queue, enable, re-create the
     /// I/O queue pairs on their existing (zeroed) memory. Admin commands here go
-    /// through `submit`, so a failure never recurses.
+    /// through `submit`, so a failure never recurses. A failed reset kills the controller, before any
+    /// owner of a command in flight is woken.
     fn reset(&mut self) -> Result<(), &'static str> {
         self.core.resetting.store(true, Ordering::SeqCst);
         let r = self.reset_hw();
-        if r.is_err() { for q in self.ioqs { q.quiesce(); } }
+        if r.is_err() { self.kill(); }
         self.core.gen.fetch_add(1, Ordering::SeqCst);
         self.core.resetting.store(false, Ordering::SeqCst);
         for q in self.ioqs { q.freewait.notify(); }
@@ -1193,6 +1224,7 @@ impl CtrlState {
         if cc == 0xFFFF_FFFF { return Err("registers read all-ones"); }
         self.w32(REG_CC, cc & !CC_EN & !CC_SHN_MASK);
         if self.wait_ready(false, self.to_ms).is_err() { return Err("CSTS.RDY did not clear within CAP.TO"); }
+        if NO_RESET.load(Ordering::Relaxed) == self.index as u64 { return Err("failure injected (nvme.noreset)"); }
         self.core.disabled.fetch_add(1, Ordering::SeqCst);
         self.admin.reset_ring();
         for q in self.ioqs { q.quiesce(); }
@@ -1307,6 +1339,8 @@ impl CtrlState {
 /// One request: a read, write or flush of `len` bytes at `lba` through `ptr`.
 /// `pages` (non-null) names `len / 4096` pinned pages by physical address: the data goes there with no bounce copy.
 struct Req { op: u8, lba: u64, ptr: *mut u8, len: usize, fua: bool, pages: *const u64, err: Option<CmdErr>,
+             /// Zero-copy only: `Core::disabled` when a command was queued that never ended.
+             hung: Option<u64>,
              /// Merged write: `nsegs` `(ptr, len)` pairs in order replace `ptr` (null/0 otherwise).
              segs: *const (*const u8, usize), nsegs: usize }
 
@@ -1325,7 +1359,13 @@ unsafe fn copy_segs(segs: *const (*const u8, usize), nsegs: usize, mut off: usiz
 }
 
 /// One command's worth of a request.
-struct Chunk { r: usize, off: usize, len: usize, slot: usize, gen: u32, tries: u32, t0: u64, limit: u64, aborted: bool, done: bool }
+/// `sent`: `Core::disabled` just after the command was queued, until its completion is seen.
+#[derive(Clone, Copy)]
+struct Chunk { r: usize, off: usize, len: usize, slot: usize, gen: u32, tries: u32, t0: u64, limit: u64, aborted: bool, done: bool, sent: Option<u64> }
+
+/// Commands whose table is on the stack: a submit of no more needs no memory, and a longer one without memory for its
+/// table goes this many at a time. 512 bytes.
+const FEW_CHUNKS: usize = 8;
 
 const NO_SLOT: usize = usize::MAX;
 
@@ -1496,8 +1536,6 @@ impl Ctrl {
             Ok(()) => nlog!("nvme{}: controller reset done in {} us; aborted commands are resubmitted", self.index, us_since(t)),
             Err(why) => {
                 nlog!("nvme{}: controller reset failed: {}; controller marked dead", self.index, why);
-                st.can_reset = false;
-                st.kill();
             }
         }
     }
@@ -1506,28 +1544,51 @@ impl Ctrl {
     /// commands of at most `max_xfer`, each queued as soon as a slot is free, all
     /// completions collected in any order. Commands aborted by a controller reset
     /// are resubmitted, a command that times out is aborted and then the controller
-    /// reset. Each request's `err` carries its first failure.
+    /// reset. Each request's `err` carries its first failure. Needs no memory.
     fn exec_reqs(&self, nsid: u32, ss: usize, reqs: &mut [Req], nowait: bool) {
         let _serial = if SERIAL.load(Ordering::Relaxed) { Some(self.serial.lock()) } else { None };
         let q = self.pick_queue();
-        let page = self.page;
-        let mut ch: Vec<Chunk> = Vec::with_capacity(reqs.len());
-        for (i, r) in reqs.iter().enumerate() {
+        let t_all = sched::monotonic_ns();
+        // (bytes per command, commands) of a request.
+        let split = |r: &Req| {
             let mx = if r.pages.is_null() { self.max_xfer } else { self.max_zc };
-            let n = if r.op == IO_FLUSH || r.len == 0 { 1 } else { r.len.div_ceil(mx) };
-            for k in 0..n {
+            (mx, if r.op == IO_FLUSH || r.op == IO_DSM || r.len == 0 { 1 } else { r.len.div_ceil(mx) })
+        };
+        let idle = Chunk { r: 0, off: 0, len: 0, slot: NO_SLOT, gen: 0, tries: 0, t0: 0, limit: self.io_timeout_ns, aborted: false, done: false, sent: None };
+        let total: usize = reqs.iter().map(|r| split(r).1).sum();
+        let (mut few, mut many) = ([idle; FEW_CHUNKS], Vec::new());
+        let ch: &mut [Chunk] = if total <= FEW_CHUNKS || many.try_reserve_exact(total).is_err() { &mut few } else { many.resize(total, idle); &mut many };
+        let (mut i, mut k) = (0usize, 0usize);
+        loop {
+            let mut n = 0usize;
+            while n < ch.len() && i < reqs.len() {
+                let r = &reqs[i];
+                let (mx, cnt) = split(r);
                 let off = k * mx;
-                let len = if r.op == IO_FLUSH { 0 } else { (r.len - off).min(mx) };
-                ch.push(Chunk { r: i, off, len, slot: NO_SLOT, gen: 0, tries: 0, t0: 0, limit: self.io_timeout_ns, aborted: false, done: false });
+                ch[n] = Chunk { r: i, off, len: if r.op == IO_FLUSH || r.op == IO_DSM { 0 } else { (r.len - off).min(mx) }, ..idle };
+                n += 1;
+                k += 1;
+                if k == cnt { i += 1; k = 0; }
             }
+            if n == 0 { break; }
+            self.exec_chunks(q, nsid, ss, reqs, &mut ch[..n], nowait);
         }
+        self.max_ns.fetch_max(sched::monotonic_ns().saturating_sub(t_all), Ordering::Relaxed);
+    }
+
+    /// Run the commands `ch` of `reqs` until each has completed or failed.
+    fn exec_chunks(&self, q: &IoQ, nsid: u32, ss: usize, reqs: &mut [Req], ch: &mut [Chunk], nowait: bool) {
+        let page = self.page;
         let mut left = ch.len();
         let fail = |reqs: &mut [Req], c: &mut Chunk, e: CmdErr, left: &mut usize| {
             if reqs[c.r].err.is_none() { reqs[c.r].err = Some(e); }
+            // Kept apart from `err`: another command of the request may have failed first, with a status.
+            if let Some(d) = c.sent {
+                if self.core.disabled.load(Ordering::SeqCst) == d { reqs[c.r].hung = Some(d); }
+            }
             c.done = true;
             *left -= 1;
         };
-        let t_all = sched::monotonic_ns();
         while left > 0 {
             if self.core.dead.load(Ordering::Acquire) {
                 for c in ch.iter_mut().filter(|c| !c.done) { fail(reqs, c, CmdErr::Dead, &mut left); }
@@ -1549,6 +1610,17 @@ impl Ctrl {
                     let r = &reqs[c.r];
                     let cmd = if r.op == IO_FLUSH {
                         Cmd::new(IO_FLUSH, nsid)
+                    } else if r.op == IO_DSM {
+                        // One range (attributes 0, blocks, first block) in the slot's buffer; CDW10 = ranges - 1,
+                        // CDW11 bit 2 = deallocate.
+                        unsafe {
+                            let d = slot.data as *mut u32;
+                            d.write_volatile(0);
+                            d.add(1).write_volatile((r.len / ss) as u32);
+                            d.add(2).write_volatile(r.lba as u32);
+                            d.add(3).write_volatile((r.lba >> 32) as u32);
+                        }
+                        Cmd::new(IO_DSM, nsid).prp(slot.data_phys as u64, 0).dw(10, 0).dw(11, 1 << 2)
                     } else {
                         let (prp1, p2) = if r.pages.is_null() {
                             if r.op == IO_WRITE {
@@ -1585,6 +1657,8 @@ impl Ctrl {
                     c.gen = self.core.gen.load(Ordering::Acquire);
                     if q.queue(&self.core, s, cmd, nowait) {
                         c.slot = s;
+                        // Read after queueing: a stop counted in between only makes this too careful.
+                        c.sent = Some(self.core.disabled.load(Ordering::SeqCst));
                         c.t0 = sched::monotonic_ns();
                         c.limit = self.io_timeout_ns;
                         c.aborted = false;
@@ -1619,10 +1693,12 @@ impl Ctrl {
                         }
                         q.release(s);
                         c.slot = NO_SLOT;
+                        c.sent = None;
                         if status == 0 {
                             match op {
                                 IO_READ => { self.rd_cmds.fetch_add(1, Ordering::Relaxed); self.rd_bytes.fetch_add(c.len as u64, Ordering::Relaxed); }
                                 IO_WRITE => { self.wr_cmds.fetch_add(1, Ordering::Relaxed); self.wr_bytes.fetch_add(c.len as u64, Ordering::Relaxed); }
+                                IO_DSM => {}
                                 _ => { self.flushes.fetch_add(1, Ordering::Relaxed); }
                             }
                             c.done = true;
@@ -1672,7 +1748,6 @@ impl Ctrl {
                 self.wait_idle(q);
             }
         }
-        self.max_ns.fetch_max(sched::monotonic_ns().saturating_sub(t_all), Ordering::Relaxed);
     }
 }
 
@@ -1697,7 +1772,7 @@ impl Ns {
     }
 
     fn log_fail(&self, r: &Req) {
-        let op = match r.op { IO_WRITE => "WRITE", IO_READ => "READ", _ => "FLUSH" };
+        let op = match r.op { IO_WRITE => "WRITE", IO_READ => "READ", IO_DSM => "DISCARD", _ => "FLUSH" };
         if let Some(e) = r.err {
             self.ctrl.errors.fetch_add(1, Ordering::Relaxed);
             nlog!("{}: {} lba {} x {} failed: {}", self.name, op, r.lba, r.len / self.ss(), e);
@@ -1709,7 +1784,7 @@ impl Ns {
     fn rw(&self, write: bool, fua: bool, lba: u64, ptr: *mut u8, len: usize, nowait: bool) -> Result<(), BlkErr> {
         self.check(lba, len)?;
         let c = self.ctrl;
-        let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr, len, fua, pages: core::ptr::null(), err: None, segs: core::ptr::null(), nsegs: 0 }];
+        let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr, len, fua, pages: core::ptr::null(), err: None, hung: None, segs: core::ptr::null(), nsegs: 0 }];
         c.exec_reqs(self.nsid, self.ss(), &mut r, nowait);
         if r[0].err.is_some() { self.log_fail(&r[0]); return Err(BlkErr::Io); }
         Ok(())
@@ -1746,17 +1821,13 @@ impl BlockDevice for Ns {
         if write && c.read_only.load(Ordering::Relaxed) { return Some(Err(self.refuse_write())); }
         let len = pages.len() * 4096;
         if let Err(e) = self.check(lba, len) { return Some(Err(e)); }
-        let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr: core::ptr::null_mut(), len, fua: false, pages: pages.as_ptr(), err: None, segs: core::ptr::null(), nsegs: 0 }];
-        let epoch = c.core.disabled.load(Ordering::SeqCst);
+        let mut r = [Req { op: if write { IO_WRITE } else { IO_READ }, lba, ptr: core::ptr::null_mut(), len, fua: false, pages: pages.as_ptr(), err: None, hung: None, segs: core::ptr::null(), nsegs: 0 }];
         c.exec_reqs(self.nsid, self.ss(), &mut r, false);
-        if let Some(e) = r[0].err {
+        if r[0].err.is_some() {
             self.log_fail(&r[0]);
-            // No completion at all, and no reset has confirmed the controller stopped since the
-            // submit: it may still be writing into the caller's pages. A completion with an error
-            // status means the command is finished.
-            if matches!(e, CmdErr::Timeout | CmdErr::Dead) && c.core.disabled.load(Ordering::SeqCst) == epoch {
-                return Some(Err(BlkErr::Hung));
-            }
+            // One of the commands had no completion, and the controller is not known to have stopped since
+            // that command was queued (again): it may still be writing into the caller's pages.
+            if r[0].hung == Some(c.core.disabled.load(Ordering::SeqCst)) { return Some(Err(BlkErr::Hung)); }
             return Some(Err(BlkErr::Io));
         }
         Some(Ok(()))
@@ -1807,7 +1878,7 @@ impl BlockDevice for Ns {
                         (core::ptr::null_mut(), t.as_ptr(), t.len())
                     }
                 };
-                rq.push(Req { op: if write { IO_WRITE } else { IO_READ }, lba: r.lba, ptr, len, fua: false, pages: core::ptr::null(), err: None, segs, nsegs });
+                rq.push(Req { op: if write { IO_WRITE } else { IO_READ }, lba: r.lba, ptr, len, fua: false, pages: core::ptr::null(), err: None, hung: None, segs, nsegs });
                 idx.push(i);
             }
         }
@@ -1818,6 +1889,21 @@ impl BlockDevice for Ns {
             }
         }
         out
+    }
+    fn discard(&self, lba: u64, nsect: u32) -> Result<(), BlkErr> {
+        let c = self.ctrl;
+        if c.read_only.load(Ordering::Relaxed) { return Err(self.refuse_write()); }
+        if !c.dsm { return Err(BlkErr::Unsupported); }
+        let len = nsect as usize * self.ss();
+        self.check(lba, len)?;
+        let mut r = [Req { op: IO_DSM, lba, ptr: core::ptr::null_mut(), len, fua: false, pages: core::ptr::null(), err: None, hung: None, segs: core::ptr::null(), nsegs: 0 }];
+        c.exec_reqs(self.nsid, self.ss(), &mut r, false);
+        if r[0].err.is_some() { self.log_fail(&r[0]); return Err(BlkErr::Io); }
+        Ok(())
+    }
+    /// Deallocate is defined for every single block; a namespace's preferred granularity is only a hint.
+    fn discard_limits(&self) -> Option<crate::blockdev::DiscardLimits> {
+        self.ctrl.dsm.then_some(crate::blockdev::DiscardLimits { granularity: 1, alignment: 0, max: u32::MAX })
     }
     /// The controller's per-command limit (MDTS-bounded; grows with PRP lists).
     fn max_transfer(&self) -> usize { self.ctrl.max_xfer }
@@ -1831,7 +1917,7 @@ impl BlockDevice for Ns {
             _ => return Ok(()),
         }
         if !c.flush_logged.swap(true, Ordering::Relaxed) { nlog!("{}: first Flush command sent (VWC=1)", self.name); }
-        let mut r = [Req { op: IO_FLUSH, lba: 0, ptr: core::ptr::null_mut(), len: 0, fua: false, pages: core::ptr::null(), err: None, segs: core::ptr::null(), nsegs: 0 }];
+        let mut r = [Req { op: IO_FLUSH, lba: 0, ptr: core::ptr::null_mut(), len: 0, fua: false, pages: core::ptr::null(), err: None, hung: None, segs: core::ptr::null(), nsegs: 0 }];
         c.exec_reqs(self.nsid, self.ss(), &mut r, false);
         if r[0].err.is_some() { self.log_fail(&r[0]); return Err(BlkErr::Io); }
         Ok(())
@@ -1967,6 +2053,7 @@ fn probe(dev: &PciDevice, index: usize) {
         shut_down: AtomicBool::new(false),
     }));
     let mut st = CtrlState {
+        pci: f,
         regs,
         stride: 4usize << dstrd,
         admin,
@@ -2309,6 +2396,7 @@ fn probe(dev: &PciDevice, index: usize) {
         rtd3e_us: rtd3e,
         timeout_ms: to_ms,
         vwc,
+        dsm: oncs & 4 != 0,
         amzn,
         io_timeout_ns,
         ident,

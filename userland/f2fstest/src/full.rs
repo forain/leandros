@@ -2,7 +2,8 @@
 //!
 //! fullchurn: fill the volume holding DIR to ~98% with 1 MiB files, then churn
 //! small files (create+fsync, rename, unlink) until ENOSPC has been seen many
-//! times. Every failure must be ENOSPC (never EIO/other). Prints `ACK k` after
+//! times. Every failure must be ENOSPC (never EIO/other, nor a write that
+//! answers 0: `errno=0`). Prints `ACK k` after
 //! an fsync returned, `DEL k` / `REN k` before unlinking / renaming it, and
 //! `FULL_DONE enospc=N ops=M` at the end. fullscan prints `P <name> OK|BAD`
 //! for every s<k>/t<k> (KMIN <= k < KMAX) that exists, then `SCAN_DONE found=N` (N = P lines the guest
@@ -44,7 +45,7 @@ unsafe fn make(p: *const u8, k: u64, nb: u64) -> Result<(), u64> {
     for i in 0..nb {
         fill_block(&mut b, k, i);
         let w = write(fd, b.as_ptr(), 4096);
-        if w != 4096 { let e = if w >= 0 { ENOSPC } else { errno() }; close(fd); unlink(p); return Err(e); }
+        if w != 4096 { let e = if w > 0 { ENOSPC } else if w == 0 { 0 } else { errno() }; close(fd); unlink(p); return Err(e); }
     }
     let fe = fsync(fd);
     if fe != 0 { let e = fe; close(fd); unlink(p); return Err(e); }

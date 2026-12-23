@@ -16,6 +16,8 @@ struct Inner {
     refs: BTreeMap<usize, u32>,
     next_token: u32,
     epoch: u64,
+    /// One counter for all files (a refusal only costs a retry).
+    shrinks: u32,
 }
 
 pub struct MemStore {
@@ -26,8 +28,12 @@ pub struct MemStore {
     pub dirty_limit: core::sync::atomic::AtomicUsize,
     /// Fault injection: `copy_from` copies half and reports the rest as not copied.
     pub fail_copy_from: core::sync::atomic::AtomicBool,
+    /// What `mapped_writable` answers.
+    pub mapped_rw: core::sync::atomic::AtomicBool,
     /// Fault injection: a fatal signal is pending.
     pub fatal: core::sync::atomic::AtomicBool,
+    /// Open `critical` sections.
+    pub critical: core::sync::atomic::AtomicIsize,
     /// Fake clock: `wait` advances it by `tick_ns` (0, the default: no clock).
     pub tick_ns: core::sync::atomic::AtomicU64,
     now: core::sync::atomic::AtomicU64,
@@ -43,8 +49,8 @@ impl MemStore {
         let arena = alloc::vec![0u8; (pages + 1) * PG];
         let base = (arena.as_ptr() as usize + PG - 1) & !(PG - 1);
         MemStore { arena, base, inner: Mutex::new(Inner { files: BTreeMap::new(), used: alloc::vec![false; pages],
-            refs: BTreeMap::new(), next_token: 1, epoch: 0 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
-            fail_copy_from: Default::default(), fatal: Default::default(), tick_ns: Default::default(), now: Default::default(), scan_refused: Default::default(), stat_fills: Default::default(), stat_fill_pages: Default::default() }
+            refs: BTreeMap::new(), next_token: 1, epoch: 0, shrinks: 0 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
+            fail_copy_from: Default::default(), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), scan_refused: Default::default(), stat_fills: Default::default(), stat_fill_pages: Default::default() }
     }
     fn idx(&self, phys: usize) -> usize { (phys - self.base) / PG }
     fn unref(&self, g: &mut Inner, phys: usize) {
@@ -76,6 +82,20 @@ impl PageStore for MemStore {
     }
     fn note_size(&self, key: u64, size: u64) {
         if let Some(f) = self.inner.lock().files.get_mut(&key) { if f.size.is_some() { f.size = Some(size); } }
+    }
+    fn shrink_seq(&self, _key: u64) -> u32 { self.inner.lock().shrinks }
+    fn set_size_if(&self, key: u64, size: u64, seq: u32) -> bool {
+        let mut g = self.inner.lock();
+        if g.shrinks != seq { return false; }
+        let f = g.files.entry(key).or_insert(F { dirty_epoch: 0, size: None, pages: BTreeMap::new(), ra_next: u64::MAX, ra_win: 0 });
+        f.size = Some(f.size.map_or(size, |s| s.max(size)));
+        true
+    }
+    fn note_grown_if(&self, key: u64, size: u64, seq: u32) -> bool {
+        let mut g = self.inner.lock();
+        if g.shrinks != seq { return false; }
+        if let Some(f) = g.files.get_mut(&key) { f.size = f.size.map(|s| s.max(size)); }
+        true
     }
     fn pin_run(&self, key: u64, pg: u64, out: &mut [usize]) -> Run {
         let mut g = self.inner.lock();
@@ -169,6 +189,7 @@ impl PageStore for MemStore {
     }
     fn truncate(&self, key: u64, size: u64) {
         let mut g = self.inner.lock();
+        g.shrinks += 1;
         let mut gone = Vec::new();
         if let Some(f) = g.files.get_mut(&key) {
             if f.size.is_some() { f.size = Some(size); }
@@ -211,6 +232,13 @@ impl PageStore for MemStore {
             let lo = pos.max(ps); let hi = end.min(ps + PAGE);
             unsafe { core::ptr::copy_nonoverlapping(src.as_ptr().add((lo - pos) as usize), (p.phys + (lo - ps) as usize) as *mut u8, (hi - lo) as usize); }
         }
+    }
+    fn dirty_run(&self, key: u64, pg: u64, n: usize) -> usize {
+        for i in 0..n {
+            let ph = match self.inner.lock().files.get(&key).and_then(|f| f.pages.get(&(pg + i as u64))) { Some(p) if !p.filling => p.phys, _ => return i };
+            if !self.mark_dirty(key, pg + i as u64, ph) { return i; }
+        }
+        n
     }
     fn mark_dirty(&self, key: u64, pg: u64, phys: usize) -> bool {
         let mut g = self.inner.lock();
@@ -304,9 +332,11 @@ impl PageStore for MemStore {
         }
         self.free_pages_of(&mut g, gone);
     }
+    fn mapped_writable(&self, _: u64, _: u64) -> bool { self.mapped_rw.load(core::sync::atomic::Ordering::Relaxed) }
     fn dirty_limit(&self) -> usize { self.dirty_limit.load(core::sync::atomic::Ordering::Relaxed) }
     fn drop_file(&self, key: u64) {
         let mut g = self.inner.lock();
+        g.shrinks += 1;
         let Some(f) = g.files.remove(&key) else { return };
         let v: Vec<usize> = f.pages.values().filter(|p| !p.filling).map(|p| p.phys).collect();
         // Fills in flight must not publish into a recreated entry: they find no placeholder and free.
@@ -314,6 +344,7 @@ impl PageStore for MemStore {
     }
     fn wait(&self) { core::hint::spin_loop(); self.now.fetch_add(self.tick_ns.load(core::sync::atomic::Ordering::Relaxed), core::sync::atomic::Ordering::Relaxed); }
     fn now_ns(&self) -> u64 { self.now.load(core::sync::atomic::Ordering::Relaxed) }
+    fn critical(&self, enter: bool) { self.critical.fetch_add(if enter { 1 } else { -1 }, core::sync::atomic::Ordering::SeqCst); }
     fn fatal(&self) -> bool { self.fatal.load(core::sync::atomic::Ordering::Relaxed) }
     fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
         unsafe { core::ptr::copy_nonoverlapping(src, dst, len); } 0

@@ -1,10 +1,9 @@
-+ zig cc -target x86_64-linux-musl -O2 -static -o OUT/bin/ec2bench-x86_64 /data/mac/code/leandros-slot36/scripts/ec2bench/ec2bench.c -lpthread
-+ zig cc -target aarch64-linux-musl -O2 -static -o OUT/bin/ec2bench-aarch64 /data/mac/code/leandros-slot36/scripts/ec2bench/ec2bench.c -lpthread
++ zig cc -target x86_64-linux-musl -O2 -static -o OUT/bin/ec2bench-x86_64 REPO/scripts/ec2bench/ec2bench.c -lpthread
++ zig cc -target aarch64-linux-musl -O2 -static -o OUT/bin/ec2bench-aarch64 REPO/scripts/ec2bench/ec2bench.c -lpthread
 + aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text
 == LeandrOS AMI
 + coldsnap --region us-east-1 upload --omit-zero-blocks --workers 16 --tag Key=Project\,Value=leandros-test build/ec2-x86_64.img
 + coldsnap --region us-east-1 wait snap-DRYRUN
-+ aws ec2 create-tags --region us-east-1 --resources snap-DRYRUN --tags Key=Project\,Value=leandros-test
 + aws ec2 register-image --region us-east-1 --name ec2bench-x86_64-leandros --architecture x86_64 --boot-mode uefi --ena-support --sriov-net-support simple --virtualization-type hvm --imds-support v2.0 --root-device-name /dev/xvda --tag-specifications ResourceType=image\,Tags=\[\{Key=Project\,Value=leandros-test\}\] --block-device-mappings DeviceName=/dev/xvda\,Ebs=\{SnapshotId=snap-DRYRUN\,VolumeType=gp3\,DeleteOnTermination=true\} --query ImageId --output text
 ami: ami-DRYRUN
 + aws ec2 create-placement-group --group-name ec2bench-x86_64 --strategy cluster --tag-specifications ResourceType=placement-group\,Tags=\[\{Key=Project\,Value=leandros-test\}\]
@@ -122,13 +121,12 @@ ami: ami-DRYRUN
 + aws ec2 describe-images --owners self --filters Name=tag:Project\,Values=leandros-test --query Images\[\].ImageId --output text
 + aws ec2 describe-spot-instance-requests --filters Name=tag:Project\,Values=leandros-test Name=state\,Values=open\,active --query SpotInstanceRequests\[\].SpotInstanceRequestId --output text
 + aws ec2 describe-placement-groups --filters Name=tag:Project\,Values=leandros-test --query PlacementGroups\[\].GroupName --output text
-+ zig cc -target x86_64-linux-musl -O2 -static -o OUT/bin/ec2bench-x86_64 /data/mac/code/leandros-slot36/scripts/ec2bench/ec2bench.c -lpthread
-+ zig cc -target aarch64-linux-musl -O2 -static -o OUT/bin/ec2bench-aarch64 /data/mac/code/leandros-slot36/scripts/ec2bench/ec2bench.c -lpthread
++ zig cc -target x86_64-linux-musl -O2 -static -o OUT/bin/ec2bench-x86_64 REPO/scripts/ec2bench/ec2bench.c -lpthread
++ zig cc -target aarch64-linux-musl -O2 -static -o OUT/bin/ec2bench-aarch64 REPO/scripts/ec2bench/ec2bench.c -lpthread
 + aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query Parameter.Value --output text
 == LeandrOS AMI
 + coldsnap --region us-east-1 upload --omit-zero-blocks --workers 16 --tag Key=Project\,Value=leandros-test build/ec2-x86_64.img
 + coldsnap --region us-east-1 wait snap-DRYRUN
-+ aws ec2 create-tags --region us-east-1 --resources snap-DRYRUN --tags Key=Project\,Value=leandros-test
 + aws ec2 register-image --region us-east-1 --name ec2bench-x86_64-leandros --architecture x86_64 --boot-mode uefi --ena-support --sriov-net-support simple --virtualization-type hvm --imds-support v2.0 --root-device-name /dev/xvda --tag-specifications ResourceType=image\,Tags=\[\{Key=Project\,Value=leandros-test\}\] --block-device-mappings DeviceName=/dev/xvda\,Ebs=\{SnapshotId=snap-DRYRUN\,VolumeType=gp3\,DeleteOnTermination=true\} --query ImageId --output text
 ami: ami-DRYRUN
 + aws ec2 run-instances --image-id ami-LEANDROS --instance-type c6id.large --count 1 --key-name KEY --security-group-ids sg-DRY --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-L\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-x86_64-L\}\] --block-device-mappings DeviceName=/dev/sdf\,Ebs=\{VolumeSize=8\,VolumeType=gp3\,DeleteOnTermination=true\} --query Instances\[0\].InstanceId --output text
@@ -234,13 +232,12 @@ ami: ami-DRYRUN
 + aws ec2 describe-images --owners self --filters Name=tag:Project\,Values=leandros-test --query Images\[\].ImageId --output text
 + aws ec2 describe-spot-instance-requests --filters Name=tag:Project\,Values=leandros-test Name=state\,Values=open\,active --query SpotInstanceRequests\[\].SpotInstanceRequestId --output text
 + aws ec2 describe-placement-groups --filters Name=tag:Project\,Values=leandros-test --query PlacementGroups\[\].GroupName --output text
-+ zig cc -target x86_64-linux-musl -O2 -static -o OUT/bin/ec2bench-x86_64 /data/mac/code/leandros-slot36/scripts/ec2bench/ec2bench.c -lpthread
-+ zig cc -target aarch64-linux-musl -O2 -static -o OUT/bin/ec2bench-aarch64 /data/mac/code/leandros-slot36/scripts/ec2bench/ec2bench.c -lpthread
++ zig cc -target x86_64-linux-musl -O2 -static -o OUT/bin/ec2bench-x86_64 REPO/scripts/ec2bench/ec2bench.c -lpthread
++ zig cc -target aarch64-linux-musl -O2 -static -o OUT/bin/ec2bench-aarch64 REPO/scripts/ec2bench/ec2bench.c -lpthread
 + aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 --query Parameter.Value --output text
 == LeandrOS AMI
 + coldsnap --region us-east-1 upload --omit-zero-blocks --workers 16 --tag Key=Project\,Value=leandros-test build/ec2-aarch64.img
 + coldsnap --region us-east-1 wait snap-DRYRUN
-+ aws ec2 create-tags --region us-east-1 --resources snap-DRYRUN --tags Key=Project\,Value=leandros-test
 + aws ec2 register-image --region us-east-1 --name ec2bench-aarch64-leandros --architecture arm64 --boot-mode uefi --ena-support --sriov-net-support simple --virtualization-type hvm --imds-support v2.0 --root-device-name /dev/xvda --tag-specifications ResourceType=image\,Tags=\[\{Key=Project\,Value=leandros-test\}\] --block-device-mappings DeviceName=/dev/xvda\,Ebs=\{SnapshotId=snap-DRYRUN\,VolumeType=gp3\,DeleteOnTermination=true\} --query ImageId --output text
 ami: ami-DRYRUN
 + aws ec2 create-placement-group --group-name ec2bench-aarch64 --strategy cluster --tag-specifications ResourceType=placement-group\,Tags=\[\{Key=Project\,Value=leandros-test\}\]
@@ -358,13 +355,12 @@ ami: ami-DRYRUN
 + aws ec2 describe-images --owners self --filters Name=tag:Project\,Values=leandros-test --query Images\[\].ImageId --output text
 + aws ec2 describe-spot-instance-requests --filters Name=tag:Project\,Values=leandros-test Name=state\,Values=open\,active --query SpotInstanceRequests\[\].SpotInstanceRequestId --output text
 + aws ec2 describe-placement-groups --filters Name=tag:Project\,Values=leandros-test --query PlacementGroups\[\].GroupName --output text
-+ zig cc -target x86_64-linux-musl -O2 -static -o OUT/bin/ec2bench-x86_64 /data/mac/code/leandros-slot36/scripts/ec2bench/ec2bench.c -lpthread
-+ zig cc -target aarch64-linux-musl -O2 -static -o OUT/bin/ec2bench-aarch64 /data/mac/code/leandros-slot36/scripts/ec2bench/ec2bench.c -lpthread
++ zig cc -target x86_64-linux-musl -O2 -static -o OUT/bin/ec2bench-x86_64 REPO/scripts/ec2bench/ec2bench.c -lpthread
++ zig cc -target aarch64-linux-musl -O2 -static -o OUT/bin/ec2bench-aarch64 REPO/scripts/ec2bench/ec2bench.c -lpthread
 + aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 --query Parameter.Value --output text
 == LeandrOS AMI
 + coldsnap --region us-east-1 upload --omit-zero-blocks --workers 16 --tag Key=Project\,Value=leandros-test build/ec2-aarch64.img
 + coldsnap --region us-east-1 wait snap-DRYRUN
-+ aws ec2 create-tags --region us-east-1 --resources snap-DRYRUN --tags Key=Project\,Value=leandros-test
 + aws ec2 register-image --region us-east-1 --name ec2bench-aarch64-leandros --architecture arm64 --boot-mode uefi --ena-support --sriov-net-support simple --virtualization-type hvm --imds-support v2.0 --root-device-name /dev/xvda --tag-specifications ResourceType=image\,Tags=\[\{Key=Project\,Value=leandros-test\}\] --block-device-mappings DeviceName=/dev/xvda\,Ebs=\{SnapshotId=snap-DRYRUN\,VolumeType=gp3\,DeleteOnTermination=true\} --query ImageId --output text
 ami: ami-DRYRUN
 + aws ec2 run-instances --image-id ami-LEANDROS --instance-type c7gd.large --count 1 --key-name KEY --security-group-ids sg-DRY --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required\,HttpPutResponseHopLimit=2 --tag-specifications ResourceType=instance\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-L\}\] ResourceType=volume\,Tags=\[\{Key=Project\,Value=leandros-test\}\,\{Key=Name\,Value=ec2bench-aarch64-L\}\] --block-device-mappings DeviceName=/dev/sdf\,Ebs=\{VolumeSize=8\,VolumeType=gp3\,DeleteOnTermination=true\} --query Instances\[0\].InstanceId --output text

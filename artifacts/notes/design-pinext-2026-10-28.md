@@ -91,7 +91,7 @@ Tests:
 | Fan (RP1 PWM gpio45) | With PCIe on, the fan is set to a FIXED `level=0xAF/255` with "no thermal yet". With PCIe off, the firmware's state remains (fsel 5 on cold). 69% duty is thermally safe and only noise. | Optional follow-up lane pifanthermal: fan curve from `[thermal]` (avs) with failsafe 255 above 75 C. Not a blocker. |
 | GPIO dependence | BT (GPIO24-27 + BT_ON) and Wi-Fi (sdio2, WL_ON) are BCM2712 GPIO, not RP1. PCIe off or failed does not affect them. RP1 GPIO: VBUS (42), PHY reset (32), fan (45), power LED (44). | none |
 | Polling cost | macb, xHCI x2 and the hotplug scan are polled (`irq none (polled)`; `rp1.irq=1` stays opt-in). Every default boot now pays it. | Matrix row F measures it. If idle CPU rises by more than 2 points, flip `rp1.irq=1` first in its own trial. |
-| Routing | With a cable to the Mac's Internet Sharing, eth0 gets 192.168.2.x and may add a default route. Wi-Fi SSH to 172.16.162.184 still works (connected route). Without a cable, eth0 has no carrier and nothing changes. | Check `ip route` in row A/E. |
+| Routing | With a cable to the Mac's Internet Sharing, eth0 gets 192.168.2.x and may add a default route. Wi-Fi SSH to 192.0.2.184 still works (connected route). Without a cable, eth0 has no carrier and nothing changes. | Check `ip route` in row A/E. |
 | Boot time | Adds about 0.4 s. | none |
 | QEMU cannot test it | The rpi5 feature has no QEMU target (raspi4b has no pcie2). | Hardware matrix only. QEMU regress just proves nothing else moved. |
 
@@ -145,7 +145,7 @@ Why it is slow and risky:
 Safe procedure, today, no code:
 1. Hold the Pi lock. No other Pi lane runs; the Pi runs good 1f82dbdc (single-sector SD, `sdhci.multi` OFF).
    - Do NOT use `sdhci.multi=1` for a root write: the pisd-multi root cause is unresolved, and the root's integrity is at stake.
-2. `LEANDROS_REMOTE=pi LEANDROS_PI_HOST=172.16.162.184 python3 scripts/remote.py pi-sync --dry-run --list`: review the 45 entries (no /etc/passwd or shadow surprises, since merges are handled).
+2. `LEANDROS_REMOTE=pi LEANDROS_PI_HOST=192.0.2.184 python3 scripts/remote.py pi-sync --dry-run --list`: review the 45 entries (no /etc/passwd or shadow surprises, since merges are handled).
 3. `LEANDROS_PISYNC_BUNDLE=$((2<<20)) python3 scripts/remote.py pi-sync`. This gives about 11 bundles of 2 MiB:
    - each upload and extract finishes inside a single poll window;
    - the quadratic re-read shrinks about 10x;

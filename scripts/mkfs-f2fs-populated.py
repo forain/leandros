@@ -188,8 +188,8 @@ def _check_greetd_fresh(path):
 # mtime and ctime at these offsets (servers/f2fs INO_ATIME..INO_CTIME_NS; this
 # volume format is not Linux's). Left zero, every staged file stat'ed as
 # 1970-01-01 00:00. Files copied from the host carry their source's mtime;
-# directories and generated content the build time (SOURCE_DATE_EPOCH when
-# set, for a reproducible image).
+# directories and generated content the build time (SOURCE_DATE_EPOCH; build-all.sh
+# sets it to the commit's time, for a reproducible image).
 INO_ATIME, INO_MTIME, INO_CTIME = 36, 48, 60
 BUILD_TIME = int(os.environ.get("SOURCE_DATE_EPOCH") or __import__("time").time())
 
@@ -490,11 +490,11 @@ def main():
     bin_files = []
     bins = [
         "shell", "login", "utmpd", "greeter-launch", "hello", "aplay", "memtest", "vfstest", "permtest", "f2fstest", "tput",
-        "pthreadtest", "timertest", "vdsotest", "sigtest", "polltest", "fdmaxtest", "mqtest", "pipebw", "conloss", "ptytest", "forktest", "shmtest", "racetest", "mmapbench",
-        "waittest", "sigchldtest", "sigtest2", "jobtest", "exectest", "scmtest", "epolltest", "wakepolltest", "kvmtest", "hevcstatelesstest", "smpwaketest", "idletest", "drmsmoke", "v3dmmutest", "v3dbocnt", "gpuqtest", "evtest2", "uinputtest", "evsplit", "vttest", "venustest", "i915test", "amdfaketest",
+        "pthreadtest", "timertest", "vdsotest", "sigtest", "polltest", "abitest", "membartest", "fdmaxtest", "mqtest", "sysvtest", "pipebw", "conloss", "ptytest", "forktest", "shmtest", "racetest", "mmapbench",
+        "waittest", "sigchldtest", "sigtest2", "jobtest", "exectest", "scmtest", "epolltest", "wakepolltest", "kvmtest", "hevcstatelesstest", "smpwaketest", "idletest", "drmsmoke", "v3dmmutest", "v3dcputest", "v3dbocnt", "gpuqtest", "evtest2", "uinputtest", "evsplit", "vttest", "venustest", "i915test", "amdfaketest",
         "mount", "umount", "fstab", "lsblk", "lspci", "lsusb", "ping", "xattr",
         "meminfo", "dbusprobe", "uptrtest", "strtest", "loadkmap", "privtest", "memcpybench-musl", "sysbench", "ec2bench", "tcpresv", "tcpstream", "loshardtest", "nettest", "ip6test", "netlinktest", "nfttest", "udpselftest", "udptest", "pollnarrow", "wakelat", "listentag", "vfstag", "nettag2", "kparks", "klogpersist", "wdtd", "wdttest", "netcheck", "ec2init", "fsbench", "pcachetest",
-        "sndtest", "syscalltest", "uaccesstest", "camtest", "vdectest", "proctest", "proctest-cold.bin", "elfbsstest", "blkpgtest", "xfsrotest", "fsmodhold", "fusemini", "walktest", "blkzctest", "execdev", "chroottest", "nstest", "leakns", "procdirfdtest", "tuntest", "brtest", "cgtest", "ovltest", "ovlmknodtest", "idmaptest", "inotifytest", "captest", "devmemtest", "i2ctest", "i801test", "cdevtest", "usbfstest", "droptest", "mnttest", "seccomptest", "bpftest", "preadtest", "nvmebench", "kexectest", "memfdtest", "memfdbench", "conmontest", "exitracetest", "exitwrap", "kexec", "kmodctl", "kmodctltest", "suspendtest", "serrx", "netctl", "netctltest", "ps", "pstest", "btd", "btctl", "bttest", "bthid", "fusetest", "memfstest", "w", "users", "lastlog", "utmptest", "uevtest",
+        "sndtest", "syscalltest", "uaccesstest", "camtest", "vdectest", "proctest", "proctest-cold.bin", "elfbsstest", "blkpgtest", "xfsrotest", "fsmodhold", "fusemini", "walktest", "blkzctest", "execdev", "chroottest", "nstest", "leakns", "procdirfdtest", "tuntest", "brtest", "cgtest", "clocktest", "ovltest", "ovlmknodtest", "idmaptest", "inotifytest", "captest", "devmemtest", "i2ctest", "i801test", "cdevtest", "usbfstest", "droptest", "mnttest", "seccomptest", "bpftest", "preadtest", "nvmebench", "kexectest", "memfdtest", "memfdbench", "conmontest", "exitracetest", "exitwrap", "kexec", "kmodctl", "kmodctltest", "suspendtest", "serrx", "netctl", "netctltest", "ps", "pstest", "btd", "btctl", "bttest", "bthid", "fusetest", "memfstest", "w", "users", "lastlog", "utmptest", "uevtest",
     ]
     for b in bins:
         p = os.path.join(userland_dir, b)
@@ -732,6 +732,7 @@ def main():
     etc_files.append(("group", (
         b"root:x:0:\n"
         b"tty:x:5:\n"
+        b"disk:x:6:\n"
         b"sshd:x:22:\n"
         b"wheel:x:10:leandro\n"
         b"audio:x:29:leandro\n"
@@ -816,18 +817,9 @@ def main():
         root_files.append(("plugin.so", plugin, 0o100755))
 
     # ── K4 GL ship set (kmscube, M3) ──────────────────────────────────────────
-    # Runtime libraries for the kms_swrast GBM + GLES2 path, packed under their
-    # SONAMEs into /usr/lib (the loader resolves DT_NEEDED by soname, so no
-    # symlink support is needed — same trick as ld-musl above). The soname paths
-    # in the merged sysroot are symlinks that Python follows to the real
-    # versioned .so, so the content is stored once under the soname name.
-    gl_root = os.path.expanduser("~/code/leandros-artifacts/m3-gl-stack")
-    gl_lib_dir = f"{gl_root}/sysroot-{arch}/usr/lib"
     # Mesa (megadriver libgallium, EGL/GLES/gbm, ICDs, drirc.d) is NOT staged here any more: it arrives as the
     # mesa-leandros-* APKs of the Alpine lock (ports/alpine/world*, forain/leandros-apk) and is checked after the
     # lock is staged (search "GPU ship-set"). The GPU test tools are cross-built in-tree (ports/gputests).
-    def gl_lib(name):
-        return f"{gl_lib_dir}/{name}"
     for _smoke in ("gpuprobe", "es31test", "vkprobe", "vkquery"):
         _sp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ports", "gputests", "out", arch, _smoke)
         if os.path.exists(_sp):
@@ -835,76 +827,39 @@ def main():
         else:
             print(f"  (no /bin/{_smoke}: ports/gputests/build.sh {arch})")
     gbm_files = []
-    # libEGL/libGLESv2/libgbm/libgallium, libzstd, libstdc++, libgcc_s, libvulkan: from the locked packages.
-    for so in ("libdrm.so.2", "libexpat.so.1", "libz.so.1",
-               "libwayland-client.so.0", "libwayland-server.so.0",
-               # libwayland-egl.so.1 is dlopen()ed at runtime by wayland-sys
-               # (wayland-egl.rs egl.rs:25 tries "libwayland-egl.so.1" then
-               # ".so") the moment a client creates a WlEglSurface. cosmic-panel
-               # is the first client to use client-side Wayland-EGL; without it
-               # the panel panics ("Library libwayland-egl.so could not be
-               # loaded.") right after "Waiting for configure event".
-               "libwayland-egl.so.1", "libffi.so.8"):
-        p = gl_lib(so)
-        if os.path.exists(p):
-            usr_lib_files.append((so, p, 0o100755))
+    # The libraries (Mesa, libdrm, wayland, expat, zlib, libffi, libstdc++, ...) come from the locked packages.
     # kmscube is Alpine's package (ports/alpine/world; /bin/kmscube -> /usr/bin/kmscube below).
 
     # ── M4 input/XKB ship set (anvil compositor) ──────────────────────────────
     # anvil (ET_DYN, PT_INTERP=/lib/ld-musl-<arch>.so.1) + the wl_shm/xdg_shell
     # test client, plus anvil's input stack. Input libraries are packed under
-    # their SONAME into /usr/lib (same soname trick as the GL set: the loader
+    # their SONAME into /usr/lib (the loader
     # resolves DT_NEEDED by soname and open() follows the staged soname symlink
     # to the real versioned file). The XKB keymap data + libinput quirks form a
     # deep file tree under /usr/share, enumerated here for size accounting and
     # packed recursively further below.
-    m4_root   = os.path.expanduser(f"~/code/leandros-artifacts/m4-input-ship/{arch}")
     anvil_bin = os.path.expanduser(f"~/code/leandros-artifacts/m3-gl-stack/out/anvil-{arch}")
     wlclient  = os.path.expanduser(f"~/code/leandros-artifacts/m4-client/wlclient-{arch}")
     if os.path.exists(anvil_bin):
         bin_files.append(("anvil", anvil_bin, 0o100755))
     if os.path.exists(wlclient):
         bin_files.append(("wlclient", wlclient, 0o100755))
-    m4_lib_dir = f"{m4_root}/usr/lib"
-    # libseat.so.1 / libudev.so.1 are the two shims whose C source is tracked
-    # (ports/input-stack/shims) and built by ports/input-stack/build-shims.sh,
-    # wired into the normal build via scripts/build-all.sh. Only that fresh
-    # output is used (a missing shim is fatal for every caller, no old-blob fallback), so a
-    # tracked-source edit can never be silently absent from the image. The other libraries
-    # here (libxkbcommon, libinput, ...) are upstream C, not built from this
-    # repo, and always come from the blob.
+    # libseat.so.1 / libudev.so.1 are the two shims whose C source is tracked (ports/input-stack/shims);
+    # ports/input-stack/build-shims.sh, which scripts/build-all.sh runs, builds them. A missing one is fatal for
+    # every caller (build-all, pi-sync, dev-sync): an old copy passes a boot and breaks input or seat later.
     shim_build_dir = f"target/input-stack-sysroot/{arch}/usr/lib"
     # libxkbcommon, libinput, libevdev, libmtdev, libpixman, libdisplay-info, the XKB data and the
     # libinput quirks are Alpine packages now (ports/alpine/world).
     for so in ("libseat.so.1", "libudev.so.1"):
         built = f"{shim_build_dir}/{so}"
         if not os.path.exists(built):
-            # no silent fallback to the old m4-input-ship blob for any caller (build-all, pi-sync, dev-sync): a stale
-            # shim passes a boot and breaks input/seat later
-            sys.exit(f"mkfs: {built} missing: run ports/input-stack/build-shims.sh (or build-all.sh); "
-                     f"the old {m4_lib_dir}/{so} blob is no longer used")
+            sys.exit(f"mkfs: {built} missing: run ports/input-stack/build-shims.sh (or build-all.sh)")
         usr_lib_files.append((so, built, 0o100755))
-    # Recursively enumerate the /usr/share data tree. m4_share_files holds
-    # (image_dir_abspath, name, hostpath); m4_share_dirs holds every directory
-    # (and its ancestors down to /usr/share) that must be created. Directory
-    # inodes are registered into dir_nodes/subdirs after those are defined; the
-    # files are packed after the other add_files_to_dir calls. No symlinks exist
-    # in the staged tree (they were dereferenced when staged), so a plain walk
-    # yields only regular files.
+    # Single files of the image: m4_share_files holds (image directory, name, host path or bytes), m4_share_dirs every
+    # directory to create for them. Directory inodes are registered into dir_nodes/subdirs after those are defined;
+    # the files are packed after the other add_files_to_dir calls.
     m4_share_files = []
     m4_share_dirs  = set()
-    m4_share_src   = f"{m4_root}/usr/share"
-    if False and os.path.isdir(m4_share_src):   # XKB data + libinput quirks come from Alpine packages
-        for dirpath, _dirnames, filenames in os.walk(m4_share_src):
-            rel = os.path.relpath(dirpath, m4_root)   # e.g. usr/share/X11/xkb/symbols
-            parts = rel.split("/")
-            for i in range(2, len(parts) + 1):        # register usr/share ... down (usr already exists)
-                m4_share_dirs.add("/" + "/".join(parts[:i]))
-            image_dir = "/" + rel
-            for fn in sorted(filenames):
-                hp = os.path.join(dirpath, fn)
-                if os.path.isfile(hp):
-                    m4_share_files.append((image_dir, fn, hp))
 
     # ── /sys ─────────────────────────────────────────────────────────────────
     #
@@ -918,13 +873,13 @@ def main():
     # ── M2 Venus ship set (Mesa's virtio Vulkan ICD + the vktest smoke test) ──
     # Sourced from the venus-lane stage dir directly rather than by copying into
     # the m3-gl-stack sysroot. Every ship set above already reads from the stage
-    # dir of the lane that produced it (m3-gl-stack, m4-input-ship, m4-client,
+    # dir of the lane that produced it (m3-gl-stack, m4-client,
     # m5-session-*), so a venus_root of its own is the established shape; folding
     # these into another lane's sysroot would mutate an artifact tree this script
     # does not own and lose the file whenever that sysroot is rebuilt.
     #
     # libvulkan_virtio.so's DT_NEEDED closure is libz.so.1, libdrm.so.2,
-    # libwayland-client.so.0, libexpat.so.1 (all in the GL loop above),
+    # libwayland-client.so.0, libexpat.so.1 (all from the locked packages),
     # libdisplay-info.so.3 (the M4 input loop) and libc.so — i.e. nothing new to
     # stage. There is deliberately NO Khronos loader on LeandrOS, so the ICD is
     # never resolved through DT_NEEDED; vktest dlopen()s it by absolute path and
@@ -945,7 +900,7 @@ def main():
         bin_files.append(("vkswap", _vkswap, 0o100755))
     # vkwl — M4: the same swapchain, but on a real Wayland surface handed to
     # cosmic-comp instead of a headless one. Its DT_NEEDED closure is libc.so
-    # plus libwayland-client.so.0, both already packed by the GL loop above,
+    # plus libwayland-client.so.0, both in the image already,
     # because it is built with the m3-gl-stack musl toolchain that produced
     # wlclient rather than in the Alpine container the rest of venus-lane uses.
     _vkwl = f"{venus_root}/usr/bin/vkwl"
@@ -1001,7 +956,7 @@ def main():
     # kernel's nv_get_firmware reads it (drivers/nvidia/src/fw.rs). Taken from
     # the OpenRM cache that ports/openrm/fetch.sh fills ($OPENRM_CACHE, default
     # ~/.cache/leandros/openrm); NVIDIA-redistributable but never committed.
-    # Absent cache -> silently skipped. ga10x covers GA10x/AD10x (RTX 30/40),
+    # build-all.sh fills the cache; without it the image has no firmware, and LEANDROS_IMAGE_STRICT=1 stops. ga10x covers GA10x/AD10x (RTX 30/40),
     # tu10x Turing + GA100.
     if arch == "x86_64":
         _orm_ver = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ports", "openrm", "version.sh")
@@ -1021,6 +976,8 @@ def main():
                         m4_share_dirs.add(d)
                     m4_share_files.append((_fw_dir, _fw, _p))
                     print(f"  NVIDIA firmware: {_fw_dir}/{_fw} ({os.path.getsize(_p)} bytes)")
+                else:
+                    print(f"WARNING: no NVIDIA firmware {_fw} in the image ({_p} is missing: ports/openrm/fetch.sh firmware)")
 
     # The boot-time network self-test (net.test=1 on the kernel command line:
     # init runs /bin/net-autotest, which runs /bin/netcheck).
@@ -1130,7 +1087,7 @@ def main():
                 except Exception:
                     _rev = "unknown"
                 _info = _tf.NamedTemporaryFile("w", suffix=".info", delete=False)
-                _info.write(f"{_rev} {_tm.strftime('%Y-%m-%dT%H:%M:%S')} flashed\n")
+                _info.write(f"{_rev} {_tm.strftime('%Y-%m-%dT%H:%M:%S', _tm.gmtime(BUILD_TIME))} flashed\n")
                 _info.close()
                 for _slot in ("good", "trial"):
                     _d = f"/boot/pi/{_slot}"
@@ -1181,7 +1138,7 @@ def main():
                 hp = os.path.join(dirpath, fn)
                 if not os.path.isfile(hp):
                     continue
-                if fn in ("busd", "dbus-run-session", "leandros-sysbus", "busctl", "pkcon", "leandros-pk-helper"):  # must be executable
+                if fn in ("busd", "dbus-run-session", "leandros-sysbus", "busctl", "pkcon", "leandros-pk-helper", "polkit-agent-helper-1"):  # must be executable
                     m5_exec_files.append((image_dir, fn, hp))
                 else:                                       # session.conf etc. = data
                     m4_share_files.append((image_dir, fn, hp))
@@ -1544,24 +1501,10 @@ def main():
         m4_share_files.append(("/usr/share/cosmic/com.system76.CosmicPanel.Panel/v1", "plugins_wings",
                                "ports/cosmic-applets-panel/panel_plugins_wings"))
 
-    # leandros-applet — a minimal dependency-free wl_shm xdg_toplevel panel applet.
-    # cosmic-panel refuses to render its bar with no applet content (render()
-    # early-returns while actual_size<=20), and the real cosmic applets pull
-    # tokio+zbus+system services (timedate1/logind/upower) absent on LeandrOS. This
-    # tiny client draws one solid block so the panel has real content and commits
-    # frame 0. It is spawned by cosmic-panel via the desktop file staged into
-    # /usr/share/applications (m6-session-data/shared) whose stem matches the panel
-    # config's center applet name (com.system76.CosmicAppletTime). Pure-Rust wayland
-    # backend => only ld-musl at runtime.
-    m7w_applet = os.path.expanduser(
-        f"~/code/leandros-artifacts/m7w-applet/out/leandros-applet-{arch}")
-    if os.path.exists(m7w_applet):
-        bin_files.append(("leandros-applet", m7w_applet, 0o100755))
-
     # wl-globals — M9 Stage 0a instrument. Dumps the wl_registry of EVERY
     # wayland-* socket in $XDG_RUNTIME_DIR and exits, ignoring the environment
     # (so it reaches cosmic-comp, not the panel's embedded server that
-    # leandros-applet is handed via WAYLAND_SOCKET). Measurement only; nothing
+    # an applet is handed via WAYLAND_SOCKET). Measurement only; nothing
     # in the session depends on it.
     m9_wlglobals = os.path.expanduser(
         f"~/code/leandros-artifacts/m9-wlglobals/out/wl-globals-{arch}")
@@ -1661,6 +1604,7 @@ def main():
                                       ("/etc/pam.d",  "leandros-fprint", "../../pam-rundir/data/leandros-fprint"),
                                       ("/etc/pam.d",  "sudo",        "../../pam-rundir/data/sudo"),
                                       ("/etc/pam.d",  "sudo-i",      "../../pam-rundir/data/sudo-i"),
+                                      ("/etc/pam.d",  "leandros-packages", "../../pam-rundir/data/leandros-packages"),
                                       ("/etc/pam.d",  "su",          "../../pam-rundir/data/su"),
                                       ("/etc/pam.d",  "su-l",        "../../pam-rundir/data/su-l"),
                                       ("/etc",        "profile",     "profile"),
@@ -1806,10 +1750,20 @@ def main():
     if os.path.exists(p):
         bin_files.append(("killmt", p, 0o100755))
 
+    # mountopt: mount(8) options, fstab entries and the flags in /proc/self/mountinfo.
+    p = f"userland/mountopt/target/{_musl_triple}/release/mountopt"
+    if os.path.exists(p):
+        bin_files.append(("mountopt", p, 0o100755))
+
     # mmapfixrace: MAP_FIXED over a big range must not expose a hole to a sibling mmap.
     p = f"userland/mmapfixrace/target/{_musl_triple}/release/mmapfixrace"
     if os.path.exists(p):
         bin_files.append(("mmapfixrace", p, 0o100755))
+
+    # nfstest: the NFS client against a server of its own; build-all.sh sets the variable with CONFIG_NFS_FS=y.
+    p = f"userland/nfstest/target/{_musl_triple}/release/nfstest"
+    if os.environ.get("LEANDROS_NFSTEST") == "1" and os.path.exists(p):
+        bin_files.append(("nfstest", p, 0o100755))
 
     # tlbreuse: use-after-unmap / TLB shootdown reuse test (lane tlbreuse).
     p = f"userland/tlbreuse/target/{_musl_triple}/release/tlbreuse"
@@ -1820,6 +1774,11 @@ def main():
     p = f"userland/futextest/target/{_musl_triple}/release/futextest"
     if os.path.exists(p):
         bin_files.append(("futextest", p, 0o100755))
+
+    # pkttest: AF_PACKET sockets on a veth pair.
+    p = f"userland/pkttest/target/{_musl_triple}/release/pkttest"
+    if os.path.exists(p):
+        bin_files.append(("pkttest", p, 0o100755))
 
     # schedstress: scheduler stress (lane percpu) -- lost wakes, stop/cont,
     # group exit, MT fork, non-leader exec, fairness, reaping storm.
@@ -1852,6 +1811,11 @@ def main():
     p = f"userland/fpostest/target/{_musl_triple}/release/fpostest"
     if os.path.exists(p):
         bin_files.append(("fpostest", p, 0o100755))
+
+    # sockrace: a socket closed by one thread while another is inside a call on it.
+    p = f"userland/sockrace/target/{_musl_triple}/release/sockrace"
+    if os.path.exists(p):
+        bin_files.append(("sockrace", p, 0o100755))
 
     # blanktest: inside a Wayland session, powers every output off and checks
     # that frame callbacks keep coming (and a window mapped while off gets its
@@ -1932,6 +1896,20 @@ def main():
                 else:
                     m4_share_files.append(("/etc/service/" + _svc, _fn, os.path.join(_sd, _fn)))
 
+    # udevd, udisks2, gvfs (ports/udev): our rules, the start wrapper, the bus activation files that use it, and the real libudev.
+    _ud = "ports/udev"
+    for _sub, _dest in (("rules.d", "/etc/udev/rules.d"), ("udisks2", "/etc/udisks2"), ("system-services", "/usr/local/share/dbus-1/system-services"),
+                        ("services", "/usr/local/share/dbus-1/services")):
+        _parts = _dest.split("/")[1:]
+        m4_share_dirs.update("/" + "/".join(_parts[:i + 1]) for i in range(len(_parts)))
+        for _fn in sorted(os.listdir(os.path.join(_ud, _sub))):
+            m4_share_files.append((_dest, _fn, os.path.join(_ud, _sub, _fn)))
+    m5_exec_files.append(("/usr/libexec", "udev-env", os.path.join(_ud, "udev-env")))
+    import alpinepkgs as _ap
+    for _dest, _h in _ap.lk.private_files(arch):
+        m4_share_dirs.add(os.path.dirname(_dest))
+        m4_share_files.append((os.path.dirname(_dest), os.path.basename(_dest), _h))
+
     # System bus (lane fp-bus, ports/dbus/system-pkg): activation services + policy for the self-test names and the
     # leandros-sysbus PolicyKit1 facade, and the guest self-test script (runtests suite `sysbus`).
     _sb_root = "ports/dbus/system-pkg"
@@ -1976,6 +1954,9 @@ def main():
             m5_exec_files.append(("/usr/sbin", _n, _kmod_host))
     m4_share_dirs.add("/usr/sbin")
     m5_exec_files.append(("/usr/sbin", "shadowfix", p))
+    # fprint-login: turns the fingerprint line of /etc/pam.d/leandros-fprint on or off.
+    m5_exec_files.append(("/usr/sbin", "fprint-login", os.path.normpath(os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "ports", "pam-rundir", "data", "fprint-login"))))
 
     # leandros-install: the installer backend (userland/leandros-install),
     # run as root (the GUI goes through sudo): list disks, install to one.
@@ -2925,7 +2906,8 @@ def main():
         if not same:
             _sh["diff"] += 1
             if _deny.search(n):
-                sys.exit(f"apk-shadow: {d}/{n} differs from the Alpine package {e['pkg']}'s copy")
+                sys.exit(f"apk-shadow: {d}/{n} differs from the Alpine package {e['pkg']}'s copy ({h}): the port that staged it "
+                         "was built with another version of the package; delete its out/ tree and build again")
         return True
     for _d, _lst in (("/bin", bin_files), ("/lib", lib_files), ("/usr/lib", usr_lib_files),
                      ("/usr/lib/gbm", gbm_files), ("/", root_files), ("/etc", etc_files)):
@@ -3343,10 +3325,8 @@ def main():
         m5_exec_by_ino = {}
         for image_dir, name, hostpath in m5_exec_files:
             ino = _path_to_ino[image_dir]
-            # leandros-pk-helper is the set-user-ID-root half of the PackageKit
-            # facade (ports/sysbus): it authorises the real uid itself.
-            m5_exec_by_ino.setdefault(ino, []).append(
-                (name, hostpath, 0o104755 if name == "leandros-pk-helper" else 0o100755))
+            # None is set-user-ID: sudo starts leandros-pk-helper as root (ports/sysbus).
+            m5_exec_by_ino.setdefault(ino, []).append((name, hostpath, 0o100755))
         for ino in sorted(m5_exec_by_ino):
             add_files_to_dir(ino, m5_exec_by_ino[ino])
 

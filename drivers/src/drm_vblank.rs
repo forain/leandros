@@ -35,7 +35,7 @@ use ::core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use sched::ksync::KSpinLock;
 
-use crate::drm_device_interface::{ext_event_cancel, ext_event_complete_typed, ext_event_new_vbl, vblank_now, DRM_EVENT_CRTC_SEQUENCE, DRM_EVENT_VBLANK};
+use crate::drm_device_interface::{ext_event_cancel, ext_event_complete_typed, ext_event_new_vbl, nap_end, vblank_now, wait_interrupted, DRM_EVENT_CRTC_SEQUENCE, DRM_EVENT_VBLANK};
 use crate::DriverError;
 
 const EBUSY: i32 = 16;
@@ -259,15 +259,16 @@ extern "C" fn fire(ctx: usize) {
 /// EBUSY after `timeout_ns`, EINTR on a signal.
 pub fn wait(c: usize, target: u32, timeout_ns: u64) -> Result<(u32, u64), DriverError> {
     let deadline = sched::monotonic_ns().saturating_add(timeout_ns);
+    let _stay = sched::ksync::must_finish(); // counted while it waits; a kill, stop or freeze ends the wait
     WAITERS[c].fetch_add(1, Ordering::AcqRel);
     let r = loop {
         let (cur, ts) = now(c);
         if passed(cur, target) { break Ok((cur, ts)); }
         if sched::monotonic_ns() >= deadline { break Err(DriverError::Errno(EBUSY)); }
-        if sched::has_deliverable_signal() { break Err(DriverError::Errno(EINTR)); }
-        sched::block_on_poll_prepare_masked(deadline, tag(c));
+        if wait_interrupted() { break Err(DriverError::Errno(EINTR)); }
+        sched::block_on_poll_prepare_masked(nap_end(deadline), tag(c));
         let (c2, _) = now(c);
-        if passed(c2, target) || sched::monotonic_ns() >= deadline || sched::has_deliverable_signal() {
+        if passed(c2, target) || sched::monotonic_ns() >= deadline || wait_interrupted() {
             sched::block_on_poll_cancel();
             continue;
         }

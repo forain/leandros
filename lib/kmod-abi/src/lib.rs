@@ -3,7 +3,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub const KMOD_MAGIC: [u8; 8] = *b"LKMOD\0\0\x01";
-pub const KMOD_ABI_VERSION: u32 = 2;
+pub const KMOD_ABI_VERSION: u32 = 3;
 
 pub const EM_X86_64: u32 = 62;
 pub const EM_AARCH64: u32 = 183;
@@ -463,7 +463,7 @@ pub mod input;
 pub mod plat;
 pub mod thermal;
 pub mod powercap;
-pub use blk::{KBlkDesc, KBlkOps, KBlkPages, KBLK_NOZC, KBLK_OPS_V0_SIZE};
+pub use blk::{KBlkDesc, KBLKF_LBS512, KBLKF_SPECIAL, KBlkDiscardLimits, KBlkOps, KBlkPages, KBLK_DESC_V0_SIZE, KBLK_NOZC, KBLK_OPS_V0_SIZE};
 pub use plat::{KDmaQuiesceFn, KHdmiSink, KPlatDev, KPlatProbeFn, KPlatReg};
 
 /// Export-table entry; `name` is NUL-terminated.
@@ -604,9 +604,13 @@ pub mod sys {
         pub fn kapi_dma_sync(va: usize, len: usize, dir: u32);
         pub fn kapi_dma_coherent() -> bool;
         pub fn kapi_mutex_new(name: *const u8, len: usize) -> usize;
+        /// Nobody holds the mutex or waits for it.
+        pub fn kapi_mutex_free(h: usize);
         pub fn kapi_mutex_lock(h: usize);
         pub fn kapi_mutex_unlock(h: usize);
         pub fn kapi_mutex_trylock(h: usize) -> bool;
+        /// Like `kapi_mutex_lock`, but a kill of the caller ends the wait: false, not locked.
+        pub fn kapi_mutex_lock_killable(h: usize) -> bool;
         pub fn kapi_sem_new(n: u32) -> usize;
         pub fn kapi_sem_down_timeout(h: usize, ns: u64) -> bool;
         pub fn kapi_sem_up(h: usize);
@@ -671,10 +675,14 @@ pub mod sys {
         pub fn kapi_backlight_register(owner: super::KmodId, get: Option<super::KBlGetFn>, set: Option<super::KBlSetFn>, ctx: usize) -> i32;
         pub fn kapi_page_ref_many(frames: *const usize, n: usize);
         pub fn kapi_page_free_pinned(phys: u64, order: u32) -> bool;
+        pub fn kapi_gpu_pages_alloc(order: u32) -> u64;
+        pub fn kapi_gpu_pages_charge(phys: u64, pages: usize) -> bool;
+        pub fn kapi_gpu_pages_zero(phys: u64, len: usize);
         pub fn kapi_mem_info(out: *mut u64);
         pub fn kapi_irq_save() -> u64;
         pub fn kapi_irq_restore(flags: u64);
         pub fn kapi_drm_hotplug(minor: u8);
+        pub fn kapi_drm_link_bad(idx: u32);
         pub fn kapi_drm_any_master() -> bool;
         pub fn kapi_ext_present_stats(out: *mut u64);
         pub fn kapi_tmpfs_census(out: *mut u64) -> bool;
@@ -697,6 +705,10 @@ pub mod sys {
         pub fn kapi_kvm_tgid_of(pid: u32) -> u32;
         pub fn kapi_kvm_preempt_check();
         pub fn kapi_kvm_has_signal() -> bool;
+        /// The clock without the corrections of adjtimex (x86_64 only).
+        pub fn kapi_kvm_monotonic_raw_ns() -> u64;
+        pub fn kapi_kvm_fatal_signal() -> bool;
+        pub fn kapi_kvm_must_finish(on: bool);
         pub fn kapi_kvm_cpu_id() -> usize;
         pub fn kapi_kvm_set_vcpu_mode(in_guest: bool);
         pub fn kapi_kvm_block_prepare(deadline_ns: u64, tag: u64);
@@ -704,10 +716,11 @@ pub mod sys {
         pub fn kapi_kvm_block_cancel();
         pub fn kapi_kvm_wake_tagged(tag: u64);
         pub fn kapi_kvm_yield_now(reason: *const u8, len: usize);
-        pub fn kapi_kvm_prefault(hva: usize);
+        pub fn kapi_kvm_prefault(hva: usize, write: bool) -> bool;
         pub fn kapi_kvm_irq_save() -> usize;
         pub fn kapi_kvm_irq_restore(flags: usize);
         pub fn kapi_kvm_as_root(root: *mut usize) -> bool;
+        pub fn kapi_kvm_as_id(id: *mut u64) -> bool;
         pub fn kapi_kvm_pin_user_page_with(owner: super::KmodId, hva: usize, write: bool, mte_check: bool, cb: extern "C" fn(*mut u8, usize) -> u8, ctx: *mut u8) -> i32;
         pub fn kapi_kvm_map_shared(owner: super::KmodId, virt: usize, len: usize, fixed: bool, place: u32, frames: *const usize, n: usize, prot: usize, at: *mut usize) -> u32;
         #[cfg(target_arch = "aarch64")]
@@ -736,6 +749,8 @@ pub mod sys {
         pub fn kapi_kvm_x86_ibpb(owner: super::KmodId, op: u32, arg: u64) -> u64;
         #[cfg(target_arch = "x86_64")]
         pub fn kapi_kvm_x86_arm_deadline(ns: u64);
+        #[cfg(target_arch = "x86_64")]
+        pub fn kapi_kvm_x86_tsc_coherent() -> bool;
         #[cfg(target_arch = "x86_64")]
         pub fn kapi_kvm_x86_kick(cpu: usize);
         #[cfg(target_arch = "x86_64")]
@@ -818,6 +833,7 @@ pub mod sys {
         pub fn kapi_sleep_forbidden_reason(buf: *mut u8, cap: usize) -> isize;
         pub fn kapi_phys_end() -> u64;
         pub fn kapi_max_order() -> u32;
+        pub fn kapi_page_reclaim_below(want: usize, limit: u64) -> usize;
         pub fn kapi_kva_in_window(va: usize) -> bool;
         pub fn kapi_kva_stats(out: *mut u64);
         pub fn kapi_atomic_alloc(size: usize, align: usize) -> *mut u8;

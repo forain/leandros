@@ -3,7 +3,7 @@
 set -e; cd /tmp/tkipap; MODE=${1:-mixed}
 iw dev ap0 info >/dev/null 2>&1 || iw phy phy0 interface add ap0 type __ap
 nmcli dev set ap0 managed no 2>/dev/null || true
-ip link set ap0 down; ip link set ap0 address ca:94:02:15:57:ef
+ip link set ap0 down; ip link set ap0 address 02:00:00:00:10:19
 ip addr flush dev ap0; ip addr add 10.77.0.1/24 dev ap0
 CH=$(iw dev wlan0 info | awk '/channel/{print $2}')
 umask 077

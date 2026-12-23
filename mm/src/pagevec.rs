@@ -23,22 +23,39 @@ use alloc::vec::Vec;
 use core::ops::{Index, IndexMut};
 
 const CHUNK: usize = 512;
+/// Passing over this many untouched chunks costs about as much as unmapping one page.
+pub const EMPTY_PER_PAGE: usize = 32;
 
 static ZERO: usize = 0;
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct PageVec {
     len: usize,
     /// `chunks[c][j]` is slot `c * CHUNK + j`; slots past a chunk's length
     /// (including every slot of an empty chunk) read as 0.
     chunks: Vec<Vec<usize>>,
+    /// Slots the chunks have memory for, all together.
+    room: usize,
+}
+
+impl Clone for PageVec {
+    fn clone(&self) -> Self {
+        let chunks = self.chunks.clone();
+        let room = chunks.iter().map(|c| c.capacity()).sum();
+        PageVec { len: self.len, chunks, room }
+    }
 }
 
 impl PageVec {
-    pub const fn new() -> Self { PageVec { len: 0, chunks: Vec::new() } }
+    pub const fn new() -> Self { PageVec { len: 0, chunks: Vec::new(), room: 0 } }
 
     #[inline]
     pub fn len(&self) -> usize { self.len }
+
+    /// Kernel memory this table takes, in bytes: the directory, which grows with the span, and the chunks.
+    pub fn bytes(&self) -> usize {
+        self.chunks.capacity() * core::mem::size_of::<Vec<usize>>() + self.room * core::mem::size_of::<usize>()
+    }
 
     #[inline]
     pub fn is_empty(&self) -> bool { self.len == 0 }
@@ -62,7 +79,9 @@ impl PageVec {
                 c.truncate(n % CHUNK);
             }
         }
-        self.chunks.resize_with((n + CHUNK - 1) / CHUNK, Vec::new);
+        let want = (n + CHUNK - 1) / CHUNK;
+        if want < self.chunks.len() { self.room -= self.chunks[want..].iter().map(|c| c.capacity()).sum::<usize>(); }
+        self.chunks.resize_with(want, Vec::new);
         self.len = n;
     }
 
@@ -80,7 +99,11 @@ impl PageVec {
             let j = i % CHUNK;
             let take = (CHUNK - j).min(end - i);
             let c = &mut self.chunks[ci];
-            if c.len() < j + take { c.resize(j + take, 0); }
+            if c.len() < j + take {
+                let had = c.capacity();
+                c.resize(j + take, 0);
+                self.room += c.capacity() - had;
+            }
             for k in 0..take { c[j + k] = base + (i + k - start) * 4096; }
             i += take;
         }
@@ -103,6 +126,49 @@ impl PageVec {
         self.chunks.iter().enumerate().skip(start / CHUNK)
             .flat_map(|(ci, c)| c.iter().enumerate().map(move |(j, &p)| (ci * CHUNK + j, p)))
             .filter(move |&(i, p)| p != 0 && i >= start)
+    }
+
+    /// Take the frames of slots `[from, to)` out of the table, passing each to `f`, at most `max` of them; `max` also bounds the
+    /// empty chunks passed over ([`EMPTY_PER_PAGE`] of them count as one frame). `Some(i)`: stopped early, go on at slot `i`.
+    pub fn take_range(&mut self, from: usize, to: usize, max: usize, mut f: impl FnMut(usize, usize)) -> Option<usize> {
+        let to = to.min(self.len);
+        let (mut i, mut taken, mut chunks) = (from, 0usize, 0usize);
+        while i < to {
+            if chunks >= max.saturating_mul(EMPTY_PER_PAGE) { return Some(i); }
+            chunks += 1;
+            let (base, j0) = (i - i % CHUNK, i % CHUNK);
+            let stop = CHUNK.min(to - base);
+            let c = &mut self.chunks[base / CHUNK];
+            for j in j0..stop.min(c.len()) {
+                if c[j] == 0 { continue; }
+                if taken == max { return Some(base + j); }
+                f(base + j, core::mem::replace(&mut c[j], 0));
+                taken += 1;
+            }
+            i = base + stop;
+        }
+        None
+    }
+
+    /// Where the last part of `[from, to)` begins that holds at most `max` frames (and as few empty chunks as [`take_range`](Self::take_range)
+    /// allows for that many), at the edge of a chunk. `None`: all of it does.
+    pub fn last_part(&self, from: usize, to: usize, max: usize) -> Option<usize> {
+        let (mut stop, mut n, mut chunks) = (to.min(self.len), 0usize, 0usize);
+        while stop > from {
+            let base = (stop - 1) / CHUNK * CHUNK;
+            let c = &self.chunks[base / CHUNK];
+            let lo = from.max(base) - base;
+            n += c.get(lo..(stop - base).min(c.len())).map_or(0, |s| s.iter().filter(|&&p| p != 0).count());
+            chunks += 1;
+            if n > max || chunks > max.saturating_mul(EMPTY_PER_PAGE) { return Some(stop).filter(|&s| s < to.min(self.len)); }
+            stop = base;
+        }
+        None
+    }
+
+    /// Cost of looking for the frames of `span` slots from slot `from`, in frames (see [`take_range`](Self::take_range)).
+    pub fn scan_cost(&self, from: usize, span: usize) -> usize {
+        self.len.saturating_sub(from).min(span) / (CHUNK * EMPTY_PER_PAGE)
     }
 
     /// The table's chunks, in order (each at most one page of frames).
@@ -140,7 +206,9 @@ impl PageVec {
             if c.len() < need {
                 if c.capacity() < need {
                     let want = need.next_power_of_two().min(CHUNK);
+                    let had = c.capacity();
                     if crate::failinj::fail(crate::failinj::PAGEVEC) || c.try_reserve_exact(want - c.len()).is_err() { return false; }
+                    self.room += c.capacity() - had;
                 }
                 c.resize(need, 0);
             }
@@ -165,7 +233,8 @@ impl PageVec {
         if !tail.try_resize(self.len - at) { return None; }
         if at % CHUNK == 0 {
             let first = at / CHUNK;
-            for (k, c) in self.chunks.drain(first..).enumerate() { tail.chunks[k] = c; }
+            for (k, c) in self.chunks.drain(first..).enumerate() { tail.room += c.capacity(); tail.chunks[k] = c; }
+            self.room -= tail.room;
         } else {
             let mut need: Vec<(usize, usize)> = Vec::new();
             for (i, _) in self.present_from(at) {
@@ -193,7 +262,8 @@ impl PageVec {
         if at % CHUNK == 0 {
             // Chunk-aligned: move whole chunks, no copying.
             let moved = self.chunks.split_off(at / CHUNK);
-            for (k, c) in moved.into_iter().enumerate() { tail.chunks[k] = c; }
+            for (k, c) in moved.into_iter().enumerate() { tail.room += c.capacity(); tail.chunks[k] = c; }
+            self.room -= tail.room;
         } else {
             let moving: Vec<(usize, usize)> = self.present().filter(|&(i, _)| i >= at).collect();
             for (i, p) in moving { tail[i - at] = p; }
@@ -225,6 +295,19 @@ impl Index<usize> for PageVec {
     }
 }
 
+impl PageVec {
+    /// Store `v` at `lo..`, a range [`try_prepare`](Self::try_prepare) made room for.
+    pub fn set_frames(&mut self, lo: usize, v: &[usize]) {
+        let mut done = 0;
+        while done < v.len() {
+            let (ci, j) = ((lo + done) / CHUNK, (lo + done) % CHUNK);
+            let take = (CHUNK - j).min(v.len() - done);
+            self.chunks[ci][j..j + take].copy_from_slice(&v[done..done + take]);
+            done += take;
+        }
+    }
+}
+
 impl IndexMut<usize> for PageVec {
     /// Grows the slot's chunk up to the slot on first write (Vec growth
     /// within a chunk, capped at CHUNK slots).
@@ -235,7 +318,9 @@ impl IndexMut<usize> for PageVec {
         if c.len() <= j {
             if c.capacity() <= j {
                 let want = (j + 1).next_power_of_two().min(CHUNK);
+                let had = c.capacity();
                 c.reserve_exact(want - c.len());
+                self.room += c.capacity() - had;
             }
             c.resize(j + 1, 0);
         }

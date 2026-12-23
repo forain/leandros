@@ -8,18 +8,22 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sched.h>
+#include <signal.h>
 #include <sys/inotify.h>
 #include <sys/fanotify.h>
 #include <sys/mount.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/vfs.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -463,56 +467,96 @@ static void t_proc_limits(void)
     report("t_proc_limits", ok && WIFEXITED(st) && WEXITSTATUS(st) == 0);
 }
 
-static void t_limit_instances(void)
+/* The limits count what a user has in the whole system (inotify(7): "per real user ID"), and root has instances of its own:
+ * udevd holds one. So these cases run as users that own nothing else. */
+#define LIM_UID1 61001
+#define LIM_UID2 61002
+static pid_t as_user(unsigned id, int (*body)(void))
 {
-    int fds[8], n = 0, ok;
-    lim_set(LIM_I, 4);
-    for (int i = 0; i < 4; i++) { fds[n] = inotify_init1(IN_NONBLOCK); if (fds[n] >= 0) n++; }
-    int extra = inotify_init1(IN_NONBLOCK); int e = errno;
-    ok = n == 4 && extra < 0 && e == EMFILE;
-    close(fds[0]);
-    int again = inotify_init1(IN_NONBLOCK);
-    ok = ok && again >= 0;
-    if (again >= 0) close(again);
-    for (int i = 1; i < n; i++) close(fds[i]);
-    lim_set(LIM_I, 128);
-    report("t_limit_instances", ok);
+    pid_t c = fork();
+    if (c == 0) _exit(setgid(id) || setuid(id) ? 2 : body());
+    return c;
+}
+static int user_ok(pid_t c, const char *what)
+{
+    int st = 0;
+    if (c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0) return 1;
+    printf("  %s: pid=%d st=%#x\n", what, (int)c, st);
+    return 0;
 }
 
-static void t_limit_watches(void)
+/* For the log: who holds inotify instances besides this test. */
+static void show_holders(void)
 {
-    lim_set(LIM_W, 3);
+    (void)!system("for f in /proc/[0-9]*/fd/*; do case $(readlink $f 2>/dev/null) in *inotify*) p=${f#/proc/}; p=${p%%/*};"
+                  " echo \"  inotify instance: $(cat /proc/$p/comm) ${f#/proc/} uid $(stat -c %u /proc/$p)\";; esac; done");
+}
+
+static int limit_instances_body(void)
+{
+    int fds[8], n = 0;
+    for (int i = 0; i < 4; i++) { fds[n] = inotify_init1(IN_NONBLOCK); if (fds[n] >= 0) n++; }
+    int extra = inotify_init1(IN_NONBLOCK); int e = errno;
+    if (!(n == 4 && extra < 0 && e == EMFILE)) return 3;
+    close(fds[0]);
+    return inotify_init1(IN_NONBLOCK) >= 0 ? 0 : 4;
+}
+static void t_limit_instances(void)
+{
+    show_holders();
+    int set = lim_set(LIM_I, 4) == 0;
+    int ok = user_ok(as_user(LIM_UID1, limit_instances_body), "limit_instances");
+    lim_set(LIM_I, 128);
+    report("t_limit_instances", set && ok);
+}
+
+static int limit_watches_body(void)
+{
     int ifd = inotify_init1(IN_NONBLOCK);
     int a = watch(ifd, "x", IN_CREATE), b = watch(ifd, "y", IN_CREATE), c = watch(ifd, ".", IN_CREATE);
-    int d = watch(ifd, "x/..", IN_CREATE) ;
-    mkd("z");
+    int d = watch(ifd, "x/..", IN_CREATE);   /* "." again: no new watch */
     int f = watch(ifd, "z", IN_CREATE); int ef = errno;
     inotify_rm_watch(ifd, a);
     int g = watch(ifd, "z", IN_CREATE);
+    if (!(a > 0 && b > 0 && c > 0)) return 3;
     (void)d;
-    report("t_limit_watches", a > 0 && b > 0 && c > 0 && f < 0 && ef == ENOSPC && g > 0);
-    close(ifd);
+    return f < 0 && ef == ENOSPC && g > 0 ? 0 : 4;
+}
+static void t_limit_watches(void)
+{
+    mkd("z");
+    int set = lim_set(LIM_W, 3) == 0;
+    int ok = user_ok(as_user(LIM_UID1, limit_watches_body), "limit_watches");
     lim_set(LIM_W, 65536);
+    report("t_limit_watches", set && ok);
     char p[128]; path(p, "z"); rmdir(p);
 }
 
-static void t_limit_perkuid(void)
+/* One user at the limit does not count for another. */
+static int limit_two_body(void)
 {
-    lim_set(LIM_I, 2);
+    int a = inotify_init1(IN_NONBLOCK), b = inotify_init1(IN_NONBLOCK);
+    int x = inotify_init1(IN_NONBLOCK); int e = errno;
+    return a >= 0 && b >= 0 && x < 0 && e == EMFILE ? 0 : 3;
+}
+static int limit_perkuid_body(void)
+{
     int f1 = inotify_init1(IN_NONBLOCK), f2 = inotify_init1(IN_NONBLOCK);
     int f3 = inotify_init1(IN_NONBLOCK); int e3 = errno;
-    pid_t c = fork();
-    if (c == 0) {
-        if (setgid(65534) || setuid(65534)) _exit(2);
-        int a = inotify_init1(IN_NONBLOCK), b = inotify_init1(IN_NONBLOCK);
-        int x = inotify_init1(IN_NONBLOCK);
-        _exit(a >= 0 && b >= 0 && x < 0 && errno == EMFILE ? 0 : 1);
-    }
-    int st = 0; waitpid(c, &st, 0);
-    report("t_limit_perkuid", f1 >= 0 && f2 >= 0 && f3 < 0 && e3 == EMFILE && WIFEXITED(st) && WEXITSTATUS(st) == 0);
-    if (f1 >= 0) close(f1);
-    if (f2 >= 0) close(f2);
+    if (!(f1 >= 0 && f2 >= 0 && f3 < 0 && e3 == EMFILE)) return 3;
+    kill(getpid(), SIGSTOP);   /* keeps its two while the other user has its turn */
+    return 0;
+}
+static void t_limit_perkuid(void)
+{
+    int set = lim_set(LIM_I, 2) == 0, st = 0;
+    pid_t one = as_user(LIM_UID1, limit_perkuid_body);
+    int full = one > 0 && waitpid(one, &st, WUNTRACED) == one && WIFSTOPPED(st);
+    int other = full && user_ok(as_user(LIM_UID2, limit_two_body), "limit_perkuid: second user");
+    if (full) { kill(one, SIGCONT); full = user_ok(one, "limit_perkuid: first user"); }
+    else printf("  limit_perkuid: first user st=%#x\n", st);
     lim_set(LIM_I, 128);
+    report("t_limit_perkuid", set && full && other);
 }
 
 static int wself(const char *f, const char *m)
@@ -670,7 +714,7 @@ static void t_rmdir_self(void)
     int wd = watch(ifd, "rs", IN_DELETE_SELF);
     char p[128]; path(p, "rs"); rmdir(p);
     struct got g[4]; int n = drain(ifd, g, 4);
-    report("t_rmdir_self", wd > 0 && n == 2 && g[0].mask == (IN_DELETE_SELF | IN_ISDIR) && g[0].wd == wd && g[1].mask == IN_IGNORED);
+    report("t_rmdir_self", wd > 0 && n == 2 && g[0].mask == IN_DELETE_SELF && g[0].wd == wd && g[1].mask == IN_IGNORED);
     close(ifd);
 }
 
@@ -682,8 +726,38 @@ static void t_move_self(void)
     ren("ms1", "ms2"); ren("msd", "mse");
     struct got g[4]; int n = drain(ifd, g, 4);
     report("t_move_self", w1 > 0 && w2 > 0 && n == 2 && g[0].mask == IN_MOVE_SELF && g[0].wd == w1
-           && g[1].mask == (IN_MOVE_SELF | IN_ISDIR) && g[1].wd == w2);
+           && g[1].mask == IN_MOVE_SELF && g[1].wd == w2);   /* Linux: no IN_ISDIR in it */
     close(ifd);
+}
+
+/* RENAME_EXCHANGE: two moves, nothing deleted; each watch follows its file, and what is in the directory with it. */
+static void t_exchange(void)
+{
+    mkd("exd"); touch("y/exf");
+    int ifd = inotify_init1(IN_NONBLOCK);
+    int wx = watch(ifd, ".", IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE), wy = watch(ifd, "y", IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE);
+    int wd = watch(ifd, "exd", IN_MOVE_SELF | IN_DELETE_SELF | IN_CREATE), wf = watch(ifd, "y/exf", IN_MOVE_SELF | IN_DELETE_SELF | IN_MODIFY);
+    char pa[128], pb[128]; path(pa, "exd"); path(pb, "y/exf");
+    if (syscall(SYS_renameat2, AT_FDCWD, pa, AT_FDCWD, pb, 2) != 0) {
+        /* The tmpfs pool has no exchange. */
+        if (errno == EINVAL && strcmp(tg, "@f2fs")) printf("t_exchange%s: SKIP (no RENAME_EXCHANGE here)\n", tg);
+        else report("t_exchange", 0);
+        close(ifd); rmdir(pa); unlink(pb);
+        return;
+    }
+    struct got g[8]; int n = drain(ifd, g, 8);
+    int ok = wx > 0 && wy > 0 && wd > 0 && wf > 0 && n == 6
+        && g[0].mask == (IN_MOVED_FROM | IN_ISDIR) && g[0].wd == wx && !strcmp(g[0].name, "exd")
+        && g[1].mask == (IN_MOVED_TO | IN_ISDIR) && g[1].wd == wy && !strcmp(g[1].name, "exf")
+        && g[2].mask == IN_MOVE_SELF && g[2].wd == wd
+        && g[3].mask == IN_MOVED_FROM && g[3].wd == wy && !strcmp(g[3].name, "exf")
+        && g[4].mask == IN_MOVED_TO && g[4].wd == wx && !strcmp(g[4].name, "exd")
+        && g[5].mask == IN_MOVE_SELF && g[5].wd == wf;
+    touch("y/exf/in"); wr("exd", "x");
+    n = drain(ifd, g, 8);
+    ok = ok && n == 2 && g[0].mask == IN_CREATE && g[0].wd == wd && !strcmp(g[0].name, "in") && g[1].mask == IN_MODIFY && g[1].wd == wf;
+    report("t_exchange", ok);
+    close(ifd); unlink(pa); rm("y/exf/in"); rmdir(pb);
 }
 
 static void t_dir_rename_then_create(void)
@@ -1298,7 +1372,7 @@ static void t_fan_hardlink(void)
 #endif
 #define FANX_ERRNO(e) (FAN_DENY | ((unsigned)(e) << 24))
 
-struct fidrec { int type; unsigned dev_lo, dev_hi, hb; int ht; unsigned long long ino; char name[64]; };
+struct fidrec { int type; unsigned dev_lo, dev_hi, hb; int ht; unsigned long long ino; unsigned gen; char name[64]; };
 struct fidev { unsigned long long mask; int fd, pid, nr; struct fidrec r[3]; };
 
 /* Parse like fsnotifywait: walk events by event_len, info records by hdr.len. */
@@ -1322,6 +1396,7 @@ static int fid_drain(int ffd, struct fidev *g, int max)
                 memcpy(&r->dev_lo, h + 4, 4); memcpy(&r->dev_hi, h + 8, 4);
                 memcpy(&r->hb, h + 12, 4); memcpy(&r->ht, h + 16, 4);
                 if (r->hb >= 8 && 20 + r->hb <= len) memcpy(&r->ino, h + 20, 8);
+                if (r->hb >= 12 && 20 + r->hb <= len) memcpy(&r->gen, h + 28, 4);
                 if ((h[0] == 2 || h[0] == 10 || h[0] == 12) && 20 + r->hb < len) snprintf(r->name, sizeof r->name, "%s", (char *)h + 20 + r->hb);
                 g[k].nr++;
             }
@@ -1429,7 +1504,6 @@ static void t_fanfid_self(void)
     if (ffd >= 0) close(ffd);
 }
 
-#include <sys/syscall.h>
 #if defined(__x86_64__)
 #define FH_N2H 303
 #define FH_OPEN 304
@@ -1487,6 +1561,49 @@ static void t_fhandle(void)
     if (pfd >= 0) close(pfd);
     if (mfd >= 0) close(mfd);
     if (ffd >= 0) close(ffd);
+}
+
+/* The handle in a FID record is the one name_to_handle_at gives, generation included, and opens the file: for the
+ * object, for its directory, and in the event of its deletion. On the root filesystem, whose generations are not 0. */
+static void t_fhandle_event(void)
+{
+    const char *d = "/root/fhevent", *p = "/root/fhevent/f";
+    mkdir(d, 0755); unlink(p);
+    int f = open(p, O_CREAT | O_WRONLY, 0644); if (f >= 0) close(f);
+    struct fh20 hf, hd; int mid; memset(&hf, 0, sizeof hf); hf.hb = 20; memset(&hd, 0, sizeof hd); hd.hb = 20;
+    int nh = syscall(FH_N2H, AT_FDCWD, p, &hf, &mid, 0) == 0 && syscall(FH_N2H, AT_FDCWD, d, &hd, &mid, 0) == 0;
+    int a = fanotify_init(FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_NONBLOCK | FAN_CLOEXEC, O_RDONLY);
+    int b = fanotify_init(FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_REPORT_DFID_NAME | FAN_NONBLOCK | FAN_CLOEXEC, O_RDONLY);
+    int m = a >= 0 && b >= 0 && fanotify_mark(a, FAN_MARK_ADD, FAN_ATTRIB | FAN_DELETE_SELF, AT_FDCWD, p) == 0
+         && fanotify_mark(b, FAN_MARK_ADD, FAN_ATTRIB | FAN_EVENT_ON_CHILD, AT_FDCWD, d) == 0;
+    chmod(p, 0600);
+    struct fidev ga[4], gb[4]; int nb = m ? fid_drain(b, gb, 4) : 0;
+    /* the record's own bytes open the file */
+    struct fh20 h; memset(&h, 0, sizeof h); int fd = -1, md = open(d, O_RDONLY | O_DIRECTORY);
+    int dir = 0, obj = 0;
+    for (int i = 0; nb >= 1 && i < gb[0].nr; i++) {
+        struct fidrec *r = &gb[0].r[i];
+        if (r->type == 2) dir = r->ino == hd.ino && r->gen == hd.gen;
+        if (r->type == 1) {
+            obj = r->ino == hf.ino && r->gen == hf.gen;
+            h.hb = r->hb; h.ht = r->ht; h.ino = r->ino; h.gen = r->gen;
+            fd = (int)syscall(FH_OPEN, md, &h, O_RDONLY);
+        }
+    }
+    int e = errno, opened = fd >= 0;
+    /* the file is gone with its last descriptor */
+    if (fd >= 0) close(fd);
+    unlink(p);
+    int na = m ? fid_drain(a, ga, 4) : 0;
+    int gone = na == 2 && ga[0].r[0].gen == hf.gen && ga[1].mask == FAN_DELETE_SELF && ga[1].r[0].ino == hf.ino && ga[1].r[0].gen == hf.gen;
+    if (!(nh && m && dir && obj && opened && gone))
+        printf("  fhandle_event: nh=%d m=%d nb=%d dir=%d obj=%d fd=%d e=%d na=%d gen %u/%u\n", nh, m, nb, dir, obj, fd, e, na, hf.gen, na > 0 ? ga[na - 1].r[0].gen : 0);
+    report("t_fhandle_event_generation", nh && m && dir && obj && gone);
+    report("t_fhandle_event_opens", opened);
+    if (md >= 0) close(md);
+    if (a >= 0) close(a);
+    if (b >= 0) close(b);
+    rmdir(d);
 }
 
 /* Handle follows the inode: rename, hard link, delete, on directory `dir`. */
@@ -1581,14 +1698,37 @@ static void t_fhandle_remount(void)
     if (!ok) printf("  fhandle_remount: lk=%d ul=%d sr=%d n2h=%d mounted=%d(st=%#x) open=%d e=%d\n", lk, ul, sr, n2h, mounted, stt, ok2, e);
     report("t_fhandle_f2fs_remount", ok);
 }
+/* name_to_handle_at follows the links on the way to the last name always, and the last one with AT_SYMLINK_FOLLOW only. */
+static int fh_links_in(const char *dir)
+{
+    char d[160], f[170], l[160], via[170], fl[170];
+    snprintf(d, sizeof d, "%s/fhld", dir); snprintf(f, sizeof f, "%s/f", d); snprintf(l, sizeof l, "%s/fhll", dir);
+    snprintf(via, sizeof via, "%s/f", l); snprintf(fl, sizeof fl, "%s/fl", d);
+    mkdir(d, 0755); int fd = open(f, O_CREAT | O_WRONLY, 0644); if (fd >= 0) close(fd);
+    unlink(l); unlink(fl);
+    int mk = fd >= 0 && symlink("fhld", l) == 0 && symlink("f", fl) == 0;
+    struct stat sf, sl; mk = mk && stat(f, &sf) == 0 && lstat(fl, &sl) == 0;
+    struct fh20 a, b, c, e; int mid;
+    memset(&a, 0, sizeof a); a.hb = 20; b = c = e = a;
+    int ra = syscall(FH_N2H, AT_FDCWD, f, &a, &mid, 0), rb = syscall(FH_N2H, AT_FDCWD, via, &b, &mid, 0);
+    int rc = syscall(FH_N2H, AT_FDCWD, fl, &c, &mid, 0x400 /* AT_SYMLINK_FOLLOW */), re = syscall(FH_N2H, AT_FDCWD, fl, &e, &mid, 0);
+    int ok = mk && ra == 0 && rb == 0 && rc == 0 && re == 0 && a.ino == sf.st_ino && b.ino == a.ino && b.gen == a.gen
+          && c.ino == a.ino && c.gen == a.gen && e.ino == sl.st_ino;
+    if (!ok) printf("  fhandle_links %s: mk=%d r=%d%d%d%d ino %llu %llu %llu %llu\n", dir, mk, ra, rb, rc, re,
+                    (unsigned long long)a.ino, (unsigned long long)b.ino, (unsigned long long)c.ino, (unsigned long long)e.ino);
+    unlink(fl); unlink(l); unlink(f); rmdir(d);
+    return ok;
+}
 static void t_fhandle_follow(void)
 {
     char d[128]; snprintf(d, sizeof d, "%s", base);
     report("t_fhandle_follow_base", fh_follow_in(d, "base"));
+    report("t_fhandle_links_tmpfs", fh_links_in("/tmp"));
     (void)!system("rm -rf /root/fhtest");   /* leftovers of older runs */
     mkdir("/root/fhtest", 0755);
     struct statfs sf; int isf2 = statfs("/root/fhtest", &sf) == 0 && (unsigned long)sf.f_type == 0xF2F52010UL;
     if (isf2) report("t_fhandle_follow_f2fs", fh_follow_in("/root/fhtest", "f2fs"));
+    if (isf2) report("t_fhandle_links_f2fs", fh_links_in("/root/fhtest"));
     /* f2fs handles carry a real, nonzero i_generation */
     char p[64] = "/root/fhtest/gen"; int f = open(p, O_CREAT | O_WRONLY, 0644); if (f >= 0) close(f);
     struct fh20 h; memset(&h, 0, sizeof h); h.hb = 20; int mid;
@@ -2049,19 +2189,83 @@ static void t_hl_cases(void)
     t_fan_basic(); t_fan_mount(); t_fan_child(); t_fan_remove_flush(); t_fan_einval(); t_fan_eperm();
     t_fanperm_deny(); t_fanperm_allow(); t_fanperm_access(); t_fanperm_close_allows(); t_fanperm_self(); t_fanperm_einval(); t_fan_ignore();
     t_fan_hardlink();
-    t_fanfid_einval(); t_fanfid_dfid_name(); t_fanfid_dir_fid(); t_fanfid_self(); t_fhandle(); t_fhandle_follow(); t_fanperm_exec(); t_fanperm_deny_errno();
+    t_fanfid_einval(); t_fanfid_dfid_name(); t_fanfid_dir_fid(); t_fanfid_self(); t_fhandle(); t_fhandle_event(); t_fhandle_follow(); t_fanperm_exec(); t_fanperm_deny_errno();
     t_fan_rename(); t_fan_open_exec(); t_fan_mount_scope(); t_fan_fs_scope(); t_fan_exec_open(); t_fanperm_create(); t_fan_fs_fid();
+}
+
+/* A FIFO whose open has to wait for the other end: the event comes when the open is complete, on the FIFO's name, and an
+ * open that a signal ends is none. Descriptor 0 has nothing to do with it (the kernel once took it for the new one). */
+static void on_alrm(int s) { (void)s; }
+static void fifo_writer(void) { char p[128]; path(p, "ff"); int f = open(p, O_WRONLY); if (f >= 0) close(f); }
+/* Events until 300 ms are quiet: how many have a bit of `mask`, by name ("ff", or "z", the file of descriptor 0). */
+static void fifo_count(int ifd, uint32_t mask, int *ff, int *z)
+{
+    char buf[4096] __attribute__((aligned(8)));
+    *ff = *z = 0;
+    for (long end = now_ms() + 300; now_ms() < end; usleep(10000)) {
+        ssize_t n = read(ifd, buf, sizeof buf), off = 0;
+        const struct inotify_event *e;
+        while (n > 0 && (e = next_ev(buf, n, &off))) {
+            if (!(e->mask & mask) || !e->len) continue;
+            if (!strcmp(e->name, "ff")) ++*ff;
+            if (!strcmp(e->name, "z")) ++*z;
+        }
+    }
+}
+static void t_fifo_open(void)
+{
+    char d[128], p[128], z[128];
+    int ff, zz, ok = 1;
+    path(d, "fifo"); mkdir(d, 0755);
+    char keep[64]; memcpy(keep, base, sizeof keep);
+    snprintf(base, sizeof base, "%.50s/fifo", keep);
+    path(p, "ff"); path(z, "z");
+    mkfifo(p, 0600); touch("z");
+    int old0 = dup(0), zfd = open(z, O_RDWR);
+    dup2(zfd, 0); close(zfd);
+    int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    ok &= inotify_add_watch(ifd, base, IN_OPEN | IN_MODIFY | IN_CLOSE) >= 0;
+    /* Ended by a signal: no event. */
+    struct sigaction sa = { .sa_handler = on_alrm }, osa;
+    sigaction(SIGALRM, &sa, &osa);
+    struct itimerval it = { .it_value = { .tv_usec = 200000 } };
+    setitimer(ITIMER_REAL, &it, NULL);
+    int f = open(p, O_RDONLY);
+    ok &= f < 0 && errno == EINTR;
+    sigaction(SIGALRM, &osa, NULL);
+    fifo_count(ifd, IN_OPEN, &ff, &zz);
+    report("t_fifo_open_eintr", ok && !ff && !zz);
+    /* While it waits: still none. (The child does nothing else.) */
+    pid_t r = fork();
+    if (!r) { int g = open(p, O_RDONLY); char c; if (g >= 0) (void)!read(g, &c, 1); _exit(g < 0); }
+    fifo_count(ifd, IN_OPEN, &ff, &zz);
+    report("t_fifo_open_waits", r > 0 && !ff && !zz);
+    pid_t w = later(0, fifo_writer);
+    int st = -1;
+    waitpid(r, &st, 0); waitpid(w, NULL, 0);
+    fifo_count(ifd, IN_OPEN, &ff, &zz);
+    report("t_fifo_open_done", st == 0 && ff >= 1 && !zz);
+    /* Descriptor 0 is still known under its own name. */
+    ok = write(0, "x", 1) == 1;
+    fifo_count(ifd, IN_MODIFY, &ff, &zz);
+    report("t_fifo_open_fd0", ok && !ff && zz == 1);
+    close(ifd);
+    dup2(old0, 0); close(old0);
+    unlink(p); unlink(z);
+    memcpy(base, keep, sizeof base);
+    rmdir(d);
 }
 
 static void l2_l3_cases(void)
 {
     t_create(); t_delete(); t_move_pair(); t_moved_to(); t_silent_unrelated();
     t_dir_events(); t_dir_follow();
-    t_rmdir_self(); t_move_self(); t_dir_rename_then_create(); t_symlink_link_mknod();
+    t_rmdir_self(); t_move_self(); t_exchange(); t_dir_rename_then_create(); t_symlink_link_mknod();
     t_modify_file(); t_modify_in_dir(); t_modify_trunc(); t_close_write(); t_close_dup();
     t_attrib_chmod(); t_access(); t_coalesce(); t_unlink_open(); t_unlink_self(); t_rename_over();
     t_umount(); t_cross_bind();
     t_hl_cases();
+    t_fifo_open();
 }
 
 static void run_on(const char *dir, const char *tag)
@@ -2139,6 +2343,15 @@ static int bench(const char *dir)
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "bench")) return bench(argv[2]);
+    /* `inotifytest fifo DIR`: only the FIFO cases, below DIR (no root needed). */
+    if (argc > 2 && !strcmp(argv[1], "fifo")) {
+        snprintf(base, sizeof base, "%.40s/inot-%d", argv[2], getpid());
+        mkdir(base, 0755);
+        t_fifo_open();
+        rmdir(base);
+        printf("inotifytest: %d passed, %d failed\n", npass, nfail);
+        return nfail ? 1 : 0;
+    }
     int force = argc > 1 && !strcmp(argv[1], "force");
     int on = knob_on();
     setup();

@@ -36,10 +36,16 @@
 //! # Hangup, and why the two ends report the end differently
 //!
 //! Closing the last master fd sends `SIGHUP` to the slave's foreground process
-//! group *and* makes subsequent slave reads return EOF. Linux returns `EIO`
-//! there; we return EOF as well as the signal because a shell exits reliably
-//! on EOF, and an `EIO` a shell mishandles becomes a spin in `sys_read`'s
-//! retry loop rather than a clean exit.
+//! group *and* makes subsequent slave reads return EOF and writes fail with `EIO`,
+//! as Linux's hung-up tty does.
+//!
+//! A terminal is also hung up while its master stays: when the leader of the
+//! session on a virtual console exits, and by `vhangup(2)`. Every slave open
+//! carries the pair's *generation* (`Pty::gen`); a hangup raises it, and from
+//! then on a descriptor of an older generation reads EOF, fails everything
+//! else with `EIO` and polls as hung up, whoever holds it. New opens get the
+//! new generation. Linux swaps the open files' operations for
+//! `hung_up_tty_fops`; the effect is the same.
 //!
 //! The *master* side is the opposite, and for a concrete reason. When the last
 //! slave closes, `master_read` returns `EIO` exactly as Linux does. An earlier
@@ -63,6 +69,9 @@ use crate::Termios;
 /// multiterm), so the cost is the pairs in use. `/dev/pts` names are decimal
 /// numbers of any width.
 pub const MAX_PTYS: usize = 4096;
+/// One user holds a quarter of the pairs. The last quarter is for privileged tasks, so that a login always gets a terminal
+/// (Linux keeps `kernel.pty.reserve`, 1024 too, for the initial devpts instance).
+const LIMITS: sched::share::Limits = sched::share::Limits { max: MAX_PTYS, reserve: 1024, share: 1024 };
 
 const IN_BUF: usize = 4096;
 const OUT_BUF: usize = 16384;
@@ -163,6 +172,8 @@ impl<const N: usize> Ring<N> {
 
 struct Pty {
     in_use: bool,
+    /// The user the pair counts for while it is in use.
+    payer: u32,
     /// devpts instance this pair belongs to (0 = the default /dev/pts) and its
     /// number inside that instance: the `TIOCGPTN` answer and the `N` in
     /// `<mount>/N`. Set by `alloc`; the pool index is only the storage slot.
@@ -202,18 +213,24 @@ struct Pty {
     sid: u32,
     /// Bumped on every state change that can create a poll edge.
     seq: u64,
+    /// Raised by every hangup and every reuse of the slot, never reset: a
+    /// slave descriptor works while its copy (taken at open) equals this.
+    gen: u32,
     /// Non-zero for a pair that backs virtual console `/dev/ttyN` (the value is
     /// N, 2..=6). The kernel is that pair's master: keystrokes for the VT are
     /// written into the input discipline by [`crate::vt`], and whatever the
     /// slave prints is drained into the VT's text plane instead of being read
     /// by a terminal emulator. See the "Text sessions" block in `vt.rs`.
     vt: u8,
+    /// The name of the pair that is, or was last, in this slot.
+    id: PairId,
 }
 
 impl Pty {
     const fn new() -> Self {
         Self {
             in_use: false,
+            payer: 0,
             inst: 0,
             num: 0,
             locked: false,
@@ -236,7 +253,9 @@ impl Pty {
             pgrp: 0,
             sid: 0,
             seq: 0,
+            gen: 1, // the never-in-use sentinel's for good; a pair in use has another one (`reset`), so descriptors of a pair that is gone are hung up
             vt: 0,
+            id: PairId(0),
         }
     }
 
@@ -255,37 +274,86 @@ impl Pty {
         self.pgrp = 0;
         self.sid = 0;
         self.seq = self.seq.wrapping_add(1);
+        self.gen = self.gen.wrapping_add(1);
         self.vt = 0;
+        self.payer = 0;
+    }
+
+    /// Hang the slave side up: every slave descriptor opened so far is dead,
+    /// the terminal has no session, and the next open finds an empty input
+    /// queue and default modes. The descriptors stay counted in `slave_refs`
+    /// until they are closed. The caller wakes the pair's waiters.
+    fn hang_up(&mut self) {
+        self.gen = self.gen.wrapping_add(1);
+        self.sid = 0;
+        self.pgrp = 0;
+        self.canon_len = 0;
+        self.eof_pending = false;
+        self.to_slave.clear();
+        if self.vt != 0 { crate::vt::drop_keys(self.vt as usize); }
+        self.termios = Termios::default_console();
+        self.seq = self.seq.wrapping_add(1);
     }
 }
 
-/// The pair table: boxed pairs, grown on demand by [`PtyTab::free_idx`]. An
-/// index past the end reads and writes a permanent never-in-use sentinel, which
-/// is what an unallocated slot of the old static array looked like.
-struct PtyTab { v: alloc::vec::Vec<alloc::boxed::Box<Pty>>, dummy: Option<alloc::boxed::Box<Pty>> }
+/// Names a pair, not its slot: the slot is used again when both ends are gone, the name is not. A call that still has the
+/// name of a pair that is gone finds the never-in-use sentinel of [`PtyTab`], not the slot's next pair. Low 16 bits: the
+/// slot. The rest counts all pairs ever made; 48 bits last for years of nothing but opening pairs. Never 0.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PairId(u64);
+const _: () = assert!(MAX_PTYS <= 1 << 16);
+impl PairId {
+    /// Slot and generation in one number: another one for every pair there ever was.
+    pub fn bits(self) -> u64 { self.0 }
+    /// Index of the pair's slot, for tables kept beside the pool, inode numbers and poll tags.
+    #[inline]
+    pub fn slot(self) -> usize { (self.0 & 0xffff) as usize }
+    pub fn to_bits(self) -> u64 { self.0 }
+    /// None for 0.
+    pub(crate) fn from_bits(b: u64) -> Option<PairId> { if b == 0 { None } else { Some(PairId(b)) } }
+}
+
+/// The pair table: boxed pairs, grown on demand by [`PtyTab::take`]. The name of
+/// a pair that is gone reads and writes a permanent never-in-use sentinel.
+struct PtyTab { v: alloc::vec::Vec<alloc::boxed::Box<Pty>>, dummy: Option<alloc::boxed::Box<Pty>>, made: u64 }
 
 impl PtyTab {
-    const fn new() -> Self { Self { v: alloc::vec::Vec::new(), dummy: None } }
+    const fn new() -> Self { Self { v: alloc::vec::Vec::new(), dummy: None, made: 0 } }
     fn iter(&self) -> core::slice::Iter<'_, alloc::boxed::Box<Pty>> { self.v.iter() }
     fn iter_mut(&mut self) -> core::slice::IterMut<'_, alloc::boxed::Box<Pty>> { self.v.iter_mut() }
-    /// A free slot, appending a fresh pair when every existing one is busy.
-    fn free_idx(&mut self) -> Option<usize> {
+    /// The first pair `f` holds for.
+    fn find(&self, f: impl FnMut(&alloc::boxed::Box<Pty>) -> bool) -> Option<PairId> {
+        self.v.iter().position(f).map(|i| self.v[i].id)
+    }
+    /// A new pair, reset and in use, in a free slot; a slot is appended when every existing one is busy.
+    fn take(&mut self) -> Option<PairId> {
         if self.dummy.is_none() { self.dummy = Some(alloc::boxed::Box::new(Pty::new())); }
-        if let Some(i) = self.v.iter().position(|p| !p.in_use) { return Some(i); }
-        if self.v.len() >= MAX_PTYS || self.v.try_reserve(1).is_err() { return None; }
-        self.v.push(alloc::boxed::Box::new(Pty::new()));
-        Some(self.v.len() - 1)
+        let i = match self.v.iter().position(|p| !p.in_use) {
+            Some(i) => i,
+            None => {
+                if self.v.len() >= MAX_PTYS || self.v.try_reserve(1).is_err() { return None; }
+                self.v.push(alloc::boxed::Box::new(Pty::new()));
+                self.v.len() - 1
+            }
+        };
+        self.made += 1;
+        let p = &mut self.v[i];
+        p.id = PairId(self.made << 16 | i as u64);
+        p.in_use = true;
+        p.reset();
+        Some(p.id)
     }
 }
-impl core::ops::Index<usize> for PtyTab {
+impl core::ops::Index<PairId> for PtyTab {
     type Output = Pty;
-    fn index(&self, i: usize) -> &Pty {
-        match self.v.get(i) { Some(b) => b, None => self.dummy.as_deref().expect("pty sentinel") }
+    fn index(&self, i: PairId) -> &Pty {
+        match self.v.get(i.slot()) { Some(b) if b.id == i => b, _ => self.dummy.as_deref().expect("pty sentinel") }
     }
 }
-impl core::ops::IndexMut<usize> for PtyTab {
-    fn index_mut(&mut self, i: usize) -> &mut Pty {
-        if i < self.v.len() { &mut self.v[i] } else { self.dummy.as_deref_mut().expect("pty sentinel") }
+impl core::ops::IndexMut<PairId> for PtyTab {
+    fn index_mut(&mut self, i: PairId) -> &mut Pty {
+        if self.v.get(i.slot()).map_or(false, |b| b.id == i) { &mut self.v[i.slot()] }
+        else { self.dummy.as_deref_mut().expect("pty sentinel") }
     }
 }
 
@@ -300,31 +368,29 @@ static PAIR_VT: [core::sync::atomic::AtomicU8; MAX_PTYS] =
 
 /// The VT (2..=6) `pair` backs, or 0.
 #[inline]
-pub fn vt_of(pair: usize) -> usize {
-    if pair >= MAX_PTYS { return 0; }
-    PAIR_VT[pair].load(core::sync::atomic::Ordering::Acquire) as usize
+pub fn vt_of(pair: PairId) -> usize {
+    let n = PAIR_VT[pair.slot()].load(core::sync::atomic::Ordering::Acquire) as usize;
+    if n != 0 && crate::vt::is_session(n, pair) { n } else { 0 }
 }
 
 /// Allocate the pair that backs virtual console `n`, with the kernel holding
 /// its master end for good. Unlocked, so the slave opens straight away, and
 /// sized to the console grid.
-pub fn alloc_vt(n: u8, rows: u16, cols: u16) -> Option<usize> {
+pub fn alloc_vt(n: u8, rows: u16, cols: u16) -> Option<PairId> {
     let mut ptys = PTYS.lock();
-    let idx = ptys.free_idx()?;
-    let p = &mut ptys[idx];
-    p.in_use = true;
-    p.reset();
+    let id = ptys.take()?;
+    let p = &mut ptys[id];
     p.locked = false;
     p.vt = n;
     p.winsize = [rows, cols, 0, 0];
-    PAIR_VT[idx].store(n, core::sync::atomic::Ordering::Release);
-    Some(idx)
+    PAIR_VT[id.slot()].store(n, core::sync::atomic::Ordering::Release);
+    Some(id)
 }
 
 /// Feed keyboard bytes for a VT into its input discipline (ISIG, canonical
 /// editing, echo) — the write a terminal emulator would make on the master.
 /// Returns how many were consumed.
-pub fn kernel_input(pair: usize, bytes: &[u8]) -> usize {
+pub fn kernel_input(pair: PairId, bytes: &[u8]) -> usize {
     if bytes.is_empty() { return 0; }
     // SAFETY: a kernel buffer, readable for its whole length.
     let n = unsafe { master_write_k(pair, bytes.as_ptr(), bytes.len()) };
@@ -333,8 +399,7 @@ pub fn kernel_input(pair: usize, bytes: &[u8]) -> usize {
 
 /// Take up to `out.len()` bytes of the slave's output (plus echo) — the read a
 /// terminal emulator would make on the master. Never blocks, never errors.
-pub fn drain_output(pair: usize, out: &mut [u8]) -> usize {
-    if pair >= MAX_PTYS { return 0; }
+pub fn drain_output(pair: PairId, out: &mut [u8]) -> usize {
     let n = {
         let mut ptys = PTYS.lock();
         let p = &mut ptys[pair];
@@ -347,14 +412,13 @@ pub fn drain_output(pair: usize, out: &mut [u8]) -> usize {
         n
     };
     if n > 0 {
-        sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair as u32));
+        sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair.slot() as u32));
     }
     n
 }
 
 /// Number of slave fds open on `pair`.
-pub fn slave_refs(pair: usize) -> u32 {
-    if pair >= MAX_PTYS { return 0; }
+pub fn slave_refs(pair: PairId) -> u32 {
     let ptys = PTYS.lock();
     if ptys[pair].in_use { ptys[pair].slave_refs } else { 0 }
 }
@@ -364,83 +428,122 @@ pub fn slave_refs(pair: usize) -> u32 {
 /// `sched::kill_pgrp` walks the run queue; taking that while holding `PTYS`
 /// inverts the lock order every other server observes, and the input path can
 /// generate a signal from inside a write. Collect, unlock, then deliver.
-struct Pending(Option<(u32, u32)>);
+///
+/// `(foreground group, session of the terminal, signal)`.
+struct Pending(Option<(u32, u32, u32)>);
 
 impl Pending {
     fn fire(self) {
-        if let Some((pgid, sig)) = self.0 {
+        if let Some((pgid, sid, sig)) = self.0 {
             if pgid != 0 {
                 // SI_KERNEL: a terminal-generated SIGINT/SIGQUIT/SIGTSTP has
                 // no sending process — Linux sends these with SEND_SIG_PRIV,
                 // which is exactly this si_code.
-                let _ = sched::kill_pgrp(pgid, sig, sched::SigInfo::KERNEL);
+                let _ = sched::kill_pgrp_in(pgid, sid, sig, sched::SigInfo::KERNEL);
             }
         }
     }
 }
 
-/// Session leader `sid` exited: its controlling pty loses the session and the
-/// foreground group gets SIGHUP, and no SIGCONT (Linux `disassociate_ctty(1)`
+/// Session leader `sid` exited: its controlling terminal loses the session and
+/// the foreground group gets SIGHUP, and no SIGCONT (Linux `disassociate_ctty(1)`
 /// sends SIGCONT only on the non-exit paths; checked against Arch with the
 /// ptytest `leader_exit_hup` scenario). A stopped background group the exit
 /// orphans gets SIGHUP+SIGCONT from `sched::signal::kill_orphaned_pgrps`. Only the leader's own exit does this; a non-leader
 /// never matches because `p.sid == sid` is a session id, not a pid.
+///
+/// A virtual console is hung up as well (Linux `tty_vhangup_session`, which it
+/// uses for every terminal but a pty): the next login on it must not share it
+/// with anything the ended session left behind; its foreground group gets
+/// SIGCONT too. A pty's descriptors stay good
+/// until its master closes, as on Linux.
 pub fn session_leader_exited(sid: u32) {
     if sid == 0 {
         return;
     }
-    let mut fg = 0u32;
-    {
-        let mut ptys = PTYS.lock();
-        for p in ptys.iter_mut() {
-            if p.in_use && p.vt == 0 && !p.hungup && p.sid == sid {
-                fg = p.pgrp;
-                p.sid = 0;
-                p.pgrp = 0;
-                break;
+    // One terminal per pass: signals and wakes are sent with the pool unlocked.
+    loop {
+        let mut hit = None;
+        {
+            let mut ptys = PTYS.lock();
+            for p in ptys.iter_mut() {
+                if p.in_use && !p.hungup && p.sid == sid {
+                    hit = Some((p.id, p.pgrp, p.vt != 0));
+                    if p.vt != 0 { p.hang_up(); } else { p.sid = 0; p.pgrp = 0; }
+                    break;
+                }
             }
         }
+        let Some((pair, fg, hung)) = hit else { return };
+        if fg != 0 {
+            let _ = sched::kill_pgrp_in(fg, sid, 1, sched::SigInfo::KERNEL);
+        }
+        if hung {
+            // A stopped job must run to see the hangup.
+            if fg != 0 { let _ = sched::kill_pgrp_in(fg, sid, 18, sched::SigInfo::KERNEL); }
+            sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair.slot() as u32));
+        }
     }
-    if fg != 0 {
-        let _ = sched::kill_pgrp(fg, 1, sched::SigInfo::KERNEL);
-    }
+}
+
+/// `vhangup(2)` for session `sid`: hang up its controlling pty or virtual
+/// console. False when it has none here. The session leader's signals are the
+/// caller's part ([`crate::vhangup`]).
+pub(crate) fn hang_up_session(sid: u32) -> bool {
+    let hit = {
+        let mut ptys = PTYS.lock();
+        let i = ptys.find(|p| p.in_use && !p.hungup && sid != 0 && p.sid == sid);
+        if let Some(i) = i { ptys[i].hang_up(); }
+        i
+    };
+    let Some(pair) = hit else { return false };
+    sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair.slot() as u32));
+    true
+}
+
+/// True when a slave descriptor of generation `gen` was hung up.
+pub fn slave_hung(pair: PairId, gen: u32) -> bool {
+    PTYS.lock()[pair].gen != gen
 }
 
 // ── allocation / lifetime ────────────────────────────────────────────────────
 
-/// Allocate a pair for a fresh `open("/dev/ptmx")`. Returns the pty number,
-/// which is both the `TIOCGPTN` answer and the `N` in `/dev/pts/N`.
-pub fn alloc() -> Option<usize> {
-    alloc_in(0)
-}
-
-/// `alloc` inside devpts instance `inst`: the lowest free number of that
-/// instance's own index space. The pool slot is shared by all instances.
-pub fn alloc_in(inst: u32) -> Option<usize> {
+/// Allocate a pair for a fresh `open` of the `ptmx` of devpts instance `inst`: it gets the lowest free number of that
+/// instance's own index space ([`ident`]), which is both the `TIOCGPTN` answer and the `N` in `/dev/pts/N`. The pool is
+/// shared by all instances.
+pub fn alloc_in(inst: u32) -> Result<PairId, sched::share::Refused> {
+    let payer = sched::cred::payer();
     let mut ptys = PTYS.lock();
-    let idx = ptys.free_idx()?;
+    let (mut mine, mut used) = (0, 0);
+    for p in ptys.iter().filter(|p| p.in_use) {
+        used += 1;
+        if p.vt == 0 && p.payer == payer.uid { mine += 1; }
+    }
+    LIMITS.check(payer, mine, used)?;
+    let id = ptys.take().ok_or(sched::share::Refused::Full)?;
     let mut num = 0u16;
-    while ptys.iter().any(|p| p.in_use && p.inst == inst && p.num == num) { num += 1; }
-    ptys[idx].in_use = true;
-    ptys[idx].reset();
-    ptys[idx].inst = inst;
-    ptys[idx].num = num;
-    Some(idx)
+    while ptys.iter().any(|p| p.in_use && p.id != id && p.inst == inst && p.num == num) { num += 1; }
+    ptys[id].payer = payer.uid;
+    ptys[id].inst = inst;
+    ptys[id].num = num;
+    Ok(id)
 }
 
-/// Instance number and in-instance number of pool slot `pair`.
-pub fn ident(pair: usize) -> (u32, u16) {
-    if pair >= MAX_PTYS { return (0, 0); }
+/// Instance number and in-instance number of `pair`.
+pub fn ident(pair: PairId) -> (u32, u16) {
     let ptys = PTYS.lock();
     (ptys[pair].inst, ptys[pair].num)
 }
 
-/// The pool slot of pty `num` in devpts instance `inst`, if its master is live.
-pub fn find(inst: u32, num: usize) -> Option<usize> {
+/// The pair of pty `num` in devpts instance `inst`, if its master is live.
+pub fn find(inst: u32, num: usize) -> Option<PairId> {
     let ptys = PTYS.lock();
-    ptys.iter().position(|p| p.in_use && p.master_refs > 0 && p.vt == 0
+    ptys.find(|p| p.in_use && p.master_refs > 0 && p.vt == 0
                              && p.inst == inst && p.num as usize == num)
 }
+
+/// Live pairs, those with only a slave left included, without the consoles' (for /proc/kobjcount).
+pub fn live_count() -> usize { PTYS.lock().iter().filter(|p| p.in_use && p.vt == 0).count() }
 
 /// Call `f(num)` for each live pty of instance `inst`.
 pub fn each_in(inst: u32, mut f: impl FnMut(usize)) {
@@ -448,19 +551,6 @@ pub fn each_in(inst: u32, mut f: impl FnMut(usize)) {
     for p in ptys.iter() {
         if p.in_use && p.master_refs > 0 && p.vt == 0 && p.inst == inst { f(p.num as usize); }
     }
-}
-
-/// True if `n` names a pair with a live master — the precondition for
-/// `open("/dev/pts/n")` to resolve at all.
-pub fn exists(n: usize) -> bool {
-    if n >= MAX_PTYS {
-        return false;
-    }
-    let ptys = PTYS.lock();
-    // A VT's pair is reachable only as `/dev/ttyN`, never as `/dev/pts/M`:
-    // the kernel is its master, and a second name would let any process open
-    // somebody's console session by enumerating /dev/pts.
-    ptys[n].in_use && ptys[n].master_refs > 0 && ptys[n].vt == 0
 }
 
 /// The pair that owns session `sid` as its controlling terminal.
@@ -475,12 +565,12 @@ pub fn exists(n: usize) -> bool {
 /// emulator driving the pty never sees, while the emulator's window stays
 /// blank. Only a pair with a live master counts, so a session whose emulator
 /// has exited falls back to the console rather than resurrecting a dead pair.
-pub fn ctty_for_sid(sid: u32) -> Option<usize> {
+pub fn ctty_for_sid(sid: u32) -> Option<PairId> {
     if sid == 0 {
         return None;
     }
     let ptys = PTYS.lock();
-    ptys.iter().position(|p| p.in_use && p.master_refs > 0 && p.sid == sid)
+    ptys.find(|p| p.in_use && p.master_refs > 0 && p.sid == sid)
 }
 
 /// True when session `sid`'s controlling terminal was a pty that has since
@@ -502,15 +592,20 @@ pub fn sid_ctty_hung_up(sid: u32) -> bool {
 /// Session `sid`'s controlling pty for `/proc/<pid>/stat` (tty_nr, tpgid):
 /// `(pair, vt, foreground pgrp)`. A VT pair counts (the kernel is its
 /// master); a hung-up one does not (Linux detaches the terminal on hangup).
-pub fn ctty_of_sid(sid: u32) -> Option<(usize, u8, u32)> {
+pub fn ctty_of_sid(sid: u32) -> Option<(PairId, u8, u32)> {
     if sid == 0 {
         return None;
     }
     let ptys = PTYS.lock();
-    let i = ptys.iter().position(|p| {
+    let i = ptys.find(|p| {
         p.in_use && p.sid == sid && !p.hungup && (p.vt != 0 || p.master_refs > 0)
     })?;
     Some((i, ptys[i].vt, ptys[i].pgrp))
+}
+
+/// The session virtual terminal `vt` controls; 0 = none.
+pub(crate) fn sid_of_vt(vt: u8) -> u32 {
+    PTYS.lock().iter().find(|p| p.in_use && p.vt == vt && !p.hungup).map_or(0, |p| p.sid)
 }
 
 /// Every allocated pty number, for `getdents64("/dev/pts")`.
@@ -525,10 +620,7 @@ pub fn each_allocated(mut f: impl FnMut(usize)) {
 
 /// A new fd now refers to this end (dup, fork, SCM_RIGHTS, or the original
 /// open).
-pub fn add_ref(pair: usize, is_master: bool) {
-    if pair >= MAX_PTYS {
-        return;
-    }
+pub fn add_ref(pair: PairId, is_master: bool) {
     let mut ptys = PTYS.lock();
     if !ptys[pair].in_use {
         return;
@@ -540,14 +632,26 @@ pub fn add_ref(pair: usize, is_master: bool) {
     }
 }
 
-/// Open the slave end. EIO while the pair is still `TIOCSPTLCK`-locked, ENXIO
-/// if the master is gone.
-pub fn slave_open(pair: usize) -> Result<(), i32> {
-    if pair >= MAX_PTYS {
-        return Err(-6); // ENXIO
+/// Open the controlling terminal of session `sid` if it is a pty or a virtual
+/// console (`/dev/tty`): `(pair, generation)`. Looked up and opened under one
+/// lock, so a hangup in between cannot give the old session a descriptor of
+/// the new generation.
+pub fn open_ctty(sid: u32) -> Option<Result<(PairId, u32), i32>> {
+    if sid == 0 {
+        return None;
     }
     let mut ptys = PTYS.lock();
-    let p = &mut ptys[pair];
+    let i = ptys.find(|p| p.in_use && p.master_refs > 0 && p.sid == sid)?;
+    Some(slave_open_locked(&mut ptys[i]).map(|g| (i, g)))
+}
+
+/// Open the slave end: the generation the new descriptor carries. EIO while
+/// the pair is still `TIOCSPTLCK`-locked, ENXIO if the master is gone.
+pub fn slave_open(pair: PairId) -> Result<u32, i32> {
+    slave_open_locked(&mut PTYS.lock()[pair])
+}
+
+fn slave_open_locked(p: &mut Pty) -> Result<u32, i32> {
     if !p.in_use || p.master_refs == 0 {
         return Err(-6); // ENXIO
     }
@@ -557,15 +661,12 @@ pub fn slave_open(pair: usize) -> Result<(), i32> {
     p.slave_refs += 1;
     p.slave_ever_opened = true;
     p.seq = p.seq.wrapping_add(1);
-    Ok(())
+    Ok(p.gen)
 }
 
 /// Drop one reference. The last master reference hangs the slave side up; the
 /// last reference of either kind once both are gone frees the pair.
-pub fn drop_ref(pair: usize, is_master: bool) {
-    if pair >= MAX_PTYS {
-        return;
-    }
+pub fn drop_ref(pair: PairId, is_master: bool) {
     let pending = {
         let mut ptys = PTYS.lock();
         let p = &mut ptys[pair];
@@ -588,12 +689,7 @@ pub fn drop_ref(pair: usize, is_master: bool) {
             // `/dev/tty` resolve to nothing (or, once sids recycle, to a
             // stranger's console), and a shell that died in raw mode would
             // leave the next `login:` prompt with no echo and no line editing.
-            p.sid = 0;
-            p.pgrp = 0;
-            p.canon_len = 0;
-            p.eof_pending = false;
-            p.to_slave.clear();
-            p.termios = Termios::default_console();
+            p.hang_up();
         }
 
         let mut pending = Pending(None);
@@ -602,7 +698,7 @@ pub fn drop_ref(pair: usize, is_master: bool) {
             // The controlling terminal went away: SIGHUP the foreground job.
             // Without this the child of a closed terminal emulator survives
             // as an orphan reading a pty nobody will ever write again.
-            pending = Pending(Some((p.pgrp, 1))); // SIGHUP
+            pending = Pending(Some((p.pgrp, p.sid, 1))); // SIGHUP
         }
         if p.master_refs == 0 && p.slave_refs == 0 {
             p.in_use = false;
@@ -613,7 +709,7 @@ pub fn drop_ref(pair: usize, is_master: bool) {
         pending
     };
     pending.fire();
-    sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair as u32));
+    sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair.slot() as u32));
 }
 
 // ── job control ──────────────────────────────────────────────────────────────
@@ -633,7 +729,7 @@ enum JobOp {
 /// [`crate::jobctl::check`], which may stop the caller and come back with
 /// `Retry` once the group is continued — hence the loop. A pair with no
 /// controlling session or no foreground group applies no job control.
-fn job_control(pair: usize, op: JobOp) -> isize {
+fn job_control(pair: PairId, gen: u32, op: JobOp) -> isize {
     const TOSTOP: u32 = 0x0100;
     loop {
         let (sid, pgrp, tostop) = {
@@ -641,6 +737,9 @@ fn job_control(pair: usize, op: JobOp) -> isize {
             let p = &ptys[pair];
             if !p.in_use {
                 return 0; // the operation itself reports the dead pair
+            }
+            if p.gen != gen {
+                return 0; // hung up: likewise
             }
             (p.sid, p.pgrp, p.termios.c_lflag & TOSTOP != 0)
         };
@@ -666,14 +765,11 @@ fn job_control(pair: usize, op: JobOp) -> isize {
 ///
 /// # Safety
 /// `buf` must be readable for `count` bytes in the caller's address space.
-unsafe fn slave_write_k(pair: usize, buf: *const u8, count: usize) -> isize {
-    if pair >= MAX_PTYS {
-        return -5;
-    }
+unsafe fn slave_write_k(pair: PairId, gen: u32, buf: *const u8, count: usize) -> isize {
     // Job control first, with no lock held: a background writer of its
     // controlling terminal takes SIGTTOU when the terminal has TOSTOP, and
     // the stop that implies parks this thread inside `check_write`.
-    let r = job_control(pair, JobOp::Write);
+    let r = job_control(pair, gen, JobOp::Write);
     if r != 0 {
         return r;
     }
@@ -682,10 +778,8 @@ unsafe fn slave_write_k(pair: usize, buf: *const u8, count: usize) -> isize {
     if !p.in_use {
         return -5; // EIO
     }
-    if p.master_refs == 0 {
-        // Nothing will ever read this. EPIPE mirrors a pipe with no reader,
-        // and the caller's SIGPIPE machinery already understands it.
-        return -32;
+    if p.gen != gen || p.master_refs == 0 {
+        return -5; // EIO: hung up
     }
     let oflag = p.termios.c_oflag;
     let mut n = 0usize;
@@ -721,7 +815,7 @@ unsafe fn slave_write_k(pair: usize, buf: *const u8, count: usize) -> isize {
     // paint it now, in the writer's context, before returning.
     let vt = vt_of(pair);
     if vt != 0 { crate::vt::flush_output(vt); }
-    sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair as u32));
+    sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair.slot() as u32));
     n as isize
 }
 
@@ -729,8 +823,8 @@ unsafe fn slave_write_k(pair: usize, buf: *const u8, count: usize) -> isize {
 ///
 /// # Safety
 /// `buf` must be writable for `count` bytes in the caller's address space.
-unsafe fn master_read_k(pair: usize, buf: *mut u8, count: usize) -> isize {
-    if pair >= MAX_PTYS || count == 0 {
+unsafe fn master_read_k(pair: PairId, buf: *mut u8, count: usize) -> isize {
+    if count == 0 {
         return 0;
     }
     let mut ptys = PTYS.lock();
@@ -760,7 +854,7 @@ unsafe fn master_read_k(pair: usize, buf: *mut u8, count: usize) -> isize {
     drop(ptys);
     // Draining frees space — a slave blocked writing a long output has a new
     // POLLOUT edge.
-    sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair as u32));
+    sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair.slot() as u32));
     n as isize
 }
 
@@ -831,10 +925,7 @@ fn commit_line(p: &mut Pty) {
 ///
 /// # Safety
 /// `buf` must be readable for `count` bytes in the caller's address space.
-unsafe fn master_write_k(pair: usize, buf: *const u8, count: usize) -> isize {
-    if pair >= MAX_PTYS {
-        return -5;
-    }
+unsafe fn master_write_k(pair: PairId, buf: *const u8, count: usize) -> isize {
     let pending;
     let n;
     {
@@ -843,7 +934,7 @@ unsafe fn master_write_k(pair: usize, buf: *const u8, count: usize) -> isize {
         if !p.in_use {
             return -5; // EIO
         }
-        let mut sig: Option<(u32, u32)> = None;
+        let mut sig: Option<(u32, u32, u32)> = None;
         let mut i = 0usize;
         while i < count {
             let iflag = p.termios.c_iflag;
@@ -888,7 +979,7 @@ unsafe fn master_write_k(pair: usize, buf: *const u8, count: usize) -> isize {
                     // One signal per write is enough: the burst that follows a
                     // held-down ^C would otherwise deliver a dozen.
                     if sig.is_none() {
-                        sig = Some((p.pgrp, s));
+                        sig = Some((p.pgrp, p.sid, s));
                     }
                     i += 1;
                     continue;
@@ -980,7 +1071,7 @@ unsafe fn master_write_k(pair: usize, buf: *const u8, count: usize) -> isize {
         // Echo for a console lands in `to_master` like any other output.
         let vt = vt_of(pair);
         if vt != 0 { crate::vt::flush_output(vt); }
-        sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair as u32));
+        sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair.slot() as u32));
     }
     if n == 0 && count > 0 {
         return -11; // EAGAIN — input queue full, nothing consumed
@@ -994,14 +1085,14 @@ unsafe fn master_write_k(pair: usize, buf: *const u8, count: usize) -> isize {
 ///
 /// # Safety
 /// `buf` must be writable for `count` bytes in the caller's address space.
-unsafe fn slave_read_k(pair: usize, buf: *mut u8, count: usize) -> isize {
-    if pair >= MAX_PTYS || count == 0 {
+unsafe fn slave_read_k(pair: PairId, gen: u32, buf: *mut u8, count: usize) -> isize {
+    if count == 0 {
         return 0;
     }
     // A background process reading its controlling terminal is stopped with
     // SIGTTIN (or told EIO if it cannot be) before any byte is looked at —
     // `n_tty_read`'s `job_control()` gate. No lock held across it.
-    let r = job_control(pair, JobOp::Read);
+    let r = job_control(pair, gen, JobOp::Read);
     if r != 0 {
         return r;
     }
@@ -1012,7 +1103,7 @@ unsafe fn slave_read_k(pair: usize, buf: *mut u8, count: usize) -> isize {
     if vt != 0 { crate::vt::pump_input(vt); }
     let mut ptys = PTYS.lock();
     let p = &mut ptys[pair];
-    if !p.in_use {
+    if !p.in_use || p.gen != gen {
         return 0;
     }
     if p.to_slave.count == 0 {
@@ -1059,18 +1150,16 @@ unsafe fn slave_read_k(pair: usize, buf: *mut u8, count: usize) -> isize {
     }
     p.seq = p.seq.wrapping_add(1);
     drop(ptys);
-    sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair as u32));
+    sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair.slot() as u32));
     n as isize
 }
 
 // ── poll ─────────────────────────────────────────────────────────────────────
 
 /// Poll mask for one end. Mirrors the read paths exactly, or an epoll consumer
-/// wakes on a readability the following `read` denies.
-pub fn poll_mask(pair: usize, is_master: bool) -> u32 {
-    if pair >= MAX_PTYS {
-        return POLLERR;
-    }
+/// wakes on a readability the following `read` denies. `gen`: the slave
+/// descriptor's generation (unused for a master).
+pub fn poll_mask(pair: PairId, is_master: bool, gen: u32) -> u32 {
     // Same as `slave_read`: readiness must include keystrokes still queued on
     // the IRQ side, or a poller parks on input that is already there.
     if !is_master {
@@ -1081,6 +1170,9 @@ pub fn poll_mask(pair: usize, is_master: bool) -> u32 {
     let p = &ptys[pair];
     if !p.in_use {
         return POLLERR | POLLHUP;
+    }
+    if !is_master && p.gen != gen {
+        return POLLIN | POLLOUT | POLLERR | POLLHUP; // Linux hung_up_tty_poll
     }
     let mut mask = 0;
     if is_master {
@@ -1107,28 +1199,21 @@ pub fn poll_mask(pair: usize, is_master: bool) -> u32 {
     mask
 }
 
-/// Bytes a `FIONREAD` on this end would report.
-pub fn readable_bytes(pair: usize, is_master: bool) -> usize {
-    if pair >= MAX_PTYS {
-        return 0;
-    }
+/// Bytes a `FIONREAD` on this end would report; None for a hung-up slave.
+pub fn readable_bytes(pair: PairId, is_master: bool, gen: u32) -> Option<usize> {
     let ptys = PTYS.lock();
     let p = &ptys[pair];
+    if !is_master && p.gen != gen {
+        return None;
+    }
     if !p.in_use {
-        return 0;
+        return Some(0);
     }
-    if is_master {
-        p.to_master.count
-    } else {
-        p.to_slave.count
-    }
+    Some(if is_master { p.to_master.count } else { p.to_slave.count })
 }
 
 /// Poll-edge counter, for the same edge-triggered epoll bookkeeping pipes use.
-pub fn seq(pair: usize) -> u64 {
-    if pair >= MAX_PTYS {
-        return 0;
-    }
+pub fn seq(pair: PairId) -> u64 {
     PTYS.lock()[pair].seq
 }
 
@@ -1160,18 +1245,28 @@ const TIOCGPTLCK: usize = 0x8004_5439;
 const TIOCSIG: usize = 0x4004_5436;
 
 /// Terminal ioctls on either end of a pair. Returns 0, a value, or `-errno`.
+/// `gen` is the slave descriptor's generation (unused for a master); one that
+/// was hung up answers EIO, or ENOTTY to `tcsetpgrp`, as on Linux.
 ///
 /// # Safety
 /// `arg` is a userspace pointer for the commands that take one.
-pub unsafe fn ioctl(pair: usize, is_master: bool, cmd: usize, arg: usize) -> isize {
-    if pair >= MAX_PTYS {
-        return -25; // ENOTTY
+pub unsafe fn ioctl(pair: PairId, is_master: bool, gen: u32, cmd: usize, arg: usize) -> isize {
+    if !is_master && slave_hung(pair, gen) {
+        return if cmd == TIOCSPGRP { -25 } else { -5 };
     }
     // Sampled before the pool lock is taken. `current_sid_pgid` takes the
     // scheduler's run-queue lock, and PTYS → RUN_QUEUE is exactly the
     // inversion the `Pending` dance at the end of this function exists to
     // avoid — see its doc comment. Cheap enough to read unconditionally.
     let (cur_sid, cur_pgid) = sched::current_sid_pgid();
+    // Whether the caller may claim a terminal at all, and whether it may take
+    // one from another session: asked before the pool lock for the same reason.
+    let (may_claim, may_steal) = if cmd == TIOCSCTTY {
+        (crate::may_claim_ctty(cur_sid) && !crate::console_is_ctty_of(cur_sid), crate::may_steal_ctty(arg))
+    } else {
+        (false, false)
+    };
+    let leader = matches!(cmd, TIOCSCTTY | TIOCNOTTY) && sched::current_tgid() == cur_sid;
     let mut set_pgid = 0u32;
     if cmd == TIOCSPGRP {
         // tcsetpgrp(3), Linux `tiocspgrp()`, evaluated before the pool lock
@@ -1200,23 +1295,31 @@ pub unsafe fn ioctl(pair: usize, is_master: bool, cmd: usize, arg: usize) -> isi
         if !sched::pgrp_in_session(pgid, term_sid) {
             return -1; // EPERM
         }
-        let r = job_control(pair, JobOp::SetPgrp);
+        let r = job_control(pair, gen, JobOp::SetPgrp);
         if r != 0 {
             return r;
         }
     }
     let pending;
     let rc;
+    let mut cont = 0u32; // group of session `cur_sid` to send SIGCONT after `pending`
     // Set when a termios change moved bytes into the slave queue; the waiters
     // are woken after the pool lock is dropped, exactly as `master_write` does.
     let mut committed = false;
     {
         let mut ptys = PTYS.lock();
+        let has_ctty = cmd == TIOCSCTTY
+            && ptys.iter().any(|p| p.in_use && p.master_refs > 0 && cur_sid != 0 && p.sid == cur_sid);
         let p = &mut ptys[pair];
         if !p.in_use {
             return -25;
         }
-        let mut sig: Option<(u32, u32)> = None;
+        // Again under the lock the command runs with: a hangup may have come
+        // since the first look.
+        if !is_master && p.gen != gen {
+            return if cmd == TIOCSPGRP { -25 } else { -5 };
+        }
+        let mut sig: Option<(u32, u32, u32)> = None;
         rc = match cmd {
             TIOCGPTN => {
                 if arg == 0 {
@@ -1226,6 +1329,8 @@ pub unsafe fn ioctl(pair: usize, is_master: bool, cmd: usize, arg: usize) -> isi
                     0
                 }
             }
+            // The master's own commands, as on Linux.
+            TIOCSPTLCK | TIOCGPTLCK | TIOCSIG if !is_master => -25,
             TIOCSPTLCK => {
                 if arg == 0 {
                     -14
@@ -1266,7 +1371,7 @@ pub unsafe fn ioctl(pair: usize, is_master: bool, cmd: usize, arg: usize) -> isi
                     // exists; a full-screen program that never gets it keeps
                     // drawing to the old geometry.
                     if changed && p.pgrp != 0 {
-                        sig = Some((p.pgrp, 28)); // SIGWINCH
+                        sig = Some((p.pgrp, p.sid, 28)); // SIGWINCH
                     }
                     0
                 }
@@ -1301,14 +1406,34 @@ pub unsafe fn ioctl(pair: usize, is_master: bool, cmd: usize, arg: usize) -> isi
                 // what makes ^C and SIGWINCH have somewhere to go. `login_tty`
                 // (and every terminal emulator open-coding it) calls setsid
                 // first, so `cur_sid == cur_pgid == the caller's pid` here.
-                p.sid = cur_sid;
-                p.pgrp = cur_pgid;
-                0
+                // Linux tiocsctty(): only a session leader without a terminal
+                // takes one, and only CAP_SYS_ADMIN one that is in use.
+                if leader && p.sid == cur_sid {
+                    0
+                } else if !may_claim || has_ctty || (p.sid != 0 && !may_steal) {
+                    -1 // EPERM
+                } else {
+                    p.sid = cur_sid;
+                    p.pgrp = cur_pgid;
+                    0
+                }
             }
             TIOCNOTTY => {
-                p.sid = 0;
-                p.pgrp = 0;
-                0
+                // Linux disassociate_ctty(): the caller's own terminal only.
+                // The leader gives it up for the session, whose foreground
+                // group is told. A terminal belongs to a session here, not to
+                // single processes, so for a member nothing changes.
+                if cur_sid == 0 || p.sid != cur_sid {
+                    -25
+                } else {
+                    if leader {
+                        sig = Some((p.pgrp, cur_sid, 1)); // SIGHUP
+                        cont = p.pgrp;
+                        p.sid = 0;
+                        p.pgrp = 0;
+                    }
+                    0
+                }
             }
             TIOCGSID => {
                 if arg == 0 {
@@ -1322,11 +1447,12 @@ pub unsafe fn ioctl(pair: usize, is_master: bool, cmd: usize, arg: usize) -> isi
             TIOCSIG => {
                 // A master asking for a signal on the slave's foreground job.
                 // Linux passes the signal number by value, not by pointer.
+                // Linux pty_signal(): the keyboard's signals only.
                 let s = arg as i32;
-                if !(1..=64).contains(&s) {
-                    -22
+                if !matches!(s, 2 | 3 | 20) {
+                    -22 // not SIGINT, SIGQUIT or SIGTSTP
                 } else {
-                    sig = Some((p.pgrp, s as u32));
+                    sig = Some((p.pgrp, p.sid, s as u32));
                     0
                 }
             }
@@ -1425,8 +1551,11 @@ pub unsafe fn ioctl(pair: usize, is_master: bool, cmd: usize, arg: usize) -> isi
         pending = Pending(sig);
     }
     pending.fire();
+    if cont != 0 {
+        let _ = sched::kill_pgrp_in(cont, cur_sid, 18, sched::SigInfo::KERNEL);
+    }
     if committed {
-        sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair as u32));
+        sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair.slot() as u32));
     }
     // Report pgrp/sid in the caller's pid-namespace view (needs RUN_QUEUE, so
     // after the pool lock is dropped; `arg` is the kernel bounce copy).
@@ -1440,10 +1569,7 @@ pub unsafe fn ioctl(pair: usize, is_master: bool, cmd: usize, arg: usize) -> isi
 }
 
 /// The pty's current window size, for a `TIOCGWINSZ` answered elsewhere.
-pub fn winsize(pair: usize) -> (u16, u16) {
-    if pair >= MAX_PTYS {
-        return (24, 80);
-    }
+pub fn winsize(pair: PairId) -> (u16, u16) {
     let ptys = PTYS.lock();
     (ptys[pair].winsize[0], ptys[pair].winsize[1])
 }
@@ -1452,22 +1578,23 @@ pub fn winsize(pair: usize) -> (u16, u16) {
 // The pty paths work under the PTYS spinlock, so user memory is never
 // touched there: these bounce the caller's buffer through kernel memory with
 // the fault-tolerant uaccess copy (a bad pointer is EFAULT) and run the
-// `_k` bodies on the kernel copy.
+// `_k` bodies on the kernel copy. The buffer is one of the kernel's own for a
+// splice or sendfile; the system calls that get it from a program check its range.
 
 /// Bounce size: one chunk per pass of a `_k` body.
 const BOUNCE: usize = 16 * 1024;
 
-unsafe fn write_user_chunks(pair: usize, buf: *const u8, count: usize,
-                            body: unsafe fn(usize, *const u8, usize) -> isize) -> isize {
-    if count == 0 { return body(pair, buf, 0); }
+unsafe fn write_user_chunks(buf: *const u8, count: usize,
+                            body: impl Fn(*const u8, usize) -> isize) -> isize {
+    if count == 0 { return body(buf, 0); }
     let mut kbuf = alloc::vec![0u8; count.min(BOUNCE)];
     let mut total = 0usize;
     while total < count {
         let n = (count - total).min(kbuf.len());
-        if sched::uaccess::copy_from_user(kbuf.as_mut_ptr(), buf as usize + total, n) != 0 {
+        if sched::uaccess::copy_raw(kbuf.as_mut_ptr(), buf.add(total), n) != 0 {
             return if total > 0 { total as isize } else { -14 };
         }
-        let r = body(pair, kbuf.as_ptr(), n);
+        let r = body(kbuf.as_ptr(), n);
         if r < 0 { return if total > 0 { total as isize } else { r }; }
         total += r as usize;
         if (r as usize) < n { break; }
@@ -1475,44 +1602,47 @@ unsafe fn write_user_chunks(pair: usize, buf: *const u8, count: usize,
     total as isize
 }
 
-unsafe fn read_user_chunk(pair: usize, buf: *mut u8, count: usize,
-                          body: unsafe fn(usize, *mut u8, usize) -> isize) -> isize {
+unsafe fn read_user_chunk(buf: *mut u8, count: usize,
+                          body: impl Fn(*mut u8, usize) -> isize) -> isize {
     let mut kbuf = alloc::vec![0u8; count.min(BOUNCE)];
-    let r = body(pair, kbuf.as_mut_ptr(), kbuf.len());
-    if r > 0 && sched::uaccess::copy_to_user(buf as usize, kbuf.as_ptr(), r as usize) != 0 {
+    let r = body(kbuf.as_mut_ptr(), kbuf.len());
+    if r > 0 && sched::uaccess::copy_raw(buf, kbuf.as_ptr(), r as usize) != 0 {
         return -14;
     }
     r
 }
 
-/// The slave writes `count` bytes from the caller's user buffer `buf`.
+/// The slave writes `count` bytes from the caller's buffer `buf`, through
+/// a descriptor of generation `gen`.
 ///
 /// # Safety
-/// `buf` is a user address of the calling task (checked by the copy).
-pub unsafe fn slave_write(pair: usize, buf: *const u8, count: usize) -> isize {
-    write_user_chunks(pair, buf, count, slave_write_k)
+/// `buf` is a user address of the calling task (the system call checked the range; the copy survives a fault) or kernel
+/// memory of `count` bytes.
+pub unsafe fn slave_write(pair: PairId, gen: u32, buf: *const u8, count: usize) -> isize {
+    write_user_chunks(buf, count, |k, n| unsafe { slave_write_k(pair, gen, k, n) })
 }
 
 /// The master writes `count` bytes from the caller's user buffer `buf`.
 ///
 /// # Safety
 /// See [`slave_write`].
-pub unsafe fn master_write(pair: usize, buf: *const u8, count: usize) -> isize {
-    write_user_chunks(pair, buf, count, master_write_k)
+pub unsafe fn master_write(pair: PairId, buf: *const u8, count: usize) -> isize {
+    write_user_chunks(buf, count, |k, n| unsafe { master_write_k(pair, k, n) })
 }
 
-/// The slave reads into the caller's user buffer `buf`.
+/// The slave reads into the caller's user buffer `buf`, through a descriptor
+/// of generation `gen`.
 ///
 /// # Safety
 /// See [`slave_write`].
-pub unsafe fn slave_read(pair: usize, buf: *mut u8, count: usize) -> isize {
-    read_user_chunk(pair, buf, count, slave_read_k)
+pub unsafe fn slave_read(pair: PairId, gen: u32, buf: *mut u8, count: usize) -> isize {
+    read_user_chunk(buf, count, |k, n| unsafe { slave_read_k(pair, gen, k, n) })
 }
 
 /// The master reads into the caller's user buffer `buf`.
 ///
 /// # Safety
 /// See [`slave_write`].
-pub unsafe fn master_read(pair: usize, buf: *mut u8, count: usize) -> isize {
-    read_user_chunk(pair, buf, count, master_read_k)
+pub unsafe fn master_read(pair: PairId, buf: *mut u8, count: usize) -> isize {
+    read_user_chunk(buf, count, |k, n| unsafe { master_read_k(pair, k, n) })
 }

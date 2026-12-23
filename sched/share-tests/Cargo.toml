@@ -1,0 +1,13 @@
+# Host unit tests for the per-user shares of common tables (sched/src/share.rs).
+#
+#   cd sched/share-tests && cargo test
+[package]
+name = "share-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"

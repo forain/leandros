@@ -794,9 +794,10 @@ if [ "$BOOT_MODE" = "uefi" ] && [ -f "$DISK_IMAGE" ] \
         arch boot capability drivers elf ipc kernel lib mm ports sched servers userland \
         scripts/build-all.sh scripts/build-userland.sh scripts/mkfs-f2fs-populated.py \
         scripts/f2fslx.py scripts/f2fslxpop.py scripts/mkfs-f2fs-home.py 2>/dev/null)
-    if [ "$OS" = "Darwin" ]; then IMG_TS=$(stat -f %m "$DISK_IMAGE"); else IMG_TS=$(stat -c %Y "$DISK_IMAGE"); fi
+    # A Mac may have GNU's stat and date first in PATH: try both forms.
+    IMG_TS=$(stat -c %Y "$DISK_IMAGE" 2>/dev/null || stat -f %m "$DISK_IMAGE" 2>/dev/null || true)
     if [ -n "$SRC_TS" ] && [ -n "$IMG_TS" ] && [ "$IMG_TS" -lt "$SRC_TS" ]; then
-        _fmt_ts() { if [ "$OS" = "Darwin" ]; then date -r "$1" '+%F %R'; else date -d "@$1" '+%F %R'; fi; }
+        _fmt_ts() { date -d "@$1" '+%F %R' 2>/dev/null || date -r "$1" '+%F %R' 2>/dev/null || echo "$1"; }
         echo "⚠️  STALE IMAGE: $DISK_IMAGE ($(_fmt_ts "$IMG_TS")) is older than the last"
         echo "   source commit ($(_fmt_ts "$SRC_TS")), so this boots the OLD build."
         echo "   Rebuild: ./scripts/build-all.sh --arch $ARCH"
@@ -1129,7 +1130,7 @@ else
         # VirtIO-GPU console on a secondary, unseen head.  Disabling it makes
         # VirtIO-GPU the sole display — matching the UEFI path above.
         exec $QEMU_SYSTEM $MACHINE_ARGS -cpu max -accel tcg -m ${LEANDROS_QEMU_MEM:-4G} \
-            -kernel "$KERNEL_ELF" -append "root=/dev/vda" \
+            -kernel "$KERNEL_ELF" -append "root=/dev/vda leandros.vmimage=1" \
             -device loader,file=initrd-x86_64.cpio,addr=0x10000000,force-raw=on \
             -drive if=none,id=data0,format=raw,file="$DATA0_IMG" \
             -device virtio-blk-pci,drive=data0 \

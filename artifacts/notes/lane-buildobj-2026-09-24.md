@@ -8,7 +8,7 @@ outputs.
 ## Root cause (confirmed)
 `../doomgeneric` is a shared, non-git sibling checkout: every worktree of this
 repo on the Mac resolves `../doomgeneric` to the same physical directory
-(`/Users/forain/code/doomgeneric`), since they all share `~/code/` as parent.
+(`~/code/doomgeneric`), since they all share `~/code/` as parent.
 `build_doom()` in `scripts/build-all.sh` ran `make -f Makefile.leandros ...
 clean` there before every build. `Makefile.leandros`'s `clean` target was
 `rm -rf x86_64 aarch64 doom-x86_64 doom-aarch64` — unconditional, both arches.
@@ -67,7 +67,7 @@ throughout both builds' lifetime:
   a valid ELF every time, **zero transient small/torn-file observations**
   during the ~1s window both links race to produce/replace it.
 - Also confirmed both arches build+link cleanly against the real
-  `libleandros_libc.a` from `/Users/forain/code/leandros/userland/target/...`
+  `libleandros_libc.a` from `~/code/leandros/userland/target/...`
   (aarch64: 1,579,552-byte ELF; x86_64: 1,653,496-byte ELF), before wiring
   OBJDIR into build-all.sh.
 
@@ -110,7 +110,7 @@ Both QEMU instances stopped cleanly afterward.
 ## Files touched
 - `scripts/build-all.sh` (`build_doom()`)
 - `scripts/vendor/doomgeneric/Makefile.leandros` (new, vendored)
-- `/Users/forain/code/doomgeneric/Makefile.leandros` (shared sibling, updated
+- `~/code/doomgeneric/Makefile.leandros` (shared sibling, updated
   by the vendoring copy the first time build-all.sh ran under this branch —
   not a repo file, not committed, affects all worktrees on this Mac
   immediately)

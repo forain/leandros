@@ -213,7 +213,7 @@ pub unsafe extern "C" fn fchmod(fd: c_int, mode: mode_t) -> c_int {
 /// Change a file's owning uid/gid (`u32::MAX` for either leaves it unchanged).
 #[no_mangle]
 pub unsafe extern "C" fn chown(path: *const u8, uid: u32, gid: u32) -> c_int {
-    let r = syscall4(nr::FCHOWNAT, AT_FDCWD as usize, path as usize, uid as usize, gid as usize);
+    let r = syscall5(nr::FCHOWNAT, AT_FDCWD as usize, path as usize, uid as usize, gid as usize, 0);
     if r < 0 { set_errno(-r as i32); -1 } else { 0 }
 }
 

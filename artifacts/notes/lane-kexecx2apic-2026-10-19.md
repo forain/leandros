@@ -59,7 +59,7 @@ was exercised only as a kexec'd kernel, which arrives with EXTD=1. That is the
 same code path.
 
 Desktop method: no git refresh. The lane kernels were copied by scp to
-`/run/media/forain/samsung970pro512/kx2a`, and images were copied from the
+`/mnt/disk/kx2a`, and images were copied from the
 desktop's b315ee91 build. That scratch dir was deleted after the runs.
 
 ## Out of scope / left

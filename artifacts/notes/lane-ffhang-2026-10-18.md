@@ -17,7 +17,7 @@ thing under 63bcebe2.
 
 ## Evidence that the original failure was a blanked screen
 
-Laptop klog `artifacts/remote-logs/20261018-041004-172.16.149.179/klog-all.txt`
+Laptop klog `artifacts/remote-logs/20261018-041004-192.0.2.179/klog-all.txt`
 (main checkout), boot 26 = b6e6f363 with the ready list on:
 - The i915 `flips N/s` stats stop about 20 min after boot (the greeter's idle
   screen-off: a fade burst of ~14 flips/s, then nothing). Firefox was started

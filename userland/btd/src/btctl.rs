@@ -5,12 +5,16 @@
 //! btctl scan [SECS]               inquiry + LE scan (default 10 s), prints devices as found
 //! btctl devices                   known devices      (alias: list)
 //! btctl paired-devices            bonded devices only
-//! btctl pair ADDR                 bond (SSP just-works / PIN 0000), stores the link key
-//! btctl connect ADDR [PSM]        no PSM: bring the link up + authenticate (pair if needed);
-//!                                 with PSM (e.g. 0x13 HID interrupt): open the channel and hex-dump
-//!                                 what arrives until the peer closes it
+//! btctl pair ADDR                 bond (SSP just-works / PIN 0000), stores the link key; for a paired
+//!                                 device that was reset: replaces its key
+//! btctl connect ADDR [PSM]        no PSM: bring the link up + authenticate (an unpaired device is
+//!                                 paired first; a paired one is never paired again);
+//!                                 with PSM (e.g. 0x13 HID interrupt, paired devices only): open the
+//!                                 channel and hex-dump what arrives until the peer closes it
 //! btctl disconnect ADDR
 //! btctl remove ADDR               forget the link key
+//! btctl block|unblock ADDR        refuse every connection and pairing with ADDR
+//! btctl power on|off              radio on or off (both survive a restart)
 //! ```
 //! Needs root (btd.sock is 0600). Exit status: 0 ok, 1 error, 2 usage.
 #![no_std]
@@ -24,7 +28,7 @@ use btd::client::{Bt, Error};
 use btd::{status, Addr, DeviceInfo, Msg};
 
 fn usage() -> i32 {
-    eprintln!("usage: btctl show|scan [SECS]|devices|list|paired-devices|pair ADDR|connect ADDR [PSM]|disconnect ADDR|remove ADDR");
+    eprintln!("usage: btctl show|scan [SECS]|devices|list|paired-devices|pair ADDR|connect ADDR [PSM]|disconnect ADDR|remove ADDR|block ADDR|unblock ADDR|power on|off");
     2
 }
 
@@ -34,6 +38,9 @@ fn fail(what: &str, e: Error) -> i32 {
         Error::Io(e) => eprintln!("btctl: {}: errno {}", what, e),
         Error::Status(s) => eprintln!("btctl: {}: {}", what, status::name(s)),
     }
+    if what == "connect" && e == Error::Status(status::AUTH_FAILED) {
+        eprintln!("btctl: the device is not paired, or it has lost its pairing: btctl remove ADDR, then btctl pair ADDR");
+    }
     1
 }
 
@@ -41,6 +48,8 @@ fn print_dev(prefix: &str, d: &DeviceInfo) {
     say!("{}Device {} {}", prefix, d.addr, if d.name.is_empty() { "(unknown)" } else { d.name.as_str() });
     if d.flags & 4 != 0 { say!(" [LE]"); }
     if d.flags & 1 != 0 { say!(" [paired]"); }
+    if d.flags & 32 != 0 { say!(" [blocked]"); }
+    if d.flags & 16 != 0 { say!(" [key rejected: remove and pair again]"); }
     if d.flags & 2 != 0 { say!(" [connected]"); }
     if d.class != 0 { say!(" class 0x{:06x}", d.class); }
     if d.rssi != 0 { say!(" rssi {}", d.rssi); }
@@ -64,7 +73,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     let a2 = if argc > 2 { Some(arg(argv, 2)) } else { None };
     let a3 = if argc > 3 { Some(arg(argv, 3)) } else { None };
     let addr = a2.and_then(Addr::parse);
-    let needs_addr = matches!(cmd, "pair" | "connect" | "disconnect" | "remove");
+    let needs_addr = matches!(cmd, "pair" | "connect" | "disconnect" | "remove" | "block" | "unblock");
     if needs_addr && addr.is_none() { return usage(); }
     let mut bt = match Bt::open() { Ok(b) => b, Err(e) => return fail("connect to btd", e) };
     match cmd {
@@ -72,7 +81,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             Ok(Msg::InfoRsp { addr, hci_ver, lmp_subver, manufacturer, state, name }) => {
                 sayln!("Controller {} {}", addr, name);
                 sayln!("\tHCI version: {}  LMP subversion: 0x{:04x}  Manufacturer: {}", hci_ver, lmp_subver, manufacturer);
-                sayln!("\tState: {}", ["initialising", "ready", "dead"].get(state as usize).unwrap_or(&"?"));
+                sayln!("\tState: {}", ["initialising", "ready", "dead", "off"].get(state as usize).unwrap_or(&"?"));
                 0
             }
             Ok(_) => 1,
@@ -97,6 +106,17 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             Ok(()) => { sayln!("Pairing successful"); 0 }
             Err(e) => fail("pair", e),
         },
+        "block" | "unblock" => match bt.block(addr.unwrap(), cmd == "block") {
+            Ok(()) => { sayln!("Device {}ed", cmd); 0 }
+            Err(e) => fail(cmd, e),
+        },
+        "power" => {
+            let on = match a2 { Some("on") => true, Some("off") => false, _ => return usage() };
+            match bt.power(on) {
+                Ok(()) => { sayln!("Power {}", if on { "on" } else { "off" }); 0 }
+                Err(e) => fail("power", e),
+            }
+        }
         "remove" => match bt.remove(addr.unwrap()) {
             Ok(()) => { sayln!("Device has been removed"); 0 }
             Err(e) => fail("remove", e),
@@ -108,7 +128,13 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         "connect" => {
             let a = addr.unwrap();
             let Some(psm) = a3.map(parse_num) else {
-                return match bt.pair(a) {
+                let mut paired = false;
+                if let Err(e) = bt.devices(Msg::Devices, btd::bt_host::api::op::DEVICES, |d| paired |= d.addr == a && d.flags & 1 != 0) {
+                    return fail("connect", e);
+                }
+                // btd authenticates a paired device for any channel, SDP included.
+                let r = if paired { bt.connect(a, 0x0001).map(|_| ()) } else { bt.pair(a) };
+                return match r {
                     Ok(()) => { sayln!("Connection successful"); 0 }
                     Err(e) => fail("connect", e),
                 };

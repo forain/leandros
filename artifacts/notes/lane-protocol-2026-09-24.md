@@ -5,8 +5,8 @@ Prior wave write-up: `artifacts/notes/wave-2026-09-18.md` + `lane-<name>-2026-09
 
 ## Machines
 - **Mac** (this host): aarch64 **HVF** (fast), x86_64 TCG (slow). Worktree: `git worktree add ~/code/leandros-<lane> -b lane/<lane> origin/main`.
-- **linux desktop** `ssh forain@172.16.158.150` (Tailscale fallback `100.106.210.103`): x86_64 **KVM**, host GPU (Venus/Zink). Repo `/home/forain/Projects/leandros`; create worktrees under `/run/media/forain/samsung970pro512/leandros-siblings/leandros-<lane>` (`/` is nearly full). Run `git fetch origin` there first.
-- **linux laptop** `ssh forain@172.16.149.179`: x86_64 **KVM** (i5-8350U, 15 GB — one QEMU at a time), aarch64 TCG slow. Repo `~/Projects/leandros`, worktrees `~/Projects/leandros-<lane>`. sudo needs a password. zsh non-interactive PATH from `~/.zshenv`. Owned by lane `sessmisc` this wave.
+- **linux desktop** `ssh user@192.0.2.150` (Tailscale fallback `203.0.113.103`): x86_64 **KVM**, host GPU (Venus/Zink). Repo `~/Projects/leandros`; create worktrees under `/mnt/disk/leandros-siblings/leandros-<lane>` (`/` is nearly full). Run `git fetch origin` there first.
+- **linux laptop** `ssh user@192.0.2.179`: x86_64 **KVM** (i5-8350U, 15 GB — one QEMU at a time), aarch64 TCG slow. Repo `~/Projects/leandros`, worktrees `~/Projects/leandros-<lane>`. sudo needs a password. zsh non-interactive PATH from `~/.zshenv`. Owned by lane `sessmisc` this wave.
 - Pick machine by accelerator, not arch. `pkill` over ssh: use `qemu-system-aarch6[4]` / `qemu-system-x86_6[4]` patterns, and only kill QEMUs YOU started (by pid) — other lanes share the machine.
 
 ## Rules

@@ -1,6 +1,6 @@
 # lane/tsccal — x86_64 kernel clocks on the calibrated TSC (2026-09-18)
 
-Machine: linux laptop 172.16.149.179 (i5-8350U, host TSC 1896.002 MHz per Linux's
+Machine: linux laptop 192.0.2.179 (i5-8350U, host TSC 1896.002 MHz per Linux's
 refined calibration), worktree `~/Projects/leandros-tsccal`. x86_64 iterated under
 KVM there; aarch64 verified under TCG there; x86_64/TCG verified on the Mac.
 

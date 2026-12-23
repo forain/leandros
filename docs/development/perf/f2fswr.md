@@ -1,5 +1,7 @@
 # f2fswr: f2fs / tmpfs write-side rows against Linux (2026-12-13)
 
+> **Historical numbers** (2026-12-13). The findings explain the design; take new numbers before quoting any.
+
 Rows (score L/A, below 1 = behind) from perfab 2026-12-13 on main b222cb484: fs_f2fs write_fsync_4k 0.36, create_unlink_t4 0.39,
 copy_file_range 0.62, copy_rw 0.69; fs_tmpfs create_unlink_t4 0.64, write_fsync_4k 0.69.
 Method: perfab `--groups fs --cases "fs_f2fs fs_tmpfs"`, 3 reps interleaved L/A, medians, host load 3-4 (quiet); single rows by hand over ssh

@@ -125,6 +125,8 @@ SERIAL_LOG   = f"/tmp/leandros{_TAG}-serial.log"
 SERIAL_FULL_LOG = f"/tmp/leandros{_TAG}-serial-full.log"
 QEMU_STDERR_LOG = f"/tmp/leandros{_TAG}-qemu-stderr.log"
 QEMU_TRACE_LOG = f"/tmp/leandros{_TAG}-qemu-trace.log"
+START_ERROR = f"/tmp/leandros{_TAG}-start-error.log"   # why the last `start` failed, for the caller's second try
+SHARED_VM_NOTE = "LEANDROS_SHARED_VM_NOTE"   # set by runtests for a test that must not start a VM (see cmd_start)
 
 # Progress must be visible when the output is piped or captured: line-buffer
 # stdout/stderr regardless of how python was started (no `python3 -u` needed).
@@ -645,7 +647,12 @@ _PASTE_ON  = b"\x1b[?2004h"
 # "-> " diagnostics by the dozen (scmtest emits one per subtest, e.g.
 # "read via received fd -> 5 bytes"), so that heuristic cut a 25-subtest run
 # off after the first one and the truncation read as a hang.
-_PROMPT_TAIL_RE = re.compile(r"\n\S*[#$>] \Z")
+#
+# "## " is not a prompt but the start of a line of init's banners, and a read of
+# the serial line can end right there: `start` then said "Shell ready." before
+# there was a login, and the name typed next was dropped with all input that
+# comes before the login.
+_PROMPT_TAIL_RE = re.compile(r"\n(?!##+ )\S*[#$>] \Z")
 
 # Kernel diagnostics the BSP timer tick writes straight to the UART, e.g.
 # "[TLBSTAT] t=10 flush=172 ...\n" every 10 s after a period with an exec.
@@ -675,7 +682,7 @@ def _login_prompt_seen(buf: bytes) -> bool:
     login's password), with kernel diagnostic lines and escapes removed."""
     text = _strip_ansi(_KLOG_LINE_RE.sub(b"", buf)).decode("utf-8", errors="replace")
     text = re.sub(r"\x1b[=>78]", "", text).replace("\x1b", "")
-    return bool(re.search(r"\S[#$] ", text))
+    return bool(re.search(r"[^\s#][#$] ", text))
 
 
 def _at_prompt(buf: bytes) -> bool:
@@ -1285,7 +1292,13 @@ def _disk_args(virtio_args):
     `scripts/write-usb.sh <arch> --image <img> [--gpt] [--no-cmdline]`).
     Guest writes go straight into the image files. The sticks' device ids
     are usbstick0, usbstick1... (surprise removal:
-    `driver.py qmp device_del '{"id": "usbstick1"}'`)."""
+    `driver.py qmp device_del '{"id": "usbstick1"}'`).
+
+    LEANDROS_DISK_CACHE=<mode> sets QEMU's cache mode of the virtio disks. runtests.py sets `unsafe`: a flush of the
+    guest then does not wait for the host's disk. The data still survives a killed QEMU, only not a crash of the host."""
+    cache = os.environ.get("LEANDROS_DISK_CACHE", "")
+    if cache:
+        virtio_args = [a + f",cache={cache}" if a.startswith("if=none,") and "cache=" not in a else a for a in virtio_args]
     sticks = [x for x in os.environ.get("LEANDROS_USB_STICK", "").split(",") if x]
     if not sticks:
         return _root_bus_args(virtio_args)
@@ -1379,7 +1392,7 @@ def _build_direct_cmd(arch):
             "qemu-system-x86_64",
             "-machine", "q35", "-smp", "4,sockets=1,cores=2,threads=2", "-cpu", "max", "-m", _guest_mem(), "-accel", "tcg",
             "-kernel", kernel,
-            "-append", "root=/dev/vda",
+            "-append", "root=/dev/vda leandros.vmimage=1",
             "-device", f"loader,file={initrd},addr=0x10000000,force-raw=on",
             "-drive", f"if=none,id=data0,format=raw,file={data0}",
             "-device", "virtio-blk-pci,drive=data0",
@@ -1484,12 +1497,29 @@ def _connect_with_retry(sock_path, retries=40, delay=0.15):
     return None
 
 
-def _read_serial_until(sentinel, timeout=120, at_prompt=False):
+class _Progress:
+    """Is a boot still getting on? Counts lines never seen before, numbers left out: a hung kernel goes on printing its
+    counters and watchdog lines, but nothing new."""
+
+    def __init__(self, now):
+        self.seen, self.rest, self.last = set(), b"", now
+
+    def feed(self, chunk, now):
+        *lines, self.rest = (self.rest + chunk).split(b"\n")
+        new = {re.sub(rb"0x[0-9a-fA-F]+|[0-9]+", b"#", l.strip()) for l in lines} - self.seen
+        if new:
+            self.seen |= new
+            self.last = now
+
+
+def _read_serial_until(sentinel, timeout=120, at_prompt=False, limit=0, quiet=30):
     """
     Connect to serial socket and read until any sentinel appears or timeout.
     `sentinel` is a str/bytes or a list of them. With `at_prompt`, a shell
-    prompt ending the stream also ends the read. Returns accumulated text,
-    or None on failure.
+    prompt ending the stream also ends the read. With `limit`, the read goes
+    on after `timeout` for as long as something new was printed in the last
+    `quiet` seconds, up to `limit` seconds. Returns accumulated text, or None
+    on failure.
     """
     if not isinstance(sentinel, (list, tuple)):
         sentinel = [sentinel]
@@ -1501,10 +1531,11 @@ def _read_serial_until(sentinel, timeout=120, at_prompt=False):
     s.setblocking(False)
     buf = b""
     lf  = open(SERIAL_LOG, "ab")
-    deadline = time.time() + timeout
+    start = time.time()
+    progress = _Progress(start)
 
     try:
-        while time.time() < deadline:
+        while (now := time.time()) < start + timeout or now < min(start + limit, progress.last + quiet):
             ready = select.select([s], [], [], 0.5)[0]
             if ready:
                 try:
@@ -1513,6 +1544,7 @@ def _read_serial_until(sentinel, timeout=120, at_prompt=False):
                         print("serial EOF (QEMU closed the socket)", file=sys.stderr)
                         break
                     buf += chunk
+                    progress.feed(chunk, time.time())
                     lf.write(chunk)
                     lf.flush()
                     if any(sb in buf for sb in sentinels):
@@ -1567,11 +1599,25 @@ def _emit(data: bytes):
 
 
 def cmd_start(arch="aarch64", mode="uefi", venus=False, virgl=False):
+    note = os.environ.get(SHARED_VM_NOTE)
+    if note:
+        with open(note, "w") as f:
+            f.write(f"{sys.argv}\n")
+        sys.exit("ERROR: this test starts its own VM while the shared VM of runtests is up. Put SELF_BOOTS = True into the test script.")
     if _qemu_pid() is not None:
         print("QEMU already running. Run 'stop' first.")
+        try:   # a start that failed can leave its VM running; a caller that tries again shows only this second error
+            with open(START_ERROR, encoding="utf-8", errors="replace") as f:
+                print("The start of this VM had failed:\n" + f.read())
+        except OSError:
+            pass
         sys.exit(1)
 
     _cleanup_socks()
+    try:
+        os.unlink(START_ERROR)
+    except FileNotFoundError:
+        pass
     _pick_vnc_port()
     open(SERIAL_LOG, "wb").close()
 
@@ -1645,11 +1691,12 @@ def cmd_start(arch="aarch64", mode="uefi", venus=False, virgl=False):
     _release_vnc_pick(wait_bind="-vnc" in qemu_cmd)
     # Only now is it true that a guest actually started.
     print(f"QEMU started (PID {proc.pid}, arch={arch}{', venus' if venus else ''})")
-    print("Serial socket up. Waiting for login/shell prompt (up to 120s)...")
+    print("Serial socket up. Waiting for login/shell prompt (120 s; on a busy host up to 280 s while the boot gets on)...")
     # "> " used to be a sentinel here; it matched the boot log's own
     # "[INPUT] -> keyboard (event0)" and declared the guest ready ~40 s into a
     # boot that had not yet mounted its root. Only a real prompt counts now.
-    text = _read_serial_until(["login: "], timeout=120, at_prompt=True)
+    # limit: the callers give a start 300 s or more.
+    text = _read_serial_until(["login: "], timeout=120, at_prompt=True, limit=280)
     if text is None:
         # The serial client may have attached after the prompt went by (the
         # socket chardev drops unread output); QEMU's own logfile has it all.
@@ -1669,6 +1716,8 @@ def cmd_start(arch="aarch64", mode="uefi", venus=False, virgl=False):
             tail = "(no log)"
         print("WARNING: shell prompt not seen. Serial tail:", file=sys.stderr)
         print(tail, file=sys.stderr)
+        with open(START_ERROR, "w", encoding="utf-8") as f:
+            f.write("shell prompt not seen. Serial tail:\n" + tail[-500:])
         # proc.poll() reaps a dead child; _qemu_pid()'s kill(pid, 0) succeeds
         # on an unreaped zombie and would hide the exit.
         rc = proc.poll()
@@ -2174,6 +2223,19 @@ def _stage_long(ser, text, nonce, echo_timeout):
     return f". {path}; rm -f {path}"
 
 
+def print_abi_answers(ser, arch=None):
+    """Print the guest's `abi <call> <name|-> <level> <number> <count>` lines
+    (/proc/kmemstat): every option number the programs of this boot asked for
+    that has no implementation. `-` is a number no table knows. Called at the
+    end of a suite; it never changes the suite's result."""
+    try:
+        r = serial_run("grep '^abi ' /proc/kmemstat", timeout=30, arch=arch, ser=ser)
+        ls = [l.strip() for l in r.get("output", "").splitlines() if l.startswith("abi ")]
+        print("\n".join(ls) if ls else f"abi: no answers counted (rc={r.get('rc')})", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"abi: not read: {e!r}", flush=True)
+
+
 def serial_run(command, timeout=120, echo_timeout=None, arch=None, ser=None, raw=False):
     """Run `command` in the serial shell; return a dict
     {rc, status, output, secs}. status: 'ok' (sentinel seen), 'rc-file'
@@ -2632,13 +2694,40 @@ def hard_kill(meanwhile=None):
     return None if ours and _exit_code(pid) in (None, -signal.SIGKILL) else _own_end(pid)
 
 
+def _end_gl(pid):
+    """End a QEMU with a host GL display without its clean-up; True if it was told to end.
+
+    `quit` ends in eglTerminate, where Mesa's radeonsi crashes (egl_cleanup in the traces of hundreds of crash records a
+    day), after the disks are closed. So the guest is stopped, which writes out and flushes all disk requests, and QEMU
+    is killed then. A crash record of QEMU is again one of a crash during a run.
+    Not with a wav audio device: QEMU completes the file's header in its clean-up."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            args = f.read().decode(errors="replace").split("\0")
+    except OSError:
+        return False
+    if not any(a.startswith("egl-headless") for a in args) or any(a.startswith(("wav,", "driver=wav")) for a in args):
+        return False
+    try:
+        _monitor_send("stop", timeout=30)
+        # The monitor answers in order: with this answer the stop, and its flush, is complete.
+        if "paused" not in _monitor_send("info status"):
+            return False
+        os.kill(pid, signal.SIGKILL)
+    except (MonitorLost, OSError):
+        return False    # cmd_stop finds out how it ended
+    return True
+
+
 def cmd_stop():
     pid = _qemu_pid()
     if pid is None:
         print("QEMU not running.")
         return
     try:
-        told = not _monitor_send("quit").startswith("ERROR: cannot connect")
+        told = _end_gl(pid) or not _monitor_send("quit").startswith("ERROR: cannot connect")
     except MonitorLost as e:
         told = e.sent   # a connection closed after `quit` is the answer to it
     # Wait for QEMU to really exit: it holds the write lock on the disk images

@@ -10,7 +10,7 @@ private CONFIG_MODULES=y variant of the tree (KMOD_EXTRA=hellofs) and boots it w
   device      mounted on the NVMe disk, block0 is the disk's first sector (kapi_blk_raw_read / kapi_blk_info)
   unload      umount, rmmod, type gone from /proc/filesystems, reload x3 with a mount each time
   autoload    (lane fsautoload) mount -t hellofs with the module NOT loaded loads it through the `fs hellofs hellofs` alias and
-              mounts; fsopen does the same; an unknown / unaliased type name (nosuchfs, ext4, a path-like name) loads nothing
+              mounts; fsopen does the same; an unknown / unaliased type name (nosuchfs, jfs, a path-like name) loads nothing
               and is ENODEV; /proc/filesystems lists the autoloaded type; char alias: opening an unclaimed 10:230 node loads
               hellofs; a second boot with modules.blacklist=hellofs refuses the autoload (ENODEV, module not loaded)
   whole run   no panic / oops / data abort / Zombie in the console log
@@ -183,11 +183,16 @@ def main():
         o = run("grep -c '^hello ' /proc/modules; echo SD_END")
         check("autoload loaded the softdep module first (modules.softdep)", re.search(r"(^|\n)1\s", o.replace("\r", "")) is not None, o.strip()[-120:])
         o = run("umount /mnt/h; kmodctl rmmod hellofs; echo RM_RC=$?; grep -c hellofs /proc/filesystems; mkdir -p /mnt/nx; mount -t nosuchfs none /mnt/nx; echo NX_RC=$?; "
-                "mount -t ext4 none /mnt/nx; echo EXT4_RC=$?; mount -t '../hellofs' none /mnt/nx; echo PATH_RC=$?; mount -t 'hellofs;x' none /mnt/nx; echo CHR_RC=$?; "
+                "mount -t jfs none /mnt/nx; echo JFS_RC=$?; mount -t '../hellofs' none /mnt/nx; echo PATH_RC=$?; mount -t 'hellofs;x' none /mnt/nx; echo CHR_RC=$?; "
                 "grep -c '^hellofs ' /proc/modules; grep -c nosuchfs /proc/filesystems; echo NX_END")
         check("rmmod after autoload", "RM_RC=0" in o, o.strip()[-300:])
-        check("unknown / unaliased / path-like type names are refused", all(re.search(k + r"=[1-9]", o) for k in ("NX_RC", "EXT4_RC", "PATH_RC", "CHR_RC")), o.strip()[-300:])
+        check("unknown / unaliased / path-like type names are refused", all(re.search(k + r"=[1-9]", o) for k in ("NX_RC", "JFS_RC", "PATH_RC", "CHR_RC")), o.strip()[-300:])
         check("no module loaded by the refused names", re.search(r"CHR_RC=\d+\s*\n?\s*0\s*\n?\s*0", o.replace("\r", "")) is not None, o.strip()[-200:])
+        # A mount namespace of its own loads the module too; the type itself can only be mounted in the initial one (EINVAL).
+        o = run("grep -c '^hellofs ' /proc/modules; /bin/busybox.static unshare -m mount -t hellofs -o ro none /mnt/nx; echo NS_RC=$?; grep -c '^hellofs ' /proc/modules; "
+                "/bin/busybox.static unshare -m mount -t nosuchfs none /mnt/nx 2>&1 | tail -n 1; kmodctl rmmod hellofs; echo NSRM_RC=$?; echo NS_END")
+        check("mount in a mount namespace loads the type's module", re.search(r"\n1\s*\n", o.split("NS_RC=")[-1].replace("\r", "")) is not None and "NSRM_RC=0" in o, o.strip()[-300:])
+        check("unknown type in a mount namespace is ENODEV", re.search(r"No such device", o, re.I) is not None, o.strip()[-300:])
         o = run("mknod /tmp/fsal c 10 230; cat /tmp/fsal 2>&1 | head -c 20; echo; grep -c '^hellofs ' /proc/modules; grep -c hellofs /proc/filesystems; echo CH_END")
         check("char alias: open of unclaimed 10:230 loads the module", re.search(r"\n1\s*\n1\s*\nCH_END", o.replace("\r", "")) is not None, o.strip()[-300:])
         o = run("mknod /tmp/fsal2 c 10 231; cat /tmp/fsal2 2>&1 | head -c 20; echo; kmodctl rmmod hellofs; echo RM2_RC=$?; cat /tmp/fsal2 2>&1 | head -c 20; echo; grep -c '^hellofs ' /proc/modules; echo CH2_END")

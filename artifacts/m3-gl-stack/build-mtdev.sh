@@ -4,7 +4,7 @@
 # -fPIC and link a proper soname'd shared object with zig ld.lld. Install the
 # headers + a hand-written mtdev.pc into the merged sysroot. Usage: <arch>
 set -e
-D=/Users/forain/.claude-forain/jobs/afde2e74/tmp/m3-gl-stack
+D=$HOME/.claude/jobs/afde2e74/tmp/m3-gl-stack
 arch="$1"; [ -n "$arch" ] || { echo "usage: build-mtdev.sh <arch>"; exit 2; }
 S=$D/sysroot-$arch
 CC=$D/toolchain/$arch-linux-musl-cc

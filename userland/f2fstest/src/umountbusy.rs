@@ -1,5 +1,6 @@
 //! `f2fstest umountbusy MNT` (lane f2fsbusy): MNT is an f2fs mount point (not `/`). A plain umount with an open fd, a
-//! live MAP_SHARED mapping or a cwd inside is EBUSY; once everything is closed it succeeds (an unreaped child whose cwd was
+//! live MAP_SHARED mapping or a cwd inside is EBUSY, with an open fd or a mapping also when forced;
+//! once everything is closed it succeeds (an unreaped child whose cwd was
 //! inside does not count), and data stored through a shared mapping (then munmap, close) is on disk after the remount.
 //! A failed clean umount lists who holds the mount.
 
@@ -101,12 +102,15 @@ pub unsafe fn umountbusy(mnt: &[u8]) -> i32 {
 
     // 1. open fd.
     if umount2(mp.as_ptr(), 0) != -1 || errno() != EBUSY { out(b"FAIL umountbusy: open fd not EBUSY\n"); return 1; }
+    // MNT_FORCE (1) does not help a local file system: the volume stays, with the file open.
+    if umount2(mp.as_ptr(), 1) != -1 || errno() != EBUSY { out(b"FAIL umountbusy: forced with open fd not EBUSY\n"); return 1; }
     // 2. live shared mapping (fd closed: the mapping alone holds the file).
     let m = mmap(core::ptr::null_mut(), LEN, PROT_RW, MAP_SHARED, fd, 0);
     if m.is_null() || m as isize == -1 { out(b"FAIL umountbusy mmap\n"); return 1; }
     close(fd);
     for i in 0..LEN { core::ptr::write_volatile(m.add(i), pat(i)); }
     if umount2(mp.as_ptr(), 0) != -1 || errno() != EBUSY { out(b"FAIL umountbusy: mapping not EBUSY\n"); return 1; }
+    if umount2(mp.as_ptr(), 1) != -1 || errno() != EBUSY { out(b"FAIL umountbusy: forced with mapping not EBUSY\n"); return 1; }
     // Unmapped but still dirty (never msync'd): the umount must write it back.
     munmap(m, LEN);
     // 3. cwd inside.
@@ -127,8 +131,10 @@ pub unsafe fn umountbusy(mnt: &[u8]) -> i32 {
     if st != 0 { out(b"FAIL umountbusy: child chdir\n"); return 1; }
     if r != 0 {
         out(b"FAIL umountbusy: clean umount errno="); out_dec(e);
+        out(b" (the kernel log line `[UMOUNT] ... is busy:` names the holder)\n");
+        holders(mnt); // at once: a passing holder is gone after the second try
         if umount2(mp.as_ptr(), 0) == 0 { out(b" (an exited, unreaped child held the mount, or a transient holder)\n"); mount(dev.as_ptr(), mp.as_ptr(), b"f2fs\0".as_ptr(), 0, core::ptr::null()); }
-        else { out(b" (another process holds the mount?)\n"); holders(mnt); }
+        else { out(b" (another process still holds the mount)\n"); holders(mnt); }
         return 1;
     }
     if mount(dev.as_ptr(), mp.as_ptr(), b"f2fs\0".as_ptr(), 0, core::ptr::null()) != 0 {

@@ -32,7 +32,7 @@ xfs_normalize_img "$base" "$W"
 full="$W/full.img"
 if [ ! -f "$full" ]; then
   "$T/xfsattr" fill "$base" "$full" 6 > "$W/fill.txt" 2>&1 || xfs_die "fill failed: $(tail -2 "$W/fill.txt")"
-  xfs_repair -n "$full" > "$W/fill-repair.txt" 2>&1 || xfs_die "repair -n not clean on the filled base (see $W/fill-repair.txt)"
+  xfs_repair_n "$full" > "$W/fill-repair.txt" 2>&1 || xfs_die "repair -n not clean on the filled base (see $W/fill-repair.txt)"
 fi
 ( cd "$XFS_HERE/../.." && XFS_ATTR_IMG="$base" cargo test -p xfs-log --release --target "$host" --test attr -q 2>&1 | grep -E 'test result|FAILED|panicked' ) | tee "$W/cargo-attr.txt"
 grep -q 'test result: ok' "$W/cargo-attr.txt" || xfs_die "cargo test --test attr failed"
@@ -45,8 +45,7 @@ linux_replay() {
   sudo mount -o loop,nouuid,noatime,nodiratime "$img" "$m" 2>"$W/mnterr.$(basename "$img").txt" || { rmdir "$m"; return 1; }
   xfs_note_mount "$m" "$(basename "$img")"
   ( cd "$m" && sudo getfattr -R -h -d -m - -e hex --absolute-names . 2>/dev/null ) | awk '/^# file: /{p=substr($0,9); if (p==".") p="/"; else p="/" p; next} /^$/{next} {i=index($0,"="); n=substr($0,1,i-1); v=substr($0,i+1); if (v=="\"\"") v="0x"; print p "\t" n "\t" v}' | LC_ALL=C sort > "$img.getfattr"
-  for i in 1 2 3 4 5 6; do sudo umount "$m" 2>/dev/null && break; sleep 1; done
-  mountpoint -q "$m" && xfs_die "could not unmount $m"
+  xfs_umount "$m"
   rmdir "$m"; rm -f "$W/mnterr.$(basename "$img").txt"
 }
 # dump_eq IMG DUMPFILE: what Linux listed equals our dump of the image as it was before Linux
@@ -67,7 +66,7 @@ runcase() { # seed vt k mode tag
   "$T/xfsattr" dump "$img" replay > "$img.ours" 2>&1
   rm -f "$lx"; cp --sparse=always "$img" "$lx"
   if ! linux_replay "$lx"; then echo "FAIL seed=$s $tag $vt k=$k mode=$mode linux-refused ours: $ours" >> "$OUT"; return; fi
-  rep="$(xfs_repair -n "$lx" 2>&1)"; rrc=$?
+  rep="$(xfs_repair_n "$lx" 2>&1)"; rrc=$?
   lin="$("$T/xfsattr" state "$lx" "$man" 2>&1 | tail -1)"
   st=PASS
   [ $rrc = 0 ] || st=FAIL-repair
@@ -93,7 +92,7 @@ cleanone() {
   "$T/xfsattr" dump "$f" > "$f.ours" 2>&1
   linux_replay "$f" || st=FAIL-mount
   xfs_was_clean_mount "$(basename "$f")" || st=FAIL-notclean-mount
-  xfs_repair -n "$f" >/dev/null 2>&1 || st=FAIL-repair
+  xfs_repair_n "$f" >/dev/null 2>&1 || st=FAIL-repair
   lin="$("$T/xfsattr" state "$f" "$f.manifest" 2>&1 | tail -1)"
   case "$lin" in STATE*OK) ;; *) st=FAIL-state;; esac
   fe="$(dump_eq "$f" "$f.ours")" || st=FAIL-getfattr

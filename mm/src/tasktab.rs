@@ -45,6 +45,38 @@ pub const CAP_MAX: usize = 65536;
 pub const CHUNK: usize = 512;
 const _: () = assert!(CHUNK % 64 == 0 && CAP_MAX % CHUNK == 0);
 
+/// The `IDX` of every array, in one place: two arrays with one index would share
+/// their memory. A new array takes a name here, never a bare number; the
+/// check below refuses a number that is used twice.
+pub mod idx {
+    macro_rules! indexes {
+        ($($(#[$a:meta])* $name:ident = $n:expr),* $(,)?) => {
+            $($(#[$a])* pub const $name: usize = $n;)*
+            const ALL: &[usize] = &[$($n),*];
+        };
+    }
+    indexes! {
+        SCHED = 0,
+        FSCTX = 1,
+        SLOT_PPID = 2,
+        RESTART_NR = 3,
+        RESTART_A0 = 4,
+        LAST_PULL = 5,
+        /// The per-task cells of `sched::held`.
+        HELD = 6,
+        LINKS = 7,
+    }
+    const _: () = {
+        let mut i = 0;
+        while i < ALL.len() {
+            assert!(ALL[i] < super::NARR, "tasktab: index beyond the window");
+            let mut j = 0;
+            while j < i { assert!(ALL[i] != ALL[j], "tasktab: two arrays with the same index"); j += 1; }
+            i += 1;
+        }
+    };
+}
+
 static CAP: AtomicUsize = AtomicUsize::new(0);
 static ELEM: [AtomicUsize; NARR] = [const { AtomicUsize::new(0) }; NARR];
 static GROW: Mutex<()> = Mutex::new(());
@@ -174,7 +206,7 @@ fn map_range(old: usize, new: usize) -> bool {
                     for &(_, p) in &done { crate::buddy::free(p, 0); }
                 } else {
                     // A CPU missed the bounded wait: kva frees them once it has acknowledged.
-                    crate::kva::park_frames(t, done.iter().map(|&(_, p)| (p, 0)).collect());
+                    crate::kva::park_frames(t, done.iter().map(|&(_, p)| p));
                 }
                 return false;
             }

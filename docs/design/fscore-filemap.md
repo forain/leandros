@@ -1,5 +1,7 @@
 # fscore::filemap (lane filemap, 2026-12-09)
 
+> **Record.** Built. Current description: [fscore](../servers/fscore.md).
+
 `servers/fscore/src/filemap.rs` is the generic page-cache I/O of every filesystem (fscommon.md lane 7).
 It sits on a `PageStore` (the cache) and the filesystem's `AddressSpaceOps`; the page-cache key stays
 `fast::key_of(sb, ino)` (24-bit sb over 40-bit ino) and the immutable-slot rules of `fast.rs` are untouched.
@@ -15,7 +17,7 @@ It sits on a `PageStore` (the cache) and the filesystem's `AddressSpaceOps`; the
   room / no key / cache disabled: uncached read straight from the fs. `fault` = read of one page with
   `over_cap_ok` (a mapping must cache).
 * **Write** (`write`) by `FsInfo.wpolicy`:
-  `Through` = bounce, `write_through`, then `update_cached` patches cached pages and the size is noted;
+  `Through` = bounce, `write_through`, then `update_cached` patches cached pages and the size is noted (`note_grown_if`);
   `Back` = `write_begin` reservation, pages filled (read-modify-write only for partial pages inside the old
   file; full overwrites and pages past the old EOF are zero-filled), copied, `mark_dirty` (a page that left the
   cache between pin and mark is redone); `Memory` = same without any fs read, never written back.
@@ -25,6 +27,13 @@ It sits on a `PageStore` (the cache) and the filesystem's `AddressSpaceOps`; the
   the new tail is zeroed, fills in flight are doomed; `invalidate_range` flushes dirty pages first then drops the
   file's cache (fallocate PUNCH/COLLAPSE, remote invalidate). Writeback clips each page to the cache size and
   skips pages gone since `take_dirty`; the fs `writepages` must also clip to its own i_size under its lock.
+* **Size and truncate** (card pagecache-truncate-race-tests): the size a reader brings along may be from before a truncate, and
+  a page cached past EOF would be mapped without SIGBUS. So a reader never gives the cache a size of its own:
+  `settle_size` reads the file's shrink counter (`PageStore::shrink_seq`, moved by every `truncate` and `drop_file`, also for
+  untracked files), asks the file system (`AddressSpaceOps::cur_size`) and stores the answer with `set_size_if`, which
+  refuses when the counter moved. `write_through` tells the end of its write the same way (`note_grown_if`). File systems
+  without `cur_size` keep the caller's size. A FUSE truncate takes the inode's gate like an append; f2fs and tmpfs
+  hold their own lock around the size change and the cache truncate.
 * **Writeback / errors**: `writeback_pass(lo, hi, max, mapped)` batches `take_dirty_from`, `mkclean` (write-protects
   mapped PTEs), calls `writepages` once per inode with contiguous-sorted `DirtyPage`s. On error the pages are
   marked clean and the errno is recorded in the inode's `Mapping.err` (`ErrSeq`, Linux errseq semantics: each
@@ -36,6 +45,10 @@ It sits on a `PageStore` (the cache) and the filesystem's `AddressSpaceOps`; the
   (sync, fsync, umount) repeats it only for pages the filesystem deferred. A caller that is about to refuse writes
   (f2fs remount read-only) must look for pages dirtied since; that remount is EBUSY unless no page becomes dirty
   for 10 ms.
+  Going read-only is EBUSY while a file of the mount is mapped shared and writable by any process
+  (`sched::shared_writable_in`, a walk over the address spaces). `mount -o remount,ro,f2fs_ro=force` (f2fs; the installer and
+  init's shutdown use it) switches anyway: the dirty pages are written and write-protected, and a store from then on is
+  a SIGBUS until the mount is read-write again.
   Because a pass does not wait for a clean file, whoever drops pages after a write-back drops only the clean ones
   (`invalidate_clean_range`; `invalidate_range` repeats both up to 8 times and leaves what a writer keeps dirty).
   `worker_step`/`worker_loop` are the per-mount writeback worker body (the kernel thread that runs it lands
@@ -51,8 +64,8 @@ It sits on a `PageStore` (the cache) and the filesystem's `AddressSpaceOps`; the
   `update_cached` does for Through).
 * Tests: `servers/fscore/tests/filemap.rs` (13: readahead window, uncached, each policy, truncate/regrow
   no-stale, errseq per fd, throttle incl. no-progress, fault/mkwrite, invalidate, worker loop, 5-thread
-  read/write/truncate/worker with frame-leak check). Run:
-  `cargo test --release --no-default-features --target x86_64-unknown-linux-gnu --test filemap` in `servers/fscore`.
+  read/write/truncate/worker with frame-leak check; since then more, stale readers beside truncates among them). Run:
+  `cargo test --target x86_64-unknown-linux-gnu --test filemap` in `servers/fscore`.
 
 O_DIRECT (alignment, iomap plan, f2fs/xfs direct paths): see fscore-odirect.md.
 
@@ -108,7 +121,9 @@ Open flags: a `FOPEN_DIRECT_IO` file is `ENODEV` for `MAP_SHARED` (Linux: only w
 `OpenFlags::DIO_MMAP` is set on such files and they map through the page cache like any other) and a `MAP_PRIVATE` map of a
 DIRECT_IO file without it stays the eager copy (its reads bypass the cache). msync(MS_ASYNC) writes the dirty mapped pages back
 (`fast::flush_file`, no FUSE_FSYNC). `keep_cache`: an open without it drops the cached pages first (dirty ones written), which now also unmaps them, so the
-second opener sees the first mapper's stores. Executables on FUSE are still not demand-paged (`can_exec` false).
+second opener sees the first mapper's stores. Executables are demand-paged like a private mapping: the image keeps the handle that exec
+opened (`mmap_file_adopt`), the dynamic loader one of its own. Only a DIRECT_IO file without `FUSE_DIRECT_IO_ALLOW_MMAP` is
+still read whole at exec. A daemon that dies under a running program gives that program SIGBUS at its next fault, as on Linux.
 
 Read-only descriptors (every file system): a `MAP_SHARED` mapping of a descriptor opened `O_RDONLY` carries
 `mm::vmm::MAP_NOMAYWRITE` (Linux clears VM_MAYWRITE) and `mprotect(PROT_WRITE)` on it is `EACCES`; `MAP_PRIVATE` can still be made

@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <time.h>
@@ -154,6 +156,135 @@ static int selfctl(const char *cmd) {
     return n == (ssize_t)strlen(cmd) ? 0 : -e;
 }
 
+/* /proc/self/fd/<f> into `out` (empty on error). */
+static void fd_name(int f, char *out, size_t cap) {
+    char lp[40];
+    snprintf(lp, sizeof lp, "/proc/self/fd/%d", f);
+    ssize_t n = readlink(lp, out, cap - 1);
+    out[n > 0 ? n : 0] = 0;
+}
+
+/* The descriptor of a device is the node it was opened through: fstat gives that node's identity, mode, owner and times, and
+ * /proc/self/fd names it. */
+static void dev_fd_identity(void) {
+    static const char *const nodes[] = { "/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/console", "/dev/fuse", "/dev/loop-control" };
+    for (unsigned i = 0; i < sizeof nodes / sizeof *nodes; i++) {
+        struct stat a, b; char l[128];
+        int f = open(nodes[i], O_RDONLY | O_NOCTTY | O_NONBLOCK);
+        if (f < 0) { printf("cdevtest: dev_fd_identity %s: errno %d (skipped)\n", nodes[i], errno); continue; }
+        int g = dup(f);
+        fd_name(g, l, sizeof l);
+        if (fstat(g, &a) || stat(nodes[i], &b) || a.st_ino != b.st_ino || a.st_dev != b.st_dev || a.st_mode != b.st_mode || a.st_uid != b.st_uid
+            || a.st_gid != b.st_gid || a.st_rdev != b.st_rdev || a.st_ctime != b.st_ctime || strcmp(l, nodes[i])) {
+            printf("cdevtest: FAIL %s: fstat ino %lu mode %o rdev %lx, stat ino %lu mode %o rdev %lx, name '%s'\n", nodes[i], (unsigned long)a.st_ino, a.st_mode,
+                   (unsigned long)a.st_rdev, (unsigned long)b.st_ino, b.st_mode, (unsigned long)b.st_rdev, l);
+            fails++;
+        }
+        close(f); close(g);
+    }
+}
+
+/* The same for a copy made by mknod on a disk or in /dev: it is not /dev/null, although it opens the same driver. */
+static void dev_fd_copy(const char *dir) {
+    char p[96], l[160], want[128]; struct stat a, b;
+    snprintf(p, sizeof p, "%s/cdt_copy.%d", dir, (int)getpid());
+    unlink(p);
+    if (mknod(p, S_IFCHR | 0600, makedev(1, 3))) { printf("cdevtest: FAIL dev_fd_copy mknod %s errno %d\n", p, errno); fails++; return; }
+    int f = open(p, O_RDWR), n = open("/dev/null", O_RDWR);
+    CHECK(f >= 0 && n >= 0);
+    CHECK(fstat(f, &a) == 0 && stat(p, &b) == 0 && a.st_ino == b.st_ino && a.st_dev == b.st_dev && a.st_rdev == makedev(1, 3));
+    CHECK(fstat(n, &b) == 0 && (a.st_ino != b.st_ino || a.st_dev != b.st_dev));
+    CHECK((a.st_mode & 07777) == 0600 && chmod(p, 0640) == 0 && fstat(f, &a) == 0 && (a.st_mode & 07777) == 0640);
+    fd_name(f, l, sizeof l);
+    if (strcmp(l, p)) { printf("cdevtest: FAIL name '%s' want '%s'\n", l, p); fails++; }
+    CHECK(unlink(p) == 0);
+    fd_name(f, l, sizeof l);
+    snprintf(want, sizeof want, "%s (deleted)", p);
+    if (strcmp(l, want)) { printf("cdevtest: FAIL name '%s' want '%s'\n", l, want); fails++; }
+    CHECK(fstat(f, &a) == 0 && S_ISCHR(a.st_mode) && a.st_rdev == makedev(1, 3));
+    CHECK(write(f, "x", 1) == 1);
+    close(f); close(n);
+}
+
+/* An open answered from what the last one left must see a chmod and a node made anew under the same name. */
+static void dev_open_warm(void) {
+    const char *p = "/dev/cdt_warm"; struct stat st;
+    unlink(p);
+    if (mknod(p, S_IFCHR | 0600, makedev(1, 3))) { printf("cdevtest: FAIL dev_open_warm mknod errno %d\n", errno); fails++; return; }
+    CHECK(chmod(p, 0666) == 0);
+    for (int round = 0; round < 3; round++) {
+        for (int i = 0; i < 20; i++) { int f = open(p, O_RDWR); CHECK(f >= 0 && fstat(f, &st) == 0 && st.st_rdev == makedev(1, 3)); close(f); }
+        CHECK(chmod(p, 0644) == 0);
+        fflush(stdout);
+        pid_t c = fork();
+        if (c == 0) {
+            if (setgid(65534) || setuid(65534)) _exit(9);
+            int w = open(p, O_RDWR), we = errno, r = open(p, O_RDONLY);
+            _exit(w >= 0 ? 1 : we != EACCES ? 2 : r < 0 ? 3 : 0);
+        }
+        int s = -1;
+        CHECK(c > 0 && waitpid(c, &s, 0) == c);
+        if (s) { printf("cdevtest: FAIL dev_open_warm child status %x\n", s); fails++; }
+        CHECK(chmod(p, 0666) == 0);
+        int f = open(p, O_RDWR); CHECK(f >= 0); close(f);
+        /* the name is /dev/zero for a moment, then gone, then /dev/null again */
+        CHECK(unlink(p) == 0 && open(p, O_RDWR) < 0 && errno == ENOENT);
+        CHECK(mknod(p, S_IFCHR | 0666, makedev(1, 5)) == 0 && chmod(p, 0666) == 0);
+        for (int i = 0; i < 3; i++) {
+            char b = 1;
+            f = open(p, O_RDWR);
+            CHECK(f >= 0 && read(f, &b, 1) == 1 && b == 0 && fstat(f, &st) == 0 && st.st_rdev == makedev(1, 5));
+            close(f);
+        }
+        CHECK(unlink(p) == 0 && mknod(p, S_IFCHR | 0666, makedev(1, 3)) == 0 && chmod(p, 0666) == 0);
+    }
+    CHECK(unlink(p) == 0);
+}
+
+/* The name follows a rename of the node, of a directory above it and an exchange; other open nodes keep theirs. */
+static void dev_fd_rename(const char *dir) {
+    char d[96], d2[96], a[128], b[128], l[160], want[160];
+    snprintf(d, sizeof d, "%s/cdt_ren.%d", dir, (int)getpid());
+    snprintf(d2, sizeof d2, "%s_2", d);
+    CHECK(mkdir(d, 0700) == 0);
+    snprintf(a, sizeof a, "%s/a", d); snprintf(b, sizeof b, "%s/b", d);
+    CHECK(mknod(a, S_IFCHR | 0600, makedev(1, 3)) == 0 && mknod(b, S_IFCHR | 0600, makedev(1, 5)) == 0);
+    int fa = open(a, O_RDWR), fb = open(b, O_RDWR);
+    CHECK(fa >= 0 && fb >= 0);
+    snprintf(want, sizeof want, "%s/c", d);
+    CHECK(rename(a, want) == 0);
+    fd_name(fa, l, sizeof l);
+    if (strcmp(l, want)) { printf("cdevtest: FAIL renamed '%s' want '%s'\n", l, want); fails++; }
+    fd_name(fb, l, sizeof l);
+    if (strcmp(l, b)) { printf("cdevtest: FAIL not renamed '%s' want '%s'\n", l, b); fails++; }
+    if (syscall(SYS_renameat2, AT_FDCWD, want, AT_FDCWD, b, 2 /* RENAME_EXCHANGE */) == 0) {
+        fd_name(fa, l, sizeof l); CHECK(strcmp(l, b) == 0);
+        fd_name(fb, l, sizeof l); CHECK(strcmp(l, want) == 0);
+        CHECK(syscall(SYS_renameat2, AT_FDCWD, want, AT_FDCWD, b, 2) == 0);
+    } else printf("cdevtest: %s: no RENAME_EXCHANGE (errno %d)\n", dir, errno);
+    CHECK(rename(d, d2) == 0);
+    snprintf(want, sizeof want, "%s/c", d2);
+    fd_name(fa, l, sizeof l);
+    if (strcmp(l, want)) { printf("cdevtest: FAIL directory renamed '%s' want '%s'\n", l, want); fails++; }
+    CHECK(unlink(want) == 0);
+    strcat(want, " (deleted)");
+    fd_name(fa, l, sizeof l); CHECK(strcmp(l, want) == 0);
+    snprintf(want, sizeof want, "%s/b", d2);
+    fd_name(fb, l, sizeof l); CHECK(strcmp(l, want) == 0 && unlink(want) == 0 && rmdir(d2) == 0);
+    close(fa); close(fb);
+}
+
+/* A descriptor opened as /dev/full, whose name is not stored, follows too. */
+static void dev_fd_rename_kind(void) {
+    char l[64];
+    int f = open("/dev/full", O_RDONLY);
+    CHECK(f >= 0 && rename("/dev/full", "/dev/cdt_full") == 0);
+    fd_name(f, l, sizeof l); CHECK(strcmp(l, "/dev/cdt_full") == 0);
+    CHECK(rename("/dev/cdt_full", "/dev/full") == 0);
+    fd_name(f, l, sizeof l); CHECK(strcmp(l, "/dev/full") == 0);
+    close(f);
+}
+
 /* Default owner/mode (udev/Linux): console root 0600, ttyN root:tty 0620, media nodes root:video 0660;
  * fstat on an open dynamic-device fd follows chmod (it used to report the by-number default). */
 static void dev_default_modes(void) {
@@ -255,7 +386,6 @@ static void bench(void) {
 #include <grp.h>
 #include <sched.h>
 #include <sys/mount.h>
-#include <sys/wait.h>
 #include <sys/xattr.h>
 
 /* open `p` as uid/gid with supplementary `groups`, in a child; returns 0 or -errno. `again`: after the first
@@ -298,14 +428,24 @@ static void open_cache_cases(void) {
         CHECK(chown("/dev/cdevtest-own", 0, 0) == 0);
         CHECK(user_open("/dev/cdevtest-own", O_RDWR, 65534, 65534, NULL, 0, NULL) == -EACCES);
         unlink("/dev/cdevtest-own");
-        /* dev_dyn_chmod: a registered device (evdev: root:input 0660 by default) follows chmod/chown of its node */
+        /* dev_dyn_chmod: a registered device follows chmod/chown of its node */
         struct stat ds;
+        if (stat("/dev/input/hotplug", &ds) == 0) {
+            mode_t om = ds.st_mode & 07777; uid_t ou = ds.st_uid; gid_t og = ds.st_gid;
+            CHECK(chmod("/dev/input/hotplug", 0600) == 0);
+            CHECK(user_open("/dev/input/hotplug", O_RDONLY, 65534, 65534, NULL, 0, NULL) == -EACCES);
+            CHECK(chmod("/dev/input/hotplug", 0666) == 0);
+            CHECK(user_open("/dev/input/hotplug", O_RDONLY, 65534, 65534, NULL, 0, NULL) == 0);
+            CHECK(chown("/dev/input/hotplug", ou, og) == 0 && chmod("/dev/input/hotplug", om) == 0);
+        }
+        /* ... and a keyboard needs the login session on screen on top of the mode */
         if (stat("/dev/input/event0", &ds) == 0) {
             mode_t om = ds.st_mode & 07777; uid_t ou = ds.st_uid; gid_t og = ds.st_gid;
             CHECK(chmod("/dev/input/event0", 0600) == 0);
             CHECK(user_open("/dev/input/event0", O_RDONLY, 65534, 65534, NULL, 0, NULL) == -EACCES);
             CHECK(chmod("/dev/input/event0", 0666) == 0);
-            CHECK(user_open("/dev/input/event0", O_RDONLY, 65534, 65534, NULL, 0, NULL) == 0);
+            CHECK(user_open("/dev/input/event0", O_RDONLY, 65534, 65534, NULL, 0, NULL) == -EACCES);
+            { int kfd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK); CHECK(kfd >= 0); if (kfd >= 0) close(kfd); }
             CHECK(chown("/dev/input/event0", ou, og) == 0 && chmod("/dev/input/event0", om) == 0);
         }
         /* dev_cred_change: setgroups drops the group that grants the open (cred is never cached) */
@@ -385,6 +525,13 @@ int main(int argc, char **argv) {
     devtmpfs_memfs();
     dev_default_modes();
     devtmpfs_dynamic();
+    dev_fd_identity();
+    dev_fd_copy("/home");
+    dev_fd_copy("/dev");
+    dev_fd_rename("/home");
+    dev_fd_rename("/dev");
+    dev_fd_rename_kind();
+    dev_open_warm();
     open_cache_cases();
     printf("cdevtest: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;

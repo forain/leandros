@@ -5,23 +5,60 @@ use super::*;
 //
 // A module never sees an xhci type. A claimed interface is a `u64` handle into FUNCS; an open
 // isochronous endpoint is a `u64` handle into PIPES. Handles count up and are never reused, so a
-// stale one fails with -19 instead of hitting somebody else's function. Locks are never held across
-// a call into xhci or into a module.
+// stale one fails with -19 instead of hitting somebody else's function. The table locks are never held
+// across a call into xhci or into a module; each pipe has a lock of its own for that.
 
 use usb::xhci::isoch::{IsochPipe, Poll as IsoPoll, StreamFormat, UsbFunction};
 
 /// (handle, owning driver's registration pointer, function)
 pub(super) static FUNCS: spin::Mutex<alloc::vec::Vec<(u64, usize, Arc<UsbFunction>)>> = spin::Mutex::new(alloc::vec::Vec::new());
-/// (pipe handle, function handle, `*mut IsochPipe`). The module serialises use of one pipe.
-pub(super) static PIPES: spin::Mutex<alloc::vec::Vec<(u64, u64, usize)>> = spin::Mutex::new(alloc::vec::Vec::new());
-/// Open interrupt-IN pipes: (pipe handle, function handle, `*mut IntrEntry`).
-pub(super) static INTRS: spin::Mutex<alloc::vec::Vec<(u64, u64, usize)>> = spin::Mutex::new(alloc::vec::Vec::new());
+/// A pipe the timer tick polls. The device can leave while the tick, or a thread of the module, is
+/// inside the pipe: whoever closes it takes it out under its lock, and frees the rest only when
+/// nobody holds a reference any more, so nothing is freed in the tick.
+pub(super) type TickPipe<T> = Arc<spin::Mutex<Option<T>>>;
+/// (pipe handle, function handle, pipe).
+pub(super) static PIPES: spin::Mutex<alloc::vec::Vec<(u64, u64, TickPipe<IsochPipe>)>> = spin::Mutex::new(alloc::vec::Vec::new());
+/// Open interrupt-IN pipes: (pipe handle, function handle, pipe).
+pub(super) static INTRS: spin::Mutex<alloc::vec::Vec<(u64, u64, TickPipe<IntrEntry>)>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+enum Find<T> { Busy, Gone, Pipe(TickPipe<T>) }
+
+/// Look a pipe up without waiting. A busy table is not a closed pipe.
+fn find<T>(t: &spin::Mutex<alloc::vec::Vec<(u64, u64, TickPipe<T>)>>, ph: u64) -> Find<T> {
+    let Some(g) = t.try_lock() else { return Find::Busy };
+    g.iter().find(|e| e.0 == ph).map_or(Find::Gone, |e| Find::Pipe(e.2.clone()))
+}
+
+/// Take the pipes that match out of a table. Task context.
+fn take_pipes<T>(t: &spin::Mutex<alloc::vec::Vec<(u64, u64, TickPipe<T>)>>, is: impl Fn(&(u64, u64, TickPipe<T>)) -> bool)
+                 -> alloc::vec::Vec<T> {
+    let mut out = alloc::vec::Vec::new();
+    {
+        let mut g = t.lock();
+        let mut i = 0;
+        while i < g.len() { if is(&g[i]) { out.push(g.swap_remove(i).2); } else { i += 1; } }
+    }
+    out.into_iter().filter_map(|a| {
+        let p = a.lock().take();
+        // Whoever still has a reference is in a short call that never sleeps. A thread that died there
+        // keeps its reference for good: the wait ends, only the empty shell stays.
+        let end = sched::monotonic_ns() + 1_000_000_000;
+        while Arc::strong_count(&a) > 1 && sched::monotonic_ns() < end { usb::platform::relax(); }
+        p
+    }).collect()
+}
 pub(super) static NEXT_HANDLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 /// Number of USB functions held by module class drivers (ktest).
 pub fn usb_claimed() -> usize { FUNCS.lock().len() }
 /// Number of open isochronous pipes held by modules (ktest).
 pub fn usb_pipes() -> usize { PIPES.lock().len() }
+
+/// Pipes and transports modules hold, and claimed functions, for /proc/kobjcount: back to the old counts after an unplug.
+pub fn usb_counts(w: &mut dyn core::fmt::Write) {
+    let _ = write!(w, "usb_func {}\nusb_isoch {}\nusb_intr {}\nusb_bulk {}\nusb_bt {}\n", usb_claimed(), usb_pipes(),
+        INTRS.lock().len(), BULKS.lock().len(), super::hci::bt_pipes());
+}
 
 pub(super) fn func(h: u64) -> Option<Arc<UsbFunction>> { FUNCS.lock().iter().find(|e| e.0 == h).map(|e| e.2.clone()) }
 
@@ -38,13 +75,11 @@ pub(super) fn usb_errno(e: usb::UsbErr) -> i32 {
 /// Forget function `h` and close the pipes still open on it.
 pub(super) fn drop_func(h: u64) {
     FUNCS.lock().retain(|e| e.0 != h);
-    let mut dead = alloc::vec::Vec::new();
-    PIPES.lock().retain(|e| { if e.1 == h { dead.push(e.2); false } else { true } });
-    for p in dead { unsafe { Box::from_raw(p as *mut IsochPipe) }.close(); }
-    // Interrupt pipes die with the device (the slot is disabled by the hot-plug scan).
-    let mut gone = alloc::vec::Vec::new();
-    INTRS.lock().retain(|e| { if e.1 == h { gone.push(e.2); false } else { true } });
-    for p in gone { drop(unsafe { Box::from_raw(p as *mut IntrEntry) }); }
+    for p in take_pipes(&PIPES, |e| e.1 == h) { p.close(); }
+    // Interrupt and bulk pipes die with the device (the slot is disabled by the hot-plug scan).
+    drop(take_pipes(&INTRS, |e| e.1 == h));
+    let bulk: alloc::vec::Vec<_> = { let mut g = BULKS.lock(); let (b, k) = g.drain(..).partition(|e| e.1 == h); *g = k; b };
+    drop(bulk);
     super::hci::drop_bt(h);
 }
 
@@ -103,42 +138,40 @@ pub extern "C" fn kapi_usb_isoch_open(handle: u64, iface: u8, alt: u8, ep_addr: 
     match IsochPipe::open_ex(&f, &d, StreamFormat { rate: 0, frame_bytes: 0 }, fifo_bytes, ntds, framed) {
         Ok(p) => {
             let ph = NEXT_HANDLE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let ptr = Box::into_raw(Box::new(p)) as usize;
-            PIPES.lock().push((ph, handle, ptr));
+            PIPES.lock().push((ph, handle, Arc::new(spin::Mutex::new(Some(p)))));
+            // The device may have left meanwhile, and `drop_func` with it: then nobody would close this.
+            if func(handle).is_none() { for p in take_pipes(&PIPES, |e| e.0 == ph) { p.close(); } return -19; }
             ph as i64
         }
         Err(_) => -5,
     }
 }
 
-pub(super) fn pipe_ptr(ph: u64) -> Option<*mut IsochPipe> {
-    PIPES.try_lock()?.iter().find(|e| e.0 == ph).map(|e| e.2 as *mut IsochPipe)
-}
-
 /// Retire completed transfers and keep the endpoint's ring full (IRQ-safe: never blocks).
-/// 0 ok, 1 controller busy (try next tick), 2 device gone (reported once), -19 bad handle.
+/// 0 ok, 1 controller busy (try next tick), 2 device gone or pipe closed.
 #[no_mangle]
 pub extern "C" fn kapi_usb_isoch_submit(pipe: u64) -> i32 {
-    let Some(p) = pipe_ptr(pipe) else { return 1 };
-    match unsafe { (*p).poll() } { IsoPoll::Ok => 0, IsoPoll::Busy => 1, IsoPoll::Gone => 2 }
+    let p = match find(&PIPES, pipe) { Find::Busy => return 1, Find::Gone => return 2, Find::Pipe(p) => p };
+    let Some(mut g) = p.try_lock() else { return 1 };
+    let Some(iso) = g.as_mut() else { return 2 };
+    match iso.poll() { IsoPoll::Ok => 0, IsoPoll::Busy => 1, IsoPoll::Gone => 2 }
 }
 
 /// Take the oldest framed packet. Returns its length (it may exceed `len`; the excess is dropped),
 /// -11 when none is queued, -19 for a bad handle. Never blocks.
 #[no_mangle]
 pub extern "C" fn kapi_usb_isoch_reap(pipe: u64, buf: *mut u8, len: usize) -> i32 {
-    let Some(p) = pipe_ptr(pipe) else { return -11 };
+    let Find::Pipe(p) = find(&PIPES, pipe) else { return -11 };
     if buf.is_null() && len != 0 { return -22; }
     let out: &mut [u8] = if len == 0 { &mut [] } else { unsafe { core::slice::from_raw_parts_mut(buf, len) } };
-    match unsafe { (*p).read_packet(out) } { Some(n) => n as i32, None => -11 }
+    let Some(mut g) = p.try_lock() else { return -11 };
+    match g.as_mut().and_then(|p| p.read_packet(out)) { Some(n) => n as i32, None => -11 }
 }
 
 /// Stop the endpoint, select alternate setting 0 and free the pipe. Task context.
 #[no_mangle]
 pub extern "C" fn kapi_usb_isoch_close(pipe: u64) {
-    let mut found = None;
-    PIPES.lock().retain(|e| { if e.0 == pipe { found = Some(e.2); false } else { true } });
-    if let Some(p) = found { unsafe { Box::from_raw(p as *mut IsochPipe) }.close(); }
+    for p in take_pipes(&PIPES, |e| e.0 == pipe) { p.close(); }
 }
 
 /// Remove a camera registered with `kapi_v4l2_register` (the device went away).
@@ -151,8 +184,21 @@ pub(super) struct UsbCls {
     gate: Option<Arc<crate::kmod::gate::Gate>>, owner: KmodId,
 }
 
-/// The `Match` each claimed function was probed with (a reload re-offers the function).
-static MATCHES: spin::Mutex<alloc::vec::Vec<(u64, usb::class::Match)>> = spin::Mutex::new(alloc::vec::Vec::new());
+use usb::binding::{Bind, Unload};
+
+/// The `Match` each claimed function was probed with (a reload re-offers the function), and its state.
+static MATCHES: spin::Mutex<alloc::vec::Vec<(u64, usb::class::Match, Bind)>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+/// The device of `h` left. True: the caller runs the driver's detach. False: the probe still runs and
+/// does it when it is done, or somebody else already does.
+fn claim_detach(h: u64) -> bool {
+    MATCHES.lock().iter_mut().find(|e| e.0 == h).is_some_and(|e| e.2.leave())
+}
+
+/// The probe of `h` succeeded. True: the device left meanwhile, the caller runs the detach.
+fn probe_done(h: u64, connected: bool) -> bool {
+    MATCHES.lock().iter_mut().find(|e| e.0 == h).is_some_and(|e| e.2.probed(connected))
+}
 
 pub(super) fn usb_probe_tramp(f: UsbFunction, m: &usb::class::Match, p: usize) -> Result<(), UsbFunction> {
     let b = unsafe { &*(p as *const UsbCls) };
@@ -161,7 +207,7 @@ pub(super) fn usb_probe_tramp(f: UsbFunction, m: &usb::class::Match, p: usize) -
     // The probe talks to the device through the handle, so it must exist before the call.
     FUNCS.lock().push((h, p, f.clone()));
     // The probe may ask where the device sits (`kapi_usb_dev_info`), which reads this record.
-    MATCHES.lock().push((h, *m));
+    MATCHES.lock().push((h, *m, Bind::Probing));
     let intf = KUsbIf {
         handle: h, vid: m.vid, pid: m.pid, slot: f.slot,
         class: m.class, subclass: m.subclass, protocol: m.protocol, iface: m.iface, _pad: [0; 7],
@@ -170,13 +216,16 @@ pub(super) fn usb_probe_tramp(f: UsbFunction, m: &usb::class::Match, p: usize) -
         None => (b.probe)(&intf, b.ctx),
         Some(g) => g.call(crate::kmod::gate::Class::Upper, || (b.probe)(&intf, b.ctx)).unwrap_or(-19),
     };
-    if rc == 0 { return Ok(()); }
+    if rc == 0 {
+        if probe_done(h, f.connected()) { detach_handle(b, h); }
+        return Ok(());
+    }
     MATCHES.lock().retain(|e| e.0 != h);
     drop_func(h);
     match Arc::try_unwrap(f) {
         Ok(f) => {
             // The next driver must find no endpoint of this one.
-            usb::xhci::release_eps(&f.hc, f.slot, f.config_value);
+            usb::xhci::release_eps(&f);
             Err(f)
         }
         Err(_) => Ok(()),
@@ -199,23 +248,22 @@ pub(super) fn usb_detach_tramp(hc: &usb::xhci::Hc, slot: u8, p: usize) {
     let b = unsafe { &*(p as *const UsbCls) };
     let hs: alloc::vec::Vec<u64> = FUNCS.lock().iter()
         .filter(|e| e.1 == p && core::ptr::eq(&*e.2.hc, hc) && e.2.slot == slot).map(|e| e.0).collect();
-    for h in hs {
-        match &b.gate {
-            None => run_detach(b, h),
-            Some(g) => {
-                let ran = match b.detach {
-                    Some(d) => g.call(crate::kmod::gate::Class::Upper, || d(h, b.ctx)).is_some(),
-                    None => true,
-                };
-                if ran {
-                    MATCHES.lock().retain(|e| e.0 != h);
-                    drop_func(h);
-                } else {
-                    let mut pg = PENDING_GONE.lock();
-                    if !pg.contains(&h) { pg.push(h); }
-                }
-            }
-        }
+    for h in hs { if claim_detach(h) { detach_handle(b, h); } }
+}
+
+/// Run the driver's detach for `h` and drop the handle, once (`claim_detach`, `probe_done`).
+fn detach_handle(b: &UsbCls, h: u64) {
+    let Some(g) = &b.gate else { return run_detach(b, h) };
+    let ran = match b.detach {
+        Some(d) => g.call(crate::kmod::gate::Class::Upper, || d(h, b.ctx)).is_some(),
+        None => true,
+    };
+    if ran {
+        MATCHES.lock().retain(|e| e.0 != h);
+        drop_func(h);
+    } else {
+        let mut pg = PENDING_GONE.lock();
+        if !pg.contains(&h) { pg.push(h); }
     }
 }
 
@@ -282,16 +330,13 @@ pub extern "C" fn kapi_usb_intr_open(handle: u64, ep: u8, max: usize) -> i64 {
     match usb::xhci::intr::open_on(&f, &d) {
         Ok(pipe) => {
             let ph = NEXT_HANDLE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let ptr = Box::into_raw(Box::new(IntrEntry { pipe, reports: usb::xhci::intr::Reports::new(), next: 0 })) as usize;
-            INTRS.lock().push((ph, handle, ptr));
+            let e = IntrEntry { pipe, reports: usb::xhci::intr::Reports::new(), next: 0 };
+            INTRS.lock().push((ph, handle, Arc::new(spin::Mutex::new(Some(e)))));
+            if func(handle).is_none() { drop(take_pipes(&INTRS, |e| e.0 == ph)); return -19; }
             ph as i64
         }
         Err(_) => -5,
     }
-}
-
-fn intr_ptr(ph: u64) -> Option<*mut IntrEntry> {
-    INTRS.try_lock()?.iter().find(|e| e.0 == ph).map(|e| e.2 as *mut IntrEntry)
 }
 
 /// Take the next report (IRQ-safe: never blocks). Returns its length, -11 when none is queued,
@@ -300,8 +345,9 @@ fn intr_ptr(ph: u64) -> Option<*mut IntrEntry> {
 #[no_mangle]
 pub extern "C" fn kapi_usb_intr_poll(pipe: u64, buf: *mut u8, cap: usize) -> isize {
     if buf.is_null() && cap != 0 { return -22; }
-    let Some(p) = intr_ptr(pipe) else { return -19 };
-    let e = unsafe { &mut *p };
+    let p = match find(&INTRS, pipe) { Find::Busy => return -16, Find::Gone => return -19, Find::Pipe(p) => p };
+    let Some(mut g) = p.try_lock() else { return -16 };
+    let Some(e) = g.as_mut() else { return -19 };
     if e.next >= e.reports.n {
         e.reports.n = 0;
         e.next = 0;
@@ -325,8 +371,9 @@ pub extern "C" fn kapi_usb_intr_poll(pipe: u64, buf: *mut u8, cap: usize) -> isi
 #[no_mangle]
 pub extern "C" fn kapi_usb_intr_out(pipe: u64, buf: *const u8, len: usize) -> i32 {
     if buf.is_null() || len == 0 || len > 8 { return -22; }
-    let Some(p) = intr_ptr(pipe) else { return -19 };
-    let e = unsafe { &mut *p };
+    let p = match find(&INTRS, pipe) { Find::Busy => return -16, Find::Gone => return -19, Find::Pipe(p) => p };
+    let Some(mut g) = p.try_lock() else { return -16 };
+    let Some(e) = g.as_mut() else { return -19 };
     if !e.pipe.leds_usable() { return -95; }
     if e.pipe.set_report_nowait(unsafe { core::slice::from_raw_parts(buf, len) }) { 0 } else { -16 }
 }
@@ -334,15 +381,15 @@ pub extern "C" fn kapi_usb_intr_out(pipe: u64, buf: *const u8, len: usize) -> i3
 /// Forget the pipe. The endpoint stays configured until the driver gives the function back or the device leaves.
 #[no_mangle]
 pub extern "C" fn kapi_usb_intr_close(pipe: u64) {
-    let mut found = None;
-    INTRS.lock().retain(|e| { if e.0 == pipe { found = Some(e.2); false } else { true } });
-    if let Some(p) = found { drop(unsafe { Box::from_raw(p as *mut IntrEntry) }); }
+    drop(take_pipes(&INTRS, |e| e.0 == pipe));
 }
 
 // ── bulk pipes (mass storage) ──
 
-/// Open bulk-only transports: (pipe, function handle, boxed `XhciBulk`).
-static BULKS: spin::Mutex<alloc::vec::Vec<(u64, u64, usize)>> = spin::Mutex::new(alloc::vec::Vec::new());
+/// A pipe only threads use: a transfer sleeps with the lock, and the last user frees it.
+pub(super) type TaskPipe<T> = Arc<sched::ksync::KMutex<T>>;
+/// Open bulk-only transports: (pipe, function handle, transport).
+static BULKS: spin::Mutex<alloc::vec::Vec<(u64, u64, TaskPipe<usb::XhciBulk>)>> = spin::Mutex::new(alloc::vec::Vec::new());
 
 /// Configure the bulk-only interface `iface` of the function's configuration (SET_CONFIGURATION is
 /// done): both bulk endpoints get rings and the alternate setting is selected. Returns the pipe
@@ -353,16 +400,12 @@ pub extern "C" fn kapi_usb_bulk_open(handle: u64, iface: u8) -> i64 {
     match usb::xhci::open_bulk_on(&f, iface) {
         Ok(b) => {
             let ph = NEXT_HANDLE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let ptr = Box::into_raw(Box::new(b)) as usize;
-            BULKS.lock().push((ph, handle, ptr));
+            BULKS.lock().push((ph, handle, Arc::new(sched::ksync::KMutex::new(b))));
+            if func(handle).is_none() { kapi_usb_bulk_close(ph); return -19; }
             ph as i64
         }
         Err(_) => -5,
     }
-}
-
-fn bulk_ptr(ph: u64) -> Option<*mut usb::XhciBulk> {
-    BULKS.lock().iter().find(|e| e.0 == ph).map(|e| e.2 as *mut usb::XhciBulk)
 }
 
 /// One transfer on an open bulk pipe. `op`: 0 bulk OUT, 1 bulk IN, 2 clear-halt IN, 3 clear-halt OUT,
@@ -373,8 +416,8 @@ fn bulk_ptr(ph: u64) -> Option<*mut usb::XhciBulk> {
 pub extern "C" fn kapi_usb_bulk(pipe: u64, op: u32, arg: u64, buf: *mut u8, len: usize, timeout_ns: u64) -> isize {
     use usb::BulkTransport;
     if buf.is_null() && len != 0 { return -22; }
-    let Some(p) = bulk_ptr(pipe) else { return -19 };
-    let b = unsafe { &mut *p };
+    let Some(p) = BULKS.lock().iter().find(|e| e.0 == pipe).map(|e| e.2.clone()) else { return -19 };
+    let mut b = p.lock();
     let ms = (timeout_ns / 1_000_000).clamp(1, u32::MAX as u64) as u32;
     let (req, val, idx) = (arg as u8, (arg >> 8) as u16, (arg >> 24) as u16);
     let sl_mut = || unsafe { core::slice::from_raw_parts_mut(buf, len) };
@@ -393,9 +436,31 @@ pub extern "C" fn kapi_usb_bulk(pipe: u64, op: u32, arg: u64, buf: *mut u8, len:
 /// Forget the pipe. The endpoints stay configured until the driver gives the function back or the device leaves.
 #[no_mangle]
 pub extern "C" fn kapi_usb_bulk_close(pipe: u64) {
-    let mut found = None;
-    BULKS.lock().retain(|e| { if e.0 == pipe { found = Some(e.2); false } else { true } });
-    if let Some(p) = found { drop(unsafe { Box::from_raw(p as *mut usb::XhciBulk) }); }
+    let old = { let mut g = BULKS.lock(); g.iter().position(|e| e.0 == pipe).map(|i| g.swap_remove(i)) };
+    drop(old);
+}
+
+/// The unload wants to detach `h`. None: another thread did it. Otherwise its match, and whether the device left.
+fn claim_unload(h: u64) -> Option<(usb::class::Match, bool)> {
+    // The module's gates are closed and drained, so another thread at work on `h` has only table entries left to change.
+    let end = sched::monotonic_ns() + 2_000_000_000;
+    loop {
+        {
+            let mut g = MATCHES.lock();
+            let e = g.iter_mut().find(|e| e.0 == h)?;
+            let mut pg = PENDING_GONE.lock();
+            match e.2.unload(pg.contains(&h)) {
+                Unload::Detach => return Some((e.1, false)),
+                Unload::DetachLeft => { pg.retain(|x| *x != h); return Some((e.1, true)); }
+                Unload::Wait => {}
+            }
+        }
+        if sched::monotonic_ns() >= end {
+            crate::kmod::log("[kmod] usb teardown: a detach does not end\n");
+            return None;
+        }
+        usb::platform::relax();
+    }
 }
 
 /// Unload, on the exit thread before the module's `exit()` (its gates are closed and drained, so the
@@ -405,25 +470,33 @@ pub fn usb_class_teardown(p: u64) {
     let p = p as usize;
     let b = unsafe { &*(p as *const UsbCls) };
     usb::class::unregister_owner(b.owner);
-    let hs: alloc::vec::Vec<(u64, Arc<UsbFunction>)> = FUNCS.lock().iter().filter(|e| e.1 == p).map(|e| (e.0, e.2.clone())).collect();
-    for (h, f) in hs {
+    let hs: alloc::vec::Vec<u64> = FUNCS.lock().iter().filter(|e| e.1 == p).map(|e| e.0).collect();
+    for h in hs {
+        let Some((m, left)) = claim_unload(h) else { drop_func(h); continue };
         if let Some(d) = b.detach { d(h, b.ctx); }
-        let gone = { let mut pg = PENDING_GONE.lock(); let n = pg.len(); pg.retain(|x| *x != h); pg.len() != n };
-        let m = { let mut g = MATCHES.lock(); g.iter().position(|e| e.0 == h).map(|i| g.remove(i).1) };
+        MATCHES.lock().retain(|e| e.0 != h);
+        let f = func(h);
         drop_func(h);
-        if gone { continue; } // the device left during a refused unload: nothing to hand back
-        match (m, Arc::try_unwrap(f)) {
-            (Some(m), Ok(f)) => {
-                usb::xhci::release_eps(&f.hc, f.slot, f.config_value);
+        if left { continue; } // nothing to hand back
+        match f.map(Arc::try_unwrap) {
+            Some(Ok(f)) => {
+                usb::xhci::release_eps(&f);
                 if !usb::class::requeue(m, f) { crate::kmod::log("[kmod] usb teardown: device already left, function dropped\n"); }
             }
-            (Some(_), Err(_)) => crate::kmod::log("[kmod] usb teardown: function still referenced, not requeued\n"),
-            _ => {}
+            Some(Err(_)) => crate::kmod::log("[kmod] usb teardown: function still referenced, not requeued\n"),
+            None => {}
         }
     }
 }
 
 // ── generic bulk / interrupt endpoints (usbfs) ──
+
+/// Place in /sys/devices, vendor and model for a disk on the interface `handle` was probed with (`usb::disk_place`).
+pub(super) fn disk_place(handle: u64) -> Option<(alloc::string::String, alloc::string::String, alloc::string::String)> {
+    let slot = func(handle)?.slot;
+    let m = MATCHES.lock().iter().find(|e| e.0 == handle).map(|e| e.1)?;
+    usb::disk_place(m.bus, slot, m.iface)
+}
 
 /// Where the function's device sits: bus number, USB address, speed. 0 or -errno.
 #[no_mangle]

@@ -20,6 +20,8 @@ pub struct OvlOpts {
     pub redirect_follow: bool,
     /// `xino=on` was given (inode numbers already carry the layer index in the high bits when the layers are on different filesystems).
     pub xino_on: bool,
+    /// `metacopy=on`: a metadata-only change copies the metadata up, the data stays in the lower layer.
+    pub metacopy: bool,
 }
 
 /// Split at unescaped `sep`, keeping the backslash pairs (unescaped later).
@@ -48,6 +50,7 @@ fn unescape(s: &str) -> String {
 pub fn parse(data: &str) -> R<OvlOpts> {
     let mut o = OvlOpts { redirect_follow: true, ..OvlOpts::default() };
     let mut have_lower = false;
+    let mut redirect_given = false;
     for opt in split_esc(data, b',') {
         if opt.is_empty() { continue; }
         let (k, v) = match opt.split_once('=') { Some((k, v)) => (k, Some(v)), None => (opt, None) };
@@ -72,13 +75,17 @@ pub fn parse(data: &str) -> R<OvlOpts> {
             "userxattr" => o.userxattr = true,
             "volatile" => o.volatile_ = true,
             "default_permissions" | "ro" | "rw" => {}
-            "redirect_dir" => match v {
-                Some("on") => { o.redirect_on = true; o.redirect_follow = true; }
-                Some("follow") => { o.redirect_on = false; o.redirect_follow = true; }
-                Some("off") | Some("nofollow") => { o.redirect_on = false; o.redirect_follow = false; }
-                _ => return Err(EINVAL),
-            },
-            "index" | "metacopy" | "nfs_export" => match v { Some("off") => {} _ => return Err(EINVAL) },
+            "redirect_dir" => {
+                match v {
+                    Some("on") => { o.redirect_on = true; o.redirect_follow = true; }
+                    Some("follow") => { o.redirect_on = false; o.redirect_follow = true; }
+                    Some("off") | Some("nofollow") => { o.redirect_on = false; o.redirect_follow = false; }
+                    _ => return Err(EINVAL),
+                }
+                redirect_given = true;
+            }
+            "metacopy" => o.metacopy = match v { Some("on") => true, Some("off") => false, _ => return Err(EINVAL) },
+            "index" | "nfs_export" => match v { Some("off") => {} _ => return Err(EINVAL) },
             "xino" => match v { Some("off") | Some("auto") => {} Some("on") => o.xino_on = true, _ => return Err(EINVAL) },
             "uuid" => match v { Some("on") | Some("off") | Some("null") | Some("auto") => {} _ => return Err(EINVAL) },
             _ => return Err(EINVAL),
@@ -86,6 +93,14 @@ pub fn parse(data: &str) -> R<OvlOpts> {
     }
     if !have_lower || o.lower.is_empty() || o.lower.len() > MAX_LAYERS { return Err(EINVAL); }
     if o.upper.is_some() != o.work.is_some() { return Err(EINVAL); }
+    // Linux: with `userxattr` no redirect is followed; asking for it is a mistake.
+    if o.userxattr && redirect_given && o.redirect_follow { return Err(EINVAL); }
+    if o.metacopy {
+        // Linux: metacopy needs redirect_dir=on (implied, unless something else was asked for) and trusted.* xattrs.
+        if o.userxattr || (redirect_given && !o.redirect_on) { return Err(EINVAL); }
+        o.redirect_on = true;
+        o.redirect_follow = true;
+    }
     Ok(o)
 }
 
@@ -99,6 +114,7 @@ pub fn render(o: &OvlOpts) -> String {
     if o.userxattr { s.push_str(",userxattr"); }
     if o.volatile_ { s.push_str(",volatile"); }
     if o.redirect_on { s.push_str(",redirect_dir=on"); } else if !o.redirect_follow { s.push_str(",redirect_dir=nofollow"); }
+    if o.metacopy { s.push_str(",metacopy=on"); }
     if o.xino_on { s.push_str(",xino=on"); }
     s
 }
@@ -117,16 +133,20 @@ mod tests {
         assert!(!d.redirect_on && d.redirect_follow);
         let r = parse("lowerdir=/a,redirect_dir=on").unwrap();
         assert!(r.redirect_on && r.redirect_follow && render(&r).contains("redirect_dir=on"));
+        let m = parse("lowerdir=/a,metacopy=on").unwrap();
+        assert!(m.metacopy && m.redirect_on && render(&m).contains("metacopy=on"));
+        assert!(!d.metacopy && parse("lowerdir=/a,redirect_dir=on,metacopy=on").unwrap().metacopy);
         let n = parse("lowerdir=/a,redirect_dir=nofollow").unwrap();
         assert!(!n.redirect_on && !n.redirect_follow);
     }
     #[test]
     fn errors() {
-        for bad in ["", "upperdir=/u,workdir=/w", "lowerdir=/a,upperdir=/u", "lowerdir=/a,metacopy=on", "lowerdir=/a,index=on",
+        for bad in ["", "upperdir=/u,workdir=/w", "lowerdir=/a,upperdir=/u", "lowerdir=/a,metacopy=maybe", "lowerdir=/a,index=on",
+                    "lowerdir=/a,metacopy=on,userxattr", "lowerdir=/a,userxattr,redirect_dir=on", "lowerdir=/a,redirect_dir=follow,userxattr", "lowerdir=/a,metacopy=on,redirect_dir=off", "lowerdir=/a,redirect_dir=follow,metacopy=on", "lowerdir=/a,nfs_export=on",
                     "lowerdir=/a,redirect_dir=maybe", "lowerdir=/a,xino=bogus", "lowerdir=/a,bogus", "lowerdir=/a::/b", "lowerdir=/a,context=x", "lowerdir=/a,datadir+=/b"] {
             assert_eq!(parse(bad), Err(EINVAL), "{bad}");
         }
-        for ok in ["lowerdir=/a,volatile", "lowerdir=/a,redirect_dir=off,index=off,xino=auto,metacopy=off,nfs_export=off", "lowerdir=/a,redirect_dir=on,xino=on"] {
+        for ok in ["lowerdir=/a,volatile", "lowerdir=/a,userxattr,redirect_dir=off", "lowerdir=/a,userxattr,redirect_dir=nofollow", "lowerdir=/a,redirect_dir=off,index=off,xino=auto,metacopy=off,nfs_export=off", "lowerdir=/a,redirect_dir=on,xino=on"] {
             assert!(parse(ok).is_ok(), "{ok}");
         }
         let many: Vec<String> = (0..501).map(|i| alloc::format!("/l{i}")).collect();

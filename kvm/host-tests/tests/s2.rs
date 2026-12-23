@@ -280,6 +280,22 @@ macro_rules! shared_s2_tests {
             }
 
             #[test]
+            fn leaves_lists_the_mapped_pages_in_steps() {
+                let mut s = mk(40).0;
+                let pages = [0x401f_f000u64, 0x4020_0000, 0x4020_1000, 0x8000_0000, 0x10_0000_0000];
+                for (i, ipa) in pages.iter().enumerate() { s.map(*ipa, BASE + 0x10000 + i as u64 * 4096, Perm::RW, Attr::Normal).unwrap(); }
+                let list = |from: u64, end: u64| {
+                    let (mut at, mut got, mut buf) = (from, Vec::new(), [0u64; 2]);
+                    while at < end { let (n, next) = s.leaves(at, end, &mut buf); assert!(next > at); got.extend_from_slice(&buf[..n]); at = next; }
+                    got.iter().map(|pa| (pa - BASE - 0x10000) / 4096).collect::<Vec<_>>()
+                };
+                assert_eq!(list(0, 1 << 40), [0, 1, 2, 3, 4]);
+                assert_eq!(list(0x4020_0000, 0x4020_1000), [1]);
+                assert_eq!(list(0x4020_1000, 0x10_0000_0000), [2, 3]);
+                assert_eq!(list(0x4020_2000, 0x8000_0000), []);
+            }
+
+            #[test]
             fn write_protect_range_downgrades_only_writable() {
                 let mut s = mk(40).0;
                 s.map(0x4000_0000, BASE + 0x10000, Perm::RW, Attr::Normal).unwrap();

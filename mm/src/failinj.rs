@@ -34,11 +34,28 @@ pub const NET_UDP: usize = 12;
 pub const F2FS_WB: usize = 13;
 /// Block write batch (`drivers::batch`): one of its tables cannot grow.
 pub const BLK_BATCH: usize = 14;
+/// Descriptor tables: a chunk or the list of chunks, the lists fork and unshare make of a table, and the socket and epoll tables.
+pub const FDTAB: usize = 15;
 /// A copy from user memory with a lock held (`sched::uaccess::copy_raw_nofault`) meets an absent page.
-pub const UACCESS: usize = 15;
-pub const NSITES: usize = 16;
+pub const UACCESS: usize = 16;
+/// A page of a cached file stays in the hands of another filler (a writer's `pin_run` finds it busy).
+pub const PGBUSY: usize = 17;
+/// The queue entry of frames whose TLB flush is not acknowledged yet (`vmm::free_after_flush`).
+pub const DEFER: usize = 18;
+/// A list of the frames an unmap takes out cannot grow (`vmm::Gone`).
+pub const UNMAP_LIST: usize = 19;
+/// f2fs: a read of a metadata block fails (an I/O error), on the volume mounted last under /mnt/.
+pub const F2FS_META: usize = 20;
+/// f2fs: a read of a file's data block fails (an I/O error), same volume.
+pub const F2FS_DATA: usize = 21;
+/// f2fs journal replay at mount: a write home, or the flush after them, fails (an I/O error), same volume.
+pub const F2FS_HOME: usize = 22;
+/// f2fs: the checksum of an inode read from the disk does not match, same volume.
+pub const F2FS_ICSUM: usize = 23;
+pub const NSITES: usize = 24;
 const NAMES: [&[u8]; NSITES] = [b"pagevec", b"fork", b"written", b"split", b"bounce", b"heap", b"f2fstail", b"f2fstailio",
-                                b"faultwin", b"epoll", b"epollkids", b"netlisten", b"netudp", b"f2fswb", b"blkbatch", b"uaccess"];
+                                b"faultwin", b"epoll", b"epollkids", b"netlisten", b"netudp", b"f2fswb", b"blkbatch", b"fdtab", b"uaccess", b"pgbusy", b"defer", b"unmaplist",
+                                b"f2fsmeta", b"f2fsdata", b"f2fshome", b"f2fsicsum"];
 /// The sites that count and fail when no site is named: the mm allocations. The others are armed by name only.
 pub const ALL: usize = (1 << F2FS_TAIL) - 1;
 

@@ -27,14 +27,17 @@
 //! hlt), `cpuidle.off=1`, `cpuidle.max=N|NAME`, `intel_idle.max_cstate=N`,
 //! `idle.max_latency_us=N`, `cpuidle.force=1` (TEST ONLY, honoured only in a
 //! hypervisor guest: skips the vendor/model gates so QEMU can exercise the
-//! MONITOR/MWAIT path; deep states stay off), `cpuidle.governor=teo|ladder` (only the ladder,
-//! next-event governor exists so far). `/proc/cpuidle` shows the states and
-//! per-CPU usage/time.
+//! MONITOR/MWAIT path; deep states stay off), `cpuidle.governor=teo|ladder` (default ladder:
+//! the next timer event alone decides; `teo` also learns from wake-ups that
+//! come before it, see `teo.rs`). `/proc/cpuidle` shows the states, the
+//! per-CPU usage/time and, on the listed models, how long the whole package
+//! was in each package C-state.
 
 use core::fmt::Write;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use super::cpus::{self, MAX_CPUS};
+use super::teo::{Limits, Teo};
 use super::timer;
 
 #[derive(Clone, Copy)]
@@ -60,6 +63,22 @@ const TABLE: [State; 8] = [
 ];
 /// Number of stat slots: POLL + the table.
 const NS: usize = TABLE.len() + 1;
+
+/// The table as the governor wants it, index = state number (0 = POLL).
+const LIMITS: [Limits; NS] = {
+    let mut l = [Limits { target_ns: 0, exit_ns: 0 }; NS];
+    let mut i = 1;
+    while i < NS {
+        l[i] = Limits { target_ns: TABLE[i - 1].target_us as u64 * 1000, exit_ns: TABLE[i - 1].exit_us as u64 * 1000 };
+        i += 1;
+    }
+    l
+};
+/// Governor state of one CPU: touched only by that CPU, in `arch_cpu_idle` with IRQs masked.
+#[repr(align(64))]
+struct TeoCell(core::cell::UnsafeCell<Teo<NS>>);
+unsafe impl Sync for TeoCell {}
+static TEO: [TeoCell; MAX_CPUS] = [const { TeoCell(core::cell::UnsafeCell::new(Teo::new())) }; MAX_CPUS];
 
 const MODE_HLT: u8 = 0;
 const MODE_MWAIT: u8 = 1;
@@ -133,6 +152,23 @@ fn parse_state_idx(s: &str) -> Option<u32> {
     None
 }
 
+fn gov_name() -> &'static str { if GOV_TEO.load(Ordering::Relaxed) { "teo" } else { "ladder" } }
+
+/// Package C-state residency counters of the models in the table: they count
+/// at the TSC rate while every core and the package are in that state.
+const PKG_CST: [(&str, u32); 7] = [("pc2", 0x60D), ("pc3", 0x3F8), ("pc6", 0x3F9), ("pc7", 0x3FA), ("pc8", 0x630), ("pc9", 0x631), ("pc10", 0x632)];
+
+/// Bare-metal Intel in a model the table was made for.
+fn known_model() -> Result<(), &'static str> {
+    use core::arch::x86_64::__cpuid;
+    let (v, l1) = (__cpuid(0), __cpuid(1));
+    if !(v.ebx == 0x756e_6547 && v.edx == 0x4965_6e69 && v.ecx == 0x6c65_746e) { return Err("not Intel, no model table"); }
+    let fam = (l1.eax >> 8) & 0xF;
+    let model = ((l1.eax >> 4) & 0xF) | (((l1.eax >> 16) & 0xF) << 4);
+    if fam != 6 || !matches!(model, 0x4E | 0x5E | 0x8E | 0x9E) { return Err("model not in the C-state table"); }
+    Ok(())
+}
+
 /// Decide the mode and the usable table on the BSP (after the timer init).
 pub fn init() {
     let k = unsafe { &*core::ptr::addr_of!(KNOBS) };
@@ -165,7 +201,7 @@ pub fn init() {
 
     let mut b = LineBuf { buf: [0; 256], n: 0 };
     let _ = write!(b, "[cpuidle] mode={} gov={}", match mode { MODE_MWAIT => "mwait", MODE_POLL => "poll", _ => "hlt" },
-        if GOV_TEO.load(Ordering::Relaxed) { "ladder(teo n/a)" } else { "ladder" });
+        gov_name());
     if !note.is_empty() { let _ = write!(b, " ({})", note); }
     if mode == MODE_MWAIT {
         let u = USABLE.load(Ordering::Relaxed);
@@ -186,12 +222,7 @@ fn probe_mwait() -> Result<(), &'static str> {
     let v = __cpuid(0);
     let l1 = __cpuid(1);
     if l1.ecx & (1 << 3) == 0 { return Err("no MONITOR/MWAIT"); }
-    if !force {
-        if !(v.ebx == 0x756e_6547 && v.edx == 0x4965_6e69 && v.ecx == 0x6c65_746e) { return Err("not Intel, no model table"); }
-        let fam = (l1.eax >> 8) & 0xF;
-        let model = ((l1.eax >> 4) & 0xF) | (((l1.eax >> 16) & 0xF) << 4);
-        if fam != 6 || !matches!(model, 0x4E | 0x5E | 0x8E | 0x9E) { return Err("model not in the C-state table"); }
-    }
+    if !force { known_model()?; }
     if v.eax < 5 { return Err("no CPUID.5"); }
     let l5 = __cpuid(5);
     if l5.ecx & 3 != 3 { return Err("CPUID.5 lacks interrupt-break extension"); }
@@ -236,12 +267,18 @@ pub extern "C" fn arch_cpuidle_kick(cpu: usize) {
 
 /// Ladder governor: deepest enabled state whose target residency fits in the
 /// time to the next timer event and whose exit latency fits the limit.
-fn select(sleep_ns: u64) -> usize {
+fn select(cpu: usize, sleep_ns: u64) -> usize {
     let lat = MAX_LAT_US.load(Ordering::Relaxed);
     if lat == 0 { return 0; }
     let usable = USABLE.load(Ordering::Relaxed) & !DISABLED.load(Ordering::Relaxed);
     let max = MAX_IDX.load(Ordering::Relaxed) as usize;
     if lat < 2 { return 0; } // C1 exits in ~2 us: below that only POLL fits
+    if GOV_TEO.load(Ordering::Relaxed) {
+        // SAFETY: this CPU's own cell, IRQs masked, no other reference alive.
+        let t = unsafe { &mut *TEO[cpu].0.get() };
+        let allowed = usable & (u32::MAX >> (31 - max.min(NS - 1)));
+        return t.select(&LIMITS, allowed | 2, lat as u64 * 1000, sleep_ns);
+    }
     let mut pick = 1; // C1 is always usable (checked in probe)
     for i in 1..NS.min(max + 1) {
         if usable & (1 << i) == 0 { continue; }
@@ -258,13 +295,15 @@ pub unsafe extern "C" fn arch_cpu_idle(cpu: usize) {
     let c = cpu.min(MAX_CPUS - 1);
     let t0 = rdtsc();
     let idx;
+    // End of the sleep itself; the handler of the IRQ that ended it is not idle time.
+    let mut woke = 0u64;
     match MODE.load(Ordering::Relaxed) {
         MODE_MWAIT => {
             let sleep_ns = match timer::next_event_tsc() {
                 Some(e) => tsc_to_ns(e.saturating_sub(t0)),
                 None => 10_000_000,
             };
-            idx = select(sleep_ns);
+            idx = select(c, sleep_ns);
             if idx == 0 {
                 poll(cpu, t0);
             } else {
@@ -278,7 +317,11 @@ pub unsafe extern "C" fn arch_cpu_idle(cpu: usize) {
                 if !sched::preempt_pending(cpu) {
                     core::arch::asm!("mwait", in("eax") hint, in("ecx") 1u32, options(nostack, preserves_flags));
                 }
+                woke = rdtsc();
                 core::arch::asm!("sti; nop; cli", options(nomem, nostack));
+                if GOV_TEO.load(Ordering::Relaxed) {
+                    (*TEO[c].0.get()).reflect(&LIMITS, idx, tsc_to_ns(woke.wrapping_sub(t0)));
+                }
             }
         }
         MODE_POLL => { idx = 0; poll(cpu, t0); }
@@ -287,7 +330,7 @@ pub unsafe extern "C" fn arch_cpu_idle(cpu: usize) {
             core::arch::asm!("sti; hlt; cli");
         }
     }
-    let dt = rdtsc().wrapping_sub(t0);
+    let dt = if woke != 0 { woke } else { rdtsc() }.wrapping_sub(t0);
     let s = &STAT[c];
     // Per-CPU, only this CPU writes: plain load+store, no `lock xadd`.
     s.usage[idx].store(s.usage[idx].load(Ordering::Relaxed) + 1, Ordering::Relaxed);
@@ -311,8 +354,8 @@ pub extern "C" fn arch_cpuidle_report(buf: *mut u8, cap: usize) -> usize {
     let out = unsafe { core::slice::from_raw_parts_mut(buf, cap) };
     let mut w = SliceW { b: out, n: 0 };
     let mode = MODE.load(Ordering::Relaxed);
-    let _ = write!(w, "driver: {}\ngovernor: ladder\nmax_latency_us: {}\nmax_state: {}\n",
-        match mode { MODE_MWAIT => "intel_idle", MODE_POLL => "poll", _ => "halt" },
+    let _ = write!(w, "driver: {}\ngovernor: {}\nmax_latency_us: {}\nmax_state: {}\n",
+        match mode { MODE_MWAIT => "intel_idle", MODE_POLL => "poll", _ => "halt" }, gov_name(),
         MAX_LAT_US.load(Ordering::Relaxed), MAX_IDX.load(Ordering::Relaxed));
     let _ = write!(w, "states:\n  0 POLL\n");
     if mode == MODE_MWAIT {
@@ -322,6 +365,13 @@ pub extern "C" fn arch_cpuidle_report(buf: *mut u8, cap: usize) -> usize {
         }
     } else {
         let _ = write!(w, "  1 C1-hlt hint=- exit_us=1 target_us=1\n");
+    }
+    if !super::apic::under_hypervisor() && known_model().is_ok() {
+        let _ = write!(w, "package tsc_us={}", tsc_to_ns(rdtsc()) / 1000);
+        for (name, msr) in PKG_CST {
+            if let Some(v) = super::cpufreq::rdmsr_safe(msr) { let _ = write!(w, " {}_us={}", name, tsc_to_ns(v) / 1000); }
+        }
+        let _ = w.write_str("\n");
     }
     let _ = write!(w, "cpu state usage time_us\n");
     for c in 0..sched::active_cpu_count().min(MAX_CPUS) {

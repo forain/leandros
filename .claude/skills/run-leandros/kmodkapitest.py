@@ -4,7 +4,7 @@
 The module-API self test (kernel/src/ktest.rs t_kmodkapi: the kapi_* exports, registry records, gates) runs in the
 kernel when `ktest=kmodkapi` is on the command line. This boots a clone of the Limine image with that knob and
 requires `[KTEST] {KT} PASS` in the console log, no `[KTEST] ... FAIL` line and no `[WDOG]` tick warning.
-Opt-in suite (`runtests.py <arch> kmodkapi --suite kmodkapi`), not in the default run.
+Suite `runtests.py <arch> kmodkapi --suite kmodkapi`, and part of the default run.
 Usage: LEANDROS_RUN_ID=<lane> python3 kmodkapitest.py [aarch64|x86_64]
 """
 import os, re, shutil, subprocess, sys, tempfile, time
@@ -24,6 +24,15 @@ EXPECT = os.environ.get("KTEST_EXPECT", "")
 def drv(*args, timeout=200, env=None):
     p = subprocess.run(DRV + list(args), capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=REPO)
     return p.returncode, p.stdout + p.stderr
+
+
+def serial_log(env):
+    """QEMU's own serial file, which is complete (the driver's accumulated log lags/loses lines); None without one."""
+    try:
+        with open(f"/tmp/leandros-{env['LEANDROS_RUN_ID']}-serial-full.log", "rb") as f:
+            return f.read().decode("latin1")
+    except OSError:
+        return None
 
 
 def main():
@@ -48,18 +57,18 @@ def main():
         check("cmdline set", r.returncode == 0, r.stdout + r.stderr)
         env.update({"LEANDROS_RUN_ID": f"{caller}-{KT}" if caller else KT,
                     "LEANDROS_DISK_IMAGE": img, "LEANDROS_ROOT_IMAGE": root})
+        try: os.unlink(f"/tmp/leandros-{env['LEANDROS_RUN_ID']}-serial-full.log")  # only this boot's report counts
+        except OSError: pass
         rc, out = drv("start", arch, timeout=400, env=env)
-        check("boot", rc == 0, out[-200:])
+        # The ktest runs beside the boot. A fatal one may end the kernel before the shell prompt that `start` waits for.
+        ended = rc != 0 and bool(EXPECT) and re.search(EXPECT, serial_log(env) or "") is not None
+        if ended: print("the expected report came before the shell prompt")
+        check("boot", rc == 0 or ended, out[-200:])
         log = ""
         end = time.time() + 240
         while time.time() < end:
             _, log = drv("log", timeout=60, env=env)
-            # The driver's accumulated log lags/loses lines; QEMU's own serial file is complete.
-            try:
-                with open(f"/tmp/leandros-{env['LEANDROS_RUN_ID']}-serial-full.log", "rb") as f:
-                    log = f.read().decode("latin1")
-            except OSError:
-                pass
+            log = serial_log(env) or log
             if EXPECT and re.search(EXPECT, log):
                 break
             if f"[KTEST] {KT} PASS" in log or f"[KTEST] {KT} FAIL" in log or "[WDOG]" in log:
@@ -73,8 +82,10 @@ def main():
             last = [l for l in log.splitlines() if "KTEST" in l][-4:]
             print(f"no verdict within 240 s; guest state in {state}\n{out.strip()}\nlast [KTEST] lines: {last}")
         if EXPECT:
-            check(f"{KT}: expected report /{EXPECT}/", re.search(EXPECT, log) is not None, log[-300:])
-            check("no [WDOG] tick warning during the test", "[WDOG]" not in log)
+            m = re.search(EXPECT, log)
+            check(f"{KT}: expected report /{EXPECT}/", m is not None, log[-300:])
+            # The report ends the CPU's work for good; two seconds later the watchdog rightly says so, and a slow poll reads that too.
+            check("no [WDOG] tick warning before the report", "[WDOG]" not in (log[:m.start()] if m else log))
             print(f"ktest {KT} {arch}: {'PASS' if not fails else 'FAIL ' + ', '.join(fails)}")
             return 1 if fails else 0
         fails_in_log = [l for l in log.splitlines() if re.search(r"\[KTEST\] \S+(: | )FAIL( |$)", l)]

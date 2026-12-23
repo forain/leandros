@@ -14,9 +14,11 @@
 //! Mapping: StartDiscovery = btd SCAN in 30 s rounds until StopDiscovery
 //! (Discovering stays true across rounds: bluer ends its stream on false);
 //! Pair = btd PAIR (SSP just-works; agents are accepted, never called);
+//! Connect on an unpaired input device pairs it first, as BlueZ does;
 //! Connect on an input device = the bthid hook (see `hid_hook`), otherwise an
 //! SDP channel held open until Disconnect; Disconnect = btd DISCONNECT;
-//! RemoveDevice = btd REMOVE (forgets the link key). State is re-read from btd
+//! RemoveDevice = btd REMOVE (forgets the link key); Powered = btd POWER and
+//! Blocked = btd BLOCK, both kept by btd over restarts. State is re-read from btd
 //! (INFO + DEVICES) every 1.5 s.
 
 mod dbus;
@@ -139,6 +141,10 @@ pub struct Dev {
     pub blocked: bool,
     pub le: bool,
     pub random: bool,
+    /// Its input channel is open (the HID host has it).
+    pub input: bool,
+    /// It did not accept the stored link key: it must be removed and paired again.
+    pub key_rejected: bool,
     pub seen: Instant,
 }
 
@@ -230,6 +236,8 @@ impl Model {
             blocked: false,
             le: false,
             random: false,
+            input: false,
+            key_rejected: false,
             seen: now,
         });
         if !d.name.is_empty() {
@@ -246,6 +254,9 @@ impl Model {
         e.connected = d.flags & bt_host::api::dev_flags::CONNECTED != 0;
         e.le = d.flags & bt_host::api::dev_flags::LE != 0;
         e.random = d.flags & bt_host::api::dev_flags::LE_RANDOM != 0;
+        e.blocked = d.flags & bt_host::api::dev_flags::BLOCKED != 0;
+        e.input = d.flags & bt_host::api::dev_flags::INPUT != 0;
+        e.key_rejected = d.flags & bt_host::api::dev_flags::KEY_REJECTED != 0;
         if from_scan {
             e.seen = now;
             if d.rssi != 0 {
@@ -357,7 +368,19 @@ pub async fn hold_link(sh: &Sh, a: Addr) -> Result<(), u8> {
         }
     };
     let (tx, mut rx) = oneshot::channel::<()>();
-    sh.held.lock().unwrap_or_else(|e| e.into_inner()).insert(a.0, tx);
+    let first = {
+        let mut held = sh.held.lock().unwrap_or_else(|e| e.into_inner());
+        let first = held.get(&a.0).is_none_or(|t| t.is_closed());
+        if first {
+            held.insert(a.0, tx);
+        }
+        first
+    };
+    if !first {
+        // Another Connect was faster: its channel holds the link.
+        let _ = b.send(&Msg::Close { cid }).await;
+        return Ok(());
+    }
     let sh2 = sh.clone();
     tokio::spawn(async move {
         loop {
@@ -370,7 +393,13 @@ pub async fn hold_link(sh: &Sh, a: Addr) -> Result<(), u8> {
                 }
             }
         }
-        sh2.held.lock().unwrap_or_else(|e| e.into_inner()).remove(&a.0);
+        // Ours only: a later Connect may hold the link by now.
+        drop(rx);
+        let mut held = sh2.held.lock().unwrap_or_else(|e| e.into_inner());
+        if held.get(&a.0).is_some_and(|t| t.is_closed()) {
+            held.remove(&a.0);
+        }
+        drop(held);
         sh2.kick();
     });
     Ok(())
@@ -389,13 +418,19 @@ pub fn hid_hook(a: &Addr) -> bool {
     }
 }
 
-/// Polls btd until `a` reports connected (or not), up to `secs`.
-pub async fn wait_connected(sh: &Sh, a: &Addr, want: bool, secs: u64) -> bool {
+/// Polls btd until the HID host has the input channel of `a`, up to `secs`.
+/// Gives up at once when the device does not accept its stored link key.
+pub async fn wait_input(sh: &Sh, a: &Addr, secs: u64) -> bool {
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(secs) {
         poll(sh).await;
-        if sh.lock().devs.get(&a.0).map(|d| d.connected) == Some(want) {
-            return true;
+        if let Some(d) = sh.lock().devs.get(&a.0) {
+            if d.input {
+                return true;
+            }
+            if d.key_rejected && t0.elapsed() > Duration::from_secs(3) {
+                return false;
+            }
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
@@ -415,10 +450,13 @@ pub async fn poll(sh: &Sh) {
     let mut m = sh.lock();
     match r {
         Ok(Ok((Msg::InfoRsp { addr, state, name, .. }, list))) => {
-            if !m.ready && state == 1 {
+            // 3: switched off by the user; the adapter stays, with Powered false.
+            let ready = state == 1 || state == 3;
+            if !m.ready && ready {
                 log(format_args!("adapter {addr} \"{name}\" ready"));
             }
-            m.ready = state == 1;
+            m.ready = ready;
+            m.powered = state == 1;
             m.addr = addr;
             m.name = name;
             let listed: HashSet<[u8; 6]> = list.iter().map(|d| d.addr.0).collect();
@@ -454,7 +492,26 @@ pub async fn poll(sh: &Sh) {
 
 // ---------------------------------------------------------------- engine
 
+/// A paired device called and did not accept its key: only the user can put
+/// that right, so tell them. `name` was chosen by the device.
+fn notify_key_rejected(conn: &zbus::Connection, name: String) {
+    let conn = conn.clone();
+    tokio::spawn(async move {
+        let name = name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let body = format!("{name} did not accept its stored pairing. If you have reset it or paired it with another computer, remove it in Settings > Bluetooth and pair it again.");
+        let hints: HashMap<&str, Value<'_>> = HashMap::new();
+        let args = ("Bluetooth", 0u32, "bluetooth", "Bluetooth device was not connected", body.as_str(), Vec::<&str>::new(), hints, -1i32);
+        let call = conn.call_method(Some("org.freedesktop.Notifications"), "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"), "Notify", &args);
+        if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(10), call).await {
+            log(format_args!("notification: {e}"));
+        }
+    });
+}
+
 struct Engine {
+    /// Devices whose rejected key was reported, and when.
+    told: HashMap<[u8; 6], Instant>,
     conn: zbus::Connection,
     sh: Sh,
     exported: HashSet<String>,
@@ -468,6 +525,14 @@ impl Engine {
             let m = self.sh.lock();
             (m.ready, if m.ready { m.devs.values().map(|d| d.addr).collect() } else { Vec::new() })
         };
+        let rejected: Vec<([u8; 6], String)> =
+            self.sh.lock().devs.values().filter(|d| d.key_rejected).map(|d| (d.addr.0, d.alias())).collect();
+        self.told.retain(|_, t| t.elapsed() < Duration::from_secs(600));
+        for (a, name) in rejected {
+            if self.told.insert(a, Instant::now()).is_none() {
+                notify_key_rejected(&self.conn, name);
+            }
+        }
         let server = self.conn.object_server();
         let want: HashSet<String> = devs.iter().map(dev_path).collect();
         let gone: Vec<String> = self.exported.difference(&want).cloned().collect();
@@ -555,7 +620,7 @@ pub async fn serve(builder: zbus::connection::Builder<'_>) -> zbus::Result<zbus:
         .serve_at(ROOT_PATH, dbus::ProfileManager)?
         .build()
         .await?;
-    let mut eng = Engine { conn: conn.clone(), sh: sh.clone(), exported: HashSet::new(), adapter: false, last: HashMap::new() };
+    let mut eng = Engine { told: HashMap::new(), conn: conn.clone(), sh: sh.clone(), exported: HashSet::new(), adapter: false, last: HashMap::new() };
     eng.sync().await;
     // The name last: whoever got us activated sees a complete object tree.
     conn.request_name(NAME).await?;

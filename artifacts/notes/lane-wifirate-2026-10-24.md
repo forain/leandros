@@ -1,6 +1,6 @@
 # lane/wifirate — 2026-10-24 (L6.1 + L9.9 laptop re-measure) — FIXED (rate control), L6.1 narrowed
 
-Laptop EliteBook 840 G5, Intel 8265, 'Anvara 5G' ch 40 / 40 MHz, -76..-79 dBm. Commit ec8414e0.
+Laptop EliteBook 840 G5, Intel 8265, 'HomeAP 5G' ch 40 / 40 MHz, -76..-79 dBm. Commit ec8414e0.
 Laptop trial 741538499293 (build wifirate-t2 = main 752673a6 + fix) PROMOTED as good, cmdline `iwlwifi.mgr=1`.
 
 ## Root cause: rate control read healthy A-MPDUs as failing

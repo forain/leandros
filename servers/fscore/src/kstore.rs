@@ -16,6 +16,7 @@ impl PageStore for KStore {
     fn file_size(&self, key: u64) -> Option<u64> { pc::file_size(key) }
     fn set_size(&self, key: u64, size: u64) { pc::set_size(key, size) }
     fn pin_run(&self, key: u64, pg: u64, out: &mut [usize]) -> Run {
+        if mm::failinj::fail(mm::failinj::PGBUSY) { return Run::Busy; }
         match pc::pin_run(key, pg, out) { pc::Run::Hit(n) => Run::Hit(n), pc::Run::Miss => Run::Miss, pc::Run::Busy => Run::Busy }
     }
     fn pins_cheap(&self) -> bool { mm::pageref::array_on() }
@@ -51,25 +52,17 @@ impl PageStore for KStore {
     fn truncate(&self, key: u64, size: u64) { pc::truncate(key, size) }
     fn extend(&self, key: u64, from: u64, upto: u64) { pc::extend(key, from, upto) }
     fn note_size(&self, key: u64, size: u64) { pc::note_size(key, size) }
+    fn shrink_seq(&self, key: u64) -> u32 { pc::shrink_seq(key) }
+    fn set_size_if(&self, key: u64, size: u64, seq: u32) -> bool { pc::set_size_if(key, size, seq) }
+    fn note_grown_if(&self, key: u64, size: u64, seq: u32) -> bool { pc::note_grown_if(key, size, seq) }
     fn update_cached(&self, key: u64, pos: u64, src: &[u8]) {
-        let mut pins: Vec<pc::Pinned> = Vec::new();
-        pc::wt_pin(key, pos, src.len(), &mut pins);
-        for p in &pins {
-            let pstart = p.pgoff * PG as u64;
-            let lo = pos.max(pstart);
-            let hi = (pos + src.len() as u64).min(pstart + PG as u64);
-            if hi <= lo { continue; }
-            // SAFETY: the frame is pinned; the range lies inside it.
-            unsafe {
-                core::ptr::copy_nonoverlapping(src.as_ptr().add((lo - pos) as usize),
-                    (mm::phys_to_virt(p.phys) + (lo - pstart) as usize) as *mut u8, (hi - lo) as usize);
-            }
-        }
-        pc::wt_done(pos, src.len(), &pins);
+        // SAFETY: the source lies inside `src`, the frame is pinned.
+        pc::wt_update(key, pos, src.len(), |at, dst, n| unsafe { core::ptr::copy_nonoverlapping(src.as_ptr().add(at), dst, n) });
     }
     fn mark_dirty(&self, key: u64, pg: u64, phys: usize) -> bool { pc::mark_dirty(key, pg, phys) }
     fn write_copy(&self, key: u64, pg: u64, poff: usize, src: &[u8]) -> Option<bool> { Some(pc::write_copy(key, pg, poff, src)) }
     fn dirty_at(&self, key: u64, pg: u64) -> Option<bool> { Some(pc::dirty_at(key, pg)) }
+    fn dirty_run(&self, key: u64, pg: u64, n: usize) -> usize { pc::dirty_run(key, pg, n) }
     fn take_dirty(&self, lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<WbPage>) {
         let mut b = [WbPage::EMPTY; 8];
         let n = self.take_dirty_into(lo, hi, mapped, &mut b[..max.min(8)]);
@@ -79,6 +72,7 @@ impl PageStore for KStore {
         let mut n = 0usize;
         pc::take_dirty_with(lo, hi, mapped, out.len(), &mut |d| { out[n] = to_wb(&d); n += 1; })
     }
+    fn mapped_writable(&self, lo: u64, hi: u64) -> bool { sched::shared_writable_in(lo, hi) }
     fn wb_epoch(&self) -> u64 { pc::wb_epoch_next() }
     fn take_dirty_from(&self, s: &WbScan, out: &mut [WbPage]) -> Option<usize> {
         let mut n = 0usize;
@@ -115,7 +109,7 @@ impl PageStore for KStore {
         else { let t = sched::monotonic_ns() + 50_000; while sched::monotonic_ns() < t { core::hint::spin_loop(); } }
     }
     fn now_ns(&self) -> u64 { sched::monotonic_ns().max(1) }
-    fn fatal(&self) -> bool { sched::signal::fatal_signal_pending() }
+    fn fatal(&self) -> bool { sched::signal::ending_signal_pending() }
     fn oom_stall(&self) -> bool {
         // The OOM policy switches tasks: never under a spin lock or with interrupts off.
         if !sched::irqctx::can_sleep() || sched::signal::fatal_signal_pending() { return false; }
@@ -127,6 +121,9 @@ impl PageStore for KStore {
     }
     fn copy_from(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
         unsafe { sched::uaccess::copy_raw(dst, src, len) }
+    }
+    fn copy_from_nofault(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
+        unsafe { sched::uaccess::copy_raw_nofault(dst, src, len) }
     }
     fn flush(&self, ptr: *mut u8, len: usize) { pc::clean_dcache(ptr as usize, len) }
     fn critical(&self, enter: bool) {
@@ -157,4 +154,20 @@ fn unmap_range(key: u64, first: u64, last: u64) {
     if pc::users(key) == 0 || !sched::irqctx::can_sleep() { return; }
     let (from, to) = (first.saturating_mul(PG as u64), last.saturating_add(1).saturating_mul(PG as u64));
     sched::zap_cached_key_all(key, from, to);
+}
+
+/// Is the mount at `port`, whose server is a process, at its share of dirty pages? (Under the address-space lock: no sleep.)
+pub fn remote_store_waits(port: u32) -> bool {
+    let max = crate::filemap::remote_dirty_max(&KSTORE);
+    KSTORE.dirty_pages() >= max && crate::fast::key_range_of_port(port).map_or(false, |(lo, hi)| KSTORE.dirty_in(lo, hi) >= max)
+}
+/// The first store to a clean page of a shared mapping sends pages and waits until there is room, the mount is gone or the
+/// process ends. Always 0: the store may go on.
+pub fn remote_store_wait(port: u32) -> isize {
+    while remote_store_waits(port) && !sched::signal::ending_signal_pending() {
+        let Some(sv) = crate::serve::get(port) else { break };
+        let _ = sv.fs.sync_fs(false);
+        KSTORE.wait();
+    }
+    0
 }

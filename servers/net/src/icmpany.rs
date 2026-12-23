@@ -14,9 +14,7 @@
 use super::*;
 
 fn new_socket() -> Option<icmp::Socket<'static>> {
-    let rx = icmp::PacketBuffer::new(alloc::vec![icmp::PacketMetadata::EMPTY; 16], alloc::vec![0; 16384]);
-    let tx = icmp::PacketBuffer::new(alloc::vec![icmp::PacketMetadata::EMPTY; 4], alloc::vec![0; 2048]);
-    let mut s = icmp::Socket::new(rx, tx);
+    let mut s = new_icmp_socket(16, 16384)?;
     s.bind(icmp::Endpoint::Raw).ok()?;
     Some(s)
 }
@@ -119,18 +117,7 @@ pub(crate) fn release(ofd: u32, primary_sid: Option<Sid>) {
     }
 }
 
-/// Every (stack, socket), primary first.
-pub(crate) fn order(hs: &[Option<SocketHandle>; MIRROR_STACKS], primary: (Sid, SocketHandle))
-    -> alloc::vec::Vec<(Sid, SocketHandle)>
-{
-    let mut v = alloc::vec![primary];
-    for (sid, h) in hs.iter().enumerate() {
-        if let Some(h) = *h {
-            if sid as Sid != primary.0 { v.push((sid as Sid, h)); }
-        }
-    }
-    v
-}
+pub(crate) use crate::udpany::order;
 
 /// A socket still `IcmpUnbound` (made before any stack existed) takes the mirror `h` on `sid` as its primary.
 fn bind_unbound(ofd: u32, sid: Sid, h: SocketHandle) {

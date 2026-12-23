@@ -580,12 +580,13 @@ mod modeset {
 // ---- planes (overlay + cursor) ----
 
 mod planes {
+    use crate::fx16::Fx16;
     use crate::plane::*;
     use crate::regs::*;
 
-    fn fb(w: u32, h: u32, argb: bool) -> Fb { Fb { phys: 0x1_2000_0000, pitch: w * 4, w, h, argb } }
+    fn fb(w: u32, h: u32, argb: bool) -> Fb { Fb { phys: 0x1_2000_0000, pitch: w * 4, w, h, argb, yuv: None } }
     fn req(f: Fb, x: i32, y: i32, w: u32, h: u32) -> Req {
-        Req { fb: f, src: [0, 0, w << 16, h << 16], x, y, w, h, alpha: 0xffff, blend: 0 }
+        Req { fb: f, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(w), Fx16::px(h)], x, y, w, h, alpha: 0xffff, blend: 0 }
     }
 
     #[test]
@@ -640,20 +641,47 @@ mod planes {
     #[test]
     fn src_window_and_refusals() {
         let mut r = req(fb(128, 128, false), 10, 10, 32, 16);
-        r.src = [8 << 16, 4 << 16, 32 << 16, 16 << 16];
+        r.src = [Fx16::px(8), Fx16::px(4), Fx16::px(32), Fx16::px(16)];
         let p = place(&r, 640, 480).unwrap().unwrap();
         assert_eq!(p.phys, 0x1_2000_0000 + 4 * 512 + 8 * 4);
-        r.src[2] = 16 << 16; // 16 -> 32 wide: scaled
+        r.src[2] = Fx16::px(16); // 16 -> 32 wide: scaled
         assert_eq!(place(&r, 640, 480), Err(PlaneErr::Scaled));
-        r.src = [0x8000, 0, 32 << 16, 16 << 16];
+        r.src = [Fx16::from_prop(0x8000).unwrap(), Fx16::ZERO, Fx16::px(32), Fx16::px(16)];
         assert_eq!(place(&r, 640, 480), Err(PlaneErr::Fractional));
-        r.src = [120 << 16, 0, 32 << 16, 16 << 16];
+        r.src = [Fx16::px(120), Fx16::ZERO, Fx16::px(32), Fx16::px(16)];
         assert_eq!(place(&r, 640, 480), Err(PlaneErr::OutsideFb));
         let mut b = req(fb(16, 16, false), 0, 0, 16, 16);
         b.fb.phys = 0x1_0000_0002;
         assert_eq!(place(&b, 640, 480), Err(PlaneErr::BadAddress));
         b.fb.phys = 1 << 40;
         assert_eq!(place(&b, 640, 480), Err(PlaneErr::BadAddress));
+    }
+
+    /// The way of an atomic commit: property values in 16.16 go to the driver unchanged.
+    #[test]
+    fn source_rectangle_from_property_values() {
+        let at = |v: [u64; 4]| {
+            let mut r = req(fb(1920, 1080, true), 100, 50, 640, 360);
+            r.src = v.map(|v| Fx16::from_prop(v).unwrap());
+            place(&r, 1920, 1080)
+        };
+        let p = at([64 << 16, 32 << 16, 640 << 16, 360 << 16]).unwrap().unwrap();
+        assert_eq!((p.x, p.y, p.w, p.h), (100, 50, 640, 360));
+        assert_eq!(p.phys, 0x1_2000_0000 + 32 * 1920 * 4 + 64 * 4);
+        // whole pixels taken for 16.16 are a fraction of a pixel, never a plane
+        assert_eq!(at([0, 0, 640, 360]), Err(PlaneErr::Fractional));
+        assert_eq!(at([0x8000, 0, 640 << 16, 360 << 16]), Err(PlaneErr::Fractional));
+        assert_eq!(at([0, 0, 320 << 16, 360 << 16]), Err(PlaneErr::Scaled));
+    }
+
+    #[test]
+    fn fixed_point_conversions() {
+        assert_eq!(Fx16::from_prop(1920 << 16), Some(Fx16::px(1920)));
+        assert_eq!(Fx16::from_prop(1 << 32), None);
+        assert_eq!((Fx16::px(7).whole(), Fx16::px(7).trunc()), (Some(7), 7));
+        let half = Fx16::from_prop((7 << 16) | 0x8000).unwrap();
+        assert_eq!((half.whole(), half.trunc()), (None, 7));
+        assert_eq!(Fx16::from_prop(u32::MAX as u64).unwrap().trunc(), 0xffff);
     }
 
     #[test]
@@ -993,12 +1021,13 @@ mod hpd_irq {
 
 #[cfg(test)]
 mod plane_sets {
+    use crate::fx16::Fx16;
     use crate::plane::*;
     use crate::regs::*;
 
-    fn fb(w: u32, h: u32, argb: bool) -> Fb { Fb { phys: 0x1_2000_0000, pitch: w * 4, w, h, argb } }
+    fn fb(w: u32, h: u32, argb: bool) -> Fb { Fb { phys: 0x1_2000_0000, pitch: w * 4, w, h, argb, yuv: None } }
     fn req(f: Fb, x: i32, y: i32, w: u32, h: u32) -> Req {
-        Req { fb: f, src: [0, 0, w << 16, h << 16], x, y, w, h, alpha: 0xffff, blend: 0 }
+        Req { fb: f, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(w), Fx16::px(h)], x, y, w, h, alpha: 0xffff, blend: 0 }
     }
     const PRIM: [u32; WORDS] = [CTL0_VALID | CTL0_UNITY | ((WORDS as u32) << CTL0_NEXT_SHIFT), 0, 0, 0, 0, 0, 0, 0];
 
@@ -1115,11 +1144,12 @@ mod plane_sets {
 
 #[cfg(test)]
 mod zpos_order {
+    use crate::fx16::Fx16;
     use crate::plane::*;
     use crate::regs::*;
 
-    fn fb() -> Fb { Fb { phys: 0x1_2000_0000, pitch: 64 * 4, w: 64, h: 64, argb: true } }
-    fn req(x: i32) -> Req { Req { fb: fb(), src: [0, 0, 64 << 16, 64 << 16], x, y: 0, w: 64, h: 64, alpha: 0xffff, blend: 0 } }
+    fn fb() -> Fb { Fb { phys: 0x1_2000_0000, pitch: 64 * 4, w: 64, h: 64, argb: true, yuv: None } }
+    fn req(x: i32) -> Req { Req { fb: fb(), src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(64), Fx16::px(64)], x, y: 0, w: 64, h: 64, alpha: 0xffff, blend: 0 } }
     const PRIM: [u32; WORDS] = [CTL0_VALID | CTL0_UNITY | ((WORDS as u32) << CTL0_NEXT_SHIFT), 0, 0, 0, 0, 0, 0, 0];
 
     #[test]
@@ -1292,6 +1322,156 @@ mod yuv_tests {
         let p = sand(Format::P030, 1632, 0, 1920, 1080, 0);
         // stride (1920*4)/3 = 2560 -> 2592 * 2 = 5184 -> 21 units
         assert_eq!(upm_units(&p, 0, 0), 21);
-        assert_eq!(lbm_words(1920), 15360);
+        // __vc6_lbm_size: chroma 960 px * 4 words * 2 components / 64 words per line
+        assert_eq!(lbm_lines(1920), 120);
+        assert_eq!(lbm_lines(3840), 240);
+        assert_eq!(lbm_lines(2), 1);
+    }
+
+    #[test]
+    fn filter_kernel_words() {
+        // vc4_hvs.c mitchell_netravali_1_3_1_3_kernel: 6 packed words, then the first 5 mirrored
+        let k = kernel_words();
+        assert_eq!(k[0], 0 | (0x1fe << 9) | (0x1fa << 18));
+        assert_eq!(k[1], 0x1f8 | (0x1f6 << 9) | (0x1f8 << 18));
+        assert_eq!(k[4], 155 | (187 << 9) | (213 << 18));
+        assert_eq!(k[5], 227 | (227 << 9));
+        for i in 0..5 { assert_eq!(k[10 - i], k[i]); }
+    }
+}
+
+// ---- YUV overlays in a composed list ----
+mod yuv_overlay {
+    use crate::fx16::Fx16;
+    use crate::plane::*;
+    use crate::regs::*;
+    use crate::yuv;
+
+    const PRIM: [u32; WORDS] = [CTL0_VALID | CTL0_UNITY | ((WORDS as u32) << CTL0_NEXT_SHIFT), 0, 0, 0, 0, 0, 0, 0];
+
+    fn nv12(w: u32, h: u32) -> Fb {
+        let y = yuv::Fb { fmt: yuv::Format::Nv12, layout: yuv::Layout::Sand128 { param: 1632 }, phys: [0x1_2000_0000, 0x1_2002_0000], pitch: [w, w], w, h };
+        Fb { phys: y.phys[0], pitch: 0, w, h, argb: false, yuv: Some(y) }
+    }
+    fn rgb(w: u32, h: u32) -> Fb { Fb { phys: 0x1_3000_0000, pitch: w * 4, w, h, argb: true, yuv: None } }
+    fn req(f: Fb, x: i32, y: i32) -> Req {
+        Req { fb: f, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(f.w), Fx16::px(f.h)], x, y, w: f.w, h: f.h, alpha: 0xffff, blend: 0 }
+    }
+    fn mem() -> UpmAlloc { let mut a = UpmAlloc::new(); a.kernel = Some(0x810); a }
+
+    #[test]
+    fn a_yuv_overlay_sits_between_primary_and_cursor() {
+        let (mut m, mut s) = (mem(), SlotSet::new());
+        s.req[0] = Some(req(nv12(1920, 1080), 0, 0));
+        s.req[CURSOR] = Some(req(rgb(64, 64), 5, 6));
+        assert!(s.check(0, &s.req[0].unwrap(), 1920, 1080, &m).is_ok());
+        assert_eq!((m.used_units(), m.used_lbm()), (0, 0), "a check allocates nothing");
+        let c = s.compose(&PRIM, 1920, 1080, &mut m, &mut |_, _| panic!("nothing to retire"), &mut |_, _| true);
+        assert!(!c.no_mem);
+        assert_eq!(c.offs, [Some(8), None, Some(27)]);
+        assert_eq!((c.len, c.cursor.unwrap().0), (8 + 19 + 8 + 1, 27));
+        assert_eq!((c.out[8] >> 24) & 0x3f, 19);
+        assert_eq!(c.out[c.len - 1], CTL0_END);
+        // two UPM blocks with different handles, the kernel offset in the last four words
+        let (y, uv) = (c.out[8 + 5], c.out[8 + 8]);
+        assert_ne!(y & PTR0_UPM_HANDLE_MASK, uv & PTR0_UPM_HANDLE_MASK);
+        assert_ne!(y & PTR0_UPM_BASE_MASK, uv & PTR0_UPM_BASE_MASK);
+        assert_eq!(&c.out[23..27], &[0x810; 4]);
+        assert_eq!(m.used_lbm(), 120);
+        assert_eq!(our_list_len(&c.out[..c.len]), Some(c.len));
+    }
+
+    #[test]
+    fn hiding_or_switching_to_rgb_returns_every_block() {
+        let (mut m, mut s) = (mem(), SlotSet::new());
+        let mut gone = Vec::new();
+        s.req[0] = Some(req(nv12(1280, 720), 0, 0));
+        s.compose(&PRIM, 1920, 1080, &mut m, &mut |b, h| gone.push((b, h)), &mut |_, _| true);
+        assert_eq!(s.blocks().count(), 3);
+        s.req[0] = Some(req(rgb(256, 256), 0, 0));
+        s.compose(&PRIM, 1920, 1080, &mut m, &mut |b, h| gone.push((b, h)), &mut |_, _| true);
+        assert_eq!((gone.len(), s.blocks().count()), (2, 1));
+        s.hide(0, &mut |b, h| gone.push((b, h)));
+        for (b, h) in gone { m.free(b, h); }
+        assert_eq!((m.used_units(), m.used_lbm(), s.blocks().count()), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_commit_s_planes_wait_for_its_list() {
+        let (mut m, mut s) = (mem(), SlotSet::new());
+        let (old, new) = (req(rgb(256, 256), 10, 10), req(rgb(320, 200), 40, 50));
+        s.req[0] = Some(old);
+        s.obj[0] = 7;
+        s.req[CURSOR] = Some(req(rgb(64, 64), 5, 6));
+        let mut st = Staged::new();
+        assert!(st.is_empty());
+        st.set(0, Some((8, new)), Some(2));
+        st.set(1, None, Some(1));
+        assert!(!st.is_empty());
+        // A list written meanwhile (a cursor image) still has the old overlay.
+        let c = s.compose(&PRIM, 1920, 1080, &mut m, &mut |_, _| {}, &mut |_, _| true);
+        assert_eq!(c.ov[0], 7);
+        let (before, changed) = s.apply(&st, &mut |_, _| panic!("nothing to free"));
+        assert!(changed);
+        let c = s.compose(&PRIM, 1920, 1080, &mut m, &mut |_, _| {}, &mut |_, _| true);
+        assert_eq!((c.ov[0], s.req[0], &s.zpos[..2]), (8, Some(new), &[2u32, 1][..]));
+        // The list could not be written: the overlays as before, the cursor untouched.
+        s.req[CURSOR] = None;
+        s.undo(&before);
+        assert_eq!((s.req[0], s.obj[0], s.zpos, s.req[CURSOR]), (Some(old), 7, [1, 2, CURSOR_ZPOS], None));
+    }
+
+    #[test]
+    fn staging_what_is_already_so_changes_no_picture() {
+        let (mut m, mut s) = (mem(), SlotSet::new());
+        let mut st = Staged::new();
+        st.set(0, None, Some(1));
+        assert!(!s.apply(&st, &mut |_, _| ()).1);
+        // Hiding a visible plane frees its blocks; undone, the next list obtains them again.
+        s.req[1] = Some(req(nv12(1280, 720), 0, 0));
+        s.compose(&PRIM, 1920, 1080, &mut m, &mut |_, _| (), &mut |_, _| true);
+        let mut st = Staged::new();
+        st.set(1, None, None);
+        let mut gone = Vec::new();
+        let (before, changed) = s.apply(&st, &mut |b, h| gone.push((b, h)));
+        assert!(changed && gone.len() == 3 && s.blocks().count() == 0);
+        s.undo(&before);
+        for (b, h) in gone { m.free(b, h); }
+        let c = s.compose(&PRIM, 1920, 1080, &mut m, &mut |_, _| (), &mut |_, _| true);
+        assert!(!c.no_mem && c.offs[1].is_some() && s.blocks().count() == 3);
+    }
+
+    #[test]
+    fn refused_without_a_kernel_scaled_or_out_of_line_buffers() {
+        let s = SlotSet::new();
+        let r = req(nv12(1920, 1080), 0, 0);
+        assert_eq!(s.check(0, &r, 1920, 1080, &UpmAlloc::new()), Err(PlaneErr::NoLbm));
+        assert!(s.check(CURSOR, &r, 1920, 1080, &mem()).is_err());
+        let mut z = r;
+        z.w = 960;
+        assert_eq!(s.check(0, &z, 1920, 1080, &mem()), Err(PlaneErr::Scaled));
+        let mut m = mem();
+        assert!(m.alloc_lbm(LBM_LINES - 119).is_some());
+        assert_eq!(s.check(0, &r, 1920, 1080, &m), Err(PlaneErr::NoLbm));
+        let mut s2 = SlotSet::new();
+        s2.req[1] = Some(r);
+        let c = s2.compose(&PRIM, 1920, 1080, &mut m, &mut |_, _| {}, &mut |_, _| panic!("no reference on a plane left out"));
+        assert!(c.no_mem && c.len == WORDS + 1);
+    }
+
+    #[test]
+    fn two_yuv_overlays_and_the_cursor_fit_the_longest_list() {
+        let (mut m, mut s) = (mem(), SlotSet::new());
+        s.req = [Some(req(nv12(640, 480), 0, 0)), Some(req(nv12(640, 480), 700, 0)), Some(req(rgb(64, 64), 0, 0))];
+        let c = s.compose(&PRIM, 1920, 1080, &mut m, &mut |_, _| {}, &mut |_, _| true);
+        assert_eq!(c.len, LIST_MAX);
+        assert_eq!(our_list_len(&c.out), Some(LIST_MAX));
+    }
+
+    #[test]
+    fn a_plane_partly_off_the_left_edge_starts_inside_the_buffer() {
+        let r = req(nv12(1920, 1080), -130, -10);
+        let p = place(&r, 1920, 1080).unwrap().unwrap();
+        assert_eq!((p.x, p.y, p.w, p.h, p.src_x, p.src_y), (0, 0, 1790, 1070, 130, 10));
     }
 }

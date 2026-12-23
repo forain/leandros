@@ -54,12 +54,14 @@ class Classify(unittest.TestCase):
 
 class MainPhases(unittest.TestCase):
     """pi_sync.main(): phase one swaps the unguarded paths, then the gate runs,
-    phase two swaps the PAM-dependent ones only when the gate passed."""
+    phase two swaps the PAM-dependent ones, and login and sshd with greetd,
+    only when the gate passed."""
 
     def run_main(self, gate_ok, fail_first=False):
         import types
         calls = []
-        acts = {"put": [("/bin/ls",), ("/bin/sudo",), ("/usr/lib/security/pam_unix.so",)], "mkdir": []}
+        acts = {"put": [("/bin/ls",), ("/bin/sudo",), ("/usr/lib/security/pam_unix.so",),
+                        ("/bin/login",), ("/usr/sbin/sshd",), ("/usr/share/doc/sshd",)], "mkdir": []}
         saved = {k: getattr(pi_sync, k) for k in ("plan", "describe", "total_bytes", "apply", "shadow_gate")}
         pi_sync.plan = lambda t, R, man, blobdir: (acts, [])
         pi_sync.describe = lambda a, lst: (["x", "y", "z"], {"bin": 3})
@@ -90,18 +92,19 @@ class MainPhases(unittest.TestCase):
     def test_gate_ok_swaps_guarded_after_gate(self):
         rc, calls = self.run_main(True)
         self.assertEqual(rc, 0)
-        self.assertEqual(calls, [("apply", ["/bin/ls"]), ("gate",),
-                                 ("apply", ["/bin/sudo", "/usr/lib/security/pam_unix.so"])])
+        self.assertEqual(calls, [("apply", ["/bin/ls", "/usr/share/doc/sshd"]), ("gate",),
+                                 ("apply", ["/bin/login", "/bin/sudo", "/usr/lib/security/pam_unix.so",
+                                            "/usr/sbin/sshd"])])
 
     def test_gate_refused_never_swaps_guarded(self):
         rc, calls = self.run_main(False)
         self.assertEqual(rc, 1)
-        self.assertEqual(calls, [("apply", ["/bin/ls"]), ("gate",)])
+        self.assertEqual(calls, [("apply", ["/bin/ls", "/usr/share/doc/sshd"]), ("gate",)])
 
     def test_earlier_failure_never_swaps_guarded(self):
         rc, calls = self.run_main(True, fail_first=True)
         self.assertEqual(rc, 1)
-        self.assertEqual(calls, [("apply", ["/bin/ls"]), ("gate",)])
+        self.assertEqual(calls, [("apply", ["/bin/ls", "/usr/share/doc/sshd"]), ("gate",)])
 
 
 if __name__ == "__main__":

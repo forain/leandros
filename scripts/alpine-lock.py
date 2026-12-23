@@ -6,8 +6,12 @@
   alpine-lock.py verify  <arch>
   alpine-lock.py generated <arch>   make the generated tar of the current lock again (container) and record its hash
   alpine-lock.py genlock <arch>     pin the tools of that container (ports/alpine/genworld) in ports/alpine/<arch>.genlock
+  alpine-lock.py private <arch>     pin the packages of ports/alpine/private.list in ports/alpine/<arch>.privlock
+  alpine-lock.py portlock <arch>    pin what the container ports install (ports/alpine/portworld) in ports/alpine/<arch>.portlock
+  alpine-lock.py portpkgs <arch> <group> <dir>   put the locked packages of one container port into <dir>
   alpine-lock.py match   <arch>     COSMIC set version-match rule over the lock (exit 1 when mixed)
-  alpine-lock.py check   <arch>     exit 1 when latest-stable or any locked package is newer
+  alpine-lock.py check   <arch>     exit 1 when latest-stable or any locked package is newer, or when a locked package
+                                    of the leandros repository stands in for an older version than Alpine has
   alpine-lock.py mirror  <arch>     copy the leandros index + locked leandros .apk files to
                                     $LEANDROS_APK_MIRROR/edge/leandros/<arch>/ (a file:// LEANDROS_APK_URL)
 
@@ -32,6 +36,7 @@ afterwards the lock's sha256 is the pin.
 """
 import contextlib
 import fcntl
+import functools
 import hashlib
 import io
 import os
@@ -67,7 +72,8 @@ LEANDROS_PUBLIC_URL = "https://forain.github.io/leandros-apk/edge/leandros"   # 
 LEANDROS_URL = os.environ.get("LEANDROS_APK_URL", LEANDROS_PUBLIC_URL).rstrip("/")
 KEYDIR = os.path.join(ROOT, "ports", "apk", "keys")
 ALPINE_KEYDIR = os.path.join(ADIR, "keys")   # <arch>/<key>.rsa.pub: what Alpine signs that architecture's indexes with (README there)
-MIRROR_DIR = os.environ.get("LEANDROS_APK_MIRROR", "/home/forain/code/leandros-artifacts/apk-mirror")
+MIRROR_DIR = os.environ.get("LEANDROS_APK_MIRROR") or os.path.join(
+    os.environ.get("LEANDROS_ARTIFACTS") or os.path.expanduser("~/code/leandros-artifacts"), "apk-mirror")
 CACHE = os.environ.get("LEANDROS_APK_CACHE", os.path.expanduser(os.path.join(os.environ.get("XDG_CACHE_HOME", "~/.cache"), "leandros/apk")))
 SCRIPT_NAMES = (".pre-install", ".post-install", ".pre-upgrade", ".post-upgrade",
                 ".pre-deinstall", ".post-deinstall", ".trigger")
@@ -375,7 +381,15 @@ def read_list(path):
     return out
 
 
-def resolve(idx, world, held):
+def best_provider(cands):
+    """Name of the best of [(package, provided version)], as apk orders them: provider_priority, provided version; then by name."""
+    def cmp(a, b):
+        return a[0]["k"] - b[0]["k"] or vcmp(a[1] or "0", b[1] or "0") or (a[0]["name"] > b[0]["name"]) - (a[0]["name"] < b[0]["name"])
+    return max(cands, key=functools.cmp_to_key(cmp))[0]["name"]
+
+
+def resolve(idx, world, held, choose=False):
+    """choose: several equal providers and none in world is no error, the best one is taken (build tools, never the image)."""
     provmap = {}
     for p in idx.values():
         provmap.setdefault(p["name"], []).append((p, p["ver"]))
@@ -416,6 +430,8 @@ def resolve(idx, world, held):
             best = [n for n in names if idx[n]["k"] == top]
             if len(best) == 1 and top > 0:
                 pick = best[0]
+        if pick is None and choose:
+            pick = best_provider(cands)
         if pick is None:
             die("%s: dependency %s has several providers %s and none is in world" % (req, dep, names))
         if pick not in chosen:
@@ -786,6 +802,21 @@ def extract_one(arch, p):
     return final
 
 
+def overtaken(idx, name):
+    """[(name, version ours provides, Alpine's version)]: the Alpine packages that the leandros package `name` stands
+    in for (`provides: ffmpeg-libavcodec=9.1-r1`) and that Alpine has in a newer version. A refresh does not help
+    then: the package has to be rebuilt in leandros-apk."""
+    p, out = idx.get(name), []
+    if p is None or p["repo"] != "leandros":
+        return out
+    for pr in p["prov"]:
+        base, eq, ver = pr.partition("=")
+        q = idx.get(base)
+        if eq and ":" not in base and q is not None and q["repo"] != "leandros" and vcmp(q["ver"], ver) > 0:
+            out.append((base, ver, q["ver"]))
+    return sorted(out)
+
+
 def cmd_check(arch):
     """Exit 1 (and say why) when latest-stable or a locked package moved on."""
     global REL
@@ -806,6 +837,11 @@ def cmd_check(arch):
         elif vcmp(q["ver"], p["ver"]) > 0:
             print("%s: %s %s -> %s" % (arch, n, p["ver"], q["ver"]))
             stale.append(n)
+        old = overtaken(idx, n)
+        if old:
+            print("%s: %s needs a rebuild in leandros-apk: Alpine has newer %s"
+                  % (arch, n, ", ".join("%s %s -> %s" % t for t in old)))
+            stale.append(n + " rebuild")
     print("%s: lock %s is %s" % (arch, cur, "STALE (%d changes)" % len(stale) if stale else "current"))
     sys.exit(1 if stale else 0)
 
@@ -933,11 +969,9 @@ def read_genlock(arch):
     return out
 
 
-def gen_tools(arch, idx):
-    """Pins of ports/alpine/genworld and its dependencies, from Alpine's own packages only; an unchanged package keeps its pin."""
-    idx = {n: p for n, p in idx.items() if p["repo"] != "leandros"}
-    old = read_genlock(arch) if os.path.exists(genlock_path(arch)) else {}
-    chosen, _ = resolve(idx, read_list(os.path.join(ADIR, "genworld")), set())
+def closure_pins(arch, idx, world, old, choose=False):
+    """Pins of the packages `world` and their dependencies; a package with the same version and checksum keeps its `old` pin."""
+    chosen, _ = resolve(idx, world, set(), choose)
     refuse_downgrades([(n, old[n]["ver"], p["ver"], arch) for n, p in sorted(chosen.items()) if n in old])
     out = {}
     for n, p in sorted(chosen.items()):
@@ -948,6 +982,29 @@ def gen_tools(arch, idx):
         e["sha256"] = sha256_file(fetch_listed(arch, e)[0])
         out[n] = e
     return out
+
+
+def gen_tools(arch, idx):
+    """Pins of ports/alpine/genworld and its dependencies, from Alpine's own packages only; an unchanged package keeps its pin."""
+    old = read_genlock(arch) if os.path.exists(genlock_path(arch)) else {}
+    return closure_pins(arch, vanilla(idx), read_list(os.path.join(ADIR, "genworld")), old)
+
+
+def world_names(idx, names):
+    """`names` with a virtual one (clang) replaced by the package that provides it."""
+    out = []
+    for n in names:
+        if n not in idx:
+            prov = [(p, v) for p in idx.values() for b, _, v in (x.partition("=") for x in p["prov"]) if b == n]
+            if not prov:
+                die("package %s is not in the index" % n)
+            n = best_provider(prov)
+        out.append(n)
+    return out
+
+
+def vanilla(idx):
+    return {n: p for n, p in idx.items() if p["repo"] != "leandros"}
 
 
 def write_genlock(arch, pkgs):
@@ -963,6 +1020,176 @@ def cmd_genlock(arch):
     pkgs = gen_tools(arch, load_index(arch, True))
     write_genlock(arch, pkgs)
     print("%s: %d generator tool packages" % (arch, len(pkgs)))
+
+
+def private_list():
+    """[(package, member path, path in the image)] of ports/alpine/private.list: files taken out of a package that is not installed."""
+    p = os.path.join(ADIR, "private.list")
+    out = [tuple(line.split()) for line in read_list(p)] if os.path.exists(p) else []
+    for t in out:
+        if len(t) != 3 or not t[2].startswith("/"):
+            die("private.list: a line needs <package> <member path> </path in the image>: %r" % (t,))
+    return out
+
+
+def privlock_path(arch):
+    return os.path.join(ADIR, arch + ".privlock")
+
+
+def read_privlock(arch):
+    out = {}
+    if os.path.exists(privlock_path(arch)):
+        for line in open(privlock_path(arch)):
+            t = line.split()
+            if t and t[0] == "pkg":
+                out[t[1]] = {"name": t[1], "ver": t[2], "repo": t[3], "C": t[4], "sha256": t[5], "scripts": []}
+    return out
+
+
+def follow_private(arch, idx):
+    """Pin the packages of private.list at the version the index has; an unchanged one keeps its pin."""
+    old, out = read_privlock(arch), {}
+    for n in sorted({t[0] for t in private_list()}):
+        if n not in idx:
+            die("private.list: no package %s for %s" % (n, arch))
+        p = idx[n]
+        if n in old and old[n]["ver"] == p["ver"] and old[n]["C"] == p["C"]:
+            out[n] = old[n]
+            continue
+        if n in old:
+            refuse_downgrades([(n, old[n]["ver"], p["ver"], arch)])
+        e = {"name": n, "ver": p["ver"], "repo": p["repo"], "C": p["C"], "sha256": "", "scripts": []}
+        e["sha256"] = sha256_file(fetch_listed(arch, e)[0])
+        out[n] = e
+    if out != old:
+        text = "# release %s\n# packages of private.list; scripts/alpine-lock.py private\n" % REL
+        for n, p in sorted(out.items()):
+            text += "pkg %s %s %s %s %s -\n" % (n, p["ver"], p["repo"], p["C"], p["sha256"])
+        write_atomic(privlock_path(arch), text.encode())
+    return out
+
+
+def private_files(arch):
+    """[(path in the image, unpacked file in the cache)] of private.list, from the pinned packages."""
+    global REL
+    REL = lock_release(arch) or REL
+    pins, out, members = read_privlock(arch), [], {}
+    for name, member, dest in private_list():
+        if name not in pins:
+            die("private.list: %s is not in %s; run alpine-lock.py private %s" % (name, privlock_path(arch), arch))
+        if name not in members:
+            with open(fetch_pinned(arch, pins[name], arch + ".privlock"), "rb") as f:
+                tf = tarfile.open(fileobj=io.BytesIO(apkdb._apk_segments(f.read())[2][1]))
+            members[name] = tf, {m.name: m for m in tf}
+        tf, ms = members[name]
+        for _ in range(8):
+            m = ms.get(member)
+            if m is None or not m.issym():
+                break
+            member = os.path.normpath(os.path.join(os.path.dirname(member), m.linkname))
+        if m is None or not m.isreg():
+            die("private.list: %s has no file %s" % (apk_name(pins[name]), member))
+        data = tf.extractfile(m).read()
+        f = os.path.join(adir(arch), "private-" + hashlib.sha256(data).hexdigest())
+        if not os.path.exists(f) or sha256_file(f) != f.rsplit("-", 1)[1]:
+            write_atomic(f, data)
+        out.append((dest, f))
+    return out
+
+
+def cmd_private(arch):
+    global REL
+    REL = lock_release(arch)
+    pins = follow_private(arch, load_index(arch, True))
+    print("%s: %s" % (arch, ", ".join("%s %s" % (n, p["ver"]) for n, p in sorted(pins.items())) or "no private packages"))
+
+
+# ---- packages of the container ports (ports/alpine/portworld -> <arch>.portlock) --------------------------------------
+def portlock_path(arch):
+    return os.path.join(ADIR, arch + ".portlock")
+
+
+def port_world():
+    """{group: [packages]} of ports/alpine/portworld."""
+    out = {}
+    for line in read_list(os.path.join(ADIR, "portworld")):
+        t = line.split()
+        out.setdefault(t[0], []).extend(t[1:])
+    return out
+
+
+def read_portlock(arch):
+    """({package: pin}, {group: [package names]})"""
+    pkgs, groups = {}, {}
+    try:
+        lines = open(portlock_path(arch)).read().splitlines()
+    except FileNotFoundError:
+        die("%s missing; run: alpine-lock.py portlock %s" % (portlock_path(arch), arch))
+    if lines[0] != "# release " + lock_release(arch):
+        die("%s is for another release than the lock; run alpine-lock.py portlock %s" % (portlock_path(arch), arch))
+    for line in lines:
+        t = line.split()
+        if t and t[0] == "pkg":
+            pkgs[t[2]] = {"name": t[2], "ver": t[3], "repo": t[4], "C": t[5], "sha256": t[6], "scripts": []}
+            for g in t[1].split(","):
+                groups.setdefault(g, []).append(t[2])
+    return pkgs, groups
+
+
+def port_pins(arch, idx):
+    """({package: pin}, {group: [names]}) for ports/alpine/portworld. What the image's lock has too is taken at the image's
+    version: mkfs refuses a port's file that differs from the image package's copy. Vanilla Alpine only."""
+    try:
+        old = read_portlock(arch)[0]
+    except SystemExit:                       # none yet, or of another release
+        old = {}
+    use = vanilla(idx)
+    image = {n: p for n, p in read_lock(arch)[0].items() if p["repo"] != "leandros"}
+    for n, p in image.items():
+        q = use.get(n)
+        if q is None or q["ver"] != p["ver"] or q["C"] != p["C"]:
+            use[n] = index_entry(arch, p)
+    pkgs, groups = {}, {}
+    for g, names in sorted(port_world().items()):
+        got = closure_pins(arch, use, world_names(use, names), dict(old, **image), True)
+        pkgs.update(got)
+        groups[g] = sorted(got)
+    return pkgs, groups
+
+
+def write_portlock(arch, pkgs, groups):
+    """One line per package, with the groups that install it: the lines of one group are its part of the port's source hash."""
+    text = "# release %s\n# packages the container ports install (portworld); scripts/alpine-lock.py portlock\n" % REL
+    for n, p in sorted(pkgs.items()):
+        text += "pkg %s %s %s %s %s %s\n" % (",".join(sorted(g for g in groups if n in groups[g])), n, p["ver"], p["repo"], p["C"], p["sha256"])
+    if not os.path.exists(portlock_path(arch)) or open(portlock_path(arch)).read() != text:
+        write_atomic(portlock_path(arch), text.encode())
+
+
+def cmd_portlock(arch):
+    global REL
+    REL = lock_release(arch)
+    pkgs, groups = port_pins(arch, load_index(arch, True))
+    write_portlock(arch, pkgs, groups)
+    print("%s: %d packages for the container ports %s" % (arch, len(pkgs), " ".join("%s(%d)" % (g, len(v)) for g, v in sorted(groups.items()))))
+
+
+def cmd_portpkgs(arch, group, dest):
+    """Put the locked .apk files of one port into <dest> (hash checked): its container installs exactly these, without network."""
+    global REL
+    REL = lock_release(arch)
+    pkgs, groups = read_portlock(arch)
+    if group not in groups:
+        die("%s has no group %s; run alpine-lock.py portlock %s" % (portlock_path(arch), group, arch))
+    os.makedirs(dest, exist_ok=True)
+    for n in groups[group]:
+        f = fetch_pinned(arch, pkgs[n], arch + ".portlock")
+        d = os.path.join(dest, os.path.basename(f))
+        try:
+            os.link(f, d)
+        except OSError:                      # another file system
+            shutil.copyfile(f, d)
+    print("%s: %d locked packages for %s" % (arch, len(groups[group]), group))
 
 
 def container_tool(arch):
@@ -1216,12 +1443,13 @@ def main(argv):
     if c == "_tar":
         return _tar(argv[2], argv[3])
     if len(argv) < 3 or argv[2] not in ARCHS:
-        die("usage: alpine-lock.py refresh|fetch|verify|generated|genlock|match|check|mirror <aarch64|x86_64> [--cached] [--generated]")
+        die("usage: alpine-lock.py refresh|fetch|verify|generated|genlock|private|portlock|portpkgs|match|check|mirror <aarch64|x86_64> [--cached] [--generated]")
     arch, flags = argv[2], argv[3:]
     if c == "refresh":
         cmd_refresh(arch, "--cached" in flags, "--generated" in flags)
     elif c == "fetch":
         cmd_fetch(arch)
+        private_files(arch)
         generated_tar(arch)
     elif c == "check":
         cmd_check(arch)
@@ -1233,6 +1461,12 @@ def main(argv):
         cmd_generated(arch)
     elif c == "genlock":
         cmd_genlock(arch)
+    elif c == "private":
+        cmd_private(arch)
+    elif c == "portlock":
+        cmd_portlock(arch)
+    elif c == "portpkgs" and len(flags) == 2:
+        cmd_portpkgs(arch, *flags)
     elif c == "verify":
         cmd_fetch(arch, verify_only=True)
     else:

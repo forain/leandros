@@ -31,6 +31,7 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -61,6 +62,12 @@ def guarded(path):
     return (base in ("sudo", "su", "greetd", "unix_chkpwd") or "libpam" in base
             or base.startswith("pam_") or "/pam.d/" in path or path.startswith("/usr/lib/security/")
             or path.startswith("/lib/security/"))
+
+
+def with_greetd(path):
+    """login and sshd write login ids, and a kernel may expect them from greetd then as well: they
+    are swapped together with it or not at all."""
+    return os.path.basename(path) in ("login", "sshd") and os.path.basename(os.path.dirname(path)) in ("bin", "sbin")
 
 
 def shadow_gate(t, R):
@@ -103,21 +110,18 @@ def build_manifest(out_dir, board, log, allow_missing=False, arch="aarch64"):
     env = dict(os.environ)
     for k in ("LEANDROS_WIFI_CONF", "LEANDROS_AUTHORIZED_KEYS"):
         env.pop(k, None)          # never stage credentials into the manifest
-    home = os.path.expanduser("~")
     if arch != "aarch64" and not env.get("LEANDROS_M5_SHIP"):
-        # same per-worktree ship tree as build-all.sh, else a lane slot reads the shared (stale) one
-        main_ship = os.path.join(home, "code/leandros-artifacts/m5-session-ship")
-        gc = subprocess.run(["git", "-C", REPO, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                            capture_output=True, text=True, errors="replace").stdout.strip()
-        if gc and os.path.realpath(REPO) != os.path.realpath(os.path.dirname(gc)) and os.path.isdir(main_ship):
-            wt = f"{main_ship}-{os.path.basename(REPO)}"
-            if os.path.isdir(wt):
-                env["LEANDROS_M5_SHIP"] = wt
+        # the ship tree build-all.sh uses for this source tree, else a lane slot reads the shared (stale) one
+        own = subprocess.run([os.path.join(REPO, "scripts/m5-ship-dir.sh"), REPO], capture_output=True, text=True, errors="replace").stdout.strip()
+        if own and os.path.isdir(own):
+            env["LEANDROS_M5_SHIP"] = own
     with open(log, "w") as lf:
         for fetch in (["scripts/alpine_firmware.py", "fetch", arch],):
             r = subprocess.run([sys.executable, os.path.join(REPO, fetch[0])] + fetch[1:], cwd=REPO, env=env, stdout=lf, stderr=lf)
             if r.returncode != 0:
-                print(f"WARNING: {fetch[0]} failed (rc {r.returncode}); firmware may be missing, see {log}")
+                lf.flush()
+                last = [l.strip() for l in open(log, errors="replace") if l.strip()][-1:]
+                print(f"WARNING: {fetch[0]} failed (rc {r.returncode}); firmware may be missing" + (f": {last[0]}" if last else ""))
         if board:
             env["LEANDROS_BOARD"] = board
         else:
@@ -135,6 +139,11 @@ def build_manifest(out_dir, board, log, allow_missing=False, arch="aarch64"):
                            cwd=REPO, env=env, stdout=lf, stderr=lf)
     mf = os.path.join(out_dir, "manifest.json")
     if r.returncode != 0 or not os.path.exists(mf):
+        # The log lies in the work folder, which is removed on the way out: keep a copy that the message can name.
+        fd, kept = tempfile.mkstemp(prefix="pisync-mkfs-", suffix=".log")
+        os.close(fd)
+        shutil.copyfile(log, kept)
+        log = kept
         miss = [l.strip() for l in open(log, errors="replace") if l.startswith(("MISSING", "FATAL"))]
         if miss:
             print("\n".join(miss[-8:]))
@@ -355,7 +364,7 @@ def plan(t, R, man, blobdir):
                 merged.append((path, e2, n))
                 notes.append(f"{path}: {' '.join(n)}")
                 if path == "/etc/passwd":
-                    notes.append("  (new users get no /etc/shadow entry: no password login until set)")
+                    notes.append("  (shadowfix gives new users a `*` shadow record: no password login until one is set)")
         acts["merge"] = merged
     return acts, notes
 
@@ -597,9 +606,10 @@ def main(t, R, a):
             if not lines:
                 print("up to date: 0 bytes uploaded")
             return 0
-        held = {k: [x for x in v if guarded(x[0])] for k, v in acts.items() if k != "mkdir"}
+        waits = lambda p: guarded(p) or with_greetd(p)
+        held = {k: [x for x in v if waits(x[0])] for k, v in acts.items() if k != "mkdir"}
         held["mkdir"] = []
-        rest = {k: ([x for x in v if not guarded(x[0])] if k != "mkdir" else v) for k, v in acts.items()}
+        rest = {k: ([x for x in v if not waits(x[0])] if k != "mkdir" else v) for k, v in acts.items()}
         fails = apply(t, R, rest)
         if any(held.values()):
             n = sum(len(v) for v in held.values())
@@ -609,7 +619,7 @@ def main(t, R, a):
                 R.rrun(t, f"mkdir -p {RTMP}", what="mkdir")
                 fails += apply(t, R, held)
             else:
-                fails.append(f"REFUSED: {n} PAM-dependent path(s) (sudo/su/greetd/libpam/pam.d/...) NOT swapped: "
+                fails.append(f"REFUSED: {n} PAM-dependent path(s) (sudo/su/greetd/libpam/pam.d/..., and login/sshd, which go with greetd) NOT swapped: "
                              + (msg if not ok else "earlier changes failed") )
         for f in fails[:20]:
             print("  " + f)

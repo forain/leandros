@@ -14,6 +14,7 @@ mod pnr {
     pub const TIMES: i64 = 100;
     pub const SYSINFO: i64 = 99;
     pub const GETEUID: i64 = 107;
+    pub const SETUID: i64 = 105;
 }
 #[cfg(target_arch = "aarch64")]
 mod pnr {
@@ -23,6 +24,7 @@ mod pnr {
     pub const TIMES: i64 = 153;
     pub const SYSINFO: i64 = 179;
     pub const GETEUID: i64 = 175;
+    pub const SETUID: i64 = 146;
 }
 
 const TIMER_ABSTIME: c_int = 1;
@@ -97,6 +99,7 @@ unsafe fn pending_has(sig: c_int) -> bool {
 // clock). Linux: REALTIME/MONOTONIC/both CPU clocks/BOOTTIME/TAI arm;
 // MONOTONIC_RAW and the COARSE clocks have no timers (EOPNOTSUPP); the
 // _ALARM clocks need CAP_WAKE_ALARM (EPERM otherwise); anything else EINVAL.
+// clock_nanosleep has the same rule for them.
 // timer_delete of a dead id is EINVAL.
 pub unsafe fn test_timer_create_clockids() -> bool {
     let name = b"timer_create_clockids\0";
@@ -124,7 +127,34 @@ pub unsafe fn test_timer_create_clockids() -> bool {
     let created = raw_timer_create(1, &ev, &mut id) == 0;
     let del1 = syscall(pnr::TIMER_DELETE, id as c_long) == 0;
     let del2 = syscall(pnr::TIMER_DELETE, id as c_long) == -(EINVAL as c_long);
-    report(name, ok && created && del1 && del2)
+    report(name, ok && created && del1 && del2 && alarm_clocks_need_the_capability())
+}
+
+/// Clocks 8 and 9 in a child without capabilities: EPERM; with them (root) both
+/// sleep, 8 on the wall clock.
+unsafe fn alarm_clocks_need_the_capability() -> bool {
+    let sleep = |clk: c_long, flags: c_int, ts: &timespec| syscall(nr::CLOCK_NANOSLEEP, clk, flags as c_long, ts as *const timespec as c_long, 0 as c_long);
+    let short = ts_from_ns(1_000_000);
+    if syscall(pnr::GETEUID) == 0 {
+        // The past ends at once; the monotonic clock is decades behind it.
+        let past = ts_from_ns(realtime_ns() - 1_000_000);
+        if sleep(8, 0, &short) != 0 || sleep(9, 0, &short) != 0 || sleep(8, TIMER_ABSTIME, &past) != 0 { return false; }
+    }
+    let pid = fork();
+    if pid == 0 {
+        let root = syscall(pnr::GETEUID) == 0;
+        let mut bad = root && syscall(pnr::SETUID, 65534 as c_long) != 0;
+        let ev = ev_signal(SIG_ABS, 0);
+        for clk in [8 as c_long, 9] {
+            let mut id: c_int = 0;
+            bad |= sleep(clk, 0, &short) != -(EPERM as c_long);
+            bad |= raw_timer_create(clk, &ev, &mut id) != -(EPERM as c_long);
+        }
+        bad |= sleep(7, 0, &short) != 0;
+        _exit(bad as c_int);
+    }
+    let mut st: c_int = -1;
+    pid > 0 && waitpid(pid, &mut st, 0) == pid && st == 0
 }
 
 // ── TIMER_ABSTIME ──────────────────────────────────────────────────────────

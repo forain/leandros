@@ -512,8 +512,32 @@ fn power_loss_body(c: Card) {
         no_secret(&er);
         let st = status(&mut f, &s1).unwrap();
         assert!(st.contains("MISMATCH"));
+        assert!(st.contains("autoboot.txt absent"), "{}", st);
         no_secret(&st);
+        // An autoboot.txt whose cluster chain points outside the file system: one line about it, the rest as before.
+        let root = f.root;
+        let lbas: Vec<u64> = f.chain(root).unwrap().iter().flat_map(|&c| (0..f.spc).map(move |s| (c, s))).map(|(c, s)| f.cl_lba(c) + s).collect();
+        let free = |sec: &[u8]| (0..16).map(|i| i * 32).find(|&i| sec[i] == 0 || sec[i] == 0xE5);
+        let (lba, mut sec, at) = lbas.iter().find_map(|&l| { let s = f.rd(l, 1).unwrap(); free(&s).map(|at| (l, s, at)) }).expect("a free root entry");
+        sec[at..at + 32].fill(0);
+        sec[at..at + 12].copy_from_slice(b"AUTOBOOTTXT\x20");
+        sec[at + 20..at + 22].copy_from_slice(&0x0FF0u16.to_le_bytes()); // first cluster, high half
+        sec[at + 28] = 40; // size
+        c.img.borrow_mut()[lba as usize * SS..lba as usize * SS + SS].copy_from_slice(&sec);
+        let st = status(&mut c.fat(), &s1).unwrap();
+        assert!(st.contains("autoboot.txt unreadable") && st.contains("s0 state=") && st.contains("tryboot"), "{}", st);
     }
+}
+
+#[test]
+fn autoboot_partition_as_the_firmware_reads_it() {
+    let p = |t: &str| autoboot_partition(t.as_bytes());
+    assert_eq!(p("[all]\nboot_partition=3\n"), Some(3));
+    assert_eq!(p("boot_partition=2\r\n[tryboot]\r\nboot_partition=1\r\n"), Some(2));
+    assert_eq!(p("[tryboot]\nboot_partition=1\n[ALL]\nboot_partition=3 # Linux\n"), Some(3));
+    assert_eq!(p("[tryboot]\nboot_partition=1\n"), None);
+    assert_eq!(p("#boot_partition=3\n"), None);
+    assert_eq!(p(""), None);
 }
 
 #[test]

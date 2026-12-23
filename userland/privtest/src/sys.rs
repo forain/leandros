@@ -126,11 +126,18 @@ nr!(SYS_ACCT, 163, 89);
 nr!(SYS_VHANGUP, 153, 58);
 nr!(SYS_CAPGET, 125, 90);
 nr!(SYS_CAPSET, 126, 91);
+nr!(SYS_UNSHARE, 272, 97);
+nr!(SYS_SET_ROBUST_LIST, 273, 99);
+nr!(SYS_GET_ROBUST_LIST, 274, 100);
 nr!(SYS_SCHED_SETSCHEDULER, 144, 119);
 nr!(SYS_BRK, 12, 214);
+nr!(SYS_MREMAP, 25, 216);
+nr!(SYS_IOCTL, 16, 29);
 nr!(SYS_EPOLL_PWAIT, 281, 22);
 pub const SYS_PIDFD_OPEN: i64 = 434;
 pub const SYS_PIDFD_GETFD: i64 = 438;
+#[cfg(target_arch = "x86_64")] pub const SYS_MEMFD_CREATE: i64 = 319;
+#[cfg(target_arch = "aarch64")] pub const SYS_MEMFD_CREATE: i64 = 279;
 #[cfg(target_arch = "x86_64")] pub const SYS_IOPL: i64 = 172;
 #[cfg(target_arch = "x86_64")] pub const SYS_IOPERM: i64 = 173;
 

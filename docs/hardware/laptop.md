@@ -93,6 +93,12 @@ Behaviour worth knowing:
 - **QEMU.** `i915.pipeb_stub=4` runs the real extra-pipe code on the simulated register file behind a simulated HDMI sink on DDI-B and a DP 1.2 sink on DDI-C; `i915.sim_plug=<mask>` plugs at
   boot and a root ioctl plugs, unplugs or sends a short pulse. The `i915hotplug` suite (`drmsmoke --hotplug-sim`) exercises plug, enable, retrain, unplug while lit, and replug on the other pipe.
   `i915.pipeb_test=hdmi1|hdmi2|dp1|dp2` (with `pipeb_mode=WxH`, `hdmi_dvi=0`, `dp_rate`, `dp_lanes`, `dp_tps3=0`) are the bring-up exercisers used in monitor sessions.
+- **External flips.** A flip on pipe B or C waits for its in-fences and for the rendering into its buffer, is written by the `i915-pipeb-stub` worker and completes on that pipe's own frame counter
+  and `PLANE_SURFLIVE` (woken by the pipe's flip-done or vblank interrupt). `/proc/i915 extflip:` counts flips, flips that never showed (`stuck`) and underruns per pipe.
+- **DP link loss.** A link that cannot be trained again sets the connector's `link-status` to `Bad` and sends the uevent; a modeset on it (or writing `Good`) trains it anew.
+  `i915.dp_normal_late=1` holds the idle pattern until the transcoder runs, for a sink that stays black after training.
+- **HDMI limits.** The mode list is cut at the lowest of the port's limit (VBT), a DP++ adaptor's (read at DDC address 0x40) and the sink's EDID; a DVI sink gets 165 MHz.
+  `i915.hdmi_dvi`: 1 (default) sends no infoframes, 0 always does, 2 follows the EDID.
 
 ## Wi-Fi: the Intel 8265
 
@@ -108,6 +114,8 @@ The radio, its rate control and its Block Ack handling are described in [drivers
   The firmware's `MGMT_MCAST_KEY` (IGTK) command must be the 68-byte Linux v1 layout with a key id; the 64-byte form made the 8265 firmware assert. WPA2-PSK is used as the fallback **only
   when the AP never answers SAE**; once SAE has worked for a profile and BSS, or a Transition Disable KDE was seen, WPA2-PSK is refused for that network and the fact is stored in the profile's slot file
   (it survives a reboot; `netctl forget-sae SSID|UUID` clears it, or set the profile's `akm` to `psk`). `iwlwifi.sae=0` forces WPA2.
+- **Key renewal.** The access point can renew the group key and, with a new 4-way handshake, the pairwise key while the link runs. The driver takes the old pairwise
+  key out of the receiver, delivers what arrived under it and only then starts the packet numbers of the new one; if the renewal fails, the link ends and is made again.
 - `iwlwifi.ht40=0`, `iwlwifi.txmimo=0`, `iwlwifi.vht=0` and the rest of the knob table are in [drivers.md](drivers.md#wi-fi-qos-ht-and-block-ack).
 
 ## Smaller things proven on this machine
@@ -116,7 +124,7 @@ The radio, its rate control and its Block Ack handling are described in [drivers
   `psmouse` runs Linux's `trackpoint_detect` (the stick answers `0xFC` to `0xE1`, so it is not a TrackPoint-protocol device) and the nodes appear in the dynamic `/sys/class/input` that libinput reads.
   The keyboard backlight is changed by the firmware itself on its Fn key and is not forwarded; there is no OS-side backlight driver because the DSDT has no named method for it.
 - **Video and WebGL.** Firefox runs WebRender on iris, WebGL on the GPU and decodes H.264 through the iHD VA-API driver (the RDD process uses no CPU ticks, against hundreds without VA-API).
-  `scripts/laptop-ffcheck.sh` is the check.
+  `scripts/laptop-ffcheck.sh` is the check; its last line and exit status say pass or fail.
 - **Time.** The TSC rate comes from CPUID `0x15`/`0x16` and the PIT measurement agrees to about 0.01 %.
 - **Storage.** The f2fs `lxchain` fsync format (`f2fs.lxchain`, default on, `=0` off) costs about 5 % more per fsync on the internal NVMe and is 2.5 times faster on a Linux-formatted volume on the USB stick.
 - **Installer.** The GUI installer window opens maximised on the laptop (the request is re-sent once the toplevel exists).

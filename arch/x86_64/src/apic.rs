@@ -127,13 +127,12 @@ pub unsafe fn send_ipi(dest: u32, low: u32) {
         wrmsr(X2APIC_ICR, ((dest as u64) << 32) | low as u64);
         return;
     }
-    let rflags: u64;
-    core::arch::asm!("pushfq", "pop {}", "cli", out(reg) rflags);
+    let flags = crate::arch_interrupt_save();
     // Wait for any in-flight IPI from this LAPIC (ICR Delivery Status, bit 12).
     while read(0x300) & (1 << 12) != 0 { core::hint::spin_loop(); }
     write(0x310, (dest & 0xFF) << 24);
     write(0x300, low);
-    if rflags & (1 << 9) != 0 { core::arch::asm!("sti"); }
+    crate::arch_interrupt_restore(flags);
 }
 
 pub unsafe fn rdmsr(msr: u32) -> u64 {
@@ -324,7 +323,9 @@ fn base_lvts() -> [usize; 6] {
 ///
 /// **Must** be called at the end of every LAPIC interrupt handler before
 /// `iretq` / `eret`.  Writing any value to the EOI register signals EOI.
+/// Under KVM the host may have waived the write (`pveoi`).
 #[inline]
 pub fn eoi() {
+    if super::pveoi::take() { return; }
     unsafe { write(LAPIC_EOI, 0); }
 }

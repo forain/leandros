@@ -1,5 +1,5 @@
 From 893bce2644899dc5f27864db0aad45ee3ff0f0aa Mon Sep 17 00:00:00 2001
-From: Leandro Forain <leandro.forain@instructure.com>
+From: LeandrOS <leandros@example.org>
 Date: Fri, 18 Sep 2026 00:56:04 -0300
 Subject: [PATCH 2/6] interp: yield cooperatively at the top of each loop
  iteration

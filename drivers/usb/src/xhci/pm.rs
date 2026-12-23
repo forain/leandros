@@ -303,7 +303,7 @@ fn reinit(hc: &Arc<Hc>) -> Result<String, String> {
     for &id in &ids {
         let (port, rev, ok) = {
             let x = hc.lock();
-            let s = x.slot(id).unwrap();
+            let Some(s) = x.slot(id) else { continue };
             (s.port, x.port_rev[s.port as usize - 1], s.persist.ok)
         };
         if !got.contains(&id) { gone(hc, id, "slot id not returned"); lost += 1; continue; }

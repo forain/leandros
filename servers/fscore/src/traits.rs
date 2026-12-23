@@ -27,6 +27,9 @@ pub trait SuperOps {
     fn root(&self) -> Ino;
     fn statfs(&self) -> R<StatFs>;
     fn sync_fs(&self, wait: bool) -> R<()>;
+    /// `sync_fs(true)` for a caller who may be killed while it runs (sync, syncfs, the sync before an unmount): one that can take
+    /// long asks `killed` between two steps and ends with EINTR. What is left stays for the next sync.
+    fn sync_fs_killable(&self, _killed: &dyn Fn() -> bool) -> R<()> { self.sync_fs(true) }
     fn reconfigure(&self, _ctx: &FsContext) -> R<()> { Err(EINVAL) }
     /// Handles: ESTALE on generation mismatch.
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr>;
@@ -46,6 +49,9 @@ pub trait SuperOps {
     /// `drop_block_caches` and reports nothing.
     fn drop_block_caches_counted(&self) -> (usize, usize) { self.drop_block_caches(); (0, 0) }
     fn shutdown(&self) {}
+    /// umount(2) with MNT_FORCE (Linux `umount_begin`), before it is known whether the mount is busy: a file system that waits for a
+    /// server ends the waiting calls and starts no new ones. Must not wait. Default: nothing, a local one has nobody to wait for.
+    fn umount_begin(&self) {}
     /// Finish the volume for reboot, poweroff, kexec and remount read-only: everything dirty is already written back
     /// (the generic layer did `writepages`), now commit it and leave the medium clean (unmount record, log covered).
     /// The mount stays usable read-only afterwards. May sleep. Default: nothing to finish.
@@ -54,6 +60,10 @@ pub trait SuperOps {
     /// `rename`, `setattr`, `write_file`, ...) and `fscore::serve` routes mutating requests to them
     /// (no `legacy`). Default false.
     fn trait_mutations(&self) -> bool { false }
+    /// `st_ino` of `ino`. A filesystem whose nodes share an inode number, or change it, gives them numbers from [`INO_ALIAS`]
+    /// on: only for those `Serve` asks (memory only then, must not sleep). A stacking filesystem asks its layers for any file
+    /// with several names.
+    fn stat_ino(&self, ino: Ino) -> u64 { ino.0 }
     /// `open` honours `O_TRUNC` itself (FUSE ATOMIC_O_TRUNC): the generic layer does not truncate first.
     fn atomic_trunc(&self) -> bool { false }
     fn remap(&self) -> Option<&dyn RemapOps> { None }
@@ -62,6 +72,9 @@ pub trait SuperOps {
     fn has_ioctl(&self) -> bool { false }
     /// `gate` is implemented and nodes may carry `ATTR_GATED` / `ATTR_GATE_WR` (a loadable module must opt in: `KFSI_GATE`).
     fn has_gate(&self) -> bool { false }
+    /// The mount's messages go to `Serve::handle` and nothing else, so the VFS may open, stat and close its files without one
+    /// (`Serve::set_direct`; a loadable module says so with `KFSI_DIRECT`).
+    fn direct_open(&self) -> bool { false }
     /// TRANSITIONAL: a message not yet served by the traits (migration knob
     /// `fscore.fs=<list>`; xfs/fuse only, f2fs no longer uses it); deleted when the last filesystem is migrated.
     #[cfg(feature = "kernel")]
@@ -97,6 +110,12 @@ pub trait InodeOps {
     fn lookup2(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Lookup> {
         match self.lookup(dir, name, cx) { Ok(e) => Ok(Lookup::Pos(e)), Err(e) if e == ENOENT => Ok(Lookup::Neg(None)), Err(e) => Err(e) }
     }
+    /// Keep inode number `ino` from being freed and given to another file until [`unpin_inode`](Self::unpin_inode). The serve layer
+    /// brackets every change of an inode it knows by number (from a path walk) with the two, so the change cannot reach a file made
+    /// since the walk. `Ok(true)`: pinned, unpin is due. `Ok(false)` (the default): the filesystem does not pin. ESTALE: the inode
+    /// is gone already, or its number has another generation than `gen`.
+    fn pin_inode(&self, _ino: Ino, _gen: Gen) -> R<bool> { Ok(false) }
+    fn unpin_inode(&self, _ino: Ino) {}
     fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr>;
     /// `setattr` called through open handle `fh` (ftruncate): remote filesystems pass the handle (FUSE FATTR_FH). Default: `setattr`.
     fn setattr_fh(&self, ino: Ino, _fh: Fh, sa: &SetAttr, cx: &Cx) -> R<Attr> { self.setattr(ino, sa, cx) }
@@ -146,6 +165,15 @@ pub trait InodeOps {
     /// Appends NUL-terminated full names (`user.foo\0`).
     fn xattr_list(&self, _ino: Ino, _out: &mut Vec<u8>) -> R<()> { Ok(()) }
     fn xattr_remove(&self, _ino: Ino, _ns: XattrNs, _name: &[u8]) -> R<()> { Err(EOPNOTSUPP) }
+    /// Set (`Some`) or remove an attribute, only while the inode is as in `seen` ([`SetAttr::same`]), else EAGAIN. A filesystem
+    /// that keeps attributes compares in the hold that makes the change; here it is only just before.
+    fn xattr_change(&self, ino: Ino, ns: XattrNs, name: &[u8], v: Option<&[u8]>, flags: u32, seen: &SetAttr) -> R<()> {
+        if seen.mask & sa::IF_SAME != 0 {
+            let a = self.getattr(ino)?;
+            if !seen.same(a.uid, a.gid, a.mode) { return Err(EAGAIN); }
+        }
+        match v { Some(v) => self.xattr_set(ino, ns, name, v, flags), None => self.xattr_remove(ino, ns, name) }
+    }
     /// Permission gate of a node whose `Attr::attributes` carries `ATTR_GATED` (never asked for others): `Ok` lets the walk
     /// search / follow / readlink it. Runs on dcache hits too, so a cached lookup cannot bypass it.
     fn gate(&self, _ino: Ino, _a: Access, _cx: &Cx) -> R<()> { Ok(()) }
@@ -168,11 +196,21 @@ pub trait FileOps {
     /// Open of directory `ino` that needs neither the caller's credentials nor a handle (no gate): `Some` skips building the `Cx`.
     /// `None`: take the regular `open`.
     fn open_dir_fast(&self, _ino: Ino) -> Option<(Fh, OpenFlags)> { None }
+    /// The same for another inode: an open that looks at nothing of the caller. `gen` as in `open_gen`.
+    fn open_plain(&self, _ino: Ino, _flags: u32, _gen: u32) -> Option<R<(Fh, OpenFlags)>> { None }
     /// close(2) of a descriptor (Linux `->flush`): write back and report the error to the closer.
     /// Dirty pages stay dirty when it fails. Default: nothing to flush.
     fn flush(&self, _ino: Ino, _fh: Fh) -> R<()> { Ok(()) }
     fn release(&self, _ino: Ino, _fh: Fh) {}
+    /// A stacked file system: the open file of the layer below behind `fh`, as (caller id, descriptor) of the VFS. A program run
+    /// through the stack is that file too.
+    fn backing_fd(&self, _fh: Fh) -> Option<(u32, usize)> { None }
     fn fsync(&self, ino: Ino, fh: Fh, datasync: bool) -> R<()>;
+    /// REMOTE file systems: where a new open file of `ino` starts to look for write-back errors, and the one recorded since
+    /// `since`, once (`ErrSeq::sample` / `check`). For a file system whose server may give several open files one handle, so
+    /// that `fsync` cannot tell them apart. Defaults: `fsync` reports them all.
+    fn late_sample(&self, _ino: Ino) -> u32 { 0 }
+    fn late_error(&self, _ino: Ino, _since: &mut u32) -> R<()> { Ok(()) }
     fn fallocate(&self, _ino: Ino, _mode: u32, _off: u64, _len: u64) -> R<()> { Err(EOPNOTSUPP) }
     /// Filesystem-private ioctls only.
     fn ioctl(&self, _ino: Ino, _fh: Fh, _cmd: u32, _arg: &mut IoctlArg) -> R<i64> { Err(ENOTTY) }
@@ -195,6 +233,9 @@ pub trait FileOps {
     /// msync(MS_ASYNC): start write-back of the dirty mapped pages of `ino`. Reports no error and consumes no handle's
     /// writeback-error sample (the error stays for a later fsync / MS_SYNC / close). Default: nothing to start.
     fn flush_pages(&self, _ino: Ino) {}
+    /// A DIRECT_IO file is about to be mapped privately: its cached pages go (dirty ones are written first), so that the
+    /// mapping's faults read what the file holds now.
+    fn map_direct(&self, _ino: Ino) {}
     /// Write through an open handle (`src` is kernel or user memory). Only with `trait_mutations`.
     fn write_file(&self, _ino: Ino, _fh: Fh, _off: u64, _src: *const u8, _len: usize, _cx: &Cx) -> R<usize> { Err(EROFS) }
     /// `fallocate` through an open handle; default: `fallocate`.
@@ -251,7 +292,14 @@ pub trait AddressSpaceOps {
     fn write_through(&self, _ino: Ino, _off: u64, _src: &[u8]) -> R<usize> { Err(EOPNOTSUPP) }
     /// `WritePolicy::Back`.
     fn writepages(&self, _ino: Ino, _pages: &[DirtyPage]) -> R<()> { Err(EOPNOTSUPP) }
+    /// `writepages` for a caller that a fatal signal may end (fsync): a filesystem that can be busy for long before it gets to the
+    /// pages asks `killed` meanwhile and answers EAGAIN, which leaves the pages dirty.
+    fn writepages_killable(&self, ino: Ino, pages: &[DirtyPage], _killed: &dyn Fn() -> bool) -> R<()> { self.writepages(ino, pages) }
     fn invalidate(&self, _ino: Ino, _off: u64, _len: u64) {}
+    /// The size of regular file `ino` now (not a cached copy that a truncate may have made stale). The page cache asks when
+    /// its own size and a reader's disagree. No lock is held by the caller. None (the default): the filesystem cannot tell,
+    /// the reader's size is taken.
+    fn cur_size(&self, _ino: Ino) -> Option<R<u64>> { None }
     /// This filesystem wants [`page_mkwrite`](Self::page_mkwrite) before a clean page of a shared mapping becomes
     /// writable (default no: the page is dirtied at once, as before).
     fn wants_page_mkwrite(&self) -> bool { false }

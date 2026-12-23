@@ -45,7 +45,7 @@ Staged both arches: libseat, libinput, libevdev, libmtdev, libxkbcommon,
 libpixman-1, libdisplay-info (real .so + soname symlink + devlink each) from
 m3-gl-stack/sysroot-<arch>/usr/lib; libudev.so.1* from the flipped build
 (step 2). Full xkeyboard-config 2.44 data tree copied from
-~/.claude-forain/jobs/afde2e74/tmp/d3-input-stack/ship-set/usr/share/X11/xkb
+~/.claude/jobs/afde2e74/tmp/d3-input-stack/ship-set/usr/share/X11/xkb
 into both arch dirs (3.8MB each, shipped whole not pruned — symbols files
 `include` each other transitively). BONUS FIND: libinput's quirks DB
 (usr/share/libinput/*.quirks, 50 files/216KB, incl. 30-vendor-qemu.quirks)
@@ -72,6 +72,6 @@ read/touched — repo-read-only).
 
 ## Landmines / notes for resume
 - m3-gl-stack toolchain cc wrappers at ~/code/leandros-artifacts/m3-gl-stack/toolchain/<arch>-linux-musl-cc work fine standalone (just zig cc -target wrapper, no dependency on the old tmp job path).
-- closure.sh / verify-elf.sh hardcode D=/Users/forain/.claude-forain/jobs/afde2e74/tmp/m3-gl-stack — that directory STILL EXISTS on disk (live working copy, separate from the ~/code/leandros-artifacts/m3-gl-stack copy) and has matching sysroot-<arch> content, so those scripts run as-is without modification. Do not edit them (read-only lane discipline extends to not needing changes here anyway).
+- closure.sh / verify-elf.sh hardcode D=~/.claude/jobs/afde2e74/tmp/m3-gl-stack — that directory STILL EXISTS on disk (live working copy, separate from the ~/code/leandros-artifacts/m3-gl-stack copy) and has matching sysroot-<arch> content, so those scripts run as-is without modification. Do not edit them (read-only lane discipline extends to not needing changes here anyway).
 - XKB data is NOT in the merged sysroots (sysroot-<arch> only has xkbcommon.h headers + libxkbcommon.so, no /usr/share/X11/xkb). It only exists at the d3-input-stack job tmp dir's ship-set/. This is the source to copy from.
 - anvil binary itself lives at m3-gl-stack/out/anvil-<arch> (DO NOT COPY INTO m4-input-ship — mission says stage only the input/XKB dependency set, anvil binary itself is M3's/orchestrator's to pack).

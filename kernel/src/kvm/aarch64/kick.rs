@@ -33,7 +33,7 @@ pub fn kick(v: &Arc<Vcpu>) {
 }
 
 /// Kick every vCPU named in `mask` (bit i = vCPU i), as returned by the vGIC.
-pub fn kick_mask(vm: &Arc<Vm>, mut mask: u64) {
+pub fn kick_mask(vm: &Vm, mut mask: u64) {
     while mask != 0 {
         let i = mask.trailing_zeros() as usize;
         mask &= mask - 1;
@@ -46,9 +46,9 @@ impl Vcpu {
     /// (monotonic; `u64::MAX` = none), a kick, or a signal. Spurious returns are fine:
     /// the run loop re-evaluates everything.
     pub fn block_until(&self, deadline_ns: u64) {
-        kenv::block_on_poll_prepare_masked(deadline_ns, self.wait_tag);
+        kenv::block_on_poll_prepare_masked(deadline_ns.min(kenv::monotonic_ns().saturating_add(super::super::MAX_BLOCK_NS)), self.wait_tag);
         // Re-check after publishing "blocked": a kick that raced us is not lost.
-        if self.req.load(Ordering::SeqCst) != 0 || kenv::has_deliverable_signal()
+        if self.req.load(Ordering::SeqCst) != 0 || kenv::signal_pending()
             || unsafe { (*self.run_ptr()).immediate_exit } != 0 {
             kenv::block_on_poll_cancel();
             return;

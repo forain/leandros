@@ -1,5 +1,7 @@
 # mmap_fault_cached: where the ns/page go (lane mmapprof, 2026-12-13, main 5f235e87 + counters)
 
+> **Historical numbers** (2026-12-13). The counters are still there; the numbers are from that day.
+
 Measurement of the cached file-fault path behind perfab `mmap_fault_cached` (design: `mmapshare.md` in the
 orch designs). x86_64, KVM, 2 vCPU, `sched.prof=1`, 64 MiB private file mapping, one byte touched per page.
 Numbers are the median of 3 guest runs per file system (perfab `L` guest, `--no-a`).
@@ -85,7 +87,7 @@ into the array at enable time. Pins stay in a small `PINS` map (the pin also hol
 so `sharers`, `is_pinned`, `any_pinned` and the `buddy::free` pinned-frame assert keep their meaning.
 
 * `inc`/`inc_many`: `fetch_add(1, Relaxed)`. 0 -> 1 of a cache frame happens only under the CACHE lock
-  (lookup, lookup_run, pin_run, pin_page, wt_pin); eviction reads `extra == 0` under it.
+  (lookup, lookup_run, pin_run, pin_page, wt_update); eviction reads `extra == 0` under it.
 * drops (`unref_or_free`, `dec`, `unpin`): CAS loop, Release; the sole owner (count 0) does an Acquire fence
   before `buddy::free`; of N racing droppers exactly one sees 0 and frees. `buddy::free` debug-asserts the frame's
   counter is 0.
@@ -167,3 +169,16 @@ root/f2fs, a row without any mmap or fault path: host-load noise, not re-run).
 Recommendation: keep the default 16/0. 32/aligned gives -12-25 % on the fault row but makes the sparse-touch
 row 1.4-2x worse (RSS per touch 16 -> 32), which fails the "<= today on every row" rule. A flip is a separate
 decision (an adaptive window that grows only on sequential faults, design D4 optional, would avoid the sparse cost).
+
+## P2 farun (`mm.farun=0|1`, default 0): built, not measured
+
+The cached neighbours of a file fault (forward and backward part of the window) are installed by
+`install_cached_run`: one `try_prepare`, one page-table walk per leaf table (`paging::map_run`), one copy into the
+frame table and, on aarch64, one `dsb ishst; isb` instead of one per page. The faulting page itself still goes
+through `install_cached`. Not yet measured. To decide about the default (quiet host, 5 pairs), with the image's
+cmdline changed between the two sides:
+
+* rows `mmap_fault_cached`, `mmap_sparse`, `mmap_sparse1m`, `exec_small` on root, f2fs, xfs and tmpfs;
+* cells `mm.farun=0`, `mm.farun=1`, `mm.faadapt=1`, `mm.farun=1 mm.faadapt=1`;
+* flip `mm.farun` if the fault rows gain and nothing loses more than 2 %; flip `mm.faadapt` only if `mmap_sparse1m`
+  (time and `rss_pages_per_touch`) also stays level.

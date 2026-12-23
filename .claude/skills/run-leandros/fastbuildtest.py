@@ -98,6 +98,7 @@ def kernel_inputs(arch):
             ("direct_linker_script", f"linkers/{arch}-direct.ld", "\n/* x */\n", True),
             ("target_spec", f"targets/{arch}-unknown-kernel.json", "\n", True),
             ("linker_wrapper", "scripts/kernel-link.sh", "\n# x\n", True),
+            ("function_order", "linkers/hot-order.txt", "\n# x\n", True),
             ("dependency_manifest", "mm/Cargo.toml", "\n[features]\nzz = []\n", True),
             ("aged_source", "kernel/src/kmod/buildid.rs", "\n// x\n", True),
             ("aged_dependency_source", "mm/src/lib.rs", "\n// x\n", True),
@@ -339,10 +340,6 @@ def main(argv):
         if r.returncode:
             return 1
         env = {"LEANDROS_KERNEL_TAG": "fastbuild-1"}
-        if full and "LEANDROS_M5_SHIP" not in os.environ:   # not the ship tree other builds write to
-            ship = os.path.join(var, ".m5-ship")
-            shutil.copytree(os.path.expanduser("~/code/leandros-artifacts/m5-session-ship"), ship, symlinks=True)
-            env["LEANDROS_M5_SHIP"] = ship
         b = Build(var, arch, full, **env)
         check("first_build", b.rc == 0)
         rules_result(rules)
@@ -369,8 +366,6 @@ def main(argv):
             # From here on without link-time optimisation: a kernel takes 5 to 15 s in place of 50. What cargo and the build
             # script compile and link again does not depend on it. --full keeps the shipped profile all the way.
             env["CARGO_PROFILE_RELEASE_LTO"] = "off"
-            if arch == "x86_64":   # arch/x86_64/src/cpufreq.rs names local labels of its global_asm!: one object file
-                env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "1"
             check("build_without_lto", Build(var, arch, full, **env).rc == 0)
         append(var, "kernel/src/buildtag.rs", "\n// touched\n")
         b = Build(var, arch, full, **env)

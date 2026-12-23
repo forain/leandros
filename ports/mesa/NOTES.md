@@ -1,5 +1,5 @@
 # S3 Mesa Cross-Compile Probe — progress log
-Workdir: /Users/forain/.claude-forain/jobs/afde2e74/tmp/s3-mesa-probe
+Workdir: ~/.claude/jobs/afde2e74/tmp/s3-mesa-probe
 Target: x86_64-unknown-linux-musl. Goal: probe whether Mesa (EGL+GLESv2+GBM+softpipe/kms_swrast, no LLVM, no glvnd) cross-compiles on this macOS host. Find blockers cheaply.
 
 ## Host tooling (verified)
@@ -88,7 +88,7 @@ Produced (all verified x86-64 musl ELF), installed to ./stage:
 
 ================================================================================
 # WAVE 2 — Wayland platform + aarch64 (both arches complete)
-Workdir: /Users/forain/.claude-forain/jobs/afde2e74/tmp/mesa-wave2 (copy of S3 + extensions)
+Workdir: ~/.claude/jobs/afde2e74/tmp/mesa-wave2 (copy of S3 + extensions)
 Versions: wayland 1.23.1, libffi 3.4.6, wayland-protocols 1.41 (mesa wrap), mesa 25.3.6, libdrm 2.4.134.
 
 ## RESULT: BOTH GOALS DONE
@@ -160,7 +160,7 @@ Goal 2 (aarch64): DONE. Toolchain (zig cc -target aarch64-linux-musl) + lld prod
 
 ================================================================================
 # WAVE 3 — v3d (Raspberry Pi 5 / BCM2712, V3D 7.1) gallium driver — BUILDS CLEAN
-Date 2026-08-20. Build workdir: /Users/forain/.claude-forain/jobs/854210c9/tmp/mesa-v3d
+Date 2026-08-20. Build workdir: ~/.claude/jobs/854210c9/tmp/mesa-v3d
 (symlinks src/, host/, sysroot-*, .venv into the surviving wave2 + s3 job trees).
 
 ## RESULT: `-Dgallium-drivers=softpipe,v3d` for aarch64 — configure rc=0, ninja rc=0, install rc=0.

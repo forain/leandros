@@ -115,6 +115,9 @@ pub const KFST_REQUIRES_DEV: u32 = 1;
 pub const KFST_USERNS_MOUNT: u32 = 2;
 /// Only read-only mounts; the kernel raises the block-layer write fence for the mount's lifetime.
 pub const KFST_RDONLY_ONLY: u32 = 1 << 8;
+/// Beside `KFST_RDONLY_ONLY`: the type can mount read-write as well. `get_tree` sees `KFsCtx::rdonly` 0 only for such a type, and
+/// only when the kernel command line allows it; the module then owns the write fence (`kapi_blk_fence_own`).
+pub const KFST_RW: u32 = 1 << 9;
 
 /// Mount parameter kinds (no `Enum`: strict value lists are checked by the module in `get_tree`).
 pub const KFSP_FLAG: u32 = 0;
@@ -309,7 +312,28 @@ kfs_ops! {
     /// (sb, ino, pgoff) -> 0 or -errno: `AddressSpaceOps::page_mkwrite` before a clean page of a shared mapping becomes writable.
     /// May sleep; an error is the store's SIGBUS. Called only when the module set `KFSI_MKWRITE`; no kernel lock held.
     page_mkwrite: fn(usize, u64, u64) -> i32;
+    /// (sb): `SuperOps::umount_begin`, umount(2) with MNT_FORCE. Empty: nothing can hang.
+    umount_begin: fn(usize);
+    /// (sb, ino) -> st_ino: `SuperOps::stat_ino`, for numbers from `INO_ALIAS` on (memory only). Empty: the number itself.
+    stat_ino: fn(usize, u64) -> u64;
+    // (lane r2fs)
+    /// (sb, ino, generation) -> 1 (pinned, `unpin_inode` is due), 0 (this filesystem does not pin) or -errno: `InodeOps::pin_inode`.
+    pin_inode: fn(usize, u64, u32) -> i32;
+    /// (sb, ino)
+    unpin_inode: fn(usize, u64);
+    /// (sb, ino, ns, name, nlen, value, vlen, flags, seen) -> 0 or -errno: `InodeOps::xattr_change`, an `xattr_set` or (`KXA_REMOVE`
+    /// in the flags, no value) an `xattr_remove` made only while the inode is as in `seen`. Empty: the kernel compares just before.
+    xattr_change: fn(usize, u64, u32, *const u8, usize, *const u8, usize, u32, *const SetAttr) -> i32;
+    /// (sb, ino): `FileOps::map_direct`, before a private mapping of a DIRECT_IO file. Empty: nothing is cached.
+    map_direct: fn(usize, u64);
+    /// (sb, ino) -> sample, and (sb, ino, sample in/out) -> 0 or -errno: `FileOps::late_sample` and `late_error`, the write-back
+    /// errors of a REMOTE file system by open file. Empty: `fsync` reports them all.
+    late_sample: fn(usize, u64) -> u32;
+    late_error: fn(usize, u64, *mut u32) -> i32;
 }
+
+/// `xattr_change` flag beside XATTR_CREATE and XATTR_REPLACE: remove the attribute.
+pub const KXA_REMOVE: u32 = 1 << 31;
 
 /// `gate` access kinds.
 pub const KACC_OPEN: u32 = 0;
@@ -349,6 +373,13 @@ pub struct KIoctlArg { pub data: *mut u8, pub len: usize, pub cap: usize, pub us
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct KDirtyPage { pub pgoff: u64, pub frame_va: usize, pub len: u32, pub _pad: u32 }
+// Both sides hand a slice of pages on as it is: write-back must not need memory.
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    use fscore::DirtyPage as D;
+    assert!(size_of::<KDirtyPage>() == size_of::<D>() && offset_of!(KDirtyPage, pgoff) == offset_of!(D, pgoff)
+        && offset_of!(KDirtyPage, frame_va) == offset_of!(D, frame_va) && offset_of!(KDirtyPage, len) == offset_of!(D, len));
+};
 
 /// Negative `lookup2` answer: `has_ttl` 0 means no TTL given.
 #[repr(C)]
@@ -363,6 +394,22 @@ pub type FsAbiFn = unsafe extern "C" fn() -> u32;
 pub type BlkRawReadFn = unsafe extern "C" fn(u64, u64, *mut u8, usize) -> i32;
 pub type BlkInfoFn = unsafe extern "C" fn(u64, *mut KBlkInfo) -> i32;
 pub type FreeBytesFn = unsafe extern "C" fn() -> u64;
+pub type BlkFenceOwnFn = unsafe extern "C" fn(u64) -> i64;
+pub type BlkFenceReleaseFn = unsafe extern "C" fn(i64) -> i32;
+pub type BlkWriteFn = unsafe extern "C" fn(u64, u64, *const u8, usize, i64) -> i32;
+pub type BlkFlushFn = unsafe extern "C" fn(u64) -> i32;
+pub type NofailNewFn = unsafe extern "C" fn(usize) -> usize;
+pub type NofailFreeFn = unsafe extern "C" fn(usize);
+pub type NofailRefillFn = unsafe extern "C" fn(usize) -> i32;
+pub type NofailCoalesceFn = unsafe extern "C" fn(usize, u64) -> u64;
+pub type NofailStateFn = unsafe extern "C" fn() -> u32;
+pub type NofailEnterFn = unsafe extern "C" fn(usize, usize, usize) -> usize;
+pub type ServeWriteCachedFn = unsafe extern "C" fn(usize, u64, *const Cx, u64, u64, *const u8, usize) -> i64;
+pub type ServeResizeCachedFn = unsafe extern "C" fn(usize, u64, u64, u64) -> i32;
+
+/// `kapi_nofail_state` bits: the running task is in a scope; it may enter one.
+pub const KNF_IN: u32 = 1;
+pub const KNF_CAN: u32 = 2;
 
 /// `kapi_blk_info` answer for a registry index.
 #[repr(C)]
@@ -385,6 +432,33 @@ pub mod sys_fs {
         pub fn kapi_blk_info(dev: u64, out: *mut KBlkInfo) -> i32;
         /// Free physical memory in bytes.
         pub fn kapi_free_bytes() -> u64;
+
+        // ── writing (a type with `KFST_RW`) ──
+        /// Raise the write fence of `dev` as its owner: only `kapi_blk_write` with the returned id (> 0, never reused) reaches the
+        /// device. -EROFS: the device cannot be written. -ENXIO, -ENOMEM.
+        pub fn kapi_blk_fence_own(dev: u64) -> i64;
+        /// Lift the fence and return when the writes admitted before are complete. 0, or -2: no such fence (any more).
+        pub fn kapi_blk_fence_release(id: i64) -> i32;
+        /// Write `len` bytes at byte offset `off` (sector multiples) as the owner `id`. 0, -EROFS (stale id), -EIO, -EINVAL.
+        pub fn kapi_blk_write(dev: u64, off: u64, buf: *const u8, len: usize, id: i64) -> i32;
+        /// Commit the device's write cache: 0 or -EIO.
+        pub fn kapi_blk_flush(dev: u64) -> i32;
+
+        // ── allocations that do not fail (`mm::slab::nofail`) ──
+        /// A pool of `blocks` blocks of 32 KiB; 0: no memory.
+        pub fn kapi_nofail_new(blocks: usize) -> usize;
+        /// No scope on the pool may be open.
+        pub fn kapi_nofail_free(pool: usize);
+        /// Bring the pool back to its size (may sleep, reclaim and kill: no lock held). 0 or -ENOMEM.
+        pub fn kapi_nofail_refill(pool: usize) -> i32;
+        /// Reclaim and sleep about `ms` milliseconds, no lock held. Time taken in ns.
+        pub fn kapi_nofail_coalesce(pool: usize, ms: u64) -> u64;
+        /// `KNF_*` of the running task.
+        pub fn kapi_nofail_state() -> u32;
+        /// Until `kapi_nofail_exit`, small allocations of this task are served from the pool and do not fail. Only when the state is
+        /// `KNF_CAN` alone. 0: the pool holds less than `min` pages, `min_hi` of them in chunks of 8 KiB or more.
+        pub fn kapi_nofail_enter(pool: usize, min: usize, min_hi: usize) -> usize;
+        pub fn kapi_nofail_exit(token: usize);
     }
 }
 
@@ -444,12 +518,18 @@ pub struct KStoreOps {
     pub critical: extern "C" fn(u32),
     /// 1: retry a refused fill (the OOM policy acted or memory is back), 0: give up with ENOMEM.
     pub oom_stall: extern "C" fn() -> u32,
-    /// 1: the current task has a fatal signal pending (a stalled writer gives up).
+    /// 1: the process of the current task is ending (a stalled writer gives up, a reader stops waiting for a page).
     pub fatal: extern "C" fn() -> u32,
     /// `PageStore::wb_epoch`: a write-back pass begins. (This and the next: check `size`, older kernels end above.)
     pub wb_epoch: extern "C" fn() -> u64,
     /// `PageStore::take_dirty_from`: (key, pgoff, end, hi, mapped, epoch, out, cap) -> count written.
     pub take_dirty_from: extern "C" fn(u64, u64, u64, u64, u32, u64, *mut KWbPage, usize) -> usize,
+    /// `PageStore::shrink_seq` / `set_size_if` / `note_grown_if` (check `size`, older kernels end above).
+    pub shrink_seq: extern "C" fn(u64) -> u32,
+    pub set_size_if: extern "C" fn(u64, u64, u32) -> u32,
+    pub note_grown_if: extern "C" fn(u64, u64, u32) -> u32,
+    /// Mappings of the file (check `size`, older kernels end above).
+    pub users: extern "C" fn(u64) -> u32,
 }
 
 /// Character-device operations a module serves (`kapi_chrdev_register`). `open_id` is the kernel's
@@ -503,6 +583,13 @@ pub struct KLayer {
     // ---- ABI v5 (size handshake: the kernel writes only `min(size the module set, its own size)` bytes) ----
     /// (ctx, ino, fh, out) -> 0 (`out` set) or 1 (no redirect target for this layer file).
     pub real: Option<extern "C" fn(usize, u64, u64, *mut KRealTarget) -> i32>,
+    // ---- appended (same size handshake) ----
+    /// (ctx, f, arg): run `f(arg)` on this thread with the mounter's credential (`fscore::stack::RunAs`); None = not needed.
+    pub run_as: Option<extern "C" fn(usize, extern "C" fn(usize), usize)>,
+    /// `RunAs::always`.
+    pub run_always: u32,
+    /// `Layer::by_path`; 0 from a kernel that does not know the field.
+    pub by_path: u32,
 }
 
 /// `kapi_ovl_stage_info`: the staged mount a module's `get_tree` builds its overlay from.
@@ -520,13 +607,20 @@ pub struct KOvlStage {
     /// Layout: bit 0 = redirect_dir=on (create), bit 1 = follow redirects, bit 3 = the field is valid. Bits 2 and 4..31 are
     /// reserved: a module ignores them; with bit 3 clear the whole field is ignored (default: follow, never create).
     pub redir: u32,
+    /// Appended field after `redir` (same handshake: 0 from an older kernel, never read by an older module): `OVL_F_*`.
+    pub flags: u64,
 }
+/// `KOvlStage::flags`: `volatile` (syncs are skipped, the workdir is marked).
+pub const OVL_F_VOLATILE: u64 = 1;
+/// `KOvlStage::flags`: `metacopy=on`.
+pub const OVL_F_METACOPY: u64 = 2;
 
 pub type KstoreOpsFn = unsafe extern "C" fn() -> *const KStoreOps;
 pub type CopyRawFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> usize;
 pub type PollWakeFn = unsafe extern "C" fn();
 pub type PollPrepareFn = unsafe extern "C" fn(u64);
 pub type HasSignalFn = unsafe extern "C" fn() -> u32;
+pub type FsWaitFn = unsafe extern "C" fn(Option<extern "C" fn(usize) -> u32>, usize) -> u32;
 pub type CredOfFn = unsafe extern "C" fn(u32, *mut xattr::Cred, usize) -> i32;
 pub type ChrdevRegisterFn = unsafe extern "C" fn(kmod_abi::KmodId, u32, u32, *const u8, usize, *const KChrOps, usize) -> i64;
 pub type ChrdevUnregisterFn = unsafe extern "C" fn(i64) -> i32;
@@ -551,8 +645,16 @@ pub mod sys_fsk {
         pub fn kapi_poll_prepare_until(deadline_ns: u64);
         pub fn kapi_poll_commit();
         pub fn kapi_poll_cancel();
-        /// 1 when the current task has a deliverable signal.
+        /// Bit 0: the current task has a deliverable signal; bit 1: one that ends its process.
         pub fn kapi_has_signal() -> u32;
+        /// Sleep until `cond(ctx)` is not 0 (1) or a signal the thread will die of is pending (0): the wait of a module's sleeping
+        /// lock. `cond` runs with interrupts off and must not sleep. The caller has entered `KStoreOps::critical`: a thread killed in
+        /// this wait must come back out of it.
+        pub fn kapi_fs_wait_killable(cond: Option<extern "C" fn(usize) -> u32>, ctx: usize) -> u32;
+        /// Every `kapi_fs_wait_killable` looks at its condition again. Any context.
+        pub fn kapi_fs_wait_wake();
+        /// 1 when a signal the current thread will die of is pending (killed, or a default action that ends the process).
+        pub fn kapi_fs_dying() -> u32;
         /// Credentials of `pid` (`vfs_server::cred_of`). `size` = `size_of::<xattr::Cred>()` of the
         /// caller's build; -22 on a mismatch.
         pub fn kapi_cred_of(pid: u32, out: *mut xattr::Cred, size: usize) -> i32;
@@ -601,6 +703,11 @@ pub mod sys_fsk {
         pub fn kapi_ovl_stage_layer(token: u64, idx: u32, out: *mut KLayer) -> i32;
         /// (sb, ino, fh, src, len, cx, written out, offset out) -> 0 or -errno.
         pub fn kapi_serve_append_write(sb: usize, ino: u64, fh: u64, src: *const u8, len: usize, cx: *const Cx, n: *mut usize, off: *mut u64) -> i32;
+        /// `Serve::write_cached` for a `Back` file system that serialises its writers: (sb, ino, cx, old size, pos, src, len) -> bytes
+        /// put into the page cache, or -errno.
+        pub fn kapi_serve_write_cached(sb: usize, ino: u64, cx: *const Cx, old: u64, pos: u64, src: *const u8, len: usize) -> i64;
+        /// The file system changed the size of `ino` from `old` to `new`: bring the cached pages in line.
+        pub fn kapi_serve_resize_cached(sb: usize, ino: u64, old: u64, new: u64) -> i32;
         /// (sb, ino, cred, cx, now_ns) -> 0 or -errno.
         pub fn kapi_serve_kill_priv_at(sb: usize, ino: u64, cred: *const xattr::Cred, cx: *const Cx, now_ns: u64) -> i32;
         /// (sb, ino, cred, cx, now_ns, append, pos) -> 0 or -errno: `kill_priv_at` plus the chattr +i/+a gate of a write

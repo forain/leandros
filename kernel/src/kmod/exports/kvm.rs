@@ -84,8 +84,14 @@ mod imp {
 
     // ---- sched ----
     #[no_mangle] pub extern "C" fn kapi_kvm_tgid_of(pid: u32) -> u32 { sched::tgid_of(pid) }
-    #[no_mangle] pub extern "C" fn kapi_kvm_preempt_check() { sched::preempt_check() }
-    #[no_mangle] pub extern "C" fn kapi_kvm_has_signal() -> bool { sched::signal::has_deliverable_signal() }
+    #[no_mangle] pub extern "C" fn kapi_kvm_preempt_check() { sched::preempt_check_vcpu() }
+    /// A deliverable signal, the exit of the thread group, or a group stop.
+    #[no_mangle] pub extern "C" fn kapi_kvm_has_signal() -> bool { sched::signal::has_deliverable_signal() || sched::signal::stop_or_exit_pending() }
+    #[no_mangle] pub extern "C" fn kapi_kvm_fatal_signal() -> bool { sched::signal::fatal_signal_pending_fast() }
+    /// Begin / end a section that a kill or stop of the group waits for (balanced by the module, on one thread).
+    #[no_mangle] pub extern "C" fn kapi_kvm_must_finish(on: bool) { if on { sched::ksync::must_finish_begin() } else { sched::ksync::must_finish_end() } }
+    #[cfg(target_arch = "x86_64")]
+    #[no_mangle] pub extern "C" fn kapi_kvm_monotonic_raw_ns() -> u64 { sched::monotonic_raw_ns() }
     #[no_mangle] pub extern "C" fn kapi_kvm_cpu_id() -> usize { unsafe { sched::cpu_id() } }
     #[no_mangle] pub extern "C" fn kapi_kvm_set_vcpu_mode(in_guest: bool) {
         sched::set_current_vcpu_mode(if in_guest { sched::task::VCPU_IN_GUEST } else { sched::task::VCPU_OUTSIDE })
@@ -98,7 +104,7 @@ mod imp {
         let r = if reason.is_null() { "" } else { unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(reason, len)) } };
         sched::yield_now(r)
     }
-    #[no_mangle] pub extern "C" fn kapi_kvm_prefault(hva: usize) { sched::prefault_user_page(hva); }
+    #[no_mangle] pub extern "C" fn kapi_kvm_prefault(hva: usize, write: bool) -> bool { sched::prefault_user_page_for(hva, write) }
     #[no_mangle] pub extern "C" fn kapi_kvm_irq_save() -> usize { sched::ksync::irq_save() }
     #[no_mangle] pub extern "C" fn kapi_kvm_irq_restore(flags: usize) { sched::ksync::irq_restore(flags) }
 
@@ -106,6 +112,10 @@ mod imp {
     /// Page-table root of the current address space into `*root`; false = none.
     #[no_mangle] pub extern "C" fn kapi_kvm_as_root(root: *mut usize) -> bool {
         match sched::with_current_address_space(|a| a.root()) { Some(r) => { unsafe { out(root, r) }; true } None => false }
+    }
+    /// The number of the current address space, which is never used again, into `*id`; false = none.
+    #[no_mangle] pub extern "C" fn kapi_kvm_as_id(id: *mut u64) -> bool {
+        match sched::with_current_address_space(|a| a.id) { Some(n) => { unsafe { out(id, n) }; true } None => false }
     }
     /// Pin the page at `hva` and run `cb(ctx, pa)` with the address space still locked. -1 = no address space or
     /// page not present (caller prefaults and retries), else `cb`'s result (`PIN_BAD` = 1 when `mte_check` and the VMA is not MTE-capable).
@@ -195,7 +205,7 @@ mod imp {
         let r = match k {
             vfs::VnodeKind::KvmObj { id } => KKvmFd { kind: KKVM_FD_KVM_OBJ, a: id, slot: 0 },
             vfs::VnodeKind::DynamicDevice { port, .. } => KKvmFd { kind: KKVM_FD_DEVICE, a: port, slot: 0 },
-            vfs::VnodeKind::EventFd { slot } => KKvmFd { kind: KKVM_FD_EVENTFD, a: 0, slot },
+            vfs::VnodeKind::EventFd { slot } => KKvmFd { kind: KKVM_FD_EVENTFD, a: 0, slot: slot.to_bits() as usize },
             _ => KKvmFd { kind: KKVM_FD_OTHER, a: 0, slot: 0 },
         };
         unsafe { out(o, r) };
@@ -237,6 +247,8 @@ mod imp {
     }
     #[cfg(target_arch = "x86_64")]
     #[no_mangle] pub extern "C" fn kapi_kvm_x86_arm_deadline(ns: u64) { arch_x86_64::timer::arm_deadline(ns) }
+    #[cfg(target_arch = "x86_64")]
+    #[no_mangle] pub extern "C" fn kapi_kvm_x86_tsc_coherent() -> bool { arch_x86_64::timer::tsc_coherent() }
     /// Kick IPI to logical CPU `cpu` (a vCPU in a guest exits on it).
     #[cfg(target_arch = "x86_64")]
     #[no_mangle] pub extern "C" fn kapi_kvm_x86_kick(cpu: usize) { arch_x86_64::kvm::svm::kick(cpu) }
@@ -302,12 +314,13 @@ mod imp {
         unsafe { (o as *mut arch_aarch64::kvm::RawExit).write(arch_aarch64::kvm::enter(&mut *(hw as *mut arch_aarch64::kvm::VcpuHw))) };
         true
     }
-    /// TLB maintenance: op 0 all, 1 ipa (`vttbr`, `ipa`), 2 range (`vttbr`, `ipa`, `len`), 3 vmid (`vttbr`).
+    /// TLB maintenance: op 0 all, 1 ipa (`vttbr`, `ipa`), 2 range (`vttbr`, `ipa`, `len`), 3 vmid (`vttbr`),
+    /// 4 stage 1 of the vmid on this CPU (`vttbr`).
     #[cfg(target_arch = "aarch64")]
     #[no_mangle] pub extern "C" fn kapi_kvm_a64_tlbi(owner: KmodId, op: u32, vttbr: u64, ipa: u64, len: u64) {
         use arch_aarch64::kvm::tlb;
         if !ok(owner) { return; }
-        unsafe { match op { 0 => tlb::tlbi_all(), 1 => tlb::tlbi_ipa(vttbr, ipa), 2 => tlb::tlbi_range(vttbr, ipa, len), 3 => tlb::tlbi_vmid(vttbr), _ => {} } }
+        unsafe { match op { 0 => tlb::tlbi_all(), 1 => tlb::tlbi_ipa(vttbr, ipa), 2 => tlb::tlbi_range(vttbr, ipa, len), 3 => tlb::tlbi_vmid(vttbr), 4 => tlb::tlbi_local_vcpu(vttbr), _ => {} } }
     }
     /// `kvm::bhb::Mitigation` of this host into `o` (type-erased).
     #[cfg(target_arch = "aarch64")]
@@ -359,16 +372,26 @@ mod imp {
 
 /// The exports, appended to the kernel's `.ksymtab` input section (the linker concatenates it with the core table).
 #[cfg(feature = "mod-kvm")]
+pub(super) use syms::NKSYMS;
+#[cfg(not(feature = "mod-kvm"))]
+pub(super) const NKSYMS: usize = 0;
+#[cfg(feature = "mod-kvm")]
 mod syms {
     use super::imp::*;
     use kmod_abi::KSym;
     macro_rules! ks { ($n:literal, $f:ident) => { KSym { name: concat!($n, "\0").as_ptr(), addr: $f as *const () } }; }
-    #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_ANY: [KSym; 30] = [
+    const NANY: usize = 33;
+    #[cfg(target_arch = "aarch64")] const NARCH: usize = 23;
+    #[cfg(target_arch = "x86_64")] const NARCH: usize = 9;
+    pub(in super::super) const NKSYMS: usize = NANY + NARCH;
+    #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_ANY: [KSym; NANY] = [
         ks!("kapi_kvm_register", kapi_kvm_register),
         ks!("kapi_kvm_hook", kapi_kvm_hook),
         ks!("kapi_kvm_tgid_of", kapi_kvm_tgid_of),
         ks!("kapi_kvm_preempt_check", kapi_kvm_preempt_check),
         ks!("kapi_kvm_has_signal", kapi_kvm_has_signal),
+        ks!("kapi_kvm_fatal_signal", kapi_kvm_fatal_signal),
+        ks!("kapi_kvm_must_finish", kapi_kvm_must_finish),
         ks!("kapi_kvm_cpu_id", kapi_kvm_cpu_id),
         ks!("kapi_kvm_set_vcpu_mode", kapi_kvm_set_vcpu_mode),
         ks!("kapi_kvm_block_prepare", kapi_kvm_block_prepare),
@@ -380,6 +403,7 @@ mod syms {
         ks!("kapi_kvm_irq_save", kapi_kvm_irq_save),
         ks!("kapi_kvm_irq_restore", kapi_kvm_irq_restore),
         ks!("kapi_kvm_as_root", kapi_kvm_as_root),
+        ks!("kapi_kvm_as_id", kapi_kvm_as_id),
         ks!("kapi_kvm_pin_user_page_with", kapi_kvm_pin_user_page_with),
         ks!("kapi_kvm_map_shared", kapi_kvm_map_shared),
         ks!("kapi_kvm_buddy_alloc", kapi_kvm_buddy_alloc),
@@ -395,7 +419,7 @@ mod syms {
         ks!("kapi_kvm_obj_of_fd", kapi_kvm_obj_of_fd),
         ks!("kapi_kvm_eventfd", kapi_kvm_eventfd),
     ];
-    #[cfg(target_arch = "aarch64")] #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_AARCH64: [KSym; 23] = [
+    #[cfg(target_arch = "aarch64")] #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_AARCH64: [KSym; NARCH] = [
         ks!("kapi_kvm_pin_user_page", kapi_kvm_pin_user_page),
         ks!("kapi_kvm_vma_range_mte", kapi_kvm_vma_range_mte),
         ks!("kapi_kvm_a64_gic_info", kapi_kvm_a64_gic_info),
@@ -420,7 +444,8 @@ mod syms {
         ks!("kapi_kvm_a64_mtetag_set_tagged", kapi_kvm_a64_mtetag_set_tagged),
         ks!("kapi_kvm_a64_mtetag_prepare", kapi_kvm_a64_mtetag_prepare),
     ];
-    #[cfg(target_arch = "x86_64")] #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_X86_64: [KSym; 7] = [
+    #[cfg(target_arch = "x86_64")] #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_X86_64: [KSym; NARCH] = [
+        ks!("kapi_kvm_monotonic_raw_ns", kapi_kvm_monotonic_raw_ns),
         ks!("kapi_kvm_x86_raw", kapi_kvm_x86_raw),
         ks!("kapi_kvm_x86_selftest_counts", kapi_kvm_x86_selftest_counts),
         ks!("kapi_kvm_x86_caps", kapi_kvm_x86_caps),
@@ -428,5 +453,6 @@ mod syms {
         ks!("kapi_kvm_x86_arm_deadline", kapi_kvm_x86_arm_deadline),
         ks!("kapi_kvm_x86_run", kapi_kvm_x86_run),
         ks!("kapi_kvm_x86_kick", kapi_kvm_x86_kick),
+        ks!("kapi_kvm_x86_tsc_coherent", kapi_kvm_x86_tsc_coherent),
     ];
 }

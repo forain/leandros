@@ -91,6 +91,9 @@ fn is_whole_disk(name: &str) -> bool {
     false
 }
 
+/// The device node of a disk that `Part::disk` or [`whole_disks`] names.
+pub fn node(disk: &str) -> String { if disk.starts_with("/dev/") { disk.to_string() } else { format!("/dev/{}", disk) } }
+
 pub fn part_dev(disk: &str, pno: u32) -> String {
     if disk.ends_with(|c: char| c.is_ascii_digit()) {
         format!("/dev/{}p{}", disk, pno)

@@ -80,6 +80,40 @@ pub const EXFAT: &[FsParam] = &[
     p("iocharset", Str), p("errors", Enum(&["continue", "panic", "remount-ro"])), p("discard", Flag),
     p("keep_last_dots", Flag), p("sys_tz", Flag), p("time_offset", Str),
 ];
+/// ext2, ext3 and ext4: the Linux options of fs/ext4; the server parses every one again (EINVAL for what it does not know).
+pub const EXT4: &[FsParam] = &[
+    p("noload", Flag), p("norecovery", Flag), p("acl", Flag), p("noacl", Flag), p("user_xattr", Flag), p("nouser_xattr", Flag),
+    p("minixdf", Flag), p("bsddf", Flag), p("errors", Enum(&["continue", "panic", "remount-ro"])),
+    p("data", Enum(&["journal", "ordered", "writeback"])), p("data_err", Enum(&["abort", "ignore"])), p("commit", U64),
+    p("barrier", Str), p("nobarrier", Flag), p("journal_checksum", Flag), p("nojournal_checksum", Flag),
+    p("journal_async_commit", Flag), p("journal_ioprio", U64), p("delalloc", Flag), p("nodelalloc", Flag), p("discard", Flag),
+    p("nodiscard", Flag), p("auto_da_alloc", Str), p("noauto_da_alloc", Flag), p("dioread_lock", Flag), p("dioread_nolock", Flag),
+    p("init_itable", Str), p("noinit_itable", Flag), p("block_validity", Flag), p("noblock_validity", Flag), p("stripe", U64),
+    p("inode_readahead_blks", U64), p("max_batch_time", U64), p("min_batch_time", U64), p("max_dir_size_kb", U64),
+    p("grpid", Flag), p("nogrpid", Flag), p("bsdgroups", Flag), p("sysvgroups", Flag), p("resuid", Uid), p("resgid", Gid),
+    p("quota", Flag), p("noquota", Flag), p("usrquota", Flag), p("grpquota", Flag), p("prjquota", Flag), p("lazytime", Flag),
+    p("nolazytime", Flag), p("debug", Flag), p("i_version", Flag), p("orlov", Flag), p("oldalloc", Flag),
+];
+/// nfs and nfs4: what mount.nfs passes and what fstab lines contain. `Opts::parse` of servers/nfs decides what each means.
+#[cfg(feature = "nfs")]
+pub const NFS: &[FsParam] = &[
+    p("nosuid", Flag), p("suid", Flag), p("noexec", Flag), p("exec", Flag), p("nodev", Flag), p("dev", Flag),
+    p("noatime", Flag), p("atime", Flag), p("relatime", Flag), p("strictatime", Flag), p("nodiratime", Flag),
+    p("diratime", Flag), p("nofail", Flag), p("defaults", Flag), p("async", Flag), p("auto", Flag), p("noauto", Flag),
+    p("user", Flag), p("nouser", Flag), p("users", Flag), p("owner", Flag), p("group", Flag), p("_netdev", Flag),
+    p("lock", Flag), p("nolock", Flag), p("intr", Flag), p("nointr", Flag), p("bg", Flag), p("fg", Flag),
+    p("acl", Flag), p("noacl", Flag), p("rdirplus", Flag), p("nordirplus", Flag), p("sharecache", Flag),
+    p("nosharecache", Flag), p("cto", Flag), p("nocto", Flag), p("sloppy", Flag), p("nofsc", Flag), p("tcp", Flag),
+    p("udp", Flag), p("rdma", Flag), p("trunkdiscovery", Flag), p("notrunkdiscovery", Flag), p("v2", Flag),
+    p("v3", Flag), p("v4", Flag), p("v4.0", Flag), p("v4.1", Flag), p("v4.2", Flag), p("hard", Flag), p("soft", Flag),
+    p("softerr", Flag), p("ac", Flag), p("noac", Flag), p("resvport", Flag), p("noresvport", Flag), p("addr", Str),
+    p("clientaddr", Str), p("mounthost", Str), p("mountaddr", Str), p("mountport", Str), p("mountproto", Str),
+    p("mountvers", Str), p("local_lock", Str), p("retry", Str), p("namlen", Str), p("bsize", Str), p("nconnect", Str),
+    p("max_connect", Str), p("nfsprog", Str), p("xprtsec", Str), p("vers", Str), p("nfsvers", Str), p("proto", Str),
+    p("sec", Str), p("lookupcache", Str), p("minorversion", U64), p("port", U64), p("rsize", U64), p("wsize", U64),
+    p("timeo", U64), p("retrans", U64), p("acregmin", U64), p("acregmax", U64), p("acdirmin", U64),
+    p("acdirmax", U64), p("actimeo", U64),
+];
 pub const FUSE: &[FsParam] = &[
     p("fd", U64), p("rootmode", Mode), p("user_id", Uid), p("group_id", Gid), p("default_permissions", Flag),
     p("allow_other", Flag), p("max_read", U64), p("blksize", U64),
@@ -113,13 +147,20 @@ pub const BUILTIN: &[TypeEntry] = &[
     TypeEntry { name: "xfs", flags: FsTypeFlags::REQUIRES_DEV, params: XFS },
     TypeEntry { name: "vfat", flags: FsTypeFlags::REQUIRES_DEV, params: VFAT },
     TypeEntry { name: "exfat", flags: FsTypeFlags::REQUIRES_DEV, params: EXFAT },
+    TypeEntry { name: "ext4", flags: FsTypeFlags::REQUIRES_DEV, params: EXT4 },
+    TypeEntry { name: "ext3", flags: FsTypeFlags::REQUIRES_DEV, params: EXT4 },
+    TypeEntry { name: "ext2", flags: FsTypeFlags::REQUIRES_DEV, params: EXT4 },
+    #[cfg(feature = "nfs")]
+    TypeEntry { name: "nfs", flags: FsTypeFlags::NET, params: NFS },
+    #[cfg(feature = "nfs")]
+    TypeEntry { name: "nfs4", flags: FsTypeFlags::NET, params: NFS },
     TypeEntry { name: "fuse", flags: FsTypeFlags::USERNS_MOUNT, params: FUSE },
     TypeEntry { name: "fuseblk", flags: FsTypeFlags::USERNS_MOUNT | FsTypeFlags::REQUIRES_DEV, params: FUSE },
 ];
 
 /// Builtin type lookup (`fuse.<subtype>` is the `fuse` type).
 pub fn builtin(name: &str) -> Option<&'static TypeEntry> {
-    let base = if name.starts_with("fuse.") { "fuse" } else { name };
+    let base = match name.split_once('.') { Some((b @ ("fuse" | "fuseblk"), _)) => b, _ => name };
     BUILTIN.iter().find(|t| t.name == base)
 }
 
@@ -155,7 +196,7 @@ impl TypeRegistry {
     }
     pub fn unregister(&self, name: &str) { self.types.lock().retain(|e| e.name() != name); }
     pub fn get(&self, name: &str) -> Option<Arc<dyn FsType>> {
-        let base = if name.starts_with("fuse.") { "fuse" } else { name };
+        let base = match name.split_once('.') { Some((b @ ("fuse" | "fuseblk"), _)) => b, _ => name };
         self.types.lock().iter().find(|e| e.name() == base).cloned()
     }
     pub fn names(&self) -> Vec<&'static str> { self.types.lock().iter().map(|e| e.name()).collect() }
@@ -339,7 +380,13 @@ mod tests {
         assert!(r.get("tmpfs").unwrap().flags().0 & FsTypeFlags::USERNS_MOUNT != 0);
         assert!(r.get("f2fs").unwrap().flags().0 & FsTypeFlags::USERNS_MOUNT == 0);
         assert!(r.get("fuse.sshfs").is_some());
-        assert!(r.get("ext4").is_none());
+        assert_eq!(r.get("fuseblk.ntfs").map(|t| t.name()), Some("fuseblk"));
+        assert!(r.get("fusey.x").is_none());
+        for t in ["ext2", "ext3", "ext4"] {
+            let f = r.get(t).unwrap().flags().0;
+            assert!(f & FsTypeFlags::REQUIRES_DEV != 0 && f & FsTypeFlags::USERNS_MOUNT == 0, "{t}");
+        }
+        assert!(r.get("btrfs").is_none());
         assert_eq!(r.register(Arc::new(Legacy(&BUILTIN[0]))), Err(EEXIST));
         let mut c = FsContext::new("tmpfs");
         c.set_string(TMPFS, "source", "x").unwrap();

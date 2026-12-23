@@ -47,6 +47,8 @@ unsafe fn coherent(p: *const u8) {
 extern "C" {
     fn open(path: *const u8, flags: c_int, ...) -> c_int;
     fn close(fd: c_int) -> c_int;
+    fn fsync(fd: c_int) -> c_int;
+    fn unlink(path: *const u8) -> c_int;
     fn ioctl(fd: c_int, req: usize, ...) -> c_int;
     fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
@@ -65,6 +67,8 @@ extern "C" {
     fn fork() -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, opts: c_int) -> c_int;
     fn pipe(fds: *mut c_int) -> c_int;
+    fn sched_setaffinity(pid: c_int, len: usize, mask: *const u64) -> c_int;
+    fn sched_getaffinity(pid: c_int, len: usize, mask: *mut u64) -> c_int;
 }
 
 #[panic_handler]
@@ -2137,6 +2141,144 @@ unsafe fn ph_s1ptwaf() -> bool {
     a && b
 }
 
+// ---- s1ptwhd: hardware dirty state (TCR_EL1.HD) of the guest's stage 1 under dirty logging ---------------------
+/// The store finds a writable-clean L3 entry (AP[2] = 1, DBM = 1): the walker clears AP[2] in the table page, which
+/// stage 2 has write-protected. Both the table page and the data page must show up in the dirty log.
+unsafe fn ph_s1ptwhd() -> bool {
+    let n = b"s1ptwhd";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(c) = setup(n, kvm, &blob::S1PTW_PRE) else { return false; };
+    let attr_ram = (1u64 << 2) | (3 << 8);
+    put_desc(&c, TABLE_OFF, 0, (RAM_GPA + 0x9000) | 3);
+    put_desc(&c, TABLE_OFF, 1, (RAM_GPA + 0xa000) | 3);
+    put_desc(&c, 0x9000, 0x48, MMIO_GPA | 1 | (2 << 8) | (1 << 10) | (1 << 53) | (1 << 54));
+    put_desc(&c, 0xa000, 0, RAM_GPA | 1 | attr_ram | (1 << 10));
+    put_desc(&c, 0xa000, 1, (RAM_GPA + 0xb000) | 3);
+    put_desc(&c, 0xb000, 0, (RAM_GPA + 0xc000) | 3 | attr_ram | (1 << 10) | (1 << 7) | (1 << 51)); // AF=1, AP[2]=1, DBM=1
+    put_words(c.ram.add(0x100), &blob::S1PTW_STORE);
+    let tcr: u64 = 25 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23) | (2u64 << 32) | (1u64 << 39) | (1u64 << 40);
+    for (r, v) in [(core_x(1), 0xff00u64), (core_x(2), tcr), (core_x(3), RAM_GPA + TABLE_OFF as u64), (core_x(5), RAM_GPA + 0x100), (core_x(7), S1_CODE_VA)] {
+        if !set_u64(c.vcpu, r, v) { return fail(n, b"set x1..x7 errno", errno() as u64); }
+    }
+    let Some(h) = expect_mmio(n, &c, b"HAFDBS report", MMIO_GPA, true, 4) else { return false; };
+    if h < 2 { return skip(n, b"ID_AA64MMFR1.HAFDBS < 2, guest has no hardware dirty state"); }
+    if set_log(&c, true) != 0 { return fail(n, b"SET_USER_MEMORY_REGION(LOG_DIRTY_PAGES) errno", errno() as u64); }
+    let Some(v) = expect_mmio(n, &c, b"store through a clean entry", MMIO_GPA, true, 4) else { return false; };
+    if !want(n, b"guest report (want 0x5a)", v, 0x5a) { return false; }
+    let l3 = c.ram.add(0xb000);
+    coherent(l3);
+    let d = (l3 as *const u64).read_volatile();
+    if !want(n, b"L3 descriptor AP[2] (want 0, dirty)", (d >> 7) & 1, 0) { return false; }
+    let m = match dirty_get(&c, 0) { Ok(m) => m, Err(e) => return fail(n, b"GET_DIRTY_LOG errno", e as u64) };
+    if !want(n, b"dirty log: table page 0xb and data page 0xc", m & pages(&[0xb, 0xc]), pages(&[0xb, 0xc])) { return false; }
+    pass(n, b"store through a writable-clean entry under dirty logging: the walker set the entry dirty, both pages logged")
+}
+
+// ---- asidvcpu: two vCPUs use one ASID for different mappings on the same CPU -------------------------------------
+unsafe fn ph_asidvcpu() -> bool {
+    let n = b"asidvcpu";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(c) = setup(n, kvm, &blob::S1PTW_PRE) else { return false; };
+    let Some((v1, run1)) = vcpu_create(c.vm, 1, c.run_len, false) else { return fail(n, b"vcpu 1 create errno", errno() as u64); };
+    if !set_u64(v1, REG_PC, RAM_GPA) || !set_u64(v1, REG_PSTATE, PSTATE_EL1H) { return fail(n, b"vcpu 1 pc errno", errno() as u64); }
+    let c1 = Ctx { kvm, vm: c.vm, vcpu: v1, run: run1, ram: c.ram, run_len: c.run_len, ring: null_mut() };
+    let attr_ram = (1u64 << 2) | (3 << 8);
+    put_desc(&c, 0x9000, 0x48, MMIO_GPA | 1 | (2 << 8) | (1 << 10) | (1 << 53) | (1 << 54));
+    // (L1, L2, L3, data page, value) of each vCPU: the same VA and ASID 0, global entries, different pages
+    let sets = [(TABLE_OFF, 0xa000usize, 0xb000usize, 0xc000usize, 0x11u32), (0xd000, 0xe000, 0xf000, 0x7000, 0x22)];
+    for (cx, (l1, l2, l3, data, val)) in [&c, &c1].into_iter().zip(sets) {
+        put_desc(&c, l1, 0, (RAM_GPA + 0x9000) | 3);
+        put_desc(&c, l1, 1, (RAM_GPA + l2 as u64) | 3);
+        put_desc(&c, l2, 0, RAM_GPA | 1 | attr_ram | (1 << 10));
+        put_desc(&c, l2, 1, (RAM_GPA + l3 as u64) | 3);
+        put_desc(&c, l3, 0, (RAM_GPA + data as u64) | 3 | attr_ram | (1 << 10));
+        (c.ram.add(data) as *mut u32).write_volatile(val);
+        coherent(c.ram.add(data));
+        let tcr: u64 = 25 | (1 << 8) | (1 << 10) | (3 << 12) | (1 << 23) | (2u64 << 32);
+        for (r, v) in [(core_x(1), 0xff00u64), (core_x(2), tcr), (core_x(3), RAM_GPA + l1 as u64), (core_x(5), RAM_GPA + 0x100), (core_x(7), S1_CODE_VA)] {
+            if !set_u64(cx.vcpu, r, v) { return fail(n, b"set x1..x7 errno", errno() as u64); }
+        }
+    }
+    put_words(c.ram.add(0x100), &blob::LOAD_LOOP);
+    let mut old = [0u64; 16];
+    let have = sched_getaffinity(0, 128, old.as_mut_ptr()) >= 0;
+    let one = [1u64, 0];
+    if sched_setaffinity(0, 16, one.as_ptr()) != 0 { return fail(n, b"sched_setaffinity(cpu 0) errno", errno() as u64); }
+    let ok = (|| {
+        for cx in [&c, &c1] { if expect_mmio(n, cx, b"prologue", MMIO_GPA, true, 4).is_none() { return false; } }
+        for _ in 0..64 {
+            for (cx, val) in [(&c, 0x11u64), (&c1, 0x22)] {
+                let Some(v) = expect_mmio(n, cx, b"load", MMIO_GPA, true, 4) else { return false; };
+                if !want(n, b"the vCPU reads through its own page table", v, val) { return false; }
+            }
+        }
+        true
+    })();
+    if have { sched_setaffinity(0, 128, old.as_ptr()); }
+    if !ok { return false; }
+    pass(n, b"two vCPUs alternating on one CPU with the same VA and ASID each see their own mapping (a TCG host has no VMID-tagged TLB: the check bites on hardware)")
+}
+
+// ---- hostregs: registers and instructions that belong to the host are UNDEFINED in the guest ----------------------
+const fn mrs_x5(op0: u32, op1: u32, crn: u32, crm: u32, op2: u32) -> u32 { 0xd520_0005 | op0 << 19 | op1 << 16 | crn << 12 | crm << 8 | op2 << 5 }
+unsafe fn ph_hostregs() -> bool {
+    let n = b"hostregs";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let cases: [(&[u8], u32); 14] = [
+        (b"PMCR_EL0", mrs_x5(3, 3, 9, 12, 0)), (b"PMCCNTR_EL0", mrs_x5(3, 3, 9, 13, 0)), (b"PMEVCNTR0_EL0", mrs_x5(3, 3, 14, 8, 0)),
+        (b"PMSCR_EL1 (SPE)", mrs_x5(3, 0, 9, 9, 0)), (b"TRFCR_EL1", mrs_x5(3, 0, 1, 2, 1)), (b"TRCPRGCTLR", mrs_x5(2, 1, 0, 1, 0)),
+        (b"AMCR_EL0", mrs_x5(3, 3, 13, 2, 0)), (b"ERRSELR_EL1 (RAS)", mrs_x5(3, 0, 5, 3, 1)), (b"ERXCTLR_EL1 (RAS)", mrs_x5(3, 0, 5, 4, 1)),
+        (b"LORSA_EL1", mrs_x5(3, 0, 10, 4, 0)), (b"APIAKeyLo_EL1", mrs_x5(3, 0, 2, 1, 0)), (b"SCXTNUM_EL1", mrs_x5(3, 0, 13, 0, 7)),
+        (b"cntb x0 (SVE)", 0x0420_e3e0), (b"ZCR_EL1 (SVE)", mrs_x5(3, 0, 1, 2, 0)),
+    ];
+    for (what, insn) in cases {
+        let mut code = blob::EXC_HOSTREG;
+        code[6] = insn;
+        // The guest gets the exception, KVM_RUN goes on.
+        let Some((_, _, esr, elr, _)) = exc_case(n, kvm, &code) else { Line::new().s(b"KVMTEST hostregs at ").s(what).flush(); return false; };
+        if !want(n, what, esr, 0x0200_0000) || !want(n, what, elr, RAM_GPA + 0x18) { return false; }
+    }
+    pass(n, b"PMU, SPE, trace, AMU, RAS, LORegion, PAuth key and SVE accesses are UNDEFINED in the guest")
+}
+
+// ---- setway: data cache maintenance by set and way ----------------------------------------------------------------
+unsafe fn ph_setway() -> bool {
+    let n = b"setway";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(c) = setup(n, kvm, &blob::SETWAY) else { return false; };
+    // An UNDEF would send the guest to its empty vector and no report would come.
+    let Some(v) = expect_mmio(n, &c, b"report after DC CSW, CISW, ISW", MMIO_GPA, true, 4) else { return false; };
+    if !want(n, b"memory after the cache operations", v, 0x5a) { return false; }
+    pass(n, b"DC CSW, CISW and ISW run in the guest and its memory keeps its content")
+}
+
+// ---- vcpulate: vCPU ids the vGIC was not sized for ----------------------------------------------------------------
+unsafe fn ph_vcpulate() -> bool {
+    let n = b"vcpulate";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(c) = setup(n, kvm, &blob::MMIO) else { return false; };
+    let v2 = create_dev(c.vm, KVM_DEV_TYPE_ARM_VGIC_V3, KVM_CREATE_DEVICE_TEST).0 < 0;
+    // ids 0 and 5: two vCPUs, but the vGIC must cover id 5
+    let Some((v5, run5)) = vcpu_create(c.vm, 5, c.run_len, false) else { return fail(n, b"vcpu 5 create errno", errno() as u64); };
+    if !set_u64(v5, REG_PC, RAM_GPA) || !set_u64(v5, REG_PSTATE, PSTATE_EL1H) { return fail(n, b"vcpu 5 pc errno", errno() as u64); }
+    let mut cd = CreateDev { ty: if v2 { KVM_DEV_TYPE_ARM_VGIC_V2 } else { KVM_DEV_TYPE_ARM_VGIC_V3 }, fd: 0, flags: 0 };
+    if ioctl(c.vm, KVM_CREATE_DEVICE, &mut cd as *mut CreateDev) != 0 { return skip(n, b"no in-kernel vGIC on this host"); }
+    let g = cd.fd as c_int;
+    let ok = if v2 { dev_attr(g, 0, 0, 0x0800_0000, 8) && dev_attr(g, 0, 1, 0x0801_0000, 8) } else { dev_attr(g, 0, 2, 0x0800_0000, 8) && dev_attr(g, 0, 3, 0x080a_0000, 8) };
+    if !ok || !dev_attr(g, 4, 0, 0, 0) { return fail(n, b"vGIC setup errno", errno() as u64); }
+    let r = ioctl(c.vm, KVM_CREATE_VCPU, 1usize);
+    if r >= 0 || errno() != 16 { return fail(n, b"KVM_CREATE_VCPU after the vGIC INIT must be EBUSY, errno", if r >= 0 { 0 } else { errno() as u64 }); }
+    let c5 = Ctx { kvm, vm: c.vm, vcpu: v5, run: run5, ram: c.ram, run_len: c.run_len, ring: null_mut() };
+    if expect_mmio(n, &c5, b"vcpu 5", MMIO_GPA, true, 4).is_none() { return false; }
+    close(g); close(c.vm); close(kvm);
+    pass(n, b"vCPU 5 of a VM with vCPUs 0 and 5 runs with an in-kernel vGIC; a vCPU after the vGIC INIT is EBUSY")
+}
+
 // ---- s1ptwro: the guest's page tables live in a KVM_MEM_READONLY slot ---------------------------------------
 const MEM_READONLY: u32 = 2;
 
@@ -2184,6 +2326,55 @@ unsafe fn ph_s1ptwro() -> bool {
     let a = ph_s1ptwro_one(b"s1ptwro", false);
     let b = ph_s1ptwro_one(b"s1ptwro", true);
     a && b
+}
+
+// ---- mteslots: KVM_CAP_ARM_MTE while another thread unmaps slot memory -------------------------------------
+static mut SLOT_MEM: *mut c_void = null_mut();
+const SLOT_MEM_LEN: usize = 0x10_0000;
+extern "C" fn unmapper(_a: *mut c_void) -> *mut c_void {
+    unsafe {
+        while STOP.load(SeqCst) == 0 {
+            for off in (0..SLOT_MEM_LEN).step_by(0x4000) {
+                let p = SLOT_MEM.cast::<u8>().add(off);
+                p.write_volatile(1);
+                munmap(p.cast(), 0x1000);
+                mmap(p.cast(), 0x1000, 3, 0x32 /* PRIVATE | ANONYMOUS | FIXED */, -1, 0);
+            }
+        }
+    }
+    null_mut()
+}
+/// The unmap takes the address space, then the slot table; the capability check must not take them the other way round.
+/// A kernel with the wrong order hangs here (two CPUs).
+unsafe fn ph_mteslots() -> bool {
+    let n = b"mteslots";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    if ioctl(kvm, KVM_CHECK_EXTENSION, CAP_ARM_MTE) <= 0 { return skip(n, b"host has no MTE"); }
+    SLOT_MEM = mmap(null_mut(), SLOT_MEM_LEN, 3, 0x22, -1, 0);
+    if SLOT_MEM as isize == -1 { return fail(n, b"mmap errno", errno() as u64); }
+    STOP.store(0, SeqCst);
+    let mut th = 0usize;
+    if pthread_create(&mut th, null(), unmapper, null_mut()) != 0 { return fail(n, b"pthread_create", 0); }
+    let ok = (|| {
+        for _ in 0..200 {
+            let vm = ioctl(kvm, KVM_CREATE_VM, 0usize);
+            if vm < 0 { return fail(n, b"CREATE_VM errno", errno() as u64); }
+            for slot in 0..16u32 {
+                let rg = MemRegion { slot, flags: 0, gpa: 0x4000_0000 + slot as u64 * 0x1_0000, size: 0x1_0000, hva: SLOT_MEM as u64 + slot as u64 * 0x1_0000 };
+                if ioctl(vm, KVM_SET_USER_MEMORY_REGION, &rg as *const MemRegion) != 0 { return fail(n, b"SET_USER_MEMORY_REGION errno", errno() as u64); }
+            }
+            let cap = EnableCap { cap: CAP_ARM_MTE as u32, flags: 0, args: [0; 4], pad: [0; 64] };
+            if ioctl(vm, KVM_ENABLE_CAP, &cap as *const EnableCap) != 0 { return fail(n, b"ENABLE_CAP(ARM_MTE) errno", errno() as u64); }
+            close(vm);
+        }
+        true
+    })();
+    STOP.store(1, SeqCst);
+    pthread_join(th, null_mut());
+    munmap(SLOT_MEM, SLOT_MEM_LEN);
+    close(kvm);
+    ok && pass(n, b"KVM_CAP_ARM_MTE enabled 200 times while a thread unmaps and maps slot memory")
 }
 
 // ---- excmte: guest MTE (KVM_CAP_ARM_MTE) -------------------------------------------------------------------
@@ -2356,16 +2547,107 @@ unsafe fn ph_excmte() -> bool {
     pass(n, b"MTE guest: ID shows MTE, STG + matching access ok, mismatch = tag check fault (TCO set on entry), TCO suppresses, injected UNDEF sets TCO, GCR_EL1 switched, tags survive a same-frame re-pin and a host CoW break after fork; file-backed slot EINVAL; no-cap VM hides MTE; REG_LIST lists GCR/RGSR/TFSR/TFSRE0 and they round-trip; KVM_ARM_MTE_COPY_TAGS validates, round-trips and copies partially")
 }
 
+// ---- a memslot goes away while a vCPU waits for one of its pages (both architectures) -----------
+static PS_STOP: AtomicU64 = AtomicU64::new(0);
+static PS_BAD: AtomicU64 = AtomicU64::new(0);
+/// Run the vCPU until told to stop. Without a slot the guest's access is an MMIO exit: just run on.
+extern "C" fn pinslot_thread(_a: *mut c_void) -> *mut c_void {
+    unsafe {
+        while PS_STOP.load(SeqCst) == 0 {
+            let (rc, e) = vrun(RUN_VCPU.load(SeqCst) as c_int);
+            let ex = rd32(RUN_PTR.load(SeqCst) as *mut u8, 8 /* exit_reason */);
+            if !(rc == 0 && ex == 6 /* KVM_EXIT_MMIO */ || rc < 0 && e == EINTR) { PS_BAD.store(1 << 32 | (e as u64) << 16 | ex as u64, SeqCst); break; }
+        }
+        RUN_DONE.store(1, SeqCst);
+    }
+    null_mut()
+}
+unsafe fn ps_read(p: *const u8) -> u32 { coherent(p); (p as *const u32).read_volatile() }
+
+/// Every round gives the guest a page of a file that is not in memory, at guest address `gpa` in slot 1, and after 0 to 390 us
+/// another page instead. The guest stores to `gpa` all the time, so its vCPU often is asleep until the file page has been
+/// read. When the new slot is there, the stores must go to the new page, and none may reach the old one any more.
+unsafe fn pin_slot(n: &[u8], vm: c_int, vcpu: c_int, run: *mut u8, gpa: u64) -> bool {
+    const PASSES: usize = 5;
+    const SPOTS: usize = 8;
+    const STRIDE: usize = 64 * 4096; // further than the read-ahead
+    let fd = open(b"/root/kvmtest.pin\0".as_ptr(), 0x242 /* O_RDWR|O_CREAT|O_TRUNC */, 0o600 as c_int);
+    if fd < 0 { return skip(n, b"no file in /root"); }
+    unlink(b"/root/kvmtest.pin\0".as_ptr());
+    let zero = [0u8; 4096];
+    for _ in 0..SPOTS * STRIDE / 4096 { if write(fd, zero.as_ptr(), 4096) != 4096 { close(fd); return skip(n, b"no room for a file of 2 MiB in /root"); } }
+    let slot = |hva: *mut c_void, size: u64| ioctl(vm, KVM_SET_USER_MEMORY_REGION, &MemRegion { slot: 1, flags: 0, gpa, size, hva: hva as u64 } as *const MemRegion);
+    signal(SIGUSR1, on_usr1 as *const () as usize);
+    RUN_VCPU.store(vcpu as u64, SeqCst); RUN_PTR.store(run as u64, SeqCst);
+    RUN_DONE.store(0, SeqCst); PS_STOP.store(0, SeqCst); PS_BAD.store(0, SeqCst);
+    let mut th = 0usize;
+    if pthread_create(&mut th, null(), pinslot_thread, null_mut()) != 0 { return fail(n, b"pthread_create", 0); }
+    let mut why: Option<(&[u8], u64)> = None;
+    let mut early = 0u64;
+    'all: for pass in 0..PASSES {
+        // Clean page cache out: the file's pages come from the disk again.
+        fsync(fd);
+        let d = open(b"/proc/sys/vm/drop_caches\0".as_ptr(), 1);
+        if d >= 0 { write(d, b"1".as_ptr(), 1); close(d); }
+        for spot in 0..SPOTS {
+            let old = mmap(null_mut(), 4096, 3, 2 /* MAP_PRIVATE */, fd, (spot * STRIDE) as i64);
+            let new = mmap(null_mut(), 4096, 3, 0x22, -1, 0);
+            if old as isize == -1 || new as isize == -1 { why = Some((b"mmap errno", errno() as u64)); break 'all; }
+            if slot(old, 4096) != 0 { why = Some((b"slot on the file page, errno", errno() as u64)); break 'all; }
+            let end = now_ns() + (pass * SPOTS + spot) as u64 * 10_000;
+            while now_ns() < end { core::hint::spin_loop(); }
+            if slot(old, 0) != 0 || slot(new, 4096) != 0 { why = Some((b"slot change errno", errno() as u64)); break 'all; }
+            // The guest arrives at the new page and goes on storing there.
+            let first = ps_read(new as *const u8);
+            let t0 = now_ns();
+            while ps_read(new as *const u8) == first && PS_BAD.load(SeqCst) == 0 && now_ns() - t0 < 5_000_000_000 { usleep(100); }
+            if PS_BAD.load(SeqCst) != 0 { why = Some((b"KVM_RUN, errno << 16 | exit reason", PS_BAD.load(SeqCst) & 0xffff_ffff)); break 'all; }
+            if ps_read(new as *const u8) == first { why = Some((b"the guest does not store to the new page, round", (pass * SPOTS + spot) as u64)); break 'all; }
+            let a = ps_read(old as *const u8);
+            if a == 0 { early += 1; }
+            usleep(2000);
+            if ps_read(old as *const u8) != a { why = Some((b"the guest still stores to the page of the old slot, round", (pass * SPOTS + spot) as u64)); break 'all; }
+            if slot(new, 0) != 0 { why = Some((b"slot delete errno", errno() as u64)); break 'all; }
+            munmap(old, 4096); munmap(new, 4096);
+        }
+    }
+    PS_STOP.store(1, SeqCst);
+    let mut t = 0;
+    while RUN_DONE.load(SeqCst) == 0 && t < 3000 { pthread_kill(th, SIGUSR1); usleep(1000); t += 1; }
+    if RUN_DONE.load(SeqCst) == 0 { return fail(n, b"KVM_RUN does not come back", 0); }
+    pthread_join(th, null_mut());
+    close(fd);
+    if let Some((w, v)) = why { return fail(n, w, v); }
+    // The change after 0 us is always the first: at least that one.
+    if early == 0 { return fail(n, b"the guest had the file page before every change: nothing was tested", 0); }
+    Line::new().s(b"KVMTEST ").s(n).s(b" PASS 40 slot changes while a vCPU faults, in ").d(early).s(b" of them the old page had not come yet").flush(); PASS += 1;
+    true
+}
+
+unsafe fn ph_pinslot() -> bool {
+    let n = b"pinslot";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(c) = setup(n, kvm, &blob::COUNTER) else { return false; };
+    // Slot 0 ends before the page the guest counts in: that one is slot 1's.
+    for size in [0, 0x1000] {
+        let rg = MemRegion { slot: 0, flags: 0, gpa: RAM_GPA, size, hva: c.ram as u64 };
+        if ioctl(c.vm, KVM_SET_USER_MEMORY_REGION, &rg as *const MemRegion) != 0 { return fail(n, b"slot 0 errno", errno() as u64); }
+    }
+    pin_slot(n, c.vm, c.vcpu, c.run, RAM_GPA + 0x1000)
+}
+
 // ---- driver -----------------------------------------------------------------------------------
-const PHASES: [(&[u8], unsafe fn() -> bool); 36] = [
-    (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
+const PHASES: [(&[u8], unsafe fn() -> bool); 43] = [
+    (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"pinslot", ph_pinslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
     (b"mmio", ph_mmio), (b"psci", ph_psci), (b"wfi", ph_wfi), (b"sysoff", ph_sysoff),
     (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"smp", ph_smp),
     (b"vgicv2", ph_vgicv2), (b"sigstress", ph_sigstress), (b"unmap", ph_unmap), (b"forkvm", ph_forkvm), (b"irqfd", ph_irqfd), (b"its", ph_its), (b"itssave", ph_itssave), (b"itsinv", ph_itsinv), (b"itstrans", ph_itstrans), (b"itsstress", ph_itsstress),
     (b"excundef", ph_excundef), (b"excifetch", ph_excifetch),
     (b"dirtylog", ph_dirtylog), (b"dirtyupg", ph_dirtyupg), (b"dirtyring", ph_dirtyring), (b"dirtyringits", ph_dirtyringits),
     (b"vtimerimask", ph_vtimerimask), (b"vtimerrun", ph_vtimerrun), (b"vmid", ph_vmid), (b"sgi1r", ph_sgi1r), (b"s1ptwaf", ph_s1ptwaf), (b"s1ptwro", ph_s1ptwro),
-    (b"excmte", ph_excmte),
+    (b"s1ptwhd", ph_s1ptwhd), (b"asidvcpu", ph_asidvcpu), (b"hostregs", ph_hostregs), (b"vcpulate", ph_vcpulate), (b"setway", ph_setway),
+    (b"excmte", ph_excmte), (b"mteslots", ph_mteslots),
     (b"exitbench", ph_exitbench),
 ];
 

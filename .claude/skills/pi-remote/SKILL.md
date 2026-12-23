@@ -24,6 +24,11 @@ How it works
   entered with `kexec -l ... --reuse-cmdline; kexec -e` (firmware cmdline kept).
 - `kernel` is the rpi5 `target/final-aarch64/kernel-direct` ELF (not
   kernel.img); `pi-deploy` refuses an ELF whose lowest PT_LOAD is not 0x200000.
+- `pi-deploy` refuses, before it uploads anything, when the kernel needs login
+  ids and the Pi's `/bin/greetd` lacks the string `loginuid`: the desktop would
+  have no keyboard or mouse. Update the root first:
+  `./scripts/build-all.sh --arch aarch64 && python3 scripts/remote.py pi-sync`,
+  then build with `--rpi5` and deploy again.
 - Slots: `trial` = last deployed; `good` = promoted; `prev` = the good before.
   `pi-promote` only works while the running kernel was kexec'd from `trial`.
 - Recovery: power-cycle. The firmware boots the card's kernel.img (the
@@ -75,6 +80,13 @@ LeandrOS root.
 
 - Power cycle / plain `reboot` (either OS) / tryboot deadline / panic-watchdog
   reset -> firmware default = p3 = Linux.
+  This holds only while p1's `autoboot.txt` is intact. On the first Pi a plain
+  `reboot` came up in LeandrOS from both systems (2026-12-21), so name the
+  target: `reboot 3` for Linux. `remote.py pi-card status` prints what a plain
+  reboot boots (`autoboot.txt ... boot_partition=3`); "absent" explains it. If
+  it says 3 and a plain reboot still starts LeandrOS, look at
+  `[pifw] PM_RSTS=... boot-partition=` in that boot's dmesg: 1 = the request of
+  the last `reboot 1` was still in the register.
 - Linux -> LeandrOS: `sudo reboot 1` (one-shot boot partition request).
   Trial slot from Linux: `sudo reboot "1 tryboot"` (Linux needs the space form).
 - LeandrOS -> Linux: `reboot 3`; LeandrOS -> itself: `reboot 1`.

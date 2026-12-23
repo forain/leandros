@@ -1,7 +1,7 @@
 # lane/execfd — non-leader execve identity, group-kill stack ownership — 2026-09-18
 
-Machine: linux desktop 172.16.158.150, worktree
-`/run/media/forain/samsung970pro512/leandros-siblings/leandros-execfd`, x86_64/KVM.
+Machine: linux desktop 192.0.2.150, worktree
+`/mnt/disk/leandros-siblings/leandros-execfd`, x86_64/KVM.
 **aarch64 NOT verified (wrapped up early on orchestrator request; the aarch64
 kernel type-checks on the Mac).**
 

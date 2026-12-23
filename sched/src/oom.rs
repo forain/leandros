@@ -36,7 +36,7 @@ fn is_victim(pid: Pid) -> bool {
     VICTIMS.iter().any(|v| v.load(Ordering::Relaxed) == pid as u32)
 }
 
-struct Pick { pid: Pid, score: i64, anon: usize, file: usize, shmem: usize, adj: i32, vm: usize }
+struct Pick { pid: Pid, start: u64, score: i64, anon: usize, file: usize, shmem: usize, tables: usize, adj: i32, vm: usize }
 
 /// Process groups whose kill is held by a nofail scope that cannot end before memory comes: those with a task that waits in a
 /// scope with its pool empty, and the caller's own group when it is inside a scope. Killing one frees nothing now. A group whose
@@ -58,8 +58,11 @@ pub fn scoped_group_is_skipped() -> (bool, bool) {
     (g[..n].contains(&me), pick().map_or(true, |p| p.pid != me))
 }
 
-fn pick() -> Option<Pick> {
-    let total = mm::buddy::total_pages() as i64;
+fn pick() -> Option<Pick> { pick_in(None) }
+
+/// `within`: only processes of this cgroup and those below it, against its limit instead of all memory.
+fn pick_in(within: Option<crate::cgroup::CgId>) -> Option<Pick> {
+    let total = match within { Some(cg) => mm::memcg::max(cg).min(mm::buddy::total_pages()), None => mm::buddy::total_pages() } as i64;
     let mut best: Option<Pick> = None;
     let (held, nheld) = held_groups();
     let mut from: Pid = 2; // pid 1 is never a candidate
@@ -69,19 +72,24 @@ fn pick() -> Option<Pick> {
         if n == 0 { break; }
         for &pid in &buf[..n] {
             if is_victim(pid) || held[..nheld].contains(&pid) { continue; }
-            let adj = {
+            let (adj, start) = {
                 let rq = crate::RUN_QUEUE.lock();
                 match rq.find_pid(pid) {
-                    Some(t) if !t.kthread && t.state != crate::task::TaskState::Zombie => t.oom_score_adj,
+                    Some(t) if !t.kthread && t.state != crate::task::TaskState::Zombie
+                        && within.map_or(true, |cg| crate::cgroup::in_subtree(t.cgroup, cg)) => (t.oom_score_adj, t.start_ns),
                     _ => continue,
                 }
             };
             if adj <= -1000 { continue; }
             let (c, threads) = match crate::proc_mem_of(pid) { Some(x) => x, None => continue };
             let kstack = threads as i64 * (crate::KERNEL_STACK_SIZE / mm::buddy::PAGE_SIZE) as i64;
-            let score = (c.rss_anon + c.rss_file + c.rss_shmem) as i64 + kstack + adj as i64 * total / 1000;
+            // What the kernel holds for the mappings, as Linux's oom_badness() adds mm_pgtables_bytes(). A cgroup is charged
+            // for user pages alone, so there it does not count: ending the owner would not bring the group below its limit.
+            let tables = crate::proc_page_tables(pid);
+            let kernel = if within.is_none() { (c.lists + tables) as i64 + kstack } else { 0 };
+            let score = (c.rss_anon + c.rss_file + c.rss_shmem) as i64 + kernel + adj as i64 * total / 1000;
             if best.as_ref().map_or(true, |b| score > b.score) {
-                best = Some(Pick { pid, score, anon: c.rss_anon, file: c.rss_file, shmem: c.rss_shmem, adj, vm: c.size });
+                best = Some(Pick { pid, start, score, anon: c.rss_anon, file: c.rss_file, shmem: c.rss_shmem, tables, adj, vm: c.size });
             }
         }
         from = buf[n - 1] + 1;
@@ -97,28 +105,38 @@ fn putn(mut v: u64) {
     put(&d[i..]);
 }
 
-fn kill(v: &Pick) {
+fn log_kill(what: &[u8], v: &Pick) {
     let mut name = [0u8; 32];
     let nl = crate::exe_basename(v.pid, &mut name).unwrap_or(0).min(name.len());
-    put(b"Out of memory: Killed process "); putn(v.pid as u64);
+    put(what); put(b": Killed process "); putn(v.pid as u64);
     put(b" ("); put(&name[..nl]);
     put(b") total-vm:"); putn((v.vm * 4) as u64);
     put(b"kB, anon-rss:"); putn((v.anon * 4) as u64);
     put(b"kB, file-rss:"); putn((v.file * 4) as u64);
     put(b"kB, shmem-rss:"); putn((v.shmem * 4) as u64);
+    put(b"kB, pgtables:"); putn((v.tables * 4) as u64);
     put(b"kB, oom_score_adj:");
     if v.adj < 0 { put(b"-"); }
     putn(v.adj.unsigned_abs() as u64);
     put(b"\n");
+}
+
+fn kill(v: &Pick) {
+    log_kill(b"Out of memory", v);
     let slot = NEXT.fetch_add(1, Ordering::Relaxed) % RECENT;
     VICTIMS[slot].store(v.pid as u32, Ordering::Relaxed);
     KILLS.fetch_add(1, Ordering::Relaxed);
-    KILLED_PAGES.fetch_add(v.anon + v.file + v.shmem, Ordering::Relaxed);
+    KILLED_PAGES.fetch_add(v.anon + v.file + v.shmem + v.tables, Ordering::Relaxed);
     PENDING.store(v.pid as u32, Ordering::Relaxed);
     PENDING_NS.store(unsafe { crate::arch_monotonic_ns() }, Ordering::Relaxed);
     PROG_FREE.store(mm::buddy::free_pages(), Ordering::Relaxed);
     PROG_NS.store(unsafe { crate::arch_monotonic_ns() }, Ordering::Relaxed);
-    crate::deliver_signal_process(v.pid, 9, crate::task::SigInfo::KERNEL);
+    if crate::deliver_signal_to(v.pid, v.start, 9, crate::task::SigInfo::KERNEL) != 0 {
+        // It ended by itself; its number may already be another process's, which is no victim and gives no memory back.
+        let p = v.pid as u32;
+        let _ = VICTIMS[slot].compare_exchange(p, 0, Ordering::Relaxed, Ordering::Relaxed);
+        let _ = PENDING.compare_exchange(p, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
 }
 
 /// Free pages when the victim last made progress, and when that was (its teardown returns frames gradually).
@@ -134,6 +152,47 @@ static SELF_HELD_LOGGED: AtomicBool = AtomicBool::new(false);
 /// One task at a time judges victims; the others wait for its verdict instead of each killing one more.
 static PICKING: AtomicBool = AtomicBool::new(false);
 
+/// What the last victim's state says, `age` ns after its kill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Judge {
+    /// It is the task that asks, inside a nofail scope: it cannot die before it gets memory. Judge another one.
+    SelfHeld,
+    /// It still has its address space and its time is not up: wait for it.
+    Wait,
+    /// Its address space is closed and the frames are on the way, or it is another process that needs longer than its time to get
+    /// there: wait while free memory grows.
+    Settle,
+    /// Nothing more to expect from it.
+    Over,
+}
+
+/// `gone`: the victim's address space is closed. `own`: the victim is the caller's group. `scoped`: the caller is in a nofail scope.
+fn judge(gone: bool, own: bool, scoped: bool, age: u64) -> Judge {
+    if gone { return if age < 2 * GRACE_NS { Judge::Settle } else { Judge::Over }; }
+    if own && scoped && age >= SELF_GRACE_NS { return Judge::SelfHeld; }
+    if age < if own { SELF_GRACE_NS } else { GRACE_NS } { return Judge::Wait; }
+    if !own && age < 2 * GRACE_NS { Judge::Settle } else { Judge::Over }
+}
+
+/// Self test (kernel tests): a condemned task that waits for memory inside a nofail scope is given up after `SELF_GRACE_NS`, and
+/// only then and only there. Such a kill needs another task that judges while the scope is only passing by, so it cannot be
+/// provoked on demand; the decision and what follows it (`held_groups`: `pick` skips the group) are tested apart. The names of
+/// the wrong cases.
+pub fn self_held_failures() -> alloc::vec::Vec<&'static str> {
+    let (s, g) = (SELF_GRACE_NS, GRACE_NS);
+    [
+        ("own victim in a scope, grace not over", judge(false, true, true, s - 1) == Judge::Wait),
+        ("own victim in a scope, grace over", judge(false, true, true, s) == Judge::SelfHeld),
+        ("own victim in a scope, long after", judge(false, true, true, 100 * g) == Judge::SelfHeld),
+        ("own victim outside a scope", judge(false, true, false, s) == Judge::Over),
+        ("foreign victim, asked from a scope", judge(false, false, true, s) == Judge::Wait),
+        ("foreign victim, grace over", judge(false, false, true, g) == Judge::Settle),
+        ("foreign victim, twice the grace over", judge(false, false, true, 2 * g) == Judge::Over),
+        ("teardown under way", judge(true, true, true, s) == Judge::Settle),
+        ("teardown over", judge(true, false, false, 2 * g) == Judge::Over),
+    ].iter().filter(|c| !c.1).map(|c| c.0).collect()
+}
+
 /// Is the last victim still expected to give memory back?
 fn victim_pending(me: Pid) -> bool {
     let p = PENDING.load(Ordering::Relaxed);
@@ -141,7 +200,9 @@ fn victim_pending(me: Pid) -> bool {
     let now = unsafe { crate::arch_monotonic_ns() };
     let age = now.saturating_sub(PENDING_NS.load(Ordering::Relaxed));
     let gone = crate::proc_mem_of(p as Pid).is_none();
-    if !gone && p as Pid == me && age >= SELF_GRACE_NS && mm::slab::nofail::in_scope() {
+    let own = p as Pid == me;
+    let v = judge(gone, own, own && mm::slab::nofail::in_scope(), age);
+    if v == Judge::SelfHeld {
         // The victim is the task that waits for memory inside a nofail scope: its kill is held until the scope ends, which needs
         // memory. Give the victim up (it stays condemned) and judge again: pick() skips groups stuck in a scope (`held_groups`), so
         // another process is chosen, or nothing is left and the allocator panics ("nofail pool empty") instead of waiting forever.
@@ -151,8 +212,8 @@ fn victim_pending(me: Pid) -> bool {
         let _ = PENDING.compare_exchange(p, 0, Ordering::Relaxed, Ordering::Relaxed);
         return false;
     }
-    if !gone && age < if p as Pid == me { SELF_GRACE_NS } else { GRACE_NS } { return true; }
-    if (gone || p as Pid != me) && age < 2 * GRACE_NS {
+    if v == Judge::Wait { return true; }
+    if v == Judge::Settle {
         // "No address space" is the start of the teardown, not its end: judging the next process here killed
         // a login shell 4 ms after the 800 MiB hog (kheap_pressure, aarch64). A victim with many threads may
         // need longer than the grace to get there: as long as memory comes back nobody else is judged.
@@ -171,6 +232,71 @@ fn victim_pending(me: Pid) -> bool {
     false
 }
 
+/// Changed file data is written back before a process is ended for memory: written pages are clean, and the next reclaim takes
+/// them. The kernel threads that write back (`kernel::fstype`) register here; `step` asks them for a round and lets its
+/// caller try again until a round found nothing more to write, one took too long, or the whole took [`LIMIT_NS`].
+pub mod wb {
+    use super::*;
+    use crate::ksync::KCompletion;
+
+    pub const FLUSHERS: usize = 2;
+    /// A round not finished after this is not waited for: the disk or a FUSE daemon is stuck, or itself waits for memory.
+    const ROUND_NS: u64 = 1_000_000_000;
+    /// Well below the 5 s after which a write without memory gives up (`OomWait`): a victim must still be chosen in that time.
+    const LIMIT_NS: u64 = 2_000_000_000;
+    /// Shortages this far apart have nothing to do with each other.
+    const GAP_NS: u64 = 1_000_000_000;
+
+    static KICK: [KCompletion; FLUSHERS] = [const { KCompletion::new() }; FLUSHERS];
+    static HERE: [AtomicBool; FLUSHERS] = [const { AtomicBool::new(false) }; FLUSHERS];
+    /// Number of the last round asked for, and of the last one each thread has finished.
+    static WANT: AtomicU64 = AtomicU64::new(0);
+    static DONE: [AtomicU64; FLUSHERS] = [const { AtomicU64::new(0) }; FLUSHERS];
+    /// Pages written in the current round; of all rounds since boot.
+    static WROTE: AtomicUsize = AtomicUsize::new(0);
+    static TOTAL: AtomicUsize = AtomicUsize::new(0);
+    static START_NS: AtomicU64 = AtomicU64::new(0);
+    static LAST_NS: AtomicU64 = AtomicU64::new(0);
+    static ROUND_START_NS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn rounds() -> u64 { WANT.load(Ordering::Relaxed) }
+    pub fn pages() -> usize { TOTAL.load(Ordering::Relaxed) }
+
+    /// Flusher thread `i`: sleep up to `ns`. True: write back now, everything that is dirty, then call [`served`] with the number.
+    pub fn sleep(i: usize, ns: u64) -> Option<u64> {
+        HERE[i].store(true, Ordering::Release);
+        let want = || Some(WANT.load(Ordering::Acquire)).filter(|&w| w != DONE[i].load(Ordering::Relaxed));
+        if let Some(w) = want() { return Some(w); }
+        KICK[i].wait_timeout(ns);
+        want()
+    }
+
+    pub fn served(i: usize, round: u64, pages: usize) {
+        WROTE.fetch_add(pages, Ordering::AcqRel);
+        TOTAL.fetch_add(pages, Ordering::Relaxed);
+        DONE[i].store(round, Ordering::Release);
+    }
+
+    /// Called by one judge at a time (`PICKING`). True: a round runs or was just asked for, do not end anything yet.
+    pub(super) fn first() -> bool {
+        if mm::pagecache::dirty_pages() == 0 || !HERE.iter().any(|h| h.load(Ordering::Acquire)) { return false; }
+        let now = unsafe { crate::arch_monotonic_ns() };
+        let fresh = now.saturating_sub(LAST_NS.swap(now, Ordering::Relaxed)) > GAP_NS;
+        if fresh { START_NS.store(now, Ordering::Relaxed); }
+        if now.saturating_sub(START_NS.load(Ordering::Relaxed)) > LIMIT_NS { return false; }
+        let want = WANT.load(Ordering::Acquire);
+        let busy = (0..FLUSHERS).any(|i| HERE[i].load(Ordering::Acquire) && DONE[i].load(Ordering::Acquire) < want);
+        if busy { return now.saturating_sub(ROUND_START_NS.load(Ordering::Relaxed)) < ROUND_NS; }
+        // tmpfs pages count as dirty and nobody can write them: a round without a page ends it.
+        if !fresh && WROTE.load(Ordering::Acquire) == 0 { return false; }
+        WROTE.store(0, Ordering::Release);
+        ROUND_START_NS.store(now, Ordering::Relaxed);
+        WANT.store(want + 1, Ordering::Release);
+        for (i, k) in KICK.iter().enumerate() { if HERE[i].load(Ordering::Acquire) { k.complete(); } }
+        true
+    }
+}
+
 /// One step of the OOM policy: false only when nothing can be killed. `order`: the failed kernel allocation. `frag`: judge although
 /// frames are not short (they are too fragmented for that order). The limit of that wait starts again at every kill, whoever caused
 /// it: the memory just freed gets the same time to give a block before one more process dies.
@@ -183,7 +309,8 @@ fn step(order: Option<usize>, frag: bool) -> bool {
     // The judge may park on a foreign address space: a group kill must not reap it with the flag set.
     crate::ksync::must_finish_begin();
     let r = if PICKING.swap(true, Ordering::Acquire) { true } else {
-        let r = if back() || victim_pending(me) { true } else {
+        // Unmapped memory may only be waiting for a TLB flush: nobody has to die for that. Nor for what can be written back.
+        let r = if back() || victim_pending(me) || { mm::buddy::drain_parked(); back() } || (!frag && wb::first()) { true } else {
             match pick() {
                 Some(v) => {
                     if let Some(o) = order {
@@ -211,6 +338,104 @@ pub fn on_fault_oom() -> bool {
     if !step(None, false) { return false; }
     crate::yield_now("oom: waiting for the victim");
     true
+}
+
+/// The last victim in a cgroup at its memory limit, and when it was chosen.
+static CG_VICTIM: [AtomicU32; crate::cgroup::CG_MAX] = [const { AtomicU32::new(0) }; crate::cgroup::CG_MAX];
+static CG_VICTIM_NS: [AtomicU64; crate::cgroup::CG_MAX] = [const { AtomicU64::new(0) }; crate::cgroup::CG_MAX];
+
+/// The limit of cgroup `cg` refused the running task a page: end a process of that cgroup, or wait for the one chosen before.
+/// Returns true when the access should be retried, false when nothing in it can be killed.
+pub fn on_memcg_oom(cg: crate::cgroup::CgId) -> bool {
+    let r = memcg_step(cg);
+    if r { crate::yield_now("memcg: waiting for the victim"); }
+    r
+}
+
+/// One step towards `cg` being below its limit: true when it is, or when a victim is on its way out or was just chosen.
+pub fn memcg_step(cg: crate::cgroup::CgId) -> bool {
+    let i = cg as usize % crate::cgroup::CG_MAX;
+    // A task on its way out may pass the limit (`memcg::Hooks::dying`), so a victim that waits here itself does not wait long.
+    if !mm::memcg::full(cg) || crate::signal::fatal_signal_pending() { return true; }
+    let now = unsafe { crate::arch_monotonic_ns() };
+    let v = CG_VICTIM[i].load(Ordering::Relaxed);
+    if v != 0 {
+        let age = now.saturating_sub(CG_VICTIM_NS[i].load(Ordering::Relaxed));
+        // Its pages come back a little after its address space is gone.
+        if age < if crate::proc_mem_of(v as Pid).is_some() { GRACE_NS } else { SETTLE_NS } { return true; }
+    }
+    // First, as in `step`: a group kill between the two would leave the flag set for good.
+    crate::ksync::must_finish_begin();
+    if PICKING.swap(true, Ordering::Acquire) { crate::ksync::must_finish_end(); return true; }
+    mm::memcg::count(cg, mm::memcg::EV_OOM);
+    let r = match pick_in(Some(cg)) {
+        Some(v) => {
+            log_kill(b"Memory cgroup out of memory", &v);
+            CG_VICTIM[i].store(v.pid as u32, Ordering::Relaxed);
+            CG_VICTIM_NS[i].store(now, Ordering::Relaxed);
+            let own = crate::cgroup::cg_of(v.pid as u32);
+            let mut n = 0u32;
+            if let Some(g) = crate::cgroup::oom_group_of(own, cg) {
+                let (mut ids, mut after) = ([0u32; 64], 0);
+                loop {
+                    let k = crate::cgroup::next_tgids_below(g, after, &mut ids);
+                    if k == 0 { break; }
+                    for &t in &ids[..k] {
+                        if t == v.pid as u32 || adj_of(t as Pid) <= -1000 { continue; }
+                        crate::deliver_signal_process(t as Pid, 9, crate::task::SigInfo::KERNEL);
+                        n += 1;
+                    }
+                    after = ids[k - 1];
+                }
+            }
+            crate::deliver_signal_process(v.pid, 9, crate::task::SigInfo::KERNEL);
+            for _ in 0..=n { mm::memcg::count(own, mm::memcg::EV_OOM_KILL); }
+            true
+        }
+        None => false,
+    };
+    PICKING.store(false, Ordering::Release);
+    crate::ksync::must_finish_end();
+    r
+}
+
+fn adj_of(pid: Pid) -> i32 { crate::RUN_QUEUE.lock().find_pid(pid).map_or(0, |t| t.oom_score_adj) }
+
+/// `kalloc.kill=1`: see [`kill_current_for_kalloc`].
+static KALLOC_KILL: AtomicBool = AtomicBool::new(false);
+static KALLOC_KILLS: AtomicUsize = AtomicUsize::new(0);
+pub fn set_kalloc_kill(on: bool) { KALLOC_KILL.store(on, Ordering::Relaxed); }
+pub fn kalloc_kill_on() -> bool { KALLOC_KILL.load(Ordering::Relaxed) }
+/// Processes ended because a kernel allocation that has no error path failed (since boot).
+pub fn kalloc_kills() -> usize { KALLOC_KILLS.load(Ordering::Relaxed) }
+
+/// Last resort for a failed allocation whose caller cannot take an error (called by the panic handler, before it does
+/// anything else): end the current process instead of the machine. Returns when that is not safe, and the panic goes on.
+///
+/// The frames of the system call are abandoned, not unwound: what they own is never freed and what they were changing stays
+/// half changed. So it is done only for a user process that holds no lock of any kind (a spin lock, an address space's busy flag,
+/// a sleeping lock: `current_klocks`), never for pid 1, a kernel thread or a task already on its way out.
+/// Off by default: a leaked reference can keep a file or a mount busy until the next boot.
+#[cold]
+pub fn kill_current_for_kalloc() {
+    if !kalloc_kill_on() { return; }
+    // First the test that takes no lock: with it passed, `RUN_QUEUE` is not held here.
+    if !crate::irqctx::can_sleep() || crate::kalloc_wait_forbidden_reason().is_some() { return; }
+    let pid = crate::current_pid();
+    if crate::ksync::current_klocks() != 0 { return; }
+    let tgid = {
+        let rq = crate::RUN_QUEUE.lock();
+        match rq.find_pid(pid) {
+            Some(t) if !t.kthread && t.tgid > 1 && !t.group_killed && t.state != crate::task::TaskState::Zombie => t.tgid,
+            _ => return,
+        }
+    };
+    let mut name = [0u8; 32];
+    let nl = crate::exe_basename(tgid, &mut name).unwrap_or(0).min(name.len());
+    KALLOC_KILLS.fetch_add(1, Ordering::Relaxed);
+    put(b"kalloc: an allocation without an error path failed: killed process "); putn(tgid as u64);
+    put(b" ("); put(&name[..nl]); put(b"); what its system call held is lost\n");
+    crate::exit_group_signal(9)
 }
 
 /// Kernel heap allocation of `order` failed in a sleepable context (mm slab slow path, lane kallocpol).

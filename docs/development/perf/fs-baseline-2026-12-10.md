@@ -1,5 +1,7 @@
 # File-system perf baseline, 2026-12-10 (lane fsquiet2)
 
+> **Historical numbers** (2026-12-10). Taken before f2fs moved to fscore for good and before the fast stat, open and write paths.
+
 Quiet-host re-take of `fs-baseline-2026-12-08.md` on main 766ad527 (fsquick + pathframe, memfs tmpfs, f2fs on fscore behind `fscore.fs=f2fs` default OFF, sysfs on synth).
 
 ## Method
