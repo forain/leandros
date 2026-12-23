@@ -1549,11 +1549,6 @@ pub fn flags_by_id(id: u32) -> Option<u8> {
     MREFS.lock().iter().find(|d| d.0 == id).and_then(|d| d.2)
 }
 
-/// What the alias mount with identity `id` shows (its backing path).
-pub fn source_by_id(id: u32) -> Option<Vec<u8>> {
-    ALIASES.lock().iter().find(|a| a.gen == id).map(|a| a.source.to_vec())
-}
-
 /// May a set-ID program run from the ns-0 mount with identity `id` (an alias mount made to honour them, or a self bind)?
 /// Not once the mount is gone.
 pub fn suid_by_id(id: u32) -> bool {

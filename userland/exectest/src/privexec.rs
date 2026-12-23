@@ -8,9 +8,10 @@
 //!  c. MS_NOSUID / MS_NOEXEC hold when the path reaches the file through a symlink (file or directory component).
 //!  d. no descriptor of the kernel's exec open leaks into the new image.
 //!  e. a symlink flipped between a plain image and a set-uid one never runs the plain image with euid 0.
-//!  f. a sibling thread that dup2()s a readable-but-not-executable set-uid file onto the exec open's slot never gets
-//!     it run with the owner's ids.
+//!  f. a sibling thread that dup2()s a readable-but-not-executable set-uid file onto the lowest free descriptor never
+//!     gets it run.
 //!  g. errno: exec of a directory is EACCES, of a symlink loop ELOOP, of a file open for writing ETXTBSY.
+//!  h. a link leads into a tmpfs instance and through a read-only bind mount, and their noexec / read-only flags hold.
 
 use super::*;
 
@@ -28,6 +29,10 @@ const PTRACE_ATTACH: c_long = 16;
 const PTRACE_DETACH: c_long = 17;
 const MS_NOSUID: u64 = 2;
 const MS_NOEXEC: u64 = 8;
+const MS_RDONLY: u64 = 1;
+const MS_REMOUNT: u64 = 32;
+const MS_BIND: u64 = 4096;
+const EROFS: c_int = 30;
 const ETXTBSY: c_int = 26;
 
 /// Patched to '1' in the "plain" copy of test e; volatile reads keep it from being folded.
@@ -255,7 +260,8 @@ unsafe fn test_mount_flags_via_links() -> c_int {
         };
         if mr != 0 {
             write(1, nm.as_ptr(), nm.len());
-            puts(b": SKIP (cannot mount)\0".as_ptr());
+            puts(b": FAIL (cannot mount)\0".as_ptr());
+            f += 1;
             continue;
         }
         let staged = !tmpfs || stage_copy(bin, 0o755, false);
@@ -265,7 +271,8 @@ unsafe fn test_mount_flags_via_links() -> c_int {
         else if run_as_user(bin, b"--euid0\0", nothing) != Some(want) {
             // The flag itself is not applied on this mount: the link cases would prove nothing.
             write(1, nm.as_ptr(), nm.len());
-            puts(b": SKIP (flag not applied to the mount)\0".as_ptr());
+            puts(b": FAIL (flag not applied to the mount)\0".as_ptr());
+            f += 1;
         } else {
             for (i, p) in [flink.as_slice(), via_d].iter().enumerate() {
                 let mut name = [0u8; 40];
@@ -332,7 +339,7 @@ unsafe fn test_flip_race() -> c_int {
     (!report(b"flip_plain_never_setuid\0", bad == 0 && runs > 0)) as c_int
 }
 
-// ── f. sibling dup2 onto the exec open's slot ───────────────────────────────
+// ── f. sibling dup2 onto the lowest free descriptor ─────────────────────────
 
 static mut DUP_SRC: c_int = -1;
 static mut DUP_SLOT: c_int = -1;
@@ -344,7 +351,7 @@ unsafe fn dup_race_pre() {
     DUP_SRC = open(b"/tmp/.privexec-nx\0".as_ptr(), O_RDONLY);
     if DUP_SRC < 0 { _exit(249); }
     for fd in 3..64 { if fd != DUP_SRC { close(fd); } }
-    // The exec open takes the lowest free slot.
+    // The slot an open would take: the exec's own open once did.
     DUP_SLOT = if DUP_SRC == 3 { 4 } else { 3 };
     let mut t = 0usize;
     if pthread_create(&mut t, core::ptr::null(), dup_spinner, core::ptr::null_mut()) != 0 { _exit(248); }
@@ -368,10 +375,9 @@ unsafe fn test_dup2_race() -> c_int {
     let mut l = *b"  dup2 race: bad 000 (euid 0: 000), clean runs 000\0";
     for (o, v) in [(17usize, bad), (30, root), (47, runs)] { l[o] = b'0' + (v / 100 % 10) as u8; l[o + 1] = b'0' + (v / 10 % 10) as u8; l[o + 2] = b'0' + (v % 10) as u8; }
     puts(l.as_ptr());
-    // Counted: the swapped-in image never gets the owner's ids (it did 109/200 times before the fix). Reported
-    // only: an unprivileged run of it, through the probe-less fallback that reads the path through the shared table.
-    if bad > root { puts(b"  dup2 race: INFO swapped image ran unprivileged (probe-less fallback)\0".as_ptr()); }
-    (!report(b"dup2_swap_never_setuid\0", root == 0 && runs > 0)) as c_int
+    let a = report(b"dup2_swap_never_setuid\0", root == 0 && runs > 0);
+    let b = report(b"dup2_swap_never_runs\0", bad == 0 && runs > 0);
+    (!a) as c_int + (!b) as c_int
 }
 
 // ── g. errno ─────────────────────────────────────────────────────────────────
@@ -382,20 +388,82 @@ unsafe fn test_errnos() -> c_int {
     let l = b"/tmp/.privexec-loop\0";
     unlink(l.as_ptr());
     symlink(l.as_ptr(), l.as_ptr());
-    // Reported, not counted: the loop is reported as ENOENT by the path resolution, before the exec open.
-    if run_as_user(l, b"--exit0\0", nothing) == Some(ELOOP) { report(b"exec_symlink_loop_eloop\0", true); }
-    else { puts(b"exec_symlink_loop_eloop: INFO (not ELOOP)\0".as_ptr()); }
+    if !expect(b"exec_symlink_loop_eloop\0", run_as_user(l, b"--exit0\0", nothing), ELOOP) { f += 1; }
     unlink(l.as_ptr());
-    let p = b"/tmp/.privexec-txt\0";
-    if stage_copy(p, 0o755, false) {
+    // tmpfs, and the file system of /home.
+    let home = b"/home/.privexec-txt\0";
+    for (p, busy, after) in [
+        (b"/tmp/.privexec-txt\0".as_slice(), b"exec_open_for_write_etxtbsy\0".as_slice(), b"exec_after_write_close\0".as_slice()),
+        (home.as_slice(), b"exec_open_for_write_etxtbsy_home\0".as_slice(), b"exec_after_write_close_home\0".as_slice()),
+    ] {
+        if !stage_copy(p, 0o755, false) { f += 1; fail_at(b"exec_etxtbsy_stage\0", 1); continue; }
+        // A second reader does not count, a writer does.
+        let r = open(p.as_ptr(), O_RDONLY);
         let w = open(p.as_ptr(), O_WRONLY);
-        let got = run_as_user(p, b"--exit0\0", nothing);
+        if !expect(busy, run_as_user(p, b"--exit0\0", nothing), ETXTBSY) { f += 1; }
         if w >= 0 { close(w); }
-        // ETXTBSY is reported, not counted (deny-write on exec images is a separate item).
-        if got == Some(ETXTBSY) { report(b"exec_open_for_write_etxtbsy\0", true); }
-        else { puts(b"exec_open_for_write_etxtbsy: INFO (no ETXTBSY)\0".as_ptr()); }
+        if !expect(after, run_as_user(p, b"--exit0\0", nothing), 0) { f += 1; }
+        if r >= 0 { close(r); }
         unlink(p.as_ptr());
     }
+    f
+}
+
+// ── h. links into mounts ─────────────────────────────────────────────────────
+
+unsafe fn test_links_into_mounts() -> c_int {
+    let mut f = 0;
+    let m = b"/mnt/.privexec-m\0";
+    let bin = b"/mnt/.privexec-m/x\0";
+    let src = b"/tmp/.privexec-bsrc\0";
+    let flink = b"/tmp/.privexec-flink\0";
+    let dlink = b"/tmp/.privexec-dlink\0";
+    let hlink = b"/home/.privexec-flink\0";
+    let via_d = b"/tmp/.privexec-dlink/x\0";
+    for l in [flink.as_slice(), dlink, hlink] { unlink(l.as_ptr()); }
+    symlink(bin.as_ptr(), flink.as_ptr());
+    symlink(m.as_ptr(), dlink.as_ptr());
+    symlink(bin.as_ptr(), hlink.as_ptr());
+    mkdir(m.as_ptr(), 0o755);
+    let names: [[&[u8]; 3]; 2] = [
+        [b"tmpfs_mount_via_filelink\0", b"tmpfs_mount_via_dirlink\0", b"tmpfs_mount_via_home_link\0"],
+        [b"tmpfs_mount_noexec_via_filelink\0", b"tmpfs_mount_noexec_via_dirlink\0", b"tmpfs_mount_noexec_via_home_link\0"],
+    ];
+    for (i, flags) in [0, MS_NOEXEC].into_iter().enumerate() {
+        if mount(b"tmpfs\0".as_ptr(), m.as_ptr(), b"tmpfs\0".as_ptr(), flags, core::ptr::null()) != 0 {
+            f += 1; fail_at(b"tmpfs_mount\0", 1); continue;
+        }
+        chmod(m.as_ptr(), 0o755);
+        if !stage_copy(bin, 0o755, false) { f += 1; fail_at(b"tmpfs_mount_stage\0", 1); }
+        else {
+            let want = if flags == 0 { 0 } else { EACCES };
+            for (p, name) in [flink.as_slice(), via_d, hlink].iter().zip(names[i]) {
+                if !expect(name, run_as_user(p, b"--exit0\0", nothing), want) { f += 1; }
+            }
+        }
+        unlink(bin.as_ptr());
+        umount(m.as_ptr());
+    }
+    // A read-only bind mount: neither a write open nor a chmod gets past it through a link.
+    mkdir(src.as_ptr(), 0o755);
+    let sbin = b"/tmp/.privexec-bsrc/x\0";
+    if !stage_copy(sbin, 0o755, false)
+        || mount(src.as_ptr(), m.as_ptr(), core::ptr::null(), MS_BIND, core::ptr::null()) != 0
+        || mount(core::ptr::null(), m.as_ptr(), core::ptr::null(), MS_BIND | MS_REMOUNT | MS_RDONLY, core::ptr::null()) != 0 {
+        f += 1; fail_at(b"ro_bind_mount\0", 1);
+    } else {
+        for (p, name) in [(flink.as_slice(), b"ro_bind_via_filelink\0".as_slice()), (via_d, b"ro_bind_via_dirlink\0"), (hlink, b"ro_bind_via_home_link\0")] {
+            let fd = open(p.as_ptr(), O_WRONLY);
+            let e = if fd < 0 { *__errno_location() } else { close(fd); 0 };
+            if !expect(name, Some(e), EROFS) { f += 1; }
+        }
+        let e = if chmod(flink.as_ptr(), 0o700) != 0 { *__errno_location() } else { 0 };
+        if !expect(b"ro_bind_chmod_via_link\0", Some(e), EROFS) { f += 1; }
+        if !expect(b"ro_bind_exec_via_link\0", run_as_user(flink, b"--exit0\0", nothing), 0) { f += 1; }
+    }
+    umount(m.as_ptr());
+    unlink(sbin.as_ptr()); rmdir(src.as_ptr()); rmdir(m.as_ptr());
+    for l in [flink.as_slice(), dlink, hlink] { unlink(l.as_ptr()); }
     f
 }
 
@@ -411,5 +479,6 @@ pub unsafe fn run_all() -> c_int {
     f += test_flip_race();
     f += test_dup2_race();
     f += test_errnos();
+    f += test_links_into_mounts();
     f
 }
