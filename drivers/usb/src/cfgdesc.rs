@@ -212,3 +212,41 @@ pub fn clean(raw: &[u8], speed: Speed) -> Option<Vec<u8>> {
     out[4] = nums.len() as u8;
     Some(out)
 }
+
+/// One endpoint descriptor of an interface alternate setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EpDesc { pub addr: u8, pub attr: u8, pub mps: u16, pub interval: u8, pub burst: u8 }
+
+/// The endpoints of interface `iface` in a configuration descriptor: of alternate setting `alt`, or of
+/// all its settings (`None`).
+pub fn scan_eps(cfg: &[u8], iface: u8, alt: Option<u8>) -> Vec<EpDesc> {
+    let mut out: Vec<EpDesc> = Vec::new();
+    let (mut i, mut inside) = (0usize, false);
+    while i + 2 <= cfg.len() {
+        let len = cfg[i] as usize;
+        if len < 2 || i + len > cfg.len() { break; }
+        let d = &cfg[i..i + len];
+        match d[1] {
+            0x04 if len >= 9 => inside = d[2] == iface && alt.map_or(true, |a| d[3] == a),
+            0x05 if inside && len >= 7 => out.push(EpDesc {
+                addr: d[2], attr: d[3], mps: u16::from_le_bytes([d[4], d[5]]), interval: d[6], burst: 0,
+            }),
+            0x30 if inside && len >= 3 => { if let Some(e) = out.last_mut() { e.burst = d[2]; } }
+            _ => {}
+        }
+        i += len;
+    }
+    out
+}
+
+/// How many alternate settings interface `iface` has.
+pub fn alt_settings(cfg: &[u8], iface: u8) -> usize {
+    let (mut i, mut n) = (0usize, 0);
+    while i + 2 <= cfg.len() {
+        let len = cfg[i] as usize;
+        if len < 2 || i + len > cfg.len() { break; }
+        if cfg[i + 1] == 4 && len >= 9 && cfg[i + 2] == iface { n += 1; }
+        i += len;
+    }
+    n
+}

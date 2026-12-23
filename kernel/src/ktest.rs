@@ -1699,11 +1699,13 @@ fn kmodplat_checks(t: &mut T) {
     for n in ["kapi_plat_register", "kapi_plat_unregister", "kapi_dtb_blob", "kapi_board_mac", "kapi_soc_stepping", "kapi_board_soc",
               "kapi_serror_checkpoint", "kapi_vmap", "kapi_vunmap", "kapi_dma_quiesce_register",
               "kapi_dma40_claim", "kapi_dma40_release", "kapi_dma40_start_cyclic", "kapi_dma40_stop", "kapi_dma40_position",
-              "kapi_dma40_periods", "kapi_dma40_poll", "kapi_dma40_polled", "kapi_hdmi_sink_info", "kapi_pi5_pins"] {
+              "kapi_dma40_periods", "kapi_dma40_poll", "kapi_dma40_polled", "kapi_hdmi_sink_info", "kapi_pi5_pins", "kapi_proc_sd_register"] {
         t.check(exports::lookup(n).is_some(), "plat/board export in KSYMTAB");
     }
     // The Wi-Fi pins are for the module named brcmf only.
     t.check(exports::kapi_pi5_pins(KmodId(60020), 2, 0, core::ptr::null_mut()) == -1, "pi5_pins refused for a module not named brcmf");
+    extern "C" fn no_text(_: usize, _: *mut u8, _: usize) -> isize { 0 }
+    t.check(exports::kapi_proc_sd_register(KmodId(60020), no_text, 0) == -1, "/proc/leandros_sd refused for a module not named sdhci");
     // The built-in shutdown hook seam: replace-by-name, per-phase lookup, unregister.
     {
         use drivers::kenv::pm;
@@ -1897,11 +1899,25 @@ fn t_kmodkapi() -> T {
         t.check(r == -22, "kapi_blk_register null desc/ops -> -22");
         extern "C" fn io(_: usize, _: u64, _: *mut u8, _: u32) -> i32 { -5 }
         extern "C" fn flush(_: usize) -> i32 { 0 }
-        let ops = KBlkOps { size: core::mem::size_of::<KBlkOps>() as u32, read: io, write: io, try_write: None, flush, inflight: None, wait_ns: None, rw_pages: None };
+        let ops = KBlkOps { size: core::mem::size_of::<KBlkOps>() as u32, read: io, write: io, try_write: None, flush, inflight: None, wait_ns: None, rw_pages: None, dma_epoch: None, discard: None, discard_limits: None, start_stop: None };
         let mut d = KBlkDesc::zeroed();
         d.size = kmod_abi::KBLK_DESC_V0_SIZE as u32 - 1;
         t.check(crate::kmod::exports::kapi_blk_register(KmodId(0), &d, &ops, 0) == -22, "kapi_blk_register short desc -> -22");
         t.check(crate::kmod::exports::kapi_blk_remove(-1) == -22, "kapi_blk_remove(-1) -> -22");
+    {
+        // What a file-system module that writes uses: a stale fence id reaches no device, and a scope ends with its token.
+        use crate::kmod::exports as x;
+        t.check(x::kapi_blk_write(0, 0, [0u8; 512].as_ptr(), 512, 0) == -30 && x::kapi_blk_fence_release(0) == -2, "a write without a fence is EROFS");
+        let pool = x::kapi_nofail_new(2);
+        t.check(pool != 0 && x::kapi_nofail_refill(pool) == 0, "no-fail pool made and filled");
+        let tok = x::kapi_nofail_enter(pool, 1, 0);
+        let (inside, again) = (x::kapi_nofail_state(), x::kapi_nofail_enter(pool, 0, 0));
+        x::kapi_nofail_exit(tok);
+        x::kapi_nofail_exit(tok);
+        let after = x::kapi_nofail_state();
+        x::kapi_nofail_free(pool);
+        t.check(tok != 0 && inside & 1 != 0 && again == 0 && after & 1 == 0, &format!("no-fail scope: token {} inside {} nested {} after {}", tok, inside, again, after));
+    }
     }
     kmodplat_checks(&mut t);
     let find = sym!("kapi_pci_find", sys::PciFindFn);
@@ -3944,18 +3960,21 @@ impl drivers::blockdev::BlockDevice for MockNative {
 }
 
 /// `ktest=blkreuse`: a disk with two partitions is plugged in and out far more often than either block
-/// registry has slots. Every round it gets its nodes, and an index of an earlier round never works again.
+/// registry has slots, and freed each time. Every round it gets its nodes, and an index of an earlier round never works again.
 fn t_blkreuse() -> T {
     use drivers::blkdev;
     use vfs_server::block;
     const ROUNDS: usize = 400;
     let mut t = T::new("blkreuse");
-    let dev: &'static MockPlain = alloc::boxed::Box::leak(alloc::boxed::Box::new(MockPlain(MockCore::new(128))));
     let sec = alloc::vec![0x5Au8; 512];
     let mut old: Vec<usize> = Vec::new();
     let (mut names, mut done) = (None, 0);
     for round in 0..ROUNDS {
-        let d = match blkdev::register(dev) {
+        let dev = alloc::sync::Arc::new(MockPlain(MockCore::new(128)));
+        let seen = alloc::sync::Arc::downgrade(&dev);
+        // Every other round a request is still in the device at the unplug: it is freed after that, not before.
+        let inside = (round % 2 == 1).then(|| dev.clone());
+        let d = match blkdev::register_plugged(dev) {
             Ok(d) => d,
             Err(drivers::blockdev::BlkErr::Unsupported) => { t.skip("no runtime block registry on this build (SD-card facade)"); return t; }
             Err(e) => { t.check(false, &format!("round {}: register: {:?}", round, e)); break; }
@@ -3974,7 +3993,12 @@ fn t_blkreuse() -> T {
             && blkdev::part_indices(d).len() == 2
             && blkdev::lookup_name(&paths[0][5..]).is_some();
         if !good { t.check(false, &format!("round {}: disk {} parts {} {} paths {:?} nodes {:?} writes {}", round, d, p1, p2, paths, nodes, blkdev::io_stats(p1)[2])); break; }
-        blkdev::remove_disk(d);
+        let (_, quiet) = blkdev::remove_disk_sync(d, 0);
+        let kept = quiet == inside.is_none() && seen.strong_count() == inside.is_some() as usize;
+        drop(inside);
+        if !kept || seen.strong_count() != 0 {
+            t.check(false, &format!("round {}: the disk object: quiet {}, {} references left", round, quiet, seen.strong_count())); break;
+        }
         // The old indices are dead now and stay so when their slots have new owners.
         for i in [d, p1, p2] { old.push(i); }
         let dead = old.iter().all(|&i| !blkdev::raw_write(i, 0, &sec, false) && blkdev::describe(i).map_or(true, |x| x.gone))

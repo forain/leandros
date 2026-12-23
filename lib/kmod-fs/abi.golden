@@ -177,7 +177,7 @@ KWbPage.pgoff 8
 KWbPage.phys 16
 KWbPage.seq 24
 KWbPage.mapped 28
-KStoreOps size 304
+KStoreOps size 312
 KStoreOps.size 0
 KStoreOps._pad 4
 KStoreOps.read_cache_enabled 8
@@ -217,6 +217,7 @@ KStoreOps.oom_stall 272
 KStoreOps.fatal 280
 KStoreOps.wb_epoch 288
 KStoreOps.take_dirty_from 296
+KStoreOps.users 304
 KChrOps size 56
 KChrOps.size 0
 KChrOps.flags 4

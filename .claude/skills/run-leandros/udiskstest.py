@@ -6,7 +6,8 @@ partition is plugged in: udevd knows its label, the permissions of the nodes in 
 mounts it below /run/media and reads a file, cannot mount a built-in disk, nor mount anything from outside a local session, and gio (what cosmic-files uses) shows the stick by its name.
 Types and options other than the allowed ones are refused, as are an f2fs stick and one that /etc/fstab names, a user logged in over
 ssh or on a virtual terminal that is not on the screen, an unmounted partition of a built-in disk, and formatting. Neither ejecting nor
-switching off touches a stick that is mounted, and what one user mounted stays mounted when another one tries.
+switching off touches a stick that is mounted, and what one user mounted stays mounted when another one tries. Unmounted, the drive
+obeys: a medium that is ejected is gone, and a stick that is switched off leaves /dev and /sys until it is plugged in again.
 It is pulled while mounted: the mount, the nodes and the udisks objects go away; a second stick, which says that its medium
 is not removable (as USB hard disks do), works. Then the guest starts again with a
 udevd that fails at once: the login comes up as before, udisksctl answers, and no process waits for udevd.
@@ -124,7 +125,7 @@ def main():
                 f.seek(START * 512)
                 f.write(volume)
         d("qmp", "blockdev-add", json.dumps({"driver": "raw", "node-name": f"st{n}", "file": {"driver": "file", "filename": img}}), timeout=60)
-        d("qmp", "device_add", json.dumps({"driver": "usb-storage", "bus": "xhs.0", "drive": f"st{n}", "id": f"stick{n}", "removable": n == 1}), timeout=60)
+        d("qmp", "device_add", json.dumps({"driver": "usb-storage", "bus": "xhs.0", "drive": f"st{n}", "id": f"stick{n}", "removable": n in (1, 4)}), timeout=60)
         o = until(f"readlink -f /dev/disk/by-label/STICK{n}", lambda o: re.search(r"^/dev/sd[a-z]+1$", o, re.M))
         m = re.search(r"^/dev/(sd[a-z]+1)$", o, re.M)
         return m and m.group(1)
@@ -150,7 +151,6 @@ def main():
             return [x for x in re.findall(r"^P (\S+) (\S+) (\S+)$", o, re.M) if x[1:] != (("600", "0:0") if "/bus/" in x[0] else ("660", "0:6"))]
         o = sh(perms)
         check("the nodes keep the kernel's owner and mode", "P /dev/" in o and not odd(o), str(odd(o)) or o)
-        builtin = sh("cat /proc/mounts")
 
         part = plug(1)
         if not check("udevd makes the label link of the stick", part is not None, sh("ls -l /dev/disk/*; dmesg | tail -n 5")):
@@ -230,6 +230,10 @@ def main():
             for what, o in (("ejecting", call(drive_of(disk), "Drive.Eject")), ("switching off", call(drive_of(disk), "Drive.PowerOff"))):
                 n = sh("grep -c STICK1 /proc/mounts")
                 check(f"{what} is refused while it is mounted", re.search(r"DeviceBusy|in use", o) is not None and re.search(r"^1$", n, re.M) is not None, o + n)
+            o = sh(f"eject /dev/{disk}; echo RC=$?; grep -c STICK1 /proc/mounts")
+            check("nor does the kernel eject it", "busy" in o and "RC=0" not in o and re.search(r"^1$", o, re.M) is not None, o)
+            o = user(f"eject /dev/{disk}; echo RC=$?")
+            check("a user has no access to the drive itself", "denied" in o and "RC=0" not in o, o)
         src = re.search(r"^/dev/(\S+) / ", builtin, re.M)
         if check("the root disk is known", src is not None, builtin):
             o = user(f"udisksctl mount --no-user-interaction -b /dev/{src.group(1)}")
@@ -274,12 +278,30 @@ def main():
             o = sh("grep STICK2 /proc/mounts")
             check("it is still mounted", "/run/media/root/STICK2" in o, o)
             sh(f"udisksctl unmount -b /dev/{part}")
-            # Allowed now. Whether the drive obeys is not the matter of this suite (the USB driver has no START STOP UNIT).
-            for what, method in (("eject", "Drive.Eject"), ("switch off", "Drive.PowerOff")):
-                o = call(drive, method)
-                check(f"unmounted, a user may {what} it", re.search(r"\(\)|UDisks2\.Error", o) is not None and not denied(o) and "DeviceBusy" not in o, o)
+            # Allowed now. This drive keeps its medium, as USB hard disks do.
+            o = call(drive, "Drive.Eject")
+            n = sh(f"sleep 2; test -b /dev/{part} && echo NODE")
+            check("unmounted, a user may eject it, and the fixed medium stays", re.search(r"^\(\)", o, re.M) is not None and re.search(r"^NODE$", n, re.M) is not None, o + n)
+            m = re.search(r"^(/sys/devices/\S+/usb\d+/[\d.-]+)/", sh(f"readlink -f /sys/class/block/{part[:-1]}"), re.M)
+            usb = m.group(1) if m else "/none"
+            others = sh("ls /sys/bus/usb/devices | grep -c .")
+            o = sh(f"stat -c 'M %a %u' {usb}/remove") + user(f"echo 1 > {usb}/remove; echo RC=$?") + sh(f"test -b /dev/{part} && echo NODE")
+            check("the file that switches it off is root's", "M 200 0" in o and "denied" in o and re.search(r"^NODE$", o, re.M) is not None, o)
+            o = call(drive, "Drive.PowerOff")
+            check("a user may switch it off", re.search(r"^\(\)", o, re.M) is not None, o)
+            # Longer than the scan for new devices takes: it must not come back by itself.
+            n = sh(f"sleep 4; test -e /dev/{part} || echo NO''NODE; test -e {usb} || echo NO''USB; udisksctl dump | grep -c STICK2; ls /sys/bus/usb/devices | grep -c .")
+            a, b = (re.findall(r"^(\d+)$", x, re.M) for x in (others, n))
+            check("it is gone, the other USB devices are not", "NONODE" in n and "NOUSB" in n and len(b) == 2 and b[0] == "0" and bool(a) and int(b[1]) == int(a[-1]) - 1, others + n)
         unplug(2)
         until("test -L /dev/disk/by-label/STICK2 || echo NO''LINK", lambda o: "NOLINK" in o)
+        part = plug(4)
+        if check("another stick is recognised after that", bool(part), "no node"):
+            o = call(drive_of(part[:-1]), "Drive.Eject")
+            check("a user may eject a removable medium", re.search(r"^\(\)", o, re.M) is not None, o)
+            o = until(f"test -e /dev/{part} || echo NO''NODE; udisksctl dump | grep -c STICK4", lambda o: "NONODE" in o and re.search(r"^0$", o, re.M), 20)
+            check("and it is gone", "NONODE" in o and re.search(r"^0$", o, re.M) is not None, o)
+        unplug(4)
         part = plug(3, f2fs_volume())
         o = sh(f"udevadm info /dev/{part}") if part else "no node"
         check("an f2fs stick is recognised", "ID_FS_TYPE=f2fs" in o, o)

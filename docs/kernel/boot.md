@@ -173,6 +173,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `mm.fawin=`, `mm.faalign=`, `mm.faadapt=` | `16`, forward, `0` | fault-around window in pages, window alignment, adaptive growth | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
 | `kstack.trace=` | `0` | `1` records the deepest kernel stacks per syscall in `/proc/kstackstat` | [invariants](invariants.md) |
 | `usb-storage.fua=` | `1` | `0` never sends SCSI FUA writes | [drivers](../hardware/drivers.md) |
+| `usb-storage.discard=` | `0` | `1` asks USB disks for UNMAP and uses it for discard when they announce it with its limits | [filesystems](../servers/filesystems.md) |
 | `net.syndiag=` | `0` | `1` traces SYN handling (diagnostic) | [networking](../servers/networking.md) |
 | `fscore.fillg=`, `fscore.pattr=`, `vfs.fastopen=`, `vfs.fast=` | `1`, `1`, `1`, `0` | fscore and VFS fast-path knobs | [fscore](../servers/fscore.md#kernel-command-line-knobs) |
 | `sched.fsctx=` | on | `0` disables the lock-free fs/credential snapshot | [processes](processes.md) |
@@ -180,6 +181,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `tlb.off=N` | `0` | TLB-shootdown experiment selector (test aid) | [memory](memory.md) |
 | `x86.sysret=` | `1` | `0` exits system calls with `iretq` | [arch-x86_64](arch-x86_64.md) |
 | `apic.x2apic=`, `timer.tscdeadline=` | on | `0` disables x2APIC / TSC-deadline under a hypervisor | [arch-x86_64](arch-x86_64.md) |
+| `pveoi=` | on | `0` sends every EOI to the APIC under KVM (no paravirtual EOI) | [arch-x86_64](arch-x86_64.md) |
 | `amdvi.off=` | `0` | `1` skips AMD-Vi detection | [arch-x86_64](arch-x86_64.md) |
 | `a64.retflush=` | `0` | `1` flushes the TLB on every return to user | [arch-aarch64](arch-aarch64.md) |
 | `its.sweep=`, `its.lab=`, `its.diag2=`, `gic.its.force=` | off | GICv3 ITS diagnostics | [arch-aarch64](arch-aarch64.md) |

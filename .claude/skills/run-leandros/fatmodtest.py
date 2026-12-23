@@ -10,7 +10,7 @@ Private CONFIG_MODULES=y CONFIG_FAT_FS=m variant of the tree. A FAT32 and an exF
   race           200x mount/read/umount of both types, memory back; then 50x load/rmmod
   blacklist      second boot with modules.blacklist=fat: mount is ENODEV, nothing loaded
   whole run      no panic / oops / data abort / Zombie in the console log
-Then fatrotest.py runs on the same variant tree (every mount there autoloads the module).
+Then fatrotest.py and fatrwtest.py run on the same variant tree (every mount there autoloads the module).
 Usage: fatmodtest.py [arch]   (default $LEANDROS_TEST_ARCH)
 """
 import glob
@@ -209,6 +209,12 @@ def main():
         for l in [l for l in alll if re.match(r"^(FAIL|PASS|  FAIL)", l)][-12:]:
             print("    | " + l[:200])
         check("fatrotest passes with fat=m", p.returncode == 0 and any(l.startswith("PASS fatro") for l in alll), "\n".join(alll[-3:])[-300:])
+        e = dict(os.environ, LEANDROS_RUN_ID=f"{rid}-fatrw-var", LEANDROS_TEST_ARCH=arch, FATRW_MODULE="1")
+        p = subprocess.run([sys.executable, os.path.join(VAR, ".claude/skills/run-leandros", "fatrwtest.py"), arch], capture_output=True, text=True, errors="replace", env=e, cwd=VAR, timeout=1800)
+        alll = (p.stdout + p.stderr).strip().splitlines()
+        for l in [l for l in alll if re.match(r"^\s*(FAIL|PASS)", l)][-12:]:
+            print("    | " + l[:200])
+        check("fatrwtest passes with fat=m", p.returncode == 0 and any(l.startswith("PASS fatrw") for l in alll), "\n".join(alll[-3:])[-300:])
     finally:
         try:
             d("stop", timeout=60)

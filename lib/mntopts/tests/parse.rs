@@ -89,8 +89,11 @@ fn mkdir_loop_and_length() {
     assert_eq!(opts(&["x-mount.mkdir"]).mkdir, Some(0o755));
     assert_eq!(opts(&["X-mount.mkdir=0700"]).mkdir, Some(0o700));
     assert_eq!(Parsed::default().add(b"x-mount.mkdir=9"), Err(OptErr::BadMode));
-    assert_eq!(Parsed::default().add(b"ro,loop"), Err(OptErr::Loop));
-    assert_eq!(Parsed::default().add(b"loop=/dev/loop0"), Err(OptErr::Loop));
+    // The words for the loop device are kept apart: the file system does not see them.
+    let p = opts(&["ro,loop,uid=5", "offset=1M,sizelimit=64K,loop=/dev/loop0"]);
+    assert_eq!((p.flags, p.data.as_str(), p.loopdev.as_str()), (ms::RDONLY, "uid=5", "loop,offset=1M,sizelimit=64K,loop=/dev/loop0"));
+    assert!(opts(&["ro,uid=5"]).loopdev.is_empty());
+    assert_eq!(Parsed::default().add(format!("loop={}", "a".repeat(1023)).as_bytes()), Err(OptErr::TooLong));
     assert_eq!(Parsed::default().add("a".repeat(1023).as_bytes()), Err(OptErr::TooLong));
     let mut p = Parsed::default();
     p.add("a".repeat(1000).as_bytes()).unwrap();

@@ -825,3 +825,24 @@ fn a_store_without_a_scan_is_not_done() {
     e.st.scan_refused.store(false, Relaxed);
     assert_eq!(fsync(&fm, INO, None, &mut since, false), Ok(()));
 }
+
+/// The live counter follows creation, both ways to forget, `clear` and the end of the mount. Other tests of this binary run
+/// in parallel and move it too, so the count is taken of many mappings at once.
+#[test]
+fn live_mapping_counter() {
+    const N: u64 = 100_000;
+    let base = live_mappings();
+    let near = |want: u64| { let d = live_mappings() as i64 - base as i64 - want as i64; assert!(d.abs() < 10_000, "off by {d}"); };
+    let m = Mappings::new();
+    for i in 0..N { m.get(Ino(i)); m.get(Ino(i)); }
+    near(N);
+    for i in 0..N / 4 { m.forget(Ino(i)); m.forget(Ino(i)); }
+    for i in N / 4..N / 2 { assert!(m.forget_if(Ino(i), |_| true)); assert!(!m.forget_if(Ino(i), |_| true)); }
+    near(N / 2);
+    m.clear();
+    assert_eq!(m.len(), 0);
+    near(0);
+    for i in 0..N { m.get(Ino(i)); }
+    drop(m);
+    near(0);
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""f2fscrashtest.py [aarch64|x86_64] [--iters N] [--mode mix|kill|crashpt] [--seed S] [--crashpt N] [--wseed N] [--cmdline "k=v ..."] [--keep] [--keep-fail DIR] [--linux] [--mkfs lxext|lx2g|lxdir]
+"""f2fscrashtest.py [aarch64|x86_64] [--iters N] [--mode mix|kill|crashpt] [--seed S] [--crashpt N] [--wseed N] [--cmdline "k=v ..."] [--keep] [--keep-fail DIR] [--loop] [--linux] [--mkfs lxext|lx2g|lxdir]
 
 Crash consistency of f2fs (lane f2fsync), on a fresh 64 MiB volume attached
 as an extra disk (run id `<caller>-f2fscr`). Every iteration:
@@ -30,6 +30,9 @@ as an extra disk (run id `<caller>-f2fscr`). Every iteration:
             with --strict-leaks.
 Exit 0 iff every iteration passes.
 
+--loop: the workload only rewrites blocks, through a loop device on the file, and claims them after fsync of that
+device or an O_DSYNC write to it: a flush of a loop device must reach the file.
+
 --linux (lane f2fsp2): the whole run uses `f2fs.lxchain=1` (Linux-format fsync
 node chains) and, between the crash and the LeandrOS recovery boot, the crashed
 image is handed to Linux on the box (scripts/f2fslx/interop.py push/fetch/box;
@@ -50,6 +53,8 @@ outputs and a params.txt. The workload is deterministic in --wseed but the kill
 instant is wall-clock random, so a replay re-runs the same file mix, not the same cut.
 Re-run one failure with the params printed per iteration
 (`--wseed W --crashpt C --mode crashpt|kill --iters 1`).
+--beside: during the workload another program writes and fsyncs on the root volume the whole time, so both volumes
+write fsync records and checkpoints at once.
 """
 import imgclone
 import os
@@ -328,9 +333,10 @@ def main(argv):
     mkfs_v = None
     arch, iters, mode, seed, keep = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), 6, "mix", None, False
     extra_cmd = ""
-    linux = False
+    linux = loop = False
     keepfail = None
     fixed_cp = fixed_ws = None
+    beside = False
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -352,10 +358,14 @@ def main(argv):
             keep = True
         elif a == "--keep-fail":
             keepfail = os.path.abspath(argv[i + 1]); i += 1
+        elif a == "--loop":
+            loop = True
         elif a == "--linux":
             linux = True
         elif a == "--mkfs":
             mkfs_v = argv[i + 1]; i += 1
+        elif a == "--beside":
+            beside = True
         else:
             sys.exit(__doc__)
         i += 1
@@ -512,6 +522,13 @@ def main(argv):
         if last:
             driver.cmd_stop()
             break
+        if beside:
+            r = run("(/bin/fsbench dbwrite /root/f2fscr-beside 300 600 >/dev/null 2>&1 &); sleep 2; "
+                    "pidof fsbench >/dev/null && test -s /root/f2fscr-beside && echo BESIDE_OK", 60)
+            if "BESIDE_OK" not in r["output"]:
+                fails.append(f"iter {it}: the writer on the root volume did not start")
+                hard_kill()
+                break
         # The workload, until the crash.
         d = f"/mnt/cr/w{it}"
         wseed = rnd.randint(1, 10 ** 9)
@@ -521,7 +538,7 @@ def main(argv):
         try:
             ser.pump(0.2)
             start = len(ser.buf)
-            driver._type_line(ser, f"/bin/f2fstest crash {d} {wseed}", 10.0 * driver.wait_scale(arch))
+            driver._type_line(ser, f"/bin/f2fstest crash {d} {wseed}{' loop' if loop else ''}", 10.0 * driver.wait_scale(arch))
             if how == "kill":
                 secs = rnd.uniform(4, 20)
                 ser.pump(secs)

@@ -2,7 +2,7 @@
 //! (the image hardlinks the names to it), as kmod and busybox do.
 //!
 //! ```text
-//! modprobe [-rnqvf] [-a] NAME|ALIAS|PATH [params]   load (soft dependencies first) or remove (-r)
+//! modprobe [-rnqvfibDRc] [-C CONF] [-a] NAME|ALIAS|PATH [params]   load (soft dependencies first) or remove (-r)
 //! rmmod [-fwsv] NAME...                             delete_module (-w: retry while busy)
 //! insmod PATH [params]                              finit_module of one file
 //! lsmod                                             /proc/modules in the Linux lsmod layout
@@ -14,7 +14,8 @@
 //! Modules are `<name>.kmod` files in `/lib/modules/<kernel build-id>/` (else `/run/modules/<id>/`, the
 //! initrd copy init stages). `-` and `_` in names are equal. An argument that is not a module name is
 //! resolved through `modules.alias` as a Linux modalias (`pci:v...d...`, `usb:v...p...`, `of:N*T*C<compat>`,
-//! `fs-<type>`, `char-major-<M>-<m>`). Soft dependencies come from `modules.softdep`; module parameters are
+//! `fs-<type>`, `char-major-<M>-<m>`). Soft dependencies come from `modules.softdep`. modprobe reads the
+//! modprobe.d directories (`lib/modconf`): alias, options, install, remove, blacklist and softdep lines. Module parameters are
 //! not supported by the kernel and are ignored with a notice under -v.
 //! Exit status: 0 ok, 1 error, 2 usage.
 
@@ -274,25 +275,129 @@ fn softdeps(name: &str) -> Vec<String> {
 
 // ---- modprobe -------------------------------------------------------------------------------------------
 
-struct Opts { remove: bool, dry: bool, quiet: bool, verbose: bool, all: bool }
-
-/// One module to act on: a bare name resolved to a file, or a path.
-fn load_one(o: &Opts, name: &str, path: &str, depth: usize, stack: &mut Vec<String>) -> Result<(), i32> {
-    if stack.iter().any(|s| s == name) { return Ok(()); }
-    stack.push(name.to_string());
-    if depth < 4 {
-        for d in softdeps(name) {
-            if is_loaded(&d) { continue; }
-            match find_module(&d) {
-                Some(p) => { let _ = load_one(o, &d, &p, depth + 1, stack); }
-                None => if o.verbose { err(&format!("modprobe: soft dependency {} of {} not found\n", d, name)); },
-            }
+/// Names of the files in directory `path` (none when it is missing).
+fn list_dir(path: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    let Ok(fd) = open_ro(path) else { return v };
+    let mut b = [0u8; 4096];
+    loop {
+        let n = unsafe { leandros_libc::getdents64(fd as i32, b.as_mut_ptr(), b.len()) };
+        if n <= 0 { break; }
+        let mut o = 0usize;
+        while o + 19 < n as usize {
+            let len = u16::from_le_bytes([b[o + 16], b[o + 17]]) as usize;
+            if len < 20 || o + len > n as usize { break; }
+            let name = &b[o + 19..o + len];
+            let name = &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())];
+            v.push(String::from_utf8_lossy(name).into_owned());
+            o += len;
         }
     }
+    close(fd);
+    v
+}
+
+/// The modprobe.d configuration: of `only` (`-C`, a file or a directory) or of the usual directories, plus the command line's
+/// blacklist.
+fn config(only: Option<&str>) -> modconf::Conf {
+    let mut c = modconf::Conf::default();
+    let dirs: Vec<&str> = match only { Some(p) => alloc::vec![p], None => modconf::DIRS.to_vec() };
+    let mut found = Vec::new();
+    for (i, d) in dirs.iter().enumerate() { found.extend(list_dir(d).into_iter().map(|n| (i, n))); }
+    let mut files: Vec<String> = modconf::order(found).into_iter().map(|(i, n)| format!("{}/{}", dirs[i], n)).collect();
+    // `-C FILE`: reading a directory as a file fails, so only a file gets here with text.
+    if let (true, Some(p)) = (files.is_empty(), only) { files.push(p.to_string()); }
+    for f in files {
+        let Some(t) = read_text(&f) else { continue };
+        for no in c.parse(&t) { err(&format!("modprobe: WARNING: {} line {}: ignoring bad line\n", f, no)); }
+    }
+    c.cmdline(&read_text("/proc/cmdline").unwrap_or_default());
+    c
+}
+
+struct Opts {
+    remove: bool, dry: bool, quiet: bool, verbose: bool, all: bool,
+    /// -i: no install/remove commands for the named modules.
+    ignore_cmds: bool,
+    /// -b: the blacklist holds for module names too, not only for aliases.
+    blacklist: bool,
+    /// --first-time: fail when there is nothing to do.
+    first_time: bool,
+    /// -D: print what would be loaded, loaded or not.
+    show_deps: bool,
+    conf: modconf::Conf,
+    env: *const *const u8,
+}
+
+impl Opts {
+    /// Soft dependencies of `name`: (loaded before it, loaded after it). A modprobe.d line replaces the image's.
+    fn softdeps(&self, name: &str) -> (Vec<String>, Vec<String>) {
+        match self.conf.softdep_of(name) { Some((a, b)) => (a.to_vec(), b.to_vec()), None => (softdeps(name), Vec::new()) }
+    }
+
+    /// Run the `install` / `remove` command of a module through the shell. Err when it fails.
+    fn command(&self, name: &str, what: &str, cmd: &str, args: &str) -> Result<(), i32> {
+        let line = cmd.replace("$CMDLINE_OPTS", args);
+        if self.verbose || self.dry { out(&format!("{} {}\n", what, line)); }
+        if self.dry { return Ok(()); }
+        let (sh, c, line, var) = (cstr("/bin/sh"), cstr("-c"), cstr(&line), cstr(&format!("MODPROBE_MODULE={}", name)));
+        let argv = [sh.as_ptr(), c.as_ptr(), line.as_ptr(), core::ptr::null()];
+        let mut env: Vec<*const u8> = Vec::new();
+        unsafe {
+            let mut p = self.env;
+            while !p.is_null() && !(*p).is_null() { env.push(*p); p = p.add(1); }
+        }
+        env.push(var.as_ptr());
+        env.push(core::ptr::null());
+        let mut st = 0i32;
+        unsafe {
+            let pid = leandros_libc::fork();
+            if pid == 0 {
+                leandros_libc::execve(sh.as_ptr(), argv.as_ptr(), env.as_ptr());
+                leandros_libc::exit(127);
+            }
+            if pid < 0 || leandros_libc::wait4(pid, &mut st, 0, core::ptr::null_mut()) != pid { return Err(5); }
+        }
+        if st == 0 { return Ok(()); }
+        err(&format!("modprobe: ERROR: Error running {} command '{}' for module {}: retcode {}\n", what, cmd, name, st >> 8 & 0xff));
+        Err(22)
+    }
+}
+
+/// Load `name` (from `path`; empty = it only has an install command) after its soft dependencies. `args`: module parameters.
+fn load_one(o: &Opts, name: &str, path: &str, args: &str, depth: usize, stack: &mut Vec<String>) -> Result<(), i32> {
+    if stack.iter().any(|s| s == name) { return Ok(()); }
+    let there = is_loaded(name);
+    if there && depth == 0 && o.first_time {
+        err(&format!("modprobe: ERROR: could not insert '{}': Module already in kernel\n", name));
+        return Err(EEXIST);
+    }
+    let (pre, post) = if depth < 4 { o.softdeps(name) } else { (Vec::new(), Vec::new()) };
+    stack.push(name.to_string());
+    let dep = |list: &[String], stack: &mut Vec<String>| for d in list {
+        if is_loaded(d) && !o.show_deps { continue; }
+        match find_module(d) {
+            Some(p) => { let _ = load_one(o, d, &p, "", depth + 1, stack); }
+            None if o.conf.install_of(d).is_some() => { let _ = load_one(o, d, "", "", depth + 1, stack); }
+            None => if o.verbose { err(&format!("modprobe: soft dependency {} of {} not found\n", d, name)); },
+        }
+    };
+    dep(&pre, stack);
+    let r = insert(o, name, path, args, depth, there);
+    if r.is_ok() { dep(&post, stack); }
     stack.pop();
-    if !o.dry && is_loaded(name) { return Ok(()); }
-    if o.verbose || o.dry { out(&format!("insmod {}\n", path)); }
+    r
+}
+
+fn insert(o: &Opts, name: &str, path: &str, args: &str, depth: usize, there: bool) -> Result<(), i32> {
+    if there && !o.dry { return Ok(()); }
+    if let Some(cmd) = o.conf.install_of(name).filter(|_| depth > 0 || !o.ignore_cmds) { return o.command(name, "install", cmd, args); }
+    let opts = format!("{} {}", o.conf.options_of(name), args);
+    let opts = opts.trim();
+    if path.is_empty() { return Err(ENOENT); }
+    if o.verbose || o.dry { out(&format!("insmod {}{}{}\n", path, if opts.is_empty() { "" } else { " " }, opts)); }
     if o.dry { return Ok(()); }
+    if o.verbose && !opts.is_empty() { err("modprobe: module parameters are not supported and are ignored\n"); }
     match finit(path) {
         Ok(()) => Ok(()),
         Err(EEXIST) => Ok(()),
@@ -303,50 +408,93 @@ fn load_one(o: &Opts, name: &str, path: &str, depth: usize, stack: &mut Vec<Stri
     }
 }
 
-fn remove_one(o: &Opts, name: &str) -> Result<(), i32> {
-    if !o.dry && !is_loaded(name) { return Ok(()); }
+/// Remove `name`, then the soft dependencies nobody needs any more (those are left alone, silently, when they are in use).
+fn remove_one(o: &Opts, name: &str, depth: usize) -> Result<(), i32> {
+    if !o.dry && !is_loaded(name) {
+        if !o.first_time || depth > 0 { return Ok(()); }
+        err(&format!("modprobe: FATAL: Module {} is not in kernel.\n", name));
+        return Err(ENOENT);
+    }
+    if let Some(cmd) = o.conf.remove_of(name).filter(|_| depth > 0 || !o.ignore_cmds) { return o.command(name, "remove", cmd, ""); }
+    let (pre, post) = if depth < 4 { o.softdeps(name) } else { (Vec::new(), Vec::new()) };
+    remove_unused(o, &post, name, depth);
     if o.verbose || o.dry { out(&format!("rmmod {}\n", name)); }
-    if o.dry { return Ok(()); }
-    match delete(name, O_NONBLOCK) {
-        Ok(()) => Ok(()),
-        Err(e) => {
+    if !o.dry {
+        if let Err(e) = delete(name, O_NONBLOCK) {
+            if depth > 0 { return Err(e); }
             if e == EBUSY { err(&format!("modprobe: ERROR: could not remove '{}': {}\nmodprobe: ERROR: could not remove module {}: Device or resource busy\n", name, strerror(e), name)); }
             else { err(&format!("modprobe: ERROR: could not remove '{}': {}\n", name, strerror(e))); }
-            Err(e)
+            return Err(e);
         }
+    }
+    remove_unused(o, &pre, name, depth);
+    Ok(())
+}
+
+/// Remove those of `deps` that no loaded module other than `gone` has as a soft dependency. `/proc/modules` counts registrations,
+/// not users, so whether one is in use is for the kernel to say (EBUSY).
+fn remove_unused(o: &Opts, deps: &[String], gone: &str, depth: usize) {
+    for d in deps {
+        let mods = loaded();
+        if !mods.iter().any(|m| m.name == *d) { continue; }
+        if mods.iter().any(|m| m.name != gone && m.name != *d && { let (a, b) = o.softdeps(&m.name); a.contains(d) || b.contains(d) }) { continue; }
+        let _ = remove_one(o, d, depth + 1);
     }
 }
 
-fn modprobe(args: &[String]) -> i32 {
-    let mut o = Opts { remove: false, dry: false, quiet: false, verbose: false, all: false };
+fn modprobe(args: &[String], env: *const *const u8) -> i32 {
+    let mut o = Opts { remove: false, dry: false, quiet: false, verbose: false, all: false, ignore_cmds: false, blacklist: false,
+                       first_time: false, show_deps: false, conf: modconf::Conf::default(), env };
+    let (mut resolve, mut showconf) = (false, false);
+    let mut only: Option<String> = None;
     let mut names: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         if a == "--" { names.extend(args[i + 1..].iter().map(|s| s.as_str())); break; }
         if let Some(l) = a.strip_prefix("--") {
+            let (l, val) = match l.split_once('=') { Some((l, v)) => (l, Some(v.to_string())), None => (l, None) };
             match l {
                 "remove" => o.remove = true,
                 "dry-run" | "show" => o.dry = true,
                 "quiet" => o.quiet = true,
                 "verbose" => o.verbose = true,
                 "all" => o.all = true,
-                "force" | "ignore-install" | "ignore-remove" | "use-blacklist" | "syslog" | "first-time" | "resolve-alias" | "show-depends" | "dump-modversions" | "force-vermagic" | "force-modversion" => {}
-                "config" | "dirname" | "set-version" | "moduledir" => i += 1,
+                "ignore-install" | "ignore-remove" => o.ignore_cmds = true,
+                "use-blacklist" => o.blacklist = true,
+                "first-time" => o.first_time = true,
+                "show-depends" => { o.dry = true; o.show_deps = true; }
+                "resolve-alias" => resolve = true,
+                "showconfig" => showconf = true,
+                "force" | "syslog" | "dump-modversions" | "force-vermagic" | "force-modversion" => {}
+                "config" | "dirname" | "set-version" | "moduledir" => {
+                    let v = match val { Some(v) => Some(v), None => { i += 1; args.get(i).cloned() } };
+                    if l == "config" { only = v; }
+                }
                 "version" => { out("kmod version 1 (LeandrOS)\n"); return 0; }
                 "help" => { out(USAGE_PROBE); return 0; }
                 _ => { err(&format!("modprobe: unrecognized option '{}'\n", a)); return 2; }
             }
         } else if a.len() > 1 && a.starts_with('-') && names.is_empty() {
-            for c in a[1..].chars() {
+            for (k, c) in a.char_indices().skip(1) {
                 match c {
                     'r' => o.remove = true,
                     'n' => o.dry = true,
                     'q' => o.quiet = true,
                     'v' => o.verbose = true,
                     'a' => o.all = true,
-                    'f' | 'i' | 'b' | 's' | 'c' | 'D' | 'R' | 'l' | 'S' => {}
-                    'C' | 'd' => i += 1,
+                    'i' => o.ignore_cmds = true,
+                    'b' => o.blacklist = true,
+                    'D' => { o.dry = true; o.show_deps = true; }
+                    'R' => resolve = true,
+                    'c' => showconf = true,
+                    'f' | 's' | 'l' => {}
+                    // The value is the rest of the word or the next one.
+                    'C' | 'd' | 'S' => {
+                        let v = if k + 1 < a.len() { Some(a[k + 1..].to_string()) } else { i += 1; args.get(i).cloned() };
+                        if c == 'C' { only = v; }
+                        break;
+                    }
                     'V' => { out("kmod version 1 (LeandrOS)\n"); return 0; }
                     'h' => { out(USAGE_PROBE); return 0; }
                     _ => { err(&format!("modprobe: invalid option -- '{}'\n", c)); return 2; }
@@ -358,31 +506,47 @@ fn modprobe(args: &[String]) -> i32 {
         }
         i += 1;
     }
+    o.conf = config(only.as_deref());
+    if showconf { show_config(&o.conf); return 0; }
     if names.is_empty() { err(USAGE_PROBE); return 2; }
-    let targets: Vec<&str> = if o.all || o.remove { names.clone() } else { names[..1].to_vec() };
-    if !o.all && !o.remove && names.len() > 1 && o.verbose { err("modprobe: module parameters are not supported and are ignored\n"); }
+    let many = o.all || o.remove;
+    let targets: Vec<&str> = if many { names.clone() } else { names[..1].to_vec() };
+    let params = if many { String::new() } else { names[1..].join(" ") };
     let mut rc = 0;
     for t in targets {
         // path
         if t.contains('/') {
             let n = norm(t);
-            let r = if o.remove { remove_one(&o, &n) } else { load_one(&o, &n, t, 0, &mut Vec::new()) };
+            let r = if o.remove { remove_one(&o, &n, 0) } else { load_one(&o, &n, t, &params, 0, &mut Vec::new()) };
             if r.is_err() { rc = 1; }
             continue;
         }
+        // kmod's order: alias lines of the configuration, module names, install/remove commands, the modules' own aliases.
         let n = norm(t);
-        let mut mods: Vec<String> = Vec::new();
-        if find_module(&n).is_some() || (o.remove && is_loaded(&n)) { mods.push(n.clone()); }
-        else { mods = resolve_alias(t); }
+        let mut mods = o.conf.alias(t);
+        let mut by_alias = true;
+        if mods.is_empty() {
+            if find_module(&n).is_some() || (o.remove && is_loaded(&n)) || o.conf.install_of(&n).is_some() || o.conf.remove_of(&n).is_some() {
+                mods.push(n.clone());
+                by_alias = false;
+            } else { mods = resolve_alias(t); }
+        }
         if mods.is_empty() {
             if !o.quiet { err(&format!("modprobe: FATAL: Module {} not found in directory {}\n", t, dir_hint())); }
             rc = 1;
             continue;
         }
+        if resolve { for m in mods { out(&format!("{}\n", m)); } continue; }
         for m in mods {
-            let r = if o.remove { remove_one(&o, &m) } else {
+            // A blacklisted module is not loaded through an alias (nor by its name with -b); that is no error.
+            if !o.remove && (by_alias || o.blacklist) && o.conf.blacklisted(&m) {
+                if o.verbose { err(&format!("modprobe: {} is blacklisted\n", m)); }
+                continue;
+            }
+            let r = if o.remove { remove_one(&o, &m, 0) } else {
                 match find_module(&m) {
-                    Some(p) => load_one(&o, &m, &p, 0, &mut Vec::new()),
+                    Some(p) => load_one(&o, &m, &p, &params, 0, &mut Vec::new()),
+                    None if o.conf.install_of(&m).is_some() && !o.ignore_cmds => load_one(&o, &m, "", &params, 0, &mut Vec::new()),
                     None => { if !o.quiet { err(&format!("modprobe: FATAL: Module {} not found in directory {}\n", m, dir_hint())); } Err(ENOENT) }
                 }
             };
@@ -392,7 +556,22 @@ fn modprobe(args: &[String]) -> i32 {
     rc
 }
 
-const USAGE_PROBE: &str = "Usage:\n\tmodprobe [options] [-i] [-b] modulename [module parameters...]\n\tmodprobe [options] -a [-i] [-b] modulename [modulename...]\n\tmodprobe [options] -r [-i] modulename [modulename...]\nOptions: -r remove, -n/--dry-run, -q quiet, -v verbose, -a all names, -f force (ignored)\n";
+/// `modprobe -c`: the configuration in effect, then the modules' own aliases.
+fn show_config(c: &modconf::Conf) {
+    for m in &c.blacklist { out(&format!("blacklist {}\n", m)); }
+    for (m, x) in &c.install { out(&format!("install {} {}\n", m, x)); }
+    for (m, x) in &c.remove { out(&format!("remove {} {}\n", m, x)); }
+    for (p, m) in &c.aliases { out(&format!("alias {} {}\n", p, m)); }
+    for (m, x) in &c.options { out(&format!("options {} {}\n", m, x)); }
+    for (m, a, b) in &c.softdep {
+        out(&format!("softdep {}{}{}\n", m, if a.is_empty() { String::new() } else { format!(" pre: {}", a.join(" ")) },
+                     if b.is_empty() { String::new() } else { format!(" post: {}", b.join(" ")) }));
+    }
+    out("\n# End of configuration files. Dumping indexes now:\n\n");
+    for a in aliases() { if let Some(s) = modalias_of(&a) { out(&format!("alias {} {}\n", s, a.module)); } }
+}
+
+const USAGE_PROBE: &str = "Usage:\n\tmodprobe [options] [-i] [-b] modulename [module parameters...]\n\tmodprobe [options] -a [-i] [-b] modulename [modulename...]\n\tmodprobe [options] -r [-i] modulename [modulename...]\nOptions: -r remove, -n/--dry-run, -D/--show-depends, -R/--resolve-alias, -c/--showconfig, -C FILE|DIR configuration,\n\t-i no install/remove commands, -b blacklist module names too, --first-time, -q quiet, -v verbose, -a all names, -f force (ignored)\n";
 
 // ---- rmmod, insmod, lsmod, modinfo ----------------------------------------------------------------------
 
@@ -537,9 +716,9 @@ fn modinfo(args: &[String]) -> i32 {
 
 // ---- dispatch -------------------------------------------------------------------------------------------
 
-fn tool(name: &str, args: &[String]) -> Option<i32> {
+fn tool(name: &str, args: &[String], env: *const *const u8) -> Option<i32> {
     Some(match name {
-        "modprobe" => modprobe(args),
+        "modprobe" => modprobe(args, env),
         "rmmod" => rmmod(args),
         "insmod" => insmod(args),
         "lsmod" => lsmod(args),
@@ -556,14 +735,14 @@ unsafe fn cstr_at(p: *const u8) -> String {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *const u8) -> i32 {
+pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *const u8) -> i32 {
     let args: Vec<String> = (0..argc as isize).map(|i| cstr_at(*argv.offset(i))).collect();
     let base = args[0].rsplit('/').next().unwrap_or("").to_string();
-    if let Some(rc) = tool(&base, &args[1..]) { return rc; }
+    if let Some(rc) = tool(&base, &args[1..], envp) { return rc; }
     // `kmod TOOL ...`, `kmod list`
     match args.get(1).map(|s| s.as_str()) {
         Some("list") => lsmod(&[]),
-        Some(t) => match tool(t, &args[2..]) {
+        Some(t) => match tool(t, &args[2..], envp) {
             Some(rc) => rc,
             None => { err(&format!("kmod: unknown command '{}'\n", t)); 2 }
         },

@@ -250,3 +250,23 @@ fn endpoint_zero_packet_size() {
     assert_eq!(ep0_packet(Speed::Low, 8), Some(8));
     for (s, b) in [(Speed::Low, 64), (Speed::Full, 0), (Speed::Full, 9), (Speed::High, 255), (Speed::Super, 16), (Speed::Super, 64)] { assert_eq!(ep0_packet(s, b), None); }
 }
+
+/// Two settings use the same address with different packet sizes; another
+/// interface follows.
+#[test]
+fn endpoints_of_one_setting_or_of_all() {
+    let mut c = vec![9u8, 2, 0, 0, 2, 1, 0, 0x80, 50];
+    let iface = |n: u8, alt: u8| [9u8, 4, n, alt, 1, 0xff, 0, 0, 0];
+    let ep = |a: u8, mps: u16| [7u8, 5, a, 2, mps as u8, (mps >> 8) as u8, 0];
+    for (n, alt, a, mps) in [(0u8, 0u8, 0x81u8, 64u16), (0, 1, 0x81, 512), (1, 0, 0x82, 32)] {
+        c.extend(iface(n, alt));
+        c.extend(ep(a, mps));
+    }
+    let get = |n, alt| crate::cfgdesc::scan_eps(&c, n, alt).iter().map(|e| (e.addr, e.mps)).collect::<Vec<_>>();
+    assert_eq!(get(0, Some(0)), [(0x81, 64)]);
+    assert_eq!(get(0, Some(1)), [(0x81, 512)]);
+    assert_eq!(get(0, None), [(0x81, 64), (0x81, 512)]);
+    assert_eq!(get(1, None), [(0x82, 32)]);
+    assert_eq!(get(0, Some(2)), []);
+    assert_eq!([0, 1, 2].map(|n| crate::cfgdesc::alt_settings(&c, n)), [2, 1, 0]);
+}

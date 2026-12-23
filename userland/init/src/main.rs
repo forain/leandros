@@ -2745,7 +2745,11 @@ unsafe fn mount_from_fstab() {
             write_str(")...\n");
             mkdir(entry.mountpoint.as_ptr(), 0o755);
         }
-        if fstab::mount_steps(entry.device.as_ptr(), entry.mountpoint.as_ptr(), entry.fstype.bytes(), &p) != 0 {
+        // `loop`: a loop device on the file, open until the mount is done.
+        let root = entry.mountpoint.bytes() == b"/";
+        let file = if root { Ok(None) } else { leandros_libc::loopdev::for_mount(entry.device.as_ptr(), &mut p) };
+        let source = match &file { Ok(Some(a)) => a.dev.as_ptr(), _ => entry.device.as_ptr() };
+        if file.is_err() || fstab::mount_steps(source, entry.mountpoint.as_ptr(), entry.fstype.bytes(), &p) != 0 {
             write_str(if p.user & user::NOFAIL != 0 { "  WARNING: mount failed (nofail, continuing)\n" }
                       else { "  WARNING: mount failed\n" });
         }

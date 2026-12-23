@@ -8,10 +8,13 @@ cache=writeback; root stays on NVMe). Usage: LEANDROS_RUN_ID=<lane> [LEANDROS_TE
 python3 blkfuatest.py [--dev nvme|virtio]
 
 `ktest=blkreuse` runs in the same boot: 400 plug-ins of a mock disk (block registry slots are reused, old
-indices stay dead).
+indices stay dead). Then `vfstest discard` runs on the scratch disk: BLKDISCARD works on NVMe and on virtio-blk, and is
+EOPNOTSUPP on a second virtio disk with `discard=off`; `fpostest -t` trims the root volume (f2fs on NVMe) under writes and
+discards a part of a loop device. On virtio the same runs on a mounted f2fs volume that is not the root, whose disk must
+refuse BLKDISCARD until it is unmounted.
 """
 import imgclone
-import os, subprocess, sys, time
+import os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -36,7 +39,16 @@ def main():
     dev = sys.argv[sys.argv.index("--dev") + 1] if "--dev" in sys.argv else "nvme"
     run_id_img = f"{run_id}-{dev}"
     img = os.path.join(REPO, f"blkfua-{run_id_img}.img")
-    with open(img, "wb") as f: f.truncate(256 * 1024 * 1024)
+    img2 = os.path.join(REPO, f"blkfua-{run_id_img}-2.img")
+    for p in (img, img2):
+        with open(p, "wb") as f: f.truncate(256 * 1024 * 1024)
+    # An f2fs volume that is not the root, on a disk with discard: nobody may discard it while it is mounted.
+    img3 = os.path.join(REPO, f"blkfua-{run_id_img}-3.img")
+    subprocess.run([sys.executable, os.path.join(REPO, "scripts", "mkfs-f2fs-home.py"), "create", img3, "--size", "256M"], check=True, stdout=subprocess.DEVNULL)
+    with open(img3, "r+b") as f:
+        for sb in (0, 4096):
+            f.seek(sb + 1024 + 124)
+            f.write("blkfuamnt".encode("utf-16-le").ljust(1024, b"\0"))
     base = os.environ.get("LEANDROS_DISK_IMAGE") or os.path.join(REPO, f"leandros-limine-{arch}.img")
     boot_img = os.path.join(REPO, f"blkfua-{run_id_img}-boot.img")
     if subprocess.run([*imgclone.CPC, base, boot_img]).returncode != 0:
@@ -51,7 +63,10 @@ def main():
             f"-drive if=none,id=nv,format=raw,file={img} -device nvme,id=nvc,serial=blkfua "
             "-device nvme-ns,bus=nvc,drive=nv,nsid=1")
     else:
-        env["LEANDROS_QEMU_EXTRA"] = f"-drive if=none,id=vb,format=raw,file={img},cache=writeback -device virtio-blk-pci,drive=vb"
+        env["LEANDROS_QEMU_EXTRA"] = (
+            f"-drive if=none,id=vb,format=raw,file={img},cache=writeback,discard=unmap -device virtio-blk-pci,drive=vb "
+            f"-drive if=none,id=vbo,format=raw,file={img2},cache=writeback -device virtio-blk-pci,drive=vbo,discard=off "
+            f"-drive if=none,id=vbm,format=raw,file={img3},cache=writeback,discard=unmap -device virtio-blk-pci,drive=vbm")
     ok = False
     try:
         drv("stop", timeout=60)
@@ -66,10 +81,22 @@ def main():
         print("\n".join(lines[-30:]))
         # The real-disk half must have run too: without `ktest.blkdev` the kernel test passes on the mocks alone.
         ok = "[KTEST] blkfua PASS" in log and "[KTEST] blkreuse PASS" in log and "[KTEST] summary:" in log and "ok   real disk: unfenced write works" in log
+        rc, out = drv("login", "root", "root", "240", timeout=500, env=env)
+        runs = [f"/bin/vfstest discard {node} {can}" for node, can in
+                ([("/dev/nvme1n1", "yes")] if dev == "nvme" else [("/dev/vda", "yes"), ("/dev/vdb", "no")])]
+        runs.append("mkdir -p /home/trim && /bin/fpostest -t /home/trim")
+        if dev != "nvme":
+            m = "/mnt/blkfuamnt"
+            runs.append(f"mkdir -p {m} && mount -t f2fs LABEL=blkfuamnt {m} && /bin/fpostest -t {m} && D=$(grep ' {m} ' /proc/mounts | cut -d' ' -f1) && "
+                        f"umount {m} && /bin/vfstest discard $D yes")
+        for cmd in runs:
+            rc, out = drv("run", f"{cmd}; echo DISCARD_RC=$?", "300", timeout=500, env=env)
+            print("\n".join(l for l in out.splitlines() if "discard" in l.lower() or "trim" in l.lower()))
+            ok = ok and re.search(r"^DISCARD_RC=0\s*$", out, re.M) is not None
     finally:
         try: drv("stop", timeout=60)
         except subprocess.TimeoutExpired: pass
-        for p in (img, boot_img):
+        for p in (img, img2, img3, boot_img):
             try: os.unlink(p)
             except OSError: pass
     print(f"PASS blkfua {dev}" if ok else f"FAIL blkfua {dev}")

@@ -3538,11 +3538,15 @@ fn mount_ids_next() -> u64 { MOUNT_IDS.load(Ordering::SeqCst) }
 /// They are kept as paths. One that was set before the mount was made lies below it, not in it: `made` is the mount's count plus one,
 /// or 0 when that is not known (then the path alone counts). An exited task waiting to be reaped holds no cwd or root (Linux drops
 /// its `fs_struct` in `do_exit`).
-pub fn cwd_or_root_in(prefix: &[u8], mntns: ns::NsId, made: u64) -> bool {
+pub fn cwd_or_root_in(prefix: &[u8], mntns: ns::NsId, made: u64) -> bool { cwd_or_root_holder(prefix, mntns, made).is_some() }
+
+/// The first task that makes [`cwd_or_root_in`] true, and whether by its root (else its cwd).
+pub fn cwd_or_root_holder(prefix: &[u8], mntns: ns::NsId, made: u64) -> Option<(Pid, bool)> {
     let within = |p: &Option<alloc::sync::Arc<[u8]>>, at: u64| at >= made
         && p.as_ref().map_or(false, |c| c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'));
     let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns && (within(&t.cwd, t.fs_at.0) || within(&t.root, t.fs_at.1)));
+    let r = rq.iter_tasks().filter(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns)
+        .find_map(|t| if within(&t.cwd, t.fs_at.0) { Some((t.pid, false)) } else if within(&t.root, t.fs_at.1) { Some((t.pid, true)) } else { None });
     r
 }
 

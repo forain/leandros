@@ -37,6 +37,7 @@ extern "C" fn t_info(sb: usize, out: *mut KFsInfo) {
     if f.has_ioctl() { flags |= KFSI_HAS_IOCTL; }
     if f.has_gate() { flags |= KFSI_GATE; }
     if f.wants_page_mkwrite() { flags |= KFSI_MKWRITE; }
+    if f.direct_open() { flags |= KFSI_DIRECT; }
     unsafe {
         *out = KFsInfo {
             magic: i.magic, features: i.features.0,
@@ -207,9 +208,9 @@ extern "C" fn t_write_direct(sb: usize, ino: u64, fh: u64, off: u64, src: *const
     match fs(sb).write_direct(Ino(ino), Fh(fh), off, bytes(src, len)) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
 }
 extern "C" fn t_writepages(sb: usize, ino: u64, p: *const KDirtyPage, n: usize) -> i32 {
-    let ks: &[KDirtyPage] = if n == 0 { &[] } else { unsafe { core::slice::from_raw_parts(p, n) } };
-    let v: Vec<DirtyPage> = ks.iter().map(|k| DirtyPage { pgoff: k.pgoff, frame_va: k.frame_va, len: k.len }).collect();
-    rv(fs(sb).writepages(Ino(ino), &v), |_| ())
+    // SAFETY: one layout (asserted beside `KDirtyPage`).
+    let v: &[DirtyPage] = if n == 0 { &[] } else { unsafe { core::slice::from_raw_parts(p as *const DirtyPage, n) } };
+    rv(fs(sb).writepages(Ino(ino), v), |_| ())
 }
 extern "C" fn t_getattr_ttl(sb: usize, ino: u64, a: *mut Attr, ttl: *mut u64) -> i32 {
     rv(fs(sb).getattr_ttl(Ino(ino)), |(x, t)| unsafe { *a = x; *ttl = t })

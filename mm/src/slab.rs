@@ -1120,6 +1120,25 @@ pub mod nofail {
     impl Scope<'_> {
         /// Pages this scope has taken from its pool so far.
         pub fn taken_pages(&self) -> usize { self.pool.taken_pages() - self.taken0 }
+
+        /// Leave the scope open and give a number (never 0) for it: for a caller that cannot hold a `Scope` (a module).
+        pub fn into_raw(self) -> usize {
+            let r = (self.slot + 1) << 1 | self.held as usize;
+            core::mem::forget(self);
+            r
+        }
+    }
+
+    /// End the scope behind `raw`. False: the running task has no such scope, nothing happened.
+    #[cold]
+    pub fn exit_raw(raw: usize) -> bool {
+        let (Some(slot), Some(h)) = ((raw >> 1).checked_sub(1).filter(|s| *s < SLOTS), hooks()) else { return false };
+        let id = (h.task_id)();
+        if id == 0 || SCOPE_ID[slot].load(Ordering::Relaxed) != id { return false; }
+        // SAFETY: the pool of a live scope is alive (`into_raw`'s caller answers for it).
+        let pool = unsafe { &*(SCOPE_POOL[slot].load(Ordering::Relaxed) as *const Pool) };
+        drop(Scope { held: raw & 1 != 0, slot, pool, taken0: 0, _nosend: core::marker::PhantomData });
+        true
     }
 
     /// Enter a scope if the pool holds at least `min_pages`; otherwise `Err`: the caller leaves its lock, calls

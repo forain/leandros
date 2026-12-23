@@ -165,6 +165,7 @@ impl fscore::SuperOps for XfsFs {
         names::force(rw)
     }
     fn trait_mutations(&self) -> bool { self.m.rw.is_some() }
+    fn direct_open(&self) -> bool { true }
     fn shutdown(&self) {
         if let Some(rw) = &self.m.rw {
             let _whole = kenv::Finish::new();

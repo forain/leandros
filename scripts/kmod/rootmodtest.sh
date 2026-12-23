@@ -18,7 +18,7 @@ trap restore EXIT
 case "$mod" in
     nvme) bus=nvme; dev='nvme0n1'; extra='nvme.rw=1'; board=''; modebits='' ;;   # NVMe is read-only by default; an f2fs root needs rw
     usb_storage) bus=usb; dev='sd[a-z]'; extra=''; board=''; modebits='' ;;
-    sdhci) bus=virtio; dev='vd[a-z]'; extra=''; board='--raspi4b'; modebits='--mode raspi4b'; [[ "$arch" == aarch64 ]] || { echo 'sdhci: aarch64 only'; exit 2; } ;;
+    sdhci) bus=virtio; dev='vdb'; extra=''; board='--raspi4b'; modebits='--mode raspi4b'; [[ "$arch" == aarch64 ]] || { echo 'sdhci: aarch64 only'; exit 2; } ;;
     *) echo "unknown module $mod"; exit 2 ;;
 esac
 sym=$(echo "$mod" | tr a-z A-Z)

@@ -3298,6 +3298,8 @@ fn sys_mmap_fd(addr: usize, len: usize, prot: usize,
 /// What [`sys_mmap_of`] says when a file was sealed while it mapped one: check the seals and map again.
 const MMAP_AGAIN: isize = -4096;
 
+fn is_block_device(kind: Option<vfs::VnodeKind>) -> bool { matches!(kind, Some(vfs::VnodeKind::BlockDev { .. })) }
+
 /// [`sys_mmap`] of `file`, which `fd` named (nothing for MAP_ANONYMOUS).
 fn sys_mmap_of(addr: usize, len: usize, prot: usize,
                flags: usize, fd: usize, off: usize, file: &vfs::FileRef) -> isize {
@@ -3311,9 +3313,8 @@ fn sys_mmap_of(addr: usize, len: usize, prot: usize,
     // VM_MAYWRITE): mprotect(PROT_WRITE) on it is EACCES, whatever the file system.
     let shared = flags & 0x01 != 0 && !file.is_none();
     let seal = if shared && file.is_file() && file.open_flags() & 3 != 0 { Some(vfs::seal_seq()) } else { None };
-    // The ring of a packet socket is the one mapping of a socket, and always writable.
     let write = shared && !matches!(file.kind(), Some(vfs::VnodeKind::SockAlias { .. }))
-        && (file.open_flags() & 3 == 0 || (prot & 2 == 0 && shared_write_sealed(file.kind())));
+        && (file.open_flags() & 3 == 0 || is_block_device(file.kind()) || (prot & 2 == 0 && shared_write_sealed(file.kind())));
     let via = match file.kind() {
         Some(vfs::VnodeKind::TmpFile { .. }) => file.mnt().or_else(|| vfs::fd_mnt(current_pid(), fd)).map_or(0, via_word),
         _ => 0,
@@ -3529,6 +3530,10 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         if file.open_flags() & O_PATH != 0 { return -9; } // EBADF
         if !file.allows(false) || flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && acc != O_RDWR { return -13; } // EACCES
     }
+
+    // A block device has no page cache, so a shared mapping of one is a copy like a private one. Good for reading; a store
+    // would never reach the device and msync would say it had. Refused, so programs fall back to pwrite.
+    if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && is_block_device(kind) { return -19; } // ENODEV
 
     // Step 1: Check if the fd is a device supporting direct mmap via ioctl 0x1007
     // /dev/zero maps as anonymous memory (the offset is ignored), as on
@@ -12193,6 +12198,7 @@ fn do_mount(
     // Resolve the type in the registry; each type mounts itself.
     let ty = match crate::fstype::get_or_load(fstype_str) { Some(t) => t, None => return -19 }; // ENODEV
     let mount = match ty.def().mount { Some(f) => f, None => return -22 }; // EINVAL: registered, not mountable
+    let _loops = crate::loopdisk::Mounting;
     mount(&MountCall { source: source_str, target: &target_path, target_str, fstype: fstype_str, flags, data: data_m, ex })
 }
 
@@ -12275,8 +12281,9 @@ pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
 pub(crate) fn mount_fuse(c: &MountCall<'_>) -> isize {
     fn any_dev(_: usize) -> bool { true }
     // `fuseblk`: the source is a block device, and the mount claims it (Linux `get_tree_bdev`).
+    let mut _claim = None;
     let dev = if c.fstype == "fuseblk" || c.fstype.starts_with("fuseblk.") {
-        let d = match blk_mount_args(c, any_dev) { Ok((d, ..)) => d, Err(e) => return e };
+        let d = match blk_mount_args(c, any_dev) { Ok((d, _, _, c)) => { _claim = Some(c); d } Err(e) => return e };
         if f2fs_server::dev_mounted(d) || f2fs_server::dev_detached(d) || crate::fstype::dev_mounted(d) { return -16; } // EBUSY
         Some(d)
     } else { None };
@@ -12300,7 +12307,9 @@ fn mount_point_static(target_str: &str) -> &'static str {
     }
 }
 
-fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize, bool, &'static str), isize> {
+/// Device, read-only, mount point, and the claim on the disk that keeps an eject away: hold it until the mount is in its file
+/// system's table.
+fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize, bool, &'static str, drivers::blkdev::DiskClaim), isize> {
     let (source_str, target_str, flags) = (c.source, c.target_str, c.flags);
     const MS_RDONLY: usize = 1;
     // Source forms: `/dev/root` (resolved now — see blkdev::resolve_root),
@@ -12335,9 +12344,9 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
             Err(drivers::blkdev::RootErr::Ambiguous) => return Err(-76), // ENOTUNIQ
         }
     } else if let Some(name) = source_str.strip_prefix("/dev/") {
-        match drivers::blkdev::lookup_name(name) {
-            Some(i) => i,
-            None => return Err(-6), // ENXIO, as an out-of-range /dev/vdX always was
+        match crate::loopdisk::find(name).unwrap_or_else(|| drivers::blkdev::lookup_name(name).ok_or(-6)) {
+            Ok(i) => i,
+            Err(e) => return Err(e), // ENXIO, as an out-of-range /dev/vdX always was
         }
     } else if let Ok(slot) = source_str.parse::<usize>() {
         match drivers::blkdev::id_at(slot) { Some(i) => i, None => return Err(-6) } // ENXIO
@@ -12347,6 +12356,7 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
         return Err(-22); // EINVAL
     };
 
+    let Some(claim) = drivers::blkdev::claim_mount(dev_idx) else { return Err(-16) }; // EBUSY
     if drivers::blkdev::describe(dev_idx).map_or(true, |d| d.gone) {
         return Err(-6); // ENXIO
     }
@@ -12373,7 +12383,7 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
     // was gone, so every later stat/open/getdents64 under it failed in
     // `call_port` (it was reported as ENOMEM). Only init, which never
     // exits, had working mounts.
-    Ok((dev_idx, read_only, mount_point))
+    Ok((dev_idx, read_only, mount_point, claim))
 }
 
 // ── overlay (lane ovl1) ──────────────────────────────────────────────────────────────────────
@@ -12887,7 +12897,7 @@ pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
 
 #[cfg(feature = "drv-xfs-fs")]
 pub(crate) fn mount_xfs(c: &MountCall<'_>) -> isize {
-    let (dev_idx, read_only, mount_point) = match blk_mount_args(c, xfs_server::probe) { Ok(x) => x, Err(e) => return e };
+    let (dev_idx, read_only, mount_point, _claim) = match blk_mount_args(c, xfs_server::probe) { Ok(x) => x, Err(e) => return e };
     let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
     let knobs = xfs_server::Knobs::from_cmdline(crate::boot_cmdline().unwrap_or(""))
         .with_options(core::str::from_utf8(&data).unwrap_or(""));
@@ -12918,7 +12928,16 @@ fn new_mount_extras(port: u32, flags: usize) {
 pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get(c.fstype) { Some(t) => t, None => return -19 };
     let Some(fst) = ty.def().module.clone() else { return -22 };
-    mount_fstype(c, &ty, &*fst, None)
+    // A type that can write is asked to when this mount wants it and the administrator allowed it; get_tree sees `ctx.rdonly`.
+    let rw = fst.flags().has(fscore::FsTypeFlags::RW) && fs_rw_allowed(c.fstype);
+    let tree: RwTree<'_> = &|_, x| fst.get_tree(x);
+    mount_fstype(c, &ty, &*fst, rw.then_some(tree))
+}
+
+/// `<type>.rw=1` on the kernel command line (`fat.rw=1` for vfat and exfat): this type may be mounted read-write.
+fn fs_rw_allowed(fstype: &str) -> bool {
+    let n = if matches!(fstype, "vfat" | "exfat") { "fat" } else { fstype };
+    crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t.strip_prefix(n) == Some(".rw=1"))
 }
 
 /// `vfat` / `exfat` built into the kernel (CONFIG_FAT_FS=y): the same `FsType` the loadable module registers, mounted by
@@ -12927,18 +12946,13 @@ pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
 #[cfg(feature = "drv-fat-fs")]
 pub(crate) fn mount_vfat(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get("vfat") { Some(t) => t, None => return -19 };
-    mount_fstype(c, &ty, &fat_server::FatType::VFAT, fat_rw().then_some(&|d, x| fat_server::get_tree_rw(d, x, false)))
+    mount_fstype(c, &ty, &fat_server::FatType::VFAT, fs_rw_allowed("vfat").then_some(&|d, x| fat_server::get_tree_rw(d, x, false)))
 }
 #[cfg(feature = "drv-fat-fs")]
 pub(crate) fn mount_exfat(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get("exfat") { Some(t) => t, None => return -19 };
-    mount_fstype(c, &ty, &fat_server::FatType::EXFAT, fat_rw().then_some(&|d, x| fat_server::get_tree_rw(d, x, true)))
+    mount_fstype(c, &ty, &fat_server::FatType::EXFAT, fs_rw_allowed("exfat").then_some(&|d, x| fat_server::get_tree_rw(d, x, true)))
 }
-#[cfg(feature = "drv-fat-fs")]
-fn fat_rw() -> bool { boot_flag("fat.rw=1") }
-/// Is `word` on the kernel command line?
-#[cfg(any(feature = "drv-fat-fs", feature = "drv-ext4-fs"))]
-fn boot_flag(word: &str) -> bool { crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == word) }
 
 /// `ext4` / `ext3` / `ext2` built into the kernel (CONFIG_EXT4_FS=y), mounted like the FAT types above. With `ext4.rw=1` on the kernel command
 /// line an `ext4` read-write request is served too.
@@ -12947,7 +12961,7 @@ pub(crate) fn mount_ext(c: &MountCall<'_>) -> isize {
     use ext4_server::ExtType;
     let fst = match c.fstype { "ext4" => &ExtType::EXT4, "ext3" => &ExtType::EXT3, "ext2" => &ExtType::EXT2, _ => return -19 };
     let ty = match crate::fstype::get(c.fstype) { Some(t) => t, None => return -19 };
-    mount_fstype(c, &ty, fst, (c.fstype == "ext4" && boot_flag("ext4.rw=1")).then_some(&ext4_server::get_tree_rw))
+    mount_fstype(c, &ty, fst, (c.fstype == "ext4" && fs_rw_allowed("ext4")).then_some(&ext4_server::get_tree_rw))
 }
 
 /// `nfs` / `nfs4` (CONFIG_NFS_FS=y): one client that speaks version 4.2; the source is `server:/path`, resolved by mount.nfs.
@@ -12969,10 +12983,10 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
     fn any_dev(_: usize) -> bool { true }
     let fl = fst.flags();
     let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
-    let (dev, read_only, mount_point) = if fl.has(fscore::FsTypeFlags::REQUIRES_DEV) || c.source.starts_with("/dev/") {
-        match blk_mount_args(c, any_dev) { Ok((d, ro, mp)) => (Some(d), ro, mp), Err(e) => return e }
+    let (dev, read_only, mount_point, _claim) = if fl.has(fscore::FsTypeFlags::REQUIRES_DEV) || c.source.starts_with("/dev/") {
+        match blk_mount_args(c, any_dev) { Ok((d, ro, mp, c)) => (Some(d), ro, mp, Some(c)), Err(e) => return e }
     } else {
-        (None, c.flags & 1 != 0, mount_point_static(c.target_str))
+        (None, c.flags & 1 != 0, mount_point_static(c.target_str), None)
     };
     let ro_only = fl.has(fscore::FsTypeFlags::RDONLY_ONLY);
     let rw = rw.filter(|_| !read_only).zip(dev);
@@ -13007,7 +13021,13 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
 }
 
 pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
-    let (dev_idx, read_only, mount_point) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
+    // A mount is made whole or not at all, also when the process is killed meanwhile.
+    let _finish = sched::ksync::MustFinish::new();
+    let (dev_idx, read_only, mount_point, _claim) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
+    if !crate::loopdisk::f2fs_ok(dev_idx) {
+        crate::serial_print_str("[F2FS] mount: the file of this loop device is on f2fs, overlay or FUSE itself, or its place is not known; not supported\n");
+        return -95; // EOPNOTSUPP
+    }
     let f2fs_data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
     // a lazily unmounted volume still holds the device, or another type has it (fuseblk takes any)
     if f2fs_server::dev_detached(dev_idx) || crate::fstype::dev_mounted(dev_idx) { return -16; }
@@ -13698,6 +13718,9 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
     }
     let fstype = match fstype_m.short() { Ok(v) => v, Err(e) => return e };
     if !tdir { return -20; }
+    // An unregistered type loads its module, as in the initial namespace: `mnt_may_mount` passed above.
+    let Some(ty) = core::str::from_utf8(&fstype).ok().and_then(crate::fstype::get_or_load) else { return -19 }; // ENODEV
+    if sched::ns::current_userns() != 0 && ty.def().entry.flags & fscore::FsTypeFlags::USERNS_MOUNT == 0 { return -1; } // EPERM
     if let Err(e) = mount_data_check(&fstype, data_m) { return e; }
     let mflags0 = vfs::ms_to_mnt(0, flags, false);
     match &fstype[..] {
@@ -13861,6 +13884,7 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     crate::fstype::for_each(&mut |d| {
         if r.is_none() { if let Some(u) = d.umount { r = u(target_str, umount_flags); } }
     });
+    crate::loopdisk::reap();
     // EINVAL: nothing mounted there -- unless the name does not exist at all (ENOENT, a dangling link).
     // Only asked on this failure path: a stat of a live mount point could call into its own server.
     r.unwrap_or_else(|| if umount_flags & 8 == 0 { follow_exists(&target_path).err().unwrap_or(-22) } else { -22 })
@@ -13921,6 +13945,86 @@ pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize
     Some(r)
 }
 
+/// What keeps an f2fs volume from a plain umount, checked in the order the umount cares about.
+enum MountHolder { File, Mapping, Overlay, Cwd(u32), Root(u32) }
+
+fn f2fs_holder(port: u32, target: &str) -> Option<MountHolder> {
+    drain_map_holds();
+    let t = target.trim_end_matches('/').as_bytes(); // "/" -> "": every cwd/root is below it
+    let mns = sched::current_mntns();
+    if fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) { return Some(MountHolder::File); }
+    if mmap_files_on_port(port) { return Some(MountHolder::Mapping); }
+    if fscore::stack::pinned(port) { return Some(MountHolder::Overlay); }
+    sched::cwd_or_root_holder(t, mns, vfs::mount_made(target, port)).map(|(p, root)| if root { MountHolder::Root(p) } else { MountHolder::Cwd(p) })
+}
+
+/// One log line naming what made a plain umount EBUSY (a holder may be gone before anybody can look in /proc).
+/// At most one a second.
+fn report_busy_umount(port: u32, target: &str, why: &MountHolder) {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let (now, last) = (sched::monotonic_ns(), LAST.load(Relaxed));
+    if last != 0 && now.saturating_sub(last) < 1_000_000_000 { return; }
+    if LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() { return; }
+    struct Line { b: [u8; 384], n: usize }
+    impl core::fmt::Write for Line {
+        fn write_str(&mut self, t: &str) -> core::fmt::Result {
+            for c in t.chars() {
+                let k = c.len_utf8();
+                if self.n + k > self.b.len() { return Err(core::fmt::Error); }
+                c.encode_utf8(&mut self.b[self.n..]);
+                self.n += k;
+            }
+            Ok(())
+        }
+    }
+    let mut l = Line { b: [0; 384], n: 0 };
+    let show = |p: &[u8]| -> [u8; 128] {
+        let mut o = [0u8; 128];
+        for (d, &c) in o.iter_mut().zip(p) { *d = if (0x20..0x7f).contains(&c) { c } else { b'?' }; }
+        o
+    };
+    use core::fmt::Write;
+    let _ = write!(l, "[UMOUNT] {} is busy: ", target);
+    let _ = match why {
+        MountHolder::File => {
+            let sv = fscore::serve::get(port);
+            let n = sv.as_ref().map_or(0, |s| s.open_files());
+            match sv.and_then(|s| s.an_open_file()) {
+                Some((ino, p, len)) => {
+                    let p = show(&p[..len]);
+                    write!(l, "{} open file(s), one is inode {} ({})", n, ino, core::str::from_utf8(&p[..len]).unwrap_or("?"))
+                }
+                None => write!(l, "an open file, closed by now"),
+            }
+        }
+        MountHolder::Mapping => {
+            let m = MMAP_FILES.lock().v.iter().enumerate().find_map(|(i, e)| e.as_ref().filter(|e| e.port == port).map(|e| (i, e.ino, e.refs)));
+            match m {
+                Some((i, ino, refs)) => {
+                    let mut b = [0u8; 128];
+                    let len = exec_file_name(MMAP_CAP_BASE + i, &mut b);
+                    let p = show(&b[..len]);
+                    write!(l, "a mapping of inode {} ({}), {} reference(s)", ino, core::str::from_utf8(&p[..len]).unwrap_or("?"), refs)
+                }
+                None => write!(l, "a mapping, gone by now"),
+            }
+        }
+        MountHolder::Overlay => write!(l, "an overlay is stacked on it"),
+        MountHolder::Cwd(p) | MountHolder::Root(p) => {
+            let mut c = [0u8; 15];
+            let n = sched::comm_of(*p, &mut c).min(15);
+            let s = show(&c[..n]);
+            write!(l, "the {} of task {} ({})", if matches!(why, MountHolder::Cwd(_)) { "working directory" } else { "root" },
+                p, core::str::from_utf8(&s[..n]).unwrap_or("?"))
+        }
+    };
+    if l.n == l.b.len() { l.n -= 1; }
+    l.b[l.n] = b'\n';
+    l.n += 1;
+    crate::serial_print_str(core::str::from_utf8(&l.b[..l.n]).unwrap_or("[UMOUNT] busy\n"));
+}
+
 /// umount of an f2fs volume. Without MNT_DETACH an open file, a live mapping, a task's cwd or chroot root
 /// inside, or an overlay stacked on it is EBUSY (what xfs/serve do). Every dirty page, mapped ones included, is written
 /// back BEFORE the mount lock is taken (writepages takes it); the TOCTOU between check and teardown is accepted.
@@ -13952,12 +14056,9 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
             return Some(r);
         }
     }
-    let busy = || {
-        drain_map_holds();
-        let t = target_str.trim_end_matches('/'); // "/" -> "": every cwd/root is below it
-        let mns = sched::current_mntns();
-        fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port) || fscore::stack::pinned(port)
-            || sched::cwd_or_root_in(t.as_bytes(), mns, vfs::mount_made(target_str, port))
+    let busy = || match f2fs_holder(port, target_str) {
+        Some(why) => { report_busy_umount(port, target_str, &why); true }
+        None => false,
     };
     if plain && busy() { return Some(-16); }
     // MNT_DETACH with a holder (open file or mapping): the volume leaves the path tree now and stays fully live until
@@ -17582,7 +17683,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     }
 
     // File-range ioctls (lane fsrange): chattr flags, FIEMAP and the reflink family on a regular file.
-    if matches!(cmd, 0x8008_6601 | 0x4008_6602 | 0xc020_660b | 0x4004_9409 | 0x4020_940d | 0xc018_9436) {
+    if matches!(cmd, 0x8008_6601 | 0x4008_6602 | 0xc020_660b | 0xc018_5879 | 0x4004_9409 | 0x4020_940d | 0xc018_9436) {
         let file = vfs::fd_ref(pid, fd);
         if file.regular_flags().is_some() {
             let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);

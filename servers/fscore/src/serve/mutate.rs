@@ -337,7 +337,8 @@ impl Serve {
                 Ok(0)
             })(),
             VFS_SYMLINK => (|| {
-                let target = host.cstr(a(0));
+                // A copy: these bytes are the caller's, and the filesystem reads them while the directory is pinned.
+                let target = host.cstr(a(0)).to_vec();
                 let full = host.cstr(a(1));
                 if target.is_empty() { return Err(Wr::E(ENOENT)); }
                 let Pw { p, name, trailing, .. } = self.parent_walk(host, full, c, cx, true)?;
@@ -346,7 +347,7 @@ impl Serve {
                 let (sq, iq, ep) = self.seed_pre(p.ino, &name);
                 let g0 = self.ig_now(p.ino);
                 let pin = self.pin(&p)?;
-                let e = self.fs.create_x(Ino(p.ino), &name, NewNode::Symlink(target), 0o777, cx);
+                let e = self.fs.create_x(Ino(p.ino), &name, NewNode::Symlink(&target), 0o777, cx);
                 drop(pin);
                 self.post_inode(host, p.ino, g0, e.as_ref().ok().and_then(|r| r.1.dir));
                 let e = e?.0;
@@ -594,7 +595,8 @@ impl Serve {
                 let now = self.checked(SetAttr::default(), &n.v);
                 let want = host.cstr(a(1));
                 if want.len() > xattr::XATTR_NAME_MAX { return Err(Wr::E(ERANGE)); }
-                let (idx, suf) = xattr::split_name(want).ok_or(Wr::E(EOPNOTSUPP))?;
+                let want = want.to_vec(); // (read again while the inode is pinned)
+                let (idx, suf) = xattr::split_name(&want).ok_or(Wr::E(EOPNOTSUPP))?;
                 if let Err(e) = xattr::may_write_xattr(idx, &fm(&n.v), c, n.v.acl.as_ref().map(|x| &x[..])) { return Err(Wr::E(Errno(e.abs()))); }
                 let (ns, name): (XattrNs, &[u8]) = match idx {
                     xattr::IDX_USER => (XattrNs::User, suf),

@@ -100,8 +100,9 @@ impl Serve {
     /// First half of the teardown, before the server's `shutdown`: no sync(2), syncfs or flusher round that still holds this
     /// `Serve` may reach the server afterwards (the device may have its next owner by then), then the dirty pages of a
     /// writable `Back` mount and the server's `sync_fs`. A fatal signal of the caller does not cut it short: what is not
-    /// written here is lost. Only the wait for the others ends with one, with None: nothing was written, the server may still be
-    /// in use, and the caller must leave the teardown (this call included) to somebody who can wait.
+    /// written here is lost. Hence [`sync_before_umount_with`](Self::sync_before_umount_with), which takes most of the work away.
+    /// Only the wait for the others ends with one, with None: nothing was written, the server may still be in use, and the caller
+    /// must leave the teardown (this call included) to somebody who can wait.
     #[must_use]
     pub fn umount_sync_with(&self, store: &dyn PageStore) -> Option<R<()>> {
         self.syncs.fetch_or(CLOSING, SeqCst);
@@ -113,6 +114,13 @@ impl Serve {
         let drained = self.drain(store, false);
         if self.is_ro() || self.info.wpolicy != WritePolicy::Back || self.info.features.has(FsFeatures::REMOTE) { return Some(drained); }
         Some(drained.and(self.sync_all_with(store, true, false)))
+    }
+
+    /// The long part of an unmount, while the mount is still whole. Err(EINTR): the caller was killed, the mount stays. Other
+    /// errors are found again and reported by the teardown.
+    pub fn sync_before_umount_with(&self, store: &dyn PageStore) -> R<()> {
+        if self.is_ro() || self.info.wpolicy != WritePolicy::Back || self.info.features.has(FsFeatures::REMOTE) { return Ok(()); }
+        match self.sync_with(store, true) { Err(Errno(4)) => Err(Errno(4)), _ => Ok(()) }
     }
 
     /// Bind the superblock id the page-cache keys of this mount use (the kernel's fast-path table does it at attach).
@@ -135,6 +143,7 @@ impl Serve {
         match self.fm_with(store).filter(|_| !self.info.features.has(FsFeatures::OWN_SYNC)) {
             Some(fm) if killable => syncer::sync_mount(&fm, &*self.fs, wait),
             Some(fm) => syncer::sync_mount_final(&fm, &*self.fs),
+            None if killable && wait => self.fs.sync_fs_killable(&|| store.fatal()),
             None => self.fs.sync_fs(wait),
         }
     }
@@ -210,6 +219,8 @@ impl Serve {
     pub fn fsync_fid(&self, fid: u64, datasync: bool) -> R<()> { self.fsync_with(&crate::kstore::KSTORE, fid, datasync) }
     #[cfg(feature = "kstore")]
     pub fn umount_sync(&self) -> Option<R<()>> { self.umount_sync_with(&crate::kstore::KSTORE) }
+    #[cfg(feature = "kstore")]
+    pub fn sync_before_umount(&self) -> R<()> { self.sync_before_umount_with(&crate::kstore::KSTORE) }
     #[cfg(feature = "kstore")]
     pub fn flush_tick(&self, st: &mut syncer::FlushState, now: u64) -> usize { self.flush_tick_with(&crate::kstore::KSTORE, st, now) }
     #[cfg(feature = "kstore")]

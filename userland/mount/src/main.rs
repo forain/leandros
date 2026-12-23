@@ -7,6 +7,7 @@
 extern crate leandros_libc;
 
 use leandros_libc::fstab::{self, ms, user, Entry, Line, Name, Opts, Parsed};
+use leandros_libc::loopdev;
 use leandros_libc::{close, execve, fork, get_errno, geteuid, mkdir, open, wait4, write, STDERR_FILENO, STDOUT_FILENO};
 
 /// Exit codes of mount(8).
@@ -46,7 +47,7 @@ fn errno_text(e: i32) -> &'static str {
         30 => "cannot mount read-write: the device is write-protected",
         36 => "a name is too long",
         76 => "more than one disk matches",
-        95 => "not supported",
+        95 => "not supported (an f2fs image cannot be mounted from a file on f2fs, overlay or FUSE)",
         _ => "mount(2) failed",
     }
 }
@@ -146,6 +147,32 @@ unsafe fn do_one(spec: &Name, dir: &Name, fstype: &Name, base: &[u8], c: &Conf) 
     // Before anything else, so that a missing directory is not taken for a missing device.
     if !exists(dir.as_ptr()) { warn!(dir.bytes(), ": mount point does not exist."); return ex::FAIL; }
 
+    // nofail: a device that is not there is no failure (the mount point was looked at above). ENODEV is an unknown type,
+    // but for /dev/root, which stands for a disk that is still to be found.
+    let forgive = |p: &Parsed, spec: &Name, e: i32| p.user & user::NOFAIL != 0 && plain && (matches!(e, 2 | 6) || e == 19 && spec.bytes() == b"/dev/root");
+
+    // `loop`: a loop device on the file is mounted instead. Kept open until the mount is done; it goes away with the last use.
+    let (mut spec, mut _file) = (*spec, None);
+    if plain && !c.fake {
+        let asked_ro = p.flags & ms::RDONLY != 0;
+        match loopdev::for_mount(spec.as_ptr(), &mut p) {
+            Ok(None) => {}
+            Ok(Some(a)) => {
+                if !asked_ro && p.flags & ms::RDONLY != 0 { warn!(spec.bytes(), " can only be read, mounting read-only"); }
+                spec = Name::new();
+                let _ = spec.push(cstr(a.dev.as_ptr())); // (32 bytes)
+                _file = Some(a);
+            }
+            Err(e) => {
+                if forgive(&p, &spec, e) { return ex::OK; }
+                let why = match e { 22 => "bad number in offset= or sizelimit=", 30 => "the file can only be read", 16 => "it has another loop device", _ => errno_text(e) };
+                warn!(dir.bytes(), ": no loop device for ", spec.bytes(), ": ", why, ".");
+                return ex::FAIL;
+            }
+        }
+    }
+    let spec = &spec;
+
     if !c.internal && p.flags & (ms::BIND | ms::MOVE) == 0 {
         if let Some((path, cut)) = helper_for(fstype.bytes()) {
             return run_helper(&path, spec, dir, if cut { Some(fstype) } else { None }, &p, c);
@@ -162,10 +189,7 @@ unsafe fn do_one(spec: &Name, dir: &Name, fstype: &Name, base: &[u8], c: &Conf) 
         e = fstab::mount_steps(spec.as_ptr(), dir.as_ptr(), fstype.bytes(), &p);
     }
     if e == 0 { return ex::OK; }
-    // nofail: a device that is not there is no failure (the mount point was looked at above). ENODEV is an unknown type,
-    // but for /dev/root, which stands for a disk that is still to be found.
-    let gone = matches!(e, 2 | 6) || e == 19 && spec.bytes() == b"/dev/root";
-    if p.user & user::NOFAIL != 0 && plain && gone { return ex::OK; }
+    if forgive(&p, spec, e) { return ex::OK; }
     if e == 1 && geteuid() != 0 { warn!(dir.bytes(), ": must be superuser to use mount."); return ex::USAGE; }
     warn!(dir.bytes(), ": ", errno_text(e), " (", spec.bytes(), ", type ", fstype.bytes(), ").");
     ex::FAIL

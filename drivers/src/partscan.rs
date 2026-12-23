@@ -269,7 +269,10 @@ fn gpt_at<F: FnMut(u64, &mut [u8]) -> bool>(
 
     let bytes = nent as usize * esize;
     let nsec = (bytes + ss - 1) / ss;
-    let mut arr = alloc::vec![0u8; nsec * ss];
+    // Up to 4 MiB because the medium says so: when there is no memory for it, the table is skipped.
+    let mut arr = Vec::new();
+    if arr.try_reserve_exact(nsec * ss).is_err() { return None; }
+    arr.resize(nsec * ss, 0u8);
     if !read(entry_lba, &mut arr) { return None; }
     if crc32(&arr[..bytes]) != ecrc { return None; }
 

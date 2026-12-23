@@ -27,6 +27,9 @@ pub trait SuperOps {
     fn root(&self) -> Ino;
     fn statfs(&self) -> R<StatFs>;
     fn sync_fs(&self, wait: bool) -> R<()>;
+    /// `sync_fs(true)` for a caller who may be killed while it runs (sync, syncfs, the sync before an unmount): one that can take
+    /// long asks `killed` between two steps and ends with EINTR. What is left stays for the next sync.
+    fn sync_fs_killable(&self, _killed: &dyn Fn() -> bool) -> R<()> { self.sync_fs(true) }
     fn reconfigure(&self, _ctx: &FsContext) -> R<()> { Err(EINVAL) }
     /// Handles: ESTALE on generation mismatch.
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr>;
@@ -69,6 +72,9 @@ pub trait SuperOps {
     fn has_ioctl(&self) -> bool { false }
     /// `gate` is implemented and nodes may carry `ATTR_GATED` / `ATTR_GATE_WR` (a loadable module must opt in: `KFSI_GATE`).
     fn has_gate(&self) -> bool { false }
+    /// The mount's messages go to `Serve::handle` and nothing else, so the VFS may open, stat and close its files without one
+    /// (`Serve::set_direct`; a loadable module says so with `KFSI_DIRECT`).
+    fn direct_open(&self) -> bool { false }
     /// TRANSITIONAL: a message not yet served by the traits (migration knob
     /// `fscore.fs=<list>`; xfs/fuse only, f2fs no longer uses it); deleted when the last filesystem is migrated.
     #[cfg(feature = "kernel")]

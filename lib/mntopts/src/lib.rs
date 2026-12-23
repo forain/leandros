@@ -167,8 +167,6 @@ pub fn words(s: &[u8]) -> impl Iterator<Item = &[u8]> {
 pub enum OptErr {
     /// The options for the file system are longer than a [`Opts`] holds.
     TooLong,
-    /// `loop`: there are no loop devices.
-    Loop,
     /// `x-mount.mkdir=` with something else than an octal mode.
     BadMode,
 }
@@ -176,7 +174,6 @@ impl OptErr {
     pub fn text(self) -> &'static str {
         match self {
             OptErr::TooLong => "the option list is too long",
-            OptErr::Loop => "option \"loop\" is not supported",
             OptErr::BadMode => "bad mode in x-mount.mkdir=",
         }
     }
@@ -195,6 +192,8 @@ pub struct Parsed {
     pub rw: bool,
     /// `x-mount.mkdir[=mode]`: create the mount point.
     pub mkdir: Option<u32>,
+    /// `loop`, `loop=`, `offset=` and `sizelimit=`: for the loop device that the mounting program sets up.
+    pub loopdev: Opts,
     /// Everything else: the data string of mount(2).
     pub data: Opts,
 }
@@ -248,7 +247,7 @@ impl Parsed {
             b"user" | b"users" => { self.user |= user::USER; self.flags |= ms::NOSUID | ms::NODEV | ms::NOEXEC; }
             b"owner" | b"group" => { self.user |= user::USER; self.flags |= ms::NOSUID | ms::NODEV; }
             b"nouser" | b"nousers" | b"noowner" | b"nogroup" => self.user &= !user::USER,
-            b"loop" => return Err(OptErr::Loop),
+            b"loop" | b"offset" | b"sizelimit" => if !self.loopdev.push_word(w) { return Err(OptErr::TooLong); },
             b"x-mount.mkdir" | b"X-mount.mkdir" => {
                 let mode = w.get(key.len() + 1..).unwrap_or(b"");
                 let mode = mode.strip_prefix(b"\"").and_then(|m| m.strip_suffix(b"\"")).unwrap_or(mode);

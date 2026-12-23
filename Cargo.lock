@@ -228,6 +228,7 @@ dependencies = [
  "fat-core",
  "fscore",
  "kmod-fs",
+ "kmod-kapi",
  "kmod-rt",
  "mm",
  "sched",
@@ -376,6 +377,14 @@ version = "0.1.0"
 dependencies = [
  "kmod-rt",
  "mm",
+]
+
+[[package]]
+name = "kmod-badfscore"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "kmod-rt",
 ]
 
 [[package]]
@@ -1022,6 +1031,10 @@ dependencies = [
 
 [[package]]
 name = "mntopts"
+version = "0.1.0"
+
+[[package]]
+name = "modconf"
 version = "0.1.0"
 
 [[package]]
