@@ -1640,13 +1640,12 @@ pub fn sg_pages_of_obj(obj: u32) -> Option<alloc::vec::Vec<usize>> {
 /// Return a dumb buffer's pages to the buddy allocator, contiguous or scattered.
 fn dumb_free_backing(b: &DumbBuf) {
     v3d_dumb_va_release(b.obj);
-    bo_uncharge(b.obj);
     if !b.sg {
-        bo_free_block(b.phys, b.order);
+        pages_free(b.phys, b.order);
         return;
     }
     if let Some(frames) = DUMB_SG.lock().remove(&b.obj) {
-        for (p, o) in frames { bo_free_block(p, o); }
+        for (p, o) in frames { pages_free(p, o); }
     }
 }
 
@@ -1664,36 +1663,144 @@ fn dumb_free_backing(b: &DumbBuf) {
 // `sys_mmap` installs them with `map_shared_frames`, whose VMA owns those pins.
 // munmap (also partial), mremap, fork (each child VMA takes its own +1) and
 // exit already release such a VMA page by page with `unref_or_free`. The BO's
-// own teardown releases its pages through `bo_free_block`, which frees the
-// block whole when nothing else holds a page of it, and otherwise drops the
-// owner's reference page by page so the last holder frees each page.
+// own teardown releases its pages through `pages_free`, which frees the
+// block whole when nothing else holds a page of it, and otherwise keeps it
+// until the last mapping is gone.
 //
 // Ordering: a pin finds the BO under its map lock; teardown removes the record
 // under that same lock before it frees. A pin therefore either lands before
 // the removal (and teardown sees the page tracked) or finds nothing.
 
-/// Buffer pages per user (`drm_quota`).
+/// Buffer pages per user (`drm_quota`). Leaf lock.
 static BO_LEDGER: Mutex<crate::drm_quota::Ledger> = Mutex::new(crate::drm_quota::Ledger::new());
 
-/// Charge the pages of a new BO object to the calling user: at most three
-/// quarters of the memory for one user, unlimited with CAP_SYS_RESOURCE (and
-/// for the kernel itself). ENOMEM above that, and nothing is charged.
-fn bo_charge(obj: u32, pages: usize) -> Result<(), DriverError> {
-    if sched::caps::host_capable(CAP_SYS_RESOURCE) { return Ok(()); }
-    let uid = sched::ruid_of(sched::current_pid());
-    if BO_LEDGER.lock().charge(uid, obj, pages, mm::buddy::total_pages() / 4 * 3) { Ok(()) } else { Err(DriverError::Errno(12)) }
+/// The calling user, and the pages they may have: three quarters of the
+/// memory. `None` with CAP_SYS_RESOURCE (and for the kernel itself): no limit, not counted.
+fn bo_limit() -> Option<(u32, usize)> {
+    const CAP_SYS_RESOURCE: u32 = 24;
+    if sched::caps::host_capable(CAP_SYS_RESOURCE) { return None; }
+    Some((sched::ruid_of(sched::current_pid()), mm::buddy::total_pages() / 4 * 3))
 }
 
-const CAP_SYS_RESOURCE: u32 = 24;
+/// Charge the pages `[phys, phys + pages * 4096)` of a new buffer to the
+/// calling user. False above the limit, and nothing is charged.
+/// The charge ends when `pages_free` has given the pages back.
+pub fn pages_charge(phys: usize, pages: usize) -> bool {
+    let Some((uid, limit)) = bo_limit() else { return true };
+    if BO_LEDGER.lock().charge(uid, phys >> 12, pages, limit) { return true; }
+    // Buffers that are gone may still be charged because their last unmapping was just now.
+    lingering_reap();
+    BO_LEDGER.lock().charge(uid, phys >> 12, pages, limit)
+}
 
-/// The object is gone.
-fn bo_uncharge(obj: u32) { BO_LEDGER.lock().uncharge(obj); }
+/// The same for an object that has no pages here: it counts as one.
+fn bo_charge_obj(obj: u32) -> Result<(), DriverError> {
+    let Some((uid, limit)) = bo_limit() else { return Ok(()) };
+    if BO_LEDGER.lock().charge_obj(uid, obj, limit) { Ok(()) } else { Err(DriverError::Errno(12)) }
+}
+fn bo_uncharge_obj(obj: u32) { BO_LEDGER.lock().uncharge_obj(obj); }
 
-/// Free a BO backing block of `2^order` pages at `phys`, honouring mmap pins.
-fn bo_free_block(phys: usize, order: usize) {
-    if mm::pageref::free_block_pinned(phys, order) {
-        BO_FREES_DEFERRED.fetch_add(1, Ordering::Relaxed);
+/// A zeroed block of `2^order` pages for a buffer, charged to the calling user.
+/// `Err(true)`: the user is at the limit; `Err(false)`: no such block is free.
+fn block_alloc(order: usize) -> Result<usize, bool> {
+    let phys = match mm::buddy::alloc(order) {
+        Some(p) => p,
+        None => { lingering_reap(); mm::buddy::alloc(order).ok_or(false)? }
+    };
+    if !pages_charge(phys, 1 << order) { mm::buddy::free(phys, order); return Err(true); }
+    pages_zero(phys, 4096usize << order);
+    Ok(phys)
+}
+
+/// `block_alloc` for the GPU backends. Give the block back with `pages_free`.
+pub fn pages_alloc(order: usize) -> Option<usize> { block_alloc(order).ok() }
+
+/// Clear `[phys, phys + len)`, which may be large: where interrupts are masked
+/// and no spin lock is held, they get a window every 2 MiB.
+pub fn pages_zero(phys: usize, len: usize) {
+    const STEP: usize = 2 << 20;
+    let base = mm::phys_to_virt(phys) as *mut u8;
+    let mut off = 0;
+    while off < len {
+        let n = (len - off).min(STEP);
+        unsafe { ptr::write_bytes(base.add(off), 0, n); }
+        off += n;
+        if off < len && sched::irqs_masked() && sched::current_pid() != 0
+            && !sched::irqctx::in_interrupt() && sched::irqctx::atomic_depth() == 0 && sched::spinheld::held() == 0 {
+            // No task switch: the caller holds pages nobody else knows about.
+            sched::preempt_disable();
+            sched::irq_window();
+            sched::preempt_enable_no_resched();
+        }
     }
+}
+
+/// A buffer is done with the `2^order` pages at `phys`. Pages of a charged
+/// block that is still mapped stay with the kernel, and charged, until the last
+/// mapping is gone, as in Linux, where a mapping holds the whole object. A
+/// block without a charge goes back page by page (`free_block_pinned`).
+/// True when some page was still held.
+pub fn pages_free(phys: usize, order: usize) -> bool {
+    let len = mm::buddy::PAGE_SIZE << order;
+    if !mm::pageref::any_tracked(phys, len) { block_give_back(phys, order); return false; }
+    BO_FREES_DEFERRED.fetch_add(1, Ordering::Relaxed);
+    let queued = BO_LEDGER.lock().is_charged(phys >> 12) && {
+        let mut l = LINGERING.lock();
+        let ok = l.try_reserve(1).is_ok();
+        if ok { mm::pageref::watch_releases(true); l.push(Lingering { phys, order, clear: 0 }); }
+        ok
+    };
+    if queued {
+        // The last mapping may have gone before the push.
+        lingering_kick();
+    } else {
+        BO_LEDGER.lock().uncharge(phys >> 12, 1 << order);
+        mm::pageref::free_block_pinned(phys, order);
+    }
+    true
+}
+
+/// End the charge, then free: once free, the pages may be charged to somebody else.
+fn block_give_back(phys: usize, order: usize) {
+    BO_LEDGER.lock().uncharge(phys >> 12, 1 << order);
+    // Through kva's gate: a module's mapping of these pages may still be going away.
+    mm::kva::free_frames(phys, order, mm::kva::buddy_free);
+}
+
+/// A block whose buffer is gone and that some process still maps.
+struct Lingering {
+    phys: usize,
+    order: usize,
+    /// Bytes from the start that nobody maps. They stay so: only a mapping of
+    /// a page can give rise to another one.
+    clear: usize,
+}
+/// Leaf lock.
+static LINGERING: Mutex<Vec<Lingering>> = Mutex::new(Vec::new());
+
+/// Free the lingering blocks nobody maps any more. Task context, no lock held.
+fn lingering_reap() {
+    let mut list = ::core::mem::take(&mut *LINGERING.lock());
+    list.retain_mut(|b| {
+        let len = mm::buddy::PAGE_SIZE << b.order;
+        if let Some(off) = mm::pageref::first_tracked(b.phys + b.clear, len - b.clear) { b.clear += off; return true; }
+        block_give_back(b.phys, b.order);
+        mm::pageref::watch_releases(false);
+        false
+    });
+    if list.is_empty() { return; }
+    let mut l = LINGERING.lock();
+    // What was queued meanwhile is the shorter list.
+    ::core::mem::swap(&mut *l, &mut list);
+    l.append(&mut list);
+}
+
+/// Look at the lingering blocks soon. Any context: `mm::pageref` calls it after
+/// an unmapping gave pages back while there are such blocks.
+pub fn lingering_kick() {
+    extern "C" fn run(_: usize) { lingering_reap(); }
+    static WORK: sched::workqueue::Work = sched::workqueue::Work::new(run, 0);
+    sched::workqueue::queue_work(&WORK);
 }
 
 /// BO teardowns that found a page still mapped (diagnostic).
@@ -3888,7 +3995,7 @@ fn blob_unref(obj: u32, detach_ctx: u32) -> bool {
     let dead = if zero { m.remove(&obj) } else { None };
     drop(m); // never hold a BO map across the device round-trip
     if let Some(o) = dead.as_ref() {
-        bo_uncharge(obj);
+        bo_uncharge_obj(obj);
         crate::drm_offset::release(o.phys as u64);
         crate::drm_offset::release(o.map_phys);
     }
@@ -3964,7 +4071,7 @@ fn blob_unref(obj: u32, detach_ctx: u32) -> bool {
             }
         }
         if o.phys != 0 {
-            bo_free_block(o.phys, o.order);
+            pages_free(o.phys, o.order);
         }
         let _ = o.size;
     }
@@ -10185,42 +10292,37 @@ impl DrmDeviceInterface {
         let pages = size.div_ceil(4096);
         let order = pages.next_power_of_two().trailing_zeros() as usize;
         let obj = NEXT_BO_OBJ.fetch_add(1, Ordering::Relaxed);
-        bo_charge(obj, pages)?;
         // Fast path: one contiguous block. Under fragmentation (or for a large
         // texture the power-of-two rounding would double) fall back to a list of
         // 2 MiB chunks and single pages covering exactly `pages`.
         let mut frames: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
-        let first = if force_scatter() { None } else { mm::buddy::alloc(order) };
+        let first = if force_scatter() { None } else {
+            match block_alloc(order) { Ok(p) => Some(p), Err(true) if order == 0 => return Err(DriverError::Errno(12)), Err(_) => None }
+        };
         let phys = match first {
             Some(p) => p,
             None => {
                 let mut left = pages;
                 while left > 0 && frames.len() < 4096 {
                     let want = if left >= 512 { 9 } else { 0 };
-                    let got = mm::buddy::alloc(want).map(|p| (p, want))
-                        .or_else(|| if want > 0 { mm::buddy::alloc(0).map(|p| (p, 0)) } else { None });
+                    let got = block_alloc(want).ok().map(|p| (p, want))
+                        .or_else(|| if want > 0 { block_alloc(0).ok().map(|p| (p, 0)) } else { None });
                     match got {
                         Some((p, o)) => { frames.push((p, o)); left -= 1usize << o; }
                         None => break,
                     }
                 }
                 if left > 0 {
-                    for &(p, o) in &frames { mm::buddy::free(p, o); }
-                    bo_uncharge(obj);
-                    return Err(DriverError::Io);
+                    for &(p, o) in &frames { pages_free(p, o); }
+                    return Err(DriverError::Errno(12));
                 }
                 0
             }
         };
         let free_all = |frames: &[(usize, usize)]| {
-            bo_uncharge(obj);
-            if frames.is_empty() { mm::buddy::free(phys, order); }
-            else { for &(p, o) in frames { mm::buddy::free(p, o); } }
+            if frames.is_empty() { pages_free(phys, order); }
+            else { for &(p, o) in frames { pages_free(p, o); } }
         };
-
-        // Zeroed before anybody can map it, the whole of every block.
-        let zero = |p: usize, o: usize| unsafe { ptr::write_bytes(mm::phys_to_virt(p) as *mut u8, 0, 4096usize << o) };
-        if frames.is_empty() { zero(phys, order); } else { for &(p, o) in &frames { zero(p, o); } }
 
         let res_handle = {
             let mut guard = crate::vgpu::lock_sync();
@@ -10969,16 +11071,15 @@ impl DrmDeviceInterface {
 
         let size = req.size as usize;
         let order = vg::order_for_bytes(size);
-        // A blob in host memory takes no pages here and counts as one.
         let obj = NEXT_BO_OBJ.fetch_add(1, Ordering::Relaxed);
-        bo_charge(obj, if guest_backed { 1 << order } else { 1 })?;
         let phys = if guest_backed {
-            let Some(p) = mm::buddy::alloc(order) else { bo_uncharge(obj); return Err(DriverError::Io) };
-            unsafe { ::core::ptr::write_bytes(mm::phys_to_virt(p) as *mut u8, 0, (1usize << order) * 4096) };
-            p
+            block_alloc(order).map_err(|_| DriverError::Errno(12))?
         } else {
+            // A blob in host memory takes no pages here and counts as one.
+            bo_charge_obj(obj)?;
             0
         };
+        let undo = || if phys != 0 { pages_free(phys, order); } else { bo_uncharge_obj(obj); };
 
         let ctx = ctx_lookup(open_id);
         let backing = if guest_backed { Some((phys as u64, size as u32)) } else { None };
@@ -10992,8 +11093,7 @@ impl DrmDeviceInterface {
         if req.cmd_size != 0 {
             const MAX_BLOB_CMD: u32 = 64 * 1024;
             if ctx == 0 || req.cmd == 0 || req.cmd_size > MAX_BLOB_CMD || req.cmd_size % 4 != 0 {
-                bo_uncharge(obj);
-                if phys != 0 { mm::buddy::free(phys, order); }
+                undo();
                 return Err(DriverError::InvalidParameter);
             }
             let mut cmds = vec![0u8; req.cmd_size as usize];
@@ -11003,8 +11103,7 @@ impl DrmDeviceInterface {
                 match guard.dev() { Some(mut gpu) => gpu.submit_3d(ctx, &cmds, None), None => Err(crate::vgpu::Submit3dErr::Other) }
             };
             if let Err(e) = sub {
-                bo_uncharge(obj);
-                if phys != 0 { mm::buddy::free(phys, order); }
+                undo();
                 if e == crate::vgpu::Submit3dErr::Busy {
                     sched::yield_now("gpu-fence-ceiling");
                     return Err(DriverError::Errno(11));
@@ -11018,8 +11117,7 @@ impl DrmDeviceInterface {
             let gpu = match guard.as_mut() {
                 Some(g) => g,
                 None => {
-                    bo_uncharge(obj);
-                if phys != 0 { mm::buddy::free(phys, order); }
+                    undo();
                     return Err(DriverError::NotFound);
                 }
             };
@@ -11055,8 +11153,7 @@ impl DrmDeviceInterface {
                 }
                 Err(()) => {
                     drop(guard);
-                    bo_uncharge(obj);
-                if phys != 0 { mm::buddy::free(phys, order); }
+                    undo();
                     return Err(DriverError::Io);
                 }
             }
@@ -12218,22 +12315,20 @@ impl DrmDeviceInterface {
         // allocation stays a power of two (`alloc_bytes`, `BlobObj.size`).
         let va_bytes = (pages as u64) * 4096;
         let obj = NEXT_BO_OBJ.fetch_add(1, Ordering::Relaxed);
-        bo_charge(obj, 1 << order)?;
-        let phys = match mm::buddy::alloc(order) {
+        let phys = match pages_alloc(order) {
             Some(p) => p,
-            None => { bo_uncharge(obj); V3D_CREATE_BO_NOMEM.fetch_add(1, Ordering::Relaxed); return Err(DriverError::Errno(12)); }
+            None => { V3D_CREATE_BO_NOMEM.fetch_add(1, Ordering::Relaxed); return Err(DriverError::Errno(12)); }
         };
         // Zeroed, like every other BO this driver hands out. A GPU BO whose
         // contents are whatever the buddy allocator last had there is an
         // information leak across processes, and the one class of bug that
         // looks like a rendering artefact rather than like a security hole.
-        unsafe { ptr::write_bytes(mm::phys_to_virt(phys) as *mut u8, 0, alloc_bytes as usize); }
+        // `pages_alloc` clears the whole block.
 
         let va = match v3d_va_alloc(va_bytes) {
             Some(v) => v,
             None => {
-                bo_uncharge(obj);
-                mm::buddy::free(phys, order);
+                pages_free(phys, order);
                 V3D_CREATE_BO_NOMEM.fetch_add(1, Ordering::Relaxed);
                 return Err(DriverError::Errno(12));
             }
@@ -12248,8 +12343,7 @@ impl DrmDeviceInterface {
             let r = (v.map_bo)(open_id, obj, va, phys as u64, va_bytes);
             if r < 0 {
                 v3d_va_free(va);
-                bo_uncharge(obj);
-                mm::buddy::free(phys, order);
+                pages_free(phys, order);
                 V3D_CREATE_BO_NOMEM.fetch_add(1, Ordering::Relaxed);
                 // ENOMEM for every failure: EINTR would make drmIoctl() retry forever.
                 return Err(DriverError::Errno(12));
@@ -12659,21 +12753,14 @@ impl DrmDumbBuffer {
         crate::pci::rdebug(")\n");
 
         // Allocate physical memory for the framebuffer
-        // We use buddy_alloc to get contiguous physical memory
+        // Contiguous, and all of it zero: all of it can be mapped, not only `size` bytes.
         let obj = NEXT_BO_OBJ.fetch_add(1, Ordering::Relaxed);
-        bo_charge(obj, 1 << order)?;
-        let Some(phys_addr) = mm::buddy::alloc(order) else { bo_uncharge(obj); return Err(DriverError::Errno(12)) };
+        let phys_addr = pages_alloc(order).ok_or(DriverError::Errno(12))?;
         let phys_addr = phys_addr as u64;
 
         crate::pci::rdebug("[DRM-IF] Allocated at ");
         crate::pci::rdebug_hex_64(phys_addr);
         crate::pci::rdebug("\n");
-
-        // Zero the whole block: all of it can be mapped, not only `size` bytes.
-        let virt_addr = mm::phys_to_virt(phys_addr as usize) as *mut u8;
-        unsafe {
-            ptr::write_bytes(virt_addr, 0, 4096usize << order);
-        }
 
         let handle = Self::next_handle();
         // `refs: 1` is the gem handle itself; an exported dmabuf fd takes a

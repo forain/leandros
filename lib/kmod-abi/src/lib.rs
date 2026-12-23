@@ -671,6 +671,9 @@ pub mod sys {
         pub fn kapi_backlight_register(owner: super::KmodId, get: Option<super::KBlGetFn>, set: Option<super::KBlSetFn>, ctx: usize) -> i32;
         pub fn kapi_page_ref_many(frames: *const usize, n: usize);
         pub fn kapi_page_free_pinned(phys: u64, order: u32) -> bool;
+        pub fn kapi_gpu_pages_alloc(order: u32) -> u64;
+        pub fn kapi_gpu_pages_charge(phys: u64, pages: usize) -> bool;
+        pub fn kapi_gpu_pages_zero(phys: u64, len: usize);
         pub fn kapi_mem_info(out: *mut u64);
         pub fn kapi_irq_save() -> u64;
         pub fn kapi_irq_restore(flags: u64);

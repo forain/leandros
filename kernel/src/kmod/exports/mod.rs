@@ -226,6 +226,9 @@ const _: unsafe extern "C" fn(*mut kmod_abi::KBootFb) -> bool = kapi_boot_fb;
 const _: unsafe extern "C" fn(KmodId, Option<kmod_abi::KBlGetFn>, Option<kmod_abi::KBlSetFn>, usize) -> i32 = kapi_backlight_register;
 const _: unsafe extern "C" fn(*const usize, usize) = kapi_page_ref_many;
 const _: unsafe extern "C" fn(u64, u32) -> bool = kapi_page_free_pinned;
+const _: unsafe extern "C" fn(u32) -> u64 = kapi_gpu_pages_alloc;
+const _: unsafe extern "C" fn(u64, usize) -> bool = kapi_gpu_pages_charge;
+const _: unsafe extern "C" fn(u64, usize) = kapi_gpu_pages_zero;
 const _: unsafe extern "C" fn(*mut u64) = kapi_mem_info;
 const _: unsafe extern "C" fn() -> u64 = kapi_irq_save;
 const _: unsafe extern "C" fn(u64) = kapi_irq_restore;
@@ -373,6 +376,9 @@ ksymtab! {
     sym!("kapi_backlight_register", kapi_backlight_register),
     sym!("kapi_page_ref_many", kapi_page_ref_many),
     sym!("kapi_page_free_pinned", kapi_page_free_pinned),
+    sym!("kapi_gpu_pages_alloc", kapi_gpu_pages_alloc),
+    sym!("kapi_gpu_pages_charge", kapi_gpu_pages_charge),
+    sym!("kapi_gpu_pages_zero", kapi_gpu_pages_zero),
     sym!("kapi_mem_info", kapi_mem_info),
     sym!("kapi_irq_save", kapi_irq_save),
     sym!("kapi_irq_restore", kapi_irq_restore),
