@@ -180,6 +180,57 @@ impl<K> PacketAssembler<K> {
         Ok(())
     }
 
+    /// LEANDROS: add one IP fragment by Linux's rules (inet_frag_queue_insert,
+    /// ip_frag_queue): a repeated fragment is ignored; one that overlaps data
+    /// already here, ends past the known end or past `max_payload`, or a last
+    /// fragment that ends before data already here, is an error, on which the
+    /// caller drops the whole datagram. `last`: no fragments follow this one.
+    pub(crate) fn add_fragment(
+        &mut self,
+        data: &[u8],
+        offset: usize,
+        last: bool,
+        max_payload: usize,
+    ) -> Result<(), AssemblerError> {
+        let end = offset + data.len();
+        if data.is_empty() || end > max_payload {
+            return Err(AssemblerError);
+        }
+        let mut seen_end = 0;
+        let mut duplicate = false;
+        for (left, right) in self.assembler.iter_data(0) {
+            if left <= offset && end <= right {
+                duplicate = true;
+            } else if left < end && offset < right {
+                return Err(AssemblerError);
+            }
+            seen_end = right;
+        }
+        match self.total_size {
+            Some(total) if end > total || (last && end != total) => return Err(AssemblerError),
+            None if last && end < seen_end => return Err(AssemblerError),
+            _ => {}
+        }
+        if !duplicate {
+            #[cfg(feature = "alloc")]
+            if self.buffer.len() < end {
+                let more = end - self.buffer.len();
+                self.buffer.try_reserve(more).map_err(|_| AssemblerError)?;
+                self.buffer.resize(end, 0);
+            }
+            #[cfg(not(feature = "alloc"))]
+            if self.buffer.len() < end {
+                return Err(AssemblerError);
+            }
+            self.assembler.add(offset, data.len()).map_err(|_| AssemblerError)?;
+            self.buffer[offset..end].copy_from_slice(data);
+        }
+        if last {
+            self.total_size = Some(end);
+        }
+        Ok(())
+    }
+
     /// Get an immutable slice of the underlying packet data, if reassembly complete.
     /// This will mark the assembler as empty, so that it can be reused.
     pub(crate) fn assemble(&mut self) -> Option<&'_ [u8]> {
@@ -252,6 +303,43 @@ impl<K: Eq + Copy> PacketAssemblerSet<K> {
         Ok(slot)
     }
 
+    /// LEANDROS: [`Self::get`], but a full set is shared between senders
+    /// (`same_source` tells whether two keys have the same one): the sender
+    /// with the most datagrams under way gives up its oldest. Refused only
+    /// when that is the sender of `key` itself.
+    pub(crate) fn get_fair(
+        &mut self,
+        key: &K,
+        expires_at: Instant,
+        same_source: impl Fn(&K, &K) -> bool,
+    ) -> Result<&mut PacketAssembler<K>, AssemblerFullError> {
+        let room = self
+            .assemblers
+            .iter()
+            .any(|a| a.key.map_or(true, |k| k == *key));
+        if !room {
+            let held = |s: &Self, of: &K| {
+                s.assemblers
+                    .iter()
+                    .filter(|a| a.key.map_or(false, |k| same_source(&k, of)))
+                    .count()
+            };
+            let mut victim = None;
+            for (i, a) in self.assemblers.iter().enumerate() {
+                let Some(k) = a.key else { continue };
+                let n = held(self, &k);
+                if victim.map_or(true, |(_, m, t)| n > m || (n == m && a.expires_at < t)) {
+                    victim = Some((i, n, a.expires_at));
+                }
+            }
+            match victim {
+                Some((i, n, _)) if held(self, key) < n => self.assemblers[i].reset(),
+                _ => return Err(AssemblerFullError),
+            }
+        }
+        self.get(key, expires_at)
+    }
+
     /// Remove all [`PacketAssembler`]s that are expired.
     pub fn remove_expired(&mut self, timestamp: Instant) {
         for frag in &mut self.assemblers {
@@ -282,6 +370,21 @@ pub(crate) enum FragKey {
     /// LEANDROS: IPv6 reassembly (RFC 8200 4.5): source, destination, ident.
     #[cfg(feature = "proto-ipv6")]
     Ipv6(Ipv6FragKey),
+}
+
+#[cfg(feature = "_proto-fragmentation")]
+impl FragKey {
+    /// LEANDROS: do both name datagrams of one sender?
+    pub(crate) fn same_source(&self, other: &FragKey) -> bool {
+        match (self, other) {
+            #[cfg(feature = "proto-ipv4-fragmentation")]
+            (FragKey::Ipv4(a), FragKey::Ipv4(b)) => a.src_addr() == b.src_addr(),
+            #[cfg(feature = "proto-ipv6")]
+            (FragKey::Ipv6(a), FragKey::Ipv6(b)) => a.src == b.src,
+            #[allow(unreachable_patterns)]
+            _ => false,
+        }
+    }
 }
 
 /// LEANDROS: what identifies one fragmented IPv6 datagram.

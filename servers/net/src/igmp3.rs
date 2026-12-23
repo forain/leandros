@@ -29,6 +29,8 @@ pub(crate) const ALLOW: u8 = 5; pub(crate) const BLOCK: u8 = 6;
 pub(crate) const UNSOLICITED_NS: u64 = 1_000_000_000;
 /// Keep a report under the Ethernet MTU: 14 + 24 + 8 + records.
 const MAX_REPORT: usize = 1400;
+/// Sources of one group a reply remembers: they fit one report.
+const MAX_SRCS: usize = 320;
 
 #[derive(Clone)]
 pub(crate) struct Rec<A = A4> { pub group: A, pub ty: u8, pub srcs: Vec<A> }
@@ -147,7 +149,8 @@ pub(crate) fn query_hook(dst: A4, p: &[u8]) -> bool {
     let general = group == [0; 4];
     if general { if dst != [224, 0, 0, 1] { return true; } }
     else if dst != group || group[0] & 0xf0 != 0xe0 { return true; }
-    let srcs: Vec<A4> = (0..n).map(|i| { let o = 12 + 4 * i; [p[o], p[o + 1], p[o + 2], p[o + 3]] }).collect();
+    let mut srcs: Vec<A4> = (0..n).map(|i| { let o = 12 + 4 * i; [p[o], p[o + 1], p[o + 2], p[o + 3]] }).collect();
+    if srcs.len() > MAX_SRCS { srcs.clear(); } // more than one report holds: the whole group
     let max_ns = max_resp_tenths(p[1]) * 100_000_000;
     let due = sched::monotonic_ns() + rnd(max_ns);
     let sid = poll_sid();
@@ -165,7 +168,10 @@ pub(crate) fn query_hook(dst: A4, p: &[u8]) -> bool {
             Some(r) => {
                 r.due = r.due.min(due);
                 if r.srcs.is_empty() || srcs.is_empty() { r.srcs.clear(); }
-                else { for s in srcs { if !r.srcs.contains(&s) { r.srcs.push(s); } } }
+                else {
+                    for s in srcs { if !r.srcs.contains(&s) { r.srcs.push(s); } }
+                    if r.srcs.len() > MAX_SRCS { r.srcs.clear(); }
+                }
             }
             None => st.replies.push(Reply { due, group: Some(group), srcs }),
         }
