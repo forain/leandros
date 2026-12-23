@@ -2444,6 +2444,29 @@ fn t_pci() -> T {
         if f.read32(0) != legacy || f.vendor_id() != d.vendor_id || f.device_id() != d.device_id { ok_id = false; }
     }
     t.check(ok_id, "PciFunction::read32/16 agree with the legacy accessors on every function");
+    // Readers on all CPUs at once, through both interfaces: a pair of address and data accesses must not be torn (needs
+    // two CPUs to say anything).
+    {
+        let ids: Arc<Vec<(u8, u8, u8, u32)>> = Arc::new(devs.iter().filter(|d| d.segment == 0)
+            .map(|d| (d.bus, d.dev, d.func, d.vendor_id as u32 | (d.device_id as u32) << 16)).collect());
+        let (bad, done) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let mut ths = Vec::new();
+        for i in 0..4usize {
+            let (ids, bad, done) = (ids.clone(), bad.clone(), done.clone());
+            ths.extend(kthread::spawn("ktest-pci", move || {
+                for n in 0..4000usize {
+                    let (b, d, f, id) = ids[(i + n) % ids.len()];
+                    let v = if (i + n) % 2 == 0 { unsafe { pci::pci_read_config_32(b, d, f, 0) } } else { PciFunction::new(b, d, f).read32(0) };
+                    if v != id { bad.fetch_add(1, Ordering::AcqRel); }
+                    if n % 64 == 0 { kthread::cond_resched(); }
+                }
+                done.fetch_add(1, Ordering::AcqRel);
+            }));
+        }
+        for th in &ths { th.join_timeout(30_000_000_000); }
+        t.check(ths.len() == 4 && done.load(Ordering::Acquire) == 4 && bad.load(Ordering::Acquire) == 0,
+            &format!("4 threads read config space at once: {} of 16000 reads wrong", bad.load(Ordering::Acquire)));
+    }
     // Capabilities of the first virtio device.
     if let Some(d) = devs.iter().find(|d| d.vendor_id == 0x1af4) {
         let f = d.function();
