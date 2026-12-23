@@ -24,7 +24,10 @@
 //!                 thread.
 //!   exit_kill   — SIGKILL while a non-leader thread is inside exit(): held
 //!                 there (`exithold` of /proc/leandros_asfree) with kill() or
-//!                 tgkill() at it, or racing its raw SYS_exit. The thread
+//!                 tgkill() at it, or racing its raw SYS_exit; then many
+//!                 rounds of a sibling's tgkill() at the thread while it runs
+//!                 into SYS_exit, so that some find it in the kernel but not
+//!                 marked as exiting yet (it must pass the signal on). The thread
 //!                 exiting must not swallow the signal: the process must die
 //!                 by SIGKILL.
 use super::*;
@@ -1089,6 +1092,58 @@ fn exit_kill_child(res: i32, go: i32, variant: usize, delay: u64) -> ! {
     if spin { spin_forever() } else { sleep_forever() }
 }
 
+/// Rounds of the tgkill race, with the kill sent a little later each time.
+const TGKILL_ROUNDS: usize = 400;
+const TOO_LATE: i32 = 42;
+
+/// One thread runs into SYS_exit while another sends it SIGKILL; the leader
+/// sleeps. Exits with `TOO_LATE` if the thread had gone before the kill.
+fn exit_tgkill_child(round: usize) -> ! {
+    let tid = Arc::new(AtomicUsize::new(0));
+    let go = Arc::new(AtomicBool::new(false));
+    let (t, g) = (tid.clone(), go.clone());
+    thread::spawn(move || {
+        t.store(unsafe { syscall1(SYS_GETTID as u64, 0) } as usize, Ordering::SeqCst);
+        while !g.load(Ordering::SeqCst) { std::hint::spin_loop(); }
+        // A short lead for the killer: its system call takes a while too.
+        for _ in 0..50 { std::hint::spin_loop(); }
+        unsafe { syscall1(SYS_EXIT_THREAD, 0); }
+        loop {}
+    });
+    thread::spawn(move || {
+        while tid.load(Ordering::SeqCst) == 0 { std::hint::spin_loop(); }
+        let (pid, tid) = (unsafe { getpid() } as u64, tid.load(Ordering::SeqCst) as u64);
+        spin_for(Duration::from_micros(200));           // the thread spins on `go` by now
+        go.store(true, Ordering::SeqCst);
+        for _ in 0..round % 100 { std::hint::spin_loop(); }
+        if unsafe { syscall4(pnr::TGKILL, pid, tid, SIGKILL as u64, 0) } != 0 { unsafe { _exit(TOO_LATE) } }
+        sleep_forever()
+    });
+    sleep_forever()
+}
+
+/// Returns how many rounds came too late.
+fn exit_tgkill_race() -> Result<usize, String> {
+    let mut late = 0;
+    for round in 0..TGKILL_ROUNDS {
+        let pid = unsafe { fork() };
+        if pid < 0 { return Err(format!("tgkill race: fork failed at {}", round)); }
+        if pid == 0 { exit_tgkill_child(round); }
+        match wait_bounded(pid, 0, Duration::from_secs(5)) {
+            Some(st) if wifsignaled(st) && wtermsig(st) == SIGKILL => {}
+            Some(st) if wifexited(st) && wexitstatus(st) == TOO_LATE => late += 1,
+            Some(st) => return Err(format!("tgkill race {}: status 0x{:x}, want SIGKILL", round, st)),
+            None => {
+                unsafe { kill(pid, SIGKILL); }
+                let gone = wait_bounded(pid, 0, Duration::from_secs(5)).is_some();
+                return Err(format!("tgkill race {}: alive after 5 s, the exiting thread swallowed the SIGKILL (a second one ended it: {})", round, gone));
+            }
+        }
+    }
+    if late == TGKILL_ROUNDS { return Err("tgkill race: every kill came too late".to_string()); }
+    Ok(late)
+}
+
 fn exit_kill(iters: usize) -> Result<String, String> {
     for it in 0..iters {
         // Every fourth round each: kill() and tgkill() at a held thread. The
@@ -1140,5 +1195,6 @@ fn exit_kill(iters: usize) -> Result<String, String> {
             None => return give_up("alive 5 s after SIGKILL: the exiting thread swallowed it".to_string()),
         }
     }
-    Ok(format!("{}/{}", iters, iters))
+    let late = exit_tgkill_race()?;
+    Ok(format!("{}/{}, tgkill race {} rounds, {} too late", iters, iters, TGKILL_ROUNDS, late))
 }
