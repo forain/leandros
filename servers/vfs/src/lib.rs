@@ -22,6 +22,7 @@
 //! | VFS_RMDIR       | path_ptr   | 0         | 0       | 0 or -errno         |
 //! | VFS_FLOCK       | fd         | op        | 0       | 0 or -errno         |
 //! | VFS_CHMOD       | path_ptr   | mode      | 0       | 0 or -errno         |
+//! | VFS_TRUNCATE    | path_ptr   | len       | limit   | 0 or -errno         |
 //! | VFS_FCHMOD      | fd         | mode      | 0       | 0 or -errno         |
 //! | VFS_CHOWN       | path_ptr   | uid       | gid     | 0 or -errno         |
 //! | VFS_FCHOWN      | fd         | uid       | gid     | 0 or -errno         |
@@ -6821,7 +6822,7 @@ fn path_args(msg: &Message) -> (Option<(usize, bool)>, Option<(usize, bool)>) {
         // The l-prefixed variants exist for the same reason VFS_LSTAT does:
         // AT_SYMLINK_NOFOLLOW makes the caller mean the link, not its target.
         VFS_LCHMOD | VFS_LCHOWN | VFS_LUTIMENS                  => (Some((0, false)), None),
-        VFS_STAT | VFS_STATFS | VFS_CHMOD | VFS_CHOWN
+        VFS_STAT | VFS_STATFS | VFS_CHMOD | VFS_CHOWN | VFS_TRUNCATE
         | VFS_UTIMENS                                           => (Some((0, true)), None),
         // xattr/access path forms: the plain and l-prefixed variants differ
         // only in whether the *final* component is followed, exactly like
@@ -7162,7 +7163,7 @@ fn mnt_flag_check(tag: u64, msg: &Message, backing: &[u8], flags: u8) -> Result<
         if matches!(tag, VFS_MKDIR | VFS_MKNOD | VFS_SYMLINK) && st(backing).is_some() { return Err(-17); }
         match tag {
             VFS_UNLINK | VFS_RMDIR | VFS_MKDIR | VFS_MKNOD | VFS_RENAME | VFS_LINK | VFS_SYMLINK
-            | VFS_CHMOD | VFS_LCHMOD | VFS_CHOWN | VFS_LCHOWN | VFS_UTIMENS | VFS_LUTIMENS
+            | VFS_CHMOD | VFS_LCHMOD | VFS_CHOWN | VFS_LCHOWN | VFS_UTIMENS | VFS_LUTIMENS | VFS_TRUNCATE
             | VFS_SETXATTR | VFS_LSETXATTR | VFS_REMOVEXATTR | VFS_LREMOVEXATTR => return Err(-30),
             _ => {}
         }
@@ -8403,13 +8404,14 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
             if access_watched() && reply_val(&r) > 0 { inotify_fd_event(pid, arg(msg, 0) as usize, IN_ACCESS, h); }
             r
         }
-        VFS_CHMOD | VFS_LCHMOD | VFS_CHOWN | VFS_LCHOWN | VFS_UTIMENS | VFS_LUTIMENS
+        VFS_CHMOD | VFS_LCHMOD | VFS_CHOWN | VFS_LCHOWN | VFS_UTIMENS | VFS_LUTIMENS | VFS_TRUNCATE
         | VFS_SETXATTR | VFS_LSETXATTR | VFS_REMOVEXATTR | VFS_LREMOVEXATTR if files_watched() => {
             let path = inotify_arg(msg, 0);
             let r = dispatch_inner(msg, pid, h);
             if reply_val(&r) >= 0 {
                 if let Some(p) = path {
-                    if may_watch(&p) { inode(&p, IN_ATTRIB | inotify_dflag(inotify_kind(&p))); }
+                    let what = if msg.tag == VFS_TRUNCATE { IN_MODIFY } else { IN_ATTRIB };
+                    if may_watch(&p) { inode(&p, what | inotify_dflag(inotify_kind(&p))); }
                 }
             }
             r
@@ -8501,6 +8503,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
                                               arg(msg,1) as usize, arg(msg,2) as usize, h),
         VFS_RMDIR            => handle_rmdir(caller_pid, arg(msg,0) as usize),
         VFS_FLOCK            => handle_flock(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32),
+        VFS_TRUNCATE         => handle_truncate(msg),
         VFS_CHMOD            => handle_chmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, true, &seen(msg)),
         VFS_LCHMOD           => handle_chmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, false, &seen(msg)),
         VFS_FCHMOD           => handle_fchmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, h),
@@ -18586,6 +18589,24 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32, events: u32) -> (u32, u64, u64, Opti
         }
     };
     (r.0, r.1, r.2, dev_key)
+}
+
+/// `VFS_TRUNCATE`: a file on a mount with a server is changed by its name, every other one is for the caller to open.
+fn handle_truncate(msg: &Message) -> Message {
+    let (pbuf, plen) = match read_cstr_raw(arg(msg, 0) as usize) { Some(r) => r, None => return err_reply(-14) };
+    let raw = &pbuf[..plen];
+    if tmpfs_path(raw).is_some() || mqueue::path_name(strip_trailing_slash(raw)).is_some() || pts_number(raw).is_some() { return err_reply(NOT_BY_PATH); }
+    match find_mount_port(raw) {
+        Some(port) if fscore::fast::remote(port) => {
+            let mut proxy = Message::empty();
+            proxy.tag = VFS_TRUNCATE;
+            proxy.data[..24].copy_from_slice(&msg.data[..24]);
+            let mut r = call_port(port, proxy);
+            r.data[16..24].copy_from_slice(&(port as u64).to_le_bytes());
+            r
+        }
+        _ => err_reply(NOT_BY_PATH),
+    }
 }
 
 fn handle_ftruncate(pid: u32, fd: usize, new_len: usize, h: Held) -> Message {

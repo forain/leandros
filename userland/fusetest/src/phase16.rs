@@ -1,0 +1,104 @@
+//! Phase 16: what the daemon is asked.
+//! truncate(2) asks for the new size alone.
+use super::*;
+
+#[cfg(target_arch = "x86_64")] const TRUNCATE: usize = 76;
+#[cfg(target_arch = "aarch64")] const TRUNCATE: usize = 45;
+
+const M16: &[u8] = b"/tmp/fusemnt16\0";
+/// Shared with the daemon: 0 to 63 = requests read, by opcode; the sizes from word 64 on; from byte 4096 on a page of content for each of the nodes 0 to 7.
+static mut SH: *mut u32 = core::ptr::null_mut();
+unsafe fn asked(op: usize) -> u32 { SH.add(op).read_volatile() }
+unsafe fn content(node: u64) -> *mut u8 { SH.cast::<u8>().add(4096 * (1 + node as usize)) }
+
+/// The size of file `n` is word 64 + n.
+unsafe fn size(n: u64) -> usize { asked(64 + n as usize) as usize }
+
+/// The root holds the file "f" (node 2) and the directory "d" (3) with the file "g" (4). Files have a page, names and
+/// attributes stay valid.
+unsafe fn daemon16(fd: i32) -> ! {
+    static mut REQ: [u8; 70000] = [0; 70000];
+    static mut OUT: [u8; 8192] = [0; 8192];
+    let at = |b: &mut [u8], n: u64| {
+        let dir = n == 1 || n == 3;
+        p64(b, 0, n); p64(b, 8, if dir { 0 } else { size(n) as u64 }); p32(b, 60, if dir { 0o040755 } else { 0o100644 }); p32(b, 64, 1); p32(b, 80, 4096);
+    };
+    loop {
+        let n = read(fd, (&raw mut REQ).cast::<u8>(), 70000);
+        if n < 40 { exit(0); }
+        let rq = &REQ[..n as usize];
+        let (op, uniq, node) = (u32at(rq, 4), u64at(rq, 8), u64at(rq, 16));
+        let body = &rq[40..];
+        if op < 64 { SH.add(op as usize).write_volatile(asked(op as usize) + 1); }
+        let out = &mut *(&raw mut OUT);
+        for x in out[..256].iter_mut() { *x = 0; }
+        let (mut err, mut blen) = (0i32, 0usize);
+        match op {
+            26 => { p32(&mut out[16..], 0, 7); p32(&mut out[16..], 4, 40); p32(&mut out[16..], 8, 65536); p32(&mut out[16..], 20, 65536); blen = 64; }
+            2 | 36 | 42 => continue,
+            1 => {
+                let t = match (node, body) { (1, b"f\0") => 2, (1, b"d\0") => 3, (3, b"g\0") => 4, _ => 0 };
+                if t == 0 { err = -2; } else { p64(&mut out[16..], 0, t); p64(&mut out[16..], 16, 1000); p64(&mut out[16..], 24, 1000); at(&mut out[56..], t); blen = 128; }
+            }
+            4 => {
+                if u32at(body, 0) & 8 != 0 && node < 8 { SH.add(64 + node as usize).write_volatile(u64at(body, 16) as u32); }
+                p64(&mut out[16..], 0, 1000); at(&mut out[32..], node); blen = 104;
+            }
+            3 => { p64(&mut out[16..], 0, 1000); at(&mut out[32..], node); blen = 104; }
+            14 | 27 => { p64(&mut out[16..], 0, 1); blen = 16; }
+            15 => {
+                let (off, sz) = (u64at(body, 8) as usize, u32at(body, 16) as usize);
+                if node < 8 && off < size(node).min(4096) { blen = sz.min(size(node).min(4096) - off); core::ptr::copy_nonoverlapping(content(node).add(off), out.as_mut_ptr().add(16), blen); }
+            }
+            16 => { p32(&mut out[16..], 0, u32at(body, 16)); blen = 8; }
+            17 => { p32(&mut out[16..], 40, 4096); p32(&mut out[16..], 44, 255); blen = 80; }
+            28 | 25 | 18 | 20 | 29 | 38 => {}
+            _ => err = -38,
+        }
+        p32(out, 0, (16 + blen) as u32); p32(out, 4, err as u32); p64(out, 8, uniq);
+        write(fd, out.as_ptr(), 16 + blen);
+    }
+}
+
+unsafe fn truncate(path: &[u8], len: usize) -> isize { syscall2(TRUNCATE, path.as_ptr() as usize, len) }
+
+/// By path: one SETATTR and no OPEN. A mapping loses the pages past the new end at once.
+unsafe fn truncate_by_path() {
+    const F: &[u8] = b"/tmp/fusemnt16/f\0";
+    let f = open(F.as_ptr(), O_RDONLY, 0);
+    let p = mmap(core::ptr::null_mut(), 4096, 1, 2, f, 0); // PROT_READ, MAP_PRIVATE
+    let had = p as isize != -1 && *p == b'f';
+    let (o, s) = (asked(14), asked(4));
+    let r = truncate(F, 100);
+    let (o2, s2) = (asked(14) - o, asked(4) - s);
+    say(b"  truncate="); num(r as i64); say(b" opens="); num(o2 as i64); say(b" setattrs="); num(s2 as i64); say(b" size="); num(size(2) as i64); say(b"\n");
+    verdict(b"fuse16_truncate_sends_no_open", r == 0 && o2 == 0 && s2 == 1 && size(2) == 100 && stat_mode_size(F).map(|x| x.1) == Some(100));
+    let cut = if had { p.add(50).read_volatile() == b'f' && p.add(200).read_volatile() == 0 } else { false };
+    verdict(b"fuse16_truncate_cuts_the_mapping", cut);
+    verdict(b"fuse16_truncate_errors", truncate(b"/tmp/fusemnt16/d\0", 0) == -21 && truncate(b"/tmp/fusemnt16/none\0", 0) == -2
+        && truncate(F, usize::MAX) == -22 && size(2) == 100);
+    if p as isize != -1 { munmap(p, 4096); }
+    close(f);
+    truncate(F, 4096);
+}
+
+pub unsafe fn phase16() {
+    let p = mmap(core::ptr::null_mut(), 9 * 4096, 3, 0x21, -1, 0); // MAP_SHARED | MAP_ANONYMOUS
+    if p as isize == -1 { verdict(b"fuse16_shared_pages", false); return; }
+    SH = p as *mut u32;
+    for (n, c) in [(2, b'f'), (4, b'g')] { core::ptr::write_bytes(content(n), c, 4096); SH.add(64 + n as usize).write_volatile(4096); }
+    mkdir(M16.as_ptr(), 0o755);
+    let dev = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
+    let dp = fork();
+    if dp == 0 { daemon16(dev); }
+    let mut o = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
+    o[3] = b'0' + (dev / 100 % 10) as u8; o[4] = b'0' + (dev / 10 % 10) as u8; o[5] = b'0' + (dev % 10) as u8;
+    let m = mount(b"t16\0".as_ptr(), M16.as_ptr(), b"fuse.t16\0".as_ptr(), 0, o.as_ptr());
+    close(dev);
+    verdict(b"fuse16_mount", m == 0);
+    if m == 0 {
+        truncate_by_path();
+        verdict(b"fuse16_umount", umount2(M16.as_ptr(), 0) == 0);
+    }
+    kill_child(dp);
+}

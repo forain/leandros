@@ -156,6 +156,9 @@ pub trait InodeOps {
     /// checking (`FsFeatures::NOPERM`): `mask` is `MAY_*` (R_OK|W_OK|X_OK bits). A filesystem without
     /// such a call answers `Ok(())`.
     fn remote_access(&self, _ino: Ino, _mask: u32, _cx: &Cx) -> R<()> { Ok(()) }
+    /// May the caller cut or extend this file by its path? Asked for a filesystem that does its own permission checking, where nothing is
+    /// opened for it. `Ok(())`: the change itself is refused if need be (FUSE without `default_permissions`, as on Linux).
+    fn may_truncate(&self, _ino: Ino, _cx: &Cx) -> R<()> { Ok(()) }
     fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry>;
     fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<()>;
     fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()>;

@@ -321,6 +321,7 @@ impl Serve {
     /// `again`: the second try, after a file was gone between the walk and the change (ESTALE; Linux walks again too).
     fn mutate_x(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx, again: bool) -> Option<Message> {
         let a = |n| arg(msg, n);
+        let cut = core::cell::Cell::new(0u64);
         let r: Result<i64, Wr> = match msg.tag {
             VFS_WRITE | VFS_PWRITE => return Some(self.m_write(host, msg, c, cx)),
             // sync(2) (kind 0, no arguments) and syncfs(2): the whole mount, not the file with id 0. A REMOTE mount (FUSE) keeps its own
@@ -338,6 +339,19 @@ impl Serve {
                 let n = Node { ino, v: self.iview(host, ino, None, None)? };
                 self.kill_priv_g(host, ino, c, cx, ModGate::Resize)?;
                 self.setattr_node_fh(host, &n, Some(fh), &SetAttr { mask: sa::SIZE, size: a(1), ..SetAttr::default() }, cx)
+            })(),
+            VFS_TRUNCATE => (|| {
+                let n = self.target(host, msg, c, cx, true, true)?;
+                match n.v.attr.kind() { S_IFREG => {} S_IFDIR => return Err(Wr::E(EISDIR)), _ => return Err(Wr::E(EINVAL)) }
+                if !self.mayf(c, &n.v, xattr::MAY_WRITE) { return Err(Wr::E(EACCES)); }
+                if self.noperm { self.fs.may_truncate(Ino(n.ino), cx).map_err(Wr::E)?; }
+                // A running program is not written to (Linux get_write_access).
+                if crate::textbusy::busy(self.text_key_of(n.ino, n.v.attr.gen)) { return Err(Wr::E(Errno(26))); }
+                if a(1) > n.v.attr.size && a(1) > a(2) { return Err(Wr::E(EFBIG)); }
+                let _pin = self.pin(&n)?;
+                self.kill_priv_g(host, n.ino, c, cx, ModGate::Resize)?;
+                cut.set(n.ino);
+                self.setattr_node_fh(host, &n, None, &SetAttr { mask: sa::SIZE, size: a(1), ..SetAttr::default() }, cx)
             })(),
             VFS_FALLOCATE => (|| {
                 let (ino, dir, fh, _, flags) = self.file_info(a(0)).ok_or(Wr::E(EBADF))?;
@@ -670,9 +684,11 @@ impl Serve {
             _ => return None,
         };
         let by_path = matches!(msg.tag, VFS_MKDIR | VFS_MKNOD | VFS_SYMLINK | VFS_LINK | VFS_UNLINK | VFS_RMDIR | VFS_RENAME | VFS_CHMOD | VFS_LCHMOD
-            | VFS_CHOWN | VFS_LCHOWN | VFS_UTIMENS | VFS_LUTIMENS | VFS_SETXATTR | VFS_LSETXATTR | VFS_REMOVEXATTR | VFS_LREMOVEXATTR);
+            | VFS_CHOWN | VFS_LCHOWN | VFS_UTIMENS | VFS_LUTIMENS | VFS_SETXATTR | VFS_LSETXATTR | VFS_REMOVEXATTR | VFS_LREMOVEXATTR | VFS_TRUNCATE);
         if !again && by_path && matches!(&r, Err(Wr::E(e)) if *e == ESTALE) { return self.mutate_x(host, msg, c, cx, true); }
-        Some(self.fin(host, r))
+        let mut m = self.fin(host, r);
+        if msg.tag == VFS_TRUNCATE { m.data[8..16].copy_from_slice(&cut.get().to_le_bytes()); }
+        Some(m)
     }
 
     /// `VFS_WRITE [fid, buf, count, append]`, or `VFS_PWRITE [fid, buf, count, offset, append]`, which leaves the position.

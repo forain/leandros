@@ -23332,6 +23332,23 @@ fn sys_truncate(path_ptr: usize, length: usize) -> isize {
     let pid = current_pid();
     let own = proc_own_file_fd(path.ns_bytes());
     let path = if own.is_some() { match follow_magic_final_open(path) { Ok(p) => p, Err(e) => return e } } else { path };
+    // A file of a daemon or a network server is not opened for it: the server is asked for the new size alone.
+    if own.is_none() && (length as isize) >= 0 {
+        let lim = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
+        let limit = if lim == sched::task::RLIM_INFINITY { u64::MAX } else { lim };
+        let rep = vfs::handle(&make_vfs_msg(vfs::VFS_TRUNCATE, &[path.ptr() as u64, length as u64, limit]), pid);
+        let r = vfs_reply_val(&rep);
+        if r != vfs::NOT_BY_PATH as isize {
+            if r == -27 && length as u64 > limit { let _ = sched::fsize_check(pid, limit, u64::MAX, 0); }
+            let word = |n: usize| u64::from_le_bytes(rep.data[n * 8..n * 8 + 8].try_into().unwrap());
+            // The mappings lose the pages past the new end, as in ftruncate_on.
+            if let Some(cap) = (r == 0).then(|| fscore::fast::sb_of(word(2) as u32)).flatten().and_then(|sb| mmap_cap_get(sb, word(1))) {
+                mmap_zap(cap, (length as u64).saturating_add(4095) & !4095);
+                mmap_file_ref(cap, false);
+            }
+            return r;
+        }
+    }
     // truncate(2) of a FIFO is EINVAL (Linux); opening it O_RDWR would register both ends on it.
     {
         let mut st = [0u8; STAT_SIZE];

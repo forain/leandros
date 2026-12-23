@@ -183,6 +183,12 @@ pub const VFS_SETDIRECT:       u64 = 0x7C;
 /// Sent only to filesystems that copy on their own (FUSE).
 pub const VFS_COPY_RANGE:      u64 = 0x7D;
 
+/// `VFS_TRUNCATE(path_ptr, len, limit)`: truncate(2) without opening the file, for a mount whose files come from a server (the
+/// server sees the change of the size alone). `limit`: RLIMIT_FSIZE of the caller, u64::MAX for none; past it EFBIG, and the
+/// caller sends the signal. The answer has the inode in word 1 and the port in word 2. Any other file: `NOT_BY_PATH`, open it.
+pub const VFS_TRUNCATE:        u64 = 0x7E;
+pub const NOT_BY_PATH: i32 = -4101;
+
 /// A strict-links filesystem answers this for a symlink raced during resolution.
 pub const VFS_ELINKRACE: i32 = -4100;
 

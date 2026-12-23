@@ -708,6 +708,8 @@ impl InodeOps for NfsFs {
         if mask & 1 != 0 { want |= if dir { acc::LOOKUP } else { acc::EXECUTE }; }
         self.allowed(ino, &Self::cred(cx), want)
     }
+    /// The server lets the owner of a file change its size whatever the mode is, for the sake of open files.
+    fn may_truncate(&self, ino: Ino, cx: &Cx) -> R<()> { self.remote_access(ino, 2, cx) }
     fn gate(&self, ino: Ino, a: Access, cx: &Cx) -> R<()> { let _f = kenv::Finish::new(); if a == Access::Search { self.allowed(ino, &Self::cred(cx), acc::LOOKUP) } else { Ok(()) } }
     fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> { let _f = kenv::Finish::new();
         self.ro()?;
