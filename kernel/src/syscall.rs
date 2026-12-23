@@ -12256,8 +12256,8 @@ fn ns0_picked(ns: &[u8]) -> Option<(Option<vfs::MountEntry>, bool)> {
     let fs = |p: &[u8]| core::str::from_utf8(p).ok().and_then(vfs::top_mount_at);
     if let Some(e) = ns0_over(ns, b) { return Some((Some(e), false)); }
     if !vfs::alias::is_mountpoint(ns) { return fs(b).map(|e| (Some(e), false)); }
-    if let Some((src, dev)) = vfs::alias::f2fs_source_at(ns) {
-        return Some((vfs::mounts().find(|e| e.prefix.as_bytes() == &src[..] && e.device.as_bytes() == &dev[..]), true));
+    if let Some((_, dev)) = vfs::alias::f2fs_source_at(ns) {
+        return Some((vfs::mounts().find(|e| e.fstype == "f2fs" && e.device.as_bytes() == &dev[..]), true));
     }
     // (Bound onto itself: the file system that is there, if any.)
     Some((if vfs::mnt::is_sb_path(b) || b == ns { fs(b) } else { None }, true))
@@ -12493,11 +12493,11 @@ fn do_mount(
             core::str::from_utf8(&data[..end]).map(alloc::string::String::from).map_err(|_| -22isize)
         };
         // A further mount of an f2fs volume (lane f2fsdblmnt2): the read-only state belongs to the shared instance, the other
-        // flags to this mount. Asked by the name the caller sees: `t` is where the volume's first mount stands.
-        // (MS_REMOUNT | MS_BIND changes the flags of this mount alone, above.)
+        // flags to this mount. Asked by the name the caller sees: `t` is the door to the volume.
+        // (MS_REMOUNT | MS_BIND changes the flags of this mount alone, above. Another mount may stand on it: `alias` says no then.)
         {
             let inst = if alias { vfs::alias::f2fs_source_at(alias_mp) } else { None }
-                .and_then(|(src, dev)| vfs::mounts().find(|e| e.prefix.as_bytes() == &src[..] && e.device.as_bytes() == &dev[..]));
+                .and_then(|(_, dev)| vfs::mounts().find(|e| e.fstype == "f2fs" && e.device.as_bytes() == &dev[..]));
             if let Some(e) = inst {
                 // The volume and the mount say the same afterwards, also when the process is killed.
                 let _stay = sched::ksync::must_finish();
@@ -12542,10 +12542,6 @@ fn do_mount(
     // The mount point is a real path — resolve it against the cwd (and the
     // caller's chroot) so `mount /dev/vda mnt` and `mount /dev/vda /mnt` agree.
     let target_path = match mount_target_kpath(target_m) { Ok(p) => p, Err(e) => return e };
-
-    // A bind of a place onto itself covers nothing.
-    if covers_shared_volume(&target_path)
-        && !(flags & MS_BIND != 0 && mount_target_kpath(source_m).is_ok_and(|s| s.ns_bytes() == target_path.ns_bytes())) { return -16; } // EBUSY
 
     // Alias mounts: a bind mount, or one of the filesystems this kernel serves
     // under a fixed prefix (proc, devtmpfs, sysfs, devpts). Mounting one
@@ -12683,15 +12679,6 @@ fn do_mount(
         }
     }
     r
-}
-
-/// Is `target` a mount point of an f2fs volume that is mounted at another place as well? The volume's further mounts are known by the
-/// path of its first one, so what covers that would show in all of them, and one made on a further mount lands on the first. Linux
-/// allows such a mount; here it is EBUSY.
-fn covers_shared_volume(target: &KPath) -> bool {
-    let Ok(t) = core::str::from_utf8(target.bytes()) else { return false };
-    let t = if t.len() > 1 { t.trim_end_matches('/') } else { t };
-    vfs::top_mount_at(t).is_some_and(|e| e.fstype == "f2fs" && f2fs_server::has_other_mounts(e.prefix, e.port))
 }
 
 /// The decoded arguments of a mount(2) handed to a type's `mount` entry point.
@@ -14472,6 +14459,13 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
             }
         }
     }
+    // A further mount of an f2fs volume (lane f2fsdblmnt2): what is mounted on it goes first (`over`), and what is mounted
+    // below it keeps it.
+    if over.is_none() {
+        if let Some((door, _)) = vfs::alias::f2fs_source_at(target_path.ns_bytes()) {
+            if vfs::door_in_use(&door) || vfs::alias::any_mountpoint_below(target_path.ns_bytes()) { return -16; }
+        }
+    }
     // An alias mount (a chroot's /proc, a bind mount) is named by where the
     // caller sees it, i.e. its namespace path.
     if over.is_none() && vfs::alias::remove(target_path.ns_bytes()) { return 0; }
@@ -14479,6 +14473,14 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
         Ok(s) => s,
         Err(_) => return -22, // EINVAL
     };
+    // A mount on a hidden path (on or below a further mount, or in a tmpfs): tasks know it by the name they see, which the
+    // types' own checks do not have. (FUSE and overlay do not ask for a task's directory.)
+    if !lazy && over.is_none() && target_path.ns_bytes() != target_path.bytes() {
+        let t = if target_str.len() > 1 { target_str.trim_end_matches('/') } else { target_str };
+        if let Some(e) = vfs::top_mount_at(t).filter(|e| !e.fstype.starts_with("fuse") && e.fstype != "overlay") {
+            if cwd_or_root_in(target_path.ns_bytes(), mns, e.made) { return -16; }
+        }
+    }
 
     // A mount that has left its list is finished by this thread, also when the process is killed. What waits for a daemon or for
     // somebody's sync ends then.
@@ -14643,14 +14645,14 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
     let left = || if let Some(p) = vfs::mount_prefix_by_port(port) {
         vfs::inotify_mount_moved(target_str.as_bytes(), p.as_bytes());
     };
-    if f2fs_server::has_other_mounts(target_str, port) {
+    if f2fs_server::has_other_mounts(port) {
         if plain {
             let t = target_str.trim_end_matches('/');
             let mns = sched::current_mntns();
             if sched::cwd_or_root_in(t.as_bytes(), mns, vfs::mount_made(target_str, port)) { return Some(-16); }
             // Open files record the further mount they were opened through; the rest came through this one, but for the
             // files of running programs, which record none. The further mounts first: a close in between then only hides a file.
-            let further = vfs::mounts().find(|e| e.port == port).map_or(Vec::new(), |e| vfs::alias::f2fs_ids_of(e.prefix.as_bytes(), e.device.as_bytes()));
+            let further = vfs::mounts().find(|e| e.port == port).map_or(Vec::new(), |e| vfs::alias::f2fs_ids_of(e.device.as_bytes()));
             let others = further.iter().map(|&id| vfs::alias::open_refs(id)).sum::<usize>() + exec_files_on_port(port);
             if fscore::serve::get(port).map_or(0, |s| s.open_files()) > others || mmap_files_of_first_mount(port, &further) { return Some(-16); }
         }
@@ -14675,7 +14677,7 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
             return Some(0);
         }
         // detach_rekey refuses when an alias joined meanwhile: leave the shared instance, never tear it down.
-        if f2fs_server::has_other_mounts(target_str, port) {
+        if f2fs_server::has_other_mounts(port) {
             let r = f2fs_server::leave_shared(target_str, port).unwrap_or(-16);
             if r == 0 { left(); }
             return Some(r);
@@ -17369,6 +17371,10 @@ fn proc_fd_below(p: &[u8]) -> Option<(Vec<u8>, Option<vfs::MntRec>)> {
     let dotdot = below.split(|&c| c == b'/').any(|c| c == b"..");
     if host.last() != Some(&b'/') { host.push(b'/'); }
     host.extend_from_slice(below);
+    if dotdot && vfs::mnt::is_door_path(&host) && sched::current_mntns() == 0 {
+        host.truncate(host.len() - below.len());
+        return Some(vfs::door_below(&host, below).unwrap_or_else(|| (b"/.leandros-hidden".to_vec(), None)));
+    }
     if (!base_in_sb && vfs::mnt::is_sb_path(&host)) || (base_in_sb && dotdot) {
         return Some((b"/.leandros-hidden".to_vec(), None));
     }

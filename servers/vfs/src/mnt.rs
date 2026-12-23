@@ -33,6 +33,9 @@ pub use ns0::under;
 /// Hidden backing prefix of every superblock instance. No ns-0 path reaches
 /// it (`resolve_ns` answers ENOENT) and it is not listed in `/`.
 pub const SB_ROOT: &[u8] = b"/.leandros-sb";
+/// Doors to volumes that are mounted more than once, `<port>-<n>` ([`crate::open_door`]).
+pub const DOORS: &str = "/.leandros-sb/vol/";
+#[inline] pub fn is_door_path(p: &[u8]) -> bool { p.starts_with(DOORS.as_bytes()) }
 
 pub const MNT_RDONLY: u8 = 1;
 pub const MNT_NOSUID: u8 = 2;
@@ -505,6 +508,7 @@ fn same_dev_name(a: &[u8], b: &[u8]) -> bool {
 /// else the longest covering mount root whose path round-trips.
 /// None too when a tree of more than 8192 mounts (copied from the initial namespace) cannot be sorted for want of memory.
 pub fn reverse(ns: NsId, backing: &[u8], hint: u32) -> Option<Vec<u8>> {
+    let backing = &*crate::own_path(backing);
     let (g, mut order) = lock_order(ns)?;
     let t = &g.get(&ns)?.mnts;
     // The mount the file was opened through names it when its own mountpoint
@@ -549,6 +553,7 @@ pub fn reverse(ns: NsId, backing: &[u8], hint: u32) -> Option<Vec<u8>> {
 /// (bwrap's /newroot and /oldroot are the same tree) is named by that one.
 /// An object covered by a later mount on it keeps its mountpoint name.
 pub fn reverse_via(ns: NsId, backing: &[u8], hint: u32) -> Option<Vec<u8>> {
+    let backing = &*crate::own_path(backing);
     let g = NS.lock();
     let t = &g.get(&ns)?.mnts;
     let i = (0..t.len()).find(|&i| t[i].id == hint)?;
@@ -568,6 +573,7 @@ pub fn reverse_via(ns: NsId, backing: &[u8], hint: u32) -> Option<Vec<u8>> {
 /// whose path round-trips, the newest wins (a container's rootfs mounts are
 /// newer than the copies of the host's, which cover the same backing paths).
 pub fn reverse_newest(ns: NsId, backing: &[u8]) -> Option<Vec<u8>> {
+    let backing = &*crate::own_path(backing);
     let (g, mut order) = lock_order(ns)?;
     let t = &g.get(&ns)?.mnts;
     order.extend(0..t.len() as u32);
@@ -2040,7 +2046,7 @@ pub fn mrefs_len() -> usize { MREFS.lock().len() }
 fn detach(id: u32, flags: u8, root: &[u8]) {
     let flags = flags & CARRIED;
     let mut d = MREFS.lock();
-    if let Some(e) = d.get_mut(id) { if flags != 0 || e.1.is_some() {
+    if let Some(e) = d.get_mut(id) { if flags != 0 || e.1.is_some() || super::is_door_path(root) {
         // (Without memory the root is not known: then no link below such a file is followed on a nosymfollow mount.)
         let mut at = Vec::new();
         if at.try_reserve_exact(root.len()).is_ok() { at.extend_from_slice(root); }
@@ -2290,6 +2296,8 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
     let (mp, mut src, mut dev) = (copy(mountpoint)?, copy(source)?, copy(device)?);
     let mut t = lock_room(&ALIASES, 1)?;
     if let Some(a) = t.iter_mut().find(|a| a.mountpoint == mountpoint) {
+        // One entry for each place: this one would be lost with what is on it.
+        if a.fstype == "f2fs" { return Err(-16); }
         let old_dp = crate::devpts::inst_of_backing(&a.source);
         let old = tmpfs_inst_of(&a.source);
         if let Some((_, id)) = ns_src(&a.source) { crate::sched_ns_put(id); }
@@ -2339,17 +2347,17 @@ pub fn covered(p: &[u8]) -> bool {
     ACTIVE.load(Ordering::Acquire) != 0 && ALIASES.lock().iter().any(|a| under(p, &a.mountpoint))
 }
 
-/// Mount points of the aliases that are further mounts of the f2fs volume of `device` served at `source` (lane f2fsdblmnt2).
+/// Mount points of the aliases that are further mounts of the f2fs volume of `device` (lane f2fsdblmnt2).
 /// (Another volume may stand on the same name.)
-pub fn f2fs_mounts_of(source: &[u8], device: &[u8]) -> Long<Vec<u8>> {
-    gather(|| ALIASES.lock(), |t| t.iter().filter(|a| is_f2fs_of(a, source, device)).count(),
-        |t, l| for a in t.iter().filter(|a| is_f2fs_of(a, source, device)) { l.push(a.mountpoint.clone()); })
+pub fn f2fs_mounts_of(device: &[u8]) -> Long<Vec<u8>> {
+    gather(|| ALIASES.lock(), |t| t.iter().filter(|a| is_f2fs_of(a, device)).count(),
+        |t, l| for a in t.iter().filter(|a| is_f2fs_of(a, device)) { l.push(a.mountpoint.clone()); })
 }
-fn is_f2fs_of(a: &Alias, source: &[u8], device: &[u8]) -> bool { a.fstype == "f2fs" && a.source == source && a.device == device }
+fn is_f2fs_of(a: &Alias, device: &[u8]) -> bool { a.fstype == "f2fs" && a.device == device }
 /// Is there one at all?
-pub fn any_f2fs_mount_of(source: &[u8], device: &[u8]) -> bool { ALIASES.lock().iter().any(|a| is_f2fs_of(a, source, device)) }
+pub fn any_f2fs_mount_of(device: &[u8]) -> bool { ALIASES.lock().iter().any(|a| is_f2fs_of(a, device)) }
 
-/// The prefix and the device of the f2fs instance an alias mounted exactly at `mountpoint` shows.
+/// The door (`crate::open_door`) and the device of the f2fs instance an alias mounted exactly at `mountpoint` shows.
 pub fn f2fs_source_at(mountpoint: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     ALIASES.lock().iter().find(|a| a.fstype == "f2fs" && a.mountpoint == mountpoint).map(|a| (a.source.clone(), a.device.clone()))
 }
@@ -2397,19 +2405,24 @@ impl Drop for Over { fn drop(&mut self) { OVER.lock().retain(|e| *e != (self.id,
 /// Does the file system mounted at time `made` stand on the alias or bind mount at `mountpoint`?
 pub fn is_over(mountpoint: &[u8], made: u64) -> bool { id_at(mountpoint).is_some_and(|id| OVER.lock().contains(&(id, made))) }
 
-/// The generations of the further mounts of the f2fs instance at `source`.
-pub fn f2fs_ids_of(source: &[u8], device: &[u8]) -> Vec<u32> {
-    ALIASES.lock().iter().filter(|a| is_f2fs_of(a, source, device)).map(|a| a.gen).collect()
+/// The generations of the further mounts of the f2fs volume of `device`.
+pub fn f2fs_ids_of(device: &[u8]) -> Vec<u32> {
+    ALIASES.lock().iter().filter(|a| is_f2fs_of(a, device)).map(|a| a.gen).collect()
 }
 
-/// The f2fs instance at `source` went read-only or read-write: its further mounts say the same.
-pub fn set_f2fs_rdonly(source: &[u8], device: &[u8], ro: bool) {
+/// The f2fs volume of `device` went read-only or read-write: its further mounts say the same.
+pub fn set_f2fs_rdonly(device: &[u8], ro: bool) {
     let mut hit = false;
-    for a in ALIASES.lock().iter_mut().filter(|a| is_f2fs_of(a, source, device)) {
+    for a in ALIASES.lock().iter_mut().filter(|a| is_f2fs_of(a, device)) {
         a.flags = if ro { a.flags | super::MNT_RDONLY } else { a.flags & !super::MNT_RDONLY };
         hit = true;
     }
     if hit { fscore::vfast::bump(); recount(); }
+}
+
+/// Does a mount, or a file opened through one that is gone, lie behind `door` ([`crate::open_door`])?
+pub fn door_used(door: &[u8]) -> bool {
+    ALIASES.lock().iter().any(|a| under(&a.source, door)) || MREFS.lock().values().any(|d| d.1.as_ref().is_some_and(|l| under(&l.1, door)))
 }
 
 /// Does some alias mount point (any kind) lie below `prefix`? (Mounts nested inside a volume.)
@@ -2425,7 +2438,8 @@ pub fn any_mountpoint_below(prefix: &[u8]) -> bool {
 /// (it was unmounted meanwhile), `new` would lie inside the volume itself, or `f` refuses.
 pub fn promote(old: &[u8], device: &[u8], mp: &[u8], f: impl FnOnce(&[u8], u8, bool) -> bool) -> bool {
     let mut t = ALIASES.lock();
-    let Some(idx) = t.iter().position(|a| a.mountpoint == mp && is_f2fs_of(a, old, device)) else { return false };
+    let Some(idx) = t.iter().position(|a| a.mountpoint == mp && is_f2fs_of(a, device)) else { return false };
+    if crate::door_in_use(&t[idx].source) { return false; }
     // The directory the alias covers: `mp` translated through every OTHER alias.
     let mut cur: Vec<u8> = mp.to_vec();
     for _ in 0..8 {
@@ -2436,6 +2450,7 @@ pub fn promote(old: &[u8], device: &[u8], mp: &[u8], f: impl FnOnce(&[u8], u8, b
         }
     }
     // Neither place may contain the other: a path under both would be ambiguous while ops routed before the move drain.
+    if super::is_door_path(&cur) && crate::door_port(&cur) == crate::door_port(&t[idx].source) { return false; }
     if under(&cur, old) || under(old, &cur) || !f(&cur, t[idx].flags, t[idx].suid) { return false; }
     let gone = t.remove(idx);
     NAMES.remove(&gone.mountpoint);
@@ -2443,9 +2458,14 @@ pub fn promote(old: &[u8], device: &[u8], mp: &[u8], f: impl FnOnce(&[u8], u8, b
     // Another volume under the same name stays there, and so do its other mounts.
     for a in t.iter_mut() { if under(&a.source, old) && (a.fstype != "f2fs" || a.device == device) { a.source = rebase(&a.source, old, &cur); } }
     for g in MREFS.lock().values_mut().filter_map(|d| d.1.as_mut()) { if under(&g.1, old) { g.1 = rebase(&g.1, old, &cur); } }
+    // Nothing else goes by the door of the mount that took over: it closes.
+    let door = &gone.source;
+    for a in t.iter_mut() { if under(&a.source, door) { a.source = rebase(&a.source, door, &cur); } }
+    for g in MREFS.lock().values_mut().filter_map(|d| d.1.as_mut()) { if under(&g.1, door) { g.1 = rebase(&g.1, door, &cur); } }
     ACTIVE.store(t.len(), Ordering::Release); changed();
     drop(t);
     recount();
+    crate::close_door(&gone.source);
     true
 }
 
@@ -2470,6 +2490,7 @@ pub fn remove(mountpoint: &[u8]) -> bool {
     if let Some(id) = gone { crate::devpts::put(id); }
     // The last mount of a tmpfs instance frees it.
     if let Some(n) = tmp_inst { super::sb_put(n); }
+    crate::reap_doors();
     if removed { if let Some((_, id)) = nsid { crate::sched_ns_put(id); } }
     removed
 }
@@ -2569,9 +2590,9 @@ pub fn honours_suid(id: u32) -> bool {
     SELF_BINDS.lock().iter().find(|m| m.2 == id).map_or(false, |m| m.1 & super::MNT_NOSUID == 0)
 }
 
-/// Is `id` a further mount of the f2fs volume mounted at `prefix`, and do set-ID bits count on it?
-pub fn suid_volume(id: u32, prefix: &[u8]) -> bool {
-    ALIASES.lock().iter().any(|a| a.gen == id && a.fstype == "f2fs" && a.source == prefix && a.suid && a.flags & super::MNT_NOSUID == 0)
+/// Is `id` a further mount of an f2fs volume, and do set-ID bits count on it?
+pub fn suid_volume(id: u32) -> bool {
+    ALIASES.lock().iter().any(|a| a.gen == id && a.fstype == "f2fs" && a.suid && a.flags & super::MNT_NOSUID == 0)
 }
 
 /// The mount point of the alias whose mount point is exactly `path`.

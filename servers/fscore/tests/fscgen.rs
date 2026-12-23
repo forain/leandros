@@ -7,16 +7,16 @@ use fscore::*;
 use ipc::Message;
 use std::sync::{Arc, Mutex};
 
-struct H { paths: Mutex<Vec<Vec<u8>>>, last: Mutex<Option<Attr>>, mounts: Mutex<Vec<&'static str>> }
+struct H { paths: Mutex<Vec<Vec<u8>>>, last: Mutex<Option<Attr>>, ino: Mutex<u64>, mounts: Mutex<Vec<&'static str>>, out: Mutex<Vec<u8>> }
 impl H {
-    fn new() -> H { H { paths: Mutex::new(vec![]), last: Mutex::new(None), mounts: Mutex::new(vec![]) } }
+    fn new() -> H { H { paths: Mutex::new(vec![]), last: Mutex::new(None), ino: Mutex::new(0), mounts: Mutex::new(vec![]), out: Mutex::new(vec![]) } }
     fn p(&self, s: &str) -> u64 { let mut v = self.paths.lock().unwrap(); v.push(s.as_bytes().to_vec()); v.len() as u64 }
 }
 impl Host for H {
     fn cred(&self, _: u32) -> xattr::Cred { xattr::Cred::ROOT }
     fn cstr<'a>(&self, p: u64) -> &'a [u8] { let v = self.paths.lock().unwrap()[p as usize - 1].clone(); Box::leak(v.into_boxed_slice()) }
-    fn put(&self, _: u64, _: &[u8]) -> bool { true }
-    fn write_stat(&self, _: u64, _: u64, a: &Attr) { *self.last.lock().unwrap() = Some(*a); }
+    fn put(&self, _: u64, b: &[u8]) -> bool { *self.out.lock().unwrap() = b.to_vec(); true }
+    fn write_stat(&self, _: u64, ino: u64, a: &Attr) { *self.last.lock().unwrap() = Some(*a); *self.ino.lock().unwrap() = ino; }
     fn write_statfs(&self, _: u64, _: &StatFs) {}
     fn now_ns(&self) -> u64 { 0 }
     fn strict_links(&self) -> bool { false }
@@ -215,4 +215,44 @@ fn a_name_made_again_during_its_unlink_is_found() {
     let new = t.fs.lookup(t.fs.root(), b"r", &Cx::root()).unwrap().ino;
     assert_ne!(new, old);
     for _ in 0..3 { assert_eq!(t.stat("/r").map(|a| a.nlink), Ok(1), "the new file is not found"); }
+}
+/// A door leads to the same files as the volume's own path, an open file keeps the way it was opened by, and a rename or an unlink made one
+/// way reaches the files opened the other way.
+#[test]
+fn both_ways_into_a_volume() {
+    for own in ["/", "/a"] {
+        set_fillg_mode(1);
+        let fs = RamFs::new();
+        let t = T { sv: Serve::new(fs.clone(), own), fs, h: H::new() };
+        t.sv.expect_doors("/d/5-");
+        let a = |n: &str| if own == "/" { format!("/{n}") } else { format!("{own}/{n}") };
+        let d = |n: &str| format!("/d/5-1/{n}");
+        assert_eq!(t.op(VFS_MKNOD, &[&a("f")], &[0o644, (S_IFREG >> 12) as u64, 0]), 0);
+        assert_eq!(t.op(VFS_MKNOD, &[&d("g")], &[0o644, (S_IFREG >> 12) as u64, 0]), 0);
+        assert_eq!(t.op(VFS_MKDIR, &[&d("k")], &[0o755]), 0);
+        assert_eq!(t.op(VFS_MKDIR, &["/d/5-1"], &[0o755]), -17);
+        let ino = |p: &str| { t.stat(p).unwrap(); *t.h.ino.lock().unwrap() };
+        for n in ["f", "g", "k"] { assert_eq!(ino(&a(n)), ino(&d(n))); }
+        assert_ne!(ino(&a("f")), ino(&a("g")));
+        assert_eq!(ino("/d/5-1"), ino(own));
+        let path = |fid: i64| {
+            let n = t.op(VFS_FD_PATH, &[], &[fid as u64, 0, 4096]);
+            assert!(n > 0);
+            String::from_utf8(t.h.out.lock().unwrap().clone()).unwrap()
+        };
+        let (fa, fd) = (t.op(VFS_OPEN, &[&a("f")], &[0, 0]), t.op(VFS_OPEN, &[&d("f")], &[0, 0]));
+        assert!(fa >= 0 && fd >= 0 && path(fa) == a("f") && path(fd) == d("f"));
+        assert_eq!(t.op(VFS_RENAME, &[&d("f"), &d("k/h")], &[0]), 0);
+        assert_eq!((path(fa), path(fd)), (a("k/h"), d("k/h")));
+        assert_eq!(t.op(VFS_RENAME, &[&a("k"), &a("m")], &[0]), 0);
+        assert_eq!((path(fa), path(fd)), (a("m/h"), d("m/h")));
+        // Two ways in are two mounts.
+        assert_eq!(t.op(VFS_RENAME, &[&d("g"), &a("g2")], &[0]), -18);
+        assert_eq!(t.op(VFS_LINK, &[&a("g"), &d("g2")], &[]), -18);
+        t.sv.door_closed("/d/5-1", own);
+        assert_eq!(path(fd), a("m/h"));
+        assert_eq!(t.op(VFS_UNLINK, &["/d/5-2/m/h"], &[0]), 0);
+        assert_eq!(path(fa), a("m/h (deleted)"));
+        assert!(t.stat(&a("m/h")).is_err());
+    }
 }

@@ -421,14 +421,14 @@ pub(super) fn also(from: NsId, new: NsId) {
 // ── Mounts being made ───────────────────────────────────────────────────────
 
 /// The names of a rename that runs, whether or not a mount is concerned: slices of the renaming thread's stack or heap that live as
-/// long as the entry. `loose`: see [`Names::Loose`].
-struct Run { id: u32, pid: u32, loose: bool, names: [(usize, usize); 4] }
+/// long as the entry. `more`: those that do not fit (a volume that is mounted more than once). `loose`: see [`Names::Loose`].
+struct Run { id: u32, pid: u32, loose: bool, names: [(usize, usize); 4], more: Vec<(usize, usize)> }
 impl Run {
     /// Is `p` at or below one of the names, or can it be? Call it with the shard locked.
     fn at(&self, p: &[u8]) -> bool { self.names().any(|n| meets(p, n, self.loose)) }
     /// Read it with the shard locked.
     fn names(&self) -> impl Iterator<Item = &[u8]> {
-        self.names.iter().filter(|n| n.1 != 0).map(|n| unsafe { core::slice::from_raw_parts(n.0 as *const u8, n.1) })
+        self.names.iter().chain(&self.more).filter(|n| n.1 != 0).map(|n| unsafe { core::slice::from_raw_parts(n.0 as *const u8, n.1) })
     }
 }
 fn meets(p: &[u8], name: &[u8], loose: bool) -> bool { if loose { has_name(p, last(name)) } else { under(p, name) } }
@@ -444,7 +444,9 @@ pub struct Renaming<'a>(u32, u32, core::marker::PhantomData<&'a [u8]>);
 impl Drop for Renaming<'_> {
     fn drop(&mut self) {
         let mut t = RUNS[self.1 as usize % RUN_SHARDS].lock();
-        if let Some(i) = t.iter().position(|r| r.id == self.0) { t.swap_remove(i); }
+        let gone = t.iter().position(|r| r.id == self.0).map(|i| t.swap_remove(i));
+        drop(t);
+        drop(gone);
     }
 }
 /// A rename of these names (backing paths) starts. A mount that is being made at or below one of them is waited for: it goes
@@ -454,10 +456,12 @@ pub fn renaming<'a>(names: &[&'a [u8]], loose: bool) -> Result<Renaming<'a>, i32
     let (id, me) = (NEXT.fetch_add(1, Ordering::Relaxed), sched::current_pid());
     let mut n = [(0, 0); 4];
     for (d, s) in n.iter_mut().zip(names) { *d = (s.as_ptr() as usize, s.len()); }
+    let mut more = Vec::new();
+    for s in names.iter().skip(n.len()) { try_push(&mut more, (s.as_ptr() as usize, s.len()))?; }
     {
         let sh = &RUNS[me as usize % RUN_SHARDS];
         let mut t = fscore::room::lock_room(sh, 1)?;
-        t.push(Run { id, pid: me, loose, names: n });
+        t.push(Run { id, pid: me, loose, names: n, more });
     }
     let run = Renaming(id, me, core::marker::PhantomData);
     fence(Ordering::SeqCst); // the place is seen here, or the rename is in `placing`

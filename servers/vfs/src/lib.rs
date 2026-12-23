@@ -4646,6 +4646,8 @@ fn unregister_mount_impl(prefix: &str, port: u32, detach_fast: bool) -> bool {
     while m.last().map_or(false, |e| !e.in_use && e.port != SLOT_RESERVED) { m.pop(); }
     recount_tmp_nested(&*m);
     if own_flags() & 3 != 0 { own_flags_recount(&m); }
+    drop(m);
+    if detach_fast { for d in doors_of(port) { close_door(&d); } }
     true
 }
 
@@ -4682,6 +4684,86 @@ pub fn rename_mount(old: &str, port: u32, new: &'static str, fl: MountFlags) -> 
     recount_tmp_nested(&*m);
     fscore::vfast::bump();
     Ok(())
+}
+
+/// Doors that are open. (Closed lazily, see [`reap_doors`].)
+static DOORS_N: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+/// Doors whose mount is not in the table yet.
+static DOORS_NEW: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// The mount behind `door` is in the table.
+pub fn door_ready(door: &[u8]) { DOORS_NEW.lock().retain(|d| d != door); }
+/// Make a door to the volume served on `port`: a hidden path that leads to its root whatever is mounted over its mount point, for one
+/// further mount of it. None: nothing is served there.
+pub fn open_door(port: u32) -> Option<alloc::string::String> {
+    reap_doors();
+    static NEXT: atomic::AtomicU32 = atomic::AtomicU32::new(1);
+    let sv = fscore::serve::get(port)?;
+    let stem = alloc::format!("{}{}-", mnt::DOORS, port);
+    let door = alloc::format!("{}{}", stem, NEXT.fetch_add(1, atomic::Ordering::Relaxed));
+    sv.expect_doors(&stem);
+    fscore::room::lock_room(&DOORS_NEW, 1).ok()?.push(door.as_bytes().to_vec());
+    if !reg().add_door(door.as_bytes(), port) { door_ready(door.as_bytes()); return None; }
+    DOORS_N.fetch_add(1, atomic::Ordering::SeqCst);
+    Some(door)
+}
+/// The volume that `door` leads into, by its port.
+pub fn door_port(door: &[u8]) -> Option<u32> {
+    core::str::from_utf8(door.strip_prefix(mnt::DOORS.as_bytes())?).ok()?.split('-').next()?.parse().ok()
+}
+/// The mount behind `door` is gone.
+pub fn close_door(door: &[u8]) {
+    let (Some(port), Ok(name)) = (door_port(door), core::str::from_utf8(door)) else { return };
+    // Files opened from here on do not get the door's name any more; the ones opened before get another.
+    door_ready(door);
+    if !reg().remove(door, port) { return; }
+    DOORS_N.fetch_sub(1, atomic::Ordering::SeqCst);
+    let Some(sv) = fscore::serve::get(port) else { return };
+    // (What still has the door's name then is the file of a running program, which notes no mount.)
+    if own_place_covered(port) { sv.door_closed(name, &alloc::format!("{}{}-", mnt::DOORS, port)) } else { sv.door_closed(name, sv.pfx()) }
+}
+/// Does another mount stand on the own mount point of the volume served on `port`?
+fn own_place_covered(port: u32) -> bool {
+    mount_prefix_by_port(port).is_some_and(|p| alias::mount_info(p.as_bytes()).is_some() || reg().by_prefix(p.as_bytes()).is_some_and(|r| r.port != port))
+}
+/// The doors into the volume on `port` that are open: other spellings of its paths. Empty nearly always, and at no cost then.
+pub fn doors_of(port: u32) -> Vec<Vec<u8>> { if DOORS_N.load(atomic::Ordering::SeqCst) == 0 { Vec::new() } else { reg().doors(Some(port)) } }
+/// Close the doors that nothing lies behind any more: no mount, no bind mount of something below it, and no file that was opened
+/// through a mount since unmounted (MNT_DETACH). One that stays open longer than it has to does no harm.
+pub fn reap_doors() {
+    if DOORS_N.load(atomic::Ordering::SeqCst) == 0 { return; }
+    for d in reg().doors(None) { if !alias::door_used(&d) && !door_in_use(&d) && !DOORS_NEW.lock().contains(&d) { close_door(&d); } }
+}
+/// `below` (with `..` in it) under the directory `host` (a path through a door), in namespace 0: the backing path and its mount. `..`
+/// may lead out of the mount, so it goes by the names the caller sees, and not above the caller's root.
+pub fn door_below(host: &[u8], below: &[u8]) -> Option<(Vec<u8>, Option<MntRec>)> {
+    let mut p = alias::reverse(host, None)?;
+    p.push(b'/');
+    p.extend_from_slice(below);
+    let floor = sched::current_root_arc().filter(|r| alias::under(&p, r)).map_or(1, |r| r.len().max(1));
+    let p = normalize_abs_floor(&p, floor);
+    if mnt::is_sb_path(&p) { return None; } // nobody gets there by name
+    let at = alias::mount_at(&p).map(|(id, fl)| (u16::MAX, id, fl));
+    Some((alias::translate(&p).unwrap_or(p), at))
+}
+/// Is something mounted at or below `door`, that is over or below the mount behind it?
+pub fn door_in_use(door: &[u8]) -> bool { reg().any_below(door) }
+
+/// `path` as the volume's own mount point spells it, when it came in by a door: what is keyed by path (watches) and what outlives the
+/// mount (another namespace) must know a file by one name.
+pub fn own_path(path: &[u8]) -> alloc::borrow::Cow<'_, [u8]> {
+    use alloc::borrow::Cow;
+    if !mnt::is_door_path(path) { return Cow::Borrowed(path); }
+    let Some((r, p)) = reg().route(path).filter(|r| r.door).and_then(|r| Some((r, mount_prefix_by_port(r.port)?))) else { return Cow::Borrowed(path) };
+    let rest = &path[r.plen..];
+    let own = if p != "/" { [p.as_bytes(), rest].concat() } else if rest.is_empty() { b"/".to_vec() } else { rest.to_vec() };
+    // Something covers that place, and the name is taken there: one that all doors of the volume share, and that leads nowhere.
+    if reg().route(&own).is_none_or(|o| o.port != r.port) { return Cow::Owned([alloc::format!("{}{}-", mnt::DOORS, r.port).as_bytes(), rest].concat()); }
+    Cow::Owned(own)
+}
+/// Where user space sees the mount `m`; None for a hidden one.
+fn shown_at(m: &MountEntry) -> Option<Vec<u8>> {
+    let p = m.prefix.as_bytes();
+    if mnt::is_door_path(p) { alias::reverse(p, None) } else if mnt::is_sb_path(p) { None } else { Some(p.to_vec()) }
 }
 
 /// Longest-prefix match: if `path` falls under any registered mount, return its port.
@@ -4893,6 +4975,8 @@ fn mount_of_path(path: &[u8]) -> Option<MountEntry> {
         let pb = e.prefix.as_bytes();
         path.starts_with(pb) && (pb == b"/" || path.len() == pb.len() || path.get(pb.len()) == Some(&b'/'))
     }).max_by_key(|e| (e.prefix.len(), e.mnt_id)).copied()
+        // By a door: a further mount, whose flags are in the alias table.
+        .filter(|e| !mnt::is_door_path(path) || mnt::is_door_path(e.prefix.as_bytes()))
 }
 
 /// `MNT_NOSUID | MNT_NODEV | MNT_NOEXEC` of the mount backing path `path` lives on: the
@@ -4905,7 +4989,7 @@ fn path_mnt_flags(path: &[u8]) -> u8 {
 pub fn path_on_nosuid_mount(path: &[u8]) -> bool { path_mnt_flags(path) & mnt::MNT_NOSUID != 0 }
 /// The same for a path that leads through the mount `id` of namespace 0: a further mount of the volume has its own nosuid.
 pub fn path_nosuid_via(path: &[u8], id: u32) -> bool {
-    path_on_nosuid_mount(path) && !mount_of_path(path).is_some_and(|e| alias::suid_volume(id, e.prefix.as_bytes()))
+    if mnt::is_door_path(path) { !alias::honours_suid(id) } else { path_on_nosuid_mount(path) }
 }
 /// Is the file system backing path `path` lives on mounted read-only? (The flags of the mount of a namespace the path was
 /// reached through are the caller's to ask for.)
@@ -4968,7 +5052,7 @@ fn desc_mount_flags(kind: &VnodeKind, ofd: u32) -> u8 {
     let f = match ofd::mnt_rec(ofd) {
         Some(m) if m.0 == u16::MAX && alias::is_gen(m.1) => {
             let suid = own & mnt::MNT_NOSUID != 0 && match *kind {
-                VnodeKind::MountedFile { port, .. } => mount_prefix_by_port(port).is_some_and(|p| alias::suid_volume(m.1, p.as_bytes())),
+                VnodeKind::MountedFile { .. } => alias::suid_volume(m.1),
                 _ => false,
             };
             mnt_rec_flags(m) | if suid { 0 } else { own & mnt::MNT_NOSUID }
@@ -8273,6 +8357,7 @@ pub fn inotify_fd_event(pid: u32, fd: usize, mask: u32, h: Option<&FileRef>) {
 pub fn fan_mount_of(path: &[u8]) -> (Vec<u8>, u64) {
     let p = tmpfs_path(path).unwrap_or(path);
     if let Some(r) = tmpfs_root_of(p) { return (r.to_vec(), tmpfs_dev_of(p).unwrap_or(VFS_ANON_DEV)); }
+    if mnt::is_door_path(p) { if let Some(r) = reg().route(p) { return (p[..r.plen].to_vec(), r.dev); } }
     let m = MOUNTS.lock();
     let mut best: Option<(&[u8], u64)> = None;
     for e in m.iter() {
@@ -8720,6 +8805,7 @@ fn mount_only_path(path: &[u8]) -> bool {
     // put_old tree, whose first component is added below) reach the RAMFS section.
     let fc = first_comp(path);
     if fc == b".leandros-sb" {
+        if mnt::is_door_path(path) { return true; }
         // A path strictly below a mount that sits inside a tmpfs root (a memfs instance): the mount owns it.
         if TMP_NESTED_MOUNTS.load(atomic::Ordering::Relaxed) == 0 { return false; }
         return match reg().route_port(path) {
@@ -9963,10 +10049,10 @@ fn write_u64(buf: &mut [u8; TMP_BUF_SIZE], pos: usize, mut v: u64) -> usize {
 /// `raw[3]`=mount_option, split on the raw space-separated line).
 fn write_mtab_lines(w: &mut Text) {
     for m in mounts() {
-        if mnt::is_sb_path(m.prefix.as_bytes()) { continue; }
+        let Some(at) = shown_at(&m) else { continue };
         mnt::push_esc(w, m.device.as_bytes());
         w.extend_from_slice(b" ");
-        mnt::push_esc(w, m.prefix.as_bytes());
+        mnt::push_esc(w, &at);
         w.extend_from_slice(b" ");
         w.extend_from_slice(m.fstype.as_bytes());
         w.extend_from_slice(b" ");
@@ -10033,8 +10119,8 @@ fn alias_mounts_for_reader(w: &mut Text, line: &mut dyn FnMut(&mut Text, &alias:
 /// The instance an ns-0 f2fs mount at `r` shows: its `st_dev` and whether it is read-only.
 fn alias_f2fs_sb(r: &alias::Row) -> Option<(u64, bool)> {
     if r.fstype != "f2fs" { return None; }
-    let (src, dev) = alias::f2fs_source_at(&r.mountpoint)?;
-    MOUNTS.lock().iter().find(|e| e.in_use && e.prefix.as_bytes() == &src[..] && e.device.as_bytes() == &dev[..]).map(|e| (e.dev, e.rdonly))
+    let (_, dev) = alias::f2fs_source_at(&r.mountpoint)?;
+    MOUNTS.lock().iter().find(|e| e.in_use && e.fstype == "f2fs" && e.device.as_bytes() == &dev[..]).map(|e| (e.dev, e.rdonly))
 }
 
 /// Per-mount options of an ns-0 mount in the Linux order: `ro`/`rw`, `nosuid`, `nodev`, `noexec`, then the atime mode.
@@ -10094,7 +10180,7 @@ fn write_mountinfo_lines(w: &mut Text) {
     let root_id: u32 = reg().by_prefix(b"/").map_or(20, |r| r.mnt_id);
     let mut mount_id: u32 = reg().read(|s| s.iter().map(|m| m.mnt_id).max().unwrap_or(19)) + 1;
     for m in mounts() {
-        if mnt::is_sb_path(m.prefix.as_bytes()) { continue; }
+        let Some(at) = shown_at(&m) else { continue };
         text_u32(w, m.mnt_id);
         w.extend_from_slice(b" ");
         text_u32(w, root_id);
@@ -10104,7 +10190,7 @@ fn write_mountinfo_lines(w: &mut Text) {
         w.extend_from_slice(b":");
         text_u32(w, min);
         w.extend_from_slice(b" / ");
-        mnt::push_esc(w, m.prefix.as_bytes());
+        mnt::push_esc(w, &at);
         w.extend_from_slice(b" ");
         write_mnt_opts(w, mount_flags(&m), true);
         write_prop_fields(w, m.prefix.as_bytes());
@@ -10862,10 +10948,11 @@ fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>) -> Result<Vec<mnt::Mn
         push(&mut raw, (copy(mp)?, copy(root)?, fs, copy(dev)?, fl, n, made))
     };
     let mut have_root = false;
-    for m in mounts().filter(|m| !mnt::is_sb_path(m.prefix.as_bytes())) {
+    for m in mounts() {
+        let Some(at) = shown_at(&m) else { continue };
         if m.prefix == "/" { have_root = true; }
         let fl = mount_flags(&m);
-        add(m.prefix.as_bytes(), m.prefix.as_bytes(), m.fstype, m.device.as_bytes(), fl, m.made)?;
+        add(&at, m.prefix.as_bytes(), m.fstype, m.device.as_bytes(), fl, m.made)?;
     }
     if !have_root { add(b"/", b"/", "rootfs", b"rootfs", 0, 0)?; } // the shortest one, so first after the sort
     for r in TMPFS_ROOTS.iter().filter(|r| !tmpfs_root_replaced(r)) { add(r, r, "tmpfs", b"tmpfs", 0, 0)?; }
@@ -10883,7 +10970,8 @@ fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>) -> Result<Vec<mnt::Mn
             match mnt::nsfs_sb_new(id) { Ok(sb) => nssb.push((mp, sb)), Err(e) => { sched_ns_put(id); return Err(e); } }
         }
         let xf = alias::shown_flags(&mp);
-        add(&mp, &src, fs, &dev, mnt::MNT_NOSUID | xf, made)?;
+        // A door closes with the mount in this namespace: the copy goes by the volume's own path.
+        add(&mp, &own_path(&src), fs, &dev, mnt::MNT_NOSUID | xf, made)?;
     }
     // Self-binds (`mount --bind /run/netns /run/netns`) are mount points too.
     for (mp, made) in alias::self_binds()? {
@@ -18973,9 +19061,24 @@ fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Mess
             (below(o), below(n))
         })
     };
+    // The same names by the other ways into the volume, when it is mounted more than once.
+    let mut ways: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    if DOORS_N.load(atomic::Ordering::SeqCst) != 0 {
+        for (a, b) in core::iter::once((o, n)).chain(upper.as_ref().map(|(a, b)| (&a[..], &b[..]))) {
+            let Some((ra, rb)) = reg().route(a).zip(reg().route(b)).filter(|(x, y)| x.port == y.port) else { continue };
+            let own = mount_prefix_by_port(ra.port).map(|p| if p == "/" { Vec::new() } else { p.as_bytes().to_vec() });
+            for w in doors_of(ra.port).into_iter().chain(own) {
+                let old = [&w[..], &a[if ra.plen == 1 { 0 } else { ra.plen }..]].concat();
+                let new = [&w[..], &b[if rb.plen == 1 { 0 } else { rb.plen }..]].concat();
+                if old != a && !old.is_empty() && !new.is_empty() { ways.push((old, new)); }
+            }
+        }
+    }
     let (uo, un): (&[u8], &[u8]) = upper.as_ref().map_or((o, n), |(a, b)| (a, b));
     let names = [o, n, uo, un];
     let names = if upper.is_some() { &names[..] } else { &names[..2] };
+    let more: Vec<&[u8]> = if ways.is_empty() { Vec::new() } else { names.iter().copied().chain(ways.iter().flat_map(|(a, b)| [&a[..], &b[..]])).collect() };
+    let names = if more.is_empty() { names } else { &more[..] };
     // From here on no mount is made at the names, and what is made there already is seen below. (Also when the task is killed.)
     let _stay = sched::ksync::must_finish();
     let _run = match mnt::moves::renaming(names, loose) { Ok(r) => r, Err(e) => return err_reply(e) };
@@ -19000,6 +19103,7 @@ fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Mess
         let mut v = Vec::new();
         v.push(mnt::moves::Pair { old: o.to_vec(), new: n.to_vec() });
         if let Some((old, new)) = &upper { v.push(mnt::moves::Pair { old: old.clone(), new: new.clone() }); }
+        for (old, new) in &ways { v.push(mnt::moves::Pair { old: old.clone(), new: new.clone() }); }
         // Mounts that are recorded by another way to the same directory.
         let more: Vec<_> = v.iter().flat_map(|q| mnt::moves::spelled(q, exchange)).collect();
         v.extend(more);
@@ -23200,6 +23304,8 @@ impl fscore::serve::Host for FscoreHost {
         // (A chroot into the mount: an absolute link starts at the volume's root again.)
         let (at, inside) = match alias.filter(|(_, src)| mnt::ns0::under(dir, src)) {
             Some((m, _)) => (mnt::ns0::name_in(m, dir, None)?, true),
+            // (Through a further mount of a volume, but no note says which.)
+            None if mnt::is_door_path(dir) => (alias::reverse(dir, None)?, true),
             None => (dir.to_vec(), false),
         };
         if name != b".." { return ns0_step(&at, dir, name); }
@@ -23215,9 +23321,22 @@ impl fscore::serve::Host for FscoreHost {
         sched::current_mntns() == 0 && (if name == b".." { mnt::ns0::any() } else { OWN_TREES.contains(&name) || reg().may_have_name(name) || mnt::ns0::NAMES.may_have(name) })
     }
     // (The mounts of another namespace are found by `rewrite_one`; for its tasks those of this one do not count.)
-    fn mounted_on(&self, path: &[u8]) -> bool { sched::current_mntns() == 0 && (mnt::ns0::is_mountpoint(path) || reg().by_prefix(path).is_some()) }
+    fn mounted_on(&self, path: &[u8]) -> bool {
+        let name = if mnt::is_door_path(path) { alias::reverse(path, None) } else { None };
+        sched::current_mntns() == 0 && (mnt::ns0::is_mountpoint(name.as_deref().unwrap_or(path)) || reg().by_prefix(path).is_some())
+    }
     fn redirect(&self, walked: &[u8], to: &[u8]) { self.redirect_after(walked, to, walks::get().0) }
-    fn redirect_after(&self, walked: &[u8], to: &[u8], links: u32) { sched::link_redirect_set(walked, to, links); }
+    fn redirect_after(&self, walked: &[u8], to: &[u8], links: u32) {
+        // Up from the root of a further mount: on where that one is mounted.
+        if mnt::is_door_path(to) {
+            let end = to.windows(4).position(|w| w == b"/../").or_else(|| to.ends_with(b"/..").then(|| to.len() - 3)).unwrap_or(to.len());
+            if let Some(mut p) = alias::reverse(&to[..end], None) {
+                p.extend_from_slice(&to[end..]);
+                return sched::link_redirect_set(walked, &normalize_abs_floor(&p, 1), links);
+            }
+        }
+        sched::link_redirect_set(walked, to, links);
+    }
     fn links_used(&self, full: &[u8]) -> u32 { walks::links_at(full.as_ptr() as usize) }
     /// Runs in the caller's context (synchronous IPC), like f2fs `caller_jail_rel`.
     /// A path of the backing tree; the root of a task in a mount namespace is one of that namespace.

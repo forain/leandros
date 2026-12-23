@@ -300,6 +300,7 @@ pub fn exists(inst: u32) -> bool { STATE.lock().insts.contains_key(&inst) }
 /// Add (or update) a watch on `path`, whose inode is `id` (`nlink` names).
 /// A second name of the same inode finds the existing watch (same wd).
 pub fn add(inst: u32, path: &[u8], mask: u32, id: Id, nlink: u64, isdir: bool) -> Result<i32, i32> {
+    let path = &*crate::own_path(path);
     let ev_mask = (mask & IN_ALL_EVENTS) | (mask & IN_ONESHOT);
     let mut st = STATE.lock();
     let st = &mut *st;
@@ -361,6 +362,7 @@ fn wdrop(st: &mut State, inst: u32, p: usize) {
 /// rooted at `path`. `mask` is the fanotify mask (events | ONDIR | ON_CHILD);
 /// `gen` the generation of an inode mark's inode, for the handles in its events.
 pub fn fan_mark(inst: u32, remove: bool, path: &[u8], mask: u32, id: Id, gen: u32, nlink: u64, isdir: bool, mount: bool, fs: bool, dev: u64, ignore: bool, surv: bool) -> Result<(), i32> {
+    let path = &*crate::own_path(path);
     let mut st = STATE.lock();
     let st = &mut *st;
     let i = match st.insts.get_mut(&inst) { Some(i) if i.fan => i, _ => return Err(-22) };
@@ -454,6 +456,7 @@ fn mnt_match(w: &Watch, _root: &[u8], dev: u64) -> bool { w.dev == dev }
 /// prefix of it.
 fn fan_mount(path: &[u8], mask: u32, named: bool) {
     let (root, dev) = crate::fan_mount_of(path);
+    let own = crate::own_path(path);
     let mut keys: Vec<u64> = Vec::new();
     {
         let mut st = STATE.lock();
@@ -462,7 +465,7 @@ fn fan_mount(path: &[u8], mask: u32, named: bool) {
             let mut hit = false;
             let pid = sched::tgid_of(sched::current_pid());
             let mut evs: Vec<Ev> = Vec::new();
-            if i.watches.iter().any(|w| !w.mount && w.path == path && w.ignore & mask != 0) { continue; }
+            if i.watches.iter().any(|w| !w.mount && w.path == *own && w.ignore & mask != 0) { continue; }
             for w in i.watches.iter() {
                 if w.mount && w.ignore & mask != 0 && mnt_match(w, &root, dev) { break; }
                 if !w.mount || w.mask & mask & (FAN_EVENTS | FAN_FID_EVENTS) == 0 { continue; }
@@ -583,6 +586,7 @@ pub fn dirent_id(parent: &[u8], name: &[u8], mask: u32, cookie: u32, id: Option<
         full.extend_from_slice(name);
         fan_mount(&full, mask, true);
     }
+    let parent = &*crate::own_path(parent);
     let h = fnv(parent);
     let by_i = id.is_some() && MULTI.load(Relaxed) != 0;
     if DIR_BLOOM[(h as usize) % BLOOM].load(Relaxed) == 0 && !by_i { return; }
@@ -655,6 +659,7 @@ pub fn removed(path: &[u8], isdir: bool) { removed_id(path, isdir, None); }
 
 pub fn removed_id(path: &[u8], isdir: bool, id: Option<Id>) {
     if !armed() { return; }
+    let path = &*crate::own_path(path);
     let h = fnv(path);
     let by_i = id.is_some() && MULTI.load(Relaxed) != 0;
     if DIR_BLOOM[(h as usize) % BLOOM].load(Relaxed) == 0 && !by_i { return; }
@@ -697,6 +702,7 @@ fn moved_path(p: &[u8], old: &[u8], new: &[u8], exchange: bool) -> Option<Vec<u8
 /// below it keeps following (design §2.2), and so do the open-file notes.
 /// `exchange`: `new` became `old` in the same step.
 pub fn renamed(old: &[u8], new: &[u8], exchange: bool) {
+    let (old, new) = (&*crate::own_path(old), &*crate::own_path(new));
     notes_renamed(old, new, exchange);
     if !armed() { return; }
     let mut st = STATE.lock();
@@ -729,6 +735,7 @@ fn bloom_hit(h: u64) -> bool { DIR_BLOOM[(h as usize) % BLOOM].load(Relaxed) != 
 /// True if some watch may be on `path` itself or on its parent directory.
 pub fn may_watch(path: &[u8]) -> bool {
     if !armed() { return false; }
+    let path = &*crate::own_path(path);
     if MULTI.load(Relaxed) != 0 || FANM.load(Relaxed) != 0 { return true; }
     if bloom_hit(fnv(path)) { return true; }
     split(path).map_or(false, |(p, _)| bloom_hit(fnv(p)))
@@ -790,6 +797,7 @@ struct Note { path: Vec<u8>, id: Id, hash: u64, phash: u64, writable: bool, isdi
 static NOTES: Mutex<BTreeMap<u32, Note>> = Mutex::new(BTreeMap::new());
 
 pub fn note_set(ofd: u32, path: &[u8], id: Id, writable: bool, isdir: bool) {
+    let path = &*crate::own_path(path);
     let hash = fnv(path);
     let phash = split(path).map_or(0, |(p, _)| fnv(p));
     NOTES.lock().insert(ofd, Note { path: path.to_vec(), id, hash, phash, writable, isdir, unlinked: false });
@@ -811,6 +819,7 @@ pub fn note_event(ofd: u32, mask: u32) -> bool {
 /// `path` was unlinked: mark the open descriptions on it. True if any is open
 /// (DELETE_SELF then waits for the last close).
 pub fn note_unlink(path: &[u8], id: Option<Id>) -> bool {
+    let path = &*crate::own_path(path);
     let mut any = false;
     for n in NOTES.lock().values_mut() {
         if (n.path == path || (id.is_some() && id == Some(n.id))) && !n.unlinked { n.unlinked = true; any = true; }
@@ -860,19 +869,20 @@ fn pkey(inst: u32) -> u64 { sched::poll_key(sched::poll_class::INOTIFY, inst | 0
 pub fn fan_perm(path: &[u8], mask: u32, isdir: bool) -> i32 {
     if !perm_watched() { return 0; }
     let pid = sched::tgid_of(sched::current_pid()) as u32;
-    let parent = split(path).map(|(p, _)| p);
     let (root, dev) = crate::fan_mount_of(path);
+    let own = crate::own_path(path);
+    let parent = split(&own).map(|(p, _)| p);
     let mut ask: Vec<u32> = Vec::new();
     {
         let st = STATE.lock();
         for (&inst, i) in st.insts.iter() {
             if !i.perm || i.owner == pid { continue; }
-            if i.watches.iter().any(|w| !w.mount && w.path == path && w.ignore & mask != 0) { continue; }
+            if i.watches.iter().any(|w| !w.mount && w.path == *own && w.ignore & mask != 0) { continue; }
             let hit = i.watches.iter().any(|w| {
                 if w.mask & mask == 0 || w.ignore & mask != 0 { return false; }
                 if isdir && w.mask & FAN_ONDIR == 0 { return false; }
                 if w.mount { return mnt_match(w, &root, dev); }
-                w.path == path || (w.isdir && w.mask & FAN_ON_CHILD != 0 && parent == Some(&w.path[..]))
+                w.path == *own || (w.isdir && w.mask & FAN_ON_CHILD != 0 && parent == Some(&w.path[..]))
             });
             if hit { ask.push(inst); }
         }
@@ -985,7 +995,8 @@ pub fn fan_verdict(inst: u32, fd: i32, response: u32) -> Result<(), i32> {
 /// `old NUL new`.
 pub fn fan_rename(old: &[u8], new: &[u8], isdir: bool) {
     if !armed() { return; }
-    let (po, pn) = (split(old).map(|(p, _)| p), split(new).map(|(p, _)| p));
+    let (oo, on) = (crate::own_path(old), crate::own_path(new));
+    let (po, pn) = (split(&oo).map(|(p, _)| p), split(&on).map(|(p, _)| p));
     let (ro, dno) = crate::fan_mount_of(old);
     let (rn, dnn) = crate::fan_mount_of(new);
     let mut name = old.to_vec();
