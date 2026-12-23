@@ -97,6 +97,7 @@ fn mint(pid: u32, fence: Fence) -> isize {
     let token = sync_file::new_token();
     vfs::eventfd_note(pid, efd as usize, vfs::EVFD_ORIGIN_SYNC_FILE, token, [0; 16]);
     if let Some(vfs::VnodeKind::EventFd { slot }) = vfs::vfs_get_node_kind(pid, efd as usize) {
+        let slot = slot.to_bits() as usize;
         if sync_file::is_signaled(&fence) {
             vfs::eventfd_slot_signal(slot);
         } else {

@@ -1790,11 +1790,11 @@ pub enum VnodeKind {
     /// `tmp_pos_get`/`tmp_pos_set` for the offset of a regular file.
     TmpFile { idx: usize, pos: usize, writable: bool, ofd: u16 },
     /// eventfd: counter value; read returns counter as u64, write adds to it.
-    EventFd { slot: usize },
+    EventFd { slot: SlotId },
     /// POSIX message queue descriptor (mq_open, or open of /dev/mqueue/NAME).
     Mq { slot: SlotId },
-    /// timerfd: index into TIMERFD_POOL.
-    TimerFd { slot: usize },
+    /// timerfd: its name in TIMERFDS.
+    TimerFd { slot: SlotId },
     /// /dev/urandom — reads return LFSR pseudo-random bytes.
     DevUrandom,
     /// The machine console, as reached through a descriptor: a dup of a raw
@@ -2294,9 +2294,9 @@ pub fn fd_wake_tag(pid: u32, fd: usize, write: bool) -> Option<sched::PollTag> {
             return local(if *rdwr { b | sched::poll_key_bit(pipe_wkey(*ring)) } else { b });
         }
         VnodeKind::Pty { pair, .. }   => return local(poll_tag(poll_class::PTY, pair.slot() as u32)),
-        VnodeKind::EventFd { slot }   => return local(poll_tag(poll_class::EVENTFD, *slot as u32)),
+        VnodeKind::EventFd { slot }   => return local(poll_tag(poll_class::EVENTFD, slot.index() as u32)),
         VnodeKind::Mq { slot }        => return local(poll_tag(poll_class::MQ, slot.index() as u32)),
-        VnodeKind::TimerFd { slot }   => return local(poll_tag(poll_class::TIMERFD, *slot as u32)),
+        VnodeKind::TimerFd { slot }   => return local(poll_tag(poll_class::TIMERFD, slot.index() as u32)),
         VnodeKind::DevVt { .. }       => return local(sched::POLL_TAG_VT_SWITCH),
         VnodeKind::SignalFd { .. } if !write => return local(signalfd_wake_tag()),
         VnodeKind::Inotify { inst } if !write => return local(sched::poll_key_bit(inotify::key(*inst))),
@@ -2441,9 +2441,9 @@ pub fn fd_object_identity(k: &VnodeKind) -> Option<(u8, u64)> {
         VnodeKind::Pipe { ring, is_write, .. } => Some((1, (ring.index() as u64) << 1 | is_write as u64)),
         VnodeKind::Pty { pair, is_master } => Some((2, (pair.slot() as u64) << 1 | is_master as u64)),
         VnodeKind::TmpFile { idx, .. } => Some((3, idx as u64)),
-        VnodeKind::EventFd { slot } => Some((4, slot as u64)),
-        VnodeKind::Mq { slot } => Some((8, slot.index() as u64)),
-        VnodeKind::TimerFd { slot } => Some((5, slot as u64)),
+        VnodeKind::EventFd { slot } => Some((4, slot.to_bits())),
+        VnodeKind::Mq { slot } => Some((8, slot.to_bits())),
+        VnodeKind::TimerFd { slot } => Some((5, slot.to_bits())),
         VnodeKind::DynamicDevice { port, open_id, .. } => Some((6, (port as u64) << 32 | open_id as u64)),
         VnodeKind::MountedFile { port, file_id } => Some((7, (port as u64) << 32 | file_id as u64)),
         _ => None,
@@ -4122,13 +4122,13 @@ fn pipe_ref_inc(kind: &VnodeKind) {
         }
         // eventfd/timerfd slots are pooled and shared across dup'd fds; bump the
         // slot refcount so the pool entry survives until the last fd closes.
-        VnodeKind::EventFd { slot } => { EVENTFD_REFS.lock()[*slot] += 1; }
+        VnodeKind::EventFd { slot } => EVENTFDS.lock().hold(*slot),
         VnodeKind::NsFd { id, .. } => sched::ns::hold_raw(*id),
         VnodeKind::BpfProg { id } => { sched::bpfcg::prog_get(*id); }
         VnodeKind::FsCtx { id } => fsctx::get(*id),
         VnodeKind::KvmObj { id } => kvm_obj_get(*id),
         VnodeKind::Mq { slot } => { mqueue::ref_inc(*slot); }
-        VnodeKind::TimerFd { slot } => { TIMERFD_REFS.lock()[*slot] += 1; }
+        VnodeKind::TimerFd { slot } => TIMERFDS.lock().hold(*slot),
         // A dynamic-device open is shared by every duplicate of its fd, so the
         // device server must not be told "closed" until the last one goes. This
         // one arm covers dup/dup2/dup3, fcntl(F_DUPFD{,_CLOEXEC}), fork
@@ -4160,24 +4160,13 @@ fn pipe_ref_dec(kind: &VnodeKind) {
         }
         // Symmetric with pipe_ref_inc: a dup2/dup3 that overwrites an open
         // eventfd/timerfd fd releases its slot reference; free the slot only
-        // when the last sharer is gone (see EVENTFD_REFS).
-        VnodeKind::EventFd { slot } => {
-            let mut refs = EVENTFD_REFS.lock();
-            refs[*slot] = refs[*slot].saturating_sub(1);
-            if refs[*slot] == 0 {
-                EVENTFD_COUNTERS.lock()[*slot] = u64::MAX;
-                EVENTFD_SEQ.lock()[*slot] = 0;
-            }
-        }
+        // when the last sharer is gone.
+        VnodeKind::EventFd { slot } => { EVENTFDS.lock().put(*slot); }
         VnodeKind::NsFd { id, .. } => sched::ns::put_raw(*id),
         VnodeKind::BpfProg { id } => sched::bpfcg::prog_put(*id),
         VnodeKind::FsCtx { id } => fsctx::put(*id),
         VnodeKind::KvmObj { id } => kvm_obj_put(*id),
-        VnodeKind::TimerFd { slot } => {
-            let mut refs = TIMERFD_REFS.lock();
-            refs[*slot] = refs[*slot].saturating_sub(1);
-            if refs[*slot] == 0 { TIMERFD_POOL.lock()[*slot] = TimerFdEntry::free(); }
-        }
+        VnodeKind::TimerFd { slot } => { TIMERFDS.lock().put(*slot); }
         VnodeKind::Mq { slot } => { mqueue::ref_dec(*slot, sched::current_pid()); }
         // Symmetric with pipe_ref_inc. This also closes a pre-existing leak:
         // the dup2/dup3 overwrite path retired a dynamic-device fd without ever
@@ -4218,59 +4207,32 @@ fn pipe_ref_dec(kind: &VnodeKind) {
 // TooManyOpenFiles") and no window ever appeared. There was no leak: slots
 // tracked live fds. 1024 x 20 B is ~20 KB.
 //
-// 1024 -> grown on demand (lane fdmax): the four per-slot arrays below start
-// empty and grow together (`eventfd_grow`, EVENTFD_GROW slots at a time) up
-// to this ceiling, so a process with thousands of eventfds is bounded by its
+// 1024 -> grown on demand (lane fdmax) up to this ceiling, so a process with thousands of eventfds is bounded by its
 // RLIMIT_NOFILE, not by a session-wide table sized for a desktop.
 const MAX_EVENTFDS: usize = 1 << 18;
-const EVENTFD_GROW: usize = 256;
-// u64::MAX = free slot sentinel.
-static EVENTFD_COUNTERS: Mutex<alloc::vec::Vec<u64>> = Mutex::new(alloc::vec::Vec::new());
-/// Per-eventfd monotonic event counter, bumped on every write. mio registers
-/// its waker eventfd edge-triggered (EPOLLET) and never drains it, so its
-/// POLLIN level stays high forever; the epoll layer compares this seq to
-/// re-fire once per wake() instead of spinning on the stuck level.
-static EVENTFD_SEQ: Mutex<alloc::vec::Vec<u64>> = Mutex::new(alloc::vec::Vec::new());
-/// Per-slot EFD_SEMAPHORE: a read returns 1 and subtracts 1 instead of
-/// returning and zeroing the whole counter. Never held with another lock.
-static EVENTFD_SEM: Mutex<alloc::vec::Vec<bool>> = Mutex::new(alloc::vec::Vec::new());
-/// Per-slot fd refcount. An eventfd can be dup'd (dup/dup2/fork/exec-keep), so
-/// several fds share one counter slot. The slot must survive until the LAST of
-/// them closes — otherwise close(one dup) frees the slot (counter → u64::MAX),
-/// a later eventfd() reuses it, and the two live eventfds alias one counter: a
-/// drain of one reads EAGAIN on the other. That aliasing killed cosmic-comp's
-/// calloop (a ping-eventfd dup shared a slot with a second source's eventfd; the
-/// ping drain emptied it, the source read EAGAIN and calloop treated it fatal).
-/// Mirrors the pipe reader/writer refcount; bumped by pipe_ref_inc on every dup.
-static EVENTFD_REFS: Mutex<alloc::vec::Vec<u32>> = Mutex::new(alloc::vec::Vec::new());
-
-/// Add EVENTFD_GROW free slots to every eventfd array. False at the ceiling
-/// or when the heap refuses. Locks in the established order REFS → COUNTERS →
-/// SEQ → META; the tick-side signaller only try-locks, so it simply retries.
-fn eventfd_grow() -> bool {
-    let mut refs = EVENTFD_REFS.lock();
-    let mut counters = EVENTFD_COUNTERS.lock();
-    let mut seqs = EVENTFD_SEQ.lock();
-    let mut meta = EVENTFD_META.lock();
-    let mut sem = EVENTFD_SEM.lock();
-    let n = counters.len();
-    if counters.iter().any(|&v| v == u64::MAX) { return true; } // a racing grow (or free) beat us
-    if n >= MAX_EVENTFDS { return false; }
-    let m = (n + EVENTFD_GROW).min(MAX_EVENTFDS) - n;
-    if refs.try_reserve_exact(m).is_err() || counters.try_reserve_exact(m).is_err()
-        || seqs.try_reserve_exact(m).is_err() || meta.try_reserve_exact(m).is_err()
-        || sem.try_reserve_exact(m).is_err() { return false; }
-    sem.resize(n + m, false);
-    refs.resize(n + m, 0);
-    counters.resize(n + m, u64::MAX);
-    seqs.resize(n + m, 0);
-    meta.resize(n + m, EvMeta::EMPTY);
-    true
+#[derive(Clone, Copy)]
+struct Ev {
+    /// Up to `u64::MAX - 1` by write(2); `u64::MAX` is an overflow by the kernel's own signals (POLLERR, as on Linux).
+    count: u64,
+    /// Bumped on every write. mio registers its waker eventfd edge-triggered (EPOLLET) and never drains it, so its POLLIN
+    /// level stays high forever; the epoll layer compares this to re-fire once per wake() instead of spinning.
+    seq: u64,
+    /// EFD_SEMAPHORE: a read returns 1 and subtracts 1 instead of returning and zeroing the whole counter.
+    sem: bool,
 }
+impl Ev {
+    fn signal(&mut self) { self.count = self.count.saturating_add(1); self.seq = self.seq.wrapping_add(1); }
+    fn revents(&self) -> u32 {
+        (if self.count > 0 { POLLIN } else { 0 }) | (if self.count < u64::MAX - 1 { POLLOUT } else { 0 })
+            | if self.count == u64::MAX { POLLERR } else { 0 }
+    }
+}
+/// The eventfds. A leaf lock; the tick only tries it.
+static EVENTFDS: Mutex<slotid::Slots<Ev>> = Mutex::new(slotid::Slots::new());
 
 // ── eventfd provenance (diagnostic, Ctrl-T) ─────────────────────────────────
 //
-// Who minted each live slot: the creating tgid, a boot-wide creation serial,
+// Who minted each eventfd (by its name): the creating tgid, a boot-wide creation serial,
 // the origin (EVFD_ORIGIN_*), the GPU fence id for an out-fence, and a user
 // backtrace when the kernel's FD_PROVENANCE_BT is on. All-zero when empty, so
 // it stays in .bss. Ctrl-T prints `[FDK] … ev_fence=N` for every heavy table,
@@ -4288,23 +4250,31 @@ pub struct EvMeta { pub origin: u8, pub tgid: u32, pub serial: u32, pub fence: u
 impl EvMeta {
     const EMPTY: Self = EvMeta { origin: 0, tgid: 0, serial: 0, fence: 0, bt: [0; 16] };
 }
-static EVENTFD_META: Mutex<alloc::vec::Vec<EvMeta>> = Mutex::new(alloc::vec::Vec::new());
+static EVENTFD_META: Mutex<alloc::vec::Vec<(SlotId, EvMeta)>> = Mutex::new(alloc::vec::Vec::new());
 static EVENTFD_SERIAL: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 
 /// Record provenance for the eventfd `fd` of `pid` (just created).
 pub fn eventfd_note(pid: u32, fd: usize, origin: u8, fence: u64, bt: [u64; 16]) {
     if let Some(VnodeKind::EventFd { slot }) = vfs_get_node_kind(pid, fd) {
         let serial = EVENTFD_SERIAL.fetch_add(1, atomic::Ordering::Relaxed) + 1;
-        EVENTFD_META.lock()[slot] = EvMeta { origin, tgid: sched::tgid_of(pid), serial, fence, bt };
+        let mut t = EVENTFD_META.lock();
+        let n = slot.index() + 1;
+        if t.len() < n {
+            let more = n - t.len();
+            if t.try_reserve(more).is_err() { return; }
+            t.resize(n, (slot, EvMeta::EMPTY));
+        }
+        t[n - 1] = (slot, EvMeta { origin, tgid: sched::tgid_of(pid), serial, fence, bt });
     }
 }
+fn eventfd_meta_in(t: &[(SlotId, EvMeta)], id: SlotId) -> EvMeta { t.get(id.index()).filter(|m| m.0 == id).map_or(EvMeta::EMPTY, |m| m.1) }
 
 /// The sync-file token of `pid`'s fd, if that fd is a sync file minted by
 /// the DRM layer (an eventfd noted with origin SYNC_FILE).
 pub fn eventfd_sync_token(pid: u32, fd: usize) -> Option<u64> {
     match vfs_get_node_kind(pid, fd) {
-        Some(VnodeKind::EventFd { slot }) if slot < MAX_EVENTFDS => {
-            let m = EVENTFD_META.lock().get(slot).copied()?;
+        Some(VnodeKind::EventFd { slot }) => {
+            let m = eventfd_meta_in(&EVENTFD_META.lock(), slot);
             if m.origin == EVFD_ORIGIN_SYNC_FILE { Some(m.fence) } else { None }
         }
         _ => None,
@@ -4316,8 +4286,8 @@ pub fn eventfd_sync_token(pid: u32, fd: usize) -> Option<u64> {
 /// (origin SYNC_FILE). EXECBUFFER's FENCE_FD_IN resolves its fd with this.
 pub fn eventfd_fence_meta(pid: u32, fd: usize) -> Option<(u8, u64)> {
     match vfs_get_node_kind(pid, fd) {
-        Some(VnodeKind::EventFd { slot }) if slot < MAX_EVENTFDS => {
-            let m = EVENTFD_META.lock().get(slot).copied()?;
+        Some(VnodeKind::EventFd { slot }) => {
+            let m = eventfd_meta_in(&EVENTFD_META.lock(), slot);
             Some((m.origin, m.fence))
         }
         _ => None,
@@ -4328,42 +4298,27 @@ pub fn eventfd_fence_meta(pid: u32, fd: usize) -> Option<(u8, u64)> {
 //
 // A `FENCE_FD_OUT` eventfd is signalled by the DRM layer when the GPU fence it
 // was armed on retires — from the 100 Hz tick, not from a syscall. Two seams
-// make that safe: the arming side takes an extra slot reference so a caller
-// closing the fd before its fence retires cannot have the slot reallocated to
-// an unrelated eventfd that then receives our signal, and the signalling side
-// only ever try-locks, because a tick must not spin on a pool lock a
+// make that safe: the arming side takes an extra reference and keeps the
+// eventfd's name (`SlotId::to_bits`), which no later eventfd gets, and the
+// signalling side only ever try-locks, because a tick must not spin on a pool lock a
 // preempted task may hold.
 
-/// Take one more reference on eventfd `slot`. Task context (blocking locks).
-pub fn eventfd_slot_ref(slot: usize) {
-    if slot >= MAX_EVENTFDS { return; }
-    let mut refs = EVENTFD_REFS.lock();
-    if refs[slot] > 0 { refs[slot] += 1; }
-}
+/// Take one more reference on eventfd `slot` (`SlotId::to_bits`, as in all of these). Nothing happens when it is gone.
+pub fn eventfd_slot_ref(slot: usize) { EVENTFDS.lock().hold(SlotId::from_bits(slot as u64)); }
 
 /// Add one to eventfd `slot`, wake its pollers, and drop the reference
 /// `eventfd_slot_ref` took. Tick/IRQ safe: try-locks only, and the wake is
 /// deferred to the poll-deadline tick if RUN_QUEUE is busy. Returns false — and
-/// changes nothing — if a pool lock was contended; the caller retries later.
+/// changes nothing — if the pool lock was contended; the caller retries later.
 pub fn eventfd_slot_signal_unref(slot: usize) -> bool {
-    if slot >= MAX_EVENTFDS { return true; }
-    let mut refs = match EVENTFD_REFS.try_lock() { Some(g) => g, None => return false };
-    let mut counters = match EVENTFD_COUNTERS.try_lock() { Some(g) => g, None => return false };
-    let mut seqs = match EVENTFD_SEQ.try_lock() { Some(g) => g, None => return false };
-    let live = refs[slot] > 0 && counters[slot] != u64::MAX;
-    refs[slot] = refs[slot].saturating_sub(1);
-    if refs[slot] == 0 {
-        // Ours was the last reference: the fd is gone, nobody can read it.
-        counters[slot] = u64::MAX;
-        seqs[slot] = 0;
-        return true;
+    let id = SlotId::from_bits(slot as u64);
+    {
+        let Some(mut t) = EVENTFDS.try_lock() else { return false };
+        let Some(e) = t.get(id) else { return true };
+        e.signal();
+        if t.put(id) { return true; } // ours was the last reference: nobody can read it
     }
-    if live {
-        counters[slot] = counters[slot].saturating_add(1);
-        seqs[slot] = seqs[slot].wrapping_add(1);
-    }
-    drop(seqs); drop(counters); drop(refs);
-    let key = eventfd_key(slot);
+    let key = eventfd_key(id);
     if !sched::try_wake_poll_key(key) { sched::request_poll_wake_key(key); }
     true
 }
@@ -4377,47 +4332,26 @@ pub fn eventfd_set_hook(f: Option<fn(usize)>) {
 }
 
 #[inline]
-fn eventfd_run_set_hook(slot: usize) {
+fn eventfd_run_set_hook(slot: SlotId) {
     let h = EVENTFD_SET_HOOK.load(core::sync::atomic::Ordering::Relaxed);
     if h != 0 {
         let f: fn(usize) = unsafe { core::mem::transmute(h) };
-        f(slot);
+        f(slot.to_bits() as usize);
     }
 }
 
 /// Reset eventfd `slot`'s counter to zero (what Linux's irqfd does after injecting).
-pub fn eventfd_slot_drain(slot: usize) {
-    if slot >= MAX_EVENTFDS { return; }
-    let mut counters = EVENTFD_COUNTERS.lock();
-    if counters[slot] != u64::MAX { counters[slot] = 0; }
-}
+pub fn eventfd_slot_drain(slot: usize) { if let Some(e) = EVENTFDS.lock().get(SlotId::from_bits(slot as u64)) { e.count = 0; } }
 
-/// Drop the reference `eventfd_slot_ref` took, from task context. Frees the
-/// slot if it was the last one, exactly as `release_vnode` does.
-pub fn eventfd_slot_unref(slot: usize) {
-    if slot >= MAX_EVENTFDS { return; }
-    let mut refs = EVENTFD_REFS.lock();
-    refs[slot] = refs[slot].saturating_sub(1);
-    if refs[slot] == 0 {
-        EVENTFD_COUNTERS.lock()[slot] = u64::MAX;
-        EVENTFD_SEQ.lock()[slot] = 0;
-    }
-}
+/// Drop the reference `eventfd_slot_ref` took, from task context.
+pub fn eventfd_slot_unref(slot: usize) { EVENTFDS.lock().put(SlotId::from_bits(slot as u64)); }
 
 /// Add one to eventfd `slot` right now, from task context (the fence had
-/// already retired when the fd was minted). Blocking locks, like a write(2).
+/// already retired when the fd was minted). Blocking lock, like a write(2).
 pub fn eventfd_slot_signal(slot: usize) {
-    if slot >= MAX_EVENTFDS { return; }
-    {
-        let mut counters = EVENTFD_COUNTERS.lock();
-        if counters[slot] == u64::MAX { return; }
-        counters[slot] = counters[slot].saturating_add(1);
-    }
-    {
-        let mut seqs = EVENTFD_SEQ.lock();
-        seqs[slot] = seqs[slot].wrapping_add(1);
-    }
-    sched::wake_poll_key(eventfd_key(slot));
+    let id = SlotId::from_bits(slot as u64);
+    match EVENTFDS.lock().get(id) { Some(e) => e.signal(), None => return }
+    sched::wake_poll_key(eventfd_key(id));
 }
 
 
@@ -4431,7 +4365,6 @@ pub fn eventfd_slot_signal(slot: usize) {
 // TimerFdEntry is small (256 × ~36 B ≈ 9 KB).
 // 256 -> grown on demand up to this ceiling (lane fdmax), like the eventfds.
 const MAX_TIMERFDS: usize = 1 << 16;
-const TIMERFD_GROW: usize = 64;
 
 #[derive(Clone, Copy)]
 struct TimerFdEntry {
@@ -4462,54 +4395,29 @@ struct TimerFdEntry {
 }
 
 impl TimerFdEntry {
-    const fn free() -> Self {
-        Self { armed: false, deadline_ns: 0, interval_ns: 0, expirations: 0, clockid: 1,
+    const fn new(clockid: u32) -> Self {
+        Self { armed: false, deadline_ns: 0, interval_ns: 0, expirations: 0, clockid,
                abs_realtime: false, might_cancel: false, canceled: false, cancels: 0 }
     }
-    const fn is_free(&self) -> bool { !self.armed && self.deadline_ns == 0 && self.expirations == 0 && !self.canceled }
-}
-
-static TIMERFD_POOL: Mutex<alloc::vec::Vec<TimerFdEntry>> = Mutex::new(alloc::vec::Vec::new());
-/// Per-slot fd refcount for timerfds — same dup-aliasing hazard as EVENTFD_REFS.
-static TIMERFD_REFS: Mutex<alloc::vec::Vec<u32>> = Mutex::new(alloc::vec::Vec::new());
-
-/// Add TIMERFD_GROW free slots to both timerfd arrays (lock order REFS →
-/// POOL, as in release). False at the ceiling or when the heap refuses.
-fn timerfd_grow() -> bool {
-    let mut refs = TIMERFD_REFS.lock();
-    let mut pool = TIMERFD_POOL.lock();
-    if pool.iter().any(|e| e.is_free()) { return true; }
-    let n = pool.len();
-    if n >= MAX_TIMERFDS { return false; }
-    let m = (n + TIMERFD_GROW).min(MAX_TIMERFDS) - n;
-    if refs.try_reserve_exact(m).is_err() || pool.try_reserve_exact(m).is_err() { return false; }
-    refs.resize(n + m, 0);
-    pool.resize(n + m, TimerFdEntry::free());
-    true
-}
-
-/// Recompute a timerfd's pending-expiration count against the monotonic clock,
-/// folding any missed periods into `expirations` and rearming the deadline —
-/// the same catch-up logic `handle_read`'s `TimerFd` arm used to run inline.
-/// Non-consuming: callers that read the count (rather than just probing
-/// readiness) are responsible for resetting `expirations` to 0 afterward.
-/// Shared with `handle_ioctl`'s `FIONREAD` and `handle_poll` so neither can
-/// under-report an expiry that hasn't been read yet.
-fn timerfd_poll_expirations(slot: usize) -> u64 {
-    let now = sched::monotonic_ns();
-    let mut pool = TIMERFD_POOL.lock();
-    let e = &mut pool[slot];
-    if e.armed && now >= e.deadline_ns {
-        let elapsed = now - e.deadline_ns;
-        let extra = if e.interval_ns > 0 { elapsed / e.interval_ns + 1 } else { 1 };
-        e.expirations += extra;
-        if e.interval_ns > 0 {
-            e.deadline_ns += extra * e.interval_ns;
-        } else {
-            e.armed = false;
-        }
+    /// Recompute the pending-expiration count against the monotonic clock, folding any missed periods into `expirations`
+    /// and rearming the deadline. Non-consuming. FIONREAD, poll and read all use it, so none under-reports an expiry.
+    fn fold(&mut self, now: u64) {
+        if !self.armed || now < self.deadline_ns { return; }
+        let n = if self.interval_ns > 0 { (now - self.deadline_ns) / self.interval_ns + 1 } else { 1 };
+        self.expirations += n;
+        if self.interval_ns > 0 { self.deadline_ns += n * self.interval_ns; } else { self.armed = false; }
     }
-    e.expirations
+}
+
+static TIMERFDS: Mutex<slotid::Slots<TimerFdEntry>> = Mutex::new(slotid::Slots::new());
+
+/// Run `f` on a timerfd whose expirations are counted up to now. None: it is gone.
+fn timerfd_with<T>(id: SlotId, f: impl FnOnce(&mut TimerFdEntry) -> T) -> Option<T> {
+    let now = sched::monotonic_ns();
+    let mut t = TIMERFDS.lock();
+    let e = t.get(id)?;
+    e.fold(now);
+    Some(f(e))
 }
 
 // ── FD table ─────────────────────────────────────────────────────────────────
@@ -5572,12 +5480,12 @@ pub fn dump_vfs_census() {
         }
         None => ps(" fdtables=busy"),
     }
-    match EVENTFD_COUNTERS.try_lock() {
-        Some(c) => { ps(" eventfds="); pn(c.iter().filter(|&&v| v != u64::MAX).count()); ps("/"); pn(MAX_EVENTFDS); }
+    match EVENTFDS.try_lock() {
+        Some(mut c) => { ps(" eventfds="); pn(c.live().count()); ps("/"); pn(MAX_EVENTFDS); }
         None => ps(" eventfds=busy"),
     }
-    match TIMERFD_REFS.try_lock() {
-        Some(r) => { ps(" timerfds="); pn(r.iter().filter(|&&v| v > 0).count()); ps("/"); pn(MAX_TIMERFDS); }
+    match TIMERFDS.try_lock() {
+        Some(mut r) => { ps(" timerfds="); pn(r.live().count()); ps("/"); pn(MAX_TIMERFDS); }
         None => ps(" timerfds=busy"),
     }
     ps("\n");
@@ -5585,7 +5493,7 @@ pub fn dump_vfs_census() {
     // kind, eventfds split by origin, and with EVFD_DUMP_DETAIL one line per
     // eventfd with its provenance (see EVENTFD_META).
     if let Some(t) = FD_TABLES.try_lock() {
-        let (meta, cnt) = match (EVENTFD_META.try_lock(), EVENTFD_COUNTERS.try_lock()) {
+        let (meta, mut cnt) = match (EVENTFD_META.try_lock(), EVENTFDS.try_lock()) {
             (Some(m), Some(c)) => (m, c),
             _ => return,
         };
@@ -5597,7 +5505,7 @@ pub fn dump_vfs_census() {
             let vmos = TMP_VMOS.try_lock();
             for (_, f) in tb.fds.iter_used() {
                 match f.kind {
-                    VnodeKind::EventFd { slot } => if meta[slot].origin == EVFD_ORIGIN_FENCE { fence += 1 },
+                    VnodeKind::EventFd { slot } => if eventfd_meta_in(&meta, slot).origin == EVFD_ORIGIN_FENCE { fence += 1 },
                     VnodeKind::TmpFile { idx, .. } => {
                         let db = vmos.as_ref().map_or(false, |v| v.get(idx).and_then(|o| o.as_ref()).map_or(false, |o| o.borrowed && o.dmabuf_obj != 0));
                         if db { dmabuf += 1 } else { tmp += 1 }
@@ -5614,12 +5522,12 @@ pub fn dump_vfs_census() {
             if !EVFD_DUMP_DETAIL { continue; }
             for (fd, f) in tb.fds.iter_used() {
                 if let VnodeKind::EventFd { slot } = f.kind {
-                    let m = meta[slot];
+                    let m = eventfd_meta_in(&meta, slot);
                     ps("[EVFD] pid="); pn(tb.pid as usize); ps(" fd="); pn(fd);
-                    ps(" s="); pn(slot); ps(" o="); pn(m.origin as usize);
+                    ps(" s="); pn(slot.index()); ps(" o="); pn(m.origin as usize);
                     ps(" t="); pn(m.tgid as usize); ps(" q="); pn(m.serial as usize);
                     ps(" f="); phx(m.fence);
-                    ps(" c="); pn(if cnt[slot] == u64::MAX { 99999 } else { cnt[slot].min(99998) as usize });
+                    ps(" c="); pn(cnt.get(slot).map_or(99999, |e| e.count.min(99998) as usize));
                     ps(" bt="); for b in m.bt { if b == 0 { break; } phx(b); ps(","); }
                     ps("\n");
                 }
@@ -8175,8 +8083,8 @@ fn try_zeroed(n: usize) -> Option<alloc::vec::Vec<u8>> {
 /// its `put` shows up as a count that does not return to baseline.
 fn gen_kobjcount() -> Option<VnodeKind> {
     let pipes = pipe::live();
-    let evfd = EVENTFD_REFS.lock().iter().filter(|&&r| r > 0).count();
-    let tmfd = TIMERFD_REFS.lock().iter().filter(|&&r| r > 0).count();
+    let evfd = EVENTFDS.lock().live().count();
+    let tmfd = TIMERFDS.lock().live().count();
     let kvm = {
         let f = KVM_OBJ_COUNT.load(atomic::Ordering::Acquire);
         if f == 0 { 0 } else { let f: fn() -> usize = unsafe { core::mem::transmute(f) }; f() }
@@ -9833,13 +9741,14 @@ fn gen_pollfds() -> Option<VnodeKind> {
             }
             match kind {
                 VnodeKind::EventFd { slot } => {
-                    let cnt = EVENTFD_COUNTERS.try_lock().map(|c| c[slot]);
-                    let m = EVENTFD_META.try_lock().and_then(|m| m.get(slot).copied());
+                    let ev = EVENTFDS.try_lock().and_then(|mut t| t.get(slot).copied());
+                    let cnt = ev.map(|e| e.count);
+                    let m = EVENTFD_META.try_lock().map(|m| eventfd_meta_in(&m, slot));
                     match cnt {
-                        Some(c) => { let _ = write!(s, " rev={:#x}", POLLOUT | if c > 0 { POLLIN } else { 0 }); }
+                        Some(_) => { let _ = write!(s, " rev={:#x}", ev.map_or(0, |e| e.revents())); }
                         None => s.push_str(" rev=?"),
                     }
-                    let _ = write!(s, " slot={}", slot);
+                    let _ = write!(s, " slot={}", slot.index());
                     if let Some(c) = cnt { let _ = write!(s, " cnt={}", c); }
                     if let Some(m) = m { let _ = write!(s, " origin={} fence={}", m.origin, m.fence); }
                 }
@@ -12044,12 +11953,14 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
             let slot = *slot;
             drop(tbls);
             if count < 8 { return err_reply(-22); } // EINVAL
-            let sem = EVENTFD_SEM.lock()[slot];
-            let mut counters = EVENTFD_COUNTERS.lock();
-            let mut val = counters[slot];
-            if val == 0 { return err_reply(-11); } // EAGAIN
-            if sem { val = 1; counters[slot] -= 1; } else { counters[slot] = 0; }
-            drop(counters);
+            let val = {
+                let mut t = EVENTFDS.lock();
+                let Some(e) = t.get(slot) else { return err_reply(-9) };
+                if e.count == 0 { return err_reply(-11); } // EAGAIN
+                let val = if e.sem { 1 } else { e.count };
+                e.count -= val;
+                val
+            };
             // The counter dropped: wake writers/pollers keyed on this slot.
             sched::wake_poll_key(eventfd_key(slot));
             if unsafe { sched::uaccess::copy_raw(buf, &val as *const u64 as *const u8, 8) } != 0 { return err_reply(-14); }
@@ -12072,20 +11983,15 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
             let slot = *slot;
             drop(tbls);
             if count < 8 { return err_reply(-22); } // EINVAL
-            let exp = timerfd_poll_expirations(slot);
-            {
-                // A wall-clock step cancelled a CANCEL_ON_SET timer: this
-                // read reports it (and consumes any expirations with it),
-                // as Linux's timerfd_read does (`ticks = 0`, -ECANCELED).
-                let mut pool = TIMERFD_POOL.lock();
-                if pool[slot].canceled {
-                    pool[slot].canceled = false;
-                    pool[slot].expirations = 0;
-                    return err_reply(-125); // ECANCELED
-                }
-            }
-            if exp == 0 { return err_reply(-11); } // EAGAIN
-            TIMERFD_POOL.lock()[slot].expirations = 0;
+            // A wall-clock step cancelled a CANCEL_ON_SET timer: this read reports it (and consumes any expirations with
+            // it), as Linux's timerfd_read does (`ticks = 0`, -ECANCELED).
+            let r = timerfd_with(slot, |e| (core::mem::take(&mut e.canceled), core::mem::take(&mut e.expirations)));
+            let exp = match r {
+                None => return err_reply(-9),
+                Some((true, _)) => return err_reply(-125), // ECANCELED
+                Some((_, 0)) => return err_reply(-11),     // EAGAIN
+                Some((_, n)) => n,
+            };
             if unsafe { sched::uaccess::copy_raw(buf, &exp as *const u64 as *const u8, 8) } != 0 { return err_reply(-14); }
             val_reply(8)
         }
@@ -12696,12 +12602,14 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             let mut addval = 0u64;
             if unsafe { sched::uaccess::copy_raw(&mut addval as *mut u64 as *mut u8, buf, 8) } != 0 { return err_reply(-14); }
             if addval == u64::MAX { return err_reply(-22); } // EINVAL
-            let mut counters = EVENTFD_COUNTERS.lock();
-            counters[slot] = counters[slot].saturating_add(addval);
-            drop(counters);
-            let mut seqs = EVENTFD_SEQ.lock();
-            seqs[slot] = seqs[slot].wrapping_add(1);
-            drop(seqs);
+            {
+                let mut t = EVENTFDS.lock();
+                let Some(e) = t.get(slot) else { return err_reply(-9) };
+                // It must stay below `u64::MAX`; a blocking write waits for a read.
+                if e.count >= u64::MAX - addval { return err_reply(-11); }
+                e.count += addval;
+                e.seq = e.seq.wrapping_add(1);
+            }
             // eventfd is mio/tokio's runtime waker: a POLLIN edge for whoever
             // is parked in epoll_wait (K2 real blocking).
             sched::wake_poll_key(eventfd_key(slot));
@@ -12890,23 +12798,8 @@ fn handle_close(pid: u32, fd: usize) -> Message {
         VnodeKind::FsCtx { id } => fsctx::put(id),
         VnodeKind::KvmObj { id } => kvm_obj_put(id),
         VnodeKind::NsFd { id, .. } => sched::ns::put_raw(id),
-        VnodeKind::EventFd { slot } => {
-            // Refcounted: an eventfd is dup-able, so free the pool slot only when
-            // the last fd sharing it closes. Freeing early let a later eventfd()
-            // reuse the slot while a surviving dup still read/wrote it — two live
-            // eventfds aliasing one counter, which deadlocked cosmic-comp's loop.
-            let mut refs = EVENTFD_REFS.lock();
-            refs[slot] = refs[slot].saturating_sub(1);
-            if refs[slot] == 0 {
-                EVENTFD_COUNTERS.lock()[slot] = u64::MAX;
-                EVENTFD_SEQ.lock()[slot] = 0;
-            }
-        }
-        VnodeKind::TimerFd { slot } => {
-            let mut refs = TIMERFD_REFS.lock();
-            refs[slot] = refs[slot].saturating_sub(1);
-            if refs[slot] == 0 { TIMERFD_POOL.lock()[slot] = TimerFdEntry::free(); }
-        }
+        VnodeKind::EventFd { slot } => { EVENTFDS.lock().put(slot); }
+        VnodeKind::TimerFd { slot } => { TIMERFDS.lock().put(slot); }
         VnodeKind::DynamicDevice { port, dev_id, open_id } => {
             device_close(port, dev_id, open_id);
         }
@@ -13463,22 +13356,8 @@ fn release_vnode(kind: VnodeKind, pid: u32, last_mount: bool) {
         VnodeKind::BpfProg { id } => sched::bpfcg::prog_put(id),
         VnodeKind::FsCtx { id } => fsctx::put(id),
         VnodeKind::KvmObj { id } => kvm_obj_put(id),
-        VnodeKind::EventFd { slot } => {
-            // Only free the slot when the LAST dup of this eventfd closes;
-            // otherwise a surviving dup keeps using a counter a new eventfd
-            // has since been allocated over (the calloop aliasing bug).
-            let mut refs = EVENTFD_REFS.lock();
-            refs[slot] = refs[slot].saturating_sub(1);
-            if refs[slot] == 0 {
-                EVENTFD_COUNTERS.lock()[slot] = u64::MAX;
-                EVENTFD_SEQ.lock()[slot] = 0; // start clean for the next reuse
-            }
-        }
-        VnodeKind::TimerFd { slot } => {
-            let mut refs = TIMERFD_REFS.lock();
-            refs[slot] = refs[slot].saturating_sub(1);
-            if refs[slot] == 0 { TIMERFD_POOL.lock()[slot] = TimerFdEntry::free(); }
-        }
+        VnodeKind::EventFd { slot } => { EVENTFDS.lock().put(slot); }
+        VnodeKind::TimerFd { slot } => { TIMERFDS.lock().put(slot); }
         VnodeKind::DynamicDevice { port, dev_id, open_id } => {
             device_close(port, dev_id, open_id);
         }
@@ -14945,58 +14824,21 @@ fn handle_eventfd(pid: u32, initval: u64, flags: u32) -> Message {
     // Preserve EFD_NONBLOCK/EFD_CLOEXEC (== O_NONBLOCK/O_CLOEXEC): a reader that
     // asked for a non-blocking eventfd must see EAGAIN, not a kernel yield-spin.
     let stored = flags & (O_NONBLOCK_FL | O_CLOEXEC);
-    let mut counters = EVENTFD_COUNTERS.lock();
-    let slot = loop {
-        match counters.iter().position(|&v| v == u64::MAX) {
-            Some(s) => break s,
-            None => {
-                drop(counters);
-                // The pool is system-wide, so its exhaustion is ENFILE ("file
-                // table overflow"), not the caller's own EMFILE -- a fresh
-                // process holding a handful of fds must not be told *it* has
-                // too many.
-                if !eventfd_grow() { report_pool_full("eventfd", MAX_EVENTFDS); return err_reply(-23); }
-                counters = EVENTFD_COUNTERS.lock();
-            }
-        }
-    };
-    counters[slot] = if initval == u64::MAX { u64::MAX - 1 } else { initval };
-    drop(counters);
-    EVENTFD_SEM.lock()[slot] = flags & 1 != 0; // EFD_SEMAPHORE
-    EVENTFD_SEQ.lock()[slot] = 0;   // fresh slot: no stale edge from a prior tenant
-    EVENTFD_REFS.lock()[slot] = 1;  // one fd references it until dup'd/closed
-    let mut tbls = TblSlot::new();
-    let tbl = match get_or_create(pid, &mut tbls) {
-        Some(t) => t, None => { EVENTFD_COUNTERS.lock()[slot] = u64::MAX; EVENTFD_REFS.lock()[slot] = 0; return err_reply(-23); }
-    };
-    let fd = match tbl.alloc_fd() {
-        Some(f) => f, None => { EVENTFD_COUNTERS.lock()[slot] = u64::MAX; EVENTFD_REFS.lock()[slot] = 0; return err_reply(-24); }
-    };
-    tbl.fds.set(fd, FdEntry { kind: VnodeKind::EventFd { slot }, flags: stored, in_use: true, ofd: ofd::alloc() });
+    // The pool is system-wide, so its exhaustion is ENFILE ("file table overflow"), not the caller's own EMFILE -- a fresh
+    // process holding a handful of fds must not be told *it* has too many.
+    let ev = Ev { count: initval.min(u64::MAX - 1), seq: 0, sem: flags & 1 != 0 }; // EFD_SEMAPHORE
+    let _f = sched::ksync::MustFinish::new(); // until a descriptor has the reference
+    let Some(id) = EVENTFDS.lock().add(MAX_EVENTFDS, ev) else { report_pool_full("eventfd", MAX_EVENTFDS); return err_reply(-23) };
+    let fd = eventfd_install(pid, id.to_bits() as usize, stored);
+    if fd < 0 { EVENTFDS.lock().put(id); return err_reply(fd as i32); }
     val_reply(fd as u64)
 }
 
-/// Mint an eventfd counter slot (counter 0, one reference) that no fd names
-/// yet; `eventfd_install` gives that reference to an fd, `eventfd_slot_unref`
-/// drops it. Lets a caller commit first and install the fd only on success.
+/// Mint an eventfd (counter 0, one reference) that no fd names yet; the result is its `SlotId::to_bits`. `eventfd_install`
+/// gives that reference to an fd, `eventfd_slot_unref` drops it. Lets a caller commit first and install the fd only on
+/// success.
 pub fn eventfd_new_slot() -> Result<usize, isize> {
-    let mut counters = EVENTFD_COUNTERS.lock();
-    let slot = loop {
-        match counters.iter().position(|&v| v == u64::MAX) {
-            Some(s) => break s,
-            None => {
-                drop(counters);
-                if !eventfd_grow() { return Err(-23); }
-                counters = EVENTFD_COUNTERS.lock();
-            }
-        }
-    };
-    counters[slot] = 0;
-    drop(counters);
-    EVENTFD_SEM.lock()[slot] = false;
-    EVENTFD_SEQ.lock()[slot] = 0;
-    EVENTFD_REFS.lock()[slot] = 1;
-    Ok(slot)
+    EVENTFDS.lock().add(MAX_EVENTFDS, Ev { count: 0, seq: 0, sem: false }).map(|id| id.to_bits() as usize).ok_or(-23)
 }
 
 /// Install an fd for the slot `eventfd_new_slot` minted (the slot's reference
@@ -15006,7 +14848,7 @@ pub fn eventfd_install(pid: u32, slot: usize, flags: u32) -> isize {
     let mut tbls = TblSlot::new();
     let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
     let fd = match tbl.alloc_fd() { Some(f) => f, None => return -24 };
-    tbl.fds.set(fd, FdEntry { kind: VnodeKind::EventFd { slot }, flags: stored, in_use: true, ofd: ofd::alloc() });
+    tbl.fds.set(fd, FdEntry { kind: VnodeKind::EventFd { slot: SlotId::from_bits(slot as u64) }, flags: stored, in_use: true, ofd: ofd::alloc() });
     fd as isize
 }
 
@@ -15895,31 +15737,26 @@ fn handle_timerfd_create(pid: u32, flags: u32, clockid: u32) -> Message {
     // it fires; without the recorded O_NONBLOCK the kernel read yield-spins,
     // pinning a single-threaded compositor's event loop.
     let stored = flags & (O_NONBLOCK_FL | O_CLOEXEC);
-    let mut pool = TIMERFD_POOL.lock();
-    let slot = loop {
-        match pool.iter().position(|e| e.is_free()) {
-            Some(s) => break s,
-            None => {
-                drop(pool);
-                if !timerfd_grow() { report_pool_full("timerfd", MAX_TIMERFDS); return err_reply(-23); }
-                pool = TIMERFD_POOL.lock();
-            }
+    let _f = sched::ksync::MustFinish::new(); // until a descriptor has the reference
+    let Some(id) = TIMERFDS.lock().add(MAX_TIMERFDS, TimerFdEntry::new(clockid)) else {
+        report_pool_full("timerfd", MAX_TIMERFDS);
+        return err_reply(-23);
+    };
+    let r = {
+        let mut tbls = TblSlot::new();
+        match get_or_create(pid, &mut tbls) {
+            None => -23,
+            Some(tbl) => match tbl.alloc_fd() {
+                None => -24,
+                Some(fd) => {
+                    tbl.fds.set(fd, FdEntry { kind: VnodeKind::TimerFd { slot: id }, flags: stored, in_use: true, ofd: ofd::alloc() });
+                    fd as i32
+                }
+            },
         }
     };
-    pool[slot] = TimerFdEntry::free();
-    pool[slot].deadline_ns = 1;
-    pool[slot].clockid = clockid;
-    drop(pool);
-    TIMERFD_REFS.lock()[slot] = 1;
-    let mut tbls = TblSlot::new();
-    let tbl = match get_or_create(pid, &mut tbls) {
-        Some(t) => t, None => { TIMERFD_POOL.lock()[slot] = TimerFdEntry::free(); TIMERFD_REFS.lock()[slot] = 0; return err_reply(-23); }
-    };
-    let fd = match tbl.alloc_fd() {
-        Some(f) => f, None => { TIMERFD_POOL.lock()[slot] = TimerFdEntry::free(); TIMERFD_REFS.lock()[slot] = 0; return err_reply(-24); }
-    };
-    tbl.fds.set(fd, FdEntry { kind: VnodeKind::TimerFd { slot }, flags: stored, in_use: true, ofd: ofd::alloc() });
-    val_reply(fd as u64)
+    if r < 0 { TIMERFDS.lock().put(id); return err_reply(r); }
+    val_reply(r as u64)
 }
 
 /// Arm (or disarm, `value_ns == 0`) a timerfd.
@@ -15938,7 +15775,7 @@ fn handle_timerfd_create(pid: u32, flags: u32, clockid: u32) -> Message {
 /// A deadline already in the past is not an error and not a disarm: the
 /// timer fires immediately (one expiration for a one-shot; for a periodic
 /// timer the missed periods are counted as overruns by
-/// `timerfd_poll_expirations`, as Linux's `hrtimer_forward_now` does).
+/// `TimerFdEntry::fold`, as Linux's `hrtimer_forward_now` does).
 ///
 /// `flags` are timerfd_settime's: TFD_TIMER_ABSTIME (1) and
 /// TFD_TIMER_CANCEL_ON_SET (2). As in Linux's `timerfd_setup_cancel`, the
@@ -15953,8 +15790,8 @@ fn handle_timerfd_settime(pid: u32, fd: usize, value_ns: u64, interval_ns: u64, 
     if !tbl.fds.used(fd) { return err_reply(-9); }
     let slot = match tbl.fds[fd].kind { VnodeKind::TimerFd { slot } => slot, _ => return err_reply(-22) };
     drop(tbls);
-    let mut pool = TIMERFD_POOL.lock();
-    let e = &mut pool[slot];
+    let mut pool = TIMERFDS.lock();
+    let Some(e) = pool.get(slot) else { return err_reply(-9) };
     let realtime_abs = absolute && e.clockid == TFD_CLOCK_REALTIME;
     e.might_cancel = realtime_abs && flags & TFD_TIMER_CANCEL_ON_SET != 0;
     e.canceled = false;
@@ -15970,10 +15807,7 @@ fn handle_timerfd_settime(pid: u32, fd: usize, value_ns: u64, interval_ns: u64, 
         } else {
             value_ns
         };
-        // `.max(1)`: deadline_ns == 0 is the free-slot sentinel (`is_free`),
-        // and an already-due deadline would otherwise make a live fd's slot
-        // look reclaimable once its expiry has been read.
-        e.deadline_ns = deadline.max(1);
+        e.deadline_ns = deadline;
         e.interval_ns = interval_ns;
         e.expirations = 0;
     }
@@ -15984,7 +15818,7 @@ fn handle_timerfd_settime(pid: u32, fd: usize, value_ns: u64, interval_ns: u64, 
     if let Some(d) = armed_deadline {
         sched::register_poll_deadline(d);
         if sched::monotonic_ns() >= d {
-            sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::TIMERFD, slot as u32));
+            sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::TIMERFD, slot.index() as u32));
         }
     }
     ok_reply()
@@ -15996,10 +15830,10 @@ fn handle_timerfd_settime(pid: u32, fd: usize, value_ns: u64, interval_ns: u64, 
 /// time with no per-tick wake_poll. try_lock only (tick contract): a contended
 /// scan just defers this tick's decision ≤10 ms.
 pub fn earliest_timerfd_deadline() -> u64 {
-    match TIMERFD_POOL.try_lock() {
-        Some(pool) => {
+    match TIMERFDS.try_lock() {
+        Some(mut pool) => {
             let mut m = u64::MAX;
-            for e in pool.iter() {
+            for (_, e) in pool.live() {
                 if e.armed && e.deadline_ns < m { m = e.deadline_ns; }
             }
             m
@@ -16009,7 +15843,7 @@ pub fn earliest_timerfd_deadline() -> u64 {
 }
 
 /// Fold every armed timerfd whose deadline has passed, exactly as
-/// `timerfd_poll_expirations` would when its owner polls it — one-shots are
+/// `TimerFdEntry::fold` does when its owner polls it — one-shots are
 /// disarmed, periodics are re-armed onto their next future deadline, and the
 /// missed-expiration count is accumulated (never cleared, so a later poll/read
 /// still observes the expiry). Returns the OR of the poll tags of every
@@ -16034,20 +15868,12 @@ pub fn fold_expired_timerfds(now: u64) -> u64 {
 /// (`timerfd_key`) into `keys` (which marks itself overflowed past its
 /// capacity), so the deadline tick can wake only their pollers.
 pub fn fold_expired_timerfds_keyed(now: u64, keys: &mut sched::WakeKeys) -> u64 {
-    let mut pool = match TIMERFD_POOL.try_lock() { Some(p) => p, None => return 0 };
+    let mut pool = match TIMERFDS.try_lock() { Some(p) => p, None => return 0 };
     let mut tags = 0u64;
-    for (slot, e) in pool.iter_mut().enumerate() {
+    for (slot, e) in pool.live() {
         if e.armed && now >= e.deadline_ns {
-            let elapsed = now - e.deadline_ns;
-            if e.interval_ns > 0 {
-                let extra = elapsed / e.interval_ns + 1;
-                e.expirations += extra;
-                e.deadline_ns += extra * e.interval_ns; // stays armed, next future instant
-            } else {
-                e.expirations += 1;
-                e.armed = false; // one-shot: retire (expiry preserved in `expirations`)
-            }
-            tags |= sched::poll_tag(sched::poll_class::TIMERFD, slot as u32);
+            e.fold(now);
+            tags |= sched::poll_tag(sched::poll_class::TIMERFD, slot.index() as u32);
             keys.push(timerfd_key(slot));
         }
     }
@@ -16079,11 +15905,10 @@ pub fn timerfd_clock_was_set(old_off: i64, new_off: i64) {
     let delta = new_off.wrapping_sub(old_off);
     let now = sched::monotonic_ns();
     // (slot, moved deadline, wake now)
-    let mut todo: alloc::vec::Vec<(usize, Option<u64>, bool)> = alloc::vec::Vec::new();
+    let mut todo: alloc::vec::Vec<(SlotId, Option<u64>, bool)> = alloc::vec::Vec::new();
     {
-        let mut pool = TIMERFD_POOL.lock();
-        for (slot, e) in pool.iter_mut().enumerate() {
-            if e.is_free() { continue; }
+        let mut pool = TIMERFDS.lock();
+        for (slot, e) in pool.live() {
             let mut moved = None;
             let mut wake = false;
             if e.armed && e.abs_realtime {
@@ -16116,12 +15941,9 @@ fn handle_timerfd_gettime(pid: u32, fd: usize, out_ptr: usize) -> Message {
     if !tbl.fds.used(fd) { return err_reply(-9); }
     let slot = match tbl.fds[fd].kind { VnodeKind::TimerFd { slot } => slot, _ => return err_reply(-22) };
     drop(tbls);
-    let pool = TIMERFD_POOL.lock();
-    let e = &pool[slot];
-    let now = sched::monotonic_ns();
-    let remaining_ns = if e.armed && e.deadline_ns > now { e.deadline_ns - now } else { 0 };
-    let interval_ns = e.interval_ns;
-    drop(pool);
+    let Some((remaining_ns, interval_ns)) = timerfd_with(slot, |e| {
+        (if e.armed { e.deadline_ns.saturating_sub(sched::monotonic_ns()) } else { 0 }, e.interval_ns)
+    }) else { return err_reply(-9) };
     let its: [i64; 4] = [(interval_ns / 1_000_000_000) as i64, (interval_ns % 1_000_000_000) as i64,
                          (remaining_ns / 1_000_000_000) as i64, (remaining_ns % 1_000_000_000) as i64];
     if !sched::uaccess::write_user(out_ptr, its) { return err_reply(-14); }
@@ -16288,8 +16110,8 @@ fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize, h: Held) -> Message
         }
         VnodeKind::TmpFile { idx, .. } => { let i = *idx; let c = tmp_pos_get(&ent.kind); drop(tbls); TMP_FILES.lock()[i].len.saturating_sub(c) as i32 }
         VnodeKind::Inotify { inst } => { let i = *inst; drop(tbls); inotify::nbytes(i) as i32 }
-        VnodeKind::EventFd { slot } => { let s = *slot; drop(tbls); if EVENTFD_COUNTERS.lock()[s] > 0 { 8 } else { 0 } }
-        VnodeKind::TimerFd { slot } => { let s = *slot; drop(tbls); if timerfd_poll_expirations(s) > 0 || TIMERFD_POOL.lock()[s].canceled { 8 } else { 0 } }
+        VnodeKind::EventFd { slot } => { let s = *slot; drop(tbls); if EVENTFDS.lock().get(s).map_or(false, |e| e.count > 0) { 8 } else { 0 } }
+        VnodeKind::TimerFd { slot } => { let s = *slot; drop(tbls); if timerfd_with(s, |e| e.expirations > 0 || e.canceled) == Some(true) { 8 } else { 0 } }
         _ => return err_reply(-25),
     };
     // Every arm has released the fd table: the store is a fault-tolerant
@@ -16318,7 +16140,7 @@ fn handle_poll(pid: u32, fd: usize, want_ofd: u32) -> Message {
 
     // Returns (revents, seq). `seq` is a monotonic per-object event counter the
     // epoll layer uses to emulate edge-triggered delivery (see PipeRing::seq /
-    // EVENTFD_SEQ). fd kinds with no re-arming edge source report seq 0, which
+    // `Ev::seq`). fd kinds with no re-arming edge source report seq 0, which
     // makes an EPOLLET interest fire exactly once for their (constant)
     // readiness — correct edge behaviour for an always-ready fd.
     let kind = tbl.fds[fd].kind;
@@ -16412,10 +16234,10 @@ fn pipe_end_key(ring: RingId, is_write: bool) -> u64 {
     if is_write { pipe_wkey(ring) } else { pipe_rkey(ring) }
 }
 /// Exact poll key of eventfd `slot` (see `pipe_key`).
-fn eventfd_key(slot: usize) -> u64 { sched::poll_key(sched::poll_class::EVENTFD, slot as u32) }
+fn eventfd_key(slot: SlotId) -> u64 { sched::poll_key(sched::poll_class::EVENTFD, slot.index() as u32) }
 /// Exact poll key of timerfd `slot`: what the deadline tick's keyed expiry
 /// wake (`fold_expired_timerfds_keyed`) and `handle_poll` report.
-fn timerfd_key(slot: usize) -> u64 { sched::poll_key(sched::poll_class::TIMERFD, slot as u32) }
+fn timerfd_key(slot: SlotId) -> u64 { sched::poll_key(sched::poll_class::TIMERFD, slot.index() as u32) }
 
 /// The readiness of one vnode: (revents, edge seq, wake tag) — the probe of a
 /// description that no fd names (`poll_transfer`), which reports bit-only.
@@ -16505,9 +16327,9 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
         }
         VnodeKind::EventFd { slot } => {
             let s = *slot;
-            let mut ev = POLLOUT; // only EINVAL's on overflow, never actually blocks
-            if EVENTFD_COUNTERS.lock()[s] > 0 { ev |= POLLIN; }
-            (ev, EVENTFD_SEQ.lock()[s], sched::poll_tag(sched::poll_class::EVENTFD, s as u32))
+            // One that is gone is ready: nobody waits for it.
+            let (ev, seq) = EVENTFDS.lock().get(s).map_or((POLLIN | POLLOUT, 0), |e| (e.revents(), e.seq));
+            (ev, seq, sched::poll_tag(sched::poll_class::EVENTFD, s.index() as u32))
         }
         VnodeKind::TimerFd { slot } => {
             let s = *slot;
@@ -16516,10 +16338,9 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
             // revents to 0 so no spurious fire results.
             // A pending CANCEL_ON_SET cancellation is readable too (the
             // read answers ECANCELED); `cancels` moves the seq for ET.
-            let exp = timerfd_poll_expirations(s);
-            let (canceled, cancels) = { let p = TIMERFD_POOL.lock(); (p[s].canceled, p[s].cancels) };
+            let (exp, canceled, cancels) = timerfd_with(s, |e| (e.expirations, e.canceled, e.cancels)).unwrap_or((1, false, 0));
             (if exp > 0 || canceled { POLLIN } else { 0 }, exp.wrapping_add(cancels << 40),
-             sched::poll_tag(sched::poll_class::TIMERFD, s as u32))
+             sched::poll_tag(sched::poll_class::TIMERFD, s.index() as u32))
         }
         VnodeKind::SignalFd { mask, ofd } => {
             let mask = signalfd_mask(*ofd, *mask);

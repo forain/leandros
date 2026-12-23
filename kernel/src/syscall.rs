@@ -1707,8 +1707,8 @@ fn gd_fd_kind(pid: u32, fd: usize) -> u32 {
     match vfs::vfs_get_node_kind(pid, fd) {
         Some(vfs::VnodeKind::Pipe { ring, .. }) => (1 << 24) | ring.index() as u32,
         Some(vfs::VnodeKind::Pty { pair, .. }) => (2 << 24) | pair.slot() as u32,
-        Some(vfs::VnodeKind::EventFd { slot }) => (3 << 24) | slot as u32,
-        Some(vfs::VnodeKind::TimerFd { slot }) => (4 << 24) | slot as u32,
+        Some(vfs::VnodeKind::EventFd { slot }) => (3 << 24) | slot.index() as u32,
+        Some(vfs::VnodeKind::TimerFd { slot }) => (4 << 24) | slot.index() as u32,
         Some(vfs::VnodeKind::DynamicDevice { dev_id, .. }) => (5 << 24) | dev_id,
         Some(vfs::VnodeKind::SignalFd { .. }) => 6 << 24,
         Some(vfs::VnodeKind::Inotify { .. }) => 7 << 24,
@@ -16394,6 +16394,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         }
         vfs::eventfd_note(pid, efd as usize, vfs::EVFD_ORIGIN_FENCE, fence, user_backtrace(frame_ptr));
         if let Some(vfs::VnodeKind::EventFd { slot }) = vfs::vfs_get_node_kind(pid, efd as usize) {
+            let slot = slot.to_bits() as usize;
             if fence != 0 {
                 vfs::eventfd_slot_ref(slot);
                 if !drivers::drm_device_interface::out_fence_register(fence, slot as u64) {
@@ -17286,7 +17287,7 @@ struct EpollInterest {
     data:   u64,
     in_use: bool,
     /// Edge-trigger bookkeeping: the VFS object event-seq (see PipeRing::seq /
-    /// EVENTFD_SEQ) last delivered for this interest. An EPOLLET fd re-fires
+    /// eventfd counter) last delivered for this interest. An EPOLLET fd re-fires
     /// only when its seq advances past this, so a permanently-level-ready fd
     /// (pipe at EOF, mio's never-drained eventfd waker) can't pin tokio's
     /// reactor in a 0-timeout epoll spin, yet no genuine edge is ever dropped.

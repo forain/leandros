@@ -129,6 +129,9 @@ extern "C" {
     pub fn read(fd: i32, buf: *mut u8, count: usize) -> isize;
     pub fn close(fd: i32) -> i32;
     pub fn exit(status: i32) -> !;
+    fn fork() -> c_int;
+    fn waitpid(pid: c_int, stat_loc: *mut c_int, options: c_int) -> c_int;
+    fn _exit(code: c_int) -> !;
 
     pub fn pipe2(fildes: *mut c_int, flags: c_int) -> c_int;
     pub fn socketpair(domain: c_int, ty: c_int, protocol: c_int, sv: *mut c_int) -> c_int;
@@ -262,13 +265,15 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !test_oneshot_rearm_warm() { failures += 1; }
     if !test_foreign_add_does_not_widen() { failures += 1; }
     if !test_eventfd_semaphore() { failures += 1; }
+    if !test_eventfd_full() { failures += 1; }
+    if !test_pool_closed_under_calls() { failures += 1; }
     if !test_unix_listener_close_resets_pending() { failures += 1; }
     if !test_nested_inner_add_while_away() { failures += 1; }
     if !test_alternating_instances_cached() { failures += 1; }
 
     failures += share::share_main();
 
-    write_summary(27 + share::SHARE_CHECKS, failures);
+    write_summary(29 + share::SHARE_CHECKS, failures);
     puts(b"--- epolltest done ---\n\0".as_ptr());
     failures
 }
@@ -1488,6 +1493,90 @@ unsafe fn test_eventfd_semaphore() -> bool {
     ok &= rd(plain) == -1;
     close(sem); close(plain); close(ep);
     report(name, ok)
+}
+
+/// The counter goes up to 2^64 - 2: a write that does not fit is EAGAIN and changes nothing, or waits for a read.
+unsafe fn test_eventfd_full() -> bool {
+    let name = b"eventfd_full\0";
+    let fd = syscall(nr::EVENTFD2, 0i64, 0o4000i64) as c_int;
+    let ep = epoll_create1(0);
+    if fd < 0 || ep < 0 || !ep_add(ep, fd, 4 /* EPOLLOUT */) { return report(name, false); }
+    let wr = |v: u64| write(fd, &v as *const u64 as *const u8, 8) == 8;
+    let mut v = 0u64;
+    let mut ok = wr(u64::MAX - 1) && !wr(1) && !wr(u64::MAX);
+    ok &= ep_seen(ep, 0, &[fd]).1 == 0;
+    ok &= read(fd, &mut v as *mut u64 as *mut u8, 8) == 8 && v == u64::MAX - 1;
+    ok &= ep_seen(ep, 0, &[fd]).1 == 1;
+    ok &= wr(7) && read(fd, &mut v as *mut u64 as *mut u8, 8) == 8 && v == 7;
+    close(fd); close(ep);
+    // A blocking write waits.
+    let fd = syscall(nr::EVENTFD2, 0i64, 0i64) as c_int;
+    let max = u64::MAX - 1;
+    ok &= write(fd, &max as *const u64 as *const u8, 8) == 8;
+    let mut th: pthread_t = core::ptr::null_mut();
+    if pthread_create(&mut th, core::ptr::null(), write_three, fd as usize as *mut c_void) != 0 { return report(name, false); }
+    usleep(50_000);
+    ok &= read(fd, &mut v as *mut u64 as *mut u8, 8) == 8 && v == max;
+    ok &= read(fd, &mut v as *mut u64 as *mut u8, 8) == 8 && v == 3;
+    pthread_join(th, core::ptr::null_mut());
+    close(fd);
+    report(name, ok)
+}
+extern "C" fn write_three(fd: *mut c_void) -> *mut c_void {
+    let v = 3u64;
+    unsafe { write(fd as usize as c_int, &v as *const u64 as *const u8, 8); }
+    core::ptr::null_mut()
+}
+
+/// Two threads use an eventfd and a timerfd while a third closes and makes them. Another process makes its own all the time:
+/// a new counter keeps its value and a timer nobody set does not fire.
+unsafe fn test_pool_closed_under_calls() -> bool {
+    let name = b"pool_closed_under_calls\0";
+    let other = fork();
+    if other == 0 {
+        for _ in 0..40_000 {
+            let e = syscall(nr::EVENTFD2, 5i64, 0o4000i64) as c_int;
+            let t = syscall(nr::TIMERFD_CREATE, 1i64, 0o4000i64) as c_int;
+            if e < 0 || t < 0 { _exit(2); }
+            let mut v = 0u64;
+            for _ in 0..4 { if read(t, &mut v as *mut u64 as *mut u8, 8) == 8 { _exit(3); } }
+            if read(e, &mut v as *mut u64 as *mut u8, 8) != 8 || v != 5 { _exit(4); }
+            close(t); close(e);
+        }
+        _exit(0);
+    }
+    UNDER_STOP.store(false, SeqCst);
+    let mut th = [core::ptr::null_mut() as pthread_t; 2];
+    for t in th.iter_mut() { if pthread_create(t, core::ptr::null(), use_closed, core::ptr::null_mut()) != 0 { return report(name, false); } }
+    let mut st = 0;
+    while waitpid(other, &mut st, 1 /* WNOHANG */) == 0 {
+        for _ in 0..200 {
+            let e = syscall(nr::EVENTFD2, 0i64, 0o4000i64) as c_int;
+            let t = syscall(nr::TIMERFD_CREATE, 1i64, 0o4000i64) as c_int;
+            UNDER_FDS[0].store(e, SeqCst);
+            UNDER_FDS[1].store(t, SeqCst);
+            close(e); close(t);
+        }
+    }
+    UNDER_STOP.store(true, SeqCst);
+    for t in th { pthread_join(t, core::ptr::null_mut()); }
+    report(name, st == 0)
+}
+use core::sync::atomic::Ordering::SeqCst;
+static UNDER_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static UNDER_FDS: [core::sync::atomic::AtomicI32; 2] = [const { core::sync::atomic::AtomicI32::new(-1) }; 2];
+extern "C" fn use_closed(_: *mut c_void) -> *mut c_void {
+    let soon = [0i64, 0, 0, 1000]; // once, after 1 us
+    while !UNDER_STOP.load(SeqCst) {
+        let (e, t) = (UNDER_FDS[0].load(SeqCst), UNDER_FDS[1].load(SeqCst));
+        let mut v = 1u64;
+        unsafe {
+            write(e, &v as *const u64 as *const u8, 8);
+            read(e, &mut v as *mut u64 as *mut u8, 8);
+            syscall(nr::TIMERFD_SETTIME, t as i64, 0i64, soon.as_ptr() as i64, 0i64);
+        }
+    }
+    core::ptr::null_mut()
 }
 
 unsafe fn test_foreign_add_does_not_widen() -> bool {
