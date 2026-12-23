@@ -22,6 +22,23 @@ struct Faults {
     max_lun_stall: bool,
     /// SYNCHRONIZE CACHE answers CHECK CONDITION with this sense key.
     sync_key: Option<u8>,
+    /// Additional sense code that goes with `sync_key`.
+    sync_asc: u8,
+    /// How REQUEST SENSE answers.
+    sense_reply: SenseReply,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum SenseReply {
+    #[default]
+    Fixed,
+    Descriptor,
+    /// The command itself fails.
+    Refused,
+    /// This many bytes, then the end of the data stage.
+    Short(usize),
+    /// This many bytes, then zeros up to 18.
+    Padded(usize),
 }
 
 enum Stage {
@@ -123,9 +140,17 @@ impl Mock {
                 s[7] = 10;
                 s[12] = self.sense[1];
                 s[13] = self.sense[2];
+                if self.f.sense_reply == SenseReply::Descriptor {
+                    s = vec![0x72, self.sense[0], self.sense[1], self.sense[2], 0, 0, 0, 0];
+                }
                 self.sense = [0; 3];
+                if let SenseReply::Short(n) | SenseReply::Padded(n) = self.f.sense_reply { s.truncate(n); }
                 s.truncate(dlen);
-                Stage::DataIn(s)
+                match self.f.sense_reply {
+                    SenseReply::Refused => Stage::Csw { residue: dlen as u32, status: 1 },
+                    SenseReply::Padded(n) => { s.truncate(n); s.resize(dlen, 0); Stage::DataIn(s) }
+                    _ => Stage::DataIn(s),
+                }
             }
             0x12 => {
                 let mut d = vec![0u8; 36];
@@ -197,7 +222,7 @@ impl Mock {
                 }
             }
             0x35 => match self.f.sync_key {
-                Some(k) => self.check(k, 0, 0),
+                Some(k) => self.check(k, self.f.sync_asc, 0),
                 None => self.check(5, 0x20, 0), // not supported: ILLEGAL REQUEST
             },
             _ => self.check(5, 0x20, 0),
@@ -682,6 +707,7 @@ fn soft_error_does_not_stop_later_flushes() {
     for key in [0u8, 1] { // NO SENSE, RECOVERED ERROR
         let mut d = ready(Mock::new(512, 64));
         d.transport_mut().f.sync_key = Some(key);
+        d.transport_mut().f.sync_asc = 0x17; // without a code NO SENSE is a failure, see below
         for n in 1..=3 {
             d.flush().unwrap();
             assert_eq!(sync_cmds(&mut d), n, "one command per flush, no retries (key {key})");
@@ -690,6 +716,35 @@ fn soft_error_does_not_stop_later_flushes() {
         d.transport_mut().f.sync_key = Some(3); // MEDIUM ERROR
         assert!(d.flush().is_err(), "a real error after a soft one is reported (key {key})");
     }
+}
+
+/// A flush that failed is only done when the device says so.
+#[test]
+fn flush_without_a_readable_reason_fails() {
+    use SenseReply::*;
+    for (reply, key) in [(Fixed, 0u8), (Descriptor, 0), (Refused, 1), (Short(0), 1), (Short(2), 1), (Padded(0), 1), (Padded(2), 1)] {
+        let mut d = ready(Mock::new(512, 64));
+        d.transport_mut().f.sync_key = Some(key);
+        d.transport_mut().f.sense_reply = reply;
+        assert!(d.flush().is_err());
+        assert!(!d.sync_cache_unsupported());
+        d.transport_mut().f.sense_reply = Fixed;
+        d.transport_mut().f.sync_key = Some(1);
+        d.flush().unwrap();
+    }
+}
+
+#[test]
+fn descriptor_sense_is_understood() {
+    let mut d = ready(Mock::new(512, 64));
+    d.transport_mut().f.sense_reply = SenseReply::Descriptor;
+    d.transport_mut().f.sync_key = Some(1); // RECOVERED ERROR
+    d.flush().unwrap();
+    d.transport_mut().f.sync_key = Some(3); // MEDIUM ERROR
+    assert_eq!(d.flush(), Err(MscErr::CheckCondition { key: 3, asc: 0, ascq: 0 }));
+    d.transport_mut().f.sync_key = Some(5); // ILLEGAL REQUEST
+    d.flush().unwrap();
+    assert!(d.sync_cache_unsupported());
 }
 
 #[test]

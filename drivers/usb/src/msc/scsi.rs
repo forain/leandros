@@ -26,6 +26,7 @@ const READY_POLL_MS: u32 = 250;
 const SK_NO_SENSE: u8 = 0x00;
 const SK_RECOVERED_ERROR: u8 = 0x01;
 const SK_NOT_READY: u8 = 0x02;
+const SK_HARDWARE_ERROR: u8 = 0x04;
 const SK_ILLEGAL_REQUEST: u8 = 0x05;
 const SK_UNIT_ATTENTION: u8 = 0x06;
 const SK_DATA_PROTECT: u8 = 0x07;
@@ -37,6 +38,8 @@ pub enum MscErr {
     Protocol,
     /// CHECK CONDITION with the decoded sense triple.
     CheckCondition { key: u8, asc: u8, ascq: u8 },
+    /// The command failed and REQUEST SENSE did not tell why.
+    SenseFailed,
     /// Fewer bytes than requested were transferred.
     ShortTransfer,
     /// No LUN became ready.
@@ -55,6 +58,24 @@ struct Sense {
     key: u8,
     asc: u8,
     ascq: u8,
+}
+
+/// Decode the answer to REQUEST SENSE after a command that failed, `None` if it
+/// is too short to name a reason. A device that names none at all still
+/// reported a failure: like Linux usb-storage, that is a hardware error.
+fn parse_sense(b: &[u8]) -> Option<Sense> {
+    let at = |i: usize| b.get(i).copied().unwrap_or(0);
+    let descriptor = matches!(at(0) & 0x7F, 0x72 | 0x73);
+    let key = at(if descriptor { 1 } else { 2 });
+    if b.len() < 3 { return None; }
+    let (asc, ascq) = if descriptor { (at(2), at(3)) } else { (at(12), at(13)) };
+    // Fixed format: filemark, end of medium and wrong length are a reason too.
+    let flags = if descriptor { 0 } else { key & 0xE0 };
+    let key = key & 0x0F;
+    if key == SK_NO_SENSE && asc == 0 && ascq == 0 && flags == 0 {
+        return Some(Sense { key: SK_HARDWARE_ERROR, asc: 0, ascq: 0 });
+    }
+    Some(Sense { key, asc, ascq })
 }
 
 impl From<Sense> for MscErr {
@@ -161,11 +182,10 @@ impl<T: BulkTransport> ScsiDisk<T> {
         let mut buf = [0u8; 18];
         let cdb = [0x03, 0, 0, 0, 18, 0];
         let c = self.bot.execute(self.lun, &cdb, Data::In(&mut buf)).map_err(Self::map_bot)?;
-        if c.status != 0 || c.transferred < 3 {
-            return Ok(Sense { key: 0, asc: 0, ascq: 0 });
-        }
-        let (asc, ascq) = if c.transferred >= 14 { (buf[12], buf[13]) } else { (0, 0) };
-        Ok(Sense { key: buf[2] & 0x0F, asc, ascq })
+        if c.status != 0 { return Err(MscErr::SenseFailed); }
+        // Not the residue: devices that count it wrong are common, and what
+        // such a device pads with zeros names no reason anyway.
+        parse_sense(&buf[..c.transferred.min(18)]).ok_or(MscErr::SenseFailed)
     }
 
     /// One attempt. CHECK CONDITION is resolved to `Err(CheckCondition)` via
@@ -188,7 +208,8 @@ impl<T: BulkTransport> ScsiDisk<T> {
         }
     }
 
-    /// SYNCHRONIZE CACHE did its work, though the device flags something: RECOVERED ERROR, or NO SENSE.
+    /// SYNCHRONIZE CACHE did its work, though the device flags something: RECOVERED ERROR, or NO SENSE
+    /// with a further code.
     fn sync_done(e: &MscErr) -> bool {
         matches!(e, MscErr::CheckCondition { key: SK_NO_SENSE | SK_RECOVERED_ERROR, .. })
     }
