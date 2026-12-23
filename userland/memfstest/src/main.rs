@@ -677,6 +677,38 @@ unsafe fn umount_bind_cwd() {
     syscall3(UNLINKAT, AT_FDCWD, B.as_ptr() as usize, 0x200);
 }
 
+/// A file keeps the mount busy that it was opened through, and no other mount of the instance: in the first mount namespace
+/// and (in a child) in one of its own.
+unsafe fn umount_bind_open(own_ns: bool) {
+    const B: &[u8] = b"/tmp/memfsbind\0";
+    const UNSHARE: usize = if cfg!(target_arch = "aarch64") { 97 } else { 272 };
+    let name = |a: &'static [u8], b: &'static [u8]| if own_ns { b } else { a };
+    if own_ns && syscall3(UNSHARE, 0x20000 /* CLONE_NEWNS */, 0, 0) != 0 { verdict(b"ns_unshare", false); return; }
+    if !fresh(b"\0") { verdict(name(b"umount_open_mount", b"ns_umount_open_mount"), false); return; }
+    mkdir(B, 0o755);
+    let f = openp(b"/tmp/memfsmnt2/kept\0", O_CREAT | O_RDWR, 0o644);
+    if f >= 0 { closef(f); }
+    let rb = syscall5(MOUNT, M2.as_ptr() as usize, B.as_ptr() as usize, 0, 4096 /* MS_BIND */, 0);
+    let fd = openp(b"/tmp/memfsbind/kept\0", O_RDWR, 0);
+    verdict(name(b"umount_open_setup", b"ns_umount_open_setup"), rb == 0 && fd >= 0);
+    let busy = umnt(B);
+    if busy != EBUSY { note(b"umount_bind_open_rc", busy as i64); }
+    verdict(name(b"umount_bind_ebusy_with_open_file", b"ns_umount_bind_ebusy_with_open_file"), busy == EBUSY);
+    let other = umnt(M2);
+    if other != 0 { note(b"umount_other_rc", other as i64); }
+    verdict(name(b"umount_other_with_open_file", b"ns_umount_other_with_open_file"), other == 0);
+    if fd >= 0 { closef(fd); }
+    verdict(name(b"umount_bind_after_close", b"ns_umount_bind_after_close"), umnt(B) == 0);
+    syscall3(UNLINKAT, AT_FDCWD, B.as_ptr() as usize, 0x200);
+}
+
+unsafe fn umount_bind_open_ns() {
+    let pid = fork();
+    if pid == 0 { FAILS = 0; umount_bind_open(true); exit(FAILS as i32); }
+    let st = waitst(pid);
+    verdict(b"ns_umount_open_child", (st >> 8) & 0xff == 0 && sig_of(st) == 0);
+}
+
 /// Shared mapping of a sparse file, faulted by reads first and then stored to page by page: every page reads zeros, then its own
 /// value, by the mapping, by a second mapping and by pread; a page past a new end is SIGBUS. `fd` is empty and closed here.
 unsafe fn window_faults(fd: isize, tag: &[u8]) {
@@ -890,7 +922,7 @@ pub unsafe extern "C" fn main(argc: i32, _argv: *const *const u8, _envp: *const 
         big_file(); xattrs(); acl_inherit();
         size_enospc(); nr_inodes(); options(); punch_frees();
         symlink_exchange(); mmap_charge(); seek_after_mmap(); truncate_race(); setgid_strip(); xattr_budget();
-        umount_pins(); umount_bind_cwd(); umount_lazy(); builtin_trees(); remount_ro(); remount_size(); nodev_open(); punch_mapped();
+        umount_pins(); umount_bind_cwd(); umount_bind_open(false); umount_bind_open_ns(); umount_lazy(); builtin_trees(); remount_ro(); remount_size(); nodev_open(); punch_mapped();
     } else {
         for n in [&b"many_files"[..], b"rename_exchange_whiteout", b"big_file", b"xattrs", b"acl_inherit", b"size_enospc", b"nr_inodes", b"options", b"punch_frees"] { skip(n); }
     }

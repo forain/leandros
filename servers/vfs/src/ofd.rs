@@ -336,6 +336,19 @@ pub fn mnt_of(id: u32) -> Option<(u16, u32)> {
     t.s.get(i).filter(|e| e.gen == g && e.refs != 0 && e.mnt != 0).map(|e| (e.mns, e.mnt))
 }
 
+/// Is a description opened through mount `mnt` of namespace `ns` still open? (umount asks; ns-0 mounts count theirs in
+/// `mnt::ns0`.) The table can hold a million slots, so the lock is given back in between.
+pub fn opened_through(ns: u16, mnt: u32) -> bool {
+    let mut i = 0;
+    loop {
+        let t = OFDS.lock();
+        if i >= t.s.len() { return false; }
+        let end = (i + 4096).min(t.s.len());
+        if t.s[i..end].iter().any(|e| e.refs != 0 && e.mnt == mnt && e.mns == ns) { return true; }
+        i = end;
+    }
+}
+
 /// The mount flags recorded by `set_mnt` at open time.
 pub fn mnt_flags_of(id: u32) -> Option<u8> {
     let (i, g) = split(id)?;

@@ -844,6 +844,17 @@ pub fn fully_visible(ns: NsId, fstype: &str, new_flags: u8) -> bool {
     })
 }
 
+/// Is a file still open that was opened through the mount at exactly `target` in namespace `ns`? Mappings of files that are
+/// closed by now carry no mount and are not seen. False for a mount [`umount`] refuses with EINVAL anyway.
+pub fn opened_at(ns: NsId, target: &[u8]) -> bool {
+    let id = {
+        let g = NS.lock();
+        let Some(n) = g.get(&ns) else { return false };
+        match walk_idx(&n.mnts, target) { Some((i, off)) if off == target.len() && n.mnts[i].parent != 0 && n.mnts[i].locked & LOCK_MNT == 0 => n.mnts[i].id, _ => return false }
+    };
+    crate::ofd::opened_through(ns, id)
+}
+
 /// Is the mount at exactly `target` in namespace `ns` one of a tmpfs instance?
 pub fn tmpfs_mounted_at(ns: NsId, target: &[u8]) -> bool {
     let g = NS.lock();
@@ -1671,11 +1682,12 @@ pub fn f2fs_source_at(mountpoint: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Open file descriptions opened through the alias with generation `gen`.
-fn open_refs(gen: u32) -> usize { MREFS.lock().iter().find(|d| d.0 == gen).map_or(0, |d| d.1 as usize) }
+fn open_refs(gen: u32) -> usize { MREFS.lock().get(gen).map_or(0, |d| d.0 as usize) }
 
-/// Open file descriptions opened through the alias mounted exactly at `mountpoint`.
+/// Open file descriptions opened through the alias or self-bind mounted exactly at `mountpoint` (the one `remove` takes away).
 pub fn opened_at(mountpoint: &[u8]) -> usize {
-    let gen = ALIASES.lock().iter().find(|a| a.mountpoint == mountpoint).map(|a| a.gen);
+    let own = SELF_BINDS.lock().iter().find(|m| m.0.as_slice() == mountpoint).map(|m| m.2);
+    let gen = own.or_else(|| ALIASES.lock().iter().find(|a| a.mountpoint == mountpoint).map(|a| a.gen));
     gen.map_or(0, open_refs)
 }
 

@@ -11492,7 +11492,7 @@ pub(crate) fn mount_builtin_tmpfs() -> usize {
     for (bit, mp, mode, dirs) in trees {
         if want & bit == 0 { continue; }
         let o = memfs_server::MountOpts { mode: Some(mode), ..Default::default() };
-        let (sb, root) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy));
+        let Ok((sb, root)) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy)) else { continue };
         vfs::mnt::sb_get(sb); // dropped below: a tree that is not mounted goes with it
         if memfs_server::mount_hidden(sb, &root, &o, 0, 0, false, false, false, false) == 0
             && memfs_server::seed_dirs(sb, dirs).is_ok() && vfs::alias::add(mp, &root, "tmpfs", b"tmpfs").is_ok()
@@ -12757,10 +12757,11 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
     if flags & MNT_EXPIRE != 0 && flags & (MNT_FORCE | MNT_DETACH) != 0 { return -22; }
     if flags & MNT_EXPIRE != 0 { return -22; }
     let target = match resolve_user_path(target_ptr).and_then(|p| ns_follow_links_ex(p, flags & UMOUNT_NOFOLLOW == 0)) { Ok(p) => p, Err(e) => return e };
-    // A tmpfs mount is busy while a task of this namespace has its cwd or root inside, also when it is one of several mounts of
-    // the instance (a bind mount, another namespace's copy); the last one also while a file is open or mapped.
+    // Any mount is busy while a file opened through it is open. A tmpfs mount is also busy while a task of this namespace has
+    // its cwd or root inside, and the last mount of an instance while a file of it is mapped.
     if flags & (MNT_FORCE | MNT_DETACH) == 0 {
         let t = target.ns_bytes();
+        if vfs::mnt::opened_at(mns, t) { return -16; }
         if t != b"/" && vfs::mnt::tmpfs_mounted_at(mns, t) && (sched::any_cwd_under_ns(t, mns) || sched::any_root_under_ns(t, mns)) { return -16; }
         if let Some((sb, local)) = vfs::mnt::sole_sb_at(mns, t) {
             if local == 1 && memfs_server::sb_busy(sb) { return -16; }
@@ -12809,8 +12810,10 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     if mns != 0 { return sys_umount_ns(mns, target_ptr, umount_flags); }
     if !may_mount() { return -1; } // EPERM (CAP_SYS_ADMIN over the mntns owner)
     let target_path = match resolve_user_path(target_ptr) { Ok(p) => p, Err(e) => return e };
-    // A mount of a tmpfs instance is busy while a task's cwd or root is inside, the last one also while a file of it is open
-    // or mapped: which of several mounts a file was opened through is not recorded (MNT_DETACH / MNT_FORCE skip the check).
+    // An alias mount (bind, tmpfs, devpts, a further f2fs mount) is busy while a file opened through it is open. Mappings of
+    // files that are closed by now carry no mount: only the last mount of a tmpfs instance sees those (`sb_busy`).
+    if umount_flags & 3 == 0 && vfs::alias::opened_at(target_path.ns_bytes()) != 0 { return -16; }
+    // A mount of a tmpfs instance is also busy while a task's cwd or root is inside (MNT_DETACH / MNT_FORCE skip the checks).
     if umount_flags & 3 == 0 {
         if let Some((sb, refs)) = vfs::alias::tmpfs_sb_at(target_path.ns_bytes()) {
             let t = target_path.ns_bytes();
@@ -12832,8 +12835,6 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
         let t = target_path.ns_bytes();
         let t = if t.len() > 1 && t.ends_with(b"/") { &t[..t.len() - 1] } else { t };
         if sched::any_cwd_under_ns(t, mns) || sched::any_root_under_ns(t, mns) { return -16; }
-        // Files opened through this mount (the whole volume's are not its business). Mappings carry no mount: not seen.
-        if vfs::alias::opened_at(t) != 0 { return -16; }
     }
     // An alias mount (a chroot's /proc, a bind mount) is named by where the
     // caller sees it, i.e. its namespace path.
