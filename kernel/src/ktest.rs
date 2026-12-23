@@ -3209,7 +3209,7 @@ fn kmodkapi_nv(t: &mut T) {
     use kmod_abi::KmodId;
     for n in ["kapi_wq_create", "kapi_wq_queue", "kapi_wq_flush", "kapi_wq_destroy", "kapi_wq_queue_system", "kapi_wq_flush_system",
               "kapi_sleep_ns", "kapi_cond_resched", "kapi_active_cpu_count", "kapi_realtime_ns", "kapi_current_tgid", "kapi_current_euid",
-              "kapi_host_capable", "kapi_exe_path", "kapi_in_irq", "kapi_atomic_depth", "kapi_sleep_forbidden_reason", "kapi_phys_end",
+              "kapi_host_capable", "kapi_exe_path", "kapi_must_finish_begin", "kapi_must_finish_end", "kapi_in_irq", "kapi_atomic_depth", "kapi_sleep_forbidden_reason", "kapi_phys_end",
               "kapi_max_order", "kapi_kva_in_window", "kapi_kva_stats", "kapi_atomic_alloc", "kapi_atomic_free", "kapi_fb_hw_hold", "kapi_nv_bringup",
               "kapi_fb_hw_held", "kapi_fb_scanout_claim", "kapi_fb_scanout_release", "kapi_nvrm_state_set", "kapi_nvrm_state_finish_probing",
               "kapi_late_start_register", "kapi_gpu_kexec_register", "kapi_rsdp_phys", "kapi_klog_flush", "kapi_alloc_bo_obj",

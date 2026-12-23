@@ -57,6 +57,7 @@
 //!                           `AS_DROP_TGID` is set), and the leader of `tgid`
 //!                           waits `us` once before its final yield. Both
 //!                           disarm with `release <tgid>` or after 10 s.
+//!   `forkwait`, `forkyield`, `killwake`: see `killcheck.rs`.
 //! `busyhold` is gated on the exit itself: the kernel observer takes `busy`
 //! (IRQs masked, like real holders) when the pid's exit has decided to close
 //! and keeps it until the closer of the SAME space is seen waiting
@@ -144,7 +145,7 @@ fn refresh_any() {
     }
     ANY.store(RACE_PID.load(Ordering::Relaxed) != 0 || HOLD_PID.load(Ordering::Relaxed) != 0 || FORK_PID.load(Ordering::Relaxed) != 0 || DELAY_PID.load(Ordering::Relaxed) != 0
         || LEGACY_PID.load(Ordering::Relaxed) != 0 || PAUSE_PID.load(Ordering::Relaxed) != 0
-        || GATE_PID.load(Ordering::Relaxed) != 0 || ARMED_SPACE.load(Ordering::Relaxed) != 0, Ordering::Relaxed);
+        || GATE_PID.load(Ordering::Relaxed) != 0 || ARMED_SPACE.load(Ordering::Relaxed) != 0 || crate::killcheck::armed(), Ordering::Relaxed);
 }
 
 /// Is `pid` on the old Arc-count rule (armed by `legacy`, not expired)?
@@ -328,6 +329,7 @@ pub fn render(s: &mut alloc::string::String) {
     let _ = writeln!(s, "ll_exit_reaps {}", LL_EXIT_REAPS.load(Ordering::Relaxed));
     let _ = writeln!(s, "forks_reprotected {}", crate::aswalk::FORKS_REDONE[0].load(Ordering::Relaxed));
     let _ = writeln!(s, "forks_rezapped {}", crate::aswalk::FORKS_REDONE[1].load(Ordering::Relaxed));
+    crate::killcheck::render(s);
     for (n, t, p, q) in v { let _ = writeln!(s, "{} {} {} {}", n, t, p, q); }
 }
 
@@ -338,6 +340,10 @@ pub fn control(cmd: &str) -> i32 {
     let mut it = cmd.split_ascii_whitespace();
     let verb = it.next();
     let pid = match num(it.next()) { Some(p) if p > 0 && p <= u32::MAX as u64 => p as Pid, _ => return -22 };
+    if let Some(r) = crate::killcheck::control(verb, pid, num(cmd.split_ascii_whitespace().nth(2))) {
+        refresh_any();
+        return r;
+    }
     match verb {
         Some("release") => release(pid),
         Some("hold") => arm(pid, 0),

@@ -47,6 +47,10 @@
 //! filesystem lock held was reaped off-CPU when its process exited (the
 //! greeter at login), the lock stayed owned by a dead pid, and every later
 //! filesystem access — logins, exec, the klog flush — slept forever.
+//!
+//! The node of a semaphore or wait-queue waiter lives on its kernel stack as
+//! well: such a task is spared the same way until its wait is over
+//! ([`pinned`]). The kill wakes it once, which ends a killable wait.
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
@@ -356,6 +360,37 @@ fn klock_dec(pid: Pid) {
 #[inline]
 pub fn klocks_held(pid: Pid) -> u32 { KLOCKS[pid as usize % KLOCK_SLOTS].load(Ordering::Relaxed) }
 
+/// Must `t` leave the kernel by itself before it is reaped, stopped or frozen?
+#[inline]
+pub(crate) fn pinned(t: &crate::task::Task) -> bool {
+    klocks_held(t.pid) != 0 || wait_node_linked(t)
+}
+
+/// May a semaphore or a wait queue name a node on `t`'s kernel stack?
+#[inline]
+pub(crate) fn wait_node_linked(t: &crate::task::Task) -> bool {
+    t.slot != crate::slot::NO_SLOT && crate::slot::SCHED[t.slot as usize].wait_node.load(Ordering::Relaxed)
+}
+
+/// While this lives, the current task may have a node in the list of a semaphore or a wait queue ([`pinned`]). Not counted
+/// in `KLOCKS`: kernel threads sleep like this for ever, and a pid that shares their count could never be killed.
+/// Made and dropped with IRQs masked.
+struct NodeOnStack(Option<usize>);
+
+impl NodeOnStack {
+    fn new() -> Self {
+        let i = crate::current_slot_idx_irqoff();
+        if let Some(i) = i { crate::slot::SCHED[i].wait_node.store(true, Ordering::Relaxed); }
+        NodeOnStack(i)
+    }
+}
+
+impl Drop for NodeOnStack {
+    fn drop(&mut self) {
+        if let Some(i) = self.0 { crate::slot::SCHED[i].wait_node.store(false, Ordering::Relaxed); }
+    }
+}
+
 /// The current task enters kernel code that others wait on and that must
 /// run to completion (an f2fs miss read other requests share, lane nostall):
 /// counted like a held sleeping lock, so a group kill defers the reap.
@@ -394,7 +429,11 @@ pub enum LockClass {
 /// Per-waiter bound on `reclaim_handoff` taking back its grant.
 const MAX_RECLAIMS: u8 = 3;
 
+/// `WaitNode::magic`; a freed kernel stack is cleared (`mm::kstack::free`).
+const NODE_MAGIC: u32 = 0x4e4f_4445;
+
 struct WaitNode {
+    magic: u32,
     pid: Pid,
     kind: u8,
     /// Queue class (`CLS_*`, [`KRawMutex::lock_class`]); `CLS_FIFO` elsewhere.
@@ -420,7 +459,7 @@ struct WaitNode {
 
 impl WaitNode {
     fn new(kind: u8) -> Self {
-        Self { pid: crate::current_pid(), kind, cls: CLS_FIFO, bypassed: 0, reclaims: 0, spin: false,
+        Self { magic: NODE_MAGIC, pid: crate::current_pid(), kind, cls: CLS_FIFO, bypassed: 0, reclaims: 0, spin: false,
                t0: crate::monotonic_ns(), granted: false, linked: false,
                next: core::ptr::null_mut(), prev: core::ptr::null_mut() }
     }
@@ -434,7 +473,16 @@ struct WaitList {
 impl WaitList {
     const fn new() -> Self { Self { head: core::ptr::null_mut(), tail: core::ptr::null_mut() } }
     fn is_empty(&self) -> bool { self.head.is_null() }
+    /// Drop the whole list when `n`, an end of it, is a node no more: its waiter was reaped while it was linked.
+    #[inline]
+    unsafe fn check(&mut self, n: *mut WaitNode) {
+        if !n.is_null() && (*n).magic != NODE_MAGIC {
+            crate::killcheck::note_stale_node();
+            *self = Self::new();
+        }
+    }
     unsafe fn push_back(&mut self, n: *mut WaitNode) {
+        self.check(self.tail);
         (*n).next = core::ptr::null_mut();
         (*n).prev = self.tail;
         if self.tail.is_null() { self.head = n; } else { (*self.tail).next = n; }
@@ -481,6 +529,7 @@ impl WaitList {
         (*n).linked = true;
     }
     unsafe fn pop_front(&mut self) -> Option<*mut WaitNode> {
+        self.check(self.head);
         let n = self.head;
         if n.is_null() { return None; }
         self.remove(n);
@@ -610,12 +659,14 @@ impl KSemaphore {
             self.lock.unlock_irqrestore(f);
             return true;
         }
+        let on_stack = NodeOnStack::new();
         let mut node = WaitNode::new(KIND_PLAIN);
         let np: *mut WaitNode = &mut node;
         unsafe { (*self.waiters.get()).push_back(np); }
         // Drop the lock but keep IRQs masked until the park sequence is over.
         let pf = self.lock.unlock_for_park(f);
         let ok = park_until_granted(&self.lock, self.waiters.get(), np, deadline, core::ptr::null_mut());
+        drop(on_stack);
         irq_reattach(pf);
         ok
     }
@@ -1208,6 +1259,7 @@ impl KWaitQueue {
         // IRQs stay masked across the park; the save depth is dropped (see `irq_detach`).
         let f = irq_save();
         let pf = irq_detach(f);
+        let on_stack = NodeOnStack::new();
         let mut node = WaitNode::new(KIND_PLAIN);
         let np: *mut WaitNode = &mut node;
         let list = self.waiters.get();
@@ -1233,6 +1285,7 @@ impl KWaitQueue {
         self.lock.lock_raw();
         unsafe { (*list).remove(np); }
         self.lock.unlock_raw();
+        drop(on_stack);
         irq_reattach(pf);
         result
     }

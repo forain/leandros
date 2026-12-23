@@ -13927,7 +13927,12 @@ pub fn copy_fd_table(src_pid: u32, dst_key: u32, owner: u32) -> bool {
 pub fn rekey_table(from: u32, to: u32) {
     let t = FD_TABLES.lock().map.remove(&from);
     let Some(t) = t else { return };
-    t.lock().pid = to;
+    {
+        let mut g = t.lock();
+        // A table that was its own owner so far (a spare copy) goes to the process.
+        if g.owner == from && from & sched::fdkey::FD_KEY_PRIVATE != 0 { g.owner = to; }
+        g.pid = to;
+    }
     let stale = FD_TABLES.lock().map.insert(to, t);
     if let Some(stale) = stale { stale.lock().dead = true; }
 }
@@ -14309,13 +14314,15 @@ fn release_locks(slot: LockKey, pid: u32) {
 
 /// Park a lock waiter: `try_grant` runs once before parking and once after
 /// the park is published, so a release between the two cannot be missed
-/// (the release wakes the published park). `Some` is the grant's reply.
+/// (the release wakes the published park). `Some` is the grant's reply. A
+/// signal ends the wait with -ERESTARTSYS, as on Linux.
 fn lock_wait(key: LockKey, mut try_grant: impl FnMut() -> Option<Message>) -> Message {
     loop {
         if let Some(m) = try_grant() { return m; }
         sched::block_on_poll_prepare_tag(sched::monotonic_ns() + LOCK_WAIT_BACKSTOP_NS,
                                          &sched::PollTag::keyed(&[lock_wake_key(key)], 0));
         if let Some(m) = try_grant() { sched::block_on_poll_cancel(); return m; }
+        if sched::has_deliverable_signal() { sched::block_on_poll_cancel(); return err_reply(-512); }
         sched::block_on_poll_commit();
     }
 }

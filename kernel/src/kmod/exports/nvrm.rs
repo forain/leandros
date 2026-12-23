@@ -132,6 +132,14 @@ pub extern "C" fn kapi_exe_path(buf: *mut u8, cap: usize) -> isize {
     match sched::exe_path(sched::current_tgid(), s) { Some(n) => n as isize, None => -2 }
 }
 
+// ── kills ───────────────────────────────────────────────────────────────────
+
+/// The current task holds something others wait for: a group kill reaps it after the matching end. Task context.
+#[no_mangle]
+pub extern "C" fn kapi_must_finish_begin() { sched::ksync::must_finish_begin() }
+#[no_mangle]
+pub extern "C" fn kapi_must_finish_end() { sched::ksync::must_finish_end() }
+
 // ── IRQ context (read-only) ──────────────────────────────────────────────────
 
 #[no_mangle]

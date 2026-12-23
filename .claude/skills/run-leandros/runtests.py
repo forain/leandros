@@ -1027,7 +1027,9 @@ SUITES = {
     "fpos": ["mkdir -p /home/fpos && /bin/fpostest /home/fpos", "mkdir -p /tmp/fpos && /bin/fpostest /tmp/fpos",
              "mkdir -p /home/fposo/l /home/fposo/u /home/fposo/w /home/fposo/m && mount -t overlay overlay -o lowerdir=/home/fposo/l,upperdir=/home/fposo/u,workdir=/home/fposo/w /home/fposo/m && { /bin/fpostest /home/fposo/m && /bin/fpostest -l /home/fposo/m; r=$?; umount /home/fposo/m; test $r = 0; }",
              "mkdir -p /home/fpos /tmp/fpos && /bin/fpostest -l /home/fpos /tmp/fpos"],
-    "killmt": ["/bin/killmt 40 proclife", "/bin/pthreadtest churn 5000", "/bin/futextest", "/bin/sigtest", "/bin/sigtest2"],  # threads killed or exec'd while siblings are inside the kernel
+    # a group kill leaves no wait node on a freed stack and reaps no lock holder; kill -9 of file lock and port waiters
+    "killwait": ["/bin/pthreadtest killwait"],
+    "killmt": ["/bin/killmt 40 proclife", "/bin/pthreadtest killwait", "/bin/pthreadtest churn 5000", "/bin/futextest", "/bin/sigtest", "/bin/sigtest2"],  # threads killed or exec'd while siblings are inside the kernel
     "sockrace": ["/bin/sockrace"],  # a socket closed by one thread while another is inside a call on it: no other socket is touched
     "socknomem": ["/bin/sockrace -c nomem"],  # sockets closed by close, exit and the collector while the heap refuses 1 KiB and more (kmem.failinj=1, set below)
     "sockbench": ["/bin/sockrace -b"],  # speed test: ns per send+recv, alone, with a second thread, and a round trip between two threads
@@ -2377,7 +2379,7 @@ def main(argv, _claimed=False):
         if not booted:
             all_ok = False
             continue
-        miss_seen = False
+        miss_seen = kill_seen = False
         with open(os.path.join(rdir, "results.txt"), "w") as res:
             for c in cmds:
                 def attempt(c, first=True):
@@ -2505,11 +2507,21 @@ def main(argv, _claimed=False):
                 # shows up as `miss` > 0 in /proc/rqhold (cumulative since boot).
                 # Checked after each command that ran on this VM; the first
                 # command after which it is non-zero fails the run.
-                if not miss_seen and not self_boots(c) and driver._qemu_pid() is not None:
+                # The same for a group kill that freed the stack of a linked waiter or reaped a lock holder
+                # (sched/src/killcheck.rs).
+                if not (miss_seen and kill_seen) and not self_boots(c) and driver._qemu_pid() is not None:
                     try:
-                        q = driver.serial_run("grep '^# sigfast' /proc/rqhold", timeout=60, arch=arch)
+                        q = driver.serial_run("grep '^# sigfast' /proc/rqhold; grep '^kill_' /proc/leandros_asfree", timeout=60, arch=arch)
+                        left = [f"{k}={v}" for k, v in re.findall(r"^kill_(stale_nodes|pinned_reaped) (\d+)", q["output"], re.M) if int(v)]
+                        if left and not kill_seen:
+                            kill_seen = True
+                            all_ok = False
+                            print(f"=== group-kill guard: FAIL {' '.join(left)} (after {c})", flush=True)
+                            res.write(f"=== group-kill guard: FAIL after {c}\n{q['output']}\n")
+                            entry["results"].append({"cmd": "group-kill-guard", "rc": 1, "status": "ok",
+                                                     "secs": 0, "fails": ["kill_" + x.split("=")[0] for x in left]})
                         m = re.search(r"\bmiss (\d+)\b(?: miss_pid (\S+))?", q["output"])
-                        if m and int(m.group(1)) > 0:
+                        if m and int(m.group(1)) > 0 and not miss_seen:
                             miss_seen = True
                             all_ok = False
                             print(f"=== sig_kick guard: FAIL miss={m.group(1)} (after {c}): {q['output'].strip()[-200:]}", flush=True)

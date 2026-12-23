@@ -44,6 +44,10 @@ pub fn exe_path() -> Option<String> {
     if n < 0 { return None; }
     Some(String::from_utf8_lossy(&b[..n as usize]).into_owned())
 }
+/// The current task must leave the code up to [`must_finish_end`] before a kill of its process may reap it (it holds a lock
+/// the kernel does not know). Pairs nest.
+pub fn must_finish_begin() { unsafe { sys::kapi_must_finish_begin() } }
+pub fn must_finish_end() { unsafe { sys::kapi_must_finish_end() } }
 pub fn in_irq() -> bool { unsafe { sys::kapi_in_irq() } }
 pub fn can_sleep() -> bool { unsafe { sys::kapi_can_sleep() } }
 pub fn atomic_depth() -> u32 { unsafe { sys::kapi_atomic_depth() } }
