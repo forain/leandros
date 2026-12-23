@@ -329,10 +329,18 @@ unsafe fn inner() -> c_int {
     let before = FAILS;
     let st = in_child(CLONE_NEWUSER | CLONE_NEWNS, || {
         let j = P::new(&[b"/j"]);
-        let ok = mount(core::ptr::null(), b"/\0".as_ptr(), core::ptr::null(), MS_REC | MS_PRIVATE, core::ptr::null()) == 0
-            && open_nine(&P::new(&[b"/out/d"])) && bind(&j, &j, MS_REC)
-            && syscall(nr::PIVOT_ROOT, j.p(), b"/j/proc\0".as_ptr()) == 0 && syscall(nr::CHDIR, b"/\0".as_ptr()) == 0
-            && syscall(nr::UMOUNT2, b"/proc\0".as_ptr(), 2i64) == 0;
+        // The errno of the first step that fails, plus 1000 for each step before it.
+        let steps: [&dyn Fn() -> bool; 6] = [
+            &|| mount(core::ptr::null(), b"/\0".as_ptr(), core::ptr::null(), MS_REC | MS_PRIVATE, core::ptr::null()) == 0,
+            &|| open_nine(&P::new(&[b"/out/d"])),
+            &|| bind(&j, &j, MS_REC),
+            &|| syscall(nr::PIVOT_ROOT, j.p(), b"/j/proc\0".as_ptr()) == 0,
+            &|| syscall(nr::CHDIR, b"/\0".as_ptr()) == 0,
+            &|| syscall(nr::UMOUNT2, b"/proc\0".as_ptr(), 2i64) == 0,
+        ];
+        let bad = steps.iter().position(|s| !s());
+        let ok = bad.is_none();
+        check(&[b"detached_locked_tree"], ok, bad.map_or(0, |i| i as i64 * 1000 + *__errno_location() as i64));
         if ok { test_covers(b"detached_locked", true); }
         ok && FAILS == before
     });

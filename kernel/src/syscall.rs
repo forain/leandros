@@ -14856,6 +14856,8 @@ impl KPath {
             vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: Vec::new(), mnt_id: mid0, hidden_flags: Some(fl), ns: None, via: None, out: None });
             kp.ctx_pid = pid;
         }
+        let m = root_link_mnt(kp.ns_bytes());
+        kp.set_via(m);
         Ok(kp)
     }
 
@@ -14881,6 +14883,7 @@ impl KPath {
         vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: ns.clone(), mnt_id: mid, hidden_flags: None,
             ns: if mns != sched::current_mntns() { Some(mns) } else { None }, via: None, out: None });
         kp.ctx_pid = pid;
+        kp.set_via(root_link_mnt(&ns));
         kp.ns = Some(ns);
         Ok(kp)
     }
@@ -14924,6 +14927,29 @@ impl KPath {
     /// The namespace path: what chdir/chroot record.
     #[inline]
     fn ns_bytes(&self) -> &[u8] { self.ns.as_deref().unwrap_or(self.bytes()) }
+}
+
+/// The mount that a path through `/proc/<pid>/root/` ends on, for a process of another mount namespace: a descriptor opened
+/// by that path belongs to it, so what is opened below the descriptor is resolved in that tree too ([`tree_below`]).
+fn root_link_mnt(ns: &[u8]) -> Option<vfs::MntRec> {
+    if !ns.windows(6).any(|w| w == b"/root/") { return None; }
+    let cur = sched::current_mntns();
+    let xl = if cur == 0 { vfs::alias::translate(ns) } else { vfs::mnt::translate(cur, ns).map(|x| x.backing) };
+    let mut p: Vec<u8> = xl.unwrap_or_else(|| ns.to_vec());
+    let mut m = None;
+    // As often as the walk itself follows such a link.
+    for _ in 0..4 {
+        let Some((pid, rest)) = proc_magic(&p, b"root").filter(|h| !h.1.is_empty()) else { break };
+        if sched::exists_probe(pid) != 0 || !proc_root_hop_allowed(pid) { return None; }
+        let tm = sched::ns::mntns_of(pid);
+        if tm == 0 || tm == cur { return None; }
+        let mut v = sched::root_arc_of(pid).filter(|r| r.len() > 1).map_or_else(Vec::new, |r| r.to_vec());
+        v.extend_from_slice(rest);
+        let x = vfs::mnt::translate(tm, &v)?;
+        m = Some((tm, x.mnt_id, x.flags));
+        p = x.backing;
+    }
+    m
 }
 
 /// `/proc/<pid|self|thread-self>/ns/<name>` → (pid, index into NS_NAMES).
@@ -15141,8 +15167,9 @@ fn proc_fd_below(p: &[u8]) -> Option<(Vec<u8>, Option<vfs::MntRec>)> {
 /// The namespace path (in mount namespace `mns` != 0) at which the file of descriptor `at`
 /// is visible, plus `below`; preferring the mount the fd was opened through.
 /// None when the fd has no path, is not visible in the namespace (opened
-/// before a pivot_root), or maps back into /proc.
+/// before a pivot_root), its mount is gone, or it maps back into /proc.
 fn fd_ns_path(mns: sched::ns::NsId, at: &FdPlace, below: &[u8]) -> Option<Vec<u8>> {
+    if at.mnt_gone(mns) { return None; }
     let mut p = vfs::mnt::reverse(mns, at.host.as_deref()?, at.hint(mns))?;
     if p.starts_with(b"/proc/") || p == b"/proc" { return None; }
     if !below.is_empty() {
@@ -15165,6 +15192,9 @@ fn fd_hidden_host(mns: sched::ns::NsId, at: &FdPlace) -> Option<Vec<u8>> {
         return None;
     }
     let host = at.host.clone()?;
+    // The directory may have another name, through a mount that is still there. The descriptor stays on its own mount, as
+    // on Linux: where that one ends, and what is mounted in it, is not what the other name shows.
+    if at.mnt_gone(mns) { return Some(host); }
     // A /proc descriptor taken from another mount tree (bwrap opens /proc before
     // it clones, then writes /proc/self/uid_map and /proc/sys/user/* through it
     // after the pivot) or whose mount was since detached keeps its own mount: its
@@ -15565,6 +15595,11 @@ impl FdPlace {
         out.truncate(n);
         if file.is_none() && out != b"/dev/console" { return None; }
         Some(out)
+    }
+
+    /// Was the file opened through a mount of namespace `mns` that is there no more?
+    fn mnt_gone(&self, mns: sched::ns::NsId) -> bool {
+        mns != 0 && self.mnt.map_or(false, |(n, m, _)| n == mns && m != 0 && vfs::mnt::flags_opt(n, m).is_none())
     }
 
     /// The mount id that names the file in namespace `mns`; 0: none.
