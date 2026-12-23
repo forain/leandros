@@ -2512,13 +2512,13 @@ pub fn resolve_user_fd(pid: u32, fd: usize) -> usize {
     resolve_fd(pid, fd)
 }
 
-/// [`resolve_user_fd`] for a call that uses the descriptor more than once. A socket handle of a table that several threads
+/// [`resolve_user_fd`] in process `tgid` for a call that uses the descriptor more than once. A socket handle of a table that several threads
 /// use (or of any table, with `always`) is given to `hold` with the table's key while the table is still locked, so no
 /// close can come in between: that removes the entry first ([`take_handle`]). Returns what `hold` returned too, 0 without.
 #[inline]
-pub fn resolve_held(pid: u32, fd: usize, always: bool, hold: impl FnOnce(u32, usize) -> usize) -> (usize, usize) {
-    if fd >= FD_NUMBER_CEIL { return (resolve_user_fd(pid, fd), 0); }
-    with_tbl(sched::tgid_of(pid), |t| {
+pub fn resolve_held(tgid: u32, fd: usize, always: bool, hold: impl FnOnce(u32, usize) -> usize) -> (usize, usize) {
+    if fd >= FD_NUMBER_CEIL { return (resolve_user_fd(tgid, fd), 0); }
+    with_tbl(tgid, |t| {
         let h = handle_of(&t.fds.get(fd)?.kind)?;
         if h >= EPOLL_HANDLE_BASE || !(t.multi || always) { return Some((h, 0)); }
         t.held = true;

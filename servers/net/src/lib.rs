@@ -2603,7 +2603,8 @@ fn xfer_export(pid: u32, fd: usize) -> Option<XferFd> {
     // The socket is held from its descriptor's lookup on, like a call's.
     struct Held(usize);
     impl Drop for Held { fn drop(&mut self) { unhold(self.0); } }
-    let (fd, held) = vfs::resolve_held(pid, fd, sched::tgid_of(pid) != sched::current_tgid(), hold);
+    let tgid = sched::tgid_of(pid);
+    let (fd, held) = vfs::resolve_held(tgid, fd, tgid != sched::current_tgid(), hold);
     let _held = (held != 0).then(|| Held(held));
     let Some(slot) = fd_to_slot(fd) else {
         // Ordinary VFS descriptor (memfd, pipe, file).

@@ -13913,7 +13913,7 @@ impl Drop for SockHold {
 
 /// [`fd_handle`], and the call's hold on that socket (0: no need to).
 #[inline]
-fn fd_handle_held(fd: usize) -> (usize, usize) { vfs::resolve_held(current_pid(), fd, false, net_server::hold) }
+fn fd_handle_held(fd: usize) -> (usize, usize) { vfs::resolve_held(sched::current_tgid(), fd, false, net_server::hold) }
 
 /// Translate the fd arguments of the syscalls that take a descriptor and act
 /// on what it names (I/O, socket calls, fcntl/ioctl/fstat, epoll) into the

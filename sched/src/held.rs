@@ -35,13 +35,18 @@ pub(crate) fn slot_free(i: usize) -> bool { CELLS[i].h.iter().all(|h| h.load(Ord
 pub(crate) fn slot_used(i: usize) { TOP.fetch_max(i + 1, Ordering::Release); }
 
 /// The calling thread holds `v` (not 0, top bit clear). Returns what [`let_go`] wants, 0 if there is no thread or no room.
+/// Called with a spin lock held: that keeps the thread on its CPU (`preempt_check`), so the per-CPU values read here are
+/// its own without masking interrupts.
 #[inline]
 pub fn hold(v: u64) -> usize {
-    let Some(i) = crate::current_slot_idx() else { return 0 };
+    let cpu = unsafe { crate::cpu_id() };
+    let i = crate::CURRENT_SLOT[cpu].load(Ordering::Relaxed);
+    if i >= MAX_TASKS { return 0; }
+    let tgid = crate::CURRENT_TGID[cpu].load(Ordering::Relaxed);
     let c = &CELLS[i];
     for (k, h) in c.h.iter().enumerate() {
         if h.load(Ordering::Relaxed) == 0 {
-            c.tgid.store(crate::current_tgid(), Ordering::Relaxed);
+            c.tgid.store(tgid, Ordering::Relaxed);
             h.store(v, Ordering::Release);
             return i * PER_TASK + k + 1;
         }
@@ -57,7 +62,7 @@ fn at(t: usize) -> &'static AtomicU64 { &CELLS[(t - 1) / PER_TASK].h[(t - 1) % P
 #[inline]
 pub fn let_go(t: usize) -> bool {
     let v = at(t).load(Ordering::Relaxed);
-    v & NOTED == 0 && at(t).compare_exchange(v, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    v & NOTED == 0 && at(t).compare_exchange(v, 0, Ordering::Release, Ordering::Relaxed).is_ok()
 }
 
 /// What hold `t` names now; 0 once forgotten.
