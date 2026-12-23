@@ -139,8 +139,8 @@ impl fscore::fast::FastFs for FuseFast {
     // Shared / private file mappings go through the page cache (`fs/cache.rs`); only the fscore::serve path has the
     // open-file table they need (a legacy `fscore=0` mount answers `ino_of` with None and keeps the eager copy).
     fn can_map(&self) -> bool { true }
-    /// An executable image is not demand-paged from a daemon.
-    fn can_exec(&self) -> bool { false }
+    /// The faults of an executable image read through the handle exec opened, like those of a mapping.
+    fn can_exec(&self) -> bool { true }
     fn remote(&self) -> bool { true }
     fn ino_of(&self, port: u32, file_id: u64) -> Option<u64> {
         match fscore::serve::get(port)?.file(file_id) { Some((ino, false)) => Some(ino), _ => None }
