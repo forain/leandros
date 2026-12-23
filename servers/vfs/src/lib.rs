@@ -15694,6 +15694,7 @@ fn signalfd_mask(ofd: u32, initial: u64) -> u64 {
 /// named signalfd's mask is replaced — on its open file description, so every
 /// copy of it sees the new mask. No backing pool, so close needs no teardown.
 fn handle_signalfd_create(pid: u32, existing_fd: usize, mask: u64, flags: u32) -> Message {
+    let mask = sched::acceptable_signals(mask); // as Linux: SIGKILL and SIGSTOP are dropped silently
     let mut tbls = TblSlot::new();
     if existing_fd != usize::MAX {
         let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
