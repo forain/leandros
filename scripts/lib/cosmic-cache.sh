@@ -10,7 +10,7 @@
 #
 # Key = sha1 over: this lib + the calling script + extra files (patches, ssp_guard.c, ...),
 # extra text (features, flags), the source tree contents (all files except target/.cargo/.git,
-# plus git HEAD and status when it is a checkout, plus out-of-tree `path = "../x"` deps),
+# plus git HEAD and status when it is a checkout, plus deps outside the tree, by `path = "../x"` or behind a link in it),
 # the generated .cargo/config.toml, the C wrappers and linker of $M6/toolchain (the caller names the build scripts it uses), rustc/cargo versions, the build env (CARGO*, RUST*, CC*, CFLAGS*, PKG_CONFIG*, ...), and
 # the contents of the sysroot it links ($DYN_S3/sysroot-<arch>, scripts/toolchain/dyn/sysroot.sh).
 # Uncertain input => it belongs in the key: a wrong reuse is worse than a rebuild.
@@ -48,7 +48,9 @@ _cc_manifest() { # <label> <arch> <srcdir> <extra text> <extra files> -> the exa
     # the real linker the wrapper points at
     [ -e "$m6/toolchain/ld.lld" ] && echo "ld $(stat -L -c '%s %Y' "$m6/toolchain/ld.lld")"
     echo "src $(_cc_tree_hash "$src")"
-    for d in $(grep -ho 'path *= *"\.\./[^"]*"' "$src/Cargo.toml" 2>/dev/null | sed 's/.*"\(.*\)"/\1/'); do
+    # outside the tree: by path, or through a link in it, which the hash above does not follow
+    for d in $(grep -ho 'path *= *"[^"]*"' "$src/Cargo.toml" 2>/dev/null | sed 's/.*"\(.*\)"/\1/'); do
+      case "$d" in ../*) ;; *) [ -L "$src/$d" ] || continue ;; esac
       [ -d "$src/$d" ] && echo "dep $d $(_cc_tree_hash "$src/$d")"
     done
     [ -f "$src/.cargo/config.toml" ] && echo "cfg $(sha1sum < "$src/.cargo/config.toml" | cut -c1-40)"

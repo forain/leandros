@@ -11,7 +11,9 @@ futures = "0.3.32"
 libc = "0.2"
 serde_json = "1"
 jiff = "0.2"
-instsetup = { path = "../../lib/instsetup" }
+# A link to lib/instsetup: cargo puts the absolute path of a dependency outside this workspace into the names of its symbols,
+# and the compiler into panic messages, so the program differed between two trees of the same commit.
+instsetup = { path = "crates/instsetup" }
 
 [dependencies.libcosmic]
 git = "https://github.com/pop-os/libcosmic.git"
