@@ -358,10 +358,16 @@ fn write_errors_reach_the_program() {
     let s = Server::new();
     let fs = mount(&s, "");
     let (ino, fh) = create(&fs, fs.root(), b"f");
+    let (other, _) = fs.open(ino, 2, &root()).unwrap();
     write(&fs, ino, fh, 0, b"data").unwrap();
     s.fault(op::WRITE, Fault::Status(st::NOSPC));
-    assert_eq!(fs.fsync(ino, fh, false), Err(ENOSPC));
+    // Once for each open file.
+    for h in [fh, other] {
+        assert_eq!(fs.fsync(ino, h, false), Err(ENOSPC));
+        assert_eq!(fs.fsync(ino, h, false), Ok(()));
+    }
     fs.release(ino, fh);
+    fs.release(ino, other);
     // `sync`: the write itself answers.
     let sy = mount(&s, "sync");
     let (ino, fh) = create(&sy, sy.root(), b"g");
