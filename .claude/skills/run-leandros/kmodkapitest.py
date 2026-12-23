@@ -26,6 +26,15 @@ def drv(*args, timeout=200, env=None):
     return p.returncode, p.stdout + p.stderr
 
 
+def serial_log(env):
+    """QEMU's own serial file, which is complete (the driver's accumulated log lags/loses lines); None without one."""
+    try:
+        with open(f"/tmp/leandros-{env['LEANDROS_RUN_ID']}-serial-full.log", "rb") as f:
+            return f.read().decode("latin1")
+    except OSError:
+        return None
+
+
 def main():
     arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
     caller = os.environ.get("LEANDROS_RUN_ID", "")
@@ -48,18 +57,18 @@ def main():
         check("cmdline set", r.returncode == 0, r.stdout + r.stderr)
         env.update({"LEANDROS_RUN_ID": f"{caller}-{KT}" if caller else KT,
                     "LEANDROS_DISK_IMAGE": img, "LEANDROS_ROOT_IMAGE": root})
+        try: os.unlink(f"/tmp/leandros-{env['LEANDROS_RUN_ID']}-serial-full.log")  # only this boot's report counts
+        except OSError: pass
         rc, out = drv("start", arch, timeout=400, env=env)
-        check("boot", rc == 0, out[-200:])
+        # The ktest runs beside the boot. A fatal one may end the kernel before the shell prompt that `start` waits for.
+        ended = rc != 0 and bool(EXPECT) and re.search(EXPECT, serial_log(env) or "") is not None
+        if ended: print("the expected report came before the shell prompt")
+        check("boot", rc == 0 or ended, out[-200:])
         log = ""
         end = time.time() + 240
         while time.time() < end:
             _, log = drv("log", timeout=60, env=env)
-            # The driver's accumulated log lags/loses lines; QEMU's own serial file is complete.
-            try:
-                with open(f"/tmp/leandros-{env['LEANDROS_RUN_ID']}-serial-full.log", "rb") as f:
-                    log = f.read().decode("latin1")
-            except OSError:
-                pass
+            log = serial_log(env) or log
             if EXPECT and re.search(EXPECT, log):
                 break
             if f"[KTEST] {KT} PASS" in log or f"[KTEST] {KT} FAIL" in log or "[WDOG]" in log:
