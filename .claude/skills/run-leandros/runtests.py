@@ -614,6 +614,8 @@ SUITES = {
     "odirect": ["/bin/f2fstest odirect /home"],
     # lane f2fsbusy: f2fs plain umount is EBUSY with an open fd / live mapping / cwd inside; dirty mmap data survives umount+remount.
     "umountbusy": ["/bin/f2fstest umountbusy /home"],
+    # card remount-ro-writable-mapping-busy: remount read-only is EBUSY with a file mapped shared and writable; ro_force makes later stores SIGBUS.
+    "romap": ["/bin/f2fstest romap /home"],
     # lane fsquick: 8 processes open/close/stat/create/unlink on f2fs /home for 60 s, watchdog on a hang.
     "f2fsstress": ["/bin/f2fstest stress /home 60 8"],
     "regress": ["/bin/vttest", "host:failevidtest.py", "host:oomsplittest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/fusetest",
@@ -628,6 +630,7 @@ SUITES = {
                 "/bin/f2fstest orphanreuse /home/orphanreuse",
                 "/bin/f2fstest odirect /home",
                 "/bin/f2fstest umountbusy /home",
+                "/bin/f2fstest romap /home",
                 SYNCFILE_CHECK, CFGWRITE_CHECK, LONGLINE_CHECK,
                 # Privilege checks (credentials, set-id strip, fsuid, rlimits, mounts); was in no suite until lane privfix.
                 "/bin/privtest",

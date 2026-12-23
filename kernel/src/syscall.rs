@@ -12875,9 +12875,12 @@ pub(crate) fn reconf_tmpfs(prefix: &str, data: &dyn Fn() -> Result<alloc::string
 pub(crate) fn remount_f2fs(_prefix: &str, port: u32, ro: bool, _flags: Option<usize>, data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
     // `f2fs_owner=check|repair` (lane f2fsowner): scan the volume's NAT owners, on the read-write side of the switch
     // (a repair of a read-only mount is EROFS). Host CAP_SYS_ADMIN, whichever remount path led here.
-    let mut owner = None;
+    // `ro_force`: go read-only although files are mapped shared and writable (the installer copies the running root, init
+    // ends the machine). Their dirty pages are written first; a later store is a SIGBUS, never lost in silence.
+    let (mut owner, mut force) = (None, false);
     if let Ok(ds) = data() {
         for o in ds.split(',') {
+            if o == "ro_force" { force = true; }
             match o.strip_prefix("f2fs_owner=") {
                 Some("check") => owner = Some(false),
                 Some("repair") => owner = Some(true),
@@ -12888,7 +12891,7 @@ pub(crate) fn remount_f2fs(_prefix: &str, port: u32, ro: bool, _flags: Option<us
     }
     if owner.is_some() && !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) { return Some(-1); }
     let scan = || owner.map_or(0, |repair| f2fs_server::owner_scan_by_port(port, repair) as isize);
-    let switch = || f2fs_server::remount_by_port(port, ro) as isize;
+    let switch = || f2fs_server::remount_by_port(port, ro, force) as isize;
     Some(if ro { match scan() { 0 => switch(), e => e } } else { match switch() { 0 => scan(), e => e } })
 }
 

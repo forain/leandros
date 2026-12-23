@@ -26,6 +26,8 @@ pub struct MemStore {
     pub dirty_limit: core::sync::atomic::AtomicUsize,
     /// Fault injection: `copy_from` copies half and reports the rest as not copied.
     pub fail_copy_from: core::sync::atomic::AtomicBool,
+    /// What `mapped_writable` answers.
+    pub mapped_rw: core::sync::atomic::AtomicBool,
     /// Fault injection: a fatal signal is pending.
     pub fatal: core::sync::atomic::AtomicBool,
     /// Fake clock: `wait` advances it by `tick_ns` (0, the default: no clock).
@@ -44,7 +46,7 @@ impl MemStore {
         let base = (arena.as_ptr() as usize + PG - 1) & !(PG - 1);
         MemStore { arena, base, inner: Mutex::new(Inner { files: BTreeMap::new(), used: alloc::vec![false; pages],
             refs: BTreeMap::new(), next_token: 1, epoch: 0 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
-            fail_copy_from: Default::default(), fatal: Default::default(), tick_ns: Default::default(), now: Default::default(), scan_refused: Default::default(), stat_fills: Default::default(), stat_fill_pages: Default::default() }
+            fail_copy_from: Default::default(), mapped_rw: Default::default(), fatal: Default::default(), tick_ns: Default::default(), now: Default::default(), scan_refused: Default::default(), stat_fills: Default::default(), stat_fill_pages: Default::default() }
     }
     fn idx(&self, phys: usize) -> usize { (phys - self.base) / PG }
     fn unref(&self, g: &mut Inner, phys: usize) {
@@ -304,6 +306,7 @@ impl PageStore for MemStore {
         }
         self.free_pages_of(&mut g, gone);
     }
+    fn mapped_writable(&self, _: u64, _: u64) -> bool { self.mapped_rw.load(core::sync::atomic::Ordering::Relaxed) }
     fn dirty_limit(&self) -> usize { self.dirty_limit.load(core::sync::atomic::Ordering::Relaxed) }
     fn drop_file(&self, key: u64) {
         let mut g = self.inner.lock();

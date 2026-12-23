@@ -51,12 +51,17 @@ static GATES: [Gate; 2] = [const { Gate { active: AtomicU64::new(0), gen: Atomic
 /// Forks whose child a walk could have missed, by [`Kind`] (diagnostics).
 pub static FORKS_REDONE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Taken by a fork under the parent's `busy`, when the copy is complete.
+/// Forks whose copy was complete, and those whose child is in the run queue (or was given up): see [`any`].
+static COPIED: AtomicU64 = AtomicU64::new(0);
+static ENQUEUED: AtomicU64 = AtomicU64::new(0);
+
+/// Taken by a fork under the parent's `busy`, when the copy is complete; dropped when the child is enqueued.
 pub struct ForkMark { gen: [u64; 2], walking: [bool; 2] }
 
 impl ForkMark {
     #[inline]
     pub fn take() -> ForkMark {
+        COPIED.fetch_add(1, SeqCst);
         // `gen` first: a walk that begins between the two loads raises `active` before `gen`, so it is
         // seen either as walking now or as a newer generation later.
         let gen = [GATES[0].gen.load(SeqCst), GATES[1].gen.load(SeqCst)];
@@ -70,6 +75,26 @@ impl ForkMark {
     }
 }
 
+impl Drop for ForkMark {
+    fn drop(&mut self) { ENQUEUED.fetch_add(1, SeqCst); }
+}
+
+/// Does `f` hold for the address space of any process? Also for one that a fork is about to enqueue: while there is such
+/// a fork, or one copied an address space during the walk, it is asked again. `None`: forks came without a break.
+/// Same locking rules as [`for_each`].
+pub fn any(mut f: impl FnMut(&mm::vmm::AddressSpace) -> bool) -> Option<bool> {
+    for _ in 0..1000 {
+        let done = ENQUEUED.load(SeqCst);
+        let quiet = COPIED.load(SeqCst) == done;
+        if quiet {
+            if visit_all(&mut |a| f(a) as usize) != 0 { return Some(true); }
+            if COPIED.load(SeqCst) == done { return Some(false); }
+        }
+        crate::yield_now("fork");
+    }
+    None
+}
+
 /// Run `f` on the address space of every process and return the sum of its results. Takes each one's `busy`:
 /// call with no filesystem lock and no address-space lock held. Needs no memory (it uses a list of the
 /// processes if there is some, else it looks up one at a time).
@@ -79,6 +104,13 @@ pub(crate) fn for_each(k: Kind, mut f: impl FnMut(&mut mm::vmm::AddressSpace) ->
     crate::ksync::must_finish_begin();
     g.active.fetch_add(1, SeqCst);
     g.gen.fetch_add(1, SeqCst);
+    let total = visit_all(&mut f);
+    g.active.fetch_sub(1, SeqCst);
+    crate::ksync::must_finish_end();
+    total
+}
+
+fn visit_all(f: &mut impl FnMut(&mut mm::vmm::AddressSpace) -> usize) -> usize {
     let mut total = 0usize;
     let mut pids: alloc::vec::Vec<Pid> = alloc::vec::Vec::new();
     if !mm::failinj::wb_fail() && pids.try_reserve_exact(runqueue::MAX_TASKS).is_ok() {
@@ -93,7 +125,7 @@ pub(crate) fn for_each(k: Kind, mut f: impl FnMut(&mut mm::vmm::AddressSpace) ->
         }
         pids.sort_unstable();
         pids.dedup();
-        for &p in &pids { total += visit(p, &mut f); }
+        for &p in &pids { total += visit(p, f); }
     } else {
         // Ascending. A process that appears behind the cursor meanwhile is a fork's child: see above.
         let mut from: Pid = 1;
@@ -109,12 +141,10 @@ pub(crate) fn for_each(k: Kind, mut f: impl FnMut(&mut mm::vmm::AddressSpace) ->
                 best
             };
             let Some(p) = next else { break };
-            total += visit(p, &mut f);
+            total += visit(p, f);
             from = match p.checked_add(1) { Some(p) => p, None => break };
         }
     }
-    g.active.fetch_sub(1, SeqCst);
-    crate::ksync::must_finish_end();
     total
 }
 

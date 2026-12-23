@@ -1108,11 +1108,14 @@ pub fn sb_busy(sb: u32) -> bool {
 fn find_mnt(prefix: &str) -> Option<Arc<Mnt>> { MOUNTS.lock().iter().find(|m| m.prefix == prefix).cloned() }
 
 /// `MS_REMOUNT` of the memfs at `prefix`: `ro`/`nodev` and the `size=`/`nr_inodes=` of `data`.
-/// 0 or -errno: EBUSY going read-only with writers open, EINVAL for a limit below current use.
+/// 0 or -errno: EBUSY going read-only with a file open for writing or mapped shared and writable, EINVAL for a limit below current use.
 pub fn remount(prefix: &str, ro: bool, nodev: Option<bool>, data: &str) -> isize {
     let Some(m) = find_mnt(prefix) else { return -22 };
     let opts = if data.is_empty() { None } else { match parse_opts(data) { Ok(o) => Some(o), Err(e) => return e.neg() as isize } };
-    if ro && !m.fs.ro.load(Ordering::Relaxed) && m.serve.open_writers() > 0 { return -16; }
+    if ro && !m.fs.ro.load(Ordering::Relaxed) {
+        if m.serve.open_writers() > 0 { return -16; }
+        if fscore::fast::key_range_of_port(m.port).map_or(false, |(lo, hi)| sched::shared_writable_in(lo, hi)) { return -16; }
+    }
     if let Some(o) = &opts { if let Err(e) = m.fs.reconfigure_opts(o) { return e.neg() as isize; } }
     m.fs.ro.store(ro, Ordering::Relaxed);
     if let Some(nd) = nodev { m.serve.nodev.store(nd, Ordering::Relaxed); }

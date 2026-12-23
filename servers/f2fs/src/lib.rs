@@ -9295,12 +9295,29 @@ const RO_QUIET_MS: u32 = 10;
 /// `f2fs_remount` does via `f2fs_sync_fs` + the umount checkpoint, so a volume
 /// left read-only (the root fs at shutdown) is clean even if it is never
 /// unmounted. Dirty pages of shared mappings are written first: once the volume is read-only they could not be.
-/// Returns 0, -22 (no f2fs volume behind `port`), -16 (a writer keeps dirtying pages through a shared mapping; they
-/// would be lost, so the mount stays read-write) or -5 (not everything reached the medium, or going read-only could
+/// Returns 0, -22 (no f2fs volume behind `port`), -16 (a file is mapped shared and writable and `force` is not set, or a writer
+/// keeps dirtying pages; the mount stays read-write) or -5 (not everything reached the medium, or going read-only could
 /// not commit its checkpoint: the mount then stays read-write and is not marked clean, Linux `f2fs_remount`).
-/// Linux refuses whenever a file is open for writing or mapped shared and writable. We do not: a store that comes
-/// later than [`RO_QUIET_MS`] through such a mapping cannot be written, its fsync/msync reports EIO.
-pub fn remount_by_port(port: u32, ro: bool) -> isize {
+/// `force`: the mappings stay. Before the write-back `Serve` is told that the mount is read-only: from then on no clean page
+/// becomes writable (`ServeFast::page_mkwrite_sleeps`), and the write-back write-protects the dirty ones, so a later store is
+/// a SIGBUS. The same holds for a mapping made after the check.
+/// Linux refuses also while a file is only open for writing. We do not (card f2fs-double-mount-leftovers).
+pub fn remount_by_port(port: u32, ro: bool, force: bool) -> isize {
+    let was_ro = match lock_mounts().iter().flatten().find(|m| m.port == port) { Some(m) => m.read_only, None => return -22 };
+    if ro && !was_ro {
+        if !force && fscore::fast::key_range_of_port(port).map_or(false, |(lo, hi)| sched::shared_writable_in(lo, hi)) { return -16; }
+        fsimpl::remounted(port, true);
+    }
+    let r = remount_locked(port, ro);
+    // Refused or failed: `Serve` follows what the volume is now.
+    if r != 0 {
+        let now = lock_mounts().iter().flatten().find(|m| m.port == port).map(|m| m.read_only);
+        if let Some(now) = now { fsimpl::remounted(port, now); }
+    }
+    r
+}
+
+fn remount_locked(port: u32, ro: bool) -> isize {
     let mut tries = 0;
     let mut mounts = loop {
         if ro && !fsimpl::flush_all(port) { return -5; }
@@ -9387,6 +9404,8 @@ pub fn shutdown_all() -> usize {
         let mut n = 0usize;
         for m in lock_mounts().iter().flatten() { if !m.read_only { ports[n] = m.port; n += 1; } }
         for &p in &ports[..n] {
+            // No page becomes writable any more: a store after the write-back is a SIGBUS.
+            fsimpl::remounted(p, true);
             if !fsimpl::flush_all(p) { dbg_str("[F2FS] shutdown: dirty pages could not be written back\n"); }
         }
     }
