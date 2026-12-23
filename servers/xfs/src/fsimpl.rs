@@ -243,10 +243,7 @@ impl fscore::InodeOps for XfsFs {
             // before the mutex does: after an error too, because an earlier step may be committed.
             let r = (|| {
                 names::live(xl, ino.0)?;
-                if sa.mask & sa::IF_SAME != 0 {
-                    let d = Inode::from_view(&xl.sb, ino.0, xl.inode_view(ino.0)?).map_err(LogError::from)?.d;
-                    if !sa.same(d.uid, d.gid, d.mode as u32) { return Err(LogError::Busy); }
-                }
+                names::as_seen(xl, ino.0, sa)?;
                 if chown {
                     // a changed owner removes the file capabilities (Linux does it in the same operation)
                     match xfs_log::ops_ns::xattr_get(xl, ino.0, b"security.capability") {
@@ -344,9 +341,12 @@ impl fscore::InodeOps for XfsFs {
         r.map_err(|e| if matches!(e, Error::Unsupported(_)) { fscore::errno::E2BIG } else { ferr(e) })
     }
     fn xattr_set(&self, ino: Ino, ns: XattrNs, name: &[u8], v: &[u8], flags: u32) -> R<()> {
-        names::xattr(&self.m, self.rw()?, ino.0, ns, name, Some((v, flags)))
+        self.xattr_change(ino, ns, name, Some(v), flags, &fscore::SetAttr::default())
     }
-    fn xattr_remove(&self, ino: Ino, ns: XattrNs, name: &[u8]) -> R<()> { names::xattr(&self.m, self.rw()?, ino.0, ns, name, None) }
+    fn xattr_remove(&self, ino: Ino, ns: XattrNs, name: &[u8]) -> R<()> { self.xattr_change(ino, ns, name, None, 0, &fscore::SetAttr::default()) }
+    fn xattr_change(&self, ino: Ino, ns: XattrNs, name: &[u8], v: Option<&[u8]>, flags: u32, seen: &fscore::SetAttr) -> R<()> {
+        names::xattr(&self.m, self.rw()?, ino.0, ns, name, v.map(|v| (v, flags)), seen)
+    }
     fn acl_codec(&self) -> fscore::AclCodec { fscore::AclCodec::SgiAcl }
 }
 

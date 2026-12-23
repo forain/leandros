@@ -11,7 +11,7 @@
 //! * An inode without links lives as long as something has it open or mapped ([`Life`]); then [`reap`] frees it, its pages and its
 //!   snapshots in the same hold, before its number can be given out again. munmap tells no file system, so a tick asks again.
 use super::*;
-use fscore::{Attr, Cx, DirSink, Entry, Errno, Ino, NewNode, PostAttrs, RenameFlags, XattrNs, R};
+use fscore::{Attr, Cx, DirSink, Entry, Errno, Ino, NewNode, PostAttrs, RenameFlags, SetAttr, XattrNs, R};
 use xfs_core::util::{be16, be32};
 use xfs_log::dir::{DEnt, Dir, Form};
 use xfs_log::ops_ns::{self, Creds, NsCfg};
@@ -123,6 +123,15 @@ pub(crate) fn view(m: &XMount, xl: &XLog<rw::KDev>, ino: u64) -> core::result::R
 /// ESTALE for the number of an inode that was freed since the caller looked it up: a change must not touch what is there now.
 pub(crate) fn live(xl: &XLog<rw::KDev>, ino: u64) -> core::result::Result<(), LogError> {
     if be16(&xl.inode_view(ino)?, 2) == 0 { return Err(LogError::Invalid("ESTALE")); }
+    Ok(())
+}
+
+/// EAGAIN when owner, group or mode are not what the caller's rights were checked with (`IF_SAME`). In the hold that makes the change.
+pub(crate) fn as_seen(xl: &XLog<rw::KDev>, ino: u64, seen: &SetAttr) -> core::result::Result<(), LogError> {
+    if seen.mask & fscore::sa::IF_SAME != 0 {
+        let d = Inode::from_view(&xl.sb, ino, xl.inode_view(ino)?).map_err(LogError::from)?.d;
+        if !seen.same(d.uid, d.gid, d.mode as u32) { return Err(LogError::Busy); }
+    }
     Ok(())
 }
 
@@ -474,8 +483,9 @@ pub(crate) fn rename(m: &XMount, rw: &rw::Rw, od: u64, on: &[u8], nd: u64, nn: &
     Ok(pa)
 }
 
-/// Set (`Some`) or remove an extended attribute; an ACL comes in the user-space form with kernel ids.
-pub(crate) fn xattr(m: &XMount, rw: &rw::Rw, ino: u64, ns: XattrNs, name: &[u8], v: Option<(&[u8], u32)>) -> R<()> {
+/// Set (`Some`) or remove an extended attribute; an ACL comes in the user-space form with kernel ids. Only while the
+/// inode is as in `seen` ([`as_seen`]).
+pub(crate) fn xattr(m: &XMount, rw: &rw::Rw, ino: u64, ns: XattrNs, name: &[u8], v: Option<(&[u8], u32)>, seen: &SetAttr) -> R<()> {
     let pre: &[u8] = match ns { XattrNs::User => b"user.", XattrNs::Trusted => b"trusted.", XattrNs::Security => b"security.", XattrNs::System => b"system." };
     let mut full = Vec::new();
     full.try_reserve_exact(pre.len() + name.len()).map_err(|_| fscore::ENOMEM)?;
@@ -484,6 +494,7 @@ pub(crate) fn xattr(m: &XMount, rw: &rw::Rw, ino: u64, ns: XattrNs, name: &[u8],
     let now = kenv::realtime();
     change(m, rw, &[], Some(ino), |xl| {
         live(xl, ino)?;
+        as_seen(xl, ino, seen)?;
         match v {
             Some((val, flags)) => ops_ns::xattr_set(xl, &CFG, ino, &full, val, flags, now),
             None => ops_ns::xattr_remove(xl, &CFG, ino, &full, now),

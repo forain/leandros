@@ -376,3 +376,80 @@ fn an_inode_left_at_the_end_keeps_the_log_dirty() {
         std::fs::remove_file(out).unwrap();
     }
 }
+
+/// An extended attribute is changed only while owner, group and mode are what the caller's rights were checked with.
+#[test]
+fn an_attribute_needs_the_checked_owner() {
+    let _g = no_faults();
+    let Some(m) = mount() else { return };
+    let fs = &*m.fs;
+    let f = touch(fs, fs.root(), "f", 1).unwrap().ino;
+    let now = || SetAttr::default().if_same(&fs.getattr(f).unwrap());
+    let get = || { let mut v = Vec::new(); fs.xattr_get(f, XattrNs::User, b"who", &mut v).map(|_| v) };
+    let set = |v: &[u8], seen: &SetAttr| fs.xattr_change(f, XattrNs::User, b"who", Some(v), 0, seen);
+    let del = |seen: &SetAttr| fs.xattr_change(f, XattrNs::User, b"who", None, 0, seen);
+    set(b"one", &now()).unwrap();
+    for (mask, uid, gid, mode) in [(sa::UID, 2, 0, 0), (sa::GID, 0, 3, 0), (sa::MODE, 0, 0, 0o600)] {
+        let old = now();
+        fs.setattr(f, &SetAttr { mask, uid, gid, mode, ..SetAttr::default() }, &cx(0)).unwrap();
+        let a = fs.getattr(f).unwrap();
+        assert_eq!(set(b"two", &old), Err(Errno(11)));
+        assert_eq!(del(&old), Err(Errno(11)));
+        let b = fs.getattr(f).unwrap();
+        assert_eq!((a.uid, a.gid, a.mode, a.ctime_ns), (b.uid, b.gid, b.mode, b.ctime_ns));
+        assert_eq!(get().unwrap(), b"one");
+    }
+    set(b"two", &now()).unwrap();
+    assert_eq!(get().unwrap(), b"two");
+    del(&now()).unwrap();
+    assert!(get().is_err());
+    // without a state to compare, as before
+    fs.xattr_set(f, XattrNs::User, b"who", b"three", 0).unwrap();
+    fs.xattr_remove(f, XattrNs::User, b"who").unwrap();
+    end(m);
+}
+
+/// The comparison is part of the change: once a chown has returned, no attribute is set for the owner before it.
+#[test]
+fn a_chown_beside_an_attribute_change() {
+    let _g = no_faults();
+    let Some(m) = mount() else { return };
+    let fs = &*m.fs;
+    let f = touch(fs, fs.root(), "f", 1).unwrap().ino;
+    let stop = AtomicBool::new(false);
+    let (set, refused) = (AtomicU64::new(0), AtomicU64::new(0));
+    let get = || { let mut v = Vec::new(); fs.xattr_get(f, XattrNs::User, b"who", &mut v).map(|_| v).unwrap_or_default() };
+    std::thread::scope(|s| {
+        for t in 0..2u32 {
+            let (stop, set, refused) = (&stop, &set, &refused);
+            s.spawn(move || {
+                let mut n = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    let a = fs.getattr(f).unwrap();
+                    n += 1;
+                    let v: Vec<u8> = [a.uid, t, n].iter().flat_map(|x| x.to_le_bytes()).collect();
+                    match fs.xattr_change(f, XattrNs::User, b"who", Some(&v), 0, &SetAttr::default().if_same(&a)) {
+                        Ok(()) => { set.fetch_add(1, Ordering::Relaxed); }
+                        Err(e) => { assert_eq!(e, Errno(11)); refused.fetch_add(1, Ordering::Relaxed); }
+                    }
+                }
+            });
+        }
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for uid in 2..4000u32 {
+                fs.setattr(f, &SetAttr { mask: sa::UID, uid, ..SetAttr::default() }, &cx(0)).unwrap();
+                let first = get();
+                for _ in 0..4 {
+                    std::thread::yield_now();
+                    let v = get();
+                    if v != first { assert_eq!(u32::from_le_bytes(v[..4].try_into().unwrap()), uid, "set for an earlier owner"); }
+                }
+            }
+        }));
+        stop.store(true, Ordering::Relaxed);
+        if let Err(p) = r { std::panic::resume_unwind(p); }
+    });
+    eprintln!("{} set, {} refused", set.load(Ordering::Relaxed), refused.load(Ordering::Relaxed));
+    assert!(set.load(Ordering::Relaxed) > 0 && refused.load(Ordering::Relaxed) > 0, "the two never met");
+    end(m);
+}
