@@ -171,7 +171,7 @@ unsafe fn test_other_pid() -> bool {
             while read_volatile(core::ptr::addr_of!(TID)) == 0 { usleep(1_000); }
             if (read_volatile(core::ptr::addr_of!(TID)) - holder as i64) % OLD_INDEX != 0 { syscall(nr::EXIT_GROUP, 1i64); }
             // The holder's fork begins its 2 s, then this process ends.
-            if !knob(b"forkhold", holder as i64, 2_000) { exit(3); }
+            if !knob(b"forksleep", holder as i64, 2_000) { exit(3); }
             usleep(200_000);
             syscall(nr::EXIT_GROUP, 0i64);
         }
@@ -190,7 +190,7 @@ unsafe fn test_other_pid() -> bool {
     report(b"killwait_other_pid\0", met && took >= 500)
 }
 
-/// Has `forkhold` been written for this process?
+/// Has `forksleep` been written for this process?
 unsafe fn armed_hold() -> bool { counter(KNOB, b"kill_hold_for") == syscall(nr::GETPID) }
 
 /// Wait for the whole file `fd`: flock, or fcntl(F_SETLKW) for `posix`. 0 or -1, as the call.
