@@ -18163,6 +18163,8 @@ fn mounted_lstat_n(port: u32, path: &[u8]) -> Result<(u32, u32, u32, u64, u64), 
 
 /// The inode number of the socket node at `path` when that name is its last (nlink <= 1), else None.
 fn mounted_sock_last_link(port: u32, path: &[u8]) -> Option<u64> {
+    // No socket is bound on the mount: nothing to forget, and no need to look the name up.
+    if !MOUNTED_SOCKS.lock().iter().any(|e| e.0 == port) { return None; }
     match mounted_lstat_n(port, path) {
         Ok((mode, _, _, ino, nlink)) if mode & 0o170000 == 0o140000 && nlink <= 1 => Some(ino),
         _ => None,
