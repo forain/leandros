@@ -9,11 +9,11 @@ extern "C" {
     fn fgetxattr(fd: i32, name: *const std::ffi::c_char, v: *mut u8, n: usize) -> isize;
     fn flistxattr(fd: i32, v: *mut u8, n: usize) -> isize;
     fn fsetxattr(fd: i32, name: *const std::ffi::c_char, v: *const u8, n: usize, flags: i32) -> i32;
-    fn sigaction(sig: i32, new: *const SigAct, old: *mut SigAct) -> i32;
+    pub(super) fn sigaction(sig: i32, new: *const SigAct, old: *mut SigAct) -> i32;
 }
 /// musl's layout, the same on both architectures.
 #[repr(C)]
-struct SigAct { handler: extern "C" fn(i32), mask: [u64; 16], flags: i32, restorer: usize }
+pub(super) struct SigAct { pub handler: extern "C" fn(i32), pub mask: [u64; 16], pub flags: i32, pub restorer: usize }
 extern "C" fn on_sig(_: i32) {}
 
 /// `struct flock` of the 64-bit architectures.

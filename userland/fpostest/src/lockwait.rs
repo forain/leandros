@@ -1,16 +1,13 @@
 //! Waiting for a file lock: what a signal, the end of the process and a close of the descriptor do to the wait.
 use super::*;
+use super::lock::{sigaction, SigAct};
 use std::sync::atomic::AtomicI32;
 use std::time::{Duration, Instant};
 
 #[repr(C)]
 struct Flock { ty: i16, whence: i16, start: i64, len: i64, pid: i32 }
-/// musl's.
-#[repr(C)]
-struct Sigaction { handler: usize, mask: [u64; 16], flags: i32, restorer: usize }
 extern "C" {
     fn flock(fd: i32, op: i32) -> i32;
-    fn sigaction(sig: i32, act: *const Sigaction, old: *mut Sigaction) -> i32;
     fn pthread_self() -> usize;
     fn pthread_kill(t: usize, sig: i32) -> i32;
 }
@@ -99,7 +96,7 @@ fn closed(o: &mut Out, dir: &str, kind: &str) {
 fn signalled(o: &mut Out, dir: &str, kind: &str, restart: bool) {
     let a = format!("{dir}/lock-a");
     let fd = opn(&a, O_RDWR | O_CREAT);
-    let sa = Sigaction { handler: on_usr1 as *const () as usize, mask: [0; 16], flags: if restart { SA_RESTART } else { 0 }, restorer: 0 };
+    let sa = SigAct { handler: on_usr1, mask: [0; 16], flags: if restart { SA_RESTART } else { 0 }, restorer: 0 };
     unsafe { sigaction(SIGUSR1, &sa, std::ptr::null_mut()); }
     SIGNALS.store(0, SeqCst);
     let h = Holder::new(kind, &a);
