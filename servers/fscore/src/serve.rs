@@ -56,6 +56,7 @@ const O_TRUNC: u64 = 0o1000;
 const O_NOFOLLOW: u64 = 0o400000;
 const O_DIRECTORY: u64 = 0o200000;
 const O_PATH: u64 = 0o10000000;
+const O_NOATIME: u64 = 0o1000000;
 
 /// Everything the generic handler needs from the VFS side: user memory, stat layout, clock,
 /// credentials, redirect parking. Implemented once by the vfs crate.
@@ -273,6 +274,9 @@ impl Files {
 }
 
 struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32, sbseq: u32, /** sample of the inode's write-back error sequence (`Serve::fsync_with`) */ wbseq: u32 }
+
+/// The owner of the inode, or CAP_FOWNER over it: who may read without a trace (O_NOATIME, Linux `inode_owner_or_capable`).
+fn owns(c: &xattr::Cred, v: &IView) -> bool { c.euid == v.attr.uid || c.cap_inode(xattr::CAP_FOWNER, v.attr.uid, v.attr.gid) }
 
 /// Is `path` what `open_tmpfile` put down for the unnamed inode `ino`, `<dir>/#tmpfile:<ino>`?
 fn unnamed_path(ino: u64, path: &[u8]) -> bool {
@@ -1956,6 +1960,7 @@ impl Serve {
                 if acc != 1 { want |= xattr::MAY_READ; }
                 if acc != 0 || flags & O_TRUNC != 0 { want |= xattr::MAY_WRITE; }
                 if !self.mayl(lc, &node.v, want) { return erv(EACCES); }
+                if flags & O_NOATIME != 0 && !owns(lc.cred(), &node.v) { return erv(EPERM); }
                 if kind != S_IFIFO && self.nodev.load(core::sync::atomic::Ordering::Relaxed) { return erv(EACCES); }
                 if kind == S_IFIFO {
                     let id = if node.ino < 0x8000_0000 { node.ino as u32 } else {
@@ -1985,6 +1990,7 @@ impl Serve {
         // A gate that decides write opens itself (/proc/sys) replaces the owner/mode check of the write bit; it runs in `open` below.
         let chk = if node.v.attr.attributes & ATTR_GATE_WR != 0 { want & !xattr::MAY_WRITE } else { want };
         if !self.mayl(lc, &node.v, chk) { return erv(EACCES); }
+        if flags & (O_NOATIME | O_PATH) == O_NOATIME && !owns(lc.cred(), &node.v) { return erv(EPERM); }
         if exec_open && !self.mayl(lc, &node.v, xattr::MAY_READ) { host.exec_unreadable(); }
         let trunc = !dir && flags & O_TRUNC != 0 && self.fs.trait_mutations();
         self.fs.open_window();

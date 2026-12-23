@@ -107,3 +107,20 @@ fn one_time_now_needs_the_owner() {
     assert_eq!(set(1, NOW, NOW), 0);
     assert_eq!(set(0, NOW, OMIT), 0);
 }
+
+#[test]
+fn noatime_is_for_the_owner() {
+    const O_NOATIME: u64 = 0o1000000;
+    let (fs, sv) = mount();
+    let f = fs.create(fs.root(), b"f", NewNode::Reg, 0o666, &Cx::root()).unwrap().ino;
+    fs.setattr(f, &SetAttr { mask: sa::UID, uid: 1, ..SetAttr::default() }, &Cx::root()).unwrap();
+    let name = p("/mnt/f");
+    let open = |pid, flags| call(&sv, pid, VFS_OPEN, &[name.as_ptr() as u64, flags, 0]);
+    assert!(open(0, O_NOATIME) >= 0);
+    assert!(open(1, O_NOATIME) >= 0);
+    let fd = open(2, 0);
+    assert!(fd >= 0);
+    assert_eq!(open(2, O_NOATIME), -1);
+    assert_eq!(sv.reopen_fid(&Users, fd as u64, O_NOATIME, 2), Some(-1));
+    assert!(open(2, O_NOATIME | 0o10000000) >= 0, "a path handle reads nothing");
+}

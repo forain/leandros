@@ -90,6 +90,8 @@ use leandros_libc::syscall::{syscall2, syscall3, syscall4, syscall5};
 
 #[cfg(target_arch = "aarch64")] const SYS_FCHOWN:     usize = 55;
 #[cfg(target_arch = "x86_64")]  const SYS_FCHOWN:     usize = 93;
+#[cfg(target_arch = "aarch64")] const SYS_FCNTL:      usize = 25;
+#[cfg(target_arch = "x86_64")]  const SYS_FCNTL:      usize = 72;
 
 const AT_SYMLINK_NOFOLLOW: usize = 0x100;
 const UTIME_NOW:  i64 = (1 << 30) - 1;
@@ -166,6 +168,9 @@ unsafe fn raw_lchown(path: *const u8, uid: u32, gid: u32) -> isize {
 }
 unsafe fn raw_fchown(fd: i32, uid: u32, gid: u32) -> isize {
     xret(syscall3(SYS_FCHOWN, fd as usize, uid as usize, gid as usize) as isize)
+}
+unsafe fn raw_fcntl(fd: i32, cmd: usize, arg: i32) -> isize {
+    xret(syscall3(SYS_FCNTL, fd as usize, cmd, arg as usize) as isize)
 }
 unsafe fn raw_lstat(path: *const u8, buf: *mut u8) -> isize {
     xret(syscall4(SYS_NEWFSTATAT, AT_FDCWD as usize, path as usize, buf as usize, AT_SYMLINK_NOFOLLOW))
@@ -906,6 +911,27 @@ unsafe fn case_pipe_reopen(_root: &[u8]) -> bool {
     ok
 }
 
+/// O_NOATIME is for the owner, at open and at F_SETFL, also for a file that anybody may read and write.
+unsafe fn case_noatime(root: &[u8]) -> bool {
+    const O_NOATIME: i32 = 0o1000000;
+    let mut ok = true;
+    let (own, theirs) = (p!(root, b"/ownfile\0"), p!(root, b"/rw666\0"));
+    let f = open(own.as_ptr(), O_RDONLY | O_NOATIME, 0);
+    ok &= step(f >= 0, b"O_NOATIME on the own file");
+    if f >= 0 { close(f); }
+    ok &= step(fails_with(open(theirs.as_ptr(), O_RDONLY | O_NOATIME, 0) as isize, EPERM), b"O_NOATIME on another's file is EPERM");
+    let f = open(theirs.as_ptr(), O_RDONLY, 0);
+    ok &= step(f >= 0, b"plain open of another's file");
+    ok &= step(fails_with(open(fd_link(f).as_ptr(), O_RDONLY | O_NOATIME, 0) as isize, EPERM), b"O_NOATIME through /proc/self/fd is EPERM");
+    ok &= step(fails_with(raw_fcntl(f, 4, O_NOATIME), EPERM), b"F_SETFL O_NOATIME on another's file is EPERM");
+    ok &= step(raw_fcntl(f, 4, O_NONBLOCK) == 0, b"F_SETFL O_NONBLOCK is allowed");
+    if f >= 0 { close(f); }
+    let f = open(own.as_ptr(), O_RDONLY, 0);
+    ok &= step(raw_fcntl(f, 4, O_NOATIME) == 0 && raw_fcntl(f, 3, 0) & O_NOATIME as isize != 0, b"F_SETFL O_NOATIME on the own file");
+    if f >= 0 { close(f); }
+    ok
+}
+
 /// Root may set explicit times on anything.
 unsafe fn case_utimens_root(root: &[u8]) -> bool {
     let times: [i64; 4] = [10_000_000, 1, 11_000_000, 2];
@@ -1098,6 +1124,7 @@ unsafe fn run_matrix(root: &[u8], tag: &[u8], with_sockets: bool, with_exec: boo
     }
 
     case!(b"utimens_rules", UID_USER, case_utimens);
+    case!(b"noatime_is_the_owners", UID_USER, case_noatime);
     case!(b"utimens_root", 0, case_utimens_root);
 
     case!(b"default_acl_inherit", UID_USER, case_default_acl_inherit);
