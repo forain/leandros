@@ -766,9 +766,13 @@ static void proc_self_link(void) {
     /* The same for a link in a file system. */
     if (symlink("/proc", "/tmp/proctest_lnk") != 0 && errno != EEXIST) { fail(n, "symlink: %s", strerror(errno)); return; }
     int lf = open("/tmp/proctest_lnk", O_PATH | O_NOFOLLOW);
+    struct stat ls, lt;
+    int same = lf >= 0 && fstat(lf, &ls) == 0 && lstat("/tmp/proctest_lnk", &lt) == 0 && S_ISLNK(ls.st_mode)
+        && ls.st_mode == lt.st_mode && ls.st_size == lt.st_size && ls.st_ino == lt.st_ino;
     int le = lf < 0 ? -errno : openat(lf, "uptime", O_RDONLY) >= 0 ? 0 : errno;
     if (lf >= 0) close(lf);
     unlink("/tmp/proctest_lnk");
+    if (!same) { fail(n, "fstat of the O_PATH fd of a symlink differs from lstat"); return; }
     if (le != ENOTDIR) { fail(n, "openat below the O_PATH fd of a symlink: %d, want ENOTDIR", le); return; }
     if (open("/proc/self", O_RDONLY | O_NOFOLLOW) >= 0 || errno != ELOOP) { fail(n, "open O_NOFOLLOW on link: %s (want ELOOP)", strerror(errno)); return; }
     struct stat st1, st2;
@@ -2201,16 +2205,18 @@ static void fd_link_dirs(void) {
     for (unsigned i = 0; i < sizeof d / sizeof *d; i++) for (int k = 0; k < 2; k++) {
         int fd = open(d[i], (k ? O_PATH : O_RDONLY) | O_DIRECTORY);
         if (fd < 0) { fail(n, "open %s: %s", d[i], strerror(errno)); return; }
-        char lp[40], l[256];
+        char lp[40], l[256], want[PATH_MAX];
         snprintf(lp, sizeof lp, "/proc/self/fd/%d", fd);
         ssize_t r = readlink(lp, l, sizeof l - 1);
         int e = errno;
+        /* /sys/block is a link to class/block here and a directory on Linux: the descriptor names what was opened. */
+        if (!realpath(d[i], want)) { fail(n, "realpath %s: %s", d[i], strerror(errno)); close(fd); return; }
         struct stat a, b;
         int ok = fstat(fd, &a) == 0 && stat(lp, &b) == 0 && a.st_ino == b.st_ino && a.st_dev == b.st_dev;
         close(fd);
         if (r < 0) { fail(n, "readlink of %s: %s", d[i], strerror(e)); return; }
         l[r] = 0;
-        if (strcmp(l, d[i])) { fail(n, "link '%s' want '%s'", l, d[i]); return; }
+        if (strcmp(l, want)) { fail(n, "link '%s' want '%s'", l, want); return; }
         if (!ok) { fail(n, "%s: stat through the link differs from fstat", d[i]); return; }
     }
     pass(n);

@@ -61,8 +61,10 @@ unsafe fn rounds(path: &[u8], fd: i32, map: *mut u8, sink: i32) -> Result<(), (&
         // The workers go on: none of them may bring a page back.
         for _ in 0..3 {
             for pg in gone..PAGES {
-                if pwrite(sink, map.add(pg * PS), 1, 0) != -1 { return Err((b"a page past the end is mapped", pg as u64)); }
-                if get_errno() != EFAULT { return Err((b"errno past the end", get_errno() as u64)); }
+                // The raw result of the system call: -errno.
+                let n = pwrite(sink, map.add(pg * PS), 1, 0);
+                if n >= 0 { return Err((b"a page past the end is mapped", pg as u64)); }
+                if n != -(EFAULT as isize) { return Err((b"errno past the end", -n as u64)); }
             }
         }
         if pread(fd, buf().as_mut_ptr(), 1, gone * PS) != 0 { return Err((b"a read past the end returns data", r as u64)); }

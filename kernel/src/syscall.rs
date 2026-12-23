@@ -7438,13 +7438,17 @@ impl Drop for ExecProbe {
 }
 
 /// Keeps a file the calling thread's exec loads from being opened for writing (ETXTBSY), until this is dropped or, for the
-/// program, until the process that runs it takes over (`sched::set_exe_path_mnt`). The hold itself is in the thread's
+/// program, until the process that runs it takes over (`sched::set_exe_path_of`). The hold itself is in the thread's
 /// `Task`: an exec whose process ends meanwhile never drops its locals.
 struct ExecText(usize);
 impl ExecText {
     /// Hold `p`'s file; an error if somebody has it open for writing.
     fn hold(&self, p: &ExecProbe) -> Result<(), isize> {
-        sched::exec_text_set(self.0, vfs::exec_text_hold(p.key, p.fd)?);
+        // The hold is nobody's until the `Task` has it: a kill waits that long.
+        sched::ksync::must_finish_begin();
+        let held = vfs::exec_text_hold(p.key, p.fd).map(|t| sched::exec_text_set(self.0, t));
+        sched::ksync::must_finish_end();
+        held?;
         if vfs::exec_text_busy(p.key, p.fd) { return Err(-26); } // ETXTBSY
         Ok(())
     }
