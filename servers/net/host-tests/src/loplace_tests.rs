@@ -21,6 +21,8 @@ struct Lo {
     ok: bool,
     /// Receive nothing (frames stay queued).
     hold: bool,
+    /// Reject placed segments as `syngate::SynGate` does: an empty frame with the span.
+    reject: bool,
     placed_sent: usize,
 }
 struct Rx(Vec<u8>, Option<PlacedSpan>);
@@ -44,7 +46,8 @@ impl Device for Lo {
     type TxToken<'a> = Tx<'a>;
     fn receive(&mut self, _t: Instant) -> Option<(Rx, Tx<'_>)> {
         if self.hold { return None; }
-        let (b, mut p) = self.q.pop_front()?;
+        let (mut b, mut p) = self.q.pop_front()?;
+        if self.reject && p.is_some() { b.clear(); }
         if let Some(s) = p.as_mut() { s.materialize = !self.ok; }
         Some((Rx(b, p), Tx { q: &mut self.q, ok: self.ok, n: &mut self.placed_sent }))
     }
@@ -337,4 +340,32 @@ fn placed_delivery_and_unpin_need_no_user_dirtying() {
     assert_eq!(recv_q, data.len());
     assert_eq!(pins, 0, "sender unpinned at ingress");
     assert_eq!(send_q, 0, "sender's ring freed by the ACK");
+}
+
+/// A rejected segment is lost like one on a wire: the sender's ring is let go,
+/// nothing arrives, and the data comes again once it may pass.
+#[test]
+fn a_rejected_segment_lets_go_of_the_ring() {
+    for (v6, ok) in [(false, true), (true, true), (false, false)] {
+        let mut n = net(v6, true, 65536, 65536);
+        n.dev.reject = true;
+        let data: Vec<u8> = (0..8000).map(pattern).collect();
+        assert_eq!(n.cl().send_slice(&data), Ok(8000));
+        n.dev.hold = true;
+        n.poll();
+        assert!(n.dev.placed_sent > 0 && n.cl().pins() > 0);
+        n.dev.hold = false;
+        n.dev.ok = ok; // not: an observer came, and the span would be copied in
+        n.poll();
+        assert_eq!((n.cl().pins(), n.sv().can_recv()), (0, false));
+        n.dev.reject = false;
+        let mut got = vec![];
+        for _ in 0..5000 {
+            n.poll();
+            let mut b = [0u8; 8000];
+            if n.sv().can_recv() { let r = n.sv().recv_slice(&mut b).unwrap(); got.extend_from_slice(&b[..r]); }
+        }
+        assert_eq!(got, data);
+        assert_eq!(n.cl().pins(), 0);
+    }
 }

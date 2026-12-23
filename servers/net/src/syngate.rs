@@ -283,6 +283,9 @@ impl<'d, D: Frames> smoltcp::phy::Device for SynGate<'d, D> {
             let via = self.dev.via();
             if self.nf.as_mut().map_or(true, |nf| nf.rx(&f, via.and_then(vif::rule_if).map(|v| v.1))) { break (f, p); }
             frame_pool::give(f);
+            // Its payload is still in the sender's ring: smoltcp gets an empty
+            // frame with the span and lets go of the ring.
+            if p.is_some() { break (alloc::vec::Vec::new(), p); }
         };
         if p.is_none() && pure_syn(&f) {
             if self.syn_taken {
