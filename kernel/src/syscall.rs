@@ -12977,7 +12977,7 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
     if detach && target_str != "/" {
         drain_map_holds();
         if (fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port))
-            && crate::fsdetach::detach_f2fs(target_str, port) {
+            && crate::fsdetach::detach_f2fs(target_str, port, force) {
             vfs::set_mount_noexec(target_str.trim_end_matches('/'), false);
             vfs::inotify_unmounted(target_str.as_bytes());
             crate::fstype::reap_detached(); // the last holder may have gone in the meantime
