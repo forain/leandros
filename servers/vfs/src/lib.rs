@@ -399,7 +399,7 @@ struct TmpVmo {
     /// Logical file size in bytes (EOF). Mirrored into `TmpFileEntry.len` so
     /// fstat/lseek/poll — which read `entry.len` — stay correct unchanged.
     len:  usize,
-    /// `F_SEAL_*` bits. Only `F_SEAL_SHRINK` is enforced (in ftruncate).
+    /// `F_SEAL_*` bits: enforced by write, ftruncate, mmap, chmod (`F_SEAL_EXEC`) and `F_ADD_SEALS` itself.
     seals: u32,
     /// Seals are only permitted on memfd inodes; also gates `F_GET_SEALS`.
     is_memfd: bool,
@@ -1016,23 +1016,35 @@ pub fn memfd_seals_of(idx: usize) -> u32 {
     match vmos[idx].as_ref() { Some(v) if v.is_memfd => v.seals, _ => 0 }
 }
 
+/// `F_SEAL_EXEC` of the pool memfd in slot `idx`: a chmod from mode `old` to `new` that changes an execute bit is EPERM
+/// (Linux `shmem_setattr`). Under TMP_FILES, which `F_ADD_SEALS` holds too.
+fn exec_sealed(idx: usize, old: u32, new: u32) -> bool {
+    (old ^ new) & 0o111 != 0 && memfd_seals_of(idx) & F_SEAL_EXEC != 0
+}
+
 /// Mark the tmpfs inode behind `fd` as a memfd: create an empty seal-capable
 /// VMO on its owner slot. Called by `sys_memfd_create` right after open.
-pub fn mark_memfd(pid: u32, fd: usize, name: &[u8]) {
-    if let Some(VnodeKind::MountedFile { port, file_id }) = vfs_get_node_kind(pid, fd) {
-        fscore::fast::set_memfd_name(port, file_id as u64, name);
-        return;
-    }
-    let idx = match tmpfile_owner_of(pid, fd) { Some(i) => i, None => return };
-    // Lock order TMP_FILES -> TMP_VMOS, even though only `len` is read.
+///
+/// `made`: the last component of the name it was created under, `seals`: the seals it starts with. Another thread can
+/// put another file at the number `fd` before this call: that one is left as it is.
+pub fn mark_memfd(pid: u32, fd: usize, name: &[u8], made: &[u8], seals: u32) {
+    let file = fd_ref(pid, fd); // the marks are for ever: never on another file
+    let idx = match file.kind() {
+        Some(VnodeKind::MountedFile { port, file_id }) => return fscore::fast::set_memfd_name(port, file_id as u64, name, seals),
+        Some(VnodeKind::TmpFile { idx, .. }) => idx,
+        _ => return,
+    };
+    // Lock order TMP_FILES -> TMP_VMOS.
     let tmp = TMP_FILES.lock();
+    if tmp[idx].len != 0 || tmp[idx].path().rsplit(|&c| c == b'/').next() != Some(made) { return; }
     let mut vmos = TMP_VMOS.lock();
     let n = name.len().min(32);
     match vmos[idx].as_mut() {
-        Some(vmo) => { vmo.is_memfd = true; vmo.mname[..n].copy_from_slice(&name[..n]); vmo.mnlen = n as u8; }
+        Some(vmo) => { vmo.is_memfd = true; vmo.seals |= seals; vmo.mname[..n].copy_from_slice(&name[..n]); vmo.mnlen = n as u8; }
         None => {
             let mut v = TmpVmo::new_owned(true);
             v.len = tmp[idx].len;
+            v.seals = seals;
             v.mname[..n].copy_from_slice(&name[..n]); v.mnlen = n as u8;
             vmos[idx] = Some(v);
         }
@@ -14884,14 +14896,13 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
             if arg > PIPE_RING_SIZE { err_reply(-22) } // EINVAL
             else { val_reply(PIPE_RING_SIZE as u64) }
         }
-        // memfd seals (K1). Only permitted on a memfd inode; F_SEAL_SHRINK is
-        // the only bit enforced (in handle_ftruncate). Other bits are accepted
-        // and stored but not acted on (F_SEAL_WRITE/GROW/SEAL out of scope).
+        // memfd seals (K1). Only permitted on a memfd inode.
         F_ADD_SEALS => {
             let kind = tbl.fds[fd].kind;
             let _held = FileRef::new(tbl.fds[fd], tbl.multi); // seals are for ever: never on another file
             drop(tbls);
             if let VnodeKind::TmpFile { idx, .. } = kind {
+                let tmp = TMP_FILES.lock(); // no chmod meanwhile
                 let mut vmos = TMP_VMOS.lock();
                 match vmos[idx].as_mut() {
                     Some(vmo) if vmo.is_memfd => {
@@ -14899,7 +14910,11 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
                         // set; unknown bits are EINVAL.
                         if arg as u32 & !F_SEAL_KNOWN != 0 { return err_reply(-22); }
                         if vmo.seals & F_SEAL_SEAL != 0 { return err_reply(-1); } // EPERM
-                        vmo.seals |= arg as u32; ok_reply()
+                        // Linux: sealing an executable file's execute bits seals its contents too (W^X).
+                        let implied = if arg as u32 & F_SEAL_EXEC != 0 && tmp[idx].mode as u32 & 0o111 != 0 {
+                            F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE
+                        } else { 0 };
+                        vmo.seals |= arg as u32 | implied; ok_reply()
                     }
                     _ => err_reply(-22), // EINVAL — not a memfd
                 }
@@ -18889,6 +18904,7 @@ fn handle_chmod(pid: u32, path_ptr: usize, mode: u32, follow: bool) -> Message {
                 let om = tmp_meta(&tmp[owner]);
                 if cred.euid != om.uid && !cred.cap_inode(xattr::CAP_FOWNER, om.uid, om.gid) { return err_reply(-1); } // EPERM
                 let mode = xattr::chmod_filter_mode_c(&cred, &om, mode);
+                if exec_sealed(owner, om.mode as u32, mode) { return err_reply(-1); }
                 tmp[owner].mode = mode & 0o7777;
                 tmp_acl_chmod_sync(&mut tmp, owner, mode);
                 tmp_touch_ctime(&mut tmp[owner]);
@@ -18974,6 +18990,7 @@ fn handle_fchmod(pid: u32, fd: usize, mode: u32, h: Held) -> Message {
             let om = tmp_meta(&tmp[owner]);
             if cred.euid != om.uid && !cred.cap_inode(xattr::CAP_FOWNER, om.uid, om.gid) { return err_reply(-1); } // EPERM
             let mode = xattr::chmod_filter_mode_c(&cred, &om, mode);
+            if exec_sealed(owner, om.mode as u32, mode) { return err_reply(-1); }
             tmp[owner].mode = mode & 0o7777;
             tmp_acl_chmod_sync(&mut tmp, owner, mode);
             tmp_touch_ctime(&mut tmp[owner]);

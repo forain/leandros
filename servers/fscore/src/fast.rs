@@ -73,7 +73,8 @@ pub trait FastFs: Sync {
     fn deny_map(&self, _port: u32, _file_id: u64, _shared_write: bool) -> bool { false }
     /// memfd label of the file (for `/proc/self/exe` = "/memfd:<name> (deleted)").
     fn memfd_name(&self, _port: u32, _file_id: u64) -> Option<([u8; 32], usize)> { None }
-    fn set_memfd_name(&self, _port: u32, _file_id: u64, _name: &[u8]) {}
+    /// Name a new anonymous file and give it its first seals (memfd_create). Nothing happens to any other file.
+    fn set_memfd_name(&self, _port: u32, _file_id: u64, _name: &[u8], _seals: u32) {}
     /// A second open-file slot on the same inode with access mode `flags & 3` (exe pin of an anonymous file).
     fn dup_open(&self, _port: u32, _file_id: u64, _flags: u32, _pid: u32) -> Option<u64> { None }
 }

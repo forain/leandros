@@ -42,6 +42,8 @@
 //!                    mapping shows what the file holds, and a private page that was written stays
 //!   pipefail         pipe() fails (no number free, one free, bad address) more often than there are pipes in the system:
 //!                    nothing stays behind, and the next one works
+//!   sealexec         F_SEAL_EXEC of a memfd: no chmod changes its execute bits, an executable one can no longer be
+//!                    written, and MFD_NOEXEC_SEAL makes one that never becomes executable
 //!   getdents         every name of a directory exactly once
 //!   sendfile, splice, copyrange   without offsets, from the shared description. Linux takes no lock for these,
 //!                    so they are run and counted (`INFO`), not judged
@@ -60,6 +62,7 @@
 
 mod dup;
 mod map;
+mod sealexec;
 
 use std::ffi::CString;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -1058,7 +1061,7 @@ fn bench(dir: &str) {
     println!("{line}");
 }
 
-const CASES: [&str; 32] = ["appendmix", "appendrules", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 33] = ["appendmix", "appendrules", "punchmap", "pipefail", "sealexec", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -1118,6 +1121,7 @@ fn main() {
                             "mapswap" => if !procs { map::swaps(&mut o, d); },
                             "mapaccess" => if !procs { map::access(&mut o, d); },
                             "punchmap" => if !procs { map::punch(&mut o, d); map::punch_kill(&mut o, d); },
+                            "sealexec" => if !procs { sealexec::run(&mut o); },
                             "pipefail" => if !procs { map::pipe_fail(&mut o); },
                             "closevec" => if !procs { for w in ["writev", "readv", "pwritev", "preadv", "sendfile to", "sendfile from"] { close_vec(&mut o, d, w); } },
                             "closewait" => if !procs { for w in ["write", "read", "writev", "readv", "sendfile to", "sendfile from"] { close_wait(&mut o, d, w); } },
