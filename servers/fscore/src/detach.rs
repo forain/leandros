@@ -46,15 +46,17 @@ impl Who { pub fn of(dev: Option<usize>, port: u32) -> Who { dev.map_or(Who::Por
 /// Lock order: the filesystem's own mount list -> LIST -> FINALIZING.
 /// With the number of the entry, which only grows, and the port for [`settle`] ([`NO_PORT`]: not to be waited for).
 static FINALIZING: Mutex<Vec<(Who, u64, u32)>> = Mutex::new(Vec::new());
-/// The next number. Under the lock of `FINALIZING`.
-static NEXT: AtomicU64 = AtomicU64::new(0);
+/// The next number, from 1 on. Under the lock of `FINALIZING`.
+static NEXT: AtomicU64 = AtomicU64::new(1);
 const NO_PORT: u32 = u32::MAX;
 /// Entries of `FINALIZING` that [`settle`] may wait for (those with a port), for [`note`], which takes no lock for it. Never too
 /// low. The others do not count: an unmount that waits for a daemon can take long, and every close would leave a note.
 static FINALIZING_N: AtomicUsize = AtomicUsize::new(0);
-fn push(l: &mut Vec<(Who, u64, u32)>, who: Who, port: u32) {
+fn push(l: &mut Vec<(Who, u64, u32)>, who: Who, port: u32) -> u64 {
     if port != NO_PORT { FINALIZING_N.fetch_add(1, Ordering::SeqCst); }
-    l.push((who, NEXT.fetch_add(1, Ordering::Relaxed), port));
+    let nr = NEXT.fetch_add(1, Ordering::Relaxed);
+    l.push((who, nr, port));
+    nr
 }
 
 /// Number of detached mounts (relaxed): the gate of every hook.
@@ -79,25 +81,26 @@ pub fn dev_busy(dev: usize) -> bool {
 /// The block device of the detached mount on `port`.
 pub fn dev_of(port: u32) -> Option<usize> { LIST.lock().get(&port).and_then(|e| e.dev()) }
 /// A mount is leaving its list and will be finalized by the caller (plain umount): the device stays fenced and sync(2) waits
-/// meanwhile.
-pub fn finalizing_begin(who: Who) { push(&mut FINALIZING.lock(), who, NO_PORT); }
+/// meanwhile. Returns the number of the mark (not 0), for [`finalizing_end`].
+#[must_use]
+pub fn finalizing_begin(who: Who) -> u64 { push(&mut FINALIZING.lock(), who, NO_PORT) }
 /// Unmounts of block-device mounts under way (plain umount or reaper).
 pub fn finalizing() -> bool { FINALIZING.lock().iter().any(|e| matches!(e.0, Who::Dev(_))) }
-/// The youngest entry of `who` goes: one teardown may be marked twice (by the umount that was killed and by the reaper), and
-/// [`wait_begun`] must see the old mark until both are gone.
-pub fn finalizing_end(who: Who) {
+/// The mark `nr` goes, and no other: one teardown may be marked twice (by the umount that was killed and by the reaper), in any
+/// order, and [`settle`] waits for the reaper's.
+pub fn finalizing_end(nr: u64) {
     let mut f = FINALIZING.lock();
-    let Some(i) = f.iter().rposition(|x| x.0 == who) else { return };
+    let Some(i) = f.iter().position(|x| x.1 == nr) else { return };
     if f.remove(i).2 != NO_PORT { FINALIZING_N.fetch_sub(1, Ordering::SeqCst); }
 }
 /// [`finalizing_begin`] until it is dropped.
-pub struct Finalizing(Option<Who>);
+pub struct Finalizing(Option<u64>);
 impl Finalizing {
     /// Of a block device; None marks nothing.
-    pub fn new(dev: Option<usize>) -> Finalizing { let w = dev.map(Who::Dev); if let Some(w) = w { finalizing_begin(w); } Finalizing(w) }
-    pub fn of(who: Who) -> Finalizing { finalizing_begin(who); Finalizing(Some(who)) }
+    pub fn new(dev: Option<usize>) -> Finalizing { Finalizing(dev.map(|d| finalizing_begin(Who::Dev(d)))) }
+    pub fn of(who: Who) -> Finalizing { Finalizing(Some(finalizing_begin(who))) }
 }
-impl Drop for Finalizing { fn drop(&mut self) { if let Some(w) = self.0 { finalizing_end(w); } } }
+impl Drop for Finalizing { fn drop(&mut self) { if let Some(nr) = self.0 { finalizing_end(nr); } } }
 
 /// How long [`wait_begun`] waits for the servers of mounts without a device while nothing moves.
 const QUIET_NS: u64 = 1_000_000_000;
@@ -144,7 +147,7 @@ pub fn reap() {
     // registers itself again is not looked at twice.
     let mut from = 0;
     while let Some(e) = take(from..=u32::MAX, |_| true) {
-        let port = e.port();
+        let port = e.0.port();
         finish(e);
         let Some(next) = port.checked_add(1) else { break };
         from = next;
@@ -152,16 +155,16 @@ pub fn reap() {
     critical(false);
 }
 
-/// The first idle mount with a port in `ports`: out of the registry, its device marked in the same step.
-fn take(ports: core::ops::RangeInclusive<u32>, ok: impl Fn(&dyn Detached) -> bool) -> Option<Arc<dyn Detached>> {
+/// The first idle mount with a port in `ports`: out of the registry, its device marked in the same step (with the mark's number).
+fn take(ports: core::ops::RangeInclusive<u32>, ok: impl Fn(&dyn Detached) -> bool) -> Option<(Arc<dyn Detached>, u64)> {
     let mut g = LIST.lock();
     let port = *g.range(ports).find(|(_, e)| ok(&***e) && !e.busy())?.0;
     let e = g.remove(&port)?;
-    push(&mut FINALIZING.lock(), Who::of(e.dev(), port), if e.by_last_user() { port } else { NO_PORT });
+    let nr = push(&mut FINALIZING.lock(), Who::of(e.dev(), port), if e.by_last_user() { port } else { NO_PORT });
     N.store(g.len(), Ordering::Release); // after the mark: `note` sees one of the two
-    Some(e)
+    Some((e, nr))
 }
-fn finish(e: Arc<dyn Detached>) { let who = Who::of(e.dev(), e.port()); e.finalize(); finalizing_end(who); }
+fn finish((e, nr): (Arc<dyn Detached>, u64)) { e.finalize(); finalizing_end(nr); }
 
 /// Who released something of which mount: `task << 32 | port`, 0: free. Written where nothing may sleep or allocate.
 /// When it is full the oldest go: those mounts are the reaper's alone.
@@ -203,22 +206,19 @@ pub fn settle(task: u32, pause: &mut dyn FnMut()) -> bool {
     // (Finishing one may close the last file of another.)
     while let Some(port) = unnote(|t| t == task) {
         critical(true);
-        let mut mine = take(port..=port, |e| e.by_last_user());
-        // A sync is inside (or was, until now): not a user, wait for its end. The reaper may be faster then.
-        while mine.is_none() && LIST.lock().get(&port).is_some_and(|e| e.by_last_user() && !e.in_use()) {
-            pause();
-            mine = take(port..=port, |e| e.by_last_user());
-        }
-        if let Some(e) = mine {
-            finish(e);
-            any = true;
-        } else {
-            // By its number: the port may be another mount's soon. Only what left the registry; one still in it has users.
-            let n = FINALIZING.lock().iter().find(|e| e.2 == port).map(|e| e.1);
-            if let Some(n) = n {
-                while FINALIZING.lock().iter().any(|e| e.1 == n) { pause(); }
+        loop {
+            if let Some(e) = take(port..=port, |e| e.by_last_user()) {
+                finish(e);
                 any = true;
+                break; // (a teardown that could not end is in the registry again: the reaper's)
             }
+            // A sync is inside (or was, until now): not a user, wait for its end. The reaper may be faster then.
+            if LIST.lock().get(&port).is_some_and(|e| e.by_last_user() && !e.in_use()) { pause(); continue; }
+            // By its number: the port may be another mount's soon. Only what left the registry; one still in it has users.
+            // Then once more: whoever did it may have been killed and have given it back.
+            let Some(n) = FINALIZING.lock().iter().find(|e| e.2 == port).map(|e| e.1) else { break };
+            while FINALIZING.lock().iter().any(|e| e.1 == n) { pause(); }
+            any = true;
         }
         critical(false);
     }

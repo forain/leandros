@@ -210,18 +210,22 @@ struct ServeMnt {
     fenced: bool,
     serve: Arc<fscore::serve::Serve>,
     /// The mount is marked in `fscore::detach` as "being finished" until this is dropped: sync(2) waits for that, and a reboot when it
-    /// has a device.
-    ending: core::sync::atomic::AtomicBool,
+    /// has a device. The number of the mark, 0: none.
+    ending: core::sync::atomic::AtomicU64,
     /// Keeps the type pinned while the volume is mounted.
     _ty: TypeRef,
 }
 impl ServeMnt {
     fn who(&self) -> fscore::detach::Who { fscore::detach::Who::of(self.dev, self.port) }
     /// The mount leaves the lists. Called under the lock of the list it leaves, so that the device never looks free.
-    fn ending(&self) { if !self.ending.swap(true, Ordering::AcqRel) { fscore::detach::finalizing_begin(self.who()); } }
+    fn ending(&self) {
+        if self.ending.load(Ordering::Acquire) != 0 { return; }
+        let nr = fscore::detach::finalizing_begin(self.who());
+        if self.ending.compare_exchange(0, nr, Ordering::AcqRel, Ordering::Acquire).is_err() { fscore::detach::finalizing_end(nr); }
+    }
 }
 impl Drop for ServeMnt {
-    fn drop(&mut self) { if *self.ending.get_mut() { fscore::detach::finalizing_end(self.who()); } }
+    fn drop(&mut self) { let nr = *self.ending.get_mut(); if nr != 0 { fscore::detach::finalizing_end(nr); } }
 }
 
 static MOUNTS: Mutex<Vec<Arc<ServeMnt>>> = Mutex::new(Vec::new());
@@ -241,7 +245,7 @@ impl fscore::detach::Detached for ServeDetached {
     fn in_use(&self) -> bool {
         // A teardown that has begun and was handed over ends whoever opened a file in its last moment, as it does when it is not
         // interrupted: sync(2) waits for it.
-        !self.0.ending.load(Ordering::Acquire) && (self.0.serve.open_files() != 0 || crate::syscall::mmap_files_on_port(self.0.port))
+        self.0.ending.load(Ordering::Acquire) == 0 && (self.0.serve.open_files() != 0 || crate::syscall::mmap_files_on_port(self.0.port))
     }
     fn by_last_user(&self) -> bool { !is_remote(&self.0.serve) }
     fn finalize(self: Arc<Self>) {
@@ -533,7 +537,7 @@ fn serve_mount_pinned(
     // The fence goes up before the port is reachable: from here on nobody else can write the device.
     let fenced = fence && dev.is_some();
     if fenced { drivers::blkdev::fence_ro(dev.unwrap()); }
-    let m = Arc::new(ServeMnt { port, dev, fenced, serve: sv, ending: core::sync::atomic::AtomicBool::new(false), _ty: ty.clone() });
+    let m = Arc::new(ServeMnt { port, dev, fenced, serve: sv, ending: core::sync::atomic::AtomicU64::new(0), _ty: ty.clone() });
     ipc::port::register_kernel_handler(port, serve_dispatch);
     // A mount on a hidden superblock root (an overlay of a mount namespace) has the device number its mount nodes print.
     vfs_server::register_mount_dev(slot, mp, port, devstr, ty.name(), vfs_server::mnt::sb_dev_of_path(mp.as_bytes()), vfs_server::MountFlags { rdonly: ro, ..fl });

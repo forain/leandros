@@ -89,6 +89,26 @@ fn the_last_user_returns_after_the_device_is_free() {
     detach::settle(5, &mut || { m.syncs.store(0, SeqCst); detach::reap(); });
     assert!(!detach::dev_busy(m.dev) && m.done.load(SeqCst) == 1);
 
+    // The device is marked twice, by an umount that ends first and by the reaper: the umount takes only its own mark with it.
+    for umount_first in [true, false] {
+        let m = mnt(27, 0, false);
+        let umount = umount_first.then(|| detach::Finalizing::new(Some(m.dev)));
+        let ((b, begun), (go, g)) = (mpsc::channel(), mpsc::channel());
+        *m.slow.lock().unwrap() = Some((b, g));
+        let reaper = std::thread::spawn(detach::reap);
+        begun.recv_timeout(Duration::from_secs(20)).unwrap();
+        drop(umount.unwrap_or_else(|| detach::Finalizing::new(Some(m.dev))));
+        detach::note(5, m.port);
+        let mut waits = 0;
+        assert!(detach::settle(5, &mut || {
+            waits += 1;
+            if waits == 1 { assert!(m.done.load(SeqCst) == 0); go.send(()).unwrap(); }
+            std::thread::sleep(Duration::from_millis(1));
+        }));
+        assert!(waits > 0 && m.done.load(SeqCst) == 1 && !detach::dev_busy(m.dev));
+        reaper.join().unwrap();
+    }
+
     // A teardown that waits for a daemon is not for the last user, which may be the daemon.
     let m = mnt(30, 1, true);
     assert!(!close(&m, 9) && m.done.load(SeqCst) == 0);
