@@ -690,6 +690,13 @@ impl Timer {
         }
     }
 
+    /// LEANDROS: a segment of the peer came: the retransmission timer stops only when it acknowledges `all` in flight.
+    fn set_for_ack(&mut self, timestamp: Instant, interval: Option<Duration>, all: bool) {
+        if !self.is_retransmit() || all {
+            self.set_for_idle(timestamp, interval);
+        }
+    }
+
     fn set_keep_alive(&mut self, at: Option<Instant>) {
         if let Timer::Idle { keep_alive_at } = self {
             // LEANDROS: a new idle time re-arms an armed timer too (Linux's
@@ -2859,17 +2866,16 @@ impl<'a> Socket<'a> {
             // ACK packets in ESTABLISHED state reset the retransmit timer,
             // except for duplicate ACK packets which preserve it.
             (State::Established, TcpControl::None) => {
-                if !self.timer.is_retransmit() || ack_all {
-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
-                }
+                self.timer.set_for_ack(cx.now(), self.keep_alive, ack_all);
             }
 
             // FIN packets in ESTABLISHED state indicate the remote side has closed.
+            // LEANDROS: what is in flight may still be lost; the timer runs on for it, here and in the states below.
             (State::Established, TcpControl::Fin) => {
                 self.remote_seq_no += 1;
                 self.rx_fin_received = true;
                 self.set_state(State::CloseWait);
-                self.timer.set_for_idle(cx.now(), self.keep_alive);
+                self.timer.set_for_ack(cx.now(), self.keep_alive, ack_all);
             }
 
             // ACK packets in FIN-WAIT-1 state change it to FIN-WAIT-2, if we've already
@@ -2893,7 +2899,7 @@ impl<'a> Socket<'a> {
                     self.timer.set_for_close(cx.now());
                 } else {
                     self.set_state(State::Closing);
-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
+                    self.timer.set_for_ack(cx.now(), self.keep_alive, ack_all);
                 }
             }
 
@@ -2916,13 +2922,13 @@ impl<'a> Socket<'a> {
                     self.set_state(State::TimeWait);
                     self.timer.set_for_close(cx.now());
                 } else {
-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
+                    self.timer.set_for_ack(cx.now(), self.keep_alive, ack_all);
                 }
             }
 
-            // ACK packets in CLOSE-WAIT state reset the retransmit timer.
+            // ACK packets in CLOSE-WAIT state reset the retransmit timer, as in ESTABLISHED.
             (State::CloseWait, TcpControl::None) => {
-                self.timer.set_for_idle(cx.now(), self.keep_alive);
+                self.timer.set_for_ack(cx.now(), self.keep_alive, ack_all);
             }
 
             // ACK packets in LAST-ACK state change it to CLOSED.
@@ -2932,7 +2938,7 @@ impl<'a> Socket<'a> {
                     self.set_state(State::Closed);
                     self.tuple = None;
                 } else {
-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
+                    self.timer.set_for_ack(cx.now(), self.keep_alive, ack_all);
                 }
             }
 
@@ -6265,7 +6271,13 @@ mod test {
             }
         );
         assert_eq!(s.state, State::Closing);
-        sanity!(s, socket_closing());
+        // Our FIN isn't acknowledged: its timer runs on.
+        let mut want = socket_closing();
+        want.timer = Timer::Retransmit {
+            expires_at: Instant::from_millis(700),
+            delay: Duration::from_millis(700),
+        };
+        sanity!(s, want);
     }
 
     #[test]
@@ -8780,6 +8792,99 @@ mod test {
         assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Ingress);
         recv_nothing!(s, time 10_000_000);
         assert_eq!(s.state, State::Established);
+    }
+
+    /// "abcdef" is out, for CLOSING and LAST-ACK our FIN too, and only the first `acked` octets arrived. The peer says so with
+    /// its FIN at 10 ms and again at 20 ms.
+    fn socket_with_lost_tail(state: State, acked: usize) -> TestSocket {
+        let mut s = limited(socket_established());
+        let ack = TcpRepr {
+            seq_number: REMOTE_SEQ + 1 + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + acked),
+            ..SEND_TEMPL
+        };
+        let emit = |s: &mut TestSocket, ms: i64, control: TcpControl| {
+            recv(s, Instant::from_millis(ms), |r| assert_eq!(r.unwrap().control, control));
+        };
+        s.send_slice(b"abcdef").unwrap();
+        emit(&mut s, 0, TcpControl::Psh);
+        if state == State::Closing {
+            s.close();
+            emit(&mut s, 5, TcpControl::Fin);
+        }
+        send!(s, time 10, TcpRepr { control: TcpControl::Fin, seq_number: REMOTE_SEQ + 1, ..ack });
+        emit(&mut s, 10, TcpControl::None);
+        if state == State::LastAck {
+            s.close();
+            emit(&mut s, 15, TcpControl::Fin);
+        }
+        send!(s, time 20, ack);
+        recv_nothing!(s, time 20);
+        assert_eq!(s.state, state);
+        // Progress starts the time of the limits again, the second one is none.
+        let since = match (state, acked) {
+            (_, 0) => 0,
+            (State::LastAck, 6) => 15, // the FIN, behind data that had all arrived
+            _ => 10,
+        };
+        assert_eq!(s.unacked_since, Some(Instant::from_millis(since)));
+        s
+    }
+
+    #[test]
+    fn test_lost_tail_after_fin() {
+        for (state, acked) in [
+            (State::CloseWait, 0),
+            (State::CloseWait, 3),
+            (State::Closing, 3),
+            (State::Closing, 6),
+            (State::LastAck, 3),
+            (State::LastAck, 6),
+        ] {
+            let mut s = socket_with_lost_tail(state, acked);
+            let PollAt::Time(at) = s.socket.poll_at(&mut s.cx) else { panic!("{state} {acked}: no timer") };
+            let at = at.total_millis();
+            assert!((200..2000).contains(&at), "{state} {acked}: sent again at {at} ms");
+            let fin = state != State::CloseWait;
+            recv!(s, time at, Ok(TcpRepr {
+                control: if fin { TcpControl::Fin } else { TcpControl::None },
+                seq_number: LOCAL_SEQ + 1 + acked,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                payload: &b"abcdef"[acked..],
+                ..RECV_TEMPL
+            }));
+            // It arrives now, and the close goes on as ever.
+            send!(s, time at + 10, TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6 + fin as usize),
+                ..SEND_TEMPL
+            });
+            // (A closed socket has no use for its timer; `poll_at` below says that it wants nothing.)
+            assert!(s.state == State::Closed || !s.timer.is_retransmit(), "{state} {acked}: the timer runs on");
+            assert_eq!(s.unacked_since, None);
+            recv_nothing!(s, time at + 11);
+            match state {
+                State::CloseWait => assert_eq!(s.state, State::CloseWait),
+                State::Closing => {
+                    assert_eq!(s.state, State::TimeWait);
+                    recv_nothing!(s, time at + 10 + 10_000);
+                    assert_eq!(s.state, State::Closed);
+                }
+                _ => assert_eq!(s.state, State::Closed),
+            }
+            assert_eq!(s.error(), 0);
+            assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Ingress);
+        }
+    }
+
+    #[test]
+    fn test_limit_after_fin() {
+        for state in [State::CloseWait, State::Closing, State::LastAck] {
+            let mut s = socket_with_lost_tail(state, 3);
+            let (end, sent) = run_until_closed(&mut s, 20, |_, _| true);
+            assert!((924_610..=946_000).contains(&end), "{state}: ended after {end} ms");
+            assert!(sent >= 16, "{state}: {sent} segments");
+        }
     }
 
     #[test]

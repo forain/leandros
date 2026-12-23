@@ -439,6 +439,14 @@ A socket with a peer accepts messages from that address only (a connected raw so
 - `Socket::give_up_at` has the rules, together with the user timeout.
 - Tests: `test_limit_*`, `test_window_probes`.
 
+## The retransmission timer after the peer's FIN (2026-12-23)
+
+- An ACK in CLOSE-WAIT, CLOSING or LAST-ACK, and the FIN that leads to CLOSE-WAIT or CLOSING, stops the retransmission timer
+  only when nothing is in flight any more, as in ESTABLISHED (`Timer::set_for_ack`). Upstream stopped it always, so a lost
+  end of the stream, or a lost FIN, was never sent again.
+- `test_fin_wait_1_fin_fin` expected the stopped timer; it now expects the running one.
+- Tests: `test_lost_tail_after_fin`, `test_limit_after_fin`.
+
 ## SYN cookies (2026-12-23)
 
 - `seqno::cookie` / `check_cookie`: the sequence number of a SYN-ACK as Linux makes it: a keyed hash of the two ends and the
