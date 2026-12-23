@@ -1864,10 +1864,10 @@ pub enum VnodeKind {
     /// keeps this variant inside the 32-byte `VnodeKind` budget below.
     SysBlock { dev: u16, level: u8, pos: u32 },
     /// pidfd_open(2) / CLONE_PIDFD: names process `pid` (a thread-group id).
-    /// No pool behind it — pids are never reused, so the number alone is a
-    /// stable identity and close needs no teardown. POLLIN once the process
-    /// has exited; see `sched::process_exit_state`.
-    PidFd { pid: u32 },
+    /// No pool behind it: the number and the start time together name one
+    /// process for good (`sched::process_is`), so close needs no teardown.
+    /// POLLIN once the process has exited; see `sched::process_exit_state`.
+    PidFd { pid: u32, start: u64 },
     /// bpf(2) program fd (lane bpfsys); one `sched::bpfcg` reference per fd.
     BpfProg { id: u32 },
     /// A KVM object fd (VM, vCPU or device). `id` = kind<<28 | serial; the kernel's
@@ -15457,6 +15457,9 @@ pub fn eventfd_install(pid: u32, slot: usize, flags: u32) -> isize {
     fd as isize
 }
 
+/// A pidfd's entry for process `target`. Start time 0, which no process has, when it is already gone.
+fn pidfd_kind(target: u32) -> VnodeKind { VnodeKind::PidFd { pid: target, start: sched::process_start_ns(target).unwrap_or(0) } }
+
 /// Install a pidfd naming process `target` in `pid`'s table. `flags` may carry
 /// O_NONBLOCK (PIDFD_NONBLOCK); pidfds are always close-on-exec, as on Linux.
 /// The kernel has already checked that `target` is a live process.
@@ -15466,7 +15469,7 @@ pub fn install_pidfd(pid: u32, target: u32, flags: u32) -> isize {
     let mut tbls = TblSlot::new();
     let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
     let fd = match tbl.alloc_fd() { Some(f) => f, None => return -24 };
-    tbl.fds.set(fd, FdEntry { kind: VnodeKind::PidFd { pid: target }, flags: stored, in_use: true, ofd: ofd::alloc() });
+    tbl.fds.set(fd, FdEntry { kind: pidfd_kind(target), flags: stored, in_use: true, ofd: ofd::alloc() });
     fd as isize
 }
 
@@ -15551,26 +15554,28 @@ pub fn cgroup_of_fd(pid: u32, fd: usize) -> Result<sched::cgroup::CgId, i32> {
 /// the descriptor (naming pid 0) before the child exists, so a full table
 /// fails the clone instead of orphaning a child, and names the child here.
 pub fn pidfd_retarget(pid: u32, fd: usize, target: u32) {
+    let kind = pidfd_kind(target);
     if fd >= FD_NUMBER_CEIL { return; }
     let pid = sched::tgid_of(pid);
     let mut tbls = TblSlot::new();
     if let Some(tbl) = find_tbl(pid, &mut tbls) {
         if tbl.fds.used(fd) {
             if let VnodeKind::PidFd { .. } = tbl.fds[fd].kind {
-                tbl.fds[fd].kind = VnodeKind::PidFd { pid: target };
+                tbl.fds[fd].kind = kind;
             }
         }
     }
 }
 
-/// The process a pidfd names: `Ok(pid)`, `Err(-9)` for a closed fd, `Err(-22)`
-/// for an open fd that is not a pidfd (Linux's EBADF/EINVAL split).
-pub fn pidfd_target(pid: u32, fd: usize) -> Result<u32, i32> {
+/// The process a pidfd names: `Ok((pid, start time))`, `Err(-9)` for a closed fd, `Err(-22)`
+/// for an open fd that is not a pidfd (Linux's EBADF/EINVAL split). The number alone may by now
+/// be another process's: use it under a `sched::ProcessHold`, or ask `sched::process_is`.
+pub fn pidfd_target(pid: u32, fd: usize) -> Result<(u32, u64), i32> {
     if fd >= FD_NUMBER_CEIL { return Err(-9); }
     let pid = sched::tgid_of(pid);
     let kind = with_tbl(pid, |t| t.fds.get(fd).map(|e| e.kind)).flatten().ok_or(-9)?;
     match kind {
-        VnodeKind::PidFd { pid } => Ok(pid),
+        VnodeKind::PidFd { pid, start } => Ok((pid, start)),
         _ => Err(-22),
     }
 }
@@ -16839,7 +16844,7 @@ fn poll_vnode_key(kind: &VnodeKind) -> Option<u64> {
         VnodeKind::Mq { slot } => Some(mqueue::key(*slot)),
         VnodeKind::TimerFd { slot } => Some(timerfd_key(*slot)),
         // Exit / reap wake it keyed (sched exit paths, pidfd_reaped_wake).
-        VnodeKind::PidFd { pid } => Some(sched::poll_key(sched::poll_class::PIDFD, *pid)),
+        VnodeKind::PidFd { pid, .. } => Some(sched::poll_key(sched::poll_class::PIDFD, *pid)),
         // Signal posts wake the reader's group keyed (sched::signal_wake_key).
         VnodeKind::SignalFd { .. } => Some(sched::signal_wake_key(sched::current_tgid())),
         VnodeKind::Inotify { inst } => Some(inotify::key(*inst)),
@@ -16986,13 +16991,14 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
             // description (a forked child's copy).
             (if pending != 0 { POLLIN } else { 0 }, 0, signalfd_wake_tag())
         }
-        VnodeKind::PidFd { pid } => {
+        VnodeKind::PidFd { pid, start } => {
             // Readable once the whole thread group is gone (Linux pidfd_poll:
             // EPOLLIN; plus EPOLLHUP once it has been reaped). The exit is a
             // one-time edge, so the seq is simply "exited" — an EPOLLET
             // interest (tokio's reaper registers this way) fires exactly once.
             let pid = *pid;
-            let (exited, reaped) = sched::process_exit_state(pid);
+            // Another process with that number: ours was reaped before.
+            let (exited, reaped) = if sched::process_is(pid, *start) { sched::process_exit_state(pid) } else { (true, true) };
             let ev = if reaped { POLLIN | POLLHUP } else if exited { POLLIN } else { 0 };
             (ev, exited as u64, sched::poll_tag(sched::poll_class::PIDFD, pid))
         }

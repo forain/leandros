@@ -556,8 +556,7 @@ fn log_exit_q(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_
 /// What a pidfd for process `tgid` reports: `(exited, reaped)`. Exited means
 /// no thread of the group is still running (Linux `thread_group_exited`);
 /// reaped means a waiter has consumed the leader's exit, or the leader is gone
-/// from the run queue altogether (pids are never reused, so an absent leader
-/// is a dead one).
+/// from the run queue altogether.
 pub fn process_exit_state(tgid: Pid) -> (bool, bool) {
     // Lane percpu: pidfd probes (~9 k/s on the laptop desktop) answered from
     // the generation-tagged cache without RUN_QUEUE; one in 256 fast answers
@@ -1566,6 +1565,7 @@ fn alloc_pid_inner(may_take_one: bool) -> Option<Pid> {
             let mut sets = PID_SETS.lock();
             pidmap_rebuild(&mut sets, max);
             drop(sets);
+            PIDS_REUSED.store(true, Ordering::Release);
             PID_WRAPPED.store(true, Ordering::Relaxed);
             rebuilt = true;
             pid = RESERVED_PIDS;
@@ -1592,6 +1592,7 @@ fn alloc_pid_inner(may_take_one: bool) -> Option<Pid> {
                 if m.bits[w] == !0u64 { *pid_guard = (w as Pid + 1) * 64; }
                 continue;
             }
+            if pid_held(pid) { continue; }
             pidmap_set(&mut m, pid);
         }
         // A pid clone3's set_tid chose ahead of the counter is skipped.
@@ -1636,6 +1637,8 @@ pub fn reserve_pid(want: Pid) -> Result<(), isize> {
         EXIT_LOG.lock().for_each_pending(|rec| if rec.pid == want { zombie = true; });
         if zombie { return Err(-17); }
     }
+    if want < *next { PIDS_REUSED.store(true, Ordering::Release); }
+    if pid_held(want) { return Err(-17); }
     let wrapped = PID_WRAPPED.load(Ordering::Relaxed);
     if wrapped { let mut m = PIDMAP.lock(); pidmap_set(&mut m, want); }
     if want >= *next && !wrapped {
@@ -6567,6 +6570,51 @@ pub fn process_start_ns(tgid: Pid) -> Option<u64> {
     hit
 }
 
+/// Is `pid` still the process that started at `start_ns` ([`process_start_ns`])? A pid number may be given out again once its
+/// process has been reaped; the pair is never the same twice. A zombie nobody has waited for is still the process.
+pub fn process_is(pid: Pid, start_ns: u64) -> bool {
+    !PIDS_REUSED.load(Ordering::Acquire) || process_start_ns(pid) == Some(start_ns)
+}
+
+/// Set before a pid number can be handed out a second time. Until then a number alone names one process.
+static PIDS_REUSED: AtomicBool = AtomicBool::new(false);
+
+/// Pid numbers that a [`ProcessHold`] keeps from being handed out.
+static PID_HOLDS: Mutex<alloc::vec::Vec<Pid>> = Mutex::new(alloc::vec::Vec::new());
+fn pid_held(pid: Pid) -> bool { PID_HOLDS.lock().contains(&pid) }
+
+/// While it exists, a pid number means the process it was taken for, or nobody: the process may die and be reaped, but its number is
+/// not given to another one. For the short time in which a system call works on a process by number; never across a wait for
+/// user space or for the process itself.
+pub struct ProcessHold(Pid);
+
+impl ProcessHold {
+    /// ESRCH when `pid` is no longer the process started at `start_ns`, ENOMEM without memory.
+    pub fn take(pid: Pid, start_ns: u64) -> Result<ProcessHold, isize> {
+        // Held to the end even when the caller's group is killed meanwhile: `drop` must run.
+        ksync::must_finish_begin();
+        {
+            let mut h = PID_HOLDS.lock();
+            if h.try_reserve(1).is_err() { drop(h); ksync::must_finish_end(); return Err(-12); }
+            h.push(pid);
+        }
+        let hold = ProcessHold(pid);
+        // Looked at after the number is held: from here on nobody else can get it.
+        if process_is(pid, start_ns) { Ok(hold) } else { Err(-3) }
+    }
+    pub fn pid(&self) -> Pid { self.0 }
+}
+
+impl Drop for ProcessHold {
+    fn drop(&mut self) {
+        {
+            let mut h = PID_HOLDS.lock();
+            if let Some(i) = h.iter().position(|&p| p == self.0) { h.swap_remove(i); }
+        }
+        ksync::must_finish_end();
+    }
+}
+
 /// The calling task's blocked-signal mask.
 pub fn current_sigmask() -> u64 {
     let pid = current_pid();
@@ -9922,6 +9970,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
          l.reply_port, l.wait_reported)
     };
     let rlimits = rq.get(lidx).unwrap().rlimits; // per process: lives on the leader
+    let start_ns = rq.get(lidx).unwrap().start_ns;
     // The old leader never runs its own exit: the caller walks its robust
     // list (owner TID `tgid`) before the address space is replaced.
     robust::stash(tgid, tgid, core::mem::take(&mut rq.get_mut(lidx).unwrap().robust_list));
@@ -9945,6 +9994,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
         me.rlimits = rlimits;
         me.pid  = tgid;
         me.ppid = ppid; me.pgid = pgid; me.sid = sid;
+        me.start_ns = start_ns; // still the same process (Linux de_thread)
         // The thread's exit_signal was 0: as the leader it reports with
         // SIGCHLD, whatever the old leader's was (Linux de_thread).
         me.exit_signal = 17;

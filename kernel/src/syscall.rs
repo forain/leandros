@@ -4451,6 +4451,7 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
     if options & (WEXITED | WSTOPPED | WCONTINUED) == 0 { return -22; } // EINVAL
     // idtype: 0=P_ALL, 1=P_PID, 2=P_PGID, 3=P_PIDFD
     let mut pidfd_nonblock = false;
+    let mut pidfd_start = None;
     let sel = match idtype {
         0 => sched::WaitSel::Any,
         1 => match sched::pidns::from_cur(id as u32) { Ok(k) => sched::WaitSel::Pid(k), Err(_) => return -10 },
@@ -4458,7 +4459,8 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
         3 => {
             // The process the pidfd names; an O_NONBLOCK pidfd makes a wait
             // for a still-running child EAGAIN instead of blocking (Linux).
-            let pid = match vfs::pidfd_target(current_pid(), id) { Ok(p) => p, Err(e) => return e as isize };
+            let (pid, start) = match vfs::pidfd_target(current_pid(), id) { Ok(p) => p, Err(e) => return e as isize };
+            pidfd_start = Some((pid, start));
             pidfd_nonblock = vfs::fd_nonblock(current_pid(), id);
             sched::WaitSel::Pid(pid)
         }
@@ -4496,6 +4498,8 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
     };
 
     loop {
+        // Reaped by another thread, and its number given to a new child: not the one asked for.
+        if pidfd_start.is_some_and(|(p, s)| !sched::process_is(p, s)) { return -10; }
         let r = if nowait { sched::wait_peek(sel, caller_tgid, what) } else { sched::wait_try(sel, caller_tgid, what) };
         match r {
             sched::WaitTry::Reaped(pid, status, _) => {
@@ -21283,7 +21287,10 @@ fn sys_setns(fd: usize, nstype: usize) -> isize {
         Err(_) => {}
     }
     match vfs::pidfd_target(me, fd) {
-        Ok(tgid) => sched::ns::setns_pid(tgid, nstype, alone, chrooted),
+        Ok((tgid, start)) => match sched::ProcessHold::take(tgid, start) {
+            Ok(h) => sched::ns::setns_pid(h.pid(), nstype, alone, chrooted),
+            Err(e) => e,
+        },
         Err(e) => e as isize,
     }
 }
@@ -21294,8 +21301,9 @@ fn sys_setns(fd: usize, nstype: usize) -> isize {
 /// signal; ESRCH once it has been reaped.
 fn sys_pidfd_send_signal(pidfd: usize, sig: usize, info: usize, flags: usize) -> isize {
     if flags != 0 { return -22; }
-    let pid = match vfs::pidfd_target(current_pid(), pidfd) { Ok(p) => p, Err(e) => return e as isize };
+    let (pid, start) = match vfs::pidfd_target(current_pid(), pidfd) { Ok(p) => p, Err(e) => return e as isize };
     if sig > 64 { return -22; }
+    let _hold = match sched::ProcessHold::take(pid, start) { Ok(h) => h, Err(e) => return e };
     match sched::process_exit_state(pid) {
         (_, true) => return -3,    // ESRCH: reaped
         (true, false) => return 0, // zombie: nothing left to signal
@@ -21319,7 +21327,8 @@ fn sys_pidfd_send_signal(pidfd: usize, sig: usize, info: usize, flags: usize) ->
 /// (`sched::cred::ptrace_attach_check`).
 fn sys_pidfd_getfd(pidfd: usize, targetfd: usize, flags: usize) -> isize {
     if flags != 0 { return -22; }
-    let pid = match vfs::pidfd_target(current_pid(), pidfd) { Ok(p) => p, Err(e) => return e as isize };
+    let (pid, start) = match vfs::pidfd_target(current_pid(), pidfd) { Ok(p) => p, Err(e) => return e as isize };
+    let _hold = match sched::ProcessHold::take(pid, start) { Ok(h) => h, Err(e) => return e };
     if sched::process_exit_state(pid).1 { return -3; }
     let r = sched::cred::ptrace_attach_check(pid);
     if r != 0 { return r; }
