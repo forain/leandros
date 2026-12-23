@@ -2610,8 +2610,9 @@ pub fn install_handle(pid: u32, h: usize, min: usize) -> isize {
 
 /// Make descriptor `fd` name handle `h` (dup2/dup3 of a socket or an epoll fd
 /// onto `fd`). Whatever `fd` held is released, as dup2 does; a handle entry it
-/// held has already been closed by the caller. Returns `fd`, or -EBADF when
-/// `fd` is at or past the limit (the caller still owns `h` then).
+/// held has already been closed by the caller. Returns `fd`, -EBADF when
+/// `fd` is at or past the limit, or -EBUSY when another thread's pipe2 has
+/// reserved it (the caller still owns `h` then).
 pub fn install_handle_at(pid: u32, fd: usize, h: usize) -> isize {
     if fd >= FD_NUMBER_CEIL || !is_handle(h) { return -9; } // EBADF
     let pid = sched::tgid_of(pid);
@@ -2619,6 +2620,7 @@ pub fn install_handle_at(pid: u32, fd: usize, h: usize) -> isize {
         let mut tbls = TblSlot::new();
         let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
         if fd >= tbl.cap() { return -9; }
+        if tbl.fds.is_reserved(fd) { return -16; } // EBUSY: another thread's pipe2
         let replaced = tbl.fds.get(fd).map(|e| (e.kind, e.ofd));
         if replaced.is_some() { tbl.fds.clear_counted(fd); }
         tbl.fds.set(fd, handle_entry(h));
@@ -4924,14 +4926,23 @@ struct FdVec {
     /// something is installed there again. Inherited by fork (it is part of
     /// the table), kept across exec.
     con_closed: u8,
+    /// How many numbers are reserved (`reserve`): their bit is set, but there is no entry yet.
+    reserved: usize,
 }
 
 impl Clone for FdVec {
     fn clone(&self) -> Self {
         // Every tmpfs entry the copy holds is one more reference to its slot.
         for (_, e) in self.iter_used() { tmp_fdref_inc(&e.kind); }
-        Self { chunks: self.chunks.clone(), bits: self.bits.clone(), count: self.count,
-               con_closed: self.con_closed }
+        let mut c = Self { chunks: self.chunks.clone(), bits: self.bits.clone(), count: self.count, con_closed: self.con_closed,
+                           reserved: 0 };
+        // A number another thread has only reserved is free in the copy.
+        if self.reserved != 0 {
+            for ci in 0..c.bits.len() {
+                for b in BitIter(c.bits[ci]) { if !c.used(ci * FD_CHUNK + b) { c.bits[ci] &= !(1u64 << b); c.count -= 1; } }
+            }
+        }
+        c
     }
 }
 
@@ -4943,7 +4954,7 @@ impl Drop for FdVec {
 
 impl FdVec {
     const fn new() -> Self {
-        Self { chunks: alloc::vec::Vec::new(), bits: alloc::vec::Vec::new(), count: 0, con_closed: 0 }
+        Self { chunks: alloc::vec::Vec::new(), bits: alloc::vec::Vec::new(), count: 0, con_closed: 0, reserved: 0 }
     }
 
     /// fd 0-2 with no entry that has not been closed: the raw console.
@@ -5035,6 +5046,34 @@ impl FdVec {
         old
     }
 
+    /// Take the free number `fd` without an entry: EBADF for every call that names it, and nobody else gets it (Linux
+    /// `get_unused_fd_flags`). It ends with `set` or `unreserve`.
+    fn reserve(&mut self, fd: usize) {
+        self.chunk_mut(fd);
+        self.bits[fd / FD_CHUNK] |= 1u64 << (fd % FD_CHUNK);
+        self.count += 1;
+        self.reserved += 1;
+    }
+
+    #[inline]
+    fn is_reserved(&self, fd: usize) -> bool {
+        self.reserved != 0 && !self.used(fd) && self.bits.get(fd / FD_CHUNK).map_or(false, |w| w & (1u64 << (fd % FD_CHUNK)) != 0)
+    }
+
+    fn unreserve(&mut self, fd: usize) {
+        if self.is_reserved(fd) { self.reserved -= 1; self.clear(fd); }
+    }
+
+    /// The entry for a number taken by `reserve`.
+    fn fill(&mut self, fd: usize, e: FdEntry) {
+        if self.is_reserved(fd) {
+            self.reserved -= 1;
+            self.count -= 1;
+            self.bits[fd / FD_CHUNK] &= !(1u64 << (fd % FD_CHUNK));
+        }
+        self.set(fd, e); // counts it again
+    }
+
     /// The lowest number `>= from` with no entry (it may be past the end).
     fn lowest_free(&self, from: usize) -> usize {
         let mut ci = from / FD_CHUNK;
@@ -5057,7 +5096,7 @@ impl FdVec {
         self.chunks.iter().zip(self.bits.iter()).enumerate().flat_map(|(ci, (c, &w))| {
             let w = if c.is_some() { w } else { 0 };
             BitIter(w).map(move |b| (ci * FD_CHUNK + b, &c.as_ref().unwrap()[b]))
-        })
+        }).filter(|(_, e)| e.in_use) // not the reserved ones
     }
 
     /// The in-use fd numbers at or above `from`, ascending, as many as fit in
@@ -5072,6 +5111,7 @@ impl FdVec {
             if ci == from / FD_CHUNK { w &= !0u64 << (from % FD_CHUNK); }
             for b in BitIter(w) {
                 if n == out.len() { break; }
+                if self.is_reserved(ci * FD_CHUNK + b) { continue; }
                 out[n] = ci * FD_CHUNK + b;
                 n += 1;
             }
@@ -5155,7 +5195,7 @@ impl ProcFdTable {
     /// created fresh never hands its first pipe() a number the console holds.
     fn alloc_fd_from(&mut self, min: usize) -> Option<usize> {
         for c in min..3 {
-            if self.fds.console_closed(c) && c < self.cap() { return Some(c); }
+            if self.fds.console_closed(c) && !self.fds.is_reserved(c) && c < self.cap() { return Some(c); }
         }
         let fd = self.fds.lowest_free(min.max(3));
         if fd < self.cap() { return Some(fd); }
@@ -13575,17 +13615,32 @@ fn lseek_in(tbls: &mut TblSlot, pid: u32, fd: usize, offset: i64, whence: u32, h
 /// reporting a flat 0 (== O_RDONLY) a `pipe::Sender` was rejected outright with
 /// "not in O_WRONLY or O_RDWR access mode".
 fn handle_pipe(pid: u32, rfd_ptr: usize, wfd_ptr: usize, flags: u32) -> Message {
+    let r = pipe_new(pid, flags, |[r, w]| unsafe {
+        core::ptr::write(rfd_ptr as *mut u32, r);
+        core::ptr::write(wfd_ptr as *mut u32, w);
+        true
+    });
+    if r == 0 { ok_reply() } else { err_reply(r) }
+}
+
+/// A new pipe. `put` hands the two numbers to the caller while they are only reserved, with no lock held: if it cannot
+/// (EFAULT), there never was a descriptor another thread could use, close or replace. A thread killed in here ends it
+/// first, or the ring and the two numbers would stay taken: `put` must not wait for anything.
+pub fn pipe_new(pid: u32, flags: u32, put: impl FnOnce([u32; 2]) -> bool) -> i32 {
+    let pid = sched::tgid_of(pid);
     const O_NONBLOCK: u32 = 0o4000;
     const O_WRONLY:   u32 = 0o1;
     // Only the two flags pipe2 defines are meaningful here; anything else the
     // caller passed is not ours to record.
     let inherited = flags & (O_CLOEXEC | O_NONBLOCK);
+    let _end;
     let ring_idx = {
         // The buffer is allocated before the lock: a 16 KiB allocation is
         // not something to do with every pipe user spinning behind us.
         let mut buf = alloc::vec::Vec::new();
-        if buf.try_reserve_exact(PIPE_RING_SIZE).is_err() { return err_reply(-23); }
+        if buf.try_reserve_exact(PIPE_RING_SIZE).is_err() { return -23; }
         buf.resize(PIPE_RING_SIZE, 0u8);
+        _end = sched::ksync::MustFinish::new();
         let mut rings = PIPE_RINGS.lock();
         let found = rings.iter().position(|r| r.readers == 0 && r.writers == 0 && r.count == 0 && r.reserved == 0);
         let i = match found {
@@ -13594,37 +13649,43 @@ fn handle_pipe(pid: u32, rfd_ptr: usize, wfd_ptr: usize, flags: u32) -> Message 
                 rings.push(PipeRing::new());
                 rings.len() - 1
             }
-            None => { drop(rings); report_pool_full("pipe", MAX_PIPES); return err_reply(-23) }
+            None => { drop(rings); report_pool_full("pipe", MAX_PIPES); return -23 }
         };
         rings[i].buf = buf;
         rings[i].readers = 1;
         rings[i].writers = 1;
         i
     };
-    // Both ends go back when there is no table or number for them; nobody else has seen the pipe.
+    // Both ends go back when there is no table or number for them, or `put` fails; nobody else has seen the pipe.
     let give_back = |tbls: TblSlot, e: i32| {
         drop(tbls);
         pipe_drop_ref(ring_idx, true, false);
         pipe_drop_ref(ring_idx, false, false);
-        err_reply(e)
+        e
     };
     let mut tbls = TblSlot::new();
     let Some(tbl) = get_or_create(pid, &mut tbls) else { return give_back(tbls, -23) };
     let Some(rfd) = tbl.alloc_fd() else { return give_back(tbls, -24) };
-    tbl.fds.set(rfd, FdEntry { kind: VnodeKind::Pipe { ring: ring_idx, is_write: false, rdwr: false, wsnap: 0 },
-                             flags: inherited, in_use: true, ofd: 0 });
+    tbl.fds.reserve(rfd);
     let Some(wfd) = tbl.alloc_fd() else {
-        tbl.fds.clear(rfd);
+        tbl.fds.unreserve(rfd);
         return give_back(tbls, -24);
     };
-    tbl.fds.set(wfd, FdEntry { kind: VnodeKind::Pipe { ring: ring_idx, is_write: true, rdwr: false, wsnap: 0 },
-                             flags: inherited | O_WRONLY, in_use: true, ofd: ofd::alloc() });
-    tbl.fds[rfd].ofd = ofd::alloc();
-    unsafe {
-        core::ptr::write(rfd_ptr as *mut u32, rfd as u32);
-        core::ptr::write(wfd_ptr as *mut u32, wfd as u32);
+    tbl.fds.reserve(wfd);
+    drop(tbls);
+    let ok = put([rfd as u32, wfd as u32]);
+    let mut tbls = TblSlot::new();
+    let Some(tbl) = get_or_create(pid, &mut tbls) else { return give_back(tbls, -23) };
+    if !ok {
+        tbl.fds.unreserve(rfd);
+        tbl.fds.unreserve(wfd);
+        return give_back(tbls, -14);
     }
-    ok_reply()
+    tbl.fds.fill(rfd, FdEntry { kind: VnodeKind::Pipe { ring: ring_idx, is_write: false, rdwr: false, wsnap: 0 },
+                             flags: inherited, in_use: true, ofd: ofd::alloc() });
+    tbl.fds.fill(wfd, FdEntry { kind: VnodeKind::Pipe { ring: ring_idx, is_write: true, rdwr: false, wsnap: 0 },
+                             flags: inherited | O_WRONLY, in_use: true, ofd: ofd::alloc() });
+    0
 }
 
 /// True if `fd` (0-2, the range the kernel's sys_read/sys_write fast paths
@@ -13682,6 +13743,7 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
     // A target at or past RLIMIT_NOFILE is EBADF (Linux), even for an open
     // oldfd.
     if newfd >= tbl.cap() { return err_reply(-9); }
+    if tbl.fds.is_reserved(newfd) { return err_reply(if tbl.fds.used(oldfd) { -16 } else { -9 }); } // EBUSY: another thread's pipe2
     if !tbl.fds[oldfd].in_use {
         // Untracked fd 0-2 = raw console — same implicit /dev/stdio proxy
         // rule as handle_alloc_fd (e.g. dup2(dup-of-stdout, 1) round trips).
@@ -14393,10 +14455,10 @@ fn handle_fcntl_lock(pid: u32, kind: VnodeKind, ofd: u32, cmd: usize, arg: usize
             Some(c) => {
                 drop(locks);
                 let len = if c.end == u64::MAX { 0 } else { (c.end - c.start) as i64 };
-                write_flock(arg, if c.exclusive { F_WRLCK } else { F_RDLCK }, 0, c.start as i64, len,
-                            if c.ofd != 0 { u32::MAX } else { c.pid });
+                if !write_flock(arg, if c.exclusive { F_WRLCK } else { F_RDLCK }, 0, c.start as i64, len,
+                                if c.ofd != 0 { u32::MAX } else { c.pid }) { return err_reply(-14); }
             }
-            None => { drop(locks); write_flock(arg, F_UNLCK, 0, 0, 0, 0); }
+            None => { drop(locks); if !write_flock(arg, F_UNLCK, 0, 0, 0, 0) { return err_reply(-14); } }
         }
         return ok_reply();
     }
@@ -14559,13 +14621,13 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
             if arg > PIPE_RING_SIZE { err_reply(-22) } // EINVAL
             else { val_reply(PIPE_RING_SIZE as u64) }
         }
-        // memfd seals (K1). Only permitted on a memfd inode; F_SEAL_SHRINK is
-        // the only bit enforced (in handle_ftruncate). Other bits are accepted
-        // and stored but not acted on (F_SEAL_WRITE/GROW/SEAL out of scope).
         F_ADD_SEALS => {
             let kind = tbl.fds[fd].kind;
+            if tbl.fds[fd].flags & 3 == 0 { return err_reply(-1); } // EPERM: not open for writing
             let _held = FileRef::new(tbl.fds[fd], tbl.multi); // seals are for ever: never on another file
             drop(tbls);
+            // F_SEAL_WRITE is refused while a shared mapping is or may become writable; none is made until it is set.
+            let _gate = match seal_gate(&kind, arg as u32) { Ok(g) => g, Err(e) => return err_reply(e) };
             if let VnodeKind::TmpFile { idx, .. } = kind {
                 let mut vmos = TMP_VMOS.lock();
                 match vmos[idx].as_mut() {
@@ -14598,6 +14660,80 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
         }
         _ => ok_reply(), // silently ignore unknown fcntl
     }
+}
+
+/// Counted up when [`SEAL_LOCK`] is taken to look for writable mappings and again when the seal is set: odd meanwhile.
+static SEAL_SEQ: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+static SEAL_LOCK: sched::ksync::KRawMutex = sched::ksync::KRawMutex::new();
+
+/// For a shared mapping that may be written: take this before asking for the file's seals, and ask [`seal_seq_is`] in the
+/// address-space hold that maps. If it says no, a file was sealed meanwhile and the mapping must be made anew.
+pub fn seal_seq() -> u32 {
+    loop {
+        let s = SEAL_SEQ.load(atomic::Ordering::SeqCst);
+        if s & 1 == 0 { return s; }
+        SEAL_LOCK.lock();
+        SEAL_LOCK.unlock();
+    }
+}
+
+#[inline]
+pub fn seal_seq_is(s: u32) -> bool { SEAL_SEQ.load(atomic::Ordering::SeqCst) == s }
+
+struct SealGate(bool);
+impl Drop for SealGate {
+    fn drop(&mut self) { if self.0 { SEAL_SEQ.fetch_add(1, atomic::Ordering::SeqCst); SEAL_LOCK.unlock(); } }
+}
+
+/// Before `bits` are added to the seals of `kind`: EBUSY if F_SEAL_WRITE is new and the file has a shared mapping that is
+/// or may become writable, in any process, or a page that a device may still write: a read with O_DIRECT into a mapping
+/// that is gone since. Those end by themselves, so they get as long as on Linux (155 ms), with the gate open meanwhile.
+/// The seal is set while the gate is held.
+fn seal_gate(kind: &VnodeKind, bits: u32) -> Result<SealGate, i32> {
+    if bits & F_SEAL_WRITE == 0 || bits & !F_SEAL_KNOWN != 0 { return Ok(SealGate(false)); }
+    for ms in [5u64, 10, 20, 40, 80, 0] {
+        if let Some(gate) = seal_gate_now(kind)? { return Ok(gate); }
+        if ms == 0 || sched::signal::fatal_signal_pending() { break; }
+        sched::kthread::sleep_ns(ms * 1_000_000);
+    }
+    Err(-16)
+}
+
+/// Has the file (page-cache key `key`, or tmpfs slot `idx` when that is 0) a page pinned for a device?
+fn file_pinned(key: u64, idx: usize) -> bool {
+    if mm::pageref::pinned_total() == 0 { return false; }
+    let (mut f, mut from) = ([0usize; 128], 0u64);
+    loop {
+        let n = if key != 0 { mm::pagecache::frames_from(key, &mut from, &mut f) } else {
+            let vmos = TMP_VMOS.lock();
+            let Some(v) = vmos[idx].as_ref() else { return false };
+            let n = f.len().min(v.pages.len().saturating_sub(from as usize));
+            for (i, p) in f[..n].iter_mut().enumerate() { *p = v.pages[from as usize + i]; }
+            from += n as u64;
+            n
+        };
+        if n == 0 { return false; }
+        if mm::pageref::any_of_pinned(&f[..n]) { return true; }
+    }
+}
+
+/// One try of [`seal_gate`]. `None`: a page is pinned.
+fn seal_gate_now(kind: &VnodeKind) -> Result<Option<SealGate>, i32> {
+    SEAL_LOCK.lock();
+    SEAL_SEQ.fetch_add(1, atomic::Ordering::SeqCst);
+    let gate = SealGate(true);
+    let (seals, key, vmo) = match *kind {
+        VnodeKind::TmpFile { idx, .. } => (Some(memfd_seals_of(idx)), 0, vmo_id_of(idx).map_or(0, |v| v.0)),
+        VnodeKind::MountedFile { port, file_id } => (fscore::fast::seals(port, file_id as u64),
+            fscore::fast::ino_of(port, file_id as u64).and_then(|(sb, ino)| fscore::fast::key_of(sb, ino)).unwrap_or(0), 0),
+        _ => (None, 0, 0),
+    };
+    // No memfd, or no seals may be added, or it has this one: the caller answers.
+    if seals.map_or(true, |s| s & (F_SEAL_SEAL | F_SEAL_WRITE) != 0) || (key == 0 && vmo == 0) { return Ok(Some(gate)); }
+    if sched::aswalk::maywrite(key, vmo) { return Err(-16); }
+    // No mapping is left that a new pin for writing could come from.
+    let idx = if let VnodeKind::TmpFile { idx, .. } = *kind { idx } else { 0 };
+    Ok(if file_pinned(key, idx) { None } else { Some(gate) })
 }
 
 /// Allocate a new fd number pointing at the same vnode as `oldfd`, choosing the

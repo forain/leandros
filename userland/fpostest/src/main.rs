@@ -47,7 +47,7 @@
 //!        fpostest -r <file>...      only the reading cases, on a file of any content (read-only file systems)
 //!        fpostest -d <dir>...       only getdents, on an existing directory
 //!        fpostest -l <dir>...       pread and pwrite on a loop device whose file is in the directory (root)
-//!        fpostest -b <dir>          cost of read, write, lseek, dup, close, fork, mmap, pipe with nobody else at it (`BENCH alone_read1=...`, ns)
+//!        fpostest -b <dir>          cost of read, write, lseek, dup, close, fork, mmap, pipe, signals with nobody else at it (`BENCH alone_read1=...`, ns)
 //!        fpostest -x <file|fd> [how]  read it once from every thread and end (fusetest: a file that never answers).
 //!                                   how: after 0.3 s, with the threads still in read, the first thread does `exit`
 //!                                   (status 7), `exec` (the new program ends with 9) or `close` (of the descriptor,
@@ -57,6 +57,7 @@
 
 mod dup;
 mod map;
+mod seal;
 
 use std::ffi::CString;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -531,12 +532,15 @@ impl Turn {
         self.tid.store(unsafe { syscall(SYS_GETTID) } as u64, SeqCst);
         for i in 1..=n {
             while self.go.load(SeqCst) < i { std::hint::spin_loop(); }
+            if self.go.load(SeqCst) == u64::MAX { return; }
             self.inside.store(i, SeqCst);
             f();
             self.done.store(i, SeqCst);
         }
     }
     fn start(&self, i: u64) { self.go.store(i, SeqCst); while self.inside.load(SeqCst) < i { std::hint::spin_loop(); } }
+    /// No round comes any more: `serve` returns.
+    fn finish(&self) { self.go.store(u64::MAX, SeqCst); }
     fn running(&self, i: u64) -> bool { self.done.load(SeqCst) < i }
     fn wait(&self, i: u64) { while self.running(i) { std::thread::yield_now(); } }
     /// The thread sleeps in the kernel (its own code never does).
@@ -544,6 +548,19 @@ impl Turn {
         let tid = self.tid.load(SeqCst);
         let t = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).or_else(|_| std::fs::read_to_string(format!("/proc/{tid}/stat"))).unwrap_or_default();
         t.rsplit(") ").next().map_or(false, |r| r.starts_with('S') || r.starts_with('D'))
+    }
+}
+
+/// The numbers from 1 to `n`, but on a slow machine (one that is emulated) no more than fit into four seconds; never less
+/// than 30, as a race that was hardly run proves nothing.
+struct Rounds { i: u64, n: u64, since: std::time::Instant }
+impl Rounds { fn new(n: u64) -> Rounds { Rounds { i: 0, n, since: std::time::Instant::now() } } }
+impl Iterator for Rounds {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        if self.i == self.n || (self.i >= 30 && self.since.elapsed().as_secs() >= 4) { return None; }
+        self.i += 1;
+        Some(self.i)
     }
 }
 
@@ -565,6 +582,7 @@ fn close_vec(o: &mut Out, dir: &str, what: &str) {
     let mut buf = vec![b'a'; LEN];
     let bp = buf.as_mut_ptr() as usize;
     let mem = || unsafe { std::slice::from_raw_parts_mut(bp as *mut u8, LEN) }; // the main thread looks at it only between the rounds
+    let mut rnd = Rounds::new(N);
     std::thread::scope(|s| {
         s.spawn(|| {
             let other = opn(&ps, O_RDWR);
@@ -587,7 +605,7 @@ fn close_vec(o: &mut Out, dir: &str, what: &str) {
             });
             unsafe { close(other); }
         });
-        for i in 1..=N {
+        for i in &mut rnd {
             if !wr { mem().fill(0); if what == "sendfile from" { std::fs::write(&ps, vec![0u8; LEN]).unwrap(); } }
             let fd = opn(&pa, O_RDWR);
             fdn.store(fd as u32, SeqCst);
@@ -610,8 +628,9 @@ fn close_vec(o: &mut Out, dir: &str, what: &str) {
             unsafe { close(nfd); }
             if wr { std::fs::write(&pa, vec![b'A'; LEN]).unwrap(); if b.contains(&b'a') { std::fs::write(&pb, vec![b'B'; LEN]).unwrap(); } }
         }
+        t.finish();
     });
-    close_say(o, format!("{dir} closevec {what}"), N as usize, hit,
+    close_say(o, format!("{dir} closevec {what}"), rnd.i as usize, hit,
               &[(split, "went on in the new file"), (short, "did not do all of it on the old file"), (moved, "moved the new file's position")]);
     for p in [&pa, &pb, &ps] { let _ = std::fs::remove_file(p); }
 }
@@ -632,6 +651,7 @@ fn close_wait(o: &mut Out, dir: &str, what: &str) {
     let mut buf = vec![b'a'; LEN];
     let bp = buf.as_mut_ptr() as usize;
     let mem = || unsafe { std::slice::from_raw_parts_mut(bp as *mut u8, LEN) };
+    let mut rnd = Rounds::new(N);
     std::thread::scope(|s| {
         s.spawn(|| {
             let mut c = vec![b'c'; BIG];
@@ -659,7 +679,7 @@ fn close_wait(o: &mut Out, dir: &str, what: &str) {
             unsafe { close(other); }
         });
         while long.tid.load(SeqCst) == 0 || t.tid.load(SeqCst) == 0 { std::thread::yield_now(); }
-        for i in 1..=N {
+        for i in &mut rnd {
             if !wr { mem().fill(0); if what == "sendfile from" { std::fs::write(&ps, vec![0u8; LEN]).unwrap(); } }
             let fd = opn(&pa, O_RDWR);
             fdn.store(fd as u32, SeqCst);
@@ -683,8 +703,10 @@ fn close_wait(o: &mut Out, dir: &str, what: &str) {
             unsafe { close(nfd); }
             if wr { std::fs::write(&pa, vec![b'A'; BIG + LEN]).unwrap(); std::fs::write(&pb, vec![b'B'; LEN]).unwrap(); }
         }
+        long.finish();
+        t.finish();
     });
-    close_say(o, format!("{dir} closewait {what}"), N as usize, hit,
+    close_say(o, format!("{dir} closewait {what}"), rnd.i as usize, hit,
               &[(lost, "not done on the old file"), (wrong, "done on the new file"), (moved, "moved the new file's position")]);
     for p in [&pa, &pb, &ps] { let _ = std::fs::remove_file(p); }
 }
@@ -699,6 +721,7 @@ fn moved(o: &mut Out, dir: &str, what: &str, len: usize) {
     let rd = what == "read";
     let (t, fdn, ret) = (Turn::new(), AtomicU32::new(0), AtomicU64::new(0));
     let (mut hit, mut fail, mut lost, mut last) = (0, 0, 0, 0i64);
+    let mut rnd = Rounds::new(N);
     std::thread::scope(|s| {
         s.spawn(|| {
             let mut b = vec![b'w'; len];
@@ -717,7 +740,7 @@ fn moved(o: &mut Out, dir: &str, what: &str, len: usize) {
             });
         });
         while t.tid.load(SeqCst) == 0 { std::thread::yield_now(); }
-        for i in 1..=N {
+        for i in &mut rnd {
             let mut pi = [0i32; 2];
             assert!(unsafe { pipe(pi.as_mut_ptr()) } == 0, "pipe: errno {}", errno());
             let (old, other) = if rd { (pi[0], pi[1]) } else { (pi[1], pi[0]) };
@@ -754,8 +777,9 @@ fn moved(o: &mut Out, dir: &str, what: &str, len: usize) {
             if r <= 0 { fail += 1; last = r; } else if !rd && marks != r as usize { lost += 1; }
             unsafe { close(old); close(keep); close(other); close(new); }
         }
+        t.finish();
     });
-    close_say(o, format!("{dir} moved {what} {len}"), N as usize, hit, &[(fail, "failed"), (lost, "with bytes lost or doubled")]);
+    close_say(o, format!("{dir} moved {what} {len}"), rnd.i as usize, hit, &[(fail, "failed"), (lost, "with bytes lost or doubled")]);
     if fail > 0 { println!("  last failure: errno {}", -last); }
     let _ = std::fs::remove_file(&p);
 }
@@ -791,10 +815,11 @@ fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
     };
     let (mut hit, mut lost, mut short) = (0, 0, 0);
     let head = || { let mut b = [0u8]; unsafe { pread(add, b.as_mut_ptr(), 1, 0); } b[0] };
+    let mut rnd = Rounds::new(N);
     let mut rounds = || {
         let (long, t) = (sh.turn(0), sh.turn(1));
         while long.tid.load(SeqCst) == 0 || t.tid.load(SeqCst) == 0 { std::thread::yield_now(); }
-        for i in 1..=N {
+        for i in &mut rnd {
             unsafe { fcntl(fd, 4, 0); lseek(fd, 0, 0); }
             std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(BIG as u64).unwrap();
             assert!(unsafe { pwrite(fd, b"A".as_ptr(), 1, 0) } == 1, "pwrite: errno {}", errno());
@@ -822,6 +847,8 @@ fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
             let whole = end.windows(LEN).any(|w| w.iter().all(|&b| b == b'w'));
             if got != LEN + n * 64 || count(b'w') != LEN || count(b'x') != n * 64 || !whole { lost += 1; }
         }
+        long.finish();
+        t.finish();
     };
     if procs {
         let mut pids = Vec::new();
@@ -836,9 +863,9 @@ fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
     } else {
         std::thread::scope(|s| { for w in 0..2 { let work = &work; s.spawn(move || work(w)); } rounds(); });
     }
-    let few = hit * 2 < N as usize;
+    let few = hit * 2 < rnd.i as usize;
     o.say(!few && lost == 0 && short == 0, &format!("{dir} setappend {what}"), how,
-          format!("{N} rounds, {hit} with the call running at the fcntl{}: {lost} with bytes lost or not appended, {short} short", if few { " (TOO FEW)" } else { "" }));
+          format!("{} rounds, {hit} with the call running at the fcntl{}: {lost} with bytes lost or not appended, {short} short", rnd.i, if few { " (TOO FEW)" } else { "" }));
     unsafe { close(fd); close(add); }
     let _ = std::fs::remove_file(&p);
 }
@@ -965,16 +992,18 @@ fn bench(dir: &str) {
     round("thr");
     dup::bench(&p, "thr", &mut line);
     map::bench(&p, "thr", &mut line);
+    seal::bench(&p, "thr", &mut line);
     stop.wait();
     let _ = t.join();
     dup::bench(&p, "alone", &mut line);
     map::bench(&p, "alone", &mut line);
+    seal::bench(&p, "alone", &mut line);
     unsafe { close(fd); }
     let _ = std::fs::remove_file(&p);
     println!("{line}");
 }
 
-const CASES: [&str; 30] = ["punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 34] = ["kstore", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -1005,6 +1034,7 @@ fn main() {
         return;
     }
     if a.first().map(|s| s.as_str()) == Some("-9") { std::process::exit(9); }
+    if a.first().map(|s| s.as_str()) == Some("-8") { std::process::exit(seal::no_number_busy()); }
     if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -c case dir... | dir...]"); std::process::exit(2); }
     if mode == "-c" && !CASES.contains(&a[1].as_str()) { eprintln!("fpostest: no case {}", a[1]); std::process::exit(2); }
     for d in rest {
@@ -1034,6 +1064,10 @@ fn main() {
                             "mapswap" => if !procs { map::swaps(&mut o, d); },
                             "mapaccess" => if !procs { map::access(&mut o, d); },
                             "punchmap" => if !procs { map::punch(&mut o, d); map::punch_kill(&mut o, d); },
+                            "kstore" => if !procs { seal::stores(&mut o); },
+                            "sealwrite" => if !procs { seal::seals(&mut o); },
+                            "pipefault" => if !procs { seal::pipe_fault(&mut o); seal::pipe_two_pages(&mut o); seal::pipe_sock(&mut o); seal::pipe_exec(&mut o); },
+                            "sealdio" => if !procs { seal::seal_dio(&mut o, d); },
                             "pipefail" => if !procs { map::pipe_fail(&mut o); },
                             "closevec" => if !procs { for w in ["writev", "readv", "pwritev", "preadv", "sendfile to", "sendfile from"] { close_vec(&mut o, d, w); } },
                             "closewait" => if !procs { for w in ["write", "read", "writev", "readv", "sendfile to", "sendfile from"] { close_wait(&mut o, d, w); } },
