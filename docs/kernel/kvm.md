@@ -87,9 +87,11 @@ The x86 backend (`kernel/src/kvm/x86/`, world switch in `arch/x86_64/src/kvm/{sv
 
 Values of the guest and the VMM that the host loads into registers are checked first: an FP image (`KVM_SET_XSAVE`, `KVM_SET_FPU`) must have an MXCSR and an XSTATE_BV this CPU can load; the `SPEC_CTRL` and `PRED_CMD` bits are those the host CPU has, whatever `KVM_SET_CPUID2` says; `TSC_AUX` keeps 32 bits. XCR0 (`XSETBV` and `KVM_SET_XCRS`) may hold only components the host itself has enabled, and `XSETBV` works at CPL 0 only.
 
+DR0-3, which VMRUN does not switch, are intercepted: the first access opens them for one entry, and they are loaded for every entry while DR7 has a breakpoint enabled. `RDPMC` is `#GP` (the PMU is the host's) and `INVLPGA` is `#UD`.
+
 A REP string instruction on a device inside the kernel (LAPIC page, ioeventfd) goes back to the run loop after 64 device accesses, reads and writes together (one more if the 64th was the read of a `MOVS` or `OUTS`), and after 1024 iterations on RAM. The registers then stand between two iterations. So the longest work between two checks for a signal does not depend on the guest's count (`emul::KernelBudget`).
 
-Guest tests: `kvmtest hostregs`, `xsetbvcpl`, `repdev`.
+Guest tests: `kvmtest hostregs`, `hostinsn`, `drswitch`, `xsetbvcpl`, `repdev`.
 
 ### Trust model
 

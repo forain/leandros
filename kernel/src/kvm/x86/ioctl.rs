@@ -224,13 +224,18 @@ pub fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> {
         KVM_GET_CPUID2 => cpuid_out(arg, &st.cpuid),
         KVM_GET_DEBUGREGS => {
             let s = &st.vmcb().save;
-            wr(arg, &KvmDebugregs { db: st.dr, dr6: s.dr6, dr7: s.dr7, flags: 0, reserved: [0; 9] })
+            wr(arg, &KvmDebugregs { db: st.hw.0.dr, dr6: s.dr6, dr7: s.dr7, flags: 0, reserved: [0; 9] })
         }
         KVM_SET_DEBUGREGS => match rd::<KvmDebugregs>(arg) {
-            Ok(d) => { st.dr = d.db; let s = &mut st.vmcb().save; s.dr6 = d.dr6; s.dr7 = d.dr7; 0 }
+            Ok(d) => {
+                if d.flags != 0 || d.dr6 >> 32 != 0 || d.dr7 >> 32 != 0 { return Some(-EINVAL); }
+                st.hw.0.dr = d.db; let s = &mut st.vmcb().save; s.dr6 = d.dr6; s.dr7 = d.dr7; 0 }
             Err(e) => e,
         },
         KVM_GET_VCPU_EVENTS => {
+            // NMIs the in-kernel LAPIC holds are part of the state userspace saves.
+            let queued = apic::with(&v.vm, v.id as usize, |l| { let mut k = 0; while l.take_nmi() { k += 1; } k }).unwrap_or(0);
+            st.nmi_pending = (st.nmi_pending + queued).min(2);
             let mut e = st.ev;
             let c = &st.vmcb().control;
             e.interrupt.shadow = (c.int_state & 1) as u8;
@@ -242,10 +247,15 @@ pub fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> {
         KVM_SET_VCPU_EVENTS => match rd::<KvmVcpuEvents>(arg) {
             Ok(e) => {
                 if e.flags & !(KVM_VCPUEVENT_VALID_NMI_PENDING | KVM_VCPUEVENT_VALID_SIPI_VECTOR | KVM_VCPUEVENT_VALID_SHADOW) != 0 { return Some(-EINVAL); }
+                // Vectors above 31 and the NMI are no exceptions: VMRUN refuses them.
+                if e.exception.injected != 0 && (e.exception.nr > 31 || e.exception.nr == 2) { return Some(-EINVAL); }
                 st.ev.exception = e.exception;
                 st.ev.interrupt = e.interrupt;
                 st.ev.nmi.injected = e.nmi.injected;
-                if e.flags & KVM_VCPUEVENT_VALID_NMI_PENDING != 0 { st.nmi_pending = e.nmi.pending as u32; }
+                if e.flags & KVM_VCPUEVENT_VALID_NMI_PENDING != 0 {
+                    st.nmi_pending = (e.nmi.pending != 0) as u32;
+                    apic::with(&v.vm, v.id as usize, |l| while l.take_nmi() {});
+                }
                 st.nmi_masked = e.nmi.masked != 0;
                 if e.flags & KVM_VCPUEVENT_VALID_SHADOW != 0 {
                     let c = &mut st.vmcb().control;

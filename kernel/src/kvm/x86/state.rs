@@ -53,7 +53,8 @@ pub struct XState {
     pub efer: u64,
     pub apic_base: u64,
     pub xcr0: u64,
-    pub dr: [u64; 4],
+    /// The debug register intercepts are off for the next entry (the guest accessed one): DR0-3 are read back after it.
+    pub dr_open: bool,
     pub tsc_khz: u32,
     /// IA32_TSC_ADJUST (the TSC offset itself lives in the VMCB).
     pub tsc_adjust: u64,
@@ -148,7 +149,7 @@ impl XState {
         let hw = svm::HwVcpu::new(vmcb.va(), vmcb.pa as u64, ((vm.id as u64) << 8) | 1);
         let mut st = Box::new(XState {
             vmcb, iopm, msrpm, fp_guest, fp_host, hw: Hw(hw), cpuid: Vec::new(), msrs: MsrFile::new(&HostMsrs::default()),
-            mf: MsrFeatures::default(), efer: 0, apic_base: 0xfee0_0900 | if id == 0 { 0 } else { 0 }, xcr0: 1, dr: [0; 4],
+            mf: MsrFeatures::default(), efer: 0, apic_base: 0xfee0_0900 | if id == 0 { 0 } else { 0 }, xcr0: 1, dr_open: false,
             tsc_khz: 0, tsc_adjust: 0, pv_time: 0, pv_ver: 0, pv_stamp: 0, pv_gen: 0, pv_dirty: false, guest_stopped: false, wall_gpa: 0, wall_dirty: false, ev: KvmVcpuEvents::default(), nmi_pending: 0, nmi_masked: false, irq_pending: None,
             pending: Pending::None, mce_cap: msr::MCG_CTL_P | msr::DEFAULT_MCE_BANKS, unknown_msr_logged: 0, invalid_logged: 0, emul_logged: 0,
             mp_state: KVM_MP_STATE_RUNNABLE, fault_once: false, nrips: true, id, halted: false, eoi_exit: None,
@@ -195,7 +196,8 @@ impl XState {
         c.tsc_offset = tsc_offset;
         c.intercepts[vmcb::W_EXC] = (1 << 1) | (1 << 17) | (1 << 18); // #DB #AC #MC
         c.intercepts[vmcb::W3] = w3::INTR | w3::NMI | w3::CPUID | w3::HLT | w3::IOIO_PROT | w3::MSR_PROT | w3::SHUTDOWN
-            | w3::INVD | w3::PAUSE;
+            | w3::INVD | w3::PAUSE | w3::RDPMC | w3::INVLPGA;
+        c.intercepts[vmcb::W_DR] = !0;
         c.intercepts[vmcb::W4] = w4::VMRUN | w4::VMMCALL | w4::VMLOAD | w4::VMSAVE | w4::STGI | w4::CLGI | w4::SKINIT
             | w4::XSETBV | w4::WBINVD | w4::MONITOR | w4::MWAIT | w4::MWAIT_COND | w4::RDPRU;
         // A guest must never MONITOR/MWAIT on host hardware (cpuidle L6a): both intercepts stay on.
@@ -228,6 +230,8 @@ impl XState {
         self.hw.0.virt_ssbd = false;
         self.spec_passthrough(false);
         self.hw.0.tsc_aux = 0;
+        self.hw.0.dr = [0; 4];
+        self.dr_open = false;
         self.hw.0.flush = true;
         self.ev = KvmVcpuEvents::default();
         self.nmi_pending = 0;
@@ -459,6 +463,8 @@ impl XState {
 
     // ---- events ------------------------------------------------------------------------------
     pub fn queue_exception(&mut self, nr: u8, err: Option<u32>) {
+        // Real mode has no error codes (Linux clears it at injection too).
+        let err = err.filter(|_| self.vmcb().save.cr0 & 1 != 0);
         self.ev.exception.injected = 1;
         self.ev.exception.nr = nr;
         self.ev.exception.has_error_code = err.is_some() as u8;

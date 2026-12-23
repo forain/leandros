@@ -115,6 +115,53 @@ global_asm!(r#"
 .section .rodata
 .balign 16
 .code16
+// drswitch: report DR0, load DR0 with ebx, stop; again report DR0
+.globl g_dr_s
+g_dr_s:
+  mov %dr0, %eax
+  mov %eax, (%di)
+  mov %ebx, %dr0
+  mov $0x80, %dx
+  out %al, %dx
+  mov %dr0, %eax
+  mov %eax, 4(%di)
+  out %al, %dx
+  jmp g_dr_s
+.globl g_dr_e
+g_dr_e:
+// hostregs: RDPMC and INVLPGA raise #GP and #UD; the handler (one for each vector, at 0x3000 and 0x3100) counts and skips
+// the instruction (2 or 3 bytes)
+.globl g_hostregs_s
+g_hostregs_s:
+  xor %ecx, %ecx
+  xor %eax, %eax
+  rdpmc
+  .byte 0x0f, 0x01, 0xdf
+  mov $0x80, %dx
+  out %al, %dx
+  hlt
+.globl g_hostregs_e
+g_hostregs_e:
+.globl g_skip2_s
+g_skip2_s:
+  push %bp
+  mov %sp, %bp
+  addw $2, 2(%bp)
+  pop %bp
+  incw 0x2000
+  iretw
+.globl g_skip2_e
+g_skip2_e:
+.globl g_skip3_s
+g_skip3_s:
+  push %bp
+  mov %sp, %bp
+  addw $3, 2(%bp)
+  pop %bp
+  incw 0x2002
+  iretw
+.globl g_skip3_e
+g_skip3_e:
 .globl g_basic_s
 g_basic_s:
   mov $0x1234, %ax
@@ -585,6 +632,7 @@ g_la_e:
 "#, options(att_syntax));
 
 extern "C" {
+    static g_dr_s: u8; static g_dr_e: u8; static g_hostregs_s: u8; static g_hostregs_e: u8; static g_skip2_s: u8; static g_skip2_e: u8; static g_skip3_s: u8; static g_skip3_e: u8;
     static g_basic_s: u8; static g_basic_e: u8; static g_cpuid_s: u8; static g_cpuid_e: u8; static g_pio_s: u8; static g_pio_e: u8;
     static g_hlt_s: u8; static g_hlt_e: u8; static g_irq_s: u8; static g_irq_e: u8; static g_h20_s: u8; static g_h20_e: u8;
     static g_h02_s: u8; static g_h02_e: u8; static g_smp_s: u8; static g_smp_e: u8; static g_spin_s: u8; static g_spin_e: u8;
@@ -1154,6 +1202,56 @@ extern "C" fn unmap_thread(_a: *mut c_void) -> *mut c_void {
     unsafe { usleep(80_000); munmap(UNMAP_TARGET.0 as *mut c_void, UNMAP_TARGET.1); }
     null_mut()
 }
+/// RDPMC and INVLPGA, and event vectors VMRUN refuses.
+unsafe fn ph_hostinsn() -> bool {
+    let n = b"hostinsn";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(x) = setup_x(n, kvm, code!(g_hostregs_s, g_hostregs_e)) else { return false };
+    let mut ev: Events = core::mem::zeroed();
+    ev.exc[0] = 1; ev.exc[1] = 40;
+    if ioctl(x.vcpu, KVM_SET_VCPU_EVENTS, &ev as *const Events) != -1 || errno() != EINVAL_ { return fail(n, b"SET_VCPU_EVENTS with exception vector 40 (want EINVAL)", errno() as u64); }
+    for (vec, at, code) in [(13usize, 0x3000usize, code!(g_skip2_s, g_skip2_e)), (6, 0x3100, code!(g_skip3_s, g_skip3_e))] {
+        core::ptr::copy_nonoverlapping(code.as_ptr(), x.ram.add(at), code.len());
+        (x.ram.add(vec * 4) as *mut u32).write_volatile(at as u32); // IVT: 0000:at
+    }
+    if !expect_io(n, &x, b"RDPMC/INVLPGA guest", 0x80, true, 1) { return false; }
+    if mem16(&x, 0x2000) != 1 { return fail(n, b"RDPMC did not raise #GP, count", mem16(&x, 0x2000) as u64); }
+    if mem16(&x, 0x2002) != 1 { return fail(n, b"INVLPGA did not raise #UD, count", mem16(&x, 0x2002) as u64); }
+    pass(n, b"RDPMC = #GP, INVLPGA = #UD, exception vector 40 refused")
+}
+
+/// DR0-3 are not switched by VMRUN: two vCPUs on one thread must each keep their own.
+unsafe fn ph_drswitch() -> bool {
+    let n = b"drswitch";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(a) = setup_x(n, kvm, code!(g_dr_s, g_dr_e)) else { return false };
+    let Some((vcpu, run)) = new_vcpu(n, a.vm, kvm, 1) else { return false };
+    let b = X { kvm, vm: a.vm, vcpu, run, ram: a.ram };
+    if !real_regs(&b, CODE) { return fail(n, b"regs errno", errno() as u64); }
+    for (x, v, at) in [(&a, 0x1111_1111u64, 0x2000u64), (&b, 0x2222_2222, 0x2010)] {
+        let mut r = get_regs(x); r.rbx = v; r.rdi = at;
+        if ioctl(x.vcpu, KVM_SET_REGS, &r as *const Regs) != 0 { return fail(n, b"SET_REGS errno", errno() as u64); }
+    }
+    let both = |step: &[u8]| expect_io(n, &a, step, 0x80, true, 1) && expect_io(n, &b, step, 0x80, true, 1);
+    if !both(b"first read") { return false; }
+    if mem32(&b, 0x2010) != 0 { return fail(n, b"vCPU 1 sees another vCPU's DR0", mem32(&b, 0x2010) as u64); }
+    for _ in 0..8 {
+        if !both(b"second read") { return false; }
+        if mem32(&a, 0x2004) != 0x1111_1111 || mem32(&b, 0x2014) != 0x2222_2222 { return fail(n, b"DR0 of vCPU 0 / 1 after a switch", (mem32(&a, 0x2004) as u64) << 32 | mem32(&b, 0x2014) as u64); }
+        if !both(b"write") { return false; }
+    }
+    let mut d: DbgRegs = core::mem::zeroed();
+    ioctl(a.vcpu, KVM_GET_DEBUGREGS, &mut d as *mut DbgRegs);
+    if d.db[0] != 0x1111_1111 { return fail(n, b"GET_DEBUGREGS after the guest's write", d.db[0]); }
+    d.db[0] = 0x3333_3333;
+    if ioctl(a.vcpu, KVM_SET_DEBUGREGS, &d as *const DbgRegs) != 0 { return fail(n, b"SET_DEBUGREGS errno", errno() as u64); }
+    if !both(b"after SET_DEBUGREGS") { return false; }
+    if mem32(&a, 0x2004) != 0x3333_3333 { return fail(n, b"guest reads the DR0 userspace set", mem32(&a, 0x2004) as u64); }
+    pass(n, b"DR0-3 belong to the vCPU: kept across switches between two vCPUs, not visible to the other, in step with GET/SET_DEBUGREGS")
+}
+
 unsafe fn ph_unmapmid() -> bool {
     let n = b"unmapmid";
     let kvm = open_kvm();
@@ -1995,12 +2093,12 @@ unsafe fn ph_repdev() -> bool {
     pass(n, b"a signal ends KVM_RUN in REP STOS/MOVS on the LAPIC page and REP OUTS to an ioeventfd with 2^36 iterations, registers consistent")
 }
 
-pub const PHASES: [(&[u8], unsafe fn() -> bool); 36] = [
+pub const PHASES: [(&[u8], unsafe fn() -> bool); 38] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"cpuid", ph_cpuid), (b"msrlist", ph_msrlist), (b"regs", ph_regs), (b"realmode", ph_realmode),
     (b"longmode", ph_longmode), (b"pio", ph_pio), (b"hlt", ph_hlt), (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"irqwin", ph_irqwin),
     (b"nmi", ph_nmi), (b"smp", ph_smp), (b"memslot", ph_memslot), (b"rofault", ph_rofault), (b"dirtylog", ph_dirtylog), (b"unmapmid", ph_unmapmid),
     (b"forkvm", ph_forkvm), (b"kvmclock", ph_kvmclock), (b"tsc", ph_tsc), (b"tscadj", ph_tscadj), (b"xsave", ph_xsave), (b"kicklat", ph_kicklat),
     (b"lapic", ph_lapic), (b"x2apic", ph_x2apic), (b"tscdeadline", ph_tscdeadline), (b"ipi", ph_ipi), (b"msi", ph_msi), (b"irqfd", ph_irqfd), (b"ioapiceoi", ph_ioapiceoi), (b"splitreplay", ph_splitreplay),
-    (b"specctrl", ph_specctrl), (b"hostregs", ph_hostregs), (b"xsetbvcpl", ph_xsetbvcpl), (b"repdev", ph_repdev),
+    (b"specctrl", ph_specctrl), (b"hostinsn", ph_hostinsn), (b"drswitch", ph_drswitch), (b"hostregs", ph_hostregs), (b"xsetbvcpl", ph_xsetbvcpl), (b"repdev", ph_repdev),
 ];
 

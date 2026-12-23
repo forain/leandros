@@ -50,11 +50,16 @@ pub struct HwVcpu {
     /// Ask for a TLB flush of this vCPU's ASID on the next entry (NPT change, flush protocol).
     pub flush: bool,
     pub asid: AsidSlot,
+    /// Guest DR0-3. VMRUN switches only DR6 and DR7: `dr_load` writes these four before the entry, `dr_save` reads them
+    /// back after the exit (the run loop lets the guest access debug registers for that entry).
+    pub dr: [u64; 4],
+    pub dr_load: bool,
+    pub dr_save: bool,
 }
 impl HwVcpu {
     pub fn new(vmcb: *mut u8, vmcb_pa: u64, vm_id: u64) -> HwVcpu {
         HwVcpu { vmcb, vmcb_pa, vm_id, gpr: [0; 14], xcr0: 0, switch_tsc_aux: false, tsc_aux: 0, spec_ctrl: 0, spec_pass: false, virt_ssbd: false, flush: false,
-                 asid: AsidSlot::default() }
+                 asid: AsidSlot::default(), dr: [0; 4], dr_load: false, dr_save: false }
     }
 }
 
