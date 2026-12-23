@@ -23,7 +23,7 @@ impl Host for ClockHost {
     fn redirect(&self, _walked: &[u8], _to: &[u8]) {}
 }
 
-fn fm(v: &IView) -> xattr::FileMeta { xattr::FileMeta { mode: v.attr.mode as u16, uid: v.attr.uid, gid: v.attr.gid } }
+pub(super) fn fm(v: &IView) -> xattr::FileMeta { xattr::FileMeta { mode: v.attr.mode as u16, uid: v.attr.uid, gid: v.attr.gid } }
 
 impl Serve {
     fn fin(&self, host: &dyn Host, r: Result<i64, Wr>) -> Message {

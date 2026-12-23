@@ -88,6 +88,9 @@ use leandros_libc::syscall::{syscall2, syscall3, syscall4, syscall5};
 #[cfg(target_arch = "aarch64")] const SYS_FCHOWNAT:   usize = 54;
 #[cfg(target_arch = "x86_64")]  const SYS_FCHOWNAT:   usize = 260;
 
+#[cfg(target_arch = "aarch64")] const SYS_FCHOWN:     usize = 55;
+#[cfg(target_arch = "x86_64")]  const SYS_FCHOWN:     usize = 93;
+
 const AT_SYMLINK_NOFOLLOW: usize = 0x100;
 const UTIME_NOW:  i64 = (1 << 30) - 1;
 const UTIME_OMIT: i64 = (1 << 30) - 2;
@@ -160,6 +163,9 @@ unsafe fn raw_getgroups(out: &mut [u32; 32]) -> isize {
 }
 unsafe fn raw_lchown(path: *const u8, uid: u32, gid: u32) -> isize {
     xret(syscall5(SYS_FCHOWNAT, AT_FDCWD as usize, path as usize, uid as usize, gid as usize, AT_SYMLINK_NOFOLLOW))
+}
+unsafe fn raw_fchown(fd: i32, uid: u32, gid: u32) -> isize {
+    xret(syscall3(SYS_FCHOWN, fd as usize, uid as usize, gid as usize) as isize)
 }
 unsafe fn raw_lstat(path: *const u8, buf: *mut u8) -> isize {
     xret(syscall4(SYS_NEWFSTATAT, AT_FDCWD as usize, path as usize, buf as usize, AT_SYMLINK_NOFOLLOW))
@@ -392,7 +398,7 @@ unsafe fn teardown(root: &[u8]) {
               b"/sticky/rootfile\0", b"/sticky/otherfile\0", b"/sticky/mine\0", b"/sticky/mine2\0",
               b"/sticky/renamed\0", b"/home/f\0", b"/home/l\0", b"/home/g\0", b"/home/s\0",
               b"/open777/f\0", b"/open777/g\0", b"/open777/l\0", b"/open777/sock\0",
-              b"/open777/sock600\0", b"/rootfile\0", b"/ownfile\0",
+              b"/open777/sock600\0", b"/open777/ff\0", b"/rootfile\0", b"/ownfile\0",
               b"/grpdir/f\0", b"/grpfile\0", b"/rw666\0", b"/ownlink\0",
               b"/exe644\0", b"/exe755\0", b"/exe700\0",
               b"/dacl/sub/subsub/f\0", b"/dacl/sub/f\0", b"/dacl/f\0"] {
@@ -863,6 +869,38 @@ unsafe fn case_utimens(root: &[u8]) -> bool {
     ok
 }
 
+/// "/proc/self/fd/<n>\0".
+fn fd_link(n: i32) -> [u8; 32] {
+    let mut p = [0u8; 32];
+    p[..14].copy_from_slice(b"/proc/self/fd/");
+    let (mut t, mut i, mut v) = ([0u8; 10], 10, n as u32);
+    loop { i -= 1; t[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+    p[14..14 + 10 - i].copy_from_slice(&t[i..]);
+    p
+}
+
+/// As uid 1000: the read end of root's pipe and of root's 0644 FIFO opens again for reading only (the pipe not at all, it is
+/// 0600); the pipe that root gave to uid 1000 opens both ways. The descriptors are inherited, see `PIPES`.
+static mut PIPES: [i32; 3] = [-1; 3];
+unsafe fn case_pipe_reopen(_root: &[u8]) -> bool {
+    let [theirs, fifo, given] = PIPES;
+    let mut ok = true;
+    let mut again = |fd: i32, how: i32, tag: &[u8], want: i32| {
+        let f = open(fd_link(fd).as_ptr(), how | O_NONBLOCK, 0);
+        let good = if want == 0 { f >= 0 } else { fails_with(f as isize, want) };
+        ok &= step(good, tag);
+        if f >= 0 { close(f); }
+    };
+    again(theirs, O_WRONLY, b"write end of another's pipe is EACCES", EACCES);
+    again(theirs, O_RDWR, b"both ends of another's pipe is EACCES", EACCES);
+    again(theirs, O_RDONLY, b"read end of another's pipe is EACCES", EACCES);
+    again(fifo, O_WRONLY, b"write end of a 0644 FIFO is EACCES", EACCES);
+    again(fifo, O_RDONLY, b"read end of a 0644 FIFO", 0);
+    again(given, O_WRONLY, b"write end of a pipe given to the user", 0);
+    again(given, O_RDONLY, b"read end of a pipe given to the user", 0);
+    ok
+}
+
 /// Root may set explicit times on anything.
 unsafe fn case_utimens_root(root: &[u8]) -> bool {
     let times: [i64; 4] = [10_000_000, 1, 11_000_000, 2];
@@ -1035,6 +1073,23 @@ unsafe fn run_matrix(root: &[u8], tag: &[u8], with_sockets: bool, with_exec: boo
         } else if !report(core::slice::from_raw_parts(named(b"exec_setup"), 10 + tag.len()), false) {
             failures += 1;
         }
+    }
+
+    {
+        let (mut a, mut b) = ([-1i32; 2], [-1i32; 2]);
+        let path = p!(root, b"/open777/ff\0");
+        let made = pipe(a.as_mut_ptr()) == 0 && pipe(b.as_mut_ptr()) == 0 && raw_mknod(path.as_ptr(), S_IFIFO | 0o644) == 0;
+        let rd = open(path.as_ptr(), O_RDONLY | O_NONBLOCK, 0);
+        let mut st = [0u8; STAT_SIZE];
+        let given = raw_fchown(b[0], UID_USER, UID_USER) == 0
+            && raw_stat(fd_link(b[1]).as_ptr(), st.as_mut_ptr()) == 0
+            && st[STAT_UID_OFF..STAT_UID_OFF + 4] == UID_USER.to_le_bytes();
+        if !report(core::slice::from_raw_parts(named(b"pipe_fchown"), 11 + tag.len()), given) { failures += 1; }
+        PIPES = [a[0], rd, b[0]];
+        if made && rd >= 0 { case!(b"pipe_reopen_asks_mode", UID_USER, case_pipe_reopen); }
+        else if !report(core::slice::from_raw_parts(named(b"pipe_reopen_asks_mode"), 21 + tag.len()), false) { failures += 1; }
+        for f in [a[0], a[1], b[0], b[1], rd] { if f >= 0 { close(f); } }
+        unlink(path.as_ptr());
     }
 
     case!(b"utimens_rules", UID_USER, case_utimens);

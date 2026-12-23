@@ -2780,13 +2780,23 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32) -> Resu
         // end the original was. O_RDWR keeps the original's end. The new end's
         // reference is taken here, while `fd` still names the pipe; it is the
         // caller's to give back when the open fails after all.
-        VnodeKind::Pipe { .. } => with_tbl(sched::tgid_of(target), |t| {
-            let Some(FdEntry { kind: VnodeKind::Pipe { ring, is_write, wsnap, .. }, .. }) = t.fds.get(fd).copied() else { return Err(-2) };
-            let w = match flags & 0x3 { O_WRONLY => true, O_RDWR => is_write, _ => false };
-            let k = VnodeKind::Pipe { ring, is_write: w, rdwr: false, wsnap };
-            pipe_ref_inc(&k);
-            Ok(k)
-        }).unwrap_or(Err(-2)),
+        // The end that the descriptor has gives no right to the other one: the
+        // pipe's or FIFO's own mode is asked, as for any open. That may take
+        // the locks of its file system, so it comes before the table's lock,
+        // and the pipe must still be the same one after it.
+        VnodeKind::Pipe { ring: asked, .. } => {
+            let who = ring_ident(asked);
+            let want = match flags & 0x3 { O_WRONLY => xattr::MAY_WRITE, 0 => xattr::MAY_READ, _ => xattr::MAY_READ | xattr::MAY_WRITE };
+            if flags & O_PATH == 0 && !ring_may(pid, &who, want) { return Err(-13); } // EACCES
+            with_tbl(sched::tgid_of(target), |t| {
+                let Some(FdEntry { kind: VnodeKind::Pipe { ring, is_write, wsnap, .. }, .. }) = t.fds.get(fd).copied() else { return Err(-2) };
+                if ring != asked || ring_ident(ring) != who { return Err(-2); }
+                let w = match flags & 0x3 { O_WRONLY => true, O_RDWR => is_write, _ => false };
+                let k = VnodeKind::Pipe { ring, is_write: w, rdwr: false, wsnap };
+                pipe_ref_inc(&k);
+                Ok(k)
+            }).unwrap_or(Err(-2))
+        }
         // A file on a mounted filesystem: reopen by the path the owning
         // server reports for it, through the ordinary forwarded open, so the
         // new description has a fresh offset and the new flags.
@@ -4182,6 +4192,9 @@ struct PipeRing {
     w_opens:     u32,
     /// Absolute path the named FIFO was first opened through (NUL-terminated); empty for an anonymous pipe.
     fifo_path:   alloc::vec::Vec<u8>,
+    /// Owner, group and permission bits. A pipe's own (its creator, 0600, changed by fchown and fchmod); for a FIFO those of
+    /// its inode at the last open, asked only once the inode is gone.
+    meta:        xattr::FileMeta,
 }
 
 impl PipeRing {
@@ -4193,6 +4206,7 @@ impl PipeRing {
             seq: 0,
             reserved: 0,
             fifo: 0, fifo_port: 0, r_opens: 0, w_opens: 0, fifo_path: alloc::vec::Vec::new(),
+            meta: xattr::FileMeta { mode: 0o600, uid: 0, gid: 0 },
         }
     }
 
@@ -4257,6 +4271,31 @@ impl PipeRing {
 
 static PIPE_RINGS: sched::lockwatch::TrackedMutex<alloc::vec::Vec<PipeRing>> =
     sched::lockwatch::TrackedMutex::new(sched::lockwatch::L_PIPE_RINGS, alloc::vec::Vec::new());
+
+/// Which pipe a ring is, and what its inode says: (FIFO key, its mount, (mode, owner, group)).
+type RingIdent = (u64, u32, (u16, u32, u32));
+fn ring_ident(ring: usize) -> RingIdent {
+    let rings = PIPE_RINGS.lock();
+    let r = &rings[ring];
+    (r.fifo, r.fifo_port, (r.meta.mode, r.meta.uid, r.meta.gid))
+}
+
+/// May `pid` open the pipe or FIFO `who` with the rights `want`? A FIFO is asked by its inode, with the mode and ACL it has now.
+fn ring_may(pid: u32, who: &RingIdent, want: u8) -> bool {
+    let (fifo, port, (mode, uid, gid)) = *who;
+    let cred = cred_of(pid);
+    if fifo != 0 {
+        let id = fifo & !(1 << 63);
+        if port == TMPFS_SB {
+            let tmp = TMP_FILES.lock();
+            let i = tmp.iter().position(|e| e.in_use() && e.is_fifo && e.serial == id);
+            if let Some(i) = i { return tmp_may(&tmp, i, &cred, want); }
+        } else if let Some(ok) = fscore::serve::get(port).and_then(|sv| sv.fifo_may(&FSCORE_HOST, id, want, pid)) {
+            return ok;
+        }
+    }
+    xattr::may_access(&xattr::FileMeta { mode, uid, gid }, &cred, None, want)
+}
 
 /// Bump the reader/writer refcount for a pipe endpoint when an fd referring to
 /// it is duplicated (dup, dup2, fork inheritance). No-op for non-pipe fds.
@@ -11430,7 +11469,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
     // A mapped tmpfs file that O_TRUNC emptied (its VMO id): every mapping
     // drops its pages after the open, with no VFS lock held.
     let mut trunc_zap: Option<u64> = None;
-    let mut fifo_ino: Option<u64> = None;
+    let mut fifo_ino: Option<(u64, xattr::FileMeta)> = None;
     let mut fifo_pending: Option<FifoWait> = None;
     // /dev as a memfs instance: a plain node below /dev goes straight to its mount's direct entry, ahead of the RAMFS
     // chain and the per-open route scan (the result is the same either way: such a path is the mount's).
@@ -11593,7 +11632,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                     }
                     // A named FIFO: a pipe ring keyed by the entry's 64-bit object serial (never reused, never wraps), like a mounted filesystem's FIFO. Opened after the locks drop.
                     if tmp[idx].is_fifo && flags & O_PATH == 0 {
-                        fifo_ino = Some(tmp[idx].serial);
+                        fifo_ino = Some((tmp[idx].serial, tmp_meta(&tmp[idx])));
                         drop(tmp);
                         VnodeKind::DevNull
                     } else {
@@ -12213,7 +12252,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
     }
 
     let kind = match fifo_ino {
-        Some(ino) => match fifo_open(TMPFS_SB, ino, flags, path) { Ok((k, w)) => { fifo_pending = w; k } Err(e) => return err_reply(e) },
+        Some((ino, meta)) => match fifo_open_as(TMPFS_SB, ino, flags, path, meta) { Ok((k, w)) => { fifo_pending = w; k } Err(e) => return err_reply(e) },
         None => kind,
     };
     if let Some(id) = trunc_zap { sched::zap_backing_all(0, id, 0, u64::MAX); }
@@ -13504,6 +13543,7 @@ pub fn pipe_new(pid: u32, flags: u32, put: impl FnOnce([u32; 2]) -> bool) -> i32
     let inherited = flags & (O_CLOEXEC | O_NONBLOCK);
     let _end;
     let ring_idx = {
+        let me = cred_of(pid); // RUN_QUEUE: before the lock
         // The buffer is allocated before the lock: a 16 KiB allocation is
         // not something to do with every pipe user spinning behind us.
         let mut buf = alloc::vec::Vec::new();
@@ -13523,6 +13563,7 @@ pub fn pipe_new(pid: u32, flags: u32, put: impl FnOnce([u32; 2]) -> bool) -> i32
         rings[i].buf = buf;
         rings[i].readers = 1;
         rings[i].writers = 1;
+        rings[i].meta = xattr::FileMeta { mode: 0o600, uid: me.euid, gid: me.egid };
         i
     };
     // Both ends go back when there is no table or number for them, or `put` fails; nobody else has seen the pipe.
@@ -17765,7 +17806,17 @@ fn fifo_ack(sb: u32, payload: u64) {
 }
 
 fn fifo_open(sb: u32, id: u64, flags: u32, path: &[u8]) -> Result<(VnodeKind, Option<FifoWait>), i32> {
+    let meta = match fscore::serve::get(sb) {
+        Some(sv) => sv.fifo_meta(&FSCORE_HOST, id),
+        None => None,
+    };
+    fifo_open_as(sb, id, flags, path, meta.unwrap_or(xattr::FileMeta { mode: 0o600, uid: 0, gid: 0 }))
+}
+
+/// [`fifo_open`] of the FIFO with mode and owner `meta`.
+fn fifo_open_as(sb: u32, id: u64, flags: u32, path: &[u8], meta: xattr::FileMeta) -> Result<(VnodeKind, Option<FifoWait>), i32> {
     let r = fifo_open_ring(sb, id, flags, path);
+    if let Ok((VnodeKind::Pipe { ring, .. }, _)) = &r { PIPE_RINGS.lock()[*ring].meta = meta; }
     fifo_ack(sb, id);
     r
 }
@@ -18624,7 +18675,14 @@ fn handle_fchmod(pid: u32, fd: usize, mode: u32, h: Held) -> Message {
         VnodeKind::Pipe { ring, .. } => {
             match fifo_ring_path(ring) {
                 Some(p) => handle_chmod(pid, p.as_ptr() as usize, mode, true),
-                None => err_reply(-1),
+                None => {
+                    let cred = cred_of(pid);
+                    let mut rings = PIPE_RINGS.lock();
+                    let m = &mut rings[ring].meta;
+                    if cred.euid != m.uid && !cred.cap_inode(xattr::CAP_FOWNER, m.uid, m.gid) { return err_reply(-1); } // EPERM
+                    m.mode = xattr::chmod_filter_mode_c(&cred, m, mode) as u16 & 0o7777;
+                    ok_reply()
+                }
             }
         }
         _ => err_reply(-1), // EPERM — devices/RAMFS have fixed, root-owned modes
@@ -18688,8 +18746,26 @@ fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, h: Held) -> Message {
         VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair as usize) == 0 => {
             pts_chown(pid, pair as usize, uid, gid)
         }
+        // A pipe can be given to another user, who may then open it again through /proc/self/fd.
+        VnodeKind::Pipe { ring, .. } if fifo_ring_path(ring).is_none() => {
+            let cred = cred_of(pid);
+            let mut rings = PIPE_RINGS.lock();
+            let m = &mut rings[ring].meta;
+            if !chown_ok(&cred, m.uid, m.gid, uid, gid) { return err_reply(-1); } // EPERM
+            if uid != u32::MAX { m.uid = uid; }
+            if gid != u32::MAX { m.gid = gid; }
+            m.mode &= if m.mode & 0o2010 == 0o2010 { !0o6000 } else { !0o4000 };
+            ok_reply()
+        }
         _ => err_reply(-1),
     }
+}
+
+/// Linux chown_ok/chgrp_ok: CAP_CHOWN over the inode of `(iuid, igid)` (held in the caller's user namespace, owner and group
+/// of the inode mapped there), else the owner restating its uid and moving the group to one of its own.
+fn chown_ok(cred: &xattr::Cred, iuid: u32, igid: u32, uid: u32, gid: u32) -> bool {
+    cred.cap_inode(xattr::CAP_CHOWN, iuid, igid)
+        || cred.euid == iuid && (uid == u32::MAX || uid == iuid) && (gid == u32::MAX || gid == igid || cred.in_group(gid))
 }
 
 /// chown(2) rules, the same ones `chown_inode` applies on f2fs: only root may
@@ -18697,14 +18773,7 @@ fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, h: Held) -> Message {
 /// change the gid only to a group it belongs to, which with no supplementary
 /// groups means its egid; anyone else is EPERM. All-or-nothing.
 fn apply_chown(e: &mut TmpFileEntry, cred: &xattr::Cred, uid: u32, gid: u32) -> Message {
-    // Linux chown_ok/chgrp_ok: CAP_CHOWN over the inode (held in the caller's
-    // user namespace, owner and group of the inode mapped there), else the
-    // owner restating its uid and moving the group to one of its own.
-    if !cred.cap_inode(xattr::CAP_CHOWN, e.uid, e.gid) {
-        if cred.euid != e.uid { return err_reply(-1); }                // EPERM
-        if uid != u32::MAX && uid != e.uid { return err_reply(-1); }
-        if gid != u32::MAX && gid != e.gid && !cred.in_group(gid) { return err_reply(-1); }
-    }
+    if !chown_ok(cred, e.uid, e.gid, uid, gid) { return err_reply(-1); } // EPERM
     if uid != u32::MAX { e.uid = uid; }
     if gid != u32::MAX { e.gid = gid; }
     tmp_touch_ctime(e);
@@ -20176,12 +20245,15 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
     }
 
     // (mode, size, ino)
+    let mut pipe_owner = (0u32, 0u32);
     let (mode, size, ino): (u32, u64, u64) = match kind {
         VnodeKind::Pipe { ring, .. } => {
             // st_size on a FIFO is 0 on Linux; the ring index is a stable,
             // unique-per-pipe inode number, which is what `pipe:[N]` in
             // /proc/self/fd already reports.
-            (S_IFIFO | 0o600, 0, 0x1000_0000 + ring as u64)
+            let m = PIPE_RINGS.lock()[ring].meta;
+            pipe_owner = (m.uid, m.gid);
+            (S_IFIFO | m.mode as u32, 0, 0x1000_0000 + ring as u64)
         }
         // A pty end is a character device — `isatty()` is TCGETS, but
         // `ttyname()` additionally readlinks /proc/self/fd/N and demands that
@@ -20256,7 +20328,7 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
         VnodeKind::TmpFile { idx, .. } => { let t = TMP_FILES.lock(); tmp_nlink(&t, idx) }
         _ => 1,
     };
-    write_stat_full_rdev(stat_ptr, mode, nlink, size, ino, 0, 0, char_dev_rdev(&kind));
+    write_stat_full_rdev(stat_ptr, mode, nlink, size, ino, pipe_owner.0, pipe_owner.1, char_dev_rdev(&kind));
     if let VnodeKind::TmpFile { idx, .. } = kind {
         let t = TMP_FILES.lock();
         let owner = tmp_owner(&t, idx);

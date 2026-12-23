@@ -1288,6 +1288,20 @@ impl Serve {
         let id = payload as u32;
         if id >= FIFO_ID_BASE { self.fifo_ids.lock().ack(host, id); }
     }
+    /// The FIFO inode that an open answered with `payload` belongs to, while it has a name.
+    fn fifo_node(&self, host: &dyn Host, payload: u64) -> Option<Node> {
+        let id = payload as u32;
+        let ino = if id >= FIFO_ID_BASE { self.fifo_ids.lock().by_id.get(&id)?.0 } else { id as u64 };
+        let v = self.iview(host, ino, None, None).ok()?;
+        (v.attr.kind() == S_IFIFO && v.attr.nlink != 0 && v.attr.gen as u64 & 0xff_ffff == payload >> 32 & 0xff_ffff).then_some(Node { ino, v })
+    }
+    /// Mode, owner and group of that FIFO.
+    pub fn fifo_meta(&self, host: &dyn Host, payload: u64) -> Option<xattr::FileMeta> { self.fifo_node(host, payload).map(|n| mutate::fm(&n.v)) }
+    /// May `pid` open that FIFO with the rights `want`? None: the inode is gone.
+    pub fn fifo_may(&self, host: &dyn Host, payload: u64, want: u8, pid: u32) -> Option<bool> {
+        let n = self.fifo_node(host, payload)?;
+        Some(self.mayf(&host.cred(pid), &n.v, want))
+    }
     pub fn drop_inode(&self, ino: u64) {
         self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
         // The shard moves before and after the removal: a component fill that read the old attributes before it
