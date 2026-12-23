@@ -171,6 +171,7 @@ const _: sys::MutexNewFn = kapi_mutex_new;
 const _: sys::WaitNotifyFn = kapi_mutex_lock;
 const _: sys::WaitNotifyFn = kapi_mutex_unlock;
 const _: sys::MutexTryFn = kapi_mutex_trylock;
+const _: sys::MutexTryFn = kapi_mutex_lock_killable;
 const _: sys::SemNewFn = kapi_sem_new;
 const _: sys::WaitTimeoutFn = kapi_sem_down_timeout;
 const _: sys::WaitNotifyFn = kapi_sem_up;
@@ -406,6 +407,7 @@ ksymtab! {
     sym!("kapi_mutex_lock", kapi_mutex_lock),
     sym!("kapi_mutex_unlock", kapi_mutex_unlock),
     sym!("kapi_mutex_trylock", kapi_mutex_trylock),
+    sym!("kapi_mutex_lock_killable", kapi_mutex_lock_killable),
     sym!("kapi_sem_new", kapi_sem_new),
     sym!("kapi_sem_down_timeout", kapi_sem_down_timeout),
     sym!("kapi_sem_up", kapi_sem_up),

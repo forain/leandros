@@ -123,7 +123,7 @@ pub extern "C" fn kapi_current_tgid() -> u32 { sched::current_tgid() as u32 }
 pub extern "C" fn kapi_current_euid() -> u32 { sched::current_euid() as u32 }
 /// A SIGKILL is pending on the caller's process, or the process is ending.
 #[no_mangle]
-pub extern "C" fn kapi_fatal_signal_pending() -> bool { sched::signal::fatal_signal_pending() }
+pub extern "C" fn kapi_fatal_signal_pending() -> bool { sched::signal::fatal_signal_pending_fast() }
 /// Does the caller hold Linux capability `cap` (host namespace)?
 #[no_mangle]
 pub extern "C" fn kapi_host_capable(cap: u32) -> bool { sched::caps::host_capable(cap) }

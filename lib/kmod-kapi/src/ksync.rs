@@ -50,6 +50,11 @@ impl<T> KMutex<T> {
         unsafe { sys::kapi_mutex_lock(h) };
         KMutexGuard { m: self, h }
     }
+    /// `None`: the caller has been killed and leaves the kernel.
+    pub fn lock_killable(&self) -> Option<KMutexGuard<'_, T>> {
+        let h = self.handle();
+        if unsafe { sys::kapi_mutex_lock_killable(h) } { Some(KMutexGuard { m: self, h }) } else { None }
+    }
     pub fn try_lock(&self) -> Option<KMutexGuard<'_, T>> {
         let h = self.handle();
         if unsafe { sys::kapi_mutex_trylock(h) } { Some(KMutexGuard { m: self, h }) } else { None }

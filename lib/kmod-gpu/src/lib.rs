@@ -145,11 +145,12 @@ pub mod sched {
     pub fn current_euid() -> u32 { kmod_kapi::nv::current_euid() }
     pub mod kthread {
         pub use kmod_kapi::sched::kthread::{msleep, spawn};
+        pub fn cond_resched() { kmod_kapi::nv::cond_resched() }
         pub fn sleep_ns(ns: u64) { kmod_kapi::sys_common::sleep_until(super::monotonic_ns().saturating_add(ns)) }
         /// The module is permanent: its threads never stop.
         pub fn should_stop() -> bool { false }
     }
-    pub mod signal { pub use kmod_kapi::nv::fatal_signal_pending; }
+    pub mod signal { pub use kmod_kapi::nv::{fatal_signal_pending, fatal_signal_pending as fatal_signal_pending_fast}; }
     pub mod ksync {
         pub use kmod_kapi::ksync::{KSemaphore, KSpinLock};
         pub use kmod_kapi::nv::{must_finish_begin, must_finish_end};
@@ -157,6 +158,7 @@ pub mod sched {
         impl<T> KMutex<T> {
             pub const fn new(v: T) -> Self { Self(kmod_kapi::ksync::KMutex::new("gpu", v)) }
             pub fn lock(&self) -> kmod_kapi::ksync::KMutexGuard<'_, T> { self.0.lock() }
+            pub fn lock_killable(&self) -> Option<kmod_kapi::ksync::KMutexGuard<'_, T>> { self.0.lock_killable() }
             pub fn try_lock(&self) -> Option<kmod_kapi::ksync::KMutexGuard<'_, T>> { self.0.try_lock() }
         }
     }

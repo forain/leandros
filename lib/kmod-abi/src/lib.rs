@@ -607,6 +607,8 @@ pub mod sys {
         pub fn kapi_mutex_lock(h: usize);
         pub fn kapi_mutex_unlock(h: usize);
         pub fn kapi_mutex_trylock(h: usize) -> bool;
+        /// Like `kapi_mutex_lock`, but a kill of the caller ends the wait: false, not locked.
+        pub fn kapi_mutex_lock_killable(h: usize) -> bool;
         pub fn kapi_sem_new(n: u32) -> usize;
         pub fn kapi_sem_down_timeout(h: usize, ns: u64) -> bool;
         pub fn kapi_sem_up(h: usize);

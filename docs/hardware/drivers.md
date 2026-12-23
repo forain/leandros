@@ -350,7 +350,7 @@ The NVMe driver keeps many commands in flight per controller: one I/O queue pair
 
 ## AMD GPU userspace (December 2026)
 
-On x86-64 the AMD userspace is the `mesa-leandros` packages (radeonsi, RADV, VA-API) with `libdrm_amdgpu` in the base libdrm. `amdgpu.fake=1` selects a fake kernel UAPI backend whose `INFO` answers were captured from a real Raphael iGPU: GEM, VA, context, BO list and command submission with signalled fences. Its soft command processor executes PM4 packet streams (`WRITE_DATA`, `COPY_DATA`, `WAIT_REG_MEM`, `RELEASE_MEM`, indirect buffers) and SDMA 5.2 copy, fill and fence, with layouts checked against Linux v6.12. This is a test backend, not hardware support; `amdgpu.uapi_log=1` logs the ioctls. No firmware or vendor BIOS image is shipped.
+On x86-64 the AMD userspace is the `mesa-leandros` packages (radeonsi, RADV, VA-API) with `libdrm_amdgpu` in the base libdrm. `amdgpu.fake=1` selects a fake kernel UAPI backend whose `INFO` answers were captured from a real Raphael iGPU: GEM, VA, context, BO list and command submission with signalled fences. Its soft command processor executes PM4 packet streams (`WRITE_DATA`, `COPY_DATA`, `WAIT_REG_MEM`, `RELEASE_MEM`, indirect buffers) and SDMA 5.2 copy, fill and fence, with layouts checked against Linux v6.12. One submission runs at a time; one that runs for more than 10 s is ended and its fence carries `ETIME`, like a hung ring on Linux; a kill of the process ends a running and a waiting submission at once. This is a test backend, not hardware support; `amdgpu.uapi_log=1` logs the ioctls. No firmware or vendor BIOS image is shipped.
 
 ## Watchdog
 
