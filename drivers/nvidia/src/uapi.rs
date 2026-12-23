@@ -936,10 +936,11 @@ fn gem_new(arg: u64, open_id: u32) -> Result<usize, DriverError> {
         size, sysmem, phys, domain, tile_mode: g.info.tile_mode, tile_flags: g.info.tile_flags,
         handles: 1, exports: 0, keeper_mem: 0,
     });
-    drop(st);
+    // Under STATE, so that a GEM_CLOSE cannot come between the buffer and its token.
     if sysmem {
         MMAP_TOKENS.lock().insert(phys, size);
     }
+    drop(st);
     g.info.handle = handle;
     g.info.size = size;
     g.info.offset = 0;
@@ -970,6 +971,14 @@ fn gem_info(arg: u64, open_id: u32) -> Result<usize, DriverError> {
     Ok(0)
 }
 
+/// One handle on `obj` is about to go: with the last reference its pages can be
+/// mapped no more. Before RM frees the memory, so no page is pinned after that.
+fn retire_token(st: &State, obj: u32) {
+    if let Some(b) = st.bos.get(&obj).filter(|b| b.sysmem && b.handles <= 1 && b.exports == 0) {
+        MMAP_TOKENS.lock().remove(b.phys);
+    }
+}
+
 /// Free this open's RM memory for `obj` and drop one handle reference.
 fn drop_handle(st: &mut State, open_id: u32, handle: u32) -> Result<(), i32> {
     let obj = {
@@ -979,6 +988,7 @@ fn drop_handle(st: &mut State, open_id: u32, handle: u32) -> Result<(), i32> {
     // Its mappings in this open go first (RM would drop them with the memory).
     let _ = with_vm(st, open_id, |vm, ops| vm.forget_bo(ops, obj));
     let sysmem = st.bos.get(&obj).map_or(false, |b| b.sysmem);
+    retire_token(st, obj);
     if let Some(o) = st.opens.get_mut(&open_id) {
         if let Some(mem) = o.mem.remove(&obj) {
             let parent = if sysmem { o.dev } else { o.sub };
@@ -1002,13 +1012,13 @@ fn bo_unref(st: &mut State, obj: u32, handle: bool) {
     if b.handles == 0 && b.exports == 0 {
         let b = st.bos.remove(&obj).expect("bo");
         drivers::drm_offset::release(b.phys as u64);
+        if b.sysmem {
+            MMAP_TOKENS.lock().remove(b.phys);
+        }
         if b.keeper_mem != 0 {
             if let Some(k) = KEEPER.lock().as_ref() {
                 let _ = k.c.free(if b.sysmem { k.dev } else { k.sub }, b.keeper_mem);
             }
-        }
-        if b.sysmem {
-            MMAP_TOKENS.lock().remove(b.phys);
         }
         ulog!(2, "bo {} freed", obj);
     }
@@ -1044,7 +1054,7 @@ fn cpu_prep(arg: u64, open_id: u32) -> Result<usize, DriverError> {
     }
     match drivers::drm_device_interface::wait_fences(&fences, sched::monotonic_ns() + 30_000_000_000) {
         Ok(()) => Ok(0),
-        Err(DriverError::Io) => Err(err(EINTR)),
+        Err(DriverError::Io | DriverError::Errno(EINTR)) => Err(err(EINTR)),
         Err(_) => Err(err(EBUSY)),
     }
 }
@@ -1485,7 +1495,7 @@ fn wait_in(fences: &[u64], what: &str, open_id: u32) -> Result<(), DriverError> 
     let cap = (TIMEOUT_S.load(Ordering::Relaxed) + 5) * 1_000_000_000;
     match drivers::drm_device_interface::wait_fences(fences, sched::monotonic_ns() + cap) {
         Ok(()) => Ok(()),
-        Err(DriverError::Io) => Err(err(EINTR)),
+        Err(DriverError::Io | DriverError::Errno(EINTR)) => Err(err(EINTR)),
         Err(_) => {
             uerr!("open {}: {}: in-fences {:x?} not signalled after {} s", open_id, what, fences, cap / 1_000_000_000);
             Err(err(ETIME))
@@ -1804,6 +1814,9 @@ fn release_open(open_id: u32) {
     let mapped = o.vm.as_ref().map_or(0, |v| v.mapped_bytes());
     // NV01_FREE of the client: RM drops the mappings, the VA space and the
     // memory with it, so the bookkeeping is simply discarded.
+    for &obj in &objs {
+        retire_token(&st, obj);
+    }
     drop(o);
     for obj in objs {
         bo_unref(&mut st, obj, true);

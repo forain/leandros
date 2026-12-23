@@ -423,6 +423,8 @@ struct Bo {
     size: u64,
     handles: u32,
     exports: u32,
+    /// References of system calls that use the pages without `STATE` (`BoHold`).
+    holds: u32,
     tiling: u32,
     stride: u32,
     caching: u32,
@@ -492,6 +494,8 @@ struct Open {
     /// pipeline) iris had emitted once — renders went nowhere, readbacks
     /// read zeros (i915gltest comp-* after the blit case's killed hog).
     gen: u32,
+    /// The user whose process used it first: whose context slots these are (`ctxslots`).
+    uid: u32,
     handles: BTreeMap<u32, u32>,
     ctxs: BTreeMap<u32, Ctx>,
     vm_ids: BTreeMap<u32, u32>,
@@ -575,7 +579,7 @@ impl State {
             ctxs.insert(0, new_ctx(vm));
             // `i915.ctxkey=0` keys LRCs by the recycled open_id again (bisect only).
             let gen = if super::opt("i915.ctxkey") == Some(0) { open_id } else { let g = self.next_gen; self.next_gen += 1; g };
-            self.opens.insert(open_id, Open { gen, handles: BTreeMap::new(), ctxs, vm_ids: BTreeMap::new(), next_ctx: 1, next_vm: 1 });
+            self.opens.insert(open_id, Open { gen, uid: crate::kenv::sched::current_euid(), handles: BTreeMap::new(), ctxs, vm_ids: BTreeMap::new(), next_ctx: 1, next_vm: 1 });
             ulog!(2, "open {}: first i915 ioctl (default context, VM key {})", open_id, vm);
         }
         Ok(self.opens.get_mut(&open_id).expect("open"))
@@ -588,7 +592,13 @@ impl State {
     fn bo_unref(&mut self, obj: u32, handle: bool) {
         let Some(b) = self.bos.get_mut(&obj) else { return };
         if handle { b.handles = b.handles.saturating_sub(1); } else { b.exports = b.exports.saturating_sub(1); }
-        if b.handles == 0 && b.exports == 0 && !b.dead {
+        self.bo_put(obj);
+    }
+
+    /// A reference of `obj` went away: was it the last one?
+    fn bo_put(&mut self, obj: u32) {
+        let Some(b) = self.bos.get_mut(&obj) else { return };
+        if b.handles == 0 && b.exports == 0 && b.holds == 0 && !b.dead {
             b.dead = true;
             self.zombies.push(obj);
             self.reap();
@@ -915,7 +925,7 @@ fn gem_create(a: u64, open_id: u32, ext: bool) -> Result<usize, i32> {
     let obj = st.next_obj;
     st.next_obj += 1;
     CREATES.fetch_add(1, Ordering::Relaxed);
-    st.bos.insert(obj, Bo { phys, order, size, handles: 1, exports: 0, tiling: 0, stride: 0, caching: CACHING_CACHED,
+    st.bos.insert(obj, Bo { phys, order, size, handles: 1, exports: 0, holds: 0, tiling: 0, stride: 0, caching: CACHING_CACHED,
                             madv: MADV_WILLNEED, last_fence: Fences::default(), dead: false, scanout_uc: false, prime: false, cpu_wb: false, cpu_wc: false, cpu_dirty: false,
                             creator: 0 });
     let o = st.open(open_id)?;
@@ -938,6 +948,50 @@ fn with_bo<R>(open_id: u32, handle: u32, f: impl FnOnce(&mut Bo) -> Result<R, i3
     let obj = st.obj_of(open_id, handle)?;
     let b = st.bos.get_mut(&obj).ok_or(ENOENT)?;
     f(b)
+}
+
+/// A reference on an object for a system call that uses its pages after it let
+/// go of `STATE`. A group kill reaps a waiting thread without running `Drop`,
+/// so the thread also counts as one that must finish: the kill waits for it.
+pub(super) struct BoHold { obj: u32 }
+
+impl BoHold {
+    /// Keep the live object `obj` (object ids are never reused).
+    pub(super) fn of_obj(obj: u32) -> Option<BoHold> {
+        crate::kenv::sched::ksync::must_finish_begin();
+        let held = STATE.lock().bos.get_mut(&obj).filter(|b| !b.dead).map(|b| b.holds += 1).is_some();
+        if held { return Some(BoHold { obj }); }
+        crate::kenv::sched::ksync::must_finish_end();
+        None
+    }
+
+    /// Look `handle` up, let `f` read the object, and keep a reference if it answers `Ok`.
+    fn get<R>(open_id: u32, handle: u32, f: impl FnOnce(&mut Bo) -> Result<R, i32>) -> Result<(BoHold, R), i32> {
+        crate::kenv::sched::ksync::must_finish_begin();
+        let r = (|| {
+            let mut st = STATE.lock();
+            let obj = st.obj_of(open_id, handle)?;
+            let b = st.bos.get_mut(&obj).ok_or(ENOENT)?;
+            let v = f(b)?;
+            b.holds = b.holds.checked_add(1).ok_or(ENOMEM)?;
+            Ok((obj, v))
+        })();
+        match r {
+            Ok((obj, v)) => Ok((BoHold { obj }, v)),
+            Err(e) => { crate::kenv::sched::ksync::must_finish_end(); Err(e) }
+        }
+    }
+}
+
+impl Drop for BoHold {
+    fn drop(&mut self) {
+        {
+            let mut st = STATE.lock();
+            if let Some(b) = st.bos.get_mut(&self.obj) { b.holds -= 1; }
+            st.bo_put(self.obj);
+        }
+        crate::kenv::sched::ksync::must_finish_end();
+    }
 }
 
 /// Low bits of an i915 mmap token (the object's page-aligned physical base)
@@ -991,22 +1045,36 @@ fn mmap_offset(a: u64, open_id: u32) -> Result<usize, i32> {
 
 fn gem_rw(a: u64, open_id: u32, write: bool) -> Result<usize, i32> {
     let p: GemPrw = read_user(a);
-    let (phys, size, f) = with_bo(open_id, p.handle, |b| {
+    // The object's size never changes, so the range stays checked while it is held.
+    let (_hold, (phys, f)) = BoHold::get(open_id, p.handle, |b| {
+        if p.offset.checked_add(p.size).map_or(true, |e| e > b.size) { return Err(EINVAL); }
         if write { b.cpu_dirty = true; }
-        Ok((b.phys, b.size, b.last_fence))
+        Ok((b.phys, b.last_fence))
     })?;
-    if p.offset.checked_add(p.size).map_or(true, |e| e > size) { return Err(EINVAL); }
     if p.size == 0 { return Ok(0); }
     if p.data_ptr == 0 { return Err(EFAULT); }
     f.wait(u64::MAX)?;
-    let k = (crate::kenv::mm::phys_to_virt(phys as usize) as u64 + p.offset) as *mut u8;
-    let left = unsafe {
-        if write { crate::kenv::sched::uaccess::copy_from_user(k, p.data_ptr as usize, p.size as usize) }
-        else { crate::kenv::sched::uaccess::copy_to_user(p.data_ptr as usize, k as *const u8, p.size as usize) }
-    };
-    if left != 0 { return Err(EFAULT); }
+    let base = crate::kenv::mm::phys_to_virt(phys as usize) as u64 + p.offset;
+    // In pieces: a kill waits for this thread, so it must not wait for all of a big copy.
+    let mut done = 0;
+    while done < p.size {
+        if done != 0 && crate::kenv::sched::signal::fatal_signal_pending() { return Err(EINTR); }
+        let n = (p.size - done).min(1 << 20) as usize;
+        let k = (base + done) as *mut u8;
+        let u = p.data_ptr.checked_add(done).ok_or(EFAULT)? as usize;
+        let left = unsafe {
+            if write { crate::kenv::sched::uaccess::copy_from_user(k, u, n) }
+            else { crate::kenv::sched::uaccess::copy_to_user(u, k as *const u8, n) }
+        };
+        if left != 0 { return Err(EFAULT); }
+        done += n as u64;
+    }
     Ok(0)
 }
+
+/// Did a fence wait end early (a signal, or a stop or end of the process) rather than time out?
+/// The caller gets EINTR and asks again, as libdrm does.
+fn interrupted(e: &DriverError) -> bool { matches!(e, DriverError::Io | DriverError::Errno(EINTR)) }
 
 /// Wait (CPU) for one fence; `timeout_ns` relative, u64::MAX = 10 s bound.
 fn wait_one(f: u64, timeout_ns: u64) -> Result<(), i32> {
@@ -1016,7 +1084,7 @@ fn wait_one(f: u64, timeout_ns: u64) -> Result<(), i32> {
     let deadline = if timeout_ns == u64::MAX { now + 10_000_000_000 } else { now.saturating_add(timeout_ns) };
     match crate::kenv::drm::wait_fences(&[f], deadline) {
         Ok(()) => Ok(()),
-        Err(DriverError::Io) => Err(EINTR),
+        Err(e) if interrupted(&e) => Err(EINTR),
         Err(_) => Err(ETIME),
     }
 }
@@ -1393,7 +1461,7 @@ fn execbuffer2(a: u64, open_id: u32) -> Result<usize, i32> {
         let deadline = crate::kenv::sched::monotonic_ns() + 10_000_000_000;
         match crate::kenv::drm::wait_fences(&wait, deadline) {
             Ok(()) => {}
-            Err(DriverError::Io) => return Err(EINTR),
+            Err(e) if interrupted(&e) => return Err(EINTR),
             Err(_) => { ulog!(1, "open {}: execbuffer in-fences not signalled in 10 s", open_id); return Err(ETIME); }
         }
     }
@@ -1426,7 +1494,7 @@ fn execbuffer2(a: u64, open_id: u32) -> Result<usize, i32> {
             let deadline = crate::kenv::sched::monotonic_ns() + 10_000_000_000;
             match crate::kenv::drm::wait_fences(&other, deadline) {
                 Ok(()) => {}
-                Err(DriverError::Io) => return Err(EINTR),
+                Err(e) if interrupted(&e) => return Err(EINTR),
                 Err(_) => return Err(ETIME),
             }
         }
@@ -1493,7 +1561,7 @@ fn execbuffer2(a: u64, open_id: u32) -> Result<usize, i32> {
                 let deadline = crate::kenv::sched::monotonic_ns() + 10_000_000_000;
                 match crate::kenv::drm::wait_fences(&busy, deadline) {
                     Ok(()) => {}
-                    Err(DriverError::Io) => return Err(why(EINTR, "reloc: wait for idle interrupted", 0)),
+                    Err(e) if interrupted(&e) => return Err(why(EINTR, "reloc: wait for idle interrupted", 0)),
                     Err(_) => return Err(why(ETIME, "reloc: object busy 10 s", 0)),
                 }
                 continue;
@@ -1543,7 +1611,10 @@ fn execbuffer2(a: u64, open_id: u32) -> Result<usize, i32> {
             return Err(why(ENODEV, "exec: hardware execution off", 0));
         }
         // Real engine: queue the batch behind this engine's earlier requests.
-        let gen = st.open(open_id)?.gen;
+        let (gen, uid) = { let o = st.open(open_id)?; (o.gen, o.uid) };
+        let key = lrc_key(gen, ctx_id, &ctx, plan.engine);
+        st.ctx(open_id, ctx_id)?; // not destroyed since the lookup
+        super::exec::admit(eng, key, uid).map_err(|e| why(e, "exec: too many contexts", ctx_id as u64))?;
         let seq = SUBMITTED[eng].fetch_add(1, Ordering::AcqRel) + 1;
         let fence = fence_id(eng, seq);
         let start = batch_off + plan.batch_start as u64;
@@ -1555,7 +1626,6 @@ fn execbuffer2(a: u64, open_id: u32) -> Result<usize, i32> {
         for &(obj, _, _) in &list {
             if let Some(b) = st.bos.get_mut(&obj) { b.last_fence.set(fence); }
         }
-        let key = lrc_key(gen, ctx_id, &ctx, plan.engine);
         if let Err(e) = super::exec::submit(eng, key, seq, start, pml4, ctx.ringsize as u32) {
             COMPLETED[eng].fetch_max(seq, Ordering::AcqRel);
             return Err(why(e, "exec: submit", eng as u64));
@@ -1571,10 +1641,13 @@ fn execbuffer2(a: u64, open_id: u32) -> Result<usize, i32> {
     }
     // Fake engine: run the batch now, through the context's page tables,
     // with the logical context's own register file.
+    let (gen, uid) = { let o = st.open(open_id)?; (o.gen, o.uid) };
+    let key = lrc_key(gen, ctx_id, &ctx, plan.engine);
+    st.ctx(open_id, ctx_id)?;
+    super::exec::admit(eng, key, uid).map_err(|e| why(e, "exec: too many contexts", ctx_id as u64))?;
     let seq = SUBMITTED[eng].fetch_add(1, Ordering::AcqRel) + 1;
     let fence = fence_id(eng, seq);
     let start = batch_off + plan.batch_start as u64;
-    let key = lrc_key(st.open(open_id)?.gen, ctx_id, &ctx, plan.engine);
     let out = {
         let State { vms, fake_regs, .. } = &mut *st;
         let vm = vms.get(&ctx.vm).ok_or(ENOENT)?;
