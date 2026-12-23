@@ -203,7 +203,9 @@ def read_apk(apk_path, content=True, segs=None):
     members = []
     d = tarfile.open(fileobj=io.BytesIO(segs[2][1]))
     for m in d:
-        members.append((m, d.extractfile(m).read() if content and m.isreg() else b""))
+        # As apk does: a name with a dot at the start is data about the package, not a file of it (udev-init-scripts: .dummy).
+        if not m.name.startswith("."):
+            members.append((m, d.extractfile(m).read() if content and m.isreg() else b""))
     return sum(len(gz) for gz, _ in segs), ctl_gz, info, members
 
 
@@ -264,10 +266,10 @@ def apk_stanza(apk_path, index_tar_gz=None, segs=None, modes=None):
         L.append("D:" + " ".join(info["depend"]))
     if info.get("provides"):
         L.append("p:" + " ".join(info["provides"]))
-    if info.get("replaces"):
-        L.append("r:" + " ".join(info["replaces"]))
     if info.get("install_if"):
         L.append("i:" + " ".join(info["install_if"]))
+    if info.get("replaces"):           # apk before 3.0.13 leaves this line out for a package without files
+        L.append("r:" + " ".join(info["replaces"]))
     # file records grouped per directory, like apk's db (a package need not ship
     # explicit directory entries for every directory it puts files in)
     groups, sums, xattrs = {}, {}, False

@@ -157,6 +157,93 @@ unsafe fn alarm_clocks_need_the_capability() -> bool {
     pid > 0 && waitpid(pid, &mut st, 0) == pid && st == 0
 }
 
+/// A timerfd on an _ALARM clock is set only with CAP_WAKE_ALARM, whoever created it: a child without the capability gets
+/// EPERM from settime, also for disarming, and no old value; it may still read the timer. Another clock is not concerned.
+pub unsafe fn test_timerfd_alarm_settime() -> bool {
+    let name = b"timerfd_alarm_settime\0";
+    if syscall(pnr::GETEUID) != 0 { return report(name, true); } // needs root
+    let mut ok = true;
+    for clk in [7 as c_long, 8, 9] {
+        let tfd = syscall(nr::TIMERFD_CREATE, clk, TFD_NONBLOCK) as c_int;
+        if tfd < 0 || !tfd_arm(tfd, 0, 60_000_000_000) { ok = false; close(tfd); continue; }
+        let pid = fork();
+        if pid == 0 {
+            let want = if clk == 7 { 0 } else { -1 };
+            let mut bad = syscall(pnr::SETUID, 65534 as c_long) != 0;
+            for v in [30_000_000_000, 0] {
+                let its = itimerspec { it_interval: ts_from_ns(0), it_value: ts_from_ns(v) };
+                let mut old = itimerspec { it_interval: ts_from_ns(0), it_value: ts_from_ns(-1) };
+                let untouched = ts_to_ns(&old.it_value);
+                bad |= tfd_settime(tfd, 0, &its, &mut old) != want;
+                bad |= (ts_to_ns(&old.it_value) == untouched) != (want != 0);
+            }
+            bad |= tfd_gettime(tfd).is_none();
+            _exit(bad as c_int);
+        }
+        let mut st: c_int = -1;
+        ok &= pid > 0 && waitpid(pid, &mut st, 0) == pid && st == 0;
+        // The child's calls changed nothing on the alarm clocks.
+        let left = tfd_gettime(tfd).map_or(0, |i| ts_to_ns(&i.it_value));
+        ok &= if clk == 7 { left == 0 } else { left > 30_000_000_000 };
+        close(tfd);
+    }
+    report(name, ok)
+}
+
+/// A thread that is not the first of its process sets a timerfd and asks for the old setting, as the event loops of
+/// desktop programs do before every wait. Bit 0: the call failed, bit 1: another old setting, bit 2: a wrong new one.
+extern "C" fn timerfd_thread(arg: *mut c_void) -> *mut c_void {
+    unsafe { timerfd_set_here(arg) }
+}
+unsafe fn timerfd_set_here(arg: *mut c_void) -> *mut c_void {
+    let tfd = arg as usize as c_int;
+    let its = itimerspec { it_interval: ts_from_ns(0), it_value: ts_from_ns(30_000_000_000) };
+    let mut old = itimerspec { it_interval: ts_from_ns(0), it_value: ts_from_ns(0) };
+    let mut bad = (tfd_settime(tfd, 0, &its, &mut old) != 0) as usize;
+    let was = ts_to_ns(&old.it_value);
+    if was <= 30_000_000_000 || was > 60_000_000_000 { bad |= 2; }
+    let now = tfd_gettime(tfd).map_or(0, |i| ts_to_ns(&i.it_value));
+    if now == 0 || now > 30_000_000_000 { bad |= 4; }
+    bad as *mut c_void
+}
+
+pub unsafe fn test_timerfd_settime_thread() -> bool {
+    let name = b"timerfd_settime_thread\0";
+    let tfd = syscall(nr::TIMERFD_CREATE, 1 as c_long, TFD_NONBLOCK) as c_int;
+    if tfd < 0 || !tfd_arm(tfd, 0, 60_000_000_000) { close(tfd); return report(name, false); }
+    let mut t: pthread_t = core::ptr::null_mut();
+    let mut bad: *mut c_void = 8 as *mut c_void;
+    let ran = pthread_create(&mut t, core::ptr::null(), timerfd_thread, tfd as usize as *mut c_void) == 0
+        && pthread_join(t, &mut bad) == 0;
+    close(tfd);
+    report(name, ran && bad.is_null())
+}
+
+struct ThreadTimer { tfd: c_int, ok: bool }
+extern "C" fn set_and_ask_old(arg: *mut c_void) -> *mut c_void {
+    unsafe {
+        let t = &mut *(arg as *mut ThreadTimer);
+        let its = itimerspec { it_interval: ts_from_ns(0), it_value: ts_from_ns(20_000_000) };
+        let mut old = itimerspec { it_interval: ts_from_ns(0), it_value: ts_from_ns(0) };
+        let set = tfd_settime(t.tfd, 0, &its, &mut old) == 0;
+        let left = ts_to_ns(&old.it_value);
+        t.ok = set && left > 0 && left <= 60_000_000_000 && tfd_readable(t.tfd, 2000);
+    }
+    core::ptr::null_mut()
+}
+/// The same with a short time: the timer that such a thread sets runs out.
+pub unsafe fn test_timerfd_settime_thread_fires() -> bool {
+    let name = b"timerfd_settime_thread_fires\0";
+    let mut t = ThreadTimer { tfd: syscall(nr::TIMERFD_CREATE, CLOCK_MONOTONIC as c_long, TFD_NONBLOCK) as c_int, ok: false };
+    if t.tfd < 0 { return report(name, false); }
+    let mut th: pthread_t = core::ptr::null_mut();
+    let ran = tfd_arm(t.tfd, 0, 60_000_000_000)
+        && pthread_create(&mut th, core::ptr::null(), set_and_ask_old, &mut t as *mut ThreadTimer as *mut c_void) == 0
+        && pthread_join(th, core::ptr::null_mut()) == 0;
+    close(t.tfd);
+    report(name, ran && t.ok)
+}
+
 // ── TIMER_ABSTIME ──────────────────────────────────────────────────────────
 //
 // timer_settime ignored the flag, so an absolute instant was armed as a
@@ -530,13 +617,13 @@ const FUTEX_CLOCK_REALTIME: c_long = 256;
 const ETIMEDOUT: c_int = 110;
 
 /// Forked waiter: 0 = nanosleep, 1 = futex, 2 = POSIX timer. Exits 0 when
-/// its wait ended the expected way.
-unsafe fn spawn_rt_waiter(kind: u32, at_rt: i64) -> c_int {
+/// its wait ended the expected way. `clk`: CLOCK_REALTIME, or for 0 and 2 CLOCK_TAI.
+pub unsafe fn spawn_rt_waiter(kind: u32, clk: clockid_t, at_rt: i64) -> c_int {
     let pid = fork();
     if pid != 0 { return pid; }
     let ts = ts_from_ns(at_rt);
     let ok = match kind {
-        0 => syscall(nr::CLOCK_NANOSLEEP, CLOCK_REALTIME as c_long, TIMER_ABSTIME as c_long,
+        0 => syscall(nr::CLOCK_NANOSLEEP, clk as c_long, TIMER_ABSTIME as c_long,
                      &ts as *const timespec as c_long, 0 as c_long) == 0,
         1 => {
             let word: u32 = 0;
@@ -550,7 +637,7 @@ unsafe fn spawn_rt_waiter(kind: u32, at_rt: i64) -> c_int {
             sigprocmask(SIG_BLOCK, &blk, core::ptr::null_mut());
             let mut ev = ev_signal(SIG_STEP, 0);
             let mut tid: timer_t = core::ptr::null_mut();
-            timer_create(CLOCK_REALTIME, &mut ev, &mut tid) == 0 && {
+            timer_create(clk, &mut ev, &mut tid) == 0 && {
                 let spec = itimerspec { it_interval: ts_from_ns(0), it_value: ts };
                 timer_settime(tid, TIMER_ABSTIME, &spec, core::ptr::null_mut()) == 0
             } && {
@@ -563,7 +650,7 @@ unsafe fn spawn_rt_waiter(kind: u32, at_rt: i64) -> c_int {
 }
 
 /// Wait for `pid` up to `ms`: Some(exit code) or None (still running).
-unsafe fn reap_within(pid: c_int, ms: i64) -> Option<c_int> {
+pub unsafe fn reap_within(pid: c_int, ms: i64) -> Option<c_int> {
     let t0 = now_ns();
     loop {
         let mut st = 0;
@@ -578,7 +665,7 @@ pub unsafe fn test_clock_step_moves_realtime_waiters() -> bool {
     if syscall(pnr::GETEUID) != 0 { return report(name, true); } // needs root
     // Forward: three waiters 3 s out, the clock stepped +10 s at ~150 ms.
     let at = realtime_ns() + 3_000_000_000;
-    let kids = [spawn_rt_waiter(0, at), spawn_rt_waiter(1, at), spawn_rt_waiter(2, at)];
+    let kids = [spawn_rt_waiter(0, CLOCK_REALTIME, at), spawn_rt_waiter(1, CLOCK_REALTIME, at), spawn_rt_waiter(2, CLOCK_REALTIME, at)];
     sleep_ms(150);
     let t0 = now_ns();
     let stepped = step_realtime(10_000_000_000);
@@ -596,7 +683,7 @@ pub unsafe fn test_clock_step_moves_realtime_waiters() -> bool {
 
     // Backward: a nanosleep 400 ms out, the clock stepped -10 s at 100 ms:
     // still asleep at 700 ms; stepped +10 s again, it ends at once.
-    let k = spawn_rt_waiter(0, realtime_ns() + 400_000_000);
+    let k = spawn_rt_waiter(0, CLOCK_REALTIME, realtime_ns() + 400_000_000);
     sleep_ms(100);
     let sb = step_realtime(-10_000_000_000);
     let early = reap_within(k, 600);

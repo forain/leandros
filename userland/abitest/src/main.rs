@@ -3,6 +3,7 @@
 //! with an errno, so that the caller takes the fallback it has.
 //!
 //!   abitest              all cases
+//!   abitest aio          Linux AIO, on a kernel booted with aio=1
 //!
 //! Each case prints "<name>: PASS" or "<name>: FAIL (got N, want M)"; the exit
 //! status is the number of failures. All values are the raw kernel's -errno.
@@ -13,6 +14,7 @@
 
 #[path = "../../muslrt/rt.rs"]
 mod rt;
+mod aio;
 use rt::raw_syscall;
 
 extern "C" {
@@ -197,11 +199,13 @@ unsafe fn madvise() {
     let p = raw_syscall(nr::MMAP, [0, 8192, 3, 0x22, -1, 0]);
     check(b"mmap\0", (p < 0) as i64, 0);
     if p < 0 { return; }
-    for (name, advice) in [
-        (&b"madv_remove\0"[..], 9), (&b"madv_wipeonfork\0"[..], 18), (&b"madv_keeponfork\0"[..], 19), (&b"madv_populate_read\0"[..], 22),
-        (&b"madv_populate_write\0"[..], 23), (&b"madv_guard_install\0"[..], 102), (&b"madv_guard_remove\0"[..], 103),
+    // MADV_REMOVE needs shared memory.
+    for (name, advice, want) in [
+        (&b"madv_remove\0"[..], 9, EINVAL), (&b"madv_wipeonfork\0"[..], 18, 0), (&b"madv_keeponfork\0"[..], 19, 0),
+        (&b"madv_populate_read\0"[..], 22, 0), (&b"madv_populate_write\0"[..], 23, 0), (&b"madv_guard_install\0"[..], 102, 0),
+        (&b"madv_guard_remove\0"[..], 103, 0),
     ] {
-        check(name, sc(nr::MADVISE, p, 4096, advice, 0, 0), EINVAL);
+        check(name, sc(nr::MADVISE, p, 4096, advice, 0, 0), want);
     }
     *(p as *mut u8) = 7;
     check(b"madv_dontneed\0", sc(nr::MADVISE, p, 4096, 4, 0, 0), 0);
@@ -665,7 +669,15 @@ unsafe fn socket_namespace() {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
+pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
+    if argc > 1 {
+        match core::ffi::CStr::from_ptr((*argv.add(1)).cast()).to_bytes() {
+            b"aio" => { aio::on(); return FAILED; }
+            b"aionr" => return aio::count(),
+            _ => {}
+        }
+    }
+    aio::off();
     sockets();
     linger();
     many_ends();

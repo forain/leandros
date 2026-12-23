@@ -79,16 +79,19 @@ def main():
         check("f2fs: after the holder is gone the device mounts again, data written before is intact", "D_RC=0" in o and "viaA" in o and "D_UM=0" in o, o.strip()[-200:])
         # --- race: umount -l (file kept busy) against repeated mounts of the same device, 2 rounds of ~5 s ---
         for rnd in (1, 2):
-            o = run(f"mount -t f2fs /dev/{dev} /mnt/lz; echo R_M=$?; echo race{rnd} > /mnt/lz/race{rnd}; "
+            o = run(f"mount -t f2fs /dev/{dev} /mnt/lz; echo R_M=$?; echo race{rnd} > /mnt/lz/race{rnd}; rm -f /tmp/race.end; "
                     "/bin/fsmodhold fd /mnt/lz/big > /tmp/h-race 2>&1 & HK=$!; sleep 1; "
                     f"( E=$(( $(date +%s) + 5 )); while [ $(date +%s) -lt $E ]; do mount -t f2fs /dev/{dev} /mnt/lz2 2>/tmp/mnt.err; R=$?; "
-                    "if [ $R -eq 0 ]; then echo RACE_OK; umount -l /mnt/lz2; else echo RACE_FAIL $(cat /tmp/mnt.err); fi; done > /tmp/race.out 2>&1 ) & ML=$!; "
+                    "if [ $R -eq 0 ]; then echo RACE_OK; umount -l /mnt/lz2; else echo RACE_FAIL $(cat /tmp/mnt.err); fi; done > /tmp/race.out 2>&1; "
+                    "echo LOOP_RC=$? at $(date +%s) until $E > /tmp/race.end ) & ML=$!; "
                     "sleep 2; /bin/fsmodhold umountl /mnt/lz; echo R_UL=$?; sleep 6; "
                     "echo OKS=$(grep -c RACE_OK /tmp/race.out); echo FAILS=$(grep -c RACE_FAIL /tmp/race.out); "
-                    "LO=$(grep -n RACE_OK /tmp/race.out | tail -n 1 | cut -d: -f1); FF=$(grep -n RACE_FAIL /tmp/race.out | head -n 1 | cut -d: -f1); if [ ${LO:-0} -gt ${FF:-999999} ]; then echo BADS=1; else echo BADS=0; fi; echo RACE_DONE")
+                    "LO=$(grep -n RACE_OK /tmp/race.out | tail -n 1 | cut -d: -f1); FF=$(grep -n RACE_FAIL /tmp/race.out | head -n 1 | cut -d: -f1); if [ ${LO:-0} -gt ${FF:-999999} ]; then echo BADS=1; else echo BADS=0; fi; "
+                    # Why the loop ended, if it did so before its time: what is neither of its two answers.
+                    "grep -v -e RACE_OK -e RACE_FAIL /tmp/race.out | head -n 5; cat /tmp/race.end; echo RACE_DONE")
             m = re.search(r"R_M=0[\s\S]*R_UL=0[\s\S]*OKS=(\d+)\s*\nFAILS=(\d+)\s*\nBADS=(\d+)[\s\S]*RACE_DONE", o)
             check(f"f2fs race {rnd}: umount -l vs repeated mounts: mounts succeed (shared) until the detach, then all fail (EBUSY)",
-                  m is not None and int(m.group(3)) == 0 and int(m.group(1)) > 0 and int(m.group(2)) > 0, o.strip()[-260:])
+                  m is not None and int(m.group(3)) == 0 and int(m.group(1)) > 0 and int(m.group(2)) > 0, o.strip()[-600:])
             o = run(f"kill $HK; sleep 3; umount -l /mnt/lz2 2>/dev/null; sleep 1; mount -t f2fs /dev/{dev} /mnt/lz; echo RM_RC=$?; cat /mnt/lz/race{rnd}; "
                     "ls /mnt/lz | wc -l; umount /mnt/lz; echo RM_UM=$?; echo RM_END")
             check(f"f2fs race {rnd}: detached instance finalized after the file closed; device mounts cleanly, data intact, plain umount works",

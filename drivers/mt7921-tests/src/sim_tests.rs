@@ -651,7 +651,7 @@ fn key_tlv(key_id: u8, key: &[u8]) -> Vec<u8> {
     let mut t = vec![];
     t.extend_from_slice(&STA_REC_KEY_V2.to_le_bytes());
     t.extend_from_slice(&(8u16 + 36).to_le_bytes());
-    t.extend_from_slice(&[1, 1, 0, 0]);
+    t.extend_from_slice(&[0, 1, 0, 0]);
     let mut k = vec![0u8; 36];
     k[0] = 4; // CCMP
     k[1] = 16;

@@ -2356,6 +2356,12 @@ pub fn zap_backing_all(file_cap: usize, vmo: u64, from: u64, to: u64) -> usize {
     aswalk::for_each(aswalk::Kind::Zap, |a| a.zap_backing(file_cap, vmo, from, to))
 }
 
+/// [`zap_backing_all`] for shared anonymous object `id`, whose pages for these bytes were just given back.
+pub fn zap_shm_all(id: u64, from: u64, to: u64) -> usize {
+    mm::vmm::backing_shrink_begin();
+    aswalk::for_each(aswalk::Kind::Zap, |a| a.zap_shm(id, from, to))
+}
+
 /// Does any process have a file with a page-cache key in `[lo, hi]` mapped shared and writable (or so that mprotect may make it
 /// writable)? A mount that goes read-only asks for its files. Also true when it cannot be told, because forks come without
 /// a break. Same locking rules as [`zap_backing_all`].
@@ -2745,6 +2751,27 @@ pub fn realtime_to_monotonic_ns(realtime_ns: u64) -> u64 {
     (realtime_ns as i64).saturating_sub(off).max(0) as u64
 }
 
+/// CLOCK_TAI - CLOCK_REALTIME in ns: the seconds adjtimex was told (ADJ_TAI), and the leap seconds since.
+static TAI_OFFSET_NS: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
+
+pub fn tai_offset_ns() -> i64 { TAI_OFFSET_NS.load(Ordering::Relaxed) }
+
+/// CLOCK_TAI: `realtime_ns` plus the seconds between TAI and UTC.
+pub fn tai_ns() -> u64 {
+    (monotonic_ns() as i64).saturating_add(realtime_offset_ns()).saturating_add(tai_offset_ns()).max(0) as u64
+}
+
+/// [`realtime_to_monotonic_ns`] for an instant of CLOCK_TAI.
+pub fn tai_to_monotonic_ns(ns: u64) -> u64 {
+    (ns.min(i64::MAX as u64) as i64).saturating_sub(tai_offset_ns()).saturating_sub(realtime_offset_ns()).max(0) as u64
+}
+
+/// Step CLOCK_REALTIME to the offset `real` from CLOCK_MONOTONIC, and CLOCK_TAI to `tai` from CLOCK_REALTIME.
+pub fn set_clock_offsets(real: i64, tai: i64) {
+    TAI_OFFSET_NS.store(tai, Ordering::Relaxed);
+    set_realtime_offset_ns(real);
+}
+
 /// How long the machine has been asleep (S3) since boot. CLOCK_BOOTTIME counts
 /// it, CLOCK_MONOTONIC does not.
 static SLEPT_NS: AtomicU64 = AtomicU64::new(0);
@@ -2776,10 +2803,17 @@ pub fn boot_epoch_secs() -> u64 {
 
 /// Set in `Task::rt_wait` when the instant is one of CLOCK_BOOTTIME.
 const WAIT_BOOTTIME: u64 = 1 << 63;
+/// Set in `Task::rt_wait` when it is one of CLOCK_TAI.
+const WAIT_TAI: u64 = 1 << 62;
+
+/// `Task::rt_wait` for the CLOCK_REALTIME instant `ns`; one after the year 2116 is taken as that.
+pub(crate) fn wait_realtime(ns: u64) -> u64 { ns.clamp(1, WAIT_TAI - 1) }
 
 /// The monotonic deadline of a `Task::rt_wait` instant.
 fn wait_to_monotonic_ns(at: u64) -> u64 {
-    if at & WAIT_BOOTTIME != 0 { boottime_to_monotonic_ns(at & !WAIT_BOOTTIME) } else { realtime_to_monotonic_ns(at) }
+    if at & WAIT_BOOTTIME != 0 { boottime_to_monotonic_ns(at & !WAIT_BOOTTIME) }
+    else if at & WAIT_TAI != 0 { tai_to_monotonic_ns(at & !WAIT_TAI) }
+    else { realtime_to_monotonic_ns(at) }
 }
 
 /// Nanosecond clock source registered by the kernel at boot, used to stamp
@@ -3746,7 +3780,7 @@ pub fn sigq_of(pid: Pid) -> Option<(u32, u64)> {
 pub fn sigq_timer_new() -> Option<u16> {
     let mut rq = RUN_QUEUE.lock();
     let payer = sigq_payer(&rq, current_pid())?;
-    rq.rtq.reserve(payer)
+    rq.rtq.reserve(payer) // bounded: a slot, not a list
 }
 
 /// Timer `timerid` of process `tgid` is gone: give its room back and drop the signal it may still have in the queue. `target`: the
@@ -4072,7 +4106,7 @@ pub fn current_rooted() -> bool {
 static ANY_ROOT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Rewrite the root and cwd of every task in mount namespace `mntns` through
-/// `map` (an absolute-path to absolute-path function), as pivot_root requires.
+/// `map` (an absolute-path to absolute-path function), as pivot_root and a renamed directory require.
 /// The run-queue lock is held only to snapshot and to swap pointers: every
 /// allocation (the snapshot vector, the mapped paths) happens outside it, and
 /// a task whose paths changed in between is left alone.
@@ -4101,10 +4135,12 @@ pub fn rebase_fs_paths(mntns: ns::NsId, map: &dyn Fn(&[u8]) -> alloc::vec::Vec<u
     }
     let root_of = |p: &P| -> P {
         let np = match p { Some(a) => map(a), None => return None };
+        if p.as_deref() == Some(&np[..]) { return p.clone(); }
         if np.len() <= 1 { None } else { Some(alloc::sync::Arc::from(&np[..])) }
     };
     let cwd_of = |p: &P| -> P {
         let np = match p { Some(a) => map(a), None => map(b"/") };
+        if p.as_deref() == Some(&np[..]) { return p.clone(); }
         if np.len() <= 1 { None } else { Some(alloc::sync::Arc::from(&np[..])) }
     };
     let mut news: alloc::vec::Vec<(P, P)> = alloc::vec::Vec::new();
@@ -4117,26 +4153,78 @@ pub fn rebase_fs_paths(mntns: ns::NsId, map: &dyn Fn(&[u8]) -> alloc::vec::Vec<u
         for ((pid, r0, c0), (rn, cn)) in snap.iter().zip(news.iter()) {
             if let Some(t) = rq.find_pid_mut(*pid) {
                 let same = |a: &P, b: &P| match (a, b) { (None, None) => true, (Some(x), Some(y)) => alloc::sync::Arc::ptr_eq(x, y), _ => false };
+                for (p, was) in [(rn, r0), (cn, c0)] { if let Some(p) = p.as_ref().filter(|_| !same(p, was)) { fs_name_note(p); } }
                 if same(&t.root, r0) { old.push(core::mem::replace(&mut t.root, rn.clone())); }
                 if same(&t.cwd, c0) { old.push(core::mem::replace(&mut t.cwd, cn.clone())); }
                 fsctx::publish(t);
             }
         }
     }
+    if let Some(hook) = FS_MOVED.get() {
+        for ((_, r0, c0), (rn, cn)) in snap.iter().zip(news.iter()) {
+            for (o, n) in [(r0, rn), (c0, cn)] {
+                if let (Some(o), Some(n)) = (o, n) { if !alloc::sync::Arc::ptr_eq(o, n) { hook(o, n); } }
+            }
+        }
+    }
     drop(old);
+}
+
+/// Told by [`rebase_fs_paths`] which stored path took the place of which, while both are still referenced.
+static FS_MOVED: spin::Once<fn(&alloc::sync::Arc<[u8]>, &alloc::sync::Arc<[u8]>)> = spin::Once::new();
+/// Set where the paths have a directory each that is held open (`vfs.cwdref=1`); only then the functions below have anything to do.
+pub fn set_fs_moved_hook(f: fn(&alloc::sync::Arc<[u8]>, &alloc::sync::Arc<[u8]>)) { let _ = void_root(); FS_MOVED.call_once(|| f); }
+/// The root of a task that is over: an empty directory.
+fn void_root() -> alloc::sync::Arc<[u8]> {
+    static VOID: spin::Once<alloc::sync::Arc<[u8]>> = spin::Once::new();
+    VOID.call_once(|| alloc::sync::Arc::from(&b"/.leandros-void"[..])).clone()
+}
+/// Path objects of its own for a task that moves into another mount namespace: what is held for the old ones is on a mount there.
+pub(crate) fn own_fs_path(p: Option<alloc::sync::Arc<[u8]>>) -> Option<alloc::sync::Arc<[u8]>> {
+    if FS_MOVED.get().is_none() { return p; }
+    p.map(|p| alloc::sync::Arc::from(&p[..]))
+}
+type FsPaths = (Option<alloc::sync::Arc<[u8]>>, Option<alloc::sync::Arc<[u8]>>);
+fn take_fs_paths(t: &mut task::Task, void: &alloc::sync::Arc<[u8]>) -> FsPaths {
+    // It stays below a root, should anything still look one up for it.
+    let root = if t.root.is_some() { t.root.replace(void.clone()) } else { None };
+    let old = (t.cwd.take(), root);
+    fsctx::publish(t);
+    old
+}
+/// Task `pid` is over: it is in no directory any more.
+pub fn fs_paths_leave(pid: Pid) {
+    let void = void_root();
+    let old = RUN_QUEUE.lock().find_pid_mut(pid).map(|t| take_fs_paths(t, &void));
+    drop(old); // free outside RUN_QUEUE
+}
+/// The same for every task that has exited and was not waited for yet.
+pub fn fs_paths_drop_zombies() {
+    let void = void_root();
+    loop {
+        let old = {
+            let mut rq = RUN_QUEUE.lock();
+            let at = rq.live_slots().into_iter().find(|&i| rq.get(i).is_some_and(|t| t.state == TaskState::Zombie
+                && (t.cwd.is_some() || t.root.as_ref().is_some_and(|r| !alloc::sync::Arc::ptr_eq(r, &void)))));
+            at.and_then(|i| rq.get_mut(i)).map(|t| take_fs_paths(t, &void))
+        };
+        if old.is_none() { return; }
+    }
 }
 
 /// Establish `path` (host-absolute) as the calling task's chroot root. A root
 /// of "/" (or empty) is the same as not being chrooted.
-pub fn set_root(path: &[u8]) -> bool {
-    let new: Option<alloc::sync::Arc<[u8]>> =
-        if path.len() <= 1 { None } else { Some(alloc::sync::Arc::from(path)) };
+pub fn set_root(path: &[u8]) -> bool { set_root_arc(alloc::sync::Arc::from(path)) }
+/// [`set_root`] with the very path object that is to be stored.
+pub fn set_root_arc(path: alloc::sync::Arc<[u8]>) -> bool {
+    let new = if path.len() <= 1 { None } else { Some(path) };
     let pid = current_pid();
     let mut old: alloc::vec::Vec<Option<alloc::sync::Arc<[u8]>>> = alloc::vec::Vec::new();
     if new.is_some() { ANY_ROOT.store(true, Ordering::Release); }
     let ok = {
         let mut rq = RUN_QUEUE.lock();
         let at = mount_ids_next();
+        if let Some(p) = &new { fs_name_note(p); }
         for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.root, new.clone())); t.fs_at.1 = at; fsctx::publish(t); })
     };
     drop(old); // free outside RUN_QUEUE
@@ -4210,9 +4298,10 @@ pub fn set_nice_for(target: NiceTarget, nice: i8) -> bool {
 }
 
 /// Make `path` (host-absolute, normalised) the calling task's cwd.
-pub fn set_cwd(path: &[u8]) -> bool {
-    let new: Option<alloc::sync::Arc<[u8]>> =
-        if path == b"/" || path.is_empty() { None } else { Some(alloc::sync::Arc::from(path)) };
+pub fn set_cwd(path: &[u8]) -> bool { set_cwd_arc(alloc::sync::Arc::from(path)) }
+/// [`set_cwd`] with the very path object that is to be stored.
+pub fn set_cwd_arc(path: alloc::sync::Arc<[u8]>) -> bool {
+    let new = if path.len() <= 1 { None } else { Some(path) };
     let pid = current_pid();
     let mut old: alloc::vec::Vec<Option<alloc::sync::Arc<[u8]>>> = alloc::vec::Vec::new();
     let ok = {
@@ -4220,10 +4309,80 @@ pub fn set_cwd(path: &[u8]) -> bool {
         // CLONE_FS: the threads of a process (and any CLONE_FS child) share
         // one working directory.
         let at = mount_ids_next();
+        if let Some(p) = &new { fs_name_note(p); }
         for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.cwd, new.clone())); t.fs_at.0 = at; fsctx::publish(t); })
     };
     drop(old); // free outside RUN_QUEUE
     ok
+}
+
+/// The names in the working and root directories of the tasks by their hashes, one bit each. In use is the one of the two filters that the
+/// lowest bit of `FS_NAMES_SEQ` says; the other one is filled when the names of tasks that are gone have made it useless.
+static FS_NAMES: [[AtomicU64; 64]; 2] = [const { [const { AtomicU64::new(0) }; 64] }; 2];
+static FS_NAMES_SEQ: AtomicUsize = AtomicUsize::new(0);
+fn fs_name_bit(name: &[u8]) -> (usize, u64) {
+    let h = name.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+    let h = h ^ h >> 13;
+    ((h >> 6) as usize % 64, 1 << (h % 64))
+}
+fn fs_name_set(to: &[AtomicU64; 64], path: &[u8]) {
+    for n in path.split(|&c| c == b'/').filter(|n| !n.is_empty()) {
+        let (i, b) = fs_name_bit(n);
+        if to[i].load(Ordering::Relaxed) & b == 0 { to[i].fetch_or(b, Ordering::SeqCst); }
+    }
+}
+/// Before the path is stored, so that a rename that misses it here comes before it. With `RUN_QUEUE` locked until it is stored.
+pub(crate) fn fs_name_note(path: &[u8]) { fs_name_set(&FS_NAMES[FS_NAMES_SEQ.load(Ordering::SeqCst) & 1], path) }
+/// Can a directory called `name` be, or lie above, the working or root directory of a task? False: certainly not.
+#[inline]
+pub fn fs_name_may(name: &[u8]) -> bool {
+    let (i, b) = fs_name_bit(name);
+    loop {
+        let s = FS_NAMES_SEQ.load(Ordering::SeqCst);
+        let r = FS_NAMES[s & 1][i].load(Ordering::SeqCst) & b != 0;
+        if FS_NAMES_SEQ.load(Ordering::SeqCst) == s { return r; }
+    }
+}
+/// Fill the filter anew from the directories that the tasks have.
+fn fs_names_anew() {
+    let rq = RUN_QUEUE.lock();
+    let s = FS_NAMES_SEQ.load(Ordering::SeqCst) + 1;
+    let to = &FS_NAMES[s & 1];
+    for w in to { w.store(0, Ordering::SeqCst); }
+    for t in rq.iter_tasks().filter(|t| t.state != TaskState::Zombie) {
+        for p in [&t.cwd, &t.root].into_iter().flatten() { fs_name_set(to, p); }
+    }
+    FS_NAMES_SEQ.store(s, Ordering::SeqCst);
+    drop(rq);
+}
+
+/// The working and root directories (paths of the task's mount namespace) that have `name` in them, each once. None: no memory.
+pub fn fs_paths_with(name: &[u8]) -> Option<alloc::vec::Vec<(ns::NsId, alloc::sync::Arc<[u8]>)>> {
+    let has = |p: &[u8]| p.split(|&c| c == b'/').any(|n| n == name);
+    let mut v: alloc::vec::Vec<(ns::NsId, alloc::sync::Arc<[u8]>)> = alloc::vec::Vec::new();
+    loop {
+        let mut want = 0;
+        {
+            let rq = RUN_QUEUE.lock();
+            for t in rq.iter_tasks().filter(|t| t.state != TaskState::Zombie) {
+                for p in [&t.cwd, &t.root].into_iter().flatten().filter(|p| has(p)) {
+                    want += 1;
+                    if v.len() < v.capacity() { v.push((t.mntns.id(), p.clone())); }
+                }
+            }
+        }
+        if want <= v.len() { break; }
+        v = alloc::vec::Vec::new();
+        v.try_reserve(want + want / 8 + 8).ok()?;
+    }
+    // Threads and children have most of them in common.
+    v.sort_unstable_by(|a, b| (a.0, &a.1[..]).cmp(&(b.0, &b.1[..])));
+    v.dedup_by(|a, b| a.0 == b.0 && a.1[..] == b.1[..]);
+    if v.is_empty() {
+        static IN_VAIN: AtomicUsize = AtomicUsize::new(0);
+        if IN_VAIN.fetch_add(1, Ordering::Relaxed) % 16 == 15 { fs_names_anew(); }
+    }
+    Some(v)
 }
 
 /// Set the working directory back to `to` if it still is `from`: another thread may have changed it meanwhile.
@@ -4234,6 +4393,7 @@ pub fn restore_cwd(from: &[u8], to: &alloc::sync::Arc<[u8]>) {
     {
         let mut rq = RUN_QUEUE.lock();
         if rq.find_pid(pid).map_or(false, |t| t.cwd.as_deref().unwrap_or(b"/") == from) {
+            fs_name_note(to);
             for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.cwd, new.clone())); fsctx::publish(t); });
         }
     }
@@ -4855,7 +5015,7 @@ pub mod poll_class {
     /// ready for accept(), and when the listener goes away.
     pub const LISTEN: u32 = 20;
     /// NFS client events (calls in flight, session slots, recovery): index = the event's number.
-    pub const NFS: u32 = 21;
+    pub const NFS: u32 = 41;
     /// A socket's state, indexed by its open file description (servers/net
     /// `sock_state_key`): what a socket with no smoltcp object yet (unbound,
     /// bound but not listening, an ICMP socket before its first send) is
@@ -4896,6 +5056,8 @@ pub mod poll_class {
     pub const CHRDEV: u32 = 33;
     /// A thread that waits in semop, msgsnd or msgrcv, indexed by its tid.
     pub const SYSVIPC: u32 = 34;
+    /// A context of Linux AIO, indexed by its number: an event came, or the context is gone.
+    pub const AIO: u32 = 40;
 }
 
 /// Bumped by every producer whose object's poll tag itself changes (a
@@ -5268,7 +5430,12 @@ pub fn block_on_poll_prepare_masked(deadline: u64, mask: u64) {
 /// clock step re-translates its deadline (`realtime_waiters_clock_was_set`).
 /// The waiter calls [`realtime_wait_done`] once its park is over.
 pub fn block_on_poll_prepare_realtime(rt_ns: u64, mask: u64) {
-    prepare_until(rt_ns.clamp(1, !WAIT_BOOTTIME), mask);
+    prepare_until(wait_realtime(rt_ns), mask);
+}
+
+/// The same until the CLOCK_TAI instant `ns`, which also moves with the seconds between TAI and UTC.
+pub fn block_on_poll_prepare_tai(ns: u64, mask: u64) {
+    prepare_until(ns.min(WAIT_TAI - 1) | WAIT_TAI, mask);
 }
 
 /// The same until the CLOCK_BOOTTIME instant `ns`, which a sleep of the machine
@@ -7839,8 +8006,10 @@ pub fn note_syscall_subkey(sub: u32) {
 #[inline]
 pub fn note_syscall_exit(ret: isize) {
     let id = unsafe { cpu_id() }.min(MAX_CPUS - 1);
-    let nr = CUR_SYSCALL[id].swap(NO_SYSCALL, Ordering::Relaxed);
+    // Only this CPU writes its entry, and not from an interrupt: no locked instruction needed.
+    let nr = CUR_SYSCALL[id].load(Ordering::Relaxed);
     if nr != NO_SYSCALL {
+        CUR_SYSCALL[id].store(NO_SYSCALL, Ordering::Relaxed);
         sysacct::exit(id, CURRENT_TGID[id].load(Ordering::Relaxed), nr, ret);
     }
     let pid = CURRENT_PID[id].load(Ordering::Relaxed);
@@ -8567,6 +8736,37 @@ pub fn prefault_user_page_for(addr: usize, write: bool) -> bool {
         match with_current_address_space_mut(|a| a.page_ready(addr, write)) { Some(false) => {} r => return r.is_some() }
         if signal::fatal_signal_pending() { return false; }
     }
+}
+
+/// Pin the 2 MiB of the current address space from `va` on as one physical block ([`mm::vmm::AddressSpace::pin_user_block`],
+/// which says for which memory) and run `f` on its address with the address space still locked. Memory that was not touched
+/// yet gets a new block, unless free memory is short. `None`: there is no block, and nothing is pinned.
+pub fn pin_user_block_with(va: usize, f: impl FnOnce(usize) -> u8) -> Option<u8> {
+    use mm::vmm::{UserBlock, BLOCK_ORDER};
+    let mut f = Some(f);
+    let mut fresh = None;
+    // The first round finds out whether memory is needed. It is taken and cleared with nothing locked.
+    for _ in 0..2 {
+        let r = with_current_address_space_mut(|a| match a.pin_user_block(va, &mut fresh) {
+            UserBlock::Pinned(pa) => Ok(f.take().map(|f| f(pa))),
+            other => Err(other),
+        });
+        match r {
+            Some(Ok(r)) => { free_block(fresh); return r; }
+            Some(Err(UserBlock::Untouched)) if fresh.is_none() => {}
+            _ => break,
+        }
+        if mm::buddy::below_reserve(1 << BLOCK_ORDER) { break; }
+        fresh = mm::memcg::alloc(BLOCK_ORDER, || mm::buddy::try_alloc_nodrain(BLOCK_ORDER));
+        let Some(pa) = fresh else { break };
+        unsafe { (mm::phys_to_virt(pa) as *mut u8).write_bytes(0, mm::buddy::PAGE_SIZE << BLOCK_ORDER); }
+    }
+    free_block(fresh);
+    None
+}
+/// A block of [`pin_user_block_with`] that was not used.
+fn free_block(b: Option<usize>) {
+    if let Some(pa) = b { mm::buddy::free(pa, mm::vmm::BLOCK_ORDER); }
 }
 
 /// Pin `out.len()` consecutive user pages starting at the page-aligned `ptr` of the current
@@ -12039,9 +12239,10 @@ static LINK_REDIRECT: spin::Mutex<alloc::vec::Vec<(u32, alloc::vec::Vec<u8>, all
 /// followed up to there.
 pub fn link_redirect_set(walked: &[u8], to: &[u8], links: u32) {
     let me = current_pid();
+    let entry = (me, walked.to_vec(), to.to_vec(), links); // bounded: PATH_MAX each; copied before the spin lock
     let mut t = LINK_REDIRECT.lock();
     t.retain(|e| e.0 != me);
-    t.push((me, walked.to_vec(), to.to_vec(), links));
+    t.push(entry);
 }
 
 /// (walked, to, links) of this task's pending redirect.

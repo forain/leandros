@@ -6,8 +6,10 @@
 //! held (`pin_map_cb`).
 use super::*;
 use ::kvm::memslot::Change;
-use super::vm::{NVMS, VMS};
+use super::vm::NVMS;
 use ::kvm::s2::{Attr, Perm, S2Err};
+#[cfg(target_arch = "x86_64")]
+use ::kvm::s2::BLOCK_SIZE;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FaultErr {
@@ -111,6 +113,8 @@ impl Vm {
             self.dstats.repins.fetch_add(1, Ordering::Relaxed);
             self.unmap_ipa(page, 4096);
         }
+        #[cfg(target_arch = "x86_64")]
+        if archm::large_pages() && self.fault_block(page, hva, slot) { return Ok(true); }
         let mut c = PinCtx { vm: self, page, hva, write, exec };
         match kenv::pin_user_page_with(hva as usize, write, self.mte(), pin_map_cb, &mut c as *mut PinCtx as *mut u8) {
             Some(kenv::PIN_OK) => return Ok(true),
@@ -122,6 +126,18 @@ impl Vm {
         // the guest's own access would (it waits, or the OOM policy decides).
         if kenv::prefault_user_page(hva as usize, write) || !self.backs(page, hva, write) { return Ok(false); }
         Err(FaultErr::Bad)
+    }
+
+    /// Map the 2 MiB around `page` with one entry (`kvm.large_pages=on`). False: not possible here, take the page alone.
+    /// The entry gives every right, so a slot that is read-only or keeps a dirty log has none.
+    #[cfg(target_arch = "x86_64")]
+    fn fault_block(&self, page: u64, hva: u64, slot: ::kvm::memslot::Slot) -> bool {
+        let off = page & (BLOCK_SIZE - 1);
+        if hva & (BLOCK_SIZE - 1) != off || !block_in(&slot, page - off) { return false; }
+        // Look before 512 pages are pinned for nothing; `map_block` checks once more.
+        if !self.s2.lock().block_free(page) { return false; }
+        let mut c = PinCtx { vm: self, page: page - off, hva: hva - off, write: true, exec: true };
+        kenv::pin_user_block_with(c.hva as usize, pin_block_cb, &mut c as *mut PinCtx as *mut u8) == Some(kenv::PIN_OK)
     }
 
     /// Does a memslot still map guest page `page` to host address `hva` (writable, for `write`)?
@@ -181,18 +197,34 @@ unsafe fn pin_map_cb(ctx: *mut u8, pa: usize) -> u8 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn block_in(s: &::kvm::memslot::Slot, base: u64) -> bool {
+    !s.readonly() && !s.logging() && base >= s.gpa && s.gpa_end() - base >= BLOCK_SIZE
+}
+
+/// [`pin_map_cb`] for a block: every page of it is pinned.
+#[cfg(target_arch = "x86_64")]
+unsafe fn pin_block_cb(ctx: *mut u8, pa: usize) -> u8 {
+    let c = unsafe { &*(ctx as *const PinCtx) };
+    let mut s2 = c.vm.s2.lock();
+    // As there: a slot change, the start of a dirty log included, shows here or comes after this mapping.
+    let there = matches!(c.vm.slots.lock().gpa_to_hva(c.page), Some((h, s)) if h == c.hva && block_in(&s, c.page));
+    let r = there && s2.map_block(c.page, pa as u64, Perm { read: true, write: true, exec: true }).is_ok();
+    drop(s2);
+    if !r { super::vm::unpin_block(pa); return kenv::PIN_BAD; }
+    archm::BLOCKS.fetch_add(1, Ordering::Relaxed);
+    kenv::PIN_OK
+}
+
 /// mm range-invalidate hook (`as_id` = page-table root): unmap the stage-2
 /// ranges backed by host `[va, va+len)` of every VM bound to that address space.
 pub(super) fn invalidate(as_id: usize, va: usize, len: usize) {
     if NVMS.load(Ordering::Acquire) == 0 { return; }
-    // No allocation for the usual few VMs of a process: write-back calls this when memory is short.
-    let (mut few, mut more): ([Option<Arc<Vm>>; 4], Vec<Arc<Vm>>) = ([const { None }; 4], Vec::new());
-    for v in VMS.lock().iter().filter_map(|w| w.upgrade()).filter(|v| v.as_root == as_id) {
-        match few.iter_mut().find(|f| f.is_none()) { Some(f) => *f = Some(v), None => more.push(v) }
-    }
-    for vm in few.into_iter().flatten().chain(more) {
+    // Write-back calls this when memory is short. A VM made from now on maps nothing of the range: that takes the lock of
+    // the address space, which is held here.
+    super::vm::for_each_vm(Some(as_id), |vm| {
         let mut out = [(0u64, 0u64); KVM_NR_MEMSLOTS as usize];
         let n = vm.slots.lock().ranges_for_hva(va as u64, len as u64, &mut out);
         for &(ipa, l) in &out[..n] { vm.unmap_ipa(ipa, l); }
-    }
+    });
 }

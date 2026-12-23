@@ -423,6 +423,95 @@ pub(crate) fn open_node(dev: u16, flags: u32, lookup: impl Fn() -> Option<u16>) 
     Some(VnodeKind::BlockDev { dev, seq, pos })
 }
 
+// ── Exclusive opens ──────────────────────────────────────────────────────────
+//
+// As on Linux an open file made with O_EXCL has the device to itself among those that ask for that: a second O_EXCL open and
+// a mount are EBUSY while it lives, and it is EBUSY itself on a mounted device. Other opens are not refused. A partition
+// stands in the way of its whole disk and the other way round; two partitions do not touch each other.
+
+/// Who has the device `seq` of the whole disk `whole` (registration numbers, `BDev::seq`: the same number for the disk itself).
+#[derive(Clone, Copy)]
+struct Excl { /** the open file description; 0: a mount that is being made */ ofd: u32, seq: u32, whole: u32 }
+impl Excl {
+    fn meets(&self, o: &Excl) -> bool { self.whole == o.whole && (self.seq == o.seq || self.seq == self.whole || o.seq == o.whole) }
+}
+static EXCL: Mutex<alloc::vec::Vec<Excl>> = Mutex::new(alloc::vec::Vec::new());
+/// Entries of `EXCL`, stored under its lock: the last close of a description looks here first.
+static EXCL_LIVE: AtomicU32 = AtomicU32::new(0);
+
+/// `(seq, whole)` of the node in slot `dev`.
+fn excl_id(b: &[BDev; MAX_BDEV], dev: u16) -> Option<(u32, u32)> {
+    let e = b.get(dev as usize).filter(|e| e.in_use)?;
+    let whole = match e.backing { Backing::Part { parent, .. } => b[parent as usize].seq, _ => e.seq };
+    Some((e.seq, whole))
+}
+/// Enter `x` unless one of the others that `against` names has the device: EBUSY; ENOMEM.
+fn excl_add(x: Excl, against: impl Fn(&Excl) -> bool) -> Result<(), i32> {
+    let mut t = EXCL.lock();
+    if t.iter().any(|o| o.meets(&x) && against(o)) { return Err(-16); }
+    t.try_reserve(1).map_err(|_| -12)?;
+    t.push(x);
+    EXCL_LIVE.store(t.len() as u32, Ordering::SeqCst);
+    Ok(())
+}
+fn excl_drop(mut which: impl FnMut(&Excl) -> bool) {
+    let mut t = EXCL.lock();
+    if let Some(i) = t.iter().position(|x| which(x)) { t.swap_remove(i); }
+    EXCL_LIVE.store(t.len() as u32, Ordering::SeqCst);
+}
+
+/// The description `ofd`, just made, is an open of `kind` with `flags`: for a block device with O_EXCL it gets the device to
+/// itself, until its last reference goes. ENFILE without a description. No lock may be held.
+pub(crate) fn excl_open(kind: &VnodeKind, flags: u32, ofd: u32) -> Result<(), i32> {
+    let VnodeKind::BlockDev { dev, seq, .. } = *kind else { return Ok(()) };
+    if flags & crate::O_EXCL == 0 || flags & crate::O_PATH != 0 || dev == LOOP_CONTROL { return Ok(()); }
+    if ofd == 0 { return Err(-23); }
+    let id = excl_id(&BDEVS.lock(), dev);
+    let Some((_, whole)) = id.filter(|i| i.0 == seq) else { return Err(-6) }; // ENXIO
+    // The hook first: with the description gone nobody else would take the entry out.
+    crate::ofd::mark_watched(ofd);
+    excl_add(Excl { ofd, seq, whole }, |_| true)?;
+    // Then what is mounted: a mount enters itself above before it looks for exclusive opens, and is in the tables that are
+    // asked here before it leaves. (After EBUSY the caller drops the description, and the entry with it.)
+    if mounted(dev) { Err(-16) } else { Ok(()) }
+}
+/// Description `ofd` is gone.
+pub(crate) fn excl_closed(ofd: u32) {
+    if EXCL_LIVE.load(Ordering::SeqCst) != 0 { excl_drop(|x| x.ofd == ofd); }
+}
+
+/// Is a file system mounted on the device, on its whole disk, or on a partition of it?
+fn mounted(dev: u16) -> bool {
+    match resolve(dev) {
+        Some((Root::Disk(i), base, size)) => ops().is_some_and(|o| (o.mounted_hits)(i as usize, base, size)),
+        Some((Root::Loop(n), ..)) => {
+            let parent = match BDEVS.lock()[dev as usize].backing { Backing::Part { parent, .. } => Some(parent), _ => None };
+            match parent {
+                Some(p) => [dev, p].iter().any(|&d| MOUNTED_DEV[d as usize].load(Ordering::SeqCst) != 0),
+                None => MOUNTED[n as usize].load(Ordering::SeqCst) != 0,
+            }
+        }
+        None => false,
+    }
+}
+
+/// A mount of a device is being made: until it is dropped no O_EXCL open of it succeeds. The mount is in the table of its file
+/// system by then, or failed. Its thread must not be removed meanwhile.
+pub struct Mounting(Option<Excl>);
+impl Drop for Mounting {
+    fn drop(&mut self) {
+        if let Some(m) = self.0 { excl_drop(|x| x.ofd == 0 && (x.seq, x.whole) == (m.seq, m.whole)); }
+    }
+}
+/// The device node `name` is about to be mounted. EBUSY: somebody has it open with O_EXCL. A device without a node is free.
+pub fn mount_begins(name: &[u8]) -> Result<Mounting, isize> {
+    let id = { let b = synced(); find_name(&b, name).and_then(|d| excl_id(&b, d)) };
+    let Some((seq, whole)) = id else { return Ok(Mounting(None)) };
+    let x = Excl { ofd: 0, seq, whole };
+    excl_add(x, |o| o.ofd != 0).map_err(|e| e as isize)?;
+    Ok(Mounting(Some(x)))
+}
+
 /// The slot still holds the node an open found in it. Asked after the open is counted (`blk_open_count`): from then on
 /// nothing removes the node or gives the slot away, because all that look at the count under this lock.
 pub(crate) fn same_node(dev: u16, seq: u32) -> bool {
@@ -973,13 +1062,27 @@ pub fn loop_take(name: &[u8]) -> Option<Result<LoopRef, isize>> {
     crate::tmp_fdref_inc(&VnodeKind::BlockDev { dev, seq: e.seq, pos: 0 });
     drop(b);
     MOUNTED[n as usize].fetch_add(1, Ordering::SeqCst);
+    MOUNTED_DEV[dev as usize].fetch_add(1, Ordering::SeqCst);
     let l = LOOPS.lock()[n as usize];
     if !l.bound || r.size < r.lbs as u64 { loop_put(r); return Some(Err(-22)); }
     r.bind = l.gen;
     Some(Ok(r))
 }
+/// Would a mount of the loop device node `name` find a read-only device? None: it is no loop device with a file.
+pub fn loop_read_only(name: &[u8]) -> Option<bool> {
+    let b = synced();
+    let e = &b[find_name(&b, name)? as usize];
+    let n = match e.backing {
+        Backing::Loop(n) => n,
+        Backing::Part { parent, .. } => match b[parent as usize].backing { Backing::Loop(n) => n, _ => return None },
+        Backing::Disk(_) => return None,
+    };
+    LOOPS.lock()[n as usize].bound.then_some(e.ro)
+}
 /// How many [`LoopRef`]s there are of each loop device.
 static MOUNTED: [AtomicU32; MAX_LOOPS] = [const { AtomicU32::new(0) }; MAX_LOOPS];
+/// The same by registry slot: of the device itself or of one partition.
+static MOUNTED_DEV: [AtomicU32; MAX_BDEV] = [const { AtomicU32::new(0) }; MAX_BDEV];
 /// The binding under which an f2fs volume was mounted from the device (`loop_f2fs_ok`).
 static F2FS_ON: [AtomicU64; MAX_LOOPS] = [const { AtomicU64::new(0) }; MAX_LOOPS];
 /// A new file for a mounted device against a new f2fs mount: one of them sees the other.
@@ -988,6 +1091,7 @@ static CHAIN: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
 /// The mount is done with it. Sleeps: a device marked for that is released here.
 pub fn loop_put(r: LoopRef) {
     MOUNTED[r.n as usize].fetch_sub(1, Ordering::SeqCst);
+    MOUNTED_DEV[r.dev as usize].fetch_sub(1, Ordering::SeqCst);
     crate::tmp_fdref_dec(&VnodeKind::BlockDev { dev: r.dev, seq: r.seq, pos: 0 });
     closed();
 }
@@ -1271,7 +1375,7 @@ fn write_refused(dev: u16, root: Root, abs: u64, n: u64) -> bool {
 }
 
 /// BLKDISCARD: `arg` points to `u64 { start, length }` in bytes. The same bytes are off limits as for a write, and those of
-/// every mounted filesystem (EBUSY). On Linux it is blkdiscard(8) that refuses those, with O_EXCL, which means nothing here.
+/// every mounted filesystem (EBUSY). On Linux only a program that opens the device with O_EXCL, as blkdiscard(8) does, is kept from those.
 fn discard(dev: u16, arg: usize) -> isize {
     let Some([off, len]) = sched::uaccess::read_user::<[u64; 2]>(arg) else { return -14 };
     let (root, base, size) = match resolve(dev) { Some(r) => r, None => return -6 };
@@ -1374,6 +1478,22 @@ struct WinSlot { used: bool, disk: u32, ofd: u32, n: u8, r: [(u64, u64); WRWIN_M
 static WINDOWS: Mutex<[WinSlot; WRWIN_SLOTS]> =
     Mutex::new([WinSlot { used: false, disk: 0, ofd: 0, n: 0, r: [(0, 0); WRWIN_MAX_RANGES] }; WRWIN_SLOTS]);
 
+/// Windows in use, so that the close of another file does not look.
+static WINDOWS_LIVE: AtomicU32 = AtomicU32::new(0);
+
+/// Description `ofd` is gone: so is its window.
+pub(crate) fn window_closed(ofd: u32) {
+    if WINDOWS_LIVE.load(Ordering::Acquire) == 0 { return; }
+    let mut w = WINDOWS.lock();
+    for s in w.iter_mut().filter(|s| s.used && s.ofd == ofd) { win_drop(s); }
+}
+
+fn win_drop(s: &mut WinSlot) {
+    s.used = false;
+    WINDOWS_LIVE.fetch_sub(1, Ordering::Release);
+    super::dbg_str("[BLK] write window closed (disk "); super::dbg_dec(s.disk as usize); super::dbg_str(")\n");
+}
+
 enum WinCheck { None, Inside, Outside }
 
 /// Windows of disk `i` whose description is still open. Stale slots are
@@ -1384,8 +1504,7 @@ fn window_check(i: u32, abs: u64, n: u64) -> WinCheck {
     let mut inside = false;
     for s in w.iter_mut().filter(|s| s.used && s.disk == i) {
         if !super::ofd::live(s.ofd) {
-            s.used = false;
-            super::dbg_str("[BLK] write window closed (disk "); super::dbg_dec(i as usize); super::dbg_str(")\n");
+            win_drop(s);
             continue;
         }
         any = true;
@@ -1423,7 +1542,8 @@ fn blkwrwin(pid: u32, ofd_id: u32, backing: Backing, size: u64, ro: bool, arg: u
         match a.checked_add(l) { Some(e) if e <= size => {}, _ => return -22 }
         r[k] = (a, l);
     }
-    if !super::ofd::live(ofd_id) { return -9; }
+    // Its last close must come to `window_closed`. False: closed already.
+    if !super::ofd::mark_watched(ofd_id) { return -9; }
     let special = BDEVS.lock().iter().any(|e| e.in_use && e.special && e.backing == Backing::Disk(i));
     if cnt > 0 && ro && !special {
         // Implied runtime write enable, unless the boot policy (blk.rw=) forbids it.
@@ -1442,12 +1562,14 @@ fn blkwrwin(pid: u32, ofd_id: u32, backing: Backing, size: u64, ro: bool, arg: u
     let slot = w.iter().position(|s| s.used && s.disk == i && s.ofd == ofd_id)
         .or_else(|| w.iter().position(|s| !s.used || !super::ofd::live(s.ofd)));
     let slot = match slot { Some(s) => s, None => return -16 }; // EBUSY
-    if cnt == 0 {
-        w[slot].used = false;
-    } else {
+    if w[slot].used && (cnt == 0 || w[slot].ofd != ofd_id) { win_drop(&mut w[slot]); }
+    if cnt != 0 {
+        if !w[slot].used { WINDOWS_LIVE.fetch_add(1, Ordering::Release); }
         w[slot] = WinSlot { used: true, disk: i, ofd: ofd_id, n: cnt as u8, r };
     }
     drop(w);
+    // Closed meanwhile: that close did not see the window.
+    if !super::ofd::live(ofd_id) { window_closed(ofd_id); return -9; }
     super::dbg_str("[BLK] write window set on disk "); super::dbg_dec(i as usize);
     super::dbg_str(", ranges "); super::dbg_dec(cnt); super::dbg_str(" by pid "); super::dbg_dec(pid as usize);
     super::dbg_str("\n");

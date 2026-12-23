@@ -521,6 +521,21 @@ pub unsafe fn phase5_dio_mmap() {
             munmap(p, 4096);
         }
         verdict(b"fuse5_dio_pread_sees_mmap_store", ok2);
+        // The daemon's data changes behind the cache: a new shared mapping shows it.
+        let p = mmap(core::ptr::null_mut(), 4096, 3, 1, f, 0);
+        let mut ok3 = false;
+        if ok_map(p) {
+            let old = p.add(500).read_volatile();
+            munmap(p, 4096);
+            let w = open5(b"peekd", O_RDWR);
+            let new = [old ^ 0x11];
+            ok3 = w >= 0 && lseek(w, 500, 0) == 500 && write(w, new.as_ptr(), 1) == 1;
+            if w >= 0 { close(w); }
+            let p = mmap(core::ptr::null_mut(), 4096, 3, 1, f, 0);
+            ok3 = ok3 && ok_map(p) && p.add(500).read_volatile() == new[0];
+            if ok_map(p) { munmap(p, 4096); }
+        }
+        verdict(b"fuse5_dio_new_shared_map_is_fresh", ok3);
         close(f);
         if wd > 0 { kill_child(wd); }
     }

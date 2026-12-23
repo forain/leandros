@@ -86,9 +86,17 @@ static void sb_hidden_ns0(void) {
 
 /* Counters: no mount namespace may exist at baseline, and CLONE_NEWNS is
  *  */
+/* Is no mount namespace waiting to be freed? The counters stand below all the rows of /proc/mntselftest. */
+static int in_ns_dying0(void) {
+    static char buf[8192];
+    int n = -1;
+    char *q = slurp("/proc/mntselftest", buf, sizeof buf) > 0 ? strstr(buf, "ns_dying=") : NULL;
+    if (!q || sscanf(q, "ns_dying=%d", &n) != 1) { printf("  /proc/mntselftest: no ns_dying in %zu bytes\n", strlen(buf)); return 0; }
+    return n == 0;
+}
+
 static void ns0_invariants(void) {
-    static char buf[1024];
-    int ok = slurp("/proc/mntselftest", buf, sizeof buf) > 0 && strstr(buf, "ns_dying=0") != NULL;
+    int ok = in_ns_dying0();
     report("no_dying_ns", ok);
     char cwd[256];
     report("getcwd_ns0", getcwd(cwd, sizeof cwd) != NULL);
@@ -474,11 +482,6 @@ static void newns_suite(void) {
 #define MS_SLAVE_ (1UL << 19)
 #define MS_SHARED_ (1UL << 20)
 #endif
-
-static int in_ns_dying0(void) {
-    static char buf[1024];
-    return slurp("/proc/mntselftest", buf, sizeof buf) > 0 && strstr(buf, "ns_dying=0") != NULL;
-}
 
 static int vm_child(void *arg) {
     (void)arg;
@@ -2007,8 +2010,42 @@ static int nsfs_ns0_copied(int m) {
     int r = nn_join_check(file);
     return r ? 10 + r : 0;
 }
+/* ".." behind a link of /proc goes up from the directory the link leads to; what is no directory has none. 1: in a new mount
+ * namespace, with the directory on a tmpfs of that namespace. */
+static int fdp_dotdot(int newns) {
+    char d[64], p[128], b[8] = {0}; struct stat a, c;
+    snprintf(d, sizeof d, "/tmp/fdp.up%d", (int)getpid());
+    if (newns && (unshare(CLONE_NEWNS) < 0 || mount(NULL, "/", NULL, MS_REC | (1UL << 18), NULL) < 0)) return 1;
+    if (mkdir(d, 0755) < 0) return 2;
+    int r = 0, fd = -1, pp[2] = {-1, -1};
+    if (newns && mount("tmpfs", d, "tmpfs", 0, NULL) < 0) { rmdir(d); return 3; }
+    snprintf(p, sizeof p, "%s/in", d); if (mkdir(p, 0755) < 0) r = 4;
+    if (!r && ((fd = open(p, O_RDONLY | O_DIRECTORY)) < 0 || chdir(p) < 0 || pipe(pp) < 0)) r = 5;
+    snprintf(p, sizeof p, "%s/who", d);
+    int w = open(p, O_CREAT | O_WRONLY, 0644); if (!r && (w < 0 || write(w, "up", 2) != 2)) r = 6;
+    if (w >= 0) close(w);
+    snprintf(p, sizeof p, "/proc/self/fd/%d/../who", fd);
+    if (!r && (slurp(p, b, sizeof b) != 2 || strcmp(b, "up"))) r = 7;
+    snprintf(p, sizeof p, "/proc/%d/fd/%d/../in/../who", (int)getpid(), fd);
+    if (!r && (slurp(p, b, sizeof b) != 2 || strcmp(b, "up"))) r = 8;
+    if (!r && (slurp("/proc/self/cwd/../who", b, sizeof b) != 2 || strcmp(b, "up"))) r = 9;
+    if (!r && (stat("/proc/self/root/..", &a) < 0 || stat("/", &c) < 0 || a.st_ino != c.st_ino || a.st_dev != c.st_dev)) r = 10;
+    snprintf(p, sizeof p, "/proc/self/fd/%d/../who", pp[0]);
+    if (!r && (stat(p, &a) == 0 || errno != ENOTDIR)) r = 11;
+    if (!r && (stat("/proc/self/exe/../who", &a) == 0 || errno != ENOTDIR)) r = 12;
+    if (r) printf("  fdp_dotdot step %d errno=%d\n", r, errno);
+    if (chdir("/") < 0 && !r) r = 13;
+    if (fd >= 0) close(fd);
+    snprintf(p, sizeof p, "%s/who", d); unlink(p); snprintf(p, sizeof p, "%s/in", d); rmdir(p);
+    if (newns) umount2(d, 0);
+    rmdir(d);
+    return r;
+}
+
 static void fdpath_suite(void) {
     nsfd_close_leak();
+    report("proc_link_dotdot", nn_in_child(fdp_dotdot, 0));
+    report("proc_link_dotdot_newns", nn_in_child(fdp_dotdot, 1));
     report("mount_private_via_fd_link_root", nn_in_child(fdp_direct, 0));
     report("crun_make_private_walk_root", nn_in_child(fdp_walk, 0));
     report("crun_make_private_walk_mntns", nn_in_child(fdp_root_mntns, 0));
@@ -4892,9 +4929,10 @@ static void strict_ns_suite(void) {
     unlink("/tmp/mntiso-strict-l");
 }
 
-/* mntiso-bindpin (D5): a bind root is pinned by (dev, ino). The source is swapped on the host side
- * (ns 0) after the bind; access through the bind must be ESTALE (or ELOOP for a link), never the
- * replacement. m: 0 dir swap (NEW), 1 link swap (host sentinel), 2 unrelated renames keep working. */
+/* mntiso-bindpin (D5): a bind is of the directory, not of its name. The source is swapped on the host side (ns 0) after
+ * the bind; the bind goes on showing the old directory, wherever that is now, and never the replacement. m: 0 another
+ * directory gets the name (NEW), 1 a link does (host sentinel), 2 unrelated renames, 3 the directory is removed and
+ * another one made: nothing is left to show (ESTALE). */
 static int bp_child(int m, int rd, int wr) {
     if (unshare(CLONE_NEWNS) < 0) return 91;
     if (mount("/tmp/bp/vol", "/tmp/bp/mp", NULL, MS_BIND, NULL) < 0) return 92;
@@ -4902,11 +4940,17 @@ static int bp_child(int m, int rd, int wr) {
     if (slurp("/tmp/bp/mp/f", b, sizeof b) <= 0 || strncmp(b, "OLD", 3)) return 93;
     if (write(wr, &c, 1) != 1) return 94;
     if (read(rd, &c, 1) != 1) return 95;
+    int n, e;
+    if (m == 1) {
+        memset(b, 0, sizeof b); errno = 0;
+        n = slurp("/tmp/bp/mp/mntiso-secret", b, sizeof b); e = errno;
+        if (n > 0) { printf("  reached replacement: %s\n", b); return 11; }
+        if (e != ENOENT) { printf("  secret: n=%d errno=%d\n", n, e); return 13; }
+    }
     memset(b, 0, sizeof b); errno = 0;
-    int n = slurp(m == 1 ? "/tmp/bp/mp/mntiso-secret" : "/tmp/bp/mp/f", b, sizeof b), e = errno;
-    if (n > 0 && (!strncmp(b, "NEW", 3) || !strncmp(b, "HOST", 4))) { printf("  reached replacement: %s\n", b); return 11; }
-    if (m == 2) return n > 0 && !strncmp(b, "OLD", 3) ? 0 : 12;
-    if (n > 0 || (e != ESTALE && !(m == 1 && e == ELOOP))) { printf("  n=%d errno=%d\n", n, e); return 12; }
+    n = slurp("/tmp/bp/mp/f", b, sizeof b); e = errno;
+    if (n > 0 && !strncmp(b, "NEW", 3)) { printf("  reached replacement: %s\n", b); return 11; }
+    if (m == 3 ? n > 0 || e != ESTALE : n <= 0 || strncmp(b, "OLD", 3)) { printf("  n=%d errno=%d\n", n, e); return 12; }
     return 0;
 }
 static int bp_case(int m) {

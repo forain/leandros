@@ -644,6 +644,11 @@ Suspend is layered, from safe to risky, and everything past the first layer is b
    `pm.s3_xhci=auto|restore|reinit`.
 
 State: S3 works end to end in QEMU x86_64 (`echo +6 > wakealarm; echo mem > state`, resumed with `PM1_STS` RTC and WAK set).
+`suspendtest --s3` checks clocks, timers, steal time and disks across two such sleeps of one boot; `runtests.py x86_64 <tag> --suite s3guesthost` boots a
+guest for it. The wake resets the virtio devices. Each driver saves its device's setup before the sleep and programs it again after
+(`lib/src/virtio_state.rs`, hooks `virtio-*`); a freeze without a sleep leaves a running device alone. The GPU driver also makes the
+resources with guest memory again, so the console and a software-rendered desktop come back; 3D contexts are lost to their programs
+(`ECANCELED`). NVMe has no such hooks yet.
 On the laptop the first attempt did not come back and needed the power button; the AP-park step (to drop `nosmp`) and a
 supervised retry with the xHCI layer in place have not been done. Treat laptop S3 as unresolved; the freeze cycle is the
 part proven on hardware paths.
@@ -716,7 +721,7 @@ Microphone capture, jack sense and the display codec are in [audio.md](../audio.
 
 - External displays: HDMI lights and runs the desktop (`i915.extout=1 i915.extpipe=1`, still opt-in); DP and USB-C DP-in are unverified on the hardware ([laptop.md](laptop.md#external-outputs-and-multi-monitor)).
 - S3: see above. Thunderbolt is only inventoried (read-only), not driven.
-- This unit has no ambient-light sensor and no ST accelerometer; the Synaptics/Validity fingerprint reader (`138a:00ab`) is not driven (vendor class, judged not feasible). The inventory note has the full gap table.
+- This unit has no ambient-light sensor and no ST accelerometer; the Synaptics/Validity fingerprint reader (`138a:00ab`) has no kernel driver, as on Linux: `libfprint-validity` drives it through usbfs, for Alpine's `fprintd`. Not tried on this machine yet. Setup, as root: `apk add libfprint-validity-setup`, `fprint-validity-setup` (asks, then fetches the reader's data, which we do not ship), `fprint-login enable`; then each user, in the active local session: `env -u DBUS_SYSTEM_BUS_ADDRESS fprintd-enroll` (the desktop points that variable at its session bus, where fprintd is not). The password always keeps working. The inventory note has the full gap table.
 - Brightness keys and the touchpad finger test need a person at the keyboard; automated checks only prove the plumbing.
 
 ## AMD Zen 4 desktop (December 2026)

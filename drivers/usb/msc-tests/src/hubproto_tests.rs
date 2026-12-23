@@ -85,3 +85,11 @@ fn route_string_per_tier() {
     assert_eq!(child_route(0, 0, 0), None);
     assert_eq!(child_route(0, 0, 16), None);
 }
+
+#[test]
+fn devices_leave_before_their_hub() {
+    // Port paths: the hub itself, 2, 2.1, 2.15, 10, 1.1.1.1.1 (the route string has the first port in the lowest digit).
+    let mut r = [0x0, 0x2, 0x12, 0xF2, 0xA, 0x1_1111, 0x1111];
+    r.sort_by_key(|&r| removal_key(r));
+    assert_eq!(r, [0x1_1111, 0x1111, 0x12, 0xF2, 0x2, 0xA, 0x0]);
+}

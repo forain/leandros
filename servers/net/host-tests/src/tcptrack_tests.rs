@@ -167,6 +167,16 @@ fn windows_are_scaled_when_both_sides_say_so() {
 }
 
 #[test]
+fn only_a_syn_after_the_end_opens_again() {
+    let mut t = Track::NEW;
+    for (st, open) in [(0, false), (1, false), (2, false), (3, false), (4, true)] {
+        t.st = st;
+        assert_eq!(t.reopened(SYN), open);
+        for f in [ACK, FIN | ACK, RST, SYN | ACK, SYN | RST, 0] { assert!(!t.reopened(f)); }
+    }
+}
+
+#[test]
 fn reading_a_segment() {
     let mut b = vec![0u8; 20];
     b[4..8].copy_from_slice(&7u32.to_be_bytes());

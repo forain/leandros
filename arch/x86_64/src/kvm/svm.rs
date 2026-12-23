@@ -22,7 +22,7 @@ const MSR_EFER: u32 = 0xC000_0080;
 const MSR_SPEC_CTRL: u32 = 0x48;
 const MSR_PRED_CMD: u32 = 0x49;
 const MSR_TSC_AUX: u32 = 0xC000_0103;
-const MSR_TSC_RATIO: u32 = 0xC001_0104;
+const MSR_TSC_RATIO: u32 = 0xC000_0104;
 const EFER_SVME: u64 = 1 << 12;
 const EFER_AIBRSE: u64 = 1 << 21;
 
@@ -87,7 +87,7 @@ pub fn decode_caps(svm_eax: u32, svm_ebx: u32, svm_edx: u32, ext1_edx: u32, ext8
 }
 
 /// Probe (once) and return the host capabilities, or None without usable SVM. The TSC_RATIO check
-/// is a #GP-safe read and write of the default ratio 1.0; it fails under nesting (L1 of QEMU/KVM).
+/// is a #GP-safe read and write of the default ratio 1.0; a host that is itself a guest may refuse it.
 pub fn caps() -> Option<HostCaps> {
     if CAPS_STATE.load(Ordering::Acquire) != 2 {
         if CAPS_STATE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
@@ -163,6 +163,8 @@ pub fn ensure_enabled(cpu: usize) -> Result<(), crate::svm::EnableErr> {
         let e = rdmsr_raw(MSR_EFER);
         if e & EFER_AIBRSE == 0 { wrmsr_raw(MSR_EFER, e | EFER_AIBRSE); }
     }
+    // A reset or S3 left 1.0 behind, whatever the last guest had.
+    if caps().map_or(false, |c| c.tsc_rate) { wrmsr_raw(MSR_TSC_RATIO, 1 << 32); LAST_RATIO[cpu].store(1 << 32, Ordering::Relaxed); }
     EPOCH_SEEN[cpu].store(ep, Ordering::Relaxed);
     Ok(())
 }
@@ -330,6 +332,8 @@ pub fn ibpb_exit_count() -> u64 { IBPB_EXITS.iter().map(|a| a.load(Ordering::Rel
 /// Host SPEC_CTRL as first seen (u64::MAX = not read yet); the kernel never writes it, so the swap is skipped while both sides are 0.
 static HOST_SPEC: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_VM: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// TSC_RATIO of each CPU. Only guests feel it, so it stays until a guest needs another one.
+static LAST_RATIO: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static LAST_VMCB: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// Enter the guest once and return at the next #VMEXIT (exit code and info are in the VMCB). The
@@ -394,6 +398,11 @@ pub unsafe fn run(hw: &mut HwVcpu, check: bool, abort: Option<&dyn Fn() -> bool>
     if swap {
         ctx.host_spec = rdmsr_raw(MSR_SPEC_CTRL);
         if ctx.host_spec != eff { wrmsr_raw(MSR_SPEC_CTRL, eff); }
+    }
+
+    if c.tsc_rate {
+        let r = if hw.tsc_ratio == 0 { 1 << 32 } else { hw.tsc_ratio };
+        if LAST_RATIO[cpu].load(Ordering::Relaxed) != r { wrmsr_raw(MSR_TSC_RATIO, r); LAST_RATIO[cpu].store(r, Ordering::Relaxed); }
     }
 
     // DR7 is 0x400 (nothing enabled) in the host after every #VMEXIT and the host sets no hardware breakpoints, so the

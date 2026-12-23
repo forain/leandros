@@ -540,6 +540,18 @@ class Generated(Base):
         shutil.rmtree(out)
         self.assertIn("mkdir -m 777 /out/db", lk.CONTAINER_SH)
 
+    def test_unremovable_rest_with_an_older_python(self):
+        """Its TemporaryDirectory passes the error of chmod on although it is told to ignore errors."""
+        def cleanup(td):
+            td._finalizer.detach()
+            seen.append(td.name)
+            raise PermissionError(td.name)
+        seen = []
+        with unittest.mock.patch.object(tempfile.TemporaryDirectory, "cleanup", cleanup):
+            self.make()
+        self.assertEqual(len(seen), 1)
+        self.assertFalse(os.path.exists(seen[0]))
+
     def test_kill_leaves_no_container_and_no_directory(self):
         """A real SIGTERM to a process that waits for the container."""
         with open(self.tool, "w") as f:
@@ -608,7 +620,7 @@ class Generated(Base):
 class Records(unittest.TestCase):
     """Records of /lib/apk/db/installed against what apk 3.0.11 wrote for the same members (shadow-subids, tzdata)."""
 
-    def stanza(self, members, **kw):
+    def stanza(self, members, pkginfo=b"", **kw):
         def gz(entries):
             b = io.BytesIO()
             with tarfile.open(fileobj=b, mode="w", format=tarfile.PAX_FORMAT) as t:
@@ -620,7 +632,7 @@ class Records(unittest.TestCase):
                     t.addfile(ti, io.BytesIO(data))
             return gzip.compress(b.getvalue())
         with tempfile.NamedTemporaryFile(suffix=".apk") as f:
-            f.write(gz([("sig", b"", {})]) + gz([(".PKGINFO", b"pkgname = t\npkgver = 1-r0\narch = x86_64\n", {})]) + gz(members))
+            f.write(gz([("sig", b"", {})]) + gz([(".PKGINFO", b"pkgname = t\npkgver = 1-r0\narch = x86_64\n" + pkginfo, {})]) + gz(members))
             f.flush()
             return lk.apkdb.apk_stanza(f.name, **kw).decode().split("\n")
 
@@ -632,6 +644,11 @@ class Records(unittest.TestCase):
         self.assertEqual(sums["Abidjan"], "Z:" + lk.apkdb._b64sha1(b"zone"))
         self.assertEqual(sums["Link"], "Z:" + lk.apkdb._b64sha1(b"Accra"))
         self.assertNotIn("f:x", got)
+
+    def test_package_without_files(self):
+        """udev-init-scripts: its .dummy is not a file for apk, and the package still replaces another one."""
+        got = self.stanza([(".dummy", b"", {})], pkginfo=b"replaces = udev\ninstall_if = a b\n")
+        self.assertEqual(got[-4:], ["i:a b", "r:udev", "", ""])
 
     def test_mode_of_the_image(self):
         got = self.stanza([("sbin/unix_chkpwd", b"elf", {"mode": 0o2755, "gid": 42}), ("sbin/x", b"elf", {"mode": 0o2755, "gid": 42})],

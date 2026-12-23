@@ -1045,13 +1045,67 @@ static int persist_group(void)
     return nfail != 0;
 }
 
+/* The owner is a number of the caller's user namespace, like the ids of who attaches. */
+static int persist_mapped_body(int go)
+{
+    char c;
+    if (read(go, &c, 1) != 1 || setgid(0) != 0 || setuid(0) != 0) { printf("persist_mapped: FAIL (setup errno %d)\n", errno); return 1; }
+    int fd = tun_open("pm0", F_TAP | F_NO_PI, NULL);
+    CHECK("persist_mapped_create", fd >= 0 && ioctl(fd, TUNSETPERSIST, 1L) == 0);
+    CHECK("persist_mapped_owner", ioctl(fd, TUNSETOWNER, 5L) == 0);
+    CHECK("persist_mapped_beyond", ioctl(fd, TUNSETOWNER, 5000L) < 0 && errno == EINVAL && ioctl(fd, TUNSETGROUP, 5000L) < 0 && errno == EINVAL);
+    CHECK("persist_mapped_none", ioctl(fd, TUNSETOWNER, -1L) < 0 && errno == EINVAL);
+    if (fd >= 0) close(fd);
+    CHECK("persist_mapped_attach", attach_as("pm0", 5, 5, 0, 0) == 0);
+    CHECK("persist_mapped_other", attach_as("pm0", 6, 6, 0, 0) == EPERM);
+    fd = tun_open("pm0", F_TAP | F_NO_PI, NULL);
+    CHECK("persist_mapped_group", fd >= 0 && ioctl(fd, TUNSETGROUP, 7L) == 0);
+    if (fd >= 0) close(fd);
+    CHECK("persist_mapped_both", attach_as("pm0", 5, 7, 0, 0) == 0 && attach_as("pm0", 5, 5, 0, 0) == EPERM);
+    fd = tun_open("pm0", F_TAP | F_NO_PI, NULL);
+    CHECK("persist_mapped_off", fd >= 0 && ioctl(fd, TUNSETPERSIST, 0L) == 0);
+    if (fd >= 0) close(fd);
+    printf("persist_mapped: %d passed, %d failed\n", npass, nfail);
+    return nfail != 0;
+}
+
+static int persist_mapped(void)
+{
+    int up[2], go[2], ok = 1;
+    char c = 0;
+    if (pipe(up) || pipe(go)) return 1;
+    pid_t p = fork();
+    if (p == 0) {
+        close(up[0]); close(go[1]);
+        if (enter_ns() != 0 || write(up[1], &c, 1) != 1) _exit(1);
+        _exit(persist_mapped_body(go[0]));
+    }
+    close(up[1]); close(go[0]);
+    ok = read(up[0], &c, 1) == 1;
+    for (int i = 0; ok && i < 2; i++) {
+        char path[64];
+        snprintf(path, sizeof path, "/proc/%d/%s", (int)p, i ? "gid_map" : "uid_map");
+        int fd = open(path, O_WRONLY);
+        ok = fd >= 0 && write(fd, "0 100000 1000\n", 14) == 14;
+        if (fd >= 0) close(fd);
+    }
+    CHECK("persist_mapped_maps", ok);
+    if (ok) ok = write(go[1], &c, 1) == 1;
+    close(go[1]); close(up[0]);
+    int st = 0;
+    waitpid(p, &st, 0);
+    return !(ok && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
 static int persist_cases(void)
 {
     static const char *names[2] = { "pa0", "pb0" };
     if (enter_ns() != 0) { printf("persist: FAIL (unshare errno %d)\n", errno); return 1; }
     for (int i = 0; i < 2; i++) {
         int fd = tun_open(names[i], F_TAP | F_NO_PI, NULL);
-        CHECK("persist_create", fd >= 0 && ioctl(fd, TUNSETPERSIST, 1L) == 0 && ioctl(fd, TUNSETOWNER, (long)i + 1) == 0);
+        CHECK("persist_create", fd >= 0 && ioctl(fd, TUNSETPERSIST, 1L) == 0);
+        /* No id is mapped in this user namespace. */
+        CHECK("persist_owner_unmapped", ioctl(fd, TUNSETOWNER, (long)i + 1) < 0 && errno == EINVAL);
         if (fd >= 0) close(fd);
     }
     /* One thread per interface: nobody else uses it, so every attach succeeds. */
@@ -1159,6 +1213,11 @@ int main(void)
     if (c == 0) { npass = nfail = 0; _exit(persist_group()); }
     waitpid(c, &st, 0);
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { nfail++; printf("persist_group: FAIL (status %d)\n", st); }
+
+    c = fork();
+    if (c == 0) { npass = nfail = 0; _exit(persist_mapped()); }
+    waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { nfail++; printf("persist_mapped: FAIL (status %d)\n", st); }
 
     /* unprivileged, initial namespaces */
     c = fork();

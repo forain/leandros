@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 
 use crate::crc::{crc32_be, crc32c};
 use crate::error::{Error, Result};
+use crate::fastcommit::{self, Overlay};
 use crate::fs::Fs;
 use crate::map::Kind;
 use crate::util::*;
@@ -49,6 +50,8 @@ pub struct Replay {
     /// The last transaction has a commit block, but its checksums are wrong, and it was left out. Its blocks may be home already, and
     /// older copies of them may be in `map`: good enough to read the volume, never to write it.
     pub cut: bool,
+    /// What the fast commits after the last transaction change (`fastcommit`).
+    pub(crate) fast: Overlay,
 }
 
 impl Replay {
@@ -234,29 +237,25 @@ pub(crate) fn head<D: BlockDev>(fs: &Fs<D>) -> Result<Head<'_, D>> {
     Ok(Head { log, sb: b, seq: seq0, start, fc, max, first })
 }
 
-/// Build the replay map of a volume whose superblock says that the log must be recovered.
-pub(crate) fn recover<D: BlockDev>(fs: &Fs<D>) -> Result<Replay> {
-    let Head { mut log, sb: mut b, seq: seq0, start, fc, max, first } = head(fs)?;
+/// Build the replay map of a volume whose superblock says that the log must be recovered. Also returns the fast commits that count, which
+/// the caller lays over the volume once the map is in use.
+pub(crate) fn recover<D: BlockDev>(fs: &Fs<D>) -> Result<(Replay, Vec<u8>)> {
+    let Head { mut log, seq: seq0, start, fc, max, first, .. } = head(fs)?;
     if start == 0 {
-        return Ok(Replay::default()); // the log is empty
+        return Ok(Default::default()); // the log is empty
     }
     (log.first, log.last) = (first, max - fc);
     if start < log.first || start >= log.last {
         return Err(Error::Corrupt("journal superblock: start"));
     }
     let r = walk(&log, seq0, start)?;
-    if fc != 0 {
-        // Fast commits of the transaction after the last full one describe changes (new names, new extents) instead of blocks. Their area
-        // begins one block after the end of the ring (Linux: `j_fc_first = j_last + 1`); the block between is not used.
-        let used = log.last + 1 < max;
-        if used {
-            log.read(log.last + 1, &mut b)?;
-        }
-        if used && le16(&b, 0)? == 9 && le32(&b, 8)? == seq0.wrapping_add(r.transactions) {
-            return Err(Error::Unsupported("the log ends in fast commits (mount it on Linux once)"));
-        }
-    }
-    Ok(r)
+    // Fast commits of the transaction after the last full one describe changes (new names, new extents) instead of blocks. Their area
+    // begins one block after the end of the ring (Linux: `j_fc_first = j_last + 1`); the block between is not used.
+    let from = log.last + 1;
+    let area = if fc == 0 { 0 } else { max.saturating_sub(from) };
+    let tid = seq0.wrapping_add(r.transactions);
+    let fast = fastcommit::scan(|i, b| log.read(from + i, b), area, fs.sb.block_size(), fs.sb.inode_size as usize, tid)?;
+    Ok((r, fast))
 }
 
 /// Follow the log from block `start`, transaction `seq0`.
@@ -375,7 +374,7 @@ fn walk<D: BlockDev>(log: &Log<'_, D>, seq0: u32, start: u64) -> Result<Replay> 
         live.sort_unstable(); // the order of the log
         verify(log, &all, &live, seq0)?;
     }
-    Ok(Replay { map, transactions: tx, cut })
+    Ok(Replay { map, transactions: tx, cut, fast: Overlay::default() })
 }
 
 /// Check the content of the log blocks that will be used, reading neighbours together.

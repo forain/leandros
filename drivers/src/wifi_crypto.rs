@@ -1106,6 +1106,8 @@ pub fn find_gtk_kde(key_data: &[u8]) -> Option<Gtk> {
 /// Action requested of the caller by the supplicant.
 pub enum HsEvent {
     /// Transmit this EAPOL PDU (caller wraps it in LLC/SNAP + 802.11 data).
+    /// Not when a group key event before it failed: the AP then repeats its
+    /// message (see `Supplicant::group_key_refused`).
     Send(Vec<u8>),
     /// Install the pairwise temporal key (16-byte CCMP TK). Emitted after
     /// message 3 is verified, after the `Send(msg4)` event: the caller
@@ -1288,6 +1290,19 @@ impl Supplicant {
         }
     }
 
+    /// The hardware did not take the group key (`key_id` 0..=3) or integrity group key (4, 5) of the
+    /// last message: it is not in use, so the AP's next message with it installs it. The answer to a
+    /// group message is not sent then, or the AP would not repeat it. Never for a key
+    /// that was accepted, that would start its packet numbers again.
+    pub fn group_key_refused(&mut self, key_id: u8) {
+        if key_id < 4 {
+            zeroize(&mut self.gtks[key_id as usize]);
+            self.gtks[key_id as usize] = Vec::new();
+        } else {
+            self.igtks[(key_id & 1) as usize] = None;
+        }
+    }
+
     fn err(msg: &'static str) -> Vec<HsEvent> {
         vec![HsEvent::Error(msg)]
     }
@@ -1464,8 +1479,10 @@ impl Supplicant {
             &[],
         );
         eapol_set_mic(&ptk.kck, &mut reply);
-        let mut ev = vec![HsEvent::Send(reply)];
+        // The answer comes last: it tells the AP that the keys are in.
+        let mut ev = Vec::new();
         self.group_keys(gtk, k.rsc, &data, &mut ev);
+        ev.push(HsEvent::Send(reply));
         ev
     }
 }

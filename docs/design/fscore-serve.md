@@ -73,7 +73,9 @@ option `fscore=0|1` are ignored for FUSE.
   entry whose attributes are invalid (given back at once with FORGET) and entries the caller's buffer could not take.
   FORGET is sent with the exact count (BATCH_FORGET for >1 node on minor >= 16) by `drop_caches` (also what
   umount does before DESTROY), `evict`, and when the table passes 262144 nodes. Nodes with an open handle are
-  kept. Every trait call on a node id the server never returned is ESTALE.
+  kept. While an overlay is mounted over the file system (`Serve::stacked`) `drop_caches` forgets none, the table may have
+  twice as many, and the roots of the layers stay. The daemon gets no FORGET for what goes past that, so it gives no node id to
+  another file; the overlay looks such a file up again by its path (Linux keeps the ones the overlay has dentries of). Every trait call on a node id the server never returned is ESTALE.
 * **TTLs**: `entry_valid`/`attr_valid` (sec+nsec, saturated) become `Entry::{entry,attr}_ttl_ns`; `getattr_ttl`
   carries the GETATTR TTL into the icache; a LOOKUP reply with node id 0 is a negative entry with the reply's TTL
   (`InodeOps::lookup2` -> `Lookup::Neg`), an ENOENT error is not cached (TTL 0, like Linux).
@@ -109,7 +111,7 @@ option `fscore=0|1` are ignored for FUSE.
   its target; O_TRUNC opens first, then truncates (handle released on error); chown/chmod/utimens use
   CAP_CHOWN/CAP_FOWNER over the inode; ACL xattrs are validated and mapped to kernel ids; `seed` does not cache
   "no ACL" on ACL filesystems; `DevTransport` carries the connection generation (`open_id`); over 262144 nodes the
-  least recently answered half is FORGOTten (no full `drop_caches` per lookup). Trailing slashes never reach the
+  least recently answered half is FORGOTten (no full `drop_caches` per lookup; below an overlay, over 524288). Trailing slashes never reach the
   filesystem today (the VFS strips them in `servers/vfs`), so the fscore handling is untested end to end.
 * **Open limits**: stat reports the node id as `st_ino`; `ftruncate`/`fstat` do not pass the file handle to the
   daemon. The data path is described in "FUSE data path" below.

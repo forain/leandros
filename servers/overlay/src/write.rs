@@ -154,12 +154,18 @@ impl OvlFs {
         self.ne(parent, name); self.nt(parent); self.nt(e.ino);
     }
 
-    /// Does `name` exist (not whited out) in a lower layer of directory stack `stack`?
-    fn lower_has(&self, stack: &[(u16, Ino)], name: &[u8]) -> R<bool> {
+    /// Does `name` exist (not whited out) in a lower layer of directory `dir`?
+    fn lower_has(&self, dir: Ino, name: &[u8]) -> R<bool> {
+        self.again(dir.0, || {
+            let stack = self.node(dir.0)?.stack.lock().copies.clone();
+            self.stack_has(&stack, name)
+        })
+    }
+    fn stack_has(&self, stack: &[(u16, Ino)], name: &[u8]) -> R<bool> {
         for &(li, r) in stack {
             if li == 0 { continue; }
             match self.layers[li as usize].fs.lookup(r, name, &self.cx) {
-                Ok(e) => return Ok(!self.is_wh(li, self.dir_xwh(li, r), &e)),
+                Ok(e) => return Ok(!self.whited(li, r, &e)),
                 Err(e) if e == ENOENT => continue,
                 Err(e) => return Err(e),
             }
@@ -347,6 +353,7 @@ impl OvlFs {
                 Err(e) if e == ENODATA || e == EOPNOTSUPP => cap.clear(),
                 Err(e) => return Err(e),
             }
+            let mut late = fs.late_sample(up);
             self.copy_data(src, up, a.size)?;
             if !cap.is_empty() { self.layers[0].changing(|fs| fs.xattr_set(up, XattrNs::Security, b"capability", &cap, 0))?; }
             if a.mode & 0o6000 != 0 { fs.setattr(up, &SetAttr { mask: sa::MODE, mode: a.mode & 0o7777, ..SetAttr::default() }, &self.cx)?; }
@@ -354,7 +361,7 @@ impl OvlFs {
                 let (fh, _) = fs.open(up, 1, &self.cx)?;
                 let r = self.layers[0].reading(|fs| fs.fsync(up, fh, true));
                 self.layers[0].reading(|fs| fs.release(up, fh));
-                r?;
+                r.and(fs.late_error(up, &mut late))?;
             }
             // A link or a rename is not a change of the data.
             let _ = fs.setattr(up, &SetAttr { mask: sa::ATIME | sa::MTIME, atime_ns: a.atime_ns, mtime_ns: a.mtime_ns, ..SetAttr::default() }, &self.cx);
@@ -371,15 +378,38 @@ impl OvlFs {
     pub(crate) fn copy_up(&self, ino: u64, need: Need) -> R<Ino> {
         if !self.rw { return Err(EROFS); }
         let n = self.node(ino)?;
+        let (li, up) = self.top(&n);
+        if li == 0 && (need == Need::Meta || n.stack.lock().data.is_none()) { return Ok(up); }
+        self.with_upper(ino, need, false, |_, up| Ok(up))
+    }
+
+    /// Copy node `ino` up as `copy_up` does, and run `f` on it and its upper object while it cannot lose its name: a change that
+    /// has found the file by its name reaches it, as the reference to the inode sees to on Linux. `linked`: ENOENT for a file of
+    /// a lower layer that has no name any more. `f` takes no lock of `lock.rs`, and
+    /// runs once: what a layer has forgotten is looked up again only before it.
+    pub(crate) fn with_upper<T>(&self, ino: u64, need: Need, linked: bool, f: impl FnOnce(&Node, Ino) -> R<T>) -> R<T> {
+        if !self.rw { return Err(EROFS); }
+        let mut f = Some(f);
+        // The error of `f` itself goes out inside, so that `again` does not take it for one of the copy.
+        self.again(ino, || self.upper_way(ino, need, linked, &mut f))?
+    }
+    fn upper_way<T>(&self, ino: u64, need: Need, linked: bool, f: &mut Option<impl FnOnce(&Node, Ino) -> R<T>>) -> R<R<T>> {
+        let n = self.node(ino)?;
         loop {
-            let (li, rino) = self.top(&n);
-            if li == 0 {
-                if need != Need::Meta && n.stack.lock().data.is_some() {
-                    let _copying = self.hold_copy(&n)?;
-                    self.finish_data(&n, rino, need)?;
-                }
-                return Ok(rino);
-            }
+            self.parents_up(ino, &n)?;
+            let _named = self.hold_copy(&n)?;
+            if linked && self.top(&n).0 != 0 && n.gone.load(Ordering::SeqCst) { return Err(ENOENT); }
+            self.copy_one(&n, need)?;
+            let (li, up) = self.top(&n);
+            if li != 0 { continue; }
+            self.finish_data(&n, up, need)?;
+            return Ok(f.take().map_or(Err(EIO), |f| f(&n, up)));
+        }
+    }
+
+    /// Copy the directories above `n` (node `ino`) up, topmost first, when it is not in the upper layer itself.
+    fn parents_up(&self, ino: u64, n: &Arc<Node>) -> R<()> {
+        while self.top(n).0 != 0 {
             // The highest one whose parent is in the upper layer already.
             let (mut at, mut an) = (ino, n.clone());
             loop {
@@ -389,13 +419,16 @@ impl OvlFs {
                 if self.top(&pn).0 == 0 { break; }
                 (at, an) = (p, pn);
             }
-            self.copy_one(&an, if at == ino { need } else { Need::Meta })?;
+            if at == ino { return Ok(()); }
+            let _copying = self.hold_copy(&an)?;
+            self.copy_one(&an, Need::Meta)?;
         }
+        Ok(())
     }
 
-    /// Copy `n` up unless another thread did so while this one waited.
+    /// Copy `n` up, unless another thread did or it was moved to a directory that is not in the upper layer. The caller holds
+    /// `Node::cpl`.
     fn copy_one(&self, n: &Node, need: Need) -> R<()> {
-        let _copying = self.hold_copy(n)?;
         let (li, rino) = self.top(n);
         if li == 0 { return Ok(()); }
         // Neither changes while we hold `cpl`: who takes the name away needs it too.
@@ -414,6 +447,7 @@ impl OvlFs {
             if a.is_dir() { st.copies.insert(0, (0, new)); } else { st.copies = file; }
             st.data = meta_only.then_some(src);
         }
+        if !named { n.nameless.store(true, Ordering::SeqCst); }
         // The other names keep the lower file: this one is another file now, and shows so.
         if n.shown.load(Ordering::Relaxed) != 0 { n.shown.store(self.tag(0, new), Ordering::Relaxed); }
         Ok(())
@@ -421,20 +455,41 @@ impl OvlFs {
 
     pub(crate) fn w_setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> {
         let need = if sa.mask & fscore::sa::SIZE == 0 { Need::Meta } else if sa.size == 0 { Need::Nothing } else { Need::Data };
-        let up = self.copy_up(ino.0, need)?;
-        // The set-id kill of a write stays the kernel's own change (Serve asks for it with this flag).
-        let r = self.ufs().setattr(up, sa, &Cx { _rsvd: cx._rsvd & CX_KILLPRIV, ..self.cx });
-        self.nt(up);
+        let r = self.with_upper(ino.0, need, false, |_, up| {
+            // The set-id kill of a write stays the kernel's own change (Serve asks for it with this flag).
+            let r = self.ufs().setattr(up, sa, &Cx { _rsvd: cx._rsvd & CX_KILLPRIV, ..self.cx });
+            self.nt(up);
+            r
+        });
         if sa.mask & fscore::sa::SIZE != 0 { self.do_inval(ino.0, 0, 1 << 50); }
         r
     }
 
     pub(crate) fn w_xattr(&self, ino: Ino, f: impl FnOnce(&Arc<dyn Fs>, Ino) -> R<()>) -> R<()> {
-        let up = self.copy_up(ino.0, Need::Meta)?;
-        let r = self.layers[0].changing(|fs| f(fs, up));
-        self.nt(up);
-        r
+        self.with_upper(ino.0, Need::Meta, false, |_, up| {
+            let r = self.layers[0].changing(|fs| f(fs, up));
+            self.nt(up);
+            r
+        })
     }
+
+    /// `n` is about to lose its name. If somebody has it open by way of a lower layer, from before it was copied up, its upper
+    /// object would go with the name: it is kept open until they are done. The caller holds `Node::cpl`.
+    fn keep(&self, n: &Node) {
+        let (li, up) = self.top(n);
+        if li != 0 || n.below.load(Ordering::SeqCst) == 0 || n.kept.lock().is_some() { return; }
+        if !self.layers[0].reading(|fs| fs.getattr(up)).is_ok_and(|a| a.kind() == S_IFREG) { return; }
+        // Without memory for it the name goes all the same.
+        let Ok((fh, _)) = self.ufs().open(up, 0, &self.cx) else { return };
+        *n.kept.lock() = Some((up, fh));
+        if n.below.load(Ordering::SeqCst) == 0 { self.unkeep(n); }
+    }
+    fn unkeep(&self, n: &Node) {
+        let k = n.kept.lock().take();
+        if let Some((up, fh)) = k { self.layers[0].reading(|fs| fs.release(up, fh)); }
+    }
+    /// One less has, or is getting, `n` open by way of a lower layer (`Node::below`).
+    pub(crate) fn below_done(&self, n: &Node) { if n.below.fetch_sub(1, Ordering::SeqCst) == 1 { self.unkeep(n); } }
 
     /// The path (`/a/b`, root = empty) at which the lower layers hold directory `ino`: its own redirect when it has one,
     /// else the parent's lower path plus its name.
@@ -486,11 +541,10 @@ impl OvlFs {
         if dn.gone.load(Ordering::SeqCst) { return Err(ENOENT); }
         match self.lookup_nolock(dir, name, cx) { Ok(_) => return Err(EEXIST), Err(e) if e == ENOENT => {} Err(e) => return Err(e) }
         let pup = self.copy_up(dir.0, Need::Meta)?;
-        let dstack: Vec<(u16, Ino)> = dn.stack.lock().copies.clone();
         let fs = self.ufs();
         let upstate = fs.lookup(pup, name, &self.cx);
         let (mode, acls) = self.created(pup, &nn, mode)?;
-        let had_wh = matches!(&upstate, Ok(e) if self.is_wh(0, self.dir_xwh(0, pup), e));
+        let had_wh = matches!(&upstate, Ok(e) if self.whited(0, pup, e));
         let (is_dir, is_link) = (matches!(nn, NewNode::Dir), matches!(nn, NewNode::Symlink(_)));
         // In a setgid directory a new object takes the directory's group, a new directory the bit too (Linux
         // `inode_init_owner`): the upper file system sees only the workdir, which has none.
@@ -501,7 +555,7 @@ impl OvlFs {
             mode = if is_dir { mode | 0o2000 } else { cx.strip_sgid(mode, da.mode, da.gid) };
         }
         // Asked before anything is made: a lower layer may take its time.
-        let opaque = is_dir && (had_wh || self.lower_has(&dstack, name)?);
+        let opaque = is_dir && (had_wh || self.lower_has(dir, name)?);
         let t = self.tmpname();
         // The caller's file, made with the mounter's rights: no chown, so the mounter needs no CAP_CHOWN (Linux `ovl_setup_cred_for_create`).
         let e = fs.create(self.workd, &t, nn, mode, &Cx { fsuid: cx.fsuid, fsgid: gid, ..self.cx })?;
@@ -577,11 +631,11 @@ impl OvlFs {
         } else if isdir { return Err(EISDIR); }
         let pup = self.copy_up(dir.0, Need::Meta)?;
         let _no_copy = self.hold_copy(&vn)?; // a copy-up under way would publish the name again
-        let dstack: Vec<(u16, Ino)> = dn.stack.lock().copies.clone();
-        let lower = self.lower_has(&dstack, name)?;
+        if !isdir { self.keep(&vn); }
+        let lower = self.lower_has(dir, name)?;
         let fs = self.ufs();
         let up = fs.lookup(pup, name, &self.cx);
-        let upper_obj = matches!(&up, Ok(u) if !self.is_wh(0, self.dir_xwh(0, pup), u));
+        let upper_obj = matches!(&up, Ok(u) if !self.whited(0, pup, u));
         let _changing = self.changing(&dn);
         if upper_obj {
             if isdir {
@@ -618,15 +672,21 @@ impl OvlFs {
         if dn.gone.load(Ordering::SeqCst) { return Err(ENOENT); }
         match self.lookup_nolock(dir, name, cx) { Ok(_) => return Err(EEXIST), Err(e) if e == ENOENT => {} Err(e) => return Err(e) }
         let sn = self.node(ino.0)?;
-        let (sli, sr) = self.top(&sn);
-        if self.layers[sli].reading(|fs| fs.getattr(sr))?.is_dir() { return Err(EPERM); }
+        let sli = self.top(&sn).0;
+        if InodeOps::getattr(self, ino)?.is_dir() { return Err(EPERM); }
         if sli != 0 && sn.gone.load(Ordering::SeqCst) { return Err(ENOENT); }
-        let up = self.copy_up(ino.0, Need::Data)?;
         let pup = self.copy_up(dir.0, Need::Meta)?;
+        self.with_upper(ino.0, Need::Data, true, |sn, up| self.link_upper(sn, up, ino, &dn, dir, pup, name))
+    }
+
+    /// The part of `w_link` for which the file keeps its name: upper object `up` of node `sn` gets the name `pup/name` too.
+    fn link_upper(&self, sn: &Node, up: Ino, ino: Ino, dn: &Node, dir: Ino, pup: Ino, name: &[u8]) -> R<Entry> {
+        // Without a name left there is nothing to link (Linux `vfs_link`), also when a copy of it is in the workdir.
+        if sn.nameless.load(Ordering::SeqCst) || self.layers[0].reading(|fs| fs.getattr(up))?.nlink == 0 { return Err(ENOENT); }
         let fs = self.ufs();
         let t = self.tmpname();
         fs.link(up, self.workd, &t, &self.cx)?;
-        let _changing = self.changing(&dn);
+        let _changing = self.changing(dn);
         if let Err(x) = fs.rename(self.workd, &t, pup, name, RenameFlags(0), &self.cx) {
             let _ = fs.unlink(self.workd, &t, false, &self.cx);
             self.ne(self.workd, &t); self.nt(up);
@@ -673,7 +733,9 @@ impl OvlFs {
             let upper_only = { let st = sn.stack.lock(); st.copies.len() == 1 && st.copies[0].0 == 0 };
             if !upper_only {
                 if !self.redirect_on.load(Ordering::Relaxed) { return Err(EXDEV); }
-                redirect = Some(self.lower_path(se.ino.0)?);
+                let p = self.lower_path(se.ino.0)?;
+                if p.len() > crate::MAX_PATH { return Err(EXDEV); } // no lookup would follow it
+                redirect = Some(p);
             }
         }
         let spup = self.copy_up(od.0, Need::Meta)?;
@@ -681,15 +743,14 @@ impl OvlFs {
         let up = if isdir { if redirect.is_some() { self.copy_up(se.ino.0, Need::Meta)? } else { self.top(&sn).1 } } else { self.copy_up(se.ino.0, Need::Data)? };
         // From here on nobody copies the object up whose name is taken over: it would publish that name again.
         let _no_copy = match &tn { Some(t) => Some(self.hold_copy(t)?), None => None };
-        let sdstack: Vec<(u16, Ino)> = odn.stack.lock().copies.clone();
-        let ddstack: Vec<(u16, Ino)> = ndn.stack.lock().copies.clone();
-        let src_lower = self.lower_has(&sdstack, on)?;
-        let dst_lower = self.lower_has(&ddstack, nn)?;
+        if let (Some(t), false) = (&tn, isdir) { self.keep(t); }
+        let src_lower = self.lower_has(od, on)?;
+        let dst_lower = self.lower_has(nd, nn)?;
         let fs = self.ufs();
         let _changing = (self.changing(&odn), across.then(|| self.changing(&ndn)));
         // What a directory replaces: a whiteout (`Some(true)`: a device node, good at any place) or an empty directory.
         let over = match fs.lookup(dpup, nn, &self.cx) {
-            Ok(d) if self.is_wh(0, self.dir_xwh(0, dpup), &d) => isdir.then_some(crate::is_whiteout(&d.attr)),
+            Ok(d) if self.whited(0, dpup, &d) => isdir.then_some(crate::is_whiteout(&d.attr)),
             Ok(d) if d.attr.is_dir() => Some(false),
             _ => None,
         };

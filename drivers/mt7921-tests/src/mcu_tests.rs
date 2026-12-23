@@ -250,3 +250,105 @@ fn beacon_loss_and_chan_domain() {
     let d = channel_domain(*b"US", &[(1, 0), (36, 0x10)], 1, 1, 0);
     assert_eq!(d, h("5553 0000 00 03 03 00 01 01 00 00  0100 0000 00000000  2400 0000 10000000"));
 }
+
+#[test]
+fn hw_scan_request_layout() {
+    let chans: Vec<(u8, u8)> = (0..40).map(|i| (1 + (i > 12) as u8, i as u8 + 1)).collect();
+    let q = hw_scan(0x85, 0, &ScanReq { active: true, ssid: b"net".to_vec(), chans, ies: vec![1, 2, 0x82, 0x84] });
+    assert_eq!(q.len(), 1186);
+    assert_eq!(q[..16], h("85 00 01 04 01 02 20 01  03000000 6e6574 00")[..]);
+    assert!(q[16..158].iter().all(|&b| b == 0));
+    assert_eq!((q[158], q[159]), (4, 32));
+    assert_eq!(q[160..162], [1, 1]);
+    assert_eq!(q[222..230], h("02 20 0400 01 02 82 84")[..]);
+    assert_eq!(q[826..834], h("08 00 0000 02 21 02 22")[..]);
+    assert_eq!(q[1110..1116], [0xff; 6]);
+    assert_eq!(q[1185], 1);
+
+    let q = hw_scan(1, 0, &ScanReq::default());
+    assert_eq!(q[..8], h("01 00 00 01 00 00 20 01")[..], "passive, wildcard");
+    assert_eq!((q[158], q[159], q[826], q[1185]), (0, 0, 0, 0));
+    assert_eq!(cancel_hw_scan(5), [5, 0, 0, 0]);
+    // oversized input is cut, not a panic
+    let q = hw_scan(1, 0, &ScanReq { active: true, ssid: vec![7; 40], chans: vec![(1, 1); 65], ies: vec![9; 700] });
+    assert_eq!((q.len(), q[8], q[158], q[224], q[225]), (1186, 32, 0, 0x58, 2));
+}
+
+#[test]
+fn init_commands() {
+    assert_eq!(efuse_buffer_mode(), h("00 01 0000"));
+    let mut want = h("50050000 00000000");
+    want.extend([0; 16]);
+    assert_eq!(efuse_access(EE_HW_TYPE), want);
+    want[8 + 0xb] = 0x31;
+    assert_eq!(parse_efuse_access(&want, EE_HW_TYPE), Some(0x31));
+    assert_eq!(parse_efuse_access(&want[..12], EE_HW_TYPE), None);
+    assert_eq!(rts_thresh(0x92b, 0), h("01 00 0000 2b090000 02000000"));
+    let rule = crate::fw::ClcRule { alpha2: *b"00", kind: *b"-0", data: &[7, 8, 9] };
+    let c = set_clc(1, ENVIRON_INDOOR, true, &rule);
+    assert_eq!(c.len(), 79);
+    assert_eq!(c[..15], h("01 00 4f00 01 01 00 01 3030 2d30 00 ff 00")[..]);
+    assert_eq!(c[74..], [0, 0, 7, 8, 9]);
+}
+
+#[test]
+fn bss_and_edca_requests() {
+    assert_eq!(bss_qos(true), h("0f00 0800 01 000000"));
+    // channel 36 of an 80 MHz block around 42, two chains
+    assert_eq!(uni_bss_rlm(0, 36, 42, CMD_CBW_80MHZ, 1, 3), h("00000000 0200 1000 24 2a 00 02 02 03 01 04 01 01 0000"));
+    assert_eq!(uni_bss_rlm(1, 6, 6, CMD_CBW_20MHZ, 0, 1), h("01000000 0200 1000 06 06 00 00 01 01 01 00 00 00 0000"));
+    let e = |a, b, c, d| Edca { cw_min: a, cw_max: b, txop: c, aifs: d };
+    let q = set_edca(0, 0, true, &[e(3, 7, 47, 2), e(7, 15, 94, 2), e(15, 1023, 0, 3), e(0, 0, 0, 7)]);
+    assert_eq!(
+        q,
+        h("0700 0f00 5e00 0200 0000  0300 0700 2f00 0200 0000  0f00 ff03 0000 0300 0000  0500 0a00 0000 0700 0000  00 01 00 00")
+    );
+}
+
+#[test]
+fn station_capability_tlvs() {
+    assert_eq!(sta_rec_ht(0x09ef), h("0900 0800 ef09 0000"));
+    assert_eq!(sta_rec_vht(0x0390_59b2, 0xfffa, 0xfffa), h("0a00 1000 b2599003 faff faff 00000000"));
+    assert_eq!(sta_rec_hw_amsdu(true), h("0f00 0800 08 01 01 00"));
+    assert_eq!(sta_rec_phy(0x150, PHY_TYPE_OFDM | PHY_TYPE_HT | PHY_TYPE_VHT, 3, 5, 0x8c), h("1500 0c00 5001 38 17 00 8c 00 00"));
+    let mut m = [0u8; 10];
+    m[0] = 0xff;
+    m[1] = 0xff;
+    // 2.4 GHz: all four CCK and eight OFDM rates; 5 GHz: eight OFDM rates
+    assert_eq!(sta_rec_ra(true, 0xfff, &m), h("0100 1000 cf3f ffff 0000000000000000"));
+    assert_eq!(sta_rec_ra(false, 0xff, &m), h("0100 1000 c03f ffff 0000000000000000"));
+    assert_eq!(sta_rec_ba_rx(5, true, 0x123, 64, true), h("0600 0c00 05 02 01 20 2301 4000"));
+}
+
+#[test]
+fn key_tlvs() {
+    let k = sta_rec_key(CIPHER_AES_CCMP, 1, &[0xaa; 16]);
+    assert_eq!(k.len(), 44);
+    assert_eq!(k[..12], h("1100 2c00 00 01 0000 05 24 01 10")[..]);
+    assert_eq!((&k[12..28], &k[28..]), (&[0xaa; 16][..], &[0; 16][..]));
+    let k = sta_rec_key_bip(2, &[0xaa; 16], &[0xbb; 16]);
+    assert_eq!(k.len(), 80);
+    assert_eq!(k[..12], h("1100 5000 00 02 0000 05 24 02 10")[..]);
+    assert_eq!(k[44..48], h("0a 24 00 10")[..]);
+    assert_eq!((&k[12..28], &k[48..64]), (&[0xaa; 16][..], &[0xbb; 16][..]));
+}
+
+#[test]
+fn nested_wtbl_block() {
+    let peer = [2, 0xaa, 0, 0, 0, 1];
+    let mut n = wtbl_generic(&peer, 0, true, 5).to_vec();
+    n.push(wtbl_hdr_trans());
+    n.extend(wtbl_ht(0x0001, 2, 5, Some(7 << 23 | 1 << 4)));
+    let b = sta_rec_wtbl(0x101, WTBL_RESET_AND_SET, &n);
+    let mut want = h("0d00 5400 01 01 0600 01 000000");
+    want.extend(h("0000 1400 02aa00000001 00 00 00 01 00 00 0500 00 00"));
+    want.extend(h("0100 0c00 00 01 01 01 00000000"));
+    want.extend(h("0600 0800 01 00 01 00"));
+    want.extend(h("0200 0c00 01 01 07 05 00000000"));
+    want.extend(h("0300 0c00 01 00 01 00 00000000"));
+    want.extend(h("0d00 0800 00 000000"));
+    assert_eq!(b, want);
+    let ba = wtbl_ba_rx(&peer, 3, true, 64);
+    assert_eq!(ba, h("0800 1c00 03 02 0000 0000 00 00 4000 02aa00000001 03 00 01 00 00000000"));
+    assert_eq!(wtbl_ba_rx(&peer, 3, false, 64)[12..14], [0, 0]);
+}

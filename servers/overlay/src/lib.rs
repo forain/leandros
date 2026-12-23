@@ -13,7 +13,7 @@ pub mod opts;
 mod snap;
 mod write;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use alloc::vec::Vec;
@@ -73,25 +73,50 @@ pub(crate) struct Node {
     pub(crate) changes: AtomicU32,
     /// Of a directory, held while its names change (Linux: the inode's rwsem). See `lock.rs`.
     pub(crate) dirl: AtomicBool,
-    /// Held while the object is copied up or loses its name (Linux: `ovl_inode_lock`).
+    /// Held while the object is copied up or loses its name (Linux: `ovl_inode_lock`), and while a change is made to its upper object.
     pub(crate) cpl: AtomicBool,
+    /// Its copy was made when it had no name left, and is in the workdir.
+    pub(crate) nameless: AtomicBool,
+    /// Open files of it that are of a lower layer, and opens under way.
+    pub(crate) below: AtomicU32,
+    /// Its upper object, held open for those of `below` since its name is gone: (upper ino, handle).
+    pub(crate) kept: Mutex<Option<(Ino, Fh)>>,
 }
 impl Node {
     fn new(stack: Vec<(u16, Ino)>, data: Option<Data>, gen: u32, shown: u64, parent: (u64, Vec<u8>)) -> Arc<Node> {
         Arc::new(Node { stack: Mutex::new(Stack { copies: stack, data }), gen, shown: AtomicU64::new(shown), parent: Mutex::new(parent), gone: AtomicBool::new(false), changes: AtomicU32::new(0),
-            dirl: AtomicBool::new(false), cpl: AtomicBool::new(false) })
+            dirl: AtomicBool::new(false), cpl: AtomicBool::new(false), nameless: AtomicBool::new(false), below: AtomicU32::new(0), kept: Mutex::new(None) })
     }
     fn is_root(&self) -> bool { self.parent.lock().1.is_empty() }
     fn shows(&self, ino: u64) -> u64 { match self.shown.load(Ordering::Relaxed) { 0 => ino, s => s } }
 }
 
-struct OFile { li: u16, rino: Ino, fh: Fh }
+/// `below`: the node, for a file of a lower layer (`Node::below` counts it).
+struct OFile { li: u16, rino: Ino, fh: Fh, /** `late_sample` of the layer */ late: u32, below: Option<Arc<Node>>,
+    /// Reads of others that go through this handle now ([`Lent`]). `gone`: closed meanwhile, the last of them ends it.
+    lent: u32, gone: bool }
+
+/// The handle of an open file, for a read that knows only the file. Until it is dropped the handle is not released.
+struct Lent<'a> { o: &'a OvlFs, id: u64, fh: Fh }
+impl Drop for Lent<'_> {
+    fn drop(&mut self) {
+        let last = {
+            let mut st = self.o.st.lock();
+            let end = match st.files.get_mut(&self.id) { Some(f) => { f.lent -= 1; f.gone && f.lent == 0 } None => false };
+            if end { st.files.remove(&self.id) } else { None }
+        };
+        if let Some(f) = last { self.o.end_file(f); }
+        self.o.waits.critical(false);
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct St {
     pub(crate) nodes: BTreeMap<u64, Arc<Node>>,
     snaps: snap::Snaps,
     files: BTreeMap<u64, OFile>,
+    /// (layer, inode of it, number in `files`) of those a read of another open file may go through.
+    readers: BTreeSet<(u16, u64, u64)>,
     next_fh: u64,
     /// Numbers of the form `OWN` given out so far.
     own: u64,
@@ -110,12 +135,14 @@ pub struct OvlFs {
     pub(crate) userxattr: bool,
     /// `redirect_dir=on`: renaming a merged/lower directory records `overlay.redirect` instead of failing with EXDEV.
     pub(crate) redirect_on: AtomicBool,
-    /// Follow `overlay.redirect` on upper directories when building a lookup stack; otherwise a directory that has one is EPERM.
+    /// Follow `overlay.redirect` (of any layer but the lowest) in a lookup; otherwise a directory that has one is EPERM.
     pub(crate) redirect_follow: AtomicBool,
     /// `metacopy=on`.
     pub(crate) metacopy: AtomicBool,
     /// `volatile`: nothing is synced, the upper layer is worthless after a crash.
     pub(crate) volatile_: AtomicBool,
+    /// See `set_layer_read`.
+    layer_read: AtomicBool,
     samefs: bool,
     /// The mounter's credentials: every layer access runs as them.
     pub(crate) cx: Cx,
@@ -149,6 +176,12 @@ impl OvlFs {
 
     /// Mount option `metacopy=on` (`trusted.` xattrs only, the caller has refused it with `userxattr`).
     pub fn set_metacopy(&self, on: bool) { self.metacopy.store(on && !self.userxattr, Ordering::Relaxed); }
+
+    /// Reads take the pages that the layer's file has in the page cache, as mappings do, instead of a copy cached for the overlay. To be
+    /// called before the overlay is served, and without effect when a layer is read by path or by open file (`VfsFs`, FUSE).
+    pub fn set_layer_read(&self, on: bool) {
+        self.layer_read.store(on && self.layers.iter().all(|l| l.read.is_some() && !l.by_path), Ordering::Relaxed);
+    }
 
     /// Mount option `volatile`: fsync and syncfs do nothing from now on. `work/incompat/volatile/dirty` is left in the
     /// workdir, which refuses every later mount until somebody has thrown the upper layer or that mark away (Linux). To be
@@ -217,7 +250,7 @@ impl OvlFs {
                 Err(e) => return Err(e),
             };
         }
-        let fs = Arc::new(OvlFs { layers, has_upper, rw, workd, userxattr, redirect_on: AtomicBool::new(false), redirect_follow: AtomicBool::new(!userxattr), metacopy: AtomicBool::new(false), volatile_: AtomicBool::new(false), samefs, cx: mounter, st: Mutex::new(St::default()),
+        let fs = Arc::new(OvlFs { layers, has_upper, rw, workd, userxattr, redirect_on: AtomicBool::new(false), redirect_follow: AtomicBool::new(!userxattr), metacopy: AtomicBool::new(false), volatile_: AtomicBool::new(false), layer_read: AtomicBool::new(false), samefs, cx: mounter, st: Mutex::new(St::default()),
             seq: AtomicU64::new(1), waits: Default::default(), ren: AtomicBool::new(false), inval: Mutex::new(None), inval_sb: Mutex::new(None) });
         if let (true, Some(w)) = (rw, &work) {
             // `work` was made behind the upper fs's dentry cache, which may hold a negative `(workdir, work)`: one left by
@@ -239,6 +272,52 @@ impl OvlFs {
 
     pub(crate) fn node(&self, ino: u64) -> R<Arc<Node>> { self.st.lock().nodes.get(&ino).cloned().ok_or(ESTALE) }
 
+    /// `f`, which uses node `ino`, and once more when a layer does not know an object of it any more. A file system whose table of
+    /// files is full (FUSE, NFS) forgets those not used for long, and nothing tells it that the overlay still has their numbers.
+    /// `f` changes nothing before it has asked the lower layers.
+    pub(crate) fn again<T>(&self, ino: u64, mut f: impl FnMut() -> R<T>) -> R<T> {
+        match f() { Err(e) if e == ESTALE && self.find_way(ino) => f(), r => r }
+    }
+    /// Look the forgotten ones among node `ino` and the directories above it up again, topmost first. False: one is not there any
+    /// more, or is another object. Takes no lock for longer than a moment: the caller may hold any that sleeps.
+    fn find_way(&self, ino: u64) -> bool {
+        let mut way = Vec::new();
+        let mut at = ino;
+        loop {
+            let Ok(n) = self.node(at) else { return false };
+            let (up, root) = { let p = n.parent.lock(); (p.0, p.1.is_empty()) };
+            if root { break; } // the directories the layers are rooted at are never forgotten
+            if way.len() == 4096 || way.try_reserve(1).is_err() { return false; }
+            way.push(n);
+            at = up;
+        }
+        // (a copy-up or a rename meanwhile: look again)
+        way.iter().rev().all(|n| (0..3).any(|_| self.find_again(n)))
+    }
+    fn find_again(&self, n: &Node) -> bool {
+        let (old, data) = { let s = n.stack.lock(); (s.copies.clone(), s.data) };
+        let lost = |li: u16, i: Ino| matches!(self.layers[li as usize].reading(|fs| fs.getattr(i)), Err(e) if e == ESTALE);
+        if !old.iter().any(|c| lost(c.0, c.1)) && !data.is_some_and(|d| lost(d.li, d.ino)) { return true; }
+        let (pino, name) = { let p = n.parent.lock(); if n.gone.load(Ordering::SeqCst) { return false; } p.clone() };
+        let Ok(dn) = self.node(pino) else { return false };
+        let Ok((hit, found, li, e)) = self.lookup_layers(&dn, &name) else { return false };
+        // The same object, as far as one can tell (`same`), in the same layers; only what was forgotten may have another number now.
+        if (li != 0 || !self.has_upper) && e.attr.gen != n.gen { return false; }
+        if old.len() != hit.len() || old.iter().zip(&hit).any(|(a, b)| a.0 != b.0 || (a.1 != b.1 && !lost(a.0, a.1))) { return false; }
+        match (data, found) {
+            (None, None) => {}
+            (Some(a), Some(b)) if a.li == b.li && a.gen == b.gen && (a.ino == b.ino || lost(a.li, a.ino)) => {}
+            _ => return false,
+        }
+        let mut s = n.stack.lock();
+        if s.copies != old || s.data != data { return false; }
+        let before = core::mem::replace(&mut s.copies, hit);
+        s.data = found;
+        drop(s);
+        drop(before); // without the lock
+        true
+    }
+
     pub(crate) fn opaque_ns(&self) -> XattrNs { if self.userxattr { XattrNs::User } else { XattrNs::Trusted } }
 
     /// The `overlay.opaque` value of directory `ino` of layer `li` (`y` = opaque, `x` = not opaque, but the directory may
@@ -259,42 +338,13 @@ impl OvlFs {
         self.layers[li as usize].reading(|fs| fs.xattr_get(e.ino, self.opaque_ns(), b"overlay.whiteout", &mut v)).is_ok()
     }
 
+    /// As `is_wh` for an entry `e` of directory `dir`, whose `x` is only read for a file that may be a whiteout.
+    pub(crate) fn whited(&self, li: u16, dir: Ino, e: &Entry) -> bool {
+        is_whiteout(&e.attr) || e.attr.kind() == S_IFREG && e.attr.size == 0 && self.is_wh(li, self.dir_xwh(li, dir), e)
+    }
+
     /// The `overlay.redirect` value of upper directory `ino`, if any.
     pub(crate) fn redirect_of(&self, ino: Ino) -> R<Option<Vec<u8>>> { Ok(self.marked(0, ino, b"overlay.redirect")?.filter(|v| !v.is_empty())) }
-
-    /// The lower directories a redirect names: from the lower roots along `comps` (`abs`), or a name in the lower layers of the
-    /// parent stack `pstack`. Directories only; stops at a whiteout or an opaque directory. EACCES when it comes to `.` or `..`.
-    fn resolve_redirect(&self, abs: bool, comps: &[&[u8]], pstack: &[(u16, Ino)]) -> R<Vec<(u16, Ino)>> {
-        let mut out = Vec::new();
-        let starts: Vec<(u16, Ino)> = if !abs {
-            pstack.iter().filter(|(li, _)| !(self.has_upper && *li == 0)).copied().collect()
-        } else {
-            (if self.has_upper { 1 } else { 0 }..self.layers.len()).map(|i| (i as u16, self.layers[i].root)).collect()
-        };
-        'layers: for (li, start) in starts {
-            let fs = &self.layers[li as usize].fs;
-            let mut cur = start;
-            let mut last_opaque = false;
-            let mut hide_below = false;
-            for (ci, c) in comps.iter().enumerate() {
-                not_dots(c)?;
-                let xwh = self.dir_xwh(li, cur);
-                let e = match fs.lookup(cur, c, &self.cx) {
-                    Ok(e) => e,
-                    Err(e) if e == ENOENT || e == ENOTDIR || e == ENAMETOOLONG => continue 'layers,
-                    Err(e) => return Err(e),
-                };
-                if self.is_wh(li, xwh, &e) { break 'layers; }
-                if e.attr.kind() != S_IFDIR { continue 'layers; }
-                cur = e.ino;
-                last_opaque = self.is_opaque(li, cur);
-                if last_opaque && ci + 1 < comps.len() { hide_below = true; }
-            }
-            out.push((li, cur));
-            if last_opaque || hide_below { break; }
-        }
-        Ok(out)
-    }
 
     /// Xattr `name` of `ino` in layer `li`; None when it has none. Any other error is the caller's: a file whose data is
     /// elsewhere must not pass for one that is complete.
@@ -313,39 +363,6 @@ impl OvlFs {
     fn is_metacopy(&self, li: u16, ino: Ino, a: &Attr) -> R<bool> {
         if a.kind() != S_IFREG || a.size == 0 { return Ok(false); }
         Ok(self.marked(li, ino, b"overlay.metacopy")?.is_some())
-    }
-
-    /// The data of the metadata-only copy `ino` (layer `li`) called `name` in the directory stack `dstack`: the next file
-    /// below under that name (or its `overlay.redirect`) that is not itself metadata only. EPERM without `metacopy=on`,
-    /// EIO when the data is gone: never a file full of zeros.
-    fn find_data(&self, dstack: &[(u16, Ino)], name: &[u8], li: u16, ino: Ino) -> R<Data> {
-        if !self.metacopy.load(Ordering::Relaxed) { return Err(EPERM); }
-        let mut dirs: Vec<(u16, Ino)> = dstack.to_vec();
-        let mut name = name.to_vec();
-        let (mut li, mut ino) = (li, ino);
-        // `li` grows with every round.
-        loop {
-            let rd = self.marked(li, ino, b"overlay.redirect")?.unwrap_or_default();
-            if !rd.is_empty() {
-                let p = redirect_path(&rd)?;
-                let (last, above) = p.names.split_last().ok_or(EINVAL)?;
-                if p.abs { dirs = self.resolve_redirect(true, above, &dirs)?; }
-                name = last.to_vec();
-            }
-            let mut next = None;
-            not_dots(&name)?;
-            for &(l, d) in dirs.iter().filter(|x| x.0 > li) {
-                match self.layers[l as usize].fs.lookup(d, &name, &self.cx) {
-                    Err(e) if e == ENOENT => continue,
-                    Err(e) => return Err(e),
-                    Ok(e) if e.attr.kind() != S_IFREG || self.is_wh(l, self.dir_xwh(l, d), &e) => return Err(EIO),
-                    Ok(e) => { next = Some((l, e)); break; }
-                }
-            }
-            let (l, e) = next.ok_or(EIO)?;
-            if !self.is_metacopy(l, e.ino, &e.attr)? { return Ok(Data { li: l, ino: e.ino, gen: e.attr.gen }); }
-            li = l; ino = e.ino;
-        }
     }
 
     /// Where the data of `n` is: its top copy, or the layer below a metadata-only one.
@@ -391,7 +408,8 @@ impl SuperOps for OvlFs {
         if let Some(f) = f { self.set_inval(Arc::new(move |ino, off, len| f(sb, ino, off, len))); }
     }
     fn info(&self) -> FsInfo {
-        FsInfo { magic: OVL_MAGIC, name: "overlay", features: FsFeatures(FsFeatures::XATTR | FsFeatures::ACL | FsFeatures::PCREAD | if self.rw { 0 } else { FsFeatures::RDONLY }),
+        FsInfo { magic: OVL_MAGIC, name: "overlay", features: FsFeatures(FsFeatures::XATTR | FsFeatures::ACL | if self.rw { 0 } else { FsFeatures::RDONLY }
+                | if self.layer_read.load(Ordering::Relaxed) { 0 } else { FsFeatures::PCREAD }),
             wpolicy: WritePolicy::Through, blksize: 4096, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255 }
     }
     fn root(&self) -> Ino { Ino(self.tag(0, self.layers[0].root)) }
@@ -404,8 +422,7 @@ impl SuperOps for OvlFs {
     }
     fn sync_fs(&self, _wait: bool) -> R<()> { Ok(()) }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
-        let n = self.node(ino.0)?;
-        let a = self.attrs(&n, false).map_err(|e| if e == ENOENT { ESTALE } else { e })?;
+        let a = self.again(ino.0, || self.attrs(&*self.node(ino.0)?, false)).map_err(|e| if e == ENOENT { ESTALE } else { e })?;
         if gen.0 != 0 && a.gen != gen.0 { return Err(ESTALE); }
         Ok(a)
     }
@@ -414,18 +431,8 @@ impl SuperOps for OvlFs {
 }
 
 impl InodeOps for OvlFs {
-    fn lookup(&self, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
-        let dn = self.node(dir.0)?;
-        // The layers are asked without a lock. An answer from a time when the directory changed may show what is neither the old
-        // nor the new state, so it does not count. A directory that keeps changing is asked with its lock held.
-        for _ in 0..4 {
-            if dn.changes.load(Ordering::SeqCst) & 1 != 0 { break; }
-            if let Some(r) = self.lookup_once(&dn, dir, name) { return r; }
-        }
-        let _names = self.waits.lock(&dn.dirl)?;
-        self.lookup_once(&dn, dir, name).unwrap_or(Err(EIO))
-    }
-    fn getattr(&self, ino: Ino) -> R<Attr> { self.attrs(&*self.node(ino.0)?, false) }
+    fn lookup(&self, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> { self.again(dir.0, || self.lookup_in(dir, name)) }
+    fn getattr(&self, ino: Ino) -> R<Attr> { self.again(ino.0, || self.attrs(&*self.node(ino.0)?, false)) }
     fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> { self.w_setattr(ino, sa, cx) }
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let snap = {
@@ -450,9 +457,10 @@ impl InodeOps for OvlFs {
         Ok(())
     }
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
-        let n = self.node(ino.0)?;
-        let (li, r) = self.top(&n);
-        self.layers[li].reading(|fs| fs.readlink(r, out))
+        self.again(ino.0, || {
+            let (li, r) = self.top(&*self.node(ino.0)?);
+            self.layers[li].reading(|fs| fs.readlink(r, out))
+        })
     }
     fn create(&self, d: Ino, n: &[u8], nn: NewNode<'_>, m: u32, cx: &Cx) -> R<Entry> { self.w_create(d, n, nn, m, cx) }
     fn link(&self, i: Ino, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { self.w_link(i, d, n, cx) }
@@ -460,18 +468,21 @@ impl InodeOps for OvlFs {
     fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> { self.w_rename(od, on, nd, nn, f, cx) }
     fn xattr_get(&self, ino: Ino, ns: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> {
         if Self::private(ns, name) { return Err(EOPNOTSUPP); }
-        let n = self.node(ino.0)?;
-        let (li, r) = self.top(&n);
-        self.layers[li].reading(|fs| fs.xattr_get(r, ns, name, out))
+        self.again(ino.0, || {
+            let (li, r) = self.top(&*self.node(ino.0)?);
+            self.layers[li].reading(|fs| fs.xattr_get(r, ns, name, out))
+        })
     }
     fn xattr_set(&self, i: Ino, ns: XattrNs, name: &[u8], v: &[u8], f: u32) -> R<()> {
         self.xattr_change(i, ns, name, Some(v), f, &SetAttr::default())
     }
     fn xattr_list(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
-        let n = self.node(ino.0)?;
-        let (li, r) = self.top(&n);
         let mut raw = Vec::new();
-        self.layers[li].reading(|fs| fs.xattr_list(r, &mut raw))?;
+        self.again(ino.0, || {
+            let (li, r) = self.top(&*self.node(ino.0)?);
+            raw.clear();
+            self.layers[li].reading(|fs| fs.xattr_list(r, &mut raw))
+        })?;
         for nm in raw.split(|&b| b == 0).filter(|n| !n.is_empty()) {
             if nm.starts_with(b"trusted.overlay.") || nm.starts_with(b"user.overlay.") { continue; }
             out.extend_from_slice(nm);
@@ -489,9 +500,21 @@ impl InodeOps for OvlFs {
 }
 
 impl OvlFs {
+    fn lookup_in(&self, dir: Ino, name: &[u8]) -> R<Entry> {
+        let dn = self.node(dir.0)?;
+        // The layers are asked without a lock. An answer from a time when the directory changed may show what is neither the old
+        // nor the new state, so it does not count. A directory that keeps changing is asked with its lock held.
+        for _ in 0..4 {
+            if dn.changes.load(Ordering::SeqCst) & 1 != 0 { break; }
+            if let Some(r) = self.lookup_once(&dn, dir, name) { return r; }
+        }
+        let _names = self.waits.lock(&dn.dirl)?;
+        self.lookup_once(&dn, dir, name).unwrap_or(Err(EIO))
+    }
+
     /// The answer to a lookup that finds node `i`.
     fn known(&self, i: u64) -> R<Entry> {
-        let a = self.attrs(&*self.node(i)?, true)?;
+        let a = self.again(i, || self.attrs(&*self.node(i)?, true))?;
         Ok(Entry { ino: Ino(i), gen: Gen(a.gen), attr: a, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER })
     }
 
@@ -513,7 +536,7 @@ impl OvlFs {
         }
         let (hit, data, li, mut e) = match self.lookup_layers(dn, name) { Ok(x) => x, Err(e) => return (dn.changes.load(Ordering::SeqCst) == began).then_some(Err(e)) };
         let mut ino = self.tag(li, e.ino);
-        let single = !self.rw || li == 0 || e.attr.is_dir();
+        let single = !self.rw || li == 0 || e.attr.kind() == S_IFDIR;
         // Without the index a copy-up breaks a hard link (Linux): the name in use gets the copy, the others keep the lower
         // file. So every name of a lower file is a node of its own. They show one inode number until then.
         let mut shown = 0;
@@ -563,53 +586,119 @@ impl OvlFs {
     }
 
     /// What the layers hold as `name` in directory `dn`: the copies to merge (top first), where the data of a metadata-only file is, the
-    /// layer and entry of the top one.
+    /// layer and entry of the top one. Every layer but the lowest may send the search in those below it elsewhere (Linux `ovl_lookup`).
     fn lookup_layers(&self, dn: &Node, name: &[u8]) -> R<(Vec<(u16, Ino)>, Option<Data>, u16, Entry)> {
-        let dstack: Vec<(u16, Ino)> = dn.stack.lock().copies.clone();
+        if name.len() > 255 { return Err(ENAMETOOLONG); }
+        let (follow, metacopy) = (self.redirect_follow.load(Ordering::Relaxed), self.metacopy.load(Ordering::Relaxed));
+        // Where to look: in the copies of the parent, or from the layers' roots on once a redirect said an absolute path.
+        let mut dirs: Vec<(u16, Ino)> = dn.stack.lock().copies.clone();
+        let mut w = Walk { name: name.to_vec(), redirected: false, dir: false, meta: false, stop: false }; // bounded: a name
         let mut hit: Vec<(u16, Ino)> = Vec::new();
         let mut top: Option<(u16, Entry)> = None;
-        for &(li, rino) in &dstack {
-            let xwh = self.dir_xwh(li, rino);
-            match self.layers[li as usize].fs.lookup(rino, name, &self.cx) {
-                Err(e) if e == ENOENT => continue,
-                Err(e) => return Err(e),
-                Ok(e) => {
-                    let a = e.attr;
-                    if self.is_wh(li, xwh, &e) { break; }
-                    if top.is_none() {
-                        top = Some((li, e));
-                        hit.push((li, e.ino));
-                        // A non-directory, or an opaque directory, ends the merge, whatever redirect it has.
-                        if a.kind() != S_IFDIR || self.is_opaque(li, e.ino) { break; }
-                        // An upper directory carrying `overlay.redirect` merges with the lower directories at that
-                        // path, not with the ones at its own name. Where redirects are not followed such a directory is refused
-                        // (Linux): without its lower part it would look like another one.
-                        if self.has_upper && li == 0 {
-                            if let Some(r) = self.redirect_of(e.ino)? {
-                                let p = redirect_path(&r)?;
-                                if !self.redirect_follow.load(Ordering::Relaxed) { return Err(EPERM); }
-                                hit.extend(self.resolve_redirect(p.abs, &p.names, &dstack)?);
-                                break;
-                            }
-                        }
-                    } else {
-                        // Lower copies merge only while they are directories; anything else is hidden.
-                        if a.kind() != S_IFDIR { break; }
-                        hit.push((li, e.ino));
-                        if self.is_opaque(li, e.ino) { break; }
-                    }
-                }
+        let (mut data, mut any_meta, mut at_roots, mut i) = (None, false, false, 0);
+        while let Some(&(li, base)) = dirs.get(i) {
+            // Where redirects are not followed an object that has one is refused (Linux): without its lower part it would look
+            // like another one.
+            if w.redirected && !follow { return Err(EPERM); }
+            let upper = self.has_upper && li == 0;
+            let last = !upper && if follow { li as usize + 1 == self.layers.len() } else { i + 1 == dirs.len() };
+            let found = self.look_in(li, base, last, &mut w)?;
+            any_meta |= w.meta;
+            if let Some(e) = found {
+                // A copy without its data is refused, never shown as a file of zeros.
+                if !upper && any_meta && !metacopy { return Err(EPERM); }
+                if top.is_none() { top = Some((li, e)); hit.push((li, e.ino)); }
+                else if e.attr.kind() == S_IFDIR { hit.push((li, e.ino)); }
+                else if !w.meta { data = Some((Data { li, ino: e.ino, gen: e.attr.gen }, e.attr.blocks)); }
+            }
+            if w.stop { break; }
+            i += 1;
+            if !at_roots && w.name.first() == Some(&b'/') {
+                (at_roots, i) = (true, 0);
+                dirs = (li as usize + 1..self.layers.len()).map(|l| (l as u16, self.layers[l].root)).collect();
             }
         }
         let (li, mut e) = top.ok_or(ENOENT)?;
-        let data = if self.is_metacopy(li, e.ino, &e.attr)? {
-            let d = self.find_data(&dstack, name, li, e.ino)?;
-            if let Ok(b) = self.layers[d.li as usize].reading(|fs| fs.getattr(d.ino)) { e.attr.blocks = b.blocks; }
-            Some(d)
-        } else { None };
-        Ok((hit, data, li, e))
+        if w.meta { return Err(EIO); } // the data is gone
+        if let Some((_, blocks)) = data { e.attr.blocks = blocks; }
+        Ok((hit, data.map(|d| d.0), li, e))
+    }
+
+    /// One layer's part of a lookup: what is at `w.name` in layer `li`, from directory `base` on (the layer's root for an absolute
+    /// path). `w` then says what to look for in the layers below, and whether to look there at all. `last`: it is the lowest layer,
+    /// so its marks have no meaning. (Linux `ovl_lookup_layer`, `ovl_lookup_single`.)
+    fn look_in(&self, li: u16, base: Ino, last: bool, w: &mut Walk) -> R<Option<Entry>> {
+        let mut dir = base;
+        // Counted from the end: a redirect changes what is before that.
+        let mut rest = w.name.len() - (w.name.first() == Some(&b'/')) as usize;
+        loop {
+            let from = w.name.len() - rest;
+            let len = w.name[from..].iter().position(|&c| c == b'/').unwrap_or(rest);
+            let (to, end) = (from + len, len == rest);
+            if w.redirected { not_dots(&w.name[from..to])?; }
+            let e = match self.layers[li as usize].fs.lookup(dir, &w.name[from..to], &self.cx) {
+                Ok(e) => e,
+                Err(e) if e == ENOENT || e == ENAMETOOLONG => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            // A whiteout, or something that cannot be merged with what is above it or has no names in it: the end of the search.
+            let isdir = e.attr.kind() == S_IFDIR;
+            if self.whited(li, dir, &e) || (end && w.meta && e.attr.kind() != S_IFREG) || (!isdir && (w.dir || !end)) {
+                w.stop = true;
+                return Ok(None);
+            }
+            let mut marks = !last;
+            if !isdir {
+                w.meta = self.is_metacopy(li, e.ino, &e.attr)?;
+                w.stop = !w.meta;
+                marks &= w.meta;
+            } else {
+                w.dir |= end;
+                // An opaque directory ends the merge, whatever redirect it has.
+                if marks && self.is_opaque(li, e.ino) { w.stop = true; marks = false; }
+            }
+            if marks {
+                if let Some(r) = self.marked(li, e.ino, b"overlay.redirect")? { w.redirect(&r, from, to)?; }
+            }
+            if end { return Ok(Some(e)); }
+            dir = e.ino;
+            rest -= len + 1;
+        }
     }
 }
+
+/// The state of a lookup on its way down the layers.
+struct Walk {
+    /// What to look for: one name in the copies of the parent directory, or a path from the layers' roots (`/a/b`).
+    name: Vec<u8>,
+    /// `name` comes from a redirect.
+    redirected: bool,
+    /// A directory was found: only directories merge with it.
+    dir: bool,
+    /// The file found last is a metadata-only copy: its data is further down.
+    meta: bool,
+    /// Nothing below counts.
+    stop: bool,
+}
+impl Walk {
+    /// The object at `name[from..to]` has the redirect `r`: in the layers below, its place is there.
+    fn redirect(&mut self, r: &[u8], from: usize, to: usize) -> R<()> {
+        // It counts from the layers' roots, so an opaque directory further up the path does not hide it.
+        if redirect_path(r)? { self.stop = false; }
+        let head = if r.starts_with(b"/") { &[][..] } else { &self.name[..from] };
+        let len = head.len() + r.len() + self.name.len() - to;
+        if len > MAX_PATH { return Err(ENAMETOOLONG); }
+        let mut n = Vec::new();
+        n.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+        for part in [head, r, &self.name[to..]] { n.extend_from_slice(part); }
+        self.name = n;
+        self.redirected = true;
+        Ok(())
+    }
+}
+
+/// The longest path that a redirect may lead to: each layer can make it longer, and this is kernel memory.
+pub(crate) const MAX_PATH: usize = 4096;
 
 /// Most names of one directory, and most bytes in them. A layer may answer for ever (a FUSE server), so whoever reads a
 /// directory of a layer stops here with ENOMEM. The kernel pays for the memory.
@@ -662,13 +751,11 @@ impl DirSink for Listing {
     fn room(&self) -> usize { 1024 }
 }
 
-/// The path in an `overlay.redirect`: absolute, or one name. EINVAL for anything else, as Linux (`ovl_get_redirect_xattr`).
-struct Redirect<'a> { abs: bool, names: Vec<&'a [u8]> }
-fn redirect_path(r: &[u8]) -> R<Redirect<'_>> {
+/// Is the `overlay.redirect` `r` an absolute path (true), or one name? EINVAL for anything else, as Linux (`ovl_get_redirect_xattr`).
+fn redirect_path(r: &[u8]) -> R<bool> {
     let abs = r.first() == Some(&b'/');
-    let names: Vec<&[u8]> = r[abs as usize..].split(|&c| c == b'/').collect();
-    if names.iter().any(|n| n.is_empty() || n.contains(&0)) || !abs && names.len() != 1 { return Err(EINVAL); }
-    Ok(Redirect { abs, names })
+    if r[abs as usize..].split(|&c| c == b'/').any(|n| n.is_empty() || n.contains(&0)) || !abs && r.contains(&b'/') { return Err(EINVAL); }
+    Ok(abs)
 }
 /// A name from a redirect is about to be looked up in a layer: `..` is a real entry on some file systems and would lead out of
 /// the layer. EACCES for it and for `.`, as Linux (`lookup_noperm`).
@@ -676,7 +763,8 @@ fn not_dots(n: &[u8]) -> R<()> { if n == b"." || n == b".." { Err(EACCES) } else
 
 impl OvlFs {
     /// The merged listing of directory `dir` (overlay ino): `.` `..`, then each layer's names top to bottom.
-    fn build_snapshot(&self, dir: u64) -> R<snap::Snap> {
+    fn build_snapshot(&self, dir: u64) -> R<snap::Snap> { self.again(dir, || self.list_layers(dir)) }
+    fn list_layers(&self, dir: u64) -> R<snap::Snap> {
         let n = self.node(dir)?;
         let parent = n.parent.lock().0;
         let dstack: Vec<(u16, Ino)> = n.stack.lock().copies.clone();
@@ -719,31 +807,16 @@ impl OvlFs {
 }
 
 impl FileOps for OvlFs {
-    fn open(&self, ino: Ino, mut flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
-        let n = self.node(ino.0)?;
-        let d = self.data_of(&n);
-        let (mut li, mut r) = (d.li as usize, d.ino);
-        let a = self.layers[li].reading(|fs| fs.getattr(r))?;
-        if a.is_dir() { return Ok((Fh(0), OpenFlags(0))); }
-        d.check(&a)?;
-        if flags & 3 != 0 || flags & 0o1000 != 0 {
-            if !self.rw { return Err(EROFS); }
-            // O_TRUNC discards the data: no need to copy it.
-            let up = self.copy_up(ino.0, if flags & 0o1000 != 0 { Need::Nothing } else { Need::Data })?;
-            li = 0; r = up;
-        }
-        if self.is_volatile() { flags &= !0o4010000; } // O_SYNC, O_DSYNC
-        let l = &self.layers[li];
-        let (fh, of) = l.fs.open(r, flags, &self.cx)?;
-        let mut st = self.st.lock();
-        st.next_fh += 1;
-        let id = st.next_fh;
-        st.files.insert(id, OFile { li: li as u16, rino: r, fh });
-        Ok((Fh(id), of))
-    }
+    fn open(&self, ino: Ino, flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> { self.again(ino.0, || self.open_top(ino, flags)) }
     fn release(&self, _ino: Ino, fh: Fh) {
-        let f = self.st.lock().files.remove(&fh.0); // the lock is not held in the layer's `release`
-        if let Some(f) = f { self.layers[f.li as usize].reading(|fs| fs.release(f.rino, f.fh)); }
+        let _counted = self.waits.finishing();
+        let f = { // the lock is not held in the layer's `release`
+            let mut st = self.st.lock();
+            let st = &mut *st;
+            if let Some(f) = st.files.get(&fh.0) { st.readers.remove(&(f.li, f.rino.0, fh.0)); }
+            match st.files.get_mut(&fh.0) { Some(f) if f.lent != 0 => { f.gone = true; None } _ => st.files.remove(&fh.0) }
+        };
+        if let Some(f) = f { self.end_file(f); }
     }
     fn backing_fd(&self, fh: Fh) -> Option<(u32, usize)> {
         let f = self.ofile(fh)?;
@@ -754,7 +827,10 @@ impl FileOps for OvlFs {
     }
     fn fsync(&self, _ino: Ino, fh: Fh, datasync: bool) -> R<()> {
         if self.is_volatile() { return Ok(()); }
-        match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].reading(|fs| fs.fsync(f.1, f.2, datasync)), None => Ok(()) }
+        let Some((li, r, h)) = self.ofile(fh) else { return Ok(()) };
+        let l = &self.layers[li as usize];
+        let done = l.reading(|fs| fs.fsync(r, h, datasync));
+        done.and(fscore::filemap::late_once(&*l.fs, r, |f| if let Some(x) = self.st.lock().files.get_mut(&fh.0) { f(&mut x.late) }))
     }
     fn fallocate_fh(&self, _ino: Ino, fh: Fh, mode: u32, off: u64, len: u64, _cx: &Cx) -> R<()> {
         match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].fs.fallocate_fh(f.1, f.2, mode, off, len, &self.cx), None => Err(EBADF) }
@@ -779,14 +855,15 @@ impl FileOps for OvlFs {
         match t { Some(t) => Ok(Some(t)), None if shared => Err(ENODEV), None => Ok(None) }
     }
     fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
-        let n = self.node(ino.0)?;
-        let (li, r) = self.data_src(&n);
-        self.layers[li].read_at(r, off, dst, len)
+        self.again(ino.0, || {
+            let (li, r) = self.data_src(&*self.node(ino.0)?);
+            self.read_layer(li, r, off, dst, len)
+        })
     }
     fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, _cx: &Cx) -> R<usize> {
         match self.ofile(fh) {
             // A file copied up since it was opened is read from its copy (Linux `ovl_real_file`).
-            Some((li, r, _)) if li == 0 || self.top(&*self.node(ino.0)?).0 != 0 => self.layers[li as usize].read_at(r, off, dst, len),
+            Some((li, r, _)) if li == 0 || self.top(&*self.node(ino.0)?).0 != 0 => self.read_layer(li as usize, r, off, dst, len),
             _ => self.read_user(ino, off, dst, len),
         }
     }
@@ -817,6 +894,66 @@ impl FileOps for OvlFs {
 }
 
 impl OvlFs {
+    fn open_top(&self, ino: Ino, flags: u32) -> R<(Fh, OpenFlags)> {
+        let n = self.node(ino.0)?;
+        let _counted = self.waits.finishing();
+        // Counted before it is known which layer it will be: who takes the name away meanwhile keeps the upper object.
+        n.below.fetch_add(1, Ordering::SeqCst);
+        let r = self.open_layer(ino, &n, flags);
+        let lower = matches!(&r, Ok(Some((li, ..))) if *li != 0);
+        if !lower { self.below_done(&n); }
+        let Some((li, rino, fh, of)) = r? else { return Ok((Fh(0), OpenFlags(0))) };
+        let l = &self.layers[li as usize];
+        let late = l.fs.late_sample(rino);
+        let mut st = self.st.lock();
+        st.next_fh += 1;
+        let id = st.next_fh;
+        if l.by_path && flags & 3 != 1 { st.readers.insert((li, rino.0, id)); }
+        st.files.insert(id, OFile { li, rino, fh, late, below: lower.then_some(n), lent: 0, gone: false });
+        Ok((Fh(id), of))
+    }
+    /// Open the file of a layer that an open of node `n` (`ino`) is for: (layer, its ino there, handle, flags). None: a directory.
+    fn open_layer(&self, ino: Ino, n: &Node, mut flags: u32) -> R<Option<(u16, Ino, Fh, OpenFlags)>> {
+        let d = self.data_of(n);
+        let a = self.layers[d.li as usize].reading(|fs| fs.getattr(d.ino))?;
+        if a.is_dir() { return Ok(None); }
+        d.check(&a)?;
+        if self.is_volatile() { flags &= !0o4010000; } // O_SYNC, O_DSYNC
+        if flags & 3 != 0 || flags & 0o1000 != 0 {
+            // O_TRUNC discards the data: no need to copy it.
+            return self.with_upper(ino.0, if flags & 0o1000 != 0 { Need::Nothing } else { Need::Data }, false, |_, up| {
+                let (fh, of) = self.layers[0].fs.open(up, flags, &self.cx)?;
+                Ok(Some((0, up, fh, of)))
+            });
+        }
+        let (fh, of) = self.layers[d.li as usize].fs.open(d.ino, flags, &self.cx)?;
+        Ok(Some((d.li, d.ino, fh, of)))
+    }
+
+    fn end_file(&self, f: OFile) {
+        self.layers[f.li as usize].reading(|fs| fs.release(f.rino, f.fh));
+        if let Some(n) = f.below { self.below_done(&n); }
+    }
+
+    /// Read file `r` of layer `li`. A layer that reads by handle does so by one that is open already, whoever opened it: FUSE
+    /// would otherwise send an OPEN and a RELEASE around each READ.
+    fn read_layer(&self, li: usize, r: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
+        let l = &self.layers[li];
+        match l.by_path.then(|| self.lend(li, r)).flatten() {
+            Some(h) => l.read_open(r, h.fh, off, dst, len, &self.cx),
+            None => l.read_at(r, off, dst, len),
+        }
+    }
+    fn lend(&self, li: usize, r: Ino) -> Option<Lent<'_>> {
+        self.waits.critical(true);
+        let got = {
+            let mut st = self.st.lock();
+            let id = st.readers.range((li as u16, r.0, 0)..=(li as u16, r.0, u64::MAX)).next().map(|x| x.2);
+            id.and_then(|id| st.files.get_mut(&id).map(|f| { f.lent += 1; (id, f.fh) }))
+        };
+        match got { Some((id, fh)) => Some(Lent { o: self, id, fh }), None => { self.waits.critical(false); None } }
+    }
+
     /// (layer, real ino, layer fh) of open file `fh`.
     fn ofile(&self, fh: Fh) -> Option<(u16, Ino, Fh)> { self.st.lock().files.get(&fh.0).map(|f| (f.li, f.rino, f.fh)) }
 }

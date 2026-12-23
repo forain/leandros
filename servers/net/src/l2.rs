@@ -54,12 +54,17 @@ fn now_cs() -> u64 { sched::monotonic_ns() / 10_000_000 }
 
 /// Queue `f` on vif `to`'s rxq if it is up and the frame fits; true if queued.
 pub(crate) fn push(v: &mut crate::vifsel::VifTable, to: Sid, f: &[u8], src: Sid) -> bool {
+    queue(v, to, f.len(), src, || crate::try_copy(f), f.get(12..14) == Some(&[0x81, 0]))
+}
+
+/// [`push`] of a frame of `len` bytes that `make` copies. One with a VLAN tag may be longer by it.
+pub(crate) fn queue(v: &mut crate::vifsel::VifTable, to: Sid, len: usize, src: Sid, make: impl FnOnce() -> Option<Vec<u8>>, tagged: bool) -> bool {
     let Some(x) = v[to as usize].as_mut() else { return false };
     let st = &VSTATS[to as usize];
     // No memory: the frame is lost, as when the queue is full.
-    let copy = if !x.admin_up || f.len() > x.mtu as usize + 14 || x.rxq.len() >= RXQ_CAP
+    let copy = if !x.admin_up || len > x.mtu as usize + if tagged { 18 } else { 14 } || x.rxq.len() >= RXQ_CAP
         || x.rxq.try_reserve(1).is_err() || (x.kind == VifKind::Bridge && x.rxsrc.try_reserve(1).is_err()) { None }
-        else { crate::try_copy(f) };
+        else { make() };
     let Some(f) = copy else { st.rx_drop.fetch_add(1, Relaxed); return false };
     st.rx(f.len());
     x.rxq.push_back(f);

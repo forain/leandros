@@ -1968,6 +1968,13 @@ unsafe fn kobj_settles(k: usize, want: i64) -> bool {
         if kobj_read().map_or(false, |c| c[k] == want) { return true; }
         sched_yield();
     }
+    // Wrong. For whoever looks for the cause: by how much, and whether it is late or lost.
+    let show = |s: &[u8]| { write(1, s.as_ptr(), s.len()); print_num(kobj_read().map_or(0, |c| c[k].max(0)) as u64); };
+    write(1, b"INFO: kobjcount expected ".as_ptr(), 25);
+    print_num(want.max(0) as u64);
+    show(b"INFO: kobjcount is ");
+    usleep(2_000_000);
+    show(b"INFO: kobjcount 2 s later ");
     false
 }
 
@@ -4649,6 +4656,12 @@ unsafe fn test_fsctx_perm() -> bool {
         if f < 0 || fsx_str(f, b"source\0", b"/dev/vda\0") != 0 || fsx_cmd(f, FSC_CREATE) != FSX_NEG_EPERM { exit(5); }
         let t = fsx_open(b"tmpfs\0");
         if t < 0 || fsx_cmd(t, FSC_CREATE) != 0 { exit(6); }
+        // It shows an IPC namespace: refused with this step, not later, until the caller has one of its own.
+        let q = fsx_open(b"mqueue\0");
+        if q < 0 || fsx_cmd(q, FSC_CREATE) != FSX_NEG_EPERM { exit(7); }
+        if syscall1(SYS_UNSHARE_RAW, 0x0800_0000) as isize != 0 { exit(8); } // CLONE_NEWIPC
+        let q = fsx_open(b"mqueue\0");
+        if q < 0 || fsx_cmd(q, FSC_CREATE) != 0 { exit(9); }
         exit(0);
     }
     let mut status = 0i32;
@@ -4864,6 +4877,10 @@ unsafe fn fsx_fuse_ctx(fdnum: i32) -> isize {
     let fd = fsx_open(b"fuse\0");
     if fd < 0 { return -1; }
     if fsx_str(fd, b"source\0", b"vt\0") != 0 { return -1; }
+    // (Without these three a FUSE mount is EINVAL.)
+    for (k, v) in [(&b"rootmode\0"[..], &b"40000\0"[..]), (b"user_id\0", b"0\0"), (b"group_id\0", b"0\0")] {
+        if fsx_str(fd, k, v) != 0 { return -1; }
+    }
     if syscall5(SYS_FSCONFIG_RAW, fd as usize, 5, b"fd\0".as_ptr() as usize, 0, fdnum as usize) as isize != 0 { return -1; }
     if fsx_cmd(fd, FSC_CREATE) != 0 { return -1; }
     fd

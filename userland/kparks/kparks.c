@@ -120,22 +120,36 @@ static struct sysw wait_parked(volatile long *tid) {
     return w;
 }
 
+#define MAX_PAIRS 64
+static long unrelated_traffic_on(int ms, int pairs);
+
 /* `ms` of poll traffic that has nothing to do with the waiters: AF_UNIX round
  * trips (keyed data wakes) and pipe writes/reads. Returns the round trips. */
-static long unrelated_traffic(int ms) {
-    int us[2], pp[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, us) < 0 || pipe(pp) < 0) return -1;
+static long unrelated_traffic(int ms) { return unrelated_traffic_on(ms, 1); }
+
+/* The same on `pairs` sockets and pipes in turn. A poll key has one bit of the
+ * mask, by a hash of the object's number: with one socket and one pipe it is
+ * luck whether one of them shares the waiter's bit, with 64 of each it is
+ * nearly certain. */
+static long unrelated_traffic_on(int ms, int pairs) {
+    int us[MAX_PAIRS][2], pp[MAX_PAIRS][2];
     long n = 0;
+    int have = 0;
+    for (; have < pairs; have++) {
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, us[have]) < 0) { n = -1; goto out; }
+        if (pipe(pp[have]) < 0) { close(us[have][0]); close(us[have][1]); n = -1; goto out; }
+    }
     long long end = now_ms() + ms;
     char c = 'x';
     while (now_ms() < end) {
-        for (int i = 0; i < 50; i++, n++) {
-            if (write(us[0], &c, 1) != 1 || read(us[1], &c, 1) != 1) { n = -1; goto out; }
-            if (write(pp[1], &c, 1) != 1 || read(pp[0], &c, 1) != 1) { n = -1; goto out; }
+        for (int i = 0; i < 64; i++, n++) {
+            int *u = us[i % pairs], *p = pp[i % pairs];
+            if (write(u[0], &c, 1) != 1 || read(u[1], &c, 1) != 1) { n = -1; goto out; }
+            if (write(p[1], &c, 1) != 1 || read(p[0], &c, 1) != 1) { n = -1; goto out; }
         }
     }
 out:
-    close(us[0]); close(us[1]); close(pp[0]); close(pp[1]);
+    while (have-- > 0) { close(us[have][0]); close(us[have][1]); close(pp[have][0]); close(pp[have][1]); }
     return n;
 }
 
@@ -449,7 +463,7 @@ static int vt_wait_round(const char *n, int fd, int to, int quiet) {
         fail(n, "waiter never parked (found %d state %c mask %llx)", p.found, p.state ? p.state : '?', p.mask); bad = 1;
     } else if (p.mask == ~0ULL) { fail(n, "VT_WAITACTIVE parked with the broadcast mask"); bad = 1; }
     if (!bad && quiet) {
-        long trips = unrelated_traffic(1000);
+        long trips = unrelated_traffic_on(1000, MAX_PAIRS);
         struct sysw q = sysstat_w(v.tid);
         unsigned long long dw = q.pwakes - p.pwakes;
         printf("%s: mask %#llx, %ld round trips, %llu wakes\n", n, p.mask, trips, dw);

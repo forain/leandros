@@ -3185,6 +3185,69 @@ unsafe fn t_evdev_leader_places(tty0: c_int) -> bool {
     report(NAME, shown && told && b == [16, 16])
 }
 
+/// Once the process that holds the graphical session opens an input device
+/// itself, the session's others open none but gamepads and lose what they had;
+/// what it hands on works, and its opens do not take the places of root. That
+/// ends with the session.
+unsafe fn t_evdev_broker(tty0: c_int) -> bool {
+    const NAME: &[u8] = b"evdev_broker";
+    let (Some((u1, pad)), Some((u2, combo))) = (make_pad(false), make_pad(true)) else { return report(NAME, false); };
+    let (mut go, mut up) = ([-1 as c_int; 2], [-1 as c_int; 2]);
+    if pipe(go.as_mut_ptr()) != 0 || pipe(up.as_mut_ptr()) != 0 { return report(NAME, false); }
+    let mut b = [255u8; 9];
+    let worker = fork();
+    if worker == 0 {
+        let t4 = open(b"/dev/tty4\0".as_ptr(), O_RDWR | O_NOCTTY);
+        if t4 < 0 || !new_login() || set_mode(t4, KD_GRAPHICS) != 0 { exit(8); }
+        write(up[1], b.as_ptr() as *const c_void, 1);
+        read(go[0], b.as_mut_ptr() as *mut c_void, 1); // the VT is on screen
+        let before = Reader::new();
+        b[0] = before.try_start(1000) as u8;
+        let mine = kbd();
+        b[1] = before.verdict() as u8;
+        b[2] = open_as_user(0, false) as u8;
+        b[3] = open_as_user(combo, false) as u8;
+        b[4] = open_as_user(pad, false) as u8;
+        let c = fork();
+        if c == 0 { setgid(104); setuid(1000); exit(revoked(mine)); }
+        let mut st: c_int = -1;
+        waitpid(c, &mut st, 0);
+        b[5] = (st >> 8) as u8;
+        b[6] = 1;
+        let mut more = [-1 as c_int; 99];
+        for m in more.iter_mut() {
+            *m = kbd();
+            if *m < 0 { break; }
+            b[6] += 1;
+        }
+        write(up[1], b.as_ptr() as *const c_void, 7);
+        read(go[0], b.as_mut_ptr() as *mut c_void, 1); // root has looked
+        // Its own opens outlive its session, and these have every place of the user.
+        for m in more { if m >= 0 { close(m); } }
+        set_mode(t4, KD_TEXT);
+        set_mode(t4, KD_GRAPHICS);
+        b[0] = open_as_user(0, false) as u8;
+        write(up[1], b.as_ptr() as *const c_void, 1);
+        loop { sleep_ms(1000); }
+    }
+    let shown = poll_in(up[0], 5000) && read(up[0], b.as_mut_ptr() as *mut c_void, 1) == 1 && switch_to(tty0, 4);
+    write(go[1], b"g".as_ptr() as *const c_void, 1);
+    b = [255; 9];
+    let told = poll_in(up[0], 10000) && read(up[0], b.as_mut_ptr() as *mut c_void, 7) == 7;
+    b[7] = (nodes() & 1) as u8;
+    write(go[1], b"g".as_ptr() as *const c_void, 1);
+    if poll_in(up[0], 10000) { read(up[0], b[8..].as_mut_ptr() as *mut c_void, 1); }
+    kill(worker, 9);
+    waitpid(worker, core::ptr::null_mut(), 0);
+    switch_to(tty0, 1);
+    for fd in [u1, u2, go[0], go[1], up[0], up[1]] { close(fd); }
+    out(b"  before, revoked, keyboard, both, pad, handed on, opens, root, next session:");
+    for v in b { out(b" "); out_int(v as c_int); }
+    out(b"\n");
+    let no = EACCES as u8;
+    report(NAME, shown && told && b[..6] == [0, 1, no, no, 0, 0] && (16..=32).contains(&b[6]) && b[7..] == [1, 0])
+}
+
 /// An open is one client: the grab that one of the processes sharing it took
 /// goes when another one revokes it, and any of them may release it.
 unsafe fn t_shared_open_grab() -> bool {
@@ -3296,77 +3359,79 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     }
 
     out(b"vttest: virtual consoles\n");
-    let mut passed = 0usize;
-    let total = 68usize;
+    // Counted case by case, so that a new one needs no number changed. A case that skips itself counts as passed.
+    let (mut passed, mut total) = (0usize, 0usize);
+    let mut case = |ok: bool| { total += 1; passed += ok as usize; };
 
-    if t_open_and_state(tty0) { passed += 1; }
-    if t_activate(tty0) { passed += 1; }
-    if t_activate_invalid(tty0) { passed += 1; }
-    if t_modes_are_per_node() { passed += 1; }
-    if t_vt_mode_roundtrip() { passed += 1; }
-    if t_kb_mode(tty0) { passed += 1; }
-    if t_openqry(tty0) { passed += 1; }
-    if t_notify(tty0) { passed += 1; }
-    if t_notify_per_open(tty0) { passed += 1; }
-    if t_notify_epollet(tty0) { passed += 1; }
-    if t_enotty_on_pipe() { passed += 1; }
-    if t_graphics_mode(tty0) { passed += 1; }
-    if t_master_is_exclusive() { passed += 1; }
-    if t_drop_master_not_master() { passed += 1; }
-    if t_master_gates_present() { passed += 1; }
-    if t_master_follows_vt(tty0) { passed += 1; }
-    if t_setmaster_background(tty0) { passed += 1; }
-    if t_present_in_release_window(tty0) { passed += 1; }
-    if t_master_per_vt(tty0) { passed += 1; }
-    if t_grab_roundtrip() { passed += 1; }
-    if t_grab_is_exclusive() { passed += 1; }
-    if t_grab_dies_on_vt_switch(tty0) { passed += 1; }
-    if t_grab_dies_on_close() { passed += 1; }
-    if t_session_node(tty0) { passed += 1; }
-    if t_tabs_wide(tty0) { passed += 1; }
-    if t_cpr_esc(tty0) { passed += 1; }
-    if t_revoke() { passed += 1; }
-    if t_revoke_releases_grab() { passed += 1; }
-    if t_kd_graphics_owner_death() { passed += 1; }
-    if t_kd_graphics_survives_switch(tty0) { passed += 1; }
-    if t_kbdrep() { passed += 1; }
-    if t_kb_defaults() { passed += 1; }
-    if t_keymap_entries() { passed += 1; }
-    if t_kbled() { passed += 1; }
-    if t_kbsent() { passed += 1; }
-    if t_emu_tab_default() { passed += 1; }
-    if t_emu_tab_stops() { passed += 1; }
-    if t_emu_wide_advance() { passed += 1; }
-    if t_emu_wide_overwrite() { passed += 1; }
-    if t_emu_wide_wrap() { passed += 1; }
-    if t_emu_wrap_deferred() { passed += 1; }
-    if t_emu_edit_chars() { passed += 1; }
-    if t_emu_edit_lines() { passed += 1; }
-    if t_emu_autowrap() { passed += 1; }
-    if t_emu_wide_ranges() { passed += 1; }
-    if t_emu_btm_replay() { passed += 1; }
-    if t_emu_region() { passed += 1; }
-    if t_emu_sgr() { passed += 1; }
-    if t_emu_acs() { passed += 1; }
-    if t_emu_attrs() { passed += 1; }
-    if t_emu_cursor_vis() { passed += 1; }
-    if t_attr_switch(tty0) { passed += 1; }
-    if t_wide_glyphs(tty0) { passed += 1; }
-    if t_latin_glyphs(tty0) { passed += 1; }
-    if t_fb_tab_stops(tty0) { passed += 1; }
-    if t_text_cursor(tty0) { passed += 1; }
-    if t_config_rights(tty0) { passed += 1; }
-    if t_session_end() { passed += 1; }
-    if t_sysfs_active(tty0) { passed += 1; }
-    if t_evdev_session_vt(tty0) { passed += 1; }
-    if t_evdev_session_end(tty0) { passed += 1; }
-    if t_evdev_text_logout(tty0) { passed += 1; }
-    if t_text_logout_graphics(tty0) { passed += 1; }
-    if t_background_grab() { passed += 1; }
-    if t_shared_open_grab() { passed += 1; }
-    if t_evdev_login_gate(tty0) { passed += 1; }
-    if t_evdev_reader_limit(tty0) { passed += 1; }
-    if t_evdev_leader_places(tty0) { passed += 1; }
+    case(t_open_and_state(tty0));
+    case(t_activate(tty0));
+    case(t_activate_invalid(tty0));
+    case(t_modes_are_per_node());
+    case(t_vt_mode_roundtrip());
+    case(t_kb_mode(tty0));
+    case(t_openqry(tty0));
+    case(t_notify(tty0));
+    case(t_notify_per_open(tty0));
+    case(t_notify_epollet(tty0));
+    case(t_enotty_on_pipe());
+    case(t_graphics_mode(tty0));
+    case(t_master_is_exclusive());
+    case(t_drop_master_not_master());
+    case(t_master_gates_present());
+    case(t_master_follows_vt(tty0));
+    case(t_setmaster_background(tty0));
+    case(t_present_in_release_window(tty0));
+    case(t_master_per_vt(tty0));
+    case(t_grab_roundtrip());
+    case(t_grab_is_exclusive());
+    case(t_grab_dies_on_vt_switch(tty0));
+    case(t_grab_dies_on_close());
+    case(t_session_node(tty0));
+    case(t_tabs_wide(tty0));
+    case(t_cpr_esc(tty0));
+    case(t_revoke());
+    case(t_revoke_releases_grab());
+    case(t_kd_graphics_owner_death());
+    case(t_kd_graphics_survives_switch(tty0));
+    case(t_kbdrep());
+    case(t_kb_defaults());
+    case(t_keymap_entries());
+    case(t_kbled());
+    case(t_kbsent());
+    case(t_emu_tab_default());
+    case(t_emu_tab_stops());
+    case(t_emu_wide_advance());
+    case(t_emu_wide_overwrite());
+    case(t_emu_wide_wrap());
+    case(t_emu_wrap_deferred());
+    case(t_emu_edit_chars());
+    case(t_emu_edit_lines());
+    case(t_emu_autowrap());
+    case(t_emu_wide_ranges());
+    case(t_emu_btm_replay());
+    case(t_emu_region());
+    case(t_emu_sgr());
+    case(t_emu_acs());
+    case(t_emu_attrs());
+    case(t_emu_cursor_vis());
+    case(t_attr_switch(tty0));
+    case(t_wide_glyphs(tty0));
+    case(t_latin_glyphs(tty0));
+    case(t_fb_tab_stops(tty0));
+    case(t_text_cursor(tty0));
+    case(t_config_rights(tty0));
+    case(t_session_end());
+    case(t_sysfs_active(tty0));
+    case(t_evdev_session_vt(tty0));
+    case(t_evdev_session_end(tty0));
+    case(t_evdev_text_logout(tty0));
+    case(t_text_logout_graphics(tty0));
+    case(t_background_grab());
+    case(t_shared_open_grab());
+    case(t_evdev_login_gate(tty0));
+    case(t_evdev_reader_limit(tty0));
+    case(t_evdev_leader_places(tty0));
+    case(t_evdev_broker(tty0));
 
     // Whatever happened, leave the machine usable: VT 1, text mode, the
     // default keyboard mode. A suite that fails halfway through a KD_GRAPHICS

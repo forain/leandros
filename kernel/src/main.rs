@@ -1942,6 +1942,8 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     mm::cow::set_forkskip(cmdline_knob("mm.forkskip").map_or(true, |v| v != "0"));
     // `mm.failinj=1` (test only, default off): /proc/sys/vm/failnth fails the Nth mm allocation (mm/src/failinj.rs).
     if cmdline_knob("mm.failinj").map_or(false, |v| v == "1") { mm::failinj::ENABLED.store(true, Ordering::Relaxed); }
+    // `aio=1` (default off): Linux AIO, io_setup and the calls after it (kernel/src/aio.rs).
+    if cmdline_knob("aio").map_or(false, |v| v == "1") { syscall::aio::enable(); }
     // `kmem.failinj=1` (test only, default off): /proc/sys/vm/kfail fails kernel-heap/buddy allocations of the writer's tgid (mm/src/kfail.rs).
     if cmdline_knob("kmem.failinj").map_or(false, |v| v == "1") {
         mm::kfail::set_tgid_hook(|| sched::current_tgid() as u32);
@@ -1953,6 +1955,8 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
         cmdline_knob("mm.fawin").and_then(|v| v.parse().ok()).unwrap_or(16),
         cmdline_knob("mm.faalign").map_or(false, |v| v != "0"));
     syscall::TMP_PRIVATE_LAZY.store(cmdline_knob("mm.tmplazy").map_or(false, |v| v != "0"), core::sync::atomic::Ordering::Relaxed);
+    // `mm.shmmax_mb=N` (default 0, no limit): shared anonymous memory, System V segments, memfds and built-in tmpfs together.
+    mm::shmem::set_limit(cmdline_knob("mm.shmmax_mb").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).saturating_mul((1 << 20) / mm::buddy::PAGE_SIZE));
     let faadapt = cmdline_knob("mm.faadapt").map_or(false, |v| v != "0");
     mm::vmm::set_fault_adapt(faadapt);
     mm::vmm::set_fault_run(cmdline_knob("mm.farun").map_or(false, |v| v != "0"));
@@ -2025,6 +2029,12 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
         Some("audit") => sched::uaccess::PAN_AUDIT,
         _ => sched::uaccess::PAN_STRICT,
     }, Ordering::Relaxed);
+    // Limine hands the command line over apart from the boot info: without this, the options that the architecture code
+    // reads with `BootInfo::cmdline` worked on a direct boot (kexec, `-kernel`) alone.
+    if let Some(c) = boot_cmdline() {
+        let b = core::ptr::addr_of_mut!(BOOT_INFO);
+        unsafe { (*b).cmdline_ptr = c.as_ptr() as u64; (*b).cmdline_len = c.len() as u64; }
+    }
     #[cfg(target_arch = "x86_64")] { arch_x86_64::init(unsafe { &*core::ptr::addr_of!(BOOT_INFO) }); }
     // FADT power-off/reset registers, read while the tables are intact.
     #[cfg(target_arch = "x86_64")]

@@ -30,6 +30,10 @@ impl ServeBind {
     pub fn bump_ns_gen(&self) { if let Some(s) = self.sv() { s.bump_ns_gen(); } }
     pub fn inval_entry(&self, dir: u64, name: &[u8]) { if let Some(s) = self.sv() { s.inval_entry(dir, name); } }
     pub fn drop_inode(&self, ino: u64) { if let Some(s) = self.sv() { s.drop_inode(ino); } }
+    /// An overlay is made of this mount (`Serve::stacked`).
+    pub fn stacked(&self) -> bool { self.layer_root(0).is_some() }
+    /// The first directory from number `from` on that a layer is rooted at.
+    pub fn layer_root(&self, from: u64) -> Option<u64> { self.sv()?.layer_root(from) }
     pub fn fill_begin(&self) -> Option<FillTok> { self.sv().map(|s| FillTok { seq: s.fill_seq(), ep: s.fill_epoch() }) }
     pub fn seed_fill_v(&self, dir: u64, ents: &[(&[u8], &Entry)], t: &FillTok) {
         if let Some(s) = self.sv() { for (n, e) in ents { s.seed_fill_ep(host(), dir, n, e, t.seq, t.ep); } }

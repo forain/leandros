@@ -40,10 +40,12 @@ REPO=https://github.com/kennylevinsen/greetd.git
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="$HERE/.work"
 SHIP="$HOME/code/leandros-artifacts/greetd-lane"
-SRC="$WORK/greetd-$PIN"
+# One tree for each state of the patches: they are applied once, to a new tree.
+SRC="$WORK/greetd-$PIN-$(LC_ALL=C cat "$HERE"/patches/* | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12)"
 
 mkdir -p "$WORK"
 if [ ! -d "$SRC" ]; then
+  rm -rf "$WORK/greetd-$PIN"*
   net_git clone "$REPO" "$SRC"
   git -C "$SRC" checkout --detach "$PIN"
   git -C "$SRC" apply "$HERE/patches/0001-leandros.patch"

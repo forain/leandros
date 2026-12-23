@@ -89,7 +89,7 @@ fn llvm_mc_table() {
         assert_eq!(i.adsz.to_string(), f[5], "adsz: {ctx}");
         if f[6] != "-" {
             let r = regs(mode);
-            let lin = e.mem_lin(&r).unwrap_or_else(|x| panic!("{x:?}: {ctx}"));
+            let lin = e.mem_lin(&r, 1, false).unwrap_or_else(|x| panic!("{x:?}: {ctx}"));
             assert_eq!(format!("{lin:#x}"), f[6], "lin: {ctx}");
         }
         if f[7] != "-" {
@@ -961,4 +961,66 @@ fn rep_on_kernel_devices_is_bounded_and_restartable() {
             for (i, w) in writes.iter().enumerate() { assert_eq!(w.1 & 0xffff_ffff, (want[i] ^ 0x5a5a_0000) & 0xffff_ffff, "{code} {i}"); }
         }
     }
+}
+
+const DATA: u16 = 0xc93;
+
+/// Run `bytes` in a world where everything is a device.
+fn on_device(r: &mut Regs, bytes: &str) -> Outcome { Emul::decode(r.mode, &hex(bytes)).unwrap().run(r, &mut AllMmio) }
+
+#[test]
+fn segment_limits_and_types() {
+    let gp = Outcome::Exception(Exc::gp0());
+    let ss = Outcome::Exception(Exc::ss0());
+    let case = |mode, seg: usize, limit, attr, ea: u64, bytes: &str| {
+        let mut r = regs(mode);
+        r.gpr[RAX] = ea;
+        r.gpr[RBP] = ea;
+        r.seg[seg] = SegLimit { limit, attr };
+        on_device(&mut r, bytes)
+    };
+    let p32 = CpuMode::Prot32;
+    let io = |o: Outcome| matches!(o, Outcome::Io(_));
+    let (load, store) = ("8b08", "8908"); // mov ecx, [eax] / mov [eax], ecx
+    assert!(io(case(p32, DS, 0xfff, DATA, 0xffc, load)));
+    assert_eq!(case(p32, DS, 0xfff, DATA, 0xffd, load), gp, "the last byte is outside");
+    assert_eq!(case(p32, DS, 0xfff, DATA, 0xffff_fffe, load), gp, "no wrap");
+    assert_eq!(case(p32, SS, 0xfff, DATA, 0x1000, "8b4d00"), ss, "mov ecx, [ebp]");
+    // Not present, read-only data, and code: writable never, readable with the R bit.
+    assert_eq!(case(p32, DS, !0, DATA & !0x80, 0, load), gp);
+    assert!(io(case(p32, DS, !0, 0xc91, 0, load)));
+    assert_eq!(case(p32, DS, !0, 0xc91, 0, store), gp);
+    assert!(io(case(p32, DS, !0, 0xc9b, 0, load)));
+    assert_eq!(case(p32, DS, !0, 0xc9b, 0, store), gp);
+    assert_eq!(case(p32, DS, !0, 0xc99, 0, load), gp);
+    // Expand-down: above the limit only, up to 64 KiB or 4 GiB.
+    assert_eq!(case(p32, DS, 0xfff, 0xc97, 0xfff, load), gp);
+    assert!(io(case(p32, DS, 0xfff, 0xc97, 0x1000, load)));
+    assert!(io(case(p32, DS, 0xfff, 0xc97, 0xffff_fffc, load)));
+    assert_eq!(case(p32, DS, 0xfff, 0x897, 0xfffe, load), gp);
+    // An ALU store asks for the right to write before the device sees the read.
+    assert_eq!(case(p32, DS, !0, 0xc91, 0, "0108"), gp);
+    // Real mode: the limit counts, the type of a code segment does not.
+    let real = |ea, seg, attr, b: &str| { let mut r = regs(CpuMode::Real); r.gpr[RBX] = ea; r.gpr[RSI] = 0; r.seg[seg] = SegLimit { limit: 0xffff, attr }; on_device(&mut r, b) };
+    assert!(io(real(0xfffe, DS, 0x93, "8907"))); // mov [bx], ax
+    assert_eq!(real(0xffff, DS, 0x93, "8907"), gp);
+    assert!(io(real(0, CS, 0x9b, "2e8907")));
+    // 64-bit mode looks at none of it.
+    assert!(io(case(CpuMode::Long, DS, 0, 0, 0x10_0000, load)));
+}
+
+#[test]
+fn string_operands_are_both_checked_first() {
+    let mut r = regs(CpuMode::Prot32);
+    r.seg[ES] = SegLimit { limit: 0xfff, attr: DATA };
+    r.gpr[RDI] = 0x1000;
+    for b in ["a4", "6c"] { assert_eq!(on_device(&mut r, b), Outcome::Exception(Exc::gp0()), "no read of the device or port: {b}"); }
+    // A REP that runs into the limit stops there with the registers of that iteration.
+    r.gpr[RDI] = 0xffe;
+    r.gpr[RCX] = 10;
+    let mut e = Emul::decode(r.mode, &hex("f3aa")).unwrap();
+    assert!(matches!(e.run(&mut r, &mut AllMmio), Outcome::Io(_)));
+    assert!(matches!(e.resume(&mut r, &mut AllMmio, 0), Outcome::Io(_)));
+    assert_eq!(e.resume(&mut r, &mut AllMmio, 0), Outcome::Exception(Exc::gp0()));
+    assert_eq!((r.gpr[RDI], r.gpr[RCX]), (0x1000, 8));
 }

@@ -292,6 +292,19 @@ fn wsec_key_layout_matches_brcmf_wsec_key_le() {
 }
 
 #[test]
+fn a_group_key_starts_at_the_packet_number_of_the_ap() {
+    let key = [0x22; 16];
+    let g = wsec_group_key(2, &key, &[1, 2, 3, 4, 5, 6]);
+    assert_eq!(&g[132..136], &[1, 0, 0, 0]); // iv_initialized
+    assert_eq!(&g[140..144], &0x0605_0403u32.to_le_bytes()); // rxiv.hi
+    assert_eq!(&g[144..148], &[1, 2, 0, 0]); // rxiv.lo
+    let mut plain = g;
+    plain[132..148].fill(0);
+    assert_eq!(plain, wsec_key(2, &key, None));
+    assert_eq!(wsec_group_key(2, &key, &[0; 6]), wsec_key(2, &key, None));
+}
+
+#[test]
 fn country_selection() {
     assert_eq!(&country_from_cmdline(""), b"PT");
     assert_eq!(&country_from_cmdline("root=x wifi.country=de"), b"DE");
@@ -848,7 +861,7 @@ fn akm6_host_handshake_echoes_the_firmware_assoc_ie_and_installs_igtk() {
     assert_eq!(keys.len(), 3, "pairwise + group + igtk");
     assert_eq!(keys[0], wsec_key(0, &tk_out.borrow().unwrap(), Some(AP)).to_vec());
     assert_eq!(keys[1], wsec_key(1, &gtk, None).to_vec());
-    assert_eq!(keys[2], wsec_key(4, &igtk, None).to_vec());
+    assert_eq!(keys[2], wsec_group_key(4, &igtk, &[1, 0, 0, 0, 0, 0]).to_vec(), "from the packet number in the message");
     assert!(d.rsn.msg1.starts_with("eapol_ver=2 desc=2 key_info=0x008b (ver=3 pairwise=1"), "{}", d.rsn.msg1);
     assert!(d.rsn.msg2_ie.starts_with("fw akm=6 30140100"), "{}", d.rsn.msg2_ie);
     assert_eq!(d.rsn.assoc_fw, hex(&fw_ie));
@@ -1390,6 +1403,38 @@ fn join_while_associated_disassociates_first() {
     let di = d.fw.calls.iter().position(|c| matches!(c, Call::CmdSet(x, _) if *x == cmd::DISASSOC)).expect("WLC_DISASSOC sent");
     let ji = d.fw.calls.iter().position(|c| matches!(c, Call::IovarSet(n, _) if n == "join")).unwrap();
     assert!(di < ji);
+}
+
+#[test]
+fn a_refused_group_key_gets_no_answer_and_goes_in_when_repeated() {
+    use crate::wifi_crypto as wc;
+    use wc::key_info as ki;
+    let mut d = up();
+    d.fw.refuse = vec!["sup_wpa".into()];
+    let _ = ap_handshake(&mut d, b"correct horse battery", [0x33; 16]);
+    assert_eq!(d.join(psk_req(), &mut Steps::default(), 5_000), Ok(()));
+    let is_tx = |c: &&Call| matches!(c, Call::Tx(_));
+    let Some(Call::Tx(m2)) = d.fw.calls.iter().find(is_tx) else { panic!("message 2") };
+    let snonce = wc::parse_eapol_key(&m2[14..]).unwrap().nonce;
+    let ptk = wc::derive_ptk(&wc::wpa_psk(b"correct horse battery", SSID), &AP, &STA, &[0x5a; 32], &snonce);
+    let mut kd = vec![0xdd, 22, 0x00, 0x0f, 0xac, 0x01, 0x02, 0x00];
+    kd.extend_from_slice(&[0x44; 16]);
+    let wrapped = wc::aes_key_wrap(&ptk.kek, &kd);
+    let msg = |counter: u64| {
+        let mut m = wc::build_eapol_key(2, 2 | ki::ACK | ki::MIC | ki::SECURE | ki::ENCRYPTED_KEY_DATA, 16, &counter.to_be_bytes(), &[0; 32], &wrapped);
+        wc::eapol_set_mic(&ptk.kck, &mut m);
+        Frame::Data(eth(STA, AP, &m))
+    };
+    d.fw.on_tx = None;
+    // Refused: asked once, no answer. Repeated: in, answered. Repeated again: an answer only.
+    for (counter, refuse, keys, answers) in [(3, true, 1, 0), (4, false, 1, 1), (5, false, 0, 1)] {
+        d.fw.refuse = if refuse { vec!["wsec_key".into()] } else { vec![] };
+        d.fw.calls.clear();
+        d.fw.pending.push_back(msg(counter));
+        for _ in 0..2 { assert_eq!(d.poll_link(1000).unwrap(), None); }
+        assert_eq!(wsec_keys(&d.fw), vec![wsec_key(2, &[0x44; 16], None).to_vec(); keys], "message {counter}");
+        assert_eq!(d.fw.calls.iter().filter(is_tx).count(), answers, "message {counter}");
+    }
 }
 
 #[test]

@@ -47,7 +47,7 @@ impl<T> Long<T> {
     const PIECE: usize = { let n = BLOCK / core::mem::size_of::<T>(); if n == 0 { 1 } else { n } };
     /// Empty, with room for `n` entries.
     pub fn with_room(n: usize) -> Self {
-        Long((0..n.div_ceil(Self::PIECE)).map(|i| Vec::with_capacity((n - i * Self::PIECE).min(Self::PIECE))).collect())
+        Long((0..n.div_ceil(Self::PIECE)).map(|i| Vec::with_capacity((n - i * Self::PIECE).min(Self::PIECE))).collect()) // bounded: a page each
     }
     pub fn room(&self) -> usize { self.0.iter().map(|p| p.capacity()).sum() }
     /// Allocates nothing while there is room, and else a block twice as long as the last one.
@@ -55,7 +55,7 @@ impl<T> Long<T> {
         match self.0.iter_mut().find(|p| p.len() < p.capacity()) {
             Some(p) => p.push(x),
             None => {
-                let mut p = Vec::with_capacity(self.0.last().map_or(4, |p| p.capacity() * 2).min(Self::PIECE));
+                let mut p = Vec::with_capacity(self.0.last().map_or(4, |p| p.capacity() * 2).min(Self::PIECE)); // bounded: a page
                 p.push(x);
                 self.0.push(p);
             }
@@ -154,6 +154,7 @@ impl<V> Table<V> {
             None => self.tree_remove(k),
         }
     }
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &V)> { self.flat.iter().map(|e| (e.0, &e.1)).chain(self.more.iter().map(|(k, v)| (*k, v))) }
     pub fn values(&self) -> impl Iterator<Item = &V> { self.flat.iter().map(|e| &e.1).chain(self.more.values()) }
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> { self.flat.iter_mut().map(|e| &mut e.1).chain(self.more.values_mut()) }
     pub fn len(&self) -> usize { self.flat.len() + self.more.len() }

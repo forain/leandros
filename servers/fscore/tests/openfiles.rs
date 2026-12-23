@@ -111,3 +111,49 @@ fn open_files_follow_their_name() {
     assert_eq!(t.op(VFS_UNLINK, &["/d/long-name-of-a"], &[]), 0);
     assert_eq!(t.name(b), "/d/long-name-of-a (deleted)");
 }
+
+#[test]
+fn truncate_by_path() {
+    let t = T::new();
+    assert_eq!(t.op(VFS_MKDIR, &["/d"], &[0o755]), 0);
+    let f = t.open("/d/f", CREAT);
+    assert!(f >= 0 && t.op(VFS_SYMLINK, &["d/f", "/l"], &[]) == 0);
+    let size = || { let (ino, _) = t.sv.file(f as u64).unwrap(); t.sv.fs.getattr(Ino(ino)).unwrap().size };
+    let n = t.sv.open_files();
+    assert_eq!((t.op(VFS_TRUNCATE, &["/l"], &[700, u64::MAX]), size()), (0, 700));
+    // The limit counts for a file that grows.
+    assert_eq!((t.op(VFS_TRUNCATE, &["/d/f"], &[701, 100]), size()), (-27, 700));
+    assert_eq!((t.op(VFS_TRUNCATE, &["/d/f"], &[600, 100]), size()), (0, 600));
+    assert_eq!((t.op(VFS_TRUNCATE, &["/d"], &[0, u64::MAX]), t.op(VFS_TRUNCATE, &["/no"], &[0, u64::MAX])), (-21, -2));
+    assert_eq!(t.sv.open_files(), n);
+}
+
+/// An open while the mount is being ended: either the unmount sees the file, or the open is told to look the path up again.
+#[test]
+fn an_open_during_the_end_of_the_mount() {
+    let t = T::new();
+    let f = t.open("/f", CREAT);
+    assert!(f >= 0);
+    assert!(!t.sv.shut_unless(|| false), "a file is open");
+    let g = t.open("/f", 0);
+    assert!(g >= 0, "the mount goes on");
+    for x in [f, g] { assert_eq!(t.op(VFS_CLOSE, &[], &[x as u64]), 0); }
+    assert!(!t.sv.shut_unless(|| true), "another user");
+    let mut during = 0;
+    assert!(t.sv.shut_unless(|| { during = t.open("/f", 0); false }));
+    let again = fscore::serve::VFS_ESHUT as i64;
+    assert_eq!((during, t.open("/f", 0), t.open("/new", CREAT)), (again, again, again));
+    assert_eq!(t.sv.open_files(), 0);
+    // Against threads: a mount that is shut has no file, whoever was first.
+    for _ in 0..200 {
+        let t = T::new();
+        let f = t.open("/f", CREAT);
+        assert_eq!(t.op(VFS_CLOSE, &[], &[f as u64]), 0);
+        std::thread::scope(|s| {
+            let o = s.spawn(|| { let h = T { sv: t.sv.clone(), h: H::default() }; h.open("/f", 0) });
+            let shut = t.sv.shut_unless(|| false);
+            let fid = o.join().unwrap();
+            if shut { assert_eq!((fid, t.sv.open_files()), (again, 0)); } else { assert_eq!((fid >= 0, t.sv.open_files()), (true, 1)); }
+        });
+    }
+}

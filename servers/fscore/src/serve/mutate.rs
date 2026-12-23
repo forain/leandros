@@ -75,7 +75,7 @@ impl Serve {
         while t.len() > 1 && t.last() == Some(&b'/') { t = &t[..t.len() - 1]; }
         let trailing = t.len() != full.len();
         // The mount point itself (`mkdir /home` where /home is this volume): the name exists.
-        if t.len() > 1 && t == self.pfx().as_bytes() { return Err(Wr::E(if creating { EEXIST } else { EBUSY })); }
+        if t.len() > 1 && (t == self.pfx().as_bytes() || self.by_door(t) == Some(b"")) { return Err(Wr::E(if creating { EEXIST } else { EBUSY })); }
         let cut = t.iter().rposition(|&x| x == b'/').ok_or(Wr::E(EINVAL))?;
         let name = &t[cut + 1..];
         if name.is_empty() || name == b"." || name == b".." { return Err(Wr::E(if creating { EEXIST } else { EINVAL })); }
@@ -84,14 +84,15 @@ impl Serve {
         let pf: &[u8] = if cut == 0 { b"/" } else { &t[..cut] };
         let mut chain = Vec::new();
         let mut dir = Vec::new();
-        let p = self.walk_inner(host, rel(self.pfx(), pf), pf, true, c, cx, want_chain.then_some(&mut chain), if creating { None } else { Some(&mut dir) })?;
+        let p = self.walk_inner(host, self.rl(pf), pf, true, c, cx, want_chain.then_some(&mut chain), if creating { None } else { Some(&mut dir) })?;
         if !p.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
-        Ok(Pw { p, name: name.to_vec(), chain, trailing, dir })
+        Ok(Pw { p, name: name.to_vec(), chain, trailing, dir }) // bounded: name_max above
     }
 
     /// EBUSY when something is mounted on the name (Linux `is_local_mountpoint`).
-    fn not_mounted_on(&self, host: &dyn Host, w: &Pw) -> Result<(), Wr> {
-        let mut at = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() };
+    /// `full`: the path that led to `w`.
+    fn not_mounted_on(&self, host: &dyn Host, w: &Pw, full: &[u8]) -> Result<(), Wr> {
+        let mut at = self.above(full);
         if w.dir != b"/" { at.extend_from_slice(&w.dir); }
         at.push(b'/');
         at.extend_from_slice(&w.name);
@@ -183,7 +184,7 @@ impl Serve {
     fn target(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx, pth: bool, follow: bool) -> Result<Node, Wr> {
         if pth {
             let full = host.cstr(arg(msg, 0));
-            self.walk(host, rel(self.pfx(), full), full, follow, c, cx)
+            self.walk(host, self.rl(full), full, follow, c, cx)
         } else {
             let (ino, ..) = self.file_info(arg(msg, 0)).ok_or(Wr::E(EBADF))?;
             Ok(Node { ino, v: self.iview(host, ino, None, None)? })
@@ -321,6 +322,7 @@ impl Serve {
     /// `again`: the second try, after a file was gone between the walk and the change (ESTALE; Linux walks again too).
     fn mutate_x(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx, again: bool) -> Option<Message> {
         let a = |n| arg(msg, n);
+        let cut = core::cell::Cell::new(0u64);
         let r: Result<i64, Wr> = match msg.tag {
             VFS_WRITE | VFS_PWRITE => return Some(self.m_write(host, msg, c, cx)),
             // sync(2) (kind 0, no arguments) and syncfs(2): the whole mount, not the file with id 0. A REMOTE mount (FUSE) keeps its own
@@ -338,6 +340,19 @@ impl Serve {
                 let n = Node { ino, v: self.iview(host, ino, None, None)? };
                 self.kill_priv_g(host, ino, c, cx, ModGate::Resize)?;
                 self.setattr_node_fh(host, &n, Some(fh), &SetAttr { mask: sa::SIZE, size: a(1), ..SetAttr::default() }, cx)
+            })(),
+            VFS_TRUNCATE => (|| {
+                let n = self.target(host, msg, c, cx, true, true)?;
+                match n.v.attr.kind() { S_IFREG => {} S_IFDIR => return Err(Wr::E(EISDIR)), _ => return Err(Wr::E(EINVAL)) }
+                if !self.mayf(c, &n.v, xattr::MAY_WRITE) { return Err(Wr::E(EACCES)); }
+                if self.noperm { self.fs.may_truncate(Ino(n.ino), cx).map_err(Wr::E)?; }
+                // A running program is not written to (Linux get_write_access).
+                if crate::textbusy::busy(self.text_key_of(n.ino, n.v.attr.gen)) { return Err(Wr::E(Errno(26))); }
+                if a(1) > n.v.attr.size && a(1) > a(2) { return Err(Wr::E(EFBIG)); }
+                let _pin = self.pin(&n)?;
+                self.kill_priv_g(host, n.ino, c, cx, ModGate::Resize)?;
+                cut.set(n.ino);
+                self.setattr_node_fh(host, &n, None, &SetAttr { mask: sa::SIZE, size: a(1), ..SetAttr::default() }, cx)
             })(),
             VFS_FALLOCATE => (|| {
                 let (ino, dir, fh, _, flags) = self.file_info(a(0)).ok_or(Wr::E(EBADF))?;
@@ -419,6 +434,7 @@ impl Serve {
             })(),
             VFS_LINK => (|| {
                 let (of, nf) = (host.cstr(a(0)), host.cstr(a(1)));
+                if self.prefix_of(of) != self.prefix_of(nf) { return Err(Wr::E(Errno(18))); } // EXDEV: two mounts of the volume
                 // a(2): the open file (+ 1) that is linked, whatever `of` leads to by now. a(3): named by the number alone
                 // (AT_EMPTY_PATH), which is for who opened it, or with CAP_DAC_READ_SEARCH in the opener's user namespace.
                 let held = match a(2) {
@@ -440,7 +456,7 @@ impl Serve {
                         if tmpf.is_none() && n.v.attr.nlink == 0 { return Err(Wr::E(ENOENT)); }
                         n
                     }
-                    None => self.walk(host, rel(self.pfx(), of), of, false, c, cx)?,
+                    None => self.walk(host, self.rl(of), of, false, c, cx)?,
                 };
                 if src.v.attr.is_dir() { return Err(Wr::E(EPERM)); }
                 let Pw { p, name, trailing, .. } = self.parent_walk(host, nf, c, cx, true)?;
@@ -484,7 +500,7 @@ impl Serve {
                 if !rmdir && isdir { return Err(Wr::E(EISDIR)); }
                 if *trailing && !isdir { return Err(Wr::E(ENOTDIR)); }
                 if xattr::sticky_denies_c(&fm(&p.v), &fm(&child.v), c) { return Err(Wr::E(EPERM)); }
-                self.not_mounted_on(host, &w)?;
+                self.not_mounted_on(host, &w, full)?;
                 let (was, ep) = (self.gone_tk(p.ino, name), self.epoch());
                 let (g0, gc) = (self.ig_now(p.ino), self.ig_now(child.ino));
                 let pin = self.pin(p)?;
@@ -509,6 +525,7 @@ impl Serve {
             })(),
             VFS_RENAME => (|| {
                 let (of, nf) = (host.cstr(a(0)), host.cstr(a(1)));
+                if self.prefix_of(of) != self.prefix_of(nf) { return Err(Wr::E(Errno(18))); } // EXDEV: two mounts of the volume
                 let flags = a(2) as u32;
                 let (nore, ex) = (flags & RenameFlags::NOREPLACE != 0, flags & RenameFlags::EXCHANGE != 0);
                 if flags & !(RenameFlags::NOREPLACE | RenameFlags::EXCHANGE | RenameFlags::WHITEOUT) != 0 || (nore && ex) || (flags & RenameFlags::WHITEOUT != 0 && ex) { return Err(Wr::E(EINVAL)); }
@@ -561,8 +578,8 @@ impl Serve {
                     if sdir && !self.mayf(c, &src.v, xattr::MAY_WRITE) { return Err(Wr::E(EACCES)); }
                     if ex { if let Some(d) = &dst { if d.v.attr.is_dir() && !self.mayf(c, &d.v, xattr::MAY_WRITE) { return Err(Wr::E(EACCES)); } } }
                 }
-                self.not_mounted_on(host, &ow)?;
-                self.not_mounted_on(host, &nw)?;
+                self.not_mounted_on(host, &ow, of)?;
+                self.not_mounted_on(host, &nw, nf)?;
                 let (go, gn) = (self.ig_now(op.ino), self.ig_now(np.ino));
                 let pin = (self.pin(op)?, self.pin(np)?);
                 let r = self.fs.rename_x(Ino(op.ino), on, Ino(np.ino), nn, RenameFlags(flags), cx);
@@ -670,9 +687,11 @@ impl Serve {
             _ => return None,
         };
         let by_path = matches!(msg.tag, VFS_MKDIR | VFS_MKNOD | VFS_SYMLINK | VFS_LINK | VFS_UNLINK | VFS_RMDIR | VFS_RENAME | VFS_CHMOD | VFS_LCHMOD
-            | VFS_CHOWN | VFS_LCHOWN | VFS_UTIMENS | VFS_LUTIMENS | VFS_SETXATTR | VFS_LSETXATTR | VFS_REMOVEXATTR | VFS_LREMOVEXATTR);
+            | VFS_CHOWN | VFS_LCHOWN | VFS_UTIMENS | VFS_LUTIMENS | VFS_SETXATTR | VFS_LSETXATTR | VFS_REMOVEXATTR | VFS_LREMOVEXATTR | VFS_TRUNCATE);
         if !again && by_path && matches!(&r, Err(Wr::E(e)) if *e == ESTALE) { return self.mutate_x(host, msg, c, cx, true); }
-        Some(self.fin(host, r))
+        let mut m = self.fin(host, r);
+        if msg.tag == VFS_TRUNCATE { m.data[8..16].copy_from_slice(&cut.get().to_le_bytes()); }
+        Some(m)
     }
 
     /// `VFS_WRITE [fid, buf, count, append]`, or `VFS_PWRITE [fid, buf, count, offset, append]`, which leaves the position.
@@ -707,7 +726,7 @@ impl Serve {
     /// `linkat` of that descriptor (AT_EMPTY_PATH or /proc/self/fd/N) names it (`VFS_LINK` above). With O_EXCL the path ends
     /// in [`TMPFILE_EXCL`] and `linkat` is ENOENT.
     pub(super) fn open_tmpfile(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx) -> Message {
-        let r = self.tmpfile_in(|| self.walk(host, rel(self.pfx(), full), full, true, c, cx), full.to_vec(), arg(msg, 1), arg(msg, 2) as u32, c, cx);
+        let r = self.tmpfile_in(|| self.walk(host, self.rl(full), full, true, c, cx), full.to_vec(), arg(msg, 1), arg(msg, 2) as u32, c, cx); // bounded: PATH_MAX
         match r { Ok(v) => reply(v), Err(w) => self.wr(host, w) }
     }
     /// The same in the directory `dir`, which is called `path`.
@@ -729,7 +748,7 @@ impl Serve {
         if path.last() != Some(&b'/') { path.push(b'/'); }
         path.extend_from_slice(alloc::format!("#tmpfile:{}", e.ino.0).as_bytes());
         if flags & O_EXCL != 0 { path.extend_from_slice(TMPFILE_EXCL); }
-        let f = OFile { ino: e.ino.0, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: 0, by: By::new(cx) };
+        let f = OFile { ino: e.ino.0, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: 0, by: By::new(cx), share: None };
         match self.add_file(f) {
             Ok(slot) => Ok(slot as i64),
             Err(er) => { self.fs.release(e.ino, fh); Err(Wr::E(er)) }
@@ -784,7 +803,7 @@ impl Serve {
                     r => r?,
                 },
             };
-            let f = OFile { ino: e.ino.0, dir: false, pos: 0, path: full.to_vec(), fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(e.ino.0), by: By::new(cx) };
+            let f = OFile { ino: e.ino.0, dir: false, pos: 0, path: full.to_vec(), fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(e.ino.0), by: By::new(cx), share: None };
             match self.add_file(f) {
                 Ok(slot) => Ok(Some(slot as i64)),
                 Err(er) => { self.fs.release(e.ino, fh); Err(Wr::E(er)) }
@@ -800,24 +819,19 @@ impl Serve {
     /// Open files name the path they were opened by: a rename moves `old` and everything below it.
     /// `below`: a directory moved, so files opened below it are looked for too.
     fn files_renamed(&self, old: &[u8], new: &[u8], exchange: bool, below: bool) {
-        if !below && !self.files.named(old) && !(exchange && self.files.named(new)) { return; }
-        let moved = |p: &[u8], from: &[u8], to: &[u8]| -> Option<Vec<u8>> {
-            if p == from { Some(to.to_vec()) }
-            else if p.len() > from.len() && p.starts_with(from) && p[from.len()] == b'/' {
-                let mut v = to.to_vec(); v.extend_from_slice(&p[from.len()..]); Some(v)
-            } else { None }
-        };
+        if !below && !self.may_be_open(old) && !(exchange && self.may_be_open(new)) { return; }
         self.files.each_mut(|f| {
-            if let Some(v) = moved(&f.path, old, new) { f.path = v; }
-            else if exchange { if let Some(v) = moved(&f.path, new, old) { f.path = v; } }
+            if let Some(v) = self.renamed(&f.path, old, new) { f.path = v; }
+            else if exchange { if let Some(v) = self.renamed(&f.path, new, old) { f.path = v; } }
         });
     }
 
     /// `path` was removed: descriptors opened by it read as `<path> (deleted)`.
     fn files_deleted(&self, path: &[u8]) {
-        if !self.files.named(path) { return; }
+        if !self.may_be_open(path) { return; }
+        let gone = self.name_in(path);
         self.files.each_mut(|f| {
-            if f.path == path && !f.path.ends_with(b" (deleted)") { f.path.extend_from_slice(b" (deleted)"); }
+            if self.name_in(&f.path) == gone && !f.path.ends_with(b" (deleted)") { f.path.extend_from_slice(b" (deleted)"); }
         });
     }
 }

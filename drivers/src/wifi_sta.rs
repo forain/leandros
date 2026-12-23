@@ -510,9 +510,13 @@ fn handle_eapol<H: StaHw>(hw: &mut H, sess: &mut Session, sup: &mut wc::Supplica
         hw.random(&mut n);
         sup.set_snonce(n);
     }
+    // A refused group key does not keep the message's other keys out, but the AP gets no answer
+    // and repeats the message.
+    let mut refused: Option<StaFail> = None;
     for ev in sup.on_eapol(&eth[14..]) {
         use wc::HsEvent;
         match ev {
+            HsEvent::Send(_) if refused.is_some() => {}
             HsEvent::Send(pdu) => {
                 let mut f = Vec::with_capacity(14 + pdu.len());
                 f.extend_from_slice(&eth[6..12]); // to the AP
@@ -524,8 +528,10 @@ fn handle_eapol<H: StaHw>(hw: &mut H, sess: &mut Session, sup: &mut wc::Supplica
             HsEvent::InstallPtk(tk) => { hw.install_ptk(tk).map_err(Into::into)?; sess.rx_mgmt_pn = 0; hw.log("pairwise key (CCMP) installed"); }
             HsEvent::InstallGtk { key_id, key, rsc } => {
                 if key.len() != 16 && key.len() != wc::TKIP_GTK_LEN { return Err(StaFail::new(FailKind::Other, "group key is neither CCMP-128 nor TKIP")); }
-                hw.install_gtk(key_id, &key, rsc).map_err(Into::into)?;
-                hw.log(&format!("group key {} installed", key_id));
+                match hw.install_gtk(key_id, &key, rsc) {
+                    Ok(()) => hw.log(&format!("group key {} installed", key_id)),
+                    Err(e) => { sup.group_key_refused(key_id); refused = Some(e.into()); }
+                }
             }
             HsEvent::InstallIgtk { key_id, key, ipn } => {
                 let mut b = [0u8; 8];
@@ -533,8 +539,10 @@ fn handle_eapol<H: StaHw>(hw: &mut H, sess: &mut Session, sup: &mut wc::Supplica
                 let ipn = u64::from_le_bytes(b);
                 // Slot by key id (4, 5): the previous IGTK stays valid until its frames stop.
                 sess.igtk[(key_id & 1) as usize] = Some(IgtkState { key, id: key_id, ipn });
-                hw.install_igtk(key_id, key, ipn).map_err(Into::into)?;
-                hw.log(&format!("IGTK {} (BIP-CMAC-128) received", key_id));
+                match hw.install_igtk(key_id, key, ipn) {
+                    Ok(()) => hw.log(&format!("IGTK {} (BIP-CMAC-128) received", key_id)),
+                    Err(e) => { sup.group_key_refused(key_id as u8); refused = Some(e.into()); }
+                }
             }
             HsEvent::Complete => {}
             HsEvent::TransitionDisable(bits) => {
@@ -545,7 +553,7 @@ fn handle_eapol<H: StaHw>(hw: &mut H, sess: &mut Session, sup: &mut wc::Supplica
             HsEvent::Error(e) => hw.log(&format!("EAPOL: {}", e)),
         }
     }
-    Ok(())
+    refused.map_or(Ok(()), Err)
 }
 
 // ── connected: rekeys, PMF receive policy, SA Query ────────────────────

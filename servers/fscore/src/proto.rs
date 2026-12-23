@@ -23,7 +23,7 @@ pub const VFS_FTRUNCATE:   u64 = 0x21; // ftruncate(fd, length) — set file siz
 pub const VFS_RENAME:      u64 = 0x22; // rename(old_ptr, new_ptr) — rename /tmp file
 pub const VFS_FD_PATH:     u64 = 0x23; // fd_path(fd, buf_ptr, buf_len) → len or -errno
 pub const VFS_EVENTFD:     u64 = 0x24; // eventfd2(initval, flags) → fd or -errno
-pub const VFS_TIMERFD_CREATE:  u64 = 0x25; // timerfd_create(flags, clockid) → fd
+pub const VFS_TIMERFD_CREATE:  u64 = 0x25; // timerfd_create(flags, clockid, on its _ALARM variant) → fd
 pub const VFS_TIMERFD_SETTIME: u64 = 0x26; // timerfd_settime(fd, value_ns (0 = disarm), interval_ns, TFD_TIMER_* flags)
 pub const VFS_TIMERFD_GETTIME: u64 = 0x27; // timerfd_gettime(fd, out_ptr)
 pub const VFS_IOCTL:           u64 = 0x28; // ioctl(fd, cmd, arg) → result or -errno
@@ -173,7 +173,7 @@ pub const POLLHUP: u32 = 0x0010;
 /// Requests that only do I/O on an open file (or close it). A mount that only its owner may use answers them for whoever
 /// holds the descriptor, as Linux FUSE without `allow_other` does: the check is made at the open.
 pub fn open_file_io(tag: u64) -> bool {
-    matches!(tag, VFS_READ | VFS_WRITE | VFS_PREAD | VFS_PWRITE | VFS_LSEEK | VFS_GETDENTS64 | VFS_FSYNC | VFS_FALLOCATE | VFS_POLL | VFS_CLOSE)
+    matches!(tag, VFS_READ | VFS_WRITE | VFS_PREAD | VFS_PWRITE | VFS_LSEEK | VFS_GETDENTS64 | VFS_FSYNC | VFS_FALLOCATE | VFS_POLL | VFS_SETDIRECT | VFS_CLOSE)
 }
 
 /// fcntl(F_SETFL) changed O_DIRECT on an open file: `VFS_SETDIRECT(file_id, on)` -> 0 or -errno.
@@ -182,6 +182,13 @@ pub const VFS_SETDIRECT:       u64 = 0x7C;
 /// `VFS_COPY_RANGE(file_in, off_in, file_out, off_out, len)` -> bytes copied or -errno (EOPNOTSUPP: use the read/write loop).
 /// Sent only to filesystems that copy on their own (FUSE).
 pub const VFS_COPY_RANGE:      u64 = 0x7D;
+
+/// `VFS_TRUNCATE(path_ptr, len, limit)`: truncate(2) without opening the file, for a mount whose files come from a server (the
+/// server sees the change of the size alone). `limit`: RLIMIT_FSIZE of the caller, u64::MAX for none; past it EFBIG, and the
+/// caller sends the signal. The answer has the inode in word 1 and the port in word 2. Any other file: `NOT_BY_PATH`, open it.
+pub const VFS_TRUNCATE:        u64 = 0x7E;
+/// (Not a number that a call with a path answers with for another reason: the VFS would act on it.)
+pub const NOT_BY_PATH: i32 = -4104;
 
 /// A strict-links filesystem answers this for a symlink raced during resolution.
 pub const VFS_ELINKRACE: i32 = -4100;

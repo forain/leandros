@@ -27,7 +27,7 @@ this page is the explanation.
   ([session.md](session.md#brightness-keys-and-login1-setbrightness)).
 - **Power management is shutdown and reboot only.** Suspend, hibernate and hybrid sleep are
   `NotSupported`; logind "block" inhibitors for shutdown are accepted but not enforced
-  (COSMIC only takes handle-power-key inhibitors); no key generates Ctrl-Alt-Del yet. The
+  (COSMIC only takes handle-power-key inhibitors). The
   power applet's Lock is a no-op (no screen locker exists) and its log-out path to the greeter
   is unverified on hardware. Power off and restart from the greeter and from a user session
   work through login1.
@@ -53,10 +53,10 @@ this page is the explanation.
 - **PAM is Alpine's real Linux-PAM** ([login.md](login.md#real-linux-pam)) for greetd, `sudo`
   and `su`. greetd sessions are recorded in utmpx by `pam_open_session`/`pam_close_session`
   (line `greetd`); the greeter's own session is not recorded.
-- **The greeter's compositor runs as root.** In the user session every COSMIC process,
-  cosmic-comp included, runs as the user. In the *greeter* session cosmic-comp stays root,
-  because `libseat` is a shim with no seatd behind it to broker revocable device fds; only the
-  greeter client drops to uid 990. That is a recorded gap, not a design.
+- **The greeter's compositor runs as root by default.** In the user session every COSMIC process,
+  cosmic-comp included, runs as the user. In the *greeter* session cosmic-comp stays root and only the
+  greeter client drops to uid 990, unless the kernel command line has `seat=1 greeter=user`
+  ([login.md](login.md#limitations--open-work)). That is a recorded gap, not a design.
 - **The privilege model is Linux's, with gaps.** Since the `perms` and `privcheck`
   work (2026-09-16, `e1ee68a`) path resolution, `AF_UNIX` connect, signals, mounts,
   credentials, scheduling, rlimits and device nodes follow Linux's rules (checked by

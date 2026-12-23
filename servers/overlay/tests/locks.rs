@@ -11,13 +11,19 @@ use fscore::*;
 use overlay_server::{OvlFs, Waits};
 
 thread_local! { static KILLED: Cell<Option<Arc<AtomicBool>>> = const { Cell::new(None) }; }
+thread_local! { static AT_RELEASE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) }; }
+/// Run `f` as soon as the calling thread releases a lock: what another thread that waited for it would do.
+fn at_release(f: impl FnOnce() + 'static) { AT_RELEASE.with(|a| a.set(Some(Box::new(f)))); }
 /// The calling thread is "killed" as soon as `f` is set.
 fn killed_by(f: &Arc<AtomicBool>) { KILLED.with(|k| k.set(Some(f.clone()))); }
 
 #[derive(Default)]
 struct Kernel { m: Mutex<()>, cv: Condvar, critical: AtomicI32 }
 impl Waits for Kernel {
-    fn critical(&self, on: bool) { self.critical.fetch_add(if on { 1 } else { -1 }, SeqCst); }
+    fn critical(&self, on: bool) {
+        self.critical.fetch_add(if on { 1 } else { -1 }, SeqCst);
+        if !on { if let Some(f) = AT_RELEASE.with(|a| a.take()) { f(); } }
+    }
     fn wait(&self, cond: &mut dyn FnMut() -> bool) -> bool {
         let mut g = self.m.lock().unwrap();
         loop {
@@ -175,6 +181,84 @@ fn a_removed_name_does_not_come_back_with_a_copy_up() {
     s.o.unlink(r, b"d", true, &cx()).unwrap();
     assert_eq!(s.o.create(d, b"y", NewNode::Reg, 0o644, &cx()).err(), Some(ENOENT));
     assert_eq!(lk(&s.o, r, "d").err(), Some(ENOENT));
+}
+
+/// The name goes as soon as the copy-up lets others at it: a change that had found the file still reaches it.
+#[test]
+fn a_change_reaches_the_file_whose_name_goes_after_the_copy_up() {
+    let write = |o: &OvlFs, i: Ino, flags: u32| o.open(i, flags, &cx()).map(|(fh, _)| {
+        assert_eq!(o.write_file(i, fh, 0, b"new".as_ptr(), 3, &cx()), Ok(3));
+        assert_eq!(o.getattr(i).map(|a| a.size), Ok(3));
+        o.release(i, fh);
+    });
+    type Change<'a> = &'a dyn Fn(&OvlFs, Ino) -> R<()>;
+    let size = |n: u64| SetAttr { mask: sa::SIZE, size: n, ..SetAttr::default() };
+    let changes: [(&str, Change); 7] = [
+        ("mtime", &|o, i| o.setattr(i, &MTIME, &cx()).map(|a| assert_eq!(a.mtime_ns, 5))),
+        ("truncate", &|o, i| o.setattr(i, &size(0), &cx()).map(|a| assert_eq!(a.size, 0))),
+        ("extend", &|o, i| o.setattr(i, &size(9), &cx()).map(|a| assert_eq!(a.size, 9))),
+        ("xattr", &|o, i| o.xattr_set(i, XattrNs::User, b"a", b"v", 0)),
+        ("write", &|o, i| write(o, i, 1)),
+        ("write a truncated file", &|o, i| write(o, i, 0o1001)),
+        ("link", &|o, i| { let d = lk(o, o.root(), "d").unwrap().ino; o.link(i, d, b"new", &cx()).map(|_| ()) }),
+    ];
+    for (what, change) in changes {
+        for over in [false, true] {
+            let s = setup();
+            let r = s.o.root();
+            let i = lk(&s.o, r, "f").unwrap().ino;
+            // `link` copies its directory up first: that lock is not the one.
+            s.o.setattr(lk(&s.o, r, "d").unwrap().ino, &MTIME, &cx()).unwrap();
+            let (o, done) = (s.o.clone(), Arc::new(AtomicBool::new(false)));
+            let d2 = done.clone();
+            at_release(move || {
+                if over { o.rename(r, b"g", r, b"f", RenameFlags(0), &cx()).unwrap(); } else { o.unlink(r, b"f", false, &cx()).unwrap(); }
+                d2.store(true, SeqCst);
+            });
+            assert_eq!(change(&s.o, i), Ok(()), "{what} {over}");
+            assert!(done.load(SeqCst), "{what} {over}");
+            assert_eq!(lk(&s.o, r, "f").ok().map(|e| e.ino != i), over.then_some(true), "{what} {over}");
+            if what == "link" { assert_eq!(lk(&s.o, lk(&s.o, r, "d").unwrap().ino, "new").map(|e| e.ino), Ok(i)); }
+            assert_eq!((s.scrap(), s.k.critical.load(SeqCst)), (0, 0), "{what} {over}");
+        }
+    }
+}
+
+/// A descriptor from before the copy-up is one of the lower file. It holds the copy too: the name goes, the file stays until the
+/// last such descriptor is closed.
+#[test]
+fn a_removed_file_stays_for_a_descriptor_from_before_its_copy_up() {
+    for over in [false, true] {
+        let s = setup();
+        let r = s.o.root();
+        let i = lk(&s.o, r, "f").unwrap().ino;
+        let fds: Vec<Fh> = (0..2).map(|_| s.o.open(i, 0, &cx()).unwrap().0).collect();
+        s.o.setattr(i, &SetAttr { mask: sa::SIZE, size: 7, ..SetAttr::default() }, &cx()).unwrap();
+        let up = s.up.lookup(s.up.root(), b"f", &cx()).unwrap().ino;
+        if over { s.o.rename(r, b"g", r, b"f", RenameFlags(0), &cx()).unwrap(); } else { s.o.unlink(r, b"f", false, &cx()).unwrap(); }
+        for fd in fds {
+            assert_eq!(s.o.setattr(i, &MTIME, &cx()).map(|a| (a.size, a.mtime_ns, a.nlink)), Ok((7, 5, 0)));
+            s.o.xattr_set(i, XattrNs::User, b"a", b"v", 0).unwrap();
+            assert_eq!(s.o.getattr(i).map(|a| a.mtime_ns), Ok(5));
+            let mut b = [0u8; 16];
+            assert_eq!(s.o.read_file(i, fd, 0, b.as_mut_ptr(), 7, &cx()), Ok(7));
+            assert_eq!(s.o.link(i, r, b"again", &cx()).err(), Some(ENOENT));
+            assert!(s.up.getattr(up).is_ok());
+            s.o.release(i, fd);
+        }
+        assert_eq!(s.up.getattr(up).err(), Some(ESTALE));
+        assert_eq!((s.scrap(), s.k.critical.load(SeqCst)), (0, 0));
+    }
+    // Copied up when it has no name any more: still nothing to link.
+    let s = setup();
+    let r = s.o.root();
+    let i = lk(&s.o, r, "f").unwrap().ino;
+    let (fd, _) = s.o.open(i, 0, &cx()).unwrap();
+    s.o.unlink(r, b"f", false, &cx()).unwrap();
+    assert_eq!(s.o.link(i, r, b"again", &cx()).err(), Some(ENOENT));
+    assert_eq!(s.o.setattr(i, &MTIME, &cx()).map(|a| a.mtime_ns), Ok(5));
+    assert_eq!(s.o.link(i, r, b"again", &cx()).err(), Some(ENOENT));
+    s.o.release(i, fd);
 }
 
 /// Renames between two directories in both directions, creates, unlinks and copy-ups at once: no deadlock, nothing lost.

@@ -421,8 +421,10 @@ const RESTART_NOHAND: u64 = 1 << 63;
 fn take_syscall_restart() -> Option<(u64, u64)> {
     use core::sync::atomic::Ordering::Relaxed;
     let i = super::current_slot_idx()?;
-    let nr = RESTART_NR[i].swap(0, Relaxed);
+    // Only the task itself uses its entry while it runs: no locked instruction on the way out of every system call.
+    let nr = RESTART_NR[i].load(Relaxed);
     if nr == 0 { return None; }
+    RESTART_NR[i].store(0, Relaxed);
     Some(((nr & !RESTART_NOHAND) - 1 | (nr & RESTART_NOHAND), RESTART_A0[i].load(Relaxed)))
 }
 

@@ -100,7 +100,9 @@ pub fn sys_delete_module(name: usize, _flags: usize) -> isize {
     // D9: close the Upper gate and re-judge against a quiescent upper edge (an open may have raced the check above)., then judge busy rules against a quiescent upper edge.
     if !g.close_and_drain(Class::Upper, 2000) { return zombie(m.id, s, "upper drain timeout"); }
     let sealed = registry::seal_sound(m.id);
-    if let Some(why) = registry::busy_reason(m.id).or(if sealed { None } else { Some("sound open") }) {
+    let why = registry::busy_reason(m.id).or(if sealed { None } else { Some("sound open") })
+        .or_else(|| if registry::seal_types(m.id) { None } else { Some("filesystem in use") });
+    if let Some(why) = why {
         registry::unseal_sound();
         g.reopen(Class::Upper);
         registry::reopened(m.id);

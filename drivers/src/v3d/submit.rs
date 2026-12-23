@@ -689,8 +689,8 @@ mod hw {
         if let Some(st) = dep_timeout {
             if st.dep_timeouts <= 8 || st.dep_timeouts % 32 == 0 {
                 crate::kenv::v3d::serial_debug(&alloc::format!(
-                    "[v3d] job failed: its in-fence did not signal in {} s (dep_timeouts={} submitted={} completed={})\n",
-                    super::super::queue::DEP_TIMEOUT_NS / 1_000_000_000, st.dep_timeouts, st.submitted, st.completed));
+                    "[v3d] job failed: its in-fence did not signal in {} s (dep_timeouts={} dropped={} submitted={} completed={})\n",
+                    super::super::queue::DEP_TIMEOUT_NS / 1_000_000_000, st.dep_timeouts, st.dropped, st.submitted, st.completed));
             }
         }
         // A hang resets the GPU and bumps GLOBAL_RESET_COUNTER, which Mesa reads as an innocent
@@ -735,7 +735,7 @@ mod hw {
         if QUEUE.lock().free_chunks() < 2 { let _ = add_chunk(); }
         let fence = {
             let mut q = QUEUE.lock();
-            if !q.has_space_for(&job.ctx) { return Err(job); }
+            if !q.has_room_for(&job) { return Err(job); }
             job.fence = alloc_fence();
             let f = job.fence;
             let _ = q.push(job); // cannot fail: space checked under the same lock

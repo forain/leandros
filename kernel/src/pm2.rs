@@ -9,6 +9,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use kmod_abi::pm_phase as ph;
 use crate::kmod::exports::{pm_mods, pm_run, ModPm, PmOp};
+use drivers::kenv::pm::SleepOps;
 
 pub type Hook = fn(u32) -> Result<String, String>;
 
@@ -31,7 +32,7 @@ pub struct Dev {
 const NONE: Dev = Dev { name: "", phase: 0, suspend: None, resume: None, shutdown: None, block_shutdown: None, kexec: None };
 
 /// Suspend order; resume runs it backwards. PCI is last: it runs after every driver quiesced (then only the hardware watchdog).
-const SUSPEND_ORDER: [u32; 7] = [ph::INPUT, ph::GPU, ph::NET, ph::WIFI, ph::BLOCK, ph::USB, ph::PCI];
+const SUSPEND_ORDER: [u32; 8] = [ph::INPUT, ph::GPU, ph::SOUND, ph::NET, ph::WIFI, ph::BLOCK, ph::USB, ph::PCI];
 const SHUTDOWN_ORDER: [u32; 3] = [ph::SOUND, ph::NET, ph::WIFI];
 const KEXEC_ORDER: [u32; 5] = [ph::CONSOLE, ph::BLOCK, ph::GPU, ph::NET, ph::WIFI];
 
@@ -39,6 +40,8 @@ fn audio_shutdown(hda_crst: bool) -> ShutOut {
     let (audio, f) = pipewire_server::shutdown(hda_crst);
     ShutOut { line: Some(alloc::format!("audio: {}", audio)), bm: f }
 }
+fn audio_suspend(_: u32) -> Result<String, String> { pipewire_server::pm_suspend().map(String::from).map_err(String::from) }
+fn audio_resume(_: u32) -> Result<String, String> { pipewire_server::pm_resume().map(String::from).map_err(String::from) }
 fn e1000e_shutdown(_: bool) -> ShutOut { ShutOut { line: drivers::e1000e::shutdown(), bm: None } }
 const _: () = assert!(drivers::kenv::pm::PHASE_WIFI == ph::WIFI);
 fn console_kexec() -> Vec<String> { drivers::gpu_kms::console_restore(); Vec::new() }
@@ -56,7 +59,8 @@ static BUILTIN: &[Dev] = &[
     Dev { name: "i915", phase: ph::GPU, suspend: Some(crate::pm::i915_suspend), resume: Some(crate::pm::i915_resume),
           kexec: Some(drivers::i915::kexec_quiesce), ..NONE },
     Dev { name: "console", phase: ph::CONSOLE, kexec: Some(console_kexec), ..NONE },
-    Dev { name: "audio", phase: ph::SOUND, shutdown: Some(audio_shutdown), ..NONE },
+    Dev { name: "audio", phase: ph::SOUND, suspend: Some(audio_suspend), resume: Some(audio_resume),
+          shutdown: Some(audio_shutdown), ..NONE },
     Dev { name: "e1000e", phase: ph::NET, suspend: Some(crate::pm::e1000e_suspend), resume: Some(crate::pm::e1000e_resume),
           shutdown: Some(e1000e_shutdown), ..NONE },
     Dev { name: "r8169", phase: ph::NET, kexec: Some(r8169_kexec), ..NONE },
@@ -72,15 +76,17 @@ static BUILTIN: &[Dev] = &[
 ];
 
 /// One suspendable device in the order it ran.
-pub struct Step { pub name: String, dev: Option<&'static Dev>, module: Option<ModPm> }
+pub struct Step { pub name: String, dev: Option<&'static Dev>, sleep: Option<&'static SleepOps>, module: Option<ModPm> }
 
 impl Step {
     pub fn suspend(&self, flags: u32) -> Result<String, String> {
         if let Some(d) = self.dev { return d.suspend.map_or(Ok(String::from("no hook")), |f| f(flags)); }
+        if let Some(o) = self.sleep { return (o.suspend)().map(String::from).map_err(String::from); }
         self.module.as_ref().and_then(|m| pm_run(m, PmOp::Suspend)).unwrap_or_else(|| Ok(String::from("no hook")))
     }
     pub fn resume(&self, flags: u32) -> Result<String, String> {
         if let Some(d) = self.dev { return d.resume.map_or(Ok(String::from("no hook")), |f| f(flags)); }
+        if let Some(o) = self.sleep { return (o.resume)().map(String::from).map_err(String::from); }
         self.module.as_ref().and_then(|m| pm_run(m, PmOp::Resume)).unwrap_or_else(|| Ok(String::from("no hook")))
     }
 }
@@ -90,11 +96,15 @@ pub fn suspend_steps() -> Vec<Step> {
     let mut v = Vec::new();
     for &p in SUSPEND_ORDER.iter() {
         for d in BUILTIN.iter().filter(|d| d.phase == p && (d.suspend.is_some() || d.resume.is_some())) {
-            v.push(Step { name: String::from(d.name), dev: Some(d), module: None });
+            v.push(Step { name: String::from(d.name), dev: Some(d), sleep: None, module: None });
+        }
+        // Hooks the drivers registered themselves (virtio).
+        for o in drivers::kenv::pm::sleep_ops(p) {
+            v.push(Step { name: String::from(o.name), dev: None, sleep: Some(o), module: None });
         }
         for m in pm_mods(p).into_iter().filter(|m| m.ops.suspend.is_some() || m.ops.resume.is_some()) {
             let n = crate::kmod::registry::name_of(m.owner);
-            v.push(Step { name: String::from(crate::kmod::name_str(&n)), dev: None, module: Some(m) });
+            v.push(Step { name: String::from(crate::kmod::name_str(&n)), dev: None, sleep: None, module: Some(m) });
         }
     }
     v

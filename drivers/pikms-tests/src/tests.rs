@@ -586,7 +586,7 @@ mod planes {
 
     fn fb(w: u32, h: u32, argb: bool) -> Fb { Fb { phys: 0x1_2000_0000, pitch: w * 4, w, h, argb, yuv: None } }
     fn req(f: Fb, x: i32, y: i32, w: u32, h: u32) -> Req {
-        Req { fb: f, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(w), Fx16::px(h)], x, y, w, h, alpha: 0xffff, blend: 0 }
+        Req { fb: f, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(w), Fx16::px(h)], x, y, w, h, alpha: 0xffff, blend: 0, ..Default::default() }
     }
 
     #[test]
@@ -1027,7 +1027,7 @@ mod plane_sets {
 
     fn fb(w: u32, h: u32, argb: bool) -> Fb { Fb { phys: 0x1_2000_0000, pitch: w * 4, w, h, argb, yuv: None } }
     fn req(f: Fb, x: i32, y: i32, w: u32, h: u32) -> Req {
-        Req { fb: f, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(w), Fx16::px(h)], x, y, w, h, alpha: 0xffff, blend: 0 }
+        Req { fb: f, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(w), Fx16::px(h)], x, y, w, h, alpha: 0xffff, blend: 0, ..Default::default() }
     }
     const PRIM: [u32; WORDS] = [CTL0_VALID | CTL0_UNITY | ((WORDS as u32) << CTL0_NEXT_SHIFT), 0, 0, 0, 0, 0, 0, 0];
 
@@ -1149,7 +1149,7 @@ mod zpos_order {
     use crate::regs::*;
 
     fn fb() -> Fb { Fb { phys: 0x1_2000_0000, pitch: 64 * 4, w: 64, h: 64, argb: true, yuv: None } }
-    fn req(x: i32) -> Req { Req { fb: fb(), src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(64), Fx16::px(64)], x, y: 0, w: 64, h: 64, alpha: 0xffff, blend: 0 } }
+    fn req(x: i32) -> Req { Req { fb: fb(), src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(64), Fx16::px(64)], x, y: 0, w: 64, h: 64, alpha: 0xffff, blend: 0, ..Default::default() } }
     const PRIM: [u32; WORDS] = [CTL0_VALID | CTL0_UNITY | ((WORDS as u32) << CTL0_NEXT_SHIFT), 0, 0, 0, 0, 0, 0, 0];
 
     #[test]
@@ -1214,12 +1214,13 @@ mod mode_knob {
 
 // ---- yuv.rs: golden words computed independently from Linux vc6_plane_mode_set / vc4_write_ppf ----
 mod yuv_tests {
+    use crate::scaler::Axis;
     use crate::yuv::*;
 
     const Y: u64 = 0x1_2000_0000;
 
     fn req(fb: Fb, sx: u32, sy: u32, w: u32, h: u32, x: u32, y: u32, enc: Encoding, range: Range) -> Req {
-        Req { fb, src_x: sx, src_y: sy, w, h, x, y, alpha: 0xffff, blend: 0, enc, range, plane_end: false }
+        Req { fb, xs: Axis::unity(sx, w), ys: Axis::unity(sy, h), x, y, flip: [false; 2], alpha: 0xffff, blend: 0, enc, range, plane_end: false }
     }
 
     fn sand(fmt: Format, param: u32, pitch: u32, w: u32, h: u32, ch: u64) -> Fb {
@@ -1355,9 +1356,10 @@ mod yuv_overlay {
     }
     fn rgb(w: u32, h: u32) -> Fb { Fb { phys: 0x1_3000_0000, pitch: w * 4, w, h, argb: true, yuv: None } }
     fn req(f: Fb, x: i32, y: i32) -> Req {
-        Req { fb: f, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(f.w), Fx16::px(f.h)], x, y, w: f.w, h: f.h, alpha: 0xffff, blend: 0 }
+        Req { fb: f, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(f.w), Fx16::px(f.h)], x, y, w: f.w, h: f.h, alpha: 0xffff, blend: 0, ..Default::default() }
     }
     fn mem() -> UpmAlloc { let mut a = UpmAlloc::new(); a.kernel = Some(0x810); a }
+    fn scaling() -> UpmAlloc { let mut a = mem(); a.scale = true; a }
 
     #[test]
     fn a_yuv_overlay_sits_between_primary_and_cursor() {
@@ -1464,6 +1466,20 @@ mod yuv_overlay {
         let (mut m, mut s) = (mem(), SlotSet::new());
         s.req = [Some(req(nv12(640, 480), 0, 0)), Some(req(nv12(640, 480), 700, 0)), Some(req(rgb(64, 64), 0, 0))];
         let c = s.compose(&PRIM, 1920, 1080, &mut m, &mut |_, _| {}, &mut |_, _| true);
+        assert_eq!(c.len, WORDS + 2 * yuv::BODY_WORDS + WORDS + 1);
+        assert!(c.len <= LIST_MAX);
+        assert_eq!(our_list_len(&c.out), Some(c.len));
+    }
+
+    #[test]
+    fn two_scaled_yuv_overlays_make_the_longest_list() {
+        let (mut m, mut s) = (scaling(), SlotSet::new());
+        // Luma shrunk with the trapezoidal filter both ways, CbCr with one filter of each kind.
+        let r = Req { w: 960, h: 300, ..req(nv12(1920, 1080), 0, 0) };
+        s.req = [Some(r), Some(Req { y: 400, ..r }), Some(req(rgb(64, 64), 0, 0))];
+        assert!(s.check(0, &r, 1920, 1080, &m).is_ok());
+        let c = s.compose(&PRIM, 1920, 1080, &mut m, &mut |_, _| {}, &mut |_, _| true);
+        assert!(!c.no_mem);
         assert_eq!(c.len, LIST_MAX);
         assert_eq!(our_list_len(&c.out), Some(LIST_MAX));
     }
@@ -1473,5 +1489,177 @@ mod yuv_overlay {
         let r = req(nv12(1920, 1080), -130, -10);
         let p = place(&r, 1920, 1080).unwrap().unwrap();
         assert_eq!((p.x, p.y, p.w, p.h, p.src_x, p.src_y), (0, 0, 1790, 1070, 130, 10));
+    }
+}
+
+// ---- scaled and mirrored overlays: filter words computed independently from Linux vc4_write_ppf / vc4_write_tpz ----
+mod scaled_overlay {
+    use crate::fx16::Fx16;
+    use crate::plane::*;
+    use crate::regs::*;
+    use crate::scaler::{self, Axis, Mode};
+    use crate::yuv;
+
+    const PRIM: [u32; WORDS] = [CTL0_VALID | CTL0_UNITY | ((WORDS as u32) << CTL0_NEXT_SHIFT), 0, 0, 0, 0, 0, 0, 0];
+    const P: u64 = 0x1_3000_0000;
+    const CTX: u32 = 0xc0c0_c0c0;
+
+    fn rgb(w: u32, h: u32) -> Fb { Fb { phys: P, pitch: w * 4, w, h, argb: true, yuv: None } }
+    fn nv12(w: u32, h: u32) -> Fb {
+        let y = yuv::Fb { fmt: yuv::Format::Nv12, layout: yuv::Layout::Linear, phys: [P, P + (w * h) as u64], pitch: [w, w], w, h };
+        Fb { phys: P, pitch: 0, w, h, argb: false, yuv: Some(y) }
+    }
+    fn req(fb: Fb, x: i32, y: i32, w: u32, h: u32) -> Req {
+        Req { fb, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(fb.w), Fx16::px(fb.h)], x, y, w, h, alpha: 0xffff, ..Default::default() }
+    }
+    fn mem() -> UpmAlloc { let mut a = UpmAlloc::new(); a.kernel = Some(0x810); a.scale = true; a }
+    /// The words of overlay 0 showing `r` alone.
+    fn entry(r: Req) -> Vec<u32> {
+        let (mut m, mut s) = (mem(), SlotSet::new());
+        s.req[0] = Some(r);
+        s.check(0, &r, 1920, 1080, &m).unwrap();
+        let c = s.compose(&PRIM, 1920, 1080, &mut m, &mut |_, _| {}, &mut |_, _| true);
+        assert!(!c.no_mem);
+        assert_eq!(our_list_len(&c.out[..c.len]), Some(c.len), "the next kernel knows the list as ours");
+        let e = c.out[WORDS..c.len - 1].to_vec();
+        assert_eq!((e[0] >> 24 & 0x3f) as usize, e.len());
+        e
+    }
+
+    #[test]
+    fn rgb_enlarged_goes_through_the_ppf() {
+        let e = entry(req(rgb(400, 300), 100, 50, 800, 600));
+        assert_eq!(e[0] & (CTL0_UNITY | 0x7e0), 0, "both scalers PPF both ways");
+        assert_eq!(e[3], (599 << 16) | 799, "size on screen");
+        assert_eq!(e[4], (299 << 16) | 399, "size of the source");
+        assert_eq!(e[5], POS3_CONTEXT);
+        assert_eq!(e[7], P as u32);
+        assert_eq!(&e[9..], &[0, 0x40800060, 0x40800060, CTX, 0x810, 0x810, 0x810, 0x810]);
+    }
+
+    #[test]
+    fn rgb_shrunk_goes_through_the_tpz_without_kernel_words() {
+        let e = entry(req(rgb(400, 300), 0, 0, 100, 75));
+        assert_eq!((e[0] >> 5 & 7, e[0] >> 8 & 7), (3, 3));
+        assert_eq!(&e[9..], &[0, 0x4000000, 0x3fff, 0x4000000, 0x3fff, CTX]);
+        // only one way: the other has no words
+        let e = entry(req(rgb(1920, 1080), 0, 0, 1920, 540));
+        assert_eq!((e[0] >> 5 & 7, e[0] >> 8 & 7), (6, 6));
+        assert_eq!(&e[9..], &[0, 0x2000000, 0x7fff, CTX]);
+        // only the width: no line buffer either
+        let e = entry(req(rgb(400, 300), 0, 0, 800, 300));
+        assert_eq!((e[0] >> 5 & 7, e.len()), (4, 9 + 1 + 4));
+    }
+
+    #[test]
+    fn yuv_scales_both_channels_chroma_first() {
+        let e = entry(req(nv12(1280, 720), 0, 0, 1920, 1080));
+        assert_eq!(e[0] & (CTL0_UNITY | 0x7e0), 0);
+        assert_eq!((e[3], e[4]), ((1079 << 16) | 1919, (719 << 16) | 1279));
+        assert_eq!(&e[13..], &[0x40555570, 0x40555570, CTX, 0x40aaaa60, 0x40aaaa60, CTX, 0x810, 0x810, 0x810, 0x810]);
+        let e = entry(req(nv12(3840, 2160), 0, 0, 1280, 1080));
+        assert_eq!((e[0] >> 5 & 7, e[0] >> 8 & 7), (0, 3));
+        assert_eq!(&e[13..], &[0x41800070, 0x41000070, CTX, 0x3000000, 0x5555, 0x2000000, 0x7fff, CTX, 0x810, 0x810, 0x810, 0x810]);
+    }
+
+    #[test]
+    fn a_mirrored_plane_keeps_its_size_and_starts_with_the_last_line() {
+        let mut r = req(rgb(64, 32), 10, 20, 64, 32);
+        r.flip = [true, true];
+        let e = entry(r);
+        assert_eq!(e.len(), WORDS);
+        assert_eq!(e[1], (20 << 16) | POS0_HFLIP | 10);
+        assert_eq!(e[5] & PTR0_VFLIP, PTR0_VFLIP);
+        assert_eq!(e[6], P as u32 + 31 * 256);
+        let mut y = req(nv12(1280, 720), 0, 0, 1280, 720);
+        y.flip = [false, true];
+        let e = entry(y);
+        assert_eq!((e[5] & PTR0_VFLIP, e[8] & PTR0_VFLIP), (PTR0_VFLIP, PTR0_VFLIP));
+        assert_eq!((e[6], e[9]), (P as u32 + 719 * 1280, P as u32 + 1280 * 720 + 359 * 1280));
+    }
+
+    #[test]
+    fn colour_space_reaches_the_entry() {
+        let mut r = req(nv12(1280, 720), 0, 0, 1280, 720);
+        assert_eq!(entry(r)[2] >> 19 & 0xf, 1 | 1 << 1, "BT.709 limited unless asked otherwise");
+        (r.enc, r.range) = (yuv::Encoding::Bt2020, yuv::Range::Full);
+        assert_eq!(entry(r)[2] >> 19 & 0xf, 1 | 5 << 1);
+        assert_eq!((yuv::Encoding::from_drm(3), yuv::Range::from_drm(2)), (None, None));
+    }
+
+    #[test]
+    fn clipping_cuts_the_source_in_proportion() {
+        // 100 source pixels on 200, 50 of them left of the screen
+        assert_eq!(scaler::clip(0, 100 << 16, -50, 200, 1920, false), Some((25 << 16, 75 << 16, 0, 150)));
+        // mirrored, the left of the screen shows the end of the source
+        assert_eq!(scaler::clip(0, 100 << 16, -50, 200, 1920, true), Some((0, 75 << 16, 0, 150)));
+        assert_eq!(scaler::clip(0, 100 << 16, 1820, 200, 1920, false), Some((0, 50 << 16, 1820, 100)));
+        assert_eq!(scaler::clip(0, 100 << 16, 1820, 200, 1920, true), Some((50 << 16, 50 << 16, 1820, 100)));
+        assert_eq!(scaler::clip(0, 100 << 16, 1920, 200, 1920, false), None);
+        assert_eq!(scaler::clip(0, 100 << 16, i32::MIN, u32::MAX, 1920, false).map(|c| (c.2, c.3)), Some((0, 1920)));
+        assert_eq!(scaler::clip(0, 100 << 16, 0, 0, 1920, false), None);
+        // enlarging stays enlarging, shrinking stays shrinking
+        for cut in 1..300 {
+            let (_, n, _, d) = scaler::clip(0, 299 << 16, -cut, 300, 1920, false).unwrap();
+            assert!(n <= d << 16);
+            let Some((_, n, _, d)) = scaler::clip(0, 301 << 16, -cut, 300, 1920, false) else { unreachable!() };
+            assert!(n >= d << 16);
+            if cut == 299 { break; }
+        }
+    }
+
+    #[test]
+    fn fractions_count_for_a_filter_only_and_never_leave_the_buffer() {
+        let half = 0x8000;
+        let a = Axis::new((10 << 16) | half, 20 << 16, 40).unwrap();
+        assert_eq!((a.first(), a.pixels(), a.mode()), (10, 21, Mode::Ppf));
+        let a = Axis::new((10 << 16) | half, (20 << 16) | half, 20).unwrap();
+        assert_eq!((a.first(), a.pixels(), a.mode()), (10, 20, Mode::None));
+        // up to the last pixel of a 64-pixel buffer, in every position and size
+        for (pos, len) in (0..64u32 << 16).step_by(0x3331).flat_map(|p| [half, 1 << 16, 0x3_4000].map(|l| (p, l))) {
+            if pos + len > 64 << 16 { continue; }
+            for dst in [1, 2, 3, 7, 100] {
+                let a = Axis::new(pos, len, dst).unwrap();
+                assert!(a.pixels() >= 1 && a.first() + a.pixels() <= 64, "{pos:#x} {len:#x} {dst}");
+            }
+        }
+        // more than the shrinking register can say
+        assert!(Axis::new(0, 4096 << 16, 64).is_none() && Axis::new(0, 0, 64).is_none());
+    }
+
+    #[test]
+    fn line_buffers_come_and_go_with_vertical_scaling() {
+        let (mut m, mut s) = (mem(), SlotSet::new());
+        let mut gone = Vec::new();
+        let unity = req(rgb(400, 300), 0, 0, 400, 300);
+        let mut show = |s: &mut SlotSet, r: Req, m: &mut UpmAlloc| {
+            s.req[0] = Some(r);
+            assert!(!s.compose(&PRIM, 1920, 1080, m, &mut |b, h| gone.push((b, h)), &mut |_, _| true).no_mem);
+            for (b, h) in gone.drain(..) { m.free(b, h); }
+        };
+        show(&mut s, unity, &mut m);
+        assert_eq!(m.used_lbm(), 0);
+        // 400 pixels x 4 words x 4 components / 128
+        show(&mut s, Req { w: 800, h: 600, ..unity }, &mut m);
+        assert_eq!(m.used_lbm(), 50);
+        show(&mut s, Req { w: 800, ..unity }, &mut m);
+        assert_eq!(m.used_lbm(), 0);
+        // two 2560-pixel planes fit, a third does not
+        let wide = req(rgb(2560, 1080), 0, 0, 2560, 1200);
+        assert!(s.check(1, &wide, 2560, 1440, &m).is_ok());
+        assert!(m.alloc_lbm(LBM_LINES - 319).is_some());
+        assert_eq!(s.check(1, &wide, 2560, 1440, &m), Err(PlaneErr::NoLbm));
+    }
+
+    #[test]
+    fn off_without_the_option_and_never_for_the_cursor() {
+        let s = SlotSet::new();
+        let r = req(rgb(400, 300), 0, 0, 800, 600);
+        let mut m = mem();
+        assert_eq!(s.check(CURSOR, &r, 1920, 1080, &m), Err(PlaneErr::Scaled));
+        m.scale = false;
+        assert_eq!(s.check(0, &r, 1920, 1080, &m), Err(PlaneErr::Scaled));
+        let flipped = Req { flip: [true, false], ..req(rgb(64, 64), 0, 0, 64, 64) };
+        assert_eq!(s.check(0, &flipped, 1920, 1080, &m), Err(PlaneErr::Scaled));
     }
 }

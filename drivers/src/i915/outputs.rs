@@ -86,8 +86,10 @@ pub(super) fn port_info(ddi: u8) -> Option<PortInfo> {
 
 /// The first connected HDMI-capable connector's (index, info) on DDI `ddi`.
 pub(super) fn conn_on_ddi(ddi: u8, hdmi: bool) -> Option<(usize, KmsConnInfo)> {
+    // CONNS before PORTS, as everywhere here.
+    let conns = CONNS.lock();
     let ports = PORTS.lock();
-    CONNS.lock().iter().enumerate()
+    conns.iter().enumerate()
         .find(|(_, c)| c.is_dp != hdmi && ports.get(c.port).map_or(false, |p| p.ddi == ddi))
         .map(|(i, c)| (i, c.info))
 }

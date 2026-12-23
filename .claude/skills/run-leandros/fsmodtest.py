@@ -207,7 +207,7 @@ def main():
                   "( n=0; while [ -e /tmp/go ]; do kmodctl rmmod xfs >/dev/null 2>&1; n=$((n+1)); done; echo $n > /tmp/bn ) & B=$!; ok=0; bad=0; i=0; "
                   "while [ $i -lt 200 ]; do i=$((i+1)); if mount -t xfs -o ro %s /mnt/x 2>>/tmp/race.err; then ls /mnt/x >/dev/null; head -c 8192 %s >/dev/null; "
                   "umount /mnt/x || echo UMFAIL; ok=$((ok+1)); else bad=$((bad+1)); fi; done; rm -f /tmp/go; wait $B; "
-                  "echo RACE_OK=$ok RACE_BAD=$bad BN=$(cat /tmp/bn); head -c 300 /tmp/race.err; echo; grep -c ZOMBIE /proc/modules; grep ' /mnt/x ' /proc/mounts | wc -l; "
+                  "echo RACE_OK=$ok RACE_BAD=$bad BN=$(cat /tmp/bn); head -c 300 /tmp/race.err; echo; grep -ci zombie /proc/modules; grep ' /mnt/x ' /proc/mounts | wc -l; "
                   "kmodctl rmmod xfs >/dev/null 2>&1; echo RACE_RM_DONE; grep -c '^xfs ' /proc/modules; "
                   "m1=$(memfree); f1=$(ls /proc/self/fd | wc -l); u1=$(dmesg | grep -c 'xfs TLB shootdown unacked'); echo MEM_DELTA_KB=$((m0-m1)) FD0=$f0 FD1=$f1 UNACKED=$((u1-u0)); echo RACE_END" % (dev, bigf))
             o = run(script, 580)

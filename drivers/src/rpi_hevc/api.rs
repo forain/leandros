@@ -137,6 +137,8 @@ pub struct PicBufs<'a> {
     pub colmv_stride: u32,
     /// Other hardware-written buffers (current frame, its MV buffer): guard-checked after each phase.
     pub extra: &'a [&'a DmaBuf],
+    /// Bytes at `out_y` that the hardware writes and no `DmaBuf` above covers (a CAPTURE buffer it decodes into); 0 = none.
+    pub direct_len: usize,
 }
 
 /// Copy the command list into a DMA buffer (cleaned for the hardware).

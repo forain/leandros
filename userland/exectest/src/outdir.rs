@@ -14,6 +14,8 @@
 
 use super::*;
 
+pub mod mvmount;
+
 const FD: i64 = 9;
 const AT_FDCWD: i64 = -100;
 const O_RDWR: i64 = 2;

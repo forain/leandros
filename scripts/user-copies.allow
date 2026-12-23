@@ -1,0 +1,163 @@
+# Uses of a program's address without a check of their own, for scripts/check-user-copies.py:
+#     path function copy=N cast=N where the range is checked
+# N is the most there may be; `-` is what stands outside of all functions. Sorted, one line for each function. Raise a
+# count or add a line only after following the address back to the system call: sched::uaccess::copy_from_user,
+# copy_to_user, read_user and write_user need none.
+drivers/src/drm_device_interface.rs handle_ctx_drain_us cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs handle_fbioget_vscreeninfo cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs handle_flip_page cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs handle_get_capabilities cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs handle_get_mode_safe cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs handle_gpu_irq_stats cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs handle_gpu_park_spin cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs handle_ioctl_inner cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs handle_set_mode cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs handle_set_plane cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs std_handle_atomic cast=6 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs std_handle_create_blob cast=2 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs std_handle_get_blob cast=3 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs std_handle_get_plane cast=7 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs std_handle_get_plane_resources cast=2 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs std_handle_get_property cast=9 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs std_handle_obj_get_properties cast=5 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs std_handle_obj_set_property cast=2 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs syncobj_handle_wait_any cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs user_struct_in copy=1 cast=1 kernel copy made by handle_ioctl
+drivers/src/drm_device_interface.rs user_struct_out copy=1 cast=1 kernel copy made by handle_ioctl
+drivers/src/drm_device_interface.rs v3d_handle_create_bo cast=3 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs v3d_handle_get_bo_offset cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs v3d_handle_get_param cast=3 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs v3d_handle_mmap_bo cast=2 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs v3d_handle_submit_cl cast=2 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs v3d_handle_wait_bo cast=3 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs v3d_submit_copied copy=1 cast=1 kernel copy made by handle_ioctl
+drivers/src/drm_device_interface.rs virtgpu_handle_context_init cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs virtgpu_handle_execbuffer cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs virtgpu_handle_get_caps cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs virtgpu_handle_map cast=2 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs virtgpu_handle_resource_create cast=5 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs virtgpu_handle_resource_create_blob cast=3 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs virtgpu_handle_resource_info cast=7 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs virtgpu_handle_transfer cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/drm_device_interface.rs virtgpu_handle_wait cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
+drivers/src/v3d/ops.rs submit_cl cast=1 kernel copy made by handle_ioctl
+drivers/src/v3d/ops.rs submit_csd cast=1 kernel copy made by handle_ioctl
+drivers/src/v3d/ops.rs submit_tfu cast=1 kernel copy made by handle_ioctl
+kernel/src/aio.rs take copy=1 user_range_ok, in the same condition
+kernel/src/kmod/exports/fsk.rs - copy=1 a wrapper without a check: its users are listed
+kernel/src/kmod/exports/fsk.rs kapi_copy_raw copy=1 a wrapper without a check: its users are listed
+kernel/src/kmod/exports/fsk.rs ks_copy_raw copy=1 a wrapper without a check: its users are listed
+kernel/src/kmod/exports/mod.rs - copy=2 names the wrapper for the modules: their users are listed
+kernel/src/ktest.rs kt_c_entry cast=1 kernel self-test
+kernel/src/loopdisk.rs bounced copy=2 validate_user_buf in the read and write calls; else a kernel buffer
+kernel/src/syscall.rs fstat_into cast=3 a kernel buffer: a program's address is checked and replaced by one at the top
+kernel/src/syscall.rs fstatat_into cast=1 a kernel buffer: a program's address is checked and replaced by one at the top
+kernel/src/syscall.rs pread_at cast=1 the callers: validate_user_buf in sys_pread64, sys_pwrite64 and per iovec in rw_vectored_on; else a kernel buffer
+kernel/src/syscall.rs pwrite_at cast=1 the callers: validate_user_buf in sys_pread64, sys_pwrite64 and per iovec in rw_vectored_on; else a kernel buffer
+kernel/src/syscall.rs read_once cast=1 validate_user_buf on the count, unless the caller is the kernel with its own buffer
+kernel/src/syscall.rs sys_ioctl copy=2 cast=1 validate_user_buf on the same range just before
+kernel/src/syscall.rs sys_mq_timedreceive copy=1 cast=1 validate_user_buf on the same range just before
+kernel/src/syscall.rs sys_mq_timedsend copy=1 cast=1 validate_user_buf on the same range just before
+kernel/src/syscall.rs sys_pipe2 copy=1 validate_user_buf at the top
+kernel/src/syscall.rs sys_statx cast=14 a kernel buffer; copy_to_user stores the result
+kernel/src/syscall.rs sys_uname cast=2 a kernel buffer; copy_to_user stores the result
+lib/kmod-fs/src/kstore.rs copy_from copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+lib/kmod-fs/src/kstore.rs copy_to copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+lib/kmod-kapi/src/lib.rs spawn cast=1 start block of a module thread
+lib/kmod-kapi/src/lib.rs tramp cast=1 start block of a module thread
+modules/hellofs/src/lib.rs c_read copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+modules/hellofs/src/lib.rs c_write copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+modules/hellofs/src/lib.rs selftest copy=1 two kernel buffers
+sched/src/kthread.rs kthread_main cast=1 start block of a kernel thread
+sched/src/uaccess.rs copy_from_user copy=1 user_range_ok first
+sched/src/uaccess.rs copy_to_user copy=1 user_range_ok first
+sched/src/uaccess.rs write_user copy=2 user_range_ok first
+sched/src/uaccess.rs write_user_u32_nofault copy=1 user_range_ok first
+servers/f2fs/src/lib.rs dio_transfer copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/f2fs/src/lib.rs pc_write_through copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/f2fs/src/lib.rs read_file_data_planned copy=3 validate_user_buf in the read and write calls; else a kernel buffer
+servers/f2fs/src/lib.rs write_file_data copy=2 validate_user_buf in the read and write calls; else a kernel buffer
+servers/f2fs/src/lib.rs zero_user copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/fscore/src/kstore.rs copy_from copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/fscore/src/kstore.rs copy_from_nofault copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/fscore/src/kstore.rs copy_to copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/fuse/src/fs.rs ioctl copy=2 fuse_ioctl_arg_ok in the vfs, on the size the command names
+servers/fuse/src/fs.rs read_direct copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/fuse/src/fs.rs write_at copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/fuse/src/kenv.rs copy_raw copy=2 a wrapper without a check: its users are listed
+servers/fuse/src/lib.rs dev_read copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/fuse/src/lib.rs dev_write copy=2 validate_user_buf in the read and write calls; else a kernel buffer
+servers/net/src/lib.rs copy copy=2 validate_user_buf in the system call, user_range_ok per iovec; else a kernel buffer
+servers/net/src/lib.rs dcopy_in copy=1 a wrapper without a check: its users are listed
+servers/net/src/lib.rs dcopy_out copy=1 a wrapper without a check: its users are listed
+servers/net/src/lib.rs gather_iovs copy=1 validate_user_buf in the system call, user_range_ok per iovec; else a kernel buffer
+servers/net/src/lib.rs handle_recv copy=4 cast=3 validate_user_buf in the system call, user_range_ok per iovec; else a kernel buffer
+servers/net/src/lib.rs handle_send copy=1 validate_user_buf in the system call, user_range_ok per iovec; else a kernel buffer
+servers/net/src/lib.rs handle_send_k copy=4 cast=2 validate_user_buf in the system call, user_range_ok per iovec; else a kernel buffer
+servers/net/src/lib.rs peek copy=1 validate_user_buf in the system call, user_range_ok per iovec; else a kernel buffer
+servers/net/src/lib.rs read copy=1 validate_user_buf in the system call, user_range_ok per iovec; else a kernel buffer
+servers/net/src/lib.rs tcp_recv_resv copy=1 validate_user_buf in the system call, user_range_ok per iovec; else a kernel buffer
+servers/net/src/lib.rs tcp_send_resv copy=1 cast=1 validate_user_buf in the system call, user_range_ok per iovec; else a kernel buffer
+servers/net/src/lib.rs ucopy_in copy=1 user_range_ok first
+servers/net/src/lib.rs ucopy_out copy=1 user_range_ok first
+servers/net/src/lib.rs udp_recv_direct copy=1 cast=1 validate_user_buf in the system call, user_range_ok per iovec; else a kernel buffer
+servers/net/src/lib.rs unix_conn_send cast=1 validate_user_buf in the system call, user_range_ok per iovec; else a kernel buffer
+servers/net/src/lib.rs write copy=1 validate_user_buf in the system call, user_range_ok per iovec; else a kernel buffer
+servers/net/src/nlsock.rs recv copy=1 validate_user_buf in the system call, user_range_ok per iovec; else a kernel buffer
+servers/net/src/nlsock.rs send_buf copy=1 validate_user_buf in the system call, user_range_ok per iovec; else a kernel buffer
+servers/net/src/packet.rs recv copy=1 validate_user_buf in the system call, user_range_ok per iovec; else a kernel buffer
+servers/net/src/packet.rs send_buf copy=1 validate_user_buf in the system call, user_range_ok per iovec; else a kernel buffer
+servers/net/src/unixdg.rs recv copy=1 validate_user_buf in the system call, user_range_ok per iovec; else a kernel buffer
+servers/net/src/unixdg.rs send_k copy=1 validate_user_buf in the system call, user_range_ok per iovec; else a kernel buffer
+servers/nfs/src/cache.rs read_plain copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/nfs/src/cache.rs write_plain copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/nfs/src/kenv.rs copy_raw copy=1 a wrapper without a check: its users are listed
+servers/procfs/src/lib.rs copy copy=1 validate_user_buf in the read call; else a kernel buffer
+servers/sysfs/src/lib.rs copy copy=1 validate_user_buf in the read call; else a kernel buffer
+servers/tty/src/lib.rs jobctl_ioctl cast=3 kernel copy made by tty_ioctl_bounce
+servers/tty/src/lib.rs termios_ioctl cast=4 kernel copy made by tty_ioctl_bounce
+servers/tty/src/lib.rs termios_rw cast=14 kernel copy made by tty_ioctl_bounce
+servers/tty/src/pty.rs ioctl cast=12 kernel copy made by tty_ioctl_bounce
+servers/tty/src/pty.rs read_user_chunk copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/tty/src/pty.rs write_user_chunks copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/vfs/src/block.rs read_chunk copy=1 cast=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/vfs/src/block.rs write_chunk copy=1 cast=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/vfs/src/lib.rs devmem_xfer copy=2 cast=2 validate_user_buf in the read and write calls; else a kernel buffer
+servers/vfs/src/lib.rs fill_stat_dev copy=1 cast=1 validate_user_buf in fstat_into and fstatat_into; else a kernel buffer
+servers/vfs/src/lib.rs get copy=1 the host side of a file system: data buffers checked in the system call, or kernel buffers
+servers/vfs/src/lib.rs get_errno copy=1 the host side of a file system: data buffers checked in the system call, or kernel buffers
+servers/vfs/src/lib.rs handle_fan_read copy=2 validate_user_buf in the read and write calls; else a kernel buffer
+servers/vfs/src/lib.rs handle_fd_path copy=10 cast=10 validate_user_buf in sys_readlinkat; else a kernel buffer
+servers/vfs/src/lib.rs handle_fstat_inner copy=1 cast=1 validate_user_buf in fstat_into and fstatat_into; else a kernel buffer
+servers/vfs/src/lib.rs handle_getdents64 cast=2 a kernel buffer of the system call
+servers/vfs/src/lib.rs handle_pipe cast=2 a kernel buffer of the system call
+servers/vfs/src/lib.rs handle_read copy=11 cast=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/vfs/src/lib.rs handle_readlink copy=2 cast=2 validate_user_buf in sys_readlinkat; else a kernel buffer
+servers/vfs/src/lib.rs handle_write copy=1 cast=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/vfs/src/lib.rs orphan_nlink_adjust cast=2 a kernel stat buffer
+servers/vfs/src/lib.rs put copy=1 the host side of a file system: data buffers checked in the system call, or kernel buffers
+servers/vfs/src/lib.rs read_stat_id cast=2 a kernel stat buffer
+servers/vfs/src/lib.rs read_stat_mode cast=1 a kernel stat buffer
+servers/vfs/src/lib.rs read_stat_owner cast=2 a kernel stat buffer
+servers/vfs/src/lib.rs snap_write copy=1 validate_user_buf in the write call; else a kernel buffer
+servers/vfs/src/lib.rs stat copy=2 validate_user_buf in fstat_into and fstatat_into; else a kernel buffer
+servers/vfs/src/lib.rs tmp_getxattr_local cast=1 a kernel buffer of the system call
+servers/vfs/src/lib.rs tmp_listxattr_local cast=1 a kernel buffer of the system call
+servers/vfs/src/lib.rs tmp_read_bounce copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/vfs/src/lib.rs tmp_setxattr_local cast=2 a kernel buffer of the system call
+servers/vfs/src/lib.rs tmp_write_bounce copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/vfs/src/lib.rs translate_stat_owner_for_user cast=2 a kernel stat buffer
+servers/vfs/src/lib.rs vfast_stat copy=1 validate_user_buf in fstat_into and fstatat_into; else a kernel buffer
+servers/vfs/src/lib.rs vmo_copy_in copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/vfs/src/lib.rs vmo_copy_out copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/vfs/src/lib.rs write_stat copy=1 validate_user_buf in fstat_into and fstatat_into; else a kernel buffer
+servers/vfs/src/lib.rs write_stat_full_blocks copy=1 cast=1 validate_user_buf in fstat_into and fstatat_into; else a kernel buffer
+servers/vfs/src/lib.rs write_stat_full_rdev copy=1 cast=1 validate_user_buf in fstat_into and fstatat_into; else a kernel buffer
+servers/vfs/src/lib.rs write_stat_times copy=1 cast=1 validate_user_buf in fstat_into and fstatat_into; else a kernel buffer
+servers/vfs/src/lib.rs write_statfs copy=1 cast=1 validate_user_buf in sys_statfs and sys_fstatfs
+servers/vfs/src/ovl/vfsfs.rs read_fd copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/vfs/src/ovl/vfsfs.rs write_fd copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/vfs/src/pipe.rs fill copy=2 validate_user_buf in the read and write calls; else a kernel buffer
+servers/vfs/src/pipe.rs peek copy=2 validate_user_buf in the read and write calls; else a kernel buffer
+servers/vfs/src/pipe.rs read_bounce copy=1 validate_user_buf in the read and write calls; else a kernel buffer
+servers/vfs/src/pipe.rs write_bounce copy=1 validate_user_buf in the read and write calls; else a kernel buffer

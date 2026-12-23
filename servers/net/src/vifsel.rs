@@ -14,7 +14,13 @@ pub(crate) const SHARD_BASE: usize = 64;
 pub(crate) const MAX_SHARDS: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum VifKind { Lo, Tap, Tun, Veth, Bridge }
+pub(crate) enum VifKind {
+    Lo, Tap, Tun, Veth, Bridge,
+    /// Holds addresses; what is sent out of it is gone.
+    Dummy,
+    /// 802.1Q: frames with this VLAN id on the interface `peer`.
+    Vlan(u16),
+}
 
 pub(crate) struct Vif {
     pub netns: u16,
@@ -44,6 +50,7 @@ pub(crate) struct Vif {
     /// rxq non-empty or a timer is due: poll this pass.
     pub pending: bool,
     /// Veth: the other end's sid (`NO_PEER` = none). The ends may live in different netns.
+    /// Vlan: the interface below, also a NIC (which has no entry in the table).
     pub peer: Sid,
     /// Veth: the bridge this end is enslaved to (`NO_PEER` = none). A port owns no stack.
     pub master: Sid,
@@ -72,19 +79,21 @@ impl Report {
     pub(crate) fn new(kind: VifKind, named: bool, mac: bool) -> Report {
         let bridge = kind == VifKind::Bridge;
         Report { name_type: if named { 3 } else { 1 }, addr_type: if mac { 3 } else { 1 }, port_no: 0, settled: mac,
-                 carrier: bridge, changes: [0, !bridge as u32] }
+                 carrier: bridge || kind == VifKind::Dummy, changes: [0, !(bridge || kind == VifKind::Dummy) as u32] }
     }
 }
 
 /// Bring every link's carrier up to date and count what changed. Called after each change that can move one.
 pub(crate) fn sync_carriers(v: &mut VifTable) {
-    // The bridges after their ports.
-    for bridges in [false, true] {
+    // The bridges after their ports, and the VLANs after what is below them.
+    let rank = |k| match k { VifKind::Vlan(_) => 2, VifKind::Bridge => 1, _ => 0 };
+    for r in 0..3 {
         for i in 0..v.len() {
             let Some(x) = v[i].as_ref() else { continue };
-            if (x.kind == VifKind::Bridge) != bridges { continue; }
+            if rank(x.kind) != r { continue; }
             let on = match x.kind {
-                VifKind::Lo => true,
+                VifKind::Lo | VifKind::Dummy => true,
+                VifKind::Vlan(_) => x.peer != NO_PEER && v.get(x.peer as usize).and_then(|p| p.as_ref()).is_none_or(|p| p.running()),
                 VifKind::Tap | VifKind::Tun => x.tun != NO_TUN,
                 VifKind::Veth => x.admin_up && v.get(x.peer as usize).and_then(|p| p.as_ref()).is_some_and(|p| p.admin_up),
                 VifKind::Bridge => !x.report.settled || v.iter().flatten().any(|p| p.master as usize == i && p.report.carrier),
@@ -114,8 +123,8 @@ impl Vif {
     pub(crate) fn running(&self) -> bool { self.admin_up && self.report.carrier }
     pub(crate) fn oper(&self) -> u8 {
         if !self.admin_up { OPER_DOWN }
-        else if !self.report.carrier { if self.kind == VifKind::Veth && self.peer != NO_PEER { OPER_LOWER_DOWN } else { OPER_DOWN } }
-        else if self.kind == VifKind::Lo || self.kind == VifKind::Bridge && !self.report.settled { OPER_UNKNOWN }
+        else if !self.report.carrier { if matches!(self.kind, VifKind::Veth | VifKind::Vlan(_)) && self.peer != NO_PEER { OPER_LOWER_DOWN } else { OPER_DOWN } }
+        else if matches!(self.kind, VifKind::Lo | VifKind::Dummy) || self.kind == VifKind::Bridge && !self.report.settled { OPER_UNKNOWN }
         else { OPER_UP }
     }
 }
@@ -244,6 +253,26 @@ mod tests {
         assert_eq!(see(&mut v, a), (true, OPER_UP, [1, 1]));
         at(&mut v, a).master = NO_PEER;
         assert_eq!(see(&mut v, br), (false, OPER_DOWN, [1, 2]));
+    }
+
+    #[test]
+    fn carriers_of_dummy_and_vlan() {
+        let mut v: VifTable = [const { None }; MAX_STACKS];
+        let mk = |kind, peer| Vif { kind, peer, report: Report::new(kind, true, false), ..vif(true, &[]) };
+        let (low, up, nic) = (7usize, 5usize, 6usize);
+        v[low] = Some(mk(VifKind::Dummy, NO_PEER));
+        v[up] = Some(mk(VifKind::Vlan(10), low as Sid));
+        v[nic] = Some(mk(VifKind::Vlan(10), 1)); // below it is a NIC
+        let mut see = |s: usize, low_up: bool| { v[low].as_mut().unwrap().admin_up = low_up; sync_carriers(&mut v); let x = v[s].as_ref().unwrap(); (x.running(), x.oper()) };
+        assert_eq!(see(low, true), (true, OPER_UNKNOWN));
+        assert_eq!(see(up, true), (true, OPER_UP));
+        assert_eq!(see(up, false), (false, OPER_LOWER_DOWN));
+        assert_eq!(see(nic, false), (true, OPER_UP));
+        assert_eq!(see(low, false), (false, OPER_DOWN));
+        // One of a dead namespace has nothing below it any more.
+        v[nic].as_mut().unwrap().peer = NO_PEER;
+        sync_carriers(&mut v);
+        assert!(!v[nic].as_ref().unwrap().running());
     }
 
     #[test]

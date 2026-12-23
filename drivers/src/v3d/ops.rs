@@ -55,17 +55,24 @@ fn read_handles(ptr: u64, count: u32) -> Result<Vec<u32>, DriverError> {
     Ok(v)
 }
 
+/// An empty list with room for `n`, or ENOMEM: a program says how many buffers and fences a job has.
+fn room<T>(n: usize) -> Result<Vec<T>, DriverError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| DriverError::Errno(12))?;
+    Ok(v)
+}
+
 /// In-sync handles -> pending fence ids (empty / no fence yet = satisfied).
 fn deps(hs: &[u32], open_id: u32) -> Result<Vec<u64>, DriverError> {
-    let mut v = Vec::with_capacity(hs.len());
+    let mut v = room(hs.len())?;
     for &h in hs { kenv::syncobj_deps(h, open_id, &mut v)?; }
     Ok(v)
 }
 
 /// References on the BOs of a job, and the sorted keys the queue orders jobs of different clients by.
 fn hold_all(handles: &[u32], open_id: u32) -> Result<(Vec<u32>, Vec<u64>), DriverError> {
-    let mut held = Vec::with_capacity(handles.len());
-    let mut keys = Vec::with_capacity(handles.len());
+    let mut held = room(handles.len())?;
+    let mut keys = room(handles.len())?;
     for &h in handles {
         match kenv::bo_hold(h, open_id) {
             o if o > 0 => { held.push(o as u32); keys.push(o as u64); }
@@ -84,11 +91,12 @@ fn hold_all(handles: &[u32], open_id: u32) -> Result<(Vec<u32>, Vec<u64>), Drive
 
 fn reap() { submit::reap(&mut |obj| kenv::bo_unref(obj)); }
 
-/// Queue the job (waiting up to 2 s for room), then attach the fence everywhere.
-/// How long a submit waits for room. A job in the queue may wait `DEP_TIMEOUT_NS` for a fence before
-/// it is given up and leaves; only a queue that does not move after that is EBUSY.
+/// How long a submit waits for room when its client already has hundreds of unfinished jobs
+/// (`ClQueue::has_room_for`). `DEP_TIMEOUT_NS` after its submit a job that still waits for a fence is
+/// given up, with all its client has queued; only a queue that does not move after that is EBUSY.
 const SUBMIT_WAIT_NS: u64 = queue::DEP_TIMEOUT_NS + 2_000_000_000;
 
+/// Queues the job, then attaches its fence everywhere.
 fn enqueue(mut job: queue::ClJob, out: &[u32], handles: &[u32], open_id: u32) -> Result<usize, DriverError> {
     // The job runs under its client's page table; ENOMEM (no table for a new client) fails the
     // submit, it never falls back to a shared table.

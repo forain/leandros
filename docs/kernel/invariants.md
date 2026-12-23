@@ -24,7 +24,7 @@ The hard rules the kernel depends on, each with the failure that taught it. Brea
 | 16 | [Every readiness change issues a matching poll wake](#every-readiness-change-issues-a-matching-poll-wake) | `epolltest` (both `epoll.ready` modes); the producer audit |
 | 17 | [Every write that creates signal work kicks the signal hint](#every-write-that-creates-signal-work-kicks-the-signal-hint) | Sampled re-check; `miss` in `/proc/rqhold`; `sigtest sigfast` |
 | 18 | [A fault kill and a forgotten guard must leave the lock accounting balanced](#a-fault-kill-and-a-forgotten-guard-must-leave-the-lock-accounting-balanced) | `force_release_held()`; `spin_held` in `/proc/lockstat`; `scmtest`, `privtest` |
-| 19 | [User memory is reached only through `uaccess`](#user-memory-is-reached-only-through-uaccess) | SMAP/PAN (`pan=strict`); `privtest`, `uaccesstest` |
+| 19 | [User memory is reached only through `uaccess`](#user-memory-is-reached-only-through-uaccess) | SMAP/PAN (`pan=strict`); `check-user-copies.py` (build); `privtest`, `uaccesstest` |
 | 20 | [An exiting task stays a zombie, and a group kill never reaps a member inside `exit()`](#an-exiting-task-stays-a-zombie-and-a-group-kill-never-reaps-a-member-inside-exit) | `pidfd_zombie_contend`, `pthreadtest gkexit`, `late_leader` |
 | 21 | [A process's memory is freed by its owner, observers hold only a `Weak`](#a-processs-memory-is-freed-by-its-owner-observers-hold-only-a-weak) | `memtest wait_releases_memory_exactly`, `/proc/leandros_asfree` |
 | 22 | [A sleeping lock must not strand a granted sleeper behind a spinner](#a-sleeping-lock-must-not-strand-a-granted-sleeper-behind-a-spinner) | `blkstealtest`, the 20 s bounded wait |
@@ -158,6 +158,8 @@ A new `static mut` must fit one of those categories and say which in a comment; 
 ## User memory is reached only through `uaccess`
 
 **Rule.** Kernel code, in-kernel servers and drivers read and write the current task's user memory only through `sched::uaccess` (`copy_from_user`, `copy_to_user`, `read_user`, `write_user`, `copy_user_str`, or a `UserAccess` window), with no filesystem, tty or driver lock held across the copy: copy in, work on a kernel buffer, copy out.
+
+`copy_raw` and `copy_raw_nofault` take a kernel or a user address on either side and check neither. How often each function uses them, or makes a pointer of an argument, is listed in `scripts/user-copies.allow` with the place where the range is checked; `scripts/check-user-copies.py` fails the build if there are more uses (`--stale` prints entries that allow more than the tree has). New code uses the checking helpers and needs no entry.
 
 **Why.** Under `pan=strict` a raw access is a hardware fault (see [memory.md](memory.md#smepsmap-and-pan-are-on-uaccess-is-the-only-way-in)), and independent of that a bad pointer under a lock killed the caller while it held the lock, wedging every later user. The 2026-10-19 audit (lane uaccess) converted `rt_sigaction`, `sigaltstack`, `getdents64` (kernel bounce buffer of up to 64 KiB, copied out with nothing held), `memfd_create`, the pty and console ioctls (`tty_ioctl_bounce`: per-command size and direction), the VT/KD ioctls and the kernel-side ioctls. A read path that must fault a never-touched page in uses the fault-tolerant copy, not a `virt_to_phys` write that gives up on an absent page: that was the console `read(0, buf, n)` returning `EFAULT` for a `.data` page that had never been touched (lane ttyefault; `uaccesstest` covers console, pipe, `readv`, file, socket, pty and anonymous mmap destinations).
 

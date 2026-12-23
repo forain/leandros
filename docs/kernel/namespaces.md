@@ -96,6 +96,32 @@ An ordinary user can make a user and a mount namespace and mount in it, so none 
 
 A served file system enters the list that umount searches only when its mount is complete, and it is unregistered by name and port (f2fs answers `EBUSY` until then): an umount that came in between used to leave a dead entry in the mount table that nothing could remove (`oomtest mntgrow race`, `names`, `f2fs`).
 
+### Renames above a mount
+
+A mount stays on the directory it was made on, wherever a rename takes that directory, in every mount namespace (`mnt::moves`). Mount points and roots are backing paths, so the rename rewrites them, the paths that a gone mount still covers (`Gone`), the upper directories of overlays and the tables of namespace 0.
+
+A rename with a mount point or mount root at or below its names has these names for itself while it runs, as on Linux the locks of the directories see to:
+
+1. `handle_rename` first checks what can be seen to fail (existence, `RENAME_NOREPLACE`, the file system, write access to both parents). Such a rename touches nothing.
+2. `begin` enters the names, then waits for the calls that have noted a path at them (`CallCtx`): `EBUSY` after 5 s. A call that translates a path to one of the names later waits in `gate` until the rename is done, and translates again.
+3. The file system renames, `finish` changes the tables, and the names are free. `gen` counts these changes per namespace: a call whose translation saw one in between starts again. A path that leads through another mount namespace (`/proc/PID/root`, or below a descriptor from there) counts the renames of all of them (`ANY`). So does a call with two paths when one of them is such a path.
+
+Only namespaces with a mount at the names are concerned, and only calls at the names: other mounts, namespaces and paths go on, also while a FUSE server doesn't answer. A killed task finishes the rename before it goes. A FUSE server gets an `INTERRUPT` then and has 10 s to answer; a `RENAME` that it hasn't read yet is taken back. After a signal that doesn't end the process it gets the `INTERRUPT` too, and all the time it needs. As on Linux a mount point is `EBUSY` for the caller's own namespace only; one of another namespace on a directory that is replaced is unmounted there. A mount whose directory left the bind it was made in has no name until the directory comes back. An overlay renames in its upper directory by inode, so mounts there are looked up by the path of that directory (`upper_set`).
+
+A call that makes a mount notes its places first (`placing`), and every rename notes its names (`renaming`): one of the two sees the other and waits, 5 s at most, then translates again. So a mount is always made on the directory that its name means, also in namespace 0 and on a served file system. A bind mount in a namespace of its own does not wait for a rename that no mount is concerned by, when its mount point is below the old name and its source is not at the names: it is made at once, as on Linux, also while a FUSE server doesn't answer. The rename waits for it before it looks at the tables (`Renaming::close`), and it goes along (`late`). After 5 s the bind gets `EBUSY` instead (`outdated`).
+
+A bind mount in the first namespace is an alias of its source's path, so a file system mounted over the source later shows in it. With `vfs.bindid=1` on the kernel command line (off by default) a bind mount of a directory without `MS_REC` goes by the volume's own door instead and shows that directory only.
+
+The working and root directories of tasks are paths as well, and follow a rename of a directory at or above them in the same step (`taskdirs`). A mount made over such a directory later still covers it for the task: Linux keeps the task in the covered directory.
+
+With `vfs.cwdref=1` on the kernel command line (off by default) `chdir`, `fchdir` and `chroot` also hold the directory open (`cwdref`), as an open description without a number that belongs to the stored path object. Tasks that inherit the path share the object, so `fork`, `clone` and `exec` do nothing more for it; the end of the last task that has it, or its next `chdir`, closes the description. Relative names are looked up below the held directory whenever its path leads elsewhere: something was mounted over it, or its mount was unmounted lazily, which then lives as long as a task is in it. Without `MNT_DETACH` such a mount is `EBUSY`. A new mount namespace starts with the paths only, `getcwd` still gives the path that was, and `chroot` to a hidden directory is `ENOENT`.
+
+Paths of namespace 0 can have symlinks in them: the names of a rename, and those that a mount was made by. They are compared without them (`straight`). A mount that is recorded by a path with a link gets a new name along the same link where it can, or else the plain one (`spelled`). What a FUSE server has below its mount point is not looked up for that: it need not answer.
+
+A rename that no mount is concerned by costs a few lookups in an index of hashes. Its links are looked at only when its last name is on the way to a mount (`names_of`, `may_touch`). It has no names for itself: when mounts were made below them while it ran, their entries are changed right after it (`late`), and only in between do they still have the old name.
+
+Different from Linux: a rename above a mounted volume of the prefix table (`MOUNTS`) is `EBUSY`, because drivers, router and open files know the volume by that path. A file system that changes its tree by itself (a FUSE or network server) takes no mounts along. A task of namespace 0 may for a moment see the covered directory at the new name, because its calls note no path.
+
 ### Descriptors and magic links across mounts
 
 Flatpak's `bwrap` and `crun` name mounts through descriptors rather than paths, which needed several rules of how the kernel names a file by the mount it was opened through (lanes flatbwrap, bwrapmnt, flatinst and neighbours):
@@ -121,7 +147,7 @@ Internally an ns file is a typed path `/.leandros-ns/<kind>/<id>`. It is **not o
 ## UTS, IPC and cgroup namespaces
 
 - **UTS** (`CLONE_NEWUTS`): per-namespace `hostname`/`domainname`; `sethostname` needs `CAP_SYS_ADMIN` over the namespace's owner.
-- **IPC** (`CLONE_NEWIPC`): [System V IPC](sysvipc.md) and POSIX message queues (`mq_*`, `/dev/mqueue`, `mqueue` sysctls) are per namespace; Firefox's socket and content processes unshare it.
+- **IPC** (`CLONE_NEWIPC`): [System V IPC](sysvipc.md) and POSIX message queues (`mq_*`, `/dev/mqueue`, `mqueue` sysctls) are per namespace; an `mqueue` mount shows the queues of the namespace it was made in (`mqueue::Root`), and is empty once that is gone; Firefox's socket and content processes unshare it.
 - **cgroup namespaces** (`CLONE_NEWCGROUP`): a cgroup root; paths are shown relative to it (with `/..` for outside).
 
 ### cgroup v2

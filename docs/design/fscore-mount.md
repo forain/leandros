@@ -62,8 +62,15 @@ through mount(2) so they are covered.
   an fsmount fd are EINVAL.
 * f2fs/xfs are mountable only where mount(2) can mount them (ns 0); mount namespaces still limit
   fresh mounts to tmpfs/proc/sysfs/mqueue/cgroup2/devpts.
-* In ns 0, a new mount over a mount point of an f2fs volume that is mounted at two places is EBUSY, and so is a second mount of a
-  volume that something covers. Linux allows both. A mount below such a mount point is fine, and mount namespaces have no such limit.
+* A further mount of an f2fs volume goes by a **door**: a second entry of the volume in the routing table at a hidden path
+  (`/.leandros-sb/vol/<port>-<n>`, `Registry::add_door`), which is the source of its alias. What is mounted on or below one mount point
+  does not show at the other. An open file keeps the door in its path; watches and mount namespaces use the
+  volume's own path (`vfs::own_path`). In ns 0, a tmpfs or a bind over a *further* mount point is EBUSY (the alias table has one entry
+  for each place; Linux allows it), and a volume with a mount on or below a further mount point cannot be unmounted there.
+  Rename and link between two mounts of a volume are EXDEV. A lazily unmounted further mount keeps its
+  door until the last file opened through it is closed, and a bind of a directory below one keeps it as well. When the first mount
+  goes, the volume takes the flags of the one that takes over. A rename counts for every way into the volume (`mnt::moves`).
+  Bind mounts have no door: they still name a path, so what is mounted on their source shows in them.
 * Reconfigure changes ro/rw only.
 * The shipped `/bin/mount` is the in-tree minimal tool (`-o ro|rw|remount` only), not util-linux,
   so it does not use the new API; util-linux from apk would pick fsopen automatically.

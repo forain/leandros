@@ -693,3 +693,73 @@ fn unsupported_chip_addresses_are_refused_not_sent_to_bar0() {
     assert_eq!(d.r.unsupported, 2);
     no_errors(&mut d);
 }
+
+// ---- PagePool ------------------------------------------------------------------------
+
+use crate::bus::{DmaMem, DmaPool, PagePool, Pages};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+/// Heap blocks under made-up bus addresses; `live` survives the pool.
+#[derive(Clone, Default)]
+struct FakePages(Rc<RefCell<(BTreeMap<u32, (usize, Vec<u32>)>, u32)>>);
+
+impl Pages for FakePages {
+    fn alloc(&mut self, order: usize) -> Option<u32> {
+        let mut g = self.0.borrow_mut();
+        let size = 4096u32 << order;
+        let base = (g.1 + 0x10_0000).next_multiple_of(size);
+        g.1 = base + size;
+        g.0.insert(base, (order, vec![0xdead_beef; size as usize / 4]));
+        Some(base)
+    }
+    fn free(&mut self, phys: u32, order: usize) {
+        assert_eq!(self.0.borrow_mut().0.remove(&phys).expect("freed twice").0, order);
+    }
+    fn ptr(&self, phys: u32) -> *mut u8 {
+        self.0.borrow_mut().0.get_mut(&phys).unwrap().1.as_mut_ptr() as *mut u8
+    }
+}
+
+#[test]
+fn page_pool_hands_out_aligned_zeroed_disjoint_buffers() {
+    let src = FakePages::default();
+    let mut p = PagePool::new(src.clone());
+    let mut got: Vec<(u32, usize)> = Vec::new();
+    for len in [16usize, 64, 65, 1000, 2048, 4096, 4097, 24576] {
+        for _ in 0..5 {
+            let a = p.alloc(len, 64).unwrap();
+            assert_eq!(a % 64, 0);
+            let mut b = vec![1u8; len];
+            assert!(p.read(a as u64, &mut b));
+            assert!(b.iter().all(|&x| x == 0), "zeroed");
+            assert!(p.write(a as u64, &vec![0x5a; len]));
+            assert!(got.iter().all(|&(o, l)| a as usize + len <= o as usize || o as usize + l <= a as usize), "disjoint");
+            got.push((a, len));
+        }
+    }
+    let blocks = src.0.borrow().0.len();
+    for (a, l) in got.drain(..) {
+        p.free(a, l);
+    }
+    assert!(p.alloc(24576, 16).is_some() && p.alloc(100, 4).is_some());
+    assert_eq!(src.0.borrow().0.len(), blocks, "freed buffers are reused");
+    assert_eq!((p.alloc(65537, 4), p.alloc(64, 128)), (None, None));
+    drop(p);
+    assert!(src.0.borrow().0.is_empty(), "every page went back");
+}
+
+#[test]
+fn page_pool_refuses_what_it_does_not_own() {
+    let mut p = PagePool::new(FakePages::default());
+    let a = p.alloc(4096, 16).unwrap() as u64;
+    let mut b = [0u8; 16];
+    assert!(p.write(a + 4080, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]));
+    assert!(p.read(a + 4080, &mut b));
+    assert_eq!(b[15], 16);
+    assert!(p.read(a + 4081, &mut b[..15]), "unaligned");
+    assert_eq!((b[0], b[14]), (2, 16));
+    assert!(!p.read(a + 4081, &mut b), "past the block");
+    assert!(!p.read(a - 1, &mut b) && !p.write(a + (1 << 32), &b));
+}

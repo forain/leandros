@@ -62,7 +62,9 @@ case $1 in
         [ -z "$m" ] || die "not installed: $m"
         write_slot "$LINE"
         is_on || die "$SLOT does not name the module after the change"
-        echo "fingerprint login is on; each user adds fingers with fprintd-enroll"
+        echo "fingerprint login is on; each user adds fingers with"
+        # The desktop points this variable at its session bus, where fprintd is not.
+        echo "  env -u DBUS_SYSTEM_BUS_ADDRESS fprintd-enroll"
         ;;
     disable)
         [ "$(id -u)" = 0 ] || die "must run as root"

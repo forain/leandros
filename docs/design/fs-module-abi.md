@@ -87,7 +87,7 @@ pin on the type.
 ## Mounting
 
 `kapi_fs_register` adds an `fstype::FsTypeDef` whose `mount` is `syscall::mount_module`: it resolves the
-device (when the type has `REQUIRES_DEV` or the source is `/dev/...`) like the built-in block file
+device (when the type has `REQUIRES_DEV`; for any other type the source is only a name, as in Linux) like the built-in block file
 systems, splits the option string into `FsContext.params`, calls `get_tree` and hands the result to
 `fstype::serve_mount`. Umount is `fstype::umount_serve`.
 
@@ -218,6 +218,8 @@ no `fscore=0`). `kenv.rs` is the only file that names a kernel crate or a kapi; 
 * **Page cache**: `FuseFs` runs `fscore::filemap::Fm` over `ModKStore`; its key space comes from `kapi_serve_sbid` (`Serve::sb_id`). The kernel's
   `Serve::inval_inode` calls `Fs::invalidate`, which a module's table has no slot for, so the module drops the cache range itself in
   `notify_inval_inode`; `kapi_serve_iview_peek` is the notify-safe attribute read that never asks the daemon.
+  `kapi_serve_layer_root` lists the directories that the layers of overlays over the file system are rooted at: their nodes are never
+  forgotten, and the others not by drop_caches.
 * **Kernel side for REMOTE types**: a mount whose `FsFeatures::REMOTE` is set gets the non-mappable `ServeFast` (`can_map() == false`: a fault cannot
   wait for a daemon) whose `pread`/`pwrite` go to `read_file`/`write_file` with the caller's credentials (set-id kill, O_APPEND through
   `append_write`), exactly what the built-in `FuseFast` did; other writable module types fall back to the message path.

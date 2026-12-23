@@ -1425,6 +1425,26 @@ static int fwd_body(void) {
         ok = fd >= 0;
         if (fd >= 0) close(fd);
     }
+    else if (g_fwd_mode == 7) { /* the same ports again after a reset: a new connection for the rules */
+        char srv[64]; fwd_resolver(srv);
+        for (int k = 0; k < 2; k++) {
+            int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+            struct timeval tv = { 5, 0 };
+            struct linger lg = { 1, 0 };
+            struct sockaddr_in me = { .sin_family = AF_INET, .sin_port = htons(40777) }, to = { .sin_family = AF_INET, .sin_port = htons(53) };
+            inet_pton(AF_INET, srv, &to.sin_addr);
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+            setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+            if (bind(fd, (struct sockaddr *)&me, sizeof me)) return 8;
+            ok = connect(fd, (struct sockaddr *)&to, sizeof to) == 0;
+            close(fd);
+            if (k) break;
+            if (!ok) return 9;
+            write(done_[1], &ch, 1);
+            if (rd_to(ctl[0], &ch) != 1) return 7;
+        }
+    }
     else if (g_fwd_mode >= 4) { /* hold an established TCP flow open until released */
         char srv[64]; fwd_resolver(srv);
         int fd = tcp_conn(srv, 53);
@@ -1518,11 +1538,11 @@ static void fwd_case(const char *name, int mode, int ipfwd) {
             snprintf(msg, sizeof msg, "%s: host bind() to the in-use NAT port gets EADDRINUSE (port %d)", name, natp);
             CHECK(msg, natp > 0 && nat_inuse(natp));
             write(cc[1], &ch, 1);
-        } else if (mode == 10) {
+        } else if (mode == 10 || mode == 7) {
             /* a filter rule added while the flow is established must bite its next packets */
             FILE *nf = fopen("/tmp/fn.nft", "w");
-            if (nf) { fputs("table inet midflow {\n chain FORWARD { type filter hook forward priority filter; policy accept;\n  ct state established drop\n }\n}\n", nf); fclose(nf); }
-            snprintf(msg, sizeof msg, "%s: nft -f adds `ct state established drop` mid-flow", name);
+            if (nf) { fprintf(nf, "table inet midflow {\n chain FORWARD { type filter hook forward priority filter; policy accept;\n  ct state %s drop\n }\n}\n", mode == 7 ? "new" : "established"); fclose(nf); }
+            snprintf(msg, sizeof msg, "%s: nft -f adds `ct state %s drop` mid-flow", name, mode == 7 ? "new" : "established");
             CHECK(msg, system("nft -f /tmp/fn.nft >/tmp/fn.err 2>&1") == 0);
             usleep(200000);
             write(cc[1], &ch, 1);
@@ -1582,6 +1602,7 @@ static void fwd_case(const char *name, int mode, int ipfwd) {
     else if (g_fwd_nft) snprintf(msg, sizeof msg, "%s: %s", name, g_fwd_expect ? "UDP DNS query is answered: the subnet has a masquerade rule" : "UDP DNS query gets no reply: no masquerade rule for the subnet (internal)");
     else if (mode == 6) snprintf(msg, sizeof msg, "%s: connect to the bridge address reaches the host 0.0.0.0 listener", name);
     else if (mode == 10) snprintf(msg, sizeof msg, "%s: established TCP flow is dropped by a rule added mid-flow (FORWARD sees established packets)", name);
+    else if (mode == 7) snprintf(msg, sizeof msg, "%s: a SYN on the ports of a finished connection is `ct state new`", name);
     else if (mode == 8) snprintf(msg, sizeof msg, "%s: victim flow survives another netns deleting a link with its MAC", name);
     else if (mode == 9) snprintf(msg, sizeof msg, "%s: spoofed MAC does not steal the victim's return traffic", name);
     else if (mode == 2) snprintf(msg, sizeof msg, "%s: TCP DNS query to the resolver%s is answered through NAT", name, g_http ? " and an HTTP GET" : "");
@@ -1608,7 +1629,7 @@ static void fwd_case(const char *name, int mode, int ipfwd) {
     }
     ip_forward_set(0);
     if (g_fwd_nft) system("nft delete table inet netavark");
-    if (mode == 10) system("nft delete table inet midflow");
+    if (mode == 10 || mode == 7) system("nft delete table inet midflow");
     if (hl >= 0) close(hl);
     if (iv > 0) link_del(s, iv);
     link_del(s, bidx);
@@ -1618,7 +1639,8 @@ static void fwd_case(const char *name, int mode, int ipfwd) {
 
 /* ---- routed forwarding without NAT: bridge A -> host (ip_forward) -> bridge B -------------------------------- */
 static int g_rt_role; /* 0 client in 10.97.0.0/24, 1 UDP server in 10.98.0.0/24 */
-static int g_rt_expect; /* client: 1 = reply with the untranslated source expected */
+static int g_rt_expect; /* client: 1 = a reply is expected */
+static const char *g_rt_src = "10.97.0.2"; /* the source the server is to see */
 static int rt_body(void) {
     const char *ip = g_rt_role ? "10.98.0.2" : "10.97.0.2", *gw = g_rt_role ? "10.98.0.1" : "10.97.0.1";
     int s = nl_sock();
@@ -1658,15 +1680,33 @@ static int rt_body(void) {
         int ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
         if (n > 0) {
             b[n] = 0; got = 1; printf("DETAIL routed reply '%s' try %d (%d ms)\n", b, k, ms); fflush(stdout);
-            if (strcmp(b, "from=10.97.0.2")) return 5;
+            if (strncmp(b, "from=", 5) || strcmp(b + 5, g_rt_src)) return 5;
             /* cold neighbour caches on both bridges: the first packet is parked, not dropped */
             { char m2[96]; snprintf(m2, sizeof m2, "routed first packet is not lost (try %d, %d ms < 100)", k, ms); CHECK(m2, k == 0 && ms < 100); }
         }
     }
+    if (got && g_rt_expect && strcmp(g_rt_src, "10.97.0.2")) {
+        /* Translated flows: a second datagram of the first one, another flow, and an echo. */
+        char b[64];
+        if (sendto(u, "hi", 2, 0, (struct sockaddr *)&to, sizeof to) != 2 || recv(u, b, sizeof b, 0) <= 0) return 7;
+        int u2 = socket(AF_INET, SOCK_DGRAM, 0);
+        setsockopt(u2, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        if (sendto(u2, "hi", 2, 0, (struct sockaddr *)&to, sizeof to) != 2 || recv(u2, b, sizeof b, 0) <= 0) return 8;
+        if (!icmp_ping("10.98.0.2") || !icmp_ping("10.98.0.2")) return 9;
+        /* A closed port: the error comes back to the socket through the translation. */
+        int u3 = socket(AF_INET, SOCK_DGRAM, 0);
+        setsockopt(u3, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        to.sin_port = htons(7999);
+        if (connect(u3, (struct sockaddr *)&to, sizeof to) || send(u3, "hi", 2, 0) != 2) return 10;
+        if (recv(u3, b, sizeof b, 0) >= 0 || errno != ECONNREFUSED) return 11;
+        close(u2); close(u3);
+    }
     return got == g_rt_expect ? 0 : 4 + got;
 }
+static const char *g_rt_what; /* what the case shows, if it is not one of the plain ones */
+static int g_rt_blocked;      /* the loaded rules let no flow begin */
 static void routed_case(const char *name, int ipfwd) {
-    char msg[96];
+    char msg[160];
     int fs_base = fwd_state_sum(NULL, 0);
     int s = nl_sock();
     unsigned char m0[6] = { 0x02, 0x00, 0x5e, 0x97, 0x00, 0x01 }, m1[6] = { 0x02, 0x00, 0x5e, 0x98, 0x00, 0x01 };
@@ -1676,7 +1716,7 @@ static void routed_case(const char *name, int ipfwd) {
         && addr_add(s, b1, "10.98.0.1", 24) == 0 && link_set_up(s, b1) == 0;
     snprintf(msg, sizeof msg, "%s: br0 10.97.0.1/24 and br1 10.98.0.1/24 up", name); CHECK(msg, ok);
     snprintf(msg, sizeof msg, "%s: ip_forward=%d", name, ipfwd); CHECK(msg, ip_forward_set(ipfwd) == 0);
-    g_rt_expect = ipfwd;
+    g_rt_expect = ipfwd && !g_rt_blocked;
     char ch = 'g';
     g_rt_role = 1;
     pid_t sv = spawn_ns(rt_body);
@@ -1698,7 +1738,8 @@ static void routed_case(const char *name, int ipfwd) {
     int rc = wait_child(cl);
     kill(sv, SIGKILL); wait_child(sv);
     if (rc != 0) { printf("DIAG %s child rc %d\n", name, rc); nat_dump(); fflush(stdout); printf("DIAG nft ruleset:\n"); fflush(stdout); system("nft list ruleset 2>&1; echo DIAG ip_forward all default br0 br1; cat /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv4/conf/all/forwarding /proc/sys/net/ipv4/conf/default/forwarding /proc/sys/net/ipv4/conf/br0/forwarding /proc/sys/net/ipv4/conf/br1/forwarding 2>&1"); }
-    if (ipfwd) snprintf(msg, sizeof msg, "%s: UDP crosses br0 -> host -> br1 routed, source address kept (no NAT)", name);
+    if (g_rt_what) snprintf(msg, sizeof msg, "%s: %s (exit %d)", name, g_rt_what, rc);
+    else if (ipfwd) snprintf(msg, sizeof msg, "%s: UDP crosses br0 -> host -> br1 routed, source address kept (no NAT)", name);
     else snprintf(msg, sizeof msg, "%s: ip_forward=0 means nothing is routed between the bridges", name);
     CHECK(msg, rc == 0);
     ip_forward_set(0);
@@ -1709,6 +1750,40 @@ static void routed_case(const char *name, int ipfwd) {
 }
 static void routed_on(void) { routed_case("routed_l3", 1); }
 static void routed_off(void) { routed_case("routed_l3_off", 0); }
+/* The same path with rules loaded. */
+static int rules_load(const char *name, const char *rules) {
+    char msg[96];
+    FILE *nf = fopen("/tmp/rt.nft", "w");
+    if (nf) { fputs(rules, nf); fclose(nf); }
+    snprintf(msg, sizeof msg, "%s: nft -f loads the ruleset", name);
+    int ok = nf && system("nft -f /tmp/rt.nft >/tmp/rt.err 2>&1") == 0;
+    CHECK(msg, ok);
+    if (!ok) { system("cat /tmp/rt.err"); }
+    return ok;
+}
+static void routed_rules(const char *name, const char *rules, const char *what) {
+    if (!rules_load(name, rules)) return;
+    g_rt_what = what;
+    routed_case(name, 1);
+    g_rt_what = NULL;
+    system("nft delete table inet rtstate");
+}
+#define RT_STATE "table inet rtstate {\n chain fw { type filter hook forward priority filter; policy drop;\n  ct state established,related accept\n"
+static void routed_state(void) {
+    routed_rules("routed_l3_state", RT_STATE "  ip saddr 10.97.0.0/24 ct state new accept\n }\n}\n", "br0's side may begin a flow, the answers are established");
+}
+static void routed_state_none(void) {
+    g_rt_blocked = 1;
+    routed_rules("routed_l3_state_none", RT_STATE " }\n}\n", "a first packet is not `ct state established`");
+    g_rt_blocked = 0;
+}
+/* Postrouting asks for a masquerade: the server sees the address of its own bridge. */
+#define RT_MASQ(m) RT_STATE "  ct state new accept\n }\n chain post { type nat hook postrouting priority srcnat; policy accept;\n  " m "\n }\n}\n"
+static void routed_masq(void) {
+    g_rt_src = "10.98.0.1";
+    routed_rules("routed_l3_masq", RT_MASQ("ip saddr 10.97.0.0/24 ip daddr != 10.97.0.0/24 masquerade"), "UDP and echoes cross br0 -> host -> br1 masqueraded");
+    g_rt_src = "10.97.0.2";
+}
 
 /* A re-created link must start from conf/default, not inherit the deleted link's per-interface forwarding
  * (stale sysctl state made routed_l3 fail after nftnat_xbridge/hairpin: br1 kept forwarding=0 from an earlier case). */
@@ -2103,6 +2178,52 @@ static void nftnat_xbridge(void) {
     close(s);
 }
 
+/* nftnat_in_ns: the rules are the container's own. Prerouting there moves port 8080 to its port 80, output moves
+ * 10.97.0.1:9090 to the host's port 9091. */
+static int inns_body(void) {
+    int s = nl_sock(), idx = link_get(s, "eth0", NULL, NULL);
+    if (!idx || addr_add(s, idx, "10.97.0.2", 24) || link_set_up(s, idx)) return 1;
+    link_set_up(s, link_get(s, "lo", NULL, NULL));
+    close(s);
+    FILE *nf = fopen("/tmp/in.nft", "w");
+    if (!nf) return 2;
+    fputs("table ip inns {\n chain pre { type nat hook prerouting priority dstnat; policy accept;\n  tcp dport 8080 dnat to 10.97.0.2:80\n }\n"
+          " chain out { type nat hook output priority -100; policy accept;\n  ip daddr 10.97.0.1 tcp dport 9090 dnat to 10.97.0.1:9091\n }\n}\n", nf);
+    fclose(nf);
+    if (system("nft -f /tmp/in.nft >/tmp/in.err 2>&1") != 0) return 3;
+    int c = nn_connect("10.97.0.1", 9090);
+    if (c < 0) return 4;
+    close(c);
+    g_nn_mode = 0;
+    return nn_serve("10.97.0.1");
+}
+static void nftnat_in_ns(void) {
+    char ch = 'g', b[8] = { 0 };
+    int s = nl_sock();
+    unsigned char m0[6] = { 0x02, 0x00, 0x5e, 0x97, 0x00, 0x01 };
+    int ok = br_new(s, "br0", m0) == 0, b0 = link_get(s, "br0", NULL, NULL);
+    ok = ok && b0 > 0 && addr_add(s, b0, "10.97.0.1", 24) == 0 && link_set_up(s, b0) == 0;
+    CHECK("nftnat_in_ns: br0 10.97.0.1/24 is up", ok);
+    int l = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(9091) };
+    setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    ok = bind(l, (struct sockaddr *)&a, sizeof a) == 0 && listen(l, 4) == 0;
+    pid_t sv = spawn_ns(inns_body);
+    int fc = netns_fd_of(sv);
+    ok = ok && veth_new_m(s, "vethS", "eth0", fc, b0) == 0 && link_set_up(s, link_get(s, "vethS", NULL, NULL)) == 0;
+    close(fc);
+    write(ctl[1], &ch, 1);
+    CHECK("nftnat_in_ns: output there translates, and its server is up", ok && rd_to(done_[0], &ch) == 1);
+    int c = nn_connect("10.97.0.2", 8080);
+    CHECK("nftnat_in_ns: prerouting there translates, and the answers back", c >= 0 && nn_poll(c, POLLIN, 8000) && read(c, b, 2) == 2 && !strcmp(b, "hi"));
+    if (c >= 0) close(c);
+    int rc = wait_child(sv);
+    char msg[96]; snprintf(msg, sizeof msg, "nftnat_in_ns: the server saw the client's own address (exit %d)", rc); CHECK(msg, rc == 0);
+    close(l);
+    link_del(s, link_get(s, "vethS", NULL, NULL)); link_del(s, b0);
+    close(s);
+}
+
 static const char FN_RULES_FMT_A[] =
  "table inet netavark {\n chain FORWARD { type filter hook forward priority filter; policy accept;\n  ct state invalid drop\n  oifname \"br0\" drop\n }\n"
  " chain POSTROUTING { type nat hook postrouting priority srcnat; policy accept;\n  ip saddr 10.98.0.0/24 masquerade\n }\n}\n";
@@ -2140,6 +2261,7 @@ static void fwd_mac_steal(void) { fwd_case("fwd_mac_steal", 9, 1); }
 static void fwd_hostlisten(void) { fwd_case("fwd_hostlisten", 6, 1); }
 static void fwd_hostlisten_early(void) { g_early_listen = 1; fwd_case("fwd_hostlisten_early", 6, 1); g_early_listen = 0; }
 static void nftfwd_midflow(void) { g_fwd_expect_ovr = 0; fwd_case("nftfwd_midflow_established", 10, 1); g_fwd_expect_ovr = -1; }
+static void nftfwd_reopened(void) { g_fwd_expect_ovr = 0; fwd_case("nftfwd_reopened", 7, 1); g_fwd_expect_ovr = -1; }
 static void fwd_reap(void) { fwd_case("fwd_reap", 5, 1); }
 /* ICMP errors of a tracked flow are `ct state related`: with a default-drop FORWARD policy they pass only when a rule accepts them. */
 static const char FR_RULES_OFF[] =
@@ -2650,6 +2772,7 @@ static void stale_race(void) {
 
 /* ---- routed IPv6 without NAT: br0 (fd00:97::/64) -> host (ipv6 forwarding) -> br1 (fd00:98::/64) ----------------- */
 static int g_rt6_role, g_rt6_mode; /* role 0 client / 1 UDP server; mode 0 routed, 1 forwarding=0, 2 hop limit 1, 3 no such host */
+static const char *g_rt6_src = "fd00:97::2"; /* the source the server is to see */
 static int rt6_body(void) {
     g_ip6 = g_rt6_role ? "fd00:98::2" : "fd00:97::2";
     int e = v6_conf_eth0(); if (e) return e;
@@ -2695,7 +2818,7 @@ static int rt6_body(void) {
         if (n > 0) {
             b[n] = 0; got = 1 + k * 0;
             printf("DETAIL routed6 reply '%s' try %d (%d ms)\n", b, k, ms); fflush(stdout);
-            if (strcmp(b, "from=fd00:97::2")) return 8;
+            if (strncmp(b, "from=", 5) || strcmp(b + 5, g_rt6_src)) return 8;
             if (k) got = 2;
         } else if (errno != EAGAIN && errno != EWOULDBLOCK) err = errno;
     }
@@ -2747,6 +2870,13 @@ static void routed6_on(void) {
     int fs_base = fwd_state_sum(NULL, 0);
     routed6_case("routed6_l3", 0, "UDP crosses br0 -> host -> br1 routed, source address kept (no NAT), first packet parked not lost");
     FWD_STATE_CHECK("routed6_l3", fs_base);
+}
+static void routed6_masq(void) {
+    if (!rules_load("routed6_l3_masq", RT_MASQ("ip6 saddr fd00:97::/64 ip6 daddr != fd00:97::/64 masquerade"))) return;
+    g_rt6_src = "fd00:98::1";
+    routed6_case("routed6_l3_masq", 0, "UDP crosses br0 -> host -> br1 masqueraded");
+    g_rt6_src = "fd00:97::2";
+    system("nft delete table inet rtstate");
 }
 static void routed6_off(void) { routed6_case("routed6_l3_off", 1, "ipv6 forwarding=0 means nothing is routed between the bridges"); }
 static void routed6_ttl(void) { routed6_case("routed6_l3_hoplimit", 2, "hop limit 1 is answered with ICMPv6 time exceeded"); }
@@ -2983,9 +3113,11 @@ int main(int argc, char **argv) {
     if (want("nftnat_postnomasq")) nftnat_postnomasq();
     if (want("nftnat_nonat_ident")) nftnat_nonat_ident();
     if (want("nftnat_xbridge")) nftnat_xbridge();
+    if (want("nftnat_in_ns")) nftnat_in_ns();
     if (want("nftnat_masq_ok")) nftnat_masq_ok();
     if (want("fwd_udp")) fwd_udp();
     if (want("nftfwd_midflow_established")) nftfwd_midflow();
+    if (want("nftfwd_reopened")) nftfwd_reopened();
     if (want("nftfwd6_midflow_established")) nftfwd6_midflow();
     if (want("nftnat6_nonat_route")) nftnat6_nonat_route();
     if (want("nftnat6_postnomasq")) nftnat6_postnomasq();
@@ -3002,10 +3134,14 @@ int main(int argc, char **argv) {
     if (want("nftnat_hairpin_icmp_dropped")) nftnat_hairpin_icmp_off();
     if (want("routed6_l3")) routed6_on();
     if (want("routed6_l3_off")) routed6_off();
+    if (want("routed6_l3_masq")) routed6_masq();
     if (want("routed6_l3_hoplimit")) routed6_ttl();
     if (want("routed6_l3_park")) routed6_park();
     if (want("routed_l3")) routed_on();
     if (want("routed_l3_off")) routed_off();
+    if (want("routed_l3_state")) routed_state();
+    if (want("routed_l3_state_none")) routed_state_none();
+    if (want("routed_l3_masq")) routed_masq();
     if (want("ifctl_recreate")) ifctl_recreate();
     if (want("fwd_ping")) fwd_ping();
     if (want("fwd_burst")) fwd_burst_ping();

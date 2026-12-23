@@ -35,6 +35,12 @@ pub(crate) mod sockfree;
 #[path = "../../src/raopt.rs"]
 mod raopt; // its tests are in the file
 #[cfg(test)]
+#[path = "../../src/nldiag.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
+mod nldiag;
+#[cfg(test)]
+mod nldiag_tests;
+#[cfg(test)]
 #[path = "../../src/rtnetlink.rs"]
 #[allow(dead_code)] // shared source: the kernel build checks it; its tests are in the file
 mod rtnetlink;
@@ -72,10 +78,15 @@ pub(crate) mod resetq;
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod msgvec;
 
+#[path = "../../src/optrows.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
+pub(crate) mod optrows;
 #[path = "../../src/rxcheck.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod rxcheck;
 
+#[cfg(test)]
+mod optrows_tests;
 #[cfg(test)]
 mod msgvec_tests;
 #[cfg(test)]
@@ -121,6 +132,11 @@ mod ctshare_tests;
 mod tcptrack_tests;
 #[cfg(test)]
 mod nftrack_tests;
+#[cfg(test)]
+#[path = "../../src/icmperr.rs"]
+mod icmperr;
+#[cfg(test)]
+mod icmperr_tests;
 #[cfg(test)]
 mod nfhook_tests;
 #[cfg(test)]

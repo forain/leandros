@@ -75,13 +75,7 @@ impl Serve {
     fn late_error(&self, fid: u64, ino: u64) -> R<()> {
         if !self.info.features.has(FsFeatures::REMOTE) { return Ok(()); }
         let of = |f: &mut dyn FnMut(&mut u32)| if let Some(Some(x)) = self.files.lock(fid).get_mut(fid as usize) { if x.ino == ino && !x.dir { f(&mut x.wbseq); } };
-        let mut seen = None;
-        of(&mut |s| seen = Some(*s));
-        // The file system is asked without the table's lock.
-        let Some(mut since) = seen else { return Ok(()) };
-        let r = self.fs.late_error(Ino(ino), &mut since);
-        of(&mut |s| *s = since);
-        r
+        crate::filemap::late_once(&*self.fs, Ino(ino), of)
     }
 
     /// fsync(2) / fdatasync(2) of open file `fid`. On a local `Back` mount its dirty pages (mapped ones too) are written first,

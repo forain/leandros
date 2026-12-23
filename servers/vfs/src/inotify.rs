@@ -2,9 +2,12 @@
 //!
 //! Watches live here, in the VFS; events are emitted from the VFS's own
 //! routing points (see `inotify_hooks` in lib.rs) after an operation succeeds.
-//! An instance is keyed by the id of the open file description it lives on
-//! (`VnodeKind::Inotify { inst }`), so dup/fork/SCM_RIGHTS share it and the
-//! last `ofd::put` frees it (`released`).
+//! An instance has a number of its own (`VnodeKind::Inotify { inst }`), so
+//! dup/fork/SCM_RIGHTS share it, and lives on the open file description it was
+//! made with (`by_ofd`), whose last `ofd::put` frees it (`released`). The number
+//! is not the description's id: that comes back after 4096 uses of its slot, and
+//! a call still at work on a closed instance would then reach another one's. A
+//! number comes back only after 2^31 - 1 others.
 //!
 //! Lock rule: `STATE` is a leaf lock. It is never held across a wake
 //! (`sched::wake_poll_key`) and never takes another lock.
@@ -52,12 +55,19 @@ static EV_OVERFLOW: AtomicUsize = AtomicUsize::new(0);
 /// Safety cap on live instances in the whole system.
 const MAX_INSTANCES: usize = 8192;
 
-/// 0 = max_queued_events, 1 = max_user_instances, 2 = max_user_watches.
+/// Index of fs/epoll/max_user_watches, which is kept with the inotify limits.
+pub const EPOLL: usize = 8;
+/// fs/aio-max-nr and fs/aio-nr.
+pub const AIO_MAX: usize = 9;
+pub const AIO_NOW: usize = 10;
+/// 0 = max_queued_events, 1 = max_user_instances, 2 = max_user_watches, [`EPOLL`], [`AIO_MAX`], [`AIO_NOW`].
 pub fn limit_get(k: usize) -> usize {
-    match k { 3 => EV_QUEUED.load(Relaxed), 4 => EV_COALESCED.load(Relaxed), 5 => EV_OVERFLOW.load(Relaxed),
+    match k { EPOLL => crate::epoll_max_user_watches(), AIO_MAX => crate::AIO_MAX_NR.load(Relaxed), AIO_NOW => crate::AIO_NR.load(Relaxed), 3 => EV_QUEUED.load(Relaxed), 4 => EV_COALESCED.load(Relaxed), 5 => EV_OVERFLOW.load(Relaxed),
         6 => STATE.lock().insts.len(), 7 => STATE.lock().nwatches, 0 => MAX_QUEUED.load(Relaxed), 1 => MAX_USER_INST.load(Relaxed), _ => MAX_USER_WATCH.load(Relaxed) }
 }
 pub fn limit_set(k: usize, v: usize) -> Result<(), i32> {
+    if k == EPOLL && v <= i32::MAX as usize { crate::EPOLL_MAX.store(v, Relaxed); return Ok(()); } // 0 is allowed
+    if k == AIO_MAX && v <= i32::MAX as usize { crate::AIO_MAX_NR.store(v, Relaxed); return Ok(()); }
     if k > 2 || v == 0 || v > i32::MAX as usize { return Err(-22); }
     match k { 0 => MAX_QUEUED.store(v, Relaxed), 1 => MAX_USER_INST.store(v, Relaxed), _ => MAX_USER_WATCH.store(v, Relaxed) }
     Ok(())
@@ -137,13 +147,17 @@ struct Pend { id: u32, fd: i32, verdict: u32, errno: i32 }
 struct Instance { over: bool, heads: u64, fid: u32, fan: bool, perm: bool, owner: u32, pend: Vec<Pend>, evflags: u32, next_wd: i32, queue: VecDeque<Ev>, bytes: usize, seq: u64, watches: Vec<Watch>, charge: Vec<UKey> }
 struct State {
     insts: BTreeMap<u32, Instance>,
+    /// Open file description -> its instance.
+    by_ofd: BTreeMap<u32, u32>,
+    /// The number given out last.
+    last: u32,
     by_path: BTreeMap<u64, Vec<(u32, i32)>>,
     by_ino: BTreeMap<Id, Vec<(u32, i32)>>,
     nwatches: usize,
     /// (instances, watches) charged per ucounts key.
     uc: BTreeMap<UKey, (usize, usize)>,
 }
-static STATE: Mutex<State> = Mutex::new(State { insts: BTreeMap::new(), by_path: BTreeMap::new(), by_ino: BTreeMap::new(), nwatches: 0, uc: BTreeMap::new() });
+static STATE: Mutex<State> = Mutex::new(State { insts: BTreeMap::new(), by_ofd: BTreeMap::new(), last: 0, by_path: BTreeMap::new(), by_ino: BTreeMap::new(), nwatches: 0, uc: BTreeMap::new() });
 
 fn uc_adj(uc: &mut BTreeMap<UKey, (usize, usize)>, chain: &[UKey], inst: isize, watch: isize) {
     for k in chain {
@@ -259,8 +273,17 @@ fn ev_len(e: &Ev) -> usize { 16 + name_len(&e.name) }
 
 // ── instances ────────────────────────────────────────────────────────────────
 
-/// Create the instance for description `inst`. EMFILE at the instance limit, ENOMEM.
-pub fn create(inst: u32, chain: &[UKey]) -> Result<(), i32> {
+/// The number after `last` that no instance has: never 0 (the stub's), nor with the top bit, which is `pkey`'s.
+fn next_number(last: u32, used: impl Fn(u32) -> bool) -> u32 {
+    let mut n = last;
+    loop {
+        n = if n >= 0x7fff_ffff { 1 } else { n + 1 };
+        if !used(n) { return n; } // there are at most MAX_INSTANCES
+    }
+}
+
+/// Create the instance for description `ofd`; its number. EMFILE at the instance limit, ENOMEM.
+pub fn create(ofd: u32, chain: &[UKey]) -> Result<u32, i32> {
     // Room for an event and an overflow event from the start.
     let mut queue = VecDeque::new();
     queue.try_reserve(2).map_err(|_| -12)?;
@@ -270,14 +293,18 @@ pub fn create(inst: u32, chain: &[UKey]) -> Result<(), i32> {
     let max = MAX_USER_INST.load(Relaxed);
     if chain.iter().any(|k| st.uc.get(k).map_or(0, |e| e.0) >= max) { return Err(-24); }
     uc_adj(&mut st.uc, chain, 1, 0);
+    let inst = next_number(st.last, |n| st.insts.contains_key(&n));
+    st.last = inst;
+    st.by_ofd.insert(ofd, inst);
     st.insts.insert(inst, Instance { over: false, heads: 0, fid: 0, fan: false, perm: false, owner: 0, pend: Vec::new(), evflags: 0, next_wd: 1, queue, bytes: 0, seq: 0, watches: Vec::new(), charge });
-    Ok(())
+    Ok(inst)
 }
 
-/// The last reference to description `inst` is gone: drop its watches.
-pub fn released(inst: u32) {
-    if files_watched() || !NOTES.lock().is_empty() { note_closed(inst); }
+/// The last reference to description `ofd` is gone: drop the instance on it, with its watches.
+pub fn released(ofd: u32) {
+    if files_watched() || !NOTES.lock().is_empty() { note_closed(ofd); }
     let mut st = STATE.lock();
+    let Some(inst) = st.by_ofd.remove(&ofd) else { return };
     if let Some(i) = st.insts.remove(&inst) {
         if i.perm { PERMG.fetch_sub(1, Relaxed); sched::wake_poll_key(pkey(inst)); }
         let n = i.watches.len();
@@ -300,6 +327,7 @@ pub fn exists(inst: u32) -> bool { STATE.lock().insts.contains_key(&inst) }
 /// Add (or update) a watch on `path`, whose inode is `id` (`nlink` names).
 /// A second name of the same inode finds the existing watch (same wd).
 pub fn add(inst: u32, path: &[u8], mask: u32, id: Id, nlink: u64, isdir: bool) -> Result<i32, i32> {
+    let path = &*crate::own_path(path);
     let ev_mask = (mask & IN_ALL_EVENTS) | (mask & IN_ONESHOT);
     let mut st = STATE.lock();
     let st = &mut *st;
@@ -361,6 +389,7 @@ fn wdrop(st: &mut State, inst: u32, p: usize) {
 /// rooted at `path`. `mask` is the fanotify mask (events | ONDIR | ON_CHILD);
 /// `gen` the generation of an inode mark's inode, for the handles in its events.
 pub fn fan_mark(inst: u32, remove: bool, path: &[u8], mask: u32, id: Id, gen: u32, nlink: u64, isdir: bool, mount: bool, fs: bool, dev: u64, ignore: bool, surv: bool) -> Result<(), i32> {
+    let path = &*crate::own_path(path);
     let mut st = STATE.lock();
     let st = &mut *st;
     let i = match st.insts.get_mut(&inst) { Some(i) if i.fan => i, _ => return Err(-22) };
@@ -454,6 +483,7 @@ fn mnt_match(w: &Watch, _root: &[u8], dev: u64) -> bool { w.dev == dev }
 /// prefix of it.
 fn fan_mount(path: &[u8], mask: u32, named: bool) {
     let (root, dev) = crate::fan_mount_of(path);
+    let own = crate::own_path(path);
     let mut keys: Vec<u64> = Vec::new();
     {
         let mut st = STATE.lock();
@@ -462,7 +492,7 @@ fn fan_mount(path: &[u8], mask: u32, named: bool) {
             let mut hit = false;
             let pid = sched::tgid_of(sched::current_pid());
             let mut evs: Vec<Ev> = Vec::new();
-            if i.watches.iter().any(|w| !w.mount && w.path == path && w.ignore & mask != 0) { continue; }
+            if i.watches.iter().any(|w| !w.mount && w.path == *own && w.ignore & mask != 0) { continue; }
             for w in i.watches.iter() {
                 if w.mount && w.ignore & mask != 0 && mnt_match(w, &root, dev) { break; }
                 if !w.mount || w.mask & mask & (FAN_EVENTS | FAN_FID_EVENTS) == 0 { continue; }
@@ -583,6 +613,7 @@ pub fn dirent_id(parent: &[u8], name: &[u8], mask: u32, cookie: u32, id: Option<
         full.extend_from_slice(name);
         fan_mount(&full, mask, true);
     }
+    let parent = &*crate::own_path(parent);
     let h = fnv(parent);
     let by_i = id.is_some() && MULTI.load(Relaxed) != 0;
     if DIR_BLOOM[(h as usize) % BLOOM].load(Relaxed) == 0 && !by_i { return; }
@@ -655,6 +686,7 @@ pub fn removed(path: &[u8], isdir: bool) { removed_id(path, isdir, None); }
 
 pub fn removed_id(path: &[u8], isdir: bool, id: Option<Id>) {
     if !armed() { return; }
+    let path = &*crate::own_path(path);
     let h = fnv(path);
     let by_i = id.is_some() && MULTI.load(Relaxed) != 0;
     if DIR_BLOOM[(h as usize) % BLOOM].load(Relaxed) == 0 && !by_i { return; }
@@ -697,6 +729,7 @@ fn moved_path(p: &[u8], old: &[u8], new: &[u8], exchange: bool) -> Option<Vec<u8
 /// below it keeps following (design §2.2), and so do the open-file notes.
 /// `exchange`: `new` became `old` in the same step.
 pub fn renamed(old: &[u8], new: &[u8], exchange: bool) {
+    let (old, new) = (&*crate::own_path(old), &*crate::own_path(new));
     notes_renamed(old, new, exchange);
     if !armed() { return; }
     let mut st = STATE.lock();
@@ -729,6 +762,7 @@ fn bloom_hit(h: u64) -> bool { DIR_BLOOM[(h as usize) % BLOOM].load(Relaxed) != 
 /// True if some watch may be on `path` itself or on its parent directory.
 pub fn may_watch(path: &[u8]) -> bool {
     if !armed() { return false; }
+    let path = &*crate::own_path(path);
     if MULTI.load(Relaxed) != 0 || FANM.load(Relaxed) != 0 { return true; }
     if bloom_hit(fnv(path)) { return true; }
     split(path).map_or(false, |(p, _)| bloom_hit(fnv(p)))
@@ -790,6 +824,7 @@ struct Note { path: Vec<u8>, id: Id, hash: u64, phash: u64, writable: bool, isdi
 static NOTES: Mutex<BTreeMap<u32, Note>> = Mutex::new(BTreeMap::new());
 
 pub fn note_set(ofd: u32, path: &[u8], id: Id, writable: bool, isdir: bool) {
+    let path = &*crate::own_path(path);
     let hash = fnv(path);
     let phash = split(path).map_or(0, |(p, _)| fnv(p));
     NOTES.lock().insert(ofd, Note { path: path.to_vec(), id, hash, phash, writable, isdir, unlinked: false });
@@ -811,6 +846,7 @@ pub fn note_event(ofd: u32, mask: u32) -> bool {
 /// `path` was unlinked: mark the open descriptions on it. True if any is open
 /// (DELETE_SELF then waits for the last close).
 pub fn note_unlink(path: &[u8], id: Option<Id>) -> bool {
+    let path = &*crate::own_path(path);
     let mut any = false;
     for n in NOTES.lock().values_mut() {
         if (n.path == path || (id.is_some() && id == Some(n.id))) && !n.unlinked { n.unlinked = true; any = true; }
@@ -860,19 +896,20 @@ fn pkey(inst: u32) -> u64 { sched::poll_key(sched::poll_class::INOTIFY, inst | 0
 pub fn fan_perm(path: &[u8], mask: u32, isdir: bool) -> i32 {
     if !perm_watched() { return 0; }
     let pid = sched::tgid_of(sched::current_pid()) as u32;
-    let parent = split(path).map(|(p, _)| p);
     let (root, dev) = crate::fan_mount_of(path);
+    let own = crate::own_path(path);
+    let parent = split(&own).map(|(p, _)| p);
     let mut ask: Vec<u32> = Vec::new();
     {
         let st = STATE.lock();
         for (&inst, i) in st.insts.iter() {
             if !i.perm || i.owner == pid { continue; }
-            if i.watches.iter().any(|w| !w.mount && w.path == path && w.ignore & mask != 0) { continue; }
+            if i.watches.iter().any(|w| !w.mount && w.path == *own && w.ignore & mask != 0) { continue; }
             let hit = i.watches.iter().any(|w| {
                 if w.mask & mask == 0 || w.ignore & mask != 0 { return false; }
                 if isdir && w.mask & FAN_ONDIR == 0 { return false; }
                 if w.mount { return mnt_match(w, &root, dev); }
-                w.path == path || (w.isdir && w.mask & FAN_ON_CHILD != 0 && parent == Some(&w.path[..]))
+                w.path == *own || (w.isdir && w.mask & FAN_ON_CHILD != 0 && parent == Some(&w.path[..]))
             });
             if hit { ask.push(inst); }
         }
@@ -985,7 +1022,8 @@ pub fn fan_verdict(inst: u32, fd: i32, response: u32) -> Result<(), i32> {
 /// `old NUL new`.
 pub fn fan_rename(old: &[u8], new: &[u8], isdir: bool) {
     if !armed() { return; }
-    let (po, pn) = (split(old).map(|(p, _)| p), split(new).map(|(p, _)| p));
+    let (oo, on) = (crate::own_path(old), crate::own_path(new));
+    let (po, pn) = (split(&oo).map(|(p, _)| p), split(&on).map(|(p, _)| p));
     let (ro, dno) = crate::fan_mount_of(old);
     let (rn, dnn) = crate::fan_mount_of(new);
     let mut name = old.to_vec();
@@ -1033,4 +1071,18 @@ pub fn fan_open_exec(path: &[u8]) {
         }
     }
     wake(&keys);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn numbers() {
+        use super::next_number;
+        assert_eq!(next_number(0, |_| false), 1);
+        // One that was closed does not come back at once, and one in use is left out.
+        assert_eq!(next_number(5, |n| n == 6), 7);
+        // Neither 0 nor the top bit, also after the last one.
+        assert_eq!(next_number(0x7fff_fffe, |_| false), 0x7fff_ffff);
+        assert_eq!(next_number(0x7fff_ffff, |n| n < 3), 3);
+    }
 }

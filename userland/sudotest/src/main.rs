@@ -417,6 +417,7 @@ fn main() {
     }
 
     pam_checks(&mut t);
+    greeter_launch_checks(&mut t);
     fprint_slot_checks(&mut t);
     fprint_login_checks(&mut t);
     shadow_migration_checks(&mut t);
@@ -1043,6 +1044,19 @@ fn login_checks(t: &mut T) {
     let ms = t1.elapsed().as_millis();
     t.check("login: wrong then right password logs in", ok.all().contains("Login incorrect") && ok.stdout.lines().any(|l| l.trim() == "leandro"), &ok);
     t.check(&format!("login: delay applied before the retry, took {ms} ms"), ms >= 900, &ok);
+}
+
+/// `greeter-launch --compositor <program>` gives up root before the program runs, for good, and is no way up for anyone else.
+fn greeter_launch_checks(t: &mut T) {
+    const TOOL: &str = "/bin/greeter-launch";
+    let o = run(As::Root, &[TOOL, "--compositor", "/bin/sh", "-c", "/bin/id; echo home=$HOME bus=$DBUS_SYSTEM_BUS_ADDRESS."], &[], "");
+    let id = o.stdout.contains("uid=990(cosmic-greeter) gid=990(cosmic-greeter)") && !o.stdout.contains("root");
+    t.check("greeter-launch: the compositor runs as the greeter's account", o.code == 0 && id, &o);
+    t.check("greeter-launch: with its home and no bus", o.stdout.contains("home=/home/cosmic-greeter bus=."), &o);
+    let o = run(As::Root, &[TOOL, "--compositor", TOOL, "--compositor", "/bin/id"], &[], "");
+    t.check("greeter-launch: once more as the account itself", o.code == 0 && o.stdout.contains("uid=990("), &o);
+    let o = run(LEANDRO, &[TOOL, "--compositor", "/bin/id"], &[], "");
+    t.check("greeter-launch: refused for another user", o.code == 1 && !o.stdout.contains("uid="), &o);
 }
 
 /// /usr/sbin/fprint-login switches the slot's line. Without the packages it must

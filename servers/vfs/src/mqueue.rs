@@ -17,6 +17,100 @@ use crate::slotid::SlotId;
 use crate::{err_reply, ok_reply, O_DIRECTORY, VnodeKind, FdEntry, TblSlot, find_tbl, get_or_create, ofd, exec_regular_only};
 
 pub const MQ_DIR: &[u8] = b"/dev/mqueue";
+
+// A mount shows the queues of the IPC namespace it was made in, whoever looks. Those of the initial one are the directory
+// `/dev/mqueue`; the others have one superblock per namespace, with a root in the hidden space (`mnt::SB_ROOT`). It does not keep
+// the namespace: once that is gone, the mount is an empty directory in which nothing can be made.
+
+const PREFIX: &[u8] = b"/.leandros-sb/mqueue/";
+/// Superblock id, namespace (`sched::ns::key_of`), root (of `ROOTS`).
+static INST: Mutex<Vec<(u32, u64, &'static [u8])>> = Mutex::new(Vec::new());
+
+/// A path for a root. Descriptors of the directory name it, so it is never freed, but used again.
+struct Place { path: &'static [u8], busy: bool, users: u32, left: u64 }
+static ROOTS: Mutex<Vec<Place>> = Mutex::new(Vec::new());
+/// So many paths that nobody uses wait before the one that waited longest is used again: a call that is still at the directory of a
+/// namespace that has gone finds nothing there.
+const WAITING: usize = 64;
+fn root_new() -> Result<&'static [u8], i32> {
+    static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+    {
+        let mut t = ROOTS.lock();
+        let (mut n, mut first) = (0, None::<(u64, usize)>);
+        for (i, p) in t.iter().enumerate().filter(|(_, p)| !p.busy && p.users == 0) {
+            n += 1;
+            if first.map_or(true, |f| p.left < f.0) { first = Some((p.left, i)); }
+        }
+        if let Some((_, i)) = first.filter(|_| n > WAITING) { t[i].busy = true; return Ok(t[i].path); }
+    }
+    let path = crate::mnt::sb_path("mqueue", NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed));
+    let mut t = fscore::room::lock_room(&ROOTS, 1)?;
+    let path: &'static [u8] = path.leak();
+    t.push(Place { path, busy: true, users: 0, left: 0 });
+    Ok(path)
+}
+fn root_left(root: &[u8]) {
+    static LEFT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    let n = LEFT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if let Some(p) = ROOTS.lock().iter_mut().find(|p| p.path == root) { (p.busy, p.left) = (false, n); }
+}
+/// A descriptor of the directory `path` came or went (also one on its way through a socket).
+#[inline]
+pub fn dir_used(path: &[u8], more: bool) {
+    if !path.starts_with(PREFIX) { return; }
+    if let Some(p) = ROOTS.lock().iter_mut().find(|p| p.path == path) { p.users = if more { p.users + 1 } else { p.users.saturating_sub(1) }; }
+}
+
+/// The root for a new mount by `pid`, held until the mount has a reference of its own.
+pub struct Root { id: u32, path: &'static [u8] }
+impl Root {
+    pub fn of(pid: u32) -> Result<Root, i32> {
+        let ns = ipc_key(pid);
+        if ns == sched::ns::key_of(0) { return Ok(Root { id: 0, path: MQ_DIR }); }
+        let known = |t: &[(u32, u64, &'static [u8])]| t.iter().find(|e| e.1 == ns).copied()
+            .filter(|e| crate::mnt::sb_get_of_path(e.2).is_some()).map(|e| Root { id: e.0, path: e.2 });
+        if let Some(r) = known(&INST.lock()) { return Ok(r); }
+        let path = root_new()?;
+        let id = crate::mnt::sb_create_at("mqueue", path, Some(destroyed)).inspect_err(|_| root_left(path))?;
+        crate::mnt::sb_get(id);
+        // From here on `r` gives the superblock back; its hook finds no entry when there is none yet.
+        let mut r = Root { id, path: MQ_DIR };
+        let mut t = fscore::room::lock_room(&INST, 1)?;
+        r.path = path;
+        t.push((id, ns, path));
+        drop(t);
+        Ok(r)
+    }
+    pub fn id(&self) -> u32 { self.id }
+    pub fn path(&self) -> &'static [u8] { self.path }
+}
+impl Drop for Root { fn drop(&mut self) { crate::mnt::sb_put(self.id); } }
+
+fn destroyed(root: &[u8]) {
+    INST.lock().retain(|e| e.2 != root);
+    root_left(root);
+}
+
+/// The root `path` is or lies below, with its namespace and the rest of the path.
+fn split(path: &[u8]) -> Option<(u32, u64, &'static [u8], &[u8])> {
+    let (root, rest) = if path.starts_with(PREFIX) {
+        let n = path[PREFIX.len()..].iter().position(|&c| c == b'/').map_or(path.len(), |i| PREFIX.len() + i);
+        path.split_at(n)
+    } else if path.starts_with(MQ_DIR) { path.split_at(MQ_DIR.len()) } else { return None };
+    if !rest.is_empty() && rest[0] != b'/' { return None; }
+    let rest = rest.strip_prefix(b"/").unwrap_or(rest);
+    if root == MQ_DIR { return Some((0, sched::ns::key_of(0), MQ_DIR, rest)); }
+    INST.lock().iter().find(|e| e.2 == root).map(|e| (e.0, e.1, e.2, rest))
+}
+
+/// The superblock of the backing path `path`, unless it is that of `/dev/mqueue`.
+pub fn inst_of(path: &[u8]) -> Option<u32> { split(path).map(|s| s.0).filter(|&i| i != 0) }
+/// The namespace whose queues the directory `path` shows, and its name for a vnode.
+pub fn dir(path: &[u8]) -> Option<(u64, &'static [u8])> { split(path).filter(|s| s.3.is_empty()).map(|s| (s.1, s.2)) }
+/// Is `path` the root of one of those superblocks?
+pub fn inst_dir(path: &[u8]) -> bool { path.starts_with(PREFIX) && dir(path).is_some() }
+/// (mode, uid, gid) of the directory of `ns`.
+pub fn dir_stat(ns: u64) -> (u32, u32, u32) { let m = dir_meta(ns); (m.mode as u32, m.uid, m.gid) }
 const NAME_MAX: usize = 255;
 /// In all namespaces together.
 const MAX_QUEUES: usize = 4096;
@@ -107,7 +201,7 @@ fn charge_of(maxmsg: i64, msgsize: i64) -> Option<u64> {
 
 /// The directory of the queues of IPC namespace `ns`: anybody may make one, only its owner removes it.
 fn dir_meta(ns: u64) -> xattr::FileMeta {
-    let uid = sched::ns::root_k(sched::ns::owner_userns(NS_KIND_IPC, ns as _)).unwrap_or(0);
+    let uid = if sched::ns::key_live(ns) { sched::ns::root_k(sched::ns::owner_userns(NS_KIND_IPC, ns as _)).unwrap_or(0) } else { 0 };
     xattr::FileMeta { mode: 0o041777, uid, gid: uid }
 }
 
@@ -202,11 +296,10 @@ fn find(mqs: &[Option<Mq>], ns: u64, name: &[u8]) -> Option<usize> {
 /// mqd. `attr` = (mq_maxmsg, mq_msgsize) when the caller passed one.
 pub fn open(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64)>) -> isize {
     let name = match clean_name(name) { Ok(n) => n, Err(e) => return e };
-    open_named(pid, name, oflag | O_CLOEXEC, mode, attr, false)
+    open_named(ipc_key(pid), pid, name, oflag | O_CLOEXEC, mode, attr, false)
 }
 
-fn open_named(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64)>, by_path: bool) -> isize {
-    let ns = ipc_key(pid);
+fn open_named(ns: u64, pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64)>, by_path: bool) -> isize {
     let (cred, umask) = (crate::cred_of(pid), sched::umask(u32::MAX));
     let (payer, limit) = if oflag & O_CREAT == 0 { (0, 0) } else {
         reap();
@@ -236,6 +329,8 @@ fn open_named(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i
             }
             None => {
                 if oflag & O_CREAT == 0 { return -2; }
+                // Asked under the lock: `reap` takes it after the end of the namespace.
+                if !sched::ns::key_live(ns) { return -13; }
                 if !mapped { return -75; } // EOVERFLOW
                 let (maxmsg, msgsize) = match attr {
                     Some((m, s)) => {
@@ -294,13 +389,13 @@ fn install_fd(pid: u32, id: SlotId, oflag: u32) -> isize {
     fd as isize
 }
 
-/// Open `/dev/mqueue/<name>` through plain open(2) (read it for QSIZE).
-pub fn open_path(pid: u32, name: &[u8], oflag: u32, mode: u32) -> isize {
+/// Open the queue `name` of `ns` by its path (read it for QSIZE).
+pub fn open_path(pid: u32, ns: u64, name: &[u8], oflag: u32, mode: u32) -> isize {
     if oflag & O_DIRECTORY != 0 { return -20; }
     let name = match clean_name(name) { Ok(n) => n, Err(-22) => return -21, Err(e) => return e };
     // Kernel exec open: never a program, and nothing goes into the process's table.
-    if exec_regular_only() { return if find(&MQS.lock(), ipc_key(pid), name).is_some() { -13 } else { -2 }; }
-    open_named(pid, name, if oflag & O_PATH != 0 { oflag & !(O_CREAT | O_EXCL) } else { oflag }, mode, None, true)
+    if exec_regular_only() { return if find(&MQS.lock(), ns, name).is_some() { -13 } else { -2 }; }
+    open_named(ns, pid, name, if oflag & O_PATH != 0 { oflag & !(O_CREAT | O_EXCL) } else { oflag }, mode, None, true)
 }
 
 /// One more reference. False: the queue is gone.
@@ -315,9 +410,11 @@ pub fn ref_dec(id: SlotId, pid: u32) {
     put(id, |q| if matches!(q.notify, Some((p, _, _)) if own(p)) { q.notify = None; }, sched::wake_poll_key);
 }
 
-pub fn unlink(pid: u32, name: &[u8]) -> isize {
+/// mq_unlink: by the name in `pid`'s own namespace.
+pub fn unlink(pid: u32, name: &[u8]) -> isize { unlink_in(ipc_key(pid), pid, name) }
+
+pub fn unlink_in(ns: u64, pid: u32, name: &[u8]) -> isize {
     let name = match clean_name(name) { Ok(n) => n, Err(e) => return e };
-    let ns = ipc_key(pid);
     let (cred, dir) = (crate::cred_of(pid), dir_meta(ns));
     let mut mqs = MQS.lock();
     let Some(e) = find(&mqs, ns, name).and_then(|s| mqs.get_mut(s)) else { return -2 };
@@ -422,16 +519,15 @@ pub fn qsize_text(id: SlotId) -> Vec<u8> {
     s.into_bytes()
 }
 
-/// Which queue: by its path, in the caller's IPC namespace, or behind a descriptor.
+/// Which queue: by its namespace and name ([`path_name`]), or behind a descriptor.
 #[derive(Clone, Copy)]
-pub enum Which<'a> { Name(&'a [u8]), Id(SlotId) }
+pub enum Which<'a> { Name(u64, &'a [u8]), Id(SlotId) }
 
 /// Run `f` on the queue; None: there is none.
-fn with<T>(pid: u32, w: Which, f: impl FnOnce(&mut Mq) -> T) -> Option<T> {
+fn with<T>(w: Which, f: impl FnOnce(&mut Mq) -> T) -> Option<T> {
     match w {
         Which::Id(id) => live(&mut MQS.lock(), id).map(f),
-        Which::Name(name) => {
-            let ns = ipc_key(pid);
+        Which::Name(ns, name) => {
             let mut mqs = MQS.lock();
             let s = find(&mqs, ns, name)?;
             mqs[s].as_mut().map(f)
@@ -440,13 +536,13 @@ fn with<T>(pid: u32, w: Which, f: impl FnOnce(&mut Mq) -> T) -> Option<T> {
 }
 
 /// (mode, uid, gid, inode, size) for stat.
-pub fn stat(pid: u32, w: Which) -> Option<(u32, u32, u32, u64, u64)> {
-    with(pid, w, |q| (0o100000 | q.mode, q.uid, q.gid, 0x5000_0000 + q.id.index() as u64, q.bytes))
+pub fn stat(w: Which) -> Option<(u32, u32, u32, u64, u64)> {
+    with(w, |q| (0o100000 | q.mode, q.uid, q.gid, 0x5000_0000 + q.id.index() as u64, q.bytes))
 }
 
 /// access(2) with the caller's credentials `cred`.
-pub fn access(pid: u32, w: Which, cred: &xattr::Cred, amode: u32) -> ipc::Message {
-    match with(pid, w, |q| xattr::may_access(&q.meta(), cred, None, amode as u8 & 7)) {
+pub fn access(w: Which, cred: &xattr::Cred, amode: u32) -> ipc::Message {
+    match with(w, |q| xattr::may_access(&q.meta(), cred, None, amode as u8 & 7)) {
         None => err_reply(-2),
         Some(false) if amode & 7 != 0 => err_reply(-13),
         _ => ok_reply(),
@@ -455,7 +551,7 @@ pub fn access(pid: u32, w: Which, cred: &xattr::Cred, amode: u32) -> ipc::Messag
 
 pub fn chmod(pid: u32, w: Which, mode: u32) -> ipc::Message {
     let cred = crate::cred_of(pid);
-    with(pid, w, |q| {
+    with(w, |q| {
         if cred.euid != q.uid && !cred.cap_inode(xattr::CAP_FOWNER, q.uid, q.gid) { return err_reply(-1); }
         q.mode = xattr::chmod_filter_mode_c(&cred, &q.meta(), mode) & 0o7777;
         ok_reply()
@@ -465,7 +561,7 @@ pub fn chmod(pid: u32, w: Which, mode: u32) -> ipc::Message {
 /// `u32::MAX` leaves the owner or the group as it is.
 pub fn chown(pid: u32, w: Which, uid: u32, gid: u32) -> ipc::Message {
     let cred = crate::cred_of(pid);
-    with(pid, w, |q| {
+    with(w, |q| {
         if !cred.cap_inode(xattr::CAP_CHOWN, q.uid, q.gid) {
             let own = cred.euid == q.uid && (uid == u32::MAX || uid == q.uid);
             if !own || (gid != u32::MAX && gid != q.gid && !cred.in_group(gid)) { return err_reply(-1); }
@@ -476,9 +572,8 @@ pub fn chown(pid: u32, w: Which, uid: u32, gid: u32) -> ipc::Message {
     }).unwrap_or_else(|| err_reply(-2))
 }
 
-/// Names of the queues of `pid`'s IPC namespace, with their inodes.
-pub fn list(pid: u32) -> Vec<(Vec<u8>, u64)> {
-    let ns = ipc_key(pid);
+/// Names of the queues of `ns`, with their inodes.
+pub fn list(ns: u64) -> Vec<(Vec<u8>, u64)> {
     let mqs = MQS.lock();
     let mut v: Vec<(Vec<u8>, u64)> = Vec::new();
     for (i, q) in mqs.iter().enumerate() {
@@ -490,11 +585,8 @@ pub fn list(pid: u32) -> Vec<(Vec<u8>, u64)> {
     v
 }
 
-/// `/dev/mqueue/<name>` -> `<name>` (None if `path` is not under the tree).
-pub fn path_name(path: &[u8]) -> Option<&[u8]> {
-    let rest = path.strip_prefix(MQ_DIR)?.strip_prefix(b"/")?;
-    if rest.is_empty() { None } else { Some(rest) }
-}
+/// The namespace and name of the queue with the backing path `path` (None if that is not below a queue directory).
+pub fn path_name(path: &[u8]) -> Option<(u64, &[u8])> { split(path).filter(|s| !s.3.is_empty()).map(|s| (s.1, s.3)) }
 
 /// mq_setattr: the only mutable attribute is O_NONBLOCK, of the open queue: every descriptor of it (dup, fork) sees it.
 pub fn set_nonblock(pid: u32, fd: usize, on: bool) {

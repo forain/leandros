@@ -137,7 +137,7 @@ pub unsafe fn phase9() {
     close(f); close(s);
 
     // the daemon never answers an open of "trunc" with O_TRUNC. With a writeback cache such an open keeps other size changes of
-    // the file out while it waits; when it is killed, a truncate goes on. (ftruncate: truncate(2) opens the file here.)
+    // the file out while it waits; when it is killed, a truncate goes on. (ftruncate, by the open file.)
     let name = b"/tmp/fusemnt9/trunc\0";
     let t = open(name.as_ptr(), O_RDWR, 0);
     let opener = child(|| { let f = open(name.as_ptr(), O_RDWR | O_TRUNC, 0); if f >= 0 { 0 } else { 1 } });

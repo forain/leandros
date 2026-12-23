@@ -13,6 +13,8 @@ pub enum Kind {
     Tun,
     Veth,
     Bridge,
+    Dummy,
+    Vlan,
 }
 
 /// Bridge parameters (times in 1/100 s).

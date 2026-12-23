@@ -161,6 +161,9 @@ impl ExtFs {
         } else if o.noload && sb.has_incompat(ext4_core::sb::INCOMPAT_RECOVER) {
             line += ", log NOT replayed (noload): files may be inconsistent";
         }
+        if fs.fast_commits() != 0 {
+            line += &alloc::format!(", {} fast commits", fs.fast_commits());
+        }
         if fs.replay_cut() {
             line += ", the last transaction of the log had a wrong checksum and was left out";
         }

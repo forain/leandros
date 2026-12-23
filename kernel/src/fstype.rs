@@ -14,7 +14,7 @@
 //! `fscore::serve` over a port: port, `Serve`, write fence, mount-table entry, fast path.
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use spin::Mutex;
 
 use crate::syscall::MountCall;
@@ -54,6 +54,8 @@ struct Slot {
     def: FsTypeDef,
     /// `TypeRef`s alive (a lookup in progress or a mounted volume).
     pins: AtomicU32,
+    /// Its module is being unloaded: lookups no longer find the type. Changed under the lock of `TYPES`.
+    sealed: AtomicBool,
 }
 
 static TYPES: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
@@ -76,7 +78,7 @@ impl Drop for TypeRef {
 pub fn register(def: FsTypeDef) -> Result<(), isize> {
     let mut g = TYPES.lock();
     if g.iter().any(|s| s.def.name == def.name) { return Err(-17); }
-    g.push(Arc::new(Slot { def, pins: AtomicU32::new(0) }));
+    g.push(Arc::new(Slot { def, pins: AtomicU32::new(0), sealed: AtomicBool::new(false) }));
     Ok(())
 }
 
@@ -94,6 +96,20 @@ pub fn is_pinned(name: &str) -> bool {
     TYPES.lock().iter().find(|s| s.def.name == name).map_or(false, |s| s.pins.load(Ordering::Acquire) != 0)
 }
 
+/// Hide a type from lookups before its module goes, so that nothing pins it from here on. False while something holds it.
+pub fn seal(name: &str) -> bool {
+    let g = TYPES.lock();
+    let Some(s) = g.iter().find(|s| s.def.name == name) else { return true };
+    if s.pins.load(Ordering::Acquire) != 0 { return false; }
+    s.sealed.store(true, Ordering::Release);
+    true
+}
+
+/// The unload was refused: lookups find the type again.
+pub fn unseal(name: &str) {
+    if let Some(s) = TYPES.lock().iter().find(|s| s.def.name == name) { s.sealed.store(false, Ordering::Release); }
+}
+
 /// The type of `fuse.<subtype>` and `fuseblk.<subtype>` is the part before the dot.
 fn base_name(name: &str) -> &str {
     match name.split_once('.') { Some((b @ ("fuse" | "fuseblk"), _)) => b, _ => name }
@@ -103,7 +119,7 @@ fn base_name(name: &str) -> &str {
 pub fn get(name: &str) -> Option<TypeRef> {
     let base = base_name(name);
     let g = TYPES.lock();
-    let s = g.iter().find(|s| s.def.name == base)?;
+    let s = g.iter().find(|s| s.def.name == base && !s.sealed.load(Ordering::Acquire))?;
     s.pins.fetch_add(1, Ordering::AcqRel);
     Some(TypeRef(s.clone()))
 }
@@ -208,17 +224,19 @@ struct ServeMnt {
     dev: Option<usize>,
     fenced: bool,
     serve: Arc<fscore::serve::Serve>,
-    /// The device is marked in `fscore::detach` as "being finished" until this is dropped: a reboot waits for that.
+    /// The mount is marked in `fscore::detach` as "being finished" until this is dropped: sync(2) waits for that, and a reboot when it
+    /// has a device.
     ending: core::sync::atomic::AtomicBool,
     /// Keeps the type pinned while the volume is mounted.
     _ty: TypeRef,
 }
 impl ServeMnt {
+    fn who(&self) -> fscore::detach::Who { fscore::detach::Who::of(self.dev, self.port) }
     /// The mount leaves the lists. Called under the lock of the list it leaves, so that the device never looks free.
-    fn ending(&self) { if !self.ending.swap(true, Ordering::AcqRel) { fscore::detach::finalizing_begin(self.dev); } }
+    fn ending(&self) { if !self.ending.swap(true, Ordering::AcqRel) { fscore::detach::finalizing_begin(self.who()); } }
 }
 impl Drop for ServeMnt {
-    fn drop(&mut self) { if *self.ending.get_mut() { fscore::detach::finalizing_end(self.dev); } }
+    fn drop(&mut self) { if *self.ending.get_mut() { fscore::detach::finalizing_end(self.who()); } }
 }
 
 static MOUNTS: Mutex<Vec<Arc<ServeMnt>>> = Mutex::new(Vec::new());
@@ -239,6 +257,11 @@ impl fscore::detach::Detached for ServeDetached {
         !self.0.ending.load(Ordering::Acquire) && (self.0.serve.open_files() != 0 || crate::syscall::mmap_files_on_port(self.0.port))
     }
     fn finalize(self: Arc<Self>) {
+        // A file opened just now keeps the mount after all.
+        if !self.0.ending.load(Ordering::Acquire) && !self.0.serve.shut_unless(|| crate::syscall::mmap_files_on_port(self.0.port)) {
+            fscore::detach::register(self);
+            return crate::fsdetach::kick_reap();
+        }
         if !is_remote(&self.0.serve) { return self.finish(); }
         // What is written may wait for the daemon: not in the task that reaps for everybody.
         self.0.ending();
@@ -363,12 +386,12 @@ impl fscore::fast::FastFs for ServeFast {
     fn page_mkwrite_sleeps(&self, port: u32, _ino: u64) -> bool {
         // A mount being torn down answers like its page faults: the sleeping call below fails, SIGBUS.
         // A remote one (FUSE) makes the store wait while the mount has its share of dirty pages.
-        if self.remote { return fscore::kstore::remote_store_waits(port); }
+        if self.remote { return fscore::kstore::remote_store_asks(port); }
         // So does a read-only one (a mapping older than the remount): the store must not dirty a page nobody will write.
         fscore::serve::get(port).map_or(true, |sv| sv.fs.wants_page_mkwrite() || sv.is_ro())
     }
     fn page_mkwrite_sleep(&self, port: u32, ino: u64, pgoff: u64) -> isize {
-        if self.remote { return fscore::kstore::remote_store_wait(port); }
+        if self.remote { return fscore::kstore::remote_store(port); }
         let Some(sv) = fscore::serve::get(port) else { return -5 };
         let Some(_ch) = sv.changing() else { return -30 }; // a mapping that outlived the remount or the reboot's finalise
         match sv.fs.page_mkwrite(fscore::Ino(ino), pgoff, &fscore::Cx::root()) { Ok(()) => 0, Err(e) => e.neg() as isize }
@@ -756,9 +779,17 @@ fn serve_unmount_inner(mp: &str, port: u32) -> Result<bool, i32> {
     // What a hand-over needs, before the mount closes.
     if !crate::fsdetach::start_reaper() { return Err(-12); }
     let later = fscore::room::arc(ServeDetached(m.clone(), fscore::fast::key_range_of_port(port)))?;
+    // A mount of a daemon or a server is out of the path tree first: nobody is led into one that is half gone, nor finds one there
+    // that no list has any more. One caller takes it out, for the others there is no mount. One with a block device stays there
+    // until its last data is written: by its entry the module of the disk's driver is known to be in use.
+    // (sync(2) looks there and in the list of the detached ones first, then for the unmounts under way.)
+    let _mark = fscore::detach::Finalizing::of(m.who());
+    if m.dev.is_none() && is_remote(&m.serve) && !vfs_server::unregister_mount_keep_fast(mp, m.port) { return Ok(false); }
     {
         let mut g = MOUNTS.lock();
         let Some(i) = g.iter().position(|x| Arc::ptr_eq(x, &m)) else { return Ok(false) };
+        // Opened since the caller looked. (A server's mount has left the path tree already.)
+        if !is_remote(&m.serve) && !m.serve.shut_unless(|| crate::syscall::mmap_files_on_port(port)) { return Err(-16); }
         m.ending();
         g.remove(i);
     }
@@ -768,7 +799,7 @@ fn serve_unmount_inner(mp: &str, port: u32) -> Result<bool, i32> {
         m.serve.shutdown();
         if let Some((lo, hi)) = later.1 { mm::pagecache::drop_range(lo, hi); }
     }
-    vfs_server::unregister_mount(mp, m.port);
+    vfs_server::unregister_mount(mp, m.port); // (of the former only the fast path is left)
     if !synced { later.hand_over(); return Ok(true); }
     ipc::port::close(m.port);
     if m.fenced { if let Some(d) = m.dev { drivers::blkdev::unfence(d); } }
@@ -787,7 +818,10 @@ pub fn umount_begin(port: u32) {
 /// keeps the server, device fence and type pin until the last reference drops (`reap_detached`).
 pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
     // Two mounts may stand on one name: the last one covers the others. One is chosen here, for every step below.
-    let port = vfs_server::top_mount_at(target)?.port;
+    let e = vfs_server::top_mount_at(target)?;
+    // `umount_overlay` gives back the layers too. This function is asked first, by the types registered before it.
+    if e.fstype == "overlay" { return None; }
+    let port = e.port;
     if !MOUNTS.lock().iter().any(|m| m.port == port) { return None; } // another type's
     umount_serve_port(target, port, flags)
 }
@@ -810,19 +844,27 @@ pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize>
         // Asked again: a file opened meanwhile makes the mount busy, or (below) keeps it after MNT_DETACH.
         if !detach { crate::syscall::drain_map_holds(); if busy() { return Some(-16); } }
     }
-    // Lazy: until the last file or mapping goes, or the daemon has what was written.
-    if detach && (keeps || used() || remote && sv.fs.sync_fs(false) == Err(fscore::EAGAIN)) {
+    // Lazy: until the last file or mapping goes, or the daemon has what was written. A mount with a medium of its own goes this
+    // way in any case: it leaves the path tree first, and a file that was opened before that keeps it.
+    let held = detach && (keeps || used() || remote && sv.fs.sync_fs(false) == Err(fscore::EAGAIN));
+    if held || detach && !remote {
         if !crate::fsdetach::start_reaper() { return Some(-12); }
+        let m = MOUNTS.lock().iter().find(|m| m.port == port).cloned()?;
+        let d = match fscore::room::arc(ServeDetached(m.clone(), fscore::fast::key_range_of_port(port))) { Ok(d) => d, Err(e) => return Some(e as isize) };
         {
             // Move MOUNTS -> DETACHED under one MOUNTS lock (dev_mounted takes MOUNTS then DETACHED): the device never looks free.
             let mut g = MOUNTS.lock();
-            let m = match g.iter().position(|m| m.port == port) { Some(i) => g.remove(i), None => return None };
-            let range = fscore::fast::key_range_of_port(port);
-            fscore::detach::register(Arc::new(ServeDetached(m, range)));
+            let i = g.iter().position(|x| Arc::ptr_eq(x, &m))?;
+            // Once out of the list only this thread knows the mount: a kill of the process lets it finish.
+            sched::ksync::must_finish_begin();
+            if held { fscore::detach::register(d.clone()); } else { fscore::detach::finalizing_begin(m.who()); }
+            g.remove(i);
         }
         // Path and /proc/mounts gone, but the fast-path table keeps serving open files and mappings until the final teardown.
         vfs_server::unregister_mount_keep_fast(target, port);
         if target != "/" { vfs::inotify_unmounted(target.as_bytes()); }
+        if !held { fscore::detach::Detached::finalize(d); fscore::detach::finalizing_end(m.who()); }
+        sched::ksync::must_finish_end();
         reap_detached(); // the last file may have closed in the meantime
         kmod_fs::adapter::reap_deferred();
         return Some(0);

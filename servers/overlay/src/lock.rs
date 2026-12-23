@@ -5,7 +5,8 @@
 //!
 //! Order (as Linux): `OvlFs::ren` (a rename between two directories), `Node::dirl` of directories (ancestor first), and last
 //! `Node::cpl`: that of a file, then that of a directory above it (a parent to copy up); who holds that of a directory takes no
-//! other lock.
+//! other lock. A change of an object in the upper layer (attributes, xattrs, a link, an open for writing) holds its `cpl` from the
+//! copy-up on (`OvlFs::with_upper`), so that the object cannot lose its name, and with it itself, in between.
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 
@@ -37,6 +38,15 @@ impl Waiting {
 
     pub(crate) fn killed(&self) -> bool { self.hook.get().map_or(false, |h| h.killed()) }
 
+    /// `Waits::critical`: what the thread has begun is finished also when it is killed.
+    pub(crate) fn critical(&self, on: bool) { if let Some(h) = self.hook.get() { h.critical(on); } }
+
+    /// Until the value is dropped a group kill leaves the calling thread to finish what it does (a count that must go down again).
+    pub(crate) fn finishing(&self) -> Finishing<'_> {
+        self.critical(true);
+        Finishing(self)
+    }
+
     /// Take `flag`. EINTR: the thread was killed while it waited.
     pub(crate) fn lock<'a>(&'a self, flag: &'a AtomicBool) -> R<Held<'a>> {
         let mut take = || flag.compare_exchange(false, true, SeqCst, SeqCst).is_ok();
@@ -52,6 +62,10 @@ impl Waiting {
         Ok(Held { w: self, flag })
     }
 }
+
+/// See [`Waiting::finishing`].
+pub(crate) struct Finishing<'a>(&'a Waiting);
+impl Drop for Finishing<'_> { fn drop(&mut self) { self.0.critical(false); } }
 
 /// A flag held; dropping it lets the next one in.
 pub(crate) struct Held<'a> { w: &'a Waiting, flag: &'a AtomicBool }

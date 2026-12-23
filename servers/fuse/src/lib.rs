@@ -153,9 +153,9 @@ impl fscore::fast::FastFs for FuseFast {
             _ => -9,
         }
     }
-    // A store through a mapping waits like a write(2) while the mount has its share of dirty pages.
-    fn page_mkwrite_sleeps(&self, port: u32, _ino: u64) -> bool { fscore::kstore::remote_store_waits(port) }
-    fn page_mkwrite_sleep(&self, port: u32, _ino: u64, _pgoff: u64) -> isize { fscore::kstore::remote_store_wait(port) }
+    // A store through a mapping waits like a write(2) while the mount has its share of dirty pages, and is refused on a read-only one.
+    fn page_mkwrite_sleeps(&self, port: u32, _ino: u64) -> bool { fscore::kstore::remote_store_asks(port) }
+    fn page_mkwrite_sleep(&self, port: u32, _ino: u64, _pgoff: u64) -> isize { fscore::kstore::remote_store(port) }
     /// A fault reads through the open handle the mapping holds (`hold_open`), with the faulting process's credentials.
     fn exec_read(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
         let Some(sv) = fscore::serve::get(port) else { return -9 };
@@ -313,6 +313,8 @@ impl Conn {
         self.queue(unique | 1, INTERRUPT, None, m)
     }
 }
+/// How long the end of a process waits for the answer to a request that is `Wait::sent`.
+const SENT_NS: u64 = 10_000_000_000;
 /// How long the write-back of a process that ends still waits for one answer, as long as the daemon answers anything at all.
 const EXIT_GRACE_NS: u64 = 1_000_000_000;
 
@@ -324,6 +326,8 @@ pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, how: &Wait) -> Re
     // The daemon was told about a signal (once is enough).
     let mut told = false;
     let start = kenv::monotonic_ns();
+    // When the process was first seen to end (`how.sent`).
+    let mut ending = 0;
     loop {
         if let Some(r) = take_reply(ci, gen, unique) { return r.map_err(Fail::from); }
         // Written pages: no signal, only the end of the process, and that after a moment. The answer is awaited by others.
@@ -334,6 +338,7 @@ pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, how: &Wait) -> Re
                 cn.stalled == cn.nreplies
             })
         });
+        if end && ending == 0 { ending = kenv::monotonic_ns(); }
         if end || !how.nosig && !how.quiet && !told && kenv::has_signal() {
             // The request leaves the queue here and is freed after the lock.
             let mut _unread = None;
@@ -345,6 +350,7 @@ pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, how: &Wait) -> Re
                 if cn.dead || cn.replies.iter().any(|r| r.0 == unique) { continue; }
                 let Some(i) = cn.inflight.iter().position(|e| e.unique == unique) else { return Err(Fail::from(-4)) };
                 let at = cn.pending.iter().position(|r| u64_at(r, 8) == unique);
+                let end = end && !(how.sent && at.is_none() && kenv::monotonic_ns() - ending < SENT_NS);
                 match at {
                     Some(k) if end && !how.keep => { _unread = cn.pending.remove(k); cn.inflight.remove(i); }
                     _ => {
@@ -640,21 +646,23 @@ fn give_back(fsx: Option<Arc<fs::FuseFs>>, reqs: Vec<Req>) {
 /// Parsed `mount(2)` data string.
 pub struct MountOpts { pub fd: i32, pub rootmode: u32, pub user_id: u32, pub group_id: u32, pub allow_other: bool, pub default_permissions: bool }
 
+/// As on Linux `fd`, `rootmode`, `user_id` and `group_id` have to be there.
 pub fn parse_opts(s: &str) -> Option<MountOpts> {
+    let mut there = [false; 3];
     let mut o = MountOpts { fd: -1, rootmode: 0o40000, user_id: 0, group_id: 0, allow_other: false, default_permissions: false };
     for kv in s.split(',') {
         let (k, v) = match kv.split_once('=') { Some((k, v)) => (k, v), None => (kv, "") };
         match k {
             "fd" => o.fd = v.parse().ok()?,
-            "rootmode" => o.rootmode = u32::from_str_radix(v, 8).ok()?,
-            "user_id" => o.user_id = v.parse().ok()?,
-            "group_id" => o.group_id = v.parse().ok()?,
+            "rootmode" => { o.rootmode = u32::from_str_radix(v, 8).ok()?; there[0] = true; }
+            "user_id" => { o.user_id = v.parse().ok()?; there[1] = true; }
+            "group_id" => { o.group_id = v.parse().ok()?; there[2] = true; }
             "allow_other" => o.allow_other = true,
             "default_permissions" => o.default_permissions = true,
             _ => {}
         }
     }
-    if o.fd < 0 { None } else { Some(o) }
+    if o.fd < 0 || there != [true; 3] { None } else { Some(o) }
 }
 
 /// Attach the daemon's device open `open_id` to a new mount (`prefix`, kernel `port`; the module
@@ -803,9 +811,9 @@ pub fn remount(port: u32, ro: bool) -> isize {
 #[derive(Clone, Copy)]
 pub struct Gone { ci: usize, open_id: u32, pub port: u32 }
 
-/// While it is there, a killed caller runs on: the mount has left the tree, the rest must follow.
+/// While it is there, a killed caller runs on: the mount has left the tree, the rest must follow. sync(2) waits for it.
 #[cfg(feature = "kernel")]
-pub struct Stay(#[allow(dead_code)] kenv::MustFinish);
+pub struct Stay(#[allow(dead_code)] fscore::detach::Finalizing, #[allow(dead_code)] kenv::MustFinish);
 
 /// umount(2) of the FUSE mount at `prefix`: takes it out of the tree. The caller runs [`Gone::finish`], for a lazy umount when no
 /// file is open or mapped any more; true: that has to wait for the daemon, so not in the calling task.
@@ -830,7 +838,8 @@ pub fn unmount(prefix: &str, lazy: bool) -> Result<(Gone, bool, Stay), i32> {
         if lazy { later = f.sync_fs(false) == Err(fscore::EAGAIN) || blk; }
         else if f.sync_fs(true) == Err(fscore::Errno(4)) { return Err(-4); }
     }
-    let stay = Stay(kenv::MustFinish::new());
+    let must = kenv::MustFinish::new();
+    let stay = Stay(gone.mark(), must);
     {
         let mut g = CONNS.lock();
         let Some(cn) = conn_g(&mut g, gone.ci, Some(gone.open_id)).filter(|c| c.live) else { return Err(-22) };
@@ -843,6 +852,8 @@ pub fn unmount(prefix: &str, lazy: bool) -> Result<(Gone, bool, Stay), i32> {
 
 #[cfg(feature = "kernel")]
 impl Gone {
+    /// The end of the mount is under way until this is dropped.
+    pub fn mark(&self) -> fscore::detach::Finalizing { fscore::detach::Finalizing::of(fscore::detach::Who::Port(self.port)) }
     /// Is a file open?
     pub fn used(&self) -> bool {
         let mut g = CONNS.lock();

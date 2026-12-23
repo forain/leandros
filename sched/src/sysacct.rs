@@ -84,11 +84,13 @@ pub(crate) fn enter(cpu: usize) {
 /// Syscall exit on `cpu`: charge the open segment, record the census row.
 #[inline]
 pub(crate) fn exit(cpu: usize, tgid: u32, nr: u32, ret: isize) {
-    let s = SEG_START[cpu].swap(0, Relaxed);
+    // Only this CPU writes these, and not from an interrupt: no locked instructions needed.
+    let s = SEG_START[cpu].load(Relaxed);
     if s == 0 { return; } // dispatched fresh (fork child) — nothing open
+    SEG_START[cpu].store(0, Relaxed);
     let t = now();
     let seg = t.saturating_sub(s);
-    PENDING[cpu].fetch_add(seg, Relaxed);
+    PENDING[cpu].store(PENDING[cpu].load(Relaxed) + seg, Relaxed);
     if !CENSUS.load(Relaxed) { return; }
     let total = SC_ACC[cpu].load(Relaxed) + seg;
     let wall = t.saturating_sub(SC_T0[cpu].load(Relaxed)).max(total);

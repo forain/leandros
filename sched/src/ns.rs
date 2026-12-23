@@ -393,9 +393,20 @@ pub fn new_mntns(owner_user: NsId) -> Result<NsRef, isize> {
 /// reference (dropped by the caller outside any lock).
 pub fn swap_mntns(n: NsRef) -> Result<NsRef, isize> {
     let pid = crate::current_pid();
+    let own = {
+        let paths = crate::RUN_QUEUE.lock().find_pid(pid).map(|t| (t.cwd.clone(), t.root.clone()));
+        paths.map(|p| (crate::own_fs_path(p.0), crate::own_fs_path(p.1)))
+    };
+    let _old; // freed outside RUN_QUEUE
     let mut rq = crate::RUN_QUEUE.lock();
     match rq.find_pid_mut(pid) {
         Some(t) => {
+            // (A thread that shares them may have changed them meanwhile: then they stay as they are.)
+            _old = match own {
+                Some((c, r)) if c == t.cwd && r == t.root => (core::mem::replace(&mut t.cwd, c), core::mem::replace(&mut t.root, r)),
+                Some(p) => p,
+                None => (None, None),
+            };
             t.fs_id = 0; // CLONE_NEWNS implies CLONE_FS: root and cwd belong to one namespace
             let o = core::mem::replace(&mut t.mntns, n);
             crate::fsctx::publish(t);

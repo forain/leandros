@@ -222,6 +222,40 @@ unsafe fn steps() -> bool {
     ok
 }
 
+unsafe fn set_tai(secs: i64) -> bool { let mut t = tx(ADJ_TAI); t[6] = secs; call(&mut t) >= 0 }
+
+/// An absolute sleep and an absolute timer on CLOCK_TAI end at their instant of that clock: with 37 seconds between TAI and
+/// UTC, when these seconds change during the wait, and when the wall clock is stepped.
+unsafe fn tai_waits() -> bool {
+    let _s = Saved::new();
+    let mut old = tx(0);
+    let mut ok = call(&mut old) >= 0 && set_tai(37);
+    let tai = || { let mut ts = core::mem::zeroed::<timespec>(); clock_gettime(CLOCK_TAI, &mut ts); ts_to_ns(&ts) };
+    // (waits for, what happens after 150 ms, ends after about): ms.
+    let wait = |ahead: i64, change: &dyn Fn() -> bool, end: i64| {
+        let t0 = now_ns();
+        let at = tai() + ahead * 1_000_000;
+        let kids = [posixtime::spawn_rt_waiter(0, CLOCK_TAI, at), posixtime::spawn_rt_waiter(2, CLOCK_TAI, at)];
+        sleep_ms(150);
+        let mut ok = change();
+        for k in kids {
+            if k <= 0 { ok = false; continue; }
+            let r = posixtime::reap_within(k, 5000);
+            let ms = (now_ns() - t0) / 1_000_000;
+            if r.is_none() { kill(k, 9); let mut st = 0; waitpid(k, &mut st, 0); }
+            if r != Some(0) || ms < end || ms > end + 2000 { print_kv(b"  tai wait ended after ms=\0", ms as u64); ok = false; }
+        }
+        ok
+    };
+    ok &= wait(400, &|| true, 400);
+    ok &= wait(60_000, &|| set_tai(137), 150);
+    ok &= wait(60_000, &|| step_realtime(100_000_000_000), 150);
+    ok &= step_realtime(-100_000_000_000);
+    // One second less: a second later.
+    ok &= wait(400, &|| set_tai(136), 1400);
+    ok & set_tai(old[20] as i32 as i64)
+}
+
 extern "C" { fn setresuid(r: u32, e: u32, s: u32) -> c_int; fn geteuid() -> u32; }
 
 pub unsafe fn all() -> i32 {
@@ -234,5 +268,6 @@ pub unsafe fn all() -> i32 {
     if !report(b"adjtimex_sleeps\0", sleeps()) { f += 1; }
     if !report(b"adjtimex_slews\0", slews()) { f += 1; }
     if !report(b"adjtimex_steps\0", steps()) { f += 1; }
+    if !report(b"adjtimex_tai_waits\0", tai_waits()) { f += 1; }
     f
 }

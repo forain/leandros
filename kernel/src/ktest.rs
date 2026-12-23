@@ -2941,6 +2941,18 @@ fn t_kva() -> T {
         let q = mm::buddy::alloc(0).unwrap();
         kva::free_frames(q, 0, kva::buddy_free);
         t.check(kva::parked_frames() == base_parked, "free_frames frees at once when acked");
+        // An unmap that nobody waited for is over once the CPUs have answered: frees after that neither join it nor leave it there.
+        let p = mm::buddy::alloc(0).unwrap();
+        kva::set_force_unacked(true);
+        let ok = kva::vmap(&[p as u64], CacheMode::WriteBack).map_or(false, |v| kva::unmap_and_free(v, &[(p, 0)]));
+        kva::set_force_unacked(false);
+        t.check(ok, "unmap to park, then no drain");
+        for _ in 0..200 {
+            kva::free_frames(mm::buddy::alloc(0).unwrap(), 0, kva::buddy_free);
+            if kva::parked_frames() <= base_parked { break; }
+            kthread::udelay(1000);
+        }
+        t.check(kva::parked_frames() <= base_parked, &format!("free_frames releases an unmap that is acknowledged by now ({} -> {})", base_parked, kva::parked_frames()));
     }
     // The newest parked entry stays the last one through drains: frames handed over later are attached to it, and
     // its flush began after all others.
@@ -3739,8 +3751,8 @@ fn kmodkapi_k2b(t: &mut T) {
             t.check(held, "k2b: free_pinned reports a still-held page");
             t.check(left == 1 && kept, &format!("k2b: free_pinned dropped our ref and kept the held page (ref {}, kept {})", left, kept));
             t.check(half, &format!("k2b: free_pinned freed the unheld page ({} rounds)", round + 1));
-            t.check(whole, &format!("k2b: last holder frees the held page ({} rounds)", round + 1));
-            t.check(!q_held && single, "k2b: free_pinned on an unshared block frees it whole");
+            t.check(whole, &format!("k2b: last holder frees the held page ({} rounds, {} unmaps unfinished)", round + 1, mm::kva::parked()));
+            t.check(!q_held && single, &format!("k2b: free_pinned on an unshared block frees it whole ({} rounds, {} unmaps unfinished)", round + 1, mm::kva::parked()));
             break;
         }
     }
