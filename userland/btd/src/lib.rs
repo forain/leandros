@@ -36,6 +36,8 @@ pub mod sys {
     pub const EAGAIN: i32 = 11;
     pub const EINTR: i32 = 4;
     pub const EEXIST: i32 = 17;
+    pub const ENOENT: i32 = 2;
+    pub const EINVAL: i32 = 22;
     const AF_UNIX: usize = 1;
     const SOCK_STREAM: usize = 1;
     const SOCK_CLOEXEC: usize = 0o2000000;

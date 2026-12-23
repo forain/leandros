@@ -18,6 +18,7 @@ extern crate alloc;
 #[macro_use]
 extern crate btd;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use bt_host::api::{op, status, FrameBuf, Msg, OutQueue};
 use bt_host::hci;
@@ -50,32 +51,104 @@ unsafe fn arg(argv: *const *const u8, i: isize) -> &'static [u8] {
     core::slice::from_raw_parts(p, n + 1) // keeps the NUL
 }
 
-/// The file's text, empty when there is none.
-fn load(path: &[u8]) -> alloc::string::String {
-    let Ok(fd) = sys::open(path, sys::O_RDONLY | sys::O_CLOEXEC, 0) else { return Default::default() };
-    let mut v = Vec::new();
-    let mut b = [0u8; 1024];
-    while let Ok(n) = sys::read(fd, &mut b) { if n == 0 { break; } v.extend_from_slice(&b[..n]); }
-    sys::close(fd);
-    alloc::string::String::from_utf8_lossy(&v).into_owned()
+/// How long after a failed save the next try comes.
+const SAVE_RETRY_MS: u64 = 10_000;
+
+/// A small text file, always replaced as a whole.
+struct Store {
+    path: Vec<u8>,
+    tmp: Vec<u8>,
+    dir: Vec<u8>,
+    /// Its name in messages.
+    what: &'static str,
+    /// Could not be read whole: writing would lose what we have not seen.
+    unread: bool,
+    /// Text that is not on disk yet, and when to try again.
+    pending: Option<String>,
+    retry_at: u64,
 }
 
-/// Replaces `path` with `text` through `tmp`. `what` names it in messages.
-fn save(path: &[u8], tmp: &[u8], text: &str, what: &str) {
-    let fd = match sys::open(tmp, sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC | sys::O_CLOEXEC, 0o600) {
-        Ok(fd) => fd,
-        Err(e) => return eprintln!("[btd] cannot write {}: errno {}", what, e),
-    };
-    let mut b = text.as_bytes();
-    while !b.is_empty() { match sys::write(fd, b) { Ok(n) if n > 0 => b = &b[n..], _ => break } }
-    let whole = b.is_empty() && sys::fsync(fd).is_ok();
-    sys::close(fd);
-    if !whole {
-        // The file in place still holds the previous set of keys.
-        sys::unlink(tmp);
-        return eprintln!("[btd] cannot write {}: disk full or I/O error, keeping the old file", what);
+impl Store {
+    /// `path` ends with a NUL.
+    fn new(path: &[u8], what: &'static str) -> Store {
+        let name = &path[..path.len() - 1];
+        let mut tmp = name.to_vec();
+        tmp.extend_from_slice(b".tmp\0");
+        let mut dir = match name.iter().rposition(|&c| c == b'/') {
+            Some(0) => b"/".to_vec(),
+            Some(k) => name[..k].to_vec(),
+            None => b".".to_vec(),
+        };
+        dir.push(0);
+        Store { path: path.to_vec(), tmp, dir, what, unread: false, pending: None, retry_at: 0 }
     }
-    if let Err(e) = sys::rename(tmp, path) { eprintln!("[btd] cannot store {}: errno {}", what, e); }
+
+    /// The text, empty when there is no file. After a read error: the whole
+    /// lines that could be read, and the file is left alone from then on.
+    fn load(&mut self) -> String {
+        let mut v = Vec::new();
+        let err = match sys::open(&self.path, sys::O_RDONLY | sys::O_CLOEXEC, 0) {
+            Err(sys::ENOENT) => None,
+            Err(e) => Some(e),
+            Ok(fd) => {
+                let mut b = [0u8; 1024];
+                let r = loop {
+                    match sys::read(fd, &mut b) {
+                        Ok(0) => break None,
+                        Ok(n) => v.extend_from_slice(&b[..n]),
+                        Err(sys::EINTR) => {}
+                        Err(e) => break Some(e),
+                    }
+                };
+                sys::close(fd);
+                r
+            }
+        };
+        if let Some(e) = err {
+            self.unread = true;
+            v.truncate(v.iter().rposition(|&c| c == b'\n').map_or(0, |k| k + 1));
+            eprintln!("[btd] cannot read {}: errno {}; changes are not saved until btd starts again", self.what, e);
+        }
+        String::from_utf8_lossy(&v).into_owned()
+    }
+
+    fn save(&mut self, text: String) {
+        if self.unread { return eprintln!("[btd] {} not saved: the file could not be read", self.what); }
+        self.pending = Some(text);
+        self.retry_at = 0;
+    }
+
+    /// Writes what is pending, when it is time.
+    fn tick(&mut self, now: u64) {
+        if now < self.retry_at { return; }
+        let Some(text) = self.pending.take() else { return };
+        if let Err(e) = self.write(text.as_bytes()) {
+            eprintln!("[btd] cannot save {}: errno {}, trying again in {} s", self.what, e, SAVE_RETRY_MS / 1000);
+            self.pending = Some(text);
+            self.retry_at = now + SAVE_RETRY_MS;
+        }
+    }
+
+    fn write(&self, mut b: &[u8]) -> Result<(), i32> {
+        let fd = sys::open(&self.tmp, sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC | sys::O_CLOEXEC, 0o600)?;
+        let r = loop {
+            if b.is_empty() { break sys::fsync(fd); }
+            match sys::write(fd, b) {
+                Ok(0) => break Err(5), // EIO
+                Ok(n) => b = &b[n..],
+                Err(sys::EINTR) => {}
+                Err(e) => break Err(e),
+            }
+        };
+        sys::close(fd);
+        // Until the rename the file in place holds the previous text.
+        if let Err(e) = r.and_then(|_| sys::rename(&self.tmp, &self.path)) { sys::unlink(&self.tmp); return Err(e); }
+        // The new name has to reach the disk too.
+        let d = sys::open(&self.dir, sys::O_RDONLY | sys::O_CLOEXEC, 0)?;
+        let r = sys::fsync(d);
+        sys::close(d);
+        match r { Err(sys::EINVAL) => Ok(()), r => r } // the file system has no such thing
+    }
 }
 
 /// Writes one H4 packet; waits for POLLOUT on EAGAIN.
@@ -157,14 +230,11 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         i += 1;
     }
     let shown = core::str::from_utf8(&dev_path[..dev_path.len() - 1]).unwrap_or("?");
-    let mut keys_tmp = keys[..keys.len() - 1].to_vec();
-    keys_tmp.extend_from_slice(b".tmp\0");
     // Beside the keys: a test's key file brings its own settings.
     let mut settings = keys[..keys.len() - 1].to_vec();
     settings.extend_from_slice(b".settings\0");
     if keys == btd::KEYS_PATH { settings = btd::SETTINGS_PATH.to_vec(); }
-    let mut settings_tmp = settings[..settings.len() - 1].to_vec();
-    settings_tmp.extend_from_slice(b".tmp\0");
+    let (mut key_file, mut settings_file) = (Store::new(keys, "link keys"), Store::new(&settings, "settings"));
     let opened = match dev_fd { Some(fd) => Ok(fd), None => sys::open(dev_path, sys::O_RDWR | sys::O_NONBLOCK | sys::O_CLOEXEC, 0) };
     let dev = match opened {
         Ok(fd) => { sys::set_nonblock(fd); fd }
@@ -202,7 +272,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         None => eprintln!("[btd] controller {} open, initialising", shown),
     }
 
-    let mut host = Host::with_settings(name, KeyStore::parse(&load(keys)), Settings::parse(&load(&settings)), sys::now_ms());
+    let mut host = Host::with_settings(name, KeyStore::parse(&key_file.load()), Settings::parse(&settings_file.load()), sys::now_ms());
     if let Some(v) = idle_ms { host.idle_ms = v; }
     if let Some(v) = grace_ms { host.incoming_grace_ms = v; }
     host.trace = trace;
@@ -217,8 +287,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         while let Some(p) = host.take_out() {
             if !write_pkt(dev, &p) { return 1; }
         }
-        if let Some(text) = host.take_keys_dirty() { save(keys, &keys_tmp, &text, "link keys"); }
-        if let Some(text) = host.take_settings_dirty() { save(&settings, &settings_tmp, &text, "settings"); }
+        if let Some(text) = host.take_keys_dirty() { key_file.save(text); }
+        if let Some(text) = host.take_settings_dirty() { settings_file.save(text); }
+        for f in [&mut key_file, &mut settings_file] { f.tick(sys::now_ms()); }
         deliver(&mut host, &mut clients);
         for c in clients.iter_mut().filter(|c| !c.dead) {
             let fd = c.fd;
@@ -238,7 +309,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         fds.push(PollFd { fd: lfd, events: POLLIN, revents: 0 });
         for c in &clients { fds.push(PollFd { fd: c.fd, events: if c.out.is_empty() { POLLIN } else { POLLIN | POLLOUT }, revents: 0 }); }
         // Timers matter only while something is in flight; idle btd sleeps without wakeups.
-        let timeout = if host.busy() { 100 } else { -1 };
+        let unsaved = key_file.pending.is_some() || settings_file.pending.is_some();
+        let timeout = if host.busy() { 100 } else if unsaved { 1000 } else { -1 };
         let _ = sys::poll(&mut fds, timeout);
         host.tick(sys::now_ms());
 
