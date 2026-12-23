@@ -584,7 +584,7 @@ static int t_cg_open_rights(void)
         ro = open(CGR "/cgt_r/in/cgroup.procs", O_RDONLY);
         snprintf(q, sizeof q, "/proc/self/fd/%d", ro);
         CHECK_EXIT(7, wr(q, "0") == 0);
-        CHECK_EXIT(8, cg_of(getpid(), b, sizeof b) == 0 && !strcmp(b, "0::/cgt_r/in\n"));
+        CHECK_EXIT(8, cg_of(getpid(), b, sizeof b) > 0 && !strcmp(b, "0::/cgt_r/in\n"));
         CHECK_EXIT(9, wr(CGR "/cgt_r/cgroup.procs", "0") == 0);
         CHECK_EXIT(10, seteuid(0) == 0 && rmdir_retry(CGR "/cgt_r/in") == 0);
         if (unshare(CLONE_NEWNS) != 0) _exit(77);
