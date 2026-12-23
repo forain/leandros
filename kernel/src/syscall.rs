@@ -17114,9 +17114,8 @@ fn fd_ns_path(mns: sched::ns::NsId, at: &FdPlace, below: &[u8]) -> Option<Vec<u8
     Some(p)
 }
 
-/// The backing path of `fd` when the caller is in a mount namespace and the
-/// descriptor's object has no name there (opened before a pivot_root or in
-/// another namespace). Such a descriptor still refers to its object, so
+/// The backing path of `fd` when the descriptor's object has no name in the caller's mount namespace (opened before a
+/// pivot_root or in another namespace) or lies outside its chroot. Such a descriptor still refers to its object, so
 /// relative lookups go below its backing path; that path is never spelled
 /// into the namespace tree, where it could name a different file.
 fn fd_hidden_host(mns: sched::ns::NsId, at: &FdPlace) -> Option<Vec<u8>> {
@@ -17126,6 +17125,11 @@ fn fd_hidden_host(mns: sched::ns::NsId, at: &FdPlace) -> Option<Vec<u8>> {
         // hidden fd.
         if at.name_in_mount().is_some() { return None; }
         if at.mnt.map_or(false, |m| m.0 == u16::MAX && vfs::mnt_rec_flags(m) & vfs::alias::ENFORCED != 0) { return at.host.clone(); }
+        // Outside the caller's chroot: no path the caller can spell leads there.
+        let root = sched::current_root_arc().filter(|r| r.len() > 1)?;
+        let host = at.host.as_deref()?;
+        let name = vfs::alias::reverse(host, Some(&*root)).or_else(|| if vfs::mnt::is_sb_path(host) { vfs::alias::reverse(host, None) } else { None });
+        if !vfs::alias::under(name.as_deref().unwrap_or(host), &root) { return at.host.clone(); }
         return None;
     }
     let host = at.host.clone()?;
@@ -17274,7 +17278,8 @@ fn tree_below(rel: &[u8], at: &FdPlace) -> Option<Result<Next, isize>> {
 /// (A task and a descriptor of namespace 0; else [`outside_below`].)
 fn hidden_below(mut host: Vec<u8>, rel: &[u8], at: &FdPlace) -> Result<Next, isize> {
     let rel = match rel.iter().position(|&b| b == 0) { Some(n) => &rel[..n], None => rel };
-    if sched::current_mntns() != 0 || at.mnt.map_or(false, |(n, _, _)| n != 0 && n != u16::MAX) { return outside_below(&host, rel, at); }
+    if sched::current_mntns() != 0 || sched::current_root_arc().map_or(false, |r| r.len() > 1)
+        || at.mnt.map_or(false, |(n, _, _)| n != 0 && n != u16::MAX) { return outside_below(&host, rel, at); }
     let base = host.len();
     for comp in rel.split(|&b| b == b'/') {
         if comp.is_empty() || comp == b"." { continue; }
