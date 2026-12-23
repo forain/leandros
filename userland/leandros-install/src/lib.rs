@@ -14,6 +14,7 @@ pub mod dev;
 #[path = "../../espctl/src/disks.rs"]
 pub mod disks;
 
+pub mod contents;
 pub mod copy;
 pub mod dualboot;
 pub mod esp;

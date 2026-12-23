@@ -112,16 +112,28 @@ pub struct OtherDisk {
 #[derive(Debug, PartialEq)]
 pub enum Erase { Fine(String), Ask(String) }
 
-/// No valid GPT (`why`) on the disk to erase; `sector0`: its first sector. A Windows that starts the old way (BIOS) keeps its
-/// boot partition on such a disk and may itself be on another one, so only a disk without any partition table is fine.
-pub fn erase_without_gpt(sector0: Result<&[u8], String>, why: &str) -> Erase {
+/// The disk to erase has no GPT that counts: `sector0` is its first sector, `gpt` why the GPT cannot be read, None when there is
+/// a valid one. A Windows that starts the old way (BIOS) keeps its boot partition on a disk with an MBR and may itself be on
+/// another disk, so only a disk without a partition table is fine; `whole`: what fills such a disk. None: a proper GPT disk.
+pub fn erase_by_sector0(sector0: Result<&[u8], String>, gpt: Option<&str>, whole: Option<&str>) -> Option<Erase> {
     let what = match sector0 {
-        Ok(s) if s.get(510..512) != Some(&[0x55, 0xAA]) => return Erase::Fine("no Windows starts from this disk: it has no partition table".into()),
-        Ok(s) if (0..4).any(|i| s[446 + 16 * i + 4] == 0xEE) => format!("its partition table is damaged: {why}"),
-        Ok(_) => "it has an MBR and no GPT, and may hold the boot partition of a Windows that starts through the BIOS".into(),
+        Ok(s) if s.get(510..512) != Some(&[0x55, 0xAA]) => match (gpt, whole) {
+            (None, _) => "it has a GPT, but not the first sector that belongs to one".to_string(),
+            (_, Some(k)) if k.starts_with("NTFS") || k.starts_with("BitLocker") => format!("it has no partition table, but {k} on the whole disk"),
+            (_, Some(k)) => return Some(Erase::Fine(format!("no Windows starts from this disk: it has no partition table, but {k} on the whole disk"))),
+            (_, None) => return Some(Erase::Fine("no Windows starts from this disk: it has no partition table".into())),
+        },
+        Ok(s) => {
+            let types: Vec<u8> = crate::contents::mbr_entries(s).iter().map(|e| e.1).collect();
+            match gpt {
+                None if types == [0xEE] => return None,
+                Some(why) if types.contains(&0xEE) => format!("its partition table is damaged: {why}"),
+                _ => "its first sector has an MBR that is not just the guard of a GPT, and may start a Windows through the BIOS".into(),
+            }
+        }
         Err(e) => format!("it cannot be read: {e}"),
     };
-    Erase::Ask(format!("cannot tell whether a Windows on another disk starts from this one ({what}); that Windows would not start any more"))
+    Some(Erase::Ask(format!("cannot tell whether a Windows on another disk starts from this one ({what}); that Windows would not start any more")))
 }
 
 /// Which Windows on another disk will not start any more when the disk `target` is erased, because the ESP that starts it is
@@ -316,16 +328,26 @@ mod tests {
     }
 
     #[test]
-    fn erasing_a_disk_without_gpt() {
+    fn erasing_a_disk_by_its_first_sector() {
         let mut s = [0u8; 512];
-        assert!(matches!(erase_without_gpt(Ok(&s), "x"), Erase::Fine(_)));
-        let asks = |s: Result<&[u8], String>, want: &str| matches!(erase_without_gpt(s, "bad CRC"), Erase::Ask(m) if m.contains("cannot tell") && m.contains(want));
+        let bad = Some("bad CRC");
+        let fine = |r| matches!(r, Some(Erase::Fine(_)));
+        let asks = |r: Option<Erase>, want: &str| matches!(&r, Some(Erase::Ask(m)) if m.contains("cannot tell") && m.contains(want)) || panic!("{r:?}");
+        assert!(fine(erase_by_sector0(Ok(&s), bad, None)));
+        assert!(matches!(erase_by_sector0(Ok(&s), bad, Some("LVM")), Some(Erase::Fine(m)) if m.contains("LVM")));
+        assert!(asks(erase_by_sector0(Ok(&s), bad, Some("NTFS")), "NTFS"));
+        assert!(asks(erase_by_sector0(Ok(&s), None, None), "first sector"));
         s[510..].copy_from_slice(&[0x55, 0xAA]);
         s[446 + 4] = 7;
-        assert!(asks(Ok(&s), "BIOS"));
-        s[446 + 4] = 0xEE;
-        assert!(asks(Ok(&s), "bad CRC"));
-        assert!(asks(Err("read error".into()), "read error"));
+        assert!(asks(erase_by_sector0(Ok(&s), bad, None), "BIOS"));
+        // An old GPT that is still valid says nothing about a disk that was given an MBR later.
+        assert!(asks(erase_by_sector0(Ok(&s), None, None), "BIOS"));
+        s[446 + 16 + 4] = 0xEE;
+        assert!(asks(erase_by_sector0(Ok(&s), None, None), "BIOS"));
+        s[446 + 4] = 0;
+        assert_eq!(erase_by_sector0(Ok(&s), None, None), None);
+        assert!(asks(erase_by_sector0(Ok(&s), bad, None), "bad CRC"));
+        assert!(asks(erase_by_sector0(Err("read error".into()), bad, None), "read error"));
     }
 
     #[test]

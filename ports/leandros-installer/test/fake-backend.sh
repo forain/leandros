@@ -94,6 +94,7 @@ install)
     echo '{"ev":"done","target":"/dev/nvme0n1","root_partuuid":"00000000-1111-2222-3333-444444444444","disk_guid":"aaaa","root_sha256":"bbbb","boot_partuuid":"cc","backup_dir":"/home/dualboot-backup/bk-1"}'
     ;;
   *)
+    echo '{"ev":"info","msg":"/dev/vda will be erased; on it now: GPT, 1 partition(s): p1 NTFS, 40 GiB"}'
     case " $* " in
     *" --erase-windows-boot "*) gate W2 Windows pass "accepted: a Windows on sdb p2 will not start any more" ;;
     *) if [ -n "$FAKE_WINDOWS" ]; then

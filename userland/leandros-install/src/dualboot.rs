@@ -159,24 +159,31 @@ fn windows_state(disk: &mut File, g: &Gpt, target: &str) -> crate::windows::Verd
     crate::windows::verdict((target.trim_start_matches("/dev/"), &crate::windows::check(disk, g)), boots, &others)
 }
 
-/// W2, before the whole disk `target` is erased: does its EFI partition start a Windows that is on another disk? Then the
-/// person has to agree, with `--erase-windows-boot` or at the terminal.
+/// Before the whole disk `target` is erased: say what is on it, then gate W2. Does its EFI partition start a Windows that is on
+/// another disk? Then the person has to agree, with `--erase-windows-boot` or at the terminal.
 pub fn erase_gate(o: &Opts, target: &str, out: &Out) -> Result<(), String> {
     use crate::windows::{self, Erase, OtherDisk};
+    out.info(&format!("{target} will be erased; on it now: {}", match File::open(target) {
+        Ok(mut f) => { let (ss, n) = (lbs(&f), f.seek(SeekFrom::End(0)).unwrap_or(0)); crate::contents::describe(&mut f, ss, n) }
+        Err(e) => format!("it cannot be read ({e})"),
+    }));
     let mut gate = Gate { out, failed: Vec::new() };
-    let found = match read_gpt(target) {
-        Ok((mut disk, g)) => {
+    let table = read_gpt(target);
+    let start = File::open(target).map_err(|e| e.to_string()).and_then(|mut f| {
+        let n = f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+        crate::contents::head(&mut f, 0, n).map_err(|e| e.to_string())
+    });
+    let whole = start.as_ref().ok().and_then(|h| crate::contents::kind(h));
+    let found = match (windows::erase_by_sector0(start.as_deref().map_err(|e| e.clone()), table.as_ref().err().map(|e| e.as_str()), whole), table) {
+        (Some(e), _) => e,
+        (None, Err(e)) => return Err(e), // not reached: that is an answer above
+        (None, Ok((mut disk, g))) => {
             let boots = starts_windows(target, &g);
             let others: Vec<OtherDisk> = if boots == Ok(false) { Vec::new() } else { other_disks(target).into_iter().map(|(name, size)| {
                 let starts_itself = read_gpt(&crate::disks::node(&name)).is_ok_and(|(_, g)| starts_windows(&crate::disks::node(&name), &g) == Ok(true));
                 OtherDisk { check: check_disk(&name, size), name, starts_itself }
             }).collect() };
             windows::lost_by_erasing(&windows::check(&mut disk, &g), boots, &others)
-        }
-        Err(why) => {
-            let mut s0 = [0u8; 4096]; // whole sectors of either size
-            let r = File::open(target).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut s0)).map_err(|e| e.to_string());
-            windows::erase_without_gpt(r.map(|_| &s0[..]), &why)
         }
     };
     let m = match found { Erase::Ask(m) => m, Erase::Fine(m) => { gate.na("W2", "Windows", &m); return Ok(()) } };

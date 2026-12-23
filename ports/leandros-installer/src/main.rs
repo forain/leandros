@@ -742,6 +742,9 @@ impl Application for App {
                 match self.mode {
                     Mode::Erase => {
                         col = col.push(widget::text::title3(format!("ALL DATA ON {} WILL BE ERASED", d.dev)));
+                        if !self.note.is_empty() {
+                            col = col.push(widget::text::body(self.note.clone())); // what is on it
+                        }
                         if self.windows || self.needs_windows() {
                             if let Some(g) = self.gates.iter().find(|g| g.0 == "W2") {
                                 col = col.push(widget::text::body(g.3.replace(" (--erase-windows-boot accepts that)", "")));

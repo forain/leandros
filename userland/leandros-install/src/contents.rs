@@ -1,0 +1,123 @@
+//! What a disk holds, in one line: said before a whole disk is erased.
+use std::io::{Read, Seek, SeekFrom};
+
+use crate::gpt::Gpt;
+
+/// The first bytes that [`kind`] looks at: the Btrfs superblock is the last thing in them.
+const HEAD: usize = 0x11000;
+/// Partitions named in the line.
+const MOST: usize = 12;
+
+/// The first `HEAD` bytes of the `len` bytes at `base`; zeros follow when there are fewer.
+pub fn head<F: Read + Seek>(f: &mut F, base: u64, len: u64) -> std::io::Result<Vec<u8>> {
+    let mut v = vec![0u8; len.min(HEAD as u64) as usize];
+    f.seek(SeekFrom::Start(base))?;
+    f.read_exact(&mut v)?;
+    v.resize(HEAD, 0);
+    Ok(v)
+}
+
+/// File system, or container of one, by its signature.
+pub fn kind(h: &[u8]) -> Option<&'static str> {
+    let at = |o: usize, m: &[u8]| h.get(o..o + m.len()) == Some(m);
+    Some(match () {
+        _ if at(0, b"LUKS\xba\xbe") => "LUKS (encrypted)",
+        _ if (0..4).any(|s| at(s * 512, b"LABELONE")) => "LVM",
+        _ if at(4096, &[0xfc, 0x4e, 0x2b, 0xa9]) || at(0, &[0xfc, 0x4e, 0x2b, 0xa9]) => "Linux RAID",
+        _ if at(0, b"XFSB") => "XFS",
+        _ if at(3, b"NTFS    ") => "NTFS",
+        _ if at(3, b"-FVE-FS-") => "BitLocker (encrypted)",
+        _ if at(3, b"EXFAT   ") => "exFAT",
+        _ if at(1024 + 56, &[0x53, 0xef]) => "ext2/3/4",
+        _ if at(1024, &[0x10, 0x20, 0xf5, 0xf2]) => "F2FS",
+        _ if at(0x10040, b"_BHRfS_M") => "Btrfs",
+        _ if at(4086, b"SWAPSPACE2") => "swap",
+        _ if at(510, &[0x55, 0xaa]) && (at(82, b"FAT32   ") || at(54, b"FAT1")) => "FAT",
+        _ => return None,
+    })
+}
+
+/// The four entries of an MBR: (number, type, first sector, sectors), empty ones left out.
+pub fn mbr_entries(s0: &[u8]) -> Vec<(usize, u8, u32, u32)> {
+    let le = |o: usize| u32::from_le_bytes(s0[o..o + 4].try_into().unwrap());
+    (0..4).map(|i| 446 + 16 * i).enumerate().filter(|&(_, o)| s0[o + 4] != 0).map(|(i, o)| (i + 1, s0[o + 4], le(o + 8), le(o + 12))).collect()
+}
+
+fn size_text(b: u64) -> String {
+    match b { b if b >= 1 << 30 => format!("{} GiB", b >> 30), b if b >= 1 << 20 => format!("{} MiB", b >> 20), b => format!("{} KiB", b >> 10) }
+}
+
+fn part<F: Read + Seek>(f: &mut F, size: u64, no: usize, name: &str, first: u64, len: u64) -> String {
+    let k = match head(f, first, len.min(size.saturating_sub(first))) { Ok(h) => kind(&h).unwrap_or("no known file system"), Err(_) => "cannot be read" };
+    let name: String = name.chars().filter(|c| !c.is_control()).collect();
+    let name = if name.is_empty() { name } else { format!(" \"{name}\"") };
+    format!("p{no}{name} {k}, {}", size_text(len))
+}
+
+/// One line on what is on the disk: kind of table, partitions, their file systems and sizes.
+pub fn describe<F: Read + Seek>(f: &mut F, ss: u64, size: u64) -> String {
+    let h = match head(f, 0, size) { Ok(h) => h, Err(e) => return format!("it cannot be read ({e})") };
+    let mbr = if h[510..512] == [0x55, 0xaa] { mbr_entries(&h) } else { Vec::new() };
+    let (table, all, l) = if !mbr.is_empty() && mbr.iter().all(|e| e.1 != 0xee) {
+        // A FAT or NTFS boot sector ends like an MBR, with code where the entries would be.
+        if let Some(k) = kind(&h) { return format!("no partition table, {k} on the whole disk ({})", size_text(size)); }
+        let l = mbr.iter().map(|&(no, t, first, n)| match t {
+            5 | 0xf | 0x85 => format!("p{no} extended, {}", size_text(n as u64 * ss)),
+            _ => part(f, size, no, "", first as u64 * ss, n as u64 * ss),
+        }).collect();
+        ("MBR", mbr.len(), l)
+    } else {
+        match Gpt::read(f, ss, size / ss) {
+            Ok(g) => {
+                let u = g.used();
+                let l: Vec<_> = u.iter().take(MOST).map(|(i, e)| part(f, size, i + 1, &e.name, e.first * ss, (e.last - e.first + 1) * ss)).collect();
+                ("GPT", u.len(), l)
+            }
+            Err(_) if !mbr.is_empty() => return format!("a damaged GPT ({})", size_text(size)),
+            Err(_) => return match kind(&h) {
+                Some(k) => format!("no partition table, {k} on the whole disk ({})", size_text(size)),
+                None => format!("no partition table and no known file system ({})", size_text(size)),
+            },
+        }
+    };
+    let more = if all > l.len() { format!("; and {} more", all - l.len()) } else { String::new() };
+    format!("{table}, {all} partition(s){}{}{more}", if l.is_empty() { "" } else { ": " }, l.join("; "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn put(d: &mut [u8], o: usize, b: &[u8]) { d[o..o + b.len()].copy_from_slice(b); }
+
+    #[test]
+    fn whole_disks_without_a_table() {
+        for (o, m, want) in [(0, &b"LUKS\xba\xbe"[..], "LUKS"), (512, b"LABELONE", "LVM"), (0, b"XFSB", "XFS"), (3, b"NTFS    ", "NTFS"),
+                             (1080, &[0x53, 0xef], "ext"), (0x10040, b"_BHRfS_M", "Btrfs"), (3, b"-FVE-FS-", "BitLocker")] {
+            let mut d = vec![0u8; 1 << 20];
+            put(&mut d, o, m);
+            let t = describe(&mut Cursor::new(&d), 512, 1 << 20);
+            assert!(t.starts_with("no partition table") && t.contains(want), "{t}");
+        }
+        let d = vec![0u8; 1 << 20];
+        assert!(describe(&mut Cursor::new(&d), 512, 1 << 20).contains("no known file system"));
+        assert!(describe(&mut Cursor::new(&d[..100]), 512, 1 << 20).contains("cannot be read"));
+    }
+
+    #[test]
+    fn partitions_of_an_mbr() {
+        let mut d = vec![0u8; 4 << 20];
+        put(&mut d, 510, &[0x55, 0xaa]);
+        for (i, t, first, n) in [(0usize, 7u8, 2048u32, 2048u32), (2, 5, 4096, 4096)] {
+            let o = 446 + 16 * i;
+            d[o + 4] = t;
+            put(&mut d, o + 8, &first.to_le_bytes());
+            put(&mut d, o + 12, &n.to_le_bytes());
+        }
+        put(&mut d, (1 << 20) + 3, b"NTFS    ");
+        let t = describe(&mut Cursor::new(&d), 512, 4 << 20);
+        assert_eq!(t, "MBR, 2 partition(s): p1 NTFS, 1 MiB; p3 extended, 2 MiB");
+        assert_eq!(mbr_entries(&d).len(), 2);
+    }
+}
