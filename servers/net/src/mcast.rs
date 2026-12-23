@@ -75,7 +75,13 @@ pub(crate) fn set_all(ofd: u32, on: bool) {
 
 pub(crate) fn all(ofd: u32) -> bool { !NOALL.lock().contains(&ofd) }
 
-fn memb_add(ofd: u32, group: G) { MEMB.lock().entry(ofd).or_default().push(group); }
+/// Room for one more element in `ofd`'s list, so that the push after it cannot fail.
+fn room<T>(m: &mut alloc::collections::BTreeMap<u32, alloc::vec::Vec<T>>, ofd: u32) -> Result<(), i32> {
+    let v = m.entry(ofd).or_default();
+    if v.try_reserve(1).is_ok() { return Ok(()); }
+    if v.is_empty() { m.remove(&ofd); }
+    Err(-105) // ENOBUFS
+}
 
 fn memb_del(ofd: u32, group: G) {
     let mut m = MEMB.lock();
@@ -172,12 +178,18 @@ pub(crate) fn source(ns: u16, ofd: u32, op: SrcOp, group: G, addr: [u8; 4], ifin
     let member = g.get(&ofd).map_or(false, |m| m.contains(&(group, sid)));
     if !member {
         if !matches!(op, SrcOp::Add) { return Err(EINVAL); }
-        join_locked(&mut g, ofd, group, sid)?;
+        room(&mut FILTERS.lock(), ofd)?;
+        if let Err(e) = join_locked(&mut g, ofd, group, sid) {
+            let mut fl = FILTERS.lock();
+            if fl.get(&ofd).is_some_and(|v| v.is_empty()) { fl.remove(&ofd); }
+            return Err(e);
+        }
         FILTERS.lock().entry(ofd).or_default().push(Filter { group, sid, include: true, srcs: alloc::vec![src] });
         note(&g, sid, group);
         return Ok(());
     }
     let mut fl = FILTERS.lock();
+    room(&mut fl, ofd)?;
     let list = fl.entry(ofd).or_default();
     let pos = list.iter().position(|x| x.group == group && x.sid == sid);
     // Block/unblock work on the exclude list, add/drop on the include list.
@@ -198,6 +210,7 @@ pub(crate) fn source(ns: u16, ofd: u32, op: SrcOp, group: G, addr: [u8; 4], ifin
                 SrcOp::Add | SrcOp::Block => {
                     if at.is_some() { return Err(EADDRINUSE); }
                     if f.srcs.len() >= MAX_SOURCES { return Err(ENOBUFS); }
+                    if f.srcs.try_reserve(1).is_err() { return Err(ENOBUFS); }
                     f.srcs.push(src);
                 }
                 SrcOp::Drop | SrcOp::Unblock => {
@@ -251,9 +264,13 @@ pub(crate) fn msfilter_set(ns: u16, ofd: u32, group: G, addr: [u8; 4], ifindex: 
     if !g.get(&ofd).map_or(false, |m| m.contains(&(group, sid))) { return Err(EADDRNOTAVAIL); }
     if srcs.iter().any(is_mcast) { return Err(EINVAL); }
     let mut list: alloc::vec::Vec<G> = alloc::vec::Vec::new();
-    for s in srcs { if !list.contains(s) { list.push(*s); } }
-    if list.len() > MAX_SOURCES { return Err(ENOBUFS); }
+    for s in srcs {
+        if list.contains(s) { continue; }
+        if list.len() == MAX_SOURCES || list.try_reserve(1).is_err() { return Err(ENOBUFS); }
+        list.push(*s);
+    }
     let mut fl = FILTERS.lock();
+    room(&mut fl, ofd)?;
     let v = fl.entry(ofd).or_default();
     v.retain(|x| !(x.group == group && x.sid == sid));
     if include || !list.is_empty() { v.push(Filter { group, sid, include, srcs: list }); }
@@ -288,8 +305,12 @@ pub(crate) fn init() {
 /// The interface's state for `group` (RFC 3376 3.2): the union of every
 /// member socket's filter. All include: INCLUDE of the union of the lists;
 /// any exclude: EXCLUDE of the intersection of the exclude lists minus the
-/// union of the include lists. None: no socket is a member.
+/// union of the include lists. None: no socket is a member. The union of many sockets' lists has no limit of its own: past
+/// what one report holds, or without memory for it, the interface asks for every source (EXCLUDE of nothing) and the
+/// sockets' own filters do the rest.
 fn iface_state_g(g: &Groups, sid: Sid, group: G) -> Option<igmp3::State<G>> {
+    let max = if is_v4(&group) { igmp3::MAX_SRCS } else { mld2::MAX_SRCS };
+    let mut every = false;
     let fl = FILTERS.lock();
     let (mut any, mut inc, mut exc): (bool, alloc::vec::Vec<G>, Option<alloc::vec::Vec<G>>) = (false, alloc::vec::Vec::new(), None);
     for (ofd, mine) in g.iter() {
@@ -297,12 +318,19 @@ fn iface_state_g(g: &Groups, sid: Sid, group: G) -> Option<igmp3::State<G>> {
         any = true;
         let f = fl.get(ofd).and_then(|v| v.iter().find(|x| x.group == group && x.sid == sid));
         let (include, srcs) = f.map_or((false, &[][..]), |f| (f.include, &f.srcs[..]));
-        if include { for s in srcs { if !inc.contains(s) { inc.push(*s); } } }
+        if include {
+            for s in srcs {
+                if every || inc.contains(s) { continue; }
+                if inc.len() == max || inc.try_reserve(1).is_err() { every = true; } else { inc.push(*s); }
+            }
+        }
         else {
-            exc = Some(match exc { None => srcs.to_vec(), Some(p) => p.into_iter().filter(|x| srcs.contains(x)).collect() });
+            exc = Some(match exc { None => srcs.to_vec(), // bounded: MAX_SOURCES
+                                   Some(p) => p.into_iter().filter(|x| srcs.contains(x)).collect() });
         }
     }
     if !any { return None; }
+    if every { return Some((false, alloc::vec::Vec::new())); }
     Some(match exc {
         Some(x) => (false, x.into_iter().filter(|s| !inc.contains(s)).collect()),
         None => (true, inc),
@@ -335,10 +363,18 @@ fn join_locked(g: &mut Groups, ofd: u32, group: G, sid: Sid) -> Result<(), i32> 
     if has { return Err(-98); } // EADDRINUSE
     if n >= MAX_PER_SOCKET { return Err(-105); } // ENOBUFS
     let first = !g.values().any(|v| v.contains(&(group, sid)));
-    if first { interface_set(sid, group, true)?; }
-    g.entry(ofd).or_default().push((group, sid));
-    memb_add(ofd, group);
-    Ok(())
+    // Both lists get their room first: nothing is to be undone once the interface is a member.
+    let r = room(g, ofd).and_then(|()| room(&mut MEMB.lock(), ofd))
+        .and_then(|()| if first { interface_set(sid, group, true) } else { Ok(()) });
+    if r.is_ok() {
+        g.entry(ofd).or_default().push((group, sid));
+        MEMB.lock().entry(ofd).or_default().push(group);
+        return r;
+    }
+    if g.get(&ofd).is_some_and(|v| v.is_empty()) { g.remove(&ofd); }
+    let mut m = MEMB.lock();
+    if m.get(&ofd).is_some_and(|v| v.is_empty()) { m.remove(&ofd); }
+    r
 }
 
 /// IP_DROP_MEMBERSHIP for description `ofd`: the membership of `group` on
@@ -371,12 +407,15 @@ pub(crate) fn release(ofd: u32) {
     }
 }
 
+/// How many sockets joined `group` on `sid`; 1 for a group the interface holds by itself. Not under a stack lock.
+fn users(group: G, sid: Sid) -> usize {
+    GROUPS.lock().values().flatten().filter(|&&m| m == (group, sid)).count().max(1)
+}
+
 /// /proc/net/igmp in Linux's format: per interface its groups (the
 /// all-systems group 224.0.0.1 included, as Linux lists it) with how many
 /// sockets joined each.
 pub(crate) fn proc_igmp(out: &mut impl core::fmt::Write) {
-    // Socket counts first: `GROUPS` is never taken under a stack lock.
-    let counts: alloc::vec::Vec<(G, Sid)> = GROUPS.lock().values().flatten().copied().collect();
     let _ = out.write_str("Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n");
     let mut sids: alloc::vec::Vec<(Sid, alloc::string::String)> = alloc::vec![(LO, "lo".into())];
     for n in drivers::netdev::iter() { sids.push((iface::sid_of(n.id), n.name().into())); }
@@ -392,7 +431,7 @@ pub(crate) fn proc_igmp(out: &mut impl core::fmt::Write) {
         for g in groups { if !all.contains(&g) { all.push(g); } }
         let _ = write!(out, "{}\t{:<10}: {:5}      V{}\n", sid as u32 + 1, name, all.len(), ver);
         for g in all {
-            let users = counts.iter().filter(|&&m| m == (m4(g), sid)).count().max(1);
+            let users = users(m4(g), sid);
             let _ = write!(out, "\t\t\t\t{:08X} {:5} 0:00000000\t\t0\n", u32::from_le_bytes(g), users);
         }
     }
@@ -404,7 +443,6 @@ pub(crate) fn proc_igmp(out: &mut impl core::fmt::Write) {
 /// addresses. Flags: 4 (no report) for the groups MLD never reports, 2
 /// (loaded) for the others.
 pub(crate) fn proc_igmp6(out: &mut impl core::fmt::Write) {
-    let counts: alloc::vec::Vec<(G, Sid)> = GROUPS.lock().values().flatten().copied().collect();
     let mut sids: alloc::vec::Vec<(Sid, alloc::string::String)> = alloc::vec![(LO, "lo".into())];
     for n in drivers::netdev::iter() { sids.push((iface::sid_of(n.id), n.name().into())); }
     for (sid, name) in sids {
@@ -417,7 +455,7 @@ pub(crate) fn proc_igmp6(out: &mut impl core::fmt::Write) {
         for lead in [1u8, 2] { let mut g = [0u8; 16]; g[0] = 0xff; g[1] = lead; g[15] = 1; all.push(g); }
         for g in sol.into_iter().chain(groups) { if !all.contains(&g) { all.push(g); } }
         for g in all {
-            let users = counts.iter().filter(|&&m| m == (g, sid)).count().max(1);
+            let users = users(g, sid);
             let _ = write!(out, "{:<4} {:<15} ", sid as u32 + 1, name);
             for b in g { let _ = write!(out, "{:02x}", b); }
             let flags = if sid != LO && mld2::reportable(&g) { 0x02 } else { 0x04 };

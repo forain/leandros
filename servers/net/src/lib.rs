@@ -3840,7 +3840,7 @@ fn reap_orphans(s: &mut NetStack) {
         if end { s.remove_socket(h); }
         end
     });
-    resets.reserve(s.socket_set.slot_count());
+    resets.reserve(s.socket_set.slot_count()); // bounded: takes the room it gets
     s.resets = resets;
     if s.orphans.is_empty() { return; }
     // Data that reaches a socket close() already gave up (FIN_WAIT, CLOSING)
@@ -7605,8 +7605,8 @@ fn unix_stream_read_locked(conns: &mut sched::lockwatch::TrackedGuard<'static, a
     out.cred = c.rx_fdq(is_a)[0].cred.or(pre);
     if peek {
         if want_fds {
-            let batch = c.rx_fdq(is_a)[0].fds.to_vec();
-            let mut clones = alloc::vec::Vec::with_capacity(batch.len());
+            let batch = c.rx_fdq(is_a)[0].fds.to_vec(); // bounded: SCM_MAX_FD
+            let mut clones = alloc::vec::Vec::with_capacity(batch.len()); // bounded: SCM_MAX_FD
             for x in batch.iter() {
                 if let Some(y) = xfer_clone_locked(&mut conns[..], x) { clones.push(y); }
             }
@@ -7698,8 +7698,8 @@ fn unix_dgram_read_locked(conns: &mut [UnixConn], conn_idx: usize, is_a: bool,
     out.cred = c.rx_fdq(is_a)[0].cred.or(out.cred);
     if peek {
         if want_fds {
-            let batch = c.rx_fdq(is_a)[0].fds.to_vec();
-            let mut clones = alloc::vec::Vec::with_capacity(batch.len());
+            let batch = c.rx_fdq(is_a)[0].fds.to_vec(); // bounded: SCM_MAX_FD
+            let mut clones = alloc::vec::Vec::with_capacity(batch.len()); // bounded: SCM_MAX_FD
             for x in batch.iter() {
                 if let Some(y) = xfer_clone_locked(&mut conns[..], x) { clones.push(y); }
             }
@@ -10070,6 +10070,7 @@ fn ip_setsockopt(pid: u32, fd: usize, optname: usize, optval_ptr: usize, optlen:
             if group[0] & 0xf0 != 0xe0 || fmode > 1 { return err_reply(-22); }
             if n as usize > 1024 || optlen < 16 + 4 * n as usize { return err_reply(-22); }
             let mut srcs = alloc::vec::Vec::new();
+            if srcs.try_reserve_exact(n as usize).is_err() { return err_reply(-105); }
             for i in 0..n as usize {
                 let Some(a) = sched::uaccess::read_user::<[u8; 4]>(optval_ptr + 16 + 4 * i) else { return err_reply(-14) };
                 srcs.push(mcast::m4(a));
@@ -10095,6 +10096,7 @@ fn mcast_msfilter_set(e: &SockEntry, v6: bool, optval_ptr: usize, optlen: usize)
     if !mcast::is_mcast(&group) || fmode > 1 { return err_reply(-22); }
     if n as usize > 1024 || optlen < 144 + 128 * n as usize { return err_reply(-22); }
     let mut srcs = alloc::vec::Vec::new();
+    if srcs.try_reserve_exact(n as usize).is_err() { return err_reply(-105); }
     for i in 0..n as usize {
         match mcast_read_sa(optval_ptr + 144 + 128 * i, v6) { Ok(a) => srcs.push(a), Err(x) => return err_reply(x) }
     }

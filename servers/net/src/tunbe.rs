@@ -85,7 +85,7 @@ fn attach(ns: u16, name: &[u8; 16], tap: bool, h: TunHandle, by: tundev::Caller)
     let n = name_len(name);
     let kind = if tap { VifKind::Tap } else { VifKind::Tun };
     crate::vif::claim(ns);
-    let base: Vec<u8> = if n == 0 { (if tap { b"tap%d" } else { b"tun%d" }).to_vec() } else { name[..n].to_vec() };
+    let base: Vec<u8> = if n == 0 { (if tap { b"tap%d" } else { b"tun%d" }).to_vec() } else { name[..n].to_vec() }; // bounded: a name
     // Re-attach of a persistent interface by exact name: found, checked and
     // taken in one hold.
     if !base.windows(2).any(|w| w == b"%d") {

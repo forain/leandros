@@ -25,7 +25,7 @@ pub(crate) type A6 = [u8; 16];
 /// Keep a report under the Ethernet MTU: 14 + 40 + 8 + 8 + records.
 const MAX_REPORT: usize = 1300;
 /// Sources of one group a reply remembers: they fit one report.
-const MAX_SRCS: usize = 75;
+pub(crate) const MAX_SRCS: usize = 75;
 /// RFC 3810 9.12 older-version-querier-present timeout (robustness 2,
 /// query interval 125 s, response interval 10 s).
 const COMPAT_NS: u64 = 260_000_000_000;
@@ -118,7 +118,7 @@ pub(crate) fn changed(sid: Sid, group: A6, new: Option<State<A6>>) {
 
 /// ICMPv6 checksum of `m` between `src` and `dst`.
 fn icmp_csum(src: &A6, dst: &A6, m: &[u8]) -> u16 {
-    let mut b = Vec::with_capacity(40 + m.len());
+    let mut b = Vec::with_capacity(40 + m.len()); // bounded: a message of one frame
     b.extend_from_slice(src); b.extend_from_slice(dst);
     b.extend_from_slice(&(m.len() as u32).to_be_bytes());
     b.extend_from_slice(&[0, 0, 0, 58]);
@@ -146,14 +146,16 @@ pub(crate) fn query_hook(src: A6, dst: A6, hop: u8, p: &[u8]) -> bool {
     else if dst != group || group[0] != 0xff { return true; }
     let n = if v2 { u16::from_be_bytes([p[26], p[27]]) as usize } else { 0 };
     if p.len() < 28 + 16 * n && v2 { return true; }
-    let mut srcs: Vec<A6> = (0..n).map(|i| { let mut a = [0u8; 16]; a.copy_from_slice(&p[28 + 16 * i..44 + 16 * i]); a }).collect();
-    if srcs.len() > MAX_SRCS { srcs.clear(); } // more than one report holds: the whole group
+    let mut srcs: Vec<A6> = Vec::new();
+    // More than one report holds, or no memory for the list: the whole group.
+    if n <= MAX_SRCS && srcs.try_reserve_exact(n).is_ok() { srcs.extend((0..n).map(|i| { let mut a = [0u8; 16]; a.copy_from_slice(&p[28 + 16 * i..44 + 16 * i]); a })); }
     let now = sched::monotonic_ns();
     let due = now + igmp3::rnd(max_resp_ns(u16::from_be_bytes([p[4], p[5]]), v2));
     let sid = igmp3::poll_sid();
     let mut v = V6.lock();
     let st = v.entry(sid).or_default();
     if !v2 { st.compat_until = now + COMPAT_NS; }
+    // A group nobody joined gets no answer, so it takes no place in the list either (Linux walks its own groups).
     // A reply to an earlier general query that is due sooner covers this one.
     let earlier_general = st.replies.iter().any(|r| r.group.is_none() && r.due <= due);
     if general {
@@ -161,7 +163,7 @@ pub(crate) fn query_hook(src: A6, dst: A6, hop: u8, p: &[u8]) -> bool {
             st.replies.retain(|r| r.group.is_some());
             st.replies.push(Reply { due, group: None, srcs: Vec::new() });
         }
-    } else if !earlier_general {
+    } else if !earlier_general && st.cur.contains_key(&group) {
         match st.replies.iter_mut().find(|r| r.group == Some(group)) {
             Some(r) => {
                 r.due = r.due.min(due);
@@ -182,7 +184,7 @@ pub(crate) fn query_hook(src: A6, dst: A6, hop: u8, p: &[u8]) -> bool {
 /// checksum field is filled here).
 fn frame(src_mac: [u8; 6], src: &A6, dst: &A6, mut m: Vec<u8>) -> Vec<u8> {
     let c = icmp_csum(src, dst, &m); m[2..4].copy_from_slice(&c.to_be_bytes());
-    let mut f = Vec::with_capacity(14 + 40 + 8 + m.len());
+    let mut f = Vec::with_capacity(14 + 40 + 8 + m.len()); // bounded: MAX_REPORT
     f.extend_from_slice(&[0x33, 0x33, dst[12], dst[13], dst[14], dst[15]]);
     f.extend_from_slice(&src_mac);
     f.extend_from_slice(&[0x86, 0xdd]);

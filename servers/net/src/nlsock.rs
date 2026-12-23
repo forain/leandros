@@ -483,7 +483,8 @@ pub fn set_passcred(ofd: u32, on: bool) {
 /// Multicast one encoded kernel uevent to the init-namespace sockets bound to group 1.
 pub fn uevent_deliver(msg: &[u8]) {
     let mut keys = Vec::new();
-    let msg = Dgram { groups: 1, ..Dgram::from(msg.to_vec()) };
+    let Some(msg) = try_copy(msg) else { return };
+    let msg = Dgram { groups: 1, ..Dgram::from(msg) };
     {
         let mut m = NL.lock();
         for (&ofd, s) in m.iter_mut() {

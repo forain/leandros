@@ -616,7 +616,7 @@ pub(crate) fn slaac_pass(nif: netdev::Netif, s: &mut crate::NetStack, admin_down
     {
         let sock = s.socket_set.get_mut::<raw::Socket>(h);
         let mut b = [0u8; 1500];
-        while sock.can_recv() { match sock.recv_slice(&mut b) { Ok(n) => pkts.push(b[..n].to_vec()), Err(_) => break } }
+        while sock.can_recv() { match sock.recv_slice(&mut b) { Ok(n) => if let (Some(p), true) = (crate::try_copy(&b[..n]), pkts.try_reserve(1).is_ok()) { pkts.push(p); }, Err(_) => break } }
     }
     for p in &pkts { dad_rx(nif.id, p); }
     let dad = dad_pass(nif, s, h, now);
