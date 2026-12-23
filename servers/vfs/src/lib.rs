@@ -2831,7 +2831,7 @@ fn reopen_tmp_idx(pid: u32, idx: usize, flags: u32) -> Result<VnodeKind, i32> {
         // Another descriptor to write to it is for who could have opened the file itself.
         Snap::Set(w) if want_write => {
             let Some(me) = sched::ns::opener(pid) else { return Err(-13) };
-            if !SNAP_OPENERS.lock()[idx].as_ref().is_some_and(|op| snap_right(w, &me, op)) { return Err(-13); }
+            if !snap_right(w, &me) { return Err(-13); }
         }
         Snap::Proc | Snap::System | Snap::Cgroup if want_write => return Err(-13),
         _ => {}
@@ -10134,8 +10134,8 @@ fn snap_writable_by(op: sched::ns::Opener, fake: &[u8], w: SnapSet, data: &[u8])
     Some(VnodeKind::TmpFile { idx, pos: 0, writable: true, ofd: 0 })
 }
 
-/// May `who` set `w` through a file that `file` opened? Namespaces are those of the open.
-fn snap_right(w: SnapSet, who: &sched::ns::Opener, file: &sched::ns::Opener) -> bool {
+/// May `who` set `w`?
+fn snap_right(w: SnapSet, who: &sched::ns::Opener) -> bool {
     use sched::caps::CAP_DAC_OVERRIDE;
     const SYS_ADMIN: u32 = 21;
     match w {
@@ -10176,7 +10176,7 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
         }
         // cgroupfs::write asks the writer itself; for oom_score_adj Linux asks it only when the value goes down.
         let opener_only = matches!(w, SnapSet::Oom(_) | SnapSet::Cgroup(..));
-        if !snap_right(w, op, op) || (!opener_only && !snap_right(w, &writer, op)) {
+        if !snap_right(w, op) || (!opener_only && !snap_right(w, &writer)) {
             return err_reply(-13);
         }
     }
