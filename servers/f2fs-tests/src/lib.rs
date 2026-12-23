@@ -116,6 +116,20 @@ mod errdevs_tests {
         assert!((0..BITS).all(|d| e.has(d) == (d == 40)));
         assert!(e.has(40 + BITS)); // shares the bit: stops, never the other way round
     }
+
+    #[test]
+    fn a_fresh_mount_clears_only_its_own_mark() {
+        let e = ErrDevs::new();
+        for d in [7, 8, 200] { e.mark(d); }
+        e.clear(7, [8usize, 200].into_iter());
+        assert!(!e.has(7) && e.has(8) && e.has(200));
+        assert!(e.mark(7), "the next error counts as new");
+        // A mounted volume whose id shares the bit may be the one with the error.
+        e.clear(7, [7 + BITS].into_iter());
+        assert!(e.has(7 + BITS));
+        e.clear(7, core::iter::empty());
+        assert!(!e.has(7 + BITS));
+    }
 }
 
 #[cfg(test)]
