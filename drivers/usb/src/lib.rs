@@ -352,13 +352,17 @@ pub fn hotplug_scan() -> Vec<HotEvent> {
     for (i, hc) in ctrls.iter().enumerate() {
         let bus = (i + 1) as u8;
         if !TBXHCI_GUARD_OFF.load(core::sync::atomic::Ordering::Relaxed) {
-            if xhci::controller_gone(hc) {
+            // Reads all-ones, or the driver halted it after a fatal error:
+            // nothing on it answers any more, so its devices leave.
+            let dead = xhci::controller_dead(hc);
+            if dead || xhci::controller_gone(hc) {
                 let mut g = GONE.lock();
                 if !g.contains(&bus) {
                     g.push(bus);
                     drop(g);
-                    usb_log!("[USB] bus {} controller gone (reads all-ones); devices detached, scan paused\n", bus);
-                    let ports = xhci::root_ports(hc);
+                    usb_log!("[USB] bus {} controller {}; devices detached, scan paused\n", bus,
+                             if dead { "failed" } else { "gone (reads all-ones)" });
+                    let (ports, _) = xhci::root_hub_shape(hc);
                     for port in 1..=ports { detach(bus, hc, port, 0, &mut ev); }
                 }
                 continue;

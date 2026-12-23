@@ -1635,6 +1635,9 @@ pub fn root_hub_shape(hc: &Hc) -> (u8, bool) {
     (x.max_ports, x.port_rev.iter().any(|&r| r >= 3))
 }
 
+/// True once the driver gave the controller up (`Xhci::die`).
+pub fn controller_dead(hc: &Hc) -> bool { hc.lock().dead }
+
 /// Number of root ports, or 0 for a controller that died.
 pub fn root_ports(hc: &Hc) -> u8 {
     let x = hc.lock();
