@@ -22393,6 +22393,11 @@ fn poll_any_ready(pid: u32, fds_ptr: usize, nfds: usize) -> bool {
     false
 }
 
+/// What makes a descriptor readable and writable for select (Linux `POLLIN_SET`, `POLLOUT_SET`): POLLIN, POLLHUP or POLLERR, and
+/// POLLOUT or POLLERR. A read or a write does not block then.
+const SELECT_IN: u32 = 0x0001 | 0x0010 | 0x0008;
+const SELECT_OUT: u32 = 0x0004 | 0x0008;
+
 /// Read-only "any fd ready" scan for the select re-probe.
 fn select_any_ready(pid: u32, nfds: usize, rfds: usize, wfds: usize, efds: usize,
                     has_r: bool, has_w: bool, has_e: bool) -> bool {
@@ -22406,7 +22411,7 @@ fn select_any_ready(pid: u32, nfds: usize, rfds: usize, wfds: usize, efds: usize
         if !want_r && !want_w && !want_e { continue; }
         let requested = (if want_r { POLLIN } else { 0 }) | (if want_w { POLLOUT } else { 0 }) | (if want_e { POLLPRI } else { 0 });
         let ev = probe_fd_events(pid, fd, requested);
-        if (want_r && ev & POLLIN != 0) || (want_w && ev & POLLOUT != 0) || (want_e && ev & POLLPRI != 0) { return true; }
+        if (want_r && ev & SELECT_IN != 0) || (want_w && ev & SELECT_OUT != 0) || (want_e && ev & POLLPRI != 0) { return true; }
     }
     false
 }
@@ -23268,8 +23273,8 @@ fn select_wait(nfds: usize, rfds: usize, wfds: usize, efds: usize, deadline: u64
             if !want_r && !want_w && !want_e { continue; }
             let requested = (if want_r { POLLIN } else { 0 }) | (if want_w { POLLOUT } else { 0 }) | (if want_e { POLLPRI } else { 0 });
             let ev = probe_fd_events(pid, fd, requested);
-            if want_r && ev & POLLIN  != 0 { out_r[fd / 8] |= 1 << (fd % 8); nready += 1; }
-            if want_w && ev & POLLOUT != 0 { out_w[fd / 8] |= 1 << (fd % 8); nready += 1; }
+            if want_r && ev & SELECT_IN != 0 { out_r[fd / 8] |= 1 << (fd % 8); nready += 1; }
+            if want_w && ev & SELECT_OUT != 0 { out_w[fd / 8] |= 1 << (fd % 8); nready += 1; }
             if want_e && ev & POLLPRI != 0 { out_e[fd / 8] |= 1 << (fd % 8); nready += 1; }
         }
 

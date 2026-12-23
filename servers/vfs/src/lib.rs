@@ -18385,8 +18385,8 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32, events: u32) -> (u32, u64, u64, Opti
     let r: (u32, u64, u64) = match kind {
         VnodeKind::Pipe { ring, is_write: false, rdwr, wsnap } => {
             let r = *ring;
-            let Some(mut ring) = pipe::lock(r) else { return (POLLIN | POLLHUP, 0, 0, None) }; // closed meanwhile
-            let mut ev = ring.read_events(*wsnap); // EOF after a writer: read() returns 0 without blocking
+            let Some(mut ring) = pipe::lock(r) else { return (POLLHUP, 0, 0, None) }; // closed meanwhile
+            let mut ev = ring.read_events(*wsnap);
             let mut tag = sched::poll_key_bit(pipe_rkey(r));
             if *rdwr {
                 // An O_RDWR FIFO descriptor is also its own write end.
