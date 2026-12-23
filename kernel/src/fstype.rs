@@ -173,6 +173,11 @@ pub fn init() {
         let _ = register(def("vfat", 0, Some(sc::mount_vfat), Some(umount_serve), Some(remount_serve)));
         let _ = register(def("exfat", 0, Some(sc::mount_exfat), Some(umount_serve), Some(remount_serve)));
     }
+    #[cfg(feature = "drv-nfs-fs")]
+    {
+        let _ = register(def("nfs", NODEV, Some(sc::mount_nfs), Some(umount_serve), Some(remount_serve)));
+        let _ = register(def("nfs4", NODEV, Some(sc::mount_nfs4), Some(umount_serve), Some(remount_serve)));
+    }
     let _ = register(def("f2fs", 0, Some(sc::mount_f2fs), Some(sc::umount_f2fs), Some(sc::remount_f2fs)));
     for n in ["proc", "sysfs", "devtmpfs", "devpts", "mqueue", "cgroup2"] {
         // Alias-mounted trees: do_mount's alias path serves them; listed here for /proc/filesystems and fsopen.

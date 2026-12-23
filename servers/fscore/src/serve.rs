@@ -1912,6 +1912,10 @@ impl Serve {
                 if acc == 0 || acc == 2 { want |= xattr::MAY_READ; }
                 if acc == 1 || acc == 2 { want |= xattr::MAY_WRITE; }
                 if !self.mayl(lc, &node.v, want) { return erv(EACCES); }
+                // The filesystem never sees this open, so one that checks permissions itself is asked here.
+                if self.noperm && node.v.attr.attributes & ATTR_GATED != 0 {
+                    if let Err(e) = self.fs.remote_access(Ino(node.ino), want as u32, lc.cx()) { return erv(e); }
+                }
                 if kind != S_IFIFO && self.nodev.load(core::sync::atomic::Ordering::Relaxed) { return erv(EACCES); }
                 if kind == S_IFIFO {
                     let id = if node.ino < 0x8000_0000 { node.ino as u32 } else {

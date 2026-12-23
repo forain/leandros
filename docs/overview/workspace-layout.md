@@ -21,6 +21,7 @@ The root [`Cargo.toml`](../../Cargo.toml) lists these members. The release profi
 | [`drivers/usb`](../../drivers/usb) | xHCI host controller | [PC hardware](../hardware/pc.md) |
 | [`drivers/wifi`](../../drivers/wifi) | mac80211 and virtio-wifi | [drivers](../hardware/drivers.md) |
 | [`servers/vfs`](../../servers/vfs) | Virtual file system: fd tables, open file descriptions, tmpfs, mounts, pipes, eventfd/timerfd/signalfd/inotify, block-device layer and synthetic `/sys/class/block` | [VFS](../servers/vfs.md) |
+| [`servers/nfs`](../../servers/nfs), [`lib/nfs4`](../../lib/nfs4) | NFS 4.2 client: the file system and the protocol (`CONFIG_NFS_FS`, off by default) | [NFS client](../servers/nfs.md) |
 | [`servers/fuse`](../../servers/fuse) | FUSE: `/dev/fuse` (10:229), protocol 7.31, `fuse`/`fuse.<sub>` mounts | [VFS](../servers/vfs.md#other-in-vfs-filesystems) |
 | [`servers/f2fs`](../../servers/f2fs) | F2FS file system — persistent storage on virtio-blk, SD or USB | [file systems](../servers/filesystems.md) |
 | [`servers/xattr`](../../servers/xattr) | Shared xattr and POSIX ACL contract: codec, namespace gates, the one access evaluator | [file systems](../servers/filesystems.md), [security](../servers/security.md) |

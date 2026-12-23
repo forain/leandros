@@ -1,0 +1,48 @@
+# NFS client
+
+`mount -t nfs4 <address>:/path /mnt` (or `-t nfs`) mounts a directory of an NFS **version 4.2** server over TCP with AUTH_SYS credentials. The option is off by default: build with `CONFIG_NFS_FS=y`, for example `./scripts/build-all.sh --kconfig nfs`.
+
+**Status.** Tested on the host against an in-process server written for that purpose. No test against a real server (Linux, nfs-ganesha) and no run in a guest has been done yet; do not trust data to it.
+
+## Parts
+
+| Part | What it does |
+|---|---|
+| [`lib/nfs4`](../../lib/nfs4) | the protocol: XDR, ONC RPC record marking, COMPOUND, sessions, opens, lease, recovery. `no_std`, no `unsafe`; clock, sleeping and connections come from the traits in `env.rs` |
+| `lib/nfs4/src/mock.rs` | an in-memory NFS 4.2 server for tests (feature `mock`): faults on demand, restart, revoked state |
+| [`servers/nfs`](../../servers/nfs) | the file system on [fscore](fscore.md): inode numbers, attribute, access and page cache, mount options |
+| `servers/net/src/ksock.rs` | TCP connections the kernel opens for itself |
+
+## Behaviour
+
+- **Connection and calls.** One connection per mount, one session. Every request sits in a session slot, so a request repeated after a lost connection is carried out once. A `hard` mount (default) waits for the server for ever, but a killed process stops waiting; `soft` gives `EIO` and `softerr` `ETIMEDOUT` after `timeo` and `retrans`.
+- **Server restart.** The thread `nfs-state` renews the lease, makes a new session or client ID when the server asks for it, and reclaims the open files during the grace period. A file that cannot be reclaimed gives `EIO` from then on.
+- **Consistency** is close-to-open, as on Linux: `open()` asks the server and drops cached pages if the file changed; `close()`, `fsync()` and `msync()` return when the data is on the server's stable storage. In between, attributes are cached for 3 to 60 s (files) and 30 to 60 s (directories), changed with `acregmin` and its relatives, `actimeo` or `noac`.
+- **Writing.** Dirty pages stay in the page cache until close, fsync, or the periodic round. Small write-backs go as one stable write, larger ones as unstable writes plus COMMIT; a changed write verifier (the server restarted and lost them) sends the data again.
+- **Permissions** are the server's: each open and each directory search asks it (answers are kept as long as the attributes). A process whose user may not read a file does not get it from another user's cache either.
+- **Removed while open.** If the server does not keep such files, the file is renamed to `.nfs<number>` and removed after the last close.
+- **Inode numbers** are the server's below 2^39. Larger numbers, and files on other file systems below the export, get a number of this mount, which is not the same after the next mount.
+- Also used where the server has them: SEEK (`SEEK_DATA`, `SEEK_HOLE`), ALLOCATE and DEALLOCATE (`fallocate`), COPY (`copy_file_range`), `user.*` extended attributes (RFC 8276).
+
+Replies are untrusted input: every length is checked before memory is taken, and a reply that does not decode is an error of that call, not of the kernel.
+
+## Mounting
+
+With an address nothing else is needed: `mount -t nfs4 192.0.2.1:/srv /mnt`. A server's name is resolved by `mount.nfs` of Alpine's `nfs-utils`, which passes `addr=`; our `mount` does not run such helpers yet, so call it directly: `mount.nfs server:/srv /mnt -o vers=4.2` (not tried yet). Options with an effect: `ro`, `vers=4.2`, `addr`, `port`, `rsize`, `wsize`, `timeo`, `retrans`, `hard`, `soft`, `softerr`, `ac*`, `noac`, `sync`, `lookupcache`, `resvport` (default) and `noresvport`. Options of missing features that are harmless to ignore are accepted (`nolock`, `nconnect`, ...); unknown ones, `sec=` other than `sys`, and other versions are refused.
+
+## Missing
+
+- Byte-range locks are local to this machine; they are not sent to the server. Do not share a file that depends on locks between machines.
+- Delegations (never asked for), callbacks, pNFS, `nconnect`.
+- Kerberos and TLS. AUTH_SYS trusts the client and sends everything in the clear.
+- Names of owners: only numeric owners and groups are understood (Linux servers send these with AUTH_SYS); a name maps to `nobody`.
+- `/etc/fstab` lines with a server's name or options: our `mount -a` passes no options and runs no `mount.nfs`.
+- Versions 4.0 and 4.1, a loadable module, READ_PLUS, copies between two servers, `umount -f` that gives up on a dead server at once.
+- The connection is made in the initial network namespace, whoever mounts.
+- `stat()` of a file being written shows its new size without writing the data back first; Linux writes it back.
+
+## Tests
+
+- `cargo test -p nfs4 --features mock --target x86_64-unknown-linux-gnu`
+- `cargo test -p nfs-client --no-default-features --features hosttest --target x86_64-unknown-linux-gnu`
+- `/bin/nfstest` in a guest (suite `nfs` of `runtests.py`): mounts a server of its own over loopback TCP; `SKIP` when the kernel has no client. Not run yet.

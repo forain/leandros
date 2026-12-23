@@ -104,6 +104,8 @@ drv-fat-fs = ["dep:fat-server"]
 mod-fat-fs = []
 # FUSE (lane fusemod6b). CONFIG_FUSE_FS=y; =m builds modules/fuse instead (mod-fuse-fs): no built-in /dev/fuse, mount_fuse or fuse type.
 drv-fuse-fs = ["dep:fuse-server"]
+# NFS 4.2 client (CONFIG_NFS_FS, off by default).
+drv-nfs-fs = ["dep:nfs-client"]
 mod-fuse-fs = []
 # Overlay (lane ovlmod). CONFIG_OVERLAY_FS=y; =m builds modules/overlay instead (mod-overlay-fs): no built-in overlay type, the kernel stages the layers for the module.
 drv-overlay-fs = []
@@ -128,6 +130,7 @@ drivers    = { path = "../drivers" }
 vfs-server  = { path = "../servers/vfs" }
 evdev-server = { path = "../servers/evdev" }
 fuse-server = { path = "../servers/fuse", optional = true }
+nfs-client = { path = "../servers/nfs", optional = true }
 memfs-server = { path = "../servers/memfs" }
 overlay-server = { path = "../servers/overlay" }
 sysfs-server = { path = "../servers/sysfs" }

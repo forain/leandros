@@ -80,6 +80,25 @@ pub const EXFAT: &[FsParam] = &[
     p("iocharset", Str), p("errors", Enum(&["continue", "panic", "remount-ro"])), p("discard", Flag),
     p("keep_last_dots", Flag), p("sys_tz", Flag), p("time_offset", Str),
 ];
+/// nfs and nfs4: what mount.nfs passes and what fstab lines contain. `Opts::parse` of servers/nfs decides what each means.
+pub const NFS: &[FsParam] = &[
+    p("nosuid", Flag), p("suid", Flag), p("noexec", Flag), p("exec", Flag), p("nodev", Flag), p("dev", Flag),
+    p("noatime", Flag), p("atime", Flag), p("relatime", Flag), p("strictatime", Flag), p("nodiratime", Flag),
+    p("diratime", Flag), p("nofail", Flag), p("defaults", Flag), p("async", Flag), p("auto", Flag), p("noauto", Flag),
+    p("user", Flag), p("nouser", Flag), p("users", Flag), p("owner", Flag), p("group", Flag), p("_netdev", Flag),
+    p("lock", Flag), p("nolock", Flag), p("intr", Flag), p("nointr", Flag), p("bg", Flag), p("fg", Flag),
+    p("acl", Flag), p("noacl", Flag), p("rdirplus", Flag), p("nordirplus", Flag), p("sharecache", Flag),
+    p("nosharecache", Flag), p("cto", Flag), p("nocto", Flag), p("sloppy", Flag), p("nofsc", Flag), p("tcp", Flag),
+    p("udp", Flag), p("rdma", Flag), p("trunkdiscovery", Flag), p("notrunkdiscovery", Flag), p("v2", Flag),
+    p("v3", Flag), p("v4", Flag), p("v4.0", Flag), p("v4.1", Flag), p("v4.2", Flag), p("hard", Flag), p("soft", Flag),
+    p("softerr", Flag), p("ac", Flag), p("noac", Flag), p("resvport", Flag), p("noresvport", Flag), p("addr", Str),
+    p("clientaddr", Str), p("mounthost", Str), p("mountaddr", Str), p("mountport", Str), p("mountproto", Str),
+    p("mountvers", Str), p("local_lock", Str), p("retry", Str), p("namlen", Str), p("bsize", Str), p("nconnect", Str),
+    p("max_connect", Str), p("nfsprog", Str), p("xprtsec", Str), p("vers", Str), p("nfsvers", Str), p("proto", Str),
+    p("sec", Str), p("lookupcache", Str), p("minorversion", U64), p("port", U64), p("rsize", U64), p("wsize", U64),
+    p("timeo", U64), p("retrans", U64), p("acregmin", U64), p("acregmax", U64), p("acdirmin", U64),
+    p("acdirmax", U64), p("actimeo", U64),
+];
 pub const FUSE: &[FsParam] = &[
     p("fd", U64), p("rootmode", Mode), p("user_id", Uid), p("group_id", Gid), p("default_permissions", Flag),
     p("allow_other", Flag), p("max_read", U64), p("blksize", U64),
@@ -113,6 +132,8 @@ pub const BUILTIN: &[TypeEntry] = &[
     TypeEntry { name: "xfs", flags: FsTypeFlags::REQUIRES_DEV, params: XFS },
     TypeEntry { name: "vfat", flags: FsTypeFlags::REQUIRES_DEV, params: VFAT },
     TypeEntry { name: "exfat", flags: FsTypeFlags::REQUIRES_DEV, params: EXFAT },
+    TypeEntry { name: "nfs", flags: FsTypeFlags::NET, params: NFS },
+    TypeEntry { name: "nfs4", flags: FsTypeFlags::NET, params: NFS },
     TypeEntry { name: "fuse", flags: FsTypeFlags::USERNS_MOUNT, params: FUSE },
     TypeEntry { name: "fuseblk", flags: FsTypeFlags::USERNS_MOUNT | FsTypeFlags::REQUIRES_DEV, params: FUSE },
 ];

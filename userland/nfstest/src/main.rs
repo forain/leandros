@@ -1,0 +1,220 @@
+//! nfstest -- the kernel's NFS 4.2 client (CONFIG_NFS_FS=y) end to end, without another machine: the in-memory server of
+//! `lib/nfs4` listens on a loopback port, the test mounts it and compares what programs see with what the server has.
+//!
+//! Prints `<case>: PASS|FAIL`; exit status 0 = everything passed, or the kernel has no NFS client (`nfstest: SKIP`).
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
+use std::os::raw::{c_char, c_int, c_ulong, c_void};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::process::{exit, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use nfs4::env::Env;
+use nfs4::mock::{Fault, Server, ROOT_INO};
+use nfs4::proto::{ft, op};
+
+extern "C" {
+    fn mount(src: *const c_char, dst: *const c_char, ty: *const c_char, flags: c_ulong, data: *const c_void) -> c_int;
+    fn umount2(dst: *const c_char, flags: c_int) -> c_int;
+    fn mmap(a: *mut c_void, n: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+    fn munmap(a: *mut c_void, n: usize) -> c_int;
+    fn msync(a: *mut c_void, n: usize, flags: c_int) -> c_int;
+}
+const MNT: &str = "/tmp/nfsmnt";
+const EBUSY: i32 = 16;
+const ENODEV: i32 = 19;
+/// The whole test; a hung mount must end in a FAIL, not in a hung test run.
+const LIMIT: Duration = Duration::from_secs(150);
+
+fn p(n: &str) -> String { format!("{MNT}/{n}") }
+fn pattern(n: usize) -> Vec<u8> { (0..n).map(|i| (i * 31 + i / 4096) as u8).collect() }
+
+/// Pass bytes between a TCP connection and a connection of the in-memory server.
+fn bridge(srv: &Arc<Server>, tcp: TcpStream) {
+    let Ok(conn) = srv.env().connect() else { return };
+    let (mut rd, mut wr) = match (tcp.try_clone(), tcp) { (Ok(a), b) => (a, b), _ => return };
+    let c = conn.clone();
+    std::thread::spawn(move || {
+        let mut b = vec![0u8; 65536];
+        while let Ok(n) = c.recv(&mut b) { if n == 0 || wr.write_all(&b[..n]).is_err() { break; } }
+        let _ = wr.shutdown(Shutdown::Both);
+    });
+    std::thread::spawn(move || {
+        let mut b = vec![0u8; 65536];
+        while let Ok(n) = rd.read(&mut b) { if n == 0 || conn.send(&b[..n], 0).is_err() { break; } }
+        conn.shutdown();
+        let _ = rd.shutdown(Shutdown::Both);
+    });
+}
+
+fn mount_it(port: u16) -> i32 {
+    let (s, d, t) = (CString::new("127.0.0.1:/").unwrap(), CString::new(MNT).unwrap(), CString::new("nfs4").unwrap());
+    let o = CString::new(format!("vers=4.2,addr=127.0.0.1,port={port},timeo=50")).unwrap();
+    if unsafe { mount(s.as_ptr(), d.as_ptr(), t.as_ptr(), 0, o.as_ptr().cast()) } == 0 { 0 } else { std::io::Error::last_os_error().raw_os_error().unwrap_or(-1) }
+}
+fn umount_it(flags: i32) -> i32 {
+    let d = CString::new(MNT).unwrap();
+    if unsafe { umount2(d.as_ptr(), flags) } == 0 { 0 } else { std::io::Error::last_os_error().raw_os_error().unwrap_or(-1) }
+}
+fn until(f: impl Fn() -> bool) -> bool {
+    let t = Instant::now();
+    while !f() { if t.elapsed() > Duration::from_secs(20) { return false; } std::thread::sleep(Duration::from_millis(10)); }
+    true
+}
+
+type Res = Result<(), String>;
+fn e<T, E: std::fmt::Display>(what: &str, r: Result<T, E>) -> Result<T, String> { r.map_err(|x| format!("{what}: {x}")) }
+fn want(what: &str, ok: bool) -> Res { if ok { Ok(()) } else { Err(what.into()) } }
+
+fn mounted(_: &Arc<Server>) -> Res {
+    let m = e("/proc/mounts", fs::read_to_string("/proc/mounts"))?;
+    let l = m.lines().find(|l| l.split(' ').nth(1) == Some(MNT)).ok_or("not in /proc/mounts")?;
+    want(&format!("line is {l}"), l.starts_with("127.0.0.1:/ ") && l.split(' ').nth(2) == Some("nfs4"))
+}
+fn write_read(s: &Arc<Server>) -> Res {
+    let data = pattern(700_001);
+    let mut f = e("create", File::create(p("big")))?;
+    for c in data.chunks(12_345) { e("write", f.write_all(c))?; }
+    drop(f);
+    // close() returned, so the server has it on stable storage.
+    let id = s.find(ROOT_INO, b"big").ok_or("no such file on the server")?;
+    want("server data", s.stable(id) == data)?;
+    want("size", e("stat", fs::metadata(p("big")))?.len() == data.len() as u64)?;
+    want("read back", e("read", fs::read(p("big")))? == data)?;
+    let mut f = e("open", File::open(p("big")))?;
+    let mut b = [0u8; 100];
+    e("seek", f.seek(SeekFrom::Start(500_000)))?;
+    e("read", f.read_exact(&mut b))?;
+    want("read in the middle", b[..] == data[500_000..500_100])
+}
+fn close_to_open(s: &Arc<Server>) -> Res {
+    let id = s.put(ROOT_INO, b"shared", ft::REG, 0o644, b"one");
+    want("first", e("read", fs::read(p("shared")))? == b"one")?;
+    s.write_file(id, b"two, longer");
+    want("after a foreign change", e("read", fs::read(p("shared")))? == b"two, longer")
+}
+fn append_truncate(s: &Arc<Server>) -> Res {
+    for i in 0..50 { let mut f = e("open", OpenOptions::new().append(true).create(true).open(p("log")))?; e("append", f.write_all(format!("line {i}\n").as_bytes()))?; }
+    let want_ = (0..50).map(|i| format!("line {i}\n")).collect::<String>();
+    want("appended", e("read", fs::read_to_string(p("log")))? == want_)?;
+    let f = e("open", OpenOptions::new().write(true).open(p("log")))?;
+    e("truncate", f.set_len(6))?;
+    drop(f);
+    want("truncated", s.stable(s.find(ROOT_INO, b"log").unwrap_or(0)) == b"line 0")
+}
+fn directories(s: &Arc<Server>) -> Res {
+    e("mkdir", fs::create_dir(p("d")))?;
+    for i in 0..300 { e("create", fs::write(p(&format!("d/file-{i:03}")), b""))?; }
+    let mut n: Vec<String> = e("readdir", fs::read_dir(p("d")))?.map(|x| x.map(|x| x.file_name().to_string_lossy().into_owned()).unwrap_or_default()).collect();
+    n.sort();
+    want("names", n == (0..300).map(|i| format!("file-{i:03}")).collect::<Vec<_>>())?;
+    want("rmdir of a full directory", fs::remove_dir(p("d")).is_err())?;
+    e("rename", fs::rename(p("d/file-000"), p("moved")))?;
+    e("link", fs::hard_link(p("moved"), p("d/hard")))?;
+    want("link count", e("stat", fs::metadata(p("moved")))?.nlink() == 2)?;
+    e("symlink", symlink("d/hard", p("sym")))?;
+    want("readlink", e("readlink", fs::read_link(p("sym")))?.as_os_str() == "d/hard")?;
+    e("chmod", fs::set_permissions(p("moved"), fs::Permissions::from_mode(0o600)))?;
+    want("mode through the symlink", e("stat", fs::metadata(p("sym")))?.mode() & 0o7777 == 0o600)?;
+    e("rm -r", fs::remove_dir_all(p("d")))?;
+    want("gone on the server", s.find(ROOT_INO, b"d").is_none())
+}
+fn mapping(s: &Arc<Server>) -> Res {
+    let data = pattern(20_000);
+    e("create", fs::write(p("map"), &data))?;
+    let f = e("open", OpenOptions::new().read(true).write(true).open(p("map")))?;
+    let m = unsafe { mmap(std::ptr::null_mut(), 20_000, 3, 1, f.as_raw_fd(), 0) };
+    if m as isize == -1 { return Err(format!("mmap: {}", std::io::Error::last_os_error())); }
+    let b = unsafe { std::slice::from_raw_parts_mut(m.cast::<u8>(), 20_000) };
+    let same = b[..] == data[..];
+    b[10_000..10_004].copy_from_slice(b"MMAP");
+    let r = unsafe { msync(m, 20_000, 4) };
+    let got = s.stable(s.find(ROOT_INO, b"map").unwrap_or(0));
+    unsafe { munmap(m, 20_000) };
+    want("mapped data", same)?;
+    want("msync", r == 0)?;
+    want("server has the mapped write", got.len() == 20_000 && &got[10_000..10_004] == b"MMAP")
+}
+fn removed_while_open(s: &Arc<Server>) -> Res {
+    let mut f = e("create", OpenOptions::new().read(true).write(true).create(true).open(p("tmp")))?;
+    e("write", f.write_all(b"still here"))?;
+    e("unlink", fs::remove_file(p("tmp")))?;
+    want("name is gone", fs::metadata(p("tmp")).is_err())?;
+    e("seek", f.seek(SeekFrom::Start(0)))?;
+    let mut b = String::new();
+    e("read", f.read_to_string(&mut b))?;
+    want("data", b == "still here")?;
+    drop(f);
+    want("removed on the server after the last close", until(|| !s.lock().files[&ROOT_INO].entries.keys().any(|k| k.starts_with(b".nfs"))))
+}
+fn permissions(s: &Arc<Server>) -> Res {
+    s.put(ROOT_INO, b"secret", ft::REG, 0o600, b"root only");
+    let d = s.put(ROOT_INO, b"private", ft::DIR, 0o700, b"");
+    s.put(d, b"f", ft::REG, 0o644, b"in a closed directory");
+    // Root reads first, so names and data are cached.
+    e("root reads", fs::read(p("secret")))?;
+    e("root reads", fs::read(p("private/f")))?;
+    let cat = |f: &str| Command::new("/bin/cat").arg(p(f)).uid(1000).gid(1000).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success());
+    want("a user reads a public file", e("cat", cat("shared"))?)?;
+    want("a user is refused the file", !e("cat", cat("secret"))?)?;
+    want("a user is refused the directory", !e("cat", cat("private/f"))?)
+}
+fn execute(_: &Arc<Server>) -> Res {
+    e("copy", fs::copy("/proc/self/exe", p("prog")))?;
+    e("chmod", fs::set_permissions(p("prog"), fs::Permissions::from_mode(0o755)))?;
+    want("program on the mount runs", e("exec", Command::new(p("prog")).arg("--true").status())?.success())
+}
+fn server_restart(s: &Arc<Server>) -> Res {
+    let data = pattern(400_000);
+    let mut f = e("create", File::create(p("restart")))?;
+    e("write", f.write_all(&data[..200_000]))?;
+    e("fsync", f.sync_all())?;
+    e("write", f.write_all(&data[200_000..300_000]))?;
+    s.restart();
+    e("write", f.write_all(&data[300_000..]))?;
+    s.fault(op::WRITE, Fault::DropAfter);
+    e("fsync", f.sync_all())?;
+    s.drop_connections();
+    drop(f);
+    want("server data", s.stable(s.find(ROOT_INO, b"restart").unwrap_or(0)) == data)?;
+    want("read back", e("read", fs::read(p("restart")))? == data)
+}
+fn busy_and_unmount(s: &Arc<Server>) -> Res {
+    let f = e("open", File::open(p("big")))?;
+    want("umount with an open file is EBUSY", umount_it(0) == EBUSY)?;
+    drop(f);
+    let r = umount_it(0);
+    want(&format!("umount: errno {r}"), r == 0)?;
+    want("nothing left on the server", until(|| s.live_opens() == 0 && s.live_clients() == 0))
+}
+
+fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--true") { return; }
+    let srv = Server::new();
+    let l = TcpListener::bind("127.0.0.1:0").expect("listen");
+    let port = l.local_addr().expect("address").port();
+    let s = srv.clone();
+    std::thread::spawn(move || for c in l.incoming().flatten() { let _ = c.set_nodelay(true); bridge(&s, c); });
+    std::thread::spawn(|| { std::thread::sleep(LIMIT); println!("nfstest_time_limit: FAIL"); umount_it(3); exit(1); });
+    let _ = fs::create_dir_all(MNT);
+    match mount_it(port) {
+        0 => {}
+        ENODEV => { println!("nfstest: SKIP (this kernel has no NFS client)"); return; }
+        n => { println!("mount: FAIL (errno {n})"); exit(1); }
+    }
+    let cases: [(&str, fn(&Arc<Server>) -> Res); 11] = [("mounted", mounted), ("write_read", write_read), ("close_to_open", close_to_open), ("append_truncate", append_truncate),
+        ("directories", directories), ("mapping", mapping), ("removed_while_open", removed_while_open), ("permissions", permissions), ("execute", execute),
+        ("server_restart", server_restart), ("busy_and_unmount", busy_and_unmount)];
+    let mut bad = 0;
+    for (n, f) in cases {
+        match f(&srv) { Ok(()) => println!("nfs_{n}: PASS"), Err(w) => { bad += 1; println!("nfs_{n}: FAIL ({w})"); } }
+    }
+    if bad != 0 { umount_it(2); }
+    println!("nfstest: {} passed, {bad} failed", cases.len() - bad);
+    exit((bad != 0) as i32);
+}

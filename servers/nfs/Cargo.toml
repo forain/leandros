@@ -1,0 +1,35 @@
+# NFS 4.2 client file system: the `fscore` traits over the protocol engine `lib/nfs4`. See docs/servers/nfs.md.
+#
+# Host tests (heap page store, in-process server):
+#   cargo test -p nfs-client --no-default-features --features hosttest --target x86_64-unknown-linux-gnu
+[package]
+name = "nfs-client"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = ["kernel"]
+# Built into the kernel: kenv.rs calls sched, net-server and vfs-server directly.
+kernel = ["dep:sched", "dep:net-server", "dep:vfs-server", "fscore/kernel", "fscore/kstore"]
+# kenv.rs over std and `fscore::memstore`, for tests only.
+hosttest = ["fscore/kernel", "nfs4/mock"]
+
+[dependencies]
+# kernel crates: named by src/kenv.rs only
+sched      = { path = "../../sched", optional = true }
+net-server = { path = "../net", optional = true }
+vfs-server = { path = "../vfs", optional = true }
+fscore     = { path = "../fscore", default-features = false }
+xattr      = { path = "../xattr" }
+nfs4       = { path = "../../lib/nfs4" }
+spin.workspace = true
+
+[dev-dependencies]
+ipc = { path = "../../ipc" }
+
+[[test]]
+name = "mount"
+required-features = ["hosttest"]

@@ -79,6 +79,15 @@ config OVERLAY_FS
 	  kernel keeps the option parsing and the layer path resolution (it stages the layers for the module),
 	  rmmod is EBUSY while an overlay is mounted.
 
+config NFS_FS
+	bool "NFS version 4.2 client (mount -t nfs, mount -t nfs4)"
+	default n
+	help
+	  Mount directories of an NFS 4.2 server over TCP with AUTH_SYS: mount -t nfs4 <address>:/path /mnt.
+	  Resolving a server's name needs mount.nfs from nfs-utils. Off by default: it has only been tested against its own in-process server so far.
+	  Missing: byte-range locks on the server, delegations, Kerberos, TLS, versions 4.0 and 4.1.
+	  See docs/servers/nfs.md.
+
 config PCI
 	def_bool y
 

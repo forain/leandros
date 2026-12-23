@@ -10,6 +10,7 @@ LeandrOS stores its root and data volumes on a real, read-write **F2FS** impleme
 | `xfs` | any mount point (`mount -t xfs`) | a block device; read-only (log replayed in memory); read-write only with `xfs.rw=1` on a volume that passes the gate ([below](#xfs)), setattr only so far | `servers/xfs` on fscore; optional module ([below](#xfs)) |
 | `vfat`, `exfat` | any mount point (`mount -t vfat`, `mount -t exfat`) | a block device; **read-only only**, the device is never written, not even the dirty flag ([below](#fat)) | `servers/fat` on fscore (FAT12/16/32 and exFAT, one `fat.ko`); built in by default (`CONFIG_FAT_FS=y`), loadable with `=m` |
 | `overlay` | any mount point | stacked mounts (`lowerdir`, `upperdir`, `workdir`) | `servers/overlay` on fscore; optional module ([below](#overlayfs)) |
+| `nfs`, `nfs4` | any mount point (`mount -t nfs4 server:/path`) | an NFS 4.2 server over TCP; off by default (`CONFIG_NFS_FS`) and new ([nfs.md](nfs.md)) | `servers/nfs` on fscore |
 | FUSE | any mount point | a userspace daemon on `/dev/fuse` | `servers/fuse` on fscore; optional module |
 | `tmpfs` | `/tmp`, `/dev/shm`, `/run/user` (and `/run/user/<uid>`) | anonymous memory, page-shared across processes | `servers/memfs` on fscore, one hidden superblock per mount ([vfs.md](vfs.md#tmpfs)) |
 | `procfs` | `/proc` | synthesised | `servers/procfs` on fscore for the migrated families, the rest `servers/vfs` ([vfs.md](vfs.md#proc)) |

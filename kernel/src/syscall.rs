@@ -11947,6 +11947,18 @@ pub(crate) fn mount_exfat(c: &MountCall<'_>) -> isize {
     mount_fstype(c, &ty, &fat_server::FatType::EXFAT)
 }
 
+/// `nfs` / `nfs4` (CONFIG_NFS_FS=y): one client that speaks version 4.2; the source is `server:/path`, resolved by mount.nfs.
+#[cfg(feature = "drv-nfs-fs")]
+pub(crate) fn mount_nfs(c: &MountCall<'_>) -> isize {
+    let ty = match crate::fstype::get("nfs") { Some(t) => t, None => return -19 };
+    mount_fstype(c, &ty, &nfs_client::NfsType("nfs"))
+}
+#[cfg(feature = "drv-nfs-fs")]
+pub(crate) fn mount_nfs4(c: &MountCall<'_>) -> isize {
+    let ty = match crate::fstype::get("nfs4") { Some(t) => t, None => return -19 };
+    mount_fstype(c, &ty, &nfs_client::NfsType("nfs4"))
+}
+
 fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore::FsType) -> isize {
     fn any_dev(_: usize) -> bool { true }
     let fl = fst.flags();
@@ -11971,7 +11983,12 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
     }
     match crate::fstype::serve_mount(ty, dev, mount_point, read_only, ro_only,
                                      |_port| fst.get_tree(&ctx).map_err(|e| -e.0)) {
-        Ok(_) => { set_mount_flags(mount_point, c.flags); 0 }
+        Ok(port) => {
+            // /proc/mounts names the server's directory (as umount.nfs and findmnt expect); kept for good, like the mount point.
+            if fst.flags().has(fscore::FsTypeFlags::NET) { vfs::set_mount_source_by_port(port, alloc::boxed::Box::leak(c.source.into())); }
+            set_mount_flags(mount_point, c.flags);
+            0
+        }
         Err(e) => e as isize,
     }
 }

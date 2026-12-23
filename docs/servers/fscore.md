@@ -8,6 +8,7 @@
 |---|---|---|---|
 | xfs | [`servers/xfs`](../../servers/xfs) | first user | read-write with log recovery; optional module |
 | vfat, exfat | [`servers/fat`](../../servers/fat) | lane fatread | read-only (`RDONLY_ONLY`), FAT12/16/32 and exFAT in one module `fat.ko`, built in by default; see [filesystems.md](filesystems.md#fat) |
+| nfs, nfs4 | [`servers/nfs`](../../servers/nfs) | December 2026 | NFS 4.2 client, `REMOTE` and `NOPERM` like FUSE; off by default; see [nfs.md](nfs.md) |
 | FUSE | [`servers/fuse`](../../servers/fuse) | December 2026 | page cache, writeback cache, shared mappings; optional module |
 | tmpfs (memfd opt-in) | [`servers/memfs`](../../servers/memfs) | default on | one hidden superblock per tmpfs mount |
 | sysfs | `fscore::synth` | default | the path intercepts in the VFS are gone |

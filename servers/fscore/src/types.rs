@@ -253,6 +253,8 @@ impl FsTypeFlags {
     pub const USERNS_MOUNT: u32 = 2;
     /// Module file systems: only read-only mounts, behind the block-layer write fence.
     pub const RDONLY_ONLY: u32 = 1 << 8;
+    /// The source is a server's directory (`server:/path`), listed as given in /proc/mounts.
+    pub const NET: u32 = 1 << 9;
     pub const fn has(self, b: u32) -> bool { self.0 & b != 0 }
 }
 
