@@ -29,6 +29,9 @@ pub struct Wait {
     pub nowait: bool,
     /// The server gets the request in any case (RELEASE), also when the caller stops waiting before the server read it.
     pub keep: bool,
+    /// Once the server has read it (RENAME: the kernel's mounts go along), the end of the process doesn't end the wait for its
+    /// answer either, for 10 s. EINTR before that: the server never sees it.
+    pub sent: bool,
 }
 
 /// A request that failed with `err` (`-errno`). `left`: the caller went away, but the server has the request and works on it;

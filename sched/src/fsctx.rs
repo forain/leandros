@@ -237,6 +237,8 @@ impl Nested {
         // Without a current task (early boot) nothing is counted, by the drop neither.
         with_own(|d| { let ok = d.nested < max; if ok { d.nested += 1; } ok }).unwrap_or(true).then_some(Nested(()))
     }
+    /// Is the calling task in one? Then the stacking file system may hold locks of its own.
+    pub fn now() -> bool { with_own(|d| d.nested != 0).unwrap_or(false) }
 }
 impl Drop for Nested { fn drop(&mut self) { with_own(|d| d.nested = d.nested.saturating_sub(1)); } }
 

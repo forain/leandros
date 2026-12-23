@@ -6926,7 +6926,19 @@ fn readlink_at(backing: &[u8], max: usize) -> Option<Vec<u8>> {
 /// `ns` may be another namespace than the caller's (a path below one of its directories). As on Linux an absolute link
 /// leads to the caller's own root from there, so the namespace the path ends in is returned too, first. When that is
 /// namespace 0 the rest of the path is not resolved: its file systems follow links by themselves.
-pub fn ns_resolve_links(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
+pub fn ns_resolve_links(ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
+     -> Result<Option<(sched::ns::NsId, Vec<u8>, Vec<u8>, u32)>, i32>
+{
+    // Again when a rename moved mounts that a component may have led to.
+    let own = sched::current_mntns();
+    for _ in 0..mnt::moves::TRIES {
+        let at = (mnt::moves::gen(ns), mnt::moves::gen(own));
+        let r = ns_resolve_once(ns, ns_path, follow);
+        if (mnt::moves::gen(ns), mnt::moves::gen(own)) == at && !matches!(r, Err(mnt::moves::VFS_EMOVED)) { return r; }
+    }
+    Err(-16)
+}
+fn ns_resolve_once(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
     -> Result<Option<(sched::ns::NsId, Vec<u8>, Vec<u8>, u32)>, i32>
 {
     let own = sched::current_mntns();
@@ -6956,6 +6968,7 @@ pub fn ns_resolve_links(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
         cur.extend_from_slice(&c);
         if last && !follow { continue; }
         let x = match mnt::translate(ns, &cur) { Some(x) => x, None => return Ok(None) };
+        mnt::moves::pass(ns, &x.backing)?;
         // A bind root swapped for a link must fail before that link is followed.
         bindpin_verify(ns, x.mnt_id)?;
         // (The root of a mount is not in the directory its source is in.)
@@ -6992,6 +7005,7 @@ pub fn ns_resolve_links(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
     }
     if cur.is_empty() { cur.push(b'/'); }
     let x = match mnt::translate(ns, &cur) { Some(x) => x, None => return Ok(None) };
+    mnt::moves::pass(ns, &x.backing)?;
     bindpin_verify(ns, x.mnt_id)?;
     Ok(Some((ns, cur, x.backing, x.mnt_id)))
 }
@@ -7405,6 +7419,7 @@ fn walk_links_strict(start: &[u8], rel: &[u8], o: &mnt::Outside, follow: bool, h
         // walk through a mount tree can translate.
         if proc_magic_hop(&cur) { return Err(-40); }
         if todo.is_empty() && !follow { break; }
+        mnt::moves::pass(mnt::moves::ANY, &cur)?;
         let t = if host { backing_readlink(&cur) } else { link_on_way(&cur[..save], &cur)? };
         if let Some(mut t) = t {
             if o.nosymfollow { return Err(-40); }
@@ -7490,7 +7505,7 @@ fn rewrite_outside(msg: &mut Message, idx: usize, path: &[u8], follow: bool, cx:
             let hf = cx.hidden_flags.unwrap_or(0);
             if hf & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, &p, hf)?; }
             if is_tmp_path(&p) { tmp_resolve_links(&p, follow)?; }
-            if p != path { rewrite_to(msg, idx, buf, p, cx); }
+            if p != path || cx.parked { rewrite_to(msg, idx, buf, p, mnt::CallCtx { parked: false, ..cx }); }
         }
         OutPath::Own(np) => {
             let ns = sched::current_mntns();
@@ -7499,7 +7514,7 @@ fn rewrite_outside(msg: &mut Message, idx: usize, path: &[u8], follow: bool, cx:
             let (_, nsp, backing, mid) = ns_resolve_links(ns, &np, follow)?.ok_or(-2)?;
             *mid_out = Some(mid);
             ns_mnt_check(msg, ns, &nsp, &backing, mid)?;
-            rewrite_to(msg, idx, buf, backing, mnt::CallCtx { ptr: 0, ns_path: nsp, mnt_id: mid, hidden_flags: None, ns: None, via, out: None });
+            rewrite_to(msg, idx, buf, backing, mnt::CallCtx { ptr: 0, ns_path: nsp, mnt_id: mid, hidden_flags: None, ns: None, via, out: None, parked: false });
         }
     }
     Ok(())
@@ -7532,7 +7547,7 @@ fn rewrite_ns0(msg: &mut Message, idx: usize, buf: &mut Vec<u8>, mid_out: &mut O
     let Some((raw, n)) = read_cstr_raw(arg(msg, idx) as usize) else { return Err(-14) };
     mnt0_check(msg, &b, mid, fl, &raw[..n], follow)?;
     if mid != 0 { *mid_out = Some(mid); }
-    rewrite_to(msg, idx, buf, b, mnt::CallCtx { ptr: 0, ns_path: Vec::new(), mnt_id: mid, hidden_flags: Some(fl), ns: None, via, out: None });
+    rewrite_to(msg, idx, buf, b, mnt::CallCtx { ptr: 0, ns_path: Vec::new(), mnt_id: mid, hidden_flags: Some(fl), ns: None, via, out: None, parked: false });
     if mid == 0 && via.is_none() { mnt::callctx_clear(sched::current_pid(), buf.as_ptr() as usize); }
     Ok(())
 }
@@ -7580,8 +7595,10 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
             // The mount a /proc link led to counts until a symlink leaves it.
             let via = cx.via.and_then(|m| if end == ns && mid == cx.mnt_id { Some(m) } else { mnt_rec_left(m) });
             via_check(msg, &backing, via, path, follow)?;
-            if nsp != cx.ns_path || end != ns {
-                rewrite_to(msg, idx, buf, backing, mnt::CallCtx { ptr: 0, ns_path: nsp, mnt_id: mid, hidden_flags: None, ns: foreign.filter(|_| end == ns), via, out: None });
+            // (A path that led through another task's root is not what the tree says: it stays.)
+            if cx.parked && nsp == cx.ns_path && end == ns && proc_magic_hop(&backing) { return Err(mnt::moves::VFS_EMOVED_FAR); }
+            if nsp != cx.ns_path || end != ns || (cx.parked && !proc_magic_hop(&backing)) {
+                rewrite_to(msg, idx, buf, backing, mnt::CallCtx { ptr: 0, ns_path: nsp, mnt_id: mid, hidden_flags: None, ns: foreign.filter(|_| end == ns), via, out: None, parked: false });
                 return Ok(());
             }
         }
@@ -7642,7 +7659,7 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
     let ptr2 = buf.as_ptr() as usize;
     if on.is_some() || via.is_some() {
         let (id, fl) = on.unwrap_or((0, 0));
-        mnt::callctx_set(pid, mnt::CallCtx { ptr: ptr2, ns_path: Vec::new(), mnt_id: id, hidden_flags: Some(fl), ns: None, via, out: None });
+        mnt::callctx_set(pid, mnt::CallCtx { ptr: ptr2, ns_path: Vec::new(), mnt_id: id, hidden_flags: Some(fl), ns: None, via, out: None, parked: false });
     // The mount of namespace 0 the path is still in: its flags, and the descriptor belongs to it.
     } else if let Some(c) = mnt::callctx_get(pid, ptr).filter(|c| !left && c.hidden_flags.is_some() && mnt::ns0::is_gen(c.mnt_id) && mnt::ns0::holds_landed(c.mnt_id, path, &buf[..buf.len() - 1])) {
         mnt::callctx_set(pid, mnt::CallCtx { ptr: ptr2, ..c });
@@ -7676,6 +7693,11 @@ pub fn handle_held(msg: &Message, caller_pid: u32, r: &FileRef) -> Message {
 /// Close every descriptor of `pid` (used to tear down an overlay pseudo-pid).
 pub(crate) fn handle_close_all_pub(pid: u32) -> Message { handle_close_all(pid) }
 
+/// The rewritten paths of a call go, and their notes before them.
+fn forget(b0: &Vec<u8>, b1: &Vec<u8>) {
+    for b in [b0, b1] { if !b.is_empty() { mnt::callctx_clear(sched::current_pid(), b.as_ptr() as usize); } }
+}
+
 /// `handle` for a caller that is already canonical (no tgid mapping): the
 /// overlay's pseudo-pids are not scheduler tasks, so `tgid_of` must not see them.
 pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
@@ -7693,6 +7715,7 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
         let was_strict = sched::strict_links();
         // In namespace 0 the file systems follow links themselves, except when every path of the call was resolved here.
         let ns0 = !was_strict && sched::current_mntns() == 0;
+        let me = sched::current_pid();
         let mut attempt = 0;
         let mut redirects = 0u32;
         // The links followed to where each argument is now and the work for it: each path has its own limits.
@@ -7703,6 +7726,7 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
         let mut redir: [Option<Vec<u8>>; 2] = [None, None];
         // The context of an argument that was redirected rests meanwhile: the call goes on elsewhere.
         let mut resting: [Option<mnt::CallCtx>; 2] = [None, None];
+        let mut again = 0;
         let out = loop {
             let mut b0: Vec<u8> = Vec::new();
             let mut b1: Vec<u8> = Vec::new();
@@ -7716,7 +7740,11 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
             if ns0 && sched::strict_links() { sched::set_strict_links(false); }
             let (mut now, mut sent) = (used, None);
             let _ = walks::set((now[0], work[0]));
+            let own = sched::current_mntns();
+            let gens = |ns| mnt::moves::gen(ns);
+            let (gen, any) = (gens(own), gens(mnt::moves::ANY));
             let mut r = match rewrite_one(&mut m, p0, &mut b0, &mut i0) {
+                Err(mnt::moves::VFS_EMOVED) if again < mnt::moves::TRIES => { again += 1; forget(&b0, &b1); continue; }
                 Err(e) => err_reply(e),
                 Ok(()) => {
                     let first = ns0 && (p0.is_none() || sched::strict_links());
@@ -7724,6 +7752,7 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                     (now[0], work[0]) = walks::get();
                     let _ = walks::set((now[1], work[1]));
                     match rewrite_one(&mut m, p1, &mut b1, &mut i1) {
+                    Err(mnt::moves::VFS_EMOVED) if again < mnt::moves::TRIES => { again += 1; forget(&b0, &b1); continue; }
                     Err(e) => err_reply(e),
                     Ok(()) => {
                         if ns0 && !first && p1.is_some() && sched::strict_links() { sched::set_strict_links(false); }
@@ -7735,7 +7764,23 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                         let w = work[0].max(work[1]);
                         let _ = if p1.is_some() { walks::set_two([(at(p0), now[0]), (at(p1), now[1])], w) } else { walks::set((now[0], w)) };
                         sent = Some(w);
-                        if xdev { err_reply(-18) } else { dispatch(&m, caller_pid) }
+                        // Mounts moved with a directory while the names were translated: once more. (What the kernel
+                        // translated is noted since then, so a rename waits for it.)
+                        // For a path of another namespace the renames there count.
+                        let gate = |b: &Vec<u8>| {
+                            if b.is_empty() { return Ok(false); }
+                            let (at, ns) = (b.as_ptr() as usize, mnt::callctx_moves(b.as_ptr() as usize));
+                            Ok(mnt::moves::gate(ns, &b[..b.len() - 1], at)? || (ns != own && gens(ns) != any))
+                        };
+                        match gate(&b0).and_then(|a| Ok(a | gate(&b1)?)) {
+                            Err(e) => err_reply(e),
+                            Ok(waited) if waited || gens(own) != gen => {
+                                if again < mnt::moves::TRIES { again += 1; forget(&b0, &b1); continue; }
+                                err_reply(-16)
+                            }
+                            Ok(_) if xdev => err_reply(-18),
+                            Ok(_) => dispatch(&m, caller_pid),
+                        }
                     }
                     }
                 },
@@ -7745,9 +7790,13 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
             let upto = |k: usize, links: u32| links.max(now[k]);
             // Contexts registered for the rewritten buffers die with them (a stale
             // entry would be found again when the allocator reuses the address).
-            let me = sched::current_pid();
-            if !b0.is_empty() { mnt::callctx_clear(me, b0.as_ptr() as usize); }
-            if !b1.is_empty() { mnt::callctx_clear(me, b1.as_ptr() as usize); }
+            forget(&b0, &b1);
+            // Only the callers of rename translate their names again.
+            if reply_val(&r) == mnt::moves::VFS_EMOVED as i64 && m.tag != VFS_RENAME { r = err_reply(-16); }
+            // (Of two paths: the calls that have two do it.)
+            if reply_val(&r) == mnt::moves::VFS_EMOVED_FAR as i64 {
+                r = err_reply(if matches!(m.tag, VFS_RENAME | VFS_LINK) { mnt::moves::VFS_EMOVED } else { -16 });
+            }
             // One operand of a rename/link was redirected into a VFS-served tree while the
             // other still names an f2fs path through a link into one: the mismatch reads as
             // EXDEV. Resolve the other operand's parent the same way, then retry.
@@ -7868,7 +7917,7 @@ fn redirect_ctx(me: u32, n: &[u8], on: Option<(u32, u8)>, was: Option<&mnt::Call
     let via = was.and_then(|c| c.via).and_then(mnt_rec_left);
     if on.is_none() && via.is_none() { return; }
     let (id, fl) = on.unwrap_or((0, 0));
-    mnt::callctx_set(me, mnt::CallCtx { ptr: n.as_ptr() as usize, ns_path: Vec::new(), mnt_id: id, hidden_flags: Some(fl), ns: None, via, out: None });
+    mnt::callctx_set(me, mnt::CallCtx { ptr: n.as_ptr() as usize, ns_path: Vec::new(), mnt_id: id, hidden_flags: Some(fl), ns: None, via, out: None, parked: false });
 }
 
 /// Where a symbolic link led, `n`, as the path of the file system that is mounted there, and the alias or bind mount of
@@ -7937,7 +7986,7 @@ fn dots_walked(mut n: Vec<u8>) -> Result<Vec<u8>, i32> {
                 Some(sv) => {
                     let len = b.len();
                     b.push(0);
-                    mnt::callctx_set(me, mnt::CallCtx { ptr: b.as_ptr() as usize, ns_path: Vec::new(), mnt_id: on.map_or(0, |m| m.0), hidden_flags: on.map(|m| m.1), ns: None, via: None, out: None });
+                    mnt::callctx_set(me, mnt::CallCtx { ptr: b.as_ptr() as usize, ns_path: Vec::new(), mnt_id: on.map_or(0, |m| m.0), hidden_flags: on.map(|m| m.1), ns: None, via: None, out: None, parked: false });
                     let _ = sched::link_redirect_take();
                     let r = sv.resolve_dir(&FSCORE_HOST, &b[..len], me);
                     mnt::callctx_clear(me, b.as_ptr() as usize);
@@ -18908,6 +18957,110 @@ const RENAME_EXCHANGE: usize = 2;
 // all of /tmp's mutating operations at the pivoted-root F2FS mount.
 
 fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Message {
+    let ((obuf, olen), (nbuf, nlen)) = match (read_cstr_raw(old_ptr), read_cstr_raw(new_ptr)) { (Some(o), Some(n)) => (o, n), _ => return err_reply(-14) };
+    let (o, n) = (strip_trailing_slash(&obuf[..olen]), strip_trailing_slash(&nbuf[..nlen]));
+    if o == n { return rename_in_fs(pid, old_ptr, new_ptr, flags); }
+    // The mount tables are asked for the directories that the names lead to. The file system gets the names as they are.
+    let found = mnt::moves::names_of(o, n);
+    let loose = matches!(found, mnt::moves::Names::Loose);
+    let (o, n): (&[u8], &[u8]) = if let mnt::moves::Names::Straight(o, n) = &found { (o, n) } else { (o, n) };
+    if o == n { return rename_in_fs(pid, old_ptr, new_ptr, flags); }
+    // An overlay renames in its upper directory too.
+    let upper = if !mnt::moves::uppers() { None } else {
+        find_mount_port(o).filter(|p| find_mount_port(n) == Some(*p)).and_then(|p| mnt::moves::upper_of(p).map(|u| (p, u))).map(|(port, up)| {
+            let plen = mount_prefix_by_port(port).map_or(0, |p| if p == "/" { 0 } else { p.len() });
+            let below = |p: &[u8]| { let mut v = if up == b"/" { Vec::new() } else { up.clone() }; v.extend_from_slice(p.get(plen..).unwrap_or(b"")); v };
+            (below(o), below(n))
+        })
+    };
+    let (uo, un): (&[u8], &[u8]) = upper.as_ref().map_or((o, n), |(a, b)| (a, b));
+    let names = [o, n, uo, un];
+    let names = if upper.is_some() { &names[..] } else { &names[..2] };
+    // From here on no mount is made at the names, and what is made there already is seen below. (Also when the task is killed.)
+    let _stay = sched::ksync::must_finish();
+    let _run = match mnt::moves::renaming(names, loose) { Ok(r) => r, Err(e) => return err_reply(e) };
+    if loose && !mnt::moves::still_loose(names) { return err_reply(mnt::moves::VFS_EMOVED); }
+    let touch = !loose && names.iter().any(|p| mnt::moves::may_touch(p));
+    // The place of a mounted volume is what its driver, the router and its open files know it by, and calls on their way to it
+    // carry it: it stays where it is.
+    if touch {
+        let linked = mnt::moves::linked();
+        let below = |v: &[u8]| names.iter().any(|p| v.len() > p.len() && alias::under(v, p));
+        let at = |v: &[u8]| below(v) || linked.iter().flat_map(|l| l.iter()).any(|(s, r)| s[..] == *v && below(r));
+        if MOUNTS.lock().iter().any(|e| e.in_use && at(e.prefix.as_bytes())) { return err_reply(-16); }
+    }
+    let exchange = flags & 2 != 0;
+    let id = |p: &[u8]| -> Option<(u64, u64)> {
+        let mut z = p.to_vec();
+        z.push(0);
+        let mut st = [0u8; STAT_SIZE];
+        (reply_val(&stat_common(z.as_ptr() as usize, st.as_mut_ptr() as usize, false)) >= 0).then(|| read_stat_id(st.as_ptr() as usize))
+    };
+    let pairs = || {
+        let mut v = Vec::new();
+        v.push(mnt::moves::Pair { old: o.to_vec(), new: n.to_vec() });
+        if let Some((old, new)) = &upper { v.push(mnt::moves::Pair { old: old.clone(), new: new.clone() }); }
+        // Mounts that are recorded by another way to the same directory.
+        let more: Vec<_> = v.iter().flat_map(|q| mnt::moves::spelled(q, exchange)).collect();
+        v.extend(more);
+        v
+    };
+    let catch_up = |r: &Message| {
+        let done = match reply_val(r) {
+            v if v >= 0 => exchange || id(o).is_none(),
+            -4 | -110 => !exchange && id(o).is_none() && id(n).is_some(),
+            _ => false,
+        };
+        if done { mnt::moves::late(pairs(), exchange); }
+    };
+    // No mount is there. It may take long; a copy of a mount that is made in a new namespace meanwhile goes along as well.
+    let mounts = mnt::moves::tables();
+    let plain = || {
+        let r = rename_in_fs(pid, old_ptr, new_ptr, flags);
+        if mnt::moves::tables() != mounts && !mnt::moves::mine() && names.iter().any(|p| mnt::moves::may_touch(p)) { catch_up(&r); }
+        r
+    };
+    if !touch { return plain(); }
+
+    let before = id(o);
+    // Others wait for a rename that moves mounts: one that can be seen to fail does not get that far.
+    if let Err(e) = rename_can_be(pid, o, n, flags, before.is_some(), id(n).is_some()) { return err_reply(e); }
+    let mv = match mnt::moves::begin(pairs(), exchange) {
+        Ok(None) => return plain(),
+        Ok(Some(m)) => m,
+        Err(e) => return err_reply(e),
+    };
+    let r = rename_in_fs(pid, old_ptr, new_ptr, flags);
+    let done = match reply_val(&r) {
+        // Two names of one file: it succeeds and does nothing.
+        v if v >= 0 => exchange || id(o) != before,
+        // Interrupted, or the server took too long: it may have renamed all the same.
+        -4 | -110 => id(n) == before,
+        _ => false,
+    };
+    mv.finish(done);
+    r
+}
+
+/// What can be seen to be wrong with a rename from `o` to `n` before it is tried, in the order of Linux. The filesystem checks
+/// all of it again.
+fn rename_can_be(pid: u32, o: &[u8], n: &[u8], flags: usize, old_there: bool, new_there: bool) -> Result<(), i32> {
+    let vol = |p: &[u8]| if tmpfs_path(p).is_some() { Some(0) } else { find_mount_port(p) };
+    if vol(o) != vol(n) { return Err(-18); }
+    if !old_there { return Err(-2); }
+    if new_there && flags & 1 != 0 { return Err(-17); }
+    if !new_there && flags & 2 != 0 { return Err(-2); }
+    for p in [o, n] {
+        let mut dir = p[..p.iter().rposition(|&b| b == b'/').unwrap_or(0).max(1)].to_vec();
+        dir.push(0);
+        // (Not every place answers: -38.)
+        let r = reply_val(&handle_access(pid, dir.as_ptr() as usize, 3, true));
+        if r == -13 || r == -30 { return Err(r as i32); }
+    }
+    Ok(())
+}
+
+fn rename_in_fs(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Message {
     mnt::name_gen_bump(); // mntiso-bindpin: bind pins re-verify after this
     let (obuf, olen) = match read_cstr_raw(old_ptr) { Some(r) => r, None => return err_reply(-14) };
     let (nbuf, nlen) = match read_cstr_raw(new_ptr) { Some(r) => r, None => return err_reply(-14) };
@@ -19062,6 +19215,7 @@ fn bindpin_orphan_unlink(pid: u32, path: &[u8]) -> Option<Message> {
         let r = handle_rename(pid, o.as_ptr() as usize, n.as_ptr() as usize, 1);
         match reply_val(&r) {
             -17 => continue,
+            v if v == mnt::moves::VFS_EMOVED as i64 => continue,
             v if v >= 0 => { mnt::orphan_adopt(path, &hidden); return Some(r); }
             _ => return Some(r),
         }
@@ -19847,7 +20001,7 @@ fn call_port_on(port: u32, m: Message, pb: &[u8], on: Option<(u32, u8)>) -> i64 
     let me = sched::current_pid();
     let on = on.filter(|_| sched::current_mntns() == 0);
     if let Some((id, fl)) = on {
-        mnt::callctx_set(me, mnt::CallCtx { ptr: pb.as_ptr() as usize, ns_path: Vec::new(), mnt_id: id, hidden_flags: Some(fl), ns: None, via: None, out: None });
+        mnt::callctx_set(me, mnt::CallCtx { ptr: pb.as_ptr() as usize, ns_path: Vec::new(), mnt_id: id, hidden_flags: Some(fl), ns: None, via: None, out: None, parked: false });
     }
     let r = reply_val(&call_port(port, m));
     if on.is_some() { mnt::callctx_clear(me, pb.as_ptr() as usize); }
