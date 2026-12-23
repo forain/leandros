@@ -180,7 +180,7 @@ pub(super) fn admit(eng: usize, key: Key, uid: u32, ring_size: u32) -> Result<()
             if c.lrc(eng, key, ring, 0).is_ok() { return Ok(()); }
             if !c.busy(eng, key) { LEDGER.lock().put(eng, key); }
         }
-        // Not under CORE: this takes a while, and the other clients go on.
+        // Not under CORE, so the engines go on while this takes its time. The caller holds STATE: other submits wait.
         let Some(want) = reclaim.next() else { return Err(12) };
         if crate::kenv::mm::pagecache::reclaim_below(want, gt::LOW4G) == 0 { return Err(12); }
     }
