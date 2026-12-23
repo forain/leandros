@@ -396,8 +396,22 @@ pub unsafe fn run(hw: &mut HwVcpu, check: bool, abort: Option<&dyn Fn() -> bool>
         if ctx.host_spec != eff { wrmsr_raw(MSR_SPEC_CTRL, eff); }
     }
 
+    // DR7 is 0x400 (nothing enabled) in the host after every #VMEXIT and the host sets no hardware breakpoints, so the
+    // guest's addresses may stay behind in DR0-3; another vCPU cannot read them (its accesses are intercepted first).
+    if hw.dr_load {
+        let d = &hw.dr;
+        asm!("mov dr0, {}", "mov dr1, {}", "mov dr2, {}", "mov dr3, {}", in(reg) d[0], in(reg) d[1], in(reg) d[2], in(reg) d[3],
+             options(nomem, nostack, preserves_flags));
+    }
+
     let abi_bad = if check { svm_vmrun_canary(&mut ctx) } else { svm_vmrun_asm(&mut ctx); 0 };
 
+    if hw.dr_save {
+        let (a, b, d, e): (u64, u64, u64, u64);
+        asm!("mov {}, dr0", "mov {}, dr1", "mov {}, dr2", "mov {}, dr3", out(reg) a, out(reg) b, out(reg) d, out(reg) e,
+             options(nomem, nostack, preserves_flags));
+        hw.dr = [a, b, d, e];
+    }
     if hw.switch_tsc_aux && c.rdtscp { wrmsr_raw(MSR_TSC_AUX, host_aux); }
     if hw.xcr0 != 0 && c.xsave && host_xcr0 != 0 && host_xcr0 != hw.xcr0 { xsetbv0(host_xcr0); }
     let state_changed = match before { Some(b) => host_snapshot(&c) != b, None => false };

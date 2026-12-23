@@ -262,6 +262,14 @@ fn prepare_entry(vm: &Vm, st: &mut XState, run: *mut KvmRun) {
         let c = &mut st.vmcb().control;
         if st.nmi_masked { c.intercepts[vmcb::W3] |= w3::IRET; } else { c.intercepts[vmcb::W3] &= !w3::IRET; }
     }
+    // DR0-3: loaded while the guest has a breakpoint enabled or may access them; otherwise the first access exits.
+    {
+        let v = st.vmcb();
+        let (open, bp) = (st.dr_open, v.save.dr7 & 0xff != 0);
+        v.control.intercepts[vmcb::W_DR] = if open { 0 } else { !0 };
+        st.hw.0.dr_load = open || bp;
+        st.hw.0.dr_save = open;
+    }
     // One event per VMRUN.
     match events::events_to_inject(&st.ev) {
         Some(e) => { let (w, err) = events::encode(&e); let c = &mut st.vmcb().control; c.event_inj = w; c.event_inj_err = err; }
@@ -312,6 +320,7 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun, tota
             return internal_error_ret(run, &[0xdead_0000, 0]);
         }
         if !ran { continue; }
+        st.dr_open = false;
         *total += 1;
         // Whatever was injected has been consumed; EXITINTINFO says what is still undelivered.
         st.ev.exception.injected = 0; st.ev.interrupt.injected = 0; st.ev.nmi.injected = 0;
@@ -504,10 +513,14 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -
             Flow::Resume
         }
         xc::WBINVD | xc::INVD => { advance(st); Flow::Resume }
-        xc::MONITOR | xc::MWAIT | xc::VMRUN | xc::VMLOAD | xc::VMSAVE | xc::STGI | xc::CLGI | xc::SKINIT | xc::RDPRU => {
+        xc::MONITOR | xc::MWAIT | xc::VMRUN | xc::VMLOAD | xc::VMSAVE | xc::STGI | xc::CLGI | xc::SKINIT | xc::RDPRU | xc::INVLPGA => {
             st.queue_exception(6, None);
             Flow::Resume
         }
+        // A debug register access: let the guest do it itself for one entry.
+        0x20..=0x3f => { st.dr_open = true; Flow::Resume }
+        // The PMU is the host's (the guest has none); INVLPGA is an SVM instruction, and SVM is hidden.
+        xc::RDPMC => { st.queue_exception(13, Some(0)); Flow::Resume }
         0x41 => { st.queue_exception(1, None); Flow::Resume }          // #DB: reflect
         0x51 => { st.queue_exception(17, Some(0)); Flow::Resume }      // #AC: reflect
         xc::INVALID => {

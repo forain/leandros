@@ -1,7 +1,9 @@
 //! Minimal x86 instruction emulator for MMIO / string-PIO exits (svm.md D4). Table-free decoder for exactly:
 //! MOV 88/89/8A/8B/C6/C7/A0-A3, MOVZX 0F B6/B7, MOVSX 0F BE/BF, MOVSXD 63, MOVS A4/A5, STOS AA/AB, INS 6C/6D,
 //! OUTS 6E/6F (all with REP), and the flag-only compares CMP 38-3B / 80,81,83 /7 and TEST 84/85 / F6,F7 /0 (r/m forms:
-//! RFLAGS CF PF AF ZF SF OF are computed, nothing is written back; the guests' MMIO accesses do `test [mem], imm`). All legacy prefixes, REX, 16/32/64-bit modes, 16/32/64-bit addressing, RIP-relative.
+//! RFLAGS CF PF AF ZF SF OF are computed, nothing is written back; the guests' MMIO accesses do `test [mem], imm`), and
+//! ADD OR ADC SBB AND SUB XOR with a memory operand (00-33, 80,81,83 /0-6; LOCK allowed on the store forms: a device
+//! register sees one read and one write, as with Linux). All legacy prefixes, REX, 16/32/64-bit modes, 16/32/64-bit addressing, RIP-relative.
 //! Anything else decodes to [`DecErr::Unsupported`] (the caller logs the bytes and injects #UD / fails the exit).
 //!
 //! Pure. Memory goes through [`Env`], which translates and classifies (RAM vs MMIO). An access that must leave the
@@ -130,7 +132,7 @@ pub trait Env {
 pub enum Outcome {
     /// Instruction retired, RIP advanced.
     Done,
-    /// Batch limit hit mid-REP: state is consistent, run again.
+    /// Batch limit hit mid-REP, or a LOCK operation turned out to be on RAM: state is consistent, let the guest go on from it.
     Restart,
     /// Perform this access, then [`Emul::resume`].
     Io(IoReq),
@@ -156,6 +158,11 @@ pub enum Kind {
     CmpRm { rm_dest: bool },
     /// 80/81/83 /7: flags of r/m - imm.
     CmpImm,
+    /// 00-33: ALU operation `op` (0 ADD, 1 OR, 2 ADC, 3 SBB, 4 AND, 5 SUB, 6 XOR) on memory and a register; `store`:
+    /// the memory operand is the destination.
+    AluRm { op: u8, store: bool },
+    /// 80/81/83 /0-6: ALU operation on memory and an immediate.
+    AluImm { op: u8 },
     /// 84/85: flags of r/m & reg.
     TestRm,
     /// F6/F7 /0 (and the /1 alias): flags of r/m & imm.
@@ -186,6 +193,7 @@ pub struct Insn {
     pub seg: u8,
     pub segov: bool,
     pub rep: bool,
+    pub lock: bool,
     pub rex: bool,
     pub modrm: Option<ModRm>,
     pub base: Option<u8>,
@@ -256,8 +264,8 @@ impl Insn {
             }
             rex = 0;
         }
-        if lock {
-            // LOCK on MOV / string ops is #UD.
+        if lock && !((op < 0x34 && op & 7 < 2) || matches!(op, 0x80 | 0x81 | 0x83)) {
+            // LOCK is #UD but on a read-modify-write of memory (of those, only the ALU forms are in the set).
             return Err(DecErr::Invalid);
         }
         let rex_w = rex & 8 != 0;
@@ -294,6 +302,7 @@ impl Insn {
             seg: segov.unwrap_or(DS as u8),
             segov: segov.is_some(),
             rep,
+            lock,
             rex: has_rex,
             modrm: None,
             base: None,
@@ -316,6 +325,13 @@ impl Insn {
             }
             0x38..=0x3b => {
                 i.kind = Kind::CmpRm { rm_dest: op < 0x3a };
+                if op & 1 == 0 {
+                    opsz = 1;
+                }
+                want_modrm = true;
+            }
+            0x00..=0x33 if op & 7 < 4 => {
+                i.kind = Kind::AluRm { op: op >> 3, store: op & 2 == 0 };
                 if op & 1 == 0 {
                     opsz = 1;
                 }
@@ -401,7 +417,13 @@ impl Insn {
             }
             let ext = (m >> 3) & 7;
             match i.kind {
-                Kind::CmpImm if ext != 7 => return Err(DecErr::Unsupported), // ADD/OR/ADC/SBB/AND/SUB/XOR
+                Kind::CmpImm if ext != 7 => i.kind = Kind::AluImm { op: ext },
+                Kind::CmpImm if lock => return Err(DecErr::Invalid),
+                _ => {}
+            }
+            match i.kind {
+                // The register forms access no memory: they never need the emulator.
+                Kind::AluRm { .. } | Kind::AluImm { .. } if md == 3 => return Err(DecErr::Unsupported),
                 Kind::TestImm if ext > 1 => return Err(DecErr::Unsupported), // NOT/NEG/MUL/IMUL/DIV/IDIV
                 _ => {}
             }
@@ -423,7 +445,7 @@ impl Insn {
             };
             i.imm = c.sint(n)? as u64;
         }
-        if matches!(i.kind, Kind::CmpImm | Kind::TestImm) {
+        if matches!(i.kind, Kind::CmpImm | Kind::TestImm | Kind::AluImm { .. }) {
             // 83 takes a sign-extended imm8; the others imm8 / imm16 / imm32 (sign-extended for 64-bit operands)
             let n = if op == 0x83 || opsz == 1 {
                 1
@@ -521,6 +543,8 @@ enum Pend {
     OutsMem,
     /// Read completion for a compare / test: compute the flags.
     Flags,
+    /// Read of an ALU operation done: compute, then write the register or the memory.
+    Alu,
     /// The access finished; step / retire.
     Retire,
 }
@@ -569,6 +593,40 @@ fn mask(sz: u8) -> u64 {
 fn sext(v: u64, sz: u8) -> u64 {
     let sh = 64 - 8 * sz as u32;
     (((v << sh) as i64) >> sh) as u64
+}
+
+/// `a op b` at `sz` bytes (operands masked to it): the result and the six status flags. `op` is the ModRM.reg numbering:
+/// 0 ADD, 1 OR, 2 ADC, 3 SBB, 4 AND, 5 SUB, 6 XOR (AF of the logical ones is undefined; 0 here).
+fn alu(op: u8, a: u64, b: u64, carry: bool, sz: u8) -> (u64, u64) {
+    let msb = 1u64 << (8 * sz as u32 - 1);
+    let c = (carry && (op == 2 || op == 3)) as u64;
+    let (res, cf, af, of);
+    match op {
+        0 | 2 => {
+            let full = a as u128 + b as u128 + c as u128;
+            res = full as u64 & mask(sz);
+            cf = full > mask(sz) as u128;
+            af = (a ^ b ^ res) & 0x10 != 0;
+            of = !(a ^ b) & (a ^ res) & msb != 0;
+        }
+        3 | 5 => {
+            res = a.wrapping_sub(b).wrapping_sub(c) & mask(sz);
+            cf = (a as u128) < b as u128 + c as u128;
+            af = (a ^ b ^ res) & 0x10 != 0;
+            of = (a ^ b) & (a ^ res) & msb != 0;
+        }
+        _ => {
+            res = match op { 1 => a | b, 4 => a & b, _ => a ^ b };
+            (cf, af, of) = (false, false, false);
+        }
+    }
+    let f = cf as u64 * RFLAGS_CF
+        | ((res as u8).count_ones() & 1 == 0) as u64 * RFLAGS_PF
+        | af as u64 * RFLAGS_AF
+        | (res == 0) as u64 * RFLAGS_ZF
+        | (res & msb != 0) as u64 * RFLAGS_SF
+        | of as u64 * RFLAGS_OF;
+    (res, f)
 }
 
 fn get_reg(r: &Regs, n: u8, sz: u8, rex: bool) -> u64 {
@@ -673,6 +731,7 @@ impl Emul {
                 self.flags_complete(r, data);
                 None
             }
+            Pend::Alu => self.alu_complete(r, env, data),
             Pend::Retire => None,
             Pend::MovsSrc | Pend::InsPort => match self.lin(r, ES, r.gpr[RDI]) {
                 Ok(dst) => self.put(env, dst, data & mask(i.opsz)),
@@ -737,25 +796,37 @@ impl Emul {
             Kind::TestRm => (rm, regv, false),
             _ => (rm, imm, false),
         };
-        let msb = 1u64 << (8 * sz as u32 - 1);
-        let (res, cf, af, of);
-        if sub {
-            res = a.wrapping_sub(b) & mask(sz);
-            cf = a < b;
-            af = (a ^ b ^ res) & 0x10 != 0;
-            of = (a ^ b) & (a ^ res) & msb != 0;
+        r.rflags = (r.rflags & !RFLAGS_ARITH) | alu(if sub { 5 } else { 4 }, a, b, false, sz).1;
+    }
+
+    /// The memory operand of an ALU operation is read: compute, write the result back (memory or register), set the
+    /// flags. A fault of the write leaves the flags alone. `None` = done, `Some` = the write is I/O or an exception.
+    fn alu_complete(&mut self, r: &mut Regs, env: &mut dyn Env, memval: u64) -> Option<Outcome> {
+        let i = self.insn;
+        let (sz, m) = (i.opsz, i.modrm.unwrap());
+        let mem = memval & mask(sz);
+        let regv = get_reg(r, m.reg, sz, i.rex);
+        let cf = r.rflags & RFLAGS_CF != 0;
+        let (op, a, b, store) = match i.kind {
+            Kind::AluRm { op, store: true } => (op, mem, regv, true),
+            Kind::AluRm { op, .. } => (op, regv, mem, false),
+            Kind::AluImm { op } => (op, mem, i.imm & mask(sz), true),
+            _ => return Some(Outcome::Exception(Exc::ud())),
+        };
+        let (res, f) = alu(op, a, b, cf, sz);
+        let o = if store {
+            match self.mem_lin(r) {
+                Ok(l) => self.put(env, l, res),
+                Err(e) => Some(Outcome::Exception(e)),
+            }
         } else {
-            res = a & b;
-            (cf, af, of) = (false, false, false);
+            set_reg(r, m.reg, sz, i.rex, res);
+            None
+        };
+        if !matches!(o, Some(Outcome::Exception(_))) {
+            r.rflags = (r.rflags & !RFLAGS_ARITH) | f;
         }
-        let mut f = 0u64;
-        f |= cf as u64 * RFLAGS_CF;
-        f |= ((res as u8).count_ones() & 1 == 0) as u64 * RFLAGS_PF;
-        f |= af as u64 * RFLAGS_AF;
-        f |= (res == 0) as u64 * RFLAGS_ZF;
-        f |= (res & msb != 0) as u64 * RFLAGS_SF;
-        f |= of as u64 * RFLAGS_OF;
-        r.rflags = (r.rflags & !RFLAGS_ARITH) | f;
+        o
     }
 
     /// Memory write; `None` = done, `Some` = I/O or exception.
@@ -849,6 +920,21 @@ impl Emul {
                 };
                 self.flags_complete(r, v);
                 None
+            }
+            Kind::AluRm { .. } | Kind::AluImm { .. } => {
+                let l = match self.mem_lin(r) {
+                    Ok(l) => l,
+                    Err(e) => return Some(Outcome::Exception(e)),
+                };
+                let v = match self.get(env, l, i.opsz, Pend::Alu) {
+                    Ok(v) => v,
+                    Err(o) => return Some(o),
+                };
+                if i.lock {
+                    // RAM after all (the mapping changed under us): only the CPU can do it atomically.
+                    return Some(Outcome::Restart);
+                }
+                self.alu_complete(r, env, v)
             }
             Kind::Movs => {
                 let src = match self.lin(r, i.seg as usize, r.gpr[RSI]) {
