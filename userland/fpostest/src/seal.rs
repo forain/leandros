@@ -126,8 +126,28 @@ pub fn stores(o: &mut Out) {
         unsafe { munmap(p, 2 * PG); close(pi[0]); close(pi[1]); }
         o.say(bad.is_empty(), &format!("kstore {name}"), "single", if bad.is_empty() { if prot == R { "EFAULT each time, memory as it was".into() } else { "all store".into() } } else { bad.join("; ") });
     }
+    own_store(o, fro);
     unsafe { for x in [sealed, plain, ro, f, fro] { close(x); } }
     let _ = std::fs::remove_file(path);
+}
+
+/// The program's own store into memory it may only read is a SIGSEGV, also when a fork shares the page.
+fn own_store(o: &mut Out, fro: i32) {
+    extern "C" { fn mprotect(p: *mut u8, len: usize, prot: i32) -> i32; }
+    for (name, fd) in [("anonymous", -1), ("private file", fro)] {
+        let p = if fd < 0 { map(-1, RW, PRIVATE | 0x20) } else { map(fd, R, PRIVATE) }.unwrap();
+        if fd < 0 { unsafe { p.write_bytes(5, 2 * PG); assert!(mprotect(p, 2 * PG, R) == 0, "mprotect: errno {}", errno()); } }
+        let _ = unsafe { p.read_volatile() };
+        let c = unsafe { fork() };
+        if c == 0 { unsafe { p.write_volatile(9); _exit(0); } }
+        let (t, mut st, mut hung) = (std::time::Instant::now(), 0, false);
+        while unsafe { waitpid(c, &mut st, 1) } == 0 {
+            if t.elapsed().as_secs() >= 10 { hung = true; unsafe { kill(c, 9); waitpid(c, &mut st, 0); } break; }
+            std::thread::yield_now();
+        }
+        unsafe { munmap(p, 2 * PG); }
+        o.say(!hung && st & 0x7f == 11, &format!("kstore own store, {name}, after a fork"), "procs", if hung { "neither done nor killed after 10 s".into() } else { format!("wait status {st:#x}") });
+    }
 }
 
 /// F_SEAL_WRITE with mappings around.
