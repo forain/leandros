@@ -818,7 +818,8 @@ pub(crate) fn panic_restart() {
     }
 }
 
-/// Reset now: no sync, no driver, no wait for a lock (Linux `emergency_restart`).
+/// Reset without a sync and without a driver (Linux `emergency_restart`), after the few seconds `emergency_down` gives the log.
+/// Task context.
 /// For a watchdog whose orderly restart hangs; the disks see a power cut, which
 /// f2fs recovers from.
 pub fn emergency_restart(why: &str) -> ! {
@@ -826,11 +827,13 @@ pub fn emergency_restart(why: &str) -> ! {
     machine_restart(&RebootCfg::from_cmdline())
 }
 
-/// Say `why`, save the kernel log if that needs no waiting, interrupts off.
+/// Say `why`, give the kernel log `LOG_MS` to reach the disk, interrupts off. The log's own thread writes it: the disk may be
+/// what hangs, and a write that never returns must not hold back the cut.
 fn emergency_down(why: &str) {
+    const LOG_MS: u64 = 5_000;
     drivers::framebuffer::console_nowait();
     serial_print_str(why);
-    crate::klog::flush_stall();
+    crate::klog::flush_within(LOG_MS);
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
     drivers::rpi_misc::clear_trial_flag_nonblocking();
     unsafe {
