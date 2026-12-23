@@ -1962,6 +1962,49 @@ static void dead_pid(void) {
     pass(n);
 }
 
+/* A pid that did not exist when /proc/<pid> was opened exists as soon as a process gets it: the miss is not remembered. */
+static void pid_miss_then_live(void) {
+    const char *n = "pid_miss_then_live";
+    char p[64];
+    pid_t c = fork();
+    if (c == 0) _exit(0);
+    if (c < 0 || waitpid(c, NULL, 0) != c) { fail(n, "fork: %s", strerror(errno)); return; }
+    int tried = 0;
+    for (int round = 0; round < 20; round++) {
+        enum { AHEAD = 6 };
+        char missed[AHEAD + 1] = {0};
+        for (int i = 1; i <= AHEAD; i++) {
+            snprintf(p, sizeof p, "/proc/%d", (int)c + i);
+            int f = open(p, O_RDONLY | O_DIRECTORY);
+            if (f >= 0) close(f); else if (errno == ENOENT) missed[i] = 1;
+            snprintf(p, sizeof p, "/proc/%d/status", (int)c + i);
+            f = open(p, O_RDONLY);
+            if (f >= 0) { close(f); missed[i] = 0; }
+        }
+        pid_t base = c;
+        fflush(stdout);
+        c = fork();
+        if (c == 0) { pause(); _exit(0); }
+        if (c < 0) { fail(n, "fork: %s", strerror(errno)); return; }
+        int d = (int)c - (int)base, bad = 0;
+        if (d >= 1 && d <= AHEAD && missed[d]) {
+            tried++;
+            static const char *const f[] = { "", "/status", "/task", "/comm" };
+            for (unsigned i = 0; i < 4 && !bad; i++) {
+                snprintf(p, sizeof p, "/proc/%d%s", (int)c, f[i]);
+                int fd = open(p, O_RDONLY);
+                if (fd < 0) { bad = errno; break; }
+                close(fd);
+            }
+        }
+        kill(c, SIGKILL);
+        waitpid(c, NULL, 0);
+        if (bad) { fail(n, "open %s of a new process: %s", p, strerror(bad)); return; }
+    }
+    if (!tried) { skip(n, "(no process got a pid that was looked up before)"); return; }
+    pass(n);
+}
+
 /* /proc/<pid>/task: lists every live thread, is a directory, exited threads vanish. */
 static void task_dir(void) {
     const char *n = "task_dir";
@@ -2784,6 +2827,7 @@ int main(int argc, char **argv) {
 
     task_dir();
     dead_pid();
+    pid_miss_then_live();
     zombie();
     for (int i = 0; i < ndirs; i++) deleted_fd(dirs[i]);
     for (int i = 0; i < ndirs; i++) fd_reopen_romount(dirs[i]);

@@ -144,8 +144,8 @@ pub trait DirProvider: Send + Sync {
     /// Identity of the live child directory `name` (e.g. a bind sequence): a changed value means the object was
     /// removed and re-added, so it gets a new generation even when nobody looked while it was absent. 0 = none.
     fn token(&self, _name: &[u8]) -> u64 { 0 }
-    /// Which names exist depends on the calling task: "no such name" must not be remembered for the next one. The specs of
-    /// such a directory are [`Spec::per_caller`].
+    /// Which names exist depends on the calling task (or changes without a notice): "no such name" is not remembered.
+    /// For the names that are found, [`Spec::per_caller`] says the same.
     fn per_caller(&self) -> bool { false }
     /// Cheap liveness of child `name` for nodes whose spec does not depend on anything but existence (the owner may lag one
     /// cache lifetime): `Some(true)` lets a revalidation of a node with an unchanged token skip rebuilding its spec; `None`

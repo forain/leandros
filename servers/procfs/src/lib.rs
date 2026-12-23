@@ -43,6 +43,8 @@ fn pid_dir_spec(vname: &[u8]) -> Spec {
 /// `/proc/<pid>/task`: one directory per thread of the group (same file family as the process directory).
 struct TaskProv { vname: alloc::vec::Vec<u8> }
 impl fscore::synth::DirProvider for TaskProv {
+    // A pid that is free now, or free in this pid namespace only, may be somebody the next moment.
+    fn per_caller(&self) -> bool { true }
     fn lookup(&self, name: &[u8]) -> Option<Spec> {
         vfs_server::proc_task_tid(&self.vname, name)?;
         let (u, g) = vfs_server::proc_pid_owner(&self.vname, Some(name));
@@ -83,6 +85,8 @@ impl fscore::synth::DirProvider for TaskProv {
     }
 }
 impl fscore::synth::DirProvider for PidProv {
+    // A pid that is free now, or free in this pid namespace only, may be somebody the next moment.
+    fn per_caller(&self) -> bool { true }
     fn alive(&self, name: &[u8]) -> Option<bool> {
         if name == b"task" || !vfs_server::PROC_PID_SYNTH_FILES.iter().any(|f| *f == name) { return None; }
         Some(vfs_server::proc_family_live(&self.vname, self.tname.as_deref()))
@@ -188,6 +192,8 @@ impl fscore::synth::DirProvider for PidProv {
 struct RootProv;
 fn path_of(name: &[u8]) -> alloc::vec::Vec<u8> { let mut p = alloc::vec::Vec::with_capacity(6 + name.len()); p.extend_from_slice(b"/proc/"); p.extend_from_slice(name); p }
 impl fscore::synth::DirProvider for RootProv {
+    // A pid that is free now, or free in this pid namespace only, may be somebody the next moment.
+    fn per_caller(&self) -> bool { true }
     fn lookup(&self, name: &[u8]) -> Option<Spec> {
         if vfs_server::proc_pid_name_live(name) { Some(pid_dir_spec(name)) } else { None }
     }

@@ -383,3 +383,14 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
   `syscall` and for writing `comm`, their snapshot makers, the per-process part of the `/proc` listing, and the six tests for their
   snapshots that every `write(2)` to a tmpfs file went through.
 * The rows "legacy" of the tables above can no longer be measured: compare two commits (`proctest bench`).
+
+## Route test and misses (card proc-synth-open-close-perf)
+* The claims of files below a process are syntactic like those of its directories: with the old path gone nobody else could answer for a
+  dead one. An open or stat of `/proc/<pid>/status` runs the route test at least twice, and each resolved the pid name (two for a
+  `task/<tid>` file: process and thread).
+* A miss in a pid directory is not remembered (`DirProvider::per_caller`). It was, for one second and for every caller: a pid looked up in one
+  pid namespace, or before a process got it, was ENOENT for the process that had it. Test: proctest `pid_miss_then_live`.
+* `cred::proc_fresh` and its task-table lock are not on the way of a repeated open any more since the stamps of lane procrev.
+* To measure (nothing measured yet): `/bin/proctest bench 20000`, min of 5 boots, this branch against its base; rows `open+read
+  /proc/<pid>/{status,stat}`, `open+close /proc/<pid>`, `stat /proc/<pid>`; x86 KVM, aarch64 on a quiet machine (HVF or Pi KVM, not TCG). Expected: the file
+  rows down by the resolutions, none above +2 %.
