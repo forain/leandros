@@ -12253,7 +12253,13 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
             };
             if is_last {
                 let (d, l) = (KPath::from_ns(cur.clone())?, KPath::from_ns(next.clone())?);
-                if !vfs::link_follow_check(d.bytes(), l.bytes(), &mut target).map_err(|e| e as isize)? { todo.push(comp); continue; }
+                if !vfs::link_follow_check(d.bytes(), l.bytes(), &mut target).map_err(|e| e as isize)? {
+                    // A file has the name by now: no link was followed.
+                    swapped += 1;
+                    if swapped < 100 { hops -= 1; }
+                    todo.push(comp);
+                    continue;
+                }
             }
             if target.first() == Some(&b'/') {
                 if resolve & RESOLVE_BENEATH != 0 { return Err(-18); }
