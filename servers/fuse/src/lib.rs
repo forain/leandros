@@ -208,9 +208,11 @@ pub fn is_fuse_device(p: u32, dev_id: u32) -> bool {
     p != 0 && p == DEV_PORT.load(Ordering::Relaxed) && dev_id == 0
 }
 
-fn build(op: u32, unique: u64, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Vec<u8> {
+fn build(op: u32, unique: u64, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Vec<u8> { build_in(Vec::new(), op, unique, nodeid, c, parts) }
+/// [`build`] in the memory of `v`, which is empty.
+fn build_in(mut v: Vec<u8>, op: u32, unique: u64, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Vec<u8> {
     let body: usize = parts.iter().map(|p| p.len()).sum();
-    let mut v = Vec::with_capacity(IN_HDR + body);
+    v.reserve_exact(IN_HDR + body);
     v.extend_from_slice(&((IN_HDR + body) as u32).to_le_bytes());
     v.extend_from_slice(&op.to_le_bytes());
     v.extend_from_slice(&unique.to_le_bytes());
@@ -226,8 +228,9 @@ fn build(op: u32, unique: u64, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Vec<u8> 
 /// A request for `push`, which gives it its id. Made before any lock: it can be 1 MiB. ENOMEM without memory for a big one.
 pub(crate) fn message(op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Result<Vec<u8>, i32> {
     let n = IN_HDR + parts.iter().map(|p| p.len()).sum::<usize>();
-    if n > 8192 && Vec::<u8>::new().try_reserve_exact(n).is_err() { return Err(-12); }
-    Ok(build(op, 0, nodeid, c, parts))
+    let mut v = Vec::new();
+    if n > 8192 && v.try_reserve_exact(n).is_err() { return Err(-12); }
+    Ok(build_in(v, op, 0, nodeid, c, parts))
 }
 
 /// Queue a request that gets no reply (FORGET).
@@ -280,7 +283,7 @@ pub(crate) fn push_g(ci: usize, gen: Option<u32>, mut msg: Vec<u8>, held: [u64; 
                 break u;
             }
         }
-        if kenv::has_signal() { return Err(-4); }
+        if kenv::fatal() { return Err(-4); }
         kenv::poll_prepare_until(kenv::monotonic_ns() + 2_000_000);
         kenv::poll_commit();
     };
@@ -291,7 +294,7 @@ pub(crate) fn push_g(ci: usize, gen: Option<u32>, mut msg: Vec<u8>, held: [u64; 
 }
 
 /// Requests the daemon has taken whose caller was killed, for one user of a connection. With this many new requests of that
-/// user wait, until a signal, for the daemon to answer some: it cannot make the kernel keep more and more of them, and
+/// user wait, until it is killed, for the daemon to answer some: it cannot make the kernel keep more and more of them, and
 /// nobody else notices.
 const MAX_LEFT: usize = 2048;
 
@@ -312,9 +315,9 @@ impl Conn {
 /// How long the write-back of a process that ends still waits for one answer, as long as the daemon answers anything at all.
 const EXIT_GRACE_NS: u64 = 1_000_000_000;
 
-/// Wait for the answer to `unique` as `how` says. After a signal a request the daemon has not read yet is
-/// taken back; for one it has read the daemon gets an INTERRUPT and the wait goes on. Only the end of the process ends that:
-/// the request stays noted as `Left` until its answer comes.
+/// Wait for the answer to `unique` as `how` says. A signal does not end the wait, as on Linux: the daemon gets an
+/// INTERRUPT once it has read the request, and its answer counts. Only the end of the process ends the wait: a request that
+/// was not read yet is taken back then, one that was stays noted as `Left` until its answer comes.
 pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, how: &Wait) -> Result<Vec<u8>, Fail> {
     // The daemon was told about a signal (once is enough).
     let mut told = false;
@@ -329,7 +332,7 @@ pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, how: &Wait) -> Re
                 cn.stalled == cn.nreplies
             })
         });
-        if end || !how.nosig && !told && kenv::has_signal() {
+        if end || !how.nosig && !how.quiet && !told && kenv::has_signal() {
             // The request leaves the queue here and is freed after the lock.
             let mut _unread = None;
             let mut left = false;
@@ -341,10 +344,10 @@ pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, how: &Wait) -> Re
                 let Some(i) = cn.inflight.iter().position(|e| e.unique == unique) else { return Err(Fail::from(-4)) };
                 let at = cn.pending.iter().position(|r| u64_at(r, 8) == unique);
                 match at {
-                    Some(k) if !how.keep => { _unread = cn.pending.remove(k); cn.inflight.remove(i); }
+                    Some(k) if end && !how.keep => { _unread = cn.pending.remove(k); cn.inflight.remove(i); }
                     _ => {
-                        // Not before the daemon has the request itself.
-                        if at.is_none() && !how.nosig && !told { cn.interrupt(unique); told = true; }
+                        // Not before the daemon has the request itself: until then this comes by again.
+                        if at.is_none() && !how.nosig && !how.quiet && !told { cn.interrupt(unique); told = true; }
                         if end { cn.inflight[i].who = Who::Left; cn.nleft += 1; left = true; }
                     }
                 }

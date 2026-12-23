@@ -17,11 +17,14 @@ pub struct InitInfo {
     pub time_gran: u32,
 }
 
-/// How to wait for an answer. Default: to its end or a signal.
+/// How to wait for an answer. Default: until it is there or the process ends; the server hears of a signal.
 #[derive(Clone, Copy, Default)]
 pub struct Wait {
     /// No signal interrupts it (writeback WRITEs): only a dead connection or, after a moment, the end of the process does.
     pub nosig: bool,
+    /// The server does not hear of a signal (READs for the page cache, on Linux background requests): an EINTR would fail
+    /// the page fault or the other readers that wait for the page.
+    pub quiet: bool,
     /// There is no `wait`: the request is `Left` from the start, its answer goes to `FuseFs::answered`.
     pub nowait: bool,
     /// The server gets the request in any case (RELEASE), also when the caller stops waiting before the server read it.

@@ -355,19 +355,20 @@ impl FuseFs {
         }
     }
 
-    pub(crate) fn rd(&self, ino: Ino, fh: Fh, off: u64, n: usize, cr: &Cr) -> R<Vec<u8>> {
+    /// `fill`: for the page cache.
+    pub(crate) fn rd(&self, ino: Ino, fh: Fh, off: u64, n: usize, cr: &Cr, fill: bool) -> R<Vec<u8>> {
         // Pages that were dropped from the cache while the daemon still has their WRITE.
-        self.late_wait(ino, off, off.saturating_add(n as u64), &kenv::has_signal)?;
+        self.late_wait(ino, off, off.saturating_add(n as u64), &kenv::fatal)?;
         let mut ri = [0u8; 40];
         p64(&mut ri, 0, fh.0); p64(&mut ri, 8, off); p32(&mut ri, 16, n as u32);
-        let r = self.call(READ, ino.0, cr, &[&ri])?;
+        let r = self.request(READ, ino.0, None, cr, &[&ri], &Wait { quiet: fill, ..Wait::default() })?;
         if r.len() > n { return Err(EIO); }
         Ok(r)
     }
     pub(crate) fn max_io(&self) -> usize { (self.init().max_write as usize).clamp(4096, 1 << 20) }
     /// One WRITE request of a write(2).
     pub(crate) fn wr(&self, ino: Ino, fh: Fh, off: u64, data: &[u8], cr: &Cr) -> R<usize> {
-        self.late_wait(ino, off, off.saturating_add(data.len() as u64), &kenv::has_signal)?;
+        self.late_wait(ino, off, off.saturating_add(data.len() as u64), &kenv::fatal)?;
         let mut wi = [0u8; 40];
         p64(&mut wi, 0, fh.0); p64(&mut wi, 8, off); p32(&mut wi, 16, data.len() as u32);
         let r = self.call(WRITE, ino.0, cr, &[&wi, data])?;
@@ -899,32 +900,16 @@ impl FileOps for FuseFs {
         }
     }
     fn seek_data_hole(&self, ino: Ino, fh: Fh, off: u64, whence: u32, size: u64, cx: &Cx) -> R<u64> { self.lseek_dh(ino, fh, off, whence, size, cx) }
-    fn read_file(&self, ino: Ino, fh: Fh, mut off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
+    fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         self.known(ino)?;
         let len = len.min(1 << 20);
         if let Some(r) = self.cached_read(ino, fh, off, dst, len, cx) { return r; }
-        // A DIRECT_IO read of a file that may be shared-mapped sees the mapping's stores (Linux:
-        // filemap_write_and_wait_range before a direct read).
-        if self.init().flags2 & px::F2_DIRECT_IO_ALLOW_MMAP != 0 && self.hd_of(ino, fh).map_or(false, |h| h.oflags & 1 != 0) {
-            self.flush_inode(ino, None)?;
-        }
-        let cr = Self::cr(cx);
-        let mut done = 0usize;
-        while done < len {
-            let n = (len - done).min(self.max_io());
-            let r = match self.rd(ino, fh, off, n, &cr) { Ok(r) => r, Err(e) => { if done > 0 { break; } return Err(e); } };
-            if !r.is_empty() && unsafe { kenv::copy_raw(dst.add(done), r.as_ptr(), r.len()) } != 0 {
-                return if done > 0 { Ok(done) } else { Err(EFAULT) };
-            }
-            done += r.len(); off += r.len() as u64;
-            if r.len() < n { break; }
-        }
-        Ok(done)
+        self.read_direct(ino, fh, off, dst, len, cx, false)
     }
     fn read_fault(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         self.known(ino)?;
         if let Some(r) = self.cached_read_x(ino, fh, off, dst, len.min(1 << 20), cx, true) { return r; }
-        self.read_file(ino, fh, off, dst, len, cx)
+        self.read_direct(ino, fh, off, dst, len, cx, true)
     }
     fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
         self.known(ino)?;
@@ -937,6 +922,27 @@ impl FileOps for FuseFs {
 }
 
 impl FuseFs {
+    /// A read past the page cache; `fault`: for a page fault.
+    fn read_direct(&self, ino: Ino, fh: Fh, mut off: u64, dst: *mut u8, len: usize, cx: &Cx, fault: bool) -> R<usize> {
+        let len = len.min(1 << 20);
+        // A DIRECT_IO read of a file that may be shared-mapped sees the mapping's stores (Linux:
+        // filemap_write_and_wait_range before a direct read).
+        if self.init().flags2 & px::F2_DIRECT_IO_ALLOW_MMAP != 0 && self.hd_of(ino, fh).map_or(false, |h| h.oflags & 1 != 0) {
+            self.flush_inode(ino, None)?;
+        }
+        let cr = Self::cr(cx);
+        let mut done = 0usize;
+        while done < len {
+            let n = (len - done).min(self.max_io());
+            let r = match self.rd(ino, fh, off, n, &cr, fault) { Ok(r) => r, Err(e) => { if done > 0 { break; } return Err(e); } };
+            if !r.is_empty() && unsafe { kenv::copy_raw(dst.add(done), r.as_ptr(), r.len()) } != 0 {
+                return if done > 0 { Ok(done) } else { Err(EFAULT) };
+            }
+            done += r.len(); off += r.len() as u64;
+            if r.len() < n { break; }
+        }
+        Ok(done)
+    }
     fn setattr_x(&self, ino: Ino, fh: Option<Fh>, sa: &SetAttr, cx: &Cx) -> R<Attr> {
         self.known(ino)?;
         self.flush_first(ino)?;

@@ -67,7 +67,7 @@ impl AddressSpaceOps for FuseAs<'_> {
         let mut done = 0usize;
         while done < buf.len() {
             let n = (buf.len() - done).min(self.fs.max_io());
-            let r = match self.fs.rd(ino, self.fh, off + done as u64, n, &self.cr) { Ok(r) => r, Err(e) => return if done > 0 { Ok(done) } else { Err(e) } };
+            let r = match self.fs.rd(ino, self.fh, off + done as u64, n, &self.cr, true) { Ok(r) => r, Err(e) => return if done > 0 { Ok(done) } else { Err(e) } };
             buf[done..done + r.len()].copy_from_slice(&r);
             done += r.len();
             if r.len() < n { break; }
@@ -142,7 +142,7 @@ impl FuseFs {
         let end = off + data.len() as u64;
         let mut wi = [0u8; 40];
         p64(&mut wi, 0, fh.0); p64(&mut wi, 8, off); p32(&mut wi, 16, data.len() as u32); p32(&mut wi, 20, WRITE_CACHE);
-        let how = Wait { nosig: wait, nowait: !wait, keep: false };
+        let how = Wait { nosig: wait, nowait: !wait, ..Wait::default() };
         // (the node may be forgotten already, the handle holds it)
         let pin = self.pin(ino.0).ok();
         let msg = crate::message(WRITE, ino.0, cr, &[&wi, data]).map_err(eno)?;
@@ -529,7 +529,7 @@ impl FuseFs {
         loop {
             if self.pc.busy.lock().insert(ino.0) { return Ok(AppendGate { fs: self, ino: ino.0 }); }
             if self.tr.dead() { return Err(ENOTCONN); }
-            if kenv::has_signal() { return Err(Errno(4)); }
+            if kenv::fatal() { return Err(Errno(4)); }
             kenv::poll_prepare_until(kenv::monotonic_ns() + 1_000_000);
             if !self.pc.busy.lock().contains(&ino.0) { kenv::poll_cancel(); continue; }
             kenv::poll_commit();

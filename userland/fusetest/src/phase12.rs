@@ -1,5 +1,5 @@
-//! Phase 12: signals and the dirty share. A signal with a handler does not end the wait for a request that the daemon has read
-//! (it gets one INTERRUPT), it takes back one that it has not read; a signal that ends the process ends the wait; a daemon
+//! Phase 12: signals and the dirty share. A signal with a handler does not end the wait for a request, read by the daemon (it
+//! gets one INTERRUPT) or not; a signal that ends the process ends the wait and takes back a request that was not read; a daemon
 //! that answers no WRITE holds a writer at the mount's share of dirty pages.
 use super::*;
 use leandros_libc::syscall::{syscall4, syscall5};
@@ -132,19 +132,32 @@ pub unsafe fn phase12() {
     say(b"  read="); num(read1 as i64); say(b" waits="); num(waits as i64); say(b" mkdir="); num(r as i64); say(b" interrupts="); num(sh(2) as i64); say(b" handler="); num(sh(5) as i64); say(b"\n");
     verdict(b"fuse12_signal_waits_for_the_answer", read1 && told && waits && r == 0 && sh(2) == 1 && sh(5) >= 1);
 
-    // the daemon has not read it: EINTR, and it never sees the request
+    // the daemon has not read it: the wait goes on all the same, and the directory is made
     set(3, 1);
     until(5000, || sh(4) == 1);
     let (n, h) = (sh(1), sh(5));
     let m = maker(true);
     usleep(500_000);
     syscall2(SYS_KILL, m as usize, 10);
+    let waits = phase8::wait_ms(m, 500) == -1;
+    set(3, 0);
+    let r = if waits { phase8::wait_ms(m, 5000) } else { -2 };
+    if r == -1 { kill_child(m); }
+    say(b"  unread mkdir waits="); num(waits as i64); say(b" result="); num(r as i64); say(b" seen="); num(sh(1) as i64 - n as i64); say(b"\n");
+    verdict(b"fuse12_signal_before_the_daemon_reads", waits && r == 0 && sh(1) == n + 1 && sh(5) > h);
+
+    // the process ends: a request that was not read never reaches the daemon
+    set(3, 1);
+    until(5000, || sh(4) == 1);
+    let n = sh(1);
+    let m = maker(false);
+    usleep(500_000);
+    syscall2(SYS_KILL, m as usize, 15);
     let r = phase8::wait_ms(m, 5000);
     if r == -1 { kill_child(m); }
     set(3, 0);
     usleep(300_000);
-    say(b"  unread mkdir errno="); num(r as i64); say(b" seen="); num(sh(1) as i64 - n as i64); say(b"\n");
-    verdict(b"fuse12_unread_request_is_taken_back", r == 4 && sh(1) == n && sh(5) > h);
+    verdict(b"fuse12_unread_request_of_a_dead_process", r != -1 && sh(1) == n);
 
     // SIGTERM without a handler
     set(0, 1);
