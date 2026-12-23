@@ -186,6 +186,8 @@ pub fn sys_reboot(magic1: usize, magic2: usize, cmd: usize, _arg: usize) -> isiz
             && m2 != LINUX_REBOOT_MAGIC2B && m2 != LINUX_REBOOT_MAGIC2C) {
         return EINVAL;
     }
+    // A shutdown that has begun goes on when its process is killed: half of the file systems and devices are finished by then.
+    let _stay = sched::ksync::must_finish();
     match cmd {
         LEANDROS_REBOOT_CMD_PM_TEST => crate::pm::sys_pm_test(_arg),
         LEANDROS_REBOOT_CMD_TRYBOOT_HOLD => { crate::tryboot::hold(_arg != 0); 0 }

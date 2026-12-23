@@ -100,6 +100,7 @@ fn fadt_day_alrm() -> u8 {
 
 /// `state` = mem. `core_only`: pm_test=core, everything except the platform sleep.
 pub fn suspend(core_only: bool) -> i32 {
+    let _stay = sched::ksync::must_finish(); // the devices are resumed also when the process is killed
     if BUSY.swap(true, Ordering::AcqRel) { say("S3: busy"); return -16; }
     let r = suspend_inner(core_only);
     BUSY.store(false, Ordering::Release);

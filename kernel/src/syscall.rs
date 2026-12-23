@@ -11909,6 +11909,8 @@ fn do_mount(
             }
             None => return -22, // EINVAL: not a mount point
         };
+        // The file system and the mount table say the same afterwards, also when the process is killed.
+        let _stay = sched::ksync::must_finish();
         // proc and the like have no handler: nothing to commit.
         let r = crate::fstype::get(entry.fstype).and_then(|ty| ty.def().remount)
             .and_then(|f| f(entry.prefix, entry.port, flags & MS_RDONLY != 0, Some(flags), &data)).unwrap_or(0);
@@ -12040,7 +12042,9 @@ fn do_mount(
         Err(_) => return -22, // EINVAL
     };
 
-    // Resolve the type in the registry; each type mounts itself.
+    // Resolve the type in the registry; each type mounts itself. The device's "being mounted" mark, the pin of the type and a
+    // half-built mount are undone, or completed, by this thread only: also when the process is killed.
+    let _stay = sched::ksync::must_finish();
     let ty = match crate::fstype::get_or_load(fstype_str) { Some(t) => t, None => return -19 }; // ENODEV
     let mount = match ty.def().mount { Some(f) => f, None => return -22 }; // EINVAL: registered, not mountable
     mount(&MountCall { source: source_str, target: &target_path, target_str, fstype: fstype_str, flags, data: data_m, ex })
@@ -12949,6 +12953,7 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
             let t = core::str::from_utf8(&target).unwrap_or("");
             if let Some(e) = vfs::top_mount_at(t) {
                 let data = || Ok(mdata.clone());
+                let _stay = sched::ksync::must_finish(); // as in mount(2) with MS_REMOUNT
                 match crate::fstype::get(e.fstype).and_then(|ty| ty.def().remount.and_then(|f| f(e.prefix, e.port, ro, None, &data))) {
                     Some(r) => r,
                     None => -95,
@@ -13420,6 +13425,9 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
         Err(_) => return -22, // EINVAL
     };
 
+    // A mount that has left its list is finished by this thread, also when the process is killed. What waits for a daemon or for
+    // somebody's sync ends then.
+    let _stay = sched::ksync::must_finish();
     let mut r = None;
     crate::fstype::for_each(&mut |d| {
         if r.is_none() { if let Some(u) = d.umount { r = u(target_str, umount_flags); } }
