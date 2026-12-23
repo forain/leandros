@@ -3067,16 +3067,23 @@ const FILE_LAZY_MAP_MAX_BYTES: usize = 64 * 1024 * 1024 * 1024;
 /// `bars` is recorded there too: once the hold ends another thread may mprotect the mapping.
 fn mmap_fixup(as_: &mut mm::vmm::AddressSpace, at: usize, len: usize, prot: usize, bars: MmapBars, ok: bool) -> bool {
     if !ok { return false; }
-    if (prot & 7 != 0 || as_.mprotect(at, len, 0)) && bars.set(as_, at, len) { return true; }
-    // Cannot happen (the range is one whole mapping: no split, no W^X); never leave the fresh mapping accessible.
+    if !bars.sealed_since() && (prot & 7 != 0 || as_.mprotect(at, len, 0)) && bars.set(as_, at, len) { return true; }
+    // A file was sealed meanwhile (sys_mmap starts again), or what cannot happen (the range is one whole mapping: no split,
+    // no W^X); never leave the fresh mapping accessible.
     as_.unmap_range(at, len);
     false
 }
 
 /// What mprotect may never give a new mapping, because of the file and how it was opened.
 #[derive(Clone, Copy)]
-struct MmapBars { exec: bool, write: bool }
+struct MmapBars {
+    exec: bool,
+    write: bool,
+    /// A shared mapping of a file that may be written: the state of the seals it was checked against (`vfs::seal_seq`).
+    seal: Option<u32>,
+}
 impl MmapBars {
+    fn sealed_since(self) -> bool { self.seal.map_or(false, |s| !vfs::seal_seq_is(s)) }
     fn set(self, as_: &mut mm::vmm::AddressSpace, at: usize, len: usize) -> bool {
         (!self.exec || as_.mark_noexec_mount(at, len)) && (!self.write || as_.mark_nomaywrite(at, len))
     }
@@ -3152,9 +3159,13 @@ fn sys_mmap(addr: usize, len: usize, prot: usize,
     loop {
         let file = vfs::fd_ref(pid, fd);
         let r = sys_mmap_of(addr, len, prot, flags, fd, off, &file);
-        if r != -9 || !vfs::fd_moved(pid, fd, &file) { return r; }
+        if r == MMAP_AGAIN && sched::signal::fatal_signal_pending() { return -4; } // no caller sees it
+        if r != MMAP_AGAIN && (r != -9 || !vfs::fd_moved(pid, fd, &file)) { return r; }
     }
 }
+
+/// What [`sys_mmap_of`] says when a file was sealed while it mapped one: check the seals and map again.
+const MMAP_AGAIN: isize = -4096;
 
 /// [`sys_mmap`] of `file`, which `fd` named (nothing for MAP_ANONYMOUS).
 fn sys_mmap_of(addr: usize, len: usize, prot: usize,
@@ -3167,12 +3178,12 @@ fn sys_mmap_of(addr: usize, len: usize, prot: usize,
     if noexec_file && prot & 4 != 0 { return -1; } // EPERM
     // A MAP_SHARED mapping of a file that was not opened for writing can never become writable (Linux clears
     // VM_MAYWRITE): mprotect(PROT_WRITE) on it is EACCES, whatever the file system.
-    let bars = MmapBars {
-        exec: noexec_file,
-        write: flags & 0x01 != 0 && !file.is_none()
-            && (file.open_flags() & 3 == 0 || (prot & 2 == 0 && shared_write_sealed(file.kind()))),
-    };
+    let shared = flags & 0x01 != 0 && !file.is_none();
+    let seal = if shared && file.is_file() && file.open_flags() & 3 != 0 { Some(vfs::seal_seq()) } else { None };
+    let write = shared && (file.open_flags() & 3 == 0 || (prot & 2 == 0 && shared_write_sealed(file.kind())));
+    let bars = MmapBars { exec: noexec_file, write, seal: if write { None } else { seal } };
     let mut r = sys_mmap_inner(addr, len, prot, flags, fd, off, file, bars, &mut tr);
+    if r == -12 && bars.sealed_since() { return MMAP_AGAIN; }
     // These two are mapped as anonymous memory or by the KVM module, which know no bars.
     if r > 0 && matches!(file.kind(), Some(vfs::VnodeKind::DevZero | vfs::VnodeKind::KvmObj { .. }))
         && with_current_address_space_mut(|as_| bars.set(as_, r as usize, len)) != Some(true) { r = -12; }
@@ -4344,8 +4355,8 @@ fn sys_wait4_inner(pid_raw: usize, status_ptr: usize, options: usize, rusage: us
     // 0xffff (`WIFCONTINUED`). musl `<sys/wait.h>` encoding.
     let stopped_status = |sig: u32| -> i32 { ((sig as i32) << 8) | 0x7f };
     const CONTINUED_STATUS: i32 = 0xffff;
-    let write_status = |status: i32| {
-        if status_ptr != 0 {
+    let write_status = |status: i32| -> bool {
+        status_ptr == 0 || {
             // Fault the destination in first: a demand-paged .bss
             // status variable would otherwise make write_user_buf
             // fail silently.
@@ -4360,7 +4371,7 @@ fn sys_wait4_inner(pid_raw: usize, status_ptr: usize, options: usize, rusage: us
             // attempt to recover from.
             with_current_address_space_mut(|as_| {
                 as_.write_user_buf(status_ptr, &status.to_ne_bytes())
-            });
+            }).unwrap_or(false)
         }
     };
     // pid_t travels as a sign-extended long; truncating through u32 maps
@@ -4384,16 +4395,17 @@ fn sys_wait4_inner(pid_raw: usize, status_ptr: usize, options: usize, rusage: us
         match sched::wait_try(sel, caller_tgid, what) {
             sched::WaitTry::Reaped(pid, status, acct) => {
                 pidfd_reaped_wake(pid);
-                write_status(encode_wait_status(status));
+                // The child is reaped all the same, as on Linux.
+                if !write_status(encode_wait_status(status)) { return -14; }
                 if rusage != 0 && write_rusage(rusage, &RusageVals::of_child(&acct)) != 0 { return -14; }
                 return pid as isize;
             }
             sched::WaitTry::Stopped(pid, sig) => {
-                write_status(stopped_status(sig));
+                if !write_status(stopped_status(sig)) { return -14; }
                 return pid as isize;
             }
             sched::WaitTry::Continued(pid) => {
-                write_status(CONTINUED_STATUS);
+                if !write_status(CONTINUED_STATUS) { return -14; }
                 return pid as isize;
             }
             sched::WaitTry::NoChildren => return -10, // ECHILD
@@ -4482,8 +4494,9 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
     // this syscall runs in kernel context, and the target page may be a
     // CoW-shared, PTE-read-only page the current process's own fault handler
     // never gets a chance to promote in that context.
-    let write_info = |pid: u32, si_code: i32, si_status: i32| {
-        if infop != 0 && validate_user_buf(infop, 128) {
+    let write_info = |pid: u32, si_code: i32, si_status: i32| -> isize {
+        if infop == 0 { return 0; }
+        if validate_user_buf(infop, 128) {
             let mut buf = [0u8; 128];
             if pid != 0 {
                 buf[0..4].copy_from_slice(&17i32.to_ne_bytes());   // si_signo = SIGCHLD
@@ -4491,8 +4504,9 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
                 buf[16..20].copy_from_slice(&pid.to_ne_bytes());   // si_pid
                 buf[24..28].copy_from_slice(&si_status.to_ne_bytes());
             }
-            copy_to_user_bytes(infop, &buf);
+            if copy_to_user_bytes(infop, &buf) { return 0; }
         }
+        -14
     };
 
     loop {
@@ -4505,23 +4519,19 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
                 // hardcoded to CLD_EXITED here, which is the half of that
                 // disagreement this file owned.
                 if !nowait { pidfd_reaped_wake(pid); }
-                write_info(pid, status.si_code(), status.si_status());
-                return 0;
+                return write_info(pid, status.si_code(), status.si_status());
             }
             sched::WaitTry::Stopped(pid, sig) => {
-                write_info(pid, sched::CLD_STOPPED, sig as i32);
-                return 0;
+                return write_info(pid, sched::CLD_STOPPED, sig as i32);
             }
             sched::WaitTry::Continued(pid) => {
-                write_info(pid, sched::CLD_CONTINUED, 18); // si_status = SIGCONT
-                return 0;
+                return write_info(pid, sched::CLD_CONTINUED, 18); // si_status = SIGCONT
             }
             sched::WaitTry::NoChildren => return -10, // ECHILD
             sched::WaitTry::StillRunning => {
                 if options & WNOHANG != 0 {
                     // "no state change" — zeroed si_pid
-                    write_info(0, 0, 0);
-                    return 0;
+                    return write_info(0, 0, 0);
                 }
                 if pidfd_nonblock { return -11; }
                 if interrupted() { return ERESTARTSYS; }
@@ -7893,7 +7903,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
                 b[4..8].copy_from_slice(&0xD400_0001u32.to_le_bytes());
                 b
             };
-            new_as.write_user_buf(sched::signal::SIGRET_TRAMPOLINE_VA, &stub);
+            new_as.write_setup_buf(sched::signal::SIGRET_TRAMPOLINE_VA, &stub);
         }
     }
     let heap_start = new_as.heap_start;
@@ -13848,22 +13858,29 @@ fn sys_flock(fd: usize, op: usize) -> isize {
 /// `io::pipe()` — which brush uses for both pipelines and `$(...)` — always
 /// passes O_CLOEXEC.
 fn sys_pipe2(pipefd_ptr: usize, flags: usize) -> isize {
-    // int pipefd[2] — two ints (4 bytes each) packed at pipefd_ptr. The VFS
-    // stores both fds with FD_TABLES held, so it is handed a kernel buffer;
-    // the pair is copied out here, with nothing held. A bad pointer is EFAULT
-    // and both new ends are closed again, as on Linux.
+    // int pipefd[2] — two ints (4 bytes each) packed at pipefd_ptr, copied out
+    // before the descriptors exist. A bad pointer is EFAULT and no pipe.
     if pipefd_ptr == 0 || !validate_user_buf(pipefd_ptr, 8) { return -14; }
     let mut fds = [0u32; 2];
-    let rfd_ptr = fds.as_mut_ptr() as usize;
-    let wfd_ptr = rfd_ptr + 4;
-    let pid = current_pid();
     // pipe2's O_DIRECT is one of the bits whose value differs on aarch64.
-    let msg = make_vfs_msg(vfs::VFS_PIPE, &[rfd_ptr as u64, wfd_ptr as u64, open_flags_from_user(flags) as u64]);
-    let r = vfs_reply_val(&vfs::handle(&msg, pid));
-    if r >= 0 && !sched::uaccess::write_user(pipefd_ptr, fds) {
-        sys_close(fds[0] as usize);
-        sys_close(fds[1] as usize);
-        return -14;
+    // The store must not wait (see `pipe_new`), so it reads no page in: if one is missing, that is done before the next try.
+    // Memory that may not be written stays EFAULT.
+    let head = (4096 - pipefd_ptr % 4096).min(8);
+    let mut r = -14;
+    for i in 0..8 {
+        if i > 0 { prefault_user(pipefd_ptr, 8); }
+        r = vfs::pipe_new(current_pid(), open_flags_from_user(flags) as u32, |f| {
+            fds = f;
+            let b = (f[0] as u64 | (f[1] as u64) << 32).to_ne_bytes();
+            // Nearly always the page is there and may be written.
+            if head == 8 && unsafe { sched::uaccess::copy_raw_nofault(pipefd_ptr as *mut u8, b.as_ptr(), 8) } == 0 { return true; }
+            // All or nothing, also across a page boundary: nothing is stored unless both pages may be written, and the
+            // second page, which may be missing, comes first.
+            with_current_address_space_mut(|as_| as_.range_writable(pipefd_ptr, 8)
+                && (head == 8 || as_.write_user_buf(pipefd_ptr + head, &b[head..]))
+                && as_.write_user_buf(pipefd_ptr, &b[..head])).unwrap_or(false)
+        }) as isize;
+        if r != -14 || with_current_address_space_mut(|as_| as_.range_writable(pipefd_ptr, 8)) != Some(true) { break; }
     }
     if SYSCALL_TRACE_FDS && r >= 0 {
         trace_fd("pipe2 r/w", fds[0] as usize, fds[1] as usize, flags, r);
