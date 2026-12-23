@@ -3,6 +3,7 @@ use alloc::vec::Vec;
 
 use crate::crc::crc32c;
 use crate::error::{Error, Result};
+use crate::fastcommit::COOKIES;
 use crate::fs::Fs;
 use crate::hash::{name_hash, UNSIGNED};
 use crate::inode::*;
@@ -172,6 +173,33 @@ impl<D: BlockDev> Fs<D> {
     /// List `dir` from position `cookie` (0 = start). `f` gets (name, inode, stored type, position after the entry) and returns
     /// false to stop; the entry it refused is not consumed.
     pub fn readdir(&self, dir: &Inode, cookie: u64, f: &mut dyn FnMut(&[u8], u32, u8, u64) -> bool) -> Result<()> {
+        let fast = &self.replay.fast;
+        let made = fast.fresh(dir.ino);
+        if made.is_none() && !fast.changes(dir.ino) {
+            return self.readdir_stored(dir, cookie, f);
+        }
+        self.dir_ok(dir)?;
+        let mut on = true;
+        if let Some(parent) = made {
+            on = (cookie >= 12 || f(b".", dir.ino, ftype::DIR, 12)) && (cookie >= INLINE_BASE || f(b"..", parent, ftype::DIR, INLINE_BASE));
+        } else if cookie < COOKIES {
+            self.readdir_stored(dir, cookie, &mut |name, ino, ft, next| {
+                on = fast.name(dir.ino, name).is_some() || f(name, ino, ft, next);
+                on
+            })?;
+        }
+        if on {
+            for (name, ino, ft, next) in fast.added(dir.ino, cookie) {
+                if !f(name, ino, ft, next) {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `readdir` of the blocks on the volume.
+    fn readdir_stored(&self, dir: &Inode, cookie: u64, f: &mut dyn FnMut(&[u8], u32, u8, u64) -> bool) -> Result<()> {
         self.dir_ok(dir)?;
         if dir.has(FL_INLINE_DATA) {
             let (parent, a, b) = self.inline_dir(dir)?;
@@ -225,9 +253,25 @@ impl<D: BlockDev> Fs<D> {
     }
 
     /// The inode number `name` has in `dir`.
-    pub fn lookup(&self, dir: &Inode, name: &[u8]) -> Result<u32> { self.locate(dir, name).map(|r| r.0) }
+    pub fn lookup(&self, dir: &Inode, name: &[u8]) -> Result<u32> {
+        let fast = &self.replay.fast;
+        if !fast.is_empty() {
+            self.dir_ok(dir)?;
+            match (fast.name(dir.ino, name), fast.fresh(dir.ino)) {
+                (Some(0), _) => return Err(Error::NotFound),
+                (Some(i), _) => return Ok(i),
+                (None, Some(parent)) => return match name {
+                    b"." => Ok(dir.ino),
+                    b".." => Ok(parent),
+                    _ => Err(Error::NotFound),
+                },
+                (None, None) => {}
+            }
+        }
+        self.locate(dir, name).map(|r| r.0)
+    }
 
-    /// The inode number `name` has in `dir`, and the directory block with the entry (no meaning for "." and inline directories).
+    /// The inode number `name` has in `dir` on the volume, and the directory block with the entry (no meaning for "." and inline directories).
     pub(crate) fn locate(&self, dir: &Inode, name: &[u8]) -> Result<(u32, u64)> {
         self.dir_ok(dir)?;
         if name.is_empty() || name.len() > 255 {

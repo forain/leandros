@@ -3,7 +3,7 @@
 # in-memory block map. Writing (`rw`): jbd2 transactions, allocation, extents, directories, attributes, orphans. no_std + alloc, no unsafe, no panics, bounded on every untrusted value.
 #
 # Written from the public documentation of the on-disk format and from behaviour observed with mkfs.ext4, debugfs and
-# e2fsck (black-box oracles). No Linux or e2fsprogs source was copied.
+# e2fsck (black-box oracles); the order in which fast commits are applied follows Linux's replay. No Linux or e2fsprogs source was copied.
 #
 # Host tests (the repo's .cargo config defaults to the kernel target):
 #   cargo test -p ext4-core --target x86_64-unknown-linux-gnu

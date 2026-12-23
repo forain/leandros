@@ -9,6 +9,7 @@ extern crate alloc;
 pub mod crc;
 pub mod dir;
 pub mod error;
+mod fastcommit;
 pub mod fs;
 pub mod hash;
 pub mod inode;

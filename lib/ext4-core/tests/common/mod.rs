@@ -408,3 +408,78 @@ pub fn walk_max<D: BlockDev>(fs: &Fs<D>, max: u64) -> Result<BTreeMap<String, (u
     }
     Ok(out)
 }
+
+/// Fast commit blocks, laid out as Linux does it.
+pub struct Fc {
+    pub b: Vec<u8>,
+    bs: usize,
+    tid: u32,
+    /// Checksum of the finished blocks since the last tail.
+    sum: u32,
+    /// Where the current block's checksum starts to count.
+    from: usize,
+}
+impl Fc {
+    pub fn new(bs: usize, tid: u32) -> Fc {
+        let mut f = Fc { b: vec![], bs, tid, sum: 0, from: 0 };
+        f.tag(9, &[&0u32.to_le_bytes()[..], &tid.to_le_bytes()].concat());
+        f
+    }
+    /// Room for a tag with `len` bytes of value and another head after it.
+    fn room(&mut self, len: usize) {
+        let left = self.bs - self.b.len() % self.bs;
+        if left < len + 8 {
+            let pad = left - 4;
+            self.b.extend([7, 0, pad as u8, (pad >> 8) as u8]);
+            self.b.resize(self.b.len() + pad, 0);
+            self.sum = crc32c(self.sum, &self.b[self.from..]);
+            self.from = self.b.len();
+        }
+    }
+    pub fn tag(&mut self, t: u16, v: &[u8]) {
+        self.room(v.len());
+        self.b.extend(t.to_le_bytes());
+        self.b.extend((v.len() as u16).to_le_bytes());
+        self.b.extend(v);
+    }
+    pub fn commit(&mut self) {
+        self.room(8);
+        let len = self.bs - self.b.len() % self.bs - 4;
+        self.b.extend([8, 0, len as u8, (len >> 8) as u8]);
+        self.b.extend(self.tid.to_le_bytes());
+        let c = crc32c(self.sum, &self.b[self.from..]);
+        self.b.extend(c.to_le_bytes());
+        self.b.resize(self.b.len().next_multiple_of(self.bs), 0);
+        (self.sum, self.from) = (0, self.b.len());
+    }
+    pub fn add(&mut self, ino: u32, lblk: u32, len: u16, p: u32) {
+        let mut v = [0; 16];
+        p32(&mut v, 0, ino);
+        p32(&mut v, 4, lblk);
+        p16(&mut v, 8, len);
+        p32(&mut v, 12, p);
+        self.tag(1, &v);
+    }
+    pub fn del(&mut self, ino: u32, lblk: u32, len: u32) {
+        self.tag(2, &[ino, lblk, len].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+    }
+    fn dentry(&mut self, t: u16, dir: u32, name: &str, ino: u32) { self.tag(t, &[&dir.to_le_bytes()[..], &ino.to_le_bytes(), name.as_bytes()].concat()); }
+    pub fn create(&mut self, dir: u32, name: &str, ino: u32) { self.dentry(3, dir, name, ino); }
+    pub fn link(&mut self, dir: u32, name: &str, ino: u32) { self.dentry(4, dir, name, ino); }
+    pub fn unlink(&mut self, dir: u32, name: &str, ino: u32) { self.dentry(5, dir, name, ino); }
+    /// The first 160 bytes of an inode, without a checksum, as Linux logs them.
+    pub fn inode(&mut self, ino: u32, gen: u32, mode: u16, nlink: u16, size: u32, flags: u32, map: &[u8]) {
+        let mut v = vec![0u8; 4 + 160];
+        p32(&mut v, 0, ino);
+        let i = &mut v[4..];
+        p16(i, 0, mode);
+        p32(i, 4, size);
+        for o in [8, 0xC, 0x10] { p32(i, o, 1_600_000_000); }
+        p16(i, 0x1A, nlink);
+        p32(i, 0x20, flags);
+        i[0x28..0x28 + map.len()].copy_from_slice(map);
+        p32(i, 0x64, gen);
+        p16(i, 0x80, 32);
+        self.tag(6, &v);
+    }
+}
