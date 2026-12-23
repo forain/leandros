@@ -4948,7 +4948,8 @@ fn linux_nat_sum(cp: &[u8; BLOCK_SIZE]) -> Option<u64> {
     (r32(cp, CP_PACK_TOTAL) as u64).checked_sub(if flags & CP_UMOUNT_FLAG != 0 { 7 } else { 4 })
 }
 
-fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro: bool, lost: &mut bool) -> Result<usize, durable::JErr> {
+/// `nat_sum`: a block the mount has read already, and its address; not read again, as that may fail now.
+fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro: bool, nat_sum: Option<&(u64, alloc::vec::Vec<u8>)>, lost: &mut bool) -> Result<usize, durable::JErr> {
     // ro: the patched SIT/NAT blocks go to the RO_OVERLAY (read back by every
     // cache fill, never written); the device is not written at all.
     if ro { ro_overlay_clear(dev); }
@@ -5021,16 +5022,20 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
     const SUM_JOFF: usize = 3584;     // ENTRIES_IN_SUM * SUMMARY_SIZE
     let total = r32(cp, CP_PACK_TOTAL) as u64;
     // (the mount read the NAT journal before, see `linux_nat_sum`: without it nothing tells which files it moved)
+    let sum_read = |a: u64, b: &mut [u8; BLOCK_SIZE]| match nat_sum {
+        Some((at, sum)) if *at == a => { b.copy_from_slice(sum); true }
+        _ => mount_read(dev, a, b),
+    };
     let mut nat_j = [0u8; JSZ];
     let mut sit_j = [0u8; JSZ];
     if flags & CP_COMPACT_SUM != 0 {
-        if !mount_read(dev, cp_addr + r32(cp, CP_START_SUM) as u64, &mut blk) { io!("compact-read"); }
+        if !sum_read(cp_addr + r32(cp, CP_START_SUM) as u64, &mut blk) { io!("compact-read"); }
         nat_j.copy_from_slice(&blk[..JSZ]);
         sit_j.copy_from_slice(&blk[JSZ..2 * JSZ]);
     } else {
         let base = if flags & CP_UMOUNT_FLAG != 0 { 7 } else { 4 };
         if total < base { bail!("short-pack"); } // umount pack: cp + 6 sums + cp copy = 8; sums start at total - 7
-        if !mount_read(dev, cp_addr + total - base, &mut blk) { io!("hot-sum-read"); }
+        if !sum_read(cp_addr + total - base, &mut blk) { io!("hot-sum-read"); }
         nat_j.copy_from_slice(&blk[SUM_JOFF..SUM_JOFF + JSZ]);
         if !mount_read(dev, cp_addr + total - base + 2, &mut blk) { miss!("cold-sum-read"); blk.fill(0); }
         sit_j.copy_from_slice(&blk[SUM_JOFF..SUM_JOFF + JSZ]);
@@ -5081,7 +5086,7 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
         if flags & CP_COMPACT_SUM != 0 {
             let mut blkn = cp_addr + r32(cp, CP_START_SUM) as u64;
             let mut off = 2 * JSZ;
-            if !mount_read(dev, blkn, &mut blk) { io!("compact-read"); }
+            if !sum_read(blkn, &mut blk) { io!("compact-read"); }
             for t in 0..3 {
                 let (_, cnt) = sums(t);
                 let cnt = cnt.min(bps as usize);
@@ -9673,11 +9678,13 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     };
     // The newest addresses of up to 38 inodes and nodes are in the NAT journal only. The tables have older ones, whose blocks may
     // hold other files' data by now, and nothing tells which they are. So without it the other pack counts, read-only.
+    let mut nat_sum: Option<(u64, alloc::vec::Vec<u8>)> = None;
     for last in [false, true] {
         let (b, base) = if pick1 { (&cp_buf1, sb.cp_blkaddr + pack_blks) } else { (&cp_buf0, sb.cp_blkaddr) };
         let at = if if pick1 { foreign1 } else { foreign0 } { linux_nat_sum(b).filter(|&o| o < pack_blks as u64) } else { None };
-        let mut sum = [0u8; BLOCK_SIZE];
-        if at.map_or(true, |o| mount_read(dev_idx, base as u64 + o, &mut sum)) { break; }
+        let Some(o) = at else { break };
+        let Some(mut sum) = zeroed::<u8>(BLOCK_SIZE) else { *shared_out = Some(MountRes::Failed(-12)); return None; };
+        if mount_read(dev_idx, base as u64 + o, (&mut sum[..]).try_into().unwrap()) { nat_sum = Some((base as u64 + o, sum)); break; }
         if !read_only {
             mount_lost(dev_idx, "the newest entries of Linux's file table", LOST_RO);
             *again = true;
@@ -9816,7 +9823,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         }
         let cp_addr = (sb.cp_blkaddr + if pick1 { pack_blks } else { 0 }) as u64;
         let mut miss = false;
-        match linux_import(dev_idx, &sb, pbuf, cp_addr, read_only, &mut miss) {
+        match linux_import(dev_idx, &sb, pbuf, cp_addr, read_only, nat_sum.as_ref(), &mut miss) {
             Ok(n) => { dbg_str("[F2FS] imported a Linux checkpoint: "); dbg_dec(n); dbg_str(" SIT/NAT block(s)/entries"); dbg_str(if read_only { " (read-only, in memory)\n" } else { "\n" }); }
             Err(durable::JErr::NoMem) => { *shared_out = Some(MountRes::Failed(-12)); return None; }
             Err(durable::JErr::Io) if !read_only => {
