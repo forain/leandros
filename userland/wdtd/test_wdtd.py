@@ -138,6 +138,9 @@ def mounts(so, tmp):
     name(lib, "exe_path", f.name)
     expect("healthy", 0)
     assert os.path.getsize(alive) == 4096
+    os.truncate(alive, 8192)
+    expect("a longer file", 0)
+    os.truncate(alive, 4096)
     fill()
     expect("full, the file keeps its block", 0)
     os.unlink(alive)

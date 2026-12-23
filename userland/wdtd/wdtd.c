@@ -115,7 +115,7 @@ static int file_check(unsigned long counter)
         else e = r < 0 ? errno : EIO;
     }
     if (!e && fsync(fd) != 0) e = errno;
-    if (!e && (fstat(fd, &st) != 0 || st.st_size != (off_t)sizeof b)) e = EIO;
+    if (!e && (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof b)) e = EIO;
     close(fd);
     return e;
 }
