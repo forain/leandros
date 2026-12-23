@@ -1,4 +1,4 @@
-abi 1.65
+abi 1.66
 slot 0 kill_sb fn(usize) offset 8
 slot 1 info fn(usize, *mut KFsInfo) offset 16
 slot 2 root fn(usize) -> u64 offset 24
@@ -70,7 +70,9 @@ slot 61 writeback fn(usize, u64, u32) -> i64 offset 496
 slot 62 flush_pages fn(usize, u64) offset 504
 slot 63 finish fn(usize) -> i32 offset 512
 slot 64 page_mkwrite fn(usize, u64, u64) -> i32 offset 520
-KFsOps size 528
+slot 65 xattr_change fn(usize, u64, u32, *const u8, usize, *const u8, usize, u32, *const SetAttr)
+-> i32 offset 528
+KFsOps size 536
 fscore Attr size 88
 fscore SetAttr size 48
 fscore Entry size 120

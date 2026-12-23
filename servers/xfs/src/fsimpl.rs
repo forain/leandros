@@ -188,6 +188,10 @@ impl fscore::InodeOps for XfsFs {
             // The change can be several transactions (capability, ACL, inode). Whatever happened, the snapshot readers see goes
             // before the mutex does: after an error too, because an earlier step may be committed.
             let r = (|| {
+                if sa.mask & sa::IF_SAME != 0 {
+                    let d = Inode::from_view(&xl.sb, ino.0, xl.inode_view(ino.0)?).map_err(LogError::from)?.d;
+                    if !sa.same(d.uid, d.gid, d.mode as u32) { return Err(LogError::Busy); }
+                }
                 if chown {
                     // a changed owner removes the file capabilities (Linux does it in the same operation)
                     match xfs_log::ops_ns::xattr_get(xl, ino.0, b"security.capability") {

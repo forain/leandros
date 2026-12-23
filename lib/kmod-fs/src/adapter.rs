@@ -158,6 +158,18 @@ impl ModFs {
         if !self.has_gate { a.attributes &= !(ATTR_GATED | ATTR_GATE_WR); }
         a
     }
+    /// EAGAIN unless the inode is as in `s` now.
+    fn same_now(&self, ino: Ino, s: &SetAttr) -> R<()> {
+        if s.mask & sa::IF_SAME == 0 { return Ok(()); }
+        let a = self.getattr(ino)?;
+        if s.same(a.uid, a.gid, a.mode) { Ok(()) } else { Err(EAGAIN) }
+    }
+    /// `s` for the module. One built before `xattr_change` does not know `sa::IF_SAME`: the comparison is made here, just before.
+    fn for_module(&self, ino: Ino, s: &SetAttr) -> R<SetAttr> {
+        if self.ops.xattr_change.is_some() { return Ok(*s); }
+        self.same_now(ino, s)?;
+        Ok(SetAttr { mask: s.mask & !sa::IF_SAME, ..*s })
+    }
     #[inline]
     fn se(&self, mut e: Entry) -> Entry { e.attr = self.sa(e.attr); e }
     fn sp(&self, k: &KPostAttrs) -> PostAttrs {
@@ -312,11 +324,13 @@ impl InodeOps for ModFs {
     }
     fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> {
         let f = self.ops.setattr.ok_or(EROFS)?;
+        let sa = &self.for_module(ino, sa)?;
         let mut a = Attr::default();
         match f(self.sb, ino.0, sa, cx, &mut a) { 0 => Ok(self.sa(a)), r => Err(e(r)) }
     }
     fn setattr_fh(&self, ino: Ino, fh: Fh, sa: &SetAttr, cx: &Cx) -> R<Attr> {
         let Some(f) = self.ops.setattr_fh else { return self.setattr(ino, sa, cx) };
+        let sa = &self.for_module(ino, sa)?;
         let mut a = Attr::default();
         match f(self.sb, ino.0, fh.0, sa, cx, &mut a) { 0 => Ok(self.sa(a)), r => Err(e(r)) }
     }
@@ -411,6 +425,14 @@ impl InodeOps for ModFs {
     fn xattr_remove(&self, ino: Ino, ns: XattrNs, name: &[u8]) -> R<()> {
         let f = self.ops.xattr_remove.ok_or(EOPNOTSUPP)?;
         match f(self.sb, ino.0, ns_num(ns), name.as_ptr(), name.len()) { 0 => Ok(()), r => Err(e(r)) }
+    }
+    fn xattr_change(&self, ino: Ino, ns: XattrNs, name: &[u8], v: Option<&[u8]>, flags: u32, seen: &SetAttr) -> R<()> {
+        let Some(f) = self.ops.xattr_change else {
+            self.same_now(ino, seen)?;
+            return match v { Some(v) => self.xattr_set(ino, ns, name, v, flags), None => self.xattr_remove(ino, ns, name) };
+        };
+        let (b, flags) = match v { Some(v) => (v, flags & !KXA_REMOVE), None => (&[][..], KXA_REMOVE) };
+        match f(self.sb, ino.0, ns_num(ns), name.as_ptr(), name.len(), b.as_ptr(), b.len(), flags, seen) { 0 => Ok(()), r => Err(e(r)) }
     }
     fn remote_access(&self, ino: Ino, mask: u32, cx: &Cx) -> R<()> {
         match self.ops.remote_access { None => Ok(()), Some(f) => match f(self.sb, ino.0, mask, cx) { 0 => Ok(()), r => Err(e(r)) } }

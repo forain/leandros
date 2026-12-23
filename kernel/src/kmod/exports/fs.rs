@@ -118,6 +118,9 @@ pub extern "C" fn kapi_fs_register(owner: KmodId, ops: *const KFsTypeOps, tctx: 
     if !valid_name(name) { return -22; }
     let owner = crate::kmod::gate::owner(owner);
     let Some(gate) = crate::kmod::gate::get(owner) else { return -19 };
+    if abi < KFS_ABI {
+        crate::kmod::log(&alloc::format!("[kmod] {}: built for file system interface {}.{}, this kernel has {}.{}\n", name, abi >> 16, abi & 0xffff, KFS_ABI >> 16, KFS_ABI & 0xffff));
+    }
     let name = intern(name);
     let mut params: Vec<FsParam> = Vec::new();
     if !t.params.is_null() {

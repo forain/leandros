@@ -197,6 +197,7 @@ def main():
             "xattr -p security.capability /mnt/a/cap >/dev/null 2>&1; echo A_CAP0=$?; chown 1000 /mnt/a/cap; echo A_CAPCH=$?; "
             "xattr -p security.capability /mnt/a/cap >/dev/null 2>&1; echo A_CAP1=$?; xattr -p user.big /mnt/a/cap >/dev/null 2>&1; echo A_BIG=$?; "
             "chmod 600 /mnt/a/imm 2>/dev/null; echo A_IMM=$?; $U 'chmod 777 /mnt/a/f2' 2>/dev/null; echo A_USER=$?; stat -c 'A_ST4=%a' /mnt/a/f2; "
+            "/bin/memfstest race /mnt/a/f2; echo A_RACE=$?; stat -c 'A_ST5=%a:%u:%g:%Y' /mnt/a/f2; "
             "dd if=/dev/zero of=$A bs=512 count=1 seek=100 conv=notrunc 2>/dev/null; echo A_RAW=$?; "
             "mount -t xfs $A /mnt/a2 2>/dev/null; echo A_SECOND=$?; mount -t xfs -o ro $A /mnt/a2 2>/dev/null; echo A_SECOND_RO=$?; "
             "S=$(findl rws); dd if=/dev/zero of=$S bs=512 count=1 seek=100 conv=notrunc 2>/dev/null; echo S_RAW=$?; "
@@ -221,6 +222,8 @@ def main():
               val(out, "A_CAP0") == "0" and val(out, "A_CAPCH") == "0" and val(out, "A_CAP1") not in (None, "0") and val(out, "A_BIG") == "0", out)
         check("A chmod of an immutable file, and by a user who is not the owner, is refused",
               val(out, "A_IMM") not in (None, "0") and val(out, "A_USER") not in (None, "0") and val(out, "A_ST4") == "644", out)
+        check("A chown against chmod: the new owner's file never gets the set-id bit",
+              val(out, "A_RACE") == "0" and val(out, "A_ST5") == "644:0:0:1000000000", out)
         refused = all(val(out, k) not in (None, "0") for k in ("A_WRITE", "A_MKDIR", "A_RM", "A_LN", "A_MV", "A_TRUNC", "A_SYMLINK"))
         check("A write, mkdir, rm, ln, mv, truncate, symlink are refused", refused, out)
         check("A the file is unchanged after the refused writes", val(out, "A_READ2") == "one", out)

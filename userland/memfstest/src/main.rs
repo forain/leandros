@@ -20,7 +20,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const READ: usize = 63; pub const WRITE: usize = 64; pub const CLOSE: usize = 57;
     pub const O_TMPFILE: usize = 0o20040000; pub const O_DIRECTORY: usize = 0o40000;
     pub const MODE_OFF: usize = 16; pub const RDEV_OFF: usize = 32;
-    pub const FCHMODAT: usize = 53; pub const CHDIR: usize = 49; pub const GETPID: usize = 172; pub const SETUID: usize = 146; pub const SETGID: usize = 144;
+    pub const FCHMODAT: usize = 53; pub const CHDIR: usize = 49; pub const GETPID: usize = 172; pub const SETUID: usize = 146; pub const SETGID: usize = 144; pub const UTIMENSAT: usize = 88;
 }
 #[cfg(target_arch = "x86_64")] mod nr {
     pub const MOUNT: usize = 165; pub const UMOUNT2: usize = 166; pub const OPENAT: usize = 257; pub const PREAD: usize = 17;
@@ -33,7 +33,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const READ: usize = 0; pub const WRITE: usize = 1; pub const CLOSE: usize = 3;
     pub const O_TMPFILE: usize = 0o20200000; pub const O_DIRECTORY: usize = 0o200000;
     pub const MODE_OFF: usize = 24; pub const RDEV_OFF: usize = 40;
-    pub const FCHMODAT: usize = 268; pub const CHDIR: usize = 80; pub const GETPID: usize = 39; pub const SETUID: usize = 105; pub const SETGID: usize = 106;
+    pub const FCHMODAT: usize = 268; pub const CHDIR: usize = 80; pub const GETPID: usize = 39; pub const SETUID: usize = 105; pub const SETGID: usize = 106; pub const UTIMENSAT: usize = 280;
 }
 use nr::*;
 
@@ -710,6 +710,75 @@ unsafe fn truncate_race() {
     umnt(M2);
 }
 
+/// Root gives the file away while its owner sets S_ISUID on it all the time: the new owner's file never has the bit.
+/// Leaves the file with its mode and owned by root.
+unsafe fn chown_vs_chmod(name: &[u8], f: &[u8]) {
+    const ROUNDS: u32 = 300;
+    let Some(old) = stat(f) else { note(b"no such file", 0); verdict(name, false); return };
+    let p = syscall6(MMAP, 0, 4096, 3, 0x21, usize::MAX, 0);
+    if p < 0 { verdict(name, false); return; }
+    let count = p as *mut u32; // [set, refused, stop]
+    let pid = fork();
+    if pid == 0 {
+        syscall3(SETGID, 1000, 0, 0);
+        syscall3(SETUID, 1000, 0, 0);
+        while core::ptr::read_volatile(count.add(2)) == 0 {
+            let r = syscall4(FCHMODAT, AT_FDCWD, f.as_ptr() as usize, 0o4755, 0);
+            let c = count.add(if r == 0 { 0 } else { 1 });
+            core::ptr::write_volatile(c, core::ptr::read_volatile(c) + 1);
+            if r != 0 { sched_yield(); }
+        }
+        exit(0);
+    }
+    let (mut bad, mut err) = (0i64, 0i64);
+    for _ in 0..ROUNDS {
+        if chown(f.as_ptr(), 1000, 1000) != 0 { err += 1; }
+        usleep(200);
+        if chown(f.as_ptr(), 2000, 2000) != 0 { err += 1; }
+        // a late chmod would show only after the chown
+        for _ in 0..4 {
+            if stat(f).map_or(true, |s| s.0 & 0o4000 != 0) { bad += 1; break; }
+            sched_yield();
+        }
+    }
+    core::ptr::write_volatile(count.add(2), 1);
+    waitst(pid);
+    let (set, refused) = (core::ptr::read_volatile(count), core::ptr::read_volatile(count.add(1)));
+    chown(f.as_ptr(), 0, 0);
+    syscall4(FCHMODAT, AT_FDCWD, f.as_ptr() as usize, (old.0 & 0o7777) as usize, 0);
+    syscall3(nr::MUNMAP, p as usize, 4096, 0);
+    let ok = pid > 0 && bad == 0 && err == 0 && set > 0 && refused > 0;
+    if !ok { note(b"kept", bad); note(b"chown_errors", err); note(b"chmod_done", set as i64); note(b"chmod_refused", refused as i64); }
+    verdict(name, ok);
+}
+
+/// An overlay whose layers are directories of the built-in /tmp: attribute changes go to them by path.
+unsafe fn overlay_on_tmp() {
+    let dirs: [&[u8]; 4] = [b"/tmp/mfo_l\0", b"/tmp/mfo_u\0", b"/tmp/mfo_w\0", b"/tmp/mfo_m\0"];
+    for d in dirs { mkdir(d, 0o755); }
+    let (t, o) = (b"overlay\0".as_ptr() as usize, b"lowerdir=/tmp/mfo_l,upperdir=/tmp/mfo_u,workdir=/tmp/mfo_w\0".as_ptr() as usize);
+    let r = syscall5(MOUNT, t, dirs[3].as_ptr() as usize, t, 0, o);
+    verdict(b"overlay_on_tmp_mount", r == 0);
+    if r != 0 { note(b"rc", r as i64); return; }
+    let f = b"/tmp/mfo_m/f\0";
+    closef(openp(f, O_CREAT | O_RDWR, 0o644));
+    let old = [5u64, 0, 5, 0];
+    let r1 = syscall4(UTIMENSAT, AT_FDCWD, f.as_ptr() as usize, old.as_ptr() as usize, 0);
+    let t1 = mtime(f);
+    let r2 = syscall4(UTIMENSAT, AT_FDCWD, f.as_ptr() as usize, 0, 0);
+    let t2 = mtime(f);
+    if t2 <= 5 { note(b"mtime", t2); }
+    verdict(b"overlay_on_tmp_times", r1 == 0 && t1 == 5 && r2 == 0 && t2 > 5);
+    chown_vs_chmod(b"chown_vs_chmod_overlay_on_tmp", f);
+    unlink(f.as_ptr());
+    verdict(b"overlay_on_tmp_umount", umnt(dirs[3]) == 0);
+}
+unsafe fn mtime(p: &[u8]) -> i64 {
+    let mut st = [0u8; 256];
+    if syscall4(NEWFSTATAT, AT_FDCWD, p.as_ptr() as usize, st.as_mut_ptr() as usize, 0x100) < 0 { return -1; }
+    i64::from_le_bytes(st[88..96].try_into().unwrap())
+}
+
 unsafe fn setgid_strip() {
     if !fresh(b"\0") { verdict(b"setgid_mount", false); return; }
     mkdir(b"/tmp/memfsmnt2/sg\0", 0o777);
@@ -880,7 +949,13 @@ unsafe fn abs_mutations() {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn main(argc: i32, _argv: *const *const u8, _envp: *const *const u8) -> i32 {
+pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *const u8) -> i32 {
+    // `memfstest race FILE`: only the race of chown and chmod, on a file of any mounted file system.
+    if argc >= 3 {
+        let p = *argv.add(2);
+        chown_vs_chmod(b"chown_vs_chmod", core::slice::from_raw_parts(p, strlen(p) + 1));
+        return FAILS as i32;
+    }
     if argc >= 2 { bench(); return 0; }
     // memfs is the default since lane memfs2 (tmpfs.memfs=1); only an explicit tmpfs.memfs=0 selects the pool path.
     MEMFS = !cmdline_has(b"tmpfs.memfs=0");
@@ -908,6 +983,13 @@ pub unsafe extern "C" fn main(argc: i32, _argv: *const *const u8, _envp: *const 
         for n in [&b"many_files"[..], b"rename_exchange_whiteout", b"big_file", b"xattrs", b"acl_inherit", b"size_enospc", b"nr_inodes", b"options", b"punch_frees"] { skip(n); }
     }
     abs_mutations();
+    for (n, p) in [(&b"chown_vs_chmod_tmpfs"[..], &b"/tmp/memfsmnt/race\0"[..]), (b"chown_vs_chmod_home", b"/home/memfst_race\0")] {
+        closef(openp(p, O_CREAT | O_RDWR, 0o644));
+        chown_vs_chmod(n, p);
+        unlink(p.as_ptr());
+    }
+    overlay_on_tmp();
+    chown_vs_chmod(b"chown_vs_chmod_sysfs", b"/sys/kernel/uevent_seqnum\0");
     verdict(b"umount", umnt(M) == 0);
     FAILS as i32
 }

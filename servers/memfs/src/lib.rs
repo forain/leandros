@@ -582,6 +582,20 @@ impl SuperOps for MemFs {
     fn trait_mutations(&self) -> bool { true }
 }
 
+impl MemFs {
+    fn xattr_drop(&self, ino: Ino, ns: XattrNs, name: &[u8], seen: &SetAttr) -> R<()> {
+        self.rw()?;
+        let mut s = self.st.lock();
+        let n = s.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
+        if !seen.same(n.attr.uid, n.attr.gid, n.attr.mode) { return Err(EAGAIN); }
+        let key = (ns_idx(ns), name.to_vec());
+        let v = n.xattrs.remove(&key).ok_or(ENODATA)?;
+        if ns == XattrNs::User { n.ubytes -= v.len() + key.1.len(); }
+        n.attr.ctime_ns = now();
+        s.icharge(ino.0, -((XATTR_COST + (v.len() + key.1.len()) as u64) as i64));
+        Ok(())
+    }
+}
 impl InodeOps for MemFs {
     fn lookup(&self, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
         let s = self.st.lock();
@@ -600,6 +614,7 @@ impl InodeOps for MemFs {
             let mut s = self.st.lock();
             let t = now();
             let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
+            if !sa.same(n.attr.uid, n.attr.gid, n.attr.mode) { return Err(EAGAIN); }
             if sa.mask & sa::SIZE != 0 {
                 match n.attr.kind() { S_IFREG => {}, S_IFDIR => return Err(EISDIR), _ => return Err(EINVAL) }
                 if sa.size > i64::MAX as u64 { return Err(EFBIG); }
@@ -846,12 +861,17 @@ impl InodeOps for MemFs {
         Ok(v.len())
     }
     fn xattr_set(&self, ino: Ino, ns: XattrNs, name: &[u8], v: &[u8], flags: u32) -> R<()> {
+        self.xattr_change(ino, ns, name, Some(v), flags, &SetAttr::default())
+    }
+    fn xattr_change(&self, ino: Ino, ns: XattrNs, name: &[u8], v: Option<&[u8]>, flags: u32, seen: &SetAttr) -> R<()> {
+        let Some(v) = v else { return self.xattr_drop(ino, ns, name, seen) };
         self.rw()?;
         if name.is_empty() { return Err(EINVAL); }
         if name.len() > 255 { return Err(ERANGE); }
         if v.len() > 65536 { return Err(E2BIG); }
         let mut s = self.st.lock();
         let n = s.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
+        if !seen.same(n.attr.uid, n.attr.gid, n.attr.mode) { return Err(EAGAIN); }
         let key = (ns_idx(ns), name.to_vec());
         let old = n.xattrs.get(&key).map(|o| o.len() + key.1.len());
         if flags & 1 != 0 && old.is_some() { return Err(EEXIST); }
@@ -882,15 +902,7 @@ impl InodeOps for MemFs {
         Ok(())
     }
     fn xattr_remove(&self, ino: Ino, ns: XattrNs, name: &[u8]) -> R<()> {
-        self.rw()?;
-        let mut s = self.st.lock();
-        let n = s.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
-        let key = (ns_idx(ns), name.to_vec());
-        let v = n.xattrs.remove(&key).ok_or(ENODATA)?;
-        if ns == XattrNs::User { n.ubytes -= v.len() + key.1.len(); }
-        n.attr.ctime_ns = now();
-        s.icharge(ino.0, -((XATTR_COST + (v.len() + key.1.len()) as u64) as i64));
-        Ok(())
+        self.xattr_drop(ino, ns, name, &SetAttr::default())
     }
 }
 

@@ -63,7 +63,8 @@ only the generic cases run and the memfs ones print SKIP): basic file/symlink/ha
 FIFO / chr node / unix socket on the volume, rename NOREPLACE/EXCHANGE/WHITEOUT, mmap coherence, 33000 files in
 one directory (create, getdents, lookup, unlink), 20 GiB sparse file with SEEK_DATA/HOLE, xattr namespaces and the
 user budget, ACL inheritance, `size=1m` exact ENOSPC and statfs, unlinked-but-open, truncate frees, `nr_inodes=16`,
-option parsing and defaults, punch/fallocate charging. `shmtest`/`scmtest` are unchanged.
+option parsing and defaults, punch/fallocate charging, chown against a chmod of the old owner (memfs, `/home`, sysfs;
+`memfstest race FILE` runs it on any file, `xfsrwmnt` uses that). `shmtest`/`scmtest` are unchanged.
 
 ## Measured
 

@@ -249,3 +249,18 @@ fn truncating_open_needs_write_permission() {
     assert_eq!(up.lookup(up.root(), b"f", &cx()).unwrap().attr.size, 0);
     assert_eq!(lo.getattr(f).unwrap().size, 5);
 }
+
+/// The overlay hands on what the caller's rights were checked with: a file that was given away since is not changed.
+#[test]
+fn setattr_is_refused_when_the_file_changed() {
+    let (up, _lo, o) = setup();
+    let e = o.create(o.root(), b"n", NewNode::Reg, 0o755, &cx()).unwrap();
+    let seen = o.getattr(e.ino).unwrap();
+    let u = up.lookup(up.root(), b"n", &cx()).unwrap().ino;
+    up.setattr(u, &SetAttr { mask: sa::UID, uid: 7, ..SetAttr::default() }, &cx()).unwrap();
+    let s = SetAttr { mask: sa::MODE, mode: 0o4755, ..SetAttr::default() };
+    assert_eq!(o.setattr(e.ino, &s.if_same(&seen), &cx()).unwrap_err(), EAGAIN);
+    assert_eq!(up.getattr(u).unwrap().mode & 0o7777, 0o755);
+    let now = o.getattr(e.ino).unwrap();
+    assert_eq!(o.setattr(e.ino, &s.if_same(&now), &cx()).unwrap().mode & 0o7777, 0o4755);
+}
