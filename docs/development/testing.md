@@ -42,6 +42,7 @@ The suites live in [`userland/`](../../userland) and are installed in `/bin` on 
 | `sudotest` | su and sudo end to end as root, `leandro` (wheel) and `cosmic-greeter` (not wheel): ids and groups, environments, passwords, the credential cache, policy denial ([security](../servers/security.md#su-and-sudo)) |
 | `nettest` | IPv4 basics through the net server with Linux's results: ICMP raw and ping sockets, non-blocking and `EINTR` cases, `MSG_PEEK`, UDP, TCP half-close and socket options, DNS over UDP and TCP |
 | `abitest` | `setsockopt`, `madvise`, `prctl` and `fcntl` with an option this kernel does not have: the errno Linux gives, so that a program takes its fallback |
+| `scmtest ping` | What a ping socket accepts, through `sendto` and `sendmsg` over 127.0.0.1 and ::1: an echo request of at least 8 bytes with code 0, else `EINVAL`; and an echo is still answered afterwards. As root also short messages on raw ICMP sockets |
 | `syscalltest` | `splice`/`tee`/`vmsplice` (short counts, offsets, blocking and `SPLICE_F_NONBLOCK`, the uutils `cat` broker-pipe shape on tmpfs and on f2fs), `rseq` (registration rules, `cpu_id`, abort on a signal and on preemption, `SIGSEGV` on a bad signature, fork/thread/exec lifetime) and the pidfd family (poll/epoll readiness at exit, `waitid(P_PIDFD)`, `pidfd_send_signal`, `CLONE_PIDFD`, `pidfd_getfd`, of an inet socket and listener too), inet sockets shared across fork (`inet_fork_shared`) and `fstat`/`readlink` of sockets and epoll fds (`fstat_sock_epoll`), with Linux's results |
 
 Not suites but test tools the lanes added:

@@ -702,8 +702,8 @@ fn net_reply_val(reply: &Message) -> isize {
     i64::from_le_bytes(bytes) as isize
 }
 
-/// Upper bound of user-space virtual addresses (canonical hole on 48-bit VA).
-const USER_SPACE_END: usize = 0x0000_8000_0000_0000;
+/// Upper bound of user-space virtual addresses.
+const USER_SPACE_END: usize = mm::vmm::USER_VA_END;
 
 /// Default user stack top for a freshly exec'd process.
 const USER_STACK_TOP: usize = 0x0000_7fff_ffff_f000;
@@ -16758,15 +16758,31 @@ fn sys_socket(domain: usize, sock_type: usize, protocol: usize) -> isize {
     publish_handle(pid, h as usize, 0)
 }
 
-/// The backing path a pathname `sockaddr_un` names, resolved like every other
+/// An AF_UNIX address read from the caller (once), with a pathname resolved.
+struct KUnixAddr { name: [u8; 108], len: usize, host: Option<KPath> }
+
+impl KUnixAddr {
+    fn for_server(&self) -> net_server::UnixAddr<'_> {
+        net_server::UnixAddr { name: self.name, len: self.len, host: self.host.as_ref().map(|k| k.bytes()) }
+    }
+}
+
+/// The message argument naming `ua`, which the caller keeps until the net
+/// server has answered.
+fn unix_addr_word(ua: &Option<net_server::UnixAddr<'_>>) -> u64 {
+    ua.as_ref().map_or(0, |u| u as *const net_server::UnixAddr as u64)
+}
+
+/// A `sockaddr_un` of the caller: its name and the backing path a pathname has, resolved like every other
 /// path the task passes: relative to its cwd, under its chroot, through alias
-/// mounts. `Ok(None)` for anything else (another family, an abstract or empty
-/// name, a short address), which the net server handles as before.
+/// mounts. An abstract name has no path; `Ok(None)` for anything else (another
+/// family, a short address). This is the only read of the name: the net server
+/// uses what is returned here.
 ///
 /// The net server used sun_path verbatim, as a host-absolute path, so a
 /// chrooted tmux (or ssh-agent, or dbus) bound `/tmp/tmux-0/default` in the
 /// host's /tmp, not its own, and a relative name never resolved at all.
-fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Result<Option<KPath>, isize> {
+fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Result<Option<KUnixAddr>, isize> {
     const AF_UNIX: u16 = 1;
     const SUN_PATH_MAX: usize = 108;
     if addrlen < 3 { return Ok(None); }
@@ -16774,13 +16790,17 @@ fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Resul
     // domain (netlink, inet), and only an AF_UNIX name is ours to resolve. An
     // unreadable address is left for the net server to report as EFAULT.
     let mut fam = [0u8; 2];
-    let fam_ok = with_current_address_space(|as_| as_.read_user_buf(addr_ptr, &mut fam)).unwrap_or(false);
-    if !fam_ok || u16::from_ne_bytes(fam) != AF_UNIX { return Ok(None); }
+    // Fault-tolerant copies: an address in a page not touched yet is as good
+    // as any other, and the net server would read it.
+    let read = |d: &mut [u8]| unsafe { sched::uaccess::copy_from_user(d.as_mut_ptr(), addr_ptr, d.len()) } == 0;
+    if !read(&mut fam) || u16::from_ne_bytes(fam) != AF_UNIX { return Ok(None); }
     let mut raw = [0u8; 2 + SUN_PATH_MAX];
     let n = addrlen.min(raw.len());
-    let ok = with_current_address_space(|as_| as_.read_user_buf(addr_ptr, &mut raw[..n])).unwrap_or(false);
-    if !ok { return Err(-14); }
-    if u16::from_ne_bytes([raw[0], raw[1]]) != AF_UNIX || raw[2] == 0 { return Ok(None); }
+    if !read(&mut raw[..n]) { return Err(-14); }
+    if u16::from_ne_bytes([raw[0], raw[1]]) != AF_UNIX { return Ok(None); }
+    let mut ua = KUnixAddr { name: [0; SUN_PATH_MAX], len: addrlen - 2, host: None };
+    ua.name[..n - 2].copy_from_slice(&raw[2..n]);
+    if raw[2] == 0 { return Ok(Some(ua)); }
     let name = &raw[2..n];
     let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
     // connect("/proc/self/fd/N") where N is an O_PATH descriptor of the socket
@@ -16790,24 +16810,23 @@ fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Resul
     if let Some((fd, below)) = proc_own_fd(name) {
         if below.is_empty() && fd < net_server::SOCK_FD_BASE {
             if let Some(host) = fd_host_path(fd) {
-                if !host.ends_with(b" (deleted)") { return Ok(Some(KPath::raw(&host))); }
+                if !host.ends_with(b" (deleted)") { ua.host = Some(KPath::raw(&host)); return Ok(Some(ua)); }
             }
         }
     }
     // Mount-namespace tasks: links resolve in namespace space (bind names the
     // node itself, so its final component is not followed).
-    Ok(Some(ns_follow_links_ex(KPath::from_ns(resolve_ns(name)?)?, follow)?))
+    ua.host = Some(ns_follow_links_ex(KPath::from_ns(resolve_ns(name)?)?, follow)?);
+    Ok(Some(ua))
 }
 
 /// NET_BIND / NET_CONNECT for `sockfd`, carrying the resolved pathname (see
-/// `unix_sockaddr_backing`) in args 3-4.
+/// `unix_sockaddr_backing`) in arg 3.
 fn net_addr_call(tag: u64, sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
     let host = match unix_sockaddr_backing(addr_ptr, addrlen, tag != net_server::NET_BIND) { Ok(h) => h, Err(e) => return e };
-    let (hp, hl) = match &host { Some(k) => (k.ptr() as u64, k.bytes().len() as u64), None => (0, 0) };
-    let msg = make_vfs_msg(tag, &[sockfd as u64, addr_ptr as u64, addrlen as u64, hp, hl]);
-    let r = net_reply_val(&net_server::handle(&msg, current_pid()));
-    drop(host);
-    r
+    let ua = host.as_ref().map(|k| k.for_server());
+    let msg = make_vfs_msg(tag, &[sockfd as u64, addr_ptr as u64, addrlen as u64, unix_addr_word(&ua)]);
+    net_reply_val(&net_server::handle(&msg, current_pid()))
 }
 
 fn sys_bind(sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
@@ -17104,15 +17123,13 @@ fn sys_sendto(sockfd: usize, buf_ptr: usize, len: usize,
     let mut msg = make_vfs_msg(net_server::NET_SEND,
         &[sockfd as u64, buf_ptr as u64, len as u64,
           flags as u64, addr_ptr as u64, addrlen as u64]);
-    // A pathname AF_UNIX destination travels as its resolved host path
-    // (args 6-7), as for connect(): a chrooted sender reaches /dev/log.
+    // An AF_UNIX destination travels as read and resolved here (arg 6), as
+    // for connect(): a chrooted sender reaches /dev/log.
     let host = if addr_ptr != 0 && addrlen >= 3 && addrlen <= 128 {
         match unix_sockaddr_backing(addr_ptr, addrlen, true) { Ok(h) => h, Err(e) => return e }
     } else { None };
-    if let Some(k) = &host {
-        msg.data[48..56].copy_from_slice(&(k.ptr() as u64).to_le_bytes());
-        msg.data[56..64].copy_from_slice(&(k.bytes().len() as u64).to_le_bytes());
-    }
+    let ua = host.as_ref().map(|k| k.for_server());
+    msg.data[48..56].copy_from_slice(&unix_addr_word(&ua).to_le_bytes());
     let r = net_blocking_op(pid, sockfd, flags, true, &msg);
     sigpipe_if(sockfd, r, flags)
 }
@@ -17133,20 +17150,18 @@ fn sys_sendmsg(sockfd: usize, msghdr_ptr: usize, flags: usize) -> isize {
     let pid = current_pid();
     let mut msg = make_vfs_msg(net_server::NET_SENDMSG,
         &[sockfd as u64, msghdr_ptr as u64, flags as u64]);
-    // msg_name of a pathname AF_UNIX destination, as its resolved host path.
+    // msg_name of an AF_UNIX destination, as read and resolved here.
     let host = {
         let mut h = [0u8; 12];
-        let ok = with_current_address_space(|as_| as_.read_user_buf(msghdr_ptr, &mut h)).unwrap_or(false);
+        let ok = unsafe { sched::uaccess::copy_from_user(h.as_mut_ptr(), msghdr_ptr, h.len()) } == 0;
         let np = usize::from_ne_bytes(h[0..8].try_into().unwrap_or([0; 8]));
         let nl = u32::from_ne_bytes(h[8..12].try_into().unwrap_or([0; 4])) as usize;
         if ok && np != 0 && nl >= 3 && nl <= 128 {
             match unix_sockaddr_backing(np, nl, true) { Ok(h) => h, Err(e) => return e }
         } else { None }
     };
-    if let Some(k) = &host {
-        msg.data[48..56].copy_from_slice(&(k.ptr() as u64).to_le_bytes());
-        msg.data[56..64].copy_from_slice(&(k.bytes().len() as u64).to_le_bytes());
-    }
+    let ua = host.as_ref().map(|k| k.for_server());
+    msg.data[48..56].copy_from_slice(&unix_addr_word(&ua).to_le_bytes());
     let r = net_blocking_op(pid, sockfd, flags, true, &msg);
     if r > 0 { uxtrace("SND", pid, sockfd, r); }
     sigpipe_if(sockfd, r, flags)
@@ -17244,25 +17259,17 @@ fn sys_getpeername(sockfd: usize, addr_ptr: usize, addrlen_ptr: usize) -> isize 
 fn sys_socketpair(domain: usize, sock_type: usize, protocol: usize, sv_ptr: usize) -> isize {
     if !validate_user_buf(sv_ptr, 8) { return -14; } // int sv[2]
     let pid = current_pid();
-    let msg = make_vfs_msg(net_server::NET_SOCKETPAIR,
-        &[domain as u64, sock_type as u64, protocol as u64, sv_ptr as u64]);
+    let msg = make_vfs_msg(net_server::NET_SOCKETPAIR, &[domain as u64, sock_type as u64, protocol as u64]);
     let r = net_reply_val(&net_server::handle(&msg, pid));
     if r < 0 { return r; }
-    // The net server wrote the two socket handles; replace them with
-    // descriptors. Either failing closes both.
-    let (ha, hb) = match (sched::uaccess::read_user::<u32>(sv_ptr), sched::uaccess::read_user::<u32>(sv_ptr + 4)) {
-        (Some(a), Some(b)) => (a as usize, b as usize),
-        _ => return -14,
-    };
+    // The two socket handles, replaced with descriptors. Either failing
+    // closes both.
+    let (ha, hb) = (r as usize & 0xffff_ffff, r as usize >> 32);
     let fa = publish_handle(pid, ha, 0);
     if fa < 0 { close_handle(pid, hb); return fa; }
     let fb = publish_handle(pid, hb, 0);
     if fb < 0 { let _ = sys_close(fa as usize); return fb; }
-    let sv = [fa as u32, fb as u32];
-    let ok = with_current_address_space_mut(|as_| {
-        as_.write_user_buf(sv_ptr, unsafe { core::slice::from_raw_parts(sv.as_ptr() as *const u8, 8) })
-    }).unwrap_or(false);
-    if !ok { let _ = sys_close(fa as usize); let _ = sys_close(fb as usize); return -14; }
+    if !sched::uaccess::write_user(sv_ptr, [fa as u32, fb as u32]) { let _ = sys_close(fa as usize); let _ = sys_close(fb as usize); return -14; }
     0
 }
 

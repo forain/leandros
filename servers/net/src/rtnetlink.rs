@@ -10,6 +10,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use crate::addrcheck;
 
 #[cfg(test)]
 extern crate alloc;
@@ -488,6 +489,7 @@ fn parse_write6(msg: &[u8], ty: u16, flags: u16) -> Result<RtOp, i32> {
             if msg[23] != RTN_UNICAST && ty == RTM_NEWROUTE { return Err(95); }
             let dst = if plen == 0 { [0; 16] } else { clamp6(a16(find_attr(msg, 12, RTA_DST)).ok_or(22)?, plen) };
             let gw = a16(find_attr(msg, 12, RTA_GATEWAY));
+            let gw = if ty == RTM_NEWROUTE { addrcheck::v6_gateway(gw)? } else { gw };
             let oif = find_attr(msg, 12, RTA_OIF).filter(|o| o.len() == 4).map_or(0, |o| rd32(o, 0));
             let prio = find_attr(msg, 12, RTA_PRIORITY).filter(|o| o.len() == 4).map(|o| rd32(o, 0));
             Ok(if ty == RTM_NEWROUTE {
@@ -506,7 +508,7 @@ pub fn parse_write(msg: &[u8], ty: u16, flags: u16) -> Result<RtOp, i32> {
             let addr = a4(find_attr(msg, 8, IFA_LOCAL)).or_else(|| a4(find_attr(msg, 8, IFA_ADDRESS))).ok_or(22)?;
             let (prefix, index) = (msg[17], rd32(msg, 20));
             if prefix > 32 { return Err(22); }
-            Ok(if ty == RTM_NEWADDR { RtOp::AddAddr { index, addr, prefix, excl: flags & NLM_F_EXCL != 0 } }
+            Ok(if ty == RTM_NEWADDR { RtOp::AddAddr { index, addr: addrcheck::v4_addr(addr)?, prefix, excl: flags & NLM_F_EXCL != 0 } }
                else { RtOp::DelAddr { index, addr, prefix } })
         }
         _ => {
@@ -521,6 +523,7 @@ pub fn parse_write(msg: &[u8], ty: u16, flags: u16) -> Result<RtOp, i32> {
             let m = mask(prefix);
             let dst = [dst[0] & m[0], dst[1] & m[1], dst[2] & m[2], dst[3] & m[3]];
             let gw = a4(find_attr(msg, 12, RTA_GATEWAY));
+            let gw = if ty == RTM_NEWROUTE { addrcheck::v4_gateway(gw)? } else { gw };
             let oif = find_attr(msg, 12, RTA_OIF).filter(|o| o.len() == 4).map_or(0, |o| rd32(o, 0));
             let prio = find_attr(msg, 12, RTA_PRIORITY).filter(|o| o.len() == 4).map(|o| rd32(o, 0));
             Ok(if ty == RTM_NEWROUTE {
@@ -576,9 +579,7 @@ fn nla_name(a: Option<&[u8]>) -> Option<String> {
 /// VETH_INFO_PEER body after its ifinfomsg): (name, mtu, mac, up, ns).
 fn veth_end(b: &[u8], ifi_flags: u32, ifi_change: u32) -> Result<VethPeer, i32> {
     let mtu = match nla_find(b, IFLA_MTU) { Some(m) if m.len() >= 4 => Some(rd32(m, 0)), Some(_) => return Err(22), None => None };
-    let mac = match nla_find(b, IFLA_ADDRESS) {
-        Some(a) if a.len() == 6 => Some([a[0], a[1], a[2], a[3], a[4], a[5]]), Some(_) => return Err(22), None => None,
-    };
+    let mac = addrcheck::link_mac(nla_find(b, IFLA_ADDRESS))?;
     let ns = if let Some(f) = nla_find(b, IFLA_NET_NS_FD) {
         if f.len() < 4 { return Err(22); }
         PeerNs::Fd(rd32(f, 0) as i32)
@@ -650,9 +651,7 @@ fn new_link(msg: &[u8], flags_nl: u16, env: &Env) -> i32 {
         let mtu = match find_attr(msg, 16, IFLA_MTU) {
             Some(m) if m.len() >= 4 => Some(rd32(m, 0)), Some(_) => return 22, None => None,
         };
-        let mac = match find_attr(msg, 16, IFLA_ADDRESS) {
-            Some(a) if a.len() == 6 => Some([a[0], a[1], a[2], a[3], a[4], a[5]]), Some(_) => return 22, None => None,
-        };
+        let mac = match addrcheck::link_mac(find_attr(msg, 16, IFLA_ADDRESS)) { Ok(m) => m, Err(e) => return e };
         let name = find_attr(msg, 16, IFLA_IFNAME).and_then(|n| {
             let n = &n[..n.iter().position(|&b| b == 0).unwrap_or(n.len())];
             core::str::from_utf8(n).ok().map(String::from)

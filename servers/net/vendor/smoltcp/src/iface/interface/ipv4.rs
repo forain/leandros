@@ -35,7 +35,8 @@ impl InterfaceInner {
             if ipv4_packet.more_frags() || ipv4_packet.frag_offset() != 0 {
                 let key = FragKey::Ipv4(ipv4_packet.get_key());
 
-                let f = match frag.assembler.get(&key, self.now + frag.reassembly_timeout) {
+                let expires_at = self.now + frag.reassembly_timeout;
+                let f = match frag.assembler.get_fair(&key, expires_at, FragKey::same_source) {
                     Ok(f) => f,
                     Err(_) => {
                         net_debug!("No available packet assembler for fragmented packet");
@@ -43,15 +44,18 @@ impl InterfaceInner {
                     }
                 };
 
-                if !ipv4_packet.more_frags() {
-                    // This is the last fragment, so we know the total size
-                    check!(f.set_total_size(
-                        ipv4_packet.total_len() as usize - ipv4_packet.header_len() as usize
-                            + ipv4_packet.frag_offset() as usize,
-                    ));
+                let last = !ipv4_packet.more_frags();
+                let mut data = ipv4_packet.payload();
+                if !last {
+                    // LEANDROS: all but the last carry a multiple of 8 bytes.
+                    data = &data[..data.len() & !7];
                 }
-
-                if let Err(e) = f.add(ipv4_packet.payload(), ipv4_packet.frag_offset() as usize) {
+                if let Err(e) = f.add_fragment(
+                    data,
+                    ipv4_packet.frag_offset() as usize,
+                    last,
+                    crate::iface::fragmentation::MAX_IPV4_REASSEMBLED,
+                ) {
                     net_debug!("fragmentation error: {:?}", e);
                     // LEANDROS: the whole datagram goes (Linux ip_frag_queue
                     // kills the queue), not just this fragment.
@@ -220,11 +224,19 @@ impl InterfaceInner {
                 // We fill from requests too because if someone is requesting our address they
                 // are probably going to talk to us, so we avoid having to request their address
                 // when we later reply to them.
-                if self.neighbor_cache.fill(
-                    source_protocol_addr.into(),
-                    source_hardware_addr.into(),
-                    timestamp,
-                ) {
+                // LEANDROS: a reply nobody asked for adds no entry, it only
+                // updates one (Linux arp_process with arp_accept 0).
+                let wanted = operation == ArpOperation::Request
+                    || self
+                        .neighbor_cache
+                        .expects(&source_protocol_addr.into(), timestamp);
+                if wanted
+                    && self.neighbor_cache.fill(
+                        source_protocol_addr.into(),
+                        source_hardware_addr.into(),
+                        timestamp,
+                    )
+                {
                     self.epoch = self.epoch.wrapping_add(1);
                 }
 
