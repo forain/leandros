@@ -346,7 +346,7 @@ pub static GEN_MISS: AtomicU64 = AtomicU64::new(0);
 
 /// Nanoseconds per 100 Hz tick: vruntime is charged `VT_PER_TICK` per tick
 /// of real CPU time (nice 0), measured in ns.
-const NS_PER_TICK: u64 = 10_000_000;
+pub(crate) const NS_PER_TICK: u64 = 10_000_000;
 
 #[inline]
 pub(crate) fn vr(idx: usize) -> u64 { SCHED[idx].vr.load(Ordering::Relaxed) }
