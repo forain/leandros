@@ -388,6 +388,13 @@ impl Serve {
                     let mut k = cur & 0o4000;
                     if cur & 0o2010 == 0o2010 { k |= 0o2000; }
                     if k != 0 { m |= sa::MODE; mode = cur & !k; }
+                    // The file capabilities go too, and first: a failure in between leaves the old owner without them, never
+                    // the new one with them (Linux `notify_change`).
+                    if self.fs.xattr_get(Ino(n.ino), XattrNs::Security, b"capability", &mut Vec::new()).is_ok() {
+                        let r = self.fs.xattr_remove(Ino(n.ino), XattrNs::Security, b"capability");
+                        self.drop_inode(n.ino);
+                        match r { Err(e) if e != ENODATA => return Err(Wr::E(e)), _ => {} }
+                    }
                 }
                 self.setattr_node_arg(host, msg, msg.tag != VFS_FCHOWN, &n, &SetAttr { mask: m, mode, uid: u, gid: g, ..SetAttr::default() }, cx)
             })(),
