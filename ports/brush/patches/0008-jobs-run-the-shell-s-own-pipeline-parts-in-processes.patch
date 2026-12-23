@@ -1,0 +1,1295 @@
+From f11cd3d6f6869479ee546a49a0ac13b0e0f97fa2 Mon Sep 17 00:00:00 2001
+From: Leandro Forain <forain@gmail.com>
+Date: Wed, 23 Dec 2026 06:14:17 -0300
+Subject: [PATCH] jobs: run the shell's own pipeline parts in processes when
+ there is job control
+
+A group, loop or function in a pipeline ran as a task inside the shell. It
+had no process group, so ^Z did not reach it and the shell then waited for a
+task that could not end. With job control such a part, and `read`, `mapfile`
+and `source`, is now the shell started again with its state passed through a
+pipe (fork is not safe with threads). It joins the pipeline's process group;
+the first part that is a process leads the group and gets the terminal.
+
+A stopped pipeline no longer waits for the tasks that remain (a builtin
+before a pipe): they become members of the stopped job.
+---
+ Cargo.lock                             |   1 +
+ brush-core/Cargo.toml                  |   2 +
+ brush-core/src/commands.rs             | 174 +++++++++++++-----
+ brush-core/src/env.rs                  |  18 ++
+ brush-core/src/expansion.rs            |  10 +-
+ brush-core/src/interp.rs               | 132 +++++++++++---
+ brush-core/src/jobpart.rs              | 240 +++++++++++++++++++++++++
+ brush-core/src/jobs.rs                 |  62 +++++--
+ brush-core/src/lib.rs                  |   2 +
+ brush-core/src/processes.rs            |   8 +
+ brush-core/src/results.rs              |  14 --
+ brush-core/src/shell.rs                |  30 ++++
+ brush-core/src/shell/fs.rs             |   6 +
+ brush-core/src/sys/unix/fd.rs          |  11 ++
+ brush-core/src/variables.rs            |   6 +
+ brush-shell/Cargo.toml                 |   4 +-
+ brush-shell/src/entry.rs               |  53 ++++++
+ brush-shell/tests/interactive_tests.rs |  91 ++++++++++
+ 18 files changed, 767 insertions(+), 97 deletions(-)
+ create mode 100644 brush-core/src/jobpart.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 1947c3d5acb..b96b99a3170 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -454,6 +454,7 @@ dependencies = [
+  "rand 0.10.2",
+  "rpds",
+  "serde",
++ "serde_json",
+  "strum 0.28.0",
+  "strum_macros 0.28.0",
+  "tempfile",
+diff --git a/brush-core/Cargo.toml b/brush-core/Cargo.toml
+index c455ed059d7..8af40df4035 100644
+--- a/brush-core/Cargo.toml
++++ b/brush-core/Cargo.toml
+@@ -20,6 +20,7 @@ workspace = true
+ default = []
+ serde = ["dep:serde", "brush-parser/serde", "rpds/serde", "chrono/serde"]
+ experimental-parser = ["brush-parser/winnow-parser"]
++job-parts = ["serde", "dep:serde_json"]
+ 
+ [dependencies]
+ async-recursion = "1.1.1"
+@@ -39,6 +40,7 @@ normalize-path = "0.2.1"
+ rand = "0.10.0"
+ rpds = "1.2.0"
+ serde = { version = "1.0.228", optional = true, features = ["derive"] }
++serde_json = { version = "1.0.149", optional = true, features = ["unbounded_depth"] }
+ strum = "0.28.0"
+ strum_macros = "0.28.0"
+ thiserror = "2.0.18"
+diff --git a/brush-core/src/commands.rs b/brush-core/src/commands.rs
+index 4b94e77b1a5..9d3d9bcc181 100644
+--- a/brush-core/src/commands.rs
++++ b/brush-core/src/commands.rs
+@@ -441,6 +441,16 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
+     ) -> Result<ExecutionSpawnResult, error::Error> {
+         match self.shell {
+             ShellForCommand::OwnedShell { target, .. } => {
++                #[cfg(all(unix, feature = "job-parts"))]
++                if crate::jobpart::reads_stdin(&self.command_name) && crate::jobpart::wanted(&target) {
++                    return crate::jobpart::spawn(
++                        *target,
++                        self.params,
++                        crate::jobpart::PartCommand::Builtin(self.command_name, strings_of(&self.args)),
++                        self.process_group_id,
++                    );
++                }
++
+                 Ok(Self::execute_via_builtin_in_owned_shell(
+                     *target,
+                     self.params,
+@@ -518,40 +528,27 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
+         // with the rest of the pipeline (see the compound-command case in interp.rs).
+         if let ShellForCommand::OwnedShell { target, .. } = self.shell {
+             let mut shell = *target;
+-            shell.sigpipe_fatal = true;
++            #[cfg(all(unix, feature = "job-parts"))]
++            if crate::jobpart::wanted(&shell) {
++                return crate::jobpart::spawn(
++                    shell,
++                    self.params,
++                    crate::jobpart::PartCommand::Function(self.command_name, strings_of(&self.args)),
++                    self.process_group_id,
++                );
++            }
+             let params = self.params;
+-            let err_params = params.clone();
+             let command_name = self.command_name;
+             let args = self.args;
+-            let last_arg = Self::take_last_arg(&args);
+             let join_handle = tokio::task::spawn_blocking(move || {
+                 let rt = tokio::runtime::Handle::current();
+-                let result = rt.block_on(async {
+-                    let cmd_context = ExecutionContext {
+-                        shell: &mut shell,
+-                        command_name,
+-                        params,
+-                    };
+-                    let r: Result<ExecutionResult, error::Error> = match invoke_shell_function(func_registration, cmd_context, &args[1..]).await {
+-                        Ok(spawned) => match spawned.wait().await {
+-                            Ok(ExecutionWaitResult::Completed(r)) => Ok(r),
+-                            Ok(ExecutionWaitResult::Stopped(_)) => Ok(ExecutionResult::stopped()),
+-                            Err(e) => Err(e),
+-                        },
+-                        Err(e) => Err(e),
+-                    };
+-                    r
+-                });
+-                shell.update_last_arg_variable(last_arg);
+-                if let Err(e) = &result {
+-                    if e.as_io_error().map_or(true, |io| io.kind() != std::io::ErrorKind::BrokenPipe) {
+-                        use std::io::Write;
+-                        let _ = writeln!(err_params.stderr(&shell), "{e}");
+-                    }
+-                }
+-                let result = interp::task_result(result);
+-                drop(err_params);
+-                Ok(result)
++                Ok(rt.block_on(run_function(
++                    &mut shell,
++                    params,
++                    func_registration,
++                    command_name,
++                    &args,
++                )))
+             });
+             return Ok(ExecutionSpawnResult::StartedTask(join_handle));
+         }
+@@ -611,6 +608,81 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
+     }
+ }
+ 
++/// The arguments of a command as strings.
++#[cfg(all(unix, feature = "job-parts"))]
++fn strings_of(args: &[CommandArg]) -> Vec<String> {
++    args.iter().map(ToString::to_string).collect()
++}
++
++/// Runs a function as a pipeline part with a shell of its own.
++async fn run_function<SE: extensions::ShellExtensions>(
++    shell: &mut Shell<SE>,
++    params: ExecutionParameters,
++    func_registration: functions::Registration,
++    command_name: String,
++    args: &[CommandArg],
++) -> ExecutionResult {
++    shell.sigpipe_fatal = true;
++    let err_params = params.clone();
++    let last_arg = args.last().map(ToString::to_string);
++    let cmd_context = ExecutionContext {
++        shell,
++        command_name,
++        params,
++    };
++    let result = match invoke_shell_function(func_registration, cmd_context, &args[1..]).await {
++        Ok(spawned) => match spawned.wait().await {
++            Ok(ExecutionWaitResult::Completed(r)) => Ok(r),
++            Ok(ExecutionWaitResult::Stopped(_)) => Ok(ExecutionResult::stopped()),
++            Err(e) => Err(e),
++        },
++        Err(e) => Err(e),
++    };
++    shell.update_last_arg_variable(last_arg);
++    interp::report_part_error(&result, shell, &err_params);
++    interp::task_result(result)
++}
++
++/// The function `name` in the process of a pipeline part.
++#[cfg(all(unix, feature = "job-parts"))]
++pub(crate) async fn run_function_part<SE: extensions::ShellExtensions>(
++    shell: &mut Shell<SE>,
++    params: ExecutionParameters,
++    name: String,
++    args: Vec<String>,
++) -> ExecutionResult {
++    let args: Vec<_> = args.into_iter().map(CommandArg::String).collect();
++    match shell.funcs().get(name.as_str()).cloned() {
++        Some(registration) if !args.is_empty() => {
++            run_function(shell, params, registration, name, &args).await
++        }
++        _ => ExecutionExitCode::NotFound.into(),
++    }
++}
++
++/// The builtin `name` in the process of a pipeline part.
++#[cfg(all(unix, feature = "job-parts"))]
++pub(crate) async fn run_builtin_part<SE: extensions::ShellExtensions>(
++    shell: &mut Shell<SE>,
++    params: ExecutionParameters,
++    name: String,
++    args: Vec<String>,
++) -> ExecutionResult {
++    let Some(builtin) = shell.builtins().get(name.as_str()).cloned() else {
++        return ExecutionExitCode::NotFound.into();
++    };
++    let args = args.into_iter().map(CommandArg::String).collect();
++    let err_params = params.clone();
++    let cmd_context = ExecutionContext {
++        shell,
++        command_name: name,
++        params,
++    };
++    let result = execute_builtin_command(&builtin, cmd_context, args).await;
++    interp::report_part_error(&result, shell, &err_params);
++    interp::task_result(result)
++}
++
+ pub(crate) fn execute_external_command(
+     context: ExecutionContext<'_, impl extensions::ShellExtensions>,
+     executable_path: &str,
+@@ -630,23 +702,11 @@ pub(crate) fn execute_external_command(
+         })
+         .collect::<Vec<_>>();
+ 
+-    // Before we lose ownership of the open files, figure out if stdin will be a terminal.
+-    let child_stdin_is_terminal = context
+-        .try_fd(openfiles::OpenFiles::STDIN_FD)
+-        .is_some_and(|f| f.is_terminal());
+-
+-    // Figure out if we should be setting up a new process group.
+-    let new_pg = matches!(
+-        context.params.process_group_policy,
+-        ProcessGroupPolicy::NewProcessGroup
+-    );
+-
+     // Compose the std::process::Command that encapsulates what we want to launch.
+     // argv[0] defaults to context.command_name (the user-facing name of the
+     // command) unless the caller specified an explicit override.
+     let argv0 = argv0_override.unwrap_or(context.command_name.as_str());
+-    #[allow(unused_mut, reason = "only mutated on unix platforms")]
+-    let mut cmd = compose_std_command(
++    let cmd = compose_std_command(
+         &context,
+         executable_path,
+         argv0,
+@@ -654,6 +714,27 @@ pub(crate) fn execute_external_command(
+         false, /* empty environment? */
+     )?;
+ 
++    spawn_composed_command(context, cmd, process_group_id)
++}
++
++/// Starts a composed command in the process group that `context` asks for: a new one, which gets the terminal, or
++/// `process_group_id`.
++pub(crate) fn spawn_composed_command(
++    context: ExecutionContext<'_, impl extensions::ShellExtensions>,
++    #[allow(unused_mut, reason = "only mutated on unix platforms")] mut cmd: std::process::Command,
++    process_group_id: Option<i32>,
++) -> Result<ExecutionSpawnResult, error::Error> {
++    // Figure out if stdin will be a terminal.
++    let child_stdin_is_terminal = context
++        .try_fd(openfiles::OpenFiles::STDIN_FD)
++        .is_some_and(|f| f.is_terminal());
++
++    // Figure out if we should be setting up a new process group.
++    let new_pg = matches!(
++        context.params.process_group_policy,
++        ProcessGroupPolicy::NewProcessGroup
++    );
++
+     // Set up process group state.
+     if new_pg {
+         // Check if we'll be doing terminal control setup (which includes setsid)
+@@ -693,6 +774,15 @@ pub(crate) fn execute_external_command(
+             if let Some(pid) = &pid {
+                 if new_pg {
+                     actual_pgid = Some(*pid);
++                    // The command cannot take the terminal through its stdin when that is something else
++                    // (`echo x | { ...; }`), but it leads the job: ^Z and ^C are for its group. This process has the
++                    // terminal as its own stdin.
++                    if !child_stdin_is_terminal
++                        && context.shell.options().interactive
++                        && std::io::IsTerminal::is_terminal(&std::io::stdin())
++                    {
++                        let _ = sys::terminal::move_to_foreground(*pid);
++                    }
+                 }
+             } else {
+                 tracing::warn!("could not retrieve pid for child process");
+diff --git a/brush-core/src/env.rs b/brush-core/src/env.rs
+index 98c8e0bc298..44ae514db7b 100644
+--- a/brush-core/src/env.rs
++++ b/brush-core/src/env.rs
+@@ -114,6 +114,24 @@ impl ShellEnvironment {
+         }
+     }
+ 
++    /// Replaces every computed variable by the one of the same name in `from`: how to compute it cannot be sent to
++    /// another process.
++    #[cfg(all(unix, feature = "job-parts"))]
++    pub(crate) fn adopt_dynamic_values(&mut self, from: &Self) {
++        for (_, vars) in &mut self.scopes {
++            let names: Vec<String> = vars
++                .iter()
++                .filter(|(_, v)| matches!(v.value(), ShellValue::Dynamic { .. }))
++                .map(|(name, _)| name.clone())
++                .collect();
++            for name in names {
++                if let (Some(var), Some((_, new))) = (vars.get_mut(&name), from.get(&name)) {
++                    var.replace_value(new.value().clone());
++                }
++            }
++        }
++    }
++
+     /// Pushes a new scope of the given type onto the environment's scope stack.
+     ///
+     /// # Arguments
+diff --git a/brush-core/src/expansion.rs b/brush-core/src/expansion.rs
+index 139e501d6ae..5e546c14ad8 100644
+--- a/brush-core/src/expansion.rs
++++ b/brush-core/src/expansion.rs
+@@ -1907,7 +1907,7 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
+                 Expansion::from(self.shell.options().option_flags())
+             }
+             brush_parser::word::SpecialParameter::ProcessId => {
+-                Expansion::from(std::process::id().to_string())
++                Expansion::from(shell_pid().to_string())
+             }
+             brush_parser::word::SpecialParameter::LastBackgroundProcessId => {
+                 if let Some(job) = self.shell.jobs().current_job()
+@@ -2266,3 +2266,11 @@ mod tests {
+         assert_eq!(to_initial_capitals(""), String::new());
+     }
+ }
++
++/// The value of `$$`.
++fn shell_pid() -> u32 {
++    #[cfg(all(unix, feature = "job-parts"))]
++    return crate::jobpart::shell_pid();
++    #[cfg(not(all(unix, feature = "job-parts")))]
++    std::process::id()
++}
+diff --git a/brush-core/src/interp.rs b/brush-core/src/interp.rs
+index d9319c05511..7d011a997b4 100644
+--- a/brush-core/src/interp.rs
++++ b/brush-core/src/interp.rs
+@@ -1,4 +1,5 @@
+ use brush_parser::ast::{self, CommandPrefixOrSuffixItem};
++use futures::FutureExt as _;
+ use itertools::Itertools;
+ use std::borrow::Cow;
+ use std::collections::VecDeque;
+@@ -32,7 +33,7 @@ struct PipelineExecutionContext<'a, SE: extensions::ShellExtensions> {
+ #[derive(Clone, Default)]
+ pub struct ExecutionParameters {
+     /// The open files tracked by the current context.
+-    open_files: openfiles::OpenFiles,
++    pub(crate) open_files: openfiles::OpenFiles,
+     /// Policy for how to manage spawned external processes.
+     pub process_group_policy: ProcessGroupPolicy,
+     /// Whether `errexit` (exit on error) behavior should be
+@@ -568,8 +569,9 @@ async fn spawn_pipeline_processes(
+         }
+ 
+         let pipeline_context = if !run_in_current_shell {
+-            // Make sure that all commands in the pipeline are in the same process group.
+-            if current_pipeline_index > 0 {
++            // Make sure that all commands in the pipeline are in the same process group. The first one that is a
++            // process leads it: `echo | sleep 9` begins with a task.
++            if process_group_id.is_some() {
+                 cmd_params.process_group_policy = ProcessGroupPolicy::SameProcessGroup;
+             }
+ 
+@@ -610,29 +612,63 @@ async fn spawn_pipeline_processes(
+     Ok(spawn_results)
+ }
+ 
++/// One element of a pipeline while the shell waits for it.
++enum PipelineElement {
++    Completed(ExecutionResult),
++    /// Runs inside this shell.
++    Task(jobs::JobJoinHandle),
++    /// Part of a stopped job.
++    Stopped(jobs::JobTask),
++}
++
+ async fn wait_for_pipeline_processes_and_update_status(
+     pipeline: &ast::Pipeline,
+-    mut process_spawn_results: VecDeque<ExecutionSpawnResult>,
++    process_spawn_results: VecDeque<ExecutionSpawnResult>,
+     shell: &mut Shell<impl extensions::ShellExtensions>,
+     params: &ExecutionParameters,
+ ) -> Result<ExecutionResult, error::Error> {
+     let mut result = ExecutionResult::success();
+-    let mut stopped_children = vec![];
+     let mut last_failure_exit_code: Option<ExecutionExitCode> = None;
+ 
+     // Clear our the pipeline status so we can start filling it out.
+     shell.last_pipeline_statuses_mut().clear();
+ 
+-    while let Some(child) = process_spawn_results.pop_front() {
+-        let wait_result = if !stopped_children.is_empty() {
+-            child.poll().await?
+-        } else {
+-            child.wait().await?
++    // The processes first: when one stops, the whole job has, and a task of this shell (a builtin) may then wait for
++    // ever for a stopped neighbour to read or write its pipe.
++    let mut elements: Vec<PipelineElement> = Vec::with_capacity(process_spawn_results.len());
++    let mut stopped = false;
++    for spawned in process_spawn_results {
++        elements.push(match spawned {
++            ExecutionSpawnResult::StartedProcess(child) if stopped => {
++                PipelineElement::Stopped(jobs::JobTask::External(child))
++            }
++            ExecutionSpawnResult::StartedTask(handle) => PipelineElement::Task(handle),
++            other => match other.wait().await? {
++                ExecutionWaitResult::Completed(result) => PipelineElement::Completed(result),
++                ExecutionWaitResult::Stopped(child) => {
++                    stopped = true;
++                    PipelineElement::Stopped(jobs::JobTask::External(child))
++                }
++            },
++        });
++    }
++    let mut stopped_children = vec![];
++    let mut last_member = None;
++
++    for element in elements {
++        let element = match element {
++            PipelineElement::Task(handle) if !stopped => PipelineElement::Completed(handle.await??),
++            PipelineElement::Task(mut handle) => match (&mut handle).now_or_never() {
++                Some(result) => PipelineElement::Completed(result??),
++                None => PipelineElement::Stopped(jobs::JobTask::Internal(handle)),
++            },
++            other => other,
+         };
+ 
+-        match wait_result {
+-            ExecutionWaitResult::Completed(current_result) => {
++        match element {
++            PipelineElement::Completed(current_result) => {
+                 result = current_result;
++                last_member = Some(result.exit_code);
+                 shell.set_last_exit_status(result.exit_code.into());
+                 shell
+                     .last_pipeline_statuses_mut()
+@@ -643,18 +679,25 @@ async fn wait_for_pipeline_processes_and_update_status(
+                     last_failure_exit_code = Some(result.exit_code);
+                 }
+             }
+-            ExecutionWaitResult::Stopped(child) => {
++            PipelineElement::Task(_) => (),
++            PipelineElement::Stopped(task) => {
+                 result = ExecutionResult::stopped();
++                last_member = None;
+                 shell.set_last_exit_status(result.exit_code.into());
+                 shell
+                     .last_pipeline_statuses_mut()
+                     .push(result.exit_code.into());
+ 
+-                stopped_children.push(jobs::JobTask::External(child));
++                stopped_children.push(task);
+             }
+         }
+     }
+ 
++    if stopped {
++        result = ExecutionResult::stopped();
++        shell.set_last_exit_status(result.exit_code.into());
++    }
++
+     // Apply pipefail semantics if enabled
+     if shell.options().return_last_failure_from_pipeline {
+         if let Some(failure_exit_code) = last_failure_exit_code {
+@@ -669,11 +712,14 @@ async fn wait_for_pipeline_processes_and_update_status(
+     // If there were stopped jobs, then encapsulate the pipeline as a managed job and hand it
+     // off to the job manager.
+     if !stopped_children.is_empty() {
+-        let job = shell.jobs_mut().add_as_current(jobs::Job::new(
+-            stopped_children,
+-            pipeline.to_string(),
+-            jobs::JobState::Stopped,
+-        ));
++        let job = shell.jobs_mut().add_as_current(
++            jobs::Job::new(
++                stopped_children,
++                pipeline.to_string(),
++                jobs::JobState::Stopped,
++            )
++            .with_last_member(last_member),
++        );
+ 
+         let formatted = job.to_string();
+ 
+@@ -716,20 +762,21 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
+                 if let commands::ShellForCommand::OwnedShell { target, .. } = pipeline_context.shell {
+                     let compound = compound.clone();
+                     let mut shell = *target;
+-                    shell.sigpipe_fatal = true;
++                    // With job control it is a process, which can be stopped like the rest of the pipeline.
++                    #[cfg(all(unix, feature = "job-parts"))]
++                    if crate::jobpart::wanted(&shell) {
++                        return crate::jobpart::spawn(
++                            shell,
++                            params,
++                            crate::jobpart::PartCommand::Compound(compound),
++                            pipeline_context.process_group_id,
++                        );
++                    }
+                     // Builtins of the group do blocking I/O: a blocking-pool thread, as for
+                     // a builtin run in its own shell (commands.rs), never a runtime worker.
+                     let join_handle = tokio::task::spawn_blocking(move || {
+                         let rt = tokio::runtime::Handle::current();
+-                        let result = rt.block_on(compound.execute(&mut shell, &params));
+-                        // An error ends this element with a status; it must not surface at
+-                        // wait time and leave the later elements of the pipeline unawaited.
+-                        if let Err(e) = &result {
+-                            if e.as_io_error().map_or(true, |io| io.kind() != std::io::ErrorKind::BrokenPipe) {
+-                                let _ = writeln!(params.stderr(&shell), "{e}");
+-                            }
+-                        }
+-                        let result = task_result(result);
++                        let result = rt.block_on(run_compound_part(&compound, &mut shell, &params));
+                         // The task's copies of the pipe ends go away with it.
+                         drop(params);
+                         Ok(result)
+@@ -772,6 +819,33 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
+     }
+ }
+ 
++/// Runs a compound command as a pipeline element with a shell of its own.
++pub(crate) async fn run_compound_part<SE: extensions::ShellExtensions>(
++    compound: &ast::CompoundCommand,
++    shell: &mut Shell<SE>,
++    params: &ExecutionParameters,
++) -> ExecutionResult {
++    shell.sigpipe_fatal = true;
++    let result = compound.execute(shell, params).await;
++    report_part_error(&result, shell, params);
++    task_result(result)
++}
++
++/// An error ends a pipeline element with a status; it must not surface at wait time and leave the later elements of the
++/// pipeline unawaited. So it is reported here (a broken pipe is not, as nothing reports a death by SIGPIPE).
++pub(crate) fn report_part_error<SE: extensions::ShellExtensions>(
++    result: &Result<ExecutionResult, error::Error>,
++    shell: &Shell<SE>,
++    params: &ExecutionParameters,
++) {
++    if let Err(e) = result
++        && e.as_io_error()
++            .is_none_or(|io| io.kind() != std::io::ErrorKind::BrokenPipe)
++    {
++        let _ = writeln!(params.stderr(shell), "{e}");
++    }
++}
++
+ /// The result of a pipeline element that ran in its own task: an error becomes the status it
+ /// maps to (141 for a broken pipe, 1 otherwise).
+ pub(crate) fn task_result(result: Result<ExecutionResult, error::Error>) -> ExecutionResult {
+diff --git a/brush-core/src/jobpart.rs b/brush-core/src/jobpart.rs
+new file mode 100644
+index 00000000000..8706095b78f
+--- /dev/null
++++ b/brush-core/src/jobpart.rs
+@@ -0,0 +1,240 @@
++//! Pipeline parts that are processes of their own.
++//!
++//! The parts of a pipeline that are not programs (a group, a loop, a function, `read`) run as tasks inside the shell.
++//! A task has no process group, so an interactive shell cannot stop it (^Z), continue it or hand it the terminal, and
++//! ^Z on such a pipeline either did nothing or left the shell waiting for a task that could no longer end. Other shells
++//! fork; that is not possible here, as the process has threads. Instead the shell starts itself again (`--job-part <fd>`)
++//! and passes its state and the command through a pipe. The new process joins the pipeline's process group like any
++//! program.
++//!
++//! Only a shell with job control does this, and only once its program has called [`enable`]: scripts, command
++//! substitutions and background lists keep using tasks, which cost no process.
++
++use std::io::{Read, Write};
++use std::sync::OnceLock;
++
++use brush_parser::ast;
++
++use crate::{
++    ExecutionParameters, ExecutionResult, ProcessGroupPolicy, Shell, commands, error, extensions,
++    interp, openfiles::OpenFiles, results::ExecutionSpawnResult, sys,
++};
++
++/// The first argument of a shell that is one part of a pipeline; the second is the descriptor its state arrives on.
++pub const ARG: &str = "--job-part";
++
++/// The program to start for a part, set by [`enable`].
++static PROGRAM: OnceLock<std::path::PathBuf> = OnceLock::new();
++/// In the process of a part: the id of the shell it belongs to (`$$`).
++static OWNER: OnceLock<u32> = OnceLock::new();
++
++/// Lets shells with job control run pipeline parts in processes of their own. For a program that handles [`ARG`].
++pub fn enable() {
++    let program = if cfg!(target_os = "linux") {
++        // Also when the file was replaced or deleted meanwhile.
++        Some(std::path::PathBuf::from("/proc/self/exe"))
++    } else {
++        std::env::current_exe().ok()
++    };
++    if let Some(program) = program.filter(|p| p.exists()) {
++        let _ = PROGRAM.set(program);
++    }
++}
++
++/// Is this process one part of a pipeline? Stops and interrupts are then its parent's business: they end or stop this
++/// process as they would any program.
++pub(crate) fn in_part() -> bool {
++    OWNER.get().is_some()
++}
++
++/// The value of `$$`: the id of the shell, also in a part of its pipelines.
++pub(crate) fn shell_pid() -> u32 {
++    OWNER.get().copied().unwrap_or_else(std::process::id)
++}
++
++/// Should a pipeline part of this shell be a process?
++pub(crate) fn wanted<SE: extensions::ShellExtensions>(shell: &Shell<SE>) -> bool {
++    PROGRAM.get().is_some() && shell.options().interactive && shell.options().enable_job_control
++}
++
++/// Does this builtin read its standard input? In the shell's own process it could not be stopped while it waits, nor
++/// read from the terminal once another part of the pipeline has it.
++pub(crate) fn reads_stdin(name: &str) -> bool {
++    matches!(name, "read" | "mapfile" | "readarray" | "source" | ".")
++}
++
++/// What a part runs.
++#[derive(serde::Serialize, serde::Deserialize)]
++pub(crate) enum PartCommand {
++    /// A compound command (its redirections are applied already).
++    Compound(ast::CompoundCommand),
++    /// A function of the shell, with its arguments.
++    Function(String, Vec<String>),
++    /// A builtin, with its name and arguments.
++    Builtin(String, Vec<String>),
++}
++
++#[derive(serde::Serialize, serde::Deserialize)]
++struct Header {
++    /// `$$`.
++    shell_pid: u32,
++    sh_mode: bool,
++    suppress_errexit: bool,
++    /// Descriptors other than 0, 1 and 2.
++    fds: Vec<crate::ShellFd>,
++    /// Which of 0, 1 and 2 are closed.
++    closed: Vec<crate::ShellFd>,
++    disabled_builtins: Vec<String>,
++    command: PartCommand,
++}
++
++/// Starts `command` in a process of its own that continues with the state of `shell`.
++pub(crate) fn spawn<SE: extensions::ShellExtensions>(
++    mut shell: Shell<SE>,
++    mut params: ExecutionParameters,
++    command: PartCommand,
++    process_group_id: Option<i32>,
++) -> Result<ExecutionSpawnResult, error::Error> {
++    let program = PROGRAM.get().cloned().unwrap_or_default();
++
++    let open: Vec<_> = params.iter_fds(&shell).map(|(fd, _)| fd).collect();
++    let stdio = [
++        OpenFiles::STDIN_FD,
++        OpenFiles::STDOUT_FD,
++        OpenFiles::STDERR_FD,
++    ];
++    let header = Header {
++        shell_pid: shell_pid(),
++        sh_mode: shell.options().sh_mode,
++        suppress_errexit: params.suppress_errexit,
++        fds: open
++            .iter()
++            .copied()
++            .filter(|fd| !stdio.contains(fd))
++            .collect(),
++        closed: stdio.into_iter().filter(|fd| !open.contains(fd)).collect(),
++        disabled_builtins: shell
++            .builtins()
++            .iter()
++            .filter(|(_, b)| b.disabled)
++            .map(|(name, _)| name.clone())
++            .collect(),
++        command,
++    };
++
++    // The process group is chosen, and the terminal handed over, by what this shell is; the part itself is neither
++    // interactive nor does it make process groups: what it starts stays in the group of the job.
++    let interactive = std::mem::take(&mut shell.options_mut().interactive);
++    let job_control = std::mem::take(&mut shell.options_mut().enable_job_control);
++    shell.forget_interactive_state();
++    let mut state = serde_json::to_vec(&header).map_err(std::io::Error::other)?;
++    state.push(b'\n');
++    serde_json::to_writer(&mut state, &shell).map_err(std::io::Error::other)?;
++    shell.options_mut().interactive = interactive;
++    shell.options_mut().enable_job_control = job_control;
++
++    let (reader, mut writer) = std::io::pipe()?;
++    let state_fd = open.iter().copied().max().unwrap_or(0).max(9) + 1;
++    params.open_files.set_fd(state_fd, reader.into());
++
++    let context = commands::ExecutionContext {
++        shell: &mut shell,
++        command_name: String::from("brush"),
++        params,
++    };
++    let args = [String::from(ARG), state_fd.to_string()];
++    let cmd =
++        commands::compose_std_command(&context, &program.to_string_lossy(), "brush", &args, false)?;
++    let spawned = commands::spawn_composed_command(context, cmd, process_group_id)?;
++
++    // More than a pipe holds, perhaps, and the new process has to start before it reads. If it dies first the write
++    // fails, and its status tells.
++    std::thread::spawn(move || {
++        let _ = writer.write_all(&state);
++    });
++
++    Ok(spawned)
++}
++
++/// A part that arrived in this process.
++pub struct Part {
++    header: Header,
++    shell: Vec<u8>,
++}
++
++impl Part {
++    /// Reads the state of a part from the descriptor named after [`ARG`].
++    pub fn receive(fd: crate::ShellFd) -> Result<Self, error::Error> {
++        let mut state = vec![];
++        let mut file = sys::fd::try_get_file_for_open_fd(fd)
++            .ok_or_else(|| std::io::Error::other("no such descriptor"))?;
++        file.read_to_end(&mut state)?;
++        drop(file);
++        sys::fd::close_inherited(fd);
++        let line = state
++            .iter()
++            .position(|&b| b == b'\n')
++            .ok_or_else(|| std::io::Error::other("incomplete state"))?;
++        let shell = state.split_off(line + 1);
++        Ok(Self {
++            header: parse(&state)?,
++            shell,
++        })
++    }
++
++    /// Was the shell started as `sh`?
++    pub const fn sh_mode(&self) -> bool {
++        self.header.sh_mode
++    }
++
++    /// Runs the part and returns its status. `fresh` is a new shell of the same kind: it supplies what cannot be sent,
++    /// the builtins and the variables that are computed.
++    pub async fn run<SE: extensions::ShellExtensions>(
++        self,
++        fresh: Shell<SE>,
++    ) -> Result<u8, error::Error> {
++        let _ = OWNER.set(self.header.shell_pid);
++
++        let mut shell: Shell<SE> = parse(&self.shell)?;
++        drop(self.shell);
++        shell.adopt(fresh, &self.header.disabled_builtins)?;
++        let files = shell.persistent_open_files_mut();
++        *files = OpenFiles::new();
++        for fd in self.header.closed {
++            files.remove_fd(fd);
++        }
++        for fd in self.header.fds {
++            if let Some(file) = sys::fd::try_get_file_for_open_fd(fd) {
++                files.set_fd(fd, file);
++                sys::fd::close_inherited(fd);
++            }
++        }
++
++        let params = ExecutionParameters {
++            process_group_policy: ProcessGroupPolicy::SameProcessGroup,
++            suppress_errexit: self.header.suppress_errexit,
++            ..ExecutionParameters::default()
++        };
++
++        let result: ExecutionResult = match self.header.command {
++            PartCommand::Compound(compound) => {
++                interp::run_compound_part(&compound, &mut shell, &params).await
++            }
++            PartCommand::Function(name, args) => {
++                commands::run_function_part(&mut shell, params, name, args).await
++            }
++            PartCommand::Builtin(name, args) => {
++                commands::run_builtin_part(&mut shell, params, name, args).await
++            }
++        };
++
++        Ok(result.exit_code.into())
++    }
++}
++
++/// JSON of any depth: a nested command is a deep value.
++fn parse<T: serde::de::DeserializeOwned>(json: &[u8]) -> Result<T, error::Error> {
++    let mut de = serde_json::Deserializer::from_slice(json);
++    de.disable_recursion_limit();
++    Ok(T::deserialize(&mut de).map_err(std::io::Error::other)?)
++}
+diff --git a/brush-core/src/jobs.rs b/brush-core/src/jobs.rs
+index a83f6464f77..faea6b9423a 100644
+--- a/brush-core/src/jobs.rs
++++ b/brush-core/src/jobs.rs
+@@ -10,6 +10,7 @@ use futures::FutureExt;
+ use crate::ExecutionResult;
+ use crate::error;
+ use crate::processes;
++use crate::results::ExecutionExitCode;
+ use crate::sys;
+ use crate::trace_categories;
+ use crate::traps;
+@@ -342,9 +343,13 @@ impl Display for JobAnnotation {
+ 
+ /// Encapsulates a set of processes managed by the shell as a single unit.
+ pub struct Job {
+-    /// The tasks that make up the job.
++    /// The members of the job that have not ended, in pipeline order.
+     tasks: VecDeque<JobTask>,
+ 
++    /// How the last member of the pipeline ended, which is the status of the job; `None` while it is still among
++    /// `tasks`, as the last one there.
++    last_member: Option<ExecutionExitCode>,
++
+     /// If available, the process group ID of the job's processes.
+     pgid: Option<sys::process::ProcessId>,
+ 
+@@ -391,6 +396,7 @@ impl Job {
+         Self {
+             id: 0,
+             tasks: tasks.into_iter().collect(),
++            last_member: None,
+             pgid: None,
+             annotation: JobAnnotation::None,
+             command_line,
+@@ -399,6 +405,21 @@ impl Job {
+         }
+     }
+ 
++    /// For a job made of what is left of a pipeline: `status` is how its last member ended, if it has.
++    #[must_use]
++    pub(crate) const fn with_last_member(mut self, status: Option<ExecutionExitCode>) -> Self {
++        self.last_member = status;
++        self
++    }
++
++    /// Takes the ended member `i` out of the job.
++    fn member_ended(&mut self, i: usize, status: ExecutionExitCode) {
++        if self.last_member.is_none() && i + 1 == self.tasks.len() {
++            self.last_member = Some(status);
++        }
++        self.tasks.remove(i);
++    }
++
+     /// Attaches a shared PID slot to the job. The slot is expected to be filled in
+     /// asynchronously by the background task executing the job, once it has spawned its first
+     /// external process.
+@@ -455,7 +476,10 @@ impl Job {
+             let task = &mut self.tasks[0];
+             match task.poll() {
+                 Some(r) => {
+-                    self.tasks.remove(0);
++                    let status = r
++                        .as_ref()
++                        .map_or(ExecutionExitCode::GeneralError, |r| r.exit_code);
++                    self.member_ended(0, status);
+                     result = Some(r);
+                 }
+                 None => {
+@@ -468,6 +492,10 @@ impl Job {
+ 
+         self.state = JobState::Done;
+ 
++        if let (Some(Ok(result)), Some(status)) = (&mut result, self.last_member) {
++            result.exit_code = status;
++        }
++
+         Ok(result)
+     }
+ 
+@@ -475,21 +503,35 @@ impl Job {
+     pub async fn wait(&mut self) -> Result<ExecutionResult, error::Error> {
+         let mut result = ExecutionResult::success();
+ 
+-        while let Some(task) = self.tasks.back_mut() {
+-            match task.wait().await? {
+-                JobTaskWaitResult::Completed(execution_result) => {
+-                    result = execution_result;
+-                    self.tasks.pop_back();
++        // The processes first, as they can stop. A task inside the shell ends once they have: it reads or writes a
++        // pipe of theirs. The last member gives the job its status, also when it ended before the job was stopped.
++        for external in [true, false] {
++            for i in (0..self.tasks.len()).rev() {
++                if self.tasks[i].is_external() != external {
++                    continue;
+                 }
+-                JobTaskWaitResult::Stopped => {
+-                    self.state = JobState::Stopped;
+-                    return Ok(ExecutionResult::stopped());
++                match self.tasks[i].wait().await? {
++                    JobTaskWaitResult::Completed(execution_result) => {
++                        let is_last = self.last_member.is_none() && i + 1 == self.tasks.len();
++                        self.member_ended(i, execution_result.exit_code);
++                        if is_last {
++                            result = execution_result;
++                        }
++                    }
++                    JobTaskWaitResult::Stopped => {
++                        self.state = JobState::Stopped;
++                        return Ok(ExecutionResult::stopped());
++                    }
+                 }
+             }
+         }
+ 
+         self.state = JobState::Done;
+ 
++        if let Some(status) = self.last_member {
++            result.exit_code = status;
++        }
++
+         Ok(result)
+     }
+ 
+diff --git a/brush-core/src/lib.rs b/brush-core/src/lib.rs
+index ee0cdfaa532..7521c19b0be 100644
+--- a/brush-core/src/lib.rs
++++ b/brush-core/src/lib.rs
+@@ -19,6 +19,8 @@ pub mod int_utils;
+ pub mod interfaces;
+ mod interp;
+ mod ioutils;
++#[cfg(all(unix, feature = "job-parts"))]
++pub mod jobpart;
+ pub mod jobs;
+ mod keywords;
+ pub mod namedoptions;
+diff --git a/brush-core/src/processes.rs b/brush-core/src/processes.rs
+index 4b5535632d9..4e5b36d4692 100644
+--- a/brush-core/src/processes.rs
++++ b/brush-core/src/processes.rs
+@@ -45,6 +45,14 @@ impl ChildProcess {
+ 
+     /// Waits for the process to exit.
+     pub async fn wait(&mut self) -> Result<ProcessWaitResult, error::Error> {
++        // One part of a pipeline handles no job control signals: its parent stops and continues the whole job.
++        #[cfg(all(unix, feature = "job-parts"))]
++        if crate::jobpart::in_part() {
++            return Ok(ProcessWaitResult::Completed(
++                (&mut self.exec_future).await?,
++            ));
++        }
++
+         #[allow(unused_mut, reason = "only mutated on some platforms")]
+         let mut sigtstp = sys::signal::tstp_signal_listener()?;
+         #[allow(unused_mut, reason = "only mutated on some platforms")]
+diff --git a/brush-core/src/results.rs b/brush-core/src/results.rs
+index 478363b8b93..97610e52bde 100644
+--- a/brush-core/src/results.rs
++++ b/brush-core/src/results.rs
+@@ -280,20 +280,6 @@ impl ExecutionSpawnResult {
+ 
+         Ok(result)
+     }
+-
+-    pub(crate) async fn poll(self) -> Result<ExecutionWaitResult, error::Error> {
+-        let result = match self {
+-            Self::StartedProcess(child) => ExecutionWaitResult::Stopped(child),
+-            Self::Completed(result) => ExecutionWaitResult::Completed(result),
+-            Self::StartedTask(join_handle) => {
+-                // TODO(jobs): This isn't right.
+-                let result = join_handle.await?;
+-                ExecutionWaitResult::Completed(result?)
+-            }
+-        };
+-
+-        Ok(result)
+-    }
+ }
+ 
+ /// Represents the result of waiting for an execution to complete.
+diff --git a/brush-core/src/shell.rs b/brush-core/src/shell.rs
+index 7ebb38c053d..5c8eef31a4b 100644
+--- a/brush-core/src/shell.rs
++++ b/brush-core/src/shell.rs
+@@ -553,3 +553,33 @@ impl<SE: extensions::ShellExtensions> ShellState for Shell<SE> {
+ fn default_error_formatter<EF: extensions::ErrorFormatter>() -> EF {
+     EF::default()
+ }
++
++#[cfg(all(unix, feature = "job-parts"))]
++impl<SE: extensions::ShellExtensions> Shell<SE> {
++    /// Drops what only the prompt of an interactive shell uses, before the state is sent to another process.
++    pub(crate) fn forget_interactive_state(&mut self) {
++        self.history = None;
++        self.completion_config = crate::completion::Config::default();
++    }
++
++    /// Takes over from `fresh`, a new shell, what does not survive being sent to another process.
++    pub(crate) fn adopt(
++        &mut self,
++        fresh: Self,
++        disabled_builtins: &[String],
++    ) -> Result<(), error::Error> {
++        self.env.adopt_dynamic_values(&fresh.env);
++        self.builtins = fresh.builtins;
++        for name in disabled_builtins {
++            if let Some(builtin) = self.builtins.get_mut(name) {
++                builtin.disabled = true;
++            }
++        }
++        self.error_formatter = fresh.error_formatter;
++        self.parser_impl = fresh.parser_impl;
++        if let Some(pid) = fresh.env.get("BASHPID").map(|(_, v)| v.clone()) {
++            self.env.set_global("BASHPID", pid)?;
++        }
++        Ok(())
++    }
++}
+diff --git a/brush-core/src/shell/fs.rs b/brush-core/src/shell/fs.rs
+index de4b75cffe7..23982802f15 100644
+--- a/brush-core/src/shell/fs.rs
++++ b/brush-core/src/shell/fs.rs
+@@ -223,6 +223,12 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
+     pub(crate) const fn persistent_open_files(&self) -> &openfiles::OpenFiles {
+         &self.open_files
+     }
++
++    /// Returns the files opened by the shell for changes.
++    #[cfg(all(unix, feature = "job-parts"))]
++    pub(crate) const fn persistent_open_files_mut(&mut self) -> &mut openfiles::OpenFiles {
++        &mut self.open_files
++    }
+ }
+ 
+ fn shell_fd_path_to_fd(path: &Path) -> Option<ShellFd> {
+diff --git a/brush-core/src/sys/unix/fd.rs b/brush-core/src/sys/unix/fd.rs
+index d53ebec401e..ad6d19f7ec8 100644
+--- a/brush-core/src/sys/unix/fd.rs
++++ b/brush-core/src/sys/unix/fd.rs
+@@ -1,5 +1,7 @@
+ //! File descriptor utilities.
+ 
++#[cfg(feature = "job-parts")]
++use std::os::fd::FromRawFd;
+ use std::os::fd::RawFd;
+ 
+ use crate::{ShellFd, error, openfiles};
+@@ -66,6 +68,8 @@ pub fn try_iter_open_fds() -> impl Iterator<Item = (ShellFd, openfiles::OpenFile
+ /// # Arguments
+ ///
+ /// * `fd` - The file descriptor to open.
++///
++/// The file has a descriptor of its own; the one named stays open.
+ pub fn try_get_file_for_open_fd(fd: RawFd) -> Option<openfiles::OpenFile> {
+     // SAFETY:
+     // We are trying to open the file descriptor provided by the caller. There's a risk that the fd
+@@ -76,6 +80,13 @@ pub fn try_get_file_for_open_fd(fd: RawFd) -> Option<openfiles::OpenFile> {
+     unsafe { open_file_by_fd(fd).ok() }
+ }
+ 
++/// Closes a descriptor that this process was started with and that nothing in it owns.
++#[cfg(feature = "job-parts")]
++pub(crate) fn close_inherited(fd: RawFd) {
++    // SAFETY: the caller names a descriptor that came with the process; no object here owns it.
++    drop(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
++}
++
+ unsafe fn open_file_by_fd(fd: RawFd) -> Result<openfiles::OpenFile, error::Error> {
+     // SAFETY: We are creating a BorrowedFd from a file descriptor. Callers typically
+     // enumerate available file descriptors from procfs, devfs, or similar, but there's
+diff --git a/brush-core/src/variables.rs b/brush-core/src/variables.rs
+index 6f3d8938ea0..c3aa91bb844 100644
+--- a/brush-core/src/variables.rs
++++ b/brush-core/src/variables.rs
+@@ -72,6 +72,12 @@ impl ShellVariable {
+         }
+     }
+ 
++    /// Replaces the value, whatever the attributes of the variable say.
++    #[cfg(all(unix, feature = "job-parts"))]
++    pub(crate) fn replace_value(&mut self, value: ShellValue) {
++        self.value = value;
++    }
++
+     /// Returns the value associated with the variable.
+     pub const fn value(&self) -> &ShellValue {
+         &self.value
+diff --git a/brush-shell/Cargo.toml b/brush-shell/Cargo.toml
+index 46dd28ee663..b080d5e6fd8 100644
+--- a/brush-shell/Cargo.toml
++++ b/brush-shell/Cargo.toml
+@@ -50,10 +50,12 @@ path = "benches/shell.rs"
+ harness = false
+ 
+ [features]
+-default = ["basic", "reedline", "minimal"]
++default = ["basic", "reedline", "minimal", "job-parts"]
+ basic = ["brush-interactive/basic"]
+ minimal = ["brush-interactive/minimal"]
+ reedline = ["brush-interactive/reedline"]
++# Pipeline parts that are not programs run in processes of their own when the shell has job control.
++job-parts = ["brush-core/job-parts"]
+ experimental = [
+     "experimental-builtins",
+     "experimental-bundled-coreutils",
+diff --git a/brush-shell/src/entry.rs b/brush-shell/src/entry.rs
+index 15340add475..0f037bf6561 100644
+--- a/brush-shell/src/entry.rs
++++ b/brush-shell/src/entry.rs
+@@ -136,6 +136,19 @@ pub fn run() {
+         std::process::exit(code);
+     }
+ 
++    //
++    // One part of a pipeline of another brush, with the state of that shell.
++    //
++    #[cfg(all(unix, feature = "job-parts"))]
++    {
++        let mut args = std::env::args_os().skip(1);
++        if args.next().is_some_and(|arg| arg == brush_core::jobpart::ARG) {
++            let fd = args.next().and_then(|fd| fd.to_str()?.parse().ok());
++            std::process::exit(run_job_part(fd));
++        }
++        brush_core::jobpart::enable();
++    }
++
+     //
+     // Install panic handlers to clean up on panic.
+     //
+@@ -196,6 +209,46 @@ pub fn run() {
+     std::process::exit(i32::from(exit_code));
+ }
+ 
++/// Runs the part of a pipeline whose state arrives on descriptor `fd`; returns its exit status.
++#[cfg(all(unix, feature = "job-parts"))]
++fn run_job_part(fd: Option<brush_core::ShellFd>) -> i32 {
++    let run = async {
++        let fd = fd.ok_or_else(|| std::io::Error::other("no descriptor"))?;
++        let part = brush_core::jobpart::Part::receive(fd)?;
++        let builtin_set = if part.sh_mode() {
++            brush_builtins::BuiltinSet::ShMode
++        } else {
++            brush_builtins::BuiltinSet::BashMode
++        };
++        let mut fresh = brush_core::Shell::builder_with_extensions::<BrushShellExtensions>()
++            .interactive(false)
++            .do_not_inherit_env(true)
++            .sh_mode(part.sh_mode())
++            .profile(brush_core::ProfileLoadBehavior::Skip)
++            .rc(brush_core::RcLoadBehavior::Skip)
++            .default_builtins(builtin_set)
++            .brush_builtins()
++            .build()
++            .await?;
++        bundled::register_shims(&mut fresh);
++        part.run(fresh).await
++    };
++
++    let result = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()
++        .map_err(brush_core::error::Error::from)
++        .and_then(|runtime| runtime.block_on(run));
++
++    match result {
++        Ok(status) => i32::from(status),
++        Err(e) => {
++            eprintln!("brush: part of a pipeline: {e}");
++            1
++        }
++    }
++}
++
+ /// Installs panic handlers to report our panic and cleanly exit on panic.
+ fn install_panic_handlers() {
+     //
+diff --git a/brush-shell/tests/interactive_tests.rs b/brush-shell/tests/interactive_tests.rs
+index 194a891cdbc..003a0f52f43 100644
+--- a/brush-shell/tests/interactive_tests.rs
++++ b/brush-shell/tests/interactive_tests.rs
+@@ -138,6 +138,97 @@ fn run_pipeline_suspend_and_fg() -> anyhow::Result<()> {
+     Ok(())
+ }
+ 
++/// Parts of a pipeline that are not programs are stopped and continued with the rest of it, and keep the shell's state.
++#[cfg(target_os = "linux")]
++#[test_with::executable(sleep, cat)]
++#[test]
++fn suspend_and_fg_pipeline_parts_run_by_the_shell() -> anyhow::Result<()> {
++    let mut session = start_shell_session()?;
++    session.expect_prompt()?;
++    session.exec_output("v=42; a=(one two); f() { sleep 2; echo \"fn-$1-$v-${a[1]}-$$\"; }")?;
++    let pid = session.exec_output("echo $$")?;
++    let pid = pid
++        .trim()
++        .lines()
++        .last()
++        .unwrap_or_default()
++        .trim()
++        .to_owned();
++
++    for (line, output) in [
++        (
++            "{ sleep 2; echo \"group-$v\"; } | cat",
++            String::from("group-42"),
++        ),
++        ("f x | cat", std::format!("fn-x-42-two-{pid}")),
++        (
++            "echo hi | { sleep 2; read w; echo \"read-$w\"; }",
++            String::from("read-hi"),
++        ),
++        (
++            "for i in 1 2; do sleep 1; echo \"loop-$i\"; done | cat | cat",
++            String::from("loop-2"),
++        ),
++        ("sleep 2 | read x; echo after-fg", String::new()),
++    ] {
++        session.send_line(line)?;
++        std::thread::sleep(std::time::Duration::from_millis(700));
++        session.suspend()?;
++        session.expect("Stopped")?;
++        session.expect_prompt()?;
++        let jobs = session.exec_output("jobs")?;
++        assert!(jobs.contains("Stopped"), "{line}: {jobs}");
++
++        session.send_line("fg")?;
++        if !output.is_empty() {
++            session.expect(output.as_str())?;
++        }
++        session.expect_prompt()?;
++        let jobs = session.exec_output("jobs")?;
++        assert!(!jobs.contains("Stopped"), "{line}, after fg: {jobs}");
++    }
++
++    // The status is that of the last member, whether it ended before the stop, between two stops or at the end.
++    for (line, stops, status) in [
++        ("sleep 2 | sh -c 'exit 3'", 1, "3"),
++        ("sleep 3 | sh -c 'sleep 1; exit 4'", 2, "4"),
++        ("sh -c 'exit 5' | sleep 2", 1, "0"),
++        ("sleep 1 | sh -c 'sleep 2; exit 6'", 1, "6"),
++    ] {
++        session.send_line(line)?;
++        for stop in 0..stops {
++            if stop > 0 {
++                session.send_line("fg")?;
++            }
++            std::thread::sleep(std::time::Duration::from_millis(500 + 1000 * stop));
++            session.suspend()?;
++            session.expect("Stopped")?;
++            session.expect_prompt()?;
++        }
++        session.send_line("fg")?;
++        session.expect_prompt()?;
++        let output = session.exec_output("echo status-$?")?;
++        assert!(
++            output.contains(&std::format!("status-{status}")),
++            "{line}: {output}"
++        );
++    }
++
++    // A loop of builtins has no program that a stop could reach.
++    session.send_line("while :; do :; done | cat")?;
++    std::thread::sleep(std::time::Duration::from_millis(700));
++    session.suspend()?;
++    session.expect("Stopped")?;
++    session.expect_prompt()?;
++    session.exec_output("kill %1")?;
++    session.exec_output("kill -CONT %1")?;
++    assert!(session.exec_output("echo alive")?.contains("alive"));
++
++    session.exit()?;
++
++    Ok(())
++}
++
+ #[test_with::executable(sleep)]
+ #[test]
+ fn run_in_background_reports_pid() -> anyhow::Result<()> {
