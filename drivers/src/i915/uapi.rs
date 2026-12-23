@@ -494,7 +494,7 @@ struct Open {
     /// pipeline) iris had emitted once — renders went nowhere, readbacks
     /// read zeros (i915gltest comp-* after the blit case's killed hog).
     gen: u32,
-    /// The user whose process used it first: whose context slots these are (`ctxslots`).
+    /// The user whose process used it first: whose context memory it is (`ctxslots`).
     uid: u32,
     handles: BTreeMap<u32, u32>,
     ctxs: BTreeMap<u32, Ctx>,
@@ -1246,7 +1246,7 @@ fn ctx_setparam_ioctl(a: u64, open_id: u32) -> Result<usize, i32> {
         // (fresh state); ours are created again at the next submission.
         let gen = st.open(open_id)?.gen;
         // Under STATE: not between another thread's `admit` and `submit`.
-        super::exec::release(|k| k.0 == gen && k.1 == p.ctx_id);
+        super::exec::release(gen, Some(p.ctx_id));
         st.fake_regs.retain(|&(_, k), _| !(k.0 == gen && k.1 == p.ctx_id));
     }
     Ok(0)
@@ -1315,7 +1315,7 @@ fn ctx_destroy(a: u64, open_id: u32) -> Result<usize, i32> {
     let c = o.ctxs.remove(&d.ctx_id).ok_or(ENOENT)?;
     st.vm_unref(c.vm);
     drop(st);
-    super::exec::release(|k| k.0 == gen && k.1 == d.ctx_id);
+    super::exec::release(gen, Some(d.ctx_id));
     st_drop_fake_regs(gen, Some(d.ctx_id));
     Ok(0)
 }
@@ -1605,7 +1605,7 @@ fn execbuffer2(a: u64, open_id: u32) -> Result<usize, i32> {
         let (gen, uid) = { let o = st.open(open_id)?; (o.gen, o.uid) };
         let key = lrc_key(gen, ctx_id, &ctx, plan.engine);
         st.ctx(open_id, ctx_id)?; // not destroyed since the lookup
-        super::exec::admit(eng, key, uid).map_err(|e| why(e, "exec: too many contexts", ctx_id as u64))?;
+        super::exec::admit(eng, key, uid, ctx.ringsize as u32).map_err(|e| why(e, "exec: no memory for the context", ctx_id as u64))?;
         let seq = SUBMITTED[eng].fetch_add(1, Ordering::AcqRel) + 1;
         let fence = fence_id(eng, seq);
         let start = batch_off + plan.batch_start as u64;
@@ -1635,7 +1635,7 @@ fn execbuffer2(a: u64, open_id: u32) -> Result<usize, i32> {
     let (gen, uid) = { let o = st.open(open_id)?; (o.gen, o.uid) };
     let key = lrc_key(gen, ctx_id, &ctx, plan.engine);
     st.ctx(open_id, ctx_id)?;
-    super::exec::admit(eng, key, uid).map_err(|e| why(e, "exec: too many contexts", ctx_id as u64))?;
+    super::exec::admit(eng, key, uid, ctx.ringsize as u32).map_err(|e| why(e, "exec: no memory for the context", ctx_id as u64))?;
     let seq = SUBMITTED[eng].fetch_add(1, Ordering::AcqRel) + 1;
     let fence = fence_id(eng, seq);
     let start = batch_off + plan.batch_start as u64;
@@ -1945,7 +1945,7 @@ fn release_open(open_id: u32) {
     let live = st.bos.len();
     st.fake_regs.retain(|&(_, k), _| k.0 != gen);
     drop(st);
-    super::exec::release(|k| k.0 == gen);
+    super::exec::release(gen, None);
     ulog!(2, "open {}: closed ({} handles, {} contexts; {} objects live)", open_id, nh, nc, live);
 }
 

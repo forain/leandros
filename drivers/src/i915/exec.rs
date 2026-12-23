@@ -23,9 +23,12 @@
 //! no lite-restore or preemption to get wrong. The fence completes when the
 //! breadcrumb lands; the next submission waits for the CSB idle event.
 //!
-//! Per (context, engine) an `Lrc`: a 1 MiB GGTT slot with the context image
-//! (copied from the default state, PPHWSP cleared, registers re-initialised
-//! with this ring and the VM's PML4) at +0 and the ring at +512 KiB.
+//! Per (context, engine) an `Lrc`: the context image (copied from the default
+//! state, PPHWSP cleared, registers re-initialised with this ring and the VM's
+//! PML4) and the ring. To run it needs a 1 MiB GGTT slot, the image at +0 and
+//! the ring at +512 KiB (`bind`). There are 1024 slots; when none is free, the
+//! context that ran longest ago gives up its slot and keeps its memory, as
+//! Linux evicts idle contexts from the GGTT.
 //!
 //! vcs0 (P3 of the hardware-decode plan) is brought up the same way —
 //! execlists at 0x12000, its MOCS table, its GT interrupt bank 1 bits masked
@@ -42,11 +45,11 @@
 //! the request completes as guilty: the UAPI counts the reset, marks the
 //! context and bans it if it is not recoverable.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
 
-use super::gt::{self, alloc_bo, enable_execlists, free_bo, Bo, KStore};
+use super::gt::{self, alloc_bo, alloc_pages, enable_execlists, free_bo, free_pages, map_bo, unmap_bo, Bo, KStore};
 use super::hw::{self, ctx, reg, EngineClass, EngineDesc, HangCheck, HangVerdict, Ppgtt};
 use super::{ctxslots, rps, wa};
 use super::{delay_us, forcewake_get, forcewake_put, ilog, log, now_ns, opt, Device, Gsm, Mmio};
@@ -90,7 +93,8 @@ pub(super) type Key = (u32, u32, u32);
 /// A request that left the engine: `guilty` is set when it hung.
 pub(super) struct Retired { pub eng: usize, pub seq: u64, pub guilty: Option<Key> }
 
-struct Lrc { slot: usize, ctxo: Bo, ring: Bo, ring_size: u32, tail: u32, fresh: bool, pml4: u64 }
+/// `slot`: its place in the global GTT, if it has one.
+struct Lrc { slot: Option<usize>, ctxo: Bo, ring: Bo, ring_size: u32, tail: u32, fresh: bool, pml4: u64 }
 
 struct Req { key: Key, seq: u64, pml4: u64, ring_size: u32, pre: Vec<u32>, batch: Option<(u64, bool)> }
 
@@ -103,9 +107,18 @@ struct Eng {
     csb_head: u32,
     queue: VecDeque<Req>,
     flight: Option<Flight>,
+    /// The context that ran last: the engine may still hold on to its image,
+    /// so it keeps its slot until another one runs.
+    last: Option<Key>,
+    /// The context of a request that finished without an active->idle event:
+    /// its image may not be saved yet, so it stays as it is until a later
+    /// request has finished.
+    unsaved: Option<Key>,
+    /// How many requests of a context are queued or in flight.
+    pending: BTreeMap<Key, u32>,
     lrcs: BTreeMap<Key, Lrc>,
     /// Keys whose LRC is freed once nothing of theirs is queued or in flight.
-    dead: Vec<Key>,
+    dead: BTreeSet<Key>,
     /// The golden context image (dwords), once recorded.
     default: Option<Vec<u32>>,
     /// Requests that never reached the engine, to report as retired.
@@ -116,7 +129,8 @@ struct Core {
     m: Mmio,
     g: Gsm,
     slot_base: u64,
-    slots: Vec<bool>,
+    places: ctxslots::Places,
+    evictions: u64,
     eng: Vec<Eng>,
     budget_ns: u64,
     stall_ns: u64,
@@ -129,19 +143,27 @@ struct Core {
 }
 
 static CORE: spin::Mutex<Option<Core>> = spin::Mutex::new(None);
-/// Whose the context slots are. A leaf lock, taken inside `CORE`.
+/// Whose the context memory is. A leaf lock, taken inside `CORE`.
 static LEDGER: spin::Mutex<ctxslots::Ledger> = spin::Mutex::new(ctxslots::Ledger::new());
 
-/// May context `key` of user `uid` run on engine `eng`? ENOSPC when its open or
-/// its user has as many contexts there as they may have (Linux: no room in the
-/// global GTT). Asked before the request gets its seqno.
-pub(super) fn admit(eng: usize, key: Key, uid: u32) -> Result<(), i32> {
-    // Not for clients: the status pages and kernel contexts of the engines, and the render state.
+fn clamp_ring(size: u32) -> u32 { size.clamp(16 << 10, MAX_RING).next_power_of_two() }
+
+/// Context `key` of user `uid` is about to run on engine `eng`: its image and
+/// ring are made here. ENOMEM when there is no memory for them, or its open or
+/// its user has as much context memory as they may have. Asked before the
+/// request gets its seqno.
+pub(super) fn admit(eng: usize, key: Key, uid: u32, ring_size: u32) -> Result<(), i32> {
+    let ring = clamp_ring(ring_size);
+    let kib = [hw::context_size(DESCS[eng].class) as u64, ring as u64].iter().map(|&s| 4usize << gt::order_for(s)).sum();
+    let total = ctxslots::total(crate::kenv::mm::buddy::total_pages() * 4);
     let mut g = CORE.lock();
-    if !LEDGER.lock().admit(eng, key, uid, NSLOTS - (2 * NENG + 1)) { return Err(28); }
-    // In use again after its engine map was set anew: it keeps its place.
-    if let Some(c) = g.as_mut() { c.eng[eng].dead.retain(|&k| k != key); }
-    Ok(())
+    if !LEDGER.lock().admit(eng, key, uid, kib, total) { return Err(12); }
+    let Some(c) = g.as_mut() else { return Ok(()) };
+    // In use again after its engine map was set anew: it stays.
+    c.eng[eng].dead.remove(&key);
+    if c.lrc(eng, key, ring, 0).is_ok() { return Ok(()); }
+    if !c.busy(eng, key) { LEDGER.lock().put(eng, key); }
+    Err(12)
 }
 static READY: AtomicBool = AtomicBool::new(false);
 /// Kernel VA of each engine's status-page seqno dword (0: not ready), for
@@ -194,10 +216,54 @@ pub(super) fn engine_ok(e: usize) -> bool { ENG_OK.get(e).map_or(false, |a| a.lo
 impl Core {
     fn r(&self, e: usize, off: u32) -> u32 { self.m.r(self.eng[e].d.mmio_base + off) }
 
-    fn alloc_slot(&mut self) -> Option<usize> {
-        let i = self.slots.iter().position(|&u| !u)?;
-        self.slots[i] = true;
-        Some(i)
+    /// Has `key` a request queued or in flight on engine `e`?
+    fn busy(&self, e: usize, key: Key) -> bool { self.eng[e].pending.contains_key(&key) }
+
+    fn queue(&mut self, e: usize, req: Req) {
+        *self.eng[e].pending.entry(req.key).or_insert(0) += 1;
+        self.eng[e].queue.push_back(req);
+    }
+
+    /// A request of `key` has left the queue and the engine.
+    fn left(&mut self, e: usize, key: Key) {
+        let p = &mut self.eng[e].pending;
+        match p.get_mut(&key) { Some(n) if *n > 1 => *n -= 1, _ => { p.remove(&key); } }
+        self.reap(e, key);
+    }
+
+    /// The engine has saved every image but that of `now`, if any.
+    fn set_unsaved(&mut self, e: usize, now: Option<Key>) {
+        let old = core::mem::replace(&mut self.eng[e].unsaved, now);
+        if let Some(k) = old { self.reap(e, k); }
+    }
+
+    /// Give the LRC of `key` a slot, if it has none. The other contexts' slots
+    /// are taken only from those the engines are done with: not in flight, and
+    /// not the last one that ran. One request runs per engine, so with
+    /// `unsaved` and the kernel contexts at most `4 * NENG` slots are kept.
+    fn bind(&mut self, e: usize, key: Key) -> Result<(), &'static str> {
+        if let Some(s) = self.eng[e].lrcs.get(&key).and_then(|l| l.slot) { self.places.touch(s); return Ok(()); }
+        let eng = &self.eng;
+        let in_use = |(e, k): (usize, Key)| k == KERNEL || eng[e].last == Some(k) || eng[e].unsaved == Some(k) || eng[e].flight.as_ref().map_or(false, |f| f.req.key == k);
+        let (slot, out) = self.places.take((e, key), in_use).ok_or("out of GGTT context slots")?;
+        if let Some(o) = out.and_then(|(oe, ok)| self.eng[oe].lrcs.get_mut(&ok)) {
+            unmap_bo(&mut o.ctxo, &self.g);
+            unmap_bo(&mut o.ring, &self.g);
+            o.slot = None;
+            self.evictions += 1;
+            if self.evictions.is_power_of_two() { ilog!("exec: {} idle contexts gave up their GGTT slot", self.evictions); }
+        }
+        let base = self.slot_base + slot as u64 * SLOT_SIZE;
+        let l = self.eng[e].lrcs.get_mut(&key).expect("lrc");
+        map_bo(&mut l.ctxo, base, &self.g);
+        map_bo(&mut l.ring, base + RING_OFF, &self.g);
+        l.ctxo.wr(ctx::LRC_STATE_PN * 1024 + ctx::RING_START, l.ring.ggtt as u32);
+        l.slot = Some(slot);
+        // The engine may remember another context at this address.
+        l.fresh = true;
+        fence(Ordering::SeqCst);
+        self.m.w(reg::GFX_FLSH_CNTL_GEN6, 1);
+        Ok(())
     }
 
     /// Engine registers Linux re-applies after any reset of the engine.
@@ -235,18 +301,12 @@ impl Core {
     fn lrc(&mut self, e: usize, key: Key, ring_size: u32, pml4: u64) -> Result<(), &'static str> {
         // A released context's LRC is still used here by the requests it
         // queued BEFORE it was released (a process exiting or killed with
-        // batches queued): `reap` keeps the LRC until they drained. That is
-        // not key reuse; real reuse is checked at queue time (`submit`).
+        // batches queued): `reap` keeps the LRC until they drained.
         if self.eng[e].lrcs.contains_key(&key) { return Ok(()); }
-        let slot = self.alloc_slot().ok_or("out of GGTT context slots")?;
-        let base = self.slot_base + slot as u64 * SLOT_SIZE;
         let class = self.eng[e].d.class;
         let csize = hw::context_size(class) as u64;
-        let ctxo = match alloc_bo(csize, base, &self.g) { Some(b) => b, None => { self.slots[slot] = false; return Err("out of memory (context image)"); } };
-        let ring = match alloc_bo(ring_size as u64, base + RING_OFF, &self.g) {
-            Some(b) => b,
-            None => { free_bo(&ctxo, &self.g); self.slots[slot] = false; return Err("out of memory (ring)"); }
-        };
+        let ctxo = alloc_pages(csize).ok_or("out of memory (context image)")?;
+        let Some(ring) = alloc_pages(ring_size as u64) else { free_pages(&ctxo); return Err("out of memory (ring)") };
         let inhibit = match &self.eng[e].default {
             Some(img) => {
                 for (i, &v) in img.iter().enumerate() { ctxo.wr(i, v); }
@@ -259,36 +319,29 @@ impl Core {
         let mut regs = alloc::vec![0u32; 1024];
         if !inhibit { for (i, r) in regs.iter_mut().enumerate() { *r = ctxo.rd(ctx::LRC_STATE_PN * 1024 + i); } }
         hw::lrc_init_regs(&mut regs, &hw::LrcInit {
-            class, mmio_base: self.eng[e].d.mmio_base, ring_ggtt: ring.ggtt as u32, ring_size,
+            class, mmio_base: self.eng[e].d.mmio_base, ring_ggtt: 0 /* `bind` */, ring_size,
             head: 0, tail: 0, pml4, inhibit, rpcs: 0, indirect_ctx: self.indirect_ctx,
         });
         for (i, &v) in regs.iter().enumerate() { ctxo.wr(ctx::LRC_STATE_PN * 1024 + i, v); }
-        fence(Ordering::SeqCst);
-        self.m.w(reg::GFX_FLSH_CNTL_GEN6, 1);
-        self.eng[e].lrcs.insert(key, Lrc { slot, ctxo, ring, ring_size, tail: 0, fresh: true, pml4 });
+        self.eng[e].lrcs.insert(key, Lrc { slot: None, ctxo, ring, ring_size, tail: 0, fresh: true, pml4 });
         Ok(())
     }
 
     fn free_lrc(&mut self, e: usize, key: Key) {
         if let Some(l) = self.eng[e].lrcs.remove(&key) {
+            let Some(slot) = l.slot else { free_pages(&l.ctxo); free_pages(&l.ring); return };
             free_bo(&l.ctxo, &self.g);
             free_bo(&l.ring, &self.g);
-            self.slots[l.slot] = false;
+            self.places.free(slot);
             self.m.w(reg::GFX_FLSH_CNTL_GEN6, 1);
         }
     }
 
-    /// Free the LRCs of released contexts that are no longer in use.
-    fn reap(&mut self, e: usize) {
-        let busy = |eng: &Eng, k: Key| eng.flight.as_ref().map_or(false, |f| f.req.key == k) || eng.queue.iter().any(|r| r.key == k);
-        let mut i = 0;
-        while i < self.eng[e].dead.len() {
-            let k = self.eng[e].dead[i];
-            if busy(&self.eng[e], k) { i += 1; continue; }
-            self.eng[e].dead.swap_remove(i);
-            self.free_lrc(e, k);
-            LEDGER.lock().put(e, k);
-        }
+    /// Free the LRC of `key` if it was released and is no longer in use.
+    fn reap(&mut self, e: usize, key: Key) {
+        if self.busy(e, key) || self.eng[e].unsaved == Some(key) || !self.eng[e].dead.remove(&key) { return; }
+        self.free_lrc(e, key);
+        LEDGER.lock().put(e, key);
     }
 
     /// Start the next queued request if the engine is free. A request whose
@@ -296,9 +349,10 @@ impl Core {
     fn pump(&mut self, e: usize) {
         while self.eng[e].flight.is_none() {
             let Some(req) = self.eng[e].queue.pop_front() else { return };
-            if let Err(why) = self.lrc(e, req.key, req.ring_size, req.pml4) {
+            if let Err(why) = self.lrc(e, req.key, req.ring_size, req.pml4).and_then(|_| self.bind(e, req.key)) {
                 ilog!("{}: request {} of context {:?} dropped: {}", self.eng[e].d.name, req.seq, req.key, why);
                 if req.key != KERNEL { self.eng[e].failed.push(Retired { eng: e, seq: req.seq, guilty: Some(req.key) }); }
+                self.left(e, req.key);
                 continue;
             }
             self.start(e, req);
@@ -324,8 +378,9 @@ impl Core {
             l.ctxo.wr(rd(ctx::PDP0_LDW), req.pml4 as u32);
             l.pml4 = req.pml4;
         }
-        let desc = hw::ctx_descriptor(l.ctxo.ggtt as u32, 0x100 + l.slot as u32, true, l.fresh);
+        let desc = hw::ctx_descriptor(l.ctxo.ggtt as u32, 0x100 + l.slot.expect("slot") as u32, true, l.fresh);
         l.fresh = false;
+        self.eng[e].last = Some(req.key);
         fence(Ordering::SeqCst);
         for w in hw::elsp_writes(desc, 0) { self.m.w(d.mmio_base + reg::RING_ELSP, w); }
         let now = now_ns();
@@ -352,7 +407,7 @@ impl Core {
     /// Advance engine `e`: retire, detect hangs, start the next request.
     fn poll(&mut self, e: usize, out: &mut Vec<Retired>) {
         out.append(&mut self.eng[e].failed);
-        if self.eng[e].flight.is_none() { self.reap(e); self.pump(e); return; }
+        if self.eng[e].flight.is_none() { self.pump(e); return; }
         let idle = self.drain_csb(e);
         let now = now_ns();
         let hw_seq = self.eng[e].hwsp.rd(hw::HWS_SEQNO_INDEX);
@@ -380,7 +435,6 @@ impl Core {
                     let seq = f.req.seq;
                     self.fail_flight(e, true);
                     if key != KERNEL { out.push(Retired { eng: e, seq, guilty: Some(key) }); }
-                    self.reap(e);
                     self.pump(e);
                     return;
                 }
@@ -401,8 +455,10 @@ impl Core {
             f.idle = true;
         }
         if f.idle {
+            let (key, saved) = (f.req.key, !f.warned);
             self.eng[e].flight = None;
-            self.reap(e);
+            self.set_unsaved(e, if saved { None } else { Some(key) });
+            self.left(e, key);
             self.pump(e);
         }
     }
@@ -421,6 +477,8 @@ impl Core {
             // The hung breadcrumb never landed; later ones carry larger seqnos.
         }
         if f.req.key != KERNEL { self.free_lrc(e, f.req.key); }
+        self.set_unsaved(e, None);
+        self.left(e, f.req.key);
     }
 }
 
@@ -431,17 +489,8 @@ pub(super) fn submit(eng: usize, key: Key, seq: u64, batch: u64, pml4: u64, ring
     let mut g = CORE.lock();
     let c = g.as_mut().ok_or(19)?;
     if !engine_ok(eng) { return Err(19); }
-    let ring_size = ring_size.clamp(16 << 10, MAX_RING).next_power_of_two();
-    // A live context naming a released one's LRC would run on the dead
-    // context's state and lose its own at the next reap. Keys are (Open::gen,
-    // ctx id), neither ever reused, so this must never fire. Checked when the
-    // request is QUEUED: at dequeue time (`lrc`, where boot 14's three
-    // warnings came from) a released context's own earlier requests
-    // legitimately still run on its LRC.
-    if c.eng[eng].dead.contains(&key) {
-        ilog!("{}: context {:?} submits on a RELEASED context's LRC (key reuse)", c.eng[eng].d.name, key);
-    }
-    c.eng[eng].queue.push_back(Req { key, seq, pml4, ring_size, pre: Vec::new(), batch: Some((batch, true)) });
+    let ring_size = clamp_ring(ring_size);
+    c.queue(eng, Req { key, seq, pml4, ring_size, pre: Vec::new(), batch: Some((batch, true)) });
     if let Some(s) = rps::SUBMITS.get(eng) { s.fetch_add(1, Ordering::Relaxed); }
     // First submit after idle: ask for RP0 before the batch starts.
     if let Some(g) = c.rps.as_mut() {
@@ -451,22 +500,27 @@ pub(super) fn submit(eng: usize, key: Key, seq: u64, batch: u64, pml4: u64, ring
     Ok(())
 }
 
-/// A context is gone: free its LRCs once their requests are done.
-pub(super) fn release(pred: impl Fn(Key) -> bool) {
-    let mut g = CORE.lock();
-    let Some(c) = g.as_mut() else {
-        // Soft engine: nothing is queued or in flight.
-        let mut l = LEDGER.lock();
-        for e in 0..NENG { for k in l.select(e, &pred) { l.put(e, k); } }
-        return;
-    };
+/// Context `ctx` of the open `gen` is gone, or (None) all of them: free their
+/// LRCs once their requests are done. A part at a time, so that the other
+/// clients and the poll thread get the lock in between.
+pub(super) fn release(gen: u32, ctx: Option<u32>) {
+    crate::kenv::sched::ksync::must_finish_begin();
     for e in 0..NENG {
         // Every context that was admitted, also one whose first request still
-        // waits and that has no LRC yet.
-        let keys = LEDGER.lock().select(e, &pred);
-        for k in keys { if !c.eng[e].dead.contains(&k) { c.eng[e].dead.push(k); } }
-        c.reap(e);
+        // waits.
+        let keys = LEDGER.lock().select(e, gen, ctx);
+        for part in keys.chunks(32) {
+            let mut g = CORE.lock();
+            for &k in part {
+                match g.as_mut() {
+                    Some(c) => { c.eng[e].dead.insert(k); c.reap(e, k); }
+                    // Soft engine: nothing is queued or in flight.
+                    None => LEDGER.lock().put(e, k),
+                }
+            }
+        }
     }
+    crate::kenv::sched::ksync::must_finish_end();
 }
 
 fn poll_all(out: &mut Vec<Retired>) -> bool {
@@ -504,7 +558,7 @@ fn poll_thread(retire: fn(&[Retired])) {
 fn run_kernel(c: &mut Core, e: usize, pre: Vec<u32>, batch: Option<(u64, bool)>, pml4: u64, ms: u64) -> bool {
     let hwsp = c.eng[e].hwsp;
     hwsp.wr(hw::HWS_SEQNO_INDEX, 0);
-    c.eng[e].queue.push_back(Req { key: KERNEL, seq: 1, pml4, ring_size: 16 << 10, pre, batch });
+    c.queue(e, Req { key: KERNEL, seq: 1, pml4, ring_size: 16 << 10, pre, batch });
     c.pump(e);
     let t0 = now_ns();
     let mut sink = Vec::new();
@@ -573,20 +627,20 @@ pub(super) fn init(d: &Device, sseu: &hw::Sseu, retire: fn(&[Retired])) -> bool 
 
     let slot_base = (d.gmch.ggtt_size - (16 << 20) - NSLOTS as u64 * SLOT_SIZE) & !(SLOT_SIZE - 1);
     let mut c = Core {
-        m, g, slot_base, slots: alloc::vec![false; NSLOTS], eng: Vec::new(),
+        m, g, slot_base, places: ctxslots::Places::new(NSLOTS), evictions: 0, eng: Vec::new(),
         budget_ns: opt("i915.batch_ms").unwrap_or(20_000).clamp(100, 600_000) * 1_000_000,
         stall_ns: opt("i915.hang_ms").unwrap_or(3_000).clamp(50, 60_000) * 1_000_000,
         resets: 0, indirect_ctx: 0, rps: None,
     };
     // Slots 0..NENG hold the engines' status pages (one page each).
     for (i, desc) in DESCS.iter().enumerate() {
-        c.slots[i] = true;
+        c.places.fix();
         let hwsp = match alloc_bo(4096, slot_base + i as u64 * SLOT_SIZE, &g) {
             Some(b) => b,
             None => { log("exec: out of memory"); forcewake_put(&m); return false; }
         };
-        c.eng.push(Eng { d: desc, hwsp, csb_head: hw::CSB_ENTRIES - 1, queue: VecDeque::new(), flight: None,
-                         lrcs: BTreeMap::new(), dead: Vec::new(), default: None, failed: Vec::new() });
+        c.eng.push(Eng { d: desc, hwsp, csb_head: hw::CSB_ENTRIES - 1, queue: VecDeque::new(), flight: None, last: None, unsaved: None,
+                         pending: BTreeMap::new(), lrcs: BTreeMap::new(), dead: BTreeSet::new(), default: None, failed: Vec::new() });
     }
     m.w(reg::GFX_FLSH_CNTL_GEN6, 1);
     for e in 0..NENG {
@@ -602,7 +656,7 @@ pub(super) fn init(d: &Device, sseu: &hw::Sseu, retire: fn(&[Retired])) -> bool 
     // contexts: their batches run from the GGTT.
     let kpt = match Ppgtt::new(&mut KStore) { Ok(p) => p, Err(_) => { log("exec: out of memory"); forcewake_put(&m); return false; } };
     // The null render state batch, in its own slot.
-    let rs_slot = c.alloc_slot().expect("slot");
+    let rs_slot = c.places.fix().expect("slot");
     let rs_ggtt = slot_base + rs_slot as u64 * SLOT_SIZE;
     let (rs, rs_len) = wa::renderstate_batch(rs_ggtt).expect("renderstate relocations");
     let rs_bo = match alloc_bo(rs.len() as u64 * 4, rs_ggtt, &g) { Some(b) => b, None => { forcewake_put(&m); return false; } };
