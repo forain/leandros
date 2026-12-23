@@ -6671,7 +6671,14 @@ static KALLOC_SLOW_HOOKS: mm::slab::SlowHooks = mm::slab::SlowHooks {
     // Counted like a sleeping lock: a task whose group is killed meanwhile still finishes the allocation.
     hold: |on| if on { ksync::must_finish_begin() } else { ksync::must_finish_end() },
     now_ns: || unsafe { arch_monotonic_ns() },
+    may_dip: kalloc_may_dip,
 };
+
+/// May the running task take the last part of the memory reserve without waiting? Kernel threads: writing back and freeing
+/// what others wait for is their work.
+fn kalloc_may_dip() -> bool {
+    RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.kthread)
+}
 
 pub fn yield_now(reason: &str) {
     let id = unsafe { cpu_id() };

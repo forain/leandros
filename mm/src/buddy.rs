@@ -180,6 +180,17 @@ pub fn below_reserve(extra: usize) -> bool {
     free_pages() < reserve_pages() + extra
 }
 
+/// Has free memory reached the part of the reserve kept for allocations that cannot wait (its last quarter, about 1/128 of
+/// RAM, like Linux's distance from the low to the min watermark)? The kernel heap takes no page for a caller that may sleep
+/// from here on: it reclaims, waits for a victim of the OOM killer, and gets a page of this part only when that did not
+/// help (`slab::slow_path`). Interrupts, code under a spin lock, kernel threads and nofail scopes take it at once.
+#[inline]
+pub fn kernel_low() -> bool {
+    let min = reserve_pages() / 4;
+    // The per-CPU lists are counted only when it matters.
+    FREE_PAGES.load(Ordering::Relaxed) < min && free_pages() < min
+}
+
 static ADMIT_REFUSED: AtomicUsize = AtomicUsize::new(0);
 /// How many fork/clone/thread creations were refused for lack of memory.
 pub fn admit_refused() -> usize { ADMIT_REFUSED.load(Ordering::Relaxed) }
