@@ -397,6 +397,10 @@ pub fn seal_vfork(o: &mut Out) {
     let back = AtomicU32::new(0); // clone() has returned
     let try_seal = |what: &str, o: &mut Out, sleeper: i32| {
         let fd = memfd(b"x");
+        // Only a file that has been mapped is looked for in the processes.
+        let m = unsafe { mmap(std::ptr::null_mut(), PG, RW, SHARED, fd, 0) };
+        assert!(m as isize != -1, "mmap: errno {}", errno());
+        unsafe { (m as *mut u8).write_volatile(1); munmap(m, PG); }
         let t = std::time::Instant::now();
         let e = if unsafe { fcntl(fd, ADD_SEALS, WRITE) } == 0 { 0 } else { errno() };
         let asleep = unsafe { kill(sleeper, 0) } == 0;
