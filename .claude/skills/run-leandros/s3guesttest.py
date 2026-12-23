@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 
+SELF_BOOTS = True  # through runtests.py
 HERE = os.path.dirname(os.path.abspath(__file__))
 SELF_BOOTS = True  # runtests.py below does
 arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
@@ -61,11 +62,12 @@ def main():
     # Short: it lands in the path of a unix socket.
     rid = f"{hashlib.sha1(os.environ.get('LEANDROS_RUN_ID', 'x').encode()).hexdigest()[:8]}-s3-{os.getpid()}"
     env = dict(os.environ, LEANDROS_RUN_ID=rid, FFSESSION_OUT=base)
-    bad = 0
+    bad, said = 0, ""
     try:
         p = subprocess.run([sys.executable, os.path.join(HERE, "runtests.py"), arch, tag, "--suite", "s3guest"],
                            env=env, timeout=BOOT_TIMEOUT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-        print(p.stdout or "", end="", flush=True)
+        said = p.stdout or ""
+        print(said, end="", flush=True)
         if p.returncode != 0:
             print(f"s3_guest: FAIL rc={p.returncode}")
             bad += 1
@@ -73,6 +75,10 @@ def main():
         print((e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or ""), end="")
         print(f"s3_guest: FAIL no result within {BOOT_TIMEOUT} s: the guest did not wake up, or did not boot")
         bad += 1
+    # The summary of runtests: the guest program ran once and passed. No boot (0/0) and a skip are not a pass.
+    ran = "/bin/suspendtest --s3: 1/1 RC=0" in said
+    print(f"s3_guest_ran: {'PASS' if ran else 'FAIL'}")
+    bad += not ran
     reap(rid)
     logs = glob.glob(os.path.join(base, "**", "serial-full.log"), recursive=True)
     log = "".join(open(f, errors="replace").read() for f in logs)
