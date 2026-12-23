@@ -122,6 +122,8 @@ pub struct InterfaceInner {
     /// LEANDROS: slots of the sockets the packet being processed was handed
     /// to; moved into the socket set's change set after each packet.
     pub(crate) hits: alloc::vec::Vec<u32>,
+    /// LEANDROS: what the server listens on (`Interface::add_listening`).
+    listening: alloc::vec::Vec<(crate::wire::IpListenEndpoint, Option<IpVersion>)>,
     /// LEANDROS: bumped by anything that changes what every socket may send
     /// (addresses, routes, hardware address, multicast groups, neighbors).
     /// `poll` marks all sockets dirty when it moved.
@@ -315,6 +317,7 @@ impl Interface {
                 sixlowpan_address_context: Vec::new(),
                 rand,
                 net_ns: 0,
+                listening: alloc::vec::Vec::new(),
                 rx_tos: 0,
             },
         }
@@ -323,6 +326,26 @@ impl Interface {
     /// LEANDROS: the network namespace the interface is in (0 = the first).
     pub fn set_net_ns(&mut self, ns: u16) {
         self.inner.net_ns = ns;
+    }
+
+    /// LEANDROS: `ep` (of family `fam` only, if given) has a listener. A SYN
+    /// for it that no socket takes, because the listener's queue is full, is
+    /// dropped and not answered with a reset. False without memory.
+    pub fn add_listening(&mut self, ep: crate::wire::IpListenEndpoint, fam: Option<IpVersion>) -> bool {
+        let v = &mut self.inner.listening;
+        if v.try_reserve(1).is_err() {
+            return false;
+        }
+        v.push((ep, fam));
+        true
+    }
+
+    /// LEANDROS: take one [`Self::add_listening`] back.
+    pub fn remove_listening(&mut self, ep: crate::wire::IpListenEndpoint, fam: Option<IpVersion>) {
+        let v = &mut self.inner.listening;
+        if let Some(i) = v.iter().position(|e| *e == (ep, fam)) {
+            v.swap_remove(i);
+        }
     }
 
     /// Get the socket context.
@@ -1680,6 +1703,16 @@ impl InterfaceInner {
         {
             // Never reply to a TCP RST packet with another TCP RST packet. We also never want to
             // send a TCP RST packet with unspecified addresses.
+            None
+        } else if tcp_repr.control == TcpControl::Syn
+            && tcp_repr.ack_number.is_none()
+            && self.listening.iter().any(|(ep, fam)| {
+                ep.port == tcp_repr.dst_port
+                    && ep.addr.map_or(true, |a| a == dst_addr)
+                    && fam.map_or(true, |f| f == dst_addr.version())
+            })
+        {
+            // LEANDROS: the listener takes no more for now; the peer retries.
             None
         } else {
             // The packet wasn't handled by a socket, send a TCP RST packet.

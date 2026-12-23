@@ -1551,6 +1551,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     // ── AF_INET TCP over the loopback interface ────────────────
     if !test_inet_loopback_tcp() { failures += 1; }
     if !test_inet_listen_twice() { failures += 1; }
+    if !test_inet_listen_backlog() { failures += 1; }
     if !test_tcp_time_wait() { failures += 1; }
     if !test_udp_unconnected() { failures += 1; }
     if !test_udp_msghdr() { failures += 1; }
@@ -3340,6 +3341,50 @@ unsafe fn test_inet_listen_twice() -> bool {
     report(name, ok)
 }
 
+/// The backlog of listen(2): `listen(fd, 24)` keeps 24 completed connections
+/// waiting (16 was the limit of every listener once), and one that finds the
+/// queue full is not refused: it waits and completes after an accept().
+unsafe fn test_inet_listen_backlog() -> bool {
+    let name = b"inet_listen_backlog\0";
+    const N: usize = 24;
+    let srv = raw_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    let ba = sockaddr_in::new([127, 0, 0, 1], 0);
+    let mut sa = sockaddr_in::new([0, 0, 0, 0], 0);
+    let mut slen: u32 = 16;
+    if srv < 0 || raw_bind_in(srv, &ba) != 0 || raw_getsockname(srv, &mut sa, &mut slen) != 0 || raw_listen(srv, N as i32) != 0 {
+        close(srv);
+        return report(name, false);
+    }
+    let ca = sockaddr_in::new([127, 0, 0, 1], u16::from_be(sa.sin_port));
+    let mut c = [-1i32; N];
+    let mut up = 0;
+    for f in c.iter_mut() {
+        *f = raw_socket(AF_INET, SOCK_STREAM, 0);
+        up += (*f >= 0 && raw_connect_in(*f, &ca) == 0) as usize;
+    }
+    // Fill the queue, then one more: neither may be refused.
+    let _ = raw_listen(srv, 0);
+    sleep_ms(100); // the listener is updated by the next network pass
+    let late = raw_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    let r = raw_connect_in(late, &ca);
+    let e = get_errno();
+    sleep_ms(300);
+    let again = raw_connect_in(late, &ca);
+    let e2 = get_errno();
+    let waits = r == -1 && e == EINPROGRESS && again == -1 && e2 == EALREADY;
+    // Take all of them; the late one follows when its SYN is sent again.
+    let (mut taken, mut tries) = (0, 0);
+    while taken < N + 1 && tries < 500 {
+        let a = xret(syscall3(SYS_ACCEPT, srv as usize, 0, 0)) as i32;
+        if a >= 0 { taken += 1; close(a); } else { sleep_ms(20); tries += 1; }
+    }
+    dbg2(b"[backlog] connected=%d accepted=%d (want 24 25)\n\0", up as i64, taken as i64);
+    dbg2(b"[backlog] full: errno=%d then %d (want 115 114)\n\0", e as i64, e2 as i64);
+    for f in c { close(f); }
+    close(late); close(srv);
+    report(name, up == N && waits && taken == N + 1)
+}
+
 /// recv with the same poll-cadence-aware retry the accept loop uses: a segment
 /// sent into a smoltcp socket only leaves on the daemon's next poll.
 unsafe fn inet_recv_retry(fd: i32, buf: *mut u8, len: usize) -> isize {
@@ -3793,6 +3838,7 @@ unsafe fn test_tcp_peer_close_eof() -> bool {
 const POLLERR_: i16 = 0x8;
 const ECONNREFUSED: i32 = 111;
 const EINPROGRESS: i32 = 115;
+const EALREADY: i32 = 114;
 const SOCK_NONBLOCK: i32 = 0x800;
 const SO_ERROR: i32 = 4;
 

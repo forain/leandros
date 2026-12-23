@@ -22,6 +22,9 @@ pub mod latestack;
 #[path = "../../src/lotap.rs"]
 #[allow(dead_code)] // shared source: the kernel build checks it
 pub(crate) mod lotap;
+#[path = "../../src/listenq.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
+pub(crate) mod listenq;
 #[path = "../../src/pollwake.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod pollwake;
@@ -48,6 +51,8 @@ mod rxcheck_tests;
 mod input_tests;
 #[cfg(test)]
 mod addrcheck_tests;
+#[cfg(test)]
+mod listenq_tests;
 #[cfg(test)]
 mod latestack_tests;
 #[cfg(test)]

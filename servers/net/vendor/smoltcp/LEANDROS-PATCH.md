@@ -386,3 +386,7 @@ Tests: `servers/net/host-tests/src/input_tests.rs`, among them a seeded run of c
 - `endpoint()` returns what the socket is bound to; the net server writes a
   ping socket's identifier into its requests.
 - Tests: `socket/icmp.rs`, `test_queued_messages`.
+
+## Listening endpoints
+
+`Interface::add_listening` / `remove_listening`: the net server tells the interface which endpoints have a listener. `process_tcp` drops a SYN for one of them that no socket took (the listener's queue is full or a new LISTEN socket could not be allocated) instead of answering RST.
