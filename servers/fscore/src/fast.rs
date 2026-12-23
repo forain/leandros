@@ -91,7 +91,7 @@ pub trait FastFs: Sync {
 pub const SEAL_CONTENTS: u32 = 2 | 4 | 8 | 0x10;
 /// Answer of [`FastFs::add_seals`] to F_SEAL_EXEC of an executable file without all of [`SEAL_CONTENTS`]: nothing was added,
 /// ask again with those. (The caller has to look for writable mappings before F_SEAL_WRITE.)
-pub const SEALS_MORE: isize = -4103;
+pub const SEALS_MORE: isize = -4105;
 
 /// Page-cache key of `(sb, ino)`: 24 bits of superblock id over 40 bits of inode number, so keys of
 /// different filesystems and inodes can never overlap. None when either does not fit (the caller

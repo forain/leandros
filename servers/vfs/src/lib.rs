@@ -19370,8 +19370,20 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32, events: u32) -> (u32, u64, u64, Opti
     (r.0, r.1, r.2, dev_key)
 }
 
-const _: () = assert!(NOT_BY_PATH != sched::LINK_REDIRECT_ERR && NOT_BY_PATH != VFS_ELINKRACE && NOT_BY_PATH != mnt::moves::VFS_EMOVED
-    && NOT_BY_PATH != mnt::moves::VFS_EMOVED_FAR, "the path loop of `handle` acts on these answers itself");
+/// The answers that a server gives the VFS or the kernel instead of an errno. Each is acted on by its number, so none may be
+/// another one's, an errno, or a code of `VFS_OPEN` (below `-DEVNODE_BASE`).
+const INTERNAL: [i64; 6] = [VFS_ELINKRACE as i64, sched::LINK_REDIRECT_ERR as i64, mnt::moves::VFS_EMOVED as i64, mnt::moves::VFS_EMOVED_FAR as i64,
+    NOT_BY_PATH as i64, fscore::fast::SEALS_MORE as i64];
+const _: () = {
+    assert!(fscore::serve::LINK_REDIRECT_ERR == sched::LINK_REDIRECT_ERR as i64);
+    let mut i = 0;
+    while i < INTERNAL.len() {
+        assert!(INTERNAL[i] < -4096 && INTERNAL[i] > -DEVNODE_BASE, "an errno, MMAP_AGAIN or a code of VFS_OPEN");
+        let mut k = 0;
+        while k < i { assert!(INTERNAL[i] != INTERNAL[k], "two internal answers have the same number"); k += 1; }
+        i += 1;
+    }
+};
 
 /// `VFS_TRUNCATE`: a file on a mount with a server is changed by its name, every other one is for the caller to open.
 fn handle_truncate(msg: &Message) -> Message {
