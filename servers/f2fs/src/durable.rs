@@ -1181,6 +1181,7 @@ pub(crate) fn journal_room(ms: &MountState) -> usize {
 pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Result<CpJob, ()> {
     if crate::io_err(ms.dev) { return Err(()); }
     settle(ms);
+    crate::resv_settle(ms);
     crate::lx_cp_prep(ms);
     if CPFAIL_DEV.load(atomic::Ordering::Relaxed) == ms.dev
         && (CPFAIL_MODE.load(atomic::Ordering::Relaxed) >= 2

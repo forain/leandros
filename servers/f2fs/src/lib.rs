@@ -21,6 +21,7 @@ use drivers::blkdev as virtio_blk;
 
 mod cpflags;
 mod lxchain;
+mod resv;
 mod slotmag;
 mod durable;
 mod ownerfix;
@@ -1720,12 +1721,16 @@ struct MountState {
     valid_blocks: u64,
     /// Blocks reserved by fallocate (`NEW_ADDR` slots): counted against free space like Linux's
     /// `total_valid_block_count`, but they own no device block, so the SIT does not hold them.
-    /// Written to the checkpoint as `valid_blocks + reserved_blocks`, seeded from it at mount and
-    /// kept incrementally; walked from the NAT only when the seed cannot be trusted (`resv_bad`).
+    /// Written to the checkpoint as `valid_blocks + reserved_blocks` with a mark that they are in it
+    /// (`resv.rs`), seeded from it at mount and kept incrementally; walked from the NAT only when the
+    /// seed cannot be trusted or proves wrong (`resv_bad`).
     reserved_blocks: u64,
     /// More reservations were released than `reserved_blocks` held: the count (so its seed, the
-    /// checkpoint's) was too low. The mount and the remount rw walk the NAT then.
+    /// checkpoint's) was too low. The mount, the remount rw and the next checkpoint walk the NAT
+    /// then; until one did, checkpoints carry no mark.
     resv_bad: bool,
+    /// The walk itself failed (unreadable node): not tried again at every checkpoint.
+    resv_unwalkable: bool,
     /// Mount-time roll-forward: restoring a fsynced file's name may take a block although the
     /// resurrected reservations fill the volume (the checkpoint's files plus the replayed ones).
     resv_replay: bool,
@@ -4842,6 +4847,7 @@ fn build_cp_block(ms: &mut MountState, umount: bool, pack: u8, logs: &LinuxLogs)
     w32(&mut buf, CP_CKPT_FLAGS,      ms.cp.flags);
     let sig = cp_own_sig(&buf);
     w32(&mut buf, CP_OWN_SIG,         sig);
+    if !ms.resv_bad { resv::set_mark(&mut buf, ms.reserved_blocks); }
     (cp_blkno as u64, buf)
 }
 
@@ -6174,7 +6180,12 @@ fn user_block_cap(ms: &MountState) -> u64 {
 
 /// Release `n` reservations. Releasing more than are counted proves the count wrong (`resv_bad`).
 fn resv_release(ms: &mut MountState, n: u64) {
-    if n > ms.reserved_blocks { ms.resv_bad = true; }
+    if n > ms.reserved_blocks && !ms.resv_bad {
+        ms.resv_bad = true;
+        dbg_str("[F2FS] ");
+        dbg_str(virtio_blk::dev_path(ms.dev));
+        dbg_str(": more reserved blocks released than counted; counting again\n");
+    }
     ms.reserved_blocks = ms.reserved_blocks.saturating_sub(n);
 }
 
@@ -8114,6 +8125,28 @@ fn count_reserved_blocks(ms: &mut MountState) -> u64 {
     total
 }
 
+/// Replace a reservation count that cannot be trusted by a walk. A walk that could not read
+/// everything leaves the count and `resv_bad` as they are.
+fn resv_recount(ms: &mut MountState) {
+    let failed_before = core::mem::replace(&mut ms.cache.read_failed, false);
+    let n = count_reserved_blocks(ms);
+    let failed = core::mem::replace(&mut ms.cache.read_failed, failed_before);
+    ms.resv_bad = failed;
+    ms.resv_unwalkable = failed;
+    if failed {
+        dbg_str("[F2FS] reservations could not be recounted: unreadable node\n");
+        return;
+    }
+    dbg_str("[F2FS] reservations recounted from the NAT\n");
+    ms.reserved_blocks = n;
+}
+
+/// Before a checkpoint records the count: walk if a release proved it wrong. The walk reads the
+/// device with the lock held, so a caller that may not sleep leaves it to the next checkpoint.
+pub(crate) fn resv_settle(ms: &mut MountState) {
+    if ms.resv_bad && !ms.resv_unwalkable && sched::irqctx::can_sleep() { resv_recount(ms); }
+}
+
 fn inode_is_inline_data(ms: &mut MountState, ino: u32) -> bool {
     let a = nat_lookup(ms, ino);
     a != 0 && ms.cache.read(ms.dev, a as u64)[INO_INLINE] & F2FS_INLINE_DATA != 0
@@ -8783,6 +8816,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         dbg_str(" is NOT a clean unmount: the previous shutdown was unclean (writes after it were lost)\n");
     }
 
+    let resv_mark = resv::mark(pbuf);
+
     // Allocate a slot in the global mount table
     let mut mounts = lock_mounts();
     // Atomic decision: another mount may have installed this device since the early check. Never two instances on one device.
@@ -8833,6 +8868,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).valid_blocks).write(0);
         core::ptr::addr_of_mut!((*p).reserved_blocks).write(0);
         core::ptr::addr_of_mut!((*p).resv_bad).write(false);
+        core::ptr::addr_of_mut!((*p).resv_unwalkable).write(false);
         core::ptr::addr_of_mut!((*p).resv_replay).write(false);
         core::ptr::addr_of_mut!((*p).valid_nodes).write(0);
         core::ptr::addr_of_mut!((*p).cred).write(xattr::Cred::ROOT);
@@ -8887,10 +8923,11 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         // Reservations (`NEW_ADDR` slots) are in no SIT: the checkpoint's block count over the SIT
         // is exactly the checkpoint's reservations. Roll-forward and the orphan reap then adjust it
         // per inode (`durable::recover*`, `free_block`), as Linux does, instead of a NAT walk.
-        let cp_reserved_ok = ms.cp.valid_blocks >= sit_sum
-            && ms.cp.valid_blocks <= ms.sb.seg_cnt_main as u64 * ms.sb.blocks_per_seg as u64;
+        // Only a checkpoint whose writer vouches for that count is taken at its word (`resv.rs`).
+        let surplus = resv::surplus(ms.cp.valid_blocks, sit_sum, ms.sb.seg_cnt_main as u64 * ms.sb.blocks_per_seg as u64);
+        let cp_reserved_ok = resv::seed_ok(surplus, resv_mark);
         ms.resv_replay = true;
-        ms.reserved_blocks = if cp_reserved_ok { ms.cp.valid_blocks - sit_sum } else { 0 };
+        ms.reserved_blocks = surplus.unwrap_or(0);
         let mut recovered = durable::recover(ms, rf_start, cp_tail);
         if !lx_chain.is_empty() && !ms.read_only { recovered += durable::recover_linux(ms, &lx_chain); }
         // lx: valid_inode_count drifts across a crash (roll-forward recreates
@@ -8916,15 +8953,14 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         }
         // Fallocate reservations (`NEW_ADDR` slots) are in no SIT; `reserved_blocks` was seeded
         // from the checkpoint's surplus over the SIT and kept exact through roll-forward and the
-        // orphan reap. Only a volume that cannot be trusted that way is walked: a Linux-made one
-        // or a SIT that needed repair, a checkpoint count below the SIT sum or above the
-        // main area, or a count that went below zero (a checkpoint of a kernel that did not count
-        // reservations).
+        // orphan reap. Only a volume that cannot be trusted that way is walked: a checkpoint
+        // without the mark (Linux or fsck.f2fs wrote it, or a kernel from before the mark, some of
+        // which left the reservations out), one whose block count does not fit it, a SIT that
+        // needed repair, or a count that went below zero.
         ms.resv_replay = false;
-        if ms.sb.native || sit_fixed || !cp_reserved_ok || ms.resv_bad {
-            dbg_str("[F2FS] reservations recounted from the NAT\n");
-            ms.reserved_blocks = count_reserved_blocks(ms);
-            ms.resv_bad = false;
+        if sit_fixed || !cp_reserved_ok || ms.resv_bad {
+            ms.resv_bad = true;
+            resv_recount(ms);
         } else if drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
             // Debug cross-check (f2fs.reservecheck=1): the incremental count must equal the NAT walk.
             let walked = count_reserved_blocks(ms);
@@ -9350,10 +9386,8 @@ pub fn remount_by_port(port: u32, ro: bool) -> isize {
                     // The count is maintained across the read-only mount (seeded and adjusted
                     // exactly as at a read-write mount) and `free_block` refunds the reaped
                     // reservations: no NAT walk unless that count underflowed, only the f2fs.reservecheck=1 cross-check.
-                    if reaped > 0 && ms.resv_bad {
-                        dbg_str("[F2FS] reservations recounted from the NAT\n");
-                        ms.reserved_blocks = count_reserved_blocks(ms);
-                        ms.resv_bad = false;
+                    if ms.resv_bad {
+                        resv_recount(ms);
                     } else if reaped > 0 && drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
                         let walked = count_reserved_blocks(ms);
                         dbg_str(if walked == ms.reserved_blocks { "[F2FS] reserved recount check: ok " } else { "[F2FS] reserved recount check: MISMATCH " });

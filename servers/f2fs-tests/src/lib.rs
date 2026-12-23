@@ -5,6 +5,86 @@ pub mod cpflags;
 pub mod lxchain;
 #[path = "../../f2fs/src/slotmag.rs"]
 pub mod slotmag;
+#[path = "../../f2fs/src/resv.rs"]
+pub mod resv;
+
+#[cfg(test)]
+mod resv_tests {
+    use super::resv::*;
+
+    fn cp(ver: u64) -> [u8; 4096] {
+        let mut b = [0u8; 4096];
+        b[..8].copy_from_slice(&ver.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn mark_round_trip() {
+        for n in [0, 1, 256, u32::MAX as u64 + 7] {
+            let mut b = cp(9);
+            set_mark(&mut b, n);
+            assert_eq!(mark(&b), Some(n));
+        }
+    }
+
+    #[test]
+    fn same_mark_as_the_image_tools() {
+        // scripts/f2fslx.py `mark_resv` for version 9 and 5 reservations.
+        let mut b = cp(9);
+        set_mark(&mut b, 5);
+        assert_eq!(b[CP_RESV_SIG..CP_RESV_SIG + 4], 0x5b06_0130u32.to_le_bytes());
+    }
+
+    #[test]
+    fn no_mark_from_an_older_kernel() {
+        for ver in [0, 1, 77] { assert_eq!(mark(&cp(ver)), None); }
+    }
+
+    #[test]
+    fn linux_carries_a_stale_mark_over() {
+        let mut b = cp(9);
+        set_mark(&mut b, 5);
+        b[..8].copy_from_slice(&10u64.to_le_bytes());
+        assert_eq!(mark(&b), None);
+    }
+
+    #[test]
+    fn a_changed_count_breaks_the_mark() {
+        let mut b = cp(9);
+        set_mark(&mut b, 5);
+        b[CP_RESV_CNT] = 6;
+        assert_eq!(mark(&b), None);
+    }
+
+    #[test]
+    fn mark_stays_in_the_private_area() {
+        let mut b = cp(9);
+        set_mark(&mut b, u64::MAX);
+        assert!(b[8..2060].iter().chain(&b[2076..]).all(|&x| x == 0));
+    }
+
+    #[test]
+    fn surplus_range() {
+        assert_eq!(surplus(100, 100, 1000), Some(0));
+        assert_eq!(surplus(140, 100, 1000), Some(40));
+        assert_eq!(surplus(1000, 100, 1000), Some(900));
+        assert_eq!(surplus(99, 100, 1000), None);
+        assert_eq!(surplus(1001, 100, 1000), None);
+        assert_eq!(surplus(u64::MAX, 100, 1000), None);
+    }
+
+    #[test]
+    fn only_a_vouched_for_surplus_is_a_seed() {
+        assert!(seed_ok(Some(40), Some(40)));
+        assert!(seed_ok(Some(0), Some(0)));
+        // A kernel that left the reservations out: a plausible count, no mark.
+        assert!(!seed_ok(Some(0), None));
+        // fsck.f2fs changed the block count in place, version kept.
+        assert!(!seed_ok(Some(41), Some(40)));
+        assert!(!seed_ok(None, Some(40)));
+        assert!(!seed_ok(None, None));
+    }
+}
 
 #[cfg(test)]
 mod tests {
