@@ -4303,7 +4303,7 @@ fn sit_mark_block_used(ms: &mut MountState, seg: u32, blk_in_seg: u32) {
 /// guard is load-bearing: without it a sparse file's holes would each try to
 /// "free" segment 0, block 0 — the start of the main area.
 fn blkaddr_to_seg(ms: &MountState, phys: u32) -> Option<(u32, u32)> {
-    if phys < ms.sb.main_blkaddr { return None; }
+    if !in_main(ms, phys) { return None; }
     let off = phys - ms.sb.main_blkaddr;
     let bps = ms.sb.blocks_per_seg;
     Some((off / bps, off % bps))
@@ -6654,10 +6654,36 @@ fn space_for_block(ms: &MountState) -> bool {
     ms.valid_blocks + ms.reserved_blocks < user_block_cap(ms)
 }
 
-/// The slot value already maps something? `reserve` (fallocate) takes any non-hole slot, a write
-/// only a real block (it returns it); a `NEW_ADDR` slot is a hole to a write.
 #[inline]
-fn slot_have(raw: u32, reserve: bool) -> Option<u32> {
+fn in_main(ms: &MountState, a: u32) -> bool { sane::in_main(a, ms.sb.main_blkaddr, ms.sb.seg_cnt_main, ms.sb.blocks_per_seg) }
+
+/// Slot value `raw` of file `ino` is a hole, reserved, or a block of the main area. Otherwise the volume is damaged: the request
+/// ends with an error, and the block is neither read nor written.
+#[inline]
+fn slot_ok(ms: &mut MountState, raw: u32, ino: u32) -> bool {
+    if raw == 0 || raw == NEW_ADDR || in_main(ms, raw) { return true; }
+    bad_addr(ms, raw, ino);
+    false
+}
+
+#[cold]
+fn bad_addr(ms: &mut MountState, raw: u32, ino: u32) {
+    if ms.cache.poisoned() || ms.cache.run_bad { return; }
+    static N: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+    if N.fetch_add(1, atomic::Ordering::Relaxed) < 16 {
+        dbg_str("[F2FS] "); dbg_str(virtio_blk::dev_path(ms.dev));
+        dbg_str(": inode "); dbg_dec(ino as usize);
+        dbg_str(": data address "); dbg_dec(raw as usize);
+        dbg_str(" is outside the main area; run fsck\n");
+    }
+    ms.cache.damaged();
+}
+
+/// The slot value already maps something? `reserve` (fallocate) takes any non-hole slot, a write
+/// only a real block (it returns it); a `NEW_ADDR` slot is a hole to a write. 0: the address is wrong (`slot_ok`).
+#[inline]
+fn slot_have(ms: &mut MountState, raw: u32, ino: u32, reserve: bool) -> Option<u32> {
+    if !slot_ok(ms, raw, ino) { return Some(0); }
     if reserve { if raw != 0 { Some(1) } else { None } }
     else { let p = data_addr(raw); if p != 0 { Some(p) } else { None } }
 }
@@ -7369,7 +7395,7 @@ fn slot_for_write(
     let max_direct = inode_max_direct(iblk) as u64;
     if idx < max_direct {
         let raw = inode_get_blkaddr(iblk, idx as usize);
-        if let Some(p) = slot_have(raw, reserve) { return p; }
+        if let Some(p) = slot_have(ms, raw, ino, reserve) { return p; }
         if let Some((v, add)) = slot_fill(ms, ino, idx as usize, raw, reserve) {
             if add { inode_add_blocks(iblk, 1); }
             inode_set_blkaddr(iblk, idx as usize, v);
@@ -7400,7 +7426,7 @@ fn slot_for_write(
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
         if !own_node(ms, &dnblk_copy, nid, ino, node_ofs_dnode(0)) && !ms.cache.poisoned() { return 0; }
         let raw = dnode_get_blkaddr(&dnblk_copy, rem as usize);
-        if let Some(p) = slot_have(raw, reserve) { return p; }
+        if let Some(p) = slot_have(ms, raw, ino, reserve) { return p; }
         if let Some((v, add)) = slot_fill(ms, nid, rem as usize, raw, reserve) {
             if add { inode_add_blocks(iblk, 1); }
             dnode_set_blkaddr(&mut dnblk_copy, rem as usize, v);
@@ -7428,7 +7454,7 @@ fn slot_for_write(
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
         if !own_node(ms, &dnblk_copy, nid, ino, node_ofs_dnode(1)) && !ms.cache.poisoned() { return 0; }
         let raw = dnode_get_blkaddr(&dnblk_copy, rem as usize);
-        if let Some(p) = slot_have(raw, reserve) { return p; }
+        if let Some(p) = slot_have(ms, raw, ino, reserve) { return p; }
         if let Some((v, add)) = slot_fill(ms, nid, rem as usize, raw, reserve) {
             if add { inode_add_blocks(iblk, 1); }
             dnode_set_blkaddr(&mut dnblk_copy, rem as usize, v);
@@ -7473,7 +7499,7 @@ fn slot_for_write(
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
         if !own_node(ms, &dnblk_copy, dnid, ino, node_ofs_ind_child(2, dnode_idx as usize)) && !ms.cache.poisoned() { return 0; }
         let raw = dnode_get_blkaddr(&dnblk_copy, dnode_off as usize);
-        if let Some(p) = slot_have(raw, reserve) { return p; }
+        if let Some(p) = slot_have(ms, raw, ino, reserve) { return p; }
         if let Some((v, add)) = slot_fill(ms, dnid, dnode_off as usize, raw, reserve) {
             if add { inode_add_blocks(iblk, 1); }
             dnode_set_blkaddr(&mut dnblk_copy, dnode_off as usize, v);
@@ -7517,7 +7543,7 @@ fn slot_for_write(
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
         if !own_node(ms, &dnblk_copy, dnid, ino, node_ofs_ind_child(3, dnode_idx as usize)) && !ms.cache.poisoned() { return 0; }
         let raw = dnode_get_blkaddr(&dnblk_copy, dnode_off as usize);
-        if let Some(p) = slot_have(raw, reserve) { return p; }
+        if let Some(p) = slot_have(ms, raw, ino, reserve) { return p; }
         if let Some((v, add)) = slot_fill(ms, dnid, dnode_off as usize, raw, reserve) {
             if add { inode_add_blocks(iblk, 1); }
             dnode_set_blkaddr(&mut dnblk_copy, dnode_off as usize, v);
@@ -7578,7 +7604,7 @@ fn slot_for_write(
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
         if !own_node(ms, &dnblk_copy, dnid, ino, node_ofs_dind_dnode(ind_idx as usize, dnode_idx as usize)) && !ms.cache.poisoned() { return 0; }
         let raw = dnode_get_blkaddr(&dnblk_copy, dnode_off as usize);
-        if let Some(p) = slot_have(raw, reserve) { return p; }
+        if let Some(p) = slot_have(ms, raw, ino, reserve) { return p; }
         if let Some((v, add)) = slot_fill(ms, dnid, dnode_off as usize, raw, reserve) {
             if add { inode_add_blocks(iblk, 1); }
             dnode_set_blkaddr(&mut dnblk_copy, dnode_off as usize, v);
@@ -8564,8 +8590,15 @@ fn handle_ioctl(ms: &mut MountState, file_id: u64, cmd: u64, arg: u64, cred: &xa
 /// One slot of the file's block map with the number of logical blocks (from `idx`) over which
 /// the answer is the same when the slot is absent: a missing node block skips its whole range
 /// (1018 / 1018^2 blocks), so walking a sparse terabyte costs a handful of node lookups.
-/// Returns the raw slot (`NEW_ADDR` kept) and the span; a present slot has span 1.
+/// Returns the raw slot (`NEW_ADDR` kept) and the span; a present slot has span 1. An address outside the main area is not
+/// returned. On a damaged map the rest is one hole: the request answers an error, so no walk goes on through it.
 fn slot_span(ms: &mut MountState, ino: u32, idx: u64) -> (u32, u64) {
+    let (raw, span) = slot_walk(ms, ino, idx);
+    if !slot_ok(ms, raw, ino) || raw == 0 && ms.cache.run_bad { return (0, u64::MAX / 2); }
+    (raw, span)
+}
+
+fn slot_walk(ms: &mut MountState, ino: u32, idx: u64) -> (u32, u64) {
     let iblkaddr = nat_lookup(ms, ino);
     let iblk = ms.cache.read(ms.dev, iblkaddr as u64);
     let iblk = unsafe { &*(iblk as *const [u8; BLOCK_SIZE]) }; // detach lifetime

@@ -396,6 +396,17 @@ mod sane_tests {
     fn blocks(b: &[u8]) -> u64 { u32::from_le_bytes(b[36..40].try_into().unwrap()) as u64 }
 
     #[test]
+    fn data_lies_in_the_main_area() {
+        let (at, segs) = (5120, 20);
+        let end = at + segs * 512;
+        for a in [at, at + 1, end - 1] { assert!(in_main(a, at, segs, 512), "{a}"); }
+        for a in [0, 1, 512, at - 1, end, end + 1, u32::MAX - 1, u32::MAX] { assert!(!in_main(a, at, segs, 512), "{a}"); }
+        // The largest main area: its end does not wrap.
+        assert!(in_main(u32::MAX - 1, at, u32::MAX / 512, 512));
+        assert!(!in_main(at - 1, at, u32::MAX / 512, 512));
+    }
+
+    #[test]
     fn the_layouts_of_our_own_images_are_accepted() {
         for (sit, main) in [(2, 20), (2, 500), (2, 28_160), (4, 50_000)] {
             let b = sb(2, sit, 2, 1 + main / 512, main);

@@ -68,6 +68,13 @@ pub fn check_super(sb: &[u8], dev_blocks: u64) -> Result<Fit, &'static str> {
     Ok(Fit::Cut)
 }
 
+/// May block address `a`, found in a node, be read or written as a file's data? Only in the main area (Linux
+/// `f2fs_is_valid_blkaddr`): everything before it is the volume's own tables.
+#[inline]
+pub fn in_main(a: u32, main_at: u32, segs: u32, seg_blocks: u32) -> bool {
+    a >= main_at && ((a - main_at) as u64) < segs as u64 * seg_blocks as u64
+}
+
 // ── Directories ──────────────────────────────────────────────────────────────
 
 /// Most blocks an inode can map.
