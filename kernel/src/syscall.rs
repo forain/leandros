@@ -16973,7 +16973,7 @@ fn proc_ns_link(p: &[u8]) -> Option<(u32, usize)> {
     Some((pid, k))
 }
 
-/// `/proc/<pid|self|thread-self>/<what>` → (pid, rest after `<what>`).
+/// `/proc/<pid|self|thread-self>[/task/<tid>]/<what>` → (pid or tid, rest after `<what>`).
 /// ptrace-read check for exe/cwd/root of another process (`vfs_server::proc_ptrace_gate`).
 /// The token of the target's image (`vfs_server::proc_token_live`), None for the own process, or the errno: EACCES, ENOENT for a
 /// target that is gone, EINTR for a caller that is being killed.
@@ -17006,19 +17006,26 @@ fn proc_magic<'a>(p: &'a [u8], what: &[u8]) -> Option<(u32, &'a [u8])> {
     let rest = p.strip_prefix(b"/proc/")?;
     let slash = rest.iter().position(|&b| b == b'/')?;
     let (who, tail) = (&rest[..slash], &rest[slash + 1..]);
+    // `/proc/<pid>/task/<tid>/<what>`: the same links of one thread.
+    let (tid, tail) = match tail.strip_prefix(b"task/") {
+        Some(t) => { let i = t.iter().position(|&b| b == b'/')?; (Some(&t[..i]), &t[i + 1..]) }
+        None => (None, tail),
+    };
     let tail = tail.strip_prefix(what)?;
     if !(tail.is_empty() || tail[0] == b'/') { return None; }
-    let pid = if who == b"self" || who == b"thread-self" {
-        if who == b"self" { sched::current_tgid() } else { current_pid() }
-    } else {
+    let num = |who: &[u8]| {
         if who.is_empty() || who.len() > 9 || !who.iter().all(|b| b.is_ascii_digit()) { return None; }
         let mut n = 0u32;
         for &d in who { n = n * 10 + (d - b'0') as u32; }
         // Translate through the caller's pid namespace: invisible pids are
         // ENOENT, and 1 names the namespace init, not the global init.
-        sched::pidns::from_cur(n).ok()?
+        sched::pidns::from_cur(n).ok()
     };
-    Some((pid, tail))
+    let pid = match who { b"self" => sched::current_tgid(), b"thread-self" => current_pid(), _ => num(who)? };
+    let Some(tid) = tid else { return Some((pid, tail)) };
+    // A thread of this process only.
+    let tid = num(tid)?;
+    (sched::exists_probe(tid) == 0 && sched::tgid_of(tid) == sched::tgid_of(pid)).then_some((tid, tail))
 }
 
 /// The backing path for namespace path `ns`, or `None` when it is the same:

@@ -62,6 +62,11 @@ pub type SeqNext = Arc<dyn Fn(&mut SeqCur, &mut Vec<u8>, &Cx, u64) -> R<bool> + 
 pub type ShowPages = Arc<dyn Fn(&mut Text, &Cx, u64) -> R<()> + Send + Sync>;
 /// [`Store`] with the open-time gate token of the handle.
 pub type StoreTok = Arc<dyn Fn(&[u8], &Cx, u64) -> R<usize> + Send + Sync>;
+/// What an open for writing leaves with the handle, for the stores that ask who opened the file (Linux `file->f_cred`). Runs outside
+/// every lock after the gate; an error refuses the open. Dropped when the last descriptor is closed.
+pub type OpenBy = Arc<dyn Fn(u32, &Cx) -> R<Arc<dyn core::any::Any + Send + Sync>> + Send + Sync>;
+/// [`Store`] with what the [`OpenBy`] of the handle left.
+pub type StoreBy = Arc<dyn Fn(&[u8], &Cx, &(dyn core::any::Any + Send + Sync)) -> R<usize> + Send + Sync>;
 /// Computes a symlink target.
 pub type LinkFn = Arc<dyn Fn(&mut Vec<u8>) + Send + Sync>;
 /// Like [`LinkFn`] with the reader (pid, credentials): `/proc/self` differs per task.
@@ -80,6 +85,8 @@ pub enum Kind {
     AttrCx { show: ShowCx, store: Option<Store>, size: u64 },
     /// Attribute file of a gated node: `show` / `store` get the token the gate returned at open.
     AttrTok { show: ShowTok, store: Option<StoreTok>, size: u64 },
+    /// Attribute file whose `store` needs to know who opened it (see [`OpenBy`]).
+    AttrBy { show: ShowCx, open: OpenBy, store: StoreBy },
     /// Read-only file made piece by piece while it is read (see [`SeqNext`]).
     Seq { next: SeqNext },
     /// Read-only file whose snapshot is kept in page-sized pieces.
@@ -110,6 +117,10 @@ impl Spec {
     pub fn attr_tok(show: ShowTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: None, size: 0 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
     /// Writable [`Spec::attr_tok`]: show and store both get the open-time gate token of the handle.
     pub fn attr_tok_rw(show: ShowTok, store: StoreTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: Some(store), size: 0 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
+    /// Text for the caller, written with the rights `open` looked at: it alone decides who may open for writing.
+    pub fn attr_by(show: ShowCx, open: OpenBy, store: StoreBy) -> Spec {
+        Spec { kind: Kind::AttrBy { show, open, store }, mode: 0o644, uid: 0, gid: 0, gate: Some(Arc::new(|_a, _cx: &Cx| Ok(0))), gate_wr: true, per_caller: false, mute: 0 }
+    }
     pub fn seq(next: SeqNext) -> Spec { Spec { kind: Kind::Seq { next }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
     pub fn pages(show: ShowPages) -> Spec { Spec { kind: Kind::Pages { show }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
     /// Attach a permission gate: asked at open (and, for directories and links, on every walk through the node).
@@ -301,7 +312,7 @@ pub fn try_box<T>(v: T) -> Option<alloc::boxed::Box<T>> {
 struct SeqSt { next: SeqNext, ver: u64, cur: SeqCur, buf: Vec<u8>, base: u64, eof: bool }
 impl SeqSt { fn new(next: SeqNext, ver: u64) -> SeqSt { SeqSt { next, ver, cur: SeqCur::default(), buf: Vec::new(), base: 0, eof: false } } }
 
-struct Handle { seq: Option<alloc::boxed::Box<SeqSt>>, snap: Arc<Snap>, have: bool, seen: u64, wr: bool, tok: u64, ino: u64, gen: u32, parent: u64, epoch: u64 }
+struct Handle { by: Option<Arc<dyn core::any::Any + Send + Sync>>, seq: Option<alloc::boxed::Box<SeqSt>>, snap: Arc<Snap>, have: bool, seen: u64, wr: bool, tok: u64, ino: u64, gen: u32, parent: u64, epoch: u64 }
 
 /// Open handles: a slab (no allocation per open once warm). A handle number is `generation << 32 | slot + 1`, so a stale number
 /// never reaches a handle that reused its slot.
@@ -586,7 +597,7 @@ impl Synth {
         let (fmt, size, nlink) = match &n.spec.kind {
             Kind::Dir(_) => (S_IFDIR, 0, 2 + n.kids.as_ref().map_or(0, |k| k.ndirs)),
             Kind::Attr { size, .. } | Kind::AttrCx { size, .. } | Kind::AttrTok { size, .. } => (S_IFREG, *size, 1),
-            Kind::Seq { .. } | Kind::Pages { .. } => (S_IFREG, 0, 1),
+            Kind::AttrBy { .. } | Kind::Seq { .. } | Kind::Pages { .. } => (S_IFREG, 0, 1),
             Kind::Bin(b) => (S_IFREG, b.len() as u64, 1),
             Kind::Link(LinkTarget::Fixed(t)) => (S_IFLNK, t.len() as u64, 1),
             // The text is made at readlink, perhaps another one for each reader: Linux reports size 0 (/proc/self).
@@ -838,7 +849,7 @@ impl Synth {
     fn snapshot(&self, kind: Kind, ver: u64, cx: &Cx, tok: u64) -> R<(Snap, u64)> {
         match kind {
             Kind::Attr { show: Some(f), .. } => { let mut v = Vec::new(); f(&mut v); Ok((Snap::Flat(v), ver)) }
-            Kind::AttrCx { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx); Ok((Snap::Flat(v), ver)) }
+            Kind::AttrCx { show: f, .. } | Kind::AttrBy { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx); Ok((Snap::Flat(v), ver)) }
             Kind::AttrTok { show: f, .. } => { let mut v = Vec::new(); f(&mut v, cx, tok)?; Ok((Snap::Flat(v), ver)) }
             Kind::Pages { show: f } => { let mut t = Text::new(); f(&mut t, cx, tok)?; if t.oom() { return Err(ENOMEM); } Ok((Snap::Pages(t), ver)) }
             Kind::Seq { .. } => Err(EIO), // never read through a snapshot
@@ -1087,6 +1098,7 @@ impl FileOps for Synth {
         let mut st = self.st.lock();
         let mut tok = 0u64;
         let mut gated = false;
+        let mut by = None;
         let fh = loop {
             let stm = &mut *st;
             let n = stm.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
@@ -1099,6 +1111,11 @@ impl FileOps for Synth {
             }
             if matches!(n.spec.kind, Kind::Dir(_)) { return Ok((Fh(0), OpenFlags::default())); }
         let wr = flags & 3 != 0;
+        if let (true, None, Kind::AttrBy { open, .. }) = (wr, &by, &n.spec.kind) {
+            let f = open.clone();
+            drop(st); by = Some(f(flags, cx)?); st = self.st.lock();
+            continue;
+        }
         if wr && n.spec.mute != 0 {
         } else if let Kind::Attr { store, show, .. } = &n.spec.kind {
             if wr && store.is_none() { return Err(EACCES); }
@@ -1107,12 +1124,12 @@ impl FileOps for Synth {
             if wr && store.is_none() { return Err(EACCES); }
         } else if let Kind::AttrTok { store, .. } = &n.spec.kind {
             if wr && store.is_none() { return Err(EACCES); }
-        } else if wr { return Err(EACCES); }
+        } else if wr && by.is_none() { return Err(EACCES); }
             // `opens` counts the handles of a retired node only (`retire_dyn` counts the ones open at that moment): a handle opened on a
             // live node whose epoch is still current at release needs no node lookup there. Epoch 0 = opened on a retired node (counted).
             let seen = self.ver_of(n, tok);
             let epoch = if n.dead { n.opens += 1; 0 } else { RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire) };
-            break stm.handles.insert(Handle { seq: None, snap: empty_snap(), have: false, seen, wr, tok, ino: ino.0, gen: n.gen, parent: n.parent, epoch });
+            break stm.handles.insert(Handle { by: by.take(), seq: None, snap: empty_snap(), have: false, seen, wr, tok, ino: ino.0, gen: n.gen, parent: n.parent, epoch });
         };
         let due = st.dyn_new >= 16;
         drop(st);
@@ -1121,8 +1138,10 @@ impl FileOps for Synth {
     }
     fn release(&self, _ino: Ino, fh: Fh) {
         if fh.0 == 0 { return; }
+        let _by; // dropped after the lock
         let mut st = self.st.lock();
-        let Some(h) = st.handles.take(&fh.0) else { return };
+        let Some(mut h) = st.handles.take(&fh.0) else { return };
+        _by = h.by.take();
         if h.epoch == RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire) { return; }
         let ino = h.ino;
         let gone = match st.nodes.get_mut(&ino) { Some(n) if n.dead => { n.opens = n.opens.saturating_sub(1); n.opens == 0 } _ => false };
@@ -1133,7 +1152,7 @@ impl FileOps for Synth {
     fn poll_info(&self, ino: Ino, fh: Fh) -> Option<(u32, u64)> {
         let st = self.st.lock();
         let n = st.nodes.get(&ino.0)?;
-        if !matches!(n.spec.kind, Kind::Attr { .. } | Kind::AttrCx { .. } | Kind::AttrTok { .. } | Kind::Seq { .. } | Kind::Pages { .. } | Kind::Bin(_)) { return None; }
+        if !matches!(n.spec.kind, Kind::Attr { .. } | Kind::AttrCx { .. } | Kind::AttrTok { .. } | Kind::AttrBy { .. } | Kind::Seq { .. } | Kind::Pages { .. } | Kind::Bin(_)) { return None; }
         if self.page_ver.get().is_some() && !matches!(n.spec.kind, Kind::Pages { .. }) { return None; }
         let h = st.handles.get(&fh.0)?;
         Some((ino.0 as u32, self.ver_of(n, h.tok)))
@@ -1213,12 +1232,14 @@ impl FileOps for Synth {
         self.read_file(ino, fh, off, dst.as_mut_ptr(), dst.len(), &Cx::root())
     }
     fn write_file(&self, ino: Ino, fh: Fh, _off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
+        let mut bstore = None;
         let (store, tstore, tok) = {
             let st = self.st.lock();
-            let tok = match st.handles.get(&fh.0) { Some(h) if h.wr => h.tok, _ => return Err(EBADF) };
+            let (tok, by) = match st.handles.get(&fh.0) { Some(h) if h.wr => (h.tok, &h.by), _ => return Err(EBADF) };
             match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind {
                 Kind::Attr { store: Some(s), .. } | Kind::AttrCx { store: Some(s), .. } => (Some(s.clone()), None, tok),
                 Kind::AttrTok { store: Some(s), .. } => (None, Some(s.clone()), tok),
+                Kind::AttrBy { store: s, .. } => { bstore = Some((s.clone(), by.clone().ok_or(EBADF)?)); (None, None, tok) }
                 _ => return Err(match st.nodes.get(&ino.0) { Some(n) if n.spec.mute != 0 => Errno(n.spec.mute), _ => EACCES }),
             }
         };
@@ -1227,7 +1248,7 @@ impl FileOps for Synth {
         buf.try_reserve_exact(len).map_err(|_| ENOMEM)?;
         buf.resize(len, 0);
         if (self.copy_in)(buf.as_mut_ptr(), src, len) != 0 { return Err(EFAULT); }
-        let r = match (store, tstore) { (Some(f), _) => f(&buf, cx)?, (_, Some(f)) => f(&buf, cx, tok)?, _ => return Err(EACCES) };
+        let r = match (store, tstore) { _ if bstore.is_some() => { let (f, by) = bstore.as_ref().ok_or(EBADF)?; f(&buf, cx, &**by)? } (Some(f), _) => f(&buf, cx)?, (_, Some(f)) => f(&buf, cx, tok)?, _ => return Err(EACCES) };
         self.notify(ino.0);
         Ok(r)
     }

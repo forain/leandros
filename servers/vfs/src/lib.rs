@@ -3111,9 +3111,10 @@ fn proc_self_fd_number(path: &[u8]) -> Option<usize> {
 /// `(pid, N)` of a "/proc/<pid>/fd/N" path.
 fn proc_pid_fd_number(path: &[u8]) -> Option<(u32, usize)> {
     let rest = path.strip_prefix(b"/proc/")?;
-    let slash = rest.iter().position(|&c| c == b'/')?;
-    let pid = proc_parse_num(&rest[..slash])?;
-    let n = proc_self_fd_number(&[b"/proc/self/fd/", rest[slash..].strip_prefix(b"/fd/")?].concat())?;
+    let slash = rest.iter().rposition(|&c| c == b'/')?;
+    let who = rest[..slash].strip_suffix(b"/fd")?;
+    let pid = proc_parse_num(who).or_else(|| proc_thread_num(who, sched::current_pid()))?;
+    let n = proc_self_fd_number(&[b"/proc/self/fd/", &rest[slash + 1..]].concat())?;
     Some((pid, n))
 }
 
@@ -3991,7 +3992,9 @@ fn proc_root_legacy_at(idx: usize, skip: &dyn Fn(&[u8]) -> bool) -> Option<(&'st
 /// The `/proc/<pid>/` files the synth mount owns (names; each is also a [`PROC_PID_FILES`] entry). `cmdline` stays on the legacy
 /// path (the synth open/read overhead made it slower than the old one).
 pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"comm", b"environ", b"maps", b"smaps", b"smaps_rollup",
-    b"limits", b"cgroup", b"mountinfo", b"mounts", b"wchan", b"syscall"];
+    b"limits", b"cgroup", b"mountinfo", b"mounts", b"wchan", b"syscall", b"uid_map", b"gid_map", b"setgroups", b"oom_score_adj", b"loginuid", b"sessionid"];
+/// Of those, the ones that are set with the rights of whoever opened them (see [`proc_id_open`]).
+pub const PROC_PID_SET_FILES: &[&[u8]] = &[b"uid_map", b"gid_map", b"setgroups", b"oom_score_adj", b"loginuid"];
 /// Of those, the ones behind an open-time `proc_ptrace_gate` (token = the target's address space).
 pub const PROC_PID_GATED_FILES: &[&[u8]] = &[b"environ", b"maps", b"smaps", b"smaps_rollup"];
 fn proc_moved_file(f: &[u8]) -> bool { PROC_PID_SYNTH_FILES.contains(&f) || proc_net_name(f) }
@@ -4128,6 +4131,18 @@ pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, reader: u3
     let Some(tpid) = proc_family_tid(vname, tname) else { return };
     match file {
         b"limits" => { proc_limits_text(tpid, out); return; }
+        b"setgroups" => { out.extend_from_slice(if sched::ns::setgroups_denied(sched::ns::userns_of(tpid)) { b"deny\n" } else { b"allow\n" }); return; }
+        b"uid_map" | b"gid_map" => {
+            let mut b = [0u8; 128];
+            let n = sched::ns::map_text_for((file == b"gid_map") as usize, sched::ns::userns_of(tpid), sched::ns::userns_of(reader), &mut b);
+            out.extend_from_slice(&b[..n]); return;
+        }
+        b"oom_score_adj" => {
+            let mut b = [0u8; 12];
+            if let Some(v) = sched::oom_score_adj_of(tpid) { let n = oom_text(v, &mut b); out.extend_from_slice(&b[..n]); }
+            return;
+        }
+        b"loginuid" | b"sessionid" => { if let Some(t) = audit_text(reader, tpid, file == b"sessionid") { out.extend_from_slice(&t); } return; }
         // Paths relative to the READER's cgroup namespace root (Linux proc_cgroup_show).
         b"cgroup" => { out.extend_from_slice(&cgroupfs::proc_cgroup(tpid, reader)); return; }
         // Linux proc_pid_wchan: "0" unless ptrace_may_access(READ_FSCREDS), checked at show.
@@ -4154,6 +4169,61 @@ pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, reader: u3
     }
     let mut buf = [0u8; TMP_BUF_SIZE];
     if let Some(n) = gen_proc_self_content(tpid, &path[..l], &mut buf) { out.extend_from_slice(&buf[..n.min(TMP_BUF_SIZE)]); }
+}
+
+/// What an open for writing of a [`PROC_PID_SET_FILES`] file keeps: the task it is about and who opened it.
+pub struct ProcSetter { set: ProcSet, op: sched::ns::Opener }
+enum ProcSet { Map(usize), Oom(u32, u64), LoginUid(u32) }
+impl ProcSetter {
+    /// May the opener set `oom_score_adj` or `loginuid` of `tid`? The owner of the task and who may override that.
+    fn owner_of(&self, tid: u32) -> bool {
+        self.op.capable(0, sched::caps::CAP_DAC_OVERRIDE) || sched::cred::proc_owner_or_self(self.op.target(), self.op.fsuid(), tid)
+    }
+}
+
+/// Open for writing of `/proc/<vname>[/task/<tname>]/<file>` by `caller`: the user namespace of the target for the maps, else the task
+/// with its start time, for its number may be another one's later.
+pub fn proc_id_open(file: &[u8], vname: &[u8], tname: Option<&[u8]>, caller: u32) -> Result<ProcSetter, i32> {
+    let tid = proc_family_tid(vname, tname).ok_or(-2)?;
+    let k = match file { b"uid_map" => 0, b"gid_map" => 1, b"setgroups" => 2, _ => 3 };
+    if k < 3 {
+        let op = sched::ns::snapshot(caller, sched::tgid_of(tid)).ok_or(-1)?;
+        if !sched::ns::open_allowed(&op, k) { return Err(-1); }
+        return Ok(ProcSetter { set: ProcSet::Map(k), op });
+    }
+    let set = if file == b"loginuid" { ProcSet::LoginUid(tid) } else { ProcSet::Oom(tid, sched::task_start_ns(tid).ok_or(-2)?) };
+    let by = ProcSetter { set, op: sched::ns::opener(caller).ok_or(-1)? };
+    if by.owner_of(tid) { Ok(by) } else { Err(-13) }
+}
+
+/// A write by `caller` to a file that [`proc_id_open`] opened.
+pub fn proc_id_store(by: &ProcSetter, data: &[u8], caller: u32) -> Result<usize, i32> {
+    let mut s = data;
+    while let Some((&l, r)) = s.split_last() { if l == b'\n' || l == b' ' { s = r } else { break } }
+    let r: isize = match by.set {
+        // (`sched::ns` asks for the rights of both.)
+        ProcSet::Map(2) => sched::ns::write_setgroups(&by.op, caller, data),
+        ProcSet::Map(k) => sched::ns::write_map(&by.op, caller, k, data),
+        ProcSet::Oom(tid, start) => {
+            // The process may be gone, and its number may be another one's.
+            if sched::task_start_ns(tid) != Some(start) { return Err(-3); }
+            if !by.owner_of(tid) { return Err(-13); }
+            let (neg, digits) = match s.split_first() { Some((b'-', d)) => (true, d), _ => (false, s) };
+            let v = snap_num(digits).ok_or(-22)?.min(i32::MAX as u32) as i32;
+            // Linux asks the writer only when the value goes down.
+            sched::set_oom_score_adj(caller, tid, start, if neg { -v } else { v })
+        }
+        ProcSet::LoginUid(tid) => {
+            if !by.owner_of(tid) { return Err(-13); }
+            // Linux proc_loginuid_write: a task sets its own only.
+            if tid != sched::current_pid() { return Err(-1); }
+            match core::str::from_utf8(s).ok().and_then(|t| t.parse::<u32>().ok()).ok_or(-22)? {
+                sched::audit::UNSET => sched::audit::set_loginuid(sched::audit::UNSET),
+                id => sched::ns::to_k(0, by.op.userns(), id).map_or(-22, sched::audit::set_loginuid),
+            }
+        }
+    };
+    if r < 0 { Err(r as i32) } else { Ok(data.len()) }
 }
 
 /// Linux `/proc/<pid>/limits` text of `pid`'s thread group.
@@ -7942,13 +8012,19 @@ fn dots_walked(mut n: Vec<u8>) -> Result<Vec<u8>, i32> {
     Ok(head)
 }
 
-/// `/proc/<pid>/{root,cwd,exe}` or `/proc/<pid>/fd/N` at the start of `b`: the process, the link, and how long it is.
+/// `/proc/<pid>[/task/<tid>]/{root,cwd,exe}` or `.../fd/N` at the start of `b`: the process, the link, and how long it is.
 fn proc_dir_link(b: &[u8]) -> Option<(u32, ProcDir, usize)> {
     let rest = b.strip_prefix(b"/proc/")?;
-    let mut it = rest.splitn(4, |&c| c == b'/');
-    let (who, name) = (it.next()?, it.next()?);
-    let pid = proc_parse_num(who)?;
-    let len = 6 + who.len() + 1 + name.len();
+    let mut it = rest.splitn(6, |&c| c == b'/');
+    let (who, mut name) = (it.next()?, it.next()?);
+    let mut pid = proc_parse_num(who)?;
+    let mut len = 6 + who.len() + 1 + name.len();
+    if name == b"task" {
+        let tid = it.next()?;
+        name = it.next()?;
+        pid = proc_thread_num(&rest[..who.len() + 6 + tid.len()], pid)?;
+        len += tid.len() + name.len() + 2;
+    }
     Some(match name {
         b"root" => (pid, ProcDir::Root, len),
         b"cwd" => (pid, ProcDir::Cwd, len),
@@ -8038,7 +8114,7 @@ fn own_tree_link(b: &[u8], floor: &[u8]) -> Result<Option<Vec<u8>>, i32> {
                     let mode = read_stat_mode(at);
                     if mode & 0o170000 != 0o040000 { return Err(-20); }
                     let (uid, gid) = read_stat_owner(at);
-                    let ok = match proc_fd_dir(&b[..end]) {
+                    let ok = match proc_pid_fd_dir(&b[..end]) {
                         Some(pid) => proc_fd_list_allowed(me, pid),
                         None => xattr::access_check(&xattr::FileMeta { mode: mode as u16, uid, gid }, &cred, None, false, false, true),
                     };
@@ -8055,12 +8131,6 @@ fn own_tree_link(b: &[u8], floor: &[u8]) -> Result<Option<Vec<u8>>, i32> {
         return Ok(Some(to));
     }
     Ok(None)
-}
-
-/// The process whose /proc/<pid>/fd or fdinfo `p` is.
-fn proc_fd_dir(p: &[u8]) -> Option<u32> {
-    let r = p.strip_prefix(b"/proc/")?;
-    proc_parse_num(r.strip_suffix(b"/fd").or_else(|| r.strip_suffix(b"/fdinfo"))?)
 }
 
 /// [`redirect_mount`] for a path without `..`.
@@ -11936,7 +12006,7 @@ fn proc_snapshot(fake: &[u8], data: &[u8], is_dir: bool) -> Option<VnodeKind> {
     let idx = tmp_free_slot(&mut *tmp)?;
     tmp.claim_snap(idx, fake, Snap::Proc);
     tmp[idx].is_dir    = is_dir;
-    if is_dir { tmp[idx].mode = 0o555; }
+    if is_dir { tmp[idx].mode = proc_folder_mode(fake) as _; }
     if !tmp_fill_kernel(&mut tmp, idx, data) { tmp.release(idx); return None; }
     Some(VnodeKind::TmpFile { idx, pos: 0, writable: false, ofd: 0 })
 }
@@ -11993,12 +12063,9 @@ fn snap_writable_by(op: sched::ns::Opener, fake: &[u8], w: SnapSet, data: &[u8])
 
 /// May `who` set `w`?
 fn snap_right(w: SnapSet, who: &sched::ns::Opener) -> bool {
-    use sched::caps::CAP_DAC_OVERRIDE;
     const SYS_ADMIN: u32 = 21;
     match w {
-        SnapSet::Oom(t, _) | SnapSet::LoginUid(t) => who.capable(0, CAP_DAC_OVERRIDE) || sched::cred::proc_owner_or_self(who.target(), who.fsuid(), t),
         SnapSet::Cgroup(_) => true, // at a write only (a reopen is a new open): `cgroupfs::write` asks once it knows that the cgroup still exists
-        SnapSet::NsMap(_) => true, // `sched::ns::write_map` has rules of its own for both
         SnapSet::Hvs | SnapSet::DrmHold | SnapSet::Timer | SnapSet::AsFree | SnapSet::CallTrace => who.capable(0, SYS_ADMIN),
     }
 }
@@ -12013,7 +12080,6 @@ fn snap_num(s: &[u8]) -> Option<u32> {
 /// writer must have it too, except where Linux asks the opener only.
 fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) -> Message {
     let most = match w {
-        SnapSet::NsMap(_) => 512,
         SnapSet::Cgroup(..) => 256,
         SnapSet::AsFree => 63,
         SnapSet::Timer => 31,
@@ -12024,44 +12090,16 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
     if unsafe { sched::uaccess::copy_raw(data.as_mut_ptr(), buf, n) } != 0 { return err_reply(-14); }
     let data = &data[..n];
     let Some(writer) = sched::ns::opener(pid) else { return err_reply(-1) };
-    // The process may be gone, and its number may be another one's.
-    if let SnapSet::Oom(t, start) = w { if sched::task_start_ns(t) != Some(start) { return err_reply(-3); } }
-    let (by, userns) = {
+    let by = {
         let g = SNAP_OPENERS.lock();
         let Some(op) = g.get(idx).and_then(|o| o.as_ref()) else { return err_reply(-1) };
-        if let SnapSet::NsMap(k) = w {
-            let r = if k == 2 { sched::ns::write_setgroups(op, pid, data) } else { sched::ns::write_map(op, pid, k, data) };
-            return if r < 0 { err_reply(r as i32) } else { val_reply(count as u64) };
-        }
-        // For oom_score_adj Linux asks the writer only when the value goes down.
-        let opener_only = matches!(w, SnapSet::Oom(..) | SnapSet::LoginUid(_));
-        if !snap_right(w, op) || (!opener_only && !snap_right(w, &writer)) {
-            return err_reply(-13);
-        }
-        (opener_cred(op), op.userns())
+        if !snap_right(w, op) || !snap_right(w, &writer) { return err_reply(-13); }
+        opener_cred(op)
     };
     let mut s = data;
     while let Some((&l, r)) = s.split_last() { if l == b'\n' || l == b' ' { s = r } else { break } }
     let r: isize = match w {
-        SnapSet::NsMap(_) => -22, // above
         SnapSet::Cgroup(c) => cgroupfs::write(pid, &by, c, data),
-        SnapSet::Oom(tid, start) => {
-            let (neg, digits) = match s.split_first() { Some((b'-', d)) => (true, d), _ => (false, s) };
-            match snap_num(digits) {
-                Some(v) => { let v = v.min(i32::MAX as u32) as i32; sched::set_oom_score_adj(pid, tid, start, if neg { -v } else { v }) }
-                None => -22,
-            }
-        }
-        SnapSet::LoginUid(tid) => {
-            // Linux proc_loginuid_write: a task sets its own only.
-            if tid != sched::current_pid() { return err_reply(-1); }
-            let id = core::str::from_utf8(s).ok().and_then(|t| t.parse::<u32>().ok());
-            match id {
-                None => -22,
-                Some(sched::audit::UNSET) => sched::audit::set_loginuid(sched::audit::UNSET),
-                Some(id) => sched::ns::to_k(0, userns, id).map_or(-22, sched::audit::set_loginuid),
-            }
-        }
         SnapSet::Hvs => {
             extern "C" { fn kernel_hvs_stats_reset(); }
             if s == b"reset" { unsafe { kernel_hvs_stats_reset() }; 0 } else { -22 }
@@ -12168,7 +12206,7 @@ fn gen_pollfds() -> Option<VnodeKind> {
     proc_snapshot_text(b"/tmp/.pollfds", &s)
 }
 
-/// `/proc/<pid|self|thread-self>/ns` (the directory itself) -> the process
+/// `/proc/<pid|self|thread-self>[/task/<tid>]/ns` (the directory itself) -> the process
 /// it belongs to. Linux lists the namespace links here; bwrap, nsenter and
 /// runc open the directory and then openat() each link.
 fn proc_ns_dir(path: &[u8], caller: u32) -> Option<u32> {
@@ -12176,7 +12214,7 @@ fn proc_ns_dir(path: &[u8], caller: u32) -> Option<u32> {
     let who = rest.strip_suffix(b"/ns")?;
     if who == b"thread-self" { return Some(caller); }
     if who == b"self" { return Some(sched::tgid_of(caller)); }
-    proc_parse_num(who)
+    proc_parse_num(who).or_else(|| proc_thread_num(who, caller))
 }
 
 /// Open of the directory `/proc/<pid>/ns`: an ephemeral pool directory whose
@@ -12224,6 +12262,17 @@ enum ProcTask<'a> {
     File { tgid: u32, tid: u32, name: &'a [u8] },
 }
 
+/// The folders of a thread that have parsers of their own (`proc_pid_fd_dir`, `proc_fdinfo_file`, `proc_ns_dir`, `proc_ns_file`).
+fn proc_own_dir(name: &[u8]) -> bool { matches!(name.split(|&b| b == b'/').next(), Some(b"fd" | b"fdinfo" | b"ns")) }
+
+/// `<pid|self>/task/<tid>`, a thread of that process → its tid. `me` stands for self.
+fn proc_thread_num(p: &[u8], me: u32) -> Option<u32> {
+    let slash = p.iter().position(|&b| b == b'/')?;
+    let tid = proc_parse_num(p[slash..].strip_prefix(b"/task/")?)?;
+    let pid = if &p[..slash] == b"self" { sched::tgid_of(me) } else { proc_parse_num(&p[..slash])? };
+    (sched::proc_stat_of(tid).is_some() && sched::tgid_of(tid) == sched::tgid_of(pid)).then_some(tid)
+}
+
 /// `Some(None)`: a task path naming nothing (ENOENT). `None`: not a task path.
 fn proc_task_parse<'a>(path: &'a [u8], caller: u32) -> Option<Option<ProcTask<'a>>> {
     let rest = path.strip_prefix(b"/proc/")?;
@@ -12235,7 +12284,7 @@ fn proc_task_parse<'a>(path: &'a [u8], caller: u32) -> Option<Option<ProcTask<'a
         let tgid = sched::tgid_of(tid);
         let name = t.strip_prefix(b"/").unwrap_or(t);
         let name = name.strip_suffix(b"/").unwrap_or(name);
-        if name == b"fd" { return None; } // the fd directory: see proc_pid_fd_dir
+        if proc_own_dir(name) { return None; }
         if name.is_empty() { return Some(Some(ProcTask::Tid { tgid, tid })); }
         if !PROC_PID_FILES.iter().any(|f| *f == name) { return Some(None); }
         return Some(Some(ProcTask::File { tgid, tid, name }));
@@ -12257,6 +12306,7 @@ fn proc_task_parse<'a>(path: &'a [u8], caller: u32) -> Option<Option<ProcTask<'a
     let Some(tid) = proc_parse_num(t) else { return Some(None) };
     if !alive(tid) || sched::tgid_of(tid) != tgid { return Some(None); }
     if name.is_empty() { return Some(Some(ProcTask::Tid { tgid, tid })); }
+    if proc_own_dir(name) { return None; }
     if !PROC_PID_FILES.iter().any(|f| *f == name) { return Some(None); }
     Some(Some(ProcTask::File { tgid, tid, name }))
 }
@@ -12303,7 +12353,7 @@ fn open_proc_task(caller: u32, t: ProcTask, flags: u32) -> Result<VnodeKind, i32
         ProcTask::File { tgid, tid, name } => {
             if PROC_PID_GATED_FILES.contains(&name) && !proc_environ_allowed(caller, tid) { return Err(-13); }
             let n = proc_task_path(&mut p, tgid, Some(tid), name);
-            gen_proc_self(caller, tid, &p[..n])
+            gen_proc_self(tid, &p[..n])
         }
     }
 }
@@ -12370,6 +12420,12 @@ fn proc_tok_target(tok: u64) -> Option<u32> {
     Some(tg)
 }
 
+/// The mode of a folder below /proc/<pid>, as Linux has it.
+fn proc_folder_mode(path: &[u8]) -> u32 {
+    let path = strip_trailing_slash(path);
+    if path.ends_with(b"/fd") { 0o500 } else if path.ends_with(b"/ns") { 0o511 } else { 0o555 }
+}
+
 /// stat of a per-process procfs path: `None` not one; `Some(None)` it names
 /// nothing (ENOENT); else `(is_dir, owner pid, file name)`.
 fn proc_stat_kind(path: &[u8]) -> Option<Option<(bool, u32, &[u8])>> {
@@ -12385,7 +12441,8 @@ fn proc_stat_kind(path: &[u8]) -> Option<Option<(bool, u32, &[u8])>> {
     if let Some(p) = proc_ns_dir(path, sched::current_pid()) {
         return Some(if alive(p) { Some((true, p, &b""[..])) } else { None });
     }
-    if path == PROC_SELF_FDINFO_DIR { return Some(Some((true, sched::current_tgid(), &b""[..]))); }
+    if path == PROC_SELF_FDINFO_DIR || path == PROC_SELF_FD_DIR { return Some(Some((true, sched::current_tgid(), &b""[..]))); }
+    if path == b"/proc/thread-self/fd" || path == b"/proc/thread-self/fdinfo" { return Some(Some((true, sched::current_pid(), &b""[..]))); }
     if let Some((p, n)) = proc_fdinfo_file(path, sched::current_pid()) {
         let ok = alive(p) && vfs_get_node_kind(p, n).is_some();
         return Some(if ok { Some((false, p, &b"fdinfo"[..])) } else { None });
@@ -12422,27 +12479,6 @@ fn proc_dir_entry(i: usize, with_task: bool) -> Option<(&'static [u8], u8)> {
 }
 
 
-/// `/proc/<pid|self>/oom_score_adj` -> the process it names.
-fn proc_oom_target(path: &[u8], caller: u32) -> Option<u32> {
-    let rest = path.strip_prefix(b"/proc/")?;
-    let who = rest.strip_suffix(b"/oom_score_adj")?;
-    if who == b"self" { return Some(caller); }
-    proc_parse_num(who)
-}
-
-/// `/proc/<pid|self|thread-self>[/task/<tid>]/loginuid` -> the task it names.
-fn proc_loginuid_target(path: &[u8], caller: u32) -> Option<u32> {
-    if let Some(r) = proc_task_parse(path, caller) {
-        return match r {
-            Some(ProcTask::File { tid, name, .. }) if name == b"loginuid" => Some(tid),
-            _ => None,
-        };
-    }
-    let who = path.strip_prefix(b"/proc/")?.strip_suffix(b"/loginuid")?;
-    if who == b"self" { return Some(sched::tgid_of(caller)); }
-    proc_parse_num(who)
-}
-
 /// Text of `loginuid` (`session` false: as the reader's user namespace calls it) or `sessionid` of task `tid`.
 fn audit_text(reader: u32, tid: u32, session: bool) -> Option<Vec<u8>> {
     let (uid, sid) = sched::audit::of(tid)?;
@@ -12462,29 +12498,6 @@ fn oom_text(v: i32, out: &mut [u8; 12]) -> usize {
     n + 1
 }
 
-
-/// A writable snapshot of `/proc/<pid>/oom_score_adj`: the digits go to `sched::set_oom_score_adj`.
-fn gen_proc_oom_writable(pid: u32, tid: u32) -> Option<VnodeKind> {
-    let mut data = [0u8; 12];
-    let start = sched::task_start_ns(tid)?;
-    let l = oom_text(sched::oom_score_adj_of(tid).unwrap_or(0), &mut data);
-    snap_writable(pid, b"/tmp/.proc_oom", SnapSet::Oom(tid, start), &data[..l])
-}
-
-/// `/proc/<pid|self>/{uid_map,gid_map,setgroups}` → (thread group, 0|1|2).
-fn proc_nsmap_target(path: &[u8], caller: u32) -> Option<(u32, usize)> {
-    let rest = path.strip_prefix(b"/proc/")?;
-    let slash = rest.iter().position(|&b| b == b'/')?;
-    let (who, name) = (&rest[..slash], &rest[slash + 1..]);
-    let kind = match name { b"uid_map" => 0, b"gid_map" => 1, b"setgroups" => 2, _ => return None };
-    let pid = if who == b"self" { sched::tgid_of(caller) } else { sched::tgid_of(proc_parse_num(who)?) };
-    Some((pid, kind))
-}
-
-/// A writable snapshot of a namespace map file: the bytes go to `sched::ns`.
-fn gen_proc_nsmap_writable(kind: usize, opener: sched::ns::Opener) -> Option<VnodeKind> {
-    snap_writable_by(opener, b"/tmp/.proc_nsmap", SnapSet::NsMap(kind), b"")
-}
 
 /// `/proc/<pid|self>/ns/<name>`: `None` not such a path; `Some(None)` no such
 /// namespace link; `Some(Some((pid, kind)))` the link's process and kind.
@@ -12514,30 +12527,13 @@ fn proc_ns_file(path: &[u8], caller: u32) -> Option<Option<(u32, usize)>> {
 
 /// Generate dynamic content for a /proc/self/<name> path.
 /// Allocates a TmpFile slot, writes the content, and returns the vnode.
-fn gen_proc_self(reader: u32, pid: u32, path: &[u8]) -> Result<VnodeKind, i32> {
+fn gen_proc_self(pid: u32, path: &[u8]) -> Result<VnodeKind, i32> {
     // Files of any length that every process has: no snapshot means no memory.
-    gen_proc_self_file(reader, pid, path).ok_or(if path.ends_with(b"/cmdline") { -12 } else { -2 })
+    gen_proc_self_file(pid, path).ok_or(if path.ends_with(b"/cmdline") { -12 } else { -2 })
 }
-fn gen_proc_self_file(reader: u32, pid: u32, path: &[u8]) -> Option<VnodeKind> {
+fn gen_proc_self_file(pid: u32, path: &[u8]) -> Option<VnodeKind> {
     // The synth tree answers these.
     if path.rsplit(|&b| b == b'/').next().is_some_and(proc_moved_file) { return None; }
-    if path.ends_with(b"/uid_map") || path.ends_with(b"/gid_map") || path.ends_with(b"/setgroups") {
-        let ns = sched::ns::userns_of(pid);
-        let mut b = [0u8; 128];
-        let n = if path.ends_with(b"/setgroups") {
-            let t: &[u8] = if sched::ns::setgroups_denied(ns) { b"deny\n" } else { b"allow\n" };
-            b[..t.len()].copy_from_slice(t); t.len()
-        } else { sched::ns::map_text_for(path.ends_with(b"/gid_map") as usize, ns, sched::ns::userns_of(reader), &mut b) };
-        return proc_snapshot(b"/tmp/.proc_nsmap", &b[..n], false);
-    }
-    if path.ends_with(b"/oom_score_adj") {
-        let mut b = [0u8; 12];
-        let n = oom_text(sched::oom_score_adj_of(pid)?, &mut b);
-        return proc_snapshot(b"/tmp/.proc_oom", &b[..n], false);
-    }
-    if path.ends_with(b"/loginuid") || path.ends_with(b"/sessionid") {
-        return proc_snapshot(b"/tmp/.proc_audit", &audit_text(reader, pid, path.ends_with(b"/sessionid"))?, false);
-    }
     if path.ends_with(b"/cmdline") {
         // Anyone may read it.
         return proc_snapshot_text(b"/tmp/.proc_cmdline", &procmem::whole(|c, out| procmem::args_next(pid, false, c, out)));
@@ -12658,22 +12654,21 @@ pub const VOID_ROOT: &[u8] = b"/.leandros-void";
 
 const PROC_SELF_FDINFO_DIR: &[u8] = b"/proc/self/fdinfo";
 
-/// `/proc/<digits>/fd` or `/proc/<digits>/fdinfo` (the directory itself) → that pid.
+/// `/proc/<digits>/fd` or `/proc/<digits>/fdinfo` (the directory itself) → that pid; the same of a thread, `<pid|self>/task/<tid>`.
 fn proc_pid_fd_dir(path: &[u8]) -> Option<u32> {
     let rest = path.strip_prefix(b"/proc/")?;
     let digits = rest.strip_suffix(b"/fd").or_else(|| rest.strip_suffix(b"/fdinfo"))?;
-    proc_parse_num(digits)
+    proc_parse_num(digits).or_else(|| proc_thread_num(digits, sched::current_pid()))
 }
 
 /// `(pid, N)` of `/proc/<pid|self|thread-self>/fdinfo/N`; `me` stands for self.
 fn proc_fdinfo_file(path: &[u8], me: u32) -> Option<(u32, usize)> {
     let rest = path.strip_prefix(b"/proc/")?;
-    let slash = rest.iter().position(|&c| c == b'/')?;
-    let who = &rest[..slash];
-    let digits = rest[slash..].strip_prefix(b"/fdinfo/")?;
+    let slash = rest.iter().rposition(|&c| c == b'/')?;
+    let (who, digits) = (rest[..slash].strip_suffix(b"/fdinfo")?, &rest[slash + 1..]);
     if digits.is_empty() || digits.len() > 7 || !digits.iter().all(|d| d.is_ascii_digit()) { return None; }
     let n = digits.iter().fold(0usize, |a, &d| a * 10 + (d - b'0') as usize);
-    let pid = if who == b"self" || who == b"thread-self" { me } else { proc_parse_num(who)? };
+    let pid = if who == b"self" || who == b"thread-self" { me } else { proc_parse_num(who).or_else(|| proc_thread_num(who, me))? };
     Some((pid, n))
 }
 
@@ -13481,16 +13476,6 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
             // The caller's descriptors, one entry each (see handle_getdents64).
             if flags & 0o3 != 0 { return err_reply(-21); } // EISDIR for write opens
             VnodeKind::RamFile { data: PROC_SELF_FD_DIR, pos: 0, is_dir: true }
-        } else if flags & 0o3 != 0 && proc_nsmap_target(lookup_path, pid).is_some() {
-            // Open /proc/<pid>/{uid_map,gid_map,setgroups} for writing.
-            let (tpid, kind) = proc_nsmap_target(lookup_path, pid).unwrap();
-            if sched::proc_stat_of(tpid).is_none() { return err_reply(-2); }
-            let Some(op) = sched::ns::snapshot(pid, tpid) else { return err_reply(-1) };
-            if !sched::ns::open_allowed(&op, kind) { return err_reply(-1); } // EPERM
-            match gen_proc_nsmap_writable(kind, op) {
-                Some(v) => v,
-                None    => return err_reply(-23),
-            }
         } else if let Some((k, id)) = alias::ns_src(lookup_path) {
             // A bind-mounted nsfs file (`ip netns add`, netavark): the mount
             // holds the namespace, each open takes its own reference.
@@ -13516,25 +13501,6 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
                 Some(v) => v,
                 None    => return err_reply(-23), // ENFILE: pool full
             }
-        } else if flags & 0o3 != 0 && proc_oom_target(lookup_path, pid).is_some() {
-            let tpid = proc_oom_target(lookup_path, pid).unwrap();
-            if sched::proc_stat_of(tpid).is_none() { return err_reply(-2); }
-            if flags & 0o3 == 0o0 { return err_reply(-13); }
-            if !sched::caps::host_capable_of(pid, sched::caps::CAP_DAC_OVERRIDE)
-                && !sched::cred::proc_owner_or_self(pid, sched::fsuid_of(pid), tpid) { return err_reply(-13); }
-            match gen_proc_oom_writable(pid, tpid) {
-                Some(v) => v,
-                None    => return err_reply(-23),
-            }
-        } else if flags & 0o3 != 0 && proc_loginuid_target(lookup_path, pid).is_some() {
-            let tpid = proc_loginuid_target(lookup_path, pid).unwrap();
-            if sched::proc_stat_of(tpid).is_none() { return err_reply(-2); }
-            if !sched::caps::host_capable_of(pid, sched::caps::CAP_DAC_OVERRIDE)
-                && !sched::cred::proc_owner_or_self(pid, sched::fsuid_of(pid), tpid) { return err_reply(-13); }
-            match audit_text(pid, tpid, false).and_then(|t| snap_writable(pid, b"/tmp/.proc_audit", SnapSet::LoginUid(tpid), &t)) {
-                Some(v) => v,
-                None    => return err_reply(-23),
-            }
         } else if let Some(t) = proc_task_parse(lookup_path, pid) {
             // /proc/<pid>/task[/<tid>[/<file>]], /proc/thread-self[/<file>]
             let Some(t) = t else { return err_reply(-2) };
@@ -13542,15 +13508,15 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
                 Ok(v) => v,
                 Err(e) => return err_reply(e),
             }
-        } else if lookup_path.starts_with(b"/proc/self/") && lookup_path != b"/proc/self/" {
-            match gen_proc_self(pid, pid, lookup_path) {
+        } else if lookup_path.starts_with(b"/proc/self/") && lookup_path != b"/proc/self/" && proc_pid_fd_dir(lookup_path).is_none() {
+            match gen_proc_self(pid, lookup_path) {
                 Ok(v) => v,
                 Err(e) => return err_reply(e),
             }
         } else if let Some(tpid) = proc_pid_path(lookup_path) {
             // /proc/<pid>/<file> of another live process (PROC_PID_FILES).
             if sched::proc_stat_of(tpid).is_none() { return err_reply(-2); }
-            match gen_proc_self(pid, tpid, lookup_path) {
+            match gen_proc_self(tpid, lookup_path) {
                 Ok(v) => v,
                 Err(e) => return err_reply(e),
             }
@@ -22330,6 +22296,7 @@ fn handle_fstat_inner(pid: u32, kind: VnodeKind, ofd_id: u32, stat_ptr: usize, d
         // S_IFREG with `size = data.len()`, i.e. the length of its own path —
         // which is what let memmap2 map `/tmp` as a 4-byte "file".
         // The same hash path stat uses, so stat and fstat of one pseudo-directory agree.
+        VnodeKind::RamFile { data, is_dir: true, .. } if data == PROC_SELF_FD_DIR || data == PROC_SELF_FDINFO_DIR => (S_IFDIR | proc_folder_mode(data), 0, proc_ino(data)),
         VnodeKind::RamFile { data, is_dir: true, .. } => (S_IFDIR | 0o755, 0, path_ino(data, 3)),
         VnodeKind::RamFile { data, .. } => (S_IFREG | 0o644, data.len() as u64,
             RAMFS.iter().find(|e| e.data.as_ptr() == data.as_ptr()).map(|e| path_ino(e.path, 3)).unwrap_or(0)),
@@ -22592,7 +22559,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     if let Some(k) = proc_stat_kind(path) {
         let Some((dir, owner, name)) = k else { return err_reply(-2) };
         let (u, g) = sched::cred::proc_dump_owner(owner);
-        let mode = if dir { 0o040555 } else if name == b"comm" || name == b"uid_map" || name == b"gid_map" || name == b"setgroups" || name == b"oom_score_adj" || name == b"loginuid" { 0o100644 } else { 0o100444 };
+        let mode = if dir { 0o040000 | proc_folder_mode(path) } else if name == b"comm" || name == b"uid_map" || name == b"gid_map" || name == b"setgroups" || name == b"oom_score_adj" || name == b"loginuid" { 0o100644 } else { 0o100444 };
         write_stat_full(stat_ptr, mode, if dir { 2 } else { 1 }, 0, proc_ino(path), u, g);
         return ok_reply();
     }

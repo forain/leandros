@@ -379,8 +379,13 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
 * Checked and already done before: `d_ino` of `/proc/sys` (proctest `proc_root_dirino`), the reopen of an unlinked f2fs/xfs file through
   `/proc/self/fd/N` (`Serve::reopen_fid`, proctest `deleted_fd[/root]`), owner and start token of pid directories (`procfs.piddirs`),
   `limits`, `cgroup`, `mountinfo`, `wchan`, `syscall`.
-* Still on the intercepts: `<pid>/{cmdline,fd,fdinfo,exe,cwd,root,ns,uid_map,gid_map,setgroups,oom_score_adj}`, the LeandrOS
-  diagnostic files (`PROC_DIAG_FILES`).
+* `uid_map`, `gid_map`, `setgroups`, `oom_score_adj`, `loginuid` (`PROC_PID_SET_FILES`) and `sessionid`: a write has the rights of whoever
+  opened the file, so the open leaves a `ProcSetter` with the handle (`Kind::AttrBy`, `OpenBy`). They answer below `task/<tid>` and
+  `thread-self` too.
+* Still on the intercepts: `<pid>/cmdline` (it was slower on the tree), the links `exe`, `cwd`, `root`, `ns/*`, `fd/*` with their folders and
+  `fdinfo` (they lead to an open file or a mount and an inode, not to a path: the tree has no kind for that; the kernel follows them,
+  `proc_magic`), the LeandrOS diagnostic files (`PROC_DIAG_FILES`). All of them answer for one thread too (`task/<tid>/cwd`, proctest
+  `task_links`).
 * Tests: proctest `proc_sys_tree`, `proc_sys_conf_netns`, `proc_sys_fd_netns`; fscore `one_name_two_callers_two_nodes`.
 
 ## /proc/net (card proc-synth-gaps)

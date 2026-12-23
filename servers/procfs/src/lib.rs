@@ -12,7 +12,7 @@ use ipc::{port, Message};
 use spin::Mutex;
 
 use alloc::borrow::Cow;
-use fscore::synth::{DirEnt, Gate, SeqCur, SeqNext, Show, ShowCx, ShowPages, ShowTok, Spec, StoreTok, Synth};
+use fscore::synth::{DirEnt, Gate, OpenBy, SeqCur, SeqNext, Show, ShowCx, ShowPages, ShowTok, Spec, StoreBy, StoreTok, Synth};
 use fscore::text::Text;
 use fscore::errno::{EINVAL, EIO};
 
@@ -158,6 +158,18 @@ impl fscore::synth::DirProvider for PidProv {
             return Some(Spec::seq(next).gated(gate).with_mode(if file == b"environ" { 0o400 } else { 0o444 }).owned(ou, og).mute(EINVAL));
         }
         let show: ShowCx = Arc::new(move |o: &mut Vec<u8>, cx: &fscore::types::Cx| { vfs_server::proc_pid_show(file, v.s(), t.as_ref().map(Nm::s), cx.pid, o); });
+        if vfs_server::PROC_PID_SET_FILES.contains(&file) {
+            // The maps of the user namespace, oom_score_adj, loginuid: a write has the rights of whoever opened the file.
+            let open: OpenBy = Arc::new(move |_fl, cx: &fscore::types::Cx| match vfs_server::proc_id_open(file, v.s(), t.as_ref().map(Nm::s), cx.pid) {
+                Ok(by) => Ok(Arc::new(by) as Arc<dyn core::any::Any + Send + Sync>),
+                Err(e) => Err(errno(e)),
+            });
+            let store: StoreBy = Arc::new(|d: &[u8], cx: &fscore::types::Cx, by: &(dyn core::any::Any + Send + Sync)| match by.downcast_ref::<vfs_server::ProcSetter>() {
+                Some(by) => vfs_server::proc_id_store(by, d, cx.pid).map_err(errno),
+                None => Err(EIO),
+            });
+            return Some(Spec::attr_by(show, open, store).owned(ou, og));
+        }
         let mut sp = if file == b"comm" {
             let store: fscore::synth::Store = Arc::new(move |d: &[u8], cx: &fscore::types::Cx| vfs_server::proc_comm_store(v.s(), t.as_ref().map(Nm::s), d, cx.pid).map_err(errno));
             let mut sp = Spec::attr_cx_rw(show, store);

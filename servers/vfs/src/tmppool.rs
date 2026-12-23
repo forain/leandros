@@ -83,14 +83,9 @@ pub(crate) enum Snap {
     /// A file of /proc or of a cgroup opened for writing: what a write sets.
     Set(SnapSet),
 }
-/// With the thread or file it is about. (The files of /proc/sys and comm are nodes of the synth tree, not snapshots.)
+/// With the file it is about. (What a process directory and /proc/sys have are nodes of the synth tree, not snapshots.)
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SnapSet {
-    /// Its number and start time (`sched::task_start_ns`).
-    Oom(u32, u64),
-    LoginUid(u32),
-    /// uid_map, gid_map, setgroups.
-    NsMap(usize),
     Cgroup(crate::cgroupfs::Ctl),
     Hvs, DrmHold, Timer, AsFree, CallTrace,
 }

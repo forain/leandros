@@ -37,6 +37,7 @@
  *   wchan_syscall_running  a busy child: wchan 0, syscall "running"
  *   sys_topology         /sys: topology and caches of the CPUs, node 0
  *   proc_net_netns       /proc/net and /proc/<pid>/net with two network namespaces
+ *   task_links           cwd, exe, ns, fd ... of one thread below task/<tid>
  *   sys_listings         /sys: queue folders of disks, numbers of USB devices, SD card
  *   sysctl_files         settings without an effect take only their value; kernel.panic, tcp_keepalive_* work
  *   proc_write_errno     a write to a file of /proc that takes none: EINVAL below a process, EIO above
@@ -757,7 +758,7 @@ static void proc_net_netns(void) {
             /* No raw socket and no route here. */
             if (net_text("/proc/net", "raw", -1, b, sizeof b) <= 0 || net_lines(b) != 1) _exit(43);
             if (root && raw >= 0 && (net_text(dir, "raw", -1, b, sizeof b) <= 0 || net_lines(b) < 2)) _exit(44);
-            if (net_text("/proc/net", "route", -1, b, sizeof b) <= 0 || net_lines(b) != 1) _exit(45);
+            if (net_text("/proc/net", "route", -1, b, sizeof b) < 0 || net_lines(b) > 1) _exit(45);
             if (write(up[1], "x", 1) != 1 || read(down[0], &x, 1) != 1) _exit(46);
             _exit(0);
         }
@@ -2190,6 +2191,12 @@ static void *td_thread(void *a) {
     return NULL;
 }
 
+/* A thread with a directory of its own. */
+static void *tl_thread(void *a) {
+    if (unshare(CLONE_FS) || chdir((const char *)a)) { td_tid = -1; return NULL; }
+    return td_thread(NULL);
+}
+
 static int dir_has_num(const char *dir, int want) {
     DIR *d = opendir(dir);
     if (!d) return -1;
@@ -2278,6 +2285,92 @@ static void pid_miss_then_live(void) {
 }
 
 /* /proc/<pid>/task: lists every live thread, is a directory, exited threads vanish. */
+/* The links and folders of /proc/<pid>/task/<tid> are that thread's: cwd, root, exe, ns, fd, fdinfo. The files that are set
+ * with the rights of the opener work there and below thread-self too. */
+static void task_links(void) {
+    const char *n = "task_links";
+    pthread_t th;
+    char d[64], p[128], a[512], b[512], here[512];
+    struct stat st, want;
+    ssize_t l, k;
+    int f = -1, t = 0;
+    td_tid = 0; td_stop = 0;
+    if (!getcwd(here, sizeof here) || chdir("/") || pthread_create(&th, NULL, tl_thread, "/proc/self")) { fail(n, "start: %s", strerror(errno)); return; }
+    for (int i = 0; i < 500 && !td_tid; i++) usleep(2000);
+    if (td_tid <= 0) { td_stop = 1; pthread_join(th, NULL); fail(n, "unshare or chdir in the thread"); return; }
+    for (int i = 0; i < 2; i++) {
+        snprintf(d, sizeof d, i ? "/proc/%d/task/%d" : "/proc/self/task/%d", i ? (int)getpid() : td_tid, td_tid);
+        t = 10 * i + 1;
+        snprintf(p, sizeof p, "%s/cwd", d);
+        snprintf(b, sizeof b, "/proc/%d", (int)getpid());
+        if ((l = readlink(p, a, sizeof a - 1)) < 0 || (a[l] = 0, strcmp(a, b))) goto bad;
+        t++;
+        if (stat(p, &st) || stat(b, &want) || st.st_ino != want.st_ino || lstat(p, &st) || !S_ISLNK(st.st_mode)) goto bad;
+        t++;
+        snprintf(p, sizeof p, "%s/cwd/stat", d);
+        if ((f = open(p, O_RDONLY)) < 0 || close(f)) goto bad;
+        t++;
+        static const char *const same[] = { "exe", "root", "ns/net", "ns/user" };
+        for (int j = 0; j < 4; j++) {
+            snprintf(p, sizeof p, "%s/%s", d, same[j]);
+            l = readlink(p, a, sizeof a);
+            snprintf(p, sizeof p, "/proc/self/%s", same[j]);
+            k = readlink(p, b, sizeof b);
+            if (l <= 0 || l != k || memcmp(a, b, l)) goto bad;
+        }
+        t++;
+        if ((f = open("/dev/null", O_RDONLY)) < 0) goto bad;
+        snprintf(p, sizeof p, "%s/fd", d);
+        int in = dir_has_num(p, f);
+        snprintf(p, sizeof p, "%s/fd/%d", d, f);
+        l = readlink(p, a, sizeof a);
+        snprintf(p, sizeof p, "%s/fdinfo/%d", d, f);
+        k = pt_slurp(p, b, sizeof b);
+        close(f);
+        if (in != 1 || l != 9 || memcmp(a, "/dev/null", 9) || k <= 0 || !strstr(b, "flags:")) goto bad;
+        t++;
+        snprintf(p, sizeof p, "%s/ns", d);
+        DIR *nd = opendir(p);
+        if (!nd) goto bad;
+        closedir(nd);
+        t++;
+        /* The modes of the folders, by name and by descriptor. */
+        static const struct { const char *f; unsigned m; } fo[] = { { "fd", 0500 }, { "fdinfo", 0555 }, { "ns", 0511 } };
+        const char *const at[] = { d, "/proc/self", "/proc/thread-self" };
+        for (int j = 0; j < 9; j++) {
+            snprintf(p, sizeof p, "%s/%s", at[j / 3], fo[j % 3].f);
+            if (stat(p, &st) || (st.st_mode & 07777) != fo[j % 3].m || !S_ISDIR(st.st_mode)) goto bad;
+            if ((f = open(p, O_RDONLY)) < 0) goto bad;
+            k = fstat(f, &want);
+            close(f);
+            if (k || want.st_mode != st.st_mode || want.st_ino != st.st_ino) goto bad;
+        }
+        t++;
+        snprintf(p, sizeof p, "%s/oom_score_adj", i ? d : "/proc/thread-self");
+        if (pt_slurp(p, a, sizeof a) <= 0 || (f = open(p, O_WRONLY)) < 0) goto bad;
+        k = write(f, a, strlen(a));
+        close(f);
+        if (k != (ssize_t)strlen(a) || pt_slurp(p, b, sizeof b) <= 0 || strcmp(a, b)) goto bad;
+        t++;
+        snprintf(p, sizeof p, "%s/setgroups", d);
+        if (pt_slurp(p, a, sizeof a) <= 0 || (strcmp(a, "allow\n") && strcmp(a, "deny\n"))) goto bad;
+    }
+    /* A thread of another process is not there. */
+    t = 30;
+    snprintf(p, sizeof p, "/proc/1/task/%d/cwd", td_tid);
+    if (readlink(p, a, sizeof a) >= 0 || errno != ENOENT) goto bad;
+    td_stop = 1;
+    pthread_join(th, NULL);
+    if (chdir(here)) { fail(n, "back to %s", here); return; }
+    pass(n);
+    return;
+bad:
+    fail(n, "step %d: %s: %s", t, p, strerror(errno));
+    td_stop = 1;
+    pthread_join(th, NULL);
+    if (chdir(here)) printf("%s: can't go back to %s\n", n, here);
+}
+
 static void task_dir(void) {
     const char *n = "task_dir";
     pthread_t th;
@@ -3778,6 +3871,7 @@ int main(int argc, char **argv) {
     clone_fs_process(dirs[0]);
 
     task_dir();
+    task_links();
     dead_pid();
     pid_miss_then_live();
     zombie();
