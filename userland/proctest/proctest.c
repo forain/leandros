@@ -3122,7 +3122,10 @@ static void login_session(void) {
         if (write_id(LOGINUID, "x") != EINVAL || write_id(LOGINUID, "4294967296") != EINVAL) bad |= 8;
         char other[64]; snprintf(other, sizeof other, "/proc/%d/loginuid", (int)getppid());
         if (write_id(other, "1000") != EPERM) bad |= 16;
-        if (open(SESSIONID, O_WRONLY) >= 0) bad |= 32;
+        /* mode 0444 does not stop root from opening it; there is nothing to write, though */
+        int sw = open(SESSIONID, O_WRONLY);
+        if (sw < 0 || write(sw, "5", 1) != -1 || read_id(SESSIONID) != b) bad |= 32;
+        if (sw >= 0) close(sw);
         pid_t c = fork();
         if (c == 0) {
             if (fork()) _exit(0);

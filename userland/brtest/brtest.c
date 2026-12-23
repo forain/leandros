@@ -2433,13 +2433,14 @@ static void rel6_case(const char *name, const char *rules, int expect, const cha
     link_del(s, bidx);
     close(s);
 }
-/* hop limit 1: the forwarder itself answers with time exceeded; that locally generated error leaves through OUTPUT as `ct state related` */
+/* hop limit 1: the forwarder itself answers with time exceeded; that locally generated error leaves through OUTPUT as `ct state related`.
+ * Neighbour discovery is untracked, so a default-drop OUTPUT needs a rule for it, as on Linux: without one the container has no next hop. */
 static const char FR6_RULES_OUT_OFF[] =
  "table inet netavark {\n chain FORWARD { type filter hook forward priority filter; policy accept;\n }\n"
- " chain OUTPUT { type filter hook output priority filter; policy drop;\n  ct state new accept\n  ct state established accept\n }\n}\n";
+ " chain OUTPUT { type filter hook output priority filter; policy drop;\n  icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept\n  ct state new accept\n  ct state established accept\n }\n}\n";
 static const char FR6_RULES_OUT_ON[] =
  "table inet netavark {\n chain FORWARD { type filter hook forward priority filter; policy accept;\n }\n"
- " chain OUTPUT { type filter hook output priority filter; policy drop;\n  ct state new accept\n  ct state established,related accept\n }\n}\n";
+ " chain OUTPUT { type filter hook output priority filter; policy drop;\n  icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept\n  ct state new accept\n  ct state established,related accept\n }\n}\n";
 static void nftfwd6_local_te_off(void) { g_r6_hl = 1; rel6_case("nftfwd6_local_te_drop", FR6_RULES_OUT_OFF, 0, "the local ICMPv6 time-exceeded is dropped by a default-drop OUTPUT policy without `ct state related`"); g_r6_hl = 2; }
 static void nftfwd6_local_te_on(void) { g_r6_hl = 1; rel6_case("nftfwd6_local_te_accept", FR6_RULES_OUT_ON, 1, "the local ICMPv6 time-exceeded passes OUTPUT with `ct state related accept`"); g_r6_hl = 2; }
 /* ---- IPv4: TTL 1 is answered by the forwarder with time exceeded, which leaves through OUTPUT as `ct state related` --- */

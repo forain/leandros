@@ -314,10 +314,11 @@ int main(void)
     }
     run("nft flush ruleset 2>&1", out, sizeof out);
     CHECK("arp chain with policy drop refused",
-          run("printf 'table arp fw { chain in { type filter hook input priority 0; policy drop; } }' | nft -f - 2>&1", out, sizeof out) != 0);
+          run("printf 'table arp fw { chain in { type filter hook input priority 0; policy drop; }; }' | nft -f - 2>&1", out, sizeof out) != 0
+          && !strstr(out, "syntax error"));
     CHECK("nothing of it is listed", run("nft list ruleset 2>&1", got, sizeof got) == 0 && strstr(got, "table") == NULL);
     CHECK("forward chain with policy drop accepted",
-          run("printf 'table inet fw { chain f { type filter hook forward priority 0; policy drop; tcp dport { 80-90, 443 } accept; } }' | nft -f - 2>&1", out, sizeof out) == 0);
+          run("printf 'table inet fw { chain f { type filter hook forward priority 0; policy drop; tcp dport { 80-90, 443 } accept; }; }' | nft -f - 2>&1", out, sizeof out) == 0);
 
     /* an expression outside the supported subset is refused loudly. */
     run("nft flush ruleset 2>&1", out, sizeof out);
