@@ -561,14 +561,16 @@ impl FuseFs {
     fn do_open(&self, ino: Ino, flags: u32, cx: &Cx, dir: bool) -> R<(Fh, OpenFlags)> {
         self.known(ino)?;
         let isdir = dir || self.is_dir(ino);
-        // The open truncates: a writer that extends the file waits, as for a truncate (see `setattr_x`).
-        let _g = if !isdir && flags & O_TRUNC != 0 { Some(self.gate(ino)?) } else { None };
+        let atomic = !isdir && flags & O_TRUNC != 0 && self.init().flags & F_ATOMIC_O_TRUNC != 0;
+        // The OPEN truncates in the daemon: with a writeback cache, whose size the kernel keeps, writers wait until it is
+        // done, as for a truncate (see `setattr_x`). Only then, as on Linux: a daemon may write the same file while it answers.
+        let mut _g = if atomic && self.wb_on() { Some(self.gate(ino)?) } else { None };
         // Dirty pages reach the daemon before an O_TRUNC open empties the file under them.
         if !isdir && flags & O_TRUNC != 0 { let _ = self.flush_inode(ino, None); }
         let noop = { let s = self.st.lock(); if isdir { s.no_opendir } else { s.no_open } };
         let (fh, fl) = if noop { (0, 0) } else {
             let mut of = if isdir { 0 } else { flags & (O_ACCMODE | O_APPEND) };
-            if !isdir && flags & O_TRUNC != 0 && self.init().flags & F_ATOMIC_O_TRUNC != 0 { of |= O_TRUNC; }
+            if atomic { of |= O_TRUNC; }
             let mut oi = [0u8; 8];
             p32(&mut oi, 0, of);
             match self.call(if isdir { OPENDIR } else { OPEN }, ino.0, &Self::cr(cx), &[&oi]) {
@@ -586,7 +588,11 @@ impl FuseFs {
         // Linux fuse_finish_open: an open without KEEP_CACHE drops the cached pages (dirty ones are
         // written first); an atomic O_TRUNC open leaves an empty file.
         if !isdir && !noop && fl & 3 == 0 { self.pc_drop_all(ino); }
-        if !isdir && flags & O_TRUNC != 0 && self.init().flags & F_ATOMIC_O_TRUNC != 0 { self.pc_truncated(ino, 0); }
+        if atomic {
+            // The file is open already, so a signal does not end it here: the size is asked for again anyway.
+            if _g.is_none() { _g = self.gate(ino).ok(); }
+            self.pc_truncated(ino, 0);
+        }
         Ok((Fh(fh), open_flags(fl, self.init().flags2 & px::F2_DIRECT_IO_ALLOW_MMAP != 0)))
     }
 
