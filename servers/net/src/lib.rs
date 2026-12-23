@@ -6969,7 +6969,8 @@ fn unix_conn_send(conn_idx: usize, is_a: bool, sock_type: u8, ofd: u32, buf_ptr:
     let mut conns = UNIX_CONNS.lock();
     let conn = &mut conns[conn_idx];
     if !conn.in_use { return Some(err_reply(-32)); }
-    if plain && len > 0 && (conn.pc_a || conn.pc_b) { return None; }
+    // An empty datagram is a message too, an empty stream send is nothing (see `handle_send`).
+    if plain && (len > 0 || sock_type != SOCK_STREAM as u8) && (conn.pc_a || conn.pc_b) { return None; }
     // Peer end closed (all its aliases gone): writes raise EPIPE.
     let peer_closed = if is_a { conn.closed_b } else { conn.closed_a };
     if peer_closed { return Some(err_reply(-32)); } // EPIPE
