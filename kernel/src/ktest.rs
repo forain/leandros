@@ -283,6 +283,23 @@ fn t_vmatable() -> T {
     let left = a.regions.iter().flatten().count();
     let same = (0..64).all(|i| { let mut b = [0u8; 8]; a.read_user_buf(MMAP_BASE + i * PG, &mut b) && u64::from_le_bytes(b) == i as u64 + 1 });
     t.check(ok && cut == 64 && left == 1 && same && a.table_consistent(), &format!("mprotect: {} pieces, {} after they are equal again, data kept: {}", cut, left, same));
+    // More pieces than one hold joins: it takes several, and the table is right after each.
+    a.unmap_range(MMAP_BASE, N * PG);
+    const PIECES: usize = 2 * mm::vmm::WALK_BUDGET + 100;
+    let ok = a.map_lazy(MMAP_BASE, PIECES * PG, flags(3), false);
+    for i in (0..PIECES).step_by(2) { a.mprotect(MMAP_BASE + i * PG, PG, 1); }
+    a.mprotect(MMAP_BASE, PIECES * PG, 3);
+    let cut = a.regions.iter().flatten().count();
+    let (mut holds, mut good, mut at) = (0, true, Some(MMAP_BASE));
+    while let Some(v) = at {
+        at = a.merge_anon_step(v, MMAP_BASE + PIECES * PG);
+        holds += 1;
+        good &= a.table_consistent() && holds < 10;
+        if !good { break; }
+    }
+    let left = a.regions.iter().flatten().count();
+    t.check(ok && cut == PIECES && left == 1 && good && holds == 3, &format!("{} equal pieces: {} left after {} holds", cut, left, holds));
+    a.unmap_range(MMAP_BASE, PIECES * PG);
     t
 }
 

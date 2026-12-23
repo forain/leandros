@@ -3149,15 +3149,30 @@ impl AddressSpace {
     /// (Linux's `vma_merge`): after a new mapping, and after an mprotect that made pieces equal again. Without this an
     /// allocator that maps one page at a time (musl's mallocng under rustc) ends with ~25 000 adjacent identical VMAs in
     /// one process, and one that opens a reservation piece by piece with mprotect (glibc's arenas) with one per step.
+    ///
+    /// The whole range in one hold: for one mapping. A caller with a range of any size takes [`Self::merge_anon_step`].
     pub fn merge_anon(&mut self, start: usize, end: usize) {
+        let mut at = Some(start);
+        while let Some(a) = at { at = self.merge_anon_step(a, end); }
+    }
+
+    /// [`Self::merge_anon`] as far as one bounded hold goes ([`WALK_BUDGET`] VMAs looked at and pages moved). Returns the
+    /// address to go on at, None at the end. What is not joined yet is as valid as before.
+    pub fn merge_anon_step(&mut self, start: usize, end: usize) -> Option<usize> {
         let start = start & !(PAGE_SIZE - 1);
-        let Some(mut cur) = self.index.below(start).filter(|e| e.end >= start).or_else(|| self.index.from(start)) else { return };
-        while let Some(next) = self.index.from(cur.end) {
-            if next.start > end { return; }
+        let mut cur = self.index.below(start).filter(|e| e.end >= start).or_else(|| self.index.from(start))?;
+        let mut cost = 0;
+        while let Some(next) = self.index.from(cur.end).filter(|e| e.start <= end) {
+            // The next call finds `cur` again: it is the one that ends at or before this address.
+            if cost >= WALK_BUDGET { return Some(next.start); }
+            let pages = self.regions[next.slot as usize].as_ref().map_or(0, |r| r.lazy_count);
+            cost += 1;
             cur = if next.start == cur.end && self.try_join(cur.slot as usize, next.slot as usize) {
+                cost += pages;
                 Entry { end: next.end, ..cur }
             } else { next };
         }
+        None
     }
 
     /// Make the VMA in slot `b` part of the one in slot `a`, which ends where it starts. Only plain private anonymous

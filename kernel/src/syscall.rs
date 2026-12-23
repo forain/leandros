@@ -6516,6 +6516,7 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
     let a0 = addr & !(4096 - 1);
     let e0 = a0.saturating_add((len + 4095) & !4095);
     let (mut at, mut width) = (e0, usize::MAX);
+    let mut join = None; // where to go on joining VMAs, once the pages are done
     // One hold for the checks and the change: another thread may put a mapping with other limits there in between.
     let r = with_current_address_space_mut(|as_| {
         // PROT_EXEC on a mapping of a file from a noexec mount: EACCES (mmap itself says EPERM).
@@ -6525,18 +6526,18 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
         if !as_.reserve_vma_slots(a0, e0) { return -12; }
         if !as_.mprotect_begin(addr, len, prot as u32) { return -22; } // EINVAL
         at = as_.mprotect_pages(a0, e0, &mut width);
-        if at >= e0 { as_.merge_anon(a0, e0); } // pieces an earlier mprotect cut may be equal again
+        if at >= e0 { join = as_.merge_anon_step(a0, e0); } // pieces an earlier mprotect cut may be equal again
         0
     }).unwrap_or(-1);
-    // A range with many resident pages takes more holds.
-    while r == 0 && at < e0 {
+    // A range with many resident pages, or many pieces, takes more holds.
+    while r == 0 && (at < e0 || join.is_some()) {
         irq_window();
         if sched::signal::fatal_signal_pending() { return -4; } // EINTR, never seen by user space
-        at = with_current_address_space_mut(|as_| {
+        (at, join) = with_current_address_space_mut(|as_| {
+            if at >= e0 { return (e0, join.and_then(|j| as_.merge_anon_step(j, e0))); }
             let next = as_.mprotect_pages(at, e0, &mut width);
-            if next >= e0 { as_.merge_anon(a0, e0); }
-            next
-        }).unwrap_or(e0);
+            (next, if next >= e0 { as_.merge_anon_step(a0, e0) } else { None })
+        }).unwrap_or((e0, None));
     }
     r
 }
