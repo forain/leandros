@@ -8347,7 +8347,9 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // file actually loaded (the held inode), the interpreter of a `#!` script,
     // never the script itself. Applied past the point of no return below.
     nosuid |= !own && path_ignores_setid(&kpath);
-    let mut exe_mnt = exe_mnt.or_else(|| kpath.mnt()).or(if nosuid { Some(MNT_GONE) } else { None });
+    // (A bind or alias mount of namespace 0: the open does not record it.)
+    let mnt0 = || probe.as_ref().map(|p| exec_mnt(p.key, p.fd, &kpath)).filter(|m| m.0 == u16::MAX).and_then(|m| Some((m.0, m.1, vfs::alias::flags_by_id(m.1)?)));
+    let mut exe_mnt = exe_mnt.filter(|m| *m != MNT_GONE).or_else(mnt0).or(exe_mnt).or_else(|| kpath.mnt()).or(if nosuid { Some(MNT_GONE) } else { None });
     let (mut setid_uid0, mut setid_gid0) = if nosuid { (None, None) } else { exec_setid(&kpath, pid, probe.as_ref().map(|p| &p.st)) };
     if setid_uid0.is_some() || setid_gid0.is_some() {
         if let Some(p) = probe.as_mut() {
@@ -11703,7 +11705,9 @@ fn follow_magic_final_x(kp: KPath, open: bool) -> Result<KPath, isize> {
             if sched::exists_probe(pid) != 0 { return Err(-2); }
             return proc_linked(pid, || {
                 let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return Err(-12) };
-                let (n, m, id) = sched::exe_path_of(sched::tgid_of(pid), &mut kb).unwrap_or((0, None, None));
+                let (n, m, id, moved) = sched::exe_path_of(sched::tgid_of(pid), &mut kb).unwrap_or((0, None, None, false));
+                // Removed: another file may have the name by now.
+                if moved && kb[..n].ends_with(b" (deleted)") { return Err(-2); }
                 let mut kp = match &kb[..n] {
                     b"" => KPath::raw(b"/bin/init"),
                     p if p.starts_with(b"/memfd:") => KPath::raw(alloc::format!("/proc/.memfd-exe/{}", sched::pidns::out(sched::tgid_of(pid))).as_bytes()),
@@ -16509,9 +16513,8 @@ fn readlinkat_once(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -
             // A leaderless group (leader pthread_exited) has no exe, as on Linux.
             if sched::leaderless(sched::tgid_of(pid)) { return -2; }
             let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return -12 };
-            // A file bound over another name is one file with two names: the one it was run by.
             return match sched::exe_path_of(sched::tgid_of(pid), &mut kb) {
-                Some((len, m, _)) => reply(&host_to_view_hint(&kb[..len], match m { Some((ns, id, _)) if ns == sched::current_mntns() => id, _ => 0 })),
+                Some((len, m, id, moved)) => reply(&exe_name(&kb[..len], m, id, moved)),
                 None => reply(b"/bin/init"),
             };
         }
@@ -17478,6 +17481,42 @@ fn host_to_view(p: &[u8]) -> Vec<u8> { host_to_view_hint(p, 0) }
 /// a file bind-mounted over another (bwrap's /dev/urandom, /proc/sys covers)
 /// is named by the mount it was opened through, as Linux d_path does.
 fn host_to_view_hint(p: &[u8], hint: u32) -> Vec<u8> { view_of(p, hint, false) }
+
+/// The text of a link `exe`: backing path `p` as named on the mount `m` it was run from, with the file's identity `id` and
+/// `moved` as in `sched::exe_path_of`. A file bound over another name is one file with two names: the one it was run by.
+/// A mount of another mount namespace names it as seen there (Linux `d_path`).
+fn exe_name(p: &[u8], m: Option<vfs::MntRec>, id: Option<(u64, u64)>, moved: bool) -> Vec<u8> {
+    // A memfd's name is no path.
+    if !p.starts_with(b"/") || p.starts_with(b"/memfd:") { return p.to_vec(); }
+    let (base, gone) = match p.strip_suffix(b" (deleted)") { Some(b) if moved => (b, true), _ => (p, false) };
+    // The name exec used may lead over symlinks. If the caller cannot find the file by it, it stays as it is.
+    let found = if gone || id.is_none() { None } else { vfs::outside_object(base, id).ok() };
+    let base = found.as_deref().unwrap_or(base);
+    let cur = sched::current_mntns();
+    let live = |ns, id| if ns == 0 { vfs::alias::name_in(id, base, None) } else { vfs::mnt::reverse_via(ns, base, id) };
+    let mut v = match m {
+        Some((u16::MAX, id, _)) if vfs::alias::is_gen(id) => match live(0, id) {
+            Some(n) if cur == 0 => below_root(n),
+            Some(n) => n,
+            None => host_to_view(base),
+        },
+        // Run in namespace 0, from no mount of the table.
+        None if cur != 0 && !vfs::mnt::is_sb_path(base) => base.to_vec(),
+        Some((ns, id, _)) if ns != u16::MAX && ns != cur => live(ns, id).unwrap_or_else(|| host_to_view(base)),
+        Some((ns, id, _)) if ns == cur => host_to_view_hint(base, id),
+        _ => host_to_view(base),
+    };
+    if gone { v.extend_from_slice(b" (deleted)"); }
+    v
+}
+
+/// A path of the caller's namespace below its root; one outside of it stays as it is.
+fn below_root(p: Vec<u8>) -> Vec<u8> {
+    match sched::current_root_arc().as_deref() {
+        Some(r) if r.len() > 1 && vfs::alias::under(&p, r) => if p.len() == r.len() { b"/".to_vec() } else { p[r.len()..].to_vec() },
+        _ => p,
+    }
+}
 
 /// [`host_to_view_hint`]; `at_base`: the result is an `*at()` / fchdir base (fd_abs_path), so an ns-0 hidden
 /// superblock path no alias names (a lazily detached tmpfs) stays the backing path, which still names that

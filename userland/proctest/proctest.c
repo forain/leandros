@@ -38,6 +38,7 @@
  *   proc_write_files     the files of /proc that take a write: value, right, fstatfs
  *   kernel_log           /dev/kmsg records, /proc/kmsg, syslog(2)       [root]
  *   dmesg_restrict       who may read the log at 0 and at 1             [root]
+ *   exe_name             /proc/<pid>/exe after a rename, a removal and through a bind mount
  *   zombie_name          an ended process keeps its name until it is waited for
  *   login_session        /proc/<pid>/loginuid and sessionid: set once per login,
  *                        a new id each time, kept by orphans, changed with
@@ -3124,6 +3125,84 @@ static void cred_dirfd_gen(void) {
     pass(n);
 }
 
+/* /proc/<pid>/exe follows the program's file: a rename of it or of its folder, a file moved over it, its removal; and names a
+ * program that was run through a bind mount by the name it was run by. */
+static int en_is(pid_t c, const char *want, char *got, size_t cap) {
+    char p[64];
+    snprintf(p, sizeof p, "/proc/%d/exe", (int)c);
+    ssize_t r = readlink(p, got, cap - 1);
+    got[r < 0 ? 0 : r] = 0;
+    return !strcmp(got, want);
+}
+static int en_copy(const char *to) {
+    int in = open("/proc/self/exe", O_RDONLY), out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0755), bad = in < 0 || out < 0;
+    char b[8192]; ssize_t r;
+    while (!bad && (r = read(in, b, sizeof b)) > 0) bad = write(out, b, r) != r;
+    if (in >= 0) close(in);
+    if (out >= 0) close(out);
+    return bad ? -1 : 0;
+}
+static pid_t en_run(const char *path) {
+    int s[2]; char b;
+    if (pipe2(s, O_CLOEXEC)) return -1;
+    pid_t c = fork();
+    if (c == 0) { execl(path, "exe-name", "--sleep", (char *)0); if (write(s[1], "x", 1) != 1) _exit(4); _exit(3); }
+    close(s[1]);
+    ssize_t r = read(s[0], &b, 1);   /* end of file: it runs */
+    close(s[0]);
+    if (c > 0 && r) { waitpid(c, NULL, 0); return -1; }
+    return c;
+}
+static void exe_name(const char *dir) {
+    const char *n = "exe_name";
+    char d[128], d2[140], a[160], b[160], want[200], got[4200], comm[32], p[64];
+    snprintf(d, sizeof d, "%s/pt-exe-%d", dir, (int)getpid());
+    snprintf(d2, sizeof d2, "%s-2", d);
+    if (mkdir(d, 0755) || !realpath(d, got) || strlen(got) >= sizeof d) { fail(n, "%s: %s", d, strerror(errno)); return; }
+    strcpy(d, got);   /* the folder may be reached over a symlink */
+    snprintf(d2, sizeof d2, "%s-2", d);
+    snprintf(a, sizeof a, "%s/one", d);
+    snprintf(b, sizeof b, "%s/two", d);
+    pid_t c = -1;
+    const char *step = "copy";
+    if (en_copy(a) || (step = "run", c = en_run(a)) < 0) { fail(n, "%s: %s", step, strerror(errno)); goto out; }
+    if (!en_is(c, a, got, sizeof got)) { step = "start"; strcpy(want, a); goto bad; }
+    if (rename(a, b)) { step = "rename"; goto err; }
+    if (!en_is(c, b, got, sizeof got)) { step = "rename"; strcpy(want, b); goto bad; }
+    snprintf(p, sizeof p, "/proc/%d/comm", (int)c);
+    if (proc_get(p, comm, sizeof comm) < 0 || strcmp(comm, "one\n")) { fail(n, "the thread name changed: '%s'", comm); goto out; }
+    if (rename(d, d2)) { step = "rename folder"; goto err; }
+    snprintf(want, sizeof want, "%s/two", d2);
+    if (!en_is(c, want, got, sizeof got)) { step = "rename folder"; goto bad; }
+    if (rename(d2, d) || en_copy(a) || rename(a, b)) { step = "replace"; goto err; }
+    snprintf(want, sizeof want, "%s (deleted)", b);
+    if (!en_is(c, want, got, sizeof got)) { step = "replace"; goto bad; }
+    kill(c, SIGKILL); waitpid(c, NULL, 0);
+    if ((c = en_run(b)) < 0 || unlink(b)) { step = "remove"; goto err; }
+    if (!en_is(c, want, got, sizeof got)) { step = "remove"; goto bad; }
+    if (geteuid() == 0) {
+        kill(c, SIGKILL); waitpid(c, NULL, 0); c = -1;
+        if (mkdir(d2, 0755) || en_copy(a) || mount(d, d2, NULL, MS_BIND, NULL)) { step = "bind"; goto err; }
+        snprintf(want, sizeof want, "%s/one", d2);
+        c = en_run(want);
+        int ok = c > 0 && en_is(c, want, got, sizeof got);
+        if (c > 0) { kill(c, SIGKILL); waitpid(c, NULL, 0); }
+        c = -1;
+        umount(d2);
+        if (!ok) { step = "bind"; goto bad; }
+    }
+    pass(n);
+    goto out;
+err:
+    fail(n, "%s: %s", step, strerror(errno));
+    goto out;
+bad:
+    fail(n, "%s: '%.120s', want '%s'", step, got, want);
+out:
+    if (c > 0) { kill(c, SIGKILL); waitpid(c, NULL, 0); }
+    unlink(a); unlink(b); rmdir(d); rmdir(d2);
+}
+
 /* exec of a set-user-ID-root image from a dumpable uid-1000 process: the owner goes 1000 -> 0 (secure exec, not dumpable). */
 static void cred_dirfd_exec(void) {
     const char *n = "cred_dirfd_exec";
@@ -3398,6 +3477,7 @@ int main(int argc, char **argv) {
     pid_miss_then_live();
     zombie();
     zombie_name();
+    for (int i = 0; i < ndirs; i++) exe_name(dirs[i]);
     fd_link_dirs();
     for (int i = 0; i < ndirs; i++) deleted_fd(dirs[i]);
     for (int i = 0; i < ndirs; i++) fd_reopen_romount(dirs[i]);

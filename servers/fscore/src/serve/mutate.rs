@@ -505,6 +505,7 @@ impl Serve {
                 });
                 r?;
                 self.files_deleted(full);
+                if !rmdir && self.text_runs(&child) { self.text_moved(full, None, false); }
                 Ok(0)
             })(),
             VFS_RENAME => (|| {
@@ -576,6 +577,10 @@ impl Serve {
                 if let Some(d) = &dst { self.drop_inode(d.ino); }
                 r?;
                 if !ex && dst.is_some() { self.files_deleted(nf); }
+                if !ex && dst.as_ref().map_or(false, |d| self.text_runs(d)) { self.text_moved(nf, None, false); }
+                if sdir || self.text_runs(&src) || (ex && dst.as_ref().map_or(false, |d| d.v.attr.is_dir() || self.text_runs(d))) {
+                    self.text_moved(of, Some(nf), ex);
+                }
                 self.files_renamed(of, nf, ex, sdir || (ex && dst.as_ref().map_or(false, |d| d.v.attr.is_dir())));
                 // Descriptors of devices are not files of this table.
                 let other = dst.as_ref().filter(|_| ex);
@@ -811,6 +816,14 @@ impl Serve {
             if let Some(v) = moved(&f.path, old, new) { f.path = v; }
             else if exchange { if let Some(v) = moved(&f.path, new, old) { f.path = v; } }
         });
+    }
+
+    /// Is `n` a running program?
+    fn text_runs(&self, n: &Node) -> bool { crate::textbusy::busy(self.text_key_of(n.ino, n.v.attr.gen)) }
+    fn text_moved(&self, old: &[u8], new: Option<&[u8]>, exchange: bool) {
+        let Some(f) = crate::textbusy::MOVED.get() else { return };
+        let (old, new) = (normalize(old), new.map(normalize));
+        f(&old, new.as_deref(), exchange);
     }
 
     /// `path` was removed: descriptors opened by it read as `<path> (deleted)`.

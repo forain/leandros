@@ -6306,16 +6306,25 @@ pub fn exec_image_swap(mut image: ExecImage) -> ExecImage {
     image
 }
 
-struct ExePaths {
-    /// The path, the mount it was run from (the VFS's `MntRec`), and the (st_dev, st_ino) of the file, when exec knew it,
-    /// and the hold on the file.
-    map: alloc::collections::BTreeMap<Pid, (alloc::boxed::Box<[u8]>, Option<ExeMnt>, Option<(u64, u64)>, Option<ExeText>)>,
+#[derive(Clone)]
+struct ExeRec {
+    /// The path it was run by.
+    path: alloc::boxed::Box<[u8]>,
+    /// Its path after a rename, or with " (deleted)" behind it ([`exe_moved`]).
+    now: Option<alloc::boxed::Box<[u8]>>,
+    /// The mount it was run from (the VFS's `MntRec`).
+    mnt: Option<ExeMnt>,
+    /// The (st_dev, st_ino) of the file, when exec knew it.
+    id: Option<(u64, u64)>,
+    /// Only for its clones and its drop: the hold on the file.
+    _text: Option<ExeText>,
 }
+struct ExePaths { map: alloc::collections::BTreeMap<Pid, ExeRec> }
 impl ExePaths {
     #[inline]
     fn get(&self, tgid: Pid) -> Option<&[u8]> {
         if tgid == 0 { return None; }
-        self.map.get(&tgid).map(|b| &b.0[..])
+        self.map.get(&tgid).map(|b| &b.path[..])
     }
 }
 /// Diagnostics read this with `try_lock` from IRQ context. Path buffers are
@@ -6339,18 +6348,63 @@ fn set_exe_path_as(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>, id: Option<(u64
     let path: alloc::boxed::Box<[u8]> = bytes[..n].into();
     // Last, so that nothing sleeps while only this frame has it.
     let text = if exec { RUN_QUEUE.lock().find_pid_mut(current_pid()).and_then(|t| t.exec_text[EXEC_PROGRAM].take()) } else { None };
-    let old = EXE_PATHS.lock().map.insert(tgid, (path, mnt, id, text));
+    let old = EXE_PATHS.lock().map.insert(tgid, ExeRec { path, now: None, mnt, id, _text: text });
     drop(old);
 }
 
-/// [`exe_path`], the mount the program was run from, and its (st_dev, st_ino): `/proc/<pid>/exe` names it on
-/// that mount. All are of the same program, whatever the process executes meanwhile.
-pub fn exe_path_of(tgid: Pid, out: &mut [u8]) -> Option<(usize, Option<ExeMnt>, Option<(u64, u64)>)> {
+/// The path the program of `tgid` has now ([`exe_path`] is the one it was run by), the mount it was run from, its
+/// (st_dev, st_ino), and whether it was moved or removed since: `/proc/<pid>/exe` names it on that mount. All are of the
+/// same program, whatever the process executes meanwhile.
+pub fn exe_path_of(tgid: Pid, out: &mut [u8]) -> Option<(usize, Option<ExeMnt>, Option<(u64, u64)>, bool)> {
     let t = EXE_PATHS.lock();
-    let (p, m, id, _) = t.map.get(&tgid).filter(|_| tgid != 0)?;
+    let e = t.map.get(&tgid).filter(|_| tgid != 0)?;
+    let p = e.now.as_ref().unwrap_or(&e.path);
     let n = p.len().min(out.len());
     out[..n].copy_from_slice(&p[..n]);
-    Some((n, *m, *id))
+    Some((n, e.mnt, e.id, e.now.is_some()))
+}
+
+/// The file or directory `old` got the name `new` (`exchange`: and the other way round), or was removed (None). Programs
+/// that run from there follow. Process context, no locks held. Out of memory: the old name stays.
+pub fn exe_moved(old: &[u8], new: Option<&[u8]>, exchange: bool) {
+    // The parts of the new path of a program with path `p`.
+    fn to<'a>(p: &'a [u8], old: &[u8], new: Option<&'a [u8]>) -> Option<(&'a [u8], &'a [u8])> {
+        let rest = p.strip_prefix(old)?;
+        match new {
+            Some(n) if rest.is_empty() || rest[0] == b'/' => Some((n, rest)),
+            None if rest.is_empty() => Some((p, b" (deleted)")),
+            _ => None,
+        }
+    }
+    let find = |p: &'_ [u8], out: &mut alloc::vec::Vec<u8>| -> Option<usize> {
+        let (a, b) = to(p, old, new).or_else(|| if exchange { to(p, new?, Some(old)) } else { None })?;
+        let n = (a.len() + b.len()).min(EXE_PATH_MAX);
+        if out.capacity() >= n { out.clear(); out.extend(a.iter().chain(b).take(n)); }
+        Some(n)
+    };
+    let mut from = 0;
+    let mut room = alloc::vec::Vec::new();
+    loop {
+        // Memory is taken and given back with the table unlocked.
+        let mut spent = None;
+        let hit = EXE_PATHS.lock().map.range_mut(from..).find_map(|(&g, e)| {
+            let n = find(e.now.as_ref().unwrap_or(&e.path), &mut room)?;
+            if room.capacity() != n || n == 0 { return Some((g, n, false)); }
+            spent = e.now.replace(core::mem::take(&mut room).into_boxed_slice());
+            Some((g, n, true))
+        });
+        drop(spent);
+        match hit {
+            None => return,
+            Some((g, _, true)) | Some((g, 0, _)) => from = g + 1,
+            Some((g, n, false)) => {
+                from = g;
+                room = alloc::vec::Vec::new();
+                if room.try_reserve_exact(n).is_err() { return; }
+                if room.capacity() != n { from = g + 1; }
+            }
+        }
+    }
 }
 
 /// Copy `tgid`'s executable path into `out`; returns its length, or None if
