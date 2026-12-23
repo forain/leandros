@@ -112,7 +112,10 @@ impl FuseFs {
         let c = kenv::cred_of(pid);
         Cx { pid, fsuid: c.euid, fsgid: c.egid, ..Cx::default() }
     }
-    fn cr(cx: &Cx) -> Cr { Cr { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid } }
+    /// The pid the daemon is told: the calling task's when the ids are those of a stacking mount (Linux: `override_creds` does
+    /// not change `current`).
+    fn pid_of(cx: &Cx) -> u32 { if cx.pid >= fscore::types::CX_STACK_PID { kenv::current_pid() } else { cx.pid } }
+    fn cr(cx: &Cx) -> Cr { Cr { uid: cx.fsuid, gid: cx.fsgid, pid: Self::pid_of(cx) } }
 
     fn call(&self, op: u32, nodeid: u64, cr: &Cr, parts: &[&[u8]]) -> R<Vec<u8>> {
         let u = self.tr.push(op, nodeid, cr, parts).map_err(eno)?;
@@ -458,7 +461,7 @@ impl InodeOps for FuseFs {
                     }
                 };
                 // The handle belongs to this open: returned directly, never parked by node id.
-                self.st.lock().handles.entry((e.ino.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid, dir: false, noop: false, oflags: fl, wr: flags & O_ACCMODE != 0, since: self.pc.maps.get(e.ino).err.sample() });
+                self.st.lock().handles.entry((e.ino.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: Self::pid_of(cx), dir: false, noop: false, oflags: fl, wr: flags & O_ACCMODE != 0, since: self.pc.maps.get(e.ino).err.sample() });
                 if fl & 3 == 0 { self.pc_drop_all(e.ino); }
                 Ok((e, Some((Fh(fh), open_flags(fl, self.init().flags2 & px::F2_DIRECT_IO_ALLOW_MMAP != 0)))))
             }
@@ -580,7 +583,7 @@ impl FuseFs {
             }
         };
         let since = if isdir { 0 } else { self.pc.maps.get(ino).err.sample() };
-        self.st.lock().handles.entry((ino.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid, dir: isdir, noop, oflags: fl, wr: !isdir && flags & O_ACCMODE != 0, since });
+        self.st.lock().handles.entry((ino.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: Self::pid_of(cx), dir: isdir, noop, oflags: fl, wr: !isdir && flags & O_ACCMODE != 0, since });
         // Linux fuse_finish_open: an open without KEEP_CACHE drops the cached pages (dirty ones are
         // written first); an atomic O_TRUNC open leaves an empty file.
         if !isdir && !noop && fl & 3 == 0 { self.pc_drop_all(ino); }

@@ -9,7 +9,7 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use fscore::stack::{Layer, NotifyFn, ReadFn, RealFn, RealTarget};
+use fscore::stack::{Layer, NotifyFn, ReadFn, RealFn, RealTarget, RunAs};
 use fscore::*;
 use kmod_fs::abi::{sys_fsk, KLayer, KOvlStage, KRealTarget, KSb, KRT_INO};
 use kmod_fs::{shim, ModFs};
@@ -45,6 +45,7 @@ fn import(token: u64, idx: u32, seen: &mut Vec<(usize, Arc<dyn Fs>)>) -> R<Layer
         if r < 0 { Err(Errno(-r as i32)) } else { Ok(r as usize) }
     });
     let c3 = ctx.clone();
+    let c4 = ctx.clone();
     let c2 = ctx;
     let notify: NotifyFn = Arc::new(move |i, n| match n {
         Some(n) => nt(c2.0, i, n.as_ptr(), n.len(), 1),
@@ -59,7 +60,14 @@ fn import(token: u64, idx: u32, seen: &mut Vec<(usize, Arc<dyn Fs>)>) -> R<Layer
         })),
         _ => None,
     };
-    Ok(Layer { fs, root: Ino(k.root), read: Some(read), port: k.port, notify: Some(notify), real })
+    // Likewise `run_as`. The closure crosses as a thin pointer to its fat one; the kernel calls it before `ra` returns.
+    extern "C" fn tramp(p: usize) { let f = unsafe { &mut *(p as *mut &mut dyn FnMut()) }; f() }
+    let has_run = k.size as usize >= core::mem::offset_of!(KLayer, run_always) + core::mem::size_of::<u32>();
+    let run_as = match k.run_as {
+        Some(ra) if has_run => Some(RunAs { run: Arc::new(move |mut f: &mut dyn FnMut()| ra(c4.0, tramp, &mut f as *mut &mut dyn FnMut() as usize)), always: k.run_always != 0 }),
+        _ => None,
+    };
+    Ok(Layer { fs, root: Ino(k.root), read: Some(read), port: k.port, notify: Some(notify), real, run_as })
 }
 
 impl FsType for OvlType {

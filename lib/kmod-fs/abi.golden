@@ -224,7 +224,7 @@ KChrFd size 16
 KChrFd.open_id 0
 KChrFd._pad 4
 KChrFd.ctx 8
-KLayer size 80
+KLayer size 96
 KLayer.size 0
 KLayer.port 4
 KLayer.ops 8
@@ -236,6 +236,8 @@ KLayer.read 48
 KLayer.notify 56
 KLayer.release 64
 KLayer.real 72
+KLayer.run_as 80
+KLayer.run_always 88
 KOvlStage size 192
 KOvlStage.size 0
 KOvlStage.nlayers 4

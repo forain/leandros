@@ -69,6 +69,12 @@ impl F2fsFs {
     }
 }
 
+/// A stacking mount creates with its caller's fsuid and fsgid and the mounter's other rights: there `Cx` has the ids and the
+/// pid names the rights (Linux `ovl_setup_cred_for_create`).
+fn create_ids(ms: &mut MountState, cx: &Cx) {
+    if cx.pid >= fscore::types::CX_STACK_PID { ms.cred.euid = cx.fsuid; ms.cred.egid = cx.fsgid; }
+}
+
 fn i32_of(i: Ino) -> R<u32> { if i.0 == 0 || i.0 > u32::MAX as u64 { Err(X_ESTALE) } else { Ok(i.0 as u32) } }
 /// An old-style negative errno.
 fn eneg(e: i32) -> E { Errno(-e) }
@@ -513,6 +519,7 @@ impl fscore::InodeOps for F2fsFs {
     fn create_x(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<(Entry, PostAttrs)> {
         let d = i32_of(dir)?;
         self.wr(cx.pid, |ms| {
+            create_ids(ms, cx);
             let ino = mk_node(ms, d, name, &n, mode)?;
             let e = entry_of(ms, ino)?;
             Ok((e, PostAttrs { dir: attr_of(ms, d).ok(), ..PostAttrs::NONE }))
@@ -527,6 +534,7 @@ impl fscore::InodeOps for F2fsFs {
         let fl = (flags & !(O_CREAT as u32 | O_EXCL as u32)) as u64;
         let pid = cx.pid;
         let (e, slot, pa) = self.wr(pid, |ms| {
+            create_ids(ms, cx);
             let ino = mk_node(ms, d, name, &NewNode::Reg, mode)?;
             let e = entry_of(ms, ino)?;
             let slot = open_slot(ms, ino, fl, None, false)?;

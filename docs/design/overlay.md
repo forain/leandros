@@ -95,14 +95,25 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
 
 ## Write side (lane ovl2)
 
-* Mutations are serialised by `OvlFs::mu`; every layer operation uses the mounter's `Cx` (`VfsFs` layers: the
-  mounter's credential registered for the pseudo-pid). Overlay inode numbers are stable across copy-up (`Node.stack`
-  is rewritten, `dents` maps (dir, name) to the node already handed out); the caller's fsuid/fsgid own new objects
-  (chown after create when it differs from the mounter).
+* Mutations are serialised by `OvlFs::mu`; wherever a layer's file system asks who is calling, it gets the mounter's
+  credential as it was at mount time (Linux `ovl_override_creds`). It is registered under a pseudo-pid
+  (`vfs::ovl::register`) that is the pid of the mounter's
+  `Cx`; a file system that asks `cred_of(cx.pid)` (f2fs) gets it whatever became of the mounter's process. Calls without a
+  `Cx` run inside `Layer::run_as` where the file system may look at the calling task: xattr changes and reflinks on every
+  layer, all of them on FUSE (whose daemon sees the mounter's ids and the caller's pid). Reads, readdir and fsync of the other
+  file systems ask nobody and run without the switch. A pseudo-pid whose mount is gone counts as nobody, never as root.
+* The credential a thread borrows (`vfs::ovl::enter`, also the kernel's exec open) is kept in the thread's own scheduler slot
+  (`sched::fsctx::borrow_cred`) and goes with the task when the slot is emptied. It must not be keyed by the tid: a thread
+  killed while it sleeps in a layer never unwinds, and the next task with its number would inherit the rights.
+* A copy-up that cannot give the copy its owner fails with EPERM instead of leaving the file to the mounter.
+* Tests: ovltest groups `_K_` (mounter exited, its pid reused by an unprivileged process; a mounter without CAP_CHOWN) and
+  `_F_` (FUSE lower layer: ids and pid the daemon sees; a thread killed in a read, its tid reused). Overlay inode numbers are stable across copy-up (`Node.stack`
+  is rewritten, `dents` maps (dir, name) to the node already handed out); the caller's fsuid/fsgid own new objects:
+  they are created with these ids and the mounter's other rights, so the mounter needs no CAP_CHOWN for it.
 * Copy-up (`write.rs`): parent chain first, object built in `<workdir>/work/#<seq>` (regular: data via the reflink
   `RemapOps::remap_range` when the layers share the upper fs, else 128 KiB read/write chunks with all-zero chunks
   skipped so holes stay holes; dir 0700; symlink; fifo/sock/chr/blk), xattrs copied minus `*.overlay.*`, then
-  chown, chmod, utimes, and one `rename` into the upper dir. A crash leaves only `#<seq>` scrap in the workdir; it is
+  chmod, chown (chmod again for setid bits), utimes, and one `rename` into the upper dir. A crash leaves only `#<seq>` scrap in the workdir; it is
   removed (recursively) at the next mount. Triggers: write open (not O_TRUNC data), truncate, chmod/chown/utimes,
   set/removexattr, link source, rename source, parents of every create/unlink.
 * Whiteouts are chr 0:0 nodes built in the workdir and renamed over the upper entry (atomic). `mkdir` over a whiteout
