@@ -844,7 +844,7 @@ pub fn clone_thread(
                     affinity = t.affinity;
                     let cp = if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
                         leader.address_space.as_ref()
-                            .and_then(|a| a.virt_to_phys(ctid))
+                            .and_then(|a| a.writable_phys(ctid))
                     } else {
                         None
                     };
@@ -853,7 +853,7 @@ pub fn clone_thread(
                     // so a None here means a bad pointer, not a lazy page.
                     let pp = if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
                         leader.address_space.as_ref()
-                            .and_then(|a| a.virt_to_phys(ptid))
+                            .and_then(|a| a.writable_phys(ptid))
                     } else {
                         None
                     };

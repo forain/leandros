@@ -3543,10 +3543,25 @@ impl AddressSpace {
     /// The store goes through the HHDM, not the user mapping, so it ignores
     /// the PTE's write protection: a page still shared copy-on-write with a
     /// fork sibling is unshared first, or the sibling would see the write.
-    pub fn write_user_buf(&mut self, user_va: usize, src: &[u8]) -> bool {
+    /// False, as the user's own store would fault: a page of the range is not
+    /// mapped or may not be written.
+    pub fn write_user_buf(&mut self, user_va: usize, src: &[u8]) -> bool { self.write_buf(user_va, src, false) }
+
+    /// [`write_user_buf`](Self::write_user_buf) that also fills memory the user may not write: for setting up an address
+    /// space nobody runs in yet (the sigreturn trampoline).
+    pub fn write_setup_buf(&mut self, user_va: usize, src: &[u8]) -> bool { self.write_buf(user_va, src, true) }
+
+    /// Where a kernel store to the word at `va` lands, if the user may write there and the page is present.
+    pub fn writable_phys(&self, va: usize) -> Option<usize> {
+        self.find(va).filter(|r| r.flags.contains(PageFlags::WRITABLE))?;
+        self.virt_to_phys(va)
+    }
+
+    fn write_buf(&mut self, user_va: usize, src: &[u8], setup: bool) -> bool {
         let mut offset = 0;
         while offset < src.len() {
             let va = user_va + offset;
+            if !setup && !self.find(va).map_or(false, |r| r.flags.contains(PageFlags::WRITABLE)) { return false; }
             // A never-touched anonymous page (demand-zero .bss, heap, stack)
             // is a valid destination: populate it as the user's own store
             // would. Safe under this lock (`prefault_range` does the same).
@@ -3559,7 +3574,7 @@ impl AddressSpace {
             if !self.unshare_cow_page(va, false) { return false; }
             // Never store into a page-cache frame through a mapping that may
             // not write it: the frame is every other mapper's file data too.
-            if self.is_shared_readonly_file_page(va) { return false; }
+            if setup && self.is_shared_readonly_file_page(va) { return false; }
             // A store through the HHDM bypasses the read-only PTE of a clean
             // file page: account it as written, as the user's store would.
             // If it cannot become writable (ENOSPC, a sleeping page_mkwrite the
@@ -3609,6 +3624,13 @@ impl AddressSpace {
             if r.start >= addr && r.end <= end && r.start < r.end { r.map_flags |= MAP_NOMAYWRITE; }
         }
         true
+    }
+
+    /// Is there a shared mapping of the object (page-cache key `key` or shared-memory object `vmo`, 0: none) that is
+    /// writable or that mprotect may make writable?
+    pub fn maps_maywrite(&self, key: u64, vmo: u64) -> bool {
+        self.regions.iter().flatten().any(|r| r.map_flags & MAP_SHARED != 0 && r.map_flags & MAP_NOMAYWRITE == 0
+            && ((vmo != 0 && r.vmo == vmo) || (key != 0 && r.vmo == 0 && is_file_backed(r.file_cap) && file_key(r.file_cap) == key)))
     }
 
     /// Does any VMA overlapping `[addr, addr+len)` carry [`MAP_NOMAYWRITE`]?
