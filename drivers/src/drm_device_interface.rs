@@ -2778,6 +2778,17 @@ pub fn out_fence_flush() {
 // loses the RUN_QUEUE race.
 const FENCE_POLL_INDEX: u32 = 0xF00D;
 static FENCE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+/// A task that is counted in one of the counts of sleepers. Only for waits that a signal ends: a killed one leaves by itself, or it
+/// would be counted, and every completed fence would send a wake-up, for ever.
+struct Sleeper(&'static AtomicUsize, #[allow(dead_code)] sched::ksync::MustFinish);
+impl Sleeper {
+    fn new(n: &'static AtomicUsize) -> Self {
+        let stay = sched::ksync::must_finish();
+        n.fetch_add(1, Ordering::Relaxed);
+        Sleeper(n, stay)
+    }
+}
+impl Drop for Sleeper { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); } }
 static FENCE_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// `virtio_gpu`'s fence-event hook: runs from `ctrlq_tick` after a reap retired
@@ -5304,7 +5315,7 @@ pub fn wait_fences(ids: &[u64], deadline_ns: u64) -> Result<(), DriverError> {
     sa::FENCE_SPIN_NS.fetch_add(spun, Ordering::Relaxed);
     sa::FENCE_SPIN_MAX_NS.fetch_max(spun, Ordering::Relaxed);
     let ext = ids.iter().any(|&f| f & crate::gpu_uapi::EXT_FENCE != 0);
-    SYNCOBJ_WAITERS.fetch_add(1, Ordering::Relaxed);
+    let sleeper = Sleeper::new(&SYNCOBJ_WAITERS);
     let r = loop {
         if !pending(ids) { break Ok(()); }
         if sched::monotonic_ns() >= deadline_ns { break Err(DriverError::Busy); }
@@ -5316,7 +5327,7 @@ pub fn wait_fences(ids: &[u64], deadline_ns: u64) -> Result<(), DriverError> {
         }
         sched::block_on_poll_commit();
     };
-    SYNCOBJ_WAITERS.fetch_sub(1, Ordering::Relaxed);
+    drop(sleeper);
     let t1 = sched::monotonic_ns();
     sa::FENCE_SLEEP_NS.fetch_add(t1.saturating_sub(t_park), Ordering::Relaxed);
     fence_wait_note(t1.saturating_sub(t0), true);
@@ -6106,10 +6117,10 @@ fn v3d_cpu_user_read(p: u64, buf: &mut [u8]) -> bool {
 /// pending, or the process is stopped or ends, and the submit must give up.
 pub fn v3d_queue_wait(deadline: u64) -> bool {
     if sched::has_deliverable_signal() || must_leave() { return true; }
-    SYNCOBJ_WAITERS.fetch_add(1, Ordering::Relaxed);
+    let sleeper = Sleeper::new(&SYNCOBJ_WAITERS);
     syncobj_park(deadline);
     sched::block_on_poll_commit();
-    SYNCOBJ_WAITERS.fetch_sub(1, Ordering::Relaxed);
+    drop(sleeper);
     sched::has_deliverable_signal() || must_leave()
 }
 
@@ -8678,6 +8689,7 @@ impl DrmDeviceInterface {
         if crtc > 2 || (crtc > 0 && !vbl_extra_ok(crtc)) { return Err(DriverError::InvalidParameter); }
         WAIT_VBLANKS.fetch_add(1, Ordering::Relaxed);
         use crate::drm_vblank as vbl;
+        let _stay = sched::ksync::must_finish(); // the reference is given back below
         vbl::get(crtc)?;
         let (cur, _) = vbl::now(crtc);
         let mut target = if v.typ & RELATIVE != 0 { cur.wrapping_add(v.seq) } else { v.seq };
@@ -11925,7 +11937,7 @@ impl DrmDeviceInterface {
 
         let dl = sched::monotonic_ns().saturating_add(15_000_000_000);
         let tag = sched::poll_tag(sched::poll_class::DRM, FENCE_POLL_INDEX);
-        FENCE_WAITERS.fetch_add(1, Ordering::Relaxed);
+        let sleeper = Sleeper::new(&FENCE_WAITERS);
         let outcome = loop {
             if sched::monotonic_ns() >= dl { break Err(DriverError::Busy); }
             if sched::has_deliverable_signal() { break Err(DriverError::Errno(4)); }
@@ -11941,7 +11953,7 @@ impl DrmDeviceInterface {
             }
             sched::block_on_poll_commit();
         };
-        FENCE_WAITERS.fetch_sub(1, Ordering::Relaxed);
+        drop(sleeper);
         outcome
     }
 
@@ -12098,7 +12110,7 @@ impl DrmDeviceInterface {
 
         let t_wait0 = sched::monotonic_ns();
         let mut waited = false;
-        SYNCOBJ_WAITERS.fetch_add(1, Ordering::Relaxed);
+        let sleeper = Sleeper::new(&SYNCOBJ_WAITERS);
         let outcome = loop {
             let (r, ext) = syncobj_probe(&handles, pts, open_id, flags);
             match r {
@@ -12128,7 +12140,7 @@ impl DrmDeviceInterface {
             }
             sched::block_on_poll_commit();
         };
-        SYNCOBJ_WAITERS.fetch_sub(1, Ordering::Relaxed);
+        drop(sleeper);
         if waited { fence_wait_note(sched::monotonic_ns().saturating_sub(t_wait0), true); }
 
         let first = outcome?;
@@ -12826,7 +12838,7 @@ impl DrmDeviceInterface {
         // is a task parked on exactly the fence it retires. A separate counter
         // would mean a retirement that woke syncobj waiters and left BO waiters
         // asleep until the next tick.
-        SYNCOBJ_WAITERS.fetch_add(1, Ordering::Relaxed);
+        let sleeper = Sleeper::new(&SYNCOBJ_WAITERS);
         let outcome = loop {
             if v3d_fence_done(fence) { break Ok(()); }
             let dl = match deadline {
@@ -12846,7 +12858,7 @@ impl DrmDeviceInterface {
             }
             sched::block_on_poll_commit();
         };
-        SYNCOBJ_WAITERS.fetch_sub(1, Ordering::Relaxed);
+        drop(sleeper);
 
         // Decrement the caller's timeout by however long this actually took.
         // Upstream does this on EVERY exit including the error ones, which is

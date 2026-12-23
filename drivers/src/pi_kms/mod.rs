@@ -157,13 +157,15 @@ struct Prim { obj: u32, phys: u64, pitch: u32, w: u32, h: u32 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 type Guard = spin::MutexGuard<'static, Option<State>>;
 static QUEUING: AtomicBool = AtomicBool::new(false);
-struct QueueTurn;
+/// The next caller waits for its end, which comes by itself (`LATCH_TIMEOUT_NS`): also when the process is killed.
+struct QueueTurn(#[allow(dead_code)] sched::ksync::MustFinish);
 impl QueueTurn {
     fn take() -> QueueTurn {
+        let stay = sched::ksync::must_finish();
         while QUEUING.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             sched::kthread::sleep_ns(500_000);
         }
-        QueueTurn
+        QueueTurn(stay)
     }
 }
 impl Drop for QueueTurn { fn drop(&mut self) { QUEUING.store(false, Ordering::Release); } }

@@ -259,6 +259,7 @@ extern "C" fn fire(ctx: usize) {
 /// EBUSY after `timeout_ns`, EINTR on a signal.
 pub fn wait(c: usize, target: u32, timeout_ns: u64) -> Result<(u32, u64), DriverError> {
     let deadline = sched::monotonic_ns().saturating_add(timeout_ns);
+    let _stay = sched::ksync::must_finish(); // counted while it waits; a kill ends the wait
     WAITERS[c].fetch_add(1, Ordering::AcqRel);
     let r = loop {
         let (cur, ts) = now(c);
