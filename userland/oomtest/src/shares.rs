@@ -1,4 +1,4 @@
-//! `oomtest shares offsets|pipes|ptys|ports|locks|socks|tmpfs`: tables that all users have in common. One user takes its share and is
+//! `oomtest shares offsets|pipes|ptys|ports|epoll|locks|socks|tmpfs`: tables that all users have in common. One user takes its share and is
 //! refused with the right errno; another user and root still get a place; when the first one's processes are killed (or its files
 //! removed) it can take places again. `offsets`: thousands of open tmpfs files, and each still shares its offset with its dup.
 //! Run as root.
@@ -190,6 +190,37 @@ fn take_port(_: u32) -> Result<(), i32> {
     if unsafe { syscall(514) } > 0 { Ok(()) } else { Err(err()) }
 }
 
+const WATCHES: &str = "/proc/sys/fs/epoll/max_user_watches";
+/// Registers another eventfd with this process's epoll instance.
+fn take_watch(n: u32) -> Result<(), i32> {
+    extern "C" {
+        fn epoll_create1(flags: i32) -> i32;
+        fn epoll_ctl(ep: i32, op: i32, fd: i32, ev: *mut u8) -> i32;
+        fn eventfd(v: u32, flags: i32) -> i32;
+    }
+    static EP: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    let ep = *EP.get_or_init(|| unsafe { epoll_create1(0) });
+    let ctl = |op, fd| {
+        let mut ev = [0u32; 4];
+        if unsafe { epoll_ctl(ep, op, fd, ev.as_mut_ptr().cast()) } == 0 { Ok(()) } else { Err(err()) }
+    };
+    let add = || { let fd = unsafe { eventfd(0, 0) }; if fd < 0 { Err(err()) } else { ctl(1, fd).map(|_| fd) } };
+    let fd = add()?;
+    // The place of one that is removed, or whose file is closed, is used again.
+    match n % 10 {
+        0 => { ctl(2, fd)?; ctl(1, fd) }
+        1 => { unsafe { close(fd); } add().map(|_| ()) }
+        _ => Ok(()),
+    }
+}
+fn watches() -> Result<String, String> {
+    let old = std::fs::read_to_string(WATCHES).map_err(|e| format!("{WATCHES}: {e}"))?;
+    std::fs::write(WATCHES, "3000").map_err(|e| format!("{WATCHES}: {e}"))?;
+    let r = share(take_watch, 1000, 3000..=3000, ENOSPC, none, || ());
+    std::fs::write(WATCHES, old.trim()).map_err(|e| format!("{WATCHES}: {e}"))?;
+    r
+}
+
 fn open_dir(d: &str) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::remove_dir_all(d);
@@ -236,12 +267,13 @@ pub fn run(what: &str) -> i32 {
         "pipes" => share(take_pipe, 4000, 1024..=32768, ENFILE, none, || ()),
         "ptys" => share(take_pty, 400, 1024..=1024, ENOSPC, none, || ()),
         "ports" => share(take_port, 300, 1024..=1024, ENOMEM, none, || ()),
+        "epoll" => watches(),
         "locks" => std::fs::write(LOCKED, b"").map_err(|e| e.to_string())
             .and_then(|_| { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(LOCKED, PermissionsExt::from_mode(0o666)).map_err(|e| e.to_string()) })
             .and_then(|_| share(take_lock, 6000, 16384..=16384, ENOLCK, convert_lock, || ())),
         "socks" => open_dir(SOCKS).and_then(|_| share(take_sock, 5000, 4096..=4096, ENOSPC, none, || empty(SOCKS))),
         "tmpfs" => open_dir(FILES).and_then(|_| share(take_file, 25000, 20480..=20480, ENOSPC, nameless, || empty(FILES))),
-        _ => Err("offsets, pipes, ptys, ports, locks, socks or tmpfs".into()),
+        _ => Err("offsets, pipes, ptys, ports, epoll, locks, socks or tmpfs".into()),
     };
     for d in [SOCKS, FILES] { let _ = std::fs::remove_dir_all(d); }
     let _ = std::fs::remove_file(LOCKED);

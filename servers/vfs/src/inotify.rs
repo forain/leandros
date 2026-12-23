@@ -52,12 +52,15 @@ static EV_OVERFLOW: AtomicUsize = AtomicUsize::new(0);
 /// Safety cap on live instances in the whole system.
 const MAX_INSTANCES: usize = 8192;
 
-/// 0 = max_queued_events, 1 = max_user_instances, 2 = max_user_watches.
+/// Index of fs/epoll/max_user_watches, which is kept with the inotify limits.
+pub const EPOLL: usize = 8;
+/// 0 = max_queued_events, 1 = max_user_instances, 2 = max_user_watches, [`EPOLL`].
 pub fn limit_get(k: usize) -> usize {
-    match k { 3 => EV_QUEUED.load(Relaxed), 4 => EV_COALESCED.load(Relaxed), 5 => EV_OVERFLOW.load(Relaxed),
+    match k { EPOLL => crate::epoll_max_user_watches(), 3 => EV_QUEUED.load(Relaxed), 4 => EV_COALESCED.load(Relaxed), 5 => EV_OVERFLOW.load(Relaxed),
         6 => STATE.lock().insts.len(), 7 => STATE.lock().nwatches, 0 => MAX_QUEUED.load(Relaxed), 1 => MAX_USER_INST.load(Relaxed), _ => MAX_USER_WATCH.load(Relaxed) }
 }
 pub fn limit_set(k: usize, v: usize) -> Result<(), i32> {
+    if k == EPOLL && v <= i32::MAX as usize { crate::EPOLL_MAX.store(v, Relaxed); return Ok(()); } // 0 is allowed
     if k > 2 || v == 0 || v > i32::MAX as usize { return Err(-22); }
     match k { 0 => MAX_QUEUED.store(v, Relaxed), 1 => MAX_USER_INST.store(v, Relaxed), _ => MAX_USER_WATCH.store(v, Relaxed) }
     Ok(())

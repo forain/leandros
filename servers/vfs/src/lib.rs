@@ -4324,6 +4324,7 @@ pub fn proc_sys_files() -> alloc::vec::Vec<(alloc::string::String, bool)> {
         v.push(alloc::format!("sys/fs/inotify/{}", n));
     }
     for (n, _) in xattr::PROTECTED_NAMES { v.push(alloc::format!("sys/fs/{}", n)); }
+    v.push(alloc::string::String::from("sys/fs/epoll/max_user_watches"));
     for c in sched::ns::NETCTL.iter() { if !c.path.is_empty() { v.push(alloc::format!("sys/net/{}", c.path)); } }
     for f in ["sys/kernel/hostname", "sys/kernel/domainname"].iter().chain(PROC_SYS_GEN.iter()) { v.push(alloc::string::String::from(*f)); }
     // The fixed ones; a RAMFS entry of a file made above is its old placeholder.
@@ -17439,8 +17440,21 @@ fn gen_proc_drm_hold(pid: u32, write: bool) -> Option<VnodeKind> {
     snap_writable(pid, b"/tmp/.proc_drmhold", SnapSet::DrmHold, data)
 }
 
-/// `/proc/sys/fs/inotify/<name>` -> limit index.
+/// `/proc/sys/fs/epoll/max_user_watches`; `usize::MAX`: nobody has set it.
+static EPOLL_MAX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+/// What the slot of a registration costs at most: twice its size, because the vector it is in grows by doubling.
+pub const EPOLL_ITEM: usize = 128;
+/// Slots for epoll registrations one user may have. Until it is set: what fits in 4 % of RAM, as on Linux.
+pub fn epoll_max_user_watches() -> usize {
+    match EPOLL_MAX.load(core::sync::atomic::Ordering::Relaxed) {
+        usize::MAX => (mm::buddy::total_pages() / 25 * mm::buddy::PAGE_SIZE / EPOLL_ITEM).min(i32::MAX as usize),
+        n => n,
+    }
+}
+
+/// `/proc/sys/fs/inotify/<name>`, `/proc/sys/fs/epoll/max_user_watches` -> limit index.
 fn inotify_sysctl(path: &[u8]) -> Option<usize> {
+    if path == b"/proc/sys/fs/epoll/max_user_watches" { return Some(inotify::EPOLL); }
     match path.strip_prefix(b"/proc/sys/fs/inotify/")? {
         b"max_queued_events" => Some(0), b"max_user_instances" => Some(1), b"max_user_watches" => Some(2),
         b"events_queued" => Some(3), b"events_coalesced" => Some(4), b"events_overflow" => Some(5),

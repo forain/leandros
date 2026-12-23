@@ -94,12 +94,16 @@ impl Shares {
     }
 
     /// One entry of `uid` is gone.
-    pub fn sub(&mut self, uid: u32) {
+    pub fn sub(&mut self, uid: u32) { self.sub_n(uid, 1); }
+
+    /// `k` entries of `uid` are gone.
+    pub fn sub_n(&mut self, uid: u32, k: usize) {
         let (n, prev) = self.find(uid);
-        if n == 0 { return; }
-        self.total -= 1;
+        if n == 0 || k == 0 { return; }
+        let k = k.min(self.at(n).n as usize);
+        self.total -= k;
         let u = self.at_mut(n);
-        u.n -= 1;
+        u.n -= k as u32;
         if u.n != 0 { return; }
         let next = u.next;
         self.at_mut(n).next = self.free;

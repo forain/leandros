@@ -19816,14 +19816,41 @@ struct EpollInstance {
     /// Its name, never used again (`ep_id`). What keeps an instance beyond one hold of `EPOLL_INSTANCES` keeps this and
     /// finds the instance with `ep_at`.
     id:        u64,
+    /// Who pays for its slots ([`EP_SLOTS`]): the user who created it (Linux `ep->user`).
+    payer:     u32,
+    /// A slot below `interests.len()` may be free. False: an ADD needs no search for one.
+    holes:     bool,
 }
+
+/// Registration slots of all instances by user (`/proc/sys/fs/epoll/max_user_watches`). A slot counts from the ADD that
+/// makes it until its instance goes, because the instance keeps the memory of a registration that is removed; the next ADD
+/// takes that slot without paying. So only a growing instance and the end of one come here. Taken under EPOLL_INSTANCES.
+static EP_SLOTS: spin::Mutex<sched::share::Shares> = spin::Mutex::new(sched::share::Shares::new());
+const _: () = assert!(2 * core::mem::size_of::<EpollInterest>() <= vfs::EPOLL_ITEM);
 
 impl EpollInstance {
     const fn empty() -> Self {
         Self { owner_pid: 0, owner_tgid: 0,
                interests: alloc::vec::Vec::new(),
-               in_use: false, refs: 0, waits: 0, hi: 0, id: 0 }
+               in_use: false, refs: 0, waits: 0, hi: 0, id: 0, payer: 0, holes: false }
     }
+
+    /// A slot for a new registration. ENOSPC: the user has max_user_watches of them, or the instance is full; ENOMEM.
+    fn slot(&mut self) -> Result<usize, isize> {
+        if self.holes {
+            if let Some(i) = self.interests.iter().position(|i| !i.in_use) { return Ok(i); }
+            self.holes = false;
+        }
+        if self.interests.len() >= MAX_EPOLL_INTERESTS { return Err(-28); }
+        let max = vfs::epoll_max_user_watches();
+        let mut users = EP_SLOTS.lock();
+        if users.of(self.payer) >= max { return Err(-28); }
+        if self.interests.try_reserve(1).is_err() || !users.add(self.payer) { return Err(-12); }
+        self.interests.push(EpollInterest::empty());
+        Ok(self.interests.len() - 1)
+    }
+
+    fn clear(&mut self, i: usize) { self.interests[i] = EpollInterest::empty(); self.holes = true; }
 }
 
 const EP_INDEX_BITS: u32 = MAX_EPOLL_INSTANCES.trailing_zeros();
@@ -19863,6 +19890,7 @@ fn ep_wait_over(ep: &mut [EpollInstance], id: u64) {
     if e.refs == 0 && e.waits == 0 { ep_free(e); }
 }
 fn ep_free(e: &mut EpollInstance) {
+    if !e.interests.is_empty() { EP_SLOTS.lock().sub_n(e.payer, e.interests.len()); }
     *e = EpollInstance::empty();
     sched::wakestat::EP_LIVE.fetch_sub(1, Ordering::Relaxed);
 }
@@ -20366,7 +20394,7 @@ fn epoll_renest(ep: &mut [EpollInstance], t: &EpollFdTable, h: usize, slot: usiz
             if !it.is(h as i32, 0) { continue; }
             match alias {
                 Some(a) if alias_free => { it.fd = a as i32; it.mseq = epoll_next_seq(); }
-                _ => *it = EpollInterest::empty(),
+                _ => { *it = EpollInterest::empty(); inst.holes = true; }
             }
             changed = true;
         }
@@ -20522,6 +20550,7 @@ fn sys_epoll_create1(flags: usize) -> isize {
     }
     // Owner is the thread group, not the creating thread: the instance must
     // survive its creator thread's exit and be cleaned up with the process.
+    let payer = sched::cred::payer().uid;
     let mut ep = EPOLL_INSTANCES.lock();
     let mut t = EPOLL_FDS.lock();
     let pid = ep_cur();
@@ -20544,6 +20573,7 @@ fn sys_epoll_create1(flags: usize) -> isize {
             ep[i].owner_tgid = pid;
             ep[i].refs      = 1;
             ep[i].id        = id;
+            ep[i].payer     = payer;
             drop(t); drop(ep);
             publish_handle(current_pid(), fd_idx + EPOLL_FD_BASE, 0)
         }
@@ -20620,12 +20650,8 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
     let cur = inst.interests[..inst.hi as usize].iter().position(|i| i.is(fd as i32, ofd));
     let r = match (op, cur) {
         (CTL_ADD, Some(_)) => -17, // EEXIST
-        (CTL_ADD, None) => match inst.interests.iter().position(|i| !i.in_use).or_else(|| {
-            if inst.interests.len() >= MAX_EPOLL_INTERESTS || inst.interests.try_reserve(1).is_err() { return None; }
-            inst.interests.push(EpollInterest::empty());
-            Some(inst.interests.len() - 1)
-        }) {
-            Some(i) => {
+        (CTL_ADD, None) => match inst.slot() {
+            Ok(i) => {
                 inst.interests[i] = EpollInterest { fd: fd as i32, events: ev.0, data: ev.1, in_use: true,
                     last_seq: u64::MAX, armed: true, ofd, ptgid: 0, pfd: 0, mseq: epoll_next_seq() };
                 if i as u32 >= inst.hi { inst.hi = i as u32 + 1; }
@@ -20635,11 +20661,11 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
                 // one released after it runs the release hook, which waits
                 // for this lock and then removes the item.
                 if ofd != 0 && !vfs::ofd::mark_watched(ofd) {
-                    inst.interests[i] = EpollInterest::empty();
+                    inst.clear(i);
                     -9
                 } else { 0 }
             }
-            None => -28, // ENOSPC: max_user_watches
+            Err(e) => e,
         },
         // MOD re-arms too: it is how a caller re-arms an EPOLLONESHOT
         // interest that disarmed itself after firing. The holder cache
@@ -20652,7 +20678,7 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
             it.mseq = epoll_next_seq();
             0
         }
-        (CTL_DEL, Some(i)) => { inst.interests[i] = EpollInterest::empty(); 0 }
+        (CTL_DEL, Some(i)) => { inst.clear(i); 0 }
         (CTL_MOD, None) | (CTL_DEL, None) => -2, // ENOENT
         _ => -22, // EINVAL
     };
@@ -21771,7 +21797,7 @@ fn epoll_release_fd(pid: u32, tgid: u32, fd: usize) {
             if it.is(fd as i32, 0) {
                 match alias {
                     Some(a) if alias_free => it.fd = a as i32,
-                    _ => *it = EpollInterest::empty(),
+                    _ => { *it = EpollInterest::empty(); inst.holes = true; }
                 }
                 changed = true;
             }
@@ -21804,7 +21830,7 @@ fn epoll_ofd_released(id: u32) {
         if !inst.in_use { continue; }
         let n = inst.hi as usize;
         for it in inst.interests[..n].iter_mut() {
-            if it.in_use && it.ofd == id { *it = EpollInterest::empty(); changed = true; }
+            if it.in_use && it.ofd == id { *it = EpollInterest::empty(); inst.holes = true; changed = true; }
         }
     }
     if changed { EPOLL_CTL_GEN.fetch_add(1, Ordering::AcqRel); }
@@ -21899,6 +21925,7 @@ fn epoll_drop_range(tgid: u32, lo: usize, hi: usize) {
         for it in inst.interests[..n].iter_mut() {
             if it.in_use && it.ofd == 0 && it.fd >= 0 && (lo..=hi).contains(&(it.fd as usize)) {
                 *it = EpollInterest::empty();
+                inst.holes = true;
                 changed = true;
             }
         }
