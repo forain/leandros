@@ -55,7 +55,10 @@ fn now_cs() -> u64 { sched::monotonic_ns() / 10_000_000 }
 fn push(v: &mut crate::vifsel::VifTable, to: Sid, f: &[u8], src: Sid) -> bool {
     let Some(x) = v[to as usize].as_mut() else { return false };
     if !x.admin_up || f.len() > x.mtu as usize + 14 || x.rxq.len() >= RXQ_CAP { return false; }
-    x.rxq.push_back(f.to_vec());
+    // No memory: the frame is lost, as when the queue is full.
+    if x.rxq.try_reserve(1).is_err() || (x.kind == VifKind::Bridge && x.rxsrc.try_reserve(1).is_err()) { return false; }
+    let Some(f) = crate::try_copy(f) else { return false };
+    x.rxq.push_back(f);
     if x.kind == VifKind::Bridge { x.rxsrc.push_back(src); }
     x.pending = true;
     true
@@ -105,7 +108,7 @@ pub(crate) fn forward(br: Sid, in_port: Sid, frames: Vec<Vec<u8>>) {
                 if let Some(e) = s.fdb.iter_mut().find(|e| e.br == br && e.mac == src) { e.port = in_port; e.t = now; }
                 else {
                     if s.fdb.len() >= FDB_CAP { s.fdb.remove(0); }
-                    s.fdb.push(Ent { br, mac: src, port: in_port, t: now });
+                    if s.fdb.try_reserve(1).is_ok() { s.fdb.push(Ent { br, mac: src, port: in_port, t: now }); }
                 }
             }
             let flood = |v: &mut crate::vifsel::VifTable, to_bridge: bool| {

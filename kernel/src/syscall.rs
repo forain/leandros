@@ -3247,7 +3247,7 @@ fn mmap_anon(virt: usize, len: usize, place: MmapCand, flags: usize,
         };
         // Record the real protection: PROT_NONE (thread-stack guards,
         // reservations) must fault, not read as zero (see the fault path).
-        Some((as_.map_lazy(at, len, page_flags, is_shared) && { as_.set_prot(at, prot as u32 & 7); if !is_shared { as_.merge_anon_prev(at); } true }, at))
+        Some((as_.map_lazy(at, len, page_flags, is_shared) && { as_.set_prot(at, prot as u32 & 7); if !is_shared { as_.merge_anon(at, at + len); } true }, at))
     });
     tr.map_ns = monotonic_ns().wrapping_sub(tm);
     match mapped {
@@ -6517,7 +6517,9 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
         if prot & 2 != 0 && as_.range_nomaywrite(addr, len) { return -13; }
         // A split that cannot get a VMA slot (table full / heap exhausted) is ENOMEM, reported before the protection changes.
         if !as_.reserve_vma_slots(a0, e0) { return -12; }
-        if as_.mprotect(addr, len, prot as u32) { 0 } else { -22 } // EINVAL
+        if !as_.mprotect(addr, len, prot as u32) { return -22; } // EINVAL
+        as_.merge_anon(a0, e0); // pieces an earlier mprotect cut may be equal again
+        0
     }).unwrap_or(-1)
 }
 
@@ -7237,7 +7239,8 @@ fn exec_header_fd(fd: usize, pid: u32, tmp: bool, first: Option<alloc::vec::Vec<
         return None;
     }
     if needed > hdr.len() {
-        hdr = alloc::vec![0u8; needed];
+        let Some(h) = try_zeroed(needed) else { let _ = sys_close(fd); return None; };
+        hdr = h;
         let _ = sys_lseek(fd, 0, 0);
         if read_fd_upto(fd, &mut hdr) != needed as isize {
             let _ = sys_close(fd);
@@ -7265,7 +7268,8 @@ fn exec_header_fd(fd: usize, pid: u32, tmp: bool, first: Option<alloc::vec::Vec<
             let _ = sys_close(fd);
             return None;
         }
-        hdr = alloc::vec![0u8; interp_end];
+        let Some(h) = try_zeroed(interp_end) else { let _ = sys_close(fd); return None; };
+        hdr = h;
         let _ = sys_lseek(fd, 0, 0);
         if read_fd_upto(fd, &mut hdr) < interp_end as isize {
             let _ = sys_close(fd);

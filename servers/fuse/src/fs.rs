@@ -220,7 +220,7 @@ impl FuseFs {
             for (id, n) in v { self.ctr.forget_msgs.fetch_add(1, Relaxed); self.tr.post(FORGET, id, &cr, &[&n.to_le_bytes()]); }
             return;
         }
-        for ch in v.chunks(4096) {
+        for ch in v.chunks(2000) { // under 32 KiB: a size the allocator waits for
             let mut b = Vec::with_capacity(8 + ch.len() * 16);
             b.extend_from_slice(&(ch.len() as u32).to_le_bytes());
             b.extend_from_slice(&0u32.to_le_bytes());
@@ -637,7 +637,14 @@ impl FuseFs {
                 }
             }
             let kind = match ty { 1 => DirKind::Fifo, 2 => DirKind::Chr, 4 => DirKind::Dir, 6 => DirKind::Blk, 8 => DirKind::Reg, 10 => DirKind::Lnk, 12 => DirKind::Sock, _ => DirKind::Unknown };
-            out.push(E { name: name.to_vec(), ino, kind, next: off, ent });
+            // No memory: the entries so far; the reader comes back for the rest.
+            let mut nm = Vec::new();
+            if out.try_reserve(1).is_err() || nm.try_reserve_exact(nl).is_err() {
+                if out.is_empty() { err = Some(ENOMEM); }
+                break;
+            }
+            nm.extend_from_slice(name);
+            out.push(E { name: nm, ino, kind, next: off, ent });
             o += hdr + ((24 + nl + 7) & !7);
         }
         if let Some(t) = &ftok {
@@ -831,7 +838,7 @@ impl FuseFs {
         let mut done = 0usize;
         while done < len {
             let n = (len - done).min(self.max_io());
-            let mut data = alloc::vec![0u8; n];
+            let Some(mut data) = crate::try_zeroed(n) else { if done > 0 { break; } return Err(ENOMEM); };
             if unsafe { kenv::copy_raw(data.as_mut_ptr(), src.add(done), n) } != 0 {
                 if done > 0 { break; }
                 return Err(EFAULT);

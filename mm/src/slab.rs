@@ -85,9 +85,16 @@ impl Cache {
     }
 
     /// Slice a freshly-allocated buddy page into `obj_size` chunks and push
-    /// them onto the free list.  Returns `false` on OOM.
+    /// them onto the free list.  Returns `false` on OOM, and when only the last part of the reserve is left (`dip`).
     #[inline(never)]
     fn refill(&mut self) -> bool {
+        if buddy::kernel_low() { return false; }
+        self.refill_low()
+    }
+
+    /// [`Cache::refill`] that may take the last page.
+    #[inline(never)]
+    fn refill_low(&mut self) -> bool {
         match buddy::alloc(0) {
             Some(p) => { self.refill_with(p); true }
             None    => false,
@@ -393,7 +400,7 @@ pub fn init() {
     INUSE.store(virt, Ordering::Release);
 }
 
-/// Allocate `size` bytes.  Returns `None` on OOM.
+/// Allocate `size` bytes, from the last part of the reserve too.  Returns `None` on OOM.
 ///
 /// For `size == 0` a dangling non-null pointer is returned (matches the
 /// Rust allocator contract for zero-sized types).
@@ -401,8 +408,30 @@ pub fn alloc(size: usize) -> Option<*mut u8> {
     if size == 0 {
         return Some(core::ptr::NonNull::dangling().as_ptr());
     }
+    alloc_gated(size).or_else(|| dip(size))
+}
+
+/// [`alloc`] that leaves the last part of the reserve alone ([`buddy::kernel_low`]).
+fn alloc_gated(size: usize) -> Option<*mut u8> {
     let r = alloc_inner(size);
     if r.is_some() { account(size, 1); }
+    r
+}
+
+/// Allocate `size` bytes without regard to the reserve: for callers that cannot wait, and for those that waited in vain.
+#[cold]
+#[inline(never)]
+fn dip(size: usize) -> Option<*mut u8> {
+    let r = match size_class_idx(size) {
+        Some(idx) => {
+            let mut g = CACHES.lock();
+            let c = &mut g.0[idx];
+            if c.free_head == 0 && !c.refill_low() { return None; }
+            c.alloc()
+        }
+        None => buddy::alloc(pages_to_order(size.div_ceil(PAGE_SIZE))?).map(|p| crate::phys_to_virt(p) as *mut u8),
+    };
+    if r.is_some() { account(size, 1); SLOW_DIPS.fetch_add(1, Ordering::Relaxed); }
     r
 }
 
@@ -413,6 +442,7 @@ fn alloc_inner(size: usize) -> Option<*mut u8> {
             // Larger than the biggest class: round up to pages, use buddy.
             let pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
             let order = pages_to_order(pages)?; // None → OOM (too large)
+            if buddy::kernel_low() { return None; }
             buddy::alloc(order).map(|p| crate::phys_to_virt(p) as *mut u8)
         }
     }
@@ -423,7 +453,15 @@ fn alloc_inner(size: usize) -> Option<*mut u8> {
 pub fn try_alloc(size: usize) -> Option<*mut u8> {
     if size == 0 { return Some(core::ptr::NonNull::dangling().as_ptr()); }
     let idx = size_class_idx(size)?;
-    let r = match mag_alloc(idx) { Some(p) => Some(p), None => CACHES.try_lock()?.0[idx].alloc() };
+    let r = match mag_alloc(idx) {
+        Some(p) => Some(p),
+        None => {
+            let mut g = CACHES.try_lock()?;
+            let c = &mut g.0[idx];
+            if c.free_head == 0 && !c.refill_low() { return None; }
+            c.alloc()
+        }
+    };
     if r.is_some() { account(size, 1); }
     r
 }
@@ -468,7 +506,8 @@ unsafe impl core::alloc::GlobalAlloc for SlabAllocator {
         // skips reclaim, the retry loop and the OOM killer, so the injection stays a faithful "the
         // allocation failed" and the callers' error paths are what get exercised.
         if let Some(p) = crate::kfail::injected(layout.size()) { return p; }
-        match alloc(layout.size()) {
+        if layout.size() == 0 { return core::ptr::NonNull::dangling().as_ptr(); }
+        match alloc_gated(layout.size()) {
             Some(p) => p,
             None => slow_path(layout.size()),
         }
@@ -540,6 +579,18 @@ pub struct SlowHooks {
     /// Entering (true) / leaving (false) code that must run to completion even if the task's group is killed.
     pub hold: fn(bool),
     pub now_ns: fn() -> u64,
+    /// The running task may use the last part of the reserve without waiting (`sched::kalloc_may_dip`).
+    pub may_dip: fn() -> bool,
+    /// The running task is being killed (`sched::signal::fatal_signal_pending`).
+    pub dying: fn() -> bool,
+}
+
+/// Is the running task being killed? What it still allocates it needs to reach its end.
+#[cold]
+pub(crate) fn task_dying() -> bool {
+    let h = SLOW_HOOKS.load(Ordering::Acquire);
+    // SAFETY: set once, to a static.
+    !h.is_null() && !crate::atomic_pool::in_irq_context() && unsafe { ((*h).dying)() }
 }
 
 static SLOW_HOOKS: core::sync::atomic::AtomicPtr<SlowHooks> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
@@ -565,12 +616,13 @@ static SLOW_ENTERED: AtomicUsize = AtomicUsize::new(0);
 static SLOW_RETRIES: AtomicUsize = AtomicUsize::new(0);
 static SLOW_RECOVERED: AtomicUsize = AtomicUsize::new(0);
 static SLOW_NULL: AtomicUsize = AtomicUsize::new(0);
-/// `[entered, retry rounds, recovered, null returned, refused: the context may not wait]` since boot.
-/// Counted in the slow path only.
-pub fn slow_stats() -> [usize; 5] {
+static SLOW_DIPS: AtomicUsize = AtomicUsize::new(0);
+/// `[entered, retry rounds, recovered, null returned, refused: the context may not wait, served from the last part of the
+/// reserve]` since boot. Counted in the slow path only.
+pub fn slow_stats() -> [usize; 6] {
     [SLOW_ENTERED.load(Ordering::Relaxed), SLOW_RETRIES.load(Ordering::Relaxed),
      SLOW_RECOVERED.load(Ordering::Relaxed), SLOW_NULL.load(Ordering::Relaxed),
-     SLOW_ATOMIC.load(Ordering::Relaxed)]
+     SLOW_ATOMIC.load(Ordering::Relaxed), SLOW_DIPS.load(Ordering::Relaxed)]
 }
 
 enum Enter { Marked(usize), Nested, Full }
@@ -592,13 +644,18 @@ fn slow_path(size: usize) -> *mut u8 {
     // An injected buddy-order failure is a simulated failure: report it as is.
     if crate::kfail::order_injected(order) && !nofail::covers_heap(size) { return null; }
     let h = SLOW_HOOKS.load(Ordering::Acquire);
-    if h.is_null() { return null; }
+    if h.is_null() { return dip(size).unwrap_or(null); }
     let h = unsafe { &*h };
-    if SLOW_OFF.load(Ordering::Relaxed) { return null; }
+    if SLOW_OFF.load(Ordering::Relaxed) { return dip(size).unwrap_or(null); }
+    // Who cannot wait, or gives memory back when it gets some, has the last part of the reserve.
+    let can_wait = (h.can_wait)();
+    if !can_wait || (h.may_dip)() || (order <= COSTLY_ORDER && nofail::pool_of(h).is_some()) {
+        if let Some(p) = dip(size) { return p; }
+    }
     // A task inside a nofail scope (lane nofailmm): small requests are served from its pool and wait instead of failing.
     if order <= COSTLY_ORDER {
         if let Some(pool) = nofail::pool_of(h) {
-            if !(h.can_wait)() {
+            if !can_wait {
                 // May not sleep: the pool only (no reclaim, no wait).
                 return match nofail::serve(size, order, pool) { Some(p) => p, None => { SLOW_ATOMIC.fetch_add(1, Ordering::Relaxed); null } };
             }
@@ -610,9 +667,9 @@ fn slow_path(size: usize) -> *mut u8 {
         }
     }
     // Atomic context (including hard IRQ, whose atomic-pool attempt already happened): no waiting.
-    if !(h.can_wait)() { SLOW_ATOMIC.fetch_add(1, Ordering::Relaxed); return null; }
+    if !can_wait { SLOW_ATOMIC.fetch_add(1, Ordering::Relaxed); return null; }
     let id = (h.task_id)();
-    if id == 0 { return null; }
+    if id == 0 { return dip(size).unwrap_or(null); }
     (h.hold)(true);
     let p = slow_wait(size, order, id, h, None);
     (h.hold)(false);
@@ -633,15 +690,16 @@ fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&
             // Nested allocation made by the slow path itself: one reclaim, one retry, no loop.
             Enter::Nested => {
                 reclaim();
-                if let Some(p) = alloc(size) { return p; }
+                if let Some(p) = alloc_gated(size).or_else(|| dip(size)) { return p; }
                 return pool.and_then(|pl| nofail::serve(size, order, pl)).unwrap_or(null);
             }
             // SLOW_SLOTS tasks already wait (and kill): wait behind them without judging.
             Enter::Full => {
                 reclaim();
-                if let Some(p) = alloc(size) { return p; }
+                if let Some(p) = alloc_gated(size) { return p; }
+                if pool.is_some() { if let Some(p) = dip(size) { return p; } }
                 if let Some(p) = pool.and_then(|pl| nofail::serve(size, order, pl)) { return p; }
-                if pool.is_none() && late() { return null; }
+                if pool.is_none() && late() { return dip(size).unwrap_or(null); }
                 (h.pause)();
             }
         }
@@ -655,7 +713,7 @@ fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&
         let mut last_log = t0;
         loop {
             reclaim();
-            if let Some(p) = alloc(size) { res = p; break; }
+            if let Some(p) = alloc_gated(size).or_else(|| dip(size)) { res = p; break; }
             if let Some(p) = nofail::serve(size, order, pl) { res = p; break; }
             if !waited { waited = true; nofail::WAITS.fetch_add(1, Ordering::Relaxed); nofail::set_waiting(id, true); }
             SLOW_RETRIES.fetch_add(1, Ordering::Relaxed);
@@ -685,14 +743,14 @@ fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&
     } else if order > COSTLY_ORDER {
         // Fragmentation is not cured by killing: one retry after reclaim, then null.
         reclaim();
-        if let Some(p) = alloc(size) { res = p; }
+        if let Some(p) = alloc_gated(size) { res = p; }
     } else {
         // Consecutive failures with memory above the reserve. Waiting for a victim resets it: the memory may
         // come back between the failed retry and the check, and that must not be the last retry.
         let mut frag = 0u32;
         loop {
             reclaim();
-            if let Some(p) = alloc(size) { res = p; break; }
+            if let Some(p) = alloc_gated(size) { res = p; break; }
             SLOW_RETRIES.fetch_add(1, Ordering::Relaxed);
             if !crate::buddy::below_reserve(64) {
                 // Memory is not short: a race or fragmentation. A few retries, no kill.
@@ -707,6 +765,8 @@ fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&
         }
     }
     IN_SLOW[slot].store(0, Ordering::Release);
+    // Waiting did not help: rather the last pages than a caller without an error path stopping the machine.
+    if res.is_null() { if let Some(p) = dip(size) { res = p; } }
     if res.is_null() { SLOW_NULL.fetch_add(1, Ordering::Relaxed); } else { SLOW_RECOVERED.fetch_add(1, Ordering::Relaxed); }
     res
 }

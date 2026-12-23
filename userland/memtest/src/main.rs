@@ -73,6 +73,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             if !test_private_map_takes_stale_cache() { f += 1; }
             return f;
         }
+        // `memtest execsync`: only the check that code made executable by mprotect is the code in memory.
+        if cstr_eq(a, b"execsync") { return if test_mprotect_exec_fresh_code() { 0 } else { 1 }; }
         // `memtest vmreuse`: only the VA-reuse and page-table-pruning checks.
         if *a == b'v' && *a.add(1) == b'm' && *a.add(2) == b'r' {
             let mut f = 0;
@@ -120,6 +122,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             for _ in 0..n { if !test_asfree_reaper_close() { f += 1; } }
             return f;
         }
+        // `memtest vmascale`: only the big VMA table.
+        if *a == b'v' && *a.add(1) == b'm' && *a.add(2) == b'a' { return !test_vma_scale() as i32 + !test_mprotect_toggle() as i32; }
         // `memtest df [1|2|3]`: only the direction-flag check, or one part of it.
         if *a == b'd' && *a.add(1) == b'f' && *a.add(2) == 0 {
             let part = if argc >= 3 { (**argv.add(2)).wrapping_sub(b'0') as u32 } else { 0 };
@@ -167,6 +171,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     if !test_mmap_skips_occupied_ranges() { failures += 1; }
     if !test_mmap_fixed_noreplace() { failures += 1; }
     if !test_el0_cache_maintenance() { failures += 1; }
+    if !test_mprotect_exec_fresh_code() { failures += 1; }
     if !test_direction_flag_kernel_entry() { failures += 1; }
     if !test_madvise_dontneed() { failures += 1; }
     if !test_pagecache_shared_across_processes() { failures += 1; }
@@ -201,6 +206,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     if !test_evdev_copy_unfaulted() { failures += 1; }
     if !test_proc_reader_vs_busy() { failures += 1; }
     if !test_teardown_irq_latency() { failures += 1; }
+    if !test_vma_scale() { failures += 1; }
+    if !test_mprotect_toggle() { failures += 1; }
 
     puts(b"--- memtest done ---\0".as_ptr());
     failures
@@ -1171,7 +1178,7 @@ unsafe fn test_slab_reclaims_empty_pages() -> bool {
             if p as isize == -1 { exit(0); }
             *p.add(REGION - PAGE) = 1;
             // A read-only page after each region: adjacent identical private anonymous
-            // VMAs are merged on mmap (lane lockprof, `merge_anon_prev`), which would
+            // VMAs are merged on mmap (lane lockprof, `merge_anon`), which would
             // fold all the regions into one VMA and one page vector. The guard keeps
             // them 2000 separate VMAs, each with its own 64-entry vector.
             let g = mmap(core::ptr::null_mut(), PAGE, PROT_READ,
@@ -1605,6 +1612,62 @@ unsafe fn test_el0_cache_maintenance() -> bool {
 
 #[cfg(not(target_arch = "aarch64"))]
 unsafe fn test_el0_cache_maintenance() -> bool { true }
+
+/// Code the kernel put into a private mapping of a file (read(2) or a page copy, never this process's own
+/// stores) and that becomes executable by mprotect only: the CPU must run these bytes without any cache maintenance
+/// here, as on Linux. Each round uses other code, so an instruction cache that still holds the frames' old contents
+/// answers with an old number. Emulated CPUs have no such cache; this can only fail on real ones (or under KVM/HVF).
+unsafe fn test_mprotect_exec_fresh_code() -> bool {
+    let name = b"mprotect_exec_fresh_code\0";
+    const PROT_EXEC: i32 = 4;
+    const PAGES: usize = 16;
+    const ROUNDS: usize = 200;
+    let buf = mmap(core::ptr::null_mut(), PAGES * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if buf as isize == -1 { return report(name, false); }
+    let mut ok = true;
+    // tmpfs: an eager copy; a disk file: pages of the page cache.
+    'all: for path in [&b"/tmp/.memtest-execsync\0"[..], &b"/root/.memtest-execsync\0"[..]] {
+        for round in 0..ROUNDS {
+            let fd = open(path.as_ptr(), 0o1102, 0o600); // O_RDWR | O_CREAT | O_TRUNC
+            if fd < 0 { ok = false; puts(b"  cannot create the file\0".as_ptr()); break 'all; }
+            for pg in 0..PAGES {
+                let want = (round * PAGES + pg) as u32 & 0x7fff;
+                let c = buf.add(pg * PAGE);
+                #[cfg(target_arch = "x86_64")] { // mov eax, imm32; ret
+                    *c = 0xb8;
+                    core::ptr::write_unaligned(c.add(1) as *mut u32, want);
+                    *c.add(5) = 0xc3;
+                }
+                #[cfg(target_arch = "aarch64")] { // mov w0, #imm16; ret
+                    *(c as *mut u32) = 0x5280_0000 | want << 5;
+                    *(c as *mut u32).add(1) = 0xd65f_03c0;
+                }
+            }
+            let mut done = 0usize;
+            while done < PAGES * PAGE {
+                let n = write(fd, buf.add(done), PAGES * PAGE - done);
+                if n <= 0 { break; }
+                done += n as usize;
+            }
+            let p = mmap(core::ptr::null_mut(), PAGES * PAGE, PROT_READ, MAP_PRIVATE, fd, 0);
+            close(fd);
+            unlink(path.as_ptr());
+            if done != PAGES * PAGE || p as isize == -1 { ok = false; puts(b"  cannot write or map the file\0".as_ptr()); break 'all; }
+            for pg in 0..PAGES { core::ptr::read_volatile(p.add(pg * PAGE)); } // resident before the mprotect
+            if mprotect_raw(p, PAGES * PAGE, PROT_READ | PROT_EXEC) != 0 {
+                ok = false; puts(b"  mprotect refused\0".as_ptr()); munmap(p, PAGES * PAGE); break 'all;
+            }
+            for pg in 0..PAGES {
+                let f: extern "C" fn() -> i32 = core::mem::transmute(p.add(pg * PAGE));
+                if f() as usize != (round * PAGES + pg) & 0x7fff { ok = false; }
+            }
+            munmap(p, PAGES * PAGE);
+            if !ok { puts(b"  old instructions ran\0".as_ptr()); break 'all; }
+        }
+    }
+    munmap(buf, PAGES * PAGE);
+    report(name, ok)
+}
 
 // ── x86-64 RFLAGS.DF on kernel entry (2026-10-02) ───────────────────────────
 //
@@ -4135,7 +4198,7 @@ unsafe fn cq_line(tag: &[u8]) -> bool {
 }
 
 /// Shared page of the teardown test: [0] stop, [1] window-open time (ns, 0 = closed), [2..] max
-/// gap per spinner (ns), [64] victim's exit start (ns).
+/// gap per spinner (ns), [64] victim's exit start (ns), [65] latest tick while the victim filled its memory (ms).
 unsafe fn spinner(shared: *mut u64, slot: usize) -> ! {
     let mut prev = now_ns();
     loop {
@@ -4179,6 +4242,10 @@ unsafe fn test_teardown_irq_latency() -> bool {
             if p as isize == -1 { exit(1); }
             let mut o = 0; while o < CHUNK { core::ptr::write_volatile(p.add(o), 1); o += PAGE; }
         }
+        // Reading resets the kernel's counter. The seconds of page faults before this point are not the teardown under
+        // test: on a loaded host a vCPU that is off its CPU for 260 ms at any time in them failed the test. The
+        // spinners' gaps count from here on too.
+        core::ptr::write_volatile(shared.add(65), late_tick_max_ms().unwrap_or(0) as u64);
         core::ptr::write_volatile(shared.add(64), now_ns());
         core::ptr::write_volatile(shared.add(1), now_ns());
         exit(0);
@@ -4191,6 +4258,7 @@ unsafe fn test_teardown_irq_latency() -> bool {
     for i in 0..SPIN { wait4(sp[i], core::ptr::null_mut(), 0, core::ptr::null_mut()); }
     let t_exit = core::ptr::read_volatile(shared.add(64));
     let teardown = if t_exit == 0 { 0 } else { t_reaped.saturating_sub(t_exit) };
+    let late_fill = core::ptr::read_volatile(shared.add(65));
     let mut worst = 0u64;
     for i in 0..SPIN { worst = worst.max(core::ptr::read_volatile(shared.add(2 + i))); }
     munmap(shared as *mut u8, PAGE);
@@ -4201,6 +4269,7 @@ unsafe fn test_teardown_irq_latency() -> bool {
         Some(l) => say_kb(b" late_tick_max_ms=", l),
         None => { write(STDOUT_FILENO, b" late_tick_max_ms=?".as_ptr(), 19); }
     }
+    say_kb(b" late_tick_while_filling_ms=", late_fill as usize);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     let _ = cq_line(b"  cq");
     let victim_ok = (st & 0x7f) == 0 && ((st >> 8) & 0xff) == 0;
@@ -4210,6 +4279,107 @@ unsafe fn test_teardown_irq_latency() -> bool {
     // out most of the teardown.
     report(name, victim_ok && t_exit != 0 && late.map_or(true, |l| l <= 250)
                  && worst < 100_000_000.max(teardown / 2))
+}
+
+/// Best time in ns of `n` rounds of 64 one-page mmap+munmap pairs, per pair; 0 on failure.
+unsafe fn mmap_pair_ns(n: usize) -> u64 {
+    let mut best = u64::MAX;
+    for _ in 0..n {
+        let t0 = now_ns();
+        for _ in 0..64 {
+            let p = mmap(core::ptr::null_mut(), PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if p as isize == -1 || munmap(p, PAGE) != 0 { return 0; }
+        }
+        best = best.min((now_ns() - t0) / 64);
+    }
+    best.max(1)
+}
+
+/// A process with 25 000 mappings (rustc) must not pay for all of them on every mmap and munmap: the pair may cost at
+/// most four times what it costs with a handful. Then mprotect makes the pieces equal, and they are few again.
+unsafe fn test_vma_scale() -> bool {
+    let name = b"vma_scale\0";
+    const MAPS: usize = 25_000;
+    let few = mmap_pair_ns(20);
+    let base = mmap(core::ptr::null_mut(), MAPS * PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if base as isize == -1 { return report(name, false); }
+    let mut ok = true;
+    let t0 = now_ns();
+    // Every second page gets another protection: MAPS mappings.
+    let mut i = 1;
+    while i < MAPS { if mprotect_raw(base.add(i * PAGE), PAGE, PROT_READ | PROT_WRITE) != 0 { ok = false; break; } i += 2; }
+    let cut = (now_ns() - t0) / (MAPS as u64 / 2);
+    let many = mmap_pair_ns(20);
+    let t1 = now_ns();
+    let mut i = 1;
+    while i < MAPS { if mprotect_raw(base.add(i * PAGE), PAGE, PROT_READ) != 0 { ok = false; break; } i += 2; }
+    let join = (now_ns() - t1) / (MAPS as u64 / 2);
+    // One mapping again: a page in the middle can be read, and the whole range goes with one call.
+    if core::ptr::read_volatile(base.add(MAPS / 2 * PAGE)) != 0 { ok = false; }
+    let maps = count_maps_in(base as usize, base as usize + MAPS * PAGE);
+    if munmap(base, MAPS * PAGE) != 0 { ok = false; }
+    say_kb(b"  mmap+munmap ns: few=", few as usize);
+    say_kb(b" many=", many as usize);
+    say_kb(b" mprotect ns: cut=", cut as usize);
+    say_kb(b" join=", join as usize);
+    say_kb(b" mappings left=", maps);
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    report(name, ok && few != 0 && many != 0 && many <= few * 4 && maps == 1)
+}
+
+/// Nanoseconds of one mprotect when the last page but one of `pages` resident pages loses and regains write access.
+unsafe fn toggle_ns(pages: usize) -> u64 {
+    let p = mmap(core::ptr::null_mut(), pages * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if p as isize == -1 { return 0; }
+    for i in 0..pages { core::ptr::write_volatile(p.add(i * PAGE), 1); }
+    let at = p.add((pages - 2) * PAGE);
+    let (mut best, mut ok) = (u64::MAX, true);
+    for _ in 0..20 {
+        let t0 = now_ns();
+        for _ in 0..32 {
+            ok &= mprotect_raw(at, PAGE, PROT_READ) == 0 && mprotect_raw(at, PAGE, PROT_READ | PROT_WRITE) == 0;
+        }
+        best = best.min((now_ns() - t0) / 64);
+    }
+    ok &= core::ptr::read_volatile(at) == 1 && munmap(p, pages * PAGE) == 0;
+    if ok { best.max(1) } else { 0 }
+}
+
+/// One page of a large resident region changes its protection and back (a JIT, a guard page): the call may not walk the
+/// other pages. 256 MiB may cost at most four times what 1 MiB costs.
+unsafe fn test_mprotect_toggle() -> bool {
+    let name = b"mprotect_toggle\0";
+    let big = (free_ram() / 4).min(256 << 20) / PAGE;
+    if big < (32 << 20) / PAGE { puts(b"  not enough RAM: skipped\0".as_ptr()); return report(name, true); }
+    let (few, many) = (toggle_ns(256), toggle_ns(big));
+    say_kb(b"  mprotect ns: in 1 MiB=", few as usize);
+    say_kb(b" in a large region=", many as usize);
+    say_kb(b" pages=", big);
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    report(name, few != 0 && many != 0 && many <= few * 4)
+}
+
+/// Lines of /proc/self/maps that overlap `[lo, hi)`.
+unsafe fn count_maps_in(lo: usize, hi: usize) -> usize {
+    let fd = open(b"/proc/self/maps\0".as_ptr(), 0, 0);
+    if fd < 0 { return usize::MAX; }
+    let mut buf = [0u8; 4096];
+    let (mut n, mut nums, mut cur, mut field) = (0usize, [0usize; 2], 0usize, 0usize);
+    loop {
+        let r = read(fd, buf.as_mut_ptr(), buf.len());
+        if r <= 0 { break; }
+        for &c in &buf[..r as usize] {
+            match c {
+                b'\n' => { if nums[0] < hi && nums[1] > lo { n += 1; } field = 0; cur = 0; }
+                b'-' if field == 0 => { nums[0] = cur; cur = 0; field = 1; }
+                b' ' if field == 1 => { nums[1] = cur; field = 2; }
+                _ if field < 2 => cur = cur * 16 + (c as char).to_digit(16).unwrap_or(0) as usize,
+                _ => {}
+            }
+        }
+    }
+    close(fd);
+    n
 }
 
 /// L1.13: fork() of a big resident address space and a /proc/self/smaps read

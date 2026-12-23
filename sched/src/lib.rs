@@ -6674,7 +6674,23 @@ static KALLOC_SLOW_HOOKS: mm::slab::SlowHooks = mm::slab::SlowHooks {
     // Counted like a sleeping lock: a task whose group is killed meanwhile still finishes the allocation.
     hold: |on| if on { ksync::must_finish_begin() } else { ksync::must_finish_end() },
     now_ns: || unsafe { arch_monotonic_ns() },
+    may_dip: kalloc_may_dip,
+    dying: signal::fatal_signal_pending,
 };
+
+static MEMCG_HOOKS: mm::memcg::Hooks = mm::memcg::Hooks {
+    current: cgroup::current,
+    dying: signal::fatal_signal_pending,
+    refused: |cg| { let _ = with_current_slot(|s| s.mem_refused.store(cg as u32, Ordering::Relaxed)); },
+};
+/// `memcg=1`: memory accounting and limits per cgroup.
+pub fn memcg_init() -> bool { mm::memcg::init(&MEMCG_HOOKS) }
+
+/// May the running task take the last part of the memory reserve without waiting? Kernel threads: writing back and freeing
+/// what others wait for is their work. Tasks being killed: they give their memory back when they reach their end.
+fn kalloc_may_dip() -> bool {
+    RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.kthread) || signal::fatal_signal_pending()
+}
 
 pub fn yield_now(reason: &str) {
     let id = unsafe { cpu_id() };
@@ -7747,9 +7763,9 @@ fn handle_page_fault_inner(addr: usize, is_write: bool) -> bool {
     }
     let tgid = CURRENT_TGID[id].load(Ordering::Relaxed);
     let t0 = unsafe { arch_monotonic_ns() };
-    let r = page_fault(addr, is_write, false);
-    sysacct::note_ns_n(tgid, sysacct::NR_UFAULT, unsafe { arch_monotonic_ns() }.saturating_sub(t0),
-                       1 + mm::vmm::fault_extra() as u64);
+    let mut pages = 1;
+    let r = page_fault_pages(addr, is_write, false, &mut pages);
+    sysacct::note_ns_n(tgid, sysacct::NR_UFAULT, unsafe { arch_monotonic_ns() }.saturating_sub(t0), pages);
     r
 }
 
@@ -7832,7 +7848,11 @@ pub fn prefault_current_range(ptr: usize, len: usize, read_only: bool) {
     }
 }
 
-fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
+fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool { page_fault_pages(addr, is_write, quiet, &mut 1) }
+
+/// `pages`: set to the number of pages a fault handled without I/O mapped. Read under the address-space lock: once that
+/// is dropped, another fault on this CPU may have replaced `mm::vmm::fault_extra`.
+fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -> bool {
     fn print_str(s: &str) {
         extern "C" { fn arch_serial_putc(c: u8); }
         for &b in s.as_bytes() {
@@ -7885,6 +7905,7 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             // minflt: counted under `busy`, so the address space is ours.
             if matches!(f, mm::vmm::Fault::Handled) {
                 let n = 1 + mm::vmm::fault_extra() as u64;
+                *pages = n;
                 let _ = with_current_slot(|s| {
                     if !s.mm_borrowed.load(Ordering::Relaxed) { unsafe { (*as_ptr).min_flt.fetch_add(n, Ordering::Relaxed); } }
                     s.minflt.fetch_add(n, Ordering::Relaxed)
@@ -7979,9 +8000,14 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             unsafe { unlock_address_space(as_ptr); }
             let mut frames = [0usize; mm::vmm::VMO_FAULT_AROUND];
             let win_off = p.off - (p.page_va - p.win_va) as u64;
-            let n = mm::vmm::vmo_pages(p.vmo, win_off, &mut frames[..p.win_n.min(mm::vmm::VMO_FAULT_AROUND)]);
-            let frames = &frames[..n];
-            match lock_leader_address_space(pid) {
+            let r = mm::vmm::vmo_pages(p.vmo, win_off, &mut frames[..p.win_n.min(mm::vmm::VMO_FAULT_AROUND)]);
+            let frames = &frames[..r & !mm::vmm::VMO_NOMEM];
+            if r & mm::vmm::VMO_NOMEM != 0 && frames.len() <= (p.page_va - p.win_va) / 4096 {
+                // No memory for the page itself: the OOM killer and another try, as for anonymous memory (Linux
+                // VM_FAULT_OOM), not SIGBUS. What was filled before it stays in the file.
+                for &f in frames { mm::pageref::unref_or_free(f, 0); }
+                mm::vmm::Fault::Oom
+            } else { match lock_leader_address_space(pid) {
                 Some(a) => {
                     let f = unsafe { (*a).install_vmo_fault(&p, frames) };
                     if matches!(f, mm::vmm::Fault::Handled) {
@@ -7997,7 +8023,7 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
                     for &f in frames { mm::pageref::unref_or_free(f, 0); }
                     mm::vmm::Fault::Handled
                 }
-            }
+            } }
         }
     };
     if pt0 != 0 { prof::fault(pk, unsafe { arch_monotonic_ns() }.saturating_sub(pt0)); }
@@ -8017,7 +8043,11 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             // the same fault would come back forever. Bound that: the same task at
             // the same page failing again with frames available is retried a few
             // times, then fails like an OOM with nothing to kill.
-            if !mm::buddy::below_reserve(64) {
+            // A page the limit of the task's cgroup refused: that cgroup's own OOM killer.
+            let over = if mm::memcg::on() { with_current_slot(|s| s.mem_refused.swap(0, Ordering::Relaxed)).unwrap_or(0) } else { 0 };
+            if over != 0 {
+                if oom::on_memcg_oom(over as u16) { return true; }
+            } else if !mm::buddy::below_reserve(64) {
                 if oom_heap_retry(pid, addr) { yield_now("oom: heap retry"); return true; }
             } else if oom::on_fault_oom() { return true; }
             if current_tgid() == 1 { yield_now("oom: init waits"); return true; }

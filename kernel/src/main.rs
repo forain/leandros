@@ -1931,6 +1931,8 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
         mm::kfail::set_tgid_hook(|| sched::current_tgid() as u32);
         mm::kfail::ENABLED.store(true, Ordering::Relaxed);
     }
+    // `kalloc.kill=1` (default off): a failed allocation without an error path ends the process, not the machine, where that is safe.
+    sched::oom::set_kalloc_kill(cmdline_knob("kalloc.kill").map_or(false, |v| v == "1"));
     mm::vmm::set_fault_around(
         cmdline_knob("mm.fawin").and_then(|v| v.parse().ok()).unwrap_or(16),
         cmdline_knob("mm.faalign").map_or(false, |v| v != "0"));
@@ -2537,11 +2539,62 @@ pub extern "C" fn kernel_fatal_halt() -> ! {
     fatal_end()
 }
 
+/// Is this the panic of `alloc`'s error handler ("memory allocation of N bytes failed")? Looks at the start of the message only.
+fn is_alloc_failure(info: &core::panic::PanicInfo) -> bool {
+    use core::fmt::Write;
+    const HEAD: &[u8] = b"memory allocation of ";
+    struct Head { n: usize, same: bool }
+    impl Write for Head {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            for &b in s.as_bytes() {
+                if self.n == HEAD.len() { return Err(core::fmt::Error); } // enough seen
+                self.same &= HEAD[self.n] == b;
+                self.n += 1;
+            }
+            Ok(())
+        }
+    }
+    let mut h = Head { n: 0, same: true };
+    let _ = write!(h, "{}", info.message());
+    h.same && h.n == HEAD.len()
+}
+
+/// `kalloc.kill=1`: end the current process instead of the machine if that is safe (`sched::oom::kill_current_for_kalloc`);
+/// returns if not. The call path goes to the log first: this is the place that needs an error path. Only for a context
+/// that may sleep: no spin lock is held, the console's among them.
+#[cold]
+#[inline(never)]
+fn nomem_or_kill(info: &core::panic::PanicInfo) {
+    if !sched::oom::kalloc_kill_on() { return; }
+    klog_alloc_failure(info);
+    sched::oom::kill_current_for_kalloc();
+}
+
+/// One line for a failed allocation: message and call path (addresses).
+fn klog_alloc_failure(info: &core::panic::PanicInfo) {
+    use core::fmt::Write;
+    struct Out;
+    impl Write for Out { fn write_str(&mut self, s: &str) -> core::fmt::Result { serial_print_str(s); Ok(()) } }
+    let mut bt = [0u64; 12];
+    #[cfg(target_arch = "x86_64")]
+    let n = arch_x86_64::idt::panic_backtrace(&mut bt);
+    #[cfg(target_arch = "aarch64")]
+    let n = arch_aarch64::exception::panic_backtrace(&mut bt);
+    let _ = write!(Out, "\nkalloc: {}, bt:", info.message());
+    for a in &bt[..n] { let _ = write!(Out, " {:016x}", a); }
+    serial_print_str("\n");
+}
+
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     // Latch: a panic while panicking (or on a second CPU) prints a fixed
     // string and halts; nothing below is re-entrant.
     static PANICKING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    // A failed heap allocation: why it could not wait for memory, asked before anything here changes the answer. It says
+    // whether the call site must take an error (a lock is held) or memory really ran out.
+    let nomem = is_alloc_failure(info);
+    let nomem_why = if nomem { sched::irqctx::sleep_forbidden_reason() } else { None };
+    if nomem && nomem_why.is_none() && !PANICKING.load(core::sync::atomic::Ordering::Acquire) { nomem_or_kill(info); }
     if PANICKING.swap(true, core::sync::atomic::Ordering::AcqRel) {
         serial_print_str("\n--- NESTED KERNEL PANIC ---\n");
         loop { core::hint::spin_loop(); }
@@ -2609,6 +2662,14 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         let bytes = &buf.b[..buf.n];
         let s = match core::str::from_utf8(bytes) { Ok(s) => s, Err(e) => core::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or("") };
         serial_print_str(s);
+    }
+    if nomem {
+        serial_print_str("\nFree pages: ");
+        print_number(mm::buddy::free_pages() as u32);
+        serial_print_str(" of ");
+        print_number(mm::buddy::total_pages() as u32);
+        serial_print_str(", could not wait for memory: ");
+        serial_print_str(nomem_why.unwrap_or("it could; the wait ended without memory or the block was too large"));
     }
     if let Some(loc) = info.location() {
         serial_print_str("\nLocation: ");

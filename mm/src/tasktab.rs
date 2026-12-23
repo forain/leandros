@@ -174,7 +174,7 @@ fn map_range(old: usize, new: usize) -> bool {
                     for &(_, p) in &done { crate::buddy::free(p, 0); }
                 } else {
                     // A CPU missed the bounded wait: kva frees them once it has acknowledged.
-                    crate::kva::park_frames(t, done.iter().map(|&(_, p)| (p, 0)).collect());
+                    crate::kva::park_frames(t, done.iter().map(|&(_, p)| p));
                 }
                 return false;
             }

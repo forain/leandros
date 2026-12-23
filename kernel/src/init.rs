@@ -210,6 +210,9 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     procfs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     if procfs_server::mount() != 0 { serial_print_str("[procfs] mount failed\n"); }
     mm::kstack::set_trace(crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|w| w == "kstack.trace=1")));
+    if crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|w| w == "memcg=1")) && !sched::memcg_init() {
+        serial_print_str("[memcg] no memory for the page table of the accounting: memory.max is not enforced\n");
+    }
     // sysfs: the synthetic tree (fscore::synth) at /sys, replacing the staged-on-disk skeleton.
     {
         sysfs_server::kern::TEST_ATTR.store(crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|w| w == "sysfs.test=1")), core::sync::atomic::Ordering::Relaxed);

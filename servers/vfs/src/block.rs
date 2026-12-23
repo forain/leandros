@@ -752,7 +752,20 @@ fn disk_write(idx: usize, off: u64, buf: &[u8]) -> bool {
     let span = head + buf.len() + tail_pad;
     let nblk = span / DISK_BLOCK;
     let last = nblk - 1;
-    let mut v = alloc::vec![0u8; span];
+    let mut v = alloc::vec::Vec::new();
+    if v.try_reserve_exact(span).is_err() {
+        // No block for the whole span: the partial blocks go through one page each, the whole ones between them straight.
+        let cut = if head != 0 { (DISK_BLOCK - head).min(buf.len()) } else { (buf.len() / DISK_BLOCK) * DISK_BLOCK };
+        if cut == buf.len() || cut == 0 {
+            // One partial block.
+            let mut b = alloc::vec![0u8; DISK_BLOCK];
+            if !(o.read_blocks)(idx, first, &mut b) { return false; }
+            b[head..head + buf.len()].copy_from_slice(buf);
+            return (o.write_blocks)(idx, first, &b);
+        }
+        return disk_write(idx, off, &buf[..cut]) && disk_write(idx, off + cut as u64, &buf[cut..]);
+    }
+    v.resize(span, 0);
     if head != 0 && !(o.read_blocks)(idx, first, &mut v[..DISK_BLOCK]) { return false; }
     if tail_pad != 0 && !(head != 0 && last == 0)
         && !(o.read_blocks)(idx, first + last as u64, &mut v[last * DISK_BLOCK..]) { return false; }
@@ -791,7 +804,8 @@ fn backing_read(kind: VnodeKind, off: u64, buf: &mut [u8]) -> bool {
     }
 }
 
-fn backing_write(kind: VnodeKind, off: u64, buf: &[u8]) -> bool {
+/// Err(-12): a file of the built-in tmpfs found no memory, the same write can be made again. Err(-5): anything else.
+fn backing_write(kind: VnodeKind, off: u64, buf: &[u8]) -> Result<(), i64> {
     match kind {
         VnodeKind::MountedFile { port, file_id } => {
             let mut done = 0usize;
@@ -800,17 +814,17 @@ fn backing_write(kind: VnodeKind, off: u64, buf: &[u8]) -> bool {
                 // None: the mount takes this write only as a message (`serve.fastw=0`, an owner-gated mount), positional too.
                 let n = fscore::fast::pwrite(port, file_id as u64, p, left, at, false, sched::current_pid())
                     .unwrap_or_else(|| reply_val(&mount_write_msg(port, file_id, p as usize, left, false, Some(at))) as isize);
-                if n <= 0 { return false; }
+                if n <= 0 { return Err(-5); }
                 done += n as usize;
             }
-            true
+            Ok(())
         }
         VnodeKind::TmpFile { idx, .. } => {
             let mut tmp = TMP_FILES.lock();
-            if !tmp[idx].in_use() { return false; }
-            tmp_write_kernel(&mut tmp, idx, off as usize, buf)
+            if !tmp[idx].in_use() { return Err(-5); }
+            tmp_write_kernel(&mut tmp, idx, off as usize, buf).map_err(|e| if e == -12 { e } else { -5 })
         }
-        _ => false,
+        _ => Err(-5),
     }
 }
 
@@ -931,6 +945,22 @@ pub fn park_hung_pins(idx: usize, epoch: u64, pages: &[u64]) {
 /// Pages still pinned for timed-out zero-copy requests (diagnostics).
 pub fn hung_pages() -> usize { HUNG.lock().iter().map(|e| e.pages.len()).sum() }
 
+/// `want` bytes for a transfer, or half of it and so on down to one page when memory is fragmented or short (the caller then
+/// moves less and comes back). None: not even that (ENOMEM). Contents unspecified.
+fn bounce(want: usize) -> Option<alloc::vec::Vec<u8>> {
+    let mut n = want;
+    loop {
+        let mut v = alloc::vec::Vec::<u8>::new();
+        if v.try_reserve_exact(n).is_ok() {
+            // SAFETY: u8 has no invalid bit patterns; the callers fill the buffer before anything reads it.
+            unsafe { v.set_len(n); }
+            return Some(v);
+        }
+        if n <= DISK_BLOCK { return None; }
+        n = (n / 2).next_multiple_of(DISK_BLOCK);
+    }
+}
+
 /// One chunk of `read_at`: copy `len` bytes at `off` into the caller's
 /// buffer. `buf_ptr` is a user pointer and is touched with **no lock held**,
 /// so a demand-paging fault there resolves normally.
@@ -943,13 +973,10 @@ fn read_chunk(dev: u16, off: u64, buf_ptr: usize, len: usize) -> isize {
     if let (true, Root::Disk(i)) = (zc, root) {
         if let Some(r) = zc_xfer(i, false, base + off, buf_ptr, n & !(DISK_BLOCK - 1)) { return r; }
     }
-    let n = n.min(MAX_XFER);
-    let mut v = if let Root::Disk(_) = root {
-        // The device overwrites every byte (or the call fails): no zeroing pass.
-        let mut v = alloc::vec::Vec::<u8>::with_capacity(n);
-        unsafe { v.set_len(n); }
-        v
-    } else { alloc::vec![0u8; n] };
+    let Some(mut v) = bounce(n.min(MAX_XFER)) else { return -12 };
+    let n = v.len();
+    // A device overwrites every byte (or the call fails): no zeroing pass.
+    if !matches!(root, Root::Disk(_)) { v.fill(0); }
     let ok = match root {
         Root::Disk(i) => disk_read(i as usize, base + off, &mut v),
         Root::Loop(l) => match loop_backing(l) {
@@ -1030,15 +1057,20 @@ fn write_chunk(dev: u16, off: u64, buf_ptr: usize, len: usize) -> isize {
     if let (true, Root::Disk(i)) = (zc, root) {
         if let Some(r) = zc_xfer(i, true, base + off, buf_ptr, n & !(DISK_BLOCK - 1)) { return r; }
     }
-    let n = n.min(MAX_XFER);
-    let mut v = alloc::vec![0u8; n];
+    let Some(mut v) = bounce(n.min(MAX_XFER)) else { return -12 };
+    let n = v.len();
     if unsafe { sched::uaccess::copy_raw(v.as_mut_ptr(), buf_ptr as *const u8, n) } != 0 { return -14; }
     let ok = match root {
         Root::Disk(i) => disk_write(i as usize, base + off, &v),
-        Root::Loop(l) => match loop_backing(l) {
-            Some(k) => backing_write(k, base + off, &v),
-            None => return -6,
-        },
+        Root::Loop(l) => {
+            // Without memory it waits for the OOM killer, no lock held: an I/O error would damage the filesystem on the loop
+            // device. The binding is looked up again each time, it may have changed meanwhile.
+            let mut w = fscore::kstore::OomWait::new();
+            loop {
+                let Some(k) = loop_backing(l) else { return -6 };
+                match backing_write(k, base + off, &v) { Err(-12) if w.again() => {} r => break r.is_ok() }
+            }
+        }
     };
     if !ok { return -5; }
     n as isize

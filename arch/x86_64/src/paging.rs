@@ -1018,6 +1018,7 @@ pub unsafe extern "C" fn arch_free_user_page_tables(pml4_phys: usize) -> usize {
             }
             mm::buddy::free(pd_phys, 0);
             freed += 1;
+            mm::vmm::teardown_tables_point();
         }
         mm::buddy::free(pdpt_phys, 0);
         freed += 1;
@@ -1149,6 +1150,29 @@ pub unsafe extern "C" fn arch_map_page(
     let mut f = translate_flags(flags);
     f |= PageTableFlags::PRESENT; // Always set present bit for valid mappings
     map_4k(page_table_root, virt, phys, f)
+}
+
+/// Map `pages` pages from `virt` to the physical run from `phys`; the entries are not present yet. One walk per leaf
+/// table (2 MiB) instead of one per page. Returns the pages mapped, fewer only when a table could not be allocated.
+#[no_mangle]
+pub unsafe extern "C" fn arch_map_run(page_table_root: usize, virt: usize, phys: usize, pages: usize, flags: u64) -> usize {
+    let f = translate_flags(flags) | PageTableFlags::PRESENT;
+    let mut done = 0;
+    while done < pages {
+        let va = virt + (done << 12);
+        let first = (va >> 12) & 0x1FF;
+        let n = (512 - first).min(pages - done);
+        let mut t = mm::phys_to_virt(page_table_root) as *mut u64;
+        for sh in [39usize, 30, 21] {
+            t = match ensure_table(t, (va >> sh) & 0x1FF, f) { Some(p) => p, None => return done };
+        }
+        for i in 0..n {
+            // Volatile: one 8-byte store per entry, the hardware walker may read it.
+            t.add(first + i).write_volatile(((phys + ((done + i) << 12)) as u64 & PHYS_ADDR_MASK) | f.bits());
+        }
+        done += n;
+    }
+    done
 }
 
 #[no_mangle]
