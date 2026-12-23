@@ -9870,7 +9870,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         let others = MOUNTING.lock();
         IO_ERR_DEVS.clear(dev_idx, mounts.iter().flatten().map(|m| m.dev).chain(others.iter().copied().filter(|&d| d != dev_idx && d != NO_DEV)));
         drop(others);
-        let port = port::create(owner_pid)?;
+        let Some(port) = port::create(owner_pid) else { *shared_out = Some(MountRes::Failed(-12)); return None; };
         port::register_kernel_handler(port, f2fs_dispatch);
         let s = &CP_SEQ[idx];
         s.done.store(s.started.load(atomic::Ordering::SeqCst), atomic::Ordering::SeqCst);
