@@ -2800,6 +2800,11 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32) -> Resu
     }
 }
 
+/// Why an open with `flags` that ended at a tmpfs symlink itself (it was not to be followed) fails: only O_PATH opens a link.
+fn link_open_err(flags: u32) -> Option<i32> {
+    if flags & O_PATH != 0 { None } else if flags & O_DIRECTORY != 0 { Some(-20) } else { Some(-40) } // ENOTDIR, ELOOP
+}
+
 fn reopen_tmp_idx(pid: u32, idx: usize, flags: u32) -> Result<VnodeKind, i32> {
     let accmode = flags & 0x3;
     let want_read = accmode != O_WRONLY;
@@ -2808,6 +2813,7 @@ fn reopen_tmp_idx(pid: u32, idx: usize, flags: u32) -> Result<VnodeKind, i32> {
     let mut tmp = TMP_FILES.lock();
     let (e, xa) = (&tmp[idx], tmp.xattr(idx));
     if !e.in_use() || e.is_dir { return Err(-2); }
+    if let Some(r) = link_open_err(flags).filter(|_| e.is_link) { return Err(r); }
     let meta = tmp_meta(e);
     let acl = xattr::find(&xa[..], xattr::IDX_ACL_ACCESS, b"");
     if !xattr::access_check(&meta, &cred, acl, want_read, want_write, false) {
@@ -11393,6 +11399,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                     // before access permissions so an unreadable file still
                     // reports "already there" rather than leaking EACCES.
                     if excl { return err_reply(-17); } // EEXIST
+                    if let Some(r) = link_open_err(flags).filter(|_| tmp[idx].is_link) { return err_reply(r); }
                     {
                         let (e, xa) = (&tmp[idx], tmp.xattr(idx));
                         let meta = tmp_meta(e);
