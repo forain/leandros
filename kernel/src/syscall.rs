@@ -21818,6 +21818,9 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
             sched::wake_poll_key(self_key);
         } else {
             sched::widen_poll_masks(self_key, tag.bits);
+            // An edge between the probe and the widening passed the waiter by: its mask did not name the fd yet, and nobody
+            // tells it again.
+            if probe_fd_events_seq(current_pid(), fd, ev.0).0 != 0 { sched::wake_poll_key(self_key); }
         }
     }
     if r == -2 && fd < net_server::SOCK_FD_BASE && vfs::fd_epoll_eperm(tgid, fd) {
