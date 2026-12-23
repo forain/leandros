@@ -602,15 +602,16 @@ fn twice(o: &mut Out) {
 /// something all the time never says EBADF, nor does a dup2 from it.
 fn number(o: &mut Out) {
     #[derive(Clone, Copy)]
-    enum Act { Dup2(i32, i32), Dup(i32), Close(i32) }
+    enum Act { Dup2(i32, i32), Dup(i32), DupFd(i32), Close(i32) }
     fn act(a: Act) -> Result<usize, i32> {
-        res(unsafe { match a { Act::Dup2(x, y) => dup2(x, y), Act::Dup(x) => dup(x), Act::Close(x) => close(x) } } as isize)
+        res(unsafe { match a { Act::Dup2(x, y) => dup2(x, y), Act::Dup(x) => dup(x), Act::DupFd(x) => fcntl(x, 0, 0), Act::Close(x) => close(x) } } as isize)
     }
     let file = unsafe { memfd_create(c"sockrace".as_ptr() as *const u8, 0) };
     assert!(file >= 0, "memfd: errno {}", errno());
     for (name, dom, ty) in [("unix stream", UNIX, STREAM), ("tcp", INET, STREAM)] {
         for what in ["dup2 and dup2 onto a free number", "dup2 and dup2 onto a file", "dup2 and dup2 onto a socket", "dup2 onto a free number and dup",
-                     "dup2 of a socket onto a file and close", "dup2 of a file onto a socket and close", "dup2 of a socket onto a file and dup2 of that"] {
+                     "dup2 of a socket onto a file and close", "dup2 of a file onto a socket and close", "dup2 of a socket onto a file and dup2 of that",
+                     "dup2 of a file onto a socket and dup of that", "dup2 of a file onto a socket and F_DUPFD of that", "dup2 of a socket onto a file and F_DUPFD of that"] {
             // The second thread: 0 wait, 1 do `job`, 2 done, 3 end.
             let step = Arc::new(AtomicU32::new(0));
             let job = Arc::new(std::sync::Mutex::new((Act::Dup(-1), Ok(0))));
@@ -635,6 +636,9 @@ fn number(o: &mut Out) {
                     "dup2 of a socket onto a file and close" => (Act::Dup2(s[0], num), Act::Close(num)),
                     "dup2 of a file onto a socket and close" => (Act::Dup2(file, num), Act::Close(num)),
                     "dup2 of a socket onto a file and dup2 of that" => (Act::Dup2(s[0], num), Act::Dup2(num, t[0])),
+                    "dup2 of a file onto a socket and dup of that" => (Act::Dup2(file, num), Act::Dup(num)),
+                    "dup2 of a file onto a socket and F_DUPFD of that" => (Act::Dup2(file, num), Act::DupFd(num)),
+                    "dup2 of a socket onto a file and F_DUPFD of that" => (Act::Dup2(s[0], num), Act::DupFd(num)),
                     _ => (Act::Dup2(s[0], num), Act::Dup2(t[0], num)),
                 };
                 job.lock().unwrap().0 = his;
@@ -648,7 +652,7 @@ fn number(o: &mut Out) {
                 // Linux: EBUSY while a dup has the number and not yet the file.
                 if a != Ok(num as usize) && a != Err(16) || b.is_err() { bad += 1; first.get_or_insert((a, b)); }
                 unsafe { close(num); }
-                if let (Act::Dup(_), Ok(d)) = (his, b) { if d as i32 != num { shut(d as i32); } }
+                if let (Act::Dup(_) | Act::DupFd(_), Ok(d)) = (his, b) { if d as i32 != num { shut(d as i32); } }
                 shut(s[0]);
                 shut(t[0]);
                 for fd in [s[1], t[1]] { if !drain(fd, 1000).1 { lost += 1; } shut(fd); }
