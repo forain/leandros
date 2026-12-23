@@ -1954,9 +1954,8 @@ struct BlobHandle {
     /// process-wide, allocated from `NEXT_BLOB_HANDLE`) and the isolation is
     /// enforced by comparing this field instead. That yields the property that
     /// matters — no open can map, describe, wait on, EXPORT over PRIME, or
-    /// close a BO belonging to another — without renumbering a handle space
-    /// that `dumb_buffer_phys_order` and the framebuffer path still resolve
-    /// globally.
+    /// close a BO belonging to another — without renumbering the
+    /// handles.
     ///
     /// 0 means "created without an open identity" (the legacy `Driver::handle`
     /// path, which passes open_id 0). Such a BO is reachable from
@@ -2707,7 +2706,7 @@ fn dumb_primary_key(map: &BTreeMap<u32, DumbBuf>, handle: u32) -> u32 {
 /// PRIME_FD_TO_HANDLE for a **dumb / virgl 3D** object: give the IMPORTING
 /// open a gem handle of its own, or the one it already holds on the object.
 ///
-/// WHY. The dumb registry's handle space is global, and FD_TO_HANDLE used to
+/// WHY. Handle numbers are unique over all opens, and FD_TO_HANDLE used to
 /// echo the exporter's handle number to the importer. Upstream gives every
 /// `drm_file` its own handle, and a GEM_CLOSE only retires the caller's. Here
 /// the importer's GEM_CLOSE (`free_dumb`) retired the EXPORTER's handle, and
@@ -2845,6 +2844,25 @@ fn fb_bo_unref(obj: u32) {
     if obj != 0 { bo_release_exported(obj); }
 }
 
+/// Drop the references of all planes of a framebuffer that is gone (`fb_bo_unref`).
+fn fb_unref_all(fb: &DrmFramebuffer) {
+    fb_bo_unref(fb.bo_obj);
+    for &o in &fb.bo_more { fb_bo_unref(o); }
+}
+
+/// A reference on a framebuffer's buffer while its pixels are read without the
+/// device lock. Taken with that lock held, dropped without it.
+struct FbHold(u32);
+
+impl FbHold {
+    fn take(fb: &DrmFramebuffer) -> Option<FbHold> {
+        if fb.bo_obj != 0 && !bo_acquire_obj(fb.bo_obj) { return None; }
+        Some(FbHold(fb.bo_obj))
+    }
+}
+
+impl Drop for FbHold { fn drop(&mut self) { fb_bo_unref(self.0); } }
+
 /// Unlink framebuffer `fb` (already removed from `device.framebuffers`) from
 /// every place that could still present it, and if the scanout is on its
 /// resource, disable the scanout. Called with the DRM device lock held;
@@ -2879,25 +2897,25 @@ fn fb_detach_scanout(device: &mut DrmDevice, fb: &DrmFramebuffer, why: &str) {
 /// scanout has already been moved off it.
 fn fb_release_open(open_id: u32) {
     let mut ext: Vec<u32> = Vec::new();
-    let objs: Vec<u32> = {
+    let gone: Vec<DrmFramebuffer> = {
         let d = get_drm_device();
         let mut g = d.lock();
         let ids: Vec<DrmObjectId> = g.framebuffers.iter()
             .filter(|(_, fb)| fb.owner == open_id)
             .map(|(id, _)| *id)
             .collect();
-        let mut objs = Vec::with_capacity(ids.len());
+        let mut gone = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(fb) = g.framebuffers.remove(&id) {
                 fb_detach_scanout(&mut g, &fb, "creator closed");
-                objs.push(fb.bo_obj);
                 if fb.ext_fb != 0 { ext.push(fb.ext_fb); }
+                gone.push(fb);
             }
         }
-        objs
+        gone
     };
-    FB_SWEPT.fetch_add(objs.len() as u64, Ordering::Relaxed);
-    for obj in objs { fb_bo_unref(obj); }
+    FB_SWEPT.fetch_add(gone.len() as u64, Ordering::Relaxed);
+    for fb in &gone { fb_unref_all(fb); }
     ext_fb_destroy(&ext);
 }
 
@@ -4388,7 +4406,7 @@ pub fn kernel_buf_alloc(pages: u32) -> Option<(u32, usize, usize)> {
 /// Resolve a GEM handle for PRIME/dmabuf export, of EITHER BO kind, **and take
 /// one reference on the object** for the fd that is about to be built.
 ///
-/// The PRIME intercept used to call `dumb_buffer_phys_order` directly, so it
+/// The PRIME intercept used to know dumb buffers only, so it
 /// answered EINVAL for every Venus blob. That one gap gated `vkGetMemoryFdKHR`,
 /// which Mesa's WSI calls for EVERY swapchain image on every DRM-image path
 /// (`wsi_create_native_image_mem` -> `wsi_init_image_dmabuf_fd`) and once more
@@ -9593,29 +9611,32 @@ impl DrmDeviceInterface {
             // A framebuffer we have not uploaded yet: copy its pixels into the
             // cursor resource and publish it.
             Some(fb_id) if fb_id != LAST_CURSOR_FB.load(Ordering::Relaxed) => {
-                let (phys, w, h) = {
+                let (px, w, h, _hold) = {
                     let dev = get_drm_device();
                     let g = dev.lock();
                     match g.get_framebuffer(DrmObjectId(fb_id)) {
-                        Some(fb) => (fb.physical_addresses[0], fb.width, fb.height),
+                        Some(fb) => match FbHold::take(fb) {
+                            Some(hold) => (fb.cpu_pixels(), fb.width as usize, fb.height as usize, hold),
+                            None => return,
+                        },
                         None => return,
                     }
                 };
-                // ADDFB2 falls back to phys 0 for buffers it cannot resolve
-                // (the DRIimage path rather than a dumb buffer). Uploading from
-                // address 0 would push garbage to the host, so refuse loudly
-                // and leave the previous cursor in place.
-                if phys == 0 {
+                // Nothing to read (a buffer without guest pages, or no 32-bit
+                // pixels): the previous cursor stays.
+                let Some((phys, pitch)) = px else {
                     crate::pci::serial_debug("[DRM] cursor fb has no physical backing\n");
                     return;
-                }
-                let bytes = (w as usize)
-                    .saturating_mul(h as usize)
-                    .saturating_mul(4)
-                    .min((crate::vgpu::CURSOR_W * crate::vgpu::CURSOR_H * 4) as usize);
-                let src = unsafe {
-                    slice::from_raw_parts(mm::phys_to_virt(phys as usize) as *const u8, bytes)
                 };
+                // The host's cursor is CURSOR_W x CURSOR_H without padding.
+                let (cw, ch) = (crate::vgpu::CURSOR_W as usize, crate::vgpu::CURSOR_H as usize);
+                let mut img = vec![0u32; cw * ch];
+                let base = mm::phys_to_virt(phys as usize) as *const u32;
+                for y in 0..h.min(ch) {
+                    // Inside the buffer: ADDFB2 checked offset + pitch * height.
+                    unsafe { ptr::copy_nonoverlapping(base.add(y * pitch), img.as_mut_ptr().add(y * cw), w.min(cw)); }
+                }
+                let src = unsafe { slice::from_raw_parts(img.as_ptr() as *const u8, img.len() * 4) };
                 if crate::vgpu::cursor_update(src, 0, 0, x, y) {
                     LAST_CURSOR_FB.store(fb_id, Ordering::Relaxed);
                     if DRM_STATS { CURSOR_UPDATES.fetch_add(1, Ordering::Relaxed); }
@@ -9649,13 +9670,16 @@ impl DrmDeviceInterface {
         EXT_CURSOR_POS.store((x as u32 as u64) << 32 | y as u32 as u64, Ordering::Relaxed);
         match req.fb_id {
             Some(fb_id) if fb_id != LAST_CURSOR_FB.load(Ordering::Relaxed) => {
-                let src = {
+                let (src, _hold) = {
                     let dev = get_drm_device();
                     let g = dev.lock();
                     match g.get_framebuffer(DrmObjectId(fb_id)) {
-                        Some(fb) => crate::gpu_kms::KmsCursorSrc {
-                            token: fb.ext_fb, phys: fb.physical_addresses[0], pitch: fb.pitch,
-                            width: fb.width, height: fb.height,
+                        Some(fb) => match FbHold::take(fb) {
+                            Some(hold) => (crate::gpu_kms::KmsCursorSrc {
+                                token: fb.ext_fb, phys: fb.cpu_pixels().map_or(0, |p| p.0), pitch: fb.pitch,
+                                width: fb.width, height: fb.height,
+                            }, hold),
+                            None => return,
                         },
                         None => return,
                     }
@@ -9692,8 +9716,8 @@ impl DrmDeviceInterface {
     /// Open-scoped for blob BOs: a handle belonging to another open is left
     /// alone, and the call still reports success, because from this open's point
     /// of view the handle simply names nothing — which is the same answer it
-    /// already gave for a handle that was never allocated. Dumb buffers are not
-    /// scoped (see `open_may_reach`).
+    /// already gave for a handle that was never allocated. Dumb buffers follow
+    /// the same rule (see `open_may_reach`).
     fn std_handle_gem_close(&mut self, arg: usize, open_id: u32) -> Result<usize, DriverError> {
         if arg == 0 { return Err(DriverError::InvalidParameter); }
         let c = uread::<drm_gem_close>(arg)?;
@@ -9838,6 +9862,12 @@ impl DrmDeviceInterface {
                     // Metadata only (planes, pitches, offsets, modifier), for the plane commit to judge.
                     let mut fb = DrmFramebuffer::new(cmd2.width, cmd2.height, DrmFormat::Xrgb8888, cmd2.handles[0], cmd2.pitches[0]);
                     fb.bo_obj = fb_bo_ref(cmd2.handles[0], open_id).ok_or(DriverError::NotFound)?;
+                    for i in 1..planes {
+                        match fb_bo_ref(cmd2.handles[i], open_id) {
+                            Some(o) => fb.bo_more[i - 1] = o,
+                            None => { fb_unref_all(&fb); return Err(DriverError::NotFound); }
+                        }
+                    }
                     if let Some(b) = dumb_lookup(cmd2.handles[0], open_id) { fb.physical_addresses[0] = b.phys as u64; }
                     fb
                 }
@@ -9855,7 +9885,7 @@ impl DrmDeviceInterface {
             // Counted only once the list is that long.
             if d.framebuffers.len() >= FBS_PER_OPEN && d.framebuffers.values().filter(|f| f.owner == open_id).count() >= FBS_PER_OPEN {
                 drop(d);
-                fb_bo_unref(fb.bo_obj);
+                fb_unref_all(&fb);
                 if fb.ext_fb != 0 { ext_fb_destroy(&[fb.ext_fb]); }
                 return Err(DriverError::Errno(12));
             }
@@ -9926,7 +9956,7 @@ impl DrmDeviceInterface {
     fn std_handle_rmfb(&mut self, arg: usize, open_id: u32) -> Result<usize, DriverError> {
         if arg == 0 { return Err(DriverError::InvalidParameter); }
         let fb_id = uread::<u32>(arg)?;
-        let obj = {
+        let fb = {
             let dev = get_drm_device();
             let mut g = dev.lock();
             let id = DrmObjectId(fb_id);
@@ -9940,10 +9970,10 @@ impl DrmDeviceInterface {
                 None => return Err(DriverError::NotFound),
             };
             fb_detach_scanout(&mut g, &fb, "RMFB");
-            (fb.bo_obj, fb.ext_fb)
+            fb
         };
-        fb_bo_unref(obj.0);
-        ext_fb_destroy(&[obj.1]);
+        fb_unref_all(&fb);
+        ext_fb_destroy(&[fb.ext_fb]);
         Ok(0)
     }
 

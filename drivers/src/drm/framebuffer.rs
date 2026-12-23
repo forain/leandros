@@ -64,6 +64,8 @@ pub struct DrmFramebuffer {
     /// GEM_CLOSE the buffer, the host resource and guest pages went away, and
     /// the framebuffer — possibly the live scanout — kept naming them.
     pub bo_obj: u32,
+    /// The same for planes 1 to 3 (0 = no such plane).
+    pub bo_more: [u32; 3],
     /// The card0 open that created this framebuffer (0 = no open identity).
     /// `drm_release_open` removes an open's framebuffers when it closes, as
     /// upstream `drm_fb_release` does for a `drm_file`.
@@ -109,6 +111,7 @@ impl DrmFramebuffer {
             blob_res: 0,
             virtio_format: 0,
             bo_obj: 0,
+            bo_more: [0; 3],
             owner: 0,
             ext_fb: 0,
             fourcc: 0,
@@ -132,6 +135,7 @@ impl DrmFramebuffer {
             blob_res: 0,
             virtio_format: 0,
             bo_obj: 0,
+            bo_more: [0; 3],
             owner: 0,
             ext_fb: 0,
             fourcc: 0,
