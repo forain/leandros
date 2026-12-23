@@ -86,6 +86,8 @@ mod imp {
     #[no_mangle] pub extern "C" fn kapi_kvm_tgid_of(pid: u32) -> u32 { sched::tgid_of(pid) }
     #[no_mangle] pub extern "C" fn kapi_kvm_preempt_check() { sched::preempt_check_vcpu() }
     #[no_mangle] pub extern "C" fn kapi_kvm_has_signal() -> bool { sched::signal::has_deliverable_signal() }
+    #[cfg(target_arch = "x86_64")]
+    #[no_mangle] pub extern "C" fn kapi_kvm_monotonic_raw_ns() -> u64 { sched::monotonic_raw_ns() }
     #[no_mangle] pub extern "C" fn kapi_kvm_cpu_id() -> usize { unsafe { sched::cpu_id() } }
     #[no_mangle] pub extern "C" fn kapi_kvm_set_vcpu_mode(in_guest: bool) {
         sched::set_current_vcpu_mode(if in_guest { sched::task::VCPU_IN_GUEST } else { sched::task::VCPU_OUTSIDE })
@@ -425,7 +427,8 @@ mod syms {
         ks!("kapi_kvm_a64_mtetag_set_tagged", kapi_kvm_a64_mtetag_set_tagged),
         ks!("kapi_kvm_a64_mtetag_prepare", kapi_kvm_a64_mtetag_prepare),
     ];
-    #[cfg(target_arch = "x86_64")] #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_X86_64: [KSym; 7] = [
+    #[cfg(target_arch = "x86_64")] #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_X86_64: [KSym; 8] = [
+        ks!("kapi_kvm_monotonic_raw_ns", kapi_kvm_monotonic_raw_ns),
         ks!("kapi_kvm_x86_raw", kapi_kvm_x86_raw),
         ks!("kapi_kvm_x86_selftest_counts", kapi_kvm_x86_selftest_counts),
         ks!("kapi_kvm_x86_caps", kapi_kvm_x86_caps),
