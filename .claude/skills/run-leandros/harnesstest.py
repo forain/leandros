@@ -157,6 +157,30 @@ for name, code, want in (("that_powered_off", "", "exit code 0"), ("that_crashed
 check("hard_kill_reports_that_none_was_started", "no QEMU to kill" in str(driver.hard_kill()))
 shutil.rmtree(tmp)
 
+# The Install button of storeclicktest in a drawn page: a window border, a grey card, text in the button.
+import ppmfind
+W, H, ACC = 400, 200, bytes((99, 208, 223))
+page = [[bytes((27, 27, 27))] * W for _ in range(H)]
+def fill(x0, y0, x1, y1, c):
+    for y in range(y0, y1):
+        page[y][x0:x1] = [c] * (x1 - x0)
+fill(10, 5, 390, 9, ACC)          # top border, longer than a button
+fill(390, 5, 394, 195, ACC)       # right border, narrower
+fill(100, 30, 300, 60, bytes((46, 46, 46)))
+fill(120, 80, 190, 112, ACC)
+fill(136, 90, 174, 102, bytes((0, 0, 0)))
+shot = tempfile.NamedTemporaryFile(suffix=".ppm")
+def save(extra=b""):
+    shot.seek(0); shot.truncate(); shot.write(b"P6\n%d %d\n255\n" % (W, H) + b"".join(b"".join(r) for r in page)[:None if not extra else -3]); shot.flush()
+save()
+at = ppmfind.filled_button(ppmfind.read_ppm(shot.name), 50, 10)
+check("button_is_found_by_its_fill", at is not None and abs(at[0] - 155) <= 1 and abs(at[1] - 95) <= 1)
+fill(120, 80, 190, 112, bytes((27, 27, 27)))
+save()
+check("a_page_without_a_button_has_none", ppmfind.filled_button(ppmfind.read_ppm(shot.name), 50, 10) is None)
+save(b"cut")
+check("a_cut_screenshot_is_an_error", isinstance(outcome(ppmfind.read_ppm, shot.name)[0], ValueError))
+
 # None of this may touch the files of a VM the caller has running.
 if caller:
     check("the_callers_vm_keeps_its_qmp_socket", os.path.exists(f"/tmp/leandros-{caller}-qmp-sockpath") == had_qmp)

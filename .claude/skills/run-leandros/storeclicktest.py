@@ -3,9 +3,11 @@
 
 virgl boot, greeter login as leandro, flathub remote + appstream refresh (network: dl.flathub.org only), then
 `cosmic-store appstream:com.github.tchx84.Flatseal` as the session user, a real pointer click on the page's
-Install button (QMP absolute pointer; STORE_CLICK=x,y;x,y;... are the clicks after the name search (result card, Install)), and the gate: Flatseal appears in
+Install button (QMP absolute pointer), and the gate: Flatseal appears in
 `flatpak --user list` (installed by the store's own FlatpakTransaction), then it runs in the sandbox.
-Env: STORE_PROBE=1 only saves screenshots (probe-1.ppm after the page opened, probe-2.ppm after the click).
+The screen is 1920x1080 or 1280x800, by the QEMU, and the store's window sits elsewhere in each: the result card is
+clicked relative to the search field, the Install button is looked up in the screenshot.
+Env: STORE_CLICK=x,y;x,y;... replaces these clicks (result card, Install). STORE_PROBE=1 only saves screenshots (probe-1.ppm after the page opened, probe-2.ppm after the click).
 Output: <outdir>/store.out. Exit 0 iff installed through the click."""
 import imgclone
 import os, re, subprocess, sys, time
@@ -14,6 +16,7 @@ os.environ.setdefault("LEANDROS_VNC_BASE", "5983")
 SK = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SK)
 import gstsession as g  # noqa: E402
+import ppmfind  # noqa: E402
 driver, drv, log, key, typ = g.driver, g.drv, g.log, g.key, g.typ
 
 arch, out = sys.argv[1], sys.argv[2]
@@ -90,16 +93,32 @@ if not gate:
 ser.pump(30 * scale)
 ppm = g.shot(f"{out}/probe-0.ppm")
 w, h = g.ppm_size(ppm)
-g.click(w * 323 // 1000, h * 163 // 1000, w, h)
+sx, sy = w * 323 // 1000, h * 163 // 1000  # the search field
+g.click(sx, sy, w, h)
 g.key("ctrl-a"); g.typ("Flatseal"); g.key("ret")
 ser.pump(20 * scale)
 g.shot(f"{out}/probe-1.ppm")
-clicks = [tuple(int(v) for v in c.split(",")) for c in os.environ.get("STORE_CLICK", "890,232;978,328").split(";") if c]
-for i, (cx, cy) in enumerate(clicks, 2):
-    log("click at", cx, cy, "of", w, h)
-    g.click(cx, cy, w, h)
+def fail(why):
+    sh("tail -n 25 /tmp/store.log | cut -c1-220", 30); ok()
+    print("storeclick FAIL:", why); sys.exit(1)
+def press(i, at):
+    log("click at", *at, "of", w, h)
+    g.click(*at, w, h)
     ser.pump(15 * scale)
     g.shot(f"{out}/probe-{i}.ppm")
+clicks = [tuple(int(v) for v in c.split(",")) for c in os.environ.get("STORE_CLICK", "").split(";") if c]
+if clicks:
+    for i, at in enumerate(clicks, 2):
+        press(i, at)
+else:
+    press(2, (sx + 300, sy + 62))  # the first result card: one row below the search field, in the right-hand column
+    # the wrong card would install the wrong app and the wait below would only time out
+    if FA not in sh("grep -a 'selected AppId' /tmp/store.log | tail -n 1", 30):
+        fail(f"the click on the first search result did not open {FA}")
+    at = ppmfind.filled_button(ppmfind.read_ppm(f"{out}/probe-2.ppm"), sx + 240, sy + 40)
+    if at is None:
+        fail("no Install button on the app's page (probe-2.ppm)")
+    press(3, at)
 if os.environ.get("STORE_PROBE"):
     sh("tail -n 20 /tmp/store.log | cut -c1-200", 30); ok(); sys.exit(0)
 done = wait_for("installed via the store", lambda: FA in sh("su leandro -c 'flatpak --user list --columns=application'", 60), 1500)
