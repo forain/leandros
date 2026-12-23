@@ -300,9 +300,12 @@ fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
             drivers::pci::serial_line(format_args!("[DRM-SRV] handle VFS_IOCTL cmd={:#010X}", cmd));
         }
 
-        // The only ioctl whose answer depends on WHICH node it arrived on.
-        // Everything else — including every virtgpu 3D ioctl — is identical on
-        // both nodes and keeps routing purely by open_id.
+        // The render node takes the ioctls Linux marks DRM_RENDER_ALLOW and
+        // answers EACCES to the rest (`drm_ioctl_permit`). Those it takes work
+        // as on card0 and route purely by open_id, except the identity.
+        if dev_id == DEV_ID_RENDER && !drivers::drm_device_interface::render_allowed(cmd) {
+            return err_reply(-13); // EACCES
+        }
         if dev_id == DEV_ID_RENDER && cmd == DRM_IOCTL_VERSION {
             return render_node_version(arg_val);
         }
@@ -376,30 +379,9 @@ fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
         serial_debug("[DRM-SRV] handle_ioctl finished, returning\n");
         return res;
     }
- else if msg.tag == 0x12 { // VFS_WRITE
-        let count = arg(msg, 2) as usize;
-        let buf_ptr = arg(msg, 1) as usize;
-
-        if buf_ptr == 0 { return err_reply(-14); } // EFAULT
-        // PAN: bounce the user buffer through kernel memory.
-        // The count is user-sized: clamp it like write(2) and fail with ENOMEM,
-        // not a heap panic, when the bounce cannot be had.
-        let count = count.min(0x7fff_f000);
-        // handle_write copies at most the framebuffer: bounce only that much
-        // (the return value is the copied count, as before).
-        let count = count.min(interface.write_cap());
-        let mut kbuf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-        if kbuf.try_reserve_exact(count).is_err() { return err_reply(-12); } // ENOMEM
-        kbuf.resize(count, 0);
-        if unsafe { sched::uaccess::copy_from_user(kbuf.as_mut_ptr(), buf_ptr, count) } != 0 {
-            return err_reply(-14); // EFAULT
-        }
-        let buf = &kbuf[..];
-
-        match interface.handle_write(buf) {
-            Ok(n) => val_reply(n as u64),
-            Err(_) => err_reply(-5), // EIO
-        }
+ else if msg.tag == vfs_server::VFS_WRITE {
+        // A DRM node has no write(2): Linux answers EINVAL.
+        err_reply(-22)
     } else if msg.tag == vfs_server::VFS_READ {
         // read() on the card fd returns queued drm_event_vblank blobs (page-flip
         // completions). Drain into a kernel-local buffer, then copy into the

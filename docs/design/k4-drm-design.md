@@ -148,8 +148,8 @@ Notes:
   lets Smithay schedule frame N+1. Preserve the console-disable side effect.
 - **ADDFB2/ADDFB present path:** both must, when virtio_gpu is present, create_resource_2d +
   attach_backing(phys) so SETCRTC/PAGE_FLIP/DIRTYFB can transfer_to_host+flush (existing pattern in
-  std_handle_addfb:766). For a plain Limine fb (no virtio_gpu) the phys mapping + handle_write path
-  scans out directly.
+  std_handle_addfb:766). For a plain Limine fb (no virtio_gpu) the phys mapping of the framebuffer
+  is copied to at present time (the DRM nodes have no write(2)).
 - Dumb-mmap hardening (small): in `handle_ioctl_mmap` (:830) validate `requested_phys` is a value
   present in DUMB_BUFFERS before returning it, else Err. (Prevents arbitrary phys mapping; cookie==phys
   stays.) WC page attribute is deferred (perf-only under softpipe; virtio transfer reads coherently).
@@ -360,5 +360,5 @@ Total est: ~1580 LoC.
 - st_rdev offset differs by arch in the stat struct (x86_64 40 / aarch64 32) — write_stat_full already
   branches per-arch for other fields; add rdev at the matching offset. This is the one arch-sensitive edit.
 - KMS scanout takeover is arch-independent: virtio-gpu 2D (SetScanout/ResourceFlush) over PCI works on
-  both; a plain Limine fb falls back to the phys-mapped handle_write path. fb console is disabled on
+  both; a plain Limine fb falls back to copying into the phys-mapped framebuffer at present time. fb console is disabled on
   first SETCRTC/PAGE_FLIP (framebuffer::set_console_disabled(true)).

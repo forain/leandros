@@ -560,15 +560,18 @@ OVLREUSE = ("B=/home/.ovlreuse; hid=0; nl=0; i=0; while [ $i -lt 40 ]; do i=$((i
             "ls -d $B/W/work >/dev/null 2>&1 || hid=$((hid+1)); [ \"$(stat -c %h $B/W)\" = 3 ] || nl=$((nl+1)); "
             "umount $B/M; rm -rf $B 2>/dev/null; [ -d $B ] && { echo 2 > /proc/sys/vm/drop_caches; ls $B/W; rm -rf $B; }; sync; done; "
             "echo \"ovlreuse: hidden=$hid nlink=$nl of $i\"; [ $hid = 0 ] && [ $nl = 0 ]")
-# New objects on an overlay have the modes (and, where the image has setfacl, the ACLs) they have on plain f2fs.
-OVLMODE = ("B=/home/.ovlmode; umount $B/M 2>/dev/null; rm -rf $B; mkdir -p $B/L/low $B/U $B/W $B/M $B/P/low; bad=0; "
+# New objects on an overlay have the modes and ACLs they have on the plain file system, below a directory with a default ACL with
+# a named entry (a), without one (b), and with none. /home: layers are f2fs itself; /tmp: layers go through the VFS (`VfsFs`).
+OVLMODE = ("bad=0; for B in /home/.ovlmode /tmp/.ovlmode; do umount $B/M 2>/dev/null; rm -rf $B; mkdir -p $B/L/low $B/U $B/W $B/M $B/P/low; "
            "mount -t overlay ovl -o lowerdir=$B/L,upperdir=$B/U,workdir=$B/W $B/M || bad=99; "
-           "acl=0; command -v setfacl >/dev/null && command -v getfacl >/dev/null && acl=1; "
-           "for d in $B/P $B/M; do mkdir $d/a; [ $acl = 0 ] || setfacl -d -m u:7:rwx,g::rx,o::- $d/a; "
-           "for m in 000 022 027 077; do for w in . low a; do ( umask $m; cd $d/$w && : > f$m && mkdir d$m && mkfifo p$m && ln -s x l$m && mkdir -m 1777 s$m && : > d$m/f ) || bad=$((bad+1)); done; done; "
-           "( cd $d && find . | sort | while read n; do stat -c '%n %a %F' $n; [ $acl = 0 ] || [ -L $n ] || getfacl $n; done ) > $d.txt; done; "
-           "diff $B/P.txt $B/M.txt || bad=$((bad+1)); [ \"$(stat -c %a $B/M/f022)$(stat -c %a $B/M/low/d077)\" = 644700 ] || bad=$((bad+1)); "
-           "echo \"ovlmode: $(wc -l < $B/M.txt) lines, acl=$acl, bad=$bad\"; umount $B/M; rm -rf $B; [ $bad = 0 ]")
+           "for d in $B/P $B/M; do mkdir $d/a $d/b; D=system.posix_acl_default; F=ffffffff; "
+           "/bin/xattr -W $D 0200000001000700${F}020007000700000004000500${F}10000700${F}20000000$F $d/a || bad=$((bad+1)); "
+           "/bin/xattr -W $D 0200000001000700${F}04000700${F}20000500$F $d/b || bad=$((bad+1)); "
+           "for m in 000 022 027 077; do for w in . low a b; do ( umask $m; cd $d/$w && : > f$m && mkdir d$m && mkfifo p$m && ln -s x l$m && mkdir -m 1777 s$m && : > d$m/f ) || bad=$((bad+1)); done; done; "
+           "( cd $d && find . | sort | while read n; do stat -c '%n %a %F' $n; [ -L $n ] || for x in access default; do /bin/xattr -X system.posix_acl_$x $n 2>/dev/null; done; done ) > $d.txt; done; "
+           "diff $B/P.txt $B/M.txt || bad=$((bad+1)); "
+           "v=\"$(stat -c %a $B/M/f022) $(stat -c %a $B/M/low/d077) $(stat -c %a $B/M/a/p077) $(stat -c %a $B/M/b/p077)\"; [ \"$v\" = '644 700 660 664' ] || { echo \"modes: $v\"; bad=$((bad+1)); }; "
+           "echo \"ovlmode: $B: $(wc -l < $B/M.txt) lines, bad=$bad\"; umount $B/M; rm -rf $B; done; [ $bad = 0 ]")
 OVLLOOP = ("( while [ ! -e /tmp/.ovlstop ]; do sync; sleep 0.2; done ) & bad=0; i=0; while [ $i -lt 8 ]; do i=$((i+1)); "
            "/bin/ovltest > /tmp/.ovlout 2>&1 || { bad=$((bad+1)); grep 'FAIL\\|work_clean:' /tmp/.ovlout; }; done; "
            "touch /tmp/.ovlstop; wait; rm -f /tmp/.ovlstop /tmp/.ovlout; echo \"ovlloop: $bad of $i passes failed\"; [ $bad = 0 ]")
@@ -1263,7 +1266,7 @@ SUITES = {
     # lane v4l2gaps: the V4L2 compliance tool (Alpine v4l-utils) against the vdec-test node with asynchronous jobs.
     "v4l2comp": ["/usr/bin/v4l2-compliance -d /dev/video13"],
     # Fake UVC camera (module uvc, uvc.fake=1): the real capture path through kernel/src/v4l2/camera.rs.
-    "uvc": ["/bin/camtest --probe", "/bin/camtest 8"],
+    "uvc": ["/bin/camtest --probe", "/bin/camtest 8", "/bin/camtest --reopen"],
     # Synthetic sysfs: /sys/class/{drm,input} and the /sys/dev/char node
     # identity libdrm/udev consumers read (lane sysfs).
     "sysfs": [SYSFS_CHECK, "/bin/mnttest sysfsbind", "/bin/mnttest sysfspoll", "/bin/mnttest sysfsmodparam"],

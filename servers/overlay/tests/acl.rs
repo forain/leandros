@@ -176,7 +176,9 @@ fn copy_up_keeps_what_guards_a_file_or_fails() {
     for get in [false, true] {
         for err in [EOPNOTSUPP, EPERM, EIO, ENOSPC] {
             for (ns, n) in [(XattrNs::System, &b"posix_acl_access"[..]), (XattrNs::System, b"posix_acl_default"), (XattrNs::Security, b"capability")] {
-                assert_eq!(copy_up_with(ns, n, get, err), (Err(err), false));
+                // (a mounter in a user namespace may read file capabilities and not write them: the copy has none)
+                let want = if ns == XattrNs::Security && !get && err == EPERM { (Ok(()), true) } else { (Err(err), false) };
+                assert_eq!(copy_up_with(ns, n, get, err), want);
             }
         }
         for err in [EOPNOTSUPP, EPERM] { assert_eq!(copy_up_with(XattrNs::User, b"note", get, err), (Ok(()), true)); }
