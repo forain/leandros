@@ -143,6 +143,49 @@ fn gated_dir_checked_on_cached_lookup() {
     assert!(walk(1).is_ok());
 }
 
+/// `/7` is another process for a caller with a pid namespace of its own: neither finds what the walk of the other one left behind,
+/// each object keeps its node and start token, and a name that is the same for everybody is cached for both.
+#[test]
+fn a_root_name_of_ones_own_is_not_cached_for_others() {
+    use fscore::synth::{DirProvider, Spec, Synth};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    static INNER: AtomicBool = AtomicBool::new(false);
+    struct Pids;
+    impl DirProvider for Pids {
+        fn per_caller(&self) -> bool { true }
+        fn lookup(&self, name: &[u8]) -> Option<Spec> { self.lookup_key(self.key(name).as_deref().unwrap_or(name)) }
+        fn key(&self, name: &[u8]) -> Option<Vec<u8>> { INNER.load(SeqCst).then(|| [&[1u8][..], name].concat()) }
+        fn lookup_key(&self, key: &[u8]) -> Option<Spec> {
+            match key { b"7" => Some(Spec::dir(0o555).owned(1, 1)), [1, b'7'] => Some(Spec::dir(0o555).owned(2, 2)), _ => None }
+        }
+        fn token(&self, key: &[u8]) -> u64 { key.len() as u64 }
+        fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> { if idx == 0 { Some((b"7".to_vec(), self.lookup(b"7")?)) } else { None } }
+    }
+    let fs = Synth::new("proc");
+    fs.add(fscore::synth::ROOT, b"stat", Spec::text("x")).unwrap();
+    fs.set_provider(fscore::synth::ROOT, Arc::new(Pids)).unwrap();
+    let mut sv = Serve::new(fs.clone(), "/");
+    Arc::get_mut(&mut sv).unwrap().set_own_names(|| INNER.load(SeqCst));
+    let h = FakeHost::new("");
+    let walk = |p: &str| match sv.walk(&h, p.as_bytes(), p.as_bytes(), true, &xattr::Cred::ROOT, &Cx::root()) { Ok(n) => (n.ino, n.v.attr.uid), Err(_) => panic!("{p}") };
+    let outer = walk("/7");
+    let stat = walk("/stat");
+    INNER.store(true, SeqCst);
+    let inner = walk("/7");
+    assert_eq!((outer.1, inner.1), (1, 2));
+    assert_ne!(outer.0, inner.0);
+    assert_eq!(walk("/stat"), stat);
+    INNER.store(false, SeqCst);
+    assert_eq!(walk("/7"), outer);
+    // Whoever asks: both nodes are what they were.
+    for on in [false, true] {
+        INNER.store(on, SeqCst);
+        assert_eq!(fs.getattr(Ino(outer.0)).unwrap().uid, 1);
+        assert_eq!(fs.getattr(Ino(inner.0)).unwrap().uid, 2);
+    }
+    INNER.store(false, SeqCst);
+}
+
 // Lane cu4: the per-CPU component cache is validated by dentry/inode shard generations. An unlink that
 // invalidates `(dir, name)` must kill that entry (and only that), and a create of the same name afterwards
 // must be seen by the next walk, with the old inode never answered again.

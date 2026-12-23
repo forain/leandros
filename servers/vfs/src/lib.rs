@@ -3209,9 +3209,37 @@ pub fn proc_claim(rem: &[u8]) -> bool {
     r.strip_prefix(b"self/").is_some_and(proc_below_pid_claim)
 }
 
-/// `st_ino` of a /proc path, the number `stat` reports (a hash of the canonical path): the synth root listing gives its
-/// entries the same one, so `readdir` and `stat` agree.
-pub fn proc_path_ino(path: &[u8]) -> u64 { proc_ino(path) }
+/// `st_ino` of `/proc/<vname><tail>`, the number `stat` reports to a task of the pid namespace `vname` belongs to (a hash of the
+/// path, `proc_ino`): the synth tree gives its entries the same one, so `readdir` and `stat` agree.
+pub fn proc_pid_ino(vname: &[u8], tail: &[u8]) -> u64 {
+    let (tok, digits) = proc_vname_split(vname);
+    let mut p = alloc::vec::Vec::with_capacity(6 + digits.len() + tail.len() + 8);
+    p.extend_from_slice(b"/proc/"); p.extend_from_slice(digits); p.extend_from_slice(tail);
+    if tok != 0 { p.extend_from_slice(&tok.to_le_bytes()); }
+    path_ino(&p, 7)
+}
+
+/// The synth tree keeps a process directory under the pid namespace that numbers it: the digits alone for the initial one, else the
+/// namespace's token (`sched::ns::token`, whose first byte is 1 and so no digit) before them. Every `vname` below is one of these.
+fn proc_vname_split(vname: &[u8]) -> (u64, &[u8]) {
+    match vname.split_first_chunk::<8>() { Some((t, d)) if t[0] == 1 => (u64::from_le_bytes(*t), d), _ => (0, vname) }
+}
+/// `f` with the pid namespace of `vname`, held, and the digits; None when that namespace has ended.
+fn proc_in_ns<T>(vname: &[u8], f: impl FnOnce(sched::ns::NsId, &[u8]) -> Option<T>) -> Option<T> {
+    match proc_vname_split(vname) {
+        (0, d) => f(0, d),
+        (tok, d) => { let ns = sched::ns::by_token(1, tok)?; f(ns.id(), d) }
+    }
+}
+/// The `vname` of the process the calling task calls `name`, when that is not `name` itself.
+pub fn proc_caller_vname(name: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let ns = sched::pidns::cur();
+    if ns == 0 { return None; }
+    let mut v = alloc::vec::Vec::with_capacity(8 + name.len());
+    v.extend_from_slice(&sched::ns::token(ns).to_le_bytes());
+    v.extend_from_slice(name);
+    Some(v)
+}
 /// `st_ino` of a RAMFS entry under /proc (a different hash salt than the per-process nodes).
 pub fn proc_ramfs_ino(path: &[u8]) -> u64 { path_ino(path, 3) }
 
@@ -3241,10 +3269,9 @@ pub fn proc_root_pids_tok_from(from: u32, max: usize, out: &mut alloc::vec::Vec<
 }
 
 /// Up to `max` (<= 256) threads of `vname`'s group with tid >= `from` (kernel numbers), ascending, from one scan of the task
-/// table: (tid, name in the reader's pid namespace, start token as `proc_family_token` gives for the thread).
+/// table: (tid, name in the pid namespace of `vname`, start token as `proc_family_token` gives for the thread).
 pub fn proc_task_tids_from(vname: &[u8], from: u32, max: usize, out: &mut alloc::vec::Vec<(u32, alloc::vec::Vec<u8>, u64)>) {
-    let rn = sched::pidns::pidns_of(sched::current_pid());
-    let Some(pid) = proc_vname_pid(vname) else { return };
+    let Some((rn, pid)) = proc_in_ns(vname, |ns, _| Some((ns, proc_vname_pid(vname)?))) else { return };
     let tg = sched::tgid_of(pid);
     let mut buf = [0u32; 256];
     let n = sched::thread_ids_from(tg, from, &mut buf);
@@ -3283,9 +3310,6 @@ pub fn proc_root_pid_from(from: u32) -> Option<(u32, alloc::vec::Vec<u8>)> {
     }
 }
 
-/// True when `/proc/<name>` is a process directory the caller can see (digits naming a live pid in its namespace).
-pub fn proc_pid_name_live(name: &[u8]) -> bool { proc_vname_pid(name).is_some() }
-
 /// The `idx`-th name `readdir("/proc")` lists that is neither a process directory nor in `skip` (names the synth root
 /// carries itself): RAMFS directories then RAMFS files directly under /proc, as the VFS listing walks them. `true` = directory.
 pub fn proc_root_legacy_all(skip: &dyn Fn(&[u8]) -> bool) -> alloc::vec::Vec<(&'static [u8], bool)> {
@@ -3315,45 +3339,45 @@ pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"com
 pub const PROC_PID_GATED_FILES: &[&[u8]] = &[b"environ", b"maps", b"smaps", b"smaps_rollup"];
 fn proc_moved_file(f: &[u8]) -> bool { PROC_PID_SYNTH_FILES.contains(&f) }
 
-/// Real pid behind `/proc/<vname>` for the calling task's pid namespace, when it is alive.
-fn proc_vname_pid(vname: &[u8]) -> Option<u32> {
+/// Real pid behind `/proc/<vname>`, when it is alive. The same whoever asks.
+fn proc_vname_pid(vname: &[u8]) -> Option<u32> { proc_in_ns(vname, proc_ns_pid) }
+fn proc_ns_pid(ns: sched::ns::NsId, vname: &[u8]) -> Option<u32> {
     if vname.is_empty() || vname.len() > 9 || !vname.iter().all(|b| b.is_ascii_digit()) { return None; }
     let mut v = 0u32;
     for &d in vname { v = v * 10 + (d - b'0') as u32; }
-    let caller = sched::current_pid();
     let gen = sched::task_gen();
-    if let Some(r) = pidc_get(gen, caller, v, 0) { return r; }
-    let p = sched::pidns::from_v(sched::pidns::pidns_of(caller), v).ok().filter(|&p| sched::proc_exists(p));
-    pidc_put(gen, caller, v, 0, p);
+    if let Some(r) = pidc_get(gen, ns as u32, v, 0) { return r; }
+    let p = sched::pidns::from_v(ns, v).ok().filter(|&p| sched::proc_exists(p));
+    pidc_put(gen, ns as u32, v, 0, p);
     p
 }
 
-/// Small lock-free memo of `/proc/<v>[/task/<t>]` name resolution for the caller: (task table generation, caller pid, name, tid
+/// Small lock-free memo of `/proc/<v>[/task/<t>]` name resolution: (task table generation, pid namespace, name, tid
 /// name) -> kernel pid or none. The claim predicate, the walk and the revalidation all resolve the same name within one syscall;
 /// `sched::task_gen()` moves at every task add/remove/leader promotion and when a zombie is reaped, so a hit is always current.
 /// 4 entries, each guarded by its own seqlock (odd = being written; a reader that sees a change retries as a miss).
 struct PidcEnt { seq: atomic::AtomicU64, gen: atomic::AtomicU64, k1: atomic::AtomicU64, k2: atomic::AtomicU64, val: atomic::AtomicU64 }
 const PIDC_NONE: u64 = u64::MAX;
 static PIDC: [PidcEnt; 4] = [const { PidcEnt { seq: atomic::AtomicU64::new(0), gen: atomic::AtomicU64::new(0), k1: atomic::AtomicU64::new(0), k2: atomic::AtomicU64::new(0), val: atomic::AtomicU64::new(0) } }; 4];
-#[inline] fn pidc_slot(caller: u32, v: u32, t: u32) -> usize { ((v ^ t.wrapping_mul(7) ^ caller) & 3) as usize }
-fn pidc_get(gen: u64, caller: u32, v: u32, t: u32) -> Option<Option<u32>> {
-    let e = &PIDC[pidc_slot(caller, v, t)];
+#[inline] fn pidc_slot(ns: u32, v: u32, t: u32) -> usize { ((v ^ t.wrapping_mul(7) ^ ns) & 3) as usize }
+fn pidc_get(gen: u64, ns: u32, v: u32, t: u32) -> Option<Option<u32>> {
+    let e = &PIDC[pidc_slot(ns, v, t)];
     let s0 = e.seq.load(atomic::Ordering::Acquire);
     if s0 & 1 != 0 || s0 == 0 { return None; }
     let (g, k1, k2, val) = (e.gen.load(atomic::Ordering::Relaxed), e.k1.load(atomic::Ordering::Relaxed), e.k2.load(atomic::Ordering::Relaxed), e.val.load(atomic::Ordering::Relaxed));
     atomic::fence(atomic::Ordering::Acquire);
-    if e.seq.load(atomic::Ordering::Relaxed) != s0 || g != gen || k1 != ((caller as u64) << 32 | v as u64) || k2 != t as u64 { return None; }
+    if e.seq.load(atomic::Ordering::Relaxed) != s0 || g != gen || k1 != ((ns as u64) << 32 | v as u64) || k2 != t as u64 { return None; }
     Some(if val == PIDC_NONE { None } else { Some(val as u32) })
 }
-fn pidc_put(gen: u64, caller: u32, v: u32, t: u32, r: Option<u32>) {
+fn pidc_put(gen: u64, ns: u32, v: u32, t: u32, r: Option<u32>) {
     // Only a table that did not move while it was resolved may be remembered.
     if sched::task_gen() != gen { return; }
-    let e = &PIDC[pidc_slot(caller, v, t)];
+    let e = &PIDC[pidc_slot(ns, v, t)];
     let s0 = e.seq.load(atomic::Ordering::Relaxed);
     if s0 & 1 != 0 || e.seq.compare_exchange(s0, s0 + 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() { return; }
     // Order the odd seq before the data stores (seqlock writer pattern); Acquire on the CAS alone does not on aarch64.
     atomic::fence(atomic::Ordering::Release);
-    e.gen.store(gen, atomic::Ordering::Relaxed); e.k1.store((caller as u64) << 32 | v as u64, atomic::Ordering::Relaxed);
+    e.gen.store(gen, atomic::Ordering::Relaxed); e.k1.store((ns as u64) << 32 | v as u64, atomic::Ordering::Relaxed);
     e.k2.store(t as u64, atomic::Ordering::Relaxed); e.val.store(r.map_or(PIDC_NONE, |p| p as u64), atomic::Ordering::Relaxed);
     e.seq.store(s0 + 2, atomic::Ordering::Release);
 }
@@ -3387,20 +3411,21 @@ pub fn proc_task_tid(vname: &[u8], tname: &[u8]) -> Option<u32> {
     if tname.is_empty() || tname.len() > 9 || !tname.iter().all(|b| b.is_ascii_digit()) { return None; }
     let mut v = 0u32;
     for &d in tname { v = v * 10 + (d - b'0') as u32; }
-    let caller = sched::current_pid();
-    let gen = sched::task_gen();
-    // Keyed by the process's kernel pid and the tid name + 1 (0 is the process-name entry kind).
-    if let Some(r) = pidc_get(gen, caller, pid, v.wrapping_add(1)) { return r; }
-    let tid = sched::pidns::from_v(sched::pidns::pidns_of(caller), v).ok()
-        .filter(|&tid| sched::proc_stat_of(tid).is_some() && sched::tgid_of(tid) == sched::tgid_of(pid));
-    pidc_put(gen, caller, pid, v.wrapping_add(1), tid);
-    tid
+    proc_in_ns(vname, |ns, _| {
+        let gen = sched::task_gen();
+        // Keyed by the process's kernel pid and the tid name + 1 (0 is the process-name entry kind).
+        if let Some(r) = pidc_get(gen, ns as u32, pid, v.wrapping_add(1)) { return r; }
+        let tid = sched::pidns::from_v(ns, v).ok()
+            .filter(|&tid| sched::proc_stat_of(tid).is_some() && sched::tgid_of(tid) == sched::tgid_of(pid));
+        pidc_put(gen, ns as u32, pid, v.wrapping_add(1), tid);
+        tid
+    })
 }
 
-/// The next thread of `vname`'s group with tid >= `from` (kernel numbers): (tid, name in the reader's pid namespace).
+/// The next thread of `vname`'s group with tid >= `from` (kernel numbers): (tid, name in the pid namespace of `vname`).
 pub fn proc_task_tid_from(vname: &[u8], from: u32) -> Option<(u32, alloc::vec::Vec<u8>)> {
-    let rn = sched::pidns::pidns_of(sched::current_pid());
-    let tg = sched::tgid_of(proc_vname_pid(vname)?);
+    let (rn, pid) = proc_in_ns(vname, |ns, _| Some((ns, proc_vname_pid(vname)?)))?;
+    let tg = sched::tgid_of(pid);
     let mut next = from;
     loop {
         let mut one = [0u32; 256];
@@ -3436,7 +3461,7 @@ pub fn proc_family_fresh(vname: &[u8], tname: Option<&[u8]>, tok: u64, uid: u32,
     sched::cred::proc_fresh(t, tok, uid, gid)
 }
 
-/// True when `/proc/<vname>[/task/<tname>]` names a live process (thread) of the reader.
+/// True when `/proc/<vname>[/task/<tname>]` names a live process (thread).
 pub fn proc_family_live(vname: &[u8], tname: Option<&[u8]>) -> bool { proc_family_tid(vname, tname).is_some() }
 
 /// Text of `/proc/<vname>[/task/<tname>]/<file>` (a [`PROC_PID_SYNTH_FILES`] name) appended to `out`; empty when the task is gone.
@@ -3461,7 +3486,7 @@ pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, reader: u3
     // The path only selects the file inside the generator: built on the stack (a pid is at most 9 digits).
     let mut path = [0u8; 80];
     let mut l = 0;
-    for part in [&b"/proc/"[..], vname, if tname.is_some() { &b"/task/"[..] } else { &b""[..] }, tname.unwrap_or(&[]), &b"/"[..], file] {
+    for part in [&b"/proc/"[..], proc_vname_split(vname).1, if tname.is_some() { &b"/task/"[..] } else { &b""[..] }, tname.unwrap_or(&[]), &b"/"[..], file] {
         if l + part.len() > path.len() { return; }
         path[l..l + part.len()].copy_from_slice(part); l += part.len();
     }
@@ -19133,12 +19158,17 @@ fn proc_ino(path: &[u8]) -> u64 {
         Some((tail, thread)) => {
             use core::fmt::Write;
             let mut num = alloc::string::String::new();
-            let _ = if thread { write!(num, "/proc/{}/task/{}", sched::current_tgid(), sched::current_pid()) }
-                    else { write!(num, "/proc/{}", sched::current_tgid()) };
+            let (tg, t) = (sched::pidns::self_v(sched::current_tgid()), sched::pidns::self_v(sched::current_pid()));
+            let _ = if thread { write!(num, "/proc/{tg}/task/{t}") } else { write!(num, "/proc/{tg}") };
             buf.extend_from_slice(num.as_bytes());
             buf.extend_from_slice(tail);
         }
         None => buf.extend_from_slice(path),
+    }
+    // The same number is another process in another pid namespace (as `proc_pid_ino`).
+    if buf.get(6).map_or(false, |b| b.is_ascii_digit()) {
+        let ns = sched::pidns::cur();
+        if ns != 0 { buf.extend_from_slice(&sched::ns::token(ns).to_le_bytes()); }
     }
     path_ino(&buf, 7)
 }
