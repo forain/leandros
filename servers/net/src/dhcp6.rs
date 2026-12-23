@@ -4,7 +4,9 @@
 //! exchange for an IA_NA address (/128, valid lifetime enforced; Renew to the server at T1, Rebind
 //! to any server at T2, the lease is kept while it is valid and is solicited again only when it
 //! ends or a server answers NoBinding). The stateless answer is refreshed after
-//! OPTION_INFORMATION_REFRESH_TIME (default 86400 s, at least 600 s). The client DUID is one per host
+//! OPTION_INFORMATION_REFRESH_TIME (default 86400 s, at least 600 s). Unanswered messages are repeated
+//! with the RFC's growing intervals and never given up for good (`dhcp6time`), so a server that is
+//! down for a while is found when it is back. The client DUID is one per host
 //! (`client_duid`): set by userland through `/proc/sys/net/ipv6/dhcp6_duid` (`netctl duid` restores
 //! `/var/lib/dhcp6/duid` at boot), else a DUID-LL of the first NIC by name, persisted by `netctl duid`. Servers and domains join the RDNSS/DNSSL ones in
 //! `/etc/resolv.conf` (`ip6::dns_publish`). The client talks UDP 546 -> [ff02::1:2]:547 through a
@@ -18,7 +20,7 @@ use smoltcp::wire::{IpAddress, IpCidr, IpEndpoint, Ipv6Address};
 use spin::Mutex;
 use drivers::netdev::{self, MAX_NETIF};
 use crate::iface;
-use crate::dhcp6time::refresh_time;
+use crate::dhcp6time::{self, refresh_time};
 
 const SEC: u64 = 1_000_000_000;
 const MODE_NONE: u8 = 0;
@@ -30,11 +32,8 @@ const INFO_SENT: u8 = 1;
 const SOLICIT: u8 = 2;
 const REQUEST: u8 = 3;
 const DONE: u8 = 4;
-const GAVE_UP: u8 = 5;
-const RENEW: u8 = 6;
-const REBIND: u8 = 7;
-/// Transmissions of one message before giving up (RFC 8415 IRT 1 s, doubling, capped at 16 s here).
-const MAX_TRIES: u8 = 6;
+const RENEW: u8 = 5;
+const REBIND: u8 = 6;
 /// IA_NA addresses kept per NIC.
 const ADDR_MAX: usize = 8;
 
@@ -44,8 +43,9 @@ struct D6 {
     st: u8,
     xid: [u8; 3],
     tries: u8,
-    /// Next (re)transmission.
+    /// Next (re)transmission, and when the first one of the exchange was.
     next: u64,
+    began: u64,
     /// Server identifier option body picked from the Advertise.
     server: Vec<u8>,
     /// Address offered / bound and its valid-lifetime end (`ONE_SHOT` = infinite).
@@ -63,9 +63,15 @@ struct D6 {
 }
 impl D6 {
     const fn new() -> D6 {
-        D6 { mode: MODE_NONE, st: IDLE, xid: [0; 3], tries: 0, next: 0, server: Vec::new(), offer: Vec::new(), bound: Vec::new(),
+        D6 { mode: MODE_NONE, st: IDLE, xid: [0; 3], tries: 0, next: 0, began: 0, server: Vec::new(), offer: Vec::new(), bound: Vec::new(),
              dns: Vec::new(), dom: Vec::new(), replies: 0,
              t1_at: u64::MAX, t2_at: u64::MAX, refresh_at: u64::MAX, sent: [0; 4] }
+    }
+    /// A server answered with a failure or without an address: start over, but not at once.
+    fn refused(&mut self, now: u64) {
+        self.st = IDLE;
+        self.tries = 0;
+        self.next = now + dhcp6time::REFUSED_WAIT;
     }
 }
 static ST: Mutex<Vec<D6>> = Mutex::new(Vec::new());
@@ -202,10 +208,10 @@ pub(crate) fn client_duid() -> Vec<u8> {
     b[..n].to_vec()
 }
 
-fn build(msg: u8, d: &D6, duid: &[u8], iaid: u32) -> Vec<u8> {
+fn build(msg: u8, d: &D6, duid: &[u8], iaid: u32, now: u64) -> Vec<u8> {
     let mut p = alloc::vec![msg, d.xid[0], d.xid[1], d.xid[2]];
     opt(&mut p, 1, duid);
-    if !d.server.is_empty() && msg != 1 && msg != 6 { opt(&mut p, 2, &d.server); }
+    if !d.server.is_empty() && dhcp6time::names_server(msg) { opt(&mut p, 2, &d.server); }
     if msg != 11 {
         let mut ia = Vec::new();
         ia.extend_from_slice(&iaid.to_be_bytes());
@@ -221,7 +227,7 @@ fn build(msg: u8, d: &D6, duid: &[u8], iaid: u32) -> Vec<u8> {
         opt(&mut p, 3, &ia);
     }
     opt(&mut p, 6, &[0, 23, 0, 24]);
-    opt(&mut p, 8, &[0, 0]);
+    opt(&mut p, 8, &dhcp6time::elapsed(d.began, now).to_be_bytes());
     // Rapid Commit (RFC 8415 option 14): ask for a two-message exchange.
     if msg == 1 { opt(&mut p, 14, &[]); }
     p
@@ -258,9 +264,8 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
         let (ty, xid) = (g[0], [g[1], g[2], g[3]]);
         let o = opts(&g[4..]);
         with(id, |d| {
-            if d.xid != xid || d.st == IDLE || d.st == DONE || d.st == GAVE_UP { return; }
-            // Our own client identifier must be echoed (RFC 8415 16.x).
-            if let Some((_, c)) = o.iter().find(|x| x.0 == 1) { if **c != duid[..] { return; } }
+            if d.xid != xid || d.st == IDLE || d.st == DONE { return; }
+            if !dhcp6time::for_client(&o, &duid) { return; }
             let status_bad = o.iter().any(|x| x.0 == 13 && x.1.len() >= 2 && (x.1[0] != 0 || x.1[1] != 0));
             // Every usable IA Address of every IA_NA (valid lifetime 0 = the server withdraws it).
             let mut ia_addrs: Vec<([u8; 16], u32, u32)> = Vec::new();
@@ -294,14 +299,14 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
                 }
                 (INFO_SENT, 7) | (REQUEST, 7) | (SOLICIT, 7) | (RENEW, 7) | (REBIND, 7) => {
                     d.replies += 1;
-                    if status_bad { d.st = GAVE_UP; return; }
+                    if status_bad { d.refused(now); return; }
                     if let Some((_, sid)) = o.iter().find(|x| x.0 == 2) { d.server = sid.to_vec(); }
                     for x in &o {
                         if x.0 == 23 { d.dns = x.1.chunks_exact(16).map(|c| c.try_into().unwrap()).collect(); dns_changed = true; }
                         if x.0 == 24 { d.dom = parse_domains(x.1); dns_changed = true; }
                     }
                     if d.mode == MODE_FULL {
-                        if ia_addrs.is_empty() { d.st = GAVE_UP; return; }
+                        if ia_addrs.is_empty() { d.refused(now); return; }
                         // Each address keeps its own valid-lifetime end; the earliest preferred
                         // lifetime drives T1/T2.
                         let key = |e: &([u8; 16], u32, u32)| if e.1 != 0 && e.1 != u32::MAX { e.1 as u64 } else { e.2 as u64 };
@@ -316,11 +321,8 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
                         let ia_t = o.iter().find(|x| x.0 == 3 && x.1.len() >= 12)
                             .map(|x| (u32::from_be_bytes(x.1[4..8].try_into().unwrap()), u32::from_be_bytes(x.1[8..12].try_into().unwrap())))
                             .unwrap_or((0, 0));
-                        let base = if a.1 != 0 && a.1 != u32::MAX { a.1 as u64 } else { a.2 as u64 };
-                        let (mut t1, mut t2) = (ia_t.0 as u64, ia_t.1 as u64);
-                        if t1 == 0 { t1 = base / 2; }
-                        if t2 == 0 { t2 = base * 4 / 5; }
-                        if t2 < t1 { t2 = t1; }
+                        let base = if a.1 != 0 && a.1 != u32::MAX { a.1 } else { a.2 };
+                        let (t1, t2) = dhcp6time::renew_times(ia_t.0, ia_t.1, base, matches!(d.st, RENEW | REBIND));
                         let at = |t: u64, inf: bool| if inf || all_inf { u64::MAX } else { now.saturating_add(t * SEC) };
                         d.t1_at = at(t1, ia_t.0 == u32::MAX);
                         d.t2_at = at(t2, ia_t.1 == u32::MAX);
@@ -374,18 +376,23 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
 
     // Transmission.
     let go = with(id, |d| {
-        if d.mode == MODE_NONE || matches!(d.st, DONE | GAVE_UP) || now < d.next { return None; }
+        if d.mode == MODE_NONE || d.st == DONE || now < d.next { return None; }
+        // The server that advertised does not answer the Request: look for a server again.
+        if d.st == REQUEST && dhcp6time::exhausted(dhcp6time::REQUEST, d.tries) { d.st = IDLE; }
         if d.st == IDLE {
             d.xid = fresh_xid(id, now);
             d.st = if d.mode == MODE_FULL { SOLICIT } else { INFO_SENT };
             d.tries = 0;
         }
-        if d.tries >= MAX_TRIES && !matches!(d.st, RENEW | REBIND) { d.st = GAVE_UP; return None; }
-        let msg = match d.st { SOLICIT => 1, REQUEST => 3, RENEW => 5, REBIND => 6, _ => 11 };
+        let msg = match d.st {
+            SOLICIT => dhcp6time::SOLICIT, REQUEST => dhcp6time::REQUEST, RENEW => dhcp6time::RENEW,
+            REBIND => dhcp6time::REBIND, _ => dhcp6time::INFO_REQUEST,
+        };
         d.sent[match msg { 1 | 3 => 0, 5 => 1, 6 => 2, _ => 3 }] += (msg != 3) as u32;
-        let p = build(msg, d, &duid, iaid);
+        if d.tries == 0 { d.began = now; }
+        let p = build(msg, d, &duid, iaid, now);
         d.tries = d.tries.saturating_add(1);
-        d.next = now + (SEC << (d.tries - 1).min(4));
+        d.next = now + dhcp6time::spread(dhcp6time::rexmit_after(msg, d.tries), fresh_xid(id, now ^ 4)[0], msg, d.tries);
         Some(p)
     });
     if let Some(p) = go {
@@ -394,7 +401,7 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
         if sock.send_slice(&p, dst).is_err() { with(id, |d| { d.tries -= 1; d.next = now + 100_000_000; }); }
     }
     with(id, |d| {
-        if d.mode == MODE_NONE || matches!(d.st, GAVE_UP) { return None; }
+        if d.mode == MODE_NONE { return None; }
         let mut next = if d.st == DONE { u64::MAX } else { d.next };
         for b in &d.bound { next = next.min(b.1); }
         if d.st == DONE { next = next.min(d.t1_at).min(d.t2_at).min(d.refresh_at); }
@@ -409,7 +416,7 @@ pub(crate) fn proc_dhcp6(out: &mut impl Write) {
     for nif in netdev::iter() {
         let Some(d) = t.get(nif.id as usize) else { continue };
         let mode = ["none", "info", "stateful"][d.mode as usize];
-        let st = ["idle", "info-sent", "solicit", "request", "done", "gave-up", "renew", "rebind"][d.st as usize];
+        let st = ["idle", "info-sent", "solicit", "request", "done", "renew", "rebind"][d.st as usize];
         let _ = write!(out, "{} {} {} {:02x}{:02x}{:02x} {} {} ", nif.name(), mode, st, d.xid[0], d.xid[1], d.xid[2], d.tries, d.replies);
         match d.bound.first() { Some((a, _)) => { for b in a { let _ = write!(out, "{:02x}", b); } } None => { let _ = write!(out, "-"); } }
         for a in &d.dns { let _ = write!(out, " "); for b in a { let _ = write!(out, "{:02x}", b); } }
