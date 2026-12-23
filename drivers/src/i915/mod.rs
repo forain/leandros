@@ -84,6 +84,7 @@ pub mod edid;
 pub mod extpipe;
 pub mod uapi_abi;
 pub mod softcs;
+pub mod ctxslots;
 pub mod vmbind;
 pub mod wa;
 pub mod dispwa;

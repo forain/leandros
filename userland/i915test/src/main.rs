@@ -698,6 +698,55 @@ unsafe fn ctx_engine_slots(fd: c_int) {
 // the wake pattern that was a system-wide herd before lane/gpuwake. Read
 // /proc/wakestat and /proc/lockstat around it. Fails only if a wait fails.
 
+/// One open file can have so many contexts that ran something, then ENOSPC. A
+/// destroyed context makes room, and another open file is not affected.
+unsafe fn ctx_limit() {
+    const MOST: usize = 384; // drivers/src/i915/ctxslots.rs PER_OPEN
+    const ENOSPC: i32 = 28;
+    let (a, b) = (open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR), open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR));
+    let run = |fd: c_int, bh: u32, ctx: u32| -> i32 {
+        let mut o = [obj(bh, CB_VA, false)];
+        let mut eb = Execbuf2 { buffers: o.as_mut_ptr() as u64, count: 1, flags: EXEC_NO_RELOC | EXEC_BATCH_FIRST | 1, rsvd1: ctx as u64, ..Default::default() };
+        io(fd, I915_GEM_EXECBUFFER2_WR, &mut eb).err().unwrap_or(0)
+    };
+    let batch = |fd: c_int| -> u32 {
+        let h = gem_create(fd, 4096);
+        let p = map(fd, h, 4096);
+        if h == 0 || p.is_null() { return 0; }
+        *p = 0x0A << 23;
+        munmap(p as *mut c_void, 4096);
+        h
+    };
+    let new = |fd: c_int| -> u32 {
+        let mut cc = CtxCreateExt::default();
+        if io(fd, I915_GEM_CONTEXT_CREATE_EXT, &mut cc).is_ok() { cc.id } else { 0 }
+    };
+    let (ba, bb) = (batch(a), batch(b));
+    let (mut ran, mut last, mut e) = (0, 0, 0);
+    while e == 0 && ran <= MOST {
+        let c = new(a);
+        if c == 0 { e = -1; break; }
+        e = run(a, ba, c);
+        if e == 0 { ran += 1; last = c; }
+    }
+    note(b"contexts of one open file that ran", ran as u64);
+    report(b"ctx_limit_enospc", ran == MOST && e == ENOSPC);
+    report(b"ctx_limit_other_open_runs", run(b, bb, new(b)) == 0);
+    let mut d = HandleVal { handle: last, val: 0 };
+    let gone = io(a, I915_GEM_CONTEXT_DESTROY, &mut d).is_ok() && wait_bo(a, ba);
+    // Hardware frees the place when it sees that the last request is done.
+    let mut e = ENOSPC;
+    let c = new(a);
+    for _ in 0..100 {
+        e = run(a, ba, c);
+        if e != ENOSPC { break; }
+        sleep_ms(10);
+    }
+    report(b"ctx_limit_destroy_makes_room", gone && e == 0);
+    close(a);
+    close(b);
+}
+
 unsafe fn sleep_ms(ms: u64) {
     let ts = [0i64, (ms * 1_000_000) as i64];
     #[cfg(target_arch = "x86_64")]
@@ -1326,7 +1375,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     churn(fd, CHURN_ITERS);
 
-    if exec_ran { coherency(fd); }
+    if exec_ran { coherency(fd); ctx_limit(); }
 
     // ── teardown ─────────────────────────────────────────────────────────────
     if !bp.is_null() { munmap(bp as *mut c_void, 4096); }
