@@ -412,9 +412,10 @@ impl FuseFs {
         let mut pg = first;
         while pg < last && pg - first < STORE_MAX_PAGES {
             if KSTORE.make_room(1, false) {
+                KSTORE.critical(true); // readers wait for the page: a kill must not take this thread before it is there
                 if let Some((token, n)) = KSTORE.begin_fill(key, pg, 1) {
                     let (base, got) = KSTORE.alloc_run(1);
-                    if got == 0 { KSTORE.abort_fill(key, token, pg, n); break; }
+                    if got == 0 { KSTORE.abort_fill(key, token, pg, n); KSTORE.critical(false); break; }
                     let o = (pg * PG as u64 - off) as usize;
                     // SAFETY: `base` is a frame we own until `end_fill` publishes it.
                     unsafe { core::ptr::copy_nonoverlapping(data.as_ptr().add(o), KSTORE.page_ptr(base), PG); }
@@ -422,6 +423,7 @@ impl FuseFs {
                     KSTORE.end_fill(key, token, pg, &[base], PG);
                     if n > 1 { KSTORE.abort_fill(key, token, pg + 1, n - 1); }
                 }
+                KSTORE.critical(false);
             }
             pg += 1;
         }
