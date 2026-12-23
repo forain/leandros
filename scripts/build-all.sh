@@ -1250,17 +1250,11 @@ build_grep() {
     "$ROOT_DIR/userland/grep/build.sh" "$arch"
 }
 
-# Function to build the input-stack ABI shims (libseat, libudev). These are
-# tracked C source (ports/input-stack/shims) that the image previously packed
-# as a prebuilt blob from ~/code/leandros-artifacts/m4-input-ship because
-# nothing in build-all.sh ever invoked the build script; wiring it in here
-# closes that drift hole. Builds both arches in one call; degrades to a
-# warning (not a failure) if the musl toolchain is unavailable, matching the other
-# out-of-repo build dependencies below.
+# Function to build the input-stack ABI shims (libseat, libudev) from ports/input-stack/shims, for the arches whose
+# musl toolchain this run set up. It fails when it cannot: the image has no other copy of them.
 build_input_stack_shims() {
     echo "🔌 Building input-stack shims (libseat, libudev)..."
-    # the arches whose musl toolchain this run set up (a stale sysroot of the other arch must not skip the step);
-    # required: falling back to the old m4-input-ship libudev blob loses input hotplug
+    # named, because a stale sysroot of the other arch must not skip the step
     LEANDROS_SHIMS_REQUIRED=1 ./ports/input-stack/build-shims.sh $_tc_arches
 }
 

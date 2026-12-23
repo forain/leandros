@@ -837,53 +837,28 @@ def main():
     # to the real versioned file). The XKB keymap data + libinput quirks form a
     # deep file tree under /usr/share, enumerated here for size accounting and
     # packed recursively further below.
-    m4_root   = os.path.expanduser(f"~/code/leandros-artifacts/m4-input-ship/{arch}")
     anvil_bin = os.path.expanduser(f"~/code/leandros-artifacts/m3-gl-stack/out/anvil-{arch}")
     wlclient  = os.path.expanduser(f"~/code/leandros-artifacts/m4-client/wlclient-{arch}")
     if os.path.exists(anvil_bin):
         bin_files.append(("anvil", anvil_bin, 0o100755))
     if os.path.exists(wlclient):
         bin_files.append(("wlclient", wlclient, 0o100755))
-    m4_lib_dir = f"{m4_root}/usr/lib"
-    # libseat.so.1 / libudev.so.1 are the two shims whose C source is tracked
-    # (ports/input-stack/shims) and built by ports/input-stack/build-shims.sh,
-    # wired into the normal build via scripts/build-all.sh. Only that fresh
-    # output is used (a missing shim is fatal for every caller, no old-blob fallback), so a
-    # tracked-source edit can never be silently absent from the image. The other libraries
-    # here (libxkbcommon, libinput, ...) are upstream C, not built from this
-    # repo, and always come from the blob.
+    # libseat.so.1 / libudev.so.1 are the two shims whose C source is tracked (ports/input-stack/shims);
+    # ports/input-stack/build-shims.sh, which scripts/build-all.sh runs, builds them. A missing one is fatal for
+    # every caller (build-all, pi-sync, dev-sync): an old copy passes a boot and breaks input or seat later.
     shim_build_dir = f"target/input-stack-sysroot/{arch}/usr/lib"
     # libxkbcommon, libinput, libevdev, libmtdev, libpixman, libdisplay-info, the XKB data and the
     # libinput quirks are Alpine packages now (ports/alpine/world).
     for so in ("libseat.so.1", "libudev.so.1"):
         built = f"{shim_build_dir}/{so}"
         if not os.path.exists(built):
-            # no silent fallback to the old m4-input-ship blob for any caller (build-all, pi-sync, dev-sync): a stale
-            # shim passes a boot and breaks input/seat later
-            sys.exit(f"mkfs: {built} missing: run ports/input-stack/build-shims.sh (or build-all.sh); "
-                     f"the old {m4_lib_dir}/{so} blob is no longer used")
+            sys.exit(f"mkfs: {built} missing: run ports/input-stack/build-shims.sh (or build-all.sh)")
         usr_lib_files.append((so, built, 0o100755))
-    # Recursively enumerate the /usr/share data tree. m4_share_files holds
-    # (image_dir_abspath, name, hostpath); m4_share_dirs holds every directory
-    # (and its ancestors down to /usr/share) that must be created. Directory
-    # inodes are registered into dir_nodes/subdirs after those are defined; the
-    # files are packed after the other add_files_to_dir calls. No symlinks exist
-    # in the staged tree (they were dereferenced when staged), so a plain walk
-    # yields only regular files.
+    # Single files of the image: m4_share_files holds (image directory, name, host path or bytes), m4_share_dirs every
+    # directory to create for them. Directory inodes are registered into dir_nodes/subdirs after those are defined;
+    # the files are packed after the other add_files_to_dir calls.
     m4_share_files = []
     m4_share_dirs  = set()
-    m4_share_src   = f"{m4_root}/usr/share"
-    if False and os.path.isdir(m4_share_src):   # XKB data + libinput quirks come from Alpine packages
-        for dirpath, _dirnames, filenames in os.walk(m4_share_src):
-            rel = os.path.relpath(dirpath, m4_root)   # e.g. usr/share/X11/xkb/symbols
-            parts = rel.split("/")
-            for i in range(2, len(parts) + 1):        # register usr/share ... down (usr already exists)
-                m4_share_dirs.add("/" + "/".join(parts[:i]))
-            image_dir = "/" + rel
-            for fn in sorted(filenames):
-                hp = os.path.join(dirpath, fn)
-                if os.path.isfile(hp):
-                    m4_share_files.append((image_dir, fn, hp))
 
     # ── /sys ─────────────────────────────────────────────────────────────────
     #
@@ -897,7 +872,7 @@ def main():
     # ── M2 Venus ship set (Mesa's virtio Vulkan ICD + the vktest smoke test) ──
     # Sourced from the venus-lane stage dir directly rather than by copying into
     # the m3-gl-stack sysroot. Every ship set above already reads from the stage
-    # dir of the lane that produced it (m3-gl-stack, m4-input-ship, m4-client,
+    # dir of the lane that produced it (m3-gl-stack, m4-client,
     # m5-session-*), so a venus_root of its own is the established shape; folding
     # these into another lane's sysroot would mutate an artifact tree this script
     # does not own and lose the file whenever that sysroot is rebuilt.
