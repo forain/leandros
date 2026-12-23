@@ -28,6 +28,7 @@
 #include <dirent.h>
 #include <stddef.h>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -3448,6 +3449,17 @@ static int t_setns_ioctl(void)
     unsigned uid = 0;
     CHECK(ioctl(uf, NS_GET_OWNER_UID, &uid) == 0 && uid == 1000);
     errno = 0; CHECK(ioctl(nf, NS_GET_OWNER_UID, &uid) == -1 && errno == EINVAL);
+    /* An address that is not the program's own writable memory: EFAULT. */
+    unsigned *pg = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(pg != MAP_FAILED);
+    pg[0] = pg[1] = pg[2] = 0x55555555;
+    CHECK(ioctl(uf, NS_GET_OWNER_UID, pg + 1) == 0 && pg[1] == 1000 && pg[0] == 0x55555555 && pg[2] == 0x55555555);
+    CHECK(mprotect(pg, 4096, PROT_READ) == 0 && munmap((char *)pg + 4096, 4096) == 0);
+    errno = 0; CHECK(ioctl(uf, NS_GET_OWNER_UID, pg) == -1 && errno == EFAULT && pg[0] == 0x55555555);
+    errno = 0; CHECK(ioctl(uf, NS_GET_OWNER_UID, (char *)pg + 4096) == -1 && errno == EFAULT);
+    errno = 0; CHECK(ioctl(uf, NS_GET_OWNER_UID, (void *)0) == -1 && errno == EFAULT);
+    errno = 0; CHECK(ioctl(uf, NS_GET_OWNER_UID, (void *)-4096L) == -1 && errno == EFAULT);
+    munmap(pg, 4096);
     int u0 = open("/proc/self/ns/user", O_RDONLY);
     errno = 0; CHECK(ioctl(u0, NS_GET_PARENT) == -1 && errno == EPERM);
     errno = 0; CHECK(ioctl(u0, NS_GET_USERNS) == -1 && errno == EPERM);
