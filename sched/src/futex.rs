@@ -215,6 +215,9 @@ static EXT_TABLE: Mutex<ExtTable> = Mutex::new(ExtTable { aux: [AUX_NONE; EXT_WA
 /// 0: not known, which is always safe: the end of any task wakes the waiter then.
 /// Written with `FUTEX_TABLE` held.
 static PI_OWNER: [AtomicU32; ALL_WAITERS] = [const { AtomicU32::new(0) }; ALL_WAITERS];
+/// In `PI_OWNER`, with a task: that task has given up its locks by an execve, though it lives. If the word still names it, the
+/// lock is the waiter's to take, as a dead owner's.
+const OWNER_GONE: u32 = 1 << 31;
 /// How many such slots there are: with none, the end of a task costs one load.
 /// Written with `FUTEX_TABLE` held. A locker is counted before it looks whether
 /// the lock's owner lives, and a task has ended before it looks here.
@@ -561,7 +564,7 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
                         // The lock may have been taken in user space since the
                         // others queued. The word may have changed again too,
                         // so where the records differ the owner isn't known.
-                        tbl.set_owner(&key, |was| if was == o { o } else { 0 });
+                        tbl.set_owner(&key, |was| if was & !OWNER_GONE == o { was } else { 0 });
                         i
                     }
                     None    => return -11,
@@ -1249,7 +1252,31 @@ pub fn owner_alive(pid: u32) -> bool {
 /// Task `pid`, a zombie or gone, may have had PI locks: whoever waits for one of
 /// them is woken, and the first to get there takes it (Linux: `exit_pi_state_list`).
 /// So does a waiter whose lock's owner isn't known.
-pub fn owner_died(pid: u32) {
+pub fn owner_died(pid: u32) { owner_ended(pid, false) }
+
+/// Task `pid` runs a new image after an execve: the PI locks that its old image had, or, for a process that another thread's
+/// execve goes on with, its old leader, go to who waits for them (Linux: `futex_exec_release`). The word goes on naming a live
+/// task until a waiter takes it, and that task can't take it before (EDEADLK).
+pub fn owner_execs(pid: u32) { owner_ended(pid, true) }
+
+/// Does the caller, a locker of the PI lock at `uaddr` that has waited, wait for an `owner` that is [`OWNER_GONE`]?
+pub fn futex_pi_owner_gone(uaddr: usize, private: bool, owner: u32) -> bool {
+    if PI_QUEUED.load(Ordering::SeqCst) == 0 { return false; }
+    let Ok(key) = futex_key(uaddr, private) else { return false };
+    let me = current_pid();
+    let tbl = FUTEX_TABLE.lock();
+    let mut i = tbl.head[bucket(&key)];
+    while i != NIL {
+        let cur = i as usize;
+        i = tbl.next[cur];
+        if tbl.slot[cur].is_some_and(|w| w.pid == me && w.pi & PI_LOCKER != 0 && w.key == key) {
+            return PI_OWNER[cur].load(Ordering::Relaxed) == owner | OWNER_GONE;
+        }
+    }
+    false
+}
+
+fn owner_ended(pid: u32, lives: bool) {
     if PI_QUEUED.load(Ordering::SeqCst) == 0 { return; }
     let mut resched = false;
     {
@@ -1266,9 +1293,11 @@ pub fn owner_died(pid: u32) {
                 let Some(w) = tbl.slot[i].as_mut() else { continue };
                 if w.pi & PI_LOCKER == 0 { continue; }
                 left = left.saturating_sub(1);
-                if w.woken { continue; }
                 let owner = PI_OWNER[i].load(Ordering::Relaxed);
                 if owner != pid && owner != 0 { continue; }
+                // Also for one that was woken already and has not looked yet.
+                if lives { PI_OWNER[i].store(pid | OWNER_GONE, Ordering::Relaxed); }
+                if w.woken { continue; }
                 let Some(t) = rq.find_pid_mut(w.pid) else { continue };
                 w.woken = true;
                 if t.state == TaskState::Blocked {

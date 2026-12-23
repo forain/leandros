@@ -91,7 +91,7 @@ pub use clone::{fork_current, fork_current_with, ForkOpts, ChildStart, clone_thr
 pub use signal::{check_and_deliver_signals, restore_signal_frame, sys_sigaction, sys_sigprocmask, sys_sigaltstack, has_deliverable_signal, reset_handlers_on_exec, fault_signal, force_sigsys_seccomp};
 pub use futex::{futex_wait, futex_wake, futex_requeue, futex_wait_keyed, futex_wait_intr, FUTEX_INTERRUPTED, futex_wake_keyed, futex_requeue_keyed};
 pub use futex::{futex_wait_bitset, futex_wake_bitset, futex_wait_requeue_pi, futex_requeue_pi, FUTEX_REQUEUED, futex_wait_multiple, WaitvEntry};
-pub use futex::{futex_has_waiters, futex_pi_queued, futex_pi_leave, futex_pi_taken, owner_alive as futex_owner_alive, task_exists as futex_task_exists, futex_wait_pi, futex_unlock_pi, FUTEX_HANDOFF, futex_key, FutexKey};
+pub use futex::{futex_has_waiters, futex_pi_queued, futex_pi_leave, futex_pi_taken, futex_pi_owner_gone, owner_execs as futex_owner_execs, owner_alive as futex_owner_alive, task_exists as futex_task_exists, futex_wait_pi, futex_unlock_pi, FUTEX_HANDOFF, futex_key, FutexKey};
 pub use task::{SigInfo, SI_USER, SI_KERNEL, SI_TIMER, SI_TKILL, CLD_EXITED, CLD_KILLED, CLD_DUMPED,
                CLD_STOPPED, CLD_CONTINUED,
                SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, BUS_ADRERR, ILL_ILLOPC, FPE_INTDIV, FPE_FLTINV,
@@ -11402,13 +11402,14 @@ pub fn exit(code: i32) -> ! {
     // that rarer case is paid by the next tick. `log_exit` backs both.
     let pidfd_key = poll_key(poll_class::PIDFD, tgid);
     if pid == tgid { wake_poll_key(pidfd_key); } else { request_poll_wake_key(pidfd_key); }
-    // A leader that leaves before its threads isn't reaped for long.
-    futex::owner_died(pid);
     // A sleeping lock above may have parked this task Blocked and woken it
     // Ready: re-assert Zombie so the dispatch loop reaps it at this switch-out.
     if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) {
         if t.state != TaskState::Zombie { t.set_state(TaskState::Zombie); }
     }
+    // A leader that leaves before its threads isn't reaped for long. As a zombie for good: a waiter that is woken here and still
+    // sees a live owner goes back to sleep, and nobody would tell it again.
+    futex::owner_died(pid);
     if asfree::any_armed() { asfree::leader_delay(pid, tgid); }
     yield_now("exit");
     loop { core::hint::spin_loop(); }

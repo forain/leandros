@@ -2027,6 +2027,58 @@ fn requeue_pi_dead_owner() -> bool {
     c.report("requeue_pi_dead_owner")
 }
 
+/// A process execs with a PI lock in shared memory: who waits for it gets it, though the owner's number lives on. The lock is
+/// the main thread's; that one execs, or another thread does and takes its number over.
+fn pi_owner_execs() -> bool {
+    use std::os::unix::process::CommandExt;
+    let mut c = Check(Vec::new());
+    let base = map(4096, MAP_SHARED | MAP_ANON, -1);
+    let (lock, go) = (word(base), word(unsafe { base.add(4) }));
+    let exec = || { let _ = std::process::Command::new("/proc/self/exe").arg("--idle").exec(); unsafe { _exit(9) } };
+    for from_thread in [false, true] {
+        lock.store(0, SeqCst);
+        go.store(0, SeqCst);
+        let owner = unsafe { fork() };
+        if owner == 0 {
+            futex(lock, FUTEX_LOCK_PI, 0, core::ptr::null(), 0);
+            let wait_go = move || while go.load(SeqCst) == 0 { thread::sleep(Duration::from_millis(1)); };
+            if from_thread {
+                thread::spawn(move || { wait_go(); exec(); });
+                loop { thread::sleep(Duration::from_secs(60)); }
+            }
+            wait_go();
+            exec();
+        }
+        c.ok("owner", wake_word(lock, owner as u32));
+        let waiters: Vec<i32> = (0..3).map(|_| {
+            let p = unsafe { fork() };
+            if p == 0 {
+                let r = futex(lock, FUTEX_LOCK_PI, 0, core::ptr::null(), 0);
+                let mine = lock.load(SeqCst) & TID_MASK == gettid();
+                let r2 = futex(lock, FUTEX_UNLOCK_PI, 0, core::ptr::null(), 0);
+                unsafe { _exit(if r != 0 { 1 } else if !mine { 2 } else if r2 != 0 { 3 } else { 0 }); }
+            }
+            let t0 = Instant::now();
+            while thread_state(p as u32) != 'S' && t0.elapsed() < Duration::from_secs(10) { thread::sleep(Duration::from_millis(1)); }
+            p
+        }).collect();
+        c.ok("nobody waits", lock.load(SeqCst) & FUTEX_WAITERS != 0);
+        go.store(1, SeqCst);
+        let t0 = Instant::now();
+        let left = |p: i32| thread_state(p as u32) != 'Z';
+        while waiters.iter().any(|&p| left(p)) && t0.elapsed() < Duration::from_secs(10) { thread::sleep(Duration::from_millis(1)); }
+        for &p in &waiters {
+            if left(p) { c.ok("a waiter never got the lock", false); unsafe { kill(p, SIGKILL); } }
+            c.eq("waiter", wait_child(p) as i64, 0);
+        }
+        unsafe { kill(owner, SIGKILL); }
+        c.eq("the owner ran on", wait_child(owner) as i64, 128 + SIGKILL as i64);
+        if !c.0.is_empty() { c.ok(if from_thread { "(exec from a thread)" } else { "(exec from the main thread)" }, false); break; }
+    }
+    unsafe { munmap(base, 4096); }
+    c.report("pi_owner_execs")
+}
+
 /// Wait until `w` names task `tid`.
 fn wake_word(w: &AtomicU32, tid: u32) -> bool {
     let t0 = Instant::now();
@@ -2183,6 +2235,7 @@ fn wake_address() -> bool {
 
 fn main() {
     let only = std::env::args().nth(1);
+    if only.as_deref() == Some("--idle") { thread::sleep(Duration::from_secs(30)); return; }
     let tests: &[(&str, fn() -> bool)] = &[
         ("shared_memfd_two_maps", shared_memfd_two_maps),
         ("shared_cross_process", shared_cross_process),
@@ -2211,6 +2264,7 @@ fn main() {
         ("pi_dead_owner_asked", pi_dead_owner_asked),
         ("pi_owner_killed", pi_owner_killed),
         ("pi_unlock_killed", pi_unlock_killed),
+        ("pi_owner_execs", pi_owner_execs),
         ("requeue_pi_owner_killed", requeue_pi_owner_killed),
         ("requeue_pi_dead_owner", requeue_pi_dead_owner),
         ("key_reuse", key_reuse),

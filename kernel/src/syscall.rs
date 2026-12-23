@@ -7033,8 +7033,9 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
     };
     // Take the word. Those who stay queued (FUTEX_WAITERS) wait for us then,
     // which must be on record before a kill can end us.
-    let take = |old: u32, new: u32| -> Result<bool, isize> {
-        if new & FUTEX_WAITERS == 0 { return cas(old, new); }
+    // `all`: also with nobody asleep; those who were woken and have not looked yet are told that the lock has an owner again.
+    let take = |old: u32, new: u32, all: bool| -> Result<bool, isize> {
+        if new & FUTEX_WAITERS == 0 && !all { return cas(old, new); }
         let _end = sched::ksync::MustFinish::new();
         let r = cas(old, new);
         if r == Ok(true) { sched::futex_pi_taken(uaddr, private); }
@@ -7059,13 +7060,14 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
             // queued, so our unlock comes through the kernel and wakes them.
             let mut new = tid | (w & FUTEX_OWNER_DIED);
             if sched::futex_has_waiters(uaddr, private, ktid) { new |= FUTEX_WAITERS; }
-            match take(w, new) { Ok(true) => return 0, Ok(false) => {}, Err(e) => return e }
+            match take(w, new, false) { Ok(true) => return 0, Ok(false) => {}, Err(e) => return e }
             continue;
         }
         if owner == tid { return -35; } // EDEADLK
         if try_only { return -11; }     // EWOULDBLOCK
         let owner_k = match sched::pidns::from_cur(owner) { Ok(k) => k, Err(e) => return e };
-        if !sched::futex_owner_alive(owner_k) {
+        // An owner that has exec'ed since gave the lock up to those who waited.
+        if !sched::futex_owner_alive(owner_k) || (queued && sched::futex_pi_owner_gone(uaddr, private, owner_k)) {
             // The word was loaded before the lookup: the owner may have
             // unlocked and exited in between. ESRCH only if the word still
             // names the dead owner, and with FUTEX_WAITERS set in it (Linux);
@@ -7086,7 +7088,7 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
                 }
             }
             let waiters = if sched::futex_has_waiters(uaddr, private, ktid) { FUTEX_WAITERS } else { 0 };
-            match take(marked, tid | FUTEX_OWNER_DIED | waiters) { Ok(true) => return 0, Ok(false) => continue, Err(e) => return e }
+            match take(marked, tid | FUTEX_OWNER_DIED | waiters, true) { Ok(true) => return 0, Ok(false) => continue, Err(e) => return e }
         }
         // Held: make the owner's unlock come to the kernel, then park
         // expecting exactly that word. FUTEX_WAITERS goes in BEFORE any
@@ -9057,6 +9059,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     }
     sched::prof::stamp(42);
     sched::robust::release_orphans(sched::current_tgid());
+    sched::futex_owner_execs(sched::current_pid());
     let pid = current_pid();
     // The descriptors of the old image go while the process still has its old ids and dumpable flag, as on Linux: nobody gets the
     // rights of the new image and finds them. Closing may wait (a FUSE daemon that is told), so it is not in the part below.
