@@ -85,7 +85,27 @@ unsafe fn fail(what: &[u8]) -> i32 {
     4
 }
 
-pub unsafe fn crash(dir: &[u8], seed: u64) -> i32 {
+#[cfg(target_arch = "aarch64")] const SYS_IOCTL: usize = 29;
+#[cfg(target_arch = "x86_64")]  const SYS_IOCTL: usize = 16;
+
+/// `buf` to byte `at` of file `p` through loop device `dev`; `sync` 1: made durable by fsync of the device, 2: by
+/// O_DSYNC. 0, 1 (the write failed) or 2 (the fsync failed).
+unsafe fn loop_write(dev: *const u8, p: *const u8, buf: &[u8], at: u64, sync: u64) -> i32 {
+    let ioctl = |fd: i32, cmd: usize, arg: usize| leandros_libc::syscall::syscall3(SYS_IOCTL, fd as usize, cmd, arg);
+    let file = open(p, O_RDWR, 0);
+    let fd = open(dev, O_RDWR | if sync == 2 { 0o10000 } else { 0 }, 0);
+    if file < 0 || fd < 0 || ioctl(fd, 0x4C00, file as usize) != 0 { return 1; } // LOOP_SET_FD
+    close(file);
+    let r = if lseek(fd, at as off_t, SEEK_SET) != at as off_t || !write_all(fd, buf) { if sync == 2 { 2 } else { 1 } }
+        else if sync == 1 && !fsync(fd) { 2 } else { 0 };
+    ioctl(fd, 0x4C01, 0); // LOOP_CLR_FD
+    close(fd);
+    r
+}
+
+/// `looped`: only the rewrites of o<k>, through a loop device on the file, so that nothing but the flush of that device
+/// makes them durable.
+pub unsafe fn crash(dir: &[u8], seed: u64, looped: bool) -> i32 {
     let mut pb = [0u8; 256];
     let mut pc = [0u8; 256];
     let buf = &mut *core::ptr::addr_of_mut!(CBUF);
@@ -111,6 +131,15 @@ pub unsafe fn crash(dir: &[u8], seed: u64) -> i32 {
         if !fsync(fd) { out(b"FSYNC_FAIL\n"); return 3; }
         close(fd);
     }
+    let mut dev = *b"/dev/loop\0\0\0\0";
+    if looped {
+        let c = open(b"/dev/loop-control\0".as_ptr(), O_RDWR, 0);
+        let n = leandros_libc::syscall::syscall3(SYS_IOCTL, c as usize, 0x4C82, 0) as i64; // LOOP_CTL_GET_FREE
+        if c < 0 || n < 0 || n > 99 { return fail(b"CRASH loop"); }
+        close(c);
+        let i = if n > 9 { dev[9] = b'0' + (n / 10) as u8; 10 } else { 9 };
+        dev[i] = b'0' + (n % 10) as u8;
+    }
     out(b"SETUP\n");
     let mut rng = Rng(0x5EED_C0DE_0000_0000 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut gen = 0u64;
@@ -120,7 +149,7 @@ pub unsafe fn crash(dir: &[u8], seed: u64) -> i32 {
     let mut op = 0u64;
     loop {
         op += 1;
-        let r = rng.below(100);
+        let r = if looped { 40 } else { rng.below(100) };
         if r < 40 {
             // Append.
             let k = rng.below(NA as u64) as usize;
@@ -141,7 +170,7 @@ pub unsafe fn crash(dir: &[u8], seed: u64) -> i32 {
             let b = rng.below(OBLK);
             let n = 1 + rng.below(16.min(OBLK - b));
             gen += 1;
-            if rng.below(4) == 0 {
+            if !looped && rng.below(4) == 0 {
                 // Punch a hole or zero the blocks (KEEP_SIZE: the file stays OBLK blocks long).
                 let mode = if rng.below(2) == 0 { 0x02 | 0x01 } else { 0x10 | 0x01 };
                 line(b"Z", &[k as u64, gen, b, n]);
@@ -158,6 +187,19 @@ pub unsafe fn crash(dir: &[u8], seed: u64) -> i32 {
                 continue;
             }
             line(b"W", &[k as u64, gen, b, n]);
+            if looped {
+                for q in 0..n as usize {
+                    marked(&mut buf[q * 4096..(q + 1) * 4096], okey(k, gen), gen, (b + q as u64) * 4096);
+                }
+                let sync = rng.below(3);
+                match loop_write(&dev as *const u8, path(&mut pb, dir, b"o", Some(k as u64)), &buf[..n as usize * 4096], b * 4096, sync) {
+                    0 => if sync != 0 { line(b"O", &[k as u64, gen, b, n]); },
+                    1 => return fail(b"WRITE_FAIL"),
+                    _ => { out(b"FSYNC_FAIL\n"); return 3; }
+                }
+                if op % 64 == 0 { line(b"TICK", &[op]); }
+                continue;
+            }
             let fd = open(path(&mut pb, dir, b"o", Some(k as u64)), O_RDWR, 0);
             if fd < 0 { return fail(b"CRASH open"); }
             for q in 0..n as usize {

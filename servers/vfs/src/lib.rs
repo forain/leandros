@@ -2053,6 +2053,15 @@ impl HeldFile {
             _ => false,
         }
     }
+    /// fsync: 0 or a negative errno. The built-in tmpfs has nothing to write.
+    fn sync(&self) -> isize {
+        let VnodeKind::MountedFile { port, file_id } = self.kind else { return 0 };
+        let mut m = Message::empty();
+        m.tag = VFS_FSYNC;
+        m.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
+        m.data[8..16].copy_from_slice(&FSYNC_KIND_FILE.to_le_bytes());
+        reply_val(&call_port(port, m)).min(0) as isize
+    }
     /// Length of a regular file (EINVAL for others). Asks the file system: with FUSE it may wait until a signal comes.
     fn len(&self) -> Result<u64, isize> {
         const MODE_AT: usize = if cfg!(target_arch = "x86_64") { 24 } else { 16 };
@@ -12669,7 +12678,8 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
 fn handle_pio(pid: u32, fd: usize, buf_ptr: usize, count: usize, off: u64, write: bool, ap: u64, h: Held) -> Message {
     let (mut tbls, mut own) = (TblSlot::new(), None);
     let Some(ent) = entry_of(pid, fd, h, &mut tbls, &mut own) else { return err_reply(-9) };
-    if ent.flags & O_PATH != 0 { return err_reply(-9); }
+    let flags = ent.flags;
+    if flags & O_PATH != 0 { return err_reply(-9); }
     let d = match ent.kind {
         VnodeKind::BlockDev { dev, .. } => dev,
         // The write may sleep for memory: a seek, write, seek back would let another thread move the offset meanwhile.
@@ -12687,9 +12697,9 @@ fn handle_pio(pid: u32, fd: usize, buf_ptr: usize, count: usize, off: u64, write
     drop(tbls);
     if count == 0 { return val_reply(0); }
     if block::dev_is_char(d) { return if write { err_reply(-9) } else { val_reply(0) }; }
-    let n = if write { block::write_at(d, off, buf_ptr, count) } else { block::read_at(d, off, buf_ptr, count) };
+    let (n, synced) = if write { block::write_at(d, off, buf_ptr, count, flags & 0o10000 != 0) } else { (block::read_at(d, off, buf_ptr, count), 0) };
     if n < 0 { return make_reply(n as i64); }
-    val_reply(n as u64)
+    make_reply(if synced < 0 { synced } else { n } as i64)
 }
 
 /// `handle_write`, except that a write to a built-in tmpfs file (/tmp, /dev/shm, /run, a memfd) that finds no memory
@@ -12758,10 +12768,10 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
         // See the read arm: locks dropped before I/O and before the user
         // buffer is read.
         VnodeKind::BlockDev { dev, pos, .. } => {
-            let (d, p, id) = (*dev, *pos, ent.ofd);
+            let (d, p, id, fl) = (*dev, *pos, ent.ofd, ent.flags);
             drop(tbls);
             if block::dev_is_char(d) { return err_reply(-9); } // EBADF on loop-control
-            let n = block::write_at(d, p, buf_ptr, count);
+            let (n, synced) = block::write_at(d, p, buf_ptr, count, fl & 0o10000 != 0);
             if n < 0 { return make_reply(n as i64); }
             let mut tbls2 = TblSlot::new();
             if let Some(t) = find_tbl(pid, &mut tbls2) {
@@ -12770,7 +12780,8 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
                     if let VnodeKind::BlockDev { pos, .. } = &mut t.fds[fd].kind { *pos = p + n as u64; }
                 }
             }
-            val_reply(n as u64)
+            drop(tbls2);
+            make_reply(if synced < 0 { synced } else { n } as i64) // written, but maybe not durable
         }
         VnodeKind::Pty { pair, is_master } => {
             let (p, m) = (*pair as usize, *is_master);
@@ -17354,7 +17365,7 @@ fn handle_fsync(pid: u32, fd: usize, kind: u64, h: Held) -> Message {
         // succeed and actually commit the device's write cache.
         VnodeKind::BlockDev { dev, .. } => {
             drop(tbls);
-            make_reply(block::flush_dev(dev) as i64)
+            make_reply(block::flush_dev(dev, 0) as i64)
         }
         _ => ok_reply(),
     }

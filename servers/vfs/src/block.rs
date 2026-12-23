@@ -892,15 +892,16 @@ pub fn read_at(dev: u16, off: u64, buf_ptr: usize, len: usize) -> isize {
 }
 
 /// `write(2)` on a block node, chunked like `read_at`.
-pub fn write_at(dev: u16, off: u64, buf_ptr: usize, len: usize) -> isize {
+/// The bytes written or a negative errno, and with `dsync` the result of making them durable (0 or a negative errno).
+pub fn write_at(dev: u16, off: u64, buf_ptr: usize, len: usize, dsync: bool) -> (isize, isize) {
     let (mut done, mut bind) = (0usize, 0u32);
     while done < len {
         let r = write_chunk(dev, off + done as u64, buf_ptr + done, len - done, &mut bind);
-        if r < 0 { return if done > 0 { done as isize } else { r }; }
+        if r < 0 { if done == 0 { return (r, 0); } break; }
         if r == 0 { break; }
         done += r as usize;
     }
-    done as isize
+    (done as isize, if dsync && done > 0 { flush_dev(dev, bind) } else { 0 })
 }
 
 /// Smallest request that pins the caller's pages and DMAs straight into them; below this the
@@ -1195,16 +1196,24 @@ fn blkwrwin(pid: u32, ofd_id: u32, backing: Backing, size: u64, ro: bool, arg: u
 }
 
 /// `fsync(2)` on a block node.
-pub fn flush_dev(dev: u16) -> isize {
+/// `bind`: only while a loop device still has the binding the data was written to (0: any), else ENXIO.
+pub fn flush_dev(dev: u16, bind: u32) -> isize {
     let (root, _, _) = match resolve(dev) { Some(r) => r, None => return -6 };
     match root {
         Root::Disk(i) => match ops() {
             Some(o) => if (o.flush)(i as usize) { 0 } else { -5 },
             None => -6,
         },
-        // A loop device's durability is the backing file's; the mount server
-        // owns that, and the writes above already went through it.
-        Root::Loop(_) => 0,
+        // What was written is in the file's cache: make the file durable, as Linux's loop driver does for a flush
+        // (`lo_req_flush`). With a reference instead of the binding held: a FUSE daemon may use the device meanwhile,
+        // and would wait behind a LOOP_CLR_FD that waits for this. Nothing is bound: nothing is pending.
+        Root::Loop(l) => {
+            let file = match LOOP_FILES[l as usize].read().as_ref() {
+                Some(f) if bind == 0 || bind == f.gen => HeldFile::again(f.kind),
+                _ => return if bind == 0 { 0 } else { -6 },
+            };
+            file.sync()
+        }
     }
 }
 
@@ -1787,7 +1796,7 @@ fn ioctl_inner(pid: u32, ofd_id: u32, wr: bool, dev: u16, cmd: usize, arg: usize
             // (disks-rs), and a partition has nothing to re-read.
             _ => 0,
         },
-        BLKFLSBUF => flush_dev(dev),
+        BLKFLSBUF => flush_dev(dev, 0),
         BLKPG => blkpg(dev, arg),
         LOOP_SET_FD | LOOP_CLR_FD | LOOP_SET_STATUS64 | LOOP_GET_STATUS64
         | LOOP_SET_CAPACITY | LOOP_CHANGE_FD | LOOP_CONFIGURE => match backing {
