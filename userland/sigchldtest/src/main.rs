@@ -103,20 +103,21 @@ extern "C" {
 #[no_mangle]
 pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     let mut failures = 0;
-    let mut failed_cases: [bool; 5] = [false; 5];
+    let mut failed_cases: [bool; 6] = [false; 6];
 
     if !test_sigchld_interrupts_read() { failures += 1; failed_cases[0] = true; }
     if !test_sigchld_interrupts_nanosleep() { failures += 1; failed_cases[1] = true; }
     if !test_nocldwait_handler_gets_sigchld() { failures += 1; failed_cases[2] = true; }
     if !test_pidfd_et_waitid_reaps() { failures += 1; failed_cases[3] = true; }
     if !test_sigchld_after_zombie_pool_spill() { failures += 1; failed_cases[4] = true; }
+    if !test_no_sigchld_after_wait() { failures += 1; failed_cases[5] = true; }
 
     puts(b"--- sigchldtest done ---\n\0".as_ptr());
 
     if failures == 0 {
         puts(b"SIGCHLDTEST: PASS\0".as_ptr());
     } else {
-        let labels: [u8; 5] = [b'a', b'b', b'c', b'd', b'e'];
+        let labels: [u8; 6] = [b'a', b'b', b'c', b'd', b'e', b'f'];
         for (i, &failed) in failed_cases.iter().enumerate() {
             if failed {
                 let prefix = b"SIGCHLDTEST: FAIL ";
@@ -324,4 +325,37 @@ unsafe fn test_sigchld_after_zombie_pool_spill() -> bool {
     }
     for i in 0..n { let mut st: c_int = 0; waitpid(pids[i], &mut st, 0); }
     report(name, ok)
+}
+
+// ── f. SIGCHLD never arrives after waitpid returned the child ────────────────
+//
+// On Linux the signal is pending before the exit can be collected, so its
+// handler has run by the time waitpid is back in user space. Odd rounds poll with
+// WNOHANG, which collects the child as early as possible; even ones block.
+unsafe fn test_no_sigchld_after_wait() -> bool {
+    let name = b"no_sigchld_after_wait\0";
+    const WNOHANG: c_int = 1;
+    if !install_sigchld_handler() { return report(name, false); }
+    sleep_ms(100);
+    let mut late = 0;
+    for i in 0..1000 {
+        SIGCHLD_COUNT.store(0, Ordering::SeqCst);
+        let r = fork();
+        if r == 0 { exit(0); }
+        if r < 0 { return report(name, false); }
+        let mut st: c_int = 0;
+        loop {
+            let w = waitpid(r, &mut st, if i & 1 == 1 { WNOHANG } else { 0 });
+            if w == r { break; }
+            if w < 0 && *__errno_location() != EINTR { return report(name, false); }
+        }
+        if SIGCHLD_COUNT.load(Ordering::SeqCst) != 1 { late += 1; }
+    }
+    if late != 0 {
+        let n = [b'0' + (late / 1000 % 10) as u8, b'0' + (late / 100 % 10) as u8, b'0' + (late / 10 % 10) as u8, b'0' + (late % 10) as u8];
+        write(1, b"late signals of 1000: ".as_ptr(), 22);
+        write(1, n.as_ptr(), 4);
+        write(1, b"\n".as_ptr(), 1);
+    }
+    report(name, late == 0)
 }

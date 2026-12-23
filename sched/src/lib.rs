@@ -811,33 +811,55 @@ fn exit_logged_parent(tgid: Pid) -> Option<Pid> {
 }
 
 /// Lane waitreap: the deferred task is gone (or no drop will run): make its
-/// held exit record reportable, wake the waiters and send the notice. The
-/// parent comes from the record; when no pending record is left (auto-reaped)
-/// the logged parent, then the one captured at exit.
+/// held exit record reportable, wake the waiters and send the notice, all in
+/// one RUN_QUEUE hold. The parent comes from the record; when no pending record
+/// is left (auto-reaped) the logged parent, then the one captured at exit.
 fn release_deferred_report(d: (Pid, Option<(Pid, ExitStatus, u32, u8)>, Pid)) {
     let (dtgid, dn, dparent) = d;
+    let mut rq = RUN_QUEUE.lock();
     let parent = release_exit_hold(dtgid)
         .or_else(|| exit_logged_parent(dtgid))
         .unwrap_or(dn.map_or(dparent, |n| n.0));
-    wake_poll_key_soon(poll_key(poll_class::WAIT, parent));
-    wake_poll_key_soon(poll_key(poll_class::PIDFD, dtgid));
-    if let Some(mut n) = dn {
-        n.0 = parent;
-        if let Some(wq) = workqueue::system() {
-            let _ = wq.queue_fn(move || send_group_exit_notice(dtgid, n));
-        }
-    }
+    rq.unblock_port_keyed(POLL_WAIT_CHANNEL, poll_key(poll_class::WAIT, parent));
+    rq.unblock_port_keyed(POLL_WAIT_CHANNEL, poll_key(poll_class::PIDFD, dtgid));
+    let resumed = dn.and_then(|n| post_exit_signal(&mut rq, dtgid, (parent, n.1, n.2, n.3)));
+    drop(rq);
+    exit_signal_resumed(resumed);
 }
 
-/// Send a settled process's SIGCHLD and wake its waiters (no locks held).
-fn send_group_exit_notice(tgid: Pid, n: (Pid, ExitStatus, u32, u8)) {
+/// Post the exit signal of process `tgid` to its parent: SIGCHLD unless
+/// clone/clone3 asked for another, 0 for none.
+///
+/// Call it in the RUN_QUEUE hold that makes the exit reportable, never later:
+/// wait4 takes the same lock, so whoever collects the child already has the
+/// signal pending, as on Linux (`do_notify_parent` runs under the lock wait4
+/// needs). It used to go out from a worker afterwards, and a parent that had
+/// long collected the child, and maybe installed a SIGCHLD handler since, got
+/// a signal for a child it no longer had. Never earlier either: a handler that
+/// polls wait(WNOHANG) must find the child reportable.
+///
+/// `si_code`/`si_status` come from `ExitStatus`, as `wait4`'s packed status and
+/// `waitid`'s siginfo do: all three describe the same death and must agree.
+///
+/// Process-directed: it goes to any thread of the parent that has not masked it
+/// (tokio blocks SIGCHLD on the main thread). The result is for
+/// `exit_signal_resumed`, once the lock is released.
+fn post_exit_signal(rq: &mut RunQueue, tgid: Pid, n: (Pid, ExitStatus, u32, u8)) -> Option<(Pid, Pid, u32)> {
     let (parent, status, uid, exit_sig) = n;
-    wake_poll_key(poll_key(poll_class::WAIT, parent));
-    wake_poll_key(poll_key(poll_class::PIDFD, tgid));
-    // The clone's exit signal: SIGCHLD unless clone/clone3 asked for another,
-    // 0 for none at all.
-    if exit_sig != 0 {
-        let _ = deliver_signal_process(parent, exit_sig as u32, SigInfo::child(tgid, uid, status));
+    if exit_sig == 0 || exit_sig > 64 { return None; }
+    let (_, _, resumed) = post_signal_process(rq, parent, exit_sig as u32, SigInfo::child(tgid, uid, status));
+    // signalfd / sigtimedwait readers of the parent.
+    rq.unblock_port_keyed(POLL_WAIT_CHANNEL, signal_wake_key(parent));
+    resumed
+}
+
+/// The exit signal was SIGCONT and resumed a stopped parent: that parent's own
+/// parent is told by a worker (it takes RUN_QUEUE again). No locks held.
+fn exit_signal_resumed(resumed: Option<(Pid, Pid, u32)>) {
+    if let Some((tgid, ppid, uid)) = resumed {
+        if let Some(wq) = workqueue::system() {
+            let _ = wq.queue_fn(move || notify_continued(tgid, ppid, uid));
+        }
     }
 }
 
@@ -9506,6 +9528,7 @@ fn scheduler_run_loop() -> ! {
                 if recheck.is_some() {
                     let mut relead: Option<alloc::boxed::Box<Task>> = None;
                     let mut relead_sole = false;
+                    let mut resumed = None;
                     {
                         let mut rq = RUN_QUEUE.lock();
                         AS_DROP_TGID[id].store(0, Ordering::Release);
@@ -9526,6 +9549,11 @@ fn scheduler_run_loop() -> ! {
                                     }
                                 }
                                 late_notice = group_exit_notice(&rq, ztgid, zuid).map(|n| (ztgid, n));
+                                // Reportable from this hold on, unless the
+                                // leader's drop below marked the group again.
+                                if AS_DROP_TGID[id].load(Ordering::Relaxed) == 0 {
+                                    resumed = late_notice.take().and_then(|(g, n)| post_exit_signal(&mut rq, g, n));
+                                }
                                 wake = Some((zparent, ztgid));
                             } else if zdone {
                                 wake = Some((zparent, ztgid));
@@ -9534,9 +9562,11 @@ fn scheduler_run_loop() -> ! {
                     }
                     if let Some(l) = relead.take() {
                         finish_reaped_leader(l, relead_sole);
-                        let _rq = RUN_QUEUE.lock();
+                        let mut rq = RUN_QUEUE.lock();
                         AS_DROP_TGID[id].store(0, Ordering::Release);
+                        if let Some((g, n)) = late_notice.take() { resumed = post_exit_signal(&mut rq, g, n); }
                     }
+                    exit_signal_resumed(resumed);
                     // `group_settled` (a pidfd's "exited") may have changed.
                     percpu::pexit_bump();
                 } else if drop_marked {
@@ -9558,15 +9588,11 @@ fn scheduler_run_loop() -> ! {
                     wake_poll_key_soon(poll_key(poll_class::WAIT, parent));
                     wake_poll_key_soon(poll_key(poll_class::PIDFD, tgid));
                 }
+                // Only the settle-at-removal case above leaves one (kernel
+                // threads, which have no notice).
                 if let Some((tgid, n)) = late_notice.take() {
-                    // SIGCHLD needs task context (it takes RUN_QUEUE and may
-                    // wake the parent's threads): a worker sends it. The wait
-                    // channel is lock-free and goes now.
-                    wake_poll_key_soon(poll_key(poll_class::WAIT, n.0));
-                    wake_poll_key_soon(poll_key(poll_class::PIDFD, tgid));
-                    if let Some(wq) = workqueue::system() {
-                        let _ = wq.queue_fn(move || send_group_exit_notice(tgid, n));
-                    }
+                    let resumed = post_exit_signal(&mut RUN_QUEUE.lock(), tgid, n);
+                    exit_signal_resumed(resumed);
                 }
             } else if drop_marked {
                 // `rq.remove` returned nothing: no drop will run, so the mark
@@ -10358,7 +10384,7 @@ pub fn exit(code: i32) -> ! {
     release_exiting_address_space(pid);
     if asfree::any_armed() { asfree::exit_race(pid, tgid); }
 
-    let (notice, reaped_leader) = {
+    let reaped_leader = {
         let mut rq = RUN_QUEUE.lock();
         let (uid, had_vfork) = match rq.find_pid_mut(pid) {
             Some(t) => {
@@ -10405,8 +10431,8 @@ pub fn exit(code: i32) -> ! {
             // reportable (`notice_deferred`, or the held record).
             if let Some(t) = rq.find_pid_mut(pid) { t.notice_deferred = true; t.deferred_notice = dn; }
             if l.is_some() { hold_exit_record(tgid); }
-            (None, l)
-        } else { (None, None) }
+            l
+        } else { None }
     };
     // Task context with no pending drop of its own: the leader's space was
     // taken by `release_exiting_address_space` above (`finish_reaped_leader`
@@ -10443,28 +10469,14 @@ pub fn exit(code: i32) -> ! {
     // Ignored by default (SIGCHLD is in the default-ignore set), but it wakes
     // a parent blocked in read/epoll_wait with EINTR — which is exactly how
     // tokio's child-reaping learns the child is gone.
+    // The dispatch loop sends it once this task is gone (`post_exit_signal`).
+    //
     // A pidfd poller waits for the whole group to be gone. The leader is the
     // common last thread out and gets the immediate wake; any other thread's
     // exit may be the last one too (the leader can pthread_exit first), and
     // that rarer case is paid by the next tick. `log_exit` backs both.
     let pidfd_key = poll_key(poll_class::PIDFD, tgid);
     if pid == tgid { wake_poll_key(pidfd_key); } else { request_poll_wake_key(pidfd_key); }
-    if let Some(n) = notice {
-        // Process-directed: deliver to any parent thread that hasn't masked
-        // SIGCHLD (tokio blocks it on the main thread), not blindly the leader.
-        // Sent once the whole group is done (`group_settled`), not when the
-        // leader exits: a SIGCHLD-driven reaper that polls wait(WNOHANG) on
-        // the signal must find the child reportable.
-        //
-        // `si_code`/`si_status` come from `ExitStatus`, never recomputed here.
-        // This is the *third* consumer of "did the child exit or was it
-        // killed?", after `wait4`'s packed status and `waitid`'s siginfo, and
-        // those two already drifted once (si_code was hardcoded `CLD_EXITED`
-        // while `wait_status()` reported the kill). A SIGCHLD handler that
-        // switches on `si_code` and a `waitpid` caller that decodes the packed
-        // status are looking at the same death and must agree.
-        send_group_exit_notice(tgid, n);
-    }
     // A sleeping lock above may have parked this task Blocked and woken it
     // Ready: re-assert Zombie so the dispatch loop reaps it at this switch-out.
     if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) {
