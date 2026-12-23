@@ -1942,7 +1942,7 @@ pub enum VnodeKind {
     /// inotify: a valid fd that accepts watches (init/add_watch) but never
     /// delivers events — keeps a config-watch source quiet in an event loop.
     /// `next_wd` hands out monotonic watch descriptors (≥1).
-    /// `inst` is the id of the description the instance lives on (`inotify.rs`).
+    /// `inst` is the number of the instance, on the open file description it was made with (`inotify.rs`).
     Inotify { inst: u32 },
     /// A socket descriptor. `sock` is the socket's handle in the net server
     /// (`SOCK_HANDLE_BASE + slot`); every socket a process holds is one of
@@ -2397,7 +2397,7 @@ fn pos_enter(tbls: &mut TblSlot, tgid: u32, fd: usize, dir: bool) -> Result<PosG
     if multi { g.file = FileRef::new(e, true); }
     let l = if is_file(&e.kind) { ofd::pos_of_id(e.ofd) } else { None };
     tbls.release();
-    if let Some(l) = l { g.lock(tgid, fd, &e, l, Some(seq))?; }
+    if let Some(l) = l { g.lock(tgid, fd, &e, l, Some(seq), true)?; }
     Ok(g)
 }
 
@@ -2406,12 +2406,12 @@ impl PosGuard {
     /// ([`FileRef`]), or a descriptor that nobody else can close. Linux reads O_APPEND after this lock, and it may have
     /// changed since `self.append` was read, with or without a wait here (the lock can become free just before the
     /// attempt): it is read again unless no F_SETFL has completed since `seq`, the [`SETFL_SEQ`] of that reading (None:
-    /// not known). A number that names something else by now says nothing about this file.
-    fn lock(&mut self, tgid: u32, fd: usize, e: &FdEntry, l: &'static ofd::PosLock, seq: Option<u64>) -> Result<(), isize> {
+    /// not known). `wait` false: Err(-11) instead of a wait. A number that names something else by now says nothing about this file.
+    fn lock(&mut self, tgid: u32, fd: usize, e: &FdEntry, l: &'static ofd::PosLock, seq: Option<u64>, wait: bool) -> Result<(), isize> {
         if let VnodeKind::MountedFile { port, file_id } = e.kind {
             if fscore::fast::remote(port) && fscore::fast::open_flags(port, file_id as u64) & fscore::OpenFlags::STREAM != 0 { return Ok(()); }
         }
-        self._lock = ofd::pos_lock(l).ok_or(-4isize)?;
+        self._lock = if wait { ofd::pos_lock(l).ok_or(-4isize)? } else { ofd::pos_try_lock(l).ok_or(-11isize)? };
         if seq != Some(SETFL_SEQ.load(atomic::Ordering::SeqCst)) {
             let mut tbls = TblSlot::new();
             if let Some(t) = find_tbl(tgid, &mut tbls) {
@@ -2428,7 +2428,19 @@ pub fn fd_pos_lock_on(pid: u32, fd: usize, r: &FileRef) -> Result<PosGuard, isiz
     let mut g = PosGuard::none();
     if let Some(e) = &r.e {
         g.append = append_key_of(e);
-        if let Some(l) = ofd::pos_of_id(e.ofd) { g.lock(sched::tgid_of(pid), fd, e, l, None)?; }
+        if let Some(l) = ofd::pos_of_id(e.ofd) { g.lock(sched::tgid_of(pid), fd, e, l, None, true)?; }
+    }
+    Ok(g)
+}
+
+/// [`fd_pos_lock_on`] for RWF_NOWAIT: Err(-11) when somebody else has the lock.
+pub fn fd_pos_try_lock_on(pid: u32, fd: usize, r: &FileRef) -> Result<PosGuard, isize> {
+    let Some(e) = &r.e else { return fd_pos_lock_on(pid, fd, r) }; // nothing to wait for
+    let mut g = PosGuard::none();
+    g.append = append_key_of(e);
+    // Without a reference nobody else has the table: the descriptor stays.
+    if is_file(&e.kind) && (r.held || ofd::pos_shared(e.ofd)) {
+        if let Some(l) = ofd::pos_of_id(e.ofd) { g.lock(sched::tgid_of(pid), fd, e, l, None, false)?; }
     }
     Ok(g)
 }
@@ -2690,6 +2702,34 @@ pub fn fd_is_console_stdio(pid: u32, fd: usize) -> bool {
     }
 }
 
+/// What ioctl(2) asks of a descriptor first, from one look at the table.
+#[derive(Default)]
+pub struct IoctlLook {
+    /// Opened with O_PATH: it names a place, and calls that need an open file answer EBADF.
+    pub path_only: bool,
+    /// [`fd_is_console_stdio`], but no virtual console ([`fd_vt_number`]).
+    pub console: bool,
+    /// [`fd_console_gen`]
+    pub gen: u32,
+}
+pub fn fd_ioctl_look(pid: u32, fd: usize) -> IoctlLook {
+    let mut l = IoctlLook::default();
+    if fd >= FD_NUMBER_CEIL { return l; }
+    let mut tbls = TblSlot::new();
+    let Some(t) = find_tbl(sched::tgid_of(pid), &mut tbls) else { return l };
+    if !t.fds.used(fd) {
+        l.console = t.fds.implicit_console(fd);
+        if l.console { l.gen = t.fds.con_gen; }
+        return l;
+    }
+    l.path_only = t.fds[fd].flags & O_PATH != 0;
+    if let VnodeKind::DevStdio { target_fd, gen } = t.fds[fd].kind {
+        l.console = target_fd != TTY_NODE_FD;
+        l.gen = gen;
+    }
+    l
+}
+
 /// True when `fd` is a console descriptor of a login session that was hung up
 /// (`tty_server::console_hung`): reads are EOF, everything else is EIO.
 pub fn fd_console_hung(pid: u32, fd: usize) -> bool {
@@ -2706,6 +2746,12 @@ pub fn fd_console_gen(pid: u32, fd: usize) -> u32 {
     let Some(tbl) = find_tbl(pid, &mut tbls) else { return 0 };
     if !tbl.fds.used(fd) { return if tbl.fds.implicit_console(fd) { tbl.fds.con_gen } else { 0 }; }
     match tbl.fds[fd].kind { VnodeKind::DevStdio { gen, .. } => gen, _ => 0 }
+}
+
+/// The console generation of the console `pid` started with, whatever its descriptors 0 to 2 are now.
+pub fn console_gen(pid: u32) -> u32 {
+    let mut tbls = TblSlot::new();
+    find_tbl(sched::tgid_of(pid), &mut tbls).map_or(0, |t| t.fds.con_gen)
 }
 
 /// `pid` took the console as its controlling terminal (TIOCSCTTY): its stdio
@@ -2946,6 +2992,14 @@ pub fn fd_ofd(pid: u32, fd: usize) -> Option<u32> {
     let mut tbls = TblSlot::new();
     let tbl = find_tbl(pid, &mut tbls)?;
     if tbl.fds[fd].in_use { Some(tbl.fds[fd].ofd) } else { None }
+}
+
+/// [`fd_ofd`] for a call that needs an open file: `None` also for an O_PATH descriptor (EBADF).
+pub fn fd_ofd_open(pid: u32, fd: usize) -> Option<u32> {
+    if fd >= FD_NUMBER_CEIL { return None; }
+    let mut tbls = TblSlot::new();
+    let e = &find_tbl(sched::tgid_of(pid), &mut tbls)?.fds[fd];
+    if e.in_use && e.flags & O_PATH == 0 { Some(e.ofd) } else { None }
 }
 
 /// Would Linux refuse `epoll_ctl` on `fd` with EPERM? It does for an object
@@ -6520,6 +6574,9 @@ pub extern "C" fn vfs_write_framebuffer(buffer_ptr: *const u8, count: usize) -> 
 use core::sync::atomic;
 
 // ── Static RamFS ──────────────────────────────────────────────────────────────
+
+/// Inode numbers of pipes without a name: this plus the name of the ring, its generation included.
+const PIPE_INO: u64 = 0x1000_0000;
 
 /// Inode number of the console character device.
 ///
@@ -14206,7 +14263,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
     let mut rec = rm.record(kind, flags);
     // (Of a copy of fd 0, 1 or 2 the mount is known only then.)
     let desc = if std_alias.is_some() { 0 } else { ofd::alloc_rec(rec, writer_port(&kind, flags)) };
-    let installed = {
+    let installed = if let Err(e) = block::excl_open(&kind, flags, desc) { Err(e) } else {
         let mut tbls = TblSlot::new();
         match get_or_create(owner, &mut tbls) {
             None => Err(-23), // ENFILE: fd-table pool full
@@ -17645,10 +17702,9 @@ fn handle_inotify_create(pid: u32, flags: u32) -> Message {
     let mut inst = 0;
     if real {
         if o == 0 { return err_reply(-23); }
-        if let Err(e) = inotify::create(o, &inotify_chain(pid)) { ofd::put(o); return err_reply(e); }
+        inst = match inotify::create(o, &inotify_chain(pid)) { Ok(i) => i, Err(e) => { ofd::put(o); return err_reply(e); } };
         // The last put of this description must free the instance.
         ofd::mark_watched(o);
-        inst = o;
     }
     tbl.fds.set(fd, FdEntry { kind: VnodeKind::Inotify { inst }, flags: stored, in_use: true, ofd: o });
     val_reply(fd as u64)
@@ -18566,6 +18622,7 @@ fn handle_poll(pid: u32, fd: usize, want_ofd: u32, events: u32) -> Message {
 /// the kernel routes itself or reports specially: a closed number, the
 /// console (an untracked fd 0-2, a `DevStdio` or `DevVt` proxy), a socket or
 /// epoll alias, a description other than `want_ofd` (when non-zero).
+/// A descriptor opened with O_PATH has no open file to ask: POLLNVAL.
 /// Otherwise (masked-by-nothing revents, edge seq, tag) exactly as
 /// `handle_poll`'s reply reads. `events`: what the caller waits for (0: not known), see `poll_vnode_k`.
 pub fn poll_fd_direct(pid: u32, fd: usize, want_ofd: u32, events: u32) -> Option<(u32, u64, sched::PollTag)> {
@@ -18575,6 +18632,7 @@ pub fn poll_fd_direct(pid: u32, fd: usize, want_ofd: u32, events: u32) -> Option
     let tbl = find_tbl(pid, &mut tbls)?;
     if !tbl.fds.used(fd) { return None; }
     if want_ofd != 0 && tbl.fds[fd].ofd != want_ofd { return None; }
+    if tbl.fds[fd].flags & O_PATH != 0 { return Some((0x20, 0, sched::PollTag::ALL)); } // POLLNVAL
     let kind = tbl.fds[fd].kind;
     drop(tbls);
     if handle_of(&kind).is_some() || matches!(kind, VnodeKind::DevStdio { .. } | VnodeKind::DevVt { .. }) {
@@ -19938,7 +19996,7 @@ fn install_opened(tbl: &mut ProcFdTable, fd: usize, kind: VnodeKind, flags: u32,
 /// a node that reached its driver through `devnode_open`).
 fn install_dev_fd(pid: u32, kind: VnodeKind, flags: u32, on: &OpenMnt, desc: u32) -> Message {
     if let Some((ns, mnt, mfl)) = on.record(kind, flags) { ofd::set_mnt(desc, ns, mnt, mfl); }
-    let installed = {
+    let installed = if let Err(e) = block::excl_open(&kind, flags, desc) { Err(e) } else {
         let mut tbls = TblSlot::new();
         match get_or_create(pid, &mut tbls) {
             None => Err(-23),
@@ -22630,12 +22688,12 @@ fn handle_fstat_inner(kind: VnodeKind, ofd_id: u32, stat_ptr: usize, dev_out: &m
     let mut pipe_owner = (0u32, 0u32);
     let (mode, size, ino): (u32, u64, u64) = match kind {
         VnodeKind::Pipe { ring, .. } => {
-            // st_size on a FIFO is 0 on Linux; the ring index is a stable,
-            // unique-per-pipe inode number, which is what `pipe:[N]` in
-            // /proc/self/fd already reports.
+            // st_size on a FIFO is 0 on Linux. The inode number is the one in
+            // `pipe:[N]` of /proc/<pid>/fd; the generation of the ring is in
+            // it, so a later pipe on the same ring has another.
             let m = pipe::meta(ring);
             pipe_owner = (m.uid, m.gid);
-            (S_IFIFO | m.mode as u32, 0, 0x1000_0000 + ring.index() as u64)
+            (S_IFIFO | m.mode as u32, 0, PIPE_INO + ring.to_bits())
         }
         // A pty end is a character device — `isatty()` is TCGETS, but
         // `ttyname()` additionally readlinks /proc/self/fd/N and demands that
@@ -23305,9 +23363,9 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
         }
         FdInfo::Pipe(r) => {
             let mut b = [0u8; 32]; let pref = b"pipe:["; b[..6].copy_from_slice(pref);
-            let mut n = 6; let mut v = r.index();
+            let mut n = 6; let mut v = PIPE_INO + r.to_bits();
             if v == 0 { b[n] = b'0'; n += 1; }
-            else { let mut d = [0u8; 10]; let mut di = 0; while v > 0 { d[di] = b'0'+(v%10) as u8; di += 1; v /= 10; } for i in (0..di).rev() { b[n] = d[i]; n += 1; } }
+            else { let mut d = [0u8; 20]; let mut di = 0; while v > 0 { d[di] = b'0'+(v%10) as u8; di += 1; v /= 10; } for i in (0..di).rev() { b[n] = d[i]; n += 1; } }
             b[n] = b']'; n += 1;
             let c = n.min(buf_len);
             unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, b.as_ptr(), c); }

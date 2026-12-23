@@ -5520,10 +5520,10 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: usize) -> isize
     loop {
         // The reference is not moved out of the loop: that would be block copies in every call.
         let file = vfs::fd_ref(pid, fd);
-        let r = pwrite_at(pid, fd, &file, buf_ptr, count, offset, 0, false);
+        let r = pwrite_at(pid, fd, &file, buf_ptr, count, offset, 0, false, false);
         if r == -9 && vfs::fd_moved(pid, fd, &file) { continue; }
         if (r == -14 || r == 0) && count > 1 {
-            return write_retry_prefix(r, buf_ptr, count, &mut |l| pwrite_at(pid, fd, &file, buf_ptr, l, offset, 0, false)).0;
+            return write_retry_prefix(r, buf_ptr, count, &mut |l| pwrite_at(pid, fd, &file, buf_ptr, l, offset, 0, false, false)).0;
         }
         return r;
     }
@@ -5536,7 +5536,8 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: usize) -> isize
 /// O_APPEND, 1 (RWF_NOAPPEND) writes at `offset` even on an O_APPEND descriptor,
 /// 2 (RWF_APPEND) writes at end-of-file whatever the descriptor says.
 /// `nowait` (RWF_NOWAIT): EAGAIN while somebody else is appending, as Linux says when the inode is locked.
-fn pwrite_at(pid: u32, fd: usize, r: &vfs::FileRef, buf_ptr: usize, count: usize, offset: usize, ap: u64, nowait: bool) -> isize {
+/// `locked`: the caller holds the position lock and the append lock, over several of these calls.
+fn pwrite_at(pid: u32, fd: usize, r: &vfs::FileRef, buf_ptr: usize, count: usize, offset: usize, ap: u64, nowait: bool, locked: bool) -> isize {
     if (offset as isize) < 0 { return -22; }
     // A file on a mounted volume: positional (see sys_pread64). An O_APPEND
     // descriptor appends, as on Linux.
@@ -5544,7 +5545,7 @@ fn pwrite_at(pid: u32, fd: usize, r: &vfs::FileRef, buf_ptr: usize, count: usize
     if !r.allows(true) { return -9; }
     let flags = r.regular_flags();
     // Not every file system finds the end and writes there in one step (overlay, FUSE).
-    let lock = |r: &vfs::FileRef| match append_lock_of(r.append_key(ap)) {
+    let lock = |r: &vfs::FileRef| match append_lock_of(r.append_key(ap).filter(|_| !locked)) {
         Some(m) if nowait => m.try_lock().map(Some).ok_or(-11),
         m => Ok(m.map(|m| m.lock())),
     };
@@ -5565,7 +5566,10 @@ fn pwrite_at(pid: u32, fd: usize, r: &vfs::FileRef, buf_ptr: usize, count: usize
     }
     drop(append);
     // Get current position; nobody else may use it until it is back.
-    let pos = match vfs::fd_pos_lock_on(pid, fd, r) { Ok(g) => g, Err(e) => return e };
+    let pos = match if locked { Ok(vfs::PosGuard::none()) } else if nowait { vfs::fd_pos_try_lock_on(pid, fd, r) } else { vfs::fd_pos_lock_on(pid, fd, r) } {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
     let r = pos.on(r);
     let _append = match lock(r) { Ok(g) => g, Err(e) => return e };
     let cur_msg = make_vfs_msg(vfs::VFS_LSEEK, &[fd as u64, 0u64, 1 /* SEEK_CUR */]);
@@ -5706,13 +5710,22 @@ fn rw_vectored_on(fd: usize, file: &vfs::FileRef, iov_ptr: usize, iovcnt: usize,
         total = if write { writev_on(fd, file, iov_ptr, iovcnt, ap) } else { sys_readv(fd, iov_ptr, iovcnt) };
         if total < 0 { return total; }
     } else {
-        let mut at_pos = if pos == -1 && !is_sock_handle(fd) { match vfs::fd_pos_lock_on(pid, fd, file) { Ok(g) => g, Err(e) => return e } } else { vfs::PosGuard::none() };
-        at_pos.override_append(file, if pos == -1 { ap } else { 0 });
+        // Several buffers that are appended: nobody else's append comes between them. (The position lock too: a file system
+        // that cannot write at an offset needs it, and it comes before the append lock.)
+        let append = write && file.append_key(ap).is_some();
+        let whole = append && pos != -1 && iovcnt > 1;
+        let mut at_pos = match if (pos != -1 && !whole) || is_sock_handle(fd) { Ok(vfs::PosGuard::none()) }
+            else if append && nowait { vfs::fd_pos_try_lock_on(pid, fd, file) } // EAGAIN
+            else { vfs::fd_pos_lock_on(pid, fd, file) } { Ok(g) => g, Err(e) => return e };
+        at_pos.override_append(file, if pos == -1 || whole { ap } else { 0 });
         // Somebody else is appending: EAGAIN, as Linux says when the inode is locked.
         let _append = match append_lock_for(&at_pos) {
+            Some(m) if whole && !nowait => Some(m.lock()),
             Some(m) if write => match m.try_lock() { Some(g) => Some(g), None => return -11 },
             _ => None,
         };
+        // Under the locks each buffer goes where they were taken for, whatever another thread does to O_APPEND now.
+        let ap = if whole { at_pos.append_arg() } else { ap };
         for i in 0..iovcnt {
             let (base, len) = iov_at(iov_ptr, i);
             let len = iov_budget(len, total as usize);
@@ -5735,7 +5748,7 @@ fn rw_vectored_on(fd: usize, file: &vfs::FileRef, iov_ptr: usize, iovcnt: usize,
                 // block on locks or data that is not there yet, not one of
                 // zero I/O.
                 let at = (pos as usize).saturating_add(total0 as usize);
-                if write { pwrite_at(pid, fd, file, base, len, at, ap, nowait) } else { pread_at(pid, fd, file, base, len, at) }
+                if write { pwrite_at(pid, fd, file, base, len, at, ap, nowait, whole) } else { pread_at(pid, fd, file, base, len, at) }
             } };
             let mut n = xfer(len);
             if write && (n == -14 || n == 0) {
@@ -12944,9 +12957,12 @@ fn mount_point_static(target_str: &str) -> &'static str {
     }
 }
 
-/// Device, read-only, mount point, and the claim on the disk that keeps an eject away: hold it until the mount is in its file
-/// system's table.
-fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize, bool, &'static str, drivers::blkdev::DiskClaim), isize> {
+/// What keeps an eject and an O_EXCL open away from the device of a mount that is being made. (In this order: the claim keeps
+/// the thread from being removed before both are given back.)
+struct BlkClaim(#[allow(dead_code)] vfs::block::Mounting, #[allow(dead_code)] drivers::blkdev::DiskClaim);
+
+/// Device, read-only, mount point, and the claim on the device: hold it until the mount is in its file system's table.
+fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize, bool, &'static str, BlkClaim), isize> {
     let (source_str, target_str, flags) = (c.source, c.target_str, c.flags);
     const MS_RDONLY: usize = 1;
     // Source forms: `/dev/root` (resolved now — see blkdev::resolve_root),
@@ -12997,6 +13013,7 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
     if drivers::blkdev::describe(dev_idx).map_or(true, |d| d.gone) {
         return Err(-6); // ENXIO
     }
+    let claim = BlkClaim(vfs::block::mount_begins(drivers::blkdev::dev_path(dev_idx)[5..].as_bytes())?, claim); // EBUSY: open with O_EXCL
 
     if !probe(dev_idx) { return Err(-22); } // EINVAL
 
@@ -15326,6 +15343,10 @@ fn sys_lseek(fd: usize, offset: usize, whence: usize) -> isize {
 // The flags belong to the console's open file description on Linux, which a
 // fork shares and an exec keeps: the child gets a copy at fork
 // (`stdio_flags_fork`), exec leaves them alone, a leader's exit drops them.
+// With `console.sharedflags=1` on the command line they are the open file's:
+// one word for the system console and one for that of the login session
+// (`SHARED_FLAGS`), seen by every process on it. Off by default: a program
+// that ends with O_NONBLOCK set leaves it to the shell, as on Linux.
 const O_NONBLOCK: u32 = 0x800;
 
 static STDIO_FLAGS: spin::Mutex<alloc::collections::BTreeMap<u32, u32>> =
@@ -15335,6 +15356,22 @@ static STDIO_FLAGS: spin::Mutex<alloc::collections::BTreeMap<u32, u32>> =
 /// case is one relaxed load and no lock.
 static STDIO_FLAGS_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+/// `[system console, login session's]`: the flags, with the console generation they belong to in the upper half. A new session
+/// begins without any.
+static SHARED_FLAGS: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn stdio_flags_shared() -> bool {
+    static KNOB: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    match KNOB.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => {
+            let on = crate::boot_cmdline().is_some_and(|c| c.split_ascii_whitespace().any(|w| w == "console.sharedflags=1"));
+            KNOB.store(1 + on as u8, core::sync::atomic::Ordering::Relaxed);
+            on
+        }
+        k => k == 2,
+    }
+}
+
 #[inline]
 fn stdio_flags_any() -> bool {
     STDIO_FLAGS_LEN.load(core::sync::atomic::Ordering::Relaxed) != 0
@@ -15343,6 +15380,11 @@ fn stdio_flags_any() -> bool {
 /// `tgid`'s console status flags (0 when none were set).
 fn stdio_flags(tgid: u32) -> u32 {
     if !stdio_flags_any() { return 0; }
+    if stdio_flags_shared() {
+        let gen = vfs::console_gen(tgid);
+        let v = SHARED_FLAGS[(gen != 0) as usize].load(core::sync::atomic::Ordering::Relaxed);
+        return if (v >> 32) as u32 == gen { v as u32 } else { 0 };
+    }
     STDIO_FLAGS.lock().get(&tgid).copied().unwrap_or(0)
 }
 
@@ -15357,7 +15399,7 @@ fn stdio_nonblocking(pid: u32) -> bool {
 /// plain thread's exit leaves its group's flags alone (they are keyed by
 /// tgid, which only a leader's pid matches).
 fn stdio_flags_close_all(pid: u32) {
-    if !stdio_flags_any() { return; }
+    if !stdio_flags_any() || stdio_flags_shared() { return; }
     let mut tbl = STDIO_FLAGS.lock();
     tbl.remove(&pid);
     STDIO_FLAGS_LEN.store(tbl.len(), core::sync::atomic::Ordering::Relaxed);
@@ -15370,11 +15412,20 @@ fn set_stdio_flags(pid: u32, flags: u32) {
 /// fork: the child shares the parent's console description on Linux, so it
 /// starts with the parent's flags.
 fn stdio_flags_fork(parent_tgid: u32, child_tgid: u32) {
+    if stdio_flags_shared() { return; }
     let f = stdio_flags(parent_tgid);
     if f != 0 { set_stdio_flags_tgid(child_tgid, f); }
 }
 
 fn set_stdio_flags_tgid(tgid: u32, flags: u32) {
+    if stdio_flags_shared() {
+        let gen = vfs::console_gen(tgid);
+        if tty_server::console_hung(gen) { return; } // the word is the next session's by now
+        SHARED_FLAGS[(gen != 0) as usize].store((gen as u64) << 32 | flags as u64, core::sync::atomic::Ordering::Relaxed);
+        // From the first flag on every console read asks.
+        if flags != 0 { STDIO_FLAGS_LEN.store(1, core::sync::atomic::Ordering::Relaxed); }
+        return;
+    }
     let mut tbl = STDIO_FLAGS.lock();
     if flags == 0 { tbl.remove(&tgid); } else { tbl.insert(tgid, flags); }
     STDIO_FLAGS_LEN.store(tbl.len(), core::sync::atomic::Ordering::Relaxed);
@@ -18610,12 +18661,12 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // console, so the fd<=2 "redirected stdio is not a tty" guard below must
     // not then judge it by what fd 0 happens to be now (with stdin a pipe, a
     // /dev/tty fd answered ENOTTY to isatty -- lane procfix).
-    let console_proxy = fd > 2 && fd < net_server::SOCK_FD_BASE
-        && vfs::fd_is_console_stdio(pid, fd)
-        && vfs::fd_vt_number(pid, fd).is_none();
+    let look = if fd < net_server::SOCK_FD_BASE { vfs::fd_ioctl_look(pid, fd) } else { vfs::IoctlLook::default() };
+    if look.path_only { return -9; } // EBADF
+    let console_proxy = fd > 2 && look.console;
     // A console descriptor of a login session that was hung up answers no
     // terminal ioctl any more (Linux hung_up_tty_ioctl).
-    if (console_proxy || fd <= 2) && vfs::fd_console_hung(pid, fd) {
+    if (console_proxy || fd <= 2) && tty_server::console_hung(look.gen) {
         return if cmd == 0x5410 { ENOTTY } else { -5 }; // TIOCSPGRP
     }
     let fd = if console_proxy { 0 } else { fd };
@@ -19908,6 +19959,9 @@ fn net_block_hint(pid: u32, fd: usize) -> (sched::PollTag, u64) {
     }
 }
 
+/// How long a thread in a `must_finish` section sleeps before it looks for itself whether its process is being stopped.
+const PINNED_LOOK_NS: u64 = 100_000_000;
+
 /// Internal answer of a socket wait whose SO_RCVTIMEO/SO_SNDTIMEO ran out;
 /// never returned to user space.
 const SOCK_TIMED_OUT: isize = -0x1_0000;
@@ -19920,7 +19974,7 @@ const SOCK_TIMED_OUT: isize = -0x1_0000;
 /// only once the operation has answered EAGAIN, so a call that never waits
 /// pays nothing for it.
 fn net_block_timeo(pid: u32, fd: usize, nonblock: bool, send: bool, op: impl FnMut() -> isize) -> isize {
-    net_block_timeo_q(pid, fd, nonblock, send, None, false, op)
+    net_block_timeo_q(pid, fd, nonblock, send, None, false, false, op)
 }
 
 /// `net_block_timeo` with `quick`, the cheap readiness check of
@@ -19930,8 +19984,12 @@ fn net_block_timeo(pid: u32, fd: usize, nonblock: bool, send: bool, op: impl FnM
 /// `tried`: the caller's own first attempt already answered EAGAIN (so none
 /// is run here) and the fd's O_NONBLOCK is still unknown: it comes from the
 /// same socket lookup as the timeout and the park tag.
+///
+/// `pinned`: the caller is in a `must_finish` section, so a stop or the end of
+/// its process does not take it out of the wait: it looks for them itself, at
+/// every wake and at least each [`PINNED_LOOK_NS`].
 fn net_block_timeo_q(pid: u32, fd: usize, nonblock: bool, send: bool, quick: Option<&dyn Fn(net_server::Plain) -> bool>,
-                     tried: bool, mut op: impl FnMut() -> isize) -> isize {
+                     tried: bool, pinned: bool, mut op: impl FnMut() -> isize) -> isize {
     sched::prof::stamp(32);
     if !tried {
         let n = op();
@@ -19944,20 +20002,28 @@ fn net_block_timeo_q(pid: u32, fd: usize, nonblock: bool, send: bool, quick: Opt
     let quick: Option<&dyn Fn() -> bool> = qc.as_ref().map(|c| c as &dyn Fn() -> bool);
     sched::prof::stamp(34);
     if tried && nb { return -11; }
+    let mut op = || {
+        let n = op();
+        if pinned && n == -11 && sched::signal::stop_or_exit_pending() { ERESTARTSYS } else { n }
+    };
+    let look = || if pinned { sched::monotonic_ns() + PINNED_LOOK_NS } else { u64::MAX };
     let (tag, d0) = match tag {
         Some(t) => (t, u64::MAX),
         None => (sched::PollTag::ALL, sched::monotonic_ns() + 10_000_000),
     };
     if timeo == 0 {
-        return block_until_ready_ex(false, true, Some((g0, (tag, d0))), op, || net_block_hint(pid, fd), quick);
+        return block_until_ready_ex(false, true, Some((g0, (tag, d0.min(look())))), op, || {
+            let (tag, d) = net_block_hint(pid, fd);
+            (tag, d.min(look()))
+        }, quick);
     }
     let deadline = sched::monotonic_ns().saturating_add(timeo);
-    let r = block_until_ready_ex(false, true, Some((g0, (tag, d0.min(deadline)))), || {
+    let r = block_until_ready_ex(false, true, Some((g0, (tag, d0.min(deadline).min(look())))), || {
         let n = op();
         if n == -11 && sched::monotonic_ns() >= deadline { SOCK_TIMED_OUT } else { n }
     }, || {
         let (tag, d) = net_block_hint(pid, fd);
-        (tag, d.min(deadline))
+        (tag, d.min(deadline).min(look()))
     }, quick);
     match r {
         SOCK_TIMED_OUT => -11,
@@ -19993,7 +20059,7 @@ fn net_block_lazy_q(pid: u32, fd: usize, dontwait: bool, send: bool, quick: Opti
                     mut op: impl FnMut() -> isize) -> isize {
     let n = op();
     if n != -11 || dontwait { return n; }
-    net_block_timeo_q(pid, fd, false, send, quick, true, op)
+    net_block_timeo_q(pid, fd, false, send, quick, true, false, op)
 }
 
 /// M4/M5 unix-socket exchange trace. Prints one line per connect/accept and
@@ -21089,13 +21155,13 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
     // that cannot be polled, EINVAL for an epfd that is not an epoll fd or a
     // target that is the instance itself, then the op's own EEXIST/ENOENT.
     let ep_slot = epoll_inst_for(epfd, tgid);
-    if ep_slot.is_none() && (epoll_fd_index(epfd).is_some() || fd_open_ofd(tgid, epfd).is_none()) {
+    if ep_slot.is_none() && (epoll_fd_index(epfd).is_some() || fd_ctl_ofd(tgid, epfd).is_none()) {
         return -9; // EBADF
     }
     // The description `fd` names now: half of the item's key (see
     // `EpollInterest::ofd`). Resolved before EPOLL_INSTANCES (it takes the
     // fd-table locks).
-    let ofd = match fd_open_ofd(tgid, fd) { Some(o) => o, None => return epoll_ctl_err(tgid, op, fd, -9) };
+    let ofd = match fd_ctl_ofd(tgid, fd) { Some(o) => o, None => return epoll_ctl_err(tgid, op, fd, -9) };
     // Regular files, directories and block devices have no poll on Linux
     // (`file_can_poll`), so epoll refuses them — callers (mio's SourceFd
     // users, tokio) take EPERM as "use blocking I/O". Checked up front for
@@ -22299,6 +22365,10 @@ fn fd_open_ofd(tgid: u32, fd: usize) -> Option<u32> {
     else if epoll_fd_index(fd).is_some() { epoll_inst_for(fd, tgid).map(|_| 0) }
     else { Some(0) }
 }
+/// [`fd_open_ofd`] for epoll_ctl: a descriptor opened with O_PATH is not open (EBADF).
+fn fd_ctl_ofd(tgid: u32, fd: usize) -> Option<u32> {
+    if fd < net_server::SOCK_FD_BASE && (fd > 2 || vfs::fd_redirected(tgid, fd)) { vfs::fd_ofd_open(tgid, fd) } else { fd_open_ofd(tgid, fd) }
+}
 
 /// `vfs::ofd` release hook: the last reference to description `id` is gone,
 /// so every epoll item on it goes (Linux `eventpoll_release`). Runs with no
@@ -22919,7 +22989,7 @@ fn select_any_ready(pid: u32, nfds: usize, rfds: usize, wfds: usize, efds: usize
         if !want_r && !want_w && !want_e { continue; }
         let requested = (if want_r { POLLIN } else { 0 }) | (if want_w { POLLOUT } else { 0 }) | (if want_e { POLLPRI } else { 0 });
         let ev = probe_fd_events(pid, fd, requested);
-        if (want_r && ev & SELECT_IN != 0) || (want_w && ev & SELECT_OUT != 0) || (want_e && ev & POLLPRI != 0) { return true; }
+        if ev & POLLNVAL_EP != 0 || (want_r && ev & SELECT_IN != 0) || (want_w && ev & SELECT_OUT != 0) || (want_e && ev & POLLPRI != 0) { return true; }
     }
     false
 }
@@ -23687,8 +23757,9 @@ fn sys_timerfd_gettime(fd: usize, cur_ptr: usize) -> isize {
 /// `struct timeval` elapses (NULL = block indefinitely). `exceptfds`, if
 /// given, is always cleared: no fd type in this kernel produces an
 /// "exceptional condition" distinct from POLLERR/POLLHUP. Bad fds (bits set
-/// past `nfds`'s real descriptor table) are simply never marked ready rather
-/// than failing the call with EBADF, unlike real Linux `select(2)`.
+/// past `nfds`'s real descriptor table) are marked ready, so that the call does
+/// not wait for them, rather than failing it with EBADF as Linux `select(2)`
+/// does for a number that is closed from the start.
 ///
 /// `timespec` says which timeout struct `tv_ptr` points at: `select(2)` passes
 /// a `struct timeval` (µs), `pselect6(2)` — the only form on AArch64 — a
@@ -23781,6 +23852,8 @@ fn select_wait(nfds: usize, rfds: usize, wfds: usize, efds: usize, deadline: u64
             if !want_r && !want_w && !want_e { continue; }
             let requested = (if want_r { POLLIN } else { 0 }) | (if want_w { POLLOUT } else { 0 }) | (if want_e { POLLPRI } else { 0 });
             let ev = probe_fd_events(pid, fd, requested);
+            // No open file (O_PATH, or closed since): in every set it was asked for, as on Linux.
+            let ev = if ev & POLLNVAL_EP != 0 { requested } else { ev };
             if want_r && ev & SELECT_IN != 0 { out_r[fd / 8] |= 1 << (fd % 8); nready += 1; }
             if want_w && ev & SELECT_OUT != 0 { out_w[fd / 8] |= 1 << (fd % 8); nready += 1; }
             if want_e && ev & POLLPRI != 0 { out_e[fd / 8] |= 1 << (fd % 8); nready += 1; }
@@ -23950,7 +24023,7 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
         if r == 0 { break; }
         let mut put = 0usize;
         while put < r as usize {
-            let w = pwrite_at(pid, fd_out, &fout, bp + put, r as usize - put, (off_out as u64 + done + put as u64) as usize, 0, false);
+            let w = pwrite_at(pid, fd_out, &fout, bp + put, r as usize - put, (off_out as u64 + done + put as u64) as usize, 0, false, false);
             if w <= 0 {
                 if done + put as u64 == 0 { return if w < 0 { w } else { -5 }; }
                 break;
@@ -23969,10 +24042,15 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
     done as isize
 }
 
-/// sys_sendfile(out_fd, in_fd, offset_ptr, count) — copy data between fds.
-///
-/// Reads from `in_fd` (seeking to *offset_ptr first if non-null) in 4 KiB
-/// chunks and writes to `out_fd`.  Updates *offset_ptr on success.
+/// sendfile(out_fd, in_fd, offset, count). As on Linux:
+///   - `in_fd` is something with a position: a file, a block device, /dev/zero and the like. A pipe, terminal or socket is
+///     EINVAL, which makes the callers go on with read and write;
+///   - `out_fd` may be anything that takes bytes, but no file open for appending (EINVAL; a pipe may be). A socket must be a
+///     stream here: the bytes would be cut into datagrams that nobody asked for;
+///   - an `out_fd` that takes no more now is waited for, or with O_NONBLOCK ends the call: with the bytes moved so far, or
+///     EAGAIN when there are none. A signal ends the wait the same way (EINTR, or a restart);
+///   - a pipe gets what fits into it once, and the call returns that.
+/// `out_fd` is translated already (`fd_handle_args`): a socket is its handle.
 fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: usize, count: usize) -> isize {
     let pid = current_pid();
     loop {
@@ -23983,65 +24061,37 @@ fn sys_sendfile(out_fd: usize, in_fd: usize, offset_ptr: usize, count: usize) ->
     }
 }
 
+/// The latest time a sendfile that waits for its output looks for itself whether its process is being stopped: with the
+/// reference to a file (`fin`) a thread is not parked by that where it sleeps. No limit without one.
+fn sendfile_deadline(fin: &vfs::FileRef) -> u64 {
+    if fin.is_held() { monotonic_ns() + PINNED_LOOK_NS } else { u64::MAX }
+}
+
 fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::FileRef, offset_ptr: usize, count: usize) -> isize {
+    use vfs::VnodeKind as K;
     let count = count.min(MAX_RW_COUNT);
-    if count == 0 { return 0; }
     let pid = current_pid();
 
-    // Linux rejects a pipe on either end of sendfile(2)/copy_file_range(2)
-    // with EINVAL, and callers rely on that to fall back to a plain read/write
-    // loop. Emulating it here instead was actively harmful: a pipe read with
-    // no data yet returns EAGAIN (-11), which the `n <= 0` break below turned
-    // into a *successful* short copy — silent truncation — and a failing write
-    // likewise reported success having moved nothing. std's io::copy reads that
-    // 0 as EOF, which is how `printf '1\n2\n3\n' | tac` copied zero bytes into
-    // its temp file and never noticed.
-    // (With a reference to a file the number says nothing any more, here and for the console below.)
-    for (f, r) in [(in_fd, fin), (out_fd, fout)] {
-        if r.is_held() { continue; }
-        if let Some(vfs::VnodeKind::Pipe { .. }) = vfs::vfs_get_node_kind(pid, f) {
-            return -22; // EINVAL
-        }
-    }
-
-    // Sockets are not a source or sink this loop can drive (a socket write has
-    // to go through net_server's NET_SEND and may block on a full ring); Linux
-    // likewise refuses a socket `in_fd`. Answer EINVAL so the caller uses its
-    // read/write fallback rather than getting EBADF out of the VFS, which does
-    // not own these descriptors at all.
-    if in_fd >= net_server::SOCK_FD_BASE || out_fd >= net_server::SOCK_FD_BASE {
-        return -22; // EINVAL
-    }
-
-    // Linux copies to no file that is open for appending: EINVAL, and the caller
-    // goes on with read and write.
-    if fout.open_flags() & 0o2000 != 0 && fout.open_flags() & 3 != 0 { return -22; }
-
-    // ── Console endpoints ─────────────────────────────────────────────────────
-    // VFS's alloc_fd deliberately never hands out fds 0-2, so *any* VFS_READ /
-    // VFS_WRITE naming one answers EBADF. sys_read/sys_write dodge that with a
-    // console fast path; this loop talks to the VFS directly and so did not.
-    //
-    // That was invisible while a failed write merely broke the loop and
-    // reported a short copy, but sendfile now propagates errors (so that a
-    // failed copy is not mistaken for EOF — see the pipe note above), and the
-    // EBADF became a hard error in userspace. It surfaced as
-    // `tail -n3 <file> -> "tail: Bad file descriptor"`: std implements
-    // io::copy(File, StdoutLock) with sendfile(2), and uutils tail only reaches
-    // io::copy on its seek-backwards path, which it takes only when the file is
-    // larger than st_blksize — the 4096 we report from stat(2). Hence the
-    // sharp "4096 bytes passes, 4097 fails" boundary.
-    //
-    // `in_fd` on the console is a tty read, which sendfile(2) rejects (the
-    // source must be mmap-able); EINVAL sends the caller to read/write.
-    // `out_fd` on the console is the common case above and must actually work,
-    // so it takes the same route sys_write does. sys_write cannot simply be
-    // called here: its validate_user_buf rejects the kernel-side bounce buffer.
-    if !fin.is_held() && ((in_fd == 0 && !vfs::fd_redirected(pid, 0)) || vfs::fd_is_console_stdio(pid, in_fd)) {
-        return -22; // EINVAL
-    }
+    // The VFS never hands out fds 0-2 for the console itself, so a VFS_READ or VFS_WRITE naming one is EBADF: a console at
+    // the output takes the way of sys_write (which itself refuses the kernel buffer). `tail -n3 file` needs it: std's
+    // io::copy(File, StdoutLock) is a sendfile. With a reference to a file the number says nothing any more.
+    let in_console = !fin.is_held() && ((in_fd == 0 && !vfs::fd_redirected(pid, 0)) || vfs::fd_is_console_stdio(pid, in_fd));
     let out_console = !fout.is_held() && ((matches!(out_fd, 1 | 2) && !vfs::fd_redirected(pid, out_fd))
         || vfs::fd_console_may(pid, out_fd, true));
+    let out_sock = is_sock_handle(out_fd);
+    if in_console { return -22; }
+    if fin.is_none() || !fin.allows(false) { return -9; }
+    if !out_console && !out_sock && !is_epoll_handle(out_fd) && (fout.is_none() || !fout.allows(true)) { return -9; }
+    let out_pipe = match fout.kind() {
+        Some(K::Pipe { is_write: false, rdwr: false, .. }) => return -9,
+        Some(K::Pipe { ring, .. }) => Some(ring),
+        _ => None,
+    };
+    // A source that may be empty for now is refused: its EAGAIN or 0 would be taken for a short copy or for the end.
+    if !(fin.is_file() || matches!(fin.kind(), Some(K::BlockDev { .. } | K::DevNull | K::DevZero | K::DevFull | K::DevUrandom
+        | K::DevMem { .. } | K::DevFb { .. }))) { return -22; }
+    if is_epoll_handle(out_fd) || (out_sock && !net_server::sock_is_stream(pid, out_fd)) { return -22; }
+    if out_pipe.is_none() && fout.open_flags() & 0o2000 != 0 { return -22; } // O_APPEND
 
     // With an offset pointer the source is read positionally and in_fd's own
     // position (and any thread sharing the descriptor) is left alone; the new
@@ -24053,14 +24103,40 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
         if off < 0 { return -22; }
         pos = off as u64;
     }
+    if count == 0 { return 0; }
+    let nonblock = fout.open_flags() & 0o4000 != 0;
+    // The source's next bytes, `done` of them being moved already.
+    let read = |buf: usize, want: usize, done: usize| -> isize {
+        if offset_ptr != 0 { return pread_at(pid, in_fd, fin, buf, want, (pos as usize).saturating_add(done)); }
+        // Each chunk on its own: like Linux, sendfile holds no lock over the whole copy.
+        let _pos = match vfs::fd_pos_lock_on(pid, in_fd, fin) { Ok(g) => g, Err(e) => return e };
+        let rmsg = make_vfs_msg(vfs::VFS_READ, &[in_fd as u64, buf as u64, want as u64]);
+        vfs_reply_val(&vfs::handle_held(&rmsg, pid, fin))
+    };
+    // What was read but not written goes back: a retry (EAGAIN, or the restart after ERESTARTSYS) must not skip it.
+    // (Positional reads moved nothing.)
+    let unread = |n: isize| if n > 0 && offset_ptr == 0 { let _ = vfs::lseek_on(pid, in_fd, fin, (-n) as u64, 1 /* SEEK_CUR */); };
+
+    if let Some(ring) = out_pipe {
+        let r = sendfile_to_pipe(ring, count, nonblock, fin, read, unread);
+        if r == -32 { let _ = sched::deliver_signal(pid, 13, sched::task::SigInfo::KERNEL); } // SIGPIPE
+        if offset_ptr != 0 { let _ = sched::uaccess::write_user::<u64>(offset_ptr, pos + r.max(0) as u64); }
+        return r;
+    }
     if out_console {
         let jc = console_out_gate(pid, out_fd);
         if jc != 0 { return jc; }
     }
 
-    // Transfer in up to 4 KiB chunks via a stack buffer (embedded in kernel stack).
+    // Transfer in up to 4 KiB chunks via a stack buffer (embedded in kernel stack); a socket gets larger pieces. The thread
+    // of a killed process that sleeps is removed without giving memory back, unless it says that it must finish: then the
+    // wait for the socket looks for a kill or a stop itself.
     const CHUNK: usize = 4096;
-    let mut buf = [0u8; CHUNK];
+    const SOCK_CHUNK: usize = 64 * 1024;
+    let mut small = [0u8; CHUNK];
+    let run = if out_sock && count > CHUNK { Some(sched::ksync::must_finish()) } else { None };
+    let mut large = if run.is_some() { try_zeroed(count.min(SOCK_CHUNK)) } else { None };
+    let buf: &mut [u8] = match &mut large { Some(b) => b, None => &mut small };
     let buf_ptr = buf.as_mut_ptr() as usize;
     let mut transferred: usize = 0;
     let mut err: isize = 0;
@@ -24074,46 +24150,45 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
             if sched::signal::fatal_signal_pending() { break; }
             check = transferred + KILL_CHECK;
         }
-        let want = (count - transferred).min(CHUNK);
-        let n = if offset_ptr != 0 {
-            pread_at(pid, in_fd, fin, buf_ptr, want, (pos + transferred as u64) as usize)
-        } else {
-            // Each chunk on its own: like Linux, sendfile holds no lock over the whole copy.
-            let _pos = match vfs::fd_pos_lock_on(pid, in_fd, fin) { Ok(g) => g, Err(e) => { if transferred == 0 { err = e; } break; } };
-            let rmsg = make_vfs_msg(vfs::VFS_READ, &[in_fd as u64, buf_ptr as u64, want as u64]);
-            vfs_reply_val(&vfs::handle_held(&rmsg, pid, fin))
-        };
+        // A fast reader never lets it wait: a process that is being stopped sends no more all the same.
+        if out_sock && transferred > 0 && sched::signal::stop_or_exit_pending() { break; }
+        let want = (count - transferred).min(buf.len());
+        let n = read(buf_ptr, want, transferred);
         // A read error must not masquerade as a clean end-of-input. Only a
         // genuine 0 (EOF) ends the transfer; a negative errno is reported when
         // nothing has been moved yet, matching sendfile(2).
-        if n < 0 { if transferred == 0 { err = n as isize; } break; }
+        if n < 0 { if transferred == 0 { err = n; } break; }
         if n == 0 { break; }
         let w = if out_console {
-            // Per chunk, not per transfer: the source (a pipe, a socket) may
-            // block, and must not do so holding the tty's write lock.
+            // Per chunk, not per transfer: the source may take long, and must not do so holding the tty's write lock.
             match if transferred > 0 && tty_interrupted() { Err(ERESTARTSYS) } else { console_write_lock(pid, out_fd) } {
-                Ok(_wl) if tty_server::console_hung(out_gen) => -5, // hung up while the source blocked
+                Ok(_wl) if tty_server::console_hung(out_gen) => -5, // hung up while the source was read
                 Ok(_wl) => { console_write_user(&buf[..n as usize]); n }
                 Err(e) => e,
             }
+        } else if out_sock {
+            let msg = make_vfs_msg(net_server::NET_SEND, &[out_fd as u64, buf_ptr as u64, n as u64, 0, 0, 0]);
+            net_block_timeo_q(pid, out_fd, net_fd_nonblock(pid, out_fd), true, None, false, run.is_some() || fin.is_held(),
+                || net_reply_val(&net_server::handle(&msg, pid)))
         } else {
             match vfs::fd_pos_lock_on(pid, out_fd, fout) {
                 Ok(pos) => {
                     let _append = append_lock_for(&pos).map(|m| m.lock()); // O_APPEND was set after the check above
                     let wmsg = make_vfs_msg(vfs::VFS_WRITE, &[out_fd as u64, buf_ptr as u64, n as u64, pos.append_arg()]);
-                    vfs_reply_val(&vfs::handle_held(&wmsg, pid, fout))
+                    block_until_ready(nonblock, || {
+                        let w = vfs_reply_val(&vfs::handle_held(&wmsg, pid, fout));
+                        if w == -11 && !nonblock && sched::signal::stop_or_exit_pending() { ERESTARTSYS } else { w }
+                    }, || {
+                        let (tag, d) = vfs_block_hint(pid, out_fd, fout, true);
+                        (tag, d.min(sendfile_deadline(fin)))
+                    })
                 }
                 Err(e) => e,
             }
         };
-        // What was read but not written goes back: a retry (EAGAIN, or the
-        // restart after ERESTARTSYS) must not skip it. (Positional reads
-        // moved nothing.)
-        if w < n && offset_ptr == 0 {
-            let back = w.max(0) - n;
-            let _ = vfs::lseek_on(pid, in_fd, fin, back as u64, 1 /* SEEK_CUR */);
-        }
-        if w <= 0 { if transferred == 0 && w < 0 { err = w as isize; } break; }
+        if w < n { unread(n - w.max(0)); }
+        if w == -32 { sigpipe_if(out_fd, w, 0); }
+        if w <= 0 { if transferred == 0 && w < 0 { err = w; } break; }
         transferred += w as usize;
     }
 
@@ -24122,6 +24197,39 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
     }
     if err != 0 { return err; }
     transferred as isize
+}
+
+/// sendfile(2) into the pipe `ring`: waits until there is room (unless `nonblock`), and moves once what fits. `read(buf, n,
+/// 0)` takes the source's next bytes, `unread(n)` gives the last `n` back. EPIPE without a reader; the signal is the caller's.
+fn sendfile_to_pipe(ring: vfs::RingId, count: usize, nonblock: bool, fin: &vfs::FileRef,
+                    read: impl Fn(usize, usize, usize) -> isize, unread: impl Fn(isize)) -> isize {
+    // Room first, then no more is read than there is room for, as in `sys_splice`.
+    let want = loop {
+        match vfs::pipe_reserve(ring, count.min(SPLICE_CHUNK)) {
+            Ok(0) if nonblock => return -11,
+            Ok(0) => {
+                if sched::signal::stop_or_exit_pending() { return ERESTARTSYS; }
+                let mask = sched::poll_tag(sched::poll_class::PIPE_WR, ring.index() as u32);
+                let e = splice_park_until(sendfile_deadline(fin), mask, || vfs::pipe_ready(ring, true));
+                if e != 0 { return e; }
+            }
+            Ok(n) => break n,
+            Err(e) => return e as isize,
+        }
+    };
+    // From here on nothing waits for another process, and the buffer goes back also when this one is killed.
+    let _run = sched::ksync::must_finish();
+    let Some(mut buf) = try_zeroed(want) else {
+        let _ = vfs::pipe_commit(ring, core::ptr::NonNull::dangling().as_ptr(), 0, want);
+        return -12;
+    };
+    let n = read(buf.as_mut_ptr() as usize, want, 0);
+    let w = vfs::pipe_commit(ring, buf.as_ptr(), n.max(0) as usize, want);
+    if n <= 0 { return n; }
+    match w {
+        Ok(w) => { unread(n - w as isize); w as isize }
+        Err(e) => { unread(n); e as isize }
+    }
 }
 
 // ── splice / tee / vmsplice ──────────────────────────────────────────────────
@@ -24195,9 +24303,12 @@ fn splice_read_off(ptr: usize) -> Result<Option<u64>, isize> {
 /// signal arrives, or a wake on `mask` re-probes. The splice analogue of
 /// `block_until_ready`'s park, separate because a splice attempt must not
 /// run (and block in) the other end's I/O inside a published park.
-fn splice_park(mask: u64, ready: impl Fn() -> bool) -> isize {
+fn splice_park(mask: u64, ready: impl Fn() -> bool) -> isize { splice_park_until(u64::MAX, mask, ready) }
+
+/// [`splice_park`] that ends at `deadline` too.
+fn splice_park_until(deadline: u64, mask: u64, ready: impl Fn() -> bool) -> isize {
     if interrupted() { return ERESTARTSYS; }
-    sched::block_on_poll_prepare_masked(u64::MAX, mask);
+    sched::block_on_poll_prepare_masked(deadline, mask);
     if ready() || interrupted() { sched::block_on_poll_cancel(); } else { sched::block_on_poll_commit(); }
     0
 }
@@ -24306,7 +24417,7 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
                     Err(e) => break e as isize,
                 };
                 let w = match oout {
-                    Some(off) => pwrite_at(pid, fd_out, &vfs::fd_ref(pid, fd_out), kbuf.as_ptr() as usize, n, off as usize, 0, false),
+                    Some(off) => pwrite_at(pid, fd_out, &vfs::fd_ref(pid, fd_out), kbuf.as_ptr() as usize, n, off as usize, 0, false, false),
                     None => splice_write_out(pid, fd_out, &kbuf[..n]),
                 };
                 vfs::pipe_taken(rin, w.max(0) as usize);

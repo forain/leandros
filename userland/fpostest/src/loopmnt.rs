@@ -166,6 +166,7 @@ pub fn all(o: &mut Out, dir: &str) {
     o.say(e == 0 && end == ENXIO, "loop mount", "the grown device is freed", format!("errno {e}, status {end}"));
 
     twice(o, &img, &outer, &inner);
+    exclusive(o, &img, &outer);
 
     // Tasks killed in the middle of mount(2) keep nothing of the device.
     let mut stuck = 0;
@@ -196,6 +197,50 @@ pub fn all(o: &mut Out, dir: &str) {
     let end = free_again(n);
     o.say(end == ENXIO, "loop mount", "a failed mount keeps nothing", format!("status {end}"));
     let _ = (std::fs::remove_file(img), std::fs::remove_file(junk), std::fs::remove_dir(outer), std::fs::remove_dir(inner));
+}
+
+/// O_EXCL without O_CREAT on a block device: one open file at a time, and not together with a mount.
+fn exclusive(o: &mut Out, img: &str, dir: &str) {
+    const O_EXCL: i32 = 0o200;
+    let (n, fd) = attach(img);
+    let dev = format!("/dev/loop{n}");
+    // The descriptor, or -errno.
+    let ex = |fl: i32| { let p = CString::new(dev.as_str()).unwrap(); let f = unsafe { open(p.as_ptr(), fl, 0) }; if f < 0 { -errno() } else { f } };
+    let shut = |f: i32| if f >= 0 { unsafe { close(f); } };
+
+    let first = ex(O_RDONLY | O_EXCL);
+    let second = ex(O_RDONLY | O_EXCL);
+    let plain = ex(O_RDONLY);
+    o.say(first >= 0 && second == -EBUSY && plain >= 0, "O_EXCL open", "two of them", format!("first {first}, second {second}, one without O_EXCL {plain}"));
+    shut(plain);
+    let e = mnt(&dev, dir, "vfat");
+    if e == 0 { umnt(dir, 0); }
+    o.say(e == EBUSY, "O_EXCL open", "mount meanwhile", format!("errno {e}"));
+    // The claim is the open file's: a copy of the descriptor keeps it, and so does a child.
+    let copy = unsafe { dup(first) };
+    shut(first);
+    let held = ex(O_RDONLY | O_EXCL);
+    shut(copy);
+    let free = ex(O_RDONLY | O_EXCL);
+    o.say(copy >= 0 && held == -EBUSY && free >= 0, "O_EXCL open", "ends with the last descriptor", format!("with a copy open {held}, after its close {free}"));
+    shut(free);
+    let pid = unsafe { fork() };
+    if pid == 0 { let f = ex(O_RDONLY | O_EXCL); unsafe { if f < 0 { _exit(1); } kill(std::process::id() as i32, 9); } }
+    let mut st = 0;
+    unsafe { waitpid(pid, &mut st, 0); }
+    let free = ex(O_RDONLY | O_EXCL);
+    o.say(st & 0x7f == 9 && free >= 0, "O_EXCL open", "of a killed process", format!("wait status {st:#x}, then {free}"));
+    shut(free);
+
+    let m = mnt(&dev, dir, "vfat");
+    let (busy, plain) = (ex(O_RDONLY | O_EXCL), ex(O_RDONLY));
+    let u = umnt(dir, 0);
+    let after = ex(O_RDONLY | O_EXCL);
+    o.say(m == 0 && busy == -EBUSY && plain >= 0 && u == 0 && after >= 0, "O_EXCL open", "of a mounted device",
+          format!("mount errno {m}, open {busy}, without O_EXCL {plain}, umount errno {u}, open again {after}"));
+    for f in [second, held, busy, plain, after, fd] { shut(f); }
+    let end = free_again(n);
+    o.say(end == ENXIO, "O_EXCL open", "the device is freed", format!("status {end}"));
 }
 
 /// `mount -o loop` of one image twice, one after the other and at the same time, and of a part of it: the file has one device.
