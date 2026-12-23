@@ -30,10 +30,11 @@
 //! never freed, so it can be held across a sleep; a holder or waiter pins the slot against reuse.
 
 use spin::Mutex;
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use alloc::{boxed::Box, vec::Vec};
 
 /// Slots. A full COSMIC session holds a few thousand fds in total; the
-/// table only has to cover the live ones. It grows on demand (OFD_GROW slots
+/// table only has to cover the live ones. It grows on demand (`BLOCK` slots
 /// at a time) up to this ceiling: lane fdmax lifted the per-process fd limit
 /// to RLIMIT_NOFILE, and a fixed 16384 would have handed id 0 (no
 /// description) to every fd past it.
@@ -45,7 +46,13 @@ pub const MAX_OFDS: usize = 1 << IDX_BITS;
 const IDX_BITS: u32 = 20;
 const IDX_MASK: u32 = (1 << IDX_BITS) - 1;
 const GEN_MASK: u16 = (1 << (32 - IDX_BITS)) - 1;
-const OFD_GROW: usize = 1024;
+/// Slots per block. A block belongs to one shard for good: block `b` to shard `b % SHARDS`, so the shard of an id follows from
+/// the id, and slots (and position locks) of different shards share no cache line.
+const BLOCK: usize = 512;
+/// Every shard has a lock of its own. An open takes a slot from the shard of its CPU, so opens and closes of
+/// tasks on different CPUs do not meet.
+const SHARDS: usize = 8;
+const SHARD_BLOCKS: usize = MAX_OFDS / BLOCK / SHARDS;
 
 /// `pos` is the description's own offset for the objects whose offset lives
 /// in neither the object nor its server: a directory's getdents cursor and a
@@ -55,14 +62,55 @@ const OFD_GROW: usize = 1024;
 #[derive(Clone, Copy)]
 struct Slot { refs: u32, gen: u16, watched: bool, pos: u64, mnt: u32, mns: u16, mfl: u8 }
 
+const FREE: Slot = Slot { refs: 0, gen: 0, watched: false, pos: 0, mnt: 0, mns: 0, mfl: 0 };
+
+/// One shard. Aligned, so that two shards share no cache line.
+#[repr(align(128))]
+struct Shard(Mutex<Table>);
+
 struct Table {
-    s:       alloc::vec::Vec<Slot>,
+    /// The first `n` are there. Blocks are never freed or moved.
+    b:       [Option<Box<[Slot]>>; SHARD_BLOCKS],
+    n:       usize,
     /// Next-fit cursor, so allocation does not rescan the busy low slots.
     cursor:  usize,
+    /// Slots in use, the reserved slot 0 of shard 0 included.
     live:    usize,
 }
+impl Table {
+    /// Slot `l` of this shard (see [`local`]).
+    #[inline]
+    fn at(&mut self, l: usize) -> Option<&mut Slot> { self.b.get_mut(l / BLOCK)?.as_mut()?.get_mut(l % BLOCK) }
+}
 
-static OFDS: Mutex<Table> = Mutex::new(Table { s: alloc::vec::Vec::new(), cursor: 0, live: 0 });
+static OFDS: [Shard; SHARDS] =
+    [const { Shard(Mutex::new(Table { b: [const { None }; SHARD_BLOCKS], n: 0, cursor: 0, live: 0 })) }; SHARDS];
+
+/// `(shard, slot in it)` of table index `i`, and back.
+#[inline]
+const fn local(i: usize) -> (usize, usize) {
+    let b = i / BLOCK;
+    (b % SHARDS, b / SHARDS * BLOCK + i % BLOCK)
+}
+#[inline]
+const fn global(sh: usize, l: usize) -> usize { (l / BLOCK * SHARDS + sh) * BLOCK + l % BLOCK }
+const _: () = {
+    let mut i = 0;
+    while i < MAX_OFDS {
+        let (sh, l) = local(i);
+        assert!(sh < SHARDS && l < SHARD_BLOCKS * BLOCK && global(sh, l) == i);
+        i += BLOCK / 2 + 1;
+    }
+};
+
+/// `f` on the slot of the live description `id`, under its shard's lock. None: no such description.
+#[inline]
+fn with_slot<R>(id: u32, f: impl FnOnce(&mut Slot) -> R) -> Option<R> {
+    let (i, g) = split(id)?;
+    let (sh, l) = local(i);
+    let mut t = OFDS[sh].0.lock();
+    t.at(l).filter(|e| e.gen == g && e.refs != 0).map(f)
+}
 
 pub struct PosLock {
     m: sched::ksync::KRawMutex,
@@ -83,16 +131,20 @@ fn pos_of(i: usize) -> Option<&'static PosLock> {
     if p.is_null() { None } else { Some(unsafe { &*p.add(i % POS_CHUNK) }) }
 }
 
-/// Make the locks of slots `..n` exist (table lock held). False: no memory.
-fn pos_ensure(n: usize) -> bool {
-    for c in POS[..n.div_ceil(POS_CHUNK)].iter() {
+/// Make the locks of the slots `r` exist. False: no memory. No lock needed: of two callers for one chunk, one gives its own back.
+fn pos_ensure(r: core::ops::Range<usize>) -> bool {
+    for c in POS[r.start / POS_CHUNK..r.end.div_ceil(POS_CHUNK)].iter() {
         if !c.load(Relaxed).is_null() { continue; }
-        let mut v: alloc::vec::Vec<PosLock> = alloc::vec::Vec::new();
+        let mut v: Vec<PosLock> = Vec::new();
         if v.try_reserve_exact(POS_CHUNK).is_err() { return false; }
         for _ in 0..POS_CHUNK {
             v.push(PosLock { m: sched::ksync::KRawMutex::new(), refs: AtomicU32::new(0), pins: AtomicU32::new(0) });
         }
-        c.store(v.leak().as_mut_ptr(), Release);
+        let p = Box::into_raw(v.into_boxed_slice());
+        if c.compare_exchange(core::ptr::null_mut(), p as *mut PosLock, AcqRel, Relaxed).is_err() {
+            // SAFETY: `p` was made above and nobody else has seen it.
+            drop(unsafe { Box::from_raw(p) });
+        }
     }
     true
 }
@@ -164,39 +216,11 @@ pub fn alloc_mnt(mnt: u32, mfl: u8) -> u32 {
 }
 
 fn alloc_with(mnt: u32, mfl: u8) -> u32 {
-    let mut t = OFDS.lock();
-    // Slot 0 is id 0 ("none") and is never handed out: it stays busy.
-    if t.s.is_empty() {
-        if t.s.try_reserve(OFD_GROW).is_err() || !pos_ensure(1) { return 0; }
-        t.s.push(Slot { refs: u32::MAX, gen: 0, watched: false, pos: 0, mnt: 0, mns: 0, mfl: 0 });
+    let home = unsafe { sched::cpu_id() } % SHARDS;
+    // The other shards only when this one is at its limit or cannot grow.
+    for k in 0..SHARDS {
+        if let Some(id) = alloc_in((home + k) % SHARDS, mnt, mfl) { return id; }
     }
-    let n = t.s.len();
-    // Every slot busy (slot 0 included): grow instead of a full rescan.
-    let m = (n + OFD_GROW).min(MAX_OFDS);
-    if t.live + 1 >= n && n < MAX_OFDS && t.s.try_reserve(OFD_GROW).is_ok() && pos_ensure(m) {
-        t.s.resize(m, Slot { refs: 0, gen: 0, watched: false, pos: 0, mnt: 0, mns: 0, mfl: 0 });
-    }
-    let n = t.s.len();
-    if n > 1 {
-        let start = if t.cursor >= 1 && t.cursor < n { t.cursor } else { 1 };
-        let mut i = start;
-        loop {
-            if t.s[i].refs == 0 && pos_of(i).map_or(true, |p| p.pins.load(Acquire) == 0) {
-                t.s[i].refs = 1;
-                pos_refs(i, 1);
-                t.s[i].watched = false;
-                t.s[i].pos = 0;
-                t.s[i].mnt = mnt; t.s[i].mfl = mfl;
-                t.s[i].mns = if mnt != 0 { u16::MAX } else { 0 };
-                t.cursor = if i + 1 >= n { 1 } else { i + 1 };
-                t.live += 1;
-                return (t.s[i].gen as u32) << IDX_BITS | i as u32;
-            }
-            i = if i + 1 >= n { 1 } else { i + 1 };
-            if i == start { break; }
-        }
-    }
-    drop(t);
     static REPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     if !REPORTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
         crate::report_pool_full("open-file-description", MAX_OFDS);
@@ -204,12 +228,53 @@ fn alloc_with(mnt: u32, mfl: u8) -> u32 {
     0
 }
 
+/// A slot of shard `sh`. None: all are busy and there is no more memory, or the shard is at its limit.
+fn alloc_in(sh: usize, mnt: u32, mfl: u8) -> Option<u32> {
+    loop {
+        let have = {
+            let mut t = OFDS[sh].0.lock();
+            let n = t.n * BLOCK;
+            if t.live < n {
+                let mut l = if t.cursor < n { t.cursor } else { 0 };
+                for _ in 0..n {
+                    let next = if l + 1 >= n { 0 } else { l + 1 };
+                    let i = global(sh, l);
+                    if let Some(e) = t.at(l).filter(|e| e.refs == 0 && pos_of(i).map_or(true, |p| p.pins.load(Acquire) == 0)) {
+                        *e = Slot { refs: 1, gen: e.gen, watched: false, pos: 0, mnt, mns: if mnt != 0 { u16::MAX } else { 0 }, mfl };
+                        let id = (e.gen as u32) << IDX_BITS | i as u32;
+                        pos_refs(i, 1);
+                        t.cursor = next;
+                        t.live += 1;
+                        return Some(id);
+                    }
+                    l = next;
+                }
+            }
+            t.n
+        };
+        // Every slot busy: one more block, made with no lock held.
+        if have >= SHARD_BLOCKS { return None; }
+        let first = global(sh, have * BLOCK);
+        let mut v: Vec<Slot> = Vec::new();
+        if v.try_reserve_exact(BLOCK).is_err() || !pos_ensure(first..first + BLOCK) { return None; }
+        v.resize(BLOCK, FREE);
+        // Index 0 is id 0 ("none") and is never handed out: it stays busy.
+        if first == 0 { v[0].refs = u32::MAX; }
+        let new = v.into_boxed_slice();
+        let mut t = OFDS[sh].0.lock();
+        // Another task may have added this block meanwhile: then `new` is freed (after the lock) and its slots are used.
+        if t.n == have {
+            t.b[have] = Some(new);
+            t.n = have + 1;
+            if first == 0 { t.live += 1; }
+            t.cursor = have * BLOCK;
+        } else { drop(t); }
+    }
+}
+
 /// One more fd (or in-flight copy) names `id`.
 pub fn get(id: u32) {
-    if let Some((i, g)) = split(id) {
-        let mut t = OFDS.lock();
-        if let Some(e) = t.s.get_mut(i) { if e.gen == g && e.refs != 0 { e.refs += 1; pos_refs(i, e.refs); } }
-    }
+    with_slot(id, |e| { e.refs += 1; pos_refs((id & IDX_MASK) as usize, e.refs); });
 }
 
 /// One fd naming `id` is gone. The caller must not hold FD_TABLES,
@@ -228,9 +293,10 @@ pub fn put(id: u32) {
 /// must call `release(id)` once it holds none of the locks `put` names.
 pub fn put_deferred(id: u32) -> (bool, bool) {
     let Some((i, g)) = split(id) else { return (true, false) };
-    let mut t = OFDS.lock();
+    let (sh, l) = local(i);
+    let mut t = OFDS[sh].0.lock();
     // A stale id was already released by whoever dropped it to zero.
-    let Some(e) = t.s.get_mut(i) else { return (false, false) };
+    let Some(e) = t.at(l) else { return (false, false) };
     if e.gen != g || e.refs == 0 { return (false, false); }
     e.refs -= 1;
     pos_refs(i, e.refs);
@@ -260,85 +326,59 @@ pub fn release(id: u32) {
 /// More than one fd (or in-flight copy) names `id`: a change to the object's
 /// state must reach the other holders' copies of it.
 pub fn shared(id: u32) -> bool {
-    match split(id) {
-        Some((i, g)) => { let t = OFDS.lock(); t.s.get(i).map_or(false, |e| e.gen == g && e.refs > 1) }
-        None => false,
-    }
+    with_slot(id, |e| e.refs > 1).unwrap_or(false)
 }
 
 /// The description's offset (see `Slot::pos`); None for id 0 or a dead id.
 pub fn pos(id: u32) -> Option<u64> {
-    let (i, g) = split(id)?;
-    let t = OFDS.lock();
-    t.s.get(i).filter(|e| e.gen == g && e.refs != 0).map(|e| e.pos)
+    with_slot(id, |e| e.pos)
 }
 
 /// Set the description's offset. No-op for id 0 or a dead id.
 pub fn set_pos(id: u32, pos: u64) {
-    if let Some((i, g)) = split(id) {
-        let mut t = OFDS.lock();
-        if let Some(e) = t.s.get_mut(i) { if e.gen == g && e.refs != 0 { e.pos = pos; } }
-    }
+    with_slot(id, |e| e.pos = pos);
 }
 
 /// True while some fd or in-flight copy still names `id`.
 pub fn live(id: u32) -> bool {
-    match split(id) {
-        Some((i, g)) => { let t = OFDS.lock(); t.s.get(i).map_or(false, |e| e.gen == g && e.refs != 0) }
-        None => false,
-    }
+    with_slot(id, |_| ()).is_some()
 }
 
 /// Epoll registered `id`: its last `put` must call the release hook. Returns
 /// `live(id)` as of the marking (see the kernel's epoll_ctl for the race this
 /// closes).
 pub fn mark_watched(id: u32) -> bool {
-    match split(id) {
-        Some((i, g)) => {
-            let mut t = OFDS.lock();
-            match t.s.get_mut(i) {
-                Some(e) if e.gen == g && e.refs != 0 => { e.watched = true; true }
-                _ => false,
-            }
-        }
-        None => false,
-    }
+    with_slot(id, |e| e.watched = true).is_some()
 }
 
 /// (live descriptions, capacity) for the Ctrl-T census. IRQ context: try_lock.
 pub fn census() -> Option<(usize, usize)> {
-    OFDS.try_lock().map(|t| (t.live, t.s.len()))
+    // (Slot 0 of shard 0 counts as in use there.)
+    OFDS.iter().try_fold((0, 0), |a, s| s.0.try_lock().map(|t| (a.0 + t.live, a.1 + t.n * BLOCK))).map(|(l, n)| (l.saturating_sub(1), n))
 }
+/// Live descriptions (/proc/sys/fs/file-nr). Task context.
+pub fn live_count() -> usize { OFDS.iter().map(|s| s.0.lock().live).sum::<usize>().saturating_sub(1) }
 
 /// Record the mount (namespace, id) an fd was opened through, so
 /// fchmod/fchown/futimens can refuse on a read-only mount.
 pub fn set_mnt(id: u32, ns: u16, mnt: u32, mfl: u8) {
-    if let Some((i, g)) = split(id) {
-        let mut old = None;
-        let mut took = false;
-        {
-            let mut t = OFDS.lock();
-            if let Some(e) = t.s.get_mut(i) { if e.gen == g && e.refs != 0 {
-                if e.mnt != 0 && e.mns == u16::MAX { old = Some(e.mnt); }
-                e.mnt = mnt; e.mns = ns; e.mfl = mfl; took = ns == u16::MAX;
-            } }
-        }
-        // An ns-0 mount lives as long as a description opened under it.
-        if took { crate::mnt::ns0::mnt_ref_at(mnt, mfl); }
-        if let Some(o) = old { crate::mnt::ns0::mnt_unref(o); }
-    }
+    let old = with_slot(id, |e| {
+        let old = if e.mnt != 0 && e.mns == u16::MAX { Some(e.mnt) } else { None };
+        e.mnt = mnt; e.mns = ns; e.mfl = mfl;
+        old
+    });
+    let Some(old) = old else { return };
+    // An ns-0 mount lives as long as a description opened under it.
+    if ns == u16::MAX { crate::mnt::ns0::mnt_ref_at(mnt, mfl); }
+    if let Some(o) = old { crate::mnt::ns0::mnt_unref(o); }
 }
 
 /// The (namespace, mount id) set by `set_mnt`, if any.
 pub fn mnt_of(id: u32) -> Option<(u16, u32)> {
-    let (i, g) = split(id)?;
-    let t = OFDS.lock();
-    t.s.get(i).filter(|e| e.gen == g && e.refs != 0 && e.mnt != 0).map(|e| (e.mns, e.mnt))
+    with_slot(id, |e| (e.mns, e.mnt)).filter(|m| m.1 != 0)
 }
 
 /// The mount flags recorded by `set_mnt` at open time.
 pub fn mnt_flags_of(id: u32) -> Option<u8> {
-    let (i, g) = split(id)?;
-    let t = OFDS.lock();
-    t.s.get(i).filter(|e| e.gen == g && e.refs != 0 && e.mnt != 0).map(|e| e.mfl)
+    with_slot(id, |e| (e.mnt, e.mfl)).filter(|m| m.0 != 0).map(|m| m.1)
 }

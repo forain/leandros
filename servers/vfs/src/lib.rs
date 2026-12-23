@@ -8641,7 +8641,7 @@ fn gen_lockstat() -> Option<VnodeKind> {
     {
         let (m, h, mi, mm) = fscore::vfast::stats();
         let (nf, nn, np) = fscore::vfast::dbg();
-        let _ = writeln!(s, "vfast mode {} hit {} miss {} mismatch {} fills {} neg_fills {} peek_nopc {}", m, h, mi, mm, nf, nn, np);
+        let _ = writeln!(s, "vfast mode {} hit {} miss {} mismatch {} fills {} neg_fills {} peek_nopc {} open_hit {}", m, h, mi, mm, nf, nn, np, fscore::vfast::open_hits());
     }
     let _ = writeln!(s, "spin_held {} {} {}", sched::spinheld::held_total(),
                      sched::spinheld::switch_violations(), sched::irqctx::sleep_violations());
@@ -9837,8 +9837,7 @@ fn gen_proc_system_content(path: &[u8], root: bool, buf: &mut [u8; TMP_BUF_SIZE]
         return Some(p + 1);
     }
     if path == b"/proc/sys/fs/file-nr" {
-        let live = ofd::census().map_or(0, |(l, _)| l);
-        let mut p = write_u32(buf, 0, live as u32);
+        let mut p = write_u32(buf, 0, ofd::live_count() as u32);
         p = write_lit(buf, p, b"\t0\t");
         p = write_u32(buf, p, ofd::MAX_OFDS as u32);
         return Some(write_lit(buf, p, b"\n"));
@@ -21019,28 +21018,44 @@ pub mod op {
     /// alias mount the path lies in (what `KPath::from_ns` records in the callctx; `fd_note_mnt` of `dispatch_inner`).
     /// Everything that is not a plain successful open of a served mount returns `Slow` before any side effect, so the
     /// general path re-derives the errno, FIFOs, device nodes, links and every refusal.
-    pub fn open(path: &[u8], mnt: Option<u32>, flags: u32) -> OpenRes {
+    /// `ns` and `g0`: the namespace path and the `vfast` generation read before its translation, for the memo.
+    pub fn open(ns: &[u8], g0: u64, path: &[u8], mnt: Option<u32>, flags: u32) -> OpenRes {
         if !open_flags_ok(flags) || path.len() < 2 || path[0] != b'/' || path.len() >= HOST_PATH_MAX || path[path.len() - 1] == b'/' {
             return OpenRes::Slow;
         }
         let under = |d: &[u8]| path.starts_with(d) && (path.len() == d.len() || path[d.len()] == b'/');
         if under(b"/dev") || under(b"/proc") || under(b"/sys") || is_tmp_path(path) || !reaches_mount_table(path) { return OpenRes::Slow; }
         let Some(rt) = reg().route_port(path) else { return OpenRes::Slow };
+        let r = open_at(rt.port, path, mnt, flags);
+        if fscore::vfast::mode() != 0 && matches!(r, OpenRes::Done(fd) if fd >= 0) { fscore::vfast::open_note(ns, g0, rt.port, path, mnt); }
+        r
+    }
+
+    /// `open` of a path whose way to its mount is remembered (`fscore::vfast::open_note`: an open of it went through all
+    /// the tests of `open` and worked, and no routing input has changed since). None: take the general way.
+    pub fn vfast_open(ns: &[u8], flags: u32) -> Option<isize> {
+        let mut back = [0u8; fscore::vfast::NS_MAX];
+        let r = fscore::vfast::open_lookup(ns, &mut back)?;
+        match open_at(r.port, &back[..r.len], r.mnt, flags) { OpenRes::Done(v) => Some(v), OpenRes::Slow => None }
+    }
+
+    /// `open` once the mount is known: the tests that are not about the path, the open and the descriptor.
+    fn open_at(port: u32, path: &[u8], mnt: Option<u32>, flags: u32) -> OpenRes {
         if devtmpfs::on() && devtmpfs::pending() { return OpenRes::Slow; }
         if inotify::armed() || mnt::orphan_dirty() || sched::bpfcg::ATTACHED.load(core::sync::atomic::Ordering::Acquire) != 0 { return OpenRes::Slow; }
         let pid = sched::tgid_of(sched::current_pid());
         // (A route that is not direct is refused by `with_direct` itself, before anything is counted or opened.)
-        let Some(Some(v)) = fscore::serve::with_direct(rt.port, |sv| sv.open_direct(&FSCORE_HOST, path, flags as u64, pid)) else {
+        let Some(Some(v)) = fscore::serve::with_direct(port, |sv| sv.open_direct(&FSCORE_HOST, path, flags as u64, pid)) else {
             return OpenRes::Slow;
         };
         // A plain errno (ENOENT, EACCES, ENOTDIR ...) is the final answer, as for `stat`. FIFOs, device nodes
         // (`-FIFO_BASE`/`-DEVNODE_BASE` codes), link redirects (-4101) and ELINKRACE (-4100) have no effect here: the chain redoes them.
         if v < 0 {
             // The FIFO code is dropped here (the chain redoes the open): its id is not left pending.
-            if v <= -FIFO_BASE { fifo_ack(rt.port, (-v - FIFO_BASE) as u64); }
+            if v <= -FIFO_BASE { fifo_ack(port, (-v - FIFO_BASE) as u64); }
             return if v >= -4095 { OpenRes::Done(v as isize) } else { OpenRes::Slow };
         }
-        let kind = VnodeKind::MountedFile { port: rt.port, file_id: v as u32 };
+        let kind = VnodeKind::MountedFile { port, file_id: v as u32 };
         let ofd_id = match mnt { Some(m) => ofd::alloc_mnt(m.max(1), 0), None => ofd::alloc() };
         tmp_fdref_inc(&kind);
         let installed = {
@@ -21064,7 +21079,7 @@ pub mod op {
                 let mut proxy = Message::empty();
                 proxy.tag = VFS_CLOSE;
                 proxy.data[0..8].copy_from_slice(&(v as u64).to_le_bytes());
-                let _ = call_port(rt.port, proxy);
+                let _ = call_port(port, proxy);
                 OpenRes::Done(e)
             }
         }
