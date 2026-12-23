@@ -1046,7 +1046,107 @@ static void msg_lengths(void) {
     close(s);
 }
 
+/* Send `len` bytes at `q` and read answers until an error, the end of a dump, or a message that is no part of one.
+ * Returns the number of messages with type `ty`; the first is copied to `first`; *err is the error, -1 without one. */
+static int nl_ask(int s, void *q, int len, int ty, char *first, int cap, int *err) {
+    static char buf[16384];
+    struct pollfd p = { .fd = s, .events = POLLIN };
+    int hits = 0;
+    *err = -1;
+    if (send(s, q, len, 0) != len) return -1;
+    while (poll(&p, 1, 2000) > 0) {
+        int n = recv(s, buf, sizeof buf, 0);
+        for (struct nlmsghdr *h = (void *)buf; n > 0 && NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
+            if (h->nlmsg_type == NLMSG_ERROR) { *err = -((struct nlmsgerr *)NLMSG_DATA(h))->error; return hits; }
+            if (h->nlmsg_type == NLMSG_DONE) return hits;
+            if (h->nlmsg_type == ty && hits++ == 0) memcpy(first, h, (int)h->nlmsg_len < cap ? (int)h->nlmsg_len : cap);
+            if (!(h->nlmsg_flags & NLM_F_MULTI)) return hits;
+        }
+    }
+    return -1;
+}
+/* NETLINK_GENERIC (16): the number of a family by its name. */
+static void genl_tests(void) {
+    struct { struct nlmsghdr h; unsigned char g[4]; unsigned short al, at; char name[12]; } q;
+    char got[512] = "";
+    int err, s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 16);
+    CHECK("genl: socket", s >= 0);
+    memset(&q, 0, sizeof q);
+    q.h.nlmsg_len = sizeof q; q.h.nlmsg_type = 16; q.h.nlmsg_flags = NLM_F_REQUEST; q.g[0] = 3; q.g[1] = 1;
+    q.al = 4 + 7; q.at = 2; strcpy(q.name, "nlctrl");
+    CHECK("genl: nlctrl is a family", nl_ask(s, &q, sizeof q, 16, got, sizeof got, &err) == 1 && got[16] == 1 && !memcmp(got + 24, "nlctrl", 7));
+    q.al = 4 + 8; strcpy(q.name, "no-such");
+    CHECK("genl: an unknown family is ENOENT", nl_ask(s, &q, sizeof q, 16, got, sizeof got, &err) == 0 && err == ENOENT);
+    q.h.nlmsg_flags |= NLM_F_DUMP;
+    CHECK("genl: the families are listed", nl_ask(s, &q, sizeof q, 16, got, sizeof got, &err) >= 1 && err == -1);
+    close(s);
+}
+/* NETLINK_SOCK_DIAG (4): what ss reads. struct inet_diag_req_v2 and unix_diag_req by their bytes. */
+static int diag_ask(int s, int fam, int proto, unsigned states, unsigned short port, char *first, int cap) {
+    struct { struct nlmsghdr h; unsigned char fam, proto, ext, pad; unsigned states; unsigned char id[48]; } q;
+    int err;
+    memset(&q, 0, sizeof q);
+    q.h.nlmsg_len = sizeof q; q.h.nlmsg_type = 20; q.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    q.fam = fam; q.proto = proto; q.states = states;
+    q.id[0] = port >> 8; q.id[1] = port & 255;
+    int n = nl_ask(s, &q, sizeof q, 20, first, cap, &err);
+    return err == -1 ? n : -err;
+}
+/* Answers nobody reads: about as many wait as fit into the receive buffer, then a receive says ENOBUFS once. */
+static void rcvbuf_tests(void) {
+    static char buf[65536];
+    int s = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, NETLINK_ROUTE), small = 8192, lost = 0;
+    struct sockaddr_nl to = { .nl_family = AF_NETLINK };
+    struct req r;
+    memset(&r, 0, sizeof r);
+    r.h.nlmsg_len = sizeof r;
+    r.h.nlmsg_type = RTM_GETLINK;
+    r.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    int ok = s >= 0 && setsockopt(s, SOL_SOCKET, SO_RCVBUF, &small, sizeof small) == 0;
+    for (int i = 0; i < 500; i++) ok = ok && sendto(s, &r, sizeof r, 0, (void *)&to, sizeof to) == (ssize_t)sizeof r;
+    CHECK("rcvbuf: 500 requests without a read", ok);
+    long bytes = 0;
+    for (;;) {
+        ssize_t n = recv(s, buf, sizeof buf, 0);
+        if (n > 0) bytes += n; else if (n < 0 && errno == ENOBUFS && !lost) lost = 1; else break;
+    }
+    char msg[80];
+    snprintf(msg, sizeof msg, "rcvbuf: the rest is lost, and said to be (%ld bytes came)", bytes);
+    CHECK(msg, lost && bytes > 0 && bytes < 4 * small);
+    CHECK("rcvbuf: then it answers again", dump_fam(s, RTM_GETLINK, 78, AF_UNSPEC, buf, sizeof buf) > 0);
+    close(s);
+}
+static void sockdiag_tests(void) {
+    char got[512];
+    int s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 4), on = 1;
+    CHECK("sock_diag: socket", s >= 0);
+    int l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM, 0), u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(5093), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    CHECK("sock_diag: test sockets", bind(l, (void *)&a, sizeof a) == 0 && listen(l, 2) == 0 && connect(c, (void *)&a, sizeof a) == 0 && bind(u, (void *)&a, sizeof a) == 0);
+    memset(got, 0, sizeof got);
+    CHECK("sock_diag: one listener on the port", diag_ask(s, AF_INET, 6, 1 << 10, 5093, got, sizeof got) == 1
+          && got[16] == AF_INET && got[17] == 10 && !memcmp(got + 24, "\x7f\0\0\1", 4) && *(unsigned *)(got + 80) == geteuid());
+    CHECK("sock_diag: and its connection", diag_ask(s, AF_INET, 6, 1 << 1, 0, got, sizeof got) >= 1);
+    CHECK("sock_diag: UDP", diag_ask(s, AF_INET, 17, 1 << 7, 5093, got, sizeof got) == 1);
+    CHECK("sock_diag: no such port", diag_ask(s, AF_INET, 6, ~0u, 5094, got, sizeof got) == 0);
+    CHECK("sock_diag: an unknown family is ENOENT", diag_ask(s, 99, 6, ~0u, 0, got, sizeof got) == -ENOENT);
+    pid_t p = fork();
+    if (p == 0) {
+        if (unshare(CLONE_NEWNET) != 0) _exit(2);
+        int t = socket(AF_NETLINK, SOCK_RAW, 4);
+        _exit(diag_ask(t, AF_INET, 6, ~0u, 5093, got, sizeof got) == 0 && diag_ask(s, AF_INET, 6, 1 << 10, 5093, got, sizeof got) == 1 ? 0 : 1);
+    }
+    int st = -1;
+    waitpid(p, &st, 0);
+    CHECK("sock_diag: a namespace sees its own sockets", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    close(l); close(c); close(u); close(s);
+}
+
 int main(void) {
+    genl_tests();
+    rcvbuf_tests();
+    sockdiag_tests();
     rtnl_write_tests();
     nl_opener();
     mcgone();

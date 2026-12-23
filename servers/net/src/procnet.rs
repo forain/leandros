@@ -28,6 +28,7 @@ use smoltcp::wire::{IpAddress, IpEndpoint};
 
 use super::*;
 use super::iface;
+use super::nldiag::{once, InetRow, Proto, UnixRow};
 
 /// Net daemon counters (`netd:` line of /proc/net/nic): passes, the most
 /// frames one pass took from the NICs, targeted vs broadcast readiness wakes.
@@ -301,27 +302,37 @@ fn dev(w: &mut Out) {
 /// One socket-table entry, copied out so no table lock is held while the
 /// stacks are consulted.
 #[derive(Clone, Copy)]
-struct Snap { pid: u32, state: SockState, sock_type: u8, domain: u8, bound_port: u16, ofd: u32 }
+struct Snap { pid: u32, state: SockState, sock_type: u8, domain: u8, bound_port: u16, ofd: u32, at: u32 }
 
-/// Every live entry of `domain`, one per open file description (a socket
+/// Every live entry of `domain` in network namespace `only` or in all, one per open file description (a socket
 /// shared by fork or dup appears once, under the first table holding it).
 ///
 /// None: no memory for the list. It is filled under the socket table lock, where nothing may wait for memory.
-fn snapshot(domain: usize) -> Option<Vec<Snap>> {
+/// Entries of the same description are taken out whenever the list has doubled, so it stays short and the work n log n.
+fn snapshot(domain: usize, only: Option<u16>) -> Option<Vec<Snap>> {
     let mut v: Vec<Snap> = Vec::new();
+    let (mut at, mut full) = (0, 1024);
     let tbls = SOCK_TABLES.lock();
     for t in tbls.iter() {
         if !t.in_use { continue; }
         for e in t.socks.iter() {
             if !e.in_use || e.domain as usize != domain { continue; }
-            if e.ofd != 0 && v.iter().any(|s| s.ofd == e.ofd) { continue; }
+            if only.is_some_and(|ns| ns != e.netns()) { continue; }
+            if v.len() >= full { once(&mut v, |s| (s.ofd, s.at)); full = (v.len() * 2).max(1024); }
             v.try_reserve(1).ok()?;
+            at += 1;
             v.push(Snap { pid: t.pid, state: e.state, sock_type: e.sock_type,
-                          domain: e.domain, bound_port: e.bound_port, ofd: e.ofd });
+                          domain: e.domain, bound_port: e.bound_port, ofd: e.ofd, at });
         }
     }
+    drop(tbls);
+    once(&mut v, |s| (s.ofd, s.at));
+    v.sort_unstable_by_key(|s| s.at);
     Some(v)
 }
+
+/// Ask now and then in a loop over sockets whether the caller was killed.
+fn stopped(i: usize) -> bool { i % 64 == 63 && sched::signal::fatal_signal_pending_fast() }
 
 /// Linux's TCP_* state numbers.
 fn tcp_st(s: tcp::State) -> u8 {
@@ -333,23 +344,19 @@ fn tcp_st(s: tcp::State) -> u8 {
     }
 }
 
-struct InetRow { local: ([u8; 16], u16), remote: ([u8; 16], u16), st: u8, txq: usize, rxq: usize, uid: u32, inode: u32 }
-
 /// `(state, local, remote, send_queue, recv_queue)` of the TCP socket behind
-/// `h`, found without `SocketSet::get` (which panics on a stale handle).
+/// `h`, None if that is stale.
 fn tcp_info(sid: Sid, h: SocketHandle) -> Option<(tcp::State, Option<IpEndpoint>, Option<IpEndpoint>, usize, usize)> {
     let stack = stack_for(sid);
     let s = stack.as_ref()?;
-    let (_, sock) = s.socket_set.iter().find(|(hh, _)| *hh == h)?;
-    let t = tcp::Socket::downcast(sock)?;
+    let t = s.socket_set.try_get::<tcp::Socket>(h)?;
     Some((t.state(), t.local_endpoint(), t.remote_endpoint(), t.send_queue(), t.recv_queue()))
 }
 
 fn udp_local(sid: Sid, h: SocketHandle) -> Option<([u8; 16], u16)> {
     let stack = stack_for(sid);
     let s = stack.as_ref()?;
-    let (_, sock) = s.socket_set.iter().find(|(hh, _)| *hh == h)?;
-    let u = udp::Socket::downcast(sock)?;
+    let u = s.socket_set.try_get::<udp::Socket>(h)?;
     let ep = u.endpoint();
     Some((ep.addr.map(a16).unwrap_or([0; 16]), ep.port))
 }
@@ -420,10 +427,29 @@ fn inet_fam(w: &mut Out, tcp_wanted: bool, v6: bool) {
         let _ = w.write_str("   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops");
         w.pad_line(start, 127);
     }
+    let Some(rows) = inet_rows(tcp_wanted, v6, None) else { w.0.set_oom(); return };
+    for (sl, r) in rows.iter().enumerate() {
+        let start = w.0.len();
+        if tcp_wanted {
+            let _ = write!(w, "{:4}: {} {} {:02X} {:08X}:{:08X} 00:00000000 00000000 {:5} {:8} {} 1 0000000000000000 100 0 0 10 0",
+                           sl, fa(&r.local, v6), fa(&r.remote, v6), r.st,
+                           r.txq, r.rxq, r.uid, 0, r.inode);
+            w.pad_line(start, 149);
+        } else {
+            let _ = write!(w, "{:5}: {} {} {:02X} {:08X}:{:08X} 00:00000000 00000000 {:5} {:8} {} 2 0000000000000000 0",
+                           sl, fa(&r.local, v6), fa(&r.remote, v6), r.st,
+                           r.txq, r.rxq, r.uid, 0, r.inode);
+            w.pad_line(start, 127);
+        }
+    }
+}
+
+/// The TCP or UDP sockets, of the network namespace `only` or all. None without memory for the list.
+fn inet_rows(tcp_wanted: bool, v6: bool, only: Option<u16>) -> Option<Vec<InetRow>> {
     let want_type = if tcp_wanted { SOCK_STREAM } else { SOCK_DGRAM } as u8;
     let mut rows: Vec<InetRow> = Vec::new();
-    let Some(snaps) = snapshot(if v6 { AF_INET6 } else { AF_INET }) else { w.0.set_oom(); return };
-    for s in snaps {
+    for (i, s) in snapshot(if v6 { AF_INET6 } else { AF_INET }, only)?.into_iter().enumerate() {
+        if stopped(i) { return None; }
         if s.sock_type != want_type { continue; }
         let uid = sched::euid_of(s.pid);
         let row = match s.state {
@@ -448,7 +474,7 @@ fn inet_fam(w: &mut Out, tcp_wanted: bool, v6: bool) {
             _ => None,
         };
         if let Some(r) = row {
-            if rows.try_reserve(1).is_err() { w.0.set_oom(); return; }
+            rows.try_reserve(1).ok()?;
             rows.push(r);
         }
     }
@@ -456,34 +482,69 @@ fn inet_fam(w: &mut Out, tcp_wanted: bool, v6: bool) {
         // Connections whose fd is closed but which are still shutting down
         // (FIN_WAIT, LAST_ACK, ...): Linux lists them too, owned by nobody.
         for sid in 0..MAX_STACKS as Sid {
+            if only.is_some_and(|ns| super::vif::rule_if(sid).map(|v| v.0) != Some(ns)) { continue; }
             let mut handles: Vec<SocketHandle> = Vec::new();
             match stack_for(sid).as_ref() {
                 Some(s) if handles.try_reserve_exact(s.orphans.len()).is_ok() => handles.extend(s.orphans.iter().map(|&(h, _)| h)),
-                Some(_) => { w.0.set_oom(); return; }
+                Some(_) => return None,
                 None => continue,
             }
-            for h in handles {
+            for (i, h) in handles.into_iter().enumerate() {
+                if stopped(i) { return None; }
                 if let Some((st, l, r, tx, rx)) = tcp_info(sid, h) {
-                    if rows.try_reserve(1).is_err() { w.0.set_oom(); return; }
+                    rows.try_reserve(1).ok()?;
                     rows.push(InetRow { local: ep4(l), remote: ep4(r), st: tcp_st(st),
                                         txq: tx, rxq: rx, uid: 0, inode: 0 });
                 }
             }
         }
     }
-    for (sl, r) in rows.iter().enumerate() {
-        let start = w.0.len();
-        if tcp_wanted {
-            let _ = write!(w, "{:4}: {} {} {:02X} {:08X}:{:08X} 00:00000000 00000000 {:5} {:8} {} 1 0000000000000000 100 0 0 10 0",
-                           sl, fa(&r.local, v6), fa(&r.remote, v6), r.st,
-                           r.txq, r.rxq, r.uid, 0, r.inode);
-            w.pad_line(start, 149);
-        } else {
-            let _ = write!(w, "{:5}: {} {} {:02X} {:08X}:{:08X} 00:00000000 00000000 {:5} {:8} {} 2 0000000000000000 0",
-                           sl, fa(&r.local, v6), fa(&r.remote, v6), r.st,
-                           r.txq, r.rxq, r.uid, 0, r.inode);
-            w.pad_line(start, 127);
+    Some(rows)
+}
+
+/// The sockets of one network namespace, for NETLINK_SOCK_DIAG.
+pub(crate) struct SocketsOf(pub(crate) u16);
+
+impl super::nldiag::Sockets for SocketsOf {
+    fn inet(&self, proto: Proto, v6: bool) -> Option<Vec<InetRow>> {
+        let mut rows = if proto == Proto::Raw { Vec::new() } else { inet_rows(proto == Proto::Tcp, v6, Some(self.0))? };
+        if proto == Proto::Raw {
+            for s in snapshot(if v6 { AF_INET6 } else { AF_INET }, Some(self.0))? {
+                if s.sock_type != SOCK_RAW as u8 || !matches!(s.state, SockState::IcmpUnbound | SockState::IcmpBound { .. }) { continue; }
+                rows.try_reserve(1).ok()?;
+                rows.push(InetRow { local: ([0; 16], if v6 { 58 } else { 1 }), remote: ([0; 16], 0), st: 7, txq: 0, rxq: 0, uid: sched::euid_of(s.pid), inode: s.ofd });
+            }
         }
+        // A connection that nobody holds any more is in the lists of both families.
+        rows.retain(|r| r.inode != 0 || v6 != (r.local.0[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]));
+        // As the asking process sees the owners.
+        for r in rows.iter_mut() { r.uid = sched::ns::view_id(0, r.uid); }
+        Some(rows)
+    }
+
+    fn stop(&self) -> bool { sched::signal::fatal_signal_pending_fast() }
+
+    fn unix(&self) -> Option<Vec<UnixRow>> {
+        let mut rows = Vec::new();
+        for (i, s) in snapshot(AF_UNIX, Some(self.0))?.into_iter().enumerate() {
+            if stopped(i) { return None; }
+            let (st, at) = match s.state {
+                SockState::UnixListening { bound_idx } => (0x0A, Some(bound_idx)),
+                SockState::UnixConnected { .. } => (0x01, None),
+                SockState::UnixPendingAccept { .. } => (0x02, None),
+                _ => (0x07, None),
+            };
+            let mut name = Vec::new();
+            if let Some(b) = at.and_then(|i| BOUND_PATHS.lock().get(i).filter(|b| b.in_use).map(|b| (b.path, b.path_len, b.is_abstract))) {
+                let n = b.1.min(PATH_MAX);
+                let end = if b.2 { n } else { b.0[..n].iter().position(|&c| c == 0).unwrap_or(n) };
+                name.try_reserve_exact(end).ok()?;
+                name.extend_from_slice(&b.0[..end]);
+            }
+            rows.try_reserve(1).ok()?;
+            rows.push(UnixRow { ty: s.sock_type, st, inode: s.ofd, uid: sched::ns::view_id(0, sched::euid_of(s.pid)), name });
+        }
+        Some(rows)
     }
 }
 
@@ -493,7 +554,7 @@ fn inet_fam(w: &mut Out, tcp_wanted: bool, v6: bool) {
 fn raw(w: &mut Out) {
     let _ = w.write_str("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
     let mut sl = 0;
-    for s in snapshot(AF_INET).unwrap_or_else(|| { w.0.set_oom(); Vec::new() }) {
+    for s in snapshot(AF_INET, None).unwrap_or_else(|| { w.0.set_oom(); Vec::new() }) {
         if s.sock_type != SOCK_RAW as u8 { continue; }
         if !matches!(s.state, SockState::IcmpUnbound | SockState::IcmpBound { .. }) { continue; }
         let _ = writeln!(w, "{:4}: {:08X}:{:04X} {:08X}:{:04X} 07 00000000:00000000 00:00000000 00000000 {:5} {:8} {} 2 0000000000000000 0",
@@ -506,7 +567,7 @@ fn raw(w: &mut Out) {
 fn raw6(w: &mut Out) {
     let _ = w.write_str("  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
     let mut sl = 0;
-    for s in snapshot(AF_INET6).unwrap_or_else(|| { w.0.set_oom(); Vec::new() }) {
+    for s in snapshot(AF_INET6, None).unwrap_or_else(|| { w.0.set_oom(); Vec::new() }) {
         if s.sock_type != SOCK_RAW as u8 { continue; }
         if !matches!(s.state, SockState::IcmpUnbound | SockState::IcmpBound { .. }) { continue; }
         let z = ([0u8; 16], 58u16);
@@ -525,7 +586,7 @@ fn unix(w: &mut Out) {
     const SS_CONNECTING: u8 = 2;
     const SS_CONNECTED: u8 = 3;
     const SO_ACCEPTCON: u32 = 0x0001_0000;
-    let Some(snaps) = snapshot(AF_UNIX) else { w.0.set_oom(); return };
+    let Some(snaps) = snapshot(AF_UNIX, None) else { w.0.set_oom(); return };
     let mut rows: Vec<(u32, u16, u8, u32, Option<usize>)> = Vec::new(); // flags, type, st, inode, bound_idx
     if rows.try_reserve_exact(snaps.len()).is_err() { w.0.set_oom(); return; }
     for s in snaps.iter() {

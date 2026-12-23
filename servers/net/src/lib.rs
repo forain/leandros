@@ -13,6 +13,7 @@ pub mod pollwake;
 pub mod rtnetlink;
 mod addrcheck;
 mod nlsock;
+mod nldiag;
 pub mod packet;
 mod pktring;
 mod nfeval;
@@ -5461,10 +5462,11 @@ fn handle_socket(pid: u32, domain: usize, sock_type: usize, protocol: usize) -> 
                 }
             }
         }
-        // NETLINK_ROUTE (`rtnetlink`) and NETLINK_NETFILTER (`nfnl`): getifaddrs, if_nameindex, nICEr.
+        // NETLINK_ROUTE (`rtnetlink`), NETLINK_NETFILTER (`nfnl`), generic netlink and socket diagnosis (`nldiag`).
         AF_NETLINK => {
             if sock_type & 0xf != SOCK_RAW && sock_type & 0xf != SOCK_DGRAM { return err_reply(-94); } // ESOCKTNOSUPPORT
-            if protocol != rtnetlink::NETLINK_ROUTE && protocol != nfnl::NETLINK_NETFILTER && protocol != nlsock::NETLINK_KOBJECT_UEVENT { return err_reply(-93); } // EPROTONOSUPPORT
+            if protocol != rtnetlink::NETLINK_ROUTE && protocol != nfnl::NETLINK_NETFILTER && protocol != nlsock::NETLINK_KOBJECT_UEVENT
+                && protocol != nldiag::NETLINK_GENERIC && protocol != nldiag::NETLINK_SOCK_DIAG { return err_reply(-93); } // EPROTONOSUPPORT
         }
         // As on Linux the capability is looked at first.
         AF_PACKET => {
