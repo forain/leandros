@@ -9998,7 +9998,7 @@ fn retune_tcp(pid: u32, fd: usize) {
     let SockState::InetConnected { socket_handle, sid, .. } = e.state else { return };
     let o = sock_opts(e.ofd);
     if let Some(s) = stack_for(sid).as_mut() {
-        apply_tcp_opts(s.socket_set.get_mut::<tcp::Socket>(socket_handle), o, !e.connecting);
+        apply_tcp_opts(s.socket_set.get_mut::<tcp::Socket>(socket_handle), o, e.netns(), !e.connecting);
     }
 }
 
