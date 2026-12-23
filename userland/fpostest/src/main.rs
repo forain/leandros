@@ -16,6 +16,18 @@
 //!   pwritesync       the same with O_DSYNC, which takes another way through the kernel (few records)
 //!   closerace        a thread closes the descriptor and opens another file while a second one reads or writes with it:
 //!                    the late call neither moves the position of the new file nor reads or writes the new file
+//!   closevec         the same for calls that work in several steps (writev, readv, pwritev, preadv, sendfile): a call that
+//!                    began on the old file does all of it there
+//!   closewait        a third thread is in a long call on the same descriptor, the second one waits for the position; then
+//!                    the descriptor is closed and its number goes to another file: the waiting call still uses the old file
+//!   moved            a thread waits in write, writev (full pipe) or read (empty pipe) and another one does dup2 onto that
+//!                    descriptor, which is thereby never closed: no error, and every byte is in exactly one place
+//!   setappend        a writer waits for the position while O_APPEND is turned on and a second description appends: it
+//!                    appends too (Linux reads the flag after the wait), and no byte lands on another one
+//!   killcopy         SIGKILL ends a sendfile of a huge file in a process with threads at once
+//!   seekneg          lseek to before the start or past the largest offset: EINVAL, and the position stays
+//!                    (the close cases print in how many rounds the call was really running at the close, and fail when
+//!                    that was hardly ever so)
 //!   getdents         every name of a directory exactly once
 //!   sendfile, splice, copyrange   without offsets, from the shared description. Linux takes no lock for these,
 //!                    so they are run and counted (`INFO`), not judged
@@ -28,7 +40,7 @@
 //!        fpostest -x <file|fd> [how]  read it once from every thread and end (fusetest: a file that never answers).
 //!                                   how: after 0.3 s, with the threads still in read, the first thread does `exit`
 //!                                   (status 7), `exec` (the new program ends with 9) or `close` (of the descriptor,
-//!                                   then it sleeps); `texec`: another thread does the exec
+//!                                   then it sleeps; `pclose`: the same with pread); `texec`: another thread does the exec
 //!        fpostest -c <case> <dir>   one case
 //! Prints `<dir> <case> <threads|procs>: PASS|FAIL ...`, then `FPOSTEST: PASS` or `FPOSTEST: FAIL n`.
 
@@ -47,6 +59,8 @@ extern "C" {
     fn writev(fd: i32, iov: *const Iov, cnt: i32) -> isize;
     fn pread(fd: i32, buf: *mut u8, n: usize, off: i64) -> isize;
     fn pwrite(fd: i32, buf: *const u8, n: usize, off: i64) -> isize;
+    fn preadv(fd: i32, iov: *const Iov, cnt: i32, off: i64) -> isize;
+    fn pwritev(fd: i32, iov: *const Iov, cnt: i32, off: i64) -> isize;
     fn lseek(fd: i32, off: i64, whence: i32) -> i64;
     fn pipe(fds: *mut i32) -> i32;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
@@ -55,6 +69,9 @@ extern "C" {
     fn splice(fd_in: i32, off_in: *mut i64, fd_out: i32, off_out: *mut i64, len: usize, flags: u32) -> isize;
     fn syscall(n: i64, ...) -> i64;
     fn dup(fd: i32) -> i32;
+    fn dup2(from: i32, to: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
     fn socketpair(domain: i32, ty: i32, proto: i32, fds: *mut i32) -> i32;
     fn ioctl(fd: i32, req: u64, ...) -> i32;
     fn alarm(s: u32) -> u32;
@@ -75,9 +92,17 @@ const SYS_GETDENTS64: i64 = 217;
 #[cfg(target_arch = "aarch64")]
 const SYS_GETDENTS64: i64 = 61;
 #[cfg(target_arch = "x86_64")]
+const SYS_GETTID: i64 = 186;
+#[cfg(target_arch = "aarch64")]
+const SYS_GETTID: i64 = 178;
+#[cfg(target_arch = "x86_64")]
 const SYS_COPY_FILE_RANGE: i64 = 326;
 #[cfg(target_arch = "aarch64")]
 const SYS_COPY_FILE_RANGE: i64 = 285;
+#[cfg(target_arch = "x86_64")]
+const SYS_PWRITEV2: i64 = 328;
+#[cfg(target_arch = "aarch64")]
+const SYS_PWRITEV2: i64 = 287;
 
 const WORKERS: usize = 4;
 /// One record: 64 bytes, the first 8 its number, the rest derived from it.
@@ -113,6 +138,8 @@ impl Shared {
     }
     /// 0: workers ready, 1: go, 2: broken records, 3: first errno, 4: calls, 5: free for the case
     fn ctl(&self, i: usize) -> &AtomicU64 { unsafe { &*(self.p as *const AtomicU64).add(i) } }
+    /// Two of them, for workers that may be processes (zeros = `Turn::new()`).
+    fn turn(&self, i: usize) -> &Turn { unsafe { &*(self.p.add(1024 * (i + 1)) as *const Turn) } }
     /// How often record `i` was seen.
     fn seen(&self, i: usize) -> &AtomicU32 { assert!(4096 + i * 4 < self.len); unsafe { &*(self.p.add(4096) as *const AtomicU32).add(i) } }
     fn count(&self, n: usize) -> (usize, usize) {
@@ -414,6 +441,14 @@ fn any_file(o: &mut Out, p: &str, procs: bool, how: &str) {
           format!("{} calls returned {got} bytes of {}, content {}, errno {err}", sh.ctl(4).load(SeqCst), want.len(), if gsum == sum { "equal" } else { "DIFFERENT" }));
 }
 
+/// The verdict line of a close case. `hit`: rounds in which the call was in the kernel, on the old file, at the close.
+fn close_say(o: &mut Out, what: String, n: usize, hit: usize, bad: &[(usize, &str)]) {
+    let few = hit * 100 < n;
+    let v: Vec<String> = bad.iter().map(|(c, t)| format!("{c} {t}")).collect();
+    o.say(!few && bad.iter().all(|b| b.0 == 0), &what, "threads",
+          format!("{n} rounds, {hit} with the call running at the close{}: {}", if few { " (TOO FEW)" } else { "" }, v.join(", ")));
+}
+
 /// One thread reads (or writes) with a descriptor while another closes it and opens a second file, which may get the
 /// same descriptor number and the same places in the kernel's tables. With `plug` something else takes the number, so
 /// the late call can never rightly touch the new file.
@@ -423,20 +458,23 @@ fn close_race(o: &mut Out, dir: &str, wr: bool, plug: bool) {
     let (pa, pb) = (format!("{dir}/fpos-a"), format!("{dir}/fpos-b"));
     std::fs::write(&pa, vec![b'A'; LEN]).unwrap();
     std::fs::write(&pb, vec![b'B'; LEN]).unwrap();
+    let keep = opn(&pa, O_RDWR); // to see and undo what a write did to the old file
     let (turn, done, shared_fd, wrong) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU32::new(0), AtomicU32::new(0));
     let (mut moved, mut hit) = (0, 0);
-    let late = AtomicU32::new(0); // did the call end after the close, on the old file
+    let late = AtomicU32::new(0); // did the call work on the old file
     std::thread::scope(|s| {
         s.spawn(|| {
             let mut b = vec![b'a'; LEN];
             for i in 1..=N as u64 {
                 while turn.load(SeqCst) < i { std::hint::spin_loop(); }
                 let fd = shared_fd.load(SeqCst) as i32;
-                let r = unsafe { if wr { write(fd, b.as_ptr(), 64 * 1024) } else { read(fd, b.as_mut_ptr(), LEN) } };
+                let r = unsafe { if wr { write(fd, b.as_ptr(), LEN) } else { read(fd, b.as_mut_ptr(), LEN) } };
                 // the new file's bytes through the old descriptor: wrong only if the number was not given out again
                 let got_b = !wr && r > 0 && b[..r as usize].contains(&b'B');
                 if got_b && plug { wrong.fetch_add(1, SeqCst); }
-                late.store((r > 0 && !got_b) as u32, SeqCst);
+                let mut c = [0u8];
+                let old = if wr { unsafe { pread(keep, c.as_mut_ptr(), 1, 0) == 1 && c[0] == b'a' && pwrite(keep, b"A".as_ptr(), 1, 0) == 1 } } else { r > 0 && !got_b };
+                late.store(old as u32, SeqCst);
                 done.store(i, SeqCst);
             }
         });
@@ -446,22 +484,388 @@ fn close_race(o: &mut Out, dir: &str, wr: bool, plug: bool) {
             turn.store(i, SeqCst);
             for _ in 0..(i % 97) * 40 { std::hint::spin_loop(); }
             unsafe { close(fd); }
-            let hold = if plug { opn("/dev/null", O_RDWR) } else { -1 };
             let running = done.load(SeqCst) < i;
+            let hold = if plug { opn("/dev/null", O_RDWR) } else { -1 };
             let nfd = opn(&pb, O_RDWR);
             while done.load(SeqCst) < i { std::hint::spin_loop(); }
             // Without the plug the late call may rightly have used the new file (the same number): then it is no evidence.
-            let judged = plug || (!wr && late.load(SeqCst) == 1);
-            if running && late.load(SeqCst) == 1 { hit += 1; }
-            if judged && unsafe { lseek(nfd, 0, 1) } != 0 { moved += 1; }
+            let old = late.load(SeqCst) == 1;
+            if running && old { hit += 1; }
+            if (plug || old) && unsafe { lseek(nfd, 0, 1) } != 0 { moved += 1; }
             unsafe { close(nfd); if hold >= 0 { close(hold); } }
         }
     });
-    let spoiled = plug && slurp(&pb).iter().any(|&c| c != b'B');
-    let wrong = wrong.load(SeqCst);
-    o.say(moved == 0 && wrong == 0 && !spoiled, &format!("{dir} closerace {}{}", if wr { "write" } else { "read" }, if plug { "" } else { " same number" }), "threads",
-          format!("{N} rounds, {hit} with the call still running: {moved} moved the new file's position, {wrong} read the new file, new file {}", if spoiled { "WRITTEN" } else { "untouched" }));
+    let spoiled = (plug && slurp(&pb).iter().any(|&c| c != b'B')) as usize;
+    close_say(o, format!("{dir} closerace {}{}", if wr { "write" } else { "read" }, if plug { "" } else { " same number" }), N, hit,
+              &[(moved, "moved the new file's position"), (wrong.load(SeqCst) as usize, "read the new file"), (spoiled, "wrote it")]);
+    unsafe { close(keep); }
     let _ = (std::fs::remove_file(&pa), std::fs::remove_file(&pb));
+}
+
+/// Two threads that take turns with the main one: `go(i)` starts round i, `running` tells whether its call is not back yet.
+struct Turn { go: AtomicU64, inside: AtomicU64, done: AtomicU64, tid: AtomicU64 }
+impl Turn {
+    const fn new() -> Turn { Turn { go: AtomicU64::new(0), inside: AtomicU64::new(0), done: AtomicU64::new(0), tid: AtomicU64::new(0) } }
+    fn serve(&self, n: u64, mut f: impl FnMut()) {
+        self.tid.store(unsafe { syscall(SYS_GETTID) } as u64, SeqCst);
+        for i in 1..=n {
+            while self.go.load(SeqCst) < i { std::hint::spin_loop(); }
+            self.inside.store(i, SeqCst);
+            f();
+            self.done.store(i, SeqCst);
+        }
+    }
+    fn start(&self, i: u64) { self.go.store(i, SeqCst); while self.inside.load(SeqCst) < i { std::hint::spin_loop(); } }
+    fn running(&self, i: u64) -> bool { self.done.load(SeqCst) < i }
+    fn wait(&self, i: u64) { while self.running(i) { std::thread::yield_now(); } }
+    /// The thread sleeps in the kernel (its own code never does).
+    fn asleep(&self) -> bool {
+        let tid = self.tid.load(SeqCst);
+        let t = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).or_else(|_| std::fs::read_to_string(format!("/proc/{tid}/stat"))).unwrap_or_default();
+        t.rsplit(") ").next().map_or(false, |r| r.starts_with('S') || r.starts_with('D'))
+    }
+}
+
+/// `n` pieces of `len` bytes each in `b`.
+fn pieces(b: &mut [u8], len: usize) -> Vec<Iov> { b.chunks_mut(len).map(|c| Iov { base: c.as_mut_ptr(), len: c.len() }).collect() }
+
+/// A call in many steps on a descriptor that is closed meanwhile; its number goes to another file at once.
+fn close_vec(o: &mut Out, dir: &str, what: &str) {
+    const N: u64 = 400;
+    const LEN: usize = 1 << 20;
+    let (pa, pb, ps) = (format!("{dir}/fpos-a"), format!("{dir}/fpos-b"), format!("{dir}/fpos-s"));
+    let wr = matches!(what, "writev" | "pwritev" | "sendfile to");
+    std::fs::write(&pa, vec![b'A'; LEN]).unwrap();
+    std::fs::write(&pb, vec![b'B'; LEN]).unwrap();
+    std::fs::write(&ps, vec![b'a'; LEN]).unwrap(); // sendfile's other end
+    let (t, fdn, ret) = (Turn::new(), AtomicU32::new(0), AtomicU64::new(0));
+    let (mut hit, mut split, mut short, mut moved) = (0, 0, 0, 0);
+    let mut buf = vec![b'a'; LEN];
+    let bp = buf.as_mut_ptr() as usize;
+    let mem = || unsafe { std::slice::from_raw_parts_mut(bp as *mut u8, LEN) }; // the main thread looks at it only between the rounds
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let other = opn(&ps, O_RDWR);
+            let iov = pieces(mem(), 16 * 1024);
+            let cnt = iov.len() as i32;
+            t.serve(N, || {
+                let fd = fdn.load(SeqCst) as i32;
+                unsafe { lseek(other, 0, 0); }
+                let r = unsafe {
+                    match what {
+                        "writev" => writev(fd, iov.as_ptr(), cnt),
+                        "readv" => readv(fd, iov.as_ptr(), cnt),
+                        "pwritev" => pwritev(fd, iov.as_ptr(), cnt, 0),
+                        "preadv" => preadv(fd, iov.as_ptr(), cnt, 0),
+                        "sendfile to" => sendfile(fd, other, std::ptr::null_mut(), LEN),
+                        _ => sendfile(other, fd, std::ptr::null_mut(), LEN),
+                    }
+                };
+                ret.store(r as u64, SeqCst);
+            });
+            unsafe { close(other); }
+        });
+        for i in 1..=N {
+            if !wr { mem().fill(0); if what == "sendfile from" { std::fs::write(&ps, vec![0u8; LEN]).unwrap(); } }
+            let fd = opn(&pa, O_RDWR);
+            fdn.store(fd as u32, SeqCst);
+            t.start(i);
+            for _ in 0..(i % 97) * 40 { std::hint::spin_loop(); }
+            unsafe { close(fd); }
+            let nfd = opn(&pb, O_RDWR);
+            let running = t.running(i);
+            t.wait(i);
+            // `own`: the old file's mark in what the call moved; `b`: everything it moved
+            let (a, b) = if wr { (slurp(&pa), slurp(&pb)) } else if what == "readv" || what == "preadv" { (mem().to_vec(), Vec::new()) } else { (slurp(&ps), Vec::new()) };
+            let own = if wr { b'a' } else { b'A' };
+            // Began on the old file: then all of it belongs there. Else the number was looked up after the close, which is right too.
+            if a[0] == own {
+                if running { hit += 1; }
+                if b.contains(&b'a') || a.contains(&b'B') { split += 1; }
+                if ret.load(SeqCst) != LEN as u64 || a.iter().any(|&c| c != own) { short += 1; }
+                if unsafe { lseek(nfd, 0, 1) } != 0 { moved += 1; }
+            }
+            unsafe { close(nfd); }
+            if wr { std::fs::write(&pa, vec![b'A'; LEN]).unwrap(); if b.contains(&b'a') { std::fs::write(&pb, vec![b'B'; LEN]).unwrap(); } }
+        }
+    });
+    close_say(o, format!("{dir} closevec {what}"), N as usize, hit,
+              &[(split, "went on in the new file"), (short, "did not do all of it on the old file"), (moved, "moved the new file's position")]);
+    for p in [&pa, &pb, &ps] { let _ = std::fs::remove_file(p); }
+}
+
+/// One thread is in a long writev or readv; a second one waits for the position with `what`; the descriptor is closed and
+/// its number goes to another file. Judged are the rounds in which the second thread was seen asleep before the close.
+fn close_wait(o: &mut Out, dir: &str, what: &str) {
+    const N: u64 = 200;
+    const BIG: usize = 4 << 20;
+    const LEN: usize = 4096;
+    let (pa, pb, ps) = (format!("{dir}/fpos-a"), format!("{dir}/fpos-b"), format!("{dir}/fpos-s"));
+    let wr = matches!(what, "write" | "writev" | "sendfile to");
+    std::fs::write(&pa, vec![b'A'; BIG + LEN]).unwrap();
+    std::fs::write(&pb, vec![b'B'; LEN]).unwrap();
+    std::fs::write(&ps, vec![b'a'; LEN]).unwrap();
+    let (long, t, fdn, ret) = (Turn::new(), Turn::new(), AtomicU32::new(0), AtomicU64::new(0));
+    let (mut hit, mut lost, mut wrong, mut moved) = (0, 0, 0, 0);
+    let mut buf = vec![b'a'; LEN];
+    let bp = buf.as_mut_ptr() as usize;
+    let mem = || unsafe { std::slice::from_raw_parts_mut(bp as *mut u8, LEN) };
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut c = vec![b'c'; BIG];
+            let iov = pieces(&mut c, 64 * 1024);
+            long.serve(N, || { let fd = fdn.load(SeqCst) as i32; unsafe { if wr { writev(fd, iov.as_ptr(), iov.len() as i32) } else { readv(fd, iov.as_ptr(), iov.len() as i32) }; } });
+        });
+        s.spawn(|| {
+            let other = opn(&ps, O_RDWR);
+            let iov = pieces(mem(), LEN / 2);
+            t.serve(N, || {
+                let fd = fdn.load(SeqCst) as i32;
+                unsafe { lseek(other, 0, 0); }
+                let r = unsafe {
+                    match what {
+                        "write" => write(fd, bp as *const u8, LEN),
+                        "read" => read(fd, bp as *mut u8, LEN),
+                        "writev" => writev(fd, iov.as_ptr(), 2),
+                        "readv" => readv(fd, iov.as_ptr(), 2),
+                        "sendfile to" => sendfile(fd, other, std::ptr::null_mut(), LEN),
+                        _ => sendfile(other, fd, std::ptr::null_mut(), LEN),
+                    }
+                };
+                ret.store(r as u64, SeqCst);
+            });
+            unsafe { close(other); }
+        });
+        while long.tid.load(SeqCst) == 0 || t.tid.load(SeqCst) == 0 { std::thread::yield_now(); }
+        for i in 1..=N {
+            if !wr { mem().fill(0); if what == "sendfile from" { std::fs::write(&ps, vec![0u8; LEN]).unwrap(); } }
+            let fd = opn(&pa, O_RDWR);
+            fdn.store(fd as u32, SeqCst);
+            long.start(i);
+            for _ in 0..200 { std::hint::spin_loop(); }
+            t.start(i);
+            let mut slept = false;
+            while !slept && long.running(i) && t.running(i) { slept = t.asleep(); }
+            unsafe { close(fd); }
+            let nfd = opn(&pb, O_RDWR);
+            let held = long.running(i);
+            t.wait(i); long.wait(i);
+            if slept {
+                if held { hit += 1; }
+                let old = if wr { slurp(&pa).contains(&b'a') } else if what.starts_with("read") { mem().iter().all(|&c| c == b'A') } else { slurp(&ps).iter().all(|&c| c == b'A') };
+                if !old || ret.load(SeqCst) != LEN as u64 { lost += 1; }
+                let new = if wr { slurp(&pb).iter().any(|&c| c != b'B') } else if what.starts_with("read") { mem().contains(&b'B') } else { slurp(&ps).contains(&b'B') };
+                if new { wrong += 1; }
+                if unsafe { lseek(nfd, 0, 1) } != 0 { moved += 1; }
+            }
+            unsafe { close(nfd); }
+            if wr { std::fs::write(&pa, vec![b'A'; BIG + LEN]).unwrap(); std::fs::write(&pb, vec![b'B'; LEN]).unwrap(); }
+        }
+    });
+    close_say(o, format!("{dir} closewait {what}"), N as usize, hit,
+              &[(lost, "not done on the old file"), (wrong, "done on the new file"), (moved, "moved the new file's position")]);
+    for p in [&pa, &pb, &ps] { let _ = std::fs::remove_file(p); }
+}
+
+/// A call waits on a pipe under a number that dup2 gives to something else meanwhile. Linux finishes on the old pipe,
+/// LeandrOS starts the call again on the new object when it has moved nothing yet: both are right for a descriptor that
+/// was open all the time, an error or a lost byte is not.
+fn moved(o: &mut Out, dir: &str, what: &str, len: usize) {
+    const N: u64 = 100;
+    const O_NONBLOCK: i32 = 0o4000;
+    let p = format!("{dir}/fpos-moved");
+    let rd = what == "read";
+    let (t, fdn, ret) = (Turn::new(), AtomicU32::new(0), AtomicU64::new(0));
+    let (mut hit, mut fail, mut lost, mut last) = (0, 0, 0, 0i64);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut b = vec![b'w'; len];
+            t.serve(N, || {
+                let fd = fdn.load(SeqCst) as i32;
+                let r = unsafe {
+                    match what {
+                        "read" => read(fd, b.as_mut_ptr(), len),
+                        "write" => write(fd, b.as_ptr(), len),
+                        // at the descriptor's position (-1), RWF_DSYNC
+                        "pwritev2 dsync" => { let iov = pieces(&mut b, len / 2); syscall(SYS_PWRITEV2, fd as i64, iov.as_ptr(), 2i64, -1i64, -1i64, 2i64) as isize }
+                        _ => { let iov = pieces(&mut b, len / 2); writev(fd, iov.as_ptr(), 2) }
+                    }
+                };
+                ret.store(if r < 0 { -(errno() as i64) } else { r as i64 } as u64, SeqCst);
+            });
+        });
+        while t.tid.load(SeqCst) == 0 { std::thread::yield_now(); }
+        for i in 1..=N {
+            let mut pi = [0i32; 2];
+            assert!(unsafe { pipe(pi.as_mut_ptr()) } == 0, "pipe: errno {}", errno());
+            let (old, other) = if rd { (pi[0], pi[1]) } else { (pi[1], pi[0]) };
+            std::fs::write(&p, if rd { vec![b'n'; len] } else { Vec::new() }).unwrap();
+            let new = opn(&p, O_RDWR);
+            if !rd { // fill the pipe
+                unsafe { fcntl(old, 4, O_NONBLOCK); }
+                for n in [4096usize, 1] { while unsafe { write(old, vec![b'f'; n].as_ptr(), n) } > 0 {} }
+                unsafe { fcntl(old, 4, 0); }
+            }
+            fdn.store(old as u32, SeqCst);
+            t.start(i);
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            let mut slept = false;
+            while !slept && t.running(i) && std::time::Instant::now() < end { slept = t.asleep(); }
+            // a copy keeps the old pipe's end open, so that nobody sees its other end vanish
+            let keep = unsafe { dup(old) };
+            assert!(unsafe { dup2(new, old) } == old, "dup2: errno {}", errno());
+            if slept && t.running(i) { hit += 1; }
+            let mut marks = 0; // 'w' found in the old pipe
+            if rd { assert!(unsafe { write(other, vec![b'o'; len].as_ptr(), len) } == len as isize); t.wait(i); }
+            else {
+                unsafe { fcntl(other, 4, O_NONBLOCK); }
+                let mut b = vec![0u8; 4096];
+                loop {
+                    let over = !t.running(i); // asked before the read: what the call wrote is in the pipe then
+                    let n = unsafe { read(other, b.as_mut_ptr(), b.len()) };
+                    if n > 0 { marks += b[..n as usize].iter().filter(|&&c| c == b'w').count(); }
+                    else if over { break; } else { std::thread::yield_now(); }
+                }
+                marks += slurp(&p).iter().filter(|&&c| c == b'w').count();
+            }
+            let r = ret.load(SeqCst) as i64;
+            if r <= 0 { fail += 1; last = r; } else if !rd && marks != r as usize { lost += 1; }
+            unsafe { close(old); close(keep); close(other); close(new); }
+        }
+    });
+    close_say(o, format!("{dir} moved {what} {len}"), N as usize, hit, &[(fail, "failed"), (lost, "with bytes lost or doubled")]);
+    if fail > 0 { println!("  last failure: errno {}", -last); }
+    let _ = std::fs::remove_file(&p);
+}
+
+/// A long writev holds the position; a second task waits for it with `what`; then O_APPEND is turned on and other
+/// descriptions append at the same time. `procs`: writer and waiter are processes without threads that share the
+/// description by fork. Judged are the rounds in which the long call
+/// outlasted the fcntl.
+fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
+    const N: u64 = 50;
+    const BIG: usize = 16 << 20;
+    const LEN: usize = 4096;
+    const ADDS: usize = 200;
+    let p = format!("{dir}/fpos-setapp");
+    std::fs::write(&p, vec![b'A'; BIG]).unwrap();
+    let fd = opn(&p, O_RDWR); // one description for all rounds, as forked workers cannot get a new one
+    let add = opn(&p, O_RDWR | O_APPEND);
+    let sh = Shared::new(1);
+    let ret = sh.ctl(6);
+    let work = |w: usize| {
+        if w == 0 {
+            let mut c = vec![b'c'; 64 * 1024];
+            let iov = vec![pieces(&mut c, 64 * 1024)[0]; BIG / (64 * 1024)];
+            sh.turn(0).serve(N, || { unsafe { writev(fd, iov.as_ptr(), iov.len() as i32); } });
+        } else {
+            let mut b = vec![b'w'; LEN];
+            let iov = pieces(&mut b, LEN / 2);
+            sh.turn(1).serve(N, || {
+                let r = unsafe { if what == "write" { write(fd, iov[0].base, LEN) } else { writev(fd, iov.as_ptr(), 2) } };
+                ret.store(r as u64, SeqCst);
+            });
+        }
+    };
+    let (mut hit, mut lost, mut short) = (0, 0, 0);
+    let head = || { let mut b = [0u8]; unsafe { pread(add, b.as_mut_ptr(), 1, 0); } b[0] };
+    let mut rounds = || {
+        let (long, t) = (sh.turn(0), sh.turn(1));
+        while long.tid.load(SeqCst) == 0 || t.tid.load(SeqCst) == 0 { std::thread::yield_now(); }
+        for i in 1..=N {
+            unsafe { fcntl(fd, 4, 0); lseek(fd, 0, 0); }
+            std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(BIG as u64).unwrap();
+            assert!(unsafe { pwrite(fd, b"A".as_ptr(), 1, 0) } == 1, "pwrite: errno {}", errno());
+            long.start(i);
+            // Its first byte is there: it has the position.
+            while head() == b'A' && long.running(i) { std::hint::spin_loop(); }
+            t.start(i);
+            let since = std::time::Instant::now(); // Linux spins for the lock before it sleeps
+            while since.elapsed().as_micros() < 300 && long.running(i) && !t.asleep() {}
+            assert!(unsafe { fcntl(fd, 4, O_APPEND) } == 0, "F_SETFL: errno {}", errno());
+            let held = long.running(i) && t.running(i);
+            let mut n = 0;
+            while n < ADDS || t.running(i) { // appends before, while and after the waiting call writes
+                assert!(unsafe { write(add, [b'x'; 64].as_ptr(), 64) } == 64, "append: errno {}", errno());
+                n += 1;
+            }
+            long.wait(i);
+            if !held { continue; }
+            hit += 1;
+            if ret.load(SeqCst) != LEN as u64 { short += 1; }
+            let mut end = vec![0u8; LEN + n * 64 + 1]; // one byte more than there should be
+            let got = unsafe { pread(add, end.as_mut_ptr(), end.len(), BIG as i64) }.max(0) as usize;
+            end.truncate(got);
+            let count = |c: u8| end.iter().filter(|&&b| b == c).count();
+            let whole = end.windows(LEN).any(|w| w.iter().all(|&b| b == b'w'));
+            if got != LEN + n * 64 || count(b'w') != LEN || count(b'x') != n * 64 || !whole { lost += 1; }
+        }
+    };
+    if procs {
+        let mut pids = Vec::new();
+        for w in 0..2 {
+            let c = unsafe { fork() };
+            assert!(c >= 0, "fork: errno {}", errno());
+            if c == 0 { unsafe { alarm(300); } work(w); unsafe { _exit(0) } }
+            pids.push(c);
+        }
+        rounds();
+        for c in pids { let mut st = 0; if unsafe { waitpid(c, &mut st, 0) } != c || st != 0 { short += 1; } }
+    } else {
+        std::thread::scope(|s| { for w in 0..2 { let work = &work; s.spawn(move || work(w)); } rounds(); });
+    }
+    let few = hit * 2 < N as usize;
+    o.say(!few && lost == 0 && short == 0, &format!("{dir} setappend {what}"), how,
+          format!("{N} rounds, {hit} with the call running at the fcntl{}: {lost} with bytes lost or not appended, {short} short", if few { " (TOO FEW)" } else { "" }));
+    unsafe { close(fd); close(add); }
+    let _ = std::fs::remove_file(&p);
+}
+
+/// SIGKILL during a sendfile of 64 GiB of holes, in a process with a second thread.
+fn kill_copy(o: &mut Out, dir: &str) {
+    let p = format!("{dir}/fpos-huge");
+    let f = std::fs::File::create(&p).unwrap();
+    if let Err(e) = f.set_len(64 << 30) { o.say(true, &format!("{dir} killcopy"), "threads", format!("no file of 64 GiB here: {e}")); let _ = std::fs::remove_file(&p); return; }
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        std::thread::spawn(|| loop { std::thread::sleep(std::time::Duration::from_secs(1)); });
+        let (i, n) = (opn(&p, O_RDONLY), opn("/dev/null", O_RDWR));
+        while unsafe { sendfile(n, i, std::ptr::null_mut(), 64 << 30) } > 0 {}
+        unsafe { _exit(3); }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let mut st = 0;
+    let early = unsafe { waitpid(pid, &mut st, 1) } != 0;
+    let t = std::time::Instant::now();
+    unsafe { kill(pid, 9); }
+    let mut gone = early;
+    while !gone && t.elapsed().as_millis() < 1500 { gone = unsafe { waitpid(pid, &mut st, 1) } == pid; std::thread::sleep(std::time::Duration::from_millis(5)); }
+    let ms = t.elapsed().as_millis();
+    o.say(!early && gone, &format!("{dir} killcopy"), "threads", if early { format!("the copy ended by itself, status {st:#x}") } else if gone { format!("ended {ms} ms after SIGKILL") } else { "still copying 1500 ms after SIGKILL".into() });
+    if !gone { let _ = f.set_len(0); unsafe { waitpid(pid, &mut st, 0); } } // the end of the file ends the copy
+    let _ = std::fs::remove_file(&p);
+}
+
+/// lseek to an offset that cannot be: EINVAL, and the position stays. A file and a directory.
+fn seek_neg(o: &mut Out, dir: &str) {
+    let p = format!("{dir}/fpos-neg");
+    std::fs::write(&p, vec![b'n'; 1000]).unwrap();
+    for (name, is_dir) in [(p.as_str(), false), (dir, true)] {
+        let fd = opn(name, O_RDONLY);
+        let base = if is_dir { 0 } else { 10 };
+        assert!(unsafe { lseek(fd, base, 0) } == base, "lseek {name}: errno {}", errno());
+        let mut bad = String::new();
+        let mut tries = vec![("SET -1", -1, 0), ("SET min", i64::MIN, 0), ("CUR below 0", -base - 1, 1), ("CUR min", i64::MIN, 1)];
+        if !is_dir { tries.extend([("CUR past the end of i64", i64::MAX, 1), ("END below 0", -1001, 2), ("END past the end of i64", i64::MAX, 2), ("whence 9", 0, 9)]); }
+        for (t, off, wh) in tries {
+            let (r, e) = (unsafe { lseek(fd, off, wh) }, errno());
+            let at = unsafe { lseek(fd, 0, 1) };
+            if r != -1 || e != 22 || at != base { bad += &format!(" [{t}: {r} errno {e}, position {at}]"); unsafe { lseek(fd, base, 0); } }
+        }
+        unsafe { close(fd); }
+        o.say(bad.is_empty(), &format!("{dir} seekneg {}", if is_dir { "directory" } else { "file" }), "single", if bad.is_empty() { "EINVAL each time, position kept".into() } else { bad });
+    }
+    let _ = std::fs::remove_file(&p);
 }
 
 /// A loop device on a file in `dir`: its reads and writes all go through the one description it holds of that file.
@@ -544,7 +948,7 @@ fn bench(dir: &str) {
     println!("{line}");
 }
 
-const CASES: [&str; 18] = ["pwritesync", "closerace", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 24] = ["pwritesync", "seekneg", "moved", "setappend", "killcopy", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -557,7 +961,8 @@ fn main() {
     };
     if let (Some("-x"), Some(f)) = (a.first().map(|s| s.as_str()), a.get(1)) {
         let fd = f.parse().unwrap_or_else(|_| opn(f, O_RDONLY)); // a number: an inherited descriptor
-        let rd = move || { let mut b = [0u8; 16]; unsafe { read(fd, b.as_mut_ptr(), 16) } };
+        let at = a.get(2).map_or(false, |h| h == "pclose");
+        let rd = move || { let mut b = [0u8; 16]; unsafe { if at { pread(fd, b.as_mut_ptr(), 16, 0) } else { read(fd, b.as_mut_ptr(), 16) } } };
         let ts: Vec<_> = (0..WORKERS).map(|_| std::thread::spawn(rd)).collect();
         if let Some(how) = a.get(2) {
             let exec = || { use std::os::unix::process::CommandExt; let e = std::process::Command::new("/bin/fpostest").arg("-9").exec(); panic!("exec: {e}"); };
@@ -566,7 +971,7 @@ fn main() {
                 "exit" => std::process::exit(7),
                 "exec" => exec(),
                 "texec" => { let _ = std::thread::spawn(exec).join(); }
-                "close" => { unsafe { close(fd); } loop { std::thread::sleep(std::time::Duration::from_secs(60)); } }
+                "close" | "pclose" => { unsafe { close(fd); } loop { std::thread::sleep(std::time::Duration::from_secs(60)); } }
                 _ => {} // wait for the threads; the caller ends the process
             }
         }
@@ -592,6 +997,12 @@ fn main() {
                     for c in CASES.iter().filter(|c| only.is_empty() || **c == only) {
                         match *c {
                             "closerace" => if !procs { for wr in [false, true] { for plug in [true, false] { close_race(&mut o, d, wr, plug); } } },
+                            "closevec" => if !procs { for w in ["writev", "readv", "pwritev", "preadv", "sendfile to", "sendfile from"] { close_vec(&mut o, d, w); } },
+                            "closewait" => if !procs { for w in ["write", "read", "writev", "readv", "sendfile to", "sendfile from"] { close_wait(&mut o, d, w); } },
+                            "moved" => if !procs { for (w, n) in [("write", 100), ("write", 100_000), ("writev", 100), ("writev", 20_000), ("pwritev2 dsync", 100), ("pwritev2 dsync", 20_000), ("read", 100)] { moved(&mut o, d, w, n); } },
+                            "setappend" => for w in ["write", "writev"] { set_append(&mut o, d, w, procs, how); },
+                            "killcopy" => if !procs { kill_copy(&mut o, d); },
+                            "seekneg" => if !procs { seek_neg(&mut o, d); },
                             "seek" | "seekread" => seek_case(&mut o, d, c, procs, how),
                             "pread" | "pwrite" | "pwritesync" => at_case(&mut o, d, c, None, procs, how),
                             "getdents" => {

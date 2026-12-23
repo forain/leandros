@@ -564,6 +564,18 @@ pub unsafe fn phase4() {
       if f >= 0 { close(f); }
       // Linux semantics: the failed page is clean with the error reported once (to the close), not forever.
       verdict(b"fuse4_close_error_reported_once", r2 == 0); }
+    // Every close(2) flushes and reports, not only the last one of the open file (Linux filp_close).
+    { let f = open_in(MB, b"wb", O_RDWR);
+      let g = if f >= 0 { dup(f) } else { -1 };
+      let d = [b'Z'; 100];
+      let w = if f >= 0 { syscall4(nr4::PWRITE64, f as usize, d.as_ptr() as usize, 100, 0) } else { -1 };
+      let armed = ctl4(MB, b"F");
+      let r = if g >= 0 { close(g) } else { 0 };
+      let e = get_errno();
+      ctl4(MB, b"f");
+      let r2 = if f >= 0 { close(f) } else { -1 };
+      say(b"  close of the duplicate="); num(r as i64); say(b" errno="); num(e as i64); say(b", of the last one="); num(r2 as i64); say(b"\n");
+      verdict(b"fuse4_dup_close_reports_writeback_error", w == 100 && armed && r < 0 && e == 5 && r2 == 0); }
     kill_child(pb);
     umount2(b"/tmp/fusemnt4b\0".as_ptr(), 0);
     // A daemon claiming a 2 TiB executable must not take the exec down with an allocation abort.

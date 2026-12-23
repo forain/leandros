@@ -2,7 +2,7 @@
 //! daemon; who waits for the lock must still be killable, must go on when the reader is gone, and must not wait at all on
 //! a stream (FOPEN_STREAM), which has no position.
 use super::*;
-use super::phase8::{daemon8, wait_ms};
+use super::phase8::{daemon8, wait_ms, RELEASED};
 
 const M9: &[u8] = b"/tmp/fusemnt9\0";
 
@@ -79,6 +79,27 @@ pub unsafe fn phase9() {
     say(b"  closed during read: other process waits="); num((r == -1) as i64); say(b" reader killed="); num((pd != -1) as i64);
     say(b" other went on="); num((after == 0) as i64); say(b"\n");
     verdict(b"fpos_closed_during_read_counts", g >= 0 && r == -1 && pd != -1 && after == 0);
+
+    // the daemon hears of the close (RELEASE) only when the last call on the open file is over, as on Linux: the file is
+    // in use as long as threads hang in a read of it (the position lock), a pread or a read of a stream (no lock)
+    let mut ok = true;
+    for (file, how) in [(&b"/tmp/fusemnt9/rhang\0"[..], &b"close\0"[..]), (b"/tmp/fusemnt9/rhang\0", b"pclose\0"), (b"/tmp/fusemnt9/stream\0", b"close\0")] {
+        usleep(200_000); // a RELEASE of the step before
+        unlink(RELEASED.as_ptr());
+        let there = || { let f = open(RELEASED.as_ptr(), O_RDONLY, 0); if f >= 0 { close(f); } f >= 0 };
+        let p = threads(file.as_ptr(), how);
+        let runs = wait_ms(p, 1500) == -1;
+        let early = there();
+        syscall2(SYS_KILL, p as usize, 9);
+        let died = wait_ms(p, 3000) != -1;
+        let mut late = false;
+        for _ in 0..30 { late = there(); if late { break; } usleep(100_000); }
+        say(b"  "); say(&file[..file.len() - 1]); say(b" "); say(&how[..how.len() - 1]); say(b": runs="); num(runs as i64); say(b" released during the read="); num(early as i64);
+        say(b" killed="); num(died as i64); say(b" released after="); num(late as i64); say(b"\n");
+        ok &= runs && !early && died && late;
+    }
+    unlink(RELEASED.as_ptr());
+    verdict(b"fpos_release_after_last_call", ok);
 
     // a stream: a write goes through while a read hangs
     let s = open(b"/tmp/fusemnt9/stream\0".as_ptr(), O_RDWR, 0);
