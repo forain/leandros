@@ -6256,12 +6256,16 @@ const W4_VERIFY_EVERY: u64 = 64;
 
 fn wait_scan(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat) -> WaitTry {
     playstat::W4_CALLS.fetch_add(1, Ordering::Relaxed);
-    let r = wait_scan_inner(sel, caller_tgid, consume, what, true);
+    let mut rq = RUN_QUEUE.lock();
+    let r = wait_scan_inner(&mut rq, sel, caller_tgid, consume, what, true);
     if !matches!(r, WaitTry::NoChildren) { return r; }
     static NONE: AtomicU64 = AtomicU64::new(0);
     if NONE.fetch_add(1, Ordering::Relaxed) % W4_VERIFY_EVERY != 0 { return r; }
     playstat::W4_FALLBACK.fetch_add(1, Ordering::Relaxed);
-    let full = wait_scan_inner(sel, caller_tgid, consume, what, false);
+    // In the same hold: another thread of the caller may fork, or a child be handed
+    // to it, as soon as the lock is free, and that is no wrong ring.
+    let full = wait_scan_inner(&mut rq, sel, caller_tgid, consume, what, false);
+    drop(rq);
     if !matches!(full, WaitTry::NoChildren) {
         runqueue::LINK_BAD.fetch_add(1, Ordering::Relaxed);
         klog_line(format_args!("[SCHED] wait: a child of {} was not in its ring\n", caller_tgid));
@@ -6284,7 +6288,8 @@ impl Iterator for WaitSlots {
     }
 }
 
-fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat,
+/// One scan in the caller's RUN_QUEUE hold.
+fn wait_scan_inner(rq: &mut RunQueue, sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat,
                    by_index: bool) -> WaitTry {
     let matches = |pid: Pid, pgid: Pid| -> bool {
         match sel {
@@ -6294,14 +6299,12 @@ fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat
         }
     };
 
-    // Both phases run under the RUN_QUEUE lock, taking EXIT_LOG inside it —
+    // Both phases run under one RUN_QUEUE hold, taking EXIT_LOG inside it —
     // the same lock order as the scheduler's zombie reap (which logs the
     // exit and removes the slot under RUN_QUEUE). Scanning the two under
     // separate lock acquisitions had a TOCTOU: a child reaped between the
     // exit-log read and the queue read appeared in neither, and a blocking
     // wait4 spuriously returned ECHILD for a child that just exited.
-    let mut rq = RUN_QUEUE.lock();
-
     let mut found_live = false;
     if what.exited {
         // Phase 1: already-recycled children in the exit log. First, because it
@@ -6314,7 +6317,7 @@ fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat
                 if let Some(e) = &log.zombies[i] {
                     if e.parent_tgid == caller_tgid && matches(e.pid, e.pgid) && what.eligible(e.exit_signal) {
                         // Leader recycled, a thread still on its way out.
-                        if e.hold || !group_settled(&rq, e.pid) { found_live = true; continue; }
+                        if e.hold || !group_settled(rq, e.pid) { found_live = true; continue; }
                         hit = Some((i, e.pid, e.status, e.acct));
                         break;
                     }
@@ -6324,7 +6327,7 @@ fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat
                 if consume {
                     log.consume_zombie(i);
                     drop(log);
-                    credit_child(&mut rq, caller_tgid, acct);
+                    credit_child(rq, caller_tgid, acct);
                 }
                 return WaitTry::Reaped(pid, status, acct);
             }
@@ -6333,14 +6336,14 @@ fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat
                     if entry.consumed || !entry.is_process { continue; }
                     if entry.parent_tgid != caller_tgid || !what.eligible(entry.exit_signal) { continue; }
                     if matches(entry.pid, entry.pgid) {
-                        if entry.hold || !group_settled(&rq, entry.pid) { found_live = true; continue; }
+                        if entry.hold || !group_settled(rq, entry.pid) { found_live = true; continue; }
                         let (pid, status, acct) = (entry.pid, entry.status, entry.acct);
                         if consume {
                             entry.consumed = true;
                             runqueue::TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
                             percpu::pexit_bump();
                             drop(log);
-                            credit_child(&mut rq, caller_tgid, acct);
+                            credit_child(rq, caller_tgid, acct);
                         }
                         return WaitTry::Reaped(pid, status, acct);
                     }
@@ -6386,7 +6389,7 @@ fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat
             if !reported && !moot {
                 // A zombie leader whose threads are not all done yet is still
                 // a running child to the parent (`group_settled`).
-                if !group_settled(&rq, pid) { found_live = true; unsettled = true; }
+                if !group_settled(rq, pid) { found_live = true; unsettled = true; }
                 else if zombie.is_none() { zombie = Some((i, pid, status)); }
             }
             // Reported zombies are logically reaped already — skip.
@@ -6411,8 +6414,8 @@ fn wait_scan_inner(sel: WaitSel, caller_tgid: Pid, consume: bool, what: WaitWhat
             if consume {
                 if let Some(t) = rq.get_mut(i) { t.wait_reported = true; runqueue::TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release); }
                 percpu::pexit_bump();
-                a = group_acct(&rq, pid);
-                credit_child(&mut rq, caller_tgid, a);
+                a = group_acct(rq, pid);
+                credit_child(rq, caller_tgid, a);
             }
             return WaitTry::Reaped(pid, status, a);
         }
