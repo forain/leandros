@@ -2526,26 +2526,43 @@ pub fn resolve_held(tgid: u32, fd: usize, always: bool, hold: impl FnOnce(u32, u
     }).flatten().unwrap_or((fd, 0))
 }
 
-/// A socket handle that no socket ever has: what a descriptor names whose socket is being replaced.
-const NO_HANDLE: usize = EPOLL_HANDLE_BASE - 1;
-
 /// close(2) of a socket or epoll descriptor: free the number and return the handle, which is the caller's to close. Of two
-/// threads that close one descriptor only one gets it. With `keep` the number stays taken and names nothing (dup2, which
-/// puts something else there next). The bool: a running call may hold the socket ([`resolve_held`]).
-pub fn take_handle(pid: u32, fd: usize, keep: bool) -> Option<(usize, bool)> {
+/// threads that close one descriptor only one gets it. The bool: a running call may hold the socket ([`resolve_held`]).
+pub fn take_handle(pid: u32, fd: usize) -> Option<(usize, bool)> {
     with_tbl(sched::tgid_of(pid), |t| {
         let h = handle_of(&t.fds.get(fd)?.kind)?;
-        if h == NO_HANDLE { return None; }
-        if keep { t.fds.set(fd, handle_entry(NO_HANDLE)); } else { t.fds.clear(fd); }
+        t.fds.clear(fd);
         Some((h, t.held))
     }).flatten()
 }
 
-/// The replacement [`take_handle`] kept `fd` for did not happen: the number is free.
-pub fn free_kept(pid: u32, fd: usize) {
-    with_tbl(sched::tgid_of(pid), |t| {
-        if t.fds.get(fd).and_then(|e| handle_of(&e.kind)) == Some(NO_HANDLE) { t.fds.clear(fd); }
-    });
+/// The kernel's close of a handle that no descriptor names any more: (pid, handle, a running call may hold the socket).
+static HANDLE_CLOSE: spin::Once<fn(u32, usize, bool)> = spin::Once::new();
+
+/// Called once at boot.
+pub fn set_handle_close_hook(f: fn(u32, usize, bool)) { HANDLE_CLOSE.call_once(|| f); }
+
+/// What a descriptor named before it was closed or something else took its number, to be released with the table unlocked.
+struct Displaced { kind: VnodeKind, ofd: u32, held: bool }
+
+/// Take what `fd` names out of the locked table, in the same hold in which its successor goes in: another thread sees
+/// the old object or the new one, and nothing that it puts there is lost. A handle must reach [`Displaced::close_handle`]:
+/// from here to there a kill waits for this thread, or the socket would stay open for good.
+fn displace(tbl: &mut ProcFdTable, fd: usize) -> Option<Displaced> {
+    let e = *tbl.fds.get(fd)?;
+    tbl.fds.clear_counted(fd);
+    if handle_of(&e.kind).is_some() { sched::ksync::must_finish_begin(); }
+    Some(Displaced { kind: e.kind, ofd: e.ofd, held: tbl.held })
+}
+
+impl Displaced {
+    /// Close the socket or epoll handle this is. False: it is neither. No table lock held.
+    fn close_handle(&self, pid: u32) -> bool {
+        let Some(h) = handle_of(&self.kind) else { return false };
+        if let Some(f) = HANDLE_CLOSE.get() { f(pid, h, self.held); }
+        sched::ksync::must_finish_end();
+        true
+    }
 }
 
 /// The socket handle a descriptor names, if `fd` is a socket's.
@@ -2666,9 +2683,9 @@ pub fn install_handle(pid: u32, h: usize, min: usize) -> isize {
 }
 
 /// Make descriptor `fd` name handle `h` (dup2/dup3 of a socket or an epoll fd
-/// onto `fd`). Whatever `fd` held is released, as dup2 does; a handle it
-/// named was taken out and closed by the caller ([`take_handle`]). Returns `fd`, or -EBADF when
-/// `fd` is at or past the limit (the caller still owns `h` then).
+/// onto `fd`). Whatever `fd` named at that moment is closed, as dup2 does.
+/// Returns `fd`, or -EBADF when `fd` is at or past the limit (the caller still
+/// owns `h` then).
 pub fn install_handle_at(pid: u32, fd: usize, h: usize) -> isize {
     if fd >= FD_NUMBER_CEIL || !is_handle(h) { return -9; } // EBADF
     let pid = sched::tgid_of(pid);
@@ -2676,18 +2693,24 @@ pub fn install_handle_at(pid: u32, fd: usize, h: usize) -> isize {
         let mut tbls = TblSlot::new();
         let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
         if fd >= tbl.cap() { return -9; }
-        let replaced = tbl.fds.get(fd).map(|e| (e.kind, e.ofd));
-        if replaced.is_some() { tbl.fds.clear_counted(fd); }
+        let replaced = displace(tbl, fd);
         tbl.fds.set(fd, handle_entry(h));
         replaced
     };
-    if let Some((old, old_ofd)) = replaced { let last = fdref_release(&old); release_vnode(old, pid, last); ofd::put(old_ofd); }
+    if let Some(d) = replaced {
+        if !d.close_handle(pid) { let last = fdref_release(&d.kind); release_vnode(d.kind, pid, last); ofd::put(d.ofd); }
+    }
     fd as isize
 }
 
-/// Back-compat name for `install_handle_at` on a socket handle.
-pub fn install_sock_alias(pid: u32, fd: usize, sock: usize) -> isize {
-    install_handle_at(pid, fd, sock)
+/// `fd` of a table that was just copied names a handle of the table it came
+/// from: name the copy's own handle `h` instead, or nothing (`None`). The old
+/// handle still belongs to the other table and is not closed.
+pub fn renumber_handle(pid: u32, fd: usize, h: Option<usize>) {
+    with_tbl(sched::tgid_of(pid), |t| {
+        if t.fds.get(fd).and_then(|e| handle_of(&e.kind)).is_none() { return; }
+        match h { Some(h) => { t.fds.set(fd, handle_entry(h)); } None => { t.fds.clear(fd); } }
+    });
 }
 
 /// Drop every handle entry in `pid`'s table whose handle is gone
@@ -13325,9 +13348,11 @@ fn handle_close(pid: u32, fd: usize) -> Message {
     
     let kind = tbl.fds[fd].kind;
     FDCLOSE[fdkind_idx(&kind)].fetch_add(1, atomic::Ordering::Relaxed);
-    let closed_ofd = tbl.fds[fd].ofd;
-    tbl.fds.clear_counted(fd);
+    let Some(gone) = displace(tbl, fd) else { return err_reply(-9) };
     drop(tbls);
+    // A socket that another thread's dup2 put here after the caller looked.
+    if gone.close_handle(pid) { return ok_reply(); }
+    let closed_ofd = gone.ofd;
     // The object's reference goes after the table lock; for a mounted file the same step says whether another descriptor
     // (a dup, a queued copy) still names the open-file slot.
     let mut still_referenced = false;
@@ -13681,8 +13706,7 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
         // A closed one is EBADF like any other free number.
         if !tbl.fds.implicit_console(oldfd) { return err_reply(-9); }
         if oldfd != newfd {
-            let replaced = tbl.fds.get(newfd).map(|e| (e.kind, e.ofd));
-            if replaced.is_some() { tbl.fds.clear_counted(newfd); }
+            let replaced = displace(tbl, newfd);
             tbl.fds.set(newfd, FdEntry {
                 kind:   VnodeKind::DevStdio { target_fd: oldfd },
                 flags:  if cloexec { O_CLOEXEC } else { 0 },
@@ -13690,7 +13714,7 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
                 ofd:    ofd::alloc(),
             });
             drop(tbls);
-            if let Some((old, old_ofd)) = replaced { retire_replaced_fd(old, old_ofd, pid); }
+            if let Some(d) = replaced { retire_replaced_fd(d, pid); }
             return val_reply(newfd as u64);
         }
         return val_reply(newfd as u64); // dup2(console, itself)
@@ -13700,17 +13724,16 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
     // entry); copying it here would make two entries share one handle.
     if handle_of(&tbl.fds[oldfd].kind).is_some() { return err_reply(-9); }
     // dup2 silently closes newfd first if it was open; drop its pipe ref.
-    let replaced = tbl.fds.get(newfd).map(|e| (e.kind, e.ofd));
     // The new copy's references come before the replaced one's go: dup2(a, b) where b already names a's description
     // must not see it die in between.
     desc_ref_inc(&tbl.fds[oldfd]);
-    if replaced.is_some() { tbl.fds.clear_counted(newfd); }
+    let replaced = displace(tbl, newfd);
     { let e = tbl.fds[oldfd]; tbl.fds.set(newfd, e); }
     // The duplicate never inherits close-on-exec — only dup3's own flag sets it.
     if cloexec { tbl.fds[newfd].flags |= O_CLOEXEC; }
     else       { tbl.fds[newfd].flags &= !O_CLOEXEC; }
     drop(tbls);
-    if let Some((old, old_ofd)) = replaced { retire_replaced_fd(old, old_ofd, pid); }
+    if let Some(d) = replaced { retire_replaced_fd(d, pid); }
     val_reply(newfd as u64)
 }
 
@@ -13906,10 +13929,12 @@ pub fn rekey_table(from: u32, to: u32) {
     if let Some(stale) = stale { stale.lock().dead = true; }
 }
 
-/// dup2/dup3 implicitly closes the replaced newfd (its table entry left with `clear_counted`): drop the per-object
+/// dup2/dup3 implicitly closes the replaced newfd (its table entry left with `displace`): close a socket or epoll handle, else drop the per-object
 /// reference, release the process's POSIX locks on it, send the mount's VFS_CLOSE when it was the last reference to
 /// the open-file slot, and drop the other kinds' refs as `pipe_ref_dec`. Caller must NOT hold the table lock.
-fn retire_replaced_fd(old: VnodeKind, old_ofd: u32, pid: u32) {
+fn retire_replaced_fd(d: Displaced, pid: u32) {
+    if d.close_handle(pid) { return; }
+    let (old, old_ofd) = (d.kind, d.ofd);
     let last = fdref_release(&old);
     ofd::put(old_ofd);
     if let Some(key) = lock_key_of(&old) { release_locks(key, pid); }

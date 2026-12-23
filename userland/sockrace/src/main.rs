@@ -40,6 +40,7 @@ extern "C" {
     fn read(fd: i32, b: *mut u8, n: usize) -> isize;
     fn close(fd: i32) -> i32;
     fn dup(fd: i32) -> i32;
+    fn dup2(fd: i32, to: i32) -> i32;
     fn fcntl(fd: i32, c: i32, ...) -> i32;
     fn fork() -> i32;
     fn waitpid(p: i32, st: *mut i32, o: i32) -> i32;
@@ -596,6 +597,72 @@ fn twice(o: &mut Out) {
     }
 }
 
+/// Two threads change one descriptor number at once with dup2, dup and close. Whichever comes last has the number; what
+/// it replaced is closed, so with every descriptor closed again both peers see the end. close() of a number that names
+/// something all the time never says EBADF, nor does a dup2 from it.
+fn number(o: &mut Out) {
+    #[derive(Clone, Copy)]
+    enum Act { Dup2(i32, i32), Dup(i32), Close(i32) }
+    fn act(a: Act) -> Result<usize, i32> {
+        res(unsafe { match a { Act::Dup2(x, y) => dup2(x, y), Act::Dup(x) => dup(x), Act::Close(x) => close(x) } } as isize)
+    }
+    let file = unsafe { memfd_create(c"sockrace".as_ptr() as *const u8, 0) };
+    assert!(file >= 0, "memfd: errno {}", errno());
+    for (name, dom, ty) in [("unix stream", UNIX, STREAM), ("tcp", INET, STREAM)] {
+        for what in ["dup2 and dup2 onto a free number", "dup2 and dup2 onto a file", "dup2 and dup2 onto a socket", "dup2 onto a free number and dup",
+                     "dup2 of a socket onto a file and close", "dup2 of a file onto a socket and close", "dup2 of a socket onto a file and dup2 of that"] {
+            // The second thread: 0 wait, 1 do `job`, 2 done, 3 end.
+            let step = Arc::new(AtomicU32::new(0));
+            let job = Arc::new(std::sync::Mutex::new((Act::Dup(-1), Ok(0))));
+            let (st, jb) = (step.clone(), job.clone());
+            let h = std::thread::spawn(move || loop {
+                match st.load(SeqCst) {
+                    1 => { let a = jb.lock().unwrap().0; st.store(4, SeqCst); let r = act(a); jb.lock().unwrap().1 = r; st.store(2, SeqCst); }
+                    3 => return,
+                    _ => std::hint::spin_loop(),
+                }
+            });
+            let (mut n, mut lost, mut bad, mut first) = (0u32, 0, 0, None);
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(1500) && lost + bad < 5 && (dom != INET || n < 300) {
+                let (s, t) = (link(dom, ty), link(dom, ty));
+                // `num`: the lowest free number, or one that names something.
+                let num = unsafe { dup(match what { x if x.contains("onto a file") => file, _ => t[0] }) };
+                assert!(num >= 0, "dup: errno {}", errno());
+                if what.contains("free") { shut(num); }
+                let (mine, his) = match what {
+                    "dup2 onto a free number and dup" => (Act::Dup2(s[0], num), Act::Dup(t[0])),
+                    "dup2 of a socket onto a file and close" => (Act::Dup2(s[0], num), Act::Close(num)),
+                    "dup2 of a file onto a socket and close" => (Act::Dup2(file, num), Act::Close(num)),
+                    "dup2 of a socket onto a file and dup2 of that" => (Act::Dup2(s[0], num), Act::Dup2(num, t[0])),
+                    _ => (Act::Dup2(s[0], num), Act::Dup2(t[0], num)),
+                };
+                job.lock().unwrap().0 = his;
+                step.store(1, SeqCst);
+                while step.load(SeqCst) == 1 { std::hint::spin_loop(); }
+                let w = Instant::now();
+                while w.elapsed() < Duration::from_nanos(n as u64 % 64 * 50) { std::hint::spin_loop(); }
+                let a = act(mine);
+                while step.load(SeqCst) != 2 { std::hint::spin_loop(); }
+                let b = job.lock().unwrap().1;
+                // Linux: EBUSY while a dup has the number and not yet the file.
+                if a != Ok(num as usize) && a != Err(16) || b.is_err() { bad += 1; first.get_or_insert((a, b)); }
+                unsafe { close(num); }
+                if let (Act::Dup(_), Ok(d)) = (his, b) { if d as i32 != num { shut(d as i32); } }
+                shut(s[0]);
+                shut(t[0]);
+                for fd in [s[1], t[1]] { if !drain(fd, 1000).1 { lost += 1; } shut(fd); }
+                n += 1;
+            }
+            step.store(3, SeqCst);
+            let _ = h.join();
+            o.say(lost + bad == 0 && n > 0, &format!("{what} by two threads, {name}"),
+                  &format!("{n} rounds, {lost} sockets never closed, {bad} calls failed, the first (one, other) {first:?}"));
+        }
+    }
+    shut(file);
+}
+
 // ── no memory ───────────────────────────────────────────────────────────────
 
 const KNOB: &str = "/proc/sys/vm/kfail";
@@ -798,7 +865,7 @@ fn main() {
         Some("-sleep") => { ms(20_000); return; }
         Some("-c") if a.len() >= 2 => a[1].as_str(),
         None => "",
-        _ => { eprintln!("usage: sockrace [-c foreign|redirect|accept|send|stop|exec|ends|twice|nomem [secs] | -b]"); std::process::exit(2); }
+        _ => { eprintln!("usage: sockrace [-c foreign|redirect|accept|send|stop|exec|ends|twice|number|nomem [secs] | -b]"); std::process::exit(2); }
     };
     let secs = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
     let mut o = Out { bad: 0 };
@@ -811,6 +878,7 @@ fn main() {
     if on("exec") { exec(&mut o); }
     if on("ends") { ends(&mut o); }
     if on("twice") { twice(&mut o); }
+    if on("number") { number(&mut o); }
     if only == "nomem" { nomem(&mut o, a.get(2).map_or(true, |s| s != "off")); }
     println!("sockrace: {}", if o.bad == 0 { "all PASS".to_string() } else { format!("{} FAILED", o.bad) });
     std::process::exit((o.bad != 0) as i32);
