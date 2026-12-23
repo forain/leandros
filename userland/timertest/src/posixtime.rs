@@ -190,6 +190,35 @@ pub unsafe fn test_timerfd_alarm_settime() -> bool {
     report(name, ok)
 }
 
+/// A thread that is not the first of its process sets a timerfd and asks for the old setting, as the event loops of
+/// desktop programs do before every wait. Bit 0: the call failed, bit 1: another old setting, bit 2: a wrong new one.
+extern "C" fn timerfd_thread(arg: *mut c_void) -> *mut c_void {
+    unsafe { timerfd_set_here(arg) }
+}
+unsafe fn timerfd_set_here(arg: *mut c_void) -> *mut c_void {
+    let tfd = arg as usize as c_int;
+    let its = itimerspec { it_interval: ts_from_ns(0), it_value: ts_from_ns(30_000_000_000) };
+    let mut old = itimerspec { it_interval: ts_from_ns(0), it_value: ts_from_ns(0) };
+    let mut bad = (tfd_settime(tfd, 0, &its, &mut old) != 0) as usize;
+    let was = ts_to_ns(&old.it_value);
+    if was <= 30_000_000_000 || was > 60_000_000_000 { bad |= 2; }
+    let now = tfd_gettime(tfd).map_or(0, |i| ts_to_ns(&i.it_value));
+    if now == 0 || now > 30_000_000_000 { bad |= 4; }
+    bad as *mut c_void
+}
+
+pub unsafe fn test_timerfd_settime_thread() -> bool {
+    let name = b"timerfd_settime_thread\0";
+    let tfd = syscall(nr::TIMERFD_CREATE, 1 as c_long, TFD_NONBLOCK) as c_int;
+    if tfd < 0 || !tfd_arm(tfd, 0, 60_000_000_000) { close(tfd); return report(name, false); }
+    let mut t: pthread_t = core::ptr::null_mut();
+    let mut bad: *mut c_void = 8 as *mut c_void;
+    let ran = pthread_create(&mut t, core::ptr::null(), timerfd_thread, tfd as usize as *mut c_void) == 0
+        && pthread_join(t, &mut bad) == 0;
+    close(tfd);
+    report(name, ran && bad.is_null())
+}
+
 // ── TIMER_ABSTIME ──────────────────────────────────────────────────────────
 //
 // timer_settime ignored the flag, so an absolute instant was armed as a

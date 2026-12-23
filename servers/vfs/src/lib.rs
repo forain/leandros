@@ -18263,9 +18263,10 @@ fn timerfd_slot(pid: u32, fd: usize) -> Result<SlotId, i32> {
     match tbl.fds[fd].kind { VnodeKind::TimerFd { slot } => Ok(slot), _ => Err(-22) }
 }
 
-/// The errno timerfd_settime on `fd` fails with whatever the new setting is, or 0. The caller is the current task.
+/// The errno timerfd_settime on `fd` fails with whatever the new setting is, or 0. The caller is the current task, `pid`
+/// any thread of it: this is called directly, not through [`handle`], which goes from the thread to its process.
 pub fn timerfd_may_set(pid: u32, fd: usize) -> i32 {
-    let slot = match timerfd_slot(pid, fd) { Ok(s) => s, Err(e) => return e };
+    let slot = match timerfd_slot(sched::tgid_of(pid), fd) { Ok(s) => s, Err(e) => return e };
     let alarm = TIMERFDS.lock().get(slot).map(|e| e.alarm);
     match alarm {
         None => -9,
