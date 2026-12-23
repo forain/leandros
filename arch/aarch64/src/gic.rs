@@ -213,6 +213,14 @@ pub const SGI_RESCHED: u32 = 1;
 /// SGI that kicks a CPU out of guest mode (KVM_RUN signal/IRQ-line kick). The
 /// handler is a no-op: taking the IRQ out of the guest is the point.
 pub const SGI_KVM_KICK: u32 = 2;
+
+/// Group 0 SGI that stops a CPU which keeps interrupts masked (`stop.fiq=1`).
+pub const SGI_STOP: u32 = 3;
+/// More urgent than `IRQ_PRIORITY`, so it also preempts a running interrupt handler.
+const STOP_PRIORITY: u32 = 0x20;
+static STOP_FIQ: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The stop FIQ works on this machine and was asked for.
+pub fn stop_fiq() -> bool { STOP_FIQ.load(RtOrd::Acquire) }
 /// vGIC maintenance interrupt (PPI 9 = INTID 25 on GIC-400 and QEMU virt).
 pub const PPI_KVM_MAINT: u32 = 25;
 /// The guest's EL1 virtual timer PPI (architectural INTID 27). With KVM the host
@@ -362,6 +370,12 @@ mod icc {
     sysreg!(iar1_el1,   "S3_0_C12_C12_0"); // ICC_IAR1_EL1
     sysreg!(eoir1_el1,  "S3_0_C12_C12_1"); // ICC_EOIR1_EL1
     sysreg!(sgi1r_el1,  "S3_0_C12_C11_5"); // ICC_SGI1R_EL1
+    // Group 0 (the stop FIQ)
+    sysreg!(sgi0r_el1,  "S3_0_C12_C11_7"); // ICC_SGI0R_EL1
+    sysreg!(iar0_el1,   "S3_0_C12_C8_0");  // ICC_IAR0_EL1
+    sysreg!(eoir0_el1,  "S3_0_C12_C8_1");  // ICC_EOIR0_EL1
+    sysreg!(bpr0_el1,   "S3_0_C12_C8_3");  // ICC_BPR0_EL1
+    sysreg!(igrpen0_el1,"S3_0_C12_C12_6"); // ICC_IGRPEN0_EL1
 }
 
 #[inline(always)]
@@ -517,6 +531,93 @@ unsafe fn init_cpu_v3() {
     icc::pmr_el1::write(0xFF);
     icc::igrpen1_el1::write(1);
     isb();
+}
+
+/// Make `SGI_STOP` a Group 0 interrupt on this CPU, which a GICv3 signals as
+/// FIQ, and prove it with one sent to itself while the FIQ is masked. False =
+/// this GIC does not give Group 0 to us (it belongs to a secure world), and
+/// everything is as before. On success the FIQ is open on return.
+unsafe fn stop_fiq_this_cpu() -> bool {
+    let Some(rd) = own_redistributor() else { return false };
+    let sgi = rd + GICR_SGI_BASE;
+    let bit = 1u32 << SGI_STOP;
+    core::arch::asm!("msr daifset, #1", options(nomem, nostack));
+    gicr_w32(sgi, GICR_ICENABLER0, bit);
+    gicr_wait_rwp(rd);
+    let groups = gicr_r32(sgi, GICR_IGROUPR0);
+    gicr_w32(sgi, GICR_IGROUPR0, groups & !bit);
+    if gicr_r32(sgi, GICR_IGROUPR0) & bit != 0 { return false; }
+    let off = GICR_IPRIORITYR + (SGI_STOP as usize / 4) * 4;
+    let shift = (SGI_STOP % 4) * 8;
+    gicr_w32(sgi, off, (gicr_r32(sgi, off) & !(0xFF << shift)) | (STOP_PRIORITY << shift));
+    gicr_w32(sgi, GICR_ISENABLER0, bit);
+    dsb_st();
+    icc::bpr0_el1::write(0);
+    icc::igrpen0_el1::write(1);
+    isb();
+    icc::sgi0r_el1::write(sgir_v3(read_mpidr(), SGI_STOP));
+    isb();
+    let mut ok = false;
+    for _ in 0..1_000_000 {
+        let isr: u64;
+        core::arch::asm!("mrs {}, isr_el1", out(reg) isr, options(nomem, nostack));
+        if isr & (1 << 6) != 0 { ok = true; break; } // F
+    }
+    let iar = icc::iar0_el1::read();
+    if iar & 0xFF_FFFF < SPURIOUS as u64 { icc::eoir0_el1::write(iar); }
+    ok &= iar & 0xFF_FFFF == SGI_STOP as u64;
+    isb();
+    if !ok {
+        icc::igrpen0_el1::write(0);
+        gicr_w32(sgi, GICR_ICENABLER0, bit);
+        gicr_wait_rwp(rd);
+        gicr_w32(sgi, GICR_IGROUPR0, groups);
+        isb();
+        return false;
+    }
+    core::arch::asm!("msr daifclr, #1", options(nomem, nostack));
+    true
+}
+
+/// `stop.fiq=1`, boot CPU, after `init` and before the other CPUs start.
+pub fn stop_fiq_init() {
+    // At EL2 a KVM guest's exit path would have to pass the FIQ on.
+    let why = if !is_v3() { "no GICv3" }
+        else if super::hyp::at_el2() { "kernel at EL2" }
+        else if !unsafe { stop_fiq_this_cpu() } { "Group 0 is not ours" }
+        else { "" };
+    if why.is_empty() {
+        STOP_FIQ.store(true, Ordering::Release);
+        unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(super::exception::A64_STOP_FIQ), 1); }
+        crate::uart::serial_print_str("[GIC] stop FIQ on\n");
+    } else {
+        crate::uart::serial_print_str("[GIC] stop FIQ off: ");
+        crate::uart::serial_print_str(why);
+        crate::uart::serial_print_str("\n");
+    }
+}
+
+/// Stop `cpu` even with its interrupts masked; `exception::FIQ_STOP` is set.
+/// Only with `stop_fiq()`.
+pub fn send_stop_fiq(cpu: usize) {
+    let mpidr = super::smp::mpidr_of(cpu).unwrap_or(cpu as u64);
+    if mpidr & 0xFF >= 16 { return; }
+    unsafe {
+        core::arch::asm!("dsb ish", options(nostack));
+        icc::sgi0r_el1::write(sgir_v3(mpidr, SGI_STOP));
+        isb();
+    }
+}
+
+/// `ICC_SGI0R_EL1` / `ICC_SGI1R_EL1`: Aff3 [55:48], Aff2 [39:32], INTID
+/// [27:24], Aff1 [23:16], TargetList [15:0], one bit per Aff0 (< 16) within
+/// the (Aff3,Aff2,Aff1) cluster.
+fn sgir_v3(mpidr: u64, sgi_id: u32) -> u64 {
+    ((mpidr >> 32) & 0xFF) << 48
+        | ((mpidr >> 16) & 0xFF) << 32
+        | ((sgi_id as u64) & 0xF) << 24
+        | ((mpidr >> 8) & 0xFF) << 16
+        | 1u64 << (mpidr & 0xF)
 }
 
 // ── Public API ────────────────────────────────────────────────────────────
@@ -1203,7 +1304,10 @@ pub fn init_cpu_interface() {
     super::exception::register_builtin_handlers();
 
     if is_v3() {
-        unsafe { init_cpu_v3(); }
+        unsafe {
+            init_cpu_v3();
+            if stop_fiq() && !stop_fiq_this_cpu() { crate::uart::serial_print_str("[GIC] stop FIQ: not on this CPU\n"); }
+        }
         return;
     }
 
@@ -1232,22 +1336,14 @@ pub fn init_cpu_interface() {
 /// [23:16] CPU target list bitmask, [3:0] SGI ID.
 pub fn send_sgi(cpu: usize, sgi_id: u32) {
     if is_v3() {
-        // ICC_SGI1R_EL1: Aff3 [55:48], Aff2 [39:32], INTID [27:24],
-        // Aff1 [23:16], TargetList [15:0] — one bit per Aff0 within the
-        // (Aff3,Aff2,Aff1) cluster. The target's MPIDR comes from what it
-        // recorded at entry; a CPU that has not recorded one yet is addressed
-        // as Aff0 = index in cluster 0, which is what QEMU virt reports.
+        // The target's MPIDR comes from what it recorded at entry; a CPU that
+        // has not recorded one yet is addressed as Aff0 = index in cluster 0,
+        // which is what QEMU virt reports.
         let mpidr = super::smp::mpidr_of(cpu).unwrap_or(cpu as u64);
-        let aff0 = mpidr & 0xFF;
-        if aff0 >= 16 { return; }
-        let v = ((mpidr >> 32) & 0xFF) << 48
-              | ((mpidr >> 16) & 0xFF) << 32
-              | ((sgi_id as u64) & 0xF) << 24
-              | ((mpidr >> 8) & 0xFF) << 16
-              | 1u64 << aff0;
+        if mpidr & 0xFF >= 16 { return; }
         unsafe {
             dsb_st();
-            icc::sgi1r_el1::write(v);
+            icc::sgi1r_el1::write(sgir_v3(mpidr, sgi_id));
             isb();
         }
         return;
@@ -1327,6 +1423,7 @@ pub fn kexec_quiesce() {
             gicd_w32(GICD_CTLR, GICD_CTLR_ARE); // groups off, routing mode kept
             gicd_wait_rwp();
             icc::igrpen1_el1::write(0);
+            if stop_fiq() { icc::igrpen0_el1::write(0); }
             isb();
         } else {
             for w in 0..words { // word 0 is this CPU's bank

@@ -11,6 +11,8 @@
 //!   irqoff   no lock: the CPU spins with interrupts masked, outside every lock's
 //!            wait loop. An NMI stops it (x86_64); the aarch64 SGI does not, and
 //!            the report must name it and be complete without it
+//!   irqmask  as irqoff, but masked the way every lock does it (aarch64: I alone), so
+//!            that `stop.fiq=1` can stop the CPU
 //!   panic    alone, no lock: the other CPU panics, and the stop reaches it
 //!            once it has announced itself as the panicking CPU
 //!
@@ -86,12 +88,14 @@ fn holder(list: &'static str) {
     if has("fb") { drivers::framebuffer::test_hold(); }
     if has("console") { crate::console_test_hold(); }
     if has("heap") { mm::slab::test_hold(); mm::buddy::test_hold(); }
-    if has("irqoff") {
+    if has("irqoff") || has("irqmask") {
+        #[cfg(target_arch = "aarch64")]
+        if has("irqoff") { unsafe { core::arch::asm!("msr daifset, #0xd", options(nomem, nostack)); } }
         unsafe {
             #[cfg(target_arch = "x86_64")]
             core::arch::asm!("cli", options(nomem, nostack));
             #[cfg(target_arch = "aarch64")]
-            core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
+            core::arch::asm!("msr daifset, #2", options(nomem, nostack));
         }
         HELD.store(true, Ordering::Release);
         loop { core::hint::spin_loop(); }

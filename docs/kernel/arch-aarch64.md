@@ -117,6 +117,7 @@ With `acpi=force` on the kernel command line the kernel ignores any DTB and take
 ### GICv3 ITS and the return to user (December 2026)
 
 - **ITS.** The ITS driver follows Linux's table setup: 64 KiB BASER pages are tried first, the Device table is two-level (indirect) with L2 pages allocated on demand, the command queue is 64 KiB and the collection table flat; `GICD_TYPER.num_LPIs` is honoured and the ITS is picked by its IORT group id. A boot-time interrupt self-test gates the ITS: a dead ITS makes drivers fall back to polling instead of waiting for an interrupt that never comes. Diagnostics are on request only: `its.sweep=1` (DeviceID sweep), `its.lab=1`, `its.diag2=1` (staged experiment), `gic.its.force=1` (use the ITS despite a failed self-test). The Graviton findings are in [../hardware/aws-ec2.md](../hardware/aws-ec2.md).
+- **Stop FIQ** (`stop.fiq=1`, off by default): the stop of the other CPUs is SGI 1, which a CPU with interrupts masked does not take. On a GICv3 whose Group 0 belongs to the kernel, SGI 3 is a Group 0 interrupt and arrives as FIQ, which `daifset #2` does not mask. It goes only to the CPUs that did not answer SGI 1 and it never returns, so it may land anywhere. The boot line is `[GIC] stop FIQ on`, or `off:` with the reason.
 - **`ret_to_user`** skips the `TTBR0` write and local TLB flush when `TTBR0` already holds the target root; `a64.retflush=1` restores the always-flush path.
 
 ## Design decisions
