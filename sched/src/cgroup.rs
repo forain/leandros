@@ -222,7 +222,7 @@ pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32) -> Result<CgId, i
         a = parent(a);
     }
     for i in 1..CG_MAX {
-        if ALIVE[i].compare_exchange(0, 2, AcqRel, Relaxed).is_ok() {
+        if mm::memcg::node_idle(i as CgId) && ALIVE[i].compare_exchange(0, 2, AcqRel, Relaxed).is_ok() {
             PARENT[i].store(parent_cg, Release);
             DEPTH[i].store(nd, Release);
             NR_TASKS[i].store(0, Release);

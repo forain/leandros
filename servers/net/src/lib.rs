@@ -6500,7 +6500,9 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     let len = if sock_type == SOCK_STREAM as u8 { len.min(RING_MAX) }
                         else if len > udp_max_payload(sock_domain) { return err_reply(-90) } else { len };
                     // Not zeroed: ucopy_in fills every byte or the call fails.
-                    let Some(mut d) = uninit_vec(len) else { return err_reply(-105) };
+                    // A stream takes less when memory is short; a datagram goes whole or not at all.
+                    let got = if sock_type == SOCK_STREAM as u8 { uninit_vec_upto(len) } else { uninit_vec(len) };
+                    let Some(mut d) = got else { return err_reply(-105) };
                     if len > 0 && !ucopy_in(&mut d, buf_ptr) { return err_reply(-14); }
                     kvec = d; &kvec[..]
                 }
@@ -7229,7 +7231,7 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                         drop(stack);
                         return tcp_recv_resv(pid, fd, sid, socket_handle, buf_ptr, len, peek);
                     }
-                    let Some(mut data) = uninit_vec(len.min(socket.recv_queue())) else { return err_reply(-12) };
+                    let Some(mut data) = uninit_vec_upto(len.min(socket.recv_queue())) else { return err_reply(-12) };
                     // A reader draining a buffer that was more than half full
                     // reopens the window: have the daemon advertise it now.
                     // On the loopback stack a bulk read (16 KiB or more queued) polls, so the window update (and the ACK
@@ -7383,6 +7385,17 @@ pub(crate) fn uninit_vec(n: usize) -> Option<alloc::vec::Vec<u8>> {
     // SAFETY: u8 has no invalid bit patterns; callers fill all n bytes (checked by their length results).
     unsafe { v.set_len(n); }
     Some(v)
+}
+
+/// [`uninit_vec`], or half of it and so on down to one page while memory is short or in pieces: for a stream, whose
+/// caller moves less and comes back. None: not even that.
+pub(crate) fn uninit_vec_upto(want: usize) -> Option<alloc::vec::Vec<u8>> {
+    let mut n = want;
+    loop {
+        if let Some(v) = uninit_vec(n) { return Some(v); }
+        if n <= 4096 { return None; }
+        n = (n / 2).max(4096);
+    }
 }
 
 /// Loopback inline polling (`net.lopoll=0` turns it off): a send or a window-

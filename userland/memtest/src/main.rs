@@ -123,7 +123,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             return f;
         }
         // `memtest vmascale`: only the big VMA table.
-        if *a == b'v' && *a.add(1) == b'm' && *a.add(2) == b'a' { return if test_vma_scale() { 0 } else { 1 }; }
+        if *a == b'v' && *a.add(1) == b'm' && *a.add(2) == b'a' { return !test_vma_scale() as i32 + !test_mprotect_toggle() as i32; }
         // `memtest df [1|2|3]`: only the direction-flag check, or one part of it.
         if *a == b'd' && *a.add(1) == b'f' && *a.add(2) == 0 {
             let part = if argc >= 3 { (**argv.add(2)).wrapping_sub(b'0') as u32 } else { 0 };
@@ -207,6 +207,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     if !test_proc_reader_vs_busy() { failures += 1; }
     if !test_teardown_irq_latency() { failures += 1; }
     if !test_vma_scale() { failures += 1; }
+    if !test_mprotect_toggle() { failures += 1; }
 
     puts(b"--- memtest done ---\0".as_ptr());
     failures
@@ -4324,6 +4325,38 @@ unsafe fn test_vma_scale() -> bool {
     say_kb(b" mappings left=", maps);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     report(name, ok && few != 0 && many != 0 && many <= few * 4 && maps == 1)
+}
+
+/// Nanoseconds of one mprotect when the last page but one of `pages` resident pages loses and regains write access.
+unsafe fn toggle_ns(pages: usize) -> u64 {
+    let p = mmap(core::ptr::null_mut(), pages * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if p as isize == -1 { return 0; }
+    for i in 0..pages { core::ptr::write_volatile(p.add(i * PAGE), 1); }
+    let at = p.add((pages - 2) * PAGE);
+    let (mut best, mut ok) = (u64::MAX, true);
+    for _ in 0..20 {
+        let t0 = now_ns();
+        for _ in 0..32 {
+            ok &= mprotect_raw(at, PAGE, PROT_READ) == 0 && mprotect_raw(at, PAGE, PROT_READ | PROT_WRITE) == 0;
+        }
+        best = best.min((now_ns() - t0) / 64);
+    }
+    ok &= core::ptr::read_volatile(at) == 1 && munmap(p, pages * PAGE) == 0;
+    if ok { best.max(1) } else { 0 }
+}
+
+/// One page of a large resident region changes its protection and back (a JIT, a guard page): the call may not walk the
+/// other pages. 256 MiB may cost at most four times what 1 MiB costs.
+unsafe fn test_mprotect_toggle() -> bool {
+    let name = b"mprotect_toggle\0";
+    let big = (free_ram() / 4).min(256 << 20) / PAGE;
+    if big < (32 << 20) / PAGE { puts(b"  not enough RAM: skipped\0".as_ptr()); return report(name, true); }
+    let (few, many) = (toggle_ns(256), toggle_ns(big));
+    say_kb(b"  mprotect ns: in 1 MiB=", few as usize);
+    say_kb(b" in a large region=", many as usize);
+    say_kb(b" pages=", big);
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    report(name, few != 0 && many != 0 && many <= few * 4)
 }
 
 /// Lines of /proc/self/maps that overlap `[lo, hi)`.

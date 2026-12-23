@@ -851,7 +851,7 @@ pub fn register_teardown_resched(f: fn()) {
 }
 
 #[inline]
-fn teardown_resched() {
+pub(crate) fn teardown_resched() {
     TEARDOWN_RESCHED_POINTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let p = TEARDOWN_RESCHED.load(core::sync::atomic::Ordering::Acquire);
     if !p.is_null() {
@@ -1046,7 +1046,11 @@ impl AddressSpace {
                 return Some(Prefill::Block { phys, pages: size.div_ceil(PAGE_SIZE) });
             }
         }
-        let pages = Self::alloc_prefill_pages(size, go_on)?;
+        let Some(pages) = Self::alloc_prefill_pages(size, go_on) else {
+            // Answered with ENOMEM here: the next page fault must not take it for its own.
+            crate::memcg::forget_refusal();
+            return None;
+        };
         PREFILL_PAGED.fetch_add(1, Ordering::Relaxed);
         Some(Prefill::Pages(pages))
     }
@@ -2619,6 +2623,7 @@ impl AddressSpace {
         live == self.index.len() && live + self.free_slots.len() == self.regions.len()
             && self.free_slots.iter().all(|&s| self.regions.get(s as usize).is_some_and(|r| r.is_none()))
             && self.rss == self.regions.iter().flatten().map(|r| r.resident_pages()).sum::<usize>()
+            && self.regions.iter().flatten().all(|r| !r.lazy || r.lazy_count == r.lazy_pages.count_present())
             && self.index.iter_from(0).all(|e| {
                 let ok = e.start >= end && self.regions[e.slot as usize].as_ref().is_some_and(|r| r.start == e.start && r.end == e.end);
                 end = e.end;
@@ -2697,7 +2702,7 @@ impl AddressSpace {
 
         // Convert eager → per-page lazy in place, then peel the tail pages off.
         let head_adv = self.regions[idx].as_ref().map_or(0, |r| r.fa.adv);
-        let (r_end, tail_pages, flags, prot, map_flags,
+        let (r_end, tail_pages, right_count, flags, prot, map_flags,
              file_cap, right_off, right_len, cow, tail_written,
              tail_shm, tail_shm_pgoff, tail_vmo) = {
             let r = self.regions[idx].as_mut().unwrap();
@@ -2738,16 +2743,19 @@ impl AddressSpace {
             self.shape += 1;
             self.index.set_end(r.start, boundary);
             r.end = boundary;
+            // The two halves have what the whole had: only the shorter one is counted. A one-page mprotect at the end of
+            // a big region must not walk the region.
             let had = r.lazy_count;
-            r.lazy_count = r.lazy_pages.count_present();
-            self.rss = (self.rss + r.lazy_count).saturating_sub(had);
+            let right_count = if tail.len() <= split_idx { tail.count_present() } else { had - r.lazy_pages.count_present().min(had) };
+            r.lazy_count = had - right_count.min(had);
+            self.rss = self.rss.saturating_sub(had - r.lazy_count);
             let right_off = r.file_off + split_bytes;
             let right_len = orig_len.saturating_sub(split_bytes);
             if is_file_backed(r.file_cap) && r.file_len > split_bytes {
                 r.file_len = split_bytes;
             }
 
-            (r_end, tail, r.flags, r.prot, r.map_flags,
+            (r_end, tail, right_count, r.flags, r.prot, r.map_flags,
              r.file_cap, right_off, right_len, r.cow, tail_w,
              r.shm.clone(), r.shm_pgoff + split_idx, r.vmo)
         };
@@ -2756,7 +2764,6 @@ impl AddressSpace {
         if is_file_backed(file_cap) { file_retain(file_cap); }
         vmo_retain(tail_vmo);
 
-        let right_count = tail_pages.count_present();
         let new_region = VmaRegion {
             start: boundary,
             end:   r_end,
@@ -3744,7 +3751,7 @@ impl AddressSpace {
     fn sync_new_exec(&self, addr: usize, end: usize) {
         if !cfg!(target_arch = "aarch64") { return; }
         let mut any = false;
-        for r in self.regions.iter().flatten() {
+        for r in self.overlapping(addr, end) {
             if r.start < addr || r.end > end || r.flags.contains(PageFlags::EXECUTE) || r.file_cap == usize::MAX { continue; }
             if r.lazy {
                 for (_, phys) in r.lazy_pages.present() {

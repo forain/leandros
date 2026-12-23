@@ -33,7 +33,7 @@ pub struct Hooks {
     pub current: fn() -> u16,
     /// The running task is being killed: it may pass the limit to get to its end.
     pub dying: fn() -> bool,
-    /// The limit of this node refused the running task a page.
+    /// The limit of this node refused the running task a page. 0: forget that.
     pub refused: fn(u16),
 }
 static HOOKS: AtomicPtr<Hooks> = AtomicPtr::new(core::ptr::null_mut());
@@ -153,12 +153,24 @@ pub fn node_gone(cg: u16) {
     if !on() || c == 0 || USED[c].load(Acquire) == 0 { return; }
     let p = PARENT[c].load(Acquire);
     for f in 0..FRAMES.load(Relaxed) {
+        // 8 million frames in a machine with 32 GiB.
+        if f % 32768 == 32767 { crate::vmm::teardown_resched(); }
         let Some(t) = tag(f) else { break };
         // The ancestors have the page in their sums already.
         if t.load(Relaxed) == cg && t.compare_exchange(cg, p, AcqRel, Relaxed).is_ok() { sub(c, 1); }
     }
-    // A release that read the old tag is about to subtract its page; the node is not used again before that.
-    for _ in 0..100_000 { if USED[c].load(Acquire) == 0 { break; } core::hint::spin_loop(); }
+}
+
+/// Is nothing charged to this node, which belongs to no cgroup? After [`node_gone`] a release that read the old tag may still
+/// have to subtract its pages: the node is not used again before that.
+pub fn node_idle(cg: u16) -> bool { !on() || USED[cg as usize % NODES].load(Acquire) == 0 }
+
+/// The failure of a refused page was passed on as an error: no page fault will ask which limit it was.
+pub fn forget_refusal() {
+    if !on() { return; }
+    let h = HOOKS.load(Acquire);
+    // SAFETY: set once, to a static.
+    if !h.is_null() { unsafe { ((*h).refused)(0) } }
 }
 
 pub fn used(cg: u16) -> usize { USED[cg as usize % NODES].load(Acquire) }

@@ -168,7 +168,7 @@ pub fn clone_as(src: &mut AddressSpace, new_page_table_root: usize) -> Option<Ad
 /// installed in `dst` up front (retain, `cow`, zeroed page vector) and filled in
 /// place, so `dst` is always droppable.
 pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: usize) -> Result<bool, CloneErr> {
-    let _cow_guard = crate::lockprof::lock(&COW_LOCK, crate::lockprof::COW_LOCK);
+    let cow_guard = crate::lockprof::lock(&COW_LOCK, crate::lockprof::COW_LOCK);
     // First step of a clone: close the holes in the parent's index-keyed table
     // (stable, so order is kept) and size the child's to match. 1500 joined
     // threads left ~3000 slots (1 MiB, 320 B each) for a handful of live VMAs, and
@@ -483,7 +483,9 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
         c.region += 1; c.page = 0; c.started = false;
         if spent >= budget_pages && c.region < src.regions.len() { return Ok(false); }
     }
-    // The steps filled the child's slots only; from here on it is a whole address space.
+    // The steps filled the child's slots only; from here on it is a whole address space. Every page is shared by now, and
+    // nobody else sees the child: 25 000 mappings are not indexed with every other fork and copy-on-write fault waiting.
+    drop(cow_guard);
     if !c.dst.index_like(src) { return Err(CloneErr::Oom); }
     Ok(true)
 }

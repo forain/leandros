@@ -398,26 +398,30 @@ pub fn dev_write(open_id: u32, buf: *const u8, count: usize) -> i64 {
     let mut woke = false;
     let mut note = None;
     let mut notes: Vec<(i32, Vec<u8>)> = Vec::new();
+    let mut bad = false;
     // The usual case, one write one message (all Linux knows): the reply keeps this buffer, nothing is copied or allocated.
     if cn.wbuf.is_empty() && count >= OUT_HDR && u32_at(&data, 0) as usize == count {
         if u64_at(&data, 8) == 0 { note = Some(data); } else { woke = process_reply(cn, data); }
     } else {
-        // `m` of the loop below holds at most what `wbuf` does.
-        if cn.wbuf.try_reserve(count).is_err() { return -12; }
-        cn.wbuf.extend_from_slice(&data);
+        // Several messages in one write, or a part of one. They are taken apart without the lock, where an allocation may
+        // wait for memory. All or nothing: after ENOMEM the write has not happened, so no reply waits in here for a
+        // daemon that waits for the next request.
+        let held = core::mem::take(&mut cn.wbuf);
+        drop(g);
+        let split = split_messages(&held, &data);
+        g = CONNS.lock();
+        let Some(ci) = conn_by_open(&g, open_id) else { return -19 };
+        let cn = conn_mut(&mut g, ci).unwrap();
+        if cn.dead { return -19; }
+        // (Two threads that write parts at the same time have no order to keep.)
+        let Some(s) = split else { cn.wbuf = held; return -12 };
+        cn.wbuf = s.rest;
+        bad = s.bad;
+        notes = s.notes;
+        for m in s.replies { woke |= process_reply(cn, m); }
     }
-    loop {
-        if cn.wbuf.len() < OUT_HDR { break; }
-        let len = u32_at(&cn.wbuf, 0) as usize;
-        if len < OUT_HDR { cn.wbuf.clear(); return -22; }
-        if cn.wbuf.len() < len { break; }
-        let mut m = Vec::new();
-        // The message stays in `wbuf`; the next write goes on with it.
-        if m.try_reserve_exact(len).is_err() || notes.try_reserve(1).is_err() { break; }
-        m.extend(cn.wbuf.drain(..len));
-        if u64_at(&m, 8) == 0 { let code = u32_at(&m, 4) as i32; m.drain(..OUT_HDR); notes.push((code, m)); continue; }
-        woke |= process_reply(cn, m);
-    }
+    let Some(ci) = conn_by_open(&g, open_id) else { return -19 };
+    let cn = conn_mut(&mut g, ci).unwrap();
     let fsx = cn.fsx.clone();
     drop(g);
     if let Some(f) = fsx {
@@ -425,7 +429,51 @@ pub fn dev_write(open_id: u32, buf: *const u8, count: usize) -> i64 {
         for (code, body) in &notes { f.notify(*code, body); }
     }
     if woke { kenv::wake_class(POLL_CLASS, 1); }
-    count as i64
+    if bad { -22 } else { count as i64 }
+}
+
+/// The messages of `held` followed by `data`.
+struct Split {
+    replies: Vec<Vec<u8>>,
+    /// Notifications: code and body.
+    notes: Vec<(i32, Vec<u8>)>,
+    /// The beginning of the next message.
+    rest: Vec<u8>,
+    /// A header that cannot be: what came after it is dropped.
+    bad: bool,
+}
+
+/// None: no memory.
+fn split_messages(held: &[u8], data: &[u8]) -> Option<Split> {
+    /// No message is longer than a write may be (the largest reply has 1 MiB of data).
+    const MAX_MSG: usize = 4 << 20;
+    let mut all = Vec::new();
+    all.try_reserve_exact(held.len() + data.len()).ok()?;
+    all.extend_from_slice(held);
+    all.extend_from_slice(data);
+    let mut s = Split { replies: Vec::new(), notes: Vec::new(), rest: Vec::new(), bad: false };
+    let mut at = 0;
+    while all.len() - at >= OUT_HDR {
+        let len = u32_at(&all[at..], 0) as usize;
+        if !(OUT_HDR..=MAX_MSG).contains(&len) { s.bad = true; return Some(s); }
+        if all.len() - at < len { break; }
+        let msg = &all[at..at + len];
+        let note = u64_at(msg, 8) == 0;
+        let part = if note { &msg[OUT_HDR..] } else { msg };
+        let mut m = Vec::new();
+        m.try_reserve_exact(part.len()).ok()?;
+        m.extend_from_slice(part);
+        if note {
+            s.notes.try_reserve(1).ok()?;
+            s.notes.push((u32_at(msg, 4) as i32, m));
+        } else {
+            s.replies.try_reserve(1).ok()?;
+            s.replies.push(m);
+        }
+        at += len;
+    }
+    if at < all.len() { all.drain(..at); s.rest = all; }
+    Some(s)
 }
 
 /// poll(2): `(events, change counter)`.

@@ -309,8 +309,9 @@ pub fn memcg_step(cg: crate::cgroup::CgId) -> bool {
         // Its pages come back a little after its address space is gone.
         if age < if crate::proc_mem_of(v as Pid).is_some() { GRACE_NS } else { SETTLE_NS } { return true; }
     }
-    if PICKING.swap(true, Ordering::Acquire) { return true; }
+    // First, as in `step`: a group kill between the two would leave the flag set for good.
     crate::ksync::must_finish_begin();
+    if PICKING.swap(true, Ordering::Acquire) { crate::ksync::must_finish_end(); return true; }
     mm::memcg::count(cg, mm::memcg::EV_OOM);
     let r = match pick_in(Some(cg)) {
         Some(v) => {
