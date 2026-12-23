@@ -5743,7 +5743,8 @@ fn sys_sync() -> isize {
     sync_all();
     // What is being unmounted took no sync: its data is on the disk when the unmount is through. Not in `sync_all`: a reboot
     // waits for these itself, with a limit.
-    fscore::detach::wait_begun(&mut || !sched::signal::fatal_signal_pending() && { sched::kthread::msleep(2); true });
+    let dirty = |port| fscore::fast::key_range_of_port(port).map_or(0, |(lo, hi)| mm::pagecache::dirty_in(lo, hi));
+    fscore::detach::wait_begun(&mut || !sched::signal::fatal_signal_pending() && { sched::kthread::msleep(2); true }, &sched::monotonic_ns, &dirty);
     0
 }
 
@@ -14419,8 +14420,8 @@ impl fscore::detach::Detached for FuseDetached {
     fn busy(&self) -> bool { self.0.used() || mmap_files_on_port(self.0.port) }
     fn finalize(self: alloc::sync::Arc<Self>) {
         // What is written may wait for the daemon: not in the task that reaps for everybody.
-        let g = self.0;
-        if !crate::fstype::spawn_unmount(alloc::boxed::Box::new(move || g.finish())) { g.finish(); }
+        let (g, mark) = (self.0, self.0.mark());
+        if !crate::fstype::spawn_unmount(alloc::boxed::Box::new(move || { g.finish(); drop(mark); })) { g.finish(); }
     }
 }
 

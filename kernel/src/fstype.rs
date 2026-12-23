@@ -208,17 +208,19 @@ struct ServeMnt {
     dev: Option<usize>,
     fenced: bool,
     serve: Arc<fscore::serve::Serve>,
-    /// The device is marked in `fscore::detach` as "being finished" until this is dropped: a reboot waits for that.
+    /// The mount is marked in `fscore::detach` as "being finished" until this is dropped: sync(2) waits for that, and a reboot when it
+    /// has a device.
     ending: core::sync::atomic::AtomicBool,
     /// Keeps the type pinned while the volume is mounted.
     _ty: TypeRef,
 }
 impl ServeMnt {
+    fn who(&self) -> fscore::detach::Who { fscore::detach::Who::of(self.dev, self.port) }
     /// The mount leaves the lists. Called under the lock of the list it leaves, so that the device never looks free.
-    fn ending(&self) { if !self.ending.swap(true, Ordering::AcqRel) { fscore::detach::finalizing_begin(self.dev); } }
+    fn ending(&self) { if !self.ending.swap(true, Ordering::AcqRel) { fscore::detach::finalizing_begin(self.who()); } }
 }
 impl Drop for ServeMnt {
-    fn drop(&mut self) { if *self.ending.get_mut() { fscore::detach::finalizing_end(self.dev); } }
+    fn drop(&mut self) { if *self.ending.get_mut() { fscore::detach::finalizing_end(self.who()); } }
 }
 
 static MOUNTS: Mutex<Vec<Arc<ServeMnt>>> = Mutex::new(Vec::new());
@@ -759,6 +761,8 @@ fn serve_unmount_inner(mp: &str, port: u32) -> Result<bool, i32> {
     // A mount of a daemon or a server is out of the path tree first: nobody is led into one that is half gone, nor finds one there
     // that no list has any more. One caller takes it out, for the others there is no mount. One with a block device stays there
     // until its last data is written: by its entry the module of the disk's driver is known to be in use.
+    // (sync(2) looks there and in the list of the detached ones first, then for the unmounts under way.)
+    let _mark = fscore::detach::Finalizing::of(m.who());
     if m.dev.is_none() && is_remote(&m.serve) && !vfs_server::unregister_mount_keep_fast(mp, m.port) { return Ok(false); }
     {
         let mut g = MOUNTS.lock();

@@ -803,9 +803,9 @@ pub fn remount(port: u32, ro: bool) -> isize {
 #[derive(Clone, Copy)]
 pub struct Gone { ci: usize, open_id: u32, pub port: u32 }
 
-/// While it is there, a killed caller runs on: the mount has left the tree, the rest must follow.
+/// While it is there, a killed caller runs on: the mount has left the tree, the rest must follow. sync(2) waits for it.
 #[cfg(feature = "kernel")]
-pub struct Stay(#[allow(dead_code)] kenv::MustFinish);
+pub struct Stay(#[allow(dead_code)] fscore::detach::Finalizing, #[allow(dead_code)] kenv::MustFinish);
 
 /// umount(2) of the FUSE mount at `prefix`: takes it out of the tree. The caller runs [`Gone::finish`], for a lazy umount when no
 /// file is open or mapped any more; true: that has to wait for the daemon, so not in the calling task.
@@ -830,7 +830,8 @@ pub fn unmount(prefix: &str, lazy: bool) -> Result<(Gone, bool, Stay), i32> {
         if lazy { later = f.sync_fs(false) == Err(fscore::EAGAIN) || blk; }
         else if f.sync_fs(true) == Err(fscore::Errno(4)) { return Err(-4); }
     }
-    let stay = Stay(kenv::MustFinish::new());
+    let must = kenv::MustFinish::new();
+    let stay = Stay(gone.mark(), must);
     {
         let mut g = CONNS.lock();
         let Some(cn) = conn_g(&mut g, gone.ci, Some(gone.open_id)).filter(|c| c.live) else { return Err(-22) };
@@ -843,6 +844,8 @@ pub fn unmount(prefix: &str, lazy: bool) -> Result<(Gone, bool, Stay), i32> {
 
 #[cfg(feature = "kernel")]
 impl Gone {
+    /// The end of the mount is under way until this is dropped.
+    pub fn mark(&self) -> fscore::detach::Finalizing { fscore::detach::Finalizing::of(fscore::detach::Who::Port(self.port)) }
     /// Is a file open?
     pub fn used(&self) -> bool {
         let mut g = CONNS.lock();
