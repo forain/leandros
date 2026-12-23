@@ -5062,10 +5062,10 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: usize) -> isize
     loop {
         // The reference is not moved out of the loop: that would be block copies in every call.
         let file = vfs::fd_ref(pid, fd);
-        let r = pwrite_at(pid, fd, &file, buf_ptr, count, offset, 0);
+        let r = pwrite_at(pid, fd, &file, buf_ptr, count, offset, 0, false);
         if r == -9 && vfs::fd_moved(pid, fd, &file) { continue; }
         if (r == -14 || r == 0) && count > 1 {
-            return write_retry_prefix(r, buf_ptr, count, &mut |l| pwrite_at(pid, fd, &file, buf_ptr, l, offset, 0)).0;
+            return write_retry_prefix(r, buf_ptr, count, &mut |l| pwrite_at(pid, fd, &file, buf_ptr, l, offset, 0, false)).0;
         }
         return r;
     }
@@ -5077,7 +5077,8 @@ fn sys_pwrite64(fd: usize, buf_ptr: usize, count: usize, offset: usize) -> isize
 /// `ap` is the per-call append override of pwritev2: 0 follows the descriptor's
 /// O_APPEND, 1 (RWF_NOAPPEND) writes at `offset` even on an O_APPEND descriptor,
 /// 2 (RWF_APPEND) writes at end-of-file whatever the descriptor says.
-fn pwrite_at(pid: u32, fd: usize, r: &vfs::FileRef, buf_ptr: usize, count: usize, offset: usize, ap: u64) -> isize {
+/// `nowait` (RWF_NOWAIT): EAGAIN while somebody else is appending, as Linux says when the inode is locked.
+fn pwrite_at(pid: u32, fd: usize, r: &vfs::FileRef, buf_ptr: usize, count: usize, offset: usize, ap: u64, nowait: bool) -> isize {
     if (offset as isize) < 0 { return -22; }
     // A file on a mounted volume: positional (see sys_pread64). An O_APPEND
     // descriptor appends, as on Linux.
@@ -5089,7 +5090,11 @@ fn pwrite_at(pid: u32, fd: usize, r: &vfs::FileRef, buf_ptr: usize, count: usize
         if fl & O_PATH != 0 || fl & 3 == 0 { return -9; }
     }
     // Not every file system finds the end and writes there in one step (overlay, FUSE).
-    let append = append_lock_of(r.append_key(ap)).map(|m| m.lock());
+    let lock = |r: &vfs::FileRef| match append_lock_of(r.append_key(ap)) {
+        Some(m) if nowait => m.try_lock().map(Some).ok_or(-11),
+        m => Ok(m.map(|m| m.lock())),
+    };
+    let append = match lock(r) { Ok(g) => g, Err(e) => return e };
     if let (Some((port, file_id)), Some(flags)) = (r.mounted(), flags) {
         if let Some(n) = fscore::fast::pwrite(port, file_id as u64, buf_ptr as *const u8, count, offset as u64,
                                               match ap { 1 => false, 2 => true, _ => flags & O_APPEND != 0 }, pid) {
@@ -5108,7 +5113,7 @@ fn pwrite_at(pid: u32, fd: usize, r: &vfs::FileRef, buf_ptr: usize, count: usize
     // Get current position; nobody else may use it until it is back.
     let pos = match vfs::fd_pos_lock_on(pid, fd, r) { Ok(g) => g, Err(e) => return e };
     let r = pos.on(r);
-    let _append = append_lock_of(r.append_key(ap)).map(|m| m.lock());
+    let _append = match lock(r) { Ok(g) => g, Err(e) => return e };
     let cur_msg = make_vfs_msg(vfs::VFS_LSEEK, &[fd as u64, 0u64, 1 /* SEEK_CUR */]);
     let cur = vfs_reply_val(&vfs::handle_held(&cur_msg, pid, r));
     if cur < 0 { return if fd <= 2 && !vfs::fd_redirected(pid, fd) { count as isize } else { cur }; }
@@ -5276,7 +5281,7 @@ fn rw_vectored_on(fd: usize, file: &vfs::FileRef, iov_ptr: usize, iovcnt: usize,
                 // block on locks or data that is not there yet, not one of
                 // zero I/O.
                 let at = (pos as usize).saturating_add(total0 as usize);
-                if write { pwrite_at(pid, fd, file, base, len, at, ap) } else { pread_at(pid, fd, file, base, len, at) }
+                if write { pwrite_at(pid, fd, file, base, len, at, ap, true) } else { pread_at(pid, fd, file, base, len, at) }
             } };
             let mut n = xfer(len);
             if write && (n == -14 || n == 0) {
@@ -20867,7 +20872,7 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
         if r == 0 { break; }
         let mut put = 0usize;
         while put < r as usize {
-            let w = pwrite_at(pid, fd_out, &fout, bp + put, r as usize - put, (off_out as u64 + done + put as u64) as usize, 0);
+            let w = pwrite_at(pid, fd_out, &fout, bp + put, r as usize - put, (off_out as u64 + done + put as u64) as usize, 0, false);
             if w <= 0 {
                 if done + put as u64 == 0 { return if w < 0 { w } else { -5 }; }
                 break;
@@ -21219,7 +21224,7 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
                     Err(e) => break e as isize,
                 };
                 let w = match oout {
-                    Some(off) => pwrite_at(pid, fd_out, &vfs::fd_ref(pid, fd_out), kbuf.as_ptr() as usize, n, off as usize, 0),
+                    Some(off) => pwrite_at(pid, fd_out, &vfs::fd_ref(pid, fd_out), kbuf.as_ptr() as usize, n, off as usize, 0, false),
                     None => splice_write_out(pid, fd_out, &kbuf[..n]),
                 };
                 if w < 0 { break if w == -11 { SPLICE_OTHER_EAGAIN } else { w }; }

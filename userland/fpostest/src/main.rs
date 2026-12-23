@@ -870,7 +870,7 @@ fn append_mix(o: &mut Out, dir: &str, procs: bool, how: &str) {
                 let n = unsafe { match HOW[w] {
                     // not pwrite(): musl's writes at the offset (RWF_NOAPPEND)
                     "pwrite64" => syscall(SYS_PWRITE64, fd as i64, b.as_ptr(), REC, 0i64),
-                    "nowait" => syscall(SYS_PWRITEV2, fd as i64, &v as *const Iov, 1i64, -1i64, 0i64, RWF_NOWAIT),
+                    "nowait" => syscall(SYS_PWRITEV2, fd as i64, &v as *const Iov, 1i64, if i % 2 == 0 { -1i64 } else { 0 }, 0i64, RWF_NOWAIT),
                     "rwf_append" => syscall(SYS_PWRITEV2, fd as i64, &v as *const Iov, 1i64, if i % 2 == 0 { -1i64 } else { 0 }, 0i64, RWF_APPEND),
                     _ => write(fd, b.as_ptr(), REC) as i64,
                 } };
