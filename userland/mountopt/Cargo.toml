@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "mountopt"
+version = "0.1.0"
+edition = "2021"
+description = "mount(8), /etc/fstab options and the per-mount flags in /proc/self/mountinfo"
+
+# Standalone, outside the userland workspace: a std/musl program, built by build.sh exactly like userland/killmt.
+[[bin]]
+name = "mountopt"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+panic = "abort"
+opt-level = 2

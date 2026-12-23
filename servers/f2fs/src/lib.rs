@@ -2875,13 +2875,15 @@ struct SlotFast {
     ino: atomic::AtomicU32,
     /// Opened with O_DIRECT: read/write bypass the page cache (lane odirect).
     dio: atomic::AtomicBool,
+    /// Opened through a noatime mount (a bind mount can have the flag alone): reads leave the access time alone.
+    noatime: atomic::AtomicBool,
     /// Magazine state of the slot (`slotmag::ST_*`): NONE for an ordinary slot.
     state: atomic::AtomicU8,
 }
 
 impl SlotFast {
     const fn new() -> Self {
-        SlotFast { ino: atomic::AtomicU32::new(0), dio: atomic::AtomicBool::new(false),
+        SlotFast { ino: atomic::AtomicU32::new(0), dio: atomic::AtomicBool::new(false), noatime: atomic::AtomicBool::new(false),
                    state: atomic::AtomicU8::new(slotmag::ST_NONE) }
     }
 }
@@ -2921,6 +2923,7 @@ fn slot_fast(port: u32, slot: usize) -> Option<&'static SlotFast> {
 fn slot_opened(port: u32, slot: usize, ino: u32, dio: bool) {
     if let Some(s) = slot_fast(port, slot) {
         s.dio.store(dio, atomic::Ordering::Relaxed);
+        s.noatime.store(false, atomic::Ordering::Relaxed);
         s.ino.store(ino, atomic::Ordering::Release);
     }
 }
@@ -3029,6 +3032,7 @@ fn mag_take_claim(ms: &mut MountState, c: MagClaim) {
     };
     if !ok { mag_bad(); }
     sf.dio.store(c.dio, atomic::Ordering::Relaxed);
+    sf.noatime.store(false, atomic::Ordering::Relaxed);
     if c.convert {
         sf.state.store(slotmag::ST_NONE, atomic::Ordering::Release);
         sf.ino.store(c.ino, atomic::Ordering::Release);
@@ -3209,6 +3213,7 @@ fn pc_atime(port: u32, ino: u32) {
     let key = page_cache_key(port, ino);
     let now = sched::monotonic_ns();
     if !mm::pagecache::atime_due(key, now, PC_ATIME_PERIOD_NS) { return; }
+    if vfs_server::port_noatime(port) { mm::pagecache::atime_checked(key, now); return; }
     let moved = with_mount(port, |ms| {
         let m = touch_atime_relatime(ms, ino);
         if !ms.cache.poisoned() { mm::pagecache::atime_checked(key, now); }
@@ -3216,6 +3221,12 @@ fn pc_atime(port: u32, ino: u32) {
     });
     // The attribute cache of `fscore::serve` must not keep the old atime.
     if moved == Some(true) { fsimpl::inode_changed(port, ino); }
+}
+
+/// `pc_atime` for a read through open-file slot `slot`.
+fn fd_atime(port: u32, slot: usize, ino: u32) {
+    if slot_fast(port, slot).map_or(false, |s| s.noatime.load(atomic::Ordering::Relaxed)) { return; }
+    pc_atime(port, ino);
 }
 
 /// End of a write of `done` bytes at `pos` from `src` (final round, lock
@@ -3568,12 +3579,12 @@ fn dio_sync_cache(port: u32, ino: u32) -> bool {
 fn is_kernel_addr(a: usize) -> bool { a >= 0xffff_8000_0000_0000 }
 
 /// O_DIRECT read of `len` bytes at `pos` into `dst`.
-fn dio_read(port: u32, ino: u32, pos: u64, dst: *mut u8, len: usize) -> isize {
+fn dio_read(port: u32, slot: usize, ino: u32, pos: u64, dst: *mut u8, len: usize) -> isize {
     // A kernel buffer (sendfile / copy_file_range / splice) has no user alignment contract: take
     // the buffered path, as Linux falls back for those.
     if is_kernel_addr(dst as usize) {
         let r = pc_read(port, ino, pos, dst, len, PcMode::Read);
-        if r > 0 { pc_atime(port, ino); }
+        if r > 0 { fd_atime(port, slot, ino); }
         return r;
     }
     if let Err(e) = fscore::dio::check_align(pos, len as u64, dst as u64) { return e.neg() as isize; }
@@ -3581,7 +3592,7 @@ fn dio_read(port: u32, ino: u32, pos: u64, dst: *mut u8, len: usize) -> isize {
     if !dio_sync_cache(port, ino) { return -5; }
     vfs_server::F2FS_DIO_READS.fetch_add(1, atomic::Ordering::Relaxed);
     let r = read_unlocked_ex(port, dst, len, &|_| Ok((ino, pos)), None, true);
-    if r > 0 { pc_atime(port, ino); }
+    if r > 0 { fd_atime(port, slot, ino); }
     r
 }
 
@@ -3628,9 +3639,9 @@ pub fn pread_fd(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> 
         None => 0,
     };
     if ino == 0 { return -9; } // EBADF
-    if slot_is_dio(port, file_id as usize) { return dio_read(port, ino, pos, dst, len); }
+    if slot_is_dio(port, file_id as usize) { return dio_read(port, file_id as usize, ino, pos, dst, len); }
     let r = pc_read(port, ino, pos, dst, len, PcMode::Read);
-    if r > 0 { pc_atime(port, ino); }
+    if r > 0 { fd_atime(port, file_id as usize, ino); }
     r
 }
 
@@ -9026,6 +9037,10 @@ impl fscore::fast::FastFs for F2fsFast {
     fn exec_read(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
         pread_by_port(port, file_id, dst, len, pos)
     }
+    fn set_noatime(&self, port: u32, file_id: u64) {
+        let Some(slot) = fsimpl::xl(port, file_id) else { return };
+        if let Some(s) = slot_fast(port, slot as usize) { s.noatime.store(true, atomic::Ordering::Relaxed); }
+    }
     fn close(&self, port: u32, file_id: u64) { close_by_port(port, file_id) }
     fn pin(&self, port: u32, ino: u64) { pin_inode(port, ino as u32) }
     fn unpin(&self, port: u32, ino: u64) { unpin_inode(port, ino as u32) }
@@ -9203,6 +9218,7 @@ pub fn leave_shared(mount_point: &str) -> Option<isize> {
             // The mount that stays keeps its own flags, not those of the one that left.
             vfs_server::set_mount_nosuid(n, !suid);
             vfs_server::set_mount_noexec(n, flags & vfs_server::mnt::MNT_NOEXEC != 0);
+            vfs_server::set_mount_atime_mode(n, flags);
             if let Some(sv) = fscore::serve::get(ms.port) { sv.nodev.store(flags & vfs_server::mnt::MNT_NODEV != 0, atomic::Ordering::Relaxed); }
             true
         });
@@ -9325,7 +9341,9 @@ const RO_QUIET_MS: u32 = 10;
 /// `sb_prepare_remount_readonly`. None is the forced switch (`f2fs_ro=force`): writers lose their access; a store that
 /// comes later than [`RO_QUIET_MS`] through a shared mapping cannot be written, its fsync/msync reports EIO.
 pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> isize {
-    let busy = || ro && busy.map_or(false, |b| b());
+    // A volume that is read-only already stays as it is, whoever has it open.
+    let done = || lock_mounts().iter().flatten().any(|m| m.port == port && m.read_only);
+    let busy = || ro && !done() && busy.map_or(false, |b| b());
     if busy() { return -16; }
     let mut tries = 0;
     let mut mounts = loop {
