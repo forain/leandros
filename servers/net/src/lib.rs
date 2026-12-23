@@ -2890,9 +2890,11 @@ fn xfer_export(pid: u32, fd: usize) -> Option<XferFd> {
 /// Install an in-flight descriptor into `pid`'s table, consuming its reference.
 /// Returns the new fd, or a negative errno **without consuming** it — the
 /// caller still owns it and must `xfer_drop` it (see the recvmsg overflow path).
-fn xfer_import(pid: u32, x: XferFd, cloexec: bool) -> isize {
+fn xfer_import(pid: u32, x: XferFd, cloexec: bool) -> isize { xfer_import_to(pid, x, None, cloexec) }
+/// The same. `at`: as this number, whatever has it now.
+fn xfer_import_to(pid: u32, x: XferFd, at: Option<usize>, cloexec: bool) -> isize {
     match &x {
-        XferFd::Vfs(tf) => vfs::import_fd(pid, *tf, cloexec),
+        XferFd::Vfs(tf) => vfs::import_fd_to(pid, *tf, at, cloexec),
         XferFd::Sock(entry) => {
             let slot = {
                 let mut tbls = SOCK_TABLES.lock();
@@ -2915,7 +2917,8 @@ fn xfer_import(pid: u32, x: XferFd, cloexec: bool) -> isize {
             // The receiver reaches it through a descriptor of its own fd table.
             // No room there (RLIMIT_NOFILE): take the slot back untouched, so
             // the descriptor is still the caller's to drop, as the contract says.
-            let fd = vfs::install_handle(pid, slot + SOCK_FD_BASE, 0);
+            let h = slot + SOCK_FD_BASE;
+            let fd = match at { None => vfs::install_handle(pid, h, 0), Some(n) => vfs::install_handle_at(pid, n, h) };
             if fd < 0 {
                 let mut tbls = SOCK_TABLES.lock();
                 if let Some(tbl) = find_tbl(pid, &mut *tbls) {
@@ -3042,6 +3045,24 @@ pub fn dup_fd_across(src: u32, fd: usize, dst: u32, still: impl Fn() -> bool) ->
     let r = xfer_import(dst, x.clone(), true);
     if r < 0 { xfer_drop(x); }
     Some(r)
+}
+
+/// A file taken out of one table on its way to another one, with a reference of its own. Its owner must run on until it is
+/// dropped or installed (`sched::ksync::MustFinish`), with no lock held then.
+pub struct PassedFile(Option<XferFd>);
+impl PassedFile {
+    /// What descriptor `fd` of `pid` names. None: closed, or of a kind that cannot be passed.
+    pub fn take(pid: u32, fd: usize) -> Option<PassedFile> { xfer_export(pid, fd).map(|x| PassedFile(Some(x))) }
+    /// The number of a new descriptor for it in `pid`'s table, or -errno. `at`: that number, whatever has it now, as dup2 does.
+    pub fn install(mut self, pid: u32, at: Option<usize>, cloexec: bool) -> isize {
+        let Some(x) = self.0.take() else { return -9 };
+        let r = xfer_import_to(pid, x.clone(), at, cloexec);
+        if r < 0 { xfer_drop(x); }
+        r
+    }
+}
+impl Drop for PassedFile {
+    fn drop(&mut self) { if let Some(x) = self.0.take() { xfer_drop(x); } }
 }
 
 /// A second in-flight reference to what `x` names, for a MSG_PEEK that

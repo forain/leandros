@@ -1996,6 +1996,8 @@ pub enum VnodeKind {
     NsFd { kind: u8, id: u16 },
     /// fsopen/fspick/fsmount descriptor: an `fsctx` context, one reference per fd copy.
     FsCtx { id: u32 },
+    /// A seccomp listener (`sched::seccomp_notify`), one reference per fd copy.
+    Seccomp { id: u32 },
 }
 
 // `VnodeKind` is embedded in `FdEntry`, one per open descriptor of every
@@ -2049,7 +2051,7 @@ fn no_access_mode(k: &VnodeKind) -> bool {
     matches!(k, VnodeKind::Pipe { .. } | VnodeKind::EventFd { .. } | VnodeKind::TimerFd { .. } | VnodeKind::SignalFd { .. }
         | VnodeKind::Inotify { .. } | VnodeKind::SockAlias { .. } | VnodeKind::EpollFd { .. } | VnodeKind::PidFd { .. }
         | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::NsFd { .. } | VnodeKind::FsCtx { .. }
-        | VnodeKind::None)
+        | VnodeKind::Seccomp { .. } | VnodeKind::None)
 }
 
 /// May a call read (or, with `write`, change) the contents of what `kind` is through a descriptor with these flags? The one
@@ -5038,6 +5040,7 @@ fn pipe_ref_inc(kind: &VnodeKind) {
         VnodeKind::NsFd { id, .. } => sched::ns::hold_raw(*id),
         VnodeKind::BpfProg { id } => { sched::bpfcg::prog_get(*id); }
         VnodeKind::FsCtx { id } => fsctx::get(*id),
+        VnodeKind::Seccomp { id } => { sched::seccomp_notify::get(*id); }
         VnodeKind::KvmObj { id } => kvm_obj_get(*id),
         VnodeKind::Mq { slot } => { mqueue::ref_inc(*slot); }
         VnodeKind::TimerFd { slot } => TIMERFDS.lock().hold(*slot),
@@ -5077,6 +5080,7 @@ fn pipe_ref_dec(kind: &VnodeKind) {
         VnodeKind::NsFd { id, .. } => sched::ns::put_raw(*id),
         VnodeKind::BpfProg { id } => sched::bpfcg::prog_put(*id),
         VnodeKind::FsCtx { id } => fsctx::put(*id),
+        VnodeKind::Seccomp { id } => sched::seccomp_notify::put(*id),
         VnodeKind::KvmObj { id } => kvm_obj_put(*id),
         VnodeKind::TimerFd { slot } => { TIMERFDS.lock().put(*slot); }
         VnodeKind::Mq { slot } => { mqueue::ref_dec(*slot, sched::current_pid()); }
@@ -14837,6 +14841,7 @@ fn handle_close(pid: u32, fd: usize, internal: bool) -> Message {
         VnodeKind::BlockDev { .. } => block::closed(),
         VnodeKind::BpfProg { id } => sched::bpfcg::prog_put(id),
         VnodeKind::FsCtx { id } => fsctx::put(id),
+        VnodeKind::Seccomp { id } => sched::seccomp_notify::put(id),
         VnodeKind::KvmObj { id } => kvm_obj_put(id),
         VnodeKind::NsFd { id, .. } => sched::ns::put_raw(id),
         VnodeKind::EventFd { slot } => { EVENTFDS.lock().put(slot); }
@@ -15299,14 +15304,28 @@ pub fn clone_transfer(tf: &TransferFd) -> TransferFd {
 ///
 /// Status flags changed through another descriptor while this one was queued count for it too. They are read under the
 /// table lock: a change from now on finds the descriptor in the table (`status_everywhere`).
-pub fn import_fd(pid: u32, tf: TransferFd, cloexec: bool) -> isize {
+pub fn import_fd(pid: u32, tf: TransferFd, cloexec: bool) -> isize { import_fd_to(pid, tf, None, cloexec) }
+/// The same. `at`: as this number, like dup2: what has it now is closed. -EBADF past the limit, -EBUSY while another thread's pipe2
+/// has reserved it.
+pub fn import_fd_to(pid: u32, tf: TransferFd, at: Option<usize>, cloexec: bool) -> isize {
+    let _f = at.map(|_| sched::ksync::MustFinish::new()); // as in handle_close
+    let mut replaced = None;
     let mut tbls = TblSlot::new();
     let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => {
         drop(tbls); return -23; // ENFILE (fd-table pool full); `tf` is still the caller's to drop
     }};
-    let slot = match tbl.alloc_fd() { Some(s) => s, None => {
-        return tbl.no_fd as isize; // EMFILE or ENOMEM; `tf` is still the caller's to drop
-    }};
+    let slot = match at {
+        None => match tbl.alloc_fd() { Some(s) => s, None => {
+            return tbl.no_fd as isize; // EMFILE or ENOMEM; `tf` is still the caller's to drop
+        }},
+        Some(n) => {
+            if n >= FD_NUMBER_CEIL || n >= tbl.cap() { return -9; }
+            if tbl.fds.is_reserved(n) { return -16; }
+            if !tbl.fds.make_room(n) { return -12; }
+            replaced = displace(tbl, n);
+            n
+        }
+    };
     let mut flags = match ofd::status(tf.ofd) { Some(s) => (tf.flags & !SETFL_MASK) | s, None => tf.flags };
     if cloexec { flags |= O_CLOEXEC; } else { flags &= !O_CLOEXEC; }
     // The in-flight reference becomes the table entry's, under the lock. An
@@ -15317,6 +15336,7 @@ pub fn import_fd(pid: u32, tf: TransferFd, cloexec: bool) -> isize {
         if idx < MAX_TMP_FILES { let mut f = TMP_INFLIGHT.lock(); f[idx] = f[idx].saturating_sub(1); }
     }
     drop(tbls);
+    if let Some(d) = replaced { retire_replaced_fd(d, pid); }
     // [GAP2] SCM_RIGHTS hand-off of a tmpfs/memfd fd — this is exactly the
     // Wayland wl_shm pool arriving in the compositor. If `idx` here does not
     // match the sender's, or the kind is not TmpFile, the receiver's mmap will
@@ -15473,6 +15493,7 @@ fn release_vnode(kind: VnodeKind, pid: u32, last_mount: bool) {
         VnodeKind::NsFd { id, .. } => sched::ns::put_raw(id),
         VnodeKind::BpfProg { id } => sched::bpfcg::prog_put(id),
         VnodeKind::FsCtx { id } => fsctx::put(id),
+        VnodeKind::Seccomp { id } => sched::seccomp_notify::put(id),
         VnodeKind::KvmObj { id } => kvm_obj_put(id),
         VnodeKind::EventFd { slot } => { EVENTFDS.lock().put(slot); }
         VnodeKind::TimerFd { slot } => { TIMERFDS.lock().put(slot); }
@@ -15695,7 +15716,7 @@ fn lock_key(kind: &VnodeKind, ofd: u32) -> Option<LockKey> {
         | VnodeKind::DevFull | VnodeKind::DevMem { .. } | VnodeKind::DevWatchdog | VnodeKind::DevUrandom | VnodeKind::DevFb { .. } =>
             LockKey::Other(DEV, char_dev_rdev(kind)),
         VnodeKind::EventFd { .. } | VnodeKind::TimerFd { .. } | VnodeKind::SignalFd { .. } | VnodeKind::Inotify { .. }
-        | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } => LockKey::Other(ANON, 0),
+        | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } | VnodeKind::Seccomp { .. } => LockKey::Other(ANON, 0),
         // The start time too: a later process with the same number is another file.
         VnodeKind::PidFd { pid, start } => LockKey::Other(ANON, 1 << 63 | start ^ (pid as u64) << 40),
         // Nobody can open a socket a second time: its description is as good as its inode.
@@ -17265,6 +17286,24 @@ pub fn install_fsctx(pid: u32, id: u32, cloexec: bool) -> isize {
     fd as isize
 }
 
+/// Install a seccomp listener fd, close-on-exec as on Linux (the caller's reference moves to the fd; on failure it stays).
+pub fn install_seccomp(pid: u32, id: u32) -> isize {
+    let pid = sched::tgid_of(pid);
+    let mut tbls = TblSlot::new();
+    let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
+    let fd = match tbl.alloc_fd() { Some(f) => f, None => return tbl.no_fd as isize };
+    tbl.fds.set(fd, FdEntry { kind: VnodeKind::Seccomp { id }, flags: O_CLOEXEC, in_use: true, ofd: ofd::alloc() });
+    fd as isize
+}
+
+/// The seccomp listener an fd names, with a descriptor reference of the caller's own (`sched::seccomp_notify::put`), so that
+/// a close meanwhile is not the last one. None: closed, or another kind.
+pub fn seccomp_of_fd(pid: u32, fd: usize) -> Option<alloc::sync::Arc<sched::seccomp_notify::Listener>> {
+    if fd >= FD_NUMBER_CEIL { return None; }
+    let pid = sched::tgid_of(pid);
+    with_tbl(pid, |t| match t.fds.get(fd)?.kind { VnodeKind::Seccomp { id } => sched::seccomp_notify::get(id), _ => None }).flatten()
+}
+
 /// The fs_context an fd names: `Err(-9)` closed, `Err(-22)` another kind of fd.
 pub fn fsctx_target(pid: u32, fd: usize) -> Result<u32, i32> {
     if fd >= FD_NUMBER_CEIL { return Err(-9); }
@@ -18363,6 +18402,7 @@ fn poll_vnode_key(kind: &VnodeKind) -> Option<u64> {
         // Signal posts wake the reader's group keyed (sched::signal_wake_key).
         VnodeKind::SignalFd { .. } => Some(sched::signal_wake_key(sched::current_tgid())),
         VnodeKind::Inotify { inst } => Some(inotify::key(*inst)),
+        VnodeKind::Seccomp { id } => Some(sched::seccomp_notify::key(*id)),
         _ => None,
     }
 }
@@ -18516,6 +18556,10 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32, events: u32) -> (u32, u64, u64, Opti
             let (exited, reaped) = sched::process_exit_state_of(pid, *start);
             let ev = if reaped { POLLIN | POLLHUP } else if exited { POLLIN } else { 0 };
             (ev, exited as u64, sched::poll_tag(sched::poll_class::PIDFD, pid))
+        }
+        VnodeKind::Seccomp { id } => {
+            let (ev, seq) = sched::seccomp_notify::poll(*id);
+            (ev, seq, sched::poll_key_bit(sched::seccomp_notify::key(*id)))
         }
         VnodeKind::NsFd { .. } | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } => (0, 0, sched::poll_tag(sched::poll_class::PIDFD, 0)),
         VnodeKind::Inotify { inst } => {
@@ -22286,7 +22330,7 @@ fn handle_fstat_inner(pid: u32, kind: VnodeKind, ofd_id: u32, stat_ptr: usize, d
         // eventfd/timerfd/signalfd/inotify are anon-inode files and report S_IFREG.
         VnodeKind::EventFd { .. } | VnodeKind::TimerFd { .. } | VnodeKind::Mq { .. }
         | VnodeKind::SignalFd { .. } | VnodeKind::Inotify { .. }
-        | VnodeKind::PidFd { .. } | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } => (S_IFREG | 0o600, 0, 0),
+        | VnodeKind::PidFd { .. } | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } | VnodeKind::Seccomp { .. } => (S_IFREG | 0o600, 0, 0),
         // An open_tree(OPEN_TREE_CLONE) descriptor (kind 4) is the cloned
         // mount's root: Linux reports the type of that root, and crun decides
         // between creating a directory or a file mount point from it.
@@ -22816,6 +22860,7 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
             VnodeKind::PidFd { .. } => FdInfo::Static(b"anon_inode:[pidfd]"),
             VnodeKind::BpfProg { .. } => FdInfo::Static(b"anon_inode:bpf-prog"),
             VnodeKind::FsCtx { .. } => FdInfo::Static(b"anon_inode:[fscontext]"),
+            VnodeKind::Seccomp { .. } => FdInfo::Static(b"anon_inode:seccomp notify"),
             VnodeKind::KvmObj { id } => FdInfo::Static(match id >> 28 { 1 => b"anon_inode:kvm-vm", 2 => b"anon_inode:kvm-vcpu", _ => b"anon_inode:kvm-device" }),
             VnodeKind::NsFd { .. } => FdInfo::Static(b"anon_inode:[nsfs]"),
             VnodeKind::DevUrandom => FdInfo::Static(b"/dev/urandom"),

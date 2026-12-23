@@ -1629,7 +1629,7 @@ fn errtrace_log(number: usize, ret: isize, a0: usize, a1: usize, a2: usize) {
 /// used by blocking read/write/send/recv/wait4/waitid. Timed waits
 /// (nanosleep, poll, select, epoll_wait, sigsuspend, sigtimedwait) return a
 /// plain EINTR, as on Linux, whatever SA_RESTART says.
-const ERESTARTSYS: isize = -512;
+pub(crate) const ERESTARTSYS: isize = -512;
 /// Linux -ERESTARTNOHAND: restarted only when no handler runs (a stop and
 /// continue, or a signal another thread took); EINTR whenever a handler runs,
 /// SA_RESTART or not. Used by timed FUTEX_WAIT, which Linux answers with
@@ -5329,18 +5329,22 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
         PR_GET_SECCOMP => sched::seccomp::current_mode() as isize,
         PR_SET_SECCOMP => match arg2 {
             1 if a3 == 0 => sched::seccomp::set_mode_strict(),
-            2 => sched::seccomp::set_mode_filter(0, a3),
+            2 => sched::seccomp::set_mode_filter(0, a3, None),
             _ => -22,
         },
         _ => abi_noop::prctl(option) as isize,
     }
 }
 
-/// seccomp(2): STRICT, FILTER (no TSYNC/NEW_LISTENER yet) and GET_ACTION_AVAIL.
+/// seccomp(2): STRICT, FILTER, GET_ACTION_AVAIL and GET_NOTIF_SIZES.
 fn sys_seccomp(op: usize, flags: usize, args: usize) -> isize {
     match op {
         0 => if flags == 0 && args == 0 { sched::seccomp::set_mode_strict() } else { -22 },
-        1 => sched::seccomp::set_mode_filter(flags as u32, args),
+        1 => crate::seccomp_fd::set_filter(flags as u32, args),
+        3 => {
+            if flags != 0 { return -22; }
+            if sched::uaccess::write_user(args, crate::seccomp_fd::SIZES) { 0 } else { -14 }
+        }
         2 => {
             if flags != 0 || !validate_user_buf(args, 4) { return -22; }
             let mut a = [0u8; 4];
@@ -12077,11 +12081,14 @@ fn close_sock_alias_target(pid: u32, sock: usize, maybe_held: bool) {
     let _ = net_server::handle(&msg, pid);
 }
 
-fn sys_close(fd: usize) -> isize { close_fd(fd, false) }
+pub(crate) fn sys_close(fd: usize) -> isize { close_fd(fd, false) }
 
 /// Close a descriptor that the kernel opened itself for the length of a call: the process keeps its POSIX locks on that
 /// file, which the program never opened here.
-fn close_opened(fd: usize) -> isize { close_fd(fd, true) }
+pub(crate) fn close_opened(fd: usize) -> isize { close_fd(fd, true) }
+
+/// Another file is about to get the number `fd`: the epoll registrations under it go, as in dup3.
+pub(crate) fn epoll_forget(fd: usize) { if !fd_private() { epoll_release_fd(current_pid(), ep_cur(), fd); } }
 
 fn close_fd(fd: usize, internal: bool) -> isize {
     let pid = current_pid();
@@ -15933,7 +15940,7 @@ fn dup_handle(pid: u32, h: usize, cloexec: bool) -> isize {
 /// descriptor onto a child's stdio — exactly what posix_spawn's file actions do
 /// for every shell redirection — produced a redirection that execve then
 /// immediately closed.
-fn sys_dup3(oldfd: usize, newfd: usize, flags: usize) -> isize {
+pub(crate) fn sys_dup3(oldfd: usize, newfd: usize, flags: usize) -> isize {
     let pid = current_pid();
     const O_CLOEXEC: usize = 0x8_0000;
     // newfd == u64::MAX: any free number, as sys_dup.
@@ -15946,7 +15953,7 @@ fn sys_dup3(oldfd: usize, newfd: usize, flags: usize) -> isize {
         // epoll registrations of an ordinary file, keyed by the number, go
         // before that (Linux keys them by file, and the file that lands on
         // newfd was never registered).
-        let forget = || if !fd_private() { epoll_release_fd(pid, ep_cur(), newfd); };
+        let forget = || epoll_forget(newfd);
         let r = if oldfd != newfd && (is_sock_handle(old) || is_epoll_handle(old)) {
             // A socket or epoll fd onto `newfd`: a new handle on the same
             // object, installed there. (Firefox's child launch: dup2(ipc_socket,
@@ -18262,6 +18269,10 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     if let Some(vfs::VnodeKind::BlockDev { .. } | vfs::VnodeKind::NsFd { .. }) = vfs::vfs_get_node_kind(pid, fd) {
         let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);
         return vfs_reply_val(&vfs::handle(&msg, pid));
+    }
+
+    if (cmd >> 8) & 0xff == crate::seccomp_fd::IOC_TYPE {
+        if let Some(l) = vfs::seccomp_of_fd(pid, fd) { return crate::seccomp_fd::ioctl(l, cmd as u32, arg); }
     }
 
     // File-range ioctls (lane fsrange): chattr flags, FIEMAP and the reflink family on a regular file.

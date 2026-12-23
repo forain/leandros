@@ -45,6 +45,7 @@ mod syscall;
 mod vdso;
 mod timex;
 mod bpf;
+mod seccomp_fd;
 mod mem;
 mod firmware;
 mod ktest;

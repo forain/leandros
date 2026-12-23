@@ -26,6 +26,11 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <sys/wait.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/resource.h>
+#include <poll.h>
+#include <time.h>
 #include <ucontext.h>
 
 #ifndef SYS_seccomp
@@ -526,6 +531,245 @@ static int c_full_chain(void) {
     return 0;
 }
 
+/* ── user notification: a listener answers the calls of another process ── */
+#define NEW_LISTENER 8ul
+#define KILLABLE_RECV 32ul
+#define RET_NOTIFY 0x7fc00000u
+struct notif { uint64_t id; uint32_t pid, flags; int32_t nr; uint32_t arch; uint64_t ip, args[6]; };
+struct notif_resp { uint64_t id; int64_t val; int32_t error; uint32_t flags; };
+struct notif_addfd { uint64_t id; uint32_t flags, srcfd, newfd, newfd_flags; };
+#define N_RECV  _IOWR('!', 0, struct notif)
+#define N_SEND  _IOWR('!', 1, struct notif_resp)
+#define N_VALID _IOW('!', 2, uint64_t)
+#define N_ADDFD _IOW('!', 3, struct notif_addfd)
+
+static int chan[2];
+static int send_fd(int s, int fd) {
+    char b = 'x', c[CMSG_SPACE(sizeof(int))] = { 0 };
+    struct iovec io = { &b, 1 };
+    struct msghdr m = { .msg_iov = &io, .msg_iovlen = 1, .msg_control = c, .msg_controllen = sizeof c };
+    struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+    h->cmsg_level = SOL_SOCKET; h->cmsg_type = SCM_RIGHTS; h->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(h), &fd, sizeof fd);
+    return sendmsg(s, &m, 0) == 1 ? 0 : -1;
+}
+static int recv_fd(int s) {
+    char b, c[CMSG_SPACE(sizeof(int))];
+    struct iovec io = { &b, 1 };
+    struct msghdr m = { .msg_iov = &io, .msg_iovlen = 1, .msg_control = c, .msg_controllen = sizeof c };
+    int fd = -1;
+    if (recvmsg(s, &m, 0) != 1) return -1;
+    struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+    if (h && h->cmsg_type == SCM_RIGHTS) memcpy(&fd, CMSG_DATA(h), sizeof fd);
+    return fd;
+}
+/* A child with a listener on getppid() runs fn; its pid, and the listener in *l. */
+static pid_t supervised(int (*fn)(void), unsigned long flags, int *l) {
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, chan) != 0) return -1;
+    pid_t p = fork();
+    if (p == 0) {
+        nnp();
+        int fd = install_getppid(RET_NOTIFY, NEW_LISTENER | flags);
+        if (fd < 0 || send_fd(chan[1], fd) != 0) _exit(99);
+        close(fd);
+        close(chan[0]);
+        _exit(fn());
+    }
+    close(chan[1]);
+    *l = p > 0 ? recv_fd(chan[0]) : -1;
+    return p;
+}
+static int exit_of(pid_t p) {
+    int st = -1;
+    if (waitpid(p, &st, 0) != p) return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 256 + WTERMSIG(st);
+}
+static int n_get(int l, struct notif *n) { memset(n, 0, sizeof *n); return ioctl(l, N_RECV, n); }
+static int n_answer(int l, uint64_t id, int64_t val, int err, unsigned flags) {
+    struct notif_resp r = { id, val, err, flags };
+    return ioctl(l, N_SEND, &r);
+}
+
+static int t_value(void) { return syscall(SYS_getppid, 11, 22, 33) == 0x123456789 ? 0 : 1; }
+static int c_notify_value(void) {
+    int l; struct notif n;
+    pid_t p = supervised(t_value, 0, &l);
+    if (l < 0) return 1;
+    struct pollfd pf = { l, POLLIN | POLLOUT, 0 };
+    if (poll(&pf, 1, 10000) != 1 || pf.revents != POLLIN) return 2;
+    if (n_get(l, &n) != 0) return 3;
+    if (n.pid != (uint32_t)p || n.nr != SYS_getppid || n.arch != AUDIT_ARCH_NATIVE || n.flags) return 4;
+    if (n.args[0] != 11 || n.args[1] != 22 || n.args[2] != 33) return 5;
+    if (poll(&pf, 1, 0) != 1 || pf.revents != POLLOUT) return 6;
+    if (ioctl(l, N_VALID, &n.id) != 0) return 7;
+    if (n_answer(l, n.id, 0x123456789, 0, 0) != 0) return 8;
+    if (exit_of(p) != 0) return 9;
+    if (ioctl(l, N_VALID, &n.id) != -1 || errno != ENOENT) return 10;
+    /* Nobody has the filter any more. */
+    if (poll(&pf, 1, 10000) != 1 || !(pf.revents & POLLHUP)) return 11;
+    return n_get(l, &n) == -1 && errno == ENOENT ? 0 : 12;
+}
+static int t_eperm(void) { return PPID_IS(EPERM) ? 0 : 1; }
+static int c_notify_error(void) {
+    int l; struct notif n;
+    pid_t p = supervised(t_eperm, 0, &l);
+    if (l < 0 || n_get(l, &n) != 0) return 1;
+    if (n_answer(l, n.id, 0, -EPERM, 0) != 0) return 2;
+    return exit_of(p) == 0 ? 0 : 3;
+}
+static pid_t super_pid;
+static int t_continue(void) { return syscall(SYS_getppid) == super_pid ? 0 : 1; }
+static int c_notify_continue(void) {
+    int l; struct notif n;
+    super_pid = getpid();
+    pid_t p = supervised(t_continue, 0, &l);
+    if (l < 0 || n_get(l, &n) != 0) return 1;
+    if (n_answer(l, n.id, 1, 0, 1) != -1 || errno != EINVAL) return 2;
+    if (n_answer(l, n.id, 0, 0, 2) != -1 || errno != EINVAL) return 3;
+    if (n_answer(l, n.id + 1, 0, 0, 1) != -1 || errno != ENOENT) return 4;
+    if (n_answer(l, n.id, 0, 0, 1) != 0) return 5;
+    return exit_of(p) == 0 ? 0 : 6;
+}
+static int c_notify_arguments(void) {
+    int l; struct notif n;
+    uint16_t sizes[3] = { 0 };
+    if (syscall(SYS_seccomp, 3, 0, sizes) != 0 || sizes[0] < sizeof n || sizes[1] < 24 || sizes[2] < 64) return 1;
+    unsigned a = RET_NOTIFY;
+    if (syscall(SYS_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &a) != 0) return 2;
+    nnp();
+    if (install_getppid(RET_ALLOW, KILLABLE_RECV) != -1 || errno != EINVAL) return 3;
+    if (install_getppid(RET_ALLOW, NEW_LISTENER | 1 /*TSYNC*/) != -1 || errno != EINVAL) return 4;
+    l = install_getppid(RET_NOTIFY, NEW_LISTENER);
+    if (l < 0) return 5;
+    if (!(fcntl(l, F_GETFD) & FD_CLOEXEC)) return 6;
+    int next = dup(l);
+    close(next);
+    if (install_getppid(RET_NOTIFY, NEW_LISTENER) != -1 || errno != EBUSY) return 7;
+    memset(&n, 0, sizeof n); n.pid = 1;
+    if (ioctl(l, N_RECV, &n) != -1 || errno != EINVAL) return 8;
+    if (ioctl(l, _IO('!', 77), 0) != -1 || errno != EINVAL) return 9;
+    /* The failed install left no descriptor behind, and the last close ends the waiting. */
+    if (dup(l) != next) return 10;
+    close(next); close(l);
+    return PPID_IS(ENOSYS) ? 0 : 11;
+}
+static int t_enosys(void) { return PPID_IS(ENOSYS) && PPID_IS(ENOSYS) ? 0 : 1; }
+static int c_notify_closed(void) {
+    int l; struct notif n;
+    pid_t p = supervised(t_enosys, 0, &l);
+    if (l < 0 || n_get(l, &n) != 0) return 1;
+    close(l);
+    return exit_of(p) == 0 ? 0 : 2;
+}
+static int c_notify_target_killed(void) {
+    int l; struct notif n;
+    pid_t p = supervised(t_value, KILLABLE_RECV, &l);
+    if (l < 0 || n_get(l, &n) != 0) return 1;
+    kill(p, SIGKILL);
+    if (exit_of(p) != 256 + SIGKILL) return 2;
+    if (ioctl(l, N_VALID, &n.id) != -1 || errno != ENOENT) return 3;
+    return n_answer(l, n.id, 1, 0, 0) == -1 && errno == ENOENT ? 0 : 4;
+}
+static volatile int usr1;
+static void on_usr1(int s) { (void)s; usr1++; }
+static void catch_usr1(int flags) {
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_usr1; sa.sa_flags = flags;
+    sigaction(SIGUSR1, &sa, 0);
+}
+static int t_eintr(void) { return PPID_IS(EINTR) && usr1 == 1 ? 0 : 1; }
+static int t_restart(void) { return syscall(SYS_getppid) == 77 && usr1 == 1 ? 0 : 1; }
+static int c_notify_signal(void) {
+    int l; struct notif n;
+    struct pollfd pf;
+    /* No SA_RESTART: EINTR, and the call is gone. */
+    catch_usr1(0);
+    pid_t p = supervised(t_eintr, 0, &l);
+    if (l < 0 || n_get(l, &n) != 0) return 1;
+    kill(p, SIGUSR1);
+    if (exit_of(p) != 0) return 2;
+    if (n_answer(l, n.id, 77, 0, 0) != -1 || errno != ENOENT) return 3;
+    close(l);
+    /* SA_RESTART: the call comes again, as another one. */
+    catch_usr1(SA_RESTART);
+    p = supervised(t_restart, 0, &l);
+    if (l < 0 || n_get(l, &n) != 0) return 4;
+    uint64_t first = n.id;
+    kill(p, SIGUSR1);
+    if (n_get(l, &n) != 0 || n.id == first) return 5;
+    if (n_answer(l, n.id, 77, 0, 0) != 0 || exit_of(p) != 0) return 6;
+    close(l);
+    /* Killable once received: the handler waits for the answer. */
+    catch_usr1(0);
+    p = supervised(t_restart, KILLABLE_RECV, &l);
+    if (l < 0 || n_get(l, &n) != 0) return 7;
+    kill(p, SIGUSR1);
+    pf = (struct pollfd){ l, POLLIN, 0 };
+    if (poll(&pf, 1, 200) != 0) return 8;
+    if (ioctl(l, N_VALID, &n.id) != 0) return 9;
+    if (n_answer(l, n.id, 77, 0, 0) != 0 || exit_of(p) != 0) return 10;
+    return 0;
+}
+static int t_addfd(void) {
+    int fd = syscall(SYS_getppid);
+    if (fd < 0 || !(fcntl(fd, F_GETFD) & FD_CLOEXEC)) return 1;
+    if (write(fd, "a", 1) != 1) return 2;
+    if (syscall(SYS_getppid) != 5) return 3;
+    if (fcntl(50, F_GETFD) != 0 || write(50, "b", 1) != 1) return 4;
+    return 0;
+}
+static int c_notify_addfd(void) {
+    int l, pi[2]; struct notif n; char b[2];
+    pid_t p = supervised(t_addfd, 0, &l);
+    if (l < 0 || pipe(pi) != 0) return 1;
+    if (n_get(l, &n) != 0) return 2;
+    struct notif_addfd a = { n.id, 0, pi[1], 9, 0 };
+    if (ioctl(l, N_ADDFD, &a) != -1 || errno != EINVAL) return 3;      /* a number without SETFD */
+    a = (struct notif_addfd){ n.id, 0, 9999, 0, 0 };
+    if (ioctl(l, N_ADDFD, &a) != -1 || errno != EBADF) return 4;
+    a = (struct notif_addfd){ n.id + 1, 0, pi[1], 0, 0 };
+    if (ioctl(l, N_ADDFD, &a) != -1 || errno != ENOENT) return 5;
+    a = (struct notif_addfd){ n.id, 2 /*SEND*/, pi[1], 0, O_CLOEXEC };
+    if (ioctl(l, N_ADDFD, &a) < 0) return 6;
+    if (n_get(l, &n) != 0) return 7;
+    a = (struct notif_addfd){ n.id, 1 /*SETFD*/, pi[1], 50, 0 };
+    if (ioctl(l, N_ADDFD, &a) != 50) return 8;
+    if (n_answer(l, n.id, 5, 0, 0) != 0 || exit_of(p) != 0) return 9;
+    close(pi[1]);
+    /* Both arrive, then the end: no reference is left over. */
+    if (read(pi[0], b, 1) != 1 || read(pi[0], b + 1, 1) != 1 || b[0] != 'a' || b[1] != 'b') return 10;
+    return read(pi[0], b, 1) == 0 ? 0 : 11;
+}
+/* The target's table is full and it has a POSIX lock on the very file that comes in for one of its numbers: neither matters. */
+static char lock_name[] = "/tmp/seccomptest.XXXXXX";
+static int t_addfd_full(void) {
+    struct flock lk = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+    struct rlimit rl = { 51, 51 };
+    int fd = open(lock_name, O_RDWR), any = dup(chan[1]), more;
+    if (fd < 0 || fcntl(fd, F_SETLK, &lk) != 0 || setrlimit(RLIMIT_NOFILE, &rl) != 0) return 1;
+    while ((more = dup(any)) >= 0) {}
+    if (errno != EMFILE) return 2;
+    if (syscall(SYS_getppid) != 50) return 3;
+    if (write(50, "x", 1) != 1) return 4;
+    return syscall(SYS_getppid) == 5 ? 0 : 5;
+}
+static int c_notify_addfd_locks(void) {
+    int l; struct notif n;
+    int f = mkstemp(lock_name);
+    if (f < 0) return 1;
+    pid_t p = supervised(t_addfd_full, 0, &l);
+    if (l < 0 || n_get(l, &n) != 0) return 2;
+    struct notif_addfd a = { n.id, 3 /*SETFD | SEND*/, f, 50, 0 };
+    int r = ioctl(l, N_ADDFD, &a);
+    if (r != 50 || n_get(l, &n) != 0) { unlink(lock_name); return 3; }
+    struct flock lk = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+    r = fcntl(f, F_GETLK, &lk);
+    unlink(lock_name);
+    if (r != 0 || lk.l_type != F_WRLCK || lk.l_pid != p) return 4;
+    if (n_answer(l, n.id, 5, 0, 0) != 0) return 5;
+    return exit_of(p) == 0 ? 0 : 6;
+}
+
 int main(int argc, char **argv) {
     self = argv[0];
     if (argc > 1 && !strcmp(argv[1], "exec-child"))
@@ -573,6 +817,16 @@ int main(int argc, char **argv) {
     exit0("full_chain", c_full_chain);
     exit0("proc_status_seccomp", c_proc_status);
     exit0("proc_status_strict", c_proc_strict);
+
+    exit0("notify_value_and_hangup", c_notify_value);
+    exit0("notify_error", c_notify_error);
+    exit0("notify_continue", c_notify_continue);
+    exit0("notify_arguments", c_notify_arguments);
+    exit0("notify_listener_closed", c_notify_closed);
+    exit0("notify_target_killed", c_notify_target_killed);
+    exit0("notify_signals", c_notify_signal);
+    exit0("notify_addfd", c_notify_addfd);
+    exit0("notify_addfd_keeps_locks", c_notify_addfd_locks);
 
     printf("seccomptest: %d passed, %d failed, %d skipped\n", npass, nfail, nskip);
     return nfail;

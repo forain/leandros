@@ -61,6 +61,7 @@ pub mod membarrier;
 pub mod rtq;
 pub mod bpfcg;
 pub mod seccomp;
+pub mod seccomp_notify;
 pub mod task;
 pub mod uaccess;
 // Kernel facilities for in-kernel drivers (lane kfacil, 2026-10-07): IRQ
@@ -4929,6 +4930,10 @@ pub mod poll_class {
     pub const SYSVIPC: u32 = 34;
     /// The killer of a thread group, indexed by its tgid: a member has left its system call (`killunwind`).
     pub const GROUP_EXIT: u32 = 35;
+    /// A seccomp listener descriptor, indexed by the listener's id.
+    pub const SECCOMP: u32 = 36;
+    /// A thread that waits for a listener's answer, or for a descriptor it passes to one, indexed by its tid.
+    pub const SECCOMP_THREAD: u32 = 37;
 }
 
 /// Bumped by every producer whose object's poll tag itself changes (a
@@ -11235,6 +11240,7 @@ pub fn exit(code: i32) -> ! {
     // holds: mark them FUTEX_OWNER_DIED and wake a waiter, before the
     // clear_child_tid wake, as Linux's mm_release does.
     robust::release_current();
+    seccomp::release_current();
 
     let clear_addr = {
         let rq = RUN_QUEUE.lock();
