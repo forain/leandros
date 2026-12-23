@@ -442,6 +442,8 @@ fn serve_mount_pinned(
     let fs_for_bind = fs.clone();
     let sv = fscore::serve::Serve::new(fs, mp);
     if local_rw { sv.set_local_rw(); }
+    // An overlay with an upper layer mounted read-only: its server can write, so a remount can end it.
+    if ro && !fs_rdonly && ty.name() == "overlay" { sv.set_ro(true); }
     fs_for_bind.bind_serve(Arc::downgrade(&sv) as alloc::sync::Weak<dyn core::any::Any + Send + Sync>);
     // xfs: the port handler is plain `Serve::handle`, so the VFS may open/stat/close without a message (knob `xfs.direct=0` = old path).
     // serve.fastw=0: pwrite/fstat of this mount's files take the message path again (A/B knob).
@@ -582,9 +584,9 @@ pub fn finalize_serve_mounts() -> Vec<(alloc::string::String, fscore::syncer::Ou
 /// finish. Any other is EROFS, so that the caller is not told of a change that did not happen.
 pub(crate) fn remount_serve(_prefix: &str, port: u32, ro: bool, flags: Option<usize>, _data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
     let sv = fscore::serve::get(port)?;
+    // remount,bind means the one mount, never the file system (container tools do that to their root).
+    if flags.unwrap_or(0) & 4096 != 0 { return Some(0); }
     let no_medium = MOUNTS.lock().iter().any(|m| m.port == port && m.dev.is_none());
-    // remount,bind means the one mount, not the file system (container tools do that to their root).
-    if no_medium && flags.unwrap_or(0) & 4096 != 0 { return Some(0); }
     if !ro {
         if !sv.is_ro() { return Some(0); }
         if !no_medium || sv.info.features.has(fscore::FsFeatures::RDONLY) { return Some(-30); }
@@ -592,7 +594,9 @@ pub(crate) fn remount_serve(_prefix: &str, port: u32, ro: bool, flags: Option<us
         vfs_server::set_mount_rdonly_by_port(port, false);
         return Some(0);
     }
-    if sv.is_ro() || sv.info.features.has(fscore::FsFeatures::REMOTE) { return Some(0); }
+    // A server that can only read: the mount table may still say rw.
+    if sv.is_ro() { vfs_server::set_mount_rdonly_by_port(port, true); return Some(0); }
+    if sv.info.features.has(fscore::FsFeatures::REMOTE) { return Some(0); }
     Some(match sv.prepare_ro() { Ok(()) => { vfs_server::set_mount_rdonly_by_port(port, true); 0 } Err(e) => e.neg() as isize })
 }
 
