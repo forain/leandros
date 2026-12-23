@@ -494,6 +494,8 @@ struct Open {
     /// pipeline) iris had emitted once — renders went nowhere, readbacks
     /// read zeros (i915gltest comp-* after the blit case's killed hog).
     gen: u32,
+    /// The user whose process used it first: whose context slots these are (`ctxslots`).
+    uid: u32,
     handles: BTreeMap<u32, u32>,
     ctxs: BTreeMap<u32, Ctx>,
     vm_ids: BTreeMap<u32, u32>,
@@ -577,7 +579,7 @@ impl State {
             ctxs.insert(0, new_ctx(vm));
             // `i915.ctxkey=0` keys LRCs by the recycled open_id again (bisect only).
             let gen = if super::opt("i915.ctxkey") == Some(0) { open_id } else { let g = self.next_gen; self.next_gen += 1; g };
-            self.opens.insert(open_id, Open { gen, handles: BTreeMap::new(), ctxs, vm_ids: BTreeMap::new(), next_ctx: 1, next_vm: 1 });
+            self.opens.insert(open_id, Open { gen, uid: crate::kenv::sched::current_euid(), handles: BTreeMap::new(), ctxs, vm_ids: BTreeMap::new(), next_ctx: 1, next_vm: 1 });
             ulog!(2, "open {}: first i915 ioctl (default context, VM key {})", open_id, vm);
         }
         Ok(self.opens.get_mut(&open_id).expect("open"))
@@ -952,9 +954,18 @@ fn with_bo<R>(open_id: u32, handle: u32, f: impl FnOnce(&mut Bo) -> Result<R, i3
 /// A reference on an object for a system call that uses its pages after it let
 /// go of `STATE`. A group kill reaps a waiting thread without running `Drop`,
 /// so the thread also counts as one that must finish: the kill waits for it.
-struct BoHold { obj: u32 }
+pub(super) struct BoHold { obj: u32 }
 
 impl BoHold {
+    /// Keep the live object `obj` (object ids are never reused).
+    pub(super) fn of_obj(obj: u32) -> Option<BoHold> {
+        crate::kenv::sched::ksync::must_finish_begin();
+        let held = STATE.lock().bos.get_mut(&obj).filter(|b| !b.dead).map(|b| b.holds += 1).is_some();
+        if held { return Some(BoHold { obj }); }
+        crate::kenv::sched::ksync::must_finish_end();
+        None
+    }
+
     /// Look `handle` up, let `f` read the object, and keep a reference if it answers `Ok`.
     fn get<R>(open_id: u32, handle: u32, f: impl FnOnce(&mut Bo) -> Result<R, i32>) -> Result<(BoHold, R), i32> {
         crate::kenv::sched::ksync::must_finish_begin();
@@ -1601,7 +1612,10 @@ fn execbuffer2(a: u64, open_id: u32) -> Result<usize, i32> {
             return Err(why(ENODEV, "exec: hardware execution off", 0));
         }
         // Real engine: queue the batch behind this engine's earlier requests.
-        let gen = st.open(open_id)?.gen;
+        let (gen, uid) = { let o = st.open(open_id)?; (o.gen, o.uid) };
+        let key = lrc_key(gen, ctx_id, &ctx, plan.engine);
+        st.ctx(open_id, ctx_id)?; // not destroyed since the lookup
+        super::exec::admit(eng, key, uid).map_err(|e| why(e, "exec: too many contexts", ctx_id as u64))?;
         let seq = SUBMITTED[eng].fetch_add(1, Ordering::AcqRel) + 1;
         let fence = fence_id(eng, seq);
         let start = batch_off + plan.batch_start as u64;
@@ -1613,7 +1627,6 @@ fn execbuffer2(a: u64, open_id: u32) -> Result<usize, i32> {
         for &(obj, _, _) in &list {
             if let Some(b) = st.bos.get_mut(&obj) { b.last_fence.set(fence); }
         }
-        let key = lrc_key(gen, ctx_id, &ctx, plan.engine);
         if let Err(e) = super::exec::submit(eng, key, seq, start, pml4, ctx.ringsize as u32) {
             COMPLETED[eng].fetch_max(seq, Ordering::AcqRel);
             return Err(why(e, "exec: submit", eng as u64));
@@ -1629,10 +1642,13 @@ fn execbuffer2(a: u64, open_id: u32) -> Result<usize, i32> {
     }
     // Fake engine: run the batch now, through the context's page tables,
     // with the logical context's own register file.
+    let (gen, uid) = { let o = st.open(open_id)?; (o.gen, o.uid) };
+    let key = lrc_key(gen, ctx_id, &ctx, plan.engine);
+    st.ctx(open_id, ctx_id)?;
+    super::exec::admit(eng, key, uid).map_err(|e| why(e, "exec: too many contexts", ctx_id as u64))?;
     let seq = SUBMITTED[eng].fetch_add(1, Ordering::AcqRel) + 1;
     let fence = fence_id(eng, seq);
     let start = batch_off + plan.batch_start as u64;
-    let key = lrc_key(st.open(open_id)?.gen, ctx_id, &ctx, plan.engine);
     let out = {
         let State { vms, fake_regs, .. } = &mut *st;
         let vm = vms.get(&ctx.vm).ok_or(ENOENT)?;
