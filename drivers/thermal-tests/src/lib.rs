@@ -1,5 +1,5 @@
-//! Host tests of the temperature logic, included verbatim from the kernel source: the tests are in those files, and the
-//! `drivers` crate itself has no host build that could run them.
+//! Host tests of the temperature logic, included verbatim from the kernel source: the tests are in those files, and most
+//! of them are behind features of the `drivers` crate.
 #![cfg(test)]
 #![allow(dead_code)]
 extern crate alloc;
