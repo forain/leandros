@@ -34,9 +34,11 @@ pub const NET_UDP: usize = 12;
 pub const F2FS_WB: usize = 13;
 /// Block write batch (`drivers::batch`): one of its tables cannot grow.
 pub const BLK_BATCH: usize = 14;
-pub const NSITES: usize = 15;
+/// Descriptor tables: a chunk or the list of chunks, the lists fork and unshare make of a table, and the socket and epoll tables.
+pub const FDTAB: usize = 15;
+pub const NSITES: usize = 16;
 const NAMES: [&[u8]; NSITES] = [b"pagevec", b"fork", b"written", b"split", b"bounce", b"heap", b"f2fstail", b"f2fstailio",
-                                b"faultwin", b"epoll", b"epollkids", b"netlisten", b"netudp", b"f2fswb", b"blkbatch"];
+                                b"faultwin", b"epoll", b"epollkids", b"netlisten", b"netudp", b"f2fswb", b"blkbatch", b"fdtab"];
 /// The sites that count and fail when no site is named: the mm allocations. The others are armed by name only.
 pub const ALL: usize = (1 << F2FS_TAIL) - 1;
 

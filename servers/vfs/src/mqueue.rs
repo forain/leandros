@@ -109,12 +109,12 @@ fn install_fd(pid: u32, slot: usize, oflag: u32) -> isize {
     MQS.lock()[slot].as_mut().unwrap().refs += 1;
     let stored = (oflag & (O_NONBLOCK | O_CLOEXEC)) | (oflag & O_ACCMODE);
     let mut tbls = TblSlot::new();
-    let fd = match get_or_create(pid, &mut tbls).and_then(|t| t.alloc_fd().map(|f| (t, f))) {
-        Some((tbl, fd)) => {
+    let fd = match get_or_create(pid, &mut tbls).ok_or(-23).and_then(|t| match t.alloc_fd() { Some(f) => Ok((t, f)), None => Err(t.no_fd) }) {
+        Ok((tbl, fd)) => {
             tbl.fds.set(fd, FdEntry { kind: VnodeKind::Mq { slot }, flags: stored, in_use: true, ofd: ofd::alloc() });
             fd
         }
-        None => { drop(tbls); ref_dec(slot, pid); return -24; } // EMFILE
+        Err(e) => { drop(tbls); ref_dec(slot, pid); return e as isize; } // EMFILE, ENOMEM
     };
     fd as isize
 }

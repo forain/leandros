@@ -475,6 +475,7 @@ pub(super) fn sendmsg(pid: u32, fd: usize, e: SockEntry, msghdr_ptr: usize, syn:
         if len > 0 && !ucopy_in(&mut data[at..], base) { return err_reply(-14); }
     }
     let mut batch: Vec<XferFd> = Vec::new();
+    if batch.try_reserve_exact(nfd).is_err() { return err_reply(-12); }
     for i in 0..nfd {
         match xfer_export(pid, fd_nums[i] as usize) {
             Some(tf) => batch.push(tf),
@@ -513,6 +514,7 @@ pub(super) fn recvmsg(pid: u32, e: &SockEntry, sid: u64, msghdr_ptr: usize, syn:
                       flags: usize) -> Message {
     let peek = flags & MSG_PEEK != 0;
     let mut iovs: Vec<(usize, usize)> = Vec::new();
+    if iovs.try_reserve_exact(iovcnt.min(UIO_MAXIOV)).is_err() { return err_reply(-12); }
     for i in 0..iovcnt.min(UIO_MAXIOV) {
         let iov = iov_ptr + i * 16;
         let (Some(b), Some(l)) = (sched::uaccess::read_user::<usize>(iov),
