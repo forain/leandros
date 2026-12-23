@@ -367,7 +367,7 @@ mod syms {
     use super::imp::*;
     use kmod_abi::KSym;
     macro_rules! ks { ($n:literal, $f:ident) => { KSym { name: concat!($n, "\0").as_ptr(), addr: $f as *const () } }; }
-    #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_ANY: [KSym; 30] = [
+    #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_ANY: [KSym; 31] = [
         ks!("kapi_kvm_register", kapi_kvm_register),
         ks!("kapi_kvm_hook", kapi_kvm_hook),
         ks!("kapi_kvm_tgid_of", kapi_kvm_tgid_of),

@@ -4923,7 +4923,7 @@ unsafe fn range_moves() -> bool {
             for &c in if k == 0 { &b"/smaps\0"[..] } else { &b"/status\0"[..] } { path[n] = c; n += 1; }
             let mut buf = [0u8; 4096];
             loop {
-                let fd = open(path.as_ptr(), 0);
+                let fd = open(path.as_ptr(), 0, 0);
                 if fd < 0 { exit(0); }
                 while read(fd, buf.as_mut_ptr(), buf.len()) > 0 {}
                 close(fd);
