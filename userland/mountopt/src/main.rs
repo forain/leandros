@@ -937,6 +937,18 @@ fn by_link_rights(t: &mut T) {
     let w = [en(unsafe { chmod(l.as_ptr(), 0o604) }), en(unsafe { truncate(l.as_ptr(), 2) }), en(unsafe { utimensat(-100, l.as_ptr(), [1i64, 0, 1, 0].as_ptr(), 0) })];
     let m = fs::metadata(&f).map(|m| (m.mode() & 0o7777, m.len(), m.mtime())).ok();
     t.check("mo_link_o_path", p >= 0 && w == [0; 3] && m == Some((0o604, 2, 1)), (p, w, m));
+    // The calls that work on an open file do not take it. (Without the C library, which goes on by the link.)
+    // fchmod, fchown, utimensat, fsetxattr, fgetxattr, flistxattr, fremovexattr, fsync, flock; fchownat with AT_EMPTY_PATH does.
+    let nr: [c_long; 10] = if cfg!(target_arch = "x86_64") { [91, 93, 280, 190, 193, 196, 199, 74, 73, 260] } else { [52, 55, 88, 7, 10, 13, 16, 82, 32, 54] };
+    let (x, none, id) = (cs("user.mo"), std::ptr::null::<c_char>(), -1 as c_long);
+    let r = unsafe { [
+        syscall(nr[0], p, 0o600 as c_long), syscall(nr[1], p, id, id), syscall(nr[2], p, none, none, 0 as c_long), syscall(nr[3], p, x.as_ptr(), x.as_ptr(), 1 as c_long, 0 as c_long),
+        syscall(nr[4], p, x.as_ptr(), none, 0 as c_long), syscall(nr[5], p, none, 0 as c_long), syscall(nr[6], p, x.as_ptr()), syscall(nr[7], p), syscall(nr[8], p, 1 as c_long),
+    ] };
+    let last = errno_of(std::io::Error::last_os_error());
+    let by = en(unsafe { syscall(nr[9], p, c"".as_ptr(), id, id, 0x1000 as c_long) } as c_int);
+    let kept = fs::metadata(&f).map(|m| m.mode() & 0o7777).ok();
+    t.check("mo_o_path_refused", r == [-1; 9] && last == 9 && by == 0 && kept == Some(0o604), (r, last, by, kept));
     unsafe { close(p); }
     // A read-only mount refuses, whatever the file system allows.
     let (n, v) = (cs("user.mo"), b"1");
