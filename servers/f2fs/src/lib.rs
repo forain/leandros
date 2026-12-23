@@ -3226,23 +3226,14 @@ fn pc_write_through(port: u32, ino: u32, pos: u64, src: *const u8, done: usize,
     if done == 0 { return; }
     let key = page_cache_key(port, ino);
     if pos > old_size { mm::pagecache::extend(key, old_size, pos); }
-    let mut pins: alloc::vec::Vec<mm::pagecache::Pinned> = alloc::vec::Vec::new();
-    mm::pagecache::wt_pin(key, pos, done, &mut pins);
-    let ps = BLOCK_SIZE as u64;
-    for p in pins.iter() {
-        let pstart = p.pgoff * ps;
-        let lo = pos.max(pstart);
-        let hi = (pos + done as u64).min(pstart + ps);
-        if hi <= lo { continue; }
-        let d = (mm::phys_to_virt(p.phys) + (lo - pstart) as usize) as *mut u8;
-        let s = unsafe { src.add((lo - pos) as usize) };
+    mm::pagecache::wt_update(key, pos, done, |at, d, n| {
+        let s = unsafe { src.add(at) };
         // A write-back of this very frame (`pc_writeback_page`): nothing to copy.
-        if s as usize == d as usize { continue; }
+        if s as usize == d as usize { return; }
         // The filesystem copied the same bytes from `src` a moment ago; a
         // fault now leaves the page as it was (the caller gets its count).
-        let _ = unsafe { sched::uaccess::copy_raw(d, s, (hi - lo) as usize) };
-    }
-    mm::pagecache::wt_done(pos, done, &pins);
+        let _ = unsafe { sched::uaccess::copy_raw(d, s, n) };
+    });
     if new_size != old_size { mm::pagecache::note_size(key, new_size); }
 }
 
@@ -7980,7 +7971,7 @@ fn handle_fallocate(ms: &mut MountState, file_id: u64, mode: u64, offset: u64, l
         for &(a, b) in edges.iter() {
             let b = b.min(old_size);
             if b <= a { continue; }
-            // The cached bytes of the edge pages (`wt_pin` skips pages not cached).
+            // The cached bytes of the edge pages (`wt_update` skips pages not cached).
             pc_write_through(ms.port, ino, a, zeros.as_ptr(), (b - a) as usize, old_size, old_size);
         }
         if new_size != old_size {

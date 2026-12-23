@@ -454,7 +454,8 @@ impl MemFs {
     /// Nor is a page of the source brought in under that lock (it may be a mapped file whose filesystem sleeps): when
     /// `write_once` stops at an absent page, the next bytes go through a buffer on the stack, filled with no lock held.
     /// That is always progress, however often the page leaves again. The callers prefault the source, so it is rare; only
-    /// then can another write of the file come in between.
+    /// then can another write of the file come in between. The same holds for a page that another task is filling and does
+    /// not finish at once (EAGAIN of `write_once`): the wait for it is here, with no lock held.
     fn write_at(&self, ino: Ino, off: u64, src: *const u8, len: usize, cx: &Cx, append: bool) -> R<(usize, u64)> {
         let mut w = fscore::kstore::OomWait::new();
         let mut done = 0usize;
@@ -466,6 +467,7 @@ impl MemFs {
             let (n, want) = match self.write_once(ino, at, unsafe { src.add(done) }, len - done, cx, append) {
                 Ok((n, o, want)) => { at = o + n as u64; done += n; (n, want) }
                 Err(e) if e == ENOMEM && done == 0 && w.again() => continue,
+                Err(e) if e == EAGAIN && !KSTORE.fatal() => { KSTORE.wait(); continue; }
                 Err(e) if e == EFAULT => (0, 1),
                 Err(e) => return if done > 0 { ret(done, at) } else { Err(e) },
             };
@@ -479,6 +481,7 @@ impl MemFs {
                 match self.write_once(ino, at, p, k, cx, append) {
                     Ok((n, o, _)) => { at = o + n as u64; done += n; if n < k || done == len { return ret(done, at); } break; }
                     Err(e) if e == ENOMEM && done == 0 && w.again() => {}
+                    Err(e) if e == EAGAIN && !KSTORE.fatal() => KSTORE.wait(),
                     Err(e) => return if done > 0 { ret(done, at) } else { Err(e) },
                 }
             }
@@ -546,8 +549,19 @@ impl MemFs {
     }
 
     /// Drop the whole pages of `[off, off+len)` (and zero the partial edges that hold data). The
-    /// caller (the kernel) drops the range from every mapping afterwards.
+    /// caller (the kernel) drops the range from every mapping afterwards. Waits as `write_at` does: with no lock held,
+    /// then from the start (what was zeroed already stays zero).
     fn punch(&self, ino: Ino, off: u64, len: u64) -> R<()> {
+        let mut w = fscore::kstore::OomWait::new();
+        loop {
+            match self.punch_once(ino, off, len) {
+                Err(e) if e == EAGAIN && !KSTORE.fatal() => KSTORE.wait(),
+                Err(e) if e == ENOMEM && w.again() => {}
+                r => return r,
+            }
+        }
+    }
+    fn punch_once(&self, ino: Ino, off: u64, len: u64) -> R<()> {
         let io = self.io_of(ino)?;
         let _io = io.write();
         let end = off.saturating_add(len);
@@ -575,7 +589,8 @@ impl MemFs {
             while done < l {
                 let n = (l - done).min(4096);
                 let r = filemap::write(&fm, ino, &cx, size, o + done, zeros.as_ptr(), n as usize);
-                if r <= 0 { break; }
+                if r < 0 { return Err(Errno((-r) as i32)); }
+                if r == 0 { return Err(EIO); }
                 done += r as u64;
             }
         }

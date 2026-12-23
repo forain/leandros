@@ -655,6 +655,48 @@ unsafe fn write_absent_source() {
     umnt(M2);
 }
 
+/// A write that waits for a page someone else fills holds no lock and dies when it is killed (`mm.failinj=1`: every page
+/// the child wants is busy, for as long as it lives). It used to sleep under the inode's spin lock, then fail with EIO.
+unsafe fn write_busy_page() {
+    let inj = openp(b"/proc/sys/vm/failnth\0", 1, 0);
+    if inj < 0 { skip(b"busy_page"); return; }
+    if !fresh(b"\0") { closef(inj); verdict(b"busy_page_mount", false); return; }
+    let fd = openp(b"/tmp/memfsmnt2/b\0", O_CREAT | O_RDWR, 0o644);
+    let f2 = openp(b"/tmp/memfsmnt2/p\0", O_CREAT | O_RDWR, 0o644);
+    // Two whole pages allocated and not cached: the edges of a punch have to be written.
+    let child = |punch: bool| -> i32 {
+        let pid = fork();
+        if pid == 0 {
+            if syscall3(WRITE, inj as usize, b"1+ pgbusy".as_ptr() as usize, 9) != 9 { exit(3); }
+            let r = if punch { syscall4(FALLOCATE, f2 as usize, 3, 100, 200) } else { pwr(fd, b"child", 0) };
+            exit(if r < 0 { 4 } else { 0 });
+        }
+        pid
+    };
+    let nap = || { let ts = [0i64, 200_000_000]; syscall3(leandros_libc::syscall::nr::NANOSLEEP, ts.as_ptr() as usize, 0, 0); };
+    let end = |pid: i32| -> bool {
+        let mut st = 0i32;
+        let still = wait4(pid, &mut st, 1, core::ptr::null_mut()) == 0;
+        syscall3(leandros_libc::syscall::nr::KILL, pid as usize, 9, 0);
+        if still { sig_of(waitst(pid)) == 9 } else { note(b"child ended", st as i64); false }
+    };
+    let pid = child(false);
+    nap();
+    let mut b = [0u8; 6];
+    let w = pwr(fd, b"parent", 0);
+    let r = prd(fd, &mut b, 0);
+    verdict(b"busy_page_lock_free", w == 6 && r == 6 && &b == b"parent");
+    verdict(b"busy_page_killed", end(pid));
+    verdict(b"busy_page_alloc", syscall4(FALLOCATE, f2 as usize, 0, 0, 8192) == 0);
+    let pid = child(true);
+    nap();
+    verdict(b"busy_punch_lock_free", pwr(f2, b"x", 5000) == 1);
+    verdict(b"busy_punch_killed", end(pid));
+    syscall3(WRITE, inj as usize, b"0".as_ptr() as usize, 1);
+    closef(inj); closef(fd); closef(f2);
+    verdict(b"busy_page_umount", umnt(M2) == 0);
+}
+
 unsafe fn setgid_strip() {
     if !fresh(b"\0") { verdict(b"setgid_mount", false); return; }
     mkdir(b"/tmp/memfsmnt2/sg\0", 0o777);
@@ -846,7 +888,7 @@ pub unsafe extern "C" fn main(argc: i32, _argv: *const *const u8, _envp: *const 
         many_files(); rename_special();
         big_file(); xattrs(); acl_inherit();
         size_enospc(); nr_inodes(); options(); punch_frees();
-        symlink_exchange(); mmap_charge(); seek_after_mmap(); truncate_race(); write_absent_source(); setgid_strip(); xattr_budget();
+        symlink_exchange(); mmap_charge(); seek_after_mmap(); truncate_race(); write_absent_source(); write_busy_page(); setgid_strip(); xattr_budget();
         umount_pins(); umount_lazy(); remount_ro(); remount_size(); nodev_open(); punch_mapped();
     } else {
         for n in [&b"many_files"[..], b"rename_exchange_whiteout", b"big_file", b"xattrs", b"acl_inherit", b"size_enospc", b"nr_inodes", b"options", b"punch_frees"] { skip(n); }

@@ -85,7 +85,7 @@ into the array at enable time. Pins stay in a small `PINS` map (the pin also hol
 so `sharers`, `is_pinned`, `any_pinned` and the `buddy::free` pinned-frame assert keep their meaning.
 
 * `inc`/`inc_many`: `fetch_add(1, Relaxed)`. 0 -> 1 of a cache frame happens only under the CACHE lock
-  (lookup, lookup_run, pin_run, pin_page, wt_pin); eviction reads `extra == 0` under it.
+  (lookup, lookup_run, pin_run, pin_page, wt_update); eviction reads `extra == 0` under it.
 * drops (`unref_or_free`, `dec`, `unpin`): CAS loop, Release; the sole owner (count 0) does an Acquire fence
   before `buddy::free`; of N racing droppers exactly one sees 0 and frees. `buddy::free` debug-asserts the frame's
   counter is 0.
