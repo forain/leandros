@@ -353,6 +353,7 @@ def _guest():
             setattr(driver, n, p)
 
 
+driver.LOGIN_QUIET = 0.5   # the fake guest answers at once
 with contextlib.redirect_stdout(io.StringIO()), _guest() as _g:
     runtests.console_is_ours()
     _t, _lost, _r = time.time(), [], []

@@ -690,6 +690,9 @@ def _login_prompt_seen(buf: bytes) -> bool:
 _LOGIN_TAIL_RE = re.compile(r"\nLeandrOS\n\n+login: \Z")
 
 
+LOGIN_QUIET = 3.0  # a login counts as the end of a command when nothing has come after it for so many seconds
+
+
 def _at_login(buf: bytes) -> bool:
     """True iff `buf` ends at a login that nobody has answered: the session on the console is over."""
     text = _strip_ansi(_KLOG_LINE_RE.sub(b"", buf[-4096:])).decode("utf-8", errors="replace")
@@ -2292,7 +2295,7 @@ def serial_run(command, timeout=120, echo_timeout=None, arch=None, ser=None, raw
         # The drain thread may already hold a fast command's output: count
         # from the submit, not from now.
         start = ser.submit_at
-        quiet, login = 3.0 * (wait_scale(arch) if arch else 1.0), [0, 0.0]  # bytes seen, since when no more came
+        quiet, login = LOGIN_QUIET * (wait_scale(arch) if arch else 1.0), [0, 0.0]  # bytes seen, since when no more came
 
         def over(b):
             if _lrc_find(b[start:][-65536:], "LRC", nonce) is not None:
@@ -2319,7 +2322,7 @@ def serial_run(command, timeout=120, echo_timeout=None, arch=None, ser=None, raw
             res["rc"] = int(m.group(1)) if m.group(1) else None
             res["status"] = "ok" if res["rc"] is not None else "lost"
             ser.pump(3.0 * (wait_scale(arch) if arch else 1.0),
-                     until=lambda b: _at_prompt(b[start:]))
+                     until=lambda b: _at_prompt(b[start:]) or watch_login and _at_login(b[start:]))
             return res
         if not _at_prompt(raw):
             # Still running: interrupt it so the shell is usable again, and
