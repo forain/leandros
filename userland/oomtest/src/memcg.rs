@@ -170,6 +170,35 @@ fn shared_counts() -> Result<(), String> {
     want(signaled(st) == Some(9), || format!("64 MiB shared under a limit of 32 MiB: status {st:#x}, wanted SIGKILL"))
 }
 
+/// Page tables count: one page in each of many ranges of 2 MiB costs as much again in tables.
+fn tables_count() -> Result<(), String> {
+    let g = Cg::new(ROOT, "oomt10")?;
+    let d = g.0.clone();
+    // One touched page in every 2 MiB of `n` such ranges.
+    let sparse = |n: usize| {
+        let p = unsafe { mmap(std::ptr::null_mut(), n << 21, 3, 0x4022, -1, 0) }; // MAP_NORESERVE
+        if p as isize == -1 { unsafe { _exit(20) } }
+        for i in 0..n { unsafe { p.add(i << 21).write_volatile(1); } }
+        p
+    };
+    let st = reap(g.child(|| {
+        let was = stat(&d, "pagetables");
+        if was < 0 { return 1; }
+        let p = sparse(1024);
+        if stat(&d, "pagetables") - was < 4 * M - (64 << 10) { return 2; }
+        unsafe { munmap(p, 1024 << 21); }
+        if stat(&d, "pagetables") - was > M { return 3; }
+        0
+    }));
+    want(st == 0, || format!("status {st:#x} (1: no pagetables in memory.stat, 2: the tables of 1024 ranges are not in it, 3: they stay after munmap)"))?;
+    let left = g.settled(0);
+    want(left == 0, || format!("{left} bytes charged after exit"))?;
+    // 12 MiB of pages and 12 MiB of tables.
+    put(&g.f("memory.max"), "18M")?;
+    let st = reap(g.child(|| { sparse(3072); 0 }));
+    want(signaled(st) == Some(9), || format!("page tables over the limit: status {st:#x}, wanted SIGKILL"))
+}
+
 /// The page cache counts, and makes room when the limit is reached: nobody is ended for it.
 fn cache_makes_room() -> Result<(), String> {
     const FILE: &str = "/root/oommemcg.bin";
@@ -308,7 +337,7 @@ pub fn run() -> u32 {
     }
     let mut bad = 0;
     for (name, f) in [("memcg_counts", counts as fn() -> Result<(), String>), ("memcg_limit_kills", limit_kills), ("memcg_parent_limit", parent_limit),
-                      ("memcg_shared", shared_counts), ("memcg_cache", cache_makes_room), ("memcg_writer", writer_waits), ("memcg_moved", moved), ("memcg_group", group), ("memcg_removed", removed), ("memcg_removal_cut", removal_cut)] {
+                      ("memcg_shared", shared_counts), ("memcg_cache", cache_makes_room), ("memcg_writer", writer_waits), ("memcg_tables", tables_count), ("memcg_moved", moved), ("memcg_group", group), ("memcg_removed", removed), ("memcg_removal_cut", removal_cut)] {
         bad += match f() { Ok(()) => crate::pass(name, String::new()), Err(e) => crate::fail(name, e) };
     }
     bad

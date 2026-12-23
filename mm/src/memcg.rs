@@ -2,7 +2,7 @@
 //! page was allocated for, and how much each holds. Off unless booted with `memcg=1`.
 //!
 //! Charged are the pages that page faults and populated mappings give a process (anonymous memory and copies of private
-//! pages), shared memory (tmpfs, memfd, shared anonymous and System V) and the page cache, once, to the cgroup of the task that
+//! pages), shared memory (tmpfs, memfd, shared anonymous and System V), the page cache and page tables, once, to the cgroup of the task that
 //! allocated them, until they are freed; moving the process moves no charge, as in Linux. What kind of page it is goes to
 //! `memory.stat`. At the limit clean cache pages of the cgroup go first, then changed ones are written back, then the OOM killer
 //! runs. Not charged: socket buffers (`net.maxmem_mb` limits those of the whole machine), kernel stacks and other kernel memory.
@@ -19,7 +19,9 @@ pub const NODES: usize = 1024;
 pub const ANON: usize = 0;
 pub const FILE: usize = 1;
 pub const SHMEM: usize = 2;
-pub const KINDS: usize = 3;
+/// Page tables of a process, its root included.
+pub const TABLE: usize = 3;
+pub const KINDS: usize = 4;
 const KIND_SHIFT: u32 = 10;
 const _: () = assert!(NODES == 1 << KIND_SHIFT);
 fn cg_of(tag: u16) -> usize { tag as usize % NODES }
@@ -121,6 +123,14 @@ pub fn alloc(order: usize, get: impl FnOnce() -> Option<usize>) -> Option<usize>
 pub fn alloc_kind(kind: usize, order: usize, get: impl FnOnce() -> Option<usize>) -> Option<usize> {
     if !on() { return get(); }
     alloc_charged(kind, order, get)
+}
+
+/// A page for a page table; one of a process (`user`) is charged. Refused like any page: the fault or call that needed it fails.
+#[inline]
+#[track_caller]
+pub fn alloc_table(user: bool) -> Option<usize> {
+    if !user || !on() { return buddy::alloc_user(0); }
+    alloc_charged(TABLE, 0, || buddy::alloc_user(0))
 }
 
 fn hooks() -> Option<&'static Hooks> {

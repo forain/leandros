@@ -114,13 +114,14 @@ pub unsafe fn map_4k(pgd_phys: *mut u64, virt: usize, phys: usize, flags: PageDe
 #[inline(always)]
 unsafe fn leaf_table(pgd_phys: *mut u64, virt: usize) -> Ensure {
     let mut t = mm::phys_to_virt(pgd_phys as usize) as *mut u64;
+    let user = virt < mm::vmm::USER_VA_END;
     for sh in [39usize, 30] {
-        t = match ensure_table(t, (virt >> sh) & 0x1FF) {
+        t = match ensure_table(t, (virt >> sh) & 0x1FF, user) {
             Ensure::Table(p) => mm::phys_to_virt(p as usize) as *mut u64,
             other => return other,
         };
     }
-    ensure_table(t, (virt >> 21) & 0x1FF)
+    ensure_table(t, (virt >> 21) & 0x1FF, user)
 }
 
 /// Unmap a single 4 KiB page and invalidate its TLB entry.
@@ -162,7 +163,8 @@ enum Ensure {
 }
 
 /// Resolve `parent[idx]` to its next-level table, allocating one if absent.
-unsafe fn ensure_table(parent: *mut u64, idx: usize) -> Ensure {
+/// `user`: a table of a process, charged to its cgroup.
+unsafe fn ensure_table(parent: *mut u64, idx: usize, user: bool) -> Ensure {
     use core::sync::atomic::{AtomicU64, Ordering};
     let slot = AtomicU64::from_ptr(parent.add(idx));
     let mut new_phys: Option<usize> = None;
@@ -182,7 +184,7 @@ unsafe fn ensure_table(parent: *mut u64, idx: usize) -> Ensure {
         let table_phys = match new_phys {
             Some(p) => p,
             None => {
-                let p = match mm::buddy::alloc_user(0) {
+                let p = match mm::memcg::alloc_table(user) {
                     Some(p) => p,
                     None => return Ensure::Oom,
                 };
@@ -632,7 +634,7 @@ pub unsafe extern "C" fn arch_user_reserved_range(_i: usize, _out: *mut usize) -
 /// Called by `sched::spawn_user` via an `extern "C"` declaration.
 #[no_mangle]
 pub unsafe extern "C" fn arch_alloc_page_table_root() -> usize {
-    match mm::buddy::alloc_user(0) {
+    match mm::memcg::alloc_table(true) {
         Some(phys) => {
             let virt = mm::phys_to_virt(phys) as *mut u8;
             virt.write_bytes(0, mm::buddy::PAGE_SIZE);
