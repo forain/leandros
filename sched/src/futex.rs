@@ -686,7 +686,7 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
             if !handing { super::register_poll_deadline(dl); }
         }
 
-        let (was_woken, ho, signalled, pi_now) = loop {
+        let (was_woken, ho, signalled, pi_now, goes_on) = loop {
 
         // Yield to scheduler.  A wake racing with this switch only makes the
         // task Ready again; the scheduler's on_cpu claim keeps other CPUs from
@@ -713,7 +713,7 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
             if tidy && ho == 0 {
                 end_wait(&mut tbl, idx, pid, true);
                 crate::playstat::FWAIT_TIDY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                break (true, 0, false, pi_now);
+                break (true, 0, false, pi_now, true);
             }
             let mut rq = RUN_QUEUE.lock();
             if claimed && ho == 1 {
@@ -730,20 +730,27 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
                 drop(tbl);
                 continue; // back to the switch at the top of this loop
             }
-            end_wait(&mut tbl, idx, pid, claimed);
             if let Some(t) = rq.find_pid_mut(pid) {
                 t.blocked_futex = 0;
                 t.poll_deadline = u64::MAX;
                 t.rt_wait = 0;
             }
             let signalled = !claimed && super::signal::has_deliverable_signal_locked(&rq, pid);
-            break (claimed, ho, signalled, pi_now);
+            // One that was moved to a lock word and then released by neither a wake, a signal nor its deadline: it asks for the
+            // lock now, and stays in the queue for that like one that was woken.
+            let goes_on = claimed || (pi_now == PI_REQUEUED && !signalled && {
+                let end = match rt { Some(r) => Some(super::realtime_to_monotonic_ns(r).max(1)), None => deadline };
+                end.is_none_or(|e| super::monotonic_ns() < e)
+            });
+            end_wait(&mut tbl, idx, pid, goes_on);
+            break (claimed, ho, signalled, pi_now, goes_on);
         }
         };
 
         // A wake was delivered to us — never report it as a timeout or an
         // interruption, however late this task was rescheduled.
         if was_woken { return claimed_result(ho, pi_now); }
+        if goes_on { return FUTEX_REQUEUED; }
 
         // No wake claimed this waiter: a timed one whose deadline has passed
         // reports ETIMEDOUT, one released with a deliverable signal is
@@ -757,7 +764,8 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
         if let Some(dl) = deadline {
             if super::monotonic_ns() >= dl { return -110; } // ETIMEDOUT
         }
-        // Moved to the lock word: the first futex is no longer ours to wait on.
+        // Moved to the lock word: the first futex is no longer ours to wait on. (Without a signal: the wall clock was set back
+        // since the look above. The slot is gone, and the lock is asked for all the same.)
         if pi_now == PI_REQUEUED { return if signalled { -11 } else { FUTEX_REQUEUED }; }
         if signalled { return FUTEX_INTERRUPTED; }
     } }
@@ -904,11 +912,11 @@ fn clear_slot(tbl: &mut FutexTable, idx: usize, pid: u32) {
 /// The wait of task `pid` in slot `idx` is over. A locker of a PI lock keeps the
 /// slot, claimed, while it looks at the word again: until it has the lock or gives
 /// up, a dead owner's lock is being passed on, and [`futex_pi_queued`] must say so.
-/// [`futex_pi_leave`] frees it, or the next wait. `claimed`: a wake ended the wait;
-/// only then does a requeued waiter go on to lock.
-fn end_wait(tbl: &mut FutexTable, idx: usize, pid: u32, claimed: bool) {
+/// [`futex_pi_leave`] frees it, or the next wait. `goes_on`: a requeued waiter goes on
+/// to lock: a wake ended its wait, or nothing that gives it a reason to give up.
+fn end_wait(tbl: &mut FutexTable, idx: usize, pid: u32, goes_on: bool) {
     let Some(w) = tbl.slot[idx].as_mut().filter(|w| w.pid == pid) else { return };
-    if w.pi == PI_LOCKER || (w.pi == PI_REQUEUED && claimed && w.handoff == 0) { w.woken = true; } else { tbl.free(idx); }
+    if w.pi == PI_LOCKER || (w.pi == PI_REQUEUED && goes_on && w.handoff == 0) { w.woken = true; } else { tbl.free(idx); }
 }
 
 /// The caller's FUTEX_LOCK_PI on `uaddr`, which has waited, ends: free the slot it

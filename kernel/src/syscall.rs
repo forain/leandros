@@ -7117,16 +7117,23 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
 
 /// Make the owner of the PI lock word at `uaddr` unlock through the kernel.
 /// `Ok(false)`: nobody owns it. ESRCH if the owner's TID names no task, EAGAIN if
-/// the word kept changing.
-fn futex_pi_mark(uaddr: usize) -> Result<bool, isize> {
+/// the word kept changing. `heirs` (is the futex private?): a dead owner whose lock
+/// somebody waits for is no error, for one of those takes the lock.
+fn futex_pi_mark(uaddr: usize, heirs: Option<bool>) -> Result<bool, isize> {
     for _ in 0..128 {
         let w = ua::load_user_u32(uaddr).ok_or(-14isize)?;
         let owner = w & FUTEX_TID_MASK;
         if owner == 0 { return Ok(false); }
         if !sched::futex_owner_alive(sched::pidns::from_cur(owner)?) {
             // As in futex_lock_pi: only if the word still names it, and marked.
-            if ua::cmpxchg_user_u32(uaddr, w, w | FUTEX_WAITERS).ok_or(-14isize)? == w { return Err(-3); }
-            continue;
+            let marked = w | FUTEX_WAITERS;
+            if ua::cmpxchg_user_u32(uaddr, w, marked).ok_or(-14isize)? != w { continue; }
+            if let Some(private) = heirs {
+                if sched::futex_pi_queued(uaddr, private, 0) { return Ok(true); }
+                // The last of them may have got the lock since the exchange, and left the queue after that.
+                if ua::load_user_u32(uaddr).ok_or(-14isize)? != marked { continue; }
+            }
+            return Err(-3);
         }
         if w & FUTEX_WAITERS != 0 { return Ok(true); }
         if ua::cmpxchg_user_u32(uaddr, w, w | FUTEX_WAITERS).ok_or(-14isize)? == w { return Ok(true); }
@@ -7151,12 +7158,13 @@ fn futex_cmp_requeue_pi(uaddr: usize, uaddr2: usize, nr_requeue: u32, cmp: u32, 
     }
     if !sched::futex_has_waiters(uaddr, private, 0) { return 0; }
     // Errors of the lock word are reported before anybody is moved.
-    if let Err(e) = futex_pi_mark(uaddr2) { return e; }
+    if let Err(e) = futex_pi_mark(uaddr2, Some(private)) { return e; }
     // A kill between the move and the wake would leave the others asleep.
     sched::ksync::must_finish_begin();
     let (moved, err) = sched::futex_requeue_pi(uaddr, uaddr2, nr_requeue.saturating_add(1), private);
     if moved > 0 {
-        let wake = match futex_pi_mark(uaddr2) {
+        // Those that were moved are in the queue now: with a dead owner they have to be told.
+        let wake = match futex_pi_mark(uaddr2, None) {
             Ok(true)  => 0,
             Ok(false) => 1,
             // Each of them gets the error from its own attempt to lock.
