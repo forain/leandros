@@ -83,14 +83,14 @@ def main():
         srv6 = _S6(("::", 0), _H)
         port6 = srv6.server_address[1]
         threading.Thread(target=srv6.serve_forever, daemon=True).start()
-    except OSError:
-        srv6, port6 = None, 0
+    except OSError as e:
+        srv6, port6, why6 = None, 0, e
     try:
         dsrv6 = _D6(("::", 0), _Dh)
         dport6 = dsrv6.server_address[1]
         threading.Thread(target=dsrv6.serve_forever, daemon=True).start()
-    except OSError:
-        dport6 = 0
+    except OSError as e:
+        dport6, dwhy6 = 0, e
     res = []
 
     def run(cmd, timeout=240):
@@ -141,7 +141,7 @@ def main():
         if rc == 0 and "Address" in out:
             check("podman_dns", True)
         else:
-            print(f"podman_dns: SKIP rc={rc} " + out.strip()[-120:].replace("\n", " | "))
+            print(f"podman_dns: SKIP nslookup of example.com got no answer, rc={rc} " + out.strip()[-120:].replace("\n", " | "))
 
         # L0 (podl0) REFUTED: podman 5.8.9 rejects `--network=pasta` as root ("pasta networking is
         # only supported for rootless mode or when inside a nested userns"), a podman-side gate.
@@ -288,21 +288,25 @@ def main():
             print("podman_v6_ping_diag4: " + dg.strip().replace("\n", " | "), flush=True)
             print("podman_v6_ping_diag3: " + dg.strip().replace("\n", " | ")[-300:], flush=True)
         # UDP through NAT66 to a server of this test: needs no resolver of the machine that runs the VM.
-        if dport6 and v6ok:
+        if v6ok and not dport6:
+            print(f"podman_v6_udp: SKIP the DNS server of the test did not start: {dwhy6}")
+        elif v6ok:
             rc, out = run_whole(f"podman run --rm --network pb6 {IMG} sh -c 'sleep 2; nslookup -type=AAAA example.com [{gw6}]:{dport6}'")
             check6("podman_v6_udp", rc == 0 and DNS6_ANSWER in out, f"rc={rc} " + out.strip()[-160:].replace("\n", " | "))
         # slirp's DNS address leads to an IPv6 resolver of that machine. If it has none, the same question from the host
-        # namespace gets no answer either, and there is nothing to test.
+        # namespace gets no answer either, and there is nothing to test, as long as podman_v6_udp has tested UDP.
         rc, out = run_whole(f"podman run --rm --network pb6 {IMG} sh -c 'sleep 2; nslookup -type=AAAA example.com {dns6}'")
         dns_ok = rc == 0 and re.search(r"Address.*:.*:", out) is not None
         rc2 = 0
-        if not dns_ok:
+        if not dns_ok and dport6 and v6ok:
             rc2, _ = run_whole(f"podman run --rm --network=host {IMG} nslookup -type=AAAA example.com {dns6}")
         if rc2 != 0:
             print(f"podman_v6_dns_udp: SKIP {dns6} does not answer the host namespace either")
         else:
             check6("podman_v6_dns_udp", dns_ok, f"rc={rc} " + out.strip()[-160:].replace("\n", " | "))
-        if port6 and v6ok:
+        if v6ok and not port6:
+            print(f"podman_v6_tcp: SKIP the HTTP server of the test did not start: {why6}")
+        elif v6ok:
             rc, out = run(f"podman run --rm --network pb6 {IMG} sh -c 'sleep 2; wget -T 10 -qO- http://[{gw6}]:{port6}/ | grep -q hello-from-host-podbridge' 2>&1")
             check6("podman_v6_tcp", rc == 0, f"rc={rc} " + out.strip()[-160:].replace("\n", " | "))
         rc, out = run_whole(f"podman run --rm --network pb6 --cap-add=NET_RAW {IMG} sh -c 'sleep 2; traceroute6 -n -m 1 -q 1 -w 4 2001:4860:4860::8888'")
