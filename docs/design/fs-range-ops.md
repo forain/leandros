@@ -73,6 +73,7 @@ itself (its fallocate handler checks the bits), tmpfs has none.
 Tests: vfstest (`fallocate_*`, `falloc_*`, `cfr_*`, `seek_data_hole`, `chattr_immutable`,
 `chattr_append`, `fiemap_count_cap`, `seek_sparse_1t`). Crash: `f2fscrash` (Z ops).
 Tests also: vfstest `falloc_reserve_f2fs`; f2fsorphantest phase 5 (`f2fstest fallocdur_write/verify`, power cut after fsync).
-Not done: unaligned punches / indirect-node files in `f2fscrash`, tests for inline-data inodes and
-`NEW_ADDR` slots (only Linux-formatted images contain them), `fsck.f2fs` interop of punched files,
+`f2fscrash` also reserves half of the punched ranges again (`NEW_ADDR` slots at any crash point) and keeps one of its
+rewritten files behind a hole below an indirect node; with `--linux` the crashed images go through `fsck.f2fs`.
+Not done: unaligned punches in `f2fscrash`, tests for inline-data inodes (only Linux-formatted images contain them),
 remap_range implementors, tmpfs chattr flags, a per-write (not per-open) immutable check.

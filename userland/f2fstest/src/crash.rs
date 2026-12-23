@@ -9,7 +9,8 @@
 //!   A k size        a<k> (append-only) is durable up to `size`
 //!   W k g b n       blocks [b, b+n) of o<k> are being rewritten with gen g
 //!   Z k g b n       ... are being punched (PUNCH_HOLE) or zeroed (ZERO_RANGE) as gen g (lane
-//!                   fsrange; an `O` line for g follows once fsynced)
+//!                   fsrange; an `O` line for g follows once fsynced); half of them are then reserved again with
+//!                   fallocate, which reads as zeros as well
 //!   O k g b n       ... and that rewrite was fsynced
 //!   N id size       new file n<id> was created, written and fsynced
 //!   U id            n<id> was unlinked (not durable)
@@ -31,6 +32,10 @@ const NA: usize = 6;
 const NO: usize = 3;
 const NR: usize = 3;
 const OBLK: u64 = 64;
+
+/// First block of the rewritten range of `o<k>`. The last file's lies behind a hole, past the inode and both direct nodes
+/// (923 + 2 * 1018 blocks at most): its blocks hang below an indirect node.
+const fn obase(k: usize) -> u64 { if k == NO - 1 { 4000 } else { 0 } }
 const MARK: u64 = 0xC0DE_0000_0000_0000;
 /// The "gen" `crashscan` reports (`SO k b ZGEN`) for a block that is all zeros: it was punched or zeroed.
 const ZGEN: u64 = 1 << 40;
@@ -124,6 +129,7 @@ pub unsafe fn crash(dir: &[u8], seed: u64, looped: bool) -> i32 {
     for k in 0..NO {
         let fd = open(path(&mut pb, dir, b"o", Some(k as u64)), O_CREAT | O_RDWR | O_TRUNC, 0o644);
         if fd < 0 { return fail(b"CRASH create"); }
+        if lseek(fd, (obase(k) * 4096) as off_t, SEEK_SET) < 0 { return fail(b"CRASH lseek"); }
         for b in 0..OBLK {
             marked(&mut buf[..4096], okey(k, 0), 0, b * 4096);
             if !write_all(fd, &buf[..4096]) { return fail(b"WRITE_FAIL"); }
@@ -176,7 +182,14 @@ pub unsafe fn crash(dir: &[u8], seed: u64, looped: bool) -> i32 {
                 line(b"Z", &[k as u64, gen, b, n]);
                 let fd = open(path(&mut pb, dir, b"o", Some(k as u64)), O_RDWR, 0);
                 if fd < 0 { return fail(b"CRASH open"); }
-                if leandros_libc::syscall::syscall4(SYS_FALLOCATE, fd as usize, mode, (b * 4096) as usize, (n * 4096) as usize) != 0 {
+                let at = ((obase(k) + b) * 4096) as usize;
+                if leandros_libc::syscall::syscall4(SYS_FALLOCATE, fd as usize, mode, at, (n * 4096) as usize) != 0 {
+                    return fail(b"FALLOC_FAIL");
+                }
+                // Half of them become a reservation, which reads as zeros too; a later rewrite allocates it. (ENOSPC on a
+                // full volume leaves the hole, or part of it reserved.)
+                if rng.below(2) == 0
+                    && leandros_libc::syscall::syscall4(SYS_FALLOCATE, fd as usize, 0, at, (n * 4096) as usize) != 0 && errno() != 28 {
                     return fail(b"FALLOC_FAIL");
                 }
                 if rng.below(10) < 6 {
@@ -205,7 +218,8 @@ pub unsafe fn crash(dir: &[u8], seed: u64, looped: bool) -> i32 {
             for q in 0..n as usize {
                 marked(&mut buf[q * 4096..(q + 1) * 4096], okey(k, gen), gen, (b + q as u64) * 4096);
             }
-            if lseek(fd, (b * 4096) as off_t, SEEK_SET) != (b * 4096) as off_t
+            let at = ((obase(k) + b) * 4096) as off_t;
+            if lseek(fd, at, SEEK_SET) != at
                 || !write_all(fd, &buf[..n as usize * 4096]) { return fail(b"WRITE_FAIL"); }
             if rng.below(10) < 6 {
                 if !fsync(fd) { out(b"FSYNC_FAIL\n"); return 3; }
@@ -270,9 +284,13 @@ pub unsafe fn crash(dir: &[u8], seed: u64, looped: bool) -> i32 {
 }
 
 /// Bytes of `p` into `buf` (whole file, up to its size); None if absent.
-unsafe fn slurp(p: *const u8, buf: &mut [u8]) -> Option<usize> {
+unsafe fn slurp(p: *const u8, buf: &mut [u8]) -> Option<usize> { slurp_at(p, 0, buf) }
+
+/// [`slurp`] from byte `at` on.
+unsafe fn slurp_at(p: *const u8, at: u64, buf: &mut [u8]) -> Option<usize> {
     let fd = open(p, O_RDONLY, 0);
     if fd < 0 { return None; }
+    if lseek(fd, at as off_t, SEEK_SET) < 0 { close(fd); return None; }
     let mut n = 0usize;
     loop {
         if n == buf.len() { break; }
@@ -328,7 +346,7 @@ pub unsafe fn crashscan(dir: &[u8]) -> i32 {
         if ok { line(b"SA", &[k as u64, off as u64]); } else { line(b"SA_BAD", &[k as u64, 0, off as u64]); }
     }
     for k in 0..NO {
-        match slurp(path(&mut pb, dir, b"o", Some(k as u64)), big) {
+        match slurp_at(path(&mut pb, dir, b"o", Some(k as u64)), obase(k) * 4096, big) {
             None => line(b"SO_MISSING", &[k as u64]),
             Some(n) => {
                 if n != (OBLK * 4096) as usize { line(b"SO_SIZE", &[k as u64, n as u64]); continue; }
