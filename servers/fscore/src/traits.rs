@@ -50,6 +50,9 @@ pub trait SuperOps {
     /// (the generic layer did `writepages`), now commit it and leave the medium clean (unmount record, log covered).
     /// The mount stays usable read-only afterwards. May sleep. Default: nothing to finish.
     fn finish(&self) -> R<()> { Ok(()) }
+    /// umount(2) with MNT_FORCE, before anything else: end every wait for a server that may never answer. What is not written
+    /// is lost. May not sleep for the server.
+    fn umount_begin(&self) {}
     /// The filesystem implements the mutating operations through the traits (`create`, `unlink`,
     /// `rename`, `setattr`, `write_file`, ...) and `fscore::serve` routes mutating requests to them
     /// (no `legacy`). Default false.

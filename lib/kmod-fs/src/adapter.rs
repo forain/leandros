@@ -250,6 +250,7 @@ impl SuperOps for ModFs {
     fn has_ioctl(&self) -> bool { self.flags & KFSI_HAS_IOCTL != 0 }
     fn has_gate(&self) -> bool { self.has_gate }
     fn shutdown(&self) { if let Some(f) = self.ops.shutdown { f(self.sb) } }
+    fn umount_begin(&self) { if let Some(f) = self.ops.umount_begin { f(self.sb) } }
     fn finish(&self) -> R<()> { match self.ops.finish { None => Ok(()), Some(f) => match f(self.sb) { 0 => Ok(()), r => Err(e(r)) } } }
     fn bind_serve(&self, serve: alloc::sync::Weak<dyn Any + Send + Sync>) {
         let mut g = BOUND.lock();

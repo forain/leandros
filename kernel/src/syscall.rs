@@ -194,6 +194,14 @@ fn exec_file_register(port: u32, file_id: u32) -> Option<usize> {
     // the same file. The open-file slot is released. The per-open table
     // below is only the fallback when the inode registry cannot take it.
     if !fscore::fast::can_exec(port) { return None; }
+    if fscore::fast::remote(port) {
+        // The image's page faults read through the very handle that exec opened and checked (Linux keeps the struct file in
+        // the VMA); it is released from a sleepable context (`drain_map_holds`), so there is no per-open fallback here.
+        let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
+        let cap = mmap_file_register(port, sb, ino)?;
+        if !mmap_file_adopt(cap, port, file_id as u64) { fscore::fast::close(port, file_id as u64); }
+        return Some(cap);
+    }
     if let Some(cap) = fscore::fast::ino_of(port, file_id as u64)
         .and_then(|(sb, ino)| mmap_file_register(port, sb, ino))
     {
@@ -223,6 +231,15 @@ fn exec_file_register(port: u32, file_id: u32) -> Option<usize> {
     let cap = mmap_file_register(port, sb, ino)?;
     fscore::fast::close(port, file_id as u64);
     Some(cap)
+}
+
+/// Can the open file `file_id` back a demand-paged executable image? On a REMOTE mount (FUSE) not when it is a DIRECT_IO file,
+/// whose reads bypass the page cache (as in `sys_mmap`), or when the mount has no open-file table.
+fn exec_lazy_ok(port: u32, file_id: u64) -> bool {
+    if !fscore::fast::can_exec(port) { return false; }
+    if !fscore::fast::remote(port) { return true; }
+    let of = fscore::fast::open_flags(port, file_id);
+    (of & fscore::OpenFlags::DIRECT_IO == 0 || of & fscore::OpenFlags::DIO_MMAP != 0) && fscore::fast::ino_of(port, file_id).is_some()
 }
 
 /// mm file-read hook.  Runs in page-fault context: everything below is a
@@ -399,6 +416,15 @@ fn mmap_file_hold(cap: usize, port: u32, file_id: u64, pid: u32, acc: u32, want_
     };
     if old != 0 { MAP_HOLD_DROP.lock().push((port, old - 1)); }
     true
+}
+
+/// Hand the open file `file_id` (read access) over to registry entry `cap` of a REMOTE mount as the handle its faults read
+/// through. False: the entry has one already, the caller closes this one.
+fn mmap_file_adopt(cap: usize, port: u32, file_id: u64) -> bool {
+    match MMAP_FILES.lock().v.get_mut(cap - MMAP_CAP_BASE) {
+        Some(Some(e)) if e.hold == 0 && e.port == port => { e.hold = file_id + 1; e.hold_w = false; true }
+        _ => false,
+    }
 }
 
 /// msync(MS_SYNC) of the shared mappings of cache key `key` on a REMOTE mount: fsync through the held handle.
@@ -7329,9 +7355,15 @@ fn read_fd_whole(fd_usize: usize) -> Option<alloc::vec::Vec<u8>> {
 fn open_interp_lazy(path: &str, pid: u32) -> Option<(usize, alloc::vec::Vec<u8>)> {
     let (fd, hdr) = open_exec_header(path, pid)?;
     let cap = match vfs::vfs_get_node_kind(pid, fd) {
-        Some(vfs::VnodeKind::MountedFile { port, file_id }) if fscore::fast::can_exec(port) =>
+        Some(vfs::VnodeKind::MountedFile { port, file_id }) if exec_lazy_ok(port, file_id as u64) =>
             fscore::fast::ino_of(port, file_id as u64)
-                .and_then(|(sb, ino)| mmap_file_register(port, sb, ino)),
+                .and_then(|(sb, ino)| mmap_file_register(port, sb, ino))
+                // A remote file's mappings need an open handle of their own.
+                .filter(|&cap| {
+                    let ok = !fscore::fast::remote(port) || mmap_file_hold(cap, port, file_id as u64, pid, 0, false);
+                    if !ok { mmap_file_ref(cap, false); }
+                    ok
+                }),
         _ => None,
     };
     let _ = sys_close(fd);
@@ -7556,8 +7588,8 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     let probe_kind = probe.as_ref().and_then(|p| vfs::vfs_get_node_kind(p.key, p.fd));
     let mounted = matches!(probe_kind, Some(vfs::VnodeKind::MountedFile { .. }));
     let tmpkind = matches!(probe_kind, Some(vfs::VnodeKind::TmpFile { .. }));
-    // A mount that cannot back a demand-paged image (FUSE) keeps its held handle for the eager read.
-    let can_lazy = match probe_kind { Some(vfs::VnodeKind::MountedFile { port, .. }) => fscore::fast::can_exec(port), _ => false };
+    // A file that cannot back a demand-paged image (FUSE with DIRECT_IO) keeps its held handle for the eager read.
+    let can_lazy = match probe_kind { Some(vfs::VnodeKind::MountedFile { port, file_id }) => exec_lazy_ok(port, file_id as u64), _ => false };
     let mut stolen_lost = false;
     let main_hdr = if mounted && can_lazy {
         probe.as_ref().and_then(|p| exec_header_held(p.key, p.fd, false, &p.buf).map(|h| (p.key, p.fd, h)))
@@ -7599,7 +7631,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         }
     }
     let lazy_hdr = exec_cap != 0 || tmp_img.is_some();
-    // Eager fallback (overlay, xfs, FUSE, devtmpfs, ...): read the image THROUGH
+    // Eager fallback (FUSE with DIRECT_IO, devtmpfs, ...): read the image THROUGH
     // the held handle, the very inode whose permissions and set-id bits were
     // checked, so a swap on the path can neither run another file nor lend it
     // set-id. Without a probe (initrd) the path is read and no set-id is given.
@@ -9111,6 +9143,48 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
     loop { let r = writev_on(fd, &vfs::FileRef::none(), iov_ptr, iovcnt); if r != FD_MOVED { return r; } }
 }
 
+/// `(major, minor)` of /dev/fuse, and the largest message a daemon can write to it.
+const FUSE_DEV: (u32, u32) = (10, 229);
+const FUSE_MSG_MAX: usize = 4 << 20;
+
+/// There is no memory for the FUSE reply of `total` bytes in this iovec array. The daemon will not send it again, so the one
+/// who asked gets ENOMEM instead of waiting for ever: the reply's header alone, with that error.
+#[cold]
+fn fuse_reply_nomem(pid: u32, fd: usize, r: &vfs::FileRef, iov_ptr: usize, total: usize) {
+    let Some([base, len]) = ua::read_user::<[usize; 2]>(iov_ptr) else { return };
+    // fuse_out_header { u32 len; i32 error; u64 unique }. Daemons send it as one piece.
+    if len < 16 || !validate_user_buf(base, 16) { return; }
+    let Some([lens, unique]) = ua::read_user::<[u64; 2]>(base) else { return };
+    if lens as u32 as usize != total || unique == 0 { return; }
+    let m = [16 | ((-12i32) as u32 as u64) << 32, unique];
+    let _ = vfs_write(pid, fd, r, 0, true, m.as_ptr() as usize, 16);
+}
+
+/// Sum of the lengths of an iovec array; None: EFAULT.
+fn iov_total(iov_ptr: usize, iovcnt: usize) -> Option<usize> {
+    let mut total = 0usize;
+    for i in 0..iovcnt { total = total.saturating_add(ua::read_user::<[usize; 2]>(iov_ptr + i * 16)?[1]); }
+    Some(total)
+}
+
+/// The `total` bytes an iovec array names (`iov_total`), in one kernel buffer.
+fn gather_iov(iov_ptr: usize, iovcnt: usize, total: usize) -> Result<Vec<u8>, isize> {
+    let mut kbuf = try_zeroed(total).ok_or(-12isize)?;
+    let mut off = 0usize;
+    for i in 0..iovcnt {
+        let [base, len] = ua::read_user::<[usize; 2]>(iov_ptr + i * 16).ok_or(-14isize)?;
+        if len == 0 { continue; }
+        // The array changed since it was added up.
+        if len > total - off { return Err(-14); }
+        if !validate_user_buf(base, len) { return Err(-14); }
+        prefault_user(base, len);
+        let to = &mut kbuf[off..off + len];
+        if !with_current_address_space(|as_| as_.read_user_buf(base, to)).unwrap_or(false) { return Err(-14); }
+        off += len;
+    }
+    Ok(kbuf)
+}
+
 /// [`sys_writev`] on the open file `r` when the call has it already.
 fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isize {
     if iovcnt == 0 { return 0; }
@@ -9146,10 +9220,23 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     // gathered iovecs as a single record (a tap frame, a datagram, a message):
     // pasta writes each tap frame as three iovecs (eth, IP, TCP header), and
     // one write per iovec delivered three runt frames.
-    if let (false, Some(tp)) = (r.is_held(), net_server::tundev::device_port()) {
-        if let Some(vfs::VnodeKind::DynamicDevice { port, open_id, .. }) = vfs::vfs_get_node_kind(pid, fd) {
-            if port == tp {
+    if !r.is_held() {
+        if let Some(vfs::VnodeKind::DynamicDevice { port, open_id, dev_id }) = vfs::vfs_get_node_kind(pid, fd) {
+            if net_server::tundev::device_port() == Some(port) {
                 return vfs_reply_val(&net_server::tundev::writev(open_id, iov_ptr, iovcnt));
+            }
+            // A reply of a FUSE daemon: header and data in one message.
+            if vfs::dynamic_device_number(port, dev_id) == Some(FUSE_DEV) {
+                let total = match iov_total(iov_ptr, iovcnt) { Some(n) => n, None => return -14 };
+                if total > FUSE_MSG_MAX { return -22; }
+                let kbuf = match gather_iov(iov_ptr, iovcnt, total) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if e == -12 { fuse_reply_nomem(pid, fd, r, iov_ptr, total); }
+                        return e;
+                    }
+                };
+                return vfs_write(pid, fd, r, 0, true, kbuf.as_ptr() as usize, total);
             }
         }
     }
@@ -9174,30 +9261,9 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     // A pipe write of at most PIPE_BUF bytes is atomic: gather it and hand the
     // ring one write, so another writer's bytes cannot land between iovecs.
     if !r.is_held() && matches!(vfs::pipe_end_of(pid, fd), Some((_, true))) {
-        let mut total = 0usize;
-        let mut ok = iovcnt <= 1024;
-        if ok {
-            for i in 0..iovcnt {
-                match ua::read_user::<[usize; 2]>(iov_ptr + i * 16) {
-                    Some([_, len]) => total = total.saturating_add(len),
-                    None => return -14,
-                }
-            }
-            ok = total > 0 && total <= vfs::PIPE_BUF;
-        }
-        if ok {
-            let Some(mut kbuf) = try_zeroed(total) else { return -12 };
-            let mut off = 0usize;
-            for i in 0..iovcnt {
-                let [base, len] = match ua::read_user::<[usize; 2]>(iov_ptr + i * 16) { Some(v) => v, None => return -14 };
-                if len == 0 { continue; }
-                if !validate_user_buf(base, len) { return -14; }
-                prefault_user(base, len);
-                let o = off;
-                let good = with_current_address_space(|as_| as_.read_user_buf(base, &mut kbuf[o..o + len])).unwrap_or(false);
-                if !good { return -14; }
-                off += len;
-            }
+        let total = match iov_total(iov_ptr, iovcnt) { Some(n) => n, None => return -14 };
+        if total > 0 && total <= vfs::PIPE_BUF {
+            let kbuf = match gather_iov(iov_ptr, iovcnt, total) { Ok(b) => b, Err(e) => return e };
             let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, kbuf.as_ptr() as u64, total as u64]);
             let now;
             let file = if r.is_none() { now = vfs::fd_ref(pid, fd); &now } else { r };
@@ -11460,7 +11526,14 @@ pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
 
 #[cfg(feature = "drv-fuse-fs")]
 pub(crate) fn mount_fuse(c: &MountCall<'_>) -> isize {
-    sys_mount_fuse(c.source, c.target.bytes(), c.fstype, c.flags, c.data, c.ex)
+    fn any_dev(_: usize) -> bool { true }
+    // `fuseblk`: the source is a block device, and the mount claims it (Linux `get_tree_bdev`).
+    let dev = if c.fstype == "fuseblk" || c.fstype.starts_with("fuseblk.") {
+        let d = match blk_mount_args(c, any_dev) { Ok((d, ..)) => d, Err(e) => return e };
+        if f2fs_server::dev_mounted(d) || f2fs_server::dev_detached(d) || crate::fstype::dev_mounted(d) { return -16; } // EBUSY
+        Some(d)
+    } else { None };
+    sys_mount_fuse(c.source, c.target.bytes(), c.fstype, c.flags, c.data, c.ex, dev)
 }
 
 /// Resolve the block device of a block-backed mount (`probe` = the type's superblock test), apply
@@ -11971,7 +12044,8 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
 pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     let (dev_idx, read_only, mount_point) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
     let f2fs_data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
-    if f2fs_server::dev_detached(dev_idx) { return -16; } // a lazily unmounted volume still holds the device
+    // a lazily unmounted volume still holds the device, or another type has it (fuseblk takes any)
+    if f2fs_server::dev_detached(dev_idx) || crate::fstype::dev_mounted(dev_idx) { return -16; }
     // One volume, one instance (Linux get_tree_bdev reuses the superblock): a second mount of a mounted device with the
     // same read-only state shows the same instance at the new mount point; the opposite state is EBUSY. The decision
     // and the attachment are made under the f2fs mount-table lock.
@@ -12694,7 +12768,7 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
 
 /// mount(2) of a FUSE filesystem: `data` names the daemon's /dev/fuse fd.
 #[cfg(feature = "drv-fuse-fs")]
-fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra) -> isize {
+fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra, dev: Option<usize>) -> isize {
     const MS_RDONLY: usize = 1;
     const MS_NOSUID: usize = 2;
     let data = if data_m.is_null() { Vec::new() } else { match data_m.short() { Ok(v) => v, Err(e) => return e } };
@@ -12717,7 +12791,7 @@ fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_
     };
     let source: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(source).into_boxed_str());
     let fst: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(fstype).into_boxed_str());
-    let r = fuse_server::mount(open_id, prefix, source, fst, &opts, flags & MS_RDONLY != 0);
+    let r = fuse_server::mount(open_id, prefix, source, fst, &opts, flags & MS_RDONLY != 0, dev);
     if r == 0 { crate::fstype::start_remote_flusher(); }
     if r == 0 { vfs::set_mount_nosuid(prefix, flags & MS_NOSUID != 0); vfs::set_mount_noexec(prefix, flags & 8 != 0); }
     r
@@ -12785,7 +12859,7 @@ pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize
     // The handles unmapped files kept open count as open files: release them first.
     if umount_flags & 3 == 0 { drain_map_holds(); }
     // MNT_FORCE (1) | MNT_DETACH (2)
-    let r = fuse_server::unmount(target_str, umount_flags & 3 != 0);
+    let r = fuse_server::unmount(target_str, umount_flags & 1 != 0, umount_flags & 2 != 0, &crate::fstype::spawn_unmount);
     if r == 0 { vfs::set_mount_noexec(target_str.trim_end_matches('/'), false); }
     if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
     Some(r)
@@ -19878,14 +19952,15 @@ fn select_any_ready(pid: u32, nfds: usize, rfds: usize, wfds: usize, efds: usize
 /// (VFS for fd < `net_server::SOCK_FD_BASE`, net otherwise) or, for fd 0-2,
 /// the same evdev/serial/always-writable checks the console already used.
 /// Returns the fd's true POLLIN/POLLOUT/POLLERR/POLLHUP/POLLNVAL state.
-fn poll_fd_state(pid: u32, fd: usize) -> u32 { poll_fd_state_nested(pid, fd, 0) }
+fn poll_fd_state(pid: u32, fd: usize) -> u32 { poll_fd_state_nested(pid, fd, 0, 0) }
 
 /// `poll_fd_state` with the nested-epoll recursion depth threaded through.
 /// `depth` is 0 for a poll/select/epoll_wait interest named directly by
-/// userspace, and one higher for each epoll fd traversed to reach it.
-fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32) -> u32 {
+/// userspace, and one higher for each epoll fd traversed to reach it. `events`: what the caller waits for (0: not known),
+/// for a file system that passes it on; the answer is the whole state.
+fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32, events: u32) -> u32 {
     // An ordinary descriptor: one fd-table pass (`vfs::poll_fd_direct`).
-    if let Some((ev, _, _)) = vfs::poll_fd_direct(pid, fd, 0) { return ev; }
+    if let Some((ev, _, _)) = vfs::poll_fd_direct(pid, fd, 0, events) { return ev; }
     let fd = vfs::resolve_fd(pid, fd);
     const POLLIN:   u32 = 0x0001;
     const POLLOUT:  u32 = 0x0004;
@@ -19978,7 +20053,7 @@ fn probe_fd_events_nested(pid: u32, fd: usize, requested: u32, depth: u32) -> u3
     const POLLERR:  u32 = 0x0008;
     const POLLHUP:  u32 = 0x0010;
     const POLLNVAL: u32 = 0x0020;
-    let state = poll_fd_state_nested(pid, fd, depth);
+    let state = poll_fd_state_nested(pid, fd, depth, requested);
     (state & requested) | (state & (POLLERR | POLLHUP | POLLNVAL))
 }
 
@@ -20017,7 +20092,7 @@ fn probe_fd_events_seq_inner(pid: u32, fd: usize, requested: u32, depth: u32, wa
     const POLLNVAL_D: u32 = 0x0020;
     // An ordinary descriptor: one fd-table pass (`vfs::poll_fd_direct`),
     // answered as the VFS_POLL arm at the bottom would.
-    if let Some((state, seq, tag)) = vfs::poll_fd_direct(pid, fd, want_ofd) {
+    if let Some((state, seq, tag)) = vfs::poll_fd_direct(pid, fd, want_ofd, requested) {
         let masked = (state & requested) | (state & (POLLERR_D | POLLHUP_D | POLLNVAL_D));
         return Some((masked, Some(seq), tag));
     }

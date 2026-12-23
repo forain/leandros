@@ -308,6 +308,36 @@ pub unsafe fn phase5() {
         verdict(what, ok);
     }
 
+    // drop_caches all the time while a file is opened, mapped, written through the mapping and closed again and again:
+    // the drop finds it closed and must not take the page that is written a moment later. Each store reaches the daemon.
+    {
+        let pid = fork();
+        if pid == 0 {
+            loop {
+                let d = open(b"/proc/sys/vm/drop_caches\0".as_ptr(), O_RDWR, 0);
+                if d < 0 || write(d, b"3".as_ptr(), 1) != 1 { exit(1); }
+                close(d);
+            }
+        }
+        let (mut done, mut lost) = (0, 0);
+        for i in 0..400u32 {
+            let f = open5(b"mm", O_RDWR);
+            let p = mmap(core::ptr::null_mut(), SZ5, 3, 1, f, 0);
+            if !ok_map(p) { close(f); break; }
+            let v = i as u8 ^ 0xa5;
+            *p.add(8192 + 77) = v;
+            munmap(p, SZ5);
+            close(f);
+            if peek(b"peek", 8192 + 77) != v as i32 { lost += 1; }
+            done += 1;
+        }
+        let mut st = 0i32;
+        let runs = wait4(pid, &mut st, 1, core::ptr::null_mut()) == 0;
+        kill_child(pid);
+        say(b"  fuse5 stores="); num(done); say(b" lost="); num(lost); say(b"\n");
+        verdict(b"fuse5_open_store_close_vs_drop_caches", runs && done == 400 && lost == 0);
+    }
+
     // MAP_PRIVATE stays private: the store is local, read(2) and shared mappers see the file's byte, and nothing is written back
     {
         let f = open5(b"mm", O_RDWR);

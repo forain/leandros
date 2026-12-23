@@ -1,4 +1,4 @@
-abi 1.67
+abi 1.68
 slot 0 kill_sb fn(usize) offset 8
 slot 1 info fn(usize, *mut KFsInfo) offset 16
 slot 2 root fn(usize) -> u64 offset 24
@@ -70,9 +70,10 @@ slot 61 writeback fn(usize, u64, u32) -> i64 offset 496
 slot 62 flush_pages fn(usize, u64) offset 504
 slot 63 finish fn(usize) -> i32 offset 512
 slot 64 page_mkwrite fn(usize, u64, u64) -> i32 offset 520
-slot 65 pin_inode fn(usize, u64, u32) -> i32 offset 528
-slot 66 unpin_inode fn(usize, u64) offset 536
-KFsOps size 544
+slot 65 umount_begin fn(usize) offset 528
+slot 66 pin_inode fn(usize, u64, u32) -> i32 offset 536
+slot 67 unpin_inode fn(usize, u64) offset 544
+KFsOps size 552
 fscore Attr size 88
 fscore SetAttr size 48
 fscore Entry size 120
