@@ -2691,6 +2691,103 @@ unsafe fn t_evdev_session_vt(tty0: c_int) -> bool {
     report(b"evdev_session_vt", got == [0, 1])
 }
 
+/// 0: `fd` reads as an input device, 1: it was revoked, 2: neither.
+unsafe fn revoked(fd: c_int) -> c_int {
+    let mut buf = [0u8; 24];
+    let mut p = pollfd { fd, events: POLLIN, revents: 0 };
+    poll(&mut p, 1, 0);
+    let hup = p.revents & (POLLERR | POLLHUP) == POLLERR | POLLHUP;
+    loop {
+        let n = read(fd, buf.as_mut_ptr() as *mut c_void, 24);
+        if n == 24 { continue; }
+        return match (n < 0 && errno() == ENODEV, hup) { (true, true) => 1, (false, false) => 0, _ => 2 };
+    }
+}
+
+/// The end of a graphical session revokes the input devices opened on its VT,
+/// those of its processes and those of other users' ones, and leaves a tool of
+/// the administrator alone. `end` 0: the session's process dies, 1: it sets
+/// KD_TEXT, and its own device stays.
+unsafe fn t_evdev_session_end(tty0: c_int) -> bool {
+    let mut got = [[-1 as c_int; 3]; 2];
+    let mut own = -1;
+    for end in 0..2 {
+        // Opened here, first used (and so registered) where the comment says.
+        let (of_session, of_user, of_root) = (kbd(), kbd(), kbd());
+        let mut go = [-1 as c_int; 2];
+        let mut done = [-1 as c_int; 2];
+        if of_session < 0 || of_user < 0 || of_root < 0 || pipe(go.as_mut_ptr()) != 0 || pipe(done.as_mut_ptr()) != 0 { break; }
+        let mut b = 0u8;
+        let bp = &mut b as *mut u8 as *mut c_void;
+        let worker = fork();
+        if worker == 0 {
+            close(go[1]);
+            let t4 = open(b"/dev/tty4\0".as_ptr(), O_RDWR | O_NOCTTY);
+            let mine = kbd();
+            if t4 < 0 || set_mode(t4, KD_GRAPHICS) != 0 { exit(8); }
+            let c = fork();
+            if c == 0 { poll_in(of_session, 0); exit(0); } // a process of the session
+            waitpid(c, core::ptr::null_mut(), 0);
+            poll_in(mine, 0);
+            write(done[1], b"r".as_ptr() as *const c_void, 1);
+            read(go[0], bp, 1);
+            if end == 0 { exit(0); }
+            set_mode(t4, KD_TEXT);
+            exit(revoked(mine));
+        }
+        close(done[1]);
+        let up = read(done[0], bp, 1) == 1 && switch_to(tty0, 4);
+        let c = fork();
+        if c == 0 { setuid(1000); poll_in(of_user, 0); exit(0); }
+        waitpid(c, core::ptr::null_mut(), 0);
+        poll_in(of_root, 0);
+        let before = revoked(of_session) | revoked(of_user) | revoked(of_root);
+        close(go[0]);
+        close(go[1]);
+        let mut st: c_int = -1;
+        waitpid(worker, &mut st, 0);
+        if end == 1 { own = st; }
+        if up && before == 0 { got[end] = [revoked(of_session), revoked(of_user), revoked(of_root)]; }
+        switch_to(tty0, 1);
+        for fd in [of_session, of_user, of_root, done[0]] { close(fd); }
+    }
+    out(b"  revoked (session, user, root): death=");
+    for v in got[0] { out_int(v); out(b" "); }
+    out(b"text=");
+    for v in got[1] { out_int(v); out(b" "); }
+    out(b"own="); out_int(own); out(b"\n");
+    report(b"evdev_session_end", got == [[1, 1, 0]; 2] && own == 0)
+}
+
+/// A grab taken on a VT that is not on screen does not keep the one on screen
+/// from its own.
+unsafe fn t_background_grab(tty0: c_int) -> bool {
+    let t4 = open(b"/dev/tty4\0".as_ptr(), O_RDWR | O_NOCTTY);
+    let front = kbd();
+    let mut p = [-1 as c_int; 2];
+    if t4 < 0 || front < 0 || pipe(p.as_mut_ptr()) != 0 { return report(b"background_grab", false); }
+    poll_in(front, 0); // VT 1's
+    let mut b = [0u8; 1];
+    let child = fork();
+    if child == 0 {
+        close(p[0]);
+        let k = kbd();
+        let ok = set_mode(t4, KD_GRAPHICS) == 0 && ioctl(k, EVIOCGRAB, 1usize as *mut c_void) == 0;
+        write(p[1], if ok { b"y".as_ptr() } else { b"n".as_ptr() } as *const c_void, 1);
+        loop { sleep_ms(1000); }
+    }
+    close(p[1]);
+    let held = read(p[0], b.as_mut_ptr() as *mut c_void, 1) == 1 && b[0] == b'y';
+    let taken = ioctl(front, EVIOCGRAB, 1usize as *mut c_void) == 0;
+    ioctl(front, EVIOCGRAB, core::ptr::null_mut());
+    kill(child, 9);
+    waitpid(child, core::ptr::null_mut(), 0);
+    let text = get_mode(t4) == KD_TEXT as c_int;
+    for fd in [p[0], front, t4] { close(fd); }
+    out(b"  held="); out_int(held as c_int); out(b" taken="); out_int(taken as c_int); out(b" text again="); out_int(text as c_int); out(b"\n");
+    report(b"background_grab", held && taken && text)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     let argc = argc_c as isize;
@@ -2739,7 +2836,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     out(b"vttest: virtual consoles\n");
     let mut passed = 0usize;
-    let total = 60usize;
+    let total = 62usize;
 
     if t_open_and_state(tty0) { passed += 1; }
     if t_activate(tty0) { passed += 1; }
@@ -2801,6 +2898,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if t_session_end() { passed += 1; }
     if t_sysfs_active(tty0) { passed += 1; }
     if t_evdev_session_vt(tty0) { passed += 1; }
+    if t_evdev_session_end(tty0) { passed += 1; }
+    if t_background_grab(tty0) { passed += 1; }
 
     // Whatever happened, leave the machine usable: VT 1, text mode, the
     // default keyboard mode. A suite that fails halfway through a KD_GRAPHICS

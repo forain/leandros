@@ -23,7 +23,7 @@
  *     real libseat may also call back synchronously during open. Callers
  *     (smithay's libseat-rs) install their userdata before the open call
  *     precisely to tolerate this. (On a kernel with VT support and a VT that
- *     is not foreground at open time, this is skipped — see below.)
+ *     is not foreground at open time, open_seat() waits until it is.)
  *   - get_fd() returns a real, pollable eventfd that is never signalled, so a
  *     caller can register it in its event loop and it simply never wakes.
  *     dispatch() therefore always reports "0 messages processed".
@@ -81,6 +81,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -587,16 +588,23 @@ struct libseat *libseat_open_seat(const struct libseat_seat_listener *listener, 
 		seat_take_vt(seat);
 	}
 
-	/* Deliver activation immediately, per the D3 contract -- but only if
-	 * the seat is actually active. Without VT support seat->active is
-	 * always 1 here, so this is unconditional exactly as before. With VT
-	 * support and a VT that isn't foreground at open time, enable_seat is
-	 * correctly withheld until dispatch() observes an activate transition. */
+	/* Deliver activation before returning, per the D3 contract. If another VT is
+	 * in the foreground, wait for this one first: the compositor picks its GPU
+	 * only at start-up, from devices it opens only while the seat is active, so
+	 * one that starts paused would be left without. dispatch() calls
+	 * enable_seat when the VT comes forward. Without VT support seat->active is
+	 * always 1 here. */
 	if (seat->active) {
 		seat->listener->enable_seat(seat, seat->userdata);
 	} else {
-		trc("open_seat seat=%p starting inactive (VT %d not foreground); enable_seat deferred",
-		    (void *)seat, seat->own_vtnr);
+		trc("open_seat seat=%p waits for VT %d", (void *)seat, seat->own_vtnr);
+		while (!seat->active) {
+			struct pollfd p = {.fd = seat->vt_fd, .events = POLLIN};
+			if (poll(&p, 1, -1) < 0 && errno != EINTR) {
+				break;
+			}
+			libseat_dispatch(seat, 0);
+		}
 	}
 	trc("open_seat listener=%p -> seat=%p fd=%d vt_fd=%d own_vtnr=%d active=%d",
 	    (const void *)listener, (void *)seat, seat->conn_fd, seat->vt_fd, seat->own_vtnr,

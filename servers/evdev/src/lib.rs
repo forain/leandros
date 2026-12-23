@@ -251,6 +251,9 @@ struct EvClient {
     /// manager takes the keyboard away from a session it switched away from
     /// without trusting that session to give it back.
     revoked: bool,
+    /// Opened outside of a graphical session by a privileged process (a tool
+    /// of the administrator): a login or a logout on its VT leaves it alone.
+    system: bool,
     /// Clock id selected with EVIOCSCLOCKID, plus one; 0 = never set, which
     /// means CLOCK_MONOTONIC. Events are stamped monotonic at push time and
     /// converted by `restamp` when read.
@@ -273,6 +276,7 @@ impl EvClient {
             dropped: 0,
             touched: 0,
             revoked: false,
+            system: false,
             clk: 0,
         }
     }
@@ -385,6 +389,10 @@ fn client_matches(c: &EvClient, open_id: u32, pid: u32) -> bool {
                 else { c.open_id == 0 && c.pid == pid }
 }
 
+/// Does a queue of VT `vt` (0: of whichever is active) get events while
+/// `active_vt` is on screen?
+fn on_screen(vt: u32, active_vt: u32) -> bool { active_vt == 0 || vt == 0 || vt == active_vt }
+
 struct EvdevState {
     devs: [EvdevDevice; MAX_DEVICES],
     clients: [EvClient; MAX_CLIENTS],
@@ -447,6 +455,7 @@ impl EvdevState {
         c.dropped = 0;
         c.touched = tick;
         c.revoked = false;
+        c.system = false;
         c.clk = 0;
         Some(slot)
     }
@@ -485,7 +494,10 @@ impl EvdevState {
                 (self.devs[dev as usize].grab_open, self.devs[dev as usize].grab_pid);
             match self.clients.iter()
                       .position(|c| c.dev_id == dev && client_matches(c, g_open, g_pid)) {
-                Some(i) => Some(i),
+                // Exclusive among the readers of its own VT: a session in the
+                // background takes nothing from the one on screen.
+                Some(i) if on_screen(self.clients[i].vt, active_vt) => Some(i),
+                Some(_) => None,
                 None => { self.devs[dev as usize].ungrab(); None }
             }
         } else {
@@ -499,7 +511,7 @@ impl EvdevState {
             if c.open_id == CONSOLE_OPEN_ID && !console_ok { continue; }
             if !users && c.open_id != CONSOLE_OPEN_ID { continue; }
             if !exempt {
-                if active_vt != 0 && c.vt != 0 && c.vt != active_vt {
+                if !on_screen(c.vt, active_vt) {
                     tty_server::vt::stats::EV_VT_FILTERED
                         .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     continue;
@@ -542,11 +554,12 @@ impl EvdevState {
         }
 
         if d.grabbed() && !held_by_caller {
-            // Contested — unless the recorded holder no longer exists, in
-            // which case the stale grab loses rather than locking the node out
-            // of every future grab.
+            // Contested — unless the recorded holder no longer exists or its
+            // VT is not on screen, in which case its grab loses rather than
+            // locking the node out of every future grab.
+            let front = tty_server::vt::active() as u32;
             let live = self.clients.iter()
-                .any(|c| c.dev_id == dev && client_matches(c, g_open, g_pid));
+                .any(|c| c.dev_id == dev && client_matches(c, g_open, g_pid) && on_screen(c.vt, front));
             if live { return -16; } // EBUSY
             self.devs[dev as usize].ungrab();
         }
@@ -1494,18 +1507,64 @@ fn settle_vts() {
             .map(|(i, c)| (i, c.dev_id, c.open_id, c.pid));
         unsafe { arch_interrupt_restore(f); }
         let Some((i, dev, open_id, pid)) = next else { return };
+        let sessions = SESSION_GEN.load(core::sync::atomic::Ordering::SeqCst);
         let session = tty_server::vt::graphical_vt_of(pid);
+        let system = session.is_none() && sched::caps::host_capable_of(pid, sched::caps::CAP_SYS_ADMIN);
         let f = unsafe { arch_interrupt_save() };
         let mut st = STATE.lock();
         let vt = session.unwrap_or_else(tty_server::vt::active) as u32;
         let c = &mut st.clients[i];
         // The slot may have gone to another open meanwhile, which has its own turn.
-        if c.vt == VT_NONE_YET && c.dev_id == dev && client_matches(c, open_id, pid) && c.pid == pid {
+        // So may the session's end have come: then look again.
+        if c.vt == VT_NONE_YET && c.dev_id == dev && client_matches(c, open_id, pid) && c.pid == pid
+            && SESSION_GEN.load(core::sync::atomic::Ordering::SeqCst) == sessions {
             c.vt = vt;
+            c.system = system;
             log_registration(dev, open_id, pid, vt);
         }
         drop(st);
         unsafe { arch_interrupt_restore(f); }
+    }
+}
+
+/// Moves whenever a graphical session begins or ends on some VT.
+static SESSION_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The graphical session of VT `vt` begins (`starts`) or ends: revoke, as
+/// logind does with `EVIOCREVOKE`, the devices opened on that VT, so that no
+/// process of an earlier session reads what the next user types. Those of the
+/// session's process `owner` (0: it is dead) stay, those of its descendants too
+/// when it begins, and a [`EvClient::system`] one always.
+///
+/// Called by `tty_server::vt` in task context with no lock held.
+#[no_mangle]
+pub extern "C" fn evdev_vt_session(vt: u32, owner: u32, starts: bool) {
+    SESSION_GEN.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    let mut woken = 0u32;
+    for i in 0..MAX_CLIENTS {
+        let f = unsafe { arch_interrupt_save() };
+        let key = {
+            let st = STATE.lock();
+            let c = &st.clients[i];
+            (c.in_use && c.vt == vt && !c.revoked && !c.system).then_some((c.dev_id, c.open_id, c.pid))
+        };
+        unsafe { arch_interrupt_restore(f); }
+        let Some((dev, open_id, pid)) = key else { continue };
+        if owner != 0 && (sched::tgid_of(pid) == owner
+            || (starts && tty_server::vt::graphical_vt_of(pid) == Some(vt as usize))) { continue; }
+        let f = unsafe { arch_interrupt_save() };
+        {
+            let mut st = STATE.lock();
+            let c = &st.clients[i];
+            if c.dev_id == dev && c.vt == vt && client_matches(c, open_id, pid) && st.revoke(dev, open_id, pid) == 0 {
+                tty_server::vt::stats::EV_REVOKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                woken |= 1 << dev;
+            }
+        }
+        unsafe { arch_interrupt_restore(f); }
+    }
+    for dev in 0..MAX_DEVICES as u32 {
+        if woken & (1 << dev) != 0 { wake_dev(dev); }
     }
 }
 

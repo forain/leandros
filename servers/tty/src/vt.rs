@@ -123,6 +123,10 @@ extern "C" {
     fn evdev_vt_activated(n: u32);
     /// Tell the pollers of `/sys/class/tty/tty0/active`. Task context.
     fn sysfs_vt_switched();
+    /// The graphical session of VT `n` (1-based) begins (`starts`) or ends:
+    /// revoke the input devices opened on it that are not the new session's.
+    /// `owner` is its process, 0 when it is dead. Task context, no lock held.
+    fn evdev_vt_session(n: u32, owner: u32, starts: bool);
     /// Draw `len` bytes of a text session's output through the framebuffer
     /// console's own VT emulator and flush once. A no-op while the console is
     /// gated off. Task context only.
@@ -865,6 +869,11 @@ struct VtState {
     /// shim *inside* the compositor, so when the compositor dies there is no
     /// one left to do it but the kernel — see [`cleanup_pid`].
     gfx_owner: u32,
+    /// Thread group whose graphical session this VT belongs to; 0 = none: the
+    /// first to set `KD_GRAPHICS`, until it sets `KD_TEXT` itself or dies (not
+    /// when somebody else changes the mode). See [`graphical_vt_of`] and
+    /// `evdev_vt_session`.
+    session: u32,
     /// Keyboard mode biased by one: 0 means "never set", which is the boot
     /// default, [`K_DEFAULT`].
     kb_mode_p1: u8,
@@ -886,6 +895,7 @@ impl VtState {
             allocated: false,
             graphics: false,
             gfx_owner: 0,
+            session: 0,
             kb_mode_p1: 0,
             mode: VT_AUTO,
             waitv: 0,
@@ -913,20 +923,35 @@ static MODES: Mutex<[VtState; VT_COUNT]> =
 /// complete). Task context only; nothing on the IRQ path takes it.
 static SWITCH_LOCK: Mutex<()> = Mutex::new(());
 
-/// Active console, **zero-based**, so the zero image is `tty1`. The public
-/// [`active`] returns the 1-based number userspace uses.
-static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// The console on screen and its modes, in one word so that nobody sees the
+/// number of one with the mode of another: a key that arrives during a switch
+/// must not count as typed on a text console because the graphical one's mode
+/// is stored a moment later.
+///
+/// Bits 0-7: its number, **zero-based**, so the zero image is `tty1` (the
+/// public [`active`] returns the 1-based number userspace uses). Bit 8: mirror
+/// of its `VtState::graphics`, so that the console gate and [`console_out`]
+/// never take a lock to consult it. Bits 16-23: mirror of its `kb_mode_p1`,
+/// with the same bias-by-one encoding, since the input drain runs in IRQ
+/// context and must not touch [`MODES`], which task context holds.
+///
+/// Written with [`SWITCH_LOCK`] held, together with the `VtState` it mirrors;
+/// only [`panic_front`] does without.
+static ACTIVE: AtomicU32 = AtomicU32::new(0);
+const ACTIVE_GFX: u32 = 1 << 8;
+const ACTIVE_KB_SHIFT: u32 = 16;
 
-/// Mirror of `MODES[active].graphics`, kept as an atomic so the console gate
-/// and [`console_out`] never take a lock to consult it.
-static ACTIVE_GRAPHICS: AtomicBool = AtomicBool::new(false);
+fn active_word(idx: usize, graphics: bool, kb_p1: u8) -> u32 {
+    idx as u32 | if graphics { ACTIVE_GFX } else { 0 } | (kb_p1 as u32) << ACTIVE_KB_SHIFT
+}
 
-/// Mirror of `MODES[active].kb_mode_p1`, for the same reason and with the same
-/// bias-by-one encoding: the input drain runs in IRQ context and must read the
-/// active VT's keyboard mode without touching [`MODES`], which task context
-/// holds. Zero means "never set" — [`K_DEFAULT`] — which keeps this static,
-/// like every other one here, part of the zero image.
-static ACTIVE_KB_P1: AtomicU32 = AtomicU32::new(0);
+/// Number of the console on screen, zero-based.
+fn active_idx() -> usize { (ACTIVE.load(Ordering::Relaxed) & 0xff) as usize }
+
+fn kb_mode_in(word: u32) -> u32 {
+    let p1 = (word >> ACTIVE_KB_SHIFT) & 0xff;
+    if p1 == 0 { K_DEFAULT } else { p1 - 1 }
+}
 
 /// Set once task context has read the real console geometry. Until then the
 /// mirror runs at the 80x24 fallback and [`vt_console_reclaim`] declines, which
@@ -1047,15 +1072,15 @@ pub fn init() {
 // ── Queries ───────────────────────────────────────────────────────────────────
 
 /// The console currently on screen, 1-based (`tty1`..`tty6`).
-pub fn active() -> usize { ACTIVE.load(Ordering::Relaxed) + 1 }
+pub fn active() -> usize { active_idx() + 1 }
 
 /// True when the VT on screen is in KD_GRAPHICS (a compositor owns it).
-pub fn active_is_graphics() -> bool { ACTIVE_GRAPHICS.load(Ordering::Relaxed) }
+pub fn active_is_graphics() -> bool { ACTIVE.load(Ordering::Relaxed) & ACTIVE_GFX != 0 }
 
 /// True when the active VT is in `KD_TEXT`, i.e. the framebuffer console is
 /// allowed to paint. Lock-free: the console gate consults this from contexts
 /// that must not block.
-pub fn is_text_console() -> bool { !ACTIVE_GRAPHICS.load(Ordering::Relaxed) }
+pub fn is_text_console() -> bool { !active_is_graphics() }
 
 /// Keyboard mode of the active VT ([`K_DEFAULT`] until set), readable from IRQ
 /// context.
@@ -1065,16 +1090,15 @@ pub fn is_text_console() -> bool { !ACTIVE_GRAPHICS.load(Ordering::Relaxed) }
 /// context and a `MODES`-taking twin sitting next to it under an inviting name
 /// is a deadlock waiting for the next reader — task context holds that lock
 /// across whole switch transactions. The value is mirrored into
-/// [`ACTIVE_KB_P1`] wherever it can change, which is `KDSKBMODE` on the active
+/// [`ACTIVE`] wherever it can change, which is `KDSKBMODE` on the active
 /// VT and every completed switch.
 pub fn kb_mode_active_relaxed() -> u32 {
-    let p1 = ACTIVE_KB_P1.load(Ordering::Relaxed);
-    if p1 == 0 { K_DEFAULT } else { p1 - 1 }
+    kb_mode_in(ACTIVE.load(Ordering::Relaxed))
 }
 
 /// True when console keystrokes belong to the kernel's line discipline.
 ///
-/// Three atomic loads, so the input drain can gate on it. The answer is no
+/// Two atomic loads, so the input drain can gate on it. The answer is no
 /// when a compositor has taken the active VT with `KD_GRAPHICS`, no when the
 /// VT's owner reads scancodes itself (`K_RAW`/`K_MEDIUMRAW`) or has asked for
 /// nothing at all (`K_OFF`), and no while a DRM client holds the scanout — in
@@ -1093,7 +1117,8 @@ pub fn kb_mode_active_relaxed() -> u32 {
 /// the display. Serial bytes are exempt at the caller (they can only have come
 /// from someone at the serial console).
 pub fn console_keyboard_active() -> bool {
-    is_text_console() && kb_mode_is_text(kb_mode_active_relaxed())
+    let word = ACTIVE.load(Ordering::Relaxed);
+    word & ACTIVE_GFX == 0 && kb_mode_is_text(kb_mode_in(word))
         && !unsafe { fb_vt_scanout_owned() }
 }
 
@@ -1134,14 +1159,12 @@ pub fn console_out(b: u8) {
 /// is the one on screen. One relaxed load; the kernel's byte writer consults it
 /// from any context. The text session on another VT draws its own output.
 #[inline]
-pub fn console_on_screen() -> bool { ACTIVE.load(Ordering::Relaxed) == 0 }
+pub fn console_on_screen() -> bool { active_idx() == 0 }
 
 /// A kernel panic is taking the display: make VT 1 the foreground VT, in text
 /// mode, without a lock or a repaint (the panicking CPU may hold any of them).
 pub fn panic_front() {
-    ACTIVE.store(0, Ordering::Relaxed);
-    ACTIVE_GRAPHICS.store(false, Ordering::Relaxed);
-    ACTIVE_KB_P1.store(0, Ordering::Relaxed);
+    ACTIVE.store(active_word(0, false, 0), Ordering::Relaxed);
 }
 
 // ── Repaint ───────────────────────────────────────────────────────────────────
@@ -1197,7 +1220,7 @@ fn apply_gate() {
 pub extern "C" fn vt_console_reclaim() -> bool {
     if !READY.load(Ordering::Acquire) { return false; }
     apply_gate();
-    if is_text_console() { repaint(ACTIVE.load(Ordering::Relaxed)); }
+    if is_text_console() { repaint(active_idx()); }
     true
 }
 
@@ -1208,7 +1231,7 @@ pub fn console_reattached() {
     if !READY.load(Ordering::Acquire) { return; }
     refresh_grid();
     apply_gate();
-    if is_text_console() { repaint(ACTIVE.load(Ordering::Relaxed)); }
+    if is_text_console() { repaint(active_idx()); }
 }
 
 // ── Switching ─────────────────────────────────────────────────────────────────
@@ -1287,7 +1310,7 @@ fn rescue() {
         v.owner = 0;
     }
     PHASE.store(PHASE_IDLE, Ordering::Relaxed);
-    PHASE_FROM.store(ACTIVE.load(Ordering::Relaxed), Ordering::Relaxed);
+    PHASE_FROM.store(active_idx(), Ordering::Relaxed);
     PHASE_TO.store(0, Ordering::Relaxed);
     set_origin(SRC_RESCUE, 0);
     // Straight to `complete_switch`, not `switch_to`: the release handshake is
@@ -1338,7 +1361,7 @@ pub fn switch_to(n: usize) -> isize {
     let to = n - 1;
     let _guard = SWITCH_LOCK.lock();
 
-    let from = ACTIVE.load(Ordering::Relaxed);
+    let from = active_idx();
     if to == from && PHASE.load(Ordering::Relaxed) == PHASE_IDLE { return 0; }
 
     // One switch at a time. A second request while a handshake is outstanding
@@ -1398,11 +1421,9 @@ fn complete_switch(to: usize) {
     let draw = DRAW_LOCK.lock();
     stats::SWITCHES.fetch_add(1, Ordering::Relaxed);
 
-    let prev = ACTIVE.swap(to, Ordering::Relaxed);
+    let prev = (ACTIVE.swap(active_word(to, graphics, kb_p1), Ordering::Relaxed) & 0xff) as usize;
     if prev != to { LAST_ACTIVE.store(prev, Ordering::Relaxed); }
     stats::log_switch(prev, to, SWITCH_ORIGIN.load(Ordering::Relaxed));
-    ACTIVE_GRAPHICS.store(graphics, Ordering::Relaxed);
-    ACTIVE_KB_P1.store(kb_p1 as u32, Ordering::Relaxed);
     // A key held across the switch does not keep repeating into the new VT,
     // and VT 1's reader rebuilds its modifier state from the keys actually
     // held (see `keyboard::console_key`).
@@ -1461,11 +1482,11 @@ fn complete_switch(to: usize) {
 }
 
 /// The VT (1-based) of the graphical session `pid` belongs to: the one whose
-/// `KD_GRAPHICS` was set by `pid`'s process or an ancestor of it (greetd's
+/// `VtState::session` is `pid`'s process or an ancestor of it (greetd's
 /// session worker, or a compositor for its clients). `None` outside of one.
 /// Task context, no lock held.
 pub fn graphical_vt_of(pid: u32) -> Option<usize> {
-    let owners = { let m = MODES.lock(); core::array::from_fn::<u32, VT_COUNT, _>(|i| if m[i].graphics { m[i].gfx_owner } else { 0 }) };
+    let owners = { let m = MODES.lock(); core::array::from_fn::<u32, VT_COUNT, _>(|i| m[i].session) };
     if owners.iter().all(|&o| o == 0) { return None; }
     let mut p = sched::tgid_of(pid);
     for _ in 0..64 {
@@ -1527,7 +1548,7 @@ fn wait_active(n: usize) -> isize {
     let want = n - 1;
     loop {
         poll_deferred();
-        if ACTIVE.load(Ordering::Relaxed) == want { return 0; }
+        if active_idx() == want { return 0; }
         if sched::has_deliverable_signal() { return EINTR; }
         // Park rather than yield-spin: a VT_WAITACTIVE'd session manager can
         // sit here for the whole life of another session, and a yield loop
@@ -1543,7 +1564,7 @@ fn wait_active(n: usize) -> isize {
         // in the system woke this waiter too.
         sched::block_on_poll_prepare_masked(sched::monotonic_ns() + 100_000_000,
                                             sched::POLL_TAG_VT_SWITCH);
-        if ACTIVE.load(Ordering::Relaxed) == want {
+        if active_idx() == want {
             sched::block_on_poll_cancel();
             return 0;
         }
@@ -1571,7 +1592,7 @@ const MOD_ALT: u32 = 1 << 1;
 ///
 /// Lock-free by construction: this runs on the input IRQ drain path. All it
 /// does on a hit is [`switch_request`], which is one more atomic store, and the
-/// keyboard-mode gate reads [`ACTIVE_KB_P1`] rather than `MODES` for the same
+/// keyboard-mode gate reads [`ACTIVE`] rather than `MODES` for the same
 /// reason — see [`kb_mode_active_relaxed`].
 ///
 /// # Three deliberate divergences from Linux
@@ -1681,7 +1702,7 @@ pub fn escape_key(code: u16, value: i32) -> bool {
 /// console the display back now, the way `KDSETMODE(KD_TEXT)` does.
 fn set_active_text_now(idx: usize) {
     let _d = DRAW_LOCK.lock();
-    ACTIVE_GRAPHICS.store(false, Ordering::Relaxed);
+    ACTIVE.fetch_and(!ACTIVE_GFX, Ordering::Relaxed);
     if idx == 0 { crate::keyboard::console_resync(); }
     unsafe { fb_vt_scanout_revoke() };
     apply_gate();
@@ -1695,6 +1716,22 @@ fn set_active_text_now(idx: usize) {
 /// way back. The watchdog is the backstop for a *live* process that will not
 /// answer; a dead one should cost nothing.
 pub fn cleanup_pid(pid: u32) {
+    if pid == 0 { return; }
+    let mut ended = 0u32; // bit i: VT i lost its graphical session
+    {
+        let mut m = MODES.lock();
+        if !m.iter().any(|v| v.owner == pid || v.gfx_owner == pid || v.session == pid) { return; }
+        for (i, v) in m.iter_mut().enumerate() {
+            if v.session == pid { v.session = 0; ended |= 1 << i; }
+        }
+    }
+    // Before the VT is a text console again: what the session's processes left
+    // open must not read what is typed there next.
+    for i in 0..VT_COUNT {
+        if ended & (1 << i) != 0 { unsafe { evdev_vt_session(i as u32 + 1, 0, false) }; }
+    }
+
+    let _guard = SWITCH_LOCK.lock();
     let mut touched = false;
     let mut text_again = 0u32; // bit i: VT i left KD_GRAPHICS
     {
@@ -1711,7 +1748,7 @@ pub fn cleanup_pid(pid: u32) {
             // manager died with it. Without this the console of that VT stays
             // dark — and its keyboard stays away from the line discipline —
             // until someone happens to issue KD_TEXT by hand.
-            if v.gfx_owner == pid && pid != 0 {
+            if v.gfx_owner == pid {
                 v.gfx_owner = 0;
                 if v.graphics {
                     v.graphics = false;
@@ -1722,12 +1759,10 @@ pub fn cleanup_pid(pid: u32) {
     }
     if text_again != 0 {
         stats::GFX_REVERTED.fetch_add(text_again.count_ones() as u64, Ordering::Relaxed);
-        let _guard = SWITCH_LOCK.lock();
-        let a = ACTIVE.load(Ordering::Relaxed);
+        let a = active_idx();
         if text_again & (1 << a) != 0 { set_active_text_now(a); }
     }
     if !touched { return; }
-    let _guard = SWITCH_LOCK.lock();
     match PHASE.load(Ordering::Relaxed) {
         PHASE_WAIT_REL => complete_switch(PHASE_TO.load(Ordering::Relaxed)),
         PHASE_WAIT_ACQ => {
@@ -1740,12 +1775,12 @@ pub fn cleanup_pid(pid: u32) {
 
 /// Give up VT `n` (1-based). `n == 0` frees every VT that is not on screen.
 fn disallocate(n: usize) -> isize {
-    let active = ACTIVE.load(Ordering::Relaxed);
+    let active = active_idx();
     if n == 0 {
         let mut m = MODES.lock();
         let mut s = SCREENS.lock();
         for i in 0..VT_COUNT {
-            if i == 0 || i == active || m[i].owner != 0 || m[i].gfx_owner != 0 || session_busy(i) { continue; }
+            if i == 0 || i == active || m[i].owner != 0 || m[i].gfx_owner != 0 || m[i].session != 0 || session_busy(i) { continue; }
             m[i] = VtState::new();
             s[i].blank();
             crate::keyboard::reset_vt(i);
@@ -1760,7 +1795,7 @@ fn disallocate(n: usize) -> isize {
     if idx == 0 || idx == active || session_busy(idx) { return EBUSY; }
     {
         let mut m = MODES.lock();
-        if m[idx].owner != 0 || m[idx].gfx_owner != 0 { return EBUSY; }
+        if m[idx].owner != 0 || m[idx].gfx_owner != 0 || m[idx].session != 0 { return EBUSY; }
         m[idx] = VtState::new();
     }
     SCREENS.lock()[idx].blank();
@@ -1863,7 +1898,7 @@ pub unsafe fn ioctl(vt: usize, cmd: usize, arg: usize) -> isize {
     if !READY.load(Ordering::Acquire) { init(); }
 
     let idx = if vt == 0 {
-        ACTIVE.load(Ordering::Relaxed)
+        active_idx()
     } else if vt <= VT_COUNT {
         vt - 1
     } else {
@@ -1921,7 +1956,7 @@ pub unsafe fn ioctl(vt: usize, cmd: usize, arg: usize) -> isize {
 
         VT_GETSTATE => {
             if arg == 0 { return EFAULT; }
-            let v_active = (ACTIVE.load(Ordering::Relaxed) + 1) as u16;
+            let v_active = (active_idx() + 1) as u16;
             // v_state is a bitmask of "in use" consoles. Linux always sets bit
             // 0 (there is no VT 0 to be in use, and clients test bits 1..N).
             let mut v_state: u16 = 1;
@@ -1962,11 +1997,26 @@ pub unsafe fn ioctl(vt: usize, cmd: usize, arg: usize) -> isize {
                 KD_GRAPHICS => true,
                 _ => return EINVAL,
             };
+            let me = sched::current_tgid();
+            if !graphics {
+                // First, as in `cleanup_pid`. The caller's own devices stay.
+                let ended = {
+                    let mut m = MODES.lock();
+                    let e = m[idx].session == me;
+                    if e { m[idx].session = 0; }
+                    e
+                };
+                if ended { evdev_vt_session(idx as u32 + 1, me, false); }
+            }
+            let starts = graphics && graphical_vt_of(me) != Some(idx + 1);
+            // A switch reads the mode and publishes it with this lock held.
+            let guard = SWITCH_LOCK.lock();
             let changed = {
                 let mut m = MODES.lock();
                 let prev = m[idx].graphics;
                 m[idx].graphics = graphics;
-                m[idx].gfx_owner = if graphics { sched::current_tgid() } else { 0 };
+                m[idx].gfx_owner = if graphics { me } else { 0 };
+                if starts { m[idx].session = me; }
                 m[idx].allocated = true;
                 prev != graphics
             };
@@ -1978,15 +2028,17 @@ pub unsafe fn ioctl(vt: usize, cmd: usize, arg: usize) -> isize {
             // so waiting would leave the console painting over its opening
             // frames, which is the exact failure the scanout ownership block
             // documents.
-            if changed && idx == ACTIVE.load(Ordering::Relaxed) {
+            if changed && idx == active_idx() {
                 if graphics {
-                    ACTIVE_GRAPHICS.store(true, Ordering::Relaxed);
+                    ACTIVE.fetch_or(ACTIVE_GFX, Ordering::Relaxed);
                     crate::keyboard::repeat_cancel();
                     fb_vt_console_gate(false);
                 } else {
                     set_active_text_now(idx);
                 }
             }
+            drop(guard);
+            if starts { evdev_vt_session(idx as u32 + 1, me, true); }
             0
         }
 
@@ -1999,13 +2051,14 @@ pub unsafe fn ioctl(vt: usize, cmd: usize, arg: usize) -> isize {
         KDSKBMODE => {
             let mode = arg as u32;
             if mode > K_OFF { return EINVAL; }
+            let _guard = SWITCH_LOCK.lock();
             MODES.lock()[idx].kb_mode_p1 = (mode + 1) as u8;
             // Publish to the IRQ-readable mirror on the same path that changes
             // it, not on the next switch: a client sets K_RAW immediately
             // before it starts reading, and a mode that lands one switch late
             // is a window in which its scancodes go to the line discipline.
-            if idx == ACTIVE.load(Ordering::Relaxed) {
-                ACTIVE_KB_P1.store(mode + 1, Ordering::Relaxed);
+            if idx == active_idx() {
+                ACTIVE.store(active_word(idx, active_is_graphics(), (mode + 1) as u8), Ordering::Relaxed);
                 crate::keyboard::repeat_cancel();
                 if idx == 0 && kb_mode_is_text(mode) { crate::keyboard::console_resync(); }
             }
@@ -2228,7 +2281,7 @@ static KBD_PENDING: AtomicU32 = AtomicU32::new(0);
 /// interrupts masked too, and no wake: a true return makes evdev's end-of-drain
 /// flush wake the session readers parked on their ptys ([`kbd_wake_tags`]).
 pub fn kbd_event(code: u16, value: i32, console_ok: bool, now_ns: u64) -> bool {
-    let idx = ACTIVE.load(Ordering::Relaxed);
+    let idx = active_idx();
     let routed = idx != 0 && console_ok;
     if routed { crate::keyboard::repeat_edge(code, value, now_ns); }
     else if value == 0 { crate::keyboard::repeat_edge(code, 0, now_ns); }
@@ -2254,7 +2307,7 @@ pub fn kbd_event(code: u16, value: i32, console_ok: bool, now_ns: u64) -> bool {
 /// session's reader — a repeat has no input event of its own to do it.
 pub fn kbd_tick(now_ns: u64) -> bool {
     let code = match crate::keyboard::repeat_due(now_ns) { Some(c) => c, None => return false };
-    let idx = ACTIVE.load(Ordering::Relaxed);
+    let idx = active_idx();
     if idx == 0 || !console_keyboard_active() || session_pair(idx).is_none() { return false; }
     let unicode = kb_mode_active_relaxed() == K_UNICODE;
     let mut out = crate::keyboard::Out::new();
@@ -2276,7 +2329,7 @@ pub fn console_translate(code: u16, value: i32, out: &mut crate::keyboard::Out) 
 /// A keymap entry asked for a console switch (`Console_N`, `Incr_Console`,
 /// `Decr_Console`, `Last_Console`). One atomic store; IRQ-safe.
 fn apply_key_switch(out: &crate::keyboard::Out) {
-    let cur = ACTIVE.load(Ordering::Relaxed);
+    let cur = active_idx();
     let n = match (out.switch_to, out.switch_rel) {
         (n, _) if n != 0 => n,
         (_, 1) => (cur + 1) % VT_COUNT + 1,
@@ -2418,7 +2471,7 @@ fn push_dec(out: &mut [u8; 16], len: &mut usize, mut v: u32) {
 fn render(idx: usize, bytes: &[u8], replies: &mut [u8; 64], rn: &mut usize) {
     let (cols, rows, scroll) = grid();
     let _d = DRAW_LOCK.lock();
-    let on_screen = ACTIVE.load(Ordering::Relaxed) == idx && is_text_console()
+    let on_screen = active_idx() == idx && is_text_console()
         && !unsafe { fb_vt_scanout_owned() };
     {
         let mut s = SCREENS.lock();
