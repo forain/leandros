@@ -221,7 +221,7 @@ impl Serve {
     /// A remote filesystem's server decides that itself.
     fn acl_drop_sgid(&self, n: &Node, c: &xattr::Cred, cx: &Cx) -> R<()> {
         if self.info.features.has(FsFeatures::REMOTE) || self.noperm { return Ok(()); }
-        self.retry_same(|| self.acl_drop_sgid_once(n.ino, c, cx).map_err(Wr::E)).map_err(|w| match w { Wr::E(e) => e, Wr::Redirect => EIO })
+        self.retry_same(&SetAttr::default(), || self.acl_drop_sgid_once(n.ino, c, cx).map_err(Wr::E)).map_err(|w| match w { Wr::E(e) => e, Wr::Redirect => EIO })
     }
     fn acl_drop_sgid_once(&self, ino: u64, c: &xattr::Cred, cx: &Cx) -> R<()> {
         let at = self.fs.getattr(Ino(ino))?;
