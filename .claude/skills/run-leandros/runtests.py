@@ -551,7 +551,8 @@ ALONENIGHT = [
                 "host:xfsrecov.py",
 ]
 
-# Pass alone, fail in parallel runs (rootstrict b/e/g/h on both arches): out of every gate until fixed.
+# Failed in parallel runs (rootstrict read the console of the caller's guest too). Fixed; it moves to ALONENIGHT (up to 1 h)
+# after a parallel run has shown it.
 ALONEFLAKY = [
                 "host:rootstricttest.py",
 ]

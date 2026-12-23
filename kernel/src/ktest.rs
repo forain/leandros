@@ -1645,7 +1645,7 @@ fn t_kmodkapi() -> T {
         t.check(a.is_some(), concat!($n, " in KSYMTAB"));
         match a { Some(a) => Some(unsafe { core::mem::transmute::<usize, $ty>(a) }), None => None }
     }}; }
-    t.check(exports::ksymtab().len() == exports::NEXPORTS, "ksymtab length == NEXPORTS (the sum of all tables)");
+    t.check(exports::ksymtab().len() == exports::NEXPORTS, &format!("ksymtab length {} == {} (the sum of all tables)", exports::ksymtab().len(), exports::NEXPORTS));
     say!("kmodkapi: {} exports", exports::NEXPORTS);
     t.check(exports::lookup("kapi_wifi_register").is_some(), "kapi_wifi_register in KSYMTAB");
     for n in ["kapi_drm_register", "kapi_drm_offset_alloc", "kapi_drm_offset_release", "kapi_fence_wait", "kapi_syncobj_install",
@@ -2182,7 +2182,7 @@ fn t_kmodload() -> T {
     let ping = exports::lookup("kapi_ktest_ping");
     t.check(ping.is_some(), "kapi_ktest_ping found by KSYMTAB walk");
     let ping = ping.unwrap_or(0) as u64;
-    t.check(exports::ksymtab().len() == exports::NEXPORTS, "ksymtab length == NEXPORTS");
+    t.check(exports::ksymtab().len() == exports::NEXPORTS, "ksymtab length == NEXPORTS (the sum of all tables)");
 
     // positive
     let tc = kmod_elf::text_tailcall(M, ping);
@@ -3147,37 +3147,41 @@ fn kmodkapi_k2b(t: &mut T) {
     registry::release_all(b);
     t.check(drivers::power_sysfs::bl_count(b.0 as u32) == 0, "k2b: second owner withdrawn");
 
-    // Page references. What a free gives back is read from buddy::free_pages(), a global counter: init and the servers
-    // start on the other CPUs meanwhile, and a free can wait for an unmap to be acknowledged. So the references are
-    // checked in every round, and the counter has to be exact in 3 of up to 100 rounds: a page that is not given back
-    // is missing in all of them. Bounded: 1 s, under the 2 s tick watchdog.
-    // Busy-wait, not msleep: a sleeping ktest thread sometimes never came back on x86 KVM.
-    let (mut exact, mut seen, mut got, mut refs) = (0, (0, 0, 0, 0, 0), true, true);
-    for _ in 0..100 {
-        if exact == 3 || !got || !refs { break; }
+    // page references. Whether a page came back is asked of that very page: the count of free pages is
+    // moved by every CPU, and init and the servers still start while this runs. A freed page can still be
+    // handed out again before we look, or wait for an unfinished kernel unmap (kva::free_frames), so a
+    // round that does not see it free is repeated; a page that is never given back fails every round.
+    let (mut half, mut whole, mut single) = (false, false, false);
+    for round in 0..50 {
+        if round != 0 { kthread::udelay(10_000); }
         let p = exports::kapi_page_alloc(1, 0);
-        let q = exports::kapi_page_alloc(0, 0);
-        got = p != 0 && q != 0;
-        if !got { break; }
+        if p == 0 { t.check(false, "k2b: page_alloc order 1"); break; }
         let p0 = p as usize;
         let frames = [p0];
         exports::kapi_page_ref_many(frames.as_ptr(), 1);
         exports::kapi_page_ref_many(core::ptr::null(), 4);
-        refs = mm::pageref::get(p0) == 2 && mm::pageref::get(p0 + 4096) == 1; // the listed frame only
-        let f0 = mm::buddy::free_pages();
-        refs &= exports::kapi_page_free_pinned(p, 1); // reports a still-held page
-        let f1 = mm::buddy::free_pages();
-        refs &= mm::pageref::get(p0) == 1; // our reference is gone, the other one stays
+        let refs = (mm::pageref::get(p0), mm::pageref::get(p0 + 4096));
+        let held = exports::kapi_page_free_pinned(p, 1);
+        let left = mm::pageref::get(p0);
+        half |= mm::buddy::frame_is_free(p0 + 4096);
+        let kept = !mm::buddy::frame_is_free(p0);
         exports::kapi_page_free(p, 0);
-        let f2 = mm::buddy::free_pages();
-        refs &= !exports::kapi_page_free_pinned(q, 0); // nobody else holds it
-        let f3 = mm::buddy::free_pages();
-        seen = (f0, f1, f2, f3, exact);
-        if f1 == f0 + 1 && f2 == f1 + 1 && f3 == f2 + 1 { exact += 1; } else { kthread::udelay(10_000); }
+        whole |= mm::buddy::frame_is_free(p0);
+        let q = exports::kapi_page_alloc(0, 0);
+        let q_held = q != 0 && exports::kapi_page_free_pinned(q, 0);
+        single |= q == 0 || mm::buddy::frame_is_free(q as usize);
+        // These do not depend on other CPUs: every round must get them right.
+        let sure = refs == (2, 1) && held && left == 1 && kept && !q_held;
+        if !sure || (half && whole && single) || round == 49 {
+            t.check(refs == (2, 1), "k2b: ref_many counts the listed frame only");
+            t.check(held, "k2b: free_pinned reports a still-held page");
+            t.check(left == 1 && kept, &format!("k2b: free_pinned dropped our ref and kept the held page (ref {}, kept {})", left, kept));
+            t.check(half, &format!("k2b: free_pinned freed the unheld page ({} rounds)", round + 1));
+            t.check(whole, &format!("k2b: last holder frees the held page ({} rounds)", round + 1));
+            t.check(!q_held && single, "k2b: free_pinned on an unshared block frees it whole");
+            break;
+        }
     }
-    t.check(got, "k2b: page_alloc order 1 and 0");
-    t.check(refs, "k2b: ref_many counts the listed frame only, free_pinned drops our reference and reports a still-held page");
-    t.check(exact == 3, &format!("k2b: free_pinned frees the unheld page, the last holder the held one, an unshared block goes whole (free pages {:?})", seen));
 
     // memory totals
     let mut mi = [0u64; 3];
