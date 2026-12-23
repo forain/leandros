@@ -47,6 +47,7 @@
 //!        fpostest -r <file>...      only the reading cases, on a file of any content (read-only file systems)
 //!        fpostest -d <dir>...       only getdents, on an existing directory
 //!        fpostest -l <dir>...       pread and pwrite on a loop device whose file is in the directory (root)
+//!        fpostest -L <dir>...       that file taken away, changed or cut short while the loop device is in use (root)
 //!        fpostest -b <dir>          cost of read, write, lseek, dup, close, fork, mmap, pipe with nobody else at it (`BENCH alone_read1=...`, ns)
 //!        fpostest -x <file|fd> [how]  read it once from every thread and end (fusetest: a file that never answers).
 //!                                   how: after 0.3 s, with the threads still in read, the first thread does `exit`
@@ -56,6 +57,7 @@
 //! Prints `<dir> <case> <threads|procs>: PASS|FAIL ...`, then `FPOSTEST: PASS` or `FPOSTEST: FAIL n`.
 
 mod dup;
+mod loops;
 mod map;
 
 use std::ffi::CString;
@@ -981,7 +983,7 @@ fn main() {
     let mut o = Out { bad: 0 };
     unsafe { alarm(600); }
     let (mode, rest) = match a.first().map(|s| s.as_str()) {
-        Some(m @ ("-r" | "-d" | "-l" | "-b")) => (m, &a[1..]),
+        Some(m @ ("-r" | "-d" | "-l" | "-L" | "-b")) => (m, &a[1..]),
         Some("-c") if a.len() >= 3 => ("-c", &a[2..]),
         _ => ("", &a[..]),
     };
@@ -1005,11 +1007,12 @@ fn main() {
         return;
     }
     if a.first().map(|s| s.as_str()) == Some("-9") { std::process::exit(9); }
-    if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -c case dir... | dir...]"); std::process::exit(2); }
+    if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -L dir... | -c case dir... | dir...]"); std::process::exit(2); }
     if mode == "-c" && !CASES.contains(&a[1].as_str()) { eprintln!("fpostest: no case {}", a[1]); std::process::exit(2); }
     for d in rest {
         if mode == "-b" { bench(d); continue; }
         if mode == "-l" { loop_dev(&mut o, d); continue; }
+        if mode == "-L" { loops::all(&mut o, d); continue; }
         for (procs, how) in [(false, "threads"), (true, "procs")] {
             match mode {
                 "-r" => any_file(&mut o, d, procs, how),

@@ -218,7 +218,7 @@ pub fn dev_open(pid: u32, is_blk: bool, maj: u32, min: u32, flags: u32, via: Opt
 pub fn dev_open_nocg(pid: u32, is_blk: bool, maj: u32, min: u32, flags: u32, via: Option<&[u8]>) -> Result<VnodeKind, i32> {
     if is_blk {
         return match block::dev_for_rdev(maj, min) {
-            Some(dev) => Ok(block_open(dev, flags)),
+            Some(dev) => block_open(dev, flags, || block::dev_for_rdev(maj, min)),
             None => Err(-6), // ENXIO
         };
     }
@@ -236,10 +236,9 @@ pub fn dev_open_nocg(pid: u32, is_blk: bool, maj: u32, min: u32, flags: u32, via
     }
 }
 
-/// A raw block device node (or `/dev/loop-control`).
-pub fn block_open(dev: u16, flags: u32) -> VnodeKind {
-    let pos = if flags & O_APPEND != 0 { block::dev_size(dev) } else { 0 };
-    VnodeKind::BlockDev { dev, pos }
+/// A raw block device node (or `/dev/loop-control`); `lookup` is what found it (see `block::open_node`).
+pub fn block_open(dev: u16, flags: u32, lookup: impl Fn() -> Option<u16>) -> Result<VnodeKind, i32> {
+    block::open_node(dev, flags, lookup).ok_or(-6) // ENXIO
 }
 
 /// Every open of the multiplexor is a new pair; a devpts instance's ptmx allocates in that
@@ -305,7 +304,7 @@ fn builtin_open(b: Bi, pid: u32, flags: u32, via: Option<&[u8]>) -> Result<Vnode
             return ptmx_open(pid, inst, flags);
         }
         Bi::LoopControl => match block::dev_for_rdev(10, 237) {
-            Some(dev) => block_open(dev, flags),
+            Some(dev) => block_open(dev, flags, || Some(dev))?,
             None => return Err(-6),
         },
     })
