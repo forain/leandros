@@ -132,6 +132,7 @@ unsafe fn err_errno(prefix: &[u8]) {
     let msg: &[u8] = match e {
         1 => b"operation not permitted",
         6 => b"no such device",
+        16 => b"busy (a file is open for writing, or the mount is in use)",
         19 => b"no such device (not yet registered)",
         22 => b"invalid argument (no f2fs volume there?)",
         30 => b"read-only device (use -r or -o ro)",
