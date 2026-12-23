@@ -1899,7 +1899,9 @@ static void port_reuse(void)
     char *m = fd >= 0 ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     check("portreuse_mmap", m != MAP_FAILED);
     if (m != MAP_FAILED) memcpy(m, "MINE", 4);
-    umount(mp); umount(U);
+    /* busy with the file and the mapping */
+    if (fd >= 0) check("portreuse_umount_ebusy", umount(mp) == -1 && errno == EBUSY);
+    umount2(mp, MNT_DETACH); umount2(U, MNT_DETACH);
     int ru = mount("tmpfs", U, "tmpfs", 0, "");
     if (ru == 0) { snprintf(p, sizeof p, "%s/g", U); int g = open(p, O_CREAT | O_WRONLY, 0644); char o2[8192]; memset(o2, 'G', sizeof o2); if (g >= 0) { write(g, o2, sizeof o2); close(g); } }
     if (m != MAP_FAILED) {
