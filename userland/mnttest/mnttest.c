@@ -2662,6 +2662,61 @@ static int mro_noexec(int m) {
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 77) { printf("  noexec exec st=%d\n", st); return 11; }
     return 0;
 }
+/* The mount an open file is on counts, not the name it had. bit 0: unlinked before the check; 1: umount -l before it;
+ * 2: the noexec mount is a bind of a plain one (else the tmpfs itself); 3: in a mount namespace. */
+static int desc_flags(int mode) {
+    mkdir("/tmp/mrd", 0755); mkdir("/tmp/mre", 0755);
+    if (mode & 8) { if (unshare(CLONE_NEWNS) < 0) return 91; mount("", "/", NULL, MS_REC | MS_PRIVATE, NULL); }
+    const char *on = (mode & 4) ? "/tmp/mre" : "/tmp/mrd";
+    if (mount("tmpfs", "/tmp/mrd", "tmpfs", (mode & 4) ? 0 : MS_NOEXEC, NULL) < 0) return 92;
+    int rc = 0, fd = -1, plain = -1;
+    if ((mode & 4) && (mount("/tmp/mrd", on, NULL, MS_BIND, NULL) < 0 || mount(NULL, on, NULL, MS_BIND | MS_REMOUNT | MS_NOEXEC, NULL) < 0)) rc = 93;
+    int in = open("/bin/mnttest", O_RDONLY), out = open("/tmp/mrd/m", O_WRONLY | O_CREAT, 0755);
+    char buf[4096]; ssize_t n;
+    while (in >= 0 && out >= 0 && (n = read(in, buf, sizeof buf)) > 0) if (write(out, buf, n) != n) { rc = 94; break; }
+    close(in); close(out);
+    char p[64]; snprintf(p, sizeof p, "%s/m", on);
+    fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (mode & 4) plain = open("/tmp/mrd/m", O_RDONLY | O_CLOEXEC);
+    if (!rc && fd < 0) rc = 95;
+    if (mode & 1) unlink("/tmp/mrd/m");
+    if (mode & 2) { umount2(on, MNT_DETACH); if (mode & 4) umount2("/tmp/mrd", MNT_DETACH); }
+    if (!rc) {
+        errno = 0; void *a = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+        if (a != MAP_FAILED || errno != EPERM) { printf("  mode %d mmap errno=%d\n", mode, errno); rc = 10; }
+    }
+    for (int i = 0; !rc && i < 3; i++) {
+        /* 0: the descriptor, 1: its /proc name, 2: the same file through the plain mount. A file without a name is not run at all. */
+        if (i == 2 && (plain < 0 || mode & 3)) break;
+        pid_t c = fork();
+        if (c == 0) {
+            char *av[] = { "m", "child-ok", NULL }, *ev[] = { NULL };
+            snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+            if (i == 1) execve(p, av, ev); else syscall(SYS_execveat, i ? plain : fd, "", av, ev, 0x1000);
+            _exit(errno == EACCES ? 77 : 78);
+        }
+        int st = 0; waitpid(c, &st, 0);
+        int x = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        if (x != (i == 2 ? 42 : 77) && !(mode & 3 && x == 78)) { printf("  mode %d way %d st=%d\n", mode, i, st); rc = 11 + i; }
+    }
+    close(fd); close(plain);
+    if (!(mode & 2)) { if (mode & 4) umount(on); umount("/tmp/mrd"); }
+    return rc;
+}
+/* A memfd is on no such mount. */
+static int memfd_runs(int m) {
+    (void)m;
+    int in = open("/bin/mnttest", O_RDONLY), fd = syscall(SYS_memfd_create, "m", 1u);
+    char buf[4096]; ssize_t n;
+    if (in < 0 || fd < 0) return 91;
+    while ((n = read(in, buf, sizeof buf)) > 0) if (write(fd, buf, n) != n) return 92;
+    if (mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) == MAP_FAILED) return 10;
+    pid_t c = fork();
+    char *av[] = { "m", "child-ok", NULL }, *ev[] = { NULL };
+    if (c == 0) { syscall(SYS_execveat, fd, "", av, ev, 0x1000); _exit(78); }
+    int st = 0; waitpid(c, &st, 0);
+    return WIFEXITED(st) && WEXITSTATUS(st) == 42 ? 0 : 11;
+}
 static int mro_nodev(int m) {
     (void)m;
     mkdir("/tmp/mrn", 0755); mkdir("/tmp/mrv", 0755);
@@ -3819,6 +3874,11 @@ static void mro_suite(void) {
     report("mntro_fd_attr_erofs", nn_in_child(mro_fd_attr, 0));
     report("mntro_noexec_eacces", nn_in_child(mro_noexec, 0));
     report("mntro_nodev_eacces", nn_in_child(mro_nodev, 0));
+    for (int m = 0; m < 16; m++) {
+        char nm[48]; snprintf(nm, sizeof nm, "mnt_open_file_flags_%d", m);
+        report(nm, nn_in_child(desc_flags, m));
+    }
+    report("mnt_memfd_runs", nn_in_child(memfd_runs, 0));
     report("mntro_thread_fd_attr_erofs", nn_in_child(mro_thread_case, 0));
     report("mntro_thread_mmap_exec_denied", nn_in_child(mro_thread_case, 1));
     flatrun3_suite();

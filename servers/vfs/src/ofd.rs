@@ -336,6 +336,13 @@ pub fn mnt_of(id: u32) -> Option<(u16, u32)> {
     t.s.get(i).filter(|e| e.gen == g && e.refs != 0 && e.mnt != 0).map(|e| (e.mns, e.mnt))
 }
 
+/// All of it: (namespace, mount id, flags at open time), in one look.
+pub fn mnt_rec(id: u32) -> Option<(u16, u32, u8)> {
+    let (i, g) = split(id)?;
+    let t = OFDS.lock();
+    t.s.get(i).filter(|e| e.gen == g && e.refs != 0 && e.mnt != 0).map(|e| (e.mns, e.mnt, e.mfl))
+}
+
 /// The mount flags recorded by `set_mnt` at open time.
 pub fn mnt_flags_of(id: u32) -> Option<u8> {
     let (i, g) = split(id)?;

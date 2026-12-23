@@ -144,7 +144,7 @@ mount option `fscore=0|1` per mount.
   fscore-filemap.md "FUSE shared mappings"): stores through `MAP_SHARED` are seen by other mappers and read(2) and reach the
   daemon on msync / close / the 5 s flusher / umount. `MAP_SHARED` + `PROT_WRITE` needs an O_RDWR descriptor (EACCES
   otherwise); DIRECT_IO files are ENODEV shared. An executable image is still read eagerly (`can_exec` false); exec needs an x
-  bit and respects `MS_NOEXEC` (host namespace FUSE mounts record it: `vfs::set_mount_noexec`).
+  bit and respects `MS_NOEXEC` (`vfs::set_mount_flags` records it).
 * **Open (not done in this lane)**: POLL (+ `NOTIFY_POLL`), restricted IOCTL and COPY_FILE_RANGE need VFS/kernel routing
   for mounted files (`handle_ioctl` answers ENOTTY, `copy_file_range` is `sendfile` on the descriptors' own offsets, poll
   treats mounted files as always ready); `STORE` does not extend the size.

@@ -1059,7 +1059,7 @@ pub fn mount_hidden(sb: u32, sb_root: &[u8], o: &MountOpts, uid: u32, gid: u32, 
     let Ok(s) = core::str::from_utf8(sb_root) else { return -22 };
     let prefix: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(s).into_boxed_str());
     let r = mount_inner(prefix, o, uid, gid, rdonly, nodev, Some(sb), "tmpfs");
-    if r == 0 { vfs_server::set_mount_nosuid(prefix, nosuid); vfs_server::set_mount_noexec(prefix, noexec); }
+    if r == 0 { vfs_server::set_mount_flags(prefix, (nosuid as usize) << 1 | (nodev as usize) << 2 | (noexec as usize) << 3); }
     r
 }
 
@@ -1067,7 +1067,6 @@ pub fn mount_hidden(sb: u32, sb_root: &[u8], o: &MountOpts, uid: u32, gid: u32, 
 /// instance alive (detached) until they close.
 pub fn sb_destroy(sb_root: &[u8]) {
     let Ok(s) = core::str::from_utf8(sb_root) else { return };
-    vfs_server::set_mount_noexec(s, false);
     unmount(s, false, true);
 }
 

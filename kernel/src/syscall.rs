@@ -3163,7 +3163,7 @@ fn sys_mmap_of(addr: usize, len: usize, prot: usize,
     let t0 = monotonic_ns();
     // A file on a noexec mount cannot be mapped executable (Linux: EPERM),
     // private or shared. The VMA remembers it so mprotect refuses too.
-    let noexec_file = !file.is_none() && vfs::fd_on_noexec_mount(current_pid(), fd, file);
+    let noexec_file = !file.is_none() && vfs::file_on_noexec_mount(file);
     if noexec_file && prot & 4 != 0 { return -1; } // EPERM
     // A MAP_SHARED mapping of a file that was not opened for writing can never become writable (Linux clears
     // VM_MAYWRITE): mprotect(PROT_WRITE) on it is EACCES, whatever the file system.
@@ -6940,19 +6940,17 @@ fn held_inode_perm(p: &mut ExecProbe, pid: u32) -> isize {
         Err(e) => e,
     }
 }
-/// Host path of the held file (VFS_FD_PATH through the private table): where the open actually landed, symlinks
-/// resolved.
-fn held_host_path(p: &ExecProbe) -> Option<alloc::vec::Vec<u8>> {
-    let mut out = try_zeroed(HOST_PATH_MAX)?;
-    let msg = make_vfs_msg(vfs::VFS_FD_PATH, &[p.fd as u64, out.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
-    let n = vfs_reply_val(&vfs::handle(&msg, p.key));
-    if n <= 0 || n as usize > HOST_PATH_MAX || out[0] != b'/' { return None; }
-    out.truncate(n as usize);
-    Some(out)
-}
-/// MS_NOEXEC of the mount the held file is on (symlinks resolved), as Linux `path_noexec` on the final file.
-fn held_on_noexec(p: &ExecProbe) -> bool {
-    held_host_path(p).map_or(false, |h| vfs::path_on_noexec_mount(&h))
+/// `MNT_NOSUID | MNT_NODEV | MNT_NOEXEC` of the mount the held file is on: where the open landed, symlinks resolved.
+fn held_mnt_flags(p: &ExecProbe) -> u8 { vfs::fd_mount_flags(p.key, p.fd) }
+/// The same bits (and MNT_RDONLY) of the mounts `kp` goes through: the last one of the caller's namespace, the one a
+/// descriptor the path starts from was opened on, and the one of the backing path.
+fn kp_mnt_flags(kp: &KPath) -> u8 {
+    let mut f = 0;
+    if kp.mnt_id != 0 { f |= vfs::mnt::flags_of(sched::current_mntns(), kp.mnt_id); }
+    if kp.ctx_pid != 0 { f |= vfs::mnt::callctx_get(kp.ctx_pid, kp.ptr()).and_then(|c| c.hidden_flags).unwrap_or(0); }
+    if vfs::path_on_noexec_mount(kp.bytes()) { f |= vfs::mnt::MNT_NOEXEC; }
+    if vfs::path_on_nosuid_mount(kp.bytes()) { f |= vfs::mnt::MNT_NOSUID; }
+    f
 }
 /// The held inode is the one `kp` names now (st_dev + st_ino of a path stat as the caller).
 fn held_is_path(p: &ExecProbe, kp: &KPath, pid: u32) -> bool {
@@ -7033,14 +7031,7 @@ fn parse_shebang(buf: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
 /// (ENOSYS: the initrd) falls back to the stat mode bits.
 fn exec_permitted(kp: &KPath, pid: u32) -> isize {
     const X_OK: u64 = 1;
-    // MS_NOEXEC on the file's mount (mount namespaces other than the host's).
-    if kp.mnt_id != 0 && vfs::mnt::flags_of(sched::current_mntns(), kp.mnt_id) & vfs::mnt::MNT_NOEXEC != 0 { return -13; }
-    // A path below a dirfd hidden from this namespace keeps its originating mount's flags.
-    if kp.ctx_pid != 0 {
-        if let Some(cx) = vfs::mnt::callctx_get(kp.ctx_pid, kp.ptr()) {
-            if cx.hidden_flags.map_or(false, |f| f & vfs::mnt::MNT_NOEXEC != 0) { return -13; }
-        }
-    }
+    if kp_mnt_flags(kp) & vfs::mnt::MNT_NOEXEC != 0 { return -13; }
     let amsg = make_vfs_msg(vfs::VFS_ACCESS, &[kp.ptr() as u64, X_OK]);
     let ar = vfs_reply_val(&vfs::handle(&amsg, pid));
     // Only a refusal is an answer: a missing file (ENOENT) or a filesystem
@@ -7072,7 +7063,7 @@ fn exec_setid(kp: &KPath, pid: u32, fst: Option<&[u8; STAT_SIZE]>) -> (Option<u3
     // mount the path went through, ignores the set-ID bits.
     let mut crossed = false;
     let _ = backing_walk(kp.ns_bytes(), &mut crossed);
-    if crossed || vfs::path_on_nosuid_mount(kp.bytes()) { return (None, None); }
+    if crossed || kp_mnt_flags(kp) & vfs::mnt::MNT_NOSUID != 0 { return (None, None); }
     // The mode and owner come from the very inode the loader reads (fstat of the
     // exec fd), not from a second path lookup that could name another file.
     let mut stat_buf = [0u8; STAT_SIZE];
@@ -7386,13 +7377,8 @@ fn sys_execveat(dirfd: usize, path_ptr: usize, argv_ptr: usize, envp_ptr: usize,
         } else {
             match fd_host_path(dirfd) { Some(h) => h, None => return -9 }
         };
-        // The fd keeps its vfsmount: MS_NOEXEC of the mount it was opened on applies.
-        let nx = match vfs::fd_mnt(current_pid(), dirfd) {
-            Some((n, m)) => vfs::mnt::flags_opt(n, m).or_else(|| vfs::fd_mnt_flags(current_pid(), dirfd)),
-            None => None,
-        };
-        if nx.map_or(false, |f| f & vfs::mnt::MNT_NOEXEC != 0) { return -13; }
-        let kp = KPath::raw(&host);
+        // The fd keeps its vfsmount: MS_NOEXEC and MS_NOSUID of the mount it was opened on apply.
+        let kp = kp_through_fd(KPath::raw(&host), dirfd);
         return sys_execve_kp(kp, argv_ptr, envp_ptr, cloexec & 1 != 0);
     }
     let kp = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
@@ -7470,7 +7456,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
             Err(e) => return e, // not a regular file
         };
         // MS_NOEXEC of the mount the held file is on (a file or directory symlink into one is not caught by the path).
-        if held_on_noexec(&p) { return -13; } // EACCES
+        if held_mnt_flags(&p) & vfs::mnt::MNT_NOEXEC != 0 { return -13; } // EACCES
         if p.buf.len() < 2 || &p.buf[..2] != b"#!" { probe = Some(p); break; }
         // A script: its fd is not needed again, only its first line.
         let perm = held_exec_perm(&mut p, pid);
@@ -7528,7 +7514,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
             if p.honoured { let r = held_inode_perm(p, pid); if r != 0 { return r; } }
             // MS_NOSUID of the mount the held file is on: the path check in exec_setid reads `kpath` as written,
             // so a symlink (file or directory component) into a nosuid mount escaped it.
-            let nosuid = held_host_path(p).map_or(true, |h| vfs::path_on_nosuid_mount(&h));
+            let nosuid = held_mnt_flags(p) & vfs::mnt::MNT_NOSUID != 0;
             if nosuid || !held_is_path(p, &kpath, pid) { setid_uid0 = None; setid_gid0 = None; }
         }
     }
@@ -7759,6 +7745,8 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
             Ok(k) => k,
             Err(_) => { drop(new_as); return -2; }
         };
+        // Linux open_exec: the interpreter comes from no noexec mount either.
+        if kp_mnt_flags(&interp_kp) & vfs::mnt::MNT_NOEXEC != 0 { drop(new_as); return -13; }
         let interp_path = match core::str::from_utf8(interp_kp.bytes()) {
             Ok(s) => s,
             Err(_) => { drop(new_as); return -8; }
@@ -10683,7 +10671,7 @@ fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
                 }
                 if let Some(host) = fd_host_path(fd) {
                     // Unlinked or replaced: its dead path no longer names the file, the VFS reopens by handle.
-                    let hk = KPath::raw(&host);
+                    let hk = kp_through_fd(KPath::raw(&host), fd);
                     let (mut a, mut b2) = ([0u8; STAT_SIZE], [0u8; STAT_SIZE]);
                     let m1 = make_vfs_msg(vfs::VFS_FSTAT, &[fd as u64, a.as_mut_ptr() as u64]);
                     let m2 = make_vfs_msg(vfs::VFS_STAT, &[hk.ptr() as u64, b2.as_mut_ptr() as u64]);
@@ -11119,10 +11107,11 @@ fn may_mount() -> bool {
 /// O_PATH and mounts on the link). The VFS answers with the backing path, so
 /// it is mapped back through the caller's tree; a backing path with no name in
 /// the namespace (the hidden superblock space) never leaks out: EINVAL.
-/// `MS_RDONLY|MS_NODEV|MS_NOEXEC` of a mount(2) flags word as ns-0 mount flags.
+/// `MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC` of a mount(2) flags word as ns-0 mount flags.
 fn ns0_mnt_flags(flags: usize) -> u8 {
     let mut f = 0u8;
     if flags & 1 != 0 { f |= vfs::mnt::MNT_RDONLY; }
+    if flags & 2 != 0 { f |= vfs::mnt::MNT_NOSUID; }
     if flags & 4 != 0 { f |= vfs::mnt::MNT_NODEV; }
     if flags & 8 != 0 { f |= vfs::mnt::MNT_NOEXEC; }
     f
@@ -11282,7 +11271,10 @@ fn do_mount(
                 .and_then(|src| vfs::mounts().find(|e| e.prefix.as_bytes() == &src[..]));
             if let Some(e) = inst {
                 let r = remount_f2fs(e.prefix, e.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
-                if r == 0 { vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags)); }
+                if r == 0 {
+                    vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags));
+                    vfs::alias::set_suid(target_path.ns_bytes(), flags & MS_NOSUID == 0);
+                }
                 return r;
             }
         }
@@ -11300,8 +11292,8 @@ fn do_mount(
         // proc and the like have no handler: nothing to commit.
         let r = crate::fstype::get(entry.fstype).and_then(|ty| ty.def().remount)
             .and_then(|f| f(entry.prefix, entry.port, flags & MS_RDONLY != 0, Some(flags), &data)).unwrap_or(0);
-        // A remount's flags replace the old ones, nosuid included; a refused one changes nothing.
-        if r == 0 { vfs::set_mount_nosuid(entry.prefix, flags & MS_NOSUID != 0); }
+        // A remount's flags replace the old ones; a refused one changes nothing.
+        if r == 0 { vfs::set_mount_flags(entry.prefix, flags); }
         return r;
     }
     const MS_BIND: usize = 4096;
@@ -11755,7 +11747,7 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
             }));
             for p in &ports { fscore::stack::pin_port(*p); }
             OVL_MOUNTS.lock().push((mp, port, ports, mid));
-            vfs::set_mount_nosuid(mp, c.flags & MS_NOSUID_BIT != 0);
+            vfs::set_mount_flags(mp, c.flags);
             0
         }
         Err(e) => { vfs::ovl::unregister(mid); e as isize }
@@ -11912,7 +11904,7 @@ pub(crate) fn mount_xfs(c: &MountCall<'_>) -> isize {
             fs: m.fs, ro: Some(m.ro), fence: Some(!m.owns_fence),
         })
     }) {
-        Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); 0 }
+        Ok(_) => { vfs::set_mount_flags(mount_point, c.flags); 0 }
         Err(e) => e as isize,
     }
 }
@@ -11964,7 +11956,7 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
     }
     match crate::fstype::serve_mount(ty, dev, mount_point, read_only, ro_only,
                                      |_port| fst.get_tree(&ctx).map_err(|e| -e.0)) {
-        Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); vfs::set_mount_noexec(mount_point, c.flags & 8 != 0); 0 }
+        Ok(_) => { vfs::set_mount_flags(mount_point, c.flags); 0 }
         Err(e) => e as isize,
     }
 }
@@ -11982,10 +11974,10 @@ pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     }
     match f2fs_server::mount_shared(dev_idx, mount_point, c.target.ns_bytes(), read_only, c.flags & MS_NOSUID_BIT != 0, data) {
         f2fs_server::MountRes::New(_) => {
-            vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0);
+            vfs::set_mount_flags(mount_point, c.flags);
             0
         }
-        f2fs_server::MountRes::Attached => 0,
+        f2fs_server::MountRes::Attached => { vfs::alias::set_flags(c.target.ns_bytes(), ns0_mnt_flags(c.flags & !1)); 0 }
         f2fs_server::MountRes::Busy => -16, // EBUSY
         f2fs_server::MountRes::Failed(e) => e,
     }
@@ -12720,7 +12712,7 @@ fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_
     let fst: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(fstype).into_boxed_str());
     let r = fuse_server::mount(open_id, prefix, source, fst, &opts, flags & MS_RDONLY != 0);
     if r == 0 { crate::fstype::start_remote_flusher(); }
-    if r == 0 { vfs::set_mount_nosuid(prefix, flags & MS_NOSUID != 0); vfs::set_mount_noexec(prefix, flags & 8 != 0); }
+    if r == 0 { vfs::set_mount_flags(prefix, flags); }
     r
 }
 
@@ -12774,7 +12766,7 @@ pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isiz
     if !memfs_server::is_mounted(t) { return None; }
     let r = memfs_server::unmount(t, umount_flags & 1 != 0, umount_flags & 2 != 0);
     if r == 0 {
-        vfs::set_mount_noexec(t, false); vfs::inotify_unmounted(target_str.as_bytes());
+        vfs::inotify_unmounted(target_str.as_bytes());
         if fscore::detach::count() != 0 { crate::fsdetach::start_reaper(); crate::fstype::reap_detached(); } // a detached memfs is reaped by the shared reaper too
     }
     Some(r)
@@ -12787,7 +12779,6 @@ pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize
     if umount_flags & 3 == 0 { drain_map_holds(); }
     // MNT_FORCE (1) | MNT_DETACH (2)
     let r = fuse_server::unmount(target_str, umount_flags & 3 != 0);
-    if r == 0 { vfs::set_mount_noexec(target_str.trim_end_matches('/'), false); }
     if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
     Some(r)
 }
@@ -12826,7 +12817,6 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
         drain_map_holds();
         if (fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port))
             && crate::fsdetach::detach_f2fs(target_str, port) {
-            vfs::set_mount_noexec(target_str.trim_end_matches('/'), false);
             vfs::inotify_unmounted(target_str.as_bytes());
             crate::fstype::reap_detached(); // the last holder may have gone in the meantime
             return Some(0);
@@ -12860,7 +12850,6 @@ pub(crate) fn remount_tmpfs(prefix: &str, _port: u32, ro: bool, flags: Option<us
     if !memfs_server::is_mounted(prefix) { return None; }
     let ds = match data() { Ok(d) => d, Err(e) => return Some(e) };
     let r = memfs_server::remount(prefix, ro, flags.map(|f| f & 4 != 0), &ds);
-    if r == 0 { if let Some(f) = flags { vfs::set_mount_noexec(prefix, f & 8 != 0); } }
     Some(r)
 }
 
@@ -15140,7 +15129,11 @@ fn hidden_below(mut host: Vec<u8>, rel: &[u8], fd: usize) -> Result<KPath, isize
     // root/cwd, which only the namespace walk (backing_walk_*: ptrace gate, mount
     // namespace, chroot) can translate. Never hand them to the VFS as host paths.
     if proc_magic_hop(&host) { return Err(-40); } // ELOOP
-    let mut kp = KPath::raw(&host);
+    Ok(kp_through_fd(KPath::raw(&host), fd))
+}
+
+/// `kp`, a backing path reached through descriptor `fd`, with the flags of the mount `fd` was opened on.
+fn kp_through_fd(mut kp: KPath, fd: usize) -> KPath {
     // The fd keeps its vfsmount: enforce that mount's flags (live if the mount
     // still exists, else as recorded at open). Unknown mount => read-only.
     let fl = match vfs::fd_mnt(current_pid(), fd) {
@@ -15151,12 +15144,12 @@ fn hidden_below(mut host: Vec<u8>, rel: &[u8], fd: usize) -> Result<KPath, isize
         },
         None => 0, // opened outside any mount-ns tree (ns 0): no per-mount flags
     };
-    if fl & (vfs::mnt::MNT_RDONLY | vfs::mnt::MNT_NODEV | vfs::mnt::MNT_NOEXEC) != 0 {
+    if fl & (vfs::mnt::MNT_RDONLY | vfs::mnt::MNT_NODEV | vfs::mnt::MNT_NOEXEC | vfs::mnt::MNT_NOSUID) != 0 {
         let pid = current_pid();
         vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: Vec::new(), mnt_id: vfs::fd_mnt(pid, fd).map_or(0, |x| x.1), hidden_flags: Some(fl), ns: None });
         kp.ctx_pid = pid;
     }
-    Ok(kp)
+    kp
 }
 
 /// `/proc/<own pid>/fd/N[/rest]` → (N, rest without its leading '/'), for
