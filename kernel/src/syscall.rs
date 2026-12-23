@@ -3978,15 +3978,15 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     let acc_rdwr = file.mounted().is_some() && acc == O_RDWR;
     // A REMOTE file system (FUSE): a DIRECT_IO file cannot be shared-mapped (Linux: ENODEV, unless the daemon negotiated
     // FUSE_DIRECT_IO_ALLOW_MMAP, which sets DIO_MMAP). A private map of one is demand-paged like any other, never read here:
-    // mmap(2) must not wait for the daemon's READ. Its pages come fresh: what the cache still held goes first.
+    // mmap(2) must not wait for the daemon's READ. The pages of either come fresh: what the cache still held is written and goes first.
     let mut remote_port = None;
     if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
         if fscore::fast::remote(port) {
             remote_port = Some(port);
             let of = fscore::fast::open_flags(port, file_id as u64);
             if of & fscore::OpenFlags::DIRECT_IO != 0 {
-                if flags & MAP_SHARED == 0 { fscore::fast::map_direct(port, file_id as u64); }
-                else if of & fscore::OpenFlags::DIO_MMAP == 0 { return -19; } // ENODEV
+                if flags & MAP_SHARED != 0 && of & fscore::OpenFlags::DIO_MMAP == 0 { return -19; } // ENODEV
+                fscore::fast::map_direct(port, file_id as u64);
             }
         }
     }
