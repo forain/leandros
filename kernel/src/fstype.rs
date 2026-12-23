@@ -741,7 +741,7 @@ pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize>
         }
     } else {
         // What takes long is written while the mount is still there: a caller who is killed meanwhile leaves it as it was.
-        let sv = MOUNTS.lock().iter().find(|m| m.mp == target).map(|m| m.serve.clone());
+        let sv = MOUNTS.lock().iter().find(|m| m.port == port).map(|m| m.serve.clone());
         if let Some(sv) = sv {
             if sv.sync_before_umount().is_err() { return Some(-4); }
             if check && sv.info.name != "overlay" {
