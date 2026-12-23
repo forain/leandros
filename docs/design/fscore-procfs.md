@@ -357,3 +357,21 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
   it cannot be had.
 * Fixed-size buffers up to 32 KiB stay (sysfs attributes, `vtstat`, `cpufreq`): the allocator retries those.
 * Test: `oomtest procseq` (suite `procseq`, also in `regress`); timing: `oomtest procbench`.
+
+## All of /proc/sys (card proc-synth-gaps)
+* The mount claims `/proc/sys` and everything below it (`proc_sys_claim`), names that do not exist included. Only
+  `fs/ovl_selftest` stays with the VFS: its text comes from mounting and writing overlays, which must not run inside a /proc read.
+* New on the tree: `kernel/{hostname,domainname}` (the reader's UTS namespace), `fs/{nr_open,file-max,file-nr}`,
+  `kernel/random/{boot_id,uuid}` (`SysK::Gen`), every fixed value of the RAMFS table (`SysK::Fixed`) and `net/ipv{4,6}/conf/<link>/*`
+  (`ConfProv`, `LinkProv`: the links of the reader's network namespace; `DirProvider::per_caller` keeps the serve layer from remembering a name, or its
+  absence, for a second as it does for other provider names). Files without a
+  store are 0444 and refuse a write open (EACCES) for root too, as on Linux.
+* What changes for programs: the directories list what is in them (`/proc/sys/fs` and `fs/inotify` did not exist as directories,
+  `kernel`, `vm`, `user` left out every file that was not in the RAMFS table, `conf` left out the links), they are 0555, and
+  `d_ino`, `stat` and `fstat` agree. `stat vm/drop_caches` answers for the node that is opened (it said 0444).
+* Checked and already done before: `d_ino` of `/proc/sys` (proctest `proc_root_dirino`), the reopen of an unlinked f2fs/xfs file through
+  `/proc/self/fd/N` (`Serve::reopen_fid`, proctest `deleted_fd[/root]`), owner and start token of pid directories (`procfs.piddirs`),
+  `limits`, `cgroup`, `mountinfo`, `wchan`, `syscall`.
+* Still on the intercepts: `<pid>/{cmdline,fd,fdinfo,exe,cwd,root,ns,uid_map,gid_map,setgroups,oom_score_adj}`, `/proc/net`, the LeandrOS
+  diagnostic files (`PROC_DIAG_FILES`).
+* Tests: proctest `proc_sys_tree`, `proc_sys_conf_netns` (both also pass on Linux).

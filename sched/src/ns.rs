@@ -1420,6 +1420,22 @@ fn if_exists(ns: NsId, name: &[u8]) -> bool {
         if i > 64 { return false; }
     }
 }
+/// `idx`-th link of netns `ns` that has per-interface sysctls of its own (`lo` has static ones), for listing `conf/`.
+pub fn ifctl_link(ns: NsId, idx: usize, out: &mut [u8; 16]) -> usize {
+    let (mut i, mut n) = (0, 0);
+    while i <= 64 {
+        let l = if_name(ns, i, out);
+        if l == 0 { break; }
+        if &out[..l] != b"lo" { if n == idx { return l; } n += 1; }
+        i += 1;
+    }
+    0
+}
+/// Does `ifctl_link` list `name` in netns `ns`?
+pub fn ifctl_has(ns: NsId, name: &[u8]) -> bool { name != b"lo" && if_exists(ns, name) }
+/// File names below `/proc/sys/net/<ipv>/conf/<if>/` (`ipv`: "ipv4" or "ipv6").
+pub fn ifctl_fields(ipv: &str) -> impl Iterator<Item = &'static str> + '_ { IF_FIELDS.iter().filter(move |f| f.0 == ipv).map(|f| f.1) }
+
 fn static_field(ns: NsId, scope: &str, ipv: &str, field: &str) -> u32 {
     let mut buf = [0u8; 64]; let mut n = 0;
     for part in [ipv, "/conf/", scope, "/", field] { for &c in part.as_bytes() { buf[n] = c; n += 1; } }

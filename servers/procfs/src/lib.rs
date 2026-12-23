@@ -245,25 +245,78 @@ impl fscore::synth::DirProvider for RootProv {
 
 fn errno(e: i32) -> fscore::errno::Errno { fscore::errno::Errno(-e) }
 
-/// `/proc/sys/**` files: show and store see the caller, so values are per network / user namespace.
-fn build_sys(fs: &Synth) {
-    for path in vfs_server::proc_sys_files() {
-        let rem: alloc::vec::Vec<u8> = { let mut v = alloc::vec::Vec::with_capacity(path.len() + 1); v.push(b'/'); v.extend_from_slice(path.as_bytes()); v };
-        let rem2 = rem.clone();
-        let rem2g = rem.clone();
-        let show: ShowCx = Arc::new(move |o: &mut Vec<u8>, cx: &fscore::types::Cx| { vfs_server::proc_sys_show(&rem, cx.pid, o); });
-        let store: fscore::synth::Store = Arc::new(move |d: &[u8], cx: &fscore::types::Cx| vfs_server::proc_sys_store(&rem2, cx.pid, d).map_err(errno));
-        let mut sp = Spec::attr_cx_rw(show, store);
-        if let fscore::synth::Kind::AttrCx { size, .. } = &mut sp.kind { *size = 0; }
+/// The file `/proc<rem>` (`rem` = `/sys/...`): show and store see the caller, so values are per network / user / UTS namespace.
+fn sysctl_spec(rem: &[u8], writable: bool) -> Spec {
+    let rem: Arc<[u8]> = rem.into();
+    let r = rem.clone();
+    let show: ShowCx = Arc::new(move |o: &mut Vec<u8>, cx: &fscore::types::Cx| { vfs_server::proc_sys_show(&r, cx.pid, o); });
+    let mut sp = if writable {
+        let r = rem.clone();
+        let store: fscore::synth::Store = Arc::new(move |d: &[u8], cx: &fscore::types::Cx| vfs_server::proc_sys_store(&r, cx.pid, d).map_err(errno));
         // Writers depend on the caller's namespaces (netns owner, own userns owner), which the generic owner/mode check cannot
         // express: the open gate applies the same rule as the store (`proc_sys_may_write`); the mode stays Linux's 0644.
-        let rem3 = rem2g.clone();
         let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
-            fscore::types::Access::Open(fl) if fl & 3 != 0 && !vfs_server::proc_sys_may_write(&rem3, cx.pid) => Err(errno(-13)),
+            fscore::types::Access::Open(fl) if fl & 3 != 0 && !vfs_server::proc_sys_may_write(&rem, cx.pid) => Err(errno(-13)),
             _ => Ok(0),
         });
-        sp = sp.gated(gate).gate_decides_write();
-        let _ = fs.add_path(&path, sp);
+        Spec::attr_cx_rw(show, store).gated(gate).gate_decides_write()
+    } else { Spec::attr_cx(show) };
+    if let fscore::synth::Kind::AttrCx { size, .. } = &mut sp.kind { *size = 0; }
+    sp
+}
+
+/// `/proc/sys/net/<ipv>/conf`: beside the fixed `all`, `default` and `lo`, a directory per network link of the reader's
+/// network namespace. Every lookup asks the namespace of the calling task (`per_caller`): neither a name found nor one missed is
+/// remembered for the next caller.
+struct ConfProv(&'static str);
+struct LinkProv { ipv: &'static str, link: Vec<u8> }
+fn caller_netns() -> u16 { sched::ns::netns_of(sched::current_pid()) }
+impl ConfProv {
+    fn spec(&self, link: &[u8]) -> Spec { Spec::dir_with(Arc::new(LinkProv { ipv: self.0, link: link.to_vec() })).with_mode(0o555).per_caller() }
+}
+impl fscore::synth::DirProvider for ConfProv {
+    fn per_caller(&self) -> bool { true }
+    fn lookup(&self, name: &[u8]) -> Option<Spec> { if sched::ns::ifctl_has(caller_netns(), name) { Some(self.spec(name)) } else { None } }
+    fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> {
+        let mut b = [0u8; 16];
+        let n = sched::ns::ifctl_link(caller_netns(), idx, &mut b);
+        if n == 0 { None } else { Some((b[..n].to_vec(), self.spec(&b[..n]))) }
+    }
+}
+impl fscore::synth::DirProvider for LinkProv {
+    fn per_caller(&self) -> bool { true }
+    fn lookup(&self, name: &[u8]) -> Option<Spec> {
+        if !sched::ns::ifctl_fields(self.ipv).any(|f| f.as_bytes() == name) || !sched::ns::ifctl_has(caller_netns(), &self.link) { return None; }
+        let mut rem = Vec::with_capacity(64);
+        for p in [&b"/sys/net/"[..], self.ipv.as_bytes(), b"/conf/", &self.link, b"/", name] { rem.extend_from_slice(p); }
+        Some(sysctl_spec(&rem, true).per_caller())
+    }
+    fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> {
+        let f = sched::ns::ifctl_fields(self.ipv).nth(idx)?.as_bytes();
+        Some((f.to_vec(), self.lookup(f)?))
+    }
+}
+
+/// `/proc/sys`: all of it but `fs/ovl_selftest` (`vfs_server::proc_sys_claim`).
+fn build_sys(fs: &Synth) {
+    // Directories first: 0555 as on Linux (`add_path` would make them 0755).
+    let mkdir = |path: &str, last: Spec| {
+        let mut dir = fscore::synth::ROOT;
+        let mut last = Some(last);
+        let mut it = path.split('/').peekable();
+        while let Some(c) = it.next() {
+            let sp = if it.peek().is_none() { last.take().unwrap_or(Spec::dir(0o555)) } else { Spec::dir(0o555) };
+            dir = match fs.child(dir, c.as_bytes()) { Some(i) => i, None => match fs.add(dir, c.as_bytes(), sp) { Ok(i) => i, Err(_) => return } };
+        }
+    };
+    mkdir("sys/net/ipv4/conf", Spec::dir_with(Arc::new(ConfProv("ipv4"))).with_mode(0o555));
+    mkdir("sys/net/ipv6/conf", Spec::dir_with(Arc::new(ConfProv("ipv6"))).with_mode(0o555));
+    for (path, writable) in vfs_server::proc_sys_files() {
+        if let Some((d, _)) = path.rsplit_once('/') { mkdir(d, Spec::dir(0o555)); }
+        let mut rem = Vec::with_capacity(path.len() + 1);
+        rem.push(b'/');
+        rem.extend_from_slice(path.as_bytes());
+        let _ = fs.add_path(&path, sysctl_spec(&rem, writable));
     }
 }
 

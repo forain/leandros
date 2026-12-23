@@ -127,6 +127,33 @@ fn provider_hotplug_and_cookies() {
     assert!(matches!(s.getattr(Ino(e1)), Err(e) if e == ESTALE));
 }
 
+/// A name that only some callers see is remembered for nobody, found or not; an ordinary provider's names may be.
+struct Mine(AtomicU64);
+impl DirProvider for Mine {
+    fn lookup(&self, name: &[u8]) -> Option<Spec> { (name == b"eth0" && self.0.load(Ordering::Relaxed) == 1).then(|| Spec::text("x").per_caller()) }
+    fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> { if idx == 0 { self.lookup(b"eth0").map(|s| (b"eth0".to_vec(), s)) } else { None } }
+    fn per_caller(&self) -> bool { true }
+}
+#[test]
+fn per_caller_names_are_not_cached() {
+    let s = Synth::new("proc");
+    let who = Arc::new(Mine(AtomicU64::new(1)));
+    let d = s.add_path("conf", Spec::dir_with(who.clone())).unwrap();
+    s.add(d, b"lo", Spec::text("l")).unwrap();
+    let e = s.add_path("devs", Spec::dir_with(Arc::new(Devs(Mutex::new(vec!["a"]))))).unwrap();
+    let cx = Cx::root();
+    let ttl = |dir: u64, n: &[u8]| match s.lookup2(Ino(dir), n, &cx).unwrap() { Lookup::Pos(e) => (true, Some(e.entry_ttl_ns.max(e.attr_ttl_ns))), Lookup::Neg(t) => (false, t) };
+    assert_eq!(ttl(d, b"eth0"), (true, Some(0)));
+    assert_eq!(list(&s, d).len(), 2);
+    who.0.store(2, Ordering::Relaxed);
+    assert_eq!(ttl(d, b"eth0"), (false, Some(0)));
+    assert_eq!(list(&s, d).len(), 1);
+    assert!(ttl(d, b"lo").0);
+    who.0.store(1, Ordering::Relaxed);
+    assert_eq!(ttl(d, b"eth0"), (true, Some(0)));
+    assert!(ttl(e, b"a").1.unwrap() > 0 && ttl(e, b"b").1.unwrap() > 0);
+}
+
 #[test]
 fn remove_static_and_chmod() {
     let s = Synth::new("sysfs");
