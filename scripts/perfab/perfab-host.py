@@ -55,6 +55,14 @@ def pick(n=6):
         except OSError:
             return "0"
     k = n // 2
+    if len(ranked) < 2 * k:
+        # A small machine (a Pi 5 has four cores): both guests on the same cores. The repetitions take turns, so the other guest
+        # is idle while one is measured.
+        if len(ranked) < k:
+            sys.exit(f"perfab-host: {k} usable physical cores are needed, there are {len(ranked)}")
+        print("perfab-host: too few cores for two sets, both guests share one", file=sys.stderr)
+        one = [min(key) for _, key in ranked[:k]]
+        return print(" ".join(map(str, one + one)))
     chosen, used, first_l3 = [], set(), None
     for _ in range(2):
         groups = {}

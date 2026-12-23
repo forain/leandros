@@ -1,0 +1,11 @@
+# Built by scripts/perfab/perfab.sh for static musl; not part of the image.
+[package]
+name = "passfs"
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+
+[workspace]

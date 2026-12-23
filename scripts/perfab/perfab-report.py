@@ -3,7 +3,8 @@
 
 usage: perfab-report.py raw.jsonl [ec2-doc.md [section-regex]]
 score = L/A for throughput metrics, A/L for latency/time metrics; below 1.00 means LeandrOS is behind.
-The EC2 column is the score of the same row in the docs/hardware/aws-ec2.md baseline (AL2023 vs LeandrOS).
+The EC2 column is the score of the same row in the docs/hardware/aws-ec2.md baseline (AL2023 vs LeandrOS; t3a.micro, or
+t4g.micro for aarch64).
 Rows are sorted worst score first. Reps with the same (os, case, bench, metric) are pooled.
 """
 import json
@@ -80,7 +81,7 @@ def main():
         e = ec2.get((name, k))
         out.append((score if score is not None else 99, name, k, cells["linux"], cells["leandros"], score, e, min(n.values()) if n else 0))
     out.sort()
-    print("| benchmark | metric | Linux A median (IQR) | LeandrOS L median (IQR) | score L vs A | EC2 score (t3a.micro) | reps |")
+    print("| benchmark | metric | Linux A median (IQR) | LeandrOS L median (IQR) | score L vs A | EC2 score | reps |")
     print("|---|---|---|---|---|---|---|")
     for _, name, k, ca, cl, s, e, n in out:
         flag = ""
