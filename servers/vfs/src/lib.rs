@@ -7348,8 +7348,33 @@ fn may_search(dir: &[u8]) -> bool {
 /// Where in namespace 0 the backing path `path`, in the mount `mid`, goes on when one of its links leaves that mount: the walk up
 /// to there, and what is left of the path as it is. EACCES and ELOOP as the walk of the call would have them.
 fn link_out(mid: u32, path: &[u8], follow: bool) -> Result<Option<Vec<u8>>, i32> {
-    if !mnt::ns0::is_gen(mid) { return Ok(None); }
-    let Some(root) = mnt::ns0::source_of(mid).filter(|r| mnt::ns0::under(path, r)) else { return Ok(None) };
+    if mnt::ns0::is_gen(mid) { link_walk(mid, path, follow) } else { Ok(None) }
+}
+
+/// The links of `path` in the tmpfs pool resolved, for a caller in namespace 0 who reached it through the mount `mid` (0: by its own
+/// name). With `true`: a link leads out of that mount or onto another one, and the call goes on at this path of the namespace.
+fn pool_links(mid: u32, path: &[u8], follow: bool) -> Result<(Vec<u8>, bool), i32> {
+    let (mut hops, mut work) = (walks::get().0, 0);
+    let r = tmp_links(path, follow, &mut hops, &mut work);
+    if work != 0 { walks::spent(0, work)?; }
+    // A link that may not be followed, or too many of them: it leads nowhere.
+    if matches!(r, Err(-13 | -40)) { return r.map(|r| (r, false)); }
+    // (The pool knows no mounts on its directories. Nothing to ask for when no link was followed.)
+    if sched::current_mntns() == 0 && !sched::strict_links() && mnt::ns0::any() && (mid != 0 || !mnt::is_sb_path(path)) && r.as_ref().map_or(true, |r| r[..] != *strip_trailing_slash(path)) {
+        let before = walks::get().0;
+        if let Some(to) = link_walk(mid, path, follow)? { return Ok((to, true)); }
+        // (It followed the same links.)
+        if !walks::set((before, walks::get().1)) { return Err(-12); }
+    }
+    let r = r?;
+    if hops != 0 { walks::reached(hops)?; }
+    Ok((r, false))
+}
+
+/// [`link_out`], and for `mid` 0 the same for a path of namespace 0 that is its own backing path.
+fn link_walk(mid: u32, path: &[u8], follow: bool) -> Result<Option<Vec<u8>>, i32> {
+    let alias = mnt::ns0::is_gen(mid);
+    let Some(root) = (if alias { mnt::ns0::source_of(mid).filter(|r| mnt::ns0::under(path, r)) } else { Some(b"/".to_vec()) }) else { return Ok(None) };
     let jail = sched::current_root_arc();
     let floor: &[u8] = jail.as_deref().filter(|j| j.len() > 1).unwrap_or(b"");
     let split = |p: &[u8], todo: &mut Vec<Vec<u8>>| for c in p.split(|&c| c == b'/').filter(|c| !c.is_empty() && *c != b".").rev() { todo.push(c.to_vec()); };
@@ -7362,7 +7387,7 @@ fn link_out(mid: u32, path: &[u8], follow: bool) -> Result<Option<Vec<u8>>, i32>
     let (mut todo, mut cur, mut links, mut pass) = (Vec::new(), root.clone(), 0, walks::Pass::new());
     split(if root == b"/" { path } else { &path[root.len()..] }, &mut todo);
     while let Some(c) = todo.pop() {
-        let Some(at) = mnt::ns0::name_in(mid, &cur, None) else { return Ok(None) };
+        let Some(at) = (if alias { mnt::ns0::name_in(mid, &cur, None) } else { Some(cur.clone()) }) else { return Ok(None) };
         pass.step(cur.len() + 16)?;
         if c == b".." {
             if !may_search(&cur) { return Err(-13); }
@@ -7588,9 +7613,14 @@ fn rewrite_ns0(msg: &mut Message, idx: usize, buf: &mut Vec<u8>, mid_out: &mut O
     if let Some(root) = alias::source_of(mid).filter(|_| alias::flags_by_id(mid).unwrap_or(0) & mnt::MNT_NOSYMFOLLOW != 0) { no_links_below(&root, &b, follow)?; }
     if mid == 0 && own_flags() & 3 != 0 { own_mount_check(msg, &b, follow)?; }
     let mut mid = mid;
-    if is_tmp_path(&b) {
-        b = tmp_links_counted(&b, follow)?;
-        if !is_tmp_path(&b) { let (n, at) = redirect_mount(b)?; (b, mid) = (n, at.map_or(0, |m| m.0)); }
+    let mut hops = 0;
+    while is_tmp_path(&b) {
+        let (r, on) = pool_links(mid, &b, follow)?;
+        if !on && is_tmp_path(&r) { b = r; break; }
+        let (n, at) = redirect_mount(r)?;
+        (b, mid) = (n, at.map_or(0, |m| m.0));
+        hops += 1;
+        if hops > SYMLINK_MAX_HOPS { return Err(-40); }
     }
     if matches!(msg.tag, VFS_UNLINK | VFS_RMDIR | VFS_RENAME) && (mnt::ns0::is_root(mid, &b) || b.len() > 1 && reg().by_prefix(&b).is_some()) {
         return Err(mount_root_errno(msg.tag, &b));
@@ -7632,7 +7662,8 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
             }
             mnt0_check(msg, path, cx.mnt_id, hf, path, follow)?;
             // Unflagged ns-0 mount (carried only for identity): resolve as usual.
-            if hf & alias::ENFORCED != 0 { return via_check(msg, path, cx.via, path, follow); }
+            // (The links of the tmpfs pool are resolved here and nowhere else.)
+            if hf & alias::ENFORCED != 0 && !is_tmp_path(path) { return via_check(msg, path, cx.via, path, follow); }
         } else {
         // The tree the path is in: that of another namespace below one of its directories.
         let foreign = cx.ns.filter(|&n| n != sched::current_mntns());
@@ -7668,8 +7699,14 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
     let via = mnt::callctx_get(pid, ptr).filter(|cx| cx.hidden_flags.is_some()).and_then(|cx| cx.via);
     if !is_tmp_path(path) { return via_check(msg, path, via, path, follow); }
 
-    let mut resolved = tmp_links_counted(path, follow)?;
+    let (mid, mfl) = mnt::callctx_get(pid, ptr).and_then(|cx| Some((cx.mnt_id, cx.hidden_flags?))).unwrap_or((0, 0));
+    // (O_CREAT | O_EXCL makes the name itself.)
+    let excl = msg.tag == VFS_OPEN && arg(msg, 1) as u32 & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
+    let (mut resolved, on) = pool_links(mid, path, follow && !excl)?;
+    if on { sched::link_redirect_set(&normalize_abs_floor(path, 1), &resolved, walks::get().0); return Err(sched::LINK_REDIRECT_ERR); }
     let left = !is_tmp_path(&resolved);
+    // Another file of the same mount.
+    if !left && mfl != 0 && resolved != path { mnt0_check(msg, &resolved, mid, mfl, path, follow)?; }
     // A link that led out of the tmpfs may have led onto a bind or alias mount: its place in the file system there, its flags,
     // and whether its own links may be followed. That can be a directory of this tmpfs again.
     let (mut on, mut hops) = (None, 0);
@@ -7705,7 +7742,7 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
     if on.is_some() || via.is_some() {
         let (id, fl) = on.unwrap_or((0, 0));
         mnt::callctx_set(pid, mnt::CallCtx { ptr: ptr2, ns_path: Vec::new(), mnt_id: id, hidden_flags: Some(fl), ns: None, via, out: None });
-    // The mount of namespace 0 the path is still in (it has no flags, see above, but the descriptor belongs to it).
+    // The mount of namespace 0 the path is still in: its flags, and the descriptor belongs to it.
     } else if let Some(c) = mnt::callctx_get(pid, ptr).filter(|c| !left && c.hidden_flags.is_some() && mnt::ns0::is_gen(c.mnt_id) && mnt::ns0::holds_landed(c.mnt_id, path, &buf[..buf.len() - 1])) {
         mnt::callctx_set(pid, mnt::CallCtx { ptr: ptr2, ..c });
     }
@@ -19717,8 +19754,14 @@ fn unix_on_mount<R>(path: &[u8], f: impl FnOnce(Option<(u32, u8)>) -> R) -> R {
 
 /// The links of the old tmpfs in `path` resolved, and the mount where that ends: `on`, if there were none.
 fn unix_tmp_links(path: &[u8], follow: bool, on: Option<(u32, u8)>) -> Result<(Vec<u8>, Option<(u32, u8)>), i32> {
-    let r = tmp_links_counted(path, follow)?;
-    if r == strip_trailing_slash(path) { Ok((r, on)) } else { redirect_mount(r) }
+    let (mut p, mut on) = (path.to_vec(), on);
+    for _ in 0..SYMLINK_MAX_HOPS {
+        let (r, out) = pool_links(on.map_or(0, |m| m.0), &p, follow)?;
+        if !out && r == strip_trailing_slash(&p) { return Ok((r, on)); }
+        (p, on) = redirect_mount(r)?;
+        if !is_tmp_path(&p) { return Ok((p, on)); }
+    }
+    Err(-40)
 }
 
 /// The flags that are the mount's own, for the socket path `path` in the mount `on`: links on a nosymfollow mount are ELOOP, and
