@@ -116,6 +116,8 @@ pub struct OvlFs {
     pub(crate) metacopy: AtomicBool,
     /// `volatile`: nothing is synced, the upper layer is worthless after a crash.
     pub(crate) volatile_: AtomicBool,
+    /// See `set_layer_read`.
+    layer_read: AtomicBool,
     samefs: bool,
     /// The mounter's credentials: every layer access runs as them.
     pub(crate) cx: Cx,
@@ -149,6 +151,12 @@ impl OvlFs {
 
     /// Mount option `metacopy=on` (`trusted.` xattrs only, the caller has refused it with `userxattr`).
     pub fn set_metacopy(&self, on: bool) { self.metacopy.store(on && !self.userxattr, Ordering::Relaxed); }
+
+    /// Reads take the pages that the layer's file has in the page cache, as mappings do, instead of a copy cached for the overlay. To be
+    /// called before the overlay is served, and without effect when a layer is read by path or by open file (`VfsFs`, FUSE).
+    pub fn set_layer_read(&self, on: bool) {
+        self.layer_read.store(on && self.layers.iter().all(|l| l.read.is_some() && !l.by_path), Ordering::Relaxed);
+    }
 
     /// Mount option `volatile`: fsync and syncfs do nothing from now on. `work/incompat/volatile/dirty` is left in the
     /// workdir, which refuses every later mount until somebody has thrown the upper layer or that mark away (Linux). To be
@@ -217,7 +225,7 @@ impl OvlFs {
                 Err(e) => return Err(e),
             };
         }
-        let fs = Arc::new(OvlFs { layers, has_upper, rw, workd, userxattr, redirect_on: AtomicBool::new(false), redirect_follow: AtomicBool::new(!userxattr), metacopy: AtomicBool::new(false), volatile_: AtomicBool::new(false), samefs, cx: mounter, st: Mutex::new(St::default()),
+        let fs = Arc::new(OvlFs { layers, has_upper, rw, workd, userxattr, redirect_on: AtomicBool::new(false), redirect_follow: AtomicBool::new(!userxattr), metacopy: AtomicBool::new(false), volatile_: AtomicBool::new(false), layer_read: AtomicBool::new(false), samefs, cx: mounter, st: Mutex::new(St::default()),
             seq: AtomicU64::new(1), waits: Default::default(), ren: AtomicBool::new(false), inval: Mutex::new(None), inval_sb: Mutex::new(None) });
         if let (true, Some(w)) = (rw, &work) {
             // `work` was made behind the upper fs's dentry cache, which may hold a negative `(workdir, work)`: one left by
@@ -329,7 +337,8 @@ impl SuperOps for OvlFs {
         if let Some(f) = f { self.set_inval(Arc::new(move |ino, off, len| f(sb, ino, off, len))); }
     }
     fn info(&self) -> FsInfo {
-        FsInfo { magic: OVL_MAGIC, name: "overlay", features: FsFeatures(FsFeatures::XATTR | FsFeatures::ACL | FsFeatures::PCREAD | if self.rw { 0 } else { FsFeatures::RDONLY }),
+        FsInfo { magic: OVL_MAGIC, name: "overlay", features: FsFeatures(FsFeatures::XATTR | FsFeatures::ACL | if self.rw { 0 } else { FsFeatures::RDONLY }
+                | if self.layer_read.load(Ordering::Relaxed) { 0 } else { FsFeatures::PCREAD }),
             wpolicy: WritePolicy::Through, blksize: 4096, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255 }
     }
     fn root(&self) -> Ino { Ino(self.tag(0, self.layers[0].root)) }

@@ -11,7 +11,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use fscore::stack::{Layer, NotifyFn, ReadFn, RealFn, RealTarget, RunAs};
 use fscore::*;
-use kmod_fs::abi::{sys_fsk, KLayer, KOvlStage, KRealTarget, KSb, KRT_INO, OVL_F_METACOPY, OVL_F_VOLATILE};
+use kmod_fs::abi::{sys_fsk, KLayer, KOvlStage, KRealTarget, KSb, KRT_INO, OVL_F_LAYER_READ, OVL_F_METACOPY, OVL_F_VOLATILE};
 use kmod_fs::kstore::ModKStore;
 use kmod_fs::{shim, ModFs};
 use kmod_rt::{kerr, kinfo};
@@ -107,6 +107,7 @@ impl FsType for OvlType {
         if st.redir & 8 != 0 { built.set_redirect(st.redir & 1 != 0, st.redir & 2 != 0); }
         built.set_waits(Arc::new(KernelWaits(ModKStore::from_kernel())));
         if st.flags & OVL_F_METACOPY != 0 { built.set_metacopy(true); }
+        if st.flags & OVL_F_LAYER_READ != 0 { built.set_layer_read(true); }
         if st.flags & OVL_F_VOLATILE != 0 { built.set_volatile()?; }
         built.set_inval_sb(Arc::new(|sb, ino, off, len| { unsafe { sys_fsk::kapi_serve_pc_inval(sb, ino, off, len); } }));
         Ok(built)

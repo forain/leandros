@@ -180,6 +180,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `memfd.memfs=` | `0` | `1` puts `memfd_create` on memfs | [fscore](../servers/fscore.md) |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, `recover`, `8` | xfs mount policy and cache | [filesystems](../servers/filesystems.md#xfs) |
 | `xfs.rw=`, `xfs.rw_uuid=` | `0`, none | `xfs.rw=1` allows read-write mounts of the volumes whose UUID is listed and that pass the feature gate | [filesystems](../servers/filesystems.md#xfs) |
+| `ovl.layer_read=` | `0` | `1`: `read(2)` on an overlay uses the page cache of the layer's file instead of a copy of its own | [overlay](../design/overlay.md) |
 | `f2fs.ownerfix=` | off | `1` checks, `2` repairs block ownership at mount | [filesystems](../servers/filesystems.md) |
 | `f2fs.wbatch=`, `serve.fastw=` | `1`, `1` | `0` turns off batched f2fs writes, the direct write path of served file systems | [filesystems](../servers/filesystems.md) |
 | `f2fs.mra=` | `8` | f2fs metadata readahead batch | [filesystems](../servers/filesystems.md) |

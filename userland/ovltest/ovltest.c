@@ -755,6 +755,21 @@ static long pcnt(const char *name)
     ssize_t n = read(fd, buf, sizeof buf - 1); close(fd); if (n <= 0) return -1; buf[n] = 0;
     char *k = strstr(buf, name); return k ? atol(k + strlen(name)) : -1;
 }
+/* This program as `rel`, and its exit status when it is run to do nothing. */
+static void copy_prog(const char *rel)
+{
+    static char b[65536]; char p[256]; ssize_t n; P(p, sizeof p, rel);
+    int in = open("/proc/self/exe", O_RDONLY), out = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (in >= 0 && out >= 0) while ((n = read(in, b, sizeof b)) > 0) if (write(out, b, n) != n) break;
+    if (in >= 0) close(in);
+    if (out >= 0) close(out);
+}
+static int run_prog(const char *path)
+{
+    int st = 0; pid_t pid = fork();
+    if (pid == 0) { execl(path, path, "noop", (char *)NULL); _exit(100); }
+    return pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
 static void group_S(const char *tag)
 {
     char c[NAME_N], p[256], q[256], b[64];
@@ -782,6 +797,13 @@ static void group_S(const char *tag)
         }
         um(); return;
     }
+    /* 0: a program is run from the layer's pages, also after the file was replaced by a copy in the upper layer */
+    copy_prog("L1/prog");
+    { long r0 = pcnt("ovl_map_redirect "); P(p, sizeof p, "M/prog");
+      T("exec", run_prog(p) == 0);
+      T("exec_layer_pages", r0 >= 0 && pcnt("ovl_map_redirect ") > r0);
+      T("exec_copied_up", chmod(p, 0700) == 0 && exists("U/prog") && run_prog(p) == 0);
+      P(p, sizeof p, "U/prog"); T("exec_upper_path", run_prog(p) == 0); }
     long red0 = pcnt("ovl_map_redirect ");
     /* 1: store through a shared mapping of an O_RDWR fd; read(2) sees it at once */
     P(p, sizeof p, "M/sm"); int fd = open(p, O_RDWR); T("smap_open", fd >= 0);
@@ -2007,6 +2029,7 @@ int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc >= 3 && !strcmp(argv[1], "maphold")) return maphold(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "noop")) return 0;
     if (getenv("OVLBENCH")) return ovlbench();
     if (geteuid() != 0) { printf("SKIP: not root\n"); return 0; }
     kernel_selftest();

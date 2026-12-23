@@ -78,6 +78,9 @@ generic layer adapter (section "Write side" at the end).
 * xattr-form whiteouts (`overlay.whiteout` on a zero-size regular file inside a directory whose `overlay.opaque` is `x`,
   as Linux; that directory is merged with those below it, only `y` is opaque) are honoured on the read side (lookup, readdir, "does a lower have it", write-side whiteout detection);
   they are never created (whiteouts are chr 0:0). `index=on` and `nfs_export=on` are EINVAL.
+  `ovl.layer_read=1` on the kernel command line (off by default) leaves `PCREAD` out for overlays whose layers are all served by
+  fscore and not read by path: `read(2)` then goes through `read_user` to the page cache of the layer's file, which mappings
+  use too, and nothing is cached twice. Off until measured: `scripts/perfab/perfab.sh --no-a --groups fsw`, and `OVLBENCH=1 ovltest`.
 * mmap of an overlay file maps the REAL layer file (lane ovlmmap, Linux `ovl_mmap`): `sys_mmap_inner` asks
   `fscore::fast::real_target` (overlay `FileOps::map_target` -> `Layer.real`) for the real `(port, ino)` of the open file
   and registers THAT inode in the mmap registry, so faults, `page_mkwrite`, write-back and msync run on the real fs's
@@ -89,8 +92,9 @@ generic layer adapter (section "Write side" at the end).
   dropped. A shared map with no target (legacy-tmpfs layer) is ENODEV on `=y` and `=m` alike,
   never a silent copy; other errors never fall through to the eager private copy. Counters `ovl_map_redirect` /
   `ovl_map_fallback` in `/proc/pcache`. Known limit (Linux documents the same): a read-only mapping made before a
-  copy-up keeps the LOWER frames and does not see later upper writes. Still open (tracked on the project board): exec/interp images keep
-  the overlay key, overlay reads still use `PCREAD` (lane 2). The `=m` module redirects like `=y` (ABI v5, see fs-module-abi.md); sys_mmap also checks that the target port is still bound to the target's superblock and is a pinned layer port of that overlay mount (ENODEV otherwise).
+  copy-up keeps the LOWER frames and does not see later upper writes. A program and its ELF interpreter are mapped the
+  same way (`image_inode`): all containers over one image run the same pages. Without a target that can be mapped they use the
+  overlay key. The `=m` module redirects like `=y` (ABI v5, see fs-module-abi.md); sys_mmap also checks that the target port is still bound to the target's superblock and is a pinned layer port of that overlay mount (ENODEV otherwise).
 * Access ACLs decide on overlay objects as on any file system (`FsFeatures::ACL`); they are read from the topmost copy. A `VfsFs`
   layer reads and writes them with the mounter's credential; that one is marked `xattr::Cred::acl_raw`, so getxattr and setxattr
   leave the stored kernel ids alone. An ACL is copied up as it is, also with ids that the mounter's user namespace does not have
