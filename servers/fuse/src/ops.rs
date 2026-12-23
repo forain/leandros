@@ -298,7 +298,8 @@ fn run(ci: usize, prefix: &str, msg: &Message, c: &Cr, looked: &mut Vec<u64>) ->
                 let mut h = [0u8; 16];
                 h[0..8].copy_from_slice(&nd.to_le_bytes());
                 h[8..12].copy_from_slice(&flags.to_le_bytes());
-                rc(call(ci, RENAME2, od, c, &[&h, &nul(&on), &nul(&nn)]))?;
+                // A daemon without RENAME2 has none of the flags.
+                rc(call(ci, RENAME2, od, c, &[&h, &nul(&on), &nul(&nn)]).map_err(|x| if x == -38 { -22 } else { x }))?;
             }
             // A replaced target is gone (RENAME_EXCHANGE swaps both names).
             if flags & 2 == 0 { files_deleted(ci, cstr(a(1))); }

@@ -23,6 +23,10 @@ mod cpflags;
 mod lxchain;
 mod slotmag;
 mod durable;
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+extern crate std;
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod hosttest;
 mod ownerfix;
 pub use ownerfix::scan_by_port as owner_scan_by_port;
 mod fsimpl;
@@ -380,6 +384,10 @@ fn lx_inline_dir(iblk: &[u8]) -> bool { iblk[INO_INLINE] & F2FS_INLINE_DENTRY !=
 
 /// Lookup in an inline directory.
 fn inline_dir_find(iblk: &[u8], name: &[u8]) -> (u32, u8) {
+    match inline_dir_slot(iblk, name) { Some(e) => (r32(iblk, e + 4), ft_to_dt(iblk[e + 10])), None => (0, 0) }
+}
+/// Where in the inode block the entry of `name` is.
+fn inline_dir_slot(iblk: &[u8], name: &[u8]) -> Option<usize> {
     let (st, en) = inline_area(iblk);
     let a = &iblk[st..en];
     let (nr, _bm, eo, no) = inline_dentry_layout(a.len());
@@ -390,11 +398,11 @@ fn inline_dir_find(iblk: &[u8], name: &[u8]) -> (u32, u8) {
         let nl = r16(a, e + 8) as usize;
         let n = no + slot * 8;
         if nl == name.len() && n + nl <= a.len() && &a[n..n + nl] == name {
-            return (r32(a, e + 4), ft_to_dt(a[e + 10]));
+            return Some(st + e);
         }
         slot += nl.div_ceil(8).max(1);
     }
-    (0, 0)
+    None
 }
 
 fn inode_get_blkaddr(blk: &[u8], idx: usize) -> u32 {
@@ -7156,7 +7164,13 @@ fn lx_dir_bucket(level: usize, hash: u32) -> (u64, u64) {
 }
 
 /// Find `name` in one dentry block.
+#[inline]
 fn dblk_find(dblk: &[u8; BLOCK_SIZE], name: &[u8]) -> Option<(u32, u8)> {
+    dblk_slot(dblk, name).map(|e| (r32(dblk, e + 4), ft_to_dt(dblk[e + 10])))
+}
+/// Where in the dentry block the entry of `name` is.
+#[inline]
+fn dblk_slot(dblk: &[u8; BLOCK_SIZE], name: &[u8]) -> Option<usize> {
     let mut slot = 0usize;
     while slot < NR_DENTRY_IN_BLK {
         let byte = slot / 8;
@@ -7164,12 +7178,11 @@ fn dblk_find(dblk: &[u8; BLOCK_SIZE], name: &[u8]) -> Option<(u32, u8)> {
         if byte < DENTRY_BITMAP_SIZE && (dblk[byte] & (1 << bit)) == 0 { slot += 1; continue; }
         let e_off = DENTRY_ENTRIES_OFF + slot * DENTRY_ENTRY_SIZE;
         if e_off + DENTRY_ENTRY_SIZE > BLOCK_SIZE { break; }
-        let ino      = r32(dblk, e_off + 4);
         let name_len = r16(dblk, e_off + 8) as usize;
         if name_len == name.len() {
             let n_off = DENTRY_NAMES_OFF + slot * DENTRY_SLOT_LEN;
             if n_off + name_len <= BLOCK_SIZE && &dblk[n_off..n_off + name_len] == name {
-                return Some((ino, ft_to_dt(dblk[e_off + 10])));
+                return Some(e_off);
             }
         }
         slot += ((name_len + DENTRY_SLOT_LEN - 1) / DENTRY_SLOT_LEN).max(1);
@@ -7411,6 +7424,36 @@ fn lx_convert_inline(ms: &mut MountState, ino: u32) -> bool {
     nat_update(ms, ino, iblkaddr);
     maybe_flush(ms);
     !ms.cache.poisoned()
+}
+
+/// Let the existing entry `name` of `dir_ino` name another inode (Linux `f2fs_set_link`). The entry stays where it is, in an
+/// inline directory too, so this takes no block. False when there is no such entry.
+fn dir_set_entry(ms: &mut MountState, dir_ino: u32, name: &[u8], child_ino: u32, ftype: u8) -> bool {
+    let iblkaddr = nat_lookup(ms, dir_ino);
+    if iblkaddr == 0 { return false; }
+    let iblk = *ms.cache.read(ms.dev, iblkaddr as u64);
+    let mut at = None;
+    if lx_inline_dir(&iblk) {
+        at = inline_dir_slot(&iblk, name).map(|e| (iblkaddr, e));
+    } else {
+        let hash = f2fs_dentry_hash(name);
+        let depth = (r32(&iblk, INO_CUR_DEPTH) as usize).clamp(1, LX_MAX_DIR_HASH_DEPTH);
+        'walk: for level in 0..depth {
+            let (b0, cnt) = lx_dir_bucket(level, hash);
+            for bidx in b0..b0 + cnt {
+                if ms.cache.poisoned() { return false; }
+                let phys = inode_logical_to_phys(ms, dir_ino, bidx);
+                if phys == 0 { continue; }
+                if let Some(e) = dblk_slot(ms.cache.read(ms.dev, phys as u64), name) { at = Some((phys, e)); break 'walk; }
+            }
+        }
+    }
+    let Some((blk, e)) = at else { return false };
+    let b = ms.cache.get_mut(ms.dev, blk as u64);
+    w32(b, e + 4, child_ino);
+    b[e + 10] = dt_to_ft(ftype);
+    touch_dir_mtime(ms, dir_ino);
+    true
 }
 
 /// Remove the directory entry for `name` from `dir_ino`. Returns true if found.

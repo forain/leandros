@@ -648,20 +648,27 @@ pub fn removed_id(path: &[u8], isdir: bool, id: Option<Id>) {
     wake(&keys);
 }
 
+/// Where `p` is after `old` was renamed to `new` (`exchange`: and `new` to `old`); None when it did not move.
+fn moved_path(p: &[u8], old: &[u8], new: &[u8], exchange: bool) -> Option<Vec<u8>> {
+    let to = |from: &[u8], to: &[u8]| {
+        let rest = p.strip_prefix(from)?;
+        (rest.is_empty() || rest[0] == b'/').then(|| [to, rest].concat())
+    };
+    to(old, new).or_else(|| if exchange { to(new, old) } else { None })
+}
+
 /// `old` (a file or directory) was renamed to `new`: every watch on it or
 /// below it keeps following (design §2.2), and so do the open-file notes.
-pub fn renamed(old: &[u8], new: &[u8]) {
-    notes_renamed(old, new);
+/// `exchange`: `new` became `old` in the same step.
+pub fn renamed(old: &[u8], new: &[u8], exchange: bool) {
+    notes_renamed(old, new, exchange);
     if !armed() { return; }
     let mut st = STATE.lock();
     let st = &mut *st;
     let mut moves: Vec<(u32, i32, Wk, Wk)> = Vec::new();
     for (&inst, i) in st.insts.iter_mut() {
         for w in i.watches.iter_mut() {
-            let hit = w.path == old || (w.path.len() > old.len() && w.path.starts_with(old) && w.path[old.len()] == b'/');
-            if !hit { continue; }
-            let mut np = new.to_vec();
-            np.extend_from_slice(&w.path[old.len()..]);
+            let Some(np) = moved_path(&w.path, old, new, exchange) else { continue };
             let nh = fnv(&np);
             let ok = w.k();
             w.path = np;
@@ -775,13 +782,10 @@ pub fn note_unlink(path: &[u8], id: Option<Id>) -> bool {
     any
 }
 
-fn notes_renamed(old: &[u8], new: &[u8]) {
+fn notes_renamed(old: &[u8], new: &[u8], exchange: bool) {
     let mut ns = NOTES.lock();
     for n in ns.values_mut() {
-        let hit = n.path == old || (n.path.len() > old.len() && n.path.starts_with(old) && n.path[old.len()] == b'/');
-        if !hit { continue; }
-        let mut np = new.to_vec();
-        np.extend_from_slice(&n.path[old.len()..]);
+        let Some(np) = moved_path(&n.path, old, new, exchange) else { continue };
         n.hash = fnv(&np);
         n.phash = split(&np).map_or(0, |(p, _)| fnv(p));
         n.path = np;
