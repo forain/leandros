@@ -170,7 +170,8 @@ fn an_offset_is_worked_off() {
             let part = ns >> (2 + c);
             if late == 0 { near(s.gained(), part, part * part / NS as i64 + 2, "the first second"); }
             s.run(1000.0);
-            near(s.gained(), ns, 5, "all of it");
+            // Each change of the rate may add up to one count, here 1 ns.
+            near(s.gained(), ns, 5 + s.wakes as i64, "all of it");
             assert_eq!((s.ntp.rate(), s.ntp.wake(s.now())), (0, None));
         }
     }

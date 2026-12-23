@@ -157,6 +157,33 @@ mod tests {
         });
     }
 
+    /// A writer that stops after it has read the counter: a reader at a much
+    /// later count waits for it, else it would answer with the old, faster rate
+    /// and the next reading would be behind.
+    #[test]
+    fn a_stopped_writer_is_waited_for() {
+        use std::{thread::sleep, time::Duration};
+        let c = Clock::new(cpu);
+        c.start(0, 1_000_000_000);
+        let (read, started) = (AtomicU64::new(0), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            let writer = || {
+                s.spawn(|| {
+                    started.store(true, SeqCst);
+                    read.store(c.now(|| 2_000_000_000).unwrap(), SeqCst);
+                });
+                while !started.load(SeqCst) { sleep(Duration::from_millis(1)); }
+                sleep(Duration::from_millis(100));
+                assert_eq!(read.load(SeqCst), 0, "the reader did not wait");
+                1_000_000_000
+            };
+            c.set_rate(writer, -100_000 * PPM);
+        });
+        let n = read.load(SeqCst);
+        assert!(n.abs_diff(1_900_000_000) <= 2, "{n}");
+        assert!(c.now(|| 2_000_000_001).unwrap() >= n);
+    }
+
     /// A reader that interrupts the writer gets an answer.
     #[test]
     fn a_reader_inside_the_writer() {

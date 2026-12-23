@@ -104,6 +104,11 @@ fn rdtsc() -> u64 {
 /// not the tick count with a clamped fraction, which inherited every lost tick
 /// (see `on_tick`). Falls back to the tick count until `init` has run.
 pub fn monotonic_ns() -> u64 {
+    // Without lfence: the TSC may be read some instructions late, past the check
+    // that the rate did not change meanwhile. That is an error only at a change,
+    // of those few nanoseconds times the difference of the rates (0.05 % for a
+    // daemon, 25 % at most); the fence would cost every call. CLOCKCOST
+    // (ktest=hrtimer) shows both: the raw clock has the fence.
     let Some(v) = sched::clock::CLOCK.now(rdtsc) else {
         return TICK_COUNT.load(Ordering::Relaxed).wrapping_mul(10_000_000);
     };
