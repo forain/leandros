@@ -14,7 +14,7 @@
 //! `fscore::serve` over a port: port, `Serve`, write fence, mount-table entry, fast path.
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use spin::Mutex;
 
 use crate::syscall::MountCall;
@@ -54,6 +54,8 @@ struct Slot {
     def: FsTypeDef,
     /// `TypeRef`s alive (a lookup in progress or a mounted volume).
     pins: AtomicU32,
+    /// Its module is being unloaded: lookups no longer find the type. Changed under the lock of `TYPES`.
+    sealed: AtomicBool,
 }
 
 static TYPES: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
@@ -76,7 +78,7 @@ impl Drop for TypeRef {
 pub fn register(def: FsTypeDef) -> Result<(), isize> {
     let mut g = TYPES.lock();
     if g.iter().any(|s| s.def.name == def.name) { return Err(-17); }
-    g.push(Arc::new(Slot { def, pins: AtomicU32::new(0) }));
+    g.push(Arc::new(Slot { def, pins: AtomicU32::new(0), sealed: AtomicBool::new(false) }));
     Ok(())
 }
 
@@ -94,6 +96,20 @@ pub fn is_pinned(name: &str) -> bool {
     TYPES.lock().iter().find(|s| s.def.name == name).map_or(false, |s| s.pins.load(Ordering::Acquire) != 0)
 }
 
+/// Hide a type from lookups before its module goes, so that nothing pins it from here on. False while something holds it.
+pub fn seal(name: &str) -> bool {
+    let g = TYPES.lock();
+    let Some(s) = g.iter().find(|s| s.def.name == name) else { return true };
+    if s.pins.load(Ordering::Acquire) != 0 { return false; }
+    s.sealed.store(true, Ordering::Release);
+    true
+}
+
+/// The unload was refused: lookups find the type again.
+pub fn unseal(name: &str) {
+    if let Some(s) = TYPES.lock().iter().find(|s| s.def.name == name) { s.sealed.store(false, Ordering::Release); }
+}
+
 /// The type of `fuse.<subtype>` and `fuseblk.<subtype>` is the part before the dot.
 fn base_name(name: &str) -> &str {
     match name.split_once('.') { Some((b @ ("fuse" | "fuseblk"), _)) => b, _ => name }
@@ -103,7 +119,7 @@ fn base_name(name: &str) -> &str {
 pub fn get(name: &str) -> Option<TypeRef> {
     let base = base_name(name);
     let g = TYPES.lock();
-    let s = g.iter().find(|s| s.def.name == base)?;
+    let s = g.iter().find(|s| s.def.name == base && !s.sealed.load(Ordering::Acquire))?;
     s.pins.fetch_add(1, Ordering::AcqRel);
     Some(TypeRef(s.clone()))
 }

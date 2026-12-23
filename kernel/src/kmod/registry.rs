@@ -268,6 +268,16 @@ pub fn release_all(owner: KmodId) -> bool {
     reg_count(owner) == 0
 }
 
+/// D9 last gate for file-system types: a lookup bypasses the Upper gate and could pin a type between the busy check and the
+/// module's `exit()`. All types of the module are hidden from lookups, or none and the answer is false (busy).
+pub fn seal_types(id: KmodId) -> bool {
+    let ok = types_of(id).into_iter().all(super::exports::fs_seal);
+    if !ok { unseal_types(id); }
+    ok
+}
+pub fn unseal_types(id: KmodId) { for h in types_of(id) { super::exports::fs_unseal(h); } }
+fn types_of(id: KmodId) -> Vec<u64> { REGS.lock().iter().filter(|r| r.0 == id && r.1 == RegKind::FSTYPE).map(|r| r.2).collect() }
+
 /// D9 last gate: after the Upper drain, stop new /dev/pipewire opens and re-check that none slipped in.
 /// False = busy (the caller backs out as for busy_reason). Sound opens bypass the Upper gate, so this is
 /// the sound equivalent of the closed-gate re-check.
