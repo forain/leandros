@@ -7,7 +7,10 @@ use core::ffi::c_void;
 
 const OTHER: u32 = 4242;
 const O_NOFOLLOW: i32 = if cfg!(target_arch = "aarch64") { 0o100000 } else { 0o400000 };
+const O_DIRECTORY: i32 = if cfg!(target_arch = "aarch64") { 0o40000 } else { 0o200000 };
+const O_PATH: i32 = 0o10000000;
 const ELOOP: i32 = 40;
+const ENOTDIR: i32 = 20;
 const NAMES: [(&str, u8, u8); 4] = [("symlinks", b'1', b'2'), ("hardlinks", b'1', b'2'), ("regular", b'2', b'3'), ("fifos", b'1', b'3')];
 
 extern "C" { fn symlink(a: *const u8, b: *const u8) -> i32; fn lstat(p: *const u8, st: *mut Stat) -> i32; }
@@ -124,6 +127,13 @@ unsafe fn cases_in(base: &str, fs: &str) {
     want(s, "root_open_other_ok", try_open(s.f("of").p(), O_RDWR), 0);
     let new = bf!(128, "{}/new", top.s());
     want(s, "nothing_created", access(new.p(), 0) as i64, ENOENT);
+    // A last symlink with O_NOFOLLOW, one that nothing guards.
+    let l = ds[1].f("rl");
+    for (n, fl, w) in [("rdonly_eloop", O_RDONLY, ELOOP), ("trunc_eloop", O_WRONLY | O_TRUNC, ELOOP), ("creat_eloop", O_WRONLY | O_CREAT, ELOOP),
+                       ("creat_excl_eexist", O_WRONLY | O_CREAT | O_EXCL, EEXIST), ("directory_enotdir", O_DIRECTORY, ENOTDIR),
+                       ("path_ok", O_PATH, 0), ("path_directory_enotdir", O_PATH | O_DIRECTORY, ENOTDIR)] {
+        want(&ds[1], bf!(48, "nofollow_{}", n).s(), try_open(l.p(), fl | O_NOFOLLOW), w);
+    }
     // Switched off, each rule is gone.
     for (i, f, fl) in [(0, "ol", O_RDONLY), (2, "of", O_RDWR | O_CREAT), (3, "op", O_RDWR | O_NONBLOCK | O_CREAT)] {
         let old = knob(i);
