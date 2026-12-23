@@ -21938,7 +21938,7 @@ fn sys_mq_timedsend(fd: usize, msg_ptr: usize, len: usize, prio: usize, ts_ptr: 
     if prio >= 32768 { return -22; } // MQ_PRIO_MAX
     let mut q = match vfs::mqueue::MqRef::of_fd(current_pid(), fd) { Ok(q) => q, Err(e) => return e };
     let fl = q.flags();
-    if fl & 3 == 0 { return -9; } // O_RDONLY
+    if !matches!(fl & 3, 1 | 2) { return -9; } // not open for writing
     if len > (1 << 20) { return -90; }
     // EMSGSIZE against the queue's mq_msgsize before the copy buffer exists.
     if vfs::mqueue::msgsize_of(q.id()).map_or(false, |m| len as i64 > m) { return -90; }

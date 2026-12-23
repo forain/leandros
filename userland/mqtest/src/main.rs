@@ -30,6 +30,8 @@ mod nr {
     pub const SIGPROCMASK: i64 = 14; pub const SIGTIMEDWAIT: i64 = 128;
     pub const MQ_OPEN: i64 = 240; pub const MQ_UNLINK: i64 = 241; pub const MQ_TIMEDSEND: i64 = 242;
     pub const MQ_TIMEDRECEIVE: i64 = 243; pub const MQ_NOTIFY: i64 = 244; pub const MQ_GETSETATTR: i64 = 245;
+    pub const SETGROUPS: i64 = 116; pub const SETRESUID: i64 = 117; pub const SETRESGID: i64 = 119; pub const UMASK: i64 = 95;
+    pub const FCHOWNAT: i64 = 260; pub const FCHMODAT: i64 = 268; pub const FACCESSAT: i64 = 269; pub const FCHMOD: i64 = 91;
 }
 #[cfg(target_arch = "aarch64")]
 mod nr {
@@ -40,6 +42,8 @@ mod nr {
     pub const SIGPROCMASK: i64 = 135; pub const SIGTIMEDWAIT: i64 = 137;
     pub const MQ_OPEN: i64 = 180; pub const MQ_UNLINK: i64 = 181; pub const MQ_TIMEDSEND: i64 = 182;
     pub const MQ_TIMEDRECEIVE: i64 = 183; pub const MQ_NOTIFY: i64 = 184; pub const MQ_GETSETATTR: i64 = 185;
+    pub const SETGROUPS: i64 = 159; pub const SETRESUID: i64 = 147; pub const SETRESGID: i64 = 149; pub const UMASK: i64 = 166;
+    pub const FCHOWNAT: i64 = 54; pub const FCHMODAT: i64 = 53; pub const FACCESSAT: i64 = 48; pub const FCHMOD: i64 = 52;
 }
 
 const O_RDONLY: i64 = 0; const O_RDWR: i64 = 2; const O_CREAT: i64 = 0o100; const O_EXCL: i64 = 0o200;
@@ -287,6 +291,89 @@ unsafe fn t_proc() {
 
 unsafe fn in_ms(ms: i64) -> [i64; 2] { let t = now_ns() + ms * 1_000_000; [t / 1_000_000_000, t % 1_000_000_000] }
 
+const EACCES: i64 = -13; const EPERM: i64 = -1; const EBADF: i64 = -9; const O_WRONLY: i64 = 1; const O_PATH: i64 = 0x20_0000;
+
+/// mq_open with a mode.
+unsafe fn mq_mode(name: &[u8], oflag: i64, mode: i64) -> i64 {
+    let mut nb = [0u8; 96];
+    sc(nr::MQ_OPEN, [cs(name, &mut nb), oflag, mode, 0, 0, 0])
+}
+/// Open, and close again: 0 or the error.
+unsafe fn may(name: &[u8], oflag: i64) -> i64 { let q = mq_mode(name, oflag, 0o666); if q >= 0 { close(q); 0 } else { q } }
+unsafe fn at(n: i64, path: &[u8], a: i64, b: i64) -> i64 { let mut pb = [0u8; 96]; sc(n, [AT_FDCWD, cs(path, &mut pb), a, b, 0, 0]) }
+
+/// Run `f` as a user (gid the same, no other groups); its failed checks are added.
+unsafe fn as_user(id: i64, f: unsafe fn()) {
+    let k = fork();
+    if k == 0 {
+        FAILS = 0;
+        if sc(nr::SETGROUPS, [0; 6]) != 0 || sc(nr::SETRESGID, [id, id, id, 0, 0, 0]) != 0 || sc(nr::SETRESUID, [id, id, id, 0, 0, 0]) != 0 { _exit(99); }
+        f();
+        _exit(FAILS);
+    }
+    let mut st = 0;
+    waitpid(k, &mut st, 0);
+    check(b"checks as another user", st as i64, 0);
+}
+
+unsafe fn owner_1000() {
+    sc(nr::UMASK, [0o022, 0, 0, 0, 0, 0]);
+    let q = mq_mode(b"/mqt_p_user", O_CREAT | O_EXCL | O_RDWR, 0o666);
+    truth(b"a user makes a queue", q >= 0);
+    close(q);
+    check(b"queue 0600 of root: read", may(b"/mqt_p_600", O_RDONLY), EACCES);
+    check(b"queue 0600 of root: write", may(b"/mqt_p_600", O_WRONLY), EACCES);
+    check(b"queue 0600 of root: open or create", may(b"/mqt_p_600", O_CREAT | O_RDWR), EACCES);
+    check(b"queue 0600 of root: EEXIST comes first", may(b"/mqt_p_600", O_CREAT | O_EXCL | O_RDWR), EEXIST);
+    check(b"queue 0644 of root: read", may(b"/mqt_p_644", O_RDONLY), 0);
+    check(b"queue 0644 of root: read and write", may(b"/mqt_p_644", O_RDWR), EACCES);
+    check(b"queue 0644 of root: by its path", at(nr::OPENAT, b"/dev/mqueue/mqt_p_644", O_RDWR, 0), EACCES);
+    check(b"unlink a queue of root", mq_unlink(b"/mqt_p_644"), EPERM);
+    check(b"unlink a queue of root by its path", at(nr::UNLINKAT, b"/dev/mqueue/mqt_p_644", 0, 0), EPERM);
+    check(b"chmod a queue of root", at(nr::FCHMODAT, b"/dev/mqueue/mqt_p_644", 0o666, 0), EPERM);
+    check(b"access a queue of root", at(nr::FACCESSAT, b"/dev/mqueue/mqt_p_644", 2, 0), EACCES);
+    let q = at(nr::OPENAT, b"/dev/mqueue/mqt_p_600", O_PATH, 0);
+    let (mut buf, mut pr) = ([0u8; 8192], 0u32);
+    if q >= 0 { check(b"O_PATH descriptor of a queue", recv(q, &mut buf, &mut pr, 0), EBADF); close(q); }
+}
+
+unsafe fn other_1001() {
+    check(b"umask of the maker: no write for others", may(b"/mqt_p_user", O_RDWR), EACCES);
+    check(b"umask of the maker: read for others", may(b"/mqt_p_user", O_RDONLY), 0);
+    check(b"unlink a queue of another user", mq_unlink(b"/mqt_p_user"), EPERM);
+}
+
+/// After root gave it the queue.
+unsafe fn owner_1001() {
+    check(b"new owner opens it", may(b"/mqt_p_600", O_RDWR), 0);
+    check(b"new owner sets the mode", at(nr::FCHMODAT, b"/dev/mqueue/mqt_p_600", 0o400, 0), 0);
+    check(b"new owner without write permission", may(b"/mqt_p_600", O_RDWR), EACCES);
+    check(b"new owner removes it", mq_unlink(b"/mqt_p_600"), 0);
+}
+
+unsafe fn t_permissions() {
+    for n in [&b"/mqt_p_600"[..], b"/mqt_p_644", b"/mqt_p_user"] { mq_unlink(n); }
+    let old = sc(nr::UMASK, [0; 6]);
+    let a = mq_mode(b"/mqt_p_600", O_CREAT | O_EXCL | O_RDWR | O_NONBLOCK, 0o600);
+    let b = mq_mode(b"/mqt_p_644", O_CREAT | O_EXCL | O_RDWR | O_NONBLOCK, 0o644);
+    sc(nr::UMASK, [old, 0, 0, 0, 0, 0]);
+    truth(b"queues for the permission checks", a >= 0 && b >= 0);
+    let r = mq_mode(b"/mqt_p_644", O_RDONLY | O_NONBLOCK, 0);
+    check(b"send on a read-only descriptor", send(r, b"x", 0, 0), EBADF);
+    let w = mq_mode(b"/mqt_p_644", O_WRONLY | O_NONBLOCK, 0);
+    let (mut buf, mut pr) = ([0u8; 8192], 0u32);
+    check(b"receive on a write-only descriptor", recv(w, &mut buf, &mut pr, 0), EBADF);
+    as_user(1000, owner_1000);
+    as_user(1001, other_1001);
+    check(b"root opens the queue of a user", may(b"/mqt_p_user", O_RDWR), 0);
+    check(b"chown a queue", at(nr::FCHOWNAT, b"/dev/mqueue/mqt_p_600", 1001, 1001), 0);
+    as_user(1001, owner_1001);
+    check(b"fchmod a queue", sc(nr::FCHMOD, [b, 0o666, 0, 0, 0, 0]), 0);
+    for q in [a, b, r, w] { close(q); }
+    check(b"root removes the queue of a user", mq_unlink(b"/mqt_p_user"), 0);
+    check(b"root removes its queue", mq_unlink(b"/mqt_p_644"), 0);
+}
+
 /// Another process that makes one queue after the other, all with names of its own, and must get back what it sent.
 unsafe fn own_queues() -> ! {
     loop {
@@ -367,6 +454,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     t_ipcns();
     t_fs();
     t_proc();
+    t_permissions();
     t_two_processes();
     t_open_unlink();
     puts(b"--- mqtest done: "); putn(FAILS as i64); puts(b" failed ---\n");

@@ -14,7 +14,7 @@
 use alloc::vec::Vec;
 use spin::Mutex;
 use crate::slotid::{SlotId, MAX_SLOTS};
-use crate::{VnodeKind, FdEntry, TblSlot, find_tbl, get_or_create, ofd};
+use crate::{err_reply, ok_reply, O_DIRECTORY, VnodeKind, FdEntry, TblSlot, find_tbl, get_or_create, ofd};
 
 pub const MQ_DIR: &[u8] = b"/dev/mqueue";
 const NAME_MAX: usize = 255;
@@ -23,6 +23,9 @@ const O_CREAT: u32 = 0o100;
 const O_EXCL: u32 = 0o200;
 const O_NONBLOCK: u32 = 0o4000;
 const O_CLOEXEC: u32 = 0x8_0000;
+const O_PATH: u32 = 0x20_0000;
+/// `sched::ns` link kind of an IPC namespace.
+const NS_KIND_IPC: usize = 3;
 pub const SI_MESGQ: i32 = -3;
 
 // /proc/sys/fs/mqueue/*
@@ -57,6 +60,27 @@ static MQS: Mutex<Vec<Option<Mq>>> = Mutex::new(Vec::new());
 
 pub fn key(id: SlotId) -> u64 { sched::poll_key(sched::poll_class::MQ, id.index() as u32) }
 
+impl Mq {
+    fn meta(&self) -> xattr::FileMeta { xattr::FileMeta { mode: (0o100000 | self.mode) as u16, uid: self.uid, gid: self.gid } }
+    /// May the caller open it with `oflag`? 0 or -errno.
+    fn may_open(&self, cred: &xattr::Cred, oflag: u32) -> isize {
+        if oflag & O_PATH != 0 { return 0; }
+        let mask = match oflag & O_ACCMODE {
+            0 => xattr::MAY_READ,
+            1 => xattr::MAY_WRITE,
+            2 => xattr::MAY_READ | xattr::MAY_WRITE,
+            _ => return -22,
+        };
+        if xattr::may_access(&self.meta(), cred, None, mask) { 0 } else { -13 }
+    }
+}
+
+/// The directory of the queues of IPC namespace `ns`: anybody may make one, only its owner removes it.
+fn dir_meta(ns: u32) -> xattr::FileMeta {
+    let uid = sched::ns::root_k(sched::ns::owner_userns(NS_KIND_IPC, ns as _)).unwrap_or(0);
+    xattr::FileMeta { mode: 0o041777, uid, gid: uid }
+}
+
 fn live(mqs: &mut [Option<Mq>], id: SlotId) -> Option<&mut Mq> { mqs.get_mut(id.index())?.as_mut().filter(|q| q.id == id) }
 
 /// Drop one reference of `id`; `also` runs on the queue. It goes with the last one once it has no name.
@@ -82,6 +106,7 @@ impl MqRef {
         let tbl = find_tbl(sched::tgid_of(pid), &mut tbls).ok_or(-9isize)?;
         if !tbl.fds.used(fd) { return Err(-9); }
         let VnodeKind::Mq { slot: id } = tbl.fds[fd].kind else { return Err(-9) };
+        if tbl.fds[fd].flags & O_PATH != 0 { return Err(-9); }
         let mut q = MqRef { id, flags: tbl.fds[fd].flags, held: false };
         if q.resume() { Ok(q) } else { Err(-9) }
     }
@@ -123,7 +148,12 @@ fn find(mqs: &[Option<Mq>], ns: u32, name: &[u8]) -> Option<usize> {
 /// mqd. `attr` = (mq_maxmsg, mq_msgsize) when the caller passed one.
 pub fn open(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64)>) -> isize {
     let name = match clean_name(name) { Ok(n) => n, Err(e) => return e };
+    open_named(pid, name, oflag, mode, attr)
+}
+
+fn open_named(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64)>) -> isize {
     let ns = sched::ns::ipcns_of(pid) as u32;
+    let (cred, umask) = (crate::cred_of(pid), sched::umask(u32::MAX));
     // Before the lock: memory for a queue that may have to be made.
     let mut own = Vec::new();
     if oflag & O_CREAT != 0 {
@@ -136,11 +166,14 @@ pub fn open(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64
         match find(&mqs, ns, name).and_then(|s| mqs[s].as_mut()) {
             Some(q) => {
                 if oflag & O_CREAT != 0 && oflag & O_EXCL != 0 { return -17; } // EEXIST
+                let r = q.may_open(&cred, oflag);
+                if r < 0 { return r; }
                 q.refs += 1;
                 q.id
             }
             None => {
                 if oflag & O_CREAT == 0 { return -2; }
+                if !cred.owner_mapped() { return -75; } // EOVERFLOW
                 let (maxmsg, msgsize) = match attr {
                     Some((m, s)) => {
                         if m <= 0 || s <= 0 { return -22; }
@@ -161,8 +194,8 @@ pub fn open(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64
                 };
                 let id = SlotId::new(s);
                 mqs[s] = Some(Mq {
-                    id, ns, name: own, maxmsg, msgsize, mode: mode & 0o777,
-                    uid: sched::current_euid(), gid: sched::current_egid(),
+                    id, ns, name: own, maxmsg, msgsize, mode: mode & 0o7777 & !umask,
+                    uid: cred.euid, gid: cred.egid,
                     refs: 1, unlinked: false, seq: 1, bytes: 0, msgs: Vec::new(),
                     recv_waiters: 0, notify: None,
                 });
@@ -175,7 +208,9 @@ pub fn open(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64
 
 /// A descriptor for the queue `id`; the caller's reference goes to it.
 fn install_fd(pid: u32, id: SlotId, oflag: u32) -> isize {
-    let stored = (oflag & (O_NONBLOCK | O_CLOEXEC)) | (oflag & O_ACCMODE);
+    // An O_PATH descriptor names the queue only: neither reads nor writes.
+    let access = if oflag & O_PATH != 0 { O_PATH | O_ACCMODE } else { oflag & O_ACCMODE };
+    let stored = (oflag & (O_NONBLOCK | O_CLOEXEC)) | access;
     let mut tbls = TblSlot::new();
     let fd = match get_or_create(pid, &mut tbls).and_then(|t| t.alloc_fd().map(|f| (t, f))) {
         Some((tbl, fd)) => {
@@ -188,15 +223,10 @@ fn install_fd(pid: u32, id: SlotId, oflag: u32) -> isize {
 }
 
 /// Open `/dev/mqueue/<name>` through plain open(2) (read it for QSIZE).
-pub fn open_path(pid: u32, name: &[u8], oflag: u32) -> isize {
-    let ns = sched::ns::ipcns_of(pid) as u32;
-    let id = {
-        let mut mqs = MQS.lock();
-        let Some(q) = find(&mqs, ns, name).and_then(|s| mqs[s].as_mut()) else { return -2 };
-        q.refs += 1;
-        q.id
-    };
-    install_fd(pid, id, oflag)
+pub fn open_path(pid: u32, name: &[u8], oflag: u32, mode: u32) -> isize {
+    if oflag & O_DIRECTORY != 0 { return -20; }
+    let name = match clean_name(name) { Ok(n) => n, Err(-22) => return -21, Err(e) => return e };
+    open_named(pid, name, if oflag & O_PATH != 0 { oflag & !(O_CREAT | O_EXCL) } else { oflag }, mode, None)
 }
 
 /// One more reference. False: the queue is gone.
@@ -212,10 +242,12 @@ pub fn ref_dec(id: SlotId, pid: u32) {
 pub fn unlink(pid: u32, name: &[u8]) -> isize {
     let name = match clean_name(name) { Ok(n) => n, Err(e) => return e };
     let ns = sched::ns::ipcns_of(pid) as u32;
+    let (cred, dir) = (crate::cred_of(pid), dir_meta(ns));
     let mut mqs = MQS.lock();
     let Some(e) = find(&mqs, ns, name).and_then(|s| mqs.get_mut(s)) else { return -2 };
     let gone = match e {
-        Some(q) => { q.unlinked = true; if q.refs == 0 { e.take() } else { None } }
+        Some(q) => {
+            if xattr::sticky_denies_c(&dir, &q.meta(), &cred) { return -1; } q.unlinked = true; if q.refs == 0 { e.take() } else { None } }
         None => None,
     };
     drop(mqs);
@@ -229,7 +261,7 @@ pub fn msgsize_of(id: SlotId) -> Option<i64> { live(&mut MQS.lock(), id).map(|q|
 
 /// Queue a message, whose bytes are taken from `data`. EAGAIN = full (the caller blocks or fails).
 pub fn try_send(id: SlotId, fdflags: u32, data: &mut Vec<u8>, prio: u32) -> Result<(), isize> {
-    if fdflags & O_ACCMODE == 0 { return Err(-9); }
+    if !matches!(fdflags & O_ACCMODE, 1 | 2) { return Err(-9); }
     if prio >= 32768 { return Err(-22); }
     let sig = {
         let mut mqs = MQS.lock();
@@ -261,7 +293,7 @@ pub fn try_send(id: SlotId, fdflags: u32, data: &mut Vec<u8>, prio: u32) -> Resu
 
 /// Dequeue the best message. EAGAIN = empty, EMSGSIZE = `cap` too small.
 pub fn try_recv(id: SlotId, fdflags: u32, cap: usize) -> Result<(Vec<u8>, u32), isize> {
-    if fdflags & O_ACCMODE == 1 { return Err(-9); }
+    if !matches!(fdflags & O_ACCMODE, 0 | 2) { return Err(-9); }
     let r = {
         let mut mqs = MQS.lock();
         let Some(q) = live(&mut mqs, id) else { return Err(-9) };
@@ -320,13 +352,58 @@ pub fn qsize_text(id: SlotId) -> Vec<u8> {
     s.into_bytes()
 }
 
-/// (mode, uid, gid, ino, size) of `/dev/mqueue/<name>` for stat.
-pub fn stat_path(pid: u32, name: &[u8]) -> Option<(u32, u32, u32, u64, u64)> {
-    let ns = sched::ns::ipcns_of(pid) as u32;
-    let mqs = MQS.lock();
-    let s = find(&mqs, ns, name)?;
-    let q = mqs[s].as_ref()?;
-    Some((0o100000 | q.mode, q.uid, q.gid, 0x5000_0000 + s as u64, q.bytes))
+/// Which queue: by its path, in the caller's IPC namespace, or behind a descriptor.
+#[derive(Clone, Copy)]
+pub enum Which<'a> { Name(&'a [u8]), Id(SlotId) }
+
+/// Run `f` on the queue; None: there is none.
+fn with<T>(pid: u32, w: Which, f: impl FnOnce(&mut Mq) -> T) -> Option<T> {
+    match w {
+        Which::Id(id) => live(&mut MQS.lock(), id).map(f),
+        Which::Name(name) => {
+            let ns = sched::ns::ipcns_of(pid) as u32;
+            let mut mqs = MQS.lock();
+            let s = find(&mqs, ns, name)?;
+            mqs[s].as_mut().map(f)
+        }
+    }
+}
+
+/// (mode, uid, gid, inode, size) for stat.
+pub fn stat(pid: u32, w: Which) -> Option<(u32, u32, u32, u64, u64)> {
+    with(pid, w, |q| (0o100000 | q.mode, q.uid, q.gid, 0x5000_0000 + q.id.index() as u64, q.bytes))
+}
+
+/// access(2) with the caller's credentials `cred`.
+pub fn access(pid: u32, w: Which, cred: &xattr::Cred, amode: u32) -> ipc::Message {
+    match with(pid, w, |q| xattr::may_access(&q.meta(), cred, None, amode as u8 & 7)) {
+        None => err_reply(-2),
+        Some(false) if amode & 7 != 0 => err_reply(-13),
+        _ => ok_reply(),
+    }
+}
+
+pub fn chmod(pid: u32, w: Which, mode: u32) -> ipc::Message {
+    let cred = crate::cred_of(pid);
+    with(pid, w, |q| {
+        if cred.euid != q.uid && !cred.cap_inode(xattr::CAP_FOWNER, q.uid, q.gid) { return err_reply(-1); }
+        q.mode = xattr::chmod_filter_mode_c(&cred, &q.meta(), mode) & 0o7777;
+        ok_reply()
+    }).unwrap_or_else(|| err_reply(-2))
+}
+
+/// `u32::MAX` leaves the owner or the group as it is.
+pub fn chown(pid: u32, w: Which, uid: u32, gid: u32) -> ipc::Message {
+    let cred = crate::cred_of(pid);
+    with(pid, w, |q| {
+        if !cred.cap_inode(xattr::CAP_CHOWN, q.uid, q.gid) {
+            let own = cred.euid == q.uid && (uid == u32::MAX || uid == q.uid);
+            if !own || (gid != u32::MAX && gid != q.gid && !cred.in_group(gid)) { return err_reply(-1); }
+        }
+        if uid != u32::MAX { q.uid = uid; }
+        if gid != u32::MAX { q.gid = gid; }
+        ok_reply()
+    }).unwrap_or_else(|| err_reply(-2))
 }
 
 /// Names of the queues of `pid`'s IPC namespace, with their inodes.
