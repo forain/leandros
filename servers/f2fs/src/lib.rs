@@ -24,6 +24,7 @@ mod lxchain;
 mod slotmag;
 mod durable;
 mod ownerfix;
+mod trim;
 pub use ownerfix::scan_by_port as owner_scan_by_port;
 mod fsimpl;
 
@@ -1792,6 +1793,8 @@ struct MountState {
     /// released when it completes, folded back into `prot_pending` if it
     /// failed.
     prot_inflight: alloc::collections::BTreeMap<u32, SegMap>,
+    /// Free blocks a FITRIM is discarding with the lock dropped (`trim`): not to be allocated until it is done.
+    trim_hold: alloc::collections::BTreeMap<u32, SegMap>,
     /// The allocator ran out of space this run while protected blocks
     /// existed: `with_mount` runs a checkpoint and retries the request.
     space_short:  bool,
@@ -4880,7 +4883,8 @@ fn ssr_enabled() -> bool {
 /// thread is inside a checkpoint) answers ENOSPC.
 fn space_exhausted(ms: &mut MountState) {
     if ms.cache.poisoned() { return; }
-    if ms.cache.probe == PROBE_ON && prot_nonempty(ms)
+    // (Blocks a FITRIM holds are free again a moment later: the checkpoint gives it that time.)
+    if ms.cache.probe == PROBE_ON && (prot_nonempty(ms) || !ms.trim_hold.is_empty())
         && CP_MUTEX.owner_raw() != sched::current_pid() as u32 + 1 {
         ms.space_short = true;
         ms.cache.doom();
@@ -4900,11 +4904,13 @@ fn prot_note_free(ms: &mut MountState, seg: u32, b: u32) {
 }
 
 fn prot_word(ms: &MountState, seg: u32, w: usize) -> u64 {
-    ms.prot_pending.get(&seg).map_or(0, |m| m[w]) | ms.prot_inflight.get(&seg).map_or(0, |m| m[w])
+    let hold = if ms.trim_hold.is_empty() { 0 } else { ms.trim_hold.get(&seg).map_or(0, |m| m[w]) };
+    ms.prot_pending.get(&seg).map_or(0, |m| m[w]) | ms.prot_inflight.get(&seg).map_or(0, |m| m[w]) | hold
 }
 
 fn prot_any(ms: &MountState, seg: u32) -> bool {
     ms.prot_pending.contains_key(&seg) || ms.prot_inflight.contains_key(&seg)
+        || (!ms.trim_hold.is_empty() && ms.trim_hold.contains_key(&seg))
 }
 
 fn prot_nonempty(ms: &MountState) -> bool {
@@ -9091,6 +9097,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).req_marked).write(false);
         core::ptr::addr_of_mut!((*p).prot_pending).write(alloc::collections::BTreeMap::new());
         core::ptr::addr_of_mut!((*p).prot_inflight).write(alloc::collections::BTreeMap::new());
+        core::ptr::addr_of_mut!((*p).trim_hold).write(alloc::collections::BTreeMap::new());
         core::ptr::addr_of_mut!((*p).space_short).write(false);
         core::ptr::addr_of_mut!((*p).dio_ino).write(None);
         core::ptr::addr_of_mut!((*p).dio_refused).write(false);
@@ -9453,6 +9460,7 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
                 None => None,
             }
         };
+        if early_port.is_some() { trim::drain(); }
         let early_sv = early_port.and_then(fsimpl::unregister_early);
         let g = lock_mounts();
         let cur = g.iter().flatten().find(|m| m.mount_prefix == mount_point).map(|m| m.port);

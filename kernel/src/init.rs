@@ -312,6 +312,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         io_stats: |i| drivers::blkdev::io_stats(i),
         io_merges: |i| drivers::blkdev::io_write_merges(i),
         io_discards: |i| drivers::blkdev::io_discards(i),
+        discard_info: |i| drivers::blkdev::discard_info(i),
         discard: |i, off, len| {
             use drivers::blockdev::{BlkErr, RawWriteErr as E};
             match drivers::blkdev::raw_discard(i, off, len) {

@@ -163,7 +163,7 @@ The block layer has a stable seam and two compile-time shapes:
 - **Runtime changes to the registry.** `BLKRRPART` and `BLKPG` add and delete partitions in the registry, so a partition created at run time is mountable by `/dev` name, `LABEL=` and `PARTUUID=`.
   A raw write to a block node sends its head, body and tail as one `write_blocks` request (only the partial first and last blocks are read first) with the same read-only and bounds checks.
 - **I/O counters.** Each device counts successful reads, writes and 512-byte sectors in the block driver itself (`iostats.rs`, shared by the runtime registry and the SD facade); a whole-disk row includes its
-  partitions. `/proc/diskstats` prints them in the Linux 5.5+ 17-field layout (the discard and flush fields are zero), which `btm` and `iostat`-style tools read.
+  partitions. `/proc/diskstats` prints them in the Linux 5.5+ 17-field layout (discards and flushes included), which `btm` and `iostat`-style tools read.
 
 - **virtio-blk lanes.** No lock covers a whole virtio disk while it works. Reads, writes, flushes and callers
   that cannot sleep each have a lane (header page, 256 KiB bounce buffer, three descriptors) behind a FIFO

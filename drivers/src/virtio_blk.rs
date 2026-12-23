@@ -95,6 +95,18 @@ const VIRTIO_BLK_T_OUT: u32 = 1; // write to device
 const VIRTIO_BLK_T_FLUSH: u32 = 4;
 /// Feature bit 9: the device has a writeback cache and supports T_FLUSH.
 const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
+const VIRTIO_BLK_F_BLK_SIZE: u32 = 1 << 6;
+/// T_DISCARD: the data is one segment, `le64 sector, le32 sectors, le32 flags` (flags 0).
+const VIRTIO_BLK_F_DISCARD: u32 = 1 << 13;
+const VIRTIO_BLK_T_DISCARD: u32 = 11;
+const DISCARD_SEG: usize = 16;
+/// The device does not know the request type.
+const VIRTIO_BLK_S_UNSUPP: u8 = 2;
+// Byte offsets in the device configuration, valid with the feature bit of the field.
+const CFG_BLK_SIZE: usize = 20;
+const CFG_MAX_DISCARD_SECTORS: usize = 36;
+const CFG_MAX_DISCARD_SEG: usize = 40;
+const CFG_DISCARD_ALIGN: usize = 44;
 
 const VIRTQ_DESC_F_NEXT:  u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
@@ -530,6 +542,8 @@ struct VirtioBlkDevice {
     /// VIRTIO_BLK_F_FLUSH negotiated: the host caches writes and T_FLUSH commits them.
     /// False = write-through: completed writes are durable, flush is a no-op.
     has_flush: bool,
+    /// VIRTIO_BLK_F_DISCARD negotiated, with the limits of the device configuration.
+    discard: Option<crate::blockdev::DiscardLimits>,
     /// A completion interrupt is armed (MSI-X on x86_64, shared INTx SPI on
     /// aarch64): a waiter parks the CPU instead of spinning the used ring.
     irq_armed: bool,
@@ -669,8 +683,21 @@ impl VirtioBlkDevice {
         core::ptr::addr_of_mut!((*common_cfg).device_feature_select).mmio_write(0u32);
         let dev_feat_lo = core::ptr::addr_of!((*common_cfg).device_feature).mmio_read();
         let has_flush = dev_feat_lo & VIRTIO_BLK_F_FLUSH != 0;
+        // Discard only with the limits the device names; without them the feature is left off.
+        let cfg32 = |off: usize| device_cfg.map_or(0, |p| ((p as usize + off) as *const u32).mmio_read());
+        let blk_size = dev_feat_lo & VIRTIO_BLK_F_BLK_SIZE;
+        let discard = if dev_feat_lo & VIRTIO_BLK_F_DISCARD != 0 && device_cfg.is_some() {
+            crate::discard::virtio_limits(cfg32(CFG_MAX_DISCARD_SECTORS), cfg32(CFG_MAX_DISCARD_SEG), cfg32(CFG_DISCARD_ALIGN),
+                                          (blk_size != 0).then(|| cfg32(CFG_BLK_SIZE)))
+        } else { None };
         core::ptr::addr_of_mut!((*common_cfg).driver_feature_select).mmio_write(0u32);
-        core::ptr::addr_of_mut!((*common_cfg).driver_feature).mmio_write(if has_flush { VIRTIO_BLK_F_FLUSH } else { 0 });
+        core::ptr::addr_of_mut!((*common_cfg).driver_feature).mmio_write(
+            if has_flush { VIRTIO_BLK_F_FLUSH } else { 0 }
+            | if discard.is_some() { VIRTIO_BLK_F_DISCARD | blk_size } else { 0 });
+        if let Some(l) = discard {
+            crate::kenv::pci::serial_debug(&alloc::format!(
+                "[VIRTIO-BLK] F_DISCARD negotiated: units of {} sectors, at most {} per request\n", l.granularity, l.max));
+        }
         crate::kenv::pci::serial_debug(if has_flush {
             "[VIRTIO-BLK] F_FLUSH negotiated: writeback cache, flush sends T_FLUSH\n"
         } else {
@@ -716,6 +743,7 @@ impl VirtioBlkDevice {
             queue_notify_off,
             capacity_sectors,
             has_flush,
+            discard,
             irq_armed: false,
             isr_cfg,
         }, queue))
@@ -813,6 +841,8 @@ pub struct VirtioDisk {
     /// Set when the device failed a request in flight; every later request
     /// fails fast with `BlkErr::Io`.
     dead: AtomicBool,
+    /// The device answered a discard with S_UNSUPP: none is sent again.
+    no_discard: AtomicBool,
     /// Flushes started, and the highest start number that succeeded: a caller queued
     /// behind a flush that started after it asked needs none of its own.
     flush_started: AtomicU64,
@@ -963,7 +993,8 @@ impl VirtioDisk {
         // FLUSH is the one request type with no data buffer: header + status
         // only. Everything else must name at least one sector.
         let is_flush = type_ == VIRTIO_BLK_T_FLUSH;
-        if !is_flush && (span == 0 || span % SECTOR != 0 || span > MAX_IO_BYTES || slot.data_phys == 0) { return false; }
+        let unit = if type_ == VIRTIO_BLK_T_DISCARD { DISCARD_SEG } else { SECTOR };
+        if !is_flush && (span == 0 || span % unit != 0 || span > MAX_IO_BYTES || slot.data_phys == 0) { return false; }
         if self.dead.load(Ordering::Acquire) { return false; }
         let lane = &self.lanes[me];
         unsafe {
@@ -977,7 +1008,7 @@ impl VirtioDisk {
             let status_ptr = mm::phys_to_virt(status_phys) as *mut u8;
             status_ptr.write_volatile(0xFF); // sentinel; device overwrites with 0=ok
 
-            if type_ == VIRTIO_BLK_T_OUT {
+            if type_ == VIRTIO_BLK_T_OUT || type_ == VIRTIO_BLK_T_DISCARD {
                 // Copy caller data into DMA buffer before write
                 core::ptr::copy_nonoverlapping(buf, mm::phys_to_virt(slot.data_phys) as *mut u8, span);
             }
@@ -1045,6 +1076,7 @@ impl VirtioDisk {
                 }
             }
             let ok = status_ptr.read_volatile() == 0;
+            if type_ == VIRTIO_BLK_T_DISCARD && status_ptr.read_volatile() == VIRTIO_BLK_S_UNSUPP { self.no_discard.store(true, Ordering::Release); }
             if ok && type_ == VIRTIO_BLK_T_IN {
                 // Copy DMA buffer into caller buffer after read
                 core::ptr::copy_nonoverlapping(mm::phys_to_virt(slot.data_phys) as *const u8, buf, span);
@@ -1062,7 +1094,7 @@ impl VirtioDisk {
         let me = match type_ {
             _ if !sleepable => LANE_ATOMIC,
             VIRTIO_BLK_T_IN => LANE_READ,
-            VIRTIO_BLK_T_OUT => LANE_WRITE,
+            VIRTIO_BLK_T_OUT | VIRTIO_BLK_T_DISCARD => LANE_WRITE,
             _ => LANE_FLUSH,
         };
         let lock = &self.lanes[me].slot;
@@ -1131,6 +1163,22 @@ impl crate::blockdev::BlockDevice for VirtioDisk {
         self.request(VIRTIO_BLK_T_FLUSH, 0, core::ptr::null_mut(), 0, false, before)
     }
     fn has_volatile_cache(&self) -> bool { self.hw.has_flush }
+    fn discard_limits(&self) -> Option<crate::blockdev::DiscardLimits> {
+        self.hw.discard.filter(|_| !self.no_discard.load(Ordering::Acquire))
+    }
+    fn discard(&self, lba: u64, nsect: u32) -> Result<(), crate::blockdev::BlkErr> {
+        use crate::blockdev::BlkErr;
+        let l = self.discard_limits().ok_or(BlkErr::Unsupported)?;
+        if nsect == 0 || nsect > l.max { return Err(BlkErr::BadBuffer); }
+        if lba.checked_add(nsect as u64).map_or(true, |end| end > self.capacity_sectors) { return Err(BlkErr::OutOfRange); }
+        let mut seg = [0u8; DISCARD_SEG];
+        seg[..8].copy_from_slice(&lba.to_le_bytes());
+        seg[8..12].copy_from_slice(&nsect.to_le_bytes());
+        // The header's sector is reserved for this type (0).
+        let r = self.request(VIRTIO_BLK_T_DISCARD, 0, seg.as_mut_ptr(), DISCARD_SEG, false, 0);
+        if r.is_err() && self.no_discard.load(Ordering::Acquire) { return Err(BlkErr::Unsupported); }
+        r
+    }
     // virtio-blk has no FUA: the default write + flush emulation applies.
     fn removable(&self) -> bool { false }
     fn name_class(&self) -> &'static str { "vd" }
@@ -1175,6 +1223,7 @@ pub fn probe_all() -> alloc::vec::Vec<&'static VirtioDisk> {
                     ring: sched::ksync::KSpinLock::new(queue),
                     hw, lanes,
                     dead: AtomicBool::new(false),
+                    no_discard: AtomicBool::new(false),
                     flush_started: AtomicU64::new(0),
                     flush_done: AtomicU64::new(0),
                 }));

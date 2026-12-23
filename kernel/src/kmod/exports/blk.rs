@@ -83,6 +83,13 @@ impl BlockDevice for ModDisk {
         let f = self.ops.discard.ok_or(BlkErr::Unsupported)?;
         err(self.up(|| f(self.ctx, lba, nsect)))
     }
+    fn discard_limits(&self) -> Option<drivers::blockdev::DiscardLimits> {
+        self.ops.discard?;
+        let f = self.ops.discard_limits?;
+        let mut l = kmod_abi::KBlkDiscardLimits::default();
+        if self.up(|| f(self.ctx, &mut l)) != 0 { return None; }
+        Some(drivers::blockdev::DiscardLimits { granularity: l.granularity, alignment: l.alignment, max: l.max })
+    }
     fn removable(&self) -> bool { self.removable }
     fn name_class(&self) -> &'static str { self.class }
     fn read_only(&self) -> bool { self.read_only }

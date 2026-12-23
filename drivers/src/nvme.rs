@@ -1878,6 +1878,10 @@ impl BlockDevice for Ns {
         if r[0].err.is_some() { self.log_fail(&r[0]); return Err(BlkErr::Io); }
         Ok(())
     }
+    /// Deallocate is defined for every single block; a namespace's preferred granularity is only a hint.
+    fn discard_limits(&self) -> Option<crate::blockdev::DiscardLimits> {
+        self.ctrl.dsm.then_some(crate::blockdev::DiscardLimits { granularity: 1, alignment: 0, max: u32::MAX })
+    }
     /// The controller's per-command limit (MDTS-bounded; grows with PRP lists).
     fn max_transfer(&self) -> usize { self.ctrl.max_xfer }
     fn queued(&self) -> bool { true }

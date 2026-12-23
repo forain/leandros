@@ -1244,34 +1244,48 @@ pub fn raw_write_flags(idx: usize, byte_off: u64, buf: &[u8], flags: u32, owner:
     res.map_err(RawWriteErr::Io)
 }
 
-/// Largest discard sent as one request; keeps one command well within the driver's time limit.
-const DISCARD_MAX: u64 = 1 << 30;
+/// `[granularity, first whole unit, largest request]` of a discard on entry `idx`, in bytes; `None`: no discard. For
+/// a partition the first unit is counted from its own start.
+pub fn discard_info(idx: usize) -> Option<[u64; 3]> {
+    let e = get(idx)?;
+    let l = crate::discard::usable(e.dev.discard_limits()?)?;
+    let (ss, g) = (e.ss as u64, l.granularity as u64);
+    let max = (l.max as u64 * ss).min(crate::discard::MAX_BYTES);
+    if max < g * ss { return None; }
+    let first = (l.alignment as u64 + g - e.start % g) % g;
+    Some([g * ss, first * ss, max / (g * ss) * (g * ss)])
+}
 
 /// Discard `len` bytes at `byte_off` of entry `idx` (multiples of the sector size), with the refusals of
-/// [`raw_write_flags`]: read-only entries, the `blk.rw=` policy and every fence. Stops after a fatal signal
-/// (`Ok`: a discard is a hint). `Io(Unsupported)`: the device has no discard.
+/// [`raw_write_flags`]: read-only entries, the `blk.rw=` policy and every fence. Only the whole units of the device
+/// inside the range are sent ([`crate::discard::pieces`]); a range that holds none is `Ok`: a discard is a hint.
+/// Stops after a fatal signal (`Ok`). `Io(Unsupported)`: the device has no discard.
 pub fn raw_discard(idx: usize, byte_off: u64, len: u64) -> Result<(), RawWriteErr> {
-    let (mut off, mut left) = (byte_off, len);
-    while left > 0 {
+    if len == 0 { return Ok(()); }
+    let e = get(idx).ok_or(RawWriteErr::NoDevice)?;
+    let ss = e.ss as u64;
+    if byte_off % ss != 0 || len % ss != 0 { return Err(RawWriteErr::Unaligned); }
+    let (lba, cnt) = (byte_off / ss, len / ss);
+    // A device of unknown size: nothing proves the range is on it.
+    if lba.checked_add(cnt).map_or(true, |end| end > e.nsectors) { return Err(RawWriteErr::OutOfRange); }
+    let first = e.start.checked_add(lba).ok_or(RawWriteErr::OutOfRange)?;
+    let limits = e.dev.discard_limits().ok_or(RawWriteErr::Io(BlkErr::Unsupported))?;
+    let start = e.start;
+    for (k, (at, n)) in crate::discard::pieces(first, cnt, limits, e.ss).enumerate() {
+        if k > 0 && sched::signal::fatal_signal_pending() { break; }
         let _io = io_enter();
+        // Looked up again for every command: the disk may have gone, or the partition changed.
         let e = get(idx).ok_or(RawWriteErr::NoDevice)?;
+        if e.start != start || at + n as u64 > e.start.saturating_add(e.nsectors) { return Err(RawWriteErr::OutOfRange); }
         if e.dev.read_only() || (e.parent.is_some() && policy_ro(idx)) { return Err(RawWriteErr::ReadOnly); }
-        let ss = e.ss as u64;
-        if off % ss != 0 || left % ss != 0 { return Err(RawWriteErr::Unaligned); }
-        let n = left.min(DISCARD_MAX);
-        let (lba, cnt) = (off / ss, n / ss);
-        if e.nsectors != 0 && lba.checked_add(cnt).map_or(true, |end| end > e.nsectors) { return Err(RawWriteErr::OutOfRange); }
-        let lba = e.start.checked_add(lba).ok_or(RawWriteErr::OutOfRange)?;
-        if fence_hits(idx, off, n as usize) { return Err(RawWriteErr::Fenced); }
+        let bytes = n as usize * ss as usize;
+        if fence_hits(idx, (at - e.start) * ss, bytes) { return Err(RawWriteErr::Fenced); }
         let mut res = Ok(());
-        IO_STATS.timed(st(idx), crate::iostats::Kind::Discard, n as usize, || {
-            res = e.dev.discard(lba, cnt as u32);
+        IO_STATS.timed(st(idx), crate::iostats::Kind::Discard, bytes, || {
+            res = e.dev.discard(at, n);
             res.is_ok()
         });
         res.map_err(RawWriteErr::Io)?;
-        off += n;
-        left -= n;
-        if left > 0 && sched::signal::fatal_signal_pending() { break; }
     }
     Ok(())
 }

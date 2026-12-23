@@ -270,6 +270,7 @@ pub fn io_stats(dev_idx: usize) -> [u64; crate::iostats::NSTAT] { IO_STATS.get(d
 
 /// The SD path has no discard (CMD32/33/38 erase is not sent).
 pub fn io_discards(_dev_idx: usize) -> [u64; 3] { [0; 3] }
+pub fn discard_info(_idx: usize) -> Option<[u64; 3]> { None }
 pub fn raw_discard(_idx: usize, _byte_off: u64, _len: u64) -> Result<(), RawWriteErr> { Err(RawWriteErr::Io(BlkErr::Unsupported)) }
 
 /// Writes absorbed into another request; the SD path never merges.

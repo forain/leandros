@@ -280,6 +280,9 @@ struct UsbDisk {
     warned_ro: AtomicBool,
     /// WRITE commands may carry FUA (MODE SENSE DPOFUA, not refused since).
     fua_ok: AtomicBool,
+    /// UNMAP geometry (`usb-storage.discard=1` and the device announces it), and that the device refused it since.
+    unmap: Option<crate::blockdev::DiscardLimits>,
+    no_unmap: AtomicBool,
     index: usize,
     rd: DirStats,
     wr: DirStats,
@@ -426,12 +429,13 @@ fn push_comm(s: &mut alloc::string::String, pid: u32) {
 }
 
 fn op_name(op: u8) -> &'static str {
-    match op { OP_READ => "READ", OP_WRITE => "WRITE", OP_FLUSH => "SYNCHRONIZE CACHE", _ => "none" }
+    match op { OP_READ => "READ", OP_WRITE => "WRITE", OP_FLUSH => "SYNCHRONIZE CACHE", OP_UNMAP => "UNMAP", _ => "none" }
 }
 
 const OP_READ: u8 = 1;
 const OP_WRITE: u8 = 2;
 const OP_FLUSH: u8 = 3;
+const OP_UNMAP: u8 = 4;
 
 /// One in-flight USB disk request, for the hung-task detector.
 pub struct Inflight {
@@ -892,6 +896,34 @@ impl BlockDevice for UsbDisk {
         r
     }
 
+    fn discard_limits(&self) -> Option<crate::blockdev::DiscardLimits> {
+        self.unmap.filter(|_| !self.read_only && !self.no_unmap.load(Ordering::Acquire))
+    }
+
+    fn discard(&self, lba: u64, nsect: u32) -> Result<(), BlkErr> {
+        self.alive()?;
+        if self.discard_limits().is_none() { return Err(BlkErr::Unsupported); }
+        // Write class: it never overtakes a write queued before it.
+        let (mut g, note) = self.lock(OP_UNMAP, lba, 0, LockClass::Fifo);
+        self.alive()?;
+        let w = IoWindow::new();
+        if w.open { self.nosleep.fetch_add(1, Ordering::Relaxed); }
+        self.begin(OP_UNMAP, lba, 0);
+        let r = g.unmap_blocks(lba, nsect);
+        self.end();
+        drop(w);
+        drop(g);
+        self.report_wait(note);
+        match r {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                if !self.no_unmap.swap(true, Ordering::AcqRel) { serial_debug("[USB-MSC] the device refused UNMAP; discard is off\n"); }
+                Err(BlkErr::Unsupported)
+            }
+            Err(e) => { log_err("unmap failed", e); Err(map_err(e)) }
+        }
+    }
+
     fn removable(&self) -> bool { self.removable }
     fn name_class(&self) -> &'static str { "sd" }
 }
@@ -1018,6 +1050,7 @@ fn new_scsi(t: XhciBulk) -> ScsiDisk<XhciBulk> {
     let (vid, pid) = t.vid_pid();
     let mut disk = ScsiDisk::new(t, delay_ms);
     disk.set_no_fua(fua_disabled() || usb::msc::scsi::broken_fua(vid, pid));
+    disk.set_want_unmap(crate::nvidia_probe::cmdline_opt("usb-storage.discard").map_or(false, |v| v != 0));
     disk.set_atomic_probe(|| !sched::irqctx::can_sleep());
     disk.set_ready_timeout_ms(PROBE_READY_MS);
     let f = NOTREADY_UNTIL_NS.load(Ordering::Relaxed);
@@ -1138,6 +1171,7 @@ fn publish(mut disk: ScsiDisk<XhciBulk>, loc: (u8, u8)) -> bool {
     {
 
         let fua_ok = disk.supports_fua();
+        let unmap = disk.unmap().map(|u| crate::blockdev::DiscardLimits { granularity: u.granularity, alignment: u.alignment, max: u.max });
         let (ss, sectors, ro, lun) = (disk.sector_size(), disk.capacity_sectors(), disk.read_only(), disk.lun());
         serial_debug("[USB-MSC] interface ");
         log_dec(iface as u64);
@@ -1148,7 +1182,8 @@ fn publish(mut disk: ScsiDisk<XhciBulk>, loc: (u8, u8)) -> bool {
         serial_debug(" x ");
         log_dec(ss as u64);
         serial_debug(if ro { "-byte sectors, write-protected" } else { "-byte sectors" });
-        serial_debug(if fua_ok { ", FUA\n" } else { "\n" });
+        serial_debug(if fua_ok { ", FUA" } else { "" });
+        serial_debug(if unmap.is_some() { ", UNMAP\n" } else { "\n" });
         let removable = disk.removable();
         let index = DISKS.lock().len();
         let (sys_parent, vendor, model) = usb::disk_place(loc.0, loc.1, iface).unwrap_or_default();
@@ -1160,6 +1195,8 @@ fn publish(mut disk: ScsiDisk<XhciBulk>, loc: (u8, u8)) -> bool {
             removable,
             warned_ro: AtomicBool::new(false),
             fua_ok: AtomicBool::new(fua_ok),
+            unmap,
+            no_unmap: AtomicBool::new(false),
             index,
             rd: DirStats::new(),
             wr: DirStats::new(),

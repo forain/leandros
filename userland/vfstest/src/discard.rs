@@ -1,5 +1,5 @@
 //! `vfstest discard <disk> yes|no`: BLKDISCARD on a scratch disk of at least 8 MiB (its first 4 MiB are overwritten).
-//! `yes`: the disk can discard (NVMe with Dataset Management), `no`: it cannot (EOPNOTSUPP). Needs root.
+//! `yes`: the disk can discard (NVMe with Dataset Management, virtio-blk that offers F_DISCARD), `no`: it cannot (EOPNOTSUPP). Needs root.
 
 use crate::{diskstats_cols, report};
 use leandros_libc::syscall::{nr, syscall3};
