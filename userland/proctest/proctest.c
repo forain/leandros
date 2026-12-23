@@ -734,6 +734,12 @@ static void proc_self_link(void) {
             if (rr < 0) { fail(n, "readlinkat(fd,\"\") %s: %s", l, strerror(errno)); close(fd); return; }
             rb[rr] = 0;
             if (strcmp(rb, wants[i])) { fail(n, "readlinkat(fd,\"\") %s = %s want %s", l, rb, wants[i]); close(fd); return; }
+            char lp[40];
+            snprintf(lp, sizeof lp, "/proc/self/fd/%d", fd);
+            rr = readlink(lp, rb, sizeof rb - 1);
+            if (rr < 0) { fail(n, "readlink %s of %s: %s", lp, l, strerror(errno)); close(fd); return; }
+            rb[rr] = 0;
+            if (strcmp(rb, l)) { fail(n, "readlink %s = %s want %s", lp, rb, l); close(fd); return; }
             if (fstatat(fd, "", &fs, AT_EMPTY_PATH) != 0 || !S_ISLNK(fs.st_mode)) { fail(n, "fstatat(fd,\"\",AT_EMPTY_PATH) not a link"); close(fd); return; }
         }
         close(fd);
@@ -2171,6 +2177,29 @@ reap:
 }
 
 /* An unlinked-but-open file: fd link ends in " (deleted)", stat through the link still reaches the inode. */
+/* /proc/self/fd/N of an open directory names it, for the generated filesystems too: bwrap opens a bind source O_PATH and mounts
+ * /proc/self/fd/N, and flatpak binds /sys/block into every sandbox. */
+static void fd_link_dirs(void) {
+    const char *n = "fd_link_dirs";
+    static const char *const d[] = { "/sys", "/sys/block", "/sys/class", "/sys/class/net", "/sys/devices/system/cpu", "/proc/sys", "/proc/sys/kernel", "/dev" };
+    for (unsigned i = 0; i < sizeof d / sizeof *d; i++) for (int k = 0; k < 2; k++) {
+        int fd = open(d[i], (k ? O_PATH : O_RDONLY) | O_DIRECTORY);
+        if (fd < 0) { fail(n, "open %s: %s", d[i], strerror(errno)); return; }
+        char lp[40], l[256];
+        snprintf(lp, sizeof lp, "/proc/self/fd/%d", fd);
+        ssize_t r = readlink(lp, l, sizeof l - 1);
+        int e = errno;
+        struct stat a, b;
+        int ok = fstat(fd, &a) == 0 && stat(lp, &b) == 0 && a.st_ino == b.st_ino && a.st_dev == b.st_dev;
+        close(fd);
+        if (r < 0) { fail(n, "readlink of %s: %s", d[i], strerror(e)); return; }
+        l[r] = 0;
+        if (strcmp(l, d[i])) { fail(n, "link '%s' want '%s'", l, d[i]); return; }
+        if (!ok) { fail(n, "%s: stat through the link differs from fstat", d[i]); return; }
+    }
+    pass(n);
+}
+
 static void deleted_fd(const char *dir) {
     char nm[64];
     snprintf(nm, sizeof nm, "deleted_fd[%s]", dir);
@@ -2917,6 +2946,7 @@ int main(int argc, char **argv) {
     dead_pid();
     pid_miss_then_live();
     zombie();
+    fd_link_dirs();
     for (int i = 0; i < ndirs; i++) deleted_fd(dirs[i]);
     for (int i = 0; i < ndirs; i++) fd_reopen_romount(dirs[i]);
     proc_stable_ino();

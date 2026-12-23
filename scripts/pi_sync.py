@@ -31,6 +31,7 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -117,7 +118,9 @@ def build_manifest(out_dir, board, log, allow_missing=False, arch="aarch64"):
         for fetch in (["scripts/alpine_firmware.py", "fetch", arch],):
             r = subprocess.run([sys.executable, os.path.join(REPO, fetch[0])] + fetch[1:], cwd=REPO, env=env, stdout=lf, stderr=lf)
             if r.returncode != 0:
-                print(f"WARNING: {fetch[0]} failed (rc {r.returncode}); firmware may be missing, see {log}")
+                lf.flush()
+                last = [l.strip() for l in open(log, errors="replace") if l.strip()][-1:]
+                print(f"WARNING: {fetch[0]} failed (rc {r.returncode}); firmware may be missing" + (f": {last[0]}" if last else ""))
         if board:
             env["LEANDROS_BOARD"] = board
         else:
@@ -135,6 +138,11 @@ def build_manifest(out_dir, board, log, allow_missing=False, arch="aarch64"):
                            cwd=REPO, env=env, stdout=lf, stderr=lf)
     mf = os.path.join(out_dir, "manifest.json")
     if r.returncode != 0 or not os.path.exists(mf):
+        # The log lies in the work folder, which is removed on the way out: keep a copy that the message can name.
+        fd, kept = tempfile.mkstemp(prefix="pisync-mkfs-", suffix=".log")
+        os.close(fd)
+        shutil.copyfile(log, kept)
+        log = kept
         miss = [l.strip() for l in open(log, errors="replace") if l.startswith(("MISSING", "FATAL"))]
         if miss:
             print("\n".join(miss[-8:]))
