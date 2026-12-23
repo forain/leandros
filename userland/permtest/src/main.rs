@@ -384,7 +384,7 @@ unsafe fn setup_exec(root: &[u8]) -> bool {
     static mut BUF: [u8; SIZE] = [0u8; SIZE];
     let n = read(src, core::ptr::addr_of_mut!(BUF) as *mut u8, SIZE);
     close(src);
-    if !step(n > 0 && n < SIZE, b"setup read /bin/hello") { return false; }
+    if !step(n > 0 && (n as usize) < SIZE, b"setup read /bin/hello") { return false; }
     let mut ok = true;
     for (name, mode) in [(&b"/exe644\0"[..], 0o644u32), (b"/exe755\0", 0o755), (b"/exe700\0", 0o700)] {
         let path = p!(root, name);
