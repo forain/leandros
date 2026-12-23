@@ -14082,12 +14082,12 @@ fn sys_fsconfig(fd: usize, cmd: usize, key_ptr: usize, val_ptr: usize, aux: usiz
 /// device is only read? The volume is opened when the mount is attached, but a caller that wants to try again read-only
 /// (libmount does) has to hear of it from FSCONFIG_CMD_CREATE, as on Linux: the context is used up afterwards.
 fn write_refused(ty: &str, source: Option<&str>) -> bool {
-    use fscore::{FsType, FsTypeFlags};
+    use fscore::FsTypeFlags;
     let (flags, can_rw) = match ty {
         #[cfg(feature = "drv-fat-fs")]
-        "vfat" | "exfat" => (fat_server::FatType::VFAT.flags(), true),
+        "vfat" | "exfat" => (fscore::FsType::flags(&fat_server::FatType::VFAT), true),
         #[cfg(feature = "drv-ext4-fs")]
-        "ext4" | "ext3" | "ext2" => (ext4_server::ExtType::EXT4.flags(), ty == "ext4"),
+        "ext4" | "ext3" | "ext2" => (fscore::FsType::flags(&ext4_server::ExtType::EXT4), ty == "ext4"),
         _ => {
             let Some(t) = crate::fstype::get(ty) else { return false };
             match t.def().module.clone() {
