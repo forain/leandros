@@ -2632,13 +2632,40 @@ def hard_kill(meanwhile=None):
     return None if ours and _exit_code(pid) in (None, -signal.SIGKILL) else _own_end(pid)
 
 
+def _end_gl(pid):
+    """End a QEMU with a host GL display without its clean-up; True if it was told to end.
+
+    `quit` ends in eglTerminate, where Mesa's radeonsi crashes (egl_cleanup in the traces of hundreds of crash records a
+    day), after the disks are closed. So the guest is stopped, which writes out and flushes all disk requests, and QEMU
+    is killed then. A crash record of QEMU is again one of a crash during a run.
+    Not with a wav audio device: QEMU completes the file's header in its clean-up."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            args = f.read().decode(errors="replace").split("\0")
+    except OSError:
+        return False
+    if not any(a.startswith("egl-headless") for a in args) or any(a.startswith(("wav,", "driver=wav")) for a in args):
+        return False
+    try:
+        _monitor_send("stop", timeout=30)
+        # The monitor answers in order: with this answer the stop, and its flush, is complete.
+        if "paused" not in _monitor_send("info status"):
+            return False
+        os.kill(pid, signal.SIGKILL)
+    except (MonitorLost, OSError):
+        return False    # cmd_stop finds out how it ended
+    return True
+
+
 def cmd_stop():
     pid = _qemu_pid()
     if pid is None:
         print("QEMU not running.")
         return
     try:
-        told = not _monitor_send("quit").startswith("ERROR: cannot connect")
+        told = _end_gl(pid) or not _monitor_send("quit").startswith("ERROR: cannot connect")
     except MonitorLost as e:
         told = e.sent   # a connection closed after `quit` is the answer to it
     # Wait for QEMU to really exit: it holds the write lock on the disk images
