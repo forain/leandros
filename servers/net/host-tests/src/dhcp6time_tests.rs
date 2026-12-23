@@ -1,5 +1,6 @@
-//! DHCPv6 information refresh time: default, 600 s floor, infinity (RFC 8415 21.23).
-use crate::dhcp6time::refresh_time;
+//! DHCPv6 information refresh time: default, 600 s floor, infinity (RFC 8415 21.23);
+//! retransmission times and counts (RFC 8415 7.6).
+use crate::dhcp6time::{exhausted, refresh_time, rexmit_after, INFO_REQUEST, REBIND, RENEW, REQUEST, SOLICIT};
 
 const SEC: u64 = 1_000_000_000;
 const NOW: u64 = 1_000;
@@ -32,4 +33,24 @@ fn all_ones_is_infinity() {
 #[test]
 fn near_max_now_saturates() {
     assert_eq!(refresh_time(None, u64::MAX - 5), u64::MAX);
+}
+
+fn secs(msg: u8, n: u8) -> Vec<u64> { (1..=n).map(|i| rexmit_after(msg, i) / SEC).collect() }
+
+#[test]
+fn retransmission_doubles_up_to_the_maximum() {
+    for m in [SOLICIT, INFO_REQUEST] {
+        assert_eq!(secs(m, 14), [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 3600, 3600]);
+    }
+    assert_eq!(secs(REQUEST, 7), [1, 2, 4, 8, 16, 30, 30]);
+    for m in [RENEW, REBIND] { assert_eq!(secs(m, 8), [10, 20, 40, 80, 160, 320, 600, 600]); }
+    // The transmission counter saturates: the interval stays at the maximum.
+    assert_eq!(rexmit_after(SOLICIT, u8::MAX), 3600 * SEC);
+}
+
+#[test]
+fn only_a_request_is_given_up() {
+    for m in [SOLICIT, INFO_REQUEST, RENEW, REBIND] { assert!(!exhausted(m, u8::MAX)); }
+    assert!(!exhausted(REQUEST, 9));
+    assert!(exhausted(REQUEST, 10));
 }
