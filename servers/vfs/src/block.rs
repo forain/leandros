@@ -1001,13 +1001,13 @@ const MAX_XFER: usize = 256 * 1024;
 /// `loop_rq`: the loop device got another geometry after the request was checked; nothing was transferred.
 const CHANGED: isize = isize::MIN;
 
-/// Do a chunk again, all checks included, when the device changed under it.
+/// Do a chunk again, all checks included, as often as the device changes under it. A killed task stops.
 fn settled(mut chunk: impl FnMut() -> isize) -> isize {
-    for _ in 0..16 {
+    loop {
         let r = chunk();
         if r != CHANGED { return r; }
+        if sched::signal::fatal_signal_pending() { return -4; } // EINTR
     }
-    -5 // EIO
 }
 
 /// `read(2)` on a block node: loops `MAX_XFER` chunks until `len` is satisfied,
