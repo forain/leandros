@@ -1478,6 +1478,22 @@ struct WinSlot { used: bool, disk: u32, ofd: u32, n: u8, r: [(u64, u64); WRWIN_M
 static WINDOWS: Mutex<[WinSlot; WRWIN_SLOTS]> =
     Mutex::new([WinSlot { used: false, disk: 0, ofd: 0, n: 0, r: [(0, 0); WRWIN_MAX_RANGES] }; WRWIN_SLOTS]);
 
+/// Windows in use, so that the close of another file does not look.
+static WINDOWS_LIVE: AtomicU32 = AtomicU32::new(0);
+
+/// Description `ofd` is gone: so is its window.
+pub(crate) fn window_closed(ofd: u32) {
+    if WINDOWS_LIVE.load(Ordering::Acquire) == 0 { return; }
+    let mut w = WINDOWS.lock();
+    for s in w.iter_mut().filter(|s| s.used && s.ofd == ofd) { win_drop(s); }
+}
+
+fn win_drop(s: &mut WinSlot) {
+    s.used = false;
+    WINDOWS_LIVE.fetch_sub(1, Ordering::Release);
+    super::dbg_str("[BLK] write window closed (disk "); super::dbg_dec(s.disk as usize); super::dbg_str(")\n");
+}
+
 enum WinCheck { None, Inside, Outside }
 
 /// Windows of disk `i` whose description is still open. Stale slots are
@@ -1488,8 +1504,7 @@ fn window_check(i: u32, abs: u64, n: u64) -> WinCheck {
     let mut inside = false;
     for s in w.iter_mut().filter(|s| s.used && s.disk == i) {
         if !super::ofd::live(s.ofd) {
-            s.used = false;
-            super::dbg_str("[BLK] write window closed (disk "); super::dbg_dec(i as usize); super::dbg_str(")\n");
+            win_drop(s);
             continue;
         }
         any = true;
@@ -1527,7 +1542,8 @@ fn blkwrwin(pid: u32, ofd_id: u32, backing: Backing, size: u64, ro: bool, arg: u
         match a.checked_add(l) { Some(e) if e <= size => {}, _ => return -22 }
         r[k] = (a, l);
     }
-    if !super::ofd::live(ofd_id) { return -9; }
+    // Its last close must come to `window_closed`. False: closed already.
+    if !super::ofd::mark_watched(ofd_id) { return -9; }
     let special = BDEVS.lock().iter().any(|e| e.in_use && e.special && e.backing == Backing::Disk(i));
     if cnt > 0 && ro && !special {
         // Implied runtime write enable, unless the boot policy (blk.rw=) forbids it.
@@ -1546,12 +1562,14 @@ fn blkwrwin(pid: u32, ofd_id: u32, backing: Backing, size: u64, ro: bool, arg: u
     let slot = w.iter().position(|s| s.used && s.disk == i && s.ofd == ofd_id)
         .or_else(|| w.iter().position(|s| !s.used || !super::ofd::live(s.ofd)));
     let slot = match slot { Some(s) => s, None => return -16 }; // EBUSY
-    if cnt == 0 {
-        w[slot].used = false;
-    } else {
+    if w[slot].used && (cnt == 0 || w[slot].ofd != ofd_id) { win_drop(&mut w[slot]); }
+    if cnt != 0 {
+        if !w[slot].used { WINDOWS_LIVE.fetch_add(1, Ordering::Release); }
         w[slot] = WinSlot { used: true, disk: i, ofd: ofd_id, n: cnt as u8, r };
     }
     drop(w);
+    // Closed meanwhile: that close did not see the window.
+    if !super::ofd::live(ofd_id) { window_closed(ofd_id); return -9; }
     super::dbg_str("[BLK] write window set on disk "); super::dbg_dec(i as usize);
     super::dbg_str(", ranges "); super::dbg_dec(cnt); super::dbg_str(" by pid "); super::dbg_dec(pid as usize);
     super::dbg_str("\n");
