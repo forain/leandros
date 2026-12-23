@@ -278,16 +278,17 @@ fn find_sid(h: TunHandle) -> Option<(Sid, u16)> {
 pub(crate) use framedev::FrameDev as TapDev;
 
 fn make_stack(sid: Sid, mac: [u8; 6]) {
-    let ns = VIFS.lock()[sid as usize].as_ref().map_or(0, |x| x.netns);
     let mut dev = TapDev::new(VecDeque::new(), 0, 1500);
     let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
     config.random_seed = crate::random_seed();
     let mut interface = Interface::new(config, &mut dev, stack_now());
     interface.set_igmp_v3(true);
     interface.set_pmtu_scope(sid as u16);
-    interface.set_net_ns(ns);
     smoltcp::pmtu::clear_scope(sid as u16);
-    *stack_for(sid) = Some(NetStack {
+    let mut slot = stack_for(sid);
+    // Read with the slot held: `move_link` changes the interface first and then the stack, if there is one.
+    interface.set_net_ns(VIFS.lock()[sid as usize].as_ref().map_or(0, |x| x.netns));
+    *slot = Some(NetStack {
         rdy: Default::default(),
         interface,
         socket_set: SocketSet::new(alloc::vec![]),
@@ -301,6 +302,7 @@ fn make_stack(sid: Sid, mac: [u8; 6]) {
         inet_seq: alloc::collections::BTreeMap::new(),
         lo_tap: crate::lotap::Tap::new(),
     });
+    drop(slot); // the adopters take it
     // Host wildcard listeners set up before this stack existed (httpd on
     // 0.0.0.0 before podman0 is created) belong on it too: Linux delivers to
     // them on every host address. `adopt` skips stacks of other namespaces
