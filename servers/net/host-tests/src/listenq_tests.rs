@@ -223,6 +223,25 @@ fn cookies_when_the_handshakes_are_full() {
     assert_eq!(s.accept(), Some(IpAddress::v4(10, 0, 0, 3)));
 }
 
+/// The answer to a sender whose hardware address has to be asked for first leaves as soon as that is known.
+#[test]
+fn a_cookie_for_an_unknown_neighbour() {
+    let _key = crate::seqno_tests::key_lock();
+    let mut s = Srv::new(16);
+    s.h.cookies = 2;
+    s.maintain();
+    let c = s.seg(7, 4000, SYN, 100, 0);
+    assert!(c.len() == 1 && c[0].to == 7 && c[0].flags & (SYN | ACK | RST) == SYN | ACK, "{c:?}");
+    assert_eq!(s.count(), (0, 0));
+    assert!(s.seg(7, 4000, ACK, 101, c[0].seq.wrapping_add(1)).iter().all(|x| x.flags & RST == 0));
+    assert_eq!(s.accept(), Some(IpAddress::v4(10, 0, 0, 7)));
+    // It is sent once.
+    s.ms += 5000;
+    s.w.tcp.clear();
+    s.pass();
+    assert!(s.w.tcp.iter().all(|x| x.flags & SYN == 0), "{:?}", s.w.tcp);
+}
+
 #[test]
 fn cookies_always_and_a_full_listener() {
     let _key = crate::seqno_tests::key_lock();

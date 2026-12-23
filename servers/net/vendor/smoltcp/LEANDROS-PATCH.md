@@ -455,6 +455,7 @@ A socket with a peer accepts messages from that address only (a connected raw so
   scaling and SACK; an ACK that brings a cookie back makes the socket that connection. The caller decides when
   (`servers/net/src/listenq.rs`).
 - `Interface::process_tcp`: an ACK with a cookie for a listener that takes no more is dropped, not reset.
+- `held_syn_acks`: up to eight such SYN-ACKs wait up to a second for the hardware address of their peer.
 - Tests: `test_cookie`, `cookies_*` in `servers/net/host-tests/src/listenq_tests.rs`.
 
 ## storage::Held: memory of all rings (2026-12-23)
