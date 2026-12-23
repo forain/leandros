@@ -193,6 +193,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `usb-storage.fua=` | `1` | `0` never sends SCSI FUA writes | [drivers](../hardware/drivers.md) |
 | `kalloc.kill=` | `0` | `1`: a kernel allocation that must not fail and finds no memory ends the program that asked, where its site is known to allow that, instead of stopping the machine | [memory](memory.md) |
 | `usb-storage.discard=` | `0` | `1` asks USB disks for UNMAP and uses it for discard when they announce it with its limits | [filesystems](../servers/filesystems.md) |
+| `sdhci.discard=` | `0` | `1` lets `fstrim` and the mount option `discard` of the root file system erase free blocks on the Pi's SD card, when the card announces it | [filesystems](../servers/filesystems.md) |
 | `net.syndiag=` | `0` | `1` traces SYN handling (diagnostic) | [networking](../servers/networking.md) |
 | `fscore.fillg=`, `fscore.pattr=`, `vfs.fastopen=`, `vfs.fast=` | `1`, `1`, `1`, `0` | fscore and VFS fast-path knobs | [fscore](../servers/fscore.md#kernel-command-line-knobs) |
 | `sched.fsctx=` | on | `0` disables the lock-free fs/credential snapshot | [processes](processes.md) |

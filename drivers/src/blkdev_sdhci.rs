@@ -299,10 +299,40 @@ pub fn part_indices(_disk: usize) -> alloc::vec::Vec<usize> { alloc::vec::Vec::n
 /// See [`crate::iostats::NSTAT`] for the layout; device `dev_idx`.
 pub fn io_stats(dev_idx: usize) -> [u64; crate::iostats::NSTAT] { if up(dev_idx) { reg::io_stats(dev_idx) } else { IO_STATS.get(dev_idx) } }
 
-/// The SD path has no discard (CMD32/33/38 erase is not sent).
-pub fn io_discards(_dev_idx: usize) -> [u64; 3] { [0; 3] }
-pub fn discard_info(_idx: usize) -> Option<[u64; 3]> { None }
-pub fn raw_discard(_idx: usize, _byte_off: u64, _len: u64, _allowed: &dyn Fn(u64, u64) -> bool) -> Result<(), RawWriteErr> { Err(RawWriteErr::Io(BlkErr::Unsupported)) }
+/// `[ios, sectors, ms]` of the discards.
+pub fn io_discards(dev_idx: usize) -> [u64; 3] { if up(dev_idx) { reg::io_discards(dev_idx) } else { IO_STATS.discards(dev_idx) } }
+
+/// A sector is the unit an SDHC card erases, a block that of everything else here.
+const DISCARD_SECTORS: u32 = 8;
+
+/// SD: only the root file system's partition, and only with `sdhci.discard=1` on a card that has it (`sdhci::discard_limits`).
+pub fn discard_info(idx: usize) -> Option<[u64; 3]> {
+    if up(idx) { return reg::discard_info(idx); }
+    let (_, max) = crate::sdhci::discard_limits(idx)?;
+    Some([DISCARD_SECTORS as u64 * 512, 0, max as u64 * 512])
+}
+/// As the registry's `raw_discard`: whole units inside the range, `allowed` asked before every command, ended by a fatal signal.
+pub fn raw_discard(idx: usize, byte_off: u64, len: u64, allowed: &dyn Fn(u64, u64) -> bool) -> Result<(), RawWriteErr> {
+    if up(idx) { return reg::raw_discard(idx, byte_off, len, allowed); }
+    if len == 0 { return Ok(()); }
+    if byte_off % 512 != 0 || len % 512 != 0 { return Err(RawWriteErr::Unaligned); }
+    let Some((bytes, max)) = crate::sdhci::discard_limits(idx) else { return Err(RawWriteErr::Io(BlkErr::Unsupported)) };
+    let limits = crate::blockdev::DiscardLimits { granularity: DISCARD_SECTORS, alignment: 0, max };
+    if byte_off.checked_add(len).map_or(true, |e| e > bytes) { return Err(RawWriteErr::OutOfRange); }
+    if crate::sdhci::read_only(idx) { return Err(RawWriteErr::ReadOnly); }
+    for (k, (at, n)) in crate::discard::pieces(byte_off / 512, len / 512, limits, 512).enumerate() {
+        if k > 0 && sched::signal::fatal_signal_pending() { break; }
+        if !allowed(at * 512, n as u64 * 512) { return Err(RawWriteErr::Fenced); }
+        let mut res = Ok(());
+        let _finish = sched::ksync::MustFinish::new(); // per command, so that a killed task ends between two
+        IO_STATS.timed(idx, crate::iostats::Kind::Discard, n as usize * 512, || {
+            res = crate::sdhci::discard(idx, at, n);
+            res.is_ok()
+        });
+        res.map_err(RawWriteErr::Io)?;
+    }
+    Ok(())
+}
 
 /// Writes absorbed into another request; the SD path never merges.
 pub fn io_write_merges(_dev_idx: usize) -> u64 { 0 }
