@@ -74,10 +74,17 @@ pub unsafe fn acpi_power_off(p: &AcpiPower) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Method { Auto, Acpi, Kbd, Cf9, Cf9Full, Triple }
 
-/// Busy-wait on the TSC clock (valid with interrupts off).
-fn udelay(us: u64) {
+/// Busy-wait on the TSC clock (valid with interrupts off). Before the clock is calibrated it stands still with interrupts
+/// off (a panic early in the boot): the raw count, at the 5 GHz no TSC exceeds, ends the wait then.
+pub fn udelay(us: u64) {
     let t0 = crate::timer::monotonic_ns();
-    while crate::timer::monotonic_ns().wrapping_sub(t0) < us * 1000 { core::hint::spin_loop(); }
+    let c0 = unsafe { core::arch::x86_64::_rdtsc() };
+    let calibrated = crate::timer::clock_params().is_some();
+    loop {
+        if crate::timer::monotonic_ns().wrapping_sub(t0) >= us * 1000 { return; }
+        if !calibrated && unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(c0) >= us * 5000 { return; }
+        core::hint::spin_loop();
+    }
 }
 
 fn say(s: &str) {

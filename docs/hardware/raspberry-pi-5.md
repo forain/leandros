@@ -790,7 +790,7 @@ hypervisor on the real board. The kernel is not built that way by default (the K
   disables it. A serial reset (5x Ctrl-] or a BREAK) is also provided. After a kexec the FDT has no PM
   node, so arming now keys off the BCM2712 chip id plus a PM register sanity read (`piwdtdt`).
 - **Panic reset** (`piwdtpanic`). A panic used to leave the watchdog fed (the panicking CPU kept ticking).
-  The panic handler now stops feeding and resets the board after `panic.reset=<s>` seconds (default 5; 0 =
+  The panic handler now stops feeding and resets the board after `panic.reset=<s>` seconds (or Linux' `panic=<s>`; default 5; 0 =
   halt). `wdog.selftest=1|2` exercises the stuck-CPU and countdown paths.
 - **Fan** (`piboard`, `rp1_fan`): the curve follows the DTB cpu-thermal trips, ticks every second, forces full
   speed at 85 C; `fan=auto|off|0..4`. `/proc/thermal` has a `fan:` line with state, level and RPM

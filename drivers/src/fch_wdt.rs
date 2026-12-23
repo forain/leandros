@@ -61,6 +61,12 @@ fn map(phys: u64, len: usize) -> Option<usize> {
 /// A panic or fatal stop: stop feeding, the hardware resets after its timeout.
 pub fn panic_begin() { PANICKED.store(true, Ordering::Release); }
 
+/// The panic policy says stay (`panic=0`): the timer must not reset the machine either.
+pub fn panic_stay() {
+    let va = WDT_VA.swap(0, Ordering::AcqRel);
+    if va != 0 { l::stop(&mut Win(va)); }
+}
+
 fn feed_hook() {
     use sched::tryboot_state::{CONFIRMED, HOLD_UNTIL};
     let va = WDT_VA.load(Ordering::Acquire);

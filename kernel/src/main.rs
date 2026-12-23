@@ -2533,11 +2533,12 @@ fn fatal_begin() {
     drivers::fch_wdt::panic_begin();
 }
 
-/// After the fatal message is on serial: rpi5 resets the board after
-/// `panic.reset=<s>` (default 5; 0 = halt). Then spin.
+/// After the fatal message is out and the log is saved: restart after `panic=<s>` seconds, or stay (0, and the default
+/// except on the Pi 5, which restarts after 5 s). Then spin.
 fn fatal_end() -> ! {
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
     drivers::rpi_misc::panic_end();
+    power::panic_restart();
     loop { core::hint::spin_loop(); }
 }
 

@@ -439,9 +439,9 @@ fn wdt_init(cmdline: &str) {
         }
         serial_debug("[WDT] no PM node in the DTB (kexec FDT): BCM2712 chip id, PM regs sane, using 0x107d200000\n");
     }
-    match opt(cmdline, "panic.reset").map(|v| v.parse::<u32>()) {
+    match opt(cmdline, "panic.reset").or_else(|| opt(cmdline, "panic")).map(|v| v.parse::<i64>()) {
         Some(Ok(0)) => PANIC_RESET_SECS.store(u32::MAX, Ordering::Relaxed),
-        Some(Ok(n)) => PANIC_RESET_SECS.store(n.min(3600), Ordering::Relaxed),
+        Some(Ok(n)) => PANIC_RESET_SECS.store(n.clamp(0, 3600) as u32, Ordering::Relaxed),
         _ => {}
     }
     PM_OK.store(true, Ordering::Release);
