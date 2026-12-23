@@ -186,6 +186,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if !test_epoll_fork_child_close_keeps_parent() { failures += 1; }
     if !test_epoll_fork_cloexec_per_table() { failures += 1; }
     if !test_poll_linux_semantics() { failures += 1; }
+    if !test_select_number() { failures += 1; }
 
     puts(b"--- polltest done ---\n\0".as_ptr());
     failures
@@ -940,6 +941,20 @@ unsafe fn test_poll_timeout_wake_latency() -> bool {
     // one-shot timer armed to each deadline brings it to p50 ≈ 0.3 ms / p90
     // ≈ 1.3–1.8 ms on aarch64/HVF and p90 ≈ 0.26 ms on x86_64/TCG (steady state).
     report(name, early == 0 && p90 <= 5_000 && p99 <= 20_000)
+}
+
+/// select is call 23 on x86_64. aarch64 has only pselect6, and number 270 there is another call: it must not look at fd sets.
+unsafe fn test_select_number() -> bool {
+    let (r, w) = new_pipe();
+    write(w, b"x".as_ptr(), 1);
+    let mut set = [0u64; 16];
+    set[r as usize / 64] = 1 << (r % 64);
+    let nr = if cfg!(target_arch = "aarch64") { 270 } else { 23 };
+    let tv = [0i64; 2];
+    let rc = rt::raw_syscall(nr, [r as i64 + 1, set.as_mut_ptr() as i64, 0, 0, tv.as_ptr() as i64, 0]);
+    close(r); close(w);
+    print_nums(b"  select_number: rc =", &[rc]);
+    report(b"select_number\0", if cfg!(target_arch = "aarch64") { rc != 1 } else { rc == 1 })
 }
 
 // ── poll() Linux semantics over epoll's Linux errors ───────────────────────
