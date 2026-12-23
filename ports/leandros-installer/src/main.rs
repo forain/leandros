@@ -100,6 +100,7 @@ pub enum Message {
     Typed(String),
     TypedErase(String),
     Backup(bool),
+    Windows(bool),
     Ack(bool),
     Booted(bool),
     Backend(Event),
@@ -141,6 +142,10 @@ pub struct App {
     gates: Vec<(String, String, String, String)>,
     plan: Option<Plan>,
     dry_ok: bool,
+    /// The person will add LeandrOS to the firmware's boot menu (`--windows`): only Windows boots from this disk.
+    windows: bool,
+    /// The backend's last info line; on a Windows-only disk it says how to add that entry.
+    note: String,
     steps: Vec<(String, u32)>,
     ack: bool,
     loading: bool,
@@ -212,6 +217,8 @@ impl App {
             gates: vec![],
             plan: None,
             dry_ok: false,
+            windows: false,
+            note: String::new(),
             steps: vec![],
             ack: false,
             loading: false,
@@ -278,7 +285,19 @@ impl App {
 
     fn install_cmd(&self, dev: &str, dry: bool) -> Vec<String> {
         let su = self.setup_args().to_args();
-        backend::install_args_setup(dev, self.mode, self.root_gib(), dry, &su)
+        let mut a = backend::install_args_setup(dev, self.mode, self.root_gib(), dry, &su);
+        if self.windows && matches!(self.mode, Mode::Free | Mode::Finish) {
+            a.push("--windows".into());
+        }
+        a
+    }
+
+    /// The dry run refused only because nothing but Windows boots from this disk: G6 names the flag that accepts it.
+    fn needs_windows(&self) -> bool {
+        let mut failed = self.gates.iter().filter(|g| g.2 == "fail");
+        matches!(self.mode, Mode::Free | Mode::Finish)
+            && failed.next().is_some_and(|g| g.0 == "G6" && g.3.contains("--windows"))
+            && failed.next().is_none()
     }
 
     /// Hash the password (once per value) and write the 0600 file the backend reads.
@@ -301,6 +320,7 @@ impl App {
         self.error.clear();
         self.finished = false;
         self.gates.clear();
+        self.note.clear();
         self.steps.clear();
         self.step = "starting".into();
         self.pct = 0;
@@ -741,6 +761,20 @@ impl Application for App {
                             col = col.push(widget::text::title3(self.error.clone()));
                         }
                         col = col.push(self.gates_view());
+                        if self.windows || self.needs_windows() {
+                            col = col.push(widget::text::body(
+                                "Only Windows starts from this disk, so there is no boot menu that LeandrOS can join. Windows stays the default. \
+                                 You add LeandrOS to the firmware's boot menu yourself, from Windows; the commands are shown here before and after the installation.",
+                            ));
+                            let mut c = widget::checkbox(self.windows).label("I will add LeandrOS to the firmware's boot menu myself");
+                            if self.dry_ok || !self.error.is_empty() {
+                                c = c.on_toggle(Message::Windows);      // not while a dry run is under way
+                            }
+                            col = col.push(c);
+                            if self.windows && self.dry_ok {
+                                col = col.push(widget::text::body(self.note.clone()));
+                            }
+                        }
                         if let Some(p) = self.plan.as_ref().filter(|p| self.mode == Mode::Reinstall && !p.actions.is_empty()) {
                             col = col.push(widget::text::title3("Partitions (the partition table is not changed)"));
                             for a in &p.actions {
@@ -837,6 +871,9 @@ impl Application for App {
                 col = col.push(widget::text::title2("Installation complete"));
                 if self.mode == Mode::Erase {
                     col = col.push(widget::text::body("Shut down, remove the USB stick, then power on."));
+                } else if self.windows && matches!(self.mode, Mode::Free | Mode::Finish) {
+                    col = col.push(widget::text::body("Write this down or take a picture before you power off:"));
+                    col = col.push(widget::text::body(self.note.clone()));
                 } else {
                     col = col.push(widget::text::body(
                         "Reboot and choose LeandrOS in the boot menu; Linux stays the default.",
@@ -863,6 +900,7 @@ impl App {
             Message::Select(i) => {
                 if self.disks.get(i).is_some_and(|d| d.eligible) {
                     self.selected = Some(i);
+                    self.windows = false;
                 }
             }
             Message::Typed(t) => self.typed = t,
@@ -870,6 +908,13 @@ impl App {
             Message::Backup(a) => self.backed_up = a,
             Message::Ack(a) => self.ack = a,
             Message::SetMode(m) => self.mode = m,
+            Message::Windows(on) => {
+                self.windows = on;
+                if let Some(d) = self.disk() {
+                    let a = self.install_cmd(&d.dev, true);
+                    return self.begin(Op::Dry, a);
+                }
+            }
             Message::Slider(v) => {
                 self.slider = v as u64;
                 self.root_text = v.to_string();
@@ -1011,7 +1056,7 @@ impl App {
                     self.gates.push((id, name, status, msg));
                 }
                 Event::Plan(p) => self.plan = Some(p),
-                Event::Info(_) => {}
+                Event::Info(m) => self.note = m,
                 Event::ShrinkStatus { state, phase } => {
                     log(&format!("shrink-status {state} {phase}"));
                     self.interrupted = (state == "interrupted").then_some(phase);
@@ -1552,6 +1597,22 @@ fn self_test_setup() -> i32 {
     check!(inst.iter().any(|l| l == "HASHFILE mode=600 crypt6=1"), "backend saw a 0600 crypt hash file");
     check!(app.steps.iter().any(|(n, p)| n == "personalize" && *p == 100), "personalize step reported");
     check!(!hash_path.exists(), "hash file deleted after the run");
+
+    println!("== Only Windows on the disk");
+    unsafe { std::env::set_var("FAKE_WINDOWS", "1") }; // single-threaded, as above
+    send(&mut app, Message::Change(Page::Confirm));
+    let _ = argv();
+    send(&mut app, Message::Windows(false));
+    check!(!app.dry_ok && app.needs_windows(), "refused, and the choice is offered (gates {:?})", app.gates.iter().filter(|g| g.2 == "fail").collect::<Vec<_>>());
+    check!(app.confirm_reason().is_some(), "Install disabled: {:?}", app.confirm_reason());
+    check!(argv().iter().all(|l| !l.contains("--windows")), "--windows is not passed unasked");
+    send(&mut app, Message::Windows(true));
+    check!(app.dry_ok && app.note.contains("bcdedit"), "accepted: dry run passes and says how ({:?})", app.note);
+    check!(argv().iter().any(|l| l.ends_with("--yes|--json|--dry-run|--windows")), "--windows in the dry run");
+    let same = app.selected.unwrap_or(0);
+    send(&mut app, Message::Select(same));
+    check!(!app.windows, "another disk asks again");
+    unsafe { std::env::remove_var("FAKE_WINDOWS") };
 
     println!("== Shrink session A");
     let mut sh = App::new(Core::default());

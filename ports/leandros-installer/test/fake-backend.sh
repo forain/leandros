@@ -2,12 +2,14 @@
 # Fake leandros-install for GUI tests. Emits the same JSON events as the real backend.
 # FAKE_GATE_FAIL=1 makes the dual-boot gates fail (G8 AC power); FAKE_DELAY sets step pacing.
 D="${FAKE_DELAY:-0.2}"
+# FAKE_WINDOWS=1: only Windows boots from the ESP, G6 fails without --windows.
 # FAKE_ARGV_LOG=<file>: append one line per call, args joined by "|" (the tests assert the exact argv).
 # Setup flags (account, time zone, keyboard) follow the contract of instsetup-design.md 2.2: a --user
 # without --password-hash-file fails, the hash file must be 0600 and a $6$ crypt string, and the plan
 # phase echoes a "setup" event (never the hash). FAKE_NO_EXISTING=1 makes `inspect` find nothing.
 [ -n "$FAKE_ARGV_LOG" ] && (IFS='|'; echo "$*" >> "$FAKE_ARGV_LOG")
 SU_USER=""; SU_FN=""; SU_HF=""; SU_TZ=""; SU_KM=""; SU_LR=false; SU_AL=false; HAS_SETUP=""
+WINDOWS=""; case " $* " in *" --windows "*) WINDOWS=1;; esac
 parse_setup() {
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -43,6 +45,10 @@ gates() {
   gate G1 stick pass "target is not the boot stick"
   gate G2 disk pass "valid GPT, one ESP"
   gate G5 size pass "gap 38 GiB"
+  if [ -n "$FAKE_WINDOWS" ] && [ -z "$WINDOWS" ]; then
+    gate G6 esp fail "only Windows boots from this ESP (--windows accepts that)"
+    echo '{"ev":"error","msg":"preflight failed: G6"}'; exit 1
+  fi
   gate G6 esp pass "systemd-boot layout"
   gate G7 backup pass "space on the stick"
   if [ -n "$FAKE_GATE_FAIL" ]; then
@@ -81,6 +87,7 @@ install)
     gates
     echo "{\"ev\":\"plan\",\"mode\":\"dualboot\",\"target\":\"/dev/nvme0n1\",\"root_partuuid\":\"00000000-1111-2222-3333-444444444444\",\"old_gpt\":$OLD,\"new_gpt\":$NEW,\"esp_files\":[{\"path\":\"/EFI/leandros/BOOTAA64.EFI\",\"bytes\":1500000},{\"path\":\"/EFI/leandros/limine.conf\",\"bytes\":120},{\"path\":\"/loader/entries/leandros.conf\",\"bytes\":90},{\"path\":\"/EFI/leandros/.leandros-owned\",\"bytes\":1}]}"
     setup_ev
+    [ -n "$WINDOWS" ] && echo '{"ev":"info","msg":"start Windows and run: bcdedit /copy {bootmgr} /d LeandrOS"}'
     case " $* " in *" --dry-run "*) echo '{"ev":"done","dry_run":true}'; exit 0;; esac
     steps backup gpt boot log home root verify esp
     [ -n "$HAS_SETUP" ] && steps personalize

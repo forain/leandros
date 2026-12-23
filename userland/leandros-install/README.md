@@ -74,8 +74,8 @@ It is `na` on a disk without Windows volumes.
 An ESP without `/loader/entries` but with Windows' boot manager is accepted only with `--windows`: there is no boot
 menu to add LeandrOS to, so no `/loader/entries/leandros.conf` is written, Windows stays the default, and the run
 ends with an `info` event that says how to add a firmware entry from Windows (`bcdedit`). Secure Boot must be off
-(not checked, the kernel does not show firmware variables). The GUI does not offer `--windows` yet; it shows the G6
-message. Not run on a real Windows disk yet: do `--dry-run` first.
+(not checked, the kernel does not show firmware variables). The GUI offers `--windows` when G6 is
+the only gate that failed and its message names the flag, and shows the last `info` line (the `bcdedit` commands). Not run on a real Windows disk yet: do `--dry-run` first.
 
 `--dry-run` evaluates all gates and prints the `plan` (`old_gpt`, `new_gpt`,
 `esp_files`, `cmdline_rw`, `backup_dir`) and the rewritten `limine.conf`; it
