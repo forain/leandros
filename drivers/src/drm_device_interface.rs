@@ -2071,6 +2071,9 @@ const MAX_HOSTVIS_SPANS: usize = 256;
 static HOSTVIS_SPANS: Mutex<crate::hostvis_core::SpanTable> =
     Mutex::new(crate::hostvis_core::SpanTable::new(HOSTVIS_GRAIN, MAX_HOSTVIS_SPANS));
 
+/// Held for the first MAP of a host blob. Taken before every other lock of this file.
+static FIRST_MAP: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
+
 /// The window's guest-physical base and length, published by the first
 /// `hostvis_map_blob` (before any span exists, so before any mapping of one).
 /// The VMA hooks translate a mapped physical address to a window offset with it.
@@ -11356,7 +11359,16 @@ impl DrmDeviceInterface {
                 if b.map_phys != 0 {
                     (b.map_phys, b.size) // already mapped — idempotent
                 } else {
-                    (self.hostvis_map_blob(b)?, b.size)
+                    // One first MAP at a time: the host places a resource once, and
+                    // another thread may have placed this one meanwhile. The held
+                    // sleeping lock also makes a kill wait for the end, and the
+                    // reference keeps the object until its placement is recorded.
+                    let _one = FIRST_MAP.lock();
+                    if !bo_acquire_obj(b.obj) { return Err(DriverError::InvalidParameter); }
+                    let placed = BLOB_OBJS.lock().get(&b.obj).map_or(0, |o| o.map_phys);
+                    let r = if placed != 0 { Ok(placed) } else { self.hostvis_map_blob(b) };
+                    bo_release_exported(b.obj);
+                    (r?, b.size)
                 }
             }
             // ── Guest-backed blob ────────────────────────────────────────────
