@@ -13938,7 +13938,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
     let mut rec = rm.record(kind, flags);
     // (Of a copy of fd 0, 1 or 2 the mount is known only then.)
     let desc = if std_alias.is_some() { 0 } else { ofd::alloc_rec(rec, writer_port(&kind, flags)) };
-    let installed = {
+    let installed = if let Err(e) = block::excl_open(&kind, flags, desc) { Err(e) } else {
         let mut tbls = TblSlot::new();
         match get_or_create(owner, &mut tbls) {
             None => Err(-23), // ENFILE: fd-table pool full
@@ -19518,7 +19518,7 @@ fn install_opened(tbl: &mut ProcFdTable, fd: usize, kind: VnodeKind, flags: u32,
 /// a node that reached its driver through `devnode_open`).
 fn install_dev_fd(pid: u32, kind: VnodeKind, flags: u32, on: &OpenMnt, desc: u32) -> Message {
     if let Some((ns, mnt, mfl)) = on.record(kind, flags) { ofd::set_mnt(desc, ns, mnt, mfl); }
-    let installed = {
+    let installed = if let Err(e) = block::excl_open(&kind, flags, desc) { Err(e) } else {
         let mut tbls = TblSlot::new();
         match get_or_create(pid, &mut tbls) {
             None => Err(-23),

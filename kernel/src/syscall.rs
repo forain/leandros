@@ -12720,9 +12720,12 @@ fn mount_point_static(target_str: &str) -> &'static str {
     }
 }
 
-/// Device, read-only, mount point, and the claim on the disk that keeps an eject away: hold it until the mount is in its file
-/// system's table.
-fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize, bool, &'static str, drivers::blkdev::DiskClaim), isize> {
+/// What keeps an eject and an O_EXCL open away from the device of a mount that is being made. (In this order: the claim keeps
+/// the thread from being removed before both are given back.)
+struct BlkClaim(#[allow(dead_code)] vfs::block::Mounting, #[allow(dead_code)] drivers::blkdev::DiskClaim);
+
+/// Device, read-only, mount point, and the claim on the device: hold it until the mount is in its file system's table.
+fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize, bool, &'static str, BlkClaim), isize> {
     let (source_str, target_str, flags) = (c.source, c.target_str, c.flags);
     const MS_RDONLY: usize = 1;
     // Source forms: `/dev/root` (resolved now — see blkdev::resolve_root),
@@ -12773,6 +12776,7 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
     if drivers::blkdev::describe(dev_idx).map_or(true, |d| d.gone) {
         return Err(-6); // ENXIO
     }
+    let claim = BlkClaim(vfs::block::mount_begins(drivers::blkdev::dev_path(dev_idx)[5..].as_bytes())?, claim); // EBUSY: open with O_EXCL
 
     if !probe(dev_idx) { return Err(-22); } // EINVAL
 

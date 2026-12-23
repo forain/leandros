@@ -449,6 +449,7 @@ pub fn put_deferred(id: u32) -> (bool, bool) {
 pub fn release(id: u32) {
     crate::ofd_locks_dropped(id);
     crate::inotify::released(id);
+    crate::block::excl_closed(id);
     let f = RELEASE_HOOK.load(core::sync::atomic::Ordering::Acquire);
     if f != 0 {
         let f: fn(u32) = unsafe { core::mem::transmute(f) };
