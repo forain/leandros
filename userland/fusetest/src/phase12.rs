@@ -25,7 +25,8 @@ const SHARE: usize = 0x400_0000; // the most the writer tries, 4 KiB at a time, 
 /// 3 = read nothing while this is 1, 4 = it reads nothing now, 5 = handler runs, 6 = 4 KiB blocks written, 7 = WRITEs read,
 /// 8 = READs held while 0 is not 0, 9 = INTERRUPTs of one, 10 = FORGETs of node 3 while it was open,
 /// 11 = the opcode to hold for "l" (node 20), "c" and "n" (node 21) and the list of the root ("l") until this is 0, 12 = held ones, 13 and 14 = lookups and open handles
-/// of node 20, 15 and 16 = those of node 21, 17 = an open one of these was forgotten.
+/// of node 20, 15 and 16 = those of node 21, 17 = an open one of these was forgotten,
+/// 18 = late answers sent.
 static mut SH: *mut u32 = core::ptr::null_mut();
 unsafe fn sh(i: usize) -> u32 { SH.add(i).read_volatile() }
 unsafe fn set(i: usize, v: u32) { SH.add(i).write_volatile(v); }
@@ -92,7 +93,7 @@ unsafe fn daemon12(fd: i32) -> ! {
         let out = &mut *(&raw mut OUT);
         set(4, sh(3));
         if sh(3) != 0 { usleep(5_000); continue; }
-        if sh(11) == 0 && late.0 != 0 { let n = give(out, late.1, late.2); answer(out, late.0, 0, n); late.0 = 0; }
+        if sh(11) == 0 && late.0 != 0 { let n = give(out, late.1, late.2); answer(out, late.0, 0, n); late.0 = 0; set(18, sh(18) + 1); }
         if sh(0) == 0 {
             if mk != 0 { made(out); answer(out, mk, 0, 128); mk = 0; }
             if rd != 0 { page(out); answer(out, rd, 0, 4096); rd = 0; }
@@ -291,7 +292,7 @@ pub unsafe fn phase12() {
     for (what, op, path, i) in [(&b"fuse12_late_lookup"[..], 1u32, L12, 13usize), (b"fuse12_late_open", 14, L12, 13), (b"fuse12_late_create", 35, C12, 15),
         (b"fuse12_late_mkdir", 9, N12, 15), (b"fuse12_late_mknod", 8, N12, 15), (b"fuse12_late_symlink", 6, N12, 15), (b"fuse12_late_link", 13, N12, 13),
         (b"fuse12_late_readdirplus", 44, M12, 13)] {
-        let n = sh(12);
+        let (n, sent) = (sh(12), sh(18));
         set(17, 0); set(11, op);
         let m = fork();
         if m == 0 {
@@ -318,8 +319,8 @@ pub unsafe fn phase12() {
         usleep(300_000);
         let d = open(b"/proc/sys/vm/drop_caches\0".as_ptr(), O_RDWR, 0);
         write(d, b"3".as_ptr(), 1); close(d);
-        let back = until(5000, || sh(i) == 0 && sh(i + 1) == 0);
-        say(b"  held="); num(read1 as i64); say(b" lookups="); num(sh(i) as i32 as i64); say(b" handles="); num(sh(i + 1) as i32 as i64); say(b"\n");
+        let back = until(5000, || sh(18) == sent + 1 && sh(i) == 0 && sh(i + 1) == 0);
+        say(b"  held="); num(read1 as i64); say(b" answered="); num(sh(18) as i64 - sent as i64); say(b" lookups="); num(sh(i) as i32 as i64); say(b" handles="); num(sh(i + 1) as i32 as i64); say(b"\n");
         verdict(what, read1 && r != -1 && back && sh(17) == 0);
     }
 
