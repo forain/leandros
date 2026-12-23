@@ -181,7 +181,8 @@ fn f_queue(token: u32, src_x: u32, src_y: u32, ev: u32) -> Result<(), DriverErro
     let r = (FWCOPY.present)(phys + off, w - src_x, h - src_y, pitch);
     // The firmware framebuffer has no overlay planes; the next list shows the commit's.
     if r.is_ok() && pk() { crate::pi_kms::overlay_keep(); }
-    if ev != 0 { dri::ext_event_complete(ev, 0, sched::monotonic_ns()); }
+    // A refused flip leaves its event with the caller, who takes it back or delivers it.
+    if ev != 0 && r.is_ok() { dri::ext_event_complete(ev, 0, sched::monotonic_ns()); }
     r
 }
 
