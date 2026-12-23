@@ -24,7 +24,7 @@ const MAX_QUEUED_UEV: usize = 8192;
 #[derive(Clone)]
 struct Dgram { data: Arc<Vec<u8>>, from: u32, groups: u32, cred: Ucred }
 impl From<Vec<u8>> for Dgram {
-    fn from(d: Vec<u8>) -> Dgram { Dgram { data: Arc::new(d), from: 0, groups: 0, cred: Ucred::zero() } }
+    fn from(d: Vec<u8>) -> Dgram { Dgram { data: Arc::new(d), from: 0, groups: 0, cred: Ucred { pid: 0, uid: 0, gid: 0 } } }
 }
 
 struct NlSock {
