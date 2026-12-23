@@ -49,6 +49,9 @@ extern "C" fn discard_limits(ctx: usize, out: *mut kmod_abi::KBlkDiscardLimits) 
 }
 extern "C" fn flush(ctx: usize) -> i32 { code(dev(ctx).flush()) }
 extern "C" fn dma_epoch(ctx: usize) -> u64 { dev(ctx).dma_epoch() }
+extern "C" fn start_stop(ctx: usize, op: u32) -> i32 {
+    match dev(ctx).start_stop(op as u8) { None => -25, Some(Ok(left)) => left as i32, Some(Err(e)) => code(Err(e)) }
+}
 
 static OPS: KBlkOps = KBlkOps {
     size: core::mem::size_of::<KBlkOps>() as u32,
@@ -56,6 +59,7 @@ static OPS: KBlkOps = KBlkOps {
     dma_epoch: Some(dma_epoch),
     discard: Some(discard),
     discard_limits: Some(discard_limits),
+    start_stop: Some(start_stop),
 };
 
 fn put(dst: &mut [u8], s: &str) {

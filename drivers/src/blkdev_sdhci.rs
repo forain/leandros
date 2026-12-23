@@ -166,6 +166,11 @@ pub fn remove_disk(_idx: usize) -> usize { 0 }
 pub fn remove_disk_sync(_idx: usize, _ms: u64) -> (usize, bool) { (0, true) }
 /// Kept for good; module disks never register on this build, so nothing grows.
 pub fn intern_name(s: &str) -> Option<&'static str> { Some(alloc::string::String::from(s).leak()) }
+/// Nothing is ejected on this build.
+pub struct DiskClaim(());
+pub fn claim_mount(_idx: usize) -> Option<DiskClaim> { Some(DiskClaim(())) }
+pub fn claim_eject(_idx: usize) -> Option<DiskClaim> { Some(DiskClaim(())) }
+pub fn start_stop(_idx: usize, _op: u8) -> isize { -25 }
 
 /// FUA/PREFLUSH variant. The SD card path has no native FUA: PREFLUSH = flush
 /// first, FUA = flush after (a flush is a real CMD13 program-done wait).

@@ -53,6 +53,9 @@ pub type KBlkDiscard = extern "C" fn(ctx: usize, lba: u64, nblk: u32) -> i32;
 pub struct KBlkDiscardLimits { pub granularity: u32, pub alignment: u32, pub max: u32 }
 /// Fill `out`: 0, or -95 = no discard.
 pub type KBlkDiscardInfo = extern "C" fn(ctx: usize, out: *mut KBlkDiscardLimits) -> i32;
+/// SCSI START STOP UNIT (`op`: 0 stop, 1 start, 2 eject, 3 load). Returns 1 when the medium has left, 0 when not, -errno
+/// (-ENOTTY: the drive has no such command).
+pub type KBlkStartStop = extern "C" fn(ctx: usize, op: u32) -> i32;
 /// `KBlkOps::size` up to and including `wait_ns` (modules built before `rw_pages` existed).
 pub const KBLK_OPS_V0_SIZE: usize = core::mem::offset_of!(KBlkOps, rw_pages);
 
@@ -75,6 +78,8 @@ pub struct KBlkOps {
     pub discard: Option<KBlkDiscard>,
     /// Added after `discard`; without it nothing is discarded.
     pub discard_limits: Option<KBlkDiscardInfo>,
+    /// Added after `discard_limits`; None: no such command.
+    pub start_stop: Option<KBlkStartStop>,
 }
 
 pub mod sys_blk {

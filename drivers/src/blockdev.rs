@@ -122,6 +122,9 @@ pub trait BlockDevice: Send + Sync {
     /// it and its partitions before it reaches the driver; the VFS answers
     /// EROFS and `mount` refuses a read-write mount.
     fn read_only(&self) -> bool { false }
+    /// SCSI START STOP UNIT: `op` 0 stops the drive, 1 starts it, 2 ejects the medium, 3 loads it; the write cache is
+    /// flushed before 0 and 2. `None`: not a drive with that command. `Some(Ok(true))`: the medium has left.
+    fn start_stop(&self, _op: u8) -> Option<Result<bool, BlkErr>> { None }
     /// A fixed disk name (`nvme0n1`) instead of `<class><letter>`.
     fn disk_name(&self) -> Option<&'static str> { None }
     /// Directory below `/sys/devices` of the device the disk is on (`platform/usb1/1-3/1-3:1.0`); empty when it has none.
@@ -243,6 +246,48 @@ pub enum BlkErr {
     /// A zero-copy request timed out with no completion and the controller was not confirmed
     /// disabled since: the device may still DMA into the caller's pages (`BlockDevice::dma_epoch`).
     Hung,
+}
+
+/// What START STOP UNIT asks for (`BlockDevice::start_stop`'s `op`). `None` with a power condition (byte 4, bits 4-7): the
+/// drive ignores START and LOEJ then, and no driver here sets power conditions.
+pub fn start_stop_op(cdb: &[u8; 6]) -> Option<u8> {
+    (cdb[0] == 0x1B && cdb[4] & 0xF0 == 0).then_some(cdb[4] & 3)
+}
+
+/// Which disks are being mounted from and which are being ejected or stopped: never both. A disk is named by its index.
+/// `Err`: refused (EBUSY), also when the table is full.
+pub struct Claims([Option<(usize, Claim)>; 32]);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Claim { Mounts(u32), Ejecting }
+
+impl Claims {
+    pub const fn new() -> Claims { Claims([None; 32]) }
+    fn slot(&mut self, disk: usize) -> Option<&mut Option<(usize, Claim)>> {
+        let i = self.0.iter().position(|e| e.is_some_and(|e| e.0 == disk)).or_else(|| self.0.iter().position(|e| e.is_none()))?;
+        self.0.get_mut(i)
+    }
+    /// A mount of `disk` or of a partition of it begins; several may run at once.
+    pub fn mount(&mut self, disk: usize) -> Result<(), ()> {
+        let s = self.slot(disk).ok_or(())?;
+        *s = match *s {
+            None => Some((disk, Claim::Mounts(1))),
+            Some((_, Claim::Mounts(n))) => Some((disk, Claim::Mounts(n + 1))),
+            Some((_, Claim::Ejecting)) => return Err(()),
+        };
+        Ok(())
+    }
+    pub fn eject(&mut self, disk: usize) -> Result<(), ()> {
+        let s = self.slot(disk).ok_or(())?;
+        if s.is_some() { return Err(()); }
+        *s = Some((disk, Claim::Ejecting));
+        Ok(())
+    }
+    /// The end of a successful `mount` or `eject`.
+    pub fn done(&mut self, disk: usize) {
+        for e in self.0.iter_mut().filter(|e| e.is_some_and(|e| e.0 == disk)) {
+            *e = match *e { Some((_, Claim::Mounts(n))) if n > 1 => Some((disk, Claim::Mounts(n - 1))), _ => None };
+        }
+    }
 }
 
 /// Index of a registry entry in slot `slot` of a table of `N` slots, `old` being the index of the

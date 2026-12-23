@@ -9,7 +9,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use fscore::synth::{DirProvider, Spec, Synth};
+use fscore::synth::{DirProvider, Kind, Spec, Store, Synth};
 
 /// One enumerated device.
 pub struct Dev {
@@ -35,6 +35,29 @@ static SOURCE: AtomicUsize = AtomicUsize::new(0);
 pub fn set_source(f: SourceFn) {
     SOURCE.store(f as usize, Ordering::Release);
     vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::USB);
+}
+
+/// Detach a device for good (`bus`, `port`, `route`, `address`); 0 or -errno, when it is done.
+pub type RemoveFn = fn(u8, u8, u32, u8) -> i32;
+static REMOVER: AtomicUsize = AtomicUsize::new(0);
+
+/// Register what a write to a device's `remove` file does.
+pub fn set_remover(f: RemoveFn) { REMOVER.store(f as usize, Ordering::Release); }
+
+/// The `remove` file: whatever is written to it, the device leaves the system until it is plugged in again.
+pub fn remove_attr(d: &Dev) -> Spec {
+    let (bus, port, route, address) = (d.bus, d.port, d.route, d.address);
+    let store: Store = Arc::new(move |data: &[u8], cx: &fscore::Cx| {
+        // The host's root only, also when the open file was handed on.
+        if cx.userns != 0 || cx.caps & (1u64 << 1) == 0 { return Err(fscore::EACCES); } // CAP_DAC_OVERRIDE
+        let p = REMOVER.load(Ordering::Acquire);
+        let there = devices().iter().any(|d| (d.bus, d.port, d.route, d.address) == (bus, port, route, address));
+        if p == 0 || !there { return Err(fscore::Errno(19)); } // ENODEV
+        // SAFETY: only `set_remover` stores here, with a `RemoveFn`.
+        let r = (unsafe { core::mem::transmute::<usize, RemoveFn>(p) })(bus, port, route, address);
+        if r < 0 { Err(fscore::Errno(-r)) } else { Ok(data.len()) }
+    });
+    Spec { kind: Kind::Attr { show: None, store: Some(store), size: 4096 }, mode: 0o200, uid: 0, gid: 0, gate: None, gate_wr: false }
 }
 
 pub fn devices() -> Vec<Dev> {

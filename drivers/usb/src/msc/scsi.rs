@@ -640,6 +640,34 @@ impl<T: BulkTransport> ScsiDisk<T> {
         Ok(())
     }
 
+    /// A command without data; UNIT ATTENTION (it says what happened before) is asked away.
+    fn plain(&mut self, cdb: &[u8; 6]) -> Result<(), MscErr> {
+        let mut left = 3;
+        loop {
+            match self.once(cdb, Data::None) {
+                Ok(_) => return Ok(()),
+                Err(MscErr::CheckCondition { key: SK_UNIT_ATTENTION, .. }) if left > 0 => left -= 1,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// START STOP UNIT. `op` is the low bits of byte 4 as in Linux's `scsi_send_start_stop`: 0 stops the drive, 1 starts it,
+    /// 2 ejects the medium (LoEj), 3 loads it. The write cache is flushed before a stop, and a flush that fails stops
+    /// nothing. True: the medium has left (after an eject; many sticks accept the command and keep it).
+    pub fn start_stop(&mut self, op: u8) -> Result<bool, MscErr> {
+        if op & 1 == 0 && !self.read_only { self.flush()?; }
+        let saved = self.bot.timeout_ms;
+        self.bot.timeout_ms = 30_000;
+        let r = self.plain(&[0x1B, 0, 0, 0, op & 3, 0]);
+        self.bot.timeout_ms = saved;
+        r?;
+        if op & 3 != 2 { return Ok(false); }
+        // MEDIUM NOT PRESENT, or LOGICAL UNIT NOT READY, INITIALIZING COMMAND REQUIRED (stopped).
+        Ok(matches!(self.plain(&[0; 6]),
+            Err(MscErr::CheckCondition { key: SK_NOT_READY, asc: 0x3A, .. } | MscErr::CheckCondition { key: SK_NOT_READY, asc: 0x04, ascq: 0x02 })))
+    }
+
     /// SYNCHRONIZE CACHE(10), if the device has a write cache. Many USB sticks answer it with ILLEGAL REQUEST:
     /// they do not have the command, so it counts as success, is not issued
     /// again on this device, and `has_volatile_cache` is false from then on.

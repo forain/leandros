@@ -27,6 +27,10 @@ struct Faults {
     /// How REQUEST SENSE answers.
     sense_reply: SenseReply,
     modes: Modes,
+    /// START STOP UNIT: the drive accepts LoEj and keeps the medium.
+    keeps_medium: bool,
+    /// START STOP UNIT answers CHECK CONDITION with this sense key.
+    stop_key: Option<u8>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -79,6 +83,9 @@ struct Mock {
     plain_writes: u32,
     /// INQUIRY says that the medium is removable.
     rmb: bool,
+    ejected: bool,
+    /// Byte 4 of every START STOP UNIT.
+    stops: Vec<u8>,
     max_lun: u8,
     /// LUN 0 has no medium when `max_lun > 0`.
     lun0_empty: bool,
@@ -110,7 +117,7 @@ struct Mock {
 impl Mock {
     fn new(ss: usize, sectors: u64) -> Self {
         Mock {
-            ss, sectors, store: HashMap::new(), wp: false, dpofua: false, fua_reject: false, fua_asc: 0x24, fua_writes: 0, plain_writes: 0, rmb: false, max_lun: 0, lun0_empty: false,
+            ss, sectors, store: HashMap::new(), wp: false, dpofua: false, fua_reject: false, fua_asc: 0x24, fua_writes: 0, plain_writes: 0, rmb: false, ejected: false, stops: Vec::new(), max_lun: 0, lun0_empty: false,
             cap10_saturates: false, ver: 0, lbpme: false, b0: None, lbpu: false, unmap_reject: false, unmaps: vec![], f: Faults::default(), stage: Stage::Idle, sense: [0; 3],
             tag: 0, lun: 0, resets: 0, clears_in: 0, clears_out: 0, halted_in: false,
             halted_out: false, cmds: vec![], max_rw_bytes: 0, skip_data: None,
@@ -151,6 +158,8 @@ impl Mock {
                 if self.f.ua_turs > 0 {
                     self.f.ua_turs -= 1;
                     self.check(6, 0x29, 0)
+                } else if self.ejected {
+                    self.check(2, 0x3A, 0)
                 } else if self.f.not_ready_turs > 0 || self.f.never_ready {
                     self.f.not_ready_turs = self.f.not_ready_turs.saturating_sub(1);
                     self.check(2, 0x04, 0x01)
@@ -280,6 +289,14 @@ impl Mock {
                     Stage::DataOut { need: dlen, lba }
                 }
             }
+            0x1B => match self.f.stop_key {
+                Some(k) => self.check(k, 0x24, 0),
+                None => {
+                    self.stops.push(cdb[4]);
+                    if cdb[4] & 2 != 0 && !self.f.keeps_medium { self.ejected = cdb[4] & 1 == 0; }
+                    Stage::Csw { residue: 0, status: 0 }
+                }
+            },
             0x35 => match self.f.sync_key {
                 Some(k) => self.check(k, self.f.sync_asc, 0),
                 None => self.check(5, 0x20, 0), // not supported: ILLEGAL REQUEST
@@ -851,6 +868,40 @@ fn flush_without_a_readable_reason_fails() {
         d.transport_mut().f.sync_key = Some(1);
         d.flush().unwrap();
     }
+}
+
+/// The write cache goes first, then the medium; what the drive did is what the caller hears.
+#[test]
+fn eject_flushes_and_tells_whether_the_medium_left() {
+    let mut d = ready(Mock::new(512, 100));
+    let from = d.transport_mut().cmds.len();
+    d.transport_mut().f.ua_turs = 1;
+    assert_eq!(d.start_stop(2).unwrap(), true);
+    let cmds: Vec<u8> = d.transport_mut().cmds[from..].iter().copied().filter(|&c| c != 0x03).collect();
+    assert_eq!(cmds, [0x35, 0x1B, 0x00, 0x00]);
+    assert_eq!(d.transport_mut().stops, [2]);
+
+    let mut d = ready(Mock::new(512, 100));
+    d.transport_mut().f.keeps_medium = true;
+    assert_eq!(d.start_stop(2).unwrap(), false);
+    assert_eq!(d.start_stop(0).unwrap(), false);
+    assert_eq!(d.start_stop(1).unwrap(), false);
+    assert_eq!(d.transport_mut().stops, [2, 0, 1]);
+}
+
+#[test]
+fn eject_stops_nothing_when_the_flush_fails_and_reports_a_refusal() {
+    let mut m = Mock::new(512, 100);
+    m.f.sync_key = Some(3);
+    let mut d = ready(m);
+    assert!(d.start_stop(2).is_err());
+    assert!(d.transport_mut().stops.is_empty() && !d.transport_mut().ejected);
+
+    let mut m = Mock::new(512, 100);
+    m.f.stop_key = Some(5);
+    let mut d = ready(m);
+    assert!(d.start_stop(2).is_err());
+    assert_eq!(d.transport_mut().cmds.iter().filter(|&&c| c == 0x1B).count(), 1);
 }
 
 #[test]

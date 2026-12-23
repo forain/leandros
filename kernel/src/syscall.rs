@@ -12034,8 +12034,9 @@ pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
 pub(crate) fn mount_fuse(c: &MountCall<'_>) -> isize {
     fn any_dev(_: usize) -> bool { true }
     // `fuseblk`: the source is a block device, and the mount claims it (Linux `get_tree_bdev`).
+    let mut _claim = None;
     let dev = if c.fstype == "fuseblk" || c.fstype.starts_with("fuseblk.") {
-        let d = match blk_mount_args(c, any_dev) { Ok((d, ..)) => d, Err(e) => return e };
+        let d = match blk_mount_args(c, any_dev) { Ok((d, _, _, c)) => { _claim = Some(c); d } Err(e) => return e };
         if f2fs_server::dev_mounted(d) || f2fs_server::dev_detached(d) || crate::fstype::dev_mounted(d) { return -16; } // EBUSY
         Some(d)
     } else { None };
@@ -12059,7 +12060,9 @@ fn mount_point_static(target_str: &str) -> &'static str {
     }
 }
 
-fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize, bool, &'static str), isize> {
+/// Device, read-only, mount point, and the claim on the disk that keeps an eject away: hold it until the mount is in its file
+/// system's table.
+fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize, bool, &'static str, drivers::blkdev::DiskClaim), isize> {
     let (source_str, target_str, flags) = (c.source, c.target_str, c.flags);
     const MS_RDONLY: usize = 1;
     // Source forms: `/dev/root` (resolved now — see blkdev::resolve_root),
@@ -12104,6 +12107,7 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
         return Err(-22); // EINVAL
     };
 
+    let Some(claim) = drivers::blkdev::claim_mount(dev_idx) else { return Err(-16) }; // EBUSY
     if drivers::blkdev::describe(dev_idx).map_or(true, |d| d.gone) {
         return Err(-6); // ENXIO
     }
@@ -12130,7 +12134,7 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
     // was gone, so every later stat/open/getdents64 under it failed in
     // `call_port` (it was reported as ENOMEM). Only init, which never
     // exits, had working mounts.
-    Ok((dev_idx, read_only, mount_point))
+    Ok((dev_idx, read_only, mount_point, claim))
 }
 
 // ── overlay (lane ovl1) ──────────────────────────────────────────────────────────────────────
@@ -12483,7 +12487,7 @@ pub(crate) fn umount_overlay(target: &str, flags: usize) -> Option<isize> {
 
 #[cfg(feature = "drv-xfs-fs")]
 pub(crate) fn mount_xfs(c: &MountCall<'_>) -> isize {
-    let (dev_idx, read_only, mount_point) = match blk_mount_args(c, xfs_server::probe) { Ok(x) => x, Err(e) => return e };
+    let (dev_idx, read_only, mount_point, _claim) = match blk_mount_args(c, xfs_server::probe) { Ok(x) => x, Err(e) => return e };
     let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
     let knobs = xfs_server::Knobs::from_cmdline(crate::boot_cmdline().unwrap_or(""))
         .with_options(core::str::from_utf8(&data).unwrap_or(""));
@@ -12550,10 +12554,10 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
     fn any_dev(_: usize) -> bool { true }
     let fl = fst.flags();
     let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
-    let (dev, read_only, mount_point) = if fl.has(fscore::FsTypeFlags::REQUIRES_DEV) || c.source.starts_with("/dev/") {
-        match blk_mount_args(c, any_dev) { Ok((d, ro, mp)) => (Some(d), ro, mp), Err(e) => return e }
+    let (dev, read_only, mount_point, _claim) = if fl.has(fscore::FsTypeFlags::REQUIRES_DEV) || c.source.starts_with("/dev/") {
+        match blk_mount_args(c, any_dev) { Ok((d, ro, mp, c)) => (Some(d), ro, mp, Some(c)), Err(e) => return e }
     } else {
-        (None, c.flags & 1 != 0, mount_point_static(c.target_str))
+        (None, c.flags & 1 != 0, mount_point_static(c.target_str), None)
     };
     let ro_only = fl.has(fscore::FsTypeFlags::RDONLY_ONLY);
     let rw = rw.filter(|_| !read_only).zip(dev);
@@ -12584,7 +12588,7 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
 pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     // A mount is made whole or not at all, also when the process is killed meanwhile.
     let _finish = sched::ksync::MustFinish::new();
-    let (dev_idx, read_only, mount_point) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
+    let (dev_idx, read_only, mount_point, _claim) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
     if !crate::loopdisk::f2fs_ok(dev_idx) {
         crate::serial_print_str("[F2FS] mount: the file of this loop device is on f2fs, overlay or FUSE itself, or its place is not known; not supported\n");
         return -95; // EOPNOTSUPP

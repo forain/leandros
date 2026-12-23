@@ -489,3 +489,47 @@ mod discard_tests {
                     virtio_limits(u32::MAX, 1, u32::MAX, Some(4096))] { assert_eq!(bad, None); }
     }
 }
+
+#[cfg(test)]
+mod eject_tests {
+    use super::blockdev::{start_stop_op, Claims};
+
+    #[test]
+    fn a_power_condition_is_no_stop() {
+        for op in 0..4 { assert_eq!(start_stop_op(&[0x1B, 0, 0, 0, op, 0]), Some(op)); }
+        // ACTIVE, IDLE, STANDBY, FORCE_STANDBY_0, also with START or LOEJ
+        for pc in [0x10, 0x20, 0x30, 0xB0, 0x11, 0x12] { assert_eq!(start_stop_op(&[0x1B, 0, 0, 0, pc, 0]), None, "{pc:#x}"); }
+        // NO_FLUSH (bit 2) is not a power condition; the cache is flushed anyway.
+        assert_eq!(start_stop_op(&[0x1B, 0, 0, 0, 0x04, 0]), Some(0));
+        assert_eq!(start_stop_op(&[0x35, 0, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn a_disk_is_mounted_or_ejected_never_both() {
+        let mut c = Claims::new();
+        c.mount(3).unwrap();
+        c.mount(3).unwrap();
+        assert!(c.eject(3).is_err());
+        c.eject(4).unwrap(); // another disk
+        assert!(c.mount(4).is_err() && c.eject(4).is_err());
+        c.done(3);
+        assert!(c.eject(3).is_err(), "the second mount still runs");
+        c.done(3);
+        c.eject(3).unwrap();
+        assert!(c.mount(3).is_err());
+        c.done(3);
+        c.done(4);
+        c.mount(3).unwrap();
+        c.mount(4).unwrap();
+    }
+
+    #[test]
+    fn a_full_table_refuses_and_comes_back() {
+        let mut c = Claims::new();
+        for d in 0..32 { c.mount(d).unwrap(); }
+        assert!(c.mount(99).is_err() && c.eject(99).is_err());
+        c.mount(7).unwrap();
+        c.done(8);
+        c.eject(99).unwrap();
+    }
+}
