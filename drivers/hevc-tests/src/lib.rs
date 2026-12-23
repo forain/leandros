@@ -31,6 +31,18 @@ mod tests {
     use super::regs::*;
 
     #[test]
+    fn frame_memory_is_counted_in_blocks_and_limited() {
+        use super::sizing::{block_bytes, frame_limit, sand_frame_bytes, GUARD_MIN};
+        assert_eq!(block_bytes(sand_frame_bytes(1920, 1080)), 4 << 20);
+        assert_eq!(block_bytes(sand_frame_bytes(3840, 2160)), 16 << 20);
+        assert_eq!(block_bytes((4 << 20) - GUARD_MIN), 4 << 20);
+        assert_eq!(block_bytes((4 << 20) - GUARD_MIN + 1), 8 << 20);
+        assert_eq!((frame_limit(2 << 30), frame_limit(4 << 30), frame_limit(16 << 30)), (512 << 20, 1 << 30, 1 << 30));
+        // One stream of the largest usual picture always fits, with all its 17 frames.
+        assert!(17 * block_bytes(sand_frame_bytes(3840, 2160)) <= frame_limit(2 << 30));
+    }
+
+    #[test]
     fn direct_capture_needs_reach_alignment_and_a_guard() {
         use super::sizing::{direct_guard, sand_frame_bytes, GUARD_MAX, GUARD_MIN};
         const LIM: usize = 1 << 32;

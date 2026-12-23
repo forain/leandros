@@ -83,6 +83,13 @@ pub fn linux_frame_bytes(w: u32, h: u32) -> usize { align_up(h as usize, 8) * 3 
 pub fn colmv_stride(w: u32) -> usize { align_up(w as usize, 64) }
 pub fn colmv_picsize(w: u32, h: u32) -> usize { colmv_stride(w) * (align_up(h as usize, 64) >> 4) }
 
+/// Bytes of the block behind a buffer of `len` bytes: whole pages and the smallest guard, rounded up to a power of two.
+pub fn block_bytes(len: usize) -> usize { (align_up(len.max(1), 4096) + GUARD_MIN).next_power_of_two() }
+
+/// What the frames of all stateful sessions together may take on a machine with `ram` bytes: a quarter, at most 1 GiB
+/// (about 60 frames of 3840x2160).
+pub fn frame_limit(ram: usize) -> usize { (ram / 4).min(1 << 30) }
+
 /// Guard length for a block of `block` bytes holding `len` usable bytes.
 pub fn guard_len(block: usize, len: usize) -> usize { block.saturating_sub(len).min(GUARD_MAX) }
 

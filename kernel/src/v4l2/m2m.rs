@@ -218,6 +218,8 @@ pub(crate) trait StreamDec: Send {
     fn reset(&mut self, full: bool);
     /// Drop frames not yet delivered (STREAMOFF of CAPTURE).
     fn drop_output(&mut self);
+    /// CAPTURE buffers are about to be made: an error (ENOMEM) if the stream cannot be decoded now.
+    fn cap_ready(&self) -> Result<(), isize> { Ok(()) }
 }
 
 
@@ -1082,6 +1084,7 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             }
             let n = count.min(MAX_BUFS - first);
             let (size, size2) = if create { (g32(&b, 44).max(c.q(out).size) as usize, if c.q(out).size2 != 0 { g32(&b, 64).max(c.q(out).size2) as usize } else { 0 }) } else { (c.q(out).size as usize, c.q(out).size2 as usize) };
+            if !out && n > 0 { if let Some(Err(e)) = c.sd.as_ref().map(|s| s.cap_ready()) { return e; } }
             let mut got = 0;
             for _ in 0..n {
                 let mems = if memory == MEMORY_DMABUF { Ok((Mem::empty(), Mem::empty())) } else {

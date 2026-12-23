@@ -15,7 +15,7 @@ use super::*;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, AtomicUsize};
 use drivers::rpi_hevc::front::{desand_nv12, sand_layout, Backend, Front, Geom, PicJob, Sequencer, Ts};
 use super::hevc_core::{self, upload_cmds, Core, DmaBuf, PicBufs, RunError};
 use drivers::rpi_hevc::{job, sizing};
@@ -50,9 +50,27 @@ static HW_FAILED: AtomicBool = AtomicBool::new(false);
 /// Buffers of finished frames, each with the session that filled it.
 static POOL: Mutex<Vec<(u64, DmaBuf)>> = Mutex::new(Vec::new());
 static NEXT_SESSION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-/// Two decode sessions at a time (a `Sequencer` is ~250 KiB, so they are static).
-static SEQS: [sched::ksync::KMutex<Sequencer>; 2] = [sched::ksync::KMutex::new(Sequencer::new()), sched::ksync::KMutex::new(Sequencer::new())];
-static SEQ_USED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+/// Open sessions, at most `MAX_SESSIONS`: they share the one decoder picture by picture, and each holds up to 17 frames.
+static SESSIONS: AtomicUsize = AtomicUsize::new(0);
+const MAX_SESSIONS: usize = 8;
+
+/// A new `Sequencer` on the heap. It is ~250 KiB, too large for a kernel stack, so it is copied from a static one.
+/// `None`: no memory.
+fn new_sequencer() -> Option<Box<Sequencer>> {
+    struct Template(Sequencer);
+    // SAFETY: never written, only read as bytes.
+    unsafe impl Sync for Template {}
+    static TEMPLATE: Template = Template(Sequencer::new());
+    let layout = core::alloc::Layout::new::<Sequencer>();
+    // SAFETY: `layout` is that of `Sequencer` (not zero-sized). It holds no pointer to itself or to the heap, so a copy of
+    // the bytes of a new one is a new one.
+    unsafe {
+        let p = alloc::alloc::alloc(layout) as *mut Sequencer;
+        if p.is_null() { return None; }
+        core::ptr::copy_nonoverlapping(&TEMPLATE.0, p, 1);
+        Some(Box::from_raw(p))
+    }
+}
 
 fn ensure_hw() -> bool {
     let mut g = HW.lock();
@@ -77,17 +95,35 @@ impl FrameBuf {
     fn mv_phys(&self) -> u64 { self.mv.as_ref().map_or(0, |b| b.phys as u64) }
 }
 
+/// Bytes of all frame and mv buffers of all sessions, pooled ones included (whole blocks); at most `frame_limit()`.
+static FRAME_MEM: AtomicUsize = AtomicUsize::new(0);
+
+fn frame_limit() -> usize { sizing::frame_limit(mm::buddy::total_pages().saturating_mul(4096)) }
+
+/// `FRAME_MEM` without the pool, whose buffers can be given up.
+fn frames_in_use() -> usize {
+    let pooled = POOL.lock().iter().fold(0usize, |a, (_, b)| a.saturating_add(4096usize << b.order));
+    FRAME_MEM.load(Ordering::Acquire).saturating_sub(pooled)
+}
+
+/// Free a buffer that `pool_alloc` made.
+fn frame_free(b: DmaBuf) {
+    FRAME_MEM.fetch_sub(4096usize << b.order, Ordering::AcqRel);
+    b.free();
+}
+
 impl Drop for FrameBuf {
     fn drop(&mut self) {
         let mut pool = POOL.lock();
         for b in [self.y.take(), self.mv.take()].into_iter().flatten() {
-            if pool.len() < POOL_MAX { pool.push((self.session, b)); } else { b.free(); }
+            if pool.len() < POOL_MAX { pool.push((self.session, b)); } else { frame_free(b); }
         }
     }
 }
 
 /// Pooled frame/mv buffers are matched on their page-rounded usable length and their name. One that
-/// `session` filled itself comes back as it is, any other one zeroed.
+/// `session` filled itself comes back as it is, any other one zeroed. `None`: no memory, or the frames of all sessions
+/// would need more than `frame_limit()` even without the pool.
 fn pool_alloc(len: usize, name: &'static str, session: u64) -> Option<DmaBuf> {
     let found = {
         let mut pool = POOL.lock();
@@ -95,7 +131,20 @@ fn pool_alloc(len: usize, name: &'static str, session: u64) -> Option<DmaBuf> {
         let fits = |b: &DmaBuf| b.len == want && b.name == name;
         pool.iter().position(|(s, b)| *s == session && fits(b)).or_else(|| pool.iter().position(|(_, b)| fits(b))).map(|i| pool.swap_remove(i))
     };
-    let Some((owner, mut b)) = found else { return DmaBuf::alloc_named(len, DMA_LIMIT, name) };
+    let Some((owner, mut b)) = found else {
+        let (bytes, max) = (sizing::block_bytes(len), frame_limit());
+        while FRAME_MEM.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(bytes).filter(|n| *n <= max)).is_err() {
+            let old = POOL.lock().pop();
+            let Some((_, old)) = old else {
+                trace("[hevcsf] the frames of all sessions are at their limit\n");
+                return None;
+            };
+            frame_free(old);
+        }
+        let b = DmaBuf::alloc_named(len, DMA_LIMIT, name);
+        if b.is_none() { FRAME_MEM.fetch_sub(bytes, Ordering::AcqRel); }
+        return b;
+    };
     if owner != session {
         b.bytes_mut().fill(0);
         b.flush();
@@ -185,7 +234,7 @@ impl HevcBe {
         let (cs, hh, bytes) = sand_layout(g.w, g.h);
         let Some(y) = pool_alloc(bytes, "frame", self.session) else { return false };
         let mv = if job.need_mv { pool_alloc(sizing::colmv_picsize(g.w, g.h), "mv", self.session) } else { None };
-        if job.need_mv && mv.is_none() { y.free(); return false; }
+        if job.need_mv && mv.is_none() { frame_free(y); return false; }
         let cur = Arc::new(FrameBuf { y: Some(y), mv, geom: g, session: self.session });
         let mut hwg = HW.lock();
         let Some(sh) = hwg.as_mut() else { return false };
@@ -253,7 +302,7 @@ impl HevcBe {
 struct Session {
     front: Front,
     be: HevcBe,
-    seq: Option<usize>,
+    seq: Box<Sequencer>,
 }
 
 impl Drop for Session {
@@ -261,21 +310,19 @@ impl Drop for Session {
         self.be.unstage();
         self.be.frames = core::array::from_fn(|_| None);
         self.be.outq.clear();
-        if let Some(i) = self.seq.take() { if let Some(u) = SEQ_USED.get(i) { u.store(false, Ordering::Release); } }
+        SESSIONS.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 impl Session {
-    fn acquire(&mut self) -> Option<usize> {
-        if let Some(i) = self.seq { return Some(i); }
-        for (i, u) in SEQ_USED.iter().enumerate() {
-            if u.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                if let Some(s) = SEQS.get(i) { s.lock().reset(); }
-                self.seq = Some(i);
-                return Some(i);
-            }
-        }
-        None
+    /// EBUSY: too many are open. ENOMEM: no memory for its state.
+    fn open() -> Result<Session, isize> {
+        if SESSIONS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| if n < MAX_SESSIONS { Some(n + 1) } else { None }).is_err() { return Err(EBUSY); }
+        let Some(seq) = new_sequencer() else {
+            SESSIONS.fetch_sub(1, Ordering::AcqRel);
+            return Err(ENOMEM);
+        };
+        Ok(Session { front: Front::new(), be: HevcBe::new(), seq })
     }
 
     fn conv(o: drivers::rpi_hevc::front::Outcome) -> StreamPush {
@@ -288,19 +335,12 @@ unsafe impl Send for Session {}
 
 impl StreamDec for Session {
     fn push(&mut self, data: &[u8], ts: (u64, u64), more: bool) -> StreamPush {
-        let Some(i) = self.acquire() else { return StreamPush { source: None, damaged: true } };
-        let Some(m) = SEQS.get(i) else { return StreamPush { source: None, damaged: true } };
         trace(&alloc::format!("[hevcsf] push {} bytes more={}\n", data.len(), more));
-        let mut g = m.lock();
-        let o = self.front.push(&mut g, data, ts, more, &mut self.be);
+        let o = self.front.push(&mut self.seq, data, ts, more, &mut self.be);
         trace(&alloc::format!("[hevcsf] push done damaged={} pending={}\n", o.damaged, self.be.outq.len()));
         Self::conv(o)
     }
-    fn resume(&mut self) -> StreamPush {
-        let Some(m) = self.seq.and_then(|i| SEQS.get(i)) else { return StreamPush::default() };
-        let mut g = m.lock();
-        Self::conv(self.front.resume(&mut g, &mut self.be))
-    }
+    fn resume(&mut self) -> StreamPush { Self::conv(self.front.resume(&mut self.seq, &mut self.be)) }
     fn has_backlog(&self) -> bool { self.front.has_backlog() }
     fn pending(&self) -> usize { self.be.outq.len() }
     fn take(&mut self, dst: &mut [u8], bpl: u32, coded_h: u32) -> Option<((u64, u64), bool)> {
@@ -316,18 +356,24 @@ impl StreamDec for Session {
         Some((o.ts, !ok))
     }
     fn drain(&mut self) {
-        let Some(m) = self.seq.and_then(|i| SEQS.get(i)) else { return };
         trace("[hevcsf] drain\n");
-        let mut g = m.lock();
-        let _ = self.front.drain(&mut g, &mut self.be);
+        let _ = self.front.drain(&mut self.seq, &mut self.be);
         trace(&alloc::format!("[hevcsf] drain done pending={}\n", self.be.outq.len()));
     }
     fn reset(&mut self, full: bool) {
-        if let Some(m) = self.seq.and_then(|i| SEQS.get(i)) { self.front.reset(&mut m.lock()); }
+        self.front.reset(&mut self.seq);
         self.be.outq.clear();
         if full { self.front.forget_geometry(); }
     }
     fn drop_output(&mut self) { self.be.outq.clear(); }
+    /// ENOMEM: the other sessions leave no room for a picture and a reference of the announced size.
+    fn cap_ready(&self) -> Result<(), isize> {
+        let Some(g) = self.front.announced() else { return Ok(()) };
+        if self.be.frames.iter().flatten().any(|f| f.geom.w == g.w && f.geom.h == g.h) { return Ok(()); }
+        let (_, _, bytes) = sand_layout(g.w, g.h);
+        let one = sizing::block_bytes(bytes).saturating_add(sizing::block_bytes(sizing::colmv_picsize(g.w, g.h)));
+        if frames_in_use().saturating_add(one.saturating_mul(2)) <= frame_limit() { Ok(()) } else { Err(ENOMEM) }
+    }
 }
 
 // ── the V4L2 node ───────────────────────────────────────────────────────────
@@ -356,10 +402,7 @@ impl M2mDriver for HevcDec {
     fn streaming(&self) -> bool { true }
     fn open_stream(&self) -> Result<Box<dyn StreamDec>, isize> {
         if !ensure_hw() { return Err(ENODEV); }
-        // Take a sequencer now: a third session fails its open with EBUSY instead of decoding with ERROR later.
-        let mut s = Session { front: Front::new(), be: HevcBe::new(), seq: None };
-        if s.acquire().is_none() { return Err(EBUSY); }
-        Ok(Box::new(s))
+        Ok(Box::new(Session::open()?))
     }
 }
 

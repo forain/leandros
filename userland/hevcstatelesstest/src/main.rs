@@ -38,6 +38,7 @@ extern "C" {
     fn write(fd: c_int, buf: *const u8, n: usize) -> isize;
     fn _exit(status: c_int) -> !;
     fn alarm(s: u32) -> u32;
+    fn __errno_location() -> *mut c_int;
 }
 
 #[panic_handler]
@@ -582,6 +583,25 @@ unsafe fn run_clip(vid: c_int, media: c_int, clip: &Clip, fourcc: u32) -> bool {
     verdict(clip, fourcc, true, b"adler32 == FFmpeg framecrc", ok as u64)
 }
 
+/// The stateful node takes eight decoders at once and says EBUSY to one more, until one is closed.
+unsafe fn stateful_sessions() {
+    const N: usize = 8;
+    let path = b"/dev/video20\0".as_ptr();
+    let mut fds = [-1 as c_int; N];
+    for f in fds.iter_mut() { *f = open(path, 2); }
+    let all = fds.iter().all(|f| *f >= 0);
+    let over = open(path, 2);
+    let busy = over < 0 && *__errno_location() == 16;
+    if over >= 0 { close(over); }
+    if fds[0] >= 0 { close(fds[0]); }
+    fds[0] = open(path, 2);
+    let again = fds[0] >= 0;
+    for f in fds { if f >= 0 { close(f); } }
+    let ok = all && busy && again;
+    if ok { PASS += 1 } else { FAIL += 1 }
+    Line::new().s(b"HEVCSTATELESS stateful_sessions ").s(if ok { b"PASS" } else { b"FAIL" }).s(b" eight=").d(all as u64).s(b" ninth_busy=").d(busy as u64).s(b" reopen=").d(again as u64).flush();
+}
+
 fn eq(a: *const u8, b: &[u8]) -> bool { (0..b.len()).all(|i| unsafe { *a.add(i) } == b[i]) && unsafe { *a.add(b.len()) } == 0 }
 
 #[no_mangle]
@@ -618,6 +638,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
         if !(eq(which, b"all") || eq(which, clip.name)) { continue; }
         for fourcc in [FOURCC_NV12, FOURCC_NC12] { run_clip(vid, media, clip, fourcc); }
     }
+    if eq(which, b"all") || eq(which, b"sessions") { stateful_sessions(); }
     close(vid);
     close(media);
     summary(FAIL as i32)
