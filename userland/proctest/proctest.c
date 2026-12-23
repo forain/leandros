@@ -526,7 +526,7 @@ static void proc_self_link(void) {
         struct stat st;
         if (lstat(l, &st) != 0) { fail(n, "lstat %s: %s", l, strerror(errno)); return; }
         if (!S_ISLNK(st.st_mode) || (st.st_mode & 0777) != 0777) { fail(n, "lstat %s: mode %o", l, st.st_mode); return; }
-        if (st.st_size != (off_t)strlen(wants[i])) { fail(n, "lstat %s: size %ld want %zu", l, (long)st.st_size, strlen(wants[i])); return; }
+        if (st.st_size != 0) { fail(n, "lstat %s: size %ld want 0", l, (long)st.st_size); return; }
         if (fstatat(AT_FDCWD, l, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISLNK(st.st_mode)) { fail(n, "fstatat NOFOLLOW %s", l); return; }
         if (stat(l, &st) != 0 || !S_ISDIR(st.st_mode) || (st.st_mode & 0777) != 0555) { fail(n, "stat %s: mode %o", l, st.st_mode); return; }
         if (fstatat(AT_FDCWD, l, &st, 0) != 0 || !S_ISDIR(st.st_mode)) { fail(n, "fstatat %s not a dir", l); return; }
@@ -547,12 +547,25 @@ static void proc_self_link(void) {
         if (fd < 0) { fail(n, "open O_PATH|O_NOFOLLOW %s: %s", l, strerror(errno)); return; }
         { /* the fd is the LINK itself */
             struct stat fs; char rb[64];
-            if (fstat(fd, &fs) != 0 || !S_ISLNK(fs.st_mode) || fs.st_size != (off_t)strlen(wants[i])) { fail(n, "fstat of O_PATH|O_NOFOLLOW %s: mode %o size %ld", l, fs.st_mode, (long)fs.st_size); close(fd); return; }
+            if (fstat(fd, &fs) != 0 || !S_ISLNK(fs.st_mode) || fs.st_size != 0) { fail(n, "fstat of O_PATH|O_NOFOLLOW %s: mode %o size %ld", l, fs.st_mode, (long)fs.st_size); close(fd); return; }
             ssize_t rr = readlinkat(fd, "", rb, sizeof rb - 1);
             if (rr < 0) { fail(n, "readlinkat(fd,\"\") %s: %s", l, strerror(errno)); close(fd); return; }
             rb[rr] = 0;
             if (strcmp(rb, wants[i])) { fail(n, "readlinkat(fd,\"\") %s = %s want %s", l, rb, wants[i]); close(fd); return; }
+            char lp[40];
+            snprintf(lp, sizeof lp, "/proc/self/fd/%d", fd);
+            rr = readlink(lp, rb, sizeof rb - 1);
+            if (rr < 0) { fail(n, "readlink %s of %s: %s", lp, l, strerror(errno)); close(fd); return; }
+            rb[rr] = 0;
+            if (strcmp(rb, l)) { fail(n, "readlink %s = %s want %s", lp, rb, l); close(fd); return; }
             if (fstatat(fd, "", &fs, AT_EMPTY_PATH) != 0 || !S_ISLNK(fs.st_mode)) { fail(n, "fstatat(fd,\"\",AT_EMPTY_PATH) not a link"); close(fd); return; }
+            /* and no directory: nothing can be looked up below it, an absolute path does not care */
+            int e1 = openat(fd, "status", O_RDONLY) >= 0 ? 0 : errno;
+            int e2 = fstatat(fd, "status", &fs, 0) == 0 ? 0 : errno;
+            int e3 = openat(fd, ".", O_RDONLY) >= 0 ? 0 : errno;
+            int e4 = fchdir(fd) == 0 ? 0 : errno;
+            if (e1 != ENOTDIR || e2 != ENOTDIR || e3 != ENOTDIR || e4 != ENOTDIR) { fail(n, "below the link fd of %s: openat %d fstatat %d openat . %d fchdir %d, want ENOTDIR", l, e1, e2, e3, e4); close(fd); return; }
+            if (fstatat(fd, "/proc", &fs, 0) != 0) { fail(n, "absolute path with the link fd of %s: %s", l, strerror(errno)); close(fd); return; }
         }
         close(fd);
         fd = open(l, O_RDONLY | O_DIRECTORY);
@@ -566,6 +579,13 @@ static void proc_self_link(void) {
         closedir(d);
         if (!saw) { fail(n, "opendir %s: no status entry", l); return; }
     }
+    /* The same for a link in a file system. */
+    if (symlink("/proc", "/tmp/proctest_lnk") != 0 && errno != EEXIST) { fail(n, "symlink: %s", strerror(errno)); return; }
+    int lf = open("/tmp/proctest_lnk", O_PATH | O_NOFOLLOW);
+    int le = lf < 0 ? -errno : openat(lf, "uptime", O_RDONLY) >= 0 ? 0 : errno;
+    if (lf >= 0) close(lf);
+    unlink("/tmp/proctest_lnk");
+    if (le != ENOTDIR) { fail(n, "openat below the O_PATH fd of a symlink: %d, want ENOTDIR", le); return; }
     if (open("/proc/self", O_RDONLY | O_NOFOLLOW) >= 0 || errno != ELOOP) { fail(n, "open O_NOFOLLOW on link: %s (want ELOOP)", strerror(errno)); return; }
     struct stat st1, st2;
     snprintf(tw, sizeof tw, "/proc/%d", (int)getpid());
@@ -1927,6 +1947,29 @@ reap:
 }
 
 /* An unlinked-but-open file: fd link ends in " (deleted)", stat through the link still reaches the inode. */
+/* /proc/self/fd/N of an open directory names it, for the generated filesystems too: bwrap opens a bind source O_PATH and mounts
+ * /proc/self/fd/N, and flatpak binds /sys/block into every sandbox. */
+static void fd_link_dirs(void) {
+    const char *n = "fd_link_dirs";
+    static const char *const d[] = { "/sys", "/sys/block", "/sys/class", "/sys/class/net", "/sys/devices/system/cpu", "/proc/sys", "/proc/sys/kernel", "/dev" };
+    for (unsigned i = 0; i < sizeof d / sizeof *d; i++) for (int k = 0; k < 2; k++) {
+        int fd = open(d[i], (k ? O_PATH : O_RDONLY) | O_DIRECTORY);
+        if (fd < 0) { fail(n, "open %s: %s", d[i], strerror(errno)); return; }
+        char lp[40], l[256];
+        snprintf(lp, sizeof lp, "/proc/self/fd/%d", fd);
+        ssize_t r = readlink(lp, l, sizeof l - 1);
+        int e = errno;
+        struct stat a, b;
+        int ok = fstat(fd, &a) == 0 && stat(lp, &b) == 0 && a.st_ino == b.st_ino && a.st_dev == b.st_dev;
+        close(fd);
+        if (r < 0) { fail(n, "readlink of %s: %s", d[i], strerror(e)); return; }
+        l[r] = 0;
+        if (strcmp(l, d[i])) { fail(n, "link '%s' want '%s'", l, d[i]); return; }
+        if (!ok) { fail(n, "%s: stat through the link differs from fstat", d[i]); return; }
+    }
+    pass(n);
+}
+
 static void deleted_fd(const char *dir) {
     char nm[64];
     snprintf(nm, sizeof nm, "deleted_fd[%s]", dir);
@@ -2669,6 +2712,7 @@ int main(int argc, char **argv) {
     task_dir();
     dead_pid();
     zombie();
+    fd_link_dirs();
     for (int i = 0; i < ndirs; i++) deleted_fd(dirs[i]);
     for (int i = 0; i < ndirs; i++) fd_reopen_romount(dirs[i]);
     proc_stable_ino();

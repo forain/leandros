@@ -18265,7 +18265,7 @@ const LVL_SELF: u8 = 0xF1;
 const LVL_SELF_THREAD: u8 = 0xF2;
 
 /// Link text of an O_PATH fd of `/proc/self` or `/proc/thread-self`
-/// (`readlinkat(fd, "")`, fstat's st_size): the same target readlink gives.
+/// (`readlinkat(fd, "")`): the same target readlink gives.
 pub fn self_link_text(pid: u32, fd: usize, out: &mut [u8; 48]) -> Option<usize> {
     let Some(VnodeKind::SysBlock { dev: SELF_LINK_DEV, level, .. }) = vfs_get_node_kind(pid, fd) else { return None };
     let mut tb = [0u8; 64];
@@ -20120,9 +20120,7 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
     }
     if let VnodeKind::SysBlock { dev: SELF_LINK_DEV, level, .. } = kind {
         let level_ino = level as u64;
-        let mut t = [0u8; 48];
-        let n = self_link_text(pid, fd, &mut t).unwrap_or(0);
-        write_stat_full(stat_ptr, 0o120777, 1, n as u64, 0x5000_0f00 + level_ino, 0, 0);
+        write_stat_full(stat_ptr, 0o120777, 1, 0, 0x5000_0f00 + level_ino, 0, 0);
         return ok_reply();
     }
 
@@ -20404,13 +20402,13 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
 
     if !mount_only_path(path) {
     // /proc/self and /proc/thread-self are symlinks: lstat describes the link
-    // (S_IFLNK 0777, size = target length), stat the directory it names.
+    // (S_IFLNK 0777, size 0 as on Linux), stat the directory it names.
     {
         let mut tb = [0u8; 64];
         let had_slash = path.len() > 1 && path.ends_with(b"/");
         if let Some(n) = proc_self_target(strip_trailing_slash(path), &mut tb) {
             if !follow && !had_slash {
-                write_stat_owned(stat_ptr, 0o120777, (n - 6) as u64, path_ino(strip_trailing_slash(path), 7), 0, 0);
+                write_stat_owned(stat_ptr, 0o120777, 0, path_ino(strip_trailing_slash(path), 7), 0, 0);
                 return ok_reply();
             }
             let mut cb = [0u8; 65];
@@ -20669,7 +20667,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
 }
 
 enum FdInfo { Static(&'static [u8]), Pipe(usize), RamData(*const u8), TmpIdx(usize),
-              Mounted(u32, u32), PtsSlave(u16), Cg(sched::cgroup::CgId), SysDir(u16, u8), Dev(u32, u32), Bad }
+              Mounted(u32, u32), PtsSlave(u16), Cg(sched::cgroup::CgId), Dev(u32, u32), Bad }
 
 fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) -> Message {
     if buf_ptr == 0 || buf_len == 0 { return err_reply(-14); }
@@ -20751,11 +20749,9 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
             // A cgroupfs directory fd names its tree path, so openat/openat2
             // relative to it (crun) resolve.
             VnodeKind::SysBlock { dev, .. } if cgroupfs::is_dev(*dev) => FdInfo::Cg(cgroupfs::dev_cg(*dev)),
-            // Every synthesized sysfs directory (block registry and the
-            // sysclass/input/drm/cpu/ACPI overlays) names its own path, as on
-            // Linux: bwrap opens a bind source O_PATH and mounts
-            // /proc/self/fd/N, and flatpak binds /sys/block into every sandbox.
-            VnodeKind::SysBlock { dev, level, .. } => FdInfo::SysDir(*dev, *level),
+            // An O_PATH|O_NOFOLLOW descriptor of the link /proc/self or /proc/thread-self (the only other user of this
+            // kind; a directory below /sys is a `MountedFile`).
+            VnodeKind::SysBlock { level, .. } => FdInfo::Static(if *level == LVL_SELF_THREAD { b"/proc/thread-self" } else { b"/proc/self" }),
             VnodeKind::SockAlias { .. } => FdInfo::Static(b"socket:[0]"),
             VnodeKind::EpollFd { .. } => FdInfo::Static(b"anon_inode:[eventpoll]"),
             VnodeKind::SignalFd { .. } => FdInfo::Static(b"anon_inode:[signalfd]"),
@@ -20774,18 +20770,6 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
             let c = p.len().min(buf_len);
             unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, p.as_ptr(), c); }
             val_reply(c as u64)
-        }
-        FdInfo::SysDir(dev, level) => {
-            let _ = (dev, level);
-            let p: Option<Vec<u8>> = None;
-            match p {
-                Some(p) => {
-                    let c = p.len().min(buf_len);
-                    unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, p.as_ptr(), c); }
-                    val_reply(c as u64)
-                }
-                None => err_reply(-2),
-            }
         }
         FdInfo::Mounted(port, file_id) => {
             let mut proxy = Message::empty();

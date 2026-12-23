@@ -10514,6 +10514,7 @@ fn creat_slash_check(dirfd: usize, path_ptr: usize) -> Option<isize> {
     let name = &t[at.map_or(0, |i| i + 1)..];
     if name == b"." || name == b".." { return None; }
     let parent: &[u8] = match at { Some(i) => &t[..=i], None => b"./" };
+    if raw[0] != b'/' && dirfd_is_link(dirfd) { return Some(-20); }
     Some(match resolve_at_ns_ex(dirfd, parent, PathMode::Follow) { Ok(_) => -21, Err(e) => e })
 }
 
@@ -10788,6 +10789,7 @@ fn sys_openat2(dirfd: usize, path_ptr: usize, how_ptr: usize, size: usize) -> is
     }
     let raw = match copy_user_path(path_ptr) { Ok(v) => v, Err(e) => return e };
     if raw.is_empty() { return -2; }
+    if raw[0] != b'/' && dirfd_is_link(dirfd) { return -20; }
     // O_NOFOLLOW (and O_PATH|O_NOFOLLOW) acts on a final symlink itself.
     let follow_final = flags & O_NOFOLLOW == 0;
     let ns = match resolve_scoped(dirfd, &raw, resolve, follow_final) { Ok(p) => p, Err(e) => return e };
@@ -14238,6 +14240,7 @@ fn sys_chdir(path_ptr: usize) -> isize {
 /// the fd's absolute path the same way and adopt it, after confirming it
 /// really is a directory (fchdir on a regular file is ENOTDIR, as on Linux).
 fn sys_fchdir(fd: usize) -> isize {
+    if dirfd_is_link(fd) { return -20; }
     let base = match fd_abs_path(fd) { Some(b) => b, None => return -9 }; // EBADF
     // fd_abs_path answers in the caller's chrooted view ("/" for the jail
     // root), but the cwd is stored host-absolute: re-anchor it under the
@@ -15428,6 +15431,7 @@ fn resolve_at_path_ex(dirfd: usize, path_ptr: usize, mode: PathMode) -> Result<K
     if raw.is_empty() { return Err(-2); }
     let d = dirfd as u32 as i32 as isize as usize;
     if d != AT_FDCWD && raw.first() != Some(&b'/') {
+        if dirfd_is_link(d) { return Err(-20); }
         // The detached mount from fsmount(2) of a generated filesystem (crun mounts a private
         // procfs this way and reads /proc/sys/kernel/cap_last_cap below it): look below it by
         // the filesystem's backing root, as for a /proc descriptor of another namespace.
@@ -15470,8 +15474,23 @@ fn resolve_at_path_ex(dirfd: usize, path_ptr: usize, mode: PathMode) -> Result<K
     KPath::from_ns(resolve_at_ns_ex(dirfd, &raw, mode)?)
 }
 
+/// Is `fd` an O_PATH|O_NOFOLLOW descriptor of a symlink? It is no directory: a lookup below it is ENOTDIR, while its name put in
+/// front of the path would be followed. The stat is only made for a descriptor opened with these two flags.
+fn dirfd_is_link(fd: usize) -> bool {
+    const O_PATH: usize = 0o10000000;
+    let fd = fd as u32 as i32 as isize as usize;
+    if fd == AT_FDCWD || fd >= net_server::SOCK_FD_BASE { return false; }
+    let both = (O_PATH | OPEN_O_NOFOLLOW) as u32;
+    if vfs::fd_flags(current_pid(), fd).map_or(true, |f| f & both != both) { return false; }
+    let mut st = [0u8; STAT_SIZE];
+    let msg = make_vfs_msg(vfs::VFS_FSTAT, &[fd as u64, st.as_mut_ptr() as u64]);
+    vfs_reply_val(&vfs::handle(&msg, current_pid())) >= 0
+        && vfs::read_stat_mode(st.as_ptr() as usize) & 0o170000 == 0o120000
+}
+
 /// The namespace path `raw` names relative to `dirfd` (see resolve_at_path).
 fn resolve_at_ns(dirfd: usize, raw: &[u8]) -> Result<Vec<u8>, isize> {
+    if raw.first() != Some(&b'/') && dirfd_is_link(dirfd) { return Err(-20); }
     resolve_at_ns_ex(dirfd, raw, PathMode::Follow)
 }
 
