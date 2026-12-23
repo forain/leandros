@@ -131,6 +131,12 @@ pub unsafe fn tailinj(dir: &[u8], site: &[u8], n: &[u8], op: &[u8]) -> i32 {
         b"trim" => fitrim(db.as_ptr()),
         _ => syncfs(db.as_ptr()),
     };
+    if n != b"0" {
+        // The failures belong to the page table root of this process: "N+" would go on in a later one that gets the same.
+        let fd = open(b"/proc/sys/vm/failnth\0".as_ptr(), O_RDWR, 0);
+        if fd < 0 || write(fd, b"0".as_ptr(), 1) != 1 { out(b"TAILINJ cannot disarm\n"); return 2; }
+        close(fd);
+    }
     out(if r == 0 { b"TAILINJ op=ok" } else { b"TAILINJ op=failed" });
     out(b" fired="); out_dec(fired() - before); out(b"\n");
     0
