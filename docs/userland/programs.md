@@ -53,10 +53,14 @@ supervises:
   controlling terminal, respawned like agetty, with a quick-failure cap so an unopenable node
   cannot become a fork storm.
 
+When `/bin/login` cannot be started, the getty tries again after a few seconds. `init.shell=1` on the
+kernel command line gives a root shell in that case, to repair an image.
+
 A **memory-pressure guard** samples `MemAvailable` (every 2 s, every 250 ms when close to the
 floor of max(96 MiB, RAM/10) or falling fast) and, when it stays below the floor, `SIGKILL`s
 the process with the largest resident set on the graphical side — never init, the serial
-session or the logger, and the compositor or greetd's worker only as a last resort — as the
+and VT sessions, the logger, sshd or the shell of a remote login (up to 64 MiB; what that shell
+starts is a candidate like any other), and the compositor or greetd's worker only as a last resort — as the
 kernel OOM killer and systemd-oomd would. After three victims in one episode it kills greetd,
 whose exit sweeps the tree and respawns the login under the usual backoff. This contains, rather
 than fixes, an unbounded output queue in cosmic-session's launch-pad.

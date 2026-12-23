@@ -372,6 +372,23 @@ fn case_permissions() {
     check!("inherited_fd_keeps_write", ok, "step {}", step);
 }
 
+/// One user can take only part of the opens; root always gets one.
+fn case_open_limit() {
+    let (ok, step) = as_user(UID_NOBODY, UID_NOBODY, &[], || {
+        const EMFILE: i32 = 24;
+        let mut held = alloc::vec::Vec::new();
+        loop {
+            match Netctl::open(O_RDONLY | O_NONBLOCK) {
+                Ok(n) => held.push(n),
+                Err(e) => return if e == EMFILE && held.len() == 16 { 0 } else { 1 },
+            }
+            if held.len() > 16 { return 2; }
+        }
+    });
+    check!("open_limit_per_user", ok, "step {}", step);
+    check!("open_after_limit", Netctl::open(O_RDONLY).is_ok());
+}
+
 fn case_stream() {
     // POLLIN + a blocked reader woken by a delta (RELOAD emits a batch).
     let ro = match Netctl::open(O_RDONLY | O_NONBLOCK) { Ok(n) => n, Err(e) => return check!("stream", false, "open {}", errname(e)) };
@@ -646,6 +663,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     case_ro_eperm();
     case_misc_errors();
     case_permissions();
+    case_open_limit();
     case_stream();
     case_profiles();
     case_cli();

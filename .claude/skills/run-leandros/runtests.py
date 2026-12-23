@@ -114,6 +114,7 @@ Options:
                              sshfull  host:sshsmoke.py --full (keys, sftp/scp, git over ssh/https)
                              straysweep host:straysweeptest.py (greetd exit spares detached ssh jobs; implies --virgl: greetd needs a GL renderer)
                              oldgreetd host:oldgreetdtest.py (a session of a greetd that writes no login id keeps its keyboard when somebody logs in over ssh; needs a boot without a greeter)
+                             memguard host:memguardtest.py (the memory guard kills the largest program of a remote login; implies --virgl)
                              pktest   leandros-sysbus pk-test alone (PackageKit facade: install/remove htop over the network)
                              net      /bin/nettest alone
                              udp      /bin/udptest alone
@@ -1392,6 +1393,7 @@ SUITES = {
     "sshwhole": ["host:sshsmoke.py"],  # the unsplit run (all phases, one boot)
     "straysweep": ["host:straysweeptest.py"],
     "oldgreetd": ["host:oldgreetdtest.py"],
+    "memguard": ["host:memguardtest.py"],
     "sshfull": ["host:sshsmoke.py --full"],
 }
 
@@ -2374,7 +2376,7 @@ def main(argv, _claimed=False):
     small = list(dict.fromkeys(x for x in suites if x in SMALL_RAM))
     if small and (others or cmds or len(small) > 1) and not list_only:
         return run_small_split(arch, tag, rest, others, small, cmds)
-    if "straysweep" in suites and gpu == "none":
+    if {"straysweep", "memguard"} & set(suites) and gpu == "none":
         gpu = "virgl"  # the test needs greetd up; without a GL renderer init leaves the graphical login off
     if suites == ["kvmgate"]:
         if not kernel_has(arch, "KVM"):

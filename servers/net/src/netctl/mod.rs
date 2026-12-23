@@ -62,6 +62,9 @@ pub fn kick() {
 }
 /// Most simultaneous opens (each holds up to 64 KiB of queue).
 const MAX_OPENS: usize = 64;
+/// Of these, for one user other than root, and for all users other than root together.
+const MAX_OPENS_USER: usize = 16;
+const MAX_OPENS_USERS: usize = 56;
 /// Records copied out per read(2) call at most (16 KiB).
 const READ_MAX_RECORDS: usize = 256;
 
@@ -75,6 +78,7 @@ const VFS_POLL: u64 = 0x2F;
 const FIONREAD: u32 = 0x541B;
 const EAGAIN: i32 = 11;
 const ENFILE: i32 = 23;
+const EMFILE: i32 = 24;
 
 // ── Model ───────────────────────────────────────────────────────────────────
 
@@ -109,6 +113,8 @@ struct Model {
 
 struct Open {
     id: u32,
+    /// Effective uid of the opener, for the limits.
+    uid: u32,
     writable: bool,
     q: VecDeque<NcEventRecord>,
     /// Logical events queued or dropped (the records' `seq`).
@@ -169,8 +175,8 @@ fn wake(mask: u64) {
 }
 
 impl Open {
-    fn new(id: u32, writable: bool) -> Self {
-        Open { id, writable, q: VecDeque::new(), seq: 0, pushed: 0, resync: None }
+    fn new(id: u32, uid: u32, writable: bool) -> Self {
+        Open { id, uid, writable, q: VecDeque::new(), seq: 0, pushed: 0, resync: None }
     }
 
     /// Queue one logical event. True when the reader should be woken.
@@ -696,11 +702,16 @@ fn handle_msg(msg: &Message, _caller: u32, _port: u32) -> Message {
         VFS_OPEN => {
             let flags = arg(msg, 1) as u32;
             let open_id = arg(msg, 4) as u32;
+            let uid = sched::current_euid();
             let mut st = ST.lock();
             if st.opens.len() >= MAX_OPENS { return err(ENFILE); }
+            if uid != 0 {
+                if st.opens.iter().filter(|o| o.uid == uid).count() >= MAX_OPENS_USER { return err(EMFILE); }
+                if st.opens.iter().filter(|o| o.uid != 0).count() >= MAX_OPENS_USERS { return err(ENFILE); }
+            }
             let st_ = &mut *st;
             st_.opens.retain(|o| o.id != open_id);
-            let mut o = Open::new(open_id, flags & 3 != 0);
+            let mut o = Open::new(open_id, uid, flags & 3 != 0);
             snapshot(&st_.model, &mut o, snapshot_reason::OPEN);
             st_.opens.push(o);
             reply(0)

@@ -36,7 +36,7 @@
 extern crate leandros_libc;
 
 use leandros_libc::{
-    chdir, chown, close, execve, exit, getuid, open, read, setgroups, setresgid, setresuid,
+    chdir, close, execve, exit, getuid, open, read, setgroups, setresgid, setresuid,
     write, O_RDONLY, STDERR_FILENO,
 };
 
@@ -316,6 +316,25 @@ unsafe fn env_get<'a>(envp: *const *const u8, key: &[u8]) -> Option<&'a [u8]> {
     }
 }
 
+/// chown the socket `path` (NUL-terminated). Only a socket, and never through a link: the
+/// directory belongs to the greeter account.
+unsafe fn chown_socket(path: &[u8], uid: u32, gid: u32) -> bool {
+    use leandros_libc::syscall::{nr, syscall4, syscall5};
+    const AT_FDCWD: usize = -100isize as usize;
+    const AT_SYMLINK_NOFOLLOW: usize = 0x100;
+    #[cfg(target_arch = "x86_64")]
+    const ST_MODE: usize = 24;
+    #[cfg(not(target_arch = "x86_64"))]
+    const ST_MODE: usize = 16;
+    let mut st = [0u8; 144];
+    if syscall4(nr::NEWFSTATAT, AT_FDCWD, path.as_ptr() as usize, st.as_mut_ptr() as usize, AT_SYMLINK_NOFOLLOW) != 0 {
+        return false;
+    }
+    let mode = u32::from_ne_bytes([st[ST_MODE], st[ST_MODE + 1], st[ST_MODE + 2], st[ST_MODE + 3]]);
+    mode & 0o170000 == 0o140000
+        && syscall5(nr::FCHOWNAT, AT_FDCWD, path.as_ptr() as usize, uid as usize, gid as usize, AT_SYMLINK_NOFOLLOW) == 0
+}
+
 /// chown `$dir_key/$name_key` (or just `$name_key` when `dir_key` is empty or
 /// the name is absolute) to the greeter account. See the module comment.
 unsafe fn chown_to_greeter(envp: *const *const u8, dir_key: &[u8], name_key: &[u8], acct: &Account) {
@@ -341,8 +360,8 @@ unsafe fn chown_to_greeter(envp: *const *const u8, dir_key: &[u8], name_key: &[u
     path[n..n + name.len()].copy_from_slice(name);
     n += name.len();
     path[n] = 0;
-    if chown(path.as_ptr(), acct.uid, acct.gid) != 0 {
-        emit(b"greeter-launch: WARNING: chown of ");
+    if !chown_socket(&path[..=n], acct.uid, acct.gid) {
+        emit(b"greeter-launch: WARNING: chown of the socket ");
         emit(&path[..n]);
         emit(b" to the greeter account failed\n");
     } else {

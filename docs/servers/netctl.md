@@ -248,6 +248,8 @@ offset size field
 
 ### Snapshot on open
 
+The node has 64 opens in all; a user other than root gets at most 16 of them (`EMFILE`), and 8 are kept for root.
+
 Every `open(2)` gets a complete snapshot before any delta, so a late opener has full state with no race against a separate query. This applies to read-only opens too. Every snapshot record carries the `SNAPSHOT` flag, and the block appears in this order:
 
 1. `SNAPSHOT_BEGIN`, with reason `OPEN`, `abi_version`, `writable` and the counts.
