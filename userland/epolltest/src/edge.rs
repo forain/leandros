@@ -1,0 +1,248 @@
+//! `epolltest edge`: an EPOLLET registration hears of every edge, also of one that arrives while the instance looks at the
+//! descriptor, and also when the events are the ones that were reported before. Each check names a source whose edge was lost.
+
+use crate::*;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::SeqCst};
+
+const EPOLLOUT: c_uint = 4;
+const EPOLLHUP: c_uint = 0x10;
+const PIDFD_OPEN: i64 = 434;
+const AF_UNIX: c_int = 1;
+const AF_INET: c_int = 2;
+const SOCK_DGRAM: c_int = 2;
+const NONBLOCK: c_int = 0o4000;
+const LOCALHOST: u32 = 0x0100_007f;
+
+extern "C" {
+    fn shutdown(fd: c_int, how: c_int) -> c_int;
+}
+
+/// A new instance with `fd` in it.
+unsafe fn et(fd: c_int, events: c_uint) -> c_int {
+    let ep = epoll_create1(0);
+    let mut ev = epoll_event { events: events | EPOLLET, data: epoll_data { u64: 1 } };
+    if epoll_ctl(ep, EPOLL_CTL_ADD, fd, &mut ev) != 0 { close(ep); return -1; }
+    ep
+}
+
+/// The events of one report within `ms`, 0 if there is none.
+unsafe fn next(ep: c_int, ms: c_int) -> c_uint {
+    let mut ev = [epoll_event { events: 0, data: epoll_data { u64: 0 } }; 1];
+    if epoll_wait(ep, ev.as_mut_ptr(), 1, ms) == 1 { ev[0].events } else { 0 }
+}
+
+unsafe fn drain(fd: c_int) {
+    let mut b = [0u8; 128];
+    while read(fd, b.as_mut_ptr(), b.len()) > 0 {}
+}
+
+/// Every expiry after a read is an edge; the count starts at one each time.
+unsafe fn timer(interval_ms: c_long) -> bool {
+    let fd = syscall(nr::TIMERFD_CREATE, 1i64, NONBLOCK as i64) as c_int;
+    let ep = et(fd, EPOLLIN);
+    if fd < 0 || ep < 0 { return false; }
+    let mut ok = true;
+    for n in 0..5 {
+        if n == 0 || interval_ms == 0 {
+            let t = [0, interval_ms * 1_000_000, 0, 10_000_000 as c_long]; // interval, first
+            syscall(nr::TIMERFD_SETTIME, fd as i64, 0i64, t.as_ptr(), 0i64);
+        }
+        ok &= next(ep, 2000) & EPOLLIN != 0;
+        drain(fd);
+    }
+    close(ep); close(fd);
+    ok
+}
+
+unsafe fn signal() -> bool {
+    let mask: sigset_t = 1u64 << (SIGUSR1 - 1);
+    let mut old: sigset_t = 0;
+    sigprocmask(SIG_BLOCK, &mask, &mut old);
+    let fd = syscall(nr::SIGNALFD4, -1i64, &mask as *const sigset_t, 8i64, NONBLOCK as i64) as c_int;
+    let ep = et(fd, EPOLLIN);
+    if fd < 0 || ep < 0 { return false; }
+    let mut ok = true;
+    for _ in 0..5 {
+        kill(getpid(), SIGUSR1);
+        ok &= next(ep, 2000) & EPOLLIN != 0;
+        drain(fd);
+        ok &= next(ep, 0) == 0;
+    }
+    close(ep); close(fd);
+    sigprocmask(2 /* SIG_SETMASK */, &old, core::ptr::null_mut());
+    ok
+}
+
+/// The exit, and then the reaping.
+unsafe fn pidfd() -> bool {
+    let pid = fork();
+    if pid == 0 { usleep(20_000); _exit(0); }
+    let fd = syscall(PIDFD_OPEN, pid as i64, 0i64) as c_int;
+    let ep = et(fd, EPOLLIN);
+    if fd < 0 || ep < 0 { return false; }
+    let exited = next(ep, 5000);
+    let mut st = 0;
+    waitpid(pid, &mut st, 0);
+    let reaped = next(ep, 2000);
+    close(ep); close(fd);
+    exited & EPOLLIN != 0 && reaped & EPOLLHUP != 0
+}
+
+/// A connected datagram socket whose peer is full can be written to again once the peer reads (or is gone).
+unsafe fn unix_room(gone: bool) -> bool {
+    let (rx, tx) = (socket(AF_UNIX, SOCK_DGRAM | NONBLOCK, 0), socket(AF_UNIX, SOCK_DGRAM | NONBLOCK, 0));
+    let mut a = sockaddr_un { sun_family: AF_UNIX as u16, sun_path: [0; 108] };
+    let name = b"\0epolltest-edge";
+    a.sun_path[..name.len()].copy_from_slice(name);
+    let len = (2 + name.len()) as u32;
+    if bind_un(rx, &a, len) != 0 || connect_un(tx, &a, len) != 0 { return false; }
+    let ep = et(tx, EPOLLIN | EPOLLOUT);
+    let mut ok = next(ep, 1000) & EPOLLOUT != 0;
+    let mut n = 0;
+    while send(tx, b"x".as_ptr(), 1, 0) == 1 && n < 10_000 { n += 1; }
+    while next(ep, 0) != 0 {}
+    if gone { close(rx); } else {
+        // All of it: Linux calls a sender writable when three quarters of its buffer are free.
+        let mut b = [0u8; 8];
+        for _ in 0..n { ok &= recv(rx, b.as_mut_ptr(), 8, 0) == 1; }
+    }
+    ok &= next(ep, 2000) & EPOLLOUT != 0;
+    close(ep); close(tx);
+    if !gone { close(rx); }
+    ok
+}
+
+unsafe fn local_dgram(proto: c_int) -> c_int {
+    let fd = socket(AF_INET, SOCK_DGRAM | NONBLOCK, proto);
+    let a = sockaddr_in { sin_family: AF_INET as u16, sin_port: 9u16.to_be(), sin_addr: LOCALHOST, sin_zero: [0; 8] };
+    if fd >= 0 && connect(fd, &a, 16) != 0 { close(fd); return -1; }
+    fd
+}
+
+/// shutdown() of a socket whose free space was reported already. None: no such socket for this user.
+unsafe fn ping_shutdown() -> Option<bool> {
+    let fd = local_dgram(1);
+    if fd < 0 { return None; }
+    let ep = et(fd, EPOLLIN | EPOLLOUT);
+    let ok = next(ep, 1000) & EPOLLOUT != 0;
+    shutdown(fd, 2);
+    let ok = ok && next(ep, 2000) & EPOLLIN != 0;
+    close(ep); close(fd);
+    Some(ok)
+}
+
+static FD: AtomicI32 = AtomicI32::new(-1);
+static GO: AtomicU32 = AtomicU32::new(0);
+static STOP: AtomicBool = AtomicBool::new(false);
+const ROUNDS: u32 = 20_000;
+const MAX_MS: i64 = 10_000;
+/// The longest delay of the shutdown, in turns of its loop.
+const SWEEP: u32 = 4_000;
+
+extern "C" fn shutter(_a: *mut c_void) -> *mut c_void {
+    let mut last = 0;
+    while !STOP.load(SeqCst) {
+        let n = GO.load(SeqCst);
+        if n == last { core::hint::spin_loop(); continue; }
+        last = n;
+        for _ in 0..n.wrapping_mul(37) % SWEEP { core::hint::spin_loop(); }
+        unsafe { shutdown(FD.load(SeqCst), 0); }
+    }
+    core::ptr::null_mut()
+}
+
+/// The shutdown falls into a look at the socket, which can always be written to: a report of the free space must not use it up.
+unsafe fn udp_shutdown_race() -> bool {
+    let mut th: pthread_t = core::ptr::null_mut();
+    if pthread_create(&mut th, core::ptr::null(), shutter, core::ptr::null_mut()) != 0 { return false; }
+    let mut ok = true;
+    let start = now_ms();
+    for n in 1..=ROUNDS {
+        if now_ms() - start > MAX_MS { break; }
+        let fd = local_dgram(0);
+        let ep = et(fd, EPOLLIN | EPOLLOUT);
+        if fd < 0 || ep < 0 || next(ep, 1000) & EPOLLOUT == 0 { ok = false; break; }
+        FD.store(fd, SeqCst);
+        GO.store(n, SeqCst);
+        // No sleep: the looks have to be many for one of them to be in the way.
+        let t0 = now_ms();
+        let mut seen = false;
+        while !seen && now_ms() - t0 < 1000 { seen = next(ep, 0) & EPOLLIN != 0; }
+        close(ep); close(fd);
+        if !seen { ok = false; break; }
+    }
+    STOP.store(true, SeqCst);
+    pthread_join(th, core::ptr::null_mut());
+    ok
+}
+
+const LINES: u32 = 300;
+static SEEN: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static LOG_STOP: AtomicBool = AtomicBool::new(false);
+
+/// Writes a line, waits until the reader has it, writes the next.
+extern "C" fn logger(who: *mut c_void) -> *mut c_void {
+    let who = who as usize;
+    unsafe {
+        let fd = open(b"/dev/kmsg\0".as_ptr(), 1);
+        for n in 1..=LINES {
+            let mut l = *b"<7>epedge 0 0000\n";
+            l[10] += who as u8;
+            for (i, d) in [1000, 100, 10, 1].into_iter().enumerate() { l[12 + i] += (n / d % 10) as u8; }
+            write(fd, l.as_ptr(), l.len());
+            while SEEN[who].load(SeqCst) < n && !LOG_STOP.load(SeqCst) { usleep(20); }
+        }
+        close(fd);
+    }
+    core::ptr::null_mut()
+}
+
+/// The kernel log with two writers: a line that was begun when the one before it was reported is an edge when it is finished.
+/// None: this user may not read the log.
+unsafe fn kmsg() -> Option<bool> {
+    let fd = open(b"/dev/kmsg\0".as_ptr(), 2 | NONBLOCK);
+    if fd < 0 { return if *__errno_location() == 13 || *__errno_location() == 1 { None } else { Some(false) }; }
+    let mut b = [0u8; 9000];
+    loop {
+        let n = read(fd, b.as_mut_ptr(), b.len());
+        if n < 0 && *__errno_location() != 32 { break; } // EPIPE: older lines are gone, read on
+    }
+    let ep = et(fd, EPOLLIN);
+    let mut th: [pthread_t; 2] = [core::ptr::null_mut(); 2];
+    for (i, t) in th.iter_mut().enumerate() { pthread_create(t, core::ptr::null(), logger, i as *mut c_void); }
+    let mut ok = true;
+    while ok && SEEN.iter().any(|s| s.load(SeqCst) < LINES) {
+        ok = next(ep, 2000) & EPOLLIN != 0;
+        loop {
+            let n = read(fd, b.as_mut_ptr(), b.len());
+            if n < 0 { if *__errno_location() == 32 { continue; } break; }
+            let l = &b[..n as usize];
+            let Some(p) = l.windows(7).position(|w| w == b"epedge ") else { continue };
+            let Some(l) = l.get(p + 7..p + 13) else { continue };
+            let v = l[2..6].iter().fold(0u32, |v, c| v * 10 + c.wrapping_sub(b'0') as u32);
+            SEEN[(l[0] & 1) as usize].store(v, SeqCst);
+        }
+    }
+    LOG_STOP.store(true, SeqCst);
+    for t in th { pthread_join(t, core::ptr::null_mut()); }
+    close(ep); close(fd);
+    Some(ok)
+}
+
+pub unsafe fn edge_main() -> i32 {
+    let mut bad = 0;
+    let mut check = |name: &[u8], ok: Option<bool>| match ok {
+        Some(ok) => { report(name, ok); bad += !ok as i32; }
+        None => { puts(b"skipped for this user:\0".as_ptr()); puts(name.as_ptr()); }
+    };
+    check(b"edge: a timerfd with an interval, read after every report\0", Some(timer(10)));
+    check(b"edge: a timerfd that is set again after every report\0", Some(timer(0)));
+    check(b"edge: a signalfd, read after every report\0", Some(signal()));
+    check(b"edge: a pidfd at the exit and at the reaping\0", Some(pidfd()));
+    check(b"edge: a full unix datagram peer that reads\0", Some(unix_room(false)));
+    check(b"edge: a full unix datagram peer that is closed\0", Some(unix_room(true)));
+    check(b"edge: shutdown of a ping socket\0", ping_shutdown());
+    check(b"edge: shutdown of a UDP socket while it is looked at\0", Some(udp_shutdown_race()));
+    check(b"edge: the kernel log with two writers\0", kmsg());
+    bad
+}
