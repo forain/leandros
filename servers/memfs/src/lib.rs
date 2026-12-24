@@ -21,6 +21,8 @@ use fscore::filemap::{self, Fm, Mappings, PageStore};
 use fscore::kstore::KSTORE;
 use fscore::*;
 
+/// Kind for the lock checker: one per mount otherwise.
+static ST: spin::held::LockKey = spin::held::LockKey("memfs mount state");
 const PG: u64 = 4096;
 const NAME_MAX: usize = 255;
 /// `TMPFS_MAGIC`.
@@ -401,7 +403,7 @@ impl MemFs {
     fn make(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx, open: bool) -> R<(Entry, PostAttrs)> {
         self.rw()?;
         if !matches!(n, NewNode::Tmpfile) { check_name(name)?; }
-        let mut s = self.st.lock();
+        let mut s = self.st.lock_keyed(&ST);
         if !matches!(n, NewNode::Tmpfile) && s.dir(dir)?.names.contains_key(name) { return Err(EEXIST); }
         if matches!(n, NewNode::Tmpfile) { s.dir(dir)?; }
         s.room_inode()?;
@@ -475,14 +477,14 @@ impl MemFs {
         for &i in keys { if let Some(k) = self.key(i) { KSTORE.drop_file(k); } }
     }
     fn io_of(&self, ino: Ino) -> R<Arc<RwLock<()>>> {
-        self.st.lock().nodes.get(&ino.0).map(|n| n.io.clone()).ok_or(ESTALE)
+        self.st.lock_keyed(&ST).nodes.get(&ino.0).map(|n| n.io.clone()).ok_or(ESTALE)
     }
     /// Mappings (pins) of any inode of this filesystem.
-    fn pins_total(&self) -> u64 { self.st.lock().nodes.values().map(|n| n.pins as u64).sum() }
+    fn pins_total(&self) -> u64 { self.st.lock_keyed(&ST).nodes.values().map(|n| n.pins as u64).sum() }
     /// Apply `size=`/`nr_inodes=` of a remount (Linux `shmem_reconfigure`): a limit below the current
     /// use is EINVAL, and an unlimited mount cannot be limited retroactively.
     fn reconfigure_opts(&self, o: &MountOpts) -> R<()> {
-        let mut s = self.st.lock();
+        let mut s = self.st.lock_keyed(&ST);
         if let Some(sz) = o.size_pages {
             if sz != 0 && s.max_pages == 0 { return Err(EINVAL); }
             if sz != 0 && sz < s.used { return Err(EINVAL); }
@@ -501,7 +503,7 @@ impl MemFs {
     /// mapping that exists: `deny_map` kept every later one from being writable.
     fn page_mkwrite(&self, ino: u64, pg: u64) -> bool {
         if self.ro.load(Ordering::Relaxed) { return false; }
-        let mut s = self.st.lock();
+        let mut s = self.st.lock_keyed(&ST);
         match s.nodes.get(&ino) { Some(n) if n.seals & SEAL_WRITE == 0 && pg.saturating_mul(PG) < n.attr.size => {}, _ => return false }
         s.charge_all(ino, pg, pg).is_ok()
     }
@@ -511,7 +513,7 @@ impl MemFs {
     /// The second value: something was charged.
     fn pages_wnear(&self, ino: u64, pg: u64, n: usize) -> (u64, bool) {
         if self.ro.load(Ordering::Relaxed) || n == 0 { return (0, false); }
-        let mut s = self.st.lock();
+        let mut s = self.st.lock_keyed(&ST);
         let Some(nd) = s.nodes.get(&ino) else { return (0, false) };
         if nd.seals & SEAL_WRITE != 0 || pg.saturating_mul(PG) >= nd.attr.size { return (0, false); }
         let last = (pg + n.min(64) as u64 - 1).min((nd.attr.size - 1) / PG);
@@ -529,10 +531,10 @@ impl MemFs {
         (may, s.used != before)
     }
     /// Pages in use (statfs, tests).
-    pub fn used_pages(&self) -> u64 { self.st.lock().used }
+    pub fn used_pages(&self) -> u64 { self.st.lock_keyed(&ST).used }
 
     fn size_and_reg(&self, ino: Ino) -> R<(u64, bool)> {
-        let s = self.st.lock();
+        let s = self.st.lock_keyed(&ST);
         let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
         Ok((n.attr.size, n.attr.kind() == S_IFREG))
     }
@@ -540,7 +542,7 @@ impl MemFs {
     /// Positional read of regular file `ino` (also the page-fault and exec fill).
     pub fn read_ino(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
         let (size, reg) = self.size_and_reg(ino)?;
-        if !reg { return Err(if self.st.lock().nodes.get(&ino.0).map_or(false, |n| n.dir.is_some()) { EISDIR } else { EINVAL }); }
+        if !reg { return Err(if self.st.lock_keyed(&ST).nodes.get(&ino.0).map_or(false, |n| n.dir.is_some()) { EISDIR } else { EINVAL }); }
         if len == 0 || off >= size { return Ok(0); }
         let fm = self.fm().ok_or(EIO)?;
         let r = filemap::read(&fm, ino, size, off, dst, len);
@@ -597,7 +599,7 @@ impl MemFs {
         let mut len = len;
         // Reserve: size check, page charge (a write that does not fit entirely is cut at the limit).
         let (old, off, newly) = {
-            let mut s = self.st.lock();
+            let mut s = self.st.lock_keyed(&ST);
             let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
             if n.attr.kind() != S_IFREG { return Err(if n.dir.is_some() { EISDIR } else { EINVAL }); }
             if ino.0 >= KEY_LIMIT { return Err(EIO); }
@@ -615,11 +617,11 @@ impl MemFs {
             if append { s.nodes.get_mut(&ino.0).unwrap().attr.size = end.max(old); } // reserve the tail for racing appenders
             (old, off, newly)
         };
-        let fm = match self.fm() { Some(f) => f, None => { self.st.lock().uncharge_ranges(ino.0, &newly); return Err(EIO); } };
+        let fm = match self.fm() { Some(f) => f, None => { self.st.lock_keyed(&ST).uncharge_ranges(ino.0, &newly); return Err(EIO); } };
         let r = filemap::write(&fm, ino, cx, old, off, src, len);
         let done = if r > 0 { r as u64 } else { 0 };
         let mut rolled_back = false;
-        let mut s = self.st.lock();
+        let mut s = self.st.lock_keyed(&ST);
         // Give back the pages past what landed.
         let keep_last = if done == 0 { None } else { Some((off + done - 1) / PG) };
         let back: Vec<(u64, u64)> = newly.iter().filter_map(|&(a, b)| match keep_last {
@@ -670,7 +672,7 @@ impl MemFs {
         let fm = self.fm().ok_or(EIO)?;
         let key = fm.key(ino).ok_or(EIO)?;
         let (head, tail, size) = {
-            let s = self.st.lock();
+            let s = self.st.lock_keyed(&ST);
             let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
             let size = n.attr.size;
             let end = end.min(size);
@@ -696,7 +698,7 @@ impl MemFs {
         }
         if last_full_excl > first_full {
             KSTORE.invalidate_range(key, first_full, last_full_excl - 1);
-            let mut s = self.st.lock();
+            let mut s = self.st.lock_keyed(&ST);
             s.uncharge_ranges(ino.0, &[(first_full, last_full_excl - 1)]);
         }
         Ok(())
@@ -710,7 +712,7 @@ impl SuperOps for MemFs {
     }
     fn root(&self) -> Ino { Ino(1) }
     fn statfs(&self) -> R<StatFs> {
-        let s = self.st.lock();
+        let s = self.st.lock_keyed(&ST);
         let mut f = StatFs { magic: MAGIC, bsize: 4096, frsize: 4096, namelen: NAME_MAX as u32, ..StatFs::default() };
         if s.max_pages != 0 { f.blocks = s.max_pages; f.bfree = s.max_pages.saturating_sub(s.used); f.bavail = f.bfree; }
         if s.max_inodes != 0 { f.files = s.max_inodes; f.ffree = s.max_inodes.saturating_sub(s.nodes.len() as u64); }
@@ -721,7 +723,7 @@ impl SuperOps for MemFs {
         self.reconfigure_opts(&parse_opts(&ctx.data_string())?)
     }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
-        let s = self.st.lock();
+        let s = self.st.lock_keyed(&ST);
         let a = s.attr_of(ino.0).ok_or(ESTALE)?;
         if a.gen != gen.0 { return Err(ESTALE); }
         Ok(a)
@@ -732,7 +734,7 @@ impl SuperOps for MemFs {
 impl MemFs {
     fn xattr_drop(&self, ino: Ino, ns: XattrNs, name: &[u8], seen: &SetAttr) -> R<()> {
         self.rw()?;
-        let mut s = self.st.lock();
+        let mut s = self.st.lock_keyed(&ST);
         let n = s.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
         if !seen.same(n.attr.uid, n.attr.gid, n.attr.mode) { return Err(EAGAIN); }
         let key = (ns_idx(ns), name.to_vec());
@@ -745,12 +747,12 @@ impl MemFs {
 }
 impl InodeOps for MemFs {
     fn lookup(&self, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
-        let s = self.st.lock();
+        let s = self.st.lock_keyed(&ST);
         let d = s.dir(dir)?;
         let (_, ino) = d.names.get(name).ok_or(ENOENT)?;
         Ok(s.entry(*ino))
     }
-    fn getattr(&self, ino: Ino) -> R<Attr> { self.st.lock().attr_of(ino.0).ok_or(ESTALE) }
+    fn getattr(&self, ino: Ino) -> R<Attr> { self.st.lock_keyed(&ST).attr_of(ino.0).ok_or(ESTALE) }
     fn setattr(&self, ino: Ino, sa: &SetAttr, _cx: &Cx) -> R<Attr> {
         self.rw()?;
         let io = self.io_of(ino)?;
@@ -758,7 +760,7 @@ impl InodeOps for MemFs {
         let mut shrink: Option<u64> = None;
         let mut grown = false;
         let a = {
-            let mut s = self.st.lock();
+            let mut s = self.st.lock_keyed(&ST);
             let t = now();
             let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
             if !sa.same(n.attr.uid, n.attr.gid, n.attr.mode) { return Err(EAGAIN); }
@@ -812,7 +814,7 @@ impl InodeOps for MemFs {
         Ok(a)
     }
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
-        let s = self.st.lock();
+        let s = self.st.lock_keyed(&ST);
         let d = s.dir(dir)?;
         if cookie == 0 && !sink.push(b".", dir, DirKind::Dir, 1, None) { return Ok(()); }
         if cookie <= 1 && !sink.push(b"..", Ino(s.nodes.get(&dir.0).map_or(dir.0, |n| n.parent)), DirKind::Dir, FIRST_SEQ, None) { return Ok(()); }
@@ -830,7 +832,7 @@ impl InodeOps for MemFs {
         Ok(())
     }
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
-        let s = self.st.lock();
+        let s = self.st.lock_keyed(&ST);
         let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
         if n.attr.kind() != S_IFLNK { return Err(EINVAL); }
         out.extend_from_slice(&n.link);
@@ -851,7 +853,7 @@ impl InodeOps for MemFs {
     fn link_x(&self, ino: Ino, dir: Ino, name: &[u8], _cx: &Cx) -> R<(Entry, PostAttrs)> {
         self.rw()?;
         check_name(name)?;
-        let mut s = self.st.lock();
+        let mut s = self.st.lock_keyed(&ST);
         if s.dir(dir)?.names.contains_key(name) { return Err(EEXIST); }
         s.room_ispace(DENT_COST + name.len() as u64)?;
         let t = now();
@@ -871,7 +873,7 @@ impl InodeOps for MemFs {
     fn unlink_x(&self, dir: Ino, name: &[u8], rmdir: bool, _cx: &Cx) -> R<PostAttrs> {
         self.rw()?;
         let (key, pa) = {
-            let mut s = self.st.lock();
+            let mut s = self.st.lock_keyed(&ST);
             let (_, ino) = *s.dir(dir)?.names.get(name).ok_or(ENOENT)?;
             let tgt = &s.nodes[&ino];
             let is_dir = tgt.dir.is_some();
@@ -903,7 +905,7 @@ impl InodeOps for MemFs {
         let mut freed: Option<u64> = None;
         let mut pa = PostAttrs::NONE;
         {
-            let mut s = self.st.lock();
+            let mut s = self.st.lock_keyed(&ST);
             let (_, src) = *s.dir(od)?.names.get(on).ok_or(ENOENT)?;
             s.dir(nd)?;
             let dst = s.nodes[&nd.0].dir.as_ref().unwrap().names.get(nn).map(|x| x.1);
@@ -961,7 +963,7 @@ impl InodeOps for MemFs {
         Ok(pa)
     }
     fn xattr_get(&self, ino: Ino, ns: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> {
-        let s = self.st.lock();
+        let s = self.st.lock_keyed(&ST);
         let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
         let v = n.xattrs.get(&(ns_idx(ns), name.to_vec())).ok_or(ENODATA)?;
         out.extend_from_slice(v);
@@ -981,7 +983,7 @@ impl InodeOps for MemFs {
         let access = ns == XattrNs::System && name == b"posix_acl_access";
         let acl = if access || (ns == XattrNs::System && name == b"posix_acl_default") { Some(xattr::acl_validate(v).map_err(|_| EINVAL)?) } else { None };
         let flags = if acl.is_some() { 0 } else { flags };
-        let mut s = self.st.lock();
+        let mut s = self.st.lock_keyed(&ST);
         let n = s.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
         if !seen.same(n.attr.uid, n.attr.gid, n.attr.mode) { return Err(EAGAIN); }
         let key = (ns_idx(ns), name.to_vec());
@@ -1015,7 +1017,7 @@ impl InodeOps for MemFs {
         Ok(())
     }
     fn xattr_list(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
-        let s = self.st.lock();
+        let s = self.st.lock_keyed(&ST);
         let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
         for ((ns, name), _) in n.xattrs.iter() {
             out.extend_from_slice(ns_prefix(*ns));
@@ -1032,7 +1034,7 @@ impl InodeOps for MemFs {
 impl FileOps for MemFs {
     fn open_plain(&self, ino: Ino, _flags: u32, _gen: u32) -> Option<R<(Fh, OpenFlags)>> { Some(self.open(ino, 0, &Cx::default())) }
     fn open(&self, ino: Ino, _flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
-        let mut s = self.st.lock();
+        let mut s = self.st.lock_keyed(&ST);
         let n = s.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
         n.opens += 1;
         Ok((Fh(1), OpenFlags(0)))
@@ -1040,7 +1042,7 @@ impl FileOps for MemFs {
     fn release(&self, ino: Ino, fh: Fh) {
         if fh.0 == 0 { return; }
         let key = {
-            let mut s = self.st.lock();
+            let mut s = self.st.lock_keyed(&ST);
             if let Some(n) = s.nodes.get_mut(&ino.0) { n.opens = n.opens.saturating_sub(1); }
             s.reap(ino.0)
         };
@@ -1069,7 +1071,7 @@ impl FileOps for MemFs {
         let io = self.io_of(ino)?;
         let _io = io.write();
         {
-            let mut s = self.st.lock();
+            let mut s = self.st.lock_keyed(&ST);
             s.charge_all(ino.0, off / PG, (end - 1) / PG)?;
             let n = s.nodes.get_mut(&ino.0).unwrap();
             let t = now();
@@ -1081,7 +1083,7 @@ impl FileOps for MemFs {
     }
     fn seek_data_hole(&self, ino: Ino, _fh: Fh, off: u64, whence: u32, size: u64, _cx: &Cx) -> R<u64> {
         if off >= size { return Err(ENXIO); }
-        let s = self.st.lock();
+        let s = self.st.lock_keyed(&ST);
         let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
         let pg = off / PG;
         if whence == 3 {
@@ -1101,7 +1103,7 @@ impl AddressSpaceOps for MemFs {
     /// charged cost nothing more). A shared-mapping store goes through [`FastFs::page_mkwrite`].
     fn write_begin(&self, ino: Ino, off: u64, len: u64, _cx: &Cx) -> R<()> {
         if len == 0 { return Ok(()); }
-        let mut s = self.st.lock();
+        let mut s = self.st.lock_keyed(&ST);
         s.charge_all(ino.0, off / PG, (off + len - 1) / PG)
     }
     /// A cache miss: holes and never-written pages read as zeros (the caller zero-fills).
@@ -1133,7 +1135,7 @@ fn finalize(m: &Mnt) {
     fscore::serve::unregister(m.port);
     vfs_server::close_doors(m.port);
     m.serve.shutdown();
-    let keys: Vec<u64> = { let s = m.fs.st.lock(); s.nodes.iter().filter(|(_, n)| n.attr.kind() == S_IFREG).map(|(i, _)| *i).collect() };
+    let keys: Vec<u64> = { let s = m.fs.st.lock_keyed(&ST); s.nodes.iter().filter(|(_, n)| n.attr.kind() == S_IFREG).map(|(i, _)| *i).collect() };
     m.fs.drop_keys(&keys);
     port::close(m.port);
     vfs_server::mnt::sb_put(m.sb); // the shared superblock registry entry (frees its anonymous device)
@@ -1193,7 +1195,7 @@ pub fn anon_prefix() -> Option<&'static str> {
 
 /// Files alive in the anonymous-file instance (for /proc/kobjcount): every node but its root.
 pub fn anon_live() -> usize {
-    match find_mnt(ANON_PREFIX) { Some(m) => m.fs.st.lock().nodes.len().saturating_sub(1), None => 0 }
+    match find_mnt(ANON_PREFIX) { Some(m) => m.fs.st.lock_keyed(&ST).nodes.len().saturating_sub(1), None => 0 }
 }
 
 /// A fresh memfs on a hidden superblock root (`vfs::mnt::sb_create`): the caller exposes `sb_root` with
@@ -1211,7 +1213,7 @@ pub fn seed_dirs(sb: u32, dirs: &[(&[u8], u32)]) -> R<()> {
     for (path, mode) in dirs {
         let comps = dev_comps(path);
         let Some((last, parents)) = comps.split_last() else { continue };
-        let dir = { let s = m.fs.st.lock(); dev_walk(&s, parents).ok_or(ENOENT)?.1 };
+        let dir = { let s = m.fs.st.lock_keyed(&ST); dev_walk(&s, parents).ok_or(ENOENT)?.1 };
         m.fs.create_x(Ino(dir), last, NewNode::Dir, *mode, &Cx::root())?;
     }
     m.serve.bump_ns_gen();
@@ -1400,7 +1402,7 @@ impl fscore::fast::FastFs for MemFast {
         let m = mnt_by_port(port)?;
         if !m.fs.anon.load(Ordering::Relaxed) { return None; }
         let ino = match m.serve.file(file_id) { Some((ino, false)) => ino, _ => return None };
-        let g = m.fs.st.lock();
+        let g = m.fs.st.lock_keyed(&ST);
         let r = g.nodes.get(&ino).map(|n| n.seals);
         r
     }
@@ -1411,7 +1413,7 @@ impl fscore::fast::FastFs for MemFast {
         if bits & !SEAL_KNOWN != 0 { return -22; }
         let io = match m.fs.io_of(Ino(ino)) { Ok(i) => i, Err(_) => return -9 };
         let _io = io.write(); // no write or truncate in flight while the seal lands
-        let mut s = m.fs.st.lock();
+        let mut s = m.fs.st.lock_keyed(&ST);
         let Some(n) = s.nodes.get_mut(&ino) else { return -9 };
         if n.seals & SEAL_SEAL != 0 { return -1; }
         // Linux: sealing an executable file's execute bits seals its contents too (W^X).
@@ -1424,7 +1426,7 @@ impl fscore::fast::FastFs for MemFast {
         if !shared_write { return false; }
         let Some(m) = mnt_by_port(port) else { return false };
         let ino = match m.serve.file(file_id) { Some((ino, false)) => ino, _ => return false };
-        let g = m.fs.st.lock();
+        let g = m.fs.st.lock_keyed(&ST);
         let r = g.nodes.get(&ino).map_or(false, |n| n.seals & (SEAL_WRITE | SEAL_FUTURE_WRITE) != 0);
         r
     }
@@ -1432,7 +1434,7 @@ impl fscore::fast::FastFs for MemFast {
         let m = mnt_by_port(port)?;
         if !m.fs.anon.load(Ordering::Relaxed) { return None; }
         let ino = match m.serve.file(file_id) { Some((ino, false)) => ino, _ => return None };
-        let s = m.fs.st.lock();
+        let s = m.fs.st.lock_keyed(&ST);
         let n = s.nodes.get(&ino)?;
         let mut b = [0u8; 32];
         let l = n.mname.len().min(32);
@@ -1445,18 +1447,18 @@ impl fscore::fast::FastFs for MemFast {
     fn set_memfd_name(&self, port: u32, file_id: u64, name: &[u8], seals: u32) {
         let Some(m) = mnt_by_port(port).filter(|m| m.fs.anon.load(Ordering::Relaxed)) else { return };
         let ino = match m.serve.file(file_id) { Some((ino, false)) => ino, _ => return };
-        let mut g = m.fs.st.lock();
+        let mut g = m.fs.st.lock_keyed(&ST);
         if let Some(n) = g.nodes.get_mut(&ino).filter(|n| n.seals == 0 && n.attr.size == 0) {
             n.mname = name[..name.len().min(32)].to_vec();
             n.seals = seals;
         }
     }
     fn pin(&self, port: u32, ino: u64) {
-        if let Some(m) = mnt_by_port(port) { if let Some(n) = m.fs.st.lock().nodes.get_mut(&ino) { n.pins += 1; } }
+        if let Some(m) = mnt_by_port(port) { if let Some(n) = m.fs.st.lock_keyed(&ST).nodes.get_mut(&ino) { n.pins += 1; } }
     }
     fn unpin(&self, port: u32, ino: u64) {
         let Some(m) = mnt_by_port(port) else { return };
-        let key = { let mut s = m.fs.st.lock(); if let Some(n) = s.nodes.get_mut(&ino) { n.pins = n.pins.saturating_sub(1); } s.reap(ino) };
+        let key = { let mut s = m.fs.st.lock_keyed(&ST); if let Some(n) = s.nodes.get_mut(&ino) { n.pins = n.pins.saturating_sub(1); } s.reap(ino) };
         if let Some(k) = key { m.fs.drop_keys(&[k]); }
         reap_detached();
     }
@@ -1487,7 +1489,7 @@ fn dev_mknod(path: &[u8], k: vfs_server::devtmpfs::K<'_>, rdev: u64, mode: u32, 
     let comps = dev_comps(path);
     let Some((last, parents)) = comps.split_last() else { return 0 };
     let fs = &m.fs;
-    let mut s = fs.st.lock();
+    let mut s = fs.st.lock_keyed(&ST);
     let mut cur = 1u64;
     for c in parents {
         let found = s.nodes.get(&cur).and_then(|n| n.dir.as_ref()).and_then(|d| d.names.get(*c).map(|x| x.1));
@@ -1536,7 +1538,7 @@ fn dev_remove(path: &[u8], is_blk: bool, rdev: u64) -> bool {
     let mut keys: Vec<u64> = Vec::new();
     let done;
     {
-        let mut s = m.fs.st.lock();
+        let mut s = m.fs.st.lock_keyed(&ST);
         let Some((parent, ino)) = dev_walk(&s, &comps) else { return false };
         let n = &s.nodes[&ino];
         let want = if is_blk { S_IFBLK } else { S_IFCHR };

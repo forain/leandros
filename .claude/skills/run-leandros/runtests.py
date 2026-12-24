@@ -2971,6 +2971,7 @@ BY_HAND = {
     "f2fslxmeasure": "a measurement without a verdict on speed, up to 100 minutes; run it before the default of f2fs.lxcp changes",
     "f2fslxage": "f2fslxmeasure with an hour of ageing",
     "sshfs": "installs sshfs from the package server, so it needs the network",
+    "lockdep": "boots with lockdep=1 and plants faults for the lock checker; run it after a change to the checker",
 }
 # main() gives these an option that `regress` has as well, so there their commands are enough.
 SAME_BOOT = {"oomsig", "procseq", "ckbuf", "mntgrow", "vdec", "v4l2comp"}

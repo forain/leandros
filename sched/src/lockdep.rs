@@ -344,7 +344,8 @@ pub fn render(s: &mut impl core::fmt::Write) {
         if let Some((_, _, _, site)) = CORE.class_at(i) {
             match by_site.binary_search_by_key(&site, |e| e.0) {
                 Ok(j) => by_site[j].1 += 1,
-                Err(j) => by_site.insert(j, (site, 1)),
+                // Without memory the list is shorter: reading the report must not stop the kernel.
+                Err(j) => if by_site.try_reserve(1).is_ok() { by_site.insert(j, (site, 1)) },
             }
         }
     }

@@ -11,6 +11,9 @@ use spin::Mutex;
 
 use super::real;
 
+/// Kind for the lock checker: one per layer otherwise.
+static TK: spin::held::LockKey = spin::held::LockKey("overlay layer inode table");
+
 const O_ACCMODE: u32 = 3;
 const O_CREAT: u32 = 0o100;
 const O_EXCL: u32 = 0o200;
@@ -118,10 +121,10 @@ impl VfsFs {
     pub fn ino_of(&self, path: &[u8]) -> R<Ino> { Ok(self.entry(path)?.ino) }
 
     fn path(&self, ino: Ino) -> R<Vec<u8>> { self.bound(ino).map(|b| b.0) }
-    fn bound(&self, ino: Ino) -> R<(Vec<u8>, u32)> { self.t.lock().by_ino.get(&ino.0).cloned().ok_or(ESTALE) }
+    fn bound(&self, ino: Ino) -> R<(Vec<u8>, u32)> { self.t.lock_keyed(&TK).by_ino.get(&ino.0).cloned().ok_or(ESTALE) }
 
     fn forget(&self, path: &[u8]) {
-        let mut t = self.t.lock();
+        let mut t = self.t.lock_keyed(&TK);
         let kids: Vec<Vec<u8>> = t.by_path.range(path.to_vec()..).take_while(|(k, _)| k.starts_with(path))
             .filter(|(k, _)| k.len() == path.len() || k[path.len()] == b'/').map(|(k, _)| k.clone()).collect();
         for k in kids { if let Some(i) = t.by_path.remove(&k) { t.by_ino.remove(&i); } }
@@ -129,7 +132,7 @@ impl VfsFs {
 
     fn moved(&self, from: &[u8], to: &[u8]) {
         self.forget(to);
-        let mut t = self.t.lock();
+        let mut t = self.t.lock_keyed(&TK);
         let kids: Vec<(Vec<u8>, u64)> = t.by_path.range(from.to_vec()..).take_while(|(k, _)| k.starts_with(from))
             .filter(|(k, _)| k.len() == from.len() || k[from.len()] == b'/').map(|(k, v)| (k.clone(), *v)).collect();
         for (k, i) in kids {
@@ -168,7 +171,7 @@ impl VfsFs {
 
     fn entry(&self, path: &[u8]) -> R<Entry> {
         let s = self.st(path)?;
-        let (ino, gen) = self.t.lock().bind(path, s.dev, s.ino);
+        let (ino, gen) = self.t.lock_keyed(&TK).bind(path, s.dev, s.ino);
         Ok(Entry { ino: Ino(ino), gen: Gen(gen), attr: attr_of(&s, gen), entry_ttl_ns: 0, attr_ttl_ns: 0 })
     }
 
@@ -237,7 +240,7 @@ impl SuperOps for VfsFs {
     fn trait_mutations(&self) -> bool { true }
     /// The names of one file have an inode each here; all show the same.
     fn stat_ino(&self, ino: Ino) -> u64 {
-        match self.path(ino).and_then(|p| self.st(&p)) { Ok(s) if s.nlink > 1 => self.t.lock().num(s.dev, s.ino), _ => ino.0 }
+        match self.path(ino).and_then(|p| self.st(&p)) { Ok(s) if s.nlink > 1 => self.t.lock_keyed(&TK).num(s.dev, s.ino), _ => ino.0 }
     }
 }
 
@@ -293,7 +296,7 @@ impl InodeOps for VfsFs {
             full.truncate(dirlen);
             full.try_reserve(name.len()).map_err(|_| ENOMEM)?;
             full.extend_from_slice(name);
-            let ino = { let mut t = self.t.lock(); match t.by_path.get(&full) { Some(&i) => i, None => t.num(dev, real) } };
+            let ino = { let mut t = self.t.lock_keyed(&TK); match t.by_path.get(&full) { Some(&i) => i, None => t.num(dev, real) } };
             if !sink.push(name, Ino(ino), kind, i as u64 + 1, None) { break; }
         }
         Ok(())
