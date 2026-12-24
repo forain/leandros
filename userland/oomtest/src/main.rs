@@ -2168,7 +2168,7 @@ fn case_failinj() -> u32 {
 
 /// oomtest openbench: ns per call of open+close, fstat and stat of a cached file on the root mount, from 1 process and from one
 /// process per CPU (each with a file of its own; the mount's shared state is what they share). Median of 9 rounds of 200 ms.
-/// Timing only (perfhost.sh), no verdict.
+/// Timing only (fleet perf), no verdict.
 fn case_openbench() {
     use std::os::unix::fs::MetadataExt;
     let cpus = thread::available_parallelism().map_or(1, |n| n.get());

@@ -118,7 +118,7 @@ build_one() { # build_one <name>: 0 = staged; any failure returns 1 after saying
     # kvm: the kapi_kvm_* exports exist only in a kernel built with CONFIG_KVM=m (feature mod-kvm); against any other
     # kernel the module can be compiled (checked above) but not linked.
     if [[ "$dash" == "kvm" ]] && ! grep -q 'kapi_kvm_register' "$OUT/ksyms-${variants[0]}.ld"; then
-        echo "kmod-build: $name ($arch) compiled; link skipped: this kernel has no KVM=m exports (RG_KCFG=kvmmod builds them)"; return 0
+        echo "kmod-build: $name ($arch) compiled; link skipped: this kernel has no KVM=m exports (fleet run --kcfg kvmmod builds them)"; return 0
     fi
     local xp=() xa
     for xa in ${extra_ar[@]+"${extra_ar[@]}"}; do xp+=(--extra-archive "$xa"); done

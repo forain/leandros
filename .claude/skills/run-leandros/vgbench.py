@@ -2,7 +2,7 @@
 """vgbench.py A_TREE B_TREE [--boots 4] [--warmup 1] [--runs 3] [--iters 20000] [--out DIR] [--labels A B]
 
 Interleaved A/B perf gate for the DRM/virtio-gpu path (modsplit-vg.md). A_TREE and B_TREE are built
-checkouts (each holding the x86_64 images, e.g. a farm tree /data/lrf-rw/rw-<sha8>-x86_64, or the same
+checkouts (each holding the x86_64 images, e.g. a worktree, or the same
 tree twice for a null A/A run). Boots alternate A B A B ...; each boot (virgl, x86_64 KVM) runs
 `drmsmoke --bench ITERS` RUNS times and keeps the per-metric median of the runs. Per metric the table shows
 the median over boots for each side and the delta (B/A - 1) in percent; the spread column is

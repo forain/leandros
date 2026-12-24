@@ -144,8 +144,8 @@ do_install() {
     local t; t=$(mktemp)
     if [[ -n "$BOOT_GUID" ]]; then sed "s/boot():/guid($BOOT_GUID):/g" "$CONF_SRC" > "$t"; else cp "$CONF_SRC" "$t"; fi
     # Second entry "LeandrOS (previous)": the same entry on kernel.good.elf /
-    # initrd.good.gz (amdwindow.sh start copies the old kernel there before it
-    # overwrites kernel.elf). A 3 s menu makes it selectable.
+    # initrd.good.gz (copy the old kernel there before
+    # overwriting kernel.elf). A 3 s menu makes it selectable.
     python3 -I - "$t" <<'PY'
 import re, sys
 p = sys.argv[1]
