@@ -39,6 +39,7 @@ use transport::{Fail, Wait};
 pub(crate) const ENOTCONN: i32 = -107;
 
 /// Credentials a request is sent with.
+#[derive(Clone, Copy)]
 pub struct Cr { pub uid: u32, pub gid: u32, pub pid: u32 }
 
 /// A request without its answer. `held`: nodes (0: none) that stay held for a `Left` one until the answer is there.

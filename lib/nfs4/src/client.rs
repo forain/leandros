@@ -52,9 +52,11 @@ pub struct Stats { pub calls: AtomicU64, pub resent: AtomicU64, pub connects: At
 /// One request. It owns its bytes until a reply came, so it can be sent again on another connection by anyone.
 struct Call { xid: u32, sgen: u64, seq: u32, sid: [u8; 16], req: Vec<u8>, m: Mutex<CallSt>, ev: Event, kind: Kind }
 /// What an answer that nobody waits for any more has done.
-enum Kind { Plain, Open(Cred), Lock(Arc<Locks>, Arc<Open>) }
+enum Kind { Plain, Open(Cred), Lock(Arc<Locks>, Arc<Open>),
+    /// It changes the data of this file: see [`Client::settled`].
+    Data(FileHandle) }
 #[derive(Clone, Copy)]
-pub(crate) enum Late<'a> { Open, Lock(&'a Arc<Locks>, &'a Arc<Open>) }
+pub(crate) enum Late<'a> { Open, Lock(&'a Arc<Locks>, &'a Arc<Open>), Data(&'a FileHandle) }
 impl Drop for Call {
     /// Now nobody can send it again.
     fn drop(&mut self) { if let (Kind::Lock(l, _), true) = (&self.kind, self.m.get_mut().orphan) { l.late.fetch_sub(1, Ordering::AcqRel); } }
@@ -637,7 +639,7 @@ impl Client {
             Ok(r) => r,
             Err(e) => { self.release(i, sgen, false); return Once::Done(Err(e)); }
         };
-        let call = Arc::new(Call { xid, sgen, seq, sid, req, m: Mutex::new(buf), ev: Event::new(), kind: match late { None => Kind::Plain, Some(Late::Open) => Kind::Open(*cred), Some(Late::Lock(l, o)) => Kind::Lock(l.clone(), o.clone()) } });
+        let call = Arc::new(Call { xid, sgen, seq, sid, req, m: Mutex::new(buf), ev: Event::new(), kind: match late { None => Kind::Plain, Some(Late::Open) => Kind::Open(*cred), Some(Late::Lock(l, o)) => Kind::Lock(l.clone(), o.clone()), Some(Late::Data(f)) => Kind::Data(*f) } });
         { let mut s = self.st.lock(); if s.sgen != sgen { return Once::Again; } s.calls[i] = Some(call.clone()); }
         self.stats.calls.fetch_add(1, Ordering::Relaxed);
         let mut back = 100 * MS;
@@ -680,6 +682,20 @@ impl Client {
         if ours { signal(&*self.env, &self.work); }
     }
 
+    /// Wait until no change of the data of `fh` whose caller has left ([`orphan`](Self::orphan)) can be sent again: it would undo a
+    /// newer one that is sent now. The new one's caller waits as for its own request.
+    pub(crate) fn settled(&self, fh: &FileHandle) -> Res<()> {
+        let end = match self.cfg.soft { Some(n) => self.env.now_ns().saturating_add(self.cfg.timeo_ns.saturating_mul(n as u64 + 1)), None => u64::MAX };
+        loop {
+            let seen = self.chg.seq();
+            if !self.st.lock().calls.iter().flatten().any(|c| matches!(&c.kind, Kind::Data(f) if f == fh) && c.m.lock().orphan) { return Ok(()); }
+            self.give_up(Who::User)?;
+            let now = self.env.now_ns();
+            if now >= end { return Err(Error::Os(ETIMEDOUT)); }
+            self.env.wait(&self.chg, seen, end.min(now + SEC));
+        }
+    }
+
     /// Run a COMPOUND until the server has an answer other than "later" or "no such session".
     pub(crate) fn run_as<T>(&self, who: Who, cred: &Cred, sh: Shape, late: Option<Late>, build: &dyn Fn(&mut Ops), parse: &dyn Fn(&mut Rd) -> Res<T>) -> Res<T> {
         let end = match self.cfg.soft { Some(n) if who == Who::User => self.env.now_ns().saturating_add(self.cfg.timeo_ns.saturating_mul(n as u64 + 1)), _ => u64::MAX };
@@ -706,13 +722,20 @@ impl Client {
 
     /// Like `run` for a request that names open files (one or two): if the server lost an open, it is regained and the request repeated.
     pub fn run_open<T>(&self, os: &[&Open], sh: Shape, build: &dyn Fn(&mut Ops, &[Stateid; 2]), parse: &dyn Fn(&mut Rd) -> Res<T>) -> Res<T> {
+        self.run_open_as(os, sh, None, build, parse)
+    }
+    /// [`run_open`](Self::run_open) of a request that changes the data of `os[0]`. The caller has [`settled`](Self::settled) before.
+    pub(crate) fn run_data<T>(&self, os: &[&Open], sh: Shape, build: &dyn Fn(&mut Ops, &[Stateid; 2]), parse: &dyn Fn(&mut Rd) -> Res<T>) -> Res<T> {
+        self.run_open_as(os, sh, Some(Late::Data(&os[0].fh)), build, parse)
+    }
+    fn run_open_as<T>(&self, os: &[&Open], sh: Shape, late: Option<Late>, build: &dyn Fn(&mut Ops, &[Stateid; 2]), parse: &dyn Fn(&mut Rd) -> Res<T>) -> Res<T> {
         let mut tries = 0;
         let end = match self.cfg.soft { Some(n) => self.env.now_ns().saturating_add(self.cfg.timeo_ns.saturating_mul(n as u64 + 1)), None => u64::MAX };
         loop {
             // The stateids must be those of the session the request finally runs in, so they are read while building.
             let used = [AtomicU32::new(0), AtomicU32::new(0)];
             for (o, u) in os.iter().zip(&used) { u.store(o.get()?.1, Ordering::Relaxed); }
-            let r = self.run(&os[0].cred, sh, &|b| {
+            let r = self.run_as(Who::User, &os[0].cred, sh, late, &|b| {
                 let mut sids = [Stateid::ANON; 2];
                 for (i, o) in os.iter().take(2).enumerate() {
                     let m = o.m.lock();
@@ -900,7 +923,7 @@ impl Client {
                 Some(Ok(())) => match self.settle(i, &c, &reply) {
                     None => { let mut m = c.m.lock(); m.reply = reply; m.done = None; m.sent = 0; some = true; }
                     Some(Once::Done(Ok(mut r))) => match &c.kind {
-                        Kind::Plain => {}
+                        Kind::Plain | Kind::Data(_) => {}
                         Kind::Open(cred) => {
                             // The file was opened for a caller that is gone: close it again.
                             let o = (|| { r.op(op::PUTFH)?; let o = dec_open(&mut r)?; Ok::<_, Error>((o, r.getfh()?)) })();

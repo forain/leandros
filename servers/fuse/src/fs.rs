@@ -462,9 +462,10 @@ impl FuseFs {
         Ok(r)
     }
     pub(crate) fn max_io(&self) -> usize { (self.init().max_write as usize).clamp(4096, 1 << 20) }
-    /// One WRITE request of a write(2).
+    /// One WRITE request of a write(2) past the page cache. Nothing waits for it: on such a file a READ may be what lets the daemon
+    /// answer it.
     pub(crate) fn wr(&self, ino: Ino, fh: Fh, off: u64, data: &[u8], cr: &Cr) -> R<usize> {
-        self.late_wait(ino, off, off.saturating_add(data.len() as u64), &kenv::fatal)?;
+        self.after_writes(ino, off, off.saturating_add(data.len() as u64))?;
         let mut wi = [0u8; 40];
         p64(&mut wi, 0, fh.0); p64(&mut wi, 8, off); p32(&mut wi, 16, data.len() as u32);
         let r = self.call(WRITE, ino.0, cr, &[&wi, data])?;
@@ -794,6 +795,7 @@ impl FuseFs {
         let mut _g = if atomic && self.wb_on() { Some(self.gate(ino)?) } else { None };
         // Dirty pages reach the daemon before an O_TRUNC open empties the file under them.
         if !isdir && flags & O_TRUNC != 0 { self.flush_first(ino)?; }
+        let mut _w = if _g.is_some() { Some(self.no_writes(ino)?) } else { None };
         let noop = { let s = self.st.lock(); if isdir { s.no_opendir } else { s.no_open } };
         let (fh, fl) = if noop { (0, 0) } else {
             let mut of = if isdir { 0 } else { flags & (O_ACCMODE | O_APPEND) };
@@ -812,14 +814,15 @@ impl FuseFs {
         };
         let since = if isdir { 0 } else { self.pc.maps.get(ino).err.sample() };
         self.st.lock().handles.entry((ino.0, fh)).or_default().push(Hd { uid: cx.fsuid, gid: cx.fsgid, pid: Self::pid_of(cx), dir: isdir, noop, oflags: fl, wr: !isdir && flags & O_ACCMODE != 0, since });
-        // Linux fuse_finish_open: an open without KEEP_CACHE drops the cached pages (dirty ones are
-        // written first); an atomic O_TRUNC open leaves an empty file.
-        if !isdir && !noop && fl & 3 == 0 { self.pc_drop_all(ino); }
+        // Linux fuse_finish_open: an atomic O_TRUNC open leaves an empty file, one without KEEP_CACHE drops the cached pages
+        // (dirty ones are written first: not those that the truncate cut off).
         if atomic {
             // The file is open already, so a signal does not end it here: the size is asked for again anyway.
             if _g.is_none() { _g = self.gate(ino).ok(); }
             self.pc_truncated(ino, 0);
+            _w = None;
         }
+        if !isdir && !noop && fl & 3 == 0 { self.pc_drop_all(ino); }
         Ok((Fh(fh), open_flags(fl, self.init().flags2 & px::F2_DIRECT_IO_ALLOW_MMAP != 0)))
     }
 
@@ -973,7 +976,10 @@ impl FileOps for FuseFs {
         if mode & !(KEEP_SIZE | PUNCH_HOLE | ZERO_RANGE) != 0 || self.no_falloc.load(Relaxed) { return Err(EOPNOTSUPP); }
         let mut b = [0u8; 32];
         p64(&mut b, 0, fh.0); p64(&mut b, 8, off); p64(&mut b, 16, len); p32(&mut b, 24, mode);
+        // A store through a mapping that is written back before the answer may reach the daemon after the hole, as on Linux, which
+        // stops write-back only for a truncate.
         self.flush_first(ino)?;
+        self.after_writes(ino, off, off.saturating_add(len))?;
         if let Err(e) = self.call(FALLOCATE, ino.0, &Self::cr(cx), &[&b]) {
             if e != ENOSYS { return Err(e); }
             self.no_falloc.store(true, Relaxed);
@@ -1035,6 +1041,7 @@ impl FileOps for FuseFs {
         self.flush_first(s)?;
         self.flush_first(d)?;
         let len = len.min(u32::MAX as u64 & !0xfff);
+        for (i, o) in [(s, so), (d, doff)] { self.after_writes(i, o, o.saturating_add(len))?; }
         let mut b = [0u8; 56];
         p64(&mut b, 0, sfh.0); p64(&mut b, 8, so); p64(&mut b, 16, d.0); p64(&mut b, 24, dfh.0); p64(&mut b, 32, doff); p64(&mut b, 40, len);
         match self.call2(COPY_FILE_RANGE, s.0, d, &Self::cr(cx), &[&b]) {
@@ -1106,6 +1113,8 @@ impl FuseFs {
         // could drop a page that a mapping had dirtied after the file grew again.
         let _g = if sa.mask & sa::SIZE != 0 { Some(self.gate(ino)?) } else { None };
         self.flush_first(ino)?;
+        // (Linux: `fuse_set_nowrite`)
+        let _w = if sa.mask & sa::SIZE != 0 { Some(self.no_writes(ino)?) } else { None };
         let mut b = [0u8; 88];
         let mut v = 0u32;
         if let Some(h) = fh { v |= 64; p64(&mut b, 8, h.0); }

@@ -313,6 +313,9 @@ pub trait AddressSpaceOps {
     fn write_end(&self, _ino: Ino, _off: u64, _reserved: u64, _done: u64) {}
     /// `WritePolicy::Through`.
     fn write_through(&self, _ino: Ino, _off: u64, _src: &[u8]) -> R<usize> { Err(EOPNOTSUPP) }
+    /// The cached pages have the bytes of the last [`write_through`](Self::write_through) now. Until then a write-back of them would
+    /// send what was there before.
+    fn written_through(&self) {}
     /// `WritePolicy::Back`. May stop at the first page that fails: the caller then writes each page by itself.
     fn writepages(&self, _ino: Ino, _pages: &[DirtyPage]) -> R<()> { Err(EOPNOTSUPP) }
     /// Asked after a `writepages` of several pages failed: can it be for one of them, so that the others are worth a try of their own?

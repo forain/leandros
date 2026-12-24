@@ -514,8 +514,21 @@ pub(super) fn flush_for_display(phys: u64, len: u64) {
         }
         core::arch::asm!("mfence", options(nostack, preserves_flags));
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    { let _ = (phys, len); }
+    // The fake device on aarch64: a write-combined user mapping does not see the caches there, and a dirty line of the
+    // kernel's zeroing, written back later, would land on what was stored through it.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ctr: usize;
+        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+        let line = 4usize << ((ctr >> 16) & 0xF);
+        let va = crate::kenv::mm::phys_to_virt(phys as usize);
+        let mut p = va & !(line - 1);
+        while p < va + len as usize {
+            core::arch::asm!("dc civac, {}", in(reg) p, options(nostack, preserves_flags));
+            p += line;
+        }
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
 }
 
 /// Program plane 1A and arm the flip (PLANE_SURF last: it latches the rest at
@@ -1282,13 +1295,13 @@ pub(super) fn init(d: &Device, env: &BootEnv) {
     for i in 0..WM_LEVELS { ORIG_WM[i].store(m.r(preg(PLANE_WM_1_A) + 4 * i as u32), Ordering::Relaxed); }
     ORIG_WM[8].store(m.r(preg(PLANE_WM_TRANS_1_A)), Ordering::Relaxed);
     let (mut mw, mut mh) = (w, h);
-    ddb_setup(m, w);
+    // A fake device without a firmware framebuffer (aarch64 QEMU has no GOP) still gets a pipe A mode,
+    // so the hardware cursor is visible and the DDB plan can be checked there as on x86_64.
+    if d.fake && (mw == 0 || mh == 0) { mw = 1920; mh = 1080; }
+    ddb_setup(m, mw);
     if !d.fake {
         if let Some((nw, nh)) = native_setup(m, w, h) { mw = nw; mh = nh; }
     }
-    // A fake device without a firmware framebuffer (aarch64 QEMU has no GOP) still gets a pipe A mode,
-    // so the hardware cursor is visible and its DDB can be checked there as on x86_64.
-    if d.fake && (mw == 0 || mh == 0) { mw = 1920; mh = 1080; }
     MODE_W.store(mw, Ordering::Release);
     MODE_H.store(mh, Ordering::Release);
     for (i, k) in ["i915.kmsdump", "i915.kmsdump2"].iter().enumerate() {

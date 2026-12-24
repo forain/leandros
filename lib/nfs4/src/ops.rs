@@ -195,7 +195,7 @@ impl Client {
     }
 
     /// Write at most `wsize` bytes. `sync`: on stable storage before the reply.
-    pub fn write(&self, o: &Open, off: u64, data: &[u8], sync: bool) -> Res<Written> { self.write_run(o, &[(off, data)], 0, self.limits().wsize as usize, sync) }
+    pub fn write(&self, o: &Open, off: u64, data: &[u8], sync: bool) -> Res<Written> { self.settled(&o.fh)?; self.write_run(o, &[(off, data)], 0, self.limits().wsize as usize, sync) }
 
     /// One WRITE of the bytes from `parts[0]` + `skip` on, as far as the parts follow each other, at most `max`.
     fn write_run(&self, o: &Open, parts: &[(u64, &[u8])], skip: usize, max: usize, sync: bool) -> Res<Written> {
@@ -206,7 +206,7 @@ impl Client {
             len += w[1].1.len();
         }
         let len = len.min(max);
-        self.run_open(&[o], Shape { send: len, ..Shape::ONCE }, &|b, s| {
+        self.run_data(&[o], Shape { send: len, ..Shape::ONCE }, &|b, s| {
             b.putfh(&o.fh);
             let e = b.op(op::WRITE);
             s[0].enc(e);
@@ -247,6 +247,7 @@ impl Client {
     /// Write all of `parts` (offset, data; ascending) to stable storage; the attributes afterwards. Neighbouring parts share a request,
     /// writes lost by a server restart are repeated, and without memory for a large request smaller ones are used.
     pub fn write_stable(&self, o: &Open, parts: &[(u64, &[u8])]) -> Res<Option<Attrs>> {
+        self.settled(&o.fh)?;
         let mut max = self.limits().wsize as usize;
         let total: usize = parts.iter().map(|p| p.1.len()).sum();
         let one = total <= max && parts.windows(2).all(|w| w[0].0 + w[0].1.len() as u64 == w[1].0);
@@ -274,9 +275,10 @@ impl Client {
     pub fn setattr(&self, cred: &Cred, fh: &FileHandle, open: Option<&Open>, set: &SetAttrs) -> Res<Option<Attrs>> {
         let build = |b: &mut Ops, s: &Stateid| { b.putfh(fh); let e = b.op(op::SETATTR); s.enc(e); set.enc(e); b.getattr(&attr::STAT); };
         let parse = |r: &mut Rd| { r.op(op::PUTFH)?; r.op(op::SETATTR)?; r.d.bitmap()?; Ok(some_attrs(r)) };
+        if set.size.is_some() { self.settled(fh)?; }
         match open {
-            Some(o) if set.size.is_some() => self.run_open(&[o], Shape::ONCE, &|b, s| build(b, &s[0]), &parse),
-            _ => self.run(cred, Shape::ONCE, &|b| build(b, &Stateid::ANON), &parse),
+            Some(o) if set.size.is_some() => self.run_data(&[o], Shape::ONCE, &|b, s| build(b, &s[0]), &parse),
+            _ => self.run_as(Who::User, cred, Shape::ONCE, set.size.map(|_| Late::Data(fh)), &|b| build(b, &Stateid::ANON), &parse),
         }
     }
 
@@ -319,12 +321,14 @@ impl Client {
     /// ALLOCATE, or DEALLOCATE (`punch`).
     pub fn allocate(&self, o: &Open, off: u64, len: u64, punch: bool) -> Res<()> {
         let code = if punch { op::DEALLOCATE } else { op::ALLOCATE };
-        self.run_open(&[o], Shape::ONCE, &|b, s| { b.putfh(&o.fh); let e = b.op(code); s[0].enc(e); e.u64(off); e.u64(len); }, &|r| { r.op(op::PUTFH)?; r.op(code) })
+        self.settled(&o.fh)?;
+        self.run_data(&[o], Shape::ONCE, &|b, s| { b.putfh(&o.fh); let e = b.op(code); s[0].enc(e); e.u64(off); e.u64(len); }, &|r| { r.op(op::PUTFH)?; r.op(code) })
     }
 
     /// Share a range between two files of the server (reflink).
     pub fn clone_range(&self, src: &Open, soff: u64, dst: &Open, doff: u64, len: u64) -> Res<()> {
-        self.run_open(&[dst, src], Shape::ONCE, &|b, s| {
+        self.settled(&dst.fh)?;
+        self.run_data(&[dst, src], Shape::ONCE, &|b, s| {
             b.putfh(&src.fh);
             b.op(op::SAVEFH);
             b.putfh(&dst.fh);
@@ -337,8 +341,9 @@ impl Client {
 
     /// Copy inside the server, synchronously; the number of bytes copied, stable when this returns.
     pub fn copy(&self, src: &Open, soff: u64, dst: &Open, doff: u64, len: u64) -> Res<u64> {
+        self.settled(&dst.fh)?;
         for _ in 0..8 {
-            let (n, how, verf) = self.run_open(&[dst, src], Shape::ONCE, &|b, s| {
+            let (n, how, verf) = self.run_data(&[dst, src], Shape::ONCE, &|b, s| {
                 b.putfh(&src.fh);
                 b.op(op::SAVEFH);
                 b.putfh(&dst.fh);
