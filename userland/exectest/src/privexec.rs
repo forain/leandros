@@ -13,7 +13,9 @@
 //!  h. a set-uid image gets no ids while another process shares the caller's cwd, root and umask (clone(CLONE_FS),
 //!     Linux LSM_UNSAFE_SHARE); threads of the same process do not count, nor a context already unshared.
 //!  g. errno: exec of a directory is EACCES, of a symlink loop ELOOP, of a file open for writing ETXTBSY.
-//!  i. a link leads into a tmpfs instance and through a read-only bind mount, and their noexec / read-only flags hold.
+//!  j. a running program cannot be opened for writing or truncated: on an overlay, from its upper and its lower layer, and
+//!     the program of process 1, which may be one from the initrd.
+//!  i. a link leads into a tmpfs instance, also a relative one to a mount beside it, and through a read-only bind mount, and their noexec / read-only flags hold.
 
 use super::*;
 
@@ -591,6 +593,46 @@ unsafe fn write_to_running(p: &[u8]) -> bool {
     ok
 }
 
+// ── j. running programs elsewhere ─────────────────────────────────────────────
+
+/// The same through an overlay: the program lies in the upper layer, and in the lower one, which a write open would copy.
+unsafe fn test_overlay_running() -> c_int {
+    let (b, m) = (b"/tmp/.privexec-ovl\0", b"/tmp/.privexec-ovl/m\0");
+    let dirs: [&[u8]; 4] = [b"/tmp/.privexec-ovl/l\0", b"/tmp/.privexec-ovl/u\0", b"/tmp/.privexec-ovl/w\0", m];
+    let mut f = 0;
+    mkdir(b.as_ptr(), 0o755);
+    // A file system of its own, so that nothing is left of it.
+    if mount(b"tmpfs\0".as_ptr(), b.as_ptr(), b"tmpfs\0".as_ptr(), 0, core::ptr::null()) != 0 { rmdir(b.as_ptr()); fail_at(b"overlay_running_tmpfs\0", 1); return 1; }
+    for d in dirs { mkdir(d.as_ptr(), 0o755); }
+    let opts = b"lowerdir=/tmp/.privexec-ovl/l,upperdir=/tmp/.privexec-ovl/u,workdir=/tmp/.privexec-ovl/w\0";
+    let staged = stage_copy(b"/tmp/.privexec-ovl/l/low\0", 0o755, false);
+    if !staged || mount(b"overlay\0".as_ptr(), m.as_ptr(), b"overlay\0".as_ptr(), 0, opts.as_ptr()) != 0 {
+        f += 1; fail_at(b"overlay_running_mount\0", 1);
+    } else {
+        if !write_to_running(b"/tmp/.privexec-ovl/m/low\0") { f += 1; fail_at(b"overlay_running_lower\0", 1); }
+        let up = b"/tmp/.privexec-ovl/m/up\0";
+        if !stage_copy(up, 0o755, false) || !write_to_running(up) { f += 1; fail_at(b"overlay_running_upper\0", 1); }
+        umount(m.as_ptr());
+    }
+    umount(b.as_ptr());
+    rmdir(b.as_ptr());
+    f
+}
+
+/// Process 1 always runs. Its program is the one from the initrd, below the old root once init has changed to the disk.
+/// It is opened, never truncated or written.
+unsafe fn test_init_running() -> c_int {
+    let mut f = 0;
+    let open_errno = |p: &[u8], fl: c_int| { let fd = open(p.as_ptr(), fl); if fd >= 0 { close(fd); 0 } else { *__errno_location() } };
+    let old = b"/old_root/bin/init\0".as_slice();
+    let p = if open_errno(old, O_RDONLY) == 0 { old } else { b"/bin/init\0" };
+    for (fl, want, name) in [(O_RDONLY, 0, b"init_running_read\0".as_slice()), (O_WRONLY, ETXTBSY, b"init_running_wronly_etxtbsy\0"),
+                             (O_RDWR, ETXTBSY, b"init_running_rdwr_etxtbsy\0")] {
+        if !expect(name, Some(open_errno(p, fl)), want) { f += 1; }
+    }
+    f
+}
+
 // ── i. links into mounts ─────────────────────────────────────────────────────
 
 unsafe fn test_links_into_mounts() -> c_int {
@@ -626,6 +668,25 @@ unsafe fn test_links_into_mounts() -> c_int {
         unlink(bin.as_ptr());
         umount(m.as_ptr());
     }
+    // A relative link in a directory of /tmp that leads to a mount beside it.
+    let rel: [&[u8]; 5] = [b"/tmp/.privexec-rel\0", b"/tmp/.privexec-rel/m\0", b"/tmp/.privexec-rel/file\0", b"/tmp/.privexec-rel/dir\0", b"/tmp/.privexec-rel/m/x\0"];
+    mkdir(rel[0].as_ptr(), 0o755);
+    mkdir(rel[1].as_ptr(), 0o755);
+    for l in [rel[2], rel[3]] { unlink(l.as_ptr()); }
+    if symlink(b"m/x\0".as_ptr(), rel[2].as_ptr()) != 0 || symlink(b"./m\0".as_ptr(), rel[3].as_ptr()) != 0
+        || mount(b"tmpfs\0".as_ptr(), rel[1].as_ptr(), b"tmpfs\0".as_ptr(), 0, core::ptr::null()) != 0 {
+        f += 1; fail_at(b"relative_link_mount\0", 1);
+    } else {
+        chmod(rel[1].as_ptr(), 0o755);
+        if !stage_copy(rel[4], 0o755, false) { f += 1; fail_at(b"relative_link_stage\0", 1); }
+        for (p, name) in [(rel[2], b"relative_link_to_file_in_mount\0".as_slice()), (b"/tmp/.privexec-rel/dir/x\0", b"relative_link_to_mount\0")] {
+            if !expect(name, run_as_user(p, b"--exit0\0", nothing), 0) { f += 1; }
+        }
+        unlink(rel[4].as_ptr());
+        umount(rel[1].as_ptr());
+    }
+    for l in [rel[2], rel[3]] { unlink(l.as_ptr()); }
+    rmdir(rel[1].as_ptr()); rmdir(rel[0].as_ptr());
     // A read-only bind mount: neither a write open nor a chmod gets past it through a link.
     mkdir(src.as_ptr(), 0o755);
     let sbin = b"/tmp/.privexec-bsrc/x\0";
@@ -662,6 +723,8 @@ pub unsafe fn run_all() -> c_int {
     f += test_dup2_race();
     f += test_shared_fs();
     f += test_errnos();
+    f += test_overlay_running();
+    f += test_init_running();
     f += test_links_into_mounts();
     f
 }
