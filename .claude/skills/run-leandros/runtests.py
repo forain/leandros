@@ -142,7 +142,8 @@ Options:
                              podovl   host:podovltest.py alone (podman --storage-driver overlay, root and rootless: native mount, writes, commit, no leaks)
                              podbridge host:podbridgetest.py alone (root podman default bridge: echo, host/bridge wget, dns, 20x churn, no leaks)
                              podpause host:podpausetest.py alone (podman pause/unpause freezes and resumes a container)
-                             drm      /bin/drmsmoke + /bin/gpuprobe gl (needs --gpu virgl|venus)
+                             drm      /bin/drmsmoke
+                             gpugl    /bin/gpuprobe gl (needs --gpu virgl|venus)
                            no commands and no --suite = regress
   --list                   print the expanded command list (one per line, after --only/--skip) and exit; boots nothing
   --only FILE              keep only the commands listed in FILE (one exact command per line, `#` comments ok), after suite expansion
@@ -659,6 +660,7 @@ NIGHT_SLOW = [
                 "host:fastbuildtest.py --full",
                 "host:stepaudittest.py",
                 "host:usbunplugtest.py many",
+                "host:usbisochtest.py",  # its stream needs the host's CPUs in time, see EXCLUSIVE_HOST
 ]
 
 # The second run beside regress: suites that need a kernel command line, RAM or devices of their own (regress has one VM
@@ -694,7 +696,7 @@ REGRESS2 = [
 # both moves to regress (FULL_OWN, FULL_GUEST or FULL_HOST).
 NIGHT_FIRST = [
                 *[f"host:suitetest.py {x}" for x in (
-                    "aio", "cpuidlepoll", "cpuidleteo", "el2boot", "farun", "fuseoom", "keysel", "memfdmemfs", "memfsall", "oomfail",
+                    "aio", "cpuidlepoll", "cpuidleteo", "drm", "el2boot", "farun", "fuseoom", "keysel", "memfdmemfs", "memfsall", "oomfail",
                     "oomfloor", "oomtables", "smbus", "tasktabinj", "tmplazy", "uvc")],
                 "/bin/cgtest cpu", "/bin/exectest ptrace off", "/bin/i801test", "/bin/inotifytest force", "/bin/mmapfixrace brk",
                 "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug",
@@ -706,7 +708,7 @@ NIGHT_FIRST = [
 
 # Part of regress. FULL_OWN: suites that need boot options, RAM or devices of their own, each in its own VM.
 FULL_OWN = [f"host:suitetest.py {x}" for x in (
-    "drm", "memcg", "oomkfail", "oomkheap", "oomklog", "oomknofail", "oomkscatter", "oomkslow", "pidwrap", "sleepclocks", "socknomem", "sysfs")]
+    "memcg", "oomkfail", "oomkheap", "oomklog", "oomknofail", "oomkscatter", "oomkslow", "pidwrap", "sleepclocks", "socknomem", "sysfs")]
 FULL_GUEST = [
                 "/bin/ptytest", "/usr/libexec/leandros-sysbus seat-test", SYSBUS_CHECK, COSMICAPK_CHECK, MNT_CHECK, "/bin/mountopt",
                 "/bin/mnttest nsrun", "/bin/landlocktest", "/bin/sigtest faultvma", "/bin/scmtest udpmax",
@@ -716,7 +718,7 @@ FULL_GUEST = [
                 "/bin/sh /usr/bin/dbus-run-session -- /bin/nmtest --spawn", "/bin/sh /usr/bin/dbus-run-session -- /bin/nmtest --spawn --ro",
 ]
 FULL_HOST = [
-                "host:oldgreetdtest.py", "host:ttyhanguptest.py", "host:blkeventtest.py", "host:usbisochtest.py", "host:nmrealtest.py",
+                "host:oldgreetdtest.py", "host:ttyhanguptest.py", "host:blkeventtest.py", "host:nmrealtest.py",
                 "host:netflaptest.py",
 ]
 
@@ -1562,7 +1564,8 @@ SUITES = {
     # NONBLOCK atomic commits with a pending IN_FENCE_FD; the fake engine holds
     # every fence for i915.fake_exec_ms (lane i915infence).
     "i915infence": ["/bin/i915test infence", "/bin/i915test holds"],
-    "drm": ["/bin/drmsmoke", "/bin/gpuprobe gl"],
+    "drm": ["/bin/drmsmoke"],
+    "gpugl": ["/bin/gpuprobe gl"],
     # Per-plane formats + two-plane ADDFB2 with the test table (drm.testfmts=1: NV12/P030 LINEAR on the primary plane; lane kmsfmts).
     "drmfmts": ["/bin/drmsmoke --fmts"],
     # lane v4l2m2m: V4L2 m2m framework (stateful + stateless/request nodes of the vdec-test decoder, media controller, EXPBUF, events) + the UVC camera probe.
@@ -1698,7 +1701,7 @@ HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvm
 # (HOST_NEEDS_QEMU below: also on a Mac.) On any other
 # host (the x86_64 desktop) a suite that cannot run is a failure, never a skip.
 SKIP_ALLOWED = platform.machine() == "aarch64"
-EXCLUSIVE_HOST = {"listentagtest.py", "uartgaptest.py"}
+EXCLUSIVE_HOST = {"listentagtest.py", "uartgaptest.py", "usbisochtest.py"}
 HOST_NEEDS_GL = {"blanktest.py", "portalshottest.py", "powerctltest.py"}
 HOST_NEEDS_GICV3 = {"host:stoplocktest.py --only fiq"}   # KVM on a Pi 5 gives a guest the GICv2 of the host; the test sees it in the guest
 # One part of a test that needs something of QEMU which the builds for the Pi 5 and the Mac may lack. The x86_64 hosts have it:
@@ -2754,7 +2757,7 @@ _SPEED = "a speed test without a verdict: run it with `fleet perf`"
 _PLAIN = "also in plain memtest, which is in regress"
 BY_HAND = {
     **dict.fromkeys(("gpuq", "venustest", "venusleak", "vkwlload", "straysweep", "memguard", "guiwalk", "virgl", "audio-session", "ffaudio",
-                     "video", "clickmove", "ccterm", "bttest", "udevhot", "gpuev", "gpuevneg", "minimize", "notifpanel", "flathub",
+                     "video", "gpugl", "clickmove", "ccterm", "bttest", "udevhot", "gpuev", "gpuevneg", "minimize", "notifpanel", "flathub",
                      "storeclick"), _GL),
     **dict.fromkeys(("fposbench", "kallocab", "openbench", "procbench", "sockbench", "tablebench", "wrbench"), _SPEED),
     **dict.fromkeys(("execsync", "tmpgrow", "userlimit", "vmascale"), _PLAIN),

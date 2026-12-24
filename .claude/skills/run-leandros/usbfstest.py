@@ -90,7 +90,7 @@ def cpu_seconds(pid):
         except OSError:
             return None
         return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
-    return ps_seconds(subprocess.run(["ps", "-o", "time=", "-p", str(pid)], capture_output=True, text=True).stdout.strip())
+    return ps_seconds(subprocess.run(["ps", "-o", "time=", "-p", str(pid)], capture_output=True, text=True, errors="replace").stdout.strip())
 
 
 def ps_seconds(t):
