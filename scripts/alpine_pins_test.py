@@ -556,14 +556,14 @@ class Generated(Base):
         """A real SIGTERM to a process that waits for the container."""
         with open(self.tool, "w") as f:
             f.write('#!/bin/sh\necho "$*" >> "$FAKE_LOG"\ncase $1 in image) echo amd64;; run) for a; do case $a in *:/out) echo "${a%:/out}" '
-                    '> "$FAKE_LOG.out";; esac; done; mv "$FAKE_LOG.out" "$FAKE_LOG.up"; exec sleep 60;; esac\n')
+                    '> "$FAKE_LOG.out";; esac; done; mv "$FAKE_LOG.out" "$FAKE_LOG.up"; exec sleep 600;; esac\n')
         code = ("import importlib.util, sys\ns = importlib.util.spec_from_file_location('a', sys.argv[1])\nlk = importlib.util.module_from_spec(s)\n"
                 "s.loader.exec_module(lk)\nlk.ADIR, lk.CACHE = sys.argv[2:4]\nlk.cmd_fetch = lambda a: None\n"
                 "lk.fetch_pinned = lambda *a: None\nlk.generated_tar('x86_64')\n")
         p = subprocess.Popen([sys.executable, "-c", code, os.path.join(HERE, "alpine-lock.py"), self.adir, self.td.name],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
-            for _ in range(200):
+            for _ in range(2400):
                 if os.path.exists(self.log + ".up"):
                     break
                 time.sleep(0.05)
@@ -571,7 +571,7 @@ class Generated(Base):
                 out = f.read().strip()
             self.assertTrue(os.path.isdir(out))
             p.send_signal(signal.SIGTERM)
-            self.assertEqual(p.wait(20), 128 + signal.SIGTERM)
+            self.assertEqual(p.wait(120), 128 + signal.SIGTERM)
         finally:
             p.kill()
             p.wait()

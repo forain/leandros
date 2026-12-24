@@ -3296,9 +3296,7 @@ impl Serve {
     pub fn poll_file(&self, fid: u64) -> Option<(u32, u32, u64)> {
         let (ino, dir, fh, ..) = self.file_info(fid)?;
         if dir { return None; }
-        let (idx, seq) = self.fs.poll_info(Ino(ino), fh)?;
-        let ev = self.fs.poll(Ino(ino), fh, crate::proto::POLLIN | crate::proto::POLLOUT).ok()?;
-        Some((ev, idx, seq))
+        self.fs.poll_edge(Ino(ino), fh, crate::proto::POLLIN | crate::proto::POLLOUT)
     }
 }
 

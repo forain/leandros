@@ -491,8 +491,7 @@ pub(super) fn handle(dev: u32, msg: &Message) -> Message {
         }
         VFS_POLL => {
             let open = msg_arg(msg, 4) as u32;
-            let rc = { let mut l = CTXS.lock(); find(&mut l, open).map_or(POLLERR, |c| c.poll()) };
-            poll_reply(rc, open_key(open))
+            poll_reply(open_key(open), || { let mut l = CTXS.lock(); find(&mut l, open).map_or(POLLERR, |c| c.poll()) })
         }
         _ => reply(-38),
     }

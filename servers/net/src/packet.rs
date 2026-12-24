@@ -542,6 +542,8 @@ pub(crate) fn bind(ofd: u32, addr_ptr: usize, addrlen: usize) -> Message {
     }
     // As on Linux, binding to an interface that is down works, and the next call hears of it.
     if !up { s.err = 100; s.gen += 1; }
+    drop(s);
+    if !up { sched::wake_poll_key(sock_state_key(ofd)); }
     ok_reply()
 }
 

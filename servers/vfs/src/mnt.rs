@@ -2470,8 +2470,11 @@ impl Drop for Over { fn drop(&mut self) { over_keep(|e| *e != (self.id, self.mad
 pub fn stands_on(id: u32, made: Option<u64>) -> bool {
     OVER_N.load(Ordering::Acquire) != 0 && OVER.lock().iter().any(|e| e.0 == id && made.is_none_or(|m| e.1 == m))
 }
-/// Does the file system mounted at time `made` stand on the alias or bind mount at `mountpoint`?
-pub fn is_over(mountpoint: &[u8], made: u64) -> bool { id_at(mountpoint).is_some_and(|id| OVER.lock().contains(&(id, made))) }
+/// The alias or bind mount that a file system mounted at the name `path` stands on: the one of that name, or the one whose place
+/// another mount shows there.
+pub fn ground_of(path: &[u8]) -> Option<u32> { id_at(path).or_else(|| root_named(path)) }
+/// Does the file system mounted at time `made` stand on the alias or bind mount that the name `path` leads to?
+pub fn is_over(path: &[u8], made: u64) -> bool { ground_of(path).is_some_and(|id| OVER.lock().contains(&(id, made))) }
 
 /// The generations of the further mounts of the f2fs volume of `device`.
 pub fn f2fs_ids_of(device: &[u8]) -> Vec<u32> {
@@ -2538,20 +2541,28 @@ pub fn promote(old: &[u8], device: &[u8], mp: &[u8], f: impl FnOnce(&[u8], u8, b
 }
 
 /// Remove the alias mounted exactly at `mountpoint`. False when none is.
-pub fn remove(mountpoint: &[u8]) -> bool {
+pub fn remove(mountpoint: &[u8]) -> bool { remove_at(mountpoint, None) == Some(true) }
+/// The same, but only while [`gen`] is `at`, so that the mount goes away which the caller has looked at by this name. None: the
+/// tables have changed since (a rename may have moved the mount), and nothing is done.
+pub fn remove_at(mountpoint: &[u8], at: Option<u64>) -> Option<bool> {
+    let stale = || at.is_some_and(|at| gen() != at);
     {
         let mut sb = SELF_BINDS.lock();
-        if let Some(i) = sb.iter().position(|m| m.0.as_slice() == mountpoint) { let m = sb.remove(i); NAMES.remove(&m.0); SELF_N.store(sb.len(), Ordering::Release); changed(); drop(sb); detach(m.2, m.1, &m.0); recount(); return true; }
+        if stale() { return None; }
+        if let Some(i) = sb.iter().position(|m| m.0.as_slice() == mountpoint) { let m = sb.remove(i); NAMES.remove(&m.0); SELF_N.store(sb.len(), Ordering::Release); changed(); drop(sb); detach(m.2, m.1, &m.0); recount(); return Some(true); }
     }
     let mut t = ALIASES.lock();
+    if stale() { return None; }
     let nsid = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| ns_src(&a.source));
     let before = t.len();
     let gone = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| own_inst(&a.source));
     let tmp_inst = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| tmpfs_inst_of(&a.source));
     if let Some(a) = t.iter().find(|a| a.mountpoint == mountpoint) { NAMES.remove(mountpoint); detach(a.gen, a.kept(), &a.source); }
     t.retain(|a| a.mountpoint != mountpoint);
-    ACTIVE.store(t.len(), Ordering::Release); changed();
     let removed = t.len() != before;
+    ACTIVE.store(t.len(), Ordering::Release);
+    // (Nothing removed is no change: `at` of another caller stays good.)
+    if removed { changed(); } else { fscore::vfast::bump(); }
     drop(t);
     recount();
     // A devpts or mqueue superblock lives as long as its last mount (copies hold refs).
@@ -2560,7 +2571,7 @@ pub fn remove(mountpoint: &[u8]) -> bool {
     if let Some(n) = tmp_inst { super::sb_put(n); }
     crate::reap_doors();
     if removed { if let Some((_, id)) = nsid { crate::sched_ns_put(id); } }
-    removed
+    Some(removed)
 }
 
 /// Rewrite a namespace path to the backing path the VFS serves, following
@@ -2582,6 +2593,20 @@ pub fn translate(path: &[u8]) -> Option<Vec<u8>> {
         }
     }
     cur
+}
+
+/// The alias mount whose root the name `path` leads to: its own name, or one below another mount that shows its place.
+pub fn root_named(path: &[u8]) -> Option<u32> {
+    if ACTIVE.load(Ordering::Acquire) == 0 { return None; }
+    let t = ALIASES.lock();
+    let (mut cur, mut at): (Option<Vec<u8>>, _) = (None, None);
+    for _ in 0..8 {
+        let p: &[u8] = cur.as_deref().unwrap_or(path);
+        let Some(a) = t.iter().filter(|a| under(p, &a.mountpoint)).max_by_key(|a| a.mountpoint.len()) else { break };
+        at = (p == &a.mountpoint[..]).then_some(a.gen);
+        cur = Some(rebase(p, &a.mountpoint, &a.source)); // bounded: PATH_MAX
+    }
+    at
 }
 
 /// [`translate`] and the id of the alias mount [`mount_at`] reports, in one pass over the table (open's fast path).

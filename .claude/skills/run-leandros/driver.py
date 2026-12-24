@@ -2393,9 +2393,13 @@ class MonitorLost(ConnectionError):
         self.sent = sent
 
 
+MONITOR_SENT_AT = 0.0  # when _monitor_send wrote its last command: most of a second after the call
+
+
 def _monitor_send(command, timeout=10):
     """Send a QEMU monitor command, return stripped response. MonitorLost when QEMU closes the connection before the
     answer is complete."""
+    global MONITOR_SENT_AT
     s = _connect_with_retry(MONITOR_SOCK)
     if s is None:
         return "ERROR: cannot connect to monitor"
@@ -2408,6 +2412,7 @@ def _monitor_send(command, timeout=10):
             if not s.recv(4096):
                 raise MonitorLost(command, False)
         s.setblocking(True)
+        MONITOR_SENT_AT = time.time()
         s.sendall((command + "\n").encode())
     except (BrokenPipeError, ConnectionResetError, MonitorLost):
         s.close()

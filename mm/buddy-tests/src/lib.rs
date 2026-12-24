@@ -23,10 +23,26 @@ pub mod lockprof {
     pub fn lock<T>(m: &spin::Mutex<T>, _id: usize) -> spin::MutexGuard<'_, T> { m.lock() }
 }
 
+/// A page cache of clean pages whose lock another CPU always holds when it is only tried.
 pub mod pagecache {
+    use std::sync::{Mutex, atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}};
+    pub static PAGES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    /// All pages still count as mapped.
+    pub static STALE: AtomicBool = AtomicBool::new(false);
+    /// So many scans find only pages that are in use at that moment.
+    pub static EMPTY: AtomicUsize = AtomicUsize::new(0);
+    pub static SCANS: AtomicUsize = AtomicUsize::new(0);
     pub fn emergency_reclaim(_pages: usize) -> usize { 0 }
-    pub fn reclaimable_pages() -> usize { 0 }
-    pub fn cached_pages() -> usize { 0 }
+    pub fn reclaim_scan(want: usize, _scan: usize) -> usize {
+        SCANS.fetch_add(1, Relaxed);
+        if EMPTY.load(Relaxed) != 0 { EMPTY.fetch_sub(1, Relaxed); return 0; }
+        let mut c = PAGES.lock().unwrap();
+        let n = want.min(c.len());
+        for p in c.drain(..n) { crate::buddy::free(p, 0); }
+        n
+    }
+    pub fn reclaimable_pages() -> usize { if STALE.load(Relaxed) { 0 } else { cached_pages() } }
+    pub fn cached_pages() -> usize { PAGES.lock().unwrap().len() }
     pub fn dirty_pages() -> usize { 0 }
 }
 
@@ -220,5 +236,44 @@ mod tests {
         CPU.store(0, Ordering::Relaxed);
         assert_eq!(buddy::try_alloc(0), Some(last), "page in another CPU's list not found");
         assert_eq!(buddy::try_alloc(0), None);
+        all.push((last, 0));
+        big_fill_takes_the_cache(all);
+    }
+
+    /// 1000 pages free above the reserve and 3000 in the cache: a fill of 2000 gets them, whoever else holds the cache.
+    fn big_fill_takes_the_cache(all: Vec<(usize, usize)>) {
+        use pagecache::*;
+        const FREE: usize = 1000;
+        const CACHED: usize = 3000;
+        let mut pages = all.into_iter().flat_map(|(a, o)| (0..1usize << o).map(move |k| a + (k << 12)));
+        while buddy::free_pages() < buddy::reserve_pages() + FREE { buddy::free(pages.next().unwrap(), 0); }
+        PAGES.lock().unwrap().extend(pages.by_ref().take(CACHED));
+        let above = || buddy::free_pages() - buddy::reserve_pages();
+        let go = &mut || true;
+
+        // More than all of the cache: refused at once, nothing taken.
+        assert!(!buddy::user_fill_fits(FREE + CACHED + 1, go));
+        assert_eq!((SCANS.load(Ordering::Relaxed), cached_pages()), (0, CACHED));
+        // Told to stop.
+        STALE.store(true, Ordering::Relaxed);
+        EMPTY.store(usize::MAX, Ordering::Relaxed);
+        assert!(!buddy::user_fill_fits(2000, &mut || false));
+        // Every page stays in use: refused, after a bounded search.
+        SCANS.store(0, Ordering::Relaxed);
+        assert!(!buddy::user_fill_fits(2000, go));
+        assert!((2..=8).contains(&SCANS.load(Ordering::Relaxed)), "{} scans", SCANS.load(Ordering::Relaxed));
+        assert_eq!((above(), cached_pages()), (FREE, CACHED));
+        // In use for the first scans only, and it looks mapped until it is taken.
+        EMPTY.store(3, Ordering::Relaxed);
+        assert!(buddy::user_fill_fits(1500, go), "refused although the cache could be given back");
+        assert!(above() >= 1500);
+        // Counted as free for the taking: admitted untouched, then really made free.
+        STALE.store(false, Ordering::Relaxed);
+        let before = above();
+        assert!(buddy::user_fill_fits(2000, go));
+        assert_eq!(above(), before);
+        assert!(buddy::user_fill_free(2000, go), "not made free although the cache could be given back");
+        assert!(above() >= 2000);
+        assert_eq!(above() + cached_pages(), FREE + CACHED);
     }
 }

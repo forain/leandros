@@ -92,6 +92,8 @@ pub mod cwdref;
 mod taskdirs;
 #[cfg(test)]
 mod hoststubs;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod polltests;
 pub use fscore::text::Text;
 use procmem::MapsKind;
 
@@ -5820,31 +5822,35 @@ struct TimerFdEntry {
     /// readable and the next read() answers ECANCELED (Linux `moffs ==
     /// KTIME_MAX`).
     canceled:     bool,
-    /// Number of cancellations, folded into the poll edge seq so an
-    /// edge-triggered waiter sees each one.
-    cancels:      u64,
+    /// Expirations and cancellations since the timer was made: the edge
+    /// counter. `expirations` is none, a read sets it back and the next
+    /// expiry would give the number that was reported before.
+    edges:        u64,
 }
 
 impl TimerFdEntry {
     const fn new(clockid: u32, alarm: bool) -> Self {
         Self { armed: false, deadline_ns: 0, interval_ns: 0, expirations: 0, clockid, alarm,
-               abs_realtime: false, might_cancel: false, canceled: false, cancels: 0 }
+               abs_realtime: false, might_cancel: false, canceled: false, edges: 0 }
     }
     /// Recompute the pending-expiration count against the monotonic clock, folding any missed periods into `expirations`
-    /// and rearming the deadline; a one-shot is disarmed. True if anything expired. Non-consuming. FIONREAD, poll and read all
+    /// and rearming the deadline; a one-shot is disarmed. True if it became readable: a period that ends while the one before is
+    /// not read is no edge and wakes nobody (Linux restarts the timer at the read). Non-consuming. FIONREAD, poll and read all
     /// use it, so none under-reports an expiry.
     fn fold(&mut self, now: u64) -> bool {
         if !self.armed || now < self.deadline_ns { return false; }
+        let first = self.expirations == 0;
+        if first { self.edges = self.edges.wrapping_add(1); }
         if self.interval_ns == 0 {
             self.expirations = self.expirations.saturating_add(1);
             self.armed = false;
-            return true;
+            return first;
         }
         let n = (now - self.deadline_ns) / self.interval_ns + 1;
         self.expirations = self.expirations.saturating_add(n);
         // The end of time, as in settime: no wrap into the past.
         self.deadline_ns = self.deadline_ns.saturating_add(n.saturating_mul(self.interval_ns)).min(TIMERFD_NEVER);
-        true
+        first
     }
 }
 
@@ -5859,7 +5865,8 @@ fn timerfd_with<T>(id: SlotId, f: impl FnOnce(&mut TimerFdEntry) -> T) -> Option
     let now = sched::monotonic_ns();
     let mut t = TIMERFDS.lock();
     let e = t.get(id)?;
-    e.fold(now);
+    // The tick finds nothing new any more: the others that wait for it are woken there.
+    if e.fold(now) { sched::request_poll_wake_key(timerfd_key(id)); }
     Some(f(e))
 }
 
@@ -18227,7 +18234,7 @@ fn handle_signalfd_create(pid: u32, existing_fd: usize, mask: u64, flags: u32) -
                 // A wider mask can make an already-pending signal readable:
                 // wake the signalfd's pollers on the tag its probe reports
                 // (invariant 16).
-                sched::wake_poll_tagged(signalfd_wake_tag());
+                sched::wake_poll_key(sched::signal_edge_key(sched::current_tgid()));
                 val_reply(existing_fd as u64)
             }
             _ => err_reply(-22), // EINVAL — fd is not a signalfd
@@ -18991,7 +18998,7 @@ fn timerfd_move(delta: i64, wall: bool) {
             }
             if wall && e.might_cancel {
                 e.canceled = true;
-                e.cancels = e.cancels.wrapping_add(1);
+                e.edges = e.edges.wrapping_add(1);
                 wake = true;
             }
             if (moved.is_some() || wake) && todo.try_reserve(1).is_ok() {
@@ -19348,14 +19355,14 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32, events: u32) -> (u32, u64, u64, Opti
             let ev = if ring.free() >= PIPE_BUF { POLLOUT } else { 0 } | if ring.readers == 0 { POLLERR } else { 0 };
             (ev, ring.seq, sched::poll_key_bit(pipe_wkey(r)))
         }
-        // The pty pool owns the only honest answer here: `poll_mask` mirrors
+        // The pty pool owns the only honest answer here: `poll_state` mirrors
         // `master_read`/`slave_read` case for case, including canonical mode's
         // "a complete line is queued" rule, so an epoll consumer is never woken
         // for a readability the following read denies.
         VnodeKind::Pty { pair, is_master, gen } => {
             let (p, m) = (*pair, *is_master);
-            (tty_server::pty::poll_mask(p, m, *gen), tty_server::pty::seq(p),
-             sched::poll_tag(sched::poll_class::PTY, p.slot() as u32))
+            let (ev, seq) = tty_server::pty::poll_state(p, m, *gen);
+            (ev, seq, sched::poll_tag(sched::poll_class::PTY, p.slot() as u32))
         }
         // A FUSE file: the daemon answers (FUSE_POLL); FUSE_NOTIFY_POLL wakes the pollers (broadcast tag).
         VnodeKind::MountedFile { port, file_id } if fuse_port(*port) => {
@@ -19405,20 +19412,16 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32, events: u32) -> (u32, u64, u64, Opti
         }
         VnodeKind::TimerFd { slot } => {
             let s = *slot;
-            // Cumulative expiration count doubles as the edge seq: each new
-            // expiration advances it; a read that resets expirations drops
-            // revents to 0 so no spurious fire results.
             // A pending CANCEL_ON_SET cancellation is readable too (the
-            // read answers ECANCELED); `cancels` moves the seq for ET.
-            let (exp, canceled, cancels) = timerfd_with(s, |e| (e.expirations, e.canceled, e.cancels)).unwrap_or((1, false, 0));
-            (if exp > 0 || canceled { POLLIN } else { 0 }, exp.wrapping_add(cancels << 40),
+            // read answers ECANCELED).
+            let (exp, canceled, edges) = timerfd_with(s, |e| (e.expirations, e.canceled, e.edges)).unwrap_or((1, false, 0));
+            (if exp > 0 || canceled { POLLIN } else { 0 }, edges,
              sched::poll_tag(sched::poll_class::TIMERFD, s.index() as u32))
         }
         VnodeKind::SignalFd { mask, ofd } => {
             let mask = signalfd_mask(*ofd, *mask);
-            // POLLIN once a signal in the mask is pending for the caller. seq 0
-            // (level); calloop's Signals source registers this level-triggered.
-            let pending = (sched::pending_signals() | sched::shared_pending_signals()) & mask;
+            // POLLIN once a signal in the mask is pending for the caller; every signal post is an edge.
+            let (pending, seq) = sched::signalfd_probe(mask);
             // Every signal post wakes the target group's signal tag
             // (sched::deliver_signal*, `signal_wake_tag`), which is this tag,
             // from the one helper a blocked signalfd read parks on too
@@ -19430,18 +19433,17 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32, events: u32) -> (u32, u64, u64, Opti
             // answer reads — not the fd-table owner `pid`, which differs when
             // epoll probes a registration through another holder of the
             // description (a forked child's copy).
-            (if pending != 0 { POLLIN } else { 0 }, 0, signalfd_wake_tag())
+            (if pending != 0 { POLLIN } else { 0 }, seq, signalfd_wake_tag())
         }
         VnodeKind::PidFd { pid, start } => {
             // Readable once the whole thread group is gone (Linux pidfd_poll:
-            // EPOLLIN; plus EPOLLHUP once it has been reaped). The exit is a
-            // one-time edge, so the seq is simply "exited" — an EPOLLET
-            // interest (tokio's reaper registers this way) fires exactly once.
+            // EPOLLIN; plus EPOLLHUP once it has been reaped). Two edges, as
+            // both wake there: the exit and the reaping (`pidfd_reaped_wake`).
             let pid = *pid;
             // Another process with that number: ours was reaped before.
             let (exited, reaped) = sched::process_exit_state_of(pid, *start);
             let ev = if reaped { POLLIN | POLLHUP } else if exited { POLLIN } else { 0 };
-            (ev, exited as u64, sched::poll_tag(sched::poll_class::PIDFD, pid))
+            (ev, exited as u64 + reaped as u64, sched::poll_tag(sched::poll_class::PIDFD, pid))
         }
         VnodeKind::Seccomp { id } => {
             let (ev, seq) = sched::seccomp_notify::poll(*id);

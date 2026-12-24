@@ -8,7 +8,7 @@
    box/regress.sh -> ssh quoting (printf %q round trip)
 Usage: harnesstest.py [arch]   (arch ignored)
 """
-import ast, contextlib, importlib.util, io, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import ast, contextlib, importlib.util, io, json, math, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, types
 from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -205,28 +205,25 @@ shutil.rmtree(_d)
 
 # The wait for the login prompt: goes on past its time while the boot prints something new, and only then.
 def _boot(lines, step, **kw):
-    """The wait's answer for a guest that prints `lines` one by one, and the seconds it took."""
-    a, b = socket.socketpair()
-    stop = threading.Event()
+    """The wait's answer for a guest that prints `lines` one by one, and the seconds it took, by a clock of its own: how busy
+    the machine is does not matter."""
+    now, left = [0.0], [(step * (i + 1), l.encode()) for i, l in enumerate(lines)]
 
-    def guest():
-        for l in lines:
-            if stop.wait(step):
-                return
-            b.sendall(l.encode())
-        stop.wait(20)
-    th = threading.Thread(target=guest)
-    old = driver._connect_with_retry, driver.SERIAL_LOG, driver._qemu_pid
-    driver._connect_with_retry, driver.SERIAL_LOG, driver._qemu_pid = lambda p: a, os.devnull, lambda: 1
-    t0 = time.time()
+    def select(r, _w, _x, wait):
+        due = left[0][0] if left else math.inf
+        now[0] = max(now[0], min(due, now[0] + wait))
+        return (r if due <= now[0] else []), [], []
+    line = types.SimpleNamespace(setblocking=lambda on: None, recv=lambda n: left.pop(0)[1], close=lambda: None)
+    fake = {"_connect_with_retry": lambda p: line, "SERIAL_LOG": os.devnull, "_qemu_pid": lambda: 1,
+            "time": types.SimpleNamespace(time=lambda: now[0]), "select": types.SimpleNamespace(select=select)}
+    old = {n: getattr(driver, n) for n in fake}
+    for n, v in fake.items():
+        setattr(driver, n, v)
     try:
-        th.start()
-        return driver._read_serial_until(["login: "], at_prompt=True, **kw), time.time() - t0
+        return driver._read_serial_until(["login: "], at_prompt=True, **kw), now[0]
     finally:
-        stop.set()
-        th.join()
-        b.close()
-        driver._connect_with_retry, driver.SERIAL_LOG, driver._qemu_pid = old
+        for n, v in old.items():
+            setattr(driver, n, v)
 
 
 _words = ["mounting root\n", "starting udev\n", "network up\n", "starting greetd\n", "getty\n", "login: "]
@@ -234,9 +231,9 @@ _kw = {"timeout": 0.6, "limit": 6, "quiet": 1.5}
 check("slow_boot_that_gets_on_is_waited_for", (_boot(_words, 0.4, **_kw)[0] or "").endswith("login: "))
 check("without_a_limit_it_is_not", _boot(_words, 0.4, timeout=0.6)[0] is None)
 _r, _t = _boot([f"[{i}.000001] [WDOG] cpu{i % 4} stuck for {i} s at 0x{i * 77:x}\n" for i in range(99)], 0.2, **_kw)
-check("counters_of_a_hung_boot_are_no_progress", _r is None and _t < 4)
+check("counters_of_a_hung_boot_are_no_progress", _r is None and 1.5 <= _t < 4)
 _r, _t = _boot([f"line {'x' * i}\n" for i in range(99)], 0.2, **{**_kw, "limit": 3})
-check("the_limit_holds", _r is None and 2.5 < _t < 5)
+check("the_limit_holds", _r is None and 3 <= _t < 4)
 # A read can end anywhere in a banner of init's: only the login prompt ends the wait, and only a shell's prompt is one.
 _banner = "\n######\n## NO GPU RENDERER: the graphical login was NOT started.\n## Details: /var/log/greetd.log.\n######\nStarting getty loop...\n\nLeandrOS\n\n"
 check("no_part_of_a_banner_is_a_prompt", not [i for i in range(len(_banner) + 1) if driver._at_prompt(_banner[:i].encode())])
@@ -371,19 +368,19 @@ def _guest():
 
 
 driver.LOGIN_QUIET = 0.5   # the fake guest answers at once
+_LIMIT = 600   # seconds a command may take. The guest needs none, so half of it says that somebody waited for the limit, on a busy machine too.
 with contextlib.redirect_stdout(io.StringIO()), _guest() as _g:
     runtests.console_is_ours()
-    _t, _lost, _r = time.time(), [], []
+    _lost, _r = [], []
     for _c in ("hangup one", "echo two", "later three", "echo four", "crash five", "echo six", "oops seven", "echo eight", "later nine", "echo ten"):
-        _r.append(runtests.guest_run(_c, 40, None, 0.2, lambda how: _lost.append((how, _c))))
-    _t = time.time() - _t
+        _r.append(runtests.guest_run(_c, _LIMIT, None, 0.2, lambda how: _lost.append((how, _c))))
 check("a_hangup_fails_the_command", _r[0]["rc"] is None and _r[0]["status"] == "hangup" and "last words" in _r[0]["output"]
       and "logged in again: yes" in _r[0]["output"])
 check("a_crash_during_a_command_is_a_reboot", _r[4]["rc"] is None and _r[4]["status"] == "reboot" and "booted again" in _r[4]["output"])
 check("the_next_commands_have_a_shell", [(x["rc"], x["status"]) for x in _r[1:4] + _r[5:]] == [(0, "ok")] * 8)
 check("a_console_lost_between_commands_is_told", _lost == [("hangup", "echo four"), ("reboot", "echo eight"), ("hangup", "echo ten")])
 check("every_command_ran_once", [x.split()[-1] for x in _g.ran] == "one two three four five six seven eight nine ten".split())
-check("no_time_limit_was_waited_for", _t < 40)
+check("no_time_limit_was_waited_for", max(x["secs"] for x in _r) < _LIMIT / 2)
 
 
 # `driver.py` with a start that needs no QEMU: a process with a monitor that knows `quit`, and the guest above behind the console.
@@ -441,9 +438,10 @@ def _whole_run(*cmds):
             runtests.set_cmdline = lambda *a: None
             runtests.record_durations = lambda *a: None
             driver.claim_run_id = lambda *a: None
-            rc = runtests.main(["x86_64", "lost", "--timeout", "20", *cmds])
+            rc = runtests.main(["x86_64", "lost", "--timeout", str(_LIMIT), *cmds])
         with open(os.path.join(tmp, "tests-lost", "summary.json")) as f:
             rows = json.load(f)["runs"][0]["results"]
+        _whole_run.secs = max(r["secs"] or 0 for r in rows)
         return rc, [(r["cmd"], r["rc"], r["fails"]) for r in rows], said.getvalue()
     finally:
         for o, n, f in saved:
@@ -469,11 +467,11 @@ check("a_crash_after_the_last_query_fails_the_run", (_rc, _rows) == (1, [_ok("ec
 _rc, _rows, _ = _whole_run("next-oops one", "echo two")
 check("a_crash_before_the_next_command_fails_the_run", (_rc, _rows) == (1, [_ok("next-oops one"), _reboot, _ok("echo two")]))
 
-# The kernel panics and stands still: no status, no login. Nobody may wait for the time limit (20 s a command), and the command,
+# The kernel panics and stands still: no status, no login. Nobody may wait for the time limit, and the command,
 # or the one before the panic, fails with the report's first lines.
-_stood, _t = ("console-hangup", 1, ["console_panic"]), time.time()
+_stood = ("console-hangup", 1, ["console_panic"])
 _rc, _rows, _out = _whole_run("panic one", "echo two")
-check("a_panic_ends_the_command_at_once", (_rc, _rows) == (1, [("panic one", None, ["kernel_panic"]), _ok("echo two")]) and time.time() - _t < 15)
+check("a_panic_ends_the_command_at_once", (_rc, _rows) == (1, [("panic one", None, ["kernel_panic"]), _ok("echo two")]) and _whole_run.secs < _LIMIT / 2)
 check("a_panic_has_its_own_status_and_first_lines", re.search(r"=== panic one: RC=\? \[panic, ", _out) and "timeout" not in _out.split("panic one", 1)[1]
       and "    | --- KERNEL PANIC ---\n    | *** KERNEL EXCEPTION ***\n    | Vector=0x000000000000000D\n" in _out)
 for _c, _after in (("stands one", "after a command"), ("next-stands one", "after the last query"), ("next-panic one", "in the guard query")):
@@ -623,6 +621,7 @@ check("a_new_suite_in_no_list_is_noticed", _with({"new1": ["/bin/newtest"], "new
 _sh = subprocess.run(["sh", "-c", runtests.STATE_SCRIPT], capture_output=True, text=True, errors="replace").stdout if os.path.exists("/proc/mounts") else "+mount / f2fs\n+process (init)\n"
 _was = runtests.guest_state(_sh)
 check("state_script_reads_mounts_and_processes", bool(_was) and "'" not in runtests.STATE_SCRIPT)
+check("state_script_names_no_kernel_threads", bool(_was) and not any(k.startswith(("process (kthreadd)", "process (ksoftirqd", "process (kworker")) for k in _was))
 _now = runtests.guest_state(_sh + "+mount /tmp/a/s\\040p tmpfs\r\n+process (sleep)\n")
 check("what_a_command_leaves_is_named", runtests.left_behind(_was, _was) == [] and {"mount /tmp/a/s\\040p tmpfs", "process (sleep)"} == {x.split(" (x")[0] for x in runtests.left_behind(_was, _now)}
       and runtests.left_behind(_now, _was) == ["gone: mount /tmp/a/s\\040p tmpfs"] and runtests.left_behind(_was, None) == [] and runtests.guest_state("x\n") is None)
@@ -631,12 +630,14 @@ check("suites_with_boot_options_are_known", {"aio", "memcg", "tmplazy", "oomfail
       and not {"regress", "mnt", "mountopt", "vt"} & _own)
 _std = set(runtests.SUITES["regress"]) | set(runtests.ALONENIGHT)
 # FleetCI has no guest with a hardware renderer: such a command could only skip itself, and that ends a run without a verdict.
-_flat = {c for x in _std for c in (runtests.SUITES.get(x.split()[1], ()) if x.startswith("host:suitetest.py ") else (x,))}
+_flat = {c for x in _std for c in (runtests.SUITES.get(x.split()[1], ()) if re.match(r"host:suite(test|x86|a64)\.py ", x) else (x,))}
 check("nothing_in_the_standard_runs_needs_a_hardware_renderer", "/bin/pidwraptest" in _flat and not _flat & runtests.GPU_ONLY_CMDS)
-_bad = [s for s in runtests.KCFG if "host:suitetest.py " + s in _std or set(runtests.SUITES[s]) & _std]
+_bad = [s for s in runtests.KCFG if runtests.alone(s) in _std or set(runtests.SUITES[s]) & _std]
 check("no_list_of_the_standard_kernel_has_a_suite_for_another" + ("" if not _bad else ": " + " ".join(_bad)), not _bad)
 check("the_other_kernels_have_a_config", all(os.path.exists(os.path.join(HERE, f"../../../configs/{k}.config")) for k in runtests.KCFG.values()))
-_told = set(runtests.KCFG) | set(runtests.BY_HAND) | {c.split()[1] for c in _std if c.startswith("host:suitetest.py ")}
+_told = set(runtests.KCFG) | set(runtests.BY_HAND) | {c.split()[1] for c in _std if re.match(r"host:suite(test|x86|a64)\.py ", c)}
+check("a_suite_of_one_architecture_is_left_out_of_the_other", not [c for c in _std if c.startswith("host:suite") and not c.startswith(runtests.alone(c.split()[1]))]
+      and [runtests.HOST_ARCH_ONLY.get(runtests.alone(s).split()[0][5:]) for s in ("nitrox86", "el2boot", "cdev")] == ["x86_64", "aarch64", None])
 check("the_tables_name_suites_that_exist", _told <= set(runtests.SUITES) and not set(runtests.KCFG) & set(runtests.BY_HAND) and all(runtests.BY_HAND.values()))
 _dup = [c[:60] for l in (runtests.SUITES["regress"], runtests.ALONENIGHT) for c in set(l) if l.count(c) > 1]
 check("no_command_is_in_regress_or_alonenight_twice", not _dup)

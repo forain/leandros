@@ -292,6 +292,8 @@ fn nb_del(id: u64) {
 
 /// The poll tag of the capture side, woken by `tick_pump` when a period of
 /// audio is ready.
+/// Edge counter of the capture holder's poll: one a tick while a period waits.
+static CAPTURE_EDGE: sched::edge::EdgeSeq = sched::edge::EdgeSeq::new(0);
 const fn capture_tag() -> u64 { sched::poll_tag(sched::poll_class::STATIC, 0x5043) }
 /// One 10 ms period of 48 kHz s16le stereo.
 const CAPTURE_PERIOD: usize = 1920;
@@ -600,7 +602,7 @@ fn handle_msg(msg: &Message, caller_pid: u32, _target_port: u32) -> Message {
             let h = HOLD_OPEN | open_id_of(msg);
             let mut revents = vfs_server::POLLOUT as u64;
             let mut tag = vfs_server::static_poll_tag();
-            if WRITER.load(core::sync::atomic::Ordering::Acquire) != h && claim_reader(h).is_ok() {
+            let ((), seq) = CAPTURE_EDGE.probe(|| if WRITER.load(core::sync::atomic::Ordering::Acquire) != h && claim_reader(h).is_ok() {
                 let mut state = STATE.lock();
                 if state.initialized && state.snd_driver.capture_ensure().is_ok() {
                     tag = capture_tag();
@@ -609,9 +611,10 @@ fn handle_msg(msg: &Message, caller_pid: u32, _target_port: u32) -> Message {
                     drop(state);
                     let _ = READER.compare_exchange(h, 0, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire);
                 }
-            }
+            });
             let mut m = Message::empty();
             m.data[0..8].copy_from_slice(&revents.to_le_bytes());
+            m.data[8..16].copy_from_slice(&(if tag == capture_tag() { seq } else { 0 }).to_le_bytes());
             m.data[24..32].copy_from_slice(&tag.to_le_bytes());
             m.data[32] = 1;
             return m;
@@ -675,7 +678,7 @@ fn tick_pump() {
                 && state.snd_driver.capture_pending() >= CAPTURE_PERIOD;
         }
     }
-    if ready { sched::try_wake_poll_tagged(capture_tag()); }
+    if ready { CAPTURE_EDGE.bump(); sched::try_wake_poll_tagged(capture_tag()); }
 }
 
 static AUDIO_ALIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

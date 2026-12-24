@@ -22,8 +22,8 @@ CRC32c per newly bound data block and the mount verifies the LAST record only.
      D2 control `f2fs.eseal=0`: the old in-place write; f is empty again, rf_drop >= 1 (D1 is not vacuous).
      D3 `f2fs.evictu_disarm=1`: no seal possible, the mount goes read-only: the next fsync fails
         and f still holds P1 after a reboot.
-     D4 soak with `f2fs.growfail=1` and a small cache: a log append and a bulk writer; no write in
-        place of an unsealed block, rf_audit 0, fsck clean.
+     D4 soak with `f2fs.growfail=1` and a small cache: a log append and a bulk writer that works until the
+        log is done (on a volume with room for both, 256 MiB); no write in place of an unsealed block, rf_audit 0, fsck clean.
      D5 `f2fs.victimfail=1`: the device refuses the write-back of an evicted block (no slot for the request):
         EIO, the mount goes read-only, reads go on, and f still holds P1 after a reboot, fsck clean.
 Exit 0 iff everything passes.
@@ -286,10 +286,10 @@ def main(argv):
         print(f"B iter {it}: crashpt {cp}, {acked} acknowledged", flush=True)
         prev = (name, acked)
     # ── R2-D1..D3: eviction of an unsealed dirty block ──────────────────────────────
-    def fresh_img():
+    def fresh_img(size="64M"):
         if os.path.exists(img):
             os.unlink(img)
-        subprocess.run([sys.executable, os.path.join(REPO, "scripts", "mkfs-f2fs-home.py"), "create", img, "--size", "64M"],
+        subprocess.run([sys.executable, os.path.join(REPO, "scripts", "mkfs-f2fs-home.py"), "create", img, "--size", size],
                        check=True, stdout=subprocess.DEVNULL)
         ct.relabel(img)
 
@@ -359,23 +359,27 @@ def main(argv):
     r2_case("D5", "f2fs.victimfail=1", "D5")
 
     # ── R2-D4: soak, the cache cannot grow ─────────────────────────────────────────────
-    fresh_img()
+    fresh_img("256M")
     boot("f2fs.growfail=1 f2fs.cache_kib=4096 f2fs.cachemax=1024 f2fs.nostall=0 f2fs.rfaudit=1")
     if mount():
-        cmd = ("dd if=/dev/zero of=/mnt/cr/w bs=1M count=40 2>/dev/null & " + app.replace("LOGF", "soak") +
-               "; wait; sync; echo SOAK_DONE")
+        # The writer makes its 40 MiB file again and again until the log is complete, so all appends have it beside them.
+        cmd = ("rm -f /tmp/soak_end; (n=0; until [ -e /tmp/soak_end ]; do dd if=/dev/zero of=/mnt/cr/w bs=1M count=40 2>/dev/null || break; "
+               "n=$((n+1)); done; echo BULK_N=$n SIZE=$(wc -c < /mnt/cr/w)) & " + app.replace("LOGF", "soak") +
+               "; touch /tmp/soak_end; wait; sync; echo SOAK_DONE")
         t = run(cmd, 600)["output"]
         n = len(re.findall(r"ACK \d+", t))
+        bulk = re.search(r"BULK_N=(\d+) SIZE=(\d+)", t)
+        bulk = (int(bulk[1]), int(bulk[2])) if bulk else (0, 0)
         au = stat(run, "rf_audit")
         nums = re.findall(r"IPC=(\d+)", run("echo IPC=$(dmesg | grep -c 'written in plac[e]')")["output"])
         inplace = int(nums[-1]) if nums else -1
         run("umount /mnt/cr; echo U")
         hard_kill()
         fk, ftxt = ct.fsck(img, False)
-        ok = au == 0 and inplace == 0 and fk and n >= NLINE - 5
-        print(f"R2-D4: {'PASS' if ok else 'FAIL'} (acks {n}, rf_audit {au}, in-place msgs {inplace}, fsck {'ok' if fk else 'FAIL'})", flush=True)
+        ok = au == 0 and inplace == 0 and fk and n >= NLINE - 5 and bulk[0] >= 1 and bulk[1] == 40 << 20
+        print(f"R2-D4: {'PASS' if ok else 'FAIL'} (acks {n}, bulk files {bulk[0]} of {bulk[1]} bytes, rf_audit {au}, in-place msgs {inplace}, fsck {'ok' if fk else 'FAIL'})", flush=True)
         if not ok:
-            fails.append(f"R2-D4: acks {n} rf_audit {au} in-place {inplace} fsck {ftxt}")
+            fails.append(f"R2-D4: acks {n} bulk {bulk} rf_audit {au} in-place {inplace} fsck {ftxt}")
     driver.cmd_stop()   # still up when the mount failed
 
     if os.path.exists(boot_copy):

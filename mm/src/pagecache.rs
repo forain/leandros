@@ -1337,6 +1337,9 @@ pub fn reclaim_pages(want: usize) -> usize { reclaim_below(want, usize::MAX) }
 /// As [`reclaim_pages`], but only pages below the physical address `limit`.
 pub fn reclaim_below(want: usize, limit: usize) -> usize { reclaim_where(want, usize::MAX, |phys| phys < limit) }
 
+/// As [`reclaim_pages`], looking at about `scan` pages at most; the next call goes on where this one stopped.
+pub fn reclaim_scan(want: usize, scan: usize) -> usize { reclaim_where(want, scan, |_| true) }
+
 /// As [`reclaim_pages`], but only pages charged to the cgroup `cg` or one below it, looking at `scan` pages at most.
 pub fn reclaim_cgroup(cg: u16, want: usize, scan: usize) -> usize {
     reclaim_where(want, scan, |phys| crate::memcg::charged_below(phys, cg))

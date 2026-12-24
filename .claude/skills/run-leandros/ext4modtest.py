@@ -164,7 +164,7 @@ def main():
         o = run("kmodctl rmmod ext4; echo BUSY_RC=$?; grep '^ext4 ' /proc/modules | cut -d' ' -f1,5; echo B_END")
         check("rmmod is EBUSY while mounted, module stays Live", re.search(r"BUSY_RC=[1-9]", o) is not None and "ext4 Live" in o, o.strip()[-160:])
         run("umount /mnt/x")
-        o = run(f"mount -t ext4 -o ro {fdev} /mnt/x; echo M_RC=$?; /bin/fsmodhold fd /mnt/x/Long\\ Name.bin > /tmp/hold-fd 2>&1 & HK=$!; sleep 2; cat /tmp/hold-fd; "
+        o = run(f"mount -t ext4 -o ro {fdev} /mnt/x; echo M_RC=$?; rm -f /tmp/hold-fd; /bin/fsmodhold fd /mnt/x/Long\\ Name.bin > /tmp/hold-fd 2>&1 & HK=$!; /bin/fsmodhold wait /tmp/hold-fd; cat /tmp/hold-fd; "
                 "kmodctl rmmod ext4; echo EB_RC=$?; grep '^ext4 ' /proc/modules | cut -d' ' -f1,5; umount /mnt/x; echo UM_RC=$?; /bin/fsmodhold umountl /mnt/x; echo UL_RC=$?; "
                 "kmodctl rmmod ext4; echo LZ_RC=$?; grep '^ext4 ' /proc/modules | cut -d' ' -f1,5; echo EB_END")
         check("open fd: rmmod EBUSY, plain umount EBUSY, umount -l works and the detached mount pins the module",

@@ -1963,6 +1963,11 @@ unsafe fn kobj_read() -> Option<KoCounts> {
     Some(out)
 }
 
+/// What is wrong with the counts of the round: bit 0, more objects than there should be or a call that failed (a fault);
+/// bit 1, fewer: the counts are those of the whole system, and another process gave one back.
+static KO_WRONG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+unsafe fn ko_wrong(bits: u32) -> bool { KO_WRONG.fetch_or(bits, core::sync::atomic::Ordering::Relaxed); false }
+
 /// Waits for the count of kind `k` to be `want`: what a process held is released a little after wait4 returns.
 unsafe fn kobj_settles(k: usize, want: i64) -> bool {
     for _ in 0..2000 {
@@ -1976,7 +1981,7 @@ unsafe fn kobj_settles(k: usize, want: i64) -> bool {
     show(b"INFO: kobjcount is ");
     usleep(2_000_000);
     show(b"INFO: kobjcount 2 s later ");
-    false
+    ko_wrong(if kobj_read().map_or(false, |c| c[k] >= 0 && c[k] < want) { 2 } else { 1 })
 }
 
 /// Create one object of kind `k` (0 pipe, 1 eventfd, 2 timerfd, 3 bpf prog, 4 fsopen ctx, 5 kvm vm, 6 epoll, 7 memfd,
@@ -2038,14 +2043,14 @@ unsafe fn kobj_kind(k: usize, sink: i32) -> bool {
     let mut fds = [-1i32; 2];
     if k == KO_NS {
         // This process stays in the first namespace it makes; the count starts from there.
-        if !kobj_make(k, &mut fds) { return false; }
+        if !kobj_make(k, &mut fds) { return ko_wrong(1); }
         close(fds[0]);
     }
-    let Some(base) = kobj_read().map(|c| c[k]) else { return false };
-    if base < 0 { return false; } // no such line
+    let Some(base) = kobj_read().map(|c| c[k]) else { return ko_wrong(1) };
+    if base < 0 { return ko_wrong(1); } // no such line
     if !kobj_make(k, &mut fds) {
         // Only these need something that a kernel or machine may not have.
-        if !matches!(KO_KINDS[k], b"bpfprog" | b"kvmobj" | b"fanotify") { return false; }
+        if !matches!(KO_KINDS[k], b"bpfprog" | b"kvmobj" | b"fanotify") { return ko_wrong(1); }
         let line = [&b"kobjcount: SKIP "[..], KO_KINDS[k], &b" (cannot be made here)\n"[..]];
         for s in line { write(1, s.as_ptr(), s.len()); }
         return true;
@@ -2056,16 +2061,16 @@ unsafe fn kobj_kind(k: usize, sink: i32) -> bool {
     // 1) create + close in a loop (8 live at once, exceeding nothing, many rounds).
     for _ in 0..20 {
         let mut held = [[-1i32; 2]; 8];
-        for h in held.iter_mut() { if !kobj_make(k, h) { ok = false; } }
+        for h in held.iter_mut() { if !kobj_make(k, h) { ok = ko_wrong(1); } }
         for h in held.iter() { if h[0] >= 0 { close(h[0]); } if h[1] >= 0 { close(h[1]); } }
     }
     // 2) dup2 over the last fd (and over a dup'd one).
     for _ in 0..50 {
         let mut f = [-1i32; 2];
-        if !kobj_make(k, &mut f) { ok = false; break; }
+        if !kobj_make(k, &mut f) { ok = ko_wrong(1); break; }
         if f[1] >= 0 { close(f[1]); }
         let d = dup(f[0]);
-        if dup3(sink, f[0], 0) != f[0] { ok = false; }
+        if dup3(sink, f[0], 0) != f[0] { ok = ko_wrong(1); }
         close(f[0]);
         if d >= 0 { close(d); }
     }
@@ -2087,15 +2092,34 @@ unsafe fn test_kobjcount(name: &[u8]) -> bool {
     let base = match kobj_read() { Some(b) => b, None => return report(name, false) };
     let sink = open(b"/dev/null\0".as_ptr(), O_RDWR, 0);
     for k in 0..KO_KINDS.len() {
-        let good = if k == KO_NS {
-            // In a process of its own: it leaves its IPC namespace.
-            let pid = fork();
-            if pid == 0 { exit(if kobj_kind(k, sink) { 0 } else { 1 }); }
-            pipe_wait_timeout(pid, 20_000) == Some(0)
-        } else {
-            kobj_kind(k, sink)
-        };
-        if !good || !kobj_settles(k, base[k]) {
+        let mut good = false;
+        for round in 0..3 {
+            KO_WRONG.store(0, core::sync::atomic::Ordering::Relaxed);
+            // Held through a repeated round: if an object went because one of ours was released twice, this one is there to go
+            // as well, and the count is too low again.
+            let mut guard = [-1i32; 2];
+            if round > 0 && k != KO_NS { kobj_make(k, &mut guard); }
+            // The count before all kinds, so that an object lost while another kind was looked at shows too.
+            let Some(want) = (if round == 0 { Some(base[k]) } else { kobj_read().map(|c| c[k]) }) else { break };
+            good = if k == KO_NS {
+                // In a process of its own: it leaves its IPC namespace.
+                let pid = fork();
+                if pid == 0 {
+                    let g = kobj_kind(k, sink);
+                    exit(if g { 0 } else { KO_WRONG.load(core::sync::atomic::Ordering::Relaxed) as i32 | 4 });
+                }
+                let st = pipe_wait_timeout(pid, 20_000);
+                st == Some(0) || ko_wrong(if st == Some((2 | 4) << 8) { 2 } else { 1 })
+            } else {
+                kobj_kind(k, sink)
+            };
+            good = kobj_settles(k, want) && good;
+            for fd in guard { if fd >= 0 { close(fd); } }
+            // Only fewer than before. A count that is too high is never measured again.
+            if good || KO_WRONG.load(core::sync::atomic::Ordering::Relaxed) != 2 { break; }
+            if round < 2 { let m = b"INFO: kobjcount: another process gave one back; once more\n"; write(1, m.as_ptr(), m.len()); }
+        }
+        if !good {
             ok = false;
             write(1, b"INFO: kobjcount ".as_ptr(), 16);
             write(1, KO_KINDS[k].as_ptr(), KO_KINDS[k].len());

@@ -201,7 +201,7 @@ def main():
         check("raw write to a mounted device is refused", re.search(r"(busy|denied|not permitted|Read-only)", o, re.I) is not None, o.strip()[-200:])
 
         # ---- busy and mmap
-        o = run(f"mount -t ext4 -o ro {x} /mnt/x; /bin/fsmodhold mmap /mnt/x/sub/deep/big > /tmp/hold 2>&1 & HK=$!; sleep 2; cat /tmp/hold; umount /mnt/x; echo UM_RC=$?; kill $HK; sleep 1; umount /mnt/x; echo UM2_RC=$?", 120)
+        o = run(f"mount -t ext4 -o ro {x} /mnt/x; rm -f /tmp/hold; /bin/fsmodhold mmap /mnt/x/sub/deep/big > /tmp/hold 2>&1 & HK=$!; /bin/fsmodhold wait /tmp/hold; cat /tmp/hold; umount /mnt/x; echo UM_RC=$?; kill $HK; sleep 1; umount /mnt/x; echo UM2_RC=$?", 120)
         check("a mapped file keeps the mount busy; reading through the mapping works", "READ" in o and re.search(r"UM_RC=[1-9]", o) is not None and "UM2_RC=0" in o, o.strip()[-250:])
 
         # ---- damage: overwritten metadata gives errors, not wrong data, a hang or a panic

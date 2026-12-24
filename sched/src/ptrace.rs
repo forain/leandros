@@ -360,7 +360,7 @@ pub(crate) fn on_death(rq: &mut RunQueue, pid: Pid, pgid: Pid, status: super::Ex
     rq.unblock_port_keyed(super::POLL_WAIT_CHANNEL, super::poll_key(super::poll_class::WAIT, tracer_tgid));
     let info = SigInfo { si_code: status.si_code(), si_pid: pid as i32, si_uid: uid, si_status: status.si_status(), si_addr: 0, si_value: 0 };
     let _ = super::post_signal_process(rq, tracer_tgid, 17, info);
-    super::request_poll_wake_key(super::signal_wake_key(tracer_tgid));
+    super::request_poll_wake_key(super::signal_edge_key(tracer_tgid));
 }
 
 /// A non-leader thread `old` runs execve and is about to take the place and the pid of its leader `tgid`. As if the leader had

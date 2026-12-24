@@ -6255,12 +6255,10 @@ static FLIP_US_TOTAL: AtomicU64 = AtomicU64::new(0);
 static LAST_STAT_TICK: AtomicU64 = AtomicU64::new(0);
 /// Advances each time an event becomes readable — epoll's edge emulation reads
 /// this as the card fd's readiness sequence (see VFS handle_poll seq contract).
-static DELIVERED_SEQ: AtomicU64 = AtomicU64::new(0);
+static DELIVERED_SEQ: sched::edge::EdgeSeq = sched::edge::EdgeSeq::new(0);
 
-/// Monotonic readiness sequence for the card fd (epoll edge emulation).
-pub fn drm_event_seq() -> u64 {
-    DELIVERED_SEQ.load(Ordering::Relaxed)
-}
+/// Whether an event of `open_id` is queued, and the edge counter to answer a poll with.
+pub fn drm_event_probe(open_id: u32) -> (bool, u64) { DELIVERED_SEQ.probe(|| drm_has_events(open_id)) }
 
 extern "C" {
     /// Monotonic nanoseconds since boot, sub-tick resolution, never decreasing —
@@ -6410,7 +6408,7 @@ fn ext_flip_deliver() -> Option<bool> {
     let now = unsafe { arch_monotonic_ns() };
     EXT_LAST_DELIVER_NS.store(now, Ordering::Relaxed);
     LAST_FLIP_DELIVER_TICK.store(sched::ticks(), Ordering::Relaxed);
-    DELIVERED_SEQ.fetch_add(1, Ordering::Relaxed);
+    DELIVERED_SEQ.bump();
     ext_frame_note_delivery(now.saturating_sub(queued));
     drm_event_wake(o);
     Some(more)
@@ -6613,7 +6611,7 @@ fn hw_events_drain() -> bool {
         let now = unsafe { arch_monotonic_ns() };
         EXT_LAST_DELIVER_NS.store(now, Ordering::Relaxed);
         LAST_FLIP_DELIVER_TICK.store(sched::ticks(), Ordering::Relaxed);
-        DELIVERED_SEQ.fetch_add(1, Ordering::Relaxed);
+        DELIVERED_SEQ.bump();
         for &o in &woke[..nwoke] { drm_event_wake(o); }
     }
     true
@@ -6768,7 +6766,7 @@ fn flip_fence_service() -> bool {
     if n != 0 {
         LAST_FLIP_DELIVER_TICK.store(sched::ticks(), Ordering::Relaxed);
         FLIPS_IRQ_DELIVERED.fetch_add(n, Ordering::Relaxed);
-        DELIVERED_SEQ.fetch_add(n, Ordering::Relaxed);
+        DELIVERED_SEQ.add(n);
         for &o in &opens[..nopens] { drm_event_wake(o); }
         if tags != 0 && !sched::try_wake_poll_tagged(tags) { sched::request_poll_wake_tagged(tags); }
     }
@@ -6890,7 +6888,7 @@ pub fn drm_tick() {
             crate::pci::serial_debug(" flips_sub=");
             crate::pci::serial_debug_hex_64(FLIPS_SUBMITTED.load(Ordering::Relaxed));
             crate::pci::serial_debug(" flips_del=");
-            crate::pci::serial_debug_hex_64(DELIVERED_SEQ.load(Ordering::Relaxed));
+            crate::pci::serial_debug_hex_64(DELIVERED_SEQ.total());
             crate::pci::serial_debug(" dirtyfb=");
             crate::pci::serial_debug_hex_64(DIRTYFB_CALLS.load(Ordering::Relaxed));
             crate::pci::serial_debug(" clips=");
@@ -7083,7 +7081,7 @@ pub fn drm_tick() {
         drop(ready);
         drop(pend);
         LAST_FLIP_DELIVER_TICK.store(now, Ordering::Relaxed);
-        DELIVERED_SEQ.fetch_add(1, Ordering::Relaxed);
+        DELIVERED_SEQ.bump();
         drm_event_wake(o);
     }
 }
@@ -7105,7 +7103,7 @@ pub fn drm_read_events(open_id: u32, out: &mut [u8]) -> usize {
 }
 
 /// Poll readiness for a card fd: true when an event of `open_id` is queued.
-pub fn drm_has_events(open_id: u32) -> bool {
+fn drm_has_events(open_id: u32) -> bool {
     READY_EVENTS.lock().iter().any(|&(o, _)| o == open_id)
 }
 
@@ -8079,7 +8077,7 @@ impl DrmDeviceInterface {
         out[2] = FLIPS_IRQ_DELIVERED.load(Ordering::Relaxed);
         out[3] = crate::vgpu::stat(crate::vgpu::VgStat::CtrlqParked);
         out[4] = crate::vgpu::stat(crate::vgpu::VgStat::IntxSpurious);
-        out[5] = DELIVERED_SEQ.load(Ordering::Relaxed);
+        out[5] = DELIVERED_SEQ.total();
         out[6] = crate::vgpu::stat(crate::vgpu::VgStat::CtrlqSync);
         out[7] = crate::vgpu::stat(crate::vgpu::VgStat::CtrlqTimeouts);
         Ok(0)

@@ -1221,7 +1221,7 @@ pub fn seed_dirs(sb: u32, dirs: &[(&[u8], u32)]) -> R<()> {
 /// instance alive (detached) until they close.
 pub fn sb_destroy(sb_root: &[u8]) {
     let Ok(s) = core::str::from_utf8(sb_root) else { return };
-    unmount(s, true);
+    if let Some(m) = find_mnt(s) { unmount(s, m.port, true); }
 }
 
 fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, fl: vfs_server::MountFlags, outer: Option<u32>, fstype: &'static str) -> isize {
@@ -1299,11 +1299,12 @@ pub fn serves(port: u32) -> bool { MOUNTS.lock().iter().any(|m| m.port == port) 
 /// True when a memfs mount is at `prefix`.
 pub fn is_mounted(prefix: &str) -> bool { MOUNTS.lock().iter().any(|m| m.prefix == prefix) }
 
-/// umount(2) of the memfs at `prefix`. Busy = an open file or a mapping: EBUSY (the caller looks for a task's cwd inside).
+/// umount(2) of the memfs at `prefix` served on `port` (EINVAL when that one is gone). Busy = an open file or a
+/// mapping: EBUSY (the caller looks for a task's cwd inside).
 /// MNT_FORCE changes nothing, as on Linux; `detach` (MNT_DETACH) removes the path now and
 /// keeps the filesystem alive until its last handle and mapping are gone.
-pub fn unmount(prefix: &str, detach: bool) -> isize {
-    let Some(m) = find_mnt(prefix) else { return -22 };
+pub fn unmount(prefix: &str, port: u32, detach: bool) -> isize {
+    let Some(m) = MOUNTS.lock().iter().find(|m| m.port == port && m.prefix == prefix).cloned() else { return -22 };
     let held = !idle(&m);
     if !detach && held { return -16; }
     {

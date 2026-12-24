@@ -442,13 +442,13 @@ fn a_mount_event_is_reported_once_per_open_file() {
     change(&s, 0);
     assert_eq!((ev(a), ev(b)), (POLLIN | POLLPRI | POLLERR, POLLIN | POLLPRI | POLLERR));
     assert_eq!((ev(a), ev(b)), (POLLIN, POLLIN));
-    assert!(s.poll_info(Ino(ino), a).is_some());
+    assert!(s.poll_edge(Ino(ino), a, POLLIN).is_some());
     let (c, _) = s.open(Ino(other), 0, &Cx::root()).unwrap();
-    assert!(s.poll_info(Ino(other), c).is_none(), "no source of events: the caller treats it as always ready");
+    assert!(s.poll_edge(Ino(other), c, POLLIN).is_none(), "no source of events: the caller treats it as always ready");
     // another namespace: its change is no event here, and this one's is none there
     OPEN_AS.store(1, Ordering::Relaxed);
     let (d, _) = s.open(Ino(ino), 0, &Cx::root()).unwrap();
-    let seq = |fh| s.poll_info(Ino(ino), fh).unwrap().1;
+    let seq = |fh| s.poll_edge(Ino(ino), fh, POLLIN).unwrap().2;
     let (sa, sd) = (seq(a), seq(d));
     change(&s, 1);
     assert_eq!((ev(a), ev(d)), (POLLIN, POLLIN | POLLPRI | POLLERR));
@@ -456,6 +456,35 @@ fn a_mount_event_is_reported_once_per_open_file() {
     change(&s, 0);
     rd(&s, ino, a, 0, 16).unwrap();
     assert_eq!((ev(a), ev(d)), (POLLIN | POLLPRI | POLLERR, POLLIN), "a read does not take the event");
+}
+
+/// The mount table changes while the poll looks at it: the answer that has the event has the number of the change.
+#[test]
+fn pages_event_and_its_edge_are_of_one_moment() {
+    static VER: AtomicU64 = AtomicU64::new(1);
+    static MOVE: AtomicU64 = AtomicU64::new(0);
+    let s = Synth::new("proc");
+    // Every look finds the version that was there and is followed by a change, as long as MOVE lasts.
+    s.set_page_events(|_| {
+        let v = VER.load(Ordering::Relaxed);
+        if MOVE.load(Ordering::Relaxed) != 0 { MOVE.fetch_sub(1, Ordering::Relaxed); VER.fetch_add(1, Ordering::Relaxed); }
+        v
+    });
+    let ino = s.add(ROOT, b"mountinfo", Spec::pages(Arc::new(|t, _cx, _tok| { t.push_str("x"); Ok(()) }))).unwrap();
+    let (fh, _) = s.open(Ino(ino), 0, &Cx::root()).unwrap();
+    let mut last = None;
+    // What an EPOLLET registration would report.
+    let mut take = || {
+        let (ev, _, seq) = s.poll_edge(Ino(ino), fh, POLLIN | POLLOUT).unwrap();
+        if last == Some(seq) { return 0; }
+        last = Some(seq);
+        ev
+    };
+    assert_eq!(take(), POLLIN);
+    MOVE.store(1, Ordering::Relaxed);
+    // The change falls into the first of these; one of them reports it.
+    assert!((0..3).fold(0, |e, _| e | take()) & POLLPRI != 0, "the event was taken with the number of the version before");
+    assert_eq!(take(), 0);
 }
 
 #[test]

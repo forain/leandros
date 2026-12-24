@@ -56,7 +56,7 @@ def main():
         run(f"mkdir -p /mnt/lz; mount -t f2fs /dev/{dev} /mnt/lz && head -c 2097152 /dev/zero > /mnt/lz/big; "
             "echo data > /mnt/lz/small; sync; umount /mnt/lz; echo PREP_DONE")
         for kind in ("fd", "mmap"):
-            o = run(f"mount -t f2fs /dev/{dev} /mnt/lz; echo M_RC=$?; /bin/fsmodhold {kind} /mnt/lz/big > /tmp/h-{kind} 2>&1 & HK=$!; sleep 2; cat /tmp/h-{kind}; "
+            o = run(f"mount -t f2fs /dev/{dev} /mnt/lz; echo M_RC=$?; rm -f /tmp/h-{kind}; /bin/fsmodhold {kind} /mnt/lz/big > /tmp/h-{kind} 2>&1 & HK=$!; /bin/fsmodhold wait /tmp/h-{kind}; cat /tmp/h-{kind}; "
                     f"/bin/fsmodhold umountl /mnt/lz; echo UL_RC=$?; grep -c ' /mnt/lz ' /proc/mounts; ls /mnt/lz | wc -l; echo UL_END")
             check(f"f2fs {kind}: umount -l succeeds, gone from /proc/mounts, path empty",
                   "M_RC=0" in o and "READY" in o and re.search(r"UL_RC=0\s*\n0\s*\n0\s*\nUL_END", o) is not None, o.strip()[-200:])
@@ -71,7 +71,7 @@ def main():
         check("f2fs: a second mount of a mounted device shares the instance (same data, no second instance)",
               "A_RC=0" in o and re.search(r"B_RC=0\s*\n1\s*\nviaA\s*\nDB_END", o) is not None, o.strip()[-200:])
         run("umount /mnt/lz2; umount /mnt/lz; echo DU_END")
-        o = run(f"mount -t f2fs /dev/{dev} /mnt/lz; /bin/fsmodhold fd /mnt/lz/big > /tmp/h-db 2>&1 & HK=$!; sleep 2; /bin/fsmodhold umountl /mnt/lz; echo UL_RC=$?; "
+        o = run(f"mount -t f2fs /dev/{dev} /mnt/lz; rm -f /tmp/h-db; /bin/fsmodhold fd /mnt/lz/big > /tmp/h-db 2>&1 & HK=$!; /bin/fsmodhold wait /tmp/h-db; /bin/fsmodhold umountl /mnt/lz; echo UL_RC=$?; "
                 f"mount -t f2fs /dev/{dev} /mnt/lz2; echo C_RC=$?; grep -c ' /mnt/lz2 ' /proc/mounts; echo DD_END")
         check("f2fs: a new mount of the device is EBUSY while the lazily detached volume is alive",
               re.search(r"UL_RC=0[\s\S]*C_RC=[1-9]\d*\s*\n0\s*\nDD_END", o) is not None, o.strip()[-200:])
@@ -80,7 +80,7 @@ def main():
         # --- race: umount -l (file kept busy) against repeated mounts of the same device, 2 rounds of ~5 s ---
         for rnd in (1, 2):
             o = run(f"mount -t f2fs /dev/{dev} /mnt/lz; echo R_M=$?; echo race{rnd} > /mnt/lz/race{rnd}; rm -f /tmp/race.end; "
-                    "/bin/fsmodhold fd /mnt/lz/big > /tmp/h-race 2>&1 & HK=$!; sleep 1; "
+                    "rm -f /tmp/h-race; /bin/fsmodhold fd /mnt/lz/big > /tmp/h-race 2>&1 & HK=$!; /bin/fsmodhold wait /tmp/h-race; "
                     f"( E=$(( $(date +%s) + 5 )); while [ $(date +%s) -lt $E ]; do mount -t f2fs /dev/{dev} /mnt/lz2 2>/tmp/mnt.err; R=$?; "
                     "if [ $R -eq 0 ]; then echo RACE_OK; umount -l /mnt/lz2; else echo RACE_FAIL $(cat /tmp/mnt.err); fi; done > /tmp/race.out 2>&1; "
                     "echo LOOP_RC=$? at $(date +%s) until $E > /tmp/race.end ) & ML=$!; "
@@ -102,7 +102,7 @@ def main():
         run(setup + "echo OV_PREP")
         mnt = "mount -t overlay overlay -o lowerdir=/tmp/ov/l,upperdir=/tmp/ov/u,workdir=/tmp/ov/w /tmp/ov/m"
         for kind in ("fd", "mmap"):
-            o = run(f"{mnt}; echo M_RC=$?; /bin/fsmodhold {kind} /tmp/ov/m/big > /tmp/oh-{kind} 2>&1 & HK=$!; sleep 2; cat /tmp/oh-{kind}; "
+            o = run(f"{mnt}; echo M_RC=$?; rm -f /tmp/oh-{kind}; /bin/fsmodhold {kind} /tmp/ov/m/big > /tmp/oh-{kind} 2>&1 & HK=$!; /bin/fsmodhold wait /tmp/oh-{kind}; cat /tmp/oh-{kind}; "
                     "/bin/fsmodhold umountl /tmp/ov/m; echo UL_RC=$?; grep -c ' /tmp/ov/m ' /proc/mounts; ls /tmp/ov/m | wc -l; echo UL_END")
             check(f"overlay {kind}: umount -l succeeds, gone from /proc/mounts, path empty",
                   "M_RC=0" in o and "READY" in o and re.search(r"UL_RC=0\s*\n0\s*\n0\s*\nUL_END", o) is not None, o.strip()[-200:])

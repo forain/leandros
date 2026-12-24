@@ -603,7 +603,7 @@ impl UnixRing {
     /// before its first byte.
     fn write(&mut self, data: *const u8, len: usize) -> Result<usize, i32> {
         if self.wbusy { return Ok(0); }
-        if !self.rbusy { self.grow(len); }
+        if !self.rbusy { self.grow(len, RING_MAX); }
         let cap = self.buf.len();
         let n = len.min(cap - self.count);
         let mut done = 0usize;
@@ -664,7 +664,7 @@ impl UnixRing {
     /// direction; a span with `n == 0` when the ring is full.
     fn reserve_write(&mut self, len: usize) -> Option<RingSpan> {
         if self.wbusy { return None; }
-        if !self.rbusy { self.grow(len); }
+        if !self.rbusy { self.grow(len, RING_MAX); }
         let cap = self.buf.len();
         let n = len.min(cap - self.count);
         if n > 0 { self.wbusy = true; }
@@ -735,21 +735,28 @@ impl UnixRing {
         Ok(Some((to_read, full)))
     }
 
-    /// Bytes that can still be queued before a send would see EAGAIN.
-    fn space(&self) -> usize {
-        RING_MAX - self.count
+    /// Bytes that can still be queued before a stream's send would see EAGAIN.
+    fn space(&self) -> usize { RING_MAX.saturating_sub(self.count) }
+
+    /// May another record be queued? As on Linux (sock_alloc_send_pskb) until what waits reaches the send buffer, whatever the
+    /// length of the new one, which may go over it. So the answer to poll does not depend on a length it cannot know.
+    fn dgram_open(&self, sndbuf: usize) -> bool { self.nrec == 0 || self.dgram_charge() < sndbuf.min(RING_MAX) }
+
+    /// POLLOUT: a stream has space, a record socket three quarters of its send buffer (Linux unix_writable).
+    fn writable(&self, stream: bool, sndbuf: usize) -> bool {
+        if stream { self.space() > 0 } else { self.nrec == 0 || self.dgram_charge() * 4 <= sndbuf.min(RING_MAX) }
     }
 
-    /// Make room for up to `want` more bytes (bounded by RING_MAX), growing
+    /// Make room for up to `want` more bytes (`max` in all), growing
     /// the buffer and linearising its contents. An allocation failure keeps
     /// the current buffer; the write then places what fits (or EAGAINs).
-    fn grow(&mut self, want: usize) {
-        let need = (self.count + want).min(RING_MAX);
+    fn grow(&mut self, want: usize, max: usize) {
+        let need = (self.count + want).min(max);
         let cap = self.buf.len();
         if need <= cap { return; }
         let mut new_cap = cap.max(RING_INIT);
         while new_cap < need { new_cap = new_cap.saturating_mul(2); }
-        let new_cap = new_cap.min(RING_MAX);
+        let new_cap = new_cap.min(max);
         // At the limit for all sockets a ring with data keeps its size: the writer waits until the reader has taken some. An empty
         // one may grow, or a waiting writer would never be woken.
         if self.count != 0 && sockmem_full(new_cap - cap) { return; }
@@ -791,15 +798,8 @@ impl UnixRing {
         if len > UNIX_DGRAM_MAX || len > sndbuf.saturating_sub(32) {
             return Err(-90);
         }
-        if self.space() < 4 + len {
-            return Ok(None);
-        }
-        // Linux's sock_alloc_send_pskb: the send waits while what the socket
-        // has in flight already reaches SO_SNDBUF (it may overshoot by one).
-        if self.nrec > 0 && self.dgram_charge() >= sndbuf {
-            return Ok(None);
-        }
-        self.grow(4 + len);
+        if !self.dgram_open(sndbuf) { return Ok(None); }
+        self.grow(4 + len, RING_MAX + 4 + UNIX_DGRAM_MAX);
         if self.buf.len() - self.count < 4 + len {
             return Ok(None); // could not grow
         }
@@ -1253,6 +1253,13 @@ fn unix_conn_slot(conns: &mut alloc::vec::Vec<UnixConn>) -> Option<usize> {
 /// Arrival order of connections on AF_UNIX backlogs (`UnixConn::pending_ord`).
 static PENDING_ORD: AtomicU64 = AtomicU64::new(1);
 
+/// Edge counter of the listener `sock_id`: one for every connection that joins its backlog. Several listeners share one: an edge
+/// that was another's is at most a report of a connection that nobody has accepted yet.
+fn listen_edge(sock_id: u64) -> &'static sched::edge::EdgeSeq {
+    static EDGES: [sched::edge::EdgeSeq; 64] = [const { sched::edge::EdgeSeq::new(0) }; 64];
+    &EDGES[sock_id as usize % EDGES.len()]
+}
+
 /// The oldest connection waiting on the backlog of listener `sock_id`.
 fn unix_backlog_head(conns: &[UnixConn], sock_id: u64) -> Option<usize> {
     if sock_id == 0 { return None; }
@@ -1662,6 +1669,7 @@ fn sock_opts(ofd: u32) -> SockOpts { SOCK_OPTS.get(ofd) }
 fn new_ofd() -> u32 {
     let id = vfs::ofd::alloc();
     SOCK_OPTS.forget(id);
+    unixdg::closed(id);
     id
 }
 
@@ -1676,6 +1684,7 @@ fn ofd_put(ofd: u32, domain: u8) {
 /// Description `ofd` is gone, and with it what is kept by its id. No net lock held.
 fn ofd_gone(ofd: u32, domain: u8) {
     SOCK_OPTS.forget(ofd);
+    if domain as usize == AF_UNIX { unixdg::closed(ofd); }
     if domain as usize == AF_NETLINK { nlsock::closed(ofd); }
 }
 
@@ -1691,6 +1700,9 @@ fn unix_sndbuf(ofd: u32) -> usize {
 fn set_sock_opts(ofd: u32, o: SockOpts) { SOCK_OPTS.update(ofd, |old| SockOpts { shut: old.shut, ..o }); }
 
 /// Change the shutdown bits of description `ofd`: `f` of the old ones.
+/// The edge counter of a poll answer that shows `shut`: with the bits in it they are always of one moment, and a shutdown is an
+/// edge by itself.
+fn shut_edge(seq: u64, shut: u8) -> u64 { seq.wrapping_add((shut as u64) << 56) }
 fn set_shut(ofd: u32, f: impl FnOnce(u8) -> u8) { SOCK_OPTS.update(ofd, |o| SockOpts { shut: f(o.shut), ..o }); }
 
 /// Push `o` into a TCP socket. Keepalive is Linux's (the vendored smoltcp's
@@ -6907,6 +6919,7 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
         dbg(if ua.host.is_none() { " abstract\r\n" } else { " path\r\n" });
         // A listener parked in accept/poll now has a pending connect on its
         // address (K2 real blocking).
+        listen_edge(sock_id).bump();
         sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::UNIX, sock_id as u32));
         ok_reply()
     }
@@ -9812,6 +9825,15 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         let mut o = sock_opts(e.ofd);
         o.sndbuf = (v * 2).max(SNDBUF_MIN);
         set_sock_opts(e.ofd, o);
+        // There may be room now (Linux: sk_write_space).
+        match e.state {
+            SockState::UnixConnected { conn_idx, .. } | SockState::UnixPendingAccept { conn_idx, .. } if e.sock_type != SOCK_STREAM as u8 => {
+                let is_a = !matches!(e.state, SockState::UnixConnected { is_a: false, .. });
+                if let Some(c) = UNIX_CONNS.lock().get_mut(conn_idx).filter(|c| c.in_use) { c.seq = c.seq.wrapping_add(1); }
+                sched::wake_poll_key(unix_wr_key(conn_idx, is_a));
+            }
+            _ => if e.domain as usize == AF_UNIX { unixdg::sndbuf_set(e.ofd); }
+        }
         return ok_reply();
     }
     // SO_RCVBUF, and SO_RCVBUFFORCE that may pass rmem_max: stored as SO_SNDBUF is. It bounds the window a TCP socket offers;
@@ -11420,10 +11442,12 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
     // slot (`close_entry` removes it first).
     let (revents, seq, tag): (u64, Option<u64>, Option<sched::PollTag>) = match state {
         SockState::UnixConnected { conn_idx, is_a } => {
+            let stream = sock_type == SOCK_STREAM as u8;
+            let sndbuf = if stream { 0 } else { unix_sndbuf(ofd) };
             let conns = UNIX_CONNS.lock();
             let conn = &conns[conn_idx];
             let readable   = if is_a { conn.ring_ba.count } else { conn.ring_ab.count };
-            let write_free = if is_a { conn.ring_ab.space() } else { conn.ring_ba.space() };
+            let writable = if is_a { &conn.ring_ab } else { &conn.ring_ba }.writable(stream, sndbuf);
             let peer_closed = if is_a { conn.closed_b } else { conn.closed_a };
             let mut ev = 0;
             // Peer-closed asserts readable: the pending EOF must wake
@@ -11435,7 +11459,7 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
             let read_eof   = peer_closed || conn.wr_shut(!is_a) || conn.rd_shut(is_a);
             let write_dead = peer_closed || conn.wr_shut(is_a)  || conn.rd_shut(!is_a);
             if readable > 0 || read_eof || !conn.in_use { ev |= POLLIN; }
-            if conn.in_use && !write_dead && write_free > 0 { ev |= POLLOUT; }
+            if conn.in_use && !write_dead && writable { ev |= POLLOUT; }
             // POLLHUP stays reserved for a whole-connection teardown. Linux
             // reports a half-close as readable-at-EOF (POLLRDHUP), never as a
             // hangup, and asserting POLLHUP here would make an epoll client
@@ -11449,15 +11473,17 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
             // Connector (end A) awaiting accept: established + writable now (Linux),
             // so a client that waits for POLLOUT before its first write proceeds.
             // Readable once the peer accepts and replies (ring_ba) or the conn dies.
+            let stream = sock_type == SOCK_STREAM as u8;
+            let sndbuf = if stream { 0 } else { unix_sndbuf(ofd) };
             let conns = UNIX_CONNS.lock();
             let conn = &conns[conn_idx];
             let readable   = conn.ring_ba.count;
-            let write_free = conn.ring_ab.space();
+            let writable = conn.ring_ab.writable(stream, sndbuf);
             let mut ev = 0;
             // Pre-accept the connector is end A, so its own half-close applies
             // here the same way it does once the connection is established.
             if readable > 0 || !conn.in_use || conn.rd_shut(true) { ev |= POLLIN; }
-            if conn.in_use && !conn.closed_b && !conn.wr_shut(true) && write_free > 0 { ev |= POLLOUT; }
+            if conn.in_use && !conn.closed_b && !conn.wr_shut(true) && writable { ev |= POLLOUT; }
             if !conn.in_use || conn.closed_b { ev |= POLLHUP; }
             // End A's full tag, not just the connection's: accept() turns this
             // socket into UnixConnected { is_a: true } and then wakes the
@@ -11487,15 +11513,15 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
                 let bound = BOUND_PATHS.lock();
                 if !bound[bound_idx].in_use { (0, 0) } else { (bound[bound_idx].sock_id, bound[bound_idx].shut) }
             };
-            let pending = listen_sock_id != 0
-                && unix_backlog_head(&UNIX_CONNS.lock(), listen_sock_id).is_some();
+            let (pending, seq) = listen_edge(listen_sock_id).probe(|| listen_sock_id != 0
+                && unix_backlog_head(&UNIX_CONNS.lock(), listen_sock_id).is_some());
             // A connect() to this listener wakes with poll_tag(UNIX, sock_id)
             // (see handle_connect), keyed on the SAME sock_id this arm matches.
             let tag = if listen_sock_id != 0 {
                 // Foreign: connect() wakes it bit-only (handle_connect).
                 Some(sched::PollTag::foreign(sched::poll_tag(sched::poll_class::UNIX, listen_sock_id as u32)))
             } else { None };
-            (if pending { POLLIN } else { 0 } | shut_events(shut), None, tag)
+            (if pending { POLLIN } else { 0 } | shut_events(shut), Some(shut_edge(seq, shut)), tag)
         }
         // A wildcard UDP server: readable when any of its stacks holds a
         // datagram; its edge-seq is the sum of its sockets' (any one moving
@@ -11521,7 +11547,7 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
             }
             let mut ev = (if readable { POLLIN } else { 0 }) | (if writable { POLLOUT } else { 0 });
             ev |= shut_events(shut);
-            (ev, Some(seq), Some(socks_tag(&socks)))
+            (ev, Some(shut_edge(seq, shut)), Some(socks_tag(&socks)))
         }
         SockState::InetConnected { socket_handle, sid, .. } => {
             drop(tbls);
@@ -11586,7 +11612,7 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
             // The daemon wakes this tag whenever the socket's readiness moves
             // during one of its passes (see `net_daemon`).
             drop(stack);
-            (ev, seq, sock_tag(&ent))
+            (ev, seq.map(|q| shut_edge(q, shut)), sock_tag(&ent))
         }
         SockState::InetListening { lid, .. } => {
             drop(tbls);
@@ -11626,10 +11652,11 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
                 } else { icmp_readable(s, h) };
                 if readable { ev |= POLLIN; }
             }
-            ev |= shut_events(sock_opts(ent.ofd).shut);
+            let shut = sock_opts(ent.ofd).shut;
+            ev |= shut_events(shut);
             // The daemon wakes it like any UDP socket (`readiness_moved`
             // covers ICMP, each mirror under its own key); a MSG_PEEK recv changes no readiness.
-            (ev, if any { Some(seq) } else { None }, sock_tag(&ent))
+            (ev, if any { Some(shut_edge(seq, shut)) } else { None }, sock_tag(&ent))
         }
         // A UDP or ping socket with no smoltcp socket yet can always be
         // written to: its first sendto() creates one. Edge-seq 0: one
@@ -11642,7 +11669,11 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
             drop(tbls);
             (POLLOUT, Some(0), sock_tag(&ent))
         }
-        SockState::IcmpUnbound => { drop(tbls); (POLLOUT | shut_events(sock_opts(ent.ofd).shut), Some(0), sock_tag(&ent)) }
+        SockState::IcmpUnbound => {
+            drop(tbls);
+            let shut = sock_opts(ent.ofd).shut;
+            (POLLOUT | shut_events(shut), Some(shut_edge(0, shut)), sock_tag(&ent))
+        }
         SockState::Unbound { domain, .. } if domain == AF_NETLINK as u8 => {
             drop(tbls);
             let (readable, gen) = nlsock::poll_state(ofd);

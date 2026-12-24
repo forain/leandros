@@ -20,6 +20,8 @@ const DGRAM_QLEN: usize = 10;
 pub(super) struct DgMsg {
     /// ofd of the sending socket: its wmem is charged until this is consumed.
     pub sender: u32,
+    /// The [`Wmem`] it is charged to; set when it is queued.
+    pub wmem: u64,
     pub data: Vec<u8>,
     /// The sender's bound name as getsockname reports it; empty = unnamed.
     pub from: Vec<u8>,
@@ -30,8 +32,10 @@ pub(super) struct DgMsg {
 
 struct Inbox {
     q: VecDeque<DgMsg>,
-    charge: usize,
     seq: u64,
+    /// Edge counter of the senders that are connected to it: every message that is taken makes room. Each inbox starts at a
+    /// number of its own, so that a sender sees an edge too when the inbox goes away or it connects to another.
+    room: u64,
     /// `sock_id` this socket is connected to (0 = none): the only sender
     /// allowed to reach it (Linux `unix_may_send`).
     peer: u64,
@@ -41,6 +45,7 @@ struct Inbox {
 }
 
 static UNIX_INBOX: Mutex<BTreeMap<u64, Inbox>> = Mutex::new(BTreeMap::new());
+static ROOM_NEXT: AtomicU64 = AtomicU64::new(1);
 static AUTOBIND_NEXT: AtomicU32 = AtomicU32::new(1);
 
 /// Key of "the inbox of `sid` became readable".
@@ -51,31 +56,55 @@ pub(super) fn wr_key(sid: u64) -> u64 { sched::poll_key(sched::poll_class::UNIX_
 /// Key of "a datagram charged to sender `ofd` was consumed or dropped".
 pub(super) fn snd_key(ofd: u32) -> u64 { sched::poll_key(sched::poll_class::UNIX_DGS, ofd) }
 
-/// Per-sender wmem: bytes (data + `DGRAM_OVERHEAD` each) a sending socket has
-/// queued in other sockets' inboxes. They are bounded by its SO_SNDBUF.
-/// A leaf lock, never held together with `UNIX_INBOX`.
-static DG_WMEM: Mutex<BTreeMap<u32, usize>> = Mutex::new(BTreeMap::new());
+/// What a sending socket has queued in other sockets' inboxes (Linux sk_wmem_alloc), bounded by its SO_SNDBUF.
+struct Wmem {
+    /// Its own name: a message of a socket that is closed must not be counted for the next one with its ofd.
+    id: u64,
+    /// Data and `DGRAM_OVERHEAD` of each message.
+    used: usize,
+    /// Edge counter: a message was taken, or the send buffer has another size.
+    edge: u64,
+}
 
-/// Charge `n` to `ofd` unless that would pass `limit` (an empty sender may
-/// always queue one datagram).
-fn wmem_charge(ofd: u32, n: usize, limit: usize) -> bool {
+/// By ofd, from the first send to the last close. A leaf lock: `push` takes it under `UNIX_INBOX`.
+static DG_WMEM: Mutex<BTreeMap<u32, Wmem>> = Mutex::new(BTreeMap::new());
+
+/// Charge `n` to `ofd` unless `limit` is reached already (Linux sock_alloc_send_pskb: the last message may go over it, so that
+/// a send does not fail for its length where poll said that there is room). The id to release it with.
+fn wmem_charge(ofd: u32, n: usize, limit: usize) -> Option<u64> {
     let mut m = DG_WMEM.lock();
-    let used = m.get(&ofd).copied().unwrap_or(0);
-    if used != 0 && used + n > limit { return false; }
-    m.insert(ofd, used + n);
-    true
+    let w = m.entry(ofd).or_insert_with(|| Wmem { id: ROOM_NEXT.fetch_add(1, Ordering::Relaxed), used: 0, edge: 0 });
+    if w.used >= limit { return None; }
+    w.used += n;
+    Some(w.id)
 }
 
-fn wmem_release(ofd: u32, n: usize) {
-    {
+/// Linux unix_writable: a sender polls writable while at most a quarter of its send buffer is in use.
+fn wmem_ok(used: usize, limit: usize) -> bool { used * 4 <= limit }
+
+fn wmem_release(ofd: u32, id: u64, n: usize) {
+    let limit = unix_sndbuf(ofd);
+    let ok = {
         let mut m = DG_WMEM.lock();
-        if let Some(u) = m.get_mut(&ofd) {
-            *u = u.saturating_sub(n);
-            if *u == 0 { m.remove(&ofd); }
-        }
-    }
+        let Some(w) = m.get_mut(&ofd).filter(|w| w.id == id) else { return };
+        w.used = w.used.saturating_sub(n);
+        w.edge = w.edge.wrapping_add(1);
+        wmem_ok(w.used, limit)
+    };
     sched::wake_poll_key(snd_key(ofd));
+    // The key of its pollers.
+    if ok { sched::wake_poll_key(sock_state_key(ofd)); }
 }
+
+/// SO_SNDBUF of `ofd` was set: there may be room now.
+pub(super) fn sndbuf_set(ofd: u32) {
+    let Some(()) = DG_WMEM.lock().get_mut(&ofd).map(|w| w.edge = w.edge.wrapping_add(1)) else { return };
+    sched::wake_poll_key(snd_key(ofd));
+    sched::wake_poll_key(sock_state_key(ofd));
+}
+
+/// Description `ofd` is gone, or new.
+pub(super) fn closed(ofd: u32) { DG_WMEM.lock().remove(&ofd); }
 
 /// The entry of `fd` when it is an AF_UNIX SOCK_DGRAM socket that is not a
 /// socketpair end: state `Unbound` or `UnixListening` (bound).
@@ -115,12 +144,20 @@ fn name_of_sid(sid: u64) -> Option<Vec<u8>> {
 }
 
 pub(super) fn create(sid: u64, peer: u64) {
-    UNIX_INBOX.lock().insert(sid, Inbox { q: VecDeque::new(), charge: 0, seq: 0, peer, shut_rd: false, passcred: false });
+    UNIX_INBOX.lock().insert(sid, Inbox { q: VecDeque::new(), seq: 0, room: ROOM_NEXT.fetch_add(1, Ordering::Relaxed) << 32, peer, shut_rd: false, passcred: false });
 }
 
 /// SO_PASSCRED of the bound socket `sid` is `on`.
 pub(super) fn set_passcred(sid: u64, on: bool) {
     if let Some(ib) = UNIX_INBOX.lock().get_mut(&sid) { ib.passcred = on; }
+}
+
+/// Messages that nobody will read, already `unqueued`: their senders have the room again. No lock held.
+fn drop_queue(q: VecDeque<DgMsg>) {
+    for m in q {
+        wmem_release(m.sender, m.wmem, m.data.len() + DGRAM_OVERHEAD);
+        fds_release(m.fds);
+    }
 }
 
 /// The last reference to the address went away: drop the queue (and the fds
@@ -133,18 +170,16 @@ pub(super) fn destroy(sid: u64) {
         ib
     };
     if let Some(ib) = ib {
-        for m in ib.q {
-            wmem_release(m.sender, m.data.len() + DGRAM_OVERHEAD);
-            fds_release(m.fds);
-        }
+        drop_queue(ib.q);
         sched::wake_poll_key(rd_key(sid));
         sched::wake_poll_key(wr_key(sid));
     }
 }
 
-fn is_full(ib: &Inbox, n: usize) -> bool {
-    ib.q.len() > DGRAM_QLEN
-        || (!ib.q.is_empty() && ib.charge + n + DGRAM_OVERHEAD > UNIX_SNDBUF_DEFAULT as usize)
+/// Is the inbox `dst` full for the socket `me` (0: not bound)? Its length counts, as on Linux; what the messages hold is the
+/// matter of their senders. Two sockets that are connected to each other, and one that sends to itself, know no such limit.
+fn is_full(ib: &Inbox, dst: u64, me: u64) -> bool {
+    ib.q.len() > DGRAM_QLEN && (me == 0 || (me != dst && ib.peer != me))
 }
 
 /// Queue `msg` for `dst`. Errors hand the message back (the caller drops
@@ -159,13 +194,13 @@ fn push(my_sid: u64, dst: u64, mut msg: DgMsg, named: bool) -> Result<usize, (i3
     let Some(ib) = m.get_mut(&dst) else { return Err((-111, msg)) };
     if ib.peer != 0 && ib.peer != my_sid { return Err((-1, msg)); }
     if ib.shut_rd { return Err((-32, msg)); }
-    if is_full(ib, n) { return Err((-11, msg)); }
+    if is_full(ib, dst, my_sid) { return Err((-11, msg)); }
     // The sender's own budget (Linux sk_wmem_alloc vs sk_sndbuf). Taken under
     // the inbox lock so a failed push never leaves a charge: the two locks
     // are leaves, DG_WMEM is only ever the inner one here.
-    if !wmem_charge(sender, n + DGRAM_OVERHEAD, limit) { return Err((-11, msg)); }
+    let Some(id) = wmem_charge(sender, n + DGRAM_OVERHEAD, limit) else { return Err((-11, msg)) };
+    msg.wmem = id;
     if !named && !ib.passcred { msg.cred = None; }
-    ib.charge += n + DGRAM_OVERHEAD;
     ib.seq = ib.seq.wrapping_add(1);
     msg.fds = msg.fds.queued();
     ib.q.push_back(msg);
@@ -181,17 +216,17 @@ pub(super) fn pop(sid: u64, peek: bool) -> Pop {
     let Some(ib) = m.get_mut(&sid) else { return Pop::Gone };
     if peek {
         return match ib.q.front() {
-            Some(h) => Pop::Msg(DgMsg { sender: h.sender, data: h.data.clone(), from: h.from.clone(), cred: h.cred, fds: FdBatch(None) }),
+            Some(h) => Pop::Msg(DgMsg { sender: h.sender, wmem: h.wmem, data: h.data.clone(), from: h.from.clone(), cred: h.cred, fds: FdBatch(None) }),
             None => Pop::Empty { shut: ib.shut_rd },
         };
     }
     match ib.q.pop_front() {
         Some(mut h) => {
             h.fds.unqueued();
-            ib.charge = ib.charge.saturating_sub(h.data.len() + DGRAM_OVERHEAD);
             ib.seq = ib.seq.wrapping_add(1);
+            ib.room = ib.room.wrapping_add(1);
             drop(m);
-            wmem_release(h.sender, h.data.len() + DGRAM_OVERHEAD);
+            wmem_release(h.sender, h.wmem, h.data.len() + DGRAM_OVERHEAD);
             sched::wake_poll_key(wr_key(sid));
             Pop::Msg(h)
         }
@@ -199,28 +234,51 @@ pub(super) fn pop(sid: u64, peek: bool) -> Pop {
     }
 }
 
-/// `(queued, edge seq, shut_rd)` of an inbox.
-fn state_of(sid: u64) -> (bool, u64, bool) {
-    UNIX_INBOX.lock().get(&sid).map_or((false, 0, true), |ib| (!ib.q.is_empty(), ib.seq, ib.shut_rd))
-}
-
 /// Length of the head datagram (FIONREAD).
 pub(super) fn head_len(sid: u64) -> usize {
     UNIX_INBOX.lock().get(&sid).and_then(|ib| ib.q.front().map(|m| m.data.len())).unwrap_or(0)
 }
 
-fn set_peer(sid: u64, peer: u64) {
-    if let Some(ib) = UNIX_INBOX.lock().get_mut(&sid) { ib.peer = peer; }
+/// The bound socket `sid` has another peer (0: none). What waits in its queue came by the rules of the old one, if it had one,
+/// and goes (Linux unix_dgram_disconnected). The inbox knows the old peer, the options may have forgotten it. `only`: unless
+/// the peer is this one, nothing happens (0: any).
+fn set_peer(sid: u64, peer: u64, only: u64) {
+    let q = {
+        let mut m = UNIX_INBOX.lock();
+        let Some(ib) = m.get_mut(&sid).filter(|ib| only == 0 || ib.peer == only) else { return };
+        let old = core::mem::replace(&mut ib.peer, peer);
+        if old == 0 || old == peer || ib.q.is_empty() { return; }
+        ib.seq = ib.seq.wrapping_add(1);
+        ib.room = ib.room.wrapping_add(1);
+        for d in ib.q.iter_mut() { d.fds.unqueued(); }
+        core::mem::take(&mut ib.q)
+    };
+    drop_queue(q);
+    sched::wake_poll_key(wr_key(sid));
 }
+
+/// The options of `ofd` name another peer than before: whoever waits for room in the old one looks again.
+fn peer_moved(ofd: u32) { sched::wake_poll_key(sock_state_key(ofd)); }
 
 /// Poll answer of a datagram socket (`sid` = its bound id, 0 when unbound).
 pub(super) fn poll(sid: u64, ofd: u32) -> (u64, Option<u64>, Option<sched::PollTag>) {
+    // Its own send buffer, before the options: `sndbuf_set` counts after the new size is there. `wmem_release` wakes the first
+    // key below.
+    let (used, edge) = DG_WMEM.lock().get(&ofd).map_or((0, 0), |w| (w.used, w.edge));
     let o = sock_opts(ofd);
-    let (nonempty, seq, shut) = if sid != 0 { state_of(sid) } else { (false, 0, false) };
+    // Both inboxes with their counters in one look, and the shutdown bits as part of the counter.
+    let (nonempty, shut, peer_full, seq) = {
+        let m = UNIX_INBOX.lock();
+        let (nonempty, seq, shut) = if sid == 0 { (false, 0, false) }
+            else { m.get(&sid).map_or((false, 0, true), |ib| (!ib.q.is_empty(), ib.seq, ib.shut_rd)) };
+        let (full, room) = if o.dg_peer == 0 { (false, 0) } else { m.get(&o.dg_peer).map_or((false, 0), |ib| (is_full(ib, o.dg_peer, sid), ib.room)) };
+        (nonempty, shut, full, shut_edge(seq.wrapping_add(room), o.shut))
+    };
+    let seq = seq.wrapping_add(edge);
+    let limit = if o.sndbuf == 0 { UNIX_SNDBUF_DEFAULT } else { o.sndbuf } as usize;
     let mut ev = 0u64;
     if nonempty || o.shut & SHUT_RD_BIT != 0 || (sid != 0 && shut) { ev |= POLLIN; }
-    let peer_full = o.dg_peer != 0 && UNIX_INBOX.lock().get(&o.dg_peer).map_or(false, |ib| is_full(ib, 0));
-    if !peer_full { ev |= POLLOUT; }
+    if !peer_full && wmem_ok(used, limit) { ev |= POLLOUT; }
     if o.shut & (SHUT_RD_BIT | SHUT_WR_BIT) == (SHUT_RD_BIT | SHUT_WR_BIT) { ev |= POLLHUP; }
     let mut keys = alloc::vec![sock_state_key(ofd)];
     if sid != 0 { keys.push(rd_key(sid)); }
@@ -321,10 +379,11 @@ pub(super) fn autobind(pid: u32, fd: usize) -> Result<(), i32> {
 pub(super) fn disconnect(pid: u32, fd: usize) -> Option<Message> {
     let e = dg_entry(pid, fd)?;
     let mut o = sock_opts(e.ofd);
-    o.dg_peer = 0;
+    let old = core::mem::replace(&mut o.dg_peer, 0);
     set_sock_opts(e.ofd, o);
     let (sid, _) = my_name(&e);
-    if sid != 0 { set_peer(sid, 0); }
+    if sid != 0 { set_peer(sid, 0, 0); }
+    if old != 0 { peer_moved(e.ofd); }
     Some(ok_reply())
 }
 
@@ -340,9 +399,10 @@ pub(super) fn connect(pid: u32, fd: usize, e: &SockEntry, ua: &UnixAddr) -> Mess
     let their_peer = match UNIX_INBOX.lock().get(&dst) { Some(ib) => ib.peer, None => return err_reply(-111) };
     if their_peer != 0 && their_peer != my_sid { return err_reply(-1); } // EPERM
     let mut o = sock_opts(e.ofd);
-    o.dg_peer = dst;
+    let old = core::mem::replace(&mut o.dg_peer, dst);
     set_sock_opts(e.ofd, o);
-    if my_sid != 0 { set_peer(my_sid, dst); }
+    if my_sid != 0 { set_peer(my_sid, dst, 0); }
+    if old != dst { peer_moved(e.ofd); }
     ok_reply()
 }
 
@@ -418,7 +478,7 @@ fn send_data(pid: u32, fd: usize, e: &SockEntry, data: Vec<u8>, name: Option<(us
         Ok(b) => b,
         Err((er, fds)) => { drop_fds(fds); return err_reply(er); }
     };
-    match push(my_sid, dst, DgMsg { sender: ofd, data, from, cred: Some(cred), fds }, with_cred) {
+    match push(my_sid, dst, DgMsg { sender: ofd, wmem: 0, data, from, cred: Some(cred), fds }, with_cred) {
         Ok(n) => val_reply(n as u64),
         Err((er, m)) => {
             fds_release(m.fds);
@@ -431,6 +491,8 @@ fn send_data(pid: u32, fd: usize, e: &SockEntry, data: Vec<u8>, name: Option<(us
                 // unix_dgram_disconnected), the next send is ENOTCONN.
                 o.dg_peer = 0;
                 set_sock_opts(ofd, o);
+                if my_sid != 0 { set_peer(my_sid, 0, dst); }
+                peer_moved(ofd);
             }
             err_reply(er)
         }

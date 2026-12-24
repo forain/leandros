@@ -69,7 +69,7 @@ use spin::Mutex;
 
 pub const RING: usize = 2 << 20;
 static mut RING_BUF: [u8; RING] = [0; RING];
-static HEAD: AtomicUsize = AtomicUsize::new(0);
+static POS: crate::klogpos::Pos = crate::klogpos::Pos::new();
 
 const SLOTS: u64 = 4;
 const PAGE: usize = 4096;
@@ -124,7 +124,7 @@ const JMAGIC: &[u8; 8] = b"LEANLOGJ";
 /// infallible failure there is a kernel panic). `f` returns false to stop
 /// (its allocation failed); the result is false when it did.
 pub fn tail_chunks(max: usize, f: &mut dyn FnMut(&[u8]) -> bool) -> bool {
-    let head = HEAD.load(Ordering::SeqCst);
+    let head = POS.head();
     let n = head.min(RING).min(max);
     let base = core::ptr::addr_of!(RING_BUF) as *const u8;
     let mut buf = [0u8; 2048];
@@ -143,11 +143,11 @@ pub fn tail_chunks(max: usize, f: &mut dyn FnMut(&[u8]) -> bool) -> bool {
 
 #[inline]
 pub fn push(b: u8) {
-    WRITERS.fetch_add(1, Ordering::SeqCst);
-    let i = HEAD.fetch_add(1, Ordering::SeqCst);
+    let i = POS.reserve(1);
     unsafe { *(core::ptr::addr_of_mut!(RING_BUF) as *mut u8).add(i % RING) = b; }
-    WRITERS.fetch_sub(1, Ordering::Release);
-    if b == b'\n' { mark(i); crate::kmsg::line_pushed(); }
+    let held = POS.done();
+    if b == b'\n' { mark(i); }
+    if held || b == b'\n' { crate::kmsg::line_pushed(); }
 }
 
 /// When what was pushed: (position, time) pairs in a ring of their own, at most one per millisecond. `/dev/kmsg` takes the time of
@@ -184,7 +184,7 @@ pub fn time_of(pos: usize) -> u64 {
 }
 
 /// Bytes pushed since boot.
-pub fn head() -> usize { HEAD.load(Ordering::SeqCst) }
+pub fn head() -> usize { POS.head() }
 /// Copy `b.len()` bytes from position `pos`; the caller checks afterwards that they were not overwritten (`head`).
 pub fn copy_at(pos: usize, b: &mut [u8]) {
     let base = core::ptr::addr_of!(RING_BUF) as *const u8;
@@ -205,43 +205,18 @@ pub fn byte_at(pos: usize) -> u8 { let mut b = [0u8; 1]; copy_at(pos, &mut b); b
 /// context: one atomic add for the reservation, then the copy.
 pub fn push_bytes(bytes: &[u8]) {
     if bytes.is_empty() { return; }
-    WRITERS.fetch_add(1, Ordering::SeqCst);
-    let i = HEAD.fetch_add(bytes.len(), Ordering::SeqCst);
+    let i = POS.reserve(bytes.len());
     let base = core::ptr::addr_of_mut!(RING_BUF) as *mut u8;
     for (k, &b) in bytes.iter().enumerate() {
         unsafe { *base.add((i + k) % RING) = b; }
     }
-    WRITERS.fetch_sub(1, Ordering::Release);
+    let held = POS.done();
     mark(i);
-    if bytes.contains(&b'\n') { crate::kmsg::line_pushed(); }
+    if held || bytes.contains(&b'\n') { crate::kmsg::line_pushed(); }
 }
 
-/// Pushers between their reservation and the end of their copy. The flusher
-/// snapshots `HEAD` while this is zero (briefly retried), so it does not write
-/// out a reserved run that is still being filled.
-static WRITERS: AtomicUsize = AtomicUsize::new(0);
-
-/// Last head `stable_head` proved quiescent: the fallback when writers never
-/// drain, so a reserved-but-unwritten run (reads as NUL) is never exposed.
-static LAST_STABLE: AtomicUsize = AtomicUsize::new(0);
-
-/// WRITERS++ and HEAD++ are SeqCst (a plain Acquire/Relaxed pair let the HEAD
-/// reservation become visible on another CPU before the WRITERS increment, so
-/// the flusher saw HEAD advanced with WRITERS==0 and read unwritten slots as
-/// NUL, L8.12); the loads here are SeqCst to match.
-pub fn stable_head() -> usize {
-    for _ in 0..100_000 {
-        if WRITERS.load(Ordering::SeqCst) == 0 {
-            let h = HEAD.load(Ordering::SeqCst);
-            if WRITERS.load(Ordering::SeqCst) == 0 {
-                LAST_STABLE.store(h, Ordering::Relaxed);
-                return h;
-            }
-        }
-        core::hint::spin_loop();
-    }
-    LAST_STABLE.load(Ordering::Relaxed)
-}
+/// The end of what is written: see [`crate::klogpos`]. A run that is still being filled (it reads as NUL) is never exposed.
+pub fn stable_head() -> usize { POS.stable(100_000) }
 
 const fn crc_table() -> [u32; 256] {
     let mut t = [0u32; 256];
@@ -355,7 +330,7 @@ fn report_failure(st: &mut State, ok: bool) {
 fn flush_locked(st: &mut State, mode: Mode) {
     SYNC_GEN.fetch_add(1, Ordering::AcqRel);
     let panic = mode == Mode::Panic;
-    let head = if panic { HEAD.load(Ordering::Acquire) } else { stable_head() };
+    let head = if panic { POS.head() } else { stable_head() };
     let mut pos = st.pos;
     if head == pos && !panic { return; }
     if head - pos > RING {
@@ -526,7 +501,7 @@ pub fn request_flush() { FLUSH_REQ.store(true, Ordering::Release); }
 /// Have the flusher thread write what is in the log now and wait for it, `ms` at most. For a caller that must go on even if
 /// the disk never answers. Task context, no lock held.
 pub fn flush_within(ms: u64) {
-    let head = HEAD.load(Ordering::SeqCst);
+    let head = POS.head();
     let end = sched::monotonic_ns().saturating_add(ms * 1_000_000);
     request_flush();
     loop {

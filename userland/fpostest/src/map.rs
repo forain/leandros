@@ -53,6 +53,9 @@ fn once(fd: i32, prot: i32, fl: i32, then: i32, keep: &[i32; 2], mark: u8) -> Go
 /// A number names file A and goes to file B (dup2) while another thread maps it. The mapping is all A's, with A's checks,
 /// or all B's. `a`, `b`: descriptors of the two; `want`: what comes out for each with nobody else at it.
 fn swap(o: &mut Out, what: String, a: i32, b: i32, keep: [i32; 2], prot: i32, fl: i32, then: i32, want: [Got; 2]) {
+    super::repeated(o, |o| swap_series(o, what.clone(), a, b, keep, prot, fl, then, want));
+}
+fn swap_series(o: &mut Out, what: String, a: i32, b: i32, keep: [i32; 2], prot: i32, fl: i32, then: i32, want: [Got; 2]) {
     const N: u64 = 20_000;
     for (fd, w, name) in [(a, want[0], "first"), (b, want[1], "second")] {
         let g = once(fd, prot, fl, then, &keep, b'm');

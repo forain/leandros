@@ -1397,11 +1397,11 @@ impl AddressSpace {
                 return Some(Prefill::Block { phys, pages: size.div_ceil(PAGE_SIZE) });
             }
         }
-        let Some(pages) = Self::alloc_prefill_pages(size, go_on) else {
-            // Answered with ENOMEM here: the next page fault must not take it for its own.
-            crate::memcg::forget_refusal();
-            return None;
-        };
+        let pages = Self::alloc_prefill_pages(size, go_on);
+        // A cgroup's refusal was answered here, with ENOMEM or by a try that did get the memory: the next page fault must
+        // not take it for its own.
+        crate::memcg::forget_refusal();
+        let pages = pages?;
         PREFILL_PAGED.fetch_add(1, Ordering::Relaxed);
         Some(Prefill::Pages(pages))
     }
@@ -1466,8 +1466,14 @@ impl AddressSpace {
                 order -= 1;
                 cap = order;
             }
+            if got.is_none() && crate::buddy::below_reserve(1) && !crate::buddy::user_fill_free(rem.min(CHECK_PAGES), go_on) {
+                Self::free_prefill_pages(&out);
+                return None;
+            }
             match got.or_else(|| buddy_alloc_user(0)) {
                 Some(p) => { out.set_run(have, p, 1usize << order); have += 1usize << order; }
+                // Others took what was just made free (not a cgroup's limit): once more, as long as there is cache to take.
+                None if crate::buddy::below_reserve(1) => {}
                 None => { Self::free_prefill_pages(&out); return None; }
             }
         }

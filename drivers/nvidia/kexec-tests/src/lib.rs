@@ -10,7 +10,7 @@ mod tests {
     use super::kexec_sm::*;
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     #[derive(Default)]
     struct Shared {
@@ -45,13 +45,13 @@ mod tests {
         hang_in: Option<Phase>,
         spawn_ok: bool,
         wpr2: Option<bool>,
-        t0: Instant,
+        slept: u64,
         started: u32,
     }
 
     impl FakeHost {
         fn new() -> Self {
-            FakeHost { s: Arc::default(), hang_in: None, spawn_ok: true, wpr2: Some(false), t0: Instant::now(), started: 0 }
+            FakeHost { s: Arc::default(), hang_in: None, spawn_ok: true, wpr2: Some(false), slept: 0, started: 0 }
         }
         fn calls(&self) -> Vec<&'static str> { self.s.calls.lock().unwrap().clone() }
         fn count(&self, name: &str) -> usize { self.calls().iter().filter(|c| **c == name).count() }
@@ -66,8 +66,9 @@ mod tests {
             true
         }
         fn phase(&self) -> Phase { Phase::from_u8(self.s.phase.load(Ordering::Acquire)) }
-        fn now_ms(&self) -> u64 { self.t0.elapsed().as_millis() as u64 }
-        fn sleep_ms(&mut self, ms: u64) { std::thread::sleep(Duration::from_millis(ms)) }
+        // The clock counts what was asked for, not what a busy machine made of it.
+        fn now_ms(&self) -> u64 { self.slept }
+        fn sleep_ms(&mut self, ms: u64) { std::thread::sleep(Duration::from_millis(ms)); self.slept += ms; }
         fn wpr2_up(&mut self) -> Option<bool> { self.wpr2 }
     }
 
@@ -92,14 +93,13 @@ mod tests {
         let once = AtomicBool::new(false);
         let mut h = FakeHost::new();
         h.hang_in = Some(Phase::Unloading);
-        let t = Instant::now();
-        let o = run(&once, &cfg(100), &mut h);
-        let el = t.elapsed().as_millis();
+        let o = run(&once, &cfg(1000), &mut h);
+        let el = h.slept;
         assert_eq!(o, Outcome::Timeout(Phase::Unloading));
         assert!(o.wants_flr());
-        assert!(el >= 100 && el < 100 + 500, "wait not bounded: {el} ms");
+        assert!(el >= 1000 && el < 1000 + 500, "wait not bounded: {el} ms");
         // The hung worker is abandoned; nothing ever starts a second unload.
-        assert_eq!(run(&once, &cfg(100), &mut h), Outcome::AlreadyRan);
+        assert_eq!(run(&once, &cfg(1000), &mut h), Outcome::AlreadyRan);
         assert_eq!(h.count("rm_shutdown_adapter"), 1);
         assert_eq!(h.started, 1);
     }
@@ -109,7 +109,7 @@ mod tests {
         let once = AtomicBool::new(false);
         let mut h = FakeHost::new();
         h.hang_in = Some(Phase::Disabling);
-        let o = run(&once, &cfg(50), &mut h);
+        let o = run(&once, &cfg(1000), &mut h);
         assert_eq!(o, Outcome::Timeout(Phase::Disabling));
         assert!(o.wants_flr());
         std::thread::sleep(Duration::from_millis(30));

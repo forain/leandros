@@ -154,8 +154,16 @@ static DEV: Mutex<Dev> = Mutex::new(Dev {
 });
 static POOL: Mutex<Pool> = Mutex::new(Pool { cap: 0, order: 0, phys: [0; MAX_BUFS], n: 0 });
 static STREAM: Mutex<Option<CamRef>> = Mutex::new(None);
-static SEQ: AtomicU64 = AtomicU64::new(0);
+static SEQ: sched::edge::EdgeSeq = sched::edge::EdgeSeq::new(0);
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+/// The pollers of this stream know that the camera is gone.
+static GONE_TOLD: AtomicBool = AtomicBool::new(false);
+
+/// `f` of `stream_poll` has something new: a frame is told once by the camera, that it is gone at every call.
+fn news(f: u32) -> bool {
+    let gone = f & KCAM_GONE != 0 && !GONE_TOLD.swap(true, Ordering::AcqRel);
+    f & !KCAM_GONE != 0 || gone
+}
 
 fn poll_key() -> u64 { sched::poll_key(sched::poll_class::VIDEO, 0) }
 
@@ -227,11 +235,11 @@ fn pump_tick(_ctx: usize) { pump(); }
 fn pump() {
     if let Some(g) = STREAM.try_lock() {
         if let Some(c) = g.as_ref() {
-            if c.ops.stream_poll(c.ctx) != 0 { WAKE_PENDING.store(true, Ordering::Release); }
+            if news(c.ops.stream_poll(c.ctx)) { WAKE_PENDING.store(true, Ordering::Release); }
         }
     }
     if WAKE_PENDING.load(Ordering::Acquire) {
-        SEQ.fetch_add(1, Ordering::AcqRel);
+        SEQ.bump();
         if sched::try_wake_poll_key(poll_key()) { WAKE_PENDING.store(false, Ordering::Release); }
     }
 }
@@ -259,21 +267,23 @@ pub(super) fn handle(msg: &Message, _caller: u32, _target: u32) -> Message {
             reply(r.unwrap_or(ENODEV as i64))
         }
         VFS_POLL => {
-            let revents = {
+            let (revents, seq) = SEQ.probe(|| {
                 let g = STREAM.lock();
                 match g.as_ref() {
                     Some(c) => {
                         let f = c.ops.stream_poll(c.ctx);
+                        // Told once, and it was this call: the edge is counted by the next tick.
+                        if news(f) { WAKE_PENDING.store(true, Ordering::Release); }
                         if f & KCAM_GONE != 0 || c.ops.stream_gone(c.ctx) { POLLERR }
                         else if c.ops.stream_ready(c.ctx) > 0 { POLLIN | POLLRDNORM } else { 0 }
                     }
                     None => POLLERR,
                 }
-            };
+            });
             let key = poll_key();
             let mut m = Message::empty();
             m.data[0..8].copy_from_slice(&(revents as u64).to_le_bytes());
-            m.data[8..16].copy_from_slice(&SEQ.load(Ordering::Acquire).to_le_bytes());
+            m.data[8..16].copy_from_slice(&seq.to_le_bytes());
             m.data[24..32].copy_from_slice(&sched::poll_key_bit(key).to_le_bytes());
             m.data[32] = 1;
             sched::poll_reply_put_keys(&mut m.data, &[key]);
@@ -591,6 +601,7 @@ pub(super) fn ioctl(pid: u32, fd: usize, id: u32, cmd: usize, arg: usize) -> isi
                 if d.pending[i] && cam.ops.stream_qbuf(cam.ctx, i as u32) == 0 { d.queued[i] = true; }
             }
             d.pending = [false; MAX_BUFS];
+            GONE_TOLD.store(false, Ordering::Release);
             *STREAM.lock() = Some(CamRef { ops: cam.ops.clone(), ctx: cam.ctx });
             d.streaming = true;
             0

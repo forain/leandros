@@ -48,6 +48,7 @@ fn errno_text(e: i32) -> &'static str {
         36 => "a name is too long",
         76 => "more than one disk matches",
         95 => "not supported (an f2fs image cannot be mounted from a file on f2fs, overlay or FUSE)",
+        117 => "the file system is damaged",
         _ => "mount(2) failed",
     }
 }

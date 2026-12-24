@@ -115,7 +115,7 @@ def main():
         lz = ("mkdir -p /mnt/lz /mnt/lz2; F=; for x in /dev/vd?; do head -c4 $x 2>/dev/null | grep -q XFSB || continue; D=$x; "
               "mount -t xfs -o ro $D /mnt/lz || continue; for q in files/sparse files/frag; do [ -f /mnt/lz/$q ] && F=/mnt/lz/$q && break; done; "
               "[ -n \"$F\" ] && break; umount /mnt/lz; done; echo DEV=$D F=$F; echo M_RC=$([ -n \"$F\" ] && echo 0 || echo 1); "
-              "/bin/fsmodhold fd $F > /tmp/lzhold 2>&1 & HK=$!; sleep 2; cat /tmp/lzhold; "
+              "rm -f /tmp/lzhold; /bin/fsmodhold fd $F > /tmp/lzhold 2>&1 & HK=$!; /bin/fsmodhold wait /tmp/lzhold; cat /tmp/lzhold; "
               "umount /mnt/lz; echo PU_RC=$?; grep -c ' /mnt/lz ' /proc/mounts; "
               "/bin/fsmodhold umountl /mnt/lz; echo UL_RC=$?; grep -c ' /mnt/lz ' /proc/mounts; ls /mnt/lz | wc -l; "
               "kill -USR1 $HK; sleep 2; cat /tmp/lzhold; "
@@ -132,7 +132,7 @@ def main():
         fc = ("mkdir -p /mnt/lz /mnt/lz2; F=; for x in /dev/vd?; do head -c4 $x 2>/dev/null | grep -q XFSB || continue; D=$x; "
               "mount -t xfs -o ro $D /mnt/lz || continue; for q in files/sparse files/frag; do [ -f /mnt/lz/$q ] && F=/mnt/lz/$q && break; done; "
               "[ -n \"$F\" ] && break; umount /mnt/lz; done; echo M_RC=$([ -n \"$F\" ] && echo 0 || echo 1); "
-              "/bin/fsmodhold fdclose $F > /tmp/fchold 2>&1 & HK=$!; sleep 2; /bin/fsmodhold umountl /mnt/lz; echo UL_RC=$?; "
+              "rm -f /tmp/fchold; /bin/fsmodhold fdclose $F > /tmp/fchold 2>&1 & HK=$!; /bin/fsmodhold wait /tmp/fchold; /bin/fsmodhold umountl /mnt/lz; echo UL_RC=$?; "
               "kill -USR1 $HK; sleep 2; cat /tmp/fchold; mount -t xfs -o ro $D /mnt/lz2; echo FCREMNT_RC=$?; umount /mnt/lz2; kill $HK; echo FC_END")
         rc, out = drv("run", fc, "300", timeout=400)
         out = "\n".join(l for l in out.replace("\r", "").splitlines() if not re.match(r"^\[\s*\d+\.\d+\]", l))

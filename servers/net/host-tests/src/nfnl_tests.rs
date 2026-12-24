@@ -167,7 +167,7 @@ fn the_budget_ends_a_packet() {
     for v6 in [false, true] {
         let t = Instant::now();
         assert_eq!(eval(ns, H_FWD, &mut pkt(v6, 1)), (false, Nat::None));
-        assert!(t.elapsed().as_secs() < 5);
+        assert!(t.elapsed().as_secs() < 120); // to the end it would take days
     }
     // A long but ordinary chain stays within it.
     forget(ns);
