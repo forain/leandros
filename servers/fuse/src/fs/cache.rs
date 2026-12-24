@@ -43,8 +43,9 @@ pub struct Pc {
     /// O_APPEND gate (inodes with an append in flight).
     pub busy: Mutex<BTreeSet<u64>>,
     pub no_lseek: AtomicBool,
-    /// By request id. Taken before `CONNS`.
+    /// By request id, or that of a [`Claim`]. Taken before `CONNS`, after `st`.
     late: Mutex<BTreeMap<u64, Late>>,
+    claims: AtomicU64,
     nlate: AtomicUsize,
     /// Closed handles that written pages still need ([`FuseFs::close_later`]).
     closing: Mutex<Vec<(Ino, Fh)>>,
@@ -54,7 +55,7 @@ impl Pc {
         Pc { maps: Mappings::new(), sb: Once::new(), keys: Mutex::new(BTreeSet::new()),
              local: Mutex::new(BTreeMap::new()), seen: Mutex::new(BTreeMap::new()), selfw: Mutex::new(BTreeSet::new()),
              busy: Mutex::new(BTreeSet::new()), no_lseek: AtomicBool::new(false),
-             late: Mutex::new(BTreeMap::new()), nlate: AtomicUsize::new(0), closing: Mutex::new(Vec::new()) }
+             late: Mutex::new(BTreeMap::new()), claims: AtomicU64::new(0), nlate: AtomicUsize::new(0), closing: Mutex::new(Vec::new()) }
     }
 }
 
@@ -85,43 +86,36 @@ impl AddressSpaceOps for FuseAs<'_> {
         Ok(done)
     }
     fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
-        let (fh, cr) = self.fs.writer_of(ino).ok_or(EIO)?;
         // EAGAIN: the pages stay dirty and are tried again later.
         if self.gave_up.load(Relaxed) { return Err(EAGAIN); }
         if !self.wait && pages.iter().any(|p| self.fs.late_busy(ino, p.pgoff * PG as u64, (p.pgoff + 1) * PG as u64)) { return Err(EAGAIN); }
+        let most = (self.fs.max_io() / PG).max(1);
         let mut i = 0usize;
         while i < pages.len() {
-            let mut data: Vec<u8> = Vec::new();
-            let start = pages[i].pgoff;
-            let mut j = i;
-            while j < pages.len() && pages[j].pgoff == start + (j - i) as u64 && data.len() + PG <= self.fs.max_io() {
-                // SAFETY: `frame_va` is a pinned page frame of `len` valid bytes (filemap::writeback).
-                if data.try_reserve(PG).is_err() { break; }
-                data.extend_from_slice(unsafe { core::slice::from_raw_parts(pages[j].frame_va as *const u8, (pages[j].len as usize).min(PG)) });
-                j += 1;
-                if (pages[j - 1].len as usize) < PG { break; }
-            }
-            // No memory for even one page: send that page from its (pinned) frame.
-            let data: &[u8] = if j > i { &data } else {
-                j = i + 1;
-                // SAFETY: as above.
-                unsafe { core::slice::from_raw_parts(pages[i].frame_va as *const u8, (pages[i].len as usize).min(PG)) }
-            };
-            let mut r = self.fs.wr_cached(ino, fh, start * PG as u64, data, &cr, self.wait);
-            if r == Err(Errno(12)) && j > i + 1 {
-                j = i + 1;
-                r = self.fs.wr_cached(ino, fh, start * PG as u64, &data[..PG], &cr, self.wait);
-            }
-            if !r? && self.wait {
+            let mut j = i + 1;
+            while j < pages.len() && j - i < most && pages[j].pgoff == pages[j - 1].pgoff + 1 { j += 1; }
+            let (n, done) = self.fs.wr_cached(ino, &pages[i..j], self.wait)?;
+            i += n;
+            if !done && self.wait {
                 self.gave_up.store(true, Relaxed);
-                if j < pages.len() { return Err(EAGAIN); }
+                if i < pages.len() { return Err(EAGAIN); }
             }
-            i = j;
         }
         Ok(())
     }
     fn invalidate(&self, _ino: Ino, _off: u64, _len: u64) {}
     fn cur_size(&self, ino: Ino) -> Option<R<u64>> { Some(self.fs.cur_size(ino)) }
+}
+
+/// Ids in `late` that are no request.
+const CLAIM: u64 = 1 << 63;
+/// See [`FuseFs::claim`]. `fh`: the handle to write through, which is not released before the claim is gone.
+struct Claim<'a> { fs: &'a FuseFs, id: u64, fh: Fh, cr: Cr }
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.fs.late_take(self.id);
+        if !self.fs.pc.closing.lock().is_empty() { self.fs.finish_closing(); }
+    }
 }
 
 /// Held while a write that may extend one inode, or a truncate of it, is in flight, also across the daemon's answers. A kill
@@ -138,38 +132,87 @@ impl Drop for FuseFs { fn drop(&mut self) { self.pc_shutdown(); } }
 fn wb_errno(e: i32) -> Errno { match eno(e) { Errno(4) | EAGAIN => EIO, e => e } }
 
 impl FuseFs {
-    /// One writeback WRITE. True: the daemon has written it all. False: it is on its way, `late_done` gets the answer
-    /// (`wait`: the caller is ending). EAGAIN: not sent; ENOMEM: neither, `data` is too much for now (never for one page).
-    fn wr_cached(&self, ino: Ino, fh: Fh, off: u64, data: &[u8], cr: &Cr, wait: bool) -> R<bool> {
-        // `late` would keep the entry of a thread that was reaped here, and every later WRITE of these bytes waits for it.
-        let _stay = kenv::MustFinish::new();
-        let end = off + data.len() as u64;
-        let mut wi = [0u8; 40];
-        p64(&mut wi, 0, fh.0); p64(&mut wi, 8, off); p32(&mut wi, 16, data.len() as u32); p32(&mut wi, 20, WRITE_CACHE);
-        let how = Wait { nosig: wait, nowait: !wait, ..Wait::default() };
-        // (the node may be forgotten already, the handle holds it)
-        let pin = self.pin(ino.0).ok();
-        let msg = crate::message(WRITE, ino.0, cr, &[&wi, data]).map_err(eno)?;
-        let u = loop {
-            {
-                // Entered before the answer can come: `late_done` waits for this lock.
+    /// Nobody else writes the bytes `off..end` of `ino` while the claim lives, and no READ of them begins.
+    fn claim(&self, ino: Ino, off: u64, end: u64, wait: bool) -> R<Claim<'_>> {
+        loop {
+            // (`do_release` looks for the handle in `late` while it holds `st`)
+            let (fh, cr) = self.writer_of(ino).ok_or(EIO)?;
+            let id = {
                 let mut l = self.pc.late.lock();
-                if !l.values().any(|x| x.ino == ino.0 && x.off < end && off < x.end) {
-                    let u = self.tr.push(msg, [pin.as_ref().map_or(0, |p| p.id), 0], &how).map_err(|e| wb_errno(e))?;
-                    l.insert(u, Late { ino: ino.0, fh: fh.0, off, end });
+                if l.values().any(|x| x.ino == ino.0 && x.off < end && off < x.end) { None } else {
+                    let id = CLAIM | self.pc.claims.fetch_add(1, Relaxed);
+                    l.insert(id, Late { ino: ino.0, fh: fh.0, off, end });
                     self.pc.nlate.store(l.len(), Relaxed);
-                    break u;
+                    Some(id)
                 }
+            };
+            if let Some(id) = id {
+                let c = Claim { fs: self, id, fh, cr };
+                // Released before the claim was there: another handle.
+                if self.hd_of(ino, fh).is_some() { return Ok(c); }
+                continue;
             }
             if !wait { return Err(EAGAIN); }
             self.late_wait(ino, off, end, &kenv::fatal).map_err(|_| EAGAIN)?;
+        }
+    }
+    /// One writeback WRITE of the first of `pages`, which are adjacent: how many of them are dealt with, and whether the daemon has
+    /// written them. False: the WRITE is on its way, `late_done` gets the answer (`wait`: the caller is ending). EAGAIN: not sent.
+    ///
+    /// The pages were dirty when the caller took them. Since then somebody else may have written them, and newer data after
+    /// that, so they are looked at again and copied only when no other WRITE of these bytes can go out before this one.
+    fn wr_cached(&self, ino: Ino, pages: &[DirtyPage], wait: bool) -> R<(usize, bool)> {
+        // `late` would keep the entry of a thread that was reaped here, and every later WRITE of these bytes waits for it.
+        let _stay = kenv::MustFinish::new();
+        let (first, pg) = (pages[0].pgoff, PG as u64);
+        let off = first * pg;
+        let claim = self.claim(ino, off, off + (pages.len() * PG) as u64, wait)?;
+        let key = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)).ok_or(EIO)?;
+        let size = KSTORE.file_size(key).unwrap_or(0);
+        let live = |p: &DirtyPage| if KSTORE.still_dirty(key, p.pgoff, KSTORE.phys_of(p.frame_va)) { size.saturating_sub(p.pgoff * pg).min(pg) as usize } else { 0 };
+        let gone = pages.iter().take_while(|p| live(p) == 0).count();
+        if gone != 0 { return Ok((gone, true)); }
+        // SAFETY: `frame_va` is a page frame that `filemap::writeback` has pinned.
+        let bytes = |p: &DirtyPage, n: usize| unsafe { core::slice::from_raw_parts(p.frame_va as *const u8, n) };
+        let mut data: Vec<u8> = Vec::new();
+        let mut n = 0;
+        while n < pages.len() {
+            let len = live(&pages[n]);
+            if len == 0 || data.try_reserve(PG).is_err() { break; }
+            data.extend_from_slice(bytes(&pages[n], len));
+            n += 1;
+            if len < PG { break; }
+        }
+        let later = |e: Errno| if e == Errno(12) { EAGAIN } else { e };
+        let build = |data: &[u8]| {
+            let mut wi = [0u8; 40];
+            p64(&mut wi, 0, claim.fh.0); p64(&mut wi, 8, off); p32(&mut wi, 16, data.len() as u32); p32(&mut wi, 20, WRITE_CACHE);
+            crate::message(WRITE, ino.0, &claim.cr, &[&wi, data]).map_err(eno)
         };
-        if !wait { core::mem::forget(pin); return Ok(false); }
+        // No memory for all of it: one page, if need be from its frame.
+        let (msg, len) = match if n == 0 { Err(Errno(12)) } else { build(&data) } {
+            Ok(m) => (m, data.len()),
+            Err(Errno(12)) => { let len = live(&pages[0]); if len == 0 { return Ok((1, true)); } n = 1; (build(bytes(&pages[0], len)).map_err(later)?, len) }
+            Err(e) => return Err(e),
+        };
+        drop(data);
+        let how = Wait { nosig: wait, nowait: !wait, ..Wait::default() };
+        // (the node may be forgotten already, the handle holds it)
+        let pin = self.pin(ino.0).ok();
+        let u = {
+            // Entered before the answer can come: `late_done` waits for this lock.
+            let mut l = self.pc.late.lock();
+            let u = self.tr.push(msg, [pin.as_ref().map_or(0, |p| p.id), 0], &how).map_err(|e| later(wb_errno(e)))?;
+            l.insert(u, Late { ino: ino.0, fh: claim.fh.0, off, end: off + len as u64 });
+            u
+        };
+        drop(claim);
+        if !wait { core::mem::forget(pin); return Ok((n, false)); }
         let r = self.tr.wait(u, &how);
-        if matches!(&r, Err(f) if f.left) { core::mem::forget(pin); return Ok(false); }
+        if matches!(&r, Err(f) if f.left) { core::mem::forget(pin); return Ok((n, false)); }
         self.late_take(u);
         match r {
-            Ok(r) if r.len() >= 8 && u32_at(&r, 0) as usize == data.len() => Ok(true),
+            Ok(r) if r.len() >= 8 && u32_at(&r, 0) as usize == len => Ok((n, true)),
             Ok(_) => Err(EIO),
             // Taken back before the daemon read it. (An answer -4 is an error: the caller is not ending then.)
             Err(f) if f.err == -4 && kenv::fatal() => Err(EAGAIN),
@@ -213,6 +256,13 @@ impl FuseFs {
         if KSTORE.dirty_in(key, key) == 0 { return false; }
         let writers: usize = self.st.lock().handles.range((ino.0, 0)..=(ino.0, u64::MAX)).map(|(_, v)| v.iter().filter(|h| h.wr && !h.dir).count()).sum();
         writers <= 1 + self.pc.closing.lock().iter().filter(|c| c.0 == ino && c.1 != fh).count()
+    }
+    /// Is a WRITE through `fh` on its way or about to be?
+    pub(super) fn late_through(&self, ino: Ino, fh: Fh) -> bool { self.pc.late.lock().values().any(|x| x.ino == ino.0 && x.fh == fh.0) }
+    /// [`release_now`](Self::release_now) found one: the handle goes when it is answered.
+    pub(super) fn close_after(&self, ino: Ino, fh: Fh) {
+        self.pc.closing.lock().push((ino, fh));
+        self.finish_closing();
     }
     pub(super) fn is_closing(&self, ino: Ino) -> bool { self.pc.closing.lock().iter().any(|c| c.0 == ino) }
     /// Keep the closed handle `fh` for the pages that need it: [`finish_closing`](Self::finish_closing) closes it. False: none do.

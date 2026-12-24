@@ -269,6 +269,10 @@ impl FuseFs {
         Ok(())
     }
 
+    /// As after a LOOKUP that found the regular file `id`.
+    #[cfg(all(test, feature = "hosttest"))]
+    pub(crate) fn know_file(&self, id: u64) { self.account(id, S_IFREG, 0).unwrap(); }
+
     fn known(&self, ino: Ino) -> R<()> {
         if self.tr.dead() { return Err(ENOTCONN); }
         if self.st.lock().nodes.contains_key(&ino.0) { Ok(()) } else { Err(ESTALE) }
@@ -836,9 +840,16 @@ impl FuseFs {
     pub(super) fn release_now(&self, ino: Ino, fh: Fh) {
         // The handle held the node; from here on this does, until RELEASE is answered.
         let pin = self.pin(ino.0).ok();
+        let dead = self.tr.dead();
         let hd = {
             let mut s = self.st.lock();
             let k = (ino.0, fh.0);
+            // A write-back that chose this handle a moment ago (`claim`): not under its hands.
+            if !dead && s.handles.get(&k).is_some_and(|v| v.last().is_some_and(|h| h.wr && !h.dir)) && self.late_through(ino, fh) {
+                drop(s);
+                drop(pin);
+                return self.close_after(ino, fh);
+            }
             let Some(v) = s.handles.get_mut(&k) else { return };
             let h = v.pop();
             if v.is_empty() { s.handles.remove(&k); }

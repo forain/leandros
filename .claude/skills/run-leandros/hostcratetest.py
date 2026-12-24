@@ -27,6 +27,7 @@ CRATES = {d: [] for d in (
     "servers/overlay", "servers/vfs", "userland/espctl", "userland/grep", "userland/leandros-install",
     "userland/shadowfix", "userland/sshd", "userland/sshd/unit")}
 CRATES["drivers"] = ["--lib"]   # not its examples in comments, they are no tests; drivers/*-tests have the drivers behind features
+CRATES["servers/fuse"] = ["--no-default-features", "--features", "hosttest"]
 CRATES["servers/nfs"] = ["--no-default-features", "--features", "hosttest"]   # without the kernel's own crates
 CRATES["lib/nfs4"] = ["--features", "mock"]   # the client's tests need the server in there
 CRATES["drivers/usb"] = ["--features", "uvc"]   # its test is in the camera driver
