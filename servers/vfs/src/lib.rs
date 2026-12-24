@@ -4160,15 +4160,23 @@ fn proc_root_legacy_at(idx: usize, skip: &dyn Fn(&[u8]) -> bool) -> Option<(&'st
     None
 }
 
-/// The `/proc/<pid>/` files the synth mount owns (names; each is also a [`PROC_PID_FILES`] entry). `cmdline` stays on the legacy
-/// path (the synth open/read overhead made it slower than the old one).
+/// The `/proc/<pid>/` files the synth mount owns (names; each is also a [`PROC_PID_FILES`] entry). Ask [`proc_pid_synth`]: `cmdline`
+/// is one of them with `procfs.cmdline=1`.
 pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"comm", b"environ", b"maps", b"smaps", b"smaps_rollup",
     b"limits", b"cgroup", b"mountinfo", b"mounts", b"wchan", b"syscall", b"uid_map", b"gid_map", b"setgroups", b"oom_score_adj", b"loginuid", b"sessionid"];
 /// Of those, the ones that are set with the rights of whoever opened them (see [`proc_id_open`]).
 pub const PROC_PID_SET_FILES: &[&[u8]] = &[b"uid_map", b"gid_map", b"setgroups", b"oom_score_adj", b"loginuid"];
 /// Of those, the ones behind an open-time `proc_ptrace_gate` (token = the target's address space).
 pub const PROC_PID_GATED_FILES: &[&[u8]] = &[b"environ", b"maps", b"smaps", b"smaps_rollup"];
-fn proc_moved_file(f: &[u8]) -> bool { PROC_PID_SYNTH_FILES.contains(&f) || proc_net_name(f) }
+/// `procfs.cmdline=1`: `cmdline` is on the synth tree too. Off by default: it was slower there when it was last measured.
+static PROC_CMDLINE_SYNTH: atomic::AtomicBool = atomic::AtomicBool::new(false);
+pub(crate) fn set_proc_cmdline(on: bool) { PROC_CMDLINE_SYNTH.store(on, atomic::Ordering::Relaxed); }
+/// The name of a file of a process directory that the synth mount owns.
+pub fn proc_pid_synth(f: &[u8]) -> Option<&'static [u8]> {
+    if f == b"cmdline" { return PROC_CMDLINE_SYNTH.load(atomic::Ordering::Relaxed).then_some(&b"cmdline"[..]); }
+    PROC_PID_SYNTH_FILES.iter().find(|n| **n == f).copied()
+}
+fn proc_moved_file(f: &[u8]) -> bool { proc_pid_synth(f).is_some() || proc_net_name(f) }
 /// `net` and everything below it.
 fn proc_net_name(f: &[u8]) -> bool { f.strip_prefix(b"net").is_some_and(|r| r.is_empty() || r[0] == b'/') }
 
@@ -4473,6 +4481,13 @@ pub fn proc_gated_next(file: &[u8], tok: u64, c: &mut fscore::synth::SeqCur, out
     // image, perhaps a set-user-ID one the gate never allowed. Nothing of it goes out.
     if sched::exec_seq(tg) != tok as u32 { out.clear(); return Ok(false); }
     r
+}
+
+/// Next piece of `cmdline` of `/proc/<vname>[/task/<tname>]`. Anyone may read it; every piece is of the image the process runs now, as
+/// on Linux. ENOMEM when a piece could not be built.
+pub fn proc_cmdline_next(vname: &[u8], tname: Option<&[u8]>, c: &mut fscore::synth::SeqCur, out: &mut alloc::vec::Vec<u8>) -> Result<bool, i32> {
+    let Some(t) = proc_family_tid(vname, tname) else { return Ok(false) };
+    procmem::args_next(t, false, c, out)
 }
 
 /// Owner a stat of a file of `/proc/<vname>[/task/<tname>]` reports (the task's dump owner).
@@ -13209,7 +13224,7 @@ fn proc_ns_file(path: &[u8], caller: u32) -> Option<Option<(u32, usize)>> {
 /// Allocates a TmpFile slot, writes the content, and returns the vnode.
 fn gen_proc_self(pid: u32, path: &[u8]) -> Result<VnodeKind, i32> {
     // Files of any length that every process has: no snapshot means no memory.
-    gen_proc_self_file(pid, path).ok_or(if path.ends_with(b"/cmdline") { -12 } else { -2 })
+    gen_proc_self_file(pid, path).ok_or(if path.ends_with(b"/cmdline") && proc_pid_synth(b"cmdline").is_none() { -12 } else { -2 })
 }
 fn gen_proc_self_file(pid: u32, path: &[u8]) -> Option<VnodeKind> {
     // The synth tree answers these.
