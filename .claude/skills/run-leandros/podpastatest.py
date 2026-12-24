@@ -37,8 +37,12 @@ BIG = bytes((i * 7 + (i >> 8)) & 0xff for i in range(2 << 20))
 CHURN = int(os.environ.get("PODPASTA_CHURN", "20"))
 
 
+SEEN = []
+
+
 class _H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        SEEN.append(self.path)
         body = BIG if self.path == "/big" else b"hello-from-host-podpasta\n"
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
@@ -103,6 +107,14 @@ def main():
         check("pasta_hostnet_split", rc == 0 and "hello-from-host-podpasta" in out, f"rc={rc} " + tail(out))
         rc, out = run(f"podman run --rm {IMG} sh -c 'wget -T 30 -qO- http://{gw}:{port}/big | md5sum' 2>&1")
         check("pasta_hostnet_big", rc == 0 and hashlib.md5(BIG).hexdigest() in out, f"rc={rc} " + tail(out))
+        if not all(res[-3:]):
+            # Where it stops: what reached the server, and pasta's own account of one more try.
+            print(f"podpasta: requests the host's server got: {SEEN}")
+            rc, out = run(f"rm -f /tmp/pp.log; podman run --rm --network=pasta:--trace,--log-file,/tmp/pp.log {IMG} "
+                          f"wget -T 5 -qO- http://{gw}:{port}/again 2>&1; grep -iE 'tcp|flow|SO_PEEK' /tmp/pp.log | tail -n 60")
+            print(f"podpasta: with --trace rc={rc}, server got /again: {'/again' in SEEN}")
+            for l in out.strip().splitlines():
+                print("  pasta| " + l[:200], flush=True)
 
         run(f"podman rm -f pphttpd >/dev/null 2>&1; mkdir -p /tmp/ppwww && echo hello-from-container-httpd > /tmp/ppwww/index.html && "
             f"podman run -d --rm --name pphttpd -p 8080:80 {IMG} sh -c "
