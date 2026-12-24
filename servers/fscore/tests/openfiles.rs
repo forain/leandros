@@ -149,6 +149,40 @@ fn no_open_during_an_unmount() {
     });
 }
 
+/// One look for users is enough for an unmount: who opens the file again during the flush waits, and does not keep the mount.
+#[test]
+fn an_open_during_the_flush_does_not_keep_the_mount() {
+    use fscore::serve::EndErr;
+    use std::{cell::Cell, sync::atomic::{AtomicBool, Ordering::SeqCst}, time::Duration};
+    let t = T::new();
+    let f = t.open("/f", CREAT);
+    assert_eq!(t.sv.end_when_flushed(|| false, || panic!("in use"), || false), Err(EndErr::Used));
+    assert_eq!(t.sv.close_direct(f as u64), 0);
+    let end = |ok: bool, clean_after: u32| {
+        let (inside, n) = (AtomicBool::new(false), Cell::new(0));
+        let (r, o) = std::thread::scope(|s| {
+            let mut o = None;
+            let r = t.sv.end_when_flushed(|| false, || {
+                n.set(n.get() + 1);
+                if o.is_none() { o = Some(s.spawn(|| { let f = t.sv.open_direct(&t.h, b"/f", 0, 1).unwrap(); inside.store(true, SeqCst); f })); }
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(!inside.load(SeqCst) && t.sv.open_files() == 0, "nobody comes in during the flush");
+                ok
+            }, || n.get() < clean_after);
+            if r.is_ok() { t.sv.shutdown(); }
+            (r, o.unwrap().join().unwrap())
+        });
+        if o >= 0 { assert_eq!(t.sv.close_direct(o as u64), 0); }
+        (r, o >= 0, n.get())
+    };
+    // It cannot be written, or there is always more of it: the mount goes on, and so does the open.
+    assert_eq!(end(false, 1), (Err(EndErr::Flush), true, 1));
+    assert_eq!(end(true, 99), (Err(EndErr::Used), true, 4));
+    // A mapping of a closed file.
+    assert_eq!(t.sv.end_when_flushed(|| true, || panic!("in use"), || false), Err(EndErr::Used));
+    assert_eq!(end(true, 2), (Ok(()), false, 2));
+}
+
 #[test]
 fn truncate_by_path() {
     let t = T::new();

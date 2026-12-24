@@ -15223,7 +15223,6 @@ fn f2fs_holder(port: u32, target: &str) -> Option<MountHolder> {
     drain_map_holds();
     let t = target.trim_end_matches('/').as_bytes(); // "/" -> "": every cwd/root is below it
     let mns = sched::current_mntns();
-    if fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) { return Some(MountHolder::File); }
     if mmap_files_on_port(port) { return Some(MountHolder::Mapping); }
     if fscore::stack::pinned(port) { return Some(MountHolder::Overlay); }
     sched::cwd_or_root_holder(t, mns, vfs::mount_made(target, port)).map(|(p, root)| if root { MountHolder::Root(p) } else { MountHolder::Cwd(p) })
@@ -15299,8 +15298,8 @@ fn report_busy_umount(port: u32, target: &str, why: &MountHolder) {
 
 /// umount of an f2fs volume. Without MNT_DETACH an open file, a live mapping, a task's cwd or chroot root
 /// inside, or an overlay stacked on it is EBUSY (what xfs/serve do). Every dirty page, mapped ones included, is written
-/// back BEFORE the volume's lock is taken (writepages takes it). Between the last look for users and the teardown no file can be
-/// opened (`Serve::end_opens`): an open meanwhile waits for how the umount ends.
+/// back BEFORE the volume's lock is taken (writepages takes it). From the look for open files to the teardown no file can be
+/// opened (`Serve::end_when_flushed`): an open meanwhile waits for how the umount ends.
 /// MNT_FORCE does not skip the check (a deleted file that is still open would lose its blocks); it only lets a volume go whose
 /// dirty pages cannot be written any more.
 #[cfg(feature = "drv-f2fs-fs")]
@@ -15343,6 +15342,7 @@ fn umount_f2fs_once(target_str: &str, umount_flags: usize, last: bool) -> Option
         Some(why) => { report_busy_umount(port, target_str, &why); true }
         None => false,
     };
+    // (An open file is looked for once, below: the look that also ends the opens.)
     if plain && busy() { return Some(Some(-16)); }
     // MNT_DETACH with a holder (open file or mapping): the volume leaves the path tree now and stays fully live until
     // the last holder goes (fscore::detach); only then flush, checkpoint, unfence. "/" is torn down at once as before.
@@ -15363,31 +15363,22 @@ fn umount_f2fs_once(target_str: &str, umount_flags: usize, last: bool) -> Option
     }
     let range = fscore::fast::key_range_of_port(port);
     // Pages that could not be written back would be dropped with the volume: keep it mounted and say so.
-    // Again while a holder that is gone by now dirtied pages during the write-back: nobody is left to do so.
     let dirty = || range.map_or(false, |(lo, hi)| mm::pagecache::dirty_in(lo, hi) != 0);
     let sv = fscore::serve::get(port);
     let again = || if let Some(s) = &sv { s.opens_again(); };
-    let (mut ended, mut _run) = (false, None);
-    for _ in 0..4 {
-        if !crate::f2fsfs::flush_all(port) && !force { return Some(Some(-5)); }
-        // A holder that appeared during the (sleeping) flush: still EBUSY, nothing torn down.
-        if plain && busy() { return Some(Some(-16)); }
-        if dirty() { continue; }
-        // Not killed while opens wait for it.
-        _run = Some(sched::ksync::MustFinish::new());
-        ended = sv.as_ref().map_or(true, |s| s.end_opens());
-        // Opened, mapped or written, and closed, since that look: all of it is seen now.
-        if ended && !(plain && mmap_files_on_port(port)) && !dirty() { break; }
-        if ended { again(); ended = false; }
-        _run = None;
-    }
-    // Pages that cannot be written (MNT_FORCE), or somebody who comes and goes all the time.
-    if !ended {
-        _run = Some(sched::ksync::MustFinish::new());
-        ended = sv.as_ref().map_or(true, |s| s.end_opens());
-        if !ended && plain { return Some(Some(-16)); }
-        if !ended && target_str != "/" && !last { return None; }
-        if ended && plain && (mmap_files_on_port(port) || dirty() && !force) { again(); return Some(Some(-16)); }
+    // Not killed while opens wait for it.
+    let _run = sched::ksync::MustFinish::new();
+    let ended = match &sv {
+        Some(s) => s.end_when_flushed(|| mmap_files_on_port(port), || crate::f2fsfs::flush_all(port) || force, || dirty() && !force),
+        None => Ok(()),
+    };
+    match ended {
+        Ok(()) => {}
+        Err(fscore::serve::EndErr::Flush) => return Some(Some(-5)),
+        Err(_) if plain => { report_busy_umount(port, target_str, &MountHolder::File); return Some(Some(-16)); }
+        Err(_) if target_str != "/" && !last => return None,
+        // "/", or somebody who comes and goes all the time: it goes with him in it.
+        Err(_) => if !crate::f2fsfs::flush_all(port) && !force { return Some(Some(-5)); }
     }
     let r = crate::f2fsfs::unmount_ex(target_str, port);
     if r != Some(0) { again(); }

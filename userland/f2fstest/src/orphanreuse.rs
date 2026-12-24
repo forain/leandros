@@ -120,7 +120,8 @@ pub(crate) unsafe fn orphanreuse(dir: &[u8]) -> i32 {
         let fd = open(pp, O_CREAT | O_RDWR, 0o644);
         if fd < 0 { return fail(b"create big", b"", errno()); }
         if !put(fd, 0xB16 + k, 0, BIG) { return fail(b"write big", b"", errno()); }
-        if syscall1(nrs::FSYNC, fd as usize) as isize != 0 { return fail(b"fsync big", b"", errno()); }
+        let r = syscall1(nrs::FSYNC, fd as usize) as isize;
+        if r != 0 { return fail(b"fsync big", b"", -r as _); }
         close(fd);
     }
     {

@@ -226,8 +226,7 @@ pub unsafe fn crash(dir: &[u8], seed: u64, looped: bool) -> i32 {
                 }
                 // Half of them become a reservation, which reads as zeros too; a later rewrite allocates it. (ENOSPC on a
                 // full volume leaves the hole, or part of it reserved.)
-                if rng.below(2) == 0
-                    && leandros_libc::syscall::syscall4(SYS_FALLOCATE, fd as usize, 0, at, (n * 4096) as usize) != 0 && errno() != 28 {
+                if rng.below(2) == 0 && !matches!(leandros_libc::syscall::syscall4(SYS_FALLOCATE, fd as usize, 0, at, (n * 4096) as usize), 0 | -28) {
                     return fail(b"FALLOC_FAIL");
                 }
                 if rng.below(10) < 6 {
@@ -243,7 +242,7 @@ pub unsafe fn crash(dir: &[u8], seed: u64, looped: bool) -> i32 {
                     marked(&mut buf[q * 4096..(q + 1) * 4096], okey(k, gen), gen, (b + q as u64) * 4096);
                 }
                 let sync = rng.below(3);
-                match loop_write(&dev as *const u8, path(&mut pb, dir, b"o", Some(k as u64)), &buf[..n as usize * 4096], b * 4096, sync) {
+                match loop_write(&dev as *const u8, path(&mut pb, dir, b"o", Some(k as u64)), &buf[..n as usize * 4096], (obase(k) + b) * 4096, sync) {
                     0 => if sync != 0 { line(b"O", &[k as u64, gen, b, n]); },
                     1 => return fail(b"WRITE_FAIL"),
                     _ => { out(b"FSYNC_FAIL\n"); return 3; }
