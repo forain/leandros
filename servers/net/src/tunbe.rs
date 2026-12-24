@@ -262,18 +262,17 @@ fn detach(h: TunHandle, keep: Option<tundev::Owner>) {
         // handle that is gone.
         let mut nss = NETNS.lock();
         let mut v = VIFS.lock();
-        let found = nss.iter_mut().find_map(|(&ns, st)| {
-            let at = st.sids.iter().position(|&s| v[s as usize].as_ref().is_some_and(|x| x.tun == h && is_tun_kind(x.kind)))?;
-            Some((ns, st, at))
+        let found = nss.iter().find_map(|(&ns, st)| {
+            let sid = st.sids.iter().copied().find(|&s| v[s as usize].as_ref().is_some_and(|x| x.tun == h && is_tun_kind(x.kind)))?;
+            Some((ns, sid))
         });
-        let Some((ns, st, at)) = found else {
+        let Some((ns, sid)) = found else {
             // Its namespace is gone and the reaper has it: no more frames for the handle.
             for x in v.iter_mut().flatten() { if x.tun == h && is_tun_kind(x.kind) { x.tun = NO_TUN; } }
             return;
         };
-        let sid = st.sids[at];
         // Out of its namespace first: whoever takes it from there frees it (the reaper of a dead namespace, or this).
-        if keep.is_none() { st.sids.remove(at); }
+        if keep.is_none() { crate::vif::take(&mut nss, ns, sid); }
         if let Some(x) = v[sid as usize].as_mut() {
             x.tun = NO_TUN;
             if keep.is_some() { x.persist = keep; x.rxq.clear(); x.rxsrc.clear(); x.own.clear(); }
@@ -282,7 +281,7 @@ fn detach(h: TunHandle, keep: Option<tundev::Owner>) {
         (ns, sid)
     };
     if keep.is_some() { crate::nlsock::poll_notify(); return; }
-    crate::vif::free_vifs(&[(ns, sid)]);
+    crate::vif::free_taken(&[(ns, sid)]);
     crate::nlsock::poll_notify(); // DELLINK for the vanished tap
 }
 
@@ -1086,7 +1085,7 @@ pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
                 }
             }
             if let Some(m) = master {
-                let e = if m == 0 { release(sid) } else { enslave(ns, sid, m) };
+                let e = if m == 0 { release(sid, None) } else { enslave(ns, sid, m) };
                 if e != 0 { return e; }
             }
             // IFLA_NET_NS_FD / IFLA_NET_NS_PID: move the link to another netns
@@ -1264,7 +1263,7 @@ fn pick_name(st: &NetNsState, v: &vifsel::VifTable, base: &[u8], also: Option<&[
 fn move_link(ns: u16, sid: Sid, tns: u16) -> i32 {
     if !sched::caps::ns_capable_in(sched::ns::owner_userns(1, tns), CAP_NET_ADMIN) { return 1; }
     crate::vif::claim(tns);
-    let _ = release(sid); // a bridge port leaves its bridge
+    let _ = release(sid, None); // a bridge port leaves its bridge
     let ifindex = {
         let mut nss = NETNS.lock();
         let mut v = VIFS.lock();
@@ -1291,11 +1290,7 @@ fn move_link(ns: u16, sid: Sid, tns: u16) -> i32 {
         ifindex
     };
     // The VXLAN links on it go, as on Linux: their datagrams belong to the old namespace.
-    let vx: Vec<(u16, Sid)> = {
-        let v = VIFS.lock();
-        crate::vif::above_in(&v, &[sid]).filter(|u| v[u.1 as usize].as_ref().is_some_and(|x| x.kind == VifKind::Vxlan)).collect()
-    };
-    crate::vif::free_vifs(&vx);
+    crate::vif::free_taken(&crate::vif::take_above(&[sid], |k| k == VifKind::Vxlan));
     if let Some(s) = stack_for(sid).as_mut() {
         // The interface may be gone again and `sid` another one's. A slot is free only after its stack, so while the
         // stack is held the slot tells whose it is.
@@ -1318,7 +1313,7 @@ fn veth_create(ns: u16, name: Option<alloc::string::String>, mtu: Option<u32>, m
     for m in [mtu, peer.mtu].into_iter().flatten() { if !(68..=65535).contains(&m) { return 22; } }
     crate::vif::claim(ns);
     crate::vif::claim(pns);
-    let (sa, sb, ma, mb) = {
+    let (sa, sb, ma, mb, ia, ib) = {
         let mut nss = NETNS.lock();
         let mut v = VIFS.lock();
         nss.entry(ns).or_insert_with(|| NetNsState::new(ns));
@@ -1345,7 +1340,7 @@ fn veth_create(ns: u16, name: Option<alloc::string::String>, mtu: Option<u32>, m
         sync_carriers(&mut v);
         nss.get_mut(&ns).unwrap().sids.push(sa as Sid);
         nss.get_mut(&pns).unwrap().sids.push(sb as Sid);
-        (sa as Sid, sb as Sid, ma, mb)
+        (sa as Sid, sb as Sid, ma, mb, ia, ib)
     };
     make_stack(sa, ma);
     make_stack(sb, mb);
@@ -1353,7 +1348,7 @@ fn veth_create(ns: u16, name: Option<alloc::string::String>, mtu: Option<u32>, m
     for (n, s, m) in [(ns, sa, master), (pns, sb, peer.master)] {
         let Some(m) = m.filter(|&m| m != 0) else { continue };
         let e = enslave(n, s, m);
-        if e != 0 { crate::vif::free_vifs(&[(ns, sa), (pns, sb)]); return e; }
+        if e != 0 { crate::vif::free_vif(ns, sa, ia); crate::vif::free_vif(pns, sb, ib); return e; }
     }
     drivers::netdev::kick();
     0
@@ -1394,12 +1389,12 @@ fn enslave(ns: u16, sid: Sid, br_index: u32) -> i32 {
     0
 }
 
-/// Release a port from its bridge: it owns a stack again.
-fn release(sid: Sid) -> i32 {
+/// Release a port from its bridge (`from`: only if it is that one): it owns a stack again.
+fn release(sid: Sid, from: Option<Sid>) -> i32 {
     let mac = {
         let mut v = VIFS.lock();
         let Some(x) = v[sid as usize].as_mut() else { return 19 };
-        if x.master == NO_PEER { return 0; }
+        if x.master == NO_PEER || from.is_some_and(|b| b != x.master) { return 0; }
         x.master = NO_PEER;
         x.rxq.clear(); x.rxsrc.clear(); x.own.clear();
         let mac = x.mac;
@@ -1558,23 +1553,11 @@ fn plain_create(ns: u16, name: Option<alloc::string::String>, mtu: Option<u32>, 
     make_stack(sid, m);
     if let Plain::Vxlan(_, o) = what {
         let e = crate::vxlan::create(ns, sid, ifindex, low, o);
-        if e != 0 {
-            // Only if it still is ours: another thread may have deleted it.
-            let ours = {
-                let mut nss = NETNS.lock();
-                let v = VIFS.lock();
-                let at = v[sid as usize].as_ref().filter(|x| x.netns == ns && x.ifindex == ifindex)
-                    .and_then(|_| nss.get(&ns)?.sids.iter().position(|&s| s == sid));
-                if let (Some(i), Some(st)) = (at, nss.get_mut(&ns)) { st.sids.remove(i); }
-                at.is_some()
-            };
-            if ours { crate::vif::free_vifs(&[(ns, sid)]); }
-            return e;
-        }
+        if e != 0 { crate::vif::free_vif(ns, sid, ifindex); return e; }
     }
     if to.id() != ns {
         let e = move_link(ns, sid, to.id());
-        if e != 0 { crate::vif::free_vifs(&[(ns, sid)]); return e; }
+        if e != 0 { crate::vif::free_vif(ns, sid, ifindex); return e; }
         // `move_link` takes a link down; this one was asked for as it is to be.
         let mut v = VIFS.lock();
         if let Some(x) = v[sid as usize].as_mut().filter(|x| x.netns == to.id()) { x.admin_up = up; }
@@ -1586,24 +1569,29 @@ fn plain_create(ns: u16, name: Option<alloc::string::String>, mtu: Option<u32>, 
 
 fn link_delete(ns: u16, index: u32) -> i32 {
     let mut ports: Vec<Sid> = Vec::new();
-    let list = {
-        let nss = NETNS.lock();
+    // Found and taken in one hold: of two that delete it the other one finds nothing.
+    let (sid, list) = {
+        let mut nss = NETNS.lock();
         let v = VIFS.lock();
         let Some(st) = nss.get(&ns) else { return 19 };
         let Some(sid) = st.sids.iter().copied().find(|&s| v[s as usize].as_ref().map_or(false, |x| x.ifindex == index)) else { return 19 };
         let x = v[sid as usize].as_ref().unwrap();
+        if matches!(x.kind, VifKind::Tap | VifKind::Tun | VifKind::Lo) { return 95; }
         if x.kind == VifKind::Bridge {
             ports = (0..v.len()).filter(|&i| v[i].as_ref().map_or(false, |p| p.master == sid)).map(|i| i as Sid).collect();
-            alloc::vec![(ns, sid)]
-        } else {
-        if matches!(x.kind, VifKind::Tap | VifKind::Tun | VifKind::Lo) { return 95; }
-        let mut l = alloc::vec![(ns, sid)];
-        if x.kind == VifKind::Veth { if let Some(p) = v.get(x.peer as usize).and_then(|p| p.as_ref()) { l.push((p.netns, x.peer)); } }
-        l
         }
+        crate::vif::take(&mut nss, ns, sid);
+        let mut l = alloc::vec![(ns, sid)];
+        // The other end of a veth, unless its namespace is dead: the reaper has it then.
+        if x.kind == VifKind::Veth {
+            if let Some(p) = v.get(x.peer as usize).and_then(|p| p.as_ref()) {
+                if crate::vif::take(&mut nss, p.netns, x.peer) { l.push((p.netns, x.peer)); }
+            }
+        }
+        (sid, l)
     };
     // Ports of a deleted bridge are released, not deleted (Linux).
-    for p in ports { release(p); }
-    crate::vif::free_vifs(&list);
+    for p in ports { release(p, Some(sid)); }
+    crate::vif::free_taken(&list);
     0
 }
