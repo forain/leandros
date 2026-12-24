@@ -3,7 +3,7 @@
 //! node btd opens. A kernel-handler port answers the VFS from the shared
 //! `HciQueues`; the bt thread becomes the pump once the vendor init is done.
 //! The node is registered (by the kernel, through `on_ready`) only after that.
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
 use alloc::format;
@@ -35,7 +35,7 @@ static QUEUES: Mutex<HciQueues> = Mutex::new(HciQueues::new());
 /// open_id of the one open (exclusive), 0 = closed.
 static OWNER: AtomicU32 = AtomicU32::new(0);
 /// Bumped on every readiness change (the poll reply's sequence word).
-static SEQ: AtomicU64 = AtomicU64::new(0);
+static SEQ: sched::edge::EdgeSeq = sched::edge::EdgeSeq::new(0);
 
 struct KLock;
 impl QueueLock for KLock {
@@ -88,11 +88,11 @@ fn handle(msg: &Message, _caller: u32, _target: u32) -> Message {
             match KLock.with(|q| q.write(&buf)) { Ok(n) => reply(n as i64), Err(e) => reply(e as i64) }
         }
         VFS_POLL => {
-            let revents = KLock.with(|q| q.poll_mask());
+            let (revents, seq) = SEQ.probe(|| KLock.with(|q| q.poll_mask()));
             let key = poll_key();
             let mut m = Message::empty();
             m.data[0..8].copy_from_slice(&revents.to_le_bytes());
-            m.data[8..16].copy_from_slice(&SEQ.load(Ordering::Acquire).to_le_bytes());
+            m.data[8..16].copy_from_slice(&seq.to_le_bytes());
             m.data[24..32].copy_from_slice(&sched::poll_key_bit(key).to_le_bytes());
             m.data[32] = 1;
             sched::poll_reply_put_keys(&mut m.data, &[key]);
@@ -136,7 +136,7 @@ pub fn pump<T: Transport>(t: &mut T) -> ! {
     loop {
         let out = pump_once(&KLock, t, &mut parser, 1000, 4096);
         if out.changed() {
-            SEQ.fetch_add(1, Ordering::AcqRel);
+            SEQ.bump();
             sched::wake_poll_key(poll_key());
         }
         drops += out.dropped as u64;
@@ -170,6 +170,6 @@ pub fn set_dead() {
 
 /// Readiness changed: bump the sequence word and wake pollers.
 pub fn notify() {
-    SEQ.fetch_add(1, Ordering::AcqRel);
+    SEQ.bump();
     sched::wake_poll_key(poll_key());
 }
