@@ -3,7 +3,7 @@
 //! The datagrams go through a UDP socket of the kernel on the stack of the interface below, one for each port, which the
 //! links with that port share. `tunbe::poll_all` calls [`rx`] once a pass and [`out`] for what a link's stack sent.
 //!
-//! Locks: `VX` is a leaf (it may be taken under `VIFS`); a stack lock is never taken under it. `MAKE` comes before both.
+//! Locks: `MAKE`, then `SOCK_TABLES`, `NETNS`, `VIFS`, `VX`. `VX` is a leaf; a stack lock is taken under `MAKE` alone.
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use smoltcp::iface::SocketHandle;
@@ -13,8 +13,8 @@ use spin::Mutex;
 
 use crate::iface::FIRST_DYN;
 use crate::rtnetlink::VxOpts;
-use crate::vif::VIFS;
-use crate::vifsel::{Sid, NO_PEER};
+use crate::vif::{NETNS, VIFS};
+use crate::vifsel::{Sid, VifKind, VifTable, NO_PEER};
 use crate::vxhdr::{self, Seen};
 
 struct Vx { sid: Sid, low: Sid, sock: SocketHandle, o: VxOpts, seen: Seen }
@@ -28,9 +28,24 @@ const BATCH: usize = 64;
 
 fn now_ms() -> u64 { sched::monotonic_ns() / 1_000_000 }
 
-/// Give link `sid` its socket on the stack `low`. 0 or a positive errno.
-pub(crate) fn create(sid: Sid, low: Sid, o: VxOpts) -> i32 {
+/// The namespace of stack `low`.
+fn ns_of(v: &VifTable, low: Sid) -> Option<u16> { if low < FIRST_DYN { Some(0) } else { v[low as usize].as_ref().map(|x| x.netns) } }
+
+/// Has a link the UDP port `port` in namespace `ns`? The one that its datagrams go through counts, not that of the link.
+pub(crate) fn holds(ns: u16, port: u16) -> bool {
+    if !USED.load(Ordering::Acquire) { return false; }
+    let v = VIFS.lock();
+    let t = VX.lock();
+    t.iter().any(|x| x.o.port == port && ns_of(&v, x.low) == Some(ns))
+}
+
+/// Has a link the UDP port `port` in any namespace?
+pub(crate) fn held(port: u16) -> bool { USED.load(Ordering::Acquire) && VX.lock().iter().any(|x| x.o.port == port) }
+
+/// Give link `sid`, number `ifindex` of namespace `ns`, its socket on the stack `low`. 0 or a positive errno.
+pub(crate) fn create(ns: u16, sid: Sid, ifindex: u32, low: Sid, o: VxOpts) -> i32 {
     let _m = MAKE.lock();
+    USED.store(true, Ordering::Release);
     let have = {
         let t = VX.lock();
         if t.iter().any(|x| x.low == low && x.o.port == o.port && x.o.vni == o.vni) { return 17; }
@@ -47,17 +62,29 @@ pub(crate) fn create(sid: Sid, low: Sid, o: VxOpts) -> i32 {
             s.socket_set.add(u)
         }
     };
-    let kept = {
-        let mut t = VX.lock();
-        let ok = t.try_reserve(1).is_ok();
-        if ok { t.push(Vx { sid, low, sock, o, seen: Seen::new() }); }
-        ok
-    };
-    if !kept {
-        if have.is_none() { drop_socket(low, sock, o.port); }
-        return 12;
-    }
-    USED.store(true, Ordering::Release);
+    let e = enter(ns, sid, ifindex, have.is_none(), Vx { sid, low, sock, o, seen: Seen::new() });
+    if e != 0 && have.is_none() { drop_socket(low, sock, o.port); }
+    e
+}
+
+/// Put `x` into the table, if its link still is there and (`first` on that port) no program has the port.
+fn enter(ns: u16, sid: Sid, ifindex: u32, first: bool, x: Vx) -> i32 {
+    // Held over both: a program that binds the port is seen here, or sees the link.
+    let socks = crate::SOCK_TABLES.lock();
+    // Before the tables: the forwarder's lock is not taken under them.
+    let nat = crate::fwd::reserved(false, x.o.port);
+    let nss = NETNS.lock();
+    let v = VIFS.lock();
+    // Another thread may have deleted the link, and `sid` be another one's; then nobody would take the entry out again.
+    let there = nss.get(&ns).is_some_and(|st| st.sids.contains(&sid))
+        && v[sid as usize].as_ref().is_some_and(|l| l.netns == ns && l.ifindex == ifindex && l.kind == VifKind::Vxlan && l.peer == x.low);
+    if !there { return 19; }
+    // Nor may the interface below have moved away.
+    if ns_of(&v, x.low) != Some(ns) { return 19; }
+    if first && (crate::port_bound(&socks, ns, false, x.o.port) || ns == 0 && nat) { return 98; }
+    let mut t = VX.lock();
+    if t.try_reserve(1).is_err() { return 12; }
+    t.push(x);
     0
 }
 
@@ -132,13 +159,15 @@ pub(crate) fn rx() {
         any |= !got.is_empty(); // there may be more
         for (from, d) in got {
             let Some((vni, f)) = vxhdr::parse(&d) else { continue };
+            // The table is held until the frame is in: `sid` can't become another one's.
+            let mut v = VIFS.lock();
             let sid = {
                 let mut t = VX.lock();
                 let Some(x) = t.iter_mut().find(|x| x.low == low && x.o.port == port && x.o.vni == vni) else { continue };
                 if x.o.learning { x.seen.learn([f[6], f[7], f[8], f[9], f[10], f[11]], from, now_ms()); }
                 x.sid
             };
-            crate::l2::push(&mut VIFS.lock(), sid, f, NO_PEER);
+            if v[sid as usize].as_ref().is_some_and(|x| x.kind == VifKind::Vxlan && x.peer == low) { crate::l2::push(&mut v, sid, f, NO_PEER); }
         }
     }
     if any { drivers::netdev::kick(); }

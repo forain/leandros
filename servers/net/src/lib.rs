@@ -2361,6 +2361,8 @@ fn bind_conflict(tbls: &SockTables, pid: u32, me: &SockEntry, ip: IpAddress, por
     if me.netns() == 0 && is_inet(me.domain) && fwd::reserved(tcp, port) {
         if ip.is_unspecified() || matches!(ip, IpAddress::Ipv4(a) if iface::is_nic_addr(a.0)) { return true; }
     }
+    // So is the port of a VXLAN link; its socket is on every IPv4 address.
+    if !tcp && is_inet(me.domain) && bind_addrs_overlap(IpAddress::v4(0, 0, 0, 0), false, ip, sock_opts(me.ofd).v6only) && vxlan::holds(me.netns(), port) { return true; }
     let my_opts = sock_opts(me.ofd);
     let my_reuseport = my_opts.reuseport;
     let my_v6only = my_opts.v6only;
@@ -2394,13 +2396,17 @@ fn bind_conflict(tbls: &SockTables, pid: u32, me: &SockEntry, ip: IpAddress, por
     false
 }
 
-/// True when a host (netns 0) socket of the given protocol is bound to `port`.
+/// True when a socket of namespace `ns` and the given protocol is bound to `port`.
+fn port_bound(tbls: &SockTables, ns: u16, tcp: bool, port: u16) -> bool {
+    let st = if tcp { SOCK_STREAM as u8 } else { SOCK_DGRAM as u8 };
+    tbls.iter().any(|t| t.in_use && t.socks.iter().any(|e| e.in_use && e.bound_port == port
+        && is_inet(e.domain) && e.sock_type == st && e.netns() == ns))
+}
+
+/// True when a host (netns 0) socket of the given protocol, or a VXLAN link, has `port`.
 /// Takes SOCK_TABLES; the caller holds no stack or FWD lock (fwd.rs NAT port pick).
 pub(crate) fn host_port_busy(tcp: bool, port: u16) -> bool {
-    let st = if tcp { SOCK_STREAM as u8 } else { SOCK_DGRAM as u8 };
-    let tbls = SOCK_TABLES.read();
-    tbls.iter().any(|t| t.in_use && t.socks.iter().any(|e| e.in_use && e.bound_port == port
-        && is_inet(e.domain) && e.sock_type == st && e.netns() == 0))
+    port_bound(&SOCK_TABLES.read(), 0, tcp, port) || !tcp && vxlan::holds(0, port)
 }
 
 /// Pick a free local port from Linux's ephemeral range for a `bind()` to port 0
@@ -2421,7 +2427,7 @@ fn alloc_ephemeral_port(tbls: &SockTables, reserved: &[u16]) -> Option<u16> {
     let start = EPH_CURSOR.fetch_add(1, Ordering::Relaxed) % EPH_SPAN;
     for i in 0..EPH_SPAN {
         let p = (EPH_LO + (start + i) % EPH_SPAN) as u16;
-        if reserved.contains(&p) { continue; }
+        if reserved.contains(&p) || vxlan::held(p) { continue; }
         let taken = tbls.iter().any(|t| t.in_use
             && t.socks.iter().any(|s| s.in_use && s.bound_port == p));
         if !taken {

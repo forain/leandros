@@ -337,8 +337,13 @@ fn reap(ns: u16) -> bool {
 
 /// The VLAN, MACVLAN and VXLAN links on the interfaces `below`: they go with them (Linux vlan_device_event, NETDEV_UNREGISTER).
 pub(crate) fn above(below: &[Sid]) -> Vec<(u16, Sid)> {
-    VIFS.lock().iter().enumerate().filter_map(|(i, x)| x.as_ref().filter(|x| x.kind.on_another() && below.contains(&x.peer))
-        .map(|x| (x.netns, i as Sid))).collect()
+    above_in(&VIFS.lock(), below).collect()
+}
+
+/// [`above`] in the table `v`.
+pub(crate) fn above_in<'a>(v: &'a VifTable, below: &'a [Sid]) -> impl Iterator<Item = (u16, Sid)> + 'a {
+    v.iter().enumerate().filter_map(|(i, x)| x.as_ref().filter(|x| x.kind.on_another() && below.contains(&x.peer))
+        .map(|x| (x.netns, i as Sid)))
 }
 
 /// A dead namespace whose stacks are not freed yet.
