@@ -152,6 +152,14 @@ pub(super) fn set_passcred(sid: u64, on: bool) {
     if let Some(ib) = UNIX_INBOX.lock().get_mut(&sid) { ib.passcred = on; }
 }
 
+/// Messages that nobody will read, already `unqueued`: their senders have the room again. No lock held.
+fn drop_queue(q: VecDeque<DgMsg>) {
+    for m in q {
+        wmem_release(m.sender, m.wmem, m.data.len() + DGRAM_OVERHEAD);
+        fds_release(m.fds);
+    }
+}
+
 /// The last reference to the address went away: drop the queue (and the fds
 /// it holds) and wake everything parked on it.
 pub(super) fn destroy(sid: u64) {
@@ -162,10 +170,7 @@ pub(super) fn destroy(sid: u64) {
         ib
     };
     if let Some(ib) = ib {
-        for m in ib.q {
-            wmem_release(m.sender, m.wmem, m.data.len() + DGRAM_OVERHEAD);
-            fds_release(m.fds);
-        }
+        drop_queue(ib.q);
         sched::wake_poll_key(rd_key(sid));
         sched::wake_poll_key(wr_key(sid));
     }
@@ -234,12 +239,32 @@ pub(super) fn head_len(sid: u64) -> usize {
     UNIX_INBOX.lock().get(&sid).and_then(|ib| ib.q.front().map(|m| m.data.len())).unwrap_or(0)
 }
 
-fn set_peer(sid: u64, peer: u64) {
-    if let Some(ib) = UNIX_INBOX.lock().get_mut(&sid) { ib.peer = peer; }
+/// The bound socket `sid` has another peer (0: none). What waits in its queue came by the rules of the old one, if it had one,
+/// and goes (Linux unix_dgram_disconnected). The inbox knows the old peer, the options may have forgotten it. `only`: unless
+/// the peer is this one, nothing happens (0: any).
+fn set_peer(sid: u64, peer: u64, only: u64) {
+    let q = {
+        let mut m = UNIX_INBOX.lock();
+        let Some(ib) = m.get_mut(&sid).filter(|ib| only == 0 || ib.peer == only) else { return };
+        let old = core::mem::replace(&mut ib.peer, peer);
+        if old == 0 || old == peer || ib.q.is_empty() { return; }
+        ib.seq = ib.seq.wrapping_add(1);
+        ib.room = ib.room.wrapping_add(1);
+        for d in ib.q.iter_mut() { d.fds.unqueued(); }
+        core::mem::take(&mut ib.q)
+    };
+    drop_queue(q);
+    sched::wake_poll_key(wr_key(sid));
 }
+
+/// The options of `ofd` name another peer than before: whoever waits for room in the old one looks again.
+fn peer_moved(ofd: u32) { sched::wake_poll_key(sock_state_key(ofd)); }
 
 /// Poll answer of a datagram socket (`sid` = its bound id, 0 when unbound).
 pub(super) fn poll(sid: u64, ofd: u32) -> (u64, Option<u64>, Option<sched::PollTag>) {
+    // Its own send buffer, before the options: `sndbuf_set` counts after the new size is there. `wmem_release` wakes the first
+    // key below.
+    let (used, edge) = DG_WMEM.lock().get(&ofd).map_or((0, 0), |w| (w.used, w.edge));
     let o = sock_opts(ofd);
     // Both inboxes with their counters in one look, and the shutdown bits as part of the counter.
     let (nonempty, shut, peer_full, seq) = {
@@ -249,8 +274,6 @@ pub(super) fn poll(sid: u64, ofd: u32) -> (u64, Option<u64>, Option<sched::PollT
         let (full, room) = if o.dg_peer == 0 { (false, 0) } else { m.get(&o.dg_peer).map_or((false, 0), |ib| (is_full(ib, o.dg_peer, sid), ib.room)) };
         (nonempty, shut, full, shut_edge(seq.wrapping_add(room), o.shut))
     };
-    // Its own send buffer: `wmem_release` wakes the first key below.
-    let (used, edge) = DG_WMEM.lock().get(&ofd).map_or((0, 0), |w| (w.used, w.edge));
     let seq = seq.wrapping_add(edge);
     let limit = if o.sndbuf == 0 { UNIX_SNDBUF_DEFAULT } else { o.sndbuf } as usize;
     let mut ev = 0u64;
@@ -356,10 +379,11 @@ pub(super) fn autobind(pid: u32, fd: usize) -> Result<(), i32> {
 pub(super) fn disconnect(pid: u32, fd: usize) -> Option<Message> {
     let e = dg_entry(pid, fd)?;
     let mut o = sock_opts(e.ofd);
-    o.dg_peer = 0;
+    let old = core::mem::replace(&mut o.dg_peer, 0);
     set_sock_opts(e.ofd, o);
     let (sid, _) = my_name(&e);
-    if sid != 0 { set_peer(sid, 0); }
+    if sid != 0 { set_peer(sid, 0, 0); }
+    if old != 0 { peer_moved(e.ofd); }
     Some(ok_reply())
 }
 
@@ -375,9 +399,10 @@ pub(super) fn connect(pid: u32, fd: usize, e: &SockEntry, ua: &UnixAddr) -> Mess
     let their_peer = match UNIX_INBOX.lock().get(&dst) { Some(ib) => ib.peer, None => return err_reply(-111) };
     if their_peer != 0 && their_peer != my_sid { return err_reply(-1); } // EPERM
     let mut o = sock_opts(e.ofd);
-    o.dg_peer = dst;
+    let old = core::mem::replace(&mut o.dg_peer, dst);
     set_sock_opts(e.ofd, o);
-    if my_sid != 0 { set_peer(my_sid, dst); }
+    if my_sid != 0 { set_peer(my_sid, dst, 0); }
+    if old != dst { peer_moved(e.ofd); }
     ok_reply()
 }
 
@@ -466,6 +491,8 @@ fn send_data(pid: u32, fd: usize, e: &SockEntry, data: Vec<u8>, name: Option<(us
                 // unix_dgram_disconnected), the next send is ENOTCONN.
                 o.dg_peer = 0;
                 set_sock_opts(ofd, o);
+                if my_sid != 0 { set_peer(my_sid, 0, dst); }
+                peer_moved(ofd);
             }
             err_reply(er)
         }
