@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use sched::hrtimer::{HrTimer, TimerMode};
 use sched::ksync::{KCompletion, KMutex, KRwLock, KSemaphore, KSpinLock, KWaitQueue};
 use sched::{irqctx, kthread};
-use crate::pauses::{self, Span};
+use crate::pauses::{self, Look, Span};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
@@ -1265,25 +1265,38 @@ fn t_sync() -> T {
                 DONE2.fetch_add(1, Ordering::AcqRel);
             });
         }
+        static LOOKS: KMutex<Vec<Look>> = KMutex::new(Vec::new());
+        LOOKS.lock().clear();
         let watch = kthread::spawn("ktest-pause", move || {
-            let mut pauses = Vec::with_capacity(2048);
-            while DONE2.load(Ordering::Acquire) < 4 && now() - t0 < 20_000_000_000 { work_seeing_pauses(40_000, &mut pauses); }
+            let (mut pauses, mut looks) = (Vec::with_capacity(2048), Vec::with_capacity(4096));
+            let look = || Look { at: now(), took: CNT.iter().map(|c| c.load(Ordering::Relaxed) as u64).sum(), withheld: core::array::from_fn(sched::cpu_steal_ns) };
+            while DONE2.load(Ordering::Acquire) < 4 && now() - t0 < 20_000_000_000 {
+                if looks.last().is_none_or(|l: &Look| now() - l.at >= 1_000_000) && looks.len() + 1 < looks.capacity() { looks.push(look()); }
+                work_seeing_pauses(40_000, &mut pauses);
+            }
+            looks.push(look());
             SPANS.lock().1.append(&mut pauses);
+            LOOKS.lock().append(&mut looks);
         });
         let t1 = now();
         while DONE2.load(Ordering::Acquire) < 4 && now() - t1 < 20_000_000_000 { kthread::msleep(5); }
         let c: [u32; 4] = [CNT[0].load(Ordering::Acquire), CNT[1].load(Ordering::Acquire), CNT[2].load(Ordering::Acquire), CNT[3].load(Ordering::Acquire)];
         let mean = (c[0] as u64 + c[1] as u64 + c[2] as u64 + c[3] as u64) / 4;
         let min = *c.iter().min().unwrap() as u64;
-        let wmax = IOM2.stats().2;
+        let (wmax, hmax) = (IOM2.stats().2, IOM2.stats().3);
         if let Some(w) = watch { w.join(); }
         let (waits, pauses) = core::mem::take(&mut *SPANS.lock());
         let (seen, longest_pause) = (pauses.len(), pauses.iter().map(|p| p.1 - p.0).max().unwrap_or(0));
         // A long wait that no thread has noted (its list was full, or it never came back) counts in full.
         let known = waits.iter().any(|w| w.1 - w.0 >= wmax);
         let own = if wmax < 100_000_000 || !known { wmax } else { pauses::longest(&waits, pauses) };
+        // For the report only: what else happened during the longest wait.
+        let during = match waits.iter().max_by_key(|w| w.1 - w.0).map(|w| pauses::meanwhile(*w, &LOOKS.lock())) {
+            Some(Some((took, cpus))) => format!("the others took it {} times during the longest wait, and the host kept cpu0-3 from running for {:?} us", took, cpus.map(|n| n / 1000)),
+            _ => String::from("no wait of 10 ms was seen to its end"),
+        };
         t.check(DONE2.load(Ordering::Acquire) == 4 && own < 100_000_000 && min * 10 >= mean && min > 0,
-            &format!("iolock: no-gap hammer wait_max {} us, {} us without the host's pauses ({} seen, longest {} us), per-thread {:?}", wmax / 1000, own / 1000, seen, longest_pause / 1000, c));
+            &format!("iolock: no-gap hammer wait_max {} us, {} us without the host's pauses ({} seen, longest {} us), locked {:?} times per thread, held for {} us at most; {}", wmax / 1000, own / 1000, seen, longest_pause / 1000, c, hmax / 1000, during));
 
         // The same judgement of a wait that is this kernel's own: the holder sleeps. Again when the host really paused then.
         let mut own = 0;

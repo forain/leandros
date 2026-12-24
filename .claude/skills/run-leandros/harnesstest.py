@@ -69,6 +69,67 @@ os.environ.pop("RUNTESTS_AUTO_HOSTFWD")  # user-pinned rule: no silent re-pick
 check("hostfwd_pinned_not_retried", not runtests.boot_and_login("aarch64", "tcg", "none", 1, 1) and sum(1 for c in calls if c[0] == "start") == 2)
 runtests.subprocess.run = _real_run
 
+# The port of the guest's sshd is taken between the look at it and QEMU's start: `driver.py start` tries others itself, before and
+# after QEMU has made the serial socket. The QEMU here is a small program that finds the port taken the first `clashes` times.
+PORT_TEST = r'''
+import os, re, sys
+sys.path.insert(0, sys.argv[1])
+import driver
+clashes, sock_first, rule = int(sys.argv[2]), sys.argv[3] == "1", sys.argv[4]
+FAKE = """
+import socket, sys, time
+sock, port, clash, first, rule = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4] == "1", sys.argv[5]
+s = socket.socket(socket.AF_UNIX)
+if first or not clash:
+    s.bind(sock)
+    s.listen()
+if clash:
+    time.sleep(0.3)
+    sys.exit("qemu: Could not set up host forwarding rule '" + rule.replace("PORT", port) + "'")
+c = s.accept()[0]
+c.sendall(b"leandros login: ")
+time.sleep(1)
+"""
+ports = []
+def build(arch, mode, **kw):
+    ports.append(re.search(r":(\d+)-:22", " ".join(driver._netdev_args(arch)))[1])
+    return [sys.executable, "-c", FAKE, driver.SERIAL_SOCK, ports[-1], str(int(len(ports) <= clashes)), str(int(sock_first)), rule]
+driver._build_cmd, driver._socket_vmnet_prefix = build, lambda: None
+driver._prepare_qmp, driver._hold_host_awake = lambda *a: [], lambda pid: None
+driver.ensure_trace_log = lambda cmd, *a: cmd
+rc = 0
+try:
+    driver.cmd_start("x86_64")
+except SystemExit:
+    rc = 1
+print("RESULT", rc, len(ports), len(set(ports)), open(driver.SSH_STATE_FILE).read().split()[1] == ports[-1])
+for p in driver._started.values():
+    p.wait()
+driver._cleanup_socks()
+for f in (driver.PID_FILE, driver.SSH_STATE_FILE, driver.QEMU_STDERR_LOG, driver.SERIAL_LOG, driver.START_ERROR):
+    if os.path.exists(f):
+        os.unlink(f)
+'''
+
+
+def port_test(name, want, clashes, sock_first, rule="tcp:127.0.0.1:PORT-:22", **env):
+    e = {k: v for k, v in os.environ.items() if not k.startswith("LEANDROS_")}
+    e.update(LEANDROS_RUN_ID=f"{name}-{os.getpid()}", LEANDROS_NET="user", **env)
+    r = subprocess.run([sys.executable, "-c", PORT_TEST, os.path.dirname(os.path.abspath(__file__)), str(clashes), str(int(sock_first)), rule],
+                       capture_output=True, text=True, errors="replace", timeout=120, env=e)
+    ok = f"RESULT {want}" in r.stdout.splitlines()
+    check(name, ok)
+    if not ok:
+        print(r.stdout[-600:] + r.stderr[-600:])
+
+
+# The result: exit code, starts, different ports, and whether the file for `ssh-target` names the last one.
+port_test("ssh_port_taken_before_the_socket", "0 3 3 True", 2, False)
+port_test("ssh_port_taken_after_the_socket", "0 3 3 True", 2, True)
+port_test("ssh_port_taken_every_time_ends", "1 6 6 True", 99, True)
+port_test("ssh_port_pinned_is_kept", "1 1 1 True", 1, True, LEANDROS_SSH_PORT="2999")
+port_test("other_forward_is_not_the_ssh_port", "1 1 1 True", 1, True, rule="tcp:127.0.0.1:20001-:18081")
+
 # The port is there whenever a command of the run needs it, however the command came: here by a suite and a list in a file.
 def _forward(cmds):
     for v in runtests.AUTO_HOSTFWD:

@@ -770,6 +770,9 @@ static FILLG: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(1
 /// Attribute guard of a seed: `Auto` reads the shard now, `Pre(g)` is the shard generation read before the call,
 /// `Seq(q)` seeds only while `inval_seq == q` (creates).
 #[derive(Clone, Copy)] pub(crate) enum Ia { Auto, Pre(u64), Seq(u64) }
+/// Answers to a lookup that a change of the mount overtook, so that their attributes were not kept (`Serve::iview_found`).
+static ATTR_OVERTAKEN: AtomicU64 = AtomicU64::new(0);
+pub fn attr_overtaken() -> u64 { ATTR_OVERTAKEN.load(Relaxed) }
 pub fn set_fillg_mode(m: u8) { FILLG.store(m, Relaxed); }
 #[inline] fn fillg() -> bool { FILLG.load(Relaxed) != 0 }
 /// (attribute sets published in place, dropped instead because the inode's generation moved, compared in verify mode, mismatches).
@@ -1014,7 +1017,8 @@ impl Serve {
     pub fn set_prefix(&self, p: &'static str) { self.prefix.store(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(p)), core::sync::atomic::Ordering::Release); self.bump_ns_gen(); crate::vfast::bump(); }
     #[inline] fn epoch(&self) -> u64 {
         let ext = match self.ext_epoch { Some(f) => f(), None => 0 };
-        self.ns_gen.load(Relaxed).wrapping_add(ext)
+        // Before anything the caller reads next: the epoch is the "before" of what it caches.
+        self.ns_gen.load(core::sync::atomic::Ordering::Acquire).wrapping_add(ext)
     }
     /// Is the calling task one for which names of the root that can expire may be other objects than for the rest (a pid namespace
     /// of its own in /proc)? Set once before `register()`.
@@ -1380,17 +1384,34 @@ impl Serve {
     }
 
     /// Cached attributes + ACL of `ino` (`seed`: attributes the filesystem just returned).
-    pub fn iview(&self, host: &dyn Host, ino: u64, seed: Option<&Entry>, hint: Option<(u64, &[u8])>) -> R<IView> {
-        self.iview_x(host, ino, seed, hint, &mut 0, None)
+    pub fn iview(&self, host: &dyn Host, ino: u64) -> R<IView> {
+        self.iview_x(host, ino, None, &mut 0, None)
+    }
+    /// `iview` of what `lookup2` answered. `at`: (`epoch`, `inval_seq`) from before that call. When either has moved, the attributes may be
+    /// older than a change that has already told the cache (a chmod; for /proc, the credentials of a process): they are the answer to this
+    /// caller and are not kept.
+    fn iview_found(&self, host: &dyn Host, ent: &Entry, hint: (u64, &[u8]), at: (u64, u64)) -> R<IView> {
+        let ino = ent.ino.0;
+        // The shard first: every change moves `inval_seq` before it, so one that comes after the check below ends the insert.
+        let sh = fillg();
+        let seq = if sh { self.igen[gi_ino(ino)].load(SeqCst) } else { at.1 };
+        if (self.epoch(), self.inval_seq.load(SeqCst)) != at {
+            ATTR_OVERTAKEN.fetch_add(1, Relaxed);
+            return Ok(IView { attr: ent.attr, gen: ent.attr.gen, acl: self.load_acl(ino, &ent.attr)? });
+        }
+        self.stats.bump(Stat::IMiss);
+        let acl = self.load_acl(ino, &ent.attr)?;
+        self.iput_if(ino, ent.attr, acl.clone(), Self::exp(host, ent.attr_ttl_ns), at.0, Some(hint), Some((seq, host.now_ns(), true, sh)));
+        Ok(IView { attr: ent.attr, gen: ent.attr.gen, acl })
     }
     /// `iview` for fstat through open handle `fh`.
     pub fn iview_fh(&self, host: &dyn Host, ino: u64, fh: Fh) -> R<IView> {
-        self.iview_x(host, ino, None, None, &mut 0, Some(fh))
+        self.iview_x(host, ino, None, &mut 0, Some(fh))
     }
     /// `iview`, also reporting the expiry of the cache entry it answered from (0: it did not come from the cache).
-    fn iview_x(&self, host: &dyn Host, ino: u64, seed: Option<&Entry>, hint: Option<(u64, &[u8])>, exp_out: &mut u64, fh: Option<Fh>) -> R<IView> {
+    fn iview_x(&self, host: &dyn Host, ino: u64, hint: Option<(u64, &[u8])>, exp_out: &mut u64, fh: Option<Fh>) -> R<IView> {
         let ep = self.epoch();
-        if seed.is_none() {
+        {
             let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
             if let Some(e) = b.v.iter().find(|e| e.ino == ino) {
                 if e.epoch == ep && (e.expires == TTL_FOREVER || host.now_ns() < e.expires) {
@@ -1403,11 +1424,11 @@ impl Serve {
         self.stats.bump(Stat::IMiss);
         let sh = fillg();
         let seq = if sh { self.igen[gi_ino(ino)].load(SeqCst) } else { self.inval_seq.load(SeqCst) };
-        let both = if seed.is_none() && self.info.features.has(FsFeatures::ACL) { self.fs.getattr_acl(Ino(ino)) } else { None };
+        let both = if self.info.features.has(FsFeatures::ACL) { self.fs.getattr_acl(Ino(ino)) } else { None };
         let (attr, ttl, acl) = match both {
             Some(r) => { let (a, t, acl) = r?; let acl = if a.kind() == S_IFLNK { None } else { acl.filter(|v| !v.is_empty()).map(Arc::new) }; (a, t, acl) }
             None => {
-                let (attr, ttl) = match seed { Some(s) => (s.attr, s.attr_ttl_ns), None => match fh { Some(h) => self.fs.getattr_fh(Ino(ino), h)?, None => self.fs.getattr_ttl(Ino(ino))? } };
+                let (attr, ttl) = match fh { Some(h) => self.fs.getattr_fh(Ino(ino), h)?, None => self.fs.getattr_ttl(Ino(ino))? };
                 let acl = self.load_acl(ino, &attr)?;
                 (attr, ttl, acl)
             }
@@ -1475,8 +1496,9 @@ impl Serve {
         // (That most have no such name says nothing about this caller's.)
         if let Some(r) = self.lc_child(dir, name).filter(|r| r.is_ok() || !own()) { return r; }
         if own() && !self.dexp_forever(dir, name) {
+            let at = (self.epoch(), self.inval_seq.load(SeqCst));
             return match self.fs.lookup2(Ino(dir), name, cx)? {
-                Lookup::Pos(ent) => Ok(Node { ino: ent.ino.0, v: self.iview(host, ent.ino.0, Some(&ent), Some((dir, name)))? }),
+                Lookup::Pos(ent) => Ok(Node { ino: ent.ino.0, v: self.iview_found(host, &ent, (dir, name), at)? }),
                 Lookup::Neg(_) => Err(ENOENT),
             };
         }
@@ -1495,7 +1517,7 @@ impl Serve {
             let ig0 = self.igen[gi_ino(ino)].load(SeqCst);
             // Attributes are cached by number: those of another generation are of a file that got the number after this name was
             // removed, and the answer is what the name is now.
-            let v = self.iview_x(host, ino, None, Some((dir, name)), &mut iexp, None);
+            let v = self.iview_x(host, ino, Some((dir, name)), &mut iexp, None);
             if !matches!(&v, Ok(v) if v.gen == gen) { self.dforget(dir, name, ino, gen); }
             else if let Ok(v) = v {
                 self.stats.bump(Stat::DHit);
@@ -1507,10 +1529,10 @@ impl Serve {
         }
         self.stats.bump(Stat::DMiss);
         let (seq, sh) = (self.seed_tk(dir, name), fillg());
-        let (ep, made) = (self.epoch(), self.made_tk(dir, name));
+        let (ep, iv, made) = (self.epoch(), self.inval_seq.load(SeqCst), self.made_tk(dir, name));
         match self.fs.lookup2(Ino(dir), name, cx) {
             Ok(Lookup::Pos(ent)) => {
-                let v = self.iview(host, ent.ino.0, Some(&ent), Some((dir, name)))?;
+                let v = self.iview_found(host, &ent, (dir, name), (ep, iv))?;
                 self.dput_if(dir, name, (ent.ino.0, ent.attr.gen), false, Self::exp(host, ent.entry_ttl_ns), ep, Some((seq, host.now_ns(), true, sh)));
                 Ok(Node { ino: ent.ino.0, v })
             }
@@ -1561,14 +1583,14 @@ impl Serve {
         canon.clear(); canon.extend_from_slice(&e.canon);
         Some(e.node.clone())
     }
-    fn memo_put(&self, host: &dyn Host, rel: &[u8], follow: bool, c: &xattr::Cred, pid: u32, node: &Node, canon: &[u8], cgen0: u64) {
+    fn memo_put(&self, host: &dyn Host, rel: &[u8], follow: bool, c: &xattr::Cred, pid: u32, node: &Node, canon: &[u8], (cgen0, ep0): (u64, u64)) {
         let ttl = self.walk_memo_ns.load(Relaxed);
         // A walk that filled a cache moved `cgen`: the next one (all hits) is remembered instead.
         if ttl == 0 || self.cgen.load(SeqCst) != cgen0 { return; }
         let mut g = [0u32; xattr::NGROUPS_MAX];
         g[..c.ngroups as usize].copy_from_slice(&c.groups[..c.ngroups as usize]);
         let e = WMemo { rel: rel.to_vec(), pid, follow, strict: host.strict_links(), euid: c.euid, egid: c.egid, ngroups: c.ngroups, groups: g, caps: c.caps,
-            host_root: c.host_root, vns: c.view.ns, cgen: cgen0, epoch: self.epoch(), expires: host.now_ns().saturating_add(ttl), node: node.clone(), canon: canon.to_vec() };
+            host_root: c.host_root, vns: c.view.ns, cgen: cgen0, epoch: ep0, expires: host.now_ns().saturating_add(ttl), node: node.clone(), canon: canon.to_vec() };
         let mut m = self.walk_memo.lock();
         if let Some(i) = m.iter().position(|x| x.pid == pid && x.follow == follow && x.rel == rel) { m[i] = e; }
         else { if m.len() >= WMEMO_MAX { m.remove(0); } m.push(e); }
@@ -1686,7 +1708,7 @@ impl Serve {
         *clean = false;
         let (cg0, ep0) = (self.cgen.load(SeqCst), self.epoch());
         let mut iexp = 0u64;
-        let v = self.iview_x(host, self.root, None, None, &mut iexp, None)?;
+        let v = self.iview_x(host, self.root, None, &mut iexp, None)?;
         let n = Node { ino: self.root, v };
         if iexp == TTL_FOREVER { self.lc_put(ROOT_KEY, b"", &n, cg0, ep0, (0, 0)); }
         Ok(n)
@@ -1738,9 +1760,9 @@ impl Serve {
         if chain.is_none() {
             let memo = canon.is_some() && self.walk_memo_ns.load(Relaxed) != 0;
             if memo { if let Some(n) = self.memo_get(host, rel, follow, c, cx.pid, canon.as_deref_mut().unwrap()) { return Ok(n); } }
-            let cgen0 = self.cgen.load(SeqCst);
+            let at0 = (self.cgen.load(SeqCst), self.epoch());
             if let Some(r) = self.walk_fast(host, rel, follow, &LazyCred::built(host, cx.pid, c, cx), canon.as_deref_mut()) {
-                if memo { if let Ok(n) = &r { self.memo_put(host, rel, follow, c, cx.pid, n, canon.as_deref().unwrap(), cgen0); } }
+                if memo { if let Ok(n) = &r { self.memo_put(host, rel, follow, c, cx.pid, n, canon.as_deref().unwrap(), at0); } }
                 return r;
             }
         }
@@ -1751,7 +1773,7 @@ impl Serve {
     fn walk_links(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, mut chain: Option<&mut Vec<u64>>,
                   mut canon: Option<&mut Vec<u8>>, links: &mut u32) -> Result<Node, Wr> {
         let mut names: Vec<Vec<u8>> = Vec::new();
-        let rootn = Node { ino: self.root, v: self.iview(host, self.root, None, None)? };
+        let rootn = Node { ino: self.root, v: self.iview(host, self.root)? };
         let mut stack: Vec<Node> = alloc::vec![rootn];
         let mut comps: VecDeque<Vec<u8>> = rel.split(|&b| b == b'/').map(|s| s.to_vec()).collect();
         let trailing = rel.len() > 1 && rel.last() == Some(&b'/');
@@ -1888,7 +1910,7 @@ impl Serve {
         let mut chain = Vec::new();
         let n = self.walk_for(host, self.rl(full), full, follow, c, cx, Some(&mut chain), canon, true)?;
         let d = match host.file_mount_dir(full) {
-            None if chain.len() >= 2 => Some(Self::meta(&self.iview(host, chain[chain.len() - 2], None, None)?)),
+            None if chain.len() >= 2 => Some(Self::meta(&self.iview(host, chain[chain.len() - 2])?)),
             d => d,
         };
         if let Some(d) = d {
@@ -1965,7 +1987,7 @@ impl Serve {
         let (ino, path) = { let g = self.files.lock(fid); let f = g.get(fid as usize)?.as_ref()?; (f.ino, f.path.clone()) };
         let lc = LazyCred::new(host, pid);
         if !self.lets_in(host, pid, lc.cred()) { return Some(erv(EACCES)); }
-        let v = match self.iview(host, ino, None, None) { Ok(v) => v, Err(e) => return Some(e.neg()) };
+        let v = match self.iview(host, ino) { Ok(v) => v, Err(e) => return Some(e.neg()) };
         // The caller truncates (`truncate_fid`) once it knows the file is still the one it meant; the right is asked here.
         // (A gate that decides write opens itself does that in `open_finish_v`, and has to see the flag.)
         let gated = v.attr.attributes & ATTR_GATE_WR != 0;
@@ -1990,7 +2012,7 @@ impl Serve {
         let Some((ino, ..)) = self.file_info(fid) else { return erv(EBADF) };
         if !self.lets_in(host, pid, &host.cred(pid)) { return erv(EACCES); }
         let c = if eaccess { host.cred(pid) } else { host.real_cred(pid) };
-        let v = match self.iview(host, ino, None, None) { Ok(v) => v, Err(e) => return e.neg() };
+        let v = match self.iview(host, ino) { Ok(v) => v, Err(e) => return e.neg() };
         match self.access_node(&Node { ino, v }, want & 7, &c, &mkcx(pid, &c)) { Ok(()) => 0, Err(e) => erv(e) }
     }
     /// `O_TMPFILE` in the directory behind open file `fid`: the new open file or -errno.
@@ -1999,7 +2021,7 @@ impl Serve {
         self.fix_path(&mut path);
         let c = host.cred(pid);
         if !self.lets_in(host, pid, &c) { return erv(EACCES); }
-        let v = match self.iview(host, ino, None, None) { Ok(v) => v, Err(e) => return e.neg() };
+        let v = match self.iview(host, ino) { Ok(v) => v, Err(e) => return e.neg() };
         match self.tmpfile_in(|| Ok(Node { ino, v }), path, flags, mode, &c, &mkcx(pid, &c)) {
             Ok(v) => v,
             Err(Wr::E(e)) => erv(e),
@@ -2081,7 +2103,7 @@ impl Serve {
     /// The file open as `fid` as a running program (`textbusy`).
     pub fn text_key(&self, host: &dyn Host, fid: u64) -> R<crate::textbusy::Key> {
         let (ino, ..) = self.file_info(fid).ok_or(EBADF)?;
-        Ok(self.text_key_of(ino, self.iview(host, ino, None, None)?.attr.gen))
+        Ok(self.text_key_of(ino, self.iview(host, ino)?.attr.gen))
     }
     /// The file of another file system behind the one open as `fid` (`FileOps::backing_fd`).
     pub fn backing_fd(&self, fid: u64) -> Option<(u32, usize)> {
@@ -2122,7 +2144,7 @@ impl Serve {
     fn fifo_node(&self, host: &dyn Host, payload: u64) -> R<Option<Node>> {
         let id = payload as u32;
         let ino = if id >= FIFO_ID_BASE { match self.fifo_ids.lock().by_id.get(&id) { Some(e) => e.0, None => return Ok(None) } } else { id as u64 };
-        let v = match self.iview(host, ino, None, None) { Err(e) if e == ENOENT || e == ESTALE => return Ok(None), v => v? };
+        let v = match self.iview(host, ino) { Err(e) if e == ENOENT || e == ESTALE => return Ok(None), v => v? };
         Ok((v.attr.kind() == S_IFIFO && v.attr.nlink != 0 && v.attr.gen as u64 & 0xff_ffff == payload >> 32 & 0xff_ffff).then_some(Node { ino, v }))
     }
     /// Mode, owner and group of that FIFO.
@@ -2151,21 +2173,22 @@ impl Serve {
     #[inline] pub(crate) fn ig_now(&self, ino: u64) -> u64 { self.igen[gi_ino(ino)].load(SeqCst) }
     /// After a successful mutation of (or in) `ino`: with `fscore.pattr` on and the filesystem's post-op attributes `at`,
     /// replace the cached copy in place; otherwise (and whenever the shard generation moved since `g0`, i.e. another
-    /// mutation of a colliding inode finished meanwhile and ours may be the older answer) `drop_inode`. Counts the
+    /// mutation of a colliding inode finished meanwhile and ours may be the older answer) `drop_inode`. `ep`: the epoch from
+    /// before the call; a copy of another epoch is dropped. Counts the
     /// same `inval_seq` bump as `drop_inode`, so callers' seed arithmetic is unchanged.
-    pub(crate) fn post_inode(&self, host: &dyn Host, ino: u64, g0: u64, at: Option<Attr>) {
+    pub(crate) fn post_inode(&self, host: &dyn Host, ino: u64, g0: u64, ep: u64, at: Option<Attr>) {
         let mode = PATTR.load(Relaxed);
         let Some(at) = at.filter(|_| mode != 0) else { return self.drop_inode(ino) };
         self.cgen.fetch_add(1, SeqCst);
-        self.post_inode_in(host, ino, g0, at, mode);
+        self.post_inode_in(host, ino, g0, ep, at, mode);
         self.cgen.fetch_add(1, SeqCst);
     }
     /// `post_inode` inside the caller's own pair of `cgen` bumps (see `inval_entry_in`), with attributes or without.
-    pub(crate) fn post_inode_nc(&self, host: &dyn Host, ino: u64, g0: u64, at: Option<Attr>) {
+    pub(crate) fn post_inode_nc(&self, host: &dyn Host, ino: u64, g0: u64, ep: u64, at: Option<Attr>) {
         let mode = PATTR.load(Relaxed);
-        match at.filter(|_| mode != 0) { Some(at) => self.post_inode_in(host, ino, g0, at, mode), None => self.drop_inode_in(ino) }
+        match at.filter(|_| mode != 0) { Some(at) => self.post_inode_in(host, ino, g0, ep, at, mode), None => self.drop_inode_in(ino) }
     }
-    fn post_inode_in(&self, host: &dyn Host, ino: u64, g0: u64, at: Attr, mode: u8) {
+    fn post_inode_in(&self, host: &dyn Host, ino: u64, g0: u64, ep: u64, at: Attr, mode: u8) {
         self.inval_seq.fetch_add(1, SeqCst);
         let g = &self.igen[gi_ino(ino)];
         let mut b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
@@ -2179,7 +2202,6 @@ impl Serve {
             return;
         }
         g.fetch_add(1, SeqCst);
-        let ep = self.epoch();
         let now = host.now_ns();
         match b.v.iter().position(|e| e.ino == ino) {
             Some(i) if b.v[i].epoch == ep && (b.v[i].expires == TTL_FOREVER || now < b.v[i].expires) => b.v[i].attr = at,
@@ -2215,14 +2237,6 @@ impl Serve {
             }
         }
     }
-    /// Seed the caches with an entry the filesystem produced on its own (READDIRPLUS, create).
-    /// No "before" point exists here: the module ABI (`kapi_serve_seed`) and unsolicited notifies hand over an entry
-    /// the filesystem produced earlier, so the token and epoch are read now (a seed can only be as fresh as its caller);
-    /// callers with a request to bracket use `seed_x` / `seed_fill_ep` with values read before the request.
-    pub fn seed(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry) {
-        let seq = self.seed_tk(dir, name);
-        self.seed_at(host, dir, name, ent, seq);
-    }
     /// Seed the caches with an entry a mutator just created. `expected` is the `inval_seq` the mutator read before
     /// its filesystem call plus the bumps its own invalidations made: if the counter moved further, another
     /// mutation (an unlink of the new name, a rename) ran in between and may already have retired the entry, so
@@ -2237,7 +2251,8 @@ impl Serve {
     /// make (create 1: the parent's `drop_inode`; unlink 3), `shard` the bumps of the name's own shard (only
     /// `inval_entry`/`retire_entry` move it: unlink 2).
     #[inline] pub fn seed_exp(&self, tk: u64, glob: u64, shard: u64) -> u64 { if fillg() { tk + shard } else { tk + glob } }
-    pub fn seed_at(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, expected: u64) {
+    /// Test hook (the epoch is read now): a mutator uses `seed_x`, a reply `seed_fill_ep`.
+    #[doc(hidden)] pub fn seed_at(&self, host: &dyn Host, dir: u64, name: &[u8], ent: &Entry, expected: u64) {
         self.seed_gated(host, dir, name, ent, expected, false, self.epoch(), Ia::Auto);
     }
     /// What a creating mutator reads BEFORE its filesystem call: the name's guard token, `inval_seq` (for the attribute
@@ -2544,13 +2559,13 @@ impl Serve {
                 let off = a(1);
                 let np = match a(2) {
                     w @ (3 | 4) if !dir => {
-                        let size = match self.iview(host, ino, None, None) { Ok(v) => v.attr.size, Err(e) => return er(e) };
+                        let size = match self.iview(host, ino) { Ok(v) => v.attr.size, Err(e) => return er(e) };
                         if (off as i64) < 0 { return er(ENXIO); }
                         match self.fs.seek_data_hole(Ino(ino), fh, off, w as u32, size, &cx) { Ok(p) => p, Err(e) => return er(e) }
                     }
                     0 => off,
                     1 => pos.wrapping_add(off),
-                    2 if !dir => match self.iview(host, ino, None, None) { Ok(v) => v.attr.size.wrapping_add(off), Err(e) => return er(e) },
+                    2 if !dir => match self.iview(host, ino) { Ok(v) => v.attr.size.wrapping_add(off), Err(e) => return er(e) },
                     _ => return er(EINVAL),
                 };
                 if (np as i64) < 0 { return er(EINVAL); } // before the start, or past the largest offset
@@ -2597,7 +2612,7 @@ impl Serve {
                     Some(f) => (f.ino, f.path.clone()), None => return er(EBADF),
                 };
                 self.fix_path(&mut path);
-                if let Ok(v) = self.iview(host, ino, None, None) { if v.attr.nlink == 0 && !path.ends_with(b" (deleted)") { path.extend_from_slice(b" (deleted)"); } }
+                if let Ok(v) = self.iview(host, ino) { if v.attr.nlink == 0 && !path.ends_with(b" (deleted)") { path.extend_from_slice(b" (deleted)"); } }
                 let k = path.len().min(a(2) as usize);
                 if !host.put(a(1), &path[..k]) { return er(Errno(14)); }
                 reply(k as i64)
@@ -3067,7 +3082,7 @@ impl Serve {
         let follow = matches!(msg.tag, VFS_GETXATTR | VFS_LISTXATTR);
         let node = if fform {
             let Some((ino, _)) = self.file(a(0)) else { return er(EBADF) };
-            match self.iview(host, ino, None, None) { Ok(v) => Node { ino, v }, Err(e) => return er(e) }
+            match self.iview(host, ino) { Ok(v) => Node { ino, v }, Err(e) => return er(e) }
         } else {
             let full = host.cstr(a(0));
             match self.walk(host, self.rl(full), full, follow, c, cx) { Ok(n) => n, Err(r) => return self.wr(host, r) }
@@ -3122,7 +3137,7 @@ impl Serve {
 
     // ── handles ─────────────────────────────────────────────────────────────────────────────
     /// Generation of `ino` (the handle's second word).
-    pub fn handle_gen(&self, host: &dyn Host, ino: u64) -> R<u32> { Ok(self.iview(host, ino, None, None)?.gen) }
+    pub fn handle_gen(&self, host: &dyn Host, ino: u64) -> R<u32> { Ok(self.iview(host, ino)?.gen) }
 
     /// Volume-relative path (leading `/`, `""` for the root) of live inode `ino`, ESTALE when
     /// the inode is gone or its generation differs. Uses the name hints of the icache; falls back

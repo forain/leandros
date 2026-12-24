@@ -216,7 +216,7 @@ fn component_cache_follows_unlink_and_create() {
     let a2 = fs.create(d, b"a", NewNode::Reg, 0o644, &cx).unwrap();
     sv.inval_entry(d.0, b"a");
     sv.drop_inode(d.0);
-    sv.seed(&h, d.0, b"a", &a2);
+    sv.seed_at(&h, d.0, b"a", &a2, sv.seed_tk(d.0, b"a"));
     for _ in 0..3 { assert_eq!(ok("/d/a"), a2.ino.0); }
     assert_ne!(a2.ino.0, a.0);
 }
@@ -241,7 +241,7 @@ fn negative_fill_never_overwrites_a_create() {
     // Case 2 (tests the overwrite POLICY of fills, not a linearizable interleaving): seq unchanged since the fill read it, but a seeded positive dentry is already there.
     let y = fs.create(root, b"y", NewNode::Reg, 0o644, &cx).unwrap();
     let seq = sv.__test_tk(root.0, b"y");
-    sv.seed(&h, root.0, b"y", &y);
+    sv.seed_at(&h, root.0, b"y", &y, seq);
     sv.__test_fill_neg(&h, root.0, b"y", seq);
     for _ in 0..3 { assert!(matches!(walk("/y"), Ok(i) if i == y.ino.0), "negative fill overwrote a seeded dentry"); }
 }

@@ -112,7 +112,7 @@ impl Serve {
         self.retry_same(&SetAttr::default(), || self.kill_priv_once(host, ino, c, cx, gate).map_err(Wr::E)).map_err(|w| match w { Wr::E(e) => e, Wr::Redirect => EIO })
     }
     fn kill_priv_once(&self, host: &dyn Host, ino: u64, c: &xattr::Cred, cx: &Cx, gate: ModGate) -> R<()> {
-        let v = self.iview(host, ino, None, None)?;
+        let v = self.iview(host, ino)?;
         let at = v.attr.attributes;
         if at & (ATTR_IMMUTABLE | ATTR_APPEND) != 0 {
             let bad = at & ATTR_IMMUTABLE != 0 && gate != ModGate::None
@@ -159,7 +159,7 @@ impl Serve {
     /// `FS_IMMUTABLE_FL | FS_APPEND_FL` bits (0x10 / 0x20) of the inode behind open file `fid`; 0 when unknown.
     pub fn iflags_of_file(&self, fid: u64, now_ns: u64) -> u32 {
         let Some((ino, ..)) = self.file_info(fid) else { return 0 };
-        let Ok(v) = self.iview(&ClockHost(now_ns), ino, None, None) else { return 0 };
+        let Ok(v) = self.iview(&ClockHost(now_ns), ino) else { return 0 };
         (if v.attr.attributes & ATTR_IMMUTABLE != 0 { 0x10 } else { 0 }) | (if v.attr.attributes & ATTR_APPEND != 0 { 0x20 } else { 0 })
     }
 
@@ -187,7 +187,7 @@ impl Serve {
             self.walk(host, self.rl(full), full, follow, c, cx)
         } else {
             let (ino, ..) = self.file_info(arg(msg, 0)).ok_or(Wr::E(EBADF))?;
-            Ok(Node { ino, v: self.iview(host, ino, None, None)? })
+            Ok(Node { ino, v: self.iview(host, ino)? })
         }
     }
 
@@ -344,7 +344,7 @@ impl Serve {
                 let (ino, dir, fh, _, flags) = self.file_info(a(0)).ok_or(Wr::E(EBADF))?;
                 if dir { return Err(Wr::E(EISDIR)); }
                 if !can_write(flags) { return Err(Wr::E(EINVAL)); }
-                let n = Node { ino, v: self.iview(host, ino, None, None)? };
+                let n = Node { ino, v: self.iview(host, ino)? };
                 self.kill_priv_g(host, ino, c, cx, ModGate::Resize)?;
                 self.setattr_node_fh(host, &n, Some(fh), &SetAttr { mask: sa::SIZE, size: a(1), ..SetAttr::default() }, cx)
             })(),
@@ -391,7 +391,7 @@ impl Serve {
                 let pin = self.pin(&p)?;
                 let e = self.fs.create_x(Ino(p.ino), &name, NewNode::Dir, a(1) as u32, cx);
                 drop(pin);
-                self.post_inode(host, p.ino, g0, e.as_ref().ok().and_then(|r| r.1.dir));
+                self.post_inode(host, p.ino, g0, ep, e.as_ref().ok().and_then(|r| r.1.dir));
                 let e = e?.0;
                 self.seed_x(host, p.ino, &name, &e, self.seed_exp(sq, 1, 0), ep, Ia::Seq(iq + 1));
                 Ok(0)
@@ -416,7 +416,7 @@ impl Serve {
                 let pin = self.pin(&p)?;
                 let e = self.fs.create_x(Ino(p.ino), &name, nn, a(1) as u32, cx);
                 drop(pin);
-                self.post_inode(host, p.ino, g0, e.as_ref().ok().and_then(|r| r.1.dir));
+                self.post_inode(host, p.ino, g0, ep, e.as_ref().ok().and_then(|r| r.1.dir));
                 let e = e?.0;
                 self.seed_x(host, p.ino, &name, &e, self.seed_exp(sq, 1, 0), ep, Ia::Seq(iq + 1));
                 Ok(0)
@@ -434,7 +434,7 @@ impl Serve {
                 let pin = self.pin(&p)?;
                 let e = self.fs.create_x(Ino(p.ino), &name, NewNode::Symlink(&target), 0o777, cx);
                 drop(pin);
-                self.post_inode(host, p.ino, g0, e.as_ref().ok().and_then(|r| r.1.dir));
+                self.post_inode(host, p.ino, g0, ep, e.as_ref().ok().and_then(|r| r.1.dir));
                 let e = e?.0;
                 self.seed_x(host, p.ino, &name, &e, self.seed_exp(sq, 1, 0), ep, Ia::Seq(iq + 1));
                 Ok(0)
@@ -458,7 +458,7 @@ impl Serve {
                 let src = match &held {
                     Some((ino, _)) => {
                         let ino = *ino;
-                        let n = Node { ino, v: self.iview(host, ino, None, None)? };
+                        let n = Node { ino, v: self.iview(host, ino)? };
                         // Its last name is gone.
                         if tmpf.is_none() && n.v.attr.nlink == 0 { return Err(Wr::E(ENOENT)); }
                         n
@@ -480,8 +480,8 @@ impl Serve {
                 let pin = (self.pin(&src)?, self.pin(&p)?);
                 let e = self.fs.link_x(Ino(src.ino), Ino(p.ino), &name, cx);
                 drop(pin);
-                self.post_inode(host, p.ino, g0, e.as_ref().ok().and_then(|r| r.1.dir));
-                self.post_inode(host, src.ino, gs, e.as_ref().ok().filter(|r| r.1.dir.is_some()).map(|r| r.0.attr));
+                self.post_inode(host, p.ino, g0, ep, e.as_ref().ok().and_then(|r| r.1.dir));
+                self.post_inode(host, src.ino, gs, ep, e.as_ref().ok().filter(|r| r.1.dir.is_some()).map(|r| r.0.attr));
                 let e = e?.0;
                 self.seed_x(host, p.ino, &name, &e, self.seed_exp(sq, 2, 0), ep, Ia::Pre(self.link_ig(gs, p.ino, src.ino)));
                 if let Some((_, tp)) = &tmpf {
@@ -515,11 +515,11 @@ impl Serve {
                 drop(pin);
                 self.names_change(|| {
                     self.inval_entry_in(p.ino, name);
-                    self.post_inode_nc(host, p.ino, g0, r.as_ref().ok().and_then(|x| x.dir));
+                    self.post_inode_nc(host, p.ino, g0, ep, r.as_ref().ok().and_then(|x| x.dir));
                     // The filesystem unlinked by name, without our lookup's lock: a concurrent rename may have put another inode
                     // there. Its attributes belong to that inode, never to `child`: publish only a matching number.
                     let vic = r.as_ref().ok().and_then(|x| x.victim).filter(|(i, _)| *i == child.ino).map(|(_, a)| a);
-                    self.post_inode_nc(host, child.ino, gc, vic);
+                    self.post_inode_nc(host, child.ino, gc, ep, vic);
                     // The name is gone: leave a negative dentry (the next lookup of it, a create's own, needs no
                     // filesystem call), unless any other invalidation or a create ran meanwhile (our three moved the counter by 3).
                     // The check is made under the bucket lock (dput_locked), so a create of the name that seeded between
@@ -592,15 +592,15 @@ impl Serve {
                 }
                 self.not_mounted_on(host, &ow, of)?;
                 self.not_mounted_on(host, &nw, nf)?;
-                let (go, gn) = (self.ig_now(op.ino), self.ig_now(np.ino));
+                let (go, gn, ep) = (self.ig_now(op.ino), self.ig_now(np.ino), self.epoch());
                 let pin = (self.pin(op)?, self.pin(np)?);
                 let r = self.fs.rename_x(Ino(op.ino), on, Ino(np.ino), nn, RenameFlags(flags), cx);
                 drop(pin);
                 self.inval_entry(op.ino, on);
                 self.inval_entry(np.ino, nn);
                 let pa = r.as_ref().ok().copied().unwrap_or(crate::PostAttrs::NONE);
-                self.post_inode(host, op.ino, go, pa.dir);
-                if np.ino != op.ino { self.post_inode(host, np.ino, gn, pa.dir2); }
+                self.post_inode(host, op.ino, go, ep, pa.dir);
+                if np.ino != op.ino { self.post_inode(host, np.ino, gn, ep, pa.dir2); }
                 self.drop_inode(src.ino);
                 if let Some(d) = &dst { self.drop_inode(d.ino); }
                 r?;
@@ -803,7 +803,7 @@ impl Serve {
             let pin = match self.pin(&p) { Err(e) if e == ESTALE && budget > 0 => return Ok(None), r => r? };
             let res = self.fs.create_open_x(Ino(p.ino), &name, a(2) as u32, flags as u32, cx);
             drop(pin);
-            self.post_inode(host, p.ino, g0, res.as_ref().ok().and_then(|r| r.2.dir));
+            self.post_inode(host, p.ino, g0, ep, res.as_ref().ok().and_then(|r| r.2.dir));
             let (e, h) = match res.map(|(e, h, _)| (e, h)) {
                 Err(er) if er == EEXIST => {
                     self.inval_entry(p.ino, &name);

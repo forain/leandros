@@ -59,7 +59,6 @@ mod imp {
         pub fn stacked(&self) -> bool { self.layer_root(0).is_some() }
         /// The first directory from number `from` on that a layer is rooted at.
         pub fn layer_root(&self, from: u64) -> Option<u64> { self.sv()?.layer_root(from) }
-        pub fn seed(&self, dir: u64, name: &[u8], e: &Entry) { if let Some(s) = self.sv() { s.seed(&vfs_server::FSCORE_HOST, dir, name, e); } }
         /// The guard counters to read BEFORE a request whose reply `seed_fill(_v)` will cache (a fill, not a mutation).
         pub fn fill_begin(&self) -> Option<FillTok> { self.sv().map(|s| FillTok { seq: s.fill_seq(), ep: s.fill_epoch() }) }
         /// Cache a read-only reply's entry as a fill (dropped if an invalidation ran since the token).
@@ -73,7 +72,7 @@ mod imp {
         /// Attributes of `ino` (cached, else asked of the filesystem).
         pub fn attr(&self, ino: u64) -> R<Attr> {
             let s = self.sv().ok_or(EIO)?;
-            s.iview(&vfs_server::FSCORE_HOST, ino, None, None).map(|v| v.attr)
+            s.iview(&vfs_server::FSCORE_HOST, ino).map(|v| v.attr)
         }
         /// Valid cached attributes only (never asks the daemon).
         pub fn peek_attr(&self, ino: u64) -> Option<Attr> { self.sv().and_then(|s| s.iview_peek(&vfs_server::FSCORE_HOST, ino)) }
@@ -144,7 +143,6 @@ mod imp {
         pub fn stacked(&self) -> bool { self.layer_root(0).is_some() }
         /// The first directory from number `from` on that a layer is rooted at.
         pub fn layer_root(&self, from: u64) -> Option<u64> { match unsafe { k::kapi_serve_layer_root(self.sb()?, from) } { 0 => None, i => Some(i) } }
-        pub fn seed(&self, dir: u64, name: &[u8], e: &Entry) { if let Some(sb) = self.sb() { unsafe { k::kapi_serve_seed(sb, dir, name.as_ptr(), name.len(), e); } } }
         /// The opaque fill token of the kernel (`kapi_serve_fill_begin`), read before the request. None: no live mount.
         pub fn fill_begin(&self) -> Option<FillTok> {
             let mut t = FillTok { size: core::mem::size_of::<FillTok>() as u32, ..Default::default() };
@@ -219,7 +217,6 @@ mod imp {
         pub fn fill_begin(&self) -> Option<FillTok> { None }
         pub fn seed_fill(&self, _: u64, _: &[u8], _: &Entry, _: &FillTok) {}
         pub fn seed_fill_v(&self, _: u64, _: &[(&[u8], &Entry)], _: &FillTok) {}
-        pub fn seed(&self, _: u64, _: &[u8], _: &Entry) {}
         pub fn attr(&self, _: u64) -> R<Attr> { Ok(Attr { mode: S_IFREG | 0o644, size: self.size.load(Relaxed), ..Attr::default() }) }
         pub fn peek_attr(&self, ino: u64) -> Option<Attr> { self.attr(ino).ok() }
     }

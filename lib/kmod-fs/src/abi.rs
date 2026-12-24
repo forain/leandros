@@ -695,8 +695,9 @@ pub mod sys_fsk {
         pub fn kapi_serve_seed_fill(sb: usize, dir: u64, name: *const u8, nlen: usize, ent: *const Entry, tok: *const KFillTok) -> i32;
         /// `kapi_serve_seed_fill` for `n` entries of one directory with one mount lookup; same return codes.
         pub fn kapi_serve_seed_fill_v(sb: usize, dir: u64, ents: *const KSeedEnt, n: usize, tok: *const KFillTok) -> i32;
+        /// An entry without a fill token: checked, never cached (nothing says when the filesystem was asked). 0, -19 mount gone, -22 no entry.
         pub fn kapi_serve_seed(sb: usize, dir: u64, name: *const u8, nlen: usize, ent: *const Entry) -> i32;
-        /// (sb, ino, seed or null, attr out, gen out) -> 0 or -errno.
+        /// (sb, ino, seed or null, attr out, gen out) -> 0 or -errno. With a seed the answer is the seed's and nothing is cached.
         pub fn kapi_serve_iview(sb: usize, ino: u64, seed: *const Entry, attr: *mut Attr, gen: *mut u32) -> i32;
         /// (sb, ino, attr out) -> 0, -61 when no valid cached attributes (never asks the filesystem).
         pub fn kapi_serve_iview_peek(sb: usize, ino: u64, attr: *mut Attr) -> i32;
