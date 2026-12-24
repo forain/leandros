@@ -139,6 +139,28 @@ fn hole_of_a_memory_file_reads_as_zeros_without_room() {
     assert_eq!(e.st.frames_in_use(), 1);
 }
 
+/// A large read of holes without room asks for room once, not for every page, and ends when the reader is killed.
+#[test]
+fn holes_without_room_scan_the_cache_once() {
+    let e = env(1);
+    let fm = e.fm(WritePolicy::Memory);
+    let size = 1024 * P as u64;
+    fm.store.set_size(key(&fm), size);
+    let d = pattern(P);
+    assert_eq!(wr(&fm, size, 500 * P as u64, &d), P as isize);
+    let before = e.st.stat_rooms.load(Relaxed);
+    let got = rd(&fm, size, 0, 1024 * P);
+    assert_eq!(e.st.stat_rooms.load(Relaxed) - before, 1);
+    assert_eq!(got.len(), 1024 * P);
+    assert_eq!(&got[500 * P..501 * P], &d[..]);
+    assert!(got[..500 * P].iter().chain(&got[501 * P..]).all(|&x| x == 0));
+    e.st.fatal.store(true, Relaxed);
+    let mut b = vec![0xEEu8; 4 * P];
+    assert_eq!(read(&fm, INO, size, 0, b.as_mut_ptr(), b.len()), -4);
+    // Data that is cached is still read, up to the hole behind it.
+    assert_eq!(read(&fm, INO, size, 500 * P as u64, b.as_mut_ptr(), b.len()), P as isize);
+}
+
 #[test]
 fn back_policy_dirty_writeback_and_rmw() {
     let e = env(4096);
