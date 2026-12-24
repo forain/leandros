@@ -2872,6 +2872,12 @@ def main():
         m4_share_files.append(("/usr/share/xdg-desktop-portal", "portals.conf", os.path.join(_glue, "portals.conf")))
         m5_exec_files.append(("/usr/libexec", "xdg-desktop-portal-launch", os.path.join(_glue, "xdg-desktop-portal-launch")))
     _ap_owned = {e["path"]: e for e in _ap_entries if e["kind"] != "dir"}
+    # udisks ejects a medium with the program `eject`. busybox-static has it, but brings no links; the package eject
+    # puts its own into /usr/bin, which comes first in the PATH of udisksd (ports/udev/udev-env).
+    _eject = next((p for p in ("/usr/bin/eject", "/bin/busybox.static") if p in _ap_owned), None)
+    if _eject is None:
+        sys.exit("mkfs: neither eject nor busybox-static in the Alpine set: udisks could not eject a stick")
+    bin_files.append(("eject", _eject.encode(), S_IFLNK | 0o777))
     if not COSMIC_SRC:
         # /bin compat names: cosmic-session, greeter-launch and the panel spawn by bare name or /bin path, and the console
         # PATH is /bin alone. Symlinks, unowned by the apk db (cf. git above).
