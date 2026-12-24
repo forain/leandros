@@ -757,3 +757,63 @@ fn an_older_write_does_not_overtake_a_newer_one() {
     a.fs.release(ino, fh);
     a.shutdown();
 }
+
+/// `rm -r` removes what it has listed before it asks for more: every name comes, and none twice.
+#[test]
+fn listing_while_removing() {
+    let s = Server::new();
+    let d = s.put(ROOT_INO, b"d", ft::DIR, 0o755, b"");
+    for i in 0..300 { s.put(d, format!("entry-{i:03}").as_bytes(), ft::REG, 0o644, b""); }
+    let fs = mount(&s, "");
+    let dir = fs.lookup(fs.root(), b"d", &root()).unwrap().ino;
+    let mut at = 2;
+    loop {
+        let mut n = Names { v: Vec::new(), last: at, room: 20 };
+        fs.readdir(dir, at, false, &mut n).unwrap();
+        if n.v.is_empty() { break; }
+        at = n.last;
+        for (name, _) in &n.v { fs.unlink(dir, name, false, &root()).unwrap(); }
+    }
+    fs.unlink(fs.root(), b"d", true, &root()).unwrap();
+    assert_eq!(s.find(ROOT_INO, b"d"), None);
+    fs.shutdown();
+}
+
+/// Programs are killed in the middle of their calls while replies get lost, as in `killed_in_a_call` of /bin/nfstest. The mount goes
+/// on, and when it ends nothing of them is left on the server.
+#[test]
+fn killed_programs_leave_nothing_on_the_server() {
+    let s = Server::new();
+    let m = mount(&s, "timeo=5");
+    for i in 0..6u64 {
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::scope(|t| {
+            for k in 0..4u8 {
+                let (m, killed) = (&m, killed.clone());
+                t.spawn(move || {
+                    let dead = killed.clone();
+                    nfs4::mock::in_process(killed);
+                    let name = [b'k', b'0' + k];
+                    while !dead.load(std::sync::atomic::Ordering::Acquire) {
+                        if let Ok((e, Some((fh, _)))) = m.create_open(m.root(), &name, 0o644, 1, &root()) {
+                            let _ = m.write_append(e.ino, fh, [7u8; 5000].as_ptr(), 5000, &root());
+                            let _ = m.flush(e.ino, fh);
+                            m.release(e.ino, fh);
+                            let _ = m.getattr(e.ino);
+                        }
+                        let _ = m.unlink(m.root(), &name, false, &root());
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            for o in [op::OPEN, op::GETATTR, op::WRITE] { s.fault(o, Fault::Silent); }
+            std::thread::sleep(Duration::from_millis(20 + 70 * i));
+            killed.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let (ino, fh) = create(&m, m.root(), format!("after-{i}").as_bytes());
+        write(&m, ino, fh, 0, b"alive").unwrap();
+        close(&m, ino, fh);
+    }
+    m.shutdown();
+    assert_eq!((s.live_opens(), s.live_clients()), (0, 0));
+}

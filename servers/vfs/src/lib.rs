@@ -19980,8 +19980,8 @@ fn handle_sync() -> Message {
     ok_reply()
 }
 
-/// sync(2) (also of a suspend or a shutdown) of a mount whose server is a process (FUSE). As on Linux it sends what is dirty and
-/// does not wait for the answers. It waits for room to send, but only for a second without progress.
+/// sync(2) (also of a suspend or a shutdown) of a mount whose server is a process (FUSE) or another machine (NFS). As on Linux it
+/// sends what is dirty and does not wait for the answers; for NFS, sync(2) itself waits afterwards (kernel `fstype::sync_own`). It waits for room to send, but only for a second without progress.
 fn sync_remote(sv: &fscore::serve::Serve) {
     use fscore::filemap::PageStore;
     let store = &fscore::kstore::KSTORE;

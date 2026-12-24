@@ -5933,6 +5933,7 @@ fn sys_sync_file_range(fd: usize, off: i64, len: i64, flags: usize) -> isize {
 /// sync() — flush every mounted filesystem. Cannot fail.
 fn sys_sync() -> isize {
     sync_all();
+    crate::fstype::sync_own();
     // What is being unmounted took no sync: its data is on the disk when the unmount is through. Not in `sync_all`: a reboot
     // waits for these itself, with a limit.
     let dirty = |port| fscore::fast::key_range_of_port(port).map_or(0, |(lo, hi)| mm::pagecache::dirty_in(lo, hi));
