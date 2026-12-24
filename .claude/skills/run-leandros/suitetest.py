@@ -37,7 +37,7 @@ def main(argv):
             p.kill()
             p.wait()
             subprocess.run([sys.executable, os.path.join(HERE, "driver.py"), "stop"], env=env, capture_output=True, timeout=120)
-    if skip and not ran and rc == 0:
+    if skip and not ran and rc == 0 and suite not in ONLY:   # here it is on the right architecture and has to run
         return 0
     if not ran:
         print(f"suitetest {suite}: no command ran")

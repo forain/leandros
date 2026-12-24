@@ -11,7 +11,10 @@
 //! The VFS speaks paths, FUSE speaks node ids: `fscore::serve` walks and
 //! caches names and nodes over `fs::FuseFs`, which sends the requests.
 #![no_std]
+#![cfg_attr(feature = "hosttest", allow(dead_code))]
 extern crate alloc;
+#[cfg(feature = "hosttest")]
+extern crate std;
 
 mod proto;
 pub mod kenv;
@@ -19,6 +22,8 @@ pub mod kenv;
 mod ops;
 pub mod transport;
 pub mod fs;
+#[cfg(all(test, feature = "hosttest"))]
+mod tests;
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;

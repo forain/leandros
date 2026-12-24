@@ -79,8 +79,11 @@ def main():
         clang = os.path.join(bindir, "clang")
         open(clang, "w").write('#!/bin/sh\ncase "$1" in --version) echo "clang version 21.1.0";; -print-resource-dir) echo %s/res;; esac\n' % bindir)
         os.chmod(clang, 0o755)
+        lld = os.path.join(bindir, "ld.lld")   # check.sh wants an executable; macOS has no /bin/true
+        open(lld, "w").write("#!/bin/sh\nexit 0\n")
+        os.chmod(lld, 0o755)
         tc = os.path.join(tmp, "llvm-musl")
-        env = dict(os.environ, LEANDROS_TOOLCHAIN=tc, LLVM_BIN=bindir, LLD="/bin/true")
+        env = dict(os.environ, LEANDROS_TOOLCHAIN=tc, LLVM_BIN=bindir, LLD=lld)
         env.pop("TC_MK_LOCKED", None)
         ra = mkrepo(tmp, "treeA", "toolchain lock r6\n")
         rb = mkrepo(tmp, "treeB", "toolchain lock r7\n")
@@ -115,6 +118,8 @@ def main():
         os.utime(d, (old, old))
         r = subprocess.run(["bash", os.path.join(ra, "scripts/toolchain/check.sh"), "x86_64"], env=env, capture_output=True, text=True, errors="replace")
         check("check.sh passes on the built sysroot", r.returncode == 0)
+        if r.returncode:
+            print("     check.sh: rc %d: %s" % (r.returncode, (r.stdout + r.stderr).strip()))
         check("check.sh touches the sysroot dir it validated", time.time() - os.stat(d).st_mtime < 60)
 
         # a dead run's tmp sibling is removed, never left or nested

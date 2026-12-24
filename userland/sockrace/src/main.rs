@@ -82,6 +82,8 @@ const EBADF: i32 = 9;
 #[cfg(target_arch = "x86_64")] const SYS_CLONE: i64 = 56;
 #[cfg(target_arch = "aarch64")] const SYS_CLONE: i64 = 220;
 const SYS_CLOSE_RANGE: i64 = 436;
+#[cfg(target_arch = "x86_64")] const SYS_DUP3: i64 = 292;
+#[cfg(target_arch = "aarch64")] const SYS_DUP3: i64 = 24;
 #[cfg(target_arch = "aarch64")] const SYS_TKILL: i64 = 130;
 #[cfg(target_arch = "x86_64")] const SYS_GETTID: i64 = 186;
 #[cfg(target_arch = "aarch64")] const SYS_GETTID: i64 = 178;
@@ -510,6 +512,25 @@ fn redirect_accept(o: &mut Out) {
     }
 }
 
+/// Says that a case begins; if it is not over (dropped) after 20 s, that is a failure and the end of the program.
+struct Limit(Arc<AtomicU32>);
+impl Limit {
+    fn new(what: String) -> Self {
+        println!("sockrace: start {what}");
+        let over = Arc::new(AtomicU32::new(0));
+        let o = over.clone();
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            while o.load(SeqCst) == 0 {
+                if t.elapsed() > Duration::from_secs(20) { println!("sockrace: FAIL {what}: not over after 20 s"); std::process::exit(1); }
+                ms(20);
+            }
+        });
+        Self(over)
+    }
+}
+impl Drop for Limit { fn drop(&mut self) { self.0.store(1, SeqCst); } }
+
 /// A blocked accept has the number of its descriptor from the start and keeps it: no other call gets it or can use it, and it is
 /// free again however the accept ends.
 fn accept_number(o: &mut Out) {
@@ -522,9 +543,11 @@ fn accept_number(o: &mut Out) {
         let (l, a) = sock(dom, ty);
         let n = free(l);
 
+        let limit = Limit::new(format!("the number of a blocked accept, {name}"));
         let t = block(l, Do::Accept);
         let next = free(l);
-        let onto = res(unsafe { dup2(l, n) } as isize);
+        // Not dup2(): that of musl tries again for as long as the kernel answers EBUSY, on Linux too.
+        let onto = res(unsafe { syscall(SYS_DUP3, l as i64, n as i64, 0i64) } as isize);
         let shut_it = res(unsafe { close(n) } as isize);
         let range = res(unsafe { syscall(SYS_CLOSE_RANGE, n as i64, n as i64, 0i64) } as isize);
         let still = free(l);
@@ -536,11 +559,13 @@ fn accept_number(o: &mut Out) {
         let r = t.wait().map(|x| x.0);
         o.say(next == n + 1 && onto == Err(16) && shut_it == Err(EBADF) && range == Ok(0) && still == n + 1 && child == n && r == Some(Ok(n as usize)),
               &format!("the number of a blocked accept, {name}"),
-              &format!("free before {n}, meanwhile {next}, dup2 to it {onto:?}, close {shut_it:?}, close_range {range:?}, free after them {still}, in a child {child}, accept {r:?}"));
+              &format!("free before {n}, meanwhile {next}, dup3 to it {onto:?}, close {shut_it:?}, close_range {range:?}, free after them {still}, in a child {child}, accept {r:?}"));
         if let Some(Ok(s)) = r { shut(s as i32); }
         if let Ok(c) = c { shut(c); }
 
         // A signal ends the call.
+        drop(limit);
+        let limit = Limit::new(format!("the number after a signal, {name}"));
         let t = block(l, Do::Accept);
         unsafe { syscall(SYS_TKILL, t.tid.load(SeqCst), 10i64); }
         let r = t.wait().map(|x| x.0);
@@ -548,6 +573,8 @@ fn accept_number(o: &mut Out) {
         o.say(r == Some(Err(EINTR)) && after == n, &format!("the number after a signal, {name}"), &format!("free before {n}, accept {r:?}, free after {after}"));
 
         // Without a free number the call doesn't wait.
+        drop(limit);
+        let limit = Limit::new(format!("accept at the descriptor limit, {name}"));
         let mut lim = [0u64; 2];
         unsafe { getrlimit(7, &mut lim); setrlimit(7, &[n as u64, lim[1]]); }
         let t = block(l, Do::Accept);
@@ -558,6 +585,8 @@ fn accept_number(o: &mut Out) {
         if r.is_none() { return; } // it still waits
 
         // An execve ends the call.
+        drop(limit);
+        let limit = Limit::new(format!("the number after an execve, {name}"));
         let kid = unsafe { fork() };
         if kid == 0 {
             let _t = block(l, Do::Accept);
@@ -568,6 +597,8 @@ fn accept_number(o: &mut Out) {
         o.say(after == n, &format!("the number after an execve, {name}"), &format!("free before {n}, in the new program {after}"));
 
         // Another process with the same table is killed in the call.
+        drop(limit);
+        let limit = Limit::new(format!("the number after a kill of a process that shares the table, {name}"));
         let kid = unsafe { syscall(SYS_CLONE, 0x400i64 | 17, 0i64, 0i64, 0i64, 0i64) } as i32; // CLONE_FILES | SIGCHLD
         if kid == 0 { unsafe { accept(l, std::ptr::null_mut(), std::ptr::null_mut()); _exit(0) } }
         ms(100);
@@ -577,6 +608,7 @@ fn accept_number(o: &mut Out) {
         let after = free(l);
         o.say(next == n + 1 && st == -9 && after == n, &format!("the number after a kill of a process that shares the table, {name}"),
               &format!("free before {n}, meanwhile {next}, afterwards {after}"));
+        drop(limit);
         shut(l);
     }
 }

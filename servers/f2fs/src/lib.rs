@@ -127,6 +127,7 @@ const SB_FEATURE:          usize = 2180;
 const SB_UUID:             usize = 108;
 const SB_FEAT_INODE_CHKSUM: u32 = 0x20;
 const SB_FEAT_EXTRA_ATTR: u32 = 0x8;
+const SB_FEAT_FLEX_INLINE_XATTR: u32 = 0x40;
 const SB_FEAT_INODE_CRTIME: u32 = 0x100;
 const SB_DEVS0_PATH:       usize = 2201;
 /// Superblock features of a Linux volume that we can write safely: ATOMIC_WRITE,
@@ -370,21 +371,42 @@ fn inode_addr_end(blk: &[u8]) -> usize {
     I_NID - inline_xattr_bytes(blk)
 }
 
+/// Slots for inline xattrs that `i_inline_xattr_size` may name (Linux MIN_ and MAX_INLINE_XATTR_SIZE; the mount option
+/// `inline_xattr_size=`).
+const INLINE_XATTR_SLOTS: core::ops::RangeInclusive<usize> = 6..=903;
+const DEFAULT_INLINE_XATTR_SLOTS: usize = 50;
+
+/// `i_inline_xattr_size`, which exists only in the extra area. 0 also on volumes without FLEXIBLE_INLINE_XATTR: Linux leaves it.
+fn inline_xattr_field(blk: &[u8]) -> usize {
+    if blk[INO_INLINE] & F2FS_EXTRA_ATTR != 0 && r16(blk, I_ADDR) >= 4 { r16(blk, I_ADDR + 2) as usize } else { 0 }
+}
+/// An inode with a size Linux refuses (EFSCORRUPTED): where its addresses end is not known.
+fn inline_xattr_bad(blk: &[u8]) -> bool {
+    let n = inline_xattr_field(blk);
+    blk[INO_INLINE] & F2FS_INLINE_XATTR != 0 && n != 0 && !INLINE_XATTR_SLOTS.contains(&n)
+}
+
 /// Bytes of inline xattr area at the end of the i_addr area: 50 slots by
 /// default, `i_inline_xattr_size` (union+2) with FLEXIBLE_INLINE_XATTR.
 fn inline_xattr_bytes(blk: &[u8]) -> usize {
     if blk[INO_INLINE] & F2FS_INLINE_XATTR == 0 { return 0; }
-    // lx only (callers check). The size field exists only with an extra area.
-    let sz = if blk[INO_INLINE] & F2FS_EXTRA_ATTR != 0 && r16(blk, 360 + 0) >= 8 { r16(blk, 360 + 2) as usize } else { 50 };
-    if sz == 0 || sz > 200 { 50 * 4 } else { sz * 4 }
+    match inline_xattr_field(blk) { 0 => DEFAULT_INLINE_XATTR_SLOTS * 4, n => n.min(*INLINE_XATTR_SLOTS.end()) * 4 }
 }
 
-/// The inline area of a Linux inode (design f2fslxrw S1): after i_addr[0],
+/// The inline data area of a Linux file (design f2fslxrw S1): after i_addr[0],
 /// before the inline xattrs. (start, end).
 fn inline_area(blk: &[u8]) -> (usize, usize) {
     let st = inode_addr_base(blk) + 4;
     let en = I_NID - inline_xattr_bytes(blk);
     (st, en.max(st))
+}
+
+/// The same for the entries of an inline directory. Without FLEXIBLE_INLINE_XATTR (`flex`) Linux leaves the 50 slots free there
+/// also when the inode has no inline xattrs (made with `noinline_xattr`).
+fn inline_dir_area(flex: bool, blk: &[u8]) -> (usize, usize) {
+    let (st, en) = inline_area(blk);
+    if flex || blk[INO_INLINE] & F2FS_INLINE_XATTR != 0 { return (st, en); }
+    (st, (I_NID - DEFAULT_INLINE_XATTR_SLOTS * 4).max(st))
 }
 
 /// The inline data of a file from byte `from` on becomes zeros: what is behind the end must not show when the file grows.
@@ -407,12 +429,12 @@ fn inline_dentry_layout(len: usize) -> (usize, usize, usize, usize) {
 fn lx_inline_dir(iblk: &[u8]) -> bool { iblk[INO_INLINE] & F2FS_INLINE_DENTRY != 0 }
 
 /// Lookup in an inline directory.
-fn inline_dir_find(iblk: &[u8], name: &[u8]) -> (u32, u8) {
-    match inline_dir_slot(iblk, name) { Some(e) => (r32(iblk, e + 4), ft_to_dt(iblk[e + 10])), None => (0, 0) }
+fn inline_dir_find(flex: bool, iblk: &[u8], name: &[u8]) -> (u32, u8) {
+    match inline_dir_slot(flex, iblk, name) { Some(e) => (r32(iblk, e + 4), ft_to_dt(iblk[e + 10])), None => (0, 0) }
 }
 /// Where in the inode block the entry of `name` is.
-fn inline_dir_slot(iblk: &[u8], name: &[u8]) -> Option<usize> {
-    let (st, en) = inline_area(iblk);
+fn inline_dir_slot(flex: bool, iblk: &[u8], name: &[u8]) -> Option<usize> {
+    let (st, en) = inline_dir_area(flex, iblk);
     let a = &iblk[st..en];
     let (nr, _bm, eo, no) = inline_dentry_layout(a.len());
     let mut slot = 0usize;
@@ -1760,6 +1782,8 @@ struct SbInfo {
 }
 
 impl SbInfo {
+    /// `i_inline_xattr_size` counts on this volume.
+    fn flex(&self) -> bool { self.feat & SB_FEAT_FLEX_INLINE_XATTR != 0 }
     fn parse(block0: &[u8; BLOCK_SIZE]) -> Option<Self> {
         let sb = &block0[F2FS_SB_OFFSET..];
         if r32(sb, SB_MAGIC) != F2FS_MAGIC { return None; }
@@ -7740,7 +7764,7 @@ fn dir_lookup_ft(ms: &mut MountState, dir_ino: u32, name: &[u8]) -> (u32, u8) {
         let b = ms.cache.read(ms.dev, iblkaddr as u64);
         let mut c = [0u8; BLOCK_SIZE]; c.copy_from_slice(b); c
     };
-    if lx_inline_dir(&iblk_copy) { return inline_dir_find(&iblk_copy, name); }
+    if lx_inline_dir(&iblk_copy) { return inline_dir_find(ms.sb.flex(), &iblk_copy, name); }
     if lx_inline_refused(&iblk_copy, dir_ino) { ms.walk_err = -5; return (0, 0); } // EIO, not ENOENT
     // Linux looks a name up only in its hash bucket at each level.
     let hash = f2fs_dentry_hash(name);
@@ -7927,7 +7951,7 @@ fn lx_convert_inline(ms: &mut MountState, ino: u32) -> bool {
     let mut iblk = read_block_copy(ms, iblkaddr);
     let fl = iblk[INO_INLINE];
     if fl & (F2FS_INLINE_DATA | F2FS_INLINE_DENTRY) == 0 { return true; }
-    let (st, en) = inline_area(&iblk);
+    let (st, en) = if lx_inline_dir(&iblk) { inline_dir_area(ms.sb.flex(), &iblk) } else { inline_area(&iblk) };
     let p = match alloc_data_owned(ms, ino, 0, Want::New) { Some(p) => p, None => return false };
     let mut dblk = [0u8; BLOCK_SIZE];
     if fl & F2FS_INLINE_DATA != 0 {
@@ -7973,7 +7997,7 @@ fn dir_set_entry(ms: &mut MountState, dir_ino: u32, name: &[u8], child_ino: u32,
     let iblk = *ms.cache.read(ms.dev, iblkaddr as u64);
     let mut at = None;
     if lx_inline_dir(&iblk) {
-        at = inline_dir_slot(&iblk, name).map(|e| (iblkaddr, e));
+        at = inline_dir_slot(ms.sb.flex(), &iblk, name).map(|e| (iblkaddr, e));
     } else {
         let hash = f2fs_dentry_hash(name);
         let depth = (r32(&iblk, INO_CUR_DEPTH) as usize).clamp(1, LX_MAX_DIR_HASH_DEPTH);
@@ -8456,7 +8480,7 @@ fn dir_scan(ms: &mut MountState, dir_ino: u32, from: u64) -> DirScan {
     let iblkaddr = nat_lookup(ms, dir_ino);
     let iblk_copy = read_block_copy(ms, iblkaddr);
     if lx_inline_dir(&iblk_copy) {
-        let (st, en) = inline_area(&iblk_copy);
+        let (st, en) = inline_dir_area(ms.sb.flex(), &iblk_copy);
         let a = &iblk_copy[st..en];
         let (nr, _bm, eo, no) = inline_dentry_layout(a.len());
         let mut slot = 0usize;
@@ -9041,15 +9065,15 @@ fn read_xattr_arena(ms: &mut MountState, ino: u32, xnid: u32) -> [u8; XBUF_LEN] 
     }
     if xnid != 0 && xnid != XNID_INLINE {
         let addr = nat_lookup(ms, xnid);
-        let blk = read_block_copy(ms, addr);
-        raw[ib..ib + xattr::LX_XNODE].copy_from_slice(&blk[..xattr::LX_XNODE]);
+        raw[ib..ib + xattr::LX_XNODE].copy_from_slice(&ms.cache.read(ms.dev, addr as u64)[..xattr::LX_XNODE]);
     }
-    xattr::lx_decode(&raw[..ib + xattr::LX_XNODE], &mut out);
+    // A part of them must not pass for all: the next change would write only those.
+    if !xattr::lx_decode(&raw[..ib + xattr::LX_XNODE], &mut out) { ms.cache.damaged(); }
     out
 }
 
-/// Max raw lx store: 200 inline slots + the xnode body.
-const LX_RAW_MAX: usize = 800 + xattr::LX_XNODE;
+/// Max raw lx store: the largest inline area + the xnode body.
+const LX_RAW_MAX: usize = *INLINE_XATTR_SLOTS.end() * 4 + xattr::LX_XNODE;
 /// Size of the in-memory arena buffer the xattr handlers work on (lx ACLs
 /// grow when decoded to posix_acl_xattr form).
 const XBUF_LEN: usize = 10240;
@@ -9074,24 +9098,20 @@ fn lx_inline_span(ms: &mut MountState, ino: u32) -> (usize, usize) {
 /// 0 as "nothing was stored".
 fn persist_xattr_block(ms: &mut MountState, ino: u32, xnid: u32, xbuf: &[u8; XBUF_LEN]) -> u32 {
     let mut xnid = if xnid == XNID_INLINE { 0 } else { xnid };
-    let mut blkbuf = [0u8; BLOCK_SIZE];
-    let mut inline_raw = [0u8; 800];
     let (ioff, ib) = lx_inline_span(ms, ino);
     let mut raw = [0u8; LX_RAW_MAX];
     let end = match xattr::lx_encode(&xbuf[..], &mut raw[..ib + xattr::LX_XNODE]) {
         Ok(n) => n,
         Err(_) => return 0, // ENOSPC
     };
-    inline_raw[..ib].copy_from_slice(&raw[..ib]);
-    blkbuf[..xattr::LX_XNODE].copy_from_slice(&raw[ib..ib + xattr::LX_XNODE]);
+    let inline_raw = &raw[..ib];
     if end <= ib && xnid == 0 {
         // Everything fits inline: no xnode needed.
         let iaddr = nat_lookup(ms, ino);
-        { let iblk = ms.cache.get_mut(ms.dev, iaddr as u64); iblk[ioff..ioff + ib].copy_from_slice(&inline_raw[..ib]); }
+        { let iblk = ms.cache.get_mut(ms.dev, iaddr as u64); iblk[ioff..ioff + ib].copy_from_slice(inline_raw); }
         nat_update(ms, ino, iaddr);
         return XNID_INLINE;
     }
-    let blkbuf = &blkbuf;
     xnid = if xnid != 0 {
         xnid
     } else {
@@ -9112,13 +9132,14 @@ fn persist_xattr_block(ms: &mut MountState, ino: u32, xnid: u32, xbuf: &[u8; XBU
         new_nid
     };
     let xaddr = nat_lookup(ms, xnid);
-    let mut out = *blkbuf;
+    let mut out = [0u8; BLOCK_SIZE];
+    out[..xattr::LX_XNODE].copy_from_slice(&raw[ib..ib + xattr::LX_XNODE]);
     write_footer(&mut out, xnid, ino, NODE_OFS_XATTR);
     ms.cache.write(ms.dev, xaddr as u64, &out);
     nat_update_owned(ms, xnid, Some(ino), xaddr);
     if ib > 0 {
         let iaddr = nat_lookup(ms, ino);
-        { let iblk = ms.cache.get_mut(ms.dev, iaddr as u64); iblk[ioff..ioff + ib].copy_from_slice(&inline_raw[..ib]); }
+        { let iblk = ms.cache.get_mut(ms.dev, iaddr as u64); iblk[ioff..ioff + ib].copy_from_slice(inline_raw); }
         nat_update(ms, ino, iaddr);
     }
     xnid

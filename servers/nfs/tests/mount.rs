@@ -733,3 +733,27 @@ fn options() {
         assert!(mountapi::NFS.iter().any(|x| x.name == o), "{o}");
     }
 }
+
+/// Somebody else has taken a dirty page to write it. Before he does, it is written, dropped, and written again with newer data:
+/// the older bytes may not reach the server last.
+#[test]
+fn an_older_write_does_not_overtake_a_newer_one() {
+    let s = Server::new();
+    let a = mount(&s, "");
+    let (ino, fh) = create(&a, a.root(), b"f");
+    write(&a, ino, fh, 0, &[1; 4096]).unwrap();
+    let key = fscore::fast::key_of(kenv::sb_of(a.sv).unwrap(), ino.0).unwrap();
+    let fs = a.fs.clone();
+    kenv::heap_store().after_live.lock().push((key, Box::new(move || {
+        fs.flush(ino, fh).unwrap();
+        kenv::store().invalidate_clean_range(key, 0, u64::MAX);
+        write(&fs, ino, fh, 0, &[2; 4096]).unwrap();
+        fs.flush(ino, fh).unwrap();
+    })));
+    a.flush_pages(ino);
+    assert!(kenv::heap_store().after_live.lock().iter().all(|h| h.0 != key));
+    kenv::store().invalidate_clean_range(key, 0, u64::MAX);
+    assert_eq!(cat(&a, b"f"), [2; 4096]);
+    a.fs.release(ino, fh);
+    a.shutdown();
+}

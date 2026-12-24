@@ -3,7 +3,7 @@ Run inside `runtests.py x86_64 <tag> --suite nitrolevel`: the guest boots with n
 PIT/HPET/i8042 (as nitrox86) and `-cpu host,level=0xd` under KVM, so leaves
 0x15/0x16 are absent and the only stated TSC rate is the kvmclock (pvclock)
 scale. Checks: the [TSC] line names kvmclock, and the guest clock agrees with
-the host's within 0.1 % (clockdrift.py). Skips without /dev/kvm (TCG has no kvmclock).
+the host's within 0.1 % (clockdrift.py). Fails without /dev/kvm (TCG has no kvmclock).
 """
 import os, re, subprocess, sys
 RUN_ID = os.environ.get("LEANDROS_RUN_ID", "")
@@ -13,7 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 def main():
     if not os.path.exists("/dev/kvm"):
-        print("SKIP nitrolevel: needs KVM"); return 0
+        print("FAIL nitrolevel: not tested, this machine has no KVM"); return 1
     log = open(LOG, "rb").read().decode("utf-8", "replace")
     tsc = [l[l.index("[TSC]"):] for l in log.splitlines() if "[TSC]" in l]
     print(tsc[-1] if tsc else "no [TSC] line")

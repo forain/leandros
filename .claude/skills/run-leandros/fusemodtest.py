@@ -26,6 +26,8 @@ arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH"
 rid = os.environ.get("LEANDROS_RUN_ID", "x").replace("/", "_")
 VAR = os.environ.get("FUSEMOD_VAR") or f"{REPO}-fusemodvar-{arch}-{os.getpid()}"
 KEEP = bool(os.environ.get("FUSEMOD_KEEP"))  # debugging: keep the variant tree; FUSEMOD_VAR=<dir> reuses a kept one
+import driver  # noqa: E402
+import modrace  # noqa: E402
 import vartree  # noqa: E402
 vartree.guard(VAR, REPO, arch, keep=KEEP)
 fails = []
@@ -102,7 +104,7 @@ def main():
 
     def run(cmd, to=120):
         t0 = time.time()
-        o = d("run", cmd, str(to), timeout=to + 60)[1]
+        o = modrace.run(d, cmd, to)
         print(f"    [{time.time() - t0:.1f}s]", end="", flush=True)
         o = "\n".join(l for l in o.splitlines() if not re.match(r"^\[\s*\d+\.\d+\]", l))
         print("    | " + o.strip().replace("\n", " / ")[-500:], flush=True)
@@ -179,23 +181,17 @@ def main():
                       "rm -f /tmp/go; wait; echo RACE_OK=$ok RACE_BAD=$bad BN=$(cat /tmp/bn); grep -ci zombie /proc/modules; grep ' /mnt/f ' /proc/mounts | wc -l; "
                       "kmodctl rmmod fuse >/dev/null 2>&1; echo RACE_RM_DONE; grep -c '^fuse ' /proc/modules; "
                       "m1=$(memfree); f1=$(ls /proc/self/fd | wc -l); echo MEM_DELTA_KB=$((m0-m1)) FD0=$f0 FD1=$f1; echo RACE_END")
-            o = run(script, 580)
+            o = run(script, 580 * driver.wait_scale(arch))
             mm = re.search(r"RACE_OK=(\d+) RACE_BAD=(\d+)", o)
             okn = int(mm.group(1)) if mm else 0
             check(f"race {rnd}: 100 mount/umount rounds ran against the rmmod loop ({okn} read ok)", mm is not None and okn + int(mm.group(2)) == 100 and okn >= 50, o.strip()[-300:])
             check(f"race {rnd}: no failed umount, no Zombie, no stale mount, module gone after the final rmmod", "UMFAIL" not in o
                   and re.search(r"BN=\d+\s*\n0\s*\n0\s*\n", o) is not None and re.search(r"RACE_RM_DONE\s*\n0", o) is not None, o.strip()[-300:])
-            dm = re.search(r"MEM_DELTA_KB=(-?\d+) FD0=(\d+) FD1=(\d+)", o)
-            bn = re.search(r"BN=(\d+)", o)
-            # the control is only gated in round 2 (round 1 only warms the caches), so round 1 skips its ~50 s
-            cd = None
+            # Round 1 only warms the caches.
             if rnd == 2:
-                c = run(f"{MEMFN}; m0=$(memfree); i=0; while [ $i -lt {bn.group(1) if bn else 1000} ]; do kmodctl rmmod fuse >/dev/null 2>&1; i=$((i+1)); done; m1=$(memfree); echo CTRL_DELTA_KB=$((m0-m1)); echo CT_END", 580)
-                cd = re.search(r"CTRL_DELTA_KB=(-?\d+)", c)
-            print(f"    race {rnd}: {dm.group(0) if dm else '?'} loop-B rounds {bn.group(1) if bn else '?'}; control: {cd.group(0) if cd else 'skipped (round 1)'}", flush=True)
-            if rnd == 2:
-                check("race (second round): memory growth <= control + 4 MiB, no fd leak", dm is not None and cd is not None
-                      and int(dm.group(1)) < int(cd.group(1)) + 4096 and dm.group(2) == dm.group(3), f"{dm.group(0) if dm else ''} control {cd.group(0) if cd else ''}")
+                bn = re.search(r"\bBN=(\d+)", o)
+                good, why = modrace.judge(o, run(modrace.control("fuse", bn.group(1)), 300) if bn else "")
+                check("race (second round): memory growth <= control + 4 MiB, no fd leak" + (": not measured" if "not measured" in why else ""), good, why)
         o = run(UP + "; kmodctl load fuse; echo LDF_RC=$?; fup; cat /mnt/f/hello; fdown; echo UMF_RC=$?; kmodctl rmmod fuse; echo RMF_RC=$?; echo F_END")
         check("module still works after the race", "hello from fusemini" in o and "UMF_RC=0" in o and "RMF_RC=0" in o, o.strip()[-160:])
         # second boot: blacklist

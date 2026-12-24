@@ -43,14 +43,24 @@ impl AddressSpaceOps for NfsAs<'_> {
         // Another machine may have the lock by now that these were written under.
         if self.fs.locks_lost(ino) { return Err(EIO); }
         let o = self.fs.writer_of(ino).ok_or(EIO)?;
+        let (key, st) = (self.fs.key(ino.0).ok_or(EIO)?, kenv::store());
         for part in pages.chunks(filemap::WB_BATCH) {
+            // One WRITE of the file at a time. The pages were dirty when the caller took them; since then somebody else may have
+            // written them, and newer data after that, so they are looked at again when no other WRITE can overtake this one.
+            let _g = self.fs.gate_at(ino.0 | WRITE_GATE).map_err(|e| if e == Errno(4) { EAGAIN } else { e })?;
+            let size = st.file_size(key).unwrap_or(0);
             let mut v: [(u64, &[u8]); filemap::WB_BATCH] = [(0, &[]); filemap::WB_BATCH];
-            for (d, p) in v.iter_mut().zip(part) {
-                // SAFETY: `frame_va` is a page frame the write-back holds pinned during this call, `len` <= PG valid bytes.
-                *d = (p.pgoff * PG as u64, unsafe { core::slice::from_raw_parts(p.frame_va as *const u8, (p.len as usize).min(PG)) });
+            let mut n = 0;
+            for p in part {
+                let off = p.pgoff * PG as u64;
+                if off >= size || !st.still_dirty(key, p.pgoff, st.phys_of(p.frame_va)) { continue; }
+                // SAFETY: `frame_va` is a page frame the write-back holds pinned during this call.
+                v[n] = (off, unsafe { core::slice::from_raw_parts(p.frame_va as *const u8, (size - off).min(PG as u64) as usize) });
+                n += 1;
             }
+            if n == 0 { continue; }
             let t = self.fs.env.now_ns();
-            match self.fs.c.write_stable(&o, &v[..part.len()]) {
+            match self.fs.c.write_stable(&o, &v[..n]) {
                 Ok(Some(a)) => { let _ = self.fs.refresh(ino.0, &a, t, true); }
                 Ok(None) => self.fs.expire(ino, true),
                 // A signal or a shortage never loses data: the pages stay dirty and are written later.
@@ -61,6 +71,9 @@ impl AddressSpaceOps for NfsAs<'_> {
         Ok(())
     }
 }
+
+/// The gate of the WRITEs of a file's pages.
+const WRITE_GATE: u64 = 1 << 62;
 
 impl NfsFs {
     fn key(&self, ino: u64) -> Option<u64> { fast::key_of(self.sv.sb_id()?, ino) }
@@ -82,6 +95,7 @@ impl NfsFs {
 
     pub(crate) fn gate_of(&self, ino: Ino) -> R<Gate<'_>> { self.gate_at(ino.0) }
     /// Inode numbers have 40 bits (`fs::PRIV_BASE`).
+    /// (and [`WRITE_GATE`])
     pub(crate) fn lock_gate_of(&self, ino: Ino) -> R<Gate<'_>> { self.gate_at(ino.0 | 1 << 63) }
     fn gate_at(&self, key: u64) -> R<Gate<'_>> {
         loop {

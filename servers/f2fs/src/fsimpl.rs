@@ -127,6 +127,7 @@ fn attr_of(ms: &mut MountState, ino: u32) -> R<Attr> {
     let a = nat_lookup(ms, ino);
     if a == 0 { return Err(X_ESTALE); }
     let b = ms.cache.read(ms.dev, a as u64);
+    if crate::inline_xattr_bad(b) { return Err(X_EUCLEAN); }
     let mode = inode_mode(b);
     let (at, mt, ct) = inode_times(b);
     let fmt = mode & S_IFMT;
@@ -272,7 +273,7 @@ fn read_names(ms: &mut MountState, d: u32, cookie: u64, room: usize) -> R<Names>
     let iblk_copy = crate::read_block_copy(ms, iblkaddr);
     if !inode_is_dir(&iblk_copy) { return Err(X_ENOTDIR); }
     let inl = lx_inline_dir(&iblk_copy);
-    let (ist, ien) = inline_area(&iblk_copy);
+    let (ist, ien) = crate::inline_dir_area(ms.sb.flex(), &iblk_copy);
     let (inr, ibm, ieo, ino_) = inline_dentry_layout(ien - ist);
     let len = if inl { 1 } else { crate::dir_len(ms, &iblk_copy, d) };
     let per_blk = if inl { inr as u64 } else { NR_DENTRY_IN_BLK as u64 };
@@ -1401,7 +1402,9 @@ fn open_slot(ms: &mut MountState, i: u32, fl: u64, gen: Option<u32>, mag: bool) 
     if a == 0 { return Err(X_ESTALE); }
     // The generic layer resolved (ino, gen); the nid may since have been freed and reused by another file.
     if let Some(g) = gen { if !same_inode(ms, i, g) { return Err(X_ESTALE); } }
-    let fmt = inode_mode(ms.cache.read(ms.dev, a as u64)) & S_IFMT;
+    let b = ms.cache.read(ms.dev, a as u64);
+    if crate::inline_xattr_bad(b) { return Err(X_EUCLEAN); }
+    let fmt = inode_mode(b) & S_IFMT;
     if fmt == S_IFREG {
         let f = iflags_of(ms, i);
         // Linux `f2fs_file_open` without the feature.

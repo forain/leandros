@@ -24835,6 +24835,8 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
     const KILL_CHECK: usize = 256 * 1024; // the check takes the run queue lock and looks at every task
     let mut check = KILL_CHECK;
     let out_gen = if out_console { vfs::fd_console_gen(pid, out_fd) } else { 0 };
+    // What somebody reads at the other end; the way of the console looks for itself.
+    let out_waits = out_sock || matches!(fout.kind(), Some(K::Pty { .. } | K::DynamicDevice { .. }));
 
     while transferred < count {
         // A SIGKILL ends a long copy between chunks: the process cannot end before the two files are let go.
@@ -24843,7 +24845,7 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
             check = transferred + KILL_CHECK;
         }
         // A fast reader never lets it wait: a process that is being stopped sends no more all the same.
-        if out_sock && transferred > 0 && sched::signal::stop_or_exit_pending() { break; }
+        if out_waits && transferred > 0 && sched::signal::stop_or_exit_pending() { break; }
         let want = (count - transferred).min(buf.len());
         let n = read(buf_ptr, want, transferred);
         // A read error must not masquerade as a clean end-of-input. Only a
