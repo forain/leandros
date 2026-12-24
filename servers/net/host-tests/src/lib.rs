@@ -132,6 +132,8 @@ mod nfnl_tests;
 #[cfg(test)]
 mod ctshare_tests;
 #[cfg(test)]
+mod held_tests;
+#[cfg(test)]
 mod tcptrack_tests;
 #[cfg(test)]
 mod nftrack_tests;

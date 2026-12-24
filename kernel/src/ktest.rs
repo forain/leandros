@@ -1705,13 +1705,44 @@ fn t_kvalow() -> T {
 }
 
 // ── lateflush: user pages that wait for a late TLB flush are collected before memory is refused ─────────────────────
-// Opt-in (`ktest=lateflush`). Memory is squeezed to the reserve while an unmap of 1024 pages is queued.
+// Opt-in (`ktest=lateflush`). Memory is squeezed to the reserve while an unmap of 1024 pages is queued; then the flush is complete
+// and a request collects the pages itself, or meets another CPU that has just taken them and has not freed them yet.
 fn t_lateflush() -> T {
     let mut t = T::new("lateflush");
+    lateflush_round(&mut t, None);
+    if sched::active_cpu_count() < 2 { say!("lateflush: one CPU, no second round"); return t; }
+    // The other CPU: it waits for the word, then takes what is queued.
+    let go = Arc::new(AtomicU32::new(0)); // 1: the thread is on its CPU, 2: collect, 3: end
+    let g2 = go.clone();
+    fn move_to(cpu: usize) -> bool {
+        let _ = sched::cred::sched_setaffinity(0, Some(1 << cpu));
+        for _ in 0..500 { if unsafe { sched::cpu_id() } as usize == cpu { return true; } kthread::msleep(2); }
+        false
+    }
+    let th = kthread::spawn("ktest-lateflush", move || {
+        g2.store(if move_to(1) { 1 } else { 3 }, Ordering::Release);
+        while g2.load(Ordering::Acquire) == 1 { kthread::msleep(1); }
+        if g2.load(Ordering::Acquire) == 2 { mm::vmm::drain_deferred_pages(false); }
+    });
+    let Some(th) = th else { t.check(false, "spawn"); return t };
+    while go.load(Ordering::Acquire) == 0 { kthread::msleep(1); }
+    let apart = go.load(Ordering::Acquire) == 1 && move_to(0);
+    t.check(apart, "the two threads run on different CPUs");
+    if apart { lateflush_round(&mut t, Some(&go)); }
+    let _ = sched::cred::sched_setaffinity(0, Some(u64::MAX));
+    // Without a second round the thread still waits for the word.
+    let _ = go.compare_exchange(1, 3, Ordering::AcqRel, Ordering::Acquire);
+    th.join();
+    t
+}
+
+/// `other`: the word for the thread that takes the pages, which frees them only when somebody waits for them.
+fn lateflush_round(t: &mut T, other: Option<&AtomicU32>) {
     const N: usize = 1024;
+    let how = if other.is_some() { " (taken by another CPU)" } else { "" };
     let mut frames: Vec<usize> = Vec::new();
     for _ in 0..N { match mm::buddy::alloc(0) { Some(f) => frames.push(f), None => break } }
-    if frames.len() != N { for f in frames { mm::buddy::free(f, 0); } t.skip("no memory"); return t; }
+    if frames.len() != N { for f in frames { mm::buddy::free(f, 0); } t.skip("no memory"); return; }
     mm::vmm::set_hold_deferred(true);
     mm::vmm::test_defer(frames);
     let res = mm::buddy::reserve_pages();
@@ -1727,10 +1758,19 @@ fn t_lateflush() -> T {
     // To the first refusal, page cache included.
     let mut refused = false;
     for _ in 0..1 << 20 { match mm::buddy::alloc_user(0) { Some(p) => keep(p, 0), None => { refused = true; break } } }
-    let held = mm::vmm::deferred_len() != 0;
-    mm::vmm::set_hold_deferred(false);
+    let held = mm::vmm::test_queued();
+    let mut taken = true;
+    if let Some(go) = other {
+        mm::vmm::set_slow_free(true);
+        mm::vmm::set_hold_deferred(false);
+        go.store(2, Ordering::Release);
+        let t0 = now();
+        while mm::vmm::test_queued() && now() - t0 < 2_000_000_000 { mm::paging::tlb_service_pending(); core::hint::spin_loop(); }
+        taken = !mm::vmm::test_queued();
+    } else { mm::vmm::set_hold_deferred(false); }
     let got = mm::buddy::alloc_user(0);
-    let rest = mm::vmm::deferred_len();
+    let rest = mm::vmm::test_queued();
+    mm::vmm::set_slow_free(false);
     if let Some(p) = got { mm::buddy::free(p, 0); }
     while head != 0 {
         let hv = mm::phys_to_virt(head) as *const usize;
@@ -1738,10 +1778,10 @@ fn t_lateflush() -> T {
         mm::buddy::free(head, order);
         head = next;
     }
-    t.check(refused && held, "memory is refused while the flush is not complete, and the pages stay queued");
-    t.check(got.is_some(), "the same request gets memory once the flush is complete");
-    t.check(rest == 0, "the queue was emptied for it");
-    t
+    t.check(refused && held, &format!("memory is refused while the flush is not complete, and the pages stay queued{how}"));
+    t.check(taken, &format!("somebody took the pages before the request{how}"));
+    t.check(got.is_some(), &format!("the same request gets memory once the flush is complete{how}"));
+    t.check(!rest, &format!("the pages were taken off the queue for it{how}"));
 }
 
 // ── vheap: heap blocks made of scattered pages ─────────────────────────────

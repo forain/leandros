@@ -42,23 +42,43 @@ impl<T> RingSpan<T> {
 /// LEANDROS: bytes counted as socket buffer memory for as long as the value lives. Every ring has one for its storage, so a
 /// socket's memory is given back wherever the socket is dropped.
 #[derive(Debug)]
-pub struct Held(usize);
+pub struct Held {
+    bytes: usize,
+    /// For whom the caller counts them as well ([`Held::count_for`]); 0: nobody.
+    owner: u16,
+}
 
 static HELD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static RELEASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 impl Held {
-    pub const NONE: Held = Held(0);
+    pub const NONE: Held = Held { bytes: 0, owner: 0 };
     pub fn new(bytes: usize) -> Held {
         HELD.fetch_add(bytes, core::sync::atomic::Ordering::Relaxed);
-        Held(bytes)
+        Held { bytes, owner: 0 }
     }
+    /// The bytes count for `owner` from now on, in the caller's own account: `count` hears of them now, and the function of
+    /// [`Held::on_release`] when they go.
+    pub fn count_for(&mut self, owner: u16, count: fn(u16, usize)) {
+        if owner == 0 || self.owner != 0 || self.bytes == 0 { return; }
+        self.owner = owner;
+        count(owner, self.bytes);
+    }
+    /// Set once, before the first `count_for`.
+    pub fn on_release(f: fn(u16, usize)) { RELEASE.store(f as usize, core::sync::atomic::Ordering::Release); }
     /// All bytes counted now.
     pub fn total() -> usize { HELD.load(core::sync::atomic::Ordering::Relaxed) }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        if self.0 != 0 { HELD.fetch_sub(self.0, core::sync::atomic::Ordering::Relaxed); }
+        if self.bytes != 0 { HELD.fetch_sub(self.bytes, core::sync::atomic::Ordering::Relaxed); }
+        if self.owner != 0 {
+            let f = RELEASE.load(core::sync::atomic::Ordering::Acquire);
+            // SAFETY: `on_release` stored a function of this type.
+            #[allow(unsafe_code)]
+            if f != 0 { unsafe { core::mem::transmute::<usize, fn(u16, usize)>(f)(self.owner, self.bytes) } }
+        }
     }
 }
 
@@ -66,7 +86,7 @@ impl Drop for Held {
 pub struct RingBuffer<'a, T: 'a> {
     storage: ManagedSlice<'a, T>,
     /// LEANDROS: see [`Held`].
-    _held: Held,
+    held: Held,
     read_at: usize,
     length: usize,
     /// LEANDROS: `retained` already-dequeued elements directly behind
@@ -86,16 +106,19 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         S: Into<ManagedSlice<'a, T>>,
     {
         let storage = storage.into();
-        let _held = Held::new(core::mem::size_of::<T>() * storage.len());
+        let held = Held::new(core::mem::size_of::<T>() * storage.len());
         RingBuffer {
             storage,
-            _held,
+            held,
             read_at: 0,
             length: 0,
             #[cfg(feature = "tcp-loan")]
             retained: 0,
         }
     }
+
+    /// LEANDROS: see [`Held::count_for`].
+    pub fn count_for(&mut self, owner: u16, count: fn(u16, usize)) { self.held.count_for(owner, count) }
 
     /// LEANDROS: reserve up to `max` elements of the unallocated region as at
     /// most two raw spans (the region may wrap). Does the empty-ring

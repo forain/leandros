@@ -279,7 +279,8 @@ pub fn read(pid: u32, cg: CgId, f: F) -> Text {
             let k = memcg::stat(cg).map(|p| p as u64 * PAGE);
             // As in Linux `file` includes the shared memory.
             for (name, v) in [("anon ", k[memcg::ANON]), ("\nfile ", k[memcg::FILE] + k[memcg::SHMEM]), ("\nshmem ", k[memcg::SHMEM]),
-                              ("\npagetables ", k[memcg::TABLE])] {
+                              ("\nkernel ", k[memcg::TABLE] + k[memcg::STACK] + k[memcg::KMEM]), ("\nkernel_stack ", k[memcg::STACK]),
+                              ("\npagetables ", k[memcg::TABLE]), ("\nsock ", k[memcg::SOCK])] {
                 s.push_str(name); push_u(&mut s, v);
             }
             s.push('\n');

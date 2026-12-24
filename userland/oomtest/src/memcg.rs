@@ -199,6 +199,88 @@ fn tables_count() -> Result<(), String> {
     want(signaled(st) == Some(9), || format!("page tables over the limit: status {st:#x}, wanted SIGKILL"))
 }
 
+/// A UDP socket on a port of the kernel's choice, which gives it its buffers; -1 without.
+pub fn udp_socket() -> i32 {
+    extern "C" { fn socket(d: i32, t: i32, p: i32) -> i32; fn bind(fd: i32, a: *const u8, n: u32) -> i32; }
+    let at = [2u8, 0, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    unsafe {
+        let fd = socket(2, 2, 0);
+        if fd >= 0 && bind(fd, at.as_ptr(), 16) != 0 { let e = errno(); crate::close(fd); *crate::__errno_location() = e; return -1; }
+        fd
+    }
+}
+
+/// The buffers of sockets count, as `sock`, until the socket is closed, and meet the limit.
+fn sockets_count() -> Result<(), String> {
+    use std::io::Write;
+    let g = Cg::new(ROOT, "oomt12")?;
+    let d = g.0.clone();
+    let st = reap(g.child(|| {
+        if stat(&d, "sock") != 0 { return 1; }
+        let fds: Vec<i32> = (0..8).map(|_| udp_socket()).collect();
+        if fds.iter().any(|&f| f < 0) { return 2; }
+        // The least that a socket gets is 64 KiB each way.
+        if stat(&d, "sock") < 8 * (128 << 10) { return 3; }
+        for f in fds { unsafe { crate::close(f); } }
+        if stat(&d, "sock") != 0 { return 4; }
+        let Ok((mut a, b)) = std::os::unix::net::UnixStream::pair() else { return 5 };
+        if a.write_all(&[1u8; 60000]).is_err() || stat(&d, "sock") < 60000 { return 6; }
+        drop((a, b));
+        if stat(&d, "sock") != 0 { 7 } else { 0 }
+    }));
+    want(st == 0, || format!("status {st:#x} (1: `sock` is missing or not 0, 2: no socket, 3: UDP buffers are not in it, 4: they stay after close, 5 to 7: the same for a pair of AF_UNIX sockets)"))?;
+    put(&g.f("memory.max"), "16M")?;
+    let st = reap(g.child(|| { unsafe { crate::alarm(60) }; for _ in 0..400 { if udp_socket() < 0 { return 1; } } 0 }));
+    want(signaled(st) == Some(9), || format!("400 sockets under a limit of 16 MiB: status {st:#x}, wanted SIGKILL (0xe: it hung, 0: no limit, 0x100: refused)"))?;
+    let peak = num(&g.f("memory.peak"));
+    want(peak <= 18 * M, || format!("memory.peak {peak} above the limit"))?;
+    let left = g.settled(0);
+    want(left == 0, || format!("{left} bytes charged after the end"))
+}
+
+/// `n` threads that wait until they are told to end; None: one could not be made.
+fn waiting_threads(n: usize, go: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Option<Vec<std::thread::JoinHandle<()>>> {
+    (0..n).map(|_| {
+        let go = go.clone();
+        std::thread::Builder::new().stack_size(64 << 10).spawn(move || while !go.load(std::sync::atomic::Ordering::Acquire) { std::thread::sleep(std::time::Duration::from_millis(5)); }).ok()
+    }).collect()
+}
+
+/// The kernel stacks of threads and the buffers of pipes count, and meet the limit.
+fn kernel_memory_counts() -> Result<(), String> {
+    let g = Cg::new(ROOT, "oomt13")?;
+    let d = g.0.clone();
+    let st = reap(g.child(|| {
+        let was = stat(&d, "kernel_stack");
+        if was < 0 { return 1; }
+        let go = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let Some(t) = waiting_threads(64, &go) else { return 2 };
+        if stat(&d, "kernel_stack") - was < 8 * M { return 3; }
+        go.store(true, std::sync::atomic::Ordering::Release);
+        for t in t { let _ = t.join(); }
+        // A stack goes a moment after its thread.
+        for _ in 0..200 { if stat(&d, "kernel_stack") <= was { break; } std::thread::sleep(std::time::Duration::from_millis(10)); }
+        if stat(&d, "kernel_stack") > was { return 4; }
+        let was = stat(&d, "kernel");
+        let mut fds = [[0i32; 2]; 256];
+        for f in fds.iter_mut() { if unsafe { crate::pipe(f.as_mut_ptr()) } != 0 { return 5; } }
+        let with = stat(&d, "kernel");
+        if with - was < 4 * M { return 6; }
+        for f in fds { unsafe { crate::close(f[0]); crate::close(f[1]); } }
+        if with - stat(&d, "kernel") < 4 * M { 7 } else { 0 }
+    }));
+    want(st == 0, || format!("status {st:#x} (1: no kernel_stack in memory.stat, 2: no thread, 3: the stacks of 64 threads are not in it, 4: they stay, 5: no pipe, 6: 256 pipes are not in `kernel`, 7: they stay)"))?;
+    put(&g.f("memory.max"), "16M")?;
+    let st = reap(g.child(|| {
+        unsafe { crate::alarm(60) };
+        let go = Default::default();
+        if waiting_threads(300, &go).is_none() { 1 } else { 0 }
+    }));
+    want(signaled(st) == Some(9), || format!("300 threads under a limit of 16 MiB: status {st:#x}, wanted SIGKILL (0xe: it hung, 0: no limit, 0x100: refused)"))?;
+    let left = g.settled(0);
+    want(left == 0, || format!("{left} bytes charged after the end"))
+}
+
 /// Whatever the last thing is that finds no room, a page or the page table for it: the process ends, it does not fault for ever.
 fn table_at_limit() -> Result<(), String> {
     let g = Cg::new(ROOT, "oomt11")?;
@@ -348,7 +430,7 @@ pub fn run() -> u32 {
     }
     let mut bad = 0;
     for (name, f) in [("memcg_counts", counts as fn() -> Result<(), String>), ("memcg_limit_kills", limit_kills), ("memcg_parent_limit", parent_limit),
-                      ("memcg_shared", shared_counts), ("memcg_cache", cache_makes_room), ("memcg_writer", writer_waits), ("memcg_tables", tables_count), ("memcg_table_edge", table_at_limit), ("memcg_moved", moved), ("memcg_group", group), ("memcg_removed", removed), ("memcg_removal_cut", removal_cut)] {
+                      ("memcg_shared", shared_counts), ("memcg_cache", cache_makes_room), ("memcg_writer", writer_waits), ("memcg_tables", tables_count), ("memcg_table_edge", table_at_limit), ("memcg_sockets", sockets_count), ("memcg_kernel", kernel_memory_counts), ("memcg_moved", moved), ("memcg_group", group), ("memcg_removed", removed), ("memcg_removal_cut", removal_cut)] {
         bad += match f() { Ok(()) => crate::pass(name, String::new()), Err(e) => crate::fail(name, e) };
     }
     bad

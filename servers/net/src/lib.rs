@@ -757,9 +757,10 @@ impl UnixRing {
         let mut new_cap = cap.max(RING_INIT);
         while new_cap < need { new_cap = new_cap.saturating_mul(2); }
         let new_cap = new_cap.min(max);
-        // At the limit for all sockets a ring with data keeps its size: the writer waits until the reader has taken some. An empty
-        // one may grow, or a waiting writer would never be woken.
-        if self.count != 0 && sockmem_full(new_cap - cap) { return; }
+        // At the limit for all sockets, or that of the writer's cgroup, a ring with data keeps its size: the writer waits until
+        // the reader has taken some. An empty one may grow, or a waiting writer would never be woken.
+        let cg = mm::memcg::current();
+        if self.count != 0 && (sockmem_full(new_cap - cap) || mm::memcg::room(cg, sock_pages(new_cap - cap)).is_err()) { return; }
         let mut nb: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         if nb.try_reserve_exact(new_cap).is_err() { return; }
         // No zero-fill (it was a memset of up to RING_MAX per grow, and every
@@ -775,6 +776,7 @@ impl UnixRing {
         }
         self.buf = nb;
         self._held = smoltcp::storage::Held::new(new_cap);
+        self._held.count_for(cg, sock_count);
         self.rpos = 0;
         self.wpos = self.count % new_cap;
     }
@@ -3425,11 +3427,42 @@ pub(crate) const TCP_BIG_SOCKETS: usize = 48;
 /// Initial advertised receive window of the autotuning (Linux starts near 64 KiB too).
 const TCP_RX_WIN_INIT: usize = 64 * 1024;
 
+/// Whose cgroup a socket's buffers count for (`mm::memcg`).
+#[derive(Clone, Copy)]
+enum For {
+    /// The running task's. A refusal is noted, and [`handle`] has the cgroup make room and tries again.
+    Caller,
+    /// This one's: a listener's sockets are made by whoever runs the stack.
+    Cgroup(u16),
+}
+impl For {
+    fn cgroup(self) -> u16 { match self { For::Caller => mm::memcg::current(), For::Cgroup(cg) => cg } }
+}
+
+fn sock_pages(bytes: usize) -> usize { bytes.div_ceil(4096) }
+fn sock_count(cg: u16, bytes: usize) {
+    smoltcp::storage::Held::on_release(sock_release);
+    let _ = mm::memcg::Owned::force(cg, mm::memcg::SOCK, sock_pages(bytes)).into_raw();
+}
+fn sock_release(cg: u16, bytes: usize) {
+    // SAFETY: `sock_count` charged the same bytes to `cg`, and `Held` says once that they are gone.
+    drop(unsafe { mm::memcg::Owned::from_raw(cg, mm::memcg::SOCK, sock_pages(bytes)) });
+}
+
 /// A zeroed buffer of `want` bytes, or the largest power-of-two fraction of
-/// it down to `min` that the allocator can give; None when not even `min` fits (the caller answers ENOMEM).
-fn alloc_net_buf(want: usize, min: usize) -> Option<alloc::vec::Vec<u8>> {
+/// it down to `min` that the allocator can give; None when not even `min` fits (the caller answers ENOMEM). `rest`: what the
+/// socket's other buffer needs at least, for which the limit of the cgroup must have room as well.
+fn alloc_net_buf(want: usize, min: usize, rest: usize, by: For) -> Option<alloc::vec::Vec<u8>> {
     let mut size = want;
     loop {
+        if let Err(node) = mm::memcg::room(by.cgroup(), sock_pages(size + rest)) {
+            if size <= min {
+                if matches!(by, For::Caller) { mm::memcg::refuse(node, sock_pages(size + rest)); }
+                return None;
+            }
+            size /= 2;
+            continue;
+        }
         let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         if !sockmem_full(size) && v.try_reserve_exact(size).is_ok() {
             v.resize(size, 0);
@@ -3486,13 +3519,14 @@ impl NetStack {
     }
 }
 
-fn new_tcp_socket(set: &SocketSet<'static>, big_cap: usize) -> Option<tcp::Socket<'static>> {
+fn new_tcp_socket(set: &SocketSet<'static>, big_cap: usize, by: For) -> Option<tcp::Socket<'static>> {
     let ntcp = set.iter().filter(|(_, sk)| matches!(sk, smoltcp::socket::Socket::Tcp(_))).count();
     let (rx, tx) = if ntcp < big_cap { (TCP_RX_BUF, tcp_tx_buf()) } else { (TCP_RX_BUF_SMALL, TCP_TX_BUF_SMALL) };
-    let rxb = alloc_net_buf(rx, TCP_BUF_MIN)?;
-    let txb = alloc_net_buf(tx, TCP_BUF_MIN / 4)?;
+    let rxb = alloc_net_buf(rx, TCP_BUF_MIN, TCP_BUF_MIN / 4, by)?;
+    let txb = alloc_net_buf(tx, TCP_BUF_MIN / 4, 0, by)?;
     procnet::TCP_RXBUF_LAST.store(rxb.len() as u64, Ordering::Relaxed);
     let mut s = tcp::Socket::new(tcp::SocketBuffer::new(rxb), tcp::SocketBuffer::new(txb));
+    s.count_for(by.cgroup(), sock_count);
     // Receive-window autotuning: advertise TCP_RX_WIN_INIT first and grow
     // toward the buffer only while the reader drains a window per RTT, so a
     // sender's slow start cannot overshoot a slow link's queue (a 256-frame
@@ -3506,10 +3540,13 @@ fn new_tcp_socket(set: &SocketSet<'static>, big_cap: usize) -> Option<tcp::Socke
 /// buffers dropped the rest of a train before the reader ran.
 fn new_udp_socket() -> Option<udp::Socket<'static>> {
     if mm::failinj::fail(mm::failinj::NET_UDP) { return None; }
-    let rxb = alloc_net_buf(UDP_RX_BUF, 64 * 1024)?;
-    let txb = alloc_net_buf(UDP_TX_BUF, 64 * 1024)?;
-    let rx = udp::PacketBuffer::new(try_filled(udp::PacketMetadata::EMPTY, 512)?, rxb);
-    let tx = udp::PacketBuffer::new(try_filled(udp::PacketMetadata::EMPTY, 128)?, txb);
+    let rxb = alloc_net_buf(UDP_RX_BUF, 64 * 1024, 64 * 1024, For::Caller)?;
+    let txb = alloc_net_buf(UDP_TX_BUF, 64 * 1024, 0, For::Caller)?;
+    let mut rx = udp::PacketBuffer::new(try_filled(udp::PacketMetadata::EMPTY, 512)?, rxb);
+    let mut tx = udp::PacketBuffer::new(try_filled(udp::PacketMetadata::EMPTY, 128)?, txb);
+    let cg = mm::memcg::current();
+    rx.count_for(cg, sock_count);
+    tx.count_for(cg, sock_count);
     Some(udp::Socket::new(rx, tx))
 }
 
@@ -5399,6 +5436,22 @@ pub fn force_bind_unix(path_str: &str, _port: u32) {
 }
 
 pub fn handle(msg: &Message, caller_pid: u32) -> Message {
+    if !mm::memcg::on() || !matches!(msg.tag, NET_BIND | NET_CONNECT | NET_SEND | NET_SENDMSG) { return handle_once(msg, caller_pid); }
+    // These make a socket's buffers. At the limit of the caller's cgroup, page cache goes first; if there is still no room, the
+    // cgroup makes some as for any other memory, and the call, which has done nothing yet, is made again.
+    if matches!(msg.tag, NET_BIND | NET_CONNECT) { mm::memcg::make_cache_room(sock_pages(TCP_RX_BUF + tcp_tx_buf())); }
+    let end = sched::monotonic_ns().saturating_add(5_000_000_000);
+    loop {
+        mm::memcg::forget_refusal();
+        let reply = handle_once(msg, caller_pid);
+        let refused = sched::oom::refused_by_limit();
+        if reply.data[..8] != err_reply(-12).data[..8] || refused != Some(true)
+            || sched::signal::fatal_signal_pending() || !sched::irqctx::can_sleep() || sched::monotonic_ns() > end { return reply; }
+        sched::kthread::msleep(1);
+    }
+}
+
+fn handle_once(msg: &Message, caller_pid: u32) -> Message {
     // Socket tables are per-*process*: canonicalize the caller to its
     // thread-group id so CLONE_THREAD siblings share one fd table (a
     // socketpair created on brush's main thread is read by its tokio
@@ -6792,7 +6845,7 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
         let mut stack = stack_for(sid);
         if let Some(ref mut s) = *stack {
             if sock_type == SOCK_STREAM as u8 {
-                let Some(mut socket) = new_tcp_socket(&s.socket_set, shard::big_cap(sid)) else { break 'r err_reply(-12) };
+                let Some(mut socket) = new_tcp_socket(&s.socket_set, shard::big_cap(sid), For::Caller) else { break 'r err_reply(-12) };
 
                 // A caller-supplied address must never panic the kernel: an
                 // unroutable or malformed endpoint is EINVAL, not unwrap().
