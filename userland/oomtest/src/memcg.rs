@@ -236,8 +236,8 @@ fn sockets_count() -> Result<(), String> {
     }));
     want(st == 0, || format!("status {st:#x} (1: `sock` is missing or not 0, 2: no socket, 3: UDP buffers are not in it, 4: they stay after close, 5 to 7: the same for a pair of AF_UNIX sockets, 8: they stay while the other end is open)"))?;
     put(&g.f("memory.max"), "16M")?;
-    let st = reap(g.child(|| { unsafe { crate::alarm(60) }; for _ in 0..400 { if udp_socket() < 0 { return 1; } } 0 }));
-    want(signaled(st) == Some(9), || format!("400 sockets under a limit of 16 MiB: status {st:#x}, wanted SIGKILL (0xe: it hung, 0: no limit, 0x100: refused)"))?;
+    let st = reap(g.child(|| { unsafe { crate::alarm(60) }; for _ in 0..400 { if udp_socket() < 0 { return errno(); } } 0 }));
+    want(signaled(st) == Some(9), || format!("400 sockets under a limit of 16 MiB: status {st:#x}, wanted SIGKILL (0xe: it hung, 0: no limit, 0xNN00: refused with errno 0xNN)"))?;
     let peak = num(&g.f("memory.peak"));
     want(peak <= 18 * M, || format!("memory.peak {peak} above the limit"))?;
     let left = g.settled(0);
@@ -257,8 +257,14 @@ fn listener_at_limit() -> Result<(), String> {
     let (mut port, mut go) = ([0i32; 2], [0i32; 2]);
     if unsafe { crate::pipe(port.as_mut_ptr()) != 0 || crate::pipe(go.as_mut_ptr()) != 0 } { return Err(format!("pipe: errno {}", errno())); }
     let pid = g.child(|| {
+        use std::io::Read;
         unsafe { crate::close(go[1]); crate::alarm(120); }
-        if fs::write(FILE, vec![5u8; 16 * MIB]).is_err() || fs::File::open(FILE).and_then(|f| f.sync_all()).is_err() { return 1; }
+        let mut buf = vec![5u8; MIB];
+        if fs::write(FILE, vec![5u8; 16 * MIB]).is_err() { return 1; }
+        let Ok(mut f) = fs::File::open(FILE) else { return 1 };
+        if f.sync_all().is_err() { return 1; }
+        // Reading the file is what brings it into the page cache.
+        for _ in 0..16 { if f.read_exact(&mut buf).is_err() { return 1; } }
         let Ok(l) = std::net::TcpListener::bind("127.0.0.1:0") else { return 2 };
         let p = l.local_addr().map_or(0, |a| a.port()).to_ne_bytes();
         let mut b = 0u8;

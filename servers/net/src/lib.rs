@@ -6025,7 +6025,7 @@ fn bind_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockAddr
         // socket (unreachable). With a tun/tap it receives from the
         // first datagram on, as on Linux (not only from the first read).
         if me.netns() == 0 || vif::lo_up_sid(me.netns()).is_some() || tunbe::has_vifs(me.netns()) {
-            if let Err(e) = udp_materialize(pid, slot, None, 0, server) { return err_reply(e); }
+            if let Err(e) = udp_materialize(pid, slot, None, 0, server) { bind_undo(pid, slot, me.ofd); return err_reply(e); }
         }
     }
     ok_reply()
@@ -6614,6 +6614,20 @@ fn udp_materialize(pid: u32, slot: usize, dest: Option<IpAddress>, scope: u32, s
     // has a socket to wait on: re-probe under its key.
     sock_state_moved(&old_keys);
     Ok(())
+}
+
+/// bind() found no memory for the buffers of the UDP socket `ofd`: it is unbound again, so that the call can be made once more
+/// (`handle` does, at the limit of a cgroup) and does not find a bound socket.
+fn bind_undo(pid: u32, slot: usize, ofd: u32) {
+    let mut tbls = SOCK_TABLES.lock();
+    let Some(e) = find_tbl(pid, &mut *tbls).and_then(|t| t.socks.get_mut(slot)) else { return };
+    // Another thread may have closed it, or given it its buffers meanwhile.
+    if !e.in_use || e.ofd != ofd || !matches!(e.state, SockState::InetBound { .. }) { return; }
+    e.state = SockState::Unbound { domain: e.domain, sock_type: e.sock_type };
+    e.bound_port = 0;
+    share_state(&mut *tbls, pid, slot);
+    // The interface (`dev`) stays: the program gave the socket that one before.
+    SOCK_OPTS.update(ofd, |o| SockOpts { bind_lock: 0, ..o });
 }
 
 /// connect(AF_UNSPEC) on an AF_INET socket; `None` when the slot is not one
