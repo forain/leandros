@@ -141,6 +141,7 @@ pub mod v3d_cpu;
 pub mod gpu_uapi;
 pub mod gpu_kms;
 pub mod drm_fmt;
+pub mod flip_fence;
 pub mod fx16;
 pub mod drm_quota;
 pub mod kms_class;

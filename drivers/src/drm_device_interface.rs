@@ -3624,53 +3624,36 @@ pub fn clear_in_fence() {
 // The syscall layer mints each out fence's eventfd (one per CRTC named with an
 // OUT_FENCE_PTR), takes one slot reference for the driver and stages a token
 // per CRTC index (0 = A, 1 = B, 2 = C) for the task's commit. The token is
-// `seq << 20 | slot + 1` (0 = none); `seq` also names the fence's flip-fence
-// id (`FLIP_FENCE | seq`), which is what the eventfd is noted with, so the
-// fd used later as an IN_FENCE_FD, FENCE_FD_IN or SYNC_IOC_MERGE operand is a
-// PENDING fence (`fence_is_done`) until it is signalled.
+// the fence's id (`FLIP_FENCE | seq`, 0 = none), which is also what the eventfd is
+// noted with, so the fd used later as an IN_FENCE_FD, FENCE_FD_IN or SYNC_IOC_MERGE
+// operand is a PENDING fence (`fence_is_done`) until it is signalled.
+// `FLIP_FENCES` has the eventfd's name, which needs all 64 bits.
 // Whoever takes a token owns it and gives it back by signalling
 // (`out_flip_signal`) exactly once: when the flip's event is delivered, or
 // when the commit is cancelled / its open closes. A commit that carried no
 // flip to hang it on leaves it staged; the syscall layer then signals it.
 static STAGED_OUT_FENCE: Mutex<Vec<(u32, [u64; 3])>> = Mutex::new(Vec::new());
-static OUT_RETRY: sched::ksync::KSpinLock<[u64; 32]> = sched::ksync::KSpinLock::new([0; 32]);
-// Overflow tier of OUT_RETRY (`out_flip_retry` drains both). Live tokens are
-// bounded by FLIP_PENDING (64) plus those already awaiting a retry; if both
-// tiers are still full the signaller spins on the signal instead of dropping.
-static OUT_RETRY2: sched::ksync::KSpinLock<[u64; 512]> = sched::ksync::KSpinLock::new([0; 512]);
-static OUT_RETRY_N: AtomicU32 = AtomicU32::new(0);
-/// Flip-fence ids (bit 62) are never reused; `FLIP_PENDING` holds the
-/// unsignalled ones (a full table lets a new fence read as signalled).
-pub const FLIP_FENCE: u64 = 1 << 62;
+pub use crate::flip_fence::FLIP_FENCE;
 static OUT_SEQ: AtomicU64 = AtomicU64::new(1);
-static FLIP_PENDING: sched::ksync::KSpinLock<[u64; 64]> = sched::ksync::KSpinLock::new([0; 64]);
-
-fn flip_fence_pending(f: u64) -> bool {
-    FLIP_PENDING.lock().iter().any(|&e| e == f)
-}
-
-fn flip_fence_clear(f: u64) {
-    let mut g = FLIP_PENDING.lock();
-    for e in g.iter_mut() { if *e == f { *e = 0; } }
-}
+/// The fences whose eventfd is not signalled yet.
+const MAX_FLIP_FENCES: usize = 64;
+static FLIP_FENCES: sched::ksync::KSpinLock<crate::flip_fence::FlipFences<MAX_FLIP_FENCES>> = sched::ksync::KSpinLock::new(crate::flip_fence::FlipFences::new());
+/// How many of them wait for another try (`out_flip_retry`).
+static OUT_RETRY_N: AtomicU32 = AtomicU32::new(0);
 
 /// Stage eventfd `slot` as the current task's next commit's out fence for CRTC
 /// index `crtc` (0/1/2). Returns the fence id to note the eventfd with, None when
 /// the pending table is full (ENOMEM).
 pub fn stage_out_fence(crtc: usize, slot: u64) -> Option<u64> {
-    let seq = OUT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let fid = FLIP_FENCE | seq;
-    {
-        // A full table must never read as signalled (an early flip): the
-        // commit fails ENOMEM before it is committed. Ids retire when the
-        // flip's event is queued (`out_flip_signal`), never on read.
-        let mut g = FLIP_PENDING.lock();
-        match g.iter_mut().find(|e| **e == 0) { Some(e) => *e = fid, None => return None }
-    }
+    let fid = FLIP_FENCE | OUT_SEQ.fetch_add(1, Ordering::Relaxed);
+    // A full table must never read as signalled (an early flip): the
+    // commit fails ENOMEM before it is committed. Ids retire when the
+    // flip's event is queued (`out_flip_signal`), never on read.
+    if !FLIP_FENCES.lock().add(fid, slot) { return None; }
     let pid = sched::current_pid() as u32;
     let mut g = STAGED_OUT_FENCE.lock();
     let i = match g.iter().position(|e| e.0 == pid) { Some(i) => i, None => { g.push((pid, [0; 3])); g.len() - 1 } };
-    g[i].1[crtc.min(2)] = seq << 20 | (slot + 1);
+    g[i].1[crtc.min(2)] = fid;
     Some(fid)
 }
 
@@ -3694,48 +3677,32 @@ fn take_out_fence(crtc: usize) -> u64 {
 /// try-locks, so a contended one is retried by the tick.
 fn out_flip_signal(tok: u64) {
     if tok == 0 { return; }
-    flip_fence_clear(FLIP_FENCE | (tok >> 20));
+    let Some(fd) = FLIP_FENCES.lock().finish(tok) else { return };
     if let Some(v) = crate::v3d_class::ops() { (v.fence_kick)(); }
     if SYNCOBJ_WAITERS.load(Ordering::Relaxed) != 0 { syncobj_try_wake(); }
+    out_flip_eventfd(tok, fd);
+}
+
+/// Signal eventfd `fd` of fence `id`, which `FLIP_FENCES` handed out for that.
+fn out_flip_eventfd(id: u64, fd: u64) {
     let p = OUT_FENCE_SIGNAL.load(Ordering::Acquire);
-    if p == 0 { return; }
     // SAFETY: only ever written by `set_out_fence_signaller` from a `fn(u64) -> bool`.
-    let signal: fn(u64) -> bool = unsafe { ::core::mem::transmute::<usize, fn(u64) -> bool>(p) };
-    if signal((tok & 0xF_FFFF) - 1) { return; }
-    {
-        let mut r = OUT_RETRY.lock();
-        if let Some(e) = r.iter_mut().find(|e| **e == 0) {
-            *e = tok;
-            OUT_RETRY_N.fetch_add(1, Ordering::Release);
-            return;
-        }
-    }
-    {
-        let mut r = OUT_RETRY2.lock();
-        if let Some(e) = r.iter_mut().find(|e| **e == 0) {
-            *e = tok;
-            OUT_RETRY_N.fetch_add(1, Ordering::Release);
-            return;
-        }
-    }
-    // Both tiers full: never lose the token, spin until the eventfd is free.
-    while !signal((tok & 0xF_FFFF) - 1) { ::core::hint::spin_loop(); }
+    let ok = p == 0 || unsafe { ::core::mem::transmute::<usize, fn(u64) -> bool>(p) }(fd);
+    let mut g = FLIP_FENCES.lock();
+    g.signalled(id, ok);
+    if !ok { OUT_RETRY_N.fetch_add(1, Ordering::Release); }
 }
 
 fn out_flip_retry() {
     if OUT_RETRY_N.load(Ordering::Acquire) == 0 { return; }
-    let p = OUT_FENCE_SIGNAL.load(Ordering::Acquire);
-    if p == 0 { return; }
-    let signal: fn(u64) -> bool = unsafe { ::core::mem::transmute::<usize, fn(u64) -> bool>(p) };
-    {
-        let mut r = OUT_RETRY.lock();
-        for e in r.iter_mut() {
-            if *e != 0 && signal((*e & 0xF_FFFF) - 1) { *e = 0; OUT_RETRY_N.fetch_sub(1, Ordering::Release); }
-        }
-    }
-    let mut r = OUT_RETRY2.lock();
-    for e in r.iter_mut() {
-        if *e != 0 && signal((*e & 0xF_FFFF) - 1) { *e = 0; OUT_RETRY_N.fetch_sub(1, Ordering::Release); }
+    for i in 0..MAX_FLIP_FENCES {
+        let again = {
+            let mut g = FLIP_FENCES.lock();
+            let r = g.retry(i);
+            if r.is_some() { OUT_RETRY_N.fetch_sub(1, Ordering::Release); }
+            r
+        };
+        if let Some((id, fd)) = again { out_flip_eventfd(id, fd); }
     }
 }
 
@@ -4933,7 +4900,7 @@ const SYNCOBJ_GC_LINKS: usize = 32;
 /// gone; every other id is a virtio/v3d fence (`SYNCOBJ_FENCES`).
 pub fn fence_is_done(f: FenceId) -> bool {
     if f == 0 { return true; }
-    if f & FLIP_FENCE != 0 && f & crate::gpu_uapi::EXT_FENCE == 0 { return !flip_fence_pending(f); }
+    if f & FLIP_FENCE != 0 && f & crate::gpu_uapi::EXT_FENCE == 0 { return !FLIP_FENCES.lock().pending(f); }
     if f & crate::gpu_uapi::EXT_FENCE != 0 {
         return match crate::gpu_uapi::backend() {
             Some(b) => (b.fence_done)(f),
