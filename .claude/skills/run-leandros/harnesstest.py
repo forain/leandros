@@ -744,6 +744,18 @@ _dup = [c[:60] for l in (runtests.SUITES["regress"], runtests.ALONENIGHT) for c 
 check("no_command_is_in_regress_or_alonenight_twice", not _dup)
 # A program that only prints its usage without arguments (exit status 2) is no test.
 check("fpostest_has_a_directory", not [s for s, l in runtests.SUITES.items() if any(re.search(r"/bin/fpostest\s*($|[;&|])", c) for c in l)])
+# A run with lockdep=1: the option goes with every suite, and what the checker prints fails the run (it is only a line on the console).
+check("lockdep_is_taken_out_of_the_cmdline", [runtests.split_lockdep(x) for x in (None, "a=1", "lockdep=1", "a=1 lockdep=1 b")] ==
+      [(None, None), ("a=1", None), (None, "lockdep=1"), ("a=1 b", "lockdep=1")])
+_seen = set()
+_line = b"[    3.1] [LOCKDEP] lock order inverted: class 0x%x (irqsafe) at a.rs:1 vs b.rs:2\r\n"
+_quiet = (b"[LOCKDEP] on (log)\n[LOCKDEP-SELFTEST] lock order inverted: at a.rs:3\n[LOCKDEP] held at irq-exit on cpu 1:\n"
+          b"[LOCKDEP]   #0 class 0x10 (plain) acquired at c.rs:4\n")
+check("lockdep_findings_are_found_once", [runtests.lockdep_findings(x, _seen) for x in (_quiet, _line % 16 + _quiet, _line % 32)] ==
+      [[], ["lock order inverted: (irqsafe) at a.rs:1 vs b.rs:2"], []])
+_sum = "lockdep {} classes 9 edges 3 overflow {} edge_full 0 stack_overflow 0 nonnested 0 reports 0\r\n"
+check("lockdep_off_and_full_tables_are_seen", [runtests.lockdep_state(x)[0] for x in (_sum.format("log", 0), _sum.format("off", 0), "")] == [True, False, False]
+      and "tables full" in runtests.lockdep_state(_sum.format("log", 4))[1] and "tables full" not in runtests.lockdep_state(_sum.format("log", 0))[1])
 
 # None of this may touch the files of a VM the caller has running.
 if caller:
