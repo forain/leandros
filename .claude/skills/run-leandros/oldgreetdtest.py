@@ -73,8 +73,8 @@ def works(s):
     return bool(s) and (s["first"], s["revoked"], s["again"]) == (0, 0, 0)
 
 
-def later(than, secs=30):
-    """The state some rounds after round `than`."""
+def later(than, secs=120):
+    """The state some rounds after round `than`. It may take long: on a slow disk of the host one read of greetd's program took 6 s."""
     end = time.time() + secs
     s = state()
     while time.time() < end and s.get("n", 0) < than + 3:
@@ -100,8 +100,9 @@ def run():
     for line in CONF.splitlines():
         serial(f"echo '{line}' >> {D}/conf")
     serial(f"/bin/vttest nologin {D}/pid {D}/greetd -s {D}/sock -c {D}/conf < /dev/null > {D}/log 2>&1")
+    t = time.time()
     s = later(0)
-    if not step("session_has_keyboard", works(s), str(s)):
+    if not step("session_has_keyboard", works(s), f"{s} after {time.time() - t:.0f} s"):
         return
     ids = re.findall(r"^ID (\d+) (\d+)", serial(EACH + "echo ID $(cat $p/loginuid) $(cat $p/sessionid); done"), re.M)
     step("session_has_no_login_id", bool(ids) and all(i == ("4294967295",) * 2 for i in ids), str(ids))
