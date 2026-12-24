@@ -32,6 +32,8 @@ struct Daemon {
     then: Mutex<Option<(u32, Box<dyn FnOnce() + Send>)>>,
     /// The caller of the next such request is killed: this has what the daemon still has to do for it.
     leave: Mutex<Option<u32>>,
+    /// (operation, mode, umask) of the requests to make a file.
+    made: Mutex<Vec<(u32, u32, u32)>>,
     left: Mutex<Option<(Vec<u8>, [u64; 2], u64)>>,
     /// The answer to a WRITE of a write(2) comes when the next one has been sent.
     relay: std::sync::atomic::AtomicBool,
@@ -103,6 +105,9 @@ impl Daemon {
                 r[..4].copy_from_slice(&(len as u32).to_le_bytes());
             }
             RELEASE => fh = u64_at(b, 0),
+            MKDIR => self.made.lock().unwrap().push((op, u32_at(b, 0), u32_at(b, 4))),
+            MKNOD => self.made.lock().unwrap().push((op, u32_at(b, 0), u32_at(b, 8))),
+            CREATE => self.made.lock().unwrap().push((op, u32_at(b, 4), u32_at(b, 8))),
             _ => {}
         }
         self.log.lock().unwrap().push((op, fh, off, len, byte));
@@ -141,6 +146,22 @@ fn store(fs: &FuseFs, key: u64, fh: Fh, pg: u64, v: u8) {
     KSTORE.unpin(&f);
 }
 fn hook(key: u64, f: impl FnOnce() + Send + 'static) { KSTORE.after_live.lock().push((key, Box::new(f))); }
+
+/// A daemon that asked for FUSE_DONT_MASK gets the mode as the caller gave it and takes the umask off itself; fuse-overlayfs ends
+/// when that is not offered.
+#[test]
+fn the_umask_is_left_to_a_daemon_that_asks_for_it() {
+    assert!(WANT_FLAGS & F_DONT_MASK != 0);
+    for (flags, dir, file) in [(0, 0o755, 0o644), (F_DONT_MASK, 0o777, 0o666)] {
+        let (fs, d, _) = mount_with(0, flags);
+        let mask = 0o022 << 16;
+        // (The answers of this daemon are none; what it was sent counts.)
+        let _ = fs.create(Ino(1), b"d", NewNode::Dir, 0o777 | mask, &Cx::root());
+        let _ = fs.create(Ino(1), b"n", NewNode::Reg, 0o666 | mask, &Cx::root());
+        let _ = fs.create_open(Ino(1), b"c", 0o666 | mask, 2, &Cx::root());
+        assert_eq!(*d.made.lock().unwrap(), [(MKDIR, dir, 0o022), (MKNOD, S_IFREG | file, 0o022), (CREATE, S_IFREG | file, 0o022)]);
+    }
+}
 
 /// drop_caches has taken a dirty page. Before it sends it, the file is closed, opened again (which drops the page), written,
 /// closed and opened once more: the older bytes may not reach the daemon after the newer ones.
