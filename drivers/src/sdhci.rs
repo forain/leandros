@@ -2615,7 +2615,6 @@ unsafe fn probe_final_sb(dev: &SdhciDevice) -> Result<(bool, alloc::string::Stri
     }
 }
 
-/// Whole card in 4096-byte blocks, from the CSD (0 = unknown).
 /// `sdhci.cmd23=1`: tell the card how many blocks a multi-block request has (CMD23) instead of stopping it with CMD12.
 static CMD23_ASKED: AtomicBool = AtomicBool::new(false);
 /// Asked for, and the selected card has CMD23.
