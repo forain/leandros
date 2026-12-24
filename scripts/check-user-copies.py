@@ -10,6 +10,9 @@ names the place of the check.
     copy   copy_raw or copy_raw_nofault, an export of them (ks_copy_raw, kapi_copy_raw) or the
            network server's dcopy_in and dcopy_out: called, or named in any other way
            (`(self.ops.copy_raw)(..)`, `let f = copy_raw;`, `use .. copy_raw as c;`)
+    walk   AddressSpace::read_user_buf or write_user_buf, which go through the page tables: a page that nobody has
+           touched yet is an error there, not a page fault. For the memory of another task, or where a fault cannot
+           be taken; the list says who brings the pages in
     cast   an argument named like a program's address, cast to a pointer
            (`arg as *const T`, `(buf_ptr + off) as *mut T`)
 
@@ -30,17 +33,19 @@ ALLOW = os.path.join(ROOT, "scripts", "user-copies.allow")
 DIRS = ("arch", "drivers", "ipc", "kernel", "kvm", "lib", "mm", "modules", "sched", "servers")
 SKIP = re.compile(r"(^|/)(vendor|target|tests|host-tests|[a-z0-9]+-tests)(/|$)")
 
+WALK = r"\.\s*(?:read|write)_user_buf"
 RAW = r"(?:(?:ks_|kapi_)?copy_raw(?:_nofault)?|dcopy_in|dcopy_out)"
 NAMES = (r"(?:arg|argp|uaddr|uptr|user|user_ptr|user_addr|arg_ptr|buf_ptr|iov_ptr|addr_ptr|addrlen_ptr|path_ptr|"
          r"name_ptr|val_ptr|list_ptr|stat_ptr|statbuf_ptr|msg_ptr|msghdr_ptr|optval_ptr|optlen_ptr|out_ptr|rfd_ptr|wfd_ptr)")
-WANTED = re.compile(r"\b%s\b|\b%s\b[^\n]*\bas\b" % (RAW, NAMES))
+WANTED = re.compile(r"\b%s\b|%s\b|\b%s\b[^\n]*\bas\b" % (RAW, WALK, NAMES))
 # Comments and literals, which are blanked first. A block comment is found by its start, it may hold others.
 LEX = re.compile(r"//[^\n]*|/\*|\bb?r(#*)\".*?\"\1|\"(?:\\.|[^\"\\])*\"|'(?:\\[^\n]{1,10}?|[^\\'\n])'", re.S)
 NEST = re.compile(r"/\*|\*/")
 # In what is left. `fn copy_raw` defines the function and `copy_raw: T` declares or sets a field: neither uses it.
 TOK = re.compile(
     r"\bfn\s+(?P<fn>\w+)|(?P<cast>(?<![\w.])(?:%s|\(\s*%s\s*\+\s*[^()]+\))\s+as\s+(?:usize\s+as\s+)?\*\s*(?:const|mut)\b)"
-    r"|(?P<open>[{(\[])|(?P<close>[})\]])|(?P<semi>;)|(?P<copy>\b%s\b(?!\s*:(?!:)))" % (NAMES, NAMES, RAW))
+    r"|(?P<open>[{(\[])|(?P<close>[})\]])|(?P<semi>;)|(?P<walk>%s\b)|(?P<copy>\b%s\b(?!\s*:(?!:)))"
+    % (NAMES, NAMES, WALK, RAW))
 
 
 def blank(text):
@@ -107,7 +112,7 @@ def tree():
                         yield path, scan(h.read())
 
 
-ENTRY = re.compile(r"(\S+) (\S+) (?:copy=(\d+))? ?(?:cast=(\d+))? (\S.*)$")
+ENTRY = re.compile(r"(\S+) (\S+) (?:copy=(\d+))? ?(?:cast=(\d+))? ?(?:walk=(\d+))? (\S.*)$")
 
 
 def allowed():
@@ -119,16 +124,16 @@ def allowed():
             if not line or line.startswith("#"):
                 continue
             m = ENTRY.match(line)
-            if not m or not (m.group(3) or m.group(4)):
-                sys.exit(f"{ALLOW}:{no}: expected `path function copy=N cast=N where the range is checked`")
+            if not m or not (m.group(3) or m.group(4) or m.group(5)):
+                sys.exit(f"{ALLOW}:{no}: expected `path function copy=N cast=N walk=N where the range is checked`")
             if m.group(1, 2) in out:
                 sys.exit(f"{ALLOW}:{no}: {m.group(2)} is listed twice")
-            out[m.group(1, 2)] = {"copy": int(m.group(3) or 0), "cast": int(m.group(4) or 0)}
+            out[m.group(1, 2)] = {"copy": int(m.group(3) or 0), "cast": int(m.group(4) or 0), "walk": int(m.group(5) or 0)}
     return out
 
 
 def counts(kinds):
-    return " ".join(f"{k}={kinds[k]}" for k in ("copy", "cast") if kinds.get(k))
+    return " ".join(f"{k}={kinds[k]}" for k in ("copy", "cast", "walk") if kinds.get(k))
 
 
 def selftest():
@@ -151,9 +156,11 @@ def selftest():
         "struct O { copy_raw: extern \"C\" fn(usize) }",
         "static T: O = O { copy_raw: ks_copy_raw };",
         "use uaccess::copy_raw as other;",
+        "fn w(a: &A) { a.read_user_buf(p, b); s.a",
+        "    .write_user_buf(p, b); } fn read_user_buf() {} // a.read_user_buf(",
     ])
     want = {"a": {"cast": [1]}, "b": {"copy": [3, 3], "cast": [3]}, "e": {"cast": [9]}, "inner": {"copy": [12]},
-            "f": {"cast": [13]}, "h": {"copy": [15, 15]}, "-": {"copy": [17, 18]}}
+            "f": {"cast": [13]}, "h": {"copy": [15, 15]}, "-": {"copy": [17, 18]}, "w": {"walk": [19, 20]}}
     got = scan(src)
     if got != want:
         sys.exit(f"check-user-copies: selftest failed\n  want {want}\n  got  {got}")
@@ -183,9 +190,9 @@ def main():
     if bad:
         print("check-user-copies: more raw copies or casts of a program's address than scripts/user-copies.allow has:")
         print("\n".join(bad))
-        print("Use copy_from_user, copy_to_user, read_user or write_user of sched::uaccess. If the range is checked\n"
+        print("Use copy_from_user, copy_to_user, read_bytes, write_bytes, read_user or write_user of sched::uaccess. If the range is checked\n"
               "elsewhere, or the address is never a program's, set the count in scripts/user-copies.allow:\n"
-              "    path function copy=N cast=N where the range is checked")
+              "    path function copy=N cast=N walk=N where the range is checked")
         sys.exit(1)
 
 

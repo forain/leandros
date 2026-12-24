@@ -677,11 +677,11 @@ fn reply(v: i64) -> Message {
 fn err(e: i32) -> Message { reply(-(e as i64)) }
 
 fn copy_in(ptr: usize, buf: &mut [u8]) -> bool {
-    ptr != 0 && sched::with_current_address_space(|a| a.read_user_buf(ptr, buf)).unwrap_or(false)
+    sched::uaccess::read_bytes(ptr, buf)
 }
 
 fn copy_out(ptr: usize, buf: &[u8]) -> bool {
-    ptr != 0 && sched::with_current_address_space_mut(|a| a.write_user_buf(ptr, buf)).unwrap_or(false)
+    sched::uaccess::write_bytes(ptr, buf)
 }
 
 /// Read a command struct: its `size` first, then min(size, ours) bytes,

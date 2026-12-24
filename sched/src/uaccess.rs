@@ -563,6 +563,19 @@ pub unsafe fn copy_to_user(dst: usize, src: *const u8, len: usize) -> usize {
     copy_raw(dst as *mut u8, src, len)
 }
 
+/// Fill `dst` from user address `src`, bringing absent pages in; false on a bad pointer. `AddressSpace::read_user_buf`
+/// does not do that: a page nobody has touched yet is an error there.
+pub fn read_bytes(src: usize, dst: &mut [u8]) -> bool {
+    // SAFETY: `dst` is valid for its length.
+    unsafe { copy_from_user(dst.as_mut_ptr(), src, dst.len()) == 0 }
+}
+
+/// Store `src` at user address `dst`, bringing absent pages in; false on a bad pointer, when a part may be stored.
+pub fn write_bytes(dst: usize, src: &[u8]) -> bool {
+    // SAFETY: `src` is valid for its length.
+    unsafe { copy_to_user(dst, src.as_ptr(), src.len()) == 0 }
+}
+
 /// Read one `T` from user address `src`; None on a bad pointer.
 pub fn read_user<T: Copy>(src: usize) -> Option<T> {
     let mut v = core::mem::MaybeUninit::<T>::uninit();
