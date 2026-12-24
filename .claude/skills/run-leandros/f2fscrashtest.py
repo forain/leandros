@@ -116,6 +116,47 @@ def keep_failed(out, img, tag, seed, params, arch):
     print(f"    kept {base}.img (+ .txt)", flush=True)
 
 
+def journal_home(img):
+    """Put the blocks of the newest checkpoint's journal home, as LeandrOS does at every mount; how many differed there."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("fsck_f2fs", os.path.join(REPO, "scripts", "fsck-f2fs.py"))
+    m = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, os.path.join(REPO, "scripts"))
+    spec.loader.exec_module(m)
+    v = m.Vol(img)
+    todo = {at: b for at, b in v.overlay.items() if v.raw(at) != b}
+    v.f.close()
+    with open(img, "r+b") as f:
+        for at, b in todo.items():
+            f.seek(at * len(b))
+            f.write(b)
+    return len(todo)
+
+
+def linux_after_crash(img, out, it, recover, home=journal_home):
+    """`recover(img)`, and what a failure means; (ok, detail, known).
+    KNOWN (docs/servers/filesystems.md, "Checkpoints that Linux can read after a power cut"): a checkpoint in LeandrOS's own form
+    commits a journal and writes its blocks home afterwards. Linux does not read that journal, so after a cut in between it finds a
+    mix of old and new. Only a volume with such blocks can fail for that reason, and then the same volume with these blocks at home
+    must pass. Any other failure is a failure of this test."""
+    again = img + ".home"
+    try:
+        shutil.copyfile(img, again)
+        away = home(again)
+        ok, det = recover(img)
+        if ok or not away:
+            return ok, det, False
+        print(f"iter {it}: Linux failed ({det[:200]}) with {away} journal block(s) not at home yet; once more with them there", flush=True)
+        ok2, det2 = recover(again)
+        if not ok2:
+            return False, f"{det}; and with the journal's blocks at home: {det2}", False
+        os.replace(again, img)
+        return True, det, True
+    finally:
+        if os.path.exists(again):
+            os.unlink(again)
+
+
 def linux_recover(img, out, it):
     """Hand the crashed image to real Linux (linuxtool: native tools, a Linux VM for the mount); returns (ok, detail).
     The image is replaced by Linux's recovered + unmounted result."""
@@ -180,6 +221,27 @@ def selftest():
     assert not c.check("SH 0 8 5008\n" + end) and not c.check("SH 0 8 5008\nSH 0 20000 20480\n" + end)
     assert c.check("SH 0 8 4096\n" + end) and c.check("SH_BAD 0 8\n" + end) and c.check("SH 0 8 5008\n") and c.check("SH 0 8 5008\nSH_END 0 4096\n")
     assert c.check("SH 0 8 5008\nSH 0 8192 40960\n" + end) and not c.check("SH 0 8 5008\nSH 0 40000 40960\n" + end)
+    # A failure in Linux is the known one only with journal blocks that were not at home, and when it goes away with them there.
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        img = os.path.join(d, "v")
+        for away, first, then, want in ((3, False, True, (True, True)), (3, False, False, (False, False)), (0, False, True, (False, False)),
+                                        (3, True, False, (True, False)), (0, True, True, (True, False))):
+            with open(img, "w") as f:
+                f.write("crashed")
+
+            def home(p):
+                with open(p, "a") as f:
+                    f.write("+home")
+                return away
+
+            def recover(p):
+                with open(p) as f:
+                    healed = f.read().endswith("+home")
+                return (then if healed else first), "why"
+            ok, _, known = linux_after_crash(img, d, 0, recover, home)
+            with open(img) as f:
+                assert ((ok, known), f.read() == "crashed+home", os.listdir(d)) == (want, want[1], ["v"]), (away, first, then, ok, known)
     print("selftest: PASS")
 
 
@@ -387,6 +449,7 @@ def main(argv):
     arch, iters, mode, seed, keep = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), 6, "mix", None, False
     extra_cmd = ""
     linux = loop = False
+    known = 0
     keepfail = None
     fixed_cp = fixed_ws = None
     beside = False
@@ -646,8 +709,10 @@ def main(argv):
             subprocess.run([*imgclone.CPC, img, pre], check=False, stderr=subprocess.DEVNULL)
             if not os.path.exists(pre):
                 shutil.copyfile(img, pre)
-            lok, ldet = linux_recover(img, out, it)
-            print(f"iter {it}: Linux recovery + fsck.f2fs: {'PASS' if lok else 'FAIL ' + ldet}", flush=True)
+            lok, ldet, lknown = linux_after_crash(img, out, it, lambda p: linux_recover(p, out, it))
+            known += lknown
+            print(f"iter {it}: Linux recovery + fsck.f2fs: "
+                  f"{'KNOWN (journal not at home; right with it there)' if lknown else 'PASS' if lok else 'FAIL ' + ldet}", flush=True)
             if not lok:
                 fails.append(f"iter {it}: Linux recovery: {ldet} (seed={seed} wseed={wseed} how={how} cmdline={cmdline!r})")
                 keep_failed(out, img, f"it{it}-linux", seed, f"how={how} wseed={wseed} cmdline={cmdline!r}", arch)
@@ -668,6 +733,8 @@ def main(argv):
         prev = (d, claims, pre)
     if not keep and os.path.exists(boot_copy):
         os.unlink(boot_copy)
+    if known:
+        print(f"f2fscrashtest: {known} time(s) Linux could not use the crashed volume because our journal was not at home yet (known; not with lxcp)")
     print(f"f2fscrashtest: {'PASS' if not fails else 'FAIL'} {fails}")
     return 0 if not fails else 1
 
