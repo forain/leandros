@@ -184,9 +184,22 @@ def run(arch, which, run_id):
     return ok
 
 
+def config_lacks(arch):
+    """The settings of configs/usbfsmod.config that the kernel under test was built without; none when its .config is not here."""
+    try:
+        have = set(open(os.path.join(REPO, f"target/kconfig-{arch}/.config")).read().split("\n"))
+    except OSError:
+        return []
+    return [l for l in open(os.path.join(REPO, "configs", "usbfsmod.config")).read().split("\n") if l.startswith("CONFIG_") and l not in have]
+
+
 def main():
     arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
     which = sys.argv[2] if len(sys.argv) > 2 else "all"
+    lacks = config_lacks(arch)
+    if lacks:
+        print(f"FAIL: this kernel was built without {' '.join(lacks)}: the test needs a build with --kconfig usbfsmod\nFAIL usbfs")
+        return 1
     caller = os.environ.get("LEANDROS_RUN_ID", "")
     run_id = f"{caller}-usbfs" if caller else "x"
     os.environ["LEANDROS_RUN_ID"] = run_id
