@@ -15,6 +15,19 @@ const LOCALHOST: u32 = 0x0100_007f;
 
 extern "C" {
     fn shutdown(fd: c_int, how: c_int) -> c_int;
+    fn sendto(fd: c_int, buf: *const u8, len: usize, flags: c_int, to: *const sockaddr_un, tolen: u32) -> isize;
+    fn ioctl(fd: c_int, cmd: c_int, ...) -> c_int;
+    fn setsockopt(fd: c_int, level: c_int, name: c_int, val: *const c_int, len: u32) -> c_int;
+    fn poll(fds: *mut PollFd, n: usize, ms: c_int) -> c_int;
+}
+
+#[repr(C)]
+struct PollFd { fd: c_int, events: i16, revents: i16 }
+
+/// Does poll(), which knows no edges, say that `fd` can be written to?
+unsafe fn writable(fd: c_int) -> bool {
+    let mut p = PollFd { fd, events: 4, revents: 0 };
+    poll(&mut p, 1, 0) == 1 && p.revents & 4 != 0
 }
 
 /// A new instance with `fd` in it.
@@ -109,6 +122,126 @@ unsafe fn unix_room(gone: bool) -> bool {
     ok &= next(ep, 2000) & EPOLLOUT != 0;
     close(ep); close(tx);
     if !gone { close(rx); }
+    ok
+}
+
+/// Nobody reads it: that is one edge, not one for every period.
+unsafe fn timer_unread() -> bool {
+    let fd = syscall(nr::TIMERFD_CREATE, 1i64, NONBLOCK as i64) as c_int;
+    let ep = et(fd, EPOLLIN);
+    let t = [0, 10_000_000 as c_long, 0, 10_000_000 as c_long];
+    if ep < 0 || syscall(nr::TIMERFD_SETTIME, fd as i64, 0i64, t.as_ptr(), 0i64) != 0 { return false; }
+    let mut ok = next(ep, 2000) & EPOLLIN != 0 && next(ep, 100) == 0;
+    drain(fd);
+    ok &= next(ep, 2000) & EPOLLIN != 0;
+    close(ep); close(fd);
+    ok
+}
+
+unsafe fn named(ty: c_int, k: u8) -> (c_int, sockaddr_un, u32) {
+    let fd = socket(AF_UNIX, ty | NONBLOCK, 0);
+    let mut a = sockaddr_un { sun_family: AF_UNIX as u16, sun_path: [0; 108] };
+    let name = b"\0epolltest-edge-0";
+    a.sun_path[..name.len()].copy_from_slice(name);
+    a.sun_path[name.len() - 1] += k;
+    let len = (2 + name.len()) as u32;
+    if bind_un(fd, &a, len) != 0 { close(fd); return (-1, a, len); }
+    (fd, a, len)
+}
+
+/// A sender whose own buffer is full is not writable, or a program that waits for room spins; it is told once the messages are
+/// read. No receiver is full here.
+unsafe fn unix_sndbuf_full() -> bool {
+    let rx = [named(SOCK_DGRAM, 1), named(SOCK_DGRAM, 2), named(SOCK_DGRAM, 3)];
+    if rx.iter().any(|r| r.0 < 0) { return false; }
+    let tx = socket(AF_UNIX, SOCK_DGRAM | NONBLOCK, 0);
+    let small: c_int = 2304; // Linux doubles it, and that is the least it takes
+    setsockopt(tx, 1, 7 /* SO_SNDBUF */, &small, 4);
+    let ep = et(tx, EPOLLIN | EPOLLOUT);
+    let mut ok = next(ep, 1000) & EPOLLOUT != 0;
+    let mut n = 0;
+    while n < 30 && sendto(tx, b"x".as_ptr(), 1, 0, &rx[n % 3].1, rx[n % 3].2) == 1 { n += 1; }
+    ok &= n > 0 && n < 30 && !writable(tx);
+    while next(ep, 0) & EPOLLOUT != 0 {}
+    for r in &rx { drain(r.0); }
+    ok &= writable(tx) && next(ep, 2000) & EPOLLOUT != 0;
+    for r in &rx { close(r.0); }
+    close(ep); close(tx);
+    ok
+}
+
+/// Messages of nearly half the send buffer: where poll says that there is room, the next one goes, whatever its length.
+unsafe fn unix_large(pair: bool) -> bool {
+    static BIG: [u8; 100_000] = [0; 100_000];
+    let mut sv = [-1; 2];
+    if pair {
+        if socketpair(AF_UNIX, SOCK_DGRAM | NONBLOCK, 0, sv.as_mut_ptr()) != 0 { return false; }
+    } else {
+        let (rx, a, len) = named(SOCK_DGRAM, 4);
+        sv = [socket(AF_UNIX, SOCK_DGRAM | NONBLOCK, 0), rx];
+        if rx < 0 || connect_un(sv[0], &a, len) != 0 { return false; }
+    }
+    let ep = et(sv[0], EPOLLIN | EPOLLOUT);
+    let mut ok = next(ep, 1000) & EPOLLOUT != 0;
+    let mut n = 0;
+    loop {
+        let room = writable(sv[0]);
+        let sent = send(sv[0], BIG.as_ptr(), BIG.len(), 0) == BIG.len() as isize;
+        ok &= sent || !room;
+        if !sent || n == 100 { break; }
+        n += 1;
+    }
+    ok &= n > 0 && n < 100;
+    while next(ep, 0) & EPOLLOUT != 0 {}
+    let mut b = [0u8; 8];
+    for _ in 0..n { ok &= recv(sv[1], b.as_mut_ptr(), 8, 0) == 8; }
+    ok &= next(ep, 2000) & EPOLLOUT != 0;
+    close(ep); close(sv[0]); close(sv[1]);
+    ok
+}
+
+/// A connection that nobody accepts is one edge; the next one is another.
+unsafe fn unix_listener() -> bool {
+    let (l, a, len) = named(1, 5);
+    if l < 0 || listen(l, 8) != 0 { return false; }
+    let ep = et(l, EPOLLIN);
+    let mut ok = next(ep, 0) == 0;
+    let mut c = [-1; 2];
+    for c in &mut c {
+        *c = socket(AF_UNIX, 1 | NONBLOCK, 0);
+        ok &= connect_un(*c, &a, len) == 0 && next(ep, 2000) & EPOLLIN != 0 && next(ep, 50) == 0;
+    }
+    for fd in c { close(fd); }
+    close(ep); close(l);
+    ok
+}
+
+/// Questions about a terminal are no edges: a program that asks for the size after every report would never sleep.
+unsafe fn pty_questions() -> bool {
+    let m = open(b"/dev/ptmx\0".as_ptr(), 2 | NONBLOCK | 0o400);
+    let (unlock, mut n) = (0 as c_int, 0 as c_int);
+    if m < 0 || ioctl(m, 0x4004_5431, &unlock as *const c_int) != 0 || ioctl(m, 0x8004_5430u32 as c_int, &mut n as *mut c_int) != 0 { return false; }
+    let mut path = *b"/dev/pts/000\0";
+    for (i, d) in [100, 10, 1].into_iter().enumerate() { path[9 + i] += (n / d % 10) as u8; }
+    let lead = if n < 10 { 2 } else if n < 100 { 1 } else { 0 };
+    path.copy_within(9 + lead.., 9);
+    let s = open(path.as_ptr(), 2 | NONBLOCK | 0o400);
+    if s < 0 { close(m); return false; }
+    let mut ok = true;
+    for fd in [m, s] {
+        let ep = et(fd, EPOLLIN | EPOLLOUT);
+        ok &= next(ep, 1000) & EPOLLOUT != 0;
+        for _ in 0..3 {
+            let mut b = [0u8; 64];
+            for cmd in [0x5413 /* TIOCGWINSZ */, 0x5401 /* TCGETS */, 0x541b /* FIONREAD */] { ioctl(fd, cmd, b.as_mut_ptr()); }
+            ok &= next(ep, 0) == 0;
+        }
+        let to = if fd == m { s } else { m };
+        write(to, b"x\n".as_ptr(), 2);
+        ok &= next(ep, 2000) & EPOLLIN != 0;
+        close(ep);
+    }
+    close(s); close(m);
     ok
 }
 
@@ -237,6 +370,12 @@ pub unsafe fn edge_main() -> i32 {
     };
     check(b"edge: a timerfd with an interval, read after every report\0", Some(timer(10)));
     check(b"edge: a timerfd that is set again after every report\0", Some(timer(0)));
+    check(b"edge: a timerfd that nobody reads\0", Some(timer_unread()));
+    check(b"edge: a unix datagram sender whose send buffer is full\0", Some(unix_sndbuf_full()));
+    check(b"edge: large unix datagrams to a connected peer\0", Some(unix_large(false)));
+    check(b"edge: large datagrams in a socket pair\0", Some(unix_large(true)));
+    check(b"edge: a unix listener that nobody accepts from\0", Some(unix_listener()));
+    check(b"edge: questions to a pty\0", Some(pty_questions()));
     check(b"edge: a signalfd, read after every report\0", Some(signal()));
     check(b"edge: a pidfd at the exit and at the reaping\0", Some(pidfd()));
     check(b"edge: a full unix datagram peer that reads\0", Some(unix_room(false)));
