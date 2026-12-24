@@ -156,6 +156,14 @@ static POOL: Mutex<Pool> = Mutex::new(Pool { cap: 0, order: 0, phys: [0; MAX_BUF
 static STREAM: Mutex<Option<CamRef>> = Mutex::new(None);
 static SEQ: sched::edge::EdgeSeq = sched::edge::EdgeSeq::new(0);
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+/// The pollers of this stream know that the camera is gone.
+static GONE_TOLD: AtomicBool = AtomicBool::new(false);
+
+/// `f` of `stream_poll` has something new: a frame is told once by the camera, that it is gone at every call.
+fn news(f: u32) -> bool {
+    let gone = f & KCAM_GONE != 0 && !GONE_TOLD.swap(true, Ordering::AcqRel);
+    f & !KCAM_GONE != 0 || gone
+}
 
 fn poll_key() -> u64 { sched::poll_key(sched::poll_class::VIDEO, 0) }
 
@@ -227,7 +235,7 @@ fn pump_tick(_ctx: usize) { pump(); }
 fn pump() {
     if let Some(g) = STREAM.try_lock() {
         if let Some(c) = g.as_ref() {
-            if c.ops.stream_poll(c.ctx) != 0 { WAKE_PENDING.store(true, Ordering::Release); }
+            if news(c.ops.stream_poll(c.ctx)) { WAKE_PENDING.store(true, Ordering::Release); }
         }
     }
     if WAKE_PENDING.load(Ordering::Acquire) {
@@ -265,7 +273,7 @@ pub(super) fn handle(msg: &Message, _caller: u32, _target: u32) -> Message {
                     Some(c) => {
                         let f = c.ops.stream_poll(c.ctx);
                         // Told once, and it was this call: the edge is counted by the next tick.
-                        if f != 0 { WAKE_PENDING.store(true, Ordering::Release); }
+                        if news(f) { WAKE_PENDING.store(true, Ordering::Release); }
                         if f & KCAM_GONE != 0 || c.ops.stream_gone(c.ctx) { POLLERR }
                         else if c.ops.stream_ready(c.ctx) > 0 { POLLIN | POLLRDNORM } else { 0 }
                     }
@@ -593,6 +601,7 @@ pub(super) fn ioctl(pid: u32, fd: usize, id: u32, cmd: usize, arg: usize) -> isi
                 if d.pending[i] && cam.ops.stream_qbuf(cam.ctx, i as u32) == 0 { d.queued[i] = true; }
             }
             d.pending = [false; MAX_BUFS];
+            GONE_TOLD.store(false, Ordering::Release);
             *STREAM.lock() = Some(CamRef { ops: cam.ops.clone(), ctx: cam.ctx });
             d.streaming = true;
             0
