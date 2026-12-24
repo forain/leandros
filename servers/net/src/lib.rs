@@ -1691,6 +1691,9 @@ fn unix_sndbuf(ofd: u32) -> usize {
 fn set_sock_opts(ofd: u32, o: SockOpts) { SOCK_OPTS.update(ofd, |old| SockOpts { shut: old.shut, ..o }); }
 
 /// Change the shutdown bits of description `ofd`: `f` of the old ones.
+/// The edge counter of a poll answer that shows `shut`: with the bits in it they are always of one moment, and a shutdown is an
+/// edge by itself.
+fn shut_edge(seq: u64, shut: u8) -> u64 { seq.wrapping_add((shut as u64) << 56) }
 fn set_shut(ofd: u32, f: impl FnOnce(u8) -> u8) { SOCK_OPTS.update(ofd, |o| SockOpts { shut: f(o.shut), ..o }); }
 
 /// Push `o` into a TCP socket. Keepalive is Linux's (the vendored smoltcp's
@@ -11521,7 +11524,7 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
             }
             let mut ev = (if readable { POLLIN } else { 0 }) | (if writable { POLLOUT } else { 0 });
             ev |= shut_events(shut);
-            (ev, Some(seq), Some(socks_tag(&socks)))
+            (ev, Some(shut_edge(seq, shut)), Some(socks_tag(&socks)))
         }
         SockState::InetConnected { socket_handle, sid, .. } => {
             drop(tbls);
@@ -11586,7 +11589,7 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
             // The daemon wakes this tag whenever the socket's readiness moves
             // during one of its passes (see `net_daemon`).
             drop(stack);
-            (ev, seq, sock_tag(&ent))
+            (ev, seq.map(|q| shut_edge(q, shut)), sock_tag(&ent))
         }
         SockState::InetListening { lid, .. } => {
             drop(tbls);
@@ -11626,10 +11629,11 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
                 } else { icmp_readable(s, h) };
                 if readable { ev |= POLLIN; }
             }
-            ev |= shut_events(sock_opts(ent.ofd).shut);
+            let shut = sock_opts(ent.ofd).shut;
+            ev |= shut_events(shut);
             // The daemon wakes it like any UDP socket (`readiness_moved`
             // covers ICMP, each mirror under its own key); a MSG_PEEK recv changes no readiness.
-            (ev, if any { Some(seq) } else { None }, sock_tag(&ent))
+            (ev, if any { Some(shut_edge(seq, shut)) } else { None }, sock_tag(&ent))
         }
         // A UDP or ping socket with no smoltcp socket yet can always be
         // written to: its first sendto() creates one. Edge-seq 0: one
@@ -11642,7 +11646,11 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
             drop(tbls);
             (POLLOUT, Some(0), sock_tag(&ent))
         }
-        SockState::IcmpUnbound => { drop(tbls); (POLLOUT | shut_events(sock_opts(ent.ofd).shut), Some(0), sock_tag(&ent)) }
+        SockState::IcmpUnbound => {
+            drop(tbls);
+            let shut = sock_opts(ent.ofd).shut;
+            (POLLOUT | shut_events(shut), Some(shut_edge(0, shut)), sock_tag(&ent))
+        }
         SockState::Unbound { domain, .. } if domain == AF_NETLINK as u8 => {
             drop(tbls);
             let (readable, gen) = nlsock::poll_state(ofd);

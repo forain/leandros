@@ -99,6 +99,8 @@ struct OpenState {
     claimed: Vec<(u8, u8)>, // (interface, current alternate setting)
     pending: Vec<Arc<Urb>>,
     completed: VecDeque<Arc<Urb>>,
+    /// How many were ever completed: the edge counter of the poll.
+    done: u64,
     /// Bytes charged by pending + completed-unreaped URBs.
     mem: usize,
 }
@@ -292,7 +294,7 @@ extern "C" fn c_open(ctx: usize, id: u32, _pid: u32) -> i32 {
     let d = dev_of(ctx);
     if d.gone.load(Ordering::Acquire) { return ENODEV as i32; }
     d.opens.lock().push(Arc::new(Open { id, st: Mutex::new(OpenState {
-        pos: 0, claimed: Vec::new(), pending: Vec::new(), completed: VecDeque::new(), mem: 0 }) }));
+        pos: 0, claimed: Vec::new(), pending: Vec::new(), completed: VecDeque::new(), done: 0, mem: 0 }) }));
     0
 }
 
@@ -334,7 +336,7 @@ extern "C" fn c_poll(ctx: usize, id: u32, seq: *mut u64) -> u32 {
     if let Some(o) = open_of(d, id) {
         let st = o.st.lock();
         if !st.completed.is_empty() { ev |= POLLOUT | POLLWRNORM; }
-        unsafe { *seq = (st.completed.len() as u64) << 1 | hup as u64; }
+        unsafe { *seq = st.done << 1 | hup as u64; }
     }
     if hup { ev |= POLLERR | POLLHUP; }
     ev
@@ -716,6 +718,7 @@ fn complete(st: &mut OpenState, u: Arc<Urb>, status: i32, actual: usize) {
     u.actual.store(actual, Ordering::Release);
     u.done.store(true, Ordering::Release);
     st.completed.push_back(u);
+    st.done += 1;
 }
 
 fn run_urb(d: &Dev, u: &Urb) -> (i32, usize) {

@@ -1,0 +1,13 @@
+# Host unit tests for the edge counter of polled sources (sched/src/edge.rs).
+#
+#   cd sched/edge-tests && cargo test
+[package]
+name = "edge-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"

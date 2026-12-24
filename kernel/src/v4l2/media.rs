@@ -52,7 +52,7 @@ pub(crate) fn request_of_fd(pid: u32, fd: i32) -> Option<u32> {
 pub(super) fn handle_media(msg: &Message) -> Message {
     match msg.tag {
         VFS_OPEN | VFS_CLOSE => reply(0),
-        VFS_POLL => poll_reply(0, open_key(msg_arg(msg, 4) as u32)),
+        VFS_POLL => poll_reply(open_key(msg_arg(msg, 4) as u32), || 0),
         _ => reply(-38),
     }
 }
@@ -193,8 +193,7 @@ pub(super) fn handle_request(msg: &Message) -> Message {
         }
         VFS_POLL => {
             let id = msg_arg(msg, 4) as u32;
-            let done = REQS.lock().iter().any(|r| r.id == id && r.state == ReqState::Completed);
-            poll_reply(if done { POLLPRI } else { 0 }, open_key(id))
+            poll_reply(open_key(id), || if REQS.lock().iter().any(|r| r.id == id && r.state == ReqState::Completed) { POLLPRI } else { 0 })
         }
         VFS_CLOSE => {
             let id = msg_arg(msg, 1) as u32;

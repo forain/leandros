@@ -34,7 +34,7 @@ reuses it unchanged, so nothing sysfs-specific is in `synth`.
   CAP_DAC_OVERRIDE (`uevent_helper`, legacy class attributes), not just uid 0.
 * **poll/notify**: `notify(ino)` bumps the node version and calls the tree's waker (`set_waker`); a handle that has read an older
   version polls `POLLPRI|POLLERR` (`sysfs_notify`); a read at offset 0 re-arms it. Wired for the sysfs mount: the VFS poll probe of
-  a `MountedFile` whose port is `fscore::serve::poll_port()` asks `Serve::poll_file` (`FileOps::poll_info` gives the wake index and
+  a `MountedFile` whose port is `fscore::serve::poll_port()` asks `Serve::poll_file` (`FileOps::poll_edge` gives the wake index and
   the version as edge seq) and reports the exact key `poll_key(poll_class::SYSFS, ino)`, which the waker wakes (`wake_poll_key_soon`).
   Every other mounted file keeps the static always-ready probe (one atomic compare). Test attribute: `/sys/kernel/notify_test`.
 * **Copying** to/from the caller goes through two function pointers (`Synth::with_copy`); the kernel passes the faulting-safe

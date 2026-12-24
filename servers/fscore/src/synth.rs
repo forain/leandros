@@ -417,6 +417,21 @@ impl Synth {
     fn ver_of(&self, n: &Node, tok: u64) -> u64 {
         match self.page_ver.get() { Some(f) if matches!(n.spec.kind, Kind::Pages { .. }) => f(tok), _ => n.ver }
     }
+    /// The events of an open file and its version, which is read once: a version that moves in between would take the event of a
+    /// `Kind::Pages` file with the number of the one before, and an EPOLLET poller would never hear of it.
+    fn poll_locked(&self, st: &mut St, ino: Ino, fh: Fh, ev: u32) -> R<(u32, u64)> {
+        let base = ev & (POLLIN | POLLOUT);
+        let n = st.nodes.get(&ino.0).ok_or(ESTALE)?;
+        let pages = matches!(n.spec.kind, Kind::Pages { .. });
+        let Some(h) = st.handles.get_mut(&fh.0) else { return Ok((if pages { ev & POLLIN } else { base }, 0)) };
+        let ver = self.ver_of(n, h.tok);
+        if h.seen == ver { return Ok((if pages { ev & POLLIN } else { base }, ver)); }
+        if !pages { return Ok((base | POLLPRI | POLLERR, ver)); }
+        // mounts, mountinfo: a change is reported once per open file and the poll itself takes it (Linux `mounts_poll`);
+        // GLib and udisks read the table through another open.
+        h.seen = ver;
+        Ok(((ev & POLLIN) | POLLPRI | POLLERR, ver))
+    }
     pub fn set_caller(&self, f: fn() -> Cx) { self.caller.store(f as usize, core::sync::atomic::Ordering::Release); }
     /// Like [`Synth::set_caller`] but only `Cx::pid` has to be right: used for link targets, which never look at credentials.
     pub fn set_caller_pid(&self, f: fn() -> Cx) { self.caller_pid.store(f as usize, core::sync::atomic::Ordering::Release); }
@@ -1154,32 +1169,16 @@ impl FileOps for Synth {
     }
     fn flush(&self, _ino: Ino, _fh: Fh) -> R<()> { Ok(()) }
     fn fsync(&self, _ino: Ino, _fh: Fh, _datasync: bool) -> R<()> { Ok(()) }
-    fn poll_info(&self, ino: Ino, fh: Fh) -> Option<(u32, u64)> {
-        let st = self.st.lock();
+    fn poll_edge(&self, ino: Ino, fh: Fh, ev: u32) -> Option<(u32, u32, u64)> {
+        let mut st = self.st.lock();
         let n = st.nodes.get(&ino.0)?;
         if !matches!(n.spec.kind, Kind::Attr { .. } | Kind::AttrCx { .. } | Kind::AttrTok { .. } | Kind::AttrBy { .. } | Kind::Seq { .. } | Kind::Pages { .. } | Kind::Bin(_)) { return None; }
         if self.page_ver.get().is_some() && !matches!(n.spec.kind, Kind::Pages { .. }) { return None; }
-        let h = st.handles.get(&fh.0)?;
-        Some((ino.0 as u32, self.ver_of(n, h.tok)))
+        if st.handles.get(&fh.0).is_none() { return None; }
+        let (ev, seq) = self.poll_locked(&mut st, ino, fh, ev).ok()?;
+        Some((ev, ino.0 as u32, seq))
     }
-    fn poll(&self, ino: Ino, fh: Fh, ev: u32) -> R<u32> {
-        let mut st = self.st.lock();
-        let base = ev & (POLLIN | POLLOUT);
-        let n = st.nodes.get(&ino.0).ok_or(ESTALE)?;
-        if matches!(n.spec.kind, Kind::Pages { .. }) {
-            // mounts, mountinfo: a change is reported once per open file and the poll itself takes it (Linux `mounts_poll`);
-            // GLib and udisks read the table through another open.
-            let Some(ver) = st.handles.get(&fh.0).map(|h| self.ver_of(n, h.tok)) else { return Ok(ev & POLLIN) };
-            return match st.handles.get_mut(&fh.0) {
-                Some(h) if h.seen != ver => { h.seen = ver; Ok((ev & POLLIN) | POLLPRI | POLLERR) }
-                _ => Ok(ev & POLLIN),
-            };
-        }
-        match st.handles.get(&fh.0) {
-            Some(h) if h.seen != n.ver => Ok(base | POLLPRI | POLLERR),
-            _ => Ok(base),
-        }
-    }
+    fn poll(&self, ino: Ino, fh: Fh, ev: u32) -> R<u32> { Ok(self.poll_locked(&mut self.st.lock(), ino, fh, ev)?.0) }
     fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         // One lock for the common case (snapshot already taken); the snapshot is shared, never cloned.
         let (tok, hgen, hpar, hep, mut seq);

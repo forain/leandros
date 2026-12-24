@@ -242,9 +242,10 @@ pub trait FileOps {
     /// `copy_file_range(2)` between two open files of this filesystem (FUSE_COPY_FILE_RANGE): bytes copied. EOPNOTSUPP: the
     /// caller falls back to its read/write loop.
     fn copy_file_range(&self, _s: Ino, _sfh: Fh, _so: u64, _d: Ino, _dfh: Fh, _doff: u64, _len: u64, _cx: &Cx) -> R<u64> { Err(EOPNOTSUPP) }
-    /// A file whose readiness changes (sysfs attribute): `(wake index, change seq)`; the kernel parks pollers on a key built
-    /// from the index and the filesystem wakes it on every change. None (default): always ready, never woken.
-    fn poll_info(&self, _ino: Ino, _fh: Fh) -> Option<(u32, u64)> { None }
+    /// A file whose readiness changes (sysfs attribute): `poll` with `(events, wake index, change seq)`, the events and the seq of
+    /// one moment. The kernel parks pollers on a key built from the index and the filesystem wakes it on every change. None
+    /// (default): always ready, never woken.
+    fn poll_edge(&self, _ino: Ino, _fh: Fh, _ev: u32) -> Option<(u32, u32, u64)> { None }
     /// NO_CACHE / DIRECT_IO / proc.
     fn read_direct(&self, _ino: Ino, _fh: Fh, _off: u64, _dst: &mut [u8]) -> R<usize> { Err(EOPNOTSUPP) }
     /// Read through an open handle with the caller's credentials (remote filesystems). Default: `read_user`.

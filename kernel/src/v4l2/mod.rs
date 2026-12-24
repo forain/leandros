@@ -194,12 +194,12 @@ pub(super) fn pstr(b: &mut [u8], o: usize, n: usize, s: &str) {
 /// Poll key of one open of a node (the camera uses index 0).
 pub(super) fn open_key(open_id: u32) -> u64 { sched::poll_key(sched::poll_class::VIDEO, open_id) }
 
-static POLL_SEQ: AtomicU64 = AtomicU64::new(1);
+static POLL_SEQ: sched::edge::EdgeSeq = sched::edge::EdgeSeq::new(1);
 static WAKES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 /// Queue a poll wake for `key`; delivered by `flush_wakes` once no V4L2 lock is held.
 pub(super) fn note_wake(key: u64) {
-    POLL_SEQ.fetch_add(1, Ordering::AcqRel);
+    POLL_SEQ.bump();
     let mut w = WAKES.lock();
     if !w.contains(&key) { w.push(key); }
 }
@@ -208,11 +208,12 @@ pub(super) fn flush_wakes() {
     for k in keys { sched::wake_poll_key(k); }
 }
 
-/// A VFS_POLL reply for `revents`, keyed on `key`.
-pub(super) fn poll_reply(revents: u32, key: u64) -> Message {
+/// A VFS_POLL reply with the events that `ready` finds, keyed on `key`.
+pub(super) fn poll_reply(key: u64, ready: impl FnOnce() -> u32) -> Message {
+    let (revents, seq) = POLL_SEQ.probe(ready);
     let mut m = Message::empty();
     m.data[0..8].copy_from_slice(&(revents as u64).to_le_bytes());
-    m.data[8..16].copy_from_slice(&POLL_SEQ.load(Ordering::Acquire).to_le_bytes());
+    m.data[8..16].copy_from_slice(&seq.to_le_bytes());
     m.data[24..32].copy_from_slice(&sched::poll_key_bit(key).to_le_bytes());
     m.data[32] = 1;
     sched::poll_reply_put_keys(&mut m.data, &[key]);

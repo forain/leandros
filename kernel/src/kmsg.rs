@@ -385,10 +385,13 @@ fn handle(m: &Message, _caller: u32, _port: u32) -> Message {
         vfs::VFS_LSEEK => dev_seek(id, arg(m, 1) as i64, arg(m, 2)),
         vfs::VFS_POLL => {
             WANTED.store(true, Ordering::SeqCst); // before the look
+            // The end of what is written, not `klog::head()`: that one counts a line before its text is there, and the line would
+            // be no edge any more when it is finished. Before the look too.
+            let seq = klog::stable_head() as u64;
             let rdy = match of(id) { Some((true, _)) => unread(), Some((false, p)) => ready(p), None => false };
             let mut r = Message::empty();
             r.data[0..8].copy_from_slice(&(if rdy { 1u64 } else { 0 }).to_le_bytes());
-            r.data[8..16].copy_from_slice(&(klog::head() as u64).to_le_bytes());
+            r.data[8..16].copy_from_slice(&seq.to_le_bytes());
             r.data[24..32].copy_from_slice(&wake_tag().to_le_bytes());
             r.data[32] = 1;
             return r;

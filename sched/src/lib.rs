@@ -31,6 +31,7 @@ pub mod wedge;
 pub mod wdtcore;
 pub mod wdtdev;
 pub mod fdkey;
+pub mod edge;
 pub mod playstat;
 pub mod context;
 pub mod caps;
@@ -899,7 +900,7 @@ fn post_exit_signal(rq: &mut RunQueue, tgid: Pid, n: ExitNotice) -> Option<(Pid,
     if exit_sig == 0 || exit_sig > 64 { return None; }
     let (_, _, resumed) = post_signal_process(rq, parent, exit_sig as u32, SigInfo::child(tgid, uid, status));
     // signalfd / sigtimedwait readers of the parent.
-    rq.unblock_port_keyed(POLL_WAIT_CHANNEL, signal_wake_key(parent));
+    rq.unblock_port_keyed(POLL_WAIT_CHANNEL, signal_edge_key(parent));
     resumed
 }
 
@@ -2939,7 +2940,7 @@ pub(crate) fn deliver_thread_when(pid: Pid, signo: u32, info: task::SigInfo, ok:
     // sibling may sit in sigtimedwait/sigsuspend; the new pending bit is a
     // readiness edge for them (RUN_QUEUE is released above). Tagged, not a
     // broadcast — see `signal_wake_tag`.
-    wake_poll_key(signal_wake_key(tgid_of(pid)));
+    wake_poll_key(signal_edge_key(tgid_of(pid)));
     ret
 }
 
@@ -2982,6 +2983,18 @@ pub fn signal_wake_tag(tgid: Pid) -> u64 { poll_tag(poll_class::SIGNALFD, tgid) 
 /// other keyed interest is not woken on every SIGCHLD. Its consumers (a
 /// signalfd's poll answer, keyed; sigwait parks, bits only) all still match.
 pub fn signal_wake_key(tgid: Pid) -> u64 { poll_key(poll_class::SIGNALFD, tgid) }
+/// Edge counters of the signalfds. Several processes share one: an edge that was another's is at most a report of a signal that
+/// is still not read.
+static SIGNAL_EDGES: [edge::EdgeSeq; 64] = [const { edge::EdgeSeq::new(0) }; 64];
+/// A signal for `tgid` is pending, or one of its signalfds has another mask: counts the edge and gives the key to wake.
+pub fn signal_edge_key(tgid: Pid) -> u64 {
+    SIGNAL_EDGES[tgid as usize % SIGNAL_EDGES.len()].bump();
+    signal_wake_key(tgid)
+}
+/// The pending signals of the caller that are in `mask`, and the edge counter for the poll answer of a signalfd.
+pub fn signalfd_probe(mask: u64) -> (u64, u64) {
+    SIGNAL_EDGES[current_tgid() as usize % SIGNAL_EDGES.len()].probe(|| (pending_signals() | shared_pending_signals()) & mask)
+}
 
 /// `deliver_signal` for IRQ context (a POSIX-timer SIGEV_THREAD_ID expiry
 /// targeting a specific thread): bounded `try_lock_spin`, `None` when
@@ -3004,7 +3017,7 @@ pub fn try_deliver_signal(tgid: Pid, pid: Pid, start_ns: u64, signo: u32, info: 
     };
     let (ret, woke, _) = post_signal_thread(&mut rq, pid, signo, info);
     let ret = if ret == 0 && already { 1 } else { ret };
-    let woken = rq.unblock_port_keyed(POLL_WAIT_CHANNEL, signal_wake_key(tgid));
+    let woken = rq.unblock_port_keyed(POLL_WAIT_CHANNEL, signal_edge_key(tgid));
     drop(rq);
     wakestat::note(core::panic::Location::caller(), false, woken, 0);
     if woke || woken > 0 { wake_up_an_idle_cpu(); }
@@ -3458,7 +3471,7 @@ pub(crate) fn deliver_process_when(tgid: Pid, signo: u32, info: task::SigInfo, o
     if killed { wake_group(tgid, Wake::Sender); }
     // Wake any signalfd poller / sigwaiter in the target tgid (RUN_QUEUE
     // released above). Tagged, see `signal_wake_tag`.
-    wake_poll_key(signal_wake_key(tgid));
+    wake_poll_key(signal_edge_key(tgid));
     ret
 }
 
@@ -3486,7 +3499,7 @@ pub fn try_deliver_signal_process(tgid: Pid, signo: u32, info: task::SigInfo) ->
     };
     let (ret, woke, _) = post_signal_process(&mut rq, tgid, signo, info);
     let ret = if ret == 0 && already { 1 } else { ret };
-    let woken = rq.unblock_port_keyed(POLL_WAIT_CHANNEL, signal_wake_key(tgid));
+    let woken = rq.unblock_port_keyed(POLL_WAIT_CHANNEL, signal_edge_key(tgid));
     drop(rq);
     wakestat::note(core::panic::Location::caller(), false, woken, 0);
     if woke || woken > 0 { wake_up_an_idle_cpu(); }
