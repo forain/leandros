@@ -1159,7 +1159,10 @@ unsafe fn slave_read_k(pair: PairId, gen: u32, buf: *mut u8, count: usize) -> is
 /// Poll mask for one end. Mirrors the read paths exactly, or an epoll consumer
 /// wakes on a readability the following `read` denies. `gen`: the slave
 /// descriptor's generation (unused for a master).
-pub fn poll_mask(pair: PairId, is_master: bool, gen: u32) -> u32 {
+///
+/// With the edge counter ([`Pty::seq`]) of the same moment. Edge-triggered epoll reports a counter once: one that was read after
+/// a write, beside a mask from before it, would use up the edge of that write, and its reader would sleep on.
+pub fn poll_state(pair: PairId, is_master: bool, gen: u32) -> (u32, u64) {
     // Same as `slave_read`: readiness must include keystrokes still queued on
     // the IRQ side, or a poller parks on input that is already there.
     if !is_master {
@@ -1169,10 +1172,10 @@ pub fn poll_mask(pair: PairId, is_master: bool, gen: u32) -> u32 {
     let ptys = PTYS.lock();
     let p = &ptys[pair];
     if !p.in_use {
-        return POLLERR | POLLHUP;
+        return (POLLERR | POLLHUP, p.seq);
     }
     if !is_master && p.gen != gen {
-        return POLLIN | POLLOUT | POLLERR | POLLHUP; // Linux hung_up_tty_poll
+        return (POLLIN | POLLOUT | POLLERR | POLLHUP, p.seq); // Linux hung_up_tty_poll
     }
     let mut mask = 0;
     if is_master {
@@ -1196,7 +1199,7 @@ pub fn poll_mask(pair: PairId, is_master: bool, gen: u32) -> u32 {
             mask |= POLLOUT;
         }
     }
-    mask
+    (mask, p.seq)
 }
 
 /// Bytes a `FIONREAD` on this end would report; None for a hung-up slave.
@@ -1210,11 +1213,6 @@ pub fn readable_bytes(pair: PairId, is_master: bool, gen: u32) -> Option<usize> 
         return Some(0);
     }
     Some(if is_master { p.to_master.count } else { p.to_slave.count })
-}
-
-/// Poll-edge counter, for the same edge-triggered epoll bookkeeping pipes use.
-pub fn seq(pair: PairId) -> u64 {
-    PTYS.lock()[pair].seq
 }
 
 // ── ioctl ────────────────────────────────────────────────────────────────────
