@@ -3300,7 +3300,7 @@ fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut Open
     let r = if flags & 0o20000000 != 0 { tmpfile_in_fd(pid, flags, rm.mode, kind, &file, rec) }
         else { reopen_fd_kind_of_inner(pid, target, fd, flags, kind, &file, rec, still, wait) };
     // The reopened description keeps the mount of the descriptor it came from: ro/noexec/nosuid still apply to it.
-    if matches!(r, Ok(VnodeKind::TmpFile { .. }) | Ok(VnodeKind::MountedFile { .. })) {
+    if matches!(r, Ok(VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. } | VnodeKind::Pty { .. })) {
         // (With the flags of now: `file` keeps those of a mount that is gone only until here.)
         rm.reopened = Some(rec.map(|m| (m.0, m.1, mnt_rec_flags(m))));
     }
@@ -3536,10 +3536,14 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, kind: V
         }
         VnodeKind::SockAlias { .. } | VnodeKind::EpollFd { .. } => Err(-6), // ENXIO
         // A terminal: opened again like by its name in /dev/pts, whatever devpts that is in.
-        VnodeKind::Pty { pair, is_master: false, .. } => {
+        VnodeKind::Pty { pair, is_master: false, gen } => {
             if exec_regular_only() || rec_nodev(rec) || !xattr::may_access(&pts_meta(pair), &cred_of(pid), None, open_mask(flags)) { return Err(-13); }
-            if !still_open(file, target, fd) { return Err(-2); }
-            Ok(VnodeKind::Pty { pair, is_master: false, gen: tty_server::pty::slave_open(pair)? })
+            let now = tty_server::pty::slave_open(pair)?;
+            // A terminal's descriptor gives no reference (`FileRef::new`): closed before this open had its own, the pair may be
+            // another one's by now. (After a hangup the new one is of the generation of now.)
+            let same = matches!(vfs_get_node_kind(target, fd), Some(VnodeKind::Pty { pair: p, is_master: false, gen: g }) if (p, g) == (pair, gen));
+            if !same { tty_server::pty::drop_ref(pair, false); return Err(-2); }
+            Ok(VnodeKind::Pty { pair, is_master: false, gen: now })
         }
         _ => Err(-2),
     }
@@ -5330,6 +5334,11 @@ fn mount_of_path(path: &[u8]) -> Option<MountEntry> {
 pub fn flags_on(id: u32, path: &[u8], fl: u8) -> u8 {
     if !mnt::ns0::stands_on(id, None) { return fl; }
     mount_of_path(path).filter(|e| mnt::ns0::stands_on(id, Some(e.made))).map_or(fl, |e| mount_flags(&e))
+}
+/// The flags of the mount `m`, that a file or path is noted with, for the backing path `path`.
+pub fn rec_flags_on(m: MntRec, path: &[u8]) -> u8 {
+    let fl = mnt_rec_flags(m);
+    if m.0 == u16::MAX { flags_on(m.1, path, fl) } else { fl }
 }
 /// The file system that the open file `kind` is on, when that stands on the mount `m` of namespace 0 the file was opened through.
 fn stands_on_mount(kind: &VnodeKind, m: MntRec) -> Option<MountEntry> {
@@ -7797,7 +7806,7 @@ fn link_walk(mid: u32, path: &[u8], follow: bool) -> Result<Option<Vec<u8>>, i32
 
 /// The read-only and nodev flags of the mount `via` of the /proc link that led to `path`, for the call `msg`.
 fn via_check(msg: &Message, path: &[u8], via: Option<MntRec>, walked: &[u8], follow: bool) -> Result<(), i32> {
-    let fl = via.map_or(0, mnt_rec_flags);
+    let fl = via.map_or(0, |m| rec_flags_on(m, path));
     if fl & (mnt::MNT_RDONLY | mnt::MNT_NODEV) == 0 { return Ok(()); }
     let id = via.filter(|m| m.0 == u16::MAX).map_or(0, |m| m.1);
     ro_or_link(mnt_flag_check(msg.tag, msg, path, fl), msg, path, id, walked, follow)
@@ -8029,7 +8038,7 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
             // (Nothing known of the mount any more but its flags: no link at all.)
             let all = || b"/".to_vec();
             if hf & mnt::MNT_NOSYMFOLLOW != 0 { no_links_below(&alias::source_of(cx.mnt_id).unwrap_or_else(all), path, follow)?; }
-            if let Some(m) = cx.via.filter(|&m| mnt_rec_flags(m) & mnt::MNT_NOSYMFOLLOW != 0) {
+            if let Some(m) = cx.via.filter(|&m| rec_flags_on(m, path) & mnt::MNT_NOSYMFOLLOW != 0) {
                 let root = if m.0 == u16::MAX { alias::source_of(m.1) } else { mnt::root_of(m.0, m.1) };
                 let root = root.unwrap_or_else(all);
                 if alias::under(path, &root) { no_links_below(&root, path, follow)?; }
@@ -11413,6 +11422,8 @@ fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>) -> Result<Vec<mnt::Mn
         if p == b"/dev" { continue; }
         add(p, p, fs, fs.as_bytes(), 0, 0)?;
     }
+    // The flags that count at a mount point: those of the file system that stands on the mount there, when one does.
+    let shown = |mp: &[u8], src: &[u8]| { let fl = alias::shown_flags(mp); alias::id_at(mp).map_or(fl, |id| flags_on(id, src, fl)) };
     for (mp, src, fs, dev, made) in alias::entries()? {
         // A bound nsfs file: the copy takes its own namespace reference,
         // owned by a superblock of its own (dropped with the last copy).
@@ -11422,13 +11433,13 @@ fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>) -> Result<Vec<mnt::Mn
             sched::ns::hold_raw(id);
             match mnt::nsfs_sb_new(id) { Ok(sb) => nssb.push((mp, sb)), Err(e) => { sched_ns_put(id); return Err(e); } }
         }
-        let xf = alias::shown_flags(&mp);
+        let xf = shown(&mp, &src);
         // A door closes with the mount in this namespace: the copy goes by the volume's own path.
         add(&mp, &own_path(&src), fs, &dev, mnt::MNT_NOSUID | xf, made)?;
     }
     // Self-binds (`mount --bind /run/netns /run/netns`) are mount points too.
     for (mp, made) in alias::self_binds()? {
-        let xf = alias::shown_flags(&mp);
+        let xf = shown(&mp, &mp);
         add(&mp, &mp, "none", b"none", mnt::MNT_NOSUID | xf, made)?;
     }
     // Parents: the deepest earlier-or-equal mountpoint covering ours (the
@@ -13615,7 +13626,7 @@ fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, fla
 fn dev_refused(untrusted: bool, volume: bool, path_ptr: usize, opened: &[u8], landed: &[u8]) -> bool {
     if untrusted { return true; }
     let Some(c) = mnt::callctx_get(sched::current_pid(), path_ptr) else { return volume };
-    if c.via.map_or(false, |m| mnt_rec_flags(m) & mnt::MNT_NODEV != 0) { return true; }
+    if c.via.map_or(false, |m| rec_flags_on(m, landed) & mnt::MNT_NODEV != 0) { return true; }
     match c.hidden_flags {
         Some(f) if mnt::ns0::is_gen(c.mnt_id) => if mnt::ns0::holds_landed(c.mnt_id, opened, landed) { f & mnt::MNT_NODEV != 0 } else { volume },
         Some(f) => volume || f & mnt::MNT_NODEV != 0,
