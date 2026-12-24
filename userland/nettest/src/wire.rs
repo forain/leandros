@@ -406,7 +406,9 @@ fn devices() -> Result<(), String> {
         let echo = [8, 0, 0xf7, 0xf2, 0, 9, 0, 4];
         check!(to_link(&r, name) == 0 && r.sendto(&echo, &peer) == 8, "ping over {name}: {}", last());
         leaves("a raw socket", 1, on, off)?;
-        let hello = [&[0u8, 0, 0x2c, 0x92, 0, 9, 0, 4][..], b"hey!"].concat();
+        let mut hello = b"\0\0\0\0\0\x09\0\x04hey!".to_vec();
+        let c = sum(&[&hello]);
+        hello[2..4].copy_from_slice(&c);
         off.put(1, off.1, hello.clone(), &[])?;
         check!(silent(&r), "a raw socket hears the other link");
         on.put(1, on.1, hello, &[])?;
