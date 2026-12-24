@@ -52,6 +52,7 @@
 //!   new_netns_empty         a new network namespace has no link of one that just ended with something still to send
 //!   unix_bind_twice         two binds of one AF_UNIX socket at once: one wins, the other is EINVAL and leaves no node
 //!   tun_close_and_move      a tun link closed while it moves to another network namespace is in neither afterwards
+//!   listener_end_and_device a listener that leaves its link while another thread ends it is on no link afterwards
 //!   tcp_syn_cookies         a wrong cookie opens nothing, a right one a working connection, also behind 70 unfinished
 //!                           handshakes
 //!   tcp_retry_limits        tcp_syn_retries and tcp_retries2 end what gets no answer with ETIMEDOUT; a peer that answers
@@ -144,6 +145,7 @@ fn main() {
     if want("new_netns_empty") { small::new_netns_empty(); }
     if want("unix_bind_twice") { races::unix_bind_twice(); }
     if want("tun_close_and_move") { races::tun_close_and_move(); }
+    if want("listener_end_and_device") { races::listener_end_and_device(); }
     if want("tcp_syn_cookies") { wire::syn_cookies(); }
     if want("tcp_retry_limits") { wire::retry_limits(); }
     if want("tcp_lost_tail") { wire::lost_tail(); }

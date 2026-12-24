@@ -28,11 +28,11 @@ fn sum(parts: &[&[u8]]) -> [u8; 2] {
 struct Seg { seq: u32, ack: u32, flags: u8, options: Vec<u8>, data: Vec<u8> }
 
 /// A tun link and our address on it.
-struct Wire(Sock, [u8; 4]);
+pub struct Wire(Sock, [u8; 4]);
 
 impl Wire {
     /// The link "ntwire" with address 192.0.2.1 in a new network namespace.
-    fn new() -> Result<Wire, String> {
+    pub fn new() -> Result<Wire, String> {
         check!(unsafe { libc::unshare(libc::CLONE_NEWNET) } == 0, "unshare: {}", last());
         Wire::link("ntwire", HOST)
     }
@@ -338,7 +338,7 @@ pub fn lost_tail() {
 const BINDTOIFINDEX: i32 = 62;
 
 /// SO_BINDTODEVICE: 0, or the error.
-fn to_link(s: &Sock, name: &str) -> i32 {
+pub fn to_link(s: &Sock, name: &str) -> i32 {
     let r = unsafe { libc::setsockopt(s.fd(), libc::SOL_SOCKET, libc::SO_BINDTODEVICE, name.as_ptr().cast(), name.len() as u32) };
     if r == 0 { 0 } else { crate::sys::errno() }
 }
@@ -433,6 +433,27 @@ fn devices() -> Result<(), String> {
             check!(if want { arrives(&s, b"it") } else { silent(&s) }, "bound to {name:?}: port 701 of {:?}", w.1);
         }
     }
+    // What is queued when a socket gets its link stays, from whichever link it came.
+    let s = udp()?;
+    check!(s.bind(&any(702)) == 0, "bind: {}", last());
+    a.datagram(9, a.1, 702, b"one")?;
+    b.datagram(9, b.1, 702, b"two")?;
+    crate::sys::sleep_ms(300);
+    check!(to_link(&s, "ntwirb") == 0, "port 702 to ntwirb: {}", last());
+    let mut got = [0, 1].map(|_| { let mut d = [0u8; 8]; let n = s.recv(&mut d, libc::MSG_DONTWAIT); d[..n.max(0) as usize].to_vec() });
+    got.sort();
+    check!(got == [b"one".to_vec(), b"two".to_vec()], "queued before the late bind, read after it: {got:?}");
+    check!(silent(&s), "more than the two datagrams");
+    // The same for a port that nobody chose: the answer comes over the link of the first datagram, the socket gets the other.
+    let s = udp()?;
+    a.packets(17, 50);
+    b.packets(17, 50);
+    check!(s.sendto(b"x", &peer) == 1, "send: {}", last());
+    let (used, other) = if a.packets(17, 300).is_empty() { (&b, "ntwire") } else { (&a, "ntwirb") };
+    used.datagram(9, used.1, s.local_port(), b"answer")?;
+    check!(s.poll(libc::POLLIN, 2000).0 == 1, "no answer");
+    check!(to_link(&s, other) == 0, "late bind to {other}: {}", last());
+    check!(arrives(&s, b"answer"), "an answer from before the late bind is gone");
     a.packets(1, 50);
     b.packets(1, 50);
 

@@ -17,8 +17,6 @@ const ETIMEDOUT: i32 = 110;
 /// Local ports for `resvport`: the range Linux's RPC client uses.
 const RESV_MIN: u16 = 665;
 const RESV_MAX: u16 = 1023;
-const TCP_NODELAY: u64 = 1;
-const SO_KEEPALIVE: u64 = 9;
 
 pub struct KSock { key: u32, fd: u64, shut: AtomicBool }
 
@@ -51,10 +49,13 @@ impl KSock {
         m.data[..8].copy_from_slice(&(dom as u64).to_le_bytes());
         m.data[8..16].copy_from_slice(&(SOCK_STREAM as u64).to_le_bytes());
         s.fd = check(reply(&handle(&m, key)))? as u64;
-        let one = 1i32;
-        let on = &one as *const i32 as u64;
-        check(s.call(NET_SETSOCKOPT, &[6, TCP_NODELAY, on, 4]))?;
-        check(s.call(NET_SETSOCKOPT, &[1, SO_KEEPALIVE, on, 4]))?;
+        let (fd, slot) = (s.fd as usize, fd_to_slot(s.fd as usize).ok_or(9)?);
+        // Options and addresses are given as values: a request that names memory means a program's, and a pointer of the kernel is
+        // refused there with EFAULT.
+        let e = sock_entry(key, fd).ok_or(9)?;
+        let mut o = sock_opts(e.ofd);
+        (o.nodelay, o.keepalive) = (true, true);
+        set_sock_opts(e.ofd, o);
         if resvport {
             let span = RESV_MAX - RESV_MIN + 1;
             let mut r = [0u8; 2];
@@ -62,14 +63,15 @@ impl KSock {
             let start = u16::from_le_bytes(r) % span;
             let mut res = EADDRINUSE;
             for i in 0..span {
-                let (sa, n) = sa::encode(dom, any, RESV_MIN + (start + i) % span, 0);
-                res = s.call(NET_BIND, &[sa.as_ptr() as u64, n as u64]);
+                let at = || sa::SockAddr { ip: any, port: RESV_MIN + (start + i) % span, scope: 0 };
+                res = reply(&with_room(true, || with_state_wake(key, fd, false, || bind_inet(key, fd, slot, dom, at()))));
                 if res != EADDRINUSE { break; }
             }
             check(res)?;
         }
-        let (sa, n) = sa::encode(dom, ip, port, 0);
-        check(s.call(NET_CONNECT, &[sa.as_ptr() as u64, n as u64]))?;
+        // (It wakes the network thread itself.)
+        let to = || sa::SockAddr { ip, port, scope: 0 };
+        check(reply(&with_room(true, || with_state_wake(key, fd, false, || connect_inet(key, fd, slot, dom, to())))))?;
         s.ready(deadline, || tcp_connect_status(key, s.fd as usize) as i64).map(|_| ())?;
         Ok(s)
     }

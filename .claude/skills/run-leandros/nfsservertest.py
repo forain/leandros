@@ -28,15 +28,17 @@ MNT = "/tmp/nfsmnt"      # as in userland/nfstest
 SRV, PEER = "/srv", "/mnt/peer"
 # linux/nfsd/export.h: INSECURE_PORT (the host's end has any port), NOSUBTREECHECK, FSID
 EXPORT = 0x2 | 0x400 | 0x2000
-# What rpc.nfsd and mountd do, without them: the three tables of the kernel are filled beforehand. Version 4 alone, so no portmapper.
-SERVER = f"""set -e
+# What rpc.nfsd and mountd do, without them: the three tables of the kernel are filled beforehand. Each line has to arrive in one
+# write, which echo does; printf of busybox sends the end of the line by itself, and the kernel refuses that (EINVAL).
+# Version 4 alone, so no portmapper.
+SERVER = f"""set -ex
 ip link set lo up; ip addr add 10.0.2.15/24 dev eth0; ip link set eth0 up
 mkfs.ext4 -q -F /dev/lt0; mkdir -p {SRV} {PEER}; mount -t ext4 /dev/lt0 {SRV}; rmdir {SRV}/lost+found
 mount -t nfsd nfsd /proc/fs/nfsd
 E=$(( $(date +%s) + 86400 ))
 for A in 10.0.2.2 127.0.0.1; do echo "nfsd $A $E all" > /proc/net/rpc/auth.unix.ip/channel; done
 echo "all {SRV} $E {EXPORT} 65534 65534 0" > /proc/net/rpc/nfsd.export/channel
-printf '%s\\n' 'all 1 \\x00000000 '"$E {SRV}" > /proc/net/rpc/nfsd.fh/channel
+echo 'all 1 \\x00000000 '"$E {SRV}" > /proc/net/rpc/nfsd.fh/channel
 echo 10 > /proc/fs/nfsd/nfsv4leasetime; echo 10 > /proc/fs/nfsd/nfsv4gracetime
 echo "-3 +4 +4.1 +4.2" > /proc/fs/nfsd/versions
 echo "tcp 2049" > /proc/fs/nfsd/portlist

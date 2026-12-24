@@ -37,6 +37,8 @@ impl<E: Copy> Registry<E> {
     pub fn update(&mut self, key: u32, e: E) {
         if let Some(x) = self.v.iter_mut().find(|x| x.0 == key) { x.1 = e; }
     }
+    /// Change what is registered, for all keys.
+    pub fn each(&mut self, mut f: impl FnMut(&mut E)) { self.v.iter_mut().for_each(|x| f(&mut x.1)); }
     pub fn unregister(&mut self, key: u32) { self.v.retain(|x| x.0 != key); }
     pub fn contains(&self, key: u32) -> bool { self.v.iter().any(|x| x.0 == key) }
     pub fn snapshot(&self) -> Vec<(u32, E)> { self.v.clone() }

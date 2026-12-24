@@ -78,6 +78,11 @@ impl<T: Copy + PartialEq> Rows<T> {
         self.remove(&mut self.map.lock(), id);
     }
 
+    /// The first description after `after` with options that `want` picks. Without a list, as that may find no memory.
+    pub(crate) fn next(&self, after: u32, want: impl Fn(&T) -> bool) -> Option<u32> {
+        self.map.lock().range(after.checked_add(1)?..).find(|x| want(x.1)).map(|x| *x.0)
+    }
+
     fn remove(&self, m: &mut alloc::collections::BTreeMap<u32, T>, id: u32) {
         if m.remove(&id).is_none() { return; }
         let b = &self.front[bucket(id)];

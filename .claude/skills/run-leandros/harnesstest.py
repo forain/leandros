@@ -700,6 +700,10 @@ def _nfs(config):
 
 check("tests_of_an_option_that_is_off_are_skipped_and_say_how", all(x and x.startswith("SKIP ") and "--suite nfs --kcfg nfs" in x for x in _nfs("# CONFIG_NFS_FS is not set\n")))
 check("tests_of_an_option_that_is_on_run", _nfs("CONFIG_NFS_FS=y\n") == _nfs(None) == [None, None] and runtests.not_built("/bin/memtest", "x86_64") is None)
+import nfsservertest  # noqa: E402
+
+_ch = [p for l in nfsservertest.SERVER.splitlines() for p in l.split(";") if "/channel" in p]
+check("the_nfs_servers_tables_get_whole_lines", len(_ch) == 3 and all(re.match(r"\s*(do )?echo ", p) for p in _ch) and "'all 1 \\x00000000 '" in nfsservertest.SERVER)
 # No suite is run by nobody: it is in regress, in alonenight, or in one of the tables KCFG and BY_HAND, which say why not.
 def _nowhere():
     own = runtests.own_boot()

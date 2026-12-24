@@ -180,3 +180,11 @@ fn explicit_address_listeners_are_filtered_by_wants() {
     assert_eq!(n, 1);
     assert!(deliver(&mut wifi, syn(8080)));
 }
+
+#[test]
+fn each_changes_what_is_registered() {
+    let mut reg: Registry<u16> = Registry::new();
+    for (k, p) in [(1, 22), (2, 80), (3, 22)] { reg.register(k, p); }
+    reg.each(|p| if *p == 22 { *p = 23; });
+    assert_eq!(reg.snapshot(), [(1, 23), (2, 80), (3, 23)]);
+}
