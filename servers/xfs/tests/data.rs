@@ -257,6 +257,58 @@ fn cut_then_longer() {
     m.end(&want);
 }
 
+/// The volume is filled to the last block, the filler goes, and a large file is written into the space at once, while pages of the
+/// filler may still be on their way. What a new mount shows is what was written.
+#[test]
+fn a_large_file_after_a_full_disk() {
+    let _g = alone();
+    set_data_break(0);
+    for busy in [false, true] {
+        let Some(m) = mount() else { return };
+        let mut r = Rng(0x6675_6c6c);
+        let data: Vec<u8> = (0..3 << 20).flat_map(|_| (r.below(1 << 53) | 1).to_le_bytes()).collect();
+        let put = |name: &str, d: &[u8]| {
+            let i = m.create(name);
+            for (n, c) in d.chunks(16384).enumerate() { assert_eq!(m.write(i, n as u64 * 16384, c), Ok(c.len()), "{name} chunk {n}"); }
+            m.close(i);
+            i
+        };
+        let clean = |i: Ino| { m.cache.write_back(Some(i.0)).unwrap(); m.cache.drop_clean(i.0); };
+        let mut want = BTreeMap::new();
+        clean(put("big", &data));
+        want.insert("big".to_string(), data.clone());
+        let stop = AtomicBool::new(false);
+        struct End<'a>(&'a AtomicBool);
+        impl Drop for End<'_> { fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); } }
+        std::thread::scope(|s| {
+            let _end = End(&stop);
+            if busy { s.spawn(|| while !stop.load(Ordering::Relaxed) { m.cache.write_back(None).unwrap(); m.fs.sync_fs(false).unwrap(); }); }
+            for round in 0..3 {
+                let f = m.create("fill");
+                let block = vec![0xee_u8; 1 << 20];
+                let mut len = 0u64;
+                loop {
+                    match m.write(f, len, &block) { Ok(n) => len += n as u64, Err(e) => { assert_eq!(e, 28); break } }
+                    if len % (16 << 20) == 0 { clean(f); }
+                }
+                assert!(len > 32 << 20, "only {len} bytes fit");
+                m.close(f);
+                if round == 1 { m.sync(); }
+                m.fs.unlink(m.fs.root(), b"fill", false, &Cx::root()).unwrap();
+                if round != 2 { m.fs.sync_fs(true).unwrap(); }
+                let name = format!("again{round}");
+                let i = put(&name, &data);
+                same(&name, &m.read(i), &data);
+                clean(i);
+                same(&format!("{name} from the disk"), &m.read(i), &data);
+                m.cache.drop_clean(i.0);
+                want.insert(name, data.clone());
+            }
+        });
+        m.end(&want);
+    }
+}
+
 /// Writers, truncates, holes, readers, write-back and sync at once. Every file has bytes of its own, so what a reader sees is right or not.
 #[test]
 fn many_at_once() {
