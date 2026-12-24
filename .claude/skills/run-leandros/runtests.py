@@ -628,6 +628,18 @@ OVLLOOP = ("( while [ ! -e /tmp/.ovlstop ]; do sync; sleep 0.2; done ) & bad=0; 
 # (each < 60 s on aarch64 TCG)
 OVLLOOPS = [": pass set %d; " % i + OVLLOOP for i in range(5)]
 
+# f2fs with the mount option `lxcp`: after a crash `fsck.f2fs` and Linux read the volume as it is, before LeandrOS recovered it
+# (through linuxtool: native tools and a Linux VM for the mount).
+LXCP = [
+                "host:f2fscrashtest.py --linux --lxcp --iters 6",
+                "host:f2fscrashtest.py --linux --lxcp --iters 4 --full",
+                "host:f2fscrashtest.py --linux --lxcp --iters 4 --mkfs lxext",
+                "host:f2fscrashtest.py --linux --lxcp --iters 4 --mkfs lx2g",
+                "host:f2fscrashtest.py --linux --lxcp --iters 4 --mkfs lxdir",
+                "host:f2fscrashtest.py --linux --lxcp --iters 4 --beside",
+                "host:f2fscrashtest.py --linux --lxcp --iters 2 --loop",
+]
+
 # Not in regress, for a nightly run: what is slow, and at the end (NIGHT_FIRST) what is fast but has no recorded pass on both
 # architectures yet.
 NIGHT_SLOW = [
@@ -643,6 +655,7 @@ NIGHT_SLOW = [
                 "host:netroamtest.py",
                 "host:nvmeqtest.py",
                 "host:pagecache-crashtest.py",
+                *LXCP,
                 "host:udiskstest.py",  # two boots, not timed yet: limit 30 min
                 "host:xfsrecov.py",
                 "host:rootstricttest.py",  # up to 1 h
@@ -1395,6 +1408,7 @@ SUITES = {
     "f2fscrashlxbig": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lx2g"],
     "f2fscrashlxh1": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lxdir"],  # h1 undefined in TODO; mapped to lxdir
     "f2fscrashlxv": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lxext", "host:f2fscrashtest.py --linux --iters 4 --mkfs lx2g", "host:f2fscrashtest.py --linux --iters 4 --mkfs lxdir"],
+    "f2fscrashlxcp": LXCP,
     "f2fscrash2": ["host:f2fscrashtest.py --beside --iters 4"],  # the root volume fsyncs at the same time
     "f2fsfull": ["host:f2fsfulltest.py"],
     "f2fsfulllarge": ["host:f2fsfulltest.py --large"],  # a volume of 2.5 GiB reserved and written to the last block
