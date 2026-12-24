@@ -5,7 +5,8 @@ Without an argument: fuse-overlayfs of the image (libfuse's low-level interface)
 sshfs: sshfs from the package server (libfuse's high-level interface; needs the network), as leandro, whose mount goes through
 the set-user-ID fusermount3. Its other end is the image's sftp-server, started directly: this tests FUSE, not the login.
 Both: 8 MiB written and read back, append, truncate, rename, symlink, unlink, a directory with 300 names, umount; and what the
-directory below holds afterwards.
+directory below holds afterwards. The daemon runs in the foreground (`-f`), so that its messages and exit status are there: a
+failed check shows them. Mounting without `-f`, where it goes to the background by itself, is a check of its own.
 Exit status 0 iff every check passed. No network for sshfs is a failure: that run says nothing about it.
 
     LEANDROS_RUN_ID=x python3 libfusetest.py [sshfs]
@@ -57,6 +58,8 @@ def main():
         print(f"{who}_{name}: {'PASS' if ok else 'FAIL'}", flush=True)
         if not ok:
             print("\n".join("    " + l[:400] for l in out.strip().splitlines()[-20:]))
+            _, log = run(f"tail -n 20 {D}/log")
+            print("    the daemon said:\n" + "\n".join("    | " + l[:400] for l in log.strip().splitlines()), flush=True)
         return ok
 
     def tests():
@@ -69,17 +72,26 @@ def main():
             mount = f"sshfs -o ssh_command={D}/ssh host:{D}/up {D}/m"
         else:
             mount = f"fuse-overlayfs -o lowerdir={D}/low,upperdir={D}/up,workdir={D}/work {D}/m"
-        rc, out = run(f"{mount} 2>&1; echo RC=$?; grep ' {D}/m ' /proc/mounts", sshfs)
-        if not check("mount", "RC=0" in out and re.search(rf" {D}/m fuse", out) is not None, out):
+        rc, out = run(f"{mount} 2>&1; echo RC=$?; grep ' {D}/m ' /proc/mounts; ls {D}/m && echo LISTED; fusermount3 -u {D}/m && echo GONE", sshfs)
+        check("mount_background", "RC=0" in out and re.search(rf" {D}/m fuse", out) is not None and "LISTED" in out and "GONE" in out, out)
+        run(f"umount -l {D}/m 2>/dev/null")
+        # The mount is there before the daemon has answered INIT, so the listing says whether it goes on.
+        prog, args = mount.split(" ", 1)
+        rc, out = run(f"( {prog} -f {args} > {D}/log 2>&1 < /dev/null; echo \"exit status $?\" >> {D}/log ) & "
+                      f"i=0; while [ $i -lt 100 ] && ! grep -q ' {D}/m ' /proc/mounts; do sleep 0.1; i=$((i+1)); done; grep ' {D}/m ' /proc/mounts; ls {D}/m && echo LISTED", sshfs)
+        if not check("mount", re.search(rf" {D}/m fuse", out) is not None and re.search(r"^LISTED\s*$", out, re.M) is not None
+                     and (sshfs or {"del", "old"} <= set(out.split())), out):
             return
-        rc, out = run(f"( cd {D}/m && S={D}; {WORK})", sshfs, 600)
+        rc, out = run(f"( cd {D}/m || exit 1; S={D}; {WORK})", sshfs, 600)
         for s in STEPS:
             check(s.lower(), re.search(rf"^{s}\s*$", out, re.M) is not None, out)
         if not sshfs:
-            rc, out = run(f"( cd {D}/m; cat old; echo more >> old; cat old; rm del; ls; cat {D}/low/old {D}/low/del )")
+            rc, out = run(f"( cd {D}/m || exit 1; cat old; echo more >> old; cat old; rm del; ls; cat {D}/low/old {D}/low/del )")
             check("copy_up", out.split() == ["low", "low", "more", "b", "big", "old", "low", "gone"], out)
         rc, out = run(f"fusermount3 -u {D}/m 2>&1; echo RC=$?; grep -c ' {D}/m ' /proc/mounts", sshfs)
         check("umount", re.search(r"RC=0\s*\n0\b", out) is not None, out)
+        rc, out = run(f"i=0; while [ $i -lt 100 ] && ! grep -q '^exit status' {D}/log; do sleep 0.1; i=$((i+1)); done; grep '^exit status' {D}/log")
+        check("exit_status", re.search(r"^exit status 0\s*$", out, re.M) is not None, out)
         rc, out = run(f'[ "$(sha256sum < {D}/up/big)" = "$(sha256sum < {D}/ref)" ] && head -c 3 {D}/up/b')
         check("data_below", rc == 0 and out.startswith("one"), out)
 
