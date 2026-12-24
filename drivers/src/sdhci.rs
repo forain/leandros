@@ -214,6 +214,8 @@ pub fn sys_parent() -> &'static str {
 }
 static FLUSHES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static LAST_FAIL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Auto CMD Error Status at that moment: what went wrong with the CMD23 or CMD12 that the controller sends itself.
+static LAST_AUTO: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 use core::sync::atomic::{AtomicBool, Ordering};
 
 // ── Base address ─────────────────────────────────────────────────────────────
@@ -267,6 +269,7 @@ const REG_NORMAL_INT_ENABLE:  usize = 0x34; // u16 (status-enable; signal/IRQ-en
 const REG_ERROR_INT_ENABLE:   usize = 0x36; // u16
 const REG_NORMAL_SIGNAL_ENABLE: usize = 0x38; // u16 (IRQ-enable; armed only around a parked wait)
 const REG_ERROR_SIGNAL_ENABLE:  usize = 0x3A; // u16
+const REG_AUTO_CMD_ERROR:     usize = 0x3C; // u16 (read-only)
 const REG_CAPABILITIES:       usize = 0x40; // u32 (read-only)
 const REG_HOST_VERSION:       usize = 0xFE; // u16, [7:0] = spec version
 
@@ -594,6 +597,19 @@ fn verify_arm() {
     crate::kenv::pci::serial_debug("[sdhci] verify: every multi-block request is read again and compared (sdhci.verify=1)\n");
 }
 
+/// A multi-block request failed (`fail` and `auto` as latched in `LAST_FAIL` and `LAST_AUTO`); `then`: what became of it. No allocation: also on
+/// the panic path.
+fn log_multi_fail(is_write: bool, sector: u64, count: usize, dma: bool, fail: u32, auto: u32, then: &str) {
+    let mut t = [0u8; 240];
+    let mut b = crate::rpi_misc_logic::Buf::new(&mut t);
+    b.s("[sdhci] multi-block ").s(if is_write { "write" } else { "read" }).s(" of ").u(count as u64).s(" sectors from ").u(sector)
+        .s(" failed (").s(if dma { "DMA" } else { "PIO" })
+        .s(if cmd23_mode() == crate::rpi_misc_logic::sdcmd23::Mode::On { ", CMD23" } else { ", CMD12" })
+        .s(", N<<16|E ").x(fail as u64).s(", auto-CMD error ").x(auto as u64).s("), ").s(then).s("\n");
+    let n = b.n;
+    crate::kenv::pci::serial_debug(core::str::from_utf8(&t[..n]).unwrap_or("[sdhci] multi-block request failed\n"));
+}
+
 /// Allocate the bounce buffer and descriptor page below 4 GiB. False = no DMA.
 /// Largest span (4 KiB blocks) one `HOST` hold may issue.
 fn span_max_blocks() -> usize {
@@ -708,6 +724,7 @@ impl SdhciDevice {
             let ok = self.do_io_multi_dma(is_write, sector, count, buf);
             DMA_BUSY.store(false, Ordering::Release);
             if ok { return true; }
+            log_multi_fail(is_write, sector, count, true, LAST_FAIL.load(Ordering::Relaxed), LAST_AUTO.load(Ordering::Relaxed), "is done again without DMA");
             // A read that could not be stopped may still fill the bounce buffer, and a later write would
             // take that data to the card: the buffer is not used again.
             let stopped = self.abort_multi();
@@ -1045,6 +1062,7 @@ impl SdhciDevice {
                 // destroying the only evidence of what actually went wrong.
                 let err = self.r16(REG_ERROR_INT_STATUS);
                 LAST_FAIL.store(((status as u32) << 16) | err as u32, Ordering::Relaxed);
+                LAST_AUTO.store(self.r16(REG_AUTO_CMD_ERROR) as u32, Ordering::Relaxed);
                 self.w16(REG_NORMAL_INT_STATUS, NI_ALL);
                 self.w16(REG_ERROR_INT_STATUS, EI_ALL);
                 return false;
@@ -1077,6 +1095,7 @@ impl SdhciDevice {
             if spins > SPIN_LIMIT {
                 let err = self.r16(REG_ERROR_INT_STATUS);
                 LAST_FAIL.store(((status as u32) << 16) | err as u32, Ordering::Relaxed);
+                LAST_AUTO.store(self.r16(REG_AUTO_CMD_ERROR) as u32, Ordering::Relaxed);
                 dbg(b'!');
                 return false;
             }
@@ -1333,7 +1352,7 @@ impl SdhciDevice {
     }
 
     /// Read or write `count` (1..=MULTI_MAX_SECTORS) contiguous sectors with
-    /// one CMD18/CMD25 and Auto CMD12, PIO through the buffer port.
+    /// one CMD18/CMD25 and Auto CMD23 or CMD12 (`count_mode`), PIO through the buffer port.
     ///
     /// One command per span instead of one per sector: on a real card every
     /// CMD24 is a separate program cycle (~1 ms), which capped writes at
@@ -1367,7 +1386,7 @@ impl SdhciDevice {
             }
             if b & 7 == 7 { tick_window(); }
         }
-        // Transfer Complete follows the auto CMD12 (and, for a write, the
+        // Transfer Complete follows an auto CMD12 (and, for a write, the
         // card's busy on DAT0).
         self.wait_normal_int(NI_XFER_COMPLETE)
     }
@@ -1590,19 +1609,12 @@ impl SdhciDevice {
             if unsafe { self.do_io_multi(is_write, sector, nblocks * SECTORS_PER_BLOCK, buf) } {
                 return true;
             }
-            let latched = LAST_FAIL.load(Ordering::Relaxed);
+            let (latched, auto) = (LAST_FAIL.load(Ordering::Relaxed), LAST_AUTO.load(Ordering::Relaxed));
             unsafe { self.abort_multi(); self.retune(); }
             let ok = (0..nblocks).all(|j| self.do_io(is_write, blk + j as u64,
                 unsafe { buf.add(j * BLOCK_SIZE) }));
-            crate::kenv::pci::serial_debug(if is_write { "[sdhci] multi-block write" } else { "[sdhci] multi-block read" });
-            crate::kenv::pci::serial_debug(" failed (N<<16|E latched: ");
-            let mut hx = [0u8; 8];
-            for (i, c) in hx.iter_mut().enumerate() {
-                let nib = ((latched >> (28 - 4 * i)) & 0xf) as u8;
-                *c = if nib < 10 { b'0' + nib } else { b'a' + nib - 10 };
-            }
-            crate::kenv::pci::serial_debug(core::str::from_utf8(&hx).unwrap_or("?"));
-            crate::kenv::pci::serial_debug(if ok { "), single-sector redo ok\n" } else { "), single-sector redo failed too\n" });
+            log_multi_fail(is_write, sector, nblocks * SECTORS_PER_BLOCK, false, latched, auto,
+                if ok { "single-sector redo ok" } else { "single-sector redo failed too" });
             if ok && MULTI_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1 >= MULTI_FALLBACK_LIMIT
                 && MULTI_ON.swap(false, Ordering::Relaxed)
             {
