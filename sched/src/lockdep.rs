@@ -357,7 +357,12 @@ pub fn render(s: &mut impl core::fmt::Write) {
     }
     let _ = writeln!(s, "# edges (IRQ-class order): from -> to");
     for i in 0..lockdep_core::NEDGE {
-        if let Some((a, b)) = CORE.edge_at(i) { let _ = writeln!(s, "{:#x} -> {:#x}", a, b); }
+        if let Some([a, b]) = CORE.edge_at(i) {
+            fmt_class(s, a.0, a.1);
+            let _ = s.write_str(" -> ");
+            fmt_class(s, b.0, b.1);
+            let _ = s.write_str("\n");
+        }
     }
 }
 

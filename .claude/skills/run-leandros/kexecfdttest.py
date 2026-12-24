@@ -220,7 +220,7 @@ def main():
     check("X1 is the first 16 KiB above the image", 0 <= x1 - seg_end < 0x4000, f"({x1 - seg_end:#x} above)")
     check("gen1 -> gen2", kexec_exec("kexec.gen=2") == 0)
     # gen2: plain load for gen3 (its own FDT is wherever the allocator puts it).
-    rc, out = guest(f"{KX} --append='kexec.gen=3 {LONG}{LD}'")
+    rc, out = guest(f"{KX} --append='kexec.gen=3{LD} {LONG}'")
     check("gen2 load", rc == 0, out.strip()[-80:])
     check("gen2 -> gen3", kexec_exec("kexec.gen=3") == 0)
     _, cl = guest("cat /proc/cmdline")

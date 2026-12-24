@@ -7,6 +7,11 @@
 //! deadlock against the IRQ it is checking). Races between CPUs can only
 //! lose or duplicate a report, never corrupt a table.
 //!
+//! Limits: an acquire makes an order edge only from the lock taken last, and only
+//! inversions of two classes are looked for, no longer circles. A pair of
+//! classes is reported once: another inversion of the same two kinds shows only
+//! when the first is fixed.
+//!
 //! The kernel glue (hooks, context queries, logging, `/proc/lockdep`) lives
 //! in `sched/src/lockdep.rs`; this crate knows nothing about it. A "site" is an
 //! opaque `usize` (the kernel passes a `&'static Location` pointer).
@@ -172,7 +177,9 @@ pub struct Core {
     /// The acquire of `to` that made the edge.
     edge_sites: [AtomicUsize; NEDGE],
     cpus: [PerCpu; MAX_CPUS],
-    reports: [[AtomicUsize; 5]; NREPORT],
+    /// Rule, class index + 1 (0 = none), the two sites. A reader may see two reports mixed in a slot that is used again, so the key and
+    /// the kind, which only make sense together, come from the class, where they never change.
+    reports: [[AtomicUsize; 4]; NREPORT],
     nreports: AtomicU32,
     overflow: AtomicU32,
     edge_full: AtomicU32,
@@ -214,7 +221,7 @@ impl Core {
             edges: [const { core::sync::atomic::AtomicU64::new(0) }; NEDGE],
             edge_sites: [const { AtomicUsize::new(0) }; NEDGE],
             cpus: [const { PerCpu::new() }; MAX_CPUS],
-            reports: [const { [const { AtomicUsize::new(0) }; 5] }; NREPORT],
+            reports: [const { [const { AtomicUsize::new(0) }; 4] }; NREPORT],
             nreports: AtomicU32::new(0),
             overflow: AtomicU32::new(0),
             edge_full: AtomicU32::new(0),
@@ -248,14 +255,13 @@ impl Core {
         None
     }
 
-    fn record(&self, r: &Report) {
+    fn record(&self, r: &Report, class: Option<usize>) {
         let i = self.nreports.fetch_add(1, Relaxed) as usize % NREPORT;
         let s = &self.reports[i];
         s[0].store(r.rule as usize, Relaxed);
-        s[1].store(r.key, Relaxed);
-        s[2].store(r.kind as usize, Relaxed);
-        s[3].store(r.site_a, Relaxed);
-        s[4].store(r.site_b, Relaxed);
+        s[1].store(class.map_or(0, |c| c + 1), Relaxed);
+        s[2].store(r.site_a, Relaxed);
+        s[3].store(r.site_b, Relaxed);
     }
 
     /// Report `rule` against class `ci` once.
@@ -264,7 +270,7 @@ impl Core {
         let bit = 1u32 << rule;
         if c.rep.fetch_or(bit, Relaxed) & bit != 0 { return; }
         let r = Report { rule, key: c.key.load(Relaxed), kind: c.kind.load(Relaxed), site_a, site_b };
-        self.record(&r);
+        self.record(&r, Some(ci));
         out.push(r);
     }
 
@@ -333,12 +339,14 @@ impl Core {
                     self.edge(p - 1, ci, site, out);
                 }
             }
-            if keyed && !lock.nested {
-                for i in (0..n.min(HELD_DEPTH)).rev().filter(|&i| pc.held[i].load(Relaxed) as usize == ci + 1) {
+            if keyed {
+                // The mark is for another lock of the kind. This very lock would wait for itself.
+                let wrong = |i: &usize| pc.held[*i].load(Relaxed) as usize == ci + 1 && (!lock.nested || pc.addr[*i].load(Relaxed) == lock.addr);
+                for i in (0..n.min(HELD_DEPTH)).rev().filter(wrong) {
                     let first = pc.site[i].load(Relaxed);
                     if self.first_time(R_SAME_KEY, site, first) {
                         let r = Report { rule: R_SAME_KEY, key: lock.key, kind: c.kind.load(Relaxed), site_a: site, site_b: first };
-                        self.record(&r);
+                        self.record(&r, Some(ci));
                         out.push(r);
                     }
                 }
@@ -379,7 +387,7 @@ impl Core {
         if self.edges[rev_at].fetch_or(EDGE_TOLD, Relaxed) & EDGE_TOLD != 0 { return; }
         if let Some(i) = fwd_at { self.edges[i].fetch_or(EDGE_TOLD, Relaxed); }
         let r = Report { rule: R_ORDER, key: cb.key.load(Relaxed), kind: cb.kind.load(Relaxed), site_a: site, site_b: self.edge_sites[rev_at].load(Relaxed) };
-        self.record(&r);
+        self.record(&r, Some(b));
         out.push(r);
     }
 
@@ -483,7 +491,8 @@ impl Core {
         }
     }
 
-    /// Was this finding, which belongs to no class or not to the class alone, not reported yet? True always once the table is full.
+    /// Was this finding, which belongs to no class or not to the class alone, not reported yet? Once the table is
+    /// full, new ones are only counted, as overflow: a place that repeats its finding would flood the console.
     fn first_time(&self, rule: u32, site: usize, site_b: usize) -> bool {
         let sig = (site ^ site_b.wrapping_mul(0x9E37_79B1) ^ (rule as usize) << 56) | 1;
         let mut i = hash(sig) % 64;
@@ -491,19 +500,20 @@ impl Core {
             let v = self.seen[i].load(Relaxed);
             if v == sig { return false; }
             if v == 0 {
-                if self.seen[i].compare_exchange(0, sig, Relaxed, Relaxed).is_ok() { break; }
+                if self.seen[i].compare_exchange(0, sig, Relaxed, Relaxed).is_ok() { return true; }
                 continue;
             }
             i = (i + 1) % 64;
         }
-        true
+        self.overflow.fetch_add(1, Relaxed);
+        false
     }
 
     fn report8(&self, site: usize, site_b: usize, out: &mut Out) {
         self.nonnested.fetch_add(1, Relaxed);
         if !self.first_time(R_NONNESTED, site, site_b) { return; }
         let r = Report { rule: R_NONNESTED, key: 0, kind: 0, site_a: site, site_b };
-        self.record(&r);
+        self.record(&r, None);
         out.push(r);
     }
 
@@ -600,16 +610,19 @@ impl Core {
     pub fn report_at(&self, i: usize) -> Option<Report> {
         if i >= (self.nreports.load(Relaxed) as usize).min(NREPORT) { return None; }
         let s = &self.reports[i];
-        Some(Report { rule: s[0].load(Relaxed) as u32, key: s[1].load(Relaxed), kind: s[2].load(Relaxed) as u32,
-                      site_a: s[3].load(Relaxed), site_b: s[4].load(Relaxed) })
+        let (key, kind) = match s[1].load(Relaxed) {
+            0 => (0, 0),
+            c => (self.classes[c - 1].key.load(Relaxed), self.classes[c - 1].kind.load(Relaxed)),
+        };
+        Some(Report { rule: s[0].load(Relaxed) as u32, key, kind, site_a: s[2].load(Relaxed), site_b: s[3].load(Relaxed) })
     }
 
-    /// Edge `i` (table slot) as `(from_key, to_key)`.
-    pub fn edge_at(&self, i: usize) -> Option<(usize, usize)> {
+    /// Edge `i` (table slot) as key and kind of both classes: `[from, to]`.
+    pub fn edge_at(&self, i: usize) -> Option<[(usize, u32); 2]> {
         let v = self.edges.get(i)?.load(Relaxed) & !EDGE_TOLD;
         if v == 0 { return None; }
         let (a, b) = ((v >> 32) as usize - 1, (v & 0xffff_ffff) as usize - 1);
-        Some((self.classes[a].key.load(Relaxed), self.classes[b].key.load(Relaxed)))
+        Some([a, b].map(|c| (self.classes[c].key.load(Relaxed), self.classes[c].kind.load(Relaxed))))
     }
 }
 
@@ -980,6 +993,53 @@ mod tests {
         for i in 0..(HELD_DEPTH + 3) { let _ = acq(&c, 0, 0x10_0000 + i * 0x100, PLAIN, 120, TASK_OFF, true); }
         assert_eq!(c.stack_overflow(), 3);
         assert_eq!(c.held_depth(0) as usize, HELD_DEPTH);
+    }
+
+    /// The mark does not cover a lock that is already held itself.
+    #[test]
+    fn the_mark_does_not_hide_a_self_deadlock() {
+        let c = core();
+        let _ = ring(&c, 0, 0x100, 1, false, true);
+        assert_eq!(ring(&c, 0, 0x200, 2, true, true).n, 0);
+        assert!(ring(&c, 0, 0x100, 3, true, true).has(R_SAME_KEY));
+    }
+
+    #[test]
+    fn a_full_once_table_is_silent() {
+        let c = core();
+        let two = |site| {
+            let _ = ring(&c, 0, 0x100, 1, false, true);
+            let n = ring(&c, 0, 0x200, site, false, true).n;
+            c.release(0, 0x200);
+            c.release(0, 0x100);
+            n
+        };
+        assert_eq!((0..64).map(|i| two(1000 + i * 8)).sum::<usize>(), 64);
+        assert_eq!((0..1000).map(|_| two(9000)).sum::<usize>(), 0);
+        assert_eq!((c.nreports(), c.overflow()), (64, 1000));
+    }
+
+    /// Reports of a named and of an unnamed class go through the same slots while another thread reads them.
+    #[test]
+    fn a_report_never_mixes_key_and_kind() {
+        let c = core();
+        let done = core::sync::atomic::AtomicBool::new(false);
+        let (a, b) = (c.class(RING, PLAIN | KEYED, 1).unwrap(), c.class(0x5000, PLAIN, 1).unwrap());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 0..400_000 {
+                    // Every third one: no divisor of NREPORT, so each slot changes its class.
+                    let (ci, key, kind) = if i % 3 == 0 { (a, RING, PLAIN | KEYED) } else { (b, 0x5000, PLAIN) };
+                    c.record(&Report { rule: R_ORDER, key, kind, site_a: 1, site_b: 2 }, Some(ci));
+                }
+                done.store(true, Relaxed);
+            });
+            while !done.load(Relaxed) {
+                for r in (0..NREPORT).filter_map(|i| c.report_at(i)) {
+                    assert!([(RING, PLAIN | KEYED), (0x5000, PLAIN), (0, 0)].contains(&(r.key, r.kind)), "{r:?}");
+                }
+            }
+        });
     }
 
     #[test]

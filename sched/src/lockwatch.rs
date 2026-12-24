@@ -830,7 +830,8 @@ impl<'a, T> TrackedGuard<'a, T> {
     /// AF_UNIX user copies run here instead of under UNIX_CONNS). The guard
     /// stays valid across the call, but everything read through it before
     /// may have changed: callers re-validate after it returns. Never for
-    /// RUN_QUEUE (its drop flushes wakes made in the hold).
+    /// RUN_QUEUE (its drop flushes wakes made in the hold), nor with
+    /// another lock of the same id held: taking it again has no nested mark.
     #[track_caller]
     pub fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
         assert!(self.id != L_RUN_QUEUE);
