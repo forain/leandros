@@ -623,6 +623,7 @@ check("a_new_suite_in_no_list_is_noticed", _with({"new1": ["/bin/newtest"], "new
 _sh = subprocess.run(["sh", "-c", runtests.STATE_SCRIPT], capture_output=True, text=True, errors="replace").stdout if os.path.exists("/proc/mounts") else "+mount / f2fs\n+process (init)\n"
 _was = runtests.guest_state(_sh)
 check("state_script_reads_mounts_and_processes", bool(_was) and "'" not in runtests.STATE_SCRIPT)
+check("state_script_names_no_kernel_threads", bool(_was) and not any(k.startswith(("process (kthreadd)", "process (ksoftirqd", "process (kworker")) for k in _was))
 _now = runtests.guest_state(_sh + "+mount /tmp/a/s\\040p tmpfs\r\n+process (sleep)\n")
 check("what_a_command_leaves_is_named", runtests.left_behind(_was, _was) == [] and {"mount /tmp/a/s\\040p tmpfs", "process (sleep)"} == {x.split(" (x")[0] for x in runtests.left_behind(_was, _now)}
       and runtests.left_behind(_now, _was) == ["gone: mount /tmp/a/s\\040p tmpfs"] and runtests.left_behind(_was, None) == [] and runtests.guest_state("x\n") is None)

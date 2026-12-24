@@ -2236,7 +2236,8 @@ STATE_SCRIPT = ('while read -r d m t o; do echo "+mount $m $t"; done </proc/moun
                 'while read -r m o; do echo "+module $m"; done </proc/modules; '
                 'for d in /sys/fs/cgroup/*/; do echo "+cgroup $d"; done; '
                 'for f in kernel/pid_max kernel/threads-max kernel/core_pattern vm/overcommit_memory fs/file-max; do read -r v </proc/sys/$f; echo "+sysctl $f = $v"; done; '
-                'for p in /proc/[0-9]*/stat; do read -r n c o <$p && echo "+process $c"; done')
+                # A kernel thread has no memory of its own (field 23, the size) and is nobody's leftover; a zombie (Z) has none either.
+                'for p in /proc/[0-9]*/stat; do read -r n c s o <$p && { set -- $o; if [ "$s" = Z ] || [ "${20}" != 0 ]; then echo "+process $c"; fi; }; done')
 # Read after each command: counters of the kernel for the guards, and the state.
 GUARD_QUERY = "grep -E '^# sigfast|link_bad' /proc/rqhold; grep '^kill_' /proc/leandros_asfree; . /tmp/.state 2>/dev/null"
 
