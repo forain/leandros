@@ -237,6 +237,7 @@ pub(super) fn run() {
         cuts(&tmp, &Case { full: true, ..case("full volume", &new, "lxcp", seed) });
         cuts(&tmp, &Case { faults: true, ..case("failed checkpoints", &new, "lxcp", seed) });
         cuts(&tmp, &Case { no_room: true, ..case("no room", &new, "lxcp", seed) });
+        cuts(&tmp, &Case { no_room: true, faults: true, ..case("no room after a commit that may have failed", &new, "lxcp", seed) });
         // From the old form to the new one after a crash, and back.
         let old = crashed(&new, "nolxcp", seed);
         cuts(&tmp, &Case { early: true, ..case("old form before", &old, "lxcp", seed) });
@@ -488,12 +489,25 @@ fn cuts(tmp: &Tmp, c: &Case) {
         f.release(i, h);
     }
     if !c.early { for _ in 0..150 { w.step(&f, disk); } }
-    if c.faults { durable::test_faults(dev, true, 3); }
+    if c.faults && !c.no_room { durable::test_faults(dev, true, 3); }
+    let mut window = 0..0;
     let base = if c.early { c.start.to_vec() } else { disk.image() };
     for p in &mut w.promises { p.at = 0; }
     if !c.early { disk.record(); }
     for k in 0..if c.early { 40 } else { 150 } {
-        if c.faults && k % 20 == 19 { durable::test_faults(dev, true, 1 + k as u64 / 20 % 3); }
+        if c.faults && c.no_room {
+            // All cuts from that commit on until the next one is through.
+            if k == 49 {
+                mk(&f, f.root(), "unknown", false);
+                durable::test_faults(dev, false, 1);
+                assert!(f.sync_fs(true).is_err() && lock_vol(port).unwrap().dur.commit_unknown);
+                durable::test_faults(dev, false, 0);
+                durable::lxcp::NO_ROOM.store(true, relaxed);
+                window.start = disk.written();
+                f.sync_fs(true).unwrap();
+                window.end = disk.written() + 1;
+            }
+        } else if c.faults && k % 20 == 19 { durable::test_faults(dev, true, 1 + k as u64 / 20 % 3); }
         if c.no_room && k == 50 { durable::lxcp::NO_ROOM.store(true, relaxed); }
         w.step_with(&f, disk, c.faults);
     }
@@ -503,9 +517,10 @@ fn cuts(tmp: &Tmp, c: &Case) {
     let (log, flushes) = disk.recorded();
     assert!(flushes.len() > 5, "{}: {}", c.name, flushes.len());
     let mut rng = Rng(seed ^ 0x5DEE_CE66_D1CE_4E5B);
-    for k in 0..env("F2FS_CUTS", 5) {
+    let mut window = window.map(Some);
+    for k in 0..env("F2FS_CUTS", 5) + window.len() {
         // Half of them next to a flush, where a promise is youngest.
-        let n = if k % 2 == 0 { flushes[rng.below(flushes.len())] } else { rng.below(log.len() + 1) };
+        let n = if let Some(n) = window.next().flatten() { n } else if k % 2 == 0 { flushes[rng.below(flushes.len())] } else { rng.below(log.len() + 1) };
         let share = rng.below(5);
         let img = cut(&base, &log, &flushes, n, || rng.below(4) < share);
         let what = format!("{}, seed {seed}, {n} of {} writes, {share}/4 of the last", c.name, log.len());

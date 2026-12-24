@@ -1573,6 +1573,7 @@ pub(crate) fn cp_finish(ms: &mut MountState, job: &CpJob, io: &CpIo) {
     if !io.ok && job.zero_tail { ms.dur.tail_dirty = [true; 2]; }
     if !io.ok { ms.dirty_writes = ms.dirty_writes.max(1); }
     if !io.ok && job.evicted { ms.cache.evicted.note(); }
+    if let (true, false, Some(p)) = (io.commit_sent, io.ok, &job.lx) { lxcp::unknown(ms, job.cp_blkno, p.total()); }
     if io.commit_sent && !io.ok { ms.dur.commit_unknown = true; ms.dur.rf_end = 0; ms.cache.eseal.armed = false; }
     settle(ms);
     if !io.ok || !io.home_ok { ms.dur.lx_open = false; }

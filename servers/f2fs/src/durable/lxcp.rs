@@ -171,6 +171,9 @@ pub(super) fn ready(ms: &mut MountState, with_wb: bool) -> Result<bool, ()> {
     // Linux may fill a volume further than this server does. A volume that can never commit again could not even be emptied, so this
     // mount goes on with the old form, which needs no room. The last checkpoint does not use what is written here, and what has
     // moved by now is as good as before.
+    // One that was tried since may be on the disk, and does use it: that one goes first.
+    let tried = (ms.sb.cp_blkaddr + (1 - ms.dur.durable_pack) as u32 * pack_blocks(ms)) as u64;
+    if ms.dur.commit_unknown && !ms.dur.lx.as_ref().is_some_and(|x| clear_pack(ms.dev, tried, x.end)) { return Err(()); }
     if !crate::tables_to_copy0(ms.dev) { return Err(()); }
     dbg_str("[F2FS] "); dbg_str(virtio_blk::dev_path(ms.dev));
     dbg_str(": no room left for checkpoints in Linux's form; until the next mount they have the old one (lxcp off)\n");
@@ -402,7 +405,10 @@ pub(crate) struct Pack {
     clear: Option<u64>,
     seal: Option<(u64, Vec<u8>)>,
 }
-impl Pack { pub(super) fn has_seal(&self) -> bool { self.seal.is_some() } }
+impl Pack {
+    pub(super) fn has_seal(&self) -> bool { self.seal.is_some() }
+    pub(super) fn total(&self) -> u64 { (self.blocks.len() / BLOCK_SIZE) as u64 + 1 }
+}
 
 /// [`cp_prepare`] for this kind, after [`ready`].
 pub(super) fn prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Result<CpJob, ()> {
@@ -471,7 +477,7 @@ pub(super) fn prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Resul
         pack_block(ms, &l, &logs, k, &mut blocks[o..]);
     }
     snapshot(ms, &l, pack, logs);
-    let clear = try_at(ms, cp_blkno + l.total as u64 - 1);
+    let clear = tried_end(ms);
     Ok(CpJob {
         dev: ms.dev, ver: ms.cp.ver, direct, direct_reg, jhome: Vec::new(), jimg: Vec::new(), pack_base: 0, pack_cap: 0, ext: Vec::new(),
         cp_blkno, cp_buf, big: false, payload: 0, umount, zero_tail: false, tail: None, ixs: Vec::new(), reg_blocks,
@@ -486,11 +492,11 @@ fn clear_pack(dev: usize, at: u64, end: u64) -> bool {
     dw(dev, end, &ZERO) && dflush(dev) && dw(dev, at, &ZERO) && dflush(dev)
 }
 
-/// This try's last block will be at `end`. The one of the last try, if that may have been committed.
-fn try_at(ms: &mut MountState, end: u64) -> Option<u64> {
-    let was = ms.dur.lx.as_mut().map_or(0, |x| core::mem::replace(&mut x.end, end));
-    ms.dur.commit_unknown.then_some(was)
-}
+/// The last block of the try before this one, if that may have been committed.
+fn tried_end(ms: &MountState) -> Option<u64> { ms.dur.lx.as_ref().filter(|_| ms.dur.commit_unknown).map(|x| x.end) }
+
+/// The commit of the pack with the commit block at `at` was sent, and what became of it is not known.
+pub(super) fn unknown(ms: &mut MountState, at: u64, blocks: u64) { if let Some(x) = ms.dur.lx.as_mut() { x.end = at + blocks - 1; } }
 
 /// [`cp_write`] for this kind: all blocks and the pack in any order, then, after a flush, its last block (`dw_commit` has both).
 pub(super) fn write(job: &CpJob, p: &Pack, port: u32) -> CpIo {
@@ -557,7 +563,7 @@ pub(super) fn emergency(ms: &mut MountState, umount: bool) -> bool {
     let pack = 1 - ms.dur.durable_pack;
     let (at, cp_buf) = head(ms, &l, pack, &logs);
     snapshot(ms, &l, pack, logs);
-    let mut ok = try_at(ms, at + l.total as u64 - 1).is_none_or(|end| clear_pack(dev, at, end));
+    let mut ok = tried_end(ms).is_none_or(|end| clear_pack(dev, at, end));
     if ok && unsealed && seal_place(ms) {
         ok = eseal_write(dev, &mut ms.cache.eseal);
         sealed(ms, ok);
@@ -586,6 +592,7 @@ pub(super) fn emergency(ms: &mut MountState, umount: bool) -> bool {
             for i in 0..ms.cache.meta.len() { if listed(&ms.cache.meta[i]) { ms.cache.set_flags(i, false, false); } }
         } else {
             ms.dur.commit_unknown = true;
+            unknown(ms, at, l.total as u64);
             ms.dur.rf_end = 0;
             ms.cache.eseal.armed = false;
         }
