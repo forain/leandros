@@ -889,6 +889,28 @@ def _port_free(port):
         s.close()
 
 
+_taken_ports = set()   # ports that _ssh_host_port chose and QEMU could not have: somebody took them in between
+
+
+def _ssh_port_was_taken(proc):
+    """Did QEMU end because the port chosen for the guest's sshd was no longer free? Not for a port that LEANDROS_SSH_PORT
+    pins, and not for the other forwards: whoever set those goes by their number."""
+    if os.environ.get("LEANDROS_SSH_PORT") or len(_taken_ports) >= 5:
+        return False
+    try:
+        with open(SSH_STATE_FILE) as f:
+            host, port = f.read().split()[:2]
+        with open(QEMU_STDERR_LOG, encoding="utf-8", errors="replace") as f:
+            if f"Could not set up host forwarding rule 'tcp:{host}:{port}-:22'" not in f.read():
+                return False
+        proc.wait(timeout=10)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+    _taken_ports.add(int(port))
+    print(f"Port {port} was taken before QEMU had it: starting again with another one.", flush=True)
+    return True
+
+
 def _ssh_host_port(arch):
     """Host port forwarded to the guest's port 22 on SLIRP.
 
@@ -906,7 +928,7 @@ def _ssh_host_port(arch):
         h = hashlib.sha256(f"{os.path.realpath(REPO_ROOT)}|{arch}|{RUN_ID}".encode()).digest()
         base = 2223 + int.from_bytes(h[:2], "big") % 777
     for port in list(range(base, 3000)) + list(range(2222, base)):
-        if _port_free(port):
+        if port not in _taken_ports and _port_free(port):
             return port
     return base
 
@@ -1719,6 +1741,9 @@ def cmd_start(arch="aarch64", mode="uefi", venus=False, virgl=False):
                 os.unlink(PID_FILE)
             except FileNotFoundError:
                 pass
+            if _ssh_port_was_taken(proc):
+                _release_vnc_pick(wait_bind=False)
+                return cmd_start(arch, mode, venus, virgl)
             sys.exit(f"ERROR: QEMU exited immediately (code {ret}) before the "
                       f"serial socket appeared.\nQEMU stderr:\n{err}")
         if time.time() > deadline:
@@ -1749,6 +1774,9 @@ def cmd_start(arch="aarch64", mode="uefi", venus=False, virgl=False):
                     text = "login: "
         except OSError:
             pass
+
+    if text is None and _ssh_port_was_taken(proc):
+        return cmd_start(arch, mode, venus, virgl)
 
     if text is None:
         # Try to report what QEMU said

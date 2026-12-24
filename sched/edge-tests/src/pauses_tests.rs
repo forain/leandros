@@ -1,4 +1,4 @@
-use crate::pauses::{joined, longest, without};
+use crate::pauses::{joined, longest, meanwhile, without, Look};
 
 const MS: u64 = 1_000_000;
 
@@ -25,4 +25,15 @@ fn a_pause_that_two_cpus_saw_is_taken_off_once() {
 #[test]
 fn a_pause_in_one_wait_does_not_excuse_another() {
     assert_eq!(longest(&[(0, 150 * MS), (500 * MS, 650 * MS)], vec![(0, 150 * MS)]), 150 * MS);
+}
+
+#[test]
+fn what_went_on_during_a_wait() {
+    let look = |at, took, cpu1| Look { at, took, withheld: [0, cpu1, 0, 0] };
+    let l = [look(0, 0, 0), look(10, 100, 5), look(20, 100, 5), look(30, 100, 9), look(40, 700, 9)];
+    // Nobody had the lock, and a CPU was kept from running.
+    assert_eq!(meanwhile((12, 28), &l), Some((0, [0, 4, 0, 0])));
+    assert_eq!(meanwhile((10, 40), &l), Some((600, [0, 4, 0, 0])));
+    // Not looked at from before to after.
+    assert_eq!(meanwhile((35, 41), &l), None);
 }
