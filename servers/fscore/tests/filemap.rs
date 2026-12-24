@@ -119,6 +119,26 @@ fn read_without_room_is_uncached_and_correct() {
     assert_eq!(e.st.frames_in_use(), 0);
 }
 
+/// A hole of a file in memory reads as zeros without memory for its page, and the data behind it is still read.
+#[test]
+fn hole_of_a_memory_file_reads_as_zeros_without_room() {
+    let e = env(1);
+    let fm = e.fm(WritePolicy::Memory);
+    let size = 5 * P as u64;
+    fm.store.set_size(key(&fm), size);
+    let d = pattern(P);
+    assert_eq!(wr(&fm, size, 2 * P as u64, &d), P as isize);
+    assert_eq!(e.st.frames_in_use(), 1, "the only frame");
+    let mut want = vec![0u8; 5 * P];
+    want[2 * P..3 * P].copy_from_slice(&d);
+    assert_eq!(rd(&fm, size, 0, 8 * P), want);
+    assert_eq!(rd(&fm, size, 100, 3 * P), &want[100..100 + 3 * P]);
+    let mut b = vec![0xEEu8; P];
+    assert_eq!(fault(&fm, INO, size, 4, b.as_mut_ptr(), P), P as isize);
+    assert!(b.iter().all(|&x| x == 0));
+    assert_eq!(e.st.frames_in_use(), 1);
+}
+
 #[test]
 fn back_policy_dirty_writeback_and_rmw() {
     let e = env(4096);
