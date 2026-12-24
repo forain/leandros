@@ -240,6 +240,10 @@ pub(super) fn run() {
         let lx = crashed(start, "lxcp", first);
         cuts(&tmp, &Case { early: true, ..case(name, &lx, "nolxcp", first) });
     }
+    // Made by Linux, with a checksum in every inode and other places for its addresses.
+    if let Some(ext) = tmp.linux_mkfs("extra_attr,inode_checksum,flexible_inline_xattr", 64) {
+        for seed in first..first + env("F2FS_SEEDS", 1) as u64 { for opts in ["lxcp", "nolxcp"] { cuts(&tmp, &case("extra area", &ext, opts, seed)); } }
+    }
     for seed in first..first + env("F2FS_SEEDS", 1) as u64 {
         cuts(&tmp, &case("new volume", &new, "lxcp", seed));
         cuts(&tmp, &Case { full: true, ..case("full volume", &new, "lxcp", seed) });
@@ -681,7 +685,7 @@ fn cut_all(tmp: &Tmp, c: &Case) {
         let held: Vec<Promise> = w.promises.iter().filter(|p| p.at <= n).copied().collect();
         let linux = for_linux(&img);
         save(&img, &format!("{}-{}-{seed}-{k}{}", c.name, c.opts, if linux { "" } else { "-old" }));
-        assert!(linux || c.early || c.no_room, "{what}: not in Linux's form");
+        assert!(linux || c.early || c.no_room || c.opts == "nolxcp", "{what}: not in Linux's form");
         lxcp_mark(&img, &SbInfo::parse(img[..BLOCK_SIZE].try_into().unwrap()).unwrap());
         if linux && std::env::var("F2FS_WHY").is_ok() && linux_fsck(tmp, &img).is_some_and(|b| !b.is_empty()) { why(tmp, &base, &log, &flushes, n); }
         check(c, tmp, &img, &what);
