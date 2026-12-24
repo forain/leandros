@@ -820,11 +820,10 @@ pub struct Stay(#[allow(dead_code)] fscore::detach::Finalizing, #[allow(dead_cod
 /// Written pages the daemon does not have yet: plain, wait for it (SIGKILL: EINTR and the mount stays); `lazy` (MNT_DETACH), the only
 /// thing that takes a mount in use away, `finish` waits for it. MNT_FORCE has aborted the connection before (`umount_begin`).
 #[cfg(feature = "kernel")]
-pub fn unmount(prefix: &str, lazy: bool) -> Result<(Gone, bool, Stay), i32> {
+pub fn unmount(prefix: &str, port: u32, lazy: bool) -> Result<(Gone, bool, Stay), i32> {
     use fscore::SuperOps;
     fn used(cn: &Conn) -> bool { cn.serve.as_ref().map_or(false, |s| s.open_files() > 0) }
-    // Several mounts may stand on `prefix`: the one on top when this begins is the one that goes, or none.
-    let Some(port) = vfs_server::top_mount_at(prefix).map(|e| e.port) else { return Err(-22) };
+    // Several mounts may stand on `prefix`: the one on `port` is the one that goes, or none.
     // Of several umounts at once one takes the mount (`live`); for the others there is none any more. The connection's place can be
     // free or another one's after each time the lock is let go, so it is looked up with its open.
     let (gone, fsx, blk) = {

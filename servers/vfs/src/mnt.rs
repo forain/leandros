@@ -2592,6 +2592,20 @@ pub fn translate(path: &[u8]) -> Option<Vec<u8>> {
     cur
 }
 
+/// The alias mount whose root the name `path` leads to: its own name, or one below another mount that shows its place.
+pub fn root_named(path: &[u8]) -> Option<u32> {
+    if ACTIVE.load(Ordering::Acquire) == 0 { return None; }
+    let t = ALIASES.lock();
+    let (mut cur, mut at): (Option<Vec<u8>>, _) = (None, None);
+    for _ in 0..8 {
+        let p: &[u8] = cur.as_deref().unwrap_or(path);
+        let Some(a) = t.iter().filter(|a| under(p, &a.mountpoint)).max_by_key(|a| a.mountpoint.len()) else { break };
+        at = (p == &a.mountpoint[..]).then_some(a.gen);
+        cur = Some(rebase(p, &a.mountpoint, &a.source)); // bounded: PATH_MAX
+    }
+    at
+}
+
 /// [`translate`] and the id of the alias mount [`mount_at`] reports, in one pass over the table (open's fast path).
 /// `None`: a self bind covers the path or the mount carries enforced flags (read-only, nodev ...): the caller takes the general
 /// path. `Some((None, None))`: nothing mounted at the path.

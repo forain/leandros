@@ -2056,6 +2056,113 @@ fn codes(t: &mut T) {
 /// umount(2) with the errno.
 fn um_err(dir: &str) -> i32 { if um(dir) { 0 } else { errno_of(std::io::Error::last_os_error()) } }
 
+/// An umount takes away the mount that its name means, and that whole: by a name through /proc too, and not what another mount
+/// only shows. Of several umounts at once each takes one mount or none.
+fn umount_names(t: &mut T) {
+    let (a, b, l, u, w) = (d("a"), d("b"), d("l"), d("u"), d("w"));
+    let read = |p: &str, f: &str| fs::read_to_string(format!("{p}/{f}")).unwrap_or_else(|e| format!("error {}", errno_of(e)));
+    let new = |ty: &str, p: &str, data: &str| { let (ty, data) = (cs(ty), cs(data)); unsafe { mount(ty.as_ptr(), cs(p).as_ptr(), ty.as_ptr(), 0, data.as_ptr() as _) == 0 } };
+    let tmpfs = |p: &str| new("tmpfs", p, "") && fs::write(format!("{p}/t"), "T").is_ok();
+    let over = |p: &str| new("overlay", p, &format!("lowerdir={l},upperdir={u},workdir={w}"));
+    for (p, c) in [(&a, "below"), (&b, "bind"), (&l, "over")] { let _ = fs::write(format!("{p}/f"), c); }
+    let _ = std::env::set_current_dir("/");
+    for link in ["root", "cwd"] {
+        let by = format!("/proc/self/{link}{a}");
+        for kind in ["tmpfs", "bind"] {
+            let on = |k: &str| if k == "tmpfs" { tmpfs(&a) } else { mnt(&["-o", "bind", &b, &a]).0 == 0 };
+            let shown = |k: &str| if k == "tmpfs" { read(&a, "t") == "T" } else { read(&a, "f") == "bind" };
+            let n = format!("mo_umount_by_{link}_{kind}");
+            if !on(kind) { t.check(&n, false, "mount"); continue; }
+            let r = (um_err(&by), info(&a), read(&a, "f"));
+            t.check(&n, r.0 == 0 && r.1.is_none() && r.2 == "below", &r);
+            let r = (um_err(&by), um_err(&a));
+            t.check(&format!("{n}_again"), r == (22, 22), r);
+            // What stands on it goes first, and it alone.
+            if on(kind) && over(&a) {
+                let r = (read(&a, "f"), um_err(&by), shown(kind), um_err(&by), info(&a), read(&a, "f"));
+                t.check(&format!("{n}_over"), r.0 == "over" && r.1 == 0 && r.2 && r.3 == 0 && r.4.is_none() && r.5 == "below", &r);
+            } else { println!("{n}_over: SKIP (no overlay)"); }
+            for _ in 0..3 { if info(&a).is_some() { um(&a); } }
+        }
+    }
+    // Busy by that name as by its own.
+    if tmpfs(&a) {
+        let by = format!("/proc/self/root{a}");
+        let f = fs::File::open(format!("{a}/t"));
+        let r = (um_err(&by), read(&a, "t"));
+        drop(f);
+        t.check("mo_umount_by_root_busy", r.0 == 16 && r.1 == "T", &r);
+        let r = unsafe { mount(cs("none").as_ptr(), cs(&by).as_ptr(), cs("none").as_ptr(), MS_REMOUNT_BIND | 8, std::ptr::null()) };
+        t.check("mo_remount_by_root", r == 0 && has(&a, &["noexec"], &[]), (r, info(&a)));
+        um(&a);
+    }
+    // A bind mount without MS_REC shows what is mounted below its source here, but has no mount there.
+    let (m, seen) = (format!("{b}/m"), format!("{a}/m"));
+    let _ = fs::create_dir_all(&m);
+    if tmpfs(&m) && mnt(&["-o", "bind", &b, &a]).0 == 0 {
+        for (n, fl) in [("mo_umount_shown", 0), ("mo_umount_shown_lazy", 2)] {
+            let r = if unsafe { umount2(cs(&seen).as_ptr(), fl) } == 0 { 0 } else { errno_of(std::io::Error::last_os_error()) };
+            t.check(n, r == 22 && read(&m, "t") == "T" && info(&m).is_some(), (r, read(&m, "t"), info(&m)));
+        }
+        let r = unsafe { mount(cs("none").as_ptr(), cs(&seen).as_ptr(), cs("none").as_ptr(), 32 | 1, std::ptr::null()) };
+        let e = if r == 0 { 0 } else { errno_of(std::io::Error::last_os_error()) };
+        t.check("mo_remount_shown", e == 22 && fs::write(format!("{m}/t"), "T").is_ok(), (e, info(&m)));
+        let fd = unsafe { syscall(SYS_FSPICK, -100 as c_long, cs(&seen).as_ptr(), 0 as c_long) };
+        let e = if fd >= 0 { unsafe { close(fd as c_int) }; 0 } else { errno_of(std::io::Error::last_os_error()) };
+        t.check("mo_fspick_shown", e == 22, e);
+        let r = (um_err(&a), um_err(&m), info(&m), read(&m, "t"));
+        t.check("mo_umount_shown_after", r.0 == 0 && r.1 == 0 && r.2.is_none() && r.3 == "error 2", &r);
+    } else { t.check("mo_umount_shown", false, "mount"); }
+    um_all();
+    umount_other_ns(t, &a);
+
+    // Two at once, of a file system on a tmpfs: whatever each of them gets, the tmpfs is there and works, or it is gone.
+    let (mut bad, mut some, mut rounds) = (Vec::new(), 0, 0);
+    for i in 0..300 {
+        if !(tmpfs(&a) && over(&a)) { break; }
+        rounds += 1;
+        let start = std::sync::Barrier::new(2);
+        let one = || { start.wait(); if i % 3 == 2 { if unsafe { umount2(cs(&a).as_ptr(), 2) } == 0 { 0 } else { errno_of(std::io::Error::last_os_error()) } } else { um_err(&a) } };
+        let r = std::thread::scope(|s| { let x = s.spawn(one); let y = one(); (x.join().unwrap_or(-1), y) });
+        let there = info(&a).is_some();
+        let now = (read(&a, "t"), read(&a, "f"));
+        let good = if there { now.0 == "T" && now.1 == "error 2" } else { now.0 == "error 2" && now.1 == "below" };
+        some += (r.0 == 0 || r.1 == 0) as i32;
+        if !good || [r.0, r.1].iter().any(|e| ![0, 16, 22].contains(e)) { bad.push((i, r, there, now)); }
+        for _ in 0..4 { if !um(&a) { break; } }
+        if info(&a).is_some() { bad.push((i, r, true, (String::new(), String::new()))); break; }
+    }
+    if rounds == 0 { println!("mo_umount_two: SKIP (no overlay)"); } else {
+        bad.truncate(4);
+        t.check("mo_umount_two", bad.is_empty() && some == rounds && rounds == 300, (rounds, some, &bad));
+    }
+    um_all();
+    for p in [&a, &b, &l] { let _ = fs::remove_file(format!("{p}/f")); }
+}
+/// fspick(2), the same number on every architecture.
+const SYS_FSPICK: c_long = 433;
+
+/// What a task in another mount namespace has mounted is not mounted here, by whatever name it is reached.
+fn umount_other_ns(t: &mut T, a: &str) {
+    let (up, go) = (format!("{BASE}/up"), format!("{BASE}/go"));
+    let wait = |p: &str| (0..1000).any(|_| { let e = fs::metadata(p).is_ok(); if !e { std::thread::sleep(std::time::Duration::from_millis(10)); } e });
+    let file = format!("{a}/t");
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        let ok = unsafe { unshare(0x20000) } == 0 && mnt(&["--make-rprivate", "/"]).0 == 0
+            && mnt(&["-t", "tmpfs", "none", a]).0 == 0 && fs::write(&file, "T").is_ok() && fs::write(&up, "").is_ok();
+        if !ok { unsafe { _exit(9) } }
+        let r = wait(&go) && fs::read_to_string(&file).is_ok_and(|s| s == "T") && info(a).is_some();
+        unsafe { _exit(!r as c_int) }
+    }
+    let r = if wait(&up) { (um_err(&format!("/proc/{pid}/root{a}")), info(a)) } else { (-1, None) };
+    let _ = fs::write(&go, "");
+    let mut st = -1;
+    if pid > 0 { unsafe { waitpid(pid, &mut st, 0); } }
+    t.check("mo_umount_other_ns", r.0 == 22 && r.1.is_none() && st == 0, (r, st));
+    for p in [&up, &go] { let _ = fs::remove_file(p); }
+}
+
 /// A directory somebody stands in is busy in the mount it is on, not in one that was made over it later. `args`: what to mount on `at`.
 fn cwd_below(at: &str, args: &[&str]) -> [i32; 4] {
     let cd = |p: &str| std::env::set_current_dir(p).map_or_else(errno_of, |_| 0);
@@ -2213,6 +2320,7 @@ fn main() {
     covered_dirs(&mut t);
     bind_identity(&mut t);
     cwd_held(&mut t);
+    umount_names(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
     f2fs_again(&mut t);
