@@ -232,9 +232,11 @@ fn ro_with_writer(a: &str, b: &str) -> i32 {
 
 /// `remount,bind,ro` at the mount point of a file system: that mount is read-only, a bind mount of it is not.
 fn own_ro(t: &mut T) {
-    let (a, b, l, u, w) = (d("a"), d("b"), d("l"), d("u"), d("w"));
-    let r = mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={w}"), "overlay", &a]);
-    if r.0 != 0 { println!("mo_own_ro: SKIP ({})", r.1.trim()); return; }
+    // (The layers are on a disk: a file that a layer in the kernel's own /tmp has cannot be mapped shared.)
+    let (a, b, base) = (d("a"), d("b"), "/home/mo-own-ro");
+    for x in ["l", "u", "w"] { let _ = fs::create_dir_all(format!("{base}/{x}")); }
+    let r = mnt(&["-t", "overlay", "-o", &format!("lowerdir={base}/l,upperdir={base}/u,workdir={base}/w"), "overlay", &a]);
+    if r.0 != 0 { println!("mo_own_ro: SKIP ({})", r.1.trim()); let _ = fs::remove_dir_all(base); return; }
     let r = mnt(&["-o", "bind", &a, &b]);
     let _ = fs::write(format!("{a}/x"), "x");
     let q = remount_bind(&a, 1);
@@ -259,6 +261,43 @@ fn own_ro(t: &mut T) {
     t.check("mo_bind_ro_writer_ebusy", r == (0, 0), r);
     um(&b);
     um(&a);
+    let _ = fs::remove_dir_all(base);
+}
+
+/// The flags that count for a file are those of the mount it is on, also when a relative link leads out of a bind mount into the
+/// file system that the bind mount is made of.
+fn left_mount(t: &mut T) {
+    let (l, u, w) = (d("l"), d("u"), d("w"));
+    for kind in ["tmpfs", "overlay", "disk"] {
+        let a = if kind == "disk" { "/home/mo-left".to_string() } else { d("a") };
+        let n = |x: &str| format!("mo_left_{kind}_{x}");
+        let r = match kind {
+            "tmpfs" => mnt(&["-t", "tmpfs", "none", &a]),
+            "overlay" => mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={w}"), "overlay", &a]),
+            _ => { let _ = fs::create_dir_all(&a); mnt(&["-o", "bind", &a, &a]) }
+        };
+        if r.0 != 0 { println!("mo_left_{kind}: SKIP ({})", r.1.trim()); continue; }
+        let (s, m) = (format!("{a}/s"), format!("{a}/m"));
+        for x in [&s, &m, &format!("{a}/free")] { let _ = fs::create_dir(x); }
+        for (to, at) in [("../free", format!("{s}/out")), ("../near", format!("{s}/far")), ("free", format!("{a}/near"))] { let _ = std::os::unix::fs::symlink(to, at); }
+        let r = mnt(&["-o", "bind", &s, &m]);
+        t.check(&n("mount"), r.0 == 0, r);
+        let put = |f: &str| { let p = format!("{m}/{f}"); let e = fs::write(&p, "x").err().map_or(0, errno_of); let _ = fs::remove_file(&p); e };
+        let see = || [put("x"), put("out/x"), put("far/x")];
+        let r = (remount_bind(&a, 1), see(), remount_bind(&a, 0));
+        t.check(&n("outer_ro"), r == (0, [0, 30, 30], 0), r);
+        let r = (remount_bind(&m, 1), see(), remount_bind(&m, 0));
+        t.check(&n("inner_ro"), r == (0, [30, 0, 0], 0), r);
+        let r = (remount_bind(&a, 256), see(), remount_bind(&a, 0));
+        t.check(&n("outer_nosymfollow"), r == (0, [0, 0, 40], 0), r);
+        let r = see();
+        t.check(&n("free"), r == [0; 3], r);
+        um(&m);
+        for x in ["s", "m", "free"] { let _ = fs::remove_dir_all(format!("{a}/{x}")); }
+        let _ = fs::remove_file(format!("{a}/near"));
+        um(&a);
+        if kind == "disk" { let _ = fs::remove_dir(&a); }
+    }
 }
 
 /// `mountopt fresh SOURCE DIR TYPE LINK`: a read-only mount made with noatime and nosymfollow shows both, and following LINK on it
@@ -1333,15 +1372,40 @@ fn over_bind(t: &mut T) {
     let r = mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={w}"), "overlay", &b]);
     if r.0 != 0 { println!("mo_over_bind: SKIP ({})", r.1.trim()); um(&b); return; }
     let put = |dir: &str| fs::write(format!("{dir}/mo-over"), "").err().map_or(0, errno_of);
+    let (dir, file) = (fs::File::open(&b).unwrap(), { let _ = put(&b); fs::File::open(format!("{b}/mo-over")).unwrap() });
+    // The names below its descriptors: a new file, and one opened again for writing.
+    let by = || (ofile(&dir, "mo-by", 0o101).err().unwrap_or(0), ofile(&dir, &format!("/proc/self/fd/{}", file.as_raw_fd()), 1).err().unwrap_or(0));
     let q = remount_bind(&b, 1);
+    let r = by();
+    t.check("mo_over_bind_remount_fd", q == 0 && r == (30, 30), (q, r));
     t.check("mo_over_bind_remount", q == 0 && put(&b) == 30, (q, put(&b)));
     let q = remount_bind(&b, 0);
+    let r = by();
+    t.check("mo_over_bind_remount_back_fd", r == (0, 0), r);
+    drop((dir, file));
+    let _ = fs::remove_file(format!("{b}/mo-by"));
     t.check("mo_over_bind_remount_back", q == 0 && put(&b) == 0, (q, put(&b)));
+    // A file open for writing keeps it writable; the other flags count for what is on top too.
+    let f = fs::File::create(format!("{b}/mo-over"));
+    let r = (remount_bind(&b, 1), errno_of(std::io::Error::last_os_error()), put(&b));
+    t.check("mo_over_bind_busy", f.is_ok() && r == (-1, 16, 0), r);
+    drop(f);
+    let _ = std::os::unix::fs::symlink("mo-over", format!("{b}/mo-link"));
+    let made = unsafe { mknod(cs(&format!("{b}/mo-dev")).as_ptr(), 0o020666, 0x103) };
+    let open = |n: &str| fs::File::open(format!("{b}/{n}")).err().map_or(0, errno_of);
+    let r = (made, open("mo-link"), open("mo-dev"), remount_bind(&b, 256 | 4), open("mo-link"), open("mo-dev"), remount_bind(&b, 0), open("mo-link"), open("mo-dev"));
+    t.check("mo_over_bind_flags", r == (0, 0, 0, 0, 40, 13, 0, 0, 0), r);
+    for f in ["mo-link", "mo-dev"] { let _ = fs::remove_file(format!("{b}/{f}")); }
     let e = um_err(&b);
     let _ = fs::write(format!("{a}/mo-below"), "");
     t.check("mo_over_bind_umount", e == 0 && fs::metadata(format!("{b}/mo-below")).is_ok() && put(&b) == 0, (e, put(&b)));
     t.check("mo_over_bind_umount_both", um_err(&b) == 0 && fs::metadata(format!("{b}/mo-below")).is_err(), info(&b));
     for f in ["mo-over", "mo-below"] { let _ = fs::remove_file(format!("{a}/{f}")); }
+    // And the flags of what is covered do not count.
+    let r = (mnt(&["-o", "bind", &a, &b]).0, remount_bind(&b, 1), mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={w}"), "overlay", &b]).0, put(&b));
+    um(&b);
+    t.check("mo_over_bind_covered_ro", r == (0, 0, 0, 0) && put(&b) == 30, (r, put(&b)));
+    um(&b);
     let _ = fs::remove_file(format!("{u}/mo-over"));
 }
 
@@ -2016,6 +2080,7 @@ fn main() {
     binds(&mut t);
     nested(&mut t);
     own_ro(&mut t);
+    left_mount(&mut t);
     busy(&mut t);
     nosymfollow(&mut t);
     nosymfollow_second(&mut t);

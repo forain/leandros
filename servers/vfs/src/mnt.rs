@@ -2132,6 +2132,29 @@ pub fn mount_at(p: &[u8]) -> Option<(u32, u8)> {
     best.map(|b| (b.1, b.2 & CARRIED))
 }
 
+/// Is something mounted on the name `path`, a backing path without links in its directory, by whatever name the directory was
+/// reached? What a rename or rmdir of the name asks (Linux `is_local_mountpoint`).
+pub fn mounted_on(path: &[u8]) -> bool {
+    let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+    if !any() || !NAMES.may_have(name) { return false; }
+    let own = crate::own_path(path);
+    let ends = |p: &[u8]| p.len() > name.len() && p.ends_with(name) && p[p.len() - name.len() - 1] == b'/';
+    let mut n = 0usize;
+    loop {
+        // One at a time: `translate` takes the locks.
+        let mut left = n;
+        let mut nth = |p: &[u8]| ends(p) && { left = left.wrapping_sub(1); left == usize::MAX };
+        let found = ALIASES.lock().iter().find(|a| nth(&a.mountpoint)).map(|a| (a.mountpoint.clone(), a.made));
+        let Some((mp, at)) = found.or_else(|| SELF_BINDS.lock().iter().find(|m| nth(&m.0)).map(|m| (m.0.clone(), m.4))) else { return false };
+        n += 1;
+        let dir = crate::ns0_parent(&mp);
+        // Covered, with the directory it is in, by a later mount.
+        if mount_at(dir).is_some_and(|m| made(m.0) > at) { continue; }
+        let dir = translate(dir).unwrap_or_else(|| dir.to_vec());
+        if *crate::own_path(&crate::path_join(&dir, name)) == *own { return true; }
+    }
+}
+
 /// Is there a mount in namespace 0 that a symbolic link could lead to?
 pub fn any() -> bool { ACTIVE.load(Ordering::Acquire) != 0 || SELF_N.load(Ordering::Acquire) != 0 }
 /// Is `id` a mount that shows its source at another place?
@@ -2403,6 +2426,10 @@ pub fn id_at(mountpoint: &[u8]) -> Option<u32> {
 /// File systems mounted on top of an alias or bind mount, `(id of the alias, MountEntry::made)`. The table of file systems has
 /// them under the source's path, where the name of the mount point leads; which of the two mounts is on top it cannot tell.
 static OVER: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+/// The length of `OVER`, for a look without the lock.
+static OVER_N: AtomicUsize = AtomicUsize::new(0);
+/// Take the entries out of `OVER` that `keep` does not want.
+fn over_keep(keep: impl Fn(&(u32, u64)) -> bool) { let mut t = OVER.lock(); t.retain(keep); OVER_N.store(t.len(), Ordering::Release); }
 
 /// The place in `OVER` for a file system that is about to be mounted on the mount `id`. Taken before that, because a mount that is
 /// made cannot fail for want of memory. Dropped without [`Over::made`], it is free again.
@@ -2416,10 +2443,10 @@ pub fn over(id: u32) -> Result<Over, i32> {
     let mut i = 0;
     while let Some(e) = { let t = OVER.lock(); t.get(i).copied() } {
         if e.1 & OVER_NOT_YET != 0 || is_live(e.0) && crate::mounts().any(|m| m.made == e.1) { i += 1; continue; }
-        OVER.lock().retain(|x| *x != e);
+        over_keep(|x| *x != e);
     }
     let o = Over { id, made: OVER_NOT_YET | NEXT.fetch_add(1, Ordering::Relaxed) };
-    lock_room(&OVER, 1)?.push((o.id, o.made));
+    { let mut t = lock_room(&OVER, 1)?; t.push((o.id, o.made)); OVER_N.store(t.len(), Ordering::Release); }
     Ok(o)
 }
 impl Over {
@@ -2428,9 +2455,14 @@ impl Over {
         let mut t = OVER.lock();
         if let Some(e) = t.iter_mut().find(|e| **e == (self.id, self.made)) { e.1 = made; }
         drop(t); // the drop of `self` takes the lock
+        fscore::vfast::bump();
     }
 }
-impl Drop for Over { fn drop(&mut self) { OVER.lock().retain(|e| *e != (self.id, self.made)); } }
+impl Drop for Over { fn drop(&mut self) { over_keep(|e| *e != (self.id, self.made)); } }
+/// Does the file system mounted at time `made` stand on the alias or bind mount `id`? None: nothing does.
+pub fn stands_on(id: u32, made: Option<u64>) -> bool {
+    OVER_N.load(Ordering::Acquire) != 0 && OVER.lock().iter().any(|e| e.0 == id && made.is_none_or(|m| e.1 == m))
+}
 /// Does the file system mounted at time `made` stand on the alias or bind mount at `mountpoint`?
 pub fn is_over(mountpoint: &[u8], made: u64) -> bool { id_at(mountpoint).is_some_and(|id| OVER.lock().contains(&(id, made))) }
 
@@ -2554,7 +2586,7 @@ pub fn translate_plain(path: &[u8]) -> Option<(Option<Vec<u8>>, Option<u32>)> {
     if ACTIVE.load(Ordering::Acquire) == 0 { return Some((None, None)); }
     let t = ALIASES.lock();
     let id = match t.iter().filter(|a| under(path, &a.mountpoint)).max_by_key(|a| a.mountpoint.len()) {
-        Some(a) => { if a.flags & CARRIED != 0 { return None; } Some(a.gen) }
+        Some(a) => { if a.flags & CARRIED != 0 || stands_on(a.gen, None) { return None; } Some(a.gen) }
         None => None,
     };
     let mut cur: Option<Vec<u8>> = None;

@@ -8170,7 +8170,9 @@ fn held_mount(p: &ExecProbe, kp: &KPath) -> (bool, bool) {
     let nosuid = nosuid || own & vfs::mnt::MNT_NOSUID != 0;
     // A bind or alias mount of namespace 0 decides about noexec alone, a further mount of a volume about nosuid too: what the
     // flags of the volume say is its first mount's.
-    match kp.mnt0.filter(|m| rec.is_none() && open_host_path(p.key, p.fd).map_or(false, |h| vfs::alias::holds_landed(m.0, kp.bytes(), &h))) {
+    // (What the open recorded of such a mount is in `own`.)
+    let on = rec.filter(|m| m.0 == u16::MAX && vfs::alias::is_gen(m.1)).map(|m| (m.1, own));
+    match on.or_else(|| kp.mnt0.filter(|m| rec.is_none() && open_host_path(p.key, p.fd).map_or(false, |h| vfs::alias::holds_landed(m.0, kp.bytes(), &h)))) {
         Some((id, fl)) => (fl & vfs::mnt::MNT_NOEXEC != 0,
             !vfs::alias::suid_volume(id) && (nosuid || vfs::alias::is_gen(id) && !vfs::alias::honours_suid(id))),
         None => (noexec || own & vfs::mnt::MNT_NOEXEC != 0, nosuid),
@@ -11859,7 +11861,15 @@ fn pack_create_mode(mode: usize) -> u64 {
 /// pointer silently started getting `-EFAULT`.
 fn open_kernel_path(path: &str, flags: usize, mode: usize) -> isize {
     if path.len() >= HOST_PATH_MAX { return -36; } // ENAMETOOLONG
-    let kp = KPath::resolved(path.as_bytes());
+    let mut kp = KPath::resolved(path.as_bytes());
+    // The caller's path may be noted with a mount of namespace 0, which says where its links lead: the copy has the same note.
+    if sched::current_mntns() == 0 {
+        let pid = current_pid();
+        if let Some(cx) = vfs::mnt::callctx_of_path(pid, path.as_bytes()).filter(|c| c.out.is_none() && c.hidden_flags.is_some() && vfs::alias::is_gen(c.mnt_id)) {
+            vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), via: None, ..cx });
+            kp.ctx_pid = pid;
+        }
+    }
     vfs_open_resolved(kp.ptr(), flags, mode)
 }
 
@@ -13053,7 +13063,10 @@ fn do_mount(
         // The same on the mount point of a file system: read-only is then a matter of this mount.
         if flags & 4096 != 0 {
             let Some(e) = vfs::top_mount_at(t) else { return -22 };
-            let writers = || vfs::ofd::writer_on_first(e.port) || mapped_for_write(|m| m.via == MapVia { mnt: (0, 0), port: e.port });
+            // Opened by the name of the bind or alias mount that this one stands on, or by its own.
+            let on = vfs::alias::id_at(alias_mp).map_or((0, 0), |id| (u16::MAX, id));
+            let writers = || vfs::ofd::writer_on_first(e.port) || on.1 != 0 && vfs::ofd::writer_on(e.port, on.1)
+                || mapped_for_write(|m| m.via.port == e.port && (m.via.mnt == (0, 0) || m.via.mnt == on));
             if flags & MS_RDONLY != 0 && !e.mnt_ro && !mount_to_ro(&writers, &|ro| vfs::set_mount_ro(e.port, ro)) { return -16; }
             vfs::set_mount_flags(e.port, vfs::MountFlags::from_ms(flags));
             vfs::set_mount_atime(e.port, flags, true);
@@ -17739,7 +17752,7 @@ impl KPath {
             let p = at.as_deref().unwrap_or(&ns);
             let t = vfs::alias::translate(p);
             !vfs::mnt::proc_link(t.as_deref().unwrap_or(p)) && vfs::alias::holds(m.0, walked.as_deref().unwrap_or(&ns))
-        });
+        }).map(|(id, fl)| (id, vfs::flags_on(id, walked.as_deref().unwrap_or(&ns), fl)));
         let mut kp = match walked { Some(b) => {
             if b.len() >= HOST_PATH_MAX || ns.len() >= HOST_PATH_MAX { return Err(-36); }
             let mut kp = KPath::raw(&b);
@@ -17802,7 +17815,7 @@ impl KPath {
         let Some(mut m) = m else { return };
         if m.0 == u16::MAX && vfs::alias::is_gen(m.1) && sched::current_mntns() == 0 {
             if vfs::alias::holds(m.1, self.bytes()) {
-                let fl = vfs::mnt_rec_flags(m);
+                let fl = vfs::flags_on(m.1, self.bytes(), vfs::mnt_rec_flags(m));
                 (self.via, self.mnt0, self.ctx_pid) = (Some(m), Some((m.1, fl)), current_pid());
                 vfs::mnt::callctx_set(self.ctx_pid, vfs::mnt::CallCtx { ptr: self.ptr(), ns_path: Vec::new(), mnt_id: m.1, hidden_flags: Some(fl), ns: None, via: None, out: None, parked: false });
                 return;

@@ -611,6 +611,9 @@ pub fn writer_on_first(port: u32) -> bool {
     any_open(|e| e.wport == port && (e.mnt == 0 || (e.mns == u16::MAX && !crate::mnt::ns0::is_gen(e.mnt) && e.mnt != crate::MNT_GONE.1)))
 }
 
+/// The same for a file of the file system on `port` that was opened through the bind or alias mount `mnt` of ns-0 below it.
+pub fn writer_on(port: u32, mnt: u32) -> bool { any_open(|e| e.wport == port && e.mns == u16::MAX && e.mnt == mnt) }
+
 /// Does `f` hold for an open description? The table can hold a million slots, so one block of slots is locked at a time.
 fn any_open(f: impl Fn(&Slot) -> bool) -> bool {
     OFDS.iter().any(|s| (0..SHARD_BLOCKS).any(|b| s.0.lock().b[b].as_ref().map_or(false, |v| v.iter().any(|e| e.refs != 0 && f(e)))))
