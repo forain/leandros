@@ -80,6 +80,25 @@ def verdict(name, out, need):
     return ok
 
 
+def cpu_seconds(pid):
+    """CPU time process `pid` of this host has used, or None. macOS has no /proc: its ps gives [hh:]mm:ss.cc."""
+    if os.path.exists("/proc/self/stat"):
+        try:
+            f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+        except OSError:
+            return None
+        return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+    return ps_seconds(subprocess.run(["ps", "-o", "time=", "-p", str(pid)], capture_output=True, text=True).stdout.strip())
+
+
+def ps_seconds(t):
+    if not t: return None
+    days, t = t.split("-") if "-" in t else (0, t)
+    s = 0.0
+    for p in t.split(":"): s = s * 60 + float(p)
+    return int(days) * 86400 + s
+
+
 def has_redir(arch):
     import driver
     try:
@@ -92,7 +111,7 @@ def has_redir(arch):
 def run(arch, which, run_id):
     import driver
     stick = os.path.join(REPO, f"usbfs-stick-{run_id}.img"); make_stick(stick)
-    extra = ("-device qemu-xhci,id=xhs "
+    extra = ("-device qemu-xhci,id=xhs,p2=5 "  # port 5 has no SuperSpeed half, see usbaltdev.qemu_args
              f"-drive if=none,id=stk,format=raw,file={stick} -device usb-storage,bus=xhs.0,drive=stk,id=stick0 "
              "")
     alt = which in ("altset", "all") and has_redir(arch)
@@ -103,7 +122,7 @@ def run(arch, which, run_id):
     if alt:
         path = os.path.join(sockdir.name, "s")
         listener = usbaltdev.serve(path)
-        extra += usbaltdev.qemu_args(path, "xhs.0")
+        extra += usbaltdev.qemu_args(path, "xhs.0", 5)
     env = boot(arch, dict(os.environ), extra)
     if env is None: return False
     ok = True
@@ -137,11 +156,10 @@ def run(arch, which, run_id):
             while time.time() - t0 < 15 and "KBD_DONE" not in sh("cat /tmp/kbd.out", 20): time.sleep(1)
             ok &= verdict("kbd", sh("cat /tmp/kbd.out", 20), [r"KBD_DONE fails=0"])
         if which in ("module", "all"):
+            mod = True
             def qcpu():
                 pid = driver._qemu_pid()
-                if pid is None: return None
-                f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
-                return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+                return None if pid is None else cpu_seconds(pid)
             def window(sec):
                 c0, t0 = qcpu(), time.time(); time.sleep(sec)
                 c1, t1 = qcpu(), time.time()
@@ -153,20 +171,20 @@ def run(arch, which, run_id):
             busy = window(5)
             print(f"host CPU of the QEMU process: idle {base} cores, with a pending IN URB {busy} cores")
             if base is not None and busy is not None and busy > base + 0.15:
-                ok = False; print("FAIL: an idle pending IN URB costs more than 0.15 core")
+                mod = False; print("FAIL: an idle pending IN URB costs more than 0.15 core")
             o = sh("kmodctl rmmod usbfs; echo RM1=$?", 30)
             print(o.strip()[-120:])
-            if "RM1=0" in o: ok = False; print("FAIL: rmmod usbfs must be refused (EBUSY) while a node is open with a URB pending")
+            if "RM1=0" in o: mod = False; print("FAIL: rmmod usbfs must be refused (EBUSY) while a node is open with a URB pending")
             sh("kill $(cat /tmp/hold.pid); sleep 2; true", 30)
             o = sh("kmodctl rmmod usbfs; echo RM2=$?", 30)
             print(o.strip()[-120:])
-            if "RM2=0" not in o: ok = False; print("FAIL: rmmod usbfs must succeed after the node closed")
+            if "RM2=0" not in o: mod = False; print("FAIL: rmmod usbfs must succeed after the node closed")
             o = sh("dmesg | grep -a -i 'workers still live\\|panic\\|oops\\|zombie' | tail -5; echo END", 30)
-            if re.search(r"still live|panic|oops|zombie", "\n".join(l for l in o.splitlines() if "grep" not in l and "brush" not in l)): ok = False; print("FAIL: dmesg after unload:\n" + o)
+            if re.search(r"still live|panic|oops|zombie", "\n".join(l for l in o.splitlines() if "grep" not in l and "brush" not in l)): mod = False; print("FAIL: dmesg after unload:\n" + o)
             sh("kmodctl load usbfs", 30); time.sleep(3)
             n3, _ = nodes()
-            if kb not in n3 or st not in n3: ok = False; print("FAIL: reloaded usbfs did not claim the devices again", n3)
-            print("module: " + ("PASS" if ok else "FAIL"))
+            if kb not in n3 or st not in n3: mod = False; print("FAIL: reloaded usbfs did not claim the devices again", n3)
+            print("module: " + ("PASS" if mod else "FAIL")); ok &= mod
         if which in ("unplug", "all"):
             sh(f"sh -c 'usbfstest unplug {kb} > /tmp/unplug.out 2>&1 &' ; true", 20)
             t0 = time.time()
