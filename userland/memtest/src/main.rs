@@ -87,6 +87,12 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
             if !test_munmap_frees_page_tables() { f += 1; }
             return f;
         }
+        // `memtest forkrestart`: only the forks whose copy is begun anew; asked for by name it needs the kernel's help.
+        if cstr_eq(a, b"forkrestart") {
+            if fork_redo(b"0") { return if test_fork_restart() { 0 } else { 1 }; }
+            report_why(b"fork_restart\0", false, b"no site forkredo in /proc/sys/vm/failnth (mm.failinj=1)\0");
+            return 1;
+        }
         // `memtest tmpgrow`: only the grown maps of tmpfs objects.
         if cstr_eq(a, b"tmpgrow") {
             let mut f = 0;
@@ -180,6 +186,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_mincore_hole_huge_munmap() { failures += 1; }
     if !test_range_calls() { failures += 1; }
     if !test_range_moves() { failures += 1; }
+    if !test_fork_restart() { failures += 1; }
     if !test_big_private_file_map() { failures += 1; }
     if !test_private_tmpfs_fragmented() { failures += 1; }
     if !test_private_tmpfs_ops() { failures += 1; }
@@ -5419,6 +5426,110 @@ unsafe fn range_moves() -> bool {
     for r in readers { if r > 0 { syscall2(nr::KILL, r as usize, 9); wait_status(r); } }
     munmap(p as _, N * PAGE);
     if wall as isize != -1 { munmap(wall, PAGE); }
+    report_why(name, why.len() < 2, why)
+}
+
+/// Write `n` for the site `forkredo` (fork begins its copy anew); false when the kernel was not booted with mm.failinj=1.
+unsafe fn fork_redo(n: &[u8]) -> bool {
+    let fd = open(b"/proc/sys/vm/failnth\0".as_ptr(), 1, 0);
+    if fd < 0 { return false; }
+    let mut b = [0u8; 24];
+    b[..n.len()].copy_from_slice(n);
+    b[n.len()..n.len() + 9].copy_from_slice(b" forkredo");
+    let ok = write(fd, b.as_ptr(), n.len() + 9) > 0;
+    close(fd);
+    ok
+}
+
+/// How often a site of /proc/sys/vm/failnth has fired, all sites together (every number but the first).
+unsafe fn failnth_fired() -> usize {
+    let mut b = [0u8; 512];
+    let n = slurp(b"/proc/sys/vm/failnth\0", &mut b);
+    b[..n].split(|c| c.is_ascii_whitespace()).filter(|w| !w.is_empty()).skip(1).filter_map(parse_num).sum()
+}
+
+/// Forks whose copy of the address space is begun anew, while other processes take, fill and give back free pages: each child must
+/// run on the page table that was finished, not on one given up before. With mm.failinj=1 every fork begins anew three times;
+/// without it only when the reader of /proc comes between two parts of a copy.
+unsafe fn test_fork_restart() -> bool {
+    let ok = bounded_isolated(b"fork_restart\0", fork_restart, 90);
+    fork_redo(b"0"); // also when the case was killed
+    ok
+}
+
+unsafe fn fork_restart() -> bool {
+    let name = b"fork_restart\0";
+    const RW: i32 = PROT_READ | PROT_WRITE;
+    const ANON: i32 = MAP_PRIVATE | MAP_ANONYMOUS;
+    const N: usize = 6000; // three parts of a copy (2048 pages each)
+    const ROUNDS: usize = 40;
+    own_group();
+    let me = getpid() as usize;
+    let mut helpers = [0i32; 4];
+    step(b"start of the helpers\0");
+    for (k, h) in helpers.iter_mut().enumerate() {
+        *h = fork();
+        if *h != 0 { continue; }
+        if k == 0 {
+            let (mut path, mut n) = ([0u8; 32], 6);
+            path[..6].copy_from_slice(b"/proc/");
+            let mut digits = [0u8; 16];
+            let d = fmt_num(me, &mut digits);
+            path[n..n + d].copy_from_slice(&digits[..d]);
+            n += d;
+            path[n..n + 7].copy_from_slice(b"/smaps\0");
+            let mut buf = [0u8; 4096];
+            loop { if slurp(&path, &mut buf) == 0 { exit(0); } }
+        }
+        loop {
+            let m = mmap(core::ptr::null_mut(), 256 * PAGE, RW, ANON, -1, 0) as *mut u8;
+            if m as isize == -1 { usleep(1000); continue; }
+            for i in 0..256 { core::ptr::write_bytes(m.add(i * PAGE), 0xff, PAGE); }
+            munmap(m as _, 256 * PAGE);
+        }
+    }
+    let p = mmap(core::ptr::null_mut(), N * PAGE, RW, ANON, -1, 0) as *mut u32;
+    if p as isize == -1 { for h in helpers { if h > 0 { syscall2(nr::KILL, h as usize, 9); wait_status(h); } } return report_why(name, false, b"no memory\0"); }
+    let at = |i: usize| p.add(i * PAGE / 4 + i % 1000);
+    let word = |round: usize, i: usize| (round * 100_000 + i + 1) as u32;
+    let filled = |round: usize| (0..N).all(|i| core::ptr::read_volatile(at(i)) == word(round, i));
+    let mut why: &[u8] = b"\0";
+    let fired = failnth_fired();
+    let forced = fork_redo(b"1+");
+    let t0 = now_ns();
+    let mut rounds = 0;
+    while rounds < ROUNDS && (rounds < 5 || now_ns() - t0 < 30_000_000_000) {
+        step(b"fork\0");
+        for i in 0..N { core::ptr::write_volatile(at(i), word(rounds, i)); }
+        let pid = fork();
+        if pid == 0 {
+            if !filled(rounds) { exit(1); }
+            for i in 0..N { core::ptr::write_volatile(at(i), word(ROUNDS, i)); }
+            exit(if filled(ROUNDS) { 7 } else { 2 });
+        }
+        if pid < 0 { why = b"no fork\0"; break; }
+        rounds += 1;
+        step(b"the child of a fork begun anew\0");
+        // A child on a wrong page table can also fault for ever.
+        let (mut st, t) = (-1i32, now_ns());
+        let ended = loop {
+            if syscall4(nr::WAIT4, pid as usize, &mut st as *mut i32 as usize, 1, 0) as isize == pid as isize { break true; }
+            if now_ns() - t > 15_000_000_000 { break false; }
+            usleep(500);
+        };
+        if !ended { syscall2(nr::KILL, pid as usize, 9); why = b"a child never came to its end\0"; break; }
+        if st & 0x7f != 0 { why = b"a child was ended by a signal\0"; break; }
+        if st != 7 << 8 { why = b"a child found wrong memory\0"; break; }
+        if !filled(rounds - 1) { why = b"wrong memory in the parent\0"; break; }
+    }
+    step(b"end of the helpers\0");
+    fork_redo(b"0");
+    let again = failnth_fired().saturating_sub(fired);
+    for h in helpers { if h > 0 { syscall2(nr::KILL, h as usize, 9); wait_status(h); } else { why = b"no fork\0"; } }
+    munmap(p as _, N * PAGE);
+    say_kb(b"  forks=", rounds); say_kb(b" forced_restarts=", again);
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    if why.len() < 2 && forced && again < 3 * rounds { why = b"the copies were not begun anew\0"; }
     report_why(name, why.len() < 2, why)
 }
 

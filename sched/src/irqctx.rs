@@ -209,6 +209,9 @@ static LAST_TRIP: AtomicUsize = AtomicUsize::new(0);
 /// Select what a detected sleep in atomic context does (see the module docs).
 pub fn set_atomic_sleep_mode(m: u32) { ATOMIC_SLEEP_MODE.store(m, Ordering::Relaxed); }
 
+/// A test boot (`ksync.atomic_sleep=strict`): what a normal boot logs and survives may panic here.
+pub fn strict_boot() -> bool { ATOMIC_SLEEP_MODE.load(Ordering::Relaxed) == ATOMIC_SLEEP_STRICT }
+
 /// Detections seen while in [`ATOMIC_SLEEP_COUNT`] mode.
 pub fn atomic_sleep_trips() -> u32 { TRIPS.load(Ordering::Relaxed) }
 
