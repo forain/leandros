@@ -1066,7 +1066,15 @@ unsafe fn ph_regs() -> bool {
     if ioctl(x.vcpu, KVM_GET_MP_STATE, &mut mp as *mut u32) != 0 { return fail(n, b"GET_MP_STATE errno", errno() as u64); }
     let khz = ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize);
     if khz < 100_000 { return fail(n, b"GET_TSC_KHZ", khz as u64); }
-    if ioctl(x.vcpu, KVM_SET_TSC_KHZ, 5usize) != -1 { return fail(n, b"SET_TSC_KHZ(5) must be refused", 0); }
+    // As on Linux: with scaling every rate is good whose ratio to the host's the CPU can hold (more than 0, less than 256).
+    let scaling = ioctl(kvm, KVM_CHECK_EXTENSION, KVM_CAP_TSC_CONTROL) == 1;
+    let rc = ioctl(x.vcpu, KVM_SET_TSC_KHZ, 5usize);
+    if scaling {
+        if rc != 0 { return fail(n, b"SET_TSC_KHZ(5) with TSC scaling errno", errno() as u64); }
+        if ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize) != 5 { return fail(n, b"GET_TSC_KHZ after SET_TSC_KHZ(5)", 0); }
+    } else if rc != -1 || errno() != EINVAL_ { return fail(n, b"SET_TSC_KHZ(5) without TSC scaling (want EINVAL)", errno() as u64); }
+    if ioctl(x.vcpu, KVM_SET_TSC_KHZ, u32::MAX as usize) != -1 || errno() != EINVAL_ { return fail(n, b"SET_TSC_KHZ(2^32 - 1) (want EINVAL)", errno() as u64); }
+    if ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize) != if scaling { 5 } else { khz } { return fail(n, b"a refused SET_TSC_KHZ changed the rate", 0); }
     if ioctl(x.vcpu, KVM_SET_TSC_KHZ, khz as usize) != 0 { return fail(n, b"SET_TSC_KHZ(host) errno", errno() as u64); }
     pass(n, b"GET/SET regs, sregs (CR4/EFER/segments exact), FPU, XCRS, MSRS, events, debugregs, mp_state, TSC kHz")
 }
