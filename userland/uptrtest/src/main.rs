@@ -406,9 +406,8 @@ unsafe fn op_misc(k: usize, how: usize) -> i32 {
             let (a, _z) = match socketpair(SOCK_STREAM) { Some(p) => p, None => return 91 };
             let mut al: u32 = 110;
             if sys!(nr::GETSOCKNAME, a, c, &mut al as *mut u32) != 0 { return 1; }
-            // An unnamed socket: the family word only (LeandrOS reports it
-            // zeroed), and addrlen 2.
-            if al != 2 || *(c as *const u16) != 0 { return 2; }
+            // An unnamed socket: the family word only, and addrlen 2.
+            if al != 2 || *(c as *const u16) as usize != AF_UNIX { return 2; }
         }
         // socketpair() writing sv[] into lazy memory.
         2 => {
