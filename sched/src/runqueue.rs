@@ -970,7 +970,7 @@ impl RunQueue {
         let Some(t) = self.get(idx) else { return };
         if t.exiting || t.sig_hint.load(Ordering::Relaxed) == 0 || !self.group_dying(t.tgid) { return; }
         // Writing the core file: only a SIGKILL ends its waits (`coredump`).
-        if self.find_pid(t.tgid).is_some_and(|l| crate::coredump::is_dumper(l, t.pid)) { return; }
+        if self.find_pid(t.tgid).is_some_and(|l| crate::coredump::is_dumper(l, t.pid)) && !crate::coredump::interrupted(self, t.tgid) { return; }
         let seen = &crate::slot::SCHED[idx].kill_seen;
         let n = seen.load(Ordering::Relaxed);
         if n >= KILL_WAKES { return; }

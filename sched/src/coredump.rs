@@ -2,8 +2,9 @@
 //! The file itself is written by the kernel crate (`syscall/coredump.rs`), through [`set_hook`].
 //!
 //! A dump is made by the thread that a fatal signal hit, in [`before_exit`], after it has claimed the end of its process and
-//! before it does anything about it. From the claim on no other thread of the process gets back to user mode (it parks, see
-//! `signal::deliver_pending_signals`), so once none of them is on a CPU the memory stands still, and the registers of each
+//! before it does anything about it. The hold that makes the claim also names it as the dumper ([`claimed`], `Task::core_by`): with
+//! `sched.killunwind=1` the others would end themselves from there on. From the claim on no other thread of the process gets back to user mode (it parks, see
+//! `signal::deliver_pending_signals`, or with `sched.killunwind=1` waits at the head of `exit`), so once none of them is on a CPU the memory stands still, and the registers of each
 //! are in the frame at the top of its kernel stack.
 //!
 //! A process that shares the memory without being a thread of this one (`CLONE_VM` alone, `vfork`) is not stopped, as on today's
@@ -92,16 +93,74 @@ pub(crate) fn interrupted(rq: &RunQueue, tgid: Pid) -> bool {
         || rq.thread_slots(tgid).any(|i| rq.get(i).is_some_and(|t| t.tgid == tgid && t.signal_pending & kill != 0))
 }
 
-/// A thread of a dying process, on its way out: it stays until the core file has its registers.
+/// Under RUN_QUEUE: does `pid`, which ends itself with its process (`killunwind`), have to stay until the core file has its
+/// registers (Linux `coredump_task_exit`)?
+#[inline]
+pub(crate) fn holds(rq: &RunQueue, tgid: Pid, pid: Pid) -> bool {
+    rq.find_pid(tgid).is_some_and(|l| l.core_by != 0 && l.core_by != pid && l.group_dying != 0)
+}
+
+/// Sleep while [`holds`] is true for the calling thread.
 #[cold]
-pub(crate) fn wait_if_dumping(tgid: Pid) {
+pub(crate) fn wait_while_held(tgid: Pid) {
     let me = crate::current_pid();
-    while RUN_QUEUE.lock().find_pid(tgid).is_some_and(|l| l.core_by != 0 && l.core_by != me) {
-        let deadline = crate::monotonic_ns().saturating_add(20_000_000);
-        crate::block_on_poll_prepare_masked(deadline, crate::POLL_MASK_TIMED_ONLY);
-        crate::block_on_poll_commit();
+    let tag = crate::PollTag::keyed(&[crate::poll_key(crate::poll_class::GROUP_EXIT, tgid)], 0);
+    while holds(&RUN_QUEUE.lock(), tgid, me) {
+        // The end of the dump wakes it.
+        crate::block_on_poll_prepare_tag(crate::monotonic_ns().saturating_add(1_000_000_000), &tag);
+        if holds(&RUN_QUEUE.lock(), tgid, me) { crate::block_on_poll_commit(); } else { crate::block_on_poll_cancel(); }
     }
 }
+
+/// Under RUN_QUEUE: may `pid` leave a core file when `signo` ends its process?
+fn wanted(rq: &RunQueue, pid: Pid, signo: u32) -> bool {
+    if signo == 0 || signo > 64 || signal::SIG_COREDUMP & 1 << (signo - 1) == 0 || HOOK.load(Ordering::Relaxed).is_null() { return false; }
+    let Some(t) = rq.find_pid(pid) else { return false };
+    let Some(l) = rq.find_pid(t.tgid) else { return false };
+    // What the process may not show to its own user does not go into a file of that user (Linux: suid_dumpable = 0).
+    !(t.kthread || t.exiting || t.address_space.is_none() && l.address_space.is_none())
+        && l.dumpable && l.rlimits[RLIMIT_CORE][0] >= MIN_LIMIT
+}
+
+/// `pid` has just claimed the end of its process because of `signo`, in this hold of RUN_QUEUE. If a core file may come, the
+/// others stay from here on, until [`before_exit`] or [`release`].
+pub(crate) fn claimed(rq: &mut RunQueue, pid: Pid, signo: u32) {
+    if !wanted(rq, pid, signo) { return; }
+    let Some(tgid) = rq.find_pid(pid).map(|t| t.tgid) else { return };
+    if let Some(l) = rq.find_pid_mut(tgid) { l.core_by = pid; }
+}
+
+/// Under RUN_QUEUE: a SIGKILL has been queued for `pid` or its process. If a core file is being written there, its writer has to
+/// look for the kill; the signal itself may have gone to another thread. True: it was asleep.
+pub(crate) fn wake_dumper(rq: &mut RunQueue, pid: Pid) -> bool {
+    let Some(tgid) = rq.find_pid(pid).map(|t| t.tgid) else { return false };
+    let by = rq.find_pid(tgid).map_or(0, |l| l.core_by);
+    if by == 0 { return false; }
+    let Some(t) = rq.find_pid_mut(by).filter(|t| t.state == TaskState::Blocked) else { return false };
+    t.set_state(TaskState::Ready);
+    true
+}
+
+/// The calling thread writes no core file (any more): the others may go. `done`: there is a file, by `signo`.
+fn finish(done: Option<u32>) {
+    let pid = crate::current_pid();
+    let tgid = {
+        let mut rq = RUN_QUEUE.lock();
+        let Some(tgid) = rq.find_pid(pid).map(|t| t.tgid) else { return };
+        if !rq.find_pid(tgid).is_some_and(|l| is_dumper(l, pid)) { return; }
+        if let Some(signo) = done {
+            for i in rq.thread_slots(tgid) {
+                if let Some(t) = rq.get_mut(i) { if t.tgid == tgid { t.term_signal = signo as u8 | DUMPED; } }
+            }
+        }
+        if let Some(l) = rq.find_pid_mut(tgid) { l.core_by = 0; }
+        tgid
+    };
+    if crate::killunwind::ever_on() { crate::wake_poll_key(crate::poll_key(crate::poll_class::GROUP_EXIT, tgid)); }
+}
+
+/// The calling thread ends its process now; nobody waits for a core file of it any more.
+pub(crate) fn release() { finish(None) }
 
 /// The current thread is about to end its process because of `signo`: write a core file first, if that signal, the process and
 /// its RLIMIT_CORE ask for one.
@@ -114,30 +173,24 @@ pub(crate) fn before_exit(signo: u32) {
     if pid == 0 { return; }
     // The file is made without a Landlock check, so a confined thread leaves none.
     if crate::landlock::confined() { return; }
-    let (limit, info) = {
-        let rq = RUN_QUEUE.lock();
+    let (tgid, limit, info) = {
+        let mut rq = RUN_QUEUE.lock();
+        let Some(tgid) = rq.find_pid(pid).map(|t| t.tgid) else { return };
+        // Claimed already as a rule, with the signal. Another thread's end of the process or `execve` makes no core file.
+        if !rq.find_pid(tgid).is_some_and(|l| is_dumper(l, pid)) {
+            if !wanted(&rq, pid, signo) { return; }
+            crate::claim_fatal_signal_locked(&mut rq, pid, signo);
+        }
+        let Some(l) = rq.find_pid(tgid).filter(|l| is_dumper(l, pid)) else { return };
+        let limit = l.rlimits[RLIMIT_CORE][0];
         let Some(t) = rq.find_pid(pid) else { return };
-        let Some(l) = rq.find_pid(t.tgid) else { return };
-        if t.kthread || t.exiting || t.address_space.is_none() && l.address_space.is_none() { return; }
-        // What the process may not show to its own user does not go into a file of that user (Linux: suid_dumpable = 0).
-        if !l.dumpable || l.rlimits[RLIMIT_CORE][0] < MIN_LIMIT { return; }
-        (l.rlimits[RLIMIT_CORE][0], t.signal_info[signo as usize - 1])
+        (tgid, limit, t.signal_info[signo as usize - 1])
     };
-    // Claimed already as a rule, with the signal. Another thread's end of the process or `execve` makes no core file.
-    let crate::GroupExitClaim::Owner { tgid } = crate::claim_group_exit(pid, Some((128 + signo as i32, signo))) else { return };
-    match RUN_QUEUE.lock().find_pid_mut(tgid) { Some(l) => l.core_by = pid, None => return }
     quiesce(tgid, pid);
     // SAFETY: only `set_hook` stores there.
     let write: Hook = unsafe { core::mem::transmute(hook) };
     let done = !signal::fatal_signal_pending() && write(signo, info, limit);
-    let mut rq = RUN_QUEUE.lock();
-    for i in rq.thread_slots(tgid) {
-        if let Some(t) = rq.get_mut(i) {
-            if t.tgid != tgid { continue; }
-            t.core_by = 0;
-            if done { t.term_signal = signo as u8 | DUMPED; }
-        }
-    }
+    finish(done.then_some(signo));
 }
 
 /// Until no other thread of `tgid` can run user code: each is asleep in the kernel, parked or gone.
@@ -184,12 +237,23 @@ pub fn threads() -> Option<Vec<Pid>> {
     }
 }
 
-/// Registers of `pid`, one of [`threads`]. None: it has gone or runs.
-pub fn thread_state(pid: Pid) -> Option<ThreadState> {
+/// Until when [`thread_state`] waits, for all threads of one file.
+pub fn state_deadline() -> u64 { crate::monotonic_ns().saturating_add(QUIESCE_NS) }
+
+/// Registers of `pid`, one of [`threads`]. One that is on a CPU just now, because a wait in the kernel ended, is waited for until
+/// `end`. None: it has gone or still runs.
+pub fn thread_state(pid: Pid, end: u64) -> Option<ThreadState> {
     let me = crate::current_pid();
     let tgid = crate::current_tgid();
-    let rq = RUN_QUEUE.lock();
-    let t = rq.find_pid(pid).filter(|t| t.tgid == tgid && t.kernel_stack != 0 && (pid == me || t.on_cpu().is_none()))?;
+    let rq = loop {
+        let rq = RUN_QUEUE.lock();
+        let t = rq.find_pid(pid).filter(|t| t.tgid == tgid && t.kernel_stack != 0 && t.state != TaskState::Zombie)?;
+        if pid == me || t.on_cpu().is_none() { break rq; }
+        drop(rq);
+        if crate::monotonic_ns() >= end || signal::fatal_signal_pending() { return None; }
+        crate::kthread::msleep(1);
+    };
+    let t = rq.find_pid(pid)?;
     // Both entry stubs build the frame there, for a system call as for a fault or an interrupt.
     let f = unsafe { &*((t.kernel_stack + KERNEL_STACK_SIZE - UserFrame::ON_STACK) as *const UserFrame) };
     let nr = if pid == me { crate::NO_SYSCALL } else { t.sc_saved_nr() };

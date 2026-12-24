@@ -471,7 +471,6 @@ pub(crate) fn park_for_group_exit() -> ! {
     loop {
         // The process was killed while this thread waited for an `execve` to take it.
         if super::RUN_QUEUE.lock().group_dying(super::current_tgid()) {
-            super::coredump::wait_if_dumping(super::current_tgid());
             super::exit(0);
         }
         let deadline = super::monotonic_ns().saturating_add(1_000_000_000);
@@ -488,10 +487,7 @@ fn leave_if_dying(pid: super::task::Pid) {
         let Some(tgid) = rq.find_pid(pid).map(|t| t.tgid) else { return };
         (rq.group_dying(tgid), rq.find_pid(tgid).map_or(0, |l| l.group_exit_owner))
     };
-    if dying {
-        super::coredump::wait_if_dumping(super::current_tgid());
-        super::exit(0);
-    }
+    if dying { super::exit(0); }
     if owner != 0 && owner != pid { park_for_group_exit(); }
 }
 
@@ -531,7 +527,6 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
         if rq.group_dying(tgid) {
             // Every thread ends by itself (`killunwind`), with the code and the signal of the group.
             drop(rq);
-            super::coredump::wait_if_dumping(tgid);
             super::exit(0);
         }
         if owner != 0 && owner != pid {

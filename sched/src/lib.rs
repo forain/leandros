@@ -2943,7 +2943,8 @@ pub(crate) fn deliver_thread_when(pid: Pid, signo: u32, info: task::SigInfo, ok:
         let mut rq = RUN_QUEUE.lock();
         let e = ok(&rq);
         if e != 0 { return e; }
-        let r = post_signal_thread(&mut rq, pid, signo, info);
+        let mut r = post_signal_thread(&mut rq, pid, signo, info);
+        if signo == signal::SIGKILL { r.1 |= coredump::wake_dumper(&mut rq, pid); }
         if r.1 { sync_flush(&mut rq); }
         killed = r.0 == 0 && begin_fatal(&mut rq, pid, signo, true);
         r
@@ -3476,7 +3477,8 @@ pub(crate) fn deliver_process_when(tgid: Pid, signo: u32, info: task::SigInfo, o
         let mut rq = RUN_QUEUE.lock();
         let e = ok(&rq);
         if e != 0 { return e; }
-        let r = post_signal_process(&mut rq, tgid, signo, info);
+        let mut r = post_signal_process(&mut rq, tgid, signo, info);
+        if signo == signal::SIGKILL { r.1 |= coredump::wake_dumper(&mut rq, tgid); }
         if r.1 { sync_flush(&mut rq); }
         killed = r.0 == 0 && begin_fatal(&mut rq, tgid, signo, false);
         r
@@ -10811,6 +10813,7 @@ pub fn exit_group(code: i32) -> ! {
 fn exit_group_as(code: i32, signo: u32) -> ! {
     let pid = current_pid();
     errtrace_exit(pid, code, signo, "group");
+    coredump::release();
     let tgid = match claim_group_exit(pid, Some((code, signo))) {
         GroupExitClaim::Owner { tgid } => tgid,
         GroupExitClaim::AlreadyDying => {
@@ -10902,8 +10905,11 @@ fn claim_group_exit(pid: Pid, end: Option<(i32, u32)>) -> GroupExitClaim {
 /// the group exit (an exec racing it loses its claim and dies), or the owner
 /// is a non-leader exec and the kill is recorded on it before the lock drops.
 pub(crate) fn claim_fatal_signal_locked(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32) {
-    if let GroupExitClaim::AlreadyDying = claim_group_exit_locked(rq, pid, Some((128 + signo as i32, signo))) {
-        forward_exit_to_owner_locked(rq, pid, 128 + signo as i32, signo);
+    // A process that something else has killed already leaves no core file.
+    let first = rq.find_pid(pid).map_or(false, |t| !rq.group_dying(t.tgid));
+    match claim_group_exit_locked(rq, pid, Some((128 + signo as i32, signo))) {
+        GroupExitClaim::AlreadyDying => forward_exit_to_owner_locked(rq, pid, 128 + signo as i32, signo),
+        GroupExitClaim::Owner { .. } => if first { coredump::claimed(rq, pid, signo) },
     }
 }
 
@@ -11596,6 +11602,12 @@ pub fn exit(code: i32) -> ! {
     let (tgid, last, code, dying_ns, woke, resumed) = {
         let mut rq = RUN_QUEUE.lock();
         let tgid = rq.find_pid(pid).map(|t| t.tgid).unwrap_or(pid);
+        // A sibling writes the process's core file, with the registers of this thread.
+        while coredump::holds(&rq, tgid, pid) {
+            drop(rq);
+            coredump::wait_while_held(tgid);
+            rq = RUN_QUEUE.lock();
+        }
         // The process ends as a whole and nobody loops over its threads: go on, with its exit code.
         let (dying, code) = rq.find_pid(tgid).filter(|l| l.group_dying != 0).map_or((0, code), |l| (l.group_dying, l.group_exit_code));
         let owner = rq.find_pid(tgid).map(|l| l.group_exit_owner).unwrap_or(0);

@@ -102,6 +102,7 @@ Options:
                              stackoverflow host:stackoverflowtest.py alone (ktest=stackoverflow: deliberate overflow must print the guard report; opt-in)
                              ktestwq  host:workqueuetest.py and, on x86_64, host:msrcalltest.py (ktest=workqueue, ktest=msrcall, a boot each; by hand)
                              epollracerep twenty times /bin/epolltest race in one boot (by hand)
+                             corerep  five times /bin/proctest core in one boot (by hand)
                              kmodkapi host:kmodkapitest.py alone (kernel ktest=kmodkapi module-API self test)
                              instsetup host:instsetuptest.py alone (installer-setup-test.sh on nvme: --user/--timezone/--keymap/--lock-root install, opt-in, slow)
                              rawwrite host:rawwritetest.py alone (raw block-node write MB/s floors, aligned + unaligned head/tail, extra virtio-blk + NVMe disk, data exact)
@@ -1536,6 +1537,8 @@ SUITES = {
     "ktestrep": ["host:ksynctest.py", "host:pinmemtest.py", "host:kvalowtest.py", "host:blkbatchtest.py"] * 8,
     # An epoll wait that loses a wakeup now and then, twenty times in one boot; also with --cmdline 'sched.killunwind=1 lockdep=1'. By hand.
     "epollracerep": ["/bin/epolltest race"] * 20,
+    # The core files of proctest five times; also with --cmdline 'sched.killunwind=1'. By hand.
+    "corerep": ["/bin/proctest core"] * 5,
     # The kernel's own tests of work queues and of the cross-CPU MSR call, a boot each. By hand.
     "ktestwq": ["host:workqueuetest.py", "host:msrcalltest.py"],
     # lane testflakes2: conloss_atomic and the split lines, for damage that shows only now and then. Opt-in.
@@ -2950,6 +2953,7 @@ BY_HAND = {
     "oomkfrag": "the worker is often killed before it is done; no verdict to rely on",
     "oomkfragrep": "ten times oomkfrag",
     "smpwakerep": "ten times /bin/smpwaketest, which is in regress; for a machine that is late now and then",
+    "corerep": "five times /bin/proctest core, which is in regress; also with sched.killunwind=1",
     "epollracerep": "twenty times /bin/epolltest race, which is in regress; for a wakeup that is lost now and then",
     "ktestwq": "two boots for the kernel's work queues and the cross-CPU MSR call; run it after a change to one of them",
     "oomkfailkill": "a search for sites without an error path, not a gate",
