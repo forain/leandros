@@ -9505,6 +9505,18 @@ fn console_input_seq() -> (bool, u64) {
     (ready, keys.wrapping_add(answers))
 }
 
+/// What a console descriptor (0 to 2, or one of another number) has to report, and its edge counter: one look at the input.
+fn console_state(pid: u32, fd: usize) -> (u32, u64) {
+    const POLLIN: u32 = 1;
+    const POLLOUT: u32 = 4;
+    const HUNG: u64 = 1 << 62;
+    // Of a login session that was hung up: Linux hung_up_tty_poll.
+    if vfs::fd_console_hung(pid, fd) { return (POLLIN | POLLOUT | 8 /* ERR */ | 0x10 /* HUP */, HUNG); }
+    if fd == 1 || fd == 2 { return (POLLOUT, 0); }
+    let (ready, seq) = console_input_seq();
+    ((ready as u32 * POLLIN) | if fd == 0 { 0 } else { POLLOUT }, seq & (HUNG - 1))
+}
+
 /// Queue the answer to a `CSI 6 n` cursor-position report.
 ///
 /// The framebuffer is the primary console, so the reply must describe *its*
@@ -23698,12 +23710,7 @@ fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32, events: u32) -> u32 {
     let is_vt0 = matches!(kind0, Some(vfs::VnodeKind::DevVt { vt: 0, .. }));
     // Of a login session that was hung up: Linux hung_up_tty_poll.
     if console0 && vfs::fd_console_hung(pid, fd) { return POLLIN | POLLOUT | POLLERR | POLLHUP; }
-    if fd == 0 && console0 && !is_vt0 {
-        return if console_input_seq().0 { POLLIN } else { 0 };
-    }
-    if (fd == 1 || fd == 2) && console0 && !is_vt0 {
-        return POLLOUT;
-    }
+    if console0 && !is_vt0 { return console_state(pid, fd).0; }
     // Console proxy fds (/dev/tty, a dup'd stdin) mirror fd 0/1/2 readiness —
     // crossterm registers its /dev/tty handle in epoll and waits on it for
     // the cursor-position reply; VFS_POLL reports DevStdio not-ready, which
@@ -23711,8 +23718,7 @@ fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32, events: u32) -> u32 {
     // VT-change edge the VFS answers, not console input.
     if fd < net_server::SOCK_FD_BASE && vfs::fd_is_console_stdio(pid, fd)
         && !is_vt0 && vfs::fd_vt_number(pid, fd) != Some(0) {
-        if vfs::fd_console_hung(pid, fd) { return POLLIN | POLLOUT | POLLERR | POLLHUP; }
-        return if console_input_seq().0 { POLLIN | POLLOUT } else { POLLOUT };
+        return console_state(pid, fd).0;
     }
     // A nested epoll fd is itself pollable, and Linux reports it readable
     // exactly when its OWN interest list has at least one ready event (never
@@ -23852,10 +23858,8 @@ fn probe_fd_events_seq_inner(pid: u32, fd: usize, requested: u32, depth: u32, wa
         // tag; everything else here reports console input.
         if want_ofd != 0 && vfs::fd_ofd(pid, fd) != Some(want_ofd) { return None; }
         let output_only = (fd == 1 || fd == 2) && console0 && !is_vt0;
-        // The counter before the state. What an output descriptor answers changes only when its session is hung up.
-        let seq = if output_only { 0 } else { console_input_seq().1 };
-        let hung = (vfs::fd_console_hung(pid, fd) as u64) << 62;
-        return Some((probe_fd_events(pid, fd, requested), Some(hung | seq & ((1 << 62) - 1)), console_poll_tag(!output_only)));
+        let (state, seq) = console_state(pid, fd);
+        return Some(((state & requested) | (state & (POLLERR | POLLHUP)), Some(seq), console_poll_tag(!output_only)));
     }
     // Net sockets: a connected AF_UNIX socket and every inet socket (TCP,
     // UDP, ICMP, TCP listeners) carry an edge-seq (data[16]==1) so an
