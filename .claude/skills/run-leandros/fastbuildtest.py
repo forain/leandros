@@ -62,7 +62,7 @@ class Build:
         self.steps = sorted(set(re.findall(rf"^  (\S+)-{arch}: runs \(", self.log, re.M)))
         print(f"  build {Build.n}: rc {self.rc}, {self.secs:.0f} s, compiled {self.crates}, steps {self.steps}", flush=True)
         if self.rc:
-            print(self.log[-1500:])
+            print(self.log[-4000:])   # (a package that cannot be had is named well above the end)
 
 
 def digest(f):
