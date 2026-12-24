@@ -720,6 +720,22 @@ for _c in runtests.HOST_NEEDS_QEMU:
     check(f"a_skipped_part_of_{_t}_is_no_pass", (_part(_c, "arm64", _s), _part(_c, "aarch64", _s), _part(_c, "x86_64", _s)[0]) == ((0, "skip"), (0, "skip"), 1)
           and _part(_c, "aarch64", "PASS") == _part(_c, "x86_64", "PASS") == (0, "ok") and any(_c in l for l in runtests.SUITES.values()))
 
+# The full build test on a machine that cannot build an image: a skip that names what is missing, on every machine; the short form
+# never is one. The real script runs, with nothing beside it.
+_F = "host:fastbuildtest.py --full"
+_t = "fastbuildtest: SKIP (x)"
+check("a_skipped_full_build_is_no_pass", [_part(_F, m, _t) for m in ("arm64", "x86_64")] == [(0, "skip")] * 2
+      and _part(_F, "x86_64", "PASS x") == _part("host:fastbuildtest.py", "x86_64", _t) == (0, "ok"))
+import fastbuildtest
+with tempfile.TemporaryDirectory() as _d, mock.patch.object(fastbuildtest, "SRC", f"{_d}/tree"):
+    _env = {"LEANDROS_ARTIFACTS": f"{_d}/art", "LEANDROS_BRUSH_DIR": f"{_d}/pin", "DYN_S3": ""}
+    with mock.patch.dict(os.environ, _env):
+        _all = len(fastbuildtest.lacking("x86_64"))
+        for _p in ("crossterm", "coreutils", "pin", "art/m3-gl-stack/sysroot-x86_64"):
+            os.makedirs(f"{_d}/{_p}")
+        _one = fastbuildtest.lacking("aarch64")
+        check("full_build_test_names_what_is_missing", _all == 4 and fastbuildtest.lacking("x86_64") == [] and len(_one) == 1 and "sysroot-aarch64" in _one[0])
+
 # The suite mnt asks for the filesystem types the kernel was built with. The real command runs on made-up files.
 def _mnt_ok(config, listed, alias=""):
     with tempfile.TemporaryDirectory() as d:

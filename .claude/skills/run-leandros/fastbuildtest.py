@@ -14,7 +14,9 @@ In a private copy of the tree (the tree under test is not touched):
   * with --full also: one line in one program: only that program and the root image are built, and for one file of each
     kind exactly the expected steps would run
 The default form uses KMOD_ONLY=1 (kernel, modules, initrd, boot image), which any machine with a built tree can do;
---full builds everything and needs the sibling checkouts of a build machine.
+--full builds everything and needs what a build machine has: brush (LEANDROS_BRUSH_DIR, else beside the tree), its fork of
+crossterm and coreutils beside the tree, and the base files of the dynamic sysroot (LEANDROS_ARTIFACTS). Without them it says
+which is missing and is a skip, no pass.
 Usage: fastbuildtest.py [--full] [aarch64|x86_64]
 """
 import hashlib
@@ -25,6 +27,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -46,7 +49,8 @@ class Build:
     def __init__(self, var, arch, full, **env):
         Build.n += 1
         log = os.path.join(var, f"fastbuild-{Build.n}.log")
-        e = dict(os.environ, LEANDROS_APK_LOCKED="1", BUILD_JOBS="2", **env)
+        # The copy has no .git, and the root image carries the time of the commit: without one it would be the time of each build.
+        e = dict(os.environ, LEANDROS_APK_LOCKED="1", BUILD_JOBS="2", SOURCE_DATE_EPOCH="1700000000", **env)
         for k in ("KMOD_ONLY", "KMOD_TEST", "KMOD_EXTRA", "LEANDROS_STEP_CACHE"):
             e.pop(k, None)
         if not full:
@@ -83,6 +87,35 @@ def images(var, arch):
             with open(p, "rb") as fh:
                 out[f] = digest(fh)
     return out
+
+
+def changed_images(before, now):
+    return sorted(f for f in {*before, *now} if before.get(f) != now.get(f))
+
+
+def commit_time():
+    """The time that build-all.sh gives the root image is the one of the commit: two builds of one commit are equal."""
+    with open(os.path.join(SRC, "scripts/build-all.sh")) as f:
+        lines = [l for l in f if l.startswith("KTAG_EPOCH=")]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "SOURCE_DATE_EPOCH"}
+    with tempfile.TemporaryDirectory() as d:
+        env.update(ROOT_DIR=d, HOME=d, GIT_CONFIG_NOSYSTEM="1", GIT_COMMITTER_DATE="1234567890 +0000", GIT_AUTHOR_DATE="1111111111 +0000")
+        subprocess.run(["git", "init", "-q", d], env=env, check=True)
+        subprocess.run(["git", "-C", d, "-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "-q", "--allow-empty", "-m", "x"],
+                       env=env, check=True)
+        r = subprocess.run(["bash", "-c", "".join(lines) + 'echo "$KTAG_EPOCH"'], env=env, capture_output=True, text=True, errors="replace")
+    check("root_image_has_the_time_of_the_commit", len(lines) == 1 and r.stdout.strip() == "1234567890", r.stdout + r.stderr)
+
+
+def lacking(arch):
+    """What a full build needs from outside the tree and this machine does not have, found the way build-all.sh finds it."""
+    beside = os.path.dirname(SRC)
+    art = os.environ.get("LEANDROS_ARTIFACTS") or os.path.expanduser("~/code/leandros-artifacts")
+    need = [("brush (LEANDROS_BRUSH_DIR)", os.environ.get("LEANDROS_BRUSH_DIR") or os.path.join(beside, "brush")),
+            ("crossterm", os.path.join(beside, "crossterm")), ("coreutils", os.path.join(beside, "coreutils"))]
+    if not os.environ.get("DYN_S3"):
+        need.append(("the base files of the dynamic sysroot (LEANDROS_ARTIFACTS)", os.path.join(art, "m3-gl-stack", "sysroot-" + arch)))
+    return [f"no {what} at {path}" for what, path in need if not os.path.isdir(path)]
 
 
 def append(var, path, text):
@@ -325,6 +358,11 @@ def main(argv):
     full = "--full" in argv
     rest = [a for a in argv if a != "--full"]
     arch = rest[0] if rest else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
+    missing = lacking(arch) if full else []
+    if missing:   # runtests counts it apart from the passes
+        print(f"fastbuildtest: SKIP (this machine has not what a full build needs: {'; '.join(missing)})")
+        return 0
+    commit_time()
     rules = subprocess.Popen([sys.executable, os.path.join(SRC, "scripts/stepcache_test.py")], stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True, errors="replace")   # beside the first build
     r = subprocess.run([os.path.join(SRC, "scripts/test-build-guards.sh")], capture_output=True, text=True, errors="replace")
@@ -352,7 +390,8 @@ def main(argv):
         check("second_build_compiles_nothing", b.rc == 0 and not b.crates, b.crates)
         check("second_build_runs_no_step", not b.steps, b.steps)
         check(f"second_build_under_{LIMIT}_s", b.secs < LIMIT, f"{b.secs:.0f} s")
-        check("second_build_leaves_the_images", images(var, arch) == before)
+        diff = changed_images(before, images(var, arch))
+        check("second_build_leaves_the_images", not diff, diff)
 
         holders = ["disk"] + (["root"] if full else [])   # the images with a kernel in them
         env["LEANDROS_KERNEL_TAG"] = "fastbuild-2"
@@ -383,7 +422,8 @@ def main(argv):
         for f in [f for f in os.listdir(deps) if f.endswith(".direct")]:
             os.unlink(os.path.join(deps, f))
         b = Build(var, arch, full, **env)
-        check("missing_direct_kernel_is_linked_again", b.rc == 0 and b.crates == ["kernel"] and images(var, arch) == before, b.crates)
+        diff = changed_images(before, images(var, arch))
+        check("missing_direct_kernel_is_linked_again", b.rc == 0 and b.crates == ["kernel"] and not diff, f"compiled {b.crates}, changed {diff}")
         if full:
             step_triggers(var, arch)
             append(var, "userland/grep/src/main.rs", "\n// touched\n")
