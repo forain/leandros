@@ -12,7 +12,7 @@ import sys
 
 SELF_BOOTS = True  # runtests.py below does
 HERE = os.path.dirname(os.path.abspath(__file__))
-ONLY = {"nitrox86": "x86_64", "nitrolevel": "x86_64"}
+ONLY = {"nitrox86": "x86_64", "nitrolevel": "x86_64", "cpuidlepoll": "x86_64", "cpuidleteo": "x86_64", "el2boot": "aarch64"}
 
 
 def main(argv):
@@ -25,10 +25,11 @@ def main(argv):
     env.pop("LEANDROS_NO_REBOOT", None)
     p = subprocess.Popen([sys.executable, os.path.join(HERE, "runtests.py"), arch, f"{suite}-{arch}", "--suite", *argv], env=env,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
-    ran = 0
+    ran, skip = 0, False
     try:
         for line in p.stdout:
             ran += line.startswith("=== ")
+            skip = skip or line.startswith("SKIP ")   # runtests says that this machine cannot run the suite
             print(line, end="", flush=True)
         rc = p.wait()
     finally:
@@ -36,6 +37,8 @@ def main(argv):
             p.kill()
             p.wait()
             subprocess.run([sys.executable, os.path.join(HERE, "driver.py"), "stop"], env=env, capture_output=True, timeout=120)
+    if skip and not ran and rc == 0:
+        return 0
     if not ran:
         print(f"suitetest {suite}: no command ran")
     print(f"suitetest {suite} {arch}: {'PASS' if rc == 0 and ran else 'FAIL'}")
