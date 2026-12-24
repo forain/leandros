@@ -62,6 +62,8 @@ pub struct MemStore {
     pub scan_refused: core::sync::atomic::AtomicBool,
     /// Test hook: runs once when the next fill has ended (its page is published, or given up), before the caller goes on.
     pub after_fill: Mutex<Option<alloc::boxed::Box<dyn FnOnce() + Send>>>,
+    /// Test hooks by file, the last one first: each runs once between a `still_dirty` of that file that says yes and its caller.
+    pub after_live: Mutex<Vec<(u64, alloc::boxed::Box<dyn FnOnce() + Send>)>>,
     pub stat_fills: core::sync::atomic::AtomicUsize,
     /// Calls of `make_room`, each of which may scan the whole cache in the kernel.
     pub stat_rooms: core::sync::atomic::AtomicUsize,
@@ -84,7 +86,7 @@ impl MemStore {
         MemStore { arena, base, inner: Mutex::new(Inner { files: BTreeMap::new(), used: alloc::vec![false; pages],
             refs: BTreeMap::new(), next_token: 1, epoch: 0, shrinks: 0 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
             fail_copy_from: Default::default(), cheap_pins: Default::default(), absent_dst: Default::default(), absent_src: Default::default(), bad_src: Default::default(), drop_in_copy_from: Default::default(), fail_copy_to: Default::default(), kill_in_copy_to: Default::default(), kill_in_copy_from: Default::default(),
-            truncate_at_pin: core::sync::atomic::AtomicU64::new(u64::MAX), late_store: Mutex::new(None), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), scan_refused: Default::default(), after_fill: Mutex::new(None), stat_fills: Default::default(), stat_rooms: Default::default(), stat_fill_pages: Default::default() }
+            truncate_at_pin: core::sync::atomic::AtomicU64::new(u64::MAX), late_store: Mutex::new(None), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), scan_refused: Default::default(), after_fill: Mutex::new(None), after_live: Mutex::new(Vec::new()), stat_fills: Default::default(), stat_rooms: Default::default(), stat_fill_pages: Default::default() }
     }
     fn idx(&self, phys: usize) -> usize { (phys - self.base) / PG }
     /// The first dirty page of `key` from page `from` on (`mm::pagecache::first_dirty`).
@@ -348,7 +350,10 @@ impl PageStore for MemStore {
         Some(n)
     }
     fn still_dirty(&self, key: u64, pg: u64, phys: usize) -> bool {
-        self.inner.lock().files.get(&key).and_then(|f| f.pages.get(&pg)).map_or(false, |p| !p.filling && p.phys == phys && p.dirty)
+        let yes = self.inner.lock().files.get(&key).and_then(|f| f.pages.get(&pg)).map_or(false, |p| !p.filling && p.phys == phys && p.dirty);
+        let hook = if yes { let mut h = self.after_live.lock(); h.iter().rposition(|h| h.0 == key).map(|i| h.remove(i)) } else { None };
+        if let Some((_, f)) = hook { f(); }
+        yes
     }
     fn writeback_done(&self, d: &WbPage, ok: bool) {
         let mut g = self.inner.lock();

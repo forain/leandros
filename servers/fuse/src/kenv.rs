@@ -169,6 +169,57 @@ mod imp {
     }
 }
 
+#[cfg(all(feature = "hosttest", not(any(feature = "kernel", feature = "module"))))]
+mod imp {
+    use super::*;
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+    use fscore::memstore::MemStore;
+    use fscore::*;
+    use std::sync::OnceLock;
+
+    pub struct HostStore(OnceLock<MemStore>);
+    impl core::ops::Deref for HostStore { type Target = MemStore; fn deref(&self) -> &MemStore { self.0.get_or_init(|| MemStore::new(4096)) } }
+    pub static KSTORE: HostStore = HostStore(OnceLock::new());
+    pub fn store() -> &'static dyn PageStore { &*KSTORE }
+    /// # Safety
+    /// Both sides must be valid for `n` bytes.
+    pub unsafe fn copy_raw(dst: *mut u8, src: *const u8, n: usize) -> usize { unsafe { core::ptr::copy_nonoverlapping(src, dst, n) }; 0 }
+    pub fn cred_of(_: u32) -> xattr::Cred { xattr::Cred::new(0, 0) }
+    pub fn makedev(major: u32, minor: u32) -> u64 { (major as u64) << 8 | minor as u64 }
+    pub fn current_pid() -> u32 { 1 }
+    pub fn monotonic_ns() -> u64 { static T: OnceLock<std::time::Instant> = OnceLock::new(); T.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1 }
+    pub fn realtime_ns() -> u64 { monotonic_ns() }
+    pub fn wake_poll() {}
+    pub fn wake_class(_: u32, _: u32) {}
+    pub fn has_signal() -> bool { false }
+    pub fn fatal() -> bool { false }
+    pub fn poll_prepare_until(_: u64) {}
+    pub fn poll_commit() { std::thread::sleep(std::time::Duration::from_micros(100)); }
+    pub fn poll_cancel() {}
+
+    #[derive(Clone, Copy)]
+    pub struct FillTok;
+    /// No `Serve`: a file system with page cache keys of its own, all of whose files have `size` bytes.
+    pub struct ServeBind { sb: u32, pub size: AtomicU64 }
+    impl ServeBind {
+        #[allow(clippy::new_without_default)]
+        pub fn new() -> Self { static N: AtomicU32 = AtomicU32::new(1); ServeBind { sb: N.fetch_add(1, Relaxed), size: AtomicU64::new(0) } }
+        pub fn sb_id(&self) -> Option<SbId> { Some(SbId(self.sb)) }
+        pub fn bump_ns_gen(&self) {}
+        pub fn inval_inode(&self, _: u64, _: u64, _: u64) {}
+        pub fn inval_entry(&self, _: u64, _: &[u8]) {}
+        pub fn drop_inode(&self, _: u64) {}
+        pub fn stacked(&self) -> bool { false }
+        pub fn layer_root(&self, _: u64) -> Option<u64> { None }
+        pub fn fill_begin(&self) -> Option<FillTok> { None }
+        pub fn seed_fill(&self, _: u64, _: &[u8], _: &Entry, _: &FillTok) {}
+        pub fn seed_fill_v(&self, _: u64, _: &[(&[u8], &Entry)], _: &FillTok) {}
+        pub fn seed(&self, _: u64, _: &[u8], _: &Entry) {}
+        pub fn attr(&self, _: u64) -> R<Attr> { Ok(Attr { mode: S_IFREG | 0o644, size: self.size.load(Relaxed), ..Attr::default() }) }
+        pub fn peek_attr(&self, ino: u64) -> Option<Attr> { self.attr(ino).ok() }
+    }
+}
+
 pub use imp::*;
 
 /// While it lives the calling thread is not reaped where it waits: when another thread ends the process or runs execve, it leaves

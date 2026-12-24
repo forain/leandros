@@ -14,6 +14,9 @@ kernel = ["dep:ipc", "dep:sched", "dep:vfs-server", "fscore/kernel", "fscore/kst
 # Built as the loadable module modules/fuse: kenv.rs calls the kapi_* file-system group (kmod-fs); the
 # server is the fscore::serve one only (no legacy path).
 module = ["dep:kmod-fs", "dep:kmod-rt"]
+# kenv.rs over std and `fscore::memstore`, for the tests in src/tests.rs only:
+#   cargo test -p fuse-server --no-default-features --features hosttest --target x86_64-unknown-linux-gnu
+hosttest = ["fscore/kernel"]
 
 [dependencies]
 ipc   = { path = "../../ipc", optional = true }

@@ -75,6 +75,8 @@ pub trait PageStore: Sync {
     /// Copy cached bytes into a kernel buffer under the store's lock, no pins (None: not supported).
     fn read_copy(&self, _key: u64, _pos: u64, _out: &mut [u8]) -> Option<usize> { None }
     fn page_ptr(&self, phys: usize) -> *mut u8;
+    /// The frame at the address `va` that [`page_ptr`](Self::page_ptr) gave: all frames are mapped in one piece.
+    fn phys_of(&self, va: usize) -> usize { va.wrapping_sub(self.page_ptr(0) as usize) }
     fn ra_window(&self, key: u64, pg: u64, req: usize, max: usize) -> usize;
     /// Readahead for the read path (the fault path uses [`Store::ra_window`]).
     fn ra_window_read(&self, key: u64, pg: u64, req: usize, max: usize) -> usize { self.ra_window(key, pg, req, max) }
