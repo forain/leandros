@@ -53,7 +53,7 @@ static SESSIONS: sched::ksync::KMutex<Vec<(u32, stateless::Session)>> = sched::k
 /// `hevc.zerocopy=1`: SAND frames are decoded straight into the CAPTURE buffers (as Linux). Off by default.
 static ZEROCOPY: AtomicBool = AtomicBool::new(false);
 
-/// `hevc.main10=1`: Main10 streams are decoded into NC30. Off by default (not tried on hardware): a 10-bit
+/// `hevc.main10=1` (or 2, see `hevc_stateful.rs`): Main10 streams are decoded into NC30. Off by default: a 10-bit
 /// stream then finds no CAPTURE format of its depth and the client decodes in software.
 static MAIN10: AtomicBool = AtomicBool::new(false);
 
@@ -141,7 +141,7 @@ pub(super) fn init(_port: u32) {
         ZEROCOPY.store(true, Ordering::Relaxed);
         drivers::pci::serial_debug("[hevc] v4l2: zero-copy NC12 capture on\n");
     }
-    if cmd.split_ascii_whitespace().any(|t| t == "hevc.main10=1") {
+    if cmd.split_ascii_whitespace().any(|t| t == "hevc.main10=1" || t == "hevc.main10=2") {
         MAIN10.store(true, Ordering::Relaxed);
         drivers::pci::serial_debug("[hevc] v4l2: Main10 (NC30 capture) on\n");
     }

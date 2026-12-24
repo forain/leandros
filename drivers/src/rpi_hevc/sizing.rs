@@ -34,18 +34,19 @@ pub fn checksum(b: &[u8]) -> u64 {
     h
 }
 
-/// Timeouts in a row after which the decoder is no longer reset but stays off.
+/// Timeouts in a row after which the decoder stays off, even if the jobs ended late.
 pub const RESETS_MAX: u32 = 3;
 
-/// `hevc.test` goes on to the next clip after `bad` bad frames: only when a timeout was answered with a reset, whose
-/// effect the next clips show.
-pub fn test_goes_on(bad: usize, was_reset: bool) -> bool { bad == 0 || was_reset }
+/// `hevc.test` goes on to the next clip after `bad` bad frames: only after a timeout whose job ended late: the next
+/// clips show that the decoder still works.
+pub fn test_goes_on(bad: usize, ended_late: bool) -> bool { bad == 0 || ended_late }
 
-/// Did switching the clock off and on reset the block? `before` / `after`: registers the job had programmed. Proven only when
-/// the firmware said the clock was off, and every one that was not 0 reads 0 now. A block that keeps its registers
-/// was only paused and may go on writing to the buffers of the job.
-pub fn reset_proven(clock_was_off: bool, before: &[u32], after: &[u32]) -> bool {
-    clock_was_off && before.len() == after.len() && before.iter().any(|&b| b != 0) && after.iter().all(|&a| a == 0)
+/// Did a job end after its timeout? `busy`: the status bit of its phase (the block's active line), `at` / `now`: the interrupt
+/// register at the timeout and later. `done`: the completion bit of the phase, which `now` holds as well when the interrupt
+/// handler took it. Only a status bit that was seen set and is clear now counts, and only with the completion: a bit that never
+/// moves tells nothing, one that drops alone may be a pause, and the job may go on writing to its buffers.
+pub fn job_ended(busy: u32, done: u32, at: u32, now: u32) -> bool {
+    busy != 0 && at & busy != 0 && now & busy == 0 && done != 0 && now & done == done
 }
 
 pub const fn align_up(x: usize, a: usize) -> usize { (x + a - 1) / a * a }
