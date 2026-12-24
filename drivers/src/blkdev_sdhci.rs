@@ -100,7 +100,7 @@ pub fn describe(idx: usize) -> Option<DiskDesc> {
         parent: None,
         pno: 0,
         start_bytes: 0,
-        bytes: info(idx).map_or(0, |i| i.total_blocks * 4096), // 0 = unknown (f2fs card)
+        bytes: info(idx).map_or(0, |i| i.total_blocks * 4096), // 0 = unknown
         sector_size: 512,
         removable: false,
         read_only: read_only(idx),
