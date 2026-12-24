@@ -382,7 +382,9 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
 * `uid_map`, `gid_map`, `setgroups`, `oom_score_adj`, `loginuid` (`PROC_PID_SET_FILES`) and `sessionid`: a write has the rights of whoever
   opened the file, so the open leaves a `ProcSetter` with the handle (`Kind::AttrBy`, `OpenBy`). They answer below `task/<tid>` and
   `thread-self` too.
-* Still on the intercepts: `<pid>/cmdline` (it was slower on the tree), the links `exe`, `cwd`, `root`, `ns/*`, `fd/*` with their folders and
+* `<pid>/cmdline` is on the tree with `procfs.cmdline=1` on the kernel command line. Off by default: it was slower there when it was last
+  measured. `proctest bench 20000`, row `open+read /proc/self/cmdline`, with and without the option decides the default.
+* Still on the intercepts: the links `exe`, `cwd`, `root`, `ns/*`, `fd/*` with their folders and
   `fdinfo` (they lead to an open file or a mount and an inode, not to a path: the tree has no kind for that; the kernel follows them,
   `proc_magic`), the LeandrOS diagnostic files (`PROC_DIAG_FILES`). All of them answer for one thread too (`task/<tid>/cwd`, proctest
   `task_links`).
