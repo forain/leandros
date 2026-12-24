@@ -610,6 +610,14 @@ def _push_big(size, gz=True, spoil=False):
 
 check("serial_push_packs_a_big_file", [_push_big(700_000), _push_big(700), _push_big(700_000, gz=False), _push_big(700_000, spoil=True)] == [True, False, False, "refused"])
 
+# usbunplugtest: only what lies between the unplugging and the reader's error counts as a stall of the root disk.
+import usbunplugtest
+check("unplug_limit_follows_the_root_disk", [usbunplugtest.stall(y, 100.0, 109.0) for y in (
+    "99.50 99.60\r\n101.00 108.50\r\n", "90.00 104.00\n105.00 105.10\n", "108.00 140.00\n", "50.00 60.00\nRC=0 secs=0.5\n", "")] == [7.5, 4.0, 1.0, 0.0, 0.0])
+# The guest's clock is read before the answer is here: the sample with the least delay is taken, and one without a clock is none.
+with mock.patch.object(usbunplugtest, "sh", side_effect=["48.00 9.00\r\n", "", "49.50 9.00\r\n"]), mock.patch.object(usbunplugtest.time, "time", return_value=1000.0):
+    check("unplug_guest_clock", usbunplugtest.guest_clock() == -950.5)
+
 # A long test in parts (SPLIT_PARTS): together the parts are the whole test, each case once, and no list has only some of them
 # (but for a suite that is one part and nothing else).
 def _cases(script, name="CASES"):
