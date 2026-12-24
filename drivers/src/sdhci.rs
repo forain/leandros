@@ -247,6 +247,7 @@ compile_error!("drivers::sdhci requires either the rpi5 or raspi4b feature");
 
 // ── Register offsets (SDHCI Simplified Spec 3.0) ─────────────────────────────
 
+const REG_ARGUMENT2:          usize = 0x00; // u32, block count of an Auto CMD23
 const REG_BLOCK_SIZE:         usize = 0x04; // u16
 const REG_BLOCK_COUNT:        usize = 0x06; // u16
 const REG_ARGUMENT1:          usize = 0x08; // u32
@@ -357,6 +358,8 @@ const TM_DIR_READ:       u16 = 1 << 4;
 /// Auto CMD12: the controller sends STOP_TRANSMISSION itself after the last
 /// block of a multi-block transfer (SDHCI 2.0+, QEMU sdhci, BCM2712 brcmstb).
 const TM_AUTO_CMD12:     u16 = 1 << 2;
+/// The controller sends CMD23 (block count, from `REG_ARGUMENT2`) before the command; no CMD12 afterwards.
+const TM_AUTO_CMD23:     u16 = 1 << 3;
 const TM_MULTI_BLOCK:    u16 = 1 << 5;
 /// Command Type = Abort (Command register bits 7:6), for a manual CMD12.
 const CMD_TYPE_ABORT:    u16 = 0b11 << 6;
@@ -508,6 +511,8 @@ pub fn configure_opt(cmdline_in: Option<&str>) {
             "sdhci.verify=1" => VERIFY.store(1, Ordering::Relaxed),
             "sdhci.verify=inject" => VERIFY.store(2, Ordering::Relaxed),
             "sdhci.verify=0" => VERIFY.store(0, Ordering::Relaxed),
+            "sdhci.cmd23=1" => CMD23_ASKED.store(true, Ordering::Relaxed),
+            "sdhci.cmd23=0" => CMD23_ASKED.store(false, Ordering::Relaxed),
             "sdhci.discard=1" => DISCARD_ASKED.store(true, Ordering::Relaxed),
             "sdhci.discard=0" => DISCARD_ASKED.store(false, Ordering::Relaxed),
             "sdhci.expose=ro" => EXPOSE_RO.store(true, Ordering::Relaxed),
@@ -612,6 +617,13 @@ fn dma_alloc() -> bool {
 }
 
 impl SdhciDevice {
+    /// Transfer Mode bits that end a request of `count` sectors.
+    unsafe fn count_mode(&self, count: usize) -> u16 {
+        if !CMD23_ON.load(Ordering::Relaxed) { return TM_AUTO_CMD12; }
+        self.w32(REG_ARGUMENT2, count as u32);
+        TM_AUTO_CMD23
+    }
+
     /// One ADMA2 CMD18/CMD25 of `count` sectors through the bounce buffer.
     /// Caller holds `DMA_BUSY`. On false the controller may be mid-transfer:
     /// the caller must `abort_multi()` before anything else.
@@ -651,7 +663,7 @@ impl SdhciDevice {
         self.w8(REG_HOST_CONTROL1, (hc & !HC1_DMA_MASK) | HC1_ADMA2_32);
         self.w32(REG_ADMA_ADDR, tphys as u32);
         self.w32(REG_ADMA_ADDR + 4, 0);
-        let tm = TM_DMA_EN | TM_BLOCK_COUNT_EN | TM_MULTI_BLOCK | TM_AUTO_CMD12
+        let tm = TM_DMA_EN | TM_BLOCK_COUNT_EN | TM_MULTI_BLOCK | self.count_mode(count)
             | if is_write { 0 } else { TM_DIR_READ };
         self.w16(REG_TRANSFER_MODE, tm);
 
@@ -1329,7 +1341,7 @@ impl SdhciDevice {
 
         self.w16(REG_BLOCK_SIZE, SECTOR_SIZE as u16);
         self.w16(REG_BLOCK_COUNT, count as u16);
-        let tm = TM_BLOCK_COUNT_EN | TM_MULTI_BLOCK | TM_AUTO_CMD12
+        let tm = TM_BLOCK_COUNT_EN | TM_MULTI_BLOCK | self.count_mode(count)
             | if is_write { 0 } else { TM_DIR_READ };
         self.w16(REG_TRANSFER_MODE, tm);
 
@@ -2604,6 +2616,23 @@ unsafe fn probe_final_sb(dev: &SdhciDevice) -> Result<(bool, alloc::string::Stri
 }
 
 /// Whole card in 4096-byte blocks, from the CSD (0 = unknown).
+/// `sdhci.cmd23=1`: tell the card how many blocks a multi-block request has (CMD23) instead of stopping it with CMD12.
+static CMD23_ASKED: AtomicBool = AtomicBool::new(false);
+/// Asked for, and the selected card has CMD23.
+static CMD23_ON: AtomicBool = AtomicBool::new(false);
+
+/// Ask the selected card for CMD23 (SCR bit 33). Only with `sdhci.cmd23=1`.
+unsafe fn probe_cmd23(dev: &SdhciDevice, rca: u32) {
+    CMD23_ON.store(false, Ordering::Relaxed);
+    if !CMD23_ASKED.load(Ordering::Relaxed) { return; }
+    let mut scr = [0u8; 8];
+    let read = dev.app_cmd(rca) && dev.read_data_command(ACMD_SEND_SCR, 0, &mut scr);
+    if !read { dev.reset_cmd_dat(); }
+    let on = read && scr[3] & 2 != 0;
+    CMD23_ON.store(on, Ordering::Relaxed);
+    crate::kenv::pci::serial_debug(if on { "[sdhci] CMD23: on\n" } else { "[sdhci] CMD23: asked for, but the card does not have it\n" });
+}
+
 /// `sdhci.discard=1`: the card may be told about free blocks (default off: a discard destroys data, and this card holds the system).
 static DISCARD_ASKED: AtomicBool = AtomicBool::new(false);
 /// What the card can do, once asked at the probe. `None`: no discard, also after the first error.
@@ -2886,6 +2915,7 @@ unsafe fn probe_card_inner(base: usize, uhs: bool, cycle: bool) -> Option<SdhciD
         negotiate_bus(&dev, rca, tran_speed_khz);
     }
     probe_erase(&dev, rca, csd_read);
+    probe_cmd23(&dev, rca);
 
     // F2FS root: where, and is it ours? Every read is tri-state (yes / no /
     // read error, retried); an error fails the probe so `probe_card` re-runs

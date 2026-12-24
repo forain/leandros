@@ -259,7 +259,12 @@ Every item below is on by default and has a knob to turn it off:
   if that differs, a read without DMA decides. A wrong read is put right, a wrong write is done again, and the log names the first sector, the
   sectors that differ and by how far they are shifted. `verify_spans` and `verify_bad` in `/proc/leandros_sd` count. `sdhci.verify=inject` also
   shifts one read on purpose, to show that the check works. It is there because of 2 wrong reads in 2712 on a Pi 5 (4 KiB with the data
-  that belongs 2 KiB further on, no error reported); the cause is not known yet.
+  that belongs 2 KiB further on, no error reported); see the next point.
+- **CMD23** (`sdhci.cmd23=1`, off by default). A multi-block request is announced with its number of blocks (Auto CMD23), as Linux does, instead of being
+  open-ended and stopped by an Auto CMD12. Needs a card with CMD23 (SCR bit 33); others keep CMD12 and the log says so. A SanDisk SR128 card at SDR104
+  answered open-ended reads wrongly now and then: only requests that start at one of every four 4 KiB blocks (on the F2FS root the last one before a
+  16 KiB border), seen up to 7 minutes after the data was written. Sectors 4 to 11 of the request then held the data 4 sectors further on, with no
+  error. Linux on the same Pi gets the same wrong data with open-ended reads (CMD18 and CMD12 by ioctl), and none with CMD23: it is the card.
 - **UHS-I SDR104** (`sdhci.uhs=0` opts out; it mirrors Linux's sdhci-brcmstb plus the mmc core): power-cycle the card at 3.3 V, `ACMD41` with S18R,
   `CMD11` voltage switch with the Pi 5 `vqmmc` GPIO (the SD I/O regulator on `gio_aon` 3, 5 ms settle), `CMD6` SDR104 (or SDR50), `CMD19` tuning,
   then a verify read. Any failure after `CMD11` power-cycles the card again through `SD_PWR_ON` and re-probes at 3.3 V high speed, exactly the
