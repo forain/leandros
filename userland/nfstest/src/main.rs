@@ -243,6 +243,24 @@ fn locks(s: &Arc<Server>) -> Res {
     want("another process has it", held)?;
     want("released by a kill", until(|| s.locked(id).is_empty()))
 }
+/// `--trylock` and `--waitlock`, for .claude/skills/run-leandros/nfsservertest.py: ask for the lock that `--lock` takes, once or until
+/// it is there.
+fn lock_once(wait: bool) -> ! {
+    let t = Instant::now();
+    let r = OpenOptions::new().read(true).write(true).open(p("locked")).map_err(|e| e.raw_os_error().unwrap_or(-1)).and_then(|f| record(&f, if wait { 7 } else { 6 }, 1, 0, 0).map(|_| f));
+    match r {
+        Ok(_) => println!("LOCKED after {} ms", t.elapsed().as_millis()),
+        Err(n) => println!("REFUSED errno {n}"),
+    }
+    exit(r.is_err() as i32)
+}
+/// `--as <uid> <program> <argument>...`: run a program as an ordinary user.
+fn run_as() -> ! {
+    let a: Vec<String> = std::env::args().skip(2).collect();
+    let (Some(uid), Some(prog)) = (a.first().and_then(|u| u.parse().ok()), a.get(1)) else { eprintln!("usage: nfstest --as <uid> <program> <argument>..."); exit(2) };
+    println!("{}", Command::new(prog).args(&a[2..]).uid(uid).gid(uid).exec());
+    exit(127)
+}
 /// The process that `locks` kills.
 fn lock_and_wait() -> ! {
     let f = OpenOptions::new().write(true).open(p("locked")).expect("open");
@@ -293,6 +311,12 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--true") { return; }
     if std::env::args().nth(1).as_deref() == Some("--busy") { busy(); }
     if std::env::args().nth(1).as_deref() == Some("--lock") { lock_and_wait(); }
+    match std::env::args().nth(1).as_deref() {
+        Some("--trylock") => lock_once(false),
+        Some("--waitlock") => lock_once(true),
+        Some("--as") => run_as(),
+        _ => {}
+    }
     let srv = Server::new();
     let l = TcpListener::bind("127.0.0.1:0").expect("listen");
     let port = l.local_addr().expect("address").port();

@@ -778,6 +778,13 @@ SUITES = {
     "alonefast": ALONENEW,  # = the alonesuites commands inside regress
     "alonenew": ALONENEW + NIGHT_SLOW,
     "alonenight": ALONENIGHT,
+    # What else would be only in a collection: FleetCI's scheduled runs of main take the suites one by one (maintests.py).
+    "uptr": ["/bin/uptrtest"],
+    "idle": ["/bin/idletest"],
+    "race": ["/bin/racetest"],
+    "nosysret": ["host:suitetest.py x86exit --cmdline x86.sysret=0"],
+    "pinsserved": ["host:pinsservedtest.py"],
+    "memfsalone": ["host:suitetest.py memfsall"],  # by itself it has only commands of regress, and looks covered
     "ffreq": [FFREQ_CHECK],
     "svc": [SVC_CHECK],
     "sysbus": [SYSBUS_CHECK],
@@ -828,8 +835,10 @@ SUITES = {
     "x86exitnull": ["/bin/syscalltest --null-bench 200000 5"],
     # MAP_FIXED / MREMAP_FIXED over >8 MiB vs a sibling thread's mmap (lane mmapfixrace).
     "mmapfixrace": ["/bin/mmapfixrace", "/bin/mmapfixrace brk"],
-    # The NFS 4.2 client against a server inside the test (loopback TCP). Needs a --kconfig nfs build: other images do not have the program. Not run yet.
-    "nfs": ["/bin/nfstest"],
+    # The NFS 4.2 client against a server inside the test (loopback TCP). Needs a --kconfig nfs build: other images do not have the
+    # program, and both commands are skipped there (KERNEL_ONLY_CMDS).
+    # Then against Linux's own server, in a small VM beside this one.
+    "nfs": ["/bin/nfstest", "host:nfsservertest.py"],
     # lane tlbreuse: use-after-unmap / reused-frame detector for TLB shootdown. Negative controls: --cmdline mm.pendcheck=2 or 4
     # (the run then passes only when the bug is detected; self-skips on kernels without the knob).
     "tlbreuse": ["/bin/tlbreuse 15"],
@@ -1668,6 +1677,7 @@ HOST_TIMEOUTS.update(dict.fromkeys(("suitetest.py", "suitex86.py", "suitea64.py"
 HOST_TIMEOUTS["podovlsuitetest.py"] = 2400  # four podman tests
 HOST_TIMEOUTS["nvmodtest.py"] = 1800  # builds a kernel
 HOST_TIMEOUTS["hdmiaudtest.py"] = 900  # compiles
+HOST_TIMEOUTS["nfsservertest.py"] = 1500
 HOST_TIMEOUTS["serialxfertest.py"] = 2400  # a kernel over the serial line, about 11 KiB/s
 HOST_TIMEOUTS["f2fsmagtest.py"] = 900
 HOST_TIMEOUTS["s3guesttest.py"] = 900
@@ -1765,6 +1775,9 @@ HOST_NEEDS_QEMU = {"host:usbfstest.py --only altset": "usb-redir", "host:usbunpl
 # Guest commands that only pass on a hardware renderer (RC=2 = softpipe fallback): without --gpu
 # virgl|venus they are reported as skipped (not runnable here), with a GPU they run and are required.
 GPU_ONLY_CMDS = {"/bin/gpuprobe gl"}
+# Commands of a kernel option that is off by default: (option, configs/<name>.config). Without it the image does not even have the
+# program (scripts/mkfs-f2fs-populated.py), and they are reported as skipped. With it they run, and a missing program is a failure.
+KERNEL_ONLY_CMDS = dict.fromkeys(("/bin/nfstest", "host:nfsservertest.py"), ("NFS_FS", "nfs"))
 
 
 # ---- failure evidence -------------------------------------------------------
@@ -2515,6 +2528,14 @@ def kernel_cfg(arch, sym):
     return None
 
 
+def not_built(c, arch):
+    """Why command `c` has nothing to test in this build, or None. Without a .config to read it runs."""
+    opt, name = KERNEL_ONLY_CMDS.get(c, (None, None))
+    if opt is None or kernel_cfg(arch, opt) or not os.path.exists(os.path.join(driver.REPO_ROOT, f"target/kconfig-{arch}/.config")):
+        return None
+    return f"SKIP {c}: this kernel is built without CONFIG_{opt}; run it with `fleet run <sha> --suite {name} --kcfg {name}`"
+
+
 def filesystems_as_built(cmds, arch):
     """The checks of /proc/filesystems as the kernel of `arch` was built: a type that is a module (=m) is not listed
     until its first use, so its alias counts too; ext2 without EXT4_FS must not be listed. Strict (=y) otherwise,
@@ -3217,6 +3238,8 @@ def main(argv, _claimed=False):
                         if c in GPU_ONLY_CMDS and gpu == "none":
                             r = {"rc": 0, "status": "skip", "secs": 0.0,
                                  "output": f"SKIP {c}: needs --gpu virgl|venus (no hardware renderer in this run)\n"}
+                        elif not_built(c, arch):
+                            r = {"rc": 0, "status": "skip", "secs": 0.0, "output": not_built(c, arch) + "\n"}
                         elif c.startswith("host:"):
                             r = host_run(c, timeout, arch, scale)
                         elif c.startswith("rawline:"):
