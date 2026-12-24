@@ -98,12 +98,31 @@ def is_lx_superblock(sb):
     return bytes(sb[SB_INIT_VERSION_OFF:SB_INIT_VERSION_OFF + len(MARKER_PREFIX)]) == MARKER_PREFIX
 
 
-def checkpoint_reserve(meta_segs):
-    """(rsvd, ovp) segment counts fsck.f2fs accepts: ckpt + sit + nat + ssa
-    + rsvd >= F2FS_MIN_SEGMENT (9), both non-zero. `meta_segs` excludes the
-    superblock segment."""
-    rsvd = max(9 - meta_segs, 1)
-    return rsvd, rsvd
+def checkpoint_reserve(meta_segs, main_segs, used):
+    """(rsvd segments, ovp segments, user blocks) of a checkpoint: what mkfs.f2fs takes (its source: see the kernel's), so that Linux's cleaner has room when the
+    volume is full; the kernel has the same (`linux_reserve` in servers/f2fs). With more than that `used`, user blocks are what is used
+    and 1024 more for fsyncs that Linux recovers, up to what this system fills.
+    fsck.f2fs wants ckpt + sit + nat + ssa + rsvd >= F2FS_MIN_SEGMENT (9), both non-zero. `meta_segs` excludes the superblock
+    segment."""
+    least = max(9 - meta_segs, 1)
+    rsvd = ovp = least
+    one, best, need = 1000000, 0, main_segs * 1000000
+    for c in range(1000, 9501, 500) if main_segs < 256 else range(1, 1001):   # 1/100 %
+        r = (10000 + 7 * c) * one // c
+        n = max(r, (main_segs * one - r) * c // 10000) if r < main_segs * one else need
+        if n < need:
+            best, need = c, n
+    if best and need + 2 * one < main_segs * one:
+        rsvd = 10000 // best + 7
+        ovp = max((main_segs - rsvd) * best // 10000, rsvd) + 6
+    if ovp >= main_segs:
+        rsvd = ovp = least
+    user = (main_segs - ovp) * 512
+    if used + 1024 <= user:
+        return max(rsvd, least), ovp, user
+    user = max(user, min(used + 1024, (main_segs - 11) * 512), used)
+    ovp = max(main_segs - -(-user // 512), least)
+    return max(min(rsvd, ovp), least), ovp, user
 
 
 # ---- checkpoint / summary / SIT / SSA helpers (fsck.f2fs-clean images) ----

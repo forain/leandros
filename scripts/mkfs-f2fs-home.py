@@ -244,14 +244,14 @@ def build(size):
 
     # Checkpoint packs: Linux layout, whole pack (512 blocks), six normal
     # summaries at pack-7..pack-2 and the commit block's copy as the last block.
-    rsvd, ovp = f2fslx.checkpoint_reserve(ckpt_segs + sit_segs + nat_segs + ssa_segs)
+    rsvd, ovp, user = f2fslx.checkpoint_reserve(ckpt_segs + sit_segs + nat_segs + ssa_segs, main_segs, used)
     pack = (ckpt_segs // 2) * BPS
     free_segs = main_segs - 6
 
     def checkpoint(at, ver):
         c = blk(at)
         w64(c, 0, ver)
-        w64(c, 8, (main_segs - ovp) * BPS)     # user_block_count
+        w64(c, 8, user)                        # user_block_count
         w64(c, 16, used)
         w32(c, 24, rsvd)
         w32(c, 28, ovp)

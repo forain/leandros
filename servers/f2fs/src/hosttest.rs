@@ -116,6 +116,93 @@ fn on_the_host() {
     torn_linux_checkpoint();
     volumes_do_not_wait();
     overlay_replaces_a_whiteout_in_one_step();
+    linux_reserve_is_that_of_mkfs();
+    for reserve in [false, true] { linux_room(reserve); }
+}
+
+/// `user_block_count` of the newest finished checkpoint.
+fn user_blocks(img: &[u8]) -> u64 {
+    let at = |k: usize| -> &[u8; BLOCK_SIZE] { img[k * BLOCK_SIZE..][..BLOCK_SIZE].try_into().unwrap() };
+    let sb = SbInfo::parse(at(0)).unwrap();
+    [0, 1].map(|k| (sb.cp_blkaddr + k * (sb.seg_cnt_ckpt / 2 * sb.blocks_per_seg)) as usize).into_iter()
+        .filter(|&p| { let n = r32(at(p), CP_PACK_TOTAL) as usize; (3..=512).contains(&n) && durable::cp_block_valid(at(p)) && durable::cp_block_valid(at(p + n - 1)) && r64(at(p), CP_VER) == r64(at(p + n - 1), CP_VER) })
+        .map(|p| (r64(at(p), CP_VER), r64(at(p), CP_USER_BLOCK_CNT))).max().unwrap().1
+}
+
+/// `linux_reserve` against the source of mkfs.f2fs 1.16.0, in its own arithmetic.
+fn linux_reserve_is_that_of_mkfs() {
+    let mkfs = |main: u32| -> (u32, u32) {
+        let m = main as f64;
+        let (mut c, end, step) = if main < 256 { (10.0, 95.0, 5.0) } else { (0.01, 10.0, 0.01) };
+        let (mut best, mut most) = (0.0, 0.0);
+        while c <= end {
+            let r: f64 = 100.0 / c + 7.0;
+            let o = (m - r) * c / 100.0;
+            if o >= 0.0 && m - r.max(o) - 2.0 > most { most = m - r.max(o) - 2.0; best = c; }
+            c += step;
+        }
+        let r = (100.0 / best + 7.0) as u32;
+        (r, r.max(((main - r) as f64 * best / 100.0) as u32) + 6)
+    };
+    // (with fewer segments the room for fsyncs counts already)
+    for main in (19..4000).chain((4000..400_000).step_by(997)) {
+        let (want, (r, o, user)) = (mkfs(main), crate::linux_reserve(main, 512, 100, 0));
+        assert_eq!(user, (main - o) as u64 * 512);
+        let off = if main <= 2892 { 0 } else { 1 };
+        assert!(r.abs_diff(want.0) <= off && o.abs_diff(want.1) <= off, "{main} segments: {:?}, mkfs.f2fs {want:?}", (r, o));
+    }
+    // What Linux checks when it mounts, at every fill level, and the room for fsyncs.
+    for main in [2, 9, 15, 19, 25, 100, 255, 256, 3000] {
+        let all = main as u64 * 512;
+        for valid in (0..all - 512).step_by(if main > 300 { 1777 } else { 61 }) {
+            let (r, o, user) = crate::linux_reserve(main, 512, 7, valid);
+            assert!(r > 0 && o >= r && user < all && valid <= user, "{main} segments, {valid} used: {r} {o} {user}");
+            assert!(user >= valid + 1024 || user as i64 >= (main as i64 - 11) * 512, "{main} segments, {valid} used: no room in {user}");
+        }
+    }
+    // The image scripts have the same numbers.
+    let tmp = Tmp::new();
+    let img = tmp.mkfs();
+    let sb = SbInfo::parse(img[..BLOCK_SIZE].try_into().unwrap()).unwrap();
+    let cp: &[u8; BLOCK_SIZE] = img[sb.cp_blkaddr as usize * BLOCK_SIZE..][..BLOCK_SIZE].try_into().unwrap();
+    let meta = (sb.main_blkaddr - sb.cp_blkaddr) / sb.blocks_per_seg;
+    assert_eq!((r32(cp, 24), r32(cp, 28), r64(cp, CP_USER_BLOCK_CNT)), crate::linux_reserve(sb.seg_cnt_main, 512, meta, r64(cp, CP_VALID_BLOCK_CNT)));
+}
+
+/// On a volume that is fuller than Linux fills it, everything that fsync promised since the last checkpoint fits when Linux recovers it.
+/// Our own recovery applies the same records, so what is in use after it is what Linux would need.
+/// `reserve`: by fallocate. Linux reserves those blocks again in its recovery, and they count there like written ones.
+fn linux_room(reserve: bool) {
+    let tmp = Tmp::new();
+    let (disk, f, port) = mount_image(tmp.mkfs());
+    let b = vec![0x5Au8; 1 << 20];
+    let main = lock_vol(port).unwrap().sb.seg_cnt_main as usize;
+    let fill = mk(&f, f.root(), "fill", false);
+    let h = f.open(fill, 2, &cx()).unwrap().0;
+    for k in 0..((main - 14) * 512 - 300) / 256 { assert_eq!(f.write_file(fill, h, (k << 20) as u64, b.as_ptr(), b.len(), &cx()).unwrap(), b.len()); }
+    f.release(fill, h);
+    let log = mk(&f, f.root(), "log", false);
+    f.sync_fs(true).unwrap();
+    let h = f.open(log, 2, &cx()).unwrap().0;
+    for k in 0..20u64 {
+        let n = 70 * BLOCK_SIZE;
+        if reserve { f.fallocate_fh(log, h, 0, k * n as u64, n as u64, &cx()).unwrap(); }
+        else { assert_eq!(f.write_file(log, h, k * n as u64, b.as_ptr(), n, &cx()).unwrap(), n); }
+        f.fsync(log, h, false).unwrap();
+        fits(&disk.image(), &format!("{} and fsync {k}", if reserve { "fallocate" } else { "write" }));
+    }
+}
+
+/// A child mounts `img`: what is in use then is within the limit that the newest checkpoint of `img` gives Linux.
+fn fits(img: &[u8], what: &str) {
+    let user = user_blocks(img);
+    let r = after_crash_on(img, |port| {
+        let m = lock_vol(port).unwrap();
+        let has = m.valid_blocks + m.reserved_blocks;
+        if has > user { std::eprintln!("{has} blocks after the recovery, but Linux may use {user}"); }
+        (has > user) as i32
+    });
+    assert_eq!(r, 0, "{what}");
 }
 
 /// An overlay with f2fs as its upper layer: a directory takes the place of a whiteout (mkdir, rename). The volume is committed
