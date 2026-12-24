@@ -130,34 +130,53 @@ pub(crate) fn adopt(sid: Sid) -> usize {
     // from then on `release`/`collapse` own the mirror like any other.
     let mut missed = (0usize, 0u16);
     let n = crate::latestack::adopt(&snap, |e| iface::ns_sids(e.2).contains(&sid),
-        |ofd, pf| {
-            let (port, fam, _, cg) = *pf;
-            let h = {
-                let mut stack = stack_for(sid);
-                let Some(s) = stack.as_mut() else { return false };
-                let Some(mut socket) = new_mirror_socket(cg) else { missed = (missed.0 + 1, port); return false };
-                if socket.bind(port).is_err() { return false; }
-                if fam.is_some() { socket.set_family(fam); }
-                socket.set_reuseport(sock_opts(ofd).reuseport);
-                socket.set_owner(ofd);
-                if !s.socket_set.try_reserve_slot() { missed = (missed.0 + 1, port); return false; }
-                s.socket_set.add(socket)
-            };
-            // Commit only into a server that is still a wildcard one and
-            // has no socket there yet; otherwise the new one goes again.
-            let kept = match MIRRORS.lock().get_mut(&ofd) {
-                Some(m) if m.hs[sid as usize].is_none() => { m.set(sid, Some(h)); true }
-                _ => false,
-            };
-            if !kept {
-                let mut stack = stack_for(sid);
-                if let Some(s) = stack.as_mut() { release_inet_socket(s, h); }
-            }
-            kept
+        |ofd, pf| match put_on(sid, ofd, *pf) {
+            Ok(kept) => kept,
+            Err(()) => { missed = (missed.0 + 1, pf.0); false }
         },
         |_| true, |_| {});
     if missed.0 != 0 { iface::missed_sockets(sid, b"udp server", missed); }
     n
+}
+
+/// Give server `ofd` a socket on stack `sid`. `Ok(false)`: it has one, is no server any more, or there is no such stack. Err: no memory.
+fn put_on(sid: Sid, ofd: u32, (port, fam, _, cg): (u16, Option<smoltcp::wire::IpVersion>, u16, u16)) -> Result<bool, ()> {
+    let h = {
+        let mut stack = stack_for(sid);
+        let Some(s) = stack.as_mut() else { return Ok(false) };
+        let mut socket = new_mirror_socket(cg).ok_or(())?;
+        if socket.bind(port).is_err() { return Ok(false); }
+        if fam.is_some() { socket.set_family(fam); }
+        socket.set_reuseport(sock_opts(ofd).reuseport);
+        socket.set_owner(ofd);
+        if !s.socket_set.try_reserve_slot() { return Err(()); }
+        s.socket_set.add(socket)
+    };
+    // Commit only into a server that is still a wildcard one and
+    // has no socket there yet; otherwise the new one goes again.
+    let kept = match MIRRORS.lock().get_mut(&ofd) {
+        Some(m) if m.hs[sid as usize].is_none() => { m.set(sid, Some(h)); true }
+        _ => false,
+    };
+    if !kept {
+        let mut stack = stack_for(sid);
+        if let Some(s) = stack.as_mut() { release_inet_socket(s, h); }
+    }
+    Ok(kept)
+}
+
+/// Before server `ofd` is left with its socket on `sid` alone (`bounddev`): it has one there. False: no memory.
+pub(crate) fn ensure(ofd: u32, sid: Sid) -> bool {
+    if of(ofd).is_some_and(|hs| hs[sid as usize].is_some()) { return true; }
+    let e = PORTS.lock().snapshot().into_iter().find(|x| x.0 == ofd).map(|x| x.1);
+    let Some(e) = e else { return false };
+    if put_on(sid, ofd, e).is_ok() { return of(ofd).is_some_and(|hs| hs[sid as usize].is_some()); }
+    // At the limit of the caller's own cgroup: `handle` makes room and calls again.
+    if e.3 == mm::memcg::current() {
+        let least = sock_pages(24 * 1024);
+        if let Err(node) = mm::memcg::room(e.3, least) { mm::memcg::refuse(node, least); }
+    }
+    false
 }
 
 /// The per-stack sockets of description `ofd` (`None` = not a wildcard
@@ -247,7 +266,8 @@ pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle, port: 
     if ofd == 0 { return; }
     let mut hs = Mirrors::new(psid);
     hs.set(psid, Some(primary));
-    let cg = mm::memcg::current();
+    // The primary's: whoever takes a server off its interface (`bounddev`) may be in another one.
+    let cg = stack_for(psid).as_ref().and_then(|s| s.socket_set.try_get::<udp::Socket>(primary)).map_or(0, |u| u.counted_for());
     for sid in iface::ns_sids(ns) {
         if sid == psid { continue; }
         let mut stack = stack_for(sid);

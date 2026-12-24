@@ -56,6 +56,9 @@
 //!                           handshakes
 //!   tcp_retry_limits        tcp_syn_retries and tcp_retries2 end what gets no answer with ETIMEDOUT; a peer that answers
 //!                           the probes of its closed window keeps the connection (about 20 s)
+//!   tcp_lost_tail           data, and a FIN, lost after the peer has closed its direction is sent again
+//!   bind_to_device          with two links into one network a socket bound to one (UDP, TCP, raw ICMP) sends and hears
+//!                           there only; who may change it (EPERM); ENODEV when the link is gone
 //!   tcp_cork                a corked partial segment waits for the uncork, or about 200 ms
 //!   tcp_user_timeout        an idle connection stays, one with a closed window ends with ETIMEDOUT
 //!   so_rcvbuf               doubled and bounded when read back, inherited on accept, bounds what waits unread
@@ -143,6 +146,8 @@ fn main() {
     if want("tun_close_and_move") { races::tun_close_and_move(); }
     if want("tcp_syn_cookies") { wire::syn_cookies(); }
     if want("tcp_retry_limits") { wire::retry_limits(); }
+    if want("tcp_lost_tail") { wire::lost_tail(); }
+    if want("bind_to_device") { wire::bind_to_link(); }
     if want("tcp_cork") { opts::cork(); }
     if want("tcp_user_timeout") { opts::user_timeout(); }
     if want("so_rcvbuf") { opts::rcvbuf(); }

@@ -33,6 +33,10 @@ impl<E: Copy> Registry<E> {
     pub fn register(&mut self, key: u32, e: E) {
         if !self.contains(key) { self.v.push((key, e)); }
     }
+    /// Change what was registered for `key`.
+    pub fn update(&mut self, key: u32, e: E) {
+        if let Some(x) = self.v.iter_mut().find(|x| x.0 == key) { x.1 = e; }
+    }
     pub fn unregister(&mut self, key: u32) { self.v.retain(|x| x.0 != key); }
     pub fn contains(&self, key: u32) -> bool { self.v.iter().any(|x| x.0 == key) }
     pub fn snapshot(&self) -> Vec<(u32, E)> { self.v.clone() }

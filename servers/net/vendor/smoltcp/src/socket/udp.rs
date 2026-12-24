@@ -352,6 +352,9 @@ impl<'a> Socket<'a> {
         self.peer = peer;
     }
 
+    /// LEANDROS: for whom the buffers count (`Held::counted_for`).
+    pub fn counted_for(&self) -> u16 { self.rx_buffer.counted_for() }
+
     /// LEANDROS: owner token for the multicast source filter.
     pub fn set_owner(&mut self, owner: u32) {
         self.owner = Some(owner);

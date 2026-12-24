@@ -64,6 +64,8 @@ impl Held {
         self.owner = owner;
         count(owner, self.bytes);
     }
+    /// Who that is.
+    pub fn counted_for(&self) -> u16 { self.owner }
     /// Set once, before the first `count_for`.
     pub fn on_release(f: fn(u16, usize)) { RELEASE.store(f as usize, core::sync::atomic::Ordering::Release); }
     /// All bytes counted now.
@@ -119,6 +121,8 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
 
     /// LEANDROS: see [`Held::count_for`].
     pub fn count_for(&mut self, owner: u16, count: fn(u16, usize)) { self.held.count_for(owner, count) }
+    /// LEANDROS: see [`Held::counted_for`].
+    pub fn counted_for(&self) -> u16 { self.held.counted_for() }
 
     /// LEANDROS: reserve up to `max` elements of the unallocated region as at
     /// most two raw spans (the region may wrap). Does the empty-ring

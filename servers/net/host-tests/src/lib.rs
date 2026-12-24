@@ -134,6 +134,8 @@ mod rxturn_tests;
 #[cfg(test)]
 mod nfnl_tests;
 #[cfg(test)]
+mod nomem;
+#[cfg(test)]
 mod ctshare_tests;
 #[cfg(test)]
 mod held_tests;

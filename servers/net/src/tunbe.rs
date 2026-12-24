@@ -893,10 +893,13 @@ pub(crate) fn routes6(ns: u16) -> Vec<rtnetlink::R6> {
 }
 
 /// The vif of `ns` a v6 destination leaves through: the longest on-link prefix.
-pub(crate) fn route6_in_ns(ns: u16, dst: [u8; 16]) -> Option<Sid> {
-    let sids: Vec<Sid> = { let nss = NETNS.lock(); nss.get(&ns)?.sids.iter().copied().collect() };
+pub(crate) fn route6_in_ns(ns: u16, dst: [u8; 16]) -> Option<Sid> { route6_via(ns, dst, None) }
+
+/// `route6_in_ns` among the routes over `only`, when one is given.
+pub(crate) fn route6_via(ns: u16, dst: [u8; 16], only: Option<Sid>) -> Option<Sid> {
+    let sids: Vec<Sid> = sids_of(ns).into_iter().filter(|&s| only.map_or(true, |o| o == s)).collect();
     let mut best: Option<(u8, Sid)> = None;
-    for s in sids {
+    for &s in &sids {
         for (a, p) in addrs6_of(s) {
             if a[0] == 0xfe && a[1] == 0x80 { continue; }
             let full = (p / 8) as usize;
@@ -906,7 +909,6 @@ pub(crate) fn route6_in_ns(ns: u16, dst: [u8; 16]) -> Option<Sid> {
     }
     if best.is_none() {
         // No on-link prefix: the longest static gateway route (a default route included).
-        let sids = sids_of(ns); // NETNS before VIFS (lock order)
         let v = VIFS.lock();
         for s in sids {
             let Some(x) = v[s as usize].as_ref() else { continue };

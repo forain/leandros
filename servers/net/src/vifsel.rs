@@ -232,7 +232,10 @@ fn mask(a: [u8; 4], prefix: u8) -> u32 {
 /// Route lookup in one namespace's own table: 127/8 to its lo when that is
 /// up, else longest prefix over the explicit routes and the connected routes
 /// of up interfaces. `None` = no route. Pure over its inputs.
-pub(crate) fn select(st: &NetNsState, vifs: &VifTable, dst: [u8; 4]) -> Option<Sid> {
+pub(crate) fn select(st: &NetNsState, vifs: &VifTable, dst: [u8; 4]) -> Option<Sid> { select_via(st, vifs, dst, None) }
+
+/// `select` among the routes over interface `only` (a socket bound to it), when one is given.
+pub(crate) fn select_via(st: &NetNsState, vifs: &VifTable, dst: [u8; 4], only: Option<Sid>) -> Option<Sid> {
     let up = |sid: Sid| vifs.get(sid as usize).and_then(|v| v.as_ref()).map_or(false, |v| v.admin_up);
     if dst[0] == 127 {
         return st.lo.filter(|&l| up(l));
@@ -240,7 +243,7 @@ pub(crate) fn select(st: &NetNsState, vifs: &VifTable, dst: [u8; 4]) -> Option<S
     let mut best: Option<(u8, u32, Sid)> = None;
     let mut consider = |prefix: u8, metric: u32, sid: Sid| {
         let better = match best { None => true, Some((p, m, _)) => prefix > p || (prefix == p && metric < m) };
-        if better { best = Some((prefix, metric, sid)); }
+        if better && only.map_or(true, |o| o == sid) { best = Some((prefix, metric, sid)); }
     };
     for &sid in st.sids.iter().filter(|&&s| Some(s) != st.lo) {
         let Some(v) = vifs[sid as usize].as_ref() else { continue };
@@ -369,6 +372,9 @@ mod tests {
         assert_eq!(select(&st, &vifs, [8, 8, 8, 8]), Some(tap));
         vifs[lo as usize].as_mut().unwrap().admin_up = true;
         assert_eq!(select(&st, &vifs, [127, 0, 0, 1]), Some(lo));
+        // A socket bound to an interface: its routes only.
+        assert_eq!(select_via(&st, &vifs, [10, 0, 2, 9], Some(tap)), Some(tap));
+        assert_eq!(select_via(&st, &vifs, [10, 0, 2, 9], Some(lo)), None);
         vifs[tap as usize].as_mut().unwrap().admin_up = false;
         assert_eq!(select(&st, &vifs, [8, 8, 8, 8]), None);
     }
