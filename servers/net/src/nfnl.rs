@@ -1404,6 +1404,13 @@ pub(crate) fn eval_in(st: &NfState, hook: u32, m: &mut Pkt, budget: u32) -> (boo
 /// Holds the state: they are asked for under a lock, where a copy may find no memory.
 pub fn dnat_ports(ns: u16) -> DnatPorts { DnatPorts(if any_tables() { state(ns) } else { None }) }
 pub struct DnatPorts(Option<Arc<NfState>>);
+impl DnatPorts {
+    /// For [`DnatPorts::ask`]. Declare it before the guard of a lock: when the rules are replaced meanwhile, this is what holds
+    /// the old ones last, and they are freed where it goes out of scope.
+    pub const NONE: DnatPorts = DnatPorts(None);
+    /// `dnat_ports`, kept until `self` goes.
+    pub fn ask(&mut self, ns: u16) -> &[(u16, u16)] { *self = dnat_ports(ns); self }
+}
 impl Deref for DnatPorts {
     type Target = [(u16, u16)];
     fn deref(&self) -> &[(u16, u16)] { self.0.as_ref().map_or(&[], |s| &s.dnat) }

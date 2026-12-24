@@ -328,6 +328,7 @@ fn route6_l3(sbr: Sid, sport: Sid, bmac: [u8; 6], p: &P6, t: &Tgt6, mut f: Vec<u
             Way::From(_) => Some((t.addr, m.ctmark)),
         };
     }
+    let mut rules = nfnl::DnatPorts::NONE; // before the guard, so that it goes after it
     let mut st = FWD.lock();
     USED6.store(true, Ordering::Relaxed);
     fwd::USED.store(true, Ordering::Relaxed);
@@ -343,7 +344,7 @@ fn route6_l3(sbr: Sid, sport: Sid, bmac: [u8; 6], p: &P6, t: &Tgt6, mut f: Vec<u
     if let Some((addr, mark)) = from {
         let now = sched::monotonic_ns();
         if !fwd::make_room(&mut st, Holder::Port(sport)) { return; }
-        let Some(nat) = free_nat(&mut st, p.proto, &nfnl::dnat_ports(0)) else { return };
+        let Some(nat) = free_nat(&mut st, p.proto, rules.ask(0)) else { return };
         // `hair6` finds the rest of the flow, both ways.
         st.ct6.push(Ct6 { proto: p.proto, nat, cip: p.src, cport: p.sport, cmac: f[6..12].try_into().unwrap(), br: sbr, port: sport, bmac,
             rip: p.dst, rport: p.dport, nicip: addr, last: now, talk: Talk::new(now), kind: 2,
@@ -424,6 +425,7 @@ pub(crate) fn nic_rx(nic: u8, buf: &[u8], again: bool) -> bool {
         if plen < 8 || buf.len() < 54 + 8 || buf[54] != 129 { return false; }
     } else if buf[20] != PROTO_TCP && buf[20] != PROTO_UDP { return false; }
     fwd::stat6(fwd::S6_RX_L4);
+    let mut rules = nfnl::DnatPorts::NONE; // before the guard, so that it goes after it
     let mut st = FWD.lock();
     if st.ct6.is_empty() && !nfnl::has_tables(0) { return false; }
     let Some(mut f) = crate::try_copy(buf) else { return true }; // no memory: the frame is lost
@@ -434,7 +436,7 @@ pub(crate) fn nic_rx(nic: u8, buf: &[u8], again: bool) -> bool {
     fwd::reopen(&mut st.ct6, p.proto, p.flags, key);
     let first = p.proto != PROTO_ICMP6 && !st.ct6.iter().any(|e| key(e));
     if first {
-        match new_in6(&mut st, nic, &p, now, &f, again) { 0 => return false, 1 => return true, _ => {} }
+        match new_in6(&mut st, nic, &p, now, &f, again, &mut rules) { 0 => return false, 1 => return true, _ => {} }
     }
     let Some(e) = st.ct6.iter_mut().find(|e| key(e)) else { fwd::stat6(fwd::S6_RX_MISS); return false };
     fwd::stat6(fwd::S6_RX_HIT);
@@ -537,7 +539,7 @@ fn ns_into(st: &mut fwd::St, t: &Tgt6, target: [u8; 16]) {
 
 /// A new packet from the NIC to an address of this host: PREROUTING DNAT, then FORWARD must accept.
 /// 0 = not ours (pass to the stack), 1 = dropped, 2 = entry created.
-fn new_in6(st: &mut fwd::St, nic: u8, p: &P6, now: u64, frame: &[u8], again: bool) -> u8 {
+fn new_in6(st: &mut fwd::St, nic: u8, p: &P6, now: u64, frame: &[u8], again: bool, rules: &mut nfnl::DnatPorts) -> u8 {
     if !is_new_flow(p) || p.dst[0] == 0xff || !crate::ip6::is_host6(&p.dst) { return 0; }
     let Some(mut m) = fwd::rule_pkt(frame, fwd::nic_if(nic), again) else { return 1 };
     m.local = true;
@@ -562,7 +564,7 @@ fn new_in6(st: &mut fwd::St, nic: u8, p: &P6, now: u64, frame: &[u8], again: boo
     if !fwd::make_room(st, Holder::out6(&p.src)) { return 1; }
     let via = match from {
         None => ([0; 16], 0),
-        Some(a) => match free_nat(st, p.proto, &nfnl::dnat_ports(0)) { Some(c) => (a, c), None => return 1 },
+        Some(a) => match free_nat(st, p.proto, rules.ask(0)) { Some(c) => (a, c), None => return 1 },
     };
     st.ct6.push(Ct6 { proto: p.proto, nat: p.dport, cip, cport, cmac, br: t.br, port, bmac: t.mac, rip: p.src, rport: p.sport,
         nic, nicip: p.dst, last: now, replied: false, tcp: Track::NEW, talk: Talk::new(now), kind: 1, mark: m.ctmark, via, ..Ct6::BLANK });
@@ -608,6 +610,7 @@ fn reply_in6(br: Sid, port: Sid, f: &mut Vec<u8>, p: &P6) -> bool {
 /// Also every later packet of a flow from container to container that is translated, both ways.
 fn hair6(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &P6, again: bool) -> bool {
     let now = sched::monotonic_ns();
+    let mut rules = nfnl::DnatPorts::NONE; // before the guard, so that it goes after it
     let mut st = FWD.lock();
     // An echo tells its direction itself: both sides use the same id.
     let (ask, answer) = if p.proto == PROTO_ICMP6 { (f[54] == 128, f[54] == 129) } else { (true, true) };
@@ -671,7 +674,7 @@ fn hair6(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &P6, again: bool
             return true;
         };
         if !fwd::make_room(&mut st, Holder::Port(port)) { return true; }
-        let nat = if !masq { 0 } else { match free_nat(&mut st, p.proto, &nfnl::dnat_ports(0)) { Some(c) => c, None => return true } };
+        let nat = if !masq { 0 } else { match free_nat(&mut st, p.proto, rules.ask(0)) { Some(c) => c, None => return true } };
         let cmac: [u8; 6] = f[6..12].try_into().unwrap();
         st.ct6.push(Ct6 { proto: p.proto, nat, cip: p.src, cport: p.sport, cmac, br, port, bmac, rip: p.dst, rport: p.dport,
             nic: 0, nicip: t.addr, last: now, replied: false, tcp: Track::NEW, talk: Talk::new(now),
