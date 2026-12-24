@@ -1345,6 +1345,53 @@ unsafe fn cmd_state(tty0: c_int) -> c_int {
 // kernel does it. A child takes /dev/tty3 (off screen: no pixels move) into
 // KD_GRAPHICS, reports while alive, and exits WITHOUT restoring.
 
+/// The mode of VT `n`, through a descriptor of its own: init starts the login of a VT again when its last one ended, and that
+/// hangs up whatever was open on it.
+unsafe fn mode_of_vt(n: u8) -> c_int {
+    const EIO: c_int = 5;
+    let node = [b'/', b'd', b'e', b'v', b'/', b't', b't', b'y', b'0' + n, 0];
+    for _ in 0..5 {
+        let fd = open(node.as_ptr(), O_RDWR | O_NOCTTY);
+        let (m, e) = (get_mode(fd), errno());
+        close(fd);
+        if m >= 0 || e != EIO { return m; }
+        sleep_ms(20);
+    }
+    -1
+}
+
+/// Wait until init has started the login on VT `n` again (10 s at most), after a test took its terminal away.
+unsafe fn login_back(n: u8) {
+    let on_vt = || -> c_int {
+        for pid in 2..getpid() + 100 {
+            let mut path = [0u8; 24];
+            path[..6].copy_from_slice(b"/proc/");
+            let (mut at, mut div) = (6, 1);
+            while pid / div >= 10 { div *= 10; }
+            while div > 0 { path[at] = b'0' + (pid / div % 10) as u8; at += 1; div /= 10; }
+            path[at..at + 5].copy_from_slice(b"/stat");
+            let fd = open(path.as_ptr(), 0);
+            if fd < 0 { continue; }
+            let mut b = [0u8; 256];
+            let len = read(fd, b.as_mut_ptr() as *mut c_void, b.len()).max(0) as usize;
+            close(fd);
+            // After "(name)": state, parent, group, session, terminal (4:n).
+            let Some(end) = b[..len].iter().rposition(|&c| c == b')') else { continue };
+            let tty = b[end + 1..len].split(|&c| c == b' ').filter(|f| !f.is_empty()).nth(4).unwrap_or(&[]);
+            if tty.iter().fold(0, |v, &c| v * 10 + (c as c_int - '0' as c_int)) == 4 << 8 | n as c_int { return pid; }
+        }
+        0
+    };
+    // It takes the terminal, hangs it up and takes it again: there when it is seen twice.
+    let mut last = 0;
+    for _ in 0..50 {
+        let now = on_vt();
+        if now != 0 && now == last { return; }
+        last = now;
+        sleep_ms(200);
+    }
+}
+
 unsafe fn t_kd_graphics_owner_death() -> bool {
     let mut p: [c_int; 2] = [-1, -1];
     if pipe(p.as_mut_ptr()) != 0 { return report(b"kd_graphics_owner_death", false); }
@@ -1362,13 +1409,15 @@ unsafe fn t_kd_graphics_owner_death() -> bool {
     let mut b: u8 = 0;
     let got = read(p[0], &mut b as *mut u8 as *mut c_void, 1) == 1 && b == b'1';
     close(p[0]);
-    let t3 = open(b"/dev/tty3\0".as_ptr(), O_RDWR | O_NOCTTY);
-    let alive = get_mode(t3);
+    let alive = mode_of_vt(3);
     let mut st: c_int = 0;
     let reaped = pid > 0 && waitpid(pid, &mut st, 0) == pid;
-    let dead = get_mode(t3);
-    if dead != KD_TEXT as c_int { set_mode(t3, KD_TEXT); }
-    close(t3);
+    let dead = mode_of_vt(3);
+    if dead != KD_TEXT as c_int {
+        let t3 = open(b"/dev/tty3\0".as_ptr(), O_RDWR | O_NOCTTY);
+        set_mode(t3, KD_TEXT);
+        close(t3);
+    }
     out(b"  while_alive="); out_int(alive); out(b" after_exit="); out_int(dead); out(b"\n");
     report(b"kd_graphics_owner_death",
            got && reaped && alive == KD_GRAPHICS as c_int && dead == KD_TEXT as c_int)
@@ -2990,6 +3039,7 @@ unsafe fn cmd_early(tty0: c_int) -> i32 {
     kill(worker, 9);
     waitpid(worker, core::ptr::null_mut(), 0);
     switch_to(tty0, 1);
+    login_back(3); // or its start falls into the tests of the next run
     out(b"  before (reader, no id, id):");
     for v in before { out(b" "); out_int(v); }
     out(b" text login="); out_int(text); out(b" then="); out_int(between);
@@ -3175,7 +3225,9 @@ unsafe fn t_evdev_reader_limit(tty0: c_int) -> bool {
                 && kbd() >= 0 && kbd() < 0 && revoked(first) == 1;
             b = [n, full as u8, freed as u8];
             write(p[1], b.as_ptr() as *const c_void, 3);
-            sleep_ms(10_000); // hold them while the caller looks
+            // Hold them while the caller looks: it closes the pipe when it has.
+            close(go[1]);
+            read(go[0], b.as_mut_ptr() as *mut c_void, 1);
             exit(0);
         }
         loop { sleep_ms(1000); }
@@ -3188,7 +3240,11 @@ unsafe fn t_evdev_reader_limit(tty0: c_int) -> bool {
     kill(worker, 9);
     waitpid(worker, core::ptr::null_mut(), 0);
     switch_to(tty0, 1);
-    for fd in [p[0], p[1], go[0], go[1]] { close(fd); }
+    close(go[1]);
+    close(p[1]);
+    let mut end = pollfd { fd: p[0], events: POLLIN, revents: 0 };
+    poll(&mut end, 1, 5000); // the holder has gone, and with it the last writer
+    for fd in [p[0], go[0]] { close(fd); }
     out(b"  opens="); out_int(b[0] as c_int); out(b" EMFILE="); out_int(b[1] as c_int);
     out(b" given back="); out_int(b[2] as c_int); out(b" root="); out_int(root as c_int); out(b"\n");
     report(b"evdev_reader_limit", up && told && b[0] >= 16 && b[0] <= 32 && b[1] == 1 && b[2] == 1 && root)
