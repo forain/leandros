@@ -60,19 +60,14 @@ fn a_row_goes_alone() {
     assert_eq!(rows.get(3), Opt { passcred: true, shut: 2, ..NONE });
 }
 
-/// `next` finds every row that is wanted, once, while the caller changes them.
+/// `change` reaches every row that is wanted and no other one, up to the last id.
 #[test]
-fn next_walks_the_wanted_rows() {
+fn change_reaches_the_wanted_rows() {
     let rows = Rows::new(NONE);
-    for i in [1, 2, 7, 4000, u32::MAX] { rows.update(i, |_| Opt { shut: (i % 2) as u8 + 1, ..NONE }); }
-    let (mut id, mut seen) = (0, Vec::new());
-    while let Some(n) = rows.next(id, |o| o.shut == 2) {
-        rows.update(n, |o| Opt { shut: 3, ..o });
-        seen.push(n);
-        id = n;
-    }
-    assert_eq!(seen, [1, 7, u32::MAX]);
-    assert_eq!([1, 2, 7, 4000, u32::MAX].map(|i| rows.get(i).shut), [3, 1, 3, 1, 3]);
+    let ids = [1, 2, 7, 4000, u32::MAX];
+    for i in ids { rows.update(i, |_| Opt { shut: (i % 2) as u8 + 1, ..NONE }); }
+    rows.change(|o| (o.shut == 2).then_some(Opt { shut: 3, ..*o }));
+    assert_eq!(ids.map(|i| rows.get(i).shut), [3, 1, 3, 1, 3]);
 }
 
 /// Readers without the lock meet a row whole or not at all, while it comes and goes and its neighbour in the bucket too.

@@ -16,17 +16,12 @@ use super::*;
 const ENODEV: i32 = -19;
 const ENETUNREACH: i32 = -101;
 
-/// In `SockOpts::dev`: the interface was a NIC that is gone. No interface has such a number.
-pub(crate) const GONE: u32 = 1 << 31;
+pub(crate) use crate::devopt::GONE;
 
 /// NIC stack `sid` was taken down, and a later NIC may get its number: what is bound to it stays without an interface.
 pub(crate) fn nic_gone(sid: Sid) {
     let dev = vif::ifindex(sid);
-    let mut id = 0;
-    while let Some(next) = SOCK_OPTS.next(id, |o| o.dev == dev) {
-        SOCK_OPTS.update(next, |o| if o.dev == dev { SockOpts { dev: dev | GONE, ..o } } else { o });
-        id = next;
-    }
+    SOCK_OPTS.change(|o| crate::devopt::after_nic_gone(o.dev_ns, o.dev, dev).map(|dev| SockOpts { dev, ..*o }));
     listen::nic_gone(dev);
 }
 
@@ -127,7 +122,7 @@ fn set(pid: u32, fd: usize, e: &SockEntry, dev: u32) -> Message {
     let Some(slot) = fd_to_slot(fd) else { return err_reply(-9) };
     // The option first: a send of another thread from here on uses the interface or fails. Then what exists already moves
     // there; when it cannot, the option is taken back.
-    let put = |dev| { let mut o = sock_opts(e.ofd); o.dev = dev; set_sock_opts(e.ofd, o); };
+    let put = |dev| { let mut o = sock_opts(e.ofd); (o.dev, o.dev_ns) = (dev, if dev == 0 { 0 } else { ns }); set_sock_opts(e.ofd, o); };
     put(dev);
     // Still there: from now on `nic_gone` finds the option.
     let r = sid_of(ns, dev).and_then(|_| match to { Some(s) => settle(pid, fd, slot, ns, s), None => release(pid, slot, ns) });

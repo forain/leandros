@@ -78,8 +78,17 @@ impl<T: Copy + PartialEq> Rows<T> {
         self.remove(&mut self.map.lock(), id);
     }
 
+    /// Store what `f` makes of each row, None: it stays. For an `f` that has nothing to change in its own result.
+    pub(crate) fn change(&self, f: impl Fn(&T) -> Option<T>) {
+        let mut id = 0;
+        while let Some(next) = self.next(id, |o| f(o).is_some()) {
+            self.update(next, |o| f(&o).unwrap_or(o));
+            id = next;
+        }
+    }
+
     /// The first description after `after` with options that `want` picks. Without a list, as that may find no memory.
-    pub(crate) fn next(&self, after: u32, want: impl Fn(&T) -> bool) -> Option<u32> {
+    fn next(&self, after: u32, want: impl Fn(&T) -> bool) -> Option<u32> {
         self.map.lock().range(after.checked_add(1)?..).find(|x| want(x.1)).map(|x| *x.0)
     }
 

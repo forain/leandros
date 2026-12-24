@@ -88,12 +88,17 @@ pub(crate) mod msgvec;
 #[path = "../../src/optrows.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod optrows;
+#[path = "../../src/devopt.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
+pub(crate) mod devopt;
 #[path = "../../src/rxcheck.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod rxcheck;
 
 #[cfg(test)]
 mod optrows_tests;
+#[cfg(test)]
+mod devopt_tests;
 #[cfg(test)]
 mod msgvec_tests;
 #[cfg(test)]

@@ -1632,6 +1632,8 @@ struct SockOpts {
     icmp6f:    [u32; 8],
     /// The interface it is bound to, by number (`bounddev`); 0 = none.
     dev:       u32,
+    /// The network namespace that number belongs to, the socket's; 0 without one. An accepted socket has both from its listener.
+    dev_ns:    u16,
 }
 
 /// Linux's `net.core.wmem_default` / `rmem_default`: an AF_UNIX socket's
@@ -1699,7 +1701,7 @@ impl SockOpts {
     const DEFAULT: Self = Self { nodelay: false, keepalive: false, keepidle: 0, keepintvl: 0, keepcnt: 0,
                                  reuseport: false, broadcast: false, gso: 0, shut: 0,
                                  mc_noloop: false, mc_ttl: 1, mc_if: 0, mc_addr: [0; 4], ttl: 0, hops0: false, tos: 0, pmtud1: 0, dontfrag: false,
-                                 recv: 0, bind_lock: 0, rcvtimeo: 0, sndtimeo: 0, linger: false, linger_s: 0, rcvbuf: 0, cork: false, user_timeout: 0, sndbuf: 0, passcred: false, dg_peer: 0, dg_wait: 0, v6only: false, recv6: 0, icmp6f: [0; 8], dev: 0 };
+                                 recv: 0, bind_lock: 0, rcvtimeo: 0, sndtimeo: 0, linger: false, linger_s: 0, rcvbuf: 0, cork: false, user_timeout: 0, sndbuf: 0, passcred: false, dg_peer: 0, dg_wait: 0, v6only: false, recv6: 0, icmp6f: [0; 8], dev: 0, dev_ns: 0 };
 }
 
 /// The rows of descriptions with a non-default `SockOpts`.
@@ -4502,6 +4504,7 @@ mod listen;
 mod sockfree;
 mod resetq;
 mod tcplimit;
+mod devopt;
 mod optrows;
 mod unixdg;
 mod rxcheck;
@@ -6022,7 +6025,7 @@ fn bind_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockAddr
         // socket (unreachable). With a tun/tap it receives from the
         // first datagram on, as on Linux (not only from the first read).
         if me.netns() == 0 || vif::lo_up_sid(me.netns()).is_some() || tunbe::has_vifs(me.netns()) {
-            if let Err(e) = udp_materialize(pid, slot, None, 0, server) { return err_reply(e); }
+            if let Err(e) = udp_materialize(pid, slot, None, 0, server) { bind_undo(pid, slot, me.ofd); return err_reply(e); }
         }
     }
     ok_reply()
@@ -6611,6 +6614,20 @@ fn udp_materialize(pid: u32, slot: usize, dest: Option<IpAddress>, scope: u32, s
     // has a socket to wait on: re-probe under its key.
     sock_state_moved(&old_keys);
     Ok(())
+}
+
+/// bind() found no memory for the buffers of the UDP socket `ofd`: it is unbound again, so that the call can be made once more
+/// (`handle` does, at the limit of a cgroup) and does not find a bound socket.
+fn bind_undo(pid: u32, slot: usize, ofd: u32) {
+    let mut tbls = SOCK_TABLES.lock();
+    let Some(e) = find_tbl(pid, &mut *tbls).and_then(|t| t.socks.get_mut(slot)) else { return };
+    // Another thread may have closed it, or given it its buffers meanwhile.
+    if !e.in_use || e.ofd != ofd || !matches!(e.state, SockState::InetBound { .. }) { return; }
+    e.state = SockState::Unbound { domain: e.domain, sock_type: e.sock_type };
+    e.bound_port = 0;
+    share_state(&mut *tbls, pid, slot);
+    // The interface (`dev`) stays: the program gave the socket that one before.
+    SOCK_OPTS.update(ofd, |o| SockOpts { bind_lock: 0, ..o });
 }
 
 /// connect(AF_UNSPEC) on an AF_INET socket; `None` when the slot is not one
