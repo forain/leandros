@@ -34,7 +34,12 @@ def main():
         r = driver.serial_run(f"/bin/vttest consolehold {FILE}", timeout=60, arch=arch, ser=ser)
         check("ttyhangup_hold", r["rc"] == 0, r["output"].strip()[-200:])
         ser.send(b"exit\r")
-        time.sleep(1)
+        # init waits a second and hangs the console up before it starts the next login, and that drops what was typed
+        # until then: a name sent before the new prompt would be lost.
+        end = time.time() + 60 * (driver.wait_scale(arch) if arch else 1)
+        while not (there := driver.console_at_login()) and time.time() < end:
+            time.sleep(0.25)
+        check("ttyhangup_login_prompt", there)
     finally:
         ser.close()
     lg = subprocess.run([sys.executable, os.path.join(HERE, "driver.py"), "login", "root", "root", "180"],
