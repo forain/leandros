@@ -655,6 +655,7 @@ NIGHT_SLOW = [
                 "host:netroamtest.py",
                 "host:nvmeqtest.py",
                 "host:pagecache-crashtest.py",
+                "host:suitetest.py f2fslxcp",
                 *LXCP,
                 "host:udiskstest.py",  # two boots, not timed yet: limit 30 min
                 "host:xfsrecov.py",
@@ -853,6 +854,11 @@ SUITES = {
     "mountkill": ["/bin/f2fstest mountkill /home"],
     # lane fsquick: 8 processes open/close/stat/create/unlink on f2fs /home for 60 s, watchdog on a hang.
     "f2fsstress": ["/bin/f2fstest stress /home 60 8"],
+    # The root and home volume with checkpoints in Linux's own form (boot option f2fs.lxcp=1, set in main()).
+    "f2fslxcp": ["""dmesg | grep -q "checkpoints in Linux's form (lxcp)" && ! dmesg | grep -q 'lxcp ignored\\|(lxcp off)'""",
+                 "/bin/f2fstest mmaporphan /root", "/bin/f2fstest trunc_cold /home", "/bin/f2fstest ostree /home/ostreetest 1 2 1500",
+                 "/bin/f2fstest orphanreuse /home/orphanreuse", "/bin/f2fstest odirect /home", "/bin/f2fstest umountbusy /home",
+                 "/bin/f2fstest romap /home", "/bin/f2fstest mountkill /home", "/bin/f2fstest stress /home 60 8"],
     "regress": ["/bin/vttest early", "/bin/vttest", *FULL_GUEST, *FULL_HOST, *FULL_OWN, "host:failevidtest.py", "host:oomsplittest.py", "host:speedcontroltest.py", "host:cosmiccachetest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/scmtest bind", "/bin/scmtest cred", "/bin/fusetest",
                 "/bin/polltest", "/bin/fdmaxtest", "/bin/mqtest", "/bin/sysvtest", "/bin/pipebw", "/bin/forktest", "/bin/shmtest", "/bin/exectest", "/bin/exectest outdir", "/bin/exectest mvmount", "/bin/execdev", "/bin/memfdtest", "/bin/conmontest", "/bin/exitracetest", "/bin/pthreadtest", "/bin/futextest", "/bin/mmapfixrace", "/bin/tlbreuse 15",
                 "/bin/epolltest", "/bin/wakepolltest", "/bin/strtest", "/bin/floattest", "/bin/uinputtest", RAWLINE_CHECK, SYSFS_CHECK, "/bin/mnttest sysfsbind",
@@ -3008,7 +3014,7 @@ def main(argv, _claimed=False):
         cmdline = "pm.s3=1 nosmp"
     # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)
     if cmdline is None:
-        cmdline = " ".join(dict.fromkeys(k for n, k in (("tmplazy", "mm.tmplazy=1"), ("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1"), ("memfdmemfs", "memfd.memfs=1")) if n in suites)) or None
+        cmdline = " ".join(dict.fromkeys(k for n, k in (("tmplazy", "mm.tmplazy=1"), ("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1"), ("memfdmemfs", "memfd.memfs=1"), ("f2fslxcp", "f2fs.lxcp=1")) if n in suites)) or None
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "smbus" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["i2c.stub=1"]))
     if "aio" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["aio=1"]))
