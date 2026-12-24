@@ -1132,6 +1132,9 @@ static mut CURRENT_CTX:   [*mut CpuContext; MAX_CPUS] = [core::ptr::null_mut(); 
 /// PID running on each CPU (0 = idle / in scheduler).  Atomic because
 /// `wake_up_an_idle_cpu` reads other CPUs' slots to find an idle target.
 static CURRENT_PID: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
+/// The task that ran last on each CPU, set when it is switched out: a task that kept interrupts masked until it parked or ended
+/// gets its late tick after that, when `CURRENT_PID` is 0 already.
+static LAST_RAN_PID: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
 /// TGID of the task running on each CPU (0 = idle / in scheduler), published
 /// by the dispatch path alongside [`CURRENT_PID`].
 ///
@@ -1363,6 +1366,8 @@ extern "C" {
     /// `_self` form is called by the CPU itself and registers it on first use.
     fn arch_steal_ns_self(cpu: usize) -> u64;
     fn arch_steal_ns(cpu: usize) -> u64;
+    /// The host reports the stolen time of `cpu` (otherwise `arch_steal_ns` is always 0).
+    fn arch_steal_known(cpu: usize) -> bool;
     pub fn arch_alloc_page_table_root() -> usize;
     /// Send a reschedule IPI to `cpu` (x86-64: LAPIC vector 0x40; AArch64: SGI 1).
     fn arch_send_resched_ipi(cpu: usize);
@@ -8422,14 +8427,15 @@ static WD_TOLD: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_
 
 /// A CPU that the watchdog had reported ticks again: how long it was silent, and what the first interrupt found it doing. A loop
 /// that keeps interrupts masked is found where it opens them, the same place each time; a CPU that the host had paused, anywhere.
-fn watchdog_over(id: usize, pid: u32, (gap, pc, stolen): (u64, u64, u64)) {
+fn watchdog_over(id: usize, t: wedge::LateTick) {
     extern "C" { fn arch_serial_putc(c: u8); }
     let put = |b: u8| if wedge::enabled() { wedge::raw_str(core::str::from_utf8(&[b]).unwrap_or("?")) } else { unsafe { arch_serial_putc(b) } };
     let s = |m: &str| { wdog_kl(m.as_bytes()); for &b in m.as_bytes() { put(b) } };
     let n = |v: u64| { wdog_kl_num(v, 10); wedge::fmt_dec(v, &mut |b| put(b)) };
-    s("\n[WDOG] cpu"); n(id as u64); s(" ticks again after "); n(gap); s(" ms: pid="); n(pid as u64);
-    if pc != 0 { s(" interrupted at "); wdog_kl_num(pc, 16); wedge::fmt_hex(pc, &mut |b| put(b)); }   // aarch64 keeps it
-    if cfg!(target_arch = "x86_64") { s(", taken by the host for "); n(stolen); s(" ms"); }
+    s("\n[WDOG] cpu"); n(id as u64); s(" ticks again after "); n(t.gap_ms); s(" ms: pid="); n(t.pid as u64);
+    if t.idle { s(" (idle)"); }
+    if t.pc != 0 { s(" interrupted at "); wdog_kl_num(t.pc, 16); wedge::fmt_hex(t.pc, &mut |b| put(b)); }   // aarch64 keeps it
+    if let Some(ms) = t.stolen_ms { s(", taken by the host for "); n(ms); s(" ms"); }
     s("\n");
 }
 
@@ -8595,11 +8601,14 @@ pub fn timer_tick_irq(elapsed: u64) {
     if elapsed > 1 && id < MAX_CPUS && IDLE_SINCE[id].load(Ordering::Relaxed) == 0 {
         LATE_TICK_MAX.fetch_max(elapsed, Ordering::Relaxed);
     }
-    let (cpu, pid) = (id.min(MAX_CPUS - 1), CURRENT_PID[id.min(MAX_CPUS - 1)].load(Ordering::Relaxed));
-    let late = wedge::tick_note(cpu, monotonic_ns(), pid, cpu_idle(cpu), cpu_steal_ns(cpu));
+    let cpu = id.min(MAX_CPUS - 1);
+    let (idle, now) = (cpu_idle(cpu), CURRENT_PID[cpu].load(Ordering::Relaxed));
+    let pid = if now == 0 && !idle { LAST_RAN_PID[cpu].load(Ordering::Relaxed) } else { now };
+    let stolen = unsafe { arch_steal_known(cpu) }.then(|| cpu_steal_ns(cpu));
+    let late = wedge::tick_note(cpu, monotonic_ns(), pid, idle, stolen);
     if WD_TOLD[cpu].load(Ordering::Relaxed) {
         WD_TOLD[cpu].store(false, Ordering::Relaxed);
-        if let Some(l) = late { watchdog_over(cpu, pid, l); }
+        if let Some(l) = late { watchdog_over(cpu, l); }
     }
     // The watchdog counts INTERRUPTS taken (is this CPU alive?), not time.
     let mine = LOCAL_TICKS[id.min(MAX_CPUS - 1)].fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -10348,6 +10357,7 @@ fn scheduler_run_loop() -> ! {
                 pid = CURRENT_PID[id].load(Ordering::Relaxed);
                 CURRENT_CTX[id] = core::ptr::null_mut();
                 CURRENT_PID[id].store(0, Ordering::Relaxed);
+                LAST_RAN_PID[id].store(pid, Ordering::Relaxed);
                 CURRENT_TGID[id].store(0, Ordering::Relaxed);
                 CURRENT_PIDNS[id].store(0, Ordering::Relaxed);
                 CURRENT_AS[id].store(core::ptr::null_mut(), Ordering::Release);

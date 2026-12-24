@@ -110,6 +110,10 @@ pub extern "C" fn arch_steal_ns_self(_cpu: usize) -> u64 { 0 }
 #[no_mangle]
 pub extern "C" fn arch_steal_ns(_cpu: usize) -> u64 { 0 }
 
+/// See `arch_steal_ns_self`.
+#[no_mangle]
+pub extern "C" fn arch_steal_known(_cpu: usize) -> bool { false }
+
 pub fn init(boot_info: &boot::BootInfo) {
     unsafe {
         // Initialize MMU features and memory attributes (MAIR_EL1)

@@ -466,7 +466,8 @@ extern "C" fn pp2_a(_arg: *mut c_void) -> *mut c_void {
             let now = now_us();
             if r == 0 || r == EAGAIN {
                 let lat = now - WROTE_A_US;
-                if lat > MAX_A_US { MAX_A_US = lat; note_late(lat); }
+                if lat > MAX_A_US { MAX_A_US = lat; }
+                note_late(lat);
                 SUM_A_US += lat;
                 CNT_A += 1;
             } else {
@@ -498,7 +499,8 @@ extern "C" fn pp2_b(_arg: *mut c_void) -> *mut c_void {
             let now = now_us();
             if r == 0 || r == EAGAIN {
                 let lat = now - WROTE_B_US;
-                if lat > MAX_B_US { MAX_B_US = lat; note_late(lat); }
+                if lat > MAX_B_US { MAX_B_US = lat; }
+                note_late(lat);
                 SUM_B_US += lat;
                 CNT_B += 1;
             } else {
@@ -621,7 +623,8 @@ extern "C" fn ring_thread(arg: *mut c_void) -> *mut c_void {
             let now = now_us();
             if r == 0 || r == EAGAIN {
                 let lat = now - RWROTE_US[idx];
-                if lat > RMAX_US[idx] { RMAX_US[idx] = lat; note_late(lat); }
+                if lat > RMAX_US[idx] { RMAX_US[idx] = lat; }
+                note_late(lat);
                 RSUM_US[idx] += lat;
                 RCNT[idx] += 1;
             } else {
@@ -761,7 +764,8 @@ extern "C" fn epp_a(_arg: *mut c_void) -> *mut c_void {
             let now = now_us();
             if ok {
                 let lat = now - EWROTE_A_US;
-                if lat > EMAX_A_US { EMAX_A_US = lat; note_late(lat); }
+                if lat > EMAX_A_US { EMAX_A_US = lat; }
+                note_late(lat);
                 ESUM_A_US += lat;
                 ECNT_A += 1;
             } else {
@@ -790,7 +794,8 @@ extern "C" fn epp_b(_arg: *mut c_void) -> *mut c_void {
             let now = now_us();
             if ok {
                 let lat = now - EWROTE_B_US;
-                if lat > EMAX_B_US { EMAX_B_US = lat; note_late(lat); }
+                if lat > EMAX_B_US { EMAX_B_US = lat; }
+                note_late(lat);
                 ESUM_B_US += lat;
                 ECNT_B += 1;
             } else {
@@ -906,7 +911,8 @@ extern "C" fn wfi_peer(_arg: *mut c_void) -> *mut c_void {
             v = WWORD.load(Ordering::SeqCst);
             if r == 0 || r == EAGAIN {
                 let lat = now - WWROTE_US;
-                if lat > WMAX_US { WMAX_US = lat; note_late(lat); }
+                if lat > WMAX_US { WMAX_US = lat; }
+                note_late(lat);
                 WSUM_US += lat;
                 WCNT += 1;
             } else {
