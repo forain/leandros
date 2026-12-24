@@ -99,11 +99,9 @@ def run():
             return
     for line in CONF.splitlines():
         serial(f"echo '{line}' >> {D}/conf")
-    # As init starts it: outside of any login. (In parentheses: serial_run appends "; ...", an error after a bare "&".)
-    serial(f"( setsid sh -c 'echo 4294967295 > /proc/self/loginuid; echo $$ > {D}/pid; "
-           f"exec {D}/greetd -s {D}/sock -c {D}/conf' < /dev/null > {D}/log 2>&1 & )")
+    serial(f"/bin/vttest nologin {D}/pid {D}/greetd -s {D}/sock -c {D}/conf < /dev/null > {D}/log 2>&1")
     s = later(0)
-    if not step("session_has_keyboard", works(s), f"{s or serial(f'cat {D}/log')[-300:]}"):
+    if not step("session_has_keyboard", works(s), str(s)):
         return
     ids = re.findall(r"^ID (\d+) (\d+)", serial(EACH + "echo ID $(cat $p/loginuid) $(cat $p/sessionid); done"), re.M)
     step("session_has_no_login_id", bool(ids) and all(i == ("4294967295",) * 2 for i in ids), str(ids))
@@ -119,6 +117,17 @@ def run():
     step("session_keeps_keyboard", works(s2), str(s2))
 
 
+def why():
+    """What a failed run has to say: greetd's log, its processes with their terminal, session and login, and what the
+    keyboard answers, to the session and to somebody of this login."""
+    for what, cmd in (("log", f"tail -n 40 {D}/log"), ("session", f"tail -n 2 {D}/state/kbd"),
+                      ("processes (pid, name, state, parent, group, sid, tty; login uid, session id)",
+                       f"for p in $({OURS}); do echo $(cut -d' ' -f1-7 /proc/$p/stat) LOGIN $(cat /proc/$p/loginuid) $(cat /proc/$p/sessionid); done"),
+                      ("keyboard", "ls -l /dev/input/event0; /bin/vttest kbd; cat /proc/self/sessionid"),
+                      ("kernel", "dmesg | /usr/bin/rg -i 'evdev|input:|login' | tail -n 15")):
+        print(f"--- {what}\n{serial(cmd).strip()[-3000:]}", flush=True)
+
+
 def clean_up():
     """End what the test started, however far it came: greetd first, or it would begin its next session."""
     out = serial(f"[ -s {D}/pid ] && kill $(cat {D}/pid); for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; l=$({OURS}); "
@@ -131,6 +140,8 @@ def main():
     try:
         run()
     finally:
+        if FAILS:
+            why()
         clean_up()
     print("oldgreetd", "FAIL" if FAILS else "PASS")
     return 1 if FAILS else 0
