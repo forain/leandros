@@ -12407,6 +12407,15 @@ fn sys_openat2(dirfd: usize, path_ptr: usize, how_ptr: usize, size: usize) -> is
     vfs_open_resolved(kp.ptr(), flags, mode as usize)
 }
 
+/// Which mount of the caller's tree a namespace path is on, as far as st_dev does not tell: in namespace 0 a bind or alias mount
+/// (0: none).
+fn mount_id_at(ns: &[u8]) -> u32 {
+    match sched::current_mntns() {
+        0 => vfs::alias::mount_at(ns).map_or(0, |m| m.0),
+        mns => vfs::mnt::translate(mns, ns).map_or(0, |x| x.mnt_id),
+    }
+}
+
 /// lstat a namespace path: `Ok(st_mode, st_dev)` or the errno. Synthetic
 /// trees that only answer stat (parts of /proc) are stat'ed instead: they
 /// hold no symlinks a walk could follow.
@@ -12509,8 +12518,9 @@ fn is_magic_link(ns: &[u8]) -> bool {
 ///   when it would be followed).
 /// * RESOLVE_NO_MAGICLINKS: the /proc magic links are ELOOP (EXDEV under a
 ///   scope, as Linux).
-/// * RESOLVE_NO_XDEV: every component must be on `dirfd`'s filesystem
-///   (same st_dev), else EXDEV.
+/// * RESOLVE_NO_XDEV: every component must be on the mount the walk starts on
+///   (`dirfd`'s, or that of the root for an absolute path), else EXDEV. A bind
+///   mount is another mount, though its files have the same st_dev.
 fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, follow_final: bool) -> Result<Vec<u8>, isize> {
     const S_IFMT: u32 = 0o170000;
     const S_IFDIR: u32 = 0o040000;
@@ -12536,8 +12546,6 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
     // The point `..` and absolute names are anchored at.
     let anchor: Vec<u8> = if scoped { base.clone() } else { jail_root.clone() };
 
-    let base_dev = if resolve & RESOLVE_NO_XDEV != 0 { Some(ns_lstat(&base)?.1) } else { None };
-
     // Remaining components, last one at the bottom of the stack.
     let mut todo: Vec<Vec<u8>> = Vec::new();
     let push_path = |todo: &mut Vec<Vec<u8>>, p: &[u8]| {
@@ -12551,6 +12559,7 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
     } else {
         cur = base.clone();
     }
+    let start = if resolve & RESOLVE_NO_XDEV != 0 { Some((ns_lstat(&cur)?.1, mount_id_at(&cur))) } else { None };
     push_path(&mut todo, raw);
     let (mut hops, mut swapped) = (0u32, 0u32);
 
@@ -12568,8 +12577,8 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
             let mut last = cur.len() - 1;
             while last > 0 && cur[last] != b'/' { last -= 1; }
             cur.truncate(if last == 0 { 1 } else { last });
-            if let Some(d) = base_dev {
-                if ns_lstat(&cur)?.1 != d { return Err(-18); }
+            if let Some(m) = start {
+                if (ns_lstat(&cur)?.1, mount_id_at(&cur)) != m { return Err(-18); }
             }
             continue;
         }
@@ -12594,7 +12603,7 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
             Err(-2) if is_last => { cur = next; break; }
             Err(e) => return Err(e),
         };
-        if let Some(d) = base_dev { if dev != d { return Err(-18); } }
+        if let Some(m) = start { if (dev, mount_id_at(&next)) != m { return Err(-18); } }
         if mode & S_IFMT == S_IFLNK && !(is_last && !follow_final) {
             if resolve & RESOLVE_NO_SYMLINKS != 0 { return Err(-40); } // ELOOP
             hops += 1;
@@ -12617,6 +12626,9 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
             if target.first() == Some(&b'/') {
                 if resolve & RESOLVE_BENEATH != 0 { return Err(-18); }
                 cur = anchor.clone();
+                if let Some(m) = start {
+                    if (ns_lstat(&cur)?.1, mount_id_at(&cur)) != m { return Err(-18); }
+                }
             }
             push_path(&mut todo, &target);
             continue;
