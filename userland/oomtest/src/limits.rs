@@ -66,6 +66,7 @@ fn sockets() -> Result<String, String> {
             if udp_socket() >= 0 { continue; }
             if errno() != 12 { return 1; }
             let now = sockmem();
+            println!("limit_socket_memory: socket {n} refused at {now} bytes of {max}");
             return if n < 16 { 2 } else if now > max || now < max / 2 { 3 } else { 0 };
         }
         4
