@@ -32,6 +32,9 @@ struct Inbox {
     q: VecDeque<DgMsg>,
     charge: usize,
     seq: u64,
+    /// Edge counter of the senders that are connected to it: every message that is taken makes room. Each inbox starts at a
+    /// number of its own, so that a sender sees an edge too when the inbox goes away or it connects to another.
+    room: u64,
     /// `sock_id` this socket is connected to (0 = none): the only sender
     /// allowed to reach it (Linux `unix_may_send`).
     peer: u64,
@@ -41,6 +44,7 @@ struct Inbox {
 }
 
 static UNIX_INBOX: Mutex<BTreeMap<u64, Inbox>> = Mutex::new(BTreeMap::new());
+static ROOM_NEXT: AtomicU64 = AtomicU64::new(1);
 static AUTOBIND_NEXT: AtomicU32 = AtomicU32::new(1);
 
 /// Key of "the inbox of `sid` became readable".
@@ -115,7 +119,7 @@ fn name_of_sid(sid: u64) -> Option<Vec<u8>> {
 }
 
 pub(super) fn create(sid: u64, peer: u64) {
-    UNIX_INBOX.lock().insert(sid, Inbox { q: VecDeque::new(), charge: 0, seq: 0, peer, shut_rd: false, passcred: false });
+    UNIX_INBOX.lock().insert(sid, Inbox { q: VecDeque::new(), charge: 0, seq: 0, room: ROOM_NEXT.fetch_add(1, Ordering::Relaxed) << 32, peer, shut_rd: false, passcred: false });
 }
 
 /// SO_PASSCRED of the bound socket `sid` is `on`.
@@ -190,6 +194,7 @@ pub(super) fn pop(sid: u64, peek: bool) -> Pop {
             h.fds.unqueued();
             ib.charge = ib.charge.saturating_sub(h.data.len() + DGRAM_OVERHEAD);
             ib.seq = ib.seq.wrapping_add(1);
+            ib.room = ib.room.wrapping_add(1);
             drop(m);
             wmem_release(h.sender, h.data.len() + DGRAM_OVERHEAD);
             sched::wake_poll_key(wr_key(sid));
@@ -197,11 +202,6 @@ pub(super) fn pop(sid: u64, peek: bool) -> Pop {
         }
         None => Pop::Empty { shut: ib.shut_rd },
     }
-}
-
-/// `(queued, edge seq, shut_rd)` of an inbox.
-fn state_of(sid: u64) -> (bool, u64, bool) {
-    UNIX_INBOX.lock().get(&sid).map_or((false, 0, true), |ib| (!ib.q.is_empty(), ib.seq, ib.shut_rd))
 }
 
 /// Length of the head datagram (FIONREAD).
@@ -216,10 +216,16 @@ fn set_peer(sid: u64, peer: u64) {
 /// Poll answer of a datagram socket (`sid` = its bound id, 0 when unbound).
 pub(super) fn poll(sid: u64, ofd: u32) -> (u64, Option<u64>, Option<sched::PollTag>) {
     let o = sock_opts(ofd);
-    let (nonempty, seq, shut) = if sid != 0 { state_of(sid) } else { (false, 0, false) };
+    // Both inboxes with their counters in one look, and the shutdown bits as part of the counter.
+    let (nonempty, shut, peer_full, seq) = {
+        let m = UNIX_INBOX.lock();
+        let (nonempty, seq, shut) = if sid == 0 { (false, 0, false) }
+            else { m.get(&sid).map_or((false, 0, true), |ib| (!ib.q.is_empty(), ib.seq, ib.shut_rd)) };
+        let (full, room) = if o.dg_peer == 0 { (false, 0) } else { m.get(&o.dg_peer).map_or((false, 0), |ib| (is_full(ib, 0), ib.room)) };
+        (nonempty, shut, full, shut_edge(seq.wrapping_add(room), o.shut))
+    };
     let mut ev = 0u64;
     if nonempty || o.shut & SHUT_RD_BIT != 0 || (sid != 0 && shut) { ev |= POLLIN; }
-    let peer_full = o.dg_peer != 0 && UNIX_INBOX.lock().get(&o.dg_peer).map_or(false, |ib| is_full(ib, 0));
     if !peer_full { ev |= POLLOUT; }
     if o.shut & (SHUT_RD_BIT | SHUT_WR_BIT) == (SHUT_RD_BIT | SHUT_WR_BIT) { ev |= POLLHUP; }
     let mut keys = alloc::vec![sock_state_key(ofd)];
