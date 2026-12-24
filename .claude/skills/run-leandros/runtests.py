@@ -32,7 +32,7 @@ Options:
                              landlock landlocktest (off) + host:landlocktest.py (Landlock ABI 1: own boot with landlock=on, on tmpfs and on the root file system)
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
-                             blkflush host:blkflushtest.py + usbflushtest.py (usb-storage FUA/fsync; virtio-blk cache=writeback + nvme VWC=1: F_FLUSH / Flush+FUA used, fsync claim survives a SIGKILL x3)
+                             blkflush host:blkflushtest.py + usbflushtest.py (usb-storage FUA/fsync; virtio-blk cache=writeback + nvme VWC=1: F_FLUSH / Flush+FUA used, fsync claim survives a SIGKILL x3; UNMAP on usb-storage)
                              blkpgreg host:blkpgregtest.py alone (runtime GPT + BLKRRPART/BLKPG: new partition mounts, EBUSY, delete -> ENXIO)
                              xfsro    host:xfsrotest.py alone (XFS read-only server, gate G1: factory images xs/xr/xsp mounted ro, tree vs the Linux oracle manifest, write fence)
                              fatmod   host:fatmodtest.py (private FAT_FS=m build: fat.ko autoload by type vfat/exfat, EBUSY, reload x3, 200x race, blacklist, fatro and fatrw under =m)
@@ -1032,7 +1032,7 @@ SUITES = {
                 "host:f2fsnidtest.py",
                 # Unknown-outcome checkpoint commit: acked fsyncs survive (own boot, stops this VM).
                 "host:f2fscommittest.py",
-                "host:blkflushtest.py", "host:blkflushtest.py --dev nvme", "host:usbflushtest.py",
+                "host:blkflushtest.py", "host:blkflushtest.py --dev nvme", "host:usbflushtest.py", "host:usbflushtest.py discard",
                 # Atomic small writes: checkpoints per write (plain 1, cosmic-config 2) and power cuts
                 # between fsync / rename / dir fsync (lane f2fsckpt3; own boots, stops this VM).
                 *PARTS["host:f2fsckpttest.py"], "host:f2fsfulltest.py",
@@ -1297,7 +1297,7 @@ SUITES = {
     "f2fsnid": ["host:f2fsnidtest.py"],
     "f2fsatomic": ["host:f2fsatomictest.py"],  # probe stall while f2fs atomic commits run (own boot, ~4 min)
     "f2fscommit": ["host:f2fscommittest.py"],
-    "blkflush": ["host:blkflushtest.py", "host:blkflushtest.py --dev nvme", "host:usbflushtest.py"],
+    "blkflush": ["host:blkflushtest.py", "host:blkflushtest.py --dev nvme", "host:usbflushtest.py", "host:usbflushtest.py discard"],
     "f2fsckpt": PARTS["host:f2fsckpttest.py"],
     "trialwatch": PARTS["host:trialwatchtest.py"],
     "f2fsgc": ["host:f2fsgctest.py"],
