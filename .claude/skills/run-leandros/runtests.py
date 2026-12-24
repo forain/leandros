@@ -710,7 +710,7 @@ REGRESS2 = [
 # both moves to regress (FULL_OWN, FULL_GUEST or FULL_HOST).
 NIGHT_FIRST = [
                 *[alone(x) for x in (
-                    "aio", "cpuidlepoll", "cpuidleteo", "drm", "el2boot", "farun", "forkrestart", "fuseoom", "keysel", "memfdmemfs", "memfsall", "oomfail",
+                    "aio", "cpuidlepoll", "cpuidleteo", "drm", "el2boot", "farun", "forkrestart", "fuseoom", "keysel", "memfdmemfs", "memfsall", "memlimits", "oomfail",
                     "oomfloor", "oomtables", "smbus", "tasktabinj", "tmplazy", "uvc")],
                 "/bin/cgtest cpu", "/bin/exectest ptrace off", "/bin/i801test", "/bin/inotifytest force", "/bin/mmapfixrace brk",
                 "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug",
@@ -1354,6 +1354,7 @@ SUITES = {
     # Discovery, not a gate: every allocation of the corpus fails once, with no list of known sites; a site without an error path ends
     # its process (KFAIL-KILLED), one under a spin lock still stops the kernel. Alone in its boot (knobs set below).
     "oomkfailkill": ["/bin/oomtest kfail"],
+    "memlimits": ["/bin/oomtest limits"],  # the limits for all shared memory and all socket buffers, booted with mm.shmmax_mb and net.maxmem_mb (set below)
     "memcg": ["/bin/oomtest memcg", "/bin/cgtest"],  # memory.max of a cgroup, booted with memcg=1 (set below); cgtest again with accounting on
     "oomfail": ["/bin/oomtest failinj", "/bin/oomtest failsites", "/bin/oomtest tmpfault", "/bin/pcachetest truncrace", "/bin/memfstest", "/bin/fdmaxtest"],  # mm fault injection (mm.failinj=1; failsites also kmem.failinj=1, set below)
     "oomklog": ["/bin/oomtest klog"],  # /proc/klog: content at 40/100/300 KiB of log, no 64 KiB+ heap request, ENOMEM not panic (mm.failinj=1)
@@ -3000,6 +3001,7 @@ def main(argv, _claimed=False):
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "smbus" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["i2c.stub=1"]))
     if "aio" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["aio=1"]))
+    if "memlimits" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["mm.shmmax_mb=64", "net.maxmem_mb=64"]))
     if "memcg" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["memcg=1"]))
     if "oomkfailkill" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1", "kalloc.kill=1", "kfail.noknown=1"]))
     if "tasktabinj" in suites and cmdline is None:

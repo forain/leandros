@@ -52,6 +52,7 @@
 //! usage: oomtest [case]    (default: all cases)
 
 mod kfail;
+mod limits;
 mod memcg;
 mod procseq;
 mod ckbuf;
@@ -2942,6 +2943,11 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("kfail-leaf") { kfail::leaf(&std::env::args().skip(2).collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("kfail") {
         let f = kfail::run(std::env::args().nth(2).as_deref());
+        println!("{}", if f == 0 { "OOMTEST: PASS" } else { "OOMTEST: FAIL" });
+        std::process::exit(f as i32);
+    }
+    if std::env::args().nth(1).as_deref() == Some("limits") {
+        let f = limits::run();
         println!("{}", if f == 0 { "OOMTEST: PASS" } else { "OOMTEST: FAIL" });
         std::process::exit(f as i32);
     }
