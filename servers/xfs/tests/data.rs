@@ -174,6 +174,41 @@ fn random_changes_agree_with_a_model() {
     }
 }
 
+/// Files whose last block holds a few bytes are read from the disk: less than a sector, a whole one, and one byte to each side. In one
+/// write or two, alone in the file or behind whole blocks that lie somewhere else.
+#[test]
+fn short_ends_from_the_disk() {
+    let _g = alone();
+    set_data_break(0);
+    let Some(m) = mount() else { return };
+    let mut want = BTreeMap::new();
+    for n in [1usize, 8, 511, 512, 513, 1023, 4095, 4096, 4097, 4096 + 511, 8192 + 8] {
+        for parts in 1..=2 {
+            let name = format!("n{n}-{parts}");
+            let d: Vec<u8> = (0..n).map(|i| 1 + (i % 251) as u8).collect();
+            let i = m.create(&name);
+            let (a, b) = d.split_at(if parts == 1 { n } else { n / 2 });
+            for (at, p) in [(0, a), (a.len(), b)] { if !p.is_empty() { assert_eq!(m.write(i, at as u64, p), Ok(p.len())); } }
+            // a block of its own, away from the first ones: the read of it starts there
+            let far = 40_960usize;
+            m.write(i, far as u64, &d).unwrap();
+            m.sync();
+            m.cache.drop_clean(i.0);
+            let mut w = d.clone();
+            w.resize(far, 0);
+            w.extend_from_slice(&d);
+            same(&name, &m.read(i), &w);
+            m.truncate(i, n as u64).unwrap();
+            m.sync();
+            m.cache.drop_clean(i.0);
+            same(&name, &m.read(i), &d);
+            m.close(i);
+            want.insert(name, d);
+        }
+    }
+    m.end(&want);
+}
+
 /// A file of many blocks is cut inside a block and made longer over block boundaries, each time by somebody who opens and closes it.
 /// Every byte has a value of its own place, so that a block in a wrong place is noticed too.
 #[test]

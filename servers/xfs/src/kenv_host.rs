@@ -169,7 +169,8 @@ pub mod host {
     pub fn sections() -> i32 { SECTIONS.with(|c| c.get()) }
 }
 
-pub fn blk_read(dev: usize, byte: u64, buf: &mut [u8]) -> bool { host::disk(dev).read(byte, buf) }
+/// Whole sectors, at least one: the kernel's block layer refuses anything else (`raw_locate`).
+pub fn blk_read(dev: usize, byte: u64, buf: &mut [u8]) -> bool { !buf.is_empty() && byte % 512 == 0 && buf.len() % 512 == 0 && host::disk(dev).read(byte, buf) }
 pub fn blk_has_xfs(dev: usize) -> bool { let mut b = [0u8; 512]; blk_read(dev, 0, &mut b) && &b[..4] == b"XFSB" }
 
 pub struct FenceOwner;

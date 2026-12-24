@@ -464,9 +464,9 @@ impl<'a> File<'a> {
             match e {
                 Some(e) if !e.unw => {
                     let byte = self.m.fs.sb.fsb_daddr(e.fsb + (b - e.off)) * 512;
-                    // the device reads whole sectors
+                    // the device reads whole sectors, at least one
                     let whole = n / 512 * 512;
-                    self.m.fs.dev().raw(byte, &mut part[..whole]).map_err(|_| fscore::EIO)?;
+                    if whole != 0 { self.m.fs.dev().raw(byte, &mut part[..whole]).map_err(|_| fscore::EIO)?; }
                     if whole < n {
                         let mut s = [0u8; 512];
                         self.m.fs.dev().raw(byte + whole as u64, &mut s).map_err(|_| fscore::EIO)?;
