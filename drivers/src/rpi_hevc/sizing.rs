@@ -37,6 +37,10 @@ pub fn checksum(b: &[u8]) -> u64 {
 /// Timeouts in a row after which the decoder is no longer reset but stays off.
 pub const RESETS_MAX: u32 = 3;
 
+/// `hevc.test` goes on to the next clip after `bad` bad frames: only when a timeout was answered with a reset, whose
+/// effect the next clips show.
+pub fn test_goes_on(bad: usize, was_reset: bool) -> bool { bad == 0 || was_reset }
+
 /// Did switching the clock off and on reset the block? `before` / `after`: registers the job had programmed. Proven only when
 /// the firmware said the clock was off, and every one that was not 0 reads 0 now. A block that keeps its registers
 /// was only paused and may go on writing to the buffers of the job.
