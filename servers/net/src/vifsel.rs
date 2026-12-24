@@ -53,7 +53,8 @@ pub(crate) fn macvlan_rx(v: &VifTable, low: Sid, f: &[u8]) -> (u64, bool) {
     if f.len() < 14 { return (0, false); }
     // One of them sent it and the switch outside gave it back.
     let back = macvlans(v, low).find(|x| x.2[..] == f[6..12]);
-    let ok = |x: &(Sid, u32, [u8; 6])| back.is_none_or(|b| b.0 != x.0 && b.1 != MACVLAN_PRIVATE && x.1 == MACVLAN_VEPA);
+    // The bridge links have had what one of theirs sent, but not what a VEPA one did.
+    let ok = |x: &(Sid, u32, [u8; 6])| back.is_none_or(|b| b.0 != x.0 && b.1 != MACVLAN_PRIVATE && (x.1 == MACVLAN_VEPA || x.1 == MACVLAN_BRIDGE && b.1 == MACVLAN_VEPA));
     if f[0] & 1 != 0 { return (macvlans(v, low).filter(ok).fold(0, |m, x| m | 1 << x.0), false); }
     match macvlans(v, low).find(|x| x.2[..] == f[..6]) {
         Some(x) => (if back.is_none_or(|b| b.0 != x.0 && b.1 != MACVLAN_PRIVATE && x.1 != MACVLAN_PRIVATE) { 1 << x.0 } else { 0 }, true),
@@ -338,7 +339,8 @@ mod tests {
         assert_eq!(macvlan_rx(&v, 1, &[0xff; 13]), (0, false));
         // Given back by the switch: the bridge ones had it already, the private one never gets it.
         assert_eq!(macvlan_rx(&v, 1, &f(all, mac(10))), (bits(&[12]), false));
-        assert_eq!(macvlan_rx(&v, 1, &f(all, mac(12))), (0, false));
+        assert_eq!(macvlan_rx(&v, 1, &f(all, mac(12))), (bits(&[10, 11]), false));
+        assert_eq!(macvlan_rx(&v, 1, &f(all, mac(13))), (0, false));
         assert_eq!(macvlan_rx(&v, 1, &f(mac(12), mac(10))), (bits(&[12]), true));
         assert_eq!(macvlan_rx(&v, 1, &f(mac(13), mac(10))), (0, true));
         assert_eq!(macvlan_rx(&v, 1, &f(mac(10), mac(13))), (0, true));
