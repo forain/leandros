@@ -1262,7 +1262,7 @@ pub(crate) fn flush_all(port: u32) -> R<()> {
 pub(crate) fn flush_to_unmount(port: u32) -> bool {
     let Some((lo, hi)) = fscore::fast::key_range_of_port(port) else { return true };
     let aops = F2fsAs { port };
-    let p = fscore::filemap::writeback_all_pass(&fm_of(port, &aops, WritePolicy::Back), lo, hi, false);
+    let p = fscore::filemap::writeback_all_pass(&fm_of(port, &aops, WritePolicy::Back), lo, hi, false, true);
     if let Some(e) = p.err {
         crate::dbg_str("[F2FS] umount: "); crate::dbg_dec(p.failed);
         crate::dbg_str(" pages could not be written, their data is lost: errno "); crate::dbg_dec(e.0 as usize); crate::dbg_str("\n");

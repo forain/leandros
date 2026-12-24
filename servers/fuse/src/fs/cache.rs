@@ -366,7 +366,7 @@ impl FuseFs {
         }
         // A failed write-back (an earlier msync(MS_ASYNC) or flusher round) leaves clean pages and a recorded error:
         // the handle still has to see it, so an idle inode only skips the write-back.
-        if !idle { self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Back, |fm, k| { let p = filemap::writeback_all_pass(fm, k, k, kill); all = p.deferred == 0 && !p.killed; });
+        if !idle { self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Back, |fm, k| { let p = filemap::writeback_all_pass(fm, k, k, kill, true); all = p.deferred == 0 && !p.killed; });
             // Those that others sent, before the errors are looked at.
             if self.late_wait(ino, 0, u64::MAX, &kenv::fatal).is_err() { all = false; }
         }

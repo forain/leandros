@@ -962,9 +962,59 @@ pub static WB_NOMEM: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 pub const WB_SMALL: usize = 8;
 
 /// What one [`writeback_pass`] did, in pages. `deferred`: the filesystem wants them later (EAGAIN), they stay dirty. `err`: the
-/// first error of a failed page (it is clean now, its data is lost). `killed`: a fatal signal ended a killable pass early.
+/// first error of a failed page (it is clean now, its data is lost) and `ino` that page's file. `killed`: a fatal signal ended a
+/// killable pass early. `stopped`: the device kept failing and the pass left the rest dirty, untried (see [`Tries`]); `hung_ns`: the
+/// time that went into calls that failed with an error of the device.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct Pass { pub written: usize, pub failed: usize, pub deferred: usize, pub err: Option<Errno>, pub killed: bool }
+pub struct Pass { pub written: usize, pub failed: usize, pub deferred: usize, pub err: Option<Errno>, pub ino: u64, pub killed: bool,
+                  pub stopped: bool, pub hung_ns: u64 }
+impl Pass {
+    /// Add what a later pass did; what is left is what that one left.
+    pub fn add(&mut self, p: &Pass) {
+        if self.err.is_none() { (self.err, self.ino) = (p.err, p.ino); }
+        self.written += p.written;
+        self.failed += p.failed;
+        self.hung_ns += p.hung_ns;
+        (self.deferred, self.killed, self.stopped) = (p.deferred, p.killed, p.stopped);
+    }
+}
+
+/// Device errors in a row after which a pass stops.
+const TRY_ERRS: u32 = 3;
+/// Time after which a pass stops trying pages one by one, and that calls which fail may take before a caller gives up on the device.
+const TRY_NS: u64 = 1_000_000_000;
+
+/// The pages that one pass tried by themselves. A piece that fails is tried page by page, so that one bad page costs only itself;
+/// a device that is there but does not answer would make each of them wait for its timeout. So the pass ends after [`TRY_ERRS`]
+/// errors of the device in a row, or after [`TRY_NS`]: the pages it did not try stay dirty. At least one page was given up or
+/// written before that, so passes that follow each other come to an end. `whole`: no single tries after such an error, the piece is
+/// given up with one wait, and the pass goes on (for callers that must come to an end, see [`Retry`]).
+struct Tries { whole: bool, row: u32, took: u64, stop: bool }
+impl Tries {
+    /// After one call that took `ns`; `one`: it was a single try after its piece had failed.
+    fn after(&mut self, res: &R<()>, ns: u64, one: bool, r: &mut Pass) {
+        let bad = matches!(res, Err(e) if of_device(*e));
+        if bad { r.hung_ns += ns; self.row += 1; } else { self.row = 0; }
+        if bad || one { self.took += ns; }
+        self.stop = !self.whole && (self.row >= TRY_ERRS || self.took >= TRY_NS);
+    }
+}
+/// Not "no room for this page", which is answered at once and says nothing about the next page, nor "later".
+fn of_device(e: Errno) -> bool { !matches!(e, EAGAIN | ENOSPC | EDQUOT | EFBIG) }
+
+/// What a caller does after a pass that stopped: another one, until the failing calls took [`TRY_NS`] together; then `finish`:
+/// passes that give up a failed piece as a whole, which end after one wait per piece; else none, and the pages stay dirty.
+struct Retry { finish: bool, whole: bool, hung: u64, n: usize }
+impl Retry {
+    fn new(finish: bool) -> Self { Retry { finish, whole: false, hung: 0, n: 0 } }
+    fn again(&mut self, p: &Pass) -> bool {
+        self.hung += p.hung_ns;
+        self.n += 1;
+        if self.hung < TRY_NS && self.n < MAX_PASSES { return true; }
+        self.whole = self.finish;
+        self.finish
+    }
+}
 
 /// One pass over the files with keys in `lo..=hi`: every page that is dirty when it begins is written once (at most
 /// about `max`; `mapped`: also pages a shared mapping holds). Never holds a cache lock across a filesystem call.
@@ -975,9 +1025,9 @@ pub struct Pass { pub written: usize, pub failed: usize, pub deferred: usize, pu
 /// cannot keep it from the colder ones after them.
 ///
 /// Needs no memory: without any for the full batch it works in batches of [`WB_SMALL`].
-pub fn writeback_pass(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool) -> Pass { pass(fm, lo, hi, max, mapped, false) }
+pub fn writeback_pass(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool) -> Pass { pass(fm, lo, hi, max, mapped, false, false) }
 
-fn pass(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool, killable: bool) -> Pass {
+fn pass(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool, killable: bool, whole: bool) -> Pass {
     if fm.policy != WritePolicy::Back || max == 0 { return Pass::default(); }
     // The common fsync: nothing, or a few pages, are dirty. Neither needs the 64-page heap buffers (two 2 KiB
     // allocations and their clearing for every call); the stack batch of WB_SMALL is the same code.
@@ -989,10 +1039,10 @@ fn pass(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool, killable: bool) -> 
         if !wb_nomem() && hb.try_reserve_exact(WB_BATCH).is_ok() && hp.try_reserve_exact(WB_BATCH).is_ok() {
             hb.resize(WB_BATCH, WbPage::EMPTY);
             hp.resize(WB_BATCH, NO_PAGE);
-            return pass_in(fm, scan, max, killable, &mut hb, &mut hp);
+            return pass_in(fm, scan, max, killable, whole, &mut hb, &mut hp);
         }
     }
-    pass_in(fm, scan, max, killable, &mut [WbPage::EMPTY; WB_SMALL], &mut [NO_PAGE; WB_SMALL])
+    pass_in(fm, scan, max, killable, whole, &mut [WbPage::EMPTY; WB_SMALL], &mut [NO_PAGE; WB_SMALL])
 }
 
 const NO_PAGE: DirtyPage = DirtyPage { pgoff: 0, frame_va: 0, len: 0 };
@@ -1000,8 +1050,9 @@ const NO_PAGE: DirtyPage = DirtyPage { pgoff: 0, frame_va: 0, len: 0 };
 const _: () = assert!(WB_BATCH <= 64);
 
 /// [`writeback_pass`] with the caller's buffers (equally long, at most 64).
-fn pass_in(fm: &Fm, mut scan: WbScan, max: usize, killable: bool, buf: &mut [WbPage], pages: &mut [DirtyPage]) -> Pass {
+fn pass_in(fm: &Fm, mut scan: WbScan, max: usize, killable: bool, whole: bool, buf: &mut [WbPage], pages: &mut [DirtyPage]) -> Pass {
     let mut r = Pass::default();
+    let mut t = Tries { whole, row: 0, took: 0, stop: false };
     let cap = buf.len().min(max);
     // The file the position is in, once the pass has begun to write it.
     let mut cur = None;
@@ -1016,13 +1067,15 @@ fn pass_in(fm: &Fm, mut scan: WbScan, max: usize, killable: bool, buf: &mut [WbP
             scan.end = fm.store.file_size(last.key).map_or(u64::MAX, |s| s.div_ceil(PAGE)).max(last.pgoff + 1);
         }
         (scan.key, scan.pgoff) = (last.key, last.pgoff + 1);
-        write_batch(fm, &buf[..n], pages, killable, &mut r);
+        write_batch(fm, &buf[..n], pages, killable, &mut t, &mut r);
+        // Not "done" either: there may be more behind this batch.
+        if t.stop { r.stopped = true; r.deferred = r.deferred.max(1); break; }
     }
     r
 }
 
 /// Write the pages of one batch (sorted by key and page) and release their pins.
-fn write_batch(fm: &Fm, batch: &[WbPage], pages: &mut [DirtyPage], killable: bool, r: &mut Pass) {
+fn write_batch(fm: &Fm, batch: &[WbPage], pages: &mut [DirtyPage], killable: bool, t: &mut Tries, r: &mut Pass) {
     let st = fm.store;
     st.mkclean(batch);
     let mut i = 0usize;
@@ -1042,30 +1095,41 @@ fn write_batch(fm: &Fm, batch: &[WbPage], pages: &mut [DirtyPage], killable: boo
             np += 1;
             live |= 1 << k;
         }
+        let t0 = st.now_ns();
         let res = match np {
             0 => Ok(()),
+            _ if t.stop => Err(EAGAIN),
             _ if killable => fm.aops.writepages_killable(ino, &pages[..np], &|| st.fatal()),
             _ => fm.aops.writepages(ino, &pages[..np]),
         };
         // The error is of one of the pages, and the file system may not have tried those behind it: each one by itself, so that only
-        // a page that cannot be written is given up. (Some are written twice. A server that does not answer is not asked 64 times.)
-        let each = np > 1 && matches!(&res, Err(e) if *e != EAGAIN) && fm.aops.error_is_of_a_page();
+        // a page that cannot be written is given up. (Some are written twice. A server that does not answer is not asked 64 times,
+        // nor a device: `Tries`.)
+        let each = np > 1 && matches!(&res, Err(e) if *e != EAGAIN && !(t.whole && of_device(*e))) && fm.aops.error_is_of_a_page();
+        if each { if matches!(&res, Err(e) if of_device(*e)) { r.hung_ns += st.now_ns().saturating_sub(t0); } }
+        else if np != 0 && !t.stop { t.after(&res, st.now_ns().saturating_sub(t0), false, r); }
         let mut n = 0usize;
         for (k, d) in batch[i..j].iter().enumerate() {
             if live & (1 << k) == 0 { st.writeback_done(d, true); continue; }
-            let page = &pages[n..n + 1];
+            let page = &mut pages[n..n + 1];
             n += 1;
-            let one = if !each { res } else if killable && st.fatal() || !fm.aops.error_is_of_a_page() { Err(EAGAIN) }
-                // cut off meanwhile
-                else if !st.still_dirty(d.key, d.pgoff, d.phys) || d.pgoff * PAGE >= st.file_size(key).unwrap_or(0) { Ok(()) }
-                else if killable { fm.aops.writepages_killable(ino, page, &|| st.fatal()) }
-                else { fm.aops.writepages(ino, page) };
+            let one = if !each { res } else if t.stop || killable && st.fatal() || !fm.aops.error_is_of_a_page() { Err(EAGAIN) } else {
+                let left = st.file_size(key).unwrap_or(0).saturating_sub(d.pgoff * PAGE);
+                if left == 0 || !st.still_dirty(d.key, d.pgoff, d.phys) { Ok(()) } // cut off meanwhile
+                else {
+                    page[0].len = left.min(PAGE) as u32; // or cut in the middle
+                    let t0 = st.now_ns();
+                    let one = if killable { fm.aops.writepages_killable(ino, page, &|| st.fatal()) } else { fm.aops.writepages(ino, page) };
+                    t.after(&one, st.now_ns().saturating_sub(t0), true, r);
+                    one
+                }
+            };
             match one {
                 Ok(()) => { st.writeback_done(d, true); r.written += 1; }
                 // Linux: a failed page is marked clean with the error recorded (EAGAIN: retry later).
                 Err(e) if e == EAGAIN => { st.writeback_done(d, false); r.deferred += 1; }
                 Err(e) => {
-                    r.err.get_or_insert(e);
+                    if r.err.is_none() { (r.err, r.ino) = (Some(e), ino.0); }
                     // Two passes (msync and the flusher) may have written the same page. The one that finished first has
                     // recorded the error and made the page clean: a second record would report one failure twice.
                     if st.still_dirty(d.key, d.pgoff, d.phys) {
@@ -1083,13 +1147,17 @@ fn write_batch(fm: &Fm, batch: &[WbPage], pages: &mut [DirtyPage], killable: boo
 
 /// [`writeback_pass`], with deferred pages tried again a few times at once. Returns (pages written, pages failed). It
 /// returns early only when `max` is reached or the filesystem keeps deferring pages; it never means "no memory",
-/// which fsync, sync and umount would take for "everything written".
-pub fn writeback(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool) -> (usize, usize) {
-    let (mut written, mut failed, mut idle) = (0usize, 0usize, 0u32);
-    for _ in 0..MAX_PASSES {
-        let p = writeback_pass(fm, lo, hi, max - (written + failed), mapped);
+/// which fsync, sync and umount would take for "everything written". `finish`: as for [`writeback_all_pass`] (the caller needs
+/// the memory, or the pages out of the way); without it the pages of a device that keeps failing wait for the next call.
+pub fn writeback(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool, finish: bool) -> (usize, usize) {
+    let (mut written, mut failed, mut idle, mut n) = (0usize, 0usize, 0u32, 0usize);
+    let mut again = Retry::new(finish);
+    while n < MAX_PASSES {
+        let p = pass(fm, lo, hi, max - (written + failed), mapped, false, again.whole);
         written += p.written;
         failed += p.failed;
+        if p.stopped && written + failed < max { if again.again(&p) { continue; } break; }
+        n += 1;
         idle = if p.written + p.failed == 0 { idle + 1 } else { 0 };
         if p.deferred == 0 || idle > 2 || written + failed >= max { break; }
     }
@@ -1104,20 +1172,22 @@ const MAX_PASSES: usize = 64;
 /// some of the pages are not written because the filesystem kept deferring them; the caller must report an error and
 /// must not drop them.
 #[must_use]
-pub fn writeback_all(fm: &Fm, lo: u64, hi: u64) -> bool { writeback_all_pass(fm, lo, hi, false).deferred == 0 }
+pub fn writeback_all(fm: &Fm, lo: u64, hi: u64) -> bool { writeback_all_pass(fm, lo, hi, false, true).deferred == 0 }
 
 /// [`writeback_all`] with what became of the pages: `deferred` not 0: the filesystem kept deferring some; `err`: pages that could
-/// not be written; `killable`: a fatal signal of the caller ends it (`killed`).
-pub fn writeback_all_pass(fm: &Fm, lo: u64, hi: u64, killable: bool) -> Pass {
+/// not be written; `killable`: a fatal signal of the caller ends it (`killed`). With a device that keeps failing ([`Tries`]) it
+/// ends soon and leaves pages dirty (`stopped`); with `finish` it does not: it tries all of them, a failed piece is one wait, and
+/// what cannot be written is given up. That is for whoever drops the pages next, or must not be stopped by them (umount).
+pub fn writeback_all_pass(fm: &Fm, lo: u64, hi: u64, killable: bool, finish: bool) -> Pass {
     let mut r = Pass::default();
-    let mut stuck = 0u32;
-    for _ in 0..MAX_PASSES {
-        let p = pass(fm, lo, hi, usize::MAX, true, killable);
-        r.written += p.written;
-        r.failed += p.failed;
-        r.err = r.err.or(p.err);
-        (r.deferred, r.killed) = (p.deferred, p.killed);
+    let (mut stuck, mut n) = (0u32, 0usize);
+    let mut again = Retry::new(finish);
+    while n < MAX_PASSES {
+        let p = pass(fm, lo, hi, usize::MAX, true, killable, again.whole);
+        r.add(&p);
         if p.deferred == 0 || p.killed { break; }
+        if p.stopped { if again.again(&p) { continue; } break; }
+        n += 1;
         stuck = if p.written + p.failed == 0 { stuck + 1 } else { 0 };
         if stuck >= 4 { break; }
         fm.store.wait();
@@ -1125,9 +1195,9 @@ pub fn writeback_all_pass(fm: &Fm, lo: u64, hi: u64, killable: bool) -> Pass {
     r
 }
 
-/// Writeback of every file of the mount (the background worker's unit of work).
+/// Writeback of every file of the mount, for a writer that finds no memory.
 pub fn writeback_sb(fm: &Fm, max: usize) -> (usize, usize) {
-    match fm.key_range() { Some((lo, hi)) => writeback(fm, lo, hi, max, false), None => (0, 0) }
+    match fm.key_range() { Some((lo, hi)) => writeback(fm, lo, hi, max, false, true), None => (0, 0) }
 }
 
 /// One step of the writeback worker; returns the pages it wrote (0: idle, sleep).
@@ -1135,7 +1205,7 @@ pub fn worker_step(fm: &Fm) -> usize {
     if fm.policy != WritePolicy::Back { return 0; }
     let Some((lo, hi)) = fm.key_range() else { return 0 };
     if fm.store.dirty_in(lo, hi) == 0 { return 0; }
-    let (w, f) = writeback(fm, lo, hi, WB_BATCH * 4, false);
+    let (w, f) = writeback(fm, lo, hi, WB_BATCH * 4, false, false);
     w + f
 }
 
@@ -1161,10 +1231,10 @@ pub fn balance_dirty(fm: &Fm, skip: Option<u64>) {
         let (mut w, mut f) = (0, 0);
         match skip {
             Some(k) => {
-                if k > lo { let r = writeback(fm, lo, k - 1, WB_BATCH * 4, false); w += r.0; f += r.1; }
-                if k < hi { let r = writeback(fm, k + 1, hi, WB_BATCH * 4, false); w += r.0; f += r.1; }
+                if k > lo { let r = writeback(fm, lo, k - 1, WB_BATCH * 4, false, true); w += r.0; f += r.1; }
+                if k < hi { let r = writeback(fm, k + 1, hi, WB_BATCH * 4, false, true); w += r.0; f += r.1; }
             }
-            None => { let r = writeback(fm, lo, hi, WB_BATCH * 4, false); w += r.0; f += r.1; }
+            None => { let r = writeback(fm, lo, hi, WB_BATCH * 4, false, true); w += r.0; f += r.1; }
         }
         if w + f == 0 { return; }
     }
@@ -1174,11 +1244,11 @@ pub fn balance_dirty(fm: &Fm, skip: Option<u64>) {
 
 /// fsync(2) of an open file: its dirty pages (mapped ones too) are written, then the filesystem commits
 /// (`FileOps::fsync`); any writeback error recorded since this open file's `*since` sample is returned once.
-/// Pages the filesystem deferred (EAGAIN) are retried a bounded number of times; if some are still not written
-/// the call fails with EIO, never Ok. Pages dirtied after the call began are not its business. `fops`/`fh`: None for msync.
+/// Pages the filesystem deferred (EAGAIN) are retried a bounded number of times, and a device that keeps failing is not asked for
+/// every page (the others stay dirty for a later call); if some are still not written the call fails with EIO, never Ok. Pages dirtied after the call began are not its business. `fops`/`fh`: None for msync.
 pub fn fsync(fm: &Fm, ino: Ino, fops: Option<(&dyn FileOps, Fh)>, since: &mut u32, datasync: bool) -> R<()> {
     let m = fm.maps.get(ino);
-    let left_dirty = match fm.key(ino) { Some(key) => !writeback_all(fm, key, key), None => false };
+    let left_dirty = match fm.key(ino) { Some(key) => writeback_all_pass(fm, key, key, false, false).deferred != 0, None => false };
     let r = match fops { Some((f, fh)) => f.fsync(ino, fh, datasync), None => Ok(()) };
     let e = m.err.check(since);
     r?;

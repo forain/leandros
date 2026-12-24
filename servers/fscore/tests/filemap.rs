@@ -8,6 +8,9 @@ use fscore::filemap::*;
 use fscore::memstore::MemStore;
 use fscore::*;
 
+/// `WB_NOMEM` is for the whole process: written by the tests that set it, read by those that count calls.
+static NOMEM: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 const P: usize = 4096;
 const INO: Ino = Ino(7);
 
@@ -868,6 +871,7 @@ fn fsync_never_ok_with_dirty_pages_left() {
 /// parallel with the flag up; their write-back must work just the same.)
 #[test]
 fn writeback_without_memory_writes_everything() {
+    let _g = NOMEM.write().unwrap_or_else(|e| e.into_inner());
     let e = env(4096);
     let fm = e.fm(WritePolicy::Back);
     let d = pattern(203 * P + 17);
@@ -1075,6 +1079,7 @@ fn wr_ino(fm: &Fm, ino: Ino, d: &[u8]) { assert_eq!(write(fm, ino, &Cx::root(), 
 /// stay clean must not keep it from the later pages of the same file, nor from a later file.
 #[test]
 fn sync_reaches_cold_pages_behind_hot_ones() {
+    let _g = NOMEM.write().unwrap_or_else(|e| e.into_inner());
     for nomem in [false, true] {
         let e = env(4096);
         let fm = e.fm(WritePolicy::Back);
@@ -1114,6 +1119,7 @@ fn fsync_of_a_busy_file_ends() {
 /// up, with the error once; all others are on the disk. With `silent` the server does not answer: it is asked once per piece.
 #[test]
 fn one_bad_page_costs_only_itself() {
+    let _g = NOMEM.write().unwrap_or_else(|e| e.into_inner());
     struct BadFs<'a> { e: &'a Env, bad: u64, whole: bool, silent: bool, err: Errno, calls: AtomicUsize }
     impl AddressSpaceOps for BadFs<'_> {
         fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> { self.e.fs.read_run(ino, off, buf) }
@@ -1133,7 +1139,7 @@ fn one_bad_page_costs_only_itself() {
         let fm = Fm { aops: &fs, ..e.fm(WritePolicy::Back) };
         let mut since = fm.maps.get(INO).err.sample();
         if nomem { WB_NOMEM.store(true, Relaxed); }
-        let p = writeback_all_pass(&fm, 0, u64::MAX, false);
+        let p = writeback_all_pass(&fm, 0, u64::MAX, false, true);
         if nomem { WB_NOMEM.store(false, Relaxed); }
         assert_eq!((p.written, p.failed, p.deferred, p.err), (149, 1, 0, Some(ENOSPC)), "whole {whole}, page {bad}");
         let mut got = e.fs.data(INO);
@@ -1146,8 +1152,117 @@ fn one_bad_page_costs_only_itself() {
     let e = env(4096);
     assert_eq!(wr(&e.fm(WritePolicy::Back), 0, 0, &pattern(60 * P)), 60 * P as isize);
     let fs = BadFs { e: &e, bad: 5, whole: true, silent: true, err: EIO, calls: AtomicUsize::new(0) };
-    let p = writeback_all_pass(&Fm { aops: &fs, ..e.fm(WritePolicy::Back) }, 0, u64::MAX, false);
+    let p = writeback_all_pass(&Fm { aops: &fs, ..e.fm(WritePolicy::Back) }, 0, u64::MAX, false, true);
     assert_eq!((p.failed, fs.calls.load(Relaxed)), (60, 1));
+}
+
+/// A device whose calls take `ms` each and that cannot write the pages `bad` says. `cut`: the first failure comes with a truncate
+/// to that size.
+struct SickFs<'a> { e: &'a Env, bad: fn(u64) -> bool, err: Errno, ms: u64, well: AtomicBool, calls: AtomicUsize, cut: AtomicUsize }
+impl<'a> SickFs<'a> {
+    fn new(e: &'a Env, bad: fn(u64) -> bool, err: Errno, ms: u64) -> Self {
+        SickFs { e, bad, err, ms, well: AtomicBool::new(false), calls: AtomicUsize::new(0), cut: AtomicUsize::new(0) }
+    }
+}
+impl AddressSpaceOps for SickFs<'_> {
+    fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> { self.e.fs.read_run(ino, off, buf) }
+    fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
+        if self.well.load(Relaxed) { return self.e.fs.writepages(ino, pages); }
+        self.calls.fetch_add(1, Relaxed);
+        self.e.st.tick_ns.store(self.ms * 1_000_000, Relaxed);
+        self.e.st.wait();
+        self.e.st.tick_ns.store(0, Relaxed);
+        if !pages.iter().any(|p| (self.bad)(p.pgoff)) { return self.e.fs.writepages(ino, pages); }
+        let cut = self.cut.swap(0, Relaxed);
+        if cut != 0 { self.e.st.set_size(self.e.fm(WritePolicy::Back).key(ino).unwrap(), cut as u64); }
+        Err(self.err)
+    }
+}
+
+/// A device that is there but does not answer: nobody waits for one timeout per page. fsync and the flusher end after two and leave
+/// the pages dirty, which are written once the device is back; umount and whoever needs the memory end after one per piece.
+#[test]
+fn a_device_that_hangs_costs_few_waits() {
+    let _g = NOMEM.read().unwrap_or_else(|e| e.into_inner());
+    const N: usize = 1024;
+    let d = pattern(N * P);
+    let all = |_: u64| true;
+    let sick = |e: &Env| assert_eq!(wr(&e.fm(WritePolicy::Back), 0, 0, &d), d.len() as isize);
+
+    let e = env(4096);
+    sick(&e);
+    let fs = SickFs::new(&e, all, EIO, 10_000);
+    let fm = Fm { aops: &fs, ..e.fm(WritePolicy::Back) };
+    let k = key(&fm);
+    let mut since = fm.maps.get(INO).err.sample();
+    assert_eq!(writeback(&fm, k, k, usize::MAX, true, false), (0, 1), "the flusher");
+    assert_eq!((fs.calls.load(Relaxed), e.st.dirty_of(k)), (2, N - 1));
+    assert_eq!(fsync(&fm, INO, None, &mut since, false), Err(EIO));
+    assert_eq!((fs.calls.load(Relaxed), e.st.dirty_of(k)), (4, N - 2));
+    fs.well.store(true, Relaxed);
+    assert_eq!(fsync(&fm, INO, None, &mut since, false), Ok(()), "said once, the rest is written now");
+    assert!(e.fs.data(INO)[2 * P..] == d[2 * P..]);
+    assert_eq!((e.st.dirty_of(k), e.st.frames_in_use()), (0, e.st.cached_of(k)), "no pin leaked");
+
+    // umount; reclaim
+    for now in [false, true] {
+        let e = env(4096);
+        sick(&e);
+        let fs = SickFs::new(&e, all, EIO, 10_000);
+        let fm = Fm { aops: &fs, ..e.fm(WritePolicy::Back) };
+        if now { assert_eq!(writeback(&fm, 0, u64::MAX, usize::MAX, true, true), (0, N)); }
+        else {
+            let p = writeback_all_pass(&fm, 0, u64::MAX, false, true);
+            assert_eq!((p.failed, p.deferred, p.err, p.ino), (N, 0, Some(EIO), INO.0));
+        }
+        assert_eq!((fs.calls.load(Relaxed), e.st.dirty_pages()), (2 + N / 64, 0));
+    }
+
+    // Errors at once: fsync ends too, and umount gives everything up.
+    let e = env(4096);
+    sick(&e);
+    let fs = SickFs::new(&e, all, EIO, 0);
+    let fm = Fm { aops: &fs, ..e.fm(WritePolicy::Back) };
+    let p = writeback_all_pass(&fm, 0, u64::MAX, true, false);
+    assert!(p.stopped && p.failed < N && p.deferred != 0 && fs.calls.load(Relaxed) <= 4 * 64);
+    let p = writeback_all_pass(&fm, 0, u64::MAX, false, true);
+    assert_eq!((p.deferred, e.st.dirty_pages()), (0, 0));
+}
+
+/// Several bad pages next to each other cost only themselves, and pages that do not fit are each tried: that is not the device.
+#[test]
+fn bad_pages_of_a_device_that_answers_cost_only_themselves() {
+    let _g = NOMEM.read().unwrap_or_else(|e| e.into_inner());
+    let d = pattern(300 * P);
+    for finish in [false, true] {
+        let e = env(4096);
+        assert_eq!(wr(&e.fm(WritePolicy::Back), 0, 0, &d), d.len() as isize);
+        let bad = |pg: u64| (5..12).contains(&pg) || pg == 100;
+        let fs = SickFs::new(&e, bad, EIO, 1);
+        let p = writeback_all_pass(&Fm { aops: &fs, ..e.fm(WritePolicy::Back) }, 0, u64::MAX, false, finish);
+        assert_eq!((p.written, p.failed, p.deferred), (292, 8, 0));
+        let mut got = e.fs.data(INO);
+        got.resize(d.len(), 0);
+        for pg in 0..300 { assert_eq!(got[pg * P..][..P] == d[pg * P..][..P], !bad(pg as u64), "page {pg}"); }
+    }
+    let e = env(4096);
+    assert_eq!(wr(&e.fm(WritePolicy::Back), 0, 0, &d), d.len() as isize);
+    let fs = SickFs::new(&e, |pg| pg < 200, ENOSPC, 1);
+    let p = writeback_pass(&Fm { aops: &fs, ..e.fm(WritePolicy::Back) }, 0, u64::MAX, usize::MAX, true);
+    assert_eq!((p.written, p.failed, p.deferred, p.stopped), (100, 200, 0, false));
+}
+
+/// The file is cut in the middle of a page while its piece fails: the page tried by itself has the new length.
+#[test]
+fn a_single_try_has_the_length_after_a_truncate() {
+    let e = env(4096);
+    let d = pattern(20 * P);
+    assert_eq!(wr(&e.fm(WritePolicy::Back), 0, 0, &d), d.len() as isize);
+    let fs = SickFs::new(&e, |pg| pg == 2, EIO, 0);
+    fs.cut.store(5 * P + 100, Relaxed);
+    let p = writeback_all_pass(&Fm { aops: &fs, ..e.fm(WritePolicy::Back) }, 0, u64::MAX, false, true);
+    assert_eq!((p.failed, p.deferred), (1, 0));
+    assert_eq!(e.fs.data(INO).len(), 5 * P + 100);
 }
 
 /// Files that appear while a sync runs are the next sync's, or it would never end.

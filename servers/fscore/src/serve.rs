@@ -2416,7 +2416,7 @@ impl Serve {
         if sb == u32::MAX { return self.pc_read(ino, pos, dst, len); }
         let aops: &dyn AddressSpaceOps = &*self.fs;
         let fm = crate::filemap::Fm { store: &crate::kstore::KSTORE, aops, maps: &self.maps, sb: SbId(sb), policy: self.info.wpolicy };
-        if let Some(key) = fm.key(Ino(ino)) { let _ = crate::filemap::writeback(&fm, key, key, usize::MAX, true); }
+        if let Some(key) = fm.key(Ino(ino)) { let _ = crate::filemap::writeback(&fm, key, key, usize::MAX, true, true); }
         crate::filemap::read_uncached_pub(&fm, Ino(ino), a.size, pos, dst, len)
     }
 
