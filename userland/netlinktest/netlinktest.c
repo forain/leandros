@@ -1517,6 +1517,54 @@ static int to_ns(int s, const char *name, pid_t p) {
     nl_attr(&m, 19 /* IFLA_NET_NS_PID */, &p, 4);
     return nl_do(s, &m);
 }
+/* A socket bound to UDP port `port`, or the negated errno. */
+static int udp_on(int port) {
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
+    if (bind(u, (void *)&a, sizeof a) == 0) return u;
+    int e = errno;
+    close(u);
+    return -e;
+}
+static int nl_dellink_name(int s, const char *name) {
+    struct ifinfomsg i; memset(&i, 0, sizeof i);
+    struct nlb m; nl_begin(&m, RTM_DELLINK, 0, &i, sizeof i);
+    nl_attr(&m, IFLA_IFNAME, name, strlen(name) + 1);
+    return nl_do(s, &m);
+}
+static int nl_set(int s, const char *name, int mtu, const unsigned char *mac) {
+    return nl_link(s, RTM_NEWLINK, 0, if_nametoindex(name), 0, 0, mtu, mac, NULL);
+}
+/* A VXLAN link and its UDP port: one owner at a time, also when the link is deleted while it is made. */
+static int vxport_body(void) {
+    if (unshare(CLONE_NEWNET) != 0) return 2;
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), low, u;
+    if (nl_newplain(s, "rd0", 0, 0) || up_with(s, "rd0", "10.90.0.1") || !(low = if_nametoindex("rd0"))) return 3;
+    if ((u = udp_on(4789)) < 0) return 4;
+    if (nl_newvxlan(s, "rv0", low, 7, "10.90.0.2") != EADDRINUSE || if_nametoindex("rv0")) return 5;
+    close(u);
+    if (nl_newvxlan(s, "rv0", low, 7, "10.90.0.2")) return 6;
+    if (udp_on(4789) != -EADDRINUSE) return 7;
+    if ((u = udp_on(4790)) < 0) return 8;
+    close(u);
+    if (nl_dellink_name(s, "rv0") || (u = udp_on(4789)) < 0) return 9;
+    close(u);
+    pid_t p = fork();
+    if (p == 0) {
+        int t = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+        for (;;) nl_dellink_name(t, "rv0");
+    }
+    int bad = 0;
+    for (int i = 0; i < 300 && !bad; i++) {
+        int e = nl_newvxlan(s, "rv0", low, 7, "10.90.0.2");
+        if (e && e != ENODEV && e != EEXIST) bad = 10;
+    }
+    kill(p, SIGKILL);
+    waitpid(p, NULL, 0);
+    if (if_nametoindex("rv0")) nl_dellink_name(s, "rv0");
+    if (!bad && (u = udp_on(4789)) < 0) bad = 11;                  /* none of them left its port behind */
+    return bad;
+}
 /* MACVLAN and VXLAN links on a veth pair. The other end is in the namespace of `p`, a MACVLAN link beside ours in that of `q`. */
 static int over_body(void) {
     if (unshare(CLONE_NEWNET) != 0) return 2;
@@ -1547,6 +1595,10 @@ static int over_body(void) {
     if (!rc && (nl_newmacvlan(s, "mv1", low, 4) || nl_newmacvlan(s, "mv2", low, 4))) rc = 7;
     if (!rc && (mac_of("mv1", m1) || mac_of("mv2", m2) || !memcmp(m1, m2, 6))) rc = 8;
     if (!rc && (!nl_newmacvlan(s, "bad", low, 3) || !nl_newmacvlan(s, "bad", if_nametoindex("mv1"), 4))) rc = 9;
+    /* A change of address: not to that of the interface below or of the link beside it. */
+    unsigned char m0[6], m3[6] = { 2, 0, 0, 0x5e, 0, 0x77 };
+    if (!rc && (mac_of("oa0", m0) || nl_set(s, "mv1", 0, m0) != EADDRINUSE || nl_set(s, "mv1", 0, m2) != EADDRINUSE)) rc = 21;
+    if (!rc && (nl_set(s, "mv1", 0, m1) || nl_set(s, "mv1", 0, m3) || mac_of("mv1", m1) || memcmp(m1, m3, 6))) rc = 22;
     if (!rc && (to_ns(s, "mv2", q) || write(go2[1], &ch, 1) != 1 || up_with(s, "mv1", "10.93.0.1"))) rc = 10;
     if (!rc && (poll(&w, 1, 10000) != 1 || read(up[0], &ch, 1) != 1)) rc = 11;
     if (!rc && !echoed("10.93.0.2", 100)) rc = 12;                 /* out of the interface below */
@@ -1561,6 +1613,7 @@ static int over_body(void) {
     if (!rc && (ioctl(u, SIOCGIFMTU, &r) || r.ifr_mtu != 1450)) rc = 17;
     close(u);
     if (!rc && (!echoed("10.91.0.2", 100) || !echoed("10.91.0.2", 1400))) rc = 18;
+    if (!rc && (nl_set(s, "mv1", 1501, NULL) != EINVAL || nl_set(s, "vx0", 1451, NULL) != EINVAL)) rc = 23;
     /* One link of the two on the port goes, the other works on. */
     struct ifinfomsg di;
     memset(&di, 0, sizeof di);
@@ -1568,6 +1621,11 @@ static int over_body(void) {
     struct nlb m;
     nl_begin(&m, RTM_DELLINK, 0, &di, sizeof di);
     if (!rc && (nl_do(s, &m) || if_nametoindex("vx1") || !echoed("10.91.0.2", 100))) rc = 19;
+    /* A smaller MTU below makes that of the MACVLAN link smaller. */
+    strcpy(r.ifr_name, "mv1");
+    u = socket(AF_INET, SOCK_DGRAM, 0);
+    if (!rc && (nl_set(s, "oa0", 1300, NULL) || ioctl(u, SIOCGIFMTU, &r) || r.ifr_mtu != 1300)) rc = 24;
+    close(u);
     kill(p, SIGKILL); kill(q, SIGKILL);
     waitpid(p, NULL, 0); waitpid(q, NULL, 0);
     /* They go with the interface below; that may be gone with its peer already. */
@@ -1578,15 +1636,19 @@ static int over_body(void) {
     if (!rc && (if_nametoindex("oa0") || if_nametoindex("mv1") || if_nametoindex("vx0"))) rc = 20;
     return rc;
 }
-static void over_tests(void) {
+static void in_child(int (*body)(void), const char *what) {
     fflush(stdout);
     pid_t p = fork();
-    if (p == 0) _exit(over_body());
+    if (p == 0) _exit(body());
     int st = -1;
     waitpid(p, &st, 0);
-    char msg[80];
-    snprintf(msg, sizeof msg, "macvlan and vxlan links (exit %d)", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    char msg[96];
+    snprintf(msg, sizeof msg, "%s (exit %d)", what, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
     CHECK(msg, WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+static void over_tests(void) {
+    in_child(over_body, "macvlan and vxlan links");
+    in_child(vxport_body, "vxlan: its UDP port has one owner");
 }
 /* A tap whose program closes it goes, also while it is moved to another namespace. */
 static int tap_move_body(void) {

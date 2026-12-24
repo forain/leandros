@@ -175,7 +175,9 @@ IPv6 is built bottom-up in the same smoltcp stacks, in layers that each shipped 
 
 `ip link add vx0 type vxlan id 42 remote 192.0.2.2 dstport 4789 dev eth0` puts frames into UDP datagrams to another machine ([`vxlan.rs`](../../servers/net/src/vxlan.rs), format and address table in [`vxhdr.rs`](../../servers/net/src/vxhdr.rs)). A frame goes to the machine its receiver was last heard from, else to `remote`. The datagrams go through a socket on the stack of the interface below; without `dev` that is the one on the way to `remote` when the link is made. The MTU is at most that of the interface below less 50.
 
-Not done: MACVLAN `passthru` and `source`, multicast groups and IPv6 between VXLAN machines, `external` links, `bridge fdb` entries, and either kind as a bridge port. Policy rules (`ip rule`) and routing tables other than `main` are `EOPNOTSUPP`.
+The UDP port belongs to the link in the namespace of the interface below: a program that binds it, or a link on a port that a program has, gets `EADDRINUSE`. A link's options can't be changed later, and options that would do nothing are refused with `EOPNOTSUPP`. When the interface below moves to another namespace, the VXLAN links on it go.
+
+Not done: a MACVLAN link on a VLAN, a VXLAN link without a route to `remote` yet, MACVLAN `passthru` and `source`, multicast groups and IPv6 between VXLAN machines, `external` links, `bridge fdb` entries, and either kind as a bridge port. Policy rules (`ip rule`) and routing tables other than `main` are `EOPNOTSUPP`.
 
 ### Neighbours and counters
 
