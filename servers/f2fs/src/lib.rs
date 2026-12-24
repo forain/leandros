@@ -33,6 +33,7 @@ extern crate std;
 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
 mod hosttest;
 mod ownerfix;
+mod ssafix;
 mod trim;
 mod trim_scan;
 pub use trim::set_discard;
@@ -1965,6 +1966,8 @@ struct MountState {
     /// checkpoint's) was too low. The mount, the remount rw and the next checkpoint walk the NAT
     /// then; until one did, checkpoints carry no mark.
     resv_bad: bool,
+    /// Every valid block has its owner in the SSA; checkpoints say so (`ssafix.rs`).
+    ssa_ok: bool,
     /// Read-only for good: a block the mount needs is lost, or a checkpoint of ours would drop something of Linux's or of a newer
     /// kernel's (`mount_with_pinned`). No remount rw.
     salvage: bool,
@@ -4340,21 +4343,23 @@ fn nat_version(ms: &mut MountState, nid: u32) -> u8 {
 
 /// Record the owner of main-area block `phys`: nid, offset in the owning
 /// node (0 for a node block) and the owner's NAT version (None: read it).
-pub(crate) fn ssa_set(ms: &mut MountState, phys: u32, nid: u32, ofs: u16, ver: Option<u8>) {
-    if phys < ms.sb.main_blkaddr { return; }
+/// True: the entry was another one.
+pub(crate) fn ssa_set(ms: &mut MountState, phys: u32, nid: u32, ofs: u16, ver: Option<u8>) -> bool {
+    if phys < ms.sb.main_blkaddr { return false; }
     let rel = phys - ms.sb.main_blkaddr;
     let (seg, b) = (rel / ms.sb.blocks_per_seg, (rel % ms.sb.blocks_per_seg) as usize);
-    let blkno = match ssa_blk(ms, seg) { Some(x) => x, None => return };
+    let blkno = match ssa_blk(ms, seg) { Some(x) => x, None => return false };
     let ver = match ver { Some(v) => v, None => nat_version(ms, nid) };
     let e = b * SSA_ENTRY;
     {
         let cur = ms.cache.read(ms.dev, blkno);
-        if r32(cur, e) == nid && cur[e + 4] == ver && r16(cur, e + 5) == ofs { return; }
+        if r32(cur, e) == nid && cur[e + 4] == ver && r16(cur, e + 5) == ofs { return false; }
     }
     let blk = ms.cache.get_mut(ms.dev, blkno);
     w32(blk, e, nid);
     blk[e + 4] = ver;
     w16(blk, e + 5, ofs);
+    true
 }
 
 /// Owner (nid, ofs_in_node) recorded in the SSA for main-area block `phys`.
@@ -5245,6 +5250,7 @@ fn build_cp_block(ms: &mut MountState, umount: bool, pack: u8, logs: &LinuxLogs)
     let sig = cp_own_sig(&buf);
     w32(&mut buf, CP_OWN_SIG,         sig);
     if !ms.resv_bad { resv::set_mark(&mut buf, ms.reserved_blocks); }
+    if ms.ssa_ok { ssafix::set_mark(&mut buf); }
     (cp_blkno as u64, buf)
 }
 
@@ -9727,6 +9733,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     }
 
     let resv_mark = resv::mark(pbuf);
+    let ssa_ok = ssafix::known_good(pbuf, foreign);
     // Linux and fsck.f2fs keep the count themselves. (With a private area moved to the pack footer, a Linux pack has none to
     // judge; after a roll-forward of Linux's fsync chain the count is worth a check: both walk.)
     let resv_linux = foreign && !sb.big_cp() && lx_chain.is_empty() && resv::linux_keeps_it(pbuf);
@@ -9786,6 +9793,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).valid_blocks).write(0);
         core::ptr::addr_of_mut!((*p).reserved_blocks).write(0);
         core::ptr::addr_of_mut!((*p).resv_bad).write(false);
+        core::ptr::addr_of_mut!((*p).ssa_ok).write(ssa_ok);
         core::ptr::addr_of_mut!((*p).resv_unwalkable).write(false);
         core::ptr::addr_of_mut!((*p).resv_replay).write(false);
         core::ptr::addr_of_mut!((*p).valid_nodes).write(0);
@@ -9956,6 +9964,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, &F2FS_FAST); }
     ownerfix::at_mount(port);
     if let Some(mut ms) = lock_vol(port) { ms.mounting = false; }
+    ssafix::start(port);
 
     Some(port)
 }

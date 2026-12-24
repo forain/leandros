@@ -125,6 +125,7 @@ fn on_the_host() {
     torn_linux_checkpoint();
     compact_summaries();
     linux_journals();
+    wrong_owners();
     volumes_do_not_wait();
     overlay_replaces_a_whiteout_in_one_step();
     linux_reserve_is_that_of_mkfs();
@@ -917,6 +918,107 @@ fn linux_journals() {
         assert_eq!(r, 0, "{kind}");
         tmp.fsck(&std::fs::read(format!("{dir}/{kind}.out")).unwrap(), kind);
     }
+}
+
+/// Owner entries that an earlier import left wrong are put right once, and a commit block says so from then on.
+fn wrong_owners() {
+    const B: usize = BLOCK_SIZE;
+    let tmp = Tmp::new();
+    let (disk, f, port) = mount_image(tmp.mkfs());
+    let data: Vec<u8> = (0..9 << 20).map(|k: u32| (k / 4096 + k) as u8).collect();
+    // One file with two nodes of its own for addresses, and some small ones.
+    for (n, len) in core::iter::once((format!("big"), data.len())).chain((0..40).map(|k| (format!("s{k}"), 5000 + k))) {
+        let i = mk(&f, f.root(), &n, false);
+        let h = f.open(i, 2, &cx()).unwrap().0;
+        assert_eq!(f.write_file(i, h, 0, data.as_ptr(), len, &cx()).unwrap(), len);
+        f.release(i, h);
+    }
+    f.sync_fs(true).unwrap();
+    assert_eq!(ssafix::run(port), Some(0), "what this kernel writes is right (a new volume has no mark)");
+    assert!(crate::unmount("/m", port));
+    let img = disk.image();
+    let sb = SbInfo::parse(&img[..B].try_into().unwrap()).unwrap();
+    let (p0, len) = (sb.cp_blkaddr as usize, (sb.seg_cnt_ckpt / 2 * sb.blocks_per_seg) as usize);
+    let (new, old) = if r64(&img, p0 * B) > r64(&img, (p0 + len) * B) { (p0, p0 + len) } else { (p0 + len, p0) };
+    let ssa = |seg: u32| ((sb.main_blkaddr - sb.seg_cnt_ssa * sb.blocks_per_seg + seg) as usize) * B;
+    let owners = |img: &[u8]| -> Vec<u8> { (0..sb.seg_cnt_main).flat_map(|s| img[ssa(s)..][..512 * SSA_ENTRY].to_vec()).collect() };
+    // Its commit block changed, in the place `at`.
+    let commit = |img: &mut [u8], at: usize, f: &dyn Fn(&mut [u8; B])| {
+        let mut c: [u8; B] = img[new * B..][..B].try_into().unwrap();
+        f(&mut c);
+        durable::cp_seal(&mut c);
+        let total = r32(&c, CP_PACK_TOTAL) as usize;
+        img.copy_within(new * B..(new + total) * B, at * B);
+        for b in [at, at + total - 1] { img[b * B..][..B].copy_from_slice(&c); }
+    };
+    let known = |img: &[u8]| after_crash_on(img, |port| lock_vol(port).unwrap().ssa_ok as i32) == 1;
+    let unmark = |c: &mut [u8; B]| c[ssafix::CP_SSA_SIG..][..4].fill(0);
+    assert!(known(&img), "what this kernel wrote");
+    let mut l = img.clone();
+    commit(&mut l, new, &unmark);
+    assert!(!known(&l), "an older kernel");
+    let linux = |c: &mut [u8; B]| { let v = r64(c, CP_VER); w64(c, CP_VER, v + 1) };
+    let mut l = img.clone();
+    commit(&mut l, old, &linux);
+    assert!(known(&l), "Linux after this kernel");
+    let mut l = img.clone();
+    commit(&mut l, old, &|c| { unmark(c); linux(c) });
+    assert!(!known(&l), "Linux after an older kernel");
+    let mut l = img.clone();
+    commit(&mut l, old, &|c| { c[2048..3072].fill(0); linux(c) });
+    assert!(known(&l), "only ever Linux");
+
+    // Empty entries, other owners, another place in the owner, and another version, in every kind of segment.
+    let mut bad = img.clone();
+    commit(&mut bad, new, &unmark);
+    let mut broken = 0;
+    for s in 0..sb.seg_cnt_main {
+        for (k, e) in bad[ssa(s)..][..512 * SSA_ENTRY].chunks_mut(SSA_ENTRY).enumerate() {
+            let a = sb.main_blkaddr + s * sb.blocks_per_seg + k as u32;
+            let sit = sb.sit_addr(s / SIT_PER_BLK as u32) as usize * B + s as usize % SIT_PER_BLK * SIT_ENTRY_SIZE + SIT_VMAP_OFF;
+            if img[sit + k / 8] & sit_vbit(k) == 0 || a % 3 == 0 { continue; }
+            // (A node's version says nothing.)
+            if a % 4 == 3 && img[ssa(s) + SSA_FOOTER] != 0 { continue; }
+            match a % 4 { 0 => e.fill(0), 1 => e[..4].copy_from_slice(&77u32.to_le_bytes()), 2 => e[5] ^= 1, _ => e[4] ^= 1 }
+            broken += 1;
+        }
+    }
+    assert!(broken > 1000);
+    let out = tmp.0.join("owners");
+    let repair = |img: &[u8], ro: bool| {
+        let n = tmp.0.join("n");
+        assert_eq!(in_child(|| {
+            let (disk, f, port) = mount_image(img.to_vec());
+            if ro { assert_eq!(remount_by_port(port, true, None), 0); }
+            let n0 = ssafix::run(port);
+            std::fs::write(&n, format!("{n0:?}")).unwrap();
+            if !ro { assert!(read_all(&f, lk(&f, f.root(), "big").unwrap()) == data); }
+            assert!(crate::unmount("/m", port));
+            std::fs::write(&out, disk.image()).unwrap();
+            0
+        }), 0);
+        (std::fs::read_to_string(n).unwrap(), std::fs::read(&out).unwrap())
+    };
+    let (n, got) = repair(&bad, false);
+    assert_eq!(n, format!("Some({broken})"));
+    assert!(owners(&got) == owners(&img), "not every entry is right again");
+    assert!(known(&got));
+    tmp.fsck(&got, "after the repair");
+    let (n, again) = repair(&got, false);
+    assert!(n == "None" && owners(&again) == owners(&img), "{n}: only once");
+    let (n, ro) = repair(&bad, true);
+    assert!(n == "None" && owners(&ro) == owners(&bad), "{n}: read-only");
+
+    // A volume with such entries that a real Linux and an older kernel left.
+    let Ok(p) = std::env::var("F2FS_WRONG_OWNERS") else { return };
+    let img = std::fs::read(&p).unwrap();
+    assert_eq!(in_child(|| {
+        let (disk, _, port) = mount_image(img.clone());
+        println!("{p}: {:?}", ssafix::run(port));
+        assert!(crate::unmount("/m", port));
+        std::fs::write(format!("{p}.out"), disk.image()).unwrap();
+        0
+    }), 0);
 }
 
 /// Work on one volume goes on while another one's lock is held (this process cannot sleep: waiting for it would hang here).
