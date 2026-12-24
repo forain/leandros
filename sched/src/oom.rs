@@ -253,13 +253,13 @@ fn victim_pending(me: Pid) -> bool {
 }
 
 /// Changed file data is written back before a process is ended for memory: written pages are clean, and the next reclaim takes
-/// them. The kernel threads that write back (`kernel::fstype`) register here; `step` asks them for a round and lets its
+/// them. The kernel threads that write back (0 and 1: `kernel::fstype`, 2: f2fs) register here; `step` asks them for a round and lets its
 /// caller try again until a round found nothing more to write, one took too long, or the whole took [`LIMIT_NS`].
 pub mod wb {
     use super::*;
     use crate::ksync::KCompletion;
 
-    pub const FLUSHERS: usize = 2;
+    pub const FLUSHERS: usize = 3;
     /// A round not finished after this is not waited for: the disk or a FUSE daemon is stuck, or itself waits for memory.
     const ROUND_NS: u64 = 1_000_000_000;
     /// Well below the 5 s after which a write without memory gives up (`OomWait`): a victim must still be chosen in that time.
@@ -269,6 +269,8 @@ pub mod wb {
 
     static KICK: [KCompletion; FLUSHERS] = [const { KCompletion::new() }; FLUSHERS];
     static HERE: [AtomicBool; FLUSHERS] = [const { AtomicBool::new(false) }; FLUSHERS];
+    /// The threads: one that finds no memory while it writes must not wait for its own round.
+    static WHO: [AtomicU32; FLUSHERS] = [const { AtomicU32::new(0) }; FLUSHERS];
     /// Number of the last round asked for, and of the last one each thread has finished.
     static WANT: AtomicU64 = AtomicU64::new(0);
     static DONE: [AtomicU64; FLUSHERS] = [const { AtomicU64::new(0) }; FLUSHERS];
@@ -284,11 +286,19 @@ pub mod wb {
 
     /// Flusher thread `i`: sleep up to `ns`. True: write back now, everything that is dirty, then call [`served`] with the number.
     pub fn sleep(i: usize, ns: u64) -> Option<u64> {
+        WHO[i].store(crate::current_pid() as u32, Ordering::Relaxed);
         HERE[i].store(true, Ordering::Release);
         let want = || Some(WANT.load(Ordering::Acquire)).filter(|&w| w != DONE[i].load(Ordering::Relaxed));
         if let Some(w) = want() { return Some(w); }
         KICK[i].wait_timeout(ns);
         want()
+    }
+
+    /// Can a round free memory for the caller? Not without changed pages, and not for a flusher.
+    fn useful() -> bool {
+        let me = crate::current_pid() as u32;
+        mm::pagecache::dirty_pages() != 0 && HERE.iter().any(|h| h.load(Ordering::Acquire))
+            && !WHO.iter().any(|w| { let w = w.load(Ordering::Relaxed); w != 0 && w == me })
     }
 
     pub fn served(i: usize, round: u64, pages: usize) {
@@ -299,7 +309,7 @@ pub mod wb {
 
     /// Called by one judge at a time (`PICKING`). True: a round runs or was just asked for, do not end anything yet.
     pub(super) fn first() -> bool {
-        if mm::pagecache::dirty_pages() == 0 || !HERE.iter().any(|h| h.load(Ordering::Acquire)) { return false; }
+        if !useful() { return false; }
         let now = unsafe { crate::arch_monotonic_ns() };
         let fresh = now.saturating_sub(LAST_NS.swap(now, Ordering::Relaxed)) > GAP_NS;
         if fresh { START_NS.store(now, Ordering::Relaxed); }
@@ -343,7 +353,7 @@ pub mod wb {
     /// [`first`] for the limit of cgroup `cg`: true as long as its pages are being written. A cgroup that writes more than its
     /// limit is slowed down to the speed of the disk, however long that takes. Called with `PICKING`, too.
     pub(super) fn group(cg: crate::cgroup::CgId, now: u64) -> bool {
-        if mm::pagecache::dirty_pages() == 0 || !HERE.iter().any(|h| h.load(Ordering::Acquire)) { return false; }
+        if !useful() { return false; }
         let g = &GROUP[cg as usize % crate::cgroup::CG_MAX];
         let (own, all) = (mm::memcg::written(cg), mm::memcg::written(0));
         let want = WANT.load(Ordering::Acquire);
