@@ -84,14 +84,16 @@ impl LxCp {
 fn set_mark(b: &mut [u8; BLOCK_SIZE], magic: u32) {
     w32(b, CP_CHKSUM_FIELD, CP_CRC_OFF as u32);
     w32(b, MARK, magic);
-    let c = linux_crc(&b[..MARK + 4]);
+    // Bytes swapped: a CRC over data and the CRC of that data is the same for all data, and so the block's own, which follows, would be.
+    // Linux puts that one into the stamp of its fsync chain, to know the nodes of this checkpoint from older ones.
+    let c = linux_crc(&b[..MARK + 4]).swap_bytes();
     w32(b, MARK + 4, c);
 }
 
 /// Does commit block `b` have the mark? Then whether its count of reserved blocks can be trusted.
 pub(crate) fn mark(b: &[u8; BLOCK_SIZE]) -> Option<bool> {
     let m = r32(b, MARK);
-    if (m != MAGIC && m != MAGIC_RESV) || cp_is_legacy(b) || linux_crc(&b[..MARK + 4]) != r32(b, MARK + 4) { return None; }
+    if (m != MAGIC && m != MAGIC_RESV) || cp_is_legacy(b) || linux_crc(&b[..MARK + 4]).swap_bytes() != r32(b, MARK + 4) { return None; }
     Some(m == MAGIC)
 }
 

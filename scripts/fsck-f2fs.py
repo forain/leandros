@@ -86,13 +86,13 @@ def cp_by_linux(b):
     return r64(b, 2048) != r64(b, 0) or (sig != 0 and sig != linux_crc(b[132:140] + b[0:8]))
 
 
-LXCP_MARK = 4084    # a magic number, and the CRC of everything in front of that CRC
+LXCP_MARK = 4084    # a magic number, and the CRC of everything in front of that CRC, with its bytes swapped
 
 
 def cp_lxcp(b):
     """A checkpoint of ours in Linux's own form (servers/f2fs/src/durable/lxcp.rs), unchanged since."""
     return (r32(b, LXCP_MARK) in (0x3143584C, 0x3043584C) and not cp_legacy(b)
-            and linux_crc(b[:LXCP_MARK + 4]) == r32(b, LXCP_MARK + 4))
+            and linux_crc(b[:LXCP_MARK + 4]).to_bytes(4, "big") == b[LXCP_MARK + 4:LXCP_MARK + 8])
 
 
 F2FS_MAGIC = 0xF2F52010
