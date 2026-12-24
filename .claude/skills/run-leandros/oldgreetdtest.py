@@ -7,7 +7,8 @@ open them again, when somebody logs in over ssh; the ssh login itself gets none.
 
 The VM must be running (same LEANDROS_RUN_ID) without a greeter, and nothing before may have
 begun a graphical session, /bin/vttest included: the kernel changes its rule then. The old
-greetd is the image's own with the two path names replaced by ones that do not exist. Its
+greetd is the image's own with the two path names replaced by ones that do not exist, with
+ripgrep and dd: the image has no sed. Its
 session is `vttest kbdhold` in place of a compositor, so no GPU is needed.
 Prints `oldgreetd_<step>: PASS|FAIL`; exit 0 iff all passed.
 """
@@ -54,6 +55,11 @@ def serial(cmd, timeout=60):
     return driver.serial_run(cmd, timeout=timeout)["output"] or ""
 
 
+def places(name, path):
+    """Shell: the offset of each `name` in the program `path`."""
+    return f"/usr/bin/rg -a -o -b -N -F {name} {path} | cut -d: -f1"
+
+
 def state():
     """The last whole line the session wrote: {n, first, revoked, again}, or {}."""
     m = re.findall(r"n=(\d+) first=(-?\d+) revoked=(-?\d+) again=(-?\d+)", serial(f"tail -n 2 {D}/state/kbd"))
@@ -76,12 +82,18 @@ def later(than, secs=30):
 
 def run():
     out = serial(f"rm -rf {D}; mkdir -p {D}/state; chmod 777 {D}/state; "
-                 f"LC_ALL=C sed -e 's/self.loginuid/self.loginuix/g' -e 's/dev.tty/dev.txy/g' /bin/greetd > {D}/greetd; "
-                 f"chmod 755 {D}/greetd; echo SIZES $(wc -c < /bin/greetd) $(wc -c < {D}/greetd) "
-                 f"IDS $(grep -a -c self.loginuid {D}/greetd)")
-    m = re.search(r"SIZES (\d+) (\d+) IDS (\d+)", out)
-    if not step("made", bool(m) and m[1] == m[2] != "0" and m[3] == "0", m[0] if m else out[-200:]):
+                 f"cp /bin/greetd {D}/greetd; chmod 755 {D}/greetd; echo SIZES $(wc -c < /bin/greetd) $(wc -c < {D}/greetd)")
+    m = re.search(r"SIZES (\d+) (\d+)", out)
+    if not step("made", bool(m) and m[1] == m[2] != "0", m[0] if m else out[-200:]):
         return
+    # The name, and which of its bytes becomes an x.
+    for name, at in (("self/loginuid", 12), ("dev/tty", 5)):
+        out = serial(f"n=0; for o in $({places(name, '/bin/greetd')}); do printf x | dd of={D}/greetd bs=1 seek=$((o + {at})) "
+                     f"conv=notrunc 2> {D}/dd || cat {D}/dd; n=$((n + 1)); done; "
+                     f"echo CHANGED $n LEFT $({places(name, f'{D}/greetd')} | wc -l) SIZE $(wc -c < {D}/greetd)", 120)
+        c = re.search(r"CHANGED (\d+) LEFT +(\d+) SIZE +(\d+)", out)
+        if not step(f"without_{name.split('/')[1]}", bool(c) and c[1] != "0" and c[2] == "0" and c[3] == m[1], c[0] if c else out[-300:]):
+            return
     for line in CONF.splitlines():
         serial(f"echo '{line}' >> {D}/conf")
     # As init starts it: outside of any login.
