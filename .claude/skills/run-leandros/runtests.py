@@ -855,7 +855,8 @@ SUITES = {
     # lane fsquick: 8 processes open/close/stat/create/unlink on f2fs /home for 60 s, watchdog on a hang.
     "f2fsstress": ["/bin/f2fstest stress /home 60 8"],
     # The root and home volume with checkpoints in Linux's own form (boot option f2fs.lxcp=1, set in main()).
-    "f2fslxcp": ["""test "$(dmesg | grep -c "checkpoints in Linux's form (lxcp)")" -ge 1 && test "$(dmesg | grep -c 'lxcp ignored')$(dmesg | grep -c '(lxcp off)')" = 00""",
+    # (the kernel log has the command lines, too: a pattern must not match itself)
+    "f2fslxcp": ["""test "$(dmesg | grep -c "[c]heckpoints in Linux's form (lxcp)")" -ge 2 && test "$(dmesg | grep -c '[l]xcp ignored')$(dmesg | grep -c '[(]lxcp off)')" = 00""",
                  "/bin/f2fstest mmaporphan /root", "/bin/f2fstest trunc_cold /home", "/bin/f2fstest ostree /home/ostreetest 1 2 1500",
                  "/bin/f2fstest orphanreuse /home/orphanreuse", "/bin/f2fstest odirect /home", "/bin/f2fstest umountbusy /home",
                  "/bin/f2fstest romap /home", "/bin/f2fstest mountkill /home", "/bin/f2fstest stress /home 60 8"],

@@ -126,7 +126,7 @@ def keep_failed(out, img, tag, seed, params, arch):
 
 
 # What Linux does on a recovered volume of --lxcp. (Nothing inline: fsck-f2fs.py cannot check such files.)
-# A volume that LeandrOS filled further than Linux does takes nothing new until something is deleted: `fill` of --full gets smaller.
+# A volume that LeandrOS filled further than Linux does takes nothing new until something is deleted: `fill` gets smaller.
 LINUX_WRITES = """
 cd /mnt/t || exit 11
 sums() { find . -type f ! -path './lxw/*' ! -path ./fill -exec md5sum {} + | sort | md5sum; }
@@ -565,7 +565,8 @@ def main(argv):
             hard_kill()
             break
         if lxcp:
-            r = run("n=$(dmesg | grep -c \"checkpoints in Linux's form (lxcp)\"); echo LXCP=$n.", 60)
+            # (the kernel log has the command lines, too: a pattern must not match itself)
+            r = run("n=$(dmesg | grep -c \"[c]heckpoints in Linux's form (lxcp)\"); echo LXCP=$n.", 60)
             if not re.search(r"LXCP=[1-9]\d*\.", r["output"]):
                 fails.append(f"iter {it}: the mount does not write its checkpoints in Linux's form: {r['output'][-200:]}")
                 hard_kill()
@@ -588,6 +589,8 @@ def main(argv):
                 fails.append(f"iter {it}: the volume could not be filled: {r['output'][-200:]}")
                 hard_kill()
                 break
+        if lxcp and linux and not (full and it == 0):
+            run("[ -f /mnt/cr/fill ] && [ $(stat -c %s /mnt/cr/fill) -gt 8388608 ] || dd if=/dev/zero of=/mnt/cr/fill bs=1M count=8 2>/dev/null; sync", 120)
         lg = driver.serial_run("dmesg 2>/dev/null | grep -E 'F2FS.*(roll-forward|journal|packs|crashpoint|emergency|in place|refused)' | tail -5",
                                timeout=30, arch=arch)["output"]
         for l in lg.splitlines():
