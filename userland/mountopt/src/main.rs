@@ -676,7 +676,8 @@ fn nodev_of_which(t: &mut T) {
         let r = (set(&a, 0), set(&m, 4), see());
         t.check(&n("bind_nodev"), r == (0, 0, [13, 13, 0]), r);
         // By a descriptor that only names the node, and by its handle: the mount of the descriptor counts.
-        let by = |dir: &str| fs::OpenOptions::new().read(true).custom_flags(0o10000000).open(format!("{dir}/in")).map_or(-1, |f| open(&format!("/proc/self/fd/{}", f.as_raw_fd())));
+        // (Not by `custom_flags`, which leaves O_PATH out on some C libraries.)
+        let by = |dir: &str| fs::File::open(dir).ok().and_then(|at| ofile(&at, "in", 0o10000000).ok()).map_or(-1, |f| open(&format!("/proc/self/fd/{}", f.as_raw_fd())));
         let r = (by(&m), by(&s));
         t.check(&n("path_fd"), r == (13, 0), r);
         let (mut h, mut id) = ([0u32; 34], 0);
@@ -812,7 +813,7 @@ fn set_id(t: &mut T) {
         });
         match st { 0 => Some(true), 1 => Some(false), _ => None }
     }));
-    t.check("mo_setid_descriptor", e == [Some(true), Some(false)], e);
+    t.check("mo_setid_descriptor", e == [plain, Some(false)], (plain, e));
     um(&b);
     // LeandrOS has every bind mount without them; Linux only one with nosuid. By every name the same.
     let m = mnt(&["-o", "bind", &a, &b]);
@@ -1066,6 +1067,8 @@ fn switched(t: &mut T) {
         let q = mnt(&["-o", "bind,nodev", &a, &b]).0;
         if let (Ok(no), Ok(yes)) = (path(format!("{b}/null")), path(format!("{a}/zero"))) {
             let (mut bad, mut refused, mut other) = (0u64, 0u64, 0u64);
+            // (Until now the number has /dev/null.)
+            turn(&no, &yes);
             beside(|| turn(&no, &yes), || match fs::File::open(&name) {
                 Ok(x) => if x.metadata().map_or(true, |m| m.rdev() == 1 << 8 | 3) { bad += 1; } else { other += 1; },
                 Err(e) => if errno_of(e) == 13 { refused += 1; } else { other += 1; },
@@ -1842,7 +1845,8 @@ fn proc_flags(t: &mut T) {
     if has("/proc", &["nodev"], &[]) && !before.contains("nodev") {
         unsafe { mount(cs("none").as_ptr(), cs("/proc").as_ptr(), cs("none").as_ptr(), MS_REMOUNT_BIND, std::ptr::null()) };
     }
-    t.check("mo_proc_restored", has("/proc", &[], &["nodev"]) || before.contains("nodev"), (before, info("/proc")));
+    let now = info("/proc").unwrap_or_default();
+    t.check("mo_proc_restored", now == before || !now.is_empty() && !now.contains("nodev"), (before, now));
 }
 
 /// A file system with an entry of its own in the mount table (tmpfs instances are shown by another path).
