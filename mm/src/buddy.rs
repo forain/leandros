@@ -269,18 +269,44 @@ pub fn dying_took() -> usize { DYING_TOOK.load(Ordering::Relaxed) }
 /// interrupt window; false = give up) between them, unless even all of its
 /// clean pages would not be enough.
 pub fn user_fill_fits(pages: usize, go_on: &mut dyn FnMut() -> bool) -> bool {
-    use crate::pagecache as pc;
     let need = reserve_pages() + pages;
-    let fits = || free_pages() + pc::reclaimable_pages() >= need;
-    if fits() { return true; }
+    let fits = || free_pages() + crate::pagecache::reclaimable_pages() >= need;
+    fits() || reclaim_until(need, fits, go_on)
+}
+
+/// Make `pages` frames free above the reserve for a fill that [`user_fill_fits`] let in. That one only counts the cache;
+/// the background reclaim of another CPU may hold it just when [`alloc_user`] wants a page of it.
+pub fn user_fill_free(pages: usize, go_on: &mut dyn FnMut() -> bool) -> bool {
+    let need = reserve_pages() + pages;
+    let free = || free_pages() >= need;
+    free() || reclaim_until(need, free, go_on)
+}
+
+/// Reclaim page cache until `enough`. False: `go_on` said stop, all clean pages together would not do, or two sweeps over
+/// the whole cache, with the late TLB flushes collected before each, gave nothing. This waits for the cache's lock (callers
+/// may sleep and hold no lock): `emergency_reclaim` answers 0 as well when another CPU has the cache.
+fn reclaim_until(need: usize, enough: impl Fn() -> bool, go_on: &mut dyn FnMut() -> bool) -> bool {
+    use crate::pagecache as pc;
+    const STEP: usize = 1 << 14; // cache entries looked at between two calls of `go_on`
+    // A referenced page is spared once: a sweep passes every page twice.
+    let sweep = || 2 * pc::cached_pages() + STEP;
     drain_parked();
-    let mut idle = 0;
-    while !fits() {
+    let (mut left, mut second) = (sweep(), false);
+    while !enough() {
         let free = free_pages();
         if free + pc::cached_pages().saturating_sub(pc::dirty_pages()) < need { return false; }
-        // Nothing freed: the rest is mapped, or another CPU holds the cache (try again, but not forever).
-        if pc::emergency_reclaim(need.saturating_sub(free).clamp(1, 4096)) == 0 { idle += 1; if idle == 3 { return false; } }
+        let freed = pc::reclaim_scan(need.saturating_sub(free).clamp(1, 4096), STEP);
         if !go_on() { return false; }
+        if freed != 0 {
+            (left, second) = (sweep(), false);
+        } else if left > STEP {
+            left -= STEP;
+        } else if second {
+            return enough();
+        } else {
+            drain_parked();
+            (left, second) = (sweep(), true);
+        }
     }
     true
 }

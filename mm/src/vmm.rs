@@ -1466,8 +1466,14 @@ impl AddressSpace {
                 order -= 1;
                 cap = order;
             }
+            if got.is_none() && crate::buddy::below_reserve(1) && !crate::buddy::user_fill_free(rem.min(CHECK_PAGES), go_on) {
+                Self::free_prefill_pages(&out);
+                return None;
+            }
             match got.or_else(|| buddy_alloc_user(0)) {
                 Some(p) => { out.set_run(have, p, 1usize << order); have += 1usize << order; }
+                // Others took what was just made free (not a cgroup's limit): once more, as long as there is cache to take.
+                None if crate::buddy::below_reserve(1) => {}
                 None => { Self::free_prefill_pages(&out); return None; }
             }
         }
