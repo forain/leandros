@@ -15,6 +15,7 @@ lanes espdur/espdur2). On a copy of the boot image:
          `espctl boot` must report the trial as not reaching userland.
          Before the chain form the trial stayed the default and booted
          again -- the laptop's 2026-10-25 symptom.
+--only fault or --only hang runs one of the two, after the same first promote (`setup` belongs to fault).
 Exit 0 iff every case PASSes. Run id `<caller run id>-espreset`.
 """
 import os, re, subprocess, sys, tempfile, time
@@ -25,10 +26,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DRV = os.path.join(HERE, "driver.py")
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 REMOTE = os.path.join(REPO, "scripts", "remote.py")
+CASES = ["fault", "hang"]
 
 
 def main(argv):
     arch = next((a for a in argv if a in ("aarch64", "x86_64")), os.environ.get("LEANDROS_TEST_ARCH", "aarch64"))
+    only = argv[argv.index("--only") + 1].split(",") if "--only" in argv else CASES
+    if not only or not set(only) <= set(CASES):
+        sys.exit(f"espresettest: --only takes {','.join(CASES)}")
     caller = os.environ.get("LEANDROS_RUN_ID", "")
     run_id = f"{caller}-espreset" if caller else "espreset"
     os.environ["LEANDROS_RUN_ID"] = run_id
@@ -99,37 +104,39 @@ def main(argv):
         subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(180 * scale))],
                        env=env, capture_output=True, text=True, errors="replace", timeout=1200)
         wait_for(lambda: remote("status", timeout=60)[0] == 0, 180 * scale, 5)
-        mark = len(log())
-        rc, out = deploy("--append", "espctl.fault_boot=1")
-        failed = wait_for(lambda: "one-shot reset FAILED" in log()[mark:], 120 * scale)
-        verdict("setup", "NEW KERNEL RUNNING: trial" in out and bool(failed),
-                f"deploy rc={rc} injected={bool(failed)}" + ("" if failed else f" ({out[-300:]!r})"))
-        if not results["setup"]:
-            return 1
-        time.sleep(10 * scale)
-        cut = len(log())
-        driver._monitor_send("system_reset")
-        m = wait_for(lambda: re.search(r"espctl: booted (\S+) kernel", log()[cut:]), 400 * scale)
-        slot = m.group(1) if m else None
-        verdict("fault", slot == "good", f"next boot: {slot}")
-
-        subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(180 * scale))],
-                       env=env, capture_output=True, text=True, errors="replace", timeout=1200)
-        wait_for(lambda: remote("status", timeout=60)[0] == 0, 180 * scale, 5)
-        rc, out = deploy("--append", "leandros.testhang=1", reboot=False)
-        mark = len(log())
-        remote("reboot", "--no-wait", timeout=120)
-        hung = wait_for(lambda: "leandros.testhang=1: hanging before userland" in log()[mark:], 400 * scale)
-        if not hung:
-            verdict("hang", False, f"trial never hung (deploy rc={rc} {out[-200:]!r})")
-            return 1
-        time.sleep(5)
-        cut = len(log())
-        driver._monitor_send("system_reset")
-        m = wait_for(lambda: re.search(r"espctl: booted (\S+) kernel", log()[cut:]), 400 * scale)
-        slot = m.group(1) if m else None
-        noted = wait_for(lambda: "did not reach userland" in log()[cut:], 60 * scale)
-        verdict("hang", slot == "good" and bool(noted), f"next boot: {slot} disarm-noted={bool(noted)}")
+        if "fault" in only:
+            mark = len(log())
+            rc, out = deploy("--append", "espctl.fault_boot=1")
+            failed = wait_for(lambda: "one-shot reset FAILED" in log()[mark:], 120 * scale)
+            verdict("setup", "NEW KERNEL RUNNING: trial" in out and bool(failed),
+                    f"deploy rc={rc} injected={bool(failed)}" + ("" if failed else f" ({out[-300:]!r})"))
+            if not results["setup"]:
+                return 1
+            time.sleep(10 * scale)
+            cut = len(log())
+            driver._monitor_send("system_reset")
+            m = wait_for(lambda: re.search(r"espctl: booted (\S+) kernel", log()[cut:]), 400 * scale)
+            slot = m.group(1) if m else None
+            verdict("fault", slot == "good", f"next boot: {slot}")
+        if "fault" in only and "hang" in only:
+            subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(180 * scale))],
+                           env=env, capture_output=True, text=True, errors="replace", timeout=1200)
+            wait_for(lambda: remote("status", timeout=60)[0] == 0, 180 * scale, 5)
+        if "hang" in only:
+            rc, out = deploy("--append", "leandros.testhang=1", reboot=False)
+            mark = len(log())
+            remote("reboot", "--no-wait", timeout=120)
+            hung = wait_for(lambda: "leandros.testhang=1: hanging before userland" in log()[mark:], 400 * scale)
+            if not hung:
+                verdict("hang", False, f"trial never hung (deploy rc={rc} {out[-200:]!r})")
+                return 1
+            time.sleep(5)
+            cut = len(log())
+            driver._monitor_send("system_reset")
+            m = wait_for(lambda: re.search(r"espctl: booted (\S+) kernel", log()[cut:]), 400 * scale)
+            slot = m.group(1) if m else None
+            noted = wait_for(lambda: "did not reach userland" in log()[cut:], 60 * scale)
+            verdict("hang", slot == "good" and bool(noted), f"next boot: {slot} disarm-noted={bool(noted)}")
     finally:
         stop()
     return 0 if results and all(results.values()) else 1

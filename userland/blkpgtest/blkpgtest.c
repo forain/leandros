@@ -2,9 +2,10 @@
  * mountable. On a blank spare virtio disk: write a GPT, BLKRRPART, mkfs f2fs
  * on the new partition (leandros-install mkhome), mount it, write and read a
  * file, EBUSY while mounted/open, unmount; delete the partition from the table,
- * BLKRRPART, the mount now fails; BLKPG add/del likewise.
+ * BLKRRPART, the mount now fails; BLKPG add/del likewise, also after a lazy unmount.
  * Output: "case: PASS|FAIL", final "blkpgtest: PASS|FAIL". */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -79,6 +80,36 @@ static int blkpg(int fd, int op, int pno, uint64_t start_b, uint64_t len_b) {
 	return ioctl(fd, BLKPG_, &a);
 }
 
+/* udevd opens every new or written partition for a moment (blkid), and an open partition cannot be deleted. Let it finish before
+ * the mount, so that a delete right after the umount shows whether the file system still has the device. */
+static void settle(void) { if (system("udevadm settle --timeout=10 >/dev/null 2>&1") != 0) printf("udevadm settle: failed\n"); }
+
+/* A failed step: its errno and who has the partition open. */
+static void why(const char *n, int e, const char *part) {
+	printf("%s: errno %d (%s)\n", n, e, strerror(e));
+	DIR *p = opendir("/proc");
+	for (struct dirent *d; p && (d = readdir(p)); ) {
+		if (d->d_name[0] < '0' || d->d_name[0] > '9') continue;
+		char dir[300], link[600], to[128], comm[32] = "?";
+		snprintf(dir, sizeof dir, "/proc/%s/fd", d->d_name);
+		DIR *q = opendir(dir);
+		for (struct dirent *f; q && (f = readdir(q)); ) {
+			snprintf(link, sizeof link, "%s/%s", dir, f->d_name);
+			ssize_t l = readlink(link, to, sizeof to - 1);
+			if (l < 0) continue;
+			to[l] = 0;
+			if (strcmp(to, part)) continue;
+			snprintf(link, sizeof link, "/proc/%s/comm", d->d_name);
+			int c = open(link, O_RDONLY);
+			if (c >= 0) { l = read(c, comm, sizeof comm - 1); comm[l > 0 ? l - 1 : 0] = 0; close(c); }
+			printf("%s: open in %s (%s)\n", part, d->d_name, comm);
+		}
+		if (q) closedir(q);
+	}
+	if (p) closedir(p);
+	fflush(stdout);
+}
+
 static int try_mount(const char *src, const char *tgt) { return mount(src, tgt, "f2fs", 0, NULL); }
 
 int main(int argc, char **argv) {
@@ -105,6 +136,7 @@ int main(int argc, char **argv) {
 	int mk = system(cmd);
 	if (mk != 0) { printf("mkhome rc=%d access=%d\n", mk, access("/usr/sbin/leandros-install", X_OK)); system("head -c 400 /tmp/mkhome.log"); }
 	rep("mkfs_f2fs", mk == 0);
+	settle();
 	errno = 0;
 	int r = try_mount(p2, mp);
 	rep("mount_after_rrpart", r == 0);
@@ -127,12 +159,15 @@ int main(int argc, char **argv) {
 
 	/* 3: delete the partition from the table, BLKRRPART: mount now fails */
 	rep("write_gpt_p1_only", write_gpt(fd, total, 1) == 0);
-	rep("rrpart_del", ioctl(fd, BLKRRPART_, 0) == 0);
+	r = ioctl(fd, BLKRRPART_, 0);
+	if (r != 0) why("rrpart_del", errno, p2);
+	rep("rrpart_del", r == 0);
 	errno = 0; rep("mount_after_rrpart_del", try_mount(p2, mp) != 0 && errno == ENXIO);
 	rep("node_gone", access(p2, F_OK) != 0);
 
 	/* 4: BLKPG add makes it mountable again (the f2fs bytes are still there) */
 	rep("blkpg_add", blkpg(fd, 1, 2, P2_START * SS, P2_LEN * SS) == 0);
+	settle();
 	r = try_mount(p2, mp);
 	rep("mount_after_blkpg_add", r == 0);
 	if (r == 0) {
@@ -143,8 +178,26 @@ int main(int argc, char **argv) {
 		errno = 0; rep("blkpg_del_ebusy_mounted2", blkpg(fd, 2, 2, 0, 0) == -1 && errno == EBUSY);
 		rep("umount2", umount(mp) == 0);
 	}
-	rep("blkpg_del", blkpg(fd, 2, 2, 0, 0) == 0);
+	r = blkpg(fd, 2, 2, 0, 0);
+	if (r != 0) why("blkpg_del", errno, p2);
+	rep("blkpg_del", r == 0);
 	errno = 0; rep("mount_after_blkpg_del", try_mount(p2, mp) != 0 && errno == ENXIO);
+
+	/* 5: a lazy unmount: the device is held as long as a file is open and free as soon as its close returns */
+	rep("blkpg_add_lazy", blkpg(fd, 1, 2, P2_START * SS, P2_LEN * SS) == 0);
+	settle();
+	r = try_mount(p2, mp);
+	rep("mount_lazy", r == 0);
+	if (r == 0) {
+		char f[128]; snprintf(f, sizeof f, "%s/hello.txt", mp);
+		int rd = open(f, O_RDONLY);
+		rep("umount_lazy", rd >= 0 && umount2(mp, MNT_DETACH) == 0);
+		errno = 0; rep("blkpg_del_ebusy_lazy", blkpg(fd, 2, 2, 0, 0) == -1 && errno == EBUSY);
+		if (rd >= 0) close(rd);
+		r = blkpg(fd, 2, 2, 0, 0);
+		if (r != 0) why("blkpg_del_lazy", errno, p2);
+		rep("blkpg_del_lazy", r == 0);
+	}
 	close(fd);
 	printf("blkpgtest: %s\n", fails ? "FAIL" : "PASS");
 	return fails ? 1 : 0;

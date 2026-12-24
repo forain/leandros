@@ -936,7 +936,7 @@ fn xname(full: &[u8]) -> Result<XName<'_>> {
 fn attr_pre<D: LogDev>(xl: &XLog<D>, cfg: &NsCfg, ino: u64) -> Result<Vec<u8>> {
     ro(cfg)?;
     refuse(xl)?;
-    attr_load(xl, ino).map_err(|e| match e {
+    attr_check(xl, ino).map_err(|e| match e {
         LogError::Unsupported(_) => inv("EOPNOTSUPP"),
         e => e,
     })?;
@@ -994,16 +994,16 @@ pub fn xattr_get<D: LogDev>(xl: &XLog<D>, ino: u64, full: &[u8]) -> Result<Vec<u
 /// the caller sets for CAP_SYS_ADMIN; the ACLs are listed as `system.posix_acl_*`).
 pub fn xattr_list<D: LogDev>(xl: &XLog<D>, ino: u64, all: bool) -> Result<Vec<Vec<u8>>> {
     let mut out = Vec::new();
-    for e in attr_list(xl, ino)? {
-        let (pre, hide): (&[u8], bool) = match e.flags {
+    attr_names(xl, ino, &mut |flags, name| {
+        let (pre, hide): (&[u8], bool) = match flags {
             NS_USER => (b"user.", false),
             NS_SECURE => (b"security.", false),
             _ => {
                 // Linux lists the ACLs twice: as their system name and as the raw root attribute
-                if e.name == ACL_ACCESS_ATTR {
+                if name == ACL_ACCESS_ATTR {
                     out.push(b"system.posix_acl_access".to_vec());
                 }
-                if e.name == ACL_DEFAULT_ATTR {
+                if name == ACL_DEFAULT_ATTR {
                     out.push(b"system.posix_acl_default".to_vec());
                 }
                 (b"trusted.", !all)
@@ -1011,10 +1011,11 @@ pub fn xattr_list<D: LogDev>(xl: &XLog<D>, ino: u64, all: bool) -> Result<Vec<Ve
         };
         if !hide {
             let mut n = pre.to_vec();
-            n.extend_from_slice(&e.name);
+            n.extend_from_slice(name);
             out.push(n);
         }
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 

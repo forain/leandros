@@ -124,6 +124,8 @@ pub struct Socket<'a> {
     endpoint: Endpoint,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
+    /// LEANDROS: the only source heard (a connected raw socket).
+    peer: Option<IpAddress>,
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -138,6 +140,7 @@ impl<'a> Socket<'a> {
             tx_buffer,
             endpoint: Default::default(),
             hop_limit: None,
+            peer: None,
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
@@ -148,6 +151,11 @@ impl<'a> Socket<'a> {
     /// LEANDROS: what the socket is bound to.
     pub fn endpoint(&self) -> Endpoint {
         self.endpoint
+    }
+
+    /// LEANDROS: hear only `peer` from now on, or everyone again. What is queued stays.
+    pub fn set_peer(&mut self, peer: Option<IpAddress>) {
+        self.peer = peer;
     }
 
     /// Register a waker for receive operations.
@@ -427,6 +435,9 @@ impl<'a> Socket<'a> {
     /// Filter determining which packets received by the interface are appended to
     /// the given sockets received buffer.
     pub(crate) fn accepts(&self, _cx: &mut Context, ip_repr: &IpRepr, icmp_repr: &IcmpRepr) -> bool {
+        if self.peer.is_some_and(|p| p != ip_repr.src_addr()) {
+            return false;
+        }
         match (&self.endpoint, icmp_repr) {
             // If we are bound to ICMP errors associated to a UDP port, only
             // accept Destination Unreachable or Time Exceeded messages with

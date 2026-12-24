@@ -85,6 +85,14 @@ pub trait Host: Sync {
     /// The walk of `full` stands in the directory `dir` (host paths, `dir` without links) and goes on to `name`, or up by `..`. Where
     /// something else is mounted, by another way than the text of `full` says: the path there, for a redirect.
     fn step_leads(&self, _full: &[u8], _dir: &[u8], _name: &[u8]) -> Option<Vec<u8>> { None }
+    /// Are the caller's walks looked at ([`Host::walked`])? Then none of them is answered from a cache of whole paths.
+    fn watched(&self) -> bool { false }
+    /// A walk of the caller found the inodes `chain`, from the root of the volume at `port` to the object. `acts`: the call goes on
+    /// from there to open, create, remove, rename or link; the numbers of the inodes it then works on are these. False: they are not
+    /// what the caller was allowed, and nothing may be done (`VFS_ELINKRACE`).
+    fn walked(&self, _port: u32, _chain: &[u64], _acts: bool) -> bool { true }
+    /// The same for the two files that a rename has found under its names: inode and type (S_IFMT).
+    fn renames(&self, _src: (u64, u32), _dst: Option<(u64, u32)>) -> bool { true }
     /// Can `step_leads` have an answer for `name` in some directory? Cheap: it is asked for every name behind a link.
     fn may_lead(&self, _name: &[u8]) -> bool { false }
     /// Does some mount refuse to follow links (nosymfollow)? Then a call that did not come through the VFS's own look at the path
@@ -105,6 +113,9 @@ pub trait Host: Sync {
     /// The exec open found the file unreadable for the caller (Linux `would_dump`: the image is not dumpable).
     fn exec_unreadable(&self) {}
     fn log(&self, _s: &str) {}
+    /// The locks (start, end, exclusive) that programs have on file `ino` of the mount at `port`, those of fcntl(2) (`posix`) and of
+    /// flock(2) (`flock`), added to `out`. False: no memory.
+    fn file_locks(&self, _port: u32, _ino: u64, _posix: bool, _flock: bool, _out: &mut Vec<(u64, u64, bool)>) -> bool { true }
     /// A named-FIFO pipe ring keyed `(port, payload)` (the open reply's `gen24 << 32 | ino32`) is still in use (open end or
     /// buffered data). Default: always, so nothing is ever pruned.
     fn fifo_busy(&self, _port: u32, _payload: u64) -> bool { true }
@@ -372,11 +383,15 @@ const FSHARDS: usize = 8;
 pub const VFS_ESHUT: i32 = -4102;
 #[repr(align(64))]
 struct FShard(Mutex<FileTab>);
-///
-/// The flag: the mount ends, no file is entered any more. It is looked at under the lock of the shard, which [`Serve::shut_unless`]
-/// takes after setting it to count the files: either that one sees the file, or the opener the flag.
 struct Files([FShard; FSHARDS + 1], /** How many open files have a path of this class (`npath`): an unlink of a file nobody has open looks at none. */ Box<[AtomicU32; NPATHS]>,
-    core::sync::atomic::AtomicBool);
+    /** `TAKES`, `ENDING`, `GONE` or `SHUT`: read with a shard locked before a file goes in. Who changes it looks at the shards
+    afterwards: either that one sees the file, or the opener the change. */ AtomicU32);
+const TAKES: u32 = 0;
+/// The mount is being unmounted (`Serve::end_opens`): a new open waits for how that ends.
+const ENDING: u32 = 1;
+const GONE: u32 = 2;
+/// The mount ends and has left the path tree, or is about to (`Serve::shut_unless`): a new open is `VFS_ESHUT`.
+const SHUT: u32 = 3;
 const NPATHS: usize = 256;
 /// The class of an open file's path: its length and its last eight bytes.
 fn npath(p: &[u8]) -> usize {
@@ -386,12 +401,12 @@ fn npath(p: &[u8]) -> usize {
     ((u64::from_le_bytes(w) ^ p.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
 }
 impl FShard {
-    /// Memory for more slots is taken without the lock, under which the heap could not wait for it.
-    fn insert(&self, f: &mut Option<OFile>, shut: &core::sync::atomic::AtomicBool) -> Result<usize, Errno> {
+    /// Memory for more slots is taken without the lock, under which the heap could not wait for it. EAGAIN: `state` is not `TAKES`.
+    fn insert(&self, f: &mut Option<OFile>, state: &AtomicU32) -> Result<usize, Errno> {
         let (mut chunk, mut spare) = (None, Vec::new());
         loop {
             let mut g = self.0.lock();
-            if shut.load(SeqCst) { return Err(Errno(-VFS_ESHUT)); }
+            if state.load(SeqCst) != TAKES { return Err(EAGAIN); }
             if let Some(i) = g.insert(f) { return Ok(i); }
             if g.len() >= FMAX { return Err(Errno(24)); }
             let n = g.v.len() + 1;
@@ -407,23 +422,34 @@ impl FShard {
     }
 }
 impl Files {
-    fn new(paths: Box<[AtomicU32; NPATHS]>) -> Self { Files(core::array::from_fn(|_| FShard(Mutex::new(FileTab::default()))), paths, core::sync::atomic::AtomicBool::new(false)) }
+    fn new(paths: Box<[AtomicU32; NPATHS]>) -> Self { Files(core::array::from_fn(|_| FShard(Mutex::new(FileTab::default()))), paths, AtomicU32::new(TAKES)) }
     #[inline]
     fn lock(&self, fid: u64) -> spin::MutexGuard<'_, FileTab> {
         // A fid naming no shard hits the extra shard, which never holds a file: EBADF, not an alias of a real shard.
         let s = (fid >> 16) as usize;
         self.0[if s < FSHARDS { s } else { FSHARDS }].0.lock()
     }
-    /// The id of `f` in the table. ENOMEM: no memory for more slots; EMFILE: every shard is full.
+    /// The id of `f` in the table. ENOMEM: no memory for more slots; EMFILE: every shard is full; ENOENT: the mount is gone (it
+    /// was there when the name was looked up; now the name leads nowhere); `VFS_ESHUT`: look the name up again; EINTR: killed while it waited for an unmount to end.
     fn insert(&self, f: OFile) -> Result<usize, Errno> {
         let s0 = crate::registry::rd_cpu() % FSHARDS;
         // Counted before it can be found, and until it no longer can.
         let class = &self.1[npath(&f.path)];
         class.fetch_add(1, SeqCst);
         let (mut f, mut err) = (Some(f), Errno(24));
-        for k in 0..FSHARDS {
+        let mut k = 0;
+        while k < FSHARDS {
             let s = (s0 + k) % FSHARDS;
-            match self.0[s].insert(&mut f, &self.2) { Ok(i) => return Ok(s << 16 | i), Err(e) => if err != ENOMEM { err = e } }
+            match self.0[s].insert(&mut f, &self.2) {
+                Ok(i) => return Ok(s << 16 | i),
+                Err(e) if e == EAGAIN => {
+                    match self.2.load(SeqCst) { GONE => { err = ENOENT; break; } SHUT => { err = Errno(-VFS_ESHUT); break; } _ => {} }
+                    if !moment() { err = Errno(4); break; }
+                    continue;
+                }
+                Err(e) => if err != ENOMEM { err = e }
+            }
+            k += 1;
         }
         class.fetch_sub(1, SeqCst);
         Err(err)
@@ -447,7 +473,17 @@ impl Files {
         }
     }
     fn any(&self, f: impl Fn(&OFile) -> bool) -> bool { self.0[..FSHARDS].iter().any(|s| s.0.lock().iter().flatten().any(|o| f(o))) }
+    /// No file goes in any more, if none is in.
+    fn end(&self) -> bool {
+        if self.2.compare_exchange(TAKES, ENDING, SeqCst, SeqCst).is_err() { return false; }
+        // An insert that saw `TAKES` had its shard locked: its file is seen here.
+        let none = !self.any(|_| true);
+        if !none { self.take_again(); }
+        none
+    }
+    fn take_again(&self) { let _ = self.2.compare_exchange(ENDING, TAKES, SeqCst, SeqCst); }
     fn clear(&self) {
+        let _ = self.2.compare_exchange(ENDING, GONE, SeqCst, SeqCst);
         for s in &self.0[..FSHARDS] {
             let mut g = s.0.lock();
             for f in g.iter().flatten() { self.1[npath(&f.path)].fetch_sub(1, SeqCst); }
@@ -700,12 +736,12 @@ const PC_KEY: u64 = u64::MAX - 1;
 /// `ino` of a negative path-cache entry (a walk that ended in ENOENT).
 const PC_NEG: u64 = u64::MAX - 2;
 /// Called after every open file is released (close, close_flush, close_direct), possibly under the SERVES read guard:
-/// the hook may only touch atomics and wake a waiter (used to reap lazily unmounted mounts).
+/// the hook may only note the mount's port and wake a waiter (used to reap lazily unmounted mounts).
 static RELEASE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-pub fn set_release_hook(f: fn()) { RELEASE_HOOK.store(f as usize, SeqCst); }
-fn release_hook() {
+pub fn set_release_hook(f: fn(u32)) { RELEASE_HOOK.store(f as usize, SeqCst); }
+fn release_hook(port: u32) {
     let p = RELEASE_HOOK.load(SeqCst);
-    if p != 0 { let f: fn() = unsafe { core::mem::transmute(p) }; f(); }
+    if p != 0 { let f: fn(u32) = unsafe { core::mem::transmute(p) }; f(port); }
 }
 /// `fscore.pcache=`: 0 off, 1 on (default), 2 verify (every hit is re-walked and compared; mismatches counted, the fresh result used).
 static PCACHE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(1);
@@ -1075,6 +1111,12 @@ impl Serve {
         self.sb.store(s.0, Relaxed);
         Some(s.0)
     }
+    /// For the unmount: true when no file is open; from then on every open waits, until `opens_again` (the unmount did not
+    /// happen) or `shutdown` (ENOENT). Between a look at `open_files` and the unmount a file could be opened that nothing served.
+    pub fn end_opens(&self) -> bool { self.files.end() }
+    pub fn opens_again(&self) { self.files.take_again() }
+    /// Before the `shutdown` of a mount that goes with files open: every open is ENOENT from now on.
+    pub fn no_more_opens(&self) { self.files.2.store(GONE, SeqCst); }
     pub fn shutdown(&self) { self.bump_ns_gen(); self.files.clear(); self.fs.shutdown(); }
 
     /// How long the generic layer may remember a name it removed. A file system that ignores case never lets it: another spelling
@@ -1636,12 +1678,21 @@ impl Serve {
     }
 
     /// `walk_ch`; `canon` receives the volume-relative path of the result with every symlink resolved.
-    pub fn walk_inner(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, mut chain: Option<&mut Vec<u64>>,
-                      mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
+    pub fn walk_inner(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, chain: Option<&mut Vec<u64>>,
+                      canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
+        self.walk_for(host, rel, full, follow, c, cx, chain, canon, false)
+    }
+    /// [`Serve::walk_inner`]; `acts`: what it finds is opened or changed next (see [`Host::walked`]).
+    fn walk_for(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, chain: Option<&mut Vec<u64>>,
+                mut canon: Option<&mut Vec<u8>>, acts: bool) -> Result<Node, Wr> {
+        let watched = host.watched();
+        let mut own = Vec::new();
+        let mut chain = match chain { None if watched => Some(&mut own), c => c };
         let mut left = self.stale_tries();
         loop {
             match self.walk_once(host, rel, full, follow, c, cx, chain.as_deref_mut(), canon.as_deref_mut()) {
                 Err(Wr::E(e)) if e == ESTALE && left > 0 => left -= 1,
+                Ok(_) if watched && !host.walked(self.port.load(Relaxed), chain.as_deref().map_or(&[][..], |c| &c[..]), acts) => return Err(Wr::E(Errno(4100))),
                 r => return r,
             }
         }
@@ -1649,6 +1700,17 @@ impl Serve {
     /// How often a name is looked up again when its inode was gone at the next step: another file has got the name meanwhile, which
     /// may happen again and again. (On Linux the walk holds the inode.) A remote file system means something else by ESTALE.
     fn stale_tries(&self) -> u32 { if crate::fast::remote(self.port.load(Relaxed)) { 0 } else { 100 } }
+    /// The target of `ino`, which the walk has just found to be a link. ESTALE when it is none any more: the number went to a file
+    /// of another kind meanwhile, so the name is looked up again as for any inode that is gone.
+    fn link_target(&self, ino: u64, t: &mut Vec<u8>) -> R<()> {
+        match self.fs.readlink(Ino(ino), t) {
+            Err(e) if e == EINVAL && self.stale_tries() > 0 && self.fs.getattr(Ino(ino)).map_or(true, |a| a.kind() != S_IFLNK) => {
+                self.drop_inode(ino);
+                Err(ESTALE)
+            }
+            r => r,
+        }
+    }
 
     fn walk_once(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, chain: Option<&mut Vec<u64>>,
                  mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
@@ -1746,14 +1808,14 @@ impl Serve {
                 if host.strict_links() {
                     let mut t = Vec::new();
                     let same = self.strict_samedir.load(core::sync::atomic::Ordering::Relaxed) && self.fs.readlink(Ino(node.ino), &mut t).is_ok()
-                        && !t.is_empty() && t != b"." && t != b".." && (!t.contains(&b'/') || strict_thread_link(&t));
+                        && !t.is_empty() && t != b"." && t != b".." && (!t.contains(&b'/') || strict_own_link(&t));
                     if !same { return Err(Wr::E(Errno(4100))); }
                 }
                 if node.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(node.ino), Access::Follow, cx)?; }
                 *links += 1;
                 if *links > MAX_LINKS { return Err(Wr::E(ELOOP)); }
                 let mut t = Vec::new();
-                self.fs.readlink(Ino(node.ino), &mut t)?;
+                self.link_target(node.ino, &mut t)?;
                 if t.is_empty() { return Err(Wr::E(ENOENT)); }
                 moved = true;
                 if t[0] == b'/' {
@@ -1800,10 +1862,10 @@ impl Serve {
     /// fs.protected_fifos, for a file that exists and is not the caller's: by a second walk, which keeps the directory the
     /// file was found in, and whose file is the one opened.
     pub fn walk_open(&self, host: &dyn Host, full: &[u8], follow: bool, flags: u64, c: &xattr::Cred, cx: &Cx, mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
-        let n = self.walk_inner(host, self.rl(full), full, follow, c, cx, None, canon.as_deref_mut())?;
+        let n = self.walk_for(host, self.rl(full), full, follow, c, cx, None, canon.as_deref_mut(), true)?;
         if flags & (O_CREAT | O_EXCL) != O_CREAT || n.v.attr.uid == c.euid || n.v.attr.is_dir() { return Ok(n); }
         let mut chain = Vec::new();
-        let n = self.walk_inner(host, self.rl(full), full, follow, c, cx, Some(&mut chain), canon)?;
+        let n = self.walk_for(host, self.rl(full), full, follow, c, cx, Some(&mut chain), canon, true)?;
         let d = match host.file_mount_dir(full) {
             None if chain.len() >= 2 => Some(Self::meta(&self.iview(host, chain[chain.len() - 2], None, None)?)),
             d => d,
@@ -2013,9 +2075,9 @@ impl Serve {
     /// open, or `used` finds another user.
     #[must_use]
     pub fn shut_unless(&self, used: impl FnOnce() -> bool) -> bool {
-        self.files.2.store(true, SeqCst);
+        if self.files.2.compare_exchange(TAKES, SHUT, SeqCst, SeqCst) == Err(ENDING) { return false; }
         let free = self.open_files() == 0 && !used();
-        if !free { self.files.2.store(false, SeqCst); }
+        if !free { let _ = self.files.2.compare_exchange(SHUT, TAKES, SeqCst, SeqCst); }
         free
     }
     /// Inode and path (cut to 128 bytes) of one open file, for reports.
@@ -2215,7 +2277,7 @@ impl Serve {
     pub fn close(&self, fid: u64) {
         let f = self.files.remove(fid);
         if let Some(f) = f { self.end_file(f.ino, f.fh, f.share.as_deref()); }
-        release_hook();
+        release_hook(self.port.load(Relaxed));
     }
     /// close(2): flush (its error is the close's), then release.
     pub fn close_flush(&self, fid: u64) -> R<()> {
@@ -2223,7 +2285,7 @@ impl Serve {
         let Some(f) = f else { return Ok(()) };
         let r = if f.dir { Ok(()) } else { self.fs.flush(Ino(f.ino), f.fh) };
         self.end_file(f.ino, f.fh, f.share.as_deref());
-        release_hook();
+        release_hook(self.port.load(Relaxed));
         r
     }
     /// `read_at` for open file `fid`: an O_DIRECT descriptor (x86_64 value 0o40000, the syscall layer
@@ -2267,6 +2329,21 @@ impl Serve {
         let st = &crate::kstore::KSTORE;
         let Some(key) = self.sb_id().and_then(|sb| crate::fast::key_of(SbId(sb), ino)) else { return };
         if new < old { st.truncate(key, new); } else if new > old { st.extend(key, old, new); st.note_size(key, new); }
+    }
+
+    /// Write back the dirty pages of one file (mapped ones too). For a file system that runs out of space for new data while old
+    /// data waits. It calls `writepages`, so no lock that takes may be held.
+    #[cfg(feature = "kstore")]
+    pub fn write_back_file(&self, ino: u64) -> R<()> {
+        let fm = self.fm_with(&crate::kstore::KSTORE).ok_or(EIO)?;
+        let key = fm.key(Ino(ino)).ok_or(EIO)?;
+        crate::syncer::write_back(&fm, key, key, true)
+    }
+    /// The blocks of pages `first..=last` of `ino` are gone (a hole was punched): the cached pages go too, dirty ones included.
+    #[cfg(feature = "kstore")]
+    pub fn drop_cached(&self, ino: u64, first: u64, last: u64) {
+        use crate::filemap::PageStore;
+        if let Some(key) = self.sb_id().and_then(|sb| crate::fast::key_of(SbId(sb), ino)) { crate::kstore::KSTORE.invalidate_range(key, first, last); }
     }
 
     /// The generic page-cache read (`PCREAD` filesystems): `fscore::filemap` over the kernel page cache,
@@ -2322,19 +2399,37 @@ impl Serve {
         crate::filemap::read_uncached_pub(&fm, Ino(ino), a.size, pos, dst, len)
     }
 
+    /// The calling task is being killed: a long transfer ends.
+    fn stopped(&self) -> bool {
+        #[cfg(feature = "kstore")]
+        { use crate::filemap::PageStore; return crate::kstore::KSTORE.fatal(); }
+        #[cfg(not(feature = "kstore"))]
+        false
+    }
+
     // ── handlers ────────────────────────────────────────────────────────────────────────────
     /// Answer one VFS message. `caller` is the calling pid.
     /// `VFS_READ`: a read through the open descriptor at its position.
     fn read_arm(&self, msg: &Message, cx: &Cx) -> Message {
-        let (slot, buf, count) = (arg(msg, 0) as usize, arg(msg, 1), (arg(msg, 2) as usize).min(1 << 24));
-        let (ino, dir, pos, fh, direct) = match self.files.lock(slot as u64).get(slot).and_then(|f| f.as_ref()) {
+        // The file system is asked for a piece at a time, the reader gets all of it: read(2) is short only at the end of a file.
+        const PIECE: usize = 1 << 24;
+        let (slot, buf, all) = (arg(msg, 0) as usize, arg(msg, 1), arg(msg, 2) as usize);
+        let (ino, dir, start, fh, direct) = match self.files.lock(slot as u64).get(slot).and_then(|f| f.as_ref()) {
             Some(f) => (f.ino, f.dir, f.pos, f.fh, f.flags & 0o40000 != 0), None => return er(EBADF),
         };
         if dir { return er(EISDIR); }
-        if direct && crate::dio::is_user(buf as usize) { if let Err(e) = crate::dio::check_align(pos, count as u64, buf as u64) { return er(e); } }
-        let r = if self.pcread && direct && cfg!(feature = "kstore") && crate::dio::is_user(buf as usize) && count > 0 { self.read_at_direct(ino, pos, buf as *mut u8, count) } else if self.pcread { self.read_at(ino, pos, buf as *mut u8, count) } else { match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize } };
+        if direct && crate::dio::is_user(buf as usize) { if let Err(e) = crate::dio::check_align(start, all as u64, buf as u64) { return er(e); } }
+        let piece = |pos: u64, buf: u64, count: usize| if self.pcread && direct && cfg!(feature = "kstore") && crate::dio::is_user(buf as usize) && count > 0 { self.read_at_direct(ino, pos, buf as *mut u8, count) } else if self.pcread { self.read_at(ino, pos, buf as *mut u8, count) } else { match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize } };
+        let mut r = piece(start, buf, all.min(PIECE));
         if r < 0 { return reply(r as i64); }
-        if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = pos + r as u64; }
+        let mut last = r as usize;
+        while last == PIECE && (r as usize) < all && !self.stopped() {
+            let n = piece(start + r as u64, buf + r as u64, (all - r as usize).min(PIECE));
+            if n <= 0 { break; } // what was read counts
+            last = n as usize;
+            r += n;
+        }
+        if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = start + r as u64; }
         reply(r as i64)
     }
 
@@ -2345,14 +2440,19 @@ impl Serve {
             if self.file(arg(msg, 0)).is_none() { return er(EBADF); }
             return match self.close_flush(arg(msg, 0)) { Ok(()) => reply(0), Err(e) => er(e) };
         }
-       
+        // fsync of a file in memory: there is nothing to write, so no question of rights and no credentials either.
+        if msg.tag == VFS_FSYNC && matches!(arg(msg, 1), FSYNC_KIND_FILE | FSYNC_KIND_DATA)
+            && self.info.wpolicy == WritePolicy::Memory && !self.info.features.has(FsFeatures::REMOTE) && self.fs.trait_mutations()
+        {
+            return match self.fsync_msg(arg(msg, 0), arg(msg, 1) == FSYNC_KIND_DATA) { Ok(()) => reply(0), Err(e) => er(e) };
+        }
         // A mount whose reads look at the reader's pid only (/proc) skips building the credentials.
         if msg.tag == VFS_READ && self.lean_read.load(Relaxed) && self.owner_gate.load(Relaxed) == 0 {
             return self.read_arm(msg, &Cx { pid: caller, ..Cx::default() });
         }
         // stat/lstat: the walk takes credentials only when a directory or ACL needs them, so a path that every
         // caller may search is answered from the per-CPU path cache without building them.
-        if (msg.tag == VFS_STAT || msg.tag == VFS_LSTAT) && self.owner_gate.load(SeqCst) == 0 {
+        if (msg.tag == VFS_STAT || msg.tag == VFS_LSTAT) && self.owner_gate.load(SeqCst) == 0 && !host.watched() {
             let full = host.cstr(arg(msg, 0));
             let lc = LazyCred::new(host, caller);
             if let Some(r) = self.walk_fast(host, self.rl(full), msg.tag == VFS_STAT, &lc, None) {
@@ -2446,7 +2546,7 @@ impl Serve {
                     if n.v.attr.kind() != S_IFLNK { return er(EINVAL); }
                     if n.v.attr.attributes & ATTR_GATED != 0 { if let Err(e) = self.fs.gate(Ino(n.ino), Access::Readlink, &cx) { return er(e); } }
                     let mut t = Vec::new();
-                    match self.fs.readlink(Ino(n.ino), &mut t) {
+                    match self.link_target(n.ino, &mut t) {
                         // Replaced since the walk: what has the name now is read.
                         Err(e) if e == ESTALE && left > 0 => { left -= 1; self.drop_inode(n.ino); }
                         Err(e) => return er(e),
@@ -2580,7 +2680,7 @@ impl Serve {
     /// [`Serve::open_direct`], and into `dev` the node when the answer is a device code.
     pub fn open_direct_node(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32, dev: &mut DevNode) -> Option<i64> {
         if flags & O_CREAT != 0 || flags & (O_DIRECTORY | 0o20000000) == (O_DIRECTORY | 0o20000000)
-            || self.owner_gate.load(SeqCst) != 0 { return None; }
+            || self.owner_gate.load(SeqCst) != 0 || host.watched() { return None; }
         if self.canon.load(Relaxed) { return self.open_direct_canon(host, full, flags, pid); }
         let lc = LazyCred::new(host, pid);
         let node = match self.walk_fast(host, self.rl(full), flags & O_NOFOLLOW == 0, &lc, None)? {
@@ -2599,7 +2699,7 @@ impl Serve {
     /// [`Serve::open_direct_node`] gives; `None`: ask there. Runs with a per-CPU flag held: no lock, no file-system call.
     pub fn open_dev_peek(&self, host: &dyn Host, full: &[u8], flags: u64) -> Option<(i64, DevNode)> {
         if flags & (O_CREAT | O_PATH | O_DIRECTORY) != 0 || PCACHE.load(Relaxed) != 1 || self.owner_gate.load(SeqCst) != 0
-            || !self.is_direct() || self.canon.load(Relaxed) || self.nodev.load(Relaxed) || host.jailed() || host.exec_open() { return None; }
+            || !self.is_direct() || self.canon.load(Relaxed) || self.nodev.load(Relaxed) || host.jailed() || host.exec_open() || host.watched() { return None; }
         let rel = self.rl(full);
         if rel.is_empty() || rel.len() > LC_NAME || rel.last() == Some(&b'/') { return None; }
         let n = self.lc_get(PC_KEY, rel)?;
@@ -2631,7 +2731,7 @@ impl Serve {
     /// `VFS_STAT`/`VFS_LSTAT` message from the per-CPU path cache: no `Message`, no path re-read. `None`: not
     /// answerable here (owner gate, cache miss, link redirect), the caller takes the message path.
     pub fn stat_direct(&self, host: &dyn Host, full: &[u8], follow: bool, caller: u32, out: u64) -> Option<i64> {
-        if self.owner_gate.load(SeqCst) != 0 { return None; }
+        if self.owner_gate.load(SeqCst) != 0 || host.watched() { return None; }
         let lc = LazyCred::new(host, caller);
         match self.walk_fast(host, self.rl(full), follow, &lc, None)? {
             Ok(n) => { host.write_stat(out, self.shown(n.ino), &n.v.attr); Some(0) }
@@ -2644,7 +2744,7 @@ impl Serve {
     /// What `stat_direct` answers from the per-CPU path cache alone (`vfast` hit): the cached node into `out`, a cached
     /// negative as `-ENOENT`, `None` on a miss or any condition `walk_fast` would not answer from the cache.
     pub fn stat_peek(&self, host: &dyn Host, rel: &[u8], out: u64) -> Option<i64> {
-        if PCACHE.load(Relaxed) != 1 || self.owner_gate.load(SeqCst) != 0 || !self.is_direct() || host.jailed() { return None; }
+        if PCACHE.load(Relaxed) != 1 || self.owner_gate.load(SeqCst) != 0 || !self.is_direct() || host.jailed() || host.watched() { return None; }
         if rel.is_empty() || rel.len() > LC_NAME || (rel.len() > 1 && rel.last() == Some(&b'/')) { return None; }
         let Some(n) = self.lc_get(PC_KEY, rel) else { crate::vfast::PEEK_NOPC.fetch_add(1, Relaxed); return None; };
         if n.ino == PC_NEG { return Some(ENOENT.neg()); }
@@ -2657,7 +2757,7 @@ impl Serve {
         let Some(f) = self.files.remove(fid) else { return EBADF.neg() };
         let r = if f.dir { Ok(()) } else { self.fs.flush(Ino(f.ino), f.fh) };
         self.end_file(f.ino, f.fh, f.share.as_deref());
-        release_hook();
+        release_hook(self.port.load(Relaxed));
         match r { Ok(()) => 0, Err(e) => e.neg() }
     }
 
@@ -2708,7 +2808,7 @@ impl Serve {
                             let mut t = Vec::new();
                             // It appeared after the caller's links were resolved.
                             if host.strict_links() { return er(Errno(4100)); }
-                            if let Err(e) = self.fs.readlink(Ino(l.ino), &mut t) { return er(e); }
+                            if let Err(e) = self.link_target(l.ino, &mut t) { return er(e); }
                             if t.first() == Some(&b'/') {
                                 host.redirect_after(&normalize(full), &t, host.links_used(full) + 1);
                                 return reply(LINK_REDIRECT_ERR);
@@ -2742,7 +2842,7 @@ impl Serve {
     pub fn device_at(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32) -> Option<(i64, Vec<u8>, DevNode)> {
         let lc = LazyCred::new(host, pid);
         let mut at: Vec<u8> = Vec::new();
-        let node = self.walk_inner(host, self.rl(full), full, flags & O_NOFOLLOW == 0, lc.cred(), lc.cx(), None, Some(&mut at)).ok()?;
+        let node = self.walk_for(host, self.rl(full), full, flags & O_NOFOLLOW == 0, lc.cred(), lc.cx(), None, Some(&mut at), true).ok()?;
         if !matches!(node.v.attr.kind(), S_IFCHR | S_IFBLK) || flags & O_PATH != 0 { return None; }
         let code = self.open_finish_v(host, node, full, flags, &lc, false, &[]);
         if code > -DEVNODE_BASE { return None; }
@@ -3183,8 +3283,10 @@ impl Serve {
 
 pub fn get(port: u32) -> Option<Arc<Serve>> { SERVES.read().get(port).cloned() }
 
-/// The synth-owned `thread-self` link text `<digits>/task/<digits>` (exactly that grammar: no `.`/`..`, not absolute).
-fn strict_thread_link(t: &[u8]) -> bool {
+/// The text of a link of /proc into its own tree: `net`'s `self/net`, or `thread-self`'s `<digits>/task/<digits>` (exactly that
+/// grammar: no `.`/`..`, not absolute).
+fn strict_own_link(t: &[u8]) -> bool {
+    if t == b"self/net" { return true; }
     let mut it = t.split(|&b| b == b'/');
     let (Some(a), Some(m), Some(b), None) = (it.next(), it.next(), it.next(), it.next()) else { return false };
     let num = |x: &[u8]| !x.is_empty() && x.len() <= 10 && x.iter().all(|c| c.is_ascii_digit());

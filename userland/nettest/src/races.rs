@@ -1,0 +1,109 @@
+//! Calls of two threads that meet: whoever comes first, nothing of the other one may stay.
+
+use std::os::unix::fs::FileTypeExt;
+use std::sync::Barrier;
+
+use crate::small::{apart, ifreq};
+use crate::sys::{errno, euid, last, pid, skip, sleep_ms, strerror, verdict, Sock};
+
+macro_rules! check { ($c:expr, $($a:tt)*) => { if !$c { return Err(format!($($a)*)); } } }
+
+/// `a` and `b` in two threads at the same time, one of them `late` turns of a loop later.
+fn meet<A: Send, B: Send>(late: i32, a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
+    let gate = Barrier::new(2);
+    let wait = |n: i32| { gate.wait(); for _ in 0..n.max(0) * 40 { std::hint::spin_loop(); } };
+    std::thread::scope(|s| {
+        let t = s.spawn(|| { wait(late); a() });
+        wait(-late);
+        let b = b();
+        (t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)), b)
+    })
+}
+
+/// One socket bound to two paths at once, in `dir`.
+fn bind_twice(dir: &str) -> Result<(), String> {
+    for i in 0..60 {
+        let s = Sock::new(libc::AF_UNIX, libc::SOCK_STREAM, 0).map_err(strerror)?;
+        let paths = ["a", "b"].map(|n| format!("{dir}/nettest-{}-{n}", pid()));
+        let bind = |p: &str| {
+            let mut a: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            a.sun_family = libc::AF_UNIX as _;
+            for (d, c) in a.sun_path.iter_mut().zip(p.bytes()) { *d = c as _; }
+            let n = (2 + p.len() + 1) as libc::socklen_t;
+            if unsafe { libc::bind(s.fd(), (&a as *const libc::sockaddr_un).cast(), n) } < 0 { errno() } else { 0 }
+        };
+        let got = meet(i % 21 - 10, || bind(&paths[0]), || bind(&paths[1]));
+        let there = [0, 1].map(|k| std::fs::symlink_metadata(&paths[k]).is_ok_and(|m| m.file_type().is_socket()));
+        for p in &paths { let _ = std::fs::remove_file(p); }
+        check!(got == (0, libc::EINVAL) || got == (libc::EINVAL, 0), "{dir}, round {i}: errors {got:?}, not one EINVAL");
+        check!(there == [got.0 == 0, got.1 == 0], "{dir}, round {i}: errors {got:?}, but the nodes there are {there:?}");
+    }
+    Ok(())
+}
+
+/// Two binds of one AF_UNIX socket at once: one wins, and the other's node is gone again, on every kind of filesystem.
+pub fn unix_bind_twice() {
+    let dirs = ["/tmp", "/var/tmp", "/root"];
+    verdict("unix_bind_twice", dirs.iter().filter(|d| std::fs::metadata(d).is_ok()).try_for_each(|d| bind_twice(d)));
+}
+
+/// RTM_NEWLINK that moves link `index` to the namespace of `ns`; the errno of the answer.
+fn move_link(nl: &Sock, index: u32, ns: i32) -> Result<i32, String> {
+    let mut m = Vec::with_capacity(40);
+    m.extend(40u32.to_ne_bytes());
+    m.extend(16u16.to_ne_bytes()); // RTM_NEWLINK
+    m.extend(5u16.to_ne_bytes()); // NLM_F_REQUEST | NLM_F_ACK
+    m.extend([0; 8]);
+    m.extend([0; 4]);
+    m.extend(index.to_ne_bytes());
+    m.extend([0; 8]);
+    m.extend(8u16.to_ne_bytes());
+    m.extend(28u16.to_ne_bytes()); // IFLA_NET_NS_FD
+    m.extend(ns.to_ne_bytes());
+    check!(nl.send(&m, 0) == 40, "netlink send: {}", last());
+    let mut b = [0u8; 256];
+    check!(nl.poll(libc::POLLIN, 5000).0 == 1, "no answer to the move");
+    let n = nl.recv(&mut b, 0);
+    check!(n >= 20 && b[4..6] == [2, 0], "the answer to the move: {n} bytes, {:?}", &b[..8]);
+    Ok(-i32::from_ne_bytes([b[16], b[17], b[18], b[19]]))
+}
+
+fn close_and_move() -> Result<(), String> {
+    const NAME: &std::ffi::CStr = c"ntmove";
+    let mut ns = [0; 2];
+    for f in &mut ns {
+        check!(unsafe { libc::unshare(libc::CLONE_NEWNET) } == 0, "unshare: {}", last());
+        *f = unsafe { libc::open(c"/proc/thread-self/ns/net".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        check!(*f >= 0, "/proc/thread-self/ns/net: {}", last());
+    }
+    let enter = |k: usize| if unsafe { libc::setns(ns[k], libc::CLONE_NEWNET) } == 0 { Ok(()) } else { Err(format!("setns: {}", last())) };
+    let index = || unsafe { libc::if_nametoindex(NAME.as_ptr()) };
+    let nl = Sock::new(libc::AF_NETLINK, libc::SOCK_RAW, 0).map_err(strerror)?;
+    let mut moved = 0;
+    for i in 0..150 {
+        let t = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        check!(t >= 0, "/dev/net/tun: {}", last());
+        ifreq(t, 0x4004_54ca, "ntmove", &0x1001u16.to_ne_bytes()).map_err(|e| format!("round {i}: {e}"))?; // TUNSETIFF
+        let at = index();
+        check!(at != 0, "round {i}: the new link has no number");
+        let (_, r) = meet(i % 51 - 25, || unsafe { libc::close(t) }, || move_link(&nl, at, ns[0]));
+        let r = r?;
+        check!(matches!(r, 0 | libc::ENODEV), "round {i}: the move: {}", strerror(r));
+        moved += (r == 0) as u32;
+        // Nobody holds the link any more: it is in neither namespace.
+        for k in [0, 1] {
+            enter(k)?;
+            let mut left = 100;
+            while index() != 0 && left > 0 { left -= 1; sleep_ms(20); }
+            check!(left > 0, "round {i}: the closed link is still in the {} namespace", ["other", "first"][k]);
+        }
+    }
+    println!("tun_close_and_move: {moved} of 150 moves came first");
+    Ok(())
+}
+
+/// The last descriptor of a tun link closes while the link moves to another network namespace: it is in neither afterwards.
+pub fn tun_close_and_move() {
+    if euid() != 0 { return skip("tun_close_and_move", "needs root"); }
+    verdict("tun_close_and_move", apart("tun_close_and_move", close_and_move));
+}

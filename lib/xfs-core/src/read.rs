@@ -26,6 +26,10 @@ use crate::util::*;
 /// Read-only block device. `daddr` is in 512 byte units, `buf.len()` a multiple of 512.
 pub trait BlockDev {
     fn read(&self, daddr: u64, buf: &mut [u8]) -> Result<()>;
+    /// As `read`, for the content of a regular file: whoever asks keeps it, so a device with a block cache need not.
+    fn read_data(&self, daddr: u64, buf: &mut [u8]) -> Result<()> {
+        self.read(daddr, buf)
+    }
     /// A device with its own block cache returns the verify memo here, so that evicting a block can `forget` it
     /// (a reused daddr never inherits a stale "verified" mark). `None`: the `Fs` keeps its own memo.
     fn vmemo(&self) -> Option<&VMemo> {
@@ -78,6 +82,9 @@ impl VMemo {
 impl<T: BlockDev + ?Sized> BlockDev for &T {
     fn read(&self, daddr: u64, buf: &mut [u8]) -> Result<()> {
         (**self).read(daddr, buf)
+    }
+    fn read_data(&self, daddr: u64, buf: &mut [u8]) -> Result<()> {
+        (**self).read_data(daddr, buf)
     }
     fn vmemo(&self) -> Option<&VMemo> {
         (**self).vmemo()
@@ -272,13 +279,17 @@ impl<D: BlockDev> Fs<D> {
 
     /// Read `out.len()` bytes at byte offset `byte` (any alignment).
     pub fn read_bytes(&self, byte: u64, out: &mut [u8]) -> Result<()> {
+        self.bytes(byte, out, |d, b| self.dev.read(d, b))
+    }
+
+    fn bytes(&self, byte: u64, out: &mut [u8], read: impl Fn(u64, &mut [u8]) -> Result<()>) -> Result<()> {
         let start = byte & !511;
         let end = (byte + out.len() as u64 + 511) & !511;
         if start == byte && end - start == out.len() as u64 {
-            return self.dev.read(start >> 9, out);
+            return read(start >> 9, out);
         }
         let mut tmp = zeroed((end - start) as usize)?;
-        self.dev.read(start >> 9, &mut tmp)?;
+        read(start >> 9, &mut tmp)?;
         let o = (byte - start) as usize;
         out.copy_from_slice(&tmp[o..o + out.len()]);
         Ok(())
@@ -611,7 +622,7 @@ impl<D: BlockDev> Fs<D> {
                     } else {
                         let fsb = e.startblock + (lblk - e.startoff);
                         let byte = (self.sb.fsb_daddr(fsb) << 9) + in_blk;
-                        self.read_bytes(byte, &mut buf[done..done + n])?;
+                        self.bytes(byte, &mut buf[done..done + n], |d, b| self.dev.read_data(d, b))?;
                     }
                     done += n;
                 }

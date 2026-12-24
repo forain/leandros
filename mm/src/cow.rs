@@ -82,6 +82,7 @@ pub enum CloneErr { Shape, Oom }
 pub fn clone_as_begin(src: &AddressSpace, new_page_table_root: usize) -> Option<CloneCursor> {
     let mut dst = AddressSpace::new_empty(new_page_table_root);
     dst.heap_start = src.heap_start;
+    dst.auxv = src.auxv;
     dst.heap_end   = src.heap_end;
     dst.stack_top  = src.stack_top;
     dst.copy_flips(src);

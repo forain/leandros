@@ -96,6 +96,8 @@ const VIRTIO_BLK_T_OUT: u32 = 1; // write to device
 const VIRTIO_BLK_T_FLUSH: u32 = 4;
 /// Feature bit 9: the device has a writeback cache and supports T_FLUSH.
 const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
+/// The device is write-protected: it fails every write.
+const VIRTIO_BLK_F_RO: u32 = 1 << 5;
 const VIRTIO_BLK_F_BLK_SIZE: u32 = 1 << 6;
 /// T_DISCARD: the data is one segment, `le64 sector, le32 sectors, le32 flags` (flags 0).
 const VIRTIO_BLK_F_DISCARD: u32 = 1 << 13;
@@ -543,6 +545,8 @@ struct VirtioBlkDevice {
     /// VIRTIO_BLK_F_FLUSH negotiated: the host caches writes and T_FLUSH commits them.
     /// False = write-through: completed writes are durable, flush is a no-op.
     has_flush: bool,
+    /// VIRTIO_BLK_F_RO: writes are refused before the device sees them.
+    read_only: bool,
     /// VIRTIO_BLK_F_DISCARD negotiated, with the limits of the device configuration.
     discard: Option<crate::blockdev::DiscardLimits>,
     /// A completion interrupt is armed (MSI-X on x86_64, shared INTx SPI on
@@ -675,7 +679,7 @@ impl VirtioBlkDevice {
         ds.mmio_write(VIRTIO_STATUS_ACKNOWLEDGE);
         ds.mmio_write(VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
 
-        // Feature bits 0-31: only VIRTIO_BLK_F_FLUSH (bit 9). Offered = the host backend
+        // Feature bits 0-31. VIRTIO_BLK_F_FLUSH (bit 9): offered = the host backend
         // has a volatile (writeback) cache and honours T_FLUSH. Not offered = write-through:
         // a completed write is durable and flush is a documented no-op (Linux virtio_blk
         // does the same: no F_FLUSH -> no flush requests are ever sent).
@@ -684,6 +688,7 @@ impl VirtioBlkDevice {
         core::ptr::addr_of_mut!((*common_cfg).device_feature_select).mmio_write(0u32);
         let dev_feat_lo = core::ptr::addr_of!((*common_cfg).device_feature).mmio_read();
         let has_flush = dev_feat_lo & VIRTIO_BLK_F_FLUSH != 0;
+        let read_only = dev_feat_lo & VIRTIO_BLK_F_RO != 0;
         // Discard only with the limits the device names; without them the feature is left off.
         let cfg32 = |off: usize| device_cfg.map_or(0, |p| ((p as usize + off) as *const u32).mmio_read());
         let blk_size = dev_feat_lo & VIRTIO_BLK_F_BLK_SIZE;
@@ -694,6 +699,7 @@ impl VirtioBlkDevice {
         core::ptr::addr_of_mut!((*common_cfg).driver_feature_select).mmio_write(0u32);
         core::ptr::addr_of_mut!((*common_cfg).driver_feature).mmio_write(
             if has_flush { VIRTIO_BLK_F_FLUSH } else { 0 }
+            | dev_feat_lo & VIRTIO_BLK_F_RO
             | if discard.is_some() { VIRTIO_BLK_F_DISCARD | blk_size } else { 0 });
         if let Some(l) = discard {
             crate::kenv::pci::serial_debug(&alloc::format!(
@@ -744,6 +750,7 @@ impl VirtioBlkDevice {
             queue_notify_off,
             capacity_sectors,
             has_flush,
+            read_only,
             discard,
             irq_armed: false,
             isr_cfg,
@@ -1175,8 +1182,9 @@ impl crate::blockdev::BlockDevice for VirtioDisk {
         self.request(VIRTIO_BLK_T_FLUSH, 0, core::ptr::null_mut(), 0, false, before)
     }
     fn has_volatile_cache(&self) -> bool { self.hw.has_flush }
+    fn read_only(&self) -> bool { self.hw.read_only }
     fn discard_limits(&self) -> Option<crate::blockdev::DiscardLimits> {
-        self.hw.discard.filter(|_| !self.no_discard.load(Ordering::Acquire))
+        self.hw.discard.filter(|_| !self.hw.read_only && !self.no_discard.load(Ordering::Acquire))
     }
     fn discard(&self, lba: u64, nsect: u32) -> Result<(), crate::blockdev::BlkErr> {
         use crate::blockdev::BlkErr;

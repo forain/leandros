@@ -205,26 +205,30 @@ fn attach(ns: u16, name: &[u8; 16], tap: bool, h: TunHandle, by: tundev::Caller)
 
 fn detach(h: TunHandle, keep: Option<tundev::Owner>) {
     let (ns, sid) = {
-        // Found and let go in one hold of the locks: `move_link` may be taking it to another namespace.
+        // Found and let go of in one hold: in between, a move could take it to another namespace, where it stayed with a
+        // handle that is gone.
         let mut nss = NETNS.lock();
         let mut v = VIFS.lock();
-        let Some((ns, sid)) = nss.iter().find_map(|(&ns, st)| st.sids.iter().copied()
-            .find(|&s| v[s as usize].as_ref().map_or(false, |x| x.tun == h && is_tun_kind(x.kind)))
-            .map(|s| (ns, s))) else { return };
+        let found = nss.iter_mut().find_map(|(&ns, st)| {
+            let at = st.sids.iter().position(|&s| v[s as usize].as_ref().is_some_and(|x| x.tun == h && is_tun_kind(x.kind)))?;
+            Some((ns, st, at))
+        });
+        let Some((ns, st, at)) = found else {
+            // Its namespace is gone and the reaper has it: no more frames for the handle.
+            for x in v.iter_mut().flatten() { if x.tun == h && is_tun_kind(x.kind) { x.tun = NO_TUN; } }
+            return;
+        };
+        let sid = st.sids[at];
+        // Out of its namespace first: whoever takes it from there frees it (the reaper of a dead namespace, or this).
+        if keep.is_none() { st.sids.remove(at); }
         if let Some(x) = v[sid as usize].as_mut() {
             x.tun = NO_TUN;
             if keep.is_some() { x.persist = keep; x.rxq.clear(); x.rxsrc.clear(); x.own.clear(); }
         }
-        if keep.is_some() {
-            sync_carriers(&mut v);
-            drop((v, nss));
-            crate::nlsock::poll_notify();
-            return;
-        }
-        // Out of its namespace first: whoever takes it from there frees it (the reaper of a dead namespace, or this).
-        if let Some(st) = nss.get_mut(&ns) { st.sids.retain(|&s| s != sid); }
+        if keep.is_some() { sync_carriers(&mut v); }
         (ns, sid)
     };
+    if keep.is_some() { crate::nlsock::poll_notify(); return; }
     crate::vif::free_vifs(&[(ns, sid)]);
     crate::nlsock::poll_notify(); // DELLINK for the vanished tap
 }
@@ -274,16 +278,17 @@ fn find_sid(h: TunHandle) -> Option<(Sid, u16)> {
 pub(crate) use framedev::FrameDev as TapDev;
 
 fn make_stack(sid: Sid, mac: [u8; 6]) {
-    let ns = VIFS.lock()[sid as usize].as_ref().map_or(0, |x| x.netns);
     let mut dev = TapDev::new(VecDeque::new(), 0, 1500);
     let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
     config.random_seed = crate::random_seed();
     let mut interface = Interface::new(config, &mut dev, stack_now());
     interface.set_igmp_v3(true);
     interface.set_pmtu_scope(sid as u16);
-    interface.set_net_ns(ns);
     smoltcp::pmtu::clear_scope(sid as u16);
-    *stack_for(sid) = Some(NetStack {
+    let mut slot = stack_for(sid);
+    // Read with the slot held: `move_link` changes the interface first and then the stack, if there is one.
+    interface.set_net_ns(VIFS.lock()[sid as usize].as_ref().map_or(0, |x| x.netns));
+    *slot = Some(NetStack {
         rdy: Default::default(),
         interface,
         socket_set: SocketSet::new(alloc::vec![]),
@@ -297,6 +302,7 @@ fn make_stack(sid: Sid, mac: [u8; 6]) {
         inet_seq: alloc::collections::BTreeMap::new(),
         lo_tap: crate::lotap::Tap::new(),
     });
+    drop(slot); // the adopters take it
     // Host wildcard listeners set up before this stack existed (httpd on
     // 0.0.0.0 before podman0 is created) belong on it too: Linux delivers to
     // them on every host address. `adopt` skips stacks of other namespaces
@@ -595,6 +601,7 @@ pub(crate) fn links(ns: u16) -> Vec<rtnetlink::Link> {
                 running: x.running(), oper: x.oper(),
                 tap: true, loopback: false,
                 addr: if x.admin_up { x.addrs.first().copied() } else { None },
+                more: if x.admin_up { x.addrs.iter().skip(1).copied().collect() } else { Vec::new() },
                 veth: x.kind == VifKind::Veth,
                 master: if x.master != NO_PEER { v.get(x.master as usize).and_then(|m| m.as_ref()).map_or(0, |m| m.ifindex) } else { 0 },
                 br: if x.kind == VifKind::Bridge { let c = crate::l2::cfg_get(s); Some((c.ageing, c.fwd_delay, c.stp, c.vlan)) } else { None },
@@ -1025,6 +1032,8 @@ pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
         RtOp::DelLink { index } => link_delete(ns, index),
         // Linux takes an address of 0.0.0.0 and keeps nothing (__inet_insert_ifa).
         RtOp::AddAddr { index, addr: [0, 0, 0, 0], .. } => if sid_by_ifindex(ns, index).is_some() { 0 } else { 19 },
+        RtOp::AddAddr { index: 1, addr, prefix, excl } => crate::vif::lo_add(ns, addr, prefix, excl),
+        RtOp::DelAddr { index: 1, addr, prefix } => crate::vif::lo_del(ns, addr, prefix),
         RtOp::AddAddr { index, addr, prefix, excl } => {
             let (sid, addrs);
             {
@@ -1181,6 +1190,8 @@ fn move_link(ns: u16, sid: Sid, tns: u16) -> i32 {
         let mut nss = NETNS.lock();
         let mut v = VIFS.lock();
         nss.entry(tns).or_insert_with(|| NetNsState::new(tns));
+        // Deleted or moved away meanwhile: who took it out of `ns` has it.
+        if !nss.get(&ns).is_some_and(|st| st.sids.contains(&sid)) { return 19; }
         if nss[&tns].sids.len() + 1 > ns_sid_cap(tns) { return 23; }
         // Whoever took it out of `ns` meanwhile (its program closed it, the namespace died) frees it.
         if !nss.get(&ns).is_some_and(|st| st.sids.contains(&sid)) { return 19; }

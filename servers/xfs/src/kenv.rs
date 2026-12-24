@@ -101,8 +101,32 @@ mod imp {
         pub fn mapped(&self, ino: u64) -> bool { self.key(ino).map_or(false, |k| mm::pagecache::users(k) != 0) }
         /// Forget every cached page: the inode number is about to name another file.
         pub fn forget(&self, ino: u64) { if let Some(k) = self.key(ino) { mm::pagecache::drop_file(k); } }
+        fn with<T>(&self, f: impl FnOnce(&fscore::serve::Serve) -> T) -> Option<T> {
+            let any = self.0.get()?.upgrade()?;
+            Some(f(any.downcast_ref::<fscore::serve::Serve>()?))
+        }
+        /// Are there pages that wait to be written?
+        pub fn dirty(&self, ino: u64) -> bool { self.key(ino).map_or(false, |k| fscore::filemap::PageStore::dirty_in(&fscore::kstore::KSTORE, k, k) != 0) }
+        /// The frame at kernel address `va` is still the dirty page `pg` of the file.
+        pub fn still_dirty(&self, ino: u64, pg: u64, va: usize) -> bool { self.key(ino).map_or(false, |k| mm::pagecache::still_dirty(k, pg, mm::virt_to_phys(va))) }
+        /// The first dirty page of the file from page `from` on.
+        pub fn first_dirty(&self, ino: u64, from: u64) -> Option<u64> { mm::pagecache::first_dirty(self.key(ino)?, from) }
+        /// Make a cached page dirty: a write-back on its way does not make it clean. False: it is not cached.
+        pub fn redirty(&self, ino: u64, pg: u64) -> bool { self.key(ino).map_or(false, |k| mm::pagecache::dirty_at(k, pg)) }
+        /// The caller's bytes into the pages of a file of `size` bytes. Bytes written or a negative errno.
+        pub fn write(&self, ino: u64, cx: &fscore::Cx, size: u64, pos: u64, src: *const u8, len: usize) -> isize {
+            self.with(|s| s.write_cached(ino, cx, size, pos, src, len)).unwrap_or(-5)
+        }
+        /// The size went from `old` to `new`.
+        pub fn resize(&self, ino: u64, old: u64, new: u64) { self.with(|s| s.resize_cached(ino, old, new)); }
+        /// Forget the pages `first..=last`, dirty ones too.
+        pub fn drop_range(&self, ino: u64, first: u64, last: u64) { self.with(|s| s.drop_cached(ino, first, last)); }
+        /// Write the dirty pages of the file back (`writepages`: no lock of that may be held).
+        pub fn write_back(&self, ino: u64) -> bool { self.with(|s| s.write_back_file(ino).is_ok()).unwrap_or(false) }
     }
 
+    /// The task is being killed.
+    pub fn killed() -> bool { sched::signal::ending_signal_pending() }
     /// Free physical memory in bytes (sizes the log-replay budget).
     #[inline]
     pub fn free_bytes() -> usize { mm::buddy::free_pages().saturating_mul(4096) }
@@ -170,7 +194,16 @@ mod imp {
         pub fn bind(&self, _serve: alloc::sync::Weak<dyn core::any::Any + Send + Sync>) {}
         pub fn mapped(&self, _ino: u64) -> bool { false }
         pub fn forget(&self, _ino: u64) {}
+        pub fn dirty(&self, _ino: u64) -> bool { false }
+        pub fn still_dirty(&self, _ino: u64, _pg: u64, _va: usize) -> bool { false }
+        pub fn first_dirty(&self, _ino: u64, _from: u64) -> Option<u64> { None }
+        pub fn redirty(&self, _ino: u64, _pg: u64) -> bool { false }
+        pub fn write(&self, _ino: u64, _cx: &fscore::Cx, _size: u64, _pos: u64, _src: *const u8, _len: usize) -> isize { -30 }
+        pub fn resize(&self, _ino: u64, _old: u64, _new: u64) {}
+        pub fn drop_range(&self, _ino: u64, _first: u64, _last: u64) {}
+        pub fn write_back(&self, _ino: u64) -> bool { false }
     }
+    pub fn killed() -> bool { false }
 
     /// Free physical memory in bytes (sizes the log-replay budget).
     #[inline]

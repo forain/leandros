@@ -137,9 +137,17 @@ pub struct Link {
     pub dummy: bool,
     /// IPv4 address and prefix length, when configured.
     pub addr: Option<([u8; 4], u8)>,
+    /// The addresses after the first.
+    pub more: Vec<([u8; 4], u8)>,
 }
 
 impl Link {
+    pub fn addrs(&self) -> impl Iterator<Item = ([u8; 4], u8)> + '_ { self.addr.into_iter().chain(self.more.iter().copied()) }
+    /// Linux's IFA_F_SECONDARY: an address before this one is in the same network.
+    fn secondary(&self, a: [u8; 4], p: u8) -> bool {
+        let net = |x: [u8; 4]| u32::from_be_bytes(x) & u32::from_be_bytes(mask(p));
+        self.addrs().take_while(|&x| x != (a, p)).any(|(b, q)| q == p && net(a) == net(b))
+    }
     /// `ifi_flags` / `SIOCGIFFLAGS` bits.
     pub fn flags(&self) -> u32 {
         let mut f = 0;
@@ -149,9 +157,9 @@ impl Link {
         f
     }
     fn arphrd(&self) -> u16 { if self.loopback { ARPHRD_LOOPBACK } else { ARPHRD_ETHER } }
-    fn broadcast(&self) -> Option<[u8; 4]> {
+    fn broadcast(&self) -> Option<[u8; 4]> { self.addr.and_then(|(a, p)| self.broadcast_of(a, p)) }
+    fn broadcast_of(&self, a: [u8; 4], p: u8) -> Option<[u8; 4]> {
         if self.loopback { return None; }
-        let (a, p) = self.addr?;
         let m = mask(p);
         Some([a[0] | !m[0], a[1] | !m[1], a[2] | !m[2], a[3] | !m[3]])
     }
@@ -254,13 +262,13 @@ pub fn addr_msg(l: &Link, a: [u8; 4], prefix: u8, seq: u32, pid: u32) -> Vec<u8>
     let s = begin_msg(&mut v, RTM_NEWADDR, NLM_F_MULTI, seq, pid);
     v.push(AF_INET);
     v.push(prefix);
-    v.push(0x80); // IFA_F_PERMANENT
+    v.push(0x80 | l.secondary(a, prefix) as u8); // IFA_F_PERMANENT, IFA_F_SECONDARY
     v.push(if l.loopback { RT_SCOPE_HOST } else { RT_SCOPE_UNIVERSE });
     put32(&mut v, l.index);
     attr(&mut v, IFA_ADDRESS, &a);
     attr(&mut v, IFA_LOCAL, &a);
     attr_str(&mut v, IFA_LABEL, &l.name);
-    if let Some(b) = l.broadcast() { attr(&mut v, IFA_BROADCAST, &b); }
+    if let Some(b) = l.broadcast_of(a, prefix) { attr(&mut v, IFA_BROADCAST, &b); }
     end_msg(&mut v, s);
     v
 }
@@ -776,7 +784,7 @@ fn new_link(msg: &[u8], flags_nl: u16, env: &Env) -> i32 {
     0
 }
 
-/// RTM_NEWADDR: only the address lo already carries is accepted.
+/// RTM_NEWADDR: a NIC accepts the address it already carries, lo any more of 127.0.0.0/8 (its stack answers for all of them).
 fn new_addr(msg: &[u8], flags: u16, env: &Env) -> i32 {
     if msg.len() < 24 || msg[16] != AF_INET { return 97; } // EAFNOSUPPORT
     let idx = rd32(msg, 20);
@@ -792,6 +800,7 @@ fn new_addr(msg: &[u8], flags: u16, env: &Env) -> i32 {
         // A fresh netns has a DOWN lo without its address; bwrap adds 127.0.0.1/8
         // first and raises the link second. The address appears with IFF_UP.
         (Some(a), None) if t.loopback && a == &[127, 0, 0, 1][..] && msg[17] == 8 => 0,
+        (Some(&[127, _, _, _]), _) if t.loopback => match parse_write(msg, RTM_NEWADDR, flags) { Ok(op) => (env.apply)(op), Err(e) => e },
         _ => 95,
     }
 }
@@ -840,7 +849,7 @@ pub fn handle_request_env(req: &[u8], pid: u32, env: &Env) -> Vec<Vec<u8>> {
                 let mut msgs: Vec<Vec<u8>> = links.iter()
                     .filter(|l| want_idx == 0 || l.index == want_idx)
                     .filter(|_| fam == AF_UNSPEC || fam == AF_INET)
-                    .filter_map(|l| l.addr.map(|(a, p)| addr_msg(l, a, p, seq, pid)))
+                    .flat_map(|l| l.addrs().map(move |(a, p)| addr_msg(l, a, p, seq, pid)))
                     .collect();
                 if fam == AF_UNSPEC || fam == AF_INET6 {
                     for a in env.addrs6.iter().filter(|a| want_idx == 0 || a.index == want_idx) {
@@ -901,6 +910,7 @@ pub fn handle_request_env(req: &[u8], pid: u32, env: &Env) -> Vec<Vec<u8>> {
             RTM_DELADDR if flags & NLM_F_REQUEST != 0 => {
                 let e = match parse_write(msg, ty, flags) {
                     Ok(op @ RtOp::DelAddr { index, .. }) if links.iter().any(|l| l.index == index && l.tap) => (env.apply)(op),
+                    Ok(op @ RtOp::DelAddr { index, addr, .. }) if addr != [127, 0, 0, 1] && links.iter().any(|l| l.index == index && l.loopback) => (env.apply)(op),
                     Ok(RtOp::DelAddr { index, .. }) if !links.iter().any(|l| l.index == index) => 19,
                     Ok(_) => 95,
                     Err(e) => e,
@@ -1055,14 +1065,14 @@ pub fn current_links(ns: u16) -> Vec<Link> {
         v.push(Link {
             index: 1, name: String::from("lo"), mac: [0; 6], mtu: 65536,
             up, running: up, oper: if up { 0 } else { 2 }, tap: false, veth: false, peer: 0, master: 0, br: None, vlan: None, dummy: false, loopback: true,
-            addr: if up { Some(([127, 0, 0, 1], 8)) } else { None },
+            addr: if up { Some(([127, 0, 0, 1], 8)) } else { None }, more: super::vif::lo_more(ns),
         });
         v.extend(super::tunbe::links(ns));
         return v;
     }
     v.push(Link {
         index: 1, name: String::from("lo"), mac: [0; 6], mtu: 65536,
-        up: true, running: true, oper: 0, tap: false, veth: false, peer: 0, master: 0, br: None, vlan: None, dummy: false, loopback: true, addr: Some(([127, 0, 0, 1], 8)),
+        up: true, running: true, oper: 0, tap: false, veth: false, peer: 0, master: 0, br: None, vlan: None, dummy: false, loopback: true, addr: Some(([127, 0, 0, 1], 8)), more: super::vif::lo_more(ns),
     });
     for s in super::iface::snapshot() {
         v.push(Link {
@@ -1073,7 +1083,7 @@ pub fn current_links(ns: u16) -> Vec<Link> {
             up: s.admin_up,
             running: s.carrier && s.admin_up, oper: if s.carrier && s.admin_up { 6 } else { 2 },
             tap: false, veth: false, peer: 0, master: 0, br: None, vlan: None, dummy: false, loopback: false,
-            addr: if s.admin_up { s.addr } else { None },
+            addr: if s.admin_up { s.addr } else { None }, more: Vec::new(),
         });
     }
     v.extend(super::tunbe::links(0));
@@ -1108,11 +1118,11 @@ mod tests {
     fn links() -> Vec<Link> {
         alloc::vec![
             Link { index: 1, name: "lo".into(), mac: [0; 6], mtu: 65536, up: true, running: true, oper: 6,
-                   tap: false, veth: false, peer: 0, master: 0, br: None, vlan: None, dummy: false, loopback: true, addr: Some(([127, 0, 0, 1], 8)) },
+                   tap: false, veth: false, peer: 0, master: 0, br: None, vlan: None, dummy: false, loopback: true, addr: Some(([127, 0, 0, 1], 8)), more: Vec::new() },
             Link { index: 2, name: "eth0".into(), mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56], mtu: 1500,
-                   up: true, running: true, oper: 6, tap: false, veth: false, peer: 0, master: 0, br: None, vlan: None, dummy: false, loopback: false, addr: Some(([10, 0, 2, 15], 24)) },
+                   up: true, running: true, oper: 6, tap: false, veth: false, peer: 0, master: 0, br: None, vlan: None, dummy: false, loopback: false, addr: Some(([10, 0, 2, 15], 24)), more: Vec::new() },
             Link { index: 3, name: "wifi0".into(), mac: [2; 6], mtu: 1500, up: true, running: false, oper: 2,
-                   tap: false, veth: false, peer: 0, master: 0, br: None, vlan: None, dummy: false, loopback: false, addr: None },
+                   tap: false, veth: false, peer: 0, master: 0, br: None, vlan: None, dummy: false, loopback: false, addr: None, more: Vec::new() },
         ]
     }
 
@@ -1290,7 +1300,7 @@ mod tests {
         let mut ls = Vec::new();
         for i in 0..100 {
             ls.push(Link { index: i + 1, name: alloc::format!("eth{}", i), mac: [1; 6], mtu: 1500,
-                           up: true, running: true, oper: 6, tap: false, veth: false, peer: 0, master: 0, br: None, vlan: None, dummy: false, loopback: false, addr: Some(([10, 0, 0, 1], 24)) });
+                           up: true, running: true, oper: 6, tap: false, veth: false, peer: 0, master: 0, br: None, vlan: None, dummy: false, loopback: false, addr: Some(([10, 0, 0, 1], 24)), more: Vec::new() });
         }
         let out = handle_request(&req(RTM_GETLINK, 0x301, 1), &ls, 1);
         assert!(out.len() > 2);

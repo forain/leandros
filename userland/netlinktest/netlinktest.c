@@ -369,6 +369,68 @@ static int bwrap_lo_body(void) {
     return WIFEXITED(st) ? WEXITSTATUS(st) : 99;
 }
 
+/* The IPv4 address `want` in a dump: its prefix length and flags << 8, or -1. */
+static int lo_dump(int s, const char *want) {
+    struct ifaddrmsg g; memset(&g, 0, sizeof g); g.ifa_family = AF_INET;
+    struct nlb m; nl_begin(&m, RTM_GETADDR, NLM_F_DUMP, &g, sizeof g);
+    if (nl_send_as(s, &m, NL_SEND) != m.len) return -2;
+    struct in_addr in; inet_pton(AF_INET, want, &in);
+    char rb[4096]; int found = -1;
+    for (;;) {
+        ssize_t n = recv(s, rb, sizeof rb, 0);
+        if (n <= 0) return -3;
+        for (struct nlmsghdr *h = (struct nlmsghdr *)rb; NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
+            if (h->nlmsg_type == NLMSG_DONE) return found;
+            if (h->nlmsg_type != RTM_NEWADDR) continue;
+            struct ifaddrmsg *a = NLMSG_DATA(h); int len = IFA_PAYLOAD(h);
+            for (struct rtattr *r = IFA_RTA(a); RTA_OK(r, len); r = RTA_NEXT(r, len))
+                if (r->rta_type == IFA_LOCAL && a->ifa_index == 1 && !memcmp(RTA_DATA(r), &in, 4)) found = a->ifa_prefixlen | a->ifa_flags << 8;
+        }
+    }
+}
+/* A second address of lo: listed as secondary, usable, EEXIST the second time, gone when deleted, unknown to another
+ * network namespace. */
+static int lo_second_body(void) {
+    alarm(20);
+    if (unshare(CLONE_NEWNET) != 0) return 1;
+    int s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (s < 0) return 2;
+    unsigned pid; struct nlb m;
+    struct ifinfomsg i; memset(&i, 0, sizeof i);
+    i.ifi_index = 1; i.ifi_flags = IFF_UP; i.ifi_change = IFF_UP;
+    nl_begin(&m, RTM_NEWLINK, NLM_F_ACK, &i, sizeof i);
+    if (nl_do_pid(s, &m, &pid) != 0) return 3;
+    struct ifaddrmsg a; memset(&a, 0, sizeof a);
+    a.ifa_family = AF_INET; a.ifa_prefixlen = 8; a.ifa_index = 1; a.ifa_scope = RT_SCOPE_HOST;
+    struct in_addr in; inet_pton(AF_INET, "127.0.0.2", &in);
+    static const struct { int type, flags, want; } step[] = {
+        { RTM_DELADDR, 0, EADDRNOTAVAIL }, { RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, 0 }, { RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, EEXIST },
+        { RTM_DELADDR, 0, 0 }, { RTM_DELADDR, 0, EADDRNOTAVAIL } };
+    for (int k = 0; k < 5; k++) {
+        nl_begin(&m, step[k].type, step[k].flags | NLM_F_ACK, &a, sizeof a);
+        nl_attr(&m, IFA_LOCAL, &in, 4);
+        nl_attr(&m, IFA_ADDRESS, &in, 4);
+        if (nl_do_pid(s, &m, &pid) != step[k].want) return 10 + k;
+        int want = k == 1 || k == 2 ? 8 | (IFA_F_PERMANENT | IFA_F_SECONDARY) << 8 : -1;
+        if (lo_dump(s, "127.0.0.2") != want || lo_dump(s, "127.0.0.1") != (8 | IFA_F_PERMANENT << 8)) return 20 + k;
+        if (k != 2) continue;
+        struct sockaddr_in to = { .sin_family = AF_INET, .sin_addr = in }; socklen_t tl = sizeof to; char b = 0;
+        int u = socket(AF_INET, SOCK_DGRAM, 0);
+        if (bind(u, (void *)&to, sizeof to) != 0 || getsockname(u, (void *)&to, &tl) != 0) return 30;
+        if (sendto(u, "x", 1, 0, (void *)&to, sizeof to) != 1 || recv(u, &b, 1, 0) != 1 || b != 'x') return 31;
+        close(u);
+        // Another namespace has none of it.
+        pid_t c = fork(); int st = -1;
+        if (c == 0) {
+            if (unshare(CLONE_NEWNET) != 0) _exit(1);
+            int o = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+            _exit(lo_dump(o, "127.0.0.2") == -1 ? 0 : 2);
+        }
+        if (waitpid(c, &st, 0) != c || st != 0) return 32;
+    }
+    return 0;
+}
+
 /* Linux netlink_net_capable: a change needs CAP_NET_ADMIN of the task that
  * sends and, unless the send names its destination, of the one that opened
  * the socket. In a new network namespace, as
@@ -672,6 +734,12 @@ static void rtnl_write_tests(void) {
     waitpid(c, &st, 0);
     CHECK("bwrap_lo_newaddr_newlink_pidns", WIFEXITED(st) && WEXITSTATUS(st) == 0);
     if (WIFEXITED(st)) printf("  bwrap_lo rc=%d\n", WEXITSTATUS(st));
+    fflush(stdout);
+    c = fork();
+    if (c == 0) { int bad = lo_second_body(); fflush(stdout); _exit(bad); }
+    waitpid(c, &st, 0);
+    if (WIFEXITED(st) && WEXITSTATUS(st)) printf("  lo_second rc=%d\n", WEXITSTATUS(st));
+    CHECK("lo takes a second address", WIFEXITED(st) && WEXITSTATUS(st) == 0);
     /* non-root in the init namespace: writes need CAP_NET_ADMIN */
     fflush(stdout);
     c = fork();
@@ -1130,6 +1198,13 @@ static void sockdiag_tests(void) {
           && got[16] == AF_INET && got[17] == 10 && !memcmp(got + 24, "\x7f\0\0\1", 4) && *(unsigned *)(got + 80) == geteuid());
     CHECK("sock_diag: and its connection", diag_ask(s, AF_INET, 6, 1 << 1, 0, got, sizeof got) >= 1);
     CHECK("sock_diag: UDP", diag_ask(s, AF_INET, 17, 1 << 7, 5093, got, sizeof got) == 1);
+    int w = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    if (w >= 0) {
+        a.sin_port = 0;
+        CHECK("sock_diag: a connected raw socket has its peer", connect(w, (void *)&a, sizeof a) == 0
+              && diag_ask(s, AF_INET, 255, 1 << 1, 1, got, sizeof got) >= 1 && got[17] == 1 && !memcmp(got + 40, "\x7f\0\0\1", 4));
+        close(w);
+    }
     CHECK("sock_diag: no such port", diag_ask(s, AF_INET, 6, ~0u, 5094, got, sizeof got) == 0);
     CHECK("sock_diag: an unknown family is ENOENT", diag_ask(s, 99, 6, ~0u, 0, got, sizeof got) == -ENOENT);
     pid_t p = fork();

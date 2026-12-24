@@ -103,6 +103,7 @@ pub unsafe fn discover(rsdp_phys: u64, hhdm_offset: u64) {
     APIC_ID[0].store(bsp, Ordering::Relaxed);
     ASSIGNED.store(1, Ordering::Release);
     if bsp > 254 { NEED_X2APIC.store(true, Ordering::Relaxed); }
+    note_topology(0);
 
     let can_x2 = x2apic_supported();
     let cands = &mut *core::ptr::addr_of_mut!(CANDIDATES);
@@ -194,6 +195,27 @@ pub fn bsp_apic_id() -> u32 {
 pub fn index_of(apic: u32) -> Option<usize> {
     let n = ASSIGNED.load(Ordering::Acquire).min(MAX_CPUS);
     (0..n).find(|&i| APIC_ID[i].load(Ordering::Relaxed) == apic)
+}
+
+/// What each CPU said about its place and its caches. A CPU writes its own entry before it counts as active.
+static mut TOPOLOGY: [cputopo::x86::Raw; MAX_CPUS] = [cputopo::x86::Raw::NONE; MAX_CPUS];
+
+/// Record the topology of the calling CPU, which has the index `idx`.
+pub(crate) fn note_topology(idx: usize) {
+    if idx >= MAX_CPUS { return; }
+    let raw = cputopo::x86::Raw::read(own_apic_id(), |leaf, sub| {
+        let r = core::arch::x86_64::__cpuid_count(leaf, sub);
+        [r.eax, r.ebx, r.ecx, r.edx]
+    });
+    // SAFETY: only this CPU writes the entry, and nobody reads it before the CPU counts as active.
+    unsafe { (*core::ptr::addr_of_mut!(TOPOLOGY))[idx] = raw; }
+}
+
+/// Place and caches of the active CPU `idx`.
+pub fn topology(idx: usize) -> cputopo::Cpu {
+    if idx >= sched::active_cpu_count() { return cputopo::Cpu::unknown(idx); }
+    // SAFETY: as above, an active CPU's entry does not change any more.
+    unsafe { (*core::ptr::addr_of!(TOPOLOGY))[idx] }.cpu()
 }
 
 /// Number of assigned indices (BSP + APs started or being started).

@@ -4,7 +4,8 @@
 //! node open meanwhile (`vfs_server::block::LoopRef`). Its requests run in a kernel thread of its own, one per disk, and the
 //! caller waits, as with Linux's loop workers:
 //! - every file system below starts on an empty stack, however deep the chain of overlays and loop files is;
-//! - the worker holds no lock of the file system above. It may wait for the one below, never the other way round. A disk whose
+//! - the worker holds no lock of the file system above. It may wait for the one below, never the other way round: a file system holds
+//!   no lock that requests to another volume need while it does I/O (f2fs has one per volume). A disk whose
 //!   file is on a volume of itself cannot be made (`LOOP_CHANGE_FD` checks), so workers never wait for each other in a circle;
 //! - memory: the allocator never writes pages back to get memory (it drops clean ones), and a writer above its dirty limit
 //!   writes only pages of its own mount. So a worker that needs memory never waits for a write of the volume above. A write
@@ -247,7 +248,7 @@ fn reap_one() -> bool {
     let gone = {
         let mut l = DISKS.lock();
         // The claim first: it ends after its mount is in the lists.
-        let Some(i) = l.iter().position(|d| !claimed(d.idx) && !f2fs_server::dev_mounted(d.idx) && !crate::fstype::dev_mounted(d.idx)) else { return false };
+        let Some(i) = l.iter().position(|d| !claimed(d.idx) && !crate::f2fsfs::dev_mounted(d.idx) && !crate::fstype::dev_mounted(d.idx)) else { return false };
         let d = l.remove(i);
         COUNT.store(l.len(), Ordering::SeqCst);
         drivers::blkdev::remove_disk(d.idx);
@@ -261,11 +262,4 @@ fn reap_one() -> bool {
 pub(crate) fn newest_first() -> Vec<usize> {
     if COUNT.load(Ordering::SeqCst) == 0 { return Vec::new(); }
     DISKS.lock().iter().rev().map(|d| d.idx).collect()
-}
-
-/// See `loop_f2fs_ok`; true for every disk that is no loop device.
-pub(crate) fn f2fs_ok(idx: usize) -> bool {
-    if COUNT.load(Ordering::SeqCst) == 0 { return true; }
-    let at = DISKS.lock().iter().find(|d| d.idx == idx).map(|d| d.sh.at);
-    at.map_or(true, |at| block::loop_f2fs_ok(&at))
 }

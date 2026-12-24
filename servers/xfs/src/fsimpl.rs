@@ -26,6 +26,9 @@ impl XfsFs {
     pub(crate) fn new(m: &Arc<XMount>) -> XfsFs { XfsFs { m: m.clone(), dirs: Mutex::new(Vec::new()), runs: Mutex::new(Vec::new()) } }
     fn mount(&self) -> R<Arc<XMount>> { Ok(self.m.clone()) }
     fn rw(&self) -> R<&rw::Rw> { self.m.rw.as_ref().ok_or(fscore::EROFS) }
+    /// A file whose data can be written; EROFS on a mount that does not (`xfs.rw_data=0`).
+    fn file(&self, ino: Ino) -> R<data::File<'_>> { data::File::new(&self.m, ino.0) }
+    fn data(&self) -> bool { self.m.rw.as_ref().is_some_and(|rw| rw.data.is_some()) }
     fn run_inode(&self, ino: Ino) -> R<Arc<Inode>> {
         // a read-write mount frees inodes and gives their numbers out again: only the snapshot cache follows that
         if self.m.rw.is_some() { return self.m.iget(ino.0).map_err(|e| Errno(-e)); }
@@ -42,17 +45,17 @@ impl XfsFs {
 /// may not see.
 const LIST_MAX: usize = 1 << 20;
 
-/// The attributes of `ip` with their values, when they have to come from the log writer (None: read the volume). On a read-write mount an attribute fork outside the inode is read as the log sees it, with the
-/// inode, under the transaction mutex: its home blocks are stale until the log pushes them, and a stale ACL or file
-/// capability would keep granting what a chmod or chown just took away.
-fn attrs(m: &XMount, ip: &Inode) -> R<Option<Vec<xfs_core::read::AttrEnt>>> {
+/// `f` on the log writer's view of the attributes of `ip`, when they have to come from there (None: read the volume). On a read-write
+/// mount an attribute fork outside the inode is read under the transaction mutex: its home blocks are stale until the log pushes
+/// them, and a stale ACL or file capability would keep granting what a chmod or chown just took away.
+fn attrs<T>(m: &XMount, ip: &Inode, f: impl FnOnce(&XLog<rw::KDev>) -> core::result::Result<T, LogError>) -> R<Option<T>> {
     if let Some(rw) = &m.rw {
         if ip.d.has_attr_fork() && ip.d.aformat != xfs_core::inode::FMT_LOCAL {
             return rw.locked(true, |g| {
                 let Some(xl) = g.as_ref() else { return Err(fscore::EIO) };
-                match xfs_log::attr::attr_list(xl, ip.ino) {
-                    Ok(v) => Ok(Some(v.into_iter().map(|a| xfs_core::read::AttrEnt { name: a.name, value: a.value, flags: a.flags }).collect())),
-                    // a form the writer does not know (da-node, btree fork): it refuses to change it, so the home blocks are current
+                match f(xl) {
+                    Ok(v) => Ok(Some(v)),
+                    // a form the writer does not know (btree fork): it refuses to change it, so the home blocks are current
                     Err(LogError::Unsupported(_)) => Ok(None),
                     Err(e) => Err(Errno(xfs_log::ops_ns::errno(&e))),
                 }
@@ -71,12 +74,20 @@ pub(crate) fn attr_of(m: &XMount, ip: &Inode) -> Attr {
         let (ma, mi) = ip.rdev(&m.fs.sb);
         kenv::makedev(ma, mi)
     } else { 0 };
-    Attr {
+    // (`chattr +i` and `+a` hold on a volume that can be changed)
+    let mut attributes = 0;
+    if m.rw.is_some() {
+        if d.flags & (1 << 3) != 0 { attributes |= fscore::ATTR_IMMUTABLE; }
+        if d.flags & (1 << 4) != 0 { attributes |= fscore::ATTR_APPEND; }
+    }
+    let mut a = Attr {
         mode: d.mode as u32, nlink: d.nlink, uid: d.uid, gid: d.gid, rdev, size: d.size,
         blocks: d.nblocks * (m.fs.sb.blocksize as u64 / 512), blksize: BLOCK as u32,
         atime_ns: ns_of(d.atime), mtime_ns: ns_of(d.mtime), ctime_ns: ns_of(d.ctime), btime_ns: ns_of(d.crtime),
-        attributes: 0, gen: d.gen,
-    }
+        attributes, gen: d.gen,
+    };
+    if let Some(d) = m.rw.as_ref().and_then(|rw| rw.data.as_ref()) { d.overlay(ip.ino, &mut a); }
+    a
 }
 
 pub(crate) fn entry_of(m: &XMount, ip: &Inode) -> Entry {
@@ -122,7 +133,7 @@ impl fscore::SuperOps for XfsFs {
         FsInfo {
             magic: XFS_SUPER_MAGIC as u32, name: "xfs",
             features: FsFeatures(if self.m.rw.is_some() { 0 } else { FsFeatures::RDONLY } | FsFeatures::XATTR | FsFeatures::ACL | FsFeatures::EXPORT | FsFeatures::BIGINO | FsFeatures::PCREAD),
-            // `Back` on a read-write mount: the periodic flusher and umount call `sync_fs`. No page is ever dirty yet.
+            // `Back` on a read-write mount: the periodic flusher and umount call `sync_fs` (without `xfs.rw_data` no page is ever dirty).
             wpolicy: if self.m.rw.is_some() { WritePolicy::Back } else { WritePolicy::Through }, blksize: BLOCK as u32, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255,
         }
     }
@@ -148,7 +159,7 @@ impl fscore::SuperOps for XfsFs {
     fn sync_fs(&self, wait: bool) -> R<()> {
         match &self.m.rw {
             // everything committed goes to the log, durably (sync(2), syncfs, reboot, remount read-only)
-            Some(rw) if wait => names::force(rw),
+            Some(rw) if wait => { let r = data::settle_all(&self.m, rw, true); r.and(names::force(rw)) }
             // the periodic flusher: free what is no longer held, log what nobody synced for a while
             Some(rw) => names::tick(&self.m, rw),
             None => Ok(()),
@@ -162,6 +173,7 @@ impl fscore::SuperOps for XfsFs {
         // after a shutdown nothing can be freed any more: EIO, not "busy"
         if rw.state.is_shutdown() { return Err(fscore::EIO); }
         if !names::reap_all(&self.m, rw, false) { return Err(fscore::EBUSY); }
+        data::settle_all(&self.m, rw, true)?;
         names::force(rw)
     }
     fn trait_mutations(&self) -> bool { self.m.rw.is_some() }
@@ -169,6 +181,7 @@ impl fscore::SuperOps for XfsFs {
     fn shutdown(&self) {
         if let Some(rw) = &self.m.rw {
             let _whole = kenv::Finish::new();
+            let _ = data::settle_all(&self.m, rw, true);
             names::reap_all(&self.m, rw, true); // what is left keeps the log dirty (`rw::end`)
             rw::end(rw);
         }
@@ -177,7 +190,7 @@ impl fscore::SuperOps for XfsFs {
     fn drop_block_caches_counted(&self) -> (usize, usize) {
         let dirs = core::mem::take(&mut *self.dirs.lock()); drop(dirs);
         let mut r = self.runs.lock(); let nr = r.len(); r.clear(); drop(r);
-        let nr = nr + self.m.rw.as_ref().map_or(0, |rw| rw.names.drop_dirs());
+        let nr = nr + self.m.rw.as_ref().map_or(0, |rw| rw.names.drop_dirs() + rw.data.as_ref().map_or(0, |d| d.drop_forks()));
         { self.m.fs.forget_verified(); (self.m.fs.dev().drop_cache() + nr + self.m.drop_icache(), 0) }
     }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
@@ -222,8 +235,10 @@ impl fscore::InodeOps for XfsFs {
         use fscore::sa;
         let m = self.mount()?;
         let Some(rw) = &m.rw else { return Err(fscore::EROFS) };
-        // size changes (truncate) are not part of this step: EROFS before anything is dirty
-        if sa.mask & sa::SIZE != 0 { return Err(fscore::EROFS); }
+        if sa.mask & sa::SIZE != 0 {
+            self.file(ino)?.truncate(sa.size)?;
+            if sa.mask & !(sa::SIZE | sa::IF_SAME) == 0 { return self.getattr(ino); }
+        }
         let now = kenv::realtime();
         let at = |ns: i64| (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000) as u32);
         let chown = sa.mask & (sa::UID | sa::GID) != 0;
@@ -245,6 +260,7 @@ impl fscore::InodeOps for XfsFs {
             let r = (|| {
                 names::live(xl, ino.0)?;
                 names::as_seen(xl, ino.0, sa)?;
+                names::log_stamp(&m, rw, xl, ino.0)?;
                 if chown {
                     // a changed owner removes the file capabilities (Linux does it in the same operation)
                     match xfs_log::ops_ns::xattr_get(xl, ino.0, b"security.capability") {
@@ -297,16 +313,16 @@ impl fscore::InodeOps for XfsFs {
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> { self.create_x(dir, name, n, mode, cx).map(|r| r.0) }
     fn create_x(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<(Entry, PostAttrs)> {
         let rw = self.rw()?;
-        // an unnamed file is opened for writing, which this mount cannot do yet
-        if matches!(n, NewNode::Tmpfile) { return Err(fscore::EROFS); }
+        // an unnamed file is opened for writing
+        if matches!(n, NewNode::Tmpfile) && !self.data() { return Err(fscore::EROFS); }
         names::create(&self.m, rw, dir.0, name, n, mode, cx)
     }
-    /// Opening the new file for writing would fail (see `open_gen`): refused before the name exists.
+    /// Without `xfs.rw_data` opening the new file for writing would fail (see `open_gen`): refused before the name exists.
     fn create_open(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>)> {
         self.create_open_x(dir, name, mode, flags, cx).map(|(e, h, _)| (e, h))
     }
     fn create_open_x(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>, PostAttrs)> {
-        if flags as u64 & O_ACCMODE != 0 { return Err(fscore::EROFS); }
+        if flags as u64 & O_ACCMODE != 0 && !self.data() { return Err(fscore::EROFS); }
         self.create_x(dir, name, NewNode::Reg, mode, cx).map(|(e, pa)| (e, None, pa))
     }
     fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> { self.link_x(ino, dir, name, cx).map(|r| r.0) }
@@ -323,8 +339,8 @@ impl fscore::InodeOps for XfsFs {
         let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
         if ip.d.forkoff == 0 { return Err(fscore::ENODATA); }
         let Some((flags, name)) = disk_name(ns, name) else { return Err(fscore::ENODATA) };
-        let v = match attrs(&m, &ip)? {
-            Some(l) => l.into_iter().find(|a| a.flags & (ATTR_ROOT | ATTR_SECURE | ATTR_BAD) == flags && a.name == name).map(|a| a.value),
+        let v = match attrs(&m, &ip, |xl| xfs_log::attr::attr_get(xl, ip.ino, flags, name))? {
+            Some(v) => v,
             None => m.fs.attr_get(&ip, flags, name).map_err(ferr)?,
         };
         let v = v.ok_or(fscore::ENODATA)?;
@@ -335,8 +351,14 @@ impl fscore::InodeOps for XfsFs {
         let m = self.mount()?;
         let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
         if ip.d.forkoff == 0 { return Ok(()); }
-        let r = match attrs(&m, &ip)? {
-            Some(l) => l.iter().try_for_each(|a| list_name(out, a.flags, &a.name)),
+        let mut names = Vec::new();
+        let full = attrs(&m, &ip, |xl| {
+            let mut r = Ok(());
+            xfs_log::attr::attr_names(xl, ip.ino, &mut |fl, n| { if r.is_ok() { r = list_name(&mut names, fl, n); } Ok(()) })?;
+            Ok(r)
+        })?;
+        let r = match full {
+            Some(r) => { out.append(&mut names); r }
             None => m.fs.attr_names(&ip, |name, flags| list_name(out, flags, name)),
         };
         r.map_err(|e| if matches!(e, Error::Unsupported(_)) { fscore::errno::E2BIG } else { ferr(e) })
@@ -352,18 +374,19 @@ impl fscore::InodeOps for XfsFs {
 }
 
 impl fscore::FileOps for XfsFs {
-    /// A read-write mount forces the log and flushes the device: a setattr that was acknowledged before this call is durable
-    /// when it returns (there is no data write path yet, so the log is all there is to force).
-    fn fsync(&self, _: Ino, _: fscore::Fh, _: bool) -> R<()> {
-        match &self.m.rw { Some(rw) => names::force(rw), None => Ok(()) }
+    /// The generic layer has written the dirty pages. The size and the times follow, then the log is forced and the device flushed:
+    /// what was acknowledged before this call is durable when it returns.
+    fn fsync(&self, ino: Ino, _: fscore::Fh, datasync: bool) -> R<()> {
+        let Some(rw) = &self.m.rw else { return Ok(()) };
+        if self.data() { self.file(ino)?.settle(datasync)?; }
+        names::force(rw)
     }
     fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> { self.open_gen(ino, flags, None, cx) }
-    /// A read-write mount opens regular files for reading only: writing is not wired yet (EROFS). It counts the opens of an
-    /// inode, so that one without links is freed at its last close.
+    /// Without `xfs.rw_data` a read-write mount opens regular files for reading only (EROFS). It counts the opens of an inode, so that one without links is freed at its last close.
     fn open_gen(&self, ino: Ino, flags: u32, gen: Option<u32>, _: &Cx) -> R<(Fh, OpenFlags)> {
         if let Some(rw) = &self.m.rw {
             let ip = names::open(&self.m, rw, ino.0, gen)?;
-            if flags as u64 & O_ACCMODE != 0 && !ip.d.is_dir() {
+            if flags as u64 & O_ACCMODE != 0 && !ip.d.is_dir() && !self.data() {
                 names::close(&self.m, rw, ino.0);
                 return Err(fscore::EROFS);
             }
@@ -371,13 +394,27 @@ impl fscore::FileOps for XfsFs {
         Ok(Default::default())
     }
     fn release(&self, ino: Ino, _: Fh) { if let Some(rw) = &self.m.rw { names::close(&self.m, rw, ino.0); } }
-    fn fallocate(&self, _: Ino, _: u32, _: u64, _: u64) -> R<()> { Err(fscore::EROFS) }
+    fn fallocate(&self, ino: Ino, mode: u32, off: u64, len: u64) -> R<()> { self.file(ino)?.fallocate(mode, off, len) }
+    fn write_file(&self, ino: Ino, _: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
+        self.file(ino)?.write(Some(off), src, len, cx).map(|r| r.0)
+    }
+    fn write_append(&self, ino: Ino, _: Fh, src: *const u8, len: usize, cx: &Cx) -> R<(usize, u64)> { self.file(ino)?.write(None, src, len, cx) }
+    fn seek_data_hole(&self, ino: Ino, _: Fh, off: u64, whence: u32, size: u64, _: &Cx) -> R<u64> {
+        if self.data() { return self.file(ino)?.seek(off, whence != 3, size); }
+        if off >= size { return Err(fscore::errno::ENXIO); }
+        Ok(if whence == 3 { off } else { size })
+    }
 }
 
 impl fscore::AddressSpaceOps for XfsFs {
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
         let ip = self.run_inode(ino)?;
+        // (the home blocks of the block map are old until the log pushes them)
+        if self.data() && ip.d.is_reg() { return self.file(ino)?.read_run(off, buf); }
         self.m.fs.read_file(&ip, off, buf).map_err(ferr)
     }
+    fn writepages(&self, ino: Ino, pages: &[fscore::DirtyPage]) -> R<()> { self.file(ino)?.writepages(pages) }
+    fn wants_page_mkwrite(&self) -> bool { self.data() }
+    fn page_mkwrite(&self, ino: Ino, pgoff: u64, _: &Cx) -> R<()> { self.file(ino)?.mkwrite(pgoff) }
     fn cur_size(&self, ino: Ino) -> Option<R<u64>> { Some(fscore::InodeOps::getattr(self, ino).map(|a| a.size)) }
 }

@@ -19,20 +19,25 @@
 //! OWNS the write fence (`fence_owned`, taken before the gate reads anything): the block layer admits writes from the log
 //! writer's token only, every other writer (a second mount, a raw `/dev/vdX` write) stays refused until umount. A refusal
 //! logs its rule and gives what the volume got before: EROFS to the caller that asked for read-write. Operations: setattr
-//! (mode, owner, times), names, extended attributes and ACLs (`names.rs`); `fsync`, `syncfs` and `sync(2)` force the log. File data cannot be written yet: opening a file for
-//! writing, O_TMPFILE, truncate and fallocate answer EROFS.
+//! (mode, owner, times), names, extended attributes and ACLs (`names.rs`); `fsync`, `syncfs` and `sync(2)` force the log.
+//! File data (`data.rs`) can be written with `xfs.rw_data=1` in addition; without it, opening a file for writing, O_TMPFILE,
+//! truncate and fallocate answer EROFS.
 #![no_std]
 
 extern crate alloc;
 #[cfg(feature = "host")]
 extern crate std;
 
+mod data;
 mod fsimpl;
 mod kenv;
 #[cfg(feature = "host")]
 pub use kenv::host;
 mod names;
 mod rw;
+/// Deliberate faults of the data path, for the negative controls of tests/data.rs.
+#[cfg(feature = "host")]
+pub use data::{holes_met, set_data_break, DATA_BREAK_CONVERT_FIRST, DATA_BREAK_NO_TAIL_ZERO, DATA_BREAK_SIZE_PAST_DIRTY};
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -71,7 +76,9 @@ const S_IFMT: u16 = 0o170000;
 /// metadata block cache (default 8, 1..=256).
 ///
 /// `xfs.rw=1` (default 0) allows read-write mounts of the volumes named by `xfs.rw_uuid=<uuid>[,<uuid>...]` (up to 4) that
-/// pass the gate; with 0 nothing changes: every mount is read-only exactly as before.
+/// pass the gate; with 0 nothing changes: every mount is read-only exactly as before. `xfs.rw_data=1` (default 0) lets such a
+/// mount write file data too. `xfs.rw_recover=1` (default 0) lets it recover a dirty log to the disk first; without it such a
+/// volume is refused for writing.
 #[derive(Clone, Copy, Debug)]
 pub struct Knobs {
     pub mountro: bool,
@@ -84,10 +91,14 @@ pub struct Knobs {
     pub rw: bool,
     pub rw_uuid: [[u8; 16]; 4],
     pub n_rw_uuid: u8,
+    /// `xfs.rw_data=1`: a read-write mount writes file data.
+    pub rw_data: bool,
+    /// `xfs.rw_recover=1`: a read-write mount recovers a dirty log.
+    pub rw_recover: bool,
 }
 
 impl Knobs {
-    pub const DEFAULT: Knobs = Knobs { mountro: false, norecovery: false, refuse_dirty: false, cache_mb: 8, fscore: true, rw: false, rw_uuid: [[0; 16]; 4], n_rw_uuid: 0 };
+    pub const DEFAULT: Knobs = Knobs { mountro: false, norecovery: false, refuse_dirty: false, cache_mb: 8, fscore: true, rw: false, rw_uuid: [[0; 16]; 4], n_rw_uuid: 0, rw_data: false, rw_recover: false };
 
     /// Parse the `xfs.*` tokens of a kernel command line.
     pub fn from_cmdline(cmdline: &str) -> Knobs {
@@ -100,6 +111,8 @@ impl Knobs {
                     if let Some(b) = parse_uuid(u) { if (k.n_rw_uuid as usize) < k.rw_uuid.len() { k.rw_uuid[k.n_rw_uuid as usize] = b; k.n_rw_uuid += 1; } }
                 }
             }
+            else if let Some(v) = t.strip_prefix("xfs.rw_recover=") { k.rw_recover = v == "1"; }
+            else if let Some(v) = t.strip_prefix("xfs.rw_data=") { k.rw_data = v == "1"; }
             else if let Some(v) = t.strip_prefix("xfs.rw=") { k.rw = v == "1"; }
             else if let Some(v) = t.strip_prefix("fscore.fs=") { k.fscore = !v.split(',').any(|x| x == "none" || x == "-xfs"); }
             else if let Some(v) = t.strip_prefix("xfs.cache_mb=") {
@@ -266,9 +279,11 @@ impl BlockDev for RoBlk {
         if buf.len() <= BLOCK && in_off + buf.len() <= BLOCK {
             return self.block(byte / BLOCK as u64, in_off, buf);
         }
-        // Larger or block-crossing reads (file data, big dir blocks) go straight to the device.
+        // Larger or block-crossing reads (big dir blocks) go straight to the device.
         self.raw_ov(byte, buf)
     }
+    // (the page cache keeps it)
+    fn read_data(&self, daddr: u64, buf: &mut [u8]) -> Result<()> { self.raw_ov(daddr * 512, buf) }
 }
 
 /// The block device handle the reader and (on a read-write mount) the log writer share.
@@ -285,6 +300,7 @@ impl core::ops::Deref for SharedBlk {
 impl BlockDev for SharedBlk {
     fn vmemo(&self) -> Option<&xfs_core::read::VMemo> { BlockDev::vmemo(&*self.0) }
     fn read(&self, daddr: u64, buf: &mut [u8]) -> Result<()> { BlockDev::read(&*self.0, daddr, buf) }
+    fn read_data(&self, daddr: u64, buf: &mut [u8]) -> Result<()> { BlockDev::read_data(&*self.0, daddr, buf) }
 }
 impl xfs_log::BlockDev for SharedBlk {
     fn read(&self, daddr: u64, buf: &mut [u8]) -> xfs_log::Result<()> { xfs_log::BlockDev::read(&*self.0, daddr, buf) }
@@ -446,10 +462,18 @@ fn get_tree_rw(dev_idx: usize, knobs: Knobs) -> core::result::Result<Mounted, i3
         kenv::log("[XFS] read-write mount refused: no memory for the directory cache\n");
         return Err(ENOMEM);
     };
-    let owner = kenv::fence_owned(dev_idx);
+    let owner = Arc::new(kenv::fence_owned(dev_idx));
     let blk = SharedBlk::new(dev_idx, knobs.cache_mb, BTreeMap::new());
-    let sb = match xfs_log::rwgate::rw_gate(&blk) {
-        Ok(sb) => sb,
+    // A dirty log is only looked at here. It is recovered when nothing speaks against the mount any more.
+    let gate = if knobs.rw_recover {
+        match xfs_log::recover::plan(&blk, &xfs_log::Limits::for_free_memory(kenv::free_bytes())) {
+            Ok(Some(p)) => Ok((p.sb.clone(), Some(p))),
+            Ok(None) => xfs_log::rwgate::rw_gate(&blk).map(|sb| (sb, None)),
+            Err(r) => Err(r),
+        }
+    } else { xfs_log::rwgate::rw_gate(&blk).map(|sb| (sb, None)) };
+    let (sb, plan) = match gate {
+        Ok(g) => g,
         Err(r) => { kenv::log(&r.message()); kenv::log("\n"); kenv::fence_release(&owner); return Err(EROFS); }
     };
     if !knobs.rw_uuid[..knobs.n_rw_uuid as usize].iter().any(|u| *u == sb.uuid) {
@@ -457,24 +481,54 @@ fn get_tree_rw(dev_idx: usize, knobs: Knobs) -> core::result::Result<Mounted, i3
         kenv::fence_release(&owner);
         return Err(EROFS);
     }
-    let fs = match Fs::open(blk.clone()) {
-        Ok(f) => f,
-        Err(e) => { kenv::log("[XFS] read-write mount refused: superblock/feature gate\n"); kenv::fence_release(&owner); return Err(errno_of(e)); }
+    // on error the log writer is dropped with the fence
+    let kdev = rw::KDev::new(blk.clone(), dev_idx, owner);
+    let mut xl = match plan {
+        None => match XLog::open(kdev, sb) {
+            Ok(x) => x,
+            Err(_) => { kenv::log("[XFS] read-write mount refused: the log cannot be opened for writing\n"); return Err(EROFS); }
+        },
+        Some(p) => {
+            // (a task killed half way would leave the rest to the next mount, which is allowed but not what was asked for)
+            let _whole = kenv::Finish::new();
+            match p.run(kdev) {
+                Ok((x, d)) => {
+                    kenv::log("[XFS] dirty log recovered: ");
+                    kenv::log_dec(d.transactions as u64);
+                    kenv::log(" transactions, ");
+                    kenv::log_dec(d.sectors as u64);
+                    kenv::log(" sectors, ");
+                    kenv::log_dec(d.intents as u64);
+                    kenv::log(" unfinished operations, ");
+                    kenv::log_dec(d.unlinked as u64);
+                    kenv::log(" unlinked inodes\n");
+                    x
+                }
+                Err(_) => { kenv::log("[XFS] read-write mount refused: the recovery of the log failed, the volume is as recoverable as before\n"); return Err(EROFS); }
+            }
+        }
     };
-    let mut xl = match XLog::open(rw::KDev::new(blk, dev_idx, owner), sb) {
-        Ok(x) => x, // on error the log writer is dropped with the fence
-        Err(_) => { kenv::log("[XFS] read-write mount refused: the log cannot be opened for writing\n"); return Err(EROFS); }
+    let fs = match Fs::open(blk) {
+        Ok(f) => f,
+        Err(e) => { kenv::log("[XFS] read-write mount refused: superblock/feature gate\n"); return Err(errno_of(e)); }
     };
     // Files that were open (O_TMPFILE, unlinked) when the machine stopped: free them before any file is open. The gate
-    // refuses a volume with a used unlinked bucket, so this finds nothing; it is the hook for the recovery lane.
+    // refuses a clean volume with a used unlinked bucket and a recovery has freed them, so this finds nothing.
     if xfs_log::ops_ns::reclaim_unlinked(&mut xl).is_err() || xl.is_shutdown() {
         kenv::log("[XFS] read-write mount refused: the unlinked lists cannot be processed\n");
         return Err(EROFS);
     }
-    let m = Arc::new(XMount { fs, rw: Some(rw::Rw::new(xl, pool, names)), icache: Mutex::new(BTreeMap::new()), chunks: Mutex::new(BTreeMap::new()) });
+    let data = if knobs.rw_data {
+        let Some(d) = data::Data::new(&xl) else {
+            kenv::log("[XFS] read-write mount refused: no memory for the write-back buffer\n");
+            return Err(ENOMEM);
+        };
+        Some(d)
+    } else { None };
+    let m = Arc::new(XMount { fs, rw: Some(rw::Rw::new(xl, pool, names, data)), icache: Mutex::new(BTreeMap::new()), chunks: Mutex::new(BTreeMap::new()) });
     kenv::log("[XFS] mounted READ-WRITE (xfs.rw=1), ");
     kenv::log_dec(m.fs.sb.agcount as u64);
-    kenv::log(" AGs, owned write fence up\n");
+    kenv::log(if knobs.rw_data { " AGs, owned write fence up, file data writable (xfs.rw_data=1)\n" } else { " AGs, owned write fence up\n" });
     Ok(Mounted { fs: Arc::new(fsimpl::XfsFs::new(&m)), ro: false, owns_fence: true })
 }
 

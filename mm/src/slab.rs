@@ -627,7 +627,7 @@ pub struct SlowHooks {
     pub now_ns: fn() -> u64,
     /// The running task may use the last part of the reserve without waiting (`sched::kalloc_may_dip`).
     pub may_dip: fn() -> bool,
-    /// The running task is being killed (`sched::signal::fatal_signal_pending`).
+    /// The running task is being killed (`sched::killunwind::dying`).
     pub dying: fn() -> bool,
 }
 

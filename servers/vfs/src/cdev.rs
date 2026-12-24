@@ -316,7 +316,7 @@ fn builtin_open(b: Bi, pid: u32, flags: u32, via: Option<&[u8]>) -> Result<Vnode
 /// A port-backed device: claim the open identity, and for `notify_open` servers send the
 /// driver's `->open` (VFS_OPEN {dev_id, flags, _, pid, open_id}), which may refuse (EBUSY).
 /// A refused open never existed, so its identity is released without a VFS_CLOSE.
-fn port_open(pid: u32, port: u32, dev_id: u32, notify_open: bool, flags: u32) -> Result<VnodeKind, i32> {
+pub(crate) fn port_open(pid: u32, port: u32, dev_id: u32, notify_open: bool, flags: u32) -> Result<VnodeKind, i32> {
     let open_id = device_open_alloc();
     if open_id == 0 { return Err(-23); } // ENFILE
     if notify_open {

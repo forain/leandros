@@ -113,6 +113,10 @@ pub struct Interface {
     seen_epoch: u32,
 }
 
+/// LEANDROS: see `InterfaceInner::held_syn_acks`.
+#[cfg(feature = "socket-tcp")]
+const HELD_SYN_ACKS: usize = 8;
+
 /// The device independent part of an Ethernet network interface.
 ///
 /// Separating the device from the data required for processing and dispatching makes
@@ -141,6 +145,12 @@ pub struct InterfaceInner {
     pub(crate) epoch: u32,
     /// LEANDROS: what came, went and was dropped.
     pub(crate) stats: Stats,
+    /// LEANDROS: SYN-ACKs with a cookie for peers whose hardware address is being asked for, and since when. No socket
+    /// has them, so nothing else sends them again (`held_syn_ack_egress`).
+    #[cfg(feature = "socket-tcp")]
+    held_syn_acks: [Option<(IpRepr, TcpRepr<'static>, Instant)>; HELD_SYN_ACKS],
+    #[cfg(feature = "socket-tcp")]
+    held_next: usize,
     caps: DeviceCapabilities,
     now: Instant,
     rand: Rand,
@@ -167,6 +177,10 @@ pub struct InterfaceInner {
     any_ip: bool,
     /// LEANDROS: the path-MTU cache scope (the stack / network namespace).
     pmtu_scope: u16,
+    /// LEANDROS: how long a connection attempt, and a connection, waits for a peer that doesn't answer
+    /// (`Interface::set_tcp_limits`).
+    pub(crate) tcp_syn_limit: Option<Duration>,
+    pub(crate) tcp_data_limit: Option<Duration>,
     /// LEANDROS: the network namespace, for `seqno::initial`.
     net_ns: u16,
     routes: Routes,
@@ -307,6 +321,10 @@ impl Interface {
                 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
                 neighbor_cache: NeighborCache::new(),
                 stats: Stats::new(),
+                #[cfg(feature = "socket-tcp")]
+                held_syn_acks: [const { None }; HELD_SYN_ACKS],
+                #[cfg(feature = "socket-tcp")]
+                held_next: 0,
                 #[cfg(feature = "proto-igmp")]
                 ipv4_multicast_groups: LinearMap::new(),
                 #[cfg(feature = "proto-ipv6")]
@@ -330,11 +348,21 @@ impl Interface {
                 #[cfg(feature = "proto-sixlowpan")]
                 sixlowpan_address_context: Vec::new(),
                 rand,
+                tcp_syn_limit: None,
+                tcp_data_limit: None,
                 net_ns: 0,
                 listening: alloc::vec::Vec::new(),
                 rx_tos: 0,
             },
         }
+    }
+
+    /// LEANDROS: end a connection attempt that got no answer for `syn` after its first SYN, and a connection whose
+    /// retransmissions or window probes got none for `data`, with ETIMEDOUT. Without `data` a closed window isn't probed.
+    /// Counts for the sockets there are, too.
+    pub fn set_tcp_limits(&mut self, syn: Option<Duration>, data: Option<Duration>) {
+        self.inner.tcp_syn_limit = syn;
+        self.inner.tcp_data_limit = data;
     }
 
     /// LEANDROS: what it counted since it was made.
@@ -349,6 +377,11 @@ impl Interface {
     /// LEANDROS: the network namespace the interface is in (0 = the first).
     pub fn set_net_ns(&mut self, ns: u16) {
         self.inner.net_ns = ns;
+    }
+
+    /// LEANDROS: what `set_net_ns` set.
+    pub fn net_ns(&self) -> u16 {
+        self.inner.net_ns
     }
 
     /// LEANDROS: `ep` (of family `fam` only, if given) has a listener. A SYN
@@ -611,6 +644,11 @@ impl Interface {
             did_something |= self.socket_ingress(device, sockets);
             did_something |= self.socket_egress(device, sockets);
 
+            #[cfg(feature = "socket-tcp")]
+            {
+                did_something |= self.held_syn_ack_egress(device);
+            }
+
             #[cfg(feature = "proto-igmp")]
             {
                 did_something |= self.igmp_egress(device);
@@ -629,6 +667,30 @@ impl Interface {
         }
 
         readiness_may_have_changed
+    }
+
+    /// LEANDROS: send the SYN-ACKs whose peer's hardware address is known now (Linux queues packets for a neighbor it is
+    /// looking for). After a second the peer sends its SYN again.
+    #[cfg(feature = "socket-tcp")]
+    fn held_syn_ack_egress<D>(&mut self, device: &mut D) -> bool
+    where
+        D: Device + ?Sized,
+    {
+        let mut sent = false;
+        for i in 0..HELD_SYN_ACKS {
+            let Some((ip, tcp, since)) = self.inner.held_syn_acks[i].take() else { continue };
+            if self.inner.now >= since + Duration::from_secs(1) {
+                continue;
+            }
+            let token = if self.inner.has_neighbor(&ip.dst_addr()) { device.transmit(self.inner.now) } else { None };
+            let Some(token) = token else {
+                self.inner.held_syn_acks[i] = Some((ip, tcp, since));
+                continue;
+            };
+            let packet = Packet::new(ip, IpPayload::Tcp(tcp));
+            sent |= self.inner.dispatch_ip(token, PacketMeta::default(), packet, &mut self.fragmenter).is_ok();
+        }
+        sent
     }
 
     /// LEANDROS: send the refresh request a stale neighbor entry asked for
@@ -1717,9 +1779,15 @@ impl InterfaceInner {
                     continue;
                 }
                 if tcp_socket.accepts(self, &ip_repr, &tcp_repr) {
-                    let reply = tcp_socket
-                        .process(self, &ip_repr, &tcp_repr)
-                        .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
+                    let reply = tcp_socket.process(self, &ip_repr, &tcp_repr);
+                    // LEANDROS: the listener keeps nothing of a SYN that it answers with a cookie.
+                    if let (true, Some((ip, tcp))) = (listening && tcp_socket.state() == tcp::State::Listen, &reply) {
+                        if tcp.control == TcpControl::Syn && !self.has_neighbor(&ip.dst_addr()) {
+                            self.held_syn_acks[self.held_next] = Some((ip.clone(), *tcp, self.now));
+                            self.held_next = (self.held_next + 1) % HELD_SYN_ACKS;
+                        }
+                    }
+                    let reply = reply.map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
                     self.hits.push(hid);
                     return reply;
                 }
@@ -1733,15 +1801,15 @@ impl InterfaceInner {
             // Never reply to a TCP RST packet with another TCP RST packet. We also never want to
             // send a TCP RST packet with unspecified addresses.
             None
-        } else if tcp_repr.control == TcpControl::Syn
-            && tcp_repr.ack_number.is_none()
+        } else if (tcp_repr.control == TcpControl::Syn && tcp_repr.ack_number.is_none()
+            || tcp::Socket::cookie_of(self, &ip_repr, &tcp_repr).is_some())
             && self.listening.iter().any(|(ep, fam)| {
                 ep.port == tcp_repr.dst_port
                     && ep.addr.map_or(true, |a| a == dst_addr)
                     && fam.map_or(true, |f| f == dst_addr.version())
             })
         {
-            // LEANDROS: the listener takes no more for now; the peer retries.
+            // LEANDROS: the listener takes no more for now; the peer retries (with a cookie of ours: when it sends data).
             self.stats.count_tcp(TcpStat::ListenDrops);
             None
         } else {

@@ -116,6 +116,9 @@ pub struct UserFrame {
 
 impl UserFrame {
     pub const SIZE: usize = core::mem::size_of::<Self>();
+    /// What the entry stubs take for it from the top of the kernel stack: the stack pointer stays a multiple of 16, so on
+    /// aarch64 the frame begins 8 bytes below `top - SIZE`.
+    pub const ON_STACK: usize = (Self::SIZE + 15) & !15;
 }
 
 #[cfg(target_arch = "x86_64")]

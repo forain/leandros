@@ -25,6 +25,7 @@ fn task_exit_cleanup(pid: u32) {
     vfs_server::mnt::callctx_exit(pid);
     vfs_server::lock_waiter_gone(pid);
     crate::loopdisk::task_gone(pid);
+    fscore::detach::forget(|t| t == pid);
 }
 
 /// The main entry point for the kernel's init task.
@@ -64,6 +65,41 @@ fn usb_remove(bus: u8, port: u8, route: u32, address: u8) -> i32 {
     0
 }
 
+/// Place and caches of every CPU: each CPU's own CPUID.
+#[cfg(target_arch = "x86_64")]
+fn cpu_topology(_: &boot::BootInfo) -> alloc::vec::Vec<cputopo::Cpu> {
+    (0..sched::active_cpu_count()).map(arch_x86_64::cpus::topology).collect()
+}
+
+/// Place and caches of every CPU: the PPTT of ACPI, or the device tree. Where they don't name the caches, `CLIDR_EL1` at
+/// least says which there are.
+#[cfg(target_arch = "aarch64")]
+fn cpu_topology(bi: &boot::BootInfo) -> alloc::vec::Vec<cputopo::Cpu> {
+    use alloc::vec::Vec;
+    let ids: Vec<u64> = (0..sched::active_cpu_count()).map(|i| arch_aarch64::smp::mpidr_of(i).unwrap_or(u64::MAX)).collect();
+    let mut uids = alloc::vec![u32::MAX; ids.len()]; // bounded: the CPUs
+    // SAFETY: the ACPI tables stay mapped at the HHDM; `find_table` checked the signature.
+    let pptt = unsafe {
+        boot::acpi::for_each_madt_cpu(bi.rsdp_addr, bi.hhdm_offset, &mut |c| {
+            if c.kind != boot::acpi::MADT_GICC { return; }
+            if let Some(i) = ids.iter().position(|&m| m == c.id & 0xff_00ff_ffff) { uids[i] = c.uid; }
+        });
+        boot::acpi::find_table(bi.rsdp_addr, bi.hhdm_offset, b"PPTT").and_then(|t| {
+            let len = core::ptr::read_unaligned(t.add(4) as *const u32) as usize;
+            (36..1 << 20).contains(&len).then(|| core::slice::from_raw_parts(t, len))
+        })
+    };
+    let mut v = pptt.and_then(|t| cputopo::pptt::cpus(t, &uids))
+        // SAFETY: the recorded tree stays mapped.
+        .or_else(|| unsafe { boot::device_tree::recorded_dtb() }.and_then(|t| cputopo::dt::cpus(t, &ids)))
+        .unwrap_or_else(|| (0..ids.len()).map(cputopo::Cpu::unknown).collect());
+    let clidr: u64;
+    // SAFETY: a read of an ID register.
+    unsafe { core::arch::asm!("mrs {}, clidr_el1", out(reg) clidr, options(nomem, nostack)); }
+    for (i, c) in v.iter_mut().enumerate() { if c.caches.is_empty() { c.caches = cputopo::clidr(i, clidr); } }
+    v
+}
+
 pub fn init_task_main(boot_info: &boot::BootInfo) {
     serial_print_str("[INIT] Kernel init task starting\n");
     // Hardware watchdog first (lane pisdmisc): a hang in any later bring-up resets the Pi.
@@ -86,6 +122,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // Held spin::Mutex accounting for might_sleep / preemption (sched::spinheld).
     sched::spinheld::init();
     sched::irqctx::parse_cmdline(crate::boot_cmdline().unwrap_or(""));
+    sched::ptrace::init(crate::boot_cmdline().unwrap_or(""));
+    sched::landlock::init(crate::boot_cmdline().unwrap_or(""));
     sched::lockdep::init(crate::boot_cmdline().unwrap_or(""));
     ipc::init();
     // ipc::init registered port::release_by_owner; the hook is a single slot,
@@ -126,7 +164,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         }
     }
     crate::fstype::init();
-    f2fs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
+    crate::f2fsfs::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     memfs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     // /dev is a memfs instance (docs/design/devtmpfs.md).
     vfs_server::devtmpfs::set_cmdline(crate::boot_cmdline().unwrap_or(""));
@@ -241,6 +279,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // sysfs: the synthetic tree (fscore::synth) at /sys, replacing the staged-on-disk skeleton.
     {
         sysfs_server::kern::TEST_ATTR.store(crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|w| w == "sysfs.test=1")), core::sync::atomic::Ordering::Relaxed);
+        sysfs_server::cpu::set(cpu_topology(boot_info));
+        sysfs_server::params::set_modules(sysfs_server::params::Modules { each: crate::kmod::exports::params, store: crate::kmod::exports::param_store });
         let r = sysfs_server::mount(cfg!(feature = "rpi5"));
         if r != 0 { serial_print_str("[sysfs] mount failed\n"); }
     }
@@ -323,16 +363,16 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         part_del: |i, pno| drivers::blkdev::part_del(i, pno),
         rescan: |i| drivers::blkdev::rescan(i).is_ok(),
         part_mounted: |i, pno| drivers::blkdev::part_indices(i).into_iter().any(|x| {
-            (pno == 0 || drivers::blkdev::describe(x).map_or(false, |d| d.pno == pno)) && (f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x))
+            (pno == 0 || drivers::blkdev::describe(x).map_or(false, |d| d.pno == pno)) && (crate::f2fsfs::dev_mounted(x) || crate::fstype::dev_mounted(x))
         }),
         mounted_hits: |i, off, len| core::iter::once(i).chain(drivers::blkdev::part_indices(i)).any(|x| {
             drivers::blkdev::describe(x).map_or(false, |d| off < d.start_bytes.saturating_add(d.bytes) && d.start_bytes < off.saturating_add(len))
-                && (f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x))
+                && (crate::f2fsfs::dev_mounted(x) || crate::fstype::dev_mounted(x))
         }),
         start_stop: |i, cdb| {
             let Some(op) = drivers::blockdev::start_stop_op(&cdb) else { return -25 };
             let _claim = if op & 1 == 0 { match drivers::blkdev::claim_eject(i) { Some(c) => Some(c), None => return -16 } } else { None };
-            let mounted = |x: usize| f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x);
+            let mounted = |x: usize| crate::f2fsfs::dev_mounted(x) || crate::fstype::dev_mounted(x);
             // Linux lets a disk go with its mounts (only a CD drive answers EBUSY); here nothing is lost by accident.
             if op & 1 == 0 && (drivers::blkdev::busy_range(i).is_some() || mounted(i) || drivers::blkdev::part_indices(i).into_iter().any(mounted)) { return -16; }
             drivers::blkdev::start_stop(i, op)
@@ -388,6 +428,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     };
     vfs_server::block::init(&DISK_OPS);
     vfs_server::alias::MAPPED.call_once(|| |id| crate::syscall::mapped_through(u16::MAX, id));
+    vfs_server::sysctl::PANIC.call_once(|| (crate::power::panic_timeout, crate::power::set_panic_timeout));
+    fscore::textbusy::MOVED.call_once(|| sched::exe_moved);
     vfs_server::mnt::MAPPED.call_once(|| crate::syscall::mapped_in_ns);
 
     // ── USB ───────────────────────────────────────────────────────────────────
@@ -401,11 +443,12 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     #[cfg(feature = "drv-usb-devio")]
     crate::usbfs_builtin::init(); // before enumeration: the class registry decides which devices get configured
     usb::set_change_hook(|| vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::USB));
-    sysfs_server::usb::set_source(|| usb::devices().into_iter().map(|d| sysfs_server::usb::Dev {
+    sysfs_server::usb::set_source(|| (0..usb::controller_count())
+        .filter_map(|i| usb::controller_ports(i).map(|(ports, usb3)| sysfs_server::usb::Dev::root(i as u8 + 1, ports, usb3))).chain(usb::devices().into_iter().map(|d| sysfs_server::usb::Dev {
         bus: d.bus, port: d.port, route: d.route, address: d.address, vendor: d.vendor, product: d.product,
         speed_mbps: match d.speed { 2 => "1.5", 1 => "12", 3 => "480", 4 => "5000", 5 => "10000", _ => "unknown" },
-        class: d.class, manufacturer: d.manufacturer, product_name: d.product_name, storage: d.mass_storage.then_some(d.interface),
-    }).collect());
+        class: d.class, manufacturer: d.manufacturer, product_name: d.product_name, storage: d.mass_storage.then_some(d.interface), ports: 0,
+    })).collect());
     sysfs_server::usb::set_remover(usb_remove);
     drivers::usb_hcd::init();
     // USB Bluetooth (btusb + Intel firmware): a kthread that registers
@@ -436,6 +479,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     arch_x86_64::psmouse::init();
     vfs_server::set_kernel_cmdline(crate::boot_cmdline().unwrap_or("")); // /proc/cmdline
     vfs_server::set_proc_pcipm(drivers::pci::pm_report); // /proc/pcipm
+    crate::seccomp_fd::init();
     vfs_server::set_kernel_obj_count(|| (crate::syscall::epoll_live(), memfs_server::anon_live())); // /proc/kobjcount
     vfs_server::set_kobj_extra(|w| { // /proc/kobjcount: USB and GPU objects
         let _ = write!(w, "usb_dev {}\n", usb::device_count());
@@ -445,9 +489,13 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     });
     vfs_server::set_char_autoload(Some(crate::kmod::autoload::char_hook)); // open of an unclaimed char node (lane fsautoload)
     #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
-    vfs_server::set_proc_sd(drivers::sdhci::proc_text); // /proc/leandros_sd
+    {
+        vfs_server::set_proc_sd(drivers::sdhci::proc_text); // /proc/leandros_sd
+        sysfs_server::mmc::set_source(|| drivers::sdhci::card_regs().map(|(cid, csd, rca)| sysfs_server::mmc::Card { place: drivers::sdhci::sys_parent(), cid, csd, rca }));
+    }
     vfs_server::set_proc_klog_ram(crate::klog::ram_only); // /proc/klog_ram (klogpersist gate)
     vfs_server::set_proc_klog(|f| crate::klog::tail_chunks(256 << 10, f)); // /proc/klog (dmesg; boards with no ESP)
+    vfs_server::klog_cmdline(crate::boot_cmdline().unwrap_or("")); // kernel.dmesg_restrict
     {
         // Wedge diagnostics: on by default on the Pi 5 (wedge=0 turns them
         // off), opt-in (wedge=1) elsewhere.
@@ -603,6 +651,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     crate::pm::init(); // /sys/power, /sys/class/rtc, pm.s3 knobs (inert by default); replaces lappower's ops table with a delegating one
     net_server::netctl::init(crate::boot_cmdline().unwrap_or("")); // /dev/netctl
     net_server::tundev::init(); // /dev/net/tun
+    crate::kmsg::init(); // /dev/kmsg, /proc/kmsg
     // Block devices are initialized, but f2fs disk mounting is deferred to userspace init.
 
     // ── Userspace Init ───────────────────────────────────────────────────────

@@ -218,6 +218,9 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     # seccomptest: prctl/seccomp(2) behaviour (lane seccore).
     echo "[userland] Building seccomptest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/seccomptest" userland/seccomptest/seccomptest.c
+    # landlocktest: Landlock ABI 1 (cases only with landlock=on).
+    echo "[userland] Building landlocktest..."
+    "$CCT" -O2 -s -Wall -o "${OUT}/landlocktest" userland/landlocktest/landlocktest.c
     # execdev: ET_EXEC whose segments sit at the QEMU virt GIC/UART addresses (lane execfault).
     echo "[userland] Building execdev (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/execdev" userland/execdev/execdev.c

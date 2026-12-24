@@ -141,6 +141,9 @@ extern "C" fn pm_unload(_: usize, buf: *mut u8, cap: usize) -> i32 {
     match e1000e::unload_quiesce() { Some(m) => copy_out(&m, buf, cap) as i32, None => 0 }
 }
 
+extern "C" fn debug_get(_: usize) -> u64 { e1000e::debug() as u64 }
+extern "C" fn debug_set(_: usize, v: u64) -> i32 { e1000e::set_debug(v != 0); 0 }
+
 static DONE: AtomicBool = AtomicBool::new(false);
 
 fn init() -> i32 {
@@ -157,6 +160,7 @@ fn init() -> i32 {
         kexec_quiesce: None, resume_check: None, unload_quiesce: Some(pm_unload),
     };
     let _ = kmod_kapi::pm::register2(&ops, 0);
+    let _ = kmod_kapi::param_register("debug", 1, debug_get, debug_set, 0);
     0
 }
 

@@ -63,6 +63,13 @@ unsafe fn guarded(d: &Dir, who: &str, own: &str, others: &str) {
     // Only the last component is judged.
     t("way_through_other_ok", try_open(bf!(160, "{}/file", dl.s()).p(), O_RDONLY), 0);
     t("dir_link_other_eacces", try_open(dl.p(), O_RDONLY), EACCES);
+    // Nor is it the last one in "name/.", also where an own link with an absolute target leads there.
+    for (k, end, w) in [("a", "/.", 0), ("b", "", EACCES)] {
+        let a = n(own, k);
+        symlink(bf!(160, "{}{}", dl.s(), end).p(), a.p());
+        t(bf!(48, "own_link_to_other_dir{}", if w == 0 { "_dot_ok" } else { "_eacces" }).s(), try_open(a.p(), O_RDONLY), w);
+        unlink(a.p());
+    }
     t("open_other_ok", try_open(f.p(), O_RDWR), 0);
     t("creat_other_eacces", try_open(f.p(), O_RDWR | O_CREAT), EACCES);
     t("creat_excl_other_eexist", try_open(f.p(), O_RDWR | O_CREAT | O_EXCL), EEXIST);

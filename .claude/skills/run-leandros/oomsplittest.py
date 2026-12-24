@@ -20,12 +20,13 @@ def check(name, ok, info=""):
     print(("PASS " if ok else "FAIL ") + name + ("" if ok else f" {info}"))
     fails += not ok
 
-boots, bad_cmd, bad_mem = [], None, None
+boots, bad_cmd, bad_mem, no_guest = [], None, None, False
 def fake_boot(*a, **k):
     mem = os.environ.get("LEANDROS_QEMU_MEM")
     boots.append({"mem": mem, "cmdline": os.environ.get("LEANDROS_RUN_CMDLINE", ""), "cmds": []})
     return mem != bad_mem or bad_mem is None
-def fake_serial(c, timeout=0, arch=None, raw=False):
+def fake_serial(c, timeout=0, arch=None, raw=False, watch_login=False):
+    if no_guest: raise OSError("no console")
     if c.startswith("grep ") and "/proc/rqhold" in c:  # the guards that runtests reads after each command
         return {"rc": 0, "status": "ok", "secs": 0.0, "output": "# sigfast miss 0\nlink_bad 0\nkill_stale_nodes 0\nkill_pinned_reaped 0\n"}
     boots[-1]["cmds"].append(c)
@@ -70,6 +71,10 @@ try:
         rc, t, foot = run(*two)
         check(f"failed {bad_mem} boot fails the run", rc != 0 and foot == ["boots failed: 1/2; overall: FAIL"], foot)
     bad_mem = None
+    no_guest = True
+    rc, t, foot = run(*two)
+    check("boots in which no command could run fail the run", rc != 0 and boots and not any(b["cmds"] for b in boots) and foot == ["boots failed: 0/2; overall: FAIL"], foot)
+    no_guest = False
     rc, t, foot = run("--suite", "oomtest")
     check("oomtest alone", rc == 0 and len(boots) == 1 and boots[0]["mem"] == "1G" and boots[0]["cmds"] == oom and len(foot) == 1, boots)
     rc, t, foot = run("--suite", "oomtest", "/bin/sigtest")

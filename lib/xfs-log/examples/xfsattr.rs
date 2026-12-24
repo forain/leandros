@@ -245,8 +245,8 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
     }
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let bs = sb.blocksize as u64;
-    // inodes the writer refuses to load (a da-node attribute fork made by Linux) are left alone
-    let frozen: BTreeSet<u64> = targets.iter().copied().filter(|&i| matches!(attr_load(&xl, i), Err(LogError::Unsupported(_)))).collect();
+    // inodes the writer refuses to change (a btree format attribute fork made by Linux) are left alone
+    let frozen: BTreeSet<u64> = targets.iter().copied().filter(|&i| matches!(attr_check(&xl, i), Err(LogError::Unsupported(_)))).collect();
     let live: Vec<u64> = targets.iter().copied().filter(|i| !frozen.contains(i)).collect();
     for i in &frozen {
         model.get_mut(i).unwrap().clear();
@@ -395,6 +395,11 @@ fn workload(base: &str, seed: u64, cfg: &Cfg) -> Run {
                     // start a run of small sets (each its own operation)
                     bulk_left = 4 + rng.below(12) as usize;
                     bulk_ino = ino;
+                    // enough for several leaves under a node (the names are s0, s1, ..: later runs replace)
+                    if scen == "node" {
+                        bulk_left += 250;
+                        bulk_ino = busy[0];
+                    }
                     did = false;
                     touched = None;
                 }

@@ -9,11 +9,14 @@
 #![no_std]
 extern crate alloc;
 
+#[cfg(feature = "f2fs")]
 pub mod f2fs;
 pub mod devtree;
 mod dmi;
 pub mod kern;
 pub mod legacy;
+pub mod cpu;
+pub mod mmc;
 pub mod net;
 pub mod params;
 pub mod powercap;
@@ -38,7 +41,7 @@ const AREAS: &[(u32, &[&str])] = &[
     (vfs_server::sysfs_ev::DRM, &["class/drm", "devices", "dev/char"]),
     (vfs_server::sysfs_ev::V4L, &["class/video4linux", "class/media", "dev/char"]),
     (vfs_server::sysfs_ev::CLASS, &["class/power_supply", "class/backlight", "class/rtc", "class/leds", "power"]),
-    (vfs_server::sysfs_ev::CPU, &["devices/system/cpu", "devices/cpu"]),
+    (vfs_server::sysfs_ev::CPU, &["devices/cpu"]),
     (vfs_server::sysfs_ev::ACPI, &["firmware/acpi/tables"]),
     (vfs_server::sysfs_ev::MODULE, &["module"]),
     (vfs_server::sysfs_ev::F2FS, &["fs/f2fs"]),
@@ -83,9 +86,12 @@ pub fn mount(rpi5: bool) -> isize {
     fs.set_waker(|ino| sched::wake_poll_key_soon(sched::poll_key(sched::poll_class::SYSFS, ino as u32)));
     tree::build(&fs, rpi5);
     kern::build(&fs);
+    #[cfg(feature = "f2fs")]
     f2fs::build(&fs);
     dmi::build(&fs);
     usb::build(&fs);
+    mmc::build(&fs);
+    cpu::build(&fs);
     net::build(&fs);
     vt::build(&fs);
     let Some(p) = port::create(0) else { vfs_server::mnt::sb_put(sb); return -12 };

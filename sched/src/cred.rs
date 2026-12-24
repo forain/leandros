@@ -367,7 +367,6 @@ fn leader_rlimit(rq: &runqueue::RunQueue, tgid: Pid, res: usize) -> u64 {
 /// Linux: ESRCH if nothing matched, else the last error, else 0.
 pub fn set_nice_checked(matches: impl Fn(&Task) -> bool, nice: i8) -> isize {
     let nice = nice.clamp(-20, 19);
-    let weight = task::nice_to_weight(nice);
     let mut rq = RUN_QUEUE.lock();
     let c = match caller(&rq) { Some(c) => c, None => return ESRCH };
     let rlim_nice = leader_rlimit(&rq, c.tgid, task::RLIMIT_NICE);
@@ -384,36 +383,63 @@ pub fn set_nice_checked(matches: impl Fn(&Task) -> bool, nice: i8) -> isize {
         if lowering && !can_nice { err = EACCES; continue; }
         if let Some(t) = rq.get_mut(i) {
             t.priority = nice;
-            t.weight   = weight;
+            t.weight   = t.sched.weight(nice);
         }
         rq.place_home(i);
     }
     err
 }
 
-/// sched_setscheduler(2) / sched_setparam(2) (`policy == None`) admission.
-/// Nothing is stored — every task runs under the fair class — but the answer
-/// is Linux's: EINVAL for a bad policy/priority pair, ESRCH for a missing
-/// target, EPERM for a target with another owner, and EPERM for a real-time
-/// request beyond the target's RLIMIT_RTPRIO (0 by default) unless root.
-pub fn sched_policy_check(pid: Pid, policy: Option<u32>, prio: i32) -> isize {
-    const SCHED_OTHER: u32 = 0; const SCHED_FIFO: u32 = 1; const SCHED_RR: u32 = 2;
-    const SCHED_BATCH: u32 = 3; const SCHED_IDLE: u32 = 5;
-    let rt = match policy {
-        Some(SCHED_FIFO) | Some(SCHED_RR) => true,
-        Some(SCHED_OTHER) | Some(SCHED_BATCH) | Some(SCHED_IDLE) | None => false,
-        Some(_) => return EINVAL,
-    };
-    if rt { if !(1..=99).contains(&prio) { return EINVAL; } }
-    else if prio != 0 { return EINVAL; }
-    let rq = RUN_QUEUE.lock();
+/// What sched_setscheduler(2), sched_setparam(2) and sched_setattr(2) ask for. None: as it is.
+#[derive(Clone, Copy)]
+pub struct SchedReq { pub policy: Option<u32>, pub prio: Option<i32>, pub nice: Option<i8>, pub reset: Option<bool> }
+
+/// Give thread `pid` (0 = the caller) a policy (`rt`). Linux's answers: EINVAL for a bad policy or a priority that does not go
+/// with it, ESRCH for a missing target, and without CAP_SYS_NICE EPERM for a target of another owner, a real-time priority
+/// beyond the target's RLIMIT_RTPRIO (0 by default) that it does not have yet, a lower nice value or an end of SCHED_IDLE
+/// beyond RLIMIT_NICE, and for taking SCHED_RESET_ON_FORK away.
+pub fn sched_set(pid: Pid, r: SchedReq) -> isize {
+    use crate::rt::{Policy, SCHED_BATCH, SCHED_FIFO, SCHED_IDLE, SCHED_OTHER, SCHED_RR};
+    let mut rq = RUN_QUEUE.lock();
     let c = match caller(&rq) { Some(c) => c, None => return ESRCH };
     let pid = if pid == 0 { current_pid() } else { pid };
-    let t = match rq.find_pid(pid) { Some(t) => t, None => return ESRCH };
-    if host_cap(&c, 23) { return 0; }
-    if !same_owner(&c, t) { return EPERM; }
-    if rt && (prio as u64) > leader_rlimit(&rq, t.tgid, task::RLIMIT_RTPRIO) { return EPERM; }
+    // Linux looks at the numbers first, but a policy that is kept has to be known for that.
+    let bad = |policy: u8, prio: i32| !matches!(policy, SCHED_OTHER | SCHED_FIFO | SCHED_RR | SCHED_BATCH | SCHED_IDLE)
+        || if matches!(policy, SCHED_FIFO | SCHED_RR) { !(1..=99).contains(&prio) } else { prio != 0 };
+    if let (Some(p), Some(prio)) = (r.policy, r.prio) { if p > 255 || bad(p as u8, prio) { return EINVAL; } }
+    let Some(i) = rq.find_pid_idx(pid) else { return ESRCH };
+    let Some(t) = rq.get(i) else { return ESRCH };
+    let (old, old_nice) = (t.sched, t.priority);
+    let policy = match r.policy { Some(p) if p > 255 => return EINVAL, Some(p) => p as u8, None => old.policy };
+    let prio = r.prio.unwrap_or(old.prio as i32);
+    if bad(policy, prio) { return EINVAL; }
+    let new = Policy { policy, prio: prio as u8, reset: r.reset.unwrap_or(old.reset) };
+    // A nice value belongs to OTHER and BATCH.
+    let nice = r.nice.filter(|_| matches!(policy, SCHED_OTHER | SCHED_BATCH)).map_or(old_nice, |n| n.clamp(-20, 19));
+    if !host_cap(&c, 23) {
+        if !same_owner(&c, t) { return EPERM; }
+        let can_nice = |n: i8| (20 - n as i64) as u64 <= leader_rlimit(&rq, t.tgid, task::RLIMIT_NICE);
+        if nice < old_nice && !can_nice(nice) { return EPERM; }
+        if new.is_rt() {
+            let lim = leader_rlimit(&rq, t.tgid, task::RLIMIT_RTPRIO);
+            if policy != old.policy && lim == 0 || new.prio > old.prio && new.prio as u64 > lim { return EPERM; }
+        }
+        if old.policy == SCHED_IDLE && policy != SCHED_IDLE && !can_nice(old_nice) { return EPERM; }
+        if old.reset && !new.reset { return EPERM; }
+    }
+    if let Some(t) = rq.get_mut(i) {
+        t.sched = new;
+        t.priority = nice;
+        t.weight = new.weight(nice);
+    }
+    rq.repolicy(i);
     0
+}
+
+/// Policy and nice value of thread `pid` (0 = the caller).
+pub fn sched_get(pid: Pid) -> Option<(crate::rt::Policy, i8)> {
+    let pid = if pid == 0 { current_pid() } else { pid };
+    RUN_QUEUE.lock().find_pid(pid).map(|t| (t.sched, t.priority))
 }
 
 /// sched_setaffinity(2) admission: the target must exist and share our owner.
@@ -567,11 +593,11 @@ fn ptrace_gate(rq: &runqueue::RunQueue, c: &task::Task, t: &task::Task, ids_ok: 
 /// The capability rule (Linux `cap_ptrace_access_check`): who looks into `t` gets at everything `t` may do. So `c` is in the
 /// same user namespace and `t`'s permitted capabilities are among `caps`, or it has CAP_SYS_PTRACE in `t`'s user namespace.
 /// Equal ids are not enough: a process inside a namespace has the ids of its user outside.
-fn caps_within(caps: u64, c: &task::Task, t: &task::Task) -> bool {
+pub(crate) fn caps_within(caps: u64, c: &task::Task, t: &task::Task) -> bool {
     (c.userns.id() == t.userns.id() && t.caps[1] & !caps == 0) || ptrace_cap(c, t.userns.id())
 }
 
-/// How a process looks into another one (Linux PTRACE_MODE_*). READ and ATTACH differ for Yama only, which is not here.
+/// How a process looks into another one (Linux PTRACE_MODE_*). ATTACH asks Yama too, once ptrace(2) is there (`ptrace::scope_allows`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PtraceMode {
     /// Files of /proc: the filesystem ids and the effective capabilities.
@@ -588,6 +614,8 @@ pub enum PtraceMode {
 /// - The target is dumpable: it hasn't changed ids or executed a set-ID or unreadable image since its last ordinary exec.
 ///   Or the caller has CAP_SYS_PTRACE in the user namespace the image belongs to.
 /// - `caps_within`.
+/// - Landlock: a confined caller only looks into who is confined at least as much.
+/// - To attach, or to take something out: the Yama scope.
 pub(crate) fn may_access(rq: &runqueue::RunQueue, c: &task::Task, t: &task::Task, mode: PtraceMode) -> bool {
     if t.tgid == c.tgid { return true; }
     let (u, g, caps) = match mode {
@@ -595,7 +623,8 @@ pub(crate) fn may_access(rq: &runqueue::RunQueue, c: &task::Task, t: &task::Task
         PtraceMode::ReadReal | PtraceMode::AttachReal => (c.uid, c.gid, c.caps[1]),
     };
     let ids_ok = t.uid == u && t.euid == u && t.suid == u && t.gid == g && t.egid == g && t.sgid == g;
-    ptrace_gate(rq, c, t, ids_ok) && caps_within(caps, c, t)
+    ptrace_gate(rq, c, t, ids_ok) && caps_within(caps, c, t) && crate::landlock::covers(&c.landlock, &t.landlock)
+        && (matches!(mode, PtraceMode::ReadFs | PtraceMode::ReadReal) || crate::ptrace::scope_allows(rq, c, t))
 }
 
 /// Linux `ptrace_may_access`: may `caller` look into `target` (both thread ids)? 0, -EPERM, or -ESRCH for a target that is gone.

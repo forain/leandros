@@ -437,6 +437,8 @@ pub struct MadtCpu {
     /// only meaningful with `enabled` clear): the processor may be hot-added
     /// later. Never started by this kernel.
     pub online_capable: bool,
+    /// ACPI processor UID: what the PPTT calls the processor.
+    pub uid: u32,
 }
 
 /// Processor Local APIC (8-bit APIC ID).
@@ -495,15 +497,15 @@ pub unsafe fn for_each_madt_cpu(rsdp_phys: u64, hhdm_offset: u64, f: &mut dyn Fn
         match kind {
             MADT_LAPIC if elen >= 8 => {
                 let flags = read_u32(e.add(4));
-                f(MadtCpu { kind, id: *e.add(3) as u64, enabled: flags & 1 != 0, online_capable: flags & 2 != 0 });
+                f(MadtCpu { kind, id: *e.add(3) as u64, enabled: flags & 1 != 0, online_capable: flags & 2 != 0, uid: *e.add(2) as u32 });
             }
             MADT_X2APIC if elen >= 16 => {
                 let flags = read_u32(e.add(8));
-                f(MadtCpu { kind, id: read_u32(e.add(4)) as u64, enabled: flags & 1 != 0, online_capable: flags & 2 != 0 });
+                f(MadtCpu { kind, id: read_u32(e.add(4)) as u64, enabled: flags & 1 != 0, online_capable: flags & 2 != 0, uid: read_u32(e.add(12)) });
             }
             MADT_GICC if elen >= 76 => {
                 let flags = read_u32(e.add(12));
-                f(MadtCpu { kind, id: read_u64(e.add(68)), enabled: flags & 1 != 0, online_capable: flags & 8 != 0 });
+                f(MadtCpu { kind, id: read_u64(e.add(68)), enabled: flags & 1 != 0, online_capable: flags & 8 != 0, uid: read_u32(e.add(8)) });
             }
             _ => {}
         }

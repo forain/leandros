@@ -261,6 +261,10 @@ differs; `Serve` then looks and checks again, up to 1000 times and not after a f
 sends for a caller it checked (an overlay whose upper layer is a VFS path) carries the comparison in the message (`serve::put_seen`);
 the receiver compares and answers EAGAIN, the sender looks again.
 
+An access ACL set by somebody outside the file's group takes the set-gid bit. Since the comparison holds, `Serve` decides that before
+the call and the filesystem drops the bit in the hold that sets the ACL (`sa::ACL_SGID`, `SetAttr::acl_drops`). A filesystem that does
+not know the flag (an overlay whose upper layer is a VFS path, an older module) still gets a second, compared `setattr`.
+
 Where the comparison is not in the same hold as the change:
 
 * FUSE: the server gets the plain change. An overlay whose upper layer is a FUSE mount is the same.

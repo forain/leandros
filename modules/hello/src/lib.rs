@@ -4,6 +4,7 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use kmod_rt::{kinfo, kerr};
 
 kmod_rt::module! { name: "hello", init: init, exit: exit, of: ["leandros,test"] }
@@ -15,6 +16,11 @@ fn exit() {
 extern "C" {
     fn kapi_spin_held_count() -> u32;
 }
+
+/// `/sys/module/hello/parameters/level`: a setting that can be changed at any moment; 7 is refused.
+static LEVEL: AtomicU64 = AtomicU64::new(1);
+extern "C" fn level_get(_: usize) -> u64 { LEVEL.load(Ordering::Relaxed) }
+extern "C" fn level_set(_: usize, v: u64) -> i32 { if v == 7 { return -16; } LEVEL.store(v, Ordering::Relaxed); 0 }
 
 static LOCK: spin::Mutex<u32> = spin::Mutex::new(0);
 static WQ_RAN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -60,5 +66,9 @@ fn init() -> i32 {
         kerr!("spin hook did not account the lock");
         return -5;
     }
+    let name = b"level";
+    // SAFETY: the name is valid for the call; both functions stay while the module is loaded.
+    let r = unsafe { kmod_rt::kmod_abi::sys::kapi_param_register(kmod_rt::owner(), name.as_ptr(), name.len(), 9, level_get, level_set, 0) };
+    if r != 0 { kerr!("param_register {}", r); return r; }
     nv_group()
 }

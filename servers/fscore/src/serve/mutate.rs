@@ -84,7 +84,7 @@ impl Serve {
         let pf: &[u8] = if cut == 0 { b"/" } else { &t[..cut] };
         let mut chain = Vec::new();
         let mut dir = Vec::new();
-        let p = self.walk_inner(host, self.rl(pf), pf, true, c, cx, want_chain.then_some(&mut chain), if creating { None } else { Some(&mut dir) })?;
+        let p = self.walk_for(host, self.rl(pf), pf, true, c, cx, want_chain.then_some(&mut chain), if creating { None } else { Some(&mut dir) }, true)?;
         if !p.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
         Ok(Pw { p, name: name.to_vec(), chain, trailing, dir }) // bounded: name_max above
     }
@@ -294,8 +294,15 @@ impl Serve {
         Ok(0)
     }
 
-    /// After an access ACL was set by `c`: set-gid goes unless the caller is in the file's group or has CAP_FSETID over it (Linux
-    /// `posix_acl_update_mode`; whether the group may execute does not matter). The mode is read again: the ACL just changed it.
+    /// The mode an inode with `at` keeps when `c` sets its access ACL: set-gid goes unless the caller is in the file's group or has
+    /// CAP_FSETID over it (Linux `posix_acl_update_mode`; whether the group may execute does not matter).
+    fn acl_mode(&self, at: &Attr, c: &xattr::Cred) -> u32 {
+        let cur = at.mode & 0o7777;
+        if self.noperm { return cur; }
+        xattr::chmod_filter_mode_c(c, &xattr::FileMeta { mode: at.mode as u16, uid: at.uid, gid: at.gid }, cur)
+    }
+    /// After an access ACL was set by `c`: the same for a filesystem that does not do it with the ACL (`sa::ACL_SGID`: an overlay
+    /// over a path, an older module); for the others there is nothing left to do. The mode is read again: the ACL just changed it.
     /// A remote filesystem's server decides that itself.
     fn acl_drop_sgid(&self, n: &Node, c: &xattr::Cred, cx: &Cx) -> R<()> {
         if self.info.features.has(FsFeatures::REMOTE) || self.noperm { return Ok(()); }
@@ -305,7 +312,7 @@ impl Serve {
             // Given away since: a chown has its own rule for the bit, and the caller has no say any more.
             if at.uid != n.v.attr.uid { return Ok(()); }
             let cur = at.mode & 0o7777;
-            let mode = xattr::chmod_filter_mode_c(c, &xattr::FileMeta { mode: at.mode as u16, uid: at.uid, gid: at.gid }, cur);
+            let mode = self.acl_mode(&at, c);
             if mode == cur { return Ok(()); }
             // (as the caller: who may set the ACL may change the mode, and `CX_KILLPRIV` keeps set-gid without group execute)
             match self.fs.setattr(Ino(n.ino), &SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }.if_same(&at), cx) {
@@ -456,7 +463,7 @@ impl Serve {
                         if tmpf.is_none() && n.v.attr.nlink == 0 { return Err(Wr::E(ENOENT)); }
                         n
                     }
-                    None => self.walk(host, self.rl(of), of, false, c, cx)?,
+                    None => self.walk_for(host, self.rl(of), of, false, c, cx, None, None, true)?,
                 };
                 if src.v.attr.is_dir() { return Err(Wr::E(EPERM)); }
                 let Pw { p, name, trailing, .. } = self.parent_walk(host, nf, c, cx, true)?;
@@ -521,6 +528,7 @@ impl Serve {
                 });
                 r?;
                 self.files_deleted(full);
+                if !rmdir && self.text_runs(&child) { self.text_moved(full, None, false); }
                 Ok(0)
             })(),
             VFS_RENAME => (|| {
@@ -543,6 +551,10 @@ impl Serve {
                     Err(e) if e == ENOENT => None,
                     Err(e) => return Err(e.into()),
                 };
+                if host.watched() {
+                    let id = |n: &Node| (n.ino, n.v.attr.kind());
+                    if !host.renames(id(&src), dst.as_ref().map(id)) { return Err(Wr::E(Errno(4100))); }
+                }
                 self.dir_wx(c, op)?;
                 self.dir_wx(c, np)?;
                 let sdir = src.v.attr.is_dir();
@@ -593,6 +605,10 @@ impl Serve {
                 if let Some(d) = &dst { self.drop_inode(d.ino); }
                 r?;
                 if !ex && dst.is_some() { self.files_deleted(nf); }
+                if !ex && dst.as_ref().map_or(false, |d| self.text_runs(d)) { self.text_moved(nf, None, false); }
+                if sdir || self.text_runs(&src) || (ex && dst.as_ref().map_or(false, |d| d.v.attr.is_dir() || self.text_runs(d))) {
+                    self.text_moved(of, Some(nf), ex);
+                }
                 self.files_renamed(of, nf, ex, sdir || (ex && dst.as_ref().map_or(false, |d| d.v.attr.is_dir())));
                 // Descriptors of devices are not files of this table.
                 let other = dst.as_ref().filter(|_| ex);
@@ -673,6 +689,8 @@ impl Serve {
                     }
                     let _pin = self.pin(&n)?;
                     if ns == XattrNs::Security { self.nocap.forget(n.ino); }
+                    let mut now = now;
+                    if idx == xattr::IDX_ACL_ACCESS && now.mask & sa::IF_SAME != 0 && self.acl_mode(&n.v.attr, c) != n.v.attr.mode & 0o7777 { now.mask |= sa::ACL_SGID; }
                     let r = self.fs.xattr_change(Ino(n.ino), ns, name, Some(&val), a(4) as u32, &now);
                     if ns == XattrNs::Security { self.nocap.forget(n.ino); }
                     if r.is_ok() && idx == xattr::IDX_ACL_ACCESS { self.acl_drop_sgid(&n, c, cx) } else { r }
@@ -726,7 +744,7 @@ impl Serve {
     /// `linkat` of that descriptor (AT_EMPTY_PATH or /proc/self/fd/N) names it (`VFS_LINK` above). With O_EXCL the path ends
     /// in [`TMPFILE_EXCL`] and `linkat` is ENOENT.
     pub(super) fn open_tmpfile(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx) -> Message {
-        let r = self.tmpfile_in(|| self.walk(host, self.rl(full), full, true, c, cx), full.to_vec(), arg(msg, 1), arg(msg, 2) as u32, c, cx); // bounded: PATH_MAX
+        let r = self.tmpfile_in(|| self.walk_for(host, self.rl(full), full, true, c, cx, None, None, true), full.to_vec(), arg(msg, 1), arg(msg, 2) as u32, c, cx); // bounded: PATH_MAX
         match r { Ok(v) => reply(v), Err(w) => self.wr(host, w) }
     }
     /// The same in the directory `dir`, which is called `path`.
@@ -770,7 +788,7 @@ impl Serve {
                 if let Ok(l) = self.lookup_child(host, p.ino, &name, cx) {
                     if l.v.attr.kind() == S_IFLNK {
                         let mut t = Vec::new();
-                        self.fs.readlink(Ino(l.ino), &mut t)?;
+                        self.link_target(l.ino, &mut t)?;
                         if t.first() == Some(&b'/') { host.redirect(&normalize(full), &t); return Err(Wr::Redirect); }
                         let mut nf = full[..full.len() - name.len()].to_vec();
                         nf.extend_from_slice(&t);
@@ -824,6 +842,14 @@ impl Serve {
             if let Some(v) = self.renamed(&f.path, old, new) { f.path = v; }
             else if exchange { if let Some(v) = self.renamed(&f.path, new, old) { f.path = v; } }
         });
+    }
+
+    /// Is `n` a running program?
+    fn text_runs(&self, n: &Node) -> bool { crate::textbusy::busy(self.text_key_of(n.ino, n.v.attr.gen)) }
+    fn text_moved(&self, old: &[u8], new: Option<&[u8]>, exchange: bool) {
+        let Some(f) = crate::textbusy::MOVED.get() else { return };
+        let (old, new) = (normalize(old), new.map(normalize));
+        f(&old, new.as_deref(), exchange);
     }
 
     /// `path` was removed: descriptors opened by it read as `<path> (deleted)`.

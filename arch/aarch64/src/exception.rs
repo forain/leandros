@@ -458,7 +458,7 @@ unsafe extern "C" fn exc_el1_sync_handler(esr: u64, elr: u64, frame: *mut u64) {
         // would have been. `exit_group(1)` reported it as a clean exit with
         // code 1, which no WIFSIGNALED consumer can tell from a program that
         // chose to return 1.
-        sched::exit_group_signal(SIGSEGV);
+        sched::exit_group_signal_in_kernel(SIGSEGV);
     }
     // An instruction abort at EL1 (EC 0x21) on a user address: the kernel
     // branched into user memory, which PXN (set on every EL0 page) refuses.
@@ -468,7 +468,7 @@ unsafe extern "C" fn exc_el1_sync_handler(esr: u64, elr: u64, frame: *mut u64) {
     serial_print_str("[EXC] killing PID=");
     print_number(sched::current_pid());
     serial_print_str(" (kernel instruction fetch from user memory, PXN)\n");
-    sched::exit_group_signal(SIGSEGV)
+    sched::exit_group_signal_in_kernel(SIGSEGV)
 }
 
 /// End this kernel as a panic does (kernel/src/main.rs `kernel_fatal`): the other CPUs stop, `report` prints `ctx`, the log is
@@ -559,6 +559,9 @@ unsafe extern "C" fn exc_el0_sync_handler(esr: u64, elr: u64, frame: *mut UserFr
                 return; // page mapped — resume EL0 and retry the faulting access
             }
         }
+
+        // The end of a debugger's single step.
+        if ec == 0x32 && sched::ptrace::step_trap(frame as usize) { return; }
 
         // The task may have a handler for this fault. If so, queue the
         // signal with its `siginfo_t` (SEGV_MAPERR/ACCERR, si_addr) and

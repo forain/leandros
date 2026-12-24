@@ -173,7 +173,7 @@ fn opts(mut b: &[u8]) -> Vec<(u16, &[u8])> {
 /// hardware type 1) of the first NIC by name that has a MAC, stored so userland can persist it.
 pub(crate) fn client_duid() -> Vec<u8> {
     let (b, n) = sched::ns::dhcp6_duid();
-    if n != 0 { return b[..n].to_vec(); }
+    if n != 0 { return b[..n].to_vec(); } // bounded: the stored DUID
     let mut best: Option<(alloc::string::String, [u8; 6])> = None;
     for nif in netdev::iter() {
         let Some(m) = nif.mac() else { continue };
@@ -186,7 +186,7 @@ pub(crate) fn client_duid() -> Vec<u8> {
     d.extend_from_slice(&m);
     sched::ns::dhcp6_duid_default(&d);
     let (b, n) = sched::ns::dhcp6_duid();
-    b[..n].to_vec()
+    b[..n].to_vec() // bounded: the stored DUID
 }
 
 fn build(msg: u8, d: &D6, duid: &[u8], iaid: u32, now: u64) -> Vec<u8> {
@@ -199,7 +199,7 @@ fn build(msg: u8, d: &D6, duid: &[u8], iaid: u32, now: u64) -> Vec<u8> {
         ia.extend_from_slice(&[0u8; 8]);
         if matches!(msg, 3 | 5 | 6) {
             for &(a, pref, valid) in &d.offer {
-                let mut ad = a.to_vec();
+                let mut ad = a.to_vec(); // bounded: an address
                 ad.extend_from_slice(&pref.to_be_bytes());
                 ad.extend_from_slice(&valid.to_be_bytes());
                 opt(&mut ia, 5, &ad);
@@ -233,7 +233,7 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
     {
         let sock = s.socket_set.get_mut::<udp::Socket>(h);
         let mut b = [0u8; 1500];
-        while sock.can_recv() { match sock.recv_slice(&mut b) { Ok((n, _)) => dgrams.push(b[..n].to_vec()), Err(_) => break } }
+        while sock.can_recv() { match sock.recv_slice(&mut b) { Ok((n, _)) => if let (Some(p), true) = (crate::try_copy(&b[..n]), dgrams.try_reserve(1).is_ok()) { dgrams.push(p); }, Err(_) => break } }
     }
     let iaid = nif.id as u32 + 2;
     let mut dns_changed = false;
@@ -263,7 +263,7 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
                 (SOLICIT, 2) if !status_bad => {
                     let Some((_, sid)) = o.iter().find(|x| x.0 == 2) else { return };
                     if ia_addrs.is_empty() { return; }
-                    d.server = sid.to_vec();
+                    d.server = sid.to_vec(); // bounded: one datagram
                     d.offer = ia_addrs.clone();
                     d.st = REQUEST;
                     d.tries = 0;
@@ -280,7 +280,7 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
                 (INFO_SENT, 7) | (REQUEST, 7) | (SOLICIT, 7) | (RENEW, 7) | (REBIND, 7) => {
                     d.replies += 1;
                     if status_bad { d.refused(now); return; }
-                    if let Some((_, sid)) = o.iter().find(|x| x.0 == 2) { d.server = sid.to_vec(); }
+                    if let Some((_, sid)) = o.iter().find(|x| x.0 == 2) { d.server = sid.to_vec(); } // bounded: one datagram
                     for x in &o {
                         if x.0 == 23 {
                             d.dns = x.1.chunks_exact(16).map(|c| <[u8; 16]>::try_from(c).unwrap())

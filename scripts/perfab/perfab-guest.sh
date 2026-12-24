@@ -4,7 +4,7 @@
 # {"rep":N,"os":"<os>","case":"<case>",...}, the format scripts/ec2bench/aggregate.py reads.
 #
 #   sh perfab-guest.sh <os> <rep> <ec2bench-binary> <nvme-device|-> [group...]
-#   groups: micro (syscall..stream), net (loopback tcp/udp), vnet (to servers on the host, over virtio-net), blk (raw NVMe scratch), fs (file systems: f2fs rw, xfs ro, tmpfs); default: micro net blk
+#   groups: micro (syscall..stream), net (loopback tcp/udp), vnet (to servers on the host, over virtio-net), blk (raw NVMe scratch), fs (file systems: f2fs rw, xfs ro, tmpfs), fuse (a passthrough FUSE file system over tmpfs), fsc (copies on a writable xfs); default: micro net blk
 # Env: VNETPORT (first of the three server ports on the host, set by perfab.sh) FSROWS (space separated fs rows, default all; `[ -z FSROWS ]` also skips the create/write rows when set) IDLE_SOCKS (idle lo UDP sockets held during the net group, default 0) CASES (space separated case names to run, default all) NETSECS (5) DISKSECS (5) MICROSECS (1) PORTBASE (derived from rep) PERFAB_DISK_MIB (size guard, 0 = none) FSSECS (2: seconds of each timed fs row)
 OS="$1"; REP="$2"; B="$3"; DEV="$4"; shift 4
 GROUPS_="${*:-micro net blk}"
@@ -142,6 +142,27 @@ for g in $GROUPS_; do
             for c in pwrite4k fstat_hot open_close1 stat_hot1; do run1 fs_overlay "$B" fs $c /pfb-ovl/m "$fsecs"; done
             umount /pfb-ovl/m; rm -rf /pfb-ovl
         else echo "perfab-guest: overlay setup failed, overlay rows skipped" >&2; fi
+        ;;
+    fuse)
+        # passfs hands every request on to a tmpfs, so the time is FUSE's. No cold rows: there is no disk below.
+        mkdir -p /mnt/pfb-fback /mnt/pfb-fuse
+        if mount -t tmpfs pfbfuse /mnt/pfb-fback 2>/dev/null && "$B" fsmkdata /mnt/pfb-fback >/dev/null 2>&1; then
+            "$HERE_/pfb-passfs" /mnt/pfb-fback /mnt/pfb-fuse & pf=$!
+            for try in 1 2 3 4 5 6 7 8 9 10; do [ -d /mnt/pfb-fuse/pfb ] && break; sleep 0.5; done
+            if [ -d /mnt/pfb-fuse/pfb ]; then
+                for c in stat_hot1 stat_hot4 stat_missing open_close1 open_close4 getdents seqread_cached randread_cached mmap_cached exec \
+                    create_unlink1 create_unlink4 write_fsync untar untar_tar copy copy_cfr; do run1 fs_fuse "$B" fs $c /mnt/pfb-fuse "$fsecs"; done
+                umount /mnt/pfb-fuse
+            else echo "perfab-guest: passfs did not mount, fuse rows skipped" >&2; fi
+            kill $pf 2>/dev/null; wait $pf 2>/dev/null
+        else echo "perfab-guest: fuse setup failed, fuse rows skipped" >&2; fi
+        umount /mnt/pfb-fback 2>/dev/null
+        ;;
+    fsc)
+        # A row that a file system cannot do yet has its errno instead of a number (LeandrOS writes no file data to xfs so far).
+        if fsmount xfs "" /mnt/pfb-xfs; then
+            for c in copy copy_cfr reflink; do run1 fs_xfs "$B" fs $c /mnt/pfb-xfs "$fsecs"; done; umount /mnt/pfb-xfs
+        else echo "perfab-guest: xfs mount failed, copy rows skipped" >&2; fi
         ;;
     *) echo "perfab-guest: unknown group $g" >&2 ;;
     esac

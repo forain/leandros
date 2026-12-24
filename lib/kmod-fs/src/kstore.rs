@@ -16,8 +16,11 @@ impl ModKStore {
     pub const fn new(ops: &'static KStoreOps) -> Self { ModKStore { ops } }
     /// The kernel's table has `shrink_seq`, `set_size_if` and `note_grown_if`.
     fn has_shrink(&self) -> bool { self.ops.size as usize >= core::mem::offset_of!(KStoreOps, note_grown_if) + 8 }
+    fn has_dirty_run(&self) -> bool { self.ops.size as usize >= core::mem::offset_of!(KStoreOps, dirty_run) + 8 }
     /// The kernel's table has `wb_epoch` and `take_dirty_from`.
     fn has_scan(&self) -> bool { self.ops.size as usize >= core::mem::offset_of!(KStoreOps, take_dirty_from) + 8 }
+    /// The kernel's table has `copy_raw_nofault`.
+    fn has_nofault(&self) -> bool { self.ops.size as usize >= core::mem::offset_of!(KStoreOps, copy_raw_nofault) + 8 }
     /// The file is mapped somewhere (true when the kernel cannot say).
     pub fn is_mapped(&self, key: u64) -> bool {
         (self.ops.size as usize) < core::mem::offset_of!(KStoreOps, users) + 8 || (self.ops.users)(key) != 0
@@ -83,6 +86,12 @@ impl PageStore for ModKStore {
         true
     }
     fn update_cached(&self, key: u64, pos: u64, src: &[u8]) { (self.ops.update_cached)(key, pos, src.as_ptr(), src.len()) }
+    fn dirty_filled(&self, key: u64, pg: u64, token: u32) -> Option<bool> {
+        if self.has_dirty_run() { Some((self.ops.dirty_run)(key, pg, 1, token) == 1) } else { None }
+    }
+    fn dirty_run(&self, key: u64, pg: u64, n: usize, token: u32) -> usize {
+        if self.has_dirty_run() { (self.ops.dirty_run)(key, pg, n, token) } else { 0 }
+    }
     fn mark_dirty(&self, key: u64, pg: u64, phys: usize) -> bool { (self.ops.mark_dirty)(key, pg, phys) != 0 }
     fn take_dirty(&self, lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<WbPage>) {
         let mut b = [WbPage::EMPTY; 8];
@@ -134,6 +143,14 @@ impl PageStore for ModKStore {
     fn now_ns(&self) -> u64 { unsafe { kmod_abi::sys::kapi_monotonic_ns() }.max(1) }
     fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize { (self.ops.copy_raw)(dst, src, len) }
     fn copy_from(&self, dst: *mut u8, src: *const u8, len: usize) -> usize { (self.ops.copy_raw)(dst, src, len) }
+    // An older kernel has no such copy: writes and reads go through a buffer then.
+    fn write_pinned(&self) -> bool { self.has_nofault() }
+    fn copy_from_nofault(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
+        if self.has_nofault() { (self.ops.copy_raw_nofault)(dst, src, len) } else { self.copy_from(dst, src, len) }
+    }
+    fn copy_to_nofault(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
+        if self.has_nofault() { (self.ops.copy_raw_nofault)(dst, src, len) } else { len }
+    }
     fn flush(&self, ptr: *mut u8, len: usize) { (self.ops.flush)(ptr, len) }
     fn critical(&self, enter: bool) { (self.ops.critical)(enter as u32) }
 }

@@ -28,6 +28,8 @@ Options:
                              heldcpu  host:heldcputest.py alone (a disk request that takes 2 s does not stop the tasks queued on that CPU)
                              blkslow  host:blkslowtest.py alone (3 s late virtio-blk request survives; page-in EIO = SIGBUS)
                              s3gs     host:s3gstest.py alone (x86_64, nosmp pm.s3=1: a program's GS base over pm_test=core and a real S3)
+                             ptrace   exectest ptrace off + host:ptracetest.py (ptrace(2): own boots with yama.ptrace_scope=0..3; refusals, strace's stops, gdb's breakpoints, steps and register writes)
+                             landlock landlocktest (off) + host:landlocktest.py (Landlock ABI 1: own boot with landlock=on, on tmpfs and on the root file system)
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
                              blkflush host:blkflushtest.py + usbflushtest.py (usb-storage FUA/fsync; virtio-blk cache=writeback + nvme VWC=1: F_FLUSH / Flush+FUA used, fsync claim survives a SIGKILL x3)
@@ -41,6 +43,7 @@ Options:
                              ext4rw   host:ext4rwtest.py alone (ext4 read-write with ext4.rw=1: file operations, 3000 names, ACL, full volume, remount, power cut; e2fsck -fn in the guest and on the host)
                              ext4ro   host:ext4rotest.py alone (read-only ext4/ext3/ext2 on volumes the guest makes with mke2fs: every file by sha256, hashed directories, xattrs/ACL, dirty log vs e2fsck, options, refusals, damage, 200x mount)
                              xfsrwmnt host:xfsrwmnt.py alone (XFS read-write mount, xfs.rw=1: gate, owned write fence, setattr, fsync reaches the log, umount leaves a clean log; xfs.rw=0 images bit-identical; xfs_repair -n + Linux loop mount of the image FILES)
+                             xfsrwdata host:xfsrwdata.py alone (XFS file data with xfs.rw_data=1, a killed VM, recovery on the disk with xfs.rw_recover=1; Linux and xfs_repair check the images)
                              xfsrecov host:xfsrecov.py alone (XFS ro mount of DIRTY logs: in-memory replay, tree vs the Linux-recovered oracle, image hashes unchanged, write fence)
                              rpi5check host:rpi5checktest.py (cargo check of the --features rpi5 kernel)
                              hdmiaud   host:hdmiaudtest.py (cargo test of drivers/hdmi-audio-tests, host only)
@@ -176,6 +179,8 @@ Exit status 0 iff every command returned 0 with a known status.
 LEANDROS_RUN_ID defaults to "runtests" (scopes driver.py's sockets/logs).
 """
 import ast
+import contextlib
+import ctypes
 import functools
 import json
 import platform
@@ -470,7 +475,8 @@ def rawline_run(c, timeout, arch):
 
 # Long suites split into parts that run as separate commands (lane slowsplit), so a merge-queue shard
 # never waits on one 20-minute suite. Every case runs exactly once across the parts of a suite
-# (sshsmoke: PHASES x --sections of sshsmoke.py; trialwatch: setup + --cases; f2fsckpt: count + cut per pattern).
+# (sshsmoke: PHASES x --sections of sshsmoke.py; trialwatch: setup + --cases; f2fsckpt: count + cut per pattern; harnesstest
+# checks it for the others).
 # The third value is the part's share of the unsplit command's recorded duration (SPLIT_SEED, below),
 # measured on aarch64 TCG (first run after the split; later runs use each part's own record).
 # privsep_count (sshsmoke) leaves the guest without sshd on some trees: its part stays the LAST ssh part.
@@ -497,6 +503,23 @@ SPLIT_PARTS = [
         ("host:f2fsckpttest.py --cpfsync --cpfail 2", 0.1),
         ("host:f2fsckpttest.py --cpseq", 0.1),
         ("host:f2fsckpttest.py --rfnid", 0.03)]),
+    # The shares of these are estimates (boots and fixed waits of the cases) until the parts have been run.
+    ("host:stoplocktest.py", [
+        ("host:stoplocktest.py --only gpu,all,cross,resetlog", 0.12),
+        ("host:stoplocktest.py --only fiq", 0.05),  # by itself: a skip of its own where there is no GICv3
+        ("host:stoplocktest.py --only panic", 0.2),
+        ("host:stoplocktest.py --only fault", 0.22),
+        ("host:stoplocktest.py --only nested", 0.21),
+        ("host:stoplocktest.py --only restart", 0.24)]),
+    ("host:espresettest.py", [
+        ("host:espresettest.py --only fault", 0.6),
+        ("host:espresettest.py --only hang", 0.6)]),
+    ("host:usbunplugtest.py", [
+        ("host:usbunplugtest.py unplug,notready,leak,hid,readers", 0.55),
+        ("host:usbunplugtest.py fastreplug,hub,emptyhot,sysfsinput", 0.5)]),
+    ("host:hostcratetest.py", [
+        ("host:hostcratetest.py --part 1/2", 0.55),
+        ("host:hostcratetest.py --part 2/2", 0.55)]),
 ]
 PARTS = {old: [c for c, _ in parts] for old, parts in SPLIT_PARTS}
 
@@ -523,6 +546,8 @@ ALONENEW = [
                 "host:blkmanytest.py",
                 "host:blkpgregtest.py",
                 "host:blkslowtest.py",
+                "host:ptracetest.py",
+                "host:landlocktest.py",
                 "host:blkzctest.py",
                 "host:droptest.py",
                 "host:ec2inittest.py",
@@ -532,8 +557,7 @@ ALONENEW = [
                 "host:kexecacpitest.py",
                 "host:kexecfdttest.py",
                 "host:kexectrybootest.py",
-                "host:stoplocktest.py",
-                "host:stoplocktest.py --only fiq",
+                *PARTS["host:stoplocktest.py"],
                 "host:cadtest.py",
                 "host:kstackguardtest.py",
                 "host:kmodflushtest.py",
@@ -572,6 +596,7 @@ ALONENEW = [
                 "host:xfsnofailtest.py",
                 "host:xfsrotest.py",
                 "host:xfsrwmnt.py",
+                "host:xfsrwdata.py",
                 "host:fatrotest.py",
                 "host:fatrwtest.py",
                 "host:fatmodtest.py",
@@ -581,7 +606,7 @@ ALONENEW = [
                 "host:v6injecttest.py",
 ]
 
-# Slow (100-950 s each; ~2850 s together): own suite for a nightly run, not in regress (lane alonesuites).
+# Slow (100-950 s each; ~3150 s together without udiskstest): own suite for a nightly run, not in regress (lane alonesuites).
 ALONENIGHT = [
                 "host:autologintest.py",
                 "host:f2fscrashtest.py",
@@ -590,10 +615,12 @@ ALONENIGHT = [
                 "host:f2fsorphantest.py",
                 "host:f2fsrfdroptest.py",
                 "host:f2fsscantest.py",
+                "host:f2fsumdltest.py",  # 6 rounds of 40 s and a boot: about 5 min, limit 15
                 "host:kexecstealtest.py",
                 "host:netroamtest.py",
                 "host:nvmeqtest.py",
                 "host:pagecache-crashtest.py",
+                "host:udiskstest.py",  # two boots, not timed yet: limit 30 min
                 "host:xfsrecov.py",
 ]
 
@@ -891,7 +918,8 @@ SUITES = {
                 "host:blkfaulttest.py",
                 # cargo test of every stand-alone host test crate, which no build compiles (host only, no boot; ~40 s cold).
                 "host:hostunittest.py",
-                "host:hostcratetest.py",
+                *PARTS["host:hostcratetest.py"],
+                "host:hostcratetest.py lib/ext4-core",
                 "host:hostcratetest.py lib/xfs-core",
                 "host:hostcratetest.py lib/xfs-log",
                 # Every loadable module builds, links against the kernel export table and validates (host only, no boot; ~30 s warm; lane i915mod).
@@ -913,9 +941,9 @@ SUITES = {
                 # overlay as a module (OVERLAY_FS=m): autoload, copy-up, EBUSY while mounted, ovltest, reload x3, race, blacklist (lane ovlmod).
                 "host:ovlmodtest.py",
                 # Console must not starve serial RX; NVMe MSI-X vectors (<30 s each; lane suitefail).
-                "host:uartgaptest.py", "host:conlosstest.py", "host:conlossnoisetest.py", "host:nvmemsixtest.py", "host:nvmedroptest.py", "host:a64itstest.py", "host:zen4boottest.py", "host:reboottest.py", "host:wdttest.py", "host:usbstalltest.py", "host:espresettest.py", "host:a64acpitest.py", "host:cmdlinetest.py", "host:kerneltagtest.py",
+                "host:uartgaptest.py", "host:conlosstest.py", "host:conlossnoisetest.py", "host:nvmemsixtest.py", "host:nvmedroptest.py", "host:a64itstest.py", "host:zen4boottest.py", "host:reboottest.py", "host:wdttest.py", "host:usbstalltest.py", *PARTS["host:espresettest.py"], "host:a64acpitest.py", "host:cmdlinetest.py", "host:kerneltagtest.py",
                 # Out-of-tree host suites that were solo-green 3x x86_64 KVM + aarch64 TCG (lane hostcov 2026-11-22): USB unplug, F2FS checkpoint, power control (~2-5 min each).
-                "host:usbunplugtest.py", "host:f2fscptest.py", "host:powerctltest.py",
+                *PARTS["host:usbunplugtest.py"], "host:f2fscptest.py", "host:powerctltest.py",
                 # Input event paths in the running VM (lane regresscov2; ~20 s total).
                 "host:evbtntest.py", "host:evclocktest.py", "host:hidkeytest.py",
                 # Root `podman run --rm alpine echo hi` (OCI masked /proc paths; lane procbind). Skips without the alpine image.
@@ -1037,7 +1065,7 @@ SUITES = {
     "procdirfd": ["/bin/procdirfdtest"],
     "pidnszap": ["/bin/nstest --zaptmo"],
     "pidnszaphost": ["host:pidnszaptest.py"],
-    "mnt": ["/bin/mnttest", "grep -q tmpfs /proc/filesystems && grep -q xfs /proc/filesystems && grep -q nodev /proc/filesystems && ! grep -q ext2 /proc/filesystems"],
+    "mnt": ["/bin/mnttest", "grep -q tmpfs /proc/filesystems && grep -q xfs /proc/filesystems && grep -q nodev /proc/filesystems && grep -qw ext2 /proc/filesystems && ! grep -qw nosuchfs /proc/filesystems"],
     # mount(8): fstab options, mount -a, /sbin/mount.<type>, exit codes; per-mount flags shown and in force. Not run yet.
     "mountopt": ["/bin/mountopt"],
     # FUSE on fscore::serve (lane fuse1): hello daemon + the counting/hostile daemon.
@@ -1116,6 +1144,8 @@ SUITES = {
     "blkslow": ["host:blkslowtest.py"],
     "s3gs": ["host:s3gstest.py"],
     "heldcpu": ["host:heldcputest.py"],
+    "ptrace": ["/bin/exectest ptrace off", "host:ptracetest.py"],
+    "landlock": ["/bin/landlocktest", "host:landlocktest.py"],
     "blksteal": ["host:blkstealtest.py"],
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
@@ -1141,6 +1171,8 @@ SUITES = {
     "ext4mod": ["host:ext4modtest.py"],
     # lane xfsw7a: read-write mount of a volume that passes the gate (setattr only), fence, umount record, xfs.rw=0 unchanged.
     "xfsrwmnt": ["host:xfsrwmnt.py"],
+    # file data (xfs.rw_data=1): fsx, copies, a full volume, many attributes; a killed VM, then recovery on the disk (xfs.rw_recover=1).
+    "xfsrwdata": ["host:xfsrwdata.py"],
     # lane xfsnofail: the rw mount's transaction mutex holds run in a nofail scope (pool of 1 MiB); chmod+fsync with order-0 blocks refused, no EIO
     "xfsnofail": ["host:xfsnofailtest.py"],
     # lane colddrop: drop_caches makes f2fs and xfs reads cold (diskstats sectors), keeps fds/mmaps/inotify intact.
@@ -1152,7 +1184,7 @@ SUITES = {
     "hdmiaud": ["host:hdmiaudtest.py"],
     # All stand-alone host test crates (drivers/*-tests, servers/*-tests, ...), hdmi-audio-tests included.
     "hostunit": ["host:hostunittest.py"],
-    "hostcrate": ["host:hostcratetest.py", "host:hostcratetest.py lib/xfs-core", "host:hostcratetest.py lib/xfs-log"],  # host tests of the crates of the system
+    "hostcrate": [*PARTS["host:hostcratetest.py"], "host:hostcratetest.py lib/ext4-core", "host:hostcratetest.py lib/xfs-core", "host:hostcratetest.py lib/xfs-log"],  # host tests of the crates of the system
     # every loadable module builds + links against the kernel export table (kapi drift guard, host only).
     "kmodbuild": ["host:kmodbuildtest.py"],
     # lane kmodsuite: private =m variant build; kmodctl load/unload of virtio_net x3, nvme (+EBUSY), iwlwifi/brcmf/ena/r8169/sdhci smoke.
@@ -1217,6 +1249,8 @@ SUITES = {
     "sysvipc": ["/bin/sysvtest"],  # System V IPC: segments, semaphores, message queues; also in regress
     # a group kill leaves no wait node on a freed stack and reaps no lock holder; kill -9 of file lock and port waiters
     "killwait": ["/bin/pthreadtest killwait"],
+    # a thread killed inside a system call gives back what the call held; switches sched.killunwind on for itself
+    "killunwind": ["/bin/pthreadtest killunwind", "/bin/fusetest killunwind", "cat /proc/leandros_killunwind"],
     "killmt": ["/bin/killmt 40 proclife", "/bin/pthreadtest killwait", "/bin/pthreadtest churn 5000", "/bin/futextest", "/bin/sigtest", "/bin/sigtest2"],  # threads killed or exec'd while siblings are inside the kernel
     "sockrace": ["/bin/sockrace"],  # a socket closed by one thread while another is inside a call on it: no other socket is touched
     "socknomem": ["/bin/sockrace -c nomem"],  # sockets closed by close, exit and the collector while the heap refuses 1 KiB and more (kmem.failinj=1, set below)
@@ -1266,7 +1300,7 @@ SUITES = {
     "virgl": ["host:virglsessiontest.py audio", "host:virglsessiontest.py video",
               "host:virglsessiontest.py clickmove", "host:virglsessiontest.py udevhot"],
     "blkhang": ["host:blkhangtest.py"],
-    "espreset": ["host:espresettest.py"],
+    "espreset": [*PARTS["host:espresettest.py"]],
     "evbtn": ["host:evbtntest.py"],
     "evclock": ["host:evclocktest.py"],
     "f2fscp": ["host:f2fscptest.py"],
@@ -1285,11 +1319,13 @@ SUITES = {
     "f2fscrashlxv": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lxext", "host:f2fscrashtest.py --linux --iters 4 --mkfs lx2g", "host:f2fscrashtest.py --linux --iters 4 --mkfs lxdir"],
     "f2fscrash2": ["host:f2fscrashtest.py --beside --iters 4"],  # the root volume fsyncs at the same time
     "f2fsfull": ["host:f2fsfulltest.py"],
+    "f2fsfulllarge": ["host:f2fsfulltest.py --large"],  # a volume of 2.5 GiB reserved and written to the last block
     "f2fsorphan": ["host:f2fsorphantest.py"],
     "f2fsowner": ["host:f2fsownertest.py --repair", "host:f2fsownertest.py --crash", "host:f2fsownertest.py --refuse",
                   "host:f2fsownertest.py --healthy", "host:f2fsownertest.py --ro"],
     "f2fsumdl": ["host:f2fsumdltest.py"],  # lane f2fsumdl: unmount while 3 processes spin on opens (ABBA deadlock), remount
     "f2fsumlazy": ["host:f2fsumlazytest.py"],
+    "f2fsnest": ["host:f2fsnesttest.py"],  # f2fs in a file on f2fs: load on both, umount, poweroff with both mounted, clean and complete after it
     # lane umountlazy: umountbusy after ovltest + mnttest in one boot (detach registry must not leak).
     "umlazyleak": ["/bin/ovltest", "/bin/mnttest", "/bin/f2fstest umountbusy /home", "/bin/f2fstest umountbusy /home", "/bin/f2fstest umountbusy /home", "/bin/f2fstest umountbusy /home", "/bin/f2fstest umountbusy /home"],  # lane umountlazy: umount -l with fd/mmap holders keeps the f2fs volume alive, last release tears it down
     "hidkey": ["host:hidkeytest.py"],
@@ -1305,7 +1341,7 @@ SUITES = {
     "batlow": ["host:batlowtest.py"],  # lane battlow: critical battery -> warning levels, grace period, clean power-off (x86_64 fake battery; aarch64 SKIP)
     "reboot": ["host:reboottest.py"],
     # lane rebootlock: reboot / power-off / kexec / panic while a stopped CPU holds the GPU, console and heap locks; the last log lines survive a restart (own boots).
-    "stoplock": ["host:stoplocktest.py", "host:stoplocktest.py --only fiq"],
+    "stoplock": [*PARTS["host:stoplocktest.py"]],
     "cad": ["host:cadtest.py"],  # Ctrl-Alt-Del on a text console: restart by init, then by the kernel (own boot)
     "stoprep": ["host:stoplocktest.py", "host:stackoverflowtest.py"] * 5,  # both failed once in a while. Opt-in.
     # lane piwdt: /dev/watchdog uapi + softdog reset (own boot) + host logic (sched/wdtcore-tests).
@@ -1314,7 +1350,7 @@ SUITES = {
     "conlossnoise": ["host:conlossnoisetest.py"],
     "uartgap": ["host:uartgaptest.py"],
     "usbstall": ["host:usbstalltest.py"],
-    "usbunplug": ["host:usbunplugtest.py"],
+    "usbunplug": [*PARTS["host:usbunplugtest.py"]],
     "blkevent": ["host:blkeventtest.py"],  # a stick is plugged in: block uevents, /sys/devices tree, uevent files
     "udisks": ["host:udiskstest.py"],  # udevd, udisks2 and gvfs: a stick is listed, mounted by the user, pulled; start with a failing udevd
     "usbmany": ["host:usbunplugtest.py many"],  # block registry slots are reused: 60 plug-ins of a stick with two partitions
@@ -1324,7 +1360,7 @@ SUITES = {
     # which stays ~10 min); gate with `--suite slow` (box: regress2.sh <ref> <arch> --suite slow).
     # Per-suite timeouts live in HOST_TIMEOUTS.
     "slow": ["host:f2fsorphantest.py", "host:f2fscptest.py", "host:f2fscrashtest.py",
-             "host:pagecache-crashtest.py", "host:usbunplugtest.py", "host:powerctltest.py",
+             "host:pagecache-crashtest.py", *PARTS["host:usbunplugtest.py"], "host:powerctltest.py",
              "host:f2fsfulltest.py", *PARTS["host:trialwatchtest.py"]],
     "rootpick": ["host:rootpicktest.py"],
     "rootstrict": ["host:rootstricttest.py"],
@@ -1503,8 +1539,8 @@ SUITES = {
 
 # Host scripts that boot their own VM and take longer than one command:
 # their timeout (seconds, before scaling) when it exceeds --timeout.
-HOST_TIMEOUTS = {"f2fsdamagetest.py": 900, "f2fstailtest.py": 2400, "f2fsreaderrtest.py": 3000, "usbfstest.py": 1800, "xfsrwmnt.py": 1800, "xfsnofailtest.py": 1800, "xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "f2fsownertest.py": 3600, "wdttest.py": 900,
-                 "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "f2fsumdltest.py": 900, "f2fsumlazytest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "f2fsscantest.py": 900, "portalshottest.py": 900,
+HOST_TIMEOUTS = {"f2fsdamagetest.py": 900, "f2fstailtest.py": 2400, "f2fsreaderrtest.py": 3000, "usbfstest.py": 1800, "xfsrwmnt.py": 1800, "xfsrwdata.py": 3000, "xfsnofailtest.py": 1800, "xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "f2fsownertest.py": 3600, "wdttest.py": 900,
+                 "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "f2fsumdltest.py": 900, "f2fsnesttest.py": 900, "f2fsumlazytest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "f2fsscantest.py": 900, "portalshottest.py": 900,
                  "f2fscptest.py": 900, "f2fsorphantest.py": 1800, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
 HOST_TIMEOUTS["stoplocktest.py"] = 5400
 HOST_TIMEOUTS["cadtest.py"] = 1500
@@ -1512,6 +1548,7 @@ HOST_TIMEOUTS["wdttest.py"] = 2100  # wdtd on a full and a read-only disk, a han
 HOST_TIMEOUTS["a64itstest.py"] = 900  # three boots; about 6 minutes emulated
 HOST_TIMEOUTS["nvmemsixtest.py"] = 600
 HOST_TIMEOUTS["nvmedroptest.py"] = 600
+HOST_TIMEOUTS["droptest.py"] = 1800  # two boots, up to three runs of 600 s
 HOST_TIMEOUTS["fastbuildtest.py"] = 5400
 HOST_TIMEOUTS["stepaudittest.py"] = 7200
 HOST_TIMEOUTS["fatrotest.py"] = 1800
@@ -1949,6 +1986,72 @@ def _qemu_stderr_tail():
         return ""
 
 
+class _Child:
+    """The end of a process that became a child of this one, for driver._started."""
+    def __init__(self, pid):
+        self.pid, self.code = pid, None
+
+    def poll(self):
+        if self.code is None:
+            try:
+                pid, st = os.waitpid(self.pid, os.WNOHANG)
+                self.code = os.waitstatus_to_exitcode(st) if pid else None
+            except ChildProcessError:
+                pass
+        return self.code
+
+
+_vm = None  # the QEMU that boot_and_login started last, until its end has been asked for
+
+
+def start_vm(cmd):
+    """Run `driver.py start`. It ends at once, and the parent of its QEMU is then this process, not init: only a parent
+    learns the exit code. (Linux only; elsewhere the code stays unknown.)"""
+    global _vm
+    def adopt(on):
+        with contextlib.suppress(OSError, AttributeError):
+            ctypes.CDLL(None).prctl(36, on, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+    if _vm in driver._started:
+        driver._exit_code(_vm)  # (reaps the one before)
+    adopt(1)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=900)
+    finally:
+        adopt(0)
+    _vm = driver._qemu_pid()
+    if _vm is not None:
+        driver._started[_vm] = _Child(_vm)
+    return r
+
+
+def vm_ended():
+    """How the VM of boot_and_login ended if nobody stopped it, else None; told once. `driver.py stop` and the other ways to
+    end it remove the pid file, so one that names a dead process is of a QEMU that ended by itself."""
+    global _vm
+    if _vm is None or driver._qemu_pid() is not None:
+        return None
+    pid, _vm = _vm, None
+    try:
+        with open(driver.PID_FILE) as f:
+            if f.read().strip() != str(pid):
+                return None
+    except OSError:
+        return None
+    os.unlink(driver.PID_FILE)
+    return pid
+
+
+# Tests in the shared VM that start other kernels there. (harnesstest finds one that is missing here.)
+KEXECS_SHARED_VM = {"kexecblktest.py", "kexecfdttest.py", "kexecstealtest.py", "kexectrybootest.py", "serialxfertest.py"}
+
+
+def ends_guest(c):
+    """Is it the purpose of command c to end the kernel or the VM? What it leaves behind is no failure then."""
+    if c.startswith("host:"):
+        return c.split()[0][len("host:"):] in KEXECS_SHARED_VM
+    return re.match(r"(/\w+)*/?(poweroff|halt|reboot)\b|(/\w+)*/?kexec\s+-e\b", c.strip()) is not None
+
+
 def boot_and_login(arch, mode, gpu, scale, run):
     """Start runtests' VM and log in as root (2 attempts). True when it is up.
     A hostfwd port clash (another run took the auto-picked port between the
@@ -1958,7 +2061,7 @@ def boot_and_login(arch, mode, gpu, scale, run):
     attempt = 0
     clashes = 0
     while attempt < 2:
-        r = subprocess.run(start, capture_output=True, text=True, errors="replace", timeout=900)
+        r = start_vm(start)
         if (r.returncode != 0 and clashes < 5 and os.environ.get("RUNTESTS_AUTO_HOSTFWD")
                 and HOSTFWD_CLASH in (r.stdout + r.stderr + _qemu_stderr_tail())):
             clashes += 1
@@ -1972,6 +2075,7 @@ def boot_and_login(arch, mode, gpu, scale, run):
                                  str(int(60 * scale))],
                                 capture_output=True, text=True, errors="replace", timeout=900)
             if lg.returncode == 0:
+                console_is_ours()
                 return True
             print(f"run {run}: login failed (attempt {attempt}): {lg.stdout[-300:]}{lg.stderr[-300:]}", flush=True)
         else:
@@ -1983,6 +2087,90 @@ def boot_and_login(arch, mode, gpu, scale, run):
                 pass
         subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
     return False
+
+
+def relogin(arch, scale):
+    """Log in on a console whose session has ended. False: the VM is stopped, so the next command starts it again."""
+    r = subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(60 * scale))],
+                       capture_output=True, text=True, errors="replace", timeout=900)
+    if r.returncode == 0:
+        console_is_ours()
+        return True
+    subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
+    return False
+
+
+_ours = 0  # how long the console's log was at the last login, or when the last command was typed
+
+
+def console_is_ours():
+    global _ours
+    _ours = _ev_size(driver.SERIAL_FULL_LOG) or 0
+
+
+def lost_console():
+    """How the session on the console ended since the last command gave its status ("reboot" or "hangup"), None while there
+    is one. A crash ends at a login prompt as well as a hangup does; only the first lines of a kernel tell them apart."""
+    try:
+        with open(driver.SERIAL_FULL_LOG, "rb") as f:
+            f.seek(_ours if _ours <= f.seek(0, os.SEEK_END) else 0)  # (shorter: another VM's log)
+            new = f.read()
+    except OSError:
+        return None
+    if driver._BOOT_MARK in re.split(rb"<<LRC:\w+:\d+>>", new)[-1]:  # (the typed line has no number there)
+        return "reboot"
+    return "hangup" if driver.console_at_login() else None
+
+
+HOW_LOST = {"reboot": "the guest has booted again", "hangup": "the console was hung up"}
+
+
+def guest_run(c, timeout, arch, scale, lost):
+    """driver.serial_run for a command of the shared VM. A command that hangs up the console, or during which the guest
+    reboots, fails, as one without an exit status always does, but the ones after it get a shell again instead of running
+    into their time limits one by one. `lost(how)` is called when that has happened before the command: no command
+    has failed for it, so the caller has to."""
+    for _ in range(3):
+        how = lost_console()
+        if how:
+            lost(how)
+            if not relogin(arch, scale):
+                raise RuntimeError("no login after a " + how)
+        console_is_ours()
+        r = driver.serial_run(c, timeout=timeout, arch=arch, watch_login=True)
+        if r["status"] != "hangup" or r["echo_ok"] is not None:
+            break  # else it was lost just now, before the command was typed
+    if r["status"] == "hangup":
+        r["status"] = how = lost_console() or "hangup"
+        r["output"] += f"\n--- {HOW_LOST[how]} during the command; logged in again: " + ("yes" if relogin(arch, scale) else "no, VM stopped") + " ---\n"
+    return r
+
+
+def lost_row(how, after, entry, res):
+    """The failure of a run whose console was lost between two commands."""
+    print(f"=== console guard: FAIL {HOW_LOST[how]} (after {after})", flush=True)
+    res.write(f"=== console guard: FAIL {HOW_LOST[how]} after {after}\n")
+    entry["results"].append({"cmd": "console-hangup", "rc": 1, "status": "ok", "secs": 0, "fails": [f"console_{how}"]})
+
+
+def vm_row(pid, after, entry, res, rdir):
+    """The failure of a run whose QEMU was gone although nobody had stopped it. To be called before the next boot, which
+    begins the logs anew."""
+    how, code = driver._own_end(pid), driver._exit_code(pid)
+    keep = f"serial-full-ended-{pid}.log"
+    try:
+        with open(driver.SERIAL_FULL_LOG, "rb") as f:
+            log = f.read()
+        with open(os.path.join(rdir, keep), "wb") as f:
+            f.write(log)
+    except OSError:
+        log = b""
+    said = [l.rstrip() for l in log[-8192:].decode(errors="replace").splitlines() if l.strip()][-12:]
+    text = "\n".join([f"=== vm guard: FAIL {how} (after {after}); the last lines on the console ({keep}):"] + ["    | " + l[:400] for l in said])
+    print(text, flush=True)
+    res.write(text + "\n")
+    entry["results"].append({"cmd": "qemu-ended", "rc": 1, "status": "ok", "secs": 0, "fails": [
+        "qemu_ended" if code is None else f"qemu_signal_{-code}" if code < 0 else f"qemu_exit_{code}"]})
 
 
 def self_boots(c):
@@ -2115,6 +2303,25 @@ def kernel_cfg(arch, sym):
     except OSError:
         pass
     return None
+
+
+def filesystems_as_built(cmds, arch):
+    """The checks of /proc/filesystems as the kernel of `arch` was built: a type that is a module (=m) is not listed
+    until its first use, so its alias counts too; ext2 without EXT4_FS must not be listed. Strict (=y) otherwise,
+    also when there is no .config to read."""
+    xfs, ext4 = kernel_cfg(arch, "XFS_FS"), kernel_cfg(arch, "EXT4_FS")
+    if ext4 is None and os.path.exists(os.path.join(driver.REPO_ROOT, f"target/kconfig-{arch}/.config")):
+        cmds = [c.replace("&& grep -qw ext2 /proc/filesystems", "&& ! grep -qw ext2 /proc/filesystems") for c in cmds]
+    # Both choices look at the command as it is in SUITES: a rewrite for one type must not hide the other.
+    out = []
+    for c in cmds:
+        if "modules.alias" not in c:
+            for fs, v in (("xfs", xfs), ("ext2", ext4)):
+                if v == "m":
+                    have = f"grep -q{'w' if fs == 'ext2' else ''} {fs} /proc/filesystems"
+                    c = c.replace(have, f"({have} || grep -qs '^fs {fs}' /lib/modules/*/modules.alias)")
+        out.append(c)
+    return out
 
 
 def run_meta(arch, tag, subs, k):
@@ -2520,9 +2727,7 @@ def main(argv, _claimed=False):
             print(f"unknown suite {s!r}; known: {', '.join(SUITES)}")
             return 2
         cmds += SUITES[s]
-    if kernel_cfg(arch, "XFS_FS") == "m":
-        # xfs is an autoloadable module: not listed in /proc/filesystems until first use. Strict (=y) otherwise.
-        cmds = [(c if "modules.alias" in c else c.replace("grep -q xfs /proc/filesystems", "(grep -q xfs /proc/filesystems || grep -qs '^fs xfs' /lib/modules/*/modules.alias)")) for c in cmds]
+    cmds = filesystems_as_built(cmds, arch)
     cmds = filter_cmds(cmds, only_f, skip_f)
     if list_only:
         print("\n".join(cmds))
@@ -2705,8 +2910,24 @@ def main(argv, _claimed=False):
         miss_seen = kill_seen = False
         link_seen = False
         with open(os.path.join(rdir, "results.txt"), "w") as res:
+            after = "the login"
+
+            def lost(how):
+                nonlocal all_ok
+                if not ends_guest(after):
+                    all_ok = False
+                    lost_row(how, after, entry, res)
+
+            def check_vm():
+                nonlocal all_ok
+                pid = vm_ended()
+                if pid is not None and not ends_guest(after):
+                    all_ok = False
+                    vm_row(pid, after, entry, res, rdir)
             for c in cmds:
                 def attempt(c, first=True):
+                    nonlocal after
+                    check_vm()
                     try:
                         snap = snapshot_start()
                     except Exception:  # noqa: BLE001
@@ -2726,7 +2947,7 @@ def main(argv, _claimed=False):
                         elif c.startswith("rawline:"):
                             r = rawline_run(c, timeout, arch)
                         else:
-                            r = driver.serial_run(c, timeout=timeout, arch=arch)
+                            r = guest_run(c, timeout, arch, scale, lost)
                             if r["status"] == "timeout":
                                 # A hang leaves no other trace (nmtest flake, lane
                                 # nmflake): record every process left behind after
@@ -2741,6 +2962,9 @@ def main(argv, _claimed=False):
                                     pass
                     except Exception as e:  # noqa: BLE001
                         r = {"rc": None, "status": str(e) if str(e) == "reboot failed" else f"error {e}", "output": "", "secs": 0}
+                    after = c
+                    if ends_guest(c) and not driver.console_at_login():
+                        console_is_ours()  # the kernels in the log are its own
                     fails = find_fails(r["output"])
                     rc = r["rc"] if r["rc"] is not None else "?"
                     ok = r["rc"] == 0 and r["status"] in ("ok", "rc-file", "skip")
@@ -2827,6 +3051,7 @@ def main(argv, _claimed=False):
                 res.flush()
                 entry["results"].append({"cmd": c, "rc": r["rc"], "status": r["status"],
                                          "secs": r["secs"], "fails": fails})
+                check_vm()
                 # sig_kick guard: any writer of signal state that forgot sig_kick
                 # shows up as `miss` > 0 in /proc/rqhold (cumulative since boot).
                 # Checked after each command that ran on this VM; the first
@@ -2835,7 +3060,7 @@ def main(argv, _claimed=False):
                 # (sched/src/killcheck.rs).
                 if not (miss_seen and kill_seen and link_seen) and not self_boots(c) and driver._qemu_pid() is not None:
                     try:
-                        q = driver.serial_run("grep -E '^# sigfast|link_bad' /proc/rqhold; grep '^kill_' /proc/leandros_asfree", timeout=60, arch=arch)
+                        q = guest_run("grep -E '^# sigfast|link_bad' /proc/rqhold; grep '^kill_' /proc/leandros_asfree", 60, arch, scale, lost)
                         left = [f"{k}={v}" for k, v in re.findall(r"^kill_(stale_nodes|pinned_reaped) (\d+)", q["output"], re.M) if int(v)]
                         if left and not kill_seen:
                             kill_seen = True
@@ -2862,8 +3087,14 @@ def main(argv, _claimed=False):
                             res.write(f"=== task list guard: FAIL after {c}\n{q['output']}\n")
                             entry["results"].append({"cmd": "link_bad-guard", "rc": 1, "status": "ok",
                                                      "secs": 0, "fails": ["link_bad"]})
+                        if q["status"] in HOW_LOST:  # left behind by c, not by the query
+                            lost(q["status"])
                     except Exception:  # noqa: BLE001
                         pass
+            check_vm()
+            how = lost_console() if driver._qemu_pid() is not None else None
+            if how:  # no command follows that would notice
+                lost(how)
         if os.path.exists(driver.SERIAL_LOG):
             subprocess.run(["cp", driver.SERIAL_LOG, os.path.join(rdir, "serial.log")])
         if os.path.exists(driver.SERIAL_FULL_LOG):

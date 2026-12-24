@@ -2,9 +2,11 @@
 //! says what it is connected to.
 //!
 //! ```text
+//! devices/platform/usb<bus>/                           a USB controller's root hub
 //! devices/platform/usb<bus>/<port>/                    a USB device
 //! devices/platform/usb<bus>/<port>/<port>:1.<n>/       its mass-storage interface
 //! .../<port>:1.<n>/block/sda/sda1                      the disk on it and a partition
+//! devices/platform/mmc0/mmc0:<rca>/block/mmcblk0       the SD card (`mmc.rs`)
 //! devices/platform/disks/block/<name>                  every other disk
 //! devices/platform/<driver>.<slot>/                    a network card (`net.rs`)
 //! devices/virtual/block/loop<n>                        loop devices
@@ -22,7 +24,7 @@ use fscore::synth::{uevent_action, DirProvider, Show, Spec, Store, Synth};
 use fscore::{Cx, EINVAL};
 use vfs_server::block;
 
-use crate::{legacy, net, tree::provide, usb};
+use crate::{legacy, mmc, net, tree::provide, usb};
 
 /// Refreshed when a disk or a USB device comes or goes.
 pub const ROOTS: [&str; 2] = ["devices/platform", "devices/virtual/block"];
@@ -30,7 +32,7 @@ pub const ROOTS: [&str; 2] = ["devices/platform", "devices/virtual/block"];
 fn s(b: &[u8]) -> Option<&str> { core::str::from_utf8(b).ok() }
 
 /// Target of a link in the directory `depth` levels below /sys to `to` (relative to /sys).
-fn up(depth: usize, to: &str) -> Spec {
+pub(crate) fn up(depth: usize, to: &str) -> Spec {
     let mut t = String::new();
     for _ in 0..depth { t.push_str("../"); }
     t.push_str(to);
@@ -40,7 +42,7 @@ fn up(depth: usize, to: &str) -> Spec {
 type Lines = Arc<dyn Fn() -> Option<Vec<(&'static str, String)>> + Send + Sync>;
 
 /// The `uevent` file of the device at `devpath` (from /sys, no leading slash).
-fn uevent(subsystem: &'static str, devpath: String, lines: Lines) -> Spec {
+pub(crate) fn uevent(subsystem: &'static str, devpath: String, lines: Lines) -> Spec {
     let l = lines.clone();
     let show: Show = Arc::new(move |o: &mut Vec<u8>| {
         for (k, v) in l().unwrap_or_default() { o.extend_from_slice(format!("{k}={v}\n").as_bytes()); }
@@ -101,7 +103,7 @@ impl DirProvider for Node {
 }
 
 /// `<dir>/block`: the whole disks connected at `dir` (from /sys).
-struct Disks { dir: String }
+pub(crate) struct Disks { pub dir: String }
 
 impl DirProvider for Disks {
     fn lookup(&self, name: &[u8]) -> Option<Spec> {
@@ -129,7 +131,9 @@ impl DirProvider for Class {
 // ── USB ──────────────────────────────────────────────────────────────────────
 
 /// Place of USB device `d` from /sys (`drivers/usb` sends its uevents with the same path).
-pub fn usb_path(d: &usb::Dev) -> String { format!("devices/platform/usb{}/{}", d.bus, usb::name(d)) }
+pub fn usb_path(d: &usb::Dev) -> String {
+    if d.is_root() { format!("devices/platform/usb{}", d.bus) } else { format!("devices/platform/usb{}/{}", d.bus, usb::name(d)) }
+}
 
 /// `devices/platform`: one directory per USB controller, then those of the network cards ([`net::Platform`]). A directory has one
 /// provider, so this one asks for both.
@@ -143,14 +147,19 @@ impl Platform {
 }
 
 impl DirProvider for Platform {
-    fn lookup(&self, name: &[u8]) -> Option<Spec> { Platform::bus(name).or_else(|| net::Platform::Devices.lookup(name)) }
+    fn lookup(&self, name: &[u8]) -> Option<Spec> {
+        Platform::bus(name).or_else(|| mmc::host().filter(|h| h.0.as_bytes() == name).map(|h| h.1)).or_else(|| net::Platform::Devices.lookup(name))
+    }
     fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> {
         let mut b: Vec<u8> = usb::devices().iter().map(|d| d.bus).collect();
         b.sort_unstable();
         b.dedup();
         match b.get(idx) {
             Some(&n) => Some((format!("usb{n}").into_bytes(), Spec::dir_with(Arc::new(Bus(n))))),
-            None => net::Platform::Devices.entry(idx - b.len()),
+            None => match (mmc::host(), idx - b.len()) {
+                (Some((n, sp)), 0) => Some((n.as_bytes().to_vec(), sp)),
+                (h, i) => net::Platform::Devices.entry(i - h.is_some() as usize),
+            },
         }
     }
 }
@@ -159,17 +168,24 @@ struct Bus(u8);
 
 impl DirProvider for Bus {
     fn lookup(&self, name: &[u8]) -> Option<Spec> {
-        let d = usb::devices().into_iter().find(|d| d.bus == self.0 && usb::name(d).as_bytes() == name)?;
-        Some(Spec::dir_with(Arc::new(UsbDev(d))))
+        let all = usb::devices();
+        if let Some(d) = all.iter().find(|d| d.bus == self.0 && !d.is_root() && usb::name(d).as_bytes() == name) { return Some(Spec::dir_with(Arc::new(UsbDev(d.clone())))); }
+        let hub = all.into_iter().find(|d| d.bus == self.0 && d.is_root())?;
+        UsbDev(hub).lookup(name)
     }
     fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> {
-        let d = usb::devices().into_iter().filter(|d| d.bus == self.0).nth(idx)?;
+        let (hub, devs): (Vec<_>, Vec<_>) = usb::devices().into_iter().filter(|d| d.bus == self.0).partition(|d| d.is_root());
+        // The files of the root hub, then the devices.
+        let own = hub.into_iter().next().map(|h| UsbDev(h).items()).unwrap_or_default();
+        let n = own.len();
+        if idx < n { return own.into_iter().nth(idx).map(|(n, sp)| (n.into_bytes(), sp)); }
+        let d = devs.into_iter().nth(idx - n)?;
         Some((usb::name(&d).into_bytes(), Spec::dir_with(Arc::new(UsbDev(d)))))
     }
     /// Another device at the same port is another directory.
     fn token(&self, name: &[u8]) -> u64 {
         usb::devices().iter().find(|d| d.bus == self.0 && usb::name(d).as_bytes() == name)
-            .map_or(0, |d| 1 << 40 | (d.address as u64) << 32 | (d.vendor as u64) << 16 | d.product as u64)
+            .filter(|d| !d.is_root()).map_or(0, |d| 1 << 40 | (d.address as u64) << 32 | (d.vendor as u64) << 16 | d.product as u64)
     }
 }
 
@@ -182,7 +198,8 @@ impl UsbDev {
         let mut v: Vec<(String, Spec)> = usb::attrs(d).into_iter().map(|(n, t)| (n.into(), Spec::text(&t))).collect();
         let props = usb::props(d);
         v.push(("uevent".into(), uevent("usb", usb_path(d), Arc::new(move || Some(props.clone())))));
-        v.push(("subsystem".into(), up(4, "bus/usb")));
+        v.push(("subsystem".into(), up(if d.is_root() { 3 } else { 4 }, "bus/usb")));
+        if d.is_root() { v.push(("descriptors".into(), Spec::bin(&usb::hub_descriptors(d), 0o444))); return v; }
         v.push(("remove".into(), usb::remove_attr(d)));
         if let Some(i) = d.storage {
             let name = format!("{}:1.{i}", usb::name(d));

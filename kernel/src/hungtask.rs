@@ -70,7 +70,7 @@ fn describe_pid(s: &mut String, pid: u32) {
 
 fn check(last_report: &mut u64) {
     let now = sched::monotonic_ns();
-    let fs = f2fs_server::lock_snapshot();
+    let fs = crate::f2fsfs::lock_snapshot();
     let fs_stuck = fs.oldest_wait_ns >= STUCK_NS || fs.hold_ns >= STUCK_NS;
     let cmds = drivers::usb_storage::inflight(now);
     let usb_stuck = cmds.iter().any(|c| c.age_ns >= STUCK_NS);
@@ -93,10 +93,6 @@ fn check(last_report: &mut u64) {
             describe_pid(&mut s, fs.owner_pid);
             let (os, od) = secs(fs.op_age_ns);
             let _ = write!(s, "; doing: {}", fs.activity);
-            if fs.wb_total != 0 {
-                let _ = write!(s, " ({} of {} blocks written, {} remaining)",
-                               fs.wb_done, fs.wb_total, fs.wb_total.saturating_sub(fs.wb_done));
-            }
             let _ = write!(s, " for {}.{} s\n", os, od);
         } else {
             s.push_str("[HUNG] F2FS_MOUNTS is free now\n");

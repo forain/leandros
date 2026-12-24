@@ -5,14 +5,14 @@
 # duration, plays a looping 1080p H.264 file (page dumps frame counters each second), then collects
 # the VA-API/FFmpeg MOZ_LOG lines and, for a snapshot that has not finished, the wait channel and
 # syscall of every Firefox thread (/proc/<pid>/task/<tid>/{wchan,syscall}). Removes the autoconfig.
-# Holds lock3.sh laptop for the whole session. No screenshots.
+# Holds the laptop (device-lock.sh) for the whole session. No screenshots.
 # The last line is the verdict, "laptop-ffcheck: PASS" or "laptop-ffcheck: FAIL <reasons>", and the
 # exit status follows it (scripts/laptop-ffcheck/verdict.py: snapshot done, WebRender on the GPU,
 # video playing without an error, VA-API decode seen). LAPFF_SW=1 drops the VA-API condition;
 # with LAPFF_URL set the video conditions do not apply.
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-LOCK=${LOCK3:-${LEANDROS_ARTIFACTS:-$HOME/code/leandros-artifacts}/orch/box/lock3.sh}
+LOCK=$REPO/scripts/device-lock.sh
 CREDS=${1:?usage: laptop-ffcheck.sh CREDENTIALS_FILE [WAIT_SECS]}
 WAIT=${2:-150}
 if [ -z "${LAPFF_LOCKED:-}" ]; then LAPFF_LOCKED=1 exec bash "$LOCK" laptop bash "$0" "$@"; fi

@@ -166,6 +166,11 @@ def check_exclusive(dev):
             f"(e.g. kill that cat yourself), run this, then restart the logger.")
 
 
+# What the shell's line editor writes around a command (as _GUEST_ANSI_RE of driver.py): OSC, CSI, charsets, two-byte ones.
+# It switches bracketed paste off (ESC[?2004l) right before the output, before or after the line feed of the echoed line.
+ESCAPES = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[()#][0-9A-Za-z]|\x1b[0-9A-Za-z=><]|\x1b|[\x00\x07\x08]")
+
+
 def shell(port, cmd, timeout=60, want_status=True):
     """Type `cmd` at the shell, wait for its exit status; return (status, output)."""
     start = port.mark()
@@ -178,7 +183,7 @@ def shell(port, cmd, timeout=60, want_status=True):
     if not m:
         die(f"no response to `{cmd}` within {timeout}s (is a shell on the console? "
             f"is a serrx still running? it times out after 30 s idle)")
-    out = port.buf[start:m.start()].decode(errors="replace")
+    out = ESCAPES.sub(b"", port.buf[start:m.start()]).decode(errors="replace")
     # Drop the echoed command line.
     nl = out.find("\n")
     out = out[nl + 1:] if nl >= 0 else ""

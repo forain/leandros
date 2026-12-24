@@ -31,6 +31,8 @@
 //!                           listener it ends the listening
 //!   udp_any_two_links       a server on every interface gets a loopback burst whole and the network's datagram in turn
 //!   icmp_sockopt            SO_TYPE/SO_PROTOCOL of a ping socket are SOCK_DGRAM/IPPROTO_ICMP
+//!   icmp_connect_dgram/raw  connect() on ping and raw sockets: send without an address, both names, AF_UNSPEC,
+//!                           a raw socket hears its peer only
 //!   tcp_nodelay             TCP_NODELAY reads back what was set (int, optlen 4) before and after connect, an accepted
 //!                           socket inherits it and SO_KEEPALIVE from the listener, and the TCP level is on
 //!                           UDP ENOPROTOOPT to set and EOPNOTSUPP to get, EOPNOTSUPP both on AF_UNIX, as on Linux
@@ -42,6 +44,23 @@
 //!                           carries data both ways: the deadline does not kill a peer that answers its probes
 //!   tcp_keepalive_probes    an idle connection to the DNS server sends >= 3 more packets in 4 s with a 1 s keepalive
 //!                           than without one
+//!   socket_errnos           error numbers of the socket calls for arguments and sockets that don't fit, as on Linux
+//!   accept_no_descriptor    accept() without a free descriptor is EMFILE and the connection waits for the next one
+//!   socket_bad_addresses    pointers to nowhere for the calls on netlink and ICMPv6 sockets are EFAULT
+//!   empty_read              read() of 0 bytes takes no datagram and does not wait, recv() of 0 bytes takes one
+//!   pktinfo_index           IP_PKTINFO names lo and tun links of a new network namespace by their numbers there
+//!   new_netns_empty         a new network namespace has no link of one that just ended with something still to send
+//!   unix_bind_twice         two binds of one AF_UNIX socket at once: one wins, the other is EINVAL and leaves no node
+//!   tun_close_and_move      a tun link closed while it moves to another network namespace is in neither afterwards
+//!   tcp_syn_cookies         a wrong cookie opens nothing, a right one a working connection, also behind 70 unfinished
+//!                           handshakes
+//!   tcp_retry_limits        tcp_syn_retries and tcp_retries2 end what gets no answer with ETIMEDOUT; a peer that answers
+//!                           the probes of its closed window keeps the connection (about 20 s)
+//!   tcp_cork                a corked partial segment waits for the uncork, or about 200 ms
+//!   tcp_user_timeout        an idle connection stays, one with a closed window ends with ETIMEDOUT
+//!   so_rcvbuf               doubled and bounded when read back, inherited on accept, bounds what waits unread
+//!   so_linger_wait          close() waits for a peer that takes nothing until the time is over, not for one that does
+//!   tcp_info_live           TCP_INFO has the round trip time, window and segment size of the connection
 //!   ping_tool               /bin/ping -c 2 GATEWAY gets 2 replies and writes nothing to stderr (its SOCK_RAW reads carry
 //!                           the IPv4 header; the libc startup prints no debug)
 //!   proc_net_route          /proc/net/route has an UP|GATEWAY default route
@@ -55,10 +74,14 @@
 //! status = failures (capped).
 
 mod icmp;
+mod opts;
 mod proc;
+mod races;
+mod small;
 mod sys;
 mod tcp;
 mod udp;
+mod wire;
 
 use sys::*;
 
@@ -106,9 +129,25 @@ fn main() {
     if want("udp_any_two_links") { udp::any_two_links(dns, name); }
     if want("raw_close_delivers") { icmp::raw_close_delivers(); }
     if want("icmp_sockopt") { icmp::sockopt(); }
+    if want("icmp_connect") { icmp::connected(); }
     if want("tcp_nodelay") { tcp::nodelay(); }
     if want("tcp_nodelay_latency") { tcp::nodelay_latency(dns, ifn); }
     if want("tcp_keepalive") { tcp::keepalive(); }
+    if want("socket_errnos") { opts::errnos(); }
+    if want("accept_no_descriptor") { opts::accept_no_descriptor(); }
+    if want("socket_bad_addresses") { small::bad_addresses(); }
+    if want("empty_read") { small::empty_read(); }
+    if want("pktinfo_index") { small::pktinfo_index(); }
+    if want("new_netns_empty") { small::new_netns_empty(); }
+    if want("unix_bind_twice") { races::unix_bind_twice(); }
+    if want("tun_close_and_move") { races::tun_close_and_move(); }
+    if want("tcp_syn_cookies") { wire::syn_cookies(); }
+    if want("tcp_retry_limits") { wire::retry_limits(); }
+    if want("tcp_cork") { opts::cork(); }
+    if want("tcp_user_timeout") { opts::user_timeout(); }
+    if want("so_rcvbuf") { opts::rcvbuf(); }
+    if want("so_linger_wait") { opts::lingering(); }
+    if want("tcp_info_live") { opts::info(); }
     if want("tcp_keepalive_probes") { tcp::keepalive_probes(dns, ifn); }
     if want("proc_net_dev") { proc::dev(ifn, tx0); }
     if want("proc_net_tcp") { proc::tcp(); }

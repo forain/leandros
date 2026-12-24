@@ -129,7 +129,7 @@ python3 scripts/remote.py pi-sync                     # apply (then reboot or pi
 
 Prefer `scripts/device-update.sh pi <expected-tag>` (normal `--rpi5` build in
 the current tree, never RPI5_USBROOT; LEANDROS_REMOTE=pi + LEANDROS_PI_HOST).
-One `lock3.sh pi` hold covers pi-deploy, the checks (trial info == HEAD, booted
+One `device-lock.sh pi` hold covers pi-deploy, the checks (trial info == HEAD, booted
 slot trial, `uname -v` tag, ssh, dmesg without panic/WDOG/oops, prints
 `/proc/leandros_sd`) and pi-promote; nothing is promoted if a check fails.
 Limit: the card's kernel.img is unchanged, so after a power cycle you still run

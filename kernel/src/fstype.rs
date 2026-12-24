@@ -208,6 +208,7 @@ pub fn init() {
         let _ = register(def("nfs", NODEV, Some(sc::mount_nfs), Some(umount_serve), Some(remount_serve)));
         let _ = register(def("nfs4", NODEV, Some(sc::mount_nfs4), Some(umount_serve), Some(remount_serve)));
     }
+    #[cfg(feature = "drv-f2fs-fs")]
     let _ = register(def("f2fs", 0, Some(sc::mount_f2fs), Some(sc::umount_f2fs), Some(sc::remount_f2fs)));
     for n in ["proc", "sysfs", "devtmpfs", "devpts", "mqueue", "cgroup2"] {
         // Alias-mounted trees: do_mount's alias path serves them; listed here for /proc/filesystems and fsopen.
@@ -225,18 +226,22 @@ struct ServeMnt {
     fenced: bool,
     serve: Arc<fscore::serve::Serve>,
     /// The mount is marked in `fscore::detach` as "being finished" until this is dropped: sync(2) waits for that, and a reboot when it
-    /// has a device.
-    ending: core::sync::atomic::AtomicBool,
+    /// has a device. The number of the mark, 0: none.
+    ending: core::sync::atomic::AtomicU64,
     /// Keeps the type pinned while the volume is mounted.
     _ty: TypeRef,
 }
 impl ServeMnt {
     fn who(&self) -> fscore::detach::Who { fscore::detach::Who::of(self.dev, self.port) }
     /// The mount leaves the lists. Called under the lock of the list it leaves, so that the device never looks free.
-    fn ending(&self) { if !self.ending.swap(true, Ordering::AcqRel) { fscore::detach::finalizing_begin(self.who()); } }
+    fn ending(&self) {
+        if self.ending.load(Ordering::Acquire) != 0 { return; }
+        let nr = fscore::detach::finalizing_begin(self.who());
+        if self.ending.compare_exchange(0, nr, Ordering::AcqRel, Ordering::Acquire).is_err() { fscore::detach::finalizing_end(nr); }
+    }
 }
 impl Drop for ServeMnt {
-    fn drop(&mut self) { if *self.ending.get_mut() { fscore::detach::finalizing_end(self.who()); } }
+    fn drop(&mut self) { let nr = *self.ending.get_mut(); if nr != 0 { fscore::detach::finalizing_end(nr); } }
 }
 
 static MOUNTS: Mutex<Vec<Arc<ServeMnt>>> = Mutex::new(Vec::new());
@@ -251,14 +256,17 @@ impl fscore::detach::Detached for ServeDetached {
     fn port(&self) -> u32 { self.0.port }
     fn dev(&self) -> Option<usize> { self.0.dev }
     fn busy(&self) -> bool {
-        if self.0.serve.syncing() { return true; }
+        self.0.serve.syncing() || self.in_use()
+    }
+    fn in_use(&self) -> bool {
         // A teardown that has begun and was handed over ends whoever opened a file in its last moment, as it does when it is not
         // interrupted: sync(2) waits for it.
-        !self.0.ending.load(Ordering::Acquire) && (self.0.serve.open_files() != 0 || crate::syscall::mmap_files_on_port(self.0.port))
+        self.0.ending.load(Ordering::Acquire) == 0 && (self.0.serve.open_files() != 0 || crate::syscall::mmap_files_on_port(self.0.port))
     }
+    fn by_last_user(&self) -> bool { !is_remote(&self.0.serve) }
     fn finalize(self: Arc<Self>) {
         // A file opened just now keeps the mount after all.
-        if !self.0.ending.load(Ordering::Acquire) && !self.0.serve.shut_unless(|| crate::syscall::mmap_files_on_port(self.0.port)) {
+        if self.0.ending.load(Ordering::Acquire) == 0 && !self.0.serve.shut_unless(|| crate::syscall::mmap_files_on_port(self.0.port)) {
             fscore::detach::register(self);
             return crate::fsdetach::kick_reap();
         }
@@ -550,7 +558,7 @@ fn serve_mount_pinned(
     // The fence goes up before the port is reachable: from here on nobody else can write the device.
     let fenced = fence && dev.is_some();
     if fenced { drivers::blkdev::fence_ro(dev.unwrap()); }
-    let m = Arc::new(ServeMnt { port, dev, fenced, serve: sv, ending: core::sync::atomic::AtomicBool::new(false), _ty: ty.clone() });
+    let m = Arc::new(ServeMnt { port, dev, fenced, serve: sv, ending: core::sync::atomic::AtomicU64::new(0), _ty: ty.clone() });
     ipc::port::register_kernel_handler(port, serve_dispatch);
     // A mount on a hidden superblock root (an overlay of a mount namespace) has the device number its mount nodes print.
     vfs_server::register_mount_dev(slot, mp, port, devstr, ty.name(), vfs_server::mnt::sb_dev_of_path(mp.as_bytes()), vfs_server::MountFlags { rdonly: ro, ..fl });
@@ -701,7 +709,7 @@ pub fn finalize_serve_mounts() -> Vec<(alloc::string::String, fscore::syncer::Ou
     let loops = crate::loopdisk::newest_first();
     let on = |sv: &fscore::serve::Serve| dev_of_port(sv.port()).filter(|d| loops.contains(d));
     for &d in &loops {
-        if f2fs_server::dev_mounted(d) { f2fs_server::shutdown_on(Some(d)); }
+        if crate::f2fsfs::dev_mounted(d) { crate::f2fsfs::shutdown_on(Some(d)); }
         out.extend(finalize_now(finalizable().into_iter().filter(|sv| on(sv) == Some(d)).collect(), left()));
     }
     out.extend(finalize_now(finalizable().into_iter().filter(|sv| on(sv).is_none()).collect(), left()));
@@ -851,19 +859,21 @@ pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize>
         if !crate::fsdetach::start_reaper() { return Some(-12); }
         let m = MOUNTS.lock().iter().find(|m| m.port == port).cloned()?;
         let d = match fscore::room::arc(ServeDetached(m.clone(), fscore::fast::key_range_of_port(port))) { Ok(d) => d, Err(e) => return Some(e as isize) };
-        {
+        let mark = {
             // Move MOUNTS -> DETACHED under one MOUNTS lock (dev_mounted takes MOUNTS then DETACHED): the device never looks free.
             let mut g = MOUNTS.lock();
             let i = g.iter().position(|x| Arc::ptr_eq(x, &m))?;
             // Once out of the list only this thread knows the mount: a kill of the process lets it finish.
             sched::ksync::must_finish_begin();
-            if held { fscore::detach::register(d.clone()); } else { fscore::detach::finalizing_begin(m.who()); }
+            let mark = if held { fscore::detach::register(d.clone()); None } else { Some(fscore::detach::Finalizing::of(m.who())) };
             g.remove(i);
-        }
+            mark
+        };
         // Path and /proc/mounts gone, but the fast-path table keeps serving open files and mappings until the final teardown.
         vfs_server::unregister_mount_keep_fast(target, port);
         if target != "/" { vfs::inotify_unmounted(target.as_bytes()); }
-        if !held { fscore::detach::Detached::finalize(d); fscore::detach::finalizing_end(m.who()); }
+        if !held { fscore::detach::Detached::finalize(d); }
+        drop(mark);
         sched::ksync::must_finish_end();
         reap_detached(); // the last file may have closed in the meantime
         kmod_fs::adapter::reap_deferred();

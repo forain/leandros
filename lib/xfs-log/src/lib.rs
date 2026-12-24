@@ -24,9 +24,11 @@ mod dirnode;
 pub mod ns;
 pub mod ops_ns;
 pub mod attr;
+mod attrnode;
 pub mod resv;
 pub mod ops_data;
 pub mod rwgate;
+pub mod recover;
 
 pub use items::*;
 pub use log::*;

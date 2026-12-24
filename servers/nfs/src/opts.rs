@@ -30,6 +30,9 @@ pub struct Opts {
     /// `sync` and `noac`: a write returns when its data is on the server.
     pub sync: bool,
     pub resvport: bool,
+    /// Locks of fcntl(2) and of flock(2) are also the server's (`nolock`, `local_lock=`).
+    pub lock_posix: bool,
+    pub lock_flock: bool,
     /// At the end of the mount: without a reply for the first, and in any case after the second (ns), what is not written is lost.
     pub last: (u64, u64),
 }
@@ -38,7 +41,7 @@ pub struct Opts {
 const IGNORED: &[&str] = &[
     "rw", "nosuid", "suid", "noexec", "exec", "nodev", "dev", "noatime", "atime", "relatime", "strictatime", "nodiratime", "diratime",
     "nofail", "defaults", "async", "silent", "auto", "noauto", "user", "nouser", "users", "owner", "group", "_netdev", "clientaddr",
-    "mounthost", "mountaddr", "mountport", "mountproto", "mountvers", "lock", "nolock", "local_lock", "intr", "nointr", "bg", "fg", "retry",
+    "mounthost", "mountaddr", "mountport", "mountproto", "mountvers", "intr", "nointr", "bg", "fg", "retry",
     "acl", "noacl", "rdirplus", "nordirplus", "sharecache", "nosharecache", "namlen", "bsize", "nconnect", "max_connect", "cto", "nocto",
     "sloppy", "nofsc", "tcp", "nfsprog", "trunkdiscovery", "notrunkdiscovery",
 ];
@@ -55,7 +58,7 @@ impl Opts {
         if host.is_empty() || !path.starts_with('/') || path.split('/').any(|c| c == ".." || c.len() > 255) { return Err(EINVAL); }
         let mut addr = host.parse::<IpAddr>().ok();
         let mut o = Opts { addr: IpAddr::from([0, 0, 0, 0]), port: 2049, path: path.as_bytes().to_vec(), rdonly, rsize: 1 << 20, wsize: 1 << 20, timeo_ns: 60 * SEC,
-            retrans: 2, soft: false, softerr: false, acreg: (3 * SEC, 60 * SEC), acdir: (30 * SEC, 60 * SEC), cache_pos: true, cache_neg: true, sync: false, resvport: true, last: (60 * SEC, 600 * SEC) };
+            retrans: 2, soft: false, softerr: false, acreg: (3 * SEC, 60 * SEC), acdir: (30 * SEC, 60 * SEC), cache_pos: true, cache_neg: true, sync: false, resvport: true, lock_posix: true, lock_flock: true, last: (60 * SEC, 600 * SEC) };
         let (mut major, mut minor) = (4, None);
         for (k, v) in params {
             let s = v.as_deref().unwrap_or("");
@@ -93,6 +96,10 @@ impl Opts {
                 "noac" => { o.acreg = (0, 0); o.acdir = (0, 0); o.sync = true; }
                 "sync" => o.sync = true,
                 "lookupcache" => (o.cache_pos, o.cache_neg) = match s { "all" => (true, true), "pos" | "positive" => (true, false), "none" => (false, false), _ => return Err(EINVAL) },
+                "lock" => (o.lock_posix, o.lock_flock) = (true, true),
+                // Linux ignores these for version 4; here they do what their names say.
+                "nolock" => (o.lock_posix, o.lock_flock) = (false, false),
+                "local_lock" => (o.lock_posix, o.lock_flock) = match s { "none" => (true, true), "flock" => (true, false), "posix" => (false, true), "all" => (false, false), _ => return Err(EINVAL) },
                 "resvport" => o.resvport = true,
                 "noresvport" => o.resvport = false,
                 k if IGNORED.contains(&k) || k.starts_with("x-") => {}

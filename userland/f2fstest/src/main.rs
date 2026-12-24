@@ -16,6 +16,7 @@ mod commit;
 mod crash;
 mod full;
 mod fsbench;
+mod cmpto;
 mod fsx;
 mod fsyncsub;
 mod odirect;
@@ -93,6 +94,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 return if arg(argv, 1) == b"fullscan" { full::fullscan(dir, num(3, 100000), num(4, 0)) }
                        else { full::fullchurn(dir, num(3, 1), num(4, 4000)) };
             }
+            b"fullfalloc" => return full::fullfalloc(dir),
             b"ostree" => {
                 let num = |i: usize, d: u64| if argc as usize > i {
                     arg(argv, i).iter().fold(0u64, |a, &c| a * 10 + (c.wrapping_sub(b'0')) as u64)
@@ -106,6 +108,10 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                     arg(argv, i as usize).iter().fold(0u64, |a, &c| a * 10 + (c.wrapping_sub(b'0')) as u64)
                 } else { d };
                 return fsx::fsx(dir, num(3, 10000).max(1), num(4, 0x9E3779B97F4A7C15));
+            }
+            b"cmpto" if argc >= 5 => {
+                let len = arg(argv, 4).iter().filter(|c| c.is_ascii_digit()).fold(0u64, |a, &c| a * 10 + (c - b'0') as u64);
+                return cmpto::cmpto(*argv.add(2), *argv.add(3), len);
             }
             b"trunc_cold" => return trunc::trunc_cold(dir),
             b"tailinj" if argc >= 6 => return tailinj::tailinj(dir, arg(argv, 3), arg(argv, 4), arg(argv, 5)),

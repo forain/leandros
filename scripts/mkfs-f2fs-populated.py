@@ -494,7 +494,7 @@ def main():
         "waittest", "sigchldtest", "sigtest2", "jobtest", "exectest", "scmtest", "epolltest", "wakepolltest", "kvmtest", "hevcstatelesstest", "smpwaketest", "idletest", "drmsmoke", "v3dmmutest", "v3dcputest", "v3dbocnt", "gpuqtest", "evtest2", "uinputtest", "evsplit", "vttest", "venustest", "i915test", "amdfaketest",
         "mount", "umount", "fstab", "lsblk", "lspci", "lsusb", "ping", "xattr",
         "meminfo", "dbusprobe", "uptrtest", "strtest", "loadkmap", "privtest", "memcpybench-musl", "sysbench", "ec2bench", "tcpresv", "tcpstream", "loshardtest", "nettest", "ip6test", "netlinktest", "nfttest", "udpselftest", "udptest", "pollnarrow", "wakelat", "listentag", "vfstag", "nettag2", "kparks", "klogpersist", "wdtd", "wdttest", "netcheck", "ec2init", "fsbench", "pcachetest",
-        "sndtest", "syscalltest", "uaccesstest", "camtest", "vdectest", "proctest", "proctest-cold.bin", "elfbsstest", "blkpgtest", "xfsrotest", "fsmodhold", "fusemini", "walktest", "blkzctest", "execdev", "chroottest", "nstest", "leakns", "procdirfdtest", "tuntest", "brtest", "cgtest", "clocktest", "ovltest", "ovlmknodtest", "idmaptest", "inotifytest", "captest", "devmemtest", "i2ctest", "i801test", "cdevtest", "usbfstest", "droptest", "mnttest", "seccomptest", "bpftest", "preadtest", "nvmebench", "kexectest", "memfdtest", "memfdbench", "conmontest", "exitracetest", "exitwrap", "kexec", "kmodctl", "kmodctltest", "suspendtest", "serrx", "netctl", "netctltest", "ps", "pstest", "btd", "btctl", "bttest", "bthid", "fusetest", "memfstest", "w", "users", "lastlog", "utmptest", "uevtest",
+        "sndtest", "syscalltest", "uaccesstest", "camtest", "vdectest", "proctest", "proctest-cold.bin", "elfbsstest", "blkpgtest", "xfsrotest", "fsmodhold", "fusemini", "walktest", "blkzctest", "execdev", "landlocktest", "chroottest", "nstest", "leakns", "procdirfdtest", "tuntest", "brtest", "cgtest", "clocktest", "ovltest", "ovlmknodtest", "idmaptest", "inotifytest", "captest", "devmemtest", "i2ctest", "i801test", "cdevtest", "usbfstest", "droptest", "mnttest", "seccomptest", "bpftest", "preadtest", "nvmebench", "kexectest", "memfdtest", "memfdbench", "conmontest", "exitracetest", "exitwrap", "kexec", "kmodctl", "kmodctltest", "suspendtest", "serrx", "netctl", "netctltest", "ps", "pstest", "btd", "btctl", "bttest", "bthid", "fusetest", "memfstest", "w", "users", "lastlog", "utmptest", "uevtest",
     ]
     for b in bins:
         p = os.path.join(userland_dir, b)
@@ -2872,6 +2872,12 @@ def main():
         m4_share_files.append(("/usr/share/xdg-desktop-portal", "portals.conf", os.path.join(_glue, "portals.conf")))
         m5_exec_files.append(("/usr/libexec", "xdg-desktop-portal-launch", os.path.join(_glue, "xdg-desktop-portal-launch")))
     _ap_owned = {e["path"]: e for e in _ap_entries if e["kind"] != "dir"}
+    # udisks ejects a medium with the program `eject`. busybox-static has it, but brings no links; the package eject
+    # puts its own into /usr/bin, which comes first in the PATH of udisksd (ports/udev/udev-env).
+    _eject = next((p for p in ("/usr/bin/eject", "/bin/busybox.static") if p in _ap_owned), None)
+    if _eject is None:
+        sys.exit("mkfs: neither eject nor busybox-static in the Alpine set: udisks could not eject a stick")
+    bin_files.append(("eject", _eject.encode(), S_IFLNK | 0o777))
     if not COSMIC_SRC:
         # /bin compat names: cosmic-session, greeter-launch and the panel spawn by bare name or /bin path, and the console
         # PATH is /bin alone. Symlinks, unowned by the apk db (cf. git above).

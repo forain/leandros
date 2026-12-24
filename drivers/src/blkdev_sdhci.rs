@@ -109,7 +109,7 @@ pub fn describe(idx: usize) -> Option<DiskDesc> {
         // The whole card: the VFS scans its MBR into mmcblk0p1..p4 itself.
         class: if whole { "mmcblk" } else { "vd" },
         ordinal: if whole { 0 } else { idx as u16 },
-        sys_parent: "",
+        sys_parent: crate::sdhci::sys_parent(),
         product: ("", ""),
     })
 }

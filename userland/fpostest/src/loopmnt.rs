@@ -7,7 +7,6 @@ use loops::{ctl, free_loop, status, AUTOCLEAR, CLR_FD, CONFIGURE, CTL_REMOVE};
 extern "C" {
     fn mount(src: *const std::ffi::c_char, dst: *const std::ffi::c_char, ty: *const std::ffi::c_char, fl: u64, data: *const u8) -> i32;
     fn umount2(dir: *const std::ffi::c_char, flags: i32) -> i32;
-    fn statfs(path: *const std::ffi::c_char, buf: *mut u64) -> i32;
 }
 const MS_RDONLY: u64 = 1;
 const MNT_DETACH: i32 = 2;
@@ -185,16 +184,13 @@ pub fn all(o: &mut Out, dir: &str) {
     }
     o.say(stuck == 0, "loop mount", "killed mounts keep nothing", format!("{stuck} of 40 devices still in use"));
 
-    // f2fs in a file on f2fs is refused; elsewhere this, which has only the magic number, is a broken volume.
+    // This has only the magic number of f2fs: a broken volume, also when the file is on f2fs itself.
     let mut bad = vec![0u8; 1 << 20];
     bad[1024..1028].copy_from_slice(&0xF2F5_2010u32.to_le_bytes());
     std::fs::write(&junk, bad).unwrap();
     let (n, fd) = attach(&junk);
-    let mut s = [0u64; 32];
-    let c = CString::new(dir).unwrap();
-    let on_f2fs = unsafe { statfs(c.as_ptr(), s.as_mut_ptr()) } == 0 && s[0] == 0xF2F5_2010;
     let e = mnt(&format!("/dev/loop{n}"), &outer, "f2fs");
-    o.say(if on_f2fs { e == EOPNOTSUPP } else { e != 0 && e != EOPNOTSUPP }, "loop mount", "f2fs", format!("errno {e}, the file is on f2fs: {on_f2fs}"));
+    o.say(e != 0 && e != EOPNOTSUPP, "loop mount", "a broken f2fs", format!("errno {e}"));
     unsafe { close(fd); }
     let end = free_again(n);
     o.say(end == ENXIO, "loop mount", "a failed mount keeps nothing", format!("status {end}"));

@@ -60,6 +60,8 @@ pub const BOOT_LOOPS: usize = 8;
 pub const MAX_LOOPS: usize = 256;
 /// Longest device name we store inline (`loop0p15` is 8).
 pub const NAME_MAX: usize = 16;
+/// Room for the name of a sysfs attribute, longer than any disk's.
+pub const DIRENT_MAX: usize = 32;
 
 /// Slot id naming `/dev/loop-control`, which is a *character* device with no
 /// registry entry of its own.
@@ -1083,9 +1085,7 @@ pub fn loop_read_only(name: &[u8]) -> Option<bool> {
 static MOUNTED: [AtomicU32; MAX_LOOPS] = [const { AtomicU32::new(0) }; MAX_LOOPS];
 /// The same by registry slot: of the device itself or of one partition.
 static MOUNTED_DEV: [AtomicU32; MAX_BDEV] = [const { AtomicU32::new(0) }; MAX_BDEV];
-/// The binding under which an f2fs volume was mounted from the device (`loop_f2fs_ok`).
-static F2FS_ON: [AtomicU64; MAX_LOOPS] = [const { AtomicU64::new(0) }; MAX_LOOPS];
-/// A new file for a mounted device against a new f2fs mount: one of them sees the other.
+/// New files for mounted devices, one after the other: two at the same time could make a circle.
 static CHAIN: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
 
 /// The mount is done with it. Sleeps: a device marked for that is released here.
@@ -1131,26 +1131,11 @@ fn below(mut kind: VnodeKind, f: &mut dyn FnMut(&fscore::serve::Serve, Option<u8
 
 /// File systems whose files are somewhere else than on a device of their own.
 fn elsewhere(sv: &fscore::serve::Serve) -> bool { sv.info.name == "overlay" || sv.info.features.has(fscore::FsFeatures::REMOTE) }
-fn f2fs_free(kind: VnodeKind) -> bool { below(kind, &mut |sv, _| sv.info.name == "f2fs" || elsewhere(sv)) == Some(false) }
 
 /// May the mounted loop device `n` have the file `kind` from now on? Under `CHAIN`. 0 or a negative errno.
 fn new_file_ok(n: u8, kind: VnodeKind) -> isize {
     // A file on a volume that is mounted from this very device would be read through itself.
-    if below(kind, &mut |sv, on| on == Some(n) || elsewhere(sv)) != Some(false) { return -22; }
-    let l = LOOPS.lock();
-    let f2fs = F2FS_ON.iter().zip(l.iter()).any(|(g, l)| l.bound && g.load(Ordering::SeqCst) == l.gen);
-    drop(l);
-    if f2fs && !f2fs_free(kind) { -95 } else { 0 }
-}
-
-/// Can the f2fs server mount the volume on `r`? It has one lock for all volumes and holds it while it mounts, unmounts and shuts
-/// down, so no request of the device may end in f2fs again: not directly, and not through a file system that has its files elsewhere.
-pub fn loop_f2fs_ok(r: &LoopRef) -> bool {
-    let _g = CHAIN.lock();
-    let Some(kind) = LOOP_FILES[r.n as usize].read().as_ref().map(|l| l.kind) else { return false };
-    let ok = f2fs_free(kind);
-    if ok { F2FS_ON[r.n as usize].store(r.bind, Ordering::SeqCst); }
-    ok
+    if below(kind, &mut |sv, on| on == Some(n) || elsewhere(sv)) == Some(false) { 0 } else { -22 }
 }
 
 // ── Public byte I/O ──────────────────────────────────────────────────────────
@@ -1782,7 +1767,7 @@ pub fn sysfs_node_id(path: &[u8]) -> Option<(u64, u32)> {
     let slash = path.iter().rposition(|&c| c == b'/')?;
     let (dev, level) = sysfs_dir(&path[..slash])?;
     let leaf = &path[slash + 1..];
-    let mut n = [0u8; NAME_MAX];
+    let mut n = [0u8; DIRENT_MAX];
     for idx in 0..32usize {
         let (l, d) = sysfs_dirent(dev, level, idx, &mut n)?;
         if !d && &n[..l] == leaf {
@@ -1807,7 +1792,7 @@ pub fn sysfs_node_by_id(id: u64) -> Option<(alloc::vec::Vec<u8>, u32)> {
     let (dev, level) = ((r / 32 / 8) as u16, ((r / 32) % 8) as u8);
     let g = dir_gen(dev, level)?;
     let mut p = sysfs_dir_path(dev, level)?;
-    let mut n = [0u8; NAME_MAX];
+    let mut n = [0u8; DIRENT_MAX];
     let (l, d) = sysfs_dirent(dev, level, idx, &mut n)?;
     if d { return None; }
     p.push(b'/');
@@ -1992,11 +1977,11 @@ fn attr_of(e: &BDev, key: &[u8], out: &mut [u8]) -> Option<usize> {
 
 /// The `idx`-th entry of sysfs directory `(dev, level)`. Returns the name
 /// length written into `out` and whether the entry is itself a directory.
-pub fn sysfs_dirent(dev: u16, level: u8, idx: usize, out: &mut [u8; NAME_MAX])
+pub fn sysfs_dirent(dev: u16, level: u8, idx: usize, out: &mut [u8; DIRENT_MAX])
     -> Option<(usize, bool)>
 {
-    let emit = |out: &mut [u8; NAME_MAX], s: &[u8], is_dir: bool| {
-        let n = s.len().min(NAME_MAX);
+    let emit = |out: &mut [u8; DIRENT_MAX], s: &[u8], is_dir: bool| {
+        let n = s.len().min(DIRENT_MAX);
         out[..n].copy_from_slice(&s[..n]);
         Some((n, is_dir))
     };

@@ -79,11 +79,11 @@ Real per-thread alternate-stack state (`Task::altstack_sp/size/flags`). `SA_ONST
 
 ### Fault siginfo
 
-Every user-committable fault vector delivers to a registered handler with a real `_sigfault` payload instead of only killing the task (`dbc96e5`): `si_addr` and `SEGV_MAPERR`/`SEGV_ACCERR`, `BUS_ADRALN`/`BUS_ADRERR`, `ILL_ILLOPC`, `FPE_INTDIV`/`FPE_FLTINV`, `TRAP_BRKPT`/`TRAP_TRACE`. `fault_signal` mirrors Linux's `force_sig_fault`: if the signal is `SIG_DFL`, `SIG_IGN`, or blocked, the process is killed rather than the signal deferred, because the faulting instruction would only fault again. The blocked check doubles as the re-entrancy guard — a handler runs with its own signal masked (unless `SA_NODEFER`), so a handler that faults again is killed instead of recursing. A fault's payload overwrites any earlier pending instance of the same signal, since a stale `kill(2)` payload would misdirect the handler inspecting `si_addr`. `siglongjmp` out of a fault handler works.
+Every user-committable fault vector delivers to a registered handler with a real `_sigfault` payload instead of only killing the task (`dbc96e5`): `si_addr` and `SEGV_MAPERR`/`SEGV_ACCERR`, `BUS_ADRALN`/`BUS_ADRERR`, `ILL_ILLOPC`, `FPE_INTDIV`/`FPE_FLTINV`, `TRAP_BRKPT`/`TRAP_TRACE` (a breakpoint on x86_64 is `SI_KERNEL` without an address, as on Linux). `fault_signal` mirrors Linux's `force_sig_fault`: if the signal is `SIG_DFL`, `SIG_IGN`, or blocked, the process is killed rather than the signal deferred, because the faulting instruction would only fault again. The blocked check doubles as the re-entrancy guard — a handler runs with its own signal masked (unless `SA_NODEFER`), so a handler that faults again is killed instead of recursing. A fault's payload overwrites any earlier pending instance of the same signal, since a stale `kill(2)` payload would misdirect the handler inspecting `si_addr`. `siglongjmp` out of a fault handler works.
 
 ### siginfo for everything else
 
-Every producer must say where a signal came from — `deliver_signal` takes a `SigInfo` with no default, because a zeroed payload is indistinguishable from a genuine `SI_USER` `kill()` and misreports every other origin (`9b27469`). `SI_USER` carries the sender's tgid and uid; `SI_TKILL` for `tkill`/`tgkill`; `SI_QUEUE` for `rt_sigqueueinfo`; `SI_TIMER` carries `si_timerid`, `si_overrun` and `si_value` (`sigev_value`) for POSIX timers; `SIGCHLD` carries `CLD_EXITED`/`CLD_KILLED`/`CLD_STOPPED`/`CLD_CONTINUED` with the child's pid, uid and status, derived from the same `ExitStatus` the wait status is (never `CLD_DUMPED`: there are no core dumps).
+Every producer must say where a signal came from — `deliver_signal` takes a `SigInfo` with no default, because a zeroed payload is indistinguishable from a genuine `SI_USER` `kill()` and misreports every other origin (`9b27469`). `SI_USER` carries the sender's tgid and uid; `SI_TKILL` for `tkill`/`tgkill`; `SI_QUEUE` for `rt_sigqueueinfo`; `SI_TIMER` carries `si_timerid`, `si_overrun` and `si_value` (`sigev_value`) for POSIX timers; `SIGCHLD` carries `CLD_EXITED`/`CLD_KILLED`/`CLD_DUMPED`/`CLD_STOPPED`/`CLD_CONTINUED` with the child's pid, uid and status, derived from the same `ExitStatus` the wait status is.
 
 ### Inheritance across fork, threads and exec
 
@@ -108,6 +108,10 @@ The dispatcher records `(nr, a0)` per CPU (`note_syscall_restart`, with a "no-ha
 ### sigsuspend, pause, sigtimedwait and temporary masks
 
 `rt_sigsuspend` installs a temporary mask and parks the caller's own mask in `Task::saved_sigmask`; the signal that ends the wait is delivered under the temporary mask and the handler frame's `uc_sigmask` puts the old one back. `ppoll`, `pselect6`, `epoll_pwait` and `epoll_pwait2` with a sigmask use the same mechanism (`masked_timed_wait`, Linux `set_user_sigmask` + `poll_select_finish`); any other result restores the caller's mask at once, so a signal only the temporary mask unblocked stays pending. Only a handler frame clears `saved_sigmask` — it used to be cleared whenever any signal was picked, so an ignored signal or a stop during a masked `ppoll`/`sigsuspend` left the temporary mask installed for good. `pause()` keeps the current mask (it used to install an empty one); `rt_sigsuspend(NULL)` is `EFAULT`; `rt_sigtimedwait` returns `EINTR` when some *other* handled signal arrives.
+
+### Core files
+
+A signal whose default action is "core" writes an ELF core file when the soft `RLIMIT_CORE` is at least a page (it starts at 0, so nothing is written unless asked for) and the process is dumpable. [`sched/src/coredump.rs`](../../sched/src/coredump.rs) decides and holds the process still: the thread that takes the signal has claimed the end of the process, the others park on their way to user mode, and once none is on a CPU their registers are at the top of their kernel stacks. [`kernel/src/coredump.rs`](../../kernel/src/coredump.rs) writes the file with the rights of that thread: named by `/proc/sys/kernel/core_pattern`, mode 0600, created anew and never through a link. In it are the notes gdb reads (registers of every thread, `siginfo`, auxiliary vector, mapped files), anonymous memory, written private file mappings and the first page of mapped ELF files, but nothing under `MADV_DONTDUMP`. Untouched pages are holes. Only a SIGKILL cuts it short. A thread that has not left its CPU after 2 s is left out, and another process that shares the memory (`CLONE_VM` without `CLONE_THREAD`) is not stopped, as on Linux: either can change memory while it is written. An old file of the same name is unlinked first; one that cannot be begun is removed again. A fault inside the kernel on a bad user pointer writes none, since locks may be held there. A thread confined by Landlock writes none either. Test: `proctest core_dump`, `core_pattern`.
 
 ### Job-control stops
 
@@ -150,7 +154,7 @@ Ctrl-T's task dump prints a stopped task as state `T` (see [../development/debug
 
 ## Limitations and open work
 
-- No core dumps; `WCOREDUMP` is never set.
+- Core files: `core_pattern` takes no pipe to a program (`|...` is EINVAL), there is no `/proc/<pid>/coredump_filter`, and a process without a free descriptor or on a file system without owners and modes leaves none.
 - `SIGEV_THREAD` has no kernel meaning (libc builds it on `SIGEV_THREAD_ID`); it is accepted and never signals.
 - `TIOCSIG` on a pty takes the signal number by value, as Linux does (it was read through a pointer until lane tiocsig, 2026-10-24).
 - A default-kill signal that arrives while a non-leader `execve` is de-threading is forwarded to the exec rather than dropped; see [processes.md](processes.md#exec-fatal-signals-and-clone-racing-a-group-exit).

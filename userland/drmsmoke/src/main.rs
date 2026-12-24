@@ -1331,7 +1331,7 @@ unsafe fn fmts_cases(fd: c_int) -> i32 {
     } else { report_skip(b"FMTS_ATOMIC_XRGB_ON_CURSOR_REFUSED"); }
     let mut dh = h;
     let _ = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut dh as *mut u32);
-    failures + fbargs_cases(fd) + handle_scope_cases(fd)
+    failures + fbargs_cases(fd) + handle_scope_cases(fd) + export_full_table_cases(fd)
 }
 
 /// Framebuffer creation: ADDFB, ADDFB2 and CREATE_FB (0x1002) share one set of
@@ -1430,6 +1430,76 @@ unsafe fn fbargs_cases(fd: c_int) -> i32 {
         && ioctl(r, 0xC00864BF, so.as_mut_ptr()) == 0 && so[0] != 0 && ioctl(r, 0xC00864C0, so.as_mut_ptr()) == 0;
     check(b"RENDER_NODE_ALLOWED", ok);
     close(r);
+    fails
+}
+
+/// A dma-buf export that finds no free descriptor gives its reference on the buffer back, once: the buffer stays while
+/// somebody has it (given back twice, it would go too early) and goes with the last one (never given back, it would stay).
+unsafe fn export_full_table_cases(fd: c_int) -> i32 {
+    let mut fails = 0;
+    let mut check = |name: &[u8], ok: bool| if !report(name, ok) { fails += 1; };
+    const ROUNDS: u32 = 12;
+    const MARK: u32 = 0x5EA1_ED00;
+    let (mut refused, mut kept, mut exported) = (true, true, true);
+    let mut size = 0u64;
+    let before = mem_free_kib();
+    for n in 0..ROUNDS {
+        let mut cd = DrmModeCreateDumb::default();
+        cd.width = 1280; cd.height = 800; cd.bpp = 32;
+        if ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut cd as *mut _) != 0 { check(b"EXPORT_FULL_TABLE_SETUP", false); return fails; }
+        size = cd.size;
+        let len = cd.size as usize;
+        let last = len / 4 - 1;
+        let mapped = || -> *mut u32 {
+            let mut md = DrmModeMapDumb { handle: cd.handle, pad: 0, offset: 0 };
+            if ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mut md as *mut _) != 0 { return core::ptr::null_mut(); }
+            let p = map_at(fd, len, md.offset);
+            if p as isize == MAP_FAILED_P { core::ptr::null_mut() } else { p as *mut u32 }
+        };
+        let p = mapped();
+        if p.is_null() { check(b"EXPORT_FULL_TABLE_SETUP", false); destroy_dumb(fd, cd.handle); return fails; }
+        core::ptr::write_volatile(p, MARK + n);
+        core::ptr::write_volatile(p.add(last), MARK + n);
+        munmap(p as *mut c_void, len);
+
+        let mut dups = [-1i32; 1100];
+        let (nd, full) = fill_fd_table(fd, &mut dups);
+        for _ in 0..3 {
+            let mut ph = DrmPrimeHandle { handle: cd.handle, flags: 0, fd: -1 };
+            let r = ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut ph as *mut _);
+            refused &= full && r != 0 && errno() == EMFILE;
+        }
+        for d in &dups[..nd] { close(*d); }
+
+        let q = mapped();
+        kept &= !q.is_null() && core::ptr::read_volatile(q) == MARK + n && core::ptr::read_volatile(q.add(last)) == MARK + n;
+        if !q.is_null() { munmap(q as *mut c_void, len); }
+        // Now there is a descriptor. The file alone keeps the buffer.
+        let mut ph = DrmPrimeHandle { handle: cd.handle, flags: 0, fd: -1 };
+        let ok = ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut ph as *mut _) == 0 && ph.fd >= 0;
+        destroy_dumb(fd, cd.handle);
+        if ok {
+            let r = map_at(ph.fd, len, 0);
+            exported &= r as isize != MAP_FAILED_P && core::ptr::read_volatile(r as *const u32) == MARK + n
+                && core::ptr::read_volatile((r as *const u32).add(last)) == MARK + n;
+            if r as isize != MAP_FAILED_P { munmap(r, len); }
+            close(ph.fd);
+        }
+        exported &= ok;
+    }
+    check(b"EXPORT_FULL_TABLE_EMFILE", refused);
+    check(b"EXPORT_FULL_TABLE_KEEPS_BUFFER", kept);
+    check(b"EXPORT_AFTER_FULL_TABLE", exported);
+    // Every buffer is gone, or all of them would be missing here; half of that is allowed for what others do meanwhile.
+    let all = size / 1024 * ROUNDS as u64;
+    let mut lost = u64::MAX;
+    for _ in 0..50 {
+        lost = before.saturating_sub(mem_free_kib());
+        if lost < all / 2 { break; }
+        usleep(100_000);
+    }
+    if lost >= all / 2 { print_dec(b"  KiB not back=", lost); }
+    check(b"EXPORT_FULL_TABLE_FREES_BUFFER", before != 0 && lost < all / 2);
     fails
 }
 

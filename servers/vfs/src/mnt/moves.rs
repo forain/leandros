@@ -186,6 +186,8 @@ fn has_name(p: &[u8], name: &[u8]) -> bool { !name.is_empty() && p.split(|&c| c 
 /// (File systems that a process serves are not asked: it need not answer. A path below their mount point stays as it is.)
 pub fn straight(p: &[u8], floor: &[u8], end: bool) -> Option<Vec<u8>> {
     if under(p, b"/proc") { return copied(p).ok(); }
+    // These are the VFS's own looks, not those of a confined caller.
+    let _free = sched::landlock::pause();
     let was = sched::set_strict_links(true);
     let r = straight_of(p, if floor == b"/" { b"" } else { floor }, end);
     sched::set_strict_links(was);

@@ -70,6 +70,8 @@ pub struct SchedSlot {
     /// count it as load), 2 = a `sched_yield` is in progress (becomes 1 at switch-out).
     /// Written only by the running task / its switch-out, never while queued.
     pub yl: AtomicU8,
+    /// Real-time priority, 0 = the fair class (`rt`). Written under `RQ[cpu]` while the task is not queued.
+    pub rt: AtomicU8,
     pub on_cpu: AtomicU32,
     /// Home CPU: whose queue the task is on / joins when it becomes Ready.
     pub cpu: AtomicU32,
@@ -144,6 +146,14 @@ pub struct SchedSlot {
     pub w_base: AtomicU32,
     /// Sleeping locks the task holds or is queued for, and its `must_finish_begin` sections (`ksync::klocks_held`).
     pub klocks: AtomicU32,
+    /// The task is in the part of a page fault that may sleep with something in hand (`killunwind::FaultMark`). Written by the
+    /// task alone.
+    pub in_fault: core::sync::atomic::AtomicBool,
+    /// Sleeps of the task that returned at once since its group began to end, `u8::MAX` once it has been told of the kill
+    /// (`RunQueue::end_wait_if_dying`). Under TASKS.
+    pub kill_seen: AtomicU8,
+    /// `wake_group` has woken the task for the end of its group. Under TASKS.
+    pub kill_woken: core::sync::atomic::AtomicBool,
     /// Block-device reads this thread issued (`note_block_read`): what tells
     /// a major fault from a page-cache hit.
     pub io_rd: AtomicU64,
@@ -151,6 +161,10 @@ pub struct SchedSlot {
     pub mem_refused: AtomicU32,
     /// sched_setaffinity mask mirror (CPU i = bit i; 0 = every CPU).
     pub aff: AtomicU64,
+    /// Order among real-time tasks of one priority; 0 = gets one when it is queued (`rt::joins`).
+    pub rt_seq: AtomicU64,
+    /// SCHED_RR: ticks left of its turn; 0 for the others.
+    pub rr: AtomicU8,
     /// The thread's epoll snapshot (lane percpu2; was `Task::ep_cache`
     /// under TASKS: ~11k TASKS holds/s during video playback). OWNER-ONLY:
     /// read and written only by the task itself while it holds the run
@@ -160,6 +174,10 @@ pub struct SchedSlot {
     ep_cache: core::cell::UnsafeCell<Option<alloc::boxed::Box<dyn core::any::Any + Send>>>,
     /// What the running call must give back (`crate::task_kept_swap`). Owner-only and moved out like `ep_cache`.
     kept: core::cell::UnsafeCell<Option<crate::TaskKept>>,
+    /// The task has a Landlock domain (`Task::landlock`). Set with the slot and by the task alone.
+    pub land: core::sync::atomic::AtomicBool,
+    /// The task's `landlock::Watch`, on its kernel stack; 0: none. Written and read by the task alone.
+    pub land_watch: AtomicUsize,
     /// Listener wake mailbox (lane percpu4): the wakes a parked epoll/poll
     /// listener had received when it was made Ready, moved out of
     /// `Task::listen.ring` by `Task::set_state` (Blocked -> Ready of a
@@ -414,6 +432,7 @@ pub(crate) fn charge(idx: usize, run_ns: u64) {
     if v >= s.vd.load(Ordering::Relaxed) {
         s.vd.store(v + Task::slice_vt(w as u32), Ordering::Relaxed);
     }
+    if s.rt.load(Ordering::Relaxed) != 0 { crate::rt::note_run(my_cpu() as usize, run_ns); }
 }
 
 // ── Run-guard owner accounting ──────────────────────────────────────────────
@@ -585,8 +604,17 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     s.klocks.store(0, Ordering::Relaxed);
     s.w_base.store(t.weight.max(1), Ordering::Relaxed);
     s.weight.store(crate::cgweight::effective(t.weight, t.cgroup), Ordering::Relaxed);
+    s.in_fault.store(false, Ordering::Relaxed);
+    s.kill_seen.store(0, Ordering::Relaxed);
+    s.kill_woken.store(false, Ordering::Relaxed);
+    s.land.store(t.landlock.is_some(), Ordering::Relaxed);
+    s.land_watch.store(0, Ordering::Relaxed);
     s.vr.store(0, Ordering::Relaxed);
     s.vd.store(0, Ordering::Relaxed);
+    let (rt, rr) = t.sched.slot();
+    s.rt.store(rt, Ordering::Relaxed);
+    s.rr.store(rr, Ordering::Relaxed);
+    s.rt_seq.store(0, Ordering::Relaxed);
     s.cpu_ns.store(0, Ordering::Relaxed);
     s.run.hw.store(0, Ordering::Relaxed);
     s.run.run_t0.store(0, Ordering::Release);

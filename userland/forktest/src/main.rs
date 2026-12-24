@@ -162,6 +162,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if !test_sigwait_kill() { failures += 1; }
     if !test_tcp_info() { failures += 1; }
     if !test_sigwait_kill_pidns() { failures += 1; }
+    if !test_clone_parent() { failures += 1; }
+    if !test_clone_parent_init() { failures += 1; }
 
     puts(b"--- forktest done ---\n\0".as_ptr());
     failures
@@ -1319,12 +1321,12 @@ unsafe fn test_failing_syscall_odd_args() -> bool {
 mod nr { pub const SOCKET: i64 = 198; pub const BIND: i64 = 200; pub const SENDTO: i64 = 206;
          pub const RECVFROM: i64 = 207; pub const EPOLL_CREATE1: i64 = 20; pub const EPOLL_CTL: i64 = 21;
          pub const UNSHARE: i64 = 97; pub const KILL: i64 = 129; pub const SIGPROCMASK: i64 = 135;
-         pub const SIGTIMEDWAIT: i64 = 137; pub const GETSOCKOPT: i64 = 209; }
+         pub const SIGTIMEDWAIT: i64 = 137; pub const GETPPID: i64 = 173; pub const GETSOCKOPT: i64 = 209; }
 #[cfg(target_arch = "x86_64")]
 mod nr { pub const SOCKET: i64 = 41; pub const BIND: i64 = 49; pub const SENDTO: i64 = 44;
          pub const RECVFROM: i64 = 45; pub const EPOLL_CREATE1: i64 = 291; pub const EPOLL_CTL: i64 = 233;
          pub const UNSHARE: i64 = 272; pub const KILL: i64 = 62; pub const SIGPROCMASK: i64 = 14;
-         pub const SIGTIMEDWAIT: i64 = 128; pub const GETSOCKOPT: i64 = 55; }
+         pub const SIGTIMEDWAIT: i64 = 128; pub const GETPPID: i64 = 110; pub const GETSOCKOPT: i64 = 55; }
 
 unsafe fn sys(n: i64, a: [i64; 6]) -> i64 { rt::raw_syscall(n, a) }
 
@@ -1609,4 +1611,75 @@ unsafe fn test_tcp_info() -> bool {
     let r = sys(nr::GETSOCKOPT, [s, 6, 11, buf.as_mut_ptr() as i64, &mut len as *mut u32 as i64, 0]);
     close(s as c_int);
     report(name, r == 0 && len >= 104 && buf[0] == 7)
+}
+
+const CLONE_PARENT_N: i64 = 0x8000;
+const WALL: c_int = 0x4000_0000;
+
+/// A thread of the middle process: a sibling made by a thread has the process's parent, not the thread's maker.
+extern "C" fn sibling_from_thread(pg: *mut c_void) -> *mut c_void {
+    unsafe {
+        let pg = pg as *mut AtomicU32;
+        let c = clone_plain(CLONE_PARENT_N);
+        if c == 0 { (*pg.add(5)).store(sys(nr::GETPPID, [0; 6]) as u32, Ordering::SeqCst); _exit(7); }
+        (*pg.add(4)).store(c as u32, Ordering::SeqCst);
+    }
+    core::ptr::null_mut()
+}
+
+/// CLONE_PARENT: what the middle process makes (fork, vfork and from a thread) is a child of this one. Only this one can wait
+/// for it, and it ends with the middle process's exit signal (SIGUSR1 here, so a wait without __WALL does not see it).
+unsafe fn test_clone_parent() -> bool {
+    let name = b"clone_parent\0";
+    let pg = shared_page() as *mut AtomicU32;
+    if pg.is_null() { return report(name, false); }
+    let (set, mut old) = (SIGUSR1_BIT, 0u64);
+    if sys(nr::SIGPROCMASK, [0, &set as *const u64 as i64, &mut old as *mut u64 as i64, 8, 0, 0]) != 0 { return report(name, false); }
+    let mid = rt::raw_syscall(NR_CLONE, [10, 0, 0, 0, 0, 0]) as pid_t;
+    if mid == 0 {
+        (*pg).store(sys(nr::GETPPID, [0; 6]) as u32, Ordering::SeqCst);
+        let c = clone_plain(CLONE_PARENT_N);
+        if c == 0 { (*pg.add(2)).store(sys(nr::GETPPID, [0; 6]) as u32, Ordering::SeqCst); _exit(5); }
+        (*pg.add(1)).store(c as u32, Ordering::SeqCst);
+        let mut st = 0;
+        if c < 0 || waitpid(c, &mut st, WALL) != -1 { _exit(1); } // ECHILD: not ours
+        let v = vfork_open_child(b"/dev/null\0".as_ptr(), 0x100 | 0x4000 | SIGCHLD_N | CLONE_PARENT_N);
+        (*pg.add(3)).store(v as u32, Ordering::SeqCst);
+        if v < 0 || waitpid(v as pid_t, &mut st, WALL) != -1 { _exit(2); }
+        let mut t = core::ptr::null_mut();
+        if pthread_create(&mut t, core::ptr::null(), sibling_from_thread, pg as *mut c_void) != 0 { _exit(3); }
+        pthread_join(t, core::ptr::null_mut());
+        _exit(0);
+    }
+    let mut st = -1;
+    let mut ok = mid > 0 && waitpid(mid, &mut st, WALL) == mid && st == 0;
+    let get = |i: usize| (*pg.add(i)).load(Ordering::SeqCst) as pid_t;
+    for (i, code) in [(1, Some(5)), (3, None), (4, Some(7))] {
+        let c = get(i);
+        if c <= 0 { ok = false; continue; }
+        ok &= waitpid(c, &mut st, 0) == -1; // its signal is not SIGCHLD
+        ok &= waitpid(c, &mut st, WALL) == c && wifexited(st) && code.is_none_or(|w| wexitstatus(st) == w);
+    }
+    let parent = get(0);
+    ok &= parent > 0 && get(2) == parent && get(5) == parent;
+    // Take the signals before the mask goes back: they would end this process.
+    let ts = [0i64; 2];
+    while sys(nr::SIGTIMEDWAIT, [&set as *const u64 as i64, 0, ts.as_ptr() as i64, 8, 0, 0]) == 10 {}
+    sys(nr::SIGPROCMASK, [2, &old as *const u64 as i64, 0, 8, 0, 0]);
+    report(name, ok)
+}
+
+/// The init of a PID namespace gets EINVAL for CLONE_PARENT, and may still fork.
+unsafe fn test_clone_parent_init() -> bool {
+    let name = b"clone_parent_init\0";
+    let pid = clone_plain(0x1000_0000 | 0x2000_0000);
+    if pid == 0 {
+        let c = clone_plain(CLONE_PARENT_N);
+        if c == 0 { _exit(0); }
+        if c != -22 { _exit(1); }
+        let c = clone_plain(0);
+        if c == 0 { _exit(6); }
+        _exit(if reap_code(c) == 6 { 0 } else { 2 });
+    }
+    report(name, pid > 0 && reap_code(pid) == 0)
 }

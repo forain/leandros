@@ -85,8 +85,16 @@ file system), and on the writable file systems (f2fs, tmpfs) `create_unlink_t1/t
 `untar_sim` (2000 files of 200 B - 14 KiB in 100 directories, create/write/utimens, then rm; a synthetic
 source-tree extraction), `untar_tar` (the same static busybox extracts the same archive on both systems, `kernel/` and `servers/`
 of the checkout, then `rm -r`; `$PERFAB_DIR/src.tar` is made once and kept, delete it for a new one), `copy_rw` and `copy_file_range` (64 MiB, with the final fsync).
-xfs is read-only on LeandrOS, so it only gets the read rows. Not run: FUSE passthrough (no passthrough
-file system in the Linux initramfs or as an APK in LeandrOS yet) and xfs reflink copy (read-only).
+xfs is read-only on LeandrOS, so it only gets the read rows. 
+FUSE and copies on xfs are groups of their own:
+
+* `--groups fuse`: `scripts/perfab/passfs`, a small Rust FUSE server that hands every request on to a directory, runs as the same static
+  binary in both guests over a tmpfs. The rows `fs_fuse/...` are the hot read rows and the write and copy rows, so their time is the kernel's
+  side of FUSE plus the same server. `prepare` builds it with cargo for `<arch>-unknown-linux-musl`.
+* `--groups fsc`: `copy_rw`, `copy_file_range` and `reflink_64m` (FICLONE of a 64 MiB file and an fsync, ns per clone) on the xfs image,
+  mounted writable. The harness gives LeandrOS `xfs.rw=1` and the image's fixed UUID. As long as LeandrOS writes no file data to xfs, its
+  side of these rows is an errno and there is no score.
+
 Cold rows write 3 to `/proc/sys/vm/drop_caches` first (see below); `dropcheck` is the proof row (`pass` = 1
 when the drop emptied `Cached:` and the re-read went back to the device).
 The report names the rows `fs_<fs>/<row>`; xfs rows `exec_small`/`mmap_*` on LeandrOS carry an errno until
@@ -112,9 +120,8 @@ shrinkers top-down (design: docs/design/colddrop.md). 1 = the `pagecache` shrink
 FILLING and mapped pages stay). 2 = `serve_names` (order 0: the dentry/inode/walk-memo caches of every fscore mount,
 open fds untouched), then `fs_meta` (order 2: `drop_block_caches_counted` of the Serve filesystems, e.g. xfs tags and
 extent runs) and `f2fs_cache` (order 2: the clean slots of every f2fs mount's block cache, synchronous, under the
-mount lock). 3 = both. Level 1 alone does not make a read cold on f2fs/xfs: both keep file data blocks in a private
-block cache that only level 2 clears, so ec2bench drops with 3. `/proc/leandros_shrink` has one line per shrinker
-(`name order calls objs freed_pages kept last_level last_ns`, header = drop counters), `/proc/vmstat` has
+mount lock). 3 = both. Level 1 alone does not make a read cold: names and metadata stay, so ec2bench drops with 3. `/proc/leandros_shrink` has one line per shrinker
+(`name order calls objs freed_pages kept last_level last_ns`, header = drop counters and runs for want of memory), `/proc/vmstat` has
 `drop_pagecache`, `drop_slab`, `pgpgin`. The in-guest test is `/bin/droptest` (suite `droptest`).
 
 ### Cold rows and `sectors`
@@ -126,6 +133,23 @@ not reach a cache, not that the filesystem is fast. Compare L/A `sectors` per ro
 is readahead, ~0 is a bug. Since lane colddrop blkdev `raw_read`, `raw_read_batch` and `raw_write` are accounted too (xfs
 reads through `raw_read`).
 
+## aarch64
+
+On an arm64 machine with KVM (a Pi 5 that runs Linux) the harness takes aarch64 guests by itself: `virt` with the host's GIC, the aarch64 Alpine
+kernel, UEFI firmware from the places `driver.py` knows. Four cores are too few for two guests, so both are pinned to the same three (two vCPUs
+and one for QEMU's other threads); the repetitions take turns and the waiting guest is idle. `PERFAB_MEM=2G` leaves an 8 GB board some room.
+A machine without zig, cargo and mkfs.xfs gets its working folder from another one:
+
+```bash
+PERFAB_ARCH=aarch64 PERFAB_DIR=<folder> scripts/perfab/perfab.sh prepare     # on the PC; also build the images: scripts/build-all.sh --arch aarch64
+rsync -a <folder>/ <pi>:<folder>/                                             # and the checkout with its images, first
+PERFAB_DIR=<folder> scripts/perfab/perfab.sh --groups "micro net blk fuse" all   # on the Pi
+```
+
+The groups `fs` and `fsc` also need the two images `fs-f2fs.img` and `fs-xfs.img` in the folder; they are made at the first `up` on a machine
+with `mkfs.f2fs`, `mkfs.xfs` and sudo, and are the same for every architecture but for the program in `bin/nop`, so make them on the Pi for the `exec` row.
+The aarch64 mode was written without a run on a Pi.
+
 ## Clock
 
 The host's clocksource may be `hpet` (check `/sys/devices/system/clocksource/clocksource0/current_clocksource`);
@@ -135,8 +159,7 @@ EC2 (vDSO, ~17 ns here). Do not drop it: it would make LeandrOS look better than
 
 ## What it does not cover
 
-* aarch64: perf numbers need KVM on an arm64 host (never TCG). The Pi 5 is the only such machine and is
-  shared with trials, so there is no aarch64 mode yet; the harness is arch-neutral except for the QEMU line.
+* aarch64 off a Pi 5: the numbers need KVM on an arm64 host, never TCG (see below).
 * Guest-to-host virtio-net throughput: QEMU's user-mode network measures slirp, not the guest. The network
   rows are loopback inside the guest, as in the EC2 baseline.
 * Disk numbers include the host's NVMe and the XFS file below the emulated controller, identical for both

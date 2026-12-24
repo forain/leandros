@@ -142,6 +142,8 @@ pub const CLD_KILLED: i32 = 2;
 /// never sets `WCOREDUMP`'s 0x80 bit either. Named so the two stay consistent
 /// if that ever changes.
 pub const CLD_DUMPED: i32 = 3;
+/// SIGCHLD: a traced thread has stopped for its tracer; `si_status` is the signal or the event.
+pub const CLD_TRAPPED: i32 = 4;
 /// SIGCHLD: the child was stopped by a signal; `si_status` is that signal.
 pub const CLD_STOPPED: i32 = 5;
 /// SIGCHLD: a stopped child was resumed by SIGCONT; `si_status` is SIGCONT.
@@ -308,8 +310,10 @@ pub const NOFILE_DEFAULT_MAX: u64 = 524_288;
 /// RLIMIT_SIGPENDING is a quarter of the real-time signal queue (see `rtq`).
 /// RLIMIT_MSGQUEUE is Linux's default, for the message queues a user has made.
 /// RLIMIT_NOFILE starts at soft 1024 / hard 524288 and is enforced by the fd tables.
+/// RLIMIT_CORE is soft 0, as on Linux: a core file only for who asks for it.
 pub const RLIMIT_DEFAULTS: [[u64; 2]; RLIM_NLIMITS] = {
     let mut l = [[RLIM_INFINITY, RLIM_INFINITY]; RLIM_NLIMITS];
+    l[RLIMIT_CORE] = [0, RLIM_INFINITY];
     l[RLIMIT_NPROC] = [crate::runqueue::MAX_PROCESSES as u64, crate::runqueue::MAX_PROCESSES as u64];
     l[RLIMIT_SIGPENDING] = [crate::rtq::PER_USER, crate::rtq::PER_USER];
     l[RLIMIT_MSGQUEUE] = [819_200, 819_200];
@@ -331,6 +335,8 @@ pub struct Task {
     pub pid:          Pid,
     pub state:        TaskState,
     pub priority:     i8,
+    /// sched_setscheduler(2) (`rt`).
+    pub sched:        crate::rt::Policy,
     // Lane percpu: the run guard (`on_cpu`), the EEVDF entity (vruntime,
     // vdeadline), the CPU-time counters (`cpu_ns`, `sys_ns`) and the saved
     // syscall clock live in `crate::slot::SCHED[self.slot]`, where the
@@ -475,7 +481,10 @@ pub struct Task {
     /// group kill runs; read back by `wait_scan` and the reap paths so
     /// `wait4` can report `WIFSIGNALED`/`WTERMSIG` instead of a normal exit
     /// with the shell's `128 + signo` code. Valid only when `state == Zombie`.
+    /// With bit 7 set it left a core file (`coredump::DUMPED`).
     pub term_signal:  u8,
+    /// On the leader: the thread that writes the process's core file now, or 0 (`coredump`).
+    pub core_by:      Pid,
     /// Dedicated reply port for sys_call.  Allocated at spawn; freed on exit.
     /// `u32::MAX` = not yet allocated.
     pub reply_port:   u32,
@@ -547,6 +556,17 @@ pub struct Task {
     /// seccomp filter chain head (lane seccore); inherited at clone/fork under
     /// the child-insert RUN_QUEUE hold, kept across execve.
     pub seccomp: crate::seccomp::SeccompSlot,
+    /// The newest Landlock layer; inherited and kept like the filters. Changed under RUN_QUEUE, by the thread itself.
+    pub landlock: Option<alloc::sync::Arc<crate::landlock::Domain>>,
+    /// This thread as a tracee, and as a tracer (`ptrace.rs`). All under RUN_QUEUE.
+    pub ptrace: Option<alloc::boxed::Box<crate::ptrace::Link>>,
+    /// It traces, or traced, somebody.
+    pub tracer_used: bool,
+    pub dead_tracees: crate::ptrace::DeadList,
+    /// Its execve is deciding about credentials: nobody attaches to the process meanwhile (`ptrace::ExecGuard`).
+    pub exec_guard: bool,
+    /// Leader only: `prctl(PR_SET_PTRACER)`, a process id, 0 = none, u32::MAX = anybody.
+    pub ptracer: Pid,
     /// Resource limits (`getrlimit`/`setrlimit`/`prlimit64`), `[cur, max]`
     /// per `RLIMIT_*`. Per process: read and written on the thread-group
     /// leader only, copied to a forked child, kept across execve.
@@ -670,6 +690,8 @@ pub struct Task {
     /// Thread-group leader only: the signal that stopped the group, or 0
     /// while it is running. `wait4(WUNTRACED)` reports it as `WSTOPSIG`.
     pub stop_signal: u8,
+    /// Leader only: the name of the process once its last thread has ended (`/proc/<pid>/comm`, `Name:` of a zombie).
+    pub end_comm: Option<crate::Comm>,
     /// Leader only: the current stop has been reported to a waiter (so the
     /// same stop is never reported twice).
     pub stop_reported: bool,
@@ -685,6 +707,11 @@ pub struct Task {
     /// (see `sched::claim_group_exit`). A leader that is gone means the same
     /// thing as a foreign owner: the group is dying, just exit.
     pub group_exit_owner: Pid,
+    /// Leader only: `monotonic_ns` when the group began to end with every thread running its own exit (`killunwind`), 0 while it
+    /// lives, is exec'ing or is ended by the owner's loop.
+    pub group_dying: u64,
+    /// The process's exit code, valid while `group_dying` is set.
+    pub group_exit_code: i32,
     /// Marked Zombie by a sibling's group kill while it was on a CPU (lane
     /// loginhang). The dispatch loop reaps such a thread when it switches out
     /// â unless it has meanwhile taken a sleeping kernel lock, in which case
@@ -762,6 +789,8 @@ pub struct Task {
     /// What an exec of this thread has built so far, while it waits for something (`crate::exec_image_swap`). Here for the same
     /// reason; dropped with the task.
     pub exec_image: crate::ExecImage,
+    /// Other things it holds outside the process (`crate::exec_kept_swap`): for the same reason; dropped with the task.
+    pub exec_kept: [Option<crate::TaskKept>; 2],
     /// What a task killed inside a file-system call had borrowed (`fsctx::borrow_cred`), put here when it leaves its slot so
     /// that the reaper drops it outside every lock. Nothing reads it.
     pub borrowed_cred: Option<alloc::sync::Arc<xattr::Cred>>,
@@ -928,6 +957,7 @@ impl Task {
             pid,
             state: TaskState::Ready,
             priority: 0,
+            sched: crate::rt::Policy::NORMAL,
             weight: nice_to_weight(0),
             dead_cpu_ns: 0,
             dead_sys_ns: 0,
@@ -972,6 +1002,7 @@ impl Task {
             address_space: None,
             exit_code: 0,
             term_signal: 0,
+            core_by: 0,
             reply_port: u32::MAX,
             ppid: 0,
             tgid: pid,
@@ -1033,9 +1064,12 @@ impl Task {
             stop_pending: false,
             frozen: false,
             stop_signal: 0,
+            end_comm: None,
             stop_reported: false,
             cont_pending: false,
             group_exit_owner: 0,
+            group_dying: 0,
+            group_exit_code: 0,
             group_killed: false,
             mm_released: false,
             notice_deferred: false,
@@ -1047,11 +1081,14 @@ impl Task {
             sig_hint: core::sync::atomic::AtomicU32::new(1),
             vcpu_mode: core::sync::atomic::AtomicU8::new(VCPU_OUTSIDE),
             seccomp: crate::seccomp::SeccompSlot::new(),
+            landlock: None,
+            ptrace: None, tracer_used: false, dead_tracees: Default::default(), exec_guard: false, ptracer: 0,
             listen: crate::PollListen::OFF,
             ep_cache: None,
             kept: None,
             exec_text: [None, None],
             exec_image: crate::ExecImage::NONE,
+            exec_kept: [None, None],
             borrowed_cred: None,
             slot: crate::slot::NO_SLOT,
             magic: crate::slot::TASK_MAGIC,
@@ -1176,6 +1213,7 @@ impl Task {
 
         let priority_ptr = (dest as usize + core::mem::offset_of!(Task, priority)) as *mut i8;
         core::ptr::write_volatile(priority_ptr, 0);
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, sched)) as *mut crate::rt::Policy, crate::rt::Policy::NORMAL);
 
         let weight_ptr = (dest as usize + core::mem::offset_of!(Task, weight)) as *mut u32;
         core::ptr::write_volatile(weight_ptr, nice_to_weight(0));
@@ -1243,6 +1281,7 @@ impl Task {
 
         let term_signal_ptr = (dest as usize + core::mem::offset_of!(Task, term_signal)) as *mut u8;
         core::ptr::write_volatile(term_signal_ptr, 0);
+        core::ptr::write_volatile((dest as usize + core::mem::offset_of!(Task, core_by)) as *mut Pid, 0);
 
         let reply_port_ptr = (dest as usize + core::mem::offset_of!(Task, reply_port)) as *mut u32;
         core::ptr::write_volatile(reply_port_ptr, u32::MAX);
@@ -1342,6 +1381,8 @@ impl Task {
         core::ptr::write_volatile(cont_pending_ptr, false);
         let group_exit_owner_ptr = (dest as usize + core::mem::offset_of!(Task, group_exit_owner)) as *mut Pid;
         core::ptr::write_volatile(group_exit_owner_ptr, 0);
+        core::ptr::write_volatile((dest as usize + core::mem::offset_of!(Task, group_dying)) as *mut u64, 0);
+        core::ptr::write_volatile((dest as usize + core::mem::offset_of!(Task, group_exit_code)) as *mut i32, 0);
         let group_killed_ptr = (dest as usize + core::mem::offset_of!(Task, group_killed)) as *mut bool;
         core::ptr::write_volatile(group_killed_ptr, false);
         let mm_released_ptr = (dest as usize + core::mem::offset_of!(Task, mm_released)) as *mut bool;
@@ -1363,6 +1404,12 @@ impl Task {
         let seccomp_ptr = (dest as usize + core::mem::offset_of!(Task, seccomp))
             as *mut crate::seccomp::SeccompSlot;
         core::ptr::write(seccomp_ptr, crate::seccomp::SeccompSlot::new());
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, landlock)) as *mut Option<alloc::sync::Arc<crate::landlock::Domain>>, None);
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, ptrace)) as *mut Option<alloc::boxed::Box<crate::ptrace::Link>>, None);
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, tracer_used)) as *mut bool, false);
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, dead_tracees)) as *mut crate::ptrace::DeadList, Default::default());
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, exec_guard)) as *mut bool, false);
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, ptracer)) as *mut Pid, 0);
         let listen_ptr = (dest as usize + core::mem::offset_of!(Task, listen)) as *mut crate::PollListen;
         core::ptr::write_volatile(listen_ptr, crate::PollListen::OFF);
         let ep_cache_ptr = (dest as usize + core::mem::offset_of!(Task, ep_cache))
@@ -1372,6 +1419,7 @@ impl Task {
         let exec_text_ptr = (dest as usize + core::mem::offset_of!(Task, exec_text)) as *mut [Option<crate::ExeText>; 2];
         core::ptr::write(exec_text_ptr, [None, None]);
         core::ptr::write((dest as usize + core::mem::offset_of!(Task, exec_image)) as *mut crate::ExecImage, crate::ExecImage::NONE);
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, exec_kept)) as *mut [Option<crate::TaskKept>; 2], [None, None]);
         core::ptr::write((dest as usize + core::mem::offset_of!(Task, borrowed_cred)) as *mut Option<alloc::sync::Arc<xattr::Cred>>, None);
 
         let msg2 = b"Task::new_kernel_inplace: completed\r\n";
@@ -1397,6 +1445,7 @@ impl Task {
             pid,
             state: TaskState::Ready,
             priority: 0,
+            sched: crate::rt::Policy::NORMAL,
             weight: nice_to_weight(0),
             dead_cpu_ns: 0,
             dead_sys_ns: 0,
@@ -1438,6 +1487,7 @@ impl Task {
             address_space: None,
             exit_code: 0,
             term_signal: 0,
+            core_by: 0,
             reply_port: u32::MAX,
             ppid: 0,
             tgid: pid,
@@ -1499,9 +1549,12 @@ impl Task {
             stop_pending: false,
             frozen: false,
             stop_signal: 0,
+            end_comm: None,
             stop_reported: false,
             cont_pending: false,
             group_exit_owner: 0,
+            group_dying: 0,
+            group_exit_code: 0,
             group_killed: false,
             mm_released: false,
             notice_deferred: false,
@@ -1513,11 +1566,14 @@ impl Task {
             sig_hint: core::sync::atomic::AtomicU32::new(1),
             vcpu_mode: core::sync::atomic::AtomicU8::new(VCPU_OUTSIDE),
             seccomp: crate::seccomp::SeccompSlot::new(),
+            landlock: None,
+            ptrace: None, tracer_used: false, dead_tracees: Default::default(), exec_guard: false, ptracer: 0,
             listen: crate::PollListen::OFF,
             ep_cache: None,
             kept: None,
             exec_text: [None, None],
             exec_image: crate::ExecImage::NONE,
+            exec_kept: [None, None],
             borrowed_cred: None,
             slot: crate::slot::NO_SLOT,
             magic: crate::slot::TASK_MAGIC,

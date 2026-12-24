@@ -190,9 +190,22 @@ A kernel stack now has an unmapped guard region below it (December 2026, `mm/src
 
 A task left `Ready` on a CPU its affinity forbids while another CPU idles is pulled by the idle CPU (a `MISPLACED` check plus a cold fallback); the counters are in `/proc/rqhold`. Run-queue locks mask IRQs through the per-CPU held counter (lockdep-lite rules 1 to 3 now boot clean under `lockdep=strict` on x86-64). Under an x86 KVM host the steal time a guest sees is excluded from task run time and `vruntime` and shows in `/proc/stat`; thread CPU clocks are monotonic, including the running dispatch.
 
+## Scheduling policies
+
+`sched_setscheduler`, `sched_setparam` and `sched_setattr` give a thread SCHED_OTHER, FIFO, RR, BATCH or IDLE. The policy, the real-time priority and `SCHED_RESET_ON_FORK` are kept in `Task::sched`, inherited by `fork` and `clone`, and reported by the calls that read them and in `/proc/<pid>/stat` (fields 18, 19, 40, 41). Who may ask for what follows Linux (`RLIMIT_RTPRIO`, `RLIMIT_NICE`, `CAP_SYS_NICE`).
+
+They have an effect with the boot option `sched.rt=1` only ([sched/src/rt.rs](../../sched/src/rt.rs)):
+
+- A FIFO or RR thread goes before every fair one of its CPU, the highest priority first. It waits on the same per-CPU queue, marked in a second bitmap, so waking, stealing and balancing treat it like any other. A preempted thread keeps its place among equals; one that wakes, yields or, with RR, has had its 100 ms goes to the end.
+- When such a thread wakes and no CPU is idle, it goes to its own CPU or to the one that runs the lowest priority, and that CPU picks again at once.
+- Per CPU, real-time threads get at most 950 ms of each second while a fair thread waits. For the rest of the second the pick is the fair one.
+- IDLE is weight 3 in the fair class. BATCH is the same as OTHER.
+
+With the option off a pick tests one counter that is always 0. To measure the pick path, compare the `ctxsw` rows of `perfab` between two boots, `sched.rt=0` and `sched.rt=1`, on both architectures. `/proc/rqhold` has the counters `rt_picks` and `rt_held_back`.
+
 ## Limitations and open work
 
-- No real-time scheduling classes; `sched_get_priority_max/min` return 0.
+- The effect of the scheduling policies is off by default; there is no SCHED_DEADLINE, and a mutex holder inherits no priority.
 - More than 64 CPUs would need a wider TLB acknowledgement mask (and, on AArch64 beyond 256, a wider index table entry).
 - Plain `spin::Mutex` holders are invisible to `might_sleep()`; locks a sleeping path must not hold need to be `KSpinLock` or `TrackedMutex`.
 - (Fixed 2026-10-19, lane gpulock.) A console print made on a CPU that holds `VIRTIO_GPU` drained the console outbox into a framebuffer flush that spun for the lock it held. `fb_flush` now puts the dirty rectangle back when this CPU is the holder; the next flush, or the once-a-second console kick (`fb_flush_deferred`), sends it. `ktest=gpulock` reproduces it.

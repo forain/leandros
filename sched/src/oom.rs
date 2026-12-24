@@ -130,6 +130,7 @@ fn kill(v: &Pick) {
     PENDING.store(v.pid as u32, Ordering::Relaxed);
     PENDING_NS.store(unsafe { crate::arch_monotonic_ns() }, Ordering::Relaxed);
     PROG_FREE.store(mm::buddy::free_pages(), Ordering::Relaxed);
+    PROG_THREADS.store(u32::MAX, Ordering::Relaxed);
     PROG_NS.store(unsafe { crate::arch_monotonic_ns() }, Ordering::Relaxed);
     if crate::deliver_signal_to(v.pid, v.start, 9, crate::task::SigInfo::KERNEL) != 0 {
         // It ended by itself; its number may already be another process's, which is no victim and gives no memory back.
@@ -193,15 +194,34 @@ pub fn self_held_failures() -> alloc::vec::Vec<&'static str> {
     ].iter().filter(|c| !c.1).map(|c| c.0).collect()
 }
 
+/// With `killunwind`: a victim's threads leave the kernel by themselves, which takes as long as their waits. The victim keeps
+/// its turn while threads of it end or free memory grows, and loses it after this long without either.
+const STALL_NS: u64 = 2_000_000_000;
+/// The victim's threads when it last made progress.
+static PROG_THREADS: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn victim_progresses(threads: u32, now: u64) -> bool {
+    let free = mm::buddy::free_pages();
+    // Both only move one way, so that this ends.
+    let more = free > PROG_FREE.fetch_max(free, Ordering::Relaxed);
+    let fewer = threads < PROG_THREADS.fetch_min(threads, Ordering::Relaxed);
+    if more || fewer { PROG_NS.store(now, Ordering::Relaxed); return true; }
+    now.saturating_sub(PROG_NS.load(Ordering::Relaxed)) < STALL_NS
+}
+
 /// Is the last victim still expected to give memory back?
 fn victim_pending(me: Pid) -> bool {
     let p = PENDING.load(Ordering::Relaxed);
     if p == 0 { return false; }
     let now = unsafe { crate::arch_monotonic_ns() };
     let age = now.saturating_sub(PENDING_NS.load(Ordering::Relaxed));
-    let gone = crate::proc_mem_of(p as Pid).is_none();
+    let mem = crate::proc_mem_of(p as Pid);
+    let gone = mem.is_none();
     let own = p as Pid == me;
-    let v = judge(gone, own, own && mm::slab::nofail::in_scope(), age);
+    let v = match mem {
+        Some((_, threads)) if !own && crate::killunwind::on() => if victim_progresses(threads, now) { Judge::Wait } else { Judge::Over },
+        _ => judge(gone, own, own && mm::slab::nofail::in_scope(), age),
+    };
     if v == Judge::SelfHeld {
         // The victim is the task that waits for memory inside a nofail scope: its kill is held until the scope ends, which needs
         // memory. Give the victim up (it stays condemned) and judge again: pick() skips groups stuck in a scope (`held_groups`), so

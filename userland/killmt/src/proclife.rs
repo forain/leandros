@@ -46,6 +46,8 @@ extern "C" {
     fn alarm(s: u32) -> u32;
     fn signal(sig: i32, h: usize) -> usize;
     fn getppid() -> i32;
+    fn mount(src: *const u8, dir: *const u8, ty: *const u8, flags: u64, data: *const u8) -> i32;
+    fn umount2(dir: *const u8, flags: i32) -> i32;
     fn pthread_exit(v: *mut u8) -> !;
     fn readlink(p: *const u8, b: *mut u8, n: usize) -> isize;
     fn poll(fds: *mut PollFd, n: u64, timeout: i32) -> i32;
@@ -89,7 +91,7 @@ fn disposition(sig: i32) -> u64 {
 
 extern "C" fn usr2_handler(_: i32) {}
 
-pub const NAMES: [&str; 15] = ["own_table", "exit_settle", "exec_kill", "exec_clone", "exec_sibfault", "exec_sibkill", "exec_sibterm", "exec_tidkill", "exec_tidterm", "exec_exit", "exec_state", "leaderless_exit", "exec_leaderless", "exec_kidwait", "exit_kill"];
+pub const NAMES: [&str; 16] = ["own_table", "exit_settle", "exec_kill", "exec_clone", "exec_sibfault", "exec_sibkill", "exec_sibterm", "exec_tidkill", "exec_tidterm", "exec_exit", "exec_umount", "exec_state", "leaderless_exit", "exec_leaderless", "exec_kidwait", "exit_kill"];
 
 /// Run proclife mode `name` for `iters` iterations; prints PASS/FAIL.
 pub fn run(name: &str, iters: usize) -> bool {
@@ -102,6 +104,7 @@ pub fn run(name: &str, iters: usize) -> bool {
         "exec_tidterm" => exec_tidkill(iters.max(300), true),
         "exec_sibfault" => exec_sibfault(iters.max(300)),
         "exec_exit" => exec_exit(iters),
+        "exec_umount" => exec_umount(iters.clamp(60, 200)),
         "exec_clone" => exec_clone(iters.max(300)),
         "exec_state" => exec_state(iters.min(20)),
         "leaderless_exit" => leaderless_exit(iters.min(20)),
@@ -311,7 +314,7 @@ fn exec_clone(iters: usize) -> Result<String, String> {
 
 /// exec_exit's child: worker 0 execve()s while the leader calls
 /// exit_group(42) `delay_us` after the worker announced the exec.
-fn exec_exit_child(res: i32, delay_us: u64) -> ! {
+fn exec_exit_child(res: i32, delay_us: u64, image: &'static str) -> ! {
     let go = Arc::new(AtomicBool::new(false));
     for i in 0..2 {
         let go = go.clone();
@@ -319,7 +322,7 @@ fn exec_exit_child(res: i32, delay_us: u64) -> ! {
             if i == 1 { spin_forever(); }
             spin_for(Duration::from_millis(1));
             go.store(true, Ordering::SeqCst);
-            let path = cstr("/bin/killmt");
+            let path = cstr(image);
             let args = [cstr("killmt"), cstr("--exec-spin"), cstr(&res.to_string())];
             let argv: [*const u8; 4] = [args[0].as_ptr(), args[1].as_ptr(), args[2].as_ptr(), core::ptr::null()];
             let envp: [*const u8; 1] = [core::ptr::null()];
@@ -347,7 +350,7 @@ fn exec_exit(iters: usize) -> Result<String, String> {
         let delay = (it % 25) as u64 * 150;
         let pid = unsafe { fork() };
         if pid < 0 { return Err(format!("fork failed at {}", it)); }
-        if pid == 0 { unsafe { close(rp[0]); } exec_exit_child(rp[1], delay); }
+        if pid == 0 { unsafe { close(rp[0]); } exec_exit_child(rp[1], delay, "/bin/killmt"); }
         unsafe { close(rp[1]); }
         // Wait for an outcome, not for a fixed time: the process is reaped
         // (exit won) or the image announced itself (exec won). Under host
@@ -395,6 +398,65 @@ fn exec_exit(iters: usize) -> Result<String, String> {
         if r2 != -1 { return Err(format!("it {}: a second wait returned {} status 0x{:x}", it, r2, st2)); }
     }
     Ok(format!("{}/{}, exit won {} / exec won {}", iters, iters, exited, execd))
+}
+
+const UMOUNT_DIR: &str = "/tmp/killmt-exec-mnt";
+const UMOUNT_IMAGE: &str = "/tmp/killmt-exec-mnt/killmt";
+
+/// exec_umount: a process ends at any point of an exec of a file on its own tmpfs. What the exec had open must go with it:
+/// the file system can be unmounted afterwards.
+fn exec_umount(iters: usize) -> Result<String, String> {
+    let _ = std::fs::create_dir_all(MARK_DIR);
+    let _ = std::fs::create_dir_all(UMOUNT_DIR);
+    let (dir, ty) = (cstr(UMOUNT_DIR), cstr("tmpfs"));
+    if unsafe { mount(ty.as_ptr(), dir.as_ptr(), ty.as_ptr(), 0, core::ptr::null()) } != 0 {
+        return Err(format!("mount: {}", std::io::Error::last_os_error()));
+    }
+    let r = exec_umount_rounds(iters);
+    let t0 = Instant::now();
+    let left = loop {
+        if unsafe { umount2(dir.as_ptr(), 0) } == 0 { break None; }
+        let e = std::io::Error::last_os_error();
+        if t0.elapsed() > Duration::from_secs(5) { unsafe { umount2(dir.as_ptr(), 2 /* MNT_DETACH */); } break Some(e); }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let _ = std::fs::remove_dir(UMOUNT_DIR);
+    take_marks();
+    let n = r?;
+    match left {
+        None => Ok(format!("{} rounds, exit won {}", iters, n)),
+        Some(e) => Err(format!("umount after {} rounds: {}", iters, e)),
+    }
+}
+fn exec_umount_rounds(iters: usize) -> Result<usize, String> {
+    std::fs::copy("/bin/killmt", UMOUNT_IMAGE).map_err(|e| format!("copy: {}", e))?;
+    let mut exited = 0;
+    for it in 0..iters {
+        let mut rp = [0i32; 2];
+        if unsafe { pipe(rp.as_mut_ptr()) } != 0 { return Err(format!("pipe failed at {}", it)); }
+        // The exec starts 1 ms after the threads: from its first step to its last one.
+        let delay = (it % 60) as u64 * 25;
+        let pid = unsafe { fork() };
+        if pid < 0 { return Err(format!("fork failed at {}", it)); }
+        if pid == 0 { unsafe { close(rp[0]); } exec_exit_child(rp[1], delay, UMOUNT_IMAGE); }
+        unsafe { close(rp[1]); close(rp[0]); }
+        let mark = format!("{}/img-{}", MARK_DIR, pid);
+        let t0 = Instant::now();
+        let mut st = None;
+        while st.is_none() && !std::path::Path::new(&mark).exists() && t0.elapsed() < Duration::from_secs(20) {
+            st = wait_bounded(pid, 0, Duration::from_millis(2));
+        }
+        if st.is_none() {
+            unsafe { kill(pid, SIGKILL); }
+            st = wait_bounded(pid, 0, Duration::from_secs(20));
+        }
+        match st {
+            Some(s) if wifexited(s) && wexitstatus(s) == 42 => exited += 1,
+            Some(s) if wifsignaled(s) => {}
+            s => return Err(format!("it {}: child {} status {:x?}", it, pid, s)),
+        }
+    }
+    Ok(exited)
 }
 
 /// `parked`: sibling 2 parks on a futex instead of spinning — the thread a

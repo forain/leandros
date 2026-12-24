@@ -189,6 +189,7 @@ fn release_one(owner: KmodId, kind: RegKind, handle: u64) -> bool {
         RegKind::BRINGUP => true,
         RegKind::FSTYPE => super::exports::fs_release(handle),
         RegKind::CHRDEV => super::exports::chrdev_release(handle),
+        RegKind::PARAM => { super::exports::param_release(handle); true }
         RegKind::I2C => { super::exports::i2c_release_owner(owner); true }
         // Reserved (no claim group yet): nothing to take back.
         RegKind::BDEV => true,
@@ -212,7 +213,7 @@ pub fn busy_reason(id: KmodId) -> Option<&'static str> {
                 if let Some(why) = r { return Some(why); }
                 // A mount that left the mount table still writes: a detached one until its last file goes, any other until its
                 // unmount is through.
-                if drivers::blkdev::family_ids(h as usize).into_iter().any(|d| f2fs_server::dev_mounted(d) || crate::fstype::dev_mounted(d)) {
+                if drivers::blkdev::family_ids(h as usize).into_iter().any(|d| crate::f2fsfs::dev_mounted(d) || crate::fstype::dev_mounted(d)) {
                     return Some("detached mount");
                 }
             }

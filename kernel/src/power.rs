@@ -249,7 +249,7 @@ fn shutdown_prepare(state: u8) {
     for (name, o) in crate::fstype::finalize_serve_mounts() {
         plog(&alloc::format!("finalize {}: {:?}", name, o));
     }
-    let n = f2fs_server::shutdown_all();
+    let n = crate::f2fsfs::shutdown_all();
     serial_print_str("[POWER] filesystems synced; ");
     crate::print_number(n as u32);
     serial_print_str(" f2fs volume(s) committed with a clean-unmount checkpoint (the rest were already read-only)\n");
@@ -801,8 +801,24 @@ fn machine_restart(cfg: &RebootCfg) -> ! {
 /// What happens after a panic (Linux `panic=`): `panic=<n>` restarts after n seconds, a negative n at once, `panic=0` stays.
 /// `panic.reset=` is the older name and wins if both are given. `None`: not given or not a number, the machine stays, but a
 /// hardware watchdog that runs already may reset it. The Pi 5 has its own default (`rpi_misc::panic_end`).
+/// The sysctl kernel.panic wins over both.
 fn panic_policy() -> Option<i64> {
+    let set = PANIC_SET.load(Ordering::Relaxed);
+    if set != i64::MIN { return Some(set); }
     opt("panic.reset").or_else(|| opt("panic")).and_then(|v| v.parse::<i64>().ok())
+}
+
+/// kernel.panic, once somebody has set it.
+static PANIC_SET: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(i64::MIN);
+/// kernel.panic as it is shown: the seconds, 0: the machine stays.
+pub(crate) fn panic_timeout() -> i32 {
+    let default = if cfg!(all(target_arch = "aarch64", feature = "rpi5")) { 5 } else { 0 };
+    panic_policy().unwrap_or(default).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+pub(crate) fn set_panic_timeout(secs: i32) {
+    PANIC_SET.store(secs as i64, Ordering::Relaxed);
+    #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
+    drivers::rpi_misc::set_panic_secs(secs as i64);
 }
 
 /// Will the end of a panic restart the machine? (On the Pi 5 also without the option.)

@@ -37,14 +37,22 @@ config MODULES
 	  Modules are built by scripts/kmod/kmod-build.sh and loaded from the
 	  initrd or with finit_module(). Leave unset for an all-built-in kernel.
 
+config F2FS_FS
+	bool "F2FS file system (the root file system of every image)"
+	default y
+	help
+	  The read-write F2FS server (servers/f2fs). Every image this repository builds has an F2FS root, so
+	  say Y unless the root is an initrd or another file system: without it mount -t f2fs is ENODEV, and
+	  firmware files, which are read from the F2FS root, are not found.
+
 config XFS_FS
 	tristate "XFS filesystem server, read-only by default (xfs-server)"
 	default y
 	help
 	  Mount XFS V5 volumes (mount -t xfs -o ro /dev/vdX /mnt). Read-only by default: the block
 	  device is fenced against every writer while mounted. xfs.rw=1 with xfs.rw_uuid=<uuid> allows
-	  a read-write mount of the named volumes (built-in server only; so far it changes mode, owner
-	  and times, see docs/servers/filesystems.md). Other knobs on the kernel command line:
+	  a read-write mount of the named volumes (built-in server only; names and attributes, file
+	  data only with xfs.rw_data=1, see docs/servers/filesystems.md). Other knobs on the kernel command line:
 	  xfs.mountro=1 (downgrade a rw mount instead of EROFS), xfs.dirty=norecovery (read a volume
 	  with a dirty log as it lies), xfs.cache_mb=N (metadata cache, default 8). =m builds xfs.ko (needs
 	  MODULES=y): mount -t xfs autoloads it; the xfs.* kernel command line knobs do not apply to the

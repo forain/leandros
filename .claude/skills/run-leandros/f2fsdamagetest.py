@@ -24,7 +24,7 @@ import linuxtool  # noqa: E402
 linuxtool.install_infra_hook()
 
 BLOCK, LABEL, COMPRESS = 4096, "f2fsdamage", 0xFFFFFFFE
-SIZES = {"bad": 3 * BLOCK, "far": 3 * BLOCK, "comp": 4 * BLOCK, "tail": 1000, "good": 3 * BLOCK}
+SIZES = {"bad": 3 * BLOCK, "far": 3 * BLOCK, "comp": 4 * BLOCK, "tail": 1000, "inl": 1000, "good": 3 * BLOCK}
 
 
 def make(img):
@@ -52,7 +52,7 @@ def make(img):
             name = bytes(b[92:92 + min(struct.unpack_from("<I", b, 88)[0], 255)]).decode("latin1")
             if nid != ino or nid == 0 or name not in SIZES or struct.unpack_from("<Q", b, 16)[0] != SIZES[name]:
                 continue
-            if bool(b[3] & 2) != (name == "tail"):   # F2FS_INLINE_DATA
+            if bool(b[3] & 2) != (name in ("tail", "inl")):   # F2FS_INLINE_DATA
                 sys.exit(f"{name} is not stored as expected (i_inline {b[3]:#x})")
             slots = 360 + (struct.unpack_from("<H", b, 360)[0] if b[3] & 0x20 else 0)
             if name == "bad":

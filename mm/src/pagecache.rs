@@ -939,8 +939,7 @@ pub fn write_copy(key: u64, pgoff: u64, poff: usize, src: &[u8]) -> bool {
     true
 }
 
-/// Mark the cached page (`key`, `pgoff`) dirty whatever frame it is (a page just filled with the
-/// caller's bytes). False: not cached.
+/// Mark the cached page (`key`, `pgoff`) dirty whatever frame it is. False: not cached.
 pub fn dirty_at(key: u64, pgoff: u64) -> bool {
     let mut c = cache_lock();
     let fe = match c.files.get_mut(&key) { Some(f) => f, None => return false };
@@ -954,13 +953,15 @@ pub fn dirty_at(key: u64, pgoff: u64) -> bool {
     true
 }
 
-/// [`dirty_at`] of `n` pages from `pgoff` on in one lock hold. Returns the pages dirtied, up to the first that is not cached.
-pub fn dirty_run(key: u64, pgoff: u64, n: usize) -> usize {
+/// Mark `n` pages from `pgoff` on dirty in one lock hold, as far as they are the ones that fill `token` published with the caller's
+/// bytes: a clean page can be dropped, and read in anew without them. Returns the pages dirtied, up to the first other one.
+pub fn dirty_run(key: u64, pgoff: u64, n: usize, token: u32) -> usize {
     let mut c = cache_lock();
     let fe = match c.files.get_mut(&key) { Some(f) => f, None => return 0 };
     for i in 0..n {
-        let p = match fe.pages.get_mut(&(pgoff + i as u64)) { Some(p) if p.state == ST_UPTODATE && p.phys != 0 => p, _ => return i };
+        let p = match fe.pages.get_mut(&(pgoff + i as u64)) { Some(p) if p.state == ST_UPTODATE && p.phys != 0 && p.token == token => p, _ => return i };
         p.seq = p.seq.wrapping_add(1);
+        p.flags &= !F_ICLEAN;
         if p.flags & F_DIRTY == 0 {
             p.flags |= F_DIRTY;
             fe.note_dirty();
@@ -1062,6 +1063,13 @@ pub fn still_dirty(key: u64, pgoff: u64, phys: usize) -> bool {
     let c = cache_lock();
     c.files.get(&key).and_then(|f| f.pages.get(&pgoff))
         .map_or(false, |p| p.state == ST_UPTODATE && p.phys == phys && p.flags & F_DIRTY != 0)
+}
+
+/// The first dirty page of `key` from page `from` on. A page whose write-back has not finished counts.
+pub fn first_dirty(key: u64, from: u64) -> Option<u64> {
+    let c = cache_lock();
+    let f = c.files.get(&key).filter(|f| f.ndirty != 0)?;
+    f.pages.range(from..).find(|(_, p)| p.flags & F_DIRTY != 0).map(|(pg, _)| *pg)
 }
 
 /// Write-back of `d` finished (`ok`: the filesystem took the data). The

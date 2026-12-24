@@ -64,11 +64,22 @@ pub(crate) fn set_backlog(ns: u16, lid: u32, asked: i32) {
     drivers::netdev::kick();
 }
 
-/// The server's side of `listenq`.
-struct Srv;
+/// The server's side of `listenq`, for a stack of this network namespace.
+struct Srv(u16);
 impl crate::listenq::Host for Srv {
     fn arm(&mut self, set: &mut SocketSet<'static>, l: &Listen) -> Option<SocketHandle> { new_arm(set, l.ep, l.fam, l.cap) }
     fn next_seq(&mut self) -> u64 { INET_SEQ_GEN.fetch_add(1, Ordering::Relaxed) }
+    fn syncookies(&mut self) -> u32 {
+        // The place in the sysctl table never changes, and this runs after every poll.
+        static AT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+        let mut k = AT.load(Ordering::Relaxed);
+        if k == usize::MAX {
+            let Some(at) = sched::ns::netctl_find(b"ipv4/tcp_syncookies") else { return 0 };
+            k = at;
+            AT.store(k, Ordering::Relaxed);
+        }
+        sched::ns::netctl_get(self.0, k)
+    }
     fn gone(&mut self, l: &Listen, h: SocketHandle, set: &SocketSet<'static>) {
         if !crate::syngate::diag::enabled() { return; }
         let t = set.get::<tcp::Socket>(h);
@@ -174,7 +185,8 @@ fn try_create(sid: Sid, lid: u32, local: IpEndpoint, v6only: bool) -> Result<boo
     let backlog = BACKLOGS.lock().get(&lid).copied().unwrap_or(crate::listenq::ACCEPT_MAX);
     // A failed arm (no memory) leaves the entry without one, as a full queue does: `maintain_one` arms it later.
     let arm = new_arm(&mut s.socket_set, ep, fam, crate::shard::big_cap(sid));
-    s.listens.push(Listen { lid, ep, fam, cap: crate::shard::big_cap(sid), backlog, arm, queue: alloc::vec::Vec::new(), seq: 0 });
+    s.listens.push(Listen { lid, ep, fam, cap: crate::shard::big_cap(sid), backlog, arm, queue: alloc::vec::Vec::new(), seq: 0,
+        cookies: sid as usize != LO as usize && (sid as usize) < iface::SHARD_BASE && s.loopback_dev.is_none(), cookies_until: 0 });
     if let Some(b) = shard_bit(sid) { *SHARD_MASK.lock().entry(lid).or_insert(0) |= b; }
     Ok(true)
 }
@@ -279,10 +291,11 @@ fn destroy(sid: Sid, lid: u32) {
 /// their bloom bits, for when `keys` overflows into a bit wake.
 pub(crate) fn maintain(s: &mut NetStack, now: u64, keys: &mut sched::WakeKeys) -> u64 {
     if s.listens.is_empty() { return 0; }
+    let mut srv = Srv(s.interface.net_ns());
     let NetStack { socket_set, listens, pinned_dead, .. } = s;
     let mut mask = 0u64;
     for l in listens.iter_mut() {
-        if maintain_one(socket_set, pinned_dead, l, now, &mut Srv) {
+        if maintain_one(socket_set, pinned_dead, l, now, &mut srv) {
             keys.push(wake_key(l.lid));
             mask |= sched::poll_key_bit(wake_key(l.lid));
         }
@@ -293,18 +306,19 @@ pub(crate) fn maintain(s: &mut NetStack, now: u64, keys: &mut sched::WakeKeys) -
 /// The oldest completed connection of listener `lid` on stack `sid`, taken
 /// out of its queue (the caller owns the handle from now on). Takes that
 /// stack's lock.
-pub(crate) fn accept(sid: Sid, lid: u32) -> Option<SocketHandle> {
+pub(crate) fn accept(sid: Sid, lid: u32) -> Option<crate::listenq::Pending> {
     let mut moved = false;
     let r = (|| {
         let mut stack = stack_for(sid);
         let s = stack.as_mut()?;
+        let mut srv = Srv(s.interface.net_ns());
         let NetStack { socket_set, listens, pinned_dead, .. } = s;
         let l = listens.iter_mut().find(|l| l.lid == lid)?;
-        moved |= maintain_one(socket_set, pinned_dead, l, sched::monotonic_ns(), &mut Srv);
+        moved |= maintain_one(socket_set, pinned_dead, l, sched::monotonic_ns(), &mut srv);
         let i = l.queue.iter().position(|p| ready_state(socket_set.get::<tcp::Socket>(p.h).state()))?;
-        let h = l.queue.remove(i).h;
+        let h = l.queue.remove(i);
         // A slot freed in the queue: re-arm if it was full.
-        moved |= maintain_one(socket_set, pinned_dead, l, sched::monotonic_ns(), &mut Srv);
+        moved |= maintain_one(socket_set, pinned_dead, l, sched::monotonic_ns(), &mut srv);
         Some(h)
     })();
     // The daemon's own `maintain` runs after every poll, so this never
@@ -312,6 +326,22 @@ pub(crate) fn accept(sid: Sid, lid: u32) -> Option<SocketHandle> {
     // always woken) should a state ever change elsewhere.
     if moved { sched::wake_poll_key(wake_key(lid)); }
     r
+}
+
+/// `p`, that [`accept`] took on stack `sid`, waits again for the next accept, at its old place. Err: the listener is gone or
+/// there is no memory; the connection is the caller's to end.
+pub(crate) fn give_back(sid: Sid, lid: u32, p: crate::listenq::Pending) -> Result<(), SocketHandle> {
+    let mut stack = stack_for(sid);
+    let Some(s) = stack.as_mut() else { return Err(p.h) };
+    let mut srv = Srv(s.interface.net_ns());
+    let NetStack { socket_set, listens, pinned_dead, .. } = s;
+    let Some(l) = listens.iter_mut().find(|l| l.lid == lid) else { return Err(p.h) };
+    crate::listenq::put_back(l, p)?;
+    maintain_one(socket_set, pinned_dead, l, sched::monotonic_ns(), &mut srv);
+    drop(stack);
+    // Another acceptor may have found the queue empty meanwhile.
+    sched::wake_poll_key(wake_key(lid));
+    Ok(())
 }
 
 /// Whether a completed connection is waiting on stack `sid`, and the
@@ -349,7 +379,7 @@ pub(crate) fn backlog(lid: u32) -> (usize, usize) {
 /// listener with how many of the stacks it belongs on carry it. A line
 /// `missing` names a stack that should hold a listener and does not (the
 /// symptom lane pisshrace fixed: SYNs on that interface get an RST).
-pub(crate) fn proc_listen(w: &mut dyn core::fmt::Write) {
+pub(crate) fn proc_listen(w: &mut dyn core::fmt::Write, ns: u16) {
     let name = |sid: Sid| -> alloc::string::String {
         if sid == LO { return "lo".into(); }
         if sid as usize >= iface::SHARD_BASE { return alloc::format!("lo#{}", sid as usize - iface::SHARD_BASE); }
@@ -357,7 +387,7 @@ pub(crate) fn proc_listen(w: &mut dyn core::fmt::Write) {
             .map(|n| alloc::string::String::from(n.name())).unwrap_or_else(|| alloc::format!("sid{}", sid))
     };
     let mut have: alloc::vec::Vec<(Sid, u32)> = alloc::vec::Vec::new();
-    for sid in all_sids().chain(crate::shard::built_sids()) {
+    for sid in crate::procnet::sids(ns) {
         let nm = name(sid);
         let mut stack = stack_for(sid);
         let Some(s) = stack.as_mut() else { let _ = writeln!(w, "{} nostack", nm); continue };
@@ -370,6 +400,8 @@ pub(crate) fn proc_listen(w: &mut dyn core::fmt::Write) {
             let _ = writeln!(w, "{} lid {} port {} arm {} queue {}", nm, l.lid, l.ep.port, arm, l.queue.len());
         }
     }
+    // (Only those of namespace 0 are registered.)
+    if ns != 0 { return; }
     for (lid, (local, _)) in REGISTRY.lock().snapshot() {
         let want = stacks_for(0, local);
         let on = want.iter().filter(|sid| have.contains(&(**sid, lid))).count();

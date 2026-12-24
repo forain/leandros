@@ -5,8 +5,9 @@ hostunittest.py has the stand-alone test crates (*-tests); these here are built 
 tests by none. A crate with a #[test] that is in none of the lists below fails, so a new one cannot be forgotten.
 Host only, no boot, x86_64 runs only (HOST_ARCH_ONLY in runtests.py). Needs dosfstools, exfatprogs, mtools and xfsprogs.
 Warnings are errors, as in every build.
-Usage: hostcratetest.py [arch] [crate directory ...]   (arch ignored; default: all but SLOW, which are commands of their
-       own in the default run; HOSTUNIT_TARGET_DIR for the build output, default target/host-crates)
+Usage: hostcratetest.py [arch] [--part N/M | crate directory ...]   (arch ignored; default: all but SLOW, which are
+       commands of their own in the default run; --part: every M-th of them, from the N-th on, and part 1 also checks the
+       lists; HOSTUNIT_TARGET_DIR for the build output, default target/host-crates)
 """
 import os
 import re
@@ -19,16 +20,17 @@ CARGO = os.path.join(HERE, "../../../scripts/lib/deny-warnings/cargo")   # shows
 
 # crate directory: more arguments for cargo test
 CRATES = {d: [] for d in (
-    "arch/x86_64", "boot", "kvm", "lib/abi-noop", "lib/bt-host",
-    "lib/ebpf-cgdev", "lib/ext4-core", "lib/fat-core", "lib/fscrc", "lib/hevcparse",
+    "arch/x86_64", "boot", "kvm", "lib/abi-noop", "lib/bt-host", "lib/cputopo",
+    "lib/ebpf-cgdev", "lib/fat-core", "lib/fscrc", "lib/hevcparse",
     "lib/instsetup", "lib/kmod-abi", "lib/kmod-elf", "lib/kmod-fs", "lib/lockdep-core", "lib/mntopts", "lib/modconf", "lib/netctl-abi", "lib/nfs4",
     "lib/seccomp-bpf", "lib/sockfilter", "mm", "ports/sysbus", "servers/f2fs", "servers/fscore",
     "servers/overlay", "servers/vfs", "userland/espctl", "userland/grep", "userland/leandros-install",
     "userland/shadowfix", "userland/sshd", "userland/sshd/unit")}
 CRATES["drivers"] = ["--lib"]   # not its examples in comments, they are no tests; drivers/*-tests have the drivers behind features
 CRATES["servers/nfs"] = ["--no-default-features", "--features", "hosttest"]   # without the kernel's own crates
+CRATES["lib/nfs4"] = ["--features", "mock"]   # the client's tests need the server in there
 CRATES["drivers/usb"] = ["--features", "uvc"]   # its test is in the camera driver
-SLOW = {"lib/xfs-core": [], "lib/xfs-log": []}
+SLOW = {"lib/ext4-core": [], "lib/xfs-core": [], "lib/xfs-log": []}
 # Not run here, and why.
 NOT_HERE = {
     "sched": "does not link on the host; sched/wedge-tests runs the tests of wedge.rs",
@@ -60,6 +62,12 @@ def with_tests():
 def main():
     args = [a for a in sys.argv[1:] if a not in ("x86_64", "aarch64")]
     bad = 0
+    part, parts = 1, 1
+    if args[:1] == ["--part"]:
+        part, parts = map(int, args[1].split("/"))
+        args = args[2:]
+        if args or not 1 <= part <= parts:
+            sys.exit("hostcratetest: --part N/M stands alone, with N from 1 to M")
 
     def result(name, ok, n, text=""):
         nonlocal bad
@@ -68,7 +76,7 @@ def main():
             bad += 1
             print(text)
 
-    if not args:
+    if not args and part == 1:
         known = {**CRATES, **SLOW, **NOT_HERE}
         have = with_tests()
         result("list", have and have <= set(known), len(have),
@@ -77,7 +85,7 @@ def main():
     target = os.environ.get("HOSTUNIT_TARGET_DIR", os.path.join(REPO, "target/host-crates"))
     # optimised, with the overflow and debug checks of a debug build: the XFS tests take minutes otherwise
     env = {"CARGO_BUILD_WARNINGS": "deny", "CARGO_PROFILE_DEV_OPT_LEVEL": "2", **os.environ, "CARGO_UNSTABLE_WARNINGS": "true"}
-    for c in args or CRATES:
+    for c in args or list(CRATES)[part - 1::parts]:
         r = subprocess.run([CARGO, "test", "--manifest-path", os.path.join(REPO, c, "Cargo.toml"), "--target", host, "--target-dir", target,
                             *{**CRATES, **SLOW}.get(c, [])], cwd=REPO, env=env, capture_output=True, text=True, errors="replace")
         n = sum(int(x) for x in re.findall(r"^test result: \w+\. (\d+) passed", r.stdout, re.M))

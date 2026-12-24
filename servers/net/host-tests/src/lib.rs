@@ -25,6 +25,9 @@ pub(crate) mod lotap;
 #[path = "../../src/listenq.rs"]
 #[allow(dead_code)] // shared source: the kernel build checks it
 pub(crate) mod listenq;
+#[path = "../../src/tcplimit.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
+pub(crate) mod tcplimit;
 #[path = "../../src/pollwake.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod pollwake;

@@ -13,7 +13,7 @@ use nfs4::attr::{at, Attrs, SetAttrs, SetTime};
 use nfs4::client::Config;
 use nfs4::ops::Kind;
 use nfs4::proto::{acc, ft, st as nst, valid_name, OPEN_READ, OPEN_WRITE};
-use nfs4::{Client, Cred, Env, Error, Event, FileHandle, Open};
+use nfs4::{Client, Cred, Env, Error, Event, FileHandle, Locks, Open};
 use spin::Mutex;
 
 use crate::kenv::{self, MAX_NODES};
@@ -65,12 +65,15 @@ pub(crate) struct Node {
     /// The open that writes back what is still dirty after the last writer closed.
     pub keep: Option<Arc<Open>>,
     pub local: Option<Local>,
+    /// The record locks the server holds for us, and whether some of them have to be given back.
+    pub locks: Option<Arc<Locks>>,
+    pub lock_due: bool,
     /// Has pages in the cache.
     pub cached: bool,
     /// Renamed instead of removed while open: (directory, name) to remove after the last close.
     silly: Option<Silly>,
 }
-impl Node { fn idle(&self) -> bool { self.handles.is_empty() && self.keep.is_none() && self.local.is_none() && self.silly.is_none() } }
+impl Node { fn idle(&self) -> bool { self.handles.is_empty() && self.keep.is_none() && self.local.is_none() && self.locks.is_none() && self.silly.is_none() } }
 
 pub(crate) struct St { pub nodes: BTreeMap<u64, Node>, by_fh: BTreeMap<FileHandle, u64>, next_priv: u64, next_fh: u64, removals: Vec<Silly>,
     /// More nodes than this: some are forgotten.
@@ -274,7 +277,7 @@ impl NfsFs {
                     if let Some(o) = &old { s.by_fh.remove(&o.fh); }
                     s.by_fh.insert(*fh, ino);
                     s.nodes.insert(ino, Node { fh: *fh, kind: kind_of(a.ftype), used: asked, attr: attr_of(a, gen_of(fh)), change: a.change, expires: 0, life: 0, stamp: 0, mine: false,
-                        access: Vec::new(), name: None, link: None, verf: [0; 8], handles: BTreeMap::new(), keep: None, local: None, cached: false, silly: None });
+                        access: Vec::new(), name: None, link: None, verf: [0; 8], handles: BTreeMap::new(), keep: None, local: None, locks: None, lock_due: false, cached: false, silly: None });
                     ino
                 }
             };
@@ -435,6 +438,8 @@ impl NfsFs {
             let Some(mut h) = n.handles.remove(&fh.0) else { return };
             // Data left (a mapping, or a close that was interrupted): the flush thread writes it with this open.
             if dirty && h.wr && n.keep.is_none() && !n.handles.values().any(|x| x.wr) { n.keep = h.open.take(); }
+            // Locks were set through it that other programs still have: it is closed after the last of them.
+            if let (Some(o), Some(l)) = (&h.open, &n.locks) { if l.carries(o) { h.open = None; } }
             (h, n.handles.is_empty())
         };
         if let Some(o) = &h.open { self.c.close_soon(o); }
@@ -447,7 +452,7 @@ impl NfsFs {
             let mut s = self.st.lock();
             let s = &mut *s;
             let Some(n) = s.nodes.get_mut(&ino.0) else { return };
-            if !n.handles.is_empty() || n.keep.is_some() { return; }
+            if !n.handles.is_empty() || n.keep.is_some() || n.locks.is_some() { return; }
             match n.silly.take() { Some(x) => { s.removals.push(x); true } None => false }
         };
         if queued { nfs4::env::signal(&*self.env, &self.fl.ev); }
@@ -524,6 +529,7 @@ fn flush_loop(env: &dyn Env, fl: &Flusher, w: &Weak<NfsFs>) {
         let Some(fs) = w.upgrade() else { return };
         if fl.all.swap(false, AcqRel) { let _ = fs.flush_all(); }
         fs.flush_kept();
+        fs.settle_due();
         fs.remove_silly();
         drop(fs);
         env.wait(&fl.ev, seen, env.now_ns() + 30_000_000_000);
@@ -539,6 +545,7 @@ impl NfsFs {
         self.c.finish_within(self.o.last.0, self.o.last.1);
         // (Also what the flush thread lost before, unless syncfs has told of it.)
         if self.flush_all().is_err() || self.maps.sb.pending() { self.env.log("unmounted, but not all data could be written to the server"); }
+        self.drop_all_locks();
         self.remove_silly();
         self.fl.stop.store(true, Release);
         nfs4::env::signal(&*self.env, &self.fl.ev);
@@ -795,9 +802,17 @@ impl NfsFs { fn xattr_ok(&self, ns: XattrNs) -> R<()> { if ns == XattrNs::User &
 
 impl FileOps for NfsFs {
     fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> { let _f = kenv::Finish::new(); self.do_open(ino, flags, cx) }
-    fn flush(&self, ino: Ino, fh: Fh) -> R<()> { let _f = kenv::Finish::new(); if self.node(ino.0, |n| n.handles.get(&fh.0).is_some_and(|h| h.wr))? { self.flush_inode(ino, Some(fh)) } else { Ok(()) } }
+    fn flush(&self, ino: Ino, fh: Fh) -> R<()> { let _f = kenv::Finish::new();
+        let r = if self.node(ino.0, |n| n.handles.get(&fh.0).is_some_and(|h| h.wr))? { self.flush_inode(ino, Some(fh)) } else { Ok(()) };
+        self.locks_closed(ino);
+        r
+    }
     fn flush_pages(&self, ino: Ino) { let _f = kenv::Finish::new(); let _ = self.flush_inode(ino, None); }
-    fn release(&self, ino: Ino, fh: Fh) { let _f = kenv::Finish::new(); self.do_release(ino, fh) }
+    fn release(&self, ino: Ino, fh: Fh) { let _f = kenv::Finish::new(); self.locks_closed(ino); self.do_release(ino, fh) }
+    fn server_locks(&self, flock: bool) -> bool { if flock { self.o.lock_flock } else { self.o.lock_posix } }
+    fn set_lock(&self, ino: Ino, fh: Fh, start: u64, end: u64, want: Option<bool>, local: &mut dyn LocalLock) -> R<bool> { let _f = kenv::Finish::new(); self.do_set_lock(ino, fh, start, end, want, local) }
+    fn test_lock(&self, ino: Ino, fh: Fh, start: u64, end: u64, exclusive: bool) -> R<Option<(u64, u64, bool)>> { let _f = kenv::Finish::new(); self.do_test_lock(ino, fh, start, end, exclusive) }
+    fn locks_dropped(&self, ino: Ino) { self.locks_due(ino) }
     /// Changes of directories are on the server's disk when their request is answered; write-back leaves nothing unstable behind.
     fn fsync(&self, ino: Ino, fh: Fh, _datasync: bool) -> R<()> { let _f = kenv::Finish::new(); if self.node(ino.0, |n| n.kind == S_IFREG)? { self.flush_inode(ino, Some(fh)) } else { Ok(()) } }
     fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, _cx: &Cx) -> R<usize> { let _f = kenv::Finish::new(); self.read_at(ino, fh, off, dst, len) }

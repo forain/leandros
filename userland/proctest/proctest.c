@@ -35,7 +35,17 @@
  *                        under task/<tid>/)
  *   syscall_blocked      its /proc/<pid>/syscall is "nr 0xfd 0x.. x6 0xsp 0xpc"
  *   wchan_syscall_running  a busy child: wchan 0, syscall "running"
+ *   sys_topology         /sys: topology and caches of the CPUs, node 0
+ *   proc_net_netns       /proc/net and /proc/<pid>/net with two network namespaces
+ *   task_links           cwd, exe, ns, fd ... of one thread below task/<tid>
+ *   sys_listings         /sys: queue folders of disks, numbers of USB devices, SD card
+ *   sysctl_files         settings without an effect take only their value; kernel.panic, tcp_keepalive_* work
+ *   proc_write_errno     a write to a file of /proc that takes none: EINVAL below a process, EIO above
  *   proc_write_files     the files of /proc that take a write: value, right, fstatfs
+ *   kernel_log           /dev/kmsg records, /proc/kmsg, syslog(2)       [root]
+ *   dmesg_restrict       who may read the log at 0 and at 1             [root]
+ *   exe_name             /proc/<pid>/exe after a rename, a removal and through a bind mount
+ *   zombie_name          an ended process keeps its name until it is waited for
  *   login_session        /proc/<pid>/loginuid and sessionid: set once per login,
  *                        a new id each time, kept by orphans, changed with
  *                        CAP_AUDIT_CONTROL only, and by the task itself only
@@ -61,6 +71,17 @@
  *                        the signal per parent *thread* exit (leader too),
  *                        from any thread of the child, exactly once on the
  *                        last thread's raw exit (real-time signal, counted)
+ *   pdeathsig_exec / _exec_thread
+ *                        execve ends the thread that forked the child: once
+ *   core_dump            a crash with RLIMIT_CORE set leaves an ELF core file
+ *                        with every thread's registers and the memory; none
+ *                        with limit 0, for a process that is not dumpable and
+ *                        for SIGTERM; WCOREDUMP and CLD_DUMPED say which
+ *   core_pattern         %p, %s, %e and %% in the name            [root]
+ *   sched_policy         policy, priority and reset-on-fork are kept, inherited
+ *                        and reported; sched_setattr / sched_getattr  [root]
+ *   sched_rt             a FIFO thread runs before a fair one on its CPU, and
+ *                        leaves it a part (boot option sched.rt=1)    [root]
  *   stop_leaderless      SIGSTOP/SIGCONT of a child whose leader pthread_exited:
  *                        WUNTRACED/WCONTINUED + SIGCHLD CLD_STOPPED/CONTINUED
  *   stop_thread_sigchld  a worker thread takes SIGTSTP: the parent (not the
@@ -74,6 +95,7 @@
  */
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -83,20 +105,28 @@
 #include <sys/mount.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
+#include <sys/klog.h>
+#include <sys/uio.h>
+#include <poll.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/mount.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <sys/auxv.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -122,6 +152,7 @@
 #endif
 
 static int npass, nfail, nskip;
+static ssize_t proc_get(const char *path, char *b, size_t cap);
 
 static void pass(const char *n) { printf("%s: PASS\n", n); npass++; fflush(stdout); }
 static void skip(const char *n, const char *why) { printf("%s: SKIP %s\n", n, why); nskip++; fflush(stdout); }
@@ -416,6 +447,48 @@ static void sys_devices_cpu(void) {
     pass(n);
 }
 
+/* The topology, cache and node files: every CPU is among its own siblings, shares its first cache with itself, and node 0 has all. */
+static int in_list(const char *s, long n) {
+    while (*s) {
+        char *e; long a = strtol(s, &e, 10), b = a;
+        if (e == s) return 0;
+        if (*e == '-') b = strtol(e + 1, &e, 10);
+        if (n >= a && n <= b) return 1;
+        s = *e == ',' ? e + 1 : e;
+        if (*s == '\n') return 0;
+    }
+    return 0;
+}
+static void sys_topology(void) {
+    const char *n = "sys_topology";
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    char p[160], b[512];
+    int bad = 0;
+#define TOPO_READ(...) (snprintf(p, sizeof p, __VA_ARGS__), memset(b, 0, sizeof b), read_whole(p, b, sizeof b - 1))
+#define TOPO_BAD(...) do { printf("  %s: '%s' ", p, b); printf(__VA_ARGS__); printf("\n"); bad++; } while (0)
+    for (long c = 0; c < cpus; c++) {
+        static const char *lists[] = { "thread_siblings_list", "core_cpus_list", "cluster_cpus_list", "core_siblings_list", "package_cpus_list" };
+        for (int i = 0; i < 5; i++)
+            if (TOPO_READ("/sys/devices/system/cpu/cpu%ld/topology/%s", c, lists[i]) <= 0 || !in_list(b, c)) TOPO_BAD("without CPU %ld", c);
+        static const char *ids[] = { "physical_package_id", "core_id" };
+        for (int i = 0; i < 2; i++)
+            if (TOPO_READ("/sys/devices/system/cpu/cpu%ld/topology/%s", c, ids[i]) <= 0 || b[0] < '0' || b[0] > '9') TOPO_BAD("is no number");
+        if (TOPO_READ("/sys/devices/system/cpu/cpu%ld/cache/index0/level", c) > 0) {
+            if (b[0] < '1' || b[0] > '7') TOPO_BAD("is no level");
+            if (TOPO_READ("/sys/devices/system/cpu/cpu%ld/cache/index0/shared_cpu_list", c) <= 0 || !in_list(b, c)) TOPO_BAD("without CPU %ld", c);
+        }
+        snprintf(p, sizeof p, "/sys/devices/system/node/node0/cpu%ld/topology", c); b[0] = 0;
+        if (access(p, F_OK)) TOPO_BAD("%s", strerror(errno));
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%ld/node0/cpulist", c);
+        if (access(p, F_OK)) TOPO_BAD("%s", strerror(errno));
+    }
+    if (TOPO_READ("/sys/devices/system/node/node0/cpulist") <= 0 || !in_list(b, 0) || !in_list(b, cpus - 1)) TOPO_BAD("does not have every CPU");
+    if (TOPO_READ("/sys/devices/system/node/node0/meminfo") <= 0 || !strstr(b, "Node 0 MemTotal:")) TOPO_BAD("has no MemTotal");
+    if (TOPO_READ("/sys/devices/system/node/online") <= 0 || b[0] != '0') TOPO_BAD("without node 0");
+    if (TOPO_READ("/sys/kernel/mm/transparent_hugepage/enabled") <= 0 || !strchr(b, '[')) TOPO_BAD("has no choice");
+    if (bad) fail(n, "%d wrong", bad); else pass(n);
+}
+
 static void sysstat_whole(void) {
     const char *n = "sysstat_whole";
     size_t cap = 16 << 20;
@@ -605,6 +678,121 @@ static void proc_sys_conf_netns(void) {
     waitpid(c, &s, 0);
     if (WIFEXITED(s) && WEXITSTATUS(s) == 77) { skip(n, "(no new network namespace)"); return; }
     if (s) { fail(n, "child status %x (link %s)", s, link); return; }
+    pass(n);
+}
+
+/* The whole of `dir`/`file`, or what is left of `fd` when `dir` is NULL. -1: it can't be read. */
+static ssize_t net_text(const char *dir, const char *file, int fd, char *b, size_t cap) {
+    char p[96];
+    if (dir) { snprintf(p, sizeof p, "%s/%s", dir, file); fd = open(p, O_RDONLY); }
+    if (fd < 0) return -1;
+    size_t n = 0;
+    ssize_t r;
+    while (n < cap - 1 && (r = read(fd, b + n, cap - 1 - n)) > 0) n += r;
+    b[n] = 0;
+    if (dir) close(fd);
+    return n;
+}
+static int net_lines(const char *b) { int n = 0; for (; *b; b++) n += *b == '\n'; return n; }
+/* One socket of every kind on `port`; a unix one is called after it. */
+static int net_sockets(int port) {
+    int one = 1;
+    for (int v6 = 0; v6 < 2; v6++) for (int tcp = 0; tcp < 2; tcp++) {
+        int s = socket(v6 ? AF_INET6 : AF_INET, tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
+        struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
+        struct sockaddr_in6 a6 = { .sin6_family = AF_INET6, .sin6_port = htons(port) };
+        if (s < 0) return -1;
+        if (v6) setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
+        if (bind(s, v6 ? (void *)&a6 : (void *)&a, v6 ? sizeof a6 : sizeof a)) return -1;
+        if (tcp && listen(s, 1)) return -1;
+    }
+    struct sockaddr_un u = { .sun_family = AF_UNIX };
+    int s = socket(AF_UNIX, SOCK_STREAM, 0), l = snprintf(u.sun_path + 1, sizeof u.sun_path - 1, "netfiles-%d", port);
+    if (s < 0 || bind(s, (void *)&u, offsetof(struct sockaddr_un, sun_path) + 1 + l) || listen(s, 1)) return -1;
+    return 0;
+}
+/* The files in `dir` list the sockets on `own` and not those on `other`. 0, or which file is wrong (+10: it lists the others). */
+static int net_dir_ok(const char *dir, int own, int other) {
+    static const char *const f[] = { "tcp", "udp", "tcp6", "udp6", "unix" };
+    static char b[262144];
+    for (int i = 0; i < 5; i++) {
+        char a[24], o[24];
+        snprintf(a, sizeof a, i < 4 ? ":%04X " : "netfiles-%d\n", own);
+        snprintf(o, sizeof o, i < 4 ? ":%04X " : "netfiles-%d\n", other);
+        if (net_text(dir, f[i], -1, b, sizeof b) <= 0 || !strstr(b, a)) return 1 + i;
+        if (strstr(b, o)) return 11 + i;
+    }
+    return 0;
+}
+
+/* /proc/net has the files of the reader's network namespace, /proc/<pid>/net those of that process's, and an open file stays with
+ * the namespace it was opened in. */
+static void proc_net_netns(void) {
+    const char *n = "proc_net_netns";
+    enum { MINE = 7311, THEIRS = 7312 };
+    static char b[262144];
+    char dir[64], l[96];
+    int up[2], down[2], r, s = -1;
+    ssize_t k = readlink("/proc/net", l, sizeof l - 1);
+    if (k < 0 || (l[k] = 0, strcmp(l, "self/net"))) { fail(n, "/proc/net is no link to self/net"); return; }
+    struct stat st;
+    if (stat("/proc/self/net", &st) || (st.st_mode & 07777) != 0555 || !S_ISDIR(st.st_mode)) { fail(n, "/proc/self/net: mode %o", st.st_mode); return; }
+    if (stat("/proc/thread-self/net/tcp", &st) || (st.st_mode & 07777) != 0444 || !S_ISREG(st.st_mode)) { fail(n, "tcp: mode %o", st.st_mode); return; }
+    if (stat("/proc/net/no-such-file", &st) == 0 || errno != ENOENT) { fail(n, "a file that isn't there"); return; }
+    fflush(stdout);
+    if (pipe(up) || pipe(down)) { fail(n, "pipe"); return; }
+    /* The sockets go with a process of their own. */
+    pid_t c = fork();
+    if (c == 0) {
+        char x;
+        if (net_sockets(MINE)) _exit(40);
+        int raw = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+        int was = open("/proc/net/tcp", O_RDONLY), root = getuid() == 0;
+        /* An open file goes on without the process it was opened below. */
+        pid_t p = fork();
+        if (p == 0) for (;;) pause();
+        snprintf(dir, sizeof dir, "/proc/%d/net/tcp", (int)p);
+        int over = p > 0 ? open(dir, O_RDONLY) : -1;
+        if (p > 0) { kill(p, SIGKILL); waitpid(p, &s, 0); }
+        snprintf(l, sizeof l, ":%04X ", MINE);
+        if (over < 0 || net_text(NULL, NULL, over, b, sizeof b) <= 0 || !strstr(b, l)) _exit(51);
+        pid_t me = getpid(), g = fork();
+        if (g == 0) {
+            if (unshare(CLONE_NEWNET) && unshare(CLONE_NEWUSER | CLONE_NEWNET)) _exit(77);
+            if (net_sockets(THEIRS)) _exit(41);
+            if ((r = net_dir_ok("/proc/net", THEIRS, MINE))) _exit(100 + r);
+            if ((r = net_dir_ok("/proc/thread-self/net", THEIRS, MINE))) _exit(120 + r);
+            snprintf(dir, sizeof dir, "/proc/%d/net", (int)me);
+            if ((r = net_dir_ok(dir, MINE, THEIRS))) _exit(140 + r);
+            /* Opened before the move, read after it. */
+            snprintf(l, sizeof l, ":%04X ", MINE);
+            if (net_text(NULL, NULL, was, b, sizeof b) <= 0 || !strstr(b, l)) _exit(42);
+            /* No raw socket and no route here. */
+            if (net_text("/proc/net", "raw", -1, b, sizeof b) <= 0 || net_lines(b) != 1) _exit(43);
+            if (root && raw >= 0 && (net_text(dir, "raw", -1, b, sizeof b) <= 0 || net_lines(b) < 2)) _exit(44);
+            if (net_text("/proc/net", "route", -1, b, sizeof b) < 0 || net_lines(b) > 1) _exit(45);
+            if (write(up[1], "x", 1) != 1 || read(down[0], &x, 1) != 1) _exit(46);
+            _exit(0);
+        }
+        close(up[1]);
+        if (read(up[0], &x, 1) != 1) { waitpid(g, &s, 0); _exit(WIFEXITED(s) ? WEXITSTATUS(s) : 47); }
+        snprintf(dir, sizeof dir, "/proc/%d/net", (int)g);
+        r = net_dir_ok(dir, THEIRS, MINE);
+        if (!r && (r = net_dir_ok("/proc/net", MINE, THEIRS))) r += 20;
+        int late = net_text(dir, "tcp", -1, b, sizeof b) > 0 ? (snprintf(l, sizeof l, "%s/udp", dir), open(l, O_RDONLY)) : -1;
+        if (write(down[1], "x", 1) != 1) _exit(48);
+        waitpid(g, &s, 0);
+        if (r) _exit(160 + r);
+        if (!WIFEXITED(s) || WEXITSTATUS(s)) _exit(49);
+        /* The namespace is gone, the open file is still its own. */
+        snprintf(l, sizeof l, ":%04X ", MINE);
+        if (late < 0 || net_text(NULL, NULL, late, b, sizeof b) < 0 || strstr(b, l)) _exit(50);
+        _exit(0);
+    }
+    for (int i = 0; i < 2; i++) { close(up[i]); close(down[i]); }
+    waitpid(c, &s, 0);
+    if (WIFEXITED(s) && WEXITSTATUS(s) == 77) { skip(n, "(no new network namespace)"); return; }
+    if (s) { fail(n, "child status %x", s); return; }
     pass(n);
 }
 
@@ -1501,6 +1689,317 @@ static void pdeathsig_once(void) {
     pass(n);
 }
 
+/* exec: an execve ends the other threads. The child of such a thread gets the signal, once; the child of the thread that
+ * execs does not. With `from_thread` a thread execs and the main thread's child is the one to be told. */
+static volatile int pd_e_kids;
+static void pd_e_fork(int wfd) {
+    fflush(stdout);
+    if (fork() == 0) pd_child(wfd, SIGRTMIN + 4, 1, 6, 100);
+    __atomic_add_fetch(&pd_e_kids, 1, __ATOMIC_SEQ_CST);
+}
+static void pd_e_exec(void) {
+    while (__atomic_load_n(&pd_e_kids, __ATOMIC_SEQ_CST) != 2) usleep(1000);
+    usleep(100000); /* the children arm first */
+    execl("/proc/self/exe", "proctest", "--sleep", (char *)NULL);
+    _exit(1);
+}
+static int pd_e_fd[2];
+static int pd_e_thread_execs;
+static void *pd_e_worker(void *a) {
+    (void)a;
+    pd_e_fork(pd_e_fd[pd_e_thread_execs ? 0 : 1]);
+    if (pd_e_thread_execs) pd_e_exec();
+    for (;;) pause();
+}
+static void pdeathsig_exec(int from_thread) {
+    const char *n = from_thread ? "pdeathsig_exec_thread" : "pdeathsig_exec";
+    int own[2], other[2];
+    if (pipe2(own, O_CLOEXEC) || pipe2(other, O_CLOEXEC)) { fail(n, "pipe"); return; }
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        close(own[0]); close(other[0]);
+        pd_e_kids = 0;
+        pd_e_thread_execs = from_thread;
+        pd_e_fd[0] = own[1]; pd_e_fd[1] = other[1];
+        pthread_t t;
+        pthread_create(&t, NULL, pd_e_worker, NULL);
+        pd_e_fork(pd_e_fd[from_thread ? 1 : 0]);
+        if (!from_thread) pd_e_exec();
+        for (;;) pause();
+    }
+    close(own[1]); close(other[1]);
+    struct pdrec a[6], b[6];
+    int na = pd_read(own[0], a, 6), nb = pd_read(other[0], b, 6);
+    close(own[0]); close(other[0]);
+    kill(p, SIGKILL);
+    wait_for(p, 10000, 0);
+    if (na < 6 || nb < 6) { fail(n, "only %d and %d reports", na, nb); return; }
+    if (b[5].got != 1) { fail(n, "the ended thread's child got %d (want 1)", b[5].got); return; }
+    if (a[5].got != 0) { fail(n, "the exec'ing thread's child got %d (want 0)", a[5].got); return; }
+    if (a[5].ppid != p || b[5].ppid != p) { fail(n, "parents %d and %d, not %d", a[5].ppid, b[5].ppid, (int)p); return; }
+    pass(n);
+}
+
+/* ---- core files */
+#define CORE_MAGIC 0x636f7265c0de5a5aull
+static volatile uint64_t core_word = 0;
+static void *core_idle(void *a) { (void)a; for (;;) pause(); }
+static void *core_spin(void *a) { volatile unsigned long *n = a; for (;;) ++*n; }
+
+/* A child in `dir` that ends by `sig` (0: a bad store) with RLIMIT_CORE `lim`; its wait status, or -1. `secret`: where it
+ * put a page with MADV_DONTDUMP. */
+static int core_child(const char *dir, int sig, rlim_t lim, int dumpable, uintptr_t *secret, siginfo_t *si, pid_t *who) {
+    int fd[2];
+    if (pipe2(fd, O_CLOEXEC)) return -1;
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        struct rlimit r;
+        if (chdir(dir) || getrlimit(RLIMIT_CORE, &r)) _exit(90);
+        r.rlim_cur = lim;
+        if (setrlimit(RLIMIT_CORE, &r)) _exit(91);
+        prctl(PR_SET_DUMPABLE, dumpable);
+        core_word = CORE_MAGIC;
+        uint64_t *s = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (s == MAP_FAILED || madvise(s, 4096, MADV_DONTDUMP)) _exit(92);
+        s[0] = ~CORE_MAGIC;
+        /* Much address space that nobody touches: it costs nothing in the file. */
+        if (mmap(NULL, 1ul << 32, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0) == MAP_FAILED) _exit(93);
+        uintptr_t at = (uintptr_t)s;
+        if (write(fd[1], &at, sizeof at) != sizeof at) _exit(94);
+        static unsigned long spun;
+        pthread_t t;
+        pthread_create(&t, NULL, core_idle, NULL);
+        pthread_create(&t, NULL, core_spin, &spun);
+        while (!*(volatile unsigned long *)&spun) usleep(1000);
+        signal(sig ? sig : SIGSEGV, SIG_DFL);
+        if (sig) raise(sig); else *(volatile int *)8 = 1;
+        _exit(95);
+    }
+    close(fd[1]);
+    uintptr_t at = 0;
+    if (read(fd[0], &at, sizeof at) != sizeof at) at = 0;
+    close(fd[0]);
+    if (secret) *secret = at;
+    if (who) *who = p;
+    int ms = 0, st;
+    memset(si, 0, sizeof *si);
+    while (ms < 60000 && waitid(P_PID, p, si, WEXITED | WNOWAIT | WNOHANG) == 0 && si->si_pid == 0) { usleep(10000); ms += 10; }
+    if (si->si_pid == 0) kill(p, SIGKILL);
+    return waitpid(p, &st, 0) == p && si->si_pid ? st : -1;
+}
+
+/* The word at `va` in the core file, or 0: not in it. */
+static uint64_t core_at(int fd, const Elf64_Ehdr *e, uintptr_t va) {
+    for (int i = 0; i < e->e_phnum; i++) {
+        Elf64_Phdr h;
+        uint64_t w = 0;
+        if (pread(fd, &h, sizeof h, e->e_phoff + (off_t)i * sizeof h) != sizeof h) return 0;
+        if (h.p_type != PT_LOAD || va < h.p_vaddr || va + 8 > h.p_vaddr + h.p_filesz) continue;
+        return pread(fd, &w, 8, h.p_offset + (va - h.p_vaddr)) == 8 ? w : 0;
+    }
+    return 0;
+}
+
+static void core_dump(void) {
+    const char *n = "core_dump";
+    char dir[] = "/tmp/coreXXXXXX", path[64];
+    char pat[8] = "";
+    int f = open("/proc/sys/kernel/core_pattern", O_RDONLY);
+    if (f < 0 || read(f, pat, 7) < 4) { if (f >= 0) close(f); skip(n, "no core_pattern"); return; }
+    close(f);
+    if (strcmp(pat, "core\n")) { skip(n, "core_pattern is not \"core\""); return; }
+    if (!mkdtemp(dir)) { fail(n, "mkdtemp: %s", strerror(errno)); return; }
+    snprintf(path, sizeof path, "%s/core", dir);
+    siginfo_t si;
+    char why[160] = "";
+    static const struct { int sig; rlim_t lim; int dumpable; } none[] = {
+        { SIGABRT, 0, 1 }, { SIGABRT, RLIM_INFINITY, 0 }, { SIGTERM, RLIM_INFINITY, 1 } };
+    for (int i = 0; i < 3 && !*why; i++) {
+        int st = core_child(dir, none[i].sig, none[i].lim, none[i].dumpable, NULL, &si, NULL);
+        if (st != none[i].sig || si.si_code != CLD_KILLED) snprintf(why, sizeof why, "case %d: status %#x code %d", i, st, si.si_code);
+        else if (access(path, F_OK) == 0) snprintf(why, sizeof why, "case %d left a file", i);
+    }
+    static char notes[1 << 20];
+    static const int sigs[] = { 0, SIGABRT };
+    for (int i = 0; i < 2 && !*why; i++) {
+        int want = sigs[i] ? sigs[i] : SIGSEGV, fd = -1;
+        uintptr_t secret = 0;
+        int st = core_child(dir, sigs[i], RLIM_INFINITY, 1, &secret, &si, NULL);
+        struct stat s;
+        Elf64_Ehdr e;
+        Elf64_Phdr h;
+        if (!WIFSIGNALED(st) || WTERMSIG(st) != want || !WCOREDUMP(st) || si.si_code != CLD_DUMPED || si.si_status != want)
+            snprintf(why, sizeof why, "signal %d: status %#x code %d status %d", want, st, si.si_code, si.si_status);
+        else if ((fd = open(path, O_RDONLY)) < 0 || fstat(fd, &s)) snprintf(why, sizeof why, "no file: %s", strerror(errno));
+        else if ((s.st_mode & 07777) != 0600 || s.st_uid != geteuid()) snprintf(why, sizeof why, "mode %o uid %d", s.st_mode, (int)s.st_uid);
+        else if (pread(fd, &e, sizeof e, 0) != sizeof e || memcmp(e.e_ident, ELFMAG, 4) || e.e_type != ET_CORE || e.e_phnum < 3
+                 || pread(fd, &h, sizeof h, e.e_phoff) != sizeof h || h.p_type != PT_NOTE || h.p_filesz > sizeof notes
+                 || pread(fd, notes, h.p_filesz, h.p_offset) != (ssize_t)h.p_filesz) snprintf(why, sizeof why, "not a core file");
+        else {
+            int regs = 0, fp = 0, info = 0, aux = 0, files = 0, sig0 = 0;
+            for (size_t o = 0; o + 12 <= h.p_filesz;) {
+                Elf64_Nhdr *x = (void *)(notes + o);
+                char *d = notes + o + 12 + ((x->n_namesz + 3) & ~3u);
+                if (x->n_type == NT_PRSTATUS) { if (!regs++) memcpy(&sig0, d, 4); }
+                else if (x->n_type == NT_PRFPREG) fp++;
+                else if (x->n_type == NT_AUXV) aux++;
+                else if (x->n_type == 0x53494749) memcpy(&info, d, 4);
+                else if (x->n_type == 0x46494c45) files++;
+                o += 12 + ((x->n_namesz + 3) & ~3u) + ((x->n_descsz + 3) & ~3u);
+            }
+            if (regs != 3 || fp != 3 || sig0 != want || info != want || aux != 1 || files != 1)
+                snprintf(why, sizeof why, "notes: regs %d fp %d signals %d %d auxv %d files %d", regs, fp, sig0, info, aux, files);
+            else if (core_at(fd, &e, (uintptr_t)&core_word) != CORE_MAGIC) snprintf(why, sizeof why, "the memory is not in it");
+            else if (!secret || core_at(fd, &e, secret)) snprintf(why, sizeof why, "MADV_DONTDUMP memory is in it");
+            else if (s.st_blocks > (64 << 20) / 512) snprintf(why, sizeof why, "%lld blocks", (long long)s.st_blocks);
+        }
+        if (fd >= 0) close(fd);
+        /* The second file takes the place of the first. */
+    }
+    unlink(path);
+    if (rmdir(dir) && !*why) snprintf(why, sizeof why, "rmdir: %s", strerror(errno));
+    if (*why) fail(n, "%s", why); else pass(n);
+}
+
+static void core_pattern(void) {
+    const char *n = "core_pattern", *f = "/proc/sys/kernel/core_pattern";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    char old[160] = "", dir[] = "/tmp/corepXXXXXX", name[200], want[200];
+    int fd = open(f, O_RDWR);
+    ssize_t l = fd < 0 ? -1 : read(fd, old, sizeof old - 1);
+    if (l <= 0) { if (fd >= 0) close(fd); skip(n, "no core_pattern"); return; }
+    if (!mkdtemp(dir)) { close(fd); fail(n, "mkdtemp: %s", strerror(errno)); return; }
+    int w = snprintf(name, sizeof name, "%s/%%e.%%s.%%p%%%%", dir);
+    siginfo_t si;
+    pid_t p = 0;
+    int ok = pwrite(fd, name, w, 0) == w, st = ok ? core_child("/", SIGQUIT, RLIM_INFINITY, 1, NULL, &si, &p) : -1;
+    if (pwrite(fd, old, l, 0) != l) fail(n, "the old pattern could not be set again");
+    close(fd);
+    snprintf(want, sizeof want, "%s/proctest.%d.%d%%", dir, SIGQUIT, (int)p);
+    int there = unlink(want) == 0;
+    if (rmdir(dir) || !ok || !there || !WCOREDUMP(st)) fail(n, "set %d, status %#x, file %s: %s", ok, st, want, there ? "there" : "missing");
+    else pass(n);
+}
+
+/* ---- scheduling policies. Raw calls: musl's wrappers only return ENOSYS. */
+struct sattr { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t prio; uint64_t dl[3]; uint32_t util[2]; uint64_t more; };
+
+static int set_policy(int policy, int prio) { return syscall(SYS_sched_setscheduler, 0, policy, &prio); }
+
+/* Fields 18 (priority), 19 (nice), 40 (rt_priority), 41 (policy) of our stat. */
+static int stat_sched(int v[4]) {
+    char b[1024], *p;
+    int fd = open("/proc/self/stat", O_RDONLY);
+    ssize_t l = fd < 0 ? -1 : read(fd, b, sizeof b - 1);
+    if (fd >= 0) close(fd);
+    if (l <= 0) return -1;
+    b[l] = 0;
+    if (!(p = strrchr(b, ')'))) return -1;
+    p++;
+    for (int f = 3, k = 0; f <= 41; f++) {
+        if (!(p = strchr(p, ' '))) return -1;
+        p++;
+        if (f == 18 || f == 19 || f == 40 || f == 41) v[k++] = atoi(p);
+    }
+    return 0;
+}
+
+static int sched_policy_child(void) {
+    int prio = -1, v[4], st;
+    struct sattr a;
+    struct timespec ts;
+    if (syscall(SYS_sched_getscheduler, 0) != SCHED_OTHER) return 1;
+    if (set_policy(SCHED_FIFO, 0) != -1 || errno != EINVAL) return 2;
+    if (set_policy(SCHED_OTHER, 1) != -1 || errno != EINVAL) return 3;
+    if (set_policy(SCHED_RR | 0x40000000, 7)) return 4;
+    if (syscall(SYS_sched_getscheduler, 0) != (SCHED_RR | 0x40000000)) return 5;
+    if (syscall(SYS_sched_getparam, 0, &prio) || prio != 7) return 6;
+    if (syscall(SYS_sched_rr_get_interval, 0, &ts) || ts.tv_sec || ts.tv_nsec != 100000000) return 7;
+    if (stat_sched(v) || v[0] != -8 || v[1] != 0 || v[2] != 7 || v[3] != SCHED_RR) return 8;
+    /* Reset on fork: the child is an ordinary one. */
+    pid_t p = fork();
+    if (p == 0) _exit(syscall(SYS_sched_getscheduler, 0) != SCHED_OTHER);
+    if (p < 0 || waitpid(p, &st, 0) != p || st) return 9;
+    /* sched_setparam changes the priority alone. */
+    prio = 9;
+    if (syscall(SYS_sched_setparam, 0, &prio) || syscall(SYS_sched_getscheduler, 0) != (SCHED_RR | 0x40000000)) return 10;
+    if (set_policy(SCHED_FIFO, 3)) return 11;
+    p = fork();
+    if (p == 0) _exit(syscall(SYS_sched_getscheduler, 0) != SCHED_FIFO || syscall(SYS_sched_getparam, 0, &prio) || prio != 3);
+    if (p < 0 || waitpid(p, &st, 0) != p || st) return 12;
+    memset(&a, 0xff, sizeof a);
+    if (syscall(SYS_sched_getattr, 0, &a, sizeof a, 0) || a.size != 56 || a.policy != SCHED_FIFO || a.flags || a.prio != 3 || a.nice) return 13;
+    a = (struct sattr){ .size = 48, .policy = SCHED_BATCH, .nice = 5 };
+    if (syscall(SYS_sched_setattr, 0, &a, 0)) return 14;
+    if (stat_sched(v) || v[0] != 25 || v[1] != 5 || v[2] || v[3] != SCHED_BATCH) return 15;
+    /* 8: keep the policy. */
+    a = (struct sattr){ .size = 48, .policy = SCHED_FIFO, .flags = 8, .nice = 6 };
+    if (syscall(SYS_sched_setattr, 0, &a, 0) || syscall(SYS_sched_getscheduler, 0) != SCHED_BATCH) return 16;
+    if (syscall(SYS_sched_getattr, 0, &a, 48, 0) || a.size != 48 || a.nice != 6) return 17;
+    a = (struct sattr){ .size = sizeof a, .more = 1 };
+    if (syscall(SYS_sched_setattr, 0, &a, 0) != -1 || errno != E2BIG || a.size < 48) return 18;
+    if (syscall(SYS_sched_getattr, 0, &a, 40, 0) != -1 || errno != EINVAL) return 19;
+    /* Without rights: a real-time policy may be left, not taken. */
+    struct rlimit none = { 0, 0 };
+    if (set_policy(SCHED_FIFO, 2) || setrlimit(RLIMIT_RTPRIO, &none) || setresuid(65534, 65534, 65534)) return 20;
+    if (set_policy(SCHED_FIFO, 1)) return 21;
+    if (set_policy(SCHED_FIFO, 2) != -1 || errno != EPERM) return 22;
+    if (set_policy(SCHED_OTHER, 0)) return 23;
+    if (set_policy(SCHED_RR, 1) != -1 || errno != EPERM) return 24;
+    return 0;
+}
+
+static void sched_policy(void) {
+    const char *n = "sched_policy";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    int st = -1;
+    pid_t p = fork();
+    if (p == 0) _exit(sched_policy_child());
+    if (p < 0 || waitpid(p, &st, 0) != p) fail(n, "fork: %s", strerror(errno));
+    else if (st) fail(n, "status %#x, step %d", st, WEXITSTATUS(st));
+    else pass(n);
+}
+
+static void sched_rt(void) {
+    const char *n = "sched_rt";
+    static char b[1 << 16];
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    size_t l = 0;
+    int fd = open("/proc/rqhold", O_RDONLY);
+    for (ssize_t r; fd >= 0 && l < sizeof b - 1 && (r = read(fd, b + l, sizeof b - 1 - l)) > 0;) l += r;
+    if (fd >= 0) close(fd);
+    b[l] = 0;
+    if (!strstr(b, " rt 1 ")) { skip(n, "sched.rt is off"); return; }
+    cpu_set_t was, one;
+    if (sched_getaffinity(0, sizeof was, &was)) { fail(n, "sched_getaffinity: %s", strerror(errno)); return; }
+    int cpu = CPU_SETSIZE - 1;
+    while (cpu > 0 && !CPU_ISSET(cpu, &was)) cpu--;
+    CPU_ZERO(&one);
+    CPU_SET(cpu, &one);
+    /* Two spinners on one CPU for 3 s: 0 fair, 1 FIFO. */
+    volatile unsigned long *c = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (c == MAP_FAILED) { fail(n, "mmap: %s", strerror(errno)); return; }
+    pid_t p[2];
+    for (int i = 0; i < 2; i++) {
+        p[i] = fork();
+        if (p[i]) continue;
+        if (sched_setaffinity(0, sizeof one, &one) || (i && set_policy(SCHED_FIFO, 10))) _exit(1);
+        struct timespec t;
+        for (;;) { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); c[i * 8] = t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+    }
+    sleep(1);
+    unsigned long a0 = c[0], a1 = c[8];
+    sleep(3);
+    unsigned long d0 = c[0] - a0, d1 = c[8] - a1;
+    for (int i = 0; i < 2; i++) if (p[i] > 0) { kill(p[i], SIGKILL); waitpid(p[i], NULL, 0); }
+    munmap((void *)c, 4096);
+    /* 95 to 5, with room for a busy host. */
+    if (d1 < 4 * d0 || d0 == 0) fail(n, "in 3 s the fair one ran %lu ms, the FIFO one %lu ms", d0, d1);
+    else pass(n);
+}
+
 /* ---- stop/continue reports of a child whose leader pthread_exited (L5.12a) */
 static volatile sig_atomic_t chld_code;
 static void on_chld_info(int s, siginfo_t *si, void *u) { (void)s; (void)u; chld_code = si->si_code; }
@@ -2015,6 +2514,12 @@ static void *td_thread(void *a) {
     return NULL;
 }
 
+/* A thread with a directory of its own. */
+static void *tl_thread(void *a) {
+    if (unshare(CLONE_FS) || chdir((const char *)a)) { td_tid = -1; return NULL; }
+    return td_thread(NULL);
+}
+
 static int dir_has_num(const char *dir, int want) {
     DIR *d = opendir(dir);
     if (!d) return -1;
@@ -2103,6 +2608,109 @@ static void pid_miss_then_live(void) {
 }
 
 /* /proc/<pid>/task: lists every live thread, is a directory, exited threads vanish. */
+/* The links and folders of /proc/<pid>/task/<tid> are that thread's: cwd, root, exe, ns, fd, fdinfo. The files that are set
+ * with the rights of the opener work there and below thread-self too. */
+static void task_links(void) {
+    const char *n = "task_links";
+    pthread_t th;
+    char d[64], p[128], a[512], b[512], here[512];
+    struct stat st, want;
+    ssize_t l, k;
+    int f = -1, t = 0;
+    td_tid = 0; td_stop = 0;
+    if (!getcwd(here, sizeof here) || chdir("/") || pthread_create(&th, NULL, tl_thread, "/proc/self")) { fail(n, "start: %s", strerror(errno)); return; }
+    for (int i = 0; i < 500 && !td_tid; i++) usleep(2000);
+    if (td_tid <= 0) { td_stop = 1; pthread_join(th, NULL); fail(n, "unshare or chdir in the thread"); return; }
+    for (int i = 0; i < 2; i++) {
+        snprintf(d, sizeof d, i ? "/proc/%d/task/%d" : "/proc/self/task/%d", i ? (int)getpid() : td_tid, td_tid);
+        t = 10 * i + 1;
+        snprintf(p, sizeof p, "%s/cwd", d);
+        snprintf(b, sizeof b, "/proc/%d", (int)getpid());
+        if ((l = readlink(p, a, sizeof a - 1)) < 0 || (a[l] = 0, strcmp(a, b))) goto bad;
+        t++;
+        if (stat(p, &st) || stat(b, &want) || st.st_ino != want.st_ino || lstat(p, &st) || !S_ISLNK(st.st_mode)) goto bad;
+        t++;
+        snprintf(p, sizeof p, "%s/cwd/stat", d);
+        if ((f = open(p, O_RDONLY)) < 0 || close(f)) goto bad;
+        t++;
+        static const char *const same[] = { "exe", "root", "ns/net", "ns/user" };
+        for (int j = 0; j < 4; j++) {
+            snprintf(p, sizeof p, "%s/%s", d, same[j]);
+            l = readlink(p, a, sizeof a);
+            snprintf(p, sizeof p, "/proc/self/%s", same[j]);
+            k = readlink(p, b, sizeof b);
+            if (l <= 0 || l != k || memcmp(a, b, l)) goto bad;
+        }
+        t++;
+        if ((f = open("/dev/null", O_RDONLY)) < 0) goto bad;
+        snprintf(p, sizeof p, "%s/fd", d);
+        int in = dir_has_num(p, f);
+        snprintf(p, sizeof p, "%s/fd/%d", d, f);
+        l = readlink(p, a, sizeof a);
+        snprintf(p, sizeof p, "%s/fdinfo/%d", d, f);
+        k = pt_slurp(p, b, sizeof b);
+        close(f);
+        if (in != 1 || l != 9 || memcmp(a, "/dev/null", 9) || k <= 0 || !strstr(b, "flags:")) goto bad;
+        t++;
+        snprintf(p, sizeof p, "%s/ns", d);
+        DIR *nd = opendir(p);
+        if (!nd) goto bad;
+        closedir(nd);
+        t++;
+        /* The modes of the folders, by name and by descriptor. */
+        static const struct { const char *f; unsigned m; } fo[] = { { "fd", 0500 }, { "fdinfo", 0555 }, { "ns", 0511 } };
+        const char *const at[] = { d, "/proc/self", "/proc/thread-self" };
+        for (int j = 0; j < 9; j++) {
+            snprintf(p, sizeof p, "%s/%s", at[j / 3], fo[j % 3].f);
+            if (stat(p, &st) || (st.st_mode & 07777) != fo[j % 3].m || !S_ISDIR(st.st_mode)) goto bad;
+            if ((f = open(p, O_RDONLY)) < 0) goto bad;
+            k = fstat(f, &want);
+            close(f);
+            if (k || want.st_mode != st.st_mode || want.st_ino != st.st_ino) goto bad;
+        }
+        t++;
+        snprintf(p, sizeof p, "%s/oom_score_adj", i ? d : "/proc/thread-self");
+        if (pt_slurp(p, a, sizeof a) <= 0 || (f = open(p, O_WRONLY)) < 0) goto bad;
+        k = write(f, a, strlen(a));
+        close(f);
+        if (k != (ssize_t)strlen(a) || pt_slurp(p, b, sizeof b) <= 0 || strcmp(a, b)) goto bad;
+        t++;
+        snprintf(p, sizeof p, "%s/setgroups", d);
+        if (pt_slurp(p, a, sizeof a) <= 0 || (strcmp(a, "allow\n") && strcmp(a, "deny\n"))) goto bad;
+    }
+    /* The folder a process went to by /proc/self is its own, also for its child. */
+    t = 20;
+    snprintf(p, sizeof p, "child");
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+        if (chdir("/proc/self")) _exit(1);
+        snprintf(b, sizeof b, "/proc/%d", (int)getpid());
+        pid_t g = fork();
+        if (g == 0) _exit(!getcwd(a, sizeof a) || strcmp(a, b) || stat(".", &st) || stat(b, &want) || st.st_ino != want.st_ino);
+        int s = -1;
+        waitpid(g, &s, 0);
+        _exit(s ? 2 : 0);
+    }
+    int cs = -1;
+    waitpid(c, &cs, 0);
+    if (cs) goto bad;
+    /* A thread of another process is not there. */
+    t = 30;
+    snprintf(p, sizeof p, "/proc/1/task/%d/cwd", td_tid);
+    if (readlink(p, a, sizeof a) >= 0 || errno != ENOENT) goto bad;
+    td_stop = 1;
+    pthread_join(th, NULL);
+    if (chdir(here)) { fail(n, "back to %s", here); return; }
+    pass(n);
+    return;
+bad:
+    fail(n, "step %d: %s: %s", t, p, strerror(errno));
+    td_stop = 1;
+    pthread_join(th, NULL);
+    if (chdir(here)) printf("%s: can't go back to %s\n", n, here);
+}
+
 static void task_dir(void) {
     const char *n = "task_dir";
     pthread_t th;
@@ -2153,6 +2761,32 @@ static void task_dir(void) {
 out:
     td_stop = 1;
     pthread_join(th, NULL);
+}
+
+/* A zombie keeps its name: the program's, one that prctl set, and the leader's when another thread ended last or a signal did. */
+static void *zn_last(void *a) { usleep(50000); _exit(0); return a; }
+static void zombie_name(void) {
+    const char *n = "zombie_name";
+    char self[32], p[64], b[2048], want[48];
+    if (proc_get("/proc/self/comm", self, sizeof self) < 0) { fail(n, "own comm"); return; }
+    self[strcspn(self, "\n")] = 0;
+    for (int k = 0; k < 4; k++) {
+        pid_t c = fork();
+        if (c == 0) {
+            if (k) prctl(PR_SET_NAME, "zombie-name");
+            if (k == 2) { pthread_t t; pthread_create(&t, NULL, zn_last, NULL); pthread_exit(NULL); }
+            if (k == 3) kill(getpid(), SIGKILL);
+            _exit(0);
+        }
+        siginfo_t si;
+        if (c < 0 || waitid(P_PID, (id_t)c, &si, WEXITED | WNOWAIT)) { fail(n, "%s", strerror(errno)); return; }
+        snprintf(p, sizeof p, "/proc/%d/status", (int)c);
+        snprintf(want, sizeof want, "Name:\t%s\n", k ? "zombie-name" : self);
+        ssize_t r = proc_get(p, b, sizeof b);
+        waitpid(c, NULL, 0);
+        if (r < 0 || strncmp(b, want, strlen(want))) { b[r < 0 ? 0 : strcspn(b, "\n")] = 0; fail(n, "case %d: '%s'", k, b); return; }
+    }
+    pass(n);
 }
 
 /* A zombie is visible as state Z (stat/status), has no cmdline/exe; reaped it is ENOENT. */
@@ -2384,6 +3018,143 @@ static ssize_t proc_get(const char *path, char *b, size_t cap) {
     b[r > 0 ? r : 0] = 0;
     return r;
 }
+/* Settings of /proc/sys that have no effect: their value is accepted, another is EINVAL. And those that have one. */
+static int st_put(const char *path, const char *v) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return errno;
+    int e = write(fd, v, strlen(v)) == (ssize_t)strlen(v) ? 0 : errno;
+    close(fd);
+    return e;
+}
+static void sysctl_files(void) {
+    const char *n = "sysctl_files";
+    static const struct { const char *path, *val, *other; } f[] = {   /* other NULL: 0444 */
+        { "/proc/sys/vm/swappiness", "60", "10" }, { "/proc/sys/vm/panic_on_oom", "0", "1" }, { "/proc/sys/vm/dirty_ratio", "20", "5" },
+        { "/proc/sys/kernel/panic_on_oops", "1", "0" }, { "/proc/sys/kernel/keys/root_maxkeys", "1000000", "5" },
+        { "/proc/sys/kernel/keys/root_maxbytes", "25000000", "5" }, { "/proc/sys/kernel/random/entropy_avail", "256", NULL },
+        { "/proc/sys/kernel/random/poolsize", "256", NULL }, { "/proc/sys/net/ipv4/tcp_fin_timeout", "60", "30" },
+        { "/proc/sys/net/ipv4/tcp_available_congestion_control", "reno cubic", NULL }, { "/proc/sys/net/ipv4/tcp_timestamps", "0", "1" },
+        { "/proc/sys/net/core/rmem_default", "212992", "1" }, { "/proc/sys/kernel/seccomp/actions_avail", NULL, NULL },
+    };
+    char b[256];
+    int bad = 0, root = geteuid() == 0;
+    for (size_t i = 0; i < sizeof f / sizeof *f; i++) {
+        struct stat st;
+        if (stat(f[i].path, &st) || (st.st_mode & 07777) != (f[i].other ? 0644 : 0444)) { printf("  %s: mode %o\n", f[i].path, st.st_mode); bad++; }
+        if (proc_get(f[i].path, b, sizeof b) <= 0 || b[strlen(b) - 1] != '\n') { printf("  %s: %s\n", f[i].path, strerror(errno)); bad++; continue; }
+        b[strlen(b) - 1] = 0;
+        if (f[i].val && strcmp(b, f[i].val)) { printf("  %s: '%s'\n", f[i].path, b); bad++; }
+        if (!root) continue;
+        int e = st_put(f[i].path, b);
+        if (e != (f[i].other ? 0 : EACCES)) { printf("  %s: writing its value: %s\n", f[i].path, strerror(e)); bad++; }
+        if (f[i].other && (e = st_put(f[i].path, f[i].other)) != EINVAL) { printf("  %s: writing '%s': %s\n", f[i].path, f[i].other, strerror(e)); bad++; }
+    }
+    if (root) {
+        /* what `sysctl -w` and the kubelet set */
+        static const struct { const char *path, *val, *no; } w[] = {
+            { "/proc/sys/kernel/panic", "10", "x" }, { "/proc/sys/vm/overcommit_memory", "1", "2" },
+            { "/proc/sys/net/ipv4/tcp_keepalive_time", "600", "40000" }, { "/proc/sys/net/ipv4/tcp_keepalive_intvl", "30", "-1" },
+            { "/proc/sys/net/ipv4/tcp_keepalive_probes", "5", "128" }, { "/proc/sys/net/ipv4/tcp_congestion_control", "cubic", NULL },
+        };
+        enum { W = sizeof w / sizeof *w };
+        char was[W][64];
+        for (int i = 0; i < W; i++) {
+            if (proc_get(w[i].path, was[i], sizeof was[i]) <= 0) { was[i][0] = 0; printf("  %s: %s\n", w[i].path, strerror(errno)); bad++; continue; }
+            int e = st_put(w[i].path, w[i].val);
+            if (e || proc_get(w[i].path, b, sizeof b) <= 0 || strncmp(b, w[i].val, strlen(w[i].val))) { printf("  %s: set to %s: %s, reads '%s'\n", w[i].path, w[i].val, strerror(e), b); bad++; }
+            if (w[i].no && (e = st_put(w[i].path, w[i].no)) != EINVAL) { printf("  %s: writing '%s': %s\n", w[i].path, w[i].no, strerror(e)); bad++; }
+        }
+        int s = socket(AF_INET, SOCK_STREAM, 0), v[3] = { 0, 0, 0 }, own = 77;
+        socklen_t l = sizeof(int);
+        getsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &v[0], &l); getsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, &v[1], &l); getsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, &v[2], &l);
+        if (v[0] != 600 || v[1] != 30 || v[2] != 5) { printf("  keepalive of a socket: %d %d %d\n", v[0], v[1], v[2]); bad++; }
+        setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &own, sizeof own); getsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &v[0], &l);
+        if (v[0] != 77) { printf("  own keepalive time: %d\n", v[0]); bad++; }
+        close(s);
+        for (int i = 0; i < W; i++) if (was[i][0] && st_put(w[i].path, was[i])) { printf("  %s: not put back\n", w[i].path); bad++; }
+    }
+    if (bad) fail(n, "%d wrong", bad); else pass(n);
+}
+
+/* /sys: every file a disk's queue folder lists is there, once; USB devices have numbers of their own, the root hub is 1; the
+ * registers of an SD card. */
+static int sl_text(const char *dir, const char *f, char *b, size_t cap) {
+    char p[300];
+    snprintf(p, sizeof p, "%s/%s", dir, f);
+    ssize_t r = proc_get(p, b, cap);
+    if (r > 0 && b[r - 1] == '\n') b[r - 1] = 0;
+    return r > 0 ? 0 : -1;
+}
+static void sys_listings(void) {
+    const char *n = "sys_listings";
+    int bad = 0, disks = 0;
+    char p[300], b[128];
+    DIR *d = opendir("/sys/class/block");
+    for (struct dirent *e; d && (e = readdir(d));) {
+        if (e->d_name[0] == '.') continue;
+        snprintf(p, sizeof p, "/sys/class/block/%s/queue", e->d_name);
+        DIR *q = opendir(p);
+        if (!q) continue;
+        char seen[32][40]; int k = 0, sizes = 0;
+        for (struct dirent *f; (f = readdir(q));) {
+            if (f->d_name[0] == '.') continue;
+            for (int i = 0; i < k; i++) if (!strcmp(seen[i], f->d_name)) { printf("  %s lists %s twice\n", p, f->d_name); bad++; }
+            if (k < 32) snprintf(seen[k++], sizeof seen[0], "%s", f->d_name);
+            if (sl_text(p, f->d_name, b, sizeof b)) { printf("  %s/%s: %s\n", p, f->d_name, strerror(errno)); bad++; }
+            sizes += !strcmp(f->d_name, "logical_block_size") || !strcmp(f->d_name, "physical_block_size");
+        }
+        closedir(q);
+        if (sizes != 2) { printf("  %s: a block size is not listed\n", p); bad++; }
+        disks++;
+    }
+    if (d) closedir(d);
+    unsigned char nums[128][16] = { { 0 } };
+    d = opendir("/sys/bus/usb/devices");
+    for (struct dirent *e; d && (e = readdir(d));) {
+        if (e->d_name[0] == '.' || strchr(e->d_name, ':')) continue;
+        snprintf(p, sizeof p, "/sys/bus/usb/devices/%s", e->d_name);
+        int bus = sl_text(p, "busnum", b, sizeof b) ? 0 : atoi(b), num = sl_text(p, "devnum", b, sizeof b) ? 0 : atoi(b);
+        int hub = !strncmp(e->d_name, "usb", 3);
+        if (bus < 1 || num < 1 || num > 127 || (hub != (num == 1))) { printf("  %s: bus %d device %d\n", p, bus, num); bad++; continue; }
+        if (nums[num][bus / 8 % 16] >> bus % 8 & 1) { printf("  %s: a second device %d\n", p, num); bad++; }
+        nums[num][bus / 8 % 16] |= 1 << bus % 8;
+        if (hub && (sl_text(p, "idVendor", b, sizeof b) || strcmp(b, "1d6b") || sl_text(p, "bDeviceClass", b, sizeof b) || strcmp(b, "09") || sl_text(p, "maxchild", b, sizeof b) || atoi(b) < 1)) {
+            printf("  %s: root hub: '%s'\n", p, b); bad++;
+        }
+    }
+    if (d) closedir(d);
+    d = opendir("/sys/bus/mmc/devices");
+    for (struct dirent *e; d && (e = readdir(d));) {
+        if (e->d_name[0] == '.') continue;
+        snprintf(p, sizeof p, "/sys/bus/mmc/devices/%s", e->d_name);
+        if (sl_text(p, "cid", b, sizeof b) || strspn(b, "0123456789abcdef") != 32 || sl_text(p, "type", b, sizeof b) || strcmp(b, "SD")) { printf("  %s: '%s'\n", p, b); bad++; }
+        snprintf(p, sizeof p, "/sys/bus/mmc/devices/%s/block", e->d_name);
+        if (access(p, F_OK)) { printf("  %s: %s\n", p, strerror(errno)); bad++; }
+    }
+    if (d) closedir(d); else { printf("  /sys/bus/mmc/devices: %s\n", strerror(errno)); bad++; }
+    if (bad) fail(n, "%d wrong", bad); else if (!disks) skip(n, "no disk"); else pass(n);
+}
+
+/* A file without a write function: root may open it for writing, and a write is EINVAL below a process, EIO above. */
+static void proc_write_errno(void) {
+    const char *n = "proc_write_errno";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    static const struct { const char *path; int err; } f[] = {
+        { "/proc/self/stat", EINVAL }, { "/proc/self/status", EINVAL }, { "/proc/self/maps", EINVAL }, { "/proc/self/environ", EINVAL },
+        { "/proc/self/cmdline", EINVAL }, { "/proc/self/mountinfo", EINVAL }, { "/proc/thread-self/statm", EINVAL },
+        { "/proc/version", EIO }, { "/proc/meminfo", EIO }, { "/proc/uptime", EIO }, { "/proc/filesystems", EIO },
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof f / sizeof *f; i++) for (int m = O_WRONLY; m <= O_RDWR; m++) {
+        int d = open(f[i].path, m);
+        errno = 0;
+        ssize_t r = write(d, "x", 1);
+        if (d < 0 || r != -1 || errno != f[i].err) { printf("  %s (mode %d): write %zd, %s\n", f[i].path, m, r, strerror(errno)); bad++; }
+        if (d >= 0) close(d);
+    }
+    if (open("/proc/sys/kernel/osrelease", O_WRONLY) >= 0 || errno != EACCES) { printf("  osrelease: open for writing: %s\n", strerror(errno)); bad++; }
+    if (bad) fail(n, "%d wrong", bad); else pass(n);
+}
 static void proc_write_files(void) {
     const char *n = "proc_write_files";
     if (geteuid() != 0) { skip(n, "needs root"); return; }
@@ -2475,6 +3246,144 @@ static void proc_write_files(void) {
     if (bad) fail(n, "%d wrong", bad); else pass(n);
 }
 
+/* Read records until one contains `mark`; its text in `b`. Numbers must grow by one from record to record. */
+static int kmsg_find(int fd, const char *mark, char *b, size_t cap, char *why, size_t wl) {
+    unsigned long long last = 0, seq; int have = 0;
+    for (int k = 0; k < 20000; k++) {
+        ssize_t r = read(fd, b, cap - 1);
+        if (r < 0 && errno == EPIPE) { have = 0; continue; }
+        if (r < 0) { snprintf(why, wl, "read: %s before '%s'", strerror(errno), mark); return -1; }
+        b[r] = 0;
+        if (sscanf(b, "%*u,%llu,%*u,-;", &seq) != 1 || b[r - 1] != '\n') { snprintf(why, wl, "no record: %.60s", b); return -1; }
+        if (have && seq != last + 1) { snprintf(why, wl, "number %llu after %llu", seq, last); return -1; }
+        have = 1; last = seq;
+        if (strstr(b, mark)) return 0;
+    }
+    snprintf(why, wl, "'%s' not found", mark);
+    return -1;
+}
+
+static void kernel_log(void) {
+    const char *n = "kernel_log";
+    char b[8192], mark[64], line[128], why[160] = "";
+    struct stat st;
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    if (stat("/dev/kmsg", &st) || !S_ISCHR(st.st_mode) || st.st_rdev != makedev(1, 11) || (st.st_mode & 07777) != 0644) { fail(n, "node /dev/kmsg mode %o", (unsigned)st.st_mode); return; }
+    int fd = open("/dev/kmsg", O_RDWR | O_NONBLOCK);
+    if (fd < 0) { fail(n, "open: %s", strerror(errno)); return; }
+    /* a level, bytes that need an escape */
+    snprintf(mark, sizeof mark, "proctest-%d-a", (int)getpid());
+    if (lseek(fd, 0, SEEK_END) != 0) { fail(n, "SEEK_END: %s", strerror(errno)); goto out; }
+    int l = snprintf(line, sizeof line, "<3>%s x\\y\tz\n", mark);
+    if (write(fd, line, l) != l) { fail(n, "write: %s", strerror(errno)); goto out; }
+    if (kmsg_find(fd, mark, b, sizeof b, why, sizeof why)) { fail(n, "%s", why); goto out; }
+    if (atoi(b) != 11 || !strstr(b, " x\\x5cy\\x09z\n")) { fail(n, "record: %s", b); goto out; }
+    /* a writev is one record; without a level it is user.warning */
+    snprintf(mark, sizeof mark, "proctest-%d-b", (int)getpid());
+    struct iovec v[3] = { { mark, strlen(mark) }, { " two", 4 }, { " three", 6 } };
+    if (writev(fd, v, 3) != (ssize_t)strlen(mark) + 10) { fail(n, "writev: %s", strerror(errno)); goto out; }
+    if (kmsg_find(fd, mark, b, sizeof b, why, sizeof why)) { fail(n, "%s", why); goto out; }
+    if (atoi(b) != 12 || !strstr(b, "-b two three\n")) { fail(n, "writev record: %s", b); goto out; }
+    /* limits */
+    static char big[1025];
+    memset(big, 'x', sizeof big);
+    if (write(fd, big, sizeof big) != -1 || errno != EINVAL) { fail(n, "write of 1025: %s", strerror(errno)); goto out; }
+    if (lseek(fd, 1, SEEK_SET) != -1 || errno != ESPIPE) { fail(n, "lseek 1: %s", strerror(errno)); goto out; }
+    if (lseek(fd, 0, SEEK_CUR) != -1 || errno != EINVAL) { fail(n, "SEEK_CUR: %s", strerror(errno)); goto out; }
+    if (lseek(fd, 0, SEEK_SET) != 0 || read(fd, b, 4) != -1 || errno != EINVAL) { fail(n, "short read: %s", strerror(errno)); goto out; }
+    if (kmsg_find(fd, mark, b, sizeof b, why, sizeof why)) { fail(n, "from the start: %s", why); goto out; }
+    /* poll and a blocking read wake for a new line */
+    int bl = open("/dev/kmsg", O_RDONLY);
+    if (bl < 0 || lseek(bl, 0, SEEK_END)) { fail(n, "second open: %s", strerror(errno)); goto out; }
+    snprintf(mark, sizeof mark, "proctest-%d-c", (int)getpid());
+    pid_t c = fork();
+    if (c == 0) {
+        usleep(200000); int w = open("/dev/kmsg", O_WRONLY);
+        l = snprintf(line, sizeof line, "%s\n", mark);
+        _exit(write(w, line, l) != l);
+    }
+    alarm(20);
+    int e = kmsg_find(bl, mark, b, sizeof b, why, sizeof why);
+    alarm(0); close(bl);
+    int ws = 0; waitpid(c, &ws, 0);
+    if (e || ws) { fail(n, "blocking read: %s, writer %#x", why, ws); goto out; }
+    lseek(fd, 0, SEEK_END);
+    c = fork();
+    if (c == 0) { usleep(200000); int w = open("/dev/kmsg", O_WRONLY); _exit(write(w, "proctest poll\n", 14) != 14); }
+    struct pollfd p = { fd, POLLIN, 0 };
+    int pr = poll(&p, 1, 10000);
+    waitpid(c, &ws, 0);
+    if (pr != 1 || !(p.revents & POLLIN)) { fail(n, "poll: %d %x", pr, p.revents); goto out; }
+    /* syslog(2) */
+    int size = klogctl(10, NULL, 0);
+    char *all = size > 0 ? malloc((size_t)size + 1) : NULL;
+    if (!all) { fail(n, "SIZE_BUFFER: %d %s", size, strerror(errno)); goto out; }
+    int got = klogctl(3, all, size);
+    if (got <= 0) { fail(n, "READ_ALL: %s", strerror(errno)); free(all); goto out; }
+    all[got] = 0;
+    char *at = strstr(all, mark);
+    if (all[0] != '<' || !at) { fail(n, "READ_ALL: %.60s, mark %s", all, at ? "there" : "missing"); free(all); goto out; }
+    while (at > all && at[-1] != '\n') at--;
+    if (strncmp(at, "<12>[", 5)) { fail(n, "READ_ALL line: %.40s", at); free(all); goto out; }
+    got = klogctl(3, all, 200);
+    if (got <= 0 || got > 200 || all[0] != '<' || all[got - 1] != '\n') { fail(n, "READ_ALL of 200: %d", got); free(all); goto out; }
+    free(all);
+    if (klogctl(3, NULL, 10) != -1 || errno != EINVAL || klogctl(3, b, -1) != -1 || errno != EINVAL || klogctl(77, NULL, 0) != -1 || errno != EINVAL
+        || klogctl(3, (char *)8, 100) != -1 || errno != EFAULT || klogctl(8, NULL, 9) != -1 || errno != EINVAL) { fail(n, "bad arguments: %s", strerror(errno)); goto out; }
+    /* /proc/kmsg takes what syslog(2) READ takes */
+    int pk = open("/proc/kmsg", O_RDONLY | O_NONBLOCK);
+    if (pk < 0 || fstat(pk, &st) || (st.st_mode & 0177777) != 0100400) { fail(n, "/proc/kmsg: %s, mode %o", strerror(errno), (unsigned)st.st_mode); goto out; }
+    while (read(pk, b, sizeof b) > 0) ;
+    if (errno != EAGAIN) { fail(n, "/proc/kmsg read: %s", strerror(errno)); close(pk); goto out; }
+    if (write(fd, "proctest last\n", 14) != 14 || klogctl(9, NULL, 0) <= 0) { fail(n, "SIZE_UNREAD"); close(pk); goto out; }
+    if (read(pk, b, 3) != 3 || b[0] != '<') { fail(n, "/proc/kmsg in pieces"); close(pk); goto out; }
+    close(pk);
+    pass(n);
+out:
+    close(fd);
+}
+
+static void dmesg_restrict(void) {
+    const char *n = "dmesg_restrict", *f = "/proc/sys/kernel/dmesg_restrict";
+    char was[16];
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    if (proc_get(f, was, sizeof was) < 0) { fail(n, "%s: %s", f, strerror(errno)); return; }
+    int w = open(f, O_WRONLY), bad = 0;
+    if (w < 0 || write(w, "2", 1) != -1 || errno != EINVAL) { fail(n, "took 2: %s", strerror(errno)); if (w >= 0) close(w); return; }
+    for (int on = 0; on < 2; on++) {
+        if (write(w, on ? "1" : "0", 1) != 1) { fail(n, "write: %s", strerror(errno)); bad = 1; break; }
+        int k = open("/proc/klog", O_RDONLY), d = open("/dev/kmsg", O_RDONLY);
+        if (k < 0 || d < 0 || klogctl(10, NULL, 0) <= 0) { fail(n, "root at %d: %s", on, strerror(errno)); bad = 1; }
+        if (k >= 0) close(k);
+        if (d >= 0) close(d);
+        pid_t c = fork();
+        if (c == 0) {
+            char b[4096];
+            if (setgid(1000) || setuid(1000)) _exit(1);
+            int e = on ? EPERM : 0;
+            #define WANT(x, code) do { errno = 0; long r_ = (x); if (e ? (r_ != -1 || errno != e) : r_ < 0) _exit(code); } while (0)
+            WANT(open("/proc/klog", O_RDONLY), 2);
+            WANT(open("/dev/kmsg", O_RDONLY), 3);
+            WANT(klogctl(3, b, sizeof b), 4);
+            WANT(klogctl(10, NULL, 0), 5);
+            e = EPERM;
+            WANT(klogctl(2, b, sizeof b), 6);
+            WANT(klogctl(5, NULL, 0), 7);
+            e = EACCES;
+            WANT(open("/proc/kmsg", O_RDONLY), 8);
+            WANT(open("/dev/kmsg", O_WRONLY), 9);
+            WANT(open("/proc/sys/kernel/dmesg_restrict", O_WRONLY), 10);
+            #undef WANT
+            _exit(0);
+        }
+        int st = 0; waitpid(c, &st, 0);
+        if (!WIFEXITED(st) || WEXITSTATUS(st)) { fail(n, "uid 1000 at %d: child st=%#x", on, st); bad = 1; }
+    }
+    if (write(w, was, strlen(was)) < 0) bad = 1;
+    close(w);
+    if (!bad) pass(n);
+}
+
 /* user, system and idle of the first line of /proc/stat, and btime */
 static int stat_times(unsigned long long v[4]) {
     static char b[16384];
@@ -2554,7 +3463,7 @@ static void maps_other_uid(void) {
 /* The kernel's own diagnostic files are for the administrator: 0400, EACCES for others; module addresses read 0. */
 static void diag_files_root_only(void) {
     const char *n = "diag_files_root_only";
-    static const char *f[] = { "sysstat", "kmemstat", "kobjcount", "wakestat", "epollstat", "pollfds", "rqhold", "lockstat", "lockdep", "kstackstat", "vtstat", "vtgrid" };
+    static const char *f[] = { "sysstat", "kmemstat", "kobjcount", "wakestat", "epollstat", "pollfds", "rqhold", "lockstat", "lockdep", "kstackstat", "vtstat", "vtgrid", "leandros_killunwind" };
     char p[64]; struct stat sb;
     if (geteuid() != 0) { skip(n, "needs root"); return; }
     for (unsigned i = 0; i < sizeof f / sizeof *f; i++) {
@@ -2952,6 +3861,84 @@ static void cred_dirfd_gen(void) {
     pass(n);
 }
 
+/* /proc/<pid>/exe follows the program's file: a rename of it or of its folder, a file moved over it, its removal; and names a
+ * program that was run through a bind mount by the name it was run by. */
+static int en_is(pid_t c, const char *want, char *got, size_t cap) {
+    char p[64];
+    snprintf(p, sizeof p, "/proc/%d/exe", (int)c);
+    ssize_t r = readlink(p, got, cap - 1);
+    got[r < 0 ? 0 : r] = 0;
+    return !strcmp(got, want);
+}
+static int en_copy(const char *to) {
+    int in = open("/proc/self/exe", O_RDONLY), out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0755), bad = in < 0 || out < 0;
+    char b[8192]; ssize_t r;
+    while (!bad && (r = read(in, b, sizeof b)) > 0) bad = write(out, b, r) != r;
+    if (in >= 0) close(in);
+    if (out >= 0) close(out);
+    return bad ? -1 : 0;
+}
+static pid_t en_run(const char *path) {
+    int s[2]; char b;
+    if (pipe2(s, O_CLOEXEC)) return -1;
+    pid_t c = fork();
+    if (c == 0) { execl(path, "exe-name", "--sleep", (char *)0); if (write(s[1], "x", 1) != 1) _exit(4); _exit(3); }
+    close(s[1]);
+    ssize_t r = read(s[0], &b, 1);   /* end of file: it runs */
+    close(s[0]);
+    if (c > 0 && r) { waitpid(c, NULL, 0); return -1; }
+    return c;
+}
+static void exe_name(const char *dir) {
+    const char *n = "exe_name";
+    char d[128], d2[140], a[160], b[160], want[200], got[4200], comm[32], p[64];
+    snprintf(d, sizeof d, "%s/pt-exe-%d", dir, (int)getpid());
+    snprintf(d2, sizeof d2, "%s-2", d);
+    if (mkdir(d, 0755) || !realpath(d, got) || strlen(got) >= sizeof d) { fail(n, "%s: %s", d, strerror(errno)); return; }
+    strcpy(d, got);   /* the folder may be reached over a symlink */
+    snprintf(d2, sizeof d2, "%s-2", d);
+    snprintf(a, sizeof a, "%s/one", d);
+    snprintf(b, sizeof b, "%s/two", d);
+    pid_t c = -1;
+    const char *step = "copy";
+    if (en_copy(a) || (step = "run", c = en_run(a)) < 0) { fail(n, "%s: %s", step, strerror(errno)); goto out; }
+    if (!en_is(c, a, got, sizeof got)) { step = "start"; strcpy(want, a); goto bad; }
+    if (rename(a, b)) { step = "rename"; goto err; }
+    if (!en_is(c, b, got, sizeof got)) { step = "rename"; strcpy(want, b); goto bad; }
+    snprintf(p, sizeof p, "/proc/%d/comm", (int)c);
+    if (proc_get(p, comm, sizeof comm) < 0 || strcmp(comm, "one\n")) { fail(n, "the thread name changed: '%s'", comm); goto out; }
+    if (rename(d, d2)) { step = "rename folder"; goto err; }
+    snprintf(want, sizeof want, "%s/two", d2);
+    if (!en_is(c, want, got, sizeof got)) { step = "rename folder"; goto bad; }
+    if (rename(d2, d) || en_copy(a) || rename(a, b)) { step = "replace"; goto err; }
+    snprintf(want, sizeof want, "%s (deleted)", b);
+    if (!en_is(c, want, got, sizeof got)) { step = "replace"; goto bad; }
+    kill(c, SIGKILL); waitpid(c, NULL, 0);
+    if ((c = en_run(b)) < 0 || unlink(b)) { step = "remove"; goto err; }
+    if (!en_is(c, want, got, sizeof got)) { step = "remove"; goto bad; }
+    if (geteuid() == 0) {
+        kill(c, SIGKILL); waitpid(c, NULL, 0); c = -1;
+        if (mkdir(d2, 0755) || en_copy(a) || mount(d, d2, NULL, MS_BIND, NULL)) { step = "bind"; goto err; }
+        snprintf(want, sizeof want, "%s/one", d2);
+        c = en_run(want);
+        int ok = c > 0 && en_is(c, want, got, sizeof got);
+        if (c > 0) { kill(c, SIGKILL); waitpid(c, NULL, 0); }
+        c = -1;
+        umount(d2);
+        if (!ok) { step = "bind"; goto bad; }
+    }
+    pass(n);
+    goto out;
+err:
+    fail(n, "%s: %s", step, strerror(errno));
+    goto out;
+bad:
+    fail(n, "%s: '%.120s', want '%s'", step, got, want);
+out:
+    if (c > 0) { kill(c, SIGKILL); waitpid(c, NULL, 0); }
+    unlink(a); unlink(b); rmdir(d); rmdir(d2);
+}
+
 /* exec of a set-user-ID-root image from a dumpable uid-1000 process: the owner goes 1000 -> 0 (secure exec, not dumpable). */
 static void cred_dirfd_exec(void) {
     const char *n = "cred_dirfd_exec";
@@ -3190,6 +4177,7 @@ int main(int argc, char **argv) {
 
     status_groups();
     sys_devices_cpu();
+    sys_topology();
     sysstat_whole();
     sysstat_subrows();
     lstat_magic();
@@ -3198,6 +4186,7 @@ int main(int argc, char **argv) {
     proc_sys_tree();
     proc_sys_conf_netns();
     proc_sys_fd_netns();
+    proc_net_netns();
     exec_proc_self_exe();
     for (int i = 0; i < ndirs; i++) { fd_rename_follow(dirs[i]); fd_deleted(dirs[i]); }
 
@@ -3216,15 +4205,24 @@ int main(int argc, char **argv) {
     pdeathsig_chain();
     pdeathsig_child_thread();
     pdeathsig_once();
+    pdeathsig_exec(0);
+    pdeathsig_exec(1);
+    core_dump();
+    core_pattern();
+    sched_policy();
+    sched_rt();
     stop_leaderless();
     stop_thread_sigchld();
     clone_fs_threads(dirs[0]);
     clone_fs_process(dirs[0]);
 
     task_dir();
+    task_links();
     dead_pid();
     pid_miss_then_live();
     zombie();
+    zombie_name();
+    for (int i = 0; i < ndirs; i++) exe_name(dirs[i]);
     fd_link_dirs();
     for (int i = 0; i < ndirs; i++) deleted_fd(dirs[i]);
     for (int i = 0; i < ndirs; i++) fd_reopen_romount(dirs[i]);
@@ -3232,6 +4230,9 @@ int main(int argc, char **argv) {
     proc_seq_short();
     environ_fdpass();
     proc_write_files();
+    proc_write_errno();
+    sysctl_files();
+    sys_listings();
     maps_other_uid();
     stat_split();
     maps_vdso();
@@ -3248,6 +4249,8 @@ int main(int argc, char **argv) {
     pid_dir_names();
     synth_reap();
     synth_pid_reuse_fd();
+    kernel_log();
+    dmesg_restrict();
     login_session();
 
     printf("proctest: %d passed, %d failed, %d skipped\n", npass, nfail, nskip);

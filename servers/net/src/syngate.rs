@@ -191,10 +191,12 @@ pub(crate) struct SynGate<'d, D: Frames> {
     held: Option<(alloc::vec::Vec<u8>, Option<smoltcp::phy::PlacedSpan>)>,
     /// The packet filter, when the namespace has rules for this stack's packets.
     nf: Option<nfhook::Gate>,
+    /// Network namespace of the stack, for its cookies.
+    ns: u16,
 }
 
 impl<'d, D: Frames> SynGate<'d, D> {
-    pub(crate) fn new(dev: &'d mut D, nf: Option<nfhook::Gate>) -> Self { Self { dev, syn_taken: false, held: None, nf } }
+    pub(crate) fn new(dev: &'d mut D, nf: Option<nfhook::Gate>, ns: u16) -> Self { Self { dev, syn_taken: false, held: None, nf, ns } }
 
     /// Whether a SYN is waiting for another poll; readies the gate for it.
     pub(crate) fn again(&mut self) -> bool {
@@ -219,6 +221,28 @@ fn pure_syn(f: &[u8]) -> bool {
     let tcp = ETH + ((f[ETH] & 0x0f) as usize) * 4;
     let Some(&flags) = f.get(tcp + 13) else { return false };
     flags & 0x16 == 0x02
+}
+
+/// An Ethernet frame whose TCP segment brings a SYN cookie back: like a SYN it takes a listener's one LISTEN socket.
+fn cookie_ack(f: &[u8], ns: u16, now: Instant) -> bool {
+    use smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address, Ipv6Address, TcpSeqNumber};
+    const ETH: usize = 14;
+    if !smoltcp::seqno::cookies_out(now) || f.len() < ETH + 40 { return false; }
+    let four = |o: usize| [f[o], f[o + 1], f[o + 2], f[o + 3]];
+    let (src, dst, tcp) = match (f[12], f[13], f[ETH] >> 4) {
+        (0x08, 0x00, 4) if f[ETH + 9] == 6 && u16::from_be_bytes([f[ETH + 6], f[ETH + 7]]) & 0x1fff == 0 =>
+            (IpAddress::Ipv4(Ipv4Address(four(ETH + 12))), IpAddress::Ipv4(Ipv4Address(four(ETH + 16))), ETH + (f[ETH] & 0x0f) as usize * 4),
+        (0x86, 0xdd, 6) if f[ETH + 6] == 6 => {
+            let addr = |o: usize| { let mut a = [0u8; 16]; a.copy_from_slice(&f[o..o + 16]); IpAddress::Ipv6(Ipv6Address(a)) };
+            (addr(ETH + 8), addr(ETH + 24), ETH + 40)
+        }
+        _ => return false,
+    };
+    // ACK without SYN and RST.
+    if f.len() < tcp + 20 || f[tcp + 13] & 0x16 != 0x10 { return false; }
+    let seq = |o: usize| TcpSeqNumber(u32::from_be_bytes(four(tcp + o)).wrapping_sub(1) as i32);
+    let port = |o: usize| u16::from_be_bytes([f[tcp + o], f[tcp + o + 1]]);
+    smoltcp::seqno::check_cookie(ns, IpEndpoint::new(dst, port(2)), IpEndpoint::new(src, port(0)), seq(4), seq(8), now).is_some()
 }
 
 pub struct GateRx(pub(crate) alloc::vec::Vec<u8>, pub(crate) Option<smoltcp::phy::PlacedSpan>);
@@ -288,7 +312,7 @@ impl<'d, D: Frames> smoltcp::phy::Device for SynGate<'d, D> {
             // frame with the span and lets go of the ring.
             if p.is_some() { break (alloc::vec::Vec::new(), p); }
         };
-        if p.is_none() && pure_syn(&f) {
+        if p.is_none() && (pure_syn(&f) || cookie_ack(&f, self.ns, ts)) {
             if self.syn_taken {
                 self.held = Some((f, p));
                 return None;

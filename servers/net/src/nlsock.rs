@@ -179,7 +179,8 @@ pub fn connect(ofd: u32, addr_ptr: usize, addrlen: usize) -> Message {
 }
 
 pub fn getpeername(ofd: u32, addr_ptr: usize, addrlen_ptr: usize) -> Message {
-    let Some(Some((pid, groups))) = NL.lock().get(&ofd).map(|s| s.peer) else { return err_reply(-107) };
+    // Without a peer it names the kernel, as on Linux.
+    let Some((pid, groups)) = NL.lock().get(&ofd).map(|s| s.peer.unwrap_or((0, 0))) else { return err_reply(-9) };
     let sa = rt::sockaddr_nl(pid, groups);
     let cap = match sched::uaccess::read_user::<u32>(addrlen_ptr) { Some(c) => c as usize, None => return err_reply(-14) };
     if !ucopy_out(addr_ptr, &sa[..cap.min(12)]) || !wr_user(addrlen_ptr, 12u32) { return err_reply(-14); }
@@ -439,6 +440,9 @@ pub fn send_msg(ofd: u32, msghdr_ptr: usize) -> Message {
     let to = match dest(ofd, name.0, name.1) { Ok(t) => t, Err(e) => return err_reply(e) };
     let iov_ptr = match rd_usize(msghdr_ptr + 16) { Ok(v) => v, Err(_) => return err_reply(-14) };
     let iovcnt = match rd_usize(msghdr_ptr + 24) { Ok(v) => v, Err(_) => return err_reply(-14) };
+    // Nothing in them is used, but they must be readable (Linux ____sys_sendmsg).
+    let (Ok(cp), Ok(cl)) = (rd_usize(msghdr_ptr + 32), rd_usize(msghdr_ptr + 40)) else { return err_reply(-14) };
+    if let Err(e) = crate::read_control(cp, cl) { return err_reply(e); }
     let max = max_req(ofd);
     match gather_iovs(iov_ptr, iovcnt, None, |t| t <= max) {
         Ok(data) => send(ofd, data, to),
@@ -523,7 +527,8 @@ pub fn set_passcred(ofd: u32, on: bool) {
 /// Multicast one encoded kernel uevent to the init-namespace sockets bound to group 1.
 pub fn uevent_deliver(msg: &[u8]) {
     let mut keys = Vec::new();
-    let msg = Dgram { groups: 1, ..Dgram::from(msg.to_vec()) };
+    let Some(msg) = try_copy(msg) else { return };
+    let msg = Dgram { groups: 1, ..Dgram::from(msg) };
     {
         let mut m = NL.lock();
         for (&ofd, s) in m.iter_mut() {
@@ -573,8 +578,8 @@ fn live6(ns: u16) -> Snap {
     Snap { a6: a, r6: r, links, r4: rt::current_routes(ns) }
 }
 
-/// A link compared without its IPv4 address (that is an address event).
-fn link_key(l: &rt::Link) -> rt::Link { let mut k = l.clone(); k.addr = None; k }
+/// A link compared without its IPv4 addresses (those are address events).
+fn link_key(l: &rt::Link) -> rt::Link { let mut k = l.clone(); k.addr = None; k.more = Vec::new(); k }
 
 fn with_hdr(mut m: Vec<u8>, ty: u16) -> Vec<u8> {
     m[4..6].copy_from_slice(&ty.to_ne_bytes());
@@ -593,7 +598,7 @@ pub fn poll_notify() {
         let old = match SNAP.lock().get(&ns) { Some(x) => x.clone(), None => continue };
         let (olda, oldr) = (&old.a6, &old.r6);
         let same_links = old.links.len() == cur.links.len()
-            && old.links.iter().zip(&cur.links).all(|(o, c)| link_key(&o.0) == link_key(&c.0) && o.0.addr == c.0.addr && o.1 == c.1);
+            && old.links.iter().zip(&cur.links).all(|(o, c)| link_key(&o.0) == link_key(&c.0) && o.0.addrs().eq(c.0.addrs()) && o.1 == c.1);
         if cur.a6 == old.a6 && cur.r6 == old.r6 && cur.r4 == old.r4 && same_links { continue; }
         let name = |i: u32| cur.links.iter().chain(old.links.iter()).find(|l| l.0.index == i).map_or(alloc::string::String::new(), |l| l.0.name.clone());
         let mut ev: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -605,13 +610,13 @@ pub fn poll_notify() {
         }
         // IPv4 addresses.
         for (o, _) in &old.links {
-            if let Some((a, p)) = o.addr {
-                if !cur.links.iter().any(|c| c.0.index == o.index && c.0.addr == o.addr) { ev.push((GRP_IPV4_IFADDR, with_hdr(rt::addr_msg(o, a, p, 0, 0), 21))); }
+            for (a, p) in o.addrs() {
+                if !cur.links.iter().any(|c| c.0.index == o.index && c.0.addrs().any(|x| x == (a, p))) { ev.push((GRP_IPV4_IFADDR, with_hdr(rt::addr_msg(o, a, p, 0, 0), 21))); }
             }
         }
         for (c, _) in &cur.links {
-            if let Some((a, p)) = c.addr {
-                if !old.links.iter().any(|o| o.0.index == c.index && o.0.addr == c.addr) { ev.push((GRP_IPV4_IFADDR, with_hdr(rt::addr_msg(c, a, p, 0, 0), 20))); }
+            for (a, p) in c.addrs() {
+                if !old.links.iter().any(|o| o.0.index == c.index && o.0.addrs().any(|x| x == (a, p))) { ev.push((GRP_IPV4_IFADDR, with_hdr(rt::addr_msg(c, a, p, 0, 0), 20))); }
             }
         }
         for r in &old.r4 { if !cur.r4.contains(r) { ev.push((GRP_IPV4_ROUTE, with_hdr(rt::route_ent_msg(r, 0, 0), 25))); } }

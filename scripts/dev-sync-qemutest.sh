@@ -3,7 +3,7 @@
 # x86_64 QEMU guest whose root comes from an OLDER image (a stand-in for the
 # laptop's stale NVMe root).
 #   scripts/dev-sync-qemutest.sh OLD-root.img   (after ./scripts/build-all.sh --arch x86_64;
-#   hold the qemu lock: lock3.sh qemu scripts/dev-sync-qemutest.sh OLD.img)
+#   hold the qemu lock: scripts/device-lock.sh qemu scripts/dev-sync-qemutest.sh OLD.img)
 # The old image is cloned and never modified. Checks: a /home marker, /etc/leandros
 # marker, shadow and the ssh host keys survive the sync and a reboot; ssh login
 # still works; the second dry run plans 0 bytes; libgallium is owned by mesa-leandros.

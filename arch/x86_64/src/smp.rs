@@ -579,6 +579,7 @@ pub unsafe extern "C" fn sched_ap_entry() -> ! {
     // come out one at a time.
     super::cpufreq::init_cpu(arch_cpu_id());
     super::svm::init_cpu(arch_cpu_id());
+    cpus::note_topology(arch_cpu_id());
 
     ACTIVE_CPUS.fetch_add(1, Ordering::SeqCst);
     // Shootdowns that started before the line above did not target this CPU: drop what it cached until now.

@@ -488,6 +488,11 @@ static RINGS: Mutex<Option<Rings>> = Mutex::new(None);
 
 // ── per-device state owned by the driver thread ─────────────────────────────
 
+/// `e1000e.debug`; also `/sys/module/e1000e/parameters/debug` of the module.
+static DEBUG: AtomicBool = AtomicBool::new(false);
+pub fn debug() -> bool { DEBUG.load(Ordering::Relaxed) }
+pub fn set_debug(on: bool) { DEBUG.store(on, Ordering::Relaxed); }
+
 struct Opts {
     msi: bool,
     rxirq: bool,
@@ -495,7 +500,6 @@ struct Opts {
     gige: bool,
     k1_off: bool,
     ulp: bool,
-    debug: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1732,6 +1736,7 @@ pub fn init(cmdline: &str) {
         None => { log("no Intel I219 / 82574 (8086:15xx, 8086:10d3) found; driver inert"); return; }
     };
     let func = pdev.function();
+    set_debug(cmdline_val(cmdline, "e1000e.debug") == Some("1"));
     let opts = Opts {
         msi: cmdline_val(cmdline, "e1000e.msi") != Some("0"),
         rxirq: cmdline_val(cmdline, "e1000e.rxirq") != Some("0"),
@@ -1739,7 +1744,6 @@ pub fn init(cmdline: &str) {
         gige: cmdline_val(cmdline, "e1000e.speed") != Some("100"),
         k1_off: cmdline_val(cmdline, "e1000e.k1") == Some("0"),
         ulp: cmdline_val(cmdline, "e1000e.ulp") != Some("0"),
-        debug: cmdline_val(cmdline, "e1000e.debug") == Some("1"),
     };
     let rev = func.read8(0x08);
     let subsys = (func.read16(0x2c), func.read16(0x2e));
@@ -2044,7 +2048,7 @@ fn driver_thread(mut hw: Hw) {
                 hw.on_link_down();
                 elog!("eth0: link down (STATUS {:08x})", st);
             }
-            if hw.opts.debug { elog!("link event: {} | PHY {}", hw.mac_dump(), hw.phy_dump()); }
+            if debug() { elog!("link event: {} | PHY {}", hw.mac_dump(), hw.phy_dump()); }
             last_up = up;
         }
         if !up && hw.pch() && now - phy_checked >= 2000 {

@@ -215,6 +215,9 @@ static EXT_TABLE: Mutex<ExtTable> = Mutex::new(ExtTable { aux: [AUX_NONE; EXT_WA
 /// 0: not known, which is always safe: the end of any task wakes the waiter then.
 /// Written with `FUTEX_TABLE` held.
 static PI_OWNER: [AtomicU32; ALL_WAITERS] = [const { AtomicU32::new(0) }; ALL_WAITERS];
+/// In `PI_OWNER`, with a task: that task has given up its locks by an execve, though it lives. If the word still names it, the
+/// lock is the waiter's to take, as a dead owner's.
+const OWNER_GONE: u32 = 1 << 31;
 /// How many such slots there are: with none, the end of a task costs one load.
 /// Written with `FUTEX_TABLE` held. A locker is counted before it looks whether
 /// the lock's owner lives, and a task has ended before it looks here.
@@ -561,7 +564,7 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
                         // The lock may have been taken in user space since the
                         // others queued. The word may have changed again too,
                         // so where the records differ the owner isn't known.
-                        tbl.set_owner(&key, |was| if was == o { o } else { 0 });
+                        tbl.set_owner(&key, |was| if was & !OWNER_GONE == o { was } else { 0 });
                         i
                     }
                     None    => return -11,
@@ -686,7 +689,7 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
             if !handing { super::register_poll_deadline(dl); }
         }
 
-        let (was_woken, ho, signalled, pi_now) = loop {
+        let (was_woken, ho, signalled, pi_now, goes_on) = loop {
 
         // Yield to scheduler.  A wake racing with this switch only makes the
         // task Ready again; the scheduler's on_cpu claim keeps other CPUs from
@@ -713,7 +716,7 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
             if tidy && ho == 0 {
                 end_wait(&mut tbl, idx, pid, true);
                 crate::playstat::FWAIT_TIDY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                break (true, 0, false, pi_now);
+                break (true, 0, false, pi_now, true);
             }
             let mut rq = RUN_QUEUE.lock();
             if claimed && ho == 1 {
@@ -730,20 +733,27 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
                 drop(tbl);
                 continue; // back to the switch at the top of this loop
             }
-            end_wait(&mut tbl, idx, pid, claimed);
             if let Some(t) = rq.find_pid_mut(pid) {
                 t.blocked_futex = 0;
                 t.poll_deadline = u64::MAX;
                 t.rt_wait = 0;
             }
             let signalled = !claimed && super::signal::has_deliverable_signal_locked(&rq, pid);
-            break (claimed, ho, signalled, pi_now);
+            // One that was moved to a lock word and then released by neither a wake, a signal nor its deadline: it asks for the
+            // lock now, and stays in the queue for that like one that was woken.
+            let goes_on = claimed || (pi_now == PI_REQUEUED && !signalled && {
+                let end = match rt { Some(r) => Some(super::realtime_to_monotonic_ns(r).max(1)), None => deadline };
+                end.is_none_or(|e| super::monotonic_ns() < e)
+            });
+            end_wait(&mut tbl, idx, pid, goes_on);
+            break (claimed, ho, signalled, pi_now, goes_on);
         }
         };
 
         // A wake was delivered to us — never report it as a timeout or an
         // interruption, however late this task was rescheduled.
         if was_woken { return claimed_result(ho, pi_now); }
+        if goes_on { return FUTEX_REQUEUED; }
 
         // No wake claimed this waiter: a timed one whose deadline has passed
         // reports ETIMEDOUT, one released with a deliverable signal is
@@ -757,7 +767,8 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
         if let Some(dl) = deadline {
             if super::monotonic_ns() >= dl { return -110; } // ETIMEDOUT
         }
-        // Moved to the lock word: the first futex is no longer ours to wait on.
+        // Moved to the lock word: the first futex is no longer ours to wait on. (Without a signal: the wall clock was set back
+        // since the look above. The slot is gone, and the lock is asked for all the same.)
         if pi_now == PI_REQUEUED { return if signalled { -11 } else { FUTEX_REQUEUED }; }
         if signalled { return FUTEX_INTERRUPTED; }
     } }
@@ -904,11 +915,11 @@ fn clear_slot(tbl: &mut FutexTable, idx: usize, pid: u32) {
 /// The wait of task `pid` in slot `idx` is over. A locker of a PI lock keeps the
 /// slot, claimed, while it looks at the word again: until it has the lock or gives
 /// up, a dead owner's lock is being passed on, and [`futex_pi_queued`] must say so.
-/// [`futex_pi_leave`] frees it, or the next wait. `claimed`: a wake ended the wait;
-/// only then does a requeued waiter go on to lock.
-fn end_wait(tbl: &mut FutexTable, idx: usize, pid: u32, claimed: bool) {
+/// [`futex_pi_leave`] frees it, or the next wait. `goes_on`: a requeued waiter goes on
+/// to lock: a wake ended its wait, or nothing that gives it a reason to give up.
+fn end_wait(tbl: &mut FutexTable, idx: usize, pid: u32, goes_on: bool) {
     let Some(w) = tbl.slot[idx].as_mut().filter(|w| w.pid == pid) else { return };
-    if w.pi == PI_LOCKER || (w.pi == PI_REQUEUED && claimed && w.handoff == 0) { w.woken = true; } else { tbl.free(idx); }
+    if w.pi == PI_LOCKER || (w.pi == PI_REQUEUED && goes_on && w.handoff == 0) { w.woken = true; } else { tbl.free(idx); }
 }
 
 /// The caller's FUTEX_LOCK_PI on `uaddr`, which has waited, ends: free the slot it
@@ -1241,7 +1252,31 @@ pub fn owner_alive(pid: u32) -> bool {
 /// Task `pid`, a zombie or gone, may have had PI locks: whoever waits for one of
 /// them is woken, and the first to get there takes it (Linux: `exit_pi_state_list`).
 /// So does a waiter whose lock's owner isn't known.
-pub fn owner_died(pid: u32) {
+pub fn owner_died(pid: u32) { owner_ended(pid, false) }
+
+/// Task `pid` runs a new image after an execve: the PI locks that its old image had, or, for a process that another thread's
+/// execve goes on with, its old leader, go to who waits for them (Linux: `futex_exec_release`). The word goes on naming a live
+/// task until a waiter takes it, and that task can't take it before (EDEADLK).
+pub fn owner_execs(pid: u32) { owner_ended(pid, true) }
+
+/// Does the caller, a locker of the PI lock at `uaddr` that has waited, wait for an `owner` that is [`OWNER_GONE`]?
+pub fn futex_pi_owner_gone(uaddr: usize, private: bool, owner: u32) -> bool {
+    if PI_QUEUED.load(Ordering::SeqCst) == 0 { return false; }
+    let Ok(key) = futex_key(uaddr, private) else { return false };
+    let me = current_pid();
+    let tbl = FUTEX_TABLE.lock();
+    let mut i = tbl.head[bucket(&key)];
+    while i != NIL {
+        let cur = i as usize;
+        i = tbl.next[cur];
+        if tbl.slot[cur].is_some_and(|w| w.pid == me && w.pi & PI_LOCKER != 0 && w.key == key) {
+            return PI_OWNER[cur].load(Ordering::Relaxed) == owner | OWNER_GONE;
+        }
+    }
+    false
+}
+
+fn owner_ended(pid: u32, lives: bool) {
     if PI_QUEUED.load(Ordering::SeqCst) == 0 { return; }
     let mut resched = false;
     {
@@ -1258,9 +1293,11 @@ pub fn owner_died(pid: u32) {
                 let Some(w) = tbl.slot[i].as_mut() else { continue };
                 if w.pi & PI_LOCKER == 0 { continue; }
                 left = left.saturating_sub(1);
-                if w.woken { continue; }
                 let owner = PI_OWNER[i].load(Ordering::Relaxed);
                 if owner != pid && owner != 0 { continue; }
+                // Also for one that was woken already and has not looked yet.
+                if lives { PI_OWNER[i].store(pid | OWNER_GONE, Ordering::Relaxed); }
+                if w.woken { continue; }
                 let Some(t) = rq.find_pid_mut(w.pid) else { continue };
                 w.woken = true;
                 if t.state == TaskState::Blocked {

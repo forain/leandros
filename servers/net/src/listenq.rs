@@ -6,9 +6,12 @@
 //!   listen(2), as on Linux, with a backlog of [`ACCEPT_MAX`] at most (each
 //!   holds its buffers). Only new handshakes stop there; those in progress may
 //!   still complete, so up to [`HALF_OPEN`] more can wait;
-//! * at most [`HALF_OPEN`] handshakes are in progress. When one more starts,
-//!   the sender with the most of them loses its oldest, without a reset, so
-//!   one that never finishes any takes no place from the others.
+//! * at most [`HALF_OPEN`] handshakes are in progress. With as many, a SYN is
+//!   answered with a cookie (Linux `net.ipv4.tcp_syncookies`): nothing is kept,
+//!   and the ACK that brings the cookie back makes the connection. Invented
+//!   senders then take no place from real ones;
+//! * without cookies (sysctl 0, loopback) one more pushes out the oldest of the
+//!   sender with the most of them, without a reset.
 //!
 //! While nothing can be taken the listener has no socket in LISTEN, and the
 //! interface drops a SYN for its port (`Interface::add_listening`): the client
@@ -64,6 +67,10 @@ pub struct Listen {
     /// edge per new connection, also while older ones wait (Linux wakes the
     /// listener for each), and none in between.
     pub seq: u64,
+    /// This stack may answer with SYN cookies: every one but loopback.
+    pub cookies: bool,
+    /// Until when (`monotonic_ns`) a cookie sent for this listener can come back.
+    pub cookies_until: u64,
 }
 
 /// What the rules need from the server.
@@ -71,6 +78,8 @@ pub(crate) trait Host {
     /// A fresh LISTEN socket for `l`, None without memory.
     fn arm(&mut self, set: &mut SocketSet<'static>, l: &Listen) -> Option<SocketHandle>;
     fn next_seq(&mut self) -> u64;
+    /// `net.ipv4.tcp_syncookies`: 0 never, 1 when the handshakes are full, 2 always.
+    fn syncookies(&mut self) -> u32;
     /// A queued connection or the arm is gone (diagnostics).
     fn gone(&mut self, l: &Listen, h: SocketHandle, set: &SocketSet<'static>);
 }
@@ -93,6 +102,14 @@ fn sender(a: Option<IpAddress>) -> u128 {
 pub(crate) fn victim(half: &[(u128, u64)]) -> Option<usize> {
     let count = |of: u128| half.iter().filter(|e| e.0 == of).count();
     (0..half.len()).min_by_key(|&i| (core::cmp::Reverse(count(half[i].0)), half[i].1))
+}
+
+/// A connection taken off the queue goes back to its place by age. Err: no memory.
+pub(crate) fn put_back(l: &mut Listen, p: Pending) -> Result<(), SocketHandle> {
+    if l.queue.try_reserve(1).is_err() { return Err(p.h); }
+    let at = l.queue.iter().position(|q| q.since > p.since).unwrap_or(l.queue.len());
+    l.queue.insert(at, p);
+    Ok(())
 }
 
 /// Bring one listener up to date after a poll (see `listen.rs`). True when its
@@ -183,6 +200,12 @@ pub(crate) fn maintain_one(set: &mut SocketSet<'static>, dead: &mut Vec<SocketHa
             set.swap_sockets(a, q.h);
             l.arm = Some(core::mem::replace(&mut q.h, a));
         }
+    }
+    if l.cookies {
+        let mode = host.syncookies();
+        let send = mode == 2 || mode == 1 && half >= HALF_OPEN;
+        if send { l.cookies_until = now + smoltcp::seqno::COOKIE_LIFE_MS * 1_000_000; }
+        if let Some(a) = l.arm { set.get_mut::<tcp::Socket>(a).set_cookies(send, now < l.cookies_until); }
     }
     // Edges: each queued connection that became ready since the last look.
     let mut moved = false;

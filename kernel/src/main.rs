@@ -16,6 +16,7 @@ mod kvm_slot;
 #[cfg(all(target_arch = "aarch64", any(feature = "drv-kvm", feature = "mod-kvm")))]
 mod kvm_gicdt;
 mod klog;
+mod kmsg;
 mod iostat;
 mod hungtask;
 mod hb;
@@ -38,6 +39,7 @@ mod kexec;
 mod direct_hhdm;
 mod netwatch;
 mod tryboot;
+mod f2fsfs;
 mod fstype;
 mod fsdetach;
 mod loopdisk;
@@ -45,6 +47,7 @@ mod syscall;
 mod vdso;
 mod timex;
 mod bpf;
+mod seccomp_fd;
 mod mem;
 mod firmware;
 mod ktest;
@@ -1963,7 +1966,13 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     serial_print_str(if faadapt { "[mm] fault-around: adaptive growth on\n" } else { "[mm] fault-around: adaptive growth off\n" });
     mm::pageref::REFAUDIT.store(cmdline_knob("mm.refaudit").map_or(false, |v| v != "0"), Ordering::Relaxed);
     if cmdline_knob("mm.pcp").map_or(false, |v| v == "0") { mm::buddy::pcp_disable(); }
+    if cmdline_knob("mm.kshrink").map_or(false, |v| v == "1") { mm::shrink::PRESSURE_ON.store(true, core::sync::atomic::Ordering::Relaxed); }
     if cmdline_knob("mm.mag").map_or(false, |v| v == "0") { mm::slab::mag_disable(); }
+    // `sched.killunwind=1` (default 0): killed threads leave their system call by themselves
+    // (sched/src/killunwind.rs).
+    sched::killunwind::set_on(cmdline_knob("sched.killunwind").map_or(false, |v| v != "0"));
+    // `sched.rt=1` (default 0): real-time priorities and SCHED_IDLE have an effect (sched/src/rt.rs).
+    sched::rt::set_on(cmdline_knob("sched.rt").map_or(false, |v| v != "0"));
     if cmdline_knob("sched.fsctx").map_or(false, |v| v == "0") { sched::fsctx::set_enabled(false); }
     if let Some(c) = cmdline_knob("mm.pagein_eio") { sched::set_pagein_eio(c); }
     sched::gdwake::set_log(cmdline_knob("sched.wakelog").map_or(false, |v| v != "0"));

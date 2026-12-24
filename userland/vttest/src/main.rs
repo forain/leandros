@@ -2486,6 +2486,44 @@ unsafe fn t_config_rights(tty0: c_int) -> bool {
     report(b"config_rights", st == 0 && busy)
 }
 
+/// The session of one virtual console may change that console and no other: a program without the capability, whose
+/// controlling terminal is VT 4, is answered on VT 4 and refused on VT 3 and, while VT 1 is on screen, on tty0.
+unsafe fn t_config_other_console(tty0: c_int) -> bool {
+    const EPERM: c_int = 1;
+    const TIOCSCTTY: c_ulong = 0x540E;
+    if !switch_to(tty0, 1) { return report(b"config_other_console", false); }
+    let vt3 = open(b"/dev/tty3\0".as_ptr(), O_RDWR | O_NOCTTY);
+    if vt3 < 0 { return report(b"config_other_console", false); }
+    let child = fork();
+    if child == 0 {
+        if setsid() < 0 { exit(1); }
+        let own = open(b"/dev/tty4\0".as_ptr(), O_RDWR | O_NOCTTY);
+        // 1: take it from the login that waits there.
+        if own < 0 || ioctl(own, TIOCSCTTY, 1usize as *mut c_void) != 0 { exit(2); }
+        if setuid(1000) != 0 { exit(3); }
+        let mut step = 4;
+        // Each request leaves the console as it is: VT_AUTO, text and Unicode keys are what a text login has.
+        for (fd, allowed) in [(own, true), (vt3, false), (tty0, false), (own, true)] {
+            let mut mode = vt_mode { mode: VT_AUTO, waitv: 0, relsig: 0, acqsig: 0, frsig: 0, _guard: 0 };
+            for (cmd, arg) in [
+                (VT_SETMODE, &mut mode as *mut vt_mode as *mut c_void),
+                (KDSETMODE, KD_TEXT as *mut c_void), (KDSKBMODE, K_UNICODE as *mut c_void),
+                (VT_ACTIVATE, 1usize as *mut c_void), // on screen already
+            ] {
+                let r = ioctl(fd, cmd, arg);
+                if if allowed { r != 0 } else { r != -1 || errno() != EPERM } { exit(step); }
+                step += 1;
+            }
+        }
+        exit(0);
+    }
+    let mut st: c_int = -1;
+    if child > 0 { waitpid(child, &mut st, 0); }
+    close(vt3);
+    out(b"  failed step="); out_int((st >> 8) & 0xff); out(b"\n");
+    report(b"config_other_console", child > 0 && st == 0)
+}
+
 const EIO: c_int = 5;
 
 /// `fd` was hung up: read(2) and splice(2) from it are EOF, writes both ways
@@ -3420,6 +3458,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     case(t_fb_tab_stops(tty0));
     case(t_text_cursor(tty0));
     case(t_config_rights(tty0));
+    case(t_config_other_console(tty0));
     case(t_session_end());
     case(t_sysfs_active(tty0));
     case(t_evdev_session_vt(tty0));

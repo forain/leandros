@@ -1531,7 +1531,8 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, serial: u32, speed: u8, rout
         let x = hc.lock();
         let s = x.slot(slot).filter(|s| s.serial == serial).ok_or("slot vanished")?;
         s.out_ctx.sync_for_cpu();
-        Ctx::output(&s.out_ctx, csz).usb_address()
+        // Counted from 2: number 1 of every bus is the root hub, for which the controller has no address.
+        match Ctx::output(&s.out_ctx, csz).usb_address() { 0 => 0, a => (a + 1).min(127) }
     };
 
     let copy = |c: &[u8]| -> Result<Vec<u8>, &'static str> {

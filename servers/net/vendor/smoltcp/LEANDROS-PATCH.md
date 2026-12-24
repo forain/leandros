@@ -414,6 +414,50 @@ Tests: `servers/net/host-tests/src/input_tests.rs`, among them a seeded run of c
   socket without an owner that only waits for its RST to be sent.
 - Test: `servers/net/host-tests/src/resetq_tests.rs`.
 
+## icmp::Socket::set_peer (2026-12-23)
+
+A socket with a peer accepts messages from that address only (a connected raw socket).
+
+## tcp::Socket: options of a program (2026-12-23)
+
+- `set_user_timeout` (TCP_USER_TIMEOUT): the connection ends with ETIMEDOUT when what was sent, or waits for a closed
+  window, isn't acknowledged for this long, counted from the first try, also when the frames can't leave. `set_timeout` is
+  something else: it counts from the last packet of the peer and also ends a quiet connection with keep-alive.
+- `set_cork` (TCP_CORK): a segment that isn't full waits, for 200 ms at most, and an ACK goes without it. Not one that is
+  sent again, nor the FIN.
+- `set_rx_limit` (SO_RCVBUF): the largest window to offer, in place of the autotuning. The right edge never moves back.
+- `SenderSnapshot` has what TCP_INFO shows; the round trip time there is in microseconds and starts at the first sample.
+- Tests: `test_user_timeout_*`, `test_cork_*`, `test_rx_limit`.
+
+## Limits for a peer that doesn't answer (2026-12-23)
+
+- `Interface::set_tcp_limits(syn, data)`: how long a connection attempt, and a connection with something unacknowledged, goes
+  on without an answer (Linux' `tcp_syn_retries` and `tcp_retries2`, as times). Then the socket is closed with ETIMEDOUT;
+  a connection attempt ends without a reset. Upstream sends again for ever. Without limits nothing changes.
+- With a limit a closed window is probed when it holds data back: first after the retransmission timeout, then after twice the
+  wait each time, 120 s at most. Upstream has no such probe. A peer that answers them keeps the connection.
+- `Socket::give_up_at` has the rules, together with the user timeout.
+- Tests: `test_limit_*`, `test_window_probes`.
+
+## The retransmission timer after the peer's FIN (2026-12-23)
+
+- An ACK in CLOSE-WAIT, CLOSING or LAST-ACK, and the FIN that leads to CLOSE-WAIT or CLOSING, stops the retransmission timer
+  only when nothing is in flight any more, as in ESTABLISHED (`Timer::set_for_ack`). Upstream stopped it always, so a lost
+  end of the stream, or a lost FIN, was never sent again.
+- `test_fin_wait_1_fin_fin` expected the stopped timer; it now expects the running one.
+- Tests: `test_lost_tail_after_fin`, `test_limit_after_fin`.
+
+## SYN cookies (2026-12-23)
+
+- `seqno::cookie` / `check_cookie`: the sequence number of a SYN-ACK as Linux makes it: a keyed hash of the two ends and the
+  network namespace, the minute, and one of eight segment sizes. Good for one to two minutes.
+- `tcp::Socket::set_cookies(send, take)` on a socket in LISTEN: a SYN gets such a SYN-ACK and leaves no state, without window
+  scaling and SACK; an ACK that brings a cookie back makes the socket that connection. The caller decides when
+  (`servers/net/src/listenq.rs`).
+- `Interface::process_tcp`: an ACK with a cookie for a listener that takes no more is dropped, not reset.
+- `held_syn_acks`: up to eight such SYN-ACKs wait up to a second for the hardware address of their peer.
+- Tests: `test_cookie`, `cookies_*` in `servers/net/host-tests/src/listenq_tests.rs`.
+
 ## storage::Held: memory of all rings (2026-12-23)
 
 - Every `RingBuffer` counts the size of its storage in one total (`Held::total()`) until it is dropped. The net server

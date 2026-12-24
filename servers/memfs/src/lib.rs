@@ -980,10 +980,11 @@ impl InodeOps for MemFs {
         let n = s.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
         if !seen.same(n.attr.uid, n.attr.gid, n.attr.mode) { return Err(EAGAIN); }
         let key = (ns_idx(ns), name.to_vec());
+        let gone = 0o777 | seen.acl_drops();
         let bits = acl.as_ref().filter(|_| access).map(|a| xattr::acl_mode_bits(a) as u32 & 0o777);
         if let (Some(bits), Some(a)) = (bits, &acl) {
             if xattr::acl_is_trivial(a) {
-                n.attr.mode = (n.attr.mode & !0o777) | bits;
+                n.attr.mode = (n.attr.mode & !gone) | bits;
                 n.attr.ctime_ns = now();
                 if let Some(o) = n.xattrs.remove(&key) { s.icharge(ino.0, -((XATTR_COST + (o.len() + key.1.len()) as u64) as i64)); }
                 return Ok(());
@@ -1003,7 +1004,7 @@ impl InodeOps for MemFs {
         let n = s.nodes.get_mut(&ino.0).unwrap();
         n.ubytes = ub;
         n.xattrs.insert(key, v.to_vec());
-        if let Some(bits) = bits { n.attr.mode = (n.attr.mode & !0o777) | bits; }
+        if let Some(bits) = bits { n.attr.mode = (n.attr.mode & !gone) | bits; }
         n.attr.ctime_ns = now();
         s.icharge(ino.0, new_cost as i64 - old_cost as i64);
         Ok(())
