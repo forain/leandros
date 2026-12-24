@@ -2839,6 +2839,7 @@ BY_HAND = {
     "kexecblk": "needs a build with VIRTIO_BLK=m (scripts/kmod/kexecblktest.sh)",
     "instsetup": "a whole installation, 25 minutes and more; has not passed on the farm's machines",
     "dbreinstall": "needs the 60 GB disk image of a dual boot machine",
+    "libfuse": "its second half installs sshfs from the package server, so it needs the network; the first, host:libfusetest.py with the image's fuse-overlayfs, is in alonenight",
 }
 # main() gives these an option that `regress` has as well, so there their commands are enough.
 SAME_BOOT = {"oomsig", "procseq", "ckbuf", "mntgrow", "vdec", "v4l2comp"}

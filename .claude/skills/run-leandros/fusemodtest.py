@@ -132,9 +132,9 @@ def main():
         o = run("stat -c 'NODE %F %t:%T %a' /dev/fuse; echo NODE_END")
         check("/dev/fuse exists at boot as char 10:229 mode 666 (modules.devname), module not loaded", "NODE character special file a:e5 666" in o, o.strip()[-120:])
         # autoload through the character node alias
-        o = run("exec 3</dev/fuse; echo OPEN_RC=$?; grep '^fuse ' /proc/modules | cut -d' ' -f1,5; grep -c fuse /proc/filesystems; "
+        o = run("exec 3</dev/fuse; echo OPEN_RC=$?; grep '^fuse ' /proc/modules | cut -d' ' -f1,5; echo FS=$(grep -cw fuse /proc/filesystems)$(grep -cw fuseblk /proc/filesystems); "
                 "kmodctl rmmod fuse; echo EB_RC=$?; grep '^fuse ' /proc/modules | cut -d' ' -f1,5; exec 3<&-; kmodctl rmmod fuse; echo RM_RC=$?; grep -c '^fuse ' /proc/modules; echo A_END")
-        check("open of char 10:229 autoloads fuse.ko; /proc/filesystems lists fuse", "OPEN_RC=0" in o and re.search(r"^fuse Live", o, re.M) is not None and re.search(r"^1\s*$", o, re.M) is not None, o.strip()[-260:])
+        check("open of char 10:229 autoloads fuse.ko; /proc/filesystems lists fuse and fuseblk", "OPEN_RC=0" in o and re.search(r"^fuse Live", o, re.M) is not None and re.search(r"^FS=11\s*$", o, re.M) is not None, o.strip()[-260:])
         check("rmmod is EBUSY while /dev/fuse is open, works after close", re.search(r"EB_RC=[1-9]", o) is not None and "RM_RC=0" in o and re.search(r"RM_RC=0\s*\n0", o) is not None, o.strip()[-260:])
         # autoload through mount -t fuse; bad fd refused
         o = run("mount -t fuse -o fd=0,rootmode=40000,user_id=0,group_id=0 x /mnt/f; echo BADFD_RC=$?; grep '^fuse ' /proc/modules | cut -d' ' -f1,5; kmodctl rmmod fuse; echo RM0_RC=$?; echo B_END")

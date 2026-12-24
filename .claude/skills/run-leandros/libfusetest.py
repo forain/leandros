@@ -20,11 +20,12 @@ sys.path.insert(0, HERE)
 import driver  # noqa: E402
 
 D = "/var/tmp/libfuse"
-# Runs in the mounted directory; $S: where the file for comparison is.
+# Runs in the mounted directory; $S: where the file for comparison is. One line in the end: the serial console sends a long command
+# in pieces and checks the echo of each, which a line end in it breaks. The image has no cmp.
 WORK = r"""
 set -e
 head -c 8388608 /dev/urandom > $S/ref
-cp $S/ref big; cmp big $S/ref; echo COPY
+cp $S/ref big; [ "$(sha256sum < big)" = "$(sha256sum < $S/ref)" ]; echo COPY
 echo one > a; echo two >> a; [ "$(cat a)" = "$(printf 'one\ntwo')" ]; echo APPEND
 truncate -s 5 a; [ "$(stat -c %s a)" = 5 ]; echo TRUNCATE
 mv a b; [ ! -e a ]; [ "$(head -c 3 b)" = one ]; echo RENAME
@@ -32,6 +33,7 @@ ln -s b l; [ "$(readlink l)" = b ]; [ "$(stat -L -c %s l)" = 5 ]; echo SYMLINK
 mkdir d; i=0; while [ $i -lt 300 ]; do : > d/n$i; i=$((i+1)); done; [ "$(ls d | wc -l)" = 300 ]; echo NAMES
 rm -r d l; [ ! -e d ]; [ ! -L l ]; echo UNLINK
 """
+WORK = "; ".join(WORK.strip().splitlines())
 STEPS = ["COPY", "APPEND", "TRUNCATE", "RENAME", "SYMLINK", "NAMES", "UNLINK"]
 
 
@@ -78,7 +80,7 @@ def main():
             check("copy_up", out.split() == ["low", "low", "more", "b", "big", "old", "low", "gone"], out)
         rc, out = run(f"fusermount3 -u {D}/m 2>&1; echo RC=$?; grep -c ' {D}/m ' /proc/mounts", sshfs)
         check("umount", re.search(r"RC=0\s*\n0\b", out) is not None, out)
-        rc, out = run(f"cmp {D}/up/big {D}/ref && head -c 3 {D}/up/b")
+        rc, out = run(f'[ "$(sha256sum < {D}/up/big)" = "$(sha256sum < {D}/ref)" ] && head -c 3 {D}/up/b')
         check("data_below", rc == 0 and out.startswith("one"), out)
 
     try:

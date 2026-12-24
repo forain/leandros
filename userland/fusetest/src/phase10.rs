@@ -279,6 +279,19 @@ pub unsafe fn phase10() {
     let mut mb = [0u8; 16384];
     let n = slurp(b"/proc/mounts\0", &mut mb).max(0) as usize;
     verdict(b"fuse10_mounts_show_subtype", mb[..n].windows(24).any(|w| w == b" /tmp/fusemnt10 fuse.t10"));
+    // The options Linux shows: fusermount3 looks for `user_id` in /etc/mtab before a user may unmount.
+    let mut shown = true;
+    for (f, want) in [(&b"/proc/mounts\0"[..], &b" /tmp/fusemnt10 fuse.t10 rw"[..]), (b"/etc/mtab\0", b" /tmp/fusemnt10 fuse.t10 rw"),
+                      (b"/proc/self/mountinfo\0", b" - fuse.t10 t10 rw,user_id=")] {
+        let n = slurp(f, &mut mb).max(0) as usize;
+        let ok = mb[..n].split(|&c| c == b'\n').any(|l| {
+            let has = |w: &[u8]| l.windows(w.len()).any(|x| x == w);
+            has(want) && has(b",user_id=0,group_id=0,allow_other")
+        });
+        if !ok { say(b"  not in "); say(&f[..f.len() - 1]); say(b"\n"); }
+        shown &= ok;
+    }
+    verdict(b"fuse10_mounts_show_options", shown);
     if r != 0 { if dp > 0 { kill_child(dp); } return; }
 
     // drop_caches forgets every node, but not the directory in which a LOOKUP waits

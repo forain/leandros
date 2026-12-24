@@ -1386,11 +1386,13 @@ pub fn ns_mnt_id_of_dev(ns: NsId, dev: u64) -> Option<u32> {
 }
 
 pub fn render_tree(ns: NsId, info: bool, out: &mut Text) -> bool {
+    let fuse = crate::fuse_shown();
     let g = NS.lock();
     let Some(t) = g.get(&ns).map(|n| &n.mnts) else { return false };
     for (i, m) in t.iter().enumerate() {
         // On a directory that was moved out of the mount it is in: no path to show.
         if out_of_tree(t, i) { continue; }
+        let fuse = if m.fstype.starts_with("fuse") { crate::find_mount_port(&m.root).and_then(|p| fuse.iter().find(|f| f.0 == p)) } else { None };
         let dev = sb_dev(m.sb).unwrap_or(m.id as u64);
         let (dmaj, dmin) = crate::dev_major_minor(dev);
         // Never print the hidden pool: the source of a pool-backed mount is its
@@ -1424,7 +1426,9 @@ pub fn render_tree(ns: NsId, info: bool, out: &mut Text) -> bool {
             out.extend_from_slice(m.fstype.as_bytes());
             out.push(b' ');
             push_esc(out, src);
-            out.extend_from_slice(if m.flags & MNT_RDONLY != 0 { b" ro\n" } else { b" rw\n" });
+            out.extend_from_slice(if m.flags & MNT_RDONLY != 0 { b" ro" } else { b" rw" });
+            if let Some((_, f)) = fuse { f.write(out); }
+            out.push(b'\n');
         } else {
             push_esc(out, src);
             out.push(b' ');
@@ -1433,6 +1437,7 @@ pub fn render_tree(ns: NsId, info: bool, out: &mut Text) -> bool {
             out.extend_from_slice(m.fstype.as_bytes());
             out.push(b' ');
             push_flag_opts(out, m.flags);
+            if let Some((_, f)) = fuse { f.write(out); }
             out.extend_from_slice(b" 0 0\n");
         }
     }

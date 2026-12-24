@@ -14212,6 +14212,9 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
             // FUSE daemon calls itself. Kept for good, like the mount point. A block device has its own name there.
             if dev.is_none() && !c.source.is_empty() { vfs::set_mount_source_by_port(port, alloc::boxed::Box::leak(c.source.into())); }
             if c.fstype != ty.name() { vfs::set_mount_fstype_by_port(port, alloc::boxed::Box::leak(c.fstype.into())); } // with the subtype
+            if matches!(base, Some("fuse" | "fuseblk")) {
+                vfs::set_mount_fuse_by_port(port, vfs::FuseShown::parse(core::str::from_utf8(&data).unwrap_or(""), dev.is_some()));
+            }
             if c.ex.userns != 0 { vfs::set_mount_untrusted(port); } // as in sys_mount_fuse, which a FUSE module does not use
             new_mount_extras(port, c.flags);
             0
@@ -15079,6 +15082,7 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
 fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra, dev: Option<usize>) -> isize {
     let data = if data_m.is_null() { Vec::new() } else { match data_m.short() { Ok(v) => v, Err(e) => return e } };
     let mut opts = match core::str::from_utf8(&data).ok().and_then(fuse_server::parse_opts) { Some(o) => o, None => return -22 };
+    let shown = vfs::FuseShown::parse(core::str::from_utf8(&data).unwrap_or(""), dev.is_some());
     // The ids are those of the user namespace that makes the mount; EINVAL for one it does not have.
     let ids = (sched::ns::to_k(0, ex.userns, opts.user_id), sched::ns::to_k(1, ex.userns, opts.group_id));
     let (Some(uid), Some(gid)) = ids else { return -22 };
@@ -15105,6 +15109,7 @@ fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_
         // A context that a user namespace made (fsopen there, attached here by the host's root) brings the nodes and set-ID
         // files of a daemon nobody vouches for. Without `default_permissions` opening them is not checked, as on Linux.
         if ex.userns != 0 { vfs::set_mount_untrusted(port); }
+        vfs::set_mount_fuse_by_port(port, shown);
         new_mount_extras(port, flags);
     });
     if r == 0 { crate::fstype::start_remote_flusher(); }
@@ -16181,6 +16186,26 @@ fn copy_out_bounce(r: isize, size: usize, user: usize, kbuf: &[u8]) -> isize {
     r
 }
 
+/// The file that an xattr call by path means, or the descriptor when the path is a followed link to an own one. What ends in `/` or
+/// `/.` is what the link leads to for the `l` calls too: fuse-overlayfs asks lgetxattr("/proc/self/fd/N/.").
+fn xattr_path(target: usize, nofollow: bool) -> Result<(KPath, Option<usize>), isize> {
+    let raw = copy_user_path(target)?;
+    let kp = resolve_user_raw(&raw)?;
+    let dir = path_needs_walk(&raw).1;
+    if nofollow && !dir { return Ok((kp, None)); }
+    if let Some(h) = proc_own_file_fd(kp.ns_bytes()) {
+        if dir {
+            let mut st = [0u8; STAT_SIZE];
+            let m = make_vfs_msg(vfs::VFS_FSTAT, &[h as u64, st.as_mut_ptr() as u64]);
+            let r = vfs_reply_val(&vfs::handle(&m, current_pid()));
+            if r < 0 { return Err(r); }
+            if vfs::read_stat_mode(st.as_ptr() as usize) & 0o170000 != 0o040000 { return Err(-20); }
+        }
+        return Ok((kp, Some(h)));
+    }
+    Ok((follow_magic_final(kp)?, None))
+}
+
 /// setxattr(path, name, value, size, flags) / lsetxattr / fsetxattr.
 ///
 /// `target` is a path resolved via `resolve_user_path` for the non-fd forms,
@@ -16210,8 +16235,7 @@ fn sys_setxattr(
     }
 
     let pid = current_pid();
-    let kp = if is_fd { None } else { match resolve_user_path(target) { Ok(p) => Some(p), Err(e) => return e } };
-    let own = kp.as_ref().filter(|_| !nofollow).and_then(|k| proc_own_file_fd(k.ns_bytes()));
+    let (kp, own) = if is_fd { (None, None) } else { match xattr_path(target, nofollow) { Ok((p, h)) => (Some(p), h), Err(e) => return e } };
     let (target, is_fd) = own.map_or((target, is_fd), |h| (h, true));
     let arg0 = match &kp { Some(k) if !is_fd => k.ptr() as u64, _ => target as u64 };
     let tag = if is_fd {
@@ -16248,8 +16272,7 @@ fn sys_getxattr(
     kval.resize(size, 0);
 
     let pid = current_pid();
-    let kp = if is_fd { None } else { match resolve_user_path(target) { Ok(p) => Some(p), Err(e) => return e } };
-    let own = kp.as_ref().filter(|_| !nofollow).and_then(|k| proc_own_file_fd(k.ns_bytes()));
+    let (kp, own) = if is_fd { (None, None) } else { match xattr_path(target, nofollow) { Ok((p, h)) => (Some(p), h), Err(e) => return e } };
     let (target, is_fd) = own.map_or((target, is_fd), |h| (h, true));
     let arg0 = match &kp { Some(k) if !is_fd => k.ptr() as u64, _ => target as u64 };
     let tag = if is_fd {
@@ -16276,8 +16299,7 @@ fn sys_listxattr(target: usize, list: usize, size: usize, is_fd: bool, nofollow:
     klist.resize(size, 0);
 
     let pid = current_pid();
-    let kp = if is_fd { None } else { match resolve_user_path(target) { Ok(p) => Some(p), Err(e) => return e } };
-    let own = kp.as_ref().filter(|_| !nofollow).and_then(|k| proc_own_file_fd(k.ns_bytes()));
+    let (kp, own) = if is_fd { (None, None) } else { match xattr_path(target, nofollow) { Ok((p, h)) => (Some(p), h), Err(e) => return e } };
     let (target, is_fd) = own.map_or((target, is_fd), |h| (h, true));
     let arg0 = match &kp { Some(k) if !is_fd => k.ptr() as u64, _ => target as u64 };
     let tag = if is_fd {
@@ -16298,8 +16320,7 @@ fn sys_removexattr(target: usize, name: usize, is_fd: bool, nofollow: bool) -> i
     let kname = match copy_xattr_name(name) { Ok(n) => n, Err(e) => return e };
 
     let pid = current_pid();
-    let kp = if is_fd { None } else { match resolve_user_path(target) { Ok(p) => Some(p), Err(e) => return e } };
-    let own = kp.as_ref().filter(|_| !nofollow).and_then(|k| proc_own_file_fd(k.ns_bytes()));
+    let (kp, own) = if is_fd { (None, None) } else { match xattr_path(target, nofollow) { Ok((p, h)) => (Some(p), h), Err(e) => return e } };
     let (target, is_fd) = own.map_or((target, is_fd), |h| (h, true));
     let arg0 = match &kp { Some(k) if !is_fd => k.ptr() as u64, _ => target as u64 };
     let tag = if is_fd {
@@ -18638,16 +18659,19 @@ fn copy_user_str(ptr: usize, max: usize) -> Result<Vec<u8>, isize> {
 /// `AT_EMPTY_PATH`, handled separately by `sys_newfstatat`), `-ENAMETOOLONG`
 /// for a string of PATH_MAX bytes or more or a component over NAME_MAX.
 fn resolve_user_path(path_ptr: usize) -> Result<KPath, isize> {
-    let raw = copy_user_path(path_ptr)?;
+    resolve_user_raw(&copy_user_path(path_ptr)?)
+}
+/// [`resolve_user_path`] of a path that is in kernel memory already.
+fn resolve_user_raw(raw: &[u8]) -> Result<KPath, isize> {
     // An empty path is ENOENT, never "the cwd" — resolve_ns() would happily
     // hand back the cwd for it, silently turning stat("") into stat(".").
     if raw.is_empty() { return Err(-2); }
-    if let Some(r) = below_cwd(&raw) { return r; }
+    if let Some(r) = below_cwd(raw) { return r; }
     // A trailing slash / `..` after a name goes through the same component walk as the *at() family.
-    let ns = resolve_at_ns_ex(AT_FDCWD, &raw, PathMode::Follow)?;
+    let ns = resolve_at_ns_ex(AT_FDCWD, raw, PathMode::Follow)?;
     // The hidden superblock roots (memfs instances are mounts at them) are never nameable from user space.
     // (Only a path the caller spelled: a chroot into a tmpfs mount keeps the hidden root as its own root.)
-    if raw.first() == Some(&b'/') && vfs::mnt::is_sb_path(&raw) { return Err(-2); }
+    if raw.first() == Some(&b'/') && vfs::mnt::is_sb_path(raw) { return Err(-2); }
     KPath::from_ns(ns)
 }
 
