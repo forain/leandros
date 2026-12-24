@@ -30,6 +30,8 @@
 //! the pack's 511 spare blocks continues in whole free main-area segments
 //! (listed in the commit block, reserved until the next checkpoint commits).
 //!
+//! With the option `lxcp` a checkpoint has Linux's own form instead, without a journal: `durable/lxcp.rs`.
+//!
 //! ## Roll-forward fsync
 //!
 //! fsync of a regular file no longer needs a checkpoint. With `CpSeq::lock` held

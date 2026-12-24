@@ -409,7 +409,7 @@ fn try_at(ms: &mut MountState, end: u64) -> Option<u64> {
     ms.dur.commit_unknown.then_some(was)
 }
 
-/// [`cp_write`] for this kind: all blocks and the pack in any order, then its last block.
+/// [`cp_write`] for this kind: all blocks and the pack in any order, then, after a flush, its last block (`dw_commit` has both).
 pub(super) fn write(job: &CpJob, p: &Pack, port: u32) -> CpIo {
     let dev = job.dev;
     let mut io = CpIo { ok: true, home_ok: true, commit_sent: false, sealed: false, reg_ns: [0; REGS], reg_cmds: [0; REGS], flush_ns: 0 };
@@ -436,13 +436,11 @@ pub(super) fn write(job: &CpJob, p: &Pack, port: u32) -> CpIo {
     let all = (job.reg_blocks.iter().sum::<u32>() + (p.blocks.len() / BLOCK_SIZE) as u32).max(1) as u64;
     let own = |r: usize| job.reg_blocks[r] as u64 + if r == REG_CP { (p.blocks.len() / BLOCK_SIZE) as u64 } else { 0 };
     for r in 0..REGS { io.reg_ns[r] += tf.saturating_sub(t) * own(r) / all; }
-    if !ok || !dflush(dev) { return bad(io); }
-    let tc = sched::monotonic_ns();
-    io.flush_ns = tc.saturating_sub(tf);
+    if !ok { return bad(io); }
     io.commit_sent = true;
     // Durable by itself: nothing follows that another flush would have to cover.
     let ok = dw_commit(dev, job.cp_blkno + (p.blocks.len() / BLOCK_SIZE) as u64, &job.cp_buf);
-    io.reg_ns[REG_CP] += sched::monotonic_ns().saturating_sub(tc);
+    io.flush_ns = sched::monotonic_ns().saturating_sub(tf);
     if !ok || cpunk_hit(dev) { return bad(io); }
     committed_lx_set(port, job.ver, &job.cp_buf, false);
     if let Some(c) = committed_slot(port) { c.fetch_max(job.ver, atomic::Ordering::SeqCst); }
@@ -499,7 +497,7 @@ pub(super) fn emergency(ms: &mut MountState, umount: bool) -> bool {
         pack_block(ms, &l, &logs, k, &mut b);
         ok = !mm::failinj::fail(mm::failinj::F2FS_TAIL_IO) && dw(dev, at + k as u64, &b);
     }
-    ok = ok && !crate::io_err(dev) && dflush(dev);
+    ok = ok && !crate::io_err(dev);
     if ok {
         ok = dw_commit(dev, at + l.total as u64 - 1, &cp_buf) && !cpunk_hit(dev);
         if ok {

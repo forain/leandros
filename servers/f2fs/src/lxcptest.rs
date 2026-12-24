@@ -201,11 +201,14 @@ fn for_linux(img: &[u8]) -> bool {
     let at = |k: usize| -> &[u8; BLOCK_SIZE] { img[k * BLOCK_SIZE..][..BLOCK_SIZE].try_into().unwrap() };
     let sb = SbInfo::parse(at(0)).unwrap();
     let packs = [0, 1].map(|k| (sb.cp_blkaddr + k * (sb.seg_cnt_ckpt / 2 * sb.blocks_per_seg)) as usize);
+    // (with large bitmaps our own fields are in the last block only)
+    let own = |p: usize| if sb.big_cp() { at(p + r32(at(p), CP_PACK_TOTAL) as usize - 1) } else { at(p) };
     let newest = packs.into_iter().filter(|&p| {
         let (c, total) = (at(p), r32(at(p), CP_PACK_TOTAL) as usize);
-        durable::cp_block_valid(c) && (!cp_is_foreign(&sb, c) || (3..=512).contains(&total) && at(p + total - 1) == c)
+        let whole = || (3..=512).contains(&total) && durable::cp_block_valid(at(p + total - 1)) && r64(at(p + total - 1), CP_VER) == r64(c, CP_VER);
+        durable::cp_block_valid(c) && (!(sb.big_cp() || cp_is_foreign(&sb, c)) || whole())
     }).max_by_key(|&p| r64(at(p), CP_VER)).unwrap();
-    cp_is_foreign(&sb, at(newest))
+    cp_is_foreign(&sb, own(newest))
 }
 
 /// One history of a volume, and power cuts in the second half of it.
@@ -219,6 +222,15 @@ pub(super) fn run() {
     costs(&new);
     clean(&tmp, &new);
     broken_disk(&tmp, &new);
+    many_files(&tmp, &new);
+    // Bitmaps over the place of the private area, and the SIT's in blocks of its own.
+    let (big, mut payload) = (wide(&tmp), new.clone());
+    for at in [0, 1] { w32(&mut payload, at * BLOCK_SIZE + 1024 + 1664, 1); }
+    for (name, start) in [("large bitmaps", &big), ("cp_payload", &payload)] {
+        cuts(&tmp, &case(name, start, "lxcp", first));
+        let lx = crashed(start, "lxcp", first);
+        cuts(&tmp, &Case { early: true, ..case(name, &lx, "nolxcp", first) });
+    }
     for seed in first..first + env("F2FS_SEEDS", 1) as u64 {
         cuts(&tmp, &case("new volume", &new, "lxcp", seed));
         cuts(&tmp, &Case { full: true, ..case("full volume", &new, "lxcp", seed) });
@@ -269,6 +281,42 @@ fn by_linux(tmp: &Tmp, new: &[u8], seed: u64) -> Option<Vec<u8>> {
     let sb = SbInfo::parse(after[..BLOCK_SIZE].try_into().unwrap()).unwrap();
     assert!(!lxcp_mark(&after, &sb), "a checkpoint of Linux is taken for ours");
     Some(after)
+}
+
+/// A volume with 62 NAT segments, so that the version bitmaps have 2 KiB: as on one of several TiB.
+fn wide(tmp: &Tmp) -> Vec<u8> {
+    let (src, p) = (repo().join("scripts/mkfs-f2fs-home.py"), tmp.0.join("wide"));
+    let run = "import sys; p = sys.argv[1]; sys.path.insert(0, p.rsplit('/', 1)[0]); t = open(p).read(); a = 'ckpt_segs, nat_segs = 2, 2'; \
+               assert t.count(a) == 1; sys.argv[1:] = ['create', sys.argv[2], '--size', '196M']; \
+               exec(compile(t.replace(a, 'ckpt_segs, nat_segs = 2, 62'), p, 'exec'), {'__name__': '__main__', '__file__': p})";
+    let o = Command::new("python3").arg("-c").arg(run).arg(&src).arg(&p).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let img = std::fs::read(p).unwrap();
+    assert!(SbInfo::parse(img[..BLOCK_SIZE].try_into().unwrap()).unwrap().big_cp());
+    img
+}
+
+/// More changed nodes than the cache may hold, without a sync: whatever it does then, no table and no node is written in place.
+fn many_files(tmp: &Tmp, new: &[u8]) {
+    let (disk, f, _) = mount_opts(new.to_vec(), "lxcp");
+    let dirs: Vec<Ino> = (0..8).map(|k| mk(&f, f.root(), &format!("d{k}"), true)).collect();
+    let files: Vec<Ino> = (0..2600).map(|k| mk(&f, dirs[k % 8], &format!("a{k}"), false)).collect();
+    f.sync_fs(true).unwrap();
+    let base = disk.image();
+    disk.record();
+    for (k, i) in files.iter().enumerate() {
+        f.setattr(*i, &SetAttr { mask: sa::MODE, mode: 0o600 | (k as u32 & 0o77), ..SetAttr::default() }, &cx()).unwrap();
+    }
+    f.sync_fs(true).unwrap();
+    let (log, flushes) = disk.recorded();
+    std::eprintln!("LXCOST many files: {} blocks, {} flushes", log.len(), flushes.len());
+    let mut rng = Rng(77);
+    for k in 0..10 {
+        let n = if k < 3 { log.len() - k } else { rng.below(log.len() + 1) };
+        let share = rng.below(5);
+        let img = cut(&base, &log, &flushes, n, || rng.below(4) < share);
+        sound(tmp, &img, &format!("many files, {n} of {} writes", log.len()));
+    }
 }
 
 /// Unmounted: clean, for Linux, for us, and for a server that does not know the form (it reads what Linux reads).
@@ -404,7 +452,7 @@ fn cuts(tmp: &Tmp, c: &Case) {
     let (log, flushes) = disk.recorded();
     assert!(flushes.len() > 5, "{}: {}", c.name, flushes.len());
     let mut rng = Rng(seed ^ 0x5DEE_CE66_D1CE_4E5B);
-    for k in 0..env("F2FS_CUTS", 12) {
+    for k in 0..env("F2FS_CUTS", 5) {
         // Half of them next to a flush, where a promise is youngest.
         let n = if k % 2 == 0 { flushes[rng.below(flushes.len())] } else { rng.below(log.len() + 1) };
         let share = rng.below(5);

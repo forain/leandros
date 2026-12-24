@@ -165,10 +165,12 @@ class Vol:
         self.main_blk = r32(sb, 92)
         self.root = r32(sb, 96)
         self.overlay = {}
+        self.payload = r32(sb, 1664)    # blocks behind the commit block with the SIT's version bitmap
         pack = (self.seg_cnt_ckpt // 2) * self.bps
         self.pack = pack
         c0, c1 = self.blk(self.cp_blk), self.blk(self.cp_blk + pack)
         ok0, ok1 = self.cp_ok(c0, self.cp_blk), self.cp_ok(c1, self.cp_blk + pack)
+        c0, c1 = self.with_private(c0, self.cp_blk, ok0), self.with_private(c1, self.cp_blk + pack, ok1)
         if ok0 and ok1:
             pick1 = r64(c1, 0) > r64(c0, 0)
         elif ok0 or ok1:
@@ -207,7 +209,7 @@ class Vol:
         self.lxcp = cp_lxcp(cp)
         if self.lxcp:
             self.cur_data, self.cur_node = (r32(cp, 84), r16(cp, 116)), (r32(cp, 36), r16(cp, 68))
-            payload, ns, nn = r32(sb, 1664), r32(cp, 156), r32(cp, 160)
+            payload, ns, nn = self.payload, r32(cp, 156), r32(cp, 160)
             at = 192
             if payload:
                 self.sit_bits = b"".join(self.raw(self.cp_addr + 1 + k) for k in range(payload))[:ns]
@@ -230,7 +232,7 @@ class Vol:
             return {}
         total, j, nx = r32(cpb, 3076), r32(cpb, 3080), r32(cpb, 3088)
         ext = [r32(cpb, 3092 + 4 * q) for q in range(min(nx, 64))]
-        cap = self.pack - 1 - cp_tail(cpb)
+        base, cap = base + self.payload, self.pack - self.payload - 1 - cp_tail(cpb)
         h = (j + 1019) // 1020
         if h + j != total or total > cap + 512 * len(ext):
             return None
@@ -276,6 +278,14 @@ class Vol:
 
     def nat_ino(self, nid):
         return r32(self.blk(self.nat_home(nid)), (nid % NAT_PER_BLK) * NAT_ENTRY + 1)
+
+    def with_private(self, c, at, ok):
+        """With version bitmaps that reach over our private area, that area is in the pack's last block only: take it from there
+        (kernel `cp_check`)."""
+        if not ok or 192 + r32(c, 156) + r32(c, 160) <= 2048 or cp_legacy(c):
+            return c
+        c = c[:2048] + self.blk(at + r32(c, 136) - 1)[2048:4092]
+        return c + struct.pack("<I", linux_crc(c))
 
     def cp_ok(self, c, at):
         """Is the pack at `at` with the commit block `c` a finished checkpoint (kernel `cp_check`)? Linux writes the
