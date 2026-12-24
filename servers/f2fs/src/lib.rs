@@ -8425,9 +8425,8 @@ fn handle_fallocate(ms: &mut MountState, file_id: u64, mode: u64, offset: u64, l
         let mut ok = true;
         let mut new_size = new_size;
         for idx in offset / bs..=(end - 1) / bs {
-            ms.cache.wctx = ino;
+            // (no `wctx`: only nodes and tables change here, which must not count as file data)
             let phys = slot_for_write(ms, &mut iblk, ino, iblkaddr, idx, true);
-            ms.cache.wctx = 0;
             if phys == 0 {
                 ok = false;
                 // ENOSPC: EOF only reaches the end of what was reserved, never below the old size.
