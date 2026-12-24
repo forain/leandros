@@ -141,6 +141,7 @@ Options:
                              podpasta host:podpastatest.py alone (rootless podman on pasta: echo, host wget, -p port-forward, dns, churn, no leaks)
                              podsmoke host:podsmoketest.py alone (root podman run --rm alpine echo hi; skips without the alpine image)
                              podovl   host:podovltest.py alone (podman --storage-driver overlay, root and rootless: native mount, writes, commit, no leaks)
+                             podovlsuite host:podovlsuitetest.py alone (podsmoke, podpause, podbridge and podpasta with overlay as podman's default storage)
                              podbridge host:podbridgetest.py alone (root podman default bridge: echo, host/bridge wget, dns, 20x churn, no leaks)
                              podpause host:podpausetest.py alone (podman pause/unpause freezes and resumes a container)
                              drm      /bin/drmsmoke
@@ -237,7 +238,7 @@ def set_auto_hostfwd(salt=""):
 def forward_for(cmds):
     """podbridgetest publish_ext reaches the guest through a port of the host, which is fixed when the VM starts: one unique per
     run (a fixed one made concurrent runs collide). By the commands themselves: a suite or a list in a file names them too."""
-    if any(c.startswith("host:podbridgetest.py") for c in cmds) and "LEANDROS_HOSTFWD" not in os.environ:
+    if any(c.startswith(("host:podbridgetest.py", "host:podovlsuitetest.py")) for c in cmds) and "LEANDROS_HOSTFWD" not in os.environ:
         set_auto_hostfwd()
 
 
@@ -650,6 +651,7 @@ NIGHT_SLOW = [
                 "host:rootstricttest.py",  # up to 1 h
                 "host:podbridgetest.py",  # 300-600 s
                 "host:podovltest.py",
+                "host:podovlsuitetest.py",
                 "host:podpastatest.py",
                 "host:podpausetest.py",
                 *OVLLOOPS,  # 5 x 55 s
@@ -1124,6 +1126,8 @@ SUITES = {
     "podsmoke": ["host:podsmoketest.py"],
     # podman on the native overlay driver, root and rootless (needs LEANDROS_IMAGE_ARCHIVE image).
     "podovl": ["host:podovltest.py"],
+    # The four podman tests with overlay as the default storage driver (needs LEANDROS_IMAGE_ARCHIVE image).
+    "podovlsuite": ["host:podovlsuitetest.py"],
     "memfd": ["/bin/memfdtest"],
     "memfdmemfs": ["/bin/memfdtest", "/bin/pcachetest quick", "/bin/scmtest"],  # memfd.memfs=1 (set below): memfds and their seals on memfs instead of the VMO pool
     "memfdbench": ["/bin/memfdbench"],
@@ -1647,6 +1651,7 @@ HOST_TIMEOUTS["ext4modtest.py"] = 7200
 HOST_TIMEOUTS["hostcratetest.py"] = 1800
 HOST_TIMEOUTS["hostunittest.py"] = 900  # compiles the *-tests crates; 150 to 230 s on an idle machine
 HOST_TIMEOUTS.update(dict.fromkeys(("suitetest.py", "suitex86.py", "suitea64.py"), 1800))
+HOST_TIMEOUTS["podovlsuitetest.py"] = 2400  # four podman tests
 HOST_TIMEOUTS["nvmodtest.py"] = 1800  # builds a kernel
 HOST_TIMEOUTS["hdmiaudtest.py"] = 900  # compiles
 HOST_TIMEOUTS["serialxfertest.py"] = 2400  # a kernel over the serial line, about 11 KiB/s
