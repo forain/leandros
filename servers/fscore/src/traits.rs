@@ -313,8 +313,11 @@ pub trait AddressSpaceOps {
     fn write_end(&self, _ino: Ino, _off: u64, _reserved: u64, _done: u64) {}
     /// `WritePolicy::Through`.
     fn write_through(&self, _ino: Ino, _off: u64, _src: &[u8]) -> R<usize> { Err(EOPNOTSUPP) }
-    /// `WritePolicy::Back`.
+    /// `WritePolicy::Back`. May stop at the first page that fails: the caller then writes each page by itself.
     fn writepages(&self, _ino: Ino, _pages: &[DirtyPage]) -> R<()> { Err(EOPNOTSUPP) }
+    /// Asked after a `writepages` of several pages failed: can it be for one of them, so that the others are worth a try of their own?
+    /// No for a server that did not answer in time: each try would wait as long again.
+    fn error_is_of_a_page(&self) -> bool { true }
     /// `writepages` for a caller that a fatal signal may end (fsync): a filesystem that can be busy for long before it gets to the
     /// pages asks `killed` meanwhile and answers EAGAIN, which leaves the pages dirty.
     fn writepages_killable(&self, ino: Ino, pages: &[DirtyPage], _killed: &dyn Fn() -> bool) -> R<()> { self.writepages(ino, pages) }

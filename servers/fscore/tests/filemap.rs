@@ -1110,6 +1110,46 @@ fn fsync_of_a_busy_file_ends() {
     assert!(e.fs.wp_pages.load(Relaxed) <= 300, "every page once: {}", e.fs.wp_pages.load(Relaxed));
 }
 
+/// One block of a file cannot be written: the file system stops there (`whole`: writes nothing of the piece). Only that page is given
+/// up, with the error once; all others are on the disk. With `silent` the server does not answer: it is asked once per piece.
+#[test]
+fn one_bad_page_costs_only_itself() {
+    struct BadFs<'a> { e: &'a Env, bad: u64, whole: bool, silent: bool, err: Errno, calls: AtomicUsize }
+    impl AddressSpaceOps for BadFs<'_> {
+        fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> { self.e.fs.read_run(ino, off, buf) }
+        fn error_is_of_a_page(&self) -> bool { !self.silent }
+        fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
+            self.calls.fetch_add(1, Relaxed);
+            let n = pages.iter().position(|p| p.pgoff == self.bad);
+            if n.is_none() || !self.whole { self.e.fs.writepages(ino, &pages[..n.unwrap_or(pages.len())])?; }
+            if n.is_some() { Err(self.err) } else { Ok(()) }
+        }
+    }
+    for (whole, nomem, bad) in [(false, false, 5), (true, false, 5), (false, true, 0), (true, true, 70), (false, false, 149)] {
+        let e = env(4096);
+        let d = pattern(150 * P);
+        assert_eq!(wr(&e.fm(WritePolicy::Back), 0, 0, &d), d.len() as isize);
+        let fs = BadFs { e: &e, bad, whole, silent: false, err: ENOSPC, calls: AtomicUsize::new(0) };
+        let fm = Fm { aops: &fs, ..e.fm(WritePolicy::Back) };
+        let mut since = fm.maps.get(INO).err.sample();
+        if nomem { WB_NOMEM.store(true, Relaxed); }
+        let p = writeback_all_pass(&fm, 0, u64::MAX, false);
+        if nomem { WB_NOMEM.store(false, Relaxed); }
+        assert_eq!((p.written, p.failed, p.deferred, p.err), (149, 1, 0, Some(ENOSPC)), "whole {whole}, page {bad}");
+        let mut got = e.fs.data(INO);
+        got.resize(d.len(), 0);
+        for pg in 0..150 { assert_eq!(got[pg * P..][..P] == d[pg * P..][..P], pg as u64 != bad, "page {pg}, bad {bad}, whole {whole}"); }
+        assert_eq!(fsync(&fm, INO, None, &mut since, false), Err(ENOSPC));
+        assert_eq!(fsync(&fm, INO, None, &mut since, false), Ok(()), "once");
+        assert_eq!(e.st.frames_in_use(), e.st.cached_of(key(&fm)), "no pin leaked");
+    }
+    let e = env(4096);
+    assert_eq!(wr(&e.fm(WritePolicy::Back), 0, 0, &pattern(60 * P)), 60 * P as isize);
+    let fs = BadFs { e: &e, bad: 5, whole: true, silent: true, err: EIO, calls: AtomicUsize::new(0) };
+    let p = writeback_all_pass(&Fm { aops: &fs, ..e.fm(WritePolicy::Back) }, 0, u64::MAX, false);
+    assert_eq!((p.failed, fs.calls.load(Relaxed)), (60, 1));
+}
+
 /// Files that appear while a sync runs are the next sync's, or it would never end.
 #[test]
 fn sync_does_not_follow_new_files() {

@@ -10182,7 +10182,8 @@ const RO_QUIET_MS: u32 = 10;
 /// being killed; the mount stays read-write).
 /// A page that cannot be written (-28 for a store into a hole of a full volume, -5) fails the remount with its error, forced or not,
 /// and the mount stays read-write: whoever has the file open can still do something about it, and fsync tells them. That page is
-/// clean then and its data lost, so it does not stand in the way of a second remount, which goes through.
+/// clean then and its data lost, so it does not stand in the way of a second remount, which goes through; a forced one that fails
+/// stops whoever stores just then (`stop_writers_once`).
 /// `busy` (asked with no lock held, again after the write-back) says whether somebody can still write: -16, as Linux
 /// `sb_prepare_remount_readonly`. None is the forced switch (`f2fs_ro=force`): writers lose their access, the mappings stay.
 /// Before the write-back `Serve` is told that the mount is read-only: from then on no clean page becomes writable
@@ -10193,6 +10194,7 @@ const RO_QUIET_MS: u32 = 10;
 /// else would put it right. That part ends by itself: rounds of write-back, no new one after a fatal signal, and one checkpoint.
 pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> isize {
     let was_ro = match lock_vol(port) { Some(m) => m.read_only, None => return -22 };
+    let forced = busy.is_none();
     // A volume that is read-only already stays as it is, whoever has it open.
     let done = || lock_vol(port).is_some_and(|m| m.read_only);
     let busy = || ro && !done() && busy.map_or(false, |b| b());
@@ -10200,7 +10202,10 @@ pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> 
     // Most of the data goes out, and most errors show, while everybody can still write: a remount that fails here has
     // disturbed nobody. What gets dirty until the switch is left for the rounds below.
     if ro && !was_ro {
-        if let Err(e) = fsimpl::flush_all(port) { return unwritten(e); }
+        if let Err(e) = fsimpl::flush_all(port) {
+            if forced { stop_writers_once(port); }
+            return unwritten(e);
+        }
     }
     if busy() { return -16; }
     let counted = if ro { None } else { count_before_rw(port) };
@@ -10213,6 +10218,17 @@ pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> 
         if let Some(now) = now { fsimpl::remounted(port, now); }
     }
     r
+}
+
+/// A forced remount fails because of a page that cannot be written. A program that keeps storing into the holes of a full volume would
+/// make each further one fail like that: the stores are refused for a moment, it gets its SIGBUS now, and the next remount goes through.
+fn stop_writers_once(port: u32) {
+    let _stay = sched::ksync::must_finish();
+    fsimpl::stop_stores(port);
+    let _ = fsimpl::flush_all(port); // the caller has an error to report already; this one's are recorded for fsync
+    sched::kthread::msleep(RO_QUIET_MS as u64);
+    let now = lock_vol(port).map(|m| m.read_only);
+    if let Some(now) = now { fsimpl::remounted(port, now); }
 }
 
 /// A remount to read-only that met pages it could not write.
