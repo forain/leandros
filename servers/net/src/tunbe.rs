@@ -1264,7 +1264,7 @@ fn move_link(ns: u16, sid: Sid, tns: u16) -> i32 {
     if !sched::caps::ns_capable_in(sched::ns::owner_userns(1, tns), CAP_NET_ADMIN) { return 1; }
     crate::vif::claim(tns);
     let _ = release(sid, None); // a bridge port leaves its bridge
-    let ifindex = {
+    let (ifindex, vx) = {
         let mut nss = NETNS.lock();
         let mut v = VIFS.lock();
         nss.entry(tns).or_insert_with(|| NetNsState::new(tns));
@@ -1287,10 +1287,10 @@ fn move_link(ns: u16, sid: Sid, tns: u16) -> i32 {
         x.netns = tns; x.ifindex = ifindex; x.name = fin;
         x.admin_up = false; x.addrs.clear(); x.rxq.clear(); x.rxsrc.clear(); x.own.clear();
         sync_carriers(&mut v);
-        ifindex
+        // The VXLAN links on it go, as on Linux: their datagrams belong to the old namespace.
+        (ifindex, crate::vif::take_above_in(&mut nss, &v, &[sid], |k| k == VifKind::Vxlan))
     };
-    // The VXLAN links on it go, as on Linux: their datagrams belong to the old namespace.
-    crate::vif::free_taken(&crate::vif::take_above(&[sid], |k| k == VifKind::Vxlan));
+    crate::vif::free_taken(&vx);
     if let Some(s) = stack_for(sid).as_mut() {
         // The interface may be gone again and `sid` another one's. A slot is free only after its stack, so while the
         // stack is held the slot tells whose it is.
