@@ -260,10 +260,13 @@ pub mod wb {
     use crate::ksync::KCompletion;
 
     pub const FLUSHERS: usize = 3;
-    /// A round not finished after this is not waited for: the disk or a FUSE daemon is stuck, or itself waits for memory.
-    const ROUND_NS: u64 = 1_000_000_000;
-    /// Well below the 5 s after which a write without memory gives up (`OomWait`): a victim must still be chosen in that time.
+    /// This long without a round that got somewhere ([`ENOUGH`]), and a process is ended: the disk or a FUSE daemon is stuck, or
+    /// itself waits for memory. Well below the 5 s after which a write without memory gives up (`OomWait`): a victim must still
+    /// be chosen in that time.
     const LIMIT_NS: u64 = 2_000_000_000;
+    /// 4 MiB. A round that wrote this much starts the time again, however slow the disk is. Not one page: a program that changes a
+    /// few all the time would keep the one that takes all the memory alive.
+    const ENOUGH: usize = 1024;
     /// Shortages this far apart have nothing to do with each other.
     const GAP_NS: u64 = 1_000_000_000;
 
@@ -277,9 +280,10 @@ pub mod wb {
     /// Pages written in the current round; of all rounds since boot.
     static WROTE: AtomicUsize = AtomicUsize::new(0);
     static TOTAL: AtomicUsize = AtomicUsize::new(0);
+    /// In the current round a volume was left out because it was locked: that nothing was written says nothing about it.
+    static LEFT_OUT: AtomicBool = AtomicBool::new(false);
     static START_NS: AtomicU64 = AtomicU64::new(0);
     static LAST_NS: AtomicU64 = AtomicU64::new(0);
-    static ROUND_START_NS: AtomicU64 = AtomicU64::new(0);
 
     pub fn rounds() -> u64 { WANT.load(Ordering::Relaxed) }
     pub fn pages() -> usize { TOTAL.load(Ordering::Relaxed) }
@@ -301,10 +305,53 @@ pub mod wb {
             && !WHO.iter().any(|w| { let w = w.load(Ordering::Relaxed); w != 0 && w == me })
     }
 
-    pub fn served(i: usize, round: u64, pages: usize) {
+    /// `left_out`: something could not be looked at because it was locked.
+    pub fn served(i: usize, round: u64, pages: usize, left_out: bool) {
+        if left_out { LEFT_OUT.store(true, Ordering::Release); }
         WROTE.fetch_add(pages, Ordering::AcqRel);
         TOTAL.fetch_add(pages, Ordering::Relaxed);
         DONE[i].store(round, Ordering::Release);
+    }
+
+    /// What to do about a shortage that is `age` old, counted from its start or from the last round that got somewhere.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Next {
+        /// Wait for the round that runs.
+        Wait,
+        /// Ask for one more.
+        Ask,
+        /// The rounds are over: end a process.
+        End,
+    }
+
+    /// `last`: what the finished round wrote, and whether it left something out; None: it still runs. `fresh`: a new shortage,
+    /// the round belongs to another one.
+    fn next(age: u64, fresh: bool, last: Option<(usize, bool)>) -> Next {
+        if fresh { return if last.is_some() { Next::Ask } else { Next::Wait }; }
+        match last {
+            Some((n, _)) if n >= ENOUGH => Next::Ask,
+            _ if age > LIMIT_NS => Next::End,
+            None => Next::Wait,
+            // tmpfs pages count as dirty and nobody can write them: a round without a page ends it.
+            Some((0, false)) => Next::End,
+            Some(_) => Next::Ask,
+        }
+    }
+
+    /// Self test (kernel tests): the names of the wrong cases. A slow disk and a locked volume cannot be had on demand.
+    pub fn next_failures() -> alloc::vec::Vec<&'static str> {
+        let l = LIMIT_NS;
+        [
+            ("a new shortage asks", next(0, true, Some((0, false))) == Next::Ask),
+            ("a new shortage waits for the round of another", next(0, true, None) == Next::Wait),
+            ("a slow round is waited for", next(l, false, None) == Next::Wait),
+            ("a stuck round is given up", next(l + 1, false, None) == Next::End),
+            ("nothing to write", next(0, false, Some((0, false))) == Next::End),
+            ("nothing written, but a volume was locked", next(l, false, Some((0, true))) == Next::Ask),
+            ("a volume stays locked", next(l + 1, false, Some((0, true))) == Next::End),
+            ("a slow disk that writes", next(10 * l, false, Some((ENOUGH, false))) == Next::Ask),
+            ("a page now and then", next(l + 1, false, Some((ENOUGH - 1, false))) == Next::End),
+        ].iter().filter(|c| !c.1).map(|c| c.0).collect()
     }
 
     /// Called by one judge at a time (`PICKING`). True: a round runs or was just asked for, do not end anything yet.
@@ -313,20 +360,24 @@ pub mod wb {
         let now = unsafe { crate::arch_monotonic_ns() };
         let fresh = now.saturating_sub(LAST_NS.swap(now, Ordering::Relaxed)) > GAP_NS;
         if fresh { START_NS.store(now, Ordering::Relaxed); }
-        if now.saturating_sub(START_NS.load(Ordering::Relaxed)) > LIMIT_NS { return false; }
         let want = WANT.load(Ordering::Acquire);
-        let busy = (0..FLUSHERS).any(|i| HERE[i].load(Ordering::Acquire) && DONE[i].load(Ordering::Acquire) < want);
-        if busy { return now.saturating_sub(ROUND_START_NS.load(Ordering::Relaxed)) < ROUND_NS; }
-        // tmpfs pages count as dirty and nobody can write them: a round without a page ends it.
-        if !fresh && WROTE.load(Ordering::Acquire) == 0 { return false; }
-        ask(now, want);
+        let runs = (0..FLUSHERS).any(|i| HERE[i].load(Ordering::Acquire) && DONE[i].load(Ordering::Acquire) < want);
+        let last = (!runs).then(|| (WROTE.load(Ordering::Acquire), LEFT_OUT.load(Ordering::Acquire)));
+        match next(now.saturating_sub(START_NS.load(Ordering::Relaxed)), fresh, last) {
+            Next::Wait => {}
+            Next::Ask => {
+                if last.is_some_and(|l| l.0 >= ENOUGH) { START_NS.store(now, Ordering::Relaxed); }
+                ask(want);
+            }
+            Next::End => return false,
+        }
         true
     }
 
     /// Ask for the round after `want`, the last one, which is finished.
-    fn ask(now: u64, want: u64) {
+    fn ask(want: u64) {
         WROTE.store(0, Ordering::Release);
-        ROUND_START_NS.store(now, Ordering::Relaxed);
+        LEFT_OUT.store(false, Ordering::Release);
         WANT.store(want + 1, Ordering::Release);
         for (i, k) in KICK.iter().enumerate() { if HERE[i].load(Ordering::Acquire) { k.complete(); } }
     }
@@ -367,8 +418,8 @@ pub mod wb {
         if (0..FLUSHERS).any(|i| HERE[i].load(Ordering::Acquire) && DONE[i].load(Ordering::Acquire) < want) { return true; }
         // As in `first`: pages of a tmpfs are never written, a round without a page says so.
         if want != g.round.load(Ordering::Relaxed) && WROTE.load(Ordering::Acquire) == 0
-            && now.saturating_sub(g.start.load(Ordering::Relaxed)) > SETTLE_NS { return false; }
-        ask(now, want);
+            && !LEFT_OUT.load(Ordering::Acquire) && now.saturating_sub(g.start.load(Ordering::Relaxed)) > SETTLE_NS { return false; }
+        ask(want);
         true
     }
 }
@@ -453,10 +504,28 @@ pub fn on_memcg_oom(cg: crate::cgroup::CgId, need: usize) -> bool {
 
 /// Did the limit of a cgroup refuse the running task its last page? Then one step towards room in it (what [`memcg_step`] says),
 /// for a system call that waits and tries again.
-pub fn refused_by_limit() -> Option<bool> {
+pub fn refused_by_limit() -> Option<bool> { take_refusal().map(|(cg, need)| memcg_step(cg, need)) }
+
+/// Which cgroup's limit refused the running task memory, and how many pages; asked once. Nothing is done about it.
+pub fn take_refusal() -> Option<(crate::cgroup::CgId, usize)> {
     if !mm::memcg::on() { return None; }
     let v = crate::with_current_slot(|s| s.mem_refused.swap(0, Ordering::Relaxed)).unwrap_or(0);
-    (v != 0).then(|| memcg_step(v as crate::cgroup::CgId, (v >> 16) as usize))
+    (v != 0).then_some((v as crate::cgroup::CgId, (v >> 16) as usize))
+}
+
+/// Charge `pages` pages of kernel memory to the running task's cgroup. At a limit the caller waits up to 5 s until page cache was
+/// given back or a process there has ended. None: there is no room, or the caller may not wait.
+pub fn kernel_charge(kind: usize, pages: usize) -> Option<mm::memcg::Owned> {
+    let mut end = 0;
+    loop {
+        // Each time: the task may be moved while it waits, and the old cgroup removed.
+        let node = match mm::memcg::Owned::new(mm::memcg::current(), kind, pages) { Ok(o) => return Some(o), Err(n) => n };
+        mm::memcg::count(node, mm::memcg::EV_MAX);
+        let now = crate::monotonic_ns();
+        if end == 0 { end = now + 5_000_000_000; }
+        if now > end || !crate::irqctx::can_sleep() || crate::signal::fatal_signal_pending() || !memcg_step(node, pages) { return None; }
+        crate::kthread::msleep(1);
+    }
 }
 
 /// One step towards `cg` having room for `need` pages: true when it has, or when its page cache gave pages back, is being written back,

@@ -462,6 +462,9 @@ A socket with a peer accepts messages from that address only (a connected raw so
 
 - Every `RingBuffer` counts the size of its storage in one total (`Held::total()`) until it is dropped. The net server
   compares it with `net.maxmem_mb` before it makes a socket.
+- `count_for(owner, count)` of the ring, the packet buffer and the TCP socket: the caller counts the bytes for an owner as well
+  (the memory limit of a cgroup) and hears through `Held::on_release` when they go.
+- `counted_for()` of the ring, the packet buffer and the UDP socket: that owner, for a further socket of the same program.
 
 ## Counters and the neighbour list
 

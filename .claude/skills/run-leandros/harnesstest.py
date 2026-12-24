@@ -684,6 +684,22 @@ check("mnt_modules_are_listed_or_have_an_alias", _mnt_ok(_M, "", "fs xfs xfs\nfs
       and not _mnt_ok(_M, "", "fs ext2 ext4\n"))
 check("mnt_an_unknown_type_is_not_listed", not _mnt_ok(_Y, "xfs ext2 nosuchfs"))
 
+def _nfs(config):
+    """not_built() for the commands of the suite nfs with this .config (None: there is none)."""
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(f"{d}/target/kconfig-x86_64")
+        if config is not None:
+            with open(f"{d}/target/kconfig-x86_64/.config", "w") as f:
+                f.write(config)
+        root, driver.REPO_ROOT = driver.REPO_ROOT, d
+        try:
+            return [runtests.not_built(c, "x86_64") for c in runtests.SUITES["nfs"]]
+        finally:
+            driver.REPO_ROOT = root
+
+
+check("tests_of_an_option_that_is_off_are_skipped_and_say_how", all(x and x.startswith("SKIP ") and "--suite nfs --kcfg nfs" in x for x in _nfs("# CONFIG_NFS_FS is not set\n")))
+check("tests_of_an_option_that_is_on_run", _nfs("CONFIG_NFS_FS=y\n") == _nfs(None) == [None, None] and runtests.not_built("/bin/memtest", "x86_64") is None)
 # No suite is run by nobody: it is in regress, in alonenight, or in one of the tables KCFG and BY_HAND, which say why not.
 def _nowhere():
     own = runtests.own_boot()
@@ -707,6 +723,30 @@ _left = _nowhere()
 check("every_suite_is_run_or_says_why_not" + ("" if not _left else ": " + " ".join(_left)), not _left)
 check("a_new_suite_in_no_list_is_noticed", _with({"new1": ["/bin/newtest"], "new2": ["/bin/newtest", "/bin/memtest"], "new3": ["/bin/memtest"]}) == _left + ["new1", "new2"]
       and _with({"new1": ["/bin/newtest"]}, {"new1": "a reason"}) == _left)
+# FleetCI runs the suites of main one by one, as maintests.py says: every command of the nightly run is in one of them.
+import maintests  # noqa: E402
+
+
+def _lost():
+    """Commands of alonenight that no single suite runs, on its architecture and with its boot options."""
+    opts = {s: o for o, l in maintests.options({"tcg": ["m"], "svm": ["m"]}) for s in l}
+    regress, own, lost = set(runtests.SUITES["regress"]), runtests.own_boot(), []
+    run = {s for s, l in runtests.SUITES.items() if "leave_out" not in opts.get(s, {}) and set(l) - regress}
+    for c in runtests.ALONENIGHT:
+        m = re.fullmatch(r"host:suite(?:test|x86|a64)\.py ([\w-]+)", c)
+        if not (any(c in runtests.SUITES[s] for s in run) or (m and (m.group(1) in run or m.group(1) not in own and set(runtests.SUITES[m.group(1)]) <= regress))):
+            lost.append(c)
+    return lost
+
+
+_left = _lost()
+check("scheduled_runs_have_every_nightly_command" + ("" if not _left else f": {_left}"), not _left)
+runtests.ALONENIGHT.append("/bin/newtest")
+check("a_command_only_in_a_collection_is_noticed", _lost() == _left + ["/bin/newtest"])
+runtests.ALONENIGHT.remove("/bin/newtest")
+_all = [s for _, l in maintests.options({}) for s in l]
+check("scheduled_runs_name_a_suite_once", len(_all) == len(set(_all)) and set(_all) <= set(runtests.SUITES))
+check("scheduled_runs_leave_out_what_no_machine_offers", all("leave_out" in o for o, l in maintests.options({}) if {"kvm", "kvmx86"} & set(l)))
 # What a command leaves behind is named, by the script the guest runs (here with this machine's /proc).
 _sh = subprocess.run(["sh", "-c", runtests.STATE_SCRIPT], capture_output=True, text=True, errors="replace").stdout if os.path.exists("/proc/mounts") else "+mount / f2fs\n+process (init)\n"
 _was = runtests.guest_state(_sh)
@@ -744,6 +784,18 @@ _dup = [c[:60] for l in (runtests.SUITES["regress"], runtests.ALONENIGHT) for c 
 check("no_command_is_in_regress_or_alonenight_twice", not _dup)
 # A program that only prints its usage without arguments (exit status 2) is no test.
 check("fpostest_has_a_directory", not [s for s, l in runtests.SUITES.items() if any(re.search(r"/bin/fpostest\s*($|[;&|])", c) for c in l)])
+# A run with lockdep=1: the option goes with every suite, and what the checker prints fails the run (it is only a line on the console).
+check("lockdep_is_taken_out_of_the_cmdline", [runtests.split_lockdep(x) for x in (None, "a=1", "lockdep=1", "a=1 lockdep=1 b")] ==
+      [(None, None), ("a=1", None), (None, "lockdep=1"), ("a=1 b", "lockdep=1")])
+_seen = set()
+_line = b"[    3.1] [LOCKDEP] lock order inverted: class 0x%x (irqsafe) at a.rs:1 vs b.rs:2\r\n"
+_quiet = (b"[LOCKDEP] on (log)\n[LOCKDEP-SELFTEST] lock order inverted: at a.rs:3\n[LOCKDEP] held at irq-exit on cpu 1:\n"
+          b"[LOCKDEP]   #0 class 0x10 (plain) acquired at c.rs:4\n")
+check("lockdep_findings_are_found_once", [runtests.lockdep_findings(x, _seen) for x in (_quiet, _line % 16 + _quiet, _line % 32)] ==
+      [[], ["lock order inverted: (irqsafe) at a.rs:1 vs b.rs:2"], []])
+_sum = "lockdep {} classes 9 edges 3 overflow {} edge_full 0 stack_overflow 0 nonnested 0 reports 0\r\n"
+check("lockdep_off_and_full_tables_are_seen", [runtests.lockdep_state(x)[0] for x in (_sum.format("log", 0), _sum.format("off", 0), "")] == [True, False, False]
+      and "tables full" in runtests.lockdep_state(_sum.format("log", 4))[1] and "tables full" not in runtests.lockdep_state(_sum.format("log", 0))[1])
 
 # None of this may touch the files of a VM the caller has running.
 if caller:

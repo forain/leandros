@@ -22,8 +22,6 @@ use vfs_server as vfs;
 
 /// Not backed by a block device: listed `nodev` in /proc/filesystems.
 pub const NODEV: u32 = 1;
-/// Mountable by name but not listed in /proc/filesystems (parameter-only entries).
-pub const HIDDEN: u32 = 2;
 
 /// mount(2) of this type (the caller resolved the type; `c` has the decoded arguments).
 pub type MountFn = fn(&MountCall<'_>) -> isize;
@@ -150,7 +148,6 @@ pub fn for_each(f: &mut dyn FnMut(&FsTypeDef)) {
 pub fn proc_filesystems() -> alloc::string::String {
     let mut s = alloc::string::String::new();
     for_each(&mut |d| {
-        if d.flags & HIDDEN != 0 { return; }
         if d.flags & NODEV != 0 { s.push_str("nodev"); }
         s.push('\t');
         s.push_str(d.name);
@@ -186,11 +183,9 @@ pub fn init() {
     let _ = register(tmpfs);
     #[cfg(feature = "drv-fuse-fs")]
     let _ = register(def("fuse", NODEV, Some(sc::mount_fuse), Some(sc::umount_fuse), Some(sc::remount_fuse)));
-    // FUSE on a block device, which the mount claims; umount(2) goes through `fuse`. Only the built-in server has it.
+    // FUSE on a block device, which the mount claims; umount(2) goes through `fuse`. The module registers its own.
     #[cfg(feature = "drv-fuse-fs")]
     let _ = register(def("fuseblk", 0, Some(sc::mount_fuse), None, Some(sc::remount_fuse)));
-    #[cfg(not(feature = "drv-fuse-fs"))]
-    let _ = register(def("fuseblk", HIDDEN, None, None, None));
     #[cfg(feature = "drv-xfs-fs")]
     let _ = register(def("xfs", 0, Some(sc::mount_xfs), Some(umount_serve), Some(remount_serve)));
     // FAT12/16/32 and exFAT, read-only (lane fatread): both types are served by `fat-server` through the module-style mount.
@@ -233,7 +228,7 @@ struct ServeMnt {
     _ty: TypeRef,
 }
 impl ServeMnt {
-    fn who(&self) -> fscore::detach::Who { fscore::detach::Who::of(self.dev, self.port) }
+    fn who(&self) -> fscore::detach::Who { fscore::detach::Who::of(self.dev, self.port, is_remote(&self.serve)) }
     /// The mount leaves the lists. Called under the lock of the list it leaves, so that the device never looks free.
     fn ending(&self) {
         if self.ending.load(Ordering::Acquire) != 0 { return; }
@@ -274,12 +269,11 @@ impl fscore::detach::Detached for ServeDetached {
         if !is_remote(&self.0.serve) { return self.finish(); }
         // What is written may wait for the daemon: not in the task that reaps for everybody.
         self.0.ending();
-        let me = self.clone();
-        let rest = move || { me.finish(); kmod_fs::adapter::reap_deferred(); };
-        if !spawn_unmount(alloc::boxed::Box::new(rest)) { self.finish(); }
+        self.finish_apart(false);
     }
 }
 impl ServeDetached {
+    fn finish_apart(self: Arc<Self>, wait: bool) { unmount_apart(move || { self.finish(); kmod_fs::adapter::reap_deferred(); }, wait); }
     fn finish(self: Arc<Self>) { if !serve_finalize(&self.0, self.1) { self.hand_over(); } }
     /// The caller is being killed while others are still inside the mount: the rest is the reaper's, as after MNT_DETACH.
     /// The device stays fenced and marked until it is through. Allocates nothing of its own.
@@ -295,6 +289,11 @@ pub fn dev_mounted(dev: usize) -> bool {
     #[cfg(feature = "drv-fuse-fs")]
     if fuse_server::dev_mounted(dev) { return true; }
     MOUNTS.lock().iter().any(|m| m.dev == Some(dev)) || fscore::detach::dev_busy(dev)
+}
+
+/// [`dev_mounted`] with a file system of the kernel. Not with `fuseblk`: there the daemon looks after the device.
+pub fn dev_mounted_here(dev: usize) -> bool {
+    MOUNTS.lock().iter().any(|m| m.dev == Some(dev) && !is_remote(&m.serve)) || fscore::detach::dev_busy_here(dev)
 }
 
 /// Before the server is shut down and the page-cache range dropped: syncs and flusher rounds still running on the mount end,
@@ -602,7 +601,7 @@ fn remote_flusher() -> ! {
             for sv in fscore::serve::all() {
                 if sv.info.features.has(fscore::FsFeatures::REMOTE) { let _ = sv.fs.sync_fs(false); }
             }
-            sched::oom::wb::served(1, round, before.saturating_sub(mm::pagecache::dirty_pages()));
+            sched::oom::wb::served(1, round, before.saturating_sub(mm::pagecache::dirty_pages()), false);
         }
         // Every 5 s; only dirty pages that were already dirty at the previous round (Linux writes pages older than
         // dirty_expire, not each one at once: a writeback-cache file's data waits for its close / fsync / this age).
@@ -640,7 +639,7 @@ fn local_flusher() -> ! {
             // Memory is short: write what is dirty now, before a process is ended for it.
             Some(round) => {
                 let n = masked(|| local_back().map(|sv| sv.flush_now(fscore::syncer::FLUSH_MAX_PAGES)).sum::<usize>());
-                sched::oom::wb::served(0, round, n);
+                sched::oom::wb::served(0, round, n, false);
             }
             None => masked(|| flush_local_back(&mut st, sched::monotonic_ns())),
         }
@@ -734,16 +733,16 @@ fn finalize_now(mounts: Vec<Arc<fscore::serve::Serve>>, limit: u64) -> Vec<(allo
 
 /// `RemountFn` of the generic Serve types: going read-only writes everything back and has the server finish (the same steps
 /// as an unmount, the mount stays); EBUSY with a file open for writing or mapped shared and writable, and any error leaves the mount read-write. Back to
-/// read-write goes only a mount without a device whose server can write (an overlay with an upper layer): there was no medium to
-/// finish. Any other is EROFS, so that the caller is not told of a change that did not happen.
+/// read-write goes only a mount whose server can write and that had no medium to finish (an overlay with an upper layer, FUSE). Any other is EROFS, so that the caller is not told of a change that did not happen.
 pub(crate) fn remount_serve(_prefix: &str, port: u32, ro: bool, flags: Option<usize>, _data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
     let sv = fscore::serve::get(port)?;
     // remount,bind means the one mount, never the file system (container tools do that to their root).
     if flags.unwrap_or(0) & 4096 != 0 { return Some(0); }
-    let no_medium = MOUNTS.lock().iter().any(|m| m.port == port && m.dev.is_none());
+    // A FUSE mount of a block device (`fuseblk`) has none either: the daemon writes the device.
+    let no_medium = MOUNTS.lock().iter().any(|m| m.port == port && (m.dev.is_none() || is_remote(&m.serve)));
     if !ro {
         if !sv.is_ro() { return Some(0); }
-        if !no_medium || sv.info.features.has(fscore::FsFeatures::RDONLY) { return Some(-30); }
+        if !no_medium || sv.info.features.has(fscore::FsFeatures::RDONLY) || dev_of_port(port).is_some_and(drivers::blkdev::read_only) { return Some(-30); }
         sv.set_ro(false);
         vfs_server::set_mount_rdonly_by_port(port, false);
         return Some(0);
@@ -768,8 +767,30 @@ pub fn serve_port_live(port: u32) -> bool {
     MOUNTS.lock().iter().any(|m| m.port == port) || fscore::detach::has(port)
 }
 
-/// Run the rest of an unmount, which may have to wait for a daemon, in a thread of its own. False: there is none.
-pub(crate) fn spawn_unmount(f: alloc::boxed::Box<dyn FnOnce() + Send>) -> bool { sched::kthread::spawn("fs-umount", move || masked(f)).is_some() }
+/// Run the rest of an unmount, which may have to wait for a daemon, in a thread of its own; in this one when there is none.
+/// `wait`: until it is through. A signal that ends the caller ends only its wait: what the mount holds stays taken.
+pub(crate) fn unmount_apart(rest: impl FnOnce() + Send + 'static, wait: bool) {
+    use sched::ksync::KCompletion;
+    // Whoever takes it runs it.
+    let Ok(job) = fscore::room::arc((KCompletion::new(), Mutex::new(None))) else {
+        rest();
+        return crate::fsdetach::request_reap();
+    };
+    *job.1.lock() = Some(rest);
+    let j = job.clone();
+    let body = move || {
+        let rest = j.1.lock().take();
+        if let Some(f) = rest { masked(f); }
+        j.0.complete_all();
+        crate::fsdetach::request_reap(); // a loop device that the mount was the last user of
+    };
+    if sched::kthread::spawn("fs-umount", body).is_none() {
+        let rest = job.1.lock().take();
+        if let Some(f) = rest { f(); }
+        return crate::fsdetach::request_reap();
+    }
+    while wait && !job.0.wait_timeout(20_000_000) && !sched::signal::ending_signal_pending() {}
+}
 
 /// Does the Serve mount served on `port` have an open file or a mapping?
 pub fn serve_busy(port: u32) -> bool {
@@ -793,11 +814,11 @@ fn serve_unmount_inner(mp: &str, port: u32) -> Result<bool, i32> {
     if !crate::fsdetach::start_reaper() { return Err(-12); }
     let later = fscore::room::arc(ServeDetached(m.clone(), fscore::fast::key_range_of_port(port)))?;
     // A mount of a daemon or a server is out of the path tree first: nobody is led into one that is half gone, nor finds one there
-    // that no list has any more. One caller takes it out, for the others there is no mount. One with a block device stays there
-    // until its last data is written: by its entry the module of the disk's driver is known to be in use.
+    // that no list has any more. One caller takes it out, for the others there is no mount. One of a file system in the
+    // kernel stays there until its last data is written.
     // (sync(2) looks there and in the list of the detached ones first, then for the unmounts under way.)
     let _mark = fscore::detach::Finalizing::of(m.who());
-    if m.dev.is_none() && is_remote(&m.serve) && !vfs_server::unregister_mount_keep_fast(mp, m.port) { return Ok(false); }
+    if is_remote(&m.serve) && !vfs_server::unregister_mount_keep_fast(mp, m.port) { return Ok(false); }
     {
         let mut g = MOUNTS.lock();
         let Some(i) = g.iter().position(|x| Arc::ptr_eq(x, &m)) else { return Ok(false) };
@@ -806,6 +827,8 @@ fn serve_unmount_inner(mp: &str, port: u32) -> Result<bool, i32> {
         m.ending();
         g.remove(i);
     }
+    // Until the daemon has answered DESTROY it writes the device, also when this process is killed.
+    if is_remote(&m.serve) && m.dev.is_some() { later.finish_apart(true); return Ok(true); }
     fscore::serve::unregister(m.port);
     let synced = sync_before_shutdown(&m.serve);
     if synced {
@@ -841,7 +864,7 @@ pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize>
     let detach = flags & 2 != 0;
     // The handles unmapped files kept open count as open files. Closing them may wait for a daemon, so not for a lazy umount.
     if !detach { crate::syscall::drain_map_holds(); }
-    let sv = MOUNTS.lock().iter().find(|m| m.port == port).map(|m| m.serve.clone())?;
+    let (sv, dev) = MOUNTS.lock().iter().find(|m| m.port == port).map(|m| (m.serve.clone(), m.dev))?;
     let used = || sv.open_files() > 0 || crate::syscall::mmap_files_on_port(port);
     let busy = || used() || crate::syscall::cwd_or_root_in(target.as_bytes(), sched::current_mntns(), vfs::mount_made(target, port));
     let remote = is_remote(&sv);
@@ -855,9 +878,10 @@ pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize>
         // Asked again: a file opened meanwhile makes the mount busy, or (below) keeps it after MNT_DETACH.
         if !detach { crate::syscall::drain_map_holds(); if busy() { return Some(-16); } }
     }
-    // Lazy: until the last file or mapping goes, or the daemon has what was written. A mount with a medium of its own goes this
+    // Lazy: until the last file or mapping goes, or the daemon has what was written, and with a block device (`fuseblk`) has
+    // answered DESTROY. A mount with a medium of its own goes this
     // way in any case: it leaves the path tree first, and a file that was opened before that keeps it.
-    let held = detach && (keeps || used() || remote && sv.fs.sync_fs(false) == Err(fscore::EAGAIN));
+    let held = detach && (keeps || used() || remote && (sv.fs.sync_fs(false) == Err(fscore::EAGAIN) || dev.is_some()));
     if held || detach && !remote {
         if !crate::fsdetach::start_reaper() { return Some(-12); }
         let m = MOUNTS.lock().iter().find(|m| m.port == port).cloned()?;

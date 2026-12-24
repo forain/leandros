@@ -49,14 +49,24 @@ use crate::listenq::{maintain_one, ready_state};
 
 /// The backlog of each listener (`listenq::backlog`), for the stacks it is
 /// put on later. A leaf lock, taken under a stack lock.
-static BACKLOGS: Mutex<alloc::collections::BTreeMap<u32, usize>> = Mutex::new(alloc::collections::BTreeMap::new());
+///
+/// With it the page of memory that the listener counts for the cgroup that called listen(2): the sockets made for it later, by
+/// whoever runs the stack, count for the same one, and its number is not given to another cgroup meanwhile.
+static BACKLOGS: Mutex<alloc::collections::BTreeMap<u32, (usize, u16, mm::memcg::Owned)>> = Mutex::new(alloc::collections::BTreeMap::new());
 
 /// listen(2) with `asked` on listener `lid` of namespace `ns`, the first one
 /// (before `create_all`) or a repeated one.
 pub(crate) fn set_backlog(ns: u16, lid: u32, asked: i32) {
     let max = sched::ns::netctl_find(b"core/somaxconn").map_or(4096, |k| sched::ns::netctl_get(ns, k));
     let n = crate::listenq::backlog(asked, max);
-    if BACKLOGS.lock().insert(lid, n).is_none() { return; }
+    {
+        let cg = mm::memcg::current();
+        let mut b = BACKLOGS.lock();
+        match b.get_mut(&lid) {
+            Some(e) => e.0 = n,
+            None => { b.insert(lid, (n, cg, mm::memcg::Owned::force(cg, mm::memcg::SOCK, 1))); return; }
+        }
+    }
     for sid in sids_of(lid) {
         if let Some(l) = stack_for(sid).as_mut().and_then(|s| s.listens.iter_mut().find(|l| l.lid == lid)) { l.backlog = n; }
     }
@@ -67,7 +77,7 @@ pub(crate) fn set_backlog(ns: u16, lid: u32, asked: i32) {
 /// The server's side of `listenq`, for a stack of this network namespace.
 struct Srv(u16);
 impl crate::listenq::Host for Srv {
-    fn arm(&mut self, set: &mut SocketSet<'static>, l: &Listen) -> Option<SocketHandle> { new_arm(set, l.ep, l.fam, l.cap) }
+    fn arm(&mut self, set: &mut SocketSet<'static>, l: &Listen) -> Option<SocketHandle> { new_arm(set, l.lid, l.ep, l.fam, l.cap, None) }
     fn next_seq(&mut self) -> u64 { INET_SEQ_GEN.fetch_add(1, Ordering::Relaxed) }
     fn syncookies(&mut self) -> u32 {
         // The place in the sysctl table never changes, and this runs after every poll.
@@ -157,35 +167,61 @@ fn listen_ep(local: IpEndpoint) -> IpListenEndpoint {
     IpListenEndpoint { addr: if local.addr.is_unspecified() { None } else { Some(local.addr) }, port: local.port }
 }
 
-/// A fresh LISTEN socket for `ep` in `set`.
-fn new_arm(set: &mut SocketSet<'static>, ep: IpListenEndpoint, fam: Option<IpVersion>, cap: usize) -> Option<SocketHandle> {
+/// Page cache of this cgroup has to go before its listeners get sockets of the usual size (the low bits), or one at all ([`UNARMED`]).
+static SHORT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+const UNARMED: u32 = 1 << 16;
+/// Does the memory limit of `cg` refuse the smallest socket for a listener?
+fn refused(cg: u16) -> bool { mm::memcg::room(cg, sock_pages(TCP_BUF_MIN + TCP_BUF_MIN / 4)).is_err() }
+
+/// Has the daemon something to do in [`make_room`]?
+pub(crate) fn short() -> bool { SHORT.load(Ordering::Relaxed) != 0 }
+/// The daemon, with no lock held: give back page cache of a cgroup whose listener found no memory within the limit. True: a listener
+/// without a socket can have one now, so the stacks need a pass. Its sockets are made under a stack lock, where that cannot be done.
+/// Nobody is ended for them: when all is in use, SYNs are dropped until something is freed.
+pub(crate) fn make_room() -> bool {
+    let v = SHORT.swap(0, Ordering::Relaxed);
+    if v == 0 { return false; }
+    mm::memcg::make_cache_room_of(v as u16, sock_pages(TCP_RX_BUF + tcp_tx_buf()));
+    v & UNARMED != 0 && !refused(v as u16)
+}
+
+/// A fresh LISTEN socket for `ep` in `set`. `by`: `Caller` in listen(2), else the listener's cgroup is looked up.
+fn new_arm(set: &mut SocketSet<'static>, lid: u32, ep: IpListenEndpoint, fam: Option<IpVersion>, cap: usize, by: Option<For>) -> Option<SocketHandle> {
     if !set.try_reserve_slot() { return None; }
-    let mut socket = new_tcp_socket(set, cap)?;
+    let cg = BACKLOGS.lock().get(&lid).map_or(0, |b| b.1);
+    if by.is_none() && mm::memcg::room(cg, sock_pages(TCP_RX_BUF + tcp_tx_buf())).is_err() {
+        SHORT.store(cg as u32 | if refused(cg) { UNARMED } else { 0 }, Ordering::Relaxed);
+    }
+    let mut socket = new_tcp_socket(set, cap, by.unwrap_or(For::Cgroup(cg)))?;
     socket.set_family(fam);
     socket.listen(ep).ok()?;
     Some(set.add(socket))
 }
 
 /// Put listener `lid` on stack `sid` and arm it. False when it is not there afterwards (see [`try_create`]).
-pub(crate) fn create(sid: Sid, lid: u32, local: IpEndpoint, v6only: bool) -> bool { try_create(sid, lid, local, v6only) == Ok(true) }
+pub(crate) fn create(sid: Sid, lid: u32, local: IpEndpoint, v6only: bool) -> bool { try_create(sid, lid, local, v6only, None) == Ok(true) }
 
 /// Put listener `lid` on every stack of `ns` that `local` covers. `Ok(n)`: it is on all `n` that exist. Err: one had no
 /// memory for it; it is on none then, as a listener that some interface does not reach must not pass for one.
 pub(crate) fn create_all(ns: u16, lid: u32, local: IpEndpoint, v6only: bool, dev: u32) -> Result<usize, ()> {
     let mut n = 0;
     for sid in stacks_for(ns, local, dev) {
-        match try_create(sid, lid, local, v6only) { Ok(there) => n += there as usize, Err(()) => { destroy_all(lid); return Err(()); } }
+        match try_create(sid, lid, local, v6only, Some(For::Caller)) { Ok(there) => n += there as usize, Err(()) => { destroy_all(lid); return Err(()); } }
     }
     Ok(n)
 }
 
 /// The option value `dev` of a listener changed: it goes on the stacks that covers and off all others. ENOMEM: as before.
+///
+/// The new sockets count for the listener's cgroup, as all of its. When that is the caller's, its limit is an answer (`handle`
+/// makes room and calls again); when another process set the option, a socket without room is made later, as for a new stack.
 pub(crate) fn rebind(ns: u16, lid: u32, local: IpEndpoint, v6only: bool, dev: u32) -> Result<(), i32> {
     let has = |sid: Sid| stack_for(sid).as_ref().is_some_and(|s| s.listens.iter().any(|l| l.lid == lid));
+    let own = BACKLOGS.lock().get(&lid).is_some_and(|b| b.1 == mm::memcg::current());
     let mut new = alloc::vec::Vec::new();
     for sid in stacks_for(ns, local, dev).into_iter().filter(|&s| !has(s)) {
-        if new.try_reserve(1).is_err() || try_create(sid, lid, local, v6only).is_err() {
-            for s in new { destroy(s, lid); }
+        if new.try_reserve(1).is_err() || try_create(sid, lid, local, v6only, own.then_some(For::Caller)).is_err() {
+            for s in new { destroy(s, lid); } // and what they counted is given back
             return Err(-12);
         }
         new.push(sid);
@@ -197,7 +233,7 @@ pub(crate) fn rebind(ns: u16, lid: u32, local: IpEndpoint, v6only: bool, dev: u3
 }
 
 /// `Ok(false)`: no such stack; `Err`: no memory. Takes that stack's lock.
-fn try_create(sid: Sid, lid: u32, local: IpEndpoint, v6only: bool) -> Result<bool, ()> {
+fn try_create(sid: Sid, lid: u32, local: IpEndpoint, v6only: bool, by: Option<For>) -> Result<bool, ()> {
     let mut stack = stack_for(sid);
     let Some(s) = stack.as_mut() else { return Ok(false) };
     // Idempotent: listen() and a late stack's `adopt` may both get here.
@@ -206,9 +242,11 @@ fn try_create(sid: Sid, lid: u32, local: IpEndpoint, v6only: bool) -> Result<boo
     let fam = wildcard_family(local.addr, v6only);
     // Room for the entry first: an armed socket without one would take SYNs for nobody.
     if mm::failinj::fail(mm::failinj::NET_LISTEN) || s.listens.try_reserve(1).is_err() || !s.interface.add_listening(ep, fam) { return Err(()); }
-    let backlog = BACKLOGS.lock().get(&lid).copied().unwrap_or(crate::listenq::ACCEPT_MAX);
+    let backlog = BACKLOGS.lock().get(&lid).map(|b| b.0).unwrap_or(crate::listenq::ACCEPT_MAX);
     // A failed arm (no memory) leaves the entry without one, as a full queue does: `maintain_one` arms it later.
-    let arm = new_arm(&mut s.socket_set, ep, fam, crate::shard::big_cap(sid));
+    let arm = new_arm(&mut s.socket_set, lid, ep, fam, crate::shard::big_cap(sid), by);
+    // listen(2) at the memory limit of the cgroup: ENOMEM, and `handle` makes room for another try.
+    if by.is_some() && arm.is_none() && refused(mm::memcg::current()) { s.interface.remove_listening(ep, fam); return Err(()); }
     s.listens.push(Listen { lid, ep, fam, cap: crate::shard::big_cap(sid), backlog, arm, queue: alloc::vec::Vec::new(), seq: 0,
         cookies: sid as usize != LO as usize && (sid as usize) < iface::SHARD_BASE && s.loopback_dev.is_none(), cookies_until: 0 });
     if let Some(b) = shard_bit(sid) { *SHARD_MASK.lock().entry(lid).or_insert(0) |= b; }
@@ -268,7 +306,7 @@ pub(crate) fn adopt(sid: Sid) -> usize {
     let snap = REGISTRY.lock().snapshot();
     let mut missed = (0usize, 0u16);
     let n = crate::latestack::adopt(&snap, |(local, _, dev)| stacks_for(0, *local, *dev).contains(&sid),
-        |lid, (local, v6only, _)| match try_create(sid, lid, *local, *v6only) {
+        |lid, (local, v6only, _)| match try_create(sid, lid, *local, *v6only, None) {
             Ok(there) => there,
             Err(()) => { missed = (missed.0 + 1, local.port); false }
         },

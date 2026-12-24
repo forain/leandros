@@ -52,6 +52,7 @@ mod seccomp_fd;
 mod mem;
 mod firmware;
 mod ktest;
+mod pauses;
 
 // Physical MMIO address of the PL011 the entry stub's EARLY_PUTC markers write
 // to, mirroring `arch_aarch64::uart::BASE`. Emitted as an absolute assembler

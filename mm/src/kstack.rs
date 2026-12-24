@@ -356,6 +356,15 @@ fn give_back_idx(idx: usize) {
     STATE.lock().give_back(idx);
 }
 
+/// The cgroup each live task stack is charged to (`memcg`), 0 for none.
+static PAYER: [core::sync::atomic::AtomicU16; MAX_SLOTS] = [const { core::sync::atomic::AtomicU16::new(0) }; MAX_SLOTS];
+
+/// The task stack at `base`, just allocated, is charged with `by` until it is freed. A stack from outside the region is not.
+pub fn set_payer(base: usize, by: crate::memcg::Owned) {
+    if !in_region(base) { return; }
+    PAYER[(base - BASE) / SLOT].store(by.into_raw(), Release);
+}
+
 /// Release the stack that [`alloc`] returned `base` for. Never unmaps on the
 /// fast path: the slot goes to the cache of mapped stacks.
 pub fn free(base: usize) -> bool {
@@ -368,6 +377,8 @@ pub fn free(base: usize) -> bool {
         st.st[idx] = S_FREEING;
         kind = st.kind_of(idx);
     }
+    // SAFETY: `set_payer` put it there for a stack of this size; the swap takes it once.
+    if kind == Kind::Task { drop(unsafe { crate::memcg::Owned::from_raw(PAYER[idx].swap(0, AcqRel), crate::memcg::STACK, TASK_SIZE / PAGE) }); }
     let d = depth_of(base, kind.size());
     MAX_DEPTH[kind as usize].fetch_max(d, Relaxed);
     if kind == Kind::Task { HIST[(d >> 12).min(32)].fetch_add(1, Relaxed); }

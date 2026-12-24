@@ -115,15 +115,15 @@ option `fscore=0|1` are ignored for FUSE.
   filesystem today (the VFS strips them in `servers/vfs`), so the fscore handling is untested end to end.
 * **Open limits**: stat reports the node id as `st_ino`; `ftruncate`/`fstat` do not pass the file handle to the
   daemon. The data path is described in "FUSE data path" below.
-* **`fuseblk`** (built-in FUSE only): the source is a block device and the mount claims it, EBUSY both ways against every
-  other mount of the device (`fuse_server::dev_mounted`). The daemon does the I/O through its own descriptor.
+* **`fuseblk`**: the source is a block device and the mount claims it, EBUSY both ways against every
+  other mount of the device (`fstype::dev_mounted`). The daemon does the I/O through its own descriptor.
 * **Tests**: `/bin/fusetest` (runtests suite key `fuse`): hello daemon (8 original cases, allow_other off) and a
   counting/hostile daemon (`fuse2_*`: TTL 0 vs long, notify invalidation, negative TTL, READDIRPLUS, credentials per
   request, FORGET sum == lookups at umount via BATCH_FORGET, evil symlink/type/read/dirent/errno/attr/notify).
 * **Measured** (`fusetest bench`, x86_64 KVM, noisy shared host, long-TTL file, daemon in a forked process): `stat`
   16.9 us -> 2.4 us per call (legacy path walker -> fscore::serve with cached dentry/attr); open+read+close 58.5 us ->
-  53.7 us (bound by the daemon round trips OPEN/READ/FLUSH/RELEASE). libfuse `passthrough_hp` / sshfs were not run:
-  no fuse3 APK is installed in the image (not in leandros-apk); the raw-protocol daemons above are the coverage.
+  53.7 us (bound by the daemon round trips OPEN/READ/FLUSH/RELEASE). Programs that use libfuse:
+  suite `libfuse` (`libfusetest.py`), fuse-overlayfs of the image and sshfs from the package server.
 
 ## FUSE data path (lane fuse2, 2026-12-09)
 

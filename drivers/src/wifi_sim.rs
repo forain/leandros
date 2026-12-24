@@ -563,6 +563,8 @@ fn set_link(up: bool) {
 /// so the self-test can run a group rekey (EAPOL group message 1).
 struct SimHs {
     sup: wc::Supplicant, kek: [u8; 16], kck: [u8; 16], rc: u64, tkip: bool,
+    /// What a new pairwise key is made from: the AP's PMK, its address, ours.
+    pmk: [u8; 32], aa: [u8; 6], spa: [u8; 6],
     /// EAPOL-Key descriptor version (2: HMAC-SHA1, 3: AES-CMAC / SHA-256 KDF).
     ver: u16,
     /// Management frame protection: the IGTK and its key id.
@@ -615,6 +617,97 @@ fn sim_group_deliver(m1: &[u8]) -> Result<(), String> {
         }
     }
     if done { Ok(()) } else { Err(String::from("no GTK install event")) }
+}
+
+/// A group key that the radio refuses: no answer to the AP, and the same key in the AP's next message
+/// goes in, once.
+fn sim_group_refused(key_id: u8) -> Result<(), String> {
+    use wc::key_info as ki;
+    let mut m1 = sim_group_m1(key_id)?;
+    let mut g = HS.lock();
+    let h = g.as_mut().ok_or_else(|| String::from("no handshake state"))?;
+    let mut seen = Vec::new();
+    for refuse in [true, false, false] {
+        let (mut keys, mut answers, mut refused) = (0, 0, false);
+        for e in h.sup.on_eapol(&m1) {
+            match e {
+                wc::HsEvent::InstallGtk { key_id: k, .. } => {
+                    keys += 1;
+                    if refuse { h.sup.group_key_refused(k); refused = true; } else { wm::gk::note_install(k, h.tkip); }
+                }
+                wc::HsEvent::Send(_) if refused => {}
+                wc::HsEvent::Send(_) => answers += 1,
+                wc::HsEvent::Error(e) => return Err(alloc::format!("supplicant: {}", e)),
+                _ => {}
+            }
+        }
+        seen.push((keys, answers));
+        // The AP says it again under its next counter.
+        h.rc += 1;
+        let k = wc::parse_eapol_key(&m1).ok_or_else(|| String::from("malformed message 1"))?;
+        let mut again = wc::build_eapol_key(2, h.ver | ki::ACK | ki::MIC | ki::SECURE | ki::ENCRYPTED_KEY_DATA, 0, &h.rc.to_be_bytes(), &[0u8; 32], k.key_data);
+        wc::eapol_set_mic(&h.kck, &mut again);
+        m1 = again;
+    }
+    if seen == [(1, 0), (1, 1), (0, 1)] { Ok(()) } else { Err(alloc::format!("(keys, answers) {:?}", seen)) }
+}
+
+/// The AP makes a new pairwise key on the running link: a whole 4-way handshake with the group key at
+/// `key_id`, after which both sides have the same new keys.
+fn sim_pairwise_rekey(key_id: u8) -> Result<(), String> {
+    use wc::key_info as ki;
+    let mut g = HS.lock();
+    let h = g.as_mut().ok_or_else(|| String::from("no handshake state"))?;
+    let (mut anonce, mut snonce, mut gtk) = ([0u8; 32], [0u8; 32], [0u8; 32]);
+    sched::random::fill(&mut anonce);
+    sched::random::fill(&mut snonce);
+    sched::random::fill(&mut gtk);
+    if !h.sup.needs_snonce() { return Err(String::from("the old nonce would be used again")); }
+    h.sup.set_snonce(snonce);
+    h.rc += 1;
+    let m1 = wc::build_eapol_key(2, h.ver | ki::TYPE_PAIRWISE | ki::ACK, 16, &h.rc.to_be_bytes(), &anonce, &[]);
+    let m2 = h.sup.on_eapol(&m1).into_iter().find_map(|e| if let wc::HsEvent::Send(p) = e { Some(p) } else { None });
+    let m2 = m2.ok_or_else(|| String::from("no message 2"))?;
+    let k2 = wc::parse_eapol_key(&m2).ok_or_else(|| String::from("malformed message 2"))?;
+    let derive = if h.ver == 3 { wc::derive_ptk_sha256 } else { wc::derive_ptk };
+    let ptk = derive(&h.pmk, &h.aa, &h.spa, &anonce, &k2.nonce);
+    if ptk.kck == h.kck || !wc::eapol_mic_ok(&ptk.kck, &m2) { return Err(String::from("message 2 is not under new keys")); }
+    // The key data of message 2 is the station's RSN element, which message 3 repeats.
+    let mut kd = k2.key_data.to_vec(); // bounded: one element
+    let gtk = &gtk[..if h.tkip { 32 } else { 16 }];
+    kd.extend_from_slice(&[0xdd, 6 + gtk.len() as u8, 0x00, 0x0f, 0xac, 0x01, key_id & 3, 0x00]);
+    kd.extend_from_slice(gtk);
+    if kd.len() % 8 != 0 { kd.push(0xdd); while kd.len() % 8 != 0 { kd.push(0); } }
+    h.rc += 1;
+    let mut m3 = wc::build_eapol_key(2, h.ver | ki::TYPE_PAIRWISE | ki::INSTALL | ki::ACK | ki::MIC | ki::SECURE | ki::ENCRYPTED_KEY_DATA,
+                                     16, &h.rc.to_be_bytes(), &anonce, &wc::aes_key_wrap(&ptk.kek, &kd));
+    wc::eapol_set_mic(&ptk.kck, &mut m3);
+    let (mut answered, mut pairwise, mut group) = (false, false, false);
+    for e in h.sup.on_eapol(&m3) {
+        match e {
+            wc::HsEvent::Send(p) => answered = !pairwise && wc::eapol_mic_ok(&ptk.kck, &p),
+            wc::HsEvent::InstallPtk(k) => pairwise = k == ptk.tk,
+            wc::HsEvent::InstallGtk { key_id: k, key, .. } => { group = key[..] == *gtk; wm::gk::note_install(k, h.tkip); }
+            wc::HsEvent::Error(e) | wc::HsEvent::Downgrade(e) => return Err(alloc::format!("supplicant: {}", e)),
+            _ => {}
+        }
+    }
+    (h.kek, h.kck) = (ptk.kek, ptk.kck);
+    if answered && pairwise && group { Ok(()) } else { Err(alloc::format!("message 4 {} pairwise key {} group key {}", answered, pairwise, group)) }
+}
+
+/// An A-MSDU of the AP with a middle part for another station: how many parts come out.
+fn sim_amsdu_foreign() -> usize {
+    let own = [0x02, 0, 0, 0, 0, 1];
+    let mut f = alloc::vec![0u8; 26];
+    (f[0], f[1], f[24]) = (0x88, 0x02, 0x80);
+    f[4..10].copy_from_slice(&own);
+    for last in [1u8, 2, 1] {
+        f.extend_from_slice(&[0x02, 0, 0, 0, 0, last, 0x02, 0, 0, 0, 0, 9, 0, 14, 0xaa, 0xaa, 0x03, 0, 0, 0, 0x08, 0x00, 1, 2, 3, 4, 5, 6]);
+    }
+    let mut foreign = 0;
+    let n = wf::amsdu_to_ethernet(&f, 0, 0, &mut |e| if e[..6] != own { foreign += 1 });
+    if foreign == 0 { n } else { 0 }
 }
 
 /// Transition Disable bitmap of the last handshake (flag `T`).
@@ -694,6 +787,7 @@ fn four_way(ap_pmk: &[u8; 32], sta_pmk: &[u8; 32], aa: [u8; 6], spa: [u8; 6], cf
             let tk = tk.ok_or_else(|| Fail::new(reason::FW_ERROR, "no pairwise key"))?;
             if tk != ptk.tk { return Err(Fail::new(reason::FW_ERROR, "the two sides derived different keys")); }
             *HS.lock() = Some(SimHs { sup, kek: ptk.kek, kck: ptk.kck, rc: rc + 1, tkip: group_tkip, ver,
+                                      pmk: *ap_pmk, aa, spa,
                                       igtk: if mfp { Some((igtk, 4)) } else { None }, bip_rx: 0, ap_ipn: 0 });
             return Ok(tk);
         }
@@ -1538,6 +1632,13 @@ fn selftest_main(level: u32) {
     let rk = sim_group_rekey(2);
     let (i1, k1) = (wm::gk::installs(), wm::gk::key_id());
     t.check("gtk-rekey-counted", rk.is_ok() && i1 == i0 + 1 && k1 == 2 && k0 != 2, alloc::format!("{:?} installs {}->{} key {}->{}", rk, i0, i1, k0, k1));
+    let r = sim_group_refused(1);
+    t.check("gtk-refused-retry", r.is_ok(), alloc::format!("{:?}", r));
+    // A new pairwise key on the running link; the group handshake then runs under the new keys.
+    let r = sim_pairwise_rekey(1).and_then(|()| sim_group_rekey(2));
+    t.check("pairwise-rekey", r.is_ok() && wm::gk::key_id() == 2, alloc::format!("{:?}", r));
+    let n = sim_amsdu_foreign();
+    t.check("amsdu-foreign-part", n == 2, alloc::format!("{} of 2 parts", n));
     let mut gl = String::new();
     wm::gk::lines(&mut gl);
     t.check("gtk-proc-line", gl.contains("cipher tkip key_index 2 installs") && gl.contains("gtk_rx: tkip_fw"), gl.replace('\n', " | "));

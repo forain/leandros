@@ -4,8 +4,10 @@
   boot 1  volumes A and B (mkfs.xfs images made here, listed in xfs.rw_uuid): on A `f2fstest fsx` (write, read, truncate, mmap, fsync
           against a shadow buffer), a 24 MiB copy, append, truncate, a program copied and run, 400 small files, more attributes on
           one file than a block holds, a full volume; umount. Then `killmt fsmark` on A: processes are killed while they
-          write, change modes and sync. On B files are written and fsynced, then the VM is killed.
-  host    A: the log is clean, xfs_repair -n is clean, a Linux mount reads the same sums. B: the log is dirty.
+          write, change modes and sync. On B a directory and an attribute list in the node form are made, a file is written and
+          fsynced, then the VM is killed.
+  host    A: the log is clean, xfs_repair -n is clean, a Linux mount reads the same sums. B: the log is dirty; Linux
+          replays it on a copy and has all of that (control: without the replay it has none of it), xfs_repair -n is clean.
   boot 2  without xfs.rw_recover a rw mount of B is refused; image unchanged.
   boot 3  with it, B mounts read-write, what was fsynced is there, more is written; umount. Host: as for A.
 
@@ -95,6 +97,10 @@ def what_differs(img, name, ref, size):
     return f"{name}: " + ("the image has the right bytes" if first is None else f"{first}; {sum(b - a for a, b in bad)} blocks in runs {bad[:12]}{'...' if len(bad) > 12 else ''}; {kinds}")
 
 
+NODES, NATTRS = 700, 120  # more names than a leaf directory (some 480) and more attributes than a block hold
+COUNT = "echo ND=$(ls nd 2>/dev/null | grep -c '^a-longer-name-') NA=$(getfattr -d nattr 2>/dev/null | grep -c user.n)"
+
+
 def is_clean(img):
     r = x.run(["xfs_logprint", "-t", img])
     return "<CLEAN>" in r.stdout
@@ -163,7 +169,10 @@ def main():
             + sums_cmd("W", "$M") + "umount $M; echo UMNT=$?; mount -t xfs $(findl rda) $M; echo REMNT=$?; " + sums_cmd("C", "$M") +
             "/bin/killmt 200 fsmark $M; echo KILLMT=$?; echo LEFT=$(grep -c ' /mnt/a ' /proc/mounts); "
             "mount -t xfs $(findl rda) $M; " + sums_cmd("K", "$M") + "umount $M; echo UMNT2=$?; "
-            "N=/mnt/b; mkdir -p $N; mount -t xfs $(findl rdb) $N; echo BMNT=$?; cp /tmp/r $N/kept; sync $N/kept; echo KEPT=$?; "
+            "N=/mnt/b; mkdir -p $N; mount -t xfs $(findl rdb) $N; echo BMNT=$?; "
+            f"mkdir $N/nd; i=0; while [ $i -lt {NODES} ]; do : > $N/nd/a-longer-name-$i || break; i=$((i+1)); done; echo NDN=$i; "
+            f"V=$(printf '%0100d' 5); touch $N/nattr; i=0; while [ $i -lt {NATTRS} ]; do xattr -w user.n$i $V$i $N/nattr || break; i=$((i+1)); done; echo NAN=$i; "
+            "cp /tmp/r $N/kept; sync $N/kept; echo KEPT=$?; "
             "echo RSUM=$(sha256sum < /tmp/r | cut -c1-64); echo KSUM=$(sha256sum < $N/kept | cut -c1-64); echo more > $N/lost; echo END2", timeout=1000)
         print(out.strip()[-3500:])
         check("a full volume refuses the write, a sync works, the space comes back",
@@ -171,6 +180,7 @@ def main():
         check("umount", val(out, "UMNT") == "0", out)
         check("killmt: processes killed while they write and sync leave a volume that can be unmounted", val(out, "KILLMT") == "0" and val(out, "LEFT") == "0", out)
         check("B: a file is written and fsynced", val(out, "BMNT") == "0" and val(out, "KEPT") == "0" and len(val(out, "KSUM") or "") == 64 and val(out, "KSUM") == val(out, "RSUM"), out)
+        check("B: a directory and an attribute list in the node form", (val(out, "NDN"), val(out, "NAN")) == (str(NODES), str(NATTRS)), out)
         ksum, written, cold, killed = val(out, "KSUM"), sums(out, "W"), sums(out, "C"), sums(out, "K")
         check("every file can be read: warm, after a new mount, after the kills", not unread(written=written, cold=cold, killed=killed),
               f"{unread(written=written, cold=cold, killed=killed)} {' '.join(re.findall(r'sha256sum: .*', out)[:3])}")
@@ -188,6 +198,17 @@ def main():
         check("A: Linux reads the same", not other(written, linux), f"{other(written, linux)}")
         check("A: Linux sees the small files and the attributes", re.search(r"S=40[01]\b", lx) and "X=120" in lx, lx)
         check("control: the log of B is dirty", not is_clean(b))
+        # Linux replays the log of a copy. Nothing of B went to its place on the disk by itself: without the replay it is not there.
+        c = os.path.join(tmp, "b-linux.img")
+        subprocess.run(["cp", "--sparse=always", b, c], check=True)
+        q = x.linuxtool.mount_run(c, "xfs", "cd /mnt/t && " + COUNT, writable=False, options="norecovery,nouuid")
+        check("control: without the replay Linux does not see them", "ND=0 NA=0" in q.stdout, q.stdout + q.stderr + q.kernel_log[-400:])
+        q = x.linuxtool.mount_run(c, "xfs", "cd /mnt/t && echo K=$(sha256sum < kept | cut -c1-64) && " + COUNT, options="nouuid")
+        check("B: Linux replays our log: the file, the directory and the attributes are there",
+              q.returncode == 0 and f"K={ksum}" in q.stdout and f"ND={NODES} NA={NATTRS}" in q.stdout, q.stdout + q.stderr + q.kernel_log[-400:])
+        r = x.run(["xfs_repair", "-n", c])
+        check("B: xfs_repair -n clean after Linux replayed the log", r.returncode == 0, r.stdout + r.stderr)
+        os.unlink(c)
         # ---------------- boot 2: no recovery without the knob ----------------
         subprocess.run(["cp", "--sparse=always", b, b + ".pre"], check=True)
         if not x.boot(arch, tmp, "norec", knobs, [b]):
@@ -208,8 +229,8 @@ def main():
         check("B: the log is clean", is_clean(b))
         r = x.run(["xfs_repair", "-n", b])
         check("B: xfs_repair -n clean", r.returncode == 0, r.stdout + r.stderr)
-        lx = x.linux_sh(b, tmp, "cd /mnt/t && echo K=$(sha256sum < kept | cut -c1-64) C=$(sha256sum < copy | cut -c1-64)")
-        check("B: Linux reads the same", f"K={ksum} C={ksum}" in lx, lx)
+        lx = x.linux_sh(b, tmp, "cd /mnt/t && echo K=$(sha256sum < kept | cut -c1-64) C=$(sha256sum < copy | cut -c1-64) && " + COUNT)
+        check("B: Linux reads the same", f"K={ksum} C={ksum}" in lx and f"ND={NODES} NA={NATTRS}" in lx, lx)
         if other(written, linux) or other(written, cold) or other(cold, killed):
             # B/kept is the source of the copies: what stands in A in its place?
             kept, _ = on_disk(b, "kept")

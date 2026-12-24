@@ -160,6 +160,8 @@ pub struct DiskOps {
     /// Is a filesystem of any kind mounted on a partition of whole disk `idx`, or on the disk itself, that has one of
     /// the `len` bytes at absolute byte `off`? Unlike `busy_hits` also one that does not keep raw writes out.
     pub mounted_hits: fn(usize, u64, u64) -> bool,
+    /// The same without the mounts whose daemon does the I/O itself (`fuseblk`).
+    pub fs_hits: fn(usize, u64, u64) -> bool,
     /// The START STOP UNIT command `cdb` for whole disk `idx`. EBUSY for a stop or an eject while a filesystem on it is mounted
     /// or a mount is under way, ENOTTY for a disk without the command and for a power condition.
     pub start_stop: fn(usize, [u8; 6]) -> isize,
@@ -1360,7 +1362,7 @@ fn write_refused(dev: u16, root: Root, abs: u64, n: u64) -> bool {
 }
 
 /// BLKDISCARD: `arg` points to `u64 { start, length }` in bytes. The same bytes are off limits as for a write, and those of
-/// every mounted filesystem (EBUSY). On Linux only a program that opens the device with O_EXCL, as blkdiscard(8) does, is kept from those.
+/// every filesystem that the kernel has mounted (EBUSY; the daemon of a `fuseblk` mount may discard). On Linux only a program that opens the device with O_EXCL, as blkdiscard(8) does, is kept from those.
 fn discard(dev: u16, arg: usize) -> isize {
     let Some([off, len]) = sched::uaccess::read_user::<[u64; 2]>(arg) else { return -14 };
     let (root, base, size) = match resolve(dev) { Some(r) => r, None => return -6 };
@@ -1379,7 +1381,7 @@ fn discard(dev: u16, arg: usize) -> isize {
             let refused = |at: u64, n: u64| -> isize {
                 if !matches!(resolve(dev), Some((Root::Disk(j), b, s)) if j == i && b == base && s == size) { return -6; }
                 if write_refused(dev, root, at, n) { return -1; }
-                if (o.busy_hits)(i as usize, at, n as usize) || (o.mounted_hits)(i as usize, at, n) { return -16; }
+                if (o.busy_hits)(i as usize, at, n as usize) || (o.fs_hits)(i as usize, at, n) { return -16; }
                 0
             };
             match refused(base + off, len) { 0 => {} e => return e }

@@ -9,6 +9,10 @@ extern crate alloc;
 
 #[path = "../../src/vifsel.rs"]
 mod vifsel;
+#[cfg(test)]
+#[path = "../../src/vxhdr.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
+mod vxhdr; // its tests are in the file
 #[path = "../../src/addrcheck.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub mod addrcheck;
@@ -133,6 +137,8 @@ mod nfnl_tests;
 mod nomem;
 #[cfg(test)]
 mod ctshare_tests;
+#[cfg(test)]
+mod held_tests;
 #[cfg(test)]
 mod tcptrack_tests;
 #[cfg(test)]

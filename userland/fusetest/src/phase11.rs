@@ -5,8 +5,8 @@
 use super::*;
 use leandros_libc::syscall::{syscall0, syscall1, syscall3, syscall5};
 
-#[cfg(target_arch = "x86_64")] mod nr { pub const MSYNC: usize = 26; pub const FSYNC: usize = 74; pub const SYNC: usize = 162; pub const PPOLL: usize = 271; }
-#[cfg(target_arch = "aarch64")] mod nr { pub const MSYNC: usize = 227; pub const FSYNC: usize = 82; pub const SYNC: usize = 81; pub const PPOLL: usize = 73; }
+#[cfg(target_arch = "x86_64")] pub mod nr { pub const MSYNC: usize = 26; pub const FSYNC: usize = 74; pub const SYNC: usize = 162; pub const PPOLL: usize = 271; }
+#[cfg(target_arch = "aarch64")] pub mod nr { pub const MSYNC: usize = 227; pub const FSYNC: usize = 82; pub const SYNC: usize = 81; pub const PPOLL: usize = 73; }
 
 const M11: &[u8] = b"/tmp/fusemnt11\0";
 const F11: &[u8] = b"/tmp/fusemnt11/f\0";

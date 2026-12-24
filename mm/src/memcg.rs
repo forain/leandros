@@ -5,7 +5,8 @@
 //! pages), shared memory (tmpfs, memfd, shared anonymous and System V), the page cache and page tables, once, to the cgroup of the task that
 //! allocated them, until they are freed; moving the process moves no charge, as in Linux. What kind of page it is goes to
 //! `memory.stat`. At the limit clean cache pages of the cgroup go first, then changed ones are written back, then the OOM killer
-//! runs. Not charged: socket buffers (`net.maxmem_mb` limits those of the whole machine), kernel stacks and other kernel memory.
+//! runs. Kernel memory that a program can take much of counts as well, for as long as an [`Owned`] lives: socket buffers, the
+//! kernel stacks of its threads, pipe buffers. Not charged: other kernel memory, which the shares of each user limit.
 //!
 //! Everything here is atomic: charges are made with an address space locked, releases come from any context.
 
@@ -21,7 +22,15 @@ pub const FILE: usize = 1;
 pub const SHMEM: usize = 2;
 /// Page tables of a process, its root included.
 pub const TABLE: usize = 3;
-pub const KINDS: usize = 4;
+/// Buffers of sockets.
+pub const SOCK: usize = 4;
+/// Kernel stacks of threads.
+pub const STACK: usize = 5;
+/// Other kernel memory: the buffers of pipes.
+pub const KMEM: usize = 6;
+pub const KINDS: usize = 7;
+/// Kinds below this one are charged frame by frame in [`TAGS`], the others by an [`Owned`].
+const TAGGED: usize = SOCK;
 const KIND_SHIFT: u32 = 10;
 const _: () = assert!(NODES == 1 << KIND_SHIFT);
 fn cg_of(tag: u16) -> usize { tag as usize % NODES }
@@ -194,10 +203,12 @@ pub fn alloc_run(want: usize, get: impl FnOnce(usize) -> (usize, usize)) -> (usi
 /// Before the running task puts `n` more pages into the page cache: if they would pass a limit, take clean pages of that cgroup
 /// out. Normal context only, like `pagecache::make_room`. Looks at a bounded part of the cache, and after a look that found too
 /// little not again for the next [`DRY_SKIP`] pages: the limit still refuses what has no room, and who waits then looks everywhere.
-pub fn make_cache_room(n: usize) {
+pub fn make_cache_room(n: usize) { make_cache_room_of(current(), n) }
+
+/// [`make_cache_room`] for the cgroup `cg`, whoever runs.
+pub fn make_cache_room_of(cg: u16, n: usize) {
     if !on() { return; }
-    let Some(h) = hooks() else { return };
-    let mut a = (h.current)() as usize % NODES;
+    let mut a = cg as usize % NODES;
     while a != 0 {
         let (used, max) = (USED[a].load(Acquire), MAX[a].load(Acquire));
         if used.saturating_add(n) > max {
@@ -289,7 +300,8 @@ pub fn node_new(cg: u16, parent: u16) {
 /// charged to its parent alone from now on. Walks the whole table when there is such a page: call without a lock.
 pub fn node_gone(cg: u16) {
     let c = cg as usize % NODES;
-    if !on() || c == 0 || USED[c].load(Acquire) == 0 { return; }
+    // What an `Owned` holds stays the node's until it goes, and the ancestors have it in their sums: no frame names it.
+    if !on() || c == 0 || LOCAL[c][..TAGGED].iter().all(|l| l.load(Acquire) == 0) { return; }
     let p = PARENT[c].load(Acquire);
     for f in 0..FRAMES.load(Relaxed) {
         // 8 million frames in a machine with 32 GiB.
@@ -302,6 +314,64 @@ pub fn node_gone(cg: u16) {
         if new != 0 { LOCAL[cg_of(new)][kind_of(v)].fetch_add(1, AcqRel); }
         if t.compare_exchange(v, new, AcqRel, Relaxed).is_ok() { less(&LOCAL[c][kind_of(v)], 1); sub(c, 1); }
         else if new != 0 { less(&LOCAL[cg_of(new)][kind_of(v)], 1); }
+    }
+}
+
+/// The cgroup of the running task, 0 without accounting.
+pub fn current() -> u16 { if !on() { 0 } else { hooks().map_or(0, |h| (h.current)()) % NODES as u16 } }
+
+/// Would `pages` more in `cg` keep every limit? Else the node whose limit they pass.
+pub fn room(cg: u16, pages: usize) -> Result<(), u16> {
+    let mut a = cg as usize % NODES;
+    while a != 0 {
+        if full(a as u16, pages) { return Err(a as u16); }
+        a = parent(a);
+    }
+    Ok(())
+}
+
+/// The limit of `node` refused the running task `pages` pages: count that, and note it for `sched::oom::refused_by_limit`.
+pub fn refuse(node: u16, pages: usize) {
+    EV[node as usize % NODES][EV_MAX].fetch_add(1, Relaxed);
+    if let Some(h) = hooks() { (h.refused)(node, pages.min(u16::MAX as usize)); }
+}
+
+/// `pages` pages of kernel memory charged to a cgroup until this is dropped. A cgroup that is removed meanwhile keeps its number so
+/// long ([`node_idle`]), so the pages always go back to the right one.
+#[derive(Debug, Default)]
+pub struct Owned { cg: u16, kind: u8, pages: u32 }
+impl Owned {
+    pub const NONE: Owned = Owned { cg: 0, kind: 0, pages: 0 };
+    fn made(cg: u16, kind: usize, pages: usize) -> Owned {
+        LOCAL[cg as usize % NODES][kind].fetch_add(pages, AcqRel);
+        Owned { cg, kind: kind as u8, pages: pages as u32 }
+    }
+    /// Err: the limit of that node does not allow it. A task that is being killed may pass it.
+    pub fn new(cg: u16, kind: usize, pages: usize) -> Result<Owned, u16> {
+        if !on() || cg == 0 { return Ok(Owned::NONE); }
+        let force = hooks().is_some_and(|h| (h.dying)());
+        charge(cg as usize % NODES, pages, force).map_err(|n| n as u16)?;
+        Ok(Owned::made(cg, kind, pages))
+    }
+    /// The memory is taken already: count it whatever the limit says.
+    pub fn force(cg: u16, kind: usize, pages: usize) -> Owned {
+        if !on() || cg == 0 { return Owned::NONE; }
+        let _ = charge(cg as usize % NODES, pages, true);
+        Owned::made(cg, kind, pages)
+    }
+    /// The cgroup, for a table that names it in place of this; [`Owned::from_raw`] takes it back.
+    pub fn into_raw(self) -> u16 { let cg = self.cg; core::mem::forget(self); cg }
+    /// # Safety
+    /// `cg` came from `into_raw` of an `Owned` of the same kind and size, and is taken back once.
+    pub unsafe fn from_raw(cg: u16, kind: usize, pages: usize) -> Owned {
+        if cg == 0 { Owned::NONE } else { Owned { cg, kind: kind as u8, pages: pages as u32 } }
+    }
+}
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if self.cg == 0 { return; }
+        less(&LOCAL[self.cg as usize % NODES][self.kind as usize % KINDS], self.pages as usize);
+        uncharge(self.cg as usize % NODES, self.pages as usize);
     }
 }
 
@@ -349,6 +419,26 @@ mod tests {
         assert!(charge(cg, 1, false).is_ok() && charge(cg, 1, false).is_ok(), "room for both");
         assert!(full(cg as u16, 1));
         assert_eq!(peak(cg as u16), 100);
+    }
+
+    /// Kernel memory outlives its cgroup: the number is not free before it goes, and the parent keeps it in its sum until then.
+    #[test]
+    fn owned_memory_keeps_the_number_of_its_cgroup() {
+        let (top, sub) = (NODES - 4, NODES - 5);
+        node_new(top as u16, 0);
+        node_new(sub as u16, top as u16);
+        set_max(top as u16, 40);
+        assert_eq!(room(sub as u16, 41), Err(top as u16));
+        assert_eq!(room(sub as u16, 40), Ok(()));
+        let _ = charge(sub, 32, true);
+        let raw = Owned::made(sub as u16, STACK, 32).into_raw();
+        assert_eq!((stat(top as u16)[STACK], used(top as u16)), (32, 32));
+        assert_eq!(room(sub as u16, 32), Err(top as u16));
+        node_gone(sub as u16);
+        assert_eq!((used(sub as u16), used(top as u16)), (32, 32));
+        // SAFETY: from `into_raw` above.
+        drop(unsafe { Owned::from_raw(raw, STACK, 32) });
+        assert_eq!((stat(top as u16)[STACK], used(sub as u16), used(top as u16)), (0, 0, 0));
     }
 
     #[test]

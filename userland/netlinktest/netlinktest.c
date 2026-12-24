@@ -1451,6 +1451,205 @@ static void vlan_tests(void) {
     snprintf(msg, sizeof msg, "dummy and vlan links (exit %d)", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
     CHECK(msg, WIFEXITED(st) && WEXITSTATUS(st) == 0);
 }
+/* A link of `kind` with the options `dat`; `low` is the interface below, if any. */
+static int nl_newover(int s, const char *name, const char *kind, int low, const char *dat, int dl) {
+    struct ifinfomsg i; memset(&i, 0, sizeof i);
+    struct nlb m; nl_begin(&m, RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &i, sizeof i);
+    nl_attr(&m, IFLA_IFNAME, name, strlen(name) + 1);
+    if (low) nl_attr(&m, 5 /* IFLA_LINK */, &low, 4);
+    char li[192];
+    memset(li, 0, sizeof li);
+    int lo = nest_put(li, 0, IFLA_INFO_KIND, kind, strlen(kind) + 1);
+    lo = nest_put(li, lo, IFLA_INFO_DATA, dat, dl);
+    nl_attr(&m, IFLA_LINKINFO, li, lo);
+    return nl_do(s, &m);
+}
+static int nl_newmacvlan(int s, const char *name, int low, int mode) {
+    char dat[32];
+    memset(dat, 0, sizeof dat);
+    return nl_newover(s, name, "macvlan", low, dat, nest_put(dat, 0, 1 /* IFLA_MACVLAN_MODE */, &mode, 4));
+}
+static int nl_newvxlan(int s, const char *name, int low, int vni, const char *remote) {
+    char dat[96];
+    unsigned short port = htons(4789);
+    struct in_addr to;
+    inet_pton(AF_INET, remote, &to);
+    memset(dat, 0, sizeof dat);
+    int n = nest_put(dat, 0, 1 /* IFLA_VXLAN_ID */, &vni, 4);
+    n = nest_put(dat, n, 2 /* IFLA_VXLAN_GROUP */, &to, 4);
+    n = nest_put(dat, n, 3 /* IFLA_VXLAN_LINK */, &low, 4);
+    n = nest_put(dat, n, 15 /* IFLA_VXLAN_PORT */, &port, 2);
+    return nl_newover(s, name, "vxlan", 0, dat, n);
+}
+/* Give back what comes to port 7095, for ever. */
+static void echo7095(int up) {
+    int r = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in m = { .sin_family = AF_INET, .sin_port = htons(7095) };
+    if (bind(r, (void *)&m, sizeof m) || write(up, "", 1) != 1) _exit(1);
+    for (;;) {
+        static char q[2000];
+        struct sockaddr_in f; socklen_t fl = sizeof f;
+        ssize_t n = recvfrom(r, q, sizeof q, 0, (void *)&f, &fl);
+        if (n > 0) sendto(r, q, n, 0, (void *)&f, fl);
+    }
+}
+/* `len` bytes to port 7095 of `ip` come back. */
+static int echoed(const char *ip, int len) {
+    static char a[2000], b[2000];
+    struct pollfd p = { .fd = socket(AF_INET, SOCK_DGRAM, 0), .events = POLLIN };
+    struct sockaddr_in d = { .sin_family = AF_INET, .sin_port = htons(7095) };
+    inet_pton(AF_INET, ip, &d.sin_addr);
+    for (int i = 0; i < len; i++) a[i] = i * 7 + len;
+    int ok = 0;
+    for (int i = 0; i < 20 && !ok; i++) {
+        sendto(p.fd, a, len, 0, (void *)&d, sizeof d);
+        ok = poll(&p, 1, 300) == 1 && recv(p.fd, b, sizeof b, 0) == len && !memcmp(a, b, len);
+    }
+    close(p.fd);
+    return ok;
+}
+static int to_ns(int s, const char *name, pid_t p) {
+    struct ifinfomsg li;
+    memset(&li, 0, sizeof li);
+    li.ifi_index = if_nametoindex(name);
+    struct nlb m;
+    nl_begin(&m, RTM_NEWLINK, 0, &li, sizeof li);
+    nl_attr(&m, 19 /* IFLA_NET_NS_PID */, &p, 4);
+    return nl_do(s, &m);
+}
+/* A socket bound to UDP port `port`, or the negated errno. */
+static int udp_on(int port) {
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
+    if (bind(u, (void *)&a, sizeof a) == 0) return u;
+    int e = errno;
+    close(u);
+    return -e;
+}
+static int nl_dellink_name(int s, const char *name) {
+    struct ifinfomsg i; memset(&i, 0, sizeof i);
+    struct nlb m; nl_begin(&m, RTM_DELLINK, 0, &i, sizeof i);
+    nl_attr(&m, IFLA_IFNAME, name, strlen(name) + 1);
+    return nl_do(s, &m);
+}
+static int nl_set(int s, const char *name, int mtu, const unsigned char *mac) {
+    return nl_link(s, RTM_NEWLINK, 0, if_nametoindex(name), 0, 0, mtu, mac, NULL);
+}
+/* A VXLAN link and its UDP port: one owner at a time, also when the link is deleted while it is made. */
+static int vxport_body(void) {
+    if (unshare(CLONE_NEWNET) != 0) return 2;
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), low, u;
+    if (nl_newplain(s, "rd0", 0, 0) || up_with(s, "rd0", "10.90.0.1") || !(low = if_nametoindex("rd0"))) return 3;
+    if ((u = udp_on(4789)) < 0) return 4;
+    if (nl_newvxlan(s, "rv0", low, 7, "10.90.0.2") != EADDRINUSE || if_nametoindex("rv0")) return 5;
+    close(u);
+    if (nl_newvxlan(s, "rv0", low, 7, "10.90.0.2")) return 6;
+    if (udp_on(4789) != -EADDRINUSE) return 7;
+    if ((u = udp_on(4790)) < 0) return 8;
+    close(u);
+    if (nl_dellink_name(s, "rv0") || (u = udp_on(4789)) < 0) return 9;
+    close(u);
+    pid_t p = fork();
+    if (p == 0) {
+        int t = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+        for (;;) nl_dellink_name(t, "rv0");
+    }
+    int bad = 0;
+    for (int i = 0; i < 300 && !bad; i++) {
+        int e = nl_newvxlan(s, "rv0", low, 7, "10.90.0.2");
+        if (e && e != ENODEV && e != EEXIST) bad = 10;
+    }
+    kill(p, SIGKILL);
+    waitpid(p, NULL, 0);
+    if (if_nametoindex("rv0")) nl_dellink_name(s, "rv0");
+    if (!bad && (u = udp_on(4789)) < 0) bad = 11;                  /* none of them left its port behind */
+    return bad;
+}
+/* MACVLAN and VXLAN links on a veth pair. The other end is in the namespace of `p`, a MACVLAN link beside ours in that of `q`. */
+static int over_body(void) {
+    if (unshare(CLONE_NEWNET) != 0) return 2;
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), go[2], up[2], go2[2];
+    char ch = 0;
+    unsigned char m1[6], m2[6];
+    if (pipe(go) || pipe(go2) || pipe(up) || nl_newlink_kind(s, "oa0", "veth", "ob0")) return 3;
+    pid_t p = fork();
+    if (p == 0) {
+        if (unshare(CLONE_NEWNET) != 0 || write(up[1], &ch, 1) != 1 || read(go[0], &ch, 1) != 1) _exit(1);
+        int t = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+        if (up_with(t, "ob0", "10.92.0.2") || nl_addr(t, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, if_nametoindex("ob0"), "10.93.0.2", 24)) _exit(1);
+        if (nl_newvxlan(t, "vx0", if_nametoindex("ob0"), 42, "10.92.0.1") || up_with(t, "vx0", "10.91.0.2")) _exit(1);
+        echo7095(up[1]);
+    }
+    if (read(up[0], &ch, 1) != 1) return 4;
+    pid_t q = fork();
+    if (q == 0) {
+        if (unshare(CLONE_NEWNET) != 0 || write(up[1], &ch, 1) != 1 || read(go2[0], &ch, 1) != 1) _exit(1);
+        int t = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+        if (up_with(t, "mv2", "10.93.0.3")) _exit(1);
+        echo7095(up[1]);
+    }
+    int rc = 0, low = if_nametoindex("oa0");
+    if (read(up[0], &ch, 1) != 1 || to_ns(s, "ob0", p) || write(go[1], &ch, 1) != 1 || up_with(s, "oa0", "10.92.0.1")) rc = 5;
+    struct pollfd w = { .fd = up[0], .events = POLLIN };
+    if (!rc && (poll(&w, 1, 10000) != 1 || read(up[0], &ch, 1) != 1)) rc = 6;
+    if (!rc && (nl_newmacvlan(s, "mv1", low, 4) || nl_newmacvlan(s, "mv2", low, 4))) rc = 7;
+    if (!rc && (mac_of("mv1", m1) || mac_of("mv2", m2) || !memcmp(m1, m2, 6))) rc = 8;
+    if (!rc && (!nl_newmacvlan(s, "bad", low, 3) || !nl_newmacvlan(s, "bad", if_nametoindex("mv1"), 4))) rc = 9;
+    /* A change of address: not to that of the interface below or of the link beside it. */
+    unsigned char m0[6], m3[6] = { 2, 0, 0, 0x5e, 0, 0x77 };
+    if (!rc && (mac_of("oa0", m0) || nl_set(s, "mv1", 0, m0) != EADDRINUSE || nl_set(s, "mv1", 0, m2) != EADDRINUSE)) rc = 21;
+    if (!rc && (nl_set(s, "mv1", 0, m1) || nl_set(s, "mv1", 0, m3) || mac_of("mv1", m1) || memcmp(m1, m3, 6))) rc = 22;
+    if (!rc && (to_ns(s, "mv2", q) || write(go2[1], &ch, 1) != 1 || up_with(s, "mv1", "10.93.0.1"))) rc = 10;
+    if (!rc && (poll(&w, 1, 10000) != 1 || read(up[0], &ch, 1) != 1)) rc = 11;
+    if (!rc && !echoed("10.93.0.2", 100)) rc = 12;                 /* out of the interface below */
+    if (!rc && !echoed("10.93.0.3", 100)) rc = 13;                 /* the one beside it */
+    if (!rc && nl_newvxlan(s, "vx0", low, 42, "10.92.0.2")) rc = 14;
+    if (!rc && !nl_newvxlan(s, "vx1", low, 42, "10.92.0.2")) rc = 15; /* one of each number */
+    if (!rc && (nl_newvxlan(s, "vx1", low, 43, "10.92.0.2") || up_with(s, "vx0", "10.91.0.1"))) rc = 16;
+    struct ifreq r;
+    memset(&r, 0, sizeof r);
+    strcpy(r.ifr_name, "vx0");
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    if (!rc && (ioctl(u, SIOCGIFMTU, &r) || r.ifr_mtu != 1450)) rc = 17;
+    close(u);
+    if (!rc && (!echoed("10.91.0.2", 100) || !echoed("10.91.0.2", 1400))) rc = 18;
+    if (!rc && (nl_set(s, "mv1", 1501, NULL) != EINVAL || nl_set(s, "vx0", 1451, NULL) != EINVAL)) rc = 23;
+    /* One link of the two on the port goes, the other works on. */
+    struct ifinfomsg di;
+    memset(&di, 0, sizeof di);
+    di.ifi_index = if_nametoindex("vx1");
+    struct nlb m;
+    nl_begin(&m, RTM_DELLINK, 0, &di, sizeof di);
+    if (!rc && (nl_do(s, &m) || if_nametoindex("vx1") || !echoed("10.91.0.2", 100))) rc = 19;
+    /* A smaller MTU below makes that of the MACVLAN link smaller. */
+    strcpy(r.ifr_name, "mv1");
+    u = socket(AF_INET, SOCK_DGRAM, 0);
+    if (!rc && (nl_set(s, "oa0", 1300, NULL) || ioctl(u, SIOCGIFMTU, &r) || r.ifr_mtu != 1300)) rc = 24;
+    close(u);
+    kill(p, SIGKILL); kill(q, SIGKILL);
+    waitpid(p, NULL, 0); waitpid(q, NULL, 0);
+    /* They go with the interface below; that may be gone with its peer already. */
+    di.ifi_index = low;
+    nl_begin(&m, RTM_DELLINK, 0, &di, sizeof di);
+    nl_do(s, &m);
+    for (int i = 0; i < 50 && !rc && if_nametoindex("oa0"); i++) usleep(100000);
+    if (!rc && (if_nametoindex("oa0") || if_nametoindex("mv1") || if_nametoindex("vx0"))) rc = 20;
+    return rc;
+}
+static void in_child(int (*body)(void), const char *what) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) _exit(body());
+    int st = -1;
+    waitpid(p, &st, 0);
+    char msg[96];
+    snprintf(msg, sizeof msg, "%s (exit %d)", what, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    CHECK(msg, WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+static void over_tests(void) {
+    in_child(over_body, "macvlan and vxlan links");
+    in_child(vxport_body, "vxlan: its UDP port has one owner");
+}
 /* A tap whose program closes it goes, also while it is moved to another namespace. */
 static int tap_move_body(void) {
     if (unshare(CLONE_NEWNET) != 0) return 2;
@@ -1535,6 +1734,7 @@ int main(void) {
     neigh_tests();
     tap_move_tests();
     vlan_tests();
+    over_tests();
     rtnl_write_tests();
     nl_opener();
     mcgone();

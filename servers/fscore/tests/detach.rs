@@ -37,7 +37,7 @@ fn sync_waits_for_the_unmounts_under_way_and_for_no_later_ones() {
     assert_eq!(looks, 3);
 
     // The mount of a daemon or a network server: it is known by its port, takes no device and does not hold a reboot.
-    assert_eq!((Who::of(Some(3), 4), Who::of(None, 4)), (Who::Dev(3), Who::Port(4)));
+    assert_eq!((Who::of(Some(3), 4, false), Who::of(None, 4, true), Who::of(Some(3), 4, true)), (Who::Dev(3), Who::Port(4), Who::Served(3, 4)));
     let mut nodev = Some(Finalizing::of(Who::Port(4)));
     assert!(!detach::finalizing() && !detach::dev_busy(4));
     let mut looks = 0;
@@ -65,6 +65,14 @@ fn sync_waits_for_the_unmounts_under_way_and_for_no_later_ones() {
         true
     }, &|| time.get(), &dirty);
     assert_eq!((looks, marks.len()), (18 + 11, 1));
+
+    // A daemon that writes a device: the device is taken, but sync(2) and a reboot are not held up.
+    let served = Finalizing::of(Who::Served(3, 4));
+    assert!(detach::dev_busy(3) && !detach::dev_busy_here(3) && !detach::finalizing());
+    let t0 = time.get();
+    detach::wait_begun(&mut || { time.set(time.get() + 100_000_000); assert!(time.get() - t0 < 5_000_000_000); true }, &|| time.get(), &dirty);
+    drop(served);
+    assert!(!detach::dev_busy(3));
 
     // A disk is waited for all the same, however long nothing moves.
     let mut disk = Some(Finalizing::new(Some(9)));

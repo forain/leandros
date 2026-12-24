@@ -53,6 +53,18 @@ pub(crate) fn ever_on() -> bool { EVER.load(Relaxed) }
 #[inline]
 pub(crate) fn past_signals(t: &Task) -> bool { t.exiting && on() }
 
+/// With the option on: the running thread is inside `exit()`.
+pub fn in_exit() -> bool { on() && crate::RUN_QUEUE.lock().find_pid(crate::current_pid()).map_or(false, |t| t.exiting) }
+
+/// [`in_exit`] of a process that ends, not of one thread among others that go on.
+pub(crate) fn process_leaves() -> bool {
+    if !on() { return false; }
+    let rq = crate::RUN_QUEUE.lock();
+    let Some(t) = rq.find_pid(crate::current_pid()).filter(|t| t.exiting) else { return false };
+    rq.group_dying(t.tgid) || rq.thread_slots(t.tgid).filter_map(|i| rq.get(i))
+        .all(|x| x.tgid != t.tgid || x.exiting || x.state == TaskState::Zombie)
+}
+
 /// `t` has been told that its process is dying: its waits end by themselves (`RunQueue::end_wait_if_dying`). Under RUN_QUEUE.
 pub(crate) fn note_looked(t: &Task) {
     if t.slot != slot::NO_SLOT { slot::slot(t.slot as usize).kill_seen.store(u8::MAX, Relaxed); }

@@ -58,6 +58,9 @@ pub(crate) struct Conn {
     /// The block device a `fuseblk` mount claims.
     #[cfg(feature = "kernel")]
     pub dev: Option<usize>,
+    /// It is a `fuseblk` mount; the kernel claims the device.
+    #[cfg(feature = "module")]
+    pub blk: bool,
     pub port: u32,
     pub prefix: &'static str,
     pub dead: bool,
@@ -337,10 +340,12 @@ pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, how: &Wait) -> Re
     loop {
         if let Some(r) = take_reply(ci, gen, unique) { return r.map_err(Fail::from); }
         // Written pages: no signal, only the end of the process, and that after a moment. The answer is awaited by others.
-        let end = kenv::fatal() && (!how.nosig || {
+        // The FLUSH of an exit has longer, but not with a server that has let another ending process down since its last answer.
+        let grace = if how.exit { SENT_NS } else { EXIT_GRACE_NS };
+        let end = kenv::fatal() && (!(how.nosig || how.exit) || {
             let mut g = CONNS.lock();
             conn_g(&mut g, ci, gen).map_or(true, |cn| {
-                if kenv::monotonic_ns() - start >= EXIT_GRACE_NS { cn.stalled = cn.nreplies; }
+                if kenv::monotonic_ns() - start >= grace { cn.stalled = cn.nreplies; }
                 cn.stalled == cn.nreplies
             })
         });
@@ -420,6 +425,7 @@ pub fn dev_open(open_id: u32) {
         #[cfg(feature = "kernel")] serve: None,
         fsx: None,
         #[cfg(feature = "kernel")] dev: None,
+        #[cfg(feature = "module")] blk: false,
     };
     match g.iter().position(|c| c.is_none()) {
         Some(i) => g[i] = Some(cn),
@@ -694,11 +700,14 @@ fn attach(open_id: u32, prefix: &'static str, port: u32, o: &MountOpts, rdonly: 
 }
 
 /// Queue DESTROY and give the daemon a bounded time to take it: a daemon that does not answer must not wedge umount. The
-/// daemon of a `fuseblk` mount writes its device then: umount waits for the answer, as on Linux, or for SIGKILL.
+/// daemon of a `fuseblk` mount writes its device then: umount waits for the answer or the end of the daemon, as on Linux
+/// (in a thread of its own, see `unmount_apart` in the kernel).
 fn send_destroy_wait(ci: usize, open_id: Option<u32>) {
     #[cfg(feature = "kernel")]
     let blk = conn_g(&mut CONNS.lock(), ci, open_id).map_or(false, |cn| cn.dev.is_some());
-    #[cfg(not(feature = "kernel"))]
+    #[cfg(feature = "module")]
+    let blk = conn_g(&mut CONNS.lock(), ci, open_id).map_or(false, |cn| cn.blk);
+    #[cfg(not(any(feature = "kernel", feature = "module")))]
     let blk = false;
     // Without memory for the message the daemon sees only the end of the connection, as after an abort.
     let Some(m) = build(DESTROY, 0, 0, &Cr { uid: 0, gid: 0, pid: 0 }, &[]) else { return };
@@ -712,7 +721,7 @@ fn send_destroy_wait(ci: usize, open_id: Option<u32>) {
     let end = kenv::monotonic_ns() + 300_000_000;
     loop {
         let done = { let mut g = CONNS.lock(); match conn_g(&mut g, ci, open_id) { Some(cn) => cn.dead || if blk { !cn.inflight.iter().any(|e| e.op == DESTROY) } else { cn.pending.is_empty() && cn.inflight.is_empty() }, None => true } };
-        if done || if blk { kenv::fatal() } else { kenv::monotonic_ns() > end } { break; }
+        if done || !blk && kenv::monotonic_ns() > end { break; }
         kenv::poll_prepare_until(kenv::monotonic_ns() + 2_000_000);
         kenv::poll_commit();
     }
@@ -732,9 +741,9 @@ pub(crate) fn conn_destroy(ci: usize, open_id: u32) {
     }
 }
 
-/// Module build: attach device open `open_id` and build the file system the kernel serves.
+/// Module build: attach device open `open_id` and build the file system the kernel serves. `blk`: a `fuseblk` mount.
 #[cfg(feature = "module")]
-pub fn mod_mount(open_id: u32, o: &MountOpts, rdonly: bool) -> Result<Arc<fs::FuseFs>, i32> {
+pub fn mod_mount(open_id: u32, o: &MountOpts, rdonly: bool, blk: bool) -> Result<Arc<fs::FuseFs>, i32> {
     let ci = attach(open_id, "", 0, o, rdonly)?;
     let cfg = fs::FuseCfg {
         default_perms: o.default_permissions, readdirplus: true,
@@ -742,7 +751,7 @@ pub fn mod_mount(open_id: u32, o: &MountOpts, rdonly: bool) -> Result<Arc<fs::Fu
     };
     let fsx = Arc::new(fs::FuseFs::new(Arc::new(transport::DevTransport { ci, open_id }), cfg));
     let mut g = CONNS.lock();
-    if let Some(cn) = conn_mut(&mut g, ci) { cn.fsx = Some(fsx.clone()); }
+    if let Some(cn) = conn_mut(&mut g, ci) { cn.fsx = Some(fsx.clone()); cn.blk = blk; }
     Ok(fsx)
 }
 
@@ -753,6 +762,10 @@ pub fn mod_reset() { let mut g = CONNS.lock(); g.clear(); g.shrink_to_fit(); }
 /// Does a `fuseblk` mount claim block device `dev`?
 #[cfg(feature = "kernel")]
 pub fn dev_mounted(dev: usize) -> bool { CONNS.lock().iter().flatten().any(|c| c.dev == Some(dev)) }
+
+/// The block device that the mount on `port` claims.
+#[cfg(feature = "kernel")]
+pub fn dev_of(port: u32) -> Option<usize> { CONNS.lock().iter().flatten().find(|c| c.live && c.port == port)?.dev }
 
 /// Attach the daemon's device open `open_id` to a new mount at `prefix`. `dev`: the block device it claims (`fuseblk`;
 /// EBUSY when another FUSE mount has it).
@@ -815,7 +828,7 @@ pub fn remount(port: u32, ro: bool) -> isize {
 /// A mount that has left the tree. Its connection keeps its place until [`Gone::finish`], and open files go on working.
 #[cfg(feature = "kernel")]
 #[derive(Clone, Copy)]
-pub struct Gone { ci: usize, open_id: u32, pub port: u32 }
+pub struct Gone { ci: usize, open_id: u32, pub port: u32, pub dev: Option<usize> }
 
 /// While it is there, a killed caller runs on: the mount has left the tree, the rest must follow. sync(2) waits for it.
 #[cfg(feature = "kernel")]
@@ -836,7 +849,7 @@ pub fn unmount(prefix: &str, port: u32, lazy: bool) -> Result<(Gone, bool, Stay)
         let g = CONNS.lock();
         let Some((ci, cn)) = g.iter().enumerate().find_map(|(i, c)| c.as_ref().filter(|c| c.live && c.port == port && c.prefix == prefix).map(|c| (i, c))) else { return Err(-22) };
         if !lazy && used(cn) { return Err(-16); }
-        (Gone { ci, open_id: cn.open_id, port: cn.port }, cn.fsx.clone().filter(|_| !cn.dead), cn.dev.is_some())
+        (Gone { ci, open_id: cn.open_id, port: cn.port, dev: cn.dev }, cn.fsx.clone().filter(|_| !cn.dead), cn.dev.is_some())
     };
     let mut later = false;
     if let Some(f) = fsx {
@@ -858,7 +871,7 @@ pub fn unmount(prefix: &str, port: u32, lazy: bool) -> Result<(Gone, bool, Stay)
 #[cfg(feature = "kernel")]
 impl Gone {
     /// The end of the mount is under way until this is dropped.
-    pub fn mark(&self) -> fscore::detach::Finalizing { fscore::detach::Finalizing::of(fscore::detach::Who::Port(self.port)) }
+    pub fn mark(&self) -> fscore::detach::Finalizing { fscore::detach::Finalizing::of(fscore::detach::Who::of(self.dev, self.port, true)) }
     /// Is a file open?
     pub fn used(&self) -> bool {
         let mut g = CONNS.lock();

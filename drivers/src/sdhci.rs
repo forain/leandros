@@ -748,7 +748,7 @@ struct SdhciDevice {
     high_capacity: bool,
     /// 4096-byte-block offset of the F2FS partition on real hardware (real
     /// SD cards carry an MBR partition table — see `find_f2fs_partition`).
-    /// Always 0 for the `raspi4b` QEMU test image, which has no partition
+    /// 0 for a `raspi4b` QEMU test image that has no partition
     /// table and starts F2FS directly at block 0.
     partition_offset: u64,
     /// Length in 4096-byte blocks; 0 = unbounded (the f2fs device). Non-zero
@@ -2451,7 +2451,8 @@ unsafe fn negotiate_uhs(dev: &SdhciDevice, rca: u32) -> bool {
 /// Linux system would label it), holds F2FS. Parsed at block 0 rather than
 /// assuming a fixed offset, which would silently corrupt data if a future
 /// partitioning-tool version changes the exact start sector.
-#[cfg(feature = "rpi5")]
+///
+/// The `raspi4b` build looks too, but a card without a table is an F2FS volume from its first block there.
 unsafe fn find_f2fs_partition(dev: &SdhciDevice) -> Result<Option<u64>, ()> {
     use crate::rpi_misc_logic::sdmbr;
     // Every read here is ABSOLUTE on the card: a raw copy with offset 0, so
@@ -2810,6 +2811,11 @@ unsafe fn probe_card_inner(base: usize, uhs: bool, cycle: bool) -> Option<SdhciD
             Ok(Some(o)) => dev.partition_offset = o,
             Ok(None) => return Some(dev),
         }
+    }
+    #[cfg(not(feature = "rpi5"))]
+    match find_f2fs_partition(&dev) {
+        Err(()) => { READ_ERR.store(true, Ordering::Relaxed); return None; }
+        Ok(o) => dev.partition_offset = o.unwrap_or(0),
     }
     // The magic (and label) again through the final offset, on every board.
     match probe_final_sb(&dev) {

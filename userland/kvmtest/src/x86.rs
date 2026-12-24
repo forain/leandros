@@ -1066,7 +1066,15 @@ unsafe fn ph_regs() -> bool {
     if ioctl(x.vcpu, KVM_GET_MP_STATE, &mut mp as *mut u32) != 0 { return fail(n, b"GET_MP_STATE errno", errno() as u64); }
     let khz = ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize);
     if khz < 100_000 { return fail(n, b"GET_TSC_KHZ", khz as u64); }
-    if ioctl(x.vcpu, KVM_SET_TSC_KHZ, 5usize) != -1 { return fail(n, b"SET_TSC_KHZ(5) must be refused", 0); }
+    // As on Linux: with scaling every rate is good whose ratio to the host's the CPU can hold (more than 0, less than 256).
+    let scaling = ioctl(kvm, KVM_CHECK_EXTENSION, KVM_CAP_TSC_CONTROL) == 1;
+    let rc = ioctl(x.vcpu, KVM_SET_TSC_KHZ, 5usize);
+    if scaling {
+        if rc != 0 { return fail(n, b"SET_TSC_KHZ(5) with TSC scaling errno", errno() as u64); }
+        if ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize) != 5 { return fail(n, b"GET_TSC_KHZ after SET_TSC_KHZ(5)", 0); }
+    } else if rc != -1 || errno() != EINVAL_ { return fail(n, b"SET_TSC_KHZ(5) without TSC scaling (want EINVAL)", errno() as u64); }
+    if ioctl(x.vcpu, KVM_SET_TSC_KHZ, u32::MAX as usize) != -1 || errno() != EINVAL_ { return fail(n, b"SET_TSC_KHZ(2^32 - 1) (want EINVAL)", errno() as u64); }
+    if ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize) != if scaling { 5 } else { khz } { return fail(n, b"a refused SET_TSC_KHZ changed the rate", 0); }
     if ioctl(x.vcpu, KVM_SET_TSC_KHZ, khz as usize) != 0 { return fail(n, b"SET_TSC_KHZ(host) errno", errno() as u64); }
     pass(n, b"GET/SET regs, sregs (CR4/EFER/segments exact), FPU, XCRS, MSRS, events, debugregs, mp_state, TSC kHz")
 }
@@ -1514,6 +1522,7 @@ unsafe fn ph_smm() -> bool {
         if spaces > 1 { return fail(n, b"address spaces without SMM", spaces as u64); }
         if ioctl(x.vcpu, KVM_SMI, 0usize) != -1 || errno() != 25 { return fail(n, b"KVM_SMI with SMM off (want ENOTTY), errno", errno() as u64); }
         if set_slot(x.vm, 1 << 16, 0, 0, RAM as u64, x.ram) != -1 { return fail(n, b"a slot in address space 1 with SMM off", 0); }
+        if STRICT { return fail(n, b"needs kvm.smm=on on the kernel command line", 0); }
         return pass(n, b"kvm.smm is off: no capability, KVM_SMI = ENOTTY, one address space");
     }
     if spaces != 2 { return fail(n, b"KVM_CAP_MULTI_ADDRESS_SPACE (want 2)", spaces as u64); }
@@ -1569,6 +1578,7 @@ unsafe fn ph_largepages() -> bool {
     };
     let word = mem as *const u16;
     let b0 = blocks();
+    if b0 == 0 && STRICT { return fail(n, b"needs kvm.large_pages=on on the kernel command line", 0); }
     if !step(0) || !step(1) { return false; }
     if b0 != 0 && blocks() == b0 { return fail(n, b"kvm.large_pages=on made no 2 MiB entry, entries", b0 as u64); }
     if word.read_volatile() != 1 { return fail(n, b"the VMM does not see the guest's count", word.read_volatile() as u64); }
@@ -2509,6 +2519,39 @@ unsafe fn ph_xsetbvcpl() -> bool {
     pass(n, b"XSETBV sets XCR0 at CPL 0 and is #GP at CPL 3")
 }
 
+/// REP MOVSB from a device over the limit of the destination segment: the emulator checks each byte's place itself.
+unsafe fn ph_segcheck() -> bool {
+    let n = b"segcheck";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(x) = setup_x(n, kvm, &[0xf3, 0xa4, 0xf4] /* rep movsb; hlt */) else { return false };
+    // The #GP handler: out %al, $0x80; hlt.
+    core::ptr::copy_nonoverlapping([0xe6u8, 0x80, 0xf4].as_ptr(), x.ram.add(0x1800), 3);
+    (x.ram.add(13 * 4) as *mut u32).write_volatile(0x1800);
+    core::ptr::write_bytes(x.ram.add(0x2ff0), 0x11, 0x20);
+    let mut s: Sregs = core::mem::zeroed();
+    if ioctl(x.vcpu, KVM_GET_SREGS, &mut s as *mut Sregs) != 0 { return fail(n, b"GET_SREGS errno", errno() as u64); }
+    s.ds.base = 0x90000; s.ds.selector = 0x9000; // behind the RAM: every read is an exit
+    s.es.base = 0; s.es.selector = 0; s.es.limit = 0x2fff;
+    if ioctl(x.vcpu, KVM_SET_SREGS, &s as *const Sregs) != 0 { return fail(n, b"SET_SREGS errno", errno() as u64); }
+    let mut r = get_regs(&x);
+    r.rcx = 4; r.rsi = 0; r.rdi = 0x2ffe;
+    if ioctl(x.vcpu, KVM_SET_REGS, &r as *const Regs) != 0 { return fail(n, b"SET_REGS errno", errno() as u64); }
+    // Two bytes fit below the limit. The instruction goes on in the emulator from one byte to the next, so the third is its check.
+    for i in 0..2u64 {
+        if !expect(n, &x, b"MMIO read below the limit", X_MMIO_) { return false; }
+        let at = (x.run.add(32) as *const u64).read_volatile();
+        if at != 0x90000 + i { return fail(n, b"address of the MMIO read", at); }
+        (x.run.add(40) as *mut u64).write_volatile(0xa0 + i);
+    }
+    if !expect_io(n, &x, b"#GP handler after the segment limit", 0x80, true, 1) { return false; }
+    let r = get_regs(&x);
+    if (r.rcx, r.rsi, r.rdi) != (2, 2, 0x3000) { return fail(n, b"registers at the fault, RCX", r.rcx); }
+    let m = core::slice::from_raw_parts(x.ram.add(0x2ffc), 6);
+    if m != [0x11, 0x11, 0xa0, 0xa1, 0x11, 0x11] { return fail(n, b"memory around the limit, byte at the limit", m[4] as u64); }
+    pass(n, b"REP MOVS from a device stops with #GP at the limit of ES: no third read, nothing written behind the limit")
+}
+
 /// A long REP string on a device the kernel serves itself: KVM_RUN still answers signals.
 unsafe fn ph_repdev() -> bool {
     let n = b"repdev";
@@ -2856,13 +2899,13 @@ unsafe fn ph_vmstop() -> bool {
     pass(n, b"SIGSTOP and SIGCONT reach a VMM with a spinning guest, a halted one, and a thread that waits for the vCPU")
 }
 
-pub const PHASES: [(&[u8], unsafe fn() -> bool); 49] = [
+pub const PHASES: [(&[u8], unsafe fn() -> bool); 50] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"cpuid", ph_cpuid), (b"msrlist", ph_msrlist), (b"regs", ph_regs), (b"realmode", ph_realmode),
     (b"longmode", ph_longmode), (b"pio", ph_pio), (b"hlt", ph_hlt), (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"irqwin", ph_irqwin),
     (b"nmi", ph_nmi), (b"smp", ph_smp), (b"memslot", ph_memslot), (b"pinslot", ph_pinslot), (b"rofault", ph_rofault), (b"dirtylog", ph_dirtylog), (b"unmapmid", ph_unmapmid),
     (b"forkvm", ph_forkvm), (b"kvmclock", ph_kvmclock), (b"tsc", ph_tsc), (b"tscadj", ph_tscadj), (b"tscscale", ph_tscscale), (b"xsave", ph_xsave), (b"kicklat", ph_kicklat),
     (b"lapic", ph_lapic), (b"x2apic", ph_x2apic), (b"tscdeadline", ph_tscdeadline), (b"ipi", ph_ipi), (b"msi", ph_msi), (b"irqfd", ph_irqfd), (b"ioapiceoi", ph_ioapiceoi), (b"splitreplay", ph_splitreplay),
-    (b"specctrl", ph_specctrl), (b"hostinsn", ph_hostinsn), (b"drswitch", ph_drswitch), (b"hostregs", ph_hostregs), (b"xsetbvcpl", ph_xsetbvcpl), (b"repdev", ph_repdev), (b"vcpushare", ph_vcpushare),
+    (b"specctrl", ph_specctrl), (b"hostinsn", ph_hostinsn), (b"drswitch", ph_drswitch), (b"hostregs", ph_hostregs), (b"xsetbvcpl", ph_xsetbvcpl), (b"repdev", ph_repdev), (b"segcheck", ph_segcheck), (b"vcpushare", ph_vcpushare),
     (b"flushshare", ph_flushshare), (b"vmkill", ph_vmkill), (b"vmstop", ph_vmstop), (b"manyvms", ph_manyvms), (b"pic", ph_pic), (b"ioapic", ph_ioapic),
     (b"largepages", ph_largepages), (b"smm", ph_smm),
 ];

@@ -70,6 +70,8 @@ pub(crate) fn xmit(sid: Sid, ns: u16, ifindex: u32, mut f: Vec<u8>) -> Result<()
     };
     match kind {
         VifKind::Vlan(id) => vlan_out(peer, id, f),
+        VifKind::Macvlan(mode) => macvlan_out(sid, peer, mode, f),
+        VifKind::Vxlan => crate::vxlan::out(sid, &f),
         VifKind::Tap if tun != NO_TUN => tundev::deliver(tun, f),
         VifKind::Tun if tun != NO_TUN => { f.drain(..14.min(f.len())); tundev::deliver(tun, f) }
         _ => {}
@@ -78,11 +80,11 @@ pub(crate) fn xmit(sid: Sid, ns: u16, ifindex: u32, mut f: Vec<u8>) -> Result<()
     Ok(())
 }
 
-fn is_tun_kind(k: VifKind) -> bool { matches!(k, VifKind::Tap | VifKind::Tun | VifKind::Veth | VifKind::Bridge | VifKind::Dummy | VifKind::Vlan(_)) }
+fn is_tun_kind(k: VifKind) -> bool { matches!(k, VifKind::Tap | VifKind::Tun | VifKind::Veth | VifKind::Bridge | VifKind::Dummy) || k.on_another() }
 
-/// IFLA_LINK of `x`: the other end of a veth, the interface below a VLAN; 0 without one.
+/// The other end of a veth `x`, the interface below a VLAN and the like; 0 without one.
 pub(crate) fn link_below(v: &vifsel::VifTable, x: &Vif) -> u32 {
-    if !matches!(x.kind, VifKind::Veth | VifKind::Vlan(_)) || x.peer == NO_PEER { return 0; }
+    if !(x.kind == VifKind::Veth || x.kind.on_another()) || x.peer == NO_PEER { return 0; }
     if x.peer < FIRST_DYN { return crate::iface::ifindex(x.peer); }
     v.get(x.peer as usize).and_then(|p| p.as_ref()).map_or(0, |p| p.ifindex)
 }
@@ -125,6 +127,11 @@ fn vlan_out(low: Sid, id: u16, mut f: Vec<u8>) {
     f.copy_within(12..n, 12 + TAG);
     f[12..14].copy_from_slice(&[0x81, 0]);
     f[14..16].copy_from_slice(&id.to_be_bytes());
+    low_out(low, f);
+}
+
+/// Send `f` out of interface `low`, for a link on it.
+fn low_out(low: Sid, f: Vec<u8>) {
     if low < FIRST_DYN {
         if low != crate::iface::LO { crate::packet::send_nic(low - 1, f); }
         return;
@@ -134,6 +141,52 @@ fn vlan_out(low: Sid, id: u16, mut f: Vec<u8>) {
     if crate::packet::on(at.ns) { crate::packet::tap(&at, &f, true); }
     let _ = xmit(low, at.ns, at.ifindex, f);
 }
+
+// ── MACVLAN ──────────────────────────────────────────────────────────────────
+
+/// There was a MACVLAN link: until then a frame costs one load.
+static MACVLAN: AtomicBool = AtomicBool::new(false);
+
+/// Is there a MACVLAN link with address `mac` on `low`?
+pub(crate) fn macvlan_at(v: &vifsel::VifTable, low: Sid, mac: [u8; 6]) -> bool {
+    MACVLAN.load(Ordering::Relaxed) && vifsel::macvlan_has(v, low, mac)
+}
+
+/// Queue `f` on each interface with a bit in `to`.
+fn copies(v: &mut vifsel::VifTable, mut to: u64, f: &[u8]) {
+    while to != 0 {
+        crate::l2::push(v, to.trailing_zeros() as Sid, f, NO_PEER);
+        to &= to - 1;
+    }
+}
+
+/// `f` arrived on interface `low`: the MACVLAN links there get what is for them. True if it is not for `low` itself.
+pub(crate) fn macvlan_in(low: Sid, f: &[u8]) -> bool {
+    if !MACVLAN.load(Ordering::Relaxed) { return false; }
+    let (to, theirs) = {
+        let mut v = VIFS.lock();
+        let r = vifsel::macvlan_rx(&v, low, f);
+        copies(&mut v, r.0, f);
+        r
+    };
+    if to != 0 { drivers::netdev::kick(); }
+    theirs
+}
+
+/// Send `f` of MACVLAN link `sid` out of interface `low`, or to the links beside it.
+fn macvlan_out(sid: Sid, low: Sid, mode: u32, f: Vec<u8>) {
+    let (to, stays) = {
+        let mut v = VIFS.lock();
+        let r = vifsel::macvlan_tx(&v, sid, low, mode, &f);
+        copies(&mut v, r.0, &f);
+        r
+    };
+    if to != 0 { drivers::netdev::kick(); }
+    if !stays { low_out(low, f); }
+}
+
+/// Does NIC `n` hand over frames for other addresses than its own? The drivers of real ones have no switch for that yet.
+fn takes_all(n: &drivers::netdev::Netif) -> bool { n.driver() == "virtio-net" }
 
 // ── hooks ────────────────────────────────────────────────────────────────────
 
@@ -395,14 +448,14 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
             let mut v = VIFS.lock();
             let Some(x) = v[sid as usize].as_mut() else { continue };
             x.pending = false;
-            let peer = matches!(x.kind, VifKind::Veth | VifKind::Vlan(_)).then_some(x.peer);
+            let peer = (x.kind == VifKind::Veth || x.kind.on_another()).then_some(x.peer);
             (core::mem::take(&mut x.rxq), core::mem::take(&mut x.rxsrc), core::mem::take(&mut x.own), x.mtu as usize, x.tun, x.kind == VifKind::Tun, x.mac, peer, x.kind, x.master, at(x))
         };
         if crate::packet::on(at.ns) { for f in &rx { crate::packet::tap(&at, f, false); } }
-        // What belongs to a VLAN on this interface leaves the queue (and a bridge's list of ports beside it).
+        // What belongs to a VLAN or MACVLAN on this interface leaves the queue (and a bridge's list of ports beside it).
         let mut i = 0;
         while i < rx.len() {
-            if !vlan_in(sid, &rx[i]) {
+            if !vlan_in(sid, &rx[i]) && !macvlan_in(sid, &rx[i]) {
                 // A bridge passes the frames of its ports on as they are.
                 if master == NO_PEER { let n = untag(sid, &mut rx[i]); rx[i].truncate(n); }
                 i += 1;
@@ -456,6 +509,14 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
         }
         if let (VifKind::Vlan(id), Some(low)) = (kind, peer) {
             for f in dev.tx { VSTATS[sid as usize].tx(f.len()); vlan_out(low, id, f); }
+            continue;
+        }
+        if let (VifKind::Macvlan(mode), Some(low)) = (kind, peer) {
+            for f in dev.tx { VSTATS[sid as usize].tx(f.len()); macvlan_out(sid, low, mode, f); }
+            continue;
+        }
+        if kind == VifKind::Vxlan {
+            for f in &dev.tx { VSTATS[sid as usize].tx(f.len()); crate::vxlan::out(sid, f); }
             continue;
         }
         if kind == VifKind::Dummy {
@@ -522,6 +583,7 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
             }
         }
     }
+    crate::vxlan::rx();
 }
 
 // ── SIOCSIF* on an interface of the caller's namespace ──────────────────────
@@ -543,6 +605,7 @@ pub fn sock_set(ns: u16, cmd: u32, ifr: &[u8; 40]) -> Option<i32> {
     let mut new_addr: Option<Vec<([u8; 4], u8)>> = None;
     {
         let mut v = VIFS.lock();
+        let most = v[sid as usize].as_ref().map_or(65535, |x| mtu_most(&v, x.kind, x.peer));
         let x = v[sid as usize].as_mut()?;
         match cmd {
             0x8914 => { // SIFFLAGS
@@ -565,7 +628,9 @@ pub fn sock_set(ns: u16, cmd: u32, ifr: &[u8; 40]) -> Option<i32> {
             0x8922 => { // SIFMTU
                 let m = i32::from_ne_bytes([ifr[16], ifr[17], ifr[18], ifr[19]]);
                 if !(68..=65535).contains(&m) { return Some(-22); }
+                if m as u32 > most { return Some(-mtu_errno(&v, sid)); }
                 x.mtu = m as u32;
+                mtu_above(&mut v, sid);
             }
             _ => return Some(-95),
         }
@@ -607,6 +672,11 @@ pub(crate) fn links(ns: u16) -> Vec<rtnetlink::Link> {
                 br: if x.kind == VifKind::Bridge { let c = crate::l2::cfg_get(s); Some((c.ageing, c.fwd_delay, c.stp, c.vlan)) } else { None },
                 peer: link_below(&v, x),
                 vlan: if let VifKind::Vlan(id) = x.kind { Some(id) } else { None }, dummy: x.kind == VifKind::Dummy,
+                over: match x.kind {
+                    VifKind::Macvlan(m) => Some(rtnetlink::Over::Macvlan(m)),
+                    VifKind::Vxlan => crate::vxlan::opts(s).map(rtnetlink::Over::Vxlan),
+                    _ => None,
+                },
             });
         }
     }
@@ -987,7 +1057,15 @@ pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
                 sid = sd;
                 if let Some(m) = mtu {
                     if !(68..=65535).contains(&m) { return 22; }
-                    if v[sid as usize].as_ref().is_some_and(|x| matches!(x.kind, VifKind::Vlan(_)) && m > vlan_mtu(&v, x.peer)) { return 34; }
+                    if v[sid as usize].as_ref().is_some_and(|x| m > mtu_most(&v, x.kind, x.peer)) { return mtu_errno(&v, sid); }
+                }
+                // Two MACVLAN links on one interface can't have one address, nor can it be that interface's own.
+                if let (Some(m), Some(x)) = (mac, v[sid as usize].as_ref()) {
+                    if matches!(x.kind, VifKind::Macvlan(_)) && x.mac != m && x.peer != NO_PEER {
+                        let below = if x.peer < FIRST_DYN { drivers::netdev::get(x.peer as usize - 1).and_then(|n| n.mac()) }
+                                    else { v[x.peer as usize].as_ref().map(|b| b.mac) };
+                        if below == Some(m) || macvlan_at(&v, x.peer, m) { return 98; } // EADDRINUSE
+                    }
                 }
                 if let Some(n) = name.as_ref() {
                     if n.is_empty() || n.len() > 15 { return 22; }
@@ -997,7 +1075,8 @@ pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
                     if dup { return 17; }
                 }
                 let x = v[sid as usize].as_mut().unwrap();
-                if let Some(m) = mtu { x.mtu = m; }
+                if let Some(m) = mtu { x.mtu = m; mtu_above(&mut v, sid); }
+                let x = v[sid as usize].as_mut().unwrap();
                 if let Some(m) = mac { x.mac = m; x.report.addr_type = 3; x.report.settled = true; }
                 if let Some(n) = name.as_ref() { x.report.name_type = 4; x.name = [0; 16]; x.name[..n.len()].copy_from_slice(n.as_bytes()); }
                 if let Some(u) = up { x.admin_up = u; if !u { x.rxq.clear(); x.rxsrc.clear(); x.own.clear(); } }
@@ -1030,7 +1109,7 @@ pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
         }
         RtOp::NewVeth { name, mtu, mac, up, master, peer } => veth_create(ns, name, mtu, mac, up, master, peer),
         RtOp::NewBridge { name, mtu, mac, up, opts } => bridge_create(ns, name, mtu, mac, up, opts),
-        RtOp::NewPlain { name, mtu, mac, up, vlan, ns: nsel } => plain_create(ns, name, mtu, mac, up, vlan, nsel),
+        RtOp::NewPlain { name, mtu, mac, up, what, ns: nsel } => plain_create(ns, name, mtu, mac, up, what, nsel),
         RtOp::DelLink { index } => link_delete(ns, index),
         // Linux takes an address of 0.0.0.0 and keeps nothing (__inet_insert_ifa).
         RtOp::AddAddr { index, addr: [0, 0, 0, 0], .. } => if sid_by_ifindex(ns, index).is_some() { 0 } else { 19 },
@@ -1213,6 +1292,12 @@ fn move_link(ns: u16, sid: Sid, tns: u16) -> i32 {
         sync_carriers(&mut v);
         ifindex
     };
+    // The VXLAN links on it go, as on Linux: their datagrams belong to the old namespace.
+    let vx: Vec<(u16, Sid)> = {
+        let v = VIFS.lock();
+        crate::vif::above_in(&v, &[sid]).filter(|u| v[u.1 as usize].as_ref().is_some_and(|x| x.kind == VifKind::Vxlan)).collect()
+    };
+    crate::vif::free_vifs(&vx);
     if let Some(s) = stack_for(sid).as_mut() {
         // The interface may be gone again and `sid` another one's. A slot is free only after its stack, so while the
         // stack is held the slot tells whose it is.
@@ -1286,6 +1371,8 @@ fn enslave(ns: u16, sid: Sid, br_index: u32) -> i32 {
         let Some(b) = st.sids.iter().copied().find(|&s| v[s as usize].as_ref().map_or(false, |x| x.ifindex == br_index)) else { return 19 };
         if v[b as usize].as_ref().map_or(true, |x| x.kind != VifKind::Bridge) { return 22; }
         let port_no = vifsel::free_port_no(&v, b);
+        // A port has no stack and gives all it gets to the bridge.
+        if v.iter().flatten().any(|x| x.peer == sid && matches!(x.kind, VifKind::Macvlan(_) | VifKind::Vxlan)) { return 16; }
         let Some(x) = v[sid as usize].as_mut() else { return 19 };
         if x.kind != VifKind::Veth { return 22; }
         if x.master == b { return 0; }
@@ -1362,60 +1449,131 @@ fn bridge_create(ns: u16, name: Option<alloc::string::String>, mtu: Option<u32>,
     0
 }
 
-/// The largest MTU of a VLAN on `low`. The NIC drivers send no frame longer than 1514 bytes, so there the tag counts
-/// (Linux netif_reduces_vlan_mtu).
-fn vlan_mtu(v: &vifsel::VifTable, low: Sid) -> u32 {
-    v.get(low as usize).and_then(|x| x.as_ref()).map_or(1500 - TAG as u32, |x| x.mtu)
+/// The largest MTU of a link of `kind` on `low`. The NIC drivers send no frame longer than 1514 bytes, so there the tag
+/// of a VLAN counts (Linux netif_reduces_vlan_mtu).
+fn mtu_most(v: &vifsel::VifTable, kind: VifKind, low: Sid) -> u32 {
+    if !kind.on_another() { return 65535; }
+    let (nic, below) = v.get(low as usize).and_then(|x| x.as_ref()).map_or((true, 1500), |x| (false, x.mtu));
+    match kind {
+        VifKind::Vlan(_) if nic => below - TAG as u32,
+        VifKind::Vxlan => below.saturating_sub(crate::vxhdr::OVERHEAD),
+        _ => below,
+    }
 }
 
-/// Create a dummy interface, or with `vlan` (interface below, id) a VLAN.
+/// What a too large MTU of `sid` is answered with.
+fn mtu_errno(v: &vifsel::VifTable, sid: Sid) -> i32 {
+    if v[sid as usize].as_ref().is_some_and(|x| matches!(x.kind, VifKind::Vlan(_))) { 34 } else { 22 }
+}
+
+/// The MTU of `low` has changed: that of a VLAN or MACVLAN link on it is not larger.
+fn mtu_above(v: &mut vifsel::VifTable, low: Sid) {
+    let Some(most) = v[low as usize].as_ref().map(|x| x.mtu) else { return };
+    for x in v.iter_mut().flatten() {
+        if x.peer == low && matches!(x.kind, VifKind::Vlan(_) | VifKind::Macvlan(_)) { x.mtu = x.mtu.min(most); }
+    }
+}
+
+/// Create an interface of the kind `what`.
 fn plain_create(ns: u16, name: Option<alloc::string::String>, mtu: Option<u32>, mac: Option<[u8; 6]>, up: bool,
-                vlan: Option<(u32, u16)>, nsel: rtnetlink::PeerNs) -> i32 {
+                what: rtnetlink::Plain, nsel: rtnetlink::PeerNs) -> i32 {
+    use rtnetlink::Plain;
     let _f = sched::ksync::MustFinish::new();
     let to = match resolve_peer_ns(&nsel, ns) { Ok(n) => n, Err(e) => return e };
     if to.id() != ns && !sched::caps::ns_capable_in(sched::ns::owner_userns(1, to.id()), CAP_NET_ADMIN) { return 1; }
     if let Some(m) = mtu { if !(68..=65535).contains(&m) { return 22; } }
-    let nic = vlan.filter(|&(i, _)| ns == 0 && (2..=FIRST_DYN as u32).contains(&i)).map(|(i, _)| (i - 1) as Sid);
     crate::vif::claim(ns);
-    let (sid, m) = {
+    let index = match what { Plain::Dummy => 0, Plain::Vlan(i, _) | Plain::Macvlan(i, _) | Plain::Vxlan(i, _) => i };
+    // A VXLAN link that names no interface: the one on the way to the other machine.
+    let routed = match what {
+        Plain::Vxlan(0, o) => match o.remote.and_then(|r| crate::iface::route_select(ns, IpAddress::v4(r[0], r[1], r[2], r[3]))) {
+            Some(s) => Some(s), None => return 101,
+        },
+        _ => None,
+    };
+    let nic = routed.filter(|&s| s < FIRST_DYN).or((ns == 0 && (2..=FIRST_DYN as u32).contains(&index)).then_some(index.wrapping_sub(1) as Sid));
+    if nic == Some(crate::iface::LO) || nic.is_none() && routed.is_some_and(|s| s as usize >= crate::iface::SHARD_BASE) { return 95; }
+    // Our stack numbers are the same on every machine: an address made of them won't do where others see it.
+    let r = crate::random_seed().to_ne_bytes();
+    let made = [r[0] & 0xfc | 2, r[1], r[2], r[3], r[4], r[5]];
+    let (sid, m, low, ifindex) = {
         let mut nss = NETNS.lock();
         let mut v = VIFS.lock();
-        // Under the locks: a NIC that leaves is out of the registry before `teardown_nic` looks for the VLANs on it.
+        // Under the locks: a NIC that leaves is out of the registry before `teardown_nic` looks for the links on it.
         let nic_mac = match nic {
-            Some(s) => match drivers::netdev::get(s as usize - 1) { Some(n) => n.mac(), None => return 19 },
+            Some(s) => match drivers::netdev::get(s as usize - 1) { Some(n) if matches!(what, Plain::Macvlan(..)) && !takes_all(&n) => return 95, Some(n) => n.mac(), None => return 19 },
             None => None,
         };
         nss.entry(ns).or_insert_with(|| NetNsState::new(ns));
         if nss[&ns].sids.len() + 1 > ns_sid_cap(ns) { return 23; }
-        let (kind, peer, below_mac, most) = match vlan {
-            None => (VifKind::Dummy, NO_PEER, None, 65535),
-            Some((index, id)) => {
-                let low = match nic { Some(s) => s, None => match sid_of_index(&nss[&ns], &v, index) { Some(s) => s, None => return 19 } };
-                // No Ethernet header on a tun device; a VLAN in a VLAN is not done.
-                if v[low as usize].as_ref().is_some_and(|x| matches!(x.kind, VifKind::Lo | VifKind::Tun | VifKind::Vlan(_))) { return 95; }
+        // The way to the other machine was looked up before the locks: the interface may be gone, and its number another one's.
+        if routed.is_some_and(|s| s >= FIRST_DYN && !nss[&ns].sids.contains(&s)) { return 19; }
+        // The interface below, for those that have one.
+        let low = match (nic, routed) {
+            (Some(s), _) | (None, Some(s)) => s,
+            _ if matches!(what, Plain::Dummy) => NO_PEER,
+            _ => match sid_of_index(&nss[&ns], &v, index) { Some(s) => s, None => return 19 },
+        };
+        let (below, below_mac, port) = v.get(low as usize).and_then(|x| x.as_ref()).map_or((None, nic_mac, false), |x| (Some(x.kind), Some(x.mac), x.master != NO_PEER));
+        if nic.is_none() && low != NO_PEER && below.is_none() { return 19; }
+        // Those that send frames of their own there: no Ethernet header on a tun device, and one on another is not done.
+        let frames = !below.is_some_and(|k| matches!(k, VifKind::Lo | VifKind::Tun) || k.on_another());
+        let (kind, base, addr) = match what {
+            Plain::Dummy => (VifKind::Dummy, "dummy%d", None),
+            Plain::Vlan(_, id) => {
+                if !frames { return 95; }
                 if v.iter().flatten().any(|x| x.kind == VifKind::Vlan(id) && x.peer == low) { return 17; }
-                (VifKind::Vlan(id), low, nic_mac.or(v[low as usize].as_ref().map(|x| x.mac)), vlan_mtu(&v, low))
+                (VifKind::Vlan(id), "vlan%d", below_mac)
+            }
+            Plain::Macvlan(_, mode) => {
+                if !frames { return 95; }
+                if port { return 16; }
+                let m = mac.unwrap_or(made);
+                if below_mac == Some(m) || macvlan_at(&v, low, m) { return 98; } // EADDRINUSE
+                (VifKind::Macvlan(mode), "macvlan%d", Some(m))
+            }
+            Plain::Vxlan(..) => {
+                if matches!(below, Some(VifKind::Lo | VifKind::Vxlan)) { return 95; }
+                if port { return 16; }
+                (VifKind::Vxlan, "vxlan%d", Some(made))
             }
         };
-        if mtu.is_some_and(|m| m > most) { return 34; }
-        let base = if vlan.is_some() { "vlan%d" } else { "dummy%d" };
+        let most = mtu_most(&v, kind, low);
+        if mtu.is_some_and(|m| m > most) { return if matches!(kind, VifKind::Vlan(_)) { 34 } else { 22 }; }
         let nm = match pick_name(&nss[&ns], &v, name.as_deref().unwrap_or(base).as_bytes(), None) { Ok(n) => n, Err(e) => return e };
         let Some(sid) = (FIRST_DYN as usize..crate::iface::SHARD_BASE).find(|&i| v[i].is_none()) else { return 23 };
-        let m = mac.or(below_mac).unwrap_or([0x02, 0x00, 0x5e, 0x13, sid as u8, 0x01]);
+        let m = mac.or(addr).unwrap_or([0x02, 0x00, 0x5e, 0x13, sid as u8, 0x01]);
         let st = nss.get_mut(&ns).unwrap();
         let ifindex = st.next_ifindex;
         st.next_ifindex += 1;
         VSTATS[sid].reset();
         v[sid] = Some(Vif {
-            netns: ns, ifindex, name: nm, kind, admin_up: up, mtu: mtu.unwrap_or(most.min(if vlan.is_some() { 65535 } else { 1500 })), mac: m,
-            addrs: Vec::new(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), own: VecDeque::new(), tun: NO_TUN, pending: false, peer, master: NO_PEER, persist: None,
+            netns: ns, ifindex, name: nm, kind, admin_up: up, mtu: mtu.unwrap_or(if kind == VifKind::Dummy { 1500 } else { most }), mac: m,
+            addrs: Vec::new(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), own: VecDeque::new(), tun: NO_TUN, pending: false, peer: low, master: NO_PEER, persist: None,
             report: Report::new(kind, name.is_some(), mac.is_some()),
         });
         sync_carriers(&mut v);
         st.sids.push(sid as Sid);
-        (sid as Sid, m)
+        if matches!(kind, VifKind::Macvlan(_)) { MACVLAN.store(true, Ordering::Relaxed); }
+        (sid as Sid, m, low, ifindex)
     };
     make_stack(sid, m);
+    if let Plain::Vxlan(_, o) = what {
+        let e = crate::vxlan::create(ns, sid, ifindex, low, o);
+        if e != 0 {
+            // Only if it still is ours: another thread may have deleted it.
+            let ours = {
+                let mut nss = NETNS.lock();
+                let v = VIFS.lock();
+                let at = v[sid as usize].as_ref().filter(|x| x.netns == ns && x.ifindex == ifindex)
+                    .and_then(|_| nss.get(&ns)?.sids.iter().position(|&s| s == sid));
+                if let (Some(i), Some(st)) = (at, nss.get_mut(&ns)) { st.sids.remove(i); }
+                at.is_some()
+            };
+            if ours { crate::vif::free_vifs(&[(ns, sid)]); }
+            return e;
+        }
+    }
     if to.id() != ns {
         let e = move_link(ns, sid, to.id());
         if e != 0 { crate::vif::free_vifs(&[(ns, sid)]); return e; }

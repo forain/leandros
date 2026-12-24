@@ -160,8 +160,9 @@ fn settle(pid: u32, fd: usize, slot: usize, ns: u16, dev: u32, to: Sid) -> Resul
     }
 }
 
-/// A wildcard UDP server keeps its socket on `to` only; without one there it gets one.
+/// A wildcard UDP server keeps its socket on `to` only; without one there it gets one first, or stays as it is.
 fn collapse(pid: u32, slot: usize, e: &SockEntry, to: Sid) -> Result<(), i32> {
+    if !udpany::ensure(e.ofd, to) { return Err(-12); }
     let mut tbls = SOCK_TABLES.lock();
     let row = find_tbl(pid, &mut *tbls).and_then(|t| t.socks.get_mut(slot)).filter(|x| x.in_use && x.ofd == e.ofd).ok_or(-9)?;
     let SockState::InetConnected { socket_handle, remote_endpoint, sid } = row.state else { return Err(-11) };

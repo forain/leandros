@@ -18,6 +18,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use sched::hrtimer::{HrTimer, TimerMode};
 use sched::ksync::{KCompletion, KMutex, KRwLock, KSemaphore, KSpinLock, KWaitQueue};
 use sched::{irqctx, kthread};
+use crate::pauses::{self, Span};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
@@ -992,6 +993,8 @@ fn t_irqctx() -> T {
     // The task that waits for memory in a scope is itself the last victim: it is given up, another process is judged.
     let wrong = sched::oom::self_held_failures();
     t.check(wrong.is_empty(), &format!("oom: a victim that waits inside its own nofail scope is given up ({:?})", wrong));
+    let wrong = sched::oom::wb::next_failures();
+    t.check(wrong.is_empty(), &format!("oom: write-back goes on while it gets somewhere, before a process is ended ({:?})", wrong));
     t
 }
 
@@ -1102,6 +1105,23 @@ fn t_lockdep() -> T {
 
 // ── sync ────────────────────────────────────────────────────────────────────
 
+/// Some work, `n` rounds. The clock is read with interrupts masked, about a microsecond at a time: a gap of a millisecond there is a
+/// pause of this CPU by the host, not something this kernel did, and goes into `pauses` (which never grows).
+fn work_seeing_pauses(n: u32, pauses: &mut Vec<Span>) {
+    let mut left = n;
+    while left > 0 {
+        let part = left.min(2000);
+        left -= part;
+        let f = sched::ksync::irq_save();
+        let a = now();
+        let mut x = 0u64;
+        for _ in 0..part { x = x.wrapping_add(core::hint::black_box(1)); }
+        let b = now();
+        sched::ksync::irq_restore(f);
+        if b - a > 1_000_000 && pauses.len() < pauses.capacity() { pauses.push((a, b)); }
+    }
+}
+
 struct SyncState {
     m: KMutex<u64>,
     inside: AtomicU32,
@@ -1208,7 +1228,11 @@ fn t_sync() -> T {
     // wait may exceed 100 ms (a loaded host can stall a vCPU for 10+ ms, so a tighter bound flakes;
     // the fixed lock measures well under 5 ms) and no thread may get under a tenth of the mean
     // share, which is the real starvation detector.
+    // The host can also stop the whole machine for longer than that. The threads see that while they hold the lock, a fifth
+    // thread sees it the rest of the time, and exactly those times are taken off a wait that they are in.
     {
+        static SPANS: KMutex<(Vec<Span>, Vec<Span>)> = KMutex::new((Vec::new(), Vec::new()));   // waits of 10 ms and more, pauses
+        *SPANS.lock() = (Vec::new(), Vec::new());
         static IOM2: sched::iolock::IoMutex<u64> = sched::iolock::IoMutex::new_spinning(0, "KTEST_IOM2", 0);
         static CNT: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
         static DONE2: AtomicU32 = AtomicU32::new(0);
@@ -1217,28 +1241,70 @@ fn t_sync() -> T {
         for i in 0..4usize {
             CNT[i].store(0, Ordering::Release);
             let _ = kthread::spawn("ktest-iom2", move || {
+                let (mut waits, mut pauses) = (Vec::with_capacity(256), Vec::with_capacity(2048));
                 let mut k = 0u32;
                 while now() - t0 < 2_000_000_000 {
+                    let a = now();
                     let mut g = IOM2.lock();
-                    let n = if (k as usize + i) % 7 == 0 { 40_000 } else { 200 };
-                    let mut x = 0u64;
-                    for _ in 0..n { x = x.wrapping_add(core::hint::black_box(1)); }
+                    let b = now();
+                    if b - a >= 10_000_000 && waits.len() < waits.capacity() { waits.push((a, b)); }
+                    work_seeing_pauses(if (k as usize + i) % 7 == 0 { 40_000 } else { 200 }, &mut pauses);
                     *g += 1;
                     drop(g);
                     CNT[i].fetch_add(1, Ordering::Relaxed);
                     k += 1;
                 }
+                let mut s = SPANS.lock();
+                s.0.append(&mut waits);
+                s.1.append(&mut pauses);
+                drop(s);
                 DONE2.fetch_add(1, Ordering::AcqRel);
             });
         }
+        let watch = kthread::spawn("ktest-pause", move || {
+            let mut pauses = Vec::with_capacity(2048);
+            while DONE2.load(Ordering::Acquire) < 4 && now() - t0 < 20_000_000_000 { work_seeing_pauses(40_000, &mut pauses); }
+            SPANS.lock().1.append(&mut pauses);
+        });
         let t1 = now();
         while DONE2.load(Ordering::Acquire) < 4 && now() - t1 < 20_000_000_000 { kthread::msleep(5); }
         let c: [u32; 4] = [CNT[0].load(Ordering::Acquire), CNT[1].load(Ordering::Acquire), CNT[2].load(Ordering::Acquire), CNT[3].load(Ordering::Acquire)];
         let mean = (c[0] as u64 + c[1] as u64 + c[2] as u64 + c[3] as u64) / 4;
         let min = *c.iter().min().unwrap() as u64;
         let wmax = IOM2.stats().2;
-        t.check(DONE2.load(Ordering::Acquire) == 4 && wmax < 100_000_000 && min * 10 >= mean && min > 0,
-            &format!("iolock: no-gap hammer wait_max {} us, per-thread {:?}", wmax / 1000, c));
+        if let Some(w) = watch { w.join(); }
+        let (waits, pauses) = core::mem::take(&mut *SPANS.lock());
+        let (seen, longest_pause) = (pauses.len(), pauses.iter().map(|p| p.1 - p.0).max().unwrap_or(0));
+        // A long wait that no thread has noted (its list was full, or it never came back) counts in full.
+        let known = waits.iter().any(|w| w.1 - w.0 >= wmax);
+        let own = if wmax < 100_000_000 || !known { wmax } else { pauses::longest(&waits, pauses) };
+        t.check(DONE2.load(Ordering::Acquire) == 4 && own < 100_000_000 && min * 10 >= mean && min > 0,
+            &format!("iolock: no-gap hammer wait_max {} us, {} us without the host's pauses ({} seen, longest {} us), per-thread {:?}", wmax / 1000, own / 1000, seen, longest_pause / 1000, c));
+
+        // The same judgement of a wait that is this kernel's own: the holder sleeps. Again when the host really paused then.
+        let mut own = 0;
+        for _ in 0..3 {
+            let held = Arc::new(AtomicBool::new(false));
+            let h = held.clone();
+            let holder = kthread::spawn("ktest-iom2h", move || { let _g = IOM2.lock(); h.store(true, Ordering::Release); kthread::msleep(150); });
+            let t1 = now();
+            while !held.load(Ordering::Acquire) && now() - t1 < 2_000_000_000 { kthread::msleep(1); }
+            let done = Arc::new(AtomicBool::new(false));
+            let d = done.clone();
+            let watch = kthread::spawn("ktest-pause", move || {
+                let mut pauses = Vec::with_capacity(2048);
+                while !d.load(Ordering::Acquire) && now() - t1 < 20_000_000_000 { work_seeing_pauses(40_000, &mut pauses); }
+                SPANS.lock().1.append(&mut pauses);
+            });
+            let a = now();
+            drop(IOM2.lock());
+            let wait = (a, now());
+            done.store(true, Ordering::Release);
+            for th in [holder, watch].into_iter().flatten() { th.join(); }
+            own = pauses::longest(&[wait], core::mem::take(&mut *SPANS.lock()).1);
+            if own >= 100_000_000 { break; }
+        }
+        t.check(own >= 100_000_000, &format!("iolock: a wait of {} us for a sleeping holder is over the limit", own / 1000));
     }
 
     // RwLock: 3 concurrent readers, then a writer that must see none.
@@ -1705,13 +1771,44 @@ fn t_kvalow() -> T {
 }
 
 // ── lateflush: user pages that wait for a late TLB flush are collected before memory is refused ─────────────────────
-// Opt-in (`ktest=lateflush`). Memory is squeezed to the reserve while an unmap of 1024 pages is queued.
+// Opt-in (`ktest=lateflush`). Memory is squeezed to the reserve while an unmap of 1024 pages is queued; then the flush is complete
+// and a request collects the pages itself, or meets another CPU that has just taken them and has not freed them yet.
 fn t_lateflush() -> T {
     let mut t = T::new("lateflush");
+    lateflush_round(&mut t, None);
+    if sched::active_cpu_count() < 2 { say!("lateflush: one CPU, no second round"); return t; }
+    // The other CPU: it waits for the word, then takes what is queued.
+    let go = Arc::new(AtomicU32::new(0)); // 1: the thread is on its CPU, 2: collect, 3: end
+    let g2 = go.clone();
+    fn move_to(cpu: usize) -> bool {
+        let _ = sched::cred::sched_setaffinity(0, Some(1 << cpu));
+        for _ in 0..500 { if unsafe { sched::cpu_id() } as usize == cpu { return true; } kthread::msleep(2); }
+        false
+    }
+    let th = kthread::spawn("ktest-lateflush", move || {
+        g2.store(if move_to(1) { 1 } else { 3 }, Ordering::Release);
+        while g2.load(Ordering::Acquire) == 1 { kthread::msleep(1); }
+        if g2.load(Ordering::Acquire) == 2 { mm::vmm::drain_deferred_pages(false); }
+    });
+    let Some(th) = th else { t.check(false, "spawn"); return t };
+    while go.load(Ordering::Acquire) == 0 { kthread::msleep(1); }
+    let apart = go.load(Ordering::Acquire) == 1 && move_to(0);
+    t.check(apart, "the two threads run on different CPUs");
+    if apart { lateflush_round(&mut t, Some(&go)); }
+    let _ = sched::cred::sched_setaffinity(0, Some(u64::MAX));
+    // Without a second round the thread still waits for the word.
+    let _ = go.compare_exchange(1, 3, Ordering::AcqRel, Ordering::Acquire);
+    th.join();
+    t
+}
+
+/// `other`: the word for the thread that takes the pages, which frees them only when somebody waits for them.
+fn lateflush_round(t: &mut T, other: Option<&AtomicU32>) {
     const N: usize = 1024;
+    let how = if other.is_some() { " (taken by another CPU)" } else { "" };
     let mut frames: Vec<usize> = Vec::new();
     for _ in 0..N { match mm::buddy::alloc(0) { Some(f) => frames.push(f), None => break } }
-    if frames.len() != N { for f in frames { mm::buddy::free(f, 0); } t.skip("no memory"); return t; }
+    if frames.len() != N { for f in frames { mm::buddy::free(f, 0); } t.skip("no memory"); return; }
     mm::vmm::set_hold_deferred(true);
     mm::vmm::test_defer(frames);
     let res = mm::buddy::reserve_pages();
@@ -1727,10 +1824,19 @@ fn t_lateflush() -> T {
     // To the first refusal, page cache included.
     let mut refused = false;
     for _ in 0..1 << 20 { match mm::buddy::alloc_user(0) { Some(p) => keep(p, 0), None => { refused = true; break } } }
-    let held = mm::vmm::deferred_len() != 0;
-    mm::vmm::set_hold_deferred(false);
+    let held = mm::vmm::test_queued();
+    let mut taken = true;
+    if let Some(go) = other {
+        mm::vmm::set_slow_free(true);
+        mm::vmm::set_hold_deferred(false);
+        go.store(2, Ordering::Release);
+        let t0 = now();
+        while mm::vmm::test_queued() && now() - t0 < 2_000_000_000 { mm::paging::tlb_service_pending(); core::hint::spin_loop(); }
+        taken = !mm::vmm::test_queued();
+    } else { mm::vmm::set_hold_deferred(false); }
     let got = mm::buddy::alloc_user(0);
-    let rest = mm::vmm::deferred_len();
+    let rest = mm::vmm::test_queued();
+    mm::vmm::set_slow_free(false);
     if let Some(p) = got { mm::buddy::free(p, 0); }
     while head != 0 {
         let hv = mm::phys_to_virt(head) as *const usize;
@@ -1738,10 +1844,10 @@ fn t_lateflush() -> T {
         mm::buddy::free(head, order);
         head = next;
     }
-    t.check(refused && held, "memory is refused while the flush is not complete, and the pages stay queued");
-    t.check(got.is_some(), "the same request gets memory once the flush is complete");
-    t.check(rest == 0, "the queue was emptied for it");
-    t
+    t.check(refused && held, &format!("memory is refused while the flush is not complete, and the pages stay queued{how}"));
+    t.check(taken, &format!("somebody took the pages before the request{how}"));
+    t.check(got.is_some(), &format!("the same request gets memory once the flush is complete{how}"));
+    t.check(!rest, &format!("the pages were taken off the queue for it{how}"));
 }
 
 // ── vheap: heap blocks made of scattered pages ─────────────────────────────
