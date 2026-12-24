@@ -145,6 +145,13 @@ struct winsize {
     ws_ypixel: u16,
 }
 
+#[cfg_attr(target_arch = "x86_64", repr(C, packed))]
+#[cfg_attr(not(target_arch = "x86_64"), repr(C))]
+pub struct epoll_event {
+    events: u32,
+    data: u64,
+}
+
 #[repr(C)]
 pub struct timespec {
     tv_sec: i64,
@@ -168,6 +175,10 @@ extern "C" {
     pub fn mkdir(path: *const u8, mode: u32) -> c_int;
     pub fn rmdir(path: *const u8) -> c_int;
     pub fn stat(path: *const u8, buf: *mut u8) -> c_int;
+
+    pub fn epoll_create1(flags: c_int) -> c_int;
+    pub fn epoll_ctl(ep: c_int, op: c_int, fd: c_int, ev: *mut epoll_event) -> c_int;
+    pub fn epoll_wait(ep: c_int, evs: *mut epoll_event, max: c_int, ms: c_int) -> c_int;
 
     pub fn fork() -> pid_t;
     pub fn waitpid(pid: pid_t, stat_loc: *mut c_int, options: c_int) -> pid_t;
@@ -1351,7 +1362,7 @@ unsafe fn with_pair(name: &[u8], f: unsafe fn(c_int, usize) -> bool) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
-    const TOTAL: usize = 23;
+    const TOTAL: usize = 24;
     let mut passed = 0usize;
 
     let (m, s) = match open_pair() {
@@ -1411,6 +1422,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if test_devpts_instances() { passed += 1; }
     if with_pair(b"brush_on_pty", test_brush) { passed += 1; }
     if test_tty_times() { passed += 1; }
+    if test_edges() { passed += 1; }
 
     out(b"ptytest: ");
     out_num(passed);
@@ -1578,4 +1590,108 @@ unsafe fn test_tty_times() -> bool {
     close(m);
     close(s);
     report(name, ok0 && con && ok1)
+}
+
+// ── 21. edge-triggered epoll on a master, while other pairs come and go ──────
+//
+// What sshd does: one registration for reading and writing, edge-triggered. The master is nearly always writable, so an answer
+// "writable" with the edge counter of a write it does not show would use up the edge of that write.
+
+const EDGE_SECS: i64 = 4;
+
+/// Echo round trips on a new pair until `end`: 0, or the number of the step that failed (9: the answer lay in the master and
+/// epoll did not say so).
+unsafe fn edge_rounds(end: i64) -> c_int {
+    const EPOLLIN: u32 = 1;
+    const EPOLLOUT: u32 = 4;
+    const EPOLLET: u32 = 1 << 31;
+    let Some((m, n)) = open_master(true) else { return 2 };
+    let mut raw = termios::blank();
+    raw.c_cc[6] = 1; // VMIN: a read waits for a byte
+    if !set_termios(m, &raw) { return 3; }
+    let mut path = [0u8; 16];
+    pts_path(n, &mut path);
+    let s = open(path.as_ptr(), O_RDWR | O_NOCTTY);
+    if s < 0 { return 4; }
+    let child = fork();
+    if child == 0 {
+        close(m);
+        let mut b = [0u8; 8];
+        loop {
+            let r = read(s, b.as_mut_ptr() as *mut c_void, 8);
+            if r <= 0 { _exit(0); }
+            write(s, b.as_ptr() as *const c_void, r as usize);
+        }
+    }
+    close(s);
+    let ep = epoll_create1(0);
+    let mut ev = epoll_event { events: EPOLLIN | EPOLLOUT | EPOLLET, data: 0 };
+    let mut fail = if child < 0 || ep < 0 || epoll_ctl(ep, 1, m, &mut ev) != 0 { 5 } else { 0 };
+    let (mut token, mut rounds) = (b'a', 0usize);
+    while fail == 0 && time(core::ptr::null_mut()) < end {
+        if !write_all(m, &[token]) { fail = 6; break; }
+        let mut b = [0u8; 8];
+        loop {
+            // The edge first, then everything there is.
+            let k = epoll_wait(ep, &mut ev, 1, 3000);
+            let r = try_read(m, &mut b);
+            if k == 0 { fail = if r > 0 { 9 } else { 7 }; break; }
+            if r == 1 && b[0] == token { break; }
+            if r >= 0 || *__errno_location() != 11 { fail = 8; break; }
+        }
+        token = if token == b'z' { b'a' } else { token + 1 };
+        rounds += 1;
+    }
+    if fail == 0 && rounds < 10 { fail = 10; }
+    close(m);
+    close(ep);
+    if child > 0 { let mut st = 0; kill(child, 9); waitpid(child, &mut st, 0); }
+    fail
+}
+
+/// New pairs until `end`, each slave opened again by its descriptor: what is written to it arrives at its own master, and the
+/// master sees the end only when the last one is closed.
+unsafe fn reopen_rounds(end: i64, seed: u8) -> c_int {
+    let mut token = seed;
+    while time(core::ptr::null_mut()) < end {
+        let Some((m, s, _)) = open_pair() else { return 12 };
+        let mut p = [0u8; 20];
+        p[..14].copy_from_slice(b"/proc/self/fd/");
+        if s > 99 { return 13; }
+        p[14] = b'0' + (s / 10) as u8;
+        p[15] = b'0' + (s % 10) as u8;
+        let at = if s < 10 { p[14] = p[15]; p[15] = 0; p.as_ptr() } else { p.as_ptr() };
+        let again = open(at, O_RDWR | O_NOCTTY | O_NONBLOCK);
+        if again < 0 { return 14; }
+        close(s);
+        let mut b = [0u8; 8];
+        if try_read(m, &mut b) >= 0 || *__errno_location() != 11 { return 15; }
+        if !write_all(again, &[token]) { return 16; }
+        if try_read(m, &mut b) != 1 || b[0] != token { return 17; }
+        close(again);
+        if try_read(m, &mut b) >= 0 || *__errno_location() != 5 { return 18; }
+        close(m);
+        token = if token >= b'z' { b'a' } else { token + 1 };
+    }
+    0
+}
+
+unsafe fn test_edges() -> bool {
+    let end = time(core::ptr::null_mut()) + EDGE_SECS;
+    let mut kids = [0 as pid_t; 6];
+    for (i, k) in kids.iter_mut().enumerate() {
+        *k = fork();
+        if *k == 0 { _exit(if i < 4 { edge_rounds(end) } else { reopen_rounds(end, b'a' + 7 * i as u8 % 26) }); }
+    }
+    let mut ok = true;
+    for k in kids {
+        let mut st = -1;
+        if k <= 0 || waitpid(k, &mut st, 0) != k || st != 0 {
+            ok = false;
+            out(b"  epoll_edges: step ");
+            out_num((st >> 8 & 0xff) as usize);
+            out(b" failed\n");
+        }
+    }
+    report(b"epoll_edges", ok)
 }

@@ -19348,14 +19348,14 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32, events: u32) -> (u32, u64, u64, Opti
             let ev = if ring.free() >= PIPE_BUF { POLLOUT } else { 0 } | if ring.readers == 0 { POLLERR } else { 0 };
             (ev, ring.seq, sched::poll_key_bit(pipe_wkey(r)))
         }
-        // The pty pool owns the only honest answer here: `poll_mask` mirrors
+        // The pty pool owns the only honest answer here: `poll_state` mirrors
         // `master_read`/`slave_read` case for case, including canonical mode's
         // "a complete line is queued" rule, so an epoll consumer is never woken
         // for a readability the following read denies.
         VnodeKind::Pty { pair, is_master, gen } => {
             let (p, m) = (*pair, *is_master);
-            (tty_server::pty::poll_mask(p, m, *gen), tty_server::pty::seq(p),
-             sched::poll_tag(sched::poll_class::PTY, p.slot() as u32))
+            let (ev, seq) = tty_server::pty::poll_state(p, m, *gen);
+            (ev, seq, sched::poll_tag(sched::poll_class::PTY, p.slot() as u32))
         }
         // A FUSE file: the daemon answers (FUSE_POLL); FUSE_NOTIFY_POLL wakes the pollers (broadcast tag).
         VnodeKind::MountedFile { port, file_id } if fuse_port(*port) => {
