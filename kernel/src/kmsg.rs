@@ -54,7 +54,7 @@ static PORT: AtomicU32 = AtomicU32::new(u32::MAX);
 
 fn wake_tag() -> u64 { sched::poll_tag(sched::poll_class::KMSG, 0) }
 
-/// A line was finished. Any context: at most an atomic OR; the next tick wakes.
+/// A line was finished, or an end that a reader could not see yet. Any context: at most an atomic OR; the next tick wakes.
 #[inline]
 pub fn line_pushed() {
     if WANTED.load(Ordering::SeqCst) && WANTED.swap(false, Ordering::SeqCst) { sched::request_poll_wake_tagged(wake_tag()); }

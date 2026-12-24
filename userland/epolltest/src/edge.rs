@@ -374,23 +374,40 @@ unsafe fn udp_shutdown_race() -> bool {
 
 const LINES: u32 = 300;
 static SEEN: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static WROTE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static WRITE_ERR: AtomicI32 = AtomicI32::new(0);
 static LOG_STOP: AtomicBool = AtomicBool::new(false);
+
+/// One open file may write this many lines in five seconds, the rest is dropped without a word (Linux printk_devkmsg=ratelimit).
+const BURST: u32 = 10;
 
 /// Writes a line, waits until the reader has it, writes the next.
 extern "C" fn logger(who: *mut c_void) -> *mut c_void {
     let who = who as usize;
     unsafe {
-        let fd = open(b"/dev/kmsg\0".as_ptr(), 1);
+        let mut fd = -1;
         for n in 1..=LINES {
+            if (n - 1) % BURST == 0 { close(fd); fd = open(b"/dev/kmsg\0".as_ptr(), 1); }
             let mut l = *b"<7>epedge 0 0000\n";
             l[10] += who as u8;
             for (i, d) in [1000, 100, 10, 1].into_iter().enumerate() { l[12 + i] += (n / d % 10) as u8; }
-            write(fd, l.as_ptr(), l.len());
+            if write(fd, l.as_ptr(), l.len()) != l.len() as isize { WRITE_ERR.store(*__errno_location(), SeqCst); }
+            WROTE[who].store(n, SeqCst);
             while SEEN[who].load(SeqCst) < n && !LOG_STOP.load(SeqCst) { usleep(20); }
         }
         close(fd);
     }
     core::ptr::null_mut()
+}
+
+fn say(what: &[u8], mut v: u32) {
+    let mut b = [0u8; 64];
+    b[..what.len()].copy_from_slice(what);
+    let mut d = [0u8; 10];
+    let mut k = d.len();
+    loop { k -= 1; d[k] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+    b[what.len()..what.len() + d.len() - k].copy_from_slice(&d[k..]);
+    unsafe { puts(b.as_ptr()); }
 }
 
 /// The kernel log with two writers: a line that was begun when the one before it was reported is an edge when it is finished.
@@ -406,18 +423,27 @@ unsafe fn kmsg() -> Option<bool> {
     let ep = et(fd, EPOLLIN);
     let mut th: [pthread_t; 2] = [core::ptr::null_mut(); 2];
     for (i, t) in th.iter_mut().enumerate() { pthread_create(t, core::ptr::null(), logger, i as *mut c_void); }
-    let mut ok = true;
+    let (mut ok, mut events, mut reports, mut epipe, mut err) = (true, 0, 0u32, 0u32, 0);
     while ok && SEEN.iter().any(|s| s.load(SeqCst) < LINES) {
-        ok = next(ep, 2000) & EPOLLIN != 0;
+        events = next(ep, 5000);
+        ok = events & EPOLLIN != 0;
+        reports += ok as u32;
+        // After a wait in vain too: what is found then was there and not reported.
         loop {
             let n = read(fd, b.as_mut_ptr(), b.len());
-            if n < 0 { if *__errno_location() == 32 { continue; } break; }
+            if n < 0 { err = *__errno_location(); if err == 32 { epipe += 1; continue; } break; }
             let l = &b[..n as usize];
             let Some(p) = l.windows(7).position(|w| w == b"epedge ") else { continue };
             let Some(l) = l.get(p + 7..p + 13) else { continue };
             let v = l[2..6].iter().fold(0u32, |v, c| v * 10 + c.wrapping_sub(b'0') as u32);
             SEEN[(l[0] & 1) as usize].store(v, SeqCst);
         }
+    }
+    if !ok {
+        for (what, v) in [(&b"wrote 0: "[..], WROTE[0].load(SeqCst)), (b"wrote 1: ", WROTE[1].load(SeqCst)),
+                          (b"seen 0: ", SEEN[0].load(SeqCst)), (b"seen 1: ", SEEN[1].load(SeqCst)), (b"reports: ", reports),
+                          (b"last events: ", events), (b"EPIPE: ", epipe), (b"errno of the last read: ", err as u32),
+                          (b"errno of a write: ", WRITE_ERR.load(SeqCst) as u32)] { say(what, v); }
     }
     LOG_STOP.store(true, SeqCst);
     for t in th { pthread_join(t, core::ptr::null_mut()); }

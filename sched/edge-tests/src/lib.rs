@@ -1,6 +1,8 @@
-//! Host tests: `edge.rs` included verbatim.
+//! Host tests: `edge.rs` and `klogpos.rs` (the kernel) included verbatim.
 #[path = "../../src/edge.rs"]
 pub mod edge;
+#[path = "../../../kernel/src/klogpos.rs"]
+pub mod klogpos;
 
 #[cfg(test)]
 mod tests {
@@ -58,6 +60,75 @@ mod tests {
                 assert!(n >= c, "the counter {c} is newer than the state {n}");
                 if last { assert_eq!((n, c, seq.total()), (200_000, 200_000, 200_000)); break; }
             }
+        });
+    }
+}
+
+#[cfg(test)]
+mod log {
+    use super::klogpos::Pos;
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst};
+
+    /// Two writers at work, the younger ends its line first: the reader it wakes finds nothing yet, and the older one, which
+    /// ends no line, has to wake it again.
+    #[test]
+    fn the_older_writer_wakes_who_looked_in_vain() {
+        let p = Pos::new();
+        assert_eq!(p.reserve(1), 0);
+        assert_eq!(p.reserve(6), 1);
+        assert!(!p.done(), "nobody looked");
+        assert_eq!(p.stable(3), 0, "the older one is not done");
+        assert!(p.done(), "a reader stopped short of this end");
+        assert_eq!(p.stable(3), 7);
+        p.reserve(1);
+        assert!(!p.done(), "and only once");
+    }
+
+    /// The log device in small: a ring, the wish to be woken, the wake, and an edge-triggered reader with nothing else to wake it.
+    /// One writer writes lines, each after the one before was seen, the other single bytes that end no line, as a console does.
+    #[test]
+    fn every_line_is_seen_with_two_writers() {
+        const LINES: usize = 20_000;
+        static RING: [AtomicU8; 1 << 16] = [const { AtomicU8::new(0) }; 1 << 16];
+        let (pos, wanted, wake, seen, stop) = (Pos::new(), AtomicBool::new(false), AtomicBool::new(false), AtomicUsize::new(0), AtomicBool::new(false));
+        let push = |b: &[u8], pause: bool| {
+            let i = pos.reserve(b.len());
+            if pause { std::thread::yield_now(); }
+            for (k, &c) in b.iter().enumerate() { RING[(i + k) % RING.len()].store(c, SeqCst); }
+            let held = pos.done();
+            if (held || b.contains(&b'\n')) && wanted.swap(false, SeqCst) { wake.store(true, SeqCst); }
+        };
+        std::thread::scope(|s| {
+            s.spawn(|| for n in 1..=LINES {
+                push(b"line\n", false);
+                while seen.load(SeqCst) < n && !stop.load(SeqCst) { std::thread::yield_now(); }
+            });
+            s.spawn(|| while !stop.load(SeqCst) { push(b"x", true); std::thread::yield_now(); });
+            let (mut at, mut last, mut lost) = (0, None, false);
+            while seen.load(SeqCst) < LINES && !lost {
+                wanted.store(true, SeqCst);
+                let seq = pos.stable(3);
+                let end = pos.stable(3);
+                let ready = (at..end).any(|i| RING[i % RING.len()].load(SeqCst) == b'\n');
+                if ready && last != Some(seq) {
+                    last = Some(seq);
+                    loop {
+                        wanted.store(true, SeqCst);
+                        let end = pos.stable(3);
+                        let Some(nl) = (at..end).find(|&i| RING[i % RING.len()].load(SeqCst) == b'\n') else { break };
+                        at = nl + 1;
+                        seen.fetch_add(1, SeqCst);
+                    }
+                    continue;
+                }
+                let t = std::time::Instant::now();
+                while !wake.swap(false, SeqCst) {
+                    if t.elapsed().as_secs() >= 2 { lost = true; break; }
+                    std::thread::yield_now();
+                }
+            }
+            stop.store(true, SeqCst);
+            assert!(!lost, "line {} was written and nobody woke the reader", seen.load(SeqCst) + 1);
         });
     }
 }

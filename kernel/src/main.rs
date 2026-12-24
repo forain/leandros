@@ -16,6 +16,7 @@ mod kvm_slot;
 #[cfg(all(target_arch = "aarch64", any(feature = "drv-kvm", feature = "mod-kvm")))]
 mod kvm_gicdt;
 mod klog;
+mod klogpos;
 mod kmsg;
 mod iostat;
 mod hungtask;
