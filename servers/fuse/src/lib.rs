@@ -337,10 +337,12 @@ pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, how: &Wait) -> Re
     loop {
         if let Some(r) = take_reply(ci, gen, unique) { return r.map_err(Fail::from); }
         // Written pages: no signal, only the end of the process, and that after a moment. The answer is awaited by others.
-        let end = kenv::fatal() && (!how.nosig || {
+        // The FLUSH of an exit has longer, but not with a server that has let another ending process down since its last answer.
+        let grace = if how.exit { SENT_NS } else { EXIT_GRACE_NS };
+        let end = kenv::fatal() && (!(how.nosig || how.exit) || {
             let mut g = CONNS.lock();
             conn_g(&mut g, ci, gen).map_or(true, |cn| {
-                if kenv::monotonic_ns() - start >= EXIT_GRACE_NS { cn.stalled = cn.nreplies; }
+                if kenv::monotonic_ns() - start >= grace { cn.stalled = cn.nreplies; }
                 cn.stalled == cn.nreplies
             })
         });

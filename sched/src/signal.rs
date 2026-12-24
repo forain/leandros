@@ -1281,7 +1281,11 @@ pub(crate) fn fatal_pending(told: bool) -> bool {
 /// The calling process ends as soon as this thread is back in user space: [`fatal_signal_pending`], or a signal it can take now
 /// whose action is the default one and ends the process (Linux's `complete_signal` makes a SIGKILL of that at once, so its
 /// `fatal_signal_pending` is true for a Ctrl-C too), or another thread runs execve.
+///
+/// With `sched.killunwind=1` also inside the `exit()` of a process, where no signal is seen any more: whoever waits for a server
+/// that may never answer must not keep the process for ever.
 pub fn ending_signal_pending() -> bool {
+    if super::killunwind::process_leaves() { return true; }
     if !has_deliverable_signal() { return fatal_signal_pending(); }
     if fatal_signal_pending() { return true; }
     let pid = super::current_pid();
