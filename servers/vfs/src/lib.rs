@@ -92,6 +92,8 @@ pub mod cwdref;
 mod taskdirs;
 #[cfg(test)]
 mod hoststubs;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod polltests;
 pub use fscore::text::Text;
 use procmem::MapsKind;
 
