@@ -684,6 +684,22 @@ check("mnt_modules_are_listed_or_have_an_alias", _mnt_ok(_M, "", "fs xfs xfs\nfs
       and not _mnt_ok(_M, "", "fs ext2 ext4\n"))
 check("mnt_an_unknown_type_is_not_listed", not _mnt_ok(_Y, "xfs ext2 nosuchfs"))
 
+def _nfs(config):
+    """not_built() for the commands of the suite nfs with this .config (None: there is none)."""
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(f"{d}/target/kconfig-x86_64")
+        if config is not None:
+            with open(f"{d}/target/kconfig-x86_64/.config", "w") as f:
+                f.write(config)
+        root, driver.REPO_ROOT = driver.REPO_ROOT, d
+        try:
+            return [runtests.not_built(c, "x86_64") for c in runtests.SUITES["nfs"]]
+        finally:
+            driver.REPO_ROOT = root
+
+
+check("tests_of_an_option_that_is_off_are_skipped_and_say_how", all(x and x.startswith("SKIP ") and "--suite nfs --kcfg nfs" in x for x in _nfs("# CONFIG_NFS_FS is not set\n")))
+check("tests_of_an_option_that_is_on_run", _nfs("CONFIG_NFS_FS=y\n") == _nfs(None) == [None, None] and runtests.not_built("/bin/memtest", "x86_64") is None)
 # No suite is run by nobody: it is in regress, in alonenight, or in one of the tables KCFG and BY_HAND, which say why not.
 def _nowhere():
     own = runtests.own_boot()

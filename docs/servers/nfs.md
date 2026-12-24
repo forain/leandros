@@ -48,5 +48,5 @@ With an address nothing else is needed: `mount -t nfs4 192.0.2.1:/srv /mnt`. A s
 
 - `cargo test -p nfs4 --features mock --target x86_64-unknown-linux-gnu`
 - `cargo test -p nfs-client --no-default-features --features hosttest --target x86_64-unknown-linux-gnu`
-- `/bin/nfstest` in a guest (suite `nfs` of `runtests.py`): mounts a server of its own over loopback TCP. Only images built with `CONFIG_NFS_FS=y` have it.
+- `/bin/nfstest` in a guest (suite `nfs` of `runtests.py`): mounts a server of its own over loopback TCP. Only images built with `CONFIG_NFS_FS=y` have it; in a run of any other build the suite is reported as skipped.
 - `nfsservertest.py`, same suite: against Linux's server (nfsd on ext4) in a small VM, with Linux's client as the other machine: data both ways, directories, attributes, removed files, permissions, locks between the two, an interrupted network, unmounting. Not covered there: a restart of the server.
