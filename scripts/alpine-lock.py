@@ -1457,7 +1457,10 @@ def main(argv):
     elif c == "fetch":
         cmd_fetch(arch)
         private_files(arch)
-        generated_tar(arch)
+        # Unpacked here and not first by the packer: a step whose inputs are written while it runs is not recorded, so the
+        # build after a change of the lock made the image, and the next build made it again.
+        import alpinepkgs
+        alpinepkgs.generated_tree(arch)
     elif c == "check":
         cmd_check(arch)
     elif c == "match":
