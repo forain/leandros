@@ -18,6 +18,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use sched::hrtimer::{HrTimer, TimerMode};
 use sched::ksync::{KCompletion, KMutex, KRwLock, KSemaphore, KSpinLock, KWaitQueue};
 use sched::{irqctx, kthread};
+use crate::pauses::{self, Span};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
@@ -1102,6 +1103,23 @@ fn t_lockdep() -> T {
 
 // ── sync ────────────────────────────────────────────────────────────────────
 
+/// Some work, `n` rounds. The clock is read with interrupts masked, about a microsecond at a time: a gap of a millisecond there is a
+/// pause of this CPU by the host, not something this kernel did, and goes into `pauses` (which never grows).
+fn work_seeing_pauses(n: u32, pauses: &mut Vec<Span>) {
+    let mut left = n;
+    while left > 0 {
+        let part = left.min(2000);
+        left -= part;
+        let f = sched::ksync::irq_save();
+        let a = now();
+        let mut x = 0u64;
+        for _ in 0..part { x = x.wrapping_add(core::hint::black_box(1)); }
+        let b = now();
+        sched::ksync::irq_restore(f);
+        if b - a > 1_000_000 && pauses.len() < pauses.capacity() { pauses.push((a, b)); }
+    }
+}
+
 struct SyncState {
     m: KMutex<u64>,
     inside: AtomicU32,
@@ -1208,7 +1226,11 @@ fn t_sync() -> T {
     // wait may exceed 100 ms (a loaded host can stall a vCPU for 10+ ms, so a tighter bound flakes;
     // the fixed lock measures well under 5 ms) and no thread may get under a tenth of the mean
     // share, which is the real starvation detector.
+    // The host can also stop the whole machine for longer than that. The threads see that while they hold the lock, a fifth
+    // thread sees it the rest of the time, and exactly those times are taken off a wait that they are in.
     {
+        static SPANS: KMutex<(Vec<Span>, Vec<Span>)> = KMutex::new((Vec::new(), Vec::new()));   // waits of 10 ms and more, pauses
+        *SPANS.lock() = (Vec::new(), Vec::new());
         static IOM2: sched::iolock::IoMutex<u64> = sched::iolock::IoMutex::new_spinning(0, "KTEST_IOM2", 0);
         static CNT: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
         static DONE2: AtomicU32 = AtomicU32::new(0);
@@ -1217,28 +1239,70 @@ fn t_sync() -> T {
         for i in 0..4usize {
             CNT[i].store(0, Ordering::Release);
             let _ = kthread::spawn("ktest-iom2", move || {
+                let (mut waits, mut pauses) = (Vec::with_capacity(256), Vec::with_capacity(2048));
                 let mut k = 0u32;
                 while now() - t0 < 2_000_000_000 {
+                    let a = now();
                     let mut g = IOM2.lock();
-                    let n = if (k as usize + i) % 7 == 0 { 40_000 } else { 200 };
-                    let mut x = 0u64;
-                    for _ in 0..n { x = x.wrapping_add(core::hint::black_box(1)); }
+                    let b = now();
+                    if b - a >= 10_000_000 && waits.len() < waits.capacity() { waits.push((a, b)); }
+                    work_seeing_pauses(if (k as usize + i) % 7 == 0 { 40_000 } else { 200 }, &mut pauses);
                     *g += 1;
                     drop(g);
                     CNT[i].fetch_add(1, Ordering::Relaxed);
                     k += 1;
                 }
+                let mut s = SPANS.lock();
+                s.0.append(&mut waits);
+                s.1.append(&mut pauses);
+                drop(s);
                 DONE2.fetch_add(1, Ordering::AcqRel);
             });
         }
+        let watch = kthread::spawn("ktest-pause", move || {
+            let mut pauses = Vec::with_capacity(2048);
+            while DONE2.load(Ordering::Acquire) < 4 && now() - t0 < 20_000_000_000 { work_seeing_pauses(40_000, &mut pauses); }
+            SPANS.lock().1.append(&mut pauses);
+        });
         let t1 = now();
         while DONE2.load(Ordering::Acquire) < 4 && now() - t1 < 20_000_000_000 { kthread::msleep(5); }
         let c: [u32; 4] = [CNT[0].load(Ordering::Acquire), CNT[1].load(Ordering::Acquire), CNT[2].load(Ordering::Acquire), CNT[3].load(Ordering::Acquire)];
         let mean = (c[0] as u64 + c[1] as u64 + c[2] as u64 + c[3] as u64) / 4;
         let min = *c.iter().min().unwrap() as u64;
         let wmax = IOM2.stats().2;
-        t.check(DONE2.load(Ordering::Acquire) == 4 && wmax < 100_000_000 && min * 10 >= mean && min > 0,
-            &format!("iolock: no-gap hammer wait_max {} us, per-thread {:?}", wmax / 1000, c));
+        if let Some(w) = watch { w.join(); }
+        let (waits, pauses) = core::mem::take(&mut *SPANS.lock());
+        let (seen, longest_pause) = (pauses.len(), pauses.iter().map(|p| p.1 - p.0).max().unwrap_or(0));
+        // A long wait that no thread has noted (its list was full, or it never came back) counts in full.
+        let known = waits.iter().any(|w| w.1 - w.0 >= wmax);
+        let own = if wmax < 100_000_000 || !known { wmax } else { pauses::longest(&waits, pauses) };
+        t.check(DONE2.load(Ordering::Acquire) == 4 && own < 100_000_000 && min * 10 >= mean && min > 0,
+            &format!("iolock: no-gap hammer wait_max {} us, {} us without the host's pauses ({} seen, longest {} us), per-thread {:?}", wmax / 1000, own / 1000, seen, longest_pause / 1000, c));
+
+        // The same judgement of a wait that is this kernel's own: the holder sleeps. Again when the host really paused then.
+        let mut own = 0;
+        for _ in 0..3 {
+            let held = Arc::new(AtomicBool::new(false));
+            let h = held.clone();
+            let holder = kthread::spawn("ktest-iom2h", move || { let _g = IOM2.lock(); h.store(true, Ordering::Release); kthread::msleep(150); });
+            let t1 = now();
+            while !held.load(Ordering::Acquire) && now() - t1 < 2_000_000_000 { kthread::msleep(1); }
+            let done = Arc::new(AtomicBool::new(false));
+            let d = done.clone();
+            let watch = kthread::spawn("ktest-pause", move || {
+                let mut pauses = Vec::with_capacity(2048);
+                while !d.load(Ordering::Acquire) && now() - t1 < 20_000_000_000 { work_seeing_pauses(40_000, &mut pauses); }
+                SPANS.lock().1.append(&mut pauses);
+            });
+            let a = now();
+            drop(IOM2.lock());
+            let wait = (a, now());
+            done.store(true, Ordering::Release);
+            for th in [holder, watch].into_iter().flatten() { th.join(); }
+            own = pauses::longest(&[wait], core::mem::take(&mut *SPANS.lock()).1);
+            if own >= 100_000_000 { break; }
+        }
+        t.check(own >= 100_000_000, &format!("iolock: a wait of {} us for a sleeping holder is over the limit", own / 1000));
     }
 
     // RwLock: 3 concurrent readers, then a writer that must see none.

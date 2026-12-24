@@ -1,8 +1,13 @@
-//! Host tests: `edge.rs` and `klogpos.rs` (the kernel) included verbatim.
+//! Host tests: `edge.rs`, and `klogpos.rs` and `pauses.rs` (the kernel) included verbatim.
+extern crate alloc;
 #[path = "../../src/edge.rs"]
 pub mod edge;
 #[path = "../../../kernel/src/klogpos.rs"]
 pub mod klogpos;
+#[path = "../../../kernel/src/pauses.rs"]
+pub mod pauses;
+#[cfg(test)]
+mod pauses_tests;
 
 #[cfg(test)]
 mod tests {
