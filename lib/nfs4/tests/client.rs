@@ -256,6 +256,57 @@ fn the_end_of_a_mount_has_a_limit() {
     assert_eq!(c.getattr(&ROOT, &root).err(), Some(Error::Os(110)));
 }
 
+/// The state thread sees a WRITE or a truncate through whose caller was killed or gave up. A newer change of the file waits until
+/// that is done, or the old one would undo it.
+#[test]
+fn an_abandoned_change_comes_before_a_newer_one() {
+    let s = Server::new();
+    let ino = s.put(ROOT_INO, b"f", ft::REG, 0o644, b"");
+    let (c, root) = mount(&s);
+    let o = c.open_name(&ROOT, &root, b"f", 3).unwrap().open;
+    let size = |n| SetAttrs { size: Some(n), ..SetAttrs::default() };
+    let left = |op, f: &dyn Fn() -> Option<Error>| {
+        let n = s.count(op);
+        // The server never sees it before it is sent again.
+        s.fault(op, Fault::DropBefore);
+        set_killed(true);
+        assert_eq!(f(), Some(Error::Os(4)));
+        set_killed(false);
+        n + 1
+    };
+    let n = left(op::WRITE, &|| c.write_stable(&o, &[(0, b"old old")]).err());
+    c.write_stable(&o, &[(0, b"new")]).unwrap();
+    until("both written", || s.count(op::WRITE) > n);
+    assert_eq!(s.stable(ino), b"new old");
+
+    let n = left(op::WRITE, &|| c.write_stable(&o, &[(0, b"old old")]).err());
+    c.setattr(&ROOT, &o.fh, Some(&o), &size(2)).unwrap();
+    until("the write is done", || s.count(op::WRITE) >= n);
+    assert_eq!(s.stable(ino), b"ol");
+
+    let n = left(op::SETATTR, &|| c.setattr(&ROOT, &o.fh, Some(&o), &size(0)).err());
+    c.write_stable(&o, &[(0, b"newer")]).unwrap();
+    until("the truncate is done", || s.count(op::SETATTR) >= n);
+    assert_eq!(s.stable(ino), b"newer");
+    c.stop();
+
+    // A soft mount gives up by itself.
+    let (c, root) = mount_cfg(&s, Config { owner: b"test-2".to_vec(), soft: Some(1), timeo_ns: 200_000_000, ..cfg() });
+    let o = c.open_name(&ROOT, &root, b"f", 3).unwrap().open;
+    let n = s.count(op::WRITE);
+    s.lock().refuse = true;
+    s.drop_connections();
+    assert_eq!(c.write_stable(&o, &[(0, b"older")]).err(), Some(Error::Os(110)));
+    // (The newer one waits for the older one no longer than for an answer of its own.)
+    assert_eq!(c.write_stable(&o, &[(0, b"other")]).err(), Some(Error::Os(110)));
+    s.lock().refuse = false;
+    let t = Instant::now();
+    while c.write_stable(&o, &[(0, b"NEWER")]).is_err() { assert!(t.elapsed() < Duration::from_secs(20)); }
+    until("both written", || s.count(op::WRITE) >= n + 2);
+    assert_eq!(s.stable(ino), b"NEWER");
+    c.stop();
+}
+
 #[test]
 fn soft_mounts_give_up() {
     let s = Server::new();
