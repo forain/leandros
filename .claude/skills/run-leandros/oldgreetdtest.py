@@ -41,6 +41,9 @@ user = "leandro"
 # Shell: what follows runs for each session process, as /proc/<pid> in $p.
 EACH = ("for p in /proc/[0-9]*; do [ \"$(tr '\\0' ' ' < $p/cmdline 2>/dev/null | cut -d' ' -f1,2)\" = "
         "'/bin/vttest kbdhold' ] && ")
+# Shell: the pids of what the test started: greetd with its workers, and both sessions.
+OURS = ("for p in /proc/[0-9]*; do echo \"${p#/proc/} $(readlink $p/exe 2>/dev/null) $(tr '\\0' ' ' < $p/cmdline 2>/dev/null)\"; done "
+        f"| /usr/bin/rg -N '^[0-9]+ ({D}/greetd|[^ ]* (/bin/vttest kbdhold|/bin/sleep 86400) )' | cut -d' ' -f1")
 FAILS = []
 
 
@@ -96,9 +99,9 @@ def run():
             return
     for line in CONF.splitlines():
         serial(f"echo '{line}' >> {D}/conf")
-    # As init starts it: outside of any login.
-    serial(f"setsid sh -c 'echo 4294967295 > /proc/self/loginuid; echo $$ > {D}/pid; "
-           f"exec {D}/greetd -s {D}/sock -c {D}/conf' < /dev/null > {D}/log 2>&1 &")
+    # As init starts it: outside of any login. (In parentheses: serial_run appends "; ...", an error after a bare "&".)
+    serial(f"( setsid sh -c 'echo 4294967295 > /proc/self/loginuid; echo $$ > {D}/pid; "
+           f"exec {D}/greetd -s {D}/sock -c {D}/conf' < /dev/null > {D}/log 2>&1 & )")
     s = later(0)
     if not step("session_has_keyboard", works(s), f"{s or serial(f'cat {D}/log')[-300:]}"):
         return
@@ -116,11 +119,19 @@ def run():
     step("session_keeps_keyboard", works(s2), str(s2))
 
 
+def clean_up():
+    """End what the test started, however far it came: greetd first, or it would begin its next session."""
+    out = serial(f"[ -s {D}/pid ] && kill $(cat {D}/pid); for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; l=$({OURS}); "
+                 f"[ -z \"$l\" ] && break; [ $i -gt 2 ] && kill -9 $l; done; echo LEFT $({OURS}) END; rm -rf {D}", 120)
+    m = re.search(r"LEFT ([\d ]*)END", out)
+    step("nothing_left", bool(m) and not m[1].strip(), m[0] if m else out[-200:])
+
+
 def main():
     try:
         run()
     finally:
-        serial(f"[ -s {D}/pid ] && kill $(cat {D}/pid); sleep 1; {EACH}kill -9 ${{p#/proc/}}; done; rm -rf {D}")
+        clean_up()
     print("oldgreetd", "FAIL" if FAILS else "PASS")
     return 1 if FAILS else 0
 
