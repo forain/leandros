@@ -498,7 +498,8 @@ impl NfsFs {
         let set = Self::set_attrs(sa);
         if set == SetAttrs::default() { return self.attr(ino).map(|x| x.0); }
         let _g = if set.size.is_some() { Some(self.gate_of(ino)?) } else { None };
-        // Data first: written afterwards it would undo the times or the size.
+        // Data first: written afterwards it would undo the times or the size. (What a mapping stores from here to the answer can
+        // still be written after the SETATTR, as on Linux.)
         self.flush_inode(ino, None)?;
         let cred = Self::cred(cx);
         let (nfh, open) = self.node(ino.0, |n| {

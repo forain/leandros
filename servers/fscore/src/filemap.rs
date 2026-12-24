@@ -662,8 +662,9 @@ fn write_through(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *con
             Ok(w) => w.min(n),
             Err(e) => return if done > 0 { done as isize } else { neg(e) },
         };
+        if w != 0 { st.update_cached(key, cur, &bounce[..w]); }
+        fm.aops.written_through();
         if w == 0 { break; }
-        st.update_cached(key, cur, &bounce[..w]);
         // A truncate that ran beside this write (a filesystem without an inode lock around both) decides the size: the
         // write's end may lie past it. The filesystem is asked then.
         if !st.note_grown_if(key, cur + w as u64, seq) {
