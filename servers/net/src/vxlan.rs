@@ -109,6 +109,15 @@ pub(crate) fn forget(sid: Sid) {
     if !shared { drop_socket(x.low, x.sock, x.o.port); }
 }
 
+/// Interface `low` goes: no link keeps its socket there.
+pub(crate) fn forget_on(low: Sid) {
+    if !USED.load(Ordering::Acquire) { return; }
+    loop {
+        let Some(sid) = VX.lock().iter().find(|x| x.low == low).map(|x| x.sid) else { return };
+        forget(sid);
+    }
+}
+
 /// What link `sid` was made with.
 pub(crate) fn opts(sid: Sid) -> Option<VxOpts> { VX.lock().iter().find(|x| x.sid == sid).map(|x| x.o) }
 

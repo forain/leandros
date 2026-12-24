@@ -190,7 +190,9 @@ fn new_arm(set: &mut SocketSet<'static>, lid: u32, ep: IpListenEndpoint, fam: Op
     if !set.try_reserve_slot() { return None; }
     let cg = BACKLOGS.lock().get(&lid).map_or(0, |b| b.1);
     if by.is_none() && mm::memcg::room(cg, sock_pages(TCP_RX_BUF + tcp_tx_buf())).is_err() {
-        SHORT.store(cg as u32 | if refused(cg) { UNARMED } else { 0 }, Ordering::Relaxed);
+        let v = cg as u32 | if refused(cg) { UNARMED } else { 0 };
+        // One place for all: a listener without any socket is not forgotten for one that only gets small buffers.
+        let _ = SHORT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| (v & UNARMED != 0 || old & UNARMED == 0).then_some(v));
     }
     let mut socket = new_tcp_socket(set, cap, by.unwrap_or(For::Cgroup(cg)))?;
     socket.set_family(fam);

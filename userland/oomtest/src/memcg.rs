@@ -227,9 +227,14 @@ fn sockets_count() -> Result<(), String> {
         let Ok((mut a, b)) = std::os::unix::net::UnixStream::pair() else { return 5 };
         if a.write_all(&[1u8; 60000]).is_err() || stat(&d, "sock") < 60000 { return 6; }
         drop((a, b));
-        if stat(&d, "sock") != 0 { 7 } else { 0 }
+        if stat(&d, "sock") != 0 { return 7; }
+        // What waits for a closed end goes with it, although the other end stays.
+        let Ok((mut a, b)) = std::os::unix::net::UnixStream::pair() else { return 5 };
+        if a.write_all(&[1u8; 60000]).is_err() { return 6; }
+        drop(b);
+        if stat(&d, "sock") != 0 { 8 } else { 0 }
     }));
-    want(st == 0, || format!("status {st:#x} (1: `sock` is missing or not 0, 2: no socket, 3: UDP buffers are not in it, 4: they stay after close, 5 to 7: the same for a pair of AF_UNIX sockets)"))?;
+    want(st == 0, || format!("status {st:#x} (1: `sock` is missing or not 0, 2: no socket, 3: UDP buffers are not in it, 4: they stay after close, 5 to 7: the same for a pair of AF_UNIX sockets, 8: they stay while the other end is open)"))?;
     put(&g.f("memory.max"), "16M")?;
     let st = reap(g.child(|| { unsafe { crate::alarm(60) }; for _ in 0..400 { if udp_socket() < 0 { return 1; } } 0 }));
     want(signaled(st) == Some(9), || format!("400 sockets under a limit of 16 MiB: status {st:#x}, wanted SIGKILL (0xe: it hung, 0: no limit, 0x100: refused)"))?;
@@ -332,7 +337,8 @@ fn udp_server_at_limit() -> Result<(), String> {
     let g = Cg::new(ROOT, "oomt17")?;
     let d = g.0.clone();
     let st = reap(g.child(|| {
-        for slack in [64 * M, 208 << 10] {
+        // Where the first socket takes all depends on how the buffers are halved: one of these leaves too little for the next.
+        for slack in std::iter::once(64 * M).chain((240 << 10..=640 << 10).step_by(16 << 10)) {
             if !close_in(&d, slack) { return 1; }
             let fd = udp_socket_at([0; 4]);
             if fd < 0 { return 2; }

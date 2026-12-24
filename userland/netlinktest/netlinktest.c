@@ -1549,8 +1549,8 @@ static int vxport_body(void) {
     close(u);
     if (nl_dellink_name(s, "rv0") || (u = udp_on(4789)) < 0) return 9;
     close(u);
-    pid_t p = fork();
-    if (p == 0) {
+    pid_t p[2];
+    for (int k = 0; k < 2; k++) if ((p[k] = fork()) == 0) {
         int t = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
         for (;;) nl_dellink_name(t, "rv0");
     }
@@ -1559,10 +1559,49 @@ static int vxport_body(void) {
         int e = nl_newvxlan(s, "rv0", low, 7, "10.90.0.2");
         if (e && e != ENODEV && e != EEXIST) bad = 10;
     }
-    kill(p, SIGKILL);
-    waitpid(p, NULL, 0);
+    for (int k = 0; k < 2; k++) { kill(p[k], SIGKILL); waitpid(p[k], NULL, 0); }
     if (if_nametoindex("rv0")) nl_dellink_name(s, "rv0");
     if (!bad && (u = udp_on(4789)) < 0) bad = 11;                  /* none of them left its port behind */
+    return bad;
+}
+/* Two delete one link: one of them does it, the other finds none, and a link that is made meanwhile stays. */
+static int twodel_body(void) {
+    if (unshare(CLONE_NEWNET) != 0) return 2;
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), go[2][2], ans[2], bad = 0;
+    pid_t p[2];
+    if (pipe(ans)) return 3;
+    for (int k = 0; k < 2; k++) {
+        if (pipe(go[k])) return 3;
+        if ((p[k] = fork()) == 0) {
+            int t = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+            struct ifinfomsg i; memset(&i, 0, sizeof i);
+            while (read(go[k][0], &i.ifi_index, sizeof i.ifi_index) == sizeof i.ifi_index) {
+                struct nlb m; nl_begin(&m, RTM_DELLINK, 0, &i, sizeof i);
+                int e = nl_do(t, &m);
+                if (write(ans[1], &e, sizeof e) != sizeof e) break;
+            }
+            _exit(0);
+        }
+    }
+    int u = -1;
+    for (int n = 0; n < 200 && !bad; n++) {
+        if (n & 1 ? nl_newlink_kind(s, "td0", "veth", "td1") : nl_newplain(s, "td0", 0, 0)) { bad = 4; break; }
+        int idx[2] = { if_nametoindex("td0"), n & 1 ? if_nametoindex("td1") : if_nametoindex("td0") }, e[2];
+        for (int k = 0; k < 2; k++) if (write(go[k][1], &idx[k], sizeof idx[k]) != sizeof idx[k]) bad = 5;
+        if (nl_newplain(s, "keep", 0, 0) || up_with(s, "keep", "10.89.0.1")) bad = 6;
+        struct pollfd w = { .fd = ans[0], .events = POLLIN };
+        for (int k = 0; k < 2 && !bad; k++) if (poll(&w, 1, 10000) != 1 || read(ans[0], &e[k], sizeof e[k]) != sizeof e[k]) bad = 7;
+        if (!bad && !((e[0] == 0 && e[1] == ENODEV) || (e[0] == ENODEV && e[1] == 0))) bad = 8;
+        if (!bad && (if_nametoindex("td0") || if_nametoindex("td1") || !if_nametoindex("keep"))) bad = 9;
+        /* The new link's stack works. */
+        struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(7096) };
+        inet_pton(AF_INET, "10.89.0.1", &a.sin_addr);
+        struct pollfd q = { .fd = u = socket(AF_INET, SOCK_DGRAM, 0), .events = POLLIN };
+        if (!bad && (bind(u, (void *)&a, sizeof a) || sendto(u, "x", 1, 0, (void *)&a, sizeof a) != 1 || poll(&q, 1, 3000) != 1)) bad = 10;
+        close(u);
+        if (nl_dellink_name(s, "keep") && !bad) bad = 11;
+    }
+    for (int k = 0; k < 2; k++) { kill(p[k], SIGKILL); waitpid(p[k], NULL, 0); }
     return bad;
 }
 /* MACVLAN and VXLAN links on a veth pair. The other end is in the namespace of `p`, a MACVLAN link beside ours in that of `q`. */
@@ -1649,6 +1688,7 @@ static void in_child(int (*body)(void), const char *what) {
 static void over_tests(void) {
     in_child(over_body, "macvlan and vxlan links");
     in_child(vxport_body, "vxlan: its UDP port has one owner");
+    in_child(twodel_body, "a link that two delete goes once");
 }
 /* A tap whose program closes it goes, also while it is moved to another namespace. */
 static int tap_move_body(void) {
