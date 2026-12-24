@@ -182,6 +182,8 @@ pub(super) fn ready(ms: &mut MountState, with_wb: bool) -> Result<bool, ()> {
     ms.dur.lx = None;
     ms.cache.lxcp = false;
     ms.dur.ext_free = count_ext_free(ms);
+    // (/proc/mounts says so from now on)
+    vfs_server::set_mount_fs_opts(ms.port, ",nolxcp");
     Ok(false)
 }
 

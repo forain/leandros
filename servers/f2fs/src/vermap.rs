@@ -64,15 +64,16 @@ struct Map { dev: usize, geo: Geo, bits: Bits }
 static MAPS: spin::Mutex<[Option<Map>; crate::MAX_MOUNTS]> = spin::Mutex::new([const { None }; crate::MAX_MOUNTS]);
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// From now on the tables of `dev` are read as `bits` say.
-pub(crate) fn put(dev: usize, geo: Geo, bits: Bits) {
+/// From now on the tables of `dev` are read as `bits` say. False: no place is free, and the volume must not be read.
+#[must_use]
+pub(crate) fn put(dev: usize, geo: Geo, bits: Bits) -> bool {
     drop_dev(dev);
     let mut m = MAPS.lock();
     // (there are as many places as mounts)
-    if let Some(e) = m.iter_mut().find(|e| e.is_none()) {
-        *e = Some(Map { dev, geo, bits });
-        COUNT.fetch_add(1, Ordering::Release);
-    }
+    let Some(e) = m.iter_mut().find(|e| e.is_none()) else { return false };
+    *e = Some(Map { dev, geo, bits });
+    COUNT.fetch_add(1, Ordering::Release);
+    true
 }
 
 /// `dev` uses copy 0 throughout again.

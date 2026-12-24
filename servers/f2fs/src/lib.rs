@@ -9279,7 +9279,12 @@ pub fn mount_shared(dev_idx: usize, mount_point: &'static str, ns_mp: &[u8], fl:
     if data.split(',').any(|o| o == "fscore=0" || o == "fscore=1") {
         dbg_str("[f2fs] mount option fscore=0|1 ignored: f2fs is always served by fscore\n");
     }
-    mount_dev(dev_idx, mount_point, 0, fl, lxcp_wanted(data), Some(ns_mp))
+    let r = mount_dev(dev_idx, mount_point, 0, fl, lxcp_wanted(data), Some(ns_mp));
+    if matches!(r, MountRes::Attached) && data.split(',').any(|o| o == "lxcp" || o == "nolxcp")
+        && lock_dev(dev_idx).is_some_and(|ms| ms.dur.lx.is_some() != lxcp_wanted(data)) {
+        dbg_str("[F2FS] lxcp/nolxcp ignored: the volume is mounted already, and keeps the form it has\n");
+    }
+    r
 }
 
 fn mount_dev(dev_idx: usize, mount_point: &'static str, owner_pid: u32, fl: vfs_server::MountFlags, lx: bool, share: Option<&[u8]>) -> MountRes {
@@ -9785,11 +9790,11 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             Some((lxcp::LxCp::new(geo, live, base)?, map))
         })();
         let Some((state, map)) = state else { *shared_out = Some(MountRes::Failed(-12)); return None; };
-        vermap::put(dev_idx, geo, map);
+        if !vermap::put(dev_idx, geo, map) { *shared_out = Some(MountRes::Failed(-12)); return None; }
         lx_state = Some(state);
         dbg_str("[F2FS] "); dbg_str(virtio_blk::dev_path(dev_idx)); dbg_str(": checkpoints in Linux's form (lxcp)\n");
     } else if let (true, Some(b)) = (own_lx.is_some(), bits) {
-        vermap::put(dev_idx, geo, b);
+        if !vermap::put(dev_idx, geo, b) { *shared_out = Some(MountRes::Failed(-12)); return None; }
         if !read_only && !tables_to_copy0(dev_idx) {
             mount_lost(dev_idx, "a block of the volume's tables", LOST_RO);
             *again = true;
@@ -10003,7 +10008,10 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     vfs_server::register_mount(slot, mount_point, port, device_str, "f2fs", vfs_server::MountFlags { rdonly: read_only, ..fl });
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, &F2FS_FAST); }
     ownerfix::at_mount(port);
-    if let Some(mut ms) = lock_vol(port) { ms.mounting = false; }
+    if let Some(mut ms) = lock_vol(port) {
+        ms.mounting = false;
+        if want_lx { vfs_server::set_mount_fs_opts(port, if ms.dur.lx.is_some() { ",lxcp" } else { ",nolxcp" }); }
+    }
 
     Some(port)
 }
