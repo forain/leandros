@@ -374,7 +374,9 @@ def _main(argv):
                     fails.append(f"refuse: not refused: {ol[-300:]!r}")
                 o = run("mount -o remount,rw,f2fs_owner=repair /mnt/ck; echo RC_A=$?; "
                         "mount -o remount,rw,f2fs_owner=fix /mnt/ck; echo RC_B=$?", 120).replace("\r", "")
-                ok = "RC_A=1" in o and "RC_B=1" in o
+                # mount(8) ends with 32 when the mount fails; the texts tell the refused repair (EUCLEAN) from the unknown value (EINVAL).
+                a, _, b = o.partition("RC_A=32")
+                ok = "the file system is damaged" in a and "bad option" in b and "RC_B=32" in b
                 print(f"refuse: the remount options report the refusal: {'PASS' if ok else 'FAIL ' + o[-200:]!r}", flush=True)
                 if not ok:
                     fails.append(f"refuse: remount rc: {o[-200:]!r}")

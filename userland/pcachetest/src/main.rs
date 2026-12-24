@@ -1289,7 +1289,7 @@ unsafe fn hot_writers(m: *mut u8, pages: usize) -> [i32; 2] {
 }
 
 /// `pcachetest mmaphot <path> <secs>`: the pages of `path` stay dirty through a mapping for that long (crash-test helper:
-/// a remount read-only meanwhile must fail, not lose them).
+/// a remount read-only meanwhile must fail, not lose them). Says how many of the writers a SIGBUS ended: a forced remount.
 unsafe fn hot_helper(argc: i32, argv: *const *const u8) -> i32 {
     if argc < 4 { say(b"usage: pcachetest mmaphot <path> <secs>\n"); return 2; }
     const N: usize = 200;
@@ -1303,8 +1303,14 @@ unsafe fn hot_helper(argc: i32, argv: *const *const u8) -> i32 {
     let w = hot_writers(m, N);
     say(b"MMAPHOT_READY\n");
     msleep(secs * 1000);
-    for w in w { syscall2(nr::KILL, w as usize, 9); let mut st = 0i32; wait4(w, &mut st, 0, core::ptr::null_mut()); }
-    say(b"MMAPHOT_DONE\n");
+    let mut bus = 0;
+    for w in w {
+        syscall2(nr::KILL, w as usize, 9);
+        let mut st = 0i32;
+        wait4(w, &mut st, 0, core::ptr::null_mut());
+        if st & 0x7f == 7 { bus += 1; }
+    }
+    say(b"MMAPHOT_SIGBUS "); say_num(bus); say(b"\nMMAPHOT_DONE\n");
     0
 }
 
