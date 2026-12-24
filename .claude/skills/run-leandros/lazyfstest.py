@@ -32,6 +32,8 @@ def main():
     env = dict(os.environ)
     env["LEANDROS_QEMU_EXTRA"] = f"-drive if=none,id=lz0,format=raw,file={img} -device virtio-blk-pci,drive=lz0{legacy}"
     dev = "vd" + chr(ord("a") + BASE_DISKS)
+    # The last holder ends; then the unmount writes for as long as the host's disk needs (40 s once).
+    GONE = f"kill $HK; /bin/fsmodhold free /dev/{dev}"
     fails = []
 
     def check(name, cond, detail=""):
@@ -62,9 +64,9 @@ def main():
                   "M_RC=0" in o and "READY" in o and re.search(r"UL_RC=0\s*\n0\s*\n0\s*\nUL_END", o) is not None, o.strip()[-200:])
             o = run(f"kill -USR1 $HK; sleep 2; cat /tmp/h-{kind}; echo LZ_END")
             check(f"f2fs {kind}: holder still reads / touches after umount -l", "READ n=64 errno=0" in o or "TOUCH ok" in o, o.strip()[-260:])
-            o = run(f"kill $HK; sleep 2; mkdir -p /mnt/lz; mount -t f2fs /dev/{dev} /mnt/lz; echo RM_RC=$?; cat /mnt/lz/small; umount /mnt/lz; echo RM_UM=$?; echo RM_END")
+            o = run(f"{GONE}; mkdir -p /mnt/lz; mount -t f2fs /dev/{dev} /mnt/lz; echo RM_RC=$?; cat /mnt/lz/small; umount /mnt/lz; echo RM_UM=$?; echo RM_END", 360)
             check(f"f2fs {kind} holder gone: the volume was torn down, remount works, data intact, plain umount works",
-                  "RM_RC=0" in o and "data" in o and "RM_UM=0" in o, o.strip()[-200:])
+                  "FREE after" in o and "RM_RC=0" in o and "data" in o and "RM_UM=0" in o, o.strip()[-300:])
         # --- one device, one instance (Linux get_tree_bdev): a second mount of a mounted device shares it; a lazily detached one is EBUSY ---
         o = run(f"mount -t f2fs /dev/{dev} /mnt/lz; echo A_RC=$?; mkdir -p /mnt/lz2; echo viaA > /mnt/lz/dbl; "
                 f"mount -t f2fs /dev/{dev} /mnt/lz2; echo B_RC=$?; grep -c ' /mnt/lz2 ' /proc/mounts; cat /mnt/lz2/dbl; echo DB_END")
@@ -75,8 +77,8 @@ def main():
                 f"mount -t f2fs /dev/{dev} /mnt/lz2; echo C_RC=$?; grep -c ' /mnt/lz2 ' /proc/mounts; echo DD_END")
         check("f2fs: a new mount of the device is EBUSY while the lazily detached volume is alive",
               re.search(r"UL_RC=0[\s\S]*C_RC=[1-9]\d*\s*\n0\s*\nDD_END", o) is not None, o.strip()[-200:])
-        o = run(f"kill $HK; sleep 2; mount -t f2fs /dev/{dev} /mnt/lz; echo D_RC=$?; cat /mnt/lz/dbl; sync; umount /mnt/lz; echo D_UM=$?; echo DE_END")
-        check("f2fs: after the holder is gone the device mounts again, data written before is intact", "D_RC=0" in o and "viaA" in o and "D_UM=0" in o, o.strip()[-200:])
+        o = run(f"{GONE}; mount -t f2fs /dev/{dev} /mnt/lz; echo D_RC=$?; cat /mnt/lz/dbl; sync; umount /mnt/lz; echo D_UM=$?; echo DE_END", 360)
+        check("f2fs: after the holder is gone the device mounts again, data written before is intact", "FREE after" in o and "D_RC=0" in o and "viaA" in o and "D_UM=0" in o, o.strip()[-300:])
         # --- race: umount -l (file kept busy) against repeated mounts of the same device, 2 rounds of ~5 s ---
         for rnd in (1, 2):
             o = run(f"mount -t f2fs /dev/{dev} /mnt/lz; echo R_M=$?; echo race{rnd} > /mnt/lz/race{rnd}; rm -f /tmp/race.end; "
@@ -92,10 +94,10 @@ def main():
             m = re.search(r"R_M=0[\s\S]*R_UL=0[\s\S]*OKS=(\d+)\s*\nFAILS=(\d+)\s*\nBADS=(\d+)[\s\S]*RACE_DONE", o)
             check(f"f2fs race {rnd}: umount -l vs repeated mounts: mounts succeed (shared) until the detach, then all fail (EBUSY)",
                   m is not None and int(m.group(3)) == 0 and int(m.group(1)) > 0 and int(m.group(2)) > 0, o.strip()[-600:])
-            o = run(f"kill $HK; sleep 3; umount -l /mnt/lz2 2>/dev/null; sleep 1; mount -t f2fs /dev/{dev} /mnt/lz; echo RM_RC=$?; cat /mnt/lz/race{rnd}; "
-                    "ls /mnt/lz | wc -l; umount /mnt/lz; echo RM_UM=$?; echo RM_END")
+            o = run(f"umount -l /mnt/lz2 2>/dev/null; {GONE}; mount -t f2fs /dev/{dev} /mnt/lz; echo RM_RC=$?; cat /mnt/lz/race{rnd}; "
+                    "ls /mnt/lz | wc -l; umount /mnt/lz; echo RM_UM=$?; echo RM_END", 360)
             check(f"f2fs race {rnd}: detached instance finalized after the file closed; device mounts cleanly, data intact, plain umount works",
-                  "RM_RC=0" in o and f"race{rnd}" in o and "RM_UM=0" in o, o.strip()[-200:])
+                  "FREE after" in o and "RM_RC=0" in o and f"race{rnd}" in o and "RM_UM=0" in o, o.strip()[-300:])
         # --- overlay on tmpfs layers ---
         setup = ("mkdir -p /tmp/ov/l /tmp/ov/u /tmp/ov/w /tmp/ov/m; head -c 2097152 /dev/zero > /tmp/ov/l/big; "
                  "echo lower > /tmp/ov/l/small; ")

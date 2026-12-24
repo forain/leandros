@@ -4,7 +4,8 @@
 Phase 1 (unplug): two 32 MiB sticks with distinct random contents on a
 second qemu-xhci (root stays on virtio). A loop of reads runs on stick A;
 QMP `device_del` removes A while a read is in flight. Expected:
-  - the reader fails (non-zero exit) within UNPLUG_EIO_S seconds,
+  - the reader fails (non-zero exit) within UNPLUG_EIO_S seconds of the guest's
+    clock, plus the time one read of the root disk took meanwhile,
   - A's /dev node disappears, the shell keeps answering (echo round trip),
   - stick B still reads correctly (the xHCI and the other port are fine),
   - after `blockdev-add` + `device_add` of the same image, a /dev/sd* node
@@ -25,6 +26,8 @@ DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 CASES = ["unplug", "notready", "leak", "fastreplug", "hub", "hid", "emptyhot", "readers", "sysfsinput"]
 MIB = 1024 * 1024
 UNPLUG_EIO_S = 6.0
+STALL_MAX_S = 30.0         # so much of a stall of the host's disk is allowed for on top of it
+ROOT_DISK = "/dev/vdb"
 REPLUG_S = 20.0
 MAX_RTT = 3.0
 
@@ -85,6 +88,23 @@ def rtt_ok():
     return "PONG" in out and dt <= MAX_RTT, dt
 
 
+def guest_clock():
+    """Guest uptime minus the host's time.time(), or None. The guest reads its clock before the answer is here, so every sample is
+    too small and the largest is the best."""
+    best = None
+    for _ in range(3):
+        m = re.search(r"^(\d+\.\d+) \d+\.\d+\s*$", sh("cat /proc/uptime", 20), re.M)
+        d = float(m.group(1)) - time.time() if m else None
+        if d is not None and (best is None or d > best): best = d
+    return best
+
+
+def stall(yard, begin, end):
+    """The longest of the reads "<from> <to>" in `yard`, counting only what lies between `begin` and `end`."""
+    reads = re.findall(r"^(\d+\.\d+) (\d+\.\d+)\s*$", yard, re.M)
+    return max([0.0] + [min(float(b), end) - max(float(a), begin) for a, b in reads])
+
+
 def phase_unplug(arch, run_id, env):
     ok = True
     ia, ib = (os.path.join(REPO, f"usbunplug-{x}-{run_id}.img") for x in "ab")
@@ -106,20 +126,32 @@ def phase_unplug(arch, run_id, env):
         if not na or not nb:
             print("FAIL: sticks not both readable at boot"); return False
         sh(f"sh -c 'rm -f /tmp/src; while :; do dd if={na} of=/dev/null bs=64k 2>/tmp/sd.err || "
-           f"{{ echo SRC=$? > /tmp/src; break; }}; done' </dev/null >/dev/null 2>&1 & true", 20)
+           f"{{ S=$?; read U R < /proc/uptime; echo SRC=$S AT=$U > /tmp/src; break; }}; done' </dev/null >/dev/null 2>&1 & true", 20)
+        # Meanwhile, how long does one read of the root disk take (4 KiB, each time a place not read before)?
+        sh("rm -f /tmp/yard.end; sh -c 'N=1; while [ ! -e /tmp/src ]; do read A R < /proc/uptime; "
+           f"dd if={ROOT_DISK} of=/dev/null bs=4k count=1 skip=$((N * 997)) 2>/dev/null && {{ read B R < /proc/uptime; echo $A $B; }}; "
+           "N=$((N + 1)); sleep 0.2; done > /tmp/yard; echo end > /tmp/yard.end' </dev/null >/dev/null 2>&1 & true", 20)
         time.sleep(2)
+        ahead = guest_clock()
         t_del = time.time()
         rc, out = drv("qmp", "device_del", json.dumps({"id": "usba"}), timeout=60)
         print(f"device_del rc={rc} {out.strip()[-120:]}")
         src = None
         while time.time() - t_del < 60:
-            m = re.search(r"SRC=(\d+)", sh("cat /tmp/src 2>/dev/null", 20))
+            m = re.search(r"SRC=(\d+) AT=([\d.]+)", sh("cat /tmp/src 2>/dev/null", 20))
             if m: src = int(m.group(1)); break
             time.sleep(0.5)
-        dt = time.time() - t_del
-        print(f"in-flight reader ended: rc={src} after {dt:.1f} s")
-        if src is None or src == 0 or dt > UNPLUG_EIO_S:
-            ok = False; print(f"FAIL: reader did not fail with an error within {UNPLUG_EIO_S} s")
+        # By the guest's clock: a host with a busy disk delays each of the commands that look. What it did to the guest's own
+        # disk in that time, the reader's program may have met too, and is added to the limit; the stick has no part in it.
+        dt, slow = time.time() - t_del, 0.0
+        if m and ahead is not None:
+            begin, end = t_del + ahead, float(m.group(2))
+            yard = sh("I=0; while [ ! -e /tmp/yard.end ] && [ $I -lt 60 ]; do sleep 0.5; I=$((I + 1)); done; cat /tmp/yard", 90)
+            dt, slow = end - begin, stall(yard, begin, end)
+        limit = UNPLUG_EIO_S + min(slow, STALL_MAX_S)
+        print(f"in-flight reader ended: rc={src} after {dt:.1f} s (slowest read of the root disk meanwhile {slow:.1f} s, limit {limit:.1f} s)")
+        if src is None or src == 0 or dt > limit:
+            ok = False; print(f"FAIL: reader did not fail with an error within {limit:.1f} s")
         good, rtt = rtt_ok()
         print(f"shell round trip after unplug: {rtt:.1f} s")
         if not good: ok = False; print("FAIL: shell unresponsive after unplug")
