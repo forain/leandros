@@ -6649,7 +6649,6 @@ pub fn exec_kept_swap(which: usize, mut k: Option<TaskKept>) -> Option<TaskKept>
     k
 }
 
-#[derive(Clone)]
 struct ExeRec {
     /// The path it was run by.
     path: alloc::boxed::Box<[u8]>,
@@ -6662,18 +6661,20 @@ struct ExeRec {
     /// Only for its clones and its drop: the hold on the file.
     _text: Option<ExeText>,
 }
-struct ExePaths { map: alloc::collections::BTreeMap<Pid, ExeRec> }
+/// Per-process facts by tgid or tid, behind a spin lock each.
+type ByPid<V> = mm::hmap::HMap<Pid, V, 256>;
+struct ExePaths { map: ByPid<ExeRec> }
 impl ExePaths {
     #[inline]
     fn get(&self, tgid: Pid) -> Option<&[u8]> {
         if tgid == 0 { return None; }
-        self.map.get(&tgid).map(|b| &b.path[..])
+        self.map.get(tgid).map(|b| &b.path[..])
     }
 }
 /// Diagnostics read this with `try_lock` from IRQ context. Path buffers are
 /// built before the lock is taken and replaced or removed ones are freed
-/// after it is dropped; the only allocation under it is a map node.
-static EXE_PATHS: Mutex<ExePaths> = Mutex::new(ExePaths { map: alloc::collections::BTreeMap::new() });
+/// after it is dropped; nothing is allocated under it.
+static EXE_PATHS: Mutex<ExePaths> = Mutex::new(ExePaths { map: ByPid::new() });
 
 /// Record `tgid`'s executable path (bytes truncated to EXE_PATH_MAX). Replaces
 /// any existing entry for the tgid.
@@ -6688,10 +6689,10 @@ fn set_exe_path_as(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>, id: Option<(u64
     bump_exec_seq(tgid);
     clear_comm(tgid); // exec resets the thread name to the new image's basename
     let n = bytes.len().min(EXE_PATH_MAX);
-    let path: alloc::boxed::Box<[u8]> = bytes[..n].into();
+    let mut rec = mm::hmap::Node::new(tgid, ExeRec { path: bytes[..n].into(), now: None, mnt, id, _text: None });
     // Last, so that nothing sleeps while only this frame has it.
-    let text = if exec { RUN_QUEUE.lock().find_pid_mut(current_pid()).and_then(|t| t.exec_text[EXEC_PROGRAM].take()) } else { None };
-    let old = EXE_PATHS.lock().map.insert(tgid, ExeRec { path, now: None, mnt, id, _text: text });
+    rec.val._text = if exec { RUN_QUEUE.lock().find_pid_mut(current_pid()).and_then(|t| t.exec_text[EXEC_PROGRAM].take()) } else { None };
+    let old = EXE_PATHS.lock().map.insert(rec);
     drop(old);
 }
 
@@ -6700,7 +6701,7 @@ fn set_exe_path_as(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>, id: Option<(u64
 /// same program, whatever the process executes meanwhile.
 pub fn exe_path_of(tgid: Pid, out: &mut [u8]) -> Option<(usize, Option<ExeMnt>, Option<(u64, u64)>, bool)> {
     let t = EXE_PATHS.lock();
-    let e = t.map.get(&tgid).filter(|_| tgid != 0)?;
+    let e = t.map.get(tgid).filter(|_| tgid != 0)?;
     let p = e.now.as_ref().unwrap_or(&e.path);
     let n = p.len().min(out.len());
     out[..n].copy_from_slice(&p[..n]);
@@ -6719,8 +6720,11 @@ pub fn exe_moved(old: &[u8], new: Option<&[u8]>, exchange: bool) {
             _ => None,
         }
     }
+    fn both<'a>(p: &'a [u8], old: &'a [u8], new: Option<&'a [u8]>, exchange: bool) -> Option<(&'a [u8], &'a [u8])> {
+        to(p, old, new).or_else(|| if exchange { to(p, new?, Some(old)) } else { None })
+    }
     let find = |p: &'_ [u8], out: &mut alloc::vec::Vec<u8>| -> Option<usize> {
-        let (a, b) = to(p, old, new).or_else(|| if exchange { to(p, new?, Some(old)) } else { None })?;
+        let (a, b) = both(p, old, new, exchange)?;
         let n = (a.len() + b.len()).min(EXE_PATH_MAX);
         if out.capacity() >= n { out.clear(); out.extend(a.iter().chain(b).take(n)); }
         Some(n)
@@ -6730,12 +6734,17 @@ pub fn exe_moved(old: &[u8], new: Option<&[u8]>, exchange: bool) {
     loop {
         // Memory is taken and given back with the table unlocked.
         let mut spent = None;
-        let hit = EXE_PATHS.lock().map.range_mut(from..).find_map(|(&g, e)| {
-            let n = find(e.now.as_ref().unwrap_or(&e.path), &mut room)?;
-            if room.capacity() != n || n == 0 { return Some((g, n, false)); }
-            spent = e.now.replace(core::mem::take(&mut room).into_boxed_slice());
-            Some((g, n, true))
-        });
+        let hit = {
+            let mut t = EXE_PATHS.lock();
+            let next = t.map.iter().filter(|(g, e)| *g >= from && both(e.now.as_ref().unwrap_or(&e.path), old, new, exchange).is_some()).map(|e| e.0).min();
+            next.and_then(|g| {
+                let e = t.map.get_mut(g)?;
+                let n = find(e.now.as_ref().unwrap_or(&e.path), &mut room)?;
+                if room.capacity() != n || n == 0 { return Some((g, n, false)); }
+                spent = e.now.replace(core::mem::take(&mut room).into_boxed_slice());
+                Some((g, n, true))
+            })
+        };
         drop(spent);
         match hit {
             None => return,
@@ -6825,8 +6834,7 @@ pub fn task_brief(pid: Pid) -> Option<TaskBrief> {
 // A tid-keyed side table of explicitly set names (15 bytes + length). Unset
 // means "basename of the thread group's executable", the Linux default after
 // exec. Cleared on exec (`set_exe_path`) and task exit.
-static COMMS: Mutex<alloc::collections::BTreeMap<Pid, ([u8; 15], u8)>> =
-    Mutex::new(alloc::collections::BTreeMap::new());
+static COMMS: Mutex<ByPid<([u8; 15], u8)>> = Mutex::new(ByPid::new());
 
 /// Set thread `tid`'s name (truncated to 15 bytes, stops at NUL).
 pub fn set_comm(tid: Pid, name: &[u8]) {
@@ -6834,11 +6842,11 @@ pub fn set_comm(tid: Pid, name: &[u8]) {
     let n = name.len().min(15);
     let mut b = [0u8; 15];
     b[..n].copy_from_slice(&name[..n]);
-    COMMS.lock().insert(tid, (b, n as u8));
+    mm::hmap::put(&COMMS, tid, (b, n as u8));
 }
 
 pub fn clear_comm(tid: Pid) {
-    COMMS.lock().remove(&tid);
+    COMMS.lock().remove(tid);
 }
 
 /// Test knob `mm.pagein_eio=<comm>`: every file page-in of a thread named
@@ -6936,7 +6944,7 @@ pub fn log_user_fault_kill(addr: usize, pc: usize) {
 
 /// Thread `tid`'s name into `out` (<= 15 bytes); returns the length.
 pub fn comm_of(tid: Pid, out: &mut [u8; 15]) -> usize {
-    let set = COMMS.lock().get(&tid).copied();
+    let set = COMMS.lock().get(tid).copied();
     if let Some((b, n)) = set {
         *out = b;
         return n as usize;
@@ -6978,7 +6986,7 @@ fn ended_comm(tid: Pid) -> Option<Comm> {
 /// A leader that never ran `exit` itself is gone: drop its names ([`clear_exe_path`]) but keep the last one for `/proc` in its
 /// exit record. No locks held.
 fn end_names(tgid: Pid) {
-    if EXE_PATHS.lock().map.contains_key(&tgid) {
+    if EXE_PATHS.lock().map.contains(tgid) {
         let mut b = [0u8; 15];
         let n = comm_of(tgid, &mut b) as u8;
         let _rq = RUN_QUEUE.lock(); // before EXIT_LOG
@@ -6996,12 +7004,11 @@ fn end_names(tgid: Pid) {
 // fork, cleared at leader exit, replaced by the next exec.
 #[derive(Clone, Copy)]
 pub struct ArgArea { pub arg_start: usize, pub arg_end: usize, pub env_start: usize, pub env_end: usize }
-static ARG_AREAS: Mutex<alloc::collections::BTreeMap<Pid, ArgArea>> =
-    Mutex::new(alloc::collections::BTreeMap::new());
+static ARG_AREAS: Mutex<ByPid<ArgArea>> = Mutex::new(ByPid::new());
 
 pub fn set_arg_area(tgid: Pid, a: ArgArea) {
     if tgid == 0 { return; }
-    ARG_AREAS.lock().insert(tgid, a);
+    mm::hmap::put(&ARG_AREAS, tgid, a);
 }
 
 /// Read `pid`'s argv (or, with `environ`, envp) strings as procfs shows them.
@@ -7015,7 +7022,7 @@ pub fn set_arg_area(tgid: Pid, a: ArgArea) {
 /// area (the boot-loaded PID 1 never exec'd).
 pub fn read_proc_args(pid: Pid, environ: bool, off: usize, out: &mut alloc::vec::Vec<u8>) -> Option<Option<bool>> {
     out.clear();
-    let area = ARG_AREAS.lock().get(&tgid_of(pid)).copied();
+    let area = ARG_AREAS.lock().get(tgid_of(pid)).copied();
     let area = match area {
         Some(a) => a,
         None => return if is_kernel_task(pid) || proc_stat_of(pid).is_none() { None } else { Some(None) },
@@ -7070,7 +7077,7 @@ pub fn set_mm_arg_field(field: MmArgField, addr: usize) -> isize {
     if !caps::host_capable(caps::CAP_SYS_RESOURCE) { return -1; } // EPERM
     if addr >= TASK_SIZE || addr < MMAP_MIN_ADDR { return -22; }
     let tgid = current_tgid();
-    let mut a = ARG_AREAS.lock().get(&tgid).copied()
+    let mut a = ARG_AREAS.lock().get(tgid).copied()
         .unwrap_or(ArgArea { arg_start: 0, arg_end: 0, env_start: 0, env_end: 0 });
     match field {
         MmArgField::ArgStart => a.arg_start = addr,
@@ -7083,7 +7090,7 @@ pub fn set_mm_arg_field(field: MmArgField, addr: usize) -> isize {
         as_.regions.iter().filter_map(|r| r.as_ref()).any(|r| r.end > addr)
     }).unwrap_or(false);
     if !mapped { return -14; } // EFAULT
-    ARG_AREAS.lock().insert(tgid, a);
+    mm::hmap::put(&ARG_AREAS, tgid, a);
     0
 }
 
@@ -7091,27 +7098,31 @@ pub fn set_mm_arg_field(field: MmArgField, addr: usize) -> isize {
 /// keep it with their open-time permission decision, so a read after the target exec'd (its mm was replaced) sees nothing.
 /// Heap map keyed by tgid like `EXE_PATHS`; never read under another lock.
 /// The flag: an execve is changing what the process is, see [`exec_change_begin`].
-static EXEC_SEQ: Mutex<alloc::collections::BTreeMap<Pid, (u32, bool)>> = Mutex::new(alloc::collections::BTreeMap::new());
+static EXEC_SEQ: Mutex<ByPid<(u32, bool)>> = Mutex::new(ByPid::new());
 static EXEC_CTR: AtomicU32 = AtomicU32::new(0);
 /// Those who wait in [`exec_seq_settled`].
 static EXEC_WQ: ksync::KWaitQueue = ksync::KWaitQueue::new();
 fn next_exec_seq() -> u32 { EXEC_CTR.fetch_add(1, Ordering::Relaxed).wrapping_add(1) }
-pub fn bump_exec_seq(tgid: Pid) { let v = next_exec_seq(); EXEC_SEQ.lock().entry(tgid).or_insert((v, false)).0 = v; }
+pub fn bump_exec_seq(tgid: Pid) {
+    let v = next_exec_seq();
+    let new = match EXEC_SEQ.lock().get_mut(tgid) { Some(e) => { e.0 = v; false } None => true };
+    if new { mm::hmap::put(&EXEC_SEQ, tgid, (v, false)); }
+}
 /// From here to the switch to the new address space the parts of `tgid` belong to two images: its ids and the dumpable flag are
 /// the new ones, its program and memory not yet. A question for the rights to look into it waits (Linux holds exec_update_lock).
 /// Nothing in between may fail, or wait for another process.
-pub fn exec_change_begin(tgid: Pid) { let v = next_exec_seq(); EXEC_SEQ.lock().insert(tgid, (v, true)); }
+pub fn exec_change_begin(tgid: Pid) { let v = next_exec_seq(); mm::hmap::put(&EXEC_SEQ, tgid, (v, true)); }
 fn exec_change_end(tgid: Pid) {
     let v = next_exec_seq();
-    EXEC_SEQ.lock().insert(tgid, (v, false));
+    mm::hmap::put(&EXEC_SEQ, tgid, (v, false));
     EXEC_WQ.wake_all();
 }
 /// The exec generation of group `tgid` (0 = none recorded).
-pub fn exec_seq(tgid: Pid) -> u32 { EXEC_SEQ.lock().get(&tgid).map_or(0, |e| e.0) }
+pub fn exec_seq(tgid: Pid) -> u32 { EXEC_SEQ.lock().get(tgid).map_or(0, |e| e.0) }
 /// The generation to take before a check of the rights to look into `tgid`: never one of the middle of an execve, whose end is
 /// waited for. None when the caller is being killed, or after two seconds.
 pub fn exec_seq_settled(tgid: Pid) -> Option<u32> {
-    let look = || match EXEC_SEQ.lock().get(&tgid) { Some(&(_, true)) => None, Some(&(v, false)) => Some(v), None => Some(0) };
+    let look = || match EXEC_SEQ.lock().get(tgid) { Some(&(_, true)) => None, Some(&(v, false)) => Some(v), None => Some(0) };
     let mut r = look();
     if r.is_none() {
         EXEC_WQ.wait_event_killable_deadline(|| { r = look(); r.is_some() }, monotonic_ns().saturating_add(2_000_000_000));
@@ -7136,9 +7147,9 @@ pub fn of_one_image<T>(tid: Pid, check: impl Fn() -> isize, mut read: impl FnMut
 /// Release `tgid`'s executable-path slot (process leader exit).
 pub fn clear_exe_path(tgid: Pid) {
     if tgid == 0 { return; }
-    EXEC_SEQ.lock().remove(&tgid);
-    ARG_AREAS.lock().remove(&tgid);
-    let old = EXE_PATHS.lock().map.remove(&tgid);
+    EXEC_SEQ.lock().remove(tgid);
+    ARG_AREAS.lock().remove(tgid);
+    let old = EXE_PATHS.lock().map.take(tgid);
     drop(old); // freed outside the lock
 }
 
@@ -7146,16 +7157,36 @@ pub fn clear_exe_path(tgid: Pid) {
 pub fn inherit_exe_path(parent_tgid: Pid, child_tgid: Pid) {
     if child_tgid == 0 { return; }
     bump_exec_seq(child_tgid);
-    let c = COMMS.lock().get(&parent_tgid).copied();
-    if let Some(c) = c { COMMS.lock().insert(child_tgid, c); }
-    let a = ARG_AREAS.lock().get(&parent_tgid).copied();
-    if let Some(a) = a { ARG_AREAS.lock().insert(child_tgid, a); }
-    // Copied on the heap: a PATH_MAX buffer is too much for a kernel stack.
-    let path = EXE_PATHS.lock().map.get(&parent_tgid).cloned();
-    if let Some(path) = path {
-        let old = EXE_PATHS.lock().map.insert(child_tgid, path);
-        drop(old);
-    }
+    let c = COMMS.lock().get(parent_tgid).copied();
+    if let Some(c) = c { mm::hmap::put(&COMMS, child_tgid, c); }
+    let a = ARG_AREAS.lock().get(parent_tgid).copied();
+    if let Some(a) = a { mm::hmap::put(&ARG_AREAS, child_tgid, a); }
+    // Copied on the heap: a PATH_MAX buffer is too much for a kernel stack. The memory is taken without the lock, and again
+    // when the name has grown meanwhile.
+    let (mut path, mut now) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
+    let (mnt, id, moved) = loop {
+        let (a, b) = {
+            let t = EXE_PATHS.lock();
+            let Some(e) = t.map.get(parent_tgid) else { return };
+            let (a, b) = (e.path.len(), e.now.as_ref().map_or(0, |n| n.len()));
+            if path.capacity() >= a && now.capacity() >= b {
+                path.extend_from_slice(&e.path);
+                if let Some(n) = &e.now { now.extend_from_slice(n); }
+                break (e.mnt, e.id, e.now.is_some());
+            }
+            (a, b)
+        };
+        path = alloc::vec::Vec::with_capacity(a); // bounded: EXE_PATH_MAX
+        now = alloc::vec::Vec::with_capacity(b); // bounded: EXE_PATH_MAX
+    };
+    let mut n = mm::hmap::Node::new(child_tgid, ExeRec { path: path.into_boxed_slice(), now: moved.then(|| now.into_boxed_slice()), mnt, id, _text: None });
+    // Last, so that nothing sleeps while only this frame has it.
+    let old = {
+        let mut t = EXE_PATHS.lock();
+        n.val._text = t.map.get(parent_tgid).and_then(|e| e._text.clone());
+        t.map.insert(n)
+    };
+    drop(old);
 }
 
 pub fn umask(mask: u32) -> u32 {
