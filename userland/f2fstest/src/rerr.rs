@@ -23,18 +23,20 @@
 //! `rerrcheck DIR`: the files of `rerrrecs` are there.
 
 use leandros_libc::*;
-use leandros_libc::syscall::{syscall2, syscall4, syscall5};
+use leandros_libc::syscall::{syscall2, syscall3, syscall4, syscall5};
 use crate::churn::{out, out_dec};
 
 #[cfg(target_arch = "aarch64")]
 mod nr {
     pub const PREAD: usize = 67; pub const PWRITE: usize = 68; pub const FTRUNCATE: usize = 46; pub const FALLOCATE: usize = 47;
     pub const MOUNT: usize = 40; pub const UMOUNT2: usize = 39; pub const FSETXATTR: usize = 7; pub const LINKAT: usize = 37; pub const SYNCFS: usize = 267; pub const FSYNC: usize = 82;
+    pub const SETAFF: usize = 122; pub const GETAFF: usize = 123;
 }
 #[cfg(target_arch = "x86_64")]
 mod nr {
     pub const PREAD: usize = 17; pub const PWRITE: usize = 18; pub const FTRUNCATE: usize = 77; pub const FALLOCATE: usize = 285;
     pub const MOUNT: usize = 165; pub const UMOUNT2: usize = 166; pub const FSETXATTR: usize = 190; pub const LINKAT: usize = 265; pub const SYNCFS: usize = 306; pub const FSYNC: usize = 74;
+    pub const SETAFF: usize = 203; pub const GETAFF: usize = 204;
 }
 
 const EIO: isize = -5;
@@ -289,6 +291,17 @@ unsafe fn remnt(mp: &P, fl: usize) -> isize {
 }
 unsafe fn ms() -> i64 { let mut t = timespec { tv_sec: 0, tv_nsec: 0 }; clock_gettime(1, &mut t); t.tv_sec as i64 * 1000 + t.tv_nsec as i64 / 1_000_000 }
 
+/// The CPUs this task may use, as a mask of the first 64.
+unsafe fn cpus() -> u64 {
+    let mut m = [0u64; 16];
+    if syscall3(nr::GETAFF, 0, 128, m.as_mut_ptr() as usize) < 0 { 0 } else { m[0] }
+}
+unsafe fn run_on(cpus: u64) -> bool {
+    let mut m = [0u64; 16];
+    m[0] = cpus;
+    syscall3(nr::SETAFF, 0, 128, m.as_ptr() as usize) == 0
+}
+
 #[repr(align(4096))]
 struct Block([u8; 4096]);
 
@@ -380,40 +393,63 @@ pub unsafe fn ro(dir: &[u8], dev: &[u8]) -> i32 {
     close(qd);
     unlink(q.c());
 
-    // A store that has the permission of the read-write volume and dirties its page 200 ms later.
+    // A store that has the permission of the read-write volume and dirties its page 200 ms later. The CPU it runs on does nothing else
+    // meanwhile, so the remount has one of its own, and no wake-up tells it when to start (the woken task would be queued behind the
+    // store): it watches the count of injections, which changes as the store begins to stand still. A round counts when the remount
+    // started while the store stood still; the remount may not return before that is over. A store that has the permission can
+    // still get a SIGBUS (the page is write-protected again before the program is back at its instruction): then there is another round.
+    const STALL: i64 = 200;
+    let all = cpus();
+    let (one, two) = (all & all.wrapping_neg(), { let rest = all & all.wrapping_sub(1); rest & rest.wrapping_neg() });
+    chk(b"two CPUs", (two != 0 && run_on(one)) as isize, 1);
     let mut stalled = false;
-    for round in 0..5u8 {
-        let v = 0x70 + round;
+    let mut seen = [(0u64, 0i32, 0i64, 0i64); 20];
+    let mut rounds = 0;
+    while !stalled && two != 0 && rounds < seen.len() {
+        let v = 0x70 + rounds as u8;
         chk(b"fsync before the stall", syscall2(nr::FSYNC, fd as usize, 0), 0); // the page is clean: the store faults
-        let mut p = [0i32; 2];
-        if pipe(p.as_mut_ptr()) != 0 { break; }
         let before = fired();
         let kid = fork();
         if kid == 0 {
-            if !arm_how(1, b"mkwstall", false) { exit(3); }
-            write(p[1], b"x".as_ptr(), 1);
+            if !run_on(two) || !arm_how(1, b"mkwstall", false) { exit(3); }
             core::ptr::write_volatile(m.add(4096), v);
             exit(0);
         }
-        let mut c = [0u8; 1];
-        close(p[1]);
-        read(p[0], c.as_mut_ptr(), 1);
-        close(p[0]);
-        usleep(30_000);
-        let t = ms();
+        // `t0`: the store did not stand still yet.
+        let (mut t0, mut st, mut ended) = (ms(), -1i32, false);
+        let limit = t0 + 10_000;
+        loop {
+            let t = ms();
+            if fired() != before || t > limit { break; }
+            t0 = t;
+            if wait4(kid, &mut st, 1, core::ptr::null_mut()) == kid { ended = true; break; } // WNOHANG
+            usleep(1000);
+        }
+        let start = ms();
         let r = remnt(&mp, MS_RDONLY);
-        let t = ms() - t;
-        let mut st = -1i32;
-        wait4(kid, &mut st, 0, core::ptr::null_mut());
-        stalled = fired() != before && st == 0 && t >= 100;
+        let end = ms();
+        if !ended { wait4(kid, &mut st, 0, core::ptr::null_mut()); }
+        let hit = fired() - before;
+        arm(0, b"");
+        seen[rounds] = (hit, st, start - t0, end - t0);
+        rounds += 1;
         chk(b"remount during the stall", r, 0);
+        let during = hit != 0 && start - t0 < STALL / 2;
+        if during { chk(b"the remount waits for the store", (end - t0 >= STALL) as isize, 1); }
+        stalled = during && st == 0;
         // A store that was accepted is on the disk while the volume is read-only.
         let d = open(f.c(), O_RDONLY | O_DIRECT, 0);
         chk(b"direct read", syscall4(nr::PREAD, d as usize, b.0.as_mut_ptr() as usize, 4096, 4096), 4096);
         close(d);
         if st == 0 { chk(b"the accepted store on the disk", b.0[0] as isize, v as isize); } else { chk(b"the store's signal", (st & 0x7f) as isize, 7); }
         chk(b"read-write after the stall", remnt(&mp, 0), 0);
-        if stalled { break; }
+    }
+    run_on(all);
+    if !stalled {
+        for (hit, st, start, end) in &seen[..rounds] {
+            out(b"RERR ro round: injected "); out_dec(*hit); out(b" status "); out_dec(*st as u32 as u64);
+            out(b" remount from "); out_dec(*start as u64); out(b" to "); out_dec(*end as u64); out(b" ms\n");
+        }
     }
     chk(b"no store stood still during a remount", stalled as isize, 1);
 
