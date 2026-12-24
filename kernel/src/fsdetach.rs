@@ -95,7 +95,7 @@ impl fscore::detach::Detached for F2fsDetached {
     }
     fn finalize(self: Arc<Self>) {
         // Pages that could not be written back keep the volume: a later reap retries. Not after a forced umount.
-        let clean = crate::f2fsfs::flush_all(self.port);
+        let clean = crate::f2fsfs::flush_to_unmount(self.port);
         if (clean || self.force) && crate::f2fsfs::unmount(self.key, self.port) {
             fscore::fast::detach(self.port); // the registry entry left earlier with its fast table kept
             if let Some((lo, hi)) = self.range { mm::pagecache::drop_range(lo, hi); }

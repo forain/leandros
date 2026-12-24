@@ -15429,7 +15429,7 @@ fn umount_f2fs_once(target_str: &str, e: &vfs::MountEntry, umount_flags: usize, 
     // Not killed while opens wait for it.
     let _run = sched::ksync::MustFinish::new();
     let ended = match &sv {
-        Some(s) => s.end_when_flushed(|| mmap_files_on_port(port), || crate::f2fsfs::flush_all(port) || force, || dirty() && !force),
+        Some(s) => s.end_when_flushed(|| mmap_files_on_port(port), || crate::f2fsfs::flush_to_unmount(port) || force, || dirty() && !force),
         None => Ok(()),
     };
     match ended {
@@ -15438,7 +15438,7 @@ fn umount_f2fs_once(target_str: &str, e: &vfs::MountEntry, umount_flags: usize, 
         Err(_) if plain => { report_busy_umount(port, target_str, &MountHolder::File); return Some(Some(-16)); }
         Err(_) if target_str != "/" && !last => return None,
         // "/", or somebody who comes and goes all the time: it goes with him in it.
-        Err(_) => if !crate::f2fsfs::flush_all(port) && !force { return Some(Some(-5)); }
+        Err(_) => if !crate::f2fsfs::flush_to_unmount(port) && !force { return Some(Some(-5)); }
     }
     let r = crate::f2fsfs::unmount_ex(target_str, port);
     if r != Some(0) { again(); }

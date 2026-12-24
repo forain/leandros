@@ -9855,10 +9855,7 @@ impl fscore::fast::FastFs for F2fsFast {
     fn unpin(&self, port: u32, ino: u64) { unpin_inode(port, ino as u32) }
     // A page of a read-only mount never becomes writable (a mapping older than the switch): nobody would write it back.
     // Without a `Serve` the mount is being torn down. The blocks of a read-write one are allocated by the write-back.
-    fn page_mkwrite_sleeps(&self, port: u32, _ino: u64) -> bool { fscore::serve::get(port).map_or(true, |sv| sv.is_ro()) }
-    fn page_mkwrite_sleep(&self, port: u32, _ino: u64, _pgoff: u64) -> isize {
-        match fscore::serve::get(port) { None => -5, Some(sv) if sv.is_ro() => -30, Some(_) => 0 }
-    }
+    fn page_mkwrite_gate(&self, port: u32, _ino: u64, _pgoff: u64) -> u8 { fscore::serve::get(port).map_or(true, |sv| sv.is_ro()) as u8 }
 }
 
 /// Inode behind open-file slot `file_id` on the mount at `port`.
@@ -9986,7 +9983,7 @@ pub fn detach_rekey(prefix: &str, port: u32) -> Option<(&'static str, usize)> {
 /// Write back every dirty page (mapped ones too) of the volume on `port`, before `unmount` takes the mount lock.
 /// False: some are still dirty (never for want of memory); the caller must not tear the volume down.
 #[must_use]
-pub fn flush_all(port: u32) -> bool { fsimpl::flush_all(port) }
+pub fn flush_to_unmount(port: u32) -> bool { fsimpl::flush_to_unmount(port) }
 
 /// Unmount the F2FS volume on `port`, mounted at `mount_point`.
 /// Returns true on success, false if no volume was mounted at that point.
@@ -10144,14 +10141,17 @@ const RO_QUIET_MS: u32 = 10;
 /// left read-only (the root fs at shutdown) is clean even if it is never
 /// unmounted. Dirty pages of shared mappings are written first: once the volume is read-only they could not be.
 /// Returns 0, -22 (no f2fs volume behind `port`), -16 (a writer keeps dirtying pages through a shared mapping; they
-/// would be lost, so the mount stays read-write) or -5 (not everything reached the medium, or going read-only could
+/// would be lost, so the mount stays read-write) or -5 (going read-only could
 /// not commit its checkpoint: the mount then stays read-write and is not marked clean, Linux `f2fs_remount`), or -30 (to
 /// read-write: a block could not be read, or only a new mount can write the volume, see `salvage`), or -4 (the caller is
 /// being killed; the mount stays read-write).
+/// A page that cannot be written (-28 for a store into a hole of a full volume, -5) fails the remount with its error, forced or not,
+/// and the mount stays read-write: whoever has the file open can still do something about it, and fsync tells them. That page is
+/// clean then and its data lost, so it does not stand in the way of a second remount, which goes through.
 /// `busy` (asked with no lock held, again after the write-back) says whether somebody can still write: -16, as Linux
 /// `sb_prepare_remount_readonly`. None is the forced switch (`f2fs_ro=force`): writers lose their access, the mappings stay.
 /// Before the write-back `Serve` is told that the mount is read-only: from then on no clean page becomes writable
-/// (`F2fsFast::page_mkwrite_sleeps`), and the write-back write-protects the dirty ones, so a later store is a SIGBUS. The
+/// (`F2fsFast::page_mkwrite_gate`), and the write-back write-protects the dirty ones, so a later store is a SIGBUS. The
 /// same holds for a mapping made after the check.
 ///
 /// From the moment `Serve` is told until it agrees with the volume again the caller must not be reaped (`must_finish`): nobody
@@ -10164,7 +10164,9 @@ pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> 
     if busy() { return -16; }
     // Most of the data goes out, and most errors show, while everybody can still write: a remount that fails here has
     // disturbed nobody. What gets dirty until the switch is left for the rounds below.
-    if ro && !was_ro && !fsimpl::flush_all(port) { return -5; }
+    if ro && !was_ro {
+        if let Err(e) = fsimpl::flush_all(port) { return unwritten(e); }
+    }
     if busy() { return -16; }
     let counted = if ro { None } else { count_before_rw(port) };
     let _stay = sched::ksync::must_finish();
@@ -10178,10 +10180,20 @@ pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> 
     r
 }
 
+/// A remount to read-only that met pages it could not write.
+fn unwritten(e: fscore::Errno) -> isize {
+    dbg_str("[F2FS] remount read-only refused, the volume stays read-write: dirty pages could not be written, errno ");
+    dbg_dec(e.0 as usize);
+    dbg_str("\n");
+    e.neg() as isize
+}
+
 fn remount_locked(port: u32, ro: bool, busy: &dyn Fn() -> bool, counted: Option<u64>) -> isize {
     let mut tries = 0;
     let mut g = loop {
-        if ro && !fsimpl::flush_all(port) { return -5; }
+        if ro {
+            if let Err(e) = fsimpl::flush_all(port) { return unwritten(e); }
+        }
         if busy() { return -16; }
         let Some(g) = lock_vol(port) else { return -22 };
         if !ro || g.read_only { break g; }
@@ -10274,7 +10286,9 @@ pub fn shutdown_on(dev: Option<usize>) -> usize {
         for &p in &ports[..n] {
             // No page becomes writable any more: a store after the write-back is a SIGBUS.
             fsimpl::stop_stores(p);
-            if !fsimpl::flush_all(p) { dbg_str("[F2FS] shutdown: dirty pages could not be written back\n"); }
+            if let Err(e) = fsimpl::flush_all(p) {
+                dbg_str("[F2FS] shutdown: dirty pages could not be written back, errno "); dbg_dec(e.0 as usize); dbg_str("\n");
+            }
         }
     }
     let mut n = 0;
