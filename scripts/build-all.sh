@@ -838,7 +838,10 @@ build_apk() {
        && leandros_port_fresh "$port" "$arch"; then
         echo "  up to date ($port/out/$arch)"
     else
-        "$port/build.sh" "$arch" || port_failed apk "$arch" "apk-tools staging; the image would ship without apk.static"
+        # Record the source hash now, like the other ports: leandros_port_fresh would otherwise write .srchash on the next
+        # build, which changes the names in out/<arch>/ and runs the root step again with nothing changed.
+        { "$port/build.sh" "$arch" && leandros_port_record "$port" "$arch"; } \
+            || port_failed apk "$arch" "apk-tools staging; the image would ship without apk.static"
     fi
     # The image's libc is the locked Alpine musl .apk; fail the build if its
     # exported ABI drifted from the golden list.

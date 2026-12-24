@@ -223,8 +223,9 @@ fn header(signo: u32, info: sched::SigInfo) -> Option<Header> {
     let mut n = Text { v: Vec::new(), oom: false };
     let ids = Ids::current();
     let mut first = true;
+    let end = sched::coredump::state_deadline();
     for pid in sched::coredump::threads()? {
-        let Some(t) = sched::coredump::thread_state(pid) else { continue };
+        let Some(t) = sched::coredump::thread_state(pid, end) else { continue };
         n.note(b"CORE\0", 1, |o| prstatus(o, &t, &ids, signo));
         if first {
             n.note(b"CORE\0", 3, |o| prpsinfo(o, &ids));

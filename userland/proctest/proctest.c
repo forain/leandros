@@ -78,6 +78,9 @@
  *                        with every thread's registers and the memory; none
  *                        with limit 0, for a process that is not dumpable and
  *                        for SIGTERM; WCOREDUMP and CLD_DUMPED say which
+ *   core_dump_waits      the file has every thread, whatever each waits in
+ *   core_dump_exits      a thread that ends at the same moment, 20 times
+ *   core_dump_kill       a SIGKILL while the file is written ends the process
  *   core_pattern         %p, %s, %e and %% in the name            [root]
  *   sched_policy         policy, priority and reset-on-fork are kept, inherited
  *                        and reported; sched_setattr / sched_getattr  [root]
@@ -1865,6 +1868,162 @@ static void core_dump(void) {
     if (*why) fail(n, "%s", why); else pass(n);
 }
 
+/* A child that crashes with threads in several waits. `mode` 0: pause, a loop, a pipe, a futex, a thread that waits for its
+ * vfork child (only a fatal signal ends that wait). 1: pause, a loop, and one that ends as the crash comes.
+ * 2: pause, a loop, and 64 MiB of memory to write. */
+static int core_pipe[2];
+static volatile int core_word32 = 1, core_in = 0, core_go = 0;
+static void core_ready(void) { __atomic_add_fetch(&core_in, 1, __ATOMIC_SEQ_CST); }
+static void *core_t_pause(void *a) { (void)a; core_ready(); for (;;) pause(); }
+static void *core_t_spin(void *a) { (void)a; core_ready(); for (volatile unsigned long n = 0;; n++) {} }
+static void *core_t_pipe(void *a) { char c; core_ready(); while (read(core_pipe[0], &c, 1) != 0) {} return a; }
+static void *core_t_futex(void *a) {
+    core_ready();
+    for (;;) syscall(SYS_futex, &core_word32, 0 /* FUTEX_WAIT */, 1, NULL, NULL, 0);
+    return a;
+}
+static int core_vforked(void *me) {
+    /* Until the process is gone, and not for ever. */
+    struct timespec t = { 0, 5000000 };
+    core_ready();
+    for (int i = 0; i < 6000 && getppid() == (pid_t)(intptr_t)me; i++) syscall(SYS_nanosleep, &t, NULL);
+    syscall(SYS_exit_group, 0);
+    return 0;
+}
+static void *core_t_vfork(void *a) {
+    static char stack[16384] __attribute__((aligned(16)));
+    clone(core_vforked, stack + sizeof stack, CLONE_VM | CLONE_VFORK | SIGCHLD, (void *)(intptr_t)getpid());
+    for (;;) pause();
+    return a;
+}
+static void *core_t_exit(void *a) {
+    core_ready();
+    while (!core_go) {}
+    for (volatile long n = (long)a; n > 0; n--) {}
+    syscall(SYS_exit, 0);
+    return NULL;
+}
+
+static pid_t core_crash(const char *dir, int mode, long delay) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p) return p;
+    static void *(*const with[3][6])(void *) = {
+        { core_t_pause, core_t_spin, core_t_pipe, core_t_futex, core_t_vfork, NULL },
+        { core_t_pause, core_t_spin, core_t_exit, NULL }, { core_t_pause, core_t_spin, NULL } };
+    struct rlimit r = { RLIM_INFINITY, RLIM_INFINITY };
+    if (chdir(dir) || getrlimit(RLIMIT_CORE, &r)) _exit(90);
+    r.rlim_cur = r.rlim_max;
+    if (setrlimit(RLIMIT_CORE, &r) || pipe(core_pipe)) _exit(91);
+    if (mode == 2) {
+        size_t len = 64 << 20;
+        char *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) _exit(92);
+        for (size_t i = 0; i < len; i += 4096) m[i] = (char)(i >> 12 | 1);
+    }
+    signal(SIGSEGV, SIG_DFL);
+    int n = 0;
+    pthread_t t;
+    for (; with[mode][n]; n++) if (pthread_create(&t, NULL, with[mode][n], (void *)delay)) _exit(93);
+    while (core_in < n) usleep(1000);
+    if (mode == 0) usleep(20000); /* the last steps into the waits; what is checked holds without it, too */
+    core_go = 1;
+    *(volatile int *)8 = 1;
+    _exit(95);
+}
+
+/* Its wait status, or -1 after `ms`: then it is killed. */
+static int core_reap(pid_t p, int ms) {
+    int st;
+    for (; ms > 0; ms -= 5) {
+        pid_t r = waitpid(p, &st, WNOHANG);
+        if (r == p) return st;
+        if (r < 0) return -1;
+        usleep(5000);
+    }
+    kill(p, SIGKILL);
+    for (int i = 0; i < 1000 && waitpid(p, &st, WNOHANG) == 0; i++) usleep(5000);
+    return -1;
+}
+
+/* Threads in the core file at `path`: how many have general and floating point registers, 0 if one is there twice, has no
+ * program counter, or if it is no core file. */
+static int core_threads(const char *path) {
+    static char b[1 << 20];
+    Elf64_Ehdr e;
+    Elf64_Phdr h;
+    int fd = open(path, O_RDONLY), regs = 0, fp = 0, bad = 0;
+    int32_t seen[16];
+    if (fd < 0) return 0;
+    int ok = pread(fd, &e, sizeof e, 0) == sizeof e && !memcmp(e.e_ident, ELFMAG, 4) && e.e_type == ET_CORE
+        && pread(fd, &h, sizeof h, e.e_phoff) == sizeof h && h.p_type == PT_NOTE && h.p_filesz <= sizeof b
+        && pread(fd, b, h.p_filesz, h.p_offset) == (ssize_t)h.p_filesz;
+    close(fd);
+    if (!ok) return 0;
+    for (size_t o = 0; o + 12 <= h.p_filesz;) {
+        Elf64_Nhdr *x = (void *)(b + o);
+        char *d = b + o + 12 + ((x->n_namesz + 3) & ~3u);
+        if (x->n_type == NT_PRSTATUS && regs < 16) {
+            uint64_t pc;
+            /* elf_prstatus: pr_pid at 32, pr_reg at 112; rip is its 17th word, pc on aarch64 its 33rd. */
+            memcpy(&seen[regs], d + 32, 4);
+            memcpy(&pc, d + 112 + 8 * (e.e_machine == EM_X86_64 ? 16 : 32), 8);
+            for (int i = 0; i < regs; i++) bad |= seen[i] == seen[regs];
+            bad |= pc == 0;
+            regs++;
+        } else if (x->n_type == NT_PRFPREG) fp++;
+        o += 12 + ((x->n_namesz + 3) & ~3u) + ((x->n_descsz + 3) & ~3u);
+    }
+    return bad || regs != fp ? 0 : regs;
+}
+
+/* A directory for the file, if core_pattern is the plain one. */
+static int core_place(const char *n, char *dir, char *path, size_t len) {
+    char pat[8] = "";
+    int f = open("/proc/sys/kernel/core_pattern", O_RDONLY);
+    ssize_t r = f < 0 ? -1 : read(f, pat, 7);
+    if (f >= 0) close(f);
+    if (r < 4 || strcmp(pat, "core\n")) { skip(n, "core_pattern is not \"core\""); return 0; }
+    if (!mkdtemp(dir)) { fail(n, "mkdtemp: %s", strerror(errno)); return 0; }
+    snprintf(path, len, "%s/core", dir);
+    return 1;
+}
+
+static void core_dump_threads(const char *n, int mode, int rounds, int least, int most) {
+    char dir[] = "/tmp/coretXXXXXX", path[64], why[120] = "";
+    if (!core_place(n, dir, path, sizeof path)) return;
+    for (int i = 0; i < rounds && !*why; i++) {
+        pid_t p = core_crash(dir, mode, i * 3000L);
+        int st = p < 0 ? -1 : core_reap(p, 60000), k = core_threads(path);
+        if (st == -1 || !WIFSIGNALED(st) || WTERMSIG(st) != SIGSEGV || !WCOREDUMP(st)) snprintf(why, sizeof why, "round %d: status %#x", i, st);
+        else if (k < least || k > most) snprintf(why, sizeof why, "round %d: %d threads (want %d to %d)", i, k, least, most);
+        unlink(path);
+    }
+    rmdir(dir);
+    if (*why) fail(n, "%s", why); else pass(n);
+}
+
+static void core_dump_kill(void) {
+    const char *n = "core_dump_kill";
+    char dir[] = "/tmp/corekXXXXXX", path[64], why[120] = "";
+    if (!core_place(n, dir, path, sizeof path)) return;
+    for (int i = 0; i < 5 && !*why; i++) {
+        pid_t p = core_crash(dir, 2, 0);
+        int st = 0, ms = 0;
+        struct stat s;
+        /* From the first byte on, each round a little later. */
+        while (p > 0 && ms < 30000 && !(stat(path, &s) == 0 && s.st_size > 0)) { usleep(1000); ms++; }
+        usleep(i * 2000);
+        if (p > 0) kill(p, SIGKILL);
+        st = p < 0 ? -1 : core_reap(p, 30000);
+        if (ms >= 30000) snprintf(why, sizeof why, "round %d: no file, status %#x", i, st);
+        else if (st == -1 || !WIFSIGNALED(st) || (WTERMSIG(st) != SIGSEGV && WTERMSIG(st) != SIGKILL)) snprintf(why, sizeof why, "round %d: status %#x", i, st);
+        unlink(path);
+    }
+    rmdir(dir);
+    if (*why) fail(n, "%s", why); else pass(n);
+}
+
 static void core_pattern(void) {
     const char *n = "core_pattern", *f = "/proc/sys/kernel/core_pattern";
     if (geteuid() != 0) { skip(n, "needs root"); return; }
@@ -1883,6 +2042,14 @@ static void core_pattern(void) {
     int there = unlink(want) == 0;
     if (rmdir(dir) || !ok || !there || !WCOREDUMP(st)) fail(n, "set %d, status %#x, file %s: %s", ok, st, want, there ? "there" : "missing");
     else pass(n);
+}
+
+static void core_files(void) {
+    core_dump();
+    core_dump_threads("core_dump_waits", 0, 5, 6, 6);
+    core_dump_threads("core_dump_exits", 1, 20, 3, 4);
+    core_dump_kill();
+    core_pattern();
 }
 
 /* ---- scheduling policies. Raw calls: musl's wrappers only return ENOSYS. */
@@ -4180,6 +4347,7 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && !strcmp(argv[1], "--exec-check")) return 42;
     if (argc > 1 && !strcmp(argv[1], "--sleep")) { sleep(30); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "core")) { setvbuf(stdout, NULL, _IOLBF, 0); core_files(); return nfail ? 1 : 0; }
     const char *dirs[8];
     int ndirs = 0, o;
     while ((o = getopt(argc, argv, "d:")) != -1) {
@@ -4240,8 +4408,7 @@ int main(int argc, char **argv) {
     pdeathsig_once();
     pdeathsig_exec(0);
     pdeathsig_exec(1);
-    core_dump();
-    core_pattern();
+    core_files();
     sched_policy();
     sched_rt();
     stop_leaderless();
