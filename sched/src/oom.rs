@@ -256,7 +256,7 @@ fn victim_pending(me: Pid) -> bool {
 
 /// Changed file data is written back before a process is ended for memory: written pages are clean, and the next reclaim takes
 /// them. The kernel threads that write back (0 and 1: `kernel::fstype`, 2: f2fs) register here; `step` asks them for a round and lets its
-/// caller try again until a round found nothing more to write, one took too long, or the whole took [`LIMIT_NS`].
+/// caller try again until a round found nothing more to write, one took too long, or the whole made no progress for [`LIMIT_NS`]; [`MOST_NS`] in all.
 pub mod wb {
     use super::*;
     use crate::ksync::KCompletion;
@@ -269,7 +269,7 @@ pub mod wb {
     /// program that writes all the time does not keep the one that takes all the memory for ever. A write that waits for memory
     /// (`fscore::kstore::OomWait`) has more time after each progress and each kill, so it does not give up before the rounds do.
     pub const MOST_NS: u64 = 30_000_000_000;
-    /// The same when the kernel itself lacks memory. It may hold a file system's lock, and its own wait ends after 10 s
+    /// The same when the kernel itself lacks memory, or a program inside a system call that holds a lock (`for_kernel`). It may hold a file system's lock, and its own wait ends after 10 s
     /// (`mm::slab`, `SLOW_LIMIT_NS`), without a memory block: a victim must be chosen and gone by then.
     const KERNEL_NS: u64 = 4_000_000_000;
     /// 4 MiB, so 2 MiB a second at least. So many written pages that reclaim can take (`pagecache::made_usable`: no mapping holds them) start [`LIMIT_NS`]
@@ -295,7 +295,7 @@ pub mod wb {
     static BEGAN_NS: AtomicU64 = AtomicU64::new(0);
     static START_NS: AtomicU64 = AtomicU64::new(0);
     static START_AT: AtomicUsize = AtomicUsize::new(0);
-    /// Since when the kernel's own allocations lack memory, and when one last asked.
+    /// Since when those lack memory whom others wait for (`for_kernel`), and when one last asked.
     static KERNEL_BEGAN_NS: AtomicU64 = AtomicU64::new(0);
     static KERNEL_LAST_NS: AtomicU64 = AtomicU64::new(0);
     /// How often progress started the time again.
@@ -341,7 +341,7 @@ pub mod wb {
         End,
     }
 
-    /// `total`: the time since its start; `kernel`: how long the kernel's own allocations have waited, if one asks; `idle`: since its start or the last progress. `last`: the pages the finished round wrote,
+    /// `total`: the time since its start; `kernel`: how long those have waited whom others wait for (`for_kernel`), if one asks; `idle`: since its start or the last progress. `last`: the pages the finished round wrote,
     /// and whether it left something out; None: it still runs. `fresh`: a new shortage, the round belongs to another one.
     fn next(total: u64, kernel: Option<u64>, idle: u64, fresh: bool, last: Option<(usize, bool)>) -> Next {
         if fresh { return if last.is_some() { Next::Ask } else { Next::Wait }; }
@@ -381,7 +381,7 @@ pub mod wb {
     }
 
     /// Called by one judge at a time (`PICKING`). True: a round runs or was just asked for, do not end anything yet.
-    /// `kernel`: for an allocation of the kernel's own.
+    /// `kernel`: see `for_kernel`.
     pub(super) fn first(kernel: bool) -> bool {
         if !useful() { return false; }
         let now = unsafe { crate::arch_monotonic_ns() };
@@ -459,6 +459,27 @@ pub mod wb {
     }
 }
 
+/// Do others wait for whoever asks for memory? Then the write-back has less time (`wb::KERNEL_NS`): for an allocation of the kernel's
+/// own, and for a page of a program or of the page cache wanted in a system call that holds `locks` sleeping locks or sections that
+/// must finish (the gates of FUSE and NFS files are held in one).
+fn for_kernel(order: Option<usize>, locks: u32) -> bool { order.is_some() || locks != 0 }
+
+/// Self test (kernel tests, task context): the names of the wrong cases.
+pub fn for_kernel_failures() -> alloc::vec::Vec<&'static str> {
+    static LOCK: crate::ksync::KMutex<()> = crate::ksync::KMutex::new(());
+    let now = || crate::ksync::current_klocks();
+    let before = now();
+    let lock = { let _g = LOCK.lock(); (now(), for_kernel(None, now())) };
+    let section = { let _s = crate::ksync::must_finish(); (now(), for_kernel(None, now())) };
+    [
+        ("a program without a lock", !for_kernel(None, 0)),
+        ("an allocation of the kernel", for_kernel(Some(0), 0)),
+        ("a page wanted under a sleeping lock", lock == (before + 1, true)),
+        ("a page wanted in a section that must finish", section == (before + 1, true)),
+        ("nothing is left counted", now() == before),
+    ].iter().filter(|c| !c.1).map(|c| c.0).collect()
+}
+
 /// One step of the OOM policy: false only when nothing can be killed. `order`: the failed kernel allocation. `frag`: judge although
 /// frames are not short (they are too fragmented for that order). The limit of that wait starts again at every kill, whoever caused
 /// it: the memory just freed gets the same time to give a block before one more process dies.
@@ -468,11 +489,12 @@ fn step(order: Option<usize>, frag: bool) -> bool {
     let back = || !mm::buddy::below_reserve(64) && (!frag || recent());
     let me = crate::current_tgid();
     if back() || victim_pending(me) { return true; }
+    let kernel = for_kernel(order, crate::ksync::current_klocks()); // before the section below, which counts as a lock too
     // The judge may park on a foreign address space: a group kill must not reap it with the flag set.
     crate::ksync::must_finish_begin();
     let r = if PICKING.swap(true, Ordering::Acquire) { true } else {
         // Unmapped memory may only be waiting for a TLB flush: nobody has to die for that. Nor for what can be written back.
-        let r = if back() || victim_pending(me) || { mm::buddy::drain_parked(); back() } || (!frag && wb::first(order.is_some())) { true } else {
+        let r = if back() || victim_pending(me) || { mm::buddy::drain_parked(); back() } || (!frag && wb::first(kernel)) { true } else {
             match pick() {
                 Some(v) => {
                     if let Some(o) = order {

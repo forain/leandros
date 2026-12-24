@@ -156,6 +156,8 @@ pub trait PageStore: Sync {
     /// let the OOM policy act. True: retry; false: give up with ENOMEM (this task is being killed,
     /// or nothing can be killed).
     fn oom_stall(&self) -> bool { false }
+    /// Changes when who waits for memory has reason to go on: changed pages were written, of any mount, or a process was ended.
+    fn oom_hope(&self) -> usize { 0 }
     /// The process of this task is ending (a stalled writer must stop writing back and exit, a reader stop waiting for a page).
     fn fatal(&self) -> bool { false }
     /// Monotonic nanoseconds (bounds the OOM stall); 0 = no clock, the stall then gives up at once.
@@ -340,6 +342,23 @@ impl<'a> Fm<'a> {
 
 #[inline]
 fn neg(e: Errno) -> isize { -(e.0 as isize) }
+
+/// How long a write waits for memory: until [`EACH_NS`](OomClock::EACH_NS) are over since the start or the last change of
+/// [`PageStore::oom_hope`], or [`MOST_NS`](OomClock::MOST_NS) in all.
+pub struct OomClock { end: u64, most: u64, hope: usize }
+impl OomClock {
+    pub const EACH_NS: u64 = 5_000_000_000;
+    /// The longest write-back before a process is ended (30 s, `sched::oom::wb::MOST_NS`), a victim after it, and time for its end.
+    pub const MOST_NS: u64 = 30_000_000_000 + 2 * Self::EACH_NS;
+    #[allow(clippy::new_without_default)]
+    pub const fn new() -> Self { OomClock { end: 0, most: 0, hope: 0 } }
+    /// Is the time over? The first call starts it.
+    pub fn over(&mut self, now: u64, hope: usize) -> bool {
+        if self.end == 0 { self.most = now + Self::MOST_NS; }
+        if self.end == 0 || hope != self.hope { self.end = now + Self::EACH_NS; self.hope = hope; }
+        now > self.end || now > self.most
+    }
+}
 
 enum FillErr { NoRoom, Retry, Resize, Io(Errno), Eof }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -836,7 +855,7 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
         }
         let mut attempts = 0u32;
         let mut stalls = 0u32;
-        let mut stall_end = 0u64;
+        let mut clock = OomClock::new();
         let copied = loop {
             attempts += 1;
             if attempts > if mem { MEM_TRIES } else { 10_000 } { break Err(if mem { EAGAIN } else { EIO }); }
@@ -859,20 +878,20 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
                             // A real shortage (the reserve). tmpfs holds a spin lock around this write, so it
                             // never waits here: memfs retries with nothing held. Others write back (the own
                             // file too: a `Back` filesystem's `writepages` must never take the inode write
-                            // lock) and let the OOM killer act, bounded to ~5 s without progress. A killed
+                            // lock) and let the OOM killer act, bounded by `OomClock`: what makes room may be
+                            // the pages of another mount. A killed
                             // writer leaves at once: its memory may be what everyone waits for.
                             if mem || st.fatal() { break Err(ENOMEM); }
                             attempts -= 1;
                             // Until this page is in, the file ends where the data landed so far does: a write-back now would
                             // write the old last page to its full length, zero bytes that stay in the file if this write fails.
                             st.set_size(key, if cur == pos { old_size } else { old_size.max(cur) });
-                            if writeback_sb(fm, WB_BATCH * 4).0 > 0 { stalls = 0; stall_end = 0; } else {
+                            if writeback_sb(fm, WB_BATCH * 4).0 > 0 { stalls = 0; clock = OomClock::new(); } else {
                                 st.wait();
                                 stalls += 1;
                                 if stalls > 8 {
                                     let now = st.now_ns();
-                                    if stall_end == 0 { stall_end = now + 5_000_000_000; }
-                                    if now == 0 || now > stall_end || !st.oom_stall() { break Err(ENOMEM); }
+                                    if now == 0 || clock.over(now, st.oom_hope()) || !st.oom_stall() { break Err(ENOMEM); }
                                 }
                             }
                             st.set_size(key, size);
