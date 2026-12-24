@@ -1326,10 +1326,13 @@ stage_dbus_session() {
     # target dirs). busd then sysbus stay in one job: sysbus's .service files land in the busd package dir.
     echo "🚌 Building + staging D-Bus session package ($arch)..."
     local ship="$LEANDROS_M5_SHIP/$arch/usr"
+    local outs=("$ship/libexec/busd" "$ship/bin/dbus-run-session" "$ship/libexec/leandros-sysbus" "$ship/libexec/leandros-pk-helper"
+        "$ship/lib/polkit-1/polkit-agent-helper-1" "$ship/libexec/leandros-seat" "$ship/bin/busctl" "$ship/bin/pkcon") out_opts=() f
+    for f in "${outs[@]}"; do out_opts+=(--out "$f"); done
+    "$ROOT_DIR/scripts/ship-outs.sh" "$LEANDROS_M5_SHIP/$arch/.dbus-outs" "${outs[@]}" || exit 1
     par_run port_busd_sysbus step "dbus-$arch" --own ports/sysbus/target --own ports/busd/.work/busd-0.5.0 --in ports/busd --in ports/dbus --crate ports/sysbus \
         --depinfo "ports/sysbus/target/$arch-unknown-linux-musl/release/*.d" \
-        --out "$ship/libexec/busd" --out "$ship/bin/dbus-run-session" --out "$ship/share/dbus-1" \
-        --out "$ship/libexec/leandros-sysbus" --out "$ship/libexec/leandros-pk-helper" --out "$ship/lib/polkit-1/polkit-agent-helper-1" --out "$ship/libexec/leandros-seat" --out "$ship/bin/busctl" --out "$ship/bin/pkcon" \
+        --out "$ship/share/dbus-1" "${out_opts[@]}" \
         -- _dbus_ports "$arch"
     # Alpine appstream snapshot for cosmic-store's PackageKit backend (kept when fresh or offline).
     par_run port_appstream _port_step appstream-alpine "$arch" "cosmic-store would list no Alpine apps"
