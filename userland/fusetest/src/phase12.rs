@@ -23,7 +23,8 @@ const N12: &[u8] = b"/tmp/fusemnt12/n\0";
 const SHARE: usize = 0x400_0000; // the most the writer tries, 4 KiB at a time, over and over in a file of that size
 /// Shared with the daemon: 0 = answer MKDIR and WRITE only when this is 0, 1 = MKDIRs read, 2 = INTERRUPTs of the held MKDIR,
 /// 3 = read nothing while this is 1, 4 = it reads nothing now, 5 = handler runs, 6 = 4 KiB blocks written, 7 = WRITEs read,
-/// 8 = READs held while 0 is not 0, 9 = INTERRUPTs of one, 10 = FORGETs of node 3 while it was open,
+/// 8 = READs held while 0 is not 0, 9 = INTERRUPTs of one, 10 = times node 3 was open without a lookup left, 19 = FORGETs
+/// of more lookups of it than there were, 20 = FORGETs that came while it was open and left it some, 21 = "p..." looked up,
 /// 11 = the opcode to hold for "l" (node 20), "c" and "n" (node 21) and the list of the root ("l") until this is 0, 12 = held ones, 13 and 14 = lookups and open handles
 /// of node 20, 15 and 16 = those of node 21, 17 = an open one of these was forgotten,
 /// 18 = late answers sent.
@@ -78,12 +79,21 @@ unsafe fn forgot(n: u64, by: u64) {
     if sh(i) == 0 && sh(i + 1) != 0 { set(17, 1); }
 }
 
+/// The daemon was told to forget `by` lookups of node 3 of the `have` it gave out; what is left. While the file is open that may be
+/// some, but not all: a FORGET of the lookups before can come after a new LOOKUP and OPEN, as on Linux.
+unsafe fn forgot3(have: u64, by: u64, open: bool) -> u64 {
+    if by > have { set(19, sh(19) + 1); }
+    let left = have.saturating_sub(by);
+    if open { let i = if left == 0 { 10 } else { 20 }; set(i, sh(i) + 1); }
+    left
+}
+
 unsafe fn daemon12(fd: i32) -> ! {
     static mut REQ: [u8; 140000] = [0; 140000];
     static mut OUT: [u8; 8192] = [0; 8192];
     static mut KEPT: [(u64, u32); 4096] = [(0, 0); 4096];
     let (mut kept, mut mk) = (0usize, 0u64);
-    let (mut rd, mut open3) = (0u64, 0i32);
+    let (mut rd, mut open3, mut looked3) = (0u64, 0i32, 0u64);
     let mut late = (0u64, 0u32, 0u64);
     let answer = |out: &mut [u8], uniq: u64, err: i32, blen: usize| {
         p32(out, 0, (16 + blen) as u32); p32(out, 4, err as u32); p64(out, 8, uniq);
@@ -116,9 +126,13 @@ unsafe fn daemon12(fd: i32) -> ! {
         match op {
             // INIT: FUSE_WRITEBACK_CACHE, FUSE_DO_READDIRPLUS
             26 => { p32(&mut out[16..], 0, 7); p32(&mut out[16..], 4, 31); p32(&mut out[16..], 8, 65536); p32(&mut out[16..], 12, 1 << 16 | 1 << 13); p32(&mut out[16..], 20, 65536); blen = 64; }
-            2 => { forgot(node, u64at(body, 0)); if node == 3 && open3 > 0 { set(10, sh(10) + 1); } continue }
+            2 => { forgot(node, u64at(body, 0)); if node == 3 { looked3 = forgot3(looked3, u64at(body, 0), open3 > 0); } continue }
             42 => {
-                for i in 0..(u32at(body, 0) as usize).min((body.len() - 8) / 16) { forgot(u64at(body, 8 + i * 16), u64at(body, 16 + i * 16)); if u64at(body, 8 + i * 16) == 3 && open3 > 0 { set(10, sh(10) + 1); } }
+                for i in 0..(u32at(body, 0) as usize).min((body.len() - 8) / 16) {
+                    let (n, by) = (u64at(body, 8 + i * 16), u64at(body, 16 + i * 16));
+                    forgot(n, by);
+                    if n == 3 { looked3 = forgot3(looked3, by, open3 > 0); }
+                }
                 continue
             }
             // (a READ that is interrupted fails, as a daemon may let it)
@@ -128,12 +142,18 @@ unsafe fn daemon12(fd: i32) -> ! {
                 if sh(11) == op { late = (uniq, op, n); set(12, sh(12) + 1); continue; }
                 blen = give(out, op, n);
             }
-            1 if body == b"r\0" => { p64(&mut out[16..], 0, 3); p64(&mut out[16..], 16, 1000); p64(&mut out[16..], 24, 1000); attr12(&mut out[56..], 3); blen = 128; }
+            // "p" and five digits: directories from node 1000 on
+            1 if body.len() == 7 && body[0] == b'p' => {
+                let n = 1000 + body[1..6].iter().fold(0u64, |n, c| n * 10 + c.wrapping_sub(b'0') as u64);
+                set(21, sh(21) + 1);
+                p64(&mut out[16..], 0, n); p64(&mut out[16..], 16, 1000); p64(&mut out[16..], 24, 1000); attr12(&mut out[56..], n); blen = 128;
+            }
+            1 if body == b"r\0" => { looked3 += 1; p64(&mut out[16..], 0, 3); p64(&mut out[16..], 16, 1000); p64(&mut out[16..], 24, 1000); attr12(&mut out[56..], 3); blen = 128; }
             1 if body == b"f\0" => { p64(&mut out[16..], 0, 2); p64(&mut out[16..], 16, 1000); p64(&mut out[16..], 24, 1000); attr12(&mut out[56..], 2); blen = 128; }
             1 => err = -2,
             9 => { set(1, sh(1) + 1); mk = uniq; if sh(0) != 0 { continue; } made(out); mk = 0; blen = 128; }
             3 | 4 => { p64(&mut out[16..], 0, 1000); attr12(&mut out[32..], node); blen = 104; }
-            14 | 27 => { if node == 3 { open3 += 1; } p64(&mut out[16..], 0, 1); blen = 16; }
+            14 | 27 => { if node == 3 { open3 += 1; if looked3 == 0 { set(10, sh(10) + 1); } } p64(&mut out[16..], 0, 1); blen = 16; }
             15 if node == 3 && u64at(body, 8) < 4096 => { if sh(0) != 0 { rd = uniq; set(8, sh(8) + 1); continue; } page(out); blen = 4096; }
             15 => {}
             18 if node == 3 => open3 -= 1,
@@ -328,6 +348,7 @@ pub unsafe fn phase12() {
     }
 
     // open and close against drop_caches: the node is not forgotten between the answer to OPEN and the handle, nor before RELEASE
+    // (A third process looks many names up: a FORGET of many nodes takes longer to put together, and LOOKUP and OPEN get before it.)
     {
         let dr = fork();
         if dr == 0 {
@@ -337,13 +358,26 @@ pub unsafe fn phase12() {
                 close(d);
             }
         }
+        let look = fork();
+        if look == 0 {
+            loop {
+                for i in 0..2000u32 {
+                    let mut p = *b"/tmp/fusemnt12/p00000\0";
+                    let mut n = i;
+                    for c in p[16..21].iter_mut().rev() { *c = b'0' + (n % 10) as u8; n /= 10; }
+                    stat_mode_size(&p);
+                }
+            }
+        }
         let mut opened = 0;
-        for _ in 0..2000 { let f = open(R12.as_ptr(), O_RDONLY, 0); if f >= 0 { opened += 1; close(f); } }
+        for _ in 0..4000 { let f = open(R12.as_ptr(), O_RDONLY, 0); if f >= 0 { opened += 1; close(f); } }
         let mut st = 0i32;
-        let runs = wait4(dr, &mut st, 1, core::ptr::null_mut()) == 0;
+        let runs = wait4(dr, &mut st, 1, core::ptr::null_mut()) == 0 && wait4(look, &mut st, 1, core::ptr::null_mut()) == 0;
         kill_child(dr);
-        say(b"  opened="); num(opened); say(b" forgotten while open="); num(sh(10) as i64); say(b"\n");
-        verdict(b"fuse12_no_forget_of_an_open_file", runs && opened > 0 && sh(10) == 0);
+        kill_child(look);
+        say(b"  opened="); num(opened); say(b" others looked up="); num(sh(21) as i64); say(b" forgotten while open: all="); num(sh(10) as i64);
+        say(b" a part="); num(sh(20) as i64); say(b" too many="); num(sh(19) as i64); say(b"\n");
+        verdict(b"fuse12_no_forget_of_an_open_file", runs && opened > 0 && sh(21) > 0 && sh(10) == 0 && sh(19) == 0);
     }
 
     // 1 % of a quarter of the memory, at least 4 MiB, plus what is on its way
