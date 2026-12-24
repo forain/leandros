@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::Mutex;
 
+std::thread_local! { static RELAYED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 fn p32(b: &mut [u8], o: usize, v: u32) { b[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
 fn p64(b: &mut [u8], o: usize, v: u64) { b[o..o + 8].copy_from_slice(&v.to_le_bytes()); }
 
@@ -32,6 +33,9 @@ struct Daemon {
     /// The caller of the next such request is killed: this has what the daemon still has to do for it.
     leave: Mutex<Option<u32>>,
     left: Mutex<Option<(Vec<u8>, [u64; 2], u64)>>,
+    /// The answer to a WRITE of a write(2) comes when the next one has been sent.
+    relay: std::sync::atomic::AtomicBool,
+    asked: std::sync::atomic::AtomicU64,
 }
 impl Daemon {
     fn writes(&self) -> Vec<u8> { self.log.lock().unwrap().iter().filter(|l| l.0 == WRITE).map(|l| l.4).collect() }
@@ -44,11 +48,17 @@ impl FuseTransport for Daemon {
             return Ok(u);
         }
         let (op, r) = self.serve(&msg);
+        if op == WRITE && u32_at(&msg, 60) == 0 { self.asked.fetch_add(1, SeqCst); }
         if how.nowait { self.late.lock().unwrap().push((op, held, u, r)); } else { self.replies.lock().unwrap().insert(u, (op, r)); }
         Ok(u)
     }
     fn wait(&self, u: u64, _: &Wait) -> Result<Vec<u8>, Fail> {
         let Some((op, r)) = self.replies.lock().unwrap().remove(&u) else { return Err(Fail { err: -4, left: true }) };
+        if op == WRITE && RELAYED.get() {
+            let n = self.asked.load(SeqCst);
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(20);
+            while self.relay.load(SeqCst) && self.asked.load(SeqCst) == n && std::time::Instant::now() < end { std::thread::yield_now(); }
+        }
         let f = self.then.lock().unwrap().take_if(|t| t.0 == op);
         if let Some((_, f)) = f { f(); }
         Ok(r)
@@ -296,4 +306,72 @@ fn a_store_during_an_open_that_truncates_is_cut_off() {
         answer(&fs, &d);
         assert_eq!(d.file.lock().unwrap().len(), 0, "{flags:x}");
     }
+}
+
+/// Runs `f`, which must end although the WRITEs of others never do.
+fn ends(what: &str, f: impl FnOnce() + Send + 'static) {
+    let t = std::thread::spawn(f);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !t.is_finished() { assert!(std::time::Instant::now() < end, "{what} still waits"); std::thread::yield_now(); }
+    t.join().unwrap();
+}
+
+/// Writers beside each other leave no moment without a WRITE of the file on its way: here each one's answer comes only when the
+/// next has sent its own. Two of them write to the page that the flush is about.
+#[test]
+fn a_flush_ends_while_others_go_on_writing() {
+    let (fs, d, key) = mount(64 * PG);
+    let fh = open(&fs);
+    d.relay.store(true, SeqCst);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let w = [1u64, 1, 8, 9].map(|pg| std::thread::spawn({
+        let (fs, stop) = (fs.clone(), stop.clone());
+        move || { RELAYED.set(true); let mut n = 0; while !stop.load(SeqCst) { assert_eq!(write(&fs, fh, pg * PG as u64 + 64 + n % 64, b"x"), Ok(1)); n += 1; } }
+    }));
+    while d.asked.load(SeqCst) < 10 { std::thread::yield_now(); }
+    let (fs2, d2) = (fs.clone(), d.clone());
+    ends("a flush", move || {
+        for i in 0..5 {
+            store(&fs2, key, fh, 1, 1 + i);
+            fs2.fsync(F, fh, false).unwrap();
+            assert_eq!(d2.file.lock().unwrap()[PG], 1 + i);
+            fs2.flush(F, fh).unwrap();
+            let other = open(&fs2);
+            close(&fs2, other);
+        }
+    });
+    // (a truncate stops them, and they go on after it)
+    let fs2 = fs.clone();
+    ends("a truncate", move || { fs2.setattr(F, &SetAttr { mask: sa::SIZE, size: 60 * PG as u64, ..SetAttr::default() }, &Cx::root()).unwrap(); });
+    d.relay.store(false, SeqCst);
+    stop.store(true, SeqCst);
+    for t in w { t.join().unwrap(); }
+}
+
+/// The daemon never answers the WRITE of a killed writer. Nothing of the file is dirty, so a sync has nothing to wait for; what goes to
+/// the same bytes waits.
+#[test]
+fn a_sync_does_not_wait_for_a_killed_writer() {
+    let (fs, d, key) = mount(4 * PG);
+    let fh = open(&fs);
+    store(&fs, key, fh, 2, 1);
+    *d.leave.lock().unwrap() = Some(WRITE);
+    assert_eq!(write(&fs, fh, 0, b"old"), Err(Errno(4)));
+    let fs2 = fs.clone();
+    ends("a sync", move || {
+        fs2.sync_fs(true).unwrap();
+        fs2.fsync(F, fh, false).unwrap();
+        fs2.sync_fs(true).unwrap();
+        fs2.fallocate_fh(F, fh, 3, 2 * PG as u64, PG as u64, &Cx::root()).unwrap();
+    });
+    assert_eq!(d.writes(), [1]);
+    let t = std::thread::spawn({ let fs = fs.clone(); move || fs.fallocate_fh(F, fh, 3, 0, PG as u64, &Cx::root()) });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!t.is_finished());
+    let (msg, held, u) = d.left.lock().unwrap().take().unwrap();
+    let (op, r) = d.serve(&msg);
+    fs.answered(op, held, u, Ok(&r));
+    t.join().unwrap().unwrap();
+    let log = d.log.lock().unwrap();
+    assert_eq!(log.iter().map(|l| l.0).filter(|o| matches!(*o, WRITE | FALLOCATE)).collect::<Vec<_>>(), [WRITE, FALLOCATE, WRITE, FALLOCATE]);
 }
