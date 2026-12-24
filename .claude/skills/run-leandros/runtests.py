@@ -840,6 +840,8 @@ SUITES = {
                 "/bin/sh -c '(exec sleep 60) & p=$!; sleep 2; kill $p || exit 1; sleep 1; ! kill -0 $p 2>/dev/null'",
                 "/bin/sh -c 'while :; do sleep 0.2; done & p=$!; sleep 1; kill $p && wait; ! kill -0 $p 2>/dev/null'",
                 "/bin/sh -c '(sleep 1; exit 3) & wait $!; [ $? -eq 3 ]'",
+                # `$!` is known at once although the command cannot start before the FIFO has a writer, and it is the program.
+                "/bin/sh -c 'd=/tmp/.bgf$$; mkfifo $d; sh -c \"read x; [ \\$x = \\$\\$ ]\" <$d & p=$!; sleep 3; [ -n \"$p\" ] || exit 1; echo $p >$d; wait $p; r=$?; rm -f $d; exit $r'",
                 "/bin/sh -c '/bin/kexec -l /boot/kexec --initrd=/boot/kexec-initrd --append=x && /bin/kexec -u'",
                 # ripgrep (rg): file match, recursive dir walk, stdin, exit codes 0/1.
                 "/bin/sh -c 'rg --version >/dev/null && rg -n root /etc/passwd >/dev/null && rg -l root /etc >/dev/null && echo foo | rg -q foo && { echo foo | rg -q zzz; [ $? -eq 1 ]; }'",

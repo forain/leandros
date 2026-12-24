@@ -1,0 +1,384 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Leandro Forain <forain@gmail.com>
+Date: Wed, 23 Dec 2026 20:28:59 -0300
+Subject: [PATCH] jobs: every background command has its process at once
+
+A single program in the background was started by a task of the shell, and the
+shell waited up to 2 s for its process id. When it took longer (a slow disk, a
+FIFO, a slow substitution in its words) `$!` was empty. Now the shell starts
+the process first, as `fork` does, and without a time limit. In that process
+the redirections are opened and the words expanded, and the program replaces
+it, so `$!` is its id. A process substitution of such a command is a process
+too, as a task would end there. A process that cannot be started is an error
+instead of a silent fallback.
+---
+ brush-core/src/commands.rs                    |  27 +++-
+ brush-core/src/interp.rs                      | 130 +++++++++++-------
+ brush-core/src/jobpart.rs                     |   4 +-
+ .../tests/cases/compat/background_jobs.yaml   |  42 ++++++
+ 4 files changed, 147 insertions(+), 56 deletions(-)
+
+diff --git a/brush-core/src/commands.rs b/brush-core/src/commands.rs
+index 89721ef5b21..dbbd84024a9 100644
+--- a/brush-core/src/commands.rs
++++ b/brush-core/src/commands.rs
+@@ -316,6 +316,9 @@ pub struct SimpleCommand<'a, SE: extensions::ShellExtensions> {
+     /// spawned process. When `None`, `command_name` is used.
+     pub argv0: Option<String>,
+ 
++    /// Whether an external command replaces this process.
++    pub(crate) replace_process: bool,
++
+     /// Optionally provides a function that can run after execution occurs. Note
+     /// that it is *not* invoked if the shell is discarded during the execution
+     /// process.
+@@ -350,6 +353,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
+             path_dirs: None,
+             process_group_id: None,
+             argv0: None,
++            replace_process: false,
+             post_execute: None,
+         }
+     }
+@@ -582,12 +586,14 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
+         let mut shell = self.shell;
+         let last_arg = Self::take_last_arg(&self.args);
+ 
+-        let cmd_context = ExecutionContext {
++        let mut cmd_context = ExecutionContext {
+             shell: &mut shell,
+             command_name: self.command_name,
+             params: self.params,
+         };
+ 
++        cmd_context.params.replace_process = self.replace_process;
++
+         let resolved_path = path.to_string_lossy();
+         let result = execute_external_command(
+             cmd_context,
+@@ -717,6 +723,17 @@ pub(crate) fn execute_external_command(
+     spawn_composed_command(context, cmd, process_group_id)
+ }
+ 
++/// Turns this process into `cmd`. Returns only if that fails.
++#[cfg(unix)]
++fn replace_process(cmd: &mut std::process::Command) -> std::io::Error {
++    std::os::unix::process::CommandExt::exec(cmd)
++}
++
++#[cfg(not(unix))]
++fn replace_process(_cmd: &mut std::process::Command) -> std::io::Error {
++    std::io::ErrorKind::Unsupported.into()
++}
++
+ /// Starts a composed command in the process group that `context` asks for: a new one, which gets the terminal, or
+ /// `process_group_id`.
+ pub(crate) fn spawn_composed_command(
+@@ -765,7 +782,13 @@ pub(crate) fn spawn_composed_command(
+             .join(" ")
+     );
+ 
+-    match sys::process::spawn(cmd) {
++    let spawned = if context.params.replace_process {
++        Err(replace_process(&mut cmd))
++    } else {
++        sys::process::spawn(cmd)
++    };
++
++    match spawned {
+         Ok(child) => {
+             // Retrieve the pid.
+             #[expect(clippy::cast_possible_wrap)]
+diff --git a/brush-core/src/interp.rs b/brush-core/src/interp.rs
+index 55864e1404d..3d13768cc43 100644
+--- a/brush-core/src/interp.rs
++++ b/brush-core/src/interp.rs
+@@ -45,6 +45,8 @@ pub struct ExecutionParameters {
+     /// (which executes in a separate task) can report a representative PID for `[n] pid`,
+     /// `$!`, `jobs`, and `kill %n`.
+     pub(crate) async_pid_slot: Option<std::sync::Arc<jobs::AsyncPidSlot>>,
++    /// The process has nothing to do but the next simple command: a program replaces it.
++    pub(crate) replace_process: bool,
+ }
+ 
+ impl ExecutionParameters {
+@@ -275,7 +277,7 @@ impl Execute for ast::CompoundList {
+             let run_async = matches!(sep, ast::SeparatorOperator::Async);
+ 
+             if run_async {
+-                let job = spawn_async_ao_list(ao_list, shell, params).await;
++                let job = spawn_async_ao_list(ao_list, shell, params).await?;
+                 let job_formatted = job.to_pid_style_string();
+ 
+                 if shell.options().interactive && !shell.is_subshell() {
+@@ -300,47 +302,22 @@ impl Execute for ast::CompoundList {
+ }
+ 
+ /// Starts a list in the background and makes it the current job.
++///
++/// The list gets its process at once, before anything of it is looked at, as with `fork`: `$!` is known when this returns,
++/// however long the command takes to start (a FIFO or a slow substitution among its words, a slow disk). If there can be no
++/// process, that is an error.
+ async fn spawn_async_ao_list<'a, SE: extensions::ShellExtensions>(
+     ao_list: &ast::AndOrList,
+     shell: &'a mut Shell<SE>,
+     params: &ExecutionParameters,
+-) -> &'a jobs::Job {
++) -> Result<&'a jobs::Job, error::Error> {
+     #[cfg(all(unix, feature = "job-parts"))]
+-    if crate::jobpart::available() && !is_single_program(ao_list, shell) {
+-        match spawn_async_ao_list_in_process(ao_list, shell, params).await {
+-            Ok(job) => return shell.jobs_mut().add_as_current(job),
+-            // Better inside the shell than not at all.
+-            Err(e) => tracing::warn!("no process for a background list: {e}"),
+-        }
++    if crate::jobpart::available() {
++        let job = spawn_async_ao_list_in_process(ao_list, shell, params).await?;
++        return Ok(shell.jobs_mut().add_as_current(job));
+     }
+ 
+-    spawn_async_ao_list_in_task(ao_list, shell, params).await
+-}
+-
+-/// Is the list one command that is a program? Such a process does not need the shell once it has started. A name that
+-/// comes out of an expansion counts as a program: it nearly always is one, and `$!` has to be its id.
+-#[cfg(all(unix, feature = "job-parts"))]
+-fn is_single_program<SE: extensions::ShellExtensions>(
+-    ao_list: &ast::AndOrList,
+-    shell: &Shell<SE>,
+-) -> bool {
+-    let ([ast::Command::Simple(command)], [], None) = (
+-        ao_list.first.seq.as_slice(),
+-        ao_list.additional.as_slice(),
+-        &ao_list.first.timed,
+-    ) else {
+-        return false;
+-    };
+-    let Some(word) = &command.word_or_name else {
+-        return true;
+-    };
+-    let name = shell
+-        .aliases()
+-        .get(&word.value)
+-        .map_or(word.value.as_str(), |alias| {
+-            alias.split_ascii_whitespace().next().unwrap_or_default()
+-        });
+-    shell.funcs().get(name).is_none() && !shell.builtins().get(name).is_some_and(|b| !b.disabled)
++    Ok(spawn_async_ao_list_in_task(ao_list, shell, params).await)
+ }
+ 
+ #[cfg(all(unix, feature = "job-parts"))]
+@@ -417,7 +394,19 @@ async fn run_background_list<SE: extensions::ShellExtensions>(
+         return subshell.list.execute(shell, &params).await;
+     }
+ 
+-    list.execute(shell, params).await
++    // A program takes the place of the process, so that `$!` is its id.
++    let mut params = params.clone();
++    params.replace_process = matches!(
++        (
++            list.first.seq.as_slice(),
++            list.additional.as_slice(),
++            list.first.bang,
++            &list.first.timed,
++        ),
++        ([ast::Command::Simple(_)], [], false, None)
++    );
++
++    list.execute(shell, &params).await
+ }
+ 
+ async fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
+@@ -1494,6 +1483,9 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
+         mut context: PipelineExecutionContext<'_, SE>,
+         mut params: ExecutionParameters,
+     ) -> Result<ExecutionSpawnResult, error::Error> {
++        // For this command only, not for what runs in its words, in a trap or in a function.
++        let replace_process = std::mem::take(&mut params.replace_process);
++
+         let prefix_iter = self.prefix.as_ref().map(|s| s.0.iter()).unwrap_or_default();
+         let suffix_iter = self.suffix.as_ref().map(|s| s.0.iter()).unwrap_or_default();
+         let cmd_name_items = self
+@@ -1519,12 +1511,9 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
+                     }
+                 }
+                 CommandPrefixOrSuffixItem::ProcessSubstitution(kind, subshell_command) => {
+-                    let (installed_fd_num, substitution_file) = setup_process_substitution(
+-                        &context.shell,
+-                        &params,
+-                        kind,
+-                        subshell_command,
+-                    )?;
++                    let (installed_fd_num, substitution_file) =
++                        setup_process_substitution(&context.shell, &params, kind, subshell_command)
++                            .await?;
+ 
+                     params
+                         .open_files
+@@ -1633,7 +1622,16 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
+                 process_group_id: context.process_group_id,
+             };
+ 
+-            match execute_command(context, params, cmd_name, &assignments, &args).await {
++            match execute_command(
++                context,
++                params,
++                cmd_name,
++                &assignments,
++                &args,
++                replace_process,
++            )
++            .await
++            {
+                 Ok(result) => Ok(result),
+                 Err(err) => {
+                     let _ = parent_shell.display_error(&mut stderr, &err);
+@@ -1685,6 +1683,7 @@ async fn execute_command<T: Into<String>>(
+     cmd_name: T,
+     assignments: &[&ast::Assignment],
+     args: &[CommandArg],
++    replace_process: bool,
+ ) -> Result<ExecutionSpawnResult, error::Error> {
+     // Push a new ephemeral environment scope for the duration of the command. We'll
+     // set command-scoped variable assignments after doing so, and revert them before
+@@ -1721,6 +1720,7 @@ async fn execute_command<T: Into<String>>(
+     let mut cmd =
+         commands::SimpleCommand::new(context.shell, params, cmd_name.into(), args.iter().cloned());
+     cmd.process_group_id = context.process_group_id;
++    cmd.replace_process = replace_process;
+ 
+     // Arrange to pop off that ephemeral environment scope.
+     cmd.post_execute = Some(|shell| shell.env_mut().pop_scope(EnvironmentScope::Command));
+@@ -2147,7 +2147,8 @@ pub(crate) async fn setup_redirect(
+                                 params,
+                                 substitution_kind,
+                                 subshell_cmd,
+-                            )?;
++                            )
++                            .await?;
+ 
+                             let target_file = substitution_file.clone();
+                             params.open_files.set_fd(substitution_fd, substitution_file);
+@@ -2247,7 +2248,7 @@ const fn get_default_fd_for_redirect_kind(kind: &ast::IoFileRedirectKind) -> She
+     }
+ }
+ 
+-fn setup_process_substitution(
++async fn setup_process_substitution(
+     shell: &Shell<impl extensions::ShellExtensions>,
+     params: &ExecutionParameters,
+     kind: &ast::ProcessSubstitutionKind,
+@@ -2280,13 +2281,38 @@ fn setup_process_substitution(
+     // Asynchronously spawn off the subshell; we intentionally don't block on its
+     // completion.
+     let subshell_cmd = subshell_cmd.to_owned();
+-    tokio::spawn(async move {
+-        // Intentionally ignore the result of the subshell command.
+-        let _ = subshell_cmd
+-            .list
+-            .execute(&mut subshell, &child_params)
+-            .await;
+-    });
++
++    // In the process of a background list a task would end when the program replaces the process.
++    #[cfg(all(unix, feature = "job-parts"))]
++    let in_process = crate::jobpart::is_whole_process(shell.depth());
++    #[cfg(not(all(unix, feature = "job-parts")))]
++    let in_process = false;
++
++    if in_process {
++        #[cfg(all(unix, feature = "job-parts"))]
++        {
++            let list = ast::AndOrList {
++                first: ast::Pipeline {
++                    timed: None,
++                    bang: false,
++                    seq: vec![ast::Command::Compound(
++                        ast::CompoundCommand::Subshell(subshell_cmd),
++                        None,
++                    )],
++                },
++                additional: vec![],
++            };
++            crate::jobpart::spawn_background(subshell, child_params, list).await?;
++        }
++    } else {
++        tokio::spawn(async move {
++            // Intentionally ignore the result of the subshell command.
++            let _ = subshell_cmd
++                .list
++                .execute(&mut subshell, &child_params)
++                .await;
++        });
++    }
+ 
+     // Starting at 63 (a.k.a. 64-1)--and decrementing--look for an
+     // available fd.
+diff --git a/brush-core/src/jobpart.rs b/brush-core/src/jobpart.rs
+index 9300128cecd..a810bb3996a 100644
+--- a/brush-core/src/jobpart.rs
++++ b/brush-core/src/jobpart.rs
+@@ -11,8 +11,8 @@
+ //! which cost no process.
+ //!
+ //! A list in the background (`( ... ) &`, `a && b &`, `f &`) is one in every shell. It has to go on when the shell
+-//! ends or becomes another program with `exec`, and a task would end with it. Only a single program (`cmd &`) needs no
+-//! part of its own.
++//! ends or becomes another program with `exec`, and a task would end with it. A single program (`cmd &`) replaces the
++//! process of its part; it gets one too, so that `$!` is known before the program has started.
+ //!
+ //! All of this happens only once the shell's program has called [`enable`].
+ 
+diff --git a/brush-shell/tests/cases/compat/background_jobs.yaml b/brush-shell/tests/cases/compat/background_jobs.yaml
+index b9bf63e044f..ff606f9c962 100644
+--- a/brush-shell/tests/cases/compat/background_jobs.yaml
++++ b/brush-shell/tests/cases/compat/background_jobs.yaml
+@@ -171,6 +171,48 @@ cases:
+       [[ $(<pid) == "$p" ]] && echo same
+       rm -f pid
+ 
++  - name: "$! is known although the command cannot start yet"
++    stdin: |
++      mkfifo f
++      sh -c 'echo $$ >pid; cat; exit 3' <f &
++      p=$!
++      [[ -n "$p" ]] && kill -0 "$p" && echo known
++      echo data >f
++      wait "$p"; echo "status: $?"
++      [[ $(<pid) == "$p" ]] && echo "the program"
++      rm -f f pid
++
++  - name: "A slow substitution in a background command does not hold up the shell"
++    stdin: |
++      SECONDS=0
++      sh -c 'exit $1' sh "$(sleep 4; echo 5)" &
++      [[ -n $! ]] && (( SECONDS < 2 )) && echo known
++      wait $!; echo "status: $?"
++
++  - name: "$! of a background command that does not exist"
++    stdin: |
++      nosuchcommand 2>/dev/null &
++      [[ -n $! ]] && echo known
++      wait $!; echo "status: $?"
++
++  - name: "A process substitution of a background command goes on after exec"
++    stdin: |
++      cat <(sleep 0.5; echo late) &
++      exec echo replaced
++
++  - name: "A function named by an expansion goes on in the background after exec"
++    stdin: |
++      f() { sleep 0.5; echo "in $1"; sh -c 'echo first'; echo last; }
++      n=f
++      $n x &
++      exec echo replaced
++
++  - name: "A DEBUG trap does not take the place of a background program"
++    stdin: |
++      trap 'sh -c "exit 0"' DEBUG
++      sh -c 'echo ran' &
++      wait $!; echo "status: $?"
++
+   - name: "Nested background lists go on after their shell ends"
+     args:
+       - "-c"

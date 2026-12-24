@@ -12432,12 +12432,6 @@ fn ns_readlink(ns: &[u8], follow: bool) -> Result<Vec<u8>, isize> {
             else if mns != 0 { vfs::mnt::flags_of(mns, kp.mnt_id) & vfs::mnt::MNT_NOSYMFOLLOW != 0 }
             else { kp.mnt0.map_or_else(|| vfs::path_on_nosymfollow_mount(kp.bytes()), |m| m.1 & vfs::mnt::MNT_NOSYMFOLLOW != 0) };
         if no { return Err(-40); }
-        // A descriptor of the caller's: the walk goes on by the name the caller knows the file by. What the file system calls it
-        // may be a path in a mount that has no name of its own, and `..` from there leads nowhere.
-        if let Some((fd, b"")) = proc_own_fd(kp.bytes()) {
-            let at = FdPlace::of(fd);
-            if fd_hidden_host(mns, &at).is_none() { if let Some(p) = at.abs() { return Ok(p); } }
-        }
     }
     let Some(mut buf) = try_zeroed(KPATH_MAX) else { return Err(-12) };
     let m = make_vfs_msg(vfs::VFS_READLINK, &[kp.ptr() as u64, buf.as_mut_ptr() as u64, KPATH_MAX as u64]);
@@ -12446,6 +12440,37 @@ fn ns_readlink(ns: &[u8], follow: bool) -> Result<Vec<u8>, isize> {
     if r == 0 { return Err(-2); }
     buf.truncate(r as usize);
     Ok(buf)
+}
+
+/// The namespace path of the directory that the /proc link `ns` leads to, for a `..` behind it: the name the caller knows it by.
+/// (What the file system calls it may be a path in a mount that has no name of its own.) ENOENT when the caller's tree has no
+/// name for it.
+fn magic_dir(ns: &[u8], root: &[u8]) -> Result<Vec<u8>, isize> {
+    let kp = KPath::from_ns(ns.to_vec())?; // bounded: PATH_MAX
+    let mns = sched::current_mntns();
+    let b = kp.bytes();
+    // As in `ns_readlink`: a link on a nosymfollow mount is not followed.
+    let no = if mns != 0 { vfs::mnt::flags_of(mns, kp.mnt_id) & vfs::mnt::MNT_NOSYMFOLLOW != 0 }
+        else { kp.mnt0.map_or_else(|| vfs::path_on_nosymfollow_mount(b), |m| m.1 & vfs::mnt::MNT_NOSYMFOLLOW != 0) };
+    if no { return Err(-40); }
+    let dir = if let Some((fd, b"")) = proc_own_fd(b) {
+        let at = FdPlace::of(fd);
+        if fd_handle(fd) == vfs::BAD_FD || fd_hidden_host(mns, &at).is_some() { return Err(-2); }
+        // (A pipe or a socket is no directory.)
+        resolve_ns(&at.abs().ok_or(-20isize)?)?
+    } else {
+        let hop = proc_magic(b, b"root").filter(|h| h.1.is_empty()).map(|h| (h.0, true))
+            .or_else(|| proc_magic(b, b"cwd").filter(|h| h.1.is_empty()).map(|h| (h.0, false)));
+        let Some((pid, is_root)) = hop else { return Err(if proc_magic(b, b"fd").is_some() { -2 } else { -20 }) };
+        // (Something was mounted over the caller's working directory: its path leads there.)
+        if !is_root && sched::tgid_of(pid) == sched::current_tgid() && cwd_held().is_some() { return Err(-2); }
+        let (base, tm) = proc_hop(pid, is_root).ok_or(-2isize)??;
+        if tm != mns { return Err(-2); }
+        base.to_vec() // bounded: PATH_MAX
+    };
+    if !vfs::alias::under(&dir, root) || vfs::mnt::is_sb_path(&dir) && !vfs::mnt::is_sb_path(root) { return Err(-2); }
+    if ns_lstat(&dir)?.0 & 0o170000 != 0o040000 { return Err(-20); }
+    Ok(dir)
 }
 
 /// True for the /proc "magic links": `/proc/<pid>/{exe,cwd,root}` and
@@ -12522,6 +12547,8 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
     while let Some(comp) = todo.pop() {
         if comp == b"." { may_leave(&cur)?; continue; }
         if comp == b".." {
+            // Up from the directory that a /proc link leads to, not from the directory the link is in.
+            if is_magic_link(&cur) { cur = magic_dir(&cur, &jail_root)?; }
             may_leave(&cur)?;
             if cur == anchor || (cur.len() <= anchor.len() && anchor.starts_with(&cur)) {
                 if resolve & RESOLVE_BENEATH != 0 { return Err(-18); }

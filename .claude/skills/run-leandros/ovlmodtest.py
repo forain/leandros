@@ -156,7 +156,7 @@ def main():
             script = (MEMFN + "; " + SETUP + "; m0=$(memfree); f0=$(ls /proc/self/fd | wc -l); touch /tmp/go; "
                       "( n=0; while [ -e /tmp/go ]; do kmodctl rmmod overlay >/dev/null 2>&1; n=$((n+1)); done; echo $n > /tmp/bn ) & B=$!; ok=0; bad=0; i=0; "
                       "while [ $i -lt 100 ] || { [ $ok -lt 10 ] && [ $i -lt 3000 ]; }; do i=$((i+1)); if ovmount >/dev/null 2>&1; then if cat /mnt/ovm/f >/dev/null 2>&1; then ok=$((ok+1)); else bad=$((bad+1)); fi; umount /mnt/ovm >/dev/null 2>&1 || echo UM''FAIL; else bad=$((bad+1)); fi; done; "
-                      "rm -f /tmp/go; wait; echo RACE_OK=$ok RACE_BAD=$bad BN=$(cat /tmp/bn); grep -c ZOMBIE /proc/modules; grep ' /mnt/ovm ' /proc/mounts | wc -l; "
+                      "rm -f /tmp/go; wait; echo RACE_OK=$ok RACE_BAD=$bad BN=$(cat /tmp/bn); grep -ci zombie /proc/modules; grep ' /mnt/ovm ' /proc/mounts | wc -l; "
                       "kmodctl rmmod overlay >/dev/null 2>&1; echo RACE_RM_DONE; grep -c '^overlay ' /proc/modules; "
                       "m1=$(memfree); f1=$(ls /proc/self/fd | wc -l); echo MEM_DELTA_KB=$((m0-m1)) FD0=$f0 FD1=$f1; echo RACE_END")
             o = re.sub(r"\[\s*\d+\.\d+\][^\n]*", "", run(script, 580))  # kernel log lines land mid-line on a busy console
@@ -175,6 +175,8 @@ def main():
                       and int(dm.group(1)) < int(cd.group(1)) + 4096 and dm.group(2) == dm.group(3), f"{dm.group(0) if dm else ''} control {cd.group(0) if cd else ''}")
         o = run(SETUP + "; kmodctl load overlay; echo LDF_RC=$?; ovmount; cat /mnt/ovm/f; umount /mnt/ovm; echo UMF_RC=$?; kmodctl rmmod overlay; echo RMF_RC=$?; echo F_END")
         check("module still works after the race", "lowerdata" in o and "UMF_RC=0" in o and "RMF_RC=0" in o, o.strip()[-160:])
+        # The console log of this boot: the next start begins a new one.
+        log1 = d("log", timeout=60)[1]
         # second boot: blacklist
         d("stop", timeout=60)
         img = os.path.join(VAR, f"leandros-limine-{arch}.img")
@@ -187,7 +189,7 @@ def main():
             d("login", "root", "root", "180", timeout=400)
             o = run(SETUP + "; ovmount; echo BL_RC=$?; grep -c '^overlay ' /proc/modules; grep -c overlay /proc/filesystems; echo BL_END")
             check("blacklisted module: mount -t overlay fails, nothing loaded", re.search(r"BL_RC=[1-9]", o) is not None and re.search(r"BL_RC=\d+\s*\n0\s*\n0", o) is not None, o.strip()[-200:])
-        log = d("log", timeout=60)[1]
+        log = log1 + "\n" + d("log", timeout=60)[1]
         bad = [l for l in log.splitlines() if re.search(r"panic|PANIC|Oops|Data abort|ZOMBIE|STALE REACHED", l)]
         for l in [l for l in log.splitlines() if "overlay" in l.lower() and "[kmod" in l][-8:]:
             print("    kmod-log: " + l.strip()[:200])
