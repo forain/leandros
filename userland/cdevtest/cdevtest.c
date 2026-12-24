@@ -23,6 +23,8 @@
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("cdevtest: FAIL %s:%d: %s (errno %d)\n", __FILE__, __LINE__, #c, errno); fails++; } } while (0)
+/* The same for a call that gives 0 or -errno. */
+#define GIVES(c, want) do { int got_ = (c); if (got_ != (want)) { printf("cdevtest: FAIL %s:%d: %s is %d, want %d\n", __FILE__, __LINE__, #c, got_, (want)); fails++; } } while (0)
 
 struct dev { mode_t type; unsigned maj, min; const char *name; };
 static const struct dev devs[] = {
@@ -442,41 +444,57 @@ static int user_open(const char *p, int fl, unsigned uid, unsigned gid, const gi
     return r[0];
 }
 
+/* A graphical session with a login id begins and ends on VT 4. Until the first one since boot, a process without a login id may open
+ * a keyboard by the mode of its node alone (servers/evdev open_node), and this test can be the first program of a boot. */
+static void graphical_session(void) {
+    pid_t c = fork();
+    if (c == 0) {
+        int l = open("/proc/self/loginuid", O_RDWR), t = open("/dev/tty4", O_RDWR | O_NOCTTY);
+        int ok = l >= 0 && write(l, "1000", 4) == 4 && t >= 0 && ioctl(t, 0x4B3A /* KDSETMODE */, 1L /* KD_GRAPHICS */) == 0
+            && ioctl(t, 0x4B3A, 0L /* KD_TEXT */) == 0;
+        _exit(ok ? 0 : 1);
+    }
+    int st = -1;
+    waitpid(c, &st, 0);
+    CHECK(st == 0);
+}
+
 static void open_cache_cases(void) {
     struct stat st;
     /* dev_chmod_next_open: a chmod is seen by the very next open, no sleep in between */
     {
-        CHECK(user_open("/dev/null", O_RDWR, 65534, 65534, NULL, 0, NULL) == 0);
+        GIVES(user_open("/dev/null", O_RDWR, 65534, 65534, NULL, 0, NULL), 0);
         CHECK(chmod("/dev/null", 0600) == 0);
-        CHECK(user_open("/dev/null", O_RDWR, 65534, 65534, NULL, 0, NULL) == -EACCES);
+        GIVES(user_open("/dev/null", O_RDWR, 65534, 65534, NULL, 0, NULL), -EACCES);
         CHECK(chmod("/dev/null", 0666) == 0);
-        CHECK(user_open("/dev/null", O_RDWR, 65534, 65534, NULL, 0, NULL) == 0);
+        GIVES(user_open("/dev/null", O_RDWR, 65534, 65534, NULL, 0, NULL), 0);
         /* dev_node_owner: the node's own mode/uid/gid decide the open (chmod/chown on /dev take effect) */
         CHECK(mknod("/dev/cdevtest-own", S_IFCHR | 0600, makedev(1, 3)) == 0);
         CHECK(chmod("/dev/cdevtest-own", 0600) == 0);
-        CHECK(user_open("/dev/cdevtest-own", O_RDWR, 65534, 65534, NULL, 0, NULL) == -EACCES);
+        GIVES(user_open("/dev/cdevtest-own", O_RDWR, 65534, 65534, NULL, 0, NULL), -EACCES);
         CHECK(chown("/dev/cdevtest-own", 65534, 65534) == 0);
-        CHECK(user_open("/dev/cdevtest-own", O_RDWR, 65534, 65534, NULL, 0, NULL) == 0);
+        GIVES(user_open("/dev/cdevtest-own", O_RDWR, 65534, 65534, NULL, 0, NULL), 0);
         CHECK(chown("/dev/cdevtest-own", 0, 0) == 0);
-        CHECK(user_open("/dev/cdevtest-own", O_RDWR, 65534, 65534, NULL, 0, NULL) == -EACCES);
+        GIVES(user_open("/dev/cdevtest-own", O_RDWR, 65534, 65534, NULL, 0, NULL), -EACCES);
         unlink("/dev/cdevtest-own");
         /* dev_dyn_chmod: a registered device follows chmod/chown of its node */
         struct stat ds;
         if (stat("/dev/input/hotplug", &ds) == 0) {
             mode_t om = ds.st_mode & 07777; uid_t ou = ds.st_uid; gid_t og = ds.st_gid;
             CHECK(chmod("/dev/input/hotplug", 0600) == 0);
-            CHECK(user_open("/dev/input/hotplug", O_RDONLY, 65534, 65534, NULL, 0, NULL) == -EACCES);
+            GIVES(user_open("/dev/input/hotplug", O_RDONLY, 65534, 65534, NULL, 0, NULL), -EACCES);
             CHECK(chmod("/dev/input/hotplug", 0666) == 0);
-            CHECK(user_open("/dev/input/hotplug", O_RDONLY, 65534, 65534, NULL, 0, NULL) == 0);
+            GIVES(user_open("/dev/input/hotplug", O_RDONLY, 65534, 65534, NULL, 0, NULL), 0);
             CHECK(chown("/dev/input/hotplug", ou, og) == 0 && chmod("/dev/input/hotplug", om) == 0);
         }
         /* ... and a keyboard needs the login session on screen on top of the mode */
+        graphical_session();
         if (stat("/dev/input/event0", &ds) == 0) {
             mode_t om = ds.st_mode & 07777; uid_t ou = ds.st_uid; gid_t og = ds.st_gid;
             CHECK(chmod("/dev/input/event0", 0600) == 0);
-            CHECK(user_open("/dev/input/event0", O_RDONLY, 65534, 65534, NULL, 0, NULL) == -EACCES);
+            GIVES(user_open("/dev/input/event0", O_RDONLY, 65534, 65534, NULL, 0, NULL), -EACCES);
             CHECK(chmod("/dev/input/event0", 0666) == 0);
-            CHECK(user_open("/dev/input/event0", O_RDONLY, 65534, 65534, NULL, 0, NULL) == -EACCES);
+            GIVES(user_open("/dev/input/event0", O_RDONLY, 65534, 65534, NULL, 0, NULL), -EACCES);
             { int kfd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK); CHECK(kfd >= 0); if (kfd >= 0) close(kfd); }
             CHECK(chown("/dev/input/event0", ou, og) == 0 && chmod("/dev/input/event0", om) == 0);
         }
@@ -487,10 +505,10 @@ static void open_cache_cases(void) {
         CHECK(chown("/dev/cdt_g", 0, 4242) == 0);
         gid_t g[1] = { 4242 };
         /* the same path opened by callers with and without the group (a cached grant would leak across them) */
-        CHECK(user_open("/dev/cdt_g", O_RDWR, 65534, 65534, g, 1, NULL) == 0);
-        CHECK(user_open("/dev/cdt_g", O_RDWR, 65534, 65534, NULL, 0, NULL) == -EACCES);
-        CHECK(user_open("/dev/cdt_g", O_RDWR, 65534, 65534, g, 1, NULL) == 0);
-        CHECK(user_open("/dev/cdt_g", O_RDWR, 65534, 65534, NULL, 0, NULL) == -EACCES);
+        GIVES(user_open("/dev/cdt_g", O_RDWR, 65534, 65534, g, 1, NULL), 0);
+        GIVES(user_open("/dev/cdt_g", O_RDWR, 65534, 65534, NULL, 0, NULL), -EACCES);
+        GIVES(user_open("/dev/cdt_g", O_RDWR, 65534, 65534, g, 1, NULL), 0);
+        GIVES(user_open("/dev/cdt_g", O_RDWR, 65534, 65534, NULL, 0, NULL), -EACCES);
         /* dev_rdev_swap: unlink + mknod of the same name with another rdev reaches the new driver */
         CHECK(try_open("/dev/cdt_g", O_RDWR) == 0);
         CHECK(unlink("/dev/cdt_g") == 0);
@@ -521,17 +539,17 @@ static void open_cache_cases(void) {
     /* tmpfs: chmod_dir_search, rename_parent_then_open, acl_then_open */
     mkdir("/tmp/cdt_p", 0755); mkdir("/tmp/cdt_p/sub", 0755);
     int f = open("/tmp/cdt_p/sub/f", O_CREAT | O_WRONLY, 0644); if (f >= 0) close(f);
-    CHECK(user_open("/tmp/cdt_p/sub/f", O_RDONLY, 65534, 65534, NULL, 0, NULL) == 0);
+    GIVES(user_open("/tmp/cdt_p/sub/f", O_RDONLY, 65534, 65534, NULL, 0, NULL), 0);
     CHECK(chmod("/tmp/cdt_p/sub", 0700) == 0);
-    CHECK(user_open("/tmp/cdt_p/sub/f", O_RDONLY, 65534, 65534, NULL, 0, NULL) == -EACCES);
+    GIVES(user_open("/tmp/cdt_p/sub/f", O_RDONLY, 65534, 65534, NULL, 0, NULL), -EACCES);
     CHECK(chmod("/tmp/cdt_p/sub", 0755) == 0);
-    CHECK(user_open("/tmp/cdt_p/sub/f", O_RDONLY, 65534, 65534, NULL, 0, NULL) == 0);
+    GIVES(user_open("/tmp/cdt_p/sub/f", O_RDONLY, 65534, 65534, NULL, 0, NULL), 0);
     CHECK(try_open("/tmp/cdt_p/sub/f", O_RDONLY) == 0);
     CHECK(rename("/tmp/cdt_p/sub", "/tmp/cdt_p/sub2") == 0);
     CHECK(try_open("/tmp/cdt_p/sub/f", O_RDONLY) == -ENOENT);
     CHECK(try_open("/tmp/cdt_p/sub2/f", O_RDONLY) == 0);
     CHECK(chmod("/tmp/cdt_p/sub2/f", 0600) == 0);
-    CHECK(user_open("/tmp/cdt_p/sub2/f", O_RDONLY, 65534, 65534, NULL, 0, NULL) == -EACCES);
+    GIVES(user_open("/tmp/cdt_p/sub2/f", O_RDONLY, 65534, 65534, NULL, 0, NULL), -EACCES);
     {   /* acl_then_open: an access ACL granting the user read is honoured by the next open */
         unsigned char acl[4 + 5 * 8] = { 2, 0, 0, 0 };
         unsigned char *e = acl + 4;
@@ -539,9 +557,9 @@ static void open_cache_cases(void) {
         unsigned id[5] = { 0xffffffffu, 65534, 0xffffffffu, 0xffffffffu, 0xffffffffu };
         for (int i = 0; i < 5; i++) { memcpy(e, &tag[i], 2); memcpy(e + 2, &perm[i], 2); memcpy(e + 4, &id[i], 4); e += 8; }
         if (setxattr("/tmp/cdt_p/sub2/f", "system.posix_acl_access", acl, sizeof acl, 0) == 0) {
-            CHECK(user_open("/tmp/cdt_p/sub2/f", O_RDONLY, 65534, 65534, NULL, 0, NULL) == 0);
+            GIVES(user_open("/tmp/cdt_p/sub2/f", O_RDONLY, 65534, 65534, NULL, 0, NULL), 0);
             CHECK(removexattr("/tmp/cdt_p/sub2/f", "system.posix_acl_access") == 0);
-            CHECK(user_open("/tmp/cdt_p/sub2/f", O_RDONLY, 65534, 65534, NULL, 0, NULL) == -EACCES);
+            GIVES(user_open("/tmp/cdt_p/sub2/f", O_RDONLY, 65534, 65534, NULL, 0, NULL), -EACCES);
         } else printf("cdevtest: acl_then_open skipped (setxattr errno %d)\n", errno);
     }
     unlink("/tmp/cdt_p/sub2/f"); rmdir("/tmp/cdt_p/sub2"); rmdir("/tmp/cdt_p");
