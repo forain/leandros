@@ -7942,13 +7942,16 @@ fn cpu_timer_check_slow() {
 // ── Load averages (/proc/loadavg, sysinfo) ─────────────────────────────────
 //
 // Linux's exponentially-damped 1/5/15-minute averages of the number of
-// runnable tasks, sampled every 5 s from the BSP tick, in FSHIFT-11 fixed
-// point (`calc_load`). The sample is lock-free: each CPU's queue length plus
+// runnable tasks, sampled every 5 s in FSHIFT-11 fixed point (`calc_load`)
+// by the first CPU whose tick finds the time come: a CPU 0 that stands still
+// (a virtual CPU the host does not run) must not put the sample off. The sample is lock-free: each CPU's queue length plus
 // whether it is running a task (`cpuq::NR_QUEUED` / `cpuq::CURR`).
 const FSHIFT: u32 = 11;
 const FIXED_1: u64 = 1 << FSHIFT;
 const LOAD_EXP: [u64; 3] = [1884, 2014, 2037]; // 1/exp(5s/1min), 5min, 15min
-const LOAD_FREQ_TICKS: u64 = 500;              // 5 s at 100 Hz
+const LOAD_FREQ_NS: u64 = 5_000_000_000;
+/// When the next sample is due (`monotonic_ns`).
+static LOAD_NEXT_NS: AtomicU64 = AtomicU64::new(LOAD_FREQ_NS);
 static AVENRUN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static NR_RUNNING_SAMPLE: AtomicU32 = AtomicU32::new(0);
 
@@ -7960,6 +7963,18 @@ pub fn nr_running() -> u32 {
             + (cpuq::CURR[c].load(Ordering::Relaxed) != 0) as u32;
     }
     n
+}
+
+/// Every CPU's tick: take the sample if it is due and no other CPU has.
+fn calc_load_check() {
+    let due = LOAD_NEXT_NS.load(Ordering::Relaxed);
+    let now = monotonic_ns();
+    if now < due { return; }
+    // Late by whole periods: one sample, as nothing is known of the others.
+    let next = (now / LOAD_FREQ_NS + 1) * LOAD_FREQ_NS;
+    if LOAD_NEXT_NS.compare_exchange(due, next, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        calc_load_tick();
+    }
 }
 
 fn calc_load_tick() {
@@ -8588,13 +8603,11 @@ pub fn timer_tick_irq(elapsed: u64) {
     if id == 1 && mine == WDOG_SELFTEST_TICK.load(Ordering::Relaxed) {
         wdog_selftest_stall();
     }
+    calc_load_check();
     // Every CPU has its own local timer; only the BSP advances global time so
     // TIMER_TICKS keeps its 100 Hz meaning regardless of CPU count.
     if id == 0 {
         let before = TIMER_TICKS.fetch_add(elapsed, Ordering::Relaxed);
-        if before / LOAD_FREQ_TICKS != (before + elapsed) / LOAD_FREQ_TICKS {
-            calc_load_tick();
-        }
         if TLBSTAT_PRINT
             && before / TLBSTAT_PERIOD_TICKS != (before + elapsed) / TLBSTAT_PERIOD_TICKS
         {

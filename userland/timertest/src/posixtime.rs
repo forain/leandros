@@ -496,12 +496,21 @@ unsafe fn proc_loadavg() -> (u64, bool) {
     (v * 100 + frac, f4.contains(&b'/'))
 }
 
+/// The number of runnable tasks in /proc/loadavg (field 4, before the slash).
+unsafe fn proc_running() -> u64 {
+    let mut buf = [0u8; 128];
+    let n = read_file(b"/proc/loadavg\0", &mut buf);
+    let f4 = buf[..n].split(|&c| c == b' ').nth(3).unwrap_or(&[]);
+    f4.iter().take_while(|c| c.is_ascii_digit()).fold(0, |v, c| v * 10 + (c - b'0') as u64)
+}
+
 pub unsafe fn test_times_and_loadavg() -> bool {
     let name = b"times_and_loadavg\0";
     burn_cpu_ms(200);
     let mut tms = [0i64; 4];
     syscall(pnr::TIMES, tms.as_mut_ptr() as c_long);
     let utime = tms[0];
+    let before100 = proc_loadavg().0;
     let mut kids = [0 as c_int; 2];
     for k in kids.iter_mut() {
         let pid = fork();
@@ -516,8 +525,13 @@ pub unsafe fn test_times_and_loadavg() -> bool {
         }
         *k = pid;
     }
+    // For a failure: does the kernel count the two while they run (the reader itself is one more), and what was there before?
+    sleep_ms(1000);
+    let running = proc_running();
     for &k in kids.iter() { let mut st = 0; waitpid(k, &mut st, 0); }
     let (load100, slash) = proc_loadavg();
+    print_kv(b"  loadavg1_before_x100=\0", before100);
+    print_kv(b"  running_meanwhile=\0", running);
     let mut si = [0u64; 16];
     syscall(pnr::SYSINFO, si.as_mut_ptr() as c_long);
     let si_load0 = si[1]; // loads[0], << 16
