@@ -1645,6 +1645,7 @@ HOST_TIMEOUTS["hostunittest.py"] = 900  # compiles the *-tests crates; 150 to 23
 HOST_TIMEOUTS.update(dict.fromkeys(("suitetest.py", "suitex86.py", "suitea64.py"), 1800))
 HOST_TIMEOUTS["nvmodtest.py"] = 1800  # builds a kernel
 HOST_TIMEOUTS["hdmiaudtest.py"] = 900  # compiles
+HOST_TIMEOUTS["serialxfertest.py"] = 2400  # a kernel over the serial line, about 11 KiB/s
 HOST_TIMEOUTS["f2fsmagtest.py"] = 900
 HOST_TIMEOUTS["s3guesttest.py"] = 900
 HOST_TIMEOUTS["batlowtest.py"] = 2100  # own line: the table above conflicts in every merge
@@ -2974,11 +2975,8 @@ def main(argv, _claimed=False):
         if arch != "aarch64":
             print("SKIP el2boot: aarch64 only")
             return 0
-        _fl = driver._accel_flags(arch, mode)
-        if "-accel" not in _fl or not _fl[_fl.index("-accel") + 1].startswith("tcg"):
-            print("SKIP el2boot: need aarch64 under TCG (virtualization=on)")
-            return 0
         os.environ["LEANDROS_VIRT"] = "1"
+        mode = "uefi-tcg"  # EL2 for the guest is there on no accelerator, and every host can emulate
     if "kvmqemumig" in suites:
         os.environ["LEANDROS_KVMQEMU_CASE"] = "mig"  # kvmqemutest.py: skip the boot cases, run the migrate case only
     if "kvmqemuv2" in suites:

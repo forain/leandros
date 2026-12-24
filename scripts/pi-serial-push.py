@@ -6,6 +6,8 @@ uart10 console (115200 8N1) with a root shell on it. The script types
 `serrx <remote>` at the shell and streams the file as framed, CRC-checked,
 ACKed chunks (go-back-N, retransmit until good); serrx writes <remote>.part,
 fsyncs, checks the whole-file sha256 and renames. See userland/serrx/serrx.c.
+A file that gets much smaller goes packed and is unpacked over there, sha256
+checked again (a kernel is 29 MB, 5 MB packed: 10 minutes instead of an hour).
 
   pi-serial-push.py [--port P] <local> <remote>      push one file
   pi-serial-push.py [--port P] --cmd 'shell cmd'     run a command, print output
@@ -22,6 +24,7 @@ device open the script refuses and names the PID; stop the logger yourself.
 """
 import argparse
 import base64
+import gzip
 import hashlib
 import os
 import re
@@ -29,6 +32,7 @@ import select
 import socket
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -295,6 +299,35 @@ def push(port, local, remote, remote_bin):
         raise
 
 
+def unpacker(port):
+    """What unpacks a gzip file on the target, or None."""
+    probe = base64.b64encode(gzip.compress(b"unpacked", mtime=0)).decode()
+    for z in ("gzip -dc", "/bin/busybox.static gunzip -c"):
+        if "[unpacked]" in shell(port, f'echo "[$(echo {probe} | base64 -d | {z} 2>/dev/null)]"', timeout=30)[1]:
+            return z
+    return None
+
+
+def push_file(port, local, remote, remote_bin, pack=True):
+    """`push`, packed where that saves a fifth or more."""
+    with open(local, "rb") as f:
+        data = f.read()
+    packed = gzip.compress(data, 9, mtime=0) if pack and len(data) > 100_000 else data
+    z = unpacker(port) if len(packed) < len(data) * 0.8 else None
+    if not z:
+        return push(port, local, remote, remote_bin)
+    print(f"{remote}: {len(data)} B, {len(packed)} B packed", file=sys.stderr)
+    with tempfile.NamedTemporaryFile(prefix="serial-push-") as f:
+        f.write(packed)
+        f.flush()
+        push(port, f.name, remote + ".gz", remote_bin)
+    st, out = shell(port, f"{z} {remote}.gz > {remote}.part && mv {remote}.part {remote} && sync && {remote_bin} -s {remote}; "
+                          f"rm -f {remote}.gz {remote}.part", timeout=300)
+    if f"@SHA{hashlib.sha256(data).hexdigest()}." not in out:
+        die(f"{remote}: wrong after unpacking: {out.strip()[-200:]}")
+    print(f"{remote}: unpacked, sha256 OK", file=sys.stderr)
+
+
 def kexec_exec(port, marker, timeout):
     start = port.mark()
     shell(port, "/bin/kexec -e", want_status=False)
@@ -337,6 +370,7 @@ def main():
     ap.add_argument("--serrx", default=os.environ.get("LEANDROS_SERRX", "/bin/serrx"), help="receiver path on the target")
     ap.add_argument("--local-serrx", default=LOCAL_SERRX)
     ap.add_argument("--no-bootstrap", action="store_true")
+    ap.add_argument("--no-pack", action="store_true", help="send the file as it is")
     ap.add_argument("--cmd", help="run a shell command and print its output")
     ap.add_argument("--timeout", type=int, default=120)
     ap.add_argument("--kexec-exec", metavar="ARGS", help="kexec -e and verify ARGS in the new /proc/cmdline")
@@ -359,7 +393,7 @@ def main():
         if not (a.local and a.remote):
             ap.error("need <local> <remote>, --cmd or --kexec-exec")
         ensure_serrx(port, a.serrx, a.local_serrx, not a.no_bootstrap)
-        push(port, a.local, a.remote, a.serrx)
+        push_file(port, a.local, a.remote, a.serrx, not a.no_pack)
     finally:
         port.close()
 
