@@ -308,8 +308,8 @@ fn reap(ns: u16) -> bool {
     {
         let mut v = VIFS.lock();
         for &sid in st.sids.iter() {
-            // A VLAN lets go of the interface below at once: its id there is free for a new one while this one's stack waits.
-            if let Some(x) = v[sid as usize].as_mut().filter(|x| matches!(x.kind, VifKind::Vlan(_))) { x.peer = NO_PEER; }
+            // A VLAN or the like lets go of the interface below at once: its id there is free for a new one while this one's stack waits.
+            if let Some(x) = v[sid as usize].as_mut().filter(|x| x.kind.on_another()) { x.peer = NO_PEER; }
             if let Some(x) = v[sid as usize].as_ref() {
                 if x.kind == VifKind::Veth && x.peer != NO_PEER {
                     if let Some(p) = v[x.peer as usize].as_ref() {
@@ -324,6 +324,7 @@ fn reap(ns: u16) -> bool {
         }
     }
     for name in names { forget_ifctl(ns, &name); }
+    for &sid in st.sids.iter() { crate::vxlan::forget(sid); }
     if let Some(l) = st.lo {
         if let Some(d) = crate::STACKS[l as usize].lock().as_mut().and_then(|s| s.loopback_dev.as_mut()) { d.set_ns(sched::ns::NETNS_DEAD); }
     }
@@ -334,9 +335,9 @@ fn reap(ns: u16) -> bool {
     true
 }
 
-/// The VLANs on the interfaces `below`: they go with them (Linux vlan_device_event, NETDEV_UNREGISTER).
+/// The VLAN, MACVLAN and VXLAN links on the interfaces `below`: they go with them (Linux vlan_device_event, NETDEV_UNREGISTER).
 pub(crate) fn above(below: &[Sid]) -> Vec<(u16, Sid)> {
-    VIFS.lock().iter().enumerate().filter_map(|(i, x)| x.as_ref().filter(|x| matches!(x.kind, VifKind::Vlan(_)) && below.contains(&x.peer))
+    VIFS.lock().iter().enumerate().filter_map(|(i, x)| x.as_ref().filter(|x| x.kind.on_another() && below.contains(&x.peer))
         .map(|x| (x.netns, i as Sid))).collect()
 }
 

@@ -35,6 +35,8 @@ pub mod tundev;
 pub mod tunbe;
 mod framedev;
 mod l2;
+mod vxhdr;
+mod vxlan;
 mod fwd;
 mod fwd6;
 mod icmperr;
@@ -4024,10 +4026,10 @@ fn rx_one(netif: drivers::netdev::Netif, own: (&[[u8; 4]], &[[u8; 16]]), buf: &m
     let stats = &iface::STATS[netif.id as usize];
     stats.rx(len);
     if packet::on(0) { packet::tap_nic(&netif, &buf[..len], false); }
-    // Before anything looks at the packet: a priority tag comes off, and what belongs to a VLAN goes there (its own
+    // Before anything looks at the packet: a priority tag comes off, and what belongs to a VLAN or MACVLAN goes there (its own
     // stack checks it).
     let len = tunbe::untag(iface::sid_of(netif.id), &mut buf[..len]);
-    if tunbe::vlan_in(iface::sid_of(netif.id), &buf[..len]) { return Rx::Elsewhere; }
+    if tunbe::vlan_in(iface::sid_of(netif.id), &buf[..len]) || tunbe::macvlan_in(iface::sid_of(netif.id), &buf[..len]) { return Rx::Elsewhere; }
     // A source address of this host (`own`), or a loopback one, is not from the wire.
     if rxcheck::from_itself(&buf[..len], own.0, own.1) {
         stats.rx_drop.fetch_add(1, Ordering::Relaxed);
