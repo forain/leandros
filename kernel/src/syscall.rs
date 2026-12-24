@@ -22086,7 +22086,7 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
     // pipe at EOF, mio's never-drained eventfd waker, a level-writable socket)
     // can't storm a tokio reactor that registered EPOLLET. Level interests
     // (calloop's default) fire whenever a ready bit is set. A fd with no edge
-    // source (net listener, fd 0-2) reports seq None and stays level even
+    // source reports seq None and stays level even
     // under EPOLLET. K2 additionally blocks on the global poll wait-channel
     // instead of yield-spinning; see §1 of the design.
     if gd_stats() {
@@ -23772,8 +23772,7 @@ fn probe_fd_events_nested(pid: u32, fd: usize, requested: u32, depth: u32) -> u3
 /// Like `probe_fd_events`, but also returns the fd's edge-trigger event-seq
 /// so `sys_epoll_wait` can emulate EPOLLET without dropping edges. `Some(seq)`
 /// is a monotonic per-object counter for VFS fds (pipes/eventfd/timerfd — see
-/// VFS handle_poll); `None` means the fd has no edge source (net sockets, fd
-/// 0-2), so the caller must treat it level-triggered. The revents masking
+/// VFS handle_poll); `None` means the fd has no edge source, so the caller must treat it level-triggered. The revents masking
 /// matches `probe_fd_events` exactly.
 fn probe_fd_events_seq(pid: u32, fd: usize, requested: u32) -> (u32, Option<u64>, sched::PollTag) {
     probe_fd_events_seq_nested(pid, fd, requested, 0)
