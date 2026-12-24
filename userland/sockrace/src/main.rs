@@ -500,7 +500,7 @@ fn redirect_accept(o: &mut Out) {
         ms(20);
         let after = conn(dom, ty, &a);
         o.say(new == l && held && right && c1.is_ok() && after.is_err(), &format!("closed under a blocked accept, {name}"),
-              &format!("stayed blocked {held}, accept {:?}, right connection {right}, connect afterwards {after:?}", r.map(|x| x.0)));
+              &format!("closed {l}, the new one is {new}, connect to that {c1:?}, stayed blocked {held}, accept {:?}, right connection {right}, connect afterwards {after:?}", r.map(|x| x.0)));
         for fd in [Ok(new), c1, c2, after].into_iter().flatten() { shut(fd); }
     }
 }
