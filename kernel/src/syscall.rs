@@ -14186,6 +14186,9 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
     } else {
         (None, c.flags & 1 != 0, mount_point_static(c.target_str), None)
     };
+    let base = c.fstype.split('.').next();
+    // The other types look at the superblock, so they never find a mounted f2fs; `fuseblk` takes any device.
+    if base == Some("fuseblk") && dev.is_some_and(|d| crate::f2fsfs::dev_mounted(d) || crate::f2fsfs::dev_detached(d)) { return -16; } // EBUSY
     let ro_only = fl.has(fscore::FsTypeFlags::RDONLY_ONLY);
     let rw = rw.filter(|_| !read_only).zip(dev);
     if ro_only && !read_only && rw.is_none() { return -30; } // EROFS
@@ -14201,7 +14204,7 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
         }
     }
     // The owner of a FUSE mount, as in sys_mount_fuse.
-    if c.fstype.split('.').next() == Some("fuse") {
+    if matches!(base, Some("fuse" | "fuseblk")) {
         for (k, v) in ctx.params.iter_mut() {
             let kind = match k.as_str() { "user_id" => 0, "group_id" => 1, _ => continue };
             let Some(id) = v.as_deref().and_then(|v| v.parse().ok()).and_then(|id| sched::ns::to_k(kind, c.ex.userns, id)) else { return -22 };

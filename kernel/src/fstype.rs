@@ -22,8 +22,6 @@ use vfs_server as vfs;
 
 /// Not backed by a block device: listed `nodev` in /proc/filesystems.
 pub const NODEV: u32 = 1;
-/// Mountable by name but not listed in /proc/filesystems (parameter-only entries).
-pub const HIDDEN: u32 = 2;
 
 /// mount(2) of this type (the caller resolved the type; `c` has the decoded arguments).
 pub type MountFn = fn(&MountCall<'_>) -> isize;
@@ -150,7 +148,6 @@ pub fn for_each(f: &mut dyn FnMut(&FsTypeDef)) {
 pub fn proc_filesystems() -> alloc::string::String {
     let mut s = alloc::string::String::new();
     for_each(&mut |d| {
-        if d.flags & HIDDEN != 0 { return; }
         if d.flags & NODEV != 0 { s.push_str("nodev"); }
         s.push('\t');
         s.push_str(d.name);
@@ -186,11 +183,9 @@ pub fn init() {
     let _ = register(tmpfs);
     #[cfg(feature = "drv-fuse-fs")]
     let _ = register(def("fuse", NODEV, Some(sc::mount_fuse), Some(sc::umount_fuse), Some(sc::remount_fuse)));
-    // FUSE on a block device, which the mount claims; umount(2) goes through `fuse`. Only the built-in server has it.
+    // FUSE on a block device, which the mount claims; umount(2) goes through `fuse`. The module registers its own.
     #[cfg(feature = "drv-fuse-fs")]
     let _ = register(def("fuseblk", 0, Some(sc::mount_fuse), None, Some(sc::remount_fuse)));
-    #[cfg(not(feature = "drv-fuse-fs"))]
-    let _ = register(def("fuseblk", HIDDEN, None, None, None));
     #[cfg(feature = "drv-xfs-fs")]
     let _ = register(def("xfs", 0, Some(sc::mount_xfs), Some(umount_serve), Some(remount_serve)));
     // FAT12/16/32 and exFAT, read-only (lane fatread): both types are served by `fat-server` through the module-style mount.
@@ -734,16 +729,16 @@ fn finalize_now(mounts: Vec<Arc<fscore::serve::Serve>>, limit: u64) -> Vec<(allo
 
 /// `RemountFn` of the generic Serve types: going read-only writes everything back and has the server finish (the same steps
 /// as an unmount, the mount stays); EBUSY with a file open for writing or mapped shared and writable, and any error leaves the mount read-write. Back to
-/// read-write goes only a mount without a device whose server can write (an overlay with an upper layer): there was no medium to
-/// finish. Any other is EROFS, so that the caller is not told of a change that did not happen.
+/// read-write goes only a mount whose server can write and that had no medium to finish (an overlay with an upper layer, FUSE). Any other is EROFS, so that the caller is not told of a change that did not happen.
 pub(crate) fn remount_serve(_prefix: &str, port: u32, ro: bool, flags: Option<usize>, _data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
     let sv = fscore::serve::get(port)?;
     // remount,bind means the one mount, never the file system (container tools do that to their root).
     if flags.unwrap_or(0) & 4096 != 0 { return Some(0); }
-    let no_medium = MOUNTS.lock().iter().any(|m| m.port == port && m.dev.is_none());
+    // A FUSE mount of a block device (`fuseblk`) has none either: the daemon writes the device.
+    let no_medium = MOUNTS.lock().iter().any(|m| m.port == port && (m.dev.is_none() || is_remote(&m.serve)));
     if !ro {
         if !sv.is_ro() { return Some(0); }
-        if !no_medium || sv.info.features.has(fscore::FsFeatures::RDONLY) { return Some(-30); }
+        if !no_medium || sv.info.features.has(fscore::FsFeatures::RDONLY) || dev_of_port(port).is_some_and(drivers::blkdev::read_only) { return Some(-30); }
         sv.set_ro(false);
         vfs_server::set_mount_rdonly_by_port(port, false);
         return Some(0);
@@ -793,11 +788,11 @@ fn serve_unmount_inner(mp: &str, port: u32) -> Result<bool, i32> {
     if !crate::fsdetach::start_reaper() { return Err(-12); }
     let later = fscore::room::arc(ServeDetached(m.clone(), fscore::fast::key_range_of_port(port)))?;
     // A mount of a daemon or a server is out of the path tree first: nobody is led into one that is half gone, nor finds one there
-    // that no list has any more. One caller takes it out, for the others there is no mount. One with a block device stays there
-    // until its last data is written: by its entry the module of the disk's driver is known to be in use.
+    // that no list has any more. One caller takes it out, for the others there is no mount. One of a file system in the
+    // kernel stays there until its last data is written.
     // (sync(2) looks there and in the list of the detached ones first, then for the unmounts under way.)
     let _mark = fscore::detach::Finalizing::of(m.who());
-    if m.dev.is_none() && is_remote(&m.serve) && !vfs_server::unregister_mount_keep_fast(mp, m.port) { return Ok(false); }
+    if is_remote(&m.serve) && !vfs_server::unregister_mount_keep_fast(mp, m.port) { return Ok(false); }
     {
         let mut g = MOUNTS.lock();
         let Some(i) = g.iter().position(|x| Arc::ptr_eq(x, &m)) else { return Ok(false) };
@@ -841,7 +836,7 @@ pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize>
     let detach = flags & 2 != 0;
     // The handles unmapped files kept open count as open files. Closing them may wait for a daemon, so not for a lazy umount.
     if !detach { crate::syscall::drain_map_holds(); }
-    let sv = MOUNTS.lock().iter().find(|m| m.port == port).map(|m| m.serve.clone())?;
+    let (sv, dev) = MOUNTS.lock().iter().find(|m| m.port == port).map(|m| (m.serve.clone(), m.dev))?;
     let used = || sv.open_files() > 0 || crate::syscall::mmap_files_on_port(port);
     let busy = || used() || crate::syscall::cwd_or_root_in(target.as_bytes(), sched::current_mntns(), vfs::mount_made(target, port));
     let remote = is_remote(&sv);
@@ -855,9 +850,10 @@ pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize>
         // Asked again: a file opened meanwhile makes the mount busy, or (below) keeps it after MNT_DETACH.
         if !detach { crate::syscall::drain_map_holds(); if busy() { return Some(-16); } }
     }
-    // Lazy: until the last file or mapping goes, or the daemon has what was written. A mount with a medium of its own goes this
+    // Lazy: until the last file or mapping goes, or the daemon has what was written, and with a block device (`fuseblk`) has
+    // answered DESTROY. A mount with a medium of its own goes this
     // way in any case: it leaves the path tree first, and a file that was opened before that keeps it.
-    let held = detach && (keeps || used() || remote && sv.fs.sync_fs(false) == Err(fscore::EAGAIN));
+    let held = detach && (keeps || used() || remote && (sv.fs.sync_fs(false) == Err(fscore::EAGAIN) || dev.is_some()));
     if held || detach && !remote {
         if !crate::fsdetach::start_reaper() { return Some(-12); }
         let m = MOUNTS.lock().iter().find(|m| m.port == port).cloned()?;
