@@ -144,9 +144,9 @@ def main(argv):
     small = os.path.join(REPO, f"wdtfull-{run_id}.img")
     try:
         # Host logic first: no boot needed.
-        # Mac farm (no Linux cargo target there): WDT_HOST_TARGET=aarch64-apple-darwin runs the same
-        # pure-logic crate natively; WDT_CARGO_TARGET_DIR keeps the read-only tree clean. Default unchanged.
-        cargo = ["cargo", "test", "--release", "--target", os.environ.get("WDT_HOST_TARGET", "x86_64-unknown-linux-gnu")]
+        # For this machine's own target, unless WDT_HOST_TARGET names another; WDT_CARGO_TARGET_DIR keeps the read-only tree clean.
+        rustc = subprocess.run(["rustc", "-vV"], cwd=REPO, capture_output=True, text=True, errors="replace").stdout
+        cargo = ["cargo", "test", "--release", "--target", os.environ.get("WDT_HOST_TARGET") or re.search(r"^host: (\S+)", rustc, re.M)[1]]
         cenv = dict(os.environ)
         if os.environ.get("WDT_CARGO_TARGET_DIR"):
             cenv["CARGO_TARGET_DIR"] = os.environ["WDT_CARGO_TARGET_DIR"]
