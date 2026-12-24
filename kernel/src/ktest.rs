@@ -610,6 +610,7 @@ fn t_msrcall() -> T {
                         let me = unsafe { arch_x86_64::smp::arch_cpu_id() } as u64;
                         arch_x86_64::cpufreq::wrmsr_safe(0xC000_0103, me);
                         sched::preempt_enable();
+                        kthread::cond_resched();
                         core::hint::spin_loop();
                     }
                 }) { tag.push(h); }
@@ -1588,7 +1589,22 @@ fn t_workqueue() -> T {
         Some(pq) => {
             let n = Arc::new(AtomicU32::new(0));
             for _ in 0..10 { let n2 = n.clone(); pq.queue_fn(move || { n2.fetch_add(1, Ordering::AcqRel); }); }
+            pq.flush();
+            // Items that do not sleep, one after the other for 300 ms: 30 ticks are due, one or two show without a window between them.
+            let seen = Arc::new(KSpinLock::new(((usize::MAX, 0), 0u32)));
+            for _ in 0..60 {
+                let s = seen.clone();
+                pq.queue_fn(move || {
+                    kthread::udelay(5000);
+                    let cpu = unsafe { sched::cpu_id() };
+                    let at = (cpu, sched::local_ticks(cpu));
+                    let mut l = s.lock();
+                    if l.0 != at { *l = (at, l.1 + 1); }
+                });
+            }
             pq.destroy();
+            let ticks = seen.lock().1;
+            t.check(ticks >= 5, &format!("a busy queue lets its CPU tick ({} times)", ticks));
             t.check(n.load(Ordering::Acquire) == 10, "private queue ran its items and shut down");
             t.check(!pq.queue_fn(|| {}), "destroyed queue refuses work");
         }
@@ -3608,6 +3624,7 @@ fn t_memperf() -> T {
     let b = mm::phys_to_virt(pb) as *mut u8;
     for i in 0..SZ { unsafe { a.add(i).write_volatile((i * 7 + 3) as u8); } }
     let bench = |what: &str, reps: usize, bytes: usize, f: &mut dyn FnMut()| {
+        kthread::cond_resched();   // not inside a measurement
         f();
         let t0 = now();
         for _ in 0..reps { f(); }
@@ -3633,6 +3650,7 @@ fn t_memperf() -> T {
         bench("memmove 1M down+5", 32, SZ - 8, &mut || {
             core::ptr::copy(black_box(a.add(5) as *const u8), black_box(a), black_box(SZ - 8));
         });
+        kthread::cond_resched();
         // Content check: misaligned copy, then compare byte by byte.
         for i in 0..SZ { a.add(i).write_volatile((i * 13 + 1) as u8); }
         core::ptr::copy_nonoverlapping(black_box(a.add(5) as *const u8), black_box(b.add(2)), black_box(SZ - 16));

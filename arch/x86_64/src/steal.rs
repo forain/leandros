@@ -95,6 +95,9 @@ pub fn steal_ns(cpu: usize) -> u64 {
     read(cpu)
 }
 
+/// `cpu` has registered its record.
+pub fn known(cpu: usize) -> bool { cpu < MAX && REGISTERED[cpu].load(Ordering::Relaxed) }
+
 fn read(cpu: usize) -> u64 {
     let Some(phys) = base() else { return 0 };
     let rec = (mm::phys_to_virt(phys) + cpu * STRIDE) as *const u8;

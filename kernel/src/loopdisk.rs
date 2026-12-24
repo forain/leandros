@@ -77,6 +77,8 @@ fn worker(sh: Arc<Shared>) {
         });
         unsafe { (*r).done.store(if ok { OK } else { FAILED }, Ordering::Release); }
         sh.ended.wake_all();
+        // With the backing file in memory and requests always waiting nothing above sleeps, and interrupts are masked here.
+        sched::kthread::cond_resched();
     }
 }
 

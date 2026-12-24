@@ -219,6 +219,9 @@ impl WorkQueue {
                 }
                 self.finished.fetch_add(1, Ordering::AcqRel);
                 self.flush_wq.wake_all();
+                // Items that do not sleep would keep this CPU without a tick for as long as more of them come (Linux
+                // process_one_work does the same).
+                crate::kthread::cond_resched();
             }
             if self.stop.load(Ordering::Acquire) && self.list.lock().head.is_null() { break; }
         }
