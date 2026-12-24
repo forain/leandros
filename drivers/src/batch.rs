@@ -176,6 +176,8 @@ pub struct Core<'a> {
     pub counts: Counts,
     submits: u64,
     finished: bool,
+    /// Where a drop without `finish` is counted: (unfinished, errors). A test puts counters of its own here.
+    pub dropped: (&'static AtomicU64, &'static AtomicU64),
 }
 
 impl<'a> Core<'a> {
@@ -187,7 +189,8 @@ impl<'a> Core<'a> {
         let serial = !(dev.queued() && dev.has_volatile_cache());
         let mx = dev.max_transfer().max(ss);
         Self { dev, ss, serial, m: Merger::new(ss, mx, limit_bytes.min(MAX_BATCH_BYTES), MAX_BATCH_REQS), next: 0,
-               failed: Vec::new(), unlisted: None, counts: Counts::default(), submits: 0, finished: false }
+               failed: Vec::new(), unlisted: None, counts: Counts::default(), submits: 0, finished: false,
+               dropped: (&DROPPED_UNFINISHED, &DROPPED_ERRORS) }
     }
     pub fn is_serial(&self) -> bool { self.serial }
     /// How many `submit_batch` calls reached the device.
@@ -262,9 +265,9 @@ impl<'a> Core<'a> {
 impl Drop for Core<'_> {
     fn drop(&mut self) {
         if self.finished { return; }
-        DROPPED_UNFINISHED.fetch_add(1, Ordering::Relaxed);
+        self.dropped.0.fetch_add(1, Ordering::Relaxed);
         self.submit();
         let n = self.failed.len() + self.unlisted.map_or(0, |u| u.1);
-        if n != 0 { DROPPED_ERRORS.fetch_add(n as u64, Ordering::Relaxed); }
+        if n != 0 { self.dropped.1.fetch_add(n as u64, Ordering::Relaxed); }
     }
 }

@@ -400,18 +400,26 @@ mod batch_tests {
 
     #[test]
     fn drop_with_failure_is_counted_not_silent() {
-        use std::sync::atomic::Ordering;
+        use std::sync::atomic::{AtomicU64, Ordering};
         let mut d = Mock::new(true, true, 64 * 1024);
         d.fail_lba = Some(0);
-        let a = blk(1);
-        let (u0, e0) = (DROPPED_UNFINISHED.load(Ordering::Relaxed), DROPPED_ERRORS.load(Ordering::Relaxed));
-        { let mut b = Core::new(&d, 16 << 20); b.write(0, &a); }
-        assert!(DROPPED_UNFINISHED.load(Ordering::Relaxed) > u0);
-        assert!(DROPPED_ERRORS.load(Ordering::Relaxed) > e0);
+        let (a, ok) = (blk(1), blk(2));
+        // Counters of its own: the other tests of this process drop batches too.
+        static UNFINISHED: AtomicU64 = AtomicU64::new(0);
+        static ERRORS: AtomicU64 = AtomicU64::new(0);
+        let batch = || { let mut b = Core::new(&d, 16 << 20); b.dropped = (&UNFINISHED, &ERRORS); b };
+        let counted = || (UNFINISHED.load(Ordering::Relaxed), ERRORS.load(Ordering::Relaxed));
+        { let mut b = batch(); b.write(0, &a); }
+        assert_eq!(counted(), (1, 1));
         // An explicit finish is not counted as a drop.
-        let (u1, e1) = (DROPPED_UNFINISHED.load(Ordering::Relaxed), DROPPED_ERRORS.load(Ordering::Relaxed));
-        { let mut b = Core::new(&d, 16 << 20); b.write(0, &a); assert!(b.finish().is_err()); }
-        assert_eq!((DROPPED_UNFINISHED.load(Ordering::Relaxed), DROPPED_ERRORS.load(Ordering::Relaxed)), (u1, e1));
+        { let mut b = batch(); b.write(0, &a); assert!(b.finish().is_err()); }
+        assert_eq!(counted(), (1, 1));
+        // A drop that hides no failure is one all the same.
+        { let mut b = batch(); b.write(64, &ok); }
+        assert_eq!(counted(), (2, 1));
+        // Without that a batch counts for the whole system.
+        let b = Core::new(&d, 16 << 20);
+        assert!(core::ptr::eq(b.dropped.0, &DROPPED_UNFINISHED) && core::ptr::eq(b.dropped.1, &DROPPED_ERRORS));
     }
 
     #[test]
