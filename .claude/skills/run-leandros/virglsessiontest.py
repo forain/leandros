@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""virglsessiontest.py <audio|ffaudio|video|clickmove|ccterm|bttest|udevhot|gpuev|gpuevneg|minimize|notifpanel|flathub|storeclick|coreutils>
+"""virglsessiontest.py <audio|ffaudio|video|clickmove|ccterm|bttest|udevhot|gpuev|gpuevneg|minimize|notifpanel|flathub|storeclick|seatdesk|coreutils>
 
 Runs one of the virgl-COSMIC-session suites (or, for coreutils, the brush-guest
 coreutils suite) as a `host:` script of runtests.py; arch from LEANDROS_TEST_ARCH
@@ -18,6 +18,8 @@ the Mac GPU QEMU, or the box). Exit 0 iff the underlying test passes.
              (gate); signal path, notifications<->panel handshake and socket latency are info
   flathub    flathubtest.py: a real Flathub app (Flatseal) installed from dl.flathub.org and run in the sandbox on virgl (network)
   storeclick storeclicktest.py: cosmic-store's own Install click installs a Flathub app (network)
+  seatdesk   seatdesktest.py: the greeter and the desktop with `seat=1 greeter=user`: no compositor is root's, the seat
+             process gives them their keyboard, no other program of the session gets it, a switch of the terminal and back
   coreutils  coreutils-test.py against a fresh brush guest (no GPU)
 """
 import json, os, subprocess, sys, tempfile
@@ -32,13 +34,15 @@ os.makedirs(out, exist_ok=True)
 # The run-wide cmdline may carry nvrm.desktop=0 (added for drmsmoke/venustest in the same invocation); the
 # session VMs need the desktop on, so boot a private image copy without that knob.
 _rc = os.environ.get("LEANDROS_RUN_CMDLINE", "")
-if "nvrm.desktop=0" in _rc.split():
+# seatdesk: the desktop with a seat process, both options are off by default.
+_add = ["seat=1", "greeter=user"] if name == "seatdesk" else []
+if "nvrm.desktop=0" in _rc.split() or _add:
     import shutil
     _src = os.environ.get("LEANDROS_DISK_IMAGE") or os.path.join(REPO, f"leandros-limine-{arch}.img")
     _img = os.path.join(out, f"session-{arch}.img")
     shutil.copyfile(_src, _img)
     subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), _img,
-                    " ".join(t for t in _rc.split() if t != "nvrm.desktop=0")],
+                    " ".join([t for t in _rc.split() if t != "nvrm.desktop=0"] + _add)],
                    check=True, stdout=subprocess.DEVNULL)
     os.environ["LEANDROS_DISK_IMAGE"] = _img
 env = dict(os.environ, CS_REPO=REPO, CS_OUT=out, AV_REPO=REPO, AV_OUT=out, AV_ARCH=arch,
@@ -128,6 +132,8 @@ elif name == "flathub":
     ok = run([py, f"{HERE}/flathubtest.py", out]).returncode == 0
 elif name == "storeclick":
     ok = run([py, f"{HERE}/storeclicktest.py", arch, out]).returncode == 0
+elif name == "seatdesk":
+    ok = run([py, f"{HERE}/seatdesktest.py", arch, out]).returncode == 0
 elif name == "coreutils":
     env["LEANDROS_GPU"] = "none"
     env["LEANDROS_SERIAL_RAW"] = os.path.join(out, "serial-raw.txt")
