@@ -153,14 +153,24 @@ def cases(linux, host, port):
     first, _, rest = out.partition("USER")
     check("permissions", first.count("for all") == 2 and first.count("root only") == 1 and "root only" not in rest and re.search(r"SECRET_RC=[1-9]", rest), out)
 
-    # Locks between two machines. The peer's flock(1) becomes a lock of the whole file on the server, as ours does.
+    # A directory whose entries go while it is listed, as the server's file system numbers them.
+    rc, out = guest(f"rm -r {MNT}/e", 300)
+    check("rm_r_3000", rc == 0 and "No such file" in lx(f"ls -d {SRV}/e")[1], out)
+
+    # Locks between two machines. The peer's lock of the whole file becomes one on the server, as ours does. The flock of busybox opens
+    # a file read-only, and Linux's client refuses an exclusive lock through that (EBADF); so the shell opens it, and flock gets the number.
+    def peer_lock():
+        """True: the peer got the lock (and has given it back); False: refused; None: something else went wrong."""
+        out = lx(f"flock -n 9 9<> {PEER}/locked; echo RC=$?")[1]
+        return {"RC=0": True, "RC=1": False}.get(out.strip())
     lx(f": > {PEER}/locked")
+    check("the_peer_can_lock", peer_lock(), "without a lock of ours")
     guest("/bin/nfstest --lock > /dev/null 2>&1 & echo $! > /tmp/nfs.lock; sleep 2")
-    held = lx(f"flock -n {PEER}/locked true; echo RC=$?; cat /proc/locks")[1]
-    check("our_lock_holds_there", "RC=1" in held and re.search(r"POSIX\s+\S+\s+WRITE", held), held)
+    held = (peer_lock(), lx("cat /proc/locks")[1])
+    check("our_lock_holds_there", held[0] is False and re.search(r"POSIX\s+\S+\s+WRITE", held[1]), held)
     guest("kill -9 $(cat /tmp/nfs.lock)")
-    check("our_lock_goes_with_its_program", until(lambda: "RC=0" in lx(f"flock -n {PEER}/locked true; echo RC=$?")[1], 15))
-    lx(f"flock {PEER}/locked sleep 12 > /dev/null 2>&1 &")
+    check("our_lock_goes_with_its_program", until(peer_lock, 15), lx("cat /proc/locks")[1])
+    lx(f"(flock 9; sleep 12) 9<> {PEER}/locked > /dev/null 2>&1 &")
     time.sleep(1)
     out = guest("/bin/nfstest --trylock")[1]
     check("their_lock_holds_here", "REFUSED errno 11" in out, out)
