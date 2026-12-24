@@ -25,7 +25,7 @@ SCRIPT_TESTS = ["ports/apk/claude_code_install_test.py"]
 # test-smoltcp.sh (fetches crates).
 SCRIPTS = ("alloclint.py", "alpine_dev_test.py", "alpine_pins_test.py", "ec2-image-test.sh dryrun", "ec2bench/test-dryrun.sh", "imgmanifest_test.py",
            "kernel_order_test.py", "m5-ship-dir-test.sh", "netretry-test.sh", "nvidia/seamcheck.sh selftest", "pi_card_test.py", "pi_sync_test.py",
-           "pkgcache-test.sh", "remote_persist_test.py", "remote_via_linux_test.py", "sparseimg_gpt_test.py", "stale_check_test.py",
+           "pkgcache-test.sh", "remote_persist_test.py", "remote_via_linux_test.py", "run-qemu-audio-test.sh", "sparseimg_gpt_test.py", "stale_check_test.py",
            "test_pi_sync_gate.py", "toolchain/tclock_test.py", "../.claude/skills/run-leandros/runtestsfiltertest.py")
 
 

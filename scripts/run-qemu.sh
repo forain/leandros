@@ -112,6 +112,10 @@ select_audio_args() {
         echo "-audiodev wav,id=snd0,path=$LEANDROS_AUDIO_WAV"
         return
     fi
+    # `-display none`: a test or a farm machine, nobody listens. The sound device stays, without a backend.
+    case " ${QEMU_EXTRA_ARGS[*]-} " in
+        *" -display none "*) echo "-audiodev none,id=snd0"; return ;;
+    esac
     if [ "$OS" = "Darwin" ]; then
         echo "-audiodev coreaudio,id=snd0"
         return
@@ -122,7 +126,8 @@ select_audio_args() {
     # that `pa` will connect; presence in -audiodev help only means it compiled.
     if [ -n "${PULSE_SERVER:-}" ] || [ -S "${XDG_RUNTIME_DIR:-/nonexistent}/pulse/native" ]; then
         echo "-audiodev pa,id=snd0"
-    elif grep -q '\bpipewire\b' <<<"$backends"; then
+    # The same holds for pipewire: without its socket QEMU ends with "Could not create PipeWire context".
+    elif [ -S "${PIPEWIRE_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/nonexistent}}/pipewire-0" ] && grep -q '\bpipewire\b' <<<"$backends"; then
         echo "-audiodev pipewire,id=snd0"
     elif grep -q '\balsa\b' <<<"$backends"; then
         echo "-audiodev alsa,id=snd0"
