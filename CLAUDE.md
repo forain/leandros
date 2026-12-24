@@ -15,4 +15,4 @@
 - The main session plans, briefs and merges the results; keep its context lean.
 - `deep-reasoner`: hard faults, architecture, risky reviews. `fast-worker`: mechanical work, tests, measurements.
 - High-stakes decisions: run `deep-reasoner` twice with slightly different framings and synthesize the best of both.
-- The maintainer's detailed rules: `~/code/leandros-artifacts/orch/notes/RULES.md`, if it exists.
+- The maintainer's rules for lanes, batches and the board: skill `lanes`, where it is installed.
