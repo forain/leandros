@@ -663,6 +663,12 @@ fn live_serves() -> impl Iterator<Item = Arc<fscore::serve::Serve>> {
         .chain(fscore::detach::ports().filter_map(fscore::serve::get).filter(|sv| sv.info.name != "f2fs"))
 }
 
+/// sync(2) of the remote mounts that write back themselves (NFS): as on Linux it returns when the server has the data, or when the
+/// caller is killed. `syscall::sync_all` only starts them, because a suspend or a reboot must not wait for a server without a limit.
+pub fn sync_own() {
+    for sv in live_serves().filter(|sv| sv.info.features.has(fscore::FsFeatures::OWN_SYNC)) { let _ = sv.sync(); }
+}
+
 fn local_back() -> impl Iterator<Item = Arc<fscore::serve::Serve>> {
     live_serves().filter(|sv| sv.info.wpolicy == fscore::WritePolicy::Back && !sv.info.features.has(fscore::FsFeatures::REMOTE))
 }
