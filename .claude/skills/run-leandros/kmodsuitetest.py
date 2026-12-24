@@ -259,13 +259,16 @@ def main():
             check(f"nvme cycle #{i} unload", "RM_RC=0" in o, o.strip()[-120:])
             check(f"nvme cycle #{i} node gone then block 1 readable", ("No such" in o or "cannot access" in o) and MAGIC.decode() in o, o.strip()[-300:])
         # watchdog-thread lifetime: load, I/O, rmmod, 50 ms, load, I/O -- x10 (the nvme-wd thread must be gone before the text unmaps)
-        o = run("ok=0; for i in $(seq 1 10); do "
+        # The load before announced a new disk, and udevd opens each new disk to see what is on it: let it finish first (Linux refuses
+        # an rmmod under it too). A refusal after that is a failure; the lines say who has the disk open and whether it ever lets go.
+        o = run("ok=0; for i in $(seq 1 10); do udevadm settle --timeout=5 >/dev/null 2>&1; "
                 "dd if=/dev/nvme0n1 bs=4k count=64 of=/dev/null 2>/dev/null; "
-                "kmodctl rmmod nvme >/dev/null 2>&1 || { echo RMFAIL$i; break; }; usleep 50000 2>/dev/null || sleep 0.05; "
+                "E=$(kmodctl rmmod nvme 2>&1) || { echo RMFAIL$i $E; for f in /proc/[0-9]*/fd/*; do case $(readlink $f 2>/dev/null) in /dev/nvme*) p=${f#/proc/}; echo HOLDER $f $(cat /proc/${p%%%%/*}/comm);; esac; done; "
+                "r=NEVER; for j in $(seq 1 20); do sleep 0.5; kmodctl rmmod nvme >/dev/null 2>&1 && { r=TRY$j; kmodctl load nvme >/dev/null 2>&1; break; }; done; echo LATER_$r; break; }; usleep 50000 2>/dev/null || sleep 0.05; "
                 "kmodctl load nvme >/dev/null 2>&1 || { echo LDFAIL$i; break; }; "
                 "for j in $(seq 1 100); do [ -e /dev/nvme0n1 ] && break; sleep 0.1; done; "
                 "dd if=/dev/nvme0n1 bs=512 skip=1 count=1 2>/dev/null | head -c %d | grep -q %s && ok=$((ok+1)); done; echo WD_OK=$ok; echo WD_END" % (len(MAGIC), MAGIC.decode()))
-        check("nvme watchdog: 10 x (io, rmmod, 50 ms, load, io)", "WD_OK=10" in o, o.strip()[-200:])
+        check("nvme watchdog: 10 x (io, rmmod, 50 ms, load, io)", "WD_OK=10" in o, o.strip()[-500:])
         # A mount detached with a file open still uses the disk: its driver stays until the last user is gone.
         o = run("mkdir -p /mnt/kmnv; mount -t f2fs -o ro LABEL=kmodsuite /mnt/kmnv; echo DM_RC=$?; "
                 "sh -c 'exec 3</mnt/kmnv; exec sleep 300' & HP=$!; sleep 1; umount -l /mnt/kmnv; echo DU_RC=$?; "
