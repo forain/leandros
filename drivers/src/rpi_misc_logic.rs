@@ -1049,6 +1049,69 @@ pub mod sdverify {
     }
 }
 
+/// Whether multi-block requests tell the card their length first (CMD23) or are open-ended and stopped by a CMD12. Decided once per probe.
+pub mod sdcmd23 {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum Mode {
+        /// Not asked for (`sdhci.cmd23=0`, or the board's default), or no card was probed.
+        Off = 0,
+        On = 1,
+        /// The card says that it has no CMD23.
+        NoCard = 2,
+        /// The card register that tells (SCR) could not be read.
+        ScrError = 3,
+        /// The card says that it has CMD23, but is known to hang with it.
+        Quirk = 4,
+        /// The controller is older than version 3.00: no Auto CMD23.
+        Host = 5,
+    }
+
+    impl Mode {
+        pub fn from_u8(v: u8) -> Mode {
+            match v { 1 => Mode::On, 2 => Mode::NoCard, 3 => Mode::ScrError, 4 => Mode::Quirk, 5 => Mode::Host, _ => Mode::Off }
+        }
+        /// As in `/proc/leandros_sd`.
+        pub fn name(self) -> &'static str {
+            match self {
+                Mode::Off => "off", Mode::On => "on", Mode::NoCard => "no-card", Mode::ScrError => "scr-error",
+                Mode::Quirk => "quirk", Mode::Host => "host",
+            }
+        }
+    }
+
+    pub const SCR_TRIES: usize = 3;
+
+    /// Cards that hang with CMD23 (Linux drivers/mmc/core/quirks.h, `MMC_QUIRK_BLK_NO_CMD23` for SD): manufacturer, OEM id if it
+    /// matters, product name.
+    const QUIRKS: [(u8, Option<u16>, &[u8; 5]); 2] = [(0x09, None, b"AF SD"), (0x27, Some(0x5048), b"APUSD")];
+
+    /// `cid`: the 128-bit register, manufacturer in the top byte.
+    pub fn has_quirk(cid: u128) -> bool {
+        let b = cid.to_be_bytes();
+        QUIRKS.iter().any(|(man, oem, name)| b[0] == *man && oem.map_or(true, |o| b[1..3] == o.to_be_bytes()) && b[3..8] == name[..])
+    }
+
+    /// CMD23 support according to the SCR (in the order of the wire). The bit counts from version 3.00 of the SD specification on, as in Linux.
+    /// None: this is no SCR (unknown structure, or nothing but zeros).
+    pub fn scr_has_cmd23(scr: &[u8; 8]) -> Option<bool> {
+        if scr[0] >> 4 != 0 || scr.iter().all(|&b| b == 0) { return None; }
+        let v3 = scr[0] & 0xF == 2 && scr[2] & 0x80 != 0;
+        Some(v3 && scr[3] & 2 != 0)
+    }
+
+    /// `host_version`: the Host Controller Version register. `read_scr` asks the card; it is called up to `SCR_TRIES` times.
+    pub fn choose(asked: bool, host_version: u16, cid: u128, mut read_scr: impl FnMut() -> Option<[u8; 8]>) -> Mode {
+        if !asked { return Mode::Off; }
+        if host_version & 0xFF < 2 { return Mode::Host; }
+        if has_quirk(cid) { return Mode::Quirk; }
+        for _ in 0..SCR_TRIES {
+            if let Some(has) = read_scr().and_then(|s| scr_has_cmd23(&s)) { return if has { Mode::On } else { Mode::NoCard }; }
+        }
+        Mode::ScrError
+    }
+}
+
 /// Lock policy of the SD host controller mutex (`sdhci::HOST`), pure so the
 /// host tests can pin it.
 pub mod sdhost {
@@ -1229,6 +1292,61 @@ mod tests {
             assert!(issue(&mut h, true, index, false, 7, word));
             assert_eq!((h.tm, h.log.len()), (tm, 2));
         }
+    }
+
+    fn cid(man: u8, oem: u16, name: &[u8; 5]) -> u128 {
+        let mut b = [0x5Au8; 16];
+        b[0] = man;
+        b[1..3].copy_from_slice(&oem.to_be_bytes());
+        b[3..8].copy_from_slice(name);
+        u128::from_be_bytes(b)
+    }
+
+    #[test]
+    fn cmd23_quirk_cards_are_those_of_linux() {
+        use sdcmd23::has_quirk;
+        assert!(has_quirk(cid(0x09, 0x4150, b"AF SD")) && has_quirk(cid(0x09, 0, b"AF SD")));
+        assert!(has_quirk(cid(0x27, 0x5048, b"APUSD")));
+        assert!(!has_quirk(cid(0x27, 0x5049, b"APUSD")), "another OEM");
+        assert!(!has_quirk(cid(0x03, 0x5344, b"SR128")) && !has_quirk(cid(0x03, 0x5344, b"AF SD")));
+        assert!(!has_quirk(cid(0x09, 0x5048, b"APUSD")) && !has_quirk(cid(0x27, 0x5048, b"SD32G")) && !has_quirk(0));
+    }
+
+    #[test]
+    fn cmd23_support_from_the_scr() {
+        use sdcmd23::scr_has_cmd23;
+        assert_eq!(scr_has_cmd23(&[0x02, 0x45, 0x80, 0x03, 0, 0, 0, 0]), Some(true));
+        assert_eq!(scr_has_cmd23(&[0x02, 0x45, 0x80, 0x02, 0, 0, 0, 0]), Some(true));
+        // CMD20 alone; no command at all; the bit in a card older than 3.00.
+        for s in [[0x02, 0x45, 0x80, 0x01, 0, 0, 0, 0], [0x02, 0x35, 0x80, 0, 0, 0, 0, 0], [0x02, 0x35, 0, 0x02, 0, 0, 0, 0], [0x01, 0x25, 0x80, 0x02, 0, 0, 0, 0]] {
+            assert_eq!(scr_has_cmd23(&s), Some(false), "{s:x?}");
+        }
+        assert_eq!((scr_has_cmd23(&[0; 8]), scr_has_cmd23(&[0xFF; 8])), (None, None));
+    }
+
+    #[test]
+    fn cmd23_mode_and_its_reasons() {
+        use sdcmd23::*;
+        const HAS: [u8; 8] = [0x02, 0x45, 0x80, 0x03, 0, 0, 0, 0];
+        const HAS_NOT: [u8; 8] = [0x02, 0x45, 0x80, 0x01, 0, 0, 0, 0];
+        let good = cid(0x03, 0x5344, b"SR128");
+        // The answers of the card in turn; how often it was asked.
+        let run = |asked, host, cid, answers: &[Option<[u8; 8]>]| {
+            let mut n = 0;
+            let m = choose(asked, host, cid, || { n += 1; answers.get(n - 1).copied().flatten() });
+            (m, n)
+        };
+        assert_eq!(run(true, 0x1002, good, &[Some(HAS)]), (Mode::On, 1));
+        assert_eq!(run(true, 0x0003, good, &[Some(HAS_NOT)]), (Mode::NoCard, 1));
+        assert_eq!(run(true, 2, good, &[None, Some([0xFF; 8]), Some(HAS)]), (Mode::On, 3));
+        assert_eq!(run(true, 2, good, &[None, None, None, Some(HAS)]), (Mode::ScrError, 3));
+        // The card is not asked when the answer does not matter.
+        assert_eq!(run(false, 2, good, &[Some(HAS)]), (Mode::Off, 0));
+        assert_eq!(run(true, 0x9901, good, &[Some(HAS)]), (Mode::Host, 0));
+        assert_eq!(run(true, 2, cid(0x27, 0x5048, b"APUSD"), &[Some(HAS)]), (Mode::Quirk, 0));
+        let names = [(Mode::Off, "off"), (Mode::On, "on"), (Mode::NoCard, "no-card"), (Mode::ScrError, "scr-error"), (Mode::Quirk, "quirk"), (Mode::Host, "host")];
+        for (m, name) in names { assert_eq!((Mode::from_u8(m as u8), m.name()), (m, name)); }
+        assert_eq!(Mode::from_u8(77), Mode::Off);
     }
 
     #[test]
