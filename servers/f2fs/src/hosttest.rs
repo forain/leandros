@@ -862,6 +862,15 @@ fn linux_journals() {
         w32(&mut sums, 2 * B + SUM_JOFF + 2, logs[0]);
         sums[2 * B + SUM_JOFF + 6..][..SIT_ENTRY_SIZE].copy_from_slice(&img[sit..][..SIT_ENTRY_SIZE]);
         l[sit..][..SIT_ENTRY_SIZE].fill(0);
+        // The NAT block of the two files and the SIT block of the log are in copy 1; copy 0 has what the checkpoint before needs.
+        let (na, sa) = (sb.nat_addr(nids[1] / NAT_ENTRY_PER_BLK as u32) as usize, sb.sit_addr(logs[0] / SIT_PER_BLK as u32) as usize);
+        let (nb, sit_bm) = (nids[1] as usize / NAT_ENTRY_PER_BLK, r32(&c, CP_SIT_BM_SIZE) as usize);
+        for (a, away, at, i) in [(na, sb.blocks_per_seg, CP_VER_BITMAP + sit_bm, nb),
+                                 (sa, sb.seg_cnt_sit / 2 * sb.blocks_per_seg, CP_VER_BITMAP, logs[0] as usize / SIT_PER_BLK)] {
+            l.copy_within(a * B..(a + 1) * B, (a + away as usize) * B);
+            l[a * B..][..B].copy_from_slice(&img[a * B..][..B]);
+            c[at + i / 8] |= 0x80 >> (i % 8);
+        }
         // A new owner behind the place of the log is in the pack only.
         sums[511 * SSA_ENTRY..][..SSA_ENTRY].copy_from_slice(&[7, 0, 0, 0, 0, 3, 0]);
         let start = 1 + sb.cp_payload as usize;
@@ -901,7 +910,7 @@ fn linux_journals() {
     let up = CP_UMOUNT_FLAG;
     let field = |at: usize, v: u32| move |c: &mut [u8; B], _: &mut Vec<u8>| w32(c, at, v);
     // The checkpoint before has no journal of Linux: the volume as it was then.
-    let bad: [(&str, Vec<u8>); 9] = [
+    let bad: [(&str, Vec<u8>); 10] = [
         ("no node summaries in a pack with that flag", pack(up, &|c, s| { s.truncate(3 * B); let n = r32(c, CP_PACK_TOTAL) - 3; w32(c, CP_PACK_TOTAL, n); })),
         ("compacted summaries behind the end", pack(up | CP_COMPACT_SUM, &field(CP_START_SUM, 9))),
         ("compacted summaries in the commit block", pack(up | CP_COMPACT_SUM, &field(CP_START_SUM, 0))),
@@ -910,7 +919,8 @@ fn linux_journals() {
         ("a short SIT bitmap", pack(up, &|c, _| { let n = r32(c, CP_SIT_BM_SIZE) / 2; w32(c, CP_SIT_BM_SIZE, n); })),
         ("a short NAT bitmap", pack(up, &|c, _| { let n = r32(c, CP_NAT_BM_SIZE) / 2; w32(c, CP_NAT_BM_SIZE, n); })),
         ("a log outside of the volume", pack(up, &field(CP_CUR_DATA_SEGNO + 4, sb.seg_cnt_main))),
-        ("a log behind its segment", pack(up, &|c, _| w16(c, CP_CUR_NODE_BLKOFF, 513))),
+        ("a log behind its segment", pack(up, &|c, _| w16(c, CP_CUR_NODE_BLKOFF, 512))),
+        ("two logs in one segment", pack(up, &field(CP_CUR_DATA_SEGNO + 4, logs[4]))),
     ];
     for (what, l) in &bad {
         let r = look(l);
@@ -922,6 +932,14 @@ fn linux_journals() {
                       ("a wrong SIT journal", pack(up, &|_, s| w16(s, 2 * B + SUM_JOFF, 7)))] {
         assert_eq!(look(&l), 3, "{what}");
         assert!(std::fs::read(&out).unwrap() == l, "{what}: written");
+    }
+
+    // Several logs of a volume that can only be read are in segment 0: mkfs.f2fs makes it so, and Linux takes it.
+    if let Some(v) = tmp.linux_mkfs("ro", 64) {
+        let sb = SbInfo::parse(&v[..B].try_into().unwrap()).unwrap();
+        let p = LinuxPack::of(&sb, &v[sb.cp_blkaddr as usize * B..][..B].try_into().unwrap());
+        assert!(p.is_ok_and(|p| (1..6).any(|t| p.logs[t].0 == p.logs[0].0)), "a volume of mkfs.f2fs -O ro");
+        assert_eq!(after_crash_on(&v, |port| lock_vol(port).unwrap().read_only as i32), 1);
     }
 
     // Volumes that a real Linux left like that (scripts/f2fslx/fastboot.py).

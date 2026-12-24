@@ -138,6 +138,8 @@ const FEAT_RW_OK: u32 = 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x100 | 0x200 | 0x800;
 /// Flip once linux_import preserves Linux's current-segment summaries.
 const NATIVE_IMPORT_SAFE: bool = true;
 const FEAT_BLKZONED: u32 = 0x2;
+/// A volume for reading only (`mkfs.f2fs -O ro`): it has one log each for data and nodes.
+const FEAT_RO: u32 = 0x4000;
 const LX_TAG: &[u8] = b"LeandrOS lxnode";
 
 // Checkpoint offsets (within a checkpoint block)
@@ -4795,8 +4797,10 @@ impl LinuxPack {
             let (so, bo) = if t < 3 { (CP_CUR_DATA_SEGNO + 4 * t, CP_CUR_DATA_BLKOFF + 2 * t) }
                            else     { (CP_CUR_NODE_SEGNO + 4 * (t - 3), CP_CUR_NODE_BLKOFF + 2 * (t - 3)) };
             *l = (r32(cp, so), r16(cp, bo) as usize);
-            if l.0 >= sb.seg_cnt_main || l.1 > bps { return Err("the place of a log"); }
+            if l.0 >= sb.seg_cnt_main || l.1 >= bps { return Err("the place of a log"); }
         }
+        // The summaries of the second would replace those of the first. (mkfs.f2fs -O ro does so with the logs that it does not use.)
+        if sb.feat & FEAT_RO == 0 && (1..6).any(|t| logs[..t].iter().any(|l| l.0 == logs[t].0)) { return Err("two logs in one segment"); }
         let compact = flags & CP_COMPACT_SUM != 0;
         let nodes = if flags & (CP_UMOUNT_FLAG | cpflags::CP_FASTBOOT_FLAG) != 0 { 3 } else { 0 };
         let blocks = if compact {
@@ -4874,6 +4878,25 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
     let sbit = |i: usize| sit_bm[i / 8] & (0x80u8 >> (i % 8)) != 0;
     let mut blk = [0u8; BLOCK_SIZE];
     let mut n = 0usize;
+    // Both journals first: when one is of no use, nothing may be written. The checkpoint before this one needs copy 0 as it is.
+    // (The mount read the NAT journal before, see `LinuxPack::nat_journal`: without it nothing tells which files it moved)
+    let sum_read = |a: u64, b: &mut [u8; BLOCK_SIZE]| match nat_sum {
+        Some((at, sum)) if *at == a => { b.copy_from_slice(sum); true }
+        _ => mount_read(dev, a, b),
+    };
+    let mut nat_j = [0u8; SUM_JSZ];
+    let mut sit_j = [0u8; SUM_JSZ];
+    if !sum_read(cp_addr + pack.data, &mut blk) { io!("nat-journal-read"); }
+    let Some(j) = pack.nat_journal(sb, &blk[..]) else { bail!("nat-journal") };
+    nat_j.copy_from_slice(j);
+    if pack.compact {
+        sit_j.copy_from_slice(&blk[SUM_JSZ..2 * SUM_JSZ]);
+    } else {
+        if !mount_read(dev, cp_addr + pack.data + 2, &mut blk) { miss!("cold-sum-read"); blk.fill(0); }
+        sit_j.copy_from_slice(&blk[SUM_JOFF..SUM_JOFF + SUM_JSZ]);
+    }
+    let mut n_sits = r16(&sit_j, 0) as usize;
+    if n_sits > SIT_J_MAX || (0..n_sits).any(|k| r32(&sit_j, 2 + k * (4 + SIT_ENTRY_SIZE)) >= sb.seg_cnt_main) { miss!("sit-journal"); n_sits = 0; }
     let copy = |from: u64, to: u64, blk: &mut [u8; BLOCK_SIZE]| -> bool {
         rd(from, blk) && wr(to, blk)
     };
@@ -4898,24 +4921,6 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
         }
         n += 1;
     }
-    // (the mount read the NAT journal before, see `LinuxPack::nat_journal`: without it nothing tells which files it moved)
-    let sum_read = |a: u64, b: &mut [u8; BLOCK_SIZE]| match nat_sum {
-        Some((at, sum)) if *at == a => { b.copy_from_slice(sum); true }
-        _ => mount_read(dev, a, b),
-    };
-    let mut nat_j = [0u8; SUM_JSZ];
-    let mut sit_j = [0u8; SUM_JSZ];
-    if !sum_read(cp_addr + pack.data, &mut blk) { io!("nat-journal-read"); }
-    let Some(j) = pack.nat_journal(sb, &blk[..]) else { bail!("nat-journal") };
-    nat_j.copy_from_slice(j);
-    if pack.compact {
-        sit_j.copy_from_slice(&blk[SUM_JSZ..2 * SUM_JSZ]);
-    } else {
-        if !mount_read(dev, cp_addr + pack.data + 2, &mut blk) { miss!("cold-sum-read"); blk.fill(0); }
-        sit_j.copy_from_slice(&blk[SUM_JOFF..SUM_JOFF + SUM_JSZ]);
-    }
-    let mut n_sits = r16(&sit_j, 0) as usize;
-    if n_sits > SIT_J_MAX || (0..n_sits).any(|k| r32(&sit_j, 2 + k * (4 + SIT_ENTRY_SIZE)) >= sb.seg_cnt_main) { miss!("sit-journal"); n_sits = 0; }
     let n_nats = r16(&nat_j, 0) as usize;
     for k in 0..n_nats {
         let e = 2 + k * 13;
