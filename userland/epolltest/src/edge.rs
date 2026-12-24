@@ -295,6 +295,10 @@ unsafe fn nested(inner_events: c_uint) -> bool {
     // A second source, ready already when it is added, while the first one still is.
     ok &= write(e[1], [1u64].as_ptr().cast(), 8) == 8 && next(outer, 50) == 0;
     ok &= epoll_ctl(inner, EPOLL_CTL_ADD, e[1], &mut ev) == 0 && next(outer, 2000) == EPOLLIN && next(outer, 50) == 0;
+    // Sources with nothing to report come, change and go.
+    let quiet = syscall(nr::EVENTFD2, 0i64, NONBLOCK as i64) as c_int;
+    for op in [EPOLL_CTL_ADD, EPOLL_CTL_MOD, 2 /* DEL */] { ok &= epoll_ctl(inner, op, quiet, &mut ev) == 0 && next(outer, 50) == 0; }
+    close(quiet);
     // Everything read, and one more.
     for fd in e { drain(fd); }
     ok &= next(outer, 50) == 0 && next(inner, 0) == 0;
@@ -302,6 +306,57 @@ unsafe fn nested(inner_events: c_uint) -> bool {
     ok &= next(outer, 50) == 0;
     for fd in [outer, inner, e[0], e[1]] { close(fd); }
     ok
+}
+
+/// A source of an inner instance may get another name while the outer one waits: a socket that is registered before connect().
+/// What arrives later must still wake the waiter. The many other sources hide the new name, so to speak. `deep`: one more
+/// instance in between.
+unsafe fn nested_connect(deep: bool) -> bool {
+    let (l, mut a) = (socket(AF_INET, 1, 0), sockaddr_in { sin_family: AF_INET as u16, sin_port: 0, sin_addr: LOCALHOST, sin_zero: [0; 8] });
+    let mut len = 16u32;
+    if bind(l, &a, 16) != 0 || listen(l, 8) != 0 || getsockname(l, &mut a, &mut len) != 0 { return false; }
+    let inner = epoll_create1(0);
+    let mut e = [-1; 60];
+    let mut ev = epoll_event { events: EPOLLIN, data: epoll_data { u64: 1 } };
+    let mut ok = true;
+    for e in &mut e {
+        *e = syscall(nr::EVENTFD2, 0i64, NONBLOCK as i64) as c_int;
+        ok &= epoll_ctl(inner, EPOLL_CTL_ADD, *e, &mut ev) == 0;
+    }
+    let mid = if deep { epoll_create1(0) } else { -1 };
+    if deep { ok &= epoll_ctl(mid, EPOLL_CTL_ADD, inner, &mut ev) == 0; }
+    let outer = et(if deep { mid } else { inner }, EPOLLIN);
+    for _ in 0..20 {
+        let s = socket(AF_INET, 1, 0);
+        ok &= epoll_ctl(inner, EPOLL_CTL_ADD, s, &mut ev) == 0;
+        let w = Waiter { outer, inner, got: AtomicBool::new(false) };
+        let mut t = core::mem::zeroed();
+        if pthread_create(&mut t, core::ptr::null(), waiter, &w as *const _ as *mut c_void) != 0 { return false; }
+        usleep(20_000);
+        ok &= connect(s, &a, 16) == 0;
+        let c = accept(l, core::ptr::null_mut(), core::ptr::null_mut());
+        usleep(20_000); // it sleeps again
+        ok &= write(c, b"x".as_ptr().cast(), 1) == 1;
+        pthread_join(t, core::ptr::null_mut());
+        ok &= w.got.load(SeqCst);
+        close(s); close(c);
+        if !ok { break; }
+    }
+    for fd in e { close(fd); }
+    for fd in [outer, mid, inner, l] { if fd >= 0 { close(fd); } }
+    ok
+}
+
+struct Waiter { outer: c_int, inner: c_int, got: AtomicBool }
+/// Wait for edges of the outer instance until the inner one has input. A socket that is not connected may say that it is hung up.
+extern "C" fn waiter(a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let w = &*(a as *const Waiter);
+        while next(w.outer, 2000) != 0 {
+            if next(w.inner, 0) & EPOLLIN != 0 { w.got.store(true, SeqCst); break; }
+        }
+    }
+    a
 }
 
 /// The console: input that nobody reads is one edge, more of it is the next one. It answers the question for the cursor's
@@ -564,6 +619,8 @@ pub unsafe fn edge_main() -> i32 {
     check(b"edge: a unix listener that nobody accepts from\0", Some(unix_listener()));
     check(b"edge: an instance in another one\0", Some(nested(EPOLLIN)));
     check(b"edge: an instance in another one, both with EPOLLET\0", Some(nested(EPOLLIN | EPOLLET)));
+    check(b"edge: a socket in an inner instance that connects while the outer one waits\0", Some(nested_connect(false)));
+    check(b"edge: the same with one more instance in between\0", Some(nested_connect(true)));
     check(b"edge: console input that nobody reads\0", console());
     check(b"edge: a packet socket bound to an interface that is down\0", packet_bind());
     check(b"edge: questions to a pty\0", Some(pty_questions()));

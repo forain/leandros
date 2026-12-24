@@ -9505,6 +9505,18 @@ fn console_input_seq() -> (bool, u64) {
     (ready, keys.wrapping_add(answers))
 }
 
+/// What a console descriptor (0 to 2, or one of another number) has to report, and its edge counter: one look at the input.
+fn console_state(pid: u32, fd: usize) -> (u32, u64) {
+    const POLLIN: u32 = 1;
+    const POLLOUT: u32 = 4;
+    const HUNG: u64 = 1 << 62;
+    // Of a login session that was hung up: Linux hung_up_tty_poll.
+    if vfs::fd_console_hung(pid, fd) { return (POLLIN | POLLOUT | 8 /* ERR */ | 0x10 /* HUP */, HUNG); }
+    if fd == 1 || fd == 2 { return (POLLOUT, 0); }
+    let (ready, seq) = console_input_seq();
+    ((ready as u32 * POLLIN) | if fd == 0 { 0 } else { POLLOUT }, seq & (HUNG - 1))
+}
+
 /// Queue the answer to a `CSI 6 n` cursor-position report.
 ///
 /// The framebuffer is the primary console, so the reply must describe *its*
@@ -22490,12 +22502,14 @@ fn ep_filter_add(set: &mut sched::PollSet, pid: u32, e: &EpEnt) {
 
 /// Probe a nested registration through its kids (see `EpKids`): the kids
 /// that `full`, `ring` or their own state name. Returns (an armed kid fires,
-/// a kid's answer changed). A kid whose answer changed stays `ready`, so the
+/// the edge counter, a kid's answer changed). The counter is that of
+/// `epoll_nested`: it is made of the kids that fire, and those are probed on
+/// every pass. A kid whose answer changed stays `ready`, so the
 /// recheck under the rebuilt filter probes it again.
 fn ep_eval_kids(pid: u32, k: &mut EpKids, full: bool, ring: Option<&sched::WakeRing>,
-                nested_stale: bool) -> (bool, bool) {
+                nested_stale: bool) -> (bool, Option<u64>, bool) {
     use core::sync::atomic::Ordering::Relaxed;
-    let (mut fire_any, mut changed) = (false, false);
+    let (mut fire_any, mut edge, mut changed) = (false, sched::edge::EdgeFold::new(), false);
     for j in 0..k.ents.len() {
         let x = &k.ents[j];
         if !x.used || !x.armed { continue; }
@@ -22511,12 +22525,12 @@ fn ep_eval_kids(pid: u32, k: &mut EpKids, full: bool, ring: Option<&sched::WakeR
         // key whose bit it already has (see `EpCache::cgen`).
         let ch = !x.known || x.tag != tag || (nested_stale && tag.nested != 0);
         if ch { x.tag = tag; x.known = true; changed = true; }
-        let fire = cur & POLLNVAL_EP == 0 && cur != 0
-            && (it.events & EPOLLET == 0 || match seq { Some(s) => s != it.last_seq, None => true });
+        let fire = ep_fires(&it, cur, seq);
         x.ready = fire || ch;
         fire_any |= fire;
+        if fire { edge.add(it.mseq, seq); }
     }
-    (fire_any, changed)
+    (fire_any, edge.seq(), changed)
 }
 
 /// A pass that ran out of `maxevents` before reaching a nested registration:
@@ -22684,8 +22698,6 @@ fn epoll_wait_ready(pid: u32, epfd: usize, inst: u64, events_ptr: usize, maxeven
                 if oom { break; }
                 let e = &mut c.ents[i];
                 if !kids_on || !e.used || !e.known || e.tag.nested == 0 { continue; }
-                // An edge of the whole instance is asked for: only a walk of its list has the counter.
-                if items[i].events & EPOLLET != 0 { e.kids = None; continue; }
                 let ks = e.tag.nested;
                 let k = e.kids.get_or_insert_with(|| alloc::boxed::Box::new(
                     EpKids { inst: ks, ents: alloc::vec::Vec::new() }));
@@ -22752,16 +22764,15 @@ fn epoll_wait_ready(pid: u32, epfd: usize, inst: u64, events_ptr: usize, maxeven
             }
             if let Some(k) = c.ents[i].kids.as_mut() {
                 let ring = match &why_now { EpWhy::Ring(r) => Some(r), _ => None };
-                let (fire, ch) = ep_eval_kids(pid, k, full, ring, nested_stale);
+                let (fire, seq, ch) = ep_eval_kids(pid, k, full, ring, nested_stale);
                 let kready = k.ents.iter().any(|x| x.used && x.armed && x.ready);
                 let e = &mut c.ents[i];
                 if ch { dirty = true; if !listen_all { changed.push(i as u32); } }
                 e.ready = kready;
                 // Readable while a kid fires (the inner ready list is not
-                // empty); never writable. Level: a registration with EPOLLET
-                // has no kids.
+                // empty); never writable.
                 let cur = if fire { POLLIN_EP & it.events } else { 0 };
-                if cur != 0 {
+                if ep_fires(&it, cur, seq) {
                     let off = n * EPOLL_EVENT_SIZE;
                     if !(ua::write_user::<u32>(events_ptr + off, cur)
                         && ua::write_user::<u64>(events_ptr + off + EPOLL_EVENT_DATA_OFF, it.data)) {
@@ -22770,10 +22781,8 @@ fn epoll_wait_ready(pid: u32, epfd: usize, inst: u64, events_ptr: usize, maxeven
                         efault = true; c.ents[i].ready = true; break;
                     }
                     if gd_stats() { gd_fd(it.fd as usize, 0); }
-                    if it.events & EPOLLONESHOT != 0 {
-                        ep_fired(inst, &it, None);
-                        c.ents[i].armed = false;
-                    }
+                    if it.events & (EPOLLET | EPOLLONESHOT) != 0 { ep_fired(inst, &it, seq); }
+                    if it.events & EPOLLONESHOT != 0 { c.ents[i].armed = false; }
                     n += 1;
                 }
                 continue;
@@ -23704,12 +23713,7 @@ fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32, events: u32) -> u32 {
     let is_vt0 = matches!(kind0, Some(vfs::VnodeKind::DevVt { vt: 0, .. }));
     // Of a login session that was hung up: Linux hung_up_tty_poll.
     if console0 && vfs::fd_console_hung(pid, fd) { return POLLIN | POLLOUT | POLLERR | POLLHUP; }
-    if fd == 0 && console0 && !is_vt0 {
-        return if console_input_seq().0 { POLLIN } else { 0 };
-    }
-    if (fd == 1 || fd == 2) && console0 && !is_vt0 {
-        return POLLOUT;
-    }
+    if console0 && !is_vt0 { return console_state(pid, fd).0; }
     // Console proxy fds (/dev/tty, a dup'd stdin) mirror fd 0/1/2 readiness —
     // crossterm registers its /dev/tty handle in epoll and waits on it for
     // the cursor-position reply; VFS_POLL reports DevStdio not-ready, which
@@ -23717,8 +23721,7 @@ fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32, events: u32) -> u32 {
     // VT-change edge the VFS answers, not console input.
     if fd < net_server::SOCK_FD_BASE && vfs::fd_is_console_stdio(pid, fd)
         && !is_vt0 && vfs::fd_vt_number(pid, fd) != Some(0) {
-        if vfs::fd_console_hung(pid, fd) { return POLLIN | POLLOUT | POLLERR | POLLHUP; }
-        return if console_input_seq().0 { POLLIN | POLLOUT } else { POLLOUT };
+        return console_state(pid, fd).0;
     }
     // A nested epoll fd is itself pollable, and Linux reports it readable
     // exactly when its OWN interest list has at least one ready event (never
@@ -23775,8 +23778,8 @@ fn probe_fd_events_nested(pid: u32, fd: usize, requested: u32, depth: u32) -> u3
 /// Like `probe_fd_events`, but also returns the fd's edge-trigger event-seq
 /// so `sys_epoll_wait` can emulate EPOLLET without dropping edges. `Some(seq)`
 /// is a monotonic per-object counter for VFS fds (pipes/eventfd/timerfd — see
-/// VFS handle_poll); `None` means the fd has no edge source, so the caller must treat it level-triggered. The revents masking
-/// matches `probe_fd_events` exactly.
+/// VFS handle_poll); `None` means the fd has no edge source, so the caller
+/// must treat it level-triggered. The revents masking matches `probe_fd_events` exactly.
 fn probe_fd_events_seq(pid: u32, fd: usize, requested: u32) -> (u32, Option<u64>, sched::PollTag) {
     probe_fd_events_seq_nested(pid, fd, requested, 0)
 }
@@ -23823,8 +23826,7 @@ fn probe_fd_events_seq_inner(pid: u32, fd: usize, requested: u32, depth: u32, wa
     // set contributes just its own tag, which a later add wakes.
     if is_epoll_handle(fd) {
         let Some(inst) = epoll_inst_of(fd) else { return Some((POLLNVAL, None, sched::PollTag::ALL)) };
-        let (ready, seq, bits) = epoll_nested(pid, inst, depth);
-        let tag = sched::PollTag { nested: inst, ..sched::PollTag::bits(bits) };
+        let (ready, seq, tag) = epoll_nested(pid, inst, depth);
         // As in `poll_fd_state_nested`.
         let open = epoll_inst_for(fd, pid).is_some_and(|i| ep_at(&EPOLL_INSTANCES.lock(), i).is_some());
         return Some(if !open { (POLLNVAL, None, tag) } else { (if ready { POLLIN_EP & requested } else { 0 }, seq, tag) });
@@ -23859,10 +23861,8 @@ fn probe_fd_events_seq_inner(pid: u32, fd: usize, requested: u32, depth: u32, wa
         // tag; everything else here reports console input.
         if want_ofd != 0 && vfs::fd_ofd(pid, fd) != Some(want_ofd) { return None; }
         let output_only = (fd == 1 || fd == 2) && console0 && !is_vt0;
-        // The counter before the state. What an output descriptor answers changes only when its session is hung up.
-        let seq = if output_only { 0 } else { console_input_seq().1 };
-        let hung = (vfs::fd_console_hung(pid, fd) as u64) << 62;
-        return Some((probe_fd_events(pid, fd, requested), Some(hung | seq & ((1 << 62) - 1)), console_poll_tag(!output_only)));
+        let (state, seq) = console_state(pid, fd);
+        return Some(((state & requested) | (state & (POLLERR | POLLHUP)), Some(seq), console_poll_tag(!output_only)));
     }
     // Net sockets: a connected AF_UNIX socket and every inet socket (TCP,
     // UDP, ICMP, TCP listeners) carry an edge-seq (data[16]==1) so an
@@ -23929,19 +23929,21 @@ fn reply_poll_tag(reply: &Message) -> sched::PollTag {
 const POLL_REPLY_KEYS: u8 = sched::POLL_REPLY_KEYS;
 
 /// What an epoll fd watched by another epoll or by poll/select answers: is
-/// anything of its own list ready, its edge counter (made of those of its
-/// list, `sched::edge::EdgeFold`, and of the registrations' numbers, so an
-/// `epoll_ctl` is an edge too), and the OR of the list's tags with its own.
+/// anything of its own list ready, its edge counter (made of those of what is
+/// ready in its list, `sched::edge::EdgeFold`, and of the registrations'
+/// numbers, so an `epoll_ctl` that finds something is an edge too), and the
+/// tag: the OR of the list's bits with its own, and a number that changes with
+/// any of its tags (`PollTag::nested`).
 /// Recurses through nested epoll fds; at the nesting limit it cannot look, so
 /// it answers not ready (that only delays an event) and `POLL_TAG_ALL`
 /// (broadcast) rather than narrowing. The EPOLL_INSTANCES lock is dropped
 /// before each probe (invariant 82d0cc3).
-fn epoll_nested(pid: u32, inst: u64, depth: u32) -> (bool, Option<u64>, u64) {
-    if depth >= EPOLL_MAX_NEST { return (false, None, sched::POLL_TAG_ALL); }
+fn epoll_nested(pid: u32, inst: u64, depth: u32) -> (bool, Option<u64>, sched::PollTag) {
+    if depth >= EPOLL_MAX_NEST { return (false, None, sched::PollTag { nested: inst, ..sched::PollTag::ALL }); }
     // The instance's own tag first: an epoll_ctl on it must reach whoever
     // watches it (see sys_epoll_ctl).
     let mut mask = epoll_self_tag(inst);
-    let (mut ready, mut edge) = (false, sched::edge::EdgeFold::new());
+    let (mut ready, mut edge, mut tags) = (false, sched::edge::EdgeFold::new(), sched::edge::Mix::new());
     let mut i = 0;
     while let Some(interest) = ep_item(inst, i) {
         i += 1;
@@ -23950,11 +23952,12 @@ fn epoll_nested(pid: u32, inst: u64, depth: u32) -> (bool, Option<u64>, u64) {
         let (cur, seq, tag) = probe_interest(pid, inst, &interest, depth + 1);
         if CHURN_STATS && tag.bits == sched::POLL_TAG_ALL { churn_all_tag_note(pid, interest.fd as usize); }
         mask |= tag.bits;
+        for v in [tag.bits, tag.n as u64, tag.keys[0], tag.keys[1], tag.keys[2]] { tags.add(v); }
         let fire = ep_fires(&interest, cur, seq);
         ready |= fire;
-        edge.add(interest.mseq, seq, fire);
+        if fire { edge.add(interest.mseq, seq); }
     }
-    (ready, edge.seq(), mask)
+    (ready, edge.seq(), sched::PollTag { nested: inst, keys: [tags.get(), 0, 0], ..sched::PollTag::bits(mask) })
 }
 
 /// The tag `epoll_ctl` on instance `inst` wakes (see sys_epoll_ctl).
