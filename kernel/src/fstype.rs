@@ -27,8 +27,9 @@ pub const HIDDEN: u32 = 2;
 
 /// mount(2) of this type (the caller resolved the type; `c` has the decoded arguments).
 pub type MountFn = fn(&MountCall<'_>) -> isize;
-/// umount(2) of the mount at `target`; None = no mount of this type there.
-pub type UmountFn = fn(target: &str, umount_flags: usize) -> Option<isize>;
+/// umount(2) of the mount `e` at `target`, the one the caller has looked at: another one there stays. None = it is not of this
+/// type, or it is gone.
+pub type UmountFn = fn(target: &str, e: &vfs::MountEntry, umount_flags: usize) -> Option<isize>;
 /// Remount of the mount at `prefix` (served on `port`): `ro`, the mount(2) flags word (None from
 /// fsconfig) and the option string, fetched lazily. None = nothing of this type to remount there.
 pub type RemountFn = fn(prefix: &str, port: u32, ro: bool, flags: Option<usize>, data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize>;
@@ -824,9 +825,7 @@ pub fn umount_begin(port: u32) {
 /// `UmountFn` of every Serve-based type. A mount with an open file, a mapping or a task's cwd inside is EBUSY (FUSE and
 /// overlay included) unless MNT_DETACH, which removes the mount from the path tree now and
 /// keeps the server, device fence and type pin until the last reference drops (`reap_detached`).
-pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
-    // Two mounts may stand on one name: the last one covers the others. One is chosen here, for every step below.
-    let e = vfs_server::top_mount_at(target)?;
+pub fn umount_serve(target: &str, e: &vfs::MountEntry, flags: usize) -> Option<isize> {
     // `umount_overlay` gives back the layers too. This function is asked first, by the types registered before it.
     if e.fstype == "overlay" { return None; }
     let port = e.port;
