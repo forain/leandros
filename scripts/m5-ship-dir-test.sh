@@ -40,7 +40,9 @@ mkdir -p "$T/jobs/1/there-ovlmodvar-x86_64-$D"; before="$(ls "$HOME/code/leandro
 left() { ls "$HOME/code/leandros-artifacts" | sed -n 's/^m5-session-ship-//p' | cut -d- -f1,2 | tr '\n' ' '; }
 "$C" --trees "$T/jobs" --hours 0 >/dev/null; is "the clean-up only lists" "$(ls "$HOME/code/leandros-artifacts")" "$before"
 "$C" --trees "$T/jobs" --remove >/dev/null; is "a copy changed lately stays" "$(ls "$HOME/code/leandros-artifacts")" "$before"
-(cd "$SH-used-kmodvar-x86_64-$D" && exec sleep 60) & bg=$!; sleep 0.3
+(cd "$SH-used-kmodvar-x86_64-$D" && exec sleep 600) & bg=$!
+# in the directory once it is sleep
+for _ in $(seq 600); do case "$(ps -o comm= -p $bg)" in *sleep) break;; esac; sleep 0.1; done
 "$C" --trees "$T/jobs" --hours 0 --remove >/dev/null; kill $bg
 is "a half removed copy goes, one that is being removed stays" "$(ls -A "$HOME/code/leandros-artifacts" | grep -c removing)" 1
 is "only unused variants without a tree go" "$(left)" "leandros-slot9 pid-kmodvar rw-0a1b2c there-ovlmodvar used-kmodvar "
