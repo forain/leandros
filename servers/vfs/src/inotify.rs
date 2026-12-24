@@ -915,7 +915,8 @@ fn note_closed(ofd: u32) {
     let (note, still) = {
         let mut ns = NOTES.lock();
         let Some(note) = ns.remove(ofd) else { return };
-        let still = ns.values().any(|o| (o.path == note.path || (o.id != (0, 0) && o.id == note.id)) && o.unlinked);
+        // Only a removed file needs to know, and the search visits every chain of the map.
+        let still = note.unlinked && ns.values().any(|o| (o.path == note.path || (o.id != (0, 0) && o.id == note.id)) && o.unlinked);
         (note, still)
     };
     let d = if note.isdir { IN_ISDIR } else { 0 };
