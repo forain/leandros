@@ -6,7 +6,7 @@ guest shell over QEMU's serial socket, /bin/serrx receives. Cases:
   1. bootstrap: a fresh receiver path is typed in as base64 (head | base64 -d)
      and then used for a 64 KiB random file. The receiver is the one the build
      left, or in a tree that came without the build's programs the image's;
-  2. the kernel (29 MB, 5 MB packed: 8 minutes at 11 KiB/s, more on a faster line) + initrd pushed into /boot/pi/trial, kexec'd with
+  2. the kernel (29 MB, 5 MB packed: 8 minutes at 11 KiB/s) + initrd pushed into /boot/pi/trial, kexec'd with
      --reuse-cmdline + extras, and the new kernel's /proc/cmdline checked.
 The VM ends up in the kexec'd kernel: run this test alone (runtests serialxfer).
 """
