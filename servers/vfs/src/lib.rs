@@ -14685,9 +14685,11 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
             drop(tbls);
             let n = count.min(MAX_RW_COUNT);
             // Fault-tolerant page-sized copies from the shared zero page: a
-            // fault ends the read short (EFAULT if nothing was written).
+            // fault ends the read short (EFAULT if nothing was written). So does a kill, after each page as on Linux: a program
+            // being killed may pass the memory limit, and would fill the rest of its buffer.
             let mut done = 0usize;
             while done < n {
+                if done != 0 && sched::signal::fatal_signal_pending_fast() { return val_reply(done as u64); }
                 let cnt = (n - done).min(4096);
                 if unsafe { sched::uaccess::copy_raw(buf.add(done), TMP_ZERO_PAGE.as_ptr(), cnt) } != 0 {
                     return if done > 0 { val_reply(done as u64) } else { err_reply(-14) };

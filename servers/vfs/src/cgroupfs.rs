@@ -339,7 +339,7 @@ fn parse_bytes(d: &[u8]) -> Result<u64, isize> {
 /// Called without `CHANGE`, which other cgroups need meanwhile, but with a hold on this one.
 fn wait_mem_max(cg: CgId, pages: usize) -> isize {
     for _ in 0..1000 {
-        if memcg::used(cg) <= pages || !sched::oom::memcg_step(cg) || sched::signal::fatal_signal_pending() { break; }
+        if memcg::used(cg) <= pages || !sched::oom::memcg_step(cg, 1) || sched::signal::fatal_signal_pending() { break; }
         sched::kthread::sleep_ns(5_000_000);
     }
     0

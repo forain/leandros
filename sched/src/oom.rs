@@ -434,8 +434,9 @@ fn memcg_reclaim(cg: crate::cgroup::CgId, now: u64) -> bool {
 
 /// The limit of cgroup `cg` refused the running task a page: end a process of that cgroup, or wait for the one chosen before.
 /// Returns true when the access should be retried, false when nothing in it can be killed.
-pub fn on_memcg_oom(cg: crate::cgroup::CgId) -> bool {
-    let r = memcg_step(cg);
+/// `need`: the pages the access needs at once.
+pub fn on_memcg_oom(cg: crate::cgroup::CgId, need: usize) -> bool {
+    let r = memcg_step(cg, need);
     if r { crate::yield_now("memcg: waiting for the victim"); }
     r
 }
@@ -444,16 +445,16 @@ pub fn on_memcg_oom(cg: crate::cgroup::CgId) -> bool {
 /// for a system call that waits and tries again.
 pub fn refused_by_limit() -> Option<bool> {
     if !mm::memcg::on() { return None; }
-    let cg = crate::with_current_slot(|s| s.mem_refused.swap(0, Ordering::Relaxed)).unwrap_or(0);
-    (cg != 0).then(|| memcg_step(cg as crate::cgroup::CgId))
+    let v = crate::with_current_slot(|s| s.mem_refused.swap(0, Ordering::Relaxed)).unwrap_or(0);
+    (v != 0).then(|| memcg_step(v as crate::cgroup::CgId, (v >> 16) as usize))
 }
 
-/// One step towards `cg` being below its limit: true when it is, or when its page cache gave pages back, is being written back,
+/// One step towards `cg` having room for `need` pages: true when it has, or when its page cache gave pages back, is being written back,
 /// or when a victim is on its way out or was just chosen.
-pub fn memcg_step(cg: crate::cgroup::CgId) -> bool {
+pub fn memcg_step(cg: crate::cgroup::CgId, need: usize) -> bool {
     let i = cg as usize % crate::cgroup::CG_MAX;
     // A task on its way out may pass the limit (`memcg::Hooks::dying`), so a victim that waits here itself does not wait long.
-    if !mm::memcg::full(cg) || crate::signal::fatal_signal_pending() { return true; }
+    if !mm::memcg::full(cg, need) || crate::signal::fatal_signal_pending() { return true; }
     let now = unsafe { crate::arch_monotonic_ns() };
     let v = CG_VICTIM[i].load(Ordering::Relaxed);
     if v != 0 {

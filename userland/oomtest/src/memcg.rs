@@ -199,6 +199,17 @@ fn tables_count() -> Result<(), String> {
     want(signaled(st) == Some(9), || format!("page tables over the limit: status {st:#x}, wanted SIGKILL"))
 }
 
+/// Whatever the last thing is that finds no room, a page or the page table for it: the process ends, it does not fault for ever.
+fn table_at_limit() -> Result<(), String> {
+    let g = Cg::new(ROOT, "oomt11")?;
+    for k in 0..70 {
+        put(&g.f("memory.max"), &(4 * MIB + k * 4096).to_string())?;
+        let st = reap(g.child(|| { unsafe { crate::alarm(20) }; touch(8); 0 }));
+        want(signaled(st) == Some(9), || format!("8 MiB under a limit of 4 MiB and {k} pages: status {st:#x}, wanted SIGKILL (0xe: it hung)"))?;
+    }
+    Ok(())
+}
+
 /// The page cache counts, and makes room when the limit is reached: nobody is ended for it.
 fn cache_makes_room() -> Result<(), String> {
     const FILE: &str = "/root/oommemcg.bin";
@@ -337,7 +348,7 @@ pub fn run() -> u32 {
     }
     let mut bad = 0;
     for (name, f) in [("memcg_counts", counts as fn() -> Result<(), String>), ("memcg_limit_kills", limit_kills), ("memcg_parent_limit", parent_limit),
-                      ("memcg_shared", shared_counts), ("memcg_cache", cache_makes_room), ("memcg_writer", writer_waits), ("memcg_tables", tables_count), ("memcg_moved", moved), ("memcg_group", group), ("memcg_removed", removed), ("memcg_removal_cut", removal_cut)] {
+                      ("memcg_shared", shared_counts), ("memcg_cache", cache_makes_room), ("memcg_writer", writer_waits), ("memcg_tables", tables_count), ("memcg_table_edge", table_at_limit), ("memcg_moved", moved), ("memcg_group", group), ("memcg_removed", removed), ("memcg_removal_cut", removal_cut)] {
         bad += match f() { Ok(()) => crate::pass(name, String::new()), Err(e) => crate::fail(name, e) };
     }
     bad

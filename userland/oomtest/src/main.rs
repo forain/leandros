@@ -75,6 +75,7 @@ extern "C" {
     fn _exit(code: i32) -> !;
     fn ftruncate(fd: i32, len: i64) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
+    fn alarm(seconds: u32) -> u32;
     fn munmap(addr: *mut u8, len: usize) -> i32;
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
     fn open(path: *const std::ffi::c_char, flags: i32, mode: u32) -> i32;
