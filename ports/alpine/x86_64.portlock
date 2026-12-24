@@ -52,7 +52,7 @@ pkg cross,gstreamer,libflatpak,nvk-tests,pipewire file 5.48-r0 main Q19jvcKtQsBf
 pkg libflatpak flatpak 1.18.6-r1 community Q1Rm/uepyJwDsXJRBMVg6NnRwQ/G0= c531b9260ea00b7222e6c5fe5235ba7b493f33fd1b7c1ecc0b4bc12317a6b7c8
 pkg libflatpak flatpak-libs 1.18.6-r1 community Q13tE3AzRzxpBOYC26nRAghF8ArqM= 1a7ae819cfcda6f9e98e8381716a16a2478381226cca6999c00dbad03e61b2dc
 pkg gstreamer,libflatpak fontconfig 2.18.4-r0 main Q1WvoqTtwT0mUu4DEnvwPTTxTOfb4= 8c9a6ba86895c11d7f85ec4f98347eb2e5565ff342fd46bb43d37d8018ab7d2d
-pkg cross,gstreamer,nvk-tests,pipewire fortify-headers 3.0.4-r1 main Q1rgDkrxj2Mz9ICA1vpOGLr/0mj7Y= 0aa5a8e8d22c28c95d49740714eb71436ec27fff5e806f4d67bcae8087e02f65
+pkg cross,gstreamer,nvk-tests,pipewire fortify-headers 3.0.4-r2 main Q1GeTMDzZdNNt4sEevL++NR5YV6T4= 431f97d30c2373b8711685280003a6867af206a8a269081910bf1ea0a29e8a01
 pkg gstreamer,libflatpak freetype 2.14.3-r0 main Q1inTeCTllWaiIzsEB0gXPSI2KScY= 09d76fde675a9ca3cfeb83d72fb09cb2e9ccf79b2937daa05a1af9a37a6b7815
 pkg gstreamer,libflatpak fribidi 1.0.18-r1 main Q1d9xsy0CRZKu4haxTvMyvm7I3NMQ= 276dc95a682a1a1b485d44e6f7ad268eb3630b1080416ff695a38c3ac56d7640
 pkg libflatpak fuse-common 3.18.3-r0 main Q1Y0cbVu9PbSFeraGWazNc2MCOxzM= 29a677fb5ca632f5cd1eb5036d7e1c0a530aa0727a9f088f6e3498e4d071e508
