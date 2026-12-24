@@ -67,7 +67,7 @@ while n:
     b = f.read(min(n, 1 << 24)); assert b; h.update(b); n -= len(b)
 print(h.hexdigest())' "$1" "$2" "$3"; }
 hpart() { local a b; a=$(pent "$1" "$2" "First sector"); b=$(pent "$1" "$2" "Last sector"); hrange "$1" "$a" $((b - a + 1)); }
-hgpt() { echo "$(dd if="$1" bs=1m count=1 2>/dev/null | shasum -a 256 | cut -d' ' -f1) $(dd if="$1" bs=1m skip=$(( $(file_size "$1") / 1048576 - 1 )) 2>/dev/null | shasum -a 256 | cut -d' ' -f1)"; }
+hgpt() { echo "$(dd if="$1" bs=1048576 count=1 2>/dev/null | shasum -a 256 | cut -d' ' -f1) $(dd if="$1" bs=1048576 skip=$(( $(file_size "$1") / 1048576 - 1 )) 2>/dev/null | shasum -a 256 | cut -d' ' -f1)"; }
 esp_snap() { # foreign ESP files only: names + hashes
     local d="$WORK/espsnap"; rm -rf "$d"; mkdir -p "$d"; mcopy -s -n -i "$1@@2M" :: "$d" 2>/dev/null
     (cd "$d" && find . -type f ! -path './EFI/leandros/*' ! -name leandros.conf ! -name NvVars | LC_ALL=C sort | xargs shasum -a 256) | shasum -a 256 | cut -d' ' -f1
