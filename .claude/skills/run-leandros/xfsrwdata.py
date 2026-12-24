@@ -48,8 +48,13 @@ def sums(out, tag):
 
 
 def other(a, b):
-    """The files whose sums are not the same (or not there), for the output."""
-    return [f"{n}: {a[n]} / {b[n]}" for n in NAMES.split() if not a[n] or a[n] != b[n]]
+    """The files whose sums are not the same, for the output. (A sum that is not there: see `unread`.)"""
+    return [f"{n}: {a[n]} / {b[n]}" for n in NAMES.split() if a[n] and b[n] and a[n] != b[n]]
+
+
+def unread(**by):
+    """The files without a sum: reading them failed, whatever the others say."""
+    return [f"{who}: {n}" for who, s in by.items() for n in NAMES.split() if not re.fullmatch("[0-9a-f]{64}", s[n] or "")]
 
 
 def on_disk(img, name):
@@ -114,6 +119,8 @@ def main():
             "dd if=/dev/urandom of=/tmp/r bs=1M count=24 iflag=fullblock 2>/dev/null; echo RSIZE=$(wc -c < /tmp/r | tr -d ' '); cp /tmp/r $M/big; echo CP=$?; same /tmp/r $M/big; echo CMP=$?; same /tmp/r /bin/sh; echo CMPNOT=$?; "
             "sync; echo 3 > /proc/sys/vm/drop_caches; same /tmp/r $M/big; echo CMPCOLD=$?; "
             "echo one > $M/app; echo two >> $M/app; echo APP=$(cat $M/app | tr '\\n' ,); "
+            # files with less than a sector: two appends, one write, and one that Linux wrote; from the disk
+            "echo short > $M/tiny; sync; echo 3 > /proc/sys/vm/drop_caches; echo TINY=$(cat $M/app $M/tiny $M/f1 | tr '\\n' ,); "
             "cp $M/big $M/cut; truncate -s 5000001 $M/cut; truncate -s 9000000 $M/cut; "
             "head -c 5000001 $M/cut > /tmp/c1; head -c 5000001 /tmp/r > /tmp/c2; same /tmp/c1 /tmp/c2; "
             "echo CUT=$?,$(wc -c < /tmp/c1 | tr -d ' '),$(wc -c < $M/cut | tr -d ' '),$(tail -c 3999999 $M/cut | tr -d '\\0' | wc -c | tr -d ' '); "
@@ -138,6 +145,7 @@ def main():
         check("a copy reads back, also from the disk", (val(out, "CP"), val(out, "CMP"), val(out, "CMPCOLD")) == ("0", "0", "0"), out)
         check("control: a file with other contents is not taken for the copy", val(out, "CMPNOT") == "1", out)
         check("append", val(out, "APP") == "one,two,", out)
+        check("files of a few bytes are read from the disk", val(out, "TINY") == "one,two,short,one,", f"TINY={val(out, 'TINY')}")
         check("a file cut and made longer reads zeros behind the cut", val(out, "CUT") == "0,5000001,9000000,0",
               f"CUT={val(out, 'CUT')} (first other byte: file, its copy, the source's copy) CUTAT={val(out, 'CUTAT')}")
         check("the same bytes before the cut in the file and its copies", val(out, "CUTAT") == "same,same,same", f"CUTAT={val(out, 'CUTAT')}")
@@ -164,6 +172,8 @@ def main():
         check("killmt: processes killed while they write and sync leave a volume that can be unmounted", val(out, "KILLMT") == "0" and val(out, "LEFT") == "0", out)
         check("B: a file is written and fsynced", val(out, "BMNT") == "0" and val(out, "KEPT") == "0" and len(val(out, "KSUM") or "") == 64 and val(out, "KSUM") == val(out, "RSUM"), out)
         ksum, written, cold, killed = val(out, "KSUM"), sums(out, "W"), sums(out, "C"), sums(out, "K")
+        check("every file can be read: warm, after a new mount, after the kills", not unread(written=written, cold=cold, killed=killed),
+              f"{unread(written=written, cold=cold, killed=killed)} {' '.join(re.findall(r'sha256sum: .*', out)[:3])}")
         check("the copies are the source", written["big"] == written["again"] == ksum, f"{written} {ksum}")
         check("after umount and mount the files are what was written", val(out, "REMNT") == "0" and not other(written, cold), f"{other(written, cold)}")
         check("after the kills too", val(out, "UMNT2") == "0" and not other(cold, killed), f"{other(cold, killed)}")
@@ -174,6 +184,7 @@ def main():
         check("A: xfs_repair -n clean", r.returncode == 0, r.stdout + r.stderr)
         lx = x.linux_sh(a, tmp, "cd /mnt/t && " + sums_cmd("L", ".") + "echo S=$(cat s/* | wc -l) X=$(getfattr -d attr 2>/dev/null | grep -c user.n)")
         linux = sums(lx, "L")
+        check("A: Linux can read every file", not unread(linux=linux), f"{unread(linux=linux)}")
         check("A: Linux reads the same", not other(written, linux), f"{other(written, linux)}")
         check("A: Linux sees the small files and the attributes", re.search(r"S=40[01]\b", lx) and "X=120" in lx, lx)
         check("control: the log of B is dirty", not is_clean(b))
