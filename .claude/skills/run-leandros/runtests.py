@@ -1075,6 +1075,7 @@ SUITES = {
     "epollcost": ["/bin/epolltest cost", "/bin/epolltest costbench"],
     # Cross-thread wakes of poll/epoll/futex waiters (eventfd, pipe, AF_UNIX, timerfd) and blocking pipes.
     "wakepoll": ["/bin/wakepolltest"],
+    "epolledge": ["/bin/epolltest edge"],  # edge-triggered epoll: no event of any kind of descriptor is missed
     # lane epollabi: epoll_ctl EINVAL/ELOOP/EPOLLEXCLUSIVE rules, and the
     # poll() cost bench (`pollbench`: ns per call, probes per woken call).
     "epollabi": ["/bin/epolltest abi", "/bin/polltest", "/bin/epolltest pollbench"],
