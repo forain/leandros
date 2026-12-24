@@ -8,7 +8,8 @@ The root file system is on NVMe (controller 0) and a scratch disk sits on a seco
   serial   `nvme.serial=1`: one request at a time per controller (the pre-queueing behaviour)
   polled   `nvme.msix=0`: queued but polled completion
   nodbbuf  `nvme.dbbuf=0`: plain register doorbells (what a bare-metal drive gets); no "shadow doorbells on"
-  irqaff   `nvme.irqaff=1`: queue i's vector interrupts CPU i; more than one queue must see interrupts
+  irqaff   `nvme.irqaff=1`: queue i's vector interrupts CPU i; more than one queue must see interrupts. An aarch64 guest
+           without a GICv3 ITS (HVF, a GICv2 KVM host) has no MSI-X: a skip when asked for alone, a failure otherwise
   timeout  the disk throttled to 2 IOPS with `nvme.io_timeout=1`: commands time out, get aborted
            and the controller is reset with commands in flight; nothing hangs, data stays right
 
@@ -88,6 +89,9 @@ def one_mode(arch, run_id, name, img, base, check, results):
         rc, out = drv("login", "root", "root", "240", timeout=500, env=env)
         if rc != 0:
             check(False, f"{name}: login", out); return
+        # The kernel says nothing about an ITS when there is none; one that did not start is no reason to skip.
+        if name == "irqaff" and arch == "aarch64" and "[ITS] " not in serial_log(run_id):
+            return "skip"
         dev = "/dev/nvme1n1"
         vt = "4" if name == "timeout" else "8"
         if name == "timeout":
@@ -173,7 +177,11 @@ def main():
 
     try:
         for n in names:
-            one_mode(arch, run_id, n, img, base, check, results)
+            if one_mode(arch, run_id, n, img, base, check, results) == "skip":
+                if names == [n]:
+                    print(f"nvmeqtest: SKIP ({n}: this aarch64 guest has no GICv3 ITS, so no MSI-X)")
+                    return 0
+                check(False, f"{n}: cannot run here (no GICv3 ITS, so no MSI-X); ask for the other modes")
     finally:
         try: os.unlink(img)
         except OSError: pass

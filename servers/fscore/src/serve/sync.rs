@@ -203,6 +203,8 @@ impl Serve {
         if self.is_ro() { return Ok(()); }
         self.set_ro(true);
         let drained = self.drain(store, false);
+        // No page becomes dirty through a mapping any more; one that is just about to is dirty before the write-back looks.
+        store.settle_faults();
         drained.and(self.sync_all_with(store, true, false))?; // a stuck change: the rest is written, no finish
         self.fs.finish()
     }
@@ -223,8 +225,10 @@ impl Serve {
     pub fn prepare_ro_with(&self, store: &dyn PageStore) -> R<()> {
         let Some(_g) = self.sync_enter(store) else { return Err(EBUSY) };
         if self.is_ro() { return Ok(()); }
+        // Asked first, so that a remount that is refused does not take a page from under a program that stores into its mapping.
+        if self.open_writers() != 0 || self.mapped_writable(store) { return Err(EBUSY); }
         self.set_ro(true);
-        // Writers are counted after the drain: an open for writing that passed the read-only check is in the table by then.
+        // Counted again after the drain: an open for writing that passed the read-only check is in the table by then.
         let r = self.drain(store, true).and_then(|_| if self.open_writers() != 0 || self.mapped_writable(store) { Err(EBUSY) } else {
             let r = self.sync_all_with(store, true, true);
             if self.info.features.has(FsFeatures::REMOTE) { Ok(()) } else { r }

@@ -1083,10 +1083,10 @@ fn acl_posix_to_f2fs(v: &[u8], out: &mut [u8]) -> Option<usize> {
 }
 
 /// Decode a raw lx store (`inline ++ xnode`) into `out`, a zeroed arena.
-/// A missing/odd header or malformed tail yields what parsed so far.
-pub fn lx_decode(raw: &[u8], out: &mut [u8]) {
+/// A missing/odd header or malformed tail yields what parsed so far. False when `out` has no room for all of them (ACLs grow).
+pub fn lx_decode(raw: &[u8], out: &mut [u8]) -> bool {
     if raw.len() < LX_HDR + 4 || u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != LX_MAGIC {
-        return;
+        return true;
     }
     let (mut pos, mut w) = (LX_HDR, 0usize);
     while pos + 4 <= raw.len() && raw[pos] != 0 {
@@ -1100,7 +1100,7 @@ pub fn lx_decode(raw: &[u8], out: &mut [u8]) {
         let name = &raw[pos + 4..pos + 4 + nl];
         let val = &raw[pos + 4 + nl..pos + 4 + nl + vs];
         if w + 4 + nl + 4 > out.len() {
-            break;
+            return false;
         }
         out[w] = idx;
         out[w + 1] = nl as u8;
@@ -1109,18 +1109,20 @@ pub fn lx_decode(raw: &[u8], out: &mut [u8]) {
         let vlen = if idx == IDX_ACL_ACCESS || idx == IDX_ACL_DEFAULT {
             match acl_f2fs_to_posix(val, &mut out[vo..]) {
                 Some(n) => n,
+                None if vo + 2 * vs > out.len() => return false,
                 None => break,
             }
         } else if vo + vs <= out.len() {
             out[vo..vo + vs].copy_from_slice(val);
             vs
         } else {
-            break;
+            return false;
         };
         out[w + 2..w + 4].copy_from_slice(&(vlen as u16).to_le_bytes());
         w += align4(4 + nl + vlen);
         pos += elen;
     }
+    true
 }
 
 /// Encode an arena into `raw` (zeroed, `inline ++ xnode` sized). Returns the

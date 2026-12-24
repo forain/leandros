@@ -564,6 +564,10 @@ fn mkwrite_gate(file_cap: usize, key: u64, pg: u64, phys: usize, grant: Option<&
         let g: FileMkwriteGateFn = unsafe { core::mem::transmute(g) };
         g(file_cap, pg)
     };
+    if r == 0 && crate::failinj::fail(crate::failinj::MKW_STALL) {
+        let end = crate::paging::tlbstat::now_ns() + 200_000_000;
+        while crate::paging::tlbstat::now_ns() < end { core::hint::spin_loop(); }
+    }
     match r {
         0 => if pc::mark_dirty(key, pg, phys) || key == 0 { MkGate::Ok } else { MkGate::Gone },
         2 => {

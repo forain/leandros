@@ -4,6 +4,8 @@
 //! Create the file for the failed write, fill the volume to ~98%, open a syncfs fd (`fd_a`) and an fsync fd (`fd_b`), dirty a sparse file larger than the
 //! free space through a shared mapping, unmap and close it, wait out the 1 s / 10 s flusher, then:
 //! syncfs(fd_a) = ENOSPC then 0; fsync(fd_b) = ENOSPC then 0; a file opened after that sees nothing; sync() returns.
+//! Then a forced remount to read-only that meets such pages: it goes through, and fsync reports the ENOSPC once; also under
+//! a program that goes on storing there, which gets a SIGBUS. DIR is right below the mount point.
 //! Prints `WBERR_PASS` or `FAIL ...`.
 
 use leandros_libc::*;
@@ -15,9 +17,9 @@ const ENOSPC: u64 = 28;
 const BIG: usize = 6 << 20;
 
 #[cfg(target_arch = "aarch64")]
-mod nr { pub const FSYNC: usize = 82; pub const SYNC: usize = 81; pub const SYNCFS: usize = 267; pub const FTRUNCATE: usize = 46; }
+mod nr { pub const FSYNC: usize = 82; pub const SYNC: usize = 81; pub const SYNCFS: usize = 267; pub const FTRUNCATE: usize = 46; pub const MOUNT: usize = 40; pub const KILL: usize = 129; }
 #[cfg(target_arch = "x86_64")]
-mod nr { pub const FSYNC: usize = 74; pub const SYNC: usize = 162; pub const SYNCFS: usize = 306; pub const FTRUNCATE: usize = 77; }
+mod nr { pub const FSYNC: usize = 74; pub const SYNC: usize = 162; pub const SYNCFS: usize = 306; pub const FTRUNCATE: usize = 77; pub const MOUNT: usize = 165; pub const KILL: usize = 62; }
 
 /// `f2fstest wberr2 DIR`: syncfs on a fresh open of the (re)mounted volume reports no stale error.
 pub unsafe fn wberr2(dir: &[u8]) -> i32 {
@@ -95,6 +97,43 @@ pub unsafe fn wberr(dir: &[u8]) -> i32 {
     usleep(32_000_000);
     let fd_e = open(pbig, O_RDWR, 0);
     chk(b"fsync-after-sweep", rc(leandros_libc::syscall::syscall1(nr::FSYNC, fd_e as usize)), 0);
+    // A forced remount to read-only that meets such pages goes through, and fsync says it once. (Also when the background write-back
+    // was faster.)
+    let up = dir.iter().rposition(|&c| c == b'/').unwrap_or(0).max(1);
+    let mut mp = [0u8; 256];
+    for i in 0..up.min(200) { mp[i] = dir[i]; }
+    let remnt = |fl: usize| {
+        let d = if fl == 0 { core::ptr::null() } else { b"f2fs_ro=force\0".as_ptr() };
+        rc(leandros_libc::syscall::syscall5(nr::MOUNT, b"none\0".as_ptr() as usize, mp.as_ptr() as usize, b"f2fs\0".as_ptr() as usize, 32 | fl, d as usize))
+    };
+    let m = mmap(core::ptr::null_mut(), BIG, PROT_RW, MAP_SHARED, fd_e, 0);
+    if m.is_null() || m as isize == -1 { out(b"FAIL second mmap\n"); return 1; }
+    let mut off = 0;
+    while off < BIG { core::ptr::write_volatile(m.add(off), 1); off += 4096; }
+    chk(b"remount with pages that do not fit", remnt(1), 0);
+    chk(b"read-write", remnt(0), 0);
+    let w = open(pbig, O_RDWR, 0);
+    chk(b"open for writing after it", (w < 0) as u64, 0);
+    close(w);
+    chk(b"fsync after the remount", rc(leandros_libc::syscall::syscall1(nr::FSYNC, fd_e as usize)), ENOSPC);
+    chk(b"fsync after the remount, again", rc(leandros_libc::syscall::syscall1(nr::FSYNC, fd_e as usize)), 0);
+    chk(b"second remount", remnt(1), 0);
+    chk(b"read-write at the end", remnt(0), 0);
+    // The same while a program stores into the holes all the time: the forced remount goes through and ends it.
+    let kid = fork();
+    if kid == 0 {
+        let mut v = 0u8;
+        loop { v = v.wrapping_add(1); let mut off = 0; while off < BIG { core::ptr::write_volatile(m.add(off), v); off += 4096; } }
+    }
+    usleep(200_000);
+    chk(b"remount under a writer", remnt(1), 0);
+    let mut st = 0i32;
+    usleep(200_000);
+    let gone = wait4(kid, &mut st, 1, core::ptr::null_mut()); // WNOHANG
+    chk(b"the writer's SIGBUS", if gone == kid { (st & 0x7f) as u64 } else { 0 }, 7);
+    if gone != kid { leandros_libc::syscall::syscall2(nr::KILL, kid as usize, 9); wait4(kid, &mut st, 0, core::ptr::null_mut()); }
+    chk(b"read-write after the writer", remnt(0), 0);
+    munmap(m, BIG);
     close(fd_e);
     unlink(pbig);
     let mut k = 0;

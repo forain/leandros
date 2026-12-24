@@ -9169,7 +9169,12 @@ fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -
             // who only drops clean pages (drop_caches in a loop) can be the reason: the file system bypasses the cache.
             if !miss { break f; }
             attempt += 1;
+            // Or there is no memory to cache it with: that is for the OOM policy below, and the access is tried again after it.
+            if attempt >= 3 && (mm::buddy::below_reserve(64)
+                || (mm::memcg::on() && with_current_slot(|s| s.mem_refused.load(Ordering::Relaxed)).unwrap_or(0) != 0)) { break mm::vmm::Fault::Oom; }
             if attempt >= 200 { break mm::vmm::Fault::Bus; }
+            // A file in memory gets its page only this way, and memory may be back.
+            if !inject { filled = mm::vmm::file_fill(&p); }
             yield_now("nocache_retry");
             };
             drop(bounce);

@@ -319,7 +319,7 @@ pub unsafe fn phase5() {
                 close(d);
             }
         }
-        let (mut done, mut lost) = (0, 0);
+        let (mut done, mut lost, mut first) = (0, 0, (0, 0));
         for i in 0..400u32 {
             let f = open5(b"mm", O_RDWR);
             let p = mmap(core::ptr::null_mut(), SZ5, 3, 1, f, 0);
@@ -328,13 +328,17 @@ pub unsafe fn phase5() {
             *p.add(8192 + 77) = v;
             munmap(p, SZ5);
             close(f);
-            if peek(b"peek", 8192 + 77) != v as i32 { lost += 1; }
+            let got = peek(b"peek", 8192 + 77);
+            if got != v as i32 { if lost == 0 { first = (i, got); } lost += 1; }
             done += 1;
         }
         let mut st = 0i32;
         let runs = wait4(pid, &mut st, 1, core::ptr::null_mut()) == 0;
         kill_child(pid);
-        say(b"  fuse5 stores="); num(done); say(b" lost="); num(lost); say(b"\n");
+        say(b"  fuse5 stores="); num(done); say(b" lost="); num(lost);
+        // The store before it (round - 1, xor 165): an older WRITE came after the newer one.
+        if lost != 0 { say(b" first: round "); num(first.0 as i64); say(b" found "); num(first.1 as i64); }
+        say(b"\n");
         verdict(b"fuse5_open_store_close_vs_drop_caches", runs && done == 400 && lost == 0);
     }
 

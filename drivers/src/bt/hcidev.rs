@@ -74,8 +74,7 @@ fn handle(msg: &Message, _caller: u32, _target: u32) -> Message {
         VFS_READ => {
             let (ptr, count) = (arg(msg, 1) as usize, arg(msg, 2) as usize);
             let pkt = match KLock.with(|q| q.read(count)) { Ok(p) => p, Err(e) => return reply(e as i64) };
-            let ok = sched::with_current_address_space_mut(|a| a.write_user_buf(ptr, &pkt)).unwrap_or(false);
-            if !ok { return reply(EFAULT as i64); }
+            if !sched::uaccess::write_bytes(ptr, &pkt) { return reply(EFAULT as i64); }
             reply(pkt.len() as i64)
         }
         VFS_WRITE => {

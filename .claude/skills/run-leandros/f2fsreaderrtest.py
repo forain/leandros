@@ -6,6 +6,8 @@ The guest part is `f2fstest rerr*` (userland/f2fstest/src/rerr.rs), the failures
           have a wrong checksum: EIO, the file as before, and the volume goes on
   meta    the same with failing metadata reads: EIO, no more writes, and after umount and mount the volume works
   data    a file with unreadable data: EIO for that read and write only
+          and a remount to read-only and an unmount whose write-back fails, a store that is under way while the volume goes
+          read-only
   recs, home  files in a checkpoint and files only an fsync made durable; then the machine is killed. In `home` the host
           then wipes the blocks whose images are in the checkpoint's journal, as if the crash had cut the writes home
 Boot 2:
@@ -234,7 +236,12 @@ def main():
         elif v == "lx":
             bad = []
         elif v == "data":
-            bad = guest(v, run % "rerrdata", "RERR data")
+            bad = guest(v, run % "rerrdata", "RERR data") + guest(v, run % "rerrro", "RERR ro")
+            log = driver.serial_run("dmesg | grep -E 'F2FS. (umount|remount read-only):'", timeout=60 * scale, arch=arch)["output"]
+            for want in ("remount read-only: 1 pages could not be written, their data is lost: errno 5, the first in inode ",
+                         "umount: 1 pages could not be written, their data is lost: errno 5"):
+                if want not in log:
+                    bad.append(f"not in the log: {want}")
         else:
             bad = guest(v, run % "rerrrecs", "RERR recs")
         if v not in ("recs", "home"):

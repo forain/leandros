@@ -396,9 +396,9 @@ class Pop:
                 meta[ssa_blk + s_] = b
 
             # Checkpoint packs.
-            rsvd, ovp = f2fslx.checkpoint_reserve(ckpt_segs + sit_segs + nat_segs + ssa_segs)
             pack = (ckpt_segs // 2) * BPS
             used = node_total + data_total
+            rsvd, ovp, user = f2fslx.checkpoint_reserve(ckpt_segs + sit_segs + nat_segs + ssa_segs, main_segs, used)
             free_segs = main_segs - (nseg + dseg + 4)
             node_off = node_total % BPS
             data_off = data_total % BPS
@@ -407,7 +407,7 @@ class Pop:
             def checkpoint(at, ver):
                 c = blk(at)
                 w64(c, 0, ver)
-                w64(c, 8, (main_segs - ovp) * BPS)
+                w64(c, 8, user)
                 w64(c, 16, used)
                 w32(c, 24, rsvd)
                 w32(c, 28, ovp)

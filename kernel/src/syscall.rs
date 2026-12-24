@@ -2545,9 +2545,7 @@ fn sys_dbg_serial_write(ptr: usize, len: usize) -> isize {
     let n = len.min(256);
     if n == 0 || ptr == 0 { return 0; }
     let mut buf = [0u8; 256];
-    let ok = with_current_address_space(|as_| as_.read_user_buf(ptr, &mut buf[..n]))
-        .unwrap_or(false);
-    if !ok { return -14; } // EFAULT
+    if !ua::read_bytes(ptr, &mut buf[..n]) { return -14; } // EFAULT
     let _g = TRACE_LOCK.lock();
     crate::serial_print_str("[UCK] ");
     crate::serial_write_raw(&buf[..n]);
@@ -4839,21 +4837,7 @@ fn sys_wait4_inner(pid_raw: usize, status_ptr: usize, options: usize, rusage: us
     const CONTINUED_STATUS: i32 = 0xffff;
     let write_status = |status: i32| -> bool {
         status_ptr == 0 || {
-            // Fault the destination in first: a demand-paged .bss
-            // status variable would otherwise make write_user_buf
-            // fail silently.
-            prefault_user(status_ptr, 4);
-            // Write through the address space's own virt->phys/HHDM
-            // path rather than dereferencing the raw user pointer:
-            // this syscall runs in kernel context (ring 0 / EL1) but
-            // the target page may still be a CoW-shared, PTE-read-only
-            // page belonging to the current process (e.g. its own
-            // stack right after a fork()) — a raw write would fault
-            // in a context this kernel's page-fault handlers don't
-            // attempt to recover from.
-            with_current_address_space_mut(|as_| {
-                as_.write_user_buf(status_ptr, &status.to_ne_bytes())
-            }).unwrap_or(false)
+            ua::write_user(status_ptr, status)
         }
     };
     // pid_t travels as a sign-extended long; truncating through u32 maps
@@ -7713,27 +7697,26 @@ fn sys_mincore(addr: usize, length: usize, vec: usize) -> isize {
     let mut done = 0usize;
     while done < pages {
         let n = core::cmp::min(CHUNK, pages - done);
-        let r = with_current_address_space_mut(|as_| {
-            let mut buf = [0u8; CHUNK];
+        let mut buf = [0u8; CHUNK];
+        // How many pages were looked at, and whether a hole ended that. `vec` is written with the address space free: its
+        // own page may have to come from a file.
+        let (got, hole) = with_current_address_space_mut(|as_| {
             let mut vma_end = 0usize;
             for i in 0..n {
                 let pva = addr + (done + i) * page;
                 if pva >= vma_end {
                     match as_.find(pva) {
                         Some(v) => vma_end = v.end,
-                        None => {
-                            // Hole: keep the bytes already computed in this hold.
-                            if i > 0 { let _ = as_.write_user_buf(vec + done, &buf[..i]); }
-                            return -12isize;
-                        }
+                        None => return (i, true),
                     }
                 }
                 buf[i] = if as_.virt_to_phys(pva).is_some() { 1 } else { 0 };
             }
-            if !as_.write_user_buf(vec + done, &buf[..n]) { return -14isize; } // EFAULT
-            0
-        }).unwrap_or(-12); // no current address space
-        if r != 0 { return r; }
+            (n, false)
+        }).unwrap_or((0, true)); // no current address space
+        let stored = ua::write_bytes(vec + done, &buf[..got]);
+        if hole { return -12; }
+        if !stored { return -14; } // EFAULT
         done += n;
         if done < pages {
             irq_window();
@@ -7821,11 +7804,7 @@ impl ExecStrBuf {
             let read_from = ptr + len;
             let to_page = page - (read_from % page);
             let chunk = core::cmp::min(to_page, buf.len());
-            prefault_user_ro(read_from, chunk);
-            let ok = with_current_address_space(|as_| {
-                as_.read_user_buf(read_from, &mut buf[..chunk])
-            }).unwrap_or(false);
-            if !ok { self.data.truncate(start); return Err(-14); }
+            if !ua::read_bytes(read_from, &mut buf[..chunk]) { self.data.truncate(start); return Err(-14); }
             if !self.room(chunk) { self.data.truncate(start); return Err(-12); }
             if let Some(z) = buf[..chunk].iter().position(|&b| b == 0) {
                 self.data.extend_from_slice(&buf[..=z]);
@@ -9061,14 +9040,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     let read_ptr = |addr: usize| -> Result<usize, isize> {
         const PW: usize = core::mem::size_of::<usize>();
         if !validate_user_buf(addr, PW) { return Err(-14); }
-        prefault_user_ro(addr, PW);
-        let mut v: usize = 0;
-        let ok = with_current_address_space(|as_| {
-            as_.read_user_buf(addr, unsafe {
-                core::slice::from_raw_parts_mut(&mut v as *mut usize as *mut u8, PW)
-            })
-        }).unwrap_or(false);
-        if ok { Ok(v) } else { Err(-14) }
+        ua::read_user::<usize>(addr).ok_or(-14)
     };
     for (vec_ptr, is_env) in [(argv_ptr, false), (envp_ptr, true)] {
         if vec_ptr == 0 { continue; }
@@ -9949,10 +9921,7 @@ fn console_write_from_user(pid: u32, fd: usize, buf_ptr: usize, count: usize) ->
         // A signal ends a long write with the partial count (Linux do_tty_write).
         if done > 0 && tty_interrupted() { break; }
         let n = (count - done).min(CONSOLE_BOUNCE - held);
-        let ok = with_current_address_space(|as_| {
-            as_.read_user_buf(buf_ptr + done, &mut bounce[held..held + n])
-        }).unwrap_or(false);
-        if !ok {
+        if !ua::read_bytes(buf_ptr + done, &mut bounce[held..held + n]) {
             if done == 0 { return -14; }
             break;
         }
@@ -9988,11 +9957,7 @@ fn console_writev_from_user(pid: u32, fd: usize, iov_ptr: usize, iovcnt: usize) 
         let mut pos = 0usize;
         while pos < len {
             let n = (len - pos).min(CONSOLE_BOUNCE - held);
-            prefault_user(base + pos, n);
-            let ok = with_current_address_space(|as_| {
-                as_.read_user_buf(base + pos, &mut bounce[held..held + n])
-            }).unwrap_or(false);
-            if !ok {
+            if !ua::read_bytes(base + pos, &mut bounce[held..held + n]) {
                 if total == 0 { return -14; }
                 break 'iov;
             }
@@ -10453,9 +10418,7 @@ fn gather_iov(iov_ptr: usize, iovcnt: usize, total: usize) -> Result<Vec<u8>, is
         // The array changed since it was added up.
         if len > total - off { return Err(-14); }
         if !validate_user_buf(base, len) { return Err(-14); }
-        prefault_user(base, len);
-        let to = &mut kbuf[off..off + len];
-        if !with_current_address_space(|as_| as_.read_user_buf(base, to)).unwrap_or(false) { return Err(-14); }
+        if !ua::read_bytes(base, &mut kbuf[off..off + len]) { return Err(-14); }
         off += len;
     }
     Ok(kbuf)
@@ -10648,11 +10611,6 @@ fn readv_once(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
             if let Some(tp) = net_server::tundev::device_port() {
                 if let Some(vfs::VnodeKind::DynamicDevice { port, open_id, .. }) = vfs::vfs_get_node_kind(pid, fd) {
                     if port == tp {
-                        for i in 0..iovcnt {
-                            if let Some([b, l]) = ua::read_user::<[usize; 2]>(iov_ptr + i * 16) {
-                                if l > 0 { prefault_user(b, l); }
-                            }
-                        }
                         let nonblock = vfs::fd_nonblock(pid, fd);
                         return block_until_ready(nonblock,
                             || vfs_reply_val(&net_server::tundev::readv(open_id, iov_ptr, iovcnt)),
@@ -11503,7 +11461,10 @@ fn fd_detach_sharers(tgid: u32) -> Option<u32> {
     if !sched::fdkey::any() || !sched::fdkey::has_sharers(tgid) { return None; }
     let _g = FD_RENAME.lock();
     let n = sched::fdkey::alloc_key();
-    fd_rename_table(tgid, n, || sched::fdkey::rekey_shared(tgid, n)).then_some(n)
+    if !fd_rename_table(tgid, n, || sched::fdkey::rekey_shared(tgid, n)) { return None; }
+    // The process's threads have ended, but for the caller.
+    vfs::waits_gone(n, None, tgid);
+    Some(n)
 }
 
 /// Copy the calling thread's table, whatever its key is, into a new one that
@@ -12829,10 +12790,10 @@ fn ns0_mnt_flags(flags: usize) -> u8 {
     vfs::ms_to_mnt(0, flags, false) & !vfs::mnt::MNT_NOSUID // every alias mount is nosuid by itself
 }
 
-/// The flags of an MS_REMOUNT of the ns-0 alias/bind mount at exactly `mp`: replaced, but for an atime mode the call
+/// The flags of an MS_REMOUNT of the ns-0 alias/bind mount `id`: replaced, but for an atime mode the call
 /// does not name.
-fn ns0_remount_flags(mp: &[u8], flags: usize) -> u8 {
-    vfs::ms_to_mnt(vfs::alias::shown_flags(mp), flags, true) & !vfs::mnt::MNT_NOSUID
+fn ns0_remount_flags(id: u32, flags: usize) -> u8 {
+    vfs::ms_to_mnt(vfs::alias::shown_flags_of(id), flags, true) & !vfs::mnt::MNT_NOSUID
 }
 
 /// The file system on top of the alias or bind mount that the name `ns` leads to (`backing`: where that leads). None: the alias or bind mount
@@ -12843,9 +12804,23 @@ fn ns0_over(ns: &[u8], backing: &[u8]) -> Option<vfs::MountEntry> {
     vfs::top_mount_at(core::str::from_utf8(backing).ok()?).filter(|e| vfs::alias::is_over(ns, e.made))
 }
 
-/// What fspick and FSCONFIG_CMD_RECONFIGURE mean by the name `ns` of namespace 0: the file system of the mount on top, and is that
-/// mount an alias or bind mount? None: not a mount point.
-fn ns0_picked(ns: &[u8]) -> Option<(Option<vfs::MountEntry>, bool)> {
+/// The alias mount of namespace 0 that a path with the name `ns` leads through, 0 for none. That of the descriptor it began at (`via`)
+/// goes before the name.
+fn ns0_way(ns: &[u8], via: Option<vfs::MntRec>) -> u32 {
+    match via { Some((u16::MAX, id, _)) if vfs::alias::is_alias(id) => id, _ => vfs::alias::way(ns) }
+}
+/// Is what the name `ns` leads to (the path `backing`; `over`: see [`ns0_over`]) mounted by another name, and here only shown by a
+/// mount above it? Linux has no mount there (a bind mount) or a mount of its own (one with MS_REC).
+fn ns0_elsewhere(ns: &[u8], backing: &[u8], via: Option<vfs::MntRec>, over: Option<&vfs::MountEntry>) -> bool {
+    if ns == backing || vfs::alias::id_at(ns).is_some() { return false; }
+    if over.is_none() && vfs::alias::root_named(ns).is_some() { return true; }
+    let own = || { let b = core::str::from_utf8(backing).ok()?; vfs::top_mount_at(if b.len() > 1 { b.trim_end_matches('/') } else { b }) };
+    over.copied().or_else(own).is_some_and(|e| e.shown_by(ns0_way(ns, via)))
+}
+
+/// What fspick and FSCONFIG_CMD_RECONFIGURE mean by the name `ns` of namespace 0: the file system of the mount on top, and the id of
+/// that mount if it is an alias or bind mount. None: not a mount point.
+fn ns0_picked(ns: &[u8]) -> Option<(Option<vfs::MountEntry>, Option<u32>)> {
     for _ in 0..vfs::mnt::moves::TRIES {
         let at = vfs::alias::gen();
         let r = ns0_picked_once(ns);
@@ -12853,21 +12828,20 @@ fn ns0_picked(ns: &[u8]) -> Option<(Option<vfs::MountEntry>, bool)> {
     }
     None
 }
-fn ns0_picked_once(ns: &[u8]) -> Option<(Option<vfs::MountEntry>, bool)> {
+fn ns0_picked_once(ns: &[u8]) -> Option<(Option<vfs::MountEntry>, Option<u32>)> {
     let backing = vfs::alias::translate(ns);
     let b = backing.as_deref().unwrap_or(ns);
     let fs = |p: &[u8]| core::str::from_utf8(p).ok().and_then(vfs::top_mount_at);
-    if let Some(e) = ns0_over(ns, b) { return Some((Some(e), false)); }
-    if !vfs::alias::is_mountpoint(ns) {
-        // (Another mount shows the place of an alias mount here, which is not mounted at this name.)
-        if vfs::alias::root_named(ns).is_some() { return None; }
-        return fs(b).map(|e| (Some(e), false));
-    }
+    let over = ns0_over(ns, b);
+    if ns0_elsewhere(ns, b, None, over.as_ref()) { return None; }
+    if let Some(e) = over { return Some((Some(e), None)); }
+    let id = vfs::alias::id_at(ns);
+    if id.is_none() { return fs(b).map(|e| (Some(e), None)); }
     if let Some((_, dev)) = vfs::alias::f2fs_source_at(ns) {
-        return Some((vfs::mounts().find(|e| e.fstype == "f2fs" && e.device.as_bytes() == &dev[..]), true));
+        return Some((vfs::mounts().find(|e| e.fstype == "f2fs" && e.device.as_bytes() == &dev[..]), id));
     }
     // (Bound onto itself: the file system that is there, if any.)
-    Some((if vfs::mnt::is_sb_path(b) || b == ns { fs(b) } else { None }, true))
+    Some((if vfs::mnt::is_sb_path(b) || b == ns { fs(b) } else { None }, id))
 }
 
 /// `kp` of a task in namespace 0 by the name that its mounts have: a /proc/<pid>/{root,cwd} link on the way stands for one. What
@@ -12877,19 +12851,19 @@ fn ns0_name(mut kp: KPath) -> Result<KPath, isize> {
     match kp.led.take() { Some(n) => KPath::from_ns(n), None => Ok(kp) }
 }
 
-/// The path of a remount in namespace 0, whether the alias or bind mount of that name is meant, and the file system on top of that
-/// one, if there is any. All from one state of the mounts: a rename may take them to other names meanwhile.
-fn remount_place(target_m: MStr) -> Result<(KPath, bool, Option<vfs::MountEntry>), isize> {
+/// The path of a remount in namespace 0, the id of the alias or bind mount of that name when that is meant, and the file system on
+/// top of that one, if there is any. All from one state of the mounts: a rename may take them to other names meanwhile.
+fn remount_place(target_m: MStr) -> Result<(KPath, Option<u32>, Option<vfs::MountEntry>), isize> {
     for _ in 0..vfs::mnt::moves::TRIES {
         let at = vfs::alias::gen();
         let kp = ns0_name(mstr_kpath(target_m)?)?;
         let ns = kp.ns_bytes();
         let ns = if ns.len() > 1 { ns.strip_suffix(b"/").unwrap_or(ns) } else { ns };
-        let (over, mounted) = (ns0_over(ns, kp.bytes()), vfs::alias::is_mountpoint(ns));
-        let elsewhere = !mounted && over.is_none() && vfs::alias::root_named(ns).is_some();
+        let (over, id) = (ns0_over(ns, kp.bytes()), vfs::alias::id_at(ns));
+        let elsewhere = ns0_elsewhere(ns, kp.bytes(), kp.via, over.as_ref());
         if vfs::alias::gen() != at { continue; }
         if elsewhere { return Err(-22); }
-        return Ok((kp, mounted && over.is_none(), over));
+        return Ok((kp, id.filter(|_| over.is_none()), over));
     }
     Err(-16)
 }
@@ -12997,7 +12971,8 @@ fn mount_target_kpath(target_m: MStr) -> Result<KPath, isize> {
     // (bwrap's "/oldroot" + "/proc/self/fd/N" after pivot_root): the backing
     // path is /proc/..., so the descriptor is named the same way.
     if let Some((fd, b"")) = proc_own_fd(rp.bytes()) { return KPath::from_ns(fd_mount_ns_path(fd)?); }
-    in_tree(ns_follow_links(rp)?)
+    let kp = in_tree(ns_follow_links(rp)?)?;
+    if sched::current_mntns() == 0 { ns0_name(kp) } else { Ok(kp) }
 }
 
 /// A path for mount calls, which work on the caller's mount tree: EINVAL for one outside it, as Linux
@@ -13086,7 +13061,8 @@ fn do_mount(
     }
     if flags & MS_REMOUNT != 0 {
         // Another file system may be mounted on the alias or bind mount: then that one is meant everywhere below.
-        let (target_path, alias, over) = match remount_place(target_m) { Ok(x) => x, Err(e) => return e };
+        let (target_path, own, over) = match remount_place(target_m) { Ok(x) => x, Err(e) => return e };
+        let alias = own.is_some();
         let t = match core::str::from_utf8(target_path.bytes()) { Ok(s) => s, Err(_) => return -22 };
         let t = if t.len() > 1 { t.trim_end_matches('/') } else { t };
         // MS_REMOUNT|MS_BIND changes the flags of that one mount and never the file system below it, which a bind of a
@@ -13097,14 +13073,14 @@ fn do_mount(
         };
         // A tmpfs root (/tmp, /dev/shm, /run/user): nosuid/nodev/noexec.
         if !alias && vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
-        if flags & 4096 != 0 && alias {
-            let fl = ns0_remount_flags(alias_mp, flags);
-            if let Some(id) = vfs::alias::id_at(alias_mp).filter(|&id| fl & vfs::mnt::MNT_RDONLY != 0 && vfs::alias::flags_by_id(id).map_or(false, |f| f & vfs::mnt::MNT_RDONLY == 0)) {
+        if let (true, Some(id)) = (flags & 4096 != 0, own) {
+            let fl = ns0_remount_flags(id, flags);
+            if fl & vfs::mnt::MNT_RDONLY != 0 && vfs::alias::flags_by_id(id).map_or(false, |f| f & vfs::mnt::MNT_RDONLY == 0) {
                 if !mount_to_ro(&|| mnt_has_writers(u16::MAX, id), &|ro| vfs::alias::set_ro(id, ro)) { return -16; }
             }
-            vfs::alias::set_flags(alias_mp, fl);
+            vfs::alias::set_flags_of(id, fl);
             // Every other alias is nosuid by itself; a further mount of an f2fs volume has the flag of its own.
-            if vfs::alias::f2fs_source_at(alias_mp).is_some() { vfs::alias::set_suid(alias_mp, flags & 2 == 0); } // MS_NOSUID
+            if vfs::alias::f2fs_device_of(id).is_some() { vfs::alias::set_suid_of(id, flags & 2 == 0); } // MS_NOSUID
             return 0;
         }
         // The same on the mount point of a file system: read-only is then a matter of this mount.
@@ -13130,15 +13106,15 @@ fn do_mount(
         // (MS_REMOUNT | MS_BIND changes the flags of this mount alone, above. Another mount may stand on it: `alias` says no then.)
         #[cfg(feature = "drv-f2fs-fs")]
         {
-            let inst = if alias { vfs::alias::f2fs_source_at(alias_mp) } else { None }
-                .and_then(|(_, dev)| vfs::mounts().find(|e| e.fstype == "f2fs" && e.device.as_bytes() == &dev[..]));
-            if let Some(e) = inst {
+            let inst = own.and_then(|id| vfs::alias::f2fs_device_of(id).map(|dev| (id, dev)))
+                .and_then(|(id, dev)| vfs::mounts().find(|e| e.fstype == "f2fs" && e.device.as_bytes() == &dev[..]).map(|e| (id, e)));
+            if let Some((id, e)) = inst {
                 // The volume and the mount say the same afterwards, also when the process is killed.
                 let _stay = sched::ksync::must_finish();
                 let r = remount_f2fs(e.prefix, e.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
                 if r == 0 {
-                    vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags));
-                    vfs::alias::set_suid(alias_mp, flags & 2 == 0); // MS_NOSUID
+                    vfs::alias::set_flags_of(id, ns0_remount_flags(id, flags));
+                    vfs::alias::set_suid_of(id, flags & 2 == 0); // MS_NOSUID
                 }
                 return r;
             }
@@ -13147,12 +13123,12 @@ fn do_mount(
             Some(e) => e,
             // An alias mount (proc/devtmpfs/sysfs/bind) has no flags to
             // change; anything else is not a mount point.
-            None if alias => {
+            None => {
+                let Some(id) = own else { return -22 }; // EINVAL: not a mount point
                 // Per-mount flags of an ns-0 alias/bind mount (replaced, as a Linux remount does).
-                vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags));
+                vfs::alias::set_flags_of(id, ns0_remount_flags(id, flags));
                 return 0;
             }
-            None => return -22, // EINVAL: not a mount point
         };
         // The file system and the mount table say the same afterwards, also when the process is killed.
         let _stay = sched::ksync::must_finish();
@@ -13168,7 +13144,7 @@ fn do_mount(
                 vfs::set_mount_atime(entry.port, flags, flags & 32 != 0);
                 vfs::set_mount_own(entry.port, Some(false), flags & vfs::MS_NOSYMFOLLOW != 0); // the volume has the state now
             }
-            if alias { vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags)); }
+            if let Some(id) = own { vfs::alias::set_flags_of(id, ns0_remount_flags(id, flags)); }
         }
         return r;
     }
@@ -13312,7 +13288,20 @@ fn do_mount(
     let _loops = crate::loopdisk::Mounting;
     let on = vfs::alias::ground_of(target_path.ns_bytes());
     let over = match on.map(vfs::alias::over).transpose() { Ok(o) => o, Err(e) => return e as isize };
+    // It may have been unmounted before its place was taken: then the path leads nowhere.
+    let gone = match on {
+        Some(_) => vfs::alias::ground_of(target_path.ns_bytes()) != on,
+        // The root of a hidden instance has a mount that leads there. (Below a door lie the directories of the volume.)
+        None if vfs::mnt::is_door_path(target_path.bytes()) => vfs::mnt::is_door(target_path.bytes()),
+        None => vfs::mnt::is_sb_root(target_path.bytes()),
+    };
+    if gone { return -16; }
+    let before = vfs::top_mount_at(target_str).map(|e| e.made);
+    let way = ns0_way(target_path.ns_bytes(), target_path.via);
     let r = mount(&MountCall { source: source_str, target: &target_path, target_str, fstype: fstype_str, flags, data: data_m, ex });
+    if r == 0 {
+        if let Some(e) = vfs::top_mount_at(target_str).filter(|e| Some(e.made) != before) { vfs::set_mount_way(e.port, way); }
+    }
     // (tmpfs takes the place of the alias mount instead: `ground_of` has another answer then.)
     if let Some(o) = over.filter(|_| r == 0) {
         if vfs::alias::ground_of(target_path.ns_bytes()) == on {
@@ -14600,7 +14589,7 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
             ns_setattr(mns, Ok(&target[..]), set, clr, 0, false)
         }
         Some(ro) => {
-            let Some((fs, alias)) = ns0_picked(&target) else { return -22 };
+            let Some((fs, id)) = ns0_picked(&target) else { return -22 };
             let _stay = sched::ksync::must_finish(); // as in mount(2) with MS_REMOUNT
             let r = match fs {
                 Some(e) => {
@@ -14609,9 +14598,9 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
                 }
                 None => 0,
             };
-            if r == 0 && alias {
-                let fl = vfs::mnt::ns0::shown_flags(&target);
-                vfs::mnt::ns0::set_flags(&target, if ro { fl | vfs::mnt::MNT_RDONLY } else { fl & !vfs::mnt::MNT_RDONLY });
+            if let (0, Some(id)) = (r, id) {
+                let fl = vfs::alias::shown_flags_of(id);
+                vfs::alias::set_flags_of(id, if ro { fl | vfs::mnt::MNT_RDONLY } else { fl & !vfs::mnt::MNT_RDONLY });
             }
             r
         }
@@ -15055,20 +15044,27 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
     if flags & MNT_FORCE != 0 && sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) && vfs::mnt::may_umount(mns, target.ns_bytes()) {
         umount_force_begin(&target, true);
     }
-    if flags & MNT_DETACH == 0 {
-        let t = target.ns_bytes();
-        if let Some(id) = vfs::mnt::umountable_at(mns, t) {
-            if vfs::ofd::opened_through(mns, id) || mapped_through(mns, id) || cwd_or_root_in(t, mns, vfs::mnt::made(mns, id)) { return -16; }
+    for _ in 0..vfs::mnt::moves::TRIES {
+        let mut asked = None;
+        if flags & MNT_DETACH == 0 {
+            let t = target.ns_bytes();
+            let id = vfs::mnt::umountable_at(mns, t);
+            asked = Some(id.unwrap_or(0));
+            if let Some(id) = id {
+                if vfs::ofd::opened_through(mns, id) || mapped_through(mns, id) || cwd_or_root_in(t, mns, vfs::mnt::made(mns, id)) { return -16; }
+            }
+            if let Some((sb, local)) = vfs::mnt::sole_sb_at(mns, t) {
+                if local == 1 && (memfs_server::sb_busy(sb) || ovl_sb_busy(sb)) { return -16; }
+            }
         }
-        if let Some((sb, local)) = vfs::mnt::sole_sb_at(mns, t) {
-            if local == 1 && (memfs_server::sb_busy(sb) || ovl_sb_busy(sb)) { return -16; }
-        }
+        return match vfs::mnt::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0, asked) {
+            Ok(()) => 0,
+            Err(vfs::mnt::UMOUNT_OTHER) => continue, // it has the name since the look above
+            Err(e) if e as isize == -22 && flags & UMOUNT_NOFOLLOW == 0 && mns == sched::current_mntns() => follow_exists(&target).err().unwrap_or(-22),
+            Err(e) => e as isize,
+        };
     }
-    match vfs::mnt::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0) {
-        Ok(()) => 0,
-        Err(e) if e as isize == -22 && flags & UMOUNT_NOFOLLOW == 0 && mns == sched::current_mntns() => follow_exists(&target).err().unwrap_or(-22),
-        Err(e) => e as isize,
-    }
+    -16
 }
 
 /// mount(2) of a FUSE filesystem: `data` names the daemon's /dev/fuse fd.
@@ -15141,7 +15137,7 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
 /// found then leads to what is mounted there (a tmpfs instance, the source of a bind mount), and that would go away instead.
 fn umount_ns0(mns: sched::ns::NsId, target_ptr: usize, umount_flags: usize) -> Option<isize> {
     let at = vfs::alias::gen();
-    let target_path = match umount_path(target_ptr) { Ok(p) => p, Err(e) => return Some(e) };
+    let target_path = match umount_path(target_ptr).and_then(|p| if umount_flags & 8 == 0 { umount_fd(p) } else { Ok(p) }) { Ok(p) => p, Err(e) => return Some(e) };
     let target_path = match ns0_name(target_path) { Ok(p) => p, Err(e) => return Some(e) };
     if vfs::alias::gen() != at { return None; }
     // Only MNT_DETACH skips the checks. MNT_FORCE is for file systems that wait for a server (`umount_serve_port`, FUSE): there it
@@ -15149,23 +15145,26 @@ fn umount_ns0(mns: sched::ns::NsId, target_ptr: usize, umount_flags: usize) -> O
     let lazy = umount_flags & 2 != 0;
     // A file system mounted on an alias mount goes first.
     let over = ns0_over(target_path.ns_bytes(), target_path.bytes());
+    // An error is one of the mount that was looked at: when another may have the name by now, look again.
+    let refused = |e: isize| if vfs::alias::gen() == at { Some(e) } else { None };
+    if ns0_elsewhere(target_path.ns_bytes(), target_path.bytes(), target_path.via, over.as_ref()) { return refused(-22); }
     if umount_flags & 1 != 0 { umount_force_begin(&target_path, over.is_none() && vfs::alias::is_mountpoint(target_path.ns_bytes())); }
     // An alias mount (bind, tmpfs, devpts, a further f2fs mount) is busy while a file opened through it is open or mapped,
     // and while a task's cwd or root is inside.
     if let Some(e) = &over {
-        if !lazy && cwd_or_root_in(target_path.ns_bytes(), mns, e.made) { return Some(-16); }
+        if !lazy && cwd_or_root_in(target_path.ns_bytes(), mns, e.made) { return refused(-16); }
     } else if !lazy {
         if let Some(id) = vfs::alias::id_at(target_path.ns_bytes()) {
-            if vfs::alias::open_refs(id) != 0 || mapped_through(u16::MAX, id) || cwd_or_root_in(target_path.ns_bytes(), mns, vfs::alias::made(id)) { return Some(-16); }
+            if vfs::alias::open_refs(id) != 0 || mapped_through(u16::MAX, id) || cwd_or_root_in(target_path.ns_bytes(), mns, vfs::alias::made(id)) { return refused(-16); }
         }
     }
-    if !lazy && over.is_none() && vfs::alias::tmpfs_sb_at(target_path.ns_bytes()).map_or(false, |(sb, refs)| refs <= 1 && memfs_server::sb_busy(sb)) { return Some(-16); }
+    if !lazy && over.is_none() && vfs::alias::tmpfs_sb_at(target_path.ns_bytes()).map_or(false, |(sb, refs)| refs <= 1 && memfs_server::sb_busy(sb)) { return refused(-16); }
     // A mount an overlay is stacked on is busy (Linux: the overlay holds a reference to it).
     if !lazy {
         if let Some((port, plen)) = vfs::route_port_of(target_path.bytes()) {
             if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) { ovl_prune_stale(); }
             if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) {
-                return Some(-16);
+                return refused(-16);
             }
         }
     }
@@ -15173,18 +15172,15 @@ fn umount_ns0(mns: sched::ns::NsId, target_ptr: usize, umount_flags: usize) -> O
     // below it keeps it.
     if over.is_none() {
         if let Some((door, _)) = vfs::alias::f2fs_source_at(target_path.ns_bytes()) {
-            if vfs::door_in_use(&door) || vfs::alias::any_mountpoint_below(target_path.ns_bytes()) { return Some(-16); }
+            if vfs::door_in_use(&door) || vfs::alias::any_mountpoint_below(target_path.ns_bytes()) { return refused(-16); }
         }
     }
     // An alias mount (a chroot's /proc, a bind mount) is named by where the
     // caller sees it, i.e. its namespace path.
     if over.is_none() {
-        if vfs::alias::remove_at(target_path.ns_bytes(), Some(at))? { return Some(0); }
-        // Below another mount that shows the place of an alias mount: that is not mounted here.
-        let elsewhere = vfs::alias::root_named(target_path.ns_bytes()).is_some();
-        if vfs::alias::gen() != at { return None; }
-        if elsewhere { return Some(-22); }
-    } else if vfs::alias::gen() != at { return None; }
+        match vfs::alias::remove_at(target_path.ns_bytes(), Some(at))? { Ok(true) => return Some(0), Ok(false) => {} Err(e) => return Some(e as isize) }
+    }
+    if vfs::alias::gen() != at { return None; }
     // (From here on the path names a file system of its own. No rename moves those.)
     let target_str = match core::str::from_utf8(target_path.bytes()) {
         Ok(s) => s,
@@ -15429,7 +15425,7 @@ fn umount_f2fs_once(target_str: &str, e: &vfs::MountEntry, umount_flags: usize, 
     // Not killed while opens wait for it.
     let _run = sched::ksync::MustFinish::new();
     let ended = match &sv {
-        Some(s) => s.end_when_flushed(|| mmap_files_on_port(port), || crate::f2fsfs::flush_all(port) || force, || dirty() && !force),
+        Some(s) => s.end_when_flushed(|| mmap_files_on_port(port), || crate::f2fsfs::flush_to_unmount(port) || force, || dirty() && !force),
         None => Ok(()),
     };
     match ended {
@@ -15438,7 +15434,7 @@ fn umount_f2fs_once(target_str: &str, e: &vfs::MountEntry, umount_flags: usize, 
         Err(_) if plain => { report_busy_umount(port, target_str, &MountHolder::File); return Some(Some(-16)); }
         Err(_) if target_str != "/" && !last => return None,
         // "/", or somebody who comes and goes all the time: it goes with him in it.
-        Err(_) => if !crate::f2fsfs::flush_all(port) && !force { return Some(Some(-5)); }
+        Err(_) => if !crate::f2fsfs::flush_to_unmount(port) && !force { return Some(Some(-5)); }
     }
     let r = crate::f2fsfs::unmount_ex(target_str, port);
     if r != Some(0) { again(); }
@@ -16361,10 +16357,8 @@ fn sys_setgroups(size: usize, list_ptr: usize) -> isize {
     let mut groups = [0u32; xattr::NGROUPS_MAX];
     if size > 0 {
         if !validate_user_buf(list_ptr, size * 4) { return -14; } // EFAULT
-        prefault_user(list_ptr, size * 4);
         let bytes = unsafe { core::slice::from_raw_parts_mut(groups.as_mut_ptr() as *mut u8, size * 4) };
-        let ok = with_current_address_space(|as_| as_.read_user_buf(list_ptr, bytes)).unwrap_or(false);
-        if !ok { return -14; }
+        if !ua::read_bytes(list_ptr, bytes) { return -14; }
         // Groups arrive as namespace ids; the task stores kernel ids.
         for g in groups[..size].iter_mut() {
             match sched::ns::to_k(1, ns, *g) { Some(k) => *g = k, None => return -22 } // EINVAL: unmapped
@@ -16426,10 +16420,8 @@ fn sys_utimensat(dirfd: usize, path_ptr: usize, times_ptr: usize, flags: usize) 
     let mut ts = [0i64; 4];
     if times_ptr != 0 {
         if !validate_user_buf(times_ptr, 32) { return -14; }
-        prefault_user(times_ptr, 32);
         let bytes = unsafe { core::slice::from_raw_parts_mut(ts.as_mut_ptr() as *mut u8, 32) };
-        let ok = with_current_address_space(|as_| as_.read_user_buf(times_ptr, bytes)).unwrap_or(false);
-        if !ok { return -14; }
+        if !ua::read_bytes(times_ptr, bytes) { return -14; }
     } else {
         ts = [0, vfs::UTIME_NOW, 0, vfs::UTIME_NOW];
     }
@@ -16462,11 +16454,9 @@ fn sys_utimes(dirfd: usize, path_ptr: usize, times_ptr: usize, is_utime: bool) -
     if times_ptr != 0 {
         let n = if is_utime { 16 } else { 32 };
         if !validate_user_buf(times_ptr, n) { return -14; }
-        prefault_user(times_ptr, n);
         let mut raw = [0i64; 4];
         let bytes = unsafe { core::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut u8, n) };
-        let ok = with_current_address_space(|as_| as_.read_user_buf(times_ptr, bytes)).unwrap_or(false);
-        if !ok { return -14; }
+        if !ua::read_bytes(times_ptr, bytes) { return -14; }
         if is_utime {
             ts = [raw[0], 0, raw[1], 0];
         } else {
@@ -18744,6 +18734,17 @@ fn umount_path(ptr: usize) -> Result<KPath, isize> {
     }
     resolve_user_path(ptr)
 }
+/// The path `kp` given to umount2(2) in namespace 0; for `/proc/self/fd/N` itself the name of the mount the descriptor is on, as
+/// mount(2) has it. EINVAL when something else has that name now.
+fn umount_fd(kp: KPath) -> Result<KPath, isize> {
+    let Some((fd, b"")) = proc_own_fd(kp.bytes()) else { return Ok(kp) };
+    let kp = KPath::from_ns(fd_mount_ns_path(fd).map_err(|e| if e == -2 { -22 } else { e })?)?;
+    // (Not asked of the file system: its server may be what does not answer.)
+    match vfs::vfs_get_node_kind(current_pid(), fd) {
+        Some(vfs::VnodeKind::MountedFile { port, .. }) if vfs::route_port_of(kp.bytes()).is_none_or(|r| r.0 != port) => Err(-22),
+        _ => Ok(kp),
+    }
+}
 /// The path object `ns` for a task's directory, which is held open where descriptor `fd` leads to it (`vfs.cwdref=1`); and whether it is.
 fn held_path(ns: &[u8], fd: Option<usize>) -> (alloc::sync::Arc<[u8]>, bool) {
     let path: alloc::sync::Arc<[u8]> = alloc::sync::Arc::from(ns);
@@ -19232,6 +19233,7 @@ fn close_own_table(tid: u32) {
     if let Some((key, _tgid, last)) = sched::fdkey::drop(tid) {
         // (A plain key names another process's table: its owner frees it.)
         if last && key & sched::fdkey::FD_KEY_PRIVATE != 0 { close_table(key); }
+        else { vfs::waits_gone(key, Some(tid), 0); }
     }
 }
 
@@ -20216,10 +20218,7 @@ fn sys_timer_create(clockid: usize, sigevent_ptr: usize, timerid_ptr: usize) -> 
     // turned into SIGEV_NONE: the timer never signalled anything).
     let (signo, sigev_value, target_tid) = if sigevent_ptr != 0 {
         let mut buf = [0u8; 20];
-        let ok = validate_user_buf(sigevent_ptr, 20)
-            && with_current_address_space(|as_| as_.read_user_buf(sigevent_ptr, &mut buf))
-                .unwrap_or(false);
-        if !ok { return -14; }
+        if !validate_user_buf(sigevent_ptr, 20) || !ua::read_bytes(sigevent_ptr, &mut buf) { return -14; }
         let value  = u64::from_ne_bytes(buf[0..8].try_into().unwrap());
         let signo  = u32::from_ne_bytes(buf[8..12].try_into().unwrap());
         let notify = u32::from_ne_bytes(buf[12..16].try_into().unwrap());
@@ -20397,21 +20396,24 @@ fn sys_accept(sockfd: usize, addr_ptr: usize, addrlen_ptr: usize, flags: usize) 
         &[sockfd as u64, addr_ptr as u64, addrlen_ptr as u64, flags as u64]);
     // A blocking listener waits for a connection (bounded by SO_RCVTIMEO);
     // it used to answer EAGAIN at once, like a non-blocking one.
-    // The descriptor first, as on Linux: without one nothing is taken off the queue. Not kept while the call waits.
+    // No socket there: EBADF, also with a full table.
+    if net_server::fd_ofd(pid, sockfd).is_none() { return -9; }
+    if flags as u32 & !0x80800 != 0 { return -22; } // SOCK_CLOEXEC, SOCK_NONBLOCK
+    // The descriptor's number first and once, as on Linux: without one the call doesn't wait and nothing is taken off the queue,
+    // and what other threads open meanwhile gets the same numbers however often this one looks for a connection.
+    let fd = vfs::reserve_handle(pid);
+    if fd < 0 { return fd; }
     let r = net_block_lazy(pid, sockfd, false, false, || {
         let _end = MustFinish::new();
-        // No socket there (any more): EBADF, also with a full table.
-        if net_server::fd_ofd(pid, sockfd).is_none() { return -9; }
-        let fd = vfs::reserve_handle(pid);
-        if fd < 0 { return fd; }
         let r = net_reply_val(&net_server::handle(&msg, pid));
-        let h = (r >= 0).then_some(r as usize);
-        if !vfs::settle_handle(pid, fd as usize, h) {
-            if let Some(h) = h { close_handle(pid, h, true); }
-            return if r < 0 { r } else { -23 };
+        if r < 0 { return r; }
+        if !vfs::settle_handle(pid, fd as usize, Some(r as usize)) {
+            close_handle(pid, r as usize, true);
+            return -23;
         }
-        if r < 0 { r } else { fd }
+        fd
     });
+    if r < 0 { vfs::settle_handle(pid, fd as usize, None); }
     if r >= 0 { uxtrace("ACC", pid, sockfd, r); }
     r
 }
@@ -24833,6 +24835,8 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
     const KILL_CHECK: usize = 256 * 1024; // the check takes the run queue lock and looks at every task
     let mut check = KILL_CHECK;
     let out_gen = if out_console { vfs::fd_console_gen(pid, out_fd) } else { 0 };
+    // What somebody reads at the other end; the way of the console looks for itself.
+    let out_waits = out_sock || matches!(fout.kind(), Some(K::Pty { .. } | K::DynamicDevice { .. }));
 
     while transferred < count {
         // A SIGKILL ends a long copy between chunks: the process cannot end before the two files are let go.
@@ -24841,7 +24845,7 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
             check = transferred + KILL_CHECK;
         }
         // A fast reader never lets it wait: a process that is being stopped sends no more all the same.
-        if out_sock && transferred > 0 && sched::signal::stop_or_exit_pending() { break; }
+        if out_waits && transferred > 0 && sched::signal::stop_or_exit_pending() { break; }
         let want = (count - transferred).min(buf.len());
         let n = read(buf_ptr, want, transferred);
         // A read error must not masquerade as a clean end-of-input. Only a
@@ -25356,9 +25360,7 @@ fn sys_setitimer(which: usize, new_ptr: usize, old_ptr: usize) -> isize {
 
     let (interval_ns, value_ns) = if new_ptr != 0 {
         let mut buf = [0u8; 32];
-        if !with_current_address_space(|as_| as_.read_user_buf(new_ptr, &mut buf)).unwrap_or(false) {
-            return -14;
-        }
+        if !ua::read_bytes(new_ptr, &mut buf) { return -14; }
         match parse_itimerval(&buf) { Some(v) => v, None => return -22 }
     } else {
         (0, 0)
@@ -25744,8 +25746,7 @@ fn do_clone(req: CloneReq, frame_ptr: usize) -> isize {
     if let Some(fd) = pidfd {
         if ret > 0 {
             vfs::pidfd_retarget(current_pid(), fd, ret as u32);
-            let v = (fd as i32).to_ne_bytes();
-            let _ = with_current_address_space_mut(|as_| as_.write_user_buf(req.pidfd, &v));
+            let _ = ua::write_user(req.pidfd, fd as i32);
         } else {
             let _ = sys_close(fd);
         }

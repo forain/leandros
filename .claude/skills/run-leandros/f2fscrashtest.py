@@ -135,6 +135,8 @@ def linux_recover(img, out, it):
             f.write(o + "\n--- dmesg ---\n" + m.kernel_log + "\n--- fsck after ---\n" + r1.stdout + r1.stderr)
         if "LX_MOUNT_OK" not in o or "LX_UMOUNT_OK" not in o:
             return False, "Linux mount/umount failed"
+        if stop := re.findall(r"F2FS-fs.*(?:Stopped filesystem|Failed to allocate|Cannot recover all fsync data).*", m.kernel_log):
+            return False, f"Linux had no room, or found an error: {stop[0][:200]}"
         if r1.rc != 0:
             return False, "fsck.f2fs after Linux recovery rc != 0"
         return True, ""

@@ -127,6 +127,7 @@ fn attr_of(ms: &mut MountState, ino: u32) -> R<Attr> {
     let a = nat_lookup(ms, ino);
     if a == 0 { return Err(X_ESTALE); }
     let b = ms.cache.read(ms.dev, a as u64);
+    if crate::inline_xattr_bad(b) { return Err(X_EUCLEAN); }
     let mode = inode_mode(b);
     let (at, mt, ct) = inode_times(b);
     let fmt = mode & S_IFMT;
@@ -272,7 +273,7 @@ fn read_names(ms: &mut MountState, d: u32, cookie: u64, room: usize) -> R<Names>
     let iblk_copy = crate::read_block_copy(ms, iblkaddr);
     if !inode_is_dir(&iblk_copy) { return Err(X_ENOTDIR); }
     let inl = lx_inline_dir(&iblk_copy);
-    let (ist, ien) = inline_area(&iblk_copy);
+    let (ist, ien) = crate::inline_dir_area(ms.sb.flex(), &iblk_copy);
     let (inr, ibm, ieo, ino_) = inline_dentry_layout(ien - ist);
     let len = if inl { 1 } else { crate::dir_len(ms, &iblk_copy, d) };
     let per_blk = if inl { inr as u64 } else { NR_DENTRY_IN_BLK as u64 };
@@ -1009,6 +1010,14 @@ pub(crate) fn remounted(port: u32, ro: bool) {
     if let Some(sv) = fscore::serve::get(port) { sv.set_ro(ro); }
 }
 
+/// The volume is about to go read-only: from here on no page of it becomes dirty through a mapping. A write fault asks whether the
+/// mount is read-only and marks the page dirty in one hold of its address space, so one that asked before this call has dirtied its
+/// page once every address space was visited, and the write-back that follows finds it. No lock held.
+pub(crate) fn stop_stores(port: u32) {
+    remounted(port, true);
+    fscore::filemap::PageStore::settle_faults(&fscore::kstore::KSTORE);
+}
+
 /// An inode changed behind `Serve`'s back (atime on read): its cached attributes are dropped.
 pub(crate) fn inode_changed(port: u32, ino: u32) {
     if let Some(sv) = fscore::serve::get(port) { sv.drop_inode(ino as u64); }
@@ -1160,6 +1169,8 @@ impl fscore::AddressSpaceOps for F2fsAs {
                 // Fail-stop, or stored through a mapping after the volume went read-only: the bytes cannot be kept, so
                 // the error is recorded (the next fsync reports it) instead of calling the page written.
                 if ms.read_only || crate::io_err(ms.dev) { return usize::MAX; }
+                if crate::durable::is_test_volume(ms.dev)
+                    && (mm::failinj::fail(mm::failinj::F2FS_WBIO) || p.pgoff == 5 && mm::failinj::fail(mm::failinj::F2FS_WBPAGE)) { return usize::MAX; }
                 ms.req_ino = i;
                 write_file_data(ms, i, start, p.frame_va as *const u8, len).0
             });
@@ -1228,23 +1239,46 @@ static SB_SINCE_USED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 
 /// Background writeback of one mount (Linux's flusher): at most `max` pages, `mapped` also the pages a shared mapping
 /// holds. A failed page is marked clean with the error recorded in the mapping and superblock errseqs.
-pub(crate) fn flush_bg(port: u32, mapped: bool, max: usize) {
-    let Some((lo, hi)) = fscore::fast::key_range_of_port(port) else { return };
+/// Returns the pages written.
+pub(crate) fn flush_bg(port: u32, mapped: bool, max: usize) -> usize {
+    let Some((lo, hi)) = fscore::fast::key_range_of_port(port) else { return 0 };
     let aops = F2fsAs { port };
     let fm = fm_of(port, &aops, WritePolicy::Back);
     // One pass: what was dirty at entry, never a process that keeps dirtying a shared mapping.
-    let _ = fscore::filemap::writeback_pass(&fm, lo, hi, max, mapped);
+    fscore::filemap::writeback_pass(&fm, lo, hi, max, mapped).written
 }
 
 /// Write back every dirty page of the mount (mapped ones too) through `writepages`. Takes `run_mutating`, so it must
-/// never run with the volume locked (umount calls it before taking the lock). False: some of the pages that were dirty
-/// at the call are not written. True says nothing about pages dirtied since: a caller that is about to refuse writes
-/// asks [`has_dirty`].
-#[must_use]
-pub(crate) fn flush_all(port: u32) -> bool {
-    let Some((lo, hi)) = fscore::fast::key_range_of_port(port) else { return true };
+/// never run with the volume locked (umount calls it before taking the lock). Err: the first error of a page that was dirty
+/// at the call and could not be written (it is clean now and its data is lost, as on Linux; the file's and the volume's error
+/// sequences have the error, too), EIO for pages that are still dirty. Ok says nothing about pages dirtied since: a caller that is
+/// about to refuse writes asks [`has_dirty`].
+pub(crate) fn flush_all(port: u32) -> R<()> {
+    let p = write_out(port);
+    match p.err { Some(e) => Err(e), None if p.deferred != 0 => Err(X_EIO), None => Ok(()) }
+}
+
+/// [`flush_all`], with what became of the pages.
+pub(crate) fn write_out(port: u32) -> fscore::filemap::Pass {
+    let Some((lo, hi)) = fscore::fast::key_range_of_port(port) else { return Default::default() };
     let aops = F2fsAs { port };
-    fscore::filemap::writeback_all(&fm_of(port, &aops, WritePolicy::Back), lo, hi)
+    fscore::filemap::writeback_all_pass(&fm_of(port, &aops, WritePolicy::Back), lo, hi, false, true)
+}
+
+/// The log line for pages that `p` could not write.
+pub(crate) fn log_lost(what: &str, p: &fscore::filemap::Pass) {
+    let Some(e) = p.err else { return };
+    crate::dbg_str("[F2FS] "); crate::dbg_str(what); crate::dbg_str(": "); crate::dbg_dec(p.failed);
+    crate::dbg_str(" pages could not be written, their data is lost: errno "); crate::dbg_dec(e.0 as usize);
+    crate::dbg_str(", the first in inode "); crate::dbg_dec(p.ino as usize); crate::dbg_str("\n");
+}
+
+/// [`flush_all`] for a volume that goes away. False: pages are still dirty, the volume has to stay. Pages that could not be written
+/// do not keep it, as on Linux: they are lost either way, and nobody may be left whose fsync could say so. The log does.
+pub(crate) fn flush_to_unmount(port: u32) -> bool {
+    let p = write_out(port);
+    log_lost("umount", &p);
+    p.deferred == 0
 }
 
 pub(crate) fn has_dirty(port: u32) -> bool {
@@ -1256,7 +1290,7 @@ pub(crate) fn has_dirty(port: u32) -> bool {
 /// the commit's reply.
 fn sync_volume(port: u32, pid: u32, kind: u64, fh: Option<u64>) -> R<Message> {
     // The commit runs either way (it must still save what it has); pages left behind are an error, never Ok.
-    let data = if flush_all(port) { Ok(()) } else { Err(X_EIO) };
+    let data = flush_all(port);
     let rep = fsync_port(port, pid, 0, kind);
     let commit = mret(&rep).map(|_| ()).and(data);
     if kind != FSYNC_KIND_SYNCFS { commit?; return Ok(rep); }
@@ -1368,7 +1402,9 @@ fn open_slot(ms: &mut MountState, i: u32, fl: u64, gen: Option<u32>, mag: bool) 
     if a == 0 { return Err(X_ESTALE); }
     // The generic layer resolved (ino, gen); the nid may since have been freed and reused by another file.
     if let Some(g) = gen { if !same_inode(ms, i, g) { return Err(X_ESTALE); } }
-    let fmt = inode_mode(ms.cache.read(ms.dev, a as u64)) & S_IFMT;
+    let b = ms.cache.read(ms.dev, a as u64);
+    if crate::inline_xattr_bad(b) { return Err(X_EUCLEAN); }
+    let fmt = inode_mode(b) & S_IFMT;
     if fmt == S_IFREG {
         let f = iflags_of(ms, i);
         // Linux `f2fs_file_open` without the feature.

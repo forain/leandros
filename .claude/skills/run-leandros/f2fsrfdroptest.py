@@ -75,7 +75,7 @@ def main(argv):
     seed = seed if seed is not None else int(time.time())
     rnd = random.Random(seed)
     print(f"f2fsrfdroptest: seed {seed}, {iters} B iterations", flush=True)
-    out = os.environ.get("F2FSRD_OUT", f"/tmp/f2fsrd-{arch}")
+    out = os.environ.get("F2FSRD_OUT", f"/tmp/f2fsrd-{arch}-{os.environ['LEANDROS_RUN_ID']}")  # (two runs on one machine each have their image)
     os.makedirs(out, exist_ok=True)
     hostclean.track(out, glob="/tmp/f2fsrd-*")
     img = os.path.join(out, "rd.img")

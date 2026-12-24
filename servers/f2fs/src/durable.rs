@@ -799,6 +799,12 @@ pub(crate) struct Durable {
     /// Log heads of the checkpoint in flight, and whether it is an umount CP.
     pub inflight_logs: crate::LinuxLogs,
     pub inflight_umount: bool,
+    /// Blocks allocated or reserved since the mount.
+    pub allocs: u64,
+    /// The value of `allocs` up to which Linux has room to recover the fsyncs after the last checkpoint: it counts their new blocks
+    /// against the checkpoint's `user_block_count` (its own fsync asks `f2fs_space_for_roll_forward`). The same for the one in flight.
+    pub lx_limit: u64,
+    pub inflight_limit: u64,
     /// The durable checkpoint's six heads (`[(MAX,0);6]` until a commit).
     pub lx_heads: crate::LinuxLogs,
     /// The chain segment S (warm node head of the durable CP); u32::MAX: none.
@@ -826,7 +832,7 @@ impl Durable {
             durable_ver: ver, durable_pack: pack, rf_next: 0, rf_end: 0, commit_unknown: false, rf_start: 0, rf_seq: 0,
             ns: BTreeMap::new(), rf_last: BTreeMap::new(), rf_bound: BTreeSet::new(), rf_tail: None,
             ext_free: 0, emerg_a: Vec::new(), emerg_b: Vec::new(),
-            inflight_logs: [(u32::MAX, 0); 6], inflight_umount: false, lx_heads: [(u32::MAX, 0); 6], lx_seg: u32::MAX,
+            inflight_logs: [(u32::MAX, 0); 6], inflight_umount: false, allocs: 0, lx_limit: 0, inflight_limit: 0, lx_heads: [(u32::MAX, 0); 6], lx_seg: u32::MAX,
             lx_stamp: 0, lx_next: 0, lx_open: false, lx_flushed: false,
             lx_freed_pending: BTreeSet::new(), lx_freed_inflight: Vec::new(),
         }
@@ -874,6 +880,7 @@ pub(crate) fn note_alloc(ms: &mut MountState, seg: u32, b: u32) {
     if b >= 512 { return; }
     let e = ms.dur.fresh_pending.entry(seg).or_insert([0; 8]);
     e[b as usize / 64] |= 1u64 << (b % 64);
+    ms.dur.allocs += 1;
 }
 
 /// `sit_valid` without a cache load: None when the SIT block is not cached.
@@ -1084,6 +1091,7 @@ pub(crate) struct CpJob {
 /// that starts with checkpoint `v` (invariants I2, I10, B).
 fn lx_open_era(ms: &mut MountState, v: u64) {
     ms.dur.lx_heads = ms.dur.inflight_logs;
+    ms.dur.lx_limit = ms.dur.inflight_limit;
     ms.dur.lx_next = 0;
     ms.dur.lx_flushed = false;
     ms.dur.lx_freed_inflight.clear();
@@ -1675,7 +1683,7 @@ fn lx_viol(ms: &mut MountState, id: &str) {
 fn lx_build_chain(ms: &mut MountState, ino: u32, dentry: bool, ia: u32, pino: u32,
                   node_idx: &[(usize, u32)]) -> Option<(Vec<u8>, u64, u32)> {
     use crate::lxchain::*;
-    if !ms.dur.lx_open { return None; }
+    if !ms.dur.lx_open || ms.dur.allocs > ms.dur.lx_limit { return None; }
     if ms.dur.lx_freed_pending.contains(&ino) || ms.dur.lx_freed_inflight.contains(&ino) { return None; }
     if dentry {
         if !is_fresh(ms, ia as u64) { return None; }

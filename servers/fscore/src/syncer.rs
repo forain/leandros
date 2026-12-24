@@ -38,8 +38,10 @@ fn range(fm: &Fm) -> Option<(u64, u64)> {
 /// sync's (Linux writes the pages it tagged at the start), so a task that keeps dirtying cannot hold the caller; only pages the
 /// filesystem deferred are tried again. Err: the first error of a page that could not be written (it is marked clean and its data
 /// is lost, as on Linux: the caller must not report success); EIO: pages stay deferred; EINTR: a fatal signal (`killable` only).
+/// `killable` is also for who can come back: a device that keeps failing ends it, and pages stay dirty. Without it (umount, reboot)
+/// every page is tried or given up.
 pub fn write_back(fm: &Fm, lo: u64, hi: u64, killable: bool) -> R<()> {
-    let p = filemap::writeback_all_pass(fm, lo, hi, killable);
+    let p = filemap::writeback_all_pass(fm, lo, hi, killable, !killable);
     if p.killed { return Err(Errno(4)); }
     match p.err { Some(e) => Err(e), None if p.deferred != 0 => Err(EIO), None => Ok(()) }
 }
@@ -93,7 +95,7 @@ pub fn flush_tick(fm: &Fm, fs: &dyn SuperOps, st: &mut FlushState, now: u64, ro:
     let dirty = fm.store.dirty_in(lo, hi);
     // Age: dirty for a whole period already. Amount: past half the throttle limit, so writers rarely reach it.
     let due = dirty != 0 && (st.was_dirty || dirty > fm.store.dirty_limit() / 2);
-    let (w, f) = if due { filemap::writeback(fm, lo, hi, FLUSH_MAX_PAGES, true) } else { (0, 0) };
+    let (w, f) = if due { filemap::writeback(fm, lo, hi, FLUSH_MAX_PAGES, true, false) } else { (0, 0) };
     // Every period, also without data to write: the server forces its log (a mkdir or chmod alone dirties no page), without
     // waiting for the home writes. Its failure is a background error.
     if let Err(e) = fs.sync_fs(false) { fm.maps.sb.set(e); }
@@ -105,7 +107,7 @@ pub fn flush_tick(fm: &Fm, fs: &dyn SuperOps, st: &mut FlushState, now: u64, ro:
 /// server's log is left alone: that costs memory and frees none.
 pub fn flush_now(fm: &Fm, ro: bool, max: usize) -> usize {
     if ro || fm.policy != WritePolicy::Back { return 0; }
-    match range(fm) { Some((lo, hi)) => filemap::writeback(fm, lo, hi, max, true).0, None => 0 }
+    match range(fm) { Some((lo, hi)) => filemap::writeback(fm, lo, hi, max, true, true).0, None => 0 }
 }
 
 // ── finalise ─────────────────────────────────────────────────────────────────────────────────────

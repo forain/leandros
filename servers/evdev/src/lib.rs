@@ -1816,12 +1816,8 @@ pub fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
                 if n == 0 { break; }
 
                 let bytes = n * event_size;
-                let ok = sched::with_current_address_space_mut(|as_| {
-                    unsafe {
-                        as_.write_user_buf(buf_ptr + total_copied,
-                            core::slice::from_raw_parts(chunk.as_ptr() as *const u8, bytes))
-                    }
-                }).unwrap_or(false);
+                // SAFETY: `chunk` holds `n` events, `bytes` in all.
+                let ok = unsafe { sched::uaccess::copy_to_user(buf_ptr + total_copied, chunk.as_ptr() as *const u8, bytes) == 0 };
                 if !ok { return err_reply(-14); } // EFAULT
                 total_copied += bytes;
             }
@@ -2803,10 +2799,7 @@ fn hp_handle(msg: &Message) -> Message {
             unsafe { arch_interrupt_restore(f); }
             let r = match rec { Some(r) => r, None => return err_reply(-11) }; // EAGAIN
             let n = hp_format(&r, &mut line).min(count);
-            let ok = sched::with_current_address_space_mut(|as_| {
-                as_.write_user_buf(buf_ptr, &line[..n])
-            }).unwrap_or(false);
-            if !ok { return err_reply(-14); }
+            if !sched::uaccess::write_bytes(buf_ptr, &line[..n]) { return err_reply(-14); }
             val_reply(n as u64)
         }
         vfs_server::VFS_POLL => {

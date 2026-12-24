@@ -11,7 +11,7 @@ Options:
   --virgl / --venus        same as --gpu virgl / --gpu venus
   --cmdline "ARGS"         boot a copy of the image with this kernel command line
                            (scripts/set-image-cmdline.sh; suite i915crtc2 = two-CRTC stub pipe; suite i915fake implies
-                           "i915.fake=2 i915.kms=1"; suite amdfake implies "amdgpu.fake=1")
+                           "i915.fake=2 i915.kms=1 i915.ccs=1"; suite amdfake implies "amdgpu.fake=1")
   --suite NAME             add a named list of commands (repeatable):
                              regress  the 13 regression suites + vfstest + nettest + udptest + pcachetest + procmax + syscalltest + uaccesstest + proctest + chroottest + netctltest + bttest + sudotest + nmtest --quick (mock) + blueztest (org.bluez shim) + evherdtest + pollnarrowtest + listentagtest + vfstagtest + nettag2test + kparkstest + sshsmoke
                                       + wifisimtest (last: it reboots into its own VM)
@@ -223,6 +223,9 @@ def pick_hostfwd_port(salt=""):
     raise RuntimeError("no free hostfwd port")
 
 
+AUTO_HOSTFWD = ("LEANDROS_HOSTFWD", "PODBRIDGE_HOSTFWD_PORT", "RUNTESTS_AUTO_HOSTFWD")
+
+
 def set_auto_hostfwd(salt=""):
     hp = pick_hostfwd_port(salt)
     os.environ["PODBRIDGE_HOSTFWD_PORT"] = str(hp)
@@ -230,10 +233,13 @@ def set_auto_hostfwd(salt=""):
     os.environ["RUNTESTS_AUTO_HOSTFWD"] = "1"
 
 
-if any("podbridge" in a for a in sys.argv[1:]):
-    # podbridgetest publish_ext: a host port unique per run (a fixed one made concurrent runs collide).
-    if "LEANDROS_HOSTFWD" not in os.environ:
+def forward_for(cmds):
+    """podbridgetest publish_ext reaches the guest through a port of the host, which is fixed when the VM starts: one unique per
+    run (a fixed one made concurrent runs collide). By the commands themselves: a suite or a list in a file names them too."""
+    if any(c.startswith("host:podbridgetest.py") for c in cmds) and "LEANDROS_HOSTFWD" not in os.environ:
         set_auto_hostfwd()
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.environ.get("REPO", os.path.abspath(os.path.join(HERE, "../../..")))
 DRV = os.path.join(HERE, "driver.py")
@@ -635,7 +641,8 @@ NIGHT_SLOW = [
                 "host:f2fsumdltest.py",  # 6 rounds of 40 s and a boot: about 5 min, limit 15
                 "host:kexecstealtest.py",
                 "host:netroamtest.py",
-                "host:nvmeqtest.py",
+                "host:nvmeqtest.py queued serial polled nodbbuf timeout",
+                "host:nvmeqtest.py irqaff",  # by itself: a skip of its own where the guest has no MSI-X
                 "host:pagecache-crashtest.py",
                 "host:udiskstest.py",  # two boots, not timed yet: limit 30 min
                 "host:xfsrecov.py",
@@ -703,13 +710,13 @@ REGRESS2 = [
 # both moves to regress (FULL_OWN, FULL_GUEST or FULL_HOST).
 NIGHT_FIRST = [
                 *[alone(x) for x in (
-                    "aio", "cpuidlepoll", "cpuidleteo", "drm", "el2boot", "farun", "fuseoom", "keysel", "memfdmemfs", "memfsall", "oomfail",
+                    "aio", "cpuidlepoll", "cpuidleteo", "drm", "el2boot", "farun", "forkrestart", "fuseoom", "keysel", "memfdmemfs", "memfsall", "oomfail",
                     "oomfloor", "oomtables", "smbus", "tasktabinj", "tmplazy", "uvc")],
                 "/bin/cgtest cpu", "/bin/exectest ptrace off", "/bin/i801test", "/bin/inotifytest force", "/bin/mmapfixrace brk",
                 "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug",
                 "/bin/pthreadtest killunwind", "/bin/fusetest killunwind", "cat /proc/leandros_killunwind",
                 FFREQ_CHECK, SVC_CHECK, E2FS_CHECK, SYSTREE_CHECK,
-                "host:batlowtest.py", "host:f2fsmagtest.py", "host:hdmiaudtest.py", "host:s3gstest.py", "host:serialxfertest.py",
+                "host:batlowtest.py", "host:f2fsmagtest.py", "host:hdmiaudtest.py", "host:pinsservedtest.py", "host:s3gstest.py", "host:serialxfertest.py",
                 "host:virglsessiontest.py coreutils",
 ]
 
@@ -776,6 +783,7 @@ SUITES = {
     "userlimit": ["/bin/memtest userlimit"],  # no mapping call reaches the end of the user address range (also in plain memtest)
     "memtest25": ["/bin/memtest"] * 25,
     "farun": ["/bin/memtest farun", "/bin/memtest", "/bin/exectest"],  # mm.farun=1 mm.faadapt=1 (set below): file fault-around installed as one run
+    "forkrestart": ["/bin/memtest forkrestart"],  # mm.failinj=1 (set below): fork begins every copy anew three times while others take and fill free pages (also in plain memtest)
     "tmpgrow": ["/bin/memtest tmpgrow"],  # private and shared maps of tmpfs files and memfds grown by mremap (also in memtest)
     "execsync": ["/bin/memtest execsync"],  # code written before mprotect(PROT_EXEC), an executable mmap, or a page copied on write and then made executable, runs as written (also in plain memtest); can fail only on real aarch64 caches (KVM/HVF or a board), never under TCG
     "tmplazy": ["/bin/memtest tmplazy", "/bin/exectest"],  # mm.tmplazy=1 (set below): private tmpfs maps alias the file on demand
@@ -1221,7 +1229,7 @@ SUITES = {
     "blksteal": ["host:blkstealtest.py"],
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
-    "nvmeq": ["host:nvmeqtest.py"],
+    "nvmeq": ["host:nvmeqtest.py queued serial polled nodbbuf timeout", "host:nvmeqtest.py irqaff"],
     "blkfua": ["host:blkfuatest.py --dev nvme", "host:blkfuatest.py --dev virtio"],  # lane xfsw2: raw_write_flags + owned fence
     "blkbatch": ["host:blkbatchtest.py"],  # lane blkbatch: ktest=blkbatch (merged/batched writes on a scratch NVMe)
     "blkzc": ["host:blkzctest.py"],
@@ -1621,6 +1629,7 @@ HOST_TIMEOUTS["wdttest.py"] = 2100  # wdtd on a full and a read-only disk, a han
 HOST_TIMEOUTS["a64itstest.py"] = 900  # three boots; about 6 minutes emulated
 HOST_TIMEOUTS["nvmemsixtest.py"] = 600
 HOST_TIMEOUTS["nvmedroptest.py"] = 600
+HOST_TIMEOUTS["nvmeqtest.py"] = 1200  # six boots: 270 s on a Mac, over 300 s on a Pi 5 with two other guests
 HOST_TIMEOUTS["droptest.py"] = 1800  # two boots, up to three runs of 600 s
 HOST_TIMEOUTS["fastbuildtest.py"] = 5400
 HOST_TIMEOUTS["stepaudittest.py"] = 7200
@@ -1637,6 +1646,7 @@ HOST_TIMEOUTS["hostunittest.py"] = 900  # compiles the *-tests crates; 150 to 23
 HOST_TIMEOUTS.update(dict.fromkeys(("suitetest.py", "suitex86.py", "suitea64.py"), 1800))
 HOST_TIMEOUTS["nvmodtest.py"] = 1800  # builds a kernel
 HOST_TIMEOUTS["hdmiaudtest.py"] = 900  # compiles
+HOST_TIMEOUTS["serialxfertest.py"] = 2400  # a kernel over the serial line, about 11 KiB/s
 HOST_TIMEOUTS["f2fsmagtest.py"] = 900
 HOST_TIMEOUTS["s3guesttest.py"] = 900
 HOST_TIMEOUTS["batlowtest.py"] = 2100  # own line: the table above conflicts in every merge
@@ -1710,6 +1720,7 @@ HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvm
                   # It builds, under strace. The machine that builds aarch64 is a Mac, which has none; by hand on Linux it takes the
                   # other architecture as its argument.
                   "stepaudittest.py": "x86_64",
+                  "pinsservedtest.py": "x86_64",  # looks at the locks of both
                   "serialxfertest.py": "aarch64"}  # the Pi's way without a network
 
 
@@ -1725,7 +1736,8 @@ HOST_NEEDS_GL = {"blanktest.py", "portalshottest.py", "powerctltest.py"}
 HOST_NEEDS_GICV3 = {"host:stoplocktest.py --only fiq"}   # KVM on a Pi 5 gives a guest the GICv2 of the host; the test sees it in the guest
 # One part of a test that needs something of QEMU which the builds for the Pi 5 and the Mac may lack. The x86_64 hosts have it:
 # there a skip is a failure.
-HOST_NEEDS_QEMU = {"host:usbfstest.py --only altset": "usb-redir", "host:usbunplugtest.py emptyhot": "virgl"}
+HOST_NEEDS_QEMU = {"host:usbfstest.py --only altset": "usb-redir", "host:usbunplugtest.py emptyhot": "virgl",
+                   **dict.fromkeys(("host:nvmeqtest.py irqaff", "host:nvmedroptest.py", "host:nvmemsixtest.py"), "a GICv3 ITS")}
 # Guest commands that only pass on a hardware renderer (RC=2 = softpipe fallback): without --gpu
 # virgl|venus they are reported as skipped (not runnable here), with a GPU they run and are required.
 GPU_ONLY_CMDS = {"/bin/gpuprobe gl"}
@@ -1966,10 +1978,13 @@ def host_run(c, timeout, arch=None, scale=1.0):
         return {"rc": 0, "status": "skip", "secs": 0.0,
                 "output": f"SKIP {script}: needs a QEMU with virtio-gpu-gl-pci and egl-headless (this host's has none)\n"}
     timeout = max(timeout, HOST_TIMEOUTS.get(script, 0) * scale)
-    env = dict(os.environ)
+    env = dict(os.environ, PYTHONUNBUFFERED="1")  # what a test had printed when its time ran out is not lost
     if arch:
         env["LEANDROS_TEST_ARCH"] = arch
     own = self_boots(c)
+    if own and env.get("RUNTESTS_AUTO_HOSTFWD"):  # the port belongs to the shared VM
+        for v in AUTO_HOSTFWD:
+            env.pop(v, None)
     priv = private_images(env, arch) if own else None
     # The test gets this file's name while the shared VM is up. driver.py start writes to it instead of starting a second VM.
     env.pop(driver.SHARED_VM_NOTE, None)
@@ -2602,7 +2617,7 @@ def run_sharded(arch, tag, cmds, k, gpu, mode, base_timeout, cmdline, keep, repe
         # a private TMPDIR on the data disk: host scripts' mkdtemp images no longer land on the (often full) tmpfs /tmp
         env = dict(os.environ, LEANDROS_RUN_ID=f"{rid}-s{j}", FFSESSION_OUT=sd, RUNTESTS_EVIDENCE_CAP=str(EV_CAP // max(1, len(bins))), TMPDIR=os.path.join(sd, "tmp"))
         if env.get("RUNTESTS_AUTO_HOSTFWD"):  # each shard picks its own port (a shared one made shards clash)
-            for k_ in ("LEANDROS_HOSTFWD", "PODBRIDGE_HOSTFWD_PORT", "RUNTESTS_AUTO_HOSTFWD"):
+            for k_ in AUTO_HOSTFWD:
                 env.pop(k_, None)
         argv = [sys.executable, os.path.join(tree, ".claude", "skills", "run-leandros", "runtests.py"), arch, tag,
                 "--timeout", str(base_timeout), "--mode", mode, "--gpu", gpu, "--repeat", str(repeat)]
@@ -2961,11 +2976,8 @@ def main(argv, _claimed=False):
         if arch != "aarch64":
             print("SKIP el2boot: aarch64 only")
             return 0
-        _fl = driver._accel_flags(arch, mode)
-        if "-accel" not in _fl or not _fl[_fl.index("-accel") + 1].startswith("tcg"):
-            print("SKIP el2boot: need aarch64 under TCG (virtualization=on)")
-            return 0
         os.environ["LEANDROS_VIRT"] = "1"
+        mode = "uefi-tcg"  # EL2 for the guest is there on no accelerator, and every host can emulate
     if "kvmqemumig" in suites:
         os.environ["LEANDROS_KVMQEMU_CASE"] = "mig"  # kvmqemutest.py: skip the boot cases, run the migrate case only
     if "kvmqemuv2" in suites:
@@ -2984,7 +2996,7 @@ def main(argv, _claimed=False):
         cmdline = "pm.s3=1 nosmp"
     # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)
     if cmdline is None:
-        cmdline = " ".join(dict.fromkeys(k for n, k in (("tmplazy", "mm.tmplazy=1"), ("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1"), ("memfdmemfs", "memfd.memfs=1")) if n in suites)) or None
+        cmdline = " ".join(dict.fromkeys(k for n, k in (("tmplazy", "mm.tmplazy=1"), ("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("forkrestart", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1"), ("memfdmemfs", "memfd.memfs=1")) if n in suites)) or None
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "smbus" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["i2c.stub=1"]))
     if "aio" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["aio=1"]))
@@ -3011,7 +3023,7 @@ def main(argv, _claimed=False):
         cmdline = "idle=mwait cpuidle.force=1 cpuidle.governor=teo"
         os.environ.setdefault("LEANDROS_QEMU_EXTRA", "-overcommit cpu-pm=on")
     if "i915fake" in suites and cmdline is None:
-        cmdline = "i915.fake=2 i915.kms=1"
+        cmdline = "i915.fake=2 i915.kms=1 i915.ccs=1"  # i915fence has the same test without CCS
     if "amdfake" in suites and cmdline is None:
         cmdline = "amdgpu.fake=1"
     if "i915crtc2" in suites and cmdline is None:
@@ -3067,6 +3079,7 @@ def main(argv, _claimed=False):
         print(f"runtests: arch={arch} accel={accel} gpu={gpu} scale={scale} "
               f"timeout={timeout:.0f}s repeat={repeat} shards={shards} out={out}", flush=True)
         return run_sharded(arch, tag, cmds, shards, gpu, mode, base_timeout, cmdline, keep, repeat, out)
+    forward_for(cmds)
     if cmdline is not None:
         # A private copy (clonefile on APFS) with the requested cmdline; the
         # driver boots LEANDROS_DISK_IMAGE instead of the build's image.

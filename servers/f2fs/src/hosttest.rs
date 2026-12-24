@@ -74,6 +74,14 @@ impl Tmp {
         assert!(o.status.success(), "{o:?}");
         std::fs::read(p).unwrap()
     }
+    /// A volume that Linux's mkfs.f2fs makes, with these features. None: the tool is not here.
+    fn linux_mkfs(&self, features: &str, mb: u64) -> Option<Vec<u8>> {
+        let p = self.0.join("linux");
+        std::fs::File::create(&p).unwrap().set_len(mb << 20).unwrap();
+        let o = Command::new("mkfs.f2fs").args(["-f", "-O", features]).arg(&p).output().ok()?;
+        assert!(o.status.success(), "{o:?}");
+        Some(std::fs::read(p).unwrap())
+    }
     fn fsck(&self, img: &[u8], what: &str) {
         let p = self.0.join("img");
         std::fs::write(&p, img).unwrap();
@@ -90,10 +98,11 @@ fn mount_image(img: Vec<u8>) -> (&'static Disk, F2fsFs, u32) {
 /// `f` in a child process that has mounted `img`.
 fn after_crash(img: &[u8], f: impl Fn(&F2fsFs) -> i32 + std::panic::RefUnwindSafe) -> i32 { after_crash_on(img, |port| f(&F2fsFs::new(port, false))) }
 /// The same with the port of the mount.
-fn after_crash_on(img: &[u8], f: impl Fn(u32) -> i32 + std::panic::RefUnwindSafe) -> i32 {
+fn after_crash_on(img: &[u8], f: impl Fn(u32) -> i32 + std::panic::RefUnwindSafe) -> i32 { in_child(|| f(mount_image(img.to_vec()).2)) }
+fn in_child(f: impl Fn() -> i32 + std::panic::RefUnwindSafe) -> i32 {
     match unsafe { fork() } {
         0 => {
-            let r = std::panic::catch_unwind(|| f(mount_image(img.to_vec()).2)).unwrap_or(99);
+            let r = std::panic::catch_unwind(|| f()).unwrap_or(99);
             unsafe { _exit(r) }
         }
         pid => { let mut st = 0; unsafe { assert_eq!(waitpid(pid, &mut st, 0), pid) }; assert_eq!(st & 0x7F, 0, "child died"); st >> 8 }
@@ -116,6 +125,308 @@ fn on_the_host() {
     torn_linux_checkpoint();
     volumes_do_not_wait();
     overlay_replaces_a_whiteout_in_one_step();
+    linux_reserve_is_that_of_mkfs();
+    extra_area();
+    without_extra_area();
+    inline_sizes();
+    for reserve in [false, true] { linux_room(reserve); }
+}
+
+/// `user_block_count` of the newest finished checkpoint.
+fn user_blocks(img: &[u8]) -> u64 {
+    let at = |k: usize| -> &[u8; BLOCK_SIZE] { img[k * BLOCK_SIZE..][..BLOCK_SIZE].try_into().unwrap() };
+    let sb = SbInfo::parse(at(0)).unwrap();
+    [0, 1].map(|k| (sb.cp_blkaddr + k * (sb.seg_cnt_ckpt / 2 * sb.blocks_per_seg)) as usize).into_iter()
+        .filter(|&p| { let n = r32(at(p), CP_PACK_TOTAL) as usize; (3..=512).contains(&n) && durable::cp_block_valid(at(p)) && durable::cp_block_valid(at(p + n - 1)) && r64(at(p), CP_VER) == r64(at(p + n - 1), CP_VER) })
+        .map(|p| (r64(at(p), CP_VER), r64(at(p), CP_USER_BLOCK_CNT))).max().unwrap().1
+}
+
+/// `linux_reserve` against the source of mkfs.f2fs 1.16.0, in its own arithmetic.
+fn linux_reserve_is_that_of_mkfs() {
+    let mkfs = |main: u32| -> (u32, u32) {
+        let m = main as f64;
+        let (mut c, end, step) = if main < 256 { (10.0, 95.0, 5.0) } else { (0.01, 10.0, 0.01) };
+        let (mut best, mut most) = (0.0, 0.0);
+        while c <= end {
+            let r: f64 = 100.0 / c + 7.0;
+            let o = (m - r) * c / 100.0;
+            if o >= 0.0 && m - r.max(o) - 2.0 > most { most = m - r.max(o) - 2.0; best = c; }
+            c += step;
+        }
+        let r = (100.0 / best + 7.0) as u32;
+        (r, r.max(((main - r) as f64 * best / 100.0) as u32) + 6)
+    };
+    // (with fewer segments the room for fsyncs counts already)
+    for main in (19..4000).chain((4000..400_000).step_by(997)) {
+        let (want, (r, o, user)) = (mkfs(main), crate::linux_reserve(main, 512, 100, 0));
+        assert_eq!(user, (main - o) as u64 * 512);
+        let off = if main <= 2892 { 0 } else { 1 };
+        assert!(r.abs_diff(want.0) <= off && o.abs_diff(want.1) <= off, "{main} segments: {:?}, mkfs.f2fs {want:?}", (r, o));
+    }
+    // What Linux checks when it mounts, at every fill level, and the room for fsyncs.
+    for main in [2, 9, 15, 19, 25, 100, 255, 256, 3000] {
+        let all = main as u64 * 512;
+        for valid in (0..all - 512).step_by(if main > 300 { 1777 } else { 61 }) {
+            let (r, o, user) = crate::linux_reserve(main, 512, 7, valid);
+            assert!(r > 0 && o >= r && user < all && valid <= user, "{main} segments, {valid} used: {r} {o} {user}");
+            assert!(user >= valid + 1024 || user as i64 >= (main as i64 - 11) * 512, "{main} segments, {valid} used: no room in {user}");
+        }
+    }
+    // The image scripts have the same numbers.
+    let tmp = Tmp::new();
+    let img = tmp.mkfs();
+    let sb = SbInfo::parse(img[..BLOCK_SIZE].try_into().unwrap()).unwrap();
+    let cp: &[u8; BLOCK_SIZE] = img[sb.cp_blkaddr as usize * BLOCK_SIZE..][..BLOCK_SIZE].try_into().unwrap();
+    let meta = (sb.main_blkaddr - sb.cp_blkaddr) / sb.blocks_per_seg;
+    assert_eq!((r32(cp, 24), r32(cp, 28), r64(cp, CP_USER_BLOCK_CNT)), crate::linux_reserve(sb.seg_cnt_main, 512, meta, r64(cp, CP_VALID_BLOCK_CNT)));
+}
+
+/// On a volume with the feature for it, a new inode has the extra area. With `flexible_inline_xattr` Linux reads a field of that
+/// area in every inode: without the area the field is a part of the first block address, and Linux takes the addresses behind it wrong.
+fn extra_area() {
+    let tmp = Tmp::new();
+    let Some(img) = tmp.linux_mkfs("extra_attr,inode_checksum,flexible_inline_xattr,inode_crtime", 64) else { std::eprintln!("extra_area: no mkfs.f2fs here"); return };
+    sched::register_clock_ns(|| 1_700_000_000_000_000_000);
+    let (disk, f, port) = mount_image(img);
+    let b = vec![0x5Au8; 1000 * BLOCK_SIZE];
+    let d = mk(&f, f.root(), "dir", true);
+    let mut made = vec![d];
+    for (n, len) in [("reserved", 0), ("short", BLOCK_SIZE), ("long", b.len())] {
+        let i = mk(&f, d, n, false);
+        let h = f.open(i, 2, &cx()).unwrap().0;
+        if len == 0 { f.fallocate_fh(i, h, 0, 0, 64 * BLOCK_SIZE as u64, &cx()).unwrap(); }
+        else { assert_eq!(f.write_file(i, h, 0, b.as_ptr(), len, &cx()).unwrap(), len); }
+        f.fsync(i, h, false).unwrap();
+        f.release(i, h);
+        made.push(i);
+    }
+    made.push(f.create(d, b"link", NewNode::Symlink(b"short"), 0o777, &cx()).unwrap().ino);
+    // (more than 255: the number is in the second word)
+    let dev = |a: u64, b: u64| (a << 8) | (b & 0xFF) | ((b & !0xFF) << 12);
+    for (n, d2) in [("chr", dev(1, 3)), ("wide", dev(259, 70000))] {
+        let i = f.create(d, n.as_bytes(), NewNode::Chr(d2), 0o600, &cx()).unwrap().ino;
+        assert_eq!(f.getattr(i).unwrap().rdev, d2);
+        made.push(i);
+    }
+    f.sync_fs(true).unwrap();
+    let img = disk.image();
+    for i in made {
+        let at = { let mut m = lock_vol(port).unwrap(); crate::nat_lookup(&mut m, i.0 as u32) } as usize * BLOCK_SIZE;
+        let b: &[u8; BLOCK_SIZE] = img[at..at + BLOCK_SIZE].try_into().unwrap();
+        // i_inline, i_extra_isize, i_inline_xattr_size, i_crtime
+        assert_eq!((b[3], r16(b, 360), r16(b, 362)), (0x20, 36, 0), "inode {i:?}");
+        assert!(r64(b, 372) >= 1_700_000_000, "inode {i:?}: no creation time");
+    }
+    tmp.fsck(&img, "extra area");
+    let p = tmp.0.join("img");
+    let o = Command::new("fsck.f2fs").arg("--dry-run").arg(&p).output().unwrap();
+    let t = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success() && !t.contains("[Fail]") && !t.contains("ASSERT") && !t.contains("[FIX]"), "fsck.f2fs: {:?} {t}", o.status);
+    // ... and after a mount every address is found again
+    let r = after_crash(&img, |f| {
+        let d = lk(f, f.root(), "dir").unwrap();
+        let i = lk(f, d, "long").unwrap();
+        let mut got = vec![0u8; 1000 * BLOCK_SIZE];
+        let h = f.open(i, 0, &cx()).unwrap().0;
+        (f.read_file(i, h, 0, got.as_mut_ptr(), got.len(), &cx()).unwrap() != got.len() || got.iter().any(|&x| x != 0x5A)) as i32
+    });
+    assert_eq!(r, 0);
+}
+
+/// Inodes that older versions made on such a volume, without the extra area: they work here as before, and the checker names each of
+/// them, also those that Linux still reads right.
+fn without_extra_area() {
+    let tmp = Tmp::new();
+    let Some(img) = tmp.linux_mkfs("extra_attr,inode_checksum,flexible_inline_xattr", 64) else { return };
+    let (disk, f, port) = mount_image(img);
+    let d = mk(&f, f.root(), "dir", true);
+    let (i, j) = (mk(&f, d, "old", false), mk(&f, d, "new", false));
+    with_mount(port, |ms| {
+        let a = nat_lookup(ms, i.0 as u32);
+        let b = ms.cache.get_mut(ms.dev, a as u64);
+        b[INO_INLINE] = 0;
+        b[360..396].fill(0);
+    }).unwrap();
+    let data: Vec<u8> = (0..1500 * BLOCK_SIZE as u32 / 4).flat_map(|k| k.wrapping_mul(0x9E37_79B1).to_le_bytes()).collect();
+    for n in [i, j] {
+        let h = f.open(n, 2, &cx()).unwrap().0;
+        // (extended over the end of the addresses in the inode)
+        for part in [0..900 * BLOCK_SIZE, 900 * BLOCK_SIZE..data.len()] { assert_eq!(f.write_file(n, h, part.start as u64, data[part.clone()].as_ptr(), part.len(), &cx()).unwrap(), part.len()); }
+        f.release(n, h);
+        assert!(read_all(&f, n) == data);
+    }
+    let check = |bad: bool, line: &str| {
+        f.sync_fs(true).unwrap();
+        let p = tmp.0.join("img");
+        std::fs::write(&p, disk.image()).unwrap();
+        let o = Command::new("python3").arg(repo().join("scripts/fsck-f2fs.py")).arg(&p).args(["--strict-links", "--strict-leaks"]).output().unwrap();
+        let t = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(o.status.success(), !bad, "{t}");
+        assert_eq!(t.lines().filter(|l| l.contains("no extra area")).count(), !line.is_empty() as usize, "{t}");
+        assert!(t.contains(line) && t.contains("Do NOT let fsck.f2fs repair") != line.is_empty(), "{t}");
+    };
+    check(false, &format!("warning: ino {} /dir/old: no extra area", i.0));
+    // Its first block gets another "address".
+    f.setattr(i, &SetAttr { mask: fscore::sa::SIZE, size: 0, ..SetAttr::default() }, &cx()).unwrap();
+    let h = f.open(i, 2, &cx()).unwrap().0;
+    f.fallocate_fh(i, h, 0, 0, BLOCK_SIZE as u64, &cx()).unwrap();
+    f.release(i, h);
+    check(true, &format!("ERROR: ino {} /dir/old: no extra area", i.0));
+    f.unlink(d, b"old", false, &cx()).unwrap();
+    check(false, "");
+    assert!(read_all(&f, j) == data);
+}
+
+/// The size of the inline xattr area is that of the inode: what lies there is never taken for block addresses.
+fn inline_sizes() {
+    let user = fscore::XattrNs::User;
+    // Where Linux 7.3 had the entries of a folder: without the feature for the size it leaves the 50 slots free in any case.
+    let mut b = [0u8; BLOCK_SIZE];
+    b[INO_INLINE] = F2FS_INLINE_DENTRY;
+    assert_eq!((inline_dir_area(false, &b), inline_dir_area(true, &b)), ((364, 3852), (364, 4052)));
+    b[INO_INLINE] |= F2FS_EXTRA_ATTR;
+    w16(&mut b, 360, 36);
+    assert_eq!((inline_dir_area(false, &b), inline_dir_area(true, &b)), ((400, 3852), (400, 4052)));
+    b[INO_INLINE] |= F2FS_INLINE_XATTR;
+    for (n, end) in [(0, 3852), (6, 4028), (201, 3248), (903, 440)] { w16(&mut b, 362, n); assert_eq!((inline_dir_area(true, &b).1, inline_xattr_bad(&b)), (end, false)); }
+    for n in [5, 904, 0xFFFF] { w16(&mut b, 362, n); assert!(inline_xattr_bad(&b)); inline_dir_area(true, &b); }
+
+    let tmp = Tmp::new();
+    if let Some(img) = tmp.linux_mkfs("extra_attr,inode_checksum,flexible_inline_xattr", 64) {
+        // An inode as `-o inline_xattr_size=300` makes it.
+        let (disk, f, port) = mount_image(img);
+        let i = mk(&f, f.root(), "file", false);
+        let set = |n: u16| with_mount(port, |ms| {
+            let a = nat_lookup(ms, i.0 as u32);
+            let b = ms.cache.get_mut(ms.dev, a as u64);
+            b[INO_INLINE] |= F2FS_INLINE_XATTR;
+            w16(b, 362, n);
+        }).unwrap();
+        set(300);
+        let data: Vec<u8> = (0..1000 * BLOCK_SIZE as u32 / 4).flat_map(|k| k.wrapping_mul(0x9E37_79B1).to_le_bytes()).collect();
+        let x = [b'x'; 1100];
+        f.xattr_set(i, user, b"before", &x, 0).unwrap();
+        let h = f.open(i, 2, &cx()).unwrap().0;
+        assert_eq!(f.write_file(i, h, 0, data.as_ptr(), data.len(), &cx()).unwrap(), data.len());
+        f.release(i, h);
+        f.xattr_set(i, user, b"after", &x, 0).unwrap();
+        f.sync_fs(true).unwrap();
+        for n in [&b"before"[..], b"after"] { let mut v = Vec::new(); f.xattr_get(i, user, n, &mut v).unwrap(); assert!(v == x); }
+        let img = disk.image();
+        tmp.fsck(&img, "inline xattrs of 300 slots");
+        let o = Command::new("fsck.f2fs").arg("--dry-run").arg(tmp.0.join("img")).output().unwrap();
+        let t = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success() && !t.contains("[Fail]") && !t.contains("ASSERT") && !t.contains("[FIX]"), "fsck.f2fs: {:?} {t}", o.status);
+        let r = after_crash(&img, |f| (read_all(f, lk(f, f.root(), "file").unwrap()) != data) as i32);
+        assert_eq!(r, 0);
+        // Linux refuses an inode with such a size.
+        set(904);
+        assert_eq!((f.getattr(i).err(), f.open(i, 0, &cx()).err()), (Some(fscore::Errno(117)), Some(fscore::Errno(117))));
+    }
+
+    // Volumes that a real Linux filled (scripts/f2fslx/inlinesizes.py).
+    let Ok(dir) = std::env::var("F2FS_LINUX_IMAGES") else { return };
+    let mut n = 0;
+    for p in std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "img")) {
+        let img = std::fs::read(&p).unwrap();
+        let r = in_child(|| of_linux(&img, &p));
+        assert_eq!(r, 0, "{p:?}");
+        n += 1;
+    }
+    assert!(n > 0, "no volumes in {dir}");
+}
+
+struct Listed(Vec<String>);
+impl fscore::DirSink for Listed {
+    fn push(&mut self, name: &[u8], _: Ino, _: fscore::DirKind, _: u64, _: Option<fscore::Entry>) -> bool { self.0.push(String::from_utf8(name.to_vec()).unwrap()); true }
+}
+
+fn read_all(f: &F2fsFs, i: Ino) -> Vec<u8> {
+    let mut v = vec![0u8; f.getattr(i).unwrap().size as usize];
+    let h = f.open(i, 0, &cx()).unwrap().0;
+    let n = f.read_file(i, h, 0, v.as_mut_ptr(), v.len(), &cx()).unwrap();
+    f.release(i, h);
+    v.truncate(n);
+    v
+}
+
+/// What inlinesizes.py wrote is there, before and after changes to it.
+fn of_linux(img: &[u8], p: &std::path::Path) -> i32 {
+    let user = fscore::XattrNs::User;
+    let (disk, f, port) = mount_image(img.to_vec());
+    assert!(!lock_vol(port).unwrap().read_only);
+    let r = f.root();
+    let seq: Vec<u8> = (1..=700000).flat_map(|k: u32| format!("{k}\n").into_bytes()).collect();
+    let mut names: Vec<String> = (0..6).map(|k| format!("n{k}")).chain([String::from("a name of some more letters")]).collect();
+    let mut small = b"small file".to_vec();
+    let (a, b, c) = (vec![b'A'; 700], vec![b'B'; 1500], vec![b'C'; 300]);
+    for changed in [false, true] {
+        for (n, want) in [("big", &seq[..4096000]), ("mid", &seq[..2400]), ("small", &small[..])] { assert!(read_all(&f, lk(&f, r, n).unwrap()) == want, "{n}, changed: {changed}"); }
+        for n in ["big", "mid", "small", "d"] {
+            let get = |x: &[u8]| { let mut v = Vec::new(); f.xattr_get(lk(&f, r, n).unwrap(), user, x, &mut v).ok().map(|_| v) };
+            assert!(get(b"a").as_ref() == Some(&a), "{n}");
+            assert!(get(b"b").as_ref() == (n == "big").then_some(&b), "{n}");
+            assert!(get(b"c").as_ref() == (changed && (n == "big" || n == "small")).then_some(&c), "{n}");
+        }
+        let d = lk(&f, r, "d").unwrap();
+        let mut l = Listed(Vec::new());
+        f.readdir(d, 0, false, &mut l).unwrap();
+        l.0.retain(|n| n != "." && n != "..");
+        l.0.sort();
+        names.sort();
+        assert_eq!(l.0, names);
+        for n in &names { assert!(lk(&f, d, n).is_some(), "{n}"); }
+        if changed { break; }
+        assert!(f.unlink(r, b"d", true, &cx()).is_err());
+        for n in ["big", "small"] { f.xattr_set(lk(&f, r, n).unwrap(), user, b"c", &c, 0).unwrap(); }
+        let i = lk(&f, r, "small").unwrap();
+        let h = f.open(i, 2, &cx()).unwrap().0;
+        assert_eq!(f.write_file(i, h, 10, b"more".as_ptr(), 4, &cx()).unwrap(), 4);
+        f.release(i, h);
+        small.extend_from_slice(b"more");
+        mk(&f, d, "new", false);
+        names.push("new".into());
+    }
+    f.sync_fs(true).unwrap();
+    assert!(crate::unmount("/m", port));
+    std::fs::write(p.with_extension("out"), disk.image()).unwrap();
+    0
+}
+
+/// On a volume that is fuller than Linux fills it, everything that fsync promised since the last checkpoint fits when Linux recovers it.
+/// Our own recovery applies the same records, so what is in use after it is what Linux would need.
+/// `reserve`: by fallocate. Linux reserves those blocks again in its recovery, and they count there like written ones.
+fn linux_room(reserve: bool) {
+    let tmp = Tmp::new();
+    let (disk, f, port) = mount_image(tmp.mkfs());
+    let b = vec![0x5Au8; 1 << 20];
+    let main = lock_vol(port).unwrap().sb.seg_cnt_main as usize;
+    let fill = mk(&f, f.root(), "fill", false);
+    let h = f.open(fill, 2, &cx()).unwrap().0;
+    for k in 0..((main - 14) * 512 - 300) / 256 { assert_eq!(f.write_file(fill, h, (k << 20) as u64, b.as_ptr(), b.len(), &cx()).unwrap(), b.len()); }
+    f.release(fill, h);
+    let log = mk(&f, f.root(), "log", false);
+    f.sync_fs(true).unwrap();
+    let h = f.open(log, 2, &cx()).unwrap().0;
+    for k in 0..20u64 {
+        let n = 70 * BLOCK_SIZE;
+        if reserve { f.fallocate_fh(log, h, 0, k * n as u64, n as u64, &cx()).unwrap(); }
+        else { assert_eq!(f.write_file(log, h, k * n as u64, b.as_ptr(), n, &cx()).unwrap(), n); }
+        f.fsync(log, h, false).unwrap();
+        fits(&disk.image(), &format!("{} and fsync {k}", if reserve { "fallocate" } else { "write" }));
+    }
+}
+
+/// A child mounts `img`: what is in use then is within the limit that the newest checkpoint of `img` gives Linux.
+fn fits(img: &[u8], what: &str) {
+    let user = user_blocks(img);
+    let r = after_crash_on(img, |port| {
+        let m = lock_vol(port).unwrap();
+        let has = m.valid_blocks + m.reserved_blocks;
+        if has > user { std::eprintln!("{has} blocks after the recovery, but Linux may use {user}"); }
+        (has > user) as i32
+    });
+    assert_eq!(r, 0, "{what}");
 }
 
 /// An overlay with f2fs as its upper layer: a directory takes the place of a whiteout (mkdir, rename). The volume is committed
@@ -511,7 +822,7 @@ fn rename_exchange() {
         let a = nat_lookup(ms, qd.0 as u32);
         let b = ms.cache.get_mut(ms.dev, a as u64);
         b[INO_INLINE] |= F2FS_INLINE_DENTRY;
-        let (st, en) = inline_area(b);
+        let (st, en) = inline_dir_area(false, b);
         let (_, _, eo, no) = inline_dentry_layout(en - st);
         b[st..en].fill(0);
         for (slot, (n, i, ft)) in [(&b"."[..], qd, 2u8), (b"..", p, 2), (b"x", qf, 1)].into_iter().enumerate() {

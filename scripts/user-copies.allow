@@ -1,8 +1,8 @@
 # Uses of a program's address without a check of their own, for scripts/check-user-copies.py:
-#     path function copy=N cast=N where the range is checked
+#     path function copy=N cast=N walk=N where the range is checked
 # N is the most there may be; `-` is what stands outside of all functions. Sorted, one line for each function. Raise a
 # count or add a line only after following the address back to the system call: sched::uaccess::copy_from_user,
-# copy_to_user, read_user and write_user need none.
+# copy_to_user, read_bytes, write_bytes, read_user and write_user need none.
 drivers/src/drm_device_interface.rs handle_ctx_drain_us cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
 drivers/src/drm_device_interface.rs handle_fbioget_vscreeninfo cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
 drivers/src/drm_device_interface.rs handle_flip_page cast=1 kernel copy made by handle_ioctl; nested addresses go through uread, uwrite, ucp_in and ucp_out, which check
@@ -43,7 +43,9 @@ drivers/src/drm_device_interface.rs virtgpu_handle_wait cast=1 kernel copy made 
 drivers/src/v3d/ops.rs submit_cl cast=1 kernel copy made by handle_ioctl
 drivers/src/v3d/ops.rs submit_csd cast=1 kernel copy made by handle_ioctl
 drivers/src/v3d/ops.rs submit_tfu cast=1 kernel copy made by handle_ioctl
+kernel/src/aio.rs in_place walk=1 not a copy for the program: an absent page is not the ring that io_setup made
 kernel/src/aio.rs take copy=1 user_range_ok, in the same condition
+kernel/src/init.rs load_and_spawn_elf walk=1 the stack of a program that does not run yet
 kernel/src/kmod/exports/fsk.rs - copy=2 a wrapper without a check: its users are listed
 kernel/src/kmod/exports/fsk.rs kapi_copy_raw copy=1 a wrapper without a check: its users are listed
 kernel/src/kmod/exports/fsk.rs ks_copy_raw copy=1 a wrapper without a check: its users are listed
@@ -52,18 +54,24 @@ kernel/src/kmod/exports/mod.rs - copy=2 names the wrapper for the modules: their
 kernel/src/kmsg.rs dev_write copy=1 validate_user_buf in the read and write calls; else a kernel buffer
 kernel/src/kmsg.rs to_user copy=1 user_range_ok in syslog; validate_user_buf in the read calls; else a kernel buffer
 kernel/src/ktest.rs kt_c_entry cast=1 kernel self-test
+kernel/src/ktest.rs t_mkwrite walk=2 a test of write_user_buf itself
+kernel/src/ktest.rs t_vmatable walk=4 a test's own address space
 kernel/src/loopdisk.rs bounced copy=2 validate_user_buf in the read and write calls; else a kernel buffer
+kernel/src/syscall.rs dispatch walk=1 diagnosis: an absent page ends the trace
+kernel/src/syscall.rs ebadf_trace walk=1 diagnosis: an absent page ends the trace
 kernel/src/syscall.rs fstat_into cast=3 a kernel buffer: a program's address is checked and replaced by one at the top
 kernel/src/syscall.rs fstatat_into cast=1 a kernel buffer: a program's address is checked and replaced by one at the top
 kernel/src/syscall.rs pread_at cast=1 the callers: validate_user_buf in sys_pread64, sys_pwrite64 and per iovec in rw_vectored_on; else a kernel buffer
 kernel/src/syscall.rs pwrite_at cast=1 the callers: validate_user_buf in sys_pread64, sys_pwrite64 and per iovec in rw_vectored_on; else a kernel buffer
 kernel/src/syscall.rs read_once cast=1 validate_user_buf on the count, unless the caller is the kernel with its own buffer
+kernel/src/syscall.rs sys_execve_kp walk=1 the stack of the new image, which does not run yet
 kernel/src/syscall.rs sys_ioctl copy=2 cast=1 validate_user_buf on the same range just before
 kernel/src/syscall.rs sys_mq_timedreceive copy=1 cast=1 validate_user_buf on the same range just before
 kernel/src/syscall.rs sys_mq_timedsend copy=1 cast=1 validate_user_buf on the same range just before
-kernel/src/syscall.rs sys_pipe2 copy=1 validate_user_buf at the top
+kernel/src/syscall.rs sys_pipe2 copy=1 walk=2 validate_user_buf at the top; the page walk is tried again after a prefault
 kernel/src/syscall.rs sys_statx cast=14 a kernel buffer; copy_to_user stores the result
 kernel/src/syscall.rs sys_uname cast=2 a kernel buffer; copy_to_user stores the result
+kernel/src/syscall.rs user_backtrace walk=1 diagnosis: an absent page ends the trace
 lib/kmod-fs/src/kstore.rs copy_from copy=1 validate_user_buf in the read and write calls; else a kernel buffer
 lib/kmod-fs/src/kstore.rs copy_from_nofault copy=1 validate_user_buf in the read and write calls; else a kernel buffer
 lib/kmod-fs/src/kstore.rs copy_to copy=1 validate_user_buf in the read and write calls; else a kernel buffer
@@ -71,10 +79,21 @@ lib/kmod-fs/src/kstore.rs copy_to_nofault copy=1 validate_user_buf in the read a
 lib/kmod-fs/src/kstore.rs has_nofault copy=1 the name of a field, no copy
 lib/kmod-kapi/src/lib.rs spawn cast=1 start block of a module thread
 lib/kmod-kapi/src/lib.rs tramp cast=1 start block of a module thread
+mm/src/vmm.rs debug_store walk=1 a debugger's store; the caller plans the fault
 modules/hellofs/src/lib.rs c_read copy=1 validate_user_buf in the read and write calls; else a kernel buffer
 modules/hellofs/src/lib.rs c_write copy=1 validate_user_buf in the read and write calls; else a kernel buffer
 modules/hellofs/src/lib.rs selftest copy=1 two kernel buffers
+sched/src/clone.rs fork_current_with walk=1 the child's own copy of memory, before it runs; an absent anonymous page is filled
 sched/src/kthread.rs kthread_main cast=1 start block of a kernel thread
+sched/src/lib.rs copy_from_task walk=1 another task's memory; the current one's goes through copy_from_user
+sched/src/lib.rs copy_to_task walk=1 another task's memory; the current one's goes through copy_to_user
+sched/src/lib.rs dump_tasks walk=1 diagnosis: an absent page ends the trace
+sched/src/lib.rs exit walk=1 prefault and a second try if the first fails
+sched/src/lib.rs read walk=1 only a page that is present; the others are planned and faulted in
+sched/src/lib.rs read_proc_args walk=2 another task's memory for /proc
+sched/src/lib.rs u32_at walk=1 diagnosis under RUN_QUEUE or in an interrupt, where nothing may wait
+sched/src/lib.rs word_at walk=1 diagnosis under RUN_QUEUE or in an interrupt, where nothing may wait
+sched/src/signal.rs write_frame walk=1 prefault_current_range just before
 sched/src/uaccess.rs copy_from_user copy=1 user_range_ok first
 sched/src/uaccess.rs copy_to_user copy=1 user_range_ok first
 sched/src/uaccess.rs write_user copy=2 user_range_ok first

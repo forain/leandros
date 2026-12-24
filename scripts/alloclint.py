@@ -4,7 +4,7 @@
 Such an allocation stops the kernel when memory is short or fragmented and the size comes from a program. A crate may
 only get better: more sites than its number in the file is an error, fewer asks for `--update`. A site whose size is
 bounded by a small constant says so in a comment on its line, `bounded: <why>`, and is not counted; the copy of a
-literal is not counted either.
+literal is not counted either. scripts/build-all.sh runs this.
 
   scripts/alloclint.py            compare
   scripts/alloclint.py --list X   the sites of crate X

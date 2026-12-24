@@ -52,10 +52,20 @@ pub const F2FS_DATA: usize = 21;
 pub const F2FS_HOME: usize = 22;
 /// f2fs: the checksum of an inode read from the disk does not match, same volume.
 pub const F2FS_ICSUM: usize = 23;
-pub const NSITES: usize = 24;
+/// f2fs: the write-back of a dirty page of a file fails (an I/O error), same volume.
+pub const F2FS_WBIO: usize = 24;
+/// Nothing fails: a store to a clean page of a shared mapping stands still for 200 ms between the file system's permission and the
+/// page being dirty, with its address space held (`vmm::mkwrite_gate`).
+pub const MKW_STALL: usize = 25;
+/// f2fs: the write-back of page 5 of a file fails (an I/O error), same volume.
+pub const F2FS_WBPAGE: usize = 26;
+/// Nothing fails: fork's copy of a large address space is begun anew, up to three times, as if somebody had used the address space
+/// between two parts of it (`sched::clone`).
+pub const FORK_REDO: usize = 27;
+pub const NSITES: usize = 28;
 const NAMES: [&[u8]; NSITES] = [b"pagevec", b"fork", b"written", b"split", b"bounce", b"heap", b"f2fstail", b"f2fstailio",
                                 b"faultwin", b"epoll", b"epollkids", b"netlisten", b"netudp", b"f2fswb", b"blkbatch", b"fdtab", b"uaccess", b"pgbusy", b"defer", b"unmaplist",
-                                b"f2fsmeta", b"f2fsdata", b"f2fshome", b"f2fsicsum"];
+                                b"f2fsmeta", b"f2fsdata", b"f2fshome", b"f2fsicsum", b"f2fswbio", b"mkwstall", b"f2fswbpage", b"forkredo"];
 /// The sites that count and fail when no site is named: the mm allocations. The others are armed by name only.
 pub const ALL: usize = (1 << F2FS_TAIL) - 1;
 
@@ -129,10 +139,16 @@ static MASK: AtomicUsize = AtomicUsize::new(ALL);
 static LEFT: AtomicUsize = AtomicUsize::new(0);
 static FIRED: [AtomicUsize; NSITES] = [const { AtomicUsize::new(0) }; NSITES];
 
+/// Host tests inject nothing (and have no address space to ask for).
+#[cfg(test)]
+pub fn fail(_site: usize) -> bool { false }
+
 /// Should the allocation at `site` fail now? Call right before it.
+#[cfg(not(test))]
 #[inline(always)]
 pub fn fail(site: usize) -> bool { ARMED.load(Relaxed) && hit(site) }
 
+#[cfg(not(test))]
 #[cold]
 #[inline(never)]
 fn hit(site: usize) -> bool {

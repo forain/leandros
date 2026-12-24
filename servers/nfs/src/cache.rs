@@ -4,6 +4,7 @@
 //! on stable storage, so there is no third state between dirty and clean.
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use fscore::filemap::{self, Fm, PG};
 use fscore::*;
 use nfs4::{Error, Open};
@@ -20,7 +21,7 @@ impl Drop for Gate<'_> {
 }
 
 /// The page cache's way to the server for one call; reads go through `open`.
-struct NfsAs<'a> { fs: &'a NfsFs, open: Option<Arc<Open>> }
+struct NfsAs<'a> { fs: &'a NfsFs, open: Option<Arc<Open>>, late: AtomicBool }
 
 impl AddressSpaceOps for NfsAs<'_> {
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
@@ -37,28 +38,42 @@ impl AddressSpaceOps for NfsAs<'_> {
         }
         Ok(done)
     }
+    fn error_is_of_a_page(&self) -> bool { !self.late.load(Relaxed) }
     fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
         // Another machine may have the lock by now that these were written under.
         if self.fs.locks_lost(ino) { return Err(EIO); }
         let o = self.fs.writer_of(ino).ok_or(EIO)?;
+        let (key, st) = (self.fs.key(ino.0).ok_or(EIO)?, kenv::store());
         for part in pages.chunks(filemap::WB_BATCH) {
+            // One WRITE of the file at a time. The pages were dirty when the caller took them; since then somebody else may have
+            // written them, and newer data after that, so they are looked at again when no other WRITE can overtake this one.
+            let _g = self.fs.gate_at(ino.0 | WRITE_GATE).map_err(|e| if e == Errno(4) { EAGAIN } else { e })?;
+            let size = st.file_size(key).unwrap_or(0);
             let mut v: [(u64, &[u8]); filemap::WB_BATCH] = [(0, &[]); filemap::WB_BATCH];
-            for (d, p) in v.iter_mut().zip(part) {
-                // SAFETY: `frame_va` is a page frame the write-back holds pinned during this call, `len` <= PG valid bytes.
-                *d = (p.pgoff * PG as u64, unsafe { core::slice::from_raw_parts(p.frame_va as *const u8, (p.len as usize).min(PG)) });
+            let mut n = 0;
+            for p in part {
+                let off = p.pgoff * PG as u64;
+                if off >= size || !st.still_dirty(key, p.pgoff, st.phys_of(p.frame_va)) { continue; }
+                // SAFETY: `frame_va` is a page frame the write-back holds pinned during this call.
+                v[n] = (off, unsafe { core::slice::from_raw_parts(p.frame_va as *const u8, (size - off).min(PG as u64) as usize) });
+                n += 1;
             }
+            if n == 0 { continue; }
             let t = self.fs.env.now_ns();
-            match self.fs.c.write_stable(&o, &v[..part.len()]) {
+            match self.fs.c.write_stable(&o, &v[..n]) {
                 Ok(Some(a)) => { let _ = self.fs.refresh(ino.0, &a, t, true); }
                 Ok(None) => self.fs.expire(ino, true),
                 // A signal or a shortage never loses data: the pages stay dirty and are written later.
                 Err(Error::Os(4 | 12)) => return Err(EAGAIN),
-                Err(e) => { self.fs.expire(ino, true); return Err(self.fs.failed(ino, e)); }
+                Err(e) => { self.late.store(e == Error::Os(110), Relaxed); self.fs.expire(ino, true); return Err(self.fs.failed(ino, e)); }
             }
         }
         Ok(())
     }
 }
+
+/// The gate of the WRITEs of a file's pages.
+const WRITE_GATE: u64 = 1 << 62;
 
 impl NfsFs {
     fn key(&self, ino: u64) -> Option<u64> { fast::key_of(self.sv.sb_id()?, ino) }
@@ -66,7 +81,7 @@ impl NfsFs {
     fn with_fm<T>(&self, ino: Ino, open: Option<Arc<Open>>, policy: WritePolicy, f: impl FnOnce(&Fm, u64) -> T) -> Option<T> {
         let sb = self.sv.sb_id()?;
         let key = fast::key_of(sb, ino.0)?;
-        let aops = NfsAs { fs: self, open };
+        let aops = NfsAs { fs: self, open, late: AtomicBool::new(false) };
         Some(f(&Fm { store: kenv::store(), aops: &aops, maps: &self.maps, sb, policy }, key))
     }
 
@@ -80,6 +95,7 @@ impl NfsFs {
 
     pub(crate) fn gate_of(&self, ino: Ino) -> R<Gate<'_>> { self.gate_at(ino.0) }
     /// Inode numbers have 40 bits (`fs::PRIV_BASE`).
+    /// (and [`WRITE_GATE`])
     pub(crate) fn lock_gate_of(&self, ino: Ino) -> R<Gate<'_>> { self.gate_at(ino.0 | 1 << 63) }
     fn gate_at(&self, key: u64) -> R<Gate<'_>> {
         loop {
@@ -103,7 +119,7 @@ impl NfsFs {
     fn write_out(&self, ino: Ino, fh: Option<Fh>) -> (R<()>, Option<Errno>) {
         let mut p = filemap::Pass::default();
         let dirty = self.dirty(ino);
-        if dirty { self.with_fm(ino, None, WritePolicy::Back, |fm, k| p = filemap::writeback_all_pass(fm, k, k, false)); }
+        if dirty { self.with_fm(ino, None, WritePolicy::Back, |fm, k| p = filemap::writeback_all_pass(fm, k, k, false, true)); }
         let mut res = Ok(());
         if let (Some(fh), Some(m)) = (fh, self.maps.peek(ino)) {
             let _ = self.node(ino.0, |n| if let Some(h) = n.handles.get_mut(&fh.0) { res = m.err.check(&mut h.since); });

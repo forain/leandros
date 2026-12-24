@@ -442,7 +442,8 @@ pub unsafe fn crashscan(dir: &[u8]) -> i32 {
     }
     line(b"SX", &is);
     // n<id>: every name in DIR.
-    let fd = open(path(&mut pb, dir, b"", None), O_RDONLY | 0o200000, 0);
+    // (no O_DIRECTORY: its value is not the same on both architectures, and on aarch64 Linux the x86_64 one is O_DIRECT)
+    let fd = open(path(&mut pb, dir, b"", None), O_RDONLY, 0);
     if fd < 0 { out(b"SCAN no dir\n"); return 1; }
     let mut ents = [0u8; 8192];
     let mut names: alloc_free::Names = alloc_free::Names::new();

@@ -69,6 +69,44 @@ os.environ.pop("RUNTESTS_AUTO_HOSTFWD")  # user-pinned rule: no silent re-pick
 check("hostfwd_pinned_not_retried", not runtests.boot_and_login("aarch64", "tcg", "none", 1, 1) and sum(1 for c in calls if c[0] == "start") == 2)
 runtests.subprocess.run = _real_run
 
+# The port is there whenever a command of the run needs it, however the command came: here by a suite and a list in a file.
+def _forward(cmds):
+    for v in runtests.AUTO_HOSTFWD:
+        os.environ.pop(v, None)
+    runtests.forward_for(cmds)
+    return [os.environ.pop(v, None) for v in runtests.AUTO_HOSTFWD]
+
+
+class _Cmds(Exception):
+    pass
+
+
+def _stop(cmds):
+    raise _Cmds(cmds)
+
+
+with tempfile.TemporaryDirectory() as _d, contextlib.redirect_stdout(io.StringIO()), mock.patch.object(runtests, "forward_for", _stop), \
+        mock.patch.object(driver, "claim_run_id"), mock.patch.dict(os.environ, {"FFSESSION_OUT": _d, "RUNTESTS_SHARDS": "1"}):
+    with open(os.path.join(_d, "only.txt"), "w") as f:
+        f.write("host:podbridgetest.py\n")
+    try:
+        _asked = runtests.main(["x86_64", "fwd", "--suite", "alonenight", "--only", f.name])
+    except _Cmds as e:
+        _asked = e.args[0]
+_p = _forward(["/bin/true", "host:podbridgetest.py"])
+check("the_port_goes_by_the_commands", _asked == ["host:podbridgetest.py"] and _p[2] == "1" and f":{_p[1]}-:18081" in _p[0]
+      and _forward(["/bin/true"]) == [None] * 3)
+with mock.patch.dict(os.environ, dict(zip(runtests.AUTO_HOSTFWD, _p))), mock.patch.object(runtests, "private_images", lambda *a: None), \
+        mock.patch.object(runtests, "reap_leaked_qemu"), mock.patch.object(runtests.subprocess, "Popen", side_effect=lambda *a, env, **k: _stop(env)):
+    _envs = []
+    for own in (True, False):
+        with mock.patch.object(runtests, "self_boots", lambda c, own=own: own):
+            try:
+                runtests.host_run("host:podbridgetest.py", 5, "x86_64")
+            except _Cmds as e:
+                _envs.append([v in e.args[0] for v in runtests.AUTO_HOSTFWD])
+check("a_test_with_its_own_vm_does_not_get_the_port", _envs == [[False] * 3, [True] * 3])
+
 # The desktop stays off for tests that need the DRM card for themselves, also when the card is a fake one.
 alone = runtests.needs_the_card_alone
 check("fake_card_runs_without_the_desktop", all(alone("none", "i915.fake=2 i915.kms=1", runtests.SUITES[s]) for s in
@@ -176,6 +214,20 @@ del os.environ["LEANDROS_DISK_CACHE"]
 os.environ.update({k: v for k, v in _env.items() if v is not None})
 check("disk_cache_mode_of_the_virtio_disks", len(_plain) == len(_cached) and "cache=unsafe" not in " ".join(_plain)
       and [b for a, b in zip(_plain, _cached) if a != b] == ["if=none,id=d0,format=raw,file=/a,cache=unsafe"])
+# The memory check of the module races: its control ends by itself, and one cut short neither passes for more nor hides a leak.
+import modrace
+_race = lambda kb, n=97718, fd=4: f"RACE_OK=81 RACE_BAD=19 BN={n}\n0\n0\nMEM_DELTA_KB={kb} FD0=4 FD1={fd}\n"
+_ctrl = lambda kb, n=97718: f"CTRL_DELTA_KB={kb} CTRL_N={n}\nCT_END\n"
+_j = lambda r, c: (lambda good, why: "ok" if good else "unmeasured" if "not measured" in why else "bad")(*modrace.judge(r, c))
+check("module_race_judged", [_j(_race(116), _ctrl(80, 9000)), _j(_race(12000), _ctrl(80)), _j(_race(12000), _ctrl(80, 9000)), _j(_race(116, fd=5), _ctrl(80)),
+                             _j(_race(6000), _ctrl(3000)), _j(_race(9000), _ctrl(700, 9000)), _j(_race(116), "RC=? status=timeout"), _j(_race(116), _ctrl(0, 0)),
+                             _j("no answer within 640 s", "")] == ["ok", "bad", "bad", "bad", "ok", "unmeasured", "unmeasured", "unmeasured", "unmeasured"])
+_loop = lambda n, secs: re.search(r"CTRL_DELTA_KB=-?\d+ CTRL_N=(\d+)\nCT_END", subprocess.run(
+    ["bash", "-c", "kmodctl() { sleep 0.01; }; grep() { echo MemFree: 5 kB; }; " + modrace.control("fuse", n, secs)], capture_output=True, text=True, errors="replace").stdout)
+check("module_race_control_ends_by_itself", int(_loop(120, 600)[1]) == 120 and 0 < int(_loop(10**9, 2)[1]) < 10**9)
+def _busy(*a, **k):
+    raise subprocess.TimeoutExpired("driver.py", 1)
+check("a_busy_shell_is_no_traceback", "busy" in modrace.run(_busy, "true", 5))
 # Which host tests start their own VM: declared, or found through imports. A test that starts one while the shared VM is
 # up fails, and a second try to start shows why the first one failed.
 check("own_vm_found_through_an_import", runtests.self_boots("host:kvalowtest.py aarch64"))
@@ -528,6 +580,36 @@ class _Port:
 _echo = b"\x1b[?2004h\x1b[0m\x1b[29;1H\x1b[J\x1b[39mbrush-0.5# grep -c x f; echo \"@DO\"\"NE$?.\""
 check("serial_push_output_has_no_escapes", [_push.shell(_Port(_echo + x + b"4\r\n@DONE0."), "") for x in (b"\r\n\x1b[?2004l", b"\x1b[?2004l\r\n")] == [(0, "4\r\n")] * 2)
 
+# A big file goes packed and is the same after it; without an unpacker over there, or with one that fails, no wrong file passes.
+def _push_big(size, gz=True, spoil=False):
+    sent = []
+    with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(io.StringIO()):
+        src, dst = os.path.join(d, "src"), os.path.join(d, "dst")
+        with open(src, "wb") as f:
+            f.write(b"kernel " * (size // 7))
+
+        def push(port, local, remote, rb):
+            sent.append(os.path.getsize(local))
+            shutil.copyfile(local, remote)
+
+        def shell(port, cmd, timeout=0):
+            cmd = cmd.replace("serrx -s ", "sum ")
+            if spoil:
+                cmd = cmd.replace(".part &&", ".part && echo x >> " + dst + ".part &&", 1)
+            r = subprocess.run(["bash", "-c", 'sum() { echo "@SHA$(sha256sum < $1 | cut -c1-64)."; }; ' + ("" if gz else "gzip() { false; }; ") + cmd],
+                               capture_output=True, text=True, errors="replace")
+            return r.returncode, r.stdout
+        with mock.patch.object(_push, "push", push), mock.patch.object(_push, "shell", shell):
+            try:
+                _push.push_file(None, src, dst, "serrx")
+            except SystemExit:
+                return "refused"
+        with open(src, "rb") as a, open(dst, "rb") as b:
+            return a.read() == b.read() and os.listdir(d).__len__() == 2 and sent[0] < size // 2
+
+
+check("serial_push_packs_a_big_file", [_push_big(700_000), _push_big(700), _push_big(700_000, gz=False), _push_big(700_000, spoil=True)] == [True, False, False, "refused"])
+
 # A long test in parts (SPLIT_PARTS): together the parts are the whole test, each case once, and no list has only some of them
 # (but for a suite that is one part and nothing else).
 def _cases(script, name="CASES"):
@@ -636,6 +718,17 @@ _bad = [s for s in runtests.KCFG if runtests.alone(s) in _std or set(runtests.SU
 check("no_list_of_the_standard_kernel_has_a_suite_for_another" + ("" if not _bad else ": " + " ".join(_bad)), not _bad)
 check("the_other_kernels_have_a_config", all(os.path.exists(os.path.join(HERE, f"../../../configs/{k}.config")) for k in runtests.KCFG.values()))
 _told = set(runtests.KCFG) | set(runtests.BY_HAND) | {c.split()[1] for c in _std if re.match(r"host:suite(test|x86|a64)\.py ", c)}
+_one = {"stepaudittest.py": "x86_64", "batlowtest.py": "x86_64", "s3gstest.py": "x86_64", "suitex86.py nitrox86": "x86_64", "suitex86.py nitrolevel": "x86_64",
+        "suitex86.py cpuidlepoll": "x86_64", "suitex86.py cpuidleteo": "x86_64", "suitea64.py el2boot": "aarch64"}
+check("tests_of_one_architecture_say_so", all("host:" + c in _std and runtests.HOST_ARCH_ONLY.get(c.split()[0]) == a and
+      f"{a} only" in runtests.host_run("host:" + c, 5, {"x86_64": "aarch64", "aarch64": "x86_64"}[a])["output"] for c, a in _one.items()))
+import suitetest
+_rcs, _skips = [], types.SimpleNamespace(stdout=["SKIP x: no\n"], wait=lambda: 0, poll=lambda: 0)
+for _s, _a in (("el2boot", "aarch64"), ("nitrolevel", "x86_64"), ("vrr", "x86_64")):
+    with contextlib.redirect_stdout(io.StringIO()), mock.patch.dict(os.environ, {"LEANDROS_TEST_ARCH": _a}), \
+            mock.patch.object(suitetest.signal, "signal"), mock.patch.object(suitetest.subprocess, "Popen", return_value=_skips):
+        _rcs.append(suitetest.main([_s]))
+check("on_the_right_architecture_they_cannot_skip", _rcs == [1, 1, 0])
 check("a_suite_of_one_architecture_is_left_out_of_the_other", not [c for c in _std if c.startswith("host:suite") and not c.startswith(runtests.alone(c.split()[1]))]
       and [runtests.HOST_ARCH_ONLY.get(runtests.alone(s).split()[0][5:]) for s in ("nitrox86", "el2boot", "cdev")] == ["x86_64", "aarch64", None])
 check("the_tables_name_suites_that_exist", _told <= set(runtests.SUITES) and not set(runtests.KCFG) & set(runtests.BY_HAND) and all(runtests.BY_HAND.values()))

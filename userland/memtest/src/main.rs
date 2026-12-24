@@ -87,6 +87,12 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
             if !test_munmap_frees_page_tables() { f += 1; }
             return f;
         }
+        // `memtest forkrestart`: only the forks whose copy is begun anew; asked for by name it needs the kernel's help.
+        if cstr_eq(a, b"forkrestart") {
+            if fork_redo(b"0") { return if test_fork_restart() { 0 } else { 1 }; }
+            report_why(b"fork_restart\0", false, b"no site forkredo in /proc/sys/vm/failnth (mm.failinj=1)\0");
+            return 1;
+        }
         // `memtest tmpgrow`: only the grown maps of tmpfs objects.
         if cstr_eq(a, b"tmpgrow") {
             let mut f = 0;
@@ -180,6 +186,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_mincore_hole_huge_munmap() { failures += 1; }
     if !test_range_calls() { failures += 1; }
     if !test_range_moves() { failures += 1; }
+    if !test_fork_restart() { failures += 1; }
     if !test_big_private_file_map() { failures += 1; }
     if !test_private_tmpfs_fragmented() { failures += 1; }
     if !test_private_tmpfs_ops() { failures += 1; }
@@ -863,14 +870,20 @@ unsafe fn print_dec(mut v: usize) {
     write(STDOUT_FILENO, buf.as_ptr().add(i), buf.len() - i);
 }
 
-unsafe fn report(name: &[u8], passed: bool) -> bool {
+unsafe fn report(name: &[u8], passed: bool) -> bool { report_why(name, passed, b"\0") }
+
+/// [`report`] with the reason of a failure on the same line, the one a test run shows. Both end with a NUL.
+unsafe fn report_why(name: &[u8], passed: bool, why: &[u8]) -> bool {
     // One write(): a kernel console line must not splice into the verdict.
-    let mut vline = [0u8; 160];
-    let vn = (name.len() - 1).min(140);
-    vline[..vn].copy_from_slice(&name[..vn]);
-    let vsuf: &[u8] = if passed { b": PASS\n" } else { b": FAIL\n" };
-    vline[vn..vn + 7].copy_from_slice(vsuf);
-    write(STDOUT_FILENO, vline.as_ptr(), vn + 7);
+    let mut vline = [0u8; 256];
+    let mut n = 0;
+    let why = if passed || why.len() < 2 { &b""[..] } else { &why[..why.len() - 1] };
+    let verdict: &[u8] = if passed { b": PASS" } else { b": FAIL" };
+    for part in [&name[..(name.len() - 1).min(140)], verdict, if why.is_empty() { b"" } else { b" " }, &why[..why.len().min(100)], b"\n"] {
+        vline[n..n + part.len()].copy_from_slice(part);
+        n += part.len();
+    }
+    write(STDOUT_FILENO, vline.as_ptr(), n);
     passed
 }
 
@@ -1063,9 +1076,14 @@ unsafe fn test_proc_rss_file_lazy() -> bool {
     say_kb(b" unmapped=", f3); say_kb(b" map_kib=", size >> 10); say_kb(b" sum=", sum as usize);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     let grew = f2.saturating_sub(f1);
+    // One fault-around window of 16 pages. With mm.faadapt it doubles for a reader in order, up to 64 pages.
+    let mut cmd = [0u8; 4096];
+    let n = slurp(b"/proc/cmdline\0", &mut cmd);
+    let adapts = cmd[..n].split(|c| c.is_ascii_whitespace()).any(|w| w.strip_prefix(b"mm.faadapt=").is_some_and(|v| v != b"0"));
+    let window = if adapts { 256 } else { 64 };
     report(name,
         f1 <= f0 + 64                               // nothing read at mmap
-        && grew >= TOUCH >> 10 && grew <= (TOUCH >> 10) + 64 // exactly what was touched (+1 fault-around window)
+        && grew >= TOUCH >> 10 && grew <= (TOUCH >> 10) + window // what was touched, and the window behind it
         && f3 <= f0 + 64)
 }
 
@@ -3534,26 +3552,59 @@ unsafe fn test_asfree_vfork() -> bool { bounded_isolated(b"asfree_vfork\0", test
 /// is never resumed) fails fast with a clear message instead of stalling the
 /// whole suite until the outer timeout. The copy prints its own verdict; only
 /// a timeout is reported here.
+///
+/// A case that forks children of its own makes itself a process group (`own_group`), and they are ended with it.
 unsafe fn bounded_isolated(name: &[u8], f: unsafe fn() -> bool, secs: u32) -> bool {
+    // Where the case is ([`step`]): the copy writes it, and a timeout names it.
+    let at = mmap(core::ptr::null_mut(), PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    AT_STEP = if at as isize == -1 { core::ptr::null_mut() } else { at };
+    let ok = bounded_copy(name, f, secs);
+    if !AT_STEP.is_null() { munmap(AT_STEP as _, PAGE); AT_STEP = core::ptr::null_mut(); }
+    ok
+}
+
+static mut AT_STEP: *mut u8 = core::ptr::null_mut();
+/// Note what a [`bounded_isolated`] case does now (ends with a NUL).
+unsafe fn step(what: &[u8]) {
+    if !AT_STEP.is_null() { core::ptr::copy_nonoverlapping(what.as_ptr(), AT_STEP, what.len().min(PAGE)); }
+}
+unsafe fn own_group() {
+    #[cfg(target_arch = "x86_64")] const SYS_SETPGID: usize = 109;
+    #[cfg(target_arch = "aarch64")] const SYS_SETPGID: usize = 154;
+    syscall2(SYS_SETPGID, 0, 0);
+}
+
+unsafe fn bounded_copy(name: &[u8], f: unsafe fn() -> bool, secs: u32) -> bool {
     let pid = fork();
-    if pid < 0 { return report(name, false); }
+    if pid < 0 { return report_why(name, false, b"no fork\0"); }
     if pid == 0 { exit(if f() { 0 } else { 1 }); }
     let mut st = -1i32;
     let mut waited_ms = 0u32;
     loop {
         let r = syscall4(nr::WAIT4, pid as usize, &mut st as *mut i32 as usize, 1, 0) as isize;
-        if r == pid as isize { return st == 0; }
-        if r < 0 { return report(name, false); }
+        if r == pid as isize {
+            if st & 0x7f != 0 { return report_why(name, false, b"the case was ended by a signal\0"); }
+            return st == 0;
+        }
+        if r < 0 { return report_why(name, false, b"wait4 failed\0"); }
         if waited_ms >= secs * 1000 { break; }
         usleep(20_000);
         waited_ms += 20;
     }
+    syscall2(nr::KILL, -(pid as isize) as usize, 9); // its group, if it has one
     syscall2(nr::KILL, pid as usize, 9);
     let mut st2 = -1i32;
     syscall4(nr::WAIT4, pid as usize, &mut st2 as *mut i32 as usize, 0, 0);
-    let msg = b"  HANG: no verdict within the time bound (a vfork parent or waiter was never resumed); killed\n";
-    write(STDOUT_FILENO, msg.as_ptr(), msg.len());
-    report(name, false)
+    let mut why = [0u8; 101];
+    let msg = b"HANG: no verdict within the time bound; killed";
+    why[..msg.len()].copy_from_slice(msg);
+    let mut n = msg.len();
+    if !AT_STEP.is_null() && *AT_STEP != 0 {
+        for &c in b", at: " { why[n] = c; n += 1; }
+        let mut i = 0;
+        while n < 100 && *AT_STEP.add(i) != 0 { why[n] = *AT_STEP.add(i); n += 1; i += 1; }
+    }
+    report_why(name, false, &why[..n + 1])
 }
 
 unsafe fn test_asfree_vfork_body() -> bool {
@@ -5262,8 +5313,9 @@ unsafe fn test_range_moves() -> bool { bounded_isolated(b"range_moves\0", range_
 
 unsafe fn range_moves() -> bool {
     let name = b"range_moves\0";
-    let mut ok = true;
-    let mut check = |c: bool, m: &[u8]| { if !c { ok = false; puts(m.as_ptr()); } };
+    own_group();
+    let mut why: &[u8] = b"\0"; // the first thing that was wrong
+    let mut check = |c: bool, m: &'static [u8]| { if !c { puts(m.as_ptr()); if why.len() < 2 { why = &m[2..]; } } };
     const RW: i32 = PROT_READ | PROT_WRITE;
     const N: usize = 9000;
     let val = |i: usize| (i % 251) as u8 + 1;
@@ -5272,6 +5324,7 @@ unsafe fn range_moves() -> bool {
     let gone = |p: *mut u8, n: usize| (0..n).step_by(511).chain([n - 1]).all(|i| mprotect_raw(p.add(i * PAGE), PAGE, PROT_READ) == -12);
 
     // 1. munmap in the middle of a mapping of a memfd: the ends stay, and so does the object.
+    step(b"munmap of a shared mapping\0");
     let mfd = syscall2(SYS_MEMFD_CREATE_NR, b"memtest-range\0".as_ptr() as usize, 0) as i32;
     if mfd < 0 { return report(name, false); }
     syscall2(SYS_FTRUNCATE_NR, mfd as usize, N * PAGE);
@@ -5284,6 +5337,7 @@ unsafe fn range_moves() -> bool {
     munmap(s as _, N * PAGE);
 
     // 2. The same object moved whole, then grown by many pages; still the same object.
+    step(b"mremap of a shared mapping\0");
     let s = mmap(core::ptr::null_mut(), N * PAGE, RW, MAP_SHARED, mfd, 0) as *mut u8;
     let room = mmap(core::ptr::null_mut(), 2 * N * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
     if s as isize == -1 || room as isize == -1 { return report(name, false); }
@@ -5304,6 +5358,7 @@ unsafe fn range_moves() -> bool {
     close(mfd);
 
     // 3. Private pages shared copy-on-write with a child move; each side keeps its own.
+    step(b"mremap in a child\0");
     let p = mmap(core::ptr::null_mut(), N * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
     let wall = mmap(p.add(N * PAGE), PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | 0x10_0000, -1, 0);
     if p as isize == -1 { return report(name, false); }
@@ -5322,6 +5377,7 @@ unsafe fn range_moves() -> bool {
     check(same(p, 0, N), b"  private: a store of the child is seen here\0");
 
     // 4. The break up and down again.
+    step(b"brk\0");
     let old = syscall3(nr::BRK, 0, 0, 0) as usize;
     let new = (old + PAGE - 1 & !(PAGE - 1)) + N * PAGE;
     if syscall3(nr::BRK, new, 0, 0) as usize == new {
@@ -5356,6 +5412,7 @@ unsafe fn range_moves() -> bool {
         }
     }
     for round in 0..20u8 {
+        step(b"fork while /proc is read\0");
         *p.add(5 * PAGE + 1) = round;
         let pid = fork();
         if pid == 0 {
@@ -5363,12 +5420,117 @@ unsafe fn range_moves() -> bool {
             for i in 0..N { *p.add(i * PAGE) = 0x33; }
             exit(0);
         }
+        step(b"the child of a fork while /proc is read\0");
         if wait_status(pid) != 0 || !same(p, 0, N) { check(false, b"  fork: wrong while the address space is being read\0"); break; }
     }
     for r in readers { if r > 0 { syscall2(nr::KILL, r as usize, 9); wait_status(r); } }
     munmap(p as _, N * PAGE);
     if wall as isize != -1 { munmap(wall, PAGE); }
-    report(name, ok)
+    report_why(name, why.len() < 2, why)
+}
+
+/// Write `n` for the site `forkredo` (fork begins its copy anew); false when the kernel was not booted with mm.failinj=1.
+unsafe fn fork_redo(n: &[u8]) -> bool {
+    let fd = open(b"/proc/sys/vm/failnth\0".as_ptr(), 1, 0);
+    if fd < 0 { return false; }
+    let mut b = [0u8; 24];
+    b[..n.len()].copy_from_slice(n);
+    b[n.len()..n.len() + 9].copy_from_slice(b" forkredo");
+    let ok = write(fd, b.as_ptr(), n.len() + 9) > 0;
+    close(fd);
+    ok
+}
+
+/// How often a site of /proc/sys/vm/failnth has fired, all sites together (every number but the first).
+unsafe fn failnth_fired() -> usize {
+    let mut b = [0u8; 512];
+    let n = slurp(b"/proc/sys/vm/failnth\0", &mut b);
+    b[..n].split(|c| c.is_ascii_whitespace()).filter(|w| !w.is_empty()).skip(1).filter_map(parse_num).sum()
+}
+
+/// Forks whose copy of the address space is begun anew, while other processes take, fill and give back free pages: each child must
+/// run on the page table that was finished, not on one given up before. With mm.failinj=1 every fork begins anew three times;
+/// without it only when the reader of /proc comes between two parts of a copy.
+unsafe fn test_fork_restart() -> bool {
+    let ok = bounded_isolated(b"fork_restart\0", fork_restart, 90);
+    fork_redo(b"0"); // also when the case was killed
+    ok
+}
+
+unsafe fn fork_restart() -> bool {
+    let name = b"fork_restart\0";
+    const RW: i32 = PROT_READ | PROT_WRITE;
+    const ANON: i32 = MAP_PRIVATE | MAP_ANONYMOUS;
+    const N: usize = 6000; // three parts of a copy (2048 pages each)
+    const ROUNDS: usize = 40;
+    own_group();
+    let me = getpid() as usize;
+    let mut helpers = [0i32; 4];
+    step(b"start of the helpers\0");
+    for (k, h) in helpers.iter_mut().enumerate() {
+        *h = fork();
+        if *h != 0 { continue; }
+        if k == 0 {
+            let (mut path, mut n) = ([0u8; 32], 6);
+            path[..6].copy_from_slice(b"/proc/");
+            let mut digits = [0u8; 16];
+            let d = fmt_num(me, &mut digits);
+            path[n..n + d].copy_from_slice(&digits[..d]);
+            n += d;
+            path[n..n + 7].copy_from_slice(b"/smaps\0");
+            let mut buf = [0u8; 4096];
+            loop { if slurp(&path, &mut buf) == 0 { exit(0); } }
+        }
+        loop {
+            let m = mmap(core::ptr::null_mut(), 256 * PAGE, RW, ANON, -1, 0) as *mut u8;
+            if m as isize == -1 { usleep(1000); continue; }
+            for i in 0..256 { core::ptr::write_bytes(m.add(i * PAGE), 0xff, PAGE); }
+            munmap(m as _, 256 * PAGE);
+        }
+    }
+    let p = mmap(core::ptr::null_mut(), N * PAGE, RW, ANON, -1, 0) as *mut u32;
+    if p as isize == -1 { for h in helpers { if h > 0 { syscall2(nr::KILL, h as usize, 9); wait_status(h); } } return report_why(name, false, b"no memory\0"); }
+    let at = |i: usize| p.add(i * PAGE / 4 + i % 1000);
+    let word = |round: usize, i: usize| (round * 100_000 + i + 1) as u32;
+    let filled = |round: usize| (0..N).all(|i| core::ptr::read_volatile(at(i)) == word(round, i));
+    let mut why: &[u8] = b"\0";
+    let fired = failnth_fired();
+    let forced = fork_redo(b"1+");
+    let t0 = now_ns();
+    let mut rounds = 0;
+    while rounds < ROUNDS && (rounds < 5 || now_ns() - t0 < 30_000_000_000) {
+        step(b"fork\0");
+        for i in 0..N { core::ptr::write_volatile(at(i), word(rounds, i)); }
+        let pid = fork();
+        if pid == 0 {
+            if !filled(rounds) { exit(1); }
+            for i in 0..N { core::ptr::write_volatile(at(i), word(ROUNDS, i)); }
+            exit(if filled(ROUNDS) { 7 } else { 2 });
+        }
+        if pid < 0 { why = b"no fork\0"; break; }
+        rounds += 1;
+        step(b"the child of a fork begun anew\0");
+        // A child on a wrong page table can also fault for ever.
+        let (mut st, t) = (-1i32, now_ns());
+        let ended = loop {
+            if syscall4(nr::WAIT4, pid as usize, &mut st as *mut i32 as usize, 1, 0) as isize == pid as isize { break true; }
+            if now_ns() - t > 15_000_000_000 { break false; }
+            usleep(500);
+        };
+        if !ended { syscall2(nr::KILL, pid as usize, 9); why = b"a child never came to its end\0"; break; }
+        if st & 0x7f != 0 { why = b"a child was ended by a signal\0"; break; }
+        if st != 7 << 8 { why = b"a child found wrong memory\0"; break; }
+        if !filled(rounds - 1) { why = b"wrong memory in the parent\0"; break; }
+    }
+    step(b"end of the helpers\0");
+    fork_redo(b"0");
+    let again = failnth_fired().saturating_sub(fired);
+    for h in helpers { if h > 0 { syscall2(nr::KILL, h as usize, 9); wait_status(h); } else { why = b"no fork\0"; } }
+    munmap(p as _, N * PAGE);
+    say_kb(b"  forks=", rounds); say_kb(b" forced_restarts=", again);
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    if why.len() < 2 && forced && again < 3 * rounds { why = b"the copies were not begun anew\0"; }
+    report_why(name, why.len() < 2, why)
 }
 
 /// `prefill_paged` of /proc/kmemstat: private file copies made of single frames (None: the kernel does not count them).

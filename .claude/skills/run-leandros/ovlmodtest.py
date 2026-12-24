@@ -24,6 +24,8 @@ arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH"
 rid = os.environ.get("LEANDROS_RUN_ID", "x").replace("/", "_")
 VAR = os.environ.get("OVLMOD_VAR") or f"{REPO}-ovlmodvar-{arch}-{os.getpid()}"
 KEEP = bool(os.environ.get("OVLMOD_KEEP"))  # debugging: keep the variant tree; OVLMOD_VAR=<dir> reuses a kept one
+import driver  # noqa: E402
+import modrace  # noqa: E402
 import vartree  # noqa: E402
 vartree.guard(VAR, REPO, arch, keep=KEEP)
 fails = []
@@ -97,7 +99,7 @@ def main():
         return p.returncode, p.stdout + p.stderr
 
     def run(cmd, to=120):
-        o = d("run", cmd, str(to), timeout=to + 60)[1]
+        o = modrace.run(d, cmd, to)
         o = "\n".join(l for l in o.splitlines() if not re.match(r"^\[\s*\d+\.\d+\]", l))
         print("    | " + o.strip().replace("\n", " / ")[-500:], flush=True)
         return o.replace("\r", "")
@@ -159,20 +161,17 @@ def main():
                       "rm -f /tmp/go; wait; echo RACE_OK=$ok RACE_BAD=$bad BN=$(cat /tmp/bn); grep -ci zombie /proc/modules; grep ' /mnt/ovm ' /proc/mounts | wc -l; "
                       "kmodctl rmmod overlay >/dev/null 2>&1; echo RACE_RM_DONE; grep -c '^overlay ' /proc/modules; "
                       "m1=$(memfree); f1=$(ls /proc/self/fd | wc -l); echo MEM_DELTA_KB=$((m0-m1)) FD0=$f0 FD1=$f1; echo RACE_END")
-            o = re.sub(r"\[\s*\d+\.\d+\][^\n]*", "", run(script, 580))  # kernel log lines land mid-line on a busy console
+            o = re.sub(r"\[\s*\d+\.\d+\][^\n]*", "", run(script, 580 * driver.wait_scale(arch)))  # kernel log lines land mid-line on a busy console
             mm = re.search(r"RACE_OK=(\d+) RACE_BAD=(\d+)", o)
             okn = int(mm.group(1)) if mm else 0
             check(f"race {rnd}: 100 mount/umount rounds ran against the rmmod loop ({okn} read ok)", mm is not None and okn + int(mm.group(2)) >= 100 and okn >= 10, o.strip()[-300:])
             check(f"race {rnd}: no failed umount, no Zombie, no stale mount, module gone after the final rmmod", "UMFAIL" not in o
                   and re.search(r"BN=\d+\s*\n0\s*\n0\s*\n", o) is not None and re.search(r"RACE_RM_DONE\s*\n0", o) is not None, o.strip()[-300:])
-            dm = re.search(r"MEM_DELTA_KB=(-?\d+) FD0=(\d+) FD1=(\d+)", o)
-            bn = re.search(r"BN=(\d+)", o)
-            c = run(f"{MEMFN}; m0=$(memfree); i=0; while [ $i -lt {bn.group(1) if bn else 1000} ]; do kmodctl rmmod overlay >/dev/null 2>&1; i=$((i+1)); done; m1=$(memfree); echo CTRL_DELTA_KB=$((m0-m1)); echo CT_END", 580)
-            cd = re.search(r"CTRL_DELTA_KB=(-?\d+)", c)
-            print(f"    race {rnd}: {dm.group(0) if dm else '?'} loop-B rounds {bn.group(1) if bn else '?'}; control: {cd.group(0) if cd else '?'}", flush=True)
+            # Round 1 only warms the caches.
             if rnd == 2:
-                check("race (second round): memory growth <= control + 4 MiB, no fd leak", dm is not None and cd is not None
-                      and int(dm.group(1)) < int(cd.group(1)) + 4096 and dm.group(2) == dm.group(3), f"{dm.group(0) if dm else ''} control {cd.group(0) if cd else ''}")
+                bn = re.search(r"\bBN=(\d+)", o)
+                good, why = modrace.judge(o, run(modrace.control("overlay", bn.group(1)), 300) if bn else "")
+                check("race (second round): memory growth <= control + 4 MiB, no fd leak" + (": not measured" if "not measured" in why else ""), good, why)
         o = run(SETUP + "; kmodctl load overlay; echo LDF_RC=$?; ovmount; cat /mnt/ovm/f; umount /mnt/ovm; echo UMF_RC=$?; kmodctl rmmod overlay; echo RMF_RC=$?; echo F_END")
         check("module still works after the race", "lowerdata" in o and "UMF_RC=0" in o and "RMF_RC=0" in o, o.strip()[-160:])
         # The console log of this boot: the next start begins a new one.

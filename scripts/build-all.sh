@@ -157,6 +157,12 @@ source "$ROOT_DIR/scripts/lib/deny-warnings.sh"
 python3 "$ROOT_DIR/scripts/check-user-copies.py" --selftest && python3 "$ROOT_DIR/scripts/check-user-copies.py" \
     || { echo "user copy check failed"; exit 1; }
 
+# No new allocation of a size that a program chooses and that stops the kernel when it fails.
+python3 "$ROOT_DIR/scripts/alloclint.py" || { echo "new allocation that cannot fail: scripts/alloclint.py --list <crate> shows them all"; exit 1; }
+
+# The NVIDIA driver reaches the kernel only through its kenv.
+"$ROOT_DIR/scripts/nvidia/seamcheck.sh" guard || { echo "nvidia seam check failed"; exit 1; }
+
 # Emit `.stack_sizes` (exact per-function frame sizes, straight from the
 # backend) into the linked kernel, and refuse to ship one whose frames threaten
 # the kernel stack. A frame larger than the 128 KiB stack does not fault — the

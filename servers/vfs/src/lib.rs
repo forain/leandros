@@ -3132,12 +3132,14 @@ pub fn install_handle(pid: u32, h: usize, min: usize) -> isize {
 }
 
 /// Take the lowest free descriptor number of `pid`'s process for a handle that the caller is about to make (Linux
-/// `get_unused_fd_flags`); -EMFILE or -ENOMEM without one. It ends with [`settle_handle`], also when the thread is killed: the
-/// caller holds a `MustFinish` in between.
+/// `get_unused_fd_flags`); -EMFILE or -ENOMEM without one. It ends with [`settle_handle`]; the caller may wait in between. If the
+/// thread is killed there, [`waits_gone`] frees the number, or the table goes with the process.
 pub fn reserve_handle(pid: u32) -> isize {
     let mut tbls = TblSlot::new();
     let tbl = match get_or_create(sched::tgid_of(pid), &mut tbls) { Some(t) => t, None => return -23 };
     let fd = match tbl.alloc_fd_from(0) { Some(f) => f, None => return tbl.no_fd as isize };
+    if tbl.fds.waits.try_reserve(1).is_err() { return -12; }
+    tbl.fds.waits.push(NumberWait { fd, tid: sched::current_pid(), tgid: sched::current_tgid() });
     tbl.fds.reserve(fd); // bounded: takes no memory, `alloc_fd_from` made the room
     fd as isize
 }
@@ -3146,14 +3148,21 @@ pub fn reserve_handle(pid: u32) -> isize {
 pub fn settle_handle(pid: u32, fd: usize, h: Option<usize>) -> bool {
     let mut tbls = TblSlot::new();
     let Some(tbl) = get_or_create(sched::tgid_of(pid), &mut tbls) else { return false };
+    tbl.fds.waits.retain(|w| w.fd != fd);
     match h { Some(h) => tbl.fds.fill(fd, handle_entry(h)), None => tbl.fds.unreserve(fd) }
     true
+}
+
+/// Threads ended, maybe in the middle of a call: the numbers that they had reserved in table `key` (`reserve_handle`) are free
+/// again. `tid`: that thread, None: every thread of process `tgid`.
+pub fn waits_gone(key: u32, tid: Option<u32>, tgid: u32) {
+    with_tbl_raw(key, |t| t.fds.waits_gone(|w| tid.map_or(w.tgid == tgid, |t| w.tid == t)));
 }
 
 /// Make descriptor `fd` name handle `h` (dup2/dup3 of a socket or an epoll fd
 /// onto `fd`). Whatever `fd` named at that moment is closed, as dup2 does.
 /// Returns `fd`, -EBADF when `fd` is at or past the limit, -EBUSY when
-/// another thread's pipe2 has reserved it, or -ENOMEM (the caller still owns `h` then).
+/// another thread's pipe2 or accept has reserved it, or -ENOMEM (the caller still owns `h` then).
 pub fn install_handle_at(pid: u32, fd: usize, h: usize) -> isize {
     if fd >= FD_NUMBER_CEIL || !is_handle(h) { return -9; } // EBADF
     let pid = sched::tgid_of(pid);
@@ -3162,7 +3171,7 @@ pub fn install_handle_at(pid: u32, fd: usize, h: usize) -> isize {
         let mut tbls = TblSlot::new();
         let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
         if fd >= tbl.cap() { return -9; }
-        if tbl.fds.is_reserved(fd) { return -16; } // EBUSY: another thread's pipe2
+        if tbl.fds.is_reserved(fd) { return -16; } // EBUSY: another thread's pipe2 or accept
         if !tbl.fds.make_room(fd) { return -12; }
         let replaced = displace(tbl, fd);
         tbl.fds.set(fd, handle_entry(h));
@@ -3731,13 +3740,22 @@ pub struct MountEntry {
     pub mnt_id: u32,
     /// See `sched::cwd_or_root_in`.
     pub made: u64,
+    /// The alias mount of namespace 0 that the name led through by which this was mounted; 0: through none, [`WAY_ANY`]: not known.
+    pub way: u32,
 }
+/// See [`MountEntry::way`].
+const WAY_ANY: u32 = u32::MAX;
 
 impl MountEntry {
+    /// Is this mount only shown by the alias mount `way` (0: none) that a name leads through, because it was mounted by a name that
+    /// leads through another one or none? Not said of a mount whose own way is gone.
+    pub fn shown_by(&self, way: u32) -> bool {
+        way != 0 && self.way != WAY_ANY && self.way != way && (self.way == 0 || alias::is_live(self.way))
+    }
     /// `fl` as this mount may have them.
     fn allowed(&self, fl: MountFlags) -> MountFlags { MountFlags { nosuid: fl.nosuid || self.untrusted, nodev: fl.nodev || self.untrusted, ..fl } }
     const fn empty() -> Self {
-        Self { prefix: "", port: 0, in_use: false, device: "", fstype: "", nosuid: false, noexec: false, untrusted: false, discard: false, atime: 0, mnt_ro: false, nosymfollow: false, rdonly: false, dev: 0, mnt_id: 0, made: 0 }
+        Self { prefix: "", port: 0, in_use: false, device: "", fstype: "", nosuid: false, noexec: false, untrusted: false, discard: false, atime: 0, mnt_ro: false, nosymfollow: false, rdonly: false, dev: 0, mnt_id: 0, made: 0, way: WAY_ANY }
     }
 }
 
@@ -3970,7 +3988,7 @@ pub fn register_mount_dev(slot: MountSlot, prefix: &'static str, port: u32, devi
     serve_flags(port, fl);
     let mut m = MOUNTS.lock();
     if let Some(e) = m.get_mut(slot.0) {
-        *e = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: fl.nosuid, noexec: fl.noexec, untrusted: false, discard: false, atime: 0, mnt_ro: false, nosymfollow: false, rdonly: fl.rdonly, dev: r.dev, mnt_id: r.mnt_id, made: at };
+        *e = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: fl.nosuid, noexec: fl.noexec, untrusted: false, discard: false, atime: 0, mnt_ro: false, nosymfollow: false, rdonly: fl.rdonly, dev: r.dev, mnt_id: r.mnt_id, made: at, way: WAY_ANY };
         // The place is the mount's now. Were it dropped after the lock, an umount and the next reservation could come first, and it
         // would clear that one's place.
         core::mem::forget(slot);
@@ -4907,6 +4925,11 @@ pub fn top_mount_at(prefix: &str) -> Option<MountEntry> {
     MOUNTS.lock().iter().find(|e| e.in_use && e.port == port && e.prefix == prefix).copied()
 }
 
+/// The mount on `port` was made by a name that leads through the alias mount `way`, or through none (0).
+pub fn set_mount_way(port: u32, way: u32) {
+    if let Some(e) = MOUNTS.lock().iter_mut().find(|e| e.in_use && e.port == port) { e.way = way; }
+}
+
 /// Unregister the filesystem served on `port` and mounted at `prefix` (e.g. "/mnt"): another one may have been mounted there meanwhile.
 pub fn unregister_mount(prefix: &str, port: u32) -> bool { unregister_mount_impl(prefix, port, true) }
 
@@ -4960,7 +4983,7 @@ pub fn rename_mount(old: &str, port: u32, new: &'static str, fl: MountFlags) -> 
         serve_flags(port, MountFlags::from_ms(had as usize));
         return Err(-12);
     }
-    (e.prefix, e.nosuid, e.noexec) = (new, fl.nosuid, fl.noexec);
+    (e.prefix, e.nosuid, e.noexec, e.way) = (new, fl.nosuid, fl.noexec, WAY_ANY);
     if let Some(sv) = &sv { sv.move_prefix(new); }
     fuse_pc_clear();
     recount_tmp_nested(&*m);
@@ -5368,7 +5391,7 @@ fn mounted_there(cur: &[u8], on: Option<(u16, u32)>) -> Option<Vec<u8>> {
         // (Nothing is on a mount that is gone.)
         if id.is_some_and(|m| !alias::is_live(m)) || is_own_door(cur) && mount_of_path(cur).is_none() { return None; }
         let name = id.and_then(|m| alias::mount_name(m, cur)).or_else(|| covered_name(cur)).or_else(|| alias::reverse(cur, None))
-            .or_else(|| (!mnt::is_sb_path(cur)).then(|| cur.to_vec()))?;
+            .or_else(|| (!mnt::is_sb_path(cur)).then(|| cur.to_vec()))?; // bounded: PATH_MAX, and None says that nothing is mounted there
         let port = if is_own_door(cur) { door_port(cur) } else { reg().route(cur).map(|r| r.port) };
         // A bind or alias mount, and not the one this is, if nothing stands on that; or a file system.
         let bound = alias::id_at(&name).is_some_and(|m| Some(m) != id || mnt::ns0::stands_on(m, None));
@@ -5996,6 +6019,8 @@ struct FdVec {
     con_closed: u8,
     /// How many numbers are reserved (`reserve`): their bit is set, but there is no entry yet.
     reserved: usize,
+    /// The reserved numbers whose thread may be killed before it fills or frees them (`reserve_handle`).
+    waits: alloc::vec::Vec<NumberWait>,
     /// The console generation the implicit fds 0-2 carry (`VnodeKind::DevStdio`'s
     /// `gen`): 0 until the process, or the one it inherited the table from,
     /// took the console as its controlling terminal.
@@ -6004,6 +6029,9 @@ struct FdVec {
     /// (dup2) needs no memory for the second half.
     spare: Option<FdChunk>,
 }
+
+/// Number `fd` is reserved by a thread that waits.
+struct NumberWait { fd: usize, tid: u32, tgid: u32 }
 
 fn fd_chunk() -> Option<FdChunk> {
     if mm::failinj::fail(mm::failinj::FDTAB) { return None; }
@@ -6037,7 +6065,7 @@ impl Drop for FdVec {
 
 impl FdVec {
     const fn new() -> Self {
-        Self { chunks: alloc::vec::Vec::new(), bits: alloc::vec::Vec::new(), count: 0, con_closed: 0, con_gen: 0, reserved: 0, spare: None }
+        Self { chunks: alloc::vec::Vec::new(), bits: alloc::vec::Vec::new(), count: 0, con_closed: 0, con_gen: 0, reserved: 0, waits: alloc::vec::Vec::new(), spare: None }
     }
 
     /// What [`FdCopyRoom::fit`] needs for a copy.
@@ -6060,7 +6088,7 @@ impl FdVec {
             });
             bits.push(w);
         }
-        let new = Self { chunks, bits, count: self.count - self.reserved, con_closed: self.con_closed, con_gen: self.con_gen, reserved: 0, spare: None };
+        let new = Self { chunks, bits, count: self.count - self.reserved, con_closed: self.con_closed, con_gen: self.con_gen, reserved: 0, waits: alloc::vec::Vec::new(), spare: None };
         for (_, e) in new.iter_used() { tmp_fdref_inc(&e.kind); }
         Some(new)
     }
@@ -6186,6 +6214,14 @@ impl FdVec {
 
     fn unreserve(&mut self, fd: usize) {
         if self.is_reserved(fd) { self.reserved -= 1; self.clear(fd); }
+    }
+
+    /// Free the numbers of the waits that `whose` says are over.
+    fn waits_gone(&mut self, whose: impl Fn(&NumberWait) -> bool) {
+        while let Some(i) = self.waits.iter().position(&whose) {
+            let fd = self.waits.swap_remove(i).fd;
+            self.unreserve(fd);
+        }
     }
 
     /// The entry for a number taken by `reserve`.
@@ -15241,7 +15277,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             drop(tbls);
             if count < 8 { return err_reply(-22); }
             let mut b = [0u8; 8];
-            if !sched::with_current_address_space(|as_| as_.read_user_buf(buf_ptr, &mut b)).unwrap_or(false) { return err_reply(-14); }
+            if !sched::uaccess::read_bytes(buf_ptr, &mut b) { return err_reply(-14); }
             let fdv = i32::from_le_bytes(b[0..4].try_into().unwrap());
             let resp = u32::from_le_bytes(b[4..8].try_into().unwrap());
             match inotify::fan_verdict(inst, fdv, resp) { Ok(()) => val_reply(8), Err(e) => err_reply(e) }
@@ -15380,12 +15416,8 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             // The table lock is released before user memory is touched.
             let id = ent.ofd;
             drop(tbls);
-            let ok = sched::with_current_address_space(|as_| {
-                unsafe {
-                    as_.read_user_buf(buf_ptr, core::slice::from_raw_parts_mut(fb_virt, n))
-                }
-            }).unwrap_or(false);
-
+            // SAFETY: `n` bytes from `cur` are inside the framebuffer.
+            let ok = unsafe { sched::uaccess::copy_from_user(fb_virt, buf_ptr, n) == 0 };
             if !ok { return err_reply(-14); } // EFAULT
 
             fb_set_pos(pid, fd, id, cur + n);
@@ -15860,7 +15892,7 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
     // A target at or past RLIMIT_NOFILE is EBADF (Linux), even for an open
     // oldfd.
     if newfd >= tbl.cap() { return err_reply(-9); }
-    if tbl.fds.is_reserved(newfd) { return err_reply(if tbl.fds.used(oldfd) { -16 } else { -9 }); } // EBUSY: another thread's pipe2
+    if tbl.fds.is_reserved(newfd) { return err_reply(if tbl.fds.used(oldfd) { -16 } else { -9 }); } // EBUSY: another thread's pipe2 or accept
     let _f = sched::ksync::MustFinish::new(); // as in handle_close
     if !tbl.fds[oldfd].in_use {
         // Untracked fd 0-2 = raw console — same implicit /dev/stdio proxy
@@ -16223,8 +16255,8 @@ fn release_vnode(kind: VnodeKind, pid: u32, last_mount: bool) {
 
 fn handle_exec_cloexec(pid: u32) -> Message {
     let _f = sched::ksync::MustFinish::new(); // as in handle_close
-    let files = with_tbl(pid, |t| t.files).unwrap_or(0);
-    // The other threads are gone, and one that waited for a lock did not come back to say so.
+    // The other threads are gone, and one that waited for a connection or a lock did not come back to say so.
+    let files = with_tbl(pid, |t| { t.fds.waits_gone(|_| true); t.files }).unwrap_or(0);
     if LOCKS_LIVE.load(atomic::Ordering::Acquire) != 0 { with_locks(|t| t.waits_gone(files)); }
     // One at a time, without a list (an exec under memory pressure closes every one), and released with the table
     // unlocked: release_vnode takes a pipe ring and may call out to a device port. Without the release the sweep
@@ -16622,9 +16654,7 @@ fn lock_mode_ok(e: &FdEntry, exclusive: bool) -> bool {
 /// Returns (l_type, l_whence, l_start, l_len, l_pid).
 fn read_flock(ptr: usize) -> Option<(i16, i16, i64, i64, u32)> {
     let mut buf = [0u8; 32];
-    let ok = sched::with_current_address_space(|as_| as_.read_user_buf(ptr, &mut buf))
-        .unwrap_or(false);
-    if !ok { return None; }
+    if !sched::uaccess::read_bytes(ptr, &mut buf) { return None; }
     Some((
         i16::from_le_bytes(buf[0..2].try_into().unwrap()),
         i16::from_le_bytes(buf[2..4].try_into().unwrap()),
@@ -16634,9 +16664,7 @@ fn read_flock(ptr: usize) -> Option<(i16, i16, i64, i64, u32)> {
     ))
 }
 
-/// Write a `struct flock` back to user memory via the safe user-buffer accessor
-/// (never dereference the raw pointer directly — it may sit on a CoW page that
-/// a supervisor-mode fault can't recover from).
+/// Write a `struct flock` back to user memory.
 fn write_flock(ptr: usize, l_type: i16, l_whence: i16, l_start: i64, l_len: i64, l_pid: u32) -> bool {
     let mut buf = [0u8; 32];
     buf[0..2].copy_from_slice(&l_type.to_le_bytes());
@@ -16644,7 +16672,7 @@ fn write_flock(ptr: usize, l_type: i16, l_whence: i16, l_start: i64, l_len: i64,
     buf[8..16].copy_from_slice(&l_start.to_le_bytes());
     buf[16..24].copy_from_slice(&l_len.to_le_bytes());
     buf[24..28].copy_from_slice(&l_pid.to_le_bytes());
-    sched::with_current_address_space_mut(|as_| as_.write_user_buf(ptr, &buf)).unwrap_or(false)
+    sched::uaccess::write_bytes(ptr, &buf)
 }
 
 const F_RDLCK: i16 = 0;
@@ -24301,7 +24329,7 @@ impl fscore::serve::Host for FscoreHost {
         // `..` does not climb above the caller's root.
         if !floor.is_empty() { return Some(if at == floor || !path_under(&at, floor) { floor.to_vec() } else { ns0_parent(&at).to_vec() }); }
         // Out of the mount, be it into the same directory: another mount's flags count there, and its names may be mount points.
-        if alias.is_some_and(|(m, _)| mnt::ns0::mount_at(ns0_parent(&at)).map(|a| a.0) != Some(m)) { return Some(ns0_parent(&at).to_vec()); }
+        if alias.is_some_and(|(m, _)| mnt::ns0::mount_at(ns0_parent(&at)).map(|a| a.0) != Some(m)) { return Some(ns0_parent(&at).to_vec()); } // bounded: PATH_MAX, and None would let the walk go on in the wrong mount
         if mnt::ns0::translate(ns0_parent(&at)).as_deref().unwrap_or(ns0_parent(&at)) == ns0_parent(dir) { None } else { Some(ns0_parent(&at).to_vec()) }
     }
     fn may_lead(&self, name: &[u8]) -> bool {

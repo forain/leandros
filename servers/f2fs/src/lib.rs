@@ -124,6 +124,9 @@ const SB_CP_PAYLOAD:       usize = 1664;
 const SB_FEATURE:          usize = 2180;
 const SB_UUID:             usize = 108;
 const SB_FEAT_INODE_CHKSUM: u32 = 0x20;
+const SB_FEAT_EXTRA_ATTR: u32 = 0x8;
+const SB_FEAT_FLEX_INLINE_XATTR: u32 = 0x40;
+const SB_FEAT_INODE_CRTIME: u32 = 0x100;
 const SB_DEVS0_PATH:       usize = 2201;
 /// Superblock features of a Linux volume that we can write safely: ATOMIC_WRITE,
 /// EXTRA_ATTR, PRJQUOTA, FLEXIBLE_INLINE_XATTR, INODE_CRTIME, LOST_FOUND,
@@ -213,6 +216,9 @@ const NODE_FOOTER: usize = 4072;
 /// Addresses per direct node == nids per (double) indirect node.
 const ADDRS_PER_BLOCK: usize = NODE_FOOTER / 4;
 const I_ADDR:      usize = 360;
+/// `i_extra_isize` of an inode made here, up to `i_extra_end` (Linux F2FS_TOTAL_EXTRA_ATTR_SIZE); i_crtime and its nanoseconds in it.
+const EXTRA_ISIZE: u16 = 36;
+const I_CRTIME:    usize = 372;
 const I_NID:       usize = 4052;
 const I_XATTR_NID: usize = 76;
 const I_BLOCKS:    usize = 24;
@@ -363,21 +369,42 @@ fn inode_addr_end(blk: &[u8]) -> usize {
     I_NID - inline_xattr_bytes(blk)
 }
 
+/// Slots for inline xattrs that `i_inline_xattr_size` may name (Linux MIN_ and MAX_INLINE_XATTR_SIZE; the mount option
+/// `inline_xattr_size=`).
+const INLINE_XATTR_SLOTS: core::ops::RangeInclusive<usize> = 6..=903;
+const DEFAULT_INLINE_XATTR_SLOTS: usize = 50;
+
+/// `i_inline_xattr_size`, which exists only in the extra area. 0 also on volumes without FLEXIBLE_INLINE_XATTR: Linux leaves it.
+fn inline_xattr_field(blk: &[u8]) -> usize {
+    if blk[INO_INLINE] & F2FS_EXTRA_ATTR != 0 && r16(blk, I_ADDR) >= 4 { r16(blk, I_ADDR + 2) as usize } else { 0 }
+}
+/// An inode with a size Linux refuses (EFSCORRUPTED): where its addresses end is not known.
+fn inline_xattr_bad(blk: &[u8]) -> bool {
+    let n = inline_xattr_field(blk);
+    blk[INO_INLINE] & F2FS_INLINE_XATTR != 0 && n != 0 && !INLINE_XATTR_SLOTS.contains(&n)
+}
+
 /// Bytes of inline xattr area at the end of the i_addr area: 50 slots by
 /// default, `i_inline_xattr_size` (union+2) with FLEXIBLE_INLINE_XATTR.
 fn inline_xattr_bytes(blk: &[u8]) -> usize {
     if blk[INO_INLINE] & F2FS_INLINE_XATTR == 0 { return 0; }
-    // lx only (callers check). The size field exists only with an extra area.
-    let sz = if blk[INO_INLINE] & F2FS_EXTRA_ATTR != 0 && r16(blk, 360 + 0) >= 8 { r16(blk, 360 + 2) as usize } else { 50 };
-    if sz == 0 || sz > 200 { 50 * 4 } else { sz * 4 }
+    match inline_xattr_field(blk) { 0 => DEFAULT_INLINE_XATTR_SLOTS * 4, n => n.min(*INLINE_XATTR_SLOTS.end()) * 4 }
 }
 
-/// The inline area of a Linux inode (design f2fslxrw S1): after i_addr[0],
+/// The inline data area of a Linux file (design f2fslxrw S1): after i_addr[0],
 /// before the inline xattrs. (start, end).
 fn inline_area(blk: &[u8]) -> (usize, usize) {
     let st = inode_addr_base(blk) + 4;
     let en = I_NID - inline_xattr_bytes(blk);
     (st, en.max(st))
+}
+
+/// The same for the entries of an inline directory. Without FLEXIBLE_INLINE_XATTR (`flex`) Linux leaves the 50 slots free there
+/// also when the inode has no inline xattrs (made with `noinline_xattr`).
+fn inline_dir_area(flex: bool, blk: &[u8]) -> (usize, usize) {
+    let (st, en) = inline_area(blk);
+    if flex || blk[INO_INLINE] & F2FS_INLINE_XATTR != 0 { return (st, en); }
+    (st, (I_NID - DEFAULT_INLINE_XATTR_SLOTS * 4).max(st))
 }
 
 /// The inline data of a file from byte `from` on becomes zeros: what is behind the end must not show when the file grows.
@@ -400,12 +427,12 @@ fn inline_dentry_layout(len: usize) -> (usize, usize, usize, usize) {
 fn lx_inline_dir(iblk: &[u8]) -> bool { iblk[INO_INLINE] & F2FS_INLINE_DENTRY != 0 }
 
 /// Lookup in an inline directory.
-fn inline_dir_find(iblk: &[u8], name: &[u8]) -> (u32, u8) {
-    match inline_dir_slot(iblk, name) { Some(e) => (r32(iblk, e + 4), ft_to_dt(iblk[e + 10])), None => (0, 0) }
+fn inline_dir_find(flex: bool, iblk: &[u8], name: &[u8]) -> (u32, u8) {
+    match inline_dir_slot(flex, iblk, name) { Some(e) => (r32(iblk, e + 4), ft_to_dt(iblk[e + 10])), None => (0, 0) }
 }
 /// Where in the inode block the entry of `name` is.
-fn inline_dir_slot(iblk: &[u8], name: &[u8]) -> Option<usize> {
-    let (st, en) = inline_area(iblk);
+fn inline_dir_slot(flex: bool, iblk: &[u8], name: &[u8]) -> Option<usize> {
+    let (st, en) = inline_dir_area(flex, iblk);
     let a = &iblk[st..en];
     let (nr, _bm, eo, no) = inline_dentry_layout(a.len());
     let mut slot = 0usize;
@@ -1730,6 +1757,8 @@ struct SbInfo {
 }
 
 impl SbInfo {
+    /// `i_inline_xattr_size` counts on this volume.
+    fn flex(&self) -> bool { self.feat & SB_FEAT_FLEX_INLINE_XATTR != 0 }
     fn parse(block0: &[u8; BLOCK_SIZE]) -> Option<Self> {
         let sb = &block0[F2FS_SB_OFFSET..];
         if r32(sb, SB_MAGIC) != F2FS_MAGIC { return None; }
@@ -3516,7 +3545,13 @@ pub fn pcache_msync(key: u64, sync: bool) -> isize {
 fn pcache_thread() -> ! {
     let mut tick = 0u64;
     loop {
-        nap(100_000_000);
+        if let Some(round) = sched::oom::wb::sleep(2, 100_000_000) {
+            mm::failinj::bg_enter(sched::current_pid);
+            let n = flush_for_memory();
+            mm::failinj::bg_leave();
+            sched::oom::wb::served(2, round, n);
+            continue;
+        }
         tick += 1;
         // Same context as a system call and as `wb_thread`: IRQs masked (kthread.rs) and preempted only where it
         // parks or calls `cond_resched`, so no spin lock is ever held across a switch (what the irq_save of commit
@@ -3547,6 +3582,35 @@ fn bg_flush_all(mapped: bool, max: usize) {
         sched::kthread::cond_resched();
         fsimpl::flush_bg(p, mapped, max);
     }
+}
+
+/// Memory is short: write changed pages now, before a program is ended for it (`sched::oom::wb`). Only pages no mapping holds:
+/// the others cannot be reclaimed when they are clean, either. Returns the pages written.
+///
+/// Whoever waits for this round may hold the lock of a volume (a store to user memory under it found no page). Such a volume is
+/// left out when it is still locked 50 ms after the start of the round, and nobody waits for a round longer than a second. Left out
+/// are also volumes that take no writes: a pass over them would only report their pages as lost.
+fn flush_for_memory() -> usize {
+    let mut n = 0;
+    // One deadline for all volumes, so that many locked ones do not add up. Each is tried once in any case.
+    let give_up = sched::monotonic_ns() + 50_000_000;
+    for port in CP_SEQ.iter().map(|s| s.port.load(atomic::Ordering::Acquire)).filter(|&p| p != 0) {
+        loop {
+            match vol::try_lock_vol(port) {
+                Ok(None) => break, // no volume here
+                Ok(Some(ms)) => {
+                    let writable = !ms.read_only && !io_err(ms.dev);
+                    drop(ms);
+                    if writable { n += fsimpl::flush_bg(port, false, 4096); }
+                    break;
+                }
+                Err(()) if sched::monotonic_ns() >= give_up => break,
+                Err(()) => nap(1_000_000),
+            }
+        }
+        sched::kthread::cond_resched();
+    }
+    n
 }
 
 fn start_pcache_thread() {
@@ -4405,7 +4469,7 @@ const LX_RESERVE_SEGS: u32 = 6;
 /// The filler heads themselves (`lx_reserved`): `lx_empty_segs` does not count them, so they come on top of `LX_RESERVE_SEGS`.
 const LX_HEAD_SEGS: u32 = 4;
 
-/// The checkpoint's overprovision (`linux_cp_fields`).
+/// The segments that the smallest valid reserve of a checkpoint takes (`linux_reserve`).
 fn lx_ovp_segs(ms: &MountState) -> u32 {
     let meta = ms.sb.seg_cnt_ckpt + ms.sb.seg_cnt_sit + ms.sb.seg_cnt_nat + ms.sb.seg_cnt_ssa;
     9u32.saturating_sub(meta).max(1)
@@ -5300,6 +5364,46 @@ pub(crate) fn lx_cp_prep(ms: &mut MountState) {
     ms.cp.free_seg_cnt = free;
 }
 
+/// What a checkpoint tells Linux to keep free: reserved segments, overprovision (which includes them), and the blocks that can be
+/// used. Linux writes out of place and needs room for its cleaner: with less than what `mkfs.f2fs` keeps it finds no free segment when the
+/// volume gets full, and stops it.
+/// The numbers are those of f2fs-tools 1.16.0, compared with its source (`get_best_overprovision` in include/f2fs_fs.h,
+/// `f2fs_prepare_super_block` and `f2fs_write_check_point_pack` in mkfs/f2fs_format.c), for one segment per section and no zoned disk: of the
+/// ratios c (10, 15 .. 95 % below 256 main segments, else 0.01, 0.02 .. 10 %) the one that leaves most, with 100 / c + 1 + 6 segments
+/// reserved, and the larger of that and c % of the others, plus 6, as overprovision. The source adds the ratios up as `double`, here
+/// they are exact. The result is the same up to 2892 main segments, and never more than one segment away (`linux_reserve_is_that_of_mkfs`).
+/// This server fills volumes further than that, up to `cap`. Linux does not mount one with more valid blocks than can be used, and
+/// when it recovers fsyncs it needs room for their new blocks within this limit. So there the limit is what is used and
+/// `FSYNC_ROOM` more; an fsync past that takes a checkpoint (`Durable::lx_limit`). (`f2fslx.checkpoint_reserve` is the same.)
+const FSYNC_ROOM: u64 = 1024;
+fn linux_reserve(main: u32, bps: u32, meta: u32, valid: u64) -> (u32, u32, u64) {
+    let cap = main.saturating_sub(LX_RESERVE_SEGS + LX_HEAD_SEGS + 1) as u64 * bps as u64;
+    let least = 9u32.saturating_sub(meta).max(1);
+    let (mut rsvd, mut ovp) = (least, least);
+    // In millionths of a segment, and c in 1/100 %.
+    const ONE: u64 = 1_000_000;
+    let all = main as u64 * ONE;
+    let (mut best, mut need) = (0, all);
+    let small = main < 256;
+    for k in 1..=if small { 18 } else { 1000 } {
+        let c: u64 = if small { 500 + 500 * k } else { k };
+        let r = (10000 + 7 * c) * ONE / c;
+        if r >= all { continue; }
+        let n = r.max((all - r) * c / 10000);
+        if n < need { need = n; best = c; }
+    }
+    if best != 0 && need + 2 * ONE < all {
+        rsvd = (10000 / best) as u32 + 7;
+        ovp = rsvd.max((main.saturating_sub(rsvd) as u64 * best / 10000) as u32) + 6;
+    }
+    if ovp >= main { (rsvd, ovp) = (least, least); }
+    let user = main.saturating_sub(ovp) as u64 * bps as u64;
+    if valid + FSYNC_ROOM <= user { return (rsvd.max(least), ovp, user); }
+    let user = user.max((valid + FSYNC_ROOM).min(cap)).max(valid);
+    let ovp = main.saturating_sub(user.div_ceil(bps as u64) as u32).max(least);
+    (rsvd.min(ovp).max(least), ovp, user)
+}
+
 fn linux_cp_fields(ms: &mut MountState, buf: &mut [u8; BLOCK_SIZE], logs: &LinuxLogs) {
     let bps = ms.sb.blocks_per_seg;
     let main = ms.sb.seg_cnt_main;
@@ -5307,10 +5411,11 @@ fn linux_cp_fields(ms: &mut MountState, buf: &mut [u8; BLOCK_SIZE], logs: &Linux
     // ckpt+sit+nat+ssa+reserved >= F2FS_MIN_SEGMENT (9) with reserved and
     // overprovision both > 0; user_block_count excludes the overprovision.
     let meta = ms.sb.seg_cnt_ckpt + ms.sb.seg_cnt_sit + ms.sb.seg_cnt_nat + ms.sb.seg_cnt_ssa;
-    let rsvd = 9u32.saturating_sub(meta).max(1);
-    let ovp = rsvd;
-    w64(buf, CP_USER_BLOCK_CNT,  main.saturating_sub(ovp) as u64 * bps as u64);
-    w64(buf, CP_VALID_BLOCK_CNT, ms.valid_blocks + ms.reserved_blocks);
+    let valid = ms.valid_blocks + ms.reserved_blocks;
+    let (rsvd, ovp, user) = linux_reserve(main, bps, meta, valid);
+    w64(buf, CP_USER_BLOCK_CNT,  user);
+    w64(buf, CP_VALID_BLOCK_CNT, valid);
+    ms.dur.inflight_limit = ms.dur.allocs + (user - valid);
     w32(buf, CP_RSVD_SEG_CNT,    rsvd);
     w32(buf, CP_OVP_SEG_CNT,     ovp);
     // The whole pack is the Linux pack: footer in its last block, the six
@@ -6438,6 +6543,16 @@ fn create_inode(ms: &mut MountState, mode: u16, uid: u32, gid: u32,
     ms.igen = ms.igen.wrapping_add(1) & 0x00FF_FFFF;
     if ms.igen == 0 { ms.igen = 1; }
     w32(&mut buf, 68, ms.igen);
+    // As Linux: with the feature every new inode has the whole extra area. It must, with FLEXIBLE_INLINE_XATTR: Linux reads
+    // `i_inline_xattr_size` without looking whether the area is there. (No inline xattrs here: that size stays 0.)
+    if ms.sb.feat & SB_FEAT_EXTRA_ATTR != 0 {
+        buf[INO_INLINE] |= F2FS_EXTRA_ATTR;
+        w16(&mut buf, I_ADDR, EXTRA_ISIZE);
+        if ms.sb.feat & SB_FEAT_INODE_CRTIME != 0 {
+            w64(&mut buf, I_CRTIME, now.0 as u64);
+            w32(&mut buf, I_CRTIME + 8, now.1 as u32);
+        }
+    }
     let namelen = name.len().min(255) as u32;
     w32(&mut buf, INO_NAMELEN, namelen);
     buf[INO_NAME..INO_NAME + namelen as usize].copy_from_slice(&name[..namelen as usize]);
@@ -6570,6 +6685,9 @@ fn slot_fill(ms: &mut MountState, nid: u32, ofs: usize, raw: u32, reserve: bool)
     if reserve {
         if !space_for_block(ms) { return None; }
         ms.reserved_blocks += 1;
+        // Linux's recovery of an fsync reserves it again and needs room for it (`Durable::lx_limit`). A write into it counts once more:
+        // then the next checkpoint comes earlier than it must.
+        ms.dur.allocs += 1;
         return Some((NEW_ADDR, true));
     }
     if raw == NEW_ADDR {
@@ -7583,7 +7701,7 @@ fn dir_lookup_ft(ms: &mut MountState, dir_ino: u32, name: &[u8]) -> (u32, u8) {
         let b = ms.cache.read(ms.dev, iblkaddr as u64);
         let mut c = [0u8; BLOCK_SIZE]; c.copy_from_slice(b); c
     };
-    if lx_inline_dir(&iblk_copy) { return inline_dir_find(&iblk_copy, name); }
+    if lx_inline_dir(&iblk_copy) { return inline_dir_find(ms.sb.flex(), &iblk_copy, name); }
     if lx_inline_refused(&iblk_copy, dir_ino) { ms.walk_err = -5; return (0, 0); } // EIO, not ENOENT
     // Linux looks a name up only in its hash bucket at each level.
     let hash = f2fs_dentry_hash(name);
@@ -7770,7 +7888,7 @@ fn lx_convert_inline(ms: &mut MountState, ino: u32) -> bool {
     let mut iblk = read_block_copy(ms, iblkaddr);
     let fl = iblk[INO_INLINE];
     if fl & (F2FS_INLINE_DATA | F2FS_INLINE_DENTRY) == 0 { return true; }
-    let (st, en) = inline_area(&iblk);
+    let (st, en) = if lx_inline_dir(&iblk) { inline_dir_area(ms.sb.flex(), &iblk) } else { inline_area(&iblk) };
     let p = match alloc_data_owned(ms, ino, 0) { Some(p) => p, None => return false };
     let mut dblk = [0u8; BLOCK_SIZE];
     if fl & F2FS_INLINE_DATA != 0 {
@@ -7816,7 +7934,7 @@ fn dir_set_entry(ms: &mut MountState, dir_ino: u32, name: &[u8], child_ino: u32,
     let iblk = *ms.cache.read(ms.dev, iblkaddr as u64);
     let mut at = None;
     if lx_inline_dir(&iblk) {
-        at = inline_dir_slot(&iblk, name).map(|e| (iblkaddr, e));
+        at = inline_dir_slot(ms.sb.flex(), &iblk, name).map(|e| (iblkaddr, e));
     } else {
         let hash = f2fs_dentry_hash(name);
         let depth = (r32(&iblk, INO_CUR_DEPTH) as usize).clamp(1, LX_MAX_DIR_HASH_DEPTH);
@@ -8299,7 +8417,7 @@ fn dir_scan(ms: &mut MountState, dir_ino: u32, from: u64) -> DirScan {
     let iblkaddr = nat_lookup(ms, dir_ino);
     let iblk_copy = read_block_copy(ms, iblkaddr);
     if lx_inline_dir(&iblk_copy) {
-        let (st, en) = inline_area(&iblk_copy);
+        let (st, en) = inline_dir_area(ms.sb.flex(), &iblk_copy);
         let a = &iblk_copy[st..en];
         let (nr, _bm, eo, no) = inline_dentry_layout(a.len());
         let mut slot = 0usize;
@@ -8390,9 +8508,8 @@ fn handle_fallocate(ms: &mut MountState, file_id: u64, mode: u64, offset: u64, l
         let mut ok = true;
         let mut new_size = new_size;
         for idx in offset / bs..=(end - 1) / bs {
-            ms.cache.wctx = ino;
+            // (no `wctx`: only nodes and tables change here, which must not count as file data)
             let phys = slot_for_write(ms, &mut iblk, ino, iblkaddr, idx, true);
-            ms.cache.wctx = 0;
             if phys == 0 {
                 ok = false;
                 // ENOSPC: EOF only reaches the end of what was reserved, never below the old size.
@@ -8883,15 +9000,15 @@ fn read_xattr_arena(ms: &mut MountState, ino: u32, xnid: u32) -> [u8; XBUF_LEN] 
     }
     if xnid != 0 && xnid != XNID_INLINE {
         let addr = nat_lookup(ms, xnid);
-        let blk = read_block_copy(ms, addr);
-        raw[ib..ib + xattr::LX_XNODE].copy_from_slice(&blk[..xattr::LX_XNODE]);
+        raw[ib..ib + xattr::LX_XNODE].copy_from_slice(&ms.cache.read(ms.dev, addr as u64)[..xattr::LX_XNODE]);
     }
-    xattr::lx_decode(&raw[..ib + xattr::LX_XNODE], &mut out);
+    // A part of them must not pass for all: the next change would write only those.
+    if !xattr::lx_decode(&raw[..ib + xattr::LX_XNODE], &mut out) { ms.cache.damaged(); }
     out
 }
 
-/// Max raw lx store: 200 inline slots + the xnode body.
-const LX_RAW_MAX: usize = 800 + xattr::LX_XNODE;
+/// Max raw lx store: the largest inline area + the xnode body.
+const LX_RAW_MAX: usize = *INLINE_XATTR_SLOTS.end() * 4 + xattr::LX_XNODE;
 /// Size of the in-memory arena buffer the xattr handlers work on (lx ACLs
 /// grow when decoded to posix_acl_xattr form).
 const XBUF_LEN: usize = 10240;
@@ -8916,24 +9033,20 @@ fn lx_inline_span(ms: &mut MountState, ino: u32) -> (usize, usize) {
 /// 0 as "nothing was stored".
 fn persist_xattr_block(ms: &mut MountState, ino: u32, xnid: u32, xbuf: &[u8; XBUF_LEN]) -> u32 {
     let mut xnid = if xnid == XNID_INLINE { 0 } else { xnid };
-    let mut blkbuf = [0u8; BLOCK_SIZE];
-    let mut inline_raw = [0u8; 800];
     let (ioff, ib) = lx_inline_span(ms, ino);
     let mut raw = [0u8; LX_RAW_MAX];
     let end = match xattr::lx_encode(&xbuf[..], &mut raw[..ib + xattr::LX_XNODE]) {
         Ok(n) => n,
         Err(_) => return 0, // ENOSPC
     };
-    inline_raw[..ib].copy_from_slice(&raw[..ib]);
-    blkbuf[..xattr::LX_XNODE].copy_from_slice(&raw[ib..ib + xattr::LX_XNODE]);
+    let inline_raw = &raw[..ib];
     if end <= ib && xnid == 0 {
         // Everything fits inline: no xnode needed.
         let iaddr = nat_lookup(ms, ino);
-        { let iblk = ms.cache.get_mut(ms.dev, iaddr as u64); iblk[ioff..ioff + ib].copy_from_slice(&inline_raw[..ib]); }
+        { let iblk = ms.cache.get_mut(ms.dev, iaddr as u64); iblk[ioff..ioff + ib].copy_from_slice(inline_raw); }
         nat_update(ms, ino, iaddr);
         return XNID_INLINE;
     }
-    let blkbuf = &blkbuf;
     xnid = if xnid != 0 {
         xnid
     } else {
@@ -8954,13 +9067,14 @@ fn persist_xattr_block(ms: &mut MountState, ino: u32, xnid: u32, xbuf: &[u8; XBU
         new_nid
     };
     let xaddr = nat_lookup(ms, xnid);
-    let mut out = *blkbuf;
+    let mut out = [0u8; BLOCK_SIZE];
+    out[..xattr::LX_XNODE].copy_from_slice(&raw[ib..ib + xattr::LX_XNODE]);
     write_footer(&mut out, xnid, ino, NODE_OFS_XATTR);
     ms.cache.write(ms.dev, xaddr as u64, &out);
     nat_update_owned(ms, xnid, Some(ino), xaddr);
     if ib > 0 {
         let iaddr = nat_lookup(ms, ino);
-        { let iblk = ms.cache.get_mut(ms.dev, iaddr as u64); iblk[ioff..ioff + ib].copy_from_slice(&inline_raw[..ib]); }
+        { let iblk = ms.cache.get_mut(ms.dev, iaddr as u64); iblk[ioff..ioff + ib].copy_from_slice(inline_raw); }
         nat_update(ms, ino, iaddr);
     }
     xnid
@@ -9855,10 +9969,7 @@ impl fscore::fast::FastFs for F2fsFast {
     fn unpin(&self, port: u32, ino: u64) { unpin_inode(port, ino as u32) }
     // A page of a read-only mount never becomes writable (a mapping older than the switch): nobody would write it back.
     // Without a `Serve` the mount is being torn down. The blocks of a read-write one are allocated by the write-back.
-    fn page_mkwrite_sleeps(&self, port: u32, _ino: u64) -> bool { fscore::serve::get(port).map_or(true, |sv| sv.is_ro()) }
-    fn page_mkwrite_sleep(&self, port: u32, _ino: u64, _pgoff: u64) -> isize {
-        match fscore::serve::get(port) { None => -5, Some(sv) if sv.is_ro() => -30, Some(_) => 0 }
-    }
+    fn page_mkwrite_gate(&self, port: u32, _ino: u64, _pgoff: u64) -> u8 { fscore::serve::get(port).map_or(true, |sv| sv.is_ro()) as u8 }
 }
 
 /// Inode behind open-file slot `file_id` on the mount at `port`.
@@ -9986,7 +10097,7 @@ pub fn detach_rekey(prefix: &str, port: u32) -> Option<(&'static str, usize)> {
 /// Write back every dirty page (mapped ones too) of the volume on `port`, before `unmount` takes the mount lock.
 /// False: some are still dirty (never for want of memory); the caller must not tear the volume down.
 #[must_use]
-pub fn flush_all(port: u32) -> bool { fsimpl::flush_all(port) }
+pub fn flush_to_unmount(port: u32) -> bool { fsimpl::flush_to_unmount(port) }
 
 /// Unmount the F2FS volume on `port`, mounted at `mount_point`.
 /// Returns true on success, false if no volume was mounted at that point.
@@ -10144,32 +10255,43 @@ const RO_QUIET_MS: u32 = 10;
 /// left read-only (the root fs at shutdown) is clean even if it is never
 /// unmounted. Dirty pages of shared mappings are written first: once the volume is read-only they could not be.
 /// Returns 0, -22 (no f2fs volume behind `port`), -16 (a writer keeps dirtying pages through a shared mapping; they
-/// would be lost, so the mount stays read-write) or -5 (not everything reached the medium, or going read-only could
+/// would be lost, so the mount stays read-write) or -5 (going read-only could
 /// not commit its checkpoint: the mount then stays read-write and is not marked clean, Linux `f2fs_remount`), or -30 (to
 /// read-write: a block could not be read, or only a new mount can write the volume, see `salvage`), or -4 (the caller is
 /// being killed; the mount stays read-write).
+/// A page that cannot be written (-28 for a store into a hole of a full volume, -5) fails a plain remount with its error, and the
+/// mount stays read-write: whoever has the file open can still do something about it. The forced one goes on, as Linux's does: the
+/// page is lost either way, the log says how many there were, and fsync and syncfs report the error once per descriptor.
 /// `busy` (asked with no lock held, again after the write-back) says whether somebody can still write: -16, as Linux
 /// `sb_prepare_remount_readonly`. None is the forced switch (`f2fs_ro=force`): writers lose their access, the mappings stay.
 /// Before the write-back `Serve` is told that the mount is read-only: from then on no clean page becomes writable
-/// (`F2fsFast::page_mkwrite_sleeps`), and the write-back write-protects the dirty ones, so a later store is a SIGBUS. The
-/// same holds for a mapping made after the check.
+/// (`F2fsFast::page_mkwrite_gate`), and the write-back write-protects the dirty ones, so a later store is a SIGBUS. The
+/// same holds for a mapping made after the check. So the forced remount, which does that to programs that did nothing wrong, does not
+/// go back: after that point it ends read-only, also with -5 for the checkpoint (then the volume is as after a crash).
 ///
 /// From the moment `Serve` is told until it agrees with the volume again the caller must not be reaped (`must_finish`): nobody
 /// else would put it right. That part ends by itself: rounds of write-back, no new one after a fatal signal, and one checkpoint.
 pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> isize {
     let was_ro = match lock_vol(port) { Some(m) => m.read_only, None => return -22 };
+    let forced = busy.is_none();
     // A volume that is read-only already stays as it is, whoever has it open.
     let done = || lock_vol(port).is_some_and(|m| m.read_only);
     let busy = || ro && !done() && busy.map_or(false, |b| b());
     if busy() { return -16; }
     // Most of the data goes out, and most errors show, while everybody can still write: a remount that fails here has
     // disturbed nobody. What gets dirty until the switch is left for the rounds below.
-    if ro && !was_ro && !fsimpl::flush_all(port) { return -5; }
+    let mut lost = fscore::filemap::Pass::default();
+    if ro && !was_ro {
+        lost = fsimpl::write_out(port);
+        if !forced { if let Err(e) = unwritten(&lost) { return e; } }
+    }
     if busy() { return -16; }
     let counted = if ro { None } else { count_before_rw(port) };
+    let Some(_one) = RO_SWITCH.lock_killable() else { fsimpl::log_lost("remount read-only", &lost); return -4 };
     let _stay = sched::ksync::must_finish();
-    if ro && !was_ro { fsimpl::remounted(port, true); }
-    let r = remount_locked(port, ro, &busy, counted);
+    if ro && !done() { fsimpl::stop_stores(port); }
+    let r = remount_locked(port, ro, &busy, counted, forced.then_some(&mut lost));
+    if forced { fsimpl::log_lost("remount read-only", &lost); }
     // Refused or failed: `Serve` follows what the volume is now.
     if r != 0 {
         let now = lock_vol(port).map(|m| m.read_only);
@@ -10178,10 +10300,28 @@ pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> 
     r
 }
 
-fn remount_locked(port: u32, ro: bool, busy: &dyn Fn() -> bool, counted: Option<u64>) -> isize {
+/// Held from the moment `Serve` is told that a volume is read-only until it agrees with the volume again: a remount that fails must not
+/// allow stores that another one, or the shutdown, has just stopped.
+static RO_SWITCH: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
+
+/// Err: a plain remount to read-only met pages it could not write.
+fn unwritten(p: &fscore::filemap::Pass) -> Result<(), isize> {
+    let e = match p.err { Some(e) => e, None if p.deferred != 0 => fscore::EIO, None => return Ok(()) };
+    dbg_str("[F2FS] remount read-only refused, the volume stays read-write: dirty pages could not be written, errno ");
+    dbg_dec(e.0 as usize);
+    dbg_str("\n");
+    Err(e.neg() as isize)
+}
+
+/// `lost`: the switch is forced, and this counts the pages it could not write.
+fn remount_locked(port: u32, ro: bool, busy: &dyn Fn() -> bool, counted: Option<u64>, mut lost: Option<&mut fscore::filemap::Pass>) -> isize {
+    let forced = lost.is_some();
     let mut tries = 0;
     let mut g = loop {
-        if ro && !fsimpl::flush_all(port) { return -5; }
+        if ro {
+            let p = fsimpl::write_out(port);
+            match lost.as_deref_mut() { Some(l) => l.add(&p), None => if let Err(e) = unwritten(&p) { return e; } }
+        }
         if busy() { return -16; }
         let Some(g) = lock_vol(port) else { return -22 };
         if !ro || g.read_only { break g; }
@@ -10190,11 +10330,13 @@ fn remount_locked(port: u32, ro: bool, busy: &dyn Fn() -> bool, counted: Option<
         let mut quiet = 0;
         while quiet < RO_QUIET_MS && !fsimpl::has_dirty(port) { sched::kthread::msleep(1); quiet += 1; }
         if quiet == RO_QUIET_MS && !fsimpl::has_dirty(port) { break g; }
+        // Nobody can store any more, so these are pages that the write-back keeps putting off. They stay in the cache.
+        if forced && tries == 15 { dbg_str("[F2FS] remount read-only: dirty pages are left\n"); break g; }
         drop(g);
         // A store between the write-back and now: again, a few times (a busy writer cannot hold the caller).
         tries += 1;
         if tries >= 16 { return -16; }
-        if sched::signal::fatal_signal_pending() { return -4; }
+        if !forced && sched::signal::fatal_signal_pending() { return -4; }
     };
     let ms = &mut *g;
     let mut rc: isize = 0;
@@ -10205,9 +10347,11 @@ fn remount_locked(port: u32, ro: bool, busy: &dyn Fn() -> bool, counted: Option<
             ms.set_ro(true);
         } else {
             ms.cp.flags &= !CP_UMOUNT_FLAG;
-            dbg_str("[F2FS] remount ro: checkpoint failed, the mount stays read-write and is not clean\n");
-            // Fail-stop device: read-only is all that is left.
-            if io_err(ms.dev) { ms.set_ro(true); }
+            // Fail-stop device: read-only is all that is left. Forced: the stores are stopped already.
+            let stop = forced || io_err(ms.dev);
+            if stop { ms.set_ro(true); }
+            dbg_str(if stop { "[F2FS] remount ro: checkpoint failed, the mount is read-only and not clean\n" }
+                    else { "[F2FS] remount ro: checkpoint failed, the mount stays read-write and is not clean\n" });
             rc = -5;
         }
     } else if !ro && ms.read_only && ms.sb.native && !NATIVE_IMPORT_SAFE {
@@ -10250,7 +10394,7 @@ fn remount_locked(port: u32, ro: bool, busy: &dyn Fn() -> bool, counted: Option<
     }
     // The copy of the VFS mount table and those of the volume's other mounts, for /proc/mounts and statfs. Before the lock goes:
     // an umount of the mount the volume is registered at gives it to another one (`leave_shared`), with the state it has then.
-    if rc == 0 {
+    if rc == 0 || ro && ms.read_only {
         vfs_server::set_mount_rdonly_by_port(port, ro);
         if let Some(e) = vfs_server::mounts().find(|e| e.port == port) { vfs_server::alias::set_f2fs_rdonly(e.device.as_bytes(), ro); }
     }
@@ -10269,12 +10413,17 @@ pub fn shutdown_all() -> usize { shutdown_on(None) }
 pub fn shutdown_on(dev: Option<usize>) -> usize {
     let on = |m: &MountState| !m.read_only && dev.map_or(true, |d| m.dev == d);
     // Pages stored through shared mappings reach the volume first.
-    if sched::irqctx::can_sleep() && sched::current_pid() != 0 {
+    let sleep = sched::irqctx::can_sleep() && sched::current_pid() != 0;
+    // A remount that is under way must not allow stores again after this. One that hangs does not hold the shutdown.
+    let _one = if sleep { RO_SWITCH.lock_timeout(2_000_000_000) } else { None };
+    if sleep {
         let (ports, n) = ports_of(on);
         for &p in &ports[..n] {
             // No page becomes writable any more: a store after the write-back is a SIGBUS.
-            fsimpl::remounted(p, true);
-            if !fsimpl::flush_all(p) { dbg_str("[F2FS] shutdown: dirty pages could not be written back\n"); }
+            fsimpl::stop_stores(p);
+            let r = fsimpl::write_out(p);
+            fsimpl::log_lost("shutdown", &r);
+            if r.deferred != 0 { dbg_str("[F2FS] shutdown: dirty pages are left\n"); }
         }
     }
     let mut n = 0;

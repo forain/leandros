@@ -212,9 +212,7 @@ fn pop_frame(open_id: u32) -> Result<alloc::vec::Vec<u8>, i32> {
 fn do_read(buf: usize, count: usize, open_id: u32) -> Message {
     let f = match pop_frame(open_id) { Ok(f) => f, Err(e) => return err(e) };
     let n = f.len().min(count);
-    if buf == 0 || !sched::with_current_address_space_mut(|a| a.write_user_buf(buf, &f[..n])).unwrap_or(false) {
-        return err(14);
-    }
+    if !crate::ucopy_out(buf, &f[..n]) { return err(14); }
     reply(n as i64)
 }
 
@@ -232,9 +230,7 @@ pub fn readv(open_id: u32, iov_ptr: usize, iovcnt: usize) -> Message {
         if off >= f.len() { break; }
         let k = l.min(f.len() - off);
         if k == 0 { continue; }
-        if b == 0 || !sched::with_current_address_space_mut(|a| a.write_user_buf(b, &f[off..off + k])).unwrap_or(false) {
-            return err(14);
-        }
+        if !crate::ucopy_out(b, &f[off..off + k]) { return err(14); }
         off += k;
     }
     reply(off as i64)
@@ -250,9 +246,8 @@ pub fn writev(open_id: u32, iov_ptr: usize, iovcnt: usize) -> Message {
         let Some(tot) = crate::msgvec::grow(at, l, |t| t <= 65535) else { return err(22) };
         if data.try_reserve(l).is_err() { return err(12); }
         data.resize(tot, 0);
-        if b == 0 || !sched::with_current_address_space(|a| a.read_user_buf(b, &mut data[at..])).unwrap_or(false) {
-            return err(14);
-        }
+        // A copy that faults pages in: pasta pads short frames from an array that nobody has touched yet.
+        if !crate::ucopy_in(&mut data[at..], b) { return err(14); }
     }
     do_write_data(data, open_id)
 }
@@ -267,9 +262,7 @@ fn do_write(buf: usize, count: usize, open_id: u32) -> Message {
     };
     if count > 65535 { return err(22); }
     let Some(mut data) = crate::try_zeroed_vec(count) else { return err(12) };
-    if count > 0 && (buf == 0 || !sched::with_current_address_space(|a| a.read_user_buf(buf, &mut data)).unwrap_or(false)) {
-        return err(14);
-    }
+    if count > 0 && !crate::ucopy_in(&mut data, buf) { return err(14); }
     write_frame(data, pi, open_id)
 }
 

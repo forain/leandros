@@ -140,17 +140,15 @@ pub fn panic_published() {
 }
 
 /// Say on the UART alone (`KERNEL_FB` and the GPU may be held) that the locks are held. Only once line staging is off.
-/// Best after the stop: nothing takes turns on the UART then, and the bytes of another CPU landed inside this line.
-/// Before a kexec the others still run, so the console lock is taken; the wait for it is bounded, as the holder may have it.
+/// Only after the stop: nothing takes turns on the UART then, and the bytes of another CPU landed inside this line. The console
+/// lock is no help: the holder may have it.
 pub fn report() {
     let cpu = READY.load(Ordering::Acquire);
     if cpu == 0 { return; }
     let put = |s: &str| for &b in s.as_bytes() { unsafe { crate::serial_write_byte_direct(b); } };
-    crate::with_console_lock(|| {
-        put("[STOPTEST] cpu");
-        put(core::str::from_utf8(&[b'0' + ((cpu - 1) / 10) as u8, b'0' + ((cpu - 1) % 10) as u8]).unwrap_or("?"));
-        put(if HELD.load(Ordering::Acquire) { " holds " } else { " did NOT take " });
-        put(list().unwrap_or(""));
-        put("\n");
-    });
+    put("[STOPTEST] cpu");
+    put(core::str::from_utf8(&[b'0' + ((cpu - 1) / 10) as u8, b'0' + ((cpu - 1) % 10) as u8]).unwrap_or("?"));
+    put(if HELD.load(Ordering::Acquire) { " holds " } else { " did NOT take " });
+    put(list().unwrap_or(""));
+    put("\n");
 }

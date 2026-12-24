@@ -11,6 +11,7 @@
 //!   hog       -- mmap + touch anonymous memory until killed or ENOMEM
 //!   hog_read  -- the same through read(2) from /dev/zero: one kill, a second large process survives
 //!   memfd_fault -- pages of a shared memfd mapping touched while a process holds all memory: that one is killed, no SIGBUS
+//!   f2fs_dirty -- changed pages of an f2fs file without a mapping are written back before a process is ended for memory
 //!   threads   -- spawn parked threads until spawn fails (cap 40000)
 //!   bounds    -- user-sized lengths (console read/write/writev, readv, poll/ppoll
 //!                nfds, UDP/ICMP sendto, mq_send) are refused with the Linux errno
@@ -399,6 +400,46 @@ fn case_memfd_fault() -> u32 {
     if st == 0 && cnt == want / 4096 && signaled(hst) == Some(SIGKILL) { pass("memfd_fault", m) } else { fail("memfd_fault", m) }
 }
 
+/// Changed pages of an f2fs file that no mapping holds any more are written back before anybody is ended for memory: a process
+/// holds all but 112 MiB, 96 MiB are changed through a shared mapping that is then gone, and most of 72 MiB of new memory must come
+/// from there. The holder was stopped instead; the background write-back alone does 16 MiB a second.
+fn case_f2fs_dirty() -> u32 {
+    extern "C" { fn pread(fd: i32, b: *mut u8, n: usize, off: i64) -> isize; }
+    const DIRTY: usize = 96 << 20;
+    const WANT: usize = 72 << 20;
+    const P: &str = "/home/oomdirty";
+    let cp = std::ffi::CString::new(P).unwrap();
+    // On the disk already: writing it back then takes no new blocks.
+    let (st, cnt, er, _) = write_mib(P, DIRTY >> 20, false);
+    let fd = unsafe { open(cp.as_ptr(), 2, 0) };
+    if st != 0 || cnt != DIRTY >> 20 || fd < 0 { let _ = std::fs::remove_file(P); return fail("f2fs_dirty", format!("prepare: wrote {cnt} MiB, errno {er}, fd {fd}")); }
+    drop_clean_cache();
+    let k = kmem();
+    let count = |k: &Kmem, n: &str| k.ctr.get(n).copied().unwrap_or(0);
+    let (hog, rfd) = spawn_pinner_adj(k.reserve + ((DIRTY >> 20) as i64 + 16) * 256 - 2 * 256, "1000");
+    let (st, cnt, er, secs) = supervised(|| {
+        let _ = std::fs::write("/proc/self/oom_score_adj", "-1000");
+        let p = unsafe { mmap(std::ptr::null_mut(), DIRTY, 3, 1, fd, 0) };
+        let q = unsafe { mmap(std::ptr::null_mut(), WANT, 3, 0x22, -1, 0) };
+        if p as isize == -1 || q as isize == -1 { return (0, errno()); }
+        for o in (0..DIRTY).step_by(4096) { unsafe { p.add(o).write_volatile(0xA5); } }
+        unsafe { munmap(p, DIRTY); }
+        for o in (0..WANT).step_by(4096) { unsafe { q.add(o).write_volatile(1); } }
+        (WANT >> 20, 0)
+    });
+    let e = kmem();
+    unsafe { kill(hog, SIGKILL); }
+    let _ = reap(hog);
+    unsafe { close(rfd); }
+    let mut b = [0u8; 1];
+    let kept = (0..DIRTY).step_by(4096).all(|o| unsafe { pread(fd, b.as_mut_ptr(), 1, o as i64) } == 1 && b[0] == 0xA5);
+    unsafe { close(fd); }
+    let _ = std::fs::remove_file(P);
+    let (kills, pages) = (count(&e, "oom_kills") - count(&k, "oom_kills"), count(&e, "oom_wb_pages") - count(&k, "oom_wb_pages"));
+    let m = format!("{cnt} of {} MiB errno={er} status={st:#x} oom_kills+={kills} written_back+={pages} pages content={kept} {secs:.1}s", WANT >> 20);
+    if st == 0 && cnt == WANT >> 20 && kills == 0 && pages > 0 && kept { pass("f2fs_dirty", m) } else { fail("f2fs_dirty", m) }
+}
+
 fn case_threads() -> u32 {
     let (st, cnt, er, secs) = supervised(|| {
         let gate = Arc::new(std::sync::Mutex::new(false));
@@ -723,7 +764,8 @@ fn case_bounds() -> u32 {
         let v = unsafe { ppoll(buf, 1 << 27, &ts, std::ptr::null()) };
         chk("ppoll(nfds 2^27)", v < 0 && errno() == EINVAL, format!("{v} errno {}", errno()));
         let v = unsafe { ppoll(buf, 1 << 40, &ts, std::ptr::null()) };
-        chk("ppoll(nfds 2^40)", v < 0 && errno() == EINVAL, format!("{v} errno {}", errno()));
+        // nfds is an `unsigned int`: only the low half counts, and here that says no descriptor at all.
+        chk("ppoll(nfds 2^40)", v == 0, format!("{v} errno {}", errno()));
         let v = unsafe { poll(buf, 1 << 27, 0) };
         chk("poll(nfds 2^27)", v < 0 && errno() == EINVAL, format!("{v} errno {}", errno()));
 
@@ -990,19 +1032,27 @@ fn case_tmpfs_wait() -> u32 {
     f
 }
 
-/// The same shortage for the other ways to fill a file of the built-in /dev/shm: fallocate, a shared mapping longer than the file
-/// (its pages are made by mmap itself), and a write to a loop device on such a file. Each needs 64 MiB while a process holds
-/// all but 10 MiB, and each has to succeed after that one was stopped; they gave ENOMEM (the loop device EIO) at once.
+/// The same shortage for the other ways to fill a file of the built-in /dev/shm: fallocate, stores to a shared mapping (the page
+/// fault makes the pages, mmap itself takes none), and a write to a loop device on such a file; and stores to a shared mapping
+/// of a file on a mounted tmpfs, whose pages come from the page cache. Each needs 64 MiB while a process holds all but 10 MiB,
+/// and each has to succeed after that one was stopped; they gave ENOMEM (the loop device EIO, the mounted tmpfs SIGBUS) at once.
 fn case_tmpfs_wait_ops() -> u32 {
     extern "C" { fn fallocate(fd: i32, mode: i32, off: i64, len: i64) -> i32; fn ioctl(fd: i32, req: u64, ...) -> i32; fn pread(fd: i32, b: *mut u8, n: usize, off: i64) -> isize; fn fsync(fd: i32) -> i32; }
     const LEN: usize = 64 << 20;
-    const P: &str = "/dev/shm/oomwaitops";
-    let cp = std::ffi::CString::new(P).unwrap();
+    const D: &str = "/tmp/oomwaitops";
     let mut f = 0;
-    for name in ["tmpfs_wait_fallocate", "tmpfs_wait_mmap", "tmpfs_wait_loop"] {
-        let _ = std::fs::remove_file(P);
+    for name in ["tmpfs_wait_fallocate", "tmpfs_wait_mmap", "tmpfs_wait_mmap_mount", "tmpfs_wait_loop"] {
+        let mounted = name == "tmpfs_wait_mmap_mount";
+        if mounted {
+            if let Err(e) = mount_tmpfs(D, (LEN >> 20) + 16) { f += fail(name, format!("mount: errno {e}")); continue; }
+        }
+        let p = if mounted { "/tmp/oomwaitops/f" } else { "/dev/shm/oomwaitops" };
+        let cp = std::ffi::CString::new(p).unwrap();
+        let _ = std::fs::remove_file(p);
         let fd = unsafe { open(cp.as_ptr(), 0o102, 0o600) };
         if fd < 0 { return f + fail(name, format!("open: errno {}", errno())); }
+        let mapped = name.starts_with("tmpfs_wait_mmap");
+        if mapped { unsafe { ftruncate(fd, LEN as i64); } }
         // The loop device is set up while there is memory.
         let mut lp = -1;
         if name == "tmpfs_wait_loop" {
@@ -1025,9 +1075,11 @@ fn case_tmpfs_wait_ops() -> u32 {
             let _ = std::fs::write("/proc/self/oom_score_adj", "-1000");
             match name {
                 "tmpfs_wait_fallocate" => if unsafe { fallocate(fd, 0, 0, LEN as i64) } == 0 { (LEN >> 20, 0) } else { (0, errno()) },
-                "tmpfs_wait_mmap" => {
+                "tmpfs_wait_mmap" | "tmpfs_wait_mmap_mount" => {
                     let p = unsafe { mmap(std::ptr::null_mut(), LEN, 3, 1, fd, 0) };
-                    if p as isize == -1 { (0, errno()) } else { (LEN >> 20, 0) }
+                    if p as isize == -1 { return (0, errno()); }
+                    for o in (0..LEN).step_by(4096) { unsafe { p.add(o).write_volatile(0x5A); } }
+                    (LEN >> 20, 0)
                 }
                 _ => {
                     for i in 0..LEN >> 20 {
@@ -1054,8 +1106,13 @@ fn case_tmpfs_wait_ops() -> u32 {
             for o in (0..LEN).step_by(1 << 20) { good &= unsafe { pread(fd, b.as_mut_ptr(), 4096, o as i64) } == 4096 && b.iter().all(|&x| x == 0x5A); }
             unsafe { ioctl(lp, 0x4C01, 0); close(lp); } // LOOP_CLR_FD
         }
+        if mapped {
+            let mut b = [0u8; 1];
+            for o in (0..LEN).step_by(4096) { good &= unsafe { pread(fd, b.as_mut_ptr(), 1, o as i64) } == 1 && b[0] == 0x5A; }
+        }
         unsafe { close(fd); }
-        let _ = std::fs::remove_file(P);
+        let _ = std::fs::remove_file(p);
+        if mounted { umount_tmpfs(D); }
         let m = format!("{cnt}/{} MiB errno={er} status={st:#x} oom_kills+={kills} content={good} {secs:.1}s", LEN >> 20);
         f += if st == 0 && er == 0 && cnt == LEN >> 20 && kills >= 1 && good { pass(name, m) } else { fail(name, m) };
     }
@@ -2781,7 +2838,7 @@ fn kmem_pcache_cap() -> Option<u64> {
 const PARTS: [(&str, &[&str]); 4] = [
     ("part1", &["meas", "meas2", "bounds", "forkbomb", "trunc_big", "after"]),
     ("part2", &["hog", "hog_read", "threads", "sparse_tables", "trunc_big", "after"]),
-    ("part3", &["memfd_fault", "mapcount", "mapcount_w", "after"]),
+    ("part3", &["memfd_fault", "f2fs_dirty", "mapcount", "mapcount_w", "after"]),
     ("part4", &["write_pressure", "tmpfs_cap", "tmpfs_fill", "pagecache_fill", "after"]),
 ];
 
@@ -2827,7 +2884,9 @@ fn case_sparse_tables() -> u32 {
         std::hint::black_box(&v);
         unsafe { _exit(0); }
     }
-    let owners = (k.total as usize * 4 / 1024).div_ceil(1024) + 1;
+    // Neighbouring mappings become one, whose tables take no more than the pages in it need (three of 4 KiB and some more a page):
+    // an owner that has used up its address space holds about 350 MiB.
+    let owners = (k.total as usize * 4 / 1024).div_ceil(256) + 1;
     let kids: Vec<i32> = (0..owners).map(|_| {
         let p = unsafe { fork() };
         if p == 0 {
@@ -2918,6 +2977,7 @@ fn main() {
     if on("forkbomb") { f += case_forkbomb(); }
     if on("hog") { f += case_hog(); }
     if on("hog_read") { f += case_hog_read(); }
+    if on("f2fs_dirty") { f += case_f2fs_dirty(); }
     if on("memfd_fault") { f += case_memfd_fault(); }
     if on("threads") { f += case_threads(); }
     if on("sparse_tables") { f += case_sparse_tables(); }

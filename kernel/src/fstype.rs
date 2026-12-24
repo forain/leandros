@@ -392,12 +392,16 @@ impl fscore::fast::FastFs for ServeFast {
     }
     // A file system that asks for it (`wants_page_mkwrite`) is called, sleeping, before a clean shared page becomes writable:
     // its blocks are allocated or reserved here and an error (ENOSPC) is the store's SIGBUS. Every other one is not asked.
-    fn page_mkwrite_sleeps(&self, port: u32, _ino: u64) -> bool {
-        // A mount being torn down answers like its page faults: the sleeping call below fails, SIGBUS.
+    fn page_mkwrite_gate(&self, port: u32, _ino: u64, _pgoff: u64) -> u8 {
         // A remote one (FUSE) makes the store wait while the mount has its share of dirty pages.
-        if self.remote { return fscore::kstore::remote_store_asks(port); }
-        // So does a read-only one (a mapping older than the remount): the store must not dirty a page nobody will write.
-        fscore::serve::get(port).map_or(true, |sv| sv.fs.wants_page_mkwrite() || sv.is_ro())
+        if self.remote { return if fscore::kstore::remote_store_asks(port) { 2 } else { 0 }; }
+        match fscore::serve::get(port) {
+            // Being torn down, like its page faults; or read-only (a mapping older than the remount): the store must not dirty
+            // a page nobody will write. SIGBUS.
+            None => 1,
+            Some(sv) if sv.is_ro() => 1,
+            Some(sv) => if sv.fs.wants_page_mkwrite() { 2 } else { 0 },
+        }
     }
     fn page_mkwrite_sleep(&self, port: u32, ino: u64, pgoff: u64) -> isize {
         if self.remote { return fscore::kstore::remote_store(port); }

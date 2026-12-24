@@ -419,6 +419,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         let mut root = child_pt;
         let mut restarts = 0u32;
         let mut holds = 0usize;
+        let mut redo = false;
         let mut vanished = false;
         let mut early_mark = None;
         let cloned = 'outer: loop {
@@ -450,6 +451,8 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                 };
                 let changed = if lenient { unsafe { (*as_raw_ptr).shape() != shape } }
                     else { unsafe { (*as_raw_ptr).lock_epoch.load(core::sync::atomic::Ordering::Relaxed) != epoch.wrapping_add(1) } };
+                redo = restarts < 3 && mm::failinj::fail(mm::failinj::FORK_REDO);
+                let changed = changed || redo;
                 if changed {
                     holds += cur.steps; restarts += 1; break cur;
                 }
@@ -465,6 +468,11 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                 if quiesced { super::unquiesce_thread_group(); }
                 super::free_kstack(stack_base_virt);
                 return -12;
+            }
+            // Test only: the copy never ends on the page it began with, so that whoever still uses that one uses a free page.
+            if redo && root == child_pt {
+                let other = unsafe { super::arch_alloc_page_table_root() };
+                if other != 0 { mm::buddy::free(root, 0); root = other; }
             }
         };
         if vanished {

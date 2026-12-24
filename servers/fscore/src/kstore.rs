@@ -77,6 +77,8 @@ impl PageStore for KStore {
         pc::take_dirty_with(lo, hi, mapped, out.len(), &mut |d| { out[n] = to_wb(&d); n += 1; })
     }
     fn mapped_writable(&self, lo: u64, hi: u64) -> bool { sched::shared_writable_in(lo, hi) }
+    // A fault asks and dirties in one hold of its address space, so a visit to each is enough (no mapping has this file).
+    fn settle_faults(&self) { sched::shared_may_write_all(&[usize::MAX]); }
     fn wb_epoch(&self) -> u64 { pc::wb_epoch_next() }
     fn take_dirty_from(&self, s: &WbScan, out: &mut [WbPage]) -> Option<usize> {
         let mut n = 0usize;
@@ -112,6 +114,7 @@ impl PageStore for KStore {
         if sched::irqctx::can_sleep() && sched::current_pid() != 0 { sched::kthread::msleep(1); }
         else { let t = sched::monotonic_ns() + 50_000; while sched::monotonic_ns() < t { core::hint::spin_loop(); } }
     }
+    fn breathe(&self) { sched::kthread::cond_resched(); }
     fn now_ns(&self) -> u64 { sched::monotonic_ns().max(1) }
     fn fatal(&self) -> bool { sched::signal::ending_signal_pending() }
     fn oom_stall(&self) -> bool {
