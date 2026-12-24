@@ -78,7 +78,7 @@ A host frame must not carry stale tags into a guest, so each frame is stripped o
 
 ## Running on hardware and in QEMU
 
-- **Build.** `./scripts/build-all.sh --arch aarch64 --kconfig kvm` appends `configs/kvm.config` (`CONFIG_KVM=y`) to the kernel config; on the merge farm it is the kernel variant `RG_KCFG=kvm`. `BUILD_KVM_SIBLING=1` also builds a KVM direct-boot kernel next to the normal one so a test can kexec between them.
+- **Build.** `./scripts/build-all.sh --arch aarch64 --kconfig kvm` appends `configs/kvm.config` (`CONFIG_KVM=y`) to the kernel config; on the merge farm it is the kernel variant `fleet run --kcfg kvm`. `BUILD_KVM_SIBLING=1` also builds a KVM direct-boot kernel next to the normal one so a test can kexec between them.
 - **Under QEMU** the outer machine is `virt,virtualization=on` (TCG), or the Mac/farm equivalents; the launcher switch is `LEANDROS_VIRT=1`, and `LEANDROS_VIRT_MTE=1` adds `mte=on` with `-cpu max`.
 - **On the Pi 5** the firmware enters the kernel at EL1 unless an EL2 hand-over is arranged. The kernel installs the EL2 stub described in [boot.md](boot.md#the-el2-stub-and-kexec-across-kvm-and-non-kvm-kernels) at its own EL2 -> EL1 drop, and a kexec into a `KVM=y` kernel gets EL2 back through it. A `KVM=y` kernel logs `[el] running at EL2 (VHE)` and offers `/dev/kvm` with the GICv2 vGIC; Alpine's QEMU runs nested Linux guests (`-accel kvm -cpu host -M virt,gic-version=2`, up to `-smp 4`, virtio-blk and virtio-net over GICv2m MSI) and live migration with the dirty ring completes. The trusted firmware must leave `SCR_EL3.HCE` set; `kexec -l` pings the stub and falls back to an EL1 hand-over otherwise.
 

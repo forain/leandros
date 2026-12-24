@@ -35,4 +35,4 @@ Code: `drivers/src/i2c/{bus,smbus,dev,stub}.rs` (pure logic, host tests in
   write, BLOCK_PROC_CALL, PEC, Host Notify/SMBALERT, `/proc/i2c-i801`.
 - Knobs: `i2c_i801.disable=1`, `i2c_i801.block=0`. `i2c_i801.poll` is accepted but moot.
 - `lapinv`'s SMBus probe is read-only now (WHO_AM_I only; the accelerometer is no longer powered on).
-- Tests: `/bin/i801test` (runtests suite `smbus801`) on QEMU q35; `RG_KCFG=smbusmod` / `--kconfig smbusmod` builds the module.
+- Tests: `/bin/i801test` (runtests suite `smbus801`) on QEMU q35; `fleet run --kcfg smbusmod` / `--kconfig smbusmod` builds the module.

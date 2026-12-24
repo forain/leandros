@@ -1001,6 +1001,42 @@ pub mod sderase {
     }
 }
 
+/// `sdhci.verify`: how two reads of the same sectors differ, and which one counts.
+pub mod sdverify {
+    /// Sectors that differ: the first, the last, how many, and by how many sectors the data is shifted (`got[i] == want[i + shift]` for all).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Diff { pub first: usize, pub last: usize, pub n: usize, pub shift: Option<isize> }
+
+    /// None: the same. Both are whole sectors and equally long.
+    pub fn diff(want: &[u8], got: &[u8]) -> Option<Diff> {
+        let total = want.len().min(got.len()) / 512;
+        let w = |i: usize| &want[i * 512..(i + 1) * 512];
+        let g = |i: usize| &got[i * 512..(i + 1) * 512];
+        let bad = || (0..total).filter(|&i| w(i) != g(i));
+        let (first, last, n) = (bad().next()?, bad().last()?, bad().count());
+        let shift = (0..total).filter(|&j| w(j) == g(first)).map(|j| j as isize - first as isize)
+            .find(|&d| bad().all(|i| i.checked_add_signed(d).is_some_and(|j| j < total && w(j) == g(i))));
+        Some(Diff { first, last, n, shift })
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Verdict { FirstWrong, SecondWrong, Unclear }
+
+    /// Two passes differ; which one does the third agree with?
+    pub fn verdict(first_is_third: bool, second_is_third: bool) -> Verdict {
+        match (first_is_third, second_is_third) {
+            (false, true) => Verdict::FirstWrong,
+            (true, false) => Verdict::SecondWrong,
+            _ => Verdict::Unclear,
+        }
+    }
+
+    /// Test aid: what the first wrong read on a Pi 5 looked like. The 8 sectors from `at` hold what belongs 4 sectors further on.
+    pub fn shift_as_seen(b: &mut [u8], at: usize) {
+        if b.len() >= (at + 12) * 512 { b.copy_within((at + 4) * 512..(at + 12) * 512, at * 512); }
+    }
+}
+
 /// Lock policy of the SD host controller mutex (`sdhci::HOST`), pure so the
 /// host tests can pin it.
 pub mod sdhost {
@@ -1156,6 +1192,28 @@ mod tests {
         assert!(g.overlaps(1_003_520 * 512, 1));
         assert!(g.overlaps(0, u64::MAX / 4));
         assert!(!g.overlaps(1_003_520 * 512 - 4096, 4096)); // p1 end / gap
+    }
+
+    #[test]
+    fn a_shifted_read_is_found_and_described() {
+        use sdverify::*;
+        extern crate alloc; // this file is also compiled alone, with std
+        use alloc::vec::Vec;
+        let good: Vec<u8> = (0..64 * 512u32).map(|k| (k / 512 * 37 + k % 251) as u8).collect();
+        assert_eq!(diff(&good, &good), None);
+        let mut b = good.clone();
+        shift_as_seen(&mut b, 20);
+        assert_eq!(diff(&good, &b), Some(Diff { first: 20, last: 27, n: 8, shift: Some(4) }));
+        // One wrong byte is no shift; two places with different distances neither.
+        let mut c = good.clone(); c[5 * 512 + 3] ^= 1;
+        assert_eq!(diff(&good, &c), Some(Diff { first: 5, last: 5, n: 1, shift: None }));
+        b.copy_within(50 * 512..51 * 512, 40 * 512);
+        assert_eq!(diff(&good, &b), Some(Diff { first: 20, last: 40, n: 9, shift: None }));
+        // Backwards, and equal sectors that offer a wrong distance first.
+        let mut z = good.clone(); z.copy_within(30 * 512..31 * 512, 0);
+        let mut d = z.clone(); d.copy_within(30 * 512..32 * 512, 33 * 512);
+        assert_eq!(diff(&z, &d).unwrap().shift, Some(-3));
+        assert_eq!((verdict(false, true), verdict(true, false), verdict(false, false)), (Verdict::FirstWrong, Verdict::SecondWrong, Verdict::Unclear));
     }
 
     #[test]

@@ -11,7 +11,9 @@
 //! sites") are skipped so the suite stays green and regresses only on new ones; the boot cmdline knobs
 //! `kfail.skip=case:N,case:sS`, `kfail.only=case[,case]`, `kfail.max=K`, `kfail.size=1` (size mode, opt-in) and `kfail.noknown=1` (discovery: no skips, no cap) apply.
 //! With `kalloc.kill=1` a site without an error path ends the attempt process instead of the boot (where that is safe): one
-//! boot then lists all of them (`KFAIL-KILLED <case> <N>`; the kernel log has the call path of each).
+//! boot then lists all of them (`KFAIL-KILLED <case> <N>`; the kernel log has the call path of each). An allocation made under a lock,
+//! where nobody can be ended, is not failed but listed (`KFAIL-LOCKED <case> <N>`, call path in the kernel log at `[kfail] under a lock`).
+//! That says only where such allocations are: one whose caller copes with a refusal is among them.
 
 use std::ffi::{c_char, c_void, CStr};
 use std::time::{Duration, Instant};
@@ -256,11 +258,15 @@ fn fired_total() -> Option<u64> {
     if v.len() == 9 { Some(v[4..].iter().sum()) } else { None }
 }
 
-/// Processes the kernel ended because an allocation without an error path failed (`kalloc.kill=1`).
-fn kalloc_kills() -> u64 {
+fn kmemstat(key: &str) -> u64 {
     std::fs::read_to_string("/proc/kmemstat").ok()
-        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("oom_kalloc_kills ").and_then(|v| v.trim().parse().ok()))).unwrap_or(0)
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix(key).and_then(|v| v.trim().parse().ok()))).unwrap_or(0)
 }
+
+/// Processes the kernel ended because an allocation without an error path failed (`kalloc.kill=1`).
+fn kalloc_kills() -> u64 { kmemstat("oom_kalloc_kills ") }
+/// Allocations under a lock that the kernel listed and served instead of failing them (`kalloc.kill=1`).
+fn kfail_locked() -> u64 { kmemstat("kfail_locked ") }
 
 /// Attempt body, in the forked child: arm `cmd`, run the action (or exec the leaf), disarm, report.
 fn attempt_child(act: Option<Action>, cmd: &[u8], wfd: i32, leaf: bool) -> ! {
@@ -352,7 +358,7 @@ pub fn run(only_arg: Option<&str>) -> u32 {
     let mut skip: Vec<String> = cmdline_val("kfail.skip").map(|s| s.split(',').map(|x| x.to_string()).collect()).unwrap_or_default();
     if !noknown { skip.extend(KNOWN.iter().map(|s| s.to_string())); }
     let mut skipped = 0u32; let mut ran = 0u32;
-    let mut killed = 0u32;
+    let (mut killed, mut locked) = (0u32, 0u32);
     let mut bad = 0u32; let mut attempts = 0u32; let mut errs = 0u32; let mut fired = 0u32;
     let mut cases: Vec<(&str, Option<Action>)> = CASES.iter().map(|(n, a)| (*n, Some(*a))).collect();
     cases.push(("exec", None));
@@ -375,7 +381,7 @@ pub fn run(only_arg: Option<&str>) -> u32 {
             use std::io::Write;
             let _ = std::io::stdout().flush();
             attempts += 1; case_tries += 1;
-            let (f0, k0) = (fired_total(), kalloc_kills());
+            let (f0, k0, l0) = (fired_total(), kalloc_kills(), kfail_locked());
             let out = run_attempt(act, &cmd, leaf);
             let hits = match (f0, fired_total()) { (Some(a), Some(b)) => b.saturating_sub(a), _ => 0 };
             match out {
@@ -384,6 +390,12 @@ pub fn run(only_arg: Option<&str>) -> u32 {
                     if nth && (left < 0 || reached != (hits == 1)) { println!("KFAIL-MISBEHAVE {key} rc={rc} lastleft={left} but {hits} injected"); bad += 1; continue; }
                     if nth { if left > 0 { idle += 1; } else { idle = 0; fired += 1; case_fired += 1; } }
                     if !reached { println!("KFAIL {key} rc={rc} not-reached"); continue; }
+                    if kfail_locked() > l0 {
+                        // It was served, so the call must do what it does without an injection.
+                        locked += 1;
+                        if rc == base { println!("KFAIL-LOCKED {key}"); } else { println!("KFAIL-MISBEHAVE {key} rc={rc} baseline={base} under a lock"); bad += 1; }
+                        continue;
+                    }
                     if rc < 0 { errs += 1; }
                     if KNOWN_RC.iter().any(|(k, r)| *k == key && *r == rc) { println!("KFAIL {key} rc={rc} known-errno"); }
                     else if acceptable(rc, base) { println!("KFAIL {key} rc={rc} ok"); }
@@ -401,7 +413,7 @@ pub fn run(only_arg: Option<&str>) -> u32 {
     if ran == 0 { println!("KFAIL-MISBEHAVE no corpus case selected"); bad += 1; }
     let _ = std::fs::write("/proc/sys/vm/kfail", "0\n"); // a killed attempt leaves the knob armed for its tgid
     let _ = (unsafe { unlink(FILE.as_ptr()) }, 0);
-    let m = format!("cases={ran} attempts={attempts} skipped_known={skipped} fired_nth={fired} errno_results={errs} killed={killed} misbehave={bad}");
+    let m = format!("cases={ran} attempts={attempts} skipped_known={skipped} fired_nth={fired} errno_results={errs} killed={killed} locked={locked} misbehave={bad}");
     if bad == 0 { println!("kfail: PASS {m}"); } else { println!("kfail: FAIL {m}"); }
     bad
 }

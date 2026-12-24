@@ -1614,29 +1614,51 @@ pub fn proc_link(p: &[u8]) -> bool {
     }
 }
 
+/// The contexts of each thread. A reader takes a reference under the lock and copies without it, and what a new one needs is
+/// allocated before the lock.
+struct Noted { parked: bool, c: Arc<CallCtx> }
+impl Noted {
+    fn copy(e: Option<(bool, Arc<CallCtx>)>) -> Option<CallCtx> { e.map(|(parked, c)| CallCtx { parked, ..(*c).clone() }) }
+    fn hold(&self) -> (bool, Arc<CallCtx>) { (self.parked, self.c.clone()) }
+}
+type CallCtxs = mm::hmap::HMap<Thread, Vec<Noted>, 32>;
+/// A thread id as the key within its shard, where the low bits of all are the same.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Thread(u32);
+impl mm::hmap::Key for Thread { fn bits(self) -> usize { self.0 as usize / CC_SHARDS } }
 /// Sharded by pid (a global lock + count was written by every path call of every thread in a mount namespace).
 #[repr(align(128))]
-struct CcShard { n: core::sync::atomic::AtomicUsize, m: Mutex<BTreeMap<u32, Vec<CallCtx>>> }
+struct CcShard { n: core::sync::atomic::AtomicUsize, m: Mutex<CallCtxs> }
 const CC_SHARDS: usize = 16;
-static CALLCTX: [CcShard; CC_SHARDS] = [const { CcShard { n: core::sync::atomic::AtomicUsize::new(0), m: Mutex::new(BTreeMap::new()) } }; CC_SHARDS];
+static CALLCTX: [CcShard; CC_SHARDS] = [const { CcShard { n: core::sync::atomic::AtomicUsize::new(0), m: Mutex::new(CallCtxs::new()) } }; CC_SHARDS];
 
 pub fn callctx_set(pid: u32, c: CallCtx) {
     let sh = &CALLCTX[pid as usize % CC_SHARDS];
-    let mut g = sh.m.lock();
-    let v = g.entry(pid).or_insert_with(Vec::new);
-    // Each lives as long as its buffer. None is dropped for another one: a path without its context would be a path of the
-    // backing tree.
-    v.retain(|o| o.ptr != c.ptr);
-    v.push(c);
-    sh.n.store(g.len(), Ordering::Release);
+    let (ptr, mut new) = (c.ptr, Some(Noted { parked: c.parked, c: Arc::new(c) }));
+    let mut spare = Vec::new();
+    loop {
+        let want = match sh.m.lock().get_mut(Thread(pid)) {
+            Some(v) => {
+                // Each lives as long as its buffer. None is dropped for another one: a path without its context would be a path
+                // of the backing tree.
+                v.retain(|o| o.c.ptr != ptr);
+                if fscore::room::fits(v, &mut spare, 1) { v.extend(new.take()); return; }
+                v.len() + 1
+            }
+            None => 0,
+        };
+        // Only this thread changes its entry.
+        if want != 0 { spare = Vec::with_capacity(want * 2); continue; } // bounded: the paths of one call
+        let n = mm::hmap::Node::new(Thread(pid), Vec::with_capacity(2)); // bounded: 2
+        let mut g = sh.m.lock();
+        g.insert(n);
+        sh.n.store(g.len(), Ordering::Release);
+    }
 }
 
 /// Give the context of `ptr` (a new one if there is none) the mount `m` of the link that led to the path.
 pub fn callctx_via(pid: u32, ptr: usize, m: crate::MntRec) {
-    {
-        let mut g = CALLCTX[pid as usize % CC_SHARDS].m.lock();
-        if let Some(c) = g.get_mut(&pid).and_then(|v| v.iter_mut().find(|c| c.ptr == ptr)) { c.via = Some(m); return; }
-    }
+    if let Some(c) = callctx_get(pid, ptr) { return callctx_set(pid, CallCtx { via: Some(m), ..c }); }
     callctx_set(pid, CallCtx { ptr, ns_path: Vec::new(), mnt_id: 0, hidden_flags: Some(0), ns: None, via: Some(m), out: None, parked: false });
 }
 
@@ -1646,7 +1668,7 @@ pub fn callctx_exit(pid: u32) {
     crate::walks::exit(pid);
     let sh = &CALLCTX[pid as usize % CC_SHARDS];
     if sh.n.load(Ordering::Acquire) == 0 { return; }
-    let old = { let mut g = sh.m.lock(); let old = g.remove(&pid); sh.n.store(g.len(), Ordering::Release); old };
+    let old = { let mut g = sh.m.lock(); let old = g.take(Thread(pid)); sh.n.store(g.len(), Ordering::Release); old };
     drop(old);
 }
 
@@ -1654,9 +1676,9 @@ pub fn callctx_clear(pid: u32, ptr: usize) {
     let sh = &CALLCTX[pid as usize % CC_SHARDS];
     if sh.n.load(Ordering::Acquire) == 0 { return; } // nothing registered (see `callctx_get`)
     let mut g = sh.m.lock();
-    if let Some(v) = g.get_mut(&pid) {
-        v.retain(|c| c.ptr != ptr);
-        if v.is_empty() { g.remove(&pid); }
+    if let Some(v) = g.get_mut(Thread(pid)) {
+        v.retain(|o| o.c.ptr != ptr);
+        if v.is_empty() { g.remove(Thread(pid)); }
     }
     sh.n.store(g.len(), Ordering::Release);
 }
@@ -1670,13 +1692,14 @@ pub fn callctx_of_path(pid: u32, p: &[u8]) -> Option<CallCtx> {
     if sh.n.load(Ordering::Acquire) == 0 { return None; }
     // A noted buffer is NUL-terminated and lives as long as its note, both of this thread.
     let is = |ptr: usize| ptr >= 4096 && p.iter().chain(&[0]).enumerate().all(|(i, &b)| unsafe { *((ptr + i) as *const u8) } == b);
-    sh.m.lock().get(&pid).and_then(|v| v.iter().rev().find(|c| is(c.ptr)).cloned())
+    let e = sh.m.lock().get(Thread(pid)).and_then(|v| v.iter().rev().find(|o| is(o.c.ptr)).map(Noted::hold));
+    Noted::copy(e)
 }
 /// Does a path of `pid`'s call lie in an alias mount of namespace 0?
 pub fn callctx_in_alias(pid: u32) -> bool {
     let sh = &CALLCTX[pid as usize % CC_SHARDS];
     if sh.n.load(Ordering::Acquire) == 0 { return false; }
-    let ids = sh.m.lock().get(&pid).map_or([0; 4], |v| { let mut a = [0; 4]; for (o, c) in a.iter_mut().zip(v) { if c.hidden_flags.is_some() { *o = c.mnt_id; } } a });
+    let ids = sh.m.lock().get(Thread(pid)).map_or([0; 4], |v| { let mut a = [0; 4]; for (o, n) in a.iter_mut().zip(v) { if n.c.hidden_flags.is_some() { *o = n.c.mnt_id; } } a });
     ids.iter().any(|&i| ns0::is_alias(i))
 }
 
@@ -1686,14 +1709,15 @@ pub fn callctx_moves(ptr: usize) -> NsId {
     let sh = &CALLCTX[pid as usize % CC_SHARDS];
     if sh.n.load(Ordering::Acquire) == 0 { return own; }
     let far = |c: &CallCtx| c.out.is_some() || c.ns.map_or(false, |n| n != own);
-    if sh.m.lock().get(&pid).map_or(false, |v| v.iter().any(|c| c.ptr == ptr && far(c))) { moves::ANY } else { own }
+    if sh.m.lock().get(Thread(pid)).map_or(false, |v| v.iter().any(|o| o.c.ptr == ptr && far(&o.c))) { moves::ANY } else { own }
 }
 
 pub fn callctx_get(pid: u32, ptr: usize) -> Option<CallCtx> {
     let sh = &CALLCTX[pid as usize % CC_SHARDS];
     // Entries are set by the VFS on this pid's own thread before the walk, so a zero count is exact.
     if sh.n.load(Ordering::Acquire) == 0 { return None; }
-    sh.m.lock().get(&pid).and_then(|v| v.iter().find(|c| c.ptr == ptr).cloned())
+    let e = sh.m.lock().get(Thread(pid)).and_then(|v| v.iter().find(|o| o.c.ptr == ptr).map(Noted::hold));
+    Noted::copy(e)
 }
 
 // ── Kernel selftest (reachable as /proc/mntselftest) ────────────────────────
@@ -2791,4 +2815,16 @@ fn each_of<T>(tab: &Mutex<Vec<T>>, id: fn(&T) -> u32, get: for<'a> fn(&'a T) -> 
     true
 }
 
+}
+
+#[cfg(test)]
+mod tests {
+    /// The threads of one shard differ in the bits that choose the chain.
+    #[test]
+    fn callctx_chains() {
+        use mm::hmap::Key;
+        let mut n = [0; 32];
+        for pid in (1003..4000).step_by(super::CC_SHARDS) { n[super::Thread(pid).bits() % 32] += 1; }
+        assert!(n.iter().all(|&n| n > 0 && n < 10), "{n:?}");
+    }
 }

@@ -15,7 +15,7 @@
 # cycle) from LeandrOS returns to Linux. This script never runs
 # `bootctl set-default` or `bootctl set-timeout`, and never edits loader.conf.
 # It refuses when the entry is not installed (see desk-boot-entry.sh check).
-# A bare-metal window stops the whole farm: use orch/box/amdwindow.sh start.
+# A bare-metal window stops this machine's share of the farm: drain it first (fleet drain).
 
 set -euo pipefail
 

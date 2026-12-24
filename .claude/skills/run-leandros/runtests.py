@@ -77,7 +77,7 @@ Options:
                              kvmx86   kvmtest all on x86_64 (CONFIG_KVM=y, AMD SVM: nested `-cpu host,+svm` or TCG `-cpu max`; own VMM, userspace irqchip)
                              kvmx86opt the same with kvm.irqchip, kvm.tsc_scaling, kvm.smm and kvm.large_pages on; what cannot be tested fails (AMD host only)
                              kvmgate  meta: kvm + kvmv2 + kvmmte + kvmvhe, each in its own runtests process (they set process-wide env), up to
-                                      --shards at once; needs a CONFIG_KVM=y build (farm: RG_KCFG=kvm regress3.sh <ref> aarch64)
+                                      --shards at once; needs a CONFIG_KVM=y build (farm: fleet run <sha> --kcfg kvm)
                              kexecsteal host:kexecstealtest.py alone (x86_64 KVM: pv steal/kvmclock records disarmed across a 3-hop kexec chain)
                              kexectryboot host:kexectrybootest.py alone (a kexec'd kernel ignores an inherited leandros.tryboot=1; --reuse-cmdline drops it)
                              kexecacpi host:kexecacpitest.py alone (x86_64: ACPI tables in Reserved RAM > 2 GiB after kexec, own boot)
@@ -100,6 +100,8 @@ Options:
                              tlback   host:tlbacktest.py alone (ktest=tlback: the TLB-flush ack runs with IRQs masked; opt-in)
                              kstackrace host:kstackracetest.py alone (ktest=kstackrace: concurrent kstack allocs into fresh 2 MiB regions; opt-in)
                              stackoverflow host:stackoverflowtest.py alone (ktest=stackoverflow: deliberate overflow must print the guard report; opt-in)
+                             ktestwq  host:workqueuetest.py and, on x86_64, host:msrcalltest.py (ktest=workqueue, ktest=msrcall, a boot each; by hand)
+                             epollracerep twenty times /bin/epolltest race in one boot (by hand)
                              kmodkapi host:kmodkapitest.py alone (kernel ktest=kmodkapi module-API self test)
                              instsetup host:instsetuptest.py alone (installer-setup-test.sh on nvme: --user/--timezone/--keymap/--lock-root install, opt-in, slow)
                              rawwrite host:rawwritetest.py alone (raw block-node write MB/s floors, aligned + unaligned head/tail, extra virtio-blk + NVMe disk, data exact)
@@ -1325,7 +1327,7 @@ SUITES = {
     "fusemod": ["host:fusemodtest.py"],
     # lane ovlmod: overlay as a loadable module (private OVERLAY_FS=m variant): autoload on mount, copy-up through the module, EBUSY, ovltest, reload x3, race, blacklist.
     "ovlmod": ["host:ovlmodtest.py"],
-    # lane fp-usbfs: /dev/bus/usb (USB_DEVIO=m, RG_KCFG=usbfsmod): storage/kbd via URBs, unplug, module reload.
+    # lane fp-usbfs: /dev/bus/usb (USB_DEVIO=m, fleet run --kcfg usbfsmod): storage/kbd via URBs, unplug, module reload.
     "usbfs": ["host:usbfstest.py --only storage,kbd,module,unplug", "host:usbfstest.py --only altset"],  # altset by itself: a skip of its own where QEMU has no usb-redir
     # lane mtup: MT7921 op-mode bring-up against the in-kernel mock (private CONFIG_MT7921=m variant, mt7921.sim=1): /proc/net/wifi line, clean shutdown, re-probe.
     "mt7921sim": ["host:mt7921simtest.py"],
@@ -1392,8 +1394,8 @@ SUITES = {
     "mntgrow": ["/bin/oomtest mntgrow user", "/bin/oomtest mntgrow ns", "/bin/oomtest mntgrow host", "/bin/oomtest mntgrow perm", "/bin/oomtest mntgrow mid", "/bin/oomtest mntgrow caches", "/bin/oomtest mntgrow race", "/bin/oomtest mntgrow names", "/bin/oomtest mntgrow f2fs"],  # lane mountgrow: mount tables and fanotify permission events grow without a block above 32 KiB or give ENOMEM / EPERM (kmem.failinj=1, set below); also in regress
     "shares": ["/bin/oomtest shares offsets", "/bin/oomtest shares pipes", "/bin/oomtest shares ptys", "/bin/oomtest shares ports", "/bin/oomtest shares epoll", "/bin/oomtest shares locks",
                "/bin/oomtest shares socks", "/bin/oomtest shares tmpfs"],  # tables of all users: one user takes its share, others still get places
-    "procbench": ["/bin/oomtest procbench"],  # lane procbuf A/B microbench: ns per read of stat, maps, smaps; timing only (perfhost.sh)
-    "openbench": ["/bin/oomtest openbench"],  # lane xfsnofail A/B microbench: open+close, fstat, stat from 1 process and from one per CPU; timing only (perfhost.sh)
+    "procbench": ["/bin/oomtest procbench"],  # lane procbuf A/B microbench: ns per read of stat, maps, smaps; timing only (fleet perf)
+    "openbench": ["/bin/oomtest openbench"],  # lane xfsnofail A/B microbench: open+close, fstat, stat from 1 process and from one per CPU; timing only (fleet perf)
     "kallocab": ["/bin/oomtest abench"],  # lane kallocpol A/B microbench (pipe/epoll create+close, fork, fork+exec); timing: run it with `fleet perf`
     "kallocsmoke": ["/bin/forktest", "/bin/exectest", "/bin/pipebw", "/bin/epolltest", "/bin/mqtest"],  # lane kallocpol: fork/exec, pipe, epoll, mq without the whole regress
     "oomkfail": ["/bin/oomtest kfail"],   # kernel-heap fault injection over a syscall corpus (kmem.failinj=1, set below)
@@ -1532,6 +1534,10 @@ SUITES = {
     "irqctx": ["host:irqctxtest.py"],  # ktest=irqctx: sleep-context checks, the OOM pick and nofail scopes. Also in regress.
     # lane testflakes: the short boot self-tests many times over, for a verdict or a login prompt that gets lost now and then. Opt-in.
     "ktestrep": ["host:ksynctest.py", "host:pinmemtest.py", "host:kvalowtest.py", "host:blkbatchtest.py"] * 8,
+    # An epoll wait that loses a wakeup now and then, twenty times in one boot; also with --cmdline 'sched.killunwind=1 lockdep=1'. By hand.
+    "epollracerep": ["/bin/epolltest race"] * 20,
+    # The kernel's own tests of work queues and of the cross-CPU MSR call, a boot each. By hand.
+    "ktestwq": ["host:workqueuetest.py", "host:msrcalltest.py"],
     # lane testflakes2: conloss_atomic and the split lines, for damage that shows only now and then. Opt-in.
     "futexrep": ["/bin/futextest"] * 10,
     # Wake latency ten times on a machine that does nothing else (FleetCI runs this command alone): `--machine mac`.
@@ -1778,7 +1784,7 @@ HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvm
                   "hostcratetest.py": "x86_64",  # it tests the host build: once is enough, and Linux has mkfs.exfat, xfs_db, ...
                   # its 60 GiB fixture is only on the x86_64 desktop
                   "dbreinstalltest.py": "x86_64",
-                  "suitex86.py": "x86_64", "suitea64.py": "aarch64",
+                  "suitex86.py": "x86_64", "suitea64.py": "aarch64", "msrcalltest.py": "x86_64",
                   "batlowtest.py": "x86_64",  # the fake battery is one of ACPI
                   "s3gstest.py": "x86_64", "tlbacktest.py": "x86_64", "kexecdmitest.py": "x86_64",
                   # It builds, under strace. The machine that builds aarch64 is a Mac, which has none; by hand on Linux it takes the
@@ -1792,7 +1798,7 @@ HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvm
 # Host scripts that drive a GPU session and refuse software rendering: they cannot run on a QEMU
 # without virgl + egl-headless (the Pi 5 KVM host's /opt/qemu).
 # Skips exist only for the Pi 5 KVM runner (an aarch64 host), and only for HOST_NEEDS_GL and HOST_NEEDS_GICV3.
-# (HOST_NEEDS_QEMU below: also on a Mac.) On any other
+# (HOST_NEEDS_QEMU below: also on a Mac; the full fastbuildtest: on a machine without what an image build needs.) On any other
 # host (the x86_64 desktop) a suite that cannot run is a failure, never a skip.
 SKIP_ALLOWED = platform.machine() == "aarch64"
 EXCLUSIVE_HOST = {"listentagtest.py", "uartgaptest.py", "usbisochtest.py"}
@@ -2095,6 +2101,9 @@ def host_run(c, timeout, arch=None, scale=1.0):
                 out += f"\nFAIL {script}: skipped, but the QEMU of an x86_64 host has to have {HOST_NEEDS_QEMU[c]}\n"
             else:
                 st = "skip"
+        # A full image build needs checkouts and files that only a build machine has.
+        if c == "host:fastbuildtest.py --full" and r.returncode == 0 and re.search(r"^fastbuildtest: SKIP \(", out, re.M):
+            st = "skip"
         # A podman suite with no OCI image in the build (no LEANDROS_IMAGE_ARCHIVE) is a
         # visible skip on every arch, never a silent 4 s "ok" that proves nothing.
         if r.returncode == 0 and re.search(r"^pod\w*: SKIP no alpine image", out, re.M):
@@ -2820,7 +2829,7 @@ def filter_cmds(cmds, only_f=None, skip_f=None):
 
 class FootTap:
     """stdout filter for a part of a split run: passes every line through, but takes the 'boots failed: a/b; overall: X'
-    footers out (the caller prints ONE combined footer: regress3.sh, batchq.sh and mergertlog.sh read just one)."""
+    footers out (the caller prints ONE combined footer: its readers expect just one)."""
     RE = re.compile(r"boots failed: (\d+)/(\d+); overall: (\w+)$")
 
     def __init__(self, f):
@@ -2941,6 +2950,8 @@ BY_HAND = {
     "oomkfrag": "the worker is often killed before it is done; no verdict to rely on",
     "oomkfragrep": "ten times oomkfrag",
     "smpwakerep": "ten times /bin/smpwaketest, which is in regress; for a machine that is late now and then",
+    "epollracerep": "twenty times /bin/epolltest race, which is in regress; for a wakeup that is lost now and then",
+    "ktestwq": "two boots for the kernel's work queues and the cross-CPU MSR call; run it after a change to one of them",
     "oomkfailkill": "a search for sites without an error path, not a gate",
     "vmnethealth": "a Mac with socket_vmnet; while it runs no other guest there has a network",
     "kexecel2": "needs a build with BUILD_KVM_SIBLING=1",
@@ -3041,7 +3052,7 @@ def main(argv, _claimed=False):
     if suites == ["kvmgate"]:
         if not kernel_has(arch, "KVM"):
             print("=== kvmgate kconfig preflight: RC=1 [fail, 0.0s] fails=1 kernel built without CONFIG_KVM=y "
-                  "(farm: RG_KCFG=kvm regress3.sh; local: build-all.sh --kconfig kvm)")
+                  "(farm: fleet run <sha> --kcfg kvm; local: build-all.sh --kconfig kvm)")
             print("boots failed: 0/0; overall: FAIL")
             return 1
         return run_meta(arch, tag, KVMGATE, max(shards, 1))
@@ -3076,16 +3087,16 @@ def main(argv, _claimed=False):
             print("SKIP kvmx86/kvmqemux86: x86_64 only")
             return 0
         os.environ["LEANDROS_X86_SVM"] = "1"  # driver.py: -cpu host,+svm (nested under KVM; TCG max has SVM)
-        if kernel_cfg(arch, "KVM") not in ("y", "m"):  # =m: the loadable kvm module (RG_KCFG=kvmmod)
+        if kernel_cfg(arch, "KVM") not in ("y", "m"):  # =m: the loadable kvm module (fleet run --kcfg kvmmod)
             print("=== kconfig preflight: RC=1 [fail, 0.0s] fails=1 ['kvmx86'] need CONFIG_KVM=y "
-                  "(target/kconfig-x86_64/.config lacks it; farm: RG_KCFG=kvm regress3.sh <ref> x86_64 --suite kvmx86; local: build-all.sh --kconfig kvm)")
+                  "(target/kconfig-x86_64/.config lacks it; farm: fleet run <sha> --kcfg kvm --suite kvmx86; local: build-all.sh --kconfig kvm)")
             print("boots failed: 0/0; overall: FAIL")
             return 1
     if arch == "aarch64" and KVM_KERNEL_SUITES & set(suites) and kernel_cfg(arch, "KVM") not in ("y", "m"):
         _fl = driver._accel_flags(arch, mode)
         if "-accel" in _fl and _fl[_fl.index("-accel") + 1].startswith("tcg"):
             print(f"=== kconfig preflight: RC=1 [fail, 0.0s] fails=1 {sorted(KVM_KERNEL_SUITES & set(suites))} need CONFIG_KVM=y "
-                  "(target/kconfig-aarch64/.config lacks it; farm: RG_KCFG=kvm regress3.sh; local: build-all.sh --kconfig kvm)")
+                  "(target/kconfig-aarch64/.config lacks it; farm: fleet run <sha> --kcfg kvm; local: build-all.sh --kconfig kvm)")
             print("boots failed: 0/0; overall: FAIL")
             return 1
     if "el2boot" in suites:

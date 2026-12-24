@@ -5,6 +5,7 @@
 //! this one filters by the writer's **tgid**. Commands written to the file:
 //!
 //! * `0` disarm;  `nth N` (or a bare `N`): the N-th following heap allocation of the writer's tgid fails, once
+//!   (with `kalloc.kill=1` one made under a lock is listed in the kernel log and served, see [`set_locked_hook`])
 //! * `size S [K]`: every heap allocation of at least S bytes from that tgid fails (simulated fragmentation), after the first K of
 //!   them (memory that runs out in the middle of a call)
 //! * `order K`: every kernel-class buddy allocation of order >= K from that tgid fails
@@ -121,6 +122,25 @@ pub fn fail_scatter() -> bool {
     SCATTER_LEFT.load(Relaxed) != 0 && SCATTER_LEFT.fetch_update(Relaxed, Relaxed, |l| l.checked_sub(1)) == Ok(1)
 }
 
+static LOCKED_HOOK: AtomicUsize = AtomicUsize::new(0);
+static LOCKED: AtomicUsize = AtomicUsize::new(0);
+/// With `kalloc.kill=1`: the kernel registers a function that says whether the running task is at a place where it could not be
+/// ended, and then logs the call path (must not allocate, block or take the console's lock). The allocation that `nth` picked
+/// there is served, so one boot lists all such places instead of stopping at the first.
+pub fn set_locked_hook(f: fn(usize) -> bool) { LOCKED_HOOK.store(f as usize, core::sync::atomic::Ordering::Release); }
+/// Allocations picked by `nth` that were listed and served (since boot).
+pub fn locked() -> usize { LOCKED.load(Relaxed) }
+#[cold]
+fn spared(size: usize) -> bool {
+    let p = LOCKED_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if p == 0 { return false; }
+    // SAFETY: only `set_locked_hook` stores here.
+    let f: fn(usize) -> bool = unsafe { core::mem::transmute(p) };
+    let r = f(size);
+    if r { LOCKED.fetch_add(1, Relaxed); }
+    r
+}
+
 /// Should this kernel-class buddy allocation of `order` fail now?
 #[inline(always)]
 pub fn fail_order(order: usize) -> bool { ARMED.load(Relaxed) && hit(0, order) }
@@ -178,6 +198,7 @@ fn hit(size: usize, order: usize) -> bool {
     if go {
         if m == 0 { ARMED.store(false, Relaxed); }
         note(size, order);
+        if m == 0 && spared(size) { return false; }
     }
     go
 }
@@ -521,4 +542,28 @@ pub fn status() -> [usize; 4 + NF] {
     s[3] = LASTLEFT.load(Relaxed);
     for i in 0..NF { s[4 + i] = FIRED[i].load(Relaxed); }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The kernel's console, which a failed allocation is written to.
+    #[unsafe(no_mangle)]
+    extern "C" fn serial_write_byte_direct(_b: u8) {}
+
+    /// `nth` fails the allocation it picked, and with a hook that says "under a lock" lists it once and serves it.
+    #[test]
+    fn a_place_under_a_lock_is_listed_and_served() {
+        set_tgid_hook(|| 7);
+        let try3 = || { inject(7, b"nth 2").unwrap(); [hit(12, usize::MAX), hit(12, usize::MAX), hit(12, usize::MAX)] };
+        let fired = || FIRED.iter().map(|f| f.load(Relaxed)).sum::<usize>();
+        assert_eq!((try3(), fired(), locked()), ([false, true, false], 1, 0));
+        set_locked_hook(|size| size == 12);
+        assert_eq!((try3(), fired(), locked()), ([false; 3], 2, 1));
+        set_locked_hook(|_| false);
+        assert_eq!((try3(), fired(), locked()), ([false, true, false], 3, 1));
+        inject(7, b"0").unwrap();
+        assert_eq!(status()[3], 0); // it was reached
+    }
 }

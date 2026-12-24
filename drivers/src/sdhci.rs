@@ -452,7 +452,7 @@ pub fn proc_text() -> Option<alloc::string::String> {
             None => alloc::string::String::from("controller-wide"),
         }
     } else { alloc::string::String::from("none") };
-    Some(alloc::format!("state={} reason={} card={} grant_range={} writes_issued={} writes_refused={} irq={} irq_waits={} irqs={} irq_timeouts={} irq_misses={} irq_misses_total={} timeout_wait_max_us={} park_us={} sleeps={} sleep_us={} spin_hits={} wake_lat_us={},{} atomic_polls={} ph_spans={} ph_copy_us={} ph_setup_us={} ph_cmd_us={} ph_wait_us={} ph_spin_us={} ph_irq_us={}\n", st,
+    Some(alloc::format!("state={} reason={} card={} grant_range={} writes_issued={} writes_refused={} irq={} irq_waits={} irqs={} irq_timeouts={} irq_misses={} irq_misses_total={} timeout_wait_max_us={} park_us={} sleeps={} sleep_us={} spin_hits={} wake_lat_us={},{} atomic_polls={} ph_spans={} ph_copy_us={} ph_setup_us={} ph_cmd_us={} ph_wait_us={} ph_spin_us={} ph_irq_us={} verify={} verify_spans={} verify_bad={} verify_skipped={}\n", st,
         crate::rpi_misc_logic::sdgrant::reason_str(SD_REASON.load(Ordering::Relaxed)), card, range,
         SD_WR_ISSUED.load(Ordering::Relaxed), SD_WR_REFUSED.load(Ordering::Relaxed),
         if IRQ_DEAD.load(Ordering::Relaxed) { "dead" } else if IRQ_ARMED.load(Ordering::Relaxed) && IRQ_ON.load(Ordering::Relaxed) { "on" } else { "off" },
@@ -463,7 +463,9 @@ pub fn proc_text() -> Option<alloc::string::String> {
         SD_WAKE_MAX_NS.load(Ordering::Relaxed) / 1000, SD_ATOMIC_POLLS.load(Ordering::Relaxed),
         PH_SPANS.load(Ordering::Relaxed), PH_COPY_NS.load(Ordering::Relaxed) / 1000, PH_SETUP_NS.load(Ordering::Relaxed) / 1000,
         PH_CMD_NS.load(Ordering::Relaxed) / 1000, PH_WAIT_NS.load(Ordering::Relaxed) / 1000, PH_SPIN_NS.load(Ordering::Relaxed) / 1000,
-        PH_IRQ_NS.load(Ordering::Relaxed) / 1000))
+        PH_IRQ_NS.load(Ordering::Relaxed) / 1000,
+        if VERIFY_BUF.load(Ordering::Relaxed) != 0 { "on" } else { "off" }, VERIFY_SPANS.load(Ordering::Relaxed),
+        VERIFY_BAD.load(Ordering::Relaxed), VERIFY_SKIPPED.load(Ordering::Relaxed)))
 }
 
 static SDTEST_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -503,6 +505,9 @@ pub fn configure_opt(cmdline_in: Option<&str>) {
             "sdhci.uhs=0" => UHS_ON.store(false, Ordering::Relaxed),
             "sdhci.rw=0" => RW_ON.store(false, Ordering::Relaxed),
             "sdhci.rw=1" => RW_ON.store(true, Ordering::Relaxed),
+            "sdhci.verify=1" => VERIFY.store(1, Ordering::Relaxed),
+            "sdhci.verify=inject" => VERIFY.store(2, Ordering::Relaxed),
+            "sdhci.verify=0" => VERIFY.store(0, Ordering::Relaxed),
             "sdhci.discard=1" => DISCARD_ASKED.store(true, Ordering::Relaxed),
             "sdhci.discard=0" => DISCARD_ASKED.store(false, Ordering::Relaxed),
             "sdhci.expose=ro" => EXPOSE_RO.store(true, Ordering::Relaxed),
@@ -527,7 +532,7 @@ const MULTI_FALLBACK_LIMIT: u32 = 3;
 //
 // BCM2712 `mmc@fff000` sits under a `dma-ranges` that is the identity map
 // (bus address == physical), so descriptors carry physical addresses as is.
-// Data is staged through one 64 KiB bounce buffer allocated below 4 GiB at
+// Data is staged through one 512 KiB bounce buffer allocated below 4 GiB at
 // init (`sdhci.dma=0` opts out, falling back to the PIO multi-block path):
 // callers hand us arbitrary kernel buffers that need not be physically
 // contiguous or DMA-reachable. The copy costs far less than the PIO it
@@ -557,6 +562,29 @@ static DMA_BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool
 static DMA_FAILS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static BOUNCE_PHYS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static TABLE_PHYS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// `sdhci.verify=1`: every multi-block read and write is read again and compared (twice the I/O; a search aid, off by default).
+/// `=inject` also shifts the first read of 16 sectors or more, to show that the check finds it. 0 off, 1 on, 2 on and to inject.
+static VERIFY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// Room for three spans of `BOUNCE_BYTES`, used under `HOST`; 0: no check.
+static VERIFY_BUF: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static VERIFY_SPANS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static VERIFY_BAD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The second read ended with an error: not compared.
+static VERIFY_SKIPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// With `sdhci.verify`: get the memory and say so. From then on requests are checked.
+fn verify_arm() {
+    if VERIFY.load(Ordering::Relaxed) == 0 || VERIFY_BUF.load(Ordering::Relaxed) != 0 { return; }
+    let mut v = alloc::vec::Vec::<u8>::new();
+    if v.try_reserve_exact(3 * BOUNCE_BYTES).is_err() {
+        crate::kenv::pci::serial_debug("[sdhci] verify: no memory, requests are NOT checked\n");
+        return;
+    }
+    v.resize(3 * BOUNCE_BYTES, 0);
+    VERIFY_BUF.store(v.leak().as_mut_ptr() as usize, Ordering::Release);
+    crate::kenv::pci::serial_debug("[sdhci] verify: every multi-block request is read again and compared (sdhci.verify=1)\n");
+}
 
 /// Allocate the bounce buffer and descriptor page below 4 GiB. False = no DMA.
 /// Largest span (4 KiB blocks) one `HOST` hold may issue.
@@ -653,7 +681,7 @@ impl SdhciDevice {
 
     /// Multi-block span: ADMA2 when available, PIO otherwise or when the DMA
     /// attempt fails (controller reset first, so the PIO retry starts clean).
-    unsafe fn do_io_multi(&self, is_write: bool, sector: u64, count: usize, buf: *mut u8) -> bool {
+    unsafe fn do_io_multi_once(&self, is_write: bool, sector: u64, count: usize, buf: *mut u8) -> bool {
         if DMA_ON.load(Ordering::Relaxed) && DMA_READY.load(Ordering::Acquire)
             && count * SECTOR_SIZE <= BOUNCE_BYTES
             && !DMA_BUSY.swap(true, Ordering::SeqCst)
@@ -674,6 +702,65 @@ impl SdhciDevice {
             }
         }
         self.do_io_multi_pio(is_write, sector, count, buf)
+    }
+
+    /// [`Self::do_io_multi_once`], checked with `sdhci.verify=1`. False: the caller does the span again, sector by sector.
+    unsafe fn do_io_multi(&self, is_write: bool, sector: u64, count: usize, buf: *mut u8) -> bool {
+        let room = VERIFY_BUF.load(Ordering::Acquire);
+        let len = count * SECTOR_SIZE;
+        if room == 0 || len > BOUNCE_BYTES { return self.do_io_multi_once(is_write, sector, count, buf); }
+        // The caller holds the controller, so the memory is used by one request at a time.
+        let part = |i: usize| core::slice::from_raw_parts_mut((room + i * BOUNCE_BYTES) as *mut u8, len);
+        let (want, again, third) = (part(0), part(1), part(2));
+        // A page that is written may change meanwhile (a shared mapping): the copy is what goes to the card.
+        if is_write { core::ptr::copy_nonoverlapping(buf as *const u8, want.as_mut_ptr(), len); }
+        if !self.do_io_multi_once(is_write, sector, count, if is_write { want.as_mut_ptr() } else { buf }) { return false; }
+        if !is_write {
+            if count >= 16 && VERIFY.compare_exchange(2, 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                crate::rpi_misc_logic::sdverify::shift_as_seen(core::slice::from_raw_parts_mut(buf, len), 4);
+            }
+            core::ptr::copy_nonoverlapping(buf as *const u8, want.as_mut_ptr(), len);
+        }
+        self.verify(is_write, sector, count, want, again, third, buf)
+    }
+
+    /// `want`: what was read, or what was to be written. Read it again and compare; when that differs, a read without DMA decides. A wrong
+    /// read is put right in `buf`; false after a write that is wrong on the card, and when no two passes agree.
+    unsafe fn verify(&self, is_write: bool, sector: u64, count: usize, want: &mut [u8], again: &mut [u8], third: &mut [u8], buf: *mut u8) -> bool {
+        use crate::rpi_misc_logic::sdverify::{diff, verdict, Verdict};
+        let log = crate::kenv::pci::serial_debug;
+        if !self.do_io_multi_once(false, sector, count, again.as_mut_ptr()) {
+            self.abort_multi();
+            VERIFY_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        VERIFY_SPANS.fetch_add(1, Ordering::Relaxed);
+        if want == again { return true; }
+        let bad = VERIFY_BAD.fetch_add(1, Ordering::Relaxed) + 1;
+        let (left, adma, caps) = (self.r16(REG_BLOCK_COUNT), self.r32(REG_ADMA_ADDR), self.r32(REG_CAPABILITIES));
+        let read = self.do_io_multi_pio(false, sector, count, third.as_mut_ptr());
+        if !read { self.abort_multi(); }
+        let v = if read { verdict(want == third, again == third) } else { Verdict::Unclear };
+        if bad <= 32 {
+            // Seen from the pass that is right, as far as that is known.
+            let d = if v == Verdict::SecondWrong { diff(want, again) } else { diff(again, want) };
+            log(&alloc::format!("[sdhci] verify: {} of {} sectors from {} (dma={}, since the last tuning {} ms): {}; {:?}\n",
+                if is_write { "write" } else { "read" }, count, sector, DMA_ON.load(Ordering::Relaxed) as u8,
+                crate::kdiag::now_ns().saturating_sub(UHS_LAST_TUNE_NS.load(Ordering::Relaxed)) / 1_000_000,
+                match (v, is_write) {
+                    (Verdict::FirstWrong, false) => "the FIRST read was WRONG, put right",
+                    (Verdict::FirstWrong, true) => "WRITTEN WRONG, is written again",
+                    (Verdict::SecondWrong, _) => "only the check read was wrong",
+                    (Verdict::Unclear, _) => "no two passes agree, is done again",
+                }, d));
+            log(&alloc::format!("[sdhci] verify: after the check read: blocks left {}, ADMA address {:#x} (table {:#x}), capabilities {:#x}\n",
+                left, adma, TABLE_PHYS.load(Ordering::Relaxed), caps));
+        }
+        match v {
+            Verdict::SecondWrong => true,
+            Verdict::FirstWrong if !is_write => { core::ptr::copy_nonoverlapping(third.as_ptr(), buf, want.len()); true }
+            _ => false,
+        }
     }
 
     /// Probe-time proof, read-only: the first 16 sectors through ADMA2 must be
@@ -3048,6 +3135,7 @@ pub fn init() {
             crate::kenv::pci::serial_debug("[sdhci] DMA: ");
             crate::kenv::pci::serial_debug(dma_state);
             crate::kenv::pci::serial_debug(" (sdhci.dma=0 opts out)\n");
+            verify_arm();
             irq_arm();
             crate::kenv::dma_quiesce_register("sdhci", kexec_shutdown);
             dbg(b']');

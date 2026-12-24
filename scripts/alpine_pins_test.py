@@ -520,6 +520,26 @@ class Generated(Base):
             alpinepkgs.generated_entries("x86_64")
         g.assert_called_once_with("x86_64")
 
+    def test_fetch_unpacks_it(self):
+        """The packer finds the tree complete and writes nothing beside its image."""
+        import alpinepkgs
+        with tarfile.open(self.tar, "w") as t:
+            ti = tarfile.TarInfo("usr/share/f")
+            ti.size = 5
+            t.addfile(ti, io.BytesIO(b"hello"))
+        sha = lk.sha256_file(self.tar)
+        with unittest.mock.patch.object(alpinepkgs.lk, "read_lock", lambda arch: ({}, [], sha)), \
+             unittest.mock.patch.object(alpinepkgs.lk, "generated_tar", lambda arch: self.tar), \
+             unittest.mock.patch.object(alpinepkgs.lk, "adir", lambda arch: self.td.name), \
+             unittest.mock.patch.object(lk, "private_files", lambda arch: None):
+            lk.main(["alpine-lock.py", "fetch", "x86_64"])
+            done = os.path.join(self.td.name, "x", "gen-" + sha, ".done")
+            before = os.stat(done).st_ctime_ns
+            with unittest.mock.patch.object(alpinepkgs.tarfile.TarFile, "extractall", side_effect=AssertionError("unpacked by the packer")):
+                entries = alpinepkgs.generated_entries("x86_64")[0]
+            self.assertEqual(before, os.stat(done).st_ctime_ns)
+            self.assertIn("/usr/share/f", str(entries))
+
     def test_unremovable_rest_is_no_failure(self):
         """/out/db of a rootful docker belongs to root: played by a directory without write permission."""
         with open(self.tool, "a") as f:

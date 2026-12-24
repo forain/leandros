@@ -36,6 +36,11 @@ fn kernel_like() {
 }
 
 /// A RAM disk that can record what is written, block by block.
+/// A read command of more than one block that starts with these eight bytes comes back as a card's did once: from 2048 bytes on
+/// the next 4096 are those that belong 2048 bytes further on. 0: none does. Reset by the command it hits.
+static SHIFTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Runs in the middle of each read command, as another CPU would.
+static IN_READ: Lock<Option<Box<dyn FnMut() + Send>>> = Lock::new(None);
 /// Block that cannot be read (of any disk).
 static UNREADABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 struct Disk { data: Lock<Vec<u8>>, log: Lock<Option<Vec<(usize, Vec<u8>)>>>, flushes: Lock<Vec<usize>>, writes_left: core::sync::atomic::AtomicUsize }
@@ -56,6 +61,11 @@ impl BlockDevice for Disk {
         let o = lba as usize * 4096;
         if (lba as usize..lba as usize + b.len() / 4096).contains(&UNREADABLE.load(core::sync::atomic::Ordering::Relaxed)) { return Err(BlkErr::Io); }
         b.copy_from_slice(&self.data.lock().unwrap()[o..o + b.len()]);
+        let first = u64::from_le_bytes(b[..8].try_into().unwrap());
+        if b.len() >= 8192 && first != 0 && SHIFTED.compare_exchange(first, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed).is_ok() {
+            b.copy_within(4096..8192, 2048);
+        }
+        if let Some(f) = &mut *IN_READ.lock().unwrap() { f(); }
         Ok(())
     }
     fn write_sectors(&self, lba: u64, b: &[u8]) -> core::result::Result<(), BlkErr> {
@@ -152,6 +162,7 @@ fn on_the_host() {
     linux_journals();
     wrong_owners();
     volumes_do_not_wait();
+    reads_keep_their_place();
     overlay_replaces_a_whiteout_in_one_step();
     linux_reserve_is_that_of_mkfs();
     extra_area();
@@ -1222,6 +1233,100 @@ fn volumes_do_not_wait() {
     mk(&a, a.root(), "own", false);
     assert!(lk(&b, b.root(), "own").is_none());
     assert!(lock_vol(u32::MAX).is_none() && lock_dev(usize::MAX - 1).is_none());
+}
+
+/// Every byte that is read is the one of its place, whatever the size of the reads, the readahead, pages dropped before, during
+/// and after a fill, and a second reader; for a file in one piece and for one in many. Every eight bytes hold their own position
+/// (plus one), so data from another place shows. A command that the device answers with data 2048 bytes off, on the other hand,
+/// goes through to every reader until the pages are dropped: nothing above the driver can tell.
+fn reads_keep_their_place() {
+    use fscore::{filemap::{self, PageStore}, memstore::MemStore};
+    use std::sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc};
+    const SIZE: usize = 1239160;
+    let tmp = Tmp::new();
+    let stamped = |file: u64| -> Vec<u8> { (0..SIZE as u64 / 8).flat_map(|i| (file << 32 | (i * 8 + 1)).to_le_bytes()).collect() };
+    let want = [stamped(0), stamped(1), stamped(2)];
+    let img = {
+        let (disk, f, _) = mount_image(tmp.mkfs());
+        let write = |i: Ino, d: &[u8], at: usize, n: usize| {
+            let end = (at + n).min(SIZE);
+            assert_eq!(f.write_through(i, at as u64, &d[at..end]), Ok(end - at));
+        };
+        let i = mk(&f, f.root(), "whole", false);
+        for at in (0..SIZE).step_by(1 << 16) { write(i, &want[0], at, 1 << 16); }
+        // Block by block in turn: runs of one block, and some of three.
+        let (a, b) = (mk(&f, f.root(), "one", false), mk(&f, f.root(), "two", false));
+        for at in (0..SIZE).step_by(4 * 4096) {
+            write(a, &want[1], at, 4096);
+            write(b, &want[2], at, 4 * 4096);
+            if at + 4096 < SIZE { write(a, &want[1], at + 4096, 3 * 4096); }
+        }
+        f.sync_fs(true).unwrap();
+        disk.image()
+    };
+    let (_, f, _) = mount_image(img);
+    let st = Arc::new(MemStore::new(2048));
+    let maps = filemap::Mappings::new();
+    let fm = filemap::Fm { store: &*st, aops: &f, maps: &maps, sb: SbId(3), policy: WritePolicy::Through };
+    // A whole file in reads of `n` bytes.
+    let whole = |i: Ino, n: usize| -> Vec<u8> {
+        let mut v = vec![0xEEu8; SIZE];
+        let mut at = 0;
+        while at < SIZE {
+            let r = filemap::read(&fm, i, SIZE as u64, at as u64, v[at..].as_mut_ptr(), n.min(SIZE - at));
+            assert!(r > 0, "read at {at}: {r}");
+            at += r as usize;
+        }
+        v
+    };
+    let differ = |a: &[u8], b: &[u8]| -> Vec<usize> { (0..SIZE).step_by(8).filter(|&i| a[i..i + 8] != b[i..i + 8]).collect() };
+    let calls = Arc::new(AtomicU64::new(0));
+    for (k, name) in ["whole", "one", "two"].into_iter().enumerate() {
+        let i = lk(&f, f.root(), name).unwrap();
+        let key = fm.key(i).unwrap();
+        for hook in [false, true] {
+            if hook {
+                calls.store(0, Relaxed);
+                // drop_caches in the middle of a fill, of all pages and of some. (Not in every fill: a reader would never get on.)
+                let (st, calls) = (st.clone(), calls.clone());
+                *IN_READ.lock().unwrap() = Some(Box::new(move || {
+                    let n = calls.fetch_add(1, Relaxed);
+                    if n % 211 == 0 { st.invalidate_clean_range(key, n * 7 % 200, if n % 422 == 0 { u64::MAX } else { n * 7 % 200 + 9 }); }
+                }));
+            }
+            for n in [512, 2048, 4096, 6000, 10240, 32768, 65536, 100_001, 131072, SIZE] {
+                st.invalidate_clean_range(key, 0, u64::MAX);
+                for pass in 0..2 { assert_eq!(differ(&whole(i, n), &want[k]), Vec::<usize>::new(), "{name}: reads of {n}, pass {pass}, dropped meanwhile: {hook}"); }
+            }
+            *IN_READ.lock().unwrap() = None;
+        }
+        // Any place and length, with pages dropped between the reads.
+        let mut x = 88172645463325252u64;
+        let mut rnd = |n: usize| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % n as u64) as usize };
+        for _ in 0..3000 {
+            let (at, n) = (rnd(SIZE), 1 + rnd(150_000));
+            if rnd(4) == 0 { let p = rnd(303) as u64; st.invalidate_clean_range(key, p, p + rnd(80) as u64); }
+            let mut v = vec![0xEEu8; n + 8];
+            let r = filemap::read(&fm, i, SIZE as u64, at as u64, v.as_mut_ptr(), n) as usize;
+            assert_eq!(r, n.min(SIZE - at));
+            assert!(v[..r] == want[k][at..at + r] && v[r..].iter().all(|&b| b == 0xEE), "{name}: {n} bytes at {at}");
+        }
+    }
+    assert!(calls.load(Relaxed) > 422);
+
+    // The device's fault, in a command that starts at 0xE0000 (as the kernel's readahead makes one for reads of 32 KiB).
+    let i = lk(&f, f.root(), "whole").unwrap();
+    let key = fm.key(i).unwrap();
+    assert!(whole(i, 32768) == want[0]);
+    st.invalidate_clean_range(key, 0xE0, u64::MAX);
+    SHIFTED.store(0xE0000 + 1, Relaxed);
+    let bad = whole(i, 32768);
+    assert_eq!(SHIFTED.load(Relaxed), 0, "a command starts there");
+    assert_eq!(differ(&bad, &want[0]), (0xE0800..0xE1800).step_by(8).collect::<Vec<_>>());
+    assert_eq!(bad[0xE0800..0xE1800], want[0][0xE1000..0xE2000]);
+    assert!(whole(i, 4096) == bad, "a second reader gets the same");
+    st.invalidate_clean_range(key, 0, u64::MAX);
+    assert!(whole(i, 32768) == want[0], "right again after a drop");
 }
 
 fn rename_exchange() {

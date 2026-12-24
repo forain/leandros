@@ -29,8 +29,8 @@ pub fn bad_frees() -> usize { BAD_FREES.load(Ordering::Relaxed) }
 const CHECKS: bool = true;
 
 extern "C" { fn serial_write_byte_direct(b: u8); }
-pub(crate) fn dbg_str(s: &[u8]) { for &b in s { unsafe { serial_write_byte_direct(b); } } }
-pub(crate) fn dbg_hex(v: usize) {
+pub fn dbg_str(s: &[u8]) { for &b in s { unsafe { serial_write_byte_direct(b); } } }
+pub fn dbg_hex(v: usize) {
     const HEX: &[u8] = b"0123456789abcdef";
     dbg_str(b"0x");
     let mut started = false;

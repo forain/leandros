@@ -718,24 +718,24 @@ fn mmap_file_read(cap: usize, offset: u64, dst: *mut u8, len: usize) -> isize {
 // the mapping was made through, which is the same thing until a rename) and
 // dropped with it.
 
-static FILE_NAMES: spin::Mutex<alloc::collections::BTreeMap<usize, alloc::vec::Vec<u8>>> =
-    spin::Mutex::new(alloc::collections::BTreeMap::new());
+static FILE_NAMES: spin::Mutex<mm::hmap::HMap<usize, alloc::vec::Vec<u8>, 256>> = spin::Mutex::new(mm::hmap::HMap::new());
 
-fn file_name_known(cap: usize) -> bool { FILE_NAMES.lock().contains_key(&cap) }
+fn file_name_known(cap: usize) -> bool { FILE_NAMES.lock().contains(cap) }
 
-/// Record `name` for `cap` unless it has one.
+/// Record `name` for `cap` unless it has one. Without memory it stays unnamed until it is mapped again.
 fn file_name_note(cap: usize, name: &[u8]) {
-    if name.is_empty() { return; }
+    if name.is_empty() || file_name_known(cap) { return; }
+    let Some(n) = fscore::room::copy(name).ok().and_then(|v| mm::hmap::Node::try_new(cap, v)) else { return };
     let mut t = FILE_NAMES.lock();
-    if !t.contains_key(&cap) { t.insert(cap, name.to_vec()); }
+    if !t.contains(cap) { t.insert(n); }
 }
 
-fn file_name_forget(cap: usize) { FILE_NAMES.lock().remove(&cap); }
+fn file_name_forget(cap: usize) { FILE_NAMES.lock().remove(cap); }
 
 /// mm file-name hook: `cap`'s path into `out`, 0 if unknown.
 fn exec_file_name(cap: usize, out: &mut [u8]) -> usize {
     let t = FILE_NAMES.lock();
-    match t.get(&cap) {
+    match t.get(cap) {
         Some(n) => { let k = n.len().min(out.len()); out[..k].copy_from_slice(&n[..k]); k }
         None => 0,
     }
@@ -21155,12 +21155,18 @@ fn ep_item(id: u64, i: usize) -> Option<EpollInterest> {
     let ep = EPOLL_INSTANCES.lock();
     ep_at(&ep, id).and_then(|e| e.interests[..(e.hi as usize).min(e.interests.len())].get(i).copied())
 }
-/// An event of `it` was reported at sequence `seq`: note it, and disarm a one-shot registration.
-fn ep_fired(id: u64, it: &EpollInterest, seq: Option<u64>) {
+/// An event of `it` is about to be reported at sequence `seq`: note it, and disarm a one-shot registration.
+/// False: `it`, copied before the probe, is no longer the registration (removed, added anew or changed by epoll_ctl meanwhile,
+/// `mseq`). The event must not be reported then: it carries the old data, and noting it would take the edge from the new
+/// registration, whose event would never come. EPOLL_CTL_GEN has moved, so the caller makes another pass before it sleeps.
+#[must_use]
+fn ep_fired(id: u64, it: &EpollInterest, seq: Option<u64>) -> bool {
     let mut ep = EPOLL_INSTANCES.lock();
-    let Some(x) = ep_at_mut(&mut ep, id).and_then(|e| e.interests.iter_mut().find(|x| x.is(it.fd, it.ofd))) else { return };
+    let Some(x) = ep_at_mut(&mut ep, id).and_then(|e| e.interests.iter_mut().find(|x| x.is(it.fd, it.ofd) && x.mseq == it.mseq))
+        else { return false };
     if let Some(s) = seq { x.last_seq = s; }
     if it.events & EPOLLONESHOT != 0 { x.armed = false; }
+    true
 }
 
 /// Source of `EpollInterest::mseq` (lane epollready).
@@ -22165,6 +22171,7 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
         // commit last_seq / disarm ONESHOT, matching by fd since a sibling
         // epoll_ctl may have mutated the slot meanwhile.
         let mut n = 0usize;
+        let mut stale = false; // `ep_fired` refused an event: not the last pass
         // This instance's own tag (what epoll_ctl on it wakes) OR every armed
         // interest's targeted-wake tag; becomes this task's
         // `poll_mask` if we park below. The loop only `break`s early once an
@@ -22204,8 +22211,8 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
                     || !ua::write_user::<u64>(events_ptr + off + EPOLL_EVENT_DATA_OFF, interest.data) {
                     return -14;
                 }
+                if !ep_fired(inst, &interest, seq) { stale = true; continue; }
                 if gd_stats() { gd_fd(interest.fd as usize, 0); }
-                ep_fired(inst, &interest, seq);
                 n += 1;
             }
         }
@@ -22216,7 +22223,7 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
             else if interrupted() { gd_inc(K_EP_INTR); }
         }
         if n > 0 { return n as isize; }
-        if !infinite && monotonic_ns() >= deadline { return 0; }
+        if !stale && !infinite && monotonic_ns() >= deadline { return 0; }
         if interrupted() { return -4; } // EINTR — lets e.g. tokio's SIGCHLD handler run
 
         // ---- BLOCK ---- three-phase on the global poll wait-channel; the
@@ -22778,6 +22785,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, inst: u64, events_ptr: usize, maxeven
         // probe-everything loop's rules.
         let mut n = 0usize;
         let mut efault = false; // the events buffer could not be written
+        let mut stale = false; // `ep_fired` refused an event: not the last pass
         let nested_stale = c.cgen != gen0;
         ws::EP_PASSES.fetch_add(1, Relaxed);
         let t_probe = monotonic_ns();
@@ -22821,8 +22829,8 @@ fn epoll_wait_ready(pid: u32, epfd: usize, inst: u64, events_ptr: usize, maxeven
                         // already delivered); the entry stays ready.
                         efault = true; c.ents[i].ready = true; break;
                     }
+                    if it.events & (EPOLLET | EPOLLONESHOT) != 0 && !ep_fired(inst, &it, seq) { stale = true; continue; }
                     if gd_stats() { gd_fd(it.fd as usize, 0); }
-                    if it.events & (EPOLLET | EPOLLONESHOT) != 0 { ep_fired(inst, &it, seq); }
                     if it.events & EPOLLONESHOT != 0 { c.ents[i].armed = false; }
                     n += 1;
                 }
@@ -22848,8 +22856,8 @@ fn epoll_wait_ready(pid: u32, epfd: usize, inst: u64, events_ptr: usize, maxeven
                     && ua::write_user::<u64>(events_ptr + off + EPOLL_EVENT_DATA_OFF, it.data)) {
                     efault = true; c.ents[i].ready = true; break;
                 }
+                if !ep_fired(inst, &it, seq) { stale = true; continue; }
                 if gd_stats() { gd_fd(it.fd as usize, 0); }
-                ep_fired(inst, &it, seq);
                 if it.events & EPOLLONESHOT != 0 { c.ents[i].armed = false; }
                 n += 1;
             }
@@ -22894,7 +22902,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, inst: u64, events_ptr: usize, maxeven
             core::mem::swap(&mut recheck, &mut changed);
             ws::EP_FILT_NS.fetch_add(monotonic_ns().saturating_sub(t_filt), Relaxed);
         }
-        let timed_out = !infinite && monotonic_ns() >= deadline;
+        let timed_out = !stale && !infinite && monotonic_ns() >= deadline;
         if gd_stats() {
             gd_site(core::mem::take(&mut gd_woke), n > 0 || timed_out || interrupted(), false);
             if n > 0 { gd_inc(K_EP_EV); } else if timed_out { gd_inc(K_EP_TMO); }

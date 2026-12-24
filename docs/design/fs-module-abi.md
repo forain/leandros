@@ -227,7 +227,7 @@ no `fscore=0`). `kenv.rs` is the only file that names a kernel crate or a kapi; 
 * **Suite** `fusemod` (`fusemodtest.py`, private `FUSE_FS=m` kernel, `configs/fusemod.config`): `/bin/fusemini` (a 150-line real daemon,
   `userland/fusemini`), whole `/bin/fusetest` (88 checks), autoload by char node and by `mount -t fuse`, EBUSY (open fd, mounted, open file at
   umount), reload x3, 100x mount/umount against a background rmmod loop (memory <= control + 4 MiB, no fd leak), `modules.blacklist=fuse`.
-  Farm: `RG_KCFG=fusemod` with the suites `fusemod` and `fuse`.
+  Farm: `fleet run --kcfg fusemod` with the suites `fusemod` and `fuse`.
 * `fusetest` and `fusemini` `mknod` the 10:229 node when it is missing (`EEXIST` under `=y`).
 * Not done: `/dev/fuse` is not created before the first load (a static `mknod` in the image or a udev-like rule would be needed for tools that
   open it without `mknod`); FuseFast-vs-ServeFast perf A/B (perfab has no FUSE row).
@@ -261,7 +261,7 @@ adapter, and pins the layer ports. For `=m` it then **stages** the resolved laye
 `umount_overlay` and the `OVL_MOUNTS` port pins stay in the kernel; `rmmod overlay` is EBUSY while any overlay is mounted (the module's
 superblock count, like xfs/fuse). Suite `ovlmod` (`ovlmodtest.py`, private `OVERLAY_FS=m` kernel): no overlay at boot, autoload on mount,
 copy-up/create/whiteout through the module, EBUSY while mounted, whole `/bin/ovltest`, reload x3, 100x mount/umount against an rmmod loop,
-`modules.blacklist=overlay`. Farm: `RG_KCFG=ovlmod` with the suites `ovlmod` and `ovl`.
+`modules.blacklist=overlay`. Farm: `fleet run --kcfg ovlmod` with the suites `ovlmod` and `ovl`.
 
 **mmap redirects to the real layer; rmmod with live redirected mappings works (lane ovlmmap3, ABI v5).** `KFsOps` gained the slot
 `map_target(sb, ino, fh, shared, *KRealTarget) -> 0 (out set) | 1 (none) | -errno` (add-only; a v4 module has no slot and the adapter answers

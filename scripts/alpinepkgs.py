@@ -107,14 +107,20 @@ def unpack_once(f, d):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
-def generated_entries(arch):
-    """Entries of the lock's generated tar (trigger outputs: gschemas, mime db, icon caches,
-    fonts.dir, the Firefox icon subset), owned by leandros-base. Busybox applet symlinks
-    that the scaffolding's busybox post-install left behind are skipped."""
+def generated_tree(arch):
+    """(the lock's generated tar, the directory it is unpacked in), both made here when they are missing."""
     _, _, gen = lk.read_lock(arch)
     f = lk.generated_tar(arch)       # made here when the cache does not have it
     d = os.path.join(lk.adir(arch), "x", "gen-" + gen)
     unpack_once(f, d)
+    return f, d
+
+
+def generated_entries(arch):
+    """Entries of the lock's generated tar (trigger outputs: gschemas, mime db, icon caches,
+    fonts.dir, the Firefox icon subset), owned by leandros-base. Busybox applet symlinks
+    that the scaffolding's busybox post-install left behind are skipped."""
+    f, d = generated_tree(arch)
     out, dirs = [], set()
     with tarfile.open(f) as t:
         for m in t:

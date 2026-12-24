@@ -10,16 +10,21 @@
 //! number comes back only after 2^31 - 1 others.
 //!
 //! Lock rule: `STATE` is a leaf lock. It is never held across a wake
-//! (`sched::wake_poll_key`) and never takes another lock.
+//! (`sched::wake_poll_key`) and never takes another lock. The memory for an
+//! event is taken before it or, where that cannot be known, is asked for under
+//! it with an answer for a refusal: the event is lost, and the queue says so.
+//! Not so yet: adding a watch or a mark, and what a rename or an unmount does
+//! to the watches and notes, take small blocks under the lock without an answer.
 //!
 //! L1 scope: tmpfs directory-entry events (CREATE, DELETE, MOVED_FROM/TO),
 //! DELETE_SELF + IGNORED for a removed watched directory, IGNORED on rm_watch.
 //! Watches on other filesystems are accepted and never fire.
 
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU16, AtomicU8, AtomicUsize, Ordering::Relaxed};
-use spin::Mutex;
+use spin::{Mutex, MutexGuard};
 
 pub const IN_ACCESS: u32 = 0x1;
 pub const IN_MODIFY: u32 = 0x2;
@@ -236,7 +241,6 @@ fn wake(keys: &[u64]) {
 fn push(i: &mut Instance, mut ev: Ev) -> bool {
     if !i.fan { ev.name.truncate(crate::NAME_MAX); } // no longer event than EV_MAX: a reader could never take it
     if i.fan && ev.mask & (FAN_EVENTS | FAN_FID_EVENTS | FAN_PERM | FAN_OPEN_EXEC | FAN_RENAME | IN_Q_OVERFLOW) == 0 { return false; }
-    let unit = if i.fan { 24 } else { 16 };
     if let Some(t) = i.queue.back() {
         if t.wd == ev.wd && t.mask == ev.mask && t.cookie == ev.cookie && t.name == ev.name { EV_COALESCED.fetch_add(1, Relaxed); return false; }
     }
@@ -244,20 +248,43 @@ fn push(i: &mut Instance, mut ev: Ev) -> bool {
     // when an event cannot be allocated. The second slot is the one the overflow event then takes: without one in the queue, a slot is
     // always free (`create`, `perm_queue`).
     let grown = i.queue.try_reserve(2).is_ok();
-    if !grown || i.queue.len() >= MAX_QUEUED.load(Relaxed) {
-        if i.over || i.queue.len() == i.queue.capacity() { return false; }
-        EV_OVERFLOW.fetch_add(1, Relaxed);
-        i.over = true;
-        i.bytes += unit;
-        i.queue.push_back(Ev { gen: 0, wd: -1, mask: IN_Q_OVERFLOW, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
-        i.seq += 1;
-        return true;
-    }
+    if !grown || i.queue.len() >= MAX_QUEUED.load(Relaxed) { return overflow(i); }
     EV_QUEUED.fetch_add(1, Relaxed);
     i.bytes += if i.fan { 24 } else { ev_len(&ev) };
     i.queue.push_back(ev);
     i.seq += 1;
     true
+}
+
+/// An event was lost: the queue tells so once. True if it changed.
+fn overflow(i: &mut Instance) -> bool {
+    if i.over || i.queue.len() == i.queue.capacity() { return false; }
+    EV_OVERFLOW.fetch_add(1, Relaxed);
+    i.over = true;
+    i.bytes += if i.fan { 24 } else { 16 };
+    i.queue.push_back(Ev { gen: 0, wd: -1, mask: IN_Q_OVERFLOW, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
+    i.seq += 1;
+    true
+}
+
+/// [`push`] of `ev` with a copy of `dir`, `/` and `name` as its name (`name` empty: of `dir`).
+fn push_named(i: &mut Instance, dir: &[u8], name: &[u8], ev: Ev) -> bool {
+    match joined(dir, name) { Some(name) => push(i, Ev { name, ..ev }), None => overflow(i) }
+}
+
+/// The path of `name` in `dir`, of `dir` itself when `name` is empty; `dir` empty: `name`. None without memory.
+fn joined(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(dir.len() + 1 + name.len()).ok()?;
+    v.extend_from_slice(dir);
+    if !dir.is_empty() && !name.is_empty() && dir != b"/" { v.push(b'/'); }
+    v.extend_from_slice(name);
+    Some(v)
+}
+/// Is `path` what [`joined`] makes of `dir` and `name`?
+fn is_joined(path: &[u8], dir: &[u8], name: &[u8]) -> bool {
+    let Some(rest) = path.strip_prefix(dir) else { return false };
+    if name.is_empty() || dir.is_empty() || dir == b"/" { rest == name } else { rest.split_first().is_some_and(|(s, r)| *s == b'/' && r == name) }
 }
 
 /// Take the head of the queue.
@@ -479,31 +506,48 @@ pub fn fan_take(inst: u32, e: &FanEv) -> bool {
 /// superblock.
 fn mnt_match(w: &Watch, _root: &[u8], dev: u64) -> bool { w.dev == dev }
 
+/// `f` for each instance, with `STATE` locked for one at a time, and a wake for those whose queue it changed (true). Takes no
+/// memory.
+fn each_inst(mut f: impl FnMut(&mut Instance) -> bool) {
+    let mut last = 0; // no instance has the number 0
+    while let Some(n) = { let mut st = STATE.lock(); let n = st.insts.range_mut(last + 1..).find_map(|(&n, i)| f(i).then_some(n)); n } {
+        sched::wake_poll_key(key(n));
+        last = n;
+    }
+}
+
+/// Events on `path` (inode `id`) out of `mask` are lost: the watches that ask for one of them hear of an overflow, as on Linux
+/// when there is no memory for an event.
+fn lost(path: &[u8], id: Id, mask: u32) {
+    let dev = if FANM.load(Relaxed) != 0 { Some(crate::fan_mount_of(path).1) } else { None };
+    let own = &*crate::own_path(path);
+    let parent = split(own).map(|(p, _)| p);
+    each_inst(|i| i.watches.iter().any(|w| w.mask & mask != 0 && hears(w, own, parent, id, dev)) && overflow(i));
+}
+/// Is the watch `w` on `path` (inode `id`), on its directory `parent`, or on its mount `dev`?
+fn hears(w: &Watch, path: &[u8], parent: Option<&[u8]>, id: Id, dev: Option<u64>) -> bool {
+    if w.mount { return dev == Some(w.dev); }
+    w.path == path || (id != (0, 0) && w.ino == id) || (w.isdir && parent == Some(&w.path[..]))
+}
+
 /// Mount marks: an event on `path` reaches every mark whose mount root is a
 /// prefix of it.
 fn fan_mount(path: &[u8], mask: u32, named: bool) {
     let (root, dev) = crate::fan_mount_of(path);
     let own = crate::own_path(path);
-    let mut keys: Vec<u64> = Vec::new();
-    {
-        let mut st = STATE.lock();
-        for (&inst, i) in st.insts.iter_mut() {
-            if !i.fan { continue; }
-            let mut hit = false;
-            let pid = sched::tgid_of(sched::current_pid());
-            let mut evs: Vec<Ev> = Vec::new();
-            if i.watches.iter().any(|w| !w.mount && w.path == *own && w.ignore & mask != 0) { continue; }
-            for w in i.watches.iter() {
-                if w.mount && w.ignore & mask != 0 && mnt_match(w, &root, dev) { break; }
-                if !w.mount || w.mask & mask & (FAN_EVENTS | FAN_FID_EVENTS) == 0 { continue; }
-                if mask & IN_ISDIR != 0 && w.mask & FAN_ONDIR == 0 { continue; }
-                if mnt_match(w, &root, dev) { evs.push(Ev { gen: 0, wd: w.wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS) | (mask & IN_ISDIR), cookie: pid as u32, name: path.to_vec(), ino: (0, 0), named }); break; }
-            }
-            for e in evs { hit |= push(i, e); }
-            if hit { keys.push(key(inst)); }
+    let pid = sched::tgid_of(sched::current_pid()) as u32;
+    each_inst(|i| {
+        if !i.fan || i.watches.iter().any(|w| !w.mount && w.path == *own && w.ignore & mask != 0) { return false; }
+        for w in i.watches.iter() {
+            if w.mount && w.ignore & mask != 0 && mnt_match(w, &root, dev) { return false; }
+            if !w.mount || w.mask & mask & (FAN_EVENTS | FAN_FID_EVENTS) == 0 { continue; }
+            if mask & IN_ISDIR != 0 && w.mask & FAN_ONDIR == 0 { continue; }
+            if !mnt_match(w, &root, dev) { continue; }
+            let ev = Ev { gen: 0, wd: w.wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS | IN_ISDIR), cookie: pid, name: Vec::new(), ino: (0, 0), named };
+            return push_named(i, path, b"", ev);
         }
-    }
-    wake(&keys);
+        false
+    });
 }
 
 /// A link to `id` was made: its watches now match by identity, and the open
@@ -519,7 +563,7 @@ pub fn promote(id: Id, path: &[u8]) {
             }
         }
     }
-    for n in NOTES.lock().values_mut() { if n.path == path && n.id == (0, 0) { n.id = id; } }
+    NOTES.lock().each_mut(|_, n| if n.path[..] == *path && n.id == (0, 0) { n.id = id; });
 }
 
 /// rm_watch: EINVAL for an unknown wd; queues IN_IGNORED.
@@ -594,13 +638,25 @@ pub fn read(inst: u32, max: usize, out: &mut [u8]) -> Result<usize, i32> {
 /// paths). `mask` carries IN_ISDIR for directory objects.
 pub fn dirent(parent: &[u8], name: &[u8], mask: u32, cookie: u32) { dirent_id(parent, name, mask, cookie, None); }
 
-/// Candidate (instance, wd) pairs for an event on `path` / inode `id`.
-fn candidates(st: &State, h: u64, id: Option<Id>) -> Vec<(u32, i32)> {
-    let mut list: Vec<(u32, i32)> = st.by_path.get(&h).cloned().unwrap_or_default();
-    if let Some(id) = id { if let Some(l) = st.by_ino.get(&id) { list.extend_from_slice(l); } }
-    list.sort();
-    list.dedup();
-    list
+/// `STATE` locked, the candidate (instance, wd) pairs for an event on the path with hash `h` / inode `id`, and room for a wake
+/// key of each. The memory is taken without the lock. None: no watch cares.
+fn candidates(h: u64, id: Option<Id>) -> Option<(MutexGuard<'static, State>, Vec<(u32, i32)>, Vec<u64>)> {
+    let (mut list, mut keys) = (Vec::new(), Vec::new());
+    loop {
+        let st = STATE.lock();
+        let (a, b): (&[_], &[_]) = (st.by_path.get(&h).map_or(&[], |v| v), id.and_then(|id| st.by_ino.get(&id)).map_or(&[], |v| v));
+        let n = a.len() + b.len();
+        if n == 0 { return None; }
+        if list.capacity() >= n && keys.capacity() >= n {
+            list.extend_from_slice(a);
+            list.extend_from_slice(b);
+            list.sort_unstable();
+            list.dedup();
+            return Some((st, list, keys));
+        }
+        drop(st);
+        (list, keys) = (Vec::with_capacity(n), Vec::with_capacity(n)); // bounded: the watches on one inode
+    }
 }
 
 /// Same, with the inode identity of a name-less (self) event: a watch matches
@@ -618,16 +674,10 @@ pub fn dirent_id(parent: &[u8], name: &[u8], mask: u32, cookie: u32, id: Option<
     let by_i = id.is_some() && MULTI.load(Relaxed) != 0;
     if DIR_BLOOM[(h as usize) % BLOOM].load(Relaxed) == 0 && !by_i { return; }
     let is_self = name.is_empty();
-    let mut keys: [u64; 8] = [0; 8];
-    let mut nk = 0;
-    let mut more: Vec<u64> = Vec::new();
+    let pid = sched::tgid_of(sched::current_pid()) as u32;
+    let Some((mut st, list, mut keys)) = candidates(h, if by_i { id } else { None }) else { return };
     {
-        let mut st = STATE.lock();
         let st = &mut *st;
-        let list = candidates(st, h, if by_i { id } else { None });
-        if list.is_empty() { return; }
-        let pid = sched::tgid_of(sched::current_pid()) as u32;
-        let mut gone: Vec<(u32, i32, Wk, Vec<UKey>)> = Vec::new();
         for (inst, wd) in list {
             let i = match st.insts.get_mut(&inst) { Some(i) => i, None => continue };
             if mask & IN_MODIFY != 0 {
@@ -639,12 +689,7 @@ pub fn dirent_id(parent: &[u8], name: &[u8], mask: u32, cookie: u32, id: Option<
             if !hit || w.mask & mask & IN_ALL_EVENTS == 0 { continue; }
             if i.fan {
                 if w.ignore & mask != 0 { continue; }
-                if !is_self {
-                    let mut full = parent.to_vec();
-                    if full != b"/" { full.push(b'/'); }
-                    full.extend_from_slice(name);
-                    if i.watches.iter().any(|x| !x.mount && x.path == full && x.ignore & mask != 0) { continue; }
-                }
+                if !is_self && i.watches.iter().any(|x| !x.mount && x.ignore & mask != 0 && is_joined(&x.path, parent, name)) { continue; }
                 if mask & IN_ISDIR != 0 && w.mask & FAN_ONDIR == 0 { continue; }
                 if !is_self && w.mask & FAN_ON_CHILD == 0 && mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO) == 0 { continue; }
             }
@@ -652,31 +697,27 @@ pub fn dirent_id(parent: &[u8], name: &[u8], mask: u32, cookie: u32, id: Option<
             let wmask = w.mask;
             let (w_ino, w_gen) = (w.ino, w.gen);
             let wk = w.k();
-            let ev = if i.fan {
-                let mut full = parent.to_vec();
-                if !is_self { if full != b"/" { full.push(b'/'); } full.extend_from_slice(name); }
-                Ev { gen: w_gen, wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS | IN_ISDIR), cookie: pid, name: full, ino: w_ino, named: !is_self }
+            let changed = if i.fan {
+                push_named(i, parent, name, Ev { gen: w_gen, wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS | IN_ISDIR), cookie: pid, name: Vec::new(), ino: w_ino, named: !is_self })
             } else {
                 // Only fanotify says that what moved is a directory (Linux `inotify_handle_inode_event`).
                 let mask = if mask & IN_MOVE_SELF != 0 { mask & !IN_ISDIR } else { mask };
-                Ev { gen: 0, wd, mask, cookie, name: name.to_vec(), ino: (0, 0), named: false }
+                push_named(i, b"", name, Ev { gen: 0, wd, mask, cookie, name: Vec::new(), ino: (0, 0), named: false })
             };
-            let changed = push(i, ev);
+            if changed || oneshot { keys.push(key(inst)); }
             if oneshot {
                 track(wmask, 0);
                 i.watches.retain(|w| w.wd != wd);
                 push(i, Ev { gen: 0, wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
-                gone.push((inst, wd, wk, i.charge.clone()));
-            }
-            if changed || oneshot {
-                let k = key(inst);
-                if nk < keys.len() { keys[nk] = k; nk += 1; } else { more.push(k); }
+                uc_adj(&mut st.uc, &i.charge, 0, -1);
+                index_del(st, inst, wd, wk);
+                st.nwatches -= 1;
+                ARMED.fetch_sub(1, Relaxed);
             }
         }
-        for (inst, wd, wk, ch) in gone { index_del(st, inst, wd, wk); st.nwatches -= 1; ARMED.fetch_sub(1, Relaxed); uc_adj(&mut st.uc, &ch, 0, -1); }
     }
-    wake(&keys[..nk]);
-    wake(&more);
+    drop(st);
+    wake(&keys);
 }
 
 /// `path` (a directory, or a file whose last name and last open description
@@ -690,11 +731,10 @@ pub fn removed_id(path: &[u8], isdir: bool, id: Option<Id>) {
     let h = fnv(path);
     let by_i = id.is_some() && MULTI.load(Relaxed) != 0;
     if DIR_BLOOM[(h as usize) % BLOOM].load(Relaxed) == 0 && !by_i { return; }
-    let mut keys: Vec<u64> = Vec::new();
+    let pid = sched::tgid_of(sched::current_pid()) as u32;
+    let Some((mut st, list, mut keys)) = candidates(h, if by_i { id } else { None }) else { return };
     {
-        let mut st = STATE.lock();
         let st = &mut *st;
-        let list = candidates(st, h, if by_i { id } else { None });
         for (inst, wd) in list {
             let i = match st.insts.get_mut(&inst) { Some(i) => i, None => continue };
             let p = match i.watches.iter().position(|w| w.wd == wd && !w.mount
@@ -703,16 +743,16 @@ pub fn removed_id(path: &[u8], isdir: bool, id: Option<Id>) {
             track(w.mask, 0);
             let ifan = i.fan;
             // As with IN_MOVE_SELF only fanotify hears that it was a directory (Linux `inotify_handle_inode_event`).
-            if w.mask & IN_DELETE_SELF != 0 { push(i, Ev { gen: w.gen, wd, mask: IN_DELETE_SELF | if isdir && ifan { IN_ISDIR } else { 0 }, cookie: if ifan { sched::tgid_of(sched::current_pid()) as u32 } else { 0 }, name: if ifan { path.to_vec() } else { Vec::new() }, ino: w.ino, named: false }); }
+            if w.mask & IN_DELETE_SELF != 0 { push_named(i, if ifan { path } else { b"" }, b"", Ev { gen: w.gen, wd, mask: IN_DELETE_SELF | if isdir && ifan { IN_ISDIR } else { 0 }, cookie: if ifan { pid } else { 0 }, name: Vec::new(), ino: w.ino, named: false }); }
             push(i, Ev { gen: 0, wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
             keys.push(key(inst));
-            let ch = i.charge.clone();
+            uc_adj(&mut st.uc, &i.charge, 0, -1);
             index_del(st, inst, wd, w.k());
             st.nwatches -= 1;
             ARMED.fetch_sub(1, Relaxed);
-            uc_adj(&mut st.uc, &ch, 0, -1);
         }
     }
+    drop(st);
     wake(&keys);
 }
 
@@ -820,21 +860,27 @@ pub fn unmounted(prefix: &[u8]) {
 
 /// What an armed open file description remembers: the backing path it was
 /// opened by (kept current across renames), for MODIFY/CLOSE/ACCESS events.
-struct Note { path: Vec<u8>, id: Id, hash: u64, phash: u64, writable: bool, isdir: bool, unlinked: bool }
-static NOTES: Mutex<BTreeMap<u32, Note>> = Mutex::new(BTreeMap::new());
+struct Note { path: Arc<Vec<u8>>, id: Id, hash: u64, phash: u64, writable: bool, isdir: bool, unlinked: bool }
+static NOTES: Mutex<mm::hmap::HMap<u32, Note, 256>> = Mutex::new(mm::hmap::HMap::new());
 
+/// Without memory there is no note. The next read or write asks for the path again (`note_event` is false), but nothing can tell
+/// of the close, or of the removal at the last close: those events are lost, and
+/// the watches that would have heard of them get an IN_Q_OVERFLOW instead ([`lost`]).
 pub fn note_set(ofd: u32, path: &[u8], id: Id, writable: bool, isdir: bool) {
     let path = &*crate::own_path(path);
     let hash = fnv(path);
     let phash = split(path).map_or(0, |(p, _)| fnv(p));
-    NOTES.lock().insert(ofd, Note { path: path.to_vec(), id, hash, phash, writable, isdir, unlinked: false });
+    // An entry that is there is changed in place, a new one is made before the lock.
+    let noted = fscore::room::copy(path).and_then(fscore::room::arc)
+        .is_ok_and(|path| mm::hmap::try_put(&NOTES, ofd, Note { path, id, hash, phash, writable, isdir, unlinked: false }).is_ok());
+    if !noted { lost(path, id, IN_DELETE_SELF | if writable { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE }); }
 }
 
 /// Emit `mask` for the description's file. False if it has no note yet.
 pub fn note_event(ofd: u32, mask: u32) -> bool {
     let path = {
         let n = NOTES.lock();
-        let Some(note) = n.get(&ofd) else { return false };
+        let Some(note) = n.get(ofd) else { return false };
         if MULTI.load(Relaxed) == 0 && FANM.load(Relaxed) == 0
             && !(bloom_hit(note.hash) || (note.phash != 0 && bloom_hit(note.phash))) { return true; }
         (note.path.clone(), if note.isdir { IN_ISDIR } else { 0 }, note.id)
@@ -848,20 +894,19 @@ pub fn note_event(ofd: u32, mask: u32) -> bool {
 pub fn note_unlink(path: &[u8], id: Option<Id>) -> bool {
     let path = &*crate::own_path(path);
     let mut any = false;
-    for n in NOTES.lock().values_mut() {
-        if (n.path == path || (id.is_some() && id == Some(n.id))) && !n.unlinked { n.unlinked = true; any = true; }
-    }
+    NOTES.lock().each_mut(|_, n| {
+        if (n.path[..] == *path || (id.is_some() && id == Some(n.id))) && !n.unlinked { n.unlinked = true; any = true; }
+    });
     any
 }
 
 fn notes_renamed(old: &[u8], new: &[u8], exchange: bool) {
-    let mut ns = NOTES.lock();
-    for n in ns.values_mut() {
-        let Some(np) = moved_path(&n.path, old, new, exchange) else { continue };
+    NOTES.lock().each_mut(|_, n| {
+        let Some(np) = moved_path(&n.path, old, new, exchange) else { return };
         n.hash = fnv(&np);
         n.phash = split(&np).map_or(0, |(p, _)| fnv(p));
-        n.path = np;
-    }
+        n.path = Arc::new(np);
+    });
 }
 
 /// Last reference to description `ofd` is gone: CLOSE event, and DELETE_SELF
@@ -869,8 +914,9 @@ fn notes_renamed(old: &[u8], new: &[u8], exchange: bool) {
 fn note_closed(ofd: u32) {
     let (note, still) = {
         let mut ns = NOTES.lock();
-        let Some(note) = ns.remove(&ofd) else { return };
-        let still = ns.values().any(|o| (o.path == note.path || (o.id != (0, 0) && o.id == note.id)) && o.unlinked);
+        let Some(note) = ns.remove(ofd) else { return };
+        // Only a removed file needs to know, and the search visits every chain of the map.
+        let still = note.unlinked && ns.values().any(|o| (o.path == note.path || (o.id != (0, 0) && o.id == note.id)) && o.unlinked);
         (note, still)
     };
     let d = if note.isdir { IN_ISDIR } else { 0 };
@@ -1032,23 +1078,18 @@ pub fn fan_rename(old: &[u8], new: &[u8], isdir: bool) {
     name.push(0);
     name.extend_from_slice(new);
     let pid = sched::tgid_of(sched::current_pid()) as u32;
-    let mut keys: Vec<u64> = Vec::new();
-    {
-        let mut st = STATE.lock();
-        for (&inst, i) in st.insts.iter_mut() {
-            if !i.fan || i.fid & FAN_REPORT_NAME == 0 { continue; }
-            let hit = i.watches.iter().any(|w| {
-                if w.mask & FAN_RENAME == 0 || w.ignore & FAN_RENAME != 0 { return false; }
-                if isdir && w.mask & FAN_ONDIR == 0 { return false; }
-                if w.mount { return mnt_match(w, &ro, dno) || mnt_match(w, &rn, dnn); }
-                w.isdir && (Some(&w.path[..]) == po || Some(&w.path[..]) == pn)
-            });
-            if !hit { continue; }
-            let wd = i.watches.iter().find(|w| w.mask & FAN_RENAME != 0).map_or(0, |w| w.wd);
-            if push(i, Ev { gen: 0, wd, mask: FAN_RENAME | if isdir { IN_ISDIR } else { 0 }, cookie: pid, name: name.clone(), ino: (0, 0), named: true }) { keys.push(key(inst)); }
-        }
-    }
-    wake(&keys);
+    each_inst(|i| {
+        if !i.fan || i.fid & FAN_REPORT_NAME == 0 { return false; }
+        let hit = i.watches.iter().any(|w| {
+            if w.mask & FAN_RENAME == 0 || w.ignore & FAN_RENAME != 0 { return false; }
+            if isdir && w.mask & FAN_ONDIR == 0 { return false; }
+            if w.mount { return mnt_match(w, &ro, dno) || mnt_match(w, &rn, dnn); }
+            w.isdir && (Some(&w.path[..]) == po || Some(&w.path[..]) == pn)
+        });
+        if !hit { return false; }
+        let wd = i.watches.iter().find(|w| w.mask & FAN_RENAME != 0).map_or(0, |w| w.wd);
+        push_named(i, &name, b"", Ev { gen: 0, wd, mask: FAN_RENAME | if isdir { IN_ISDIR } else { 0 }, cookie: pid, name: Vec::new(), ino: (0, 0), named: true })
+    });
 }
 
 /// FAN_OPEN_EXEC (non-perm): execve of `path` reaches the marks that cover it.
@@ -1057,26 +1098,46 @@ pub fn fan_open_exec(path: &[u8]) {
     let parent = split(path).map(|(p, _)| p);
     let (root, dev) = crate::fan_mount_of(path);
     let pid = sched::tgid_of(sched::current_pid()) as u32;
-    let mut keys: Vec<u64> = Vec::new();
-    {
-        let mut st = STATE.lock();
-        for (&inst, i) in st.insts.iter_mut() {
-            if !i.fan { continue; }
-            if i.watches.iter().any(|w| !w.mount && w.path == path && w.ignore & FAN_OPEN_EXEC != 0) { continue; }
-            let wd = i.watches.iter().find(|w| {
-                if w.mask & FAN_OPEN_EXEC == 0 || w.ignore & FAN_OPEN_EXEC != 0 { return false; }
-                if w.mount { return mnt_match(w, &root, dev); }
-                w.path == path || (w.isdir && w.mask & FAN_ON_CHILD != 0 && parent == Some(&w.path[..]))
-            }).map(|w| w.wd);
-            let Some(wd) = wd else { continue };
-            if push(i, Ev { gen: 0, wd, mask: FAN_OPEN_EXEC, cookie: pid, name: path.to_vec(), ino: (0, 0), named: false }) { keys.push(key(inst)); }
-        }
-    }
-    wake(&keys);
+    each_inst(|i| {
+        if !i.fan || i.watches.iter().any(|w| !w.mount && w.path == path && w.ignore & FAN_OPEN_EXEC != 0) { return false; }
+        let wd = i.watches.iter().find(|w| {
+            if w.mask & FAN_OPEN_EXEC == 0 || w.ignore & FAN_OPEN_EXEC != 0 { return false; }
+            if w.mount { return mnt_match(w, &root, dev); }
+            w.path == path || (w.isdir && w.mask & FAN_ON_CHILD != 0 && parent == Some(&w.path[..]))
+        }).map(|w| w.wd);
+        let Some(wd) = wd else { return false };
+        push_named(i, path, b"", Ev { gen: 0, wd, mask: FAN_OPEN_EXEC, cookie: pid, name: Vec::new(), ino: (0, 0), named: false })
+    });
 }
 
 #[cfg(test)]
 mod tests {
+    /// A name that is compared with is the one an event gets.
+    #[test]
+    fn names() {
+        use super::{is_joined, joined};
+        for (dir, name, full) in [(&b"/a"[..], &b"b"[..], &b"/a/b"[..]), (b"/", b"b", b"/b"), (b"/a", b"", b"/a"), (b"", b"b", b"b"), (b"", b"", b"")] {
+            assert_eq!(joined(dir, name).as_deref(), Some(full));
+            assert!(is_joined(full, dir, name));
+            assert!(!is_joined(b"/a/c", dir, name) && !is_joined(b"/ab", dir, name));
+        }
+    }
+
+    /// The queues of the watches that an event would have reached say once that it is lost.
+    #[test]
+    fn lost_events() {
+        use super::*;
+        let watch = |path: &[u8], ino: Id, isdir: bool, mount: bool| Watch { gen: 0, wd: 1, mask: IN_CLOSE_WRITE, ignore: 0, surv: false, ino, isdir, multi: false, mount, fs: false, dev: 7, path: path.to_vec(), hash: 0 };
+        let hit = |w: &Watch| hears(w, b"/d/f", Some(b"/d"), (1, 2), Some(7));
+        assert!(hit(&watch(b"/d/f", (0, 0), false, false)) && hit(&watch(b"/d", (0, 0), true, false)));
+        assert!(hit(&watch(b"/other", (1, 2), false, false)) && hit(&watch(b"/", (0, 0), true, true)));
+        assert!(!hit(&watch(b"/d/g", (1, 3), false, false)) && !hit(&watch(b"/", (0, 0), true, false)));
+        assert!(!hears(&watch(b"/", (0, 0), true, true), b"/d/f", Some(b"/d"), (1, 2), Some(8)));
+        let mut i = Instance { over: false, heads: 0, fid: 0, fan: false, perm: false, owner: 0, pend: Vec::new(), evflags: 0, next_wd: 1, queue: VecDeque::with_capacity(2), bytes: 0, seq: 0, watches: Vec::new(), charge: Vec::new() };
+        assert!(overflow(&mut i) && !overflow(&mut i));
+        assert_eq!((i.queue.len(), i.queue[0].mask, i.queue[0].wd), (1, IN_Q_OVERFLOW, -1));
+    }
+
     #[test]
     fn numbers() {
         use super::next_number;

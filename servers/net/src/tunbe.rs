@@ -351,7 +351,6 @@ fn make_stack(sid: Sid, mac: [u8; 6]) {
         pinned_dead: Vec::new(),
         icmp_peeked: alloc::collections::BTreeMap::new(),
         listens: Vec::new(),
-        inet_seq: alloc::collections::BTreeMap::new(),
         lo_tap: crate::lotap::Tap::new(),
     });
     drop(slot); // the adopters take it

@@ -650,6 +650,15 @@ pub fn kalloc_kill_on() -> bool { KALLOC_KILL.load(Ordering::Relaxed) }
 /// Processes ended because a kernel allocation that has no error path failed (since boot).
 pub fn kalloc_kills() -> usize { KALLOC_KILLS.load(Ordering::Relaxed) }
 
+/// The current process, if it may be ended right here (see [`kill_current_for_kalloc`]).
+pub fn endable() -> Option<Pid> {
+    // First the test that takes no lock: with it passed, `RUN_QUEUE` is not held here.
+    if !crate::irqctx::can_sleep() || crate::kalloc_wait_forbidden_reason().is_some() || crate::ksync::current_klocks() != 0 { return None; }
+    let pid = crate::current_pid();
+    let rq = crate::RUN_QUEUE.lock();
+    rq.find_pid(pid).filter(|t| !t.kthread && t.tgid > 1 && !t.group_killed && t.state != crate::task::TaskState::Zombie).map(|t| t.tgid)
+}
+
 /// Last resort for a failed allocation whose caller cannot take an error (called by the panic handler, before it does
 /// anything else): end the current process instead of the machine. Returns when that is not safe, and the panic goes on.
 ///
@@ -660,17 +669,7 @@ pub fn kalloc_kills() -> usize { KALLOC_KILLS.load(Ordering::Relaxed) }
 #[cold]
 pub fn kill_current_for_kalloc() {
     if !kalloc_kill_on() { return; }
-    // First the test that takes no lock: with it passed, `RUN_QUEUE` is not held here.
-    if !crate::irqctx::can_sleep() || crate::kalloc_wait_forbidden_reason().is_some() { return; }
-    let pid = crate::current_pid();
-    if crate::ksync::current_klocks() != 0 { return; }
-    let tgid = {
-        let rq = crate::RUN_QUEUE.lock();
-        match rq.find_pid(pid) {
-            Some(t) if !t.kthread && t.tgid > 1 && !t.group_killed && t.state != crate::task::TaskState::Zombie => t.tgid,
-            _ => return,
-        }
-    };
+    let Some(tgid) = endable() else { return };
     let mut name = [0u8; 32];
     let nl = crate::exe_basename(tgid, &mut name).unwrap_or(0).min(name.len());
     KALLOC_KILLS.fetch_add(1, Ordering::Relaxed);

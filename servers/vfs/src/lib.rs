@@ -1412,7 +1412,7 @@ pub fn dmabuf_fd_new(pid: u32, name: &[u8], pages: alloc::vec::Vec<usize>, len: 
             if full { tmpfs_pool_full(); }
             return Err(-28); // ENOSPC
         };
-        tmp.claim_nameless(idx, name);
+        if !tmp.claim_nameless(idx, name) { drop(tmp); tmpofd::put(pos); return Err(-12); }
         (tmp[idx].uid, tmp[idx].gid, tmp[idx].mode, tmp[idx].len) = (cred.euid, cred.egid, 0o600, len);
         tmp_stamp_new(&mut tmp[idx]);
         TMP_VMOS.lock()[idx] = Some(TmpVmo {
@@ -3109,7 +3109,7 @@ pub fn ofd_holder(pid: u32, id: u32) -> Option<(u32, usize)> {
     let find = |t: &mut ProcFdTable| t.fds.iter_used().find(|(_, f)| f.ofd == id).map(|(fd, _)| (t.pid, fd));
     if let Some(r) = with_tbl(pid, find).flatten() { return Some(r); }
     // One table at a time: a best-effort search (the caller re-checks).
-    all_tables().iter().find_map(|t| {
+    all_tables().into_iter().find_map(|t| {
         let mut g = t.lock();
         if g.pid == pid || g.dead { None } else { find(&mut g) }
     })
@@ -6507,11 +6507,11 @@ type FdTableGuard = sched::lockwatch::TrackedGuard<'static, ProcFdTable>;
 
 /// Every process's fd table, keyed by tgid.
 struct FdTables {
-    map: alloc::collections::BTreeMap<u32, FdTableRef>,
+    map: mm::hmap::HMap<u32, FdTableRef, 256>,
 }
 
 impl FdTables {
-    const fn new() -> Self { Self { map: alloc::collections::BTreeMap::new() } }
+    const fn new() -> Self { Self { map: mm::hmap::HMap::new() } }
 }
 
 static FD_TABLES: sched::lockwatch::TrackedMutex<FdTables, { sched::lockwatch::L_FD_TABLES }> =
@@ -6563,7 +6563,7 @@ fn table_ref(pid: u32) -> Option<FdTableRef> {
 
 /// `pid`'s table from the map, remembered in this CPU's cache.
 fn table_ref_uncached(pid: u32) -> Option<FdTableRef> {
-    let t = FD_TABLES.lock().map.get(&pid).cloned()?;
+    let t = FD_TABLES.lock().map.get(pid).cloned()?;
     if let Some(mut c) = tbl_cache_slot().try_lock() {
         // The table this replaces may be the last reference to a dead one;
         // dropping it frees memory, under no lock but this leaf.
@@ -6575,18 +6575,21 @@ fn table_ref_uncached(pid: u32) -> Option<FdTableRef> {
 /// The table `pid`, created empty if there is none. None: it isn't `who`'s any more. That is looked at under the map lock
 /// (`rekey_table_if`), so no table is made under a key that `who` has left.
 fn table_ref_or_create(who: u32, pid: u32) -> Option<FdTableRef> {
-    let mut m = FD_TABLES.lock();
-    if let Some(t) = m.map.get(&pid) { return Some(t.clone()); }
-    if tbl_key(who) != pid { return None; }
+    if let Some(t) = FD_TABLES.lock().map.get(pid) { return Some(t.clone()); }
+    // Made without the map lock, and thrown away when somebody else was faster.
     let t: FdTableRef = alloc::sync::Arc::new(FdTableLock::new_typed(ProcFdTable::new(pid)));
-    m.map.insert(pid, t.clone());
+    let n = mm::hmap::Node::new(pid, t.clone());
+    let mut m = FD_TABLES.lock();
+    if let Some(t) = m.map.get(pid) { return Some(t.clone()); }
+    if tbl_key(who) != pid { return None; }
+    m.map.insert(n);
     Some(t)
 }
 
 /// Every table, for a scan: references taken under the map lock, each table
 /// locked by the caller in turn.
-fn all_tables() -> alloc::vec::Vec<FdTableRef> {
-    FD_TABLES.lock().map.values().cloned().collect()
+fn all_tables() -> fscore::room::Long<FdTableRef> {
+    fscore::room::gather(|| FD_TABLES.lock(), |m| m.map.len(), |m, l| for t in m.map.values() { l.push(t.clone()); })
 }
 
 /// The status flags of the description `id` changed (`ofd::set_status`): copy them to every descriptor of it. Of two
@@ -7336,7 +7339,8 @@ pub fn init(owner_pid: u32) -> Option<u32> {
         // The pool starts empty; grow it so slot 0 exists (and is free).
         let first = tmp_free_named(&mut *tmp);
         debug_assert_eq!(first, Some(0));
-        tmp.claim(0, b"/run/user/0");
+        let named = tmp.claim(0, b"/run/user/0");
+        debug_assert!(named);
         tmp.set_dir(0);
         tmp[0].mode = 0o700;
         // The hidden superblock space for namespace tmpfs instances: created
@@ -8814,8 +8818,7 @@ fn inotify_split(path: &[u8]) -> Option<(&[u8], &[u8])> {
 /// tmpfs-pool spelling for a tmpfs path, the plain path for every other
 /// filesystem; the same normalisation `handle_inotify_add` stores).
 fn inotify_arg(msg: &Message, n: usize) -> Option<Vec<u8>> {
-    let (b, l) = read_cstr_raw(arg(msg, n) as usize)?;
-    let raw = &b[..l];
+    let raw = cstr_at(arg(msg, n) as usize)?;
     Some(tmpfs_path(raw).unwrap_or_else(|| strip_trailing_slash(raw)).to_vec())
 }
 
@@ -10479,7 +10482,7 @@ fn tmp_links(input: &[u8], follow_final: bool, hops: &mut u32, work: &mut usize)
                 if !is_last || follow_final || dot_end {
                     if let Some(idx) = tmp_find(&tmp, &path[..comp_end]) {
                         if tmp[idx].is_link {
-                            let target: Vec<u8> = tmp_link_text(&tmp, idx).to_vec();
+                            let target: Vec<u8> = fscore::room::copy(tmp_link_text(&tmp, idx))?;
                             let tlen = target.len();
                             found = Some((comp_start, comp_end, target, tlen));
                             break;
@@ -11009,7 +11012,7 @@ fn gen_proc_system_file(buf: &[u8; TMP_BUF_SIZE], len: usize) -> Option<VnodeKin
         for i in (0..di).rev() { fake_path[fpl] = digits[i]; fpl += 1; }
     }
     PSYS_ORIGIN.lock().retain(|e| e.0 != idx);
-    tmp.claim_snap(idx, &fake_path[..fpl], Snap::System);
+    if !tmp.claim_snap(idx, &fake_path[..fpl], Snap::System) { return None; }
     let copy = len.min(TMP_BUF_SIZE);
     if !tmp_fill_kernel(&mut tmp, idx, &buf[..copy]) { tmp.release(idx); return None; }
     Some(VnodeKind::TmpFile { idx, pos: 0, writable: false, ofd: 0 })
@@ -11101,6 +11104,7 @@ fn gen_kmemstat() -> Option<VnodeKind> {
     w.s("\noom_wb_rounds "); w.i(sched::oom::wb::rounds() as isize);
     w.s("\noom_wb_pages "); w.i(sched::oom::wb::pages() as isize);
     w.s("\noom_kalloc_kills "); w.i(sched::oom::kalloc_kills() as isize);
+    w.s("\nkfail_locked "); w.i(mm::kfail::locked() as isize);
     w.s("\noom_user_refused "); w.i(mm::buddy::user_refused() as isize);
     w.s("\noom_fork_refused "); w.i(mm::buddy::admit_refused() as isize);
     for (n, v) in ["entered", "retries", "recovered", "null", "nowait", "dips"].iter().zip(mm::slab::slow_stats()) {
@@ -11429,7 +11433,7 @@ const TMPFS_INST_DIR: &[u8] = b"/.leandros-sb/tmpfs";
 fn tmpfs_inst_mkdir(tmp: &mut TmpPool, path: &[u8], uid: u32, gid: u32, mode: u16) -> Result<(), i32> {
     if tmp_find(tmp, path).is_some() { return Err(-17); }
     let idx = tmp_free_named(tmp).ok_or(-28)?;
-    tmp.claim(idx, path);
+    if !tmp.claim(idx, path) { return Err(-12); }
     tmp.set_dir(idx);
     tmp[idx].uid = uid;
     tmp[idx].gid = gid;
@@ -12766,7 +12770,7 @@ fn gen_proc_system_content(path: &[u8], root: bool, buf: &mut [u8; TMP_BUF_SIZE]
 fn proc_snapshot(fake: &[u8], data: &[u8], is_dir: bool) -> Option<VnodeKind> {
     let mut tmp = TMP_FILES.lock();
     let idx = tmp_free_slot(&mut *tmp)?;
-    tmp.claim_snap(idx, fake, Snap::Proc);
+    if !tmp.claim_snap(idx, fake, Snap::Proc) { return None; }
     if is_dir { tmp.set_dir(idx); tmp[idx].mode = proc_folder_mode(fake) as _; }
     if !tmp_fill_kernel(&mut tmp, idx, data) { tmp.release(idx); return None; }
     Some(VnodeKind::TmpFile { idx, pos: 0, writable: false, ofd: 0 })
@@ -12791,7 +12795,7 @@ fn snap_pieces(fake: &[u8], snap: Snap, fill: impl FnOnce(&mut dyn FnMut(&[u8]) 
     vmo.len = off;
     let mut tmp = TMP_FILES.lock();
     let Some(idx) = tmp_free_slot(&mut *tmp) else { let _ = vmo_free_owned(vmo); return None };
-    tmp.claim_snap(idx, fake, snap);
+    if !tmp.claim_snap(idx, fake, snap) { let _ = vmo_free_owned(vmo); return None; }
     let mut vmos = TMP_VMOS.lock();
     if let Some(old) = vmos[idx].take() { let _ = vmo_free_owned(old); }
     tmp[idx].len = off;
@@ -12816,7 +12820,7 @@ fn snap_writable(pid: u32, fake: &[u8], w: SnapSet, data: &[u8]) -> Option<Vnode
 fn snap_writable_by(op: sched::ns::Opener, fake: &[u8], w: SnapSet, data: &[u8]) -> Option<VnodeKind> {
     let mut tmp = TMP_FILES.lock();
     let idx = tmp_free_slot(&mut *tmp)?;
-    tmp.claim_snap(idx, fake, Snap::Set(w));
+    if !tmp.claim_snap(idx, fake, Snap::Set(w)) { return None; }
     if !tmp_fill_kernel(&mut tmp, idx, data) { tmp.release(idx); return None; }
     SNAP_OPENERS.lock()[idx] = Some(op);
     Some(VnodeKind::TmpFile { idx, pos: 0, writable: true, ofd: 0 })
@@ -12907,7 +12911,7 @@ fn gen_pollfds() -> Option<VnodeKind> {
         let _ = writeln!(s, "task {} {} sc={} in_sc_ms={} mask={:#x} listen={} wakes={}",
                          w.pid, w.tgid, w.sc, w.in_sc_ns / 1_000_000, w.poll_mask, w.listen as u8, w.poll_wakes);
         let Some(t) = FD_TABLES.try_lock() else { let _ = writeln!(s, "  fd_tables busy"); continue };
-        let Some(tr) = t.map.get(&w.tgid) else { continue };
+        let Some(tr) = t.map.get(w.tgid) else { continue };
         let Some(tb) = tr.try_lock() else { let _ = writeln!(s, "  fd_table busy"); continue };
         let mut n = 0;
         for (fd, f) in tb.fds.iter_used() {
@@ -13335,7 +13339,7 @@ fn gen_proc_self_file(pid: u32, path: &[u8]) -> Option<VnodeKind> {
         while n > 0 { digits[di] = b'0' + (n % 10) as u8; di += 1; n /= 10; }
         for i in (0..di).rev() { fake_path[fpl] = digits[i]; fpl += 1; }
     }
-    tmp.claim_snap(idx, &fake_path[..fpl], Snap::Proc);
+    if !tmp.claim_snap(idx, &fake_path[..fpl], Snap::Proc) { return None; }
     // Copy the generated content into the data buffer.
     let copy = len.min(TMP_BUF_SIZE);
     if !tmp_fill_kernel(&mut tmp, idx, &buf[..copy]) { tmp.release(idx); return None; }
@@ -14210,7 +14214,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
                     // The kernel makes a memfd under such a name and takes the name away at once.
                     match tmp_free(&mut tmp, !path.starts_with(b"/tmp/memfd:")) {
                         Some(idx) => {
-                            tmp.claim(idx, path);
+                            if !tmp.claim(idx, path) { return err_reply(-12); }
                             tmp[idx].is_dir   = false;
                             tmp[idx].uid      = cred.euid;
                             tmp[idx].gid      = cred.egid;
@@ -16237,8 +16241,9 @@ fn copy_fd_table_whole(src_pid: u32, dst_key: u32, owner: u32) -> Result<bool, i
     };
     let child = ProcFdTable { pid: dst_key, owner, files: new_files(), fds, limit, dead: false, multi: false, no_fd: -24, held: false };
     let child: FdTableRef = alloc::sync::Arc::new(FdTableLock::new_typed(child));
-    let stale = FD_TABLES.lock().map.insert(dst_key, child);
-    if let Some(stale) = stale {
+    let n = mm::hmap::Node::new(dst_key, child);
+    let stale = FD_TABLES.lock().map.insert(n);
+    if let Some(stale) = stale.map(|n| n.val) {
         // A table left behind by an earlier process with this pid would
         // leak its references; it cannot happen (close_all runs at exit),
         // but if it did, keep the new one and say so.
@@ -16264,18 +16269,19 @@ pub fn rekey_table_if(from: u32, to: u32, wait: bool, rename: impl Fn() -> bool)
     }
     let mut m = FD_TABLES.lock();
     // Made since the lookup. The map lock comes after the table's.
-    if slot.guard.is_none() && m.map.contains_key(&from) { return None; }
+    if slot.guard.is_none() && m.map.contains(from) { return None; }
     if !rename() { return Some(false); }
-    let Some(t) = m.map.remove(&from) else { return Some(true) };
+    let Some(mut t) = m.map.take(from) else { return Some(true) };
     let g = slot.get();
     g.pid = to;
     // The process it belongs to, or no process: a table left to its sharers is not the old owner's, whose record locks and
     // limit have nothing to do with it any more.
     g.owner = to;
-    let stale = m.map.insert(to, t);
+    t.key = to;
+    let stale = m.map.insert(t);
     drop(m);
     slot.release();
-    if let Some(stale) = stale { stale.lock().dead = true; }
+    if let Some(stale) = stale { stale.val.lock().dead = true; }
     Some(true)
 }
 
@@ -16379,8 +16385,8 @@ fn handle_exec_cloexec(pid: u32) -> Message {
 fn handle_close_all(pid: u32) -> Message {
     // As in handle_close: once the table is out of the map only this call knows its files.
     let _f = sched::ksync::MustFinish::new();
-    let gone = FD_TABLES.lock().map.remove(&pid);
-    if let Some(t) = gone {
+    let gone = FD_TABLES.lock().map.take(pid);
+    if let Some(t) = gone.map(|n| n.val) {
         // Out of the map; a caller that looked the table up before this and
         // locks it after sees it dead and installs nothing (`TblSlot::holds`).
         let (owner, files) = {
@@ -17416,6 +17422,7 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize, h: Held)
             let t = TMP_FILES.lock();
             if !t[i].in_use() || !t[i].is_dir { return err_reply(-20); } // ENOTDIR
             tmp_dir_len = t[i].path().len();
+            if tmp_dir_buf.try_reserve_exact(tmp_dir_len).is_err() { return err_reply(-12); }
             tmp_dir_buf.extend_from_slice(t[i].path());
             drop(t);
             dir_is_tmp = true;
@@ -17996,18 +18003,14 @@ fn is_duplicated(path: &[u8]) -> bool {
 /// `KPath`) of at most HOST_PATH_MAX bytes, NUL included. `None` for a null
 /// pointer or no NUL in range. Heap-held: handlers keep two of these, and
 /// several frames of them can be live on one kernel stack.
-fn read_cstr_raw(ptr: usize) -> Option<(Vec<u8>, usize)> {
+fn read_cstr_raw(ptr: usize) -> Option<(Vec<u8>, usize)> { cstr_at(ptr).map(|s| (s.to_vec(), s.len())) }
+/// The argument itself, for the length of the call: no copy, so also for a place that holds a spin lock.
+fn cstr_at<'a>(ptr: usize) -> Option<&'a [u8]> {
     if ptr == 0 { return None; }
     let p = ptr as *const u8;
-    let mut len = 0usize;
-    while len < HOST_PATH_MAX {
-        if unsafe { *p.add(len) } == 0 {
-            let v = unsafe { core::slice::from_raw_parts(p, len) }.to_vec();
-            return Some((v, len));
-        }
-        len += 1;
-    }
-    None
+    // SAFETY: a kernel buffer of the running call with a NUL in it (see above); nothing after the NUL is read.
+    let len = (0..HOST_PATH_MAX).find(|&i| unsafe { *p.add(i) } == 0)?;
+    Some(unsafe { core::slice::from_raw_parts(p, len) })
 }
 
 fn path_eq(buf: &[u8], len: usize, path: &[u8]) -> bool {
@@ -20503,7 +20506,7 @@ fn handle_mkdir(pid: u32, path_ptr: usize, mode: u32) -> Message {
             Some(i) => i,
             None    => return err_reply(-28), // ENOSPC
         };
-        tmp.claim(idx, path);
+        if !tmp.claim(idx, path) { return err_reply(-12); }
         tmp.set_dir(idx);
         tmp[idx].uid  = cred.euid;
         tmp[idx].gid  = cred.egid;
@@ -20567,7 +20570,7 @@ fn handle_mknod(pid: u32, path_ptr: usize, mode: u32, dev: u64) -> Message {
             Some(i) => i,
             None    => return err_reply(-28), // ENOSPC
         };
-        tmp.claim(idx, path);
+        if !tmp.claim(idx, path) { return err_reply(-12); }
         tmp[idx].is_dir  = false;
         tmp[idx].is_fifo = ftype == S_IFIFO;
         if ftype == S_IFSOCK {
@@ -21016,7 +21019,7 @@ fn unix_bind_step(pid: u32, path: &[u8], sock_id: u64, on: Option<(u32, u8)>) ->
     let idx = match tmp_free_named(&mut *tmp) {
         Some(i) => i, None => return Ok(-28), // ENOSPC
     };
-    tmp.claim(idx, tpath);
+    if !tmp.claim(idx, tpath) { return Ok(-12); }
     tmp[idx].is_sock = true;
     tmp[idx].sock_id = sock_id;
     tmp[idx].uid  = cred.euid;
@@ -21365,7 +21368,7 @@ fn handle_symlink(pid: u32, target_ptr: usize, link_ptr: usize) -> Message {
             Some(i) => i,
             None    => return err_reply(-28), // ENOSPC
         };
-        tmp.claim(idx, path);
+        if !tmp.claim(idx, path) { return err_reply(-12); }
         tmp[idx].is_link = true;
         // Symlink permission bits are 0777 everywhere and are never consulted;
         // the target's bits are what govern access.
@@ -21374,7 +21377,7 @@ fn handle_symlink(pid: u32, target_ptr: usize, link_ptr: usize) -> Message {
         tmp[idx].gid  = cred.egid;
         tmp_dir_group(&mut tmp, idx, path, &cred);
         tmp[idx].len  = tlen;
-        tmp[idx].link = tbuf[..tlen].to_vec();
+        tmp[idx].link = tbuf;
         tmp_stamp_new(&mut tmp[idx]);
         return ok_reply();
     }
@@ -21569,7 +21572,7 @@ fn handle_link(pid: u32, old_ptr: usize, new_ptr: usize, src: usize, bare: u64, 
                 Some(i) => i,
                 None    => return err_reply(-28), // ENOSPC
             };
-            tmp.claim(idx, new);
+            if !tmp.claim(idx, new) { return err_reply(-12); }
             // The alias carries no bytes of its own — everything that reads
             // content goes through tmp_owner() to `owner`. Mode/uid/gid are
             // mirrored only so a lock-free peek at the slot isn't nonsense;
@@ -22419,8 +22422,9 @@ fn xattr_proxy_seen(port: u32, tag: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4:
 
 fn tmp_setxattr_local(tmp: &mut TmpPool, owner: usize, cred: &xattr::Cred,
                       name_ptr: usize, val_ptr: usize, size: usize, flags: u32) -> Message {
-    let (e, xa) = tmp.entry_xattr_mut(owner);
-    let (nbuf, nlen) = match read_cstr_raw(name_ptr) { Some(r) => r, None => return err_reply(-14) };
+    let Some((e, xa)) = tmp.entry_xattr_mut(owner) else { return err_reply(-12) };
+    let Some(nbuf) = cstr_at(name_ptr) else { return err_reply(-14) };
+    let nlen = nbuf.len();
     if nlen == 0 || nlen > xattr::XATTR_NAME_MAX { return err_reply(-xattr::ERANGE); }
     let (idx, suf) = match xattr::split_name(&nbuf[..nlen]) {
         Some(v) => v, None => return err_reply(-xattr::EOPNOTSUPP),
@@ -22483,7 +22487,8 @@ fn tmp_setxattr_local(tmp: &mut TmpPool, owner: usize, cred: &xattr::Cred,
 fn tmp_getxattr_local(tmp: &TmpPool, owner: usize, cred: &xattr::Cred,
                       name_ptr: usize, val_ptr: usize, size: usize) -> Message {
     let (e, xa) = (&tmp[owner], tmp.xattr(owner));
-    let (nbuf, nlen) = match read_cstr_raw(name_ptr) { Some(r) => r, None => return err_reply(-14) };
+    let Some(nbuf) = cstr_at(name_ptr) else { return err_reply(-14) };
+    let nlen = nbuf.len();
     if nlen == 0 || nlen > xattr::XATTR_NAME_MAX { return err_reply(-xattr::ERANGE); }
     let (idx, suf) = match xattr::split_name(&nbuf[..nlen]) {
         Some(v) => v, None => return err_reply(-xattr::EOPNOTSUPP),
@@ -22524,8 +22529,9 @@ fn tmp_listxattr_local(tmp: &TmpPool, owner: usize, host_root: bool, list_ptr: u
 }
 
 fn tmp_removexattr_local(tmp: &mut TmpPool, owner: usize, cred: &xattr::Cred, name_ptr: usize) -> Message {
-    let (e, xa) = tmp.entry_xattr_mut(owner);
-    let (nbuf, nlen) = match read_cstr_raw(name_ptr) { Some(r) => r, None => return err_reply(-14) };
+    let Some((e, xa)) = tmp.entry_xattr_mut(owner) else { return err_reply(-12) };
+    let Some(nbuf) = cstr_at(name_ptr) else { return err_reply(-14) };
+    let nlen = nbuf.len();
     if nlen == 0 || nlen > xattr::XATTR_NAME_MAX { return err_reply(-xattr::ERANGE); }
     let (idx, suf) = match xattr::split_name(&nbuf[..nlen]) {
         Some(v) => v, None => return err_reply(-xattr::EOPNOTSUPP),

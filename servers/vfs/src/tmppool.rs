@@ -448,15 +448,22 @@ impl TmpPool {
 
     /// Reset slot `idx` to a fresh in-use entry with `path` (all other fields
     /// zero, no xattrs), which counts for the calling task's user. Callers have length-checked `path` against `MAX_TMP_PATH`.
-    pub(crate) fn claim(&mut self, idx: usize, path: &[u8]) { self.claim_as(idx, path, Snap::No, false) }
+    /// False: no memory for the name, and the slot is as it was.
+    #[must_use]
+    pub(crate) fn claim(&mut self, idx: usize, path: &[u8]) -> bool { self.claim_as(idx, path, Snap::No, false) }
     /// The same for a snapshot of the kernel: an fd-owned slot that no lookup finds. `path` is only what readlink of the fd shows.
-    pub(crate) fn claim_snap(&mut self, idx: usize, path: &[u8], snap: Snap) { self.claim_as(idx, path, snap, true) }
+    #[must_use]
+    pub(crate) fn claim_snap(&mut self, idx: usize, path: &[u8], snap: Snap) -> bool { self.claim_as(idx, path, snap, true) }
     /// The same for a file that never has a name (a dma-buf): `path` is shown as that of a deleted file.
-    pub(crate) fn claim_nameless(&mut self, idx: usize, path: &[u8]) {
-        self.claim_as(idx, path, Snap::No, true);
+    #[must_use]
+    pub(crate) fn claim_nameless(&mut self, idx: usize, path: &[u8]) -> bool {
+        if !self.claim_as(idx, path, Snap::No, true) { return false; }
         self.e[idx].unlinked = true;
+        true
     }
-    fn claim_as(&mut self, idx: usize, path: &[u8], snap: Snap, ephemeral: bool) {
+    fn claim_as(&mut self, idx: usize, path: &[u8], snap: Snap, ephemeral: bool) -> bool {
+        // The pool's spin lock is held: the heap cannot wait for memory here.
+        let Ok(name) = fscore::room::copy(&path[..path.len().min(MAX_TMP_PATH - 1)]) else { return false };
         self.release(idx);
         let uid = sched::cred::payer().uid;
         // No memory for a new user's count: this one goes uncounted.
@@ -473,13 +480,13 @@ impl TmpPool {
         e.ino = 0x2000_0000 + self.next_ino;
         self.next_serial += 1;
         e.serial = self.next_serial;
-        let n = path.len().min(MAX_TMP_PATH - 1);
-        e.path = path[..n].to_vec();
+        e.path = name;
         if !ephemeral { e.on = crate::tmp_mnt_of(path); }
         self.used[idx / 64] |= 1u64 << (idx % 64);
         self.count += 1;
         if !ephemeral { self.index_insert(idx); }
         self.fsck("claim");
+        true
     }
 
     /// Free slot `idx` (no-op when already free). The caller has released
@@ -612,12 +619,12 @@ impl TmpPool {
     #[inline] pub(crate) fn xattr_mut(&mut self, idx: usize) -> &mut XattrArena {
         self.xattr[idx].get_or_insert_with(|| alloc::boxed::Box::new([0u8; xattr::TMP_XATTR_ARENA]))
     }
-    /// Entry `idx` and its xattr arena, both mutable (allocating the arena).
+    /// Entry `idx` and its xattr arena, both mutable (allocating the arena). None: no memory for it.
     #[inline] pub(crate) fn entry_xattr_mut(&mut self, idx: usize)
-        -> (&mut TmpFileEntry, &mut XattrArena)
+        -> Option<(&mut TmpFileEntry, &mut XattrArena)>
     {
-        let a = self.xattr[idx].get_or_insert_with(|| alloc::boxed::Box::new([0u8; xattr::TMP_XATTR_ARENA]));
-        (&mut self.e[idx], a)
+        if self.xattr[idx].is_none() { self.xattr[idx] = Some(fscore::synth::try_box([0u8; xattr::TMP_XATTR_ARENA])?); }
+        Some((&mut self.e[idx], self.xattr[idx].as_deref_mut()?))
     }
 
     // ── self-check ──────────────────────────────────────────────────────────
