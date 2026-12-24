@@ -167,7 +167,15 @@ IPv6 is built bottom-up in the same smoltcp stacks, in layers that each shipped 
 
 ### Dummy and VLAN links
 
-`ip link add … type dummy` makes an interface that holds addresses and drops what is sent out of it. `ip link add link eth0 name eth0.10 type vlan id 10` makes an 802.1Q interface on a NIC, veth, tap, bridge or dummy; a tagged frame that arrives there goes to the VLAN's own stack before a bridge or the forwarding path sees it, and a VLAN goes with the interface below. A tag with id 0 is a priority only: without a VLAN 0 there the frame counts as untagged. On a NIC its MTU is at most 1496, since the drivers send no frame longer than 1514 bytes. Not done: 802.1ad and a VLAN in a VLAN, a dummy or VLAN as a bridge port, NAT and forwarding from containers out of a VLAN, the carrier of a NIC below, and the `macvlan` and `vxlan` kinds and policy rules, which are `EOPNOTSUPP`.
+`ip link add … type dummy` makes an interface that holds addresses and drops what is sent out of it. `ip link add link eth0 name eth0.10 type vlan id 10` makes an 802.1Q interface on a NIC, veth, tap, bridge or dummy; a tagged frame that arrives there goes to the VLAN's own stack before a bridge or the forwarding path sees it, and a VLAN goes with the interface below. A tag with id 0 is a priority only: without a VLAN 0 there the frame counts as untagged. On a NIC its MTU is at most 1496, since the drivers send no frame longer than 1514 bytes. Not done: 802.1ad and a VLAN in a VLAN, a dummy or VLAN as a bridge port, NAT and forwarding from containers out of a VLAN, and the carrier of a NIC below.
+
+### MACVLAN and VXLAN links
+
+`ip link add link eth0 name mv0 type macvlan mode bridge` makes an interface with a MAC address of its own on a NIC, veth, tap, bridge or dummy (modes `private`, `vepa` and `bridge`; it can go to another namespace). As on Linux it can't talk to the interface below. The NIC must hand over frames for other addresses than its own: only `virtio-net` does so far, on another NIC the link is refused with `EOPNOTSUPP`.
+
+`ip link add vx0 type vxlan id 42 remote 192.0.2.2 dstport 4789 dev eth0` puts frames into UDP datagrams to another machine ([`vxlan.rs`](../../servers/net/src/vxlan.rs), format and address table in [`vxhdr.rs`](../../servers/net/src/vxhdr.rs)). A frame goes to the machine its receiver was last heard from, else to `remote`. The datagrams go through a socket on the stack of the interface below; without `dev` that is the one on the way to `remote` when the link is made. The MTU is at most that of the interface below less 50.
+
+Not done: MACVLAN `passthru` and `source`, multicast groups and IPv6 between VXLAN machines, `external` links, `bridge fdb` entries, and either kind as a bridge port. Policy rules (`ip rule`) and routing tables other than `main` are `EOPNOTSUPP`.
 
 ### Neighbours and counters
 

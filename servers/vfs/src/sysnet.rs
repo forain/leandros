@@ -15,6 +15,8 @@ pub enum Kind {
     Bridge,
     Dummy,
     Vlan,
+    Macvlan,
+    Vxlan,
 }
 
 /// Bridge parameters (times in 1/100 s).
