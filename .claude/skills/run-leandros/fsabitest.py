@@ -14,6 +14,8 @@ private CONFIG_MODULES=y variant of the tree (KMOD_EXTRA=hellofs) and boots it w
               mounts; fsopen does the same; an unknown / unaliased type name (nosuchfs, jfs, a path-like name) loads nothing
               and is ENODEV; /proc/filesystems lists the autoloaded type; char alias: opening an unclaimed 10:230 node loads
               hellofs; a second boot with modules.blacklist=hellofs refuses the autoload (ENODEV, module not loaded)
+  setting     module hello's setting in /sys/module/hello/parameters: shown, changed while the module runs, a value the module refuses
+              and one over the maximum change nothing, gone with the module
   whole run   no panic / oops / data abort / Zombie in the console log
 Usage: fsabitest.py [arch]   (default $LEANDROS_TEST_ARCH)
 """
@@ -185,6 +187,14 @@ def main():
         # modsplit W0: modules.softdep (hellofs -> hello) loaded the soft dependency first.
         o = run("grep -c '^hello ' /proc/modules; echo SD_END")
         check("autoload loaded the softdep module first (modules.softdep)", re.search(r"(^|\n)1\s", o.replace("\r", "")) is not None, o.strip()[-120:])
+        o = run("P=/sys/module/hello/parameters/level; echo PWAS=$(cat $P) MODE=$(stat -c %a $P); echo 5 > $P; echo PSET=$? PIS=$(cat $P); "
+                "(echo 7 > $P) 2>/dev/null; echo PREF=$? PIS2=$(cat $P); (echo 10 > $P) 2>/dev/null; echo PMAX=$? PIS3=$(cat $P); "
+                "kmodctl rmmod hello; echo HRM=$?; test -e $P; echo PGONE=$?; kmodctl load hello; echo PNEW=$(cat $P); echo P_END")
+        check("a loadable module's setting is shown, mode 0644", "PWAS=1 MODE=644" in o, o.strip()[-300:])
+        check("and can be changed while the module runs", "PSET=0 PIS=5" in o, o.strip()[-300:])
+        check("a value the module refuses changes nothing", re.search(r"PREF=[1-9]\d* PIS2=5", o) is not None, o.strip()[-300:])
+        check("a value over the maximum changes nothing", re.search(r"PMAX=[1-9]\d* PIS3=5", o) is not None, o.strip()[-300:])
+        check("the setting goes with the module and starts anew", "HRM=0" in o and "PGONE=1" in o and "PNEW=1" in o, o.strip()[-300:])
         o = run("umount /mnt/h; kmodctl rmmod hellofs; echo RM_RC=$?; grep -c hellofs /proc/filesystems; mkdir -p /mnt/nx; mount -t nosuchfs none /mnt/nx; echo NX_RC=$?; "
                 "mount -t jfs none /mnt/nx; echo JFS_RC=$?; mount -t '../hellofs' none /mnt/nx; echo PATH_RC=$?; mount -t 'hellofs;x' none /mnt/nx; echo CHR_RC=$?; "
                 "grep -c '^hellofs ' /proc/modules; grep -c nosuchfs /proc/filesystems; echo NX_END")
