@@ -8,20 +8,25 @@
 //! * `lockdep=1`: log each finding once, with the lock class and the two code
 //!   sites. `lockdep=strict`: panic at the first finding.
 //!
-//! Lock class = the lock word's address (a static, or one heap object) with
-//! the first acquire's `file:line` as its name. Hooked: every vendored
+//! Lock class = the key given at the acquire (`spin::held::LockKey`: a static that
+//! all locks of one kind share, e.g. the rings of all pipes), or else the lock word's address (a static, or one
+//! heap object) with the first acquire's `file:line` as its name. Two locks of one key held together are a finding,
+//! unless the second acquire is marked (`LD_NESTED`) and says which one comes first. Give a key to every kind that
+//! has more than a few locks: `/proc/lockdep` names the sites that made most classes. Hooked: every vendored
 //! `spin::Mutex` (`held::set_lockdep_hook`), `RawSpinLock`/`KSpinLock`,
 //! `cpuq` RQ locks, `FB_IN_WRITE`, `irq_save`/`irq_restore` pairs, the
 //! `QUIESCE_TGID` slot (checked, not held), `irq_window`/`irq_halt_until`,
 //! IRQ entry/exit, syscall exit. Not hooked yet: `spin::RwLock` and the
-//! per-module `spin` copies (they need the I1a `kapi_irqoff_lock_*` ABI),
+//! per-module `spin` copies (they need the I1a `kapi_irqoff_lock_*` ABI; so no key or site
+//! in a module that can be unloaded gets into the tables),
 //! `TrackedMutex` (sleeping; `might_sleep` covers it), NMI/#MC entry (the
 //! flag and `call_once` check exist: `nmi_enter`/`nmi_exit`).
 
 use core::fmt::Write;
 use core::panic::Location;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use lockdep_core::{Core, Ctx, Out, Report, HANDROLLED, IRQSAFE, PLAIN, SLEEPSLOT};
+use lockdep_core::{Core, Ctx, Lock, Out, Report, HANDROLLED, IRQSAFE, KEYED, PLAIN, SLEEPSLOT};
+use spin::held::LockKey;
 
 use crate::MAX_CPUS;
 
@@ -90,39 +95,48 @@ pub fn set_mode(m: u32) {
     if m != 0 { spin::held::set_lockdep_hook(spin_hook); }
 }
 
-fn spin_hook(ev: u8, addr: usize, loc: Option<&'static Location<'static>>) {
+fn spin_hook(ev: u8, addr: usize, key: Option<&'static LockKey>, loc: Option<&'static Location<'static>>) {
     if !on() { return; }
+    let l = Lock { nested: ev == spin::held::LD_NESTED, ..lock(addr, key) };
     match ev {
-        spin::held::LD_ENTER => acquire(addr, PLAIN, loc, true),
-        spin::held::LD_TRY => acquire(addr, PLAIN, loc, false),
+        spin::held::LD_ENTER | spin::held::LD_NESTED => acquire(l, PLAIN, loc, true),
+        spin::held::LD_TRY => acquire(l, PLAIN, loc, false),
         _ => release(addr),
     }
 }
 
-/// An acquire of the lock at `key`.
 #[inline]
-pub fn acquire(key: usize, kind: u32, loc: Option<&'static Location<'static>>, blocking: bool) {
-    let s = site(loc);
-    guarded(|c, o| CORE.acquire(c, key, kind, s, ctx(c), blocking, o));
-}
+fn lock(addr: usize, key: Option<&'static LockKey>) -> Lock { Lock { addr, key: key.map_or(0, |k| k as *const _ as usize), nested: false } }
 
 #[inline]
-pub fn release(key: usize) {
+fn acquire(l: Lock, kind: u32, loc: Option<&'static Location<'static>>, blocking: bool) {
+    let s = site(loc);
+    guarded(|c, o| CORE.acquire(c, l, kind, s, ctx(c), blocking, o));
+}
+
+/// Release of the lock at `addr`, with a key or without.
+#[inline]
+pub fn release(addr: usize) {
     let c = cpu();
     if BUSY[c].swap(true, Relaxed) { return; }
-    CORE.release(c, key);
+    CORE.release(c, addr);
     BUSY[c].store(false, Relaxed);
 }
 
 /// IRQ-safe lock (`RawSpinLock`/`KSpinLock`): taken after `irq_save`.
 #[inline]
 #[track_caller]
-pub fn acquire_irqsafe(key: usize, blocking: bool) { acquire(key, IRQSAFE, Some(Location::caller()), blocking) }
+pub fn acquire_irqsafe(addr: usize, blocking: bool) { acquire(Lock::at(addr), IRQSAFE, Some(Location::caller()), blocking) }
+
+/// [`acquire_irqsafe`] of one of many locks of a kind.
+#[inline]
+#[track_caller]
+pub fn acquire_irqsafe_keyed(addr: usize, key: &'static LockKey, blocking: bool) { acquire(lock(addr, Some(key)), IRQSAFE, Some(Location::caller()), blocking) }
 
 /// A hand-rolled lock (cpuq RQ, `FB_IN_WRITE`).
 #[inline]
 #[track_caller]
-pub fn acquire_handrolled(key: usize, blocking: bool) { acquire(key, HANDROLLED, Some(Location::caller()), blocking) }
+pub fn acquire_handrolled(addr: usize, blocking: bool) { acquire(Lock::at(addr), HANDROLLED, Some(Location::caller()), blocking) }
 
 /// A sleep-style ownership slot (`QUIESCE_TGID`, AS `busy`): checked at
 /// acquire (never in IRQ; the caller must hold nothing) but not kept on the
@@ -133,7 +147,7 @@ pub fn slot_acquire(key: usize, must_hold_nothing: bool) {
     let s = Location::caller() as *const _ as usize;
     guarded(|c, o| {
         if must_hold_nothing { CORE.assert_clear(c, key, SLEEPSLOT, s, o); }
-        CORE.acquire(c, key, SLEEPSLOT, s, ctx(c), true, o);
+        CORE.acquire(c, Lock::at(key), SLEEPSLOT, s, ctx(c), true, o);
         CORE.release(c, key);
     });
 }
@@ -196,7 +210,9 @@ fn dump_held(c: usize, what: &str, from: usize) {
     if CORE.held_at(c, i).is_none() { return; }
     let _ = write!(Raw, "[LOCKDEP] held at {} on cpu {}:\n", what, c);
     while let Some((k, kind, site)) = CORE.held_at(c, i) {
-        let _ = write!(Raw, "[LOCKDEP]   #{} class {:#x} ({}) acquired at ", i, k, lockdep_core::kind_text(kind));
+        let _ = write!(Raw, "[LOCKDEP]   #{} class ", i);
+        fmt_class(&mut Raw, k, kind);
+        let _ = Raw.write_str(" acquired at ");
         fmt_site(&mut Raw, site);
         let _ = Raw.write_str("\n");
         i += 1;
@@ -249,11 +265,24 @@ fn fmt_site(w: &mut impl Write, s: usize) {
     }
 }
 
+/// The name of a class with a key, the address of any other; and its kind.
+fn fmt_class(w: &mut impl Write, key: usize, kind: u32) {
+    let _ = if kind & KEYED != 0 {
+        // SAFETY: with KEYED the key came from a `&'static LockKey`, in the kernel's own image (see `LockKey`).
+        write!(w, "\"{}\"", unsafe { &*(key as *const LockKey) }.0)
+    } else {
+        write!(w, "{:#x}", key)
+    };
+    let _ = write!(w, " ({})", lockdep_core::kind_text(kind));
+}
+
 fn fmt_report(w: &mut impl Write, r: &Report) {
     let tag = if SELFTEST.load(Relaxed) { "[LOCKDEP-SELFTEST]" } else { "[LOCKDEP]" };
     let _ = write!(w, "{} {}: ", tag, lockdep_core::rule_text(r.rule));
     if r.key != 0 {
-        let _ = write!(w, "class {:#x} ({}) ", r.key, lockdep_core::kind_text(r.kind));
+        let _ = w.write_str("class ");
+        fmt_class(w, r.key, r.kind);
+        let _ = w.write_str(" ");
     }
     let _ = w.write_str("at ");
     fmt_site(w, r.site_a);
@@ -302,7 +331,8 @@ pub fn render(s: &mut impl core::fmt::Write) {
     for i in 0..lockdep_core::NCLASS {
         if let Some((k, kind, f, site)) = CORE.class_at(i) {
             if f == 0 && kind == PLAIN { continue; } // quiet plain classes: not interesting
-            let _ = write!(s, "{:#x} {} {}{}{} ", k, lockdep_core::kind_text(kind),
+            fmt_class(s, k, kind);
+            let _ = write!(s, " {}{}{} ",
                 if f & 8 != 0 { 'I' } else if f & 1 != 0 { 't' } else { '-' }, if f & 2 != 0 { 'O' } else { '-' }, if f & 4 != 0 { 'W' } else { '-' });
             fmt_site(s, site);
             let _ = s.write_str("\n");
@@ -358,7 +388,7 @@ pub fn selftest() -> (u32, u32) {
     let task_off = Ctx { in_irq: false, irq_on: false, in_nmi: false };
     let irq = Ctx { in_irq: true, irq_on: false, in_nmi: false };
     let nmi = Ctx { in_irq: false, irq_on: false, in_nmi: true };
-    let acq = |k: usize, kind: u32, ctx: Ctx, b: bool| { let mut o = Out::new(); core.acquire(0, k, kind, 0x10, ctx, b, &mut o); o };
+    let acq = |k: usize, kind: u32, ctx: Ctx, b: bool| { let mut o = Out::new(); core.acquire(0, Lock::at(k), kind, 0x10, ctx, b, &mut o); o };
     // R1: plain lock taken from an IRQ handler.
     chk(acq(0x1000, PLAIN, irq, true).has(R_IRQ_TAKES_PLAIN));
     chk(acq(0x1100, IRQSAFE, irq, true).n == 0);
@@ -382,6 +412,15 @@ pub fn selftest() -> (u32, u32) {
     let _ = acq(0x6100, IRQSAFE, task_off, true);
     chk(acq(0x6000, IRQSAFE, task_off, true).has(R_ORDER));
     core.release(0, 0x6000); core.release(0, 0x6100);
+    // R6 with a kind: the two orders come from different locks of it, without interrupts. R9: two of a kind, without and with the mark.
+    let of = |addr: usize, nested: bool| { let mut o = Out::new(); core.acquire(1, Lock { addr, key: 0x9000, nested }, PLAIN, 0x20, task_off, true, &mut o); o };
+    let other = || { let mut o = Out::new(); core.acquire(1, Lock::at(0x9100), PLAIN, 0x21, task_off, true, &mut o); o };
+    let _ = of(0x9200, false); chk(other().n == 0);
+    core.release(1, 0x9100); core.release(1, 0x9200);
+    let _ = other(); chk(of(0x9300, false).has(R_ORDER));
+    core.release(1, 0x9100);
+    chk(of(0x9400, true).n == 0);
+    chk(of(0x9500, false).has(R_SAME_KEY));
     // R7: blocking lock in NMI.
     chk(acq(0x7000, PLAIN, nmi, true).has(R_NMI));
     // R8: non-nested irq_restore.

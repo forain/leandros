@@ -1120,6 +1120,21 @@ fn t_lockdep() -> T {
     t.check(n4 == n3 + 1, "task takes B then A: inversion reported");
     { let _c = C.lock(); let _a = A.lock(); }
     t.check(sched::lockdep::nreports() == n4, "unrelated order C then A: silent");
+    // Locks of a kind (`LockKey`): K[i] stands for the i-th object.
+    use sched::lockwatch::TrackedMutex;
+    static KIND: spin::held::LockKey = spin::held::LockKey("ktest");
+    static K: [spin::Mutex<u32>; 3] = [const { spin::Mutex::new(0) }; 3];
+    static M2: spin::Mutex<u32> = spin::Mutex::new(0);
+    let new = |f: &dyn Fn()| { let n = sched::lockdep::nreports(); f(); sched::lockdep::nreports() - n };
+    t.check(new(&|| { let _k = K[0].lock_keyed(&KIND); let _m = M2.lock(); }) == 0, "a lock of a kind, then another lock: silent");
+    t.check(new(&|| { let _m = M2.lock(); let _k = K[1].lock_keyed(&KIND); }) == 1, "the other order with another lock of the kind: reported");
+    t.check(new(&|| { let _k = K[0].lock_keyed(&KIND); let _l = K[1].lock_keyed(&KIND); }) == 1, "two locks of a kind without the mark: reported");
+    t.check(new(&|| { let _k = K[0].lock_keyed(&KIND); K[1].ld_enter(spin::held::LD_NESTED, Some(&KIND)); let _l = K[1].try_lock_quiet(); }) == 0, "two locks of a kind with the mark: silent");
+    t.check(new(&|| { drop(K[0].lock_keyed(&KIND)); drop(K[2].lock_keyed(&KIND)); }) == 0, "one after the other: silent");
+    // As two pipes: the id of a TrackedMutex is its kind.
+    let (p, q) = (TrackedMutex::<u32>::new(sched::lockwatch::L_PIPE_RINGS, 0), TrackedMutex::<u32>::new(sched::lockwatch::L_PIPE_RINGS, 0));
+    t.check(new(&|| { let _p = p.lock(); let _q = q.lock_nested(); }) == 0, "two tracked locks of an id with the mark: silent");
+    t.check(new(&|| { let _p = p.lock(); let _q = q.lock(); }) == 1, "two tracked locks of an id without it: reported");
     sched::lockdep::selftest_mark(false);
     sched::lockdep::set_mode(prev);
     t

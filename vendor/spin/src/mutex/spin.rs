@@ -176,7 +176,20 @@ impl<T: ?Sized, R: RelaxStrategy> SpinMutex<T, R> {
     #[inline(always)]
     #[track_caller]
     pub fn lock(&self) -> SpinMutexGuard<T> {
-        crate::held::ld(crate::held::LD_ENTER, &self.lock as *const _ as usize, Some(core::panic::Location::caller()));
+        self.ld_enter(crate::held::LD_ENTER, None);
+        self.spin_in()
+    }
+
+    /// LeandrOS: [`lock`](Self::lock) of a lock that is one of many of a kind.
+    #[inline(always)]
+    #[track_caller]
+    pub fn lock_keyed(&self, key: &'static crate::held::LockKey) -> SpinMutexGuard<T> {
+        self.ld_enter(crate::held::LD_ENTER, Some(key));
+        self.spin_in()
+    }
+
+    #[inline(always)]
+    fn spin_in(&self) -> SpinMutexGuard<T> {
         // Can fail to lock even if the spinlock is not locked. May be more efficient than `try_lock`
         // when called in a loop.
         while self
@@ -199,6 +212,14 @@ impl<T: ?Sized, R: RelaxStrategy> SpinMutex<T, R> {
 }
 
 impl<T: ?Sized, R> SpinMutex<T, R> {
+    /// LeandrOS: tells the lock checker that the caller is about to wait for this lock: for a loop of its own around
+    /// [`try_lock_quiet`](Self::try_lock_quiet).
+    #[inline(always)]
+    #[track_caller]
+    pub fn ld_enter(&self, ev: u8, key: Option<&'static crate::held::LockKey>) {
+        crate::held::ld(ev, &self.lock as *const _ as usize, key, Some(core::panic::Location::caller()));
+    }
+
     /// Returns `true` if the lock is currently held.
     ///
     /// # Safety
@@ -222,7 +243,7 @@ impl<T: ?Sized, R> SpinMutex<T, R> {
         // LeandrOS: the release half of a forgotten guard (lock_api's
         // try_lock+forget / unlock, a guard re-taken around a section):
         // without it every forget/force_unlock pair leaked one count.
-        crate::held::ld(crate::held::LD_EXIT, &self.lock as *const _ as usize, None);
+        crate::held::ld(crate::held::LD_EXIT, &self.lock as *const _ as usize, None, None);
         crate::held::released();
         self.lock.store(false, Ordering::Release);
     }
@@ -244,6 +265,23 @@ impl<T: ?Sized, R> SpinMutex<T, R> {
     #[inline(always)]
     #[track_caller]
     pub fn try_lock(&self) -> Option<SpinMutexGuard<T>> {
+        let g = self.try_lock_quiet()?;
+        self.ld_enter(crate::held::LD_TRY, None);
+        Some(g)
+    }
+
+    /// LeandrOS: [`try_lock`](Self::try_lock) of a lock that is one of many of a kind.
+    #[inline(always)]
+    #[track_caller]
+    pub fn try_lock_keyed(&self, key: &'static crate::held::LockKey) -> Option<SpinMutexGuard<T>> {
+        let g = self.try_lock_quiet()?;
+        self.ld_enter(crate::held::LD_TRY, Some(key));
+        Some(g)
+    }
+
+    /// LeandrOS: [`try_lock`](Self::try_lock) after an [`ld_enter`](Self::ld_enter).
+    #[inline(always)]
+    pub fn try_lock_quiet(&self) -> Option<SpinMutexGuard<T>> {
         // The reason for using a strong compare_exchange is explained here:
         // https://github.com/Amanieu/parking_lot/pull/207#issuecomment-575869107
         if self
@@ -252,7 +290,6 @@ impl<T: ?Sized, R> SpinMutex<T, R> {
             .is_ok()
         {
             crate::held::acquired();
-            crate::held::ld(crate::held::LD_TRY, &self.lock as *const _ as usize, Some(core::panic::Location::caller()));
             Some(SpinMutexGuard {
                 lock: &self.lock,
                 data: unsafe { &mut *self.data.get() },
@@ -358,7 +395,7 @@ impl<'a, T: ?Sized> DerefMut for SpinMutexGuard<'a, T> {
 impl<'a, T: ?Sized> Drop for SpinMutexGuard<'a, T> {
     /// The dropping of the MutexGuard will release the lock it was created from.
     fn drop(&mut self) {
-        crate::held::ld(crate::held::LD_EXIT, self.lock as *const _ as usize, None);
+        crate::held::ld(crate::held::LD_EXIT, self.lock as *const _ as usize, None, None);
         self.lock.store(false, Ordering::Release);
         crate::held::released();
     }

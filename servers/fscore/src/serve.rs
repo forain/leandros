@@ -227,6 +227,9 @@ const LC_PN: usize = LC_N / LC_PARTS;
 type LcTab = Split<LcPart, { LC_CPUS * LC_PARTS }, 1>;
 type DTab = Split<Mutex<Bucket<DEnt>>, { DBUCKETS / 64 }, 64>;
 type ITab = Split<Mutex<Bucket<IEnt>>, { IBUCKETS / 64 }, 64>;
+/// Of the buckets of both, for the lock checker. Nobody holds two buckets of one kind.
+static DC: spin::held::LockKey = spin::held::LockKey("dentry cache bucket");
+static IC: spin::held::LockKey = spin::held::LockKey("inode cache bucket");
 type Gens = Split<AtomicU64, { GSH / 512 }, 512>;
 const IBUCKETS: usize = 512;
 const WAYS: usize = 8;
@@ -1036,7 +1039,7 @@ impl Serve {
         self.cgen.fetch_add(1, SeqCst);
         let g = &self.ngen[fnv(parent, name) % GSH];
         g.fetch_add(1, SeqCst);
-        self.dc[fnv(parent, name) % DBUCKETS].lock().v.retain(|e| !(e.parent == parent && &*e.name == name));
+        self.dc[fnv(parent, name) % DBUCKETS].lock_keyed(&DC).v.retain(|e| !(e.parent == parent && &*e.name == name));
         g.fetch_add(1, SeqCst);
         self.cgen.fetch_add(1, SeqCst);
     }
@@ -1053,7 +1056,7 @@ impl Serve {
         self.inval_seq.fetch_add(1, SeqCst);
         let g = &self.ngen[fnv(parent, name) % GSH];
         g.fetch_add(1, SeqCst);
-        let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
+        let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock_keyed(&DC);
         b.v.retain(|e| !(e.parent == parent && &*e.name == name));
         drop(b);
         g.fetch_add(1, SeqCst);
@@ -1074,7 +1077,7 @@ impl Serve {
         self.nocap.forget(ino);
         let g = &self.igen[gi_ino(ino)];
         g.fetch_add(1, SeqCst);
-        self.ic[fnv(ino, b"") % IBUCKETS].lock().v.retain(|e| e.ino != ino);
+        self.ic[fnv(ino, b"") % IBUCKETS].lock_keyed(&IC).v.retain(|e| e.ino != ino);
         if cb { self.fs.invalidate(Ino(ino), off, len); }
         g.fetch_add(1, SeqCst);
         self.cgen.fetch_add(1, SeqCst);
@@ -1093,8 +1096,8 @@ impl Serve {
     pub fn shrink_names(&self) -> usize {
         self.bump_ns_gen();
         let mut n = 0usize;
-        for b in self.dc.iter() { let mut g = b.lock(); n += g.v.len(); g.v.clear(); g.v.shrink_to_fit(); g.hand = 0; }
-        for b in self.ic.iter() { let mut g = b.lock(); n += g.v.len(); g.v.clear(); g.v.shrink_to_fit(); g.hand = 0; }
+        for b in self.dc.iter() { let mut g = b.lock_keyed(&DC); n += g.v.len(); g.v.clear(); g.v.shrink_to_fit(); g.hand = 0; }
+        for b in self.ic.iter() { let mut g = b.lock_keyed(&IC); n += g.v.len(); g.v.clear(); g.v.shrink_to_fit(); g.hand = 0; }
         { let mut m = self.walk_memo.lock(); n += m.len(); m.clear(); m.shrink_to_fit(); }
         n
     }
@@ -1219,7 +1222,7 @@ impl Serve {
     /// `(inode, generation, negative, keep)`; `keep`: a negative entry without expiry that is asked for at least the second time.
     fn dget(&self, host: &dyn Host, parent: u64, name: &[u8]) -> Option<(u64, u32, bool, bool)> {
         let ep = self.epoch();
-        let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
+        let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock_keyed(&DC);
         let i = b.v.iter().position(|e| e.parent == parent && &*e.name == name)?;
         let e = &mut b.v[i];
         if e.epoch != ep || (e.expires != TTL_FOREVER && host.now_ns() >= e.expires) { b.v.swap_remove(i); return None; }
@@ -1229,17 +1232,17 @@ impl Serve {
     }
     /// Is `(parent, name)` cached as missing? Does not count as a lookup of the name (`seen`).
     fn known_missing(&self, host: &dyn Host, parent: u64, name: &[u8]) -> bool {
-        let b = self.dc[fnv(parent, name) % DBUCKETS].lock();
+        let b = self.dc[fnv(parent, name) % DBUCKETS].lock_keyed(&DC);
         b.v.iter().find(|e| e.parent == parent && &*e.name == name)
             .map_or(false, |e| e.neg && e.epoch == self.epoch() && (e.expires == TTL_FOREVER || host.now_ns() < e.expires))
     }
     /// Drop the dentry `(parent, name)` if it still is the one of this inode.
     fn dforget(&self, parent: u64, name: &[u8], ino: u64, gen: u32) {
-        self.dc[fnv(parent, name) % DBUCKETS].lock().v.retain(|e| !(e.parent == parent && &*e.name == name && e.ino == ino && e.gen == gen));
+        self.dc[fnv(parent, name) % DBUCKETS].lock_keyed(&DC).v.retain(|e| !(e.parent == parent && &*e.name == name && e.ino == ino && e.gen == gen));
     }
     /// The dentry `(parent, name)` is cached with no expiry.
     fn dexp_forever(&self, parent: u64, name: &[u8]) -> bool {
-        let b = self.dc[fnv(parent, name) % DBUCKETS].lock();
+        let b = self.dc[fnv(parent, name) % DBUCKETS].lock_keyed(&DC);
         b.v.iter().any(|e| e.parent == parent && &*e.name == name && e.expires == TTL_FOREVER)
     }
     /// The guard an unlink reads BEFORE its filesystem call, for `dput_gone`.
@@ -1282,7 +1285,7 @@ impl Serve {
     fn dput_locked(&self, parent: u64, name: &[u8], (ino, gen): (u64, u32), neg: bool, expires: u64, epoch: u64, seq: Option<(u64, u64, bool, bool)>, made: Option<u64>) {
         let e = DEnt { parent, name: name.into(), ino, gen, neg, seen: false, expires, epoch };
         {
-            let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
+            let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock_keyed(&DC);
             let count = &self.made[fnv(parent, name) % GSH];
             if made.is_some_and(|m| count.load(SeqCst) != m) { return; }
             if let Some((q, now, keep, sh)) = seq {
@@ -1310,7 +1313,7 @@ impl Serve {
     }
     /// `iput_if` inside the caller's own pair of `cgen` bumps (see `inval_entry_in`).
     fn iput_in(&self, ino: u64, attr: Attr, acl: Option<Arc<Vec<u8>>>, expires: u64, epoch: u64, hint: Option<(u64, &[u8])>, fill: Option<(u64, u64, bool, bool)>) {
-        let mut b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
+        let mut b = self.ic[fnv(ino, b"") % IBUCKETS].lock_keyed(&IC);
         if let Some((q, now, keep, sh)) = fill {
             if (if sh { self.igen[gi_ino(ino)].load(SeqCst) } else { self.inval_seq.load(SeqCst) }) != q { return; }
             if keep && b.v.iter().any(|e| e.ino == ino && e.epoch == epoch && (e.expires == TTL_FOREVER || now < e.expires)) { return; }
@@ -1412,7 +1415,7 @@ impl Serve {
     fn iview_x(&self, host: &dyn Host, ino: u64, hint: Option<(u64, &[u8])>, exp_out: &mut u64, fh: Option<Fh>) -> R<IView> {
         let ep = self.epoch();
         {
-            let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
+            let b = self.ic[fnv(ino, b"") % IBUCKETS].lock_keyed(&IC);
             if let Some(e) = b.v.iter().find(|e| e.ino == ino) {
                 if e.epoch == ep && (e.expires == TTL_FOREVER || host.now_ns() < e.expires) {
                     self.stats.bump(Stat::IHit);
@@ -1441,14 +1444,14 @@ impl Serve {
     #[cfg(feature = "kstore")]
     fn iview_forever(&self, ino: u64) -> Option<Attr> {
         let ep = self.epoch();
-        let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
+        let b = self.ic[fnv(ino, b"") % IBUCKETS].lock_keyed(&IC);
         b.v.iter().find(|e| e.ino == ino && e.epoch == ep && e.expires == TTL_FOREVER).map(|e| e.attr)
     }
 
     /// The cached attributes of `ino` if still valid; never asks the filesystem.
     pub fn iview_peek(&self, host: &dyn Host, ino: u64) -> Option<Attr> {
         let ep = self.epoch();
-        let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
+        let b = self.ic[fnv(ino, b"") % IBUCKETS].lock_keyed(&IC);
         b.v.iter().find(|e| e.ino == ino && e.epoch == ep && (e.expires == TTL_FOREVER || host.now_ns() < e.expires)).map(|e| e.attr)
     }
 
@@ -2166,7 +2169,7 @@ impl Serve {
         // carries the old generation, and one that saw the gap between the two still dies at the second bump.
         let g = &self.igen[gi_ino(ino)];
         g.fetch_add(1, SeqCst);
-        self.ic[fnv(ino, b"") % IBUCKETS].lock().v.retain(|e| e.ino != ino);
+        self.ic[fnv(ino, b"") % IBUCKETS].lock_keyed(&IC).v.retain(|e| e.ino != ino);
         g.fetch_add(1, SeqCst);
     }
     /// The generation of `ino`'s attribute shard: read it BEFORE the filesystem call whose `PostAttrs` `post_inode` publishes.
@@ -2191,7 +2194,7 @@ impl Serve {
     fn post_inode_in(&self, host: &dyn Host, ino: u64, g0: u64, ep: u64, at: Attr, mode: u8) {
         self.inval_seq.fetch_add(1, SeqCst);
         let g = &self.igen[gi_ino(ino)];
-        let mut b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
+        let mut b = self.ic[fnv(ino, b"") % IBUCKETS].lock_keyed(&IC);
         if g.load(SeqCst) != g0 {
             // Someone else bumped the shard: drop (always safe), exactly as drop_inode does.
             g.fetch_add(1, SeqCst);
@@ -2689,7 +2692,7 @@ impl Serve {
         if self.owner_gate.load(Relaxed) != 0 { return None; }
         let (ino, ..) = self.file_info(fid)?;
         let ep = self.epoch();
-        let b = self.ic[fnv(ino, b"") % IBUCKETS].lock();
+        let b = self.ic[fnv(ino, b"") % IBUCKETS].lock_keyed(&IC);
         let e = b.v.iter().find(|e| e.ino == ino)?;
         if e.epoch != ep || !(e.expires == TTL_FOREVER || host.now_ns() < e.expires) { return None; }
         self.stats.bump(Stat::IHit);
@@ -3151,7 +3154,7 @@ impl Serve {
         for _ in 0..512 {
             if cur == self.root { ok = true; break; }
             let hint = {
-                let b = self.ic[fnv(cur, b"") % IBUCKETS].lock();
+                let b = self.ic[fnv(cur, b"") % IBUCKETS].lock_keyed(&IC);
                 b.v.iter().find(|e| e.ino == cur && e.parent != 0).map(|e| (e.parent, e.name.clone()))
             };
             let Some((p, n)) = hint else { break };

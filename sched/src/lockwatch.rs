@@ -18,6 +18,7 @@
 
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use spin::held::{LockKey, LD_ENTER, LD_NESTED};
 
 /// Lock ids. Index into [`NAMES`]; 0 is "none".
 pub const L_RUN_QUEUE: u8 = 1;
@@ -49,6 +50,14 @@ pub static NAMES: [&str; N_LOCKS] = [
     "-", "RUN_QUEUE", "PIPEWIRE_STATE", "FD_TABLES", "PIPE_RINGS", "VIRTIO_GPU", "PORT_TABLE", "EPOLL",
     "ADDRSPACE_BUSY", "F2FS_MOUNTS", "FD_TABLE", "RQ", "UNIX_CONNS", "SOCK_TABLES",
 ];
+
+/// For the lock checker: the locks of an id are one kind (every pipe has one, every fd table).
+static KEYS: [LockKey; N_LOCKS] = {
+    let mut k = [const { LockKey("-") }; N_LOCKS];
+    let mut i = 0;
+    while i < N_LOCKS { k[i] = LockKey(NAMES[i]); i += 1; }
+    k
+};
 
 /// Lock order RUN_QUEUE (TASKS) → RQ: taking TASKS while this CPU holds a
 /// run-queue lock is a deadlock waiting to happen.
@@ -674,13 +683,25 @@ impl<T, const ID: u8> TrackedMutex<T, ID> {
 
     #[inline]
     #[track_caller]
-    pub fn lock(&self) -> TrackedGuard<'_, T> {
+    pub fn lock(&self) -> TrackedGuard<'_, T> { self.lock_as(LD_ENTER) }
+
+    /// [`Self::lock`] with another lock of the same id held. The caller says there which of the two comes first, and why
+    /// everybody keeps to it: the lock checker (`lockdep`) reports two locks of an id that are taken without this.
+    #[inline]
+    #[track_caller]
+    pub fn lock_nested(&self) -> TrackedGuard<'_, T> { self.lock_as(LD_NESTED) }
+
+    #[inline(always)]
+    #[track_caller]
+    fn lock_as(&self, ev: u8) -> TrackedGuard<'_, T> {
         let cpu = me();
         let loc = core::panic::Location::caller();
         assert_no_rq(self.lock_id());
         let id = self.lock_id() as usize;
         bump(&ACQ[cpu][id]);
-        if let Some(guard) = self.inner.try_lock() {
+        // Told before the wait, as a lock that waits; the tries below are part of it.
+        self.inner.ld_enter(ev, Some(&KEYS[id]));
+        if let Some(guard) = self.inner.try_lock_quiet() {
             set_holder(self.lock_id(), cpu, &self.inner);
             note_owner(cpu, self.lock_id(), &self.inner);
             let (site1, since) = on_acquire(self.lock_id(), loc);
@@ -694,7 +715,7 @@ impl<T, const ID: u8> TrackedMutex<T, ID> {
         let mut sp = crate::wedge::Spin::new();
         let guard = loop {
             if !self.inner.is_locked() {
-                if let Some(g) = self.inner.try_lock() { break g; }
+                if let Some(g) = self.inner.try_lock_quiet() { break g; }
             }
             mm::paging::tlb_service_pending();
             sp.tick(name(self.lock_id()));
@@ -721,7 +742,7 @@ impl<T, const ID: u8> TrackedMutex<T, ID> {
     #[track_caller]
     pub fn try_lock(&self) -> Option<TrackedGuard<'_, T>> {
         assert_no_rq(self.lock_id());
-        let guard = self.inner.try_lock()?;
+        let guard = self.inner.try_lock_keyed(&KEYS[self.lock_id() as usize])?;
         let cpu = me();
         set_holder(self.lock_id(), cpu, &self.inner);
         note_owner(cpu, self.lock_id(), &self.inner);
@@ -820,7 +841,8 @@ impl<'a, T> TrackedGuard<'a, T> {
         unsafe { self.lock.force_unlock(); }
         let r = f();
         let lock = self.lock;
-        core::mem::forget(spin_acquire(self.id, || lock.try_lock(), || lock.is_locked()));
+        lock.ld_enter(LD_ENTER, Some(&KEYS[self.id as usize]));
+        core::mem::forget(spin_acquire(self.id, || lock.try_lock_quiet(), || lock.is_locked()));
         set_holder(self.id, me(), self.lock);
         note_owner(me(), self.id, lock);
         let (site1, since) = on_acquire(self.id, core::panic::Location::caller());

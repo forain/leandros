@@ -293,8 +293,16 @@ impl RingId {
 
 /// The locked ring of pipe `id`. None: every end of it was closed, and the ring may be another pipe's by now.
 #[inline]
+#[track_caller]
 pub(super) fn lock(id: RingId) -> Option<RingGuard> {
     let r = ring(id.index()).lock();
+    if r.gen == id.gen { Some(r) } else { None }
+}
+/// [`lock`] with the lock of a ring of a lower number held.
+#[inline]
+#[track_caller]
+fn lock_second(id: RingId) -> Option<RingGuard> {
+    let r = ring(id.index()).lock_nested();
     if r.gen == id.gen { Some(r) } else { None }
 }
 /// [`lock`] for a report: None also when the ring is locked.
@@ -858,7 +866,7 @@ pub fn pipe_to_pipe(src: RingId, dst: RingId, max: usize, peek: bool) -> Result<
     let (n, src_full, src_writable, dst_empty) = {
         // The lower number first, so that two splices in opposite directions cannot wait for each other.
         let (s, d);
-        if src.idx < dst.idx { s = lock(src); d = lock(dst); } else { d = lock(dst); s = lock(src); }
+        if src.idx < dst.idx { s = lock(src); d = lock_second(dst); } else { d = lock(dst); s = lock_second(src); }
         let Some(mut d) = d else { return Err(-32) };
         let Some(mut s) = s else { return Ok(0) };
         if d.readers == 0 { return Err(-32); }
