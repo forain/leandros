@@ -1632,6 +1632,8 @@ struct SockOpts {
     icmp6f:    [u32; 8],
     /// The interface it is bound to, by number (`bounddev`); 0 = none.
     dev:       u32,
+    /// The network namespace that number belongs to, the socket's; 0 without one. An accepted socket has both from its listener.
+    dev_ns:    u16,
 }
 
 /// Linux's `net.core.wmem_default` / `rmem_default`: an AF_UNIX socket's
@@ -1699,7 +1701,7 @@ impl SockOpts {
     const DEFAULT: Self = Self { nodelay: false, keepalive: false, keepidle: 0, keepintvl: 0, keepcnt: 0,
                                  reuseport: false, broadcast: false, gso: 0, shut: 0,
                                  mc_noloop: false, mc_ttl: 1, mc_if: 0, mc_addr: [0; 4], ttl: 0, hops0: false, tos: 0, pmtud1: 0, dontfrag: false,
-                                 recv: 0, bind_lock: 0, rcvtimeo: 0, sndtimeo: 0, linger: false, linger_s: 0, rcvbuf: 0, cork: false, user_timeout: 0, sndbuf: 0, passcred: false, dg_peer: 0, dg_wait: 0, v6only: false, recv6: 0, icmp6f: [0; 8], dev: 0 };
+                                 recv: 0, bind_lock: 0, rcvtimeo: 0, sndtimeo: 0, linger: false, linger_s: 0, rcvbuf: 0, cork: false, user_timeout: 0, sndbuf: 0, passcred: false, dg_peer: 0, dg_wait: 0, v6only: false, recv6: 0, icmp6f: [0; 8], dev: 0, dev_ns: 0 };
 }
 
 /// The rows of descriptions with a non-default `SockOpts`.
@@ -4502,6 +4504,7 @@ mod listen;
 mod sockfree;
 mod resetq;
 mod tcplimit;
+mod devopt;
 mod optrows;
 mod unixdg;
 mod rxcheck;
