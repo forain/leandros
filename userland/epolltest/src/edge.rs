@@ -200,6 +200,69 @@ unsafe fn unix_large(pair: bool) -> bool {
     ok
 }
 
+/// Sends to the peer until it takes no more: how many.
+unsafe fn fill(fd: c_int) -> usize {
+    let mut n = 0;
+    while n < 10_000 && send(fd, b"x".as_ptr(), 1, 0) == 1 { n += 1; }
+    n
+}
+
+/// What waits in the queue of a socket goes with its peer, and the one that sent it has its room again.
+unsafe fn unix_new_peer_empties() -> bool {
+    let ((r, ra, len), (s1, a1, _), (s2, a2, _)) = (named(SOCK_DGRAM, 6), named(SOCK_DGRAM, 7), named(SOCK_DGRAM, 8));
+    let mut b = [0u8; 8];
+    let mut ok = r >= 0 && s1 >= 0 && s2 >= 0 && connect_un(r, &a1, len) == 0 && connect_un(s1, &ra, len) == 0;
+    let ep = et(s1, EPOLLOUT);
+    ok &= next(ep, 1000) & EPOLLOUT != 0 && fill(s1) > 0 && !writable(s1);
+    while next(ep, 0) & EPOLLOUT != 0 {}
+    ok &= connect_un(r, &a2, len) == 0 && recv(r, b.as_mut_ptr(), 8, 0) < 0;
+    ok &= next(ep, 2000) & EPOLLOUT != 0;
+    // The same peer again takes nothing away, no peer does.
+    ok &= connect_un(s2, &ra, len) == 0 && send(s2, b"x".as_ptr(), 1, 0) == 1 && connect_un(r, &a2, len) == 0;
+    ok &= recv(r, b.as_mut_ptr(), 8, 0) == 1 && send(s2, b"x".as_ptr(), 1, 0) == 1;
+    let none = sockaddr_un { sun_family: 0, sun_path: [0; 108] };
+    ok &= connect_un(r, &none, 2) == 0 && recv(r, b.as_mut_ptr(), 8, 0) < 0;
+    for fd in [ep, r, s1, s2] { close(fd); }
+    ok
+}
+
+/// A sender that waits for a full peer is told when it gets another one, which has room.
+unsafe fn unix_new_peer_has_room() -> bool {
+    let ((r1, a1, len), (r2, a2, _)) = (named(SOCK_DGRAM, 6), named(SOCK_DGRAM, 7));
+    if r1 < 0 || r2 < 0 { return false; }
+    // Many senders, so that it is the queue that is full and not the buffer of a sender.
+    let mut full = false;
+    let mut s = [-1; 40];
+    for s in &mut s {
+        *s = socket(AF_UNIX, SOCK_DGRAM | NONBLOCK, 0);
+        if connect_un(*s, &a1, len) != 0 { return false; }
+        for _ in 0..40 { full = full || send(*s, b"x".as_ptr(), 1, 0) != 1; }
+    }
+    let tx = socket(AF_UNIX, SOCK_DGRAM | NONBLOCK, 0);
+    let mut ok = full && connect_un(tx, &a1, len) == 0;
+    let ep = et(tx, EPOLLIN | EPOLLOUT);
+    ok &= next(ep, 0) == 0;
+    ok &= connect_un(tx, &a2, len) == 0 && next(ep, 2000) & EPOLLOUT != 0;
+    for fd in s { close(fd); }
+    for fd in [ep, tx, r1, r2] { close(fd); }
+    ok
+}
+
+/// A larger send buffer is room.
+unsafe fn pair_sndbuf(ty: c_int) -> bool {
+    let mut sv = [-1; 2];
+    let (small, large): (c_int, c_int) = (2304, 200_000);
+    if socketpair(AF_UNIX, ty | NONBLOCK, 0, sv.as_mut_ptr()) != 0 { return false; }
+    setsockopt(sv[0], 1, 7, &small, 4);
+    let ep = et(sv[0], EPOLLIN | EPOLLOUT);
+    let mut ok = next(ep, 1000) & EPOLLOUT != 0 && fill(sv[0]) > 0 && !writable(sv[0]);
+    while next(ep, 0) & EPOLLOUT != 0 {}
+    setsockopt(sv[0], 1, 7, &large, 4);
+    ok &= next(ep, 2000) & EPOLLOUT != 0;
+    for fd in [ep, sv[0], sv[1]] { close(fd); }
+    ok
+}
+
 /// A connection that nobody accepts is one edge; the next one is another.
 unsafe fn unix_listener() -> bool {
     let (l, a, len) = named(1, 5);
@@ -374,6 +437,10 @@ pub unsafe fn edge_main() -> i32 {
     check(b"edge: a unix datagram sender whose send buffer is full\0", Some(unix_sndbuf_full()));
     check(b"edge: large unix datagrams to a connected peer\0", Some(unix_large(false)));
     check(b"edge: large datagrams in a socket pair\0", Some(unix_large(true)));
+    check(b"edge: a unix datagram socket with another peer has an empty queue\0", Some(unix_new_peer_empties()));
+    check(b"edge: a unix datagram sender with another peer has room\0", Some(unix_new_peer_has_room()));
+    check(b"edge: a larger send buffer of a datagram pair\0", Some(pair_sndbuf(SOCK_DGRAM)));
+    check(b"edge: a larger send buffer of a seqpacket pair\0", Some(pair_sndbuf(5)));
     check(b"edge: a unix listener that nobody accepts from\0", Some(unix_listener()));
     check(b"edge: questions to a pty\0", Some(pty_questions()));
     check(b"edge: a signalfd, read after every report\0", Some(signal()));
