@@ -498,6 +498,13 @@ def main(argv):
             fails.append(f"iter {it}: mount failed: {r['output'][-300:]}")
             hard_kill()
             break
+        if linux and it == 0:
+            # A file that stays: Linux and this kernel both keep records of who owns its blocks, and fsck compares them.
+            r = run("cp /bin/f2fstest /mnt/cr/f2fstest && sync && echo COPY_OK", 120)
+            if "COPY_OK" not in r["output"]:
+                fails.append(f"iter {it}: f2fstest could not be copied to the volume")
+                hard_kill()
+                break
         lg = driver.serial_run("dmesg 2>/dev/null | grep -E 'F2FS.*(roll-forward|journal|packs|crashpoint|emergency|in place|refused)' | tail -5",
                                timeout=30, arch=arch)["output"]
         for l in lg.splitlines():

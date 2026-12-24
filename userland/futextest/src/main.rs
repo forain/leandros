@@ -883,6 +883,8 @@ fn rq_row(tag: &str) -> Option<Vec<u64>> {
 /// of them on average. With one key the limit of 2 was passed in 2 % of the
 /// runs (one unlucky key, computed with the kernel's hash), with 20 keys the
 /// average stays under it. A walk over every parker still costs 32.
+/// The widenings go to KEYS epoll instances for the same reason: their key is
+/// the instance's, and one alone hit three parkers at every single widening.
 fn kwake_scan_indexed() -> bool {
     const T: usize = 32;
     const K: usize = 16;
@@ -891,21 +893,30 @@ fn kwake_scan_indexed() -> bool {
     static PARKED: AtomicU32 = AtomicU32::new(0);
     PARKED.store(0, SeqCst);
     let stop = unsafe { eventfd(0, 0x800) };
-    let ep2 = unsafe { epoll_create1(0) };
+    let eps: Vec<i32> = (0..KEYS).map(|_| unsafe { epoll_create1(0) }).collect();
     let es: Vec<i32> = (0..KEYS).map(|_| unsafe { eventfd(0, 0x800) }).collect();
     let one = 1u64.to_ne_bytes();
     let mut buf = [0u8; 8];
+    let most_of_one = core::cell::Cell::new(0.0f64);
     let mut measure = || {
         let kb = rq_row("# kwake ");
         for i in 0..N { let e = es[i as usize % KEYS]; unsafe { c_write(e, one.as_ptr(), 8); c_read(e, buf.as_mut_ptr(), 8); } }
         let ka = rq_row("# kwake ");
         let wb = rq_row("# widen ");
-        for i in 0..N {
-            let e = es[i as usize % KEYS];
-            let mut ev = EpEvent { events: 1, data: 0 };
-            unsafe { epoll_ctl(ep2, 1, e, &mut ev); epoll_ctl(ep2, 2, e, &mut ev); }
+        let (mut at, mut most) = (wb.clone(), 0.0f64);
+        for (&e, &ep) in es.iter().zip(&eps) {
+            for _ in 0..N / KEYS as u64 {
+                let mut ev = EpEvent { events: 1, data: 0 };
+                unsafe { epoll_ctl(ep, 1, e, &mut ev); epoll_ctl(ep, 2, e, &mut ev); }
+            }
+            let now = rq_row("# widen ");
+            if let (Some(a), Some(b)) = (&at, &now) {
+                if a.len() == 3 && b.len() == 3 && b[0] > a[0] { most = most.max((b[1] - a[1]) as f64 / (b[0] - a[0]) as f64); }
+            }
+            at = now;
         }
-        (kb, ka, wb, rq_row("# widen "))
+        most_of_one.set(most);
+        (kb, ka, wb, at)
     };
     let rates = |m: &(Option<Vec<u64>>, Option<Vec<u64>>, Option<Vec<u64>>, Option<Vec<u64>>)| -> Option<(u64, f64, u64, u64, f64, u64, u64)> {
         let (b, a, wb, wa) = (m.0.as_ref()?, m.1.as_ref()?, m.2.as_ref()?, m.3.as_ref()?);
@@ -941,14 +952,15 @@ fn kwake_scan_indexed() -> bool {
     unsafe { c_write(stop, one.as_ptr(), 8); }
     for h in hs { let _ = h.join(); }
     for &e in &es { unsafe { close(e); } }
-    unsafe { close(ep2); close(stop); }
+    for &e in &eps { unsafe { close(e); } }
+    unsafe { close(stop); }
     let (bkp, bwp) = base.map(|b| (b.1, b.4)).unwrap_or((0.0, 0.0));
     let (bkp, bwp) = (if bkp == f64::MAX { 0.0 } else { bkp }, bwp);
     let (ok, detail) = match rates(&m) {
         Some((c, kp, d, f, wp, wc, wf)) => {
             (c >= N && kp - bkp <= 2.0 && f == 0 && wp - bwp <= 2.0 && wf == 0,
-             format!("{} keyed wakes, {:.2} slots/wake (background {:.2}; {} deref, {} unindexed); {} widens, {:.2} slots/widen (background {:.2}; {} unindexed); {}x{} parked",
-                     c, kp, bkp, d, f, wc, wp, bwp, wf, T, K))
+             format!("{} keyed wakes, {:.2} slots/wake (background {:.2}; {} deref, {} unindexed); {} widens, {:.2} slots/widen (background {:.2}; {} unindexed; {:.2} of the instance that shares the most); {}x{} parked",
+                     c, kp, bkp, d, f, wc, wp, bwp, wf, most_of_one.get(), T, K))
         }
         None => (false, "no # kwake / # widen row in /proc/rqhold".into()),
     };
