@@ -77,6 +77,8 @@ impl PageStore for KStore {
         pc::take_dirty_with(lo, hi, mapped, out.len(), &mut |d| { out[n] = to_wb(&d); n += 1; })
     }
     fn mapped_writable(&self, lo: u64, hi: u64) -> bool { sched::shared_writable_in(lo, hi) }
+    // A fault asks and dirties in one hold of its address space, so a visit to each is enough (no mapping has this file).
+    fn settle_faults(&self) { sched::shared_may_write_all(&[usize::MAX]); }
     fn wb_epoch(&self) -> u64 { pc::wb_epoch_next() }
     fn take_dirty_from(&self, s: &WbScan, out: &mut [WbPage]) -> Option<usize> {
         let mut n = 0usize;

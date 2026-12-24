@@ -52,10 +52,15 @@ pub const F2FS_DATA: usize = 21;
 pub const F2FS_HOME: usize = 22;
 /// f2fs: the checksum of an inode read from the disk does not match, same volume.
 pub const F2FS_ICSUM: usize = 23;
-pub const NSITES: usize = 24;
+/// f2fs: the write-back of a dirty page of a file fails (an I/O error), same volume.
+pub const F2FS_WBIO: usize = 24;
+/// Nothing fails: a store to a clean page of a shared mapping stands still for 200 ms between the file system's permission and the
+/// page being dirty, with its address space held (`vmm::mkwrite_gate`).
+pub const MKW_STALL: usize = 25;
+pub const NSITES: usize = 26;
 const NAMES: [&[u8]; NSITES] = [b"pagevec", b"fork", b"written", b"split", b"bounce", b"heap", b"f2fstail", b"f2fstailio",
                                 b"faultwin", b"epoll", b"epollkids", b"netlisten", b"netudp", b"f2fswb", b"blkbatch", b"fdtab", b"uaccess", b"pgbusy", b"defer", b"unmaplist",
-                                b"f2fsmeta", b"f2fsdata", b"f2fshome", b"f2fsicsum"];
+                                b"f2fsmeta", b"f2fsdata", b"f2fshome", b"f2fsicsum", b"f2fswbio", b"mkwstall"];
 /// The sites that count and fail when no site is named: the mm allocations. The others are armed by name only.
 pub const ALL: usize = (1 << F2FS_TAIL) - 1;
 

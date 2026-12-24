@@ -1014,7 +1014,7 @@ pub(crate) fn remounted(port: u32, ro: bool) {
 /// page once every address space was visited, and the write-back that follows finds it. No lock held.
 pub(crate) fn stop_stores(port: u32) {
     remounted(port, true);
-    sched::shared_may_write_all(&[usize::MAX]); // (no mapping has this file: only the visit counts)
+    fscore::filemap::PageStore::settle_faults(&fscore::kstore::KSTORE);
 }
 
 /// An inode changed behind `Serve`'s back (atime on read): its cached attributes are dropped.
@@ -1168,6 +1168,7 @@ impl fscore::AddressSpaceOps for F2fsAs {
                 // Fail-stop, or stored through a mapping after the volume went read-only: the bytes cannot be kept, so
                 // the error is recorded (the next fsync reports it) instead of calling the page written.
                 if ms.read_only || crate::io_err(ms.dev) { return usize::MAX; }
+                if crate::durable::is_test_volume(ms.dev) && mm::failinj::fail(mm::failinj::F2FS_WBIO) { return usize::MAX; }
                 ms.req_ino = i;
                 write_file_data(ms, i, start, p.frame_va as *const u8, len).0
             });
@@ -1246,14 +1247,27 @@ pub(crate) fn flush_bg(port: u32, mapped: bool, max: usize) -> usize {
 }
 
 /// Write back every dirty page of the mount (mapped ones too) through `writepages`. Takes `run_mutating`, so it must
-/// never run with the volume locked (umount calls it before taking the lock). False: some of the pages that were dirty
-/// at the call are not written. True says nothing about pages dirtied since: a caller that is about to refuse writes
-/// asks [`has_dirty`].
-#[must_use]
-pub(crate) fn flush_all(port: u32) -> bool {
+/// never run with the volume locked (umount calls it before taking the lock). Err: the first error of a page that was dirty
+/// at the call and could not be written (it is clean now and its data is lost, as on Linux; the file's and the volume's error
+/// sequences have the error, too), EIO for pages that are still dirty. Ok says nothing about pages dirtied since: a caller that is
+/// about to refuse writes asks [`has_dirty`].
+pub(crate) fn flush_all(port: u32) -> R<()> {
+    let Some((lo, hi)) = fscore::fast::key_range_of_port(port) else { return Ok(()) };
+    let aops = F2fsAs { port };
+    fscore::syncer::write_back(&fm_of(port, &aops, WritePolicy::Back), lo, hi, false)
+}
+
+/// [`flush_all`] for a volume that goes away. False: pages are still dirty, the volume has to stay. Pages that could not be written
+/// do not keep it, as on Linux: they are lost either way, and nobody may be left whose fsync could say so. The log does.
+pub(crate) fn flush_to_unmount(port: u32) -> bool {
     let Some((lo, hi)) = fscore::fast::key_range_of_port(port) else { return true };
     let aops = F2fsAs { port };
-    fscore::filemap::writeback_all(&fm_of(port, &aops, WritePolicy::Back), lo, hi)
+    let p = fscore::filemap::writeback_all_pass(&fm_of(port, &aops, WritePolicy::Back), lo, hi, false);
+    if let Some(e) = p.err {
+        crate::dbg_str("[F2FS] umount: "); crate::dbg_dec(p.failed);
+        crate::dbg_str(" pages could not be written, their data is lost: errno "); crate::dbg_dec(e.0 as usize); crate::dbg_str("\n");
+    }
+    p.deferred == 0
 }
 
 pub(crate) fn has_dirty(port: u32) -> bool {
@@ -1265,7 +1279,7 @@ pub(crate) fn has_dirty(port: u32) -> bool {
 /// the commit's reply.
 fn sync_volume(port: u32, pid: u32, kind: u64, fh: Option<u64>) -> R<Message> {
     // The commit runs either way (it must still save what it has); pages left behind are an error, never Ok.
-    let data = if flush_all(port) { Ok(()) } else { Err(X_EIO) };
+    let data = flush_all(port);
     let rep = fsync_port(port, pid, 0, kind);
     let commit = mret(&rep).map(|_| ()).and(data);
     if kind != FSYNC_KIND_SYNCFS { commit?; return Ok(rep); }

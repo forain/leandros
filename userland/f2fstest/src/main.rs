@@ -118,6 +118,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             b"rerrfill" => return rerr::fill(dir),
             b"rerrops" if argc >= 5 => return rerr::ops(dir, arg(argv, 3), arg(argv, 4)),
             b"rerrdata" => return rerr::data(dir),
+            b"rerrro" if argc >= 4 => return rerr::ro(dir, arg(argv, 3)),
             b"rerrrecs" => return rerr::recs(dir),
             b"rerrmount" if argc >= 6 => return rerr::mounts(dir, arg(argv, 3), arg(argv, 4), arg(argv, 5)),
             b"rerrcheck" => return rerr::check(dir),

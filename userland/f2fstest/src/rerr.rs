@@ -7,6 +7,10 @@
 //!   file as it was. After a wrong inode checksum the volume goes on; after a failed read it writes nothing until it is
 //!   unmounted and mounted again, and then it must work.
 //! `rerrdata DIR`: a file with an unreadable data block: EIO for that read and that write, the volume stays writable.
+//! `rerrro DIR DEV`: a remount to read-only (`f2fs_ro=force`) whose write-back fails: the error, the volume stays read-write, fsync
+//!   and syncfs say it once per descriptor, the next remount goes through. A store that stands still between the permission and the
+//!   dirty page while the volume goes read-only: the remount waits, and the store is on the disk. An unmount with a page that
+//!   cannot be written goes through.
 //! `rerrrecs DIR`: files in a checkpoint, then files that only an fsync made durable. The host kills the machine.
 //! `rerrmount DIR DEV f2fsmeta|f2fshome all|home|count|linux`: mount(2) with exactly the N-th read (or write of the journal replay)
 //!   failing. It must succeed, read-write or, when it lost a block it needs, read-only; then a change is EROFS and so is
@@ -24,12 +28,12 @@ use crate::churn::{out, out_dec};
 #[cfg(target_arch = "aarch64")]
 mod nr {
     pub const PREAD: usize = 67; pub const PWRITE: usize = 68; pub const FTRUNCATE: usize = 46; pub const FALLOCATE: usize = 47;
-    pub const FSETXATTR: usize = 7; pub const LINKAT: usize = 37; pub const SYNCFS: usize = 267; pub const FSYNC: usize = 82;
+    pub const MOUNT: usize = 40; pub const UMOUNT2: usize = 39; pub const FSETXATTR: usize = 7; pub const LINKAT: usize = 37; pub const SYNCFS: usize = 267; pub const FSYNC: usize = 82;
 }
 #[cfg(target_arch = "x86_64")]
 mod nr {
     pub const PREAD: usize = 17; pub const PWRITE: usize = 18; pub const FTRUNCATE: usize = 77; pub const FALLOCATE: usize = 285;
-    pub const FSETXATTR: usize = 190; pub const LINKAT: usize = 265; pub const SYNCFS: usize = 306; pub const FSYNC: usize = 74;
+    pub const MOUNT: usize = 165; pub const UMOUNT2: usize = 166; pub const FSETXATTR: usize = 190; pub const LINKAT: usize = 265; pub const SYNCFS: usize = 306; pub const FSYNC: usize = 74;
 }
 
 const EIO: isize = -5;
@@ -268,6 +272,121 @@ pub unsafe fn data(dir: &[u8]) -> i32 {
     if why.is_empty() && (!make(&f, 5) || syncfs(dir) != 0 || !same(&f, 5)) { why = b"the file cannot be written afterwards"; }
     say(&[b"RERR data ", if why.is_empty() { b"PASS" } else { b"FAIL " }, why, b"\n"]);
     !why.is_empty() as i32
+}
+
+const MS_RDONLY: usize = 1;
+const MS_REMOUNT: usize = 32;
+#[cfg(target_arch = "aarch64")]
+const O_DIRECT: i32 = 0o200000;
+#[cfg(target_arch = "x86_64")]
+const O_DIRECT: i32 = 0o40000;
+
+/// 0 or -errno.
+unsafe fn remnt(mp: &P, fl: usize) -> isize {
+    let d = if fl == 0 { core::ptr::null() } else { b"f2fs_ro=force\0".as_ptr() };
+    syscall5(nr::MOUNT, b"none\0".as_ptr() as usize, mp.c() as usize, b"f2fs\0".as_ptr() as usize, MS_REMOUNT | fl, d as usize)
+}
+unsafe fn ms() -> i64 { let mut t = timespec { tv_sec: 0, tv_nsec: 0 }; clock_gettime(1, &mut t); t.tv_sec as i64 * 1000 + t.tv_nsec as i64 / 1_000_000 }
+
+pub unsafe fn ro(dir: &[u8], dev: &[u8]) -> i32 {
+    if dir.len() > 200 || dev.len() > 200 { return 2; }
+    let mut mp = P([0; 256]);
+    mp.0[..dir.len()].copy_from_slice(dir);
+    let mut bad = 0;
+    let mut chk = |what: &[u8], got: isize, want: isize| {
+        if got == want { return; }
+        say(&[b"RERR ro FAIL ", what, b": got ", if got < 0 { b"-" } else { b"" }]); out_dec(got.unsigned_abs() as u64);
+        say(&[b" want ", if want < 0 { b"-" } else { b"" }]); out_dec(want.unsigned_abs() as u64); out(b"\n");
+        bad += 1;
+    };
+    let (f, g) = (P::new(dir, b'r', 0), P::new(dir, b'r', 1));
+    if !make(&f, 3) || syncfs(dir) != 0 { say(&[b"RERR ro FAIL setup\n"]); return 1; }
+    let (fd, fd2, top) = (open(f.c(), O_RDWR, 0), open(f.c(), O_RDWR, 0), open(mp.c(), O_RDONLY, 0));
+    let m = mmap(core::ptr::null_mut(), 8192, 3, 1, fd, 0);
+    if fd < 0 || fd2 < 0 || top < 0 || m.is_null() || m as isize == -1 { say(&[b"RERR ro FAIL open\n"]); return 1; }
+
+    // The write-back fails. (The background one may have been faster: then there was no failure, and another round.)
+    let mut hit = 0;
+    for round in 0..5u8 {
+        let before = fired();
+        if !arm(1, b"f2fswbio") { break; }
+        core::ptr::write_volatile(m, 0x50 + round);
+        let r = remnt(&mp, MS_RDONLY);
+        arm(0, b"");
+        hit = fired() - before;
+        if hit == 0 { chk(b"remount without a failure", r, 0); chk(b"read-write", remnt(&mp, 0), 0); continue; }
+        chk(b"remount that cannot write a page", r, EIO);
+        break;
+    }
+    chk(b"no failure hit the write-back", (hit != 0) as isize, 1);
+    chk(b"the volume takes another file", make(&g, 4) as isize, 1);
+    for (what, fd) in [(&b"fsync"[..], fd), (b"fsync, other descriptor", fd2)] {
+        chk(what, syscall2(nr::FSYNC, fd as usize, 0), EIO);
+        chk(b"fsync says it once", syscall2(nr::FSYNC, fd as usize, 0), 0);
+    }
+    chk(b"syncfs", syscall2(nr::SYNCFS, top as usize, 0), EIO);
+    chk(b"syncfs says it once", syscall2(nr::SYNCFS, top as usize, 0), 0);
+    core::ptr::write_volatile(m, 0x60);
+    chk(b"the next remount", remnt(&mp, MS_RDONLY), 0);
+    chk(b"read-write again", remnt(&mp, 0), 0);
+
+    // A store that has the permission of the read-write volume and dirties its page 200 ms later.
+    #[repr(align(4096))]
+    struct Block([u8; 4096]);
+    let mut b = Block([0; 4096]);
+    let mut stalled = false;
+    for round in 0..5u8 {
+        let v = 0x70 + round;
+        chk(b"fsync before the stall", syscall2(nr::FSYNC, fd as usize, 0), 0); // the page is clean: the store faults
+        let mut p = [0i32; 2];
+        if pipe(p.as_mut_ptr()) != 0 { break; }
+        let before = fired();
+        let kid = fork();
+        if kid == 0 {
+            if !arm_how(1, b"mkwstall", false) { exit(3); }
+            write(p[1], b"x".as_ptr(), 1);
+            core::ptr::write_volatile(m.add(4096), v);
+            exit(0);
+        }
+        let mut c = [0u8; 1];
+        close(p[1]);
+        read(p[0], c.as_mut_ptr(), 1);
+        close(p[0]);
+        usleep(30_000);
+        let t = ms();
+        let r = remnt(&mp, MS_RDONLY);
+        let t = ms() - t;
+        let mut st = -1i32;
+        wait4(kid, &mut st, 0, core::ptr::null_mut());
+        stalled = fired() != before && st == 0 && t >= 100;
+        chk(b"remount during the stall", r, 0);
+        // A store that was accepted is on the disk while the volume is read-only.
+        let d = open(f.c(), O_RDONLY | O_DIRECT, 0);
+        chk(b"direct read", syscall4(nr::PREAD, d as usize, b.0.as_mut_ptr() as usize, 4096, 4096), 4096);
+        close(d);
+        if st == 0 { chk(b"the accepted store on the disk", b.0[0] as isize, v as isize); } else { chk(b"the store's signal", (st & 0x7f) as isize, 7); }
+        chk(b"read-write after the stall", remnt(&mp, 0), 0);
+        if stalled { break; }
+    }
+    chk(b"no store stood still during a remount", stalled as isize, 1);
+
+    // An unmount with a page that cannot be written: it is lost, as on Linux, and the volume goes.
+    core::ptr::write_volatile(m, 0x61);
+    munmap(m, 8192);
+    let armed = arm(1, b"f2fswbio");
+    close(fd); close(fd2); close(top);
+    let r = syscall2(nr::UMOUNT2, mp.c() as usize, 0);
+    arm(0, b"");
+    chk(b"arm", armed as isize, 1);
+    chk(b"unmount", r, 0);
+    let mut dv = P([0; 256]);
+    dv.0[..dev.len()].copy_from_slice(dev);
+    chk(b"mount", syscall5(nr::MOUNT, dv.c() as usize, mp.c() as usize, b"f2fs\0".as_ptr() as usize, 0, 0), 0);
+    chk(b"the other file", same(&g, 4) as isize, 1);
+    unlink(f.c()); unlink(g.c());
+    chk(b"syncfs at the end", syncfs(dir), 0);
+    if bad == 0 { say(&[b"RERR ro PASS\n"]); }
+    (bad != 0) as i32
 }
 
 pub unsafe fn recs(dir: &[u8]) -> i32 {

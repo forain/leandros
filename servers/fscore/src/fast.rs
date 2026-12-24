@@ -63,6 +63,12 @@ pub trait FastFs: Sync {
     /// The file system of `port` wants a sleeping `page_mkwrite_sleep` before a clean shared page becomes writable
     /// (checked under the address-space lock: must not sleep; false for every file system that has no such call).
     fn page_mkwrite_sleeps(&self, _port: u32, _ino: u64) -> bool { false }
+    /// The answer to a store to a clean shared page, under the address-space lock: 0 writable, 1 SIGBUS, 2 call `page_mkwrite_sleep`
+    /// first. The store that comes back from the sleeping call is asked again. A mount that is read-only says 1, not 2: a permission
+    /// the sleeping call gave before the mount changed would count.
+    fn page_mkwrite_gate(&self, port: u32, ino: u64, pgoff: u64) -> u8 {
+        if self.page_mkwrite_sleeps(port, ino) { 2 } else { !self.page_mkwrite(port, ino, pgoff) as u8 }
+    }
     /// The sleeping `page_mkwrite`: 0 or a negative errno (SIGBUS). Called with no address-space lock held.
     fn page_mkwrite_sleep(&self, _port: u32, _ino: u64, _pgoff: u64) -> isize { 0 }
     /// Memory-backed (no write-back): a write fault may map the fault-around neighbours writable at once.
