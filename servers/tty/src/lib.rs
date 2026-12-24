@@ -1077,14 +1077,9 @@ fn itimerspec_bytes(interval_ns: u64, value_ns: u64) -> [u8; 32] {
     buf
 }
 
-/// Write an itimerspec built from `(interval_ticks, value_ticks)` to user
-/// memory via the safe user-buffer accessor — never dereference the raw
-/// pointer directly, since it may sit on a CoW page a supervisor-mode fault
-/// can't recover from (see `read_flock`/`write_flock` in the VFS server for
-/// the same pattern, established during the Phase 6/7 hazard sweep).
+/// Write an itimerspec built from `(interval_ns, value_ns)` to user memory.
 fn write_itimerspec(ptr: usize, interval_ns: u64, value_ns: u64) -> bool {
-    let buf = itimerspec_bytes(interval_ns, value_ns);
-    sched::with_current_address_space_mut(|as_| as_.write_user_buf(ptr, &buf)).unwrap_or(false)
+    sched::uaccess::write_bytes(ptr, &itimerspec_bytes(interval_ns, value_ns))
 }
 
 /// `timer_create`'s clock ids (validated by the kernel's `sys_timer_create`
@@ -1138,10 +1133,7 @@ fn handle_timer_create(pid: u32, signo: u32, timerid_ptr: usize, sigev_value: u6
         // `timer_t` as EFAULT, and a raw index of 0 (this process's very
         // first timer) *is* NULL once cast to `*mut c_void`. See
         // `handle_timer_settime`/etc. below, which undo the offset.
-        let ok = sched::with_current_address_space_mut(|as_| {
-            as_.write_user_buf(timerid_ptr, &((slot as u32) + 1).to_ne_bytes())
-        }).unwrap_or(false);
-        if !ok {
+        if !sched::uaccess::write_user::<u32>(timerid_ptr, slot as u32 + 1) {
             // Roll back: the pointer turned out to be unmapped even though
             // it passed the earlier range check, so don't leak the slot.
             let mut tbls = TIMER_TABLES.lock();
@@ -1362,9 +1354,7 @@ fn handle_timer_settime(pid: u32, timerid: usize, ispec_ptr: usize, ospec_ptr: u
     if ispec_ptr == 0 { return err_reply(-14); }
     if timerid >= MAX_TIMERS { return err_reply(-22); }
     let mut ispec = [0u8; 32];
-    let ok = sched::with_current_address_space(|as_| as_.read_user_buf(ispec_ptr, &mut ispec))
-        .unwrap_or(false);
-    if !ok { return err_reply(-14); }
+    if !sched::uaccess::read_bytes(ispec_ptr, &mut ispec) { return err_reply(-14); }
     let interval_sec  = i64::from_ne_bytes(ispec[0..8].try_into().unwrap());
     let interval_nsec = i64::from_ne_bytes(ispec[8..16].try_into().unwrap());
     let value_sec     = i64::from_ne_bytes(ispec[16..24].try_into().unwrap());

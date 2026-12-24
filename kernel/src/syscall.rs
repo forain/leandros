@@ -2545,9 +2545,7 @@ fn sys_dbg_serial_write(ptr: usize, len: usize) -> isize {
     let n = len.min(256);
     if n == 0 || ptr == 0 { return 0; }
     let mut buf = [0u8; 256];
-    let ok = with_current_address_space(|as_| as_.read_user_buf(ptr, &mut buf[..n]))
-        .unwrap_or(false);
-    if !ok { return -14; } // EFAULT
+    if !ua::read_bytes(ptr, &mut buf[..n]) { return -14; } // EFAULT
     let _g = TRACE_LOCK.lock();
     crate::serial_print_str("[UCK] ");
     crate::serial_write_raw(&buf[..n]);
@@ -4839,21 +4837,7 @@ fn sys_wait4_inner(pid_raw: usize, status_ptr: usize, options: usize, rusage: us
     const CONTINUED_STATUS: i32 = 0xffff;
     let write_status = |status: i32| -> bool {
         status_ptr == 0 || {
-            // Fault the destination in first: a demand-paged .bss
-            // status variable would otherwise make write_user_buf
-            // fail silently.
-            prefault_user(status_ptr, 4);
-            // Write through the address space's own virt->phys/HHDM
-            // path rather than dereferencing the raw user pointer:
-            // this syscall runs in kernel context (ring 0 / EL1) but
-            // the target page may still be a CoW-shared, PTE-read-only
-            // page belonging to the current process (e.g. its own
-            // stack right after a fork()) — a raw write would fault
-            // in a context this kernel's page-fault handlers don't
-            // attempt to recover from.
-            with_current_address_space_mut(|as_| {
-                as_.write_user_buf(status_ptr, &status.to_ne_bytes())
-            }).unwrap_or(false)
+            ua::write_user(status_ptr, status)
         }
     };
     // pid_t travels as a sign-extended long; truncating through u32 maps
@@ -7713,27 +7697,26 @@ fn sys_mincore(addr: usize, length: usize, vec: usize) -> isize {
     let mut done = 0usize;
     while done < pages {
         let n = core::cmp::min(CHUNK, pages - done);
-        let r = with_current_address_space_mut(|as_| {
-            let mut buf = [0u8; CHUNK];
+        let mut buf = [0u8; CHUNK];
+        // How many pages were looked at, and whether a hole ended that. `vec` is written with the address space free: its
+        // own page may have to come from a file.
+        let (got, hole) = with_current_address_space_mut(|as_| {
             let mut vma_end = 0usize;
             for i in 0..n {
                 let pva = addr + (done + i) * page;
                 if pva >= vma_end {
                     match as_.find(pva) {
                         Some(v) => vma_end = v.end,
-                        None => {
-                            // Hole: keep the bytes already computed in this hold.
-                            if i > 0 { let _ = as_.write_user_buf(vec + done, &buf[..i]); }
-                            return -12isize;
-                        }
+                        None => return (i, true),
                     }
                 }
                 buf[i] = if as_.virt_to_phys(pva).is_some() { 1 } else { 0 };
             }
-            if !as_.write_user_buf(vec + done, &buf[..n]) { return -14isize; } // EFAULT
-            0
-        }).unwrap_or(-12); // no current address space
-        if r != 0 { return r; }
+            (n, false)
+        }).unwrap_or((0, true)); // no current address space
+        let stored = ua::write_bytes(vec + done, &buf[..got]);
+        if hole { return -12; }
+        if !stored { return -14; } // EFAULT
         done += n;
         if done < pages {
             irq_window();
@@ -7821,11 +7804,7 @@ impl ExecStrBuf {
             let read_from = ptr + len;
             let to_page = page - (read_from % page);
             let chunk = core::cmp::min(to_page, buf.len());
-            prefault_user_ro(read_from, chunk);
-            let ok = with_current_address_space(|as_| {
-                as_.read_user_buf(read_from, &mut buf[..chunk])
-            }).unwrap_or(false);
-            if !ok { self.data.truncate(start); return Err(-14); }
+            if !ua::read_bytes(read_from, &mut buf[..chunk]) { self.data.truncate(start); return Err(-14); }
             if !self.room(chunk) { self.data.truncate(start); return Err(-12); }
             if let Some(z) = buf[..chunk].iter().position(|&b| b == 0) {
                 self.data.extend_from_slice(&buf[..=z]);
@@ -9061,14 +9040,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     let read_ptr = |addr: usize| -> Result<usize, isize> {
         const PW: usize = core::mem::size_of::<usize>();
         if !validate_user_buf(addr, PW) { return Err(-14); }
-        prefault_user_ro(addr, PW);
-        let mut v: usize = 0;
-        let ok = with_current_address_space(|as_| {
-            as_.read_user_buf(addr, unsafe {
-                core::slice::from_raw_parts_mut(&mut v as *mut usize as *mut u8, PW)
-            })
-        }).unwrap_or(false);
-        if ok { Ok(v) } else { Err(-14) }
+        ua::read_user::<usize>(addr).ok_or(-14)
     };
     for (vec_ptr, is_env) in [(argv_ptr, false), (envp_ptr, true)] {
         if vec_ptr == 0 { continue; }
@@ -9949,10 +9921,7 @@ fn console_write_from_user(pid: u32, fd: usize, buf_ptr: usize, count: usize) ->
         // A signal ends a long write with the partial count (Linux do_tty_write).
         if done > 0 && tty_interrupted() { break; }
         let n = (count - done).min(CONSOLE_BOUNCE - held);
-        let ok = with_current_address_space(|as_| {
-            as_.read_user_buf(buf_ptr + done, &mut bounce[held..held + n])
-        }).unwrap_or(false);
-        if !ok {
+        if !ua::read_bytes(buf_ptr + done, &mut bounce[held..held + n]) {
             if done == 0 { return -14; }
             break;
         }
@@ -9988,11 +9957,7 @@ fn console_writev_from_user(pid: u32, fd: usize, iov_ptr: usize, iovcnt: usize) 
         let mut pos = 0usize;
         while pos < len {
             let n = (len - pos).min(CONSOLE_BOUNCE - held);
-            prefault_user(base + pos, n);
-            let ok = with_current_address_space(|as_| {
-                as_.read_user_buf(base + pos, &mut bounce[held..held + n])
-            }).unwrap_or(false);
-            if !ok {
+            if !ua::read_bytes(base + pos, &mut bounce[held..held + n]) {
                 if total == 0 { return -14; }
                 break 'iov;
             }
@@ -10453,9 +10418,7 @@ fn gather_iov(iov_ptr: usize, iovcnt: usize, total: usize) -> Result<Vec<u8>, is
         // The array changed since it was added up.
         if len > total - off { return Err(-14); }
         if !validate_user_buf(base, len) { return Err(-14); }
-        prefault_user(base, len);
-        let to = &mut kbuf[off..off + len];
-        if !with_current_address_space(|as_| as_.read_user_buf(base, to)).unwrap_or(false) { return Err(-14); }
+        if !ua::read_bytes(base, &mut kbuf[off..off + len]) { return Err(-14); }
         off += len;
     }
     Ok(kbuf)
@@ -10648,11 +10611,6 @@ fn readv_once(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
             if let Some(tp) = net_server::tundev::device_port() {
                 if let Some(vfs::VnodeKind::DynamicDevice { port, open_id, .. }) = vfs::vfs_get_node_kind(pid, fd) {
                     if port == tp {
-                        for i in 0..iovcnt {
-                            if let Some([b, l]) = ua::read_user::<[usize; 2]>(iov_ptr + i * 16) {
-                                if l > 0 { prefault_user(b, l); }
-                            }
-                        }
                         let nonblock = vfs::fd_nonblock(pid, fd);
                         return block_until_ready(nonblock,
                             || vfs_reply_val(&net_server::tundev::readv(open_id, iov_ptr, iovcnt)),
@@ -16396,10 +16354,8 @@ fn sys_setgroups(size: usize, list_ptr: usize) -> isize {
     let mut groups = [0u32; xattr::NGROUPS_MAX];
     if size > 0 {
         if !validate_user_buf(list_ptr, size * 4) { return -14; } // EFAULT
-        prefault_user(list_ptr, size * 4);
         let bytes = unsafe { core::slice::from_raw_parts_mut(groups.as_mut_ptr() as *mut u8, size * 4) };
-        let ok = with_current_address_space(|as_| as_.read_user_buf(list_ptr, bytes)).unwrap_or(false);
-        if !ok { return -14; }
+        if !ua::read_bytes(list_ptr, bytes) { return -14; }
         // Groups arrive as namespace ids; the task stores kernel ids.
         for g in groups[..size].iter_mut() {
             match sched::ns::to_k(1, ns, *g) { Some(k) => *g = k, None => return -22 } // EINVAL: unmapped
@@ -16461,10 +16417,8 @@ fn sys_utimensat(dirfd: usize, path_ptr: usize, times_ptr: usize, flags: usize) 
     let mut ts = [0i64; 4];
     if times_ptr != 0 {
         if !validate_user_buf(times_ptr, 32) { return -14; }
-        prefault_user(times_ptr, 32);
         let bytes = unsafe { core::slice::from_raw_parts_mut(ts.as_mut_ptr() as *mut u8, 32) };
-        let ok = with_current_address_space(|as_| as_.read_user_buf(times_ptr, bytes)).unwrap_or(false);
-        if !ok { return -14; }
+        if !ua::read_bytes(times_ptr, bytes) { return -14; }
     } else {
         ts = [0, vfs::UTIME_NOW, 0, vfs::UTIME_NOW];
     }
@@ -16497,11 +16451,9 @@ fn sys_utimes(dirfd: usize, path_ptr: usize, times_ptr: usize, is_utime: bool) -
     if times_ptr != 0 {
         let n = if is_utime { 16 } else { 32 };
         if !validate_user_buf(times_ptr, n) { return -14; }
-        prefault_user(times_ptr, n);
         let mut raw = [0i64; 4];
         let bytes = unsafe { core::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut u8, n) };
-        let ok = with_current_address_space(|as_| as_.read_user_buf(times_ptr, bytes)).unwrap_or(false);
-        if !ok { return -14; }
+        if !ua::read_bytes(times_ptr, bytes) { return -14; }
         if is_utime {
             ts = [raw[0], 0, raw[1], 0];
         } else {
@@ -20262,10 +20214,7 @@ fn sys_timer_create(clockid: usize, sigevent_ptr: usize, timerid_ptr: usize) -> 
     // turned into SIGEV_NONE: the timer never signalled anything).
     let (signo, sigev_value, target_tid) = if sigevent_ptr != 0 {
         let mut buf = [0u8; 20];
-        let ok = validate_user_buf(sigevent_ptr, 20)
-            && with_current_address_space(|as_| as_.read_user_buf(sigevent_ptr, &mut buf))
-                .unwrap_or(false);
-        if !ok { return -14; }
+        if !validate_user_buf(sigevent_ptr, 20) || !ua::read_bytes(sigevent_ptr, &mut buf) { return -14; }
         let value  = u64::from_ne_bytes(buf[0..8].try_into().unwrap());
         let signo  = u32::from_ne_bytes(buf[8..12].try_into().unwrap());
         let notify = u32::from_ne_bytes(buf[12..16].try_into().unwrap());
@@ -25402,9 +25351,7 @@ fn sys_setitimer(which: usize, new_ptr: usize, old_ptr: usize) -> isize {
 
     let (interval_ns, value_ns) = if new_ptr != 0 {
         let mut buf = [0u8; 32];
-        if !with_current_address_space(|as_| as_.read_user_buf(new_ptr, &mut buf)).unwrap_or(false) {
-            return -14;
-        }
+        if !ua::read_bytes(new_ptr, &mut buf) { return -14; }
         match parse_itimerval(&buf) { Some(v) => v, None => return -22 }
     } else {
         (0, 0)
@@ -25790,8 +25737,7 @@ fn do_clone(req: CloneReq, frame_ptr: usize) -> isize {
     if let Some(fd) = pidfd {
         if ret > 0 {
             vfs::pidfd_retarget(current_pid(), fd, ret as u32);
-            let v = (fd as i32).to_ne_bytes();
-            let _ = with_current_address_space_mut(|as_| as_.write_user_buf(req.pidfd, &v));
+            let _ = ua::write_user(req.pidfd, fd as i32);
         } else {
             let _ = sys_close(fd);
         }

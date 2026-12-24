@@ -15255,7 +15255,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             drop(tbls);
             if count < 8 { return err_reply(-22); }
             let mut b = [0u8; 8];
-            if !sched::with_current_address_space(|as_| as_.read_user_buf(buf_ptr, &mut b)).unwrap_or(false) { return err_reply(-14); }
+            if !sched::uaccess::read_bytes(buf_ptr, &mut b) { return err_reply(-14); }
             let fdv = i32::from_le_bytes(b[0..4].try_into().unwrap());
             let resp = u32::from_le_bytes(b[4..8].try_into().unwrap());
             match inotify::fan_verdict(inst, fdv, resp) { Ok(()) => val_reply(8), Err(e) => err_reply(e) }
@@ -15394,12 +15394,8 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             // The table lock is released before user memory is touched.
             let id = ent.ofd;
             drop(tbls);
-            let ok = sched::with_current_address_space(|as_| {
-                unsafe {
-                    as_.read_user_buf(buf_ptr, core::slice::from_raw_parts_mut(fb_virt, n))
-                }
-            }).unwrap_or(false);
-
+            // SAFETY: `n` bytes from `cur` are inside the framebuffer.
+            let ok = unsafe { sched::uaccess::copy_from_user(fb_virt, buf_ptr, n) == 0 };
             if !ok { return err_reply(-14); } // EFAULT
 
             fb_set_pos(pid, fd, id, cur + n);
@@ -16636,9 +16632,7 @@ fn lock_mode_ok(e: &FdEntry, exclusive: bool) -> bool {
 /// Returns (l_type, l_whence, l_start, l_len, l_pid).
 fn read_flock(ptr: usize) -> Option<(i16, i16, i64, i64, u32)> {
     let mut buf = [0u8; 32];
-    let ok = sched::with_current_address_space(|as_| as_.read_user_buf(ptr, &mut buf))
-        .unwrap_or(false);
-    if !ok { return None; }
+    if !sched::uaccess::read_bytes(ptr, &mut buf) { return None; }
     Some((
         i16::from_le_bytes(buf[0..2].try_into().unwrap()),
         i16::from_le_bytes(buf[2..4].try_into().unwrap()),
@@ -16648,9 +16642,7 @@ fn read_flock(ptr: usize) -> Option<(i16, i16, i64, i64, u32)> {
     ))
 }
 
-/// Write a `struct flock` back to user memory via the safe user-buffer accessor
-/// (never dereference the raw pointer directly — it may sit on a CoW page that
-/// a supervisor-mode fault can't recover from).
+/// Write a `struct flock` back to user memory.
 fn write_flock(ptr: usize, l_type: i16, l_whence: i16, l_start: i64, l_len: i64, l_pid: u32) -> bool {
     let mut buf = [0u8; 32];
     buf[0..2].copy_from_slice(&l_type.to_le_bytes());
@@ -16658,7 +16650,7 @@ fn write_flock(ptr: usize, l_type: i16, l_whence: i16, l_start: i64, l_len: i64,
     buf[8..16].copy_from_slice(&l_start.to_le_bytes());
     buf[16..24].copy_from_slice(&l_len.to_le_bytes());
     buf[24..28].copy_from_slice(&l_pid.to_le_bytes());
-    sched::with_current_address_space_mut(|as_| as_.write_user_buf(ptr, &buf)).unwrap_or(false)
+    sched::uaccess::write_bytes(ptr, &buf)
 }
 
 const F_RDLCK: i16 = 0;

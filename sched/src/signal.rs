@@ -2018,12 +2018,7 @@ mod aarch64 {
 
         let mut buf = [0u8; SIGFRAME_SIZE]; // on the stack: a signal must not need heap memory
 
-        // Read the frame via TGID leader's address space (handles HHDM and
-        // non-contiguous lazy pages), under the per-address-space lock.
-        let ok = super::super::with_address_space(pid, |as_| {
-            as_.read_user_buf(sigframe_virt, &mut buf)
-        }).unwrap_or(false);
-        if !ok { super::super::exit_group_signal(super::SIGSEGV); }
+        if !super::super::uaccess::read_bytes(sigframe_virt, &mut buf) { super::super::exit_group_signal(super::SIGSEGV); }
 
         // Restore GPRs from uc_mcontext.
         for i in 0..31 {
@@ -2332,10 +2327,7 @@ mod x86_64 {
 
         let mut buf = [0u8; SIGFRAME_SIZE]; // on the stack: a signal must not need heap memory
 
-        let ok = super::super::with_address_space(pid, |as_| {
-            as_.read_user_buf(sigframe_virt, &mut buf)
-        }).unwrap_or(false);
-        if !ok { super::super::exit_group_signal(super::SIGSEGV); }
+        if !super::super::uaccess::read_bytes(sigframe_virt, &mut buf) { super::super::exit_group_signal(super::SIGSEGV); }
 
         let rreg = |buf: &[u8], i: usize| -> u64 {
             let o = greg_off(i);
