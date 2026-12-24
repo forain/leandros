@@ -245,14 +245,14 @@ Multi-block, ADMA2 and the UHS-I rungs on top of this ladder are covered below.
 Since the October-December 2026 lanes (`pisdperf`, `sduhs`, `sdadma`, `sdsleep2`) the card runs at the speed Linux gets on the same board.
 Every item below is on by default and has a knob to turn it off:
 
-- **Multi-block I/O** (`sdhci.multi=0` opts out). Contiguous spans go out as one `CMD18`/`CMD25` with Auto-CMD12; any multi-block
+- **Multi-block I/O** (`sdhci.multi=0` opts out). Contiguous spans go out as one `CMD18`/`CMD25` with Auto-CMD23 (see CMD23 below); any multi-block
   failure resets CMD/DAT, aborts with a manual `CMD12` and redoes the span sector by sector, and three such fallbacks disable
   multi-block for the rest of the boot. `sdhci.multitest=1` runs a single-vs-multi read comparison at probe. The boot line says which
   mode is active (`[sdhci] I/O mode: ...`). Multi-block was opt-in for a while (2026-10, after SSH was refused on a PCIe-enabled build, a cause never confirmed on the Pi); the later
   speed lanes made it the default.
 - **ADMA2** (`sdhci.dma=0` opts out). 32-bit descriptors through one bounce buffer allocated below 4 GiB (the BCM2712 SD host sits behind an
   identity `dma-ranges`, so descriptors carry physical addresses); a span is up to 1024 sectors = 512 KiB per command, because at SDR104 the
-  per-command overhead (CMD18/25, auto-CMD12, card busy) is what caps 64 KiB spans. The engine is treated as non-coherent (`mm::dma_cache` clean and
+  per-command overhead (CMD18/25, the auto command, card busy) is what caps 64 KiB spans. The engine is treated as non-coherent (`mm::dma_cache` clean and
   invalidate around each transfer). A probe-time read-only proof (the first 16 sectors through ADMA2 must match PIO) gates it, and any ADMA error resets
   the circuits and redoes the span through PIO; three failures turn ADMA off for the boot.
 - **Checking the data** (`sdhci.verify=1`, off by default, halves the speed or worse). Every multi-block read and write is read again and compared;
@@ -260,11 +260,22 @@ Every item below is on by default and has a knob to turn it off:
   sectors that differ and by how far they are shifted. `verify_spans` and `verify_bad` in `/proc/leandros_sd` count. `sdhci.verify=inject` also
   shifts one read on purpose, to show that the check works. It is there because of 2 wrong reads in 2712 on a Pi 5 (4 KiB with the data
   that belongs 2 KiB further on, no error reported); see the next point.
-- **CMD23** (`sdhci.cmd23=1`, off by default). A multi-block request is announced with its number of blocks (Auto CMD23), as Linux does, instead of being
-  open-ended and stopped by an Auto CMD12. Needs a card with CMD23 (SCR bit 33); others keep CMD12 and the log says so. A SanDisk SR128 card at SDR104
-  answered open-ended reads wrongly now and then: only requests that start at one of every four 4 KiB blocks (on the F2FS root the last one before a
-  16 KiB border), seen up to 7 minutes after the data was written. Sectors 4 to 11 of the request then held the data 4 sectors further on, with no
-  error. Linux on the same Pi gets the same wrong data with open-ended reads (CMD18 and CMD12 by ioctl), and none with CMD23: it is the card.
+- **CMD23** (on by default, `sdhci.cmd23=0` opts out; off on the Pi 4, where `sdhci.cmd23=1` turns it on). A multi-block request is announced with its
+  number of blocks (Auto CMD23), as Linux does, instead of being open-ended and stopped by an Auto CMD12. It needs a card with CMD23 (SCR bit 33, SD 3.00) and a
+  controller of version 3.00; two cards that Linux lists as hanging with CMD23 (ATP `AF SD`, Apacer `APUSD`) stay on CMD12. `cmd23=` in
+  `/proc/leandros_sd` says what is in use and why: `on`, `no-card` (the card does not have it), `scr-error` (the card's SCR could not be read, 3 tries), `quirk`, `host`
+  or `off`. Errors at run time never change from CMD23 to CMD12: a failed request is done again without DMA, then sector by sector, and logged each time.
+  The reason: seen with one card on one Pi 5 (a SanDisk SR128 at SDR104), open-ended reads came back wrong now and then without any error. Only requests that
+  start at one of every four 4 KiB blocks were hit (on the F2FS root the last one before a 16 KiB border), up to 7 minutes after the data was written;
+  sectors 4 to 11 of the request then held the data 4 sectors further on. Linux on the same Pi got the same wrong data with open-ended reads (CMD18 and CMD12 by
+  ioctl), and none with CMD23. That points to the card, but other cards and the combination with this controller and speed were not tried.
+  **What to do:** if the log warns that CMD23 is not used, start with `sdhci.verify=1`, or use another card. A card that was used with a LeandrOS that read
+  open-ended (before this default, or with `sdhci.cmd23=0`) may hold files that were copied from a wrong read: compare them with checksums or a backup. A
+  file system check does not help, as it does not look at the contents of files.
+- **Trying the recovery** (`sdhci.fail=inject`, for tests only). The first multi-block read and the first multi-block write of 8 KiB or more after the probe stop halfway,
+  with the card waiting for the rest; `sdhci.fail=inject2` cuts the retry without DMA too, so that the request ends in single sectors. The log shows the cut, whether the
+  card answered the `CMD12` of the abort, and its state after it (4 is right, 7 for a moment after a write). `flushes=` and `flush_fails=` in `/proc/leandros_sd` count the
+  flushes and those that failed; the first eight failures are logged.
 - **UHS-I SDR104** (`sdhci.uhs=0` opts out; it mirrors Linux's sdhci-brcmstb plus the mmc core): power-cycle the card at 3.3 V, `ACMD41` with S18R,
   `CMD11` voltage switch with the Pi 5 `vqmmc` GPIO (the SD I/O regulator on `gio_aon` 3, 5 ms settle), `CMD6` SDR104 (or SDR50), `CMD19` tuning,
   then a verify read. Any failure after `CMD11` power-cycles the card again through `SD_PWR_ON` and re-probes at 3.3 V high speed, exactly the

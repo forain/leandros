@@ -2689,8 +2689,9 @@ unsafe fn probe_final_sb(dev: &SdhciDevice) -> Result<(bool, alloc::string::Stri
     }
 }
 
-/// `sdhci.cmd23=1`: tell the card how many blocks a multi-block request has (CMD23) instead of stopping it with CMD12.
-static CMD23_ASKED: AtomicBool = AtomicBool::new(false);
+/// Tell the card how many blocks a multi-block request has (CMD23) instead of stopping it with CMD12. Default on the Pi 5; not on the Pi 4, where it
+/// has not run on a real board. `sdhci.cmd23=0` and `=1` override.
+static CMD23_ASKED: AtomicBool = AtomicBool::new(cfg!(feature = "rpi5"));
 /// What the probe decided (`sdcmd23::Mode`). It holds until the next probe: no error at run time changes from CMD23 to CMD12, whose
 /// open-ended reads may be wrong without an error; the way out of errors is single sectors (`do_io_span`).
 static CMD23_MODE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
