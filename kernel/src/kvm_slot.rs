@@ -73,7 +73,7 @@ mod imp {
     pub(crate) fn obj_get_tramp(id: u32) { if let Some(t) = table() { (t.obj_get)(id) } }
     pub(crate) fn obj_put_tramp(id: u32) { if let Some(t) = table() { (t.obj_put)(id) } }
     pub(crate) fn obj_count_tramp() -> usize { table().map_or(0, |t| (t.obj_count)()) }
-    pub(crate) fn eventfd_write_tramp(slot: usize) { if let Some(t) = table() { (t.eventfd_write)(slot) } }
+    pub(crate) fn eventfd_write_tramp(slot: vfs_server::SlotId) { if let Some(t) = table() { (t.eventfd_write)(slot.to_bits() as usize) } }
 }
 
 #[cfg(not(any(feature = "drv-kvm", feature = "mod-kvm")))]

@@ -16,10 +16,10 @@ pub const KKVM_FD_OTHER: u32 = 0;
 pub const KKVM_FD_KVM_OBJ: u32 = 1;
 /// A dynamic device node; `a` is its port.
 pub const KKVM_FD_DEVICE: u32 = 2;
-/// An eventfd; `a` is its slot.
+/// An eventfd; `slot` is its name, all 64 bits of it.
 pub const KKVM_FD_EVENTFD: u32 = 3;
 
-/// What `kapi_kvm_fd_kind` reports for a descriptor (`a`: object id, port or eventfd slot, per `kind`).
+/// What `kapi_kvm_fd_kind` reports for a descriptor (`a`: object id or port, `slot`: eventfd, per `kind`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct KKvmFd { pub kind: u32, pub a: u32, pub slot: usize }

@@ -5724,23 +5724,22 @@ pub fn eventfd_fence_meta(pid: u32, fd: usize) -> Option<(u8, u64)> {
 
 /// A reference to the eventfd that `fd` names, for [`eventfd_slot_signal`] and [`eventfd_slot_unref`]. EBADF; EINVAL: `fd` is
 /// something else.
-pub fn eventfd_ref_of(pid: u32, fd: usize) -> Result<usize, i32> {
+pub fn eventfd_ref_of(pid: u32, fd: usize) -> Result<SlotId, i32> {
     let mut tbls = TblSlot::new();
     let t = find_tbl(sched::tgid_of(pid), &mut tbls).ok_or(-9)?;
     if !t.fds.used(fd) { return Err(-9); }
     // Under the table's lock, so that the number still holds it.
-    match t.fds[fd].kind { VnodeKind::EventFd { slot } => { EVENTFDS.lock().hold(slot); Ok(slot.to_bits() as usize) } _ => Err(-22) }
+    match t.fds[fd].kind { VnodeKind::EventFd { slot } => { EVENTFDS.lock().hold(slot); Ok(slot) } _ => Err(-22) }
 }
 
-/// Take one more reference on eventfd `slot` (`SlotId::to_bits`, as in all of these). Nothing happens when it is gone.
-pub fn eventfd_slot_ref(slot: usize) { EVENTFDS.lock().hold(SlotId::from_bits(slot as u64)); }
+/// Take one more reference on eventfd `slot`. Nothing happens when it is gone.
+pub fn eventfd_slot_ref(slot: SlotId) { EVENTFDS.lock().hold(slot); }
 
 /// Add one to eventfd `slot`, wake its pollers, and drop the reference
 /// `eventfd_slot_ref` took. Tick/IRQ safe: try-locks only, and the wake is
 /// deferred to the poll-deadline tick if RUN_QUEUE is busy. Returns false — and
 /// changes nothing — if the pool lock was contended; the caller retries later.
-pub fn eventfd_slot_signal_unref(slot: usize) -> bool {
-    let id = SlotId::from_bits(slot as u64);
+pub fn eventfd_slot_signal_unref(id: SlotId) -> bool {
     {
         let Some(mut t) = EVENTFDS.try_lock() else { return false };
         let Some(e) = t.get(id) else { return true };
@@ -5756,7 +5755,7 @@ pub fn eventfd_slot_signal_unref(slot: usize) -> bool {
 /// relaxed load. The hook gets the slot, runs in the writer's task context with no vfs lock held.
 static EVENTFD_SET_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-pub fn eventfd_set_hook(f: Option<fn(usize)>) {
+pub fn eventfd_set_hook(f: Option<fn(SlotId)>) {
     EVENTFD_SET_HOOK.store(f.map_or(0, |f| f as usize), core::sync::atomic::Ordering::Release);
 }
 
@@ -5764,21 +5763,21 @@ pub fn eventfd_set_hook(f: Option<fn(usize)>) {
 fn eventfd_run_set_hook(slot: SlotId) {
     let h = EVENTFD_SET_HOOK.load(core::sync::atomic::Ordering::Relaxed);
     if h != 0 {
-        let f: fn(usize) = unsafe { core::mem::transmute(h) };
-        f(slot.to_bits() as usize);
+        // SAFETY: only ever written by `eventfd_set_hook` from a `fn(SlotId)`.
+        let f: fn(SlotId) = unsafe { core::mem::transmute(h) };
+        f(slot);
     }
 }
 
 /// Reset eventfd `slot`'s counter to zero (what Linux's irqfd does after injecting).
-pub fn eventfd_slot_drain(slot: usize) { if let Some(e) = EVENTFDS.lock().get(SlotId::from_bits(slot as u64)) { e.count = 0; } }
+pub fn eventfd_slot_drain(slot: SlotId) { if let Some(e) = EVENTFDS.lock().get(slot) { e.count = 0; } }
 
 /// Drop the reference `eventfd_slot_ref` took, from task context.
-pub fn eventfd_slot_unref(slot: usize) { EVENTFDS.lock().put(SlotId::from_bits(slot as u64)); }
+pub fn eventfd_slot_unref(slot: SlotId) { EVENTFDS.lock().put(slot); }
 
 /// Add one to eventfd `slot` right now, from task context (the fence had
 /// already retired when the fd was minted). Blocking lock, like a write(2).
-pub fn eventfd_slot_signal(slot: usize) {
-    let id = SlotId::from_bits(slot as u64);
+pub fn eventfd_slot_signal(id: SlotId) {
     match EVENTFDS.lock().get(id) { Some(e) => e.signal(), None => return }
     sched::wake_poll_key(eventfd_key(id));
 }
@@ -17890,26 +17889,26 @@ fn handle_eventfd(pid: u32, initval: u64, flags: u32) -> Message {
     let ev = Ev { count: initval.min(u64::MAX - 1), seq: 0, sem: flags & 1 != 0 }; // EFD_SEMAPHORE
     let _f = sched::ksync::MustFinish::new(); // until a descriptor has the reference
     let Some(id) = EVENTFDS.lock().add(MAX_EVENTFDS, ev) else { report_pool_full("eventfd", MAX_EVENTFDS); return err_reply(-23) };
-    let fd = eventfd_install(pid, id.to_bits() as usize, stored);
+    let fd = eventfd_install(pid, id, stored);
     if fd < 0 { EVENTFDS.lock().put(id); return err_reply(fd as i32); }
     val_reply(fd as u64)
 }
 
-/// Mint an eventfd (counter 0, one reference) that no fd names yet; the result is its `SlotId::to_bits`. `eventfd_install`
+/// Mint an eventfd (counter 0, one reference) that no fd names yet; the result is its name. `eventfd_install`
 /// gives that reference to an fd, `eventfd_slot_unref` drops it. Lets a caller commit first and install the fd only on
 /// success.
-pub fn eventfd_new_slot() -> Result<usize, isize> {
-    EVENTFDS.lock().add(MAX_EVENTFDS, Ev { count: 0, seq: 0, sem: false }).map(|id| id.to_bits() as usize).ok_or(-23)
+pub fn eventfd_new_slot() -> Result<SlotId, isize> {
+    EVENTFDS.lock().add(MAX_EVENTFDS, Ev { count: 0, seq: 0, sem: false }).ok_or(-23)
 }
 
 /// Install an fd for the slot `eventfd_new_slot` minted (the slot's reference
 /// moves to the fd). On failure the reference stays with the caller.
-pub fn eventfd_install(pid: u32, slot: usize, flags: u32) -> isize {
+pub fn eventfd_install(pid: u32, slot: SlotId, flags: u32) -> isize {
     let stored = flags & (O_NONBLOCK_FL | O_CLOEXEC);
     let mut tbls = TblSlot::new();
     let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
     let fd = match tbl.alloc_fd() { Some(f) => f, None => return tbl.no_fd as isize };
-    tbl.fds.set(fd, FdEntry { kind: VnodeKind::EventFd { slot: SlotId::from_bits(slot as u64) }, flags: stored, in_use: true, ofd: ofd::alloc() });
+    tbl.fds.set(fd, FdEntry { kind: VnodeKind::EventFd { slot }, flags: stored, in_use: true, ofd: ofd::alloc() });
     fd as isize
 }
 
