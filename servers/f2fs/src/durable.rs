@@ -63,6 +63,8 @@ use super::*;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
+pub(crate) mod lxcp;
+
 // ── On-disk format ───────────────────────────────────────────────────────────
 
 /// Commit-block extension: "LPJ1" at `CPJ_MAGIC_OFF` marks a pack written by
@@ -287,6 +289,7 @@ pub(crate) struct ESeal {
     pub armed: bool,
     /// The seal is on the medium: the next fsync reservation skips 2 blocks and one sequence number.
     pub used: bool,
+    /// Where it goes: behind the last record that is on the medium. 0: nowhere.
     pub at: u64,
     pub seq: u32,
     pub ver: u64,
@@ -328,7 +331,9 @@ fn p1_clean(ms: &mut MountState) -> Option<Result<(), ()>> { if ms.cache.evicted
 
 /// Arm the emergency seal for the last record (needs its tail image and room for 2 more blocks).
 fn eseal_arm(ms: &mut MountState) {
-    if !ms.cache.eseal_on || ms.dur.rf_end == 0 || ms.dur.rf_next + 2 > ms.dur.rf_end || ms.cache.unsealed.is_empty() { return; }
+    // (`rf_end` 0 after a failed write: `at` stays the place right behind the last good record)
+    if !ms.cache.eseal_on || ms.dur.rf_end == 0 || ms.cache.unsealed.is_empty() { return; }
+    if ms.dur.rf_next + 2 > ms.dur.rf_end { ms.cache.eseal.at = 0; return; }
     let at = pack_base(ms, ms.dur.durable_pack) + ms.dur.rf_next as u64;
     let (seq, ver) = (ms.dur.rf_seq, ms.dur.durable_ver);
     if let Some(t) = ms.dur.rf_tail.as_ref() { ms.cache.eseal.arm(at, seq, ver, t); }
@@ -336,6 +341,15 @@ fn eseal_arm(ms: &mut MountState) {
 
 /// Write and flush the armed seal (no allocation). The record is the one `fsync_rf` builds.
 pub(crate) fn eseal_write(dev: usize, e: &mut ESeal) -> bool {
+    eseal_fill(e);
+    let mut cmds = 0u32;
+    if !dws(dev, e.at, &e.buf, &mut cmds) { return false; }
+    RF_FLUSH.fetch_add(1, atomic::Ordering::Relaxed);
+    dflush(dev)
+}
+
+/// The header of the seal in front of its node.
+fn eseal_fill(e: &mut ESeal) {
     {
         let h = &mut e.buf[..BLOCK_SIZE];
         h.fill(0);
@@ -350,10 +364,6 @@ pub(crate) fn eseal_write(dev: usize, e: &mut ESeal) -> bool {
     }
     let crc = crc32_upd(crc32_upd(0, &e.buf[..BLOCK_SIZE]), &e.buf[BLOCK_SIZE..]);
     w32(&mut e.buf[..BLOCK_SIZE], 24, crc);
-    let mut cmds = 0u32;
-    if !dws(dev, e.at, &e.buf, &mut cmds) { return false; }
-    RF_FLUSH.fetch_add(1, atomic::Ordering::Relaxed);
-    dflush(dev)
 }
 
 /// `f2fs.rfaudit=1` (tests): flag any in-place write of a block the last record left unsealed.
@@ -434,6 +444,15 @@ pub(crate) fn is_test_volume(dev: usize) -> bool { RFDROP_DEV.load(atomic::Order
 /// The volume at `mount_point` is being mounted: injected failures hit it from here on, if it is under /mnt/.
 pub(crate) fn test_volume(dev: usize, mount_point: &str) {
     if mount_point.starts_with("/mnt/") { RFDROP_DEV.store(dev, atomic::Ordering::SeqCst); }
+}
+
+/// Host tests: every third snapshot fails, and the commit after the next `unknown` ones is written but reported as failed.
+#[cfg(test)]
+pub(crate) fn test_faults(dev: usize, snapshots: bool, unknown: u64) {
+    CPFAIL_MODE.store(1, atomic::Ordering::SeqCst);
+    CPFAIL_DEV.store(if snapshots { dev } else { usize::MAX }, atomic::Ordering::SeqCst);
+    CPUNK_LEFT.store(unknown, atomic::Ordering::SeqCst);
+    CPUNK_DEV.store(if unknown != 0 { dev } else { usize::MAX }, atomic::Ordering::SeqCst);
 }
 
 pub(crate) fn crash_arm(dev: usize, mount_point: &str) {
@@ -728,7 +747,7 @@ fn batch_on() -> bool {
     }
 }
 
-fn dflush(dev: usize) -> bool {
+pub(crate) fn dflush(dev: usize) -> bool {
     if crash_dead(dev) { return false; }
     let t0 = sched::monotonic_ns();
     let r = virtio_blk::flush(dev);
@@ -821,9 +840,14 @@ pub(crate) struct Durable {
     /// the checkpoint in flight (M4).
     pub lx_freed_pending: BTreeSet<u32>,
     pub lx_freed_inflight: Vec<u32>,
+    /// This mount writes its checkpoints in Linux's own form.
+    pub lx: Option<lxcp::LxCp>,
 }
 
 impl Durable {
+    /// The cache's name for the block at `at`: a table block is known by its copy 0 only.
+    fn home(&self, at: u64) -> u64 { self.lx.as_ref().map_or(at, |x| x.home(at)) }
+
     pub(crate) fn new(ver: u64, pack: u8) -> Self {
         Durable {
             tail_dirty: [true; 2],
@@ -834,7 +858,7 @@ impl Durable {
             ext_free: 0, emerg_a: Vec::new(), emerg_b: Vec::new(),
             inflight_logs: [(u32::MAX, 0); 6], inflight_umount: false, allocs: 0, lx_limit: 0, inflight_limit: 0, lx_heads: [(u32::MAX, 0); 6], lx_seg: u32::MAX,
             lx_stamp: 0, lx_next: 0, lx_open: false, lx_flushed: false,
-            lx_freed_pending: BTreeSet::new(), lx_freed_inflight: Vec::new(),
+            lx_freed_pending: BTreeSet::new(), lx_freed_inflight: Vec::new(), lx: None,
         }
     }
 }
@@ -1085,6 +1109,8 @@ pub(crate) struct CpJob {
     pub reg_blocks: [u32; REGS],
     /// Blocks were written in place before this commit, whose first flush covers them (`EvictFlag`).
     pub evicted: bool,
+    /// In Linux's own form (`lxcp`): the pack. Everything else is in `direct` then, each block where it goes.
+    pub lx: Option<lxcp::Pack>,
 }
 
 /// The committed branch of `settle`: open (or keep closed) the Linux chain era
@@ -1128,7 +1154,8 @@ pub(crate) fn settle(ms: &mut MountState) {
         let st = ms.dur.inflight_rf_start;
         ms.dur.rf_next = st;
         ms.dur.rf_start = st;
-        ms.dur.rf_end = if st == 0 { 0 } else { pack_room(ms) };
+        if let Some(x) = ms.dur.lx.as_mut() { x.committed(ms.dev); }
+        ms.dur.rf_end = if st == 0 { 0 } else if ms.dur.lx.is_some() { lxcp::records_end(ms) } else { pack_room(ms) };
         ms.dur.rf_seq = 0;
         ms.dur.rf_last.clear();
         // A new era: the old records are dead, and the checkpoint wrote every unsealed block
@@ -1138,6 +1165,7 @@ pub(crate) fn settle(ms: &mut MountState) {
         ms.cache.unsealed.clear();
         ms.cache.eseal.armed = false;
         ms.cache.eseal.used = false;
+        ms.cache.eseal.at = 0;
         ms.dur.commit_unknown = false;
         // (cp_total is counted once, where the checkpoint starts: here it
         // counted every unlocked checkpoint twice, lane f2fsckpt3.)
@@ -1205,7 +1233,18 @@ fn pick_ext(ms: &mut MountState, out: &mut [u32; CPJ_EXT_MAX], n: usize) -> bool
 /// Upper bound of the blocks a checkpoint journal can hold: the pack's spare
 /// blocks plus half the (stale-high) free whole segments, 512 blocks each.
 pub(crate) fn journal_room(ms: &MountState) -> usize {
+    if ms.dur.lx.is_some() {
+        // The free blocks that changed nodes and directory blocks can move to: the reserve is there for them alone.
+        let n = ms.dur.ext_free as usize;
+        return (512 * (n / 2).max(n.min(crate::LX_RESERVE_SEGS as usize))).max(256);
+    }
     (pack_room(ms) as usize).saturating_sub(1) + 512 * (ms.dur.ext_free as usize / 2)
+}
+
+/// `f2fs.cpfail` (test only): this snapshot fails.
+fn cpfail_hit(ms: &MountState) -> bool {
+    CPFAIL_DEV.load(atomic::Ordering::Relaxed) == ms.dev
+        && (CPFAIL_MODE.load(atomic::Ordering::Relaxed) >= 2 || CPFAIL_N.fetch_add(1, atomic::Ordering::Relaxed) % 3 == 2)
 }
 
 /// Phase 1 (lock held): snapshot every dirty slot (and, `with_wb`, every
@@ -1215,10 +1254,9 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
     if crate::io_err(ms.dev) { return Err(()); }
     settle(ms);
     crate::resv_settle(ms);
+    if ms.dur.lx.is_some() { return lxcp::prepare(ms, umount, with_wb); }
     crate::lx_cp_prep(ms);
-    if CPFAIL_DEV.load(atomic::Ordering::Relaxed) == ms.dev
-        && (CPFAIL_MODE.load(atomic::Ordering::Relaxed) >= 2
-            || CPFAIL_N.fetch_add(1, atomic::Ordering::Relaxed) % 3 == 2) { return Err(()); }
+    if cpfail_hit(ms) { return Err(()); }
     let c = &ms.cache;
     let mut idx: Vec<usize> = Vec::new();
     idx.try_reserve_exact(c.npinned).map_err(|_| ())?;
@@ -1355,7 +1393,7 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
     Ok(CpJob {
         dev: ms.dev, ver: ms.cp.ver, direct, direct_reg, jhome, jimg,
         pack_base: pack_base(ms, pack), pack_cap, ext, cp_blkno, cp_buf, big: ms.sb.big_cp(), payload: ms.sb.cp_payload, umount, reg_blocks, zero_tail, tail, ixs,
-        evicted: ms.cache.evicted.take(),
+        evicted: ms.cache.evicted.take(), lx: None,
     })
 }
 
@@ -1384,13 +1422,14 @@ fn jwrite_wb<'a>(job: &CpJob, wb: &mut WB<'a>, k0: u32, data: &'a [u8]) {
     }
 }
 
-pub(crate) struct CpIo { pub ok: bool, pub home_ok: bool, pub commit_sent: bool, pub reg_ns: [u64; REGS], pub reg_cmds: [u32; REGS], pub flush_ns: u64 }
+pub(crate) struct CpIo { pub ok: bool, pub home_ok: bool, pub commit_sent: bool, pub sealed: bool, pub reg_ns: [u64; REGS], pub reg_cmds: [u32; REGS], pub flush_ns: u64 }
 
 /// Phase 2 (no filesystem lock needed): direct blocks and the journal, flush,
 /// the commit block, flush, then the journaled blocks home.
 pub(crate) fn cp_write(job: &mut CpJob, port: u32) -> CpIo {
+    if let Some(p) = &job.lx { return lxcp::write(job, p, port); }
     let dev = job.dev;
-    let mut io = CpIo { ok: true, home_ok: true, commit_sent: false, reg_ns: [0; REGS], reg_cmds: [0; REGS], flush_ns: 0 };
+    let mut io = CpIo { ok: true, home_ok: true, commit_sent: false, sealed: false, reg_ns: [0; REGS], reg_cmds: [0; REGS], flush_ns: 0 };
     // S1 (one write batch, no flush inside): data runs, journal index + images, tail and footer.
     // Unordered among themselves today (the flush below covers them all), so they go out together.
     let j = job.jhome.len();
@@ -1512,7 +1551,7 @@ fn block_region_addr(_blk: u64) -> usize { REG_NODE }
 pub(crate) fn cp_finish(ms: &mut MountState, job: &CpJob, io: &CpIo) {
     for (start, data) in &job.direct {
         for q in 0..(data.len() / BLOCK_SIZE) as u64 {
-            if let Some(i) = ms.cache.find(start + q) {
+            if let Some(i) = ms.cache.find(ms.dur.home(start + q)) {
                 if ms.cache.meta[i].wb {
                     let d = ms.cache.meta[i].dirty || !io.ok;
                     ms.cache.set_flags(i, d, false);
@@ -1528,6 +1567,7 @@ pub(crate) fn cp_finish(ms: &mut MountState, job: &CpJob, io: &CpIo) {
             }
         }
     }
+    if job.lx.as_ref().is_some_and(|p| p.has_seal()) { lxcp::sealed(ms, io.sealed); }
     // The zeros of a failed commit may not be on the medium: write them again next time.
     if !io.ok && job.zero_tail { ms.dur.tail_dirty = [true; 2]; }
     if !io.ok { ms.dirty_writes = ms.dirty_writes.max(1); }
@@ -1565,7 +1605,7 @@ pub(crate) fn read_journal(dev: usize, sb: &SbInfo, base: u64, cpb: &[u8; BLOCK_
     let job_like = CpJob {
         dev, ver: 0, direct: Vec::new(), direct_reg: Vec::new(), jhome: Vec::new(), jimg: Vec::new(),
         pack_base: base + sb.cp_payload as u64, pack_cap: pack_blks - sb.cp_payload - 1 - cp_tail(cpb), ext, cp_blkno: 0, cp_buf: [0; BLOCK_SIZE], big: false, payload: 0,
-        umount: false, reg_blocks: [0; REGS], zero_tail: false, tail: None, ixs: Vec::new(), evicted: false,
+        umount: false, reg_blocks: [0; REGS], zero_tail: false, tail: None, ixs: Vec::new(), evicted: false, lx: None,
     };
     if total > job_like.pack_cap + 512 * next as u32 { return Err(JErr::Bad); }
     let h = (j + JIX_PER_BLK - 1) / JIX_PER_BLK;
@@ -2064,11 +2104,13 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
                 for &(a, _) in &p1.nb { ms.dur.rf_bound.insert(a); }
                 for &a in &p1.fl_bound { ms.dur.rf_bound.insert(a); }
                 ms.cache.unsealed.clear();
+                ms.cache.eseal.at = 0;
                 for &(a, _) in &p1.nb { ms.cache.unsealed.insert(a); }
                 ms.dur.rf_tail = p1.tail;
                 eseal_arm(ms);
             } else if sealed {
                 ms.cache.unsealed.clear();
+                ms.cache.eseal.at = 0;
             }
             // A data-only fsync disarmed the seal: re-arm on every durable same-era exit.
             eseal_arm(ms);
@@ -2522,6 +2564,11 @@ pub(crate) fn cp_emergency(ms: &mut MountState, umount: bool) -> bool {
         return false;
     }
     settle(ms);
+    if ms.dur.lx.is_some() {
+        let ok = lxcp::emergency(ms, umount);
+        if !ok { ms.dirty_writes = ms.dirty_writes.max(1); }
+        return ok;
+    }
     crate::lx_cp_prep(ms);
     let mut a = core::mem::take(&mut ms.dur.emerg_a);
     let mut b = core::mem::take(&mut ms.dur.emerg_b);
