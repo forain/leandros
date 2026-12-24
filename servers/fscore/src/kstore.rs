@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use mm::pagecache as pc;
 
-use crate::filemap::{PageStore, Run, WbPage, WbScan, PG};
+use crate::filemap::{OomClock, PageStore, Run, WbPage, WbScan, PG};
 
 pub struct KStore;
 pub static KSTORE: KStore = KStore;
@@ -123,6 +123,7 @@ impl PageStore for KStore {
         // The limit of the caller's cgroup first: the machine may have plenty.
         sched::oom::refused_by_limit().unwrap_or_else(sched::oom::on_fault_oom)
     }
+    fn oom_hope(&self) -> usize { sched::oom::hope() }
     fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
         // SAFETY: the caller's pointers; `copy_raw` survives a faulting user side.
         unsafe { sched::uaccess::copy_raw(dst, src, len) }
@@ -145,24 +146,16 @@ impl PageStore for KStore {
 /// The wait of a tmpfs write that found no memory (memfs and the VFS pool behind /tmp, /dev/shm and memfds). Call
 /// [`again`](OomWait::again) with NO lock held after each ENOMEM: true = the OOM policy acted or memory is back, retry.
 /// False: ~5 s are over since the start, the last progress of the write-back or the last kill ([`sched::oom::hope`]), or
-/// [`MOST_NS`](OomWait::MOST_NS) in all; this task is being killed, nothing can be killed, or the failure is not a shortage of frames
+/// [`OomClock::MOST_NS`] in all; this task is being killed, nothing can be killed, or the failure is not a shortage of frames
 /// (memory is free and the write still fails: a page index the heap cannot hold).
-pub struct OomWait { end: u64, most: u64, hope: usize, unshort: u32 }
+pub struct OomWait { clock: OomClock, unshort: u32 }
+const _: () = assert!(OomClock::MOST_NS == sched::oom::wb::MOST_NS + 2 * OomClock::EACH_NS);
 impl OomWait {
-    pub const fn new() -> Self { OomWait { end: 0, most: 0, hope: 0, unshort: 0 } }
-    const EACH_NS: u64 = 5_000_000_000;
-    /// The rounds of the write-back, a victim after them, and time for its end.
-    pub const MOST_NS: u64 = sched::oom::wb::MOST_NS + 2 * Self::EACH_NS;
-    /// Is the time over? `hope`: `sched::oom::hope()` now.
-    fn over(&mut self, now: u64, hope: usize) -> bool {
-        if self.end == 0 { self.most = now + Self::MOST_NS; }
-        if self.end == 0 || hope != self.hope { self.end = now + Self::EACH_NS; self.hope = hope; }
-        now > self.end || now > self.most
-    }
+    pub const fn new() -> Self { OomWait { clock: OomClock::new(), unshort: 0 } }
     /// Self test (kernel tests): the names of the wrong cases.
     pub fn failures() -> alloc::vec::Vec<&'static str> {
-        let (e, m) = (Self::EACH_NS, Self::MOST_NS);
-        let (mut idle, mut slow, mut last) = (Self::new(), Self::new(), Self::new());
+        let (e, m) = (OomClock::EACH_NS, OomClock::MOST_NS);
+        let (mut idle, mut slow, mut last) = (OomClock::new(), OomClock::new(), OomClock::new());
         [
             ("without progress", !idle.over(1, 7) && !idle.over(1 + e, 7) && idle.over(2 + e, 7)),
             ("progress before the end", !slow.over(1, 7) && !slow.over(e, 8) && !slow.over(2 * e, 8) && slow.over(2 * e + 1, 8)),
@@ -171,7 +164,7 @@ impl OomWait {
     }
     pub fn again(&mut self) -> bool {
         let now = KSTORE.now_ns();
-        let over = self.over(now, sched::oom::hope());
+        let over = self.clock.over(now, KSTORE.oom_hope());
         // The limit of the caller's cgroup, not the machine's memory: that cgroup has to make room.
         if let Some(more) = sched::oom::refused_by_limit() {
             if !more || over { return false; }

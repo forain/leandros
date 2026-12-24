@@ -58,6 +58,10 @@ pub struct MemStore {
     /// Fake clock: `wait` advances it by `tick_ns` (0, the default: no clock).
     pub tick_ns: core::sync::atomic::AtomicU64,
     now: core::sync::atomic::AtomicU64,
+    /// Fake shortage: no room before this time of the clock (0: none); the OOM policy lets the writer go on, and `oom_hope` changes
+    /// each time `hope_ns` have passed (0: never).
+    pub room_at: core::sync::atomic::AtomicU64,
+    pub hope_ns: core::sync::atomic::AtomicU64,
     /// Test knob: `take_dirty_from` cannot tell (a module on an old kernel).
     pub scan_refused: core::sync::atomic::AtomicBool,
     /// Test hook: runs once when the next fill has ended (its page is published, or given up), before the caller goes on.
@@ -86,7 +90,7 @@ impl MemStore {
         MemStore { arena, base, inner: Mutex::new(Inner { files: BTreeMap::new(), used: alloc::vec![false; pages],
             refs: BTreeMap::new(), next_token: 1, epoch: 0, shrinks: 0 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
             fail_copy_from: Default::default(), cheap_pins: Default::default(), absent_dst: Default::default(), absent_src: Default::default(), bad_src: Default::default(), drop_in_copy_from: Default::default(), fail_copy_to: Default::default(), kill_in_copy_to: Default::default(), kill_in_copy_from: Default::default(),
-            truncate_at_pin: core::sync::atomic::AtomicU64::new(u64::MAX), late_store: Mutex::new(None), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), scan_refused: Default::default(), after_fill: Mutex::new(None), after_live: Mutex::new(Vec::new()), stat_fills: Default::default(), stat_rooms: Default::default(), stat_fill_pages: Default::default() }
+            truncate_at_pin: core::sync::atomic::AtomicU64::new(u64::MAX), late_store: Mutex::new(None), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), room_at: Default::default(), hope_ns: Default::default(), scan_refused: Default::default(), after_fill: Mutex::new(None), after_live: Mutex::new(Vec::new()), stat_fills: Default::default(), stat_rooms: Default::default(), stat_fill_pages: Default::default() }
     }
     fn idx(&self, phys: usize) -> usize { (phys - self.base) / PG }
     /// The first dirty page of `key` from page `from` on (`mm::pagecache::first_dirty`).
@@ -183,7 +187,10 @@ impl PageStore for MemStore {
         f.ra_next = pg + n as u64;
         n
     }
-    fn make_room(&self, _n: usize, _over: bool) -> bool { self.stat_rooms.fetch_add(1, core::sync::atomic::Ordering::Relaxed); true }
+    fn make_room(&self, _n: usize, _over: bool) -> bool {
+        self.stat_rooms.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        self.now_ns() >= self.room_at.load(core::sync::atomic::Ordering::Relaxed)
+    }
     fn begin_fill(&self, key: u64, pg: u64, want: usize) -> Option<(u32, usize)> {
         let mut g = self.inner.lock();
         let token = g.next_token; g.next_token += 1;
@@ -414,6 +421,8 @@ impl PageStore for MemStore {
     }
     fn wait(&self) { core::hint::spin_loop(); self.now.fetch_add(self.tick_ns.load(core::sync::atomic::Ordering::Relaxed), core::sync::atomic::Ordering::Relaxed); }
     fn now_ns(&self) -> u64 { self.now.load(core::sync::atomic::Ordering::Relaxed) }
+    fn oom_stall(&self) -> bool { self.room_at.load(core::sync::atomic::Ordering::Relaxed) != 0 }
+    fn oom_hope(&self) -> usize { self.now_ns().checked_div(self.hope_ns.load(core::sync::atomic::Ordering::Relaxed)).unwrap_or(0) as usize }
     fn critical(&self, enter: bool) {
         self.critical.fetch_add(if enter { 1 } else { -1 }, core::sync::atomic::Ordering::SeqCst);
         let hook = if enter { None } else { self.after_fill.lock().take() };
