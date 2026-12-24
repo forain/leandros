@@ -801,6 +801,16 @@ _sum = "lockdep {} classes 9 edges 3 overflow {} edge_full 0 stack_overflow 0 no
 check("lockdep_off_and_full_tables_are_seen", [runtests.lockdep_state(x)[0] for x in (_sum.format("log", 0), _sum.format("off", 0), "")] == [True, False, False]
       and "tables full" in runtests.lockdep_state(_sum.format("log", 4))[1] and "tables full" not in runtests.lockdep_state(_sum.format("log", 0))[1])
 
+# sshsmoke: a client that died is started again only when the guest's sshd logged no fault of its own at that time.
+import sshsmoke
+_log = ("[90] sshd[7]: 1.2.3.4:5: connection process ended abnormally (status 0xb)\n"
+        "[101] sshd[7]: 1.2.3.4:6: connection from 1.2.3.4:6\n[101] sshd[7]: net[8]: 1.2.3.4:6: handshake failed: Disconnect\n"
+        "[101] sshd[7]: 1.2.3.4:6: connection process ended abnormally (status 0x100)\n"
+        "[101] sshd[5]: 1.2.3.4:6: connection process ended abnormally: exit status: 1\n[102] sshd[7]: 1.2.3.4:6: connection closed\n")
+_faults = ["[101] sshd[7]: 1.2.3.4:6: connection process ended abnormally (status 0xb)", "[102] sshd[5]: 1.2.3.4:6: connection process ended abnormally: signal: 11 (SIGSEGV)",
+           "[103] sshd[7]: net[8]: 1.2.3.4:6: direct-tcpip to 127.0.0.1:2222 failed: Connection refused", "[103] sshd[5]: accept: Bad file descriptor (os error 9)"]
+check("sshsmoke_knows_a_fault_of_the_guest", sshsmoke.sshd_faults(_log, 100) == [] and sshsmoke.sshd_faults(_log + "\n".join(_faults), 100) == _faults)
+
 # None of this may touch the files of a VM the caller has running.
 if caller:
     check("the_callers_vm_keeps_its_qmp_socket", os.path.exists(f"/tmp/leandros-{caller}-qmp-sockpath") == had_qmp)
