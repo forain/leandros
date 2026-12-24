@@ -10496,6 +10496,7 @@ pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> 
         let now = lock_vol(port).map(|m| m.read_only);
         if let Some(now) = now { fsimpl::remounted(port, now); }
     }
+    if r == 0 && was_ro && !ro { ssafix::start(port); }
     r
 }
 

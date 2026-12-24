@@ -103,9 +103,15 @@ extern "C" fn thread(port: usize) -> ! {
     sched::kthread_exit()
 }
 
+#[cfg(test)]
+pub(crate) static STARTS: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+
 /// At the end of a mount or of a remount rw: start the walk if the volume needs it.
 pub(crate) fn start(port: u32) {
-    if with_mount(port, |ms| wanted(ms)) == Some(true) && sched::spawn_with_arg_named(thread, port as usize, b"f2fs-ssa").is_none() {
+    if with_mount(port, |ms| wanted(ms)) != Some(true) { return; }
+    #[cfg(test)]
+    STARTS.fetch_add(1, atomic::Ordering::Relaxed);
+    if sched::spawn_with_arg_named(thread, port as usize, b"f2fs-ssa").is_none() {
         dbg_str("[F2FS] no thread to check the segment summaries; the next mount does it\n");
     }
 }

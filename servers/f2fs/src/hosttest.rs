@@ -1053,6 +1053,18 @@ fn wrong_owners() {
     let (n, ro) = repair(&bad, true);
     assert!(n == "None" && owners(&ro) == owners(&bad), "{n}: read-only");
 
+    // The walk begins with a mount that may write, or when a read-only one gets to; not for a volume that has the mark.
+    let begun = |img: &[u8], ro: bool| in_child(|| {
+        let d: &'static Disk = Disk::new(img.to_vec());
+        let before = ssafix::STARTS.load(atomic::Ordering::Relaxed);
+        let n = || (ssafix::STARTS.load(atomic::Ordering::Relaxed) - before) as i32;
+        let port = crate::mount_with_opts(drivers::blkdev::register(d).unwrap(), "/m", 0, ro, "").expect("mount");
+        let first = n();
+        assert_eq!(remount_by_port(port, false, None), 0);
+        10 * first + n()
+    });
+    assert_eq!([begun(&bad, false), begun(&bad, true), begun(&img, false), begun(&img, true)], [11, 1, 0, 0]);
+
     // The same with checkpoints in Linux's form: their mark says it, too, before the walk and after it, to every kind of mount.
     for walk in [false, true] {
         assert_eq!(in_child(|| {
