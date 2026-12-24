@@ -709,7 +709,7 @@ NIGHT_FIRST = [
                 "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug",
                 "/bin/pthreadtest killunwind", "/bin/fusetest killunwind", "cat /proc/leandros_killunwind",
                 FFREQ_CHECK, SVC_CHECK, E2FS_CHECK, SYSTREE_CHECK,
-                "host:batlowtest.py", "host:f2fsmagtest.py", "host:hdmiaudtest.py", "host:s3gstest.py", "host:serialxfertest.py",
+                "host:batlowtest.py", "host:f2fsmagtest.py", "host:hdmiaudtest.py", "host:pinsservedtest.py", "host:s3gstest.py", "host:serialxfertest.py",
                 "host:virglsessiontest.py coreutils",
 ]
 
@@ -1709,6 +1709,7 @@ HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvm
                   # It builds, under strace. The machine that builds aarch64 is a Mac, which has none; by hand on Linux it takes the
                   # other architecture as its argument.
                   "stepaudittest.py": "x86_64",
+                  "pinsservedtest.py": "x86_64",  # looks at the locks of both
                   "serialxfertest.py": "aarch64"}  # the Pi's way without a network
 
 
