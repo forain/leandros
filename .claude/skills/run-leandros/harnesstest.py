@@ -249,6 +249,7 @@ class _Guest:
     """A console with a shell and a login that are just good enough for driver.serial_run and `driver.py login`."""
     LOGIN = "\r\nLeandrOS\r\n\r\nlogin: "
     BOOT = driver._BOOT_MARK.decode() + ". Memmap len: 9\r\n"
+    PANIC = "\n--- KERNEL PANIC ---\n\n*** KERNEL EXCEPTION ***\nVector=0x000000000000000D\n" + "stack:\n" + "  0000000000000000\n" * 20 + "--------------------\n"
 
     def __init__(self):
         self.srv = socket.socket(socket.AF_UNIX)
@@ -259,6 +260,8 @@ class _Guest:
         threading.Thread(target=self.serve, daemon=True).start()
 
     def say(self, t):
+        if self.ask == "dead":   # a kernel that stands still
+            return
         self.log.write(t)
         self.log.flush()
         if self.c:
@@ -271,6 +274,8 @@ class _Guest:
                 self.c = self.srv.accept()[0]
             except OSError:
                 return
+            if self.ask == "dead" and not os.path.getsize(driver.SERIAL_FULL_LOG):
+                self.ask = "login"   # another VM
             line = ""
             while d := self.c.recv(64):
                 for ch in d.decode():
@@ -299,7 +304,13 @@ class _Guest:
         if how in ("die", "poweroff"):   # (the others still give their status)
             self.c.shutdown(socket.SHUT_RDWR)
 
+    def panic(self):
+        self.say(self.PANIC)
+        self.ask = "dead"
+
     def line(self, l):
+        if self.ask == "dead":
+            return
         if self.ask != "shell":
             self.say("Password: " if self.ask == "login" else "\r\nsh$ ")
             self.ask = "password" if self.ask == "login" else "shell"
@@ -318,6 +329,9 @@ class _Guest:
             return self.die(what)
         if what == "poweroff":
             return self.die("poweroff")
+        if what == "panic":
+            self.say("case one: PASS\r\n")
+            return self.panic()
         if what in ("crash", "reboot"):   # the kernel crashes and starts again
             self.ask = "login"
             return self.say("panic\r\n" + self.BOOT + self.LOGIN)
@@ -326,9 +340,11 @@ class _Guest:
         if what in ("later", "oops"):   # after the status: a process left behind hangs up the console, or the kernel crashes
             self.ask = "login"
             self.say(("panic\r\n" + self.BOOT if what == "oops" else "") + self.LOGIN)
+        elif what == "stands":   # the same, but the kernel does not start again
+            self.panic()
         elif what == "/bin/kexec":   # another kernel, and somebody has logged in there
             self.say(self.BOOT + "sh$ ")
-        elif what in ("next-crash", "next-oops", "next-early", "next-die"):   # the next line, a query of the harness, meets it
+        elif what in ("next-crash", "next-oops", "next-early", "next-die", "next-panic", "next-stands"):   # the next line, a query of the harness, meets it
             self.next = what[5:]
 
     def close(self):
@@ -386,6 +402,12 @@ while True:
     if b"quit" in c.recv(100):
         os._exit(0)
 '''
+if sys.argv[1] == "stop":   # (the real one also takes away the console's socket, which is the test's own here)
+    pid = driver._qemu_pid()
+    if pid is not None:
+        os.kill(pid, 9)
+        os.unlink(driver.PID_FILE)
+    sys.exit(0)
 if sys.argv[1] != "start":
     os.execv(sys.executable, [sys.executable, os.path.join(HERE, "driver.py")] + sys.argv[1:])
 if os.path.exists(driver.MONITOR_SOCK):
@@ -444,6 +466,22 @@ _rc, _rows, _ = _whole_run("echo one", "next-oops two")
 check("a_crash_after_the_last_query_fails_the_run", (_rc, _rows) == (1, [_ok("echo one"), _ok("next-oops two"), _reboot]))
 _rc, _rows, _ = _whole_run("next-oops one", "echo two")
 check("a_crash_before_the_next_command_fails_the_run", (_rc, _rows) == (1, [_ok("next-oops one"), _reboot, _ok("echo two")]))
+
+# The kernel panics and stands still: no status, no login. Nobody may wait for the time limit (20 s a command), and the command,
+# or the one before the panic, fails with the report's first lines.
+_stood, _t = ("console-hangup", 1, ["console_panic"]), time.time()
+_rc, _rows, _out = _whole_run("panic one", "echo two")
+check("a_panic_ends_the_command_at_once", (_rc, _rows) == (1, [("panic one", None, ["kernel_panic"]), _ok("echo two")]) and time.time() - _t < 15)
+check("a_panic_has_its_own_status_and_first_lines", re.search(r"=== panic one: RC=\? \[panic, ", _out) and "timeout" not in _out.split("panic one", 1)[1]
+      and "    | --- KERNEL PANIC ---\n    | *** KERNEL EXCEPTION ***\n    | Vector=0x000000000000000D\n" in _out)
+for _c, _after in (("stands one", "after a command"), ("next-stands one", "after the last query"), ("next-panic one", "in the guard query")):
+    _rc, _rows, _out = _whole_run(_c, "echo two")
+    check("a_panic_" + _after.replace(" ", "_") + "_fails_the_run", (_rc, _rows) == (1, [_ok(_c), _stood, _ok("echo two")])
+          and f"the kernel panicked (after {_c})\n    | --- KERNEL PANIC ---\n" in _out)
+_rc, _rows, _ = _whole_run("echo one", "stands two")
+check("a_panic_after_the_last_command_fails_the_run", (_rc, _rows) == (1, [_ok("echo one"), _ok("stands two"), _stood]))
+check("a_saved_log_with_a_panic_is_no_panic", driver.panic_at(b"\r\n[   12.345678] --- KERNEL PANIC ---\r\nx") < 0 and driver.panic_at(b"see --- KERNEL PANIC ---\n") < 0
+      and driver.panic_at(b"x\r\n\r\n--- KERNEL PANIC ---\r\n") == 5)
 
 # QEMU itself is gone, and nobody stopped it.
 _linux = sys.platform.startswith("linux")   # elsewhere the exit code stays unknown

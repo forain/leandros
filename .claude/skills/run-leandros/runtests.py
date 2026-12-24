@@ -1792,7 +1792,7 @@ def save_evidence(out, idx, cmd, r, snap, arch, shared_vm):
                           _ev_hmp(driver.MONITOR_SOCK, ["info registers", "info lapic", "info status"]))
         step(hmp)
         def uptime():
-            if shared_vm and driver._qemu_pid() is not None:
+            if shared_vm and driver._qemu_pid() is not None and r.get("status") != "panic":   # (that guest answers nothing any more)
                 u = driver.serial_run("cat /proc/uptime", timeout=10 if not wedged else 5, arch=arch)
                 _ev_write(os.path.join(d, "uptime.txt"), f"{u.get('status')} rc={u.get('rc')}\n{u.get('output')}\n")
         step(uptime)
@@ -2109,32 +2109,38 @@ def console_is_ours():
 
 
 def lost_console():
-    """How the session on the console ended since the last command gave its status ("reboot" or "hangup"), None while there
-    is one. A crash ends at a login prompt as well as a hangup does; only the first lines of a kernel tell them apart."""
+    """How the session on the console ended since the last command gave its status ("reboot", "panic" or "hangup"), None while
+    there is one. A crash ends at a login prompt as well as a hangup does; only the first lines of a kernel tell them apart."""
     try:
         with open(driver.SERIAL_FULL_LOG, "rb") as f:
             f.seek(_ours if _ours <= f.seek(0, os.SEEK_END) else 0)  # (shorter: another VM's log)
             new = f.read()
     except OSError:
         return None
-    if driver._BOOT_MARK in re.split(rb"<<LRC:\w+:\d+>>", new)[-1]:  # (the typed line has no number there)
+    new = re.split(rb"<<LRC:\w+:\d+>>", new)[-1]  # (the typed line has no number there)
+    if driver._BOOT_MARK in new:
         return "reboot"
+    if driver.panic_at(new) >= 0 and not driver._at_prompt(new):
+        return "panic"
     return "hangup" if driver.console_at_login() else None
 
 
-HOW_LOST = {"reboot": "the guest has booted again", "hangup": "the console was hung up"}
+HOW_LOST = {"reboot": "the guest has booted again", "panic": "the kernel panicked", "hangup": "the console was hung up"}
 
 
 def guest_run(c, timeout, arch, scale, lost):
     """driver.serial_run for a command of the shared VM. A command that hangs up the console, or during which the guest
     reboots, fails, as one without an exit status always does, but the ones after it get a shell again instead of running
-    into their time limits one by one. `lost(how)` is called when that has happened before the command: no command
+    into their time limits one by one. After a panic the VM is left as it is, for the evidence; the caller stops it.
+    `lost(how)` is called when that has happened before the command: no command
     has failed for it, so the caller has to."""
     for _ in range(3):
         how = lost_console()
         if how:
             lost(how)
-            if not relogin(arch, scale):
+            if how == "panic":
+                stop_panicked()
+            if how == "panic" or not relogin(arch, scale):
                 raise RuntimeError("no login after a " + how)
         console_is_ours()
         r = driver.serial_run(c, timeout=timeout, arch=arch, watch_login=True)
@@ -2146,10 +2152,22 @@ def guest_run(c, timeout, arch, scale, lost):
     return r
 
 
+def stop_panicked():
+    """End a VM whose kernel stands still after a panic, once its report is out. The next command boots another."""
+    end, size = time.time() + 10 * driver.LOGIN_QUIET, -1
+    while time.time() < end and size != (size := _ev_size(driver.SERIAL_FULL_LOG)):
+        time.sleep(driver.LOGIN_QUIET / 3)
+    subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
+
+
 def lost_row(how, after, entry, res):
     """The failure of a run whose console was lost between two commands."""
-    print(f"=== console guard: FAIL {HOW_LOST[how]} (after {after})", flush=True)
-    res.write(f"=== console guard: FAIL {HOW_LOST[how]} after {after}\n")
+    said = ""
+    if how == "panic":
+        with contextlib.suppress(OSError), open(driver.SERIAL_FULL_LOG, "rb") as f:
+            said = "".join("\n    | " + l[:400] for l in driver.panic_lines(f.read()))
+    print(f"=== console guard: FAIL {HOW_LOST[how]} (after {after})" + said, flush=True)
+    res.write(f"=== console guard: FAIL {HOW_LOST[how]} after {after}{said}\n")
     entry["results"].append({"cmd": "console-hangup", "rc": 1, "status": "ok", "secs": 0, "fails": [f"console_{how}"]})
 
 
@@ -2928,6 +2946,9 @@ def main(argv, _claimed=False):
                 def attempt(c, first=True):
                     nonlocal after
                     check_vm()
+                    if driver._qemu_pid() is not None and lost_console() == "panic":   # after the last command had given its status
+                        lost("panic")
+                        stop_panicked()
                     try:
                         snap = snapshot_start()
                     except Exception:  # noqa: BLE001
@@ -2965,7 +2986,7 @@ def main(argv, _claimed=False):
                     after = c
                     if ends_guest(c) and not driver.console_at_login():
                         console_is_ours()  # the kernels in the log are its own
-                    fails = find_fails(r["output"])
+                    fails = find_fails(r["output"]) + ["kernel_panic"] * (r["status"] == "panic")
                     rc = r["rc"] if r["rc"] is not None else "?"
                     ok = r["rc"] == 0 and r["status"] in ("ok", "rc-file", "skip")
                     # Belt and braces for session/gate scripts: a RESULT line that
@@ -3026,6 +3047,8 @@ def main(argv, _claimed=False):
                                     af.write("".join(prev_tails))
                             except Exception:  # noqa: BLE001
                                 pass
+                if r["status"] == "panic" and driver._qemu_pid() is not None:
+                    stop_panicked()
                 if c.startswith("host:"):
                     # every host suite's stdout+stderr, so a failure that dies in its first second is diagnosable
                     lname = re.sub(r"[^A-Za-z0-9_.-]+", "_", c[len("host:"):]).strip("_")
@@ -3042,6 +3065,8 @@ def main(argv, _claimed=False):
                     lines = [l for l in r["output"].splitlines() if l.strip()]
                     names = [f for f in fails if len(f) > 3]
                     said = [l for l in lines if "FAIL" in l or any(f in l for f in names)][-12:] or lines[-8:]
+                    if r["status"] == "panic":
+                        said = driver.panic_lines(r["output"])
                     print("\n".join("    | " + l[:400] for l in said), flush=True)
                 else:
                     # how often a race test met its race, how soon a kill worked: says what the PASS is worth
@@ -3089,6 +3114,8 @@ def main(argv, _claimed=False):
                                                      "secs": 0, "fails": ["link_bad"]})
                         if q["status"] in HOW_LOST:  # left behind by c, not by the query
                             lost(q["status"])
+                            if q["status"] == "panic":
+                                stop_panicked()
                     except Exception:  # noqa: BLE001
                         pass
             check_vm()
