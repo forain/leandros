@@ -8,22 +8,24 @@ enumerate and the catch-all claims the QEMU usb-storage stick and usb-kbd.
   storage  usbfstest storage: BOT INQUIRY + READ(10) via bulk URBs and sync BULK ioctls, control URB,
            claim rules, timeout, DISCARDURB, CLEAR_HALT
   altset   usbfstest altset on the device of usbaltdev.py: SETINTERFACE to settings whose endpoint has another packet
-           size or type, a refused setting, URBs under way, release and close. SKIP when QEMU has no usb-redir
+           size or type, a refused setting, URBs under way, release and close. A QEMU without usb-redir
+           cannot run it: a skip when it is asked for alone, a failure together with other parts (it would read as passed)
   kbd      interrupt IN URB completes on a QMP key press
   unplug   QMP device_del: POLLHUP|POLLERR, ENODEV, pending URB reaped with -ENODEV, node gone
   module   URBs held pending: idle host CPU stays low; rmmod EBUSY while the node is open (URBs running),
            ok after close (cancelled workers drained); reload claims again
 
-Usage: LEANDROS_RUN_ID=<lane> python3 usbfstest.py [x86_64|aarch64] [storage|altset|kbd|unplug|module|all]
+Usage: LEANDROS_RUN_ID=<lane> python3 usbfstest.py [x86_64|aarch64] [--only <part>[,<part>...]]   (default: all parts)
 """
 import imgclone
-import json, os, re, subprocess, sys, tempfile, time
+import argparse, json, os, re, subprocess, sys, tempfile, time
 import usbaltdev
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 PAT = "USBFSPATTERN-0123"
+PARTS = ["storage", "altset", "kbd", "module", "unplug"]
 
 
 def drv(*args, timeout=200, env=None):
@@ -80,6 +82,25 @@ def verdict(name, out, need):
     return ok
 
 
+def cpu_seconds(pid):
+    """CPU time process `pid` of this host has used, or None. macOS has no /proc: its ps gives [hh:]mm:ss.cc."""
+    if os.path.exists("/proc/self/stat"):
+        try:
+            f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+        except OSError:
+            return None
+        return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+    return ps_seconds(subprocess.run(["ps", "-o", "time=", "-p", str(pid)], capture_output=True, text=True, errors="replace").stdout.strip())
+
+
+def ps_seconds(t):
+    if not t: return None
+    days, t = t.split("-") if "-" in t else (0, t)
+    s = 0.0
+    for p in t.split(":"): s = s * 60 + float(p)
+    return int(days) * 86400 + s
+
+
 def has_redir(arch):
     import driver
     try:
@@ -92,18 +113,15 @@ def has_redir(arch):
 def run(arch, which, run_id):
     import driver
     stick = os.path.join(REPO, f"usbfs-stick-{run_id}.img"); make_stick(stick)
-    extra = ("-device qemu-xhci,id=xhs "
+    extra = ("-device qemu-xhci,id=xhs,p2=5 "  # port 5 has no SuperSpeed half, see usbaltdev.qemu_args
              f"-drive if=none,id=stk,format=raw,file={stick} -device usb-storage,bus=xhs.0,drive=stk,id=stick0 "
              "")
-    alt = which in ("altset", "all") and has_redir(arch)
-    if which in ("altset", "all") and not alt:
-        print("altset: SKIP (this QEMU has no usb-redir)")
-        if which == "altset": return True
+    alt = "altset" in which
     sockdir = tempfile.TemporaryDirectory(prefix="usbalt-") if alt else None
     if alt:
         path = os.path.join(sockdir.name, "s")
         listener = usbaltdev.serve(path)
-        extra += usbaltdev.qemu_args(path, "xhs.0")
+        extra += usbaltdev.qemu_args(path, "xhs.0", 5)
     env = boot(arch, dict(os.environ), extra)
     if env is None: return False
     ok = True
@@ -121,13 +139,13 @@ def run(arch, which, run_id):
             return False
         out = sh(f"ls -l {st}; stat -c %a:%u:%g {st}", 20); print(out.strip())
         if "600:0:0" not in out: ok = False; print("FAIL: node mode is not 0600 root:root")
-        if which in ("storage", "all"):
+        if "storage" in which:
             ok &= verdict("storage", sh(f"usbfstest storage {st} {PAT}", 120), [r"STORAGE_DONE fails=0"])
         if alt:
             an = next((p for p, v in n.items() if v == f"{usbaltdev.VID:04x}:{usbaltdev.PID:04x}"), None)
             if an is None: ok = False; print("FAIL: no usbfs node for the device with alternate settings")
             else: ok &= verdict("altset", sh(f"usbfstest altset {an}", 120), [r"ALTSET_DONE fails=0"])
-        if which in ("kbd", "all"):
+        if "kbd" in which:
             sh(f"sh -c 'usbfstest kbd {kb} > /tmp/kbd.out 2>&1 &' ; true", 20)
             t0 = time.time()
             while time.time() - t0 < 30 and "KBD_READY" not in sh("cat /tmp/kbd.out", 20): time.sleep(1)
@@ -136,12 +154,11 @@ def run(arch, which, run_id):
             t0 = time.time()
             while time.time() - t0 < 15 and "KBD_DONE" not in sh("cat /tmp/kbd.out", 20): time.sleep(1)
             ok &= verdict("kbd", sh("cat /tmp/kbd.out", 20), [r"KBD_DONE fails=0"])
-        if which in ("module", "all"):
+        if "module" in which:
+            mod = True
             def qcpu():
                 pid = driver._qemu_pid()
-                if pid is None: return None
-                f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
-                return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+                return None if pid is None else cpu_seconds(pid)
             def window(sec):
                 c0, t0 = qcpu(), time.time(); time.sleep(sec)
                 c1, t1 = qcpu(), time.time()
@@ -153,21 +170,21 @@ def run(arch, which, run_id):
             busy = window(5)
             print(f"host CPU of the QEMU process: idle {base} cores, with a pending IN URB {busy} cores")
             if base is not None and busy is not None and busy > base + 0.15:
-                ok = False; print("FAIL: an idle pending IN URB costs more than 0.15 core")
+                mod = False; print("FAIL: an idle pending IN URB costs more than 0.15 core")
             o = sh("kmodctl rmmod usbfs; echo RM1=$?", 30)
             print(o.strip()[-120:])
-            if "RM1=0" in o: ok = False; print("FAIL: rmmod usbfs must be refused (EBUSY) while a node is open with a URB pending")
+            if "RM1=0" in o: mod = False; print("FAIL: rmmod usbfs must be refused (EBUSY) while a node is open with a URB pending")
             sh("kill $(cat /tmp/hold.pid); sleep 2; true", 30)
             o = sh("kmodctl rmmod usbfs; echo RM2=$?", 30)
             print(o.strip()[-120:])
-            if "RM2=0" not in o: ok = False; print("FAIL: rmmod usbfs must succeed after the node closed")
+            if "RM2=0" not in o: mod = False; print("FAIL: rmmod usbfs must succeed after the node closed")
             o = sh("dmesg | grep -a -i 'workers still live\\|panic\\|oops\\|zombie' | tail -5; echo END", 30)
-            if re.search(r"still live|panic|oops|zombie", "\n".join(l for l in o.splitlines() if "grep" not in l and "brush" not in l)): ok = False; print("FAIL: dmesg after unload:\n" + o)
+            if re.search(r"still live|panic|oops|zombie", "\n".join(l for l in o.splitlines() if "grep" not in l and "brush" not in l)): mod = False; print("FAIL: dmesg after unload:\n" + o)
             sh("kmodctl load usbfs", 30); time.sleep(3)
             n3, _ = nodes()
-            if kb not in n3 or st not in n3: ok = False; print("FAIL: reloaded usbfs did not claim the devices again", n3)
-            print("module: " + ("PASS" if ok else "FAIL"))
-        if which in ("unplug", "all"):
+            if kb not in n3 or st not in n3: mod = False; print("FAIL: reloaded usbfs did not claim the devices again", n3)
+            print("module: " + ("PASS" if mod else "FAIL")); ok &= mod
+        if "unplug" in which:
             sh(f"sh -c 'usbfstest unplug {kb} > /tmp/unplug.out 2>&1 &' ; true", 20)
             t0 = time.time()
             while time.time() - t0 < 30 and "UNPLUG_READY" not in sh("cat /tmp/unplug.out", 20): time.sleep(1)
@@ -194,8 +211,12 @@ def config_lacks(arch):
 
 
 def main():
-    arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
-    which = sys.argv[2] if len(sys.argv) > 2 else "all"
+    p = argparse.ArgumentParser()
+    p.add_argument("arch", nargs="?", choices=["x86_64", "aarch64"], default=os.environ.get("LEANDROS_TEST_ARCH", "x86_64"))
+    p.add_argument("--only", type=lambda s: s.split(","), default=PARTS)
+    a = p.parse_args()
+    arch, which = a.arch, a.only
+    if not set(which) <= set(PARTS): p.error("the parts are " + ", ".join(PARTS))
     lacks = config_lacks(arch)
     if lacks:
         print(f"FAIL: this kernel was built without {' '.join(lacks)}: the test needs a build with --kconfig usbfsmod\nFAIL usbfs")
@@ -205,7 +226,14 @@ def main():
     os.environ["LEANDROS_RUN_ID"] = run_id
     sys.path.insert(0, HERE)
     import driver  # noqa: E402
-    driver.claim_run_id("usbfstest.py " + which, run_id)
+    driver.claim_run_id("usbfstest.py " + ",".join(which), run_id)
+    if "altset" in which and not has_redir(arch):
+        print("SKIP altset: this QEMU has no usb-redir")
+        if which == ["altset"]:
+            print("usbfstest: SKIP (altset needs a QEMU with usb-redir)")
+            return 0
+        print(f"FAIL usbfs: altset cannot run here; ask for the others: --only {','.join(x for x in which if x != 'altset')}")
+        return 1
     ok = run(arch, which, run_id)
     print("PASS usbfs" if ok else "FAIL usbfs")
     return 0 if ok else 1

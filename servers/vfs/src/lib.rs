@@ -90,6 +90,8 @@ mod procmem;
 pub mod sysctl;
 pub mod cwdref;
 mod taskdirs;
+#[cfg(test)]
+mod hoststubs;
 pub use fscore::text::Text;
 use procmem::MapsKind;
 
@@ -3300,7 +3302,7 @@ fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut Open
     let r = if flags & 0o20000000 != 0 { tmpfile_in_fd(pid, flags, rm.mode, kind, &file, rec) }
         else { reopen_fd_kind_of_inner(pid, target, fd, flags, kind, &file, rec, still, wait) };
     // The reopened description keeps the mount of the descriptor it came from: ro/noexec/nosuid still apply to it.
-    if matches!(r, Ok(VnodeKind::TmpFile { .. }) | Ok(VnodeKind::MountedFile { .. })) {
+    if matches!(r, Ok(VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. } | VnodeKind::Pty { .. })) {
         // (With the flags of now: `file` keeps those of a mount that is gone only until here.)
         rm.reopened = Some(rec.map(|m| (m.0, m.1, mnt_rec_flags(m))));
     }
@@ -3536,10 +3538,14 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, kind: V
         }
         VnodeKind::SockAlias { .. } | VnodeKind::EpollFd { .. } => Err(-6), // ENXIO
         // A terminal: opened again like by its name in /dev/pts, whatever devpts that is in.
-        VnodeKind::Pty { pair, is_master: false, .. } => {
+        VnodeKind::Pty { pair, is_master: false, gen } => {
             if exec_regular_only() || rec_nodev(rec) || !xattr::may_access(&pts_meta(pair), &cred_of(pid), None, open_mask(flags)) { return Err(-13); }
-            if !still_open(file, target, fd) { return Err(-2); }
-            Ok(VnodeKind::Pty { pair, is_master: false, gen: tty_server::pty::slave_open(pair)? })
+            let now = tty_server::pty::slave_open(pair)?;
+            // A terminal's descriptor gives no reference (`FileRef::new`): closed before this open had its own, the pair may be
+            // another one's by now. (After a hangup the new one is of the generation of now.)
+            let same = matches!(vfs_get_node_kind(target, fd), Some(VnodeKind::Pty { pair: p, is_master: false, gen: g }) if (p, g) == (pair, gen));
+            if !same { tty_server::pty::drop_ref(pair, false); return Err(-2); }
+            Ok(VnodeKind::Pty { pair, is_master: false, gen: now })
         }
         _ => Err(-2),
     }
@@ -5330,6 +5336,47 @@ fn mount_of_path(path: &[u8]) -> Option<MountEntry> {
 pub fn flags_on(id: u32, path: &[u8], fl: u8) -> u8 {
     if !mnt::ns0::stands_on(id, None) { return fl; }
     mount_of_path(path).filter(|e| mnt::ns0::stands_on(id, Some(e.made))).map_or(fl, |e| mount_flags(&e))
+}
+/// The flags of the mount `m`, that a file or path is noted with, for the backing path `path`.
+pub fn rec_flags_on(m: MntRec, path: &[u8]) -> u8 {
+    let fl = mnt_rec_flags(m);
+    if m.0 == u16::MAX { flags_on(m.1, path, fl) } else { fl }
+}
+/// [`rec_flags_on`] for a descriptor's mount `rec`. A file system's own mount in namespace 0 has no record: its flags are found by the
+/// backing path.
+pub fn flags_at(rec: Option<MntRec>, path: &[u8]) -> u8 {
+    match rec {
+        Some(m) if m.0 != u16::MAX || alias::is_gen(m.1) || m == MNT_GONE => rec_flags_on(m, path),
+        _ if tmpfs_path(path).is_some() => tmpfs_flags_of(path),
+        _ => mount_of_path(path).map_or(0, |e| mount_flags(&e)),
+    }
+}
+/// The name, in the caller's mount namespace, of the directory `cur` of the mount `on` when another mount is on it, and the name
+/// leads there. `on` None: a file system's own mount in namespace 0.
+fn mounted_there(cur: &[u8], on: Option<(u16, u32)>) -> Option<Vec<u8>> {
+    if cur.is_empty() { return None; }
+    let ns = sched::current_mntns();
+    let name = if ns != 0 {
+        let (_, id) = on.filter(|m| m.0 == ns)?;
+        let name = mnt::reverse_via(ns, cur, id)?;
+        mnt::translate(ns, &name).filter(|x| x.ns_prefix_len == name.len() && x.mnt_id != id)?;
+        name
+    } else {
+        let id = match on { None => None, Some((u16::MAX, m)) => Some(m).filter(|&m| alias::is_gen(m)), Some(_) => return None };
+        // (Nothing is on a mount that is gone.)
+        if id.is_some_and(|m| !alias::is_live(m)) || is_own_door(cur) && mount_of_path(cur).is_none() { return None; }
+        let name = id.and_then(|m| alias::mount_name(m, cur)).or_else(|| covered_name(cur)).or_else(|| alias::reverse(cur, None))
+            .or_else(|| (!mnt::is_sb_path(cur)).then(|| cur.to_vec()))?;
+        let port = if is_own_door(cur) { door_port(cur) } else { reg().route(cur).map(|r| r.port) };
+        // A bind or alias mount, and not the one this is, if nothing stands on that; or a file system.
+        let bound = alias::id_at(&name).is_some_and(|m| Some(m) != id || mnt::ns0::stands_on(m, None));
+        let own = reg().route(&name).is_some_and(|r| r.plen == name.len() && Some(r.port) != port);
+        if !bound && !own { return None; }
+        name
+    };
+    // Not above the caller's root.
+    if sched::current_root_arc().is_some_and(|r| r.len() > 1 && !alias::under(&name, &r)) { return None; }
+    Some(name)
 }
 /// The file system that the open file `kind` is on, when that stands on the mount `m` of namespace 0 the file was opened through.
 fn stands_on_mount(kind: &VnodeKind, m: MntRec) -> Option<MountEntry> {
@@ -7579,7 +7626,9 @@ fn bindpin_verify(ns: sched::ns::NsId, mid: u32) -> Result<(), i32> {
     let g = mnt::name_gen();
     if vgen >= g { return Ok(()); }
     BINDPIN_STATS_CHECKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    match stat_id_of(&root) {
+    // It is the kernel that asks: the caller may be nobody who can search the directories the bind was made from.
+    let now = { let _root = ovl::enter_root(); stat_id_of(&root) };
+    match now {
         Some(id) if id == pin => { mnt::pin_verified(ns, mid, g); Ok(()) }
         _ => { BINDPIN_STATS_STALE.fetch_add(1, core::sync::atomic::Ordering::Relaxed); Err(-116) }
     }
@@ -7588,10 +7637,10 @@ static BINDPIN_STATS_CHECKS: core::sync::atomic::AtomicU64 = core::sync::atomic:
 static BINDPIN_STATS_STALE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Pin the root of bind mount `mid` of namespace `ns` to the object it names now.
-/// Only host-backed trees are pinned (not /proc, /sys, /dev or the hidden sb space).
+/// Not pinned: /proc, /sys, /dev, and the root of a superblock in the hidden space, which nothing can replace.
 pub fn bindpin_set(ns: sched::ns::NsId, mid: u32) {
     let Some(root) = mnt::root_of(ns, mid) else { return };
-    if root.starts_with(b"/proc") || root.starts_with(b"/sys") || root.starts_with(b"/dev") || mnt::is_sb_path(&root) { return; }
+    if root.starts_with(b"/proc") || root.starts_with(b"/sys") || root.starts_with(b"/dev") || mnt::is_sb_root(&root) { return; }
     let g = mnt::name_gen();
     if let Some(id) = stat_id_of(&root) { mnt::pin_set(ns, mid, id, g); }
 }
@@ -7797,7 +7846,7 @@ fn link_walk(mid: u32, path: &[u8], follow: bool) -> Result<Option<Vec<u8>>, i32
 
 /// The read-only and nodev flags of the mount `via` of the /proc link that led to `path`, for the call `msg`.
 fn via_check(msg: &Message, path: &[u8], via: Option<MntRec>, walked: &[u8], follow: bool) -> Result<(), i32> {
-    let fl = via.map_or(0, mnt_rec_flags);
+    let fl = via.map_or(0, |m| rec_flags_on(m, path));
     if fl & (mnt::MNT_RDONLY | mnt::MNT_NODEV) == 0 { return Ok(()); }
     let id = via.filter(|m| m.0 == u16::MAX).map_or(0, |m| m.1);
     ro_or_link(mnt_flag_check(msg.tag, msg, path, fl), msg, path, id, walked, follow)
@@ -7860,6 +7909,11 @@ fn walk_links_strict(start: &[u8], rel: &[u8], o: &mnt::Outside, follow: bool, h
             if cur.len() <= floor.len() { if o.is_root { continue; } else { return Err(-18); } }
             let i = cur.iter().rposition(|&b| b == b'/').unwrap_or(0);
             cur.truncate(i);
+            if let Some(mut p) = if host { None } else { mounted_there(&cur, o.mnt) } {
+                for c in todo.iter().rev() { p.push(b'/'); p.extend_from_slice(c); }
+                if p.len() >= HOST_PATH_MAX { return Err(-36); }
+                return Ok(OutPath::Own(p));
+            }
             continue;
         }
         if c.len() > 255 { return Err(-36); }
@@ -8029,7 +8083,7 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
             // (Nothing known of the mount any more but its flags: no link at all.)
             let all = || b"/".to_vec();
             if hf & mnt::MNT_NOSYMFOLLOW != 0 { no_links_below(&alias::source_of(cx.mnt_id).unwrap_or_else(all), path, follow)?; }
-            if let Some(m) = cx.via.filter(|&m| mnt_rec_flags(m) & mnt::MNT_NOSYMFOLLOW != 0) {
+            if let Some(m) = cx.via.filter(|&m| rec_flags_on(m, path) & mnt::MNT_NOSYMFOLLOW != 0) {
                 let root = if m.0 == u16::MAX { alias::source_of(m.1) } else { mnt::root_of(m.0, m.1) };
                 let root = root.unwrap_or_else(all);
                 if alias::under(path, &root) { no_links_below(&root, path, follow)?; }
@@ -11197,6 +11251,20 @@ fn gen_mntselftest() -> Option<VnodeKind> {
             sched::set_strict_links(was);
             let ok = matches!(r, Err(e) if e == VFS_ELINKRACE) && rn.is_ok();
             let _ = writeln!(s, "strict_tmp_link_refused: {}", if ok { "PASS" } else { "FAIL" });
+        } else if let Some(b) = mnt::translate(sched::current_mntns(), b"/tmp/mntiso-strict-l").map(|x| x.backing).filter(|b| mnt::is_sb_path(b)) {
+            // /tmp is a memfs instance: the same of its own walk.
+            let st = |tail: &[u8], follow: bool| {
+                let (p, mut buf) = ([&b[..], tail, b"\0"].concat(), [0u8; 256]);
+                let r = reply_val(&stat_common(p.as_ptr() as usize, buf.as_mut_ptr() as usize, follow));
+                (r, read_stat_mode(buf.as_ptr() as usize) & 0o170000)
+            };
+            let was = sched::set_strict_links(true);
+            let (through, end, itself) = (st(b"/x", true), st(b"", true), st(b"", false));
+            sched::set_strict_links(was);
+            if itself == (0, 0o120000) {
+                let ok = through.0 == VFS_ELINKRACE as i64 && end.0 == VFS_ELINKRACE as i64;
+                let _ = writeln!(s, "strict_tmp_link_refused: {}", if ok { "PASS" } else { "FAIL" });
+            }
         }
     }
     let _ = writeln!(s, "bindpin_checks={} bindpin_stale={}", BINDPIN_STATS_CHECKS.load(core::sync::atomic::Ordering::Relaxed), BINDPIN_STATS_STALE.load(core::sync::atomic::Ordering::Relaxed));
@@ -11413,6 +11481,8 @@ fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>) -> Result<Vec<mnt::Mn
         if p == b"/dev" { continue; }
         add(p, p, fs, fs.as_bytes(), 0, 0)?;
     }
+    // The flags that count at a mount point: those of the file system that stands on the mount there, when one does.
+    let shown = |mp: &[u8], src: &[u8]| { let fl = alias::shown_flags(mp); alias::id_at(mp).map_or(fl, |id| flags_on(id, src, fl)) };
     for (mp, src, fs, dev, made) in alias::entries()? {
         // A bound nsfs file: the copy takes its own namespace reference,
         // owned by a superblock of its own (dropped with the last copy).
@@ -11422,13 +11492,13 @@ fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>) -> Result<Vec<mnt::Mn
             sched::ns::hold_raw(id);
             match mnt::nsfs_sb_new(id) { Ok(sb) => nssb.push((mp, sb)), Err(e) => { sched_ns_put(id); return Err(e); } }
         }
-        let xf = alias::shown_flags(&mp);
+        let xf = shown(&mp, &src);
         // A door closes with the mount in this namespace: the copy goes by the volume's own path.
         add(&mp, &own_path(&src), fs, &dev, mnt::MNT_NOSUID | xf, made)?;
     }
     // Self-binds (`mount --bind /run/netns /run/netns`) are mount points too.
     for (mp, made) in alias::self_binds()? {
-        let xf = alias::shown_flags(&mp);
+        let xf = shown(&mp, &mp);
         add(&mp, &mp, "none", b"none", mnt::MNT_NOSUID | xf, made)?;
     }
     // Parents: the deepest earlier-or-equal mountpoint covering ours (the
@@ -13615,7 +13685,7 @@ fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, fla
 fn dev_refused(untrusted: bool, volume: bool, path_ptr: usize, opened: &[u8], landed: &[u8]) -> bool {
     if untrusted { return true; }
     let Some(c) = mnt::callctx_get(sched::current_pid(), path_ptr) else { return volume };
-    if c.via.map_or(false, |m| mnt_rec_flags(m) & mnt::MNT_NODEV != 0) { return true; }
+    if c.via.map_or(false, |m| rec_flags_on(m, landed) & mnt::MNT_NODEV != 0) { return true; }
     match c.hidden_flags {
         Some(f) if mnt::ns0::is_gen(c.mnt_id) => if mnt::ns0::holds_landed(c.mnt_id, opened, landed) { f & mnt::MNT_NODEV != 0 } else { volume },
         Some(f) => volume || f & mnt::MNT_NODEV != 0,
@@ -20190,7 +20260,11 @@ fn bindpin_orphan_unlink(pid: u32, path: &[u8]) -> Option<Message> {
 /// anything else is retried a couple of times, then dropped.
 fn bindpin_orphan_gc() {
     const SELF_PID: u32 = u32::MAX;
-    for (p, tries) in mnt::orphan_take_unused() {
+    let gone = mnt::orphan_take_unused();
+    if gone.is_empty() { return; }
+    // A served file system asks for the rights of the calling thread, not of `SELF_PID`.
+    let _root = ovl::enter_root();
+    for (p, tries) in gone {
         let mut c = p.clone(); c.push(0);
         let e = reply_val(&handle_unlink(SELF_PID, c.as_ptr() as usize));
         if e >= 0 || e == -2 || e == -116 || e == -30 { continue; }

@@ -699,6 +699,25 @@ def _at_login(buf: bytes) -> bool:
     return bool(_LOGIN_TAIL_RE.search(text.replace("\r", "")))
 
 
+# How the report of a panic or of a fatal fault in the kernel begins (kernel/src/main.rs), on a line of its own. The console log
+# that a kernel saved has a time in front of it, so a program that prints one is no panic.
+_PANIC_RE = re.compile(rb"(?:^|\n)\r?(--- KERNEL PANIC ---\r?\n)")
+
+
+def panic_at(buf: bytes) -> int:
+    """Where the first panic report in the last 64 KiB of `buf` begins, -1 without one."""
+    low = max(0, len(buf) - 65536)
+    m = _PANIC_RE.search(buf, low) if buf.find(b"--- KERNEL PANIC ---", low) != -1 else None
+    return m.start(1) if m else -1
+
+
+def panic_lines(text, most=12):
+    """The first lines of the panic report in `text`, without the empty ones."""
+    raw = text if isinstance(text, bytes) else text.encode(errors="replace")
+    at = panic_at(raw)
+    return [l.rstrip() for l in raw[at:].decode(errors="replace").splitlines() if l.strip()][:most] if at >= 0 else []
+
+
 def console_at_login() -> bool:
     """The same for the console as it is now, from QEMU's own log of it (complete without a client, too)."""
     try:
@@ -2193,21 +2212,23 @@ def _echo_seen(buf: bytes, line: str) -> bool:
 def _type_line(ser, line, echo_timeout, attempts=3, pace=True, watch_login=False):
     """Type `line` at the prompt and submit it once its echo is intact.
     Returns True when submitted after a verified echo. `watch_login`: None,
-    with nothing typed, when there is a login in place of the prompt."""
+    with nothing typed, when there is a login in place of the prompt, or the
+    kernel has panicked."""
+    gone = lambda b: watch_login and (_at_login(b) or panic_at(b) >= 0)
     for attempt in range(attempts):
         # At a prompt first: CR on an empty line repaints it.
         mark = len(ser.buf)
         ser.send(b"\r")
-        if not ser.pump(echo_timeout, until=lambda b: _at_prompt(b[mark:]) or watch_login and _at_login(b)):
+        if not ser.pump(echo_timeout, until=lambda b: _at_prompt(b[mark:]) or gone(b)):
             ser.send(b"\x03")           # something is still running/typed
             mark = len(ser.buf)
-            ser.pump(echo_timeout, until=lambda b: _at_prompt(b[mark:]))
-        if watch_login and _at_login(ser.buf):
+            ser.pump(echo_timeout, until=lambda b: _at_prompt(b[mark:]) or gone(b))
+        if gone(ser.buf):
             ser.submit_at = len(ser.buf)
             return None
         mark = len(ser.buf)
         ser.send(("  " + line).encode(), pace=pace)
-        if ser.pump(echo_timeout, until=lambda b: _echo_seen(b[mark:], line)):
+        if ser.pump(echo_timeout, until=lambda b: _echo_seen(b[mark:], line) or watch_login and panic_at(b) >= 0) and not (watch_login and panic_at(ser.buf) >= 0):
             ser.submit_at = len(ser.buf)
             ser.send(b"\r")
             return True
@@ -2275,6 +2296,8 @@ def serial_run(command, timeout=120, echo_timeout=None, arch=None, ser=None, raw
     `watch_login`: also stop, with status 'hangup', when the command has ended
     the session on the console and a new login waits there. Its shell is gone,
     so no exit status can come any more; the caller has to log in again.
+    The same with status 'panic' when the kernel has panicked and stands still:
+    it says nothing more, and without this the whole time limit goes by.
     `echo_ok` is None if the login was there before the command was typed."""
     if echo_timeout is None:
         echo_timeout = 10.0 * (wait_scale(arch) if arch else 1.0)
@@ -2291,7 +2314,10 @@ def serial_run(command, timeout=120, echo_timeout=None, arch=None, ser=None, raw
         ser.pump(0.2)
         echo_ok = _type_line(ser, wrapped, echo_timeout, attempts=1 if raw else 3, pace=not raw, watch_login=watch_login)
         if echo_ok is None:
-            return {"rc": None, "status": "hangup", "output": "", "secs": round(time.time() - t0, 1), "echo_ok": None}
+            at = panic_at(ser.buf)
+            if at >= 0:
+                ser.pump(LOGIN_QUIET)  # the rest of the report
+            return {"rc": None, "status": "panic" if at >= 0 else "hangup", "output": _lrc_clean(ser.buf[at:], False) if at >= 0 else "", "secs": round(time.time() - t0, 1), "echo_ok": None}
         # The drain thread may already hold a fast command's output: count
         # from the submit, not from now.
         start = ser.submit_at
@@ -2300,7 +2326,7 @@ def serial_run(command, timeout=120, echo_timeout=None, arch=None, ser=None, raw
         def over(b):
             if _lrc_find(b[start:][-65536:], "LRC", nonce) is not None:
                 return True
-            if not watch_login or not _at_login(b[start:]):
+            if not watch_login or not (_at_login(b[start:]) or panic_at(b[start:]) >= 0):
                 return False
             if len(b) != login[0]:
                 login[:] = [len(b), time.time()]
@@ -2317,7 +2343,7 @@ def serial_run(command, timeout=120, echo_timeout=None, arch=None, ser=None, raw
         if got:
             m = _lrc_find(raw[-65536:], "LRC", nonce)
             if m is None:
-                res["status"] = "hangup"
+                res["status"] = "hangup" if _at_login(raw) else "panic"
                 return res
             res["rc"] = int(m.group(1)) if m.group(1) else None
             res["status"] = "ok" if res["rc"] is not None else "lost"

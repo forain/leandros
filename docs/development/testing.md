@@ -85,12 +85,12 @@ python3 .claude/skills/run-leandros/runtests.py aarch64 drm --suite drm --virgl
 python3 .claude/skills/run-leandros/runtests.py x86_64 one /bin/ptytest       # any commands
 ```
 
-It boots, logs in as root on the serial console and runs each command through the driver's sentinel-framed `run`, so interleaved kernel lines cannot turn a finished run into an unknown status. `runtests.py --not-in-full-run` prints the commands that neither `regress` nor the nightly list contains: a new suite that shows up there is run only by somebody who names it. The named lists (`--suite`, repeatable) are below; `regress` has about 250 commands, the table names a part of them and `--list` prints all:
+It boots, logs in as root on the serial console and runs each command through the driver's sentinel-framed `run`, so interleaved kernel lines cannot turn a finished run into an unknown status. A kernel panic ends the command at once with the status `panic`. `runtests.py --where` prints for every suite which run has it: `regress`, `alonenight`, a run on a kernel with other settings (`KCFG`) or none, with the reason (`BY_HAND`). `harnesstest.py` fails for a suite that is in none of these, so a new suite cannot be forgotten. A suite with boot options, RAM or devices of its own is in a list as `host:suitetest.py <suite>`. The named lists (`--suite`, repeatable) are below; `regress` has about 370 commands, the table names a part of them and `--list` prints all:
 
 | Suite | Commands |
 |---|---|
 | `regress` (default) | `sigtest`, `sigtest2`, `memtest`, `scmtest`, `polltest`, `fdmaxtest`, `pipebw`, `forktest`, `shmtest`, `exectest`, `pthreadtest`, `epolltest`, `timertest`, `jobtest`, `waittest`, `sigchldtest`, `vfstest`, `nettest`, `udptest`, `pcachetest`, `procmax`, `syscalltest`, `abitest`, `membartest`, `chroottest`, `netctltest`, `pstest`, `sudotest`, `nmtest --quick` (mock), host `sshsmoke.py`, and last host `wifisimtest.py` (it reboots into its own VM) |
-| `regress2` | The second run beside `regress`: suites that need a kernel command line, RAM or devices of their own, each in its own VM (`host:suitetest.py <suite>`), the timing suites, and `ptytest`, `permtest`, `uptrtest`, `idletest`, `racetest` |
+| `regress2` | Suites that need a kernel command line, RAM or devices of their own, each in its own VM (`host:suitetest.py <suite>`), the timing suites, and `uptrtest`, `idletest`, `racetest`; part of `alonenight` |
 | `gpuq`, `venustest` | `gpuqtest` (with `--virgl` or `--venus`) and `venustest` (with `--venus`); host GPU needed |
 | `net-e2e` | `netctltest`, `nmtest` (mock, full and `--ro`), host `nmrealtest.py` and host `netroamtest.py` (each in its own boot) |
 | `net`, `udp`, `procps`, `netctl` | `nettest`, `udptest`, `pstest`, `netctltest` alone |
@@ -223,7 +223,8 @@ Keys of `SUITES` in `runtests.py` (the earlier suites are above). The help text 
 | `x86exit`, `x86exitnull`, `vdsotest`, `kvmx86`, `kvmqemux86` | non-canonical-RIP exits, the vDSO clock, the x86 KVM backend and an unmodified QEMU guest on it |
 | `svc` | runit supervision of `/etc/service` (sshd under runit) |
 | `taskmax`, `oomtest` | task-table limits, out-of-memory census. `taskmax` boots a 16 GB guest, so nothing runs it by itself: run it after a change to the task tables. Its cases that fit in every guest (`limits`, `loops`, `mounts`, `ptys`, `devpts`) are in `regress` |
-| `alonenight` | crash, recovery, unmount and roaming tests of 100 to 950 s each and the USB stick of `udisks`, about an hour together. Not in `regress`; the farm has to start it by itself once a night on `main` |
+| `alonenight` | what is slow (crash, recovery, unmount, roaming, containers, kernels of their own), `regress2`, and what is fast but has not passed on both architectures yet. Several hours of machine time in all. Not in `regress`; the farm has to start it by itself once a night on `main` |
+| `kvm*`, `nfs`, `usbfs` | need a kernel with other settings: `--kconfig kvm`, `nfs`, `usbfsmod` (`fleet run --kcfg <name>`). On the standard kernel they can only fail |
 | `wdt`, `zen4boot` | `/dev/watchdog` (host logic test and boots), the 32-CPU AMD boot test |
 | `amdfake`, `drmfmts`, `mt7921sim` | the fake AMD UAPI backend, DRM format and framebuffer checks, the MT7921 simulator |
 

@@ -545,7 +545,8 @@ pub unsafe fn outfence(fd: c_int, fb: u32, w: u32, h: u32) -> u32 {
         };
         let ev = read_ev(fd, 1000);
         report(b"outfence_event_arrives", matches!(ev, Some((2, _, _, _))), &mut f);
-        report(b"outfence_signals_with_event", readable_now(ofd, 1000), &mut f);
+        let signalled = readable_now(ofd, 1000);
+        report(b"outfence_signals_with_event", signalled, &mut f);
         if imp_gate_closed {
             out(b"outfence_syncobj_import: SKIP (drm.syncfile gate closed)\n");
         } else {
@@ -554,7 +555,8 @@ pub unsafe fn outfence(fd: c_int, fb: u32, w: u32, h: u32) -> u32 {
             report(b"outfence_syncobj_signals_with_flip", sh != 0 && syncobj_wait(fd, sh, 2000) == 0, &mut f);
         }
         let mut cnt = 0u64;
-        let n = read(ofd, &mut cnt as *mut u64 as *mut c_void, 8);
+        // The read of a fence that isn't signalled would never return.
+        let n = if signalled { read(ofd, &mut cnt as *mut u64 as *mut c_void, 8) } else { -1 };
         report(b"outfence_read_one", n == 8 && cnt >= 1, &mut f);
         close(ofd);
     }

@@ -8190,7 +8190,7 @@ fn exec_mnt(key: u32, fd: usize, kp: &KPath) -> (u16, u32) {
 /// MNT_NOEXEC on a mount `kp` goes through.
 fn path_noexec(kp: &KPath) -> bool {
     // The file's mount (mount namespaces other than the host's).
-    if mnt_exec_flags(kp.via).0 || kp.mnt_id != 0 && vfs::mnt::flags_of(kp.tree().0, kp.mnt_id) & vfs::mnt::MNT_NOEXEC != 0 { return true; }
+    if kp.via.map_or(false, |m| vfs::rec_flags_on(m, kp.bytes()) & vfs::mnt::MNT_NOEXEC != 0) || kp.mnt_id != 0 && vfs::mnt::flags_of(kp.tree().0, kp.mnt_id) & vfs::mnt::MNT_NOEXEC != 0 { return true; }
     // A path below a dirfd hidden from this namespace keeps its originating mount's flags.
     if kp.ctx_pid != 0 {
         if let Some(cx) = vfs::mnt::callctx_get(kp.ctx_pid, kp.ptr()) {
@@ -12447,7 +12447,7 @@ fn ns_readlink(ns: &[u8], follow: bool) -> Result<Vec<u8>, isize> {
     let kp = KPath::from_ns(ns.to_vec())?;
     if follow {
         let mns = kp.tree().0;
-        let no = if kp.via.map_or(false, |m| vfs::mnt_rec_flags(m) & vfs::mnt::MNT_NOSYMFOLLOW != 0) { true }
+        let no = if kp.via.map_or(false, |m| vfs::rec_flags_on(m, kp.bytes()) & vfs::mnt::MNT_NOSYMFOLLOW != 0) { true }
             else if mns != 0 { vfs::mnt::flags_of(mns, kp.mnt_id) & vfs::mnt::MNT_NOSYMFOLLOW != 0 }
             else { kp.mnt0.map_or_else(|| vfs::path_on_nosymfollow_mount(kp.bytes()), |m| m.1 & vfs::mnt::MNT_NOSYMFOLLOW != 0) };
         if no { return Err(-40); }
@@ -12918,7 +12918,7 @@ fn fd_mount_ns_path(fd: usize) -> Result<Vec<u8>, isize> {
         if at.mnt.map_or(false, |m| !vfs::mnt_rec_mounted(m)) { return Err(-22); }
         if let Some(n) = at.name_in_mount() { return Ok(n); }
         // (It has none below the caller's root, or something is mounted over it.)
-        if at.mnt.map_or(false, |m| m.0 == u16::MAX && vfs::alias::is_gen(m.1) && vfs::mnt_rec_flags(m) != 0) { return Err(-22); }
+        if at.mnt.map_or(false, |m| m.0 == u16::MAX && vfs::alias::is_gen(m.1) && vfs::rec_flags_on(m, at.host.as_deref().unwrap_or(b"")) != 0) { return Err(-22); }
     }
     let mut host = at.host.clone().ok_or(-2isize)?;
     // A cgroup2 directory reports its absolute cgroup path, but the tree is
@@ -17654,7 +17654,7 @@ impl KPath {
         let rec = at.and_then(|a| a.mnt);
         self.via = at.and_then(|a| a.via(sched::current_mntns(), None));
         vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: self.ptr(), ns_path: Vec::new(), mnt_id: rec.map_or(0, |x| x.1),
-            hidden_flags: Some(rec.map_or(0, vfs::mnt_rec_flags)), ns: rec.map(|x| x.0), via: self.via, out: Some(o), parked: false });
+            hidden_flags: Some(at.map_or(0, |a| vfs::flags_at(a.mnt, self.bytes()))), ns: rec.map(|x| x.0), via: self.via, out: Some(o), parked: false });
         self.ctx_pid = pid;
         self.outside = true;
     }
@@ -17818,7 +17818,7 @@ impl KPath {
         let Some(mut m) = m else { return };
         if m.0 == u16::MAX && vfs::alias::is_gen(m.1) && sched::current_mntns() == 0 {
             if vfs::alias::holds(m.1, self.bytes()) {
-                let fl = vfs::flags_on(m.1, self.bytes(), vfs::mnt_rec_flags(m));
+                let fl = vfs::rec_flags_on(m, self.bytes());
                 (self.via, self.mnt0, self.ctx_pid) = (Some(m), Some((m.1, fl)), current_pid());
                 vfs::mnt::callctx_set(self.ctx_pid, vfs::mnt::CallCtx { ptr: self.ptr(), ns_path: Vec::new(), mnt_id: m.1, hidden_flags: Some(fl), ns: None, via: None, out: None, parked: false });
                 return;
@@ -18182,7 +18182,7 @@ fn fd_hidden_host(mns: sched::ns::NsId, at: &FdPlace) -> Option<Vec<u8>> {
         // is there, the path in it says so and shows what is mounted below; afterwards walk by backing path, like a
         // hidden fd.
         if at.name_in_mount().is_some() { return None; }
-        if at.mnt.map_or(false, |m| m.0 == u16::MAX && vfs::mnt_rec_flags(m) & vfs::alias::ENFORCED != 0) { return at.host.clone(); }
+        if at.mnt.map_or(false, |m| m.0 == u16::MAX && vfs::rec_flags_on(m, at.host.as_deref().unwrap_or(b"")) & vfs::alias::ENFORCED != 0) { return at.host.clone(); }
         // Outside the caller's chroot: no path the caller can spell leads there.
         let root = sched::current_root_arc().filter(|r| r.len() > 1)?;
         let host = at.host.as_deref()?;
@@ -18249,8 +18249,8 @@ fn outside_below_once(host: &[u8], rel: &[u8], at: &FdPlace) -> Result<Next, isi
         let root = root.filter(|r| vfs::alias::under(&base, r));
         let is_root = root.is_some();
         let floor = root.unwrap_or_else(|| base.clone());
-        let nosymfollow = at.mnt.map_or(false, |m| vfs::mnt_rec_flags(m) & vfs::mnt::MNT_NOSYMFOLLOW != 0);
-        (base, vfs::mnt::Outside { floor, is_root, covers, nosymfollow })
+        let nosymfollow = vfs::flags_at(at.mnt, &base) & vfs::mnt::MNT_NOSYMFOLLOW != 0;
+        (base, vfs::mnt::Outside { floor, is_root, covers, nosymfollow, mnt: at.mnt.map(|(n, m, _)| (n, m)) })
     };
     outside_next(vfs::outside_walk(&base, rel, &o, false).map_err(|e| e as isize)?, false, at.via(sched::current_mntns(), None), |kp| kp.set_outside(Some(at), o))
 }

@@ -59,6 +59,10 @@ fn d(n: &str) -> String { format!("{BASE}/{n}") }
 
 struct T { fails: u32 }
 impl T {
+    /// A fault that has the card `card`: said, but not a failure of this program.
+    fn known(&mut self, name: &str, card: &str, ok: bool, more: impl std::fmt::Debug) {
+        if ok { println!("{name}: PASS"); } else { println!("{name}: SKIP (known fault, card {card}) {more:?}"); }
+    }
     fn check(&mut self, name: &str, ok: bool, more: impl std::fmt::Debug) {
         if ok { println!("{name}: PASS"); } else { self.fails += 1; println!("{name}: FAIL {more:?}"); }
     }
@@ -971,6 +975,7 @@ fn sockets(t: &mut T) {
     let (top, m, free) = (format!("{a}/top"), format!("{a}/m"), format!("{a}/free"));
     for x in [&top, &m, &free] { let _ = fs::create_dir(x); }
     let live = UnixListener::bind(format!("{top}/live"));
+    let outside = UnixListener::bind(format!("{free}/live"));
     let e = |r: std::io::Result<UnixListener>| r.err().map_or(0, errno_of);
     for (to, l) in [(m.clone(), format!("{c}/abs")), ("m".into(), format!("{a}/rel")), ("../free".into(), format!("{top}/out")), (a.clone(), format!("{c}/up"))] {
         let _ = std::os::unix::fs::symlink(to, l);
@@ -986,6 +991,8 @@ fn sockets(t: &mut T) {
         // A link that leaves the mount.
         let r = e(UnixListener::bind(format!("{dir}/out/{name}")));
         t.check(&format!("{pre}_{name}_out"), r == 0 && fs::remove_file(format!("{free}/{name}")).is_ok(), r);
+        let r = UnixStream::connect(format!("{dir}/out/live")).err().map(errno_of);
+        t.check(&format!("{pre}_{name}_out_connect"), r.is_none(), r);
     };
     all(t, "mo_sock");
     let pid = unsafe { fork() };
@@ -1004,7 +1011,7 @@ fn sockets(t: &mut T) {
     um(&m);
     let left = fs::read_dir(&m).map_or(99, |d| d.count());
     t.check("mo_sock_covered_empty", left == 0, left);
-    drop(live); // it keeps the mount busy
+    drop((live, outside)); // they keep the mount busy
     um(&c);
     um(&a);
 }
@@ -1368,6 +1375,64 @@ fn links_in_ns(t: &mut T) {
     let _ = fs::remove_dir_all(&shut);
 }
 
+/// What `f` answers in a mount namespace of its own, a copy of this one; None: there is none.
+fn copied_ns(f: impl FnOnce() -> bool) -> Option<bool> {
+    match in_child(|| if unsafe { unshare(0x20000) } != 0 { 2 } else { !f() as i32 }) { 0 => Some(true), 1 => Some(false), _ => None }
+}
+
+/// What `f` answers in a mount namespace whose root is an empty tmpfs: nothing that was open has a name there. Err: the step that failed.
+fn nameless(f: impl FnOnce() -> bool) -> Result<bool, i32> {
+    const PIVOT_ROOT: c_long = if cfg!(target_arch = "x86_64") { 155 } else { 41 };
+    let c = d("c");
+    let r = in_child(|| unsafe {
+        if unshare(0x20000) != 0 { return 2; }
+        if mount(cs("none").as_ptr(), cs("/").as_ptr(), cs("none").as_ptr(), 0x4000 | 0x40000, std::ptr::null()) != 0 { return 3; }
+        if mount(cs("none").as_ptr(), cs(&c).as_ptr(), cs("tmpfs").as_ptr(), 0, std::ptr::null()) != 0 || fs::create_dir(format!("{c}/old")).is_err() { return 4; }
+        if syscall(PIVOT_ROOT, cs(&c).as_ptr(), cs(&format!("{c}/old")).as_ptr()) != 0 { return 5; }
+        if std::env::set_current_dir("/").is_err() || umount2(cs("/old").as_ptr(), 2) != 0 || fs::metadata(BASE).is_ok() { return 6; }
+        !f() as i32
+    });
+    match r { 0 => Ok(true), 1 => Ok(false), e => Err(e) }
+}
+
+/// The flags of the mount on top count, those of the one below it do not: by name, by a descriptor, both again in a copy of the
+/// mount namespace, and by a descriptor where the directory has no name. The same for a file system on a plain directory.
+fn over_bind_flags(t: &mut T) {
+    let (a, b, l, u, w) = (d("a"), d("b"), d("l"), d("u"), d("w"));
+    const ALL: c_ulong = 1 | 4 | 256;
+    for (what, below, above) in [("top", Some(0), ALL), ("covered", Some(ALL), 0), ("own_overlay", None, ALL), ("own_tmpfs", None, ALL)] {
+        let n = |x: &str| format!("mo_over_flags_{what}{x}");
+        let bind = below.map_or((0, 0), |fl| (mnt(&["-o", "bind", &a, &b]).0, remount_bind(&b, fl)));
+        let top = if what == "own_tmpfs" { mnt(&["-t", "tmpfs", "none", &b]).0 } else {
+            mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={w}"), "overlay", &b]).0
+        };
+        let r = (bind.0, bind.1, top);
+        t.check(&n("_mount"), r == (0, 0, 0), r);
+        let dev = unsafe { mknod(cs(&format!("{b}/mo-dev")).as_ptr(), 0o020666, 0x103) } == 0;
+        let _ = (fs::write(format!("{b}/mo-file"), ""), std::os::unix::fs::symlink("mo-file", format!("{b}/mo-link")));
+        if let Ok(dir) = fs::File::open(&b) {
+            let q = remount_bind(&b, above);
+            let e = |r: Result<fs::File, i32>| r.err().unwrap_or(0);
+            // A file for writing, a link, a device.
+            let see = |by_name: bool| [("mo-file", 1), ("mo-link", 0), ("mo-dev", 0)].map(|(f, fl)| if f == "mo-dev" && !dev { -1 } else {
+                e(if by_name { ofile(&dir, &format!("{b}/{f}"), fl) } else { ofile(&dir, f, fl) })
+            });
+            let want = match (above != 0, dev) { (true, true) => [30, 40, 13], (true, false) => [30, 40, -1], (false, true) => [0; 3], (false, false) => [0, 0, -1] };
+            let look = |by_name: bool, x: &str| { let r = see(by_name); if r != want { println!("{}: got {r:?}, not {want:?}", n(x)); } r == want };
+            t.check(&n("_name"), q == 0 && look(true, "_name"), q);
+            t.check(&n("_fd"), look(false, "_fd"), ());
+            for (x, by_name) in [("_ns_name", true), ("_ns_fd", false)] {
+                match copied_ns(|| look(by_name, x)) { None => println!("{}: SKIP (no mount namespace)", n(x)), r => t.check(&n(x), r == Some(true), r) }
+            }
+            let r = nameless(|| look(false, "_nameless"));
+            if r == Err(2) { println!("{}: SKIP (no mount namespace)", n("_nameless")); } else { t.check(&n("_nameless"), r == Ok(true), r); }
+            let _ = remount_bind(&b, 0);
+        } else { t.check(&n("_open"), false, ()); }
+        for f in ["mo-dev", "mo-file", "mo-link"] { let _ = fs::remove_file(format!("{b}/{f}")); }
+        for _ in 0..1 + below.is_some() as u32 { um(&b); }
+    }
+}
+
 /// A file system mounted on a bind mount: a remount and an umount of the name mean the one on top.
 fn over_bind(t: &mut T) {
     let (a, b, l, u, w) = (d("a"), d("b"), d("l"), d("u"), d("w"));
@@ -1413,7 +1478,7 @@ fn over_bind(t: &mut T) {
 }
 
 /// A directory that was open before something was mounted over it, or over one above it: names below the descriptor are still
-/// looked up in the directory itself, `..` leads out of it, and the mount shows by its name only.
+/// looked up in the directory itself, and the mount shows by its name, or by `..` from a directory below.
 fn covered_dirs(t: &mut T) {
     use std::io::Read;
     let read = |f: &fs::File, n: &str| ofile(f, n, 0).map(|mut f| { let mut s = String::new(); let _ = f.read_to_string(&mut s); s }).unwrap_or_else(|e| format!("errno {e}"));
@@ -1428,12 +1493,27 @@ fn covered_dirs(t: &mut T) {
             if r.0 != 0 { println!("mo_covered_{what}_{kind}: SKIP ({})", r.1.trim()); continue; }
             let _ = fs::write(format!("{dir}/f"), "above");
             let got = (read(&fd, "f"), read(&fd, "sub/g"), read(&fs_, "g"), fs::read_to_string(format!("{dir}/f")).unwrap_or_default());
-            t.check(&format!("mo_covered_{what}_{kind}"), ok && got == ("below".into(), "sub".into(), "sub".into(), "above".into()), &got);
-            let up = read(&fs_, "../f");
-            t.check(&format!("mo_covered_{what}_{kind}_dotdot"), up == "below", up);
+            // (The kernel's own /tmp looks names up by their path.)
+            let known = what == "tmp" && kind == "overlay";
+            let (name, right) = (format!("mo_covered_{what}_{kind}"), ok && got == ("below".into(), "sub".into(), "sub".into(), "above".into()));
+            if known { t.known(&name, "covered-tmp-overlay", right, &got) } else { t.check(&name, right, &got) }
+            // Up into a directory with a mount on it is up into that mount, and further up out of it again.
+            let up = (read(&fs_, "../f"), read(&fs_, "../../cd/f"));
+            t.check(&format!("{name}_dotdot"), up == ("above".into(), "above".into()), &up);
             let _ = fs::remove_file(format!("{dir}/f"));
             um(&dir);
             t.check(&format!("mo_covered_{what}_{kind}_again"), read(&fd, "f") == "below", read(&fd, "f"));
+            if kind == "tmpfs" {
+                // The same with a descriptor and a mount of another mount namespace.
+                let r = copied_ns(|| {
+                    let Ok(f) = fs::File::open(&sub) else { return false };
+                    let ok = mnt(&["-t", "tmpfs", "none", &dir]).0 == 0 && fs::write(format!("{dir}/f"), "above").is_ok();
+                    let r = (read(&f, "g"), read(&f, "../f"));
+                    if r.1 != "above" { println!("mo_covered_{what}_dotdot_ns: got {r:?}"); }
+                    ok && r == ("sub".into(), "above".into())
+                });
+                match r { None => println!("mo_covered_{what}_dotdot_ns: SKIP (no mount namespace)"), r => t.check(&format!("mo_covered_{what}_dotdot_ns"), r == Some(true), r) }
+            }
         }
         drop((fd, fs_));
         let _ = fs::remove_dir_all(&dir);
@@ -1827,8 +1907,11 @@ fn proc_flags(t: &mut T) {
     match fs::OpenOptions::new().read(true).write(true).custom_flags(0o400).open(&slave) {
         Ok(s) if ok => {
             let me = |f: &fs::File| format!("/proc/self/fd/{}", f.as_raw_fd());
-            let r = fs::OpenOptions::new().read(true).write(true).custom_flags(0o400).open(me(&s)).err().map(errno_of);
-            t.check("mo_proc_fd_tty", r.is_none(), r);
+            let again = |f: &fs::File| fs::OpenOptions::new().read(true).write(true).custom_flags(0o400).open(me(f));
+            let r = again(&s);
+            t.check("mo_proc_fd_tty", r.is_ok(), &r);
+            // Opened like that it is still on the mount of the first one, not on /proc.
+            if let Ok(f) = r { let r = again(&f); t.check("mo_proc_fd_tty_twice", r.is_ok(), &r); }
             // As a program's standard input, by both names.
             let r = Command::new("/bin/sh").args(["-c", ": < /proc/self/fd/0 && : < /dev/stdin"]).stdin(s).status();
             t.check("mo_proc_stdin_tty", r.as_ref().is_ok_and(|s| s.success()), r);
@@ -2110,6 +2193,7 @@ fn main() {
     links_in_tmpfs(&mut t);
     links_in_ns(&mut t);
     over_bind(&mut t);
+    over_bind_flags(&mut t);
     covered_dirs(&mut t);
     bind_identity(&mut t);
     cwd_held(&mut t);

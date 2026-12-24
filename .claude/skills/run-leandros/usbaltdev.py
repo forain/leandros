@@ -178,8 +178,9 @@ def serve(path):
     return l
 
 
-def qemu_args(path, bus):
-    return f"-chardev socket,id=altc,path={path} -device usb-redir,bus={bus},chardev=altc,id=altdev "
+def qemu_args(path, bus, port):
+    """`port` must be one without SuperSpeed: on any other QEMU refuses a device without 64-bit ids and 32-bit lengths."""
+    return f"-chardev socket,id=altc,path={path} -device usb-redir,bus={bus},port={port},chardev=altc,id=altdev "
 
 
 def selftest():

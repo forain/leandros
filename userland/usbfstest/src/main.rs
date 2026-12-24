@@ -663,15 +663,35 @@ const EIO: i32 = 5;
 const ALT_IN: i32 = 0x81;
 const ALT_OUT: i32 = 0x02;
 
-/// `n` packets of `mps` bytes of setting `alt`, sequence numbers from `first` on.
-fn alt_data_ok(b: &[u8], alt: u8, mps: usize, first: u32) -> bool {
-    b.chunks(mps).enumerate().all(|(i, p)| {
-        p.len() == mps
-            && p[..4] == (first + i as u32).to_le_bytes()
-            && p[4] == alt
-            && p[5] == mps as u8
-            && p[6..].iter().enumerate().all(|(k, &x)| x == ((first as usize + i) * 7 + k) as u8)
-    })
+/// Byte `i` of packet `seq` of setting `alt`, as usbaltdev.py `packet` makes it.
+fn alt_byte(alt: u8, mps: usize, seq: u32, i: usize) -> u8 {
+    match i {
+        0..=3 => seq.to_le_bytes()[i],
+        4 => alt,
+        5 => mps as u8,
+        _ => (seq as usize * 7 + i) as u8,
+    }
+}
+
+/// What a read of `want` bytes from setting `alt` brought, `r` bytes in `b`: packets of `mps` bytes from number `first` on.
+struct Came<'a> { r: i32, want: usize, b: &'a [u8], alt: u8, mps: usize, first: u32 }
+impl Came<'_> {
+    /// The first wrong byte: its place, and what should be there.
+    fn wrong(&self) -> Option<(usize, u8)> {
+        let n = (self.r.max(0) as usize).min(self.b.len());
+        (0..n).map(|k| (k, alt_byte(self.alt, self.mps, self.first + (k / self.mps) as u32, k % self.mps))).find(|&(k, x)| self.b[k] != x)
+    }
+    fn ok(&self) -> bool { self.r == self.want as i32 && self.wrong().is_none() }
+}
+impl fmt::Display for Came<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} of {} bytes", self.r, self.want)?;
+        let Some((k, x)) = self.wrong() else { return Ok(()) };
+        write!(f, ", byte {} is {:02x}, not {:02x}; its packet:", k, self.b[k], x)?;
+        let at = k / self.mps * self.mps;
+        for c in self.b[at..].iter().take(self.mps.min(16)) { write!(f, " {:02x}", c)?; }
+        Ok(())
+    }
 }
 
 /// Synchronous BULK: the byte count or -errno.
@@ -704,12 +724,14 @@ unsafe fn t_altset(path: *const u8) -> i32 {
     check!(set_alt(fd, 1) == -EINVAL, "SETINTERFACE without a claim -> EINVAL (errno {})", errno());
     check!(ioctl(fd, U_CLAIM, &mut ifn as *mut u32) == 0, "CLAIMINTERFACE");
     let r = sync_bulk(fd, ALT_IN, &mut buf[..128], 5000);
-    check!(r == 128 && alt_data_ok(&buf[..128], 0, 64, 0), "setting 0: two packets of 64 bytes ({})", r);
+    let c = Came { r, want: 128, b: &buf, alt: 0, mps: 64, first: 0 };
+    check!(c.ok(), "setting 0: two packets of 64 bytes ({})", c);
 
     let r = set_alt(fd, 1);
     check!(r == 0, "SETINTERFACE 1 ({})", r);
     let r = sync_bulk(fd, ALT_IN, &mut buf[..64], 5000);
-    check!(r == 64 && alt_data_ok(&buf[..64], 1, 16, 0), "setting 1: four packets of 16 bytes on the same endpoint ({})", r);
+    let c = Came { r, want: 64, b: &buf, alt: 1, mps: 16, first: 0 };
+    check!(c.ok(), "setting 1: four packets of 16 bytes on the same endpoint ({})", c);
     let r = sync_bulk(fd, ALT_OUT, &mut buf[..40], 5000);
     check!(r == 40, "setting 1: bulk OUT ({})", r);
     let s = alt_state(fd);
@@ -719,7 +741,8 @@ unsafe fn t_altset(path: *const u8) -> i32 {
     let r = set_alt(fd, 3);
     check!(r == -EIO, "a setting the device refuses -> EIO ({})", r);
     let r = sync_bulk(fd, ALT_IN, &mut buf[..64], 5000);
-    check!(r == 64 && alt_data_ok(&buf[..64], 1, 16, 4), "after the refusal setting 1 goes on where it was ({})", r);
+    let c = Came { r, want: 64, b: &buf, alt: 1, mps: 16, first: 4 };
+    check!(c.ok(), "after the refusal setting 1 goes on where it was ({})", c);
 
     // Nothing more comes in setting 1: this one waits until the setting changes. Requests on endpoint 0 run beside it.
     let mut u: Urb = core::mem::zeroed();
@@ -740,7 +763,8 @@ unsafe fn t_altset(path: *const u8) -> i32 {
     check!(good == 8, "control URBs beside the change are right ({} of 8)", good);
 
     let r = sync_bulk(fd, ALT_IN, &mut buf[..64], 5000);
-    check!(r == 64 && alt_data_ok(&buf[..64], 2, 32, 0), "setting 2: the endpoint is an interrupt endpoint with 32 bytes ({})", r);
+    let c = Came { r, want: 64, b: &buf, alt: 2, mps: 32, first: 0 };
+    check!(c.ok(), "setting 2: the endpoint is an interrupt endpoint with 32 bytes ({})", c);
     let r = sync_bulk(fd, ALT_OUT, &mut buf[..8], 1000);
     check!(r == -EINVAL, "setting 2 has no bulk OUT -> EINVAL ({})", r);
 
@@ -755,7 +779,8 @@ unsafe fn t_altset(path: *const u8) -> i32 {
     check!(matches!(s, Some((0, 1, 0, 40))), "the close selects setting 0 ({:?})", s);
     check!(ioctl(d.fd, U_CLAIM, &mut ifn as *mut u32) == 0, "CLAIMINTERFACE after the close");
     let r = sync_bulk(d.fd, ALT_IN, &mut buf[..128], 5000);
-    check!(r == 128 && alt_data_ok(&buf[..128], 0, 64, 0), "setting 0 again: packets of 64 bytes ({})", r);
+    let c = Came { r, want: 128, b: &buf, alt: 0, mps: 64, first: 0 };
+    check!(c.ok(), "setting 0 again: packets of 64 bytes ({})", c);
     close(d.fd);
     say!("ALTSET_DONE fails={}", FAILS);
     (FAILS != 0) as i32

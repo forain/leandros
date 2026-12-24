@@ -718,11 +718,18 @@ unsafe fn symlink_exchange() {
     syscall3(SYMLINKAT, b"/tmp/memfsx\0".as_ptr() as usize, AT_FDCWD, b"/tmp/memfsmnt/lnk_tmp\0".as_ptr() as usize);
     let x1 = rn(b"/tmp/memfsmnt/lnk_f2fs/a\0", b"/tmp/memfsmnt/lnk_f2fs/b\0", 2);
     let w1 = rn(b"/tmp/memfsmnt/lnk_f2fs/a\0", b"/tmp/memfsmnt/lnk_f2fs/b\0", 4);
-    // f2fs and the old tmpfs exchange names, and have no whiteouts.
+    // f2fs exchanges names, and has no whiteouts.
     verdict(b"symlink_f2fs_exchange", x1 == 0 && w1 == EINVAL && &rd(b"/home/.memfsx/a\0") == b"BBBB" && &rd(b"/home/.memfsx/b\0") == b"AAAA");
     let x2 = rn(b"/tmp/memfsmnt/lnk_tmp/a\0", b"/tmp/memfsmnt/lnk_tmp/b\0", 2);
+    let swapped = &rd(b"/tmp/memfsx/a\0") == b"BBBB" && &rd(b"/tmp/memfsx/b\0") == b"AAAA";
+    // A memfs /tmp (tmpfs.builtin=) leaves a whiteout, as tmpfs of Linux does; the pool has none and changes nothing.
     let w2 = rn(b"/tmp/memfsmnt/lnk_tmp/a\0", b"/tmp/memfsmnt/lnk_tmp/b\0", 4);
-    verdict(b"symlink_tmpfs_exchange", x2 == 0 && w2 == EINVAL && &rd(b"/tmp/memfsx/a\0") == b"BBBB" && &rd(b"/tmp/memfsx/b\0") == b"AAAA");
+    let after = if w2 == 0 {
+        stat(b"/tmp/memfsx/a\0").map_or(false, |s| s.0 & 0o170000 == 0o020000 && s.3 == 0) && &rd(b"/tmp/memfsx/b\0") == b"BBBB"
+    } else {
+        w2 == EINVAL && &rd(b"/tmp/memfsx/a\0") == b"BBBB" && &rd(b"/tmp/memfsx/b\0") == b"AAAA"
+    };
+    verdict(b"symlink_tmpfs_exchange", x2 == 0 && swapped && after);
     for p in [&b"/home/.memfsx/a\0"[..], b"/home/.memfsx/b\0", b"/tmp/memfsx/a\0", b"/tmp/memfsx/b\0", b"/tmp/memfsmnt/lnk_f2fs\0", b"/tmp/memfsmnt/lnk_tmp\0"] { unlinkp(p); }
     syscall3(UNLINKAT, AT_FDCWD, b"/home/.memfsx\0".as_ptr() as usize, 0x200);
     syscall3(UNLINKAT, AT_FDCWD, b"/tmp/memfsx\0".as_ptr() as usize, 0x200);
