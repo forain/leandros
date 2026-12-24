@@ -3132,12 +3132,14 @@ pub fn install_handle(pid: u32, h: usize, min: usize) -> isize {
 }
 
 /// Take the lowest free descriptor number of `pid`'s process for a handle that the caller is about to make (Linux
-/// `get_unused_fd_flags`); -EMFILE or -ENOMEM without one. It ends with [`settle_handle`], also when the thread is killed: the
-/// caller holds a `MustFinish` in between.
+/// `get_unused_fd_flags`); -EMFILE or -ENOMEM without one. It ends with [`settle_handle`]; the caller may wait in between. If the
+/// thread is killed there, [`waits_gone`] frees the number, or the table goes with the process.
 pub fn reserve_handle(pid: u32) -> isize {
     let mut tbls = TblSlot::new();
     let tbl = match get_or_create(sched::tgid_of(pid), &mut tbls) { Some(t) => t, None => return -23 };
     let fd = match tbl.alloc_fd_from(0) { Some(f) => f, None => return tbl.no_fd as isize };
+    if tbl.fds.waits.try_reserve(1).is_err() { return -12; }
+    tbl.fds.waits.push(NumberWait { fd, tid: sched::current_pid(), tgid: sched::current_tgid() });
     tbl.fds.reserve(fd); // bounded: takes no memory, `alloc_fd_from` made the room
     fd as isize
 }
@@ -3146,14 +3148,21 @@ pub fn reserve_handle(pid: u32) -> isize {
 pub fn settle_handle(pid: u32, fd: usize, h: Option<usize>) -> bool {
     let mut tbls = TblSlot::new();
     let Some(tbl) = get_or_create(sched::tgid_of(pid), &mut tbls) else { return false };
+    tbl.fds.waits.retain(|w| w.fd != fd);
     match h { Some(h) => tbl.fds.fill(fd, handle_entry(h)), None => tbl.fds.unreserve(fd) }
     true
+}
+
+/// Threads ended, maybe in the middle of a call: the numbers that they had reserved in table `key` (`reserve_handle`) are free
+/// again. `tid`: that thread, None: every thread of process `tgid`.
+pub fn waits_gone(key: u32, tid: Option<u32>, tgid: u32) {
+    with_tbl_raw(key, |t| t.fds.waits_gone(|w| tid.map_or(w.tgid == tgid, |t| w.tid == t)));
 }
 
 /// Make descriptor `fd` name handle `h` (dup2/dup3 of a socket or an epoll fd
 /// onto `fd`). Whatever `fd` named at that moment is closed, as dup2 does.
 /// Returns `fd`, -EBADF when `fd` is at or past the limit, -EBUSY when
-/// another thread's pipe2 has reserved it, or -ENOMEM (the caller still owns `h` then).
+/// another thread's pipe2 or accept has reserved it, or -ENOMEM (the caller still owns `h` then).
 pub fn install_handle_at(pid: u32, fd: usize, h: usize) -> isize {
     if fd >= FD_NUMBER_CEIL || !is_handle(h) { return -9; } // EBADF
     let pid = sched::tgid_of(pid);
@@ -3162,7 +3171,7 @@ pub fn install_handle_at(pid: u32, fd: usize, h: usize) -> isize {
         let mut tbls = TblSlot::new();
         let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
         if fd >= tbl.cap() { return -9; }
-        if tbl.fds.is_reserved(fd) { return -16; } // EBUSY: another thread's pipe2
+        if tbl.fds.is_reserved(fd) { return -16; } // EBUSY: another thread's pipe2 or accept
         if !tbl.fds.make_room(fd) { return -12; }
         let replaced = displace(tbl, fd);
         tbl.fds.set(fd, handle_entry(h));
@@ -6010,6 +6019,8 @@ struct FdVec {
     con_closed: u8,
     /// How many numbers are reserved (`reserve`): their bit is set, but there is no entry yet.
     reserved: usize,
+    /// The reserved numbers whose thread may be killed before it fills or frees them (`reserve_handle`).
+    waits: alloc::vec::Vec<NumberWait>,
     /// The console generation the implicit fds 0-2 carry (`VnodeKind::DevStdio`'s
     /// `gen`): 0 until the process, or the one it inherited the table from,
     /// took the console as its controlling terminal.
@@ -6018,6 +6029,9 @@ struct FdVec {
     /// (dup2) needs no memory for the second half.
     spare: Option<FdChunk>,
 }
+
+/// Number `fd` is reserved by a thread that waits.
+struct NumberWait { fd: usize, tid: u32, tgid: u32 }
 
 fn fd_chunk() -> Option<FdChunk> {
     if mm::failinj::fail(mm::failinj::FDTAB) { return None; }
@@ -6051,7 +6065,7 @@ impl Drop for FdVec {
 
 impl FdVec {
     const fn new() -> Self {
-        Self { chunks: alloc::vec::Vec::new(), bits: alloc::vec::Vec::new(), count: 0, con_closed: 0, con_gen: 0, reserved: 0, spare: None }
+        Self { chunks: alloc::vec::Vec::new(), bits: alloc::vec::Vec::new(), count: 0, con_closed: 0, con_gen: 0, reserved: 0, waits: alloc::vec::Vec::new(), spare: None }
     }
 
     /// What [`FdCopyRoom::fit`] needs for a copy.
@@ -6074,7 +6088,7 @@ impl FdVec {
             });
             bits.push(w);
         }
-        let new = Self { chunks, bits, count: self.count - self.reserved, con_closed: self.con_closed, con_gen: self.con_gen, reserved: 0, spare: None };
+        let new = Self { chunks, bits, count: self.count - self.reserved, con_closed: self.con_closed, con_gen: self.con_gen, reserved: 0, waits: alloc::vec::Vec::new(), spare: None };
         for (_, e) in new.iter_used() { tmp_fdref_inc(&e.kind); }
         Some(new)
     }
@@ -6200,6 +6214,14 @@ impl FdVec {
 
     fn unreserve(&mut self, fd: usize) {
         if self.is_reserved(fd) { self.reserved -= 1; self.clear(fd); }
+    }
+
+    /// Free the numbers of the waits that `whose` says are over.
+    fn waits_gone(&mut self, whose: impl Fn(&NumberWait) -> bool) {
+        while let Some(i) = self.waits.iter().position(&whose) {
+            let fd = self.waits.swap_remove(i).fd;
+            self.unreserve(fd);
+        }
     }
 
     /// The entry for a number taken by `reserve`.
@@ -15870,7 +15892,7 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
     // A target at or past RLIMIT_NOFILE is EBADF (Linux), even for an open
     // oldfd.
     if newfd >= tbl.cap() { return err_reply(-9); }
-    if tbl.fds.is_reserved(newfd) { return err_reply(if tbl.fds.used(oldfd) { -16 } else { -9 }); } // EBUSY: another thread's pipe2
+    if tbl.fds.is_reserved(newfd) { return err_reply(if tbl.fds.used(oldfd) { -16 } else { -9 }); } // EBUSY: another thread's pipe2 or accept
     let _f = sched::ksync::MustFinish::new(); // as in handle_close
     if !tbl.fds[oldfd].in_use {
         // Untracked fd 0-2 = raw console — same implicit /dev/stdio proxy
@@ -16233,8 +16255,8 @@ fn release_vnode(kind: VnodeKind, pid: u32, last_mount: bool) {
 
 fn handle_exec_cloexec(pid: u32) -> Message {
     let _f = sched::ksync::MustFinish::new(); // as in handle_close
-    let files = with_tbl(pid, |t| t.files).unwrap_or(0);
-    // The other threads are gone, and one that waited for a lock did not come back to say so.
+    // The other threads are gone, and one that waited for a connection or a lock did not come back to say so.
+    let files = with_tbl(pid, |t| { t.fds.waits_gone(|_| true); t.files }).unwrap_or(0);
     if LOCKS_LIVE.load(atomic::Ordering::Acquire) != 0 { with_locks(|t| t.waits_gone(files)); }
     // One at a time, without a list (an exec under memory pressure closes every one), and released with the table
     // unlocked: release_vnode takes a pipe ring and may call out to a device port. Without the release the sweep

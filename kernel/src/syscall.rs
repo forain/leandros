@@ -11461,7 +11461,10 @@ fn fd_detach_sharers(tgid: u32) -> Option<u32> {
     if !sched::fdkey::any() || !sched::fdkey::has_sharers(tgid) { return None; }
     let _g = FD_RENAME.lock();
     let n = sched::fdkey::alloc_key();
-    fd_rename_table(tgid, n, || sched::fdkey::rekey_shared(tgid, n)).then_some(n)
+    if !fd_rename_table(tgid, n, || sched::fdkey::rekey_shared(tgid, n)) { return None; }
+    // The process's threads have ended, but for the caller.
+    vfs::waits_gone(n, None, tgid);
+    Some(n)
 }
 
 /// Copy the calling thread's table, whatever its key is, into a new one that
@@ -19230,6 +19233,7 @@ fn close_own_table(tid: u32) {
     if let Some((key, _tgid, last)) = sched::fdkey::drop(tid) {
         // (A plain key names another process's table: its owner frees it.)
         if last && key & sched::fdkey::FD_KEY_PRIVATE != 0 { close_table(key); }
+        else { vfs::waits_gone(key, Some(tid), 0); }
     }
 }
 
@@ -20392,21 +20396,24 @@ fn sys_accept(sockfd: usize, addr_ptr: usize, addrlen_ptr: usize, flags: usize) 
         &[sockfd as u64, addr_ptr as u64, addrlen_ptr as u64, flags as u64]);
     // A blocking listener waits for a connection (bounded by SO_RCVTIMEO);
     // it used to answer EAGAIN at once, like a non-blocking one.
-    // The descriptor first, as on Linux: without one nothing is taken off the queue. Not kept while the call waits.
+    // No socket there: EBADF, also with a full table.
+    if net_server::fd_ofd(pid, sockfd).is_none() { return -9; }
+    if flags as u32 & !0x80800 != 0 { return -22; } // SOCK_CLOEXEC, SOCK_NONBLOCK
+    // The descriptor's number first and once, as on Linux: without one the call doesn't wait and nothing is taken off the queue,
+    // and what other threads open meanwhile gets the same numbers however often this one looks for a connection.
+    let fd = vfs::reserve_handle(pid);
+    if fd < 0 { return fd; }
     let r = net_block_lazy(pid, sockfd, false, false, || {
         let _end = MustFinish::new();
-        // No socket there (any more): EBADF, also with a full table.
-        if net_server::fd_ofd(pid, sockfd).is_none() { return -9; }
-        let fd = vfs::reserve_handle(pid);
-        if fd < 0 { return fd; }
         let r = net_reply_val(&net_server::handle(&msg, pid));
-        let h = (r >= 0).then_some(r as usize);
-        if !vfs::settle_handle(pid, fd as usize, h) {
-            if let Some(h) = h { close_handle(pid, h, true); }
-            return if r < 0 { r } else { -23 };
+        if r < 0 { return r; }
+        if !vfs::settle_handle(pid, fd as usize, Some(r as usize)) {
+            close_handle(pid, r as usize, true);
+            return -23;
         }
-        if r < 0 { r } else { fd }
+        fd
     });
+    if r < 0 { vfs::settle_handle(pid, fd as usize, None); }
     if r >= 0 { uxtrace("ACC", pid, sockfd, r); }
     r
 }
