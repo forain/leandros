@@ -364,9 +364,9 @@ echo ==END==
         check("raw write to a mounted device is refused (block fence)", re.search(r"(busy|denied|not permitted|Read-only)", o, re.I) is not None, o.strip()[-200:])
 
         # ---- EBUSY and mmap
-        o = run(f"mount -t exfat -o ro {dev['x4k']} /mnt/x; echo M_RC=$?; /bin/fsmodhold fd /mnt/x/frag1.bin > /tmp/hold 2>&1 & HK=$!; sleep 2; cat /tmp/hold; umount /mnt/x; echo UM_RC=$?; kill $HK; sleep 1; umount /mnt/x; echo UM2_RC=$?", 120)
+        o = run(f"mount -t exfat -o ro {dev['x4k']} /mnt/x; echo M_RC=$?; rm -f /tmp/hold; /bin/fsmodhold fd /mnt/x/frag1.bin > /tmp/hold 2>&1 & HK=$!; /bin/fsmodhold wait /tmp/hold; cat /tmp/hold; umount /mnt/x; echo UM_RC=$?; kill $HK; sleep 1; umount /mnt/x; echo UM2_RC=$?", 120)
         check("exfat: umount with an open file is EBUSY, then works after close", "M_RC=0" in o and re.search(r"UM_RC=[1-9]", o) is not None and "UM2_RC=0" in o, o.strip()[-250:])
-        o = run(f"mount -t vfat -o ro {dev['f32']} /mnt/x; echo M_RC=$?; /bin/fsmodhold mmap /mnt/x/frag1.bin > /tmp/hold 2>&1 & HK=$!; sleep 2; cat /tmp/hold; umount /mnt/x; echo UM_RC=$?; kill $HK; sleep 1; umount /mnt/x; echo UM2_RC=$?", 120)
+        o = run(f"mount -t vfat -o ro {dev['f32']} /mnt/x; echo M_RC=$?; rm -f /tmp/hold; /bin/fsmodhold mmap /mnt/x/frag1.bin > /tmp/hold 2>&1 & HK=$!; /bin/fsmodhold wait /tmp/hold; cat /tmp/hold; umount /mnt/x; echo UM_RC=$?; kill $HK; sleep 1; umount /mnt/x; echo UM2_RC=$?", 120)
         check("vfat: a mapped file keeps the mount busy; READ through the mapping works", "M_RC=0" in o and "READ" in o and re.search(r"UM_RC=[1-9]", o) is not None and "UM2_RC=0" in o, o.strip()[-250:])
 
         # ---- the files after the mmap/read path: big file through mmap (hash of a 300 MiB file read twice, cold and warm)

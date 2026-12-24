@@ -161,7 +161,7 @@ def main():
         # pinned until the last reference (fd / mapping) is gone, then the mount is torn down and the module can go.
         run("umount /mnt/x")
         for kind in ("fd", "mmap"):
-            o = run(f"mount -t xfs -o ro {dev} /mnt/x; echo M_RC=$?; /bin/fsmodhold {kind} {bigf} > /tmp/hold-{kind} 2>&1 & HK=$!; sleep 2; cat /tmp/hold-{kind}; "
+            o = run(f"mount -t xfs -o ro {dev} /mnt/x; echo M_RC=$?; rm -f /tmp/hold-{kind}; /bin/fsmodhold {kind} {bigf} > /tmp/hold-{kind} 2>&1 & HK=$!; /bin/fsmodhold wait /tmp/hold-{kind}; cat /tmp/hold-{kind}; "
                     "kmodctl rmmod xfs; echo EB_RC=$?; grep '^xfs ' /proc/modules | cut -d' ' -f1,5; echo EB_END")
             check(f"{kind} held on a mounted volume: rmmod EBUSY, module Live", "M_RC=0" in o and "READY" in o and re.search(r"EB_RC=[1-9]", o) is not None and "xfs Live" in o, o.strip()[-260:])
             o = run(f"umount /mnt/x; echo UM_RC=$?; grep -c ' /mnt/x ' /proc/mounts; echo PU_END")
@@ -175,7 +175,7 @@ def main():
             check(f"{kind} holder gone: the detached mount is torn down, rmmod works, module and type gone", re.search(r"RM2_RC=0", o) is not None and re.search(r"RM2_RC=\d+\s*\n0\s*\n0", o) is not None, o.strip()[-200:])
         # explicit close(2) of the last fd of a detached mount (direct-mode xfs: no server dispatch afterwards): the release hook
         # kicks the reaper, so within 2 s the module can go with no other fs activity in between.
-        o = run(f"mount -t xfs -o ro {dev} /mnt/x; echo M_RC=$?; /bin/fsmodhold fdclose {bigf} > /tmp/hold-fc 2>&1 & HK=$!; sleep 2; cat /tmp/hold-fc; "
+        o = run(f"mount -t xfs -o ro {dev} /mnt/x; echo M_RC=$?; rm -f /tmp/hold-fc; /bin/fsmodhold fdclose {bigf} > /tmp/hold-fc 2>&1 & HK=$!; /bin/fsmodhold wait /tmp/hold-fc; cat /tmp/hold-fc; "
                 "/bin/fsmodhold umountl /mnt/x; echo UL_RC=$?; kill -USR1 $HK; sleep 2; cat /tmp/hold-fc; kmodctl rmmod xfs; echo FC_RC=$?; "
                 "grep -c '^xfs ' /proc/modules; echo FC_END")
         check("fd closed with close(2) after umount -l: reaped with no other activity, rmmod works", "M_RC=0" in o and "CLOSED rc=0" in o and "REAPED" in o and "NOT_REAPED" not in o and re.search(r"FC_RC=[01]\s*\n0\s*\nFC_END", o) is not None, o.strip()[-260:])

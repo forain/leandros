@@ -3,6 +3,8 @@
  * page it has not touched yet) and prints "READ n=<n> errno=<e>" / "TOUCH ok" / "SIGBUS".
  * fsmodhold fdclose <file>: like fd, but SIGUSR1 close(2)s the descriptor (printing "CLOSED", then "REAPED" once delete_module(xfs) succeeds within 2 s, else "NOT_REAPED") and the process stays alive.
  * fsmodhold umountl <dir>: lazy umount (MNT_DETACH), then exit.
+ * fsmodhold wait <file>: until the holder whose output goes to <file> has said something (READY or an error), 60 s at most:
+ * a disk that stalls keeps the holder from starting for longer than any fixed sleep.
  * Used by fsmodtest (lane xfsmod): a file system module must survive an unmount under live holders. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -22,8 +24,14 @@ static void on_bus(int s) { (void)s; static const char m[] = "SIGBUS\n"; write(1
 
 int main(int argc, char **argv)
 {
-	if (argc < 3) { fprintf(stderr, "usage: fsmodhold fd|mmap|umountl <file|dir>\n"); return 2; }
+	if (argc < 3) { fprintf(stderr, "usage: fsmodhold fd|mmap|fdclose|umountl|wait <file|dir>\n"); return 2; }
 	if (!strcmp(argv[1], "umountl")) { if (umount2(argv[2], MNT_DETACH)) { perror("umount2"); return 1; } return 0; }
+	if (!strcmp(argv[1], "wait")) {
+		struct stat st;
+		for (int i = 0; i < 1200; i++) { if (!stat(argv[2], &st) && st.st_size) return 0; usleep(50000); }
+		fprintf(stderr, "fsmodhold wait: nothing in %s after 60 s\n", argv[2]);
+		return 1;
+	}
 	int map = !strcmp(argv[1], "mmap"), fdclose = !strcmp(argv[1], "fdclose");
 	int fd = open(argv[2], O_RDONLY);
 	if (fd < 0) { perror("open"); return 1; }

@@ -165,7 +165,7 @@ def main():
         o = run("mount -o remount,ro /mnt/x; echo RO_RC=$?; mount -o remount,rw /mnt/x; echo RW_RC=$?; cat /mnt/x/Long\\ Name.bin > /dev/null; echo RD_RC=$?")
         check("remount of a module's mount: ro works, rw is refused, the files stay readable", "RO_RC=0" in o and re.search(r"RW_RC=[1-9]", o) is not None and "RD_RC=0" in o, o.strip()[-200:])
         run("umount /mnt/x")
-        o = run(f"mount -t vfat -o ro {fdev} /mnt/x; echo M_RC=$?; /bin/fsmodhold fd /mnt/x/Long\\ Name.bin > /tmp/hold-fd 2>&1 & HK=$!; sleep 2; cat /tmp/hold-fd; "
+        o = run(f"mount -t vfat -o ro {fdev} /mnt/x; echo M_RC=$?; rm -f /tmp/hold-fd; /bin/fsmodhold fd /mnt/x/Long\\ Name.bin > /tmp/hold-fd 2>&1 & HK=$!; /bin/fsmodhold wait /tmp/hold-fd; cat /tmp/hold-fd; "
                 "kmodctl rmmod fat; echo EB_RC=$?; grep '^fat ' /proc/modules | cut -d' ' -f1,5; umount /mnt/x; echo UM_RC=$?; /bin/fsmodhold umountl /mnt/x; echo UL_RC=$?; "
                 "kmodctl rmmod fat; echo LZ_RC=$?; grep '^fat ' /proc/modules | cut -d' ' -f1,5; echo EB_END")
         check("open fd: rmmod EBUSY, plain umount EBUSY, umount -l works and the detached mount pins the module",
