@@ -211,7 +211,9 @@ unsafe fn two_on_one_name(b_first: bool) {
         if f < 0 || up <= 0 { fail(what); close(f); umount2(M11.as_ptr(), 1); kill_child(pa); return; }
         set(0, 1);
         let w = storer(80, b'H', |_, _| 0);
-        let wrote = ended(w) == 0;
+        // (with `sched.killunwind=1` its exit waits up to 10 s for the WRITE)
+        let wrote = phase8::wait_ms(w, 30_000) == 0;
+        if !wrote { kill_child(w); }
         let u = [umounter(force as i32), if force { 0 } else { umounter(0) }];
         let sent = force || until(20_000, || sh(2) >= 1);
         usleep(300_000);
@@ -322,7 +324,8 @@ pub unsafe fn phase11() {
                 execve(b"/bin/fusetest\0".as_ptr(), av.as_ptr(), [core::ptr::null()].as_ptr());
             })
         });
-        let r = phase8::wait_ms(w, 15_000);
+        // (as above, and 1 s for the other thread)
+        let r = phase8::wait_ms(w, 30_000);
         if r == -1 { kill_child(w); }
         let held = byte(at) == 0;
         set(0, 0);
