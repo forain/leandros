@@ -1197,6 +1197,7 @@ mod tests {
     #[test]
     fn a_shifted_read_is_found_and_described() {
         use sdverify::*;
+        use alloc::vec::Vec;
         let good: Vec<u8> = (0..64 * 512u32).map(|k| (k / 512 * 37 + k % 251) as u8).collect();
         assert_eq!(diff(&good, &good), None);
         let mut b = good.clone();

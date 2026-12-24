@@ -859,7 +859,9 @@ fn reads_beside_drops_and_other_readers_keep_their_place() {
             let fm = e.fm(policy);
             let mut x = 88172645463325252u64 ^ t << 20;
             let mut rnd = |n: usize| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % n as u64) as usize };
-            for _ in 0..1500 {
+            // (on a busy host the dropper may start late: read on until it has done something)
+            for i in 0..1_000_000 {
+                if i >= 1500 && e.fs.reads.load(Relaxed) > 100 { break; }
                 let (at, n) = (rnd(N), 1 + rnd(150_000));
                 let b = rd(&fm, N as u64, at as u64, n);
                 assert!(b == d[at..(at + n).min(N)], "{n} bytes at {at}, cheap {cheap}, absent {absent}");

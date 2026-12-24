@@ -548,18 +548,22 @@ pub fn status() -> [usize; 4 + NF] {
 mod tests {
     use super::*;
 
+    /// The kernel's console, which a failed allocation is written to.
+    #[unsafe(no_mangle)]
+    extern "C" fn serial_write_byte_direct(_b: u8) {}
+
     /// `nth` fails the allocation it picked, and with a hook that says "under a lock" lists it once and serves it.
     #[test]
     fn a_place_under_a_lock_is_listed_and_served() {
         set_tgid_hook(|| 7);
-        let try3 = || { command(7, b"nth 2").unwrap(); [hit(12, usize::MAX), hit(12, usize::MAX), hit(12, usize::MAX)] };
+        let try3 = || { inject(7, b"nth 2").unwrap(); [hit(12, usize::MAX), hit(12, usize::MAX), hit(12, usize::MAX)] };
         let fired = || FIRED.iter().map(|f| f.load(Relaxed)).sum::<usize>();
         assert_eq!((try3(), fired(), locked()), ([false, true, false], 1, 0));
         set_locked_hook(|size| size == 12);
         assert_eq!((try3(), fired(), locked()), ([false; 3], 2, 1));
         set_locked_hook(|_| false);
         assert_eq!((try3(), fired(), locked()), ([false, true, false], 3, 1));
-        command(7, b"0").unwrap();
+        inject(7, b"0").unwrap();
         assert_eq!(status()[3], 0); // it was reached
     }
 }
