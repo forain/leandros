@@ -1480,6 +1480,8 @@ SUITES = {
     "ktestrep": ["host:ksynctest.py", "host:pinmemtest.py", "host:kvalowtest.py", "host:blkbatchtest.py"] * 8,
     # lane testflakes2: conloss_atomic and the split lines, for damage that shows only now and then. Opt-in.
     "futexrep": ["/bin/futextest"] * 10,
+    # Wake latency ten times on a machine that does nothing else (FleetCI runs this command alone): `--machine mac`.
+    "smpwakerep": ["/bin/smpwaketest"] * 10,
     "conlossrep": ["host:conlossnoisetest.py"] * 10,
     # lane irqleft: ktest=irqpanic + lockdep=strict (panic from IRQ context reaches the console, no lockdep finding). Opt-in.
     "irqpanic": ["host:irqpanictest.py"],
@@ -2862,6 +2864,7 @@ BY_HAND = {
     "harness": "part of host:hostunittest.py, which is in regress",
     "oomkfrag": "the worker is often killed before it is done; no verdict to rely on",
     "oomkfragrep": "ten times oomkfrag",
+    "smpwakerep": "ten times /bin/smpwaketest, which is in regress; for a machine that is late now and then",
     "oomkfailkill": "a search for sites without an error path, not a gate",
     "vmnethealth": "a Mac with socket_vmnet; while it runs no other guest there has a network",
     "kexecel2": "needs a build with BUILD_KVM_SIBLING=1",
