@@ -4440,7 +4440,7 @@ const LX_RESERVE_SEGS: u32 = 6;
 /// The filler heads themselves (`lx_reserved`): `lx_empty_segs` does not count them, so they come on top of `LX_RESERVE_SEGS`.
 const LX_HEAD_SEGS: u32 = 4;
 
-/// The checkpoint's overprovision (`linux_cp_fields`).
+/// The segments that the smallest valid reserve of a checkpoint takes (`linux_reserve`).
 fn lx_ovp_segs(ms: &MountState) -> u32 {
     let meta = ms.sb.seg_cnt_ckpt + ms.sb.seg_cnt_sit + ms.sb.seg_cnt_nat + ms.sb.seg_cnt_ssa;
     9u32.saturating_sub(meta).max(1)
@@ -5335,6 +5335,46 @@ pub(crate) fn lx_cp_prep(ms: &mut MountState) {
     ms.cp.free_seg_cnt = free;
 }
 
+/// What a checkpoint tells Linux to keep free: reserved segments, overprovision (which includes them), and the blocks that can be
+/// used. Linux writes out of place and needs room for its cleaner: with less than what `mkfs.f2fs` keeps it finds no free segment when the
+/// volume gets full, and stops it.
+/// The numbers are those of f2fs-tools 1.16.0, compared with its source (`get_best_overprovision` in include/f2fs_fs.h,
+/// `f2fs_prepare_super_block` and `f2fs_write_check_point_pack` in mkfs/f2fs_format.c), for one segment per section and no zoned disk: of the
+/// ratios c (10, 15 .. 95 % below 256 main segments, else 0.01, 0.02 .. 10 %) the one that leaves most, with 100 / c + 1 + 6 segments
+/// reserved, and the larger of that and c % of the others, plus 6, as overprovision. The source adds the ratios up as `double`, here
+/// they are exact. The result is the same up to 2892 main segments, and never more than one segment away (`linux_reserve_is_that_of_mkfs`).
+/// This server fills volumes further than that, up to `cap`. Linux does not mount one with more valid blocks than can be used, and
+/// when it recovers fsyncs it needs room for their new blocks within this limit. So there the limit is what is used and
+/// `FSYNC_ROOM` more; an fsync past that takes a checkpoint (`Durable::lx_limit`). (`f2fslx.checkpoint_reserve` is the same.)
+const FSYNC_ROOM: u64 = 1024;
+fn linux_reserve(main: u32, bps: u32, meta: u32, valid: u64) -> (u32, u32, u64) {
+    let cap = main.saturating_sub(LX_RESERVE_SEGS + LX_HEAD_SEGS + 1) as u64 * bps as u64;
+    let least = 9u32.saturating_sub(meta).max(1);
+    let (mut rsvd, mut ovp) = (least, least);
+    // In millionths of a segment, and c in 1/100 %.
+    const ONE: u64 = 1_000_000;
+    let all = main as u64 * ONE;
+    let (mut best, mut need) = (0, all);
+    let small = main < 256;
+    for k in 1..=if small { 18 } else { 1000 } {
+        let c: u64 = if small { 500 + 500 * k } else { k };
+        let r = (10000 + 7 * c) * ONE / c;
+        if r >= all { continue; }
+        let n = r.max((all - r) * c / 10000);
+        if n < need { need = n; best = c; }
+    }
+    if best != 0 && need + 2 * ONE < all {
+        rsvd = (10000 / best) as u32 + 7;
+        ovp = rsvd.max((main.saturating_sub(rsvd) as u64 * best / 10000) as u32) + 6;
+    }
+    if ovp >= main { (rsvd, ovp) = (least, least); }
+    let user = main.saturating_sub(ovp) as u64 * bps as u64;
+    if valid + FSYNC_ROOM <= user { return (rsvd.max(least), ovp, user); }
+    let user = user.max((valid + FSYNC_ROOM).min(cap)).max(valid);
+    let ovp = main.saturating_sub(user.div_ceil(bps as u64) as u32).max(least);
+    (rsvd.min(ovp).max(least), ovp, user)
+}
+
 fn linux_cp_fields(ms: &mut MountState, buf: &mut [u8; BLOCK_SIZE], logs: &LinuxLogs) {
     let bps = ms.sb.blocks_per_seg;
     let main = ms.sb.seg_cnt_main;
@@ -5342,10 +5382,11 @@ fn linux_cp_fields(ms: &mut MountState, buf: &mut [u8; BLOCK_SIZE], logs: &Linux
     // ckpt+sit+nat+ssa+reserved >= F2FS_MIN_SEGMENT (9) with reserved and
     // overprovision both > 0; user_block_count excludes the overprovision.
     let meta = ms.sb.seg_cnt_ckpt + ms.sb.seg_cnt_sit + ms.sb.seg_cnt_nat + ms.sb.seg_cnt_ssa;
-    let rsvd = 9u32.saturating_sub(meta).max(1);
-    let ovp = rsvd;
-    w64(buf, CP_USER_BLOCK_CNT,  main.saturating_sub(ovp) as u64 * bps as u64);
-    w64(buf, CP_VALID_BLOCK_CNT, ms.valid_blocks + ms.reserved_blocks);
+    let valid = ms.valid_blocks + ms.reserved_blocks;
+    let (rsvd, ovp, user) = linux_reserve(main, bps, meta, valid);
+    w64(buf, CP_USER_BLOCK_CNT,  user);
+    w64(buf, CP_VALID_BLOCK_CNT, valid);
+    ms.dur.inflight_limit = ms.dur.allocs + (user - valid);
     w32(buf, CP_RSVD_SEG_CNT,    rsvd);
     w32(buf, CP_OVP_SEG_CNT,     ovp);
     // The whole pack is the Linux pack: footer in its last block, the six
