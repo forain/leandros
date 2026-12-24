@@ -1301,7 +1301,7 @@ pub unsafe fn ioctl(pair: PairId, is_master: bool, gen: u32, cmd: usize, arg: us
     let pending;
     let rc;
     let mut cont = 0u32; // group of session `cur_sid` to send SIGCONT after `pending`
-    // Set when a termios change moved bytes into the slave queue; the waiters
+    // Set when a termios change or a flush moved bytes into or out of a queue; the waiters
     // are woken after the pool lock is dropped, exactly as `master_write` does.
     let mut committed = false;
     {
@@ -1474,6 +1474,7 @@ pub unsafe fn ioctl(pair: PairId, is_master: bool, gen: u32, cmd: usize, arg: us
             }
             TCFLSH => {
                 // arg is a value, not a pointer: 0=input, 1=output, 2=both.
+                let had = (p.to_slave.count, p.to_master.count);
                 match arg {
                     0 => {
                         p.to_slave.clear();
@@ -1489,7 +1490,7 @@ pub unsafe fn ioctl(pair: PairId, is_master: bool, gen: u32, cmd: usize, arg: us
                 // A flush frees queue space: the writer of the cleared queue
                 // may become POLLOUT, and an epoll waiter re-probes only what
                 // a wake names (lane epollready).
-                committed = true;
+                committed = had != (p.to_slave.count, p.to_master.count);
                 0
             }
             // Flow control and break are no-ops on a pty, but they must
@@ -1517,9 +1518,9 @@ pub unsafe fn ioctl(pair: PairId, is_master: bool, gen: u32, cmd: usize, arg: us
                     // with nothing to commit, instead of committing bytes the
                     // caller just asked to be thrown away.
                     if cmd == TCSETSF || cmd == TCSETSF2 {
+                        committed = p.to_slave.count > 0; // master may become POLLOUT
                         p.to_slave.clear();
                         p.canon_len = 0;
-                        committed = true; // master may become POLLOUT
                     }
                     let was_canon = p.termios.c_lflag & ICANON != 0;
                     let r = unsafe { crate::termios_rw(cmd, arg, &mut p.termios) };
@@ -1537,15 +1538,16 @@ pub unsafe fn ioctl(pair: PairId, is_master: bool, gen: u32, cmd: usize, arg: us
                         // crossterm fork now drains a queued reply before
                         // issuing the next query. Landing this alone would
                         // hand the poison to the arch that was surviving.
+                        committed |= p.canon_len > 0;
                         commit_line(p);
-                        committed = true;
                     }
                     r
                 }
             }
             _ => -25, // ENOTTY
         };
-        p.seq = p.seq.wrapping_add(1);
+        // Only what a poll can show: a program that asks for the size or the modes after every report would never sleep.
+        if committed { p.seq = p.seq.wrapping_add(1); }
         pending = Pending(sig);
     }
     pending.fire();
