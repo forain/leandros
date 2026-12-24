@@ -227,9 +227,11 @@ const LC_PN: usize = LC_N / LC_PARTS;
 type LcTab = Split<LcPart, { LC_CPUS * LC_PARTS }, 1>;
 type DTab = Split<Mutex<Bucket<DEnt>>, { DBUCKETS / 64 }, 64>;
 type ITab = Split<Mutex<Bucket<IEnt>>, { IBUCKETS / 64 }, 64>;
-/// Of the buckets of both, for the lock checker. Nobody holds two buckets of one kind.
+/// Kinds for the lock checker. Nobody holds two locks of one of them.
 static DC: spin::held::LockKey = spin::held::LockKey("dentry cache bucket");
 static IC: spin::held::LockKey = spin::held::LockKey("inode cache bucket");
+static NC: spin::held::LockKey = spin::held::LockKey("no-capability cache shard");
+static FT: spin::held::LockKey = spin::held::LockKey("open file table shard");
 type Gens = Split<AtomicU64, { GSH / 512 }, 512>;
 const IBUCKETS: usize = 512;
 const WAYS: usize = 8;
@@ -285,18 +287,18 @@ struct NoCap(Split<Mutex<(u64, [Option<u64>; 4], usize)>, 2, 32>);
 impl NoCap {
     fn new() -> Option<NoCap> { Some(NoCap(Split::new(|| Mutex::new((0, [None; 4], 0)))?)) }
     fn sh(&self, ino: u64) -> &Mutex<(u64, [Option<u64>; 4], usize)> { &self.0[fnv(ino, b"") % 64] }
-    fn has(&self, ino: u64) -> bool { self.sh(ino).lock().1.contains(&Some(ino)) }
-    fn gen(&self, ino: u64) -> u64 { self.sh(ino).lock().0 }
+    fn has(&self, ino: u64) -> bool { self.sh(ino).lock_keyed(&NC).1.contains(&Some(ino)) }
+    fn gen(&self, ino: u64) -> u64 { self.sh(ino).lock_keyed(&NC).0 }
     /// `gen`: what `gen` said before the filesystem was asked.
     fn put(&self, ino: u64, gen: u64) {
-        let mut s = self.sh(ino).lock();
+        let mut s = self.sh(ino).lock_keyed(&NC);
         if s.0 != gen || s.1.contains(&Some(ino)) { return; }
         let at = s.2 % 4;
         s.1[at] = Some(ino);
         s.2 = at + 1;
     }
     fn forget(&self, ino: u64) {
-        let mut s = self.sh(ino).lock();
+        let mut s = self.sh(ino).lock_keyed(&NC);
         s.0 += 1;
         for e in s.1.iter_mut() { if *e == Some(ino) { *e = None; } }
     }
@@ -411,7 +413,7 @@ impl FShard {
     fn insert(&self, f: &mut Option<OFile>, state: &AtomicU32) -> Result<usize, Errno> {
         let (mut chunk, mut spare) = (None, Vec::new());
         loop {
-            let mut g = self.0.lock();
+            let mut g = self.0.lock_keyed(&FT);
             if state.load(SeqCst) != TAKES { return Err(EAGAIN); }
             if let Some(i) = g.insert(f) { return Ok(i); }
             if g.len() >= FMAX { return Err(Errno(24)); }
@@ -433,7 +435,7 @@ impl Files {
     fn lock(&self, fid: u64) -> spin::MutexGuard<'_, FileTab> {
         // A fid naming no shard hits the extra shard, which never holds a file: EBADF, not an alias of a real shard.
         let s = (fid >> 16) as usize;
-        self.0[if s < FSHARDS { s } else { FSHARDS }].0.lock()
+        self.0[if s < FSHARDS { s } else { FSHARDS }].0.lock_keyed(&FT)
     }
     /// The id of `f` in the table. ENOMEM: no memory for more slots; EMFILE: every shard is full; ENOENT: the mount is gone (it
     /// was there when the name was looked up; now the name leads nowhere); `VFS_ESHUT`: look the name up again; EINTR: killed while it waited for an unmount to end.
@@ -470,7 +472,7 @@ impl Files {
     /// `f` may change the path.
     fn each_mut(&self, mut f: impl FnMut(&mut OFile)) {
         for s in &self.0[..FSHARDS] {
-            for o in s.0.lock().iter_mut().flatten() {
+            for o in s.0.lock_keyed(&FT).iter_mut().flatten() {
                 let was = npath(&o.path);
                 f(o);
                 let is = npath(&o.path);
@@ -478,7 +480,7 @@ impl Files {
             }
         }
     }
-    fn any(&self, f: impl Fn(&OFile) -> bool) -> bool { self.0[..FSHARDS].iter().any(|s| s.0.lock().iter().flatten().any(|o| f(o))) }
+    fn any(&self, f: impl Fn(&OFile) -> bool) -> bool { self.0[..FSHARDS].iter().any(|s| s.0.lock_keyed(&FT).iter().flatten().any(|o| f(o))) }
     /// No file goes in any more, if none is in.
     fn end(&self) -> bool {
         if self.2.compare_exchange(TAKES, ENDING, SeqCst, SeqCst).is_err() { return false; }
@@ -491,13 +493,13 @@ impl Files {
     fn clear(&self) {
         let _ = self.2.compare_exchange(ENDING, GONE, SeqCst, SeqCst);
         for s in &self.0[..FSHARDS] {
-            let mut g = s.0.lock();
+            let mut g = s.0.lock_keyed(&FT);
             for f in g.iter().flatten() { self.1[npath(&f.path)].fetch_sub(1, SeqCst); }
             g.v.clear();
             g.free = 0;
         }
     }
-    fn sum(&self, f: impl Fn(&FileTab) -> usize) -> usize { self.0[..FSHARDS].iter().map(|s| f(&s.0.lock())).sum() }
+    fn sum(&self, f: impl Fn(&FileTab) -> usize) -> usize { self.0[..FSHARDS].iter().map(|s| f(&s.0.lock_keyed(&FT))).sum() }
 }
 
 /// Locks for the names of sticky directories, by inode number.
@@ -2087,7 +2089,7 @@ impl Serve {
     pub fn set_pos(&self, fid: u64, pos: u64) { if let Some(Some(f)) = self.files.lock(fid).get_mut(fid as usize) { f.pos = pos; } }
     /// The end of the path inode `ino` was opened by (any of its open files), into `out`: its length, 0 when none is open.
     pub fn open_path_tail(&self, ino: u64, out: &mut [u8]) -> usize {
-        self.files.0[..FSHARDS].iter().find_map(|s| s.0.lock().iter().flatten().find(|f| f.ino == ino && !f.path.is_empty()).map(|f| {
+        self.files.0[..FSHARDS].iter().find_map(|s| s.0.lock_keyed(&FT).iter().flatten().find(|f| f.ino == ino && !f.path.is_empty()).map(|f| {
             let n = f.path.len().min(out.len());
             out[..n].copy_from_slice(&f.path[f.path.len() - n..]);
             n
@@ -2128,7 +2130,7 @@ impl Serve {
     }
     /// Inode and path (cut to 128 bytes) of one open file, for reports.
     pub fn an_open_file(&self) -> Option<(u64, [u8; 128], usize)> {
-        self.files.0[..FSHARDS].iter().find_map(|s| s.0.lock().iter().flatten().next().map(|f| {
+        self.files.0[..FSHARDS].iter().find_map(|s| s.0.lock_keyed(&FT).iter().flatten().next().map(|f| {
             let mut p = [0u8; 128];
             let n = f.path.len().min(p.len());
             p[..n].copy_from_slice(&f.path[..n]);
