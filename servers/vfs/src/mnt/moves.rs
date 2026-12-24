@@ -913,4 +913,11 @@ pub(super) fn selftest(out: &mut Vec<(&'static str, bool)>) {
         let joined = r.close();
         out.push(("move_place_closed", !joined && stops(b"/mvt/p/d", true)));
     }
+    // An umount takes a mount away only while the tables are those in which its name was looked up. (Others may change them too.)
+    let (r, q) = (b"/.mnttest-mv/r", b"/.mnttest-mv/q");
+    let add = |p: &[u8]| ns0::add(p, b"/.mnttest-mv/s", "none", b"none").is_ok();
+    let old = ns0::gen();
+    let kept = add(r) && add(q) && ns0::remove(q) && ns0::remove_at(r, Some(old)).is_none() && ns0::id_at(r).is_some();
+    let gone = (0..1000).any(|_| ns0::remove_at(r, Some(ns0::gen())) == Some(true));
+    out.push(("umount_looks_again", kept && gone && ns0::id_at(r).is_none() && !ns0::remove(r)));
 }

@@ -2538,20 +2538,28 @@ pub fn promote(old: &[u8], device: &[u8], mp: &[u8], f: impl FnOnce(&[u8], u8, b
 }
 
 /// Remove the alias mounted exactly at `mountpoint`. False when none is.
-pub fn remove(mountpoint: &[u8]) -> bool {
+pub fn remove(mountpoint: &[u8]) -> bool { remove_at(mountpoint, None) == Some(true) }
+/// The same, but only while [`gen`] is `at`, so that the mount goes away which the caller has looked at by this name. None: the
+/// tables have changed since (a rename may have moved the mount), and nothing is done.
+pub fn remove_at(mountpoint: &[u8], at: Option<u64>) -> Option<bool> {
+    let stale = || at.is_some_and(|at| gen() != at);
     {
         let mut sb = SELF_BINDS.lock();
-        if let Some(i) = sb.iter().position(|m| m.0.as_slice() == mountpoint) { let m = sb.remove(i); NAMES.remove(&m.0); SELF_N.store(sb.len(), Ordering::Release); changed(); drop(sb); detach(m.2, m.1, &m.0); recount(); return true; }
+        if stale() { return None; }
+        if let Some(i) = sb.iter().position(|m| m.0.as_slice() == mountpoint) { let m = sb.remove(i); NAMES.remove(&m.0); SELF_N.store(sb.len(), Ordering::Release); changed(); drop(sb); detach(m.2, m.1, &m.0); recount(); return Some(true); }
     }
     let mut t = ALIASES.lock();
+    if stale() { return None; }
     let nsid = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| ns_src(&a.source));
     let before = t.len();
     let gone = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| own_inst(&a.source));
     let tmp_inst = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| tmpfs_inst_of(&a.source));
     if let Some(a) = t.iter().find(|a| a.mountpoint == mountpoint) { NAMES.remove(mountpoint); detach(a.gen, a.kept(), &a.source); }
     t.retain(|a| a.mountpoint != mountpoint);
-    ACTIVE.store(t.len(), Ordering::Release); changed();
     let removed = t.len() != before;
+    ACTIVE.store(t.len(), Ordering::Release);
+    // (Nothing removed is no change: `at` of another caller stays good.)
+    if removed { changed(); } else { fscore::vfast::bump(); }
     drop(t);
     recount();
     // A devpts or mqueue superblock lives as long as its last mount (copies hold refs).
@@ -2560,7 +2568,7 @@ pub fn remove(mountpoint: &[u8]) -> bool {
     if let Some(n) = tmp_inst { super::sb_put(n); }
     crate::reap_doors();
     if removed { if let Some((_, id)) = nsid { crate::sched_ns_put(id); } }
-    removed
+    Some(removed)
 }
 
 /// Rewrite a namespace path to the backing path the VFS serves, following
