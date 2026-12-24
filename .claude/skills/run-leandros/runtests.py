@@ -1565,7 +1565,10 @@ SUITES = {
     "cpuidleteo": ["/bin/sh -c 'grep -a \"governor: teo\" /proc/cpuidle && grep -a \"C1 hint\" /proc/cpuidle'", "/bin/wakelat quick", "/bin/smpwaketest", "/bin/polltest"],
     # amdgpu UAPI on the fake device (amdgpu.fake=1; amdfaketest replays the libdrm_amdgpu
     # init/BO/VA/CS/fence ioctl sequence against the values captured from the real GPU).
-    "amdfake": ["/bin/amdfaketest"],
+    # Then the image's own user library: the VA-API driver of Mesa opens the card through libdrm_amdgpu (x86_64 only).
+    "amdfake": ["/bin/amdfaketest",
+                "if [ \"$(uname -m)\" = x86_64 ]; then __o=$(vainfo --display drm --device /dev/dri/renderD128 2>&1); echo \"$__o\"; "
+                "echo \"$__o\" | grep -q 'Driver version: Mesa Gallium driver.*radeonsi'; fi"],
     # Simulated VRR sink (drm.vrrsim=1): vrr_capable=1 from the EDID range, VRR_ENABLED
     # atomic/legacy round trips (lane vrrcore).
     "vrr": ["/bin/drmsmoke --vrr"],
