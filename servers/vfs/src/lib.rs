@@ -6826,6 +6826,9 @@ pub struct FramebufferInfo {
 pub fn set_initrd(base: usize, size: usize) {
     INITRD_BASE.store(base, atomic::Ordering::SeqCst);
     INITRD_SIZE.store(size, atomic::Ordering::SeqCst);
+    // The kernel starts init itself, without an exec that would hold its file (`exec_text_hold`), and it never ends.
+    static INIT_HELD: spin::Once<()> = spin::Once::new();
+    if let Some(data) = find_in_initrd(b"/bin/init") { INIT_HELD.call_once(|| { fscore::textbusy::hold(initrd_text_key(data)); }); }
     fscore::vfast::bump();
 }
 
@@ -14537,6 +14540,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
             }
             if found.is_none() {
                 if let Some(data) = find_in_initrd(lookup_path) {
+                    if (flags & 3 != 0 || flags & O_TRUNC != 0) && flags & O_PATH == 0 && fscore::textbusy::busy(initrd_text_key(data)) { return err_reply(-26); } // ETXTBSY
                     found = Some(VnodeKind::RamFile { data, pos: 0, is_dir: false });
                 }
             }
@@ -22104,6 +22108,7 @@ pub fn exec_text_hold(key: u32, fd: usize) -> Result<Option<sched::ExeText>, isi
             VnodeKind::MountedFile { port, file_id } =>
                 fscore::serve::get(port).and_then(|sv| sv.text_key(&FSCORE_HOST, file_id as u64).ok()),
             VnodeKind::TmpFile { idx, .. } if idx < MAX_TMP_FILES => Some(tmp_text_key(&TMP_FILES.lock()[idx])),
+            VnodeKind::RamFile { data, is_dir: false, .. } => Some(initrd_text_key(data)),
             _ => None,
         };
     }
@@ -22113,6 +22118,9 @@ pub fn exec_text_hold(key: u32, fd: usize) -> Result<Option<sched::ExeText>, isi
         text.get_or_insert_with(|| sched::ExeText::new(tb::clone_ref, tb::put)).add(slot);
     }
     Ok(text)
+}
+fn initrd_text_key(data: &[u8]) -> fscore::textbusy::Key {
+    fscore::textbusy::Key { fs: fscore::textbusy::INITRD, ino: data.as_ptr() as u64, gen: 0 }
 }
 fn tmp_text_key(e: &TmpFileEntry) -> fscore::textbusy::Key {
     fscore::textbusy::Key { fs: fscore::textbusy::POOL, ino: e.serial, gen: 0 }

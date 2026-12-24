@@ -15,6 +15,8 @@ use spin::Mutex;
 pub struct Key { pub fs: u64, pub ino: u64, pub gen: u64 }
 /// `Key::fs` of the built-in tmpfs pool; its `ino` is the entry's serial, which is never used twice.
 pub const POOL: u64 = u64::MAX;
+/// `Key::fs` of the files in the initrd; `ino` is where the file lies in memory.
+pub const INITRD: u64 = u64::MAX - 1;
 
 #[derive(Clone, Copy)]
 struct Slot { key: Key, n: u32 }
