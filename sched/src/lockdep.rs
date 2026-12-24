@@ -308,6 +308,23 @@ pub fn render(s: &mut impl core::fmt::Write) {
             let _ = s.write_str("\n");
         }
     }
+    // Which acquire sites made the classes: a table that fills up is nearly always a few places that lock objects which come and go.
+    let mut by_site: alloc::vec::Vec<(usize, u32)> = alloc::vec::Vec::new();
+    for i in 0..lockdep_core::NCLASS {
+        if let Some((_, _, _, site)) = CORE.class_at(i) {
+            match by_site.binary_search_by_key(&site, |e| e.0) {
+                Ok(j) => by_site[j].1 += 1,
+                Err(j) => by_site.insert(j, (site, 1)),
+            }
+        }
+    }
+    by_site.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    let _ = writeln!(s, "# sites: classes by first acquire site, the 12 most");
+    for (site, n) in by_site.iter().take(12) {
+        let _ = write!(s, "site {} ", n);
+        fmt_site(s, *site);
+        let _ = s.write_str("\n");
+    }
     let _ = writeln!(s, "# edges (IRQ-class order): from -> to");
     for i in 0..lockdep_core::NEDGE {
         if let Some((a, b)) = CORE.edge_at(i) { let _ = writeln!(s, "{:#x} -> {:#x}", a, b); }

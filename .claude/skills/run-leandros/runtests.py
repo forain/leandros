@@ -2384,7 +2384,10 @@ def lockdep_state(output):
     m = re.search(r"^lockdep (\w+) classes \d+ edges \d+ overflow (\d+) edge_full (\d+)[^\r\n]*", output, re.M)
     if not m:
         return False, "no summary in /proc/lockdep"
-    return m[1] != "off", m[0] + (" (tables full: not every lock was checked)" if int(m[2]) or int(m[3]) else "")
+    full = int(m[2]) or int(m[3])
+    sites = re.findall(r"^site (\d+) ([^\r\n]+)", output, re.M)[:5]
+    return m[1] != "off", m[0] + (" (tables full: not every lock was checked; most classes: "
+                                  + ", ".join(f"{n}x {w.strip()}" for n, w in sites) + ")" if full else "")
 
 
 def guest_state(output):
@@ -3430,7 +3433,7 @@ def main(argv, _claimed=False):
                 # (sched/src/killcheck.rs).
                 if not self_boots(c) and driver._qemu_pid() is not None:
                     try:
-                        q = guest_run(GUARD_QUERY + ("; grep '^lockdep ' /proc/lockdep" if lockdep else ""), 60, arch, scale, lost)
+                        q = guest_run(GUARD_QUERY + ("; grep -E '^(lockdep|site) ' /proc/lockdep" if lockdep else ""), 60, arch, scale, lost)
                         now = guest_state(q["output"])
                         if left := left_behind(state["was"], now) if state["vm"] == driver._qemu_pid() else []:
                             print(f"--- left behind by {c}: {'; '.join(left)[:600]}", flush=True)
@@ -3480,6 +3483,9 @@ def main(argv, _claimed=False):
             check_vm()
             if lock_sum:
                 print(f"--- {lock_sum}", flush=True)
+            elif lockdep and lockdep != "lockdep=0":
+                # A group of `host:` scripts that boot their own VMs asks nothing of a VM of ours: say so, a missing line looks like "all fine".
+                print(f"--- lockdep not checked in this group: {'every command boots its own VM' if cmds and all(self_boots(c) for c in cmds) else 'no summary was read from /proc/lockdep'}", flush=True)
             how = lost_console() if driver._qemu_pid() is not None else None
             if how:  # no command follows that would notice
                 lost(how)
