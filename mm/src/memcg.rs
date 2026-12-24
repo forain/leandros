@@ -54,8 +54,8 @@ pub struct Hooks {
     pub current: fn() -> u16,
     /// The running task is being killed: it may pass the limit to get to its end.
     pub dying: fn() -> bool,
-    /// The limit of this node refused the running task a page. 0: forget that.
-    pub refused: fn(u16),
+    /// The limit of this node refused the running task a page, and the retry needs room for so many. Node 0: forget that.
+    pub refused: fn(u16, usize),
 }
 static HOOKS: AtomicPtr<Hooks> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -139,10 +139,14 @@ fn hooks() -> Option<&'static Hooks> {
     if h.is_null() { None } else { Some(unsafe { &*h }) }
 }
 
+/// Room without which the retry of an access that was refused a page of `kind` fails again. A page fault takes the page first; without
+/// a page table for it, it gives the page back. So there is room for one page then, and never for both.
+fn retry_needs(kind: usize) -> usize { if kind == TABLE { 2 } else { 1 } }
+
 /// Charge one page the limit of `full` just refused. False: it stays refused, and the task remembers by whom.
-fn last_page(h: &Hooks, cg: usize, full: usize) -> bool {
+fn last_page(h: &Hooks, cg: usize, full: usize, kind: usize) -> bool {
     EV[full][EV_MAX].fetch_add(1, Relaxed);
-    if !(h.dying)() { (h.refused)(full as u16); return false; }
+    if !(h.dying)() { (h.refused)(full as u16, retry_needs(kind)); return false; }
     let _ = charge(cg, 1, true);
     true
 }
@@ -161,7 +165,7 @@ fn alloc_charged(kind: usize, order: usize, get: impl FnOnce() -> Option<usize>)
     if cg == 0 { return get(); }
     let n = 1usize << order;
     if let Err(full) = charge(cg, n, false) {
-        if order != 0 || !last_page(h, cg, full) { return None; }
+        if order != 0 || !last_page(h, cg, full, kind) { return None; }
     }
     let Some(p) = get() else { uncharge(cg, n); return None };
     set_tags(p, n, cg, kind);
@@ -177,7 +181,7 @@ pub fn alloc_run(want: usize, get: impl FnOnce(usize) -> (usize, usize)) -> (usi
     if cg == 0 { return get(want); }
     let mut n = want;
     while let Err(full) = charge(cg, n, false) {
-        if n == 1 { if last_page(h, cg, full) { break; } return (0, 0); }
+        if n == 1 { if last_page(h, cg, full, FILE) { break; } return (0, 0); }
         n /= 2;
     }
     let (p, got) = get(n);
@@ -308,7 +312,7 @@ pub fn node_idle(cg: u16) -> bool { !on() || USED[cg as usize % NODES].load(Acqu
 /// The failure of a refused page was passed on as an error: no page fault will ask which limit it was.
 pub fn forget_refusal() {
     if !on() { return; }
-    if let Some(h) = hooks() { (h.refused)(0) }
+    if let Some(h) = hooks() { (h.refused)(0, 0) }
 }
 
 pub fn used(cg: u16) -> usize { USED[cg as usize % NODES].load(Acquire) }
@@ -318,5 +322,44 @@ pub fn max(cg: u16) -> usize { MAX[cg as usize % NODES].load(Acquire) }
 pub fn set_max(cg: u16, pages: usize) { if cg != 0 { MAX[cg as usize % NODES].store(pages, Release); } }
 pub fn event(cg: u16, which: usize) -> u32 { EV[cg as usize % NODES][which].load(Relaxed) }
 pub fn count(cg: u16, which: usize) { EV[cg as usize % NODES][which].fetch_add(1, Relaxed); }
-/// No room for one more page in `cg` itself.
-pub fn full(cg: u16) -> bool { cg != 0 && used(cg) >= max(cg) }
+/// No room for `pages` more in `cg` itself.
+pub fn full(cg: u16, pages: usize) -> bool { cg != 0 && used(cg).saturating_add(pages) > max(cg) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The last page before the limit goes to a page whose table then finds no room. Whoever makes room must not take the one page
+    /// that is free again for enough: the access would fault for ever.
+    #[test]
+    fn a_refused_table_needs_room_for_two() {
+        let cg = NODES - 1;
+        node_new(cg as u16, 0);
+        set_max(cg as u16, 100);
+        assert!(charge(cg, 99, false).is_ok());
+        for _ in 0..3 {
+            assert!(charge(cg, 1, false).is_ok(), "the page");
+            assert_eq!(charge(cg, 1, false), Err(cg), "its table");
+            uncharge(cg, 1);
+            assert!(full(cg as u16, retry_needs(TABLE)));
+            assert!(!full(cg as u16, retry_needs(ANON)));
+        }
+        uncharge(cg, 1);
+        assert!(!full(cg as u16, retry_needs(TABLE)));
+        assert!(charge(cg, 1, false).is_ok() && charge(cg, 1, false).is_ok(), "room for both");
+        assert!(full(cg as u16, 1));
+        assert_eq!(peak(cg as u16), 100);
+    }
+
+    #[test]
+    fn a_refused_charge_leaves_nothing_behind() {
+        let (top, sub) = (NODES - 2, NODES - 3);
+        node_new(top as u16, 0);
+        node_new(sub as u16, top as u16);
+        set_max(top as u16, 10);
+        assert!(charge(sub, 8, false).is_ok());
+        assert_eq!(charge(sub, 4, false), Err(top));
+        assert_eq!((used(top as u16), used(sub as u16), peak(top as u16)), (8, 8, 8));
+        assert!(!full(sub as u16, 1000), "no limit of its own");
+    }
+}
