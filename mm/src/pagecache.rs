@@ -295,6 +295,9 @@ pub fn buffer_account(delta: isize) {
     if delta >= 0 { BUFFERS.fetch_add(delta as usize, Ordering::Relaxed); }
     else { BUFFERS.fetch_sub(delta.unsigned_abs(), Ordering::Relaxed); }
 }
+/// Pages that write-back made clean and that no mapping held then: reclaim can take them.
+static MADE_USABLE: AtomicUsize = AtomicUsize::new(0);
+pub fn made_usable() -> usize { MADE_USABLE.load(Ordering::Relaxed) }
 pub fn dirty_pages() -> usize { DIRTY.load(Ordering::Relaxed) }
 
 /// Pages the cache could give back now, as far as it knows without a scan:
@@ -1078,6 +1081,7 @@ pub fn first_dirty(key: u64, from: u64) -> Option<u64> {
 /// `clear_page_dirty_for_io` + `page_mkclean`), so a later store faults and
 /// bumps `seq` through `mark_dirty`. Unpins.
 pub fn writeback_done(d: &DirtyPage, ok: bool) {
+    let mut usable = false;
     {
         let mut c = cache_lock();
         if let Some(fe) = c.files.get_mut(&d.key) {
@@ -1088,10 +1092,12 @@ pub fn writeback_done(d: &DirtyPage, ok: bool) {
                     p.seq = p.seq.wrapping_add(1); // a `page_mkwrite` in flight sees that the page went clean
                     fe.ndirty = fe.ndirty.saturating_sub(1);
                     DIRTY.fetch_sub(1, Ordering::Relaxed);
+                    usable = crate::pageref::get(p.phys) <= 2;
                 }
             }
         }
     }
+    if usable { MADE_USABLE.fetch_add(1, Ordering::Relaxed); }
     if ok { bump(&COUNTERS.written_back, 1); crate::memcg::page_written(d.phys); }
     crate::pageref::unref_or_free(d.phys, 0);
 }

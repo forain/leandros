@@ -260,12 +260,15 @@ pub mod wb {
     use crate::ksync::KCompletion;
 
     pub const FLUSHERS: usize = 3;
-    /// This long without a round that got somewhere ([`ENOUGH`]), and a process is ended: the disk or a FUSE daemon is stuck, or
-    /// itself waits for memory. Well below the 5 s after which a write without memory gives up (`OomWait`): a victim must still
-    /// be chosen in that time.
+    /// This long without progress ([`ENOUGH`]), and a process is ended: the disk or a FUSE daemon is stuck, or itself waits for
+    /// memory.
     const LIMIT_NS: u64 = 2_000_000_000;
-    /// 4 MiB. A round that wrote this much starts the time again, however slow the disk is. Not one page: a program that changes a
-    /// few all the time would keep the one that takes all the memory alive.
+    /// The longest time for one shortage, whatever is written meanwhile. Below the 5 s after which a write without memory gives up
+    /// (`OomWait`): a victim must still be chosen in that time.
+    const MOST_NS: u64 = 4_000_000_000;
+    /// 4 MiB. So many written pages that reclaim can take (`pagecache::made_usable`: no mapping holds them) start [`LIMIT_NS`]
+    /// again, also in the middle of a round. Not one page: a program that changes a few all the time would keep the one that takes
+    /// all the memory alive.
     const ENOUGH: usize = 1024;
     /// Shortages this far apart have nothing to do with each other.
     const GAP_NS: u64 = 1_000_000_000;
@@ -282,7 +285,10 @@ pub mod wb {
     static TOTAL: AtomicUsize = AtomicUsize::new(0);
     /// In the current round a volume was left out because it was locked: that nothing was written says nothing about it.
     static LEFT_OUT: AtomicBool = AtomicBool::new(false);
+    /// Start of the shortage; the start or the last progress in it, and `pagecache::made_usable` then.
+    static BEGAN_NS: AtomicU64 = AtomicU64::new(0);
     static START_NS: AtomicU64 = AtomicU64::new(0);
+    static START_AT: AtomicUsize = AtomicUsize::new(0);
     static LAST_NS: AtomicU64 = AtomicU64::new(0);
 
     pub fn rounds() -> u64 { WANT.load(Ordering::Relaxed) }
@@ -313,7 +319,7 @@ pub mod wb {
         DONE[i].store(round, Ordering::Release);
     }
 
-    /// What to do about a shortage that is `age` old, counted from its start or from the last round that got somewhere.
+    /// What to do about a shortage.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Next {
         /// Wait for the round that runs.
@@ -324,13 +330,12 @@ pub mod wb {
         End,
     }
 
-    /// `last`: what the finished round wrote, and whether it left something out; None: it still runs. `fresh`: a new shortage,
-    /// the round belongs to another one.
-    fn next(age: u64, fresh: bool, last: Option<(usize, bool)>) -> Next {
+    /// `total`: the time since its start; `idle`: since its start or the last progress. `last`: the pages the finished round wrote,
+    /// and whether it left something out; None: it still runs. `fresh`: a new shortage, the round belongs to another one.
+    fn next(total: u64, idle: u64, fresh: bool, last: Option<(usize, bool)>) -> Next {
         if fresh { return if last.is_some() { Next::Ask } else { Next::Wait }; }
         match last {
-            Some((n, _)) if n >= ENOUGH => Next::Ask,
-            _ if age > LIMIT_NS => Next::End,
+            _ if total > MOST_NS || idle > LIMIT_NS => Next::End,
             None => Next::Wait,
             // tmpfs pages count as dirty and nobody can write them: a round without a page ends it.
             Some((0, false)) => Next::End,
@@ -338,19 +343,27 @@ pub mod wb {
         }
     }
 
+    /// Between two values of `pagecache::made_usable`.
+    fn progress(from: usize, to: usize) -> bool { to.wrapping_sub(from) >= ENOUGH }
+
     /// Self test (kernel tests): the names of the wrong cases. A slow disk and a locked volume cannot be had on demand.
     pub fn next_failures() -> alloc::vec::Vec<&'static str> {
-        let l = LIMIT_NS;
+        let (l, m) = (LIMIT_NS, MOST_NS);
         [
-            ("a new shortage asks", next(0, true, Some((0, false))) == Next::Ask),
-            ("a new shortage waits for the round of another", next(0, true, None) == Next::Wait),
-            ("a slow round is waited for", next(l, false, None) == Next::Wait),
-            ("a stuck round is given up", next(l + 1, false, None) == Next::End),
-            ("nothing to write", next(0, false, Some((0, false))) == Next::End),
-            ("nothing written, but a volume was locked", next(l, false, Some((0, true))) == Next::Ask),
-            ("a volume stays locked", next(l + 1, false, Some((0, true))) == Next::End),
-            ("a slow disk that writes", next(10 * l, false, Some((ENOUGH, false))) == Next::Ask),
-            ("a page now and then", next(l + 1, false, Some((ENOUGH - 1, false))) == Next::End),
+            ("a new shortage asks", next(0, 0, true, Some((0, false))) == Next::Ask),
+            ("a new shortage waits for the round of another", next(0, 0, true, None) == Next::Wait),
+            ("a slow round is waited for", next(l, l, false, None) == Next::Wait),
+            ("a stuck round is given up", next(l + 1, l + 1, false, None) == Next::End),
+            ("a slow round that writes is waited for", next(m, l, false, None) == Next::Wait),
+            ("nothing to write", next(0, 0, false, Some((0, false))) == Next::End),
+            ("nothing written, but a volume was locked", next(l, l, false, Some((0, true))) == Next::Ask),
+            ("a volume stays locked", next(l + 1, l + 1, false, Some((0, true))) == Next::End),
+            ("a slow disk that writes", next(m, l, false, Some((1, false))) == Next::Ask),
+            ("a disk that writes for ever", next(m + 1, 0, false, Some((usize::MAX, false))) == Next::End),
+            ("a round that writes for ever", next(m + 1, 0, false, None) == Next::End),
+            ("written pages that mappings hold", next(l + 1, l + 1, false, Some((usize::MAX, false))) == Next::End),
+            ("little progress is none", !progress(7, 7 + ENOUGH - 1) && progress(7, 7 + ENOUGH)),
+            ("a victim before a write gives up", m < 5_000_000_000),
         ].iter().filter(|c| !c.1).map(|c| c.0).collect()
     }
 
@@ -359,16 +372,19 @@ pub mod wb {
         if !useful() { return false; }
         let now = unsafe { crate::arch_monotonic_ns() };
         let fresh = now.saturating_sub(LAST_NS.swap(now, Ordering::Relaxed)) > GAP_NS;
-        if fresh { START_NS.store(now, Ordering::Relaxed); }
+        let at = mm::pagecache::made_usable();
+        if fresh { BEGAN_NS.store(now, Ordering::Relaxed); }
+        if fresh || progress(START_AT.load(Ordering::Relaxed), at) {
+            START_NS.store(now, Ordering::Relaxed);
+            START_AT.store(at, Ordering::Relaxed);
+        }
         let want = WANT.load(Ordering::Acquire);
         let runs = (0..FLUSHERS).any(|i| HERE[i].load(Ordering::Acquire) && DONE[i].load(Ordering::Acquire) < want);
         let last = (!runs).then(|| (WROTE.load(Ordering::Acquire), LEFT_OUT.load(Ordering::Acquire)));
-        match next(now.saturating_sub(START_NS.load(Ordering::Relaxed)), fresh, last) {
+        let since = |t: &AtomicU64| now.saturating_sub(t.load(Ordering::Relaxed));
+        match next(since(&BEGAN_NS), since(&START_NS), fresh, last) {
             Next::Wait => {}
-            Next::Ask => {
-                if last.is_some_and(|l| l.0 >= ENOUGH) { START_NS.store(now, Ordering::Relaxed); }
-                ask(want);
-            }
+            Next::Ask => ask(want),
             Next::End => return false,
         }
         true
