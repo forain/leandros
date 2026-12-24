@@ -210,7 +210,7 @@ def main():
         check("podman_publish_ext", b"hello-pbpub" in got, got.decode(errors="replace")[:100])
         # The same with the client's address hidden from the container.
         rc, out = run("nft 'table ip pbmasq { chain post { type nat hook postrouting priority 90; policy accept; "
-                      "oifname \"podman0\" tcp dport 80 counter masquerade; } }' 2>&1")
+                      "oifname \"podman0\" tcp dport 80 counter masquerade; }; }' 2>&1")
         got = ext_get()
         rc2, rs = run("nft list table ip pbmasq 2>&1; grep fwd_ /proc/net/nic | head -8; nft delete table ip pbmasq")
         check("podman_publish_ext_masq", rc == 0 and b"hello-pbpub" in got and re.search(r"counter packets [1-9]", rs) is not None,
@@ -235,12 +235,24 @@ def main():
         srv_tcp("pbxsrv", "--network=pbx2 -p 18083:80", 80)
         rc, out = run(f"podman run --rm --network=pbx1 {IMG} wget -T 10 -qO- http://{nicip}:18083/ 2>&1")
         check("podman_publish_crossnet", rc == 0 and "hello-pbxsrv" in out, f"rc={rc} " + out.strip()[-120:].replace("\n", " | "))
-        # The same from a network whose containers appear under a given address of the host outside.
-        run(f"podman network rm -f pbx3 >/dev/null 2>&1; podman network create -o outbound_addr4={nicip} pbx3 2>&1")
+        # The same from a network whose containers appear under a given address of the host outside. The rule is what netavark
+        # sets for its option outbound_addr4, which "podman network create" refuses with netavark 2.1 (unsupported bridge
+        # network option).
+        rc, out = run("podman network rm -f pbx3 >/dev/null 2>&1; podman network create pbx3 2>&1 && "
+                      "podman network inspect pbx3 -f '{{(index .Subnets 0).Subnet}}' 2>&1")
+        sm = re.search(r"\d+\.\d+\.\d+\.\d+/\d+", out)
+        sub = sm.group(0) if sm else "192.0.2.0/24"
+        rc, o = run("nft 'table ip pbsnat { chain post { type nat hook postrouting priority 90; policy accept; "
+                    f"ip saddr {sub} counter snat to {nicip}; }}; }}' 2>&1")
+        check("podman_outbound_addr_rule", sm is not None and rc == 0, f"net={sub} rc={rc} " + (out + o).strip()[-160:].replace("\n", " | "))
         rc, out = run(f"podman run --rm --network=pbx3 {IMG} wget -T 10 -qO- http://{nicip}:18083/ 2>&1")
         check("podman_outbound_addr_crossnet", rc == 0 and "hello-pbxsrv" in out, f"rc={rc} " + out.strip()[-120:].replace("\n", " | "))
-        rc, out = run(f"podman run --rm --network=pbx3 {IMG} wget -T 10 -qO- http://{gw}:{port}/ 2>&1; podman network rm -f pbx3 >/dev/null 2>&1")
+        rc, out = run(f"podman run --rm --network=pbx3 {IMG} wget -T 10 -qO- http://{gw}:{port}/ 2>&1")
         check("podman_outbound_addr_out", "hello-from-host-podbridge" in out, out.strip()[-120:].replace("\n", " | "))
+        # The rule was used, by one new connection each at least.
+        rc, rs = run("nft list table ip pbsnat 2>&1; nft delete table ip pbsnat; podman network rm -f pbx3 >/dev/null 2>&1")
+        cm = re.search(r"counter packets (\d+)", rs)
+        check("podman_outbound_addr_counted", cm is not None and int(cm.group(1)) >= 2, rs.strip()[-200:].replace("\n", " | "))
         # Without a published port two networks are separate (netavark 2: also with default options); inside one they are
         # not, names are resolved, and the way out stays open.
         rc, out = run("podman inspect pbxsrv -f '{{.NetworkSettings.Networks.pbx2.IPAddress}}' 2>&1")
