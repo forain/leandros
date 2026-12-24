@@ -536,6 +536,8 @@ struct UnixRing {
     /// read this direction; the copier clears it in its commit.
     wbusy: bool,
     rbusy: bool,
+    /// A write found the ring too small and no memory to grow it: not writable until the reader has taken something.
+    short: bool,
 }
 
 /// A span of a ring handed to a copier that runs without UNIX_CONNS: `n`
@@ -588,7 +590,7 @@ const DGRAM_OVERHEAD: usize = 576;
 
 impl UnixRing {
     const fn new() -> Self {
-        Self { buf: alloc::vec::Vec::new(), _held: smoltcp::storage::Held::NONE, rpos: 0, wpos: 0, count: 0, wtotal: 0, rtotal: 0, nrec: 0, wbusy: false, rbusy: false }
+        Self { buf: alloc::vec::Vec::new(), _held: smoltcp::storage::Held::NONE, rpos: 0, wpos: 0, count: 0, wtotal: 0, rtotal: 0, nrec: 0, wbusy: false, rbusy: false, short: false }
     }
 
     /// What the queued datagrams cost against SO_SNDBUF (see `DGRAM_OVERHEAD`).
@@ -600,10 +602,11 @@ impl UnixRing {
     /// instead of killing the caller with the lock held (every later unix
     /// socket operation would then spin on it forever). Only bytes actually
     /// copied are committed. `Err(EFAULT)` when a fault stopped the copy
-    /// before its first byte.
+    /// before its first byte, `Err(ENOMEM)` when an empty ring got no buffer.
     fn write(&mut self, data: *const u8, len: usize) -> Result<usize, i32> {
         if self.wbusy { return Ok(0); }
-        if !self.rbusy { self.grow(len, RING_MAX); }
+        if !self.rbusy { self.grow(len, RING_MAX, false); }
+        if len != 0 && self.buf.is_empty() { return Err(-12); }
         let cap = self.buf.len();
         let n = len.min(cap - self.count);
         let mut done = 0usize;
@@ -643,6 +646,7 @@ impl UnixRing {
             if left != 0 { faulted = true; break; }
         }
         self.count -= done;
+        self.short &= done == 0;
         self.rtotal += done as u64;
         self.shrink_if_drained();
         if faulted && done == 0 { Err(-14) } else { Ok(done) }
@@ -661,10 +665,11 @@ impl UnixRing {
 
     /// Writer: claim room for up to `len` bytes to be copied with
     /// UNIX_CONNS released. `None` while another writer holds this
-    /// direction; a span with `n == 0` when the ring is full.
+    /// direction; a span with `n == 0` when the ring is full, and with `cap == 0`
+    /// when it is empty and there is no memory for it.
     fn reserve_write(&mut self, len: usize) -> Option<RingSpan> {
         if self.wbusy { return None; }
-        if !self.rbusy { self.grow(len, RING_MAX); }
+        if !self.rbusy { self.grow(len, RING_MAX, false); }
         let cap = self.buf.len();
         let n = len.min(cap - self.count);
         if n > 0 { self.wbusy = true; }
@@ -696,6 +701,7 @@ impl UnixRing {
         self.rbusy = false;
         self.rpos = (sp.pos + done) % sp.cap;
         self.count -= done;
+        self.short &= done == 0;
         self.rtotal += done as u64;
         self.shrink_if_drained();
     }
@@ -744,25 +750,37 @@ impl UnixRing {
 
     /// POLLOUT: a stream has space, a record socket three quarters of its send buffer (Linux unix_writable).
     fn writable(&self, stream: bool, sndbuf: usize) -> bool {
-        if stream { self.space() > 0 } else { self.nrec == 0 || self.dgram_charge() * 4 <= sndbuf.min(RING_MAX) }
+        if self.short { false } else if stream { self.space() > 0 } else { self.nrec == 0 || self.dgram_charge() * 4 <= sndbuf.min(RING_MAX) }
     }
 
     /// Make room for up to `want` more bytes (`max` in all), growing
     /// the buffer and linearising its contents. An allocation failure keeps
     /// the current buffer; the write then places what fits (or EAGAINs).
-    fn grow(&mut self, want: usize, max: usize) {
+    /// `whole`: less than all of it is of no use (a record).
+    fn grow(&mut self, want: usize, max: usize, whole: bool) {
         let need = (self.count + want).min(max);
         let cap = self.buf.len();
         if need <= cap { return; }
         let mut new_cap = cap.max(RING_INIT);
         while new_cap < need { new_cap = new_cap.saturating_mul(2); }
         let new_cap = new_cap.min(max);
-        // At the limit for all sockets, or that of the writer's cgroup, a ring with data keeps its size: the writer waits until
-        // the reader has taken some. An empty one may grow, or a waiting writer would never be woken.
+        let mut new_cap = new_cap;
+        let least = if whole { need.next_multiple_of(4096) } else { (cap * 2).max(RING_INIT) }.min(new_cap);
+        // At the limit for all sockets, or that of the writer's cgroup, it grows by less. A ring with data that cannot grow at all
+        // makes the writer wait until the reader has taken some. Nobody would wake the writer of an empty one: it may pass the limit
+        // for all sockets, and at that of the cgroup the write fails with ENOMEM, for which `handle` makes room.
         let cg = mm::memcg::current();
-        if self.count != 0 && (sockmem_full(new_cap - cap) || mm::memcg::room(cg, sock_pages(new_cap - cap)).is_err()) { return; }
+        self.short = self.count != 0;
+        while self.count != 0 && sockmem_full(new_cap - cap) || mm::memcg::room(cg, sock_pages(new_cap - cap)).is_err() {
+            if new_cap == least {
+                if let Err(node) = mm::memcg::room(cg, sock_pages(least - cap)) { mm::memcg::refuse(node, sock_pages(least - cap)); }
+                return;
+            }
+            new_cap = (new_cap / 2).max(least);
+        }
         let mut nb: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         if nb.try_reserve_exact(new_cap).is_err() { return; }
+        self.short = false;
         // No zero-fill (it was a memset of up to RING_MAX per grow, and every
         // drained ring re-grows): ring bytes are only ever read after a write
         // put them there. Copy the queued bytes out in stream order.
@@ -801,9 +819,10 @@ impl UnixRing {
             return Err(-90);
         }
         if !self.dgram_open(sndbuf) { return Ok(None); }
-        self.grow(4 + len, RING_MAX + 4 + UNIX_DGRAM_MAX);
+        self.grow(4 + len, RING_MAX + 4 + UNIX_DGRAM_MAX, true);
         if self.buf.len() - self.count < 4 + len {
-            return Ok(None); // could not grow
+            // Could not grow. An empty ring has no reader who would wake the writer.
+            return if self.count == 0 { Err(-12) } else { Ok(None) };
         }
         let m = self.mark();
         let len_bytes = (len as u32).to_le_bytes();
@@ -3432,7 +3451,7 @@ const TCP_RX_WIN_INIT: usize = 64 * 1024;
 enum For {
     /// The running task's. A refusal is noted, and [`handle`] has the cgroup make room and tries again.
     Caller,
-    /// This one's: a listener's sockets are made by whoever runs the stack.
+    /// This one's: a listener's sockets are made by whoever runs the stack. A refusal is not noted: nobody is ended for it.
     Cgroup(u16),
 }
 impl For {
@@ -3451,7 +3470,7 @@ fn sock_release(cg: u16, bytes: usize) {
 
 /// A zeroed buffer of `want` bytes, or the largest power-of-two fraction of
 /// it down to `min` that the allocator can give; None when not even `min` fits (the caller answers ENOMEM). `rest`: what the
-/// socket's other buffer needs at least, for which the limit of the cgroup must have room as well.
+/// socket's other buffer needs at least, or has if it is there already, for which the limit of the cgroup must have room as well.
 fn alloc_net_buf(want: usize, min: usize, rest: usize, by: For) -> Option<alloc::vec::Vec<u8>> {
     let mut size = want;
     loop {
@@ -3523,7 +3542,7 @@ fn new_tcp_socket(set: &SocketSet<'static>, big_cap: usize, by: For) -> Option<t
     let ntcp = set.iter().filter(|(_, sk)| matches!(sk, smoltcp::socket::Socket::Tcp(_))).count();
     let (rx, tx) = if ntcp < big_cap { (TCP_RX_BUF, tcp_tx_buf()) } else { (TCP_RX_BUF_SMALL, TCP_TX_BUF_SMALL) };
     let rxb = alloc_net_buf(rx, TCP_BUF_MIN, TCP_BUF_MIN / 4, by)?;
-    let txb = alloc_net_buf(tx, TCP_BUF_MIN / 4, 0, by)?;
+    let txb = alloc_net_buf(tx, TCP_BUF_MIN / 4, rxb.len(), by)?;
     procnet::TCP_RXBUF_LAST.store(rxb.len() as u64, Ordering::Relaxed);
     let mut s = tcp::Socket::new(tcp::SocketBuffer::new(rxb), tcp::SocketBuffer::new(txb));
     s.count_for(by.cgroup(), sock_count);
@@ -3541,7 +3560,7 @@ fn new_tcp_socket(set: &SocketSet<'static>, big_cap: usize, by: For) -> Option<t
 fn new_udp_socket() -> Option<udp::Socket<'static>> {
     if mm::failinj::fail(mm::failinj::NET_UDP) { return None; }
     let rxb = alloc_net_buf(UDP_RX_BUF, 64 * 1024, 64 * 1024, For::Caller)?;
-    let txb = alloc_net_buf(UDP_TX_BUF, 64 * 1024, 0, For::Caller)?;
+    let txb = alloc_net_buf(UDP_TX_BUF, 64 * 1024, rxb.len(), For::Caller)?;
     let mut rx = udp::PacketBuffer::new(try_filled(udp::PacketMetadata::EMPTY, 512)?, rxb);
     let mut tx = udp::PacketBuffer::new(try_filled(udp::PacketMetadata::EMPTY, 128)?, txb);
     let cg = mm::memcg::current();
@@ -5161,6 +5180,8 @@ pub fn net_daemon() -> ! {
             }
         }
 
+        if listen::short() && listen::make_room() { drivers::netdev::kick(); }
+
         // Re-arm each NIC's receive interrupt now that its ring is drained;
         // a frame that arrived meanwhile means another pass right away.
         let mut again = false;
@@ -5436,18 +5457,30 @@ pub fn force_bind_unix(path_str: &str, _port: u32) {
 }
 
 pub fn handle(msg: &Message, caller_pid: u32) -> Message {
-    if !mm::memcg::on() || !matches!(msg.tag, NET_BIND | NET_CONNECT | NET_SEND | NET_SENDMSG) { return handle_once(msg, caller_pid); }
+    let makes = matches!(msg.tag, NET_BIND | NET_CONNECT | NET_LISTEN);
+    if !mm::memcg::on() || !(makes || matches!(msg.tag, NET_SEND | NET_SENDMSG)) { return handle_once(msg, caller_pid); }
     // These make a socket's buffers. At the limit of the caller's cgroup, page cache goes first; if there is still no room, the
     // cgroup makes some as for any other memory, and the call, which has done nothing yet, is made again.
-    if matches!(msg.tag, NET_BIND | NET_CONNECT) { mm::memcg::make_cache_room(sock_pages(TCP_RX_BUF + tcp_tx_buf())); }
+    if makes && sock_entry(sched::tgid_of(caller_pid), arg(msg,0) as usize).is_some_and(|e| is_inet(e.domain)) {
+        mm::memcg::make_cache_room(sock_pages(TCP_RX_BUF + tcp_tx_buf()));
+    }
+    let mut tried = false;
     let end = sched::monotonic_ns().saturating_add(5_000_000_000);
     loop {
         mm::memcg::forget_refusal();
         let reply = handle_once(msg, caller_pid);
-        let refused = sched::oom::refused_by_limit();
-        if reply.data[..8] != err_reply(-12).data[..8] || refused != Some(true)
-            || sched::signal::fatal_signal_pending() || !sched::irqctx::can_sleep() || sched::monotonic_ns() > end { return reply; }
-        sched::kthread::msleep(1);
+        let Some((cg, pages)) = sched::oom::take_refusal() else { return reply };
+        if sched::signal::fatal_signal_pending() || !sched::irqctx::can_sleep() || sched::monotonic_ns() > end { return reply; }
+        if net_val(&reply) == -12 {
+            if !sched::oom::memcg_step(cg, pages) { return reply; }
+            sched::kthread::msleep(1);
+            continue;
+        }
+        // The call did something, or an AF_UNIX buffer with data could not grow. Page cache makes room for the next one, and for a
+        // write that placed nothing one more try; nobody has to end for that.
+        mm::memcg::make_cache_room_of(cg, pages);
+        if net_val(&reply) != -11 || tried || mm::memcg::room(cg, pages).is_err() { return reply; }
+        tried = true;
     }
 }
 
@@ -7821,7 +7854,7 @@ fn unix_stream_write(conns: &mut sched::lockwatch::TrackedGuard<'static, alloc::
     let ring = if is_a { &mut c.ring_ab } else { &mut c.ring_ba };
     if len < UNIX_UNLOCKED_COPY_MIN { return ring.write(src as *const u8, len); }
     let sp = match ring.reserve_write(len) { Some(sp) => sp, None => return Ok(0) };
-    if sp.n == 0 { return Ok(0); }
+    if sp.n == 0 { return if sp.cap == 0 && len != 0 { Err(-12) } else { Ok(0) }; }
     let (done, fault) = conns.unlocked(|| sp.fill(&[(src, len)]));
     let c = &mut conns[conn_idx];
     let ring = if is_a { &mut c.ring_ab } else { &mut c.ring_ba };
@@ -8285,6 +8318,7 @@ fn lo_inline_finish_or_kick(p: Option<InlinePoll>) {
             None => { sched::prof::nadd(13, 1); sched::wake_poll_tagged(p.mask) },
         }
     }
+    if listen::short() { drivers::netdev::kick(); }
     if let Some(d) = p.delay {
         let due = sched::monotonic_ns() + d.total_micros() * 1000;
         if due < NETD_PLANNED_NS.load(Ordering::Acquire) || NETD_PLANNED_NS.load(Ordering::Acquire) == 0 { drivers::netdev::kick(); }
@@ -8831,7 +8865,7 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
         // Release the batch so the retry re-exports a fresh copy.
         drop(conns);
         fds_release(batch);
-        return err_reply(-11); // EAGAIN
+        return err_reply(if sp.cap == 0 { -12 } else { -11 }); // ENOMEM: an empty ring without a buffer; EAGAIN
     }
     let end = seq + total as u64;
     if is_a {

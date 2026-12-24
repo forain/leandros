@@ -29,9 +29,11 @@ const MIRROR_RX_SLOTS: usize = 256;
 /// Mirrors: smaller receive buffers than a primary's, but room for the
 /// largest datagram both ways (a send leaves through the mirror on the
 /// destination's interface; with 32 KiB a 64 KiB datagram never fit).
-fn new_mirror_socket() -> Option<udp::Socket<'static>> {
-    let rxb = alloc_net_buf(128 * 1024, 16 * 1024, 8 * 1024, For::Caller)?;
-    let txb = alloc_net_buf(128 * 1024, 8 * 1024, 0, For::Caller)?;
+///
+/// They count for `cg`, the cgroup of the server. At its limit there is no mirror; the server does without one, so nobody has to end for it.
+fn new_mirror_socket(cg: u16) -> Option<udp::Socket<'static>> {
+    let rxb = alloc_net_buf(128 * 1024, 16 * 1024, 8 * 1024, For::Cgroup(cg))?;
+    let txb = alloc_net_buf(128 * 1024, 8 * 1024, rxb.len(), For::Cgroup(cg))?;
     // About what Linux's default receive buffer holds of small datagrams (212992 bytes, 768 each):
     // with 64 slots a sender on another CPU overran the reader before it was awake.
     let mut slots = alloc::vec::Vec::new();
@@ -39,7 +41,6 @@ fn new_mirror_socket() -> Option<udp::Socket<'static>> {
     slots.resize(MIRROR_RX_SLOTS, udp::PacketMetadata::EMPTY);
     let mut rx = udp::PacketBuffer::new(slots, rxb);
     let mut tx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 32], txb);
-    let cg = mm::memcg::current();
     rx.count_for(cg, sock_count);
     tx.count_for(cg, sock_count);
     Some(udp::Socket::new(rx, tx))
@@ -111,7 +112,8 @@ static MIRRORS: Mutex<alloc::collections::BTreeMap<u32, Mirrors>> =
 /// (`adopt`). Leaf lock, taken after MIRRORS when both are needed.
 /// (port, family): an AF_INET server's mirrors never hear v6 datagrams, nor a V6ONLY
 /// AF_INET6 server's v4 ones.
-static PORTS: Mutex<crate::latestack::Registry<(u16, Option<smoltcp::wire::IpVersion>, u16)>> = Mutex::new(crate::latestack::Registry::new());
+/// Last: the cgroup its sockets count for. The first of them holds the number.
+static PORTS: Mutex<crate::latestack::Registry<(u16, Option<smoltcp::wire::IpVersion>, u16, u16)>> = Mutex::new(crate::latestack::Registry::new());
 
 /// Stack `sid` was just built (wifi0, once its MAC is known): give every
 /// wildcard server a mirror there. Returns how many it carries. Caller
@@ -128,11 +130,11 @@ pub(crate) fn adopt(sid: Sid) -> usize {
     let mut missed = (0usize, 0u16);
     let n = crate::latestack::adopt(&snap, |e| iface::ns_sids(e.2).contains(&sid),
         |ofd, pf| {
-            let (port, fam, _) = *pf;
+            let (port, fam, _, cg) = *pf;
             let h = {
                 let mut stack = stack_for(sid);
                 let Some(s) = stack.as_mut() else { return false };
-                let Some(mut socket) = new_mirror_socket() else { missed = (missed.0 + 1, port); return false };
+                let Some(mut socket) = new_mirror_socket(cg) else { missed = (missed.0 + 1, port); return false };
                 if socket.bind(port).is_err() { return false; }
                 if fam.is_some() { socket.set_family(fam); }
                 socket.set_reuseport(sock_opts(ofd).reuseport);
@@ -244,11 +246,12 @@ pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle, port: 
     if ofd == 0 { return; }
     let mut hs = Mirrors::new(psid);
     hs.set(psid, Some(primary));
+    let cg = mm::memcg::current();
     for sid in iface::ns_sids(ns) {
         if sid == psid { continue; }
         let mut stack = stack_for(sid);
         let Some(s) = stack.as_mut() else { continue };
-        let Some(mut socket) = new_mirror_socket() else { continue };
+        let Some(mut socket) = new_mirror_socket(cg) else { continue };
         if socket.bind(port).is_err() { continue; }
         if fam.is_some() { socket.set_family(fam); }
         // SO_REUSEPORT: the group's unicast spreading (smoltcp's demux).
@@ -259,7 +262,7 @@ pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle, port: 
     }
     { let mut m = MIRRORS.lock(); m.insert(ofd, hs); MIRRORS_N.store(m.len(), core::sync::atomic::Ordering::Release); }
     // A stack built later in the namespace (wifi0, a veth) takes the server over (`adopt`).
-    PORTS.lock().register(ofd, (port, fam, ns));
+    PORTS.lock().register(ofd, (port, fam, ns, cg));
 }
 
 /// The socket is gone (its last holder let go): remove the mirrors (the

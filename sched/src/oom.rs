@@ -453,19 +453,22 @@ pub fn on_memcg_oom(cg: crate::cgroup::CgId, need: usize) -> bool {
 
 /// Did the limit of a cgroup refuse the running task its last page? Then one step towards room in it (what [`memcg_step`] says),
 /// for a system call that waits and tries again.
-pub fn refused_by_limit() -> Option<bool> {
+pub fn refused_by_limit() -> Option<bool> { take_refusal().map(|(cg, need)| memcg_step(cg, need)) }
+
+/// Which cgroup's limit refused the running task memory, and how many pages; asked once. Nothing is done about it.
+pub fn take_refusal() -> Option<(crate::cgroup::CgId, usize)> {
     if !mm::memcg::on() { return None; }
     let v = crate::with_current_slot(|s| s.mem_refused.swap(0, Ordering::Relaxed)).unwrap_or(0);
-    (v != 0).then(|| memcg_step(v as crate::cgroup::CgId, (v >> 16) as usize))
+    (v != 0).then_some((v as crate::cgroup::CgId, (v >> 16) as usize))
 }
 
 /// Charge `pages` pages of kernel memory to the running task's cgroup. At a limit the caller waits up to 5 s until page cache was
 /// given back or a process there has ended. None: there is no room, or the caller may not wait.
 pub fn kernel_charge(kind: usize, pages: usize) -> Option<mm::memcg::Owned> {
-    let cg = mm::memcg::current();
     let mut end = 0;
     loop {
-        let node = match mm::memcg::Owned::new(cg, kind, pages) { Ok(o) => return Some(o), Err(n) => n };
+        // Each time: the task may be moved while it waits, and the old cgroup removed.
+        let node = match mm::memcg::Owned::new(mm::memcg::current(), kind, pages) { Ok(o) => return Some(o), Err(n) => n };
         mm::memcg::count(node, mm::memcg::EV_MAX);
         let now = crate::monotonic_ns();
         if end == 0 { end = now + 5_000_000_000; }
