@@ -55,7 +55,9 @@ const IFLA_VXLAN_LINK: u16 = 3;
 const IFLA_VXLAN_LOCAL: u16 = 4;
 const IFLA_VXLAN_TTL: u16 = 5;
 const IFLA_VXLAN_LEARNING: u16 = 7;
+const IFLA_VXLAN_AGEING: u16 = 8;
 const IFLA_VXLAN_PORT: u16 = 15;
+const IFLA_VXLAN_UDP_CSUM: u16 = 18;
 const IFLA_VXLAN_GROUP6: u16 = 16;
 const IFLA_VXLAN_LOCAL6: u16 = 17;
 const IFLA_VXLAN_COLLECT_METADATA: u16 = 25;
@@ -697,6 +699,21 @@ fn nla_find(b: &[u8], ty: u16) -> Option<&[u8]> {
     None
 }
 
+/// Is `f` true for an attribute of the bare list `b`?
+fn nla_any(b: &[u8], f: impl Fn(u16, &[u8]) -> bool) -> bool {
+    let mut o = 0;
+    while o + 4 <= b.len() {
+        let l = rd16(b, o) as usize;
+        if l < 4 || o + l > b.len() { break; }
+        if f(rd16(b, o + 2) & 0x3fff, &b[o + 4..o + l]) { return true; }
+        o += (l + 3) & !3;
+    }
+    false
+}
+
+/// An option that is on: a flag without a value, or a value that is not 0.
+fn set_opt(b: &[u8]) -> bool { b.is_empty() || b.iter().any(|&x| x != 0) }
+
 fn nla_name(a: Option<&[u8]>) -> Option<String> {
     let n = a?;
     let n = &n[..n.iter().position(|&b| b == 0).unwrap_or(n.len())];
@@ -788,6 +805,8 @@ fn macvlan_of(msg: &[u8], li: &[u8]) -> Result<Plain, i32> {
     const BRIDGE: u32 = 4;
     const PASSTHRU: u32 = 8;
     const SOURCE: u32 = 16;
+    let extra = |t, b: &[u8]| t != IFLA_MACVLAN_MODE && set_opt(b);
+    if nla_find(li, IFLA_INFO_DATA).is_some_and(|d| nla_any(d, extra)) { return Err(95); }
     let mode = match nla_find(li, IFLA_INFO_DATA).and_then(|d| nla_find(d, IFLA_MACVLAN_MODE)) {
         None => VEPA,
         Some(m) if m.len() >= 4 => rd32(m, 0),
@@ -808,6 +827,12 @@ fn vxlan_of(li: &[u8]) -> Result<Plain, i32> {
     if local.is_some_and(|a| a[0] >= 224) { return Err(22); }
     let port = nla_find(d, IFLA_VXLAN_PORT).filter(|a| a.len() >= 2).map_or(8472, |a| u16::from_be_bytes([a[0], a[1]]));
     if port == 0 { return Err(22); }
+    // What is asked for and not done is refused; some of it would change the format. Checksums are always sent.
+    if nla_any(d, |t, b| match t {
+        IFLA_VXLAN_ID | IFLA_VXLAN_GROUP | IFLA_VXLAN_LINK | IFLA_VXLAN_LOCAL | IFLA_VXLAN_TTL | IFLA_VXLAN_LEARNING | IFLA_VXLAN_PORT | IFLA_VXLAN_UDP_CSUM => false,
+        IFLA_VXLAN_AGEING => b.len() < 4 || rd32(b, 0) != 300,
+        _ => set_opt(b),
+    }) { return Err(95); }
     // Not done: a multicast group in place of the other machines, IPv6 between them, and one link for all networks.
     let other = [IFLA_VXLAN_GROUP6, IFLA_VXLAN_LOCAL6].iter().any(|&t| nla_find(d, t).is_some()) || flag(IFLA_VXLAN_COLLECT_METADATA).is_some_and(|v| v != 0);
     let low = num(IFLA_VXLAN_LINK).unwrap_or(0);
@@ -836,6 +861,8 @@ fn new_link(msg: &[u8], flags_nl: u16, env: &Env) -> i32 {
     let flags = rd32(msg, 24);
     let change = rd32(msg, 28);
     if t.tap {
+        // The options of these are for ever.
+        if t.over.is_some() && find_attr(msg, 16, IFLA_LINKINFO).and_then(|l| nla_find(l, IFLA_INFO_DATA)).is_some_and(|d| !d.is_empty()) { return 95; }
         let up = if change & IFF_UP != 0 { Some(flags & IFF_UP != 0) } else { None };
         let mtu = match find_attr(msg, 16, IFLA_MTU) {
             Some(m) if m.len() >= 4 => Some(rd32(m, 0)), Some(_) => return 22, None => None,
@@ -1390,6 +1417,12 @@ mod tests {
                        (&[vni, to, (IFLA_VXLAN_PORT, &[0, 0])], 22), (&[vni, to, (IFLA_VXLAN_LOCAL6, &[1; 16])], 95), (&[vni, to, (IFLA_VXLAN_COLLECT_METADATA, &[1])], 95)] {
             assert_eq!(ask("vxlan", None, d), (e, None));
         }
+        // An option that is off or the default is no matter; one that would do nothing is refused.
+        for (t, b, e) in [(8, &n4(300)[..], 0), (8, &n4(9), 95), (6, &[0], 0), (6, &[4], 95), (9, &n4(10), 95), (18, &[1], 0), (23, &[], 95), (27, &[], 95)] {
+            assert_eq!(ask("vxlan", None, &[vni, to, (t, b)]).0, e, "option {t}");
+        }
+        assert_eq!(ask("macvlan", Some(2), &[(IFLA_MACVLAN_FLAGS, &[0, 0])]).0, 0);
+        assert_eq!(ask("macvlan", Some(2), &[(IFLA_MACVLAN_FLAGS, &[1, 0])]).0, 95);
         let told = |o| {
             let m = split(&link_msg(&Link { tap: true, over: Some(o), peer: 2, ..links()[1].clone() }, 0, 1, 0))[0].1.clone();
             let a = attrs(&m[16..]);
@@ -1411,6 +1444,26 @@ mod tests {
         assert_eq!(li[0].1, b"vlan\0");
         assert_eq!(attrs(&li[1].1), [(IFLA_VLAN_PROTOCOL, alloc::vec![0x81, 0]), (IFLA_VLAN_ID, alloc::vec![10, 0])]);
         assert_eq!(Link { dummy: true, ..l }.flags() & (IFF_NOARP | IFF_MULTICAST), IFF_NOARP);
+    }
+
+    #[test]
+    fn options_of_a_link_stay() {
+        let set = |over, with: bool| {
+            let mut v = Vec::new();
+            let s = begin_msg(&mut v, RTM_NEWLINK, NLM_F_REQUEST, 1, 0);
+            v.extend_from_slice(&[0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            let (mut li, mut d) = (Vec::new(), Vec::new());
+            attr_str(&mut li, IFLA_INFO_KIND, "macvlan");
+            attr(&mut d, IFLA_MACVLAN_MODE, &1u32.to_ne_bytes());
+            if with { attr(&mut li, IFLA_INFO_DATA | NLA_F_NESTED, &d); }
+            attr(&mut v, IFLA_LINKINFO, &li);
+            end_msg(&mut v, s);
+            let mut ls = links();
+            (ls[1].tap, ls[1].over) = (true, over);
+            new_link(&v, NLM_F_REQUEST, &Env { links: &ls, addrs6: &[], routes6: &[], route6: &|_| None, routes: &[], route: &|_| None, admin: true,
+                apply: &|_| 0, lo_set: &|_| false, neighs: &|| None })
+        };
+        assert_eq!((set(Some(Over::Macvlan(4)), true), set(Some(Over::Macvlan(4)), false), set(None, true)), (95, 0, 0));
     }
 
     #[test]
