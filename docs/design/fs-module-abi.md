@@ -232,7 +232,8 @@ no `fscore=0`). `kenv.rs` is the only file that names a kernel crate or a kapi; 
 * Not done: `/dev/fuse` is not created before the first load (a static `mknod` in the image or a udev-like rule would be needed for tools that
   open it without `mknod`); FuseFast-vs-ServeFast perf A/B (perfab has no FUSE row).
 * `fuseblk` is a second type of the same module (alias `fs fuseblk`), with `REQUIRES_DEV`: the kernel claims the block device for the mount, the
-  daemon does the I/O itself. umount waits for the daemon's answer to DESTROY; a lazy one leaves that to a thread and the device stays claimed.
+  daemon does the I/O itself. umount waits for the daemon's answer to DESTROY, in a thread of its own (`unmount_apart`): the device stays
+  claimed until then, also after a lazy umount or when the umount is killed. sync(2) does not wait longer for it than for any daemon.
 
 ## Overlay as a module (lane ovlmod, step 8 of fskmod-plan)
 

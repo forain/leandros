@@ -13464,6 +13464,9 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
     if drivers::blkdev::describe(dev_idx).map_or(true, |d| d.gone) {
         return Err(-6); // ENXIO
     }
+    // EBUSY: the whole disk of this partition is mounted, or a partition of this disk. (The caller looks for the device itself.)
+    if drivers::blkdev::describe(dev_idx).and_then(|d| d.parent).map_or_else(|| drivers::blkdev::part_indices(dev_idx), |p| alloc::vec![p as usize])
+        .into_iter().any(|d| crate::f2fsfs::dev_mounted(d) || crate::f2fsfs::dev_detached(d) || crate::fstype::dev_mounted(d)) { return Err(-16); }
     let claim = BlkClaim(vfs::block::mount_begins(drivers::blkdev::dev_path(dev_idx)[5..].as_bytes())?, claim); // EBUSY: open with O_EXCL
 
     if !probe(dev_idx) { return Err(-22); } // EINVAL
@@ -14208,6 +14211,7 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
             // /proc/mounts names the source as it was given: a server's directory (as umount.nfs and findmnt expect), or what a
             // FUSE daemon calls itself. Kept for good, like the mount point. A block device has its own name there.
             if dev.is_none() && !c.source.is_empty() { vfs::set_mount_source_by_port(port, alloc::boxed::Box::leak(c.source.into())); }
+            if c.fstype != ty.name() { vfs::set_mount_fstype_by_port(port, alloc::boxed::Box::leak(c.fstype.into())); } // with the subtype
             if c.ex.userns != 0 { vfs::set_mount_untrusted(port); } // as in sys_mount_fuse, which a FUSE module does not use
             new_mount_extras(port, c.flags);
             0
@@ -15232,6 +15236,7 @@ pub(crate) fn umount_tmpfs(t: &str, e: &vfs::MountEntry, umount_flags: usize) ->
 pub(crate) fn remount_fuse(_prefix: &str, port: u32, ro: bool, flags: Option<usize>, _data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
     if flags.unwrap_or(0) & 4096 != 0 { return Some(0); } // remount,bind means the one mount (see `remount_serve`)
     if ro { drain_map_holds(); } // handles of files that are unmapped by now are no writers
+    if !ro && fuse_server::dev_of(port).is_some_and(drivers::blkdev::read_only) { return Some(-30); } // EROFS
     Some(fuse_server::remount(port, ro))
 }
 
@@ -15242,11 +15247,12 @@ struct FuseDetached(fuse_server::Gone);
 impl fscore::detach::Detached for FuseDetached {
     fn by_last_user(&self) -> bool { false } // the teardown waits for the daemon
     fn port(&self) -> u32 { self.0.port }
+    fn dev(&self) -> Option<usize> { self.0.dev }
     fn busy(&self) -> bool { self.0.used() || mmap_files_on_port(self.0.port) }
     fn finalize(self: alloc::sync::Arc<Self>) {
         // What is written may wait for the daemon: not in the task that reaps for everybody.
         let (g, mark) = (self.0, self.0.mark());
-        if !crate::fstype::spawn_unmount(alloc::boxed::Box::new(move || { g.finish(); drop(mark); })) { g.finish(); }
+        crate::fstype::unmount_apart(move || { g.finish(); drop(mark); }, false);
     }
 }
 
@@ -15266,6 +15272,10 @@ pub(crate) fn umount_fuse(target_str: &str, e: &vfs::MountEntry, umount_flags: u
         fscore::detach::register(alloc::sync::Arc::new(d));
         crate::fsdetach::start_reaper();
         crate::fstype::reap_detached(); // the last holder may have gone in the meantime
+    } else if gone.dev.is_some() {
+        // Until the daemon has answered DESTROY it writes the device, also when this process is killed.
+        let mark = gone.mark();
+        crate::fstype::unmount_apart(move || { gone.finish(); drop(mark); }, true);
     } else { gone.finish(); }
     let r = 0;
     if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }

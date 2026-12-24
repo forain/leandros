@@ -5208,6 +5208,11 @@ pub fn set_mount_source_by_port(port: u32, source: &'static str) {
     for e in MOUNTS.lock().iter_mut().filter(|e| e.in_use && e.port == port) { e.device = source; }
 }
 
+/// Name the type of a mount with its subtype (`fuse.sshfs`), for /proc/mounts and mountinfo.
+pub fn set_mount_fstype_by_port(port: u32, fstype: &'static str) {
+    for e in MOUNTS.lock().iter_mut().filter(|e| e.in_use && e.port == port) { e.fstype = fstype; }
+}
+
 /// The ST_* flags statfs reports for the mount served by `port`.
 fn mount_st_flags(port: u32) -> u64 {
     let e = MOUNTS.lock().iter().find(|e| e.in_use && e.port == port).copied();

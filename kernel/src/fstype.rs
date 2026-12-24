@@ -228,7 +228,7 @@ struct ServeMnt {
     _ty: TypeRef,
 }
 impl ServeMnt {
-    fn who(&self) -> fscore::detach::Who { fscore::detach::Who::of(self.dev, self.port) }
+    fn who(&self) -> fscore::detach::Who { fscore::detach::Who::of(self.dev, self.port, is_remote(&self.serve)) }
     /// The mount leaves the lists. Called under the lock of the list it leaves, so that the device never looks free.
     fn ending(&self) {
         if self.ending.load(Ordering::Acquire) != 0 { return; }
@@ -269,12 +269,11 @@ impl fscore::detach::Detached for ServeDetached {
         if !is_remote(&self.0.serve) { return self.finish(); }
         // What is written may wait for the daemon: not in the task that reaps for everybody.
         self.0.ending();
-        let me = self.clone();
-        let rest = move || { me.finish(); kmod_fs::adapter::reap_deferred(); };
-        if !spawn_unmount(alloc::boxed::Box::new(rest)) { self.finish(); }
+        self.finish_apart(false);
     }
 }
 impl ServeDetached {
+    fn finish_apart(self: Arc<Self>, wait: bool) { unmount_apart(move || { self.finish(); kmod_fs::adapter::reap_deferred(); }, wait); }
     fn finish(self: Arc<Self>) { if !serve_finalize(&self.0, self.1) { self.hand_over(); } }
     /// The caller is being killed while others are still inside the mount: the rest is the reaper's, as after MNT_DETACH.
     /// The device stays fenced and marked until it is through. Allocates nothing of its own.
@@ -290,6 +289,11 @@ pub fn dev_mounted(dev: usize) -> bool {
     #[cfg(feature = "drv-fuse-fs")]
     if fuse_server::dev_mounted(dev) { return true; }
     MOUNTS.lock().iter().any(|m| m.dev == Some(dev)) || fscore::detach::dev_busy(dev)
+}
+
+/// [`dev_mounted`] with a file system of the kernel. Not with `fuseblk`: there the daemon looks after the device.
+pub fn dev_mounted_here(dev: usize) -> bool {
+    MOUNTS.lock().iter().any(|m| m.dev == Some(dev) && !is_remote(&m.serve)) || fscore::detach::dev_busy_here(dev)
 }
 
 /// Before the server is shut down and the page-cache range dropped: syncs and flusher rounds still running on the mount end,
@@ -763,8 +767,30 @@ pub fn serve_port_live(port: u32) -> bool {
     MOUNTS.lock().iter().any(|m| m.port == port) || fscore::detach::has(port)
 }
 
-/// Run the rest of an unmount, which may have to wait for a daemon, in a thread of its own. False: there is none.
-pub(crate) fn spawn_unmount(f: alloc::boxed::Box<dyn FnOnce() + Send>) -> bool { sched::kthread::spawn("fs-umount", move || masked(f)).is_some() }
+/// Run the rest of an unmount, which may have to wait for a daemon, in a thread of its own; in this one when there is none.
+/// `wait`: until it is through. A signal that ends the caller ends only its wait: what the mount holds stays taken.
+pub(crate) fn unmount_apart(rest: impl FnOnce() + Send + 'static, wait: bool) {
+    use sched::ksync::KCompletion;
+    // Whoever takes it runs it.
+    let Ok(job) = fscore::room::arc((KCompletion::new(), Mutex::new(None))) else {
+        rest();
+        return crate::fsdetach::request_reap();
+    };
+    *job.1.lock() = Some(rest);
+    let j = job.clone();
+    let body = move || {
+        let rest = j.1.lock().take();
+        if let Some(f) = rest { masked(f); }
+        j.0.complete_all();
+        crate::fsdetach::request_reap(); // a loop device that the mount was the last user of
+    };
+    if sched::kthread::spawn("fs-umount", body).is_none() {
+        let rest = job.1.lock().take();
+        if let Some(f) = rest { f(); }
+        return crate::fsdetach::request_reap();
+    }
+    while wait && !job.0.wait_timeout(20_000_000) && !sched::signal::ending_signal_pending() {}
+}
 
 /// Does the Serve mount served on `port` have an open file or a mapping?
 pub fn serve_busy(port: u32) -> bool {
@@ -801,6 +827,8 @@ fn serve_unmount_inner(mp: &str, port: u32) -> Result<bool, i32> {
         m.ending();
         g.remove(i);
     }
+    // Until the daemon has answered DESTROY it writes the device, also when this process is killed.
+    if is_remote(&m.serve) && m.dev.is_some() { later.finish_apart(true); return Ok(true); }
     fscore::serve::unregister(m.port);
     let synced = sync_before_shutdown(&m.serve);
     if synced {
