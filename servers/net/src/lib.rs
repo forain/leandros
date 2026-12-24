@@ -3367,6 +3367,15 @@ fn unix_gc_collect() -> GcOut {
 #[derive(Default)]
 pub struct Rdy {
     sigs: alloc::vec::Vec<Sig>,
+    /// EPOLLET edge-seq of the TCP, UDP or ICMP socket in each slot, with the
+    /// handle it belongs to: bumped (from `INET_SEQ_GEN`, so a reused slot
+    /// never repeats a value) by every daemon pass in which the network moved
+    /// the socket or handed it a datagram (see `readiness_moved`), and by a
+    /// shutdown. `handle_poll` reports it so an EPOLLET interest fires once
+    /// per edge instead of on every epoll_wait while the socket stays
+    /// writable. A socket that never moved reports 0 (`seq_of`). Listeners
+    /// keep theirs in `listen::Listen::seq`.
+    seqs: alloc::vec::Vec<(SocketHandle, u64)>,
     touched: alloc::vec::Vec<u32>,
     added: alloc::vec::Vec<u32>,
 }
@@ -3403,19 +3412,11 @@ pub struct NetStack {
     pub icmp_peeked: alloc::collections::BTreeMap<SocketHandle, (alloc::vec::Vec<u8>, IpAddress)>,
     /// The TCP listeners on this stack, each with its accept queue.
     pub listens: alloc::vec::Vec<listen::Listen>,
-    /// EPOLLET edge-seq of each TCP, UDP and ICMP socket: bumped (from
-    /// `INET_SEQ_GEN`, so a reused handle never repeats a value) by every
-    /// daemon pass in which the network moved the socket or handed it a
-    /// datagram (see `readiness_moved`), and by a shutdown. `handle_poll`
-    /// reports it so an EPOLLET interest fires once per edge instead of on
-    /// every epoll_wait while the socket stays writable. A socket that never
-    /// moved reports 0. Listeners keep theirs in `listen::Listen::seq`.
-    pub inet_seq: alloc::collections::BTreeMap<SocketHandle, u64>,
     /// Raw observer sockets on this stack (see `lotap`).
     pub lo_tap: lotap::Tap,
 }
 
-/// Source of `NetStack::inet_seq` values: global and monotonic, never
+/// Source of `Rdy::seqs` values: global and monotonic, never
 /// u64::MAX (epoll's "not yet delivered" mark).
 static INET_SEQ_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -4593,7 +4594,6 @@ fn init_nic(nif: drivers::netdev::Netif) {
         pinned_dead: alloc::vec::Vec::new(),
         icmp_peeked: alloc::collections::BTreeMap::new(),
         listens: alloc::vec::Vec::new(),
-        inet_seq: alloc::collections::BTreeMap::new(),
         lo_tap: lotap::Tap::new(),
     };
     let sid = iface::sid_of(nif.id);
@@ -4659,7 +4659,6 @@ pub(crate) fn make_loopback_stack() -> NetStack {
         pinned_dead: alloc::vec::Vec::new(),
         icmp_peeked: alloc::collections::BTreeMap::new(),
         listens: alloc::vec::Vec::new(),
-        inet_seq: alloc::collections::BTreeMap::new(),
         lo_tap: lotap::Tap::new(),
     }
 }
@@ -4967,7 +4966,7 @@ fn poll_stack<D: syngate::Frames>(s: &mut NetStack, dev: &mut D, timestamp: Inst
     loop {
         readiness_sigs(&mut s.socket_set, &mut s.rdy, sid);
         changed |= s.interface.poll(timestamp, &mut gate, &mut s.socket_set);
-        mask |= readiness_moved(&mut s.socket_set, &mut s.inet_seq, &mut s.rdy, sid, keys);
+        mask |= readiness_moved(&mut s.socket_set, &mut s.rdy, sid, keys);
         mask |= listen::maintain(s, sched::monotonic_ns(), keys);
         syngate::diag::check(&s.socket_set);
         if !gate.again() || repolls >= syngate::MAX_REPOLLS { break; }
@@ -5421,7 +5420,9 @@ fn rx_waker(sid: Sid, i: usize) -> core::task::Waker {
 fn readiness_sigs(set: &mut SocketSet<'static>, rdy: &mut Rdy, sid: Sid) {
     use smoltcp::socket::Socket;
     let n = set.slot_count();
-    if rdy.sigs.len() < n { rdy.sigs.resize(n, (0, 0)); }
+    // Under the stack's lock, so without waiting for memory. A socket that finds no room counts as moved in every poll
+    // that touches it, until there is some.
+    if rdy.sigs.len() < n && rdy.sigs.try_reserve(n - rdy.sigs.len()).is_ok() { rdy.sigs.resize(n, (0, 0)); }
     // The wakers are registered once per socket (a fired waker stays registered, see the
     // vendored smoltcp's WakerRegistration::wake), when it is added.
     set.take_added(&mut rdy.added);
@@ -5435,7 +5436,7 @@ fn readiness_sigs(set: &mut SocketSet<'static>, rdy: &mut Rdy, sid: Sid) {
         }
     }
     for &i in set.dirty_slots() {
-        if let Some((_, sk)) = set.slot(i as usize) { rdy.sigs[i as usize] = sig_of(sk); }
+        if let Some((_, sk)) = set.slot(i as usize) { if let Some(e) = rdy.sigs.get_mut(i as usize) { *e = sig_of(sk); } }
     }
     rx_fired(sid).lock().reset(n);
 }
@@ -5446,8 +5447,7 @@ fn readiness_sigs(set: &mut SocketSet<'static>, rdy: &mut Rdy, sid: Sid) {
 /// flip: an EPOLLET waiter whose socket is still readable from an older edge
 /// is parked, and only the new seq frees it. Only the sockets the poll touched
 /// (handed a packet, egressed, timer fired) are compared.
-fn readiness_moved(set: &mut SocketSet<'static>, seqs: &mut alloc::collections::BTreeMap<SocketHandle, u64>,
-                   rdy: &mut Rdy, sid: Sid, keys: &mut sched::WakeKeys) -> u64 {
+fn readiness_moved(set: &mut SocketSet<'static>, rdy: &mut Rdy, sid: Sid, keys: &mut sched::WakeKeys) -> u64 {
     use smoltcp::socket::Socket;
     set.swap_touched(&mut rdy.touched);
     let fired = rx_fired(sid).lock();
@@ -5461,7 +5461,7 @@ fn readiness_moved(set: &mut SocketSet<'static>, seqs: &mut alloc::collections::
             mask |= inet_tag(sid, h);
             keys.push(inet_key(sid, h));
             if matches!(sk, Socket::Tcp(_) | Socket::Udp(_) | Socket::Icmp(_)) {
-                seqs.insert(h, INET_SEQ_GEN.fetch_add(1, Ordering::Relaxed));
+                new_seq(&mut rdy.seqs, h);
             }
         }
         if let Some(e) = rdy.sigs.get_mut(i) { *e = now; }
@@ -5469,10 +5469,22 @@ fn readiness_moved(set: &mut SocketSet<'static>, seqs: &mut alloc::collections::
     mask
 }
 
+/// The socket `h` has a new edge. Under the stack's lock: without memory for its slot the edge is not numbered, and the wake alone tells of it.
+fn new_seq(seqs: &mut alloc::vec::Vec<(SocketHandle, u64)>, h: SocketHandle) {
+    let (i, v) = (SocketSet::slot_of(h), (h, INET_SEQ_GEN.fetch_add(1, Ordering::Relaxed)));
+    if i >= seqs.len() {
+        if seqs.try_reserve(i + 1 - seqs.len()).is_err() { return; }
+        seqs.resize(i + 1, (SocketHandle::default(), 0));
+    }
+    seqs[i] = v;
+}
+/// The edge sequence of the socket `h`, 0 before its first edge.
+fn seq_of(seqs: &[(SocketHandle, u64)], h: SocketHandle) -> u64 { seqs.get(SocketSet::slot_of(h)).filter(|e| e.0 == h).map_or(0, |e| e.1) }
+
 /// A new EPOLLET edge for the socket `h` of stack `s` that no daemon pass
 /// will see: a local event that changes what poll reports (shutdown).
 fn bump_seq(s: &mut NetStack, h: SocketHandle) {
-    s.inet_seq.insert(h, INET_SEQ_GEN.fetch_add(1, Ordering::Relaxed));
+    new_seq(&mut s.rdy.seqs, h);
 }
 
 // ── Public dispatch ───────────────────────────────────────────────────────────
@@ -11732,7 +11744,7 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
             for &(sd, h) in socks.iter() {
                 let mut stack = stack_for(sd);
                 let Some(s) = stack.as_mut() else { continue };
-                seq = seq.wrapping_add(s.inet_seq.get(&h).copied().unwrap_or(0));
+                seq = seq.wrapping_add(seq_of(&s.rdy.seqs, h));
                 let u = s.socket_set.get_mut::<udp::Socket>(h);
                 readable |= u.can_recv();
                 if sd == sid { writable = u.can_send(); }
@@ -11745,7 +11757,7 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
             drop(tbls);
             let shut = sock_opts(ofd).shut;
             let mut stack = stack_for(sid);
-            // TCP and UDP carry the edge-seq (see NetStack::inet_seq) so
+            // TCP and UDP carry the edge-seq (see `Rdy::seqs`) so
             // EPOLLET works: tokio registers every TcpStream and UdpSocket
             // EPOLLIN|EPOLLOUT|EPOLLET, and a level-reported, permanently
             // writable socket made its reactor spin (sshd at 100% CPU per
@@ -11753,7 +11765,7 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
             let mut seq = None;
             let ev = if let Some(ref mut s) = *stack {
                 if sock_type == SOCK_STREAM as u8 {
-                    seq = Some(s.inet_seq.get(&socket_handle).copied().unwrap_or(0));
+                    seq = Some(seq_of(&s.rdy.seqs, socket_handle));
                     let socket = s.socket_set.get_mut::<tcp::Socket>(socket_handle);
                     let mut ev = 0;
                     if socket.can_recv() || tcp_rx_eof(socket) { ev |= POLLIN; }
@@ -11786,7 +11798,7 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
                     }
                     ev | shut_events(shut)
                 } else {
-                    seq = Some(s.inet_seq.get(&socket_handle).copied().unwrap_or(0));
+                    seq = Some(seq_of(&s.rdy.seqs, socket_handle));
                     let socket = s.socket_set.get_mut::<udp::Socket>(socket_handle);
                     let mut ev = 0;
                     if socket.can_recv() { ev |= POLLIN; }
@@ -11837,7 +11849,7 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
                 let mut stack = stack_for(sd);
                 let Some(ref mut s) = *stack else { continue };
                 any = true;
-                seq = seq.wrapping_add(s.inet_seq.get(&h).copied().unwrap_or(0));
+                seq = seq.wrapping_add(seq_of(&s.rdy.seqs, h));
                 if sd == sid && s.socket_set.get_mut::<icmp::Socket>(h).can_send() { ev |= POLLOUT; }
                 let readable = if filtered {
                     icmp_recv_filtered(s, h, 0, true, false, true, &sock_opts(ent.ofd).icmp6f).is_ok()
