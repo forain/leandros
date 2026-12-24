@@ -69,6 +69,44 @@ os.environ.pop("RUNTESTS_AUTO_HOSTFWD")  # user-pinned rule: no silent re-pick
 check("hostfwd_pinned_not_retried", not runtests.boot_and_login("aarch64", "tcg", "none", 1, 1) and sum(1 for c in calls if c[0] == "start") == 2)
 runtests.subprocess.run = _real_run
 
+# The port is there whenever a command of the run needs it, however the command came: here by a suite and a list in a file.
+def _forward(cmds):
+    for v in runtests.AUTO_HOSTFWD:
+        os.environ.pop(v, None)
+    runtests.forward_for(cmds)
+    return [os.environ.pop(v, None) for v in runtests.AUTO_HOSTFWD]
+
+
+class _Cmds(Exception):
+    pass
+
+
+def _stop(cmds):
+    raise _Cmds(cmds)
+
+
+with tempfile.TemporaryDirectory() as _d, contextlib.redirect_stdout(io.StringIO()), mock.patch.object(runtests, "forward_for", _stop), \
+        mock.patch.object(driver, "claim_run_id"), mock.patch.dict(os.environ, {"FFSESSION_OUT": _d, "RUNTESTS_SHARDS": "1"}):
+    with open(os.path.join(_d, "only.txt"), "w") as f:
+        f.write("host:podbridgetest.py\n")
+    try:
+        _asked = runtests.main(["x86_64", "fwd", "--suite", "alonenight", "--only", f.name])
+    except _Cmds as e:
+        _asked = e.args[0]
+_p = _forward(["/bin/true", "host:podbridgetest.py"])
+check("the_port_goes_by_the_commands", _asked == ["host:podbridgetest.py"] and _p[2] == "1" and f":{_p[1]}-:18081" in _p[0]
+      and _forward(["/bin/true"]) == [None] * 3)
+with mock.patch.dict(os.environ, dict(zip(runtests.AUTO_HOSTFWD, _p))), mock.patch.object(runtests, "private_images", lambda *a: None), \
+        mock.patch.object(runtests, "reap_leaked_qemu"), mock.patch.object(runtests.subprocess, "Popen", side_effect=lambda *a, env, **k: _stop(env)):
+    _envs = []
+    for own in (True, False):
+        with mock.patch.object(runtests, "self_boots", lambda c, own=own: own):
+            try:
+                runtests.host_run("host:podbridgetest.py", 5, "x86_64")
+            except _Cmds as e:
+                _envs.append([v in e.args[0] for v in runtests.AUTO_HOSTFWD])
+check("a_test_with_its_own_vm_does_not_get_the_port", _envs == [[False] * 3, [True] * 3])
+
 # The desktop stays off for tests that need the DRM card for themselves, also when the card is a fake one.
 alone = runtests.needs_the_card_alone
 check("fake_card_runs_without_the_desktop", all(alone("none", "i915.fake=2 i915.kms=1", runtests.SUITES[s]) for s in

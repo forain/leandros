@@ -223,6 +223,9 @@ def pick_hostfwd_port(salt=""):
     raise RuntimeError("no free hostfwd port")
 
 
+AUTO_HOSTFWD = ("LEANDROS_HOSTFWD", "PODBRIDGE_HOSTFWD_PORT", "RUNTESTS_AUTO_HOSTFWD")
+
+
 def set_auto_hostfwd(salt=""):
     hp = pick_hostfwd_port(salt)
     os.environ["PODBRIDGE_HOSTFWD_PORT"] = str(hp)
@@ -230,10 +233,13 @@ def set_auto_hostfwd(salt=""):
     os.environ["RUNTESTS_AUTO_HOSTFWD"] = "1"
 
 
-if any("podbridge" in a for a in sys.argv[1:]):
-    # podbridgetest publish_ext: a host port unique per run (a fixed one made concurrent runs collide).
-    if "LEANDROS_HOSTFWD" not in os.environ:
+def forward_for(cmds):
+    """podbridgetest publish_ext reaches the guest through a port of the host, which is fixed when the VM starts: one unique per
+    run (a fixed one made concurrent runs collide). By the commands themselves: a suite or a list in a file names them too."""
+    if any(c.startswith("host:podbridgetest.py") for c in cmds) and "LEANDROS_HOSTFWD" not in os.environ:
         set_auto_hostfwd()
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.environ.get("REPO", os.path.abspath(os.path.join(HERE, "../../..")))
 DRV = os.path.join(HERE, "driver.py")
@@ -1970,6 +1976,9 @@ def host_run(c, timeout, arch=None, scale=1.0):
     if arch:
         env["LEANDROS_TEST_ARCH"] = arch
     own = self_boots(c)
+    if own and env.get("RUNTESTS_AUTO_HOSTFWD"):  # the port belongs to the shared VM
+        for v in AUTO_HOSTFWD:
+            env.pop(v, None)
     priv = private_images(env, arch) if own else None
     # The test gets this file's name while the shared VM is up. driver.py start writes to it instead of starting a second VM.
     env.pop(driver.SHARED_VM_NOTE, None)
@@ -2602,7 +2611,7 @@ def run_sharded(arch, tag, cmds, k, gpu, mode, base_timeout, cmdline, keep, repe
         # a private TMPDIR on the data disk: host scripts' mkdtemp images no longer land on the (often full) tmpfs /tmp
         env = dict(os.environ, LEANDROS_RUN_ID=f"{rid}-s{j}", FFSESSION_OUT=sd, RUNTESTS_EVIDENCE_CAP=str(EV_CAP // max(1, len(bins))), TMPDIR=os.path.join(sd, "tmp"))
         if env.get("RUNTESTS_AUTO_HOSTFWD"):  # each shard picks its own port (a shared one made shards clash)
-            for k_ in ("LEANDROS_HOSTFWD", "PODBRIDGE_HOSTFWD_PORT", "RUNTESTS_AUTO_HOSTFWD"):
+            for k_ in AUTO_HOSTFWD:
                 env.pop(k_, None)
         argv = [sys.executable, os.path.join(tree, ".claude", "skills", "run-leandros", "runtests.py"), arch, tag,
                 "--timeout", str(base_timeout), "--mode", mode, "--gpu", gpu, "--repeat", str(repeat)]
@@ -3067,6 +3076,7 @@ def main(argv, _claimed=False):
         print(f"runtests: arch={arch} accel={accel} gpu={gpu} scale={scale} "
               f"timeout={timeout:.0f}s repeat={repeat} shards={shards} out={out}", flush=True)
         return run_sharded(arch, tag, cmds, shards, gpu, mode, base_timeout, cmdline, keep, repeat, out)
+    forward_for(cmds)
     if cmdline is not None:
         # A private copy (clonefile on APFS) with the requested cmdline; the
         # driver boots LEANDROS_DISK_IMAGE instead of the build's image.
