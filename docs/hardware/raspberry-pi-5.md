@@ -550,7 +550,7 @@ decode on this board). `CONFIG_RPI_HEVC=y` is set in `configs/rpi5_defconfig` (a
   | `/dev/video19` + `/dev/media2` | `rpi-hevc-dec` | **Stateless**, exposed exactly like Linux's `rpi-hevc-dec` (V4L2 request API, NC12 capture) |
   | `/dev/video20` | `rpi-hevc-dec (stateful)` | **Stateful**: HEVC on OUTPUT, NV12 on CAPTURE, the node FFmpeg's `hevc_v4l2m2m` and Firefox open |
 
-  The stateful OUTPUT `sizeimage` scales with the frame (4 to 16 MiB) and honours a larger client request; a 10-bit (Main10) stream is refused at format negotiation
+  The stateful OUTPUT `sizeimage` scales with the frame (4 to 16 MiB) and honours a larger client request; a 10-bit (Main10) stream is refused at format negotiation unless `hevc.main10=2`
   (the stateless node offers no 10-bit format unless `hevc.main10=1`), which is the signal for software fallback. A capture `TRY_FMT` returns at least the requested size.
 - **Userspace.** The aarch64 image carries FFmpeg 9.1 with the Raspberry Pi patches (the `rpi-ffmpeg9` APK from the LeandrOS APK repository provides and replaces the `ffmpeg-lib*` names, `libavcodec.so.63`; x86_64 stays on Alpine's FFmpeg). `ffmpeg -c:v hevc_v4l2m2m` (stateful) and
   `-hwaccel drm` (stateless) give frame CRCs identical to software decode across a matrix of streams (CTB 16/32/64, WPP, slices, scaling lists, QP and deblocking offsets,

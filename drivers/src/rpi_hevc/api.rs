@@ -99,7 +99,7 @@ pub enum RunError {
     /// the buffer(s) with `sizing::next_size` and run again, as Linux does.
     Exhausted { pu: bool, coeff: bool },
     Phase2Timeout(u32),
-    /// Phase (1 or 2) and its status register: a timeout, after which the decoder was reset. The job failed, the hardware is
+    /// Phase (1 or 2) and its status register: a timeout, after which the job ended late. It counts as failed, the hardware is
     /// idle and its buffers can be used again.
     TimedOut(u8, u32),
     Serror(u64),

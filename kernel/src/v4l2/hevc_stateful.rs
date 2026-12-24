@@ -1,6 +1,6 @@
 //! `rpi-hevc-dec`: the Pi 5 HEVC decoder as a Linux-style STATEFUL V4L2 decoder.
 //!
-//! /dev/video20 (the stateless node keeps Linux's /dev/video19): OUTPUT = `HEVC` (Annex-B byte stream, any chunking), CAPTURE = linear NV12, P010 for a 10-bit stream with `hevc.main10=1` (the
+//! /dev/video20 (the stateless node keeps Linux's /dev/video19): OUTPUT = `HEVC` (Annex-B byte stream, any chunking), CAPTURE = linear NV12, P010 for a 10-bit stream with `hevc.main10=2` (the
 //! decoder block writes SAND128 column layout, converted per frame). That is what FFmpeg's
 //! `hevc_v4l2m2m` and Firefox's V4L2 probe need. The protocol (header parse -> SOURCE_CHANGE,
 //! drain, dynamic resolution change, seek) lives in `m2m.rs`; here are the codec and the hardware.
@@ -165,7 +165,8 @@ fn grow(slot: &mut Option<DmaBuf>, need: usize, name: &'static str) -> bool {
 static TRACE: AtomicBool = AtomicBool::new(false);
 fn trace(msg: &str) { if TRACE.load(Ordering::Relaxed) { drivers::pci::serial_debug(msg); } }
 
-/// `hevc.main10=1`: 10-bit streams are decoded, into P010. Off by default (not tried on hardware).
+/// `hevc.main10=2`: 10-bit streams are decoded, into P010. Not with `=1` (the stateless node alone): FFmpeg's V4L2 wrapper sets no
+/// chroma pointer for P010 in one plane and crashes, where a refused stream is decoded in software.
 static MAIN10: AtomicBool = AtomicBool::new(false);
 const FOURCC_P010: u32 = u32::from_le_bytes(*b"P010");
 /// What a 10-bit stream is decoded into; an 8-bit one gives the default, NV12.
@@ -424,7 +425,7 @@ pub(super) fn init(_port: u32) {
     let off = crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "hevc.v4l2=0");
     if off { return; }
     TRACE.store(crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "hevc.trace=1"), Ordering::Relaxed);
-    MAIN10.store(crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "hevc.main10=1"), Ordering::Relaxed);
+    MAIN10.store(crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "hevc.main10=2"), Ordering::Relaxed);
     m2m::register(DEV_HEVC_SF, &HEVC);
     register_node("/dev/video20", DEV_HEVC_SF, VIDEO_MAJOR, 20);
 }

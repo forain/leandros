@@ -143,15 +143,16 @@ pub mod hw {
     use super::job::Plan;
     pub use super::api::{upload_cmds, Core, DmaBuf, PicBufs, RunError, SerrorCheck};
 
-    /// Set after a DMA overrun or a decoder timeout that `reset` did not end (the hardware may still be
+    /// Set after a DMA overrun or a decoder timeout after which the job did not end (the hardware may still be
     /// writing): every later job fails until reboot.
     static DISABLED: AtomicBool = AtomicBool::new(false);
     static REPORTED: AtomicBool = AtomicBool::new(false);
 
-    /// `hevc.reset=` on the kernel command line: 1 = reset the decoder after a timeout and go on, 2 = also take the first job
-    /// for a timeout (a test of the reset), 3 / 4 = the same for the first job still running in phase 1 / phase 2, 0 (default until the reset is proven on a board) = the decoder stays off.
+    /// `hevc.reset=` on the kernel command line: 1 = after a timeout go on once the block says that the job ended after all, 3 / 4 =
+    /// also take the first job still running in phase 1 / phase 2 for a timeout (a test), 0 (default until proven on a board) =
+    /// the decoder stays off.
     static RESET: AtomicU32 = AtomicU32::new(0);
-    /// Resets since the last picture that was decoded.
+    /// Timeouts answered so since the last picture that was decoded.
     static RESETS: AtomicU32 = AtomicU32::new(0);
 
     pub fn disabled() -> bool { DISABLED.load(Ordering::SeqCst) }
@@ -161,13 +162,15 @@ pub mod hw {
     /// wait a bounded time for the job in flight to finish: `run` holds `JOB` for both phases, so
     /// owning it means the core is idle. The wait is a counted MMIO read loop (the timer is off).
     /// False when a job never finished (the hardware may still be writing).
-    /// `reset` needs the firmware mailbox and sleeps, so a stuck job is not forced idle here;
-    /// the hook reports failure instead.
+    /// Nor can a job be ended that was given up after a timeout: false unless its status bit says that it is over.
     fn kexec_shutdown() -> bool {
         DISABLED.store(true, Ordering::SeqCst);
         let intc = INTC_VA.load(Ordering::Acquire);
         for _ in 0..4_000_000u32 {
-            if JOB.try_lock().is_some() { return true; }
+            if JOB.try_lock().is_some() {
+                let busy = STUCK.load(Ordering::Acquire);
+                return busy == 0 || (intc != 0 && rd(intc, 0) & busy == 0);
+            }
             if intc != 0 { let _ = rd(intc, 0); }
             core::hint::spin_loop();
         }
@@ -181,37 +184,25 @@ pub mod hw {
 
     fn pause_ms(ms: u64) { WQ.wait_event_timeout(|| false, ms * 1_000_000); }
 
-    /// End a job that never finished: the block has no reset register we know of, so its clock goes off and on through the
-    /// firmware. True only when that provably reset it (`sizing::reset_proven`). The caller holds `JOB`. No register is
-    /// touched while the clock is off (the access would hang the bus): the interrupt is masked and its handler gets no base.
-    fn reset(core: &Core, serror: SerrorCheck) -> bool {
-        const REGS: [u32; 6] = [RPI_PUWBASE, RPI_PUWSTRIDE, RPI_COEFFWBASE, RPI_COEFFWSTRIDE, RPI_PURBASE, RPI_OUTYBASE];
-        let hhdm = mm::phys_to_virt(0);
-        let Some(maxr) = fw_tag(hhdm, 0x0003_0004, &[FW_CLK_HEVC, 0]) else { return false };
-        let before = REGS.map(|r| core.r(r));
-        let intc = INTC_VA.swap(0, Ordering::AcqRel);
-        wr(core.intc, 0, 0);
-        let _ = rd(core.intc, 0);
-        pause_ms(1); // a handler that read the base before the swap is through
-        // Where the job was: phase 1 has work left while the first is below the second.
-        let at = [RPI_CFSTATUS, RPI_CFNUM, RPI_STATUS, RPI_STATUS2].map(|r| core.r(r));
-        let off = fw_tag(hhdm, 0x0003_8001, &[FW_CLK_HEVC, 0]).is_some();
-        let was_off = off && fw_tag(hhdm, 0x0003_0001, &[FW_CLK_HEVC, 0]).map_or(false, |s| s[1] & 1 == 0);
-        pause_ms(10);
-        let on = fw_tag(hhdm, 0x0003_8001, &[FW_CLK_HEVC, 1]).map_or(false, |s| s[1] & 1 != 0);
-        let _ = fw_tag(hhdm, 0x0003_8002, &[FW_CLK_HEVC, maxr[1], 0]);
-        if !on { serial_debug("[hevc] reset: the clock did not come back\n"); return false; } // no access any more
-        pause_ms(1);
-        let after = REGS.map(|r| core.r(r));
-        let ok = sizing::reset_proven(was_off, &before, &after) && serror().is_none();
-        serial_debug(&format!("[hevc] reset: at {:x?} clock off={} registers {:x?} -> {:x?}: {}\n", at, was_off, before, after, if ok { "done" } else { "NOT reset" }));
-        core.reset_irq();
-        INTC_VA.store(intc, Ordering::Release);
-        PENDING.store(0, Ordering::Release);
-        ok
+    /// The job of the phase with status bit `busy` ended after its timeout (`at`: the interrupt register then). Nothing can end it
+    /// from outside: Linux's driver and device tree know no reset and no power domain for this block, and switching its
+    /// firmware clock off and on only pauses it (tried on a Pi 5: every register kept its value).
+    fn ended_late(core: &Core, busy: u32, at: u32) -> bool {
+        let t0 = now_us();
+        loop {
+            let ic = rd(core.intc, 0);
+            let ended = sizing::job_ended(busy, at, ic);
+            if ended || now_us().wrapping_sub(t0) > 2_000_000 {
+                let regs = [RPI_CFSTATUS, RPI_CFNUM, RPI_STATUS, RPI_STATUS2].map(|r| core.r(r));
+                serial_debug(&format!("[hevc] timeout: interrupt register {:#x} -> {:#x} after {} us, at {:x?}: {}\n", at, ic, now_us().wrapping_sub(t0), regs,
+                    if ended { "the job ended" } else { "the job did NOT end" }));
+                return ended;
+            }
+            pause_ms(1);
+        }
     }
 
-    /// Nothing the hardware writes for this job changes any more. Cleared registers say nothing about writes that
+    /// Nothing the hardware writes for this job changes any more. The status bit says nothing about writes that
     /// were already on their way.
     fn writes_ended(b: &PicBufs) -> bool {
         let sums = || -> alloc::vec::Vec<u64> {
@@ -227,28 +218,36 @@ pub mod hw {
         let first = sums();
         pause_ms(100);
         let ok = first == sums();
-        serial_debug(if ok { "[hevc] reset: no writes afterwards\n" } else { "[hevc] reset: STILL WRITING\n" });
+        serial_debug(if ok { "[hevc] timeout: no writes afterwards\n" } else { "[hevc] timeout: STILL WRITING\n" });
         ok
     }
 
     /// The test modes 3 and 4: true for the first job that is still running shortly after its start.
-    fn cut_short(core: &Core, mode: u32, bit: u32) -> bool {
+    fn cut_short(core: &Core, mode: u32, busy: u32) -> bool {
         if RESET.load(Ordering::Relaxed) != mode { return false; }
         let t0 = now_us();
         while now_us().wrapping_sub(t0) < 20 { core::hint::spin_loop(); }
         // Finished already: the next one then.
-        if PENDING.load(Ordering::Acquire) & bit != 0 || rd(core.intc, 0) & bit != 0 { return false; }
+        if rd(core.intc, 0) & busy == 0 { return false; }
         RESET.store(1, Ordering::Relaxed);
         true
     }
 
-    /// Phase `phase` timed out with status `st`: reset the decoder, or switch it off for good.
+    /// The status bit of a job that was given up: it may still be running.
+    static STUCK: AtomicU32 = AtomicU32::new(0);
+
+    /// Phase `phase` timed out with status `st`: go on if the job ends after all, or switch the decoder off for good.
     fn timed_out(core: &Core, b: &PicBufs, phase: u8, st: u32, serror: SerrorCheck) -> RunError {
-        let off = if phase == 1 { RunError::Phase1Timeout(st) } else { RunError::Phase2Timeout(st) };
-        if RESET.load(Ordering::Relaxed) != 0 && RESETS.fetch_add(1, Ordering::Relaxed) < sizing::RESETS_MAX && reset(core, serror) && writes_ended(b) {
+        let (off, busy) = if phase == 1 { (RunError::Phase1Timeout(st), IC_ACTIVE1_STATUS) } else { (RunError::Phase2Timeout(st), IC_ACTIVE2_STATUS) };
+        let at = rd(core.intc, 0);
+        if RESET.load(Ordering::Relaxed) != 0 && RESETS.fetch_add(1, Ordering::Relaxed) < sizing::RESETS_MAX
+            && ended_late(core, busy, at) && serror().is_none() && writes_ended(b) {
+            core.reset_irq(); // its completion must not count for the next job
+            PENDING.store(0, Ordering::Release);
             // What it wrote until then must have stayed inside its buffers.
             return match check_guards(b) { Ok(()) => RunError::TimedOut(phase, st), Err(e) => e };
         }
+        STUCK.store(busy, Ordering::Release);
         disable(&format!("[hevc] phase {} timeout: decoder disabled until reboot\n", phase));
         off
     }
@@ -338,7 +337,7 @@ pub mod hw {
         }
 
         /// Run both phases for one picture. `plan.cmds` must already be in `b.cmds` (as `RpiCmd`).
-        /// After `TimedOut` the decoder was reset and is idle. After a `Phase*Timeout` the hardware may still be writing: the decoder is disabled and the
+        /// After `TimedOut` the job ended late and the decoder is idle. After a `Phase*Timeout` the hardware may still be writing: the decoder is disabled and the
         /// caller must NOT free the buffers (leak them). After `Overrun` the decoder is disabled too.
         pub fn run(&self, plan: &Plan, b: &PicBufs, serror: SerrorCheck) -> Result<(), RunError> {
             let _job = JOB.lock();
@@ -363,7 +362,7 @@ pub mod hw {
             self.arm(IC_ACTIVE1_INT);
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             self.addr(RPI_CFBASE, b.cmds.phys as u64);
-            if cut_short(self, 3, IC_ACTIVE1_INT) || !self.wait_irq(IC_ACTIVE1_INT, 2_000_000) || RESET.compare_exchange(2, 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            if cut_short(self, 3, IC_ACTIVE1_STATUS) || !self.wait_irq(IC_ACTIVE1_INT, 2_000_000) {
                 return Err(timed_out(self, b, 1, self.r(RPI_STATUS), serror));
             }
             check_guards(b)?;
@@ -399,7 +398,7 @@ pub mod hw {
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             self.arm(IC_ACTIVE2_INT);
             self.a(RPI_NUMROWS, plan.ctb_height);
-            if cut_short(self, 4, IC_ACTIVE2_INT) || !self.wait_irq(IC_ACTIVE2_INT, 2_000_000) {
+            if cut_short(self, 4, IC_ACTIVE2_STATUS) || !self.wait_irq(IC_ACTIVE2_INT, 2_000_000) {
                 return Err(timed_out(self, b, 2, self.r(RPI_STATUS2), serror));
             }
             check_guards(b)?;

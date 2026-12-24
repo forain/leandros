@@ -31,7 +31,7 @@ mod tests {
     use super::regs::*;
 
     #[test]
-    fn the_self_test_goes_on_only_after_a_reset() {
+    fn the_self_test_goes_on_only_after_a_late_end() {
         use super::sizing::test_goes_on;
         assert!(test_goes_on(0, false) && test_goes_on(1, true));
         assert!(!test_goes_on(1, false));
@@ -303,15 +303,15 @@ mod tests {
     }
 
     #[test]
-    fn reset_is_proven_by_cleared_registers_only() {
-        use super::sizing::reset_proven;
-        assert!(reset_proven(true, &[0x40, 0, 7], &[0, 0, 0]));
-        assert!(!reset_proven(false, &[0x40, 0, 7], &[0, 0, 0]), "the clock never went off");
-        assert!(!reset_proven(true, &[0x40, 0, 7], &[0x40, 0, 7]), "only paused");
-        assert!(!reset_proven(true, &[0x40, 0, 7], &[0, 0, 7]), "one register survived");
-        assert!(!reset_proven(true, &[0, 0, 0], &[0, 0, 0]), "nothing to tell by");
-        assert!(!reset_proven(true, &[1, 0], &[0]));
-        assert!(!reset_proven(true, &[1], &[0xffff_ffff]), "the block does not answer");
+    fn a_timed_out_job_ended_only_when_its_busy_bit_went_out() {
+        use super::regs::{IC_ACTIVE1_EN, IC_ACTIVE1_STATUS, IC_ACTIVE2_EN, IC_ACTIVE2_STATUS};
+        use super::sizing::job_ended;
+        let en = IC_ACTIVE1_EN | IC_ACTIVE2_EN; // what an idle block reads (0x44 on a Pi 5)
+        assert!(job_ended(IC_ACTIVE1_STATUS, en | IC_ACTIVE1_STATUS, en));
+        assert!(!job_ended(IC_ACTIVE1_STATUS, en | IC_ACTIVE1_STATUS, en | IC_ACTIVE1_STATUS), "still running");
+        assert!(!job_ended(IC_ACTIVE1_STATUS, en, en), "never seen running: nothing to tell by");
+        assert!(!job_ended(IC_ACTIVE1_STATUS, en | IC_ACTIVE2_STATUS, en), "the other phase");
+        assert!(!job_ended(IC_ACTIVE1_STATUS, en | IC_ACTIVE1_STATUS, u32::MAX), "the block does not answer");
     }
 
     #[test]

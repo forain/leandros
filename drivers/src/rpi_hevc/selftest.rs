@@ -67,8 +67,8 @@ struct Ctx<'a> {
     w: u32,
     h: u32,
     err: bool,
-    /// A job timed out and the decoder was reset (`hevc.reset`).
-    was_reset: bool,
+    /// A job timed out but ended late, and the decoder goes on (`hevc.reset`).
+    ended_late: bool,
 }
 
 fn align(x: u32, a: u32) -> u32 { (x + a - 1) / a * a }
@@ -241,7 +241,7 @@ impl<'a> Ctx<'a> {
                 Err(e) => {
                     serial_debug(&format!("[hevc] test: run failed {:?} (cmds={} slices={} poc={})\n", e, plan.cmds.len(), jslices.len(), plan.currpoc));
                     if matches!(e, RunError::Phase1Timeout(_) | RunError::Phase2Timeout(_) | RunError::Overrun(_)) { self.leak = true; }
-                    if matches!(e, RunError::TimedOut(..)) { self.was_reset = true; }
+                    if matches!(e, RunError::TimedOut(..)) { self.ended_late = true; }
                     self.err = true;
                     break;
                 }
@@ -272,12 +272,12 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// (good frames, bad ones, the decoder was reset during the clip)
+/// (good frames, bad ones, a job of the clip timed out and ended late)
 fn run_clip(core: &Core, serror: SerrorCheck, clip: &Clip) -> (usize, usize, bool) {
     let (Some(cmds), Some(pu), Some(coeff)) = (DmaBuf::alloc_named(1 << 20, DMA_LIMIT, "cmds"), DmaBuf::alloc_named(1 << 16, DMA_LIMIT, "pu"), DmaBuf::alloc_named(1 << 16, DMA_LIMIT, "coeff"))
     else { serial_debug("[hevc] test: out of DMA memory\n"); return (0, 1, false) };
     let mut c = Ctx { core, serror, frames: Vec::new(), cmds, pu, coeff, leak: false, exhausted: 0, pending: Vec::new(), pic_slot: 0, expect: expected(clip.crc),
-        out_n: 0, ok: 0, bad: 0, w: 0, h: 0, err: false, was_reset: false };
+        out_n: 0, ok: 0, bad: 0, w: 0, h: 0, err: false, ended_late: false };
     let mut seq = SEQ.lock();
     seq.reset();
     let mut scratch = alloc::vec![0u8; 65536];
@@ -298,7 +298,7 @@ fn run_clip(core: &Core, serror: SerrorCheck, clip: &Clip) -> (usize, usize, boo
     c.decode_pending(&seq);
     let _ = seq.finish();
     while let Some(o) = seq.dpb.pop_output() { if c.err { break } c.emit(o.slot as usize, o.poc); }
-    let r = (c.ok, c.bad + if c.err { 1 } else { 0 }, c.was_reset);
+    let r = (c.ok, c.bad + if c.err { 1 } else { 0 }, c.ended_late);
     serial_debug(&format!("[hevc] test clip={} {}x{} frames_ok={} bad={} out={}/{} err={} exhausted_retries={} pu={} coeff={} guard_hit={}\n", clip.name, c.w, c.h,
         c.ok, c.bad, c.out_n, c.expect.len(), c.err as u8, c.exhausted, c.pu.len, c.coeff.len, super::hw::disabled() as u8));
     if c.leak {
@@ -319,15 +319,15 @@ pub fn run(which: &str, serror: SerrorCheck) {
         serial_debug("[hevc] test: stress clips not built in\n");
         if which == "stress" { return; }
     }
-    let (mut good, mut resets) = (0, 0);
+    let (mut good, mut timeouts) = (0, 0);
     for clip in CLIPS.iter() {
         let sel = match which { "all" | "1" => !clip.stress, "stress" => clip.stress, "full" => true, n => n == clip.name };
         if !sel { continue; }
-        let (ok, bad, was_reset) = run_clip(&core, serror, clip);
+        let (ok, bad, ended_late) = run_clip(&core, serror, clip);
         if bad == 0 { good += 1; continue; }
-        if !sizing::test_goes_on(bad, was_reset) { serial_debug(&format!("[hevc] test stopped after {} (ok={} bad={})\n", clip.name, ok, bad)); return; }
-        serial_debug(&format!("[hevc] test clip={} failed with a reset, the next ones must match\n", clip.name));
-        resets += 1;
+        if !sizing::test_goes_on(bad, ended_late) { serial_debug(&format!("[hevc] test stopped after {} (ok={} bad={})\n", clip.name, ok, bad)); return; }
+        serial_debug(&format!("[hevc] test clip={} had a timeout, the next ones must match\n", clip.name));
+        timeouts += 1;
     }
-    serial_debug(&format!("[hevc] test done: {} clips match, {} failed with a reset\n", good, resets));
+    serial_debug(&format!("[hevc] test done: {} clips match, {} had a timeout\n", good, timeouts));
 }
