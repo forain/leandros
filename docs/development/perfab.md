@@ -71,7 +71,7 @@ for the comparison with Linux.
 ## File-system group (`--groups fs`, lane fsperf)
 
 `scripts/perfab/perfab.sh --groups fs [--reps N] run` runs the file-system rows on both guests against the SAME
-Linux-mkfs'd images: `mkfs.f2fs` and `mkfs.xfs` (the real /data feature set) images of 2 GiB, populated on the
+Linux-mkfs'd images: `mkfs.f2fs` and `mkfs.xfs` (the real /data feature set without parent pointers) images of 2 GiB, populated on the
 host through a loop mount by `ec2bench fsmkdata` (a depth-4 file, 2000 small files, a 10,000-entry directory,
 a 256 MiB and a 64 MiB file, a copy of the static binary to exec), built once into `$PERFAB_DIR/fs-*.img` and
 attached to both guests as two extra NVMe controllers (copies per guest). tmpfs is populated inside the guest.
@@ -85,15 +85,15 @@ file system), and on the writable file systems (f2fs, tmpfs) `create_unlink_t1/t
 `untar_sim` (2000 files of 200 B - 14 KiB in 100 directories, create/write/utimens, then rm; a synthetic
 source-tree extraction), `untar_tar` (the same static busybox extracts the same archive on both systems, `kernel/` and `servers/`
 of the checkout, then `rm -r`; `$PERFAB_DIR/src.tar` is made once and kept, delete it for a new one), `copy_rw` and `copy_file_range` (64 MiB, with the final fsync).
-xfs is read-only on LeandrOS, so it only gets the read rows. 
+xfs is read-only on LeandrOS unless the command line says otherwise, so this group only has its read rows.
 FUSE and copies on xfs are groups of their own:
 
 * `--groups fuse`: `scripts/perfab/passfs`, a small Rust FUSE server that hands every request on to a directory, runs as the same static
   binary in both guests over a tmpfs. The rows `fs_fuse/...` are the hot read rows and the write and copy rows, so their time is the kernel's
   side of FUSE plus the same server. `prepare` builds it with cargo for `<arch>-unknown-linux-musl`.
 * `--groups fsc`: `copy_rw`, `copy_file_range` and `reflink_64m` (FICLONE of a 64 MiB file and an fsync, ns per clone) on the xfs image,
-  mounted writable. The harness gives LeandrOS `xfs.rw=1` and the image's fixed UUID. As long as LeandrOS writes no file data to xfs, its
-  side of these rows is an errno and there is no score.
+  mounted writable. The harness gives LeandrOS `xfs.rw=1 xfs.rw_data=1` and the image's fixed UUID. LeandrOS shares no
+  blocks on xfs, so its side of `reflink_64m` is an errno and that row has no score.
 
 Cold rows write 3 to `/proc/sys/vm/drop_caches` first (see below); `dropcheck` is the proof row (`pass` = 1
 when the drop emptied `Cached:` and the re-read went back to the device).
@@ -146,7 +146,7 @@ rsync -a <folder>/ <pi>:<folder>/                                             # 
 PERFAB_DIR=<folder> scripts/perfab/perfab.sh --groups "micro net blk fuse" all   # on the Pi
 ```
 
-The groups `fs` and `fsc` also need the two images `fs-f2fs.img` and `fs-xfs.img` in the folder; they are made at the first `up` on a machine
+The groups `fs` and `fsc` also need the two images `fs-f2fs.img` and `fs-xfs-np.img` in the folder; they are made at the first `up` on a machine
 with `mkfs.f2fs`, `mkfs.xfs` and sudo, and are the same for every architecture but for the program in `bin/nop`, so make them on the Pi for the `exec` row.
 The aarch64 mode was written without a run on a Pi.
 
