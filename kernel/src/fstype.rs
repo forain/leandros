@@ -602,7 +602,7 @@ fn remote_flusher() -> ! {
             for sv in fscore::serve::all() {
                 if sv.info.features.has(fscore::FsFeatures::REMOTE) { let _ = sv.fs.sync_fs(false); }
             }
-            sched::oom::wb::served(1, round, before.saturating_sub(mm::pagecache::dirty_pages()));
+            sched::oom::wb::served(1, round, before.saturating_sub(mm::pagecache::dirty_pages()), false);
         }
         // Every 5 s; only dirty pages that were already dirty at the previous round (Linux writes pages older than
         // dirty_expire, not each one at once: a writeback-cache file's data waits for its close / fsync / this age).
@@ -640,7 +640,7 @@ fn local_flusher() -> ! {
             // Memory is short: write what is dirty now, before a process is ended for it.
             Some(round) => {
                 let n = masked(|| local_back().map(|sv| sv.flush_now(fscore::syncer::FLUSH_MAX_PAGES)).sum::<usize>());
-                sched::oom::wb::served(0, round, n);
+                sched::oom::wb::served(0, round, n, false);
             }
             None => masked(|| flush_local_back(&mut st, sched::monotonic_ns())),
         }
