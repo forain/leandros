@@ -9825,7 +9825,15 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         let mut o = sock_opts(e.ofd);
         o.sndbuf = (v * 2).max(SNDBUF_MIN);
         set_sock_opts(e.ofd, o);
-        if e.domain as usize == AF_UNIX { unixdg::sndbuf_set(e.ofd); }
+        // There may be room now (Linux: sk_write_space).
+        match e.state {
+            SockState::UnixConnected { conn_idx, .. } | SockState::UnixPendingAccept { conn_idx, .. } if e.sock_type != SOCK_STREAM as u8 => {
+                let is_a = !matches!(e.state, SockState::UnixConnected { is_a: false, .. });
+                if let Some(c) = UNIX_CONNS.lock().get_mut(conn_idx).filter(|c| c.in_use) { c.seq = c.seq.wrapping_add(1); }
+                sched::wake_poll_key(unix_wr_key(conn_idx, is_a));
+            }
+            _ => if e.domain as usize == AF_UNIX { unixdg::sndbuf_set(e.ofd); }
+        }
         return ok_reply();
     }
     // SO_RCVBUF, and SO_RCVBUFFORCE that may pass rmem_max: stored as SO_SNDBUF is. It bounds the window a TCP socket offers;
