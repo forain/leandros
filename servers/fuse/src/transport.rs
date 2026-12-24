@@ -32,6 +32,8 @@ pub struct Wait {
     /// Once the server has read it (RENAME: the kernel's mounts go along), the end of the process doesn't end the wait for its
     /// answer either, for 10 s. EINTR before that: the server never sees it.
     pub sent: bool,
+    /// The caller is inside `exit()`: the answer is awaited for 10 s, whether the server has read the request or not.
+    pub exit: bool,
 }
 
 /// A request that failed with `err` (`-errno`). `left`: the caller went away, but the server has the request and works on it;

@@ -26,6 +26,8 @@ mod imp {
     #[inline] pub fn has_signal() -> bool { sched::has_deliverable_signal() }
     /// The calling process is ending (`sched::signal::ending_signal_pending`).
     #[inline] pub fn fatal() -> bool { sched::signal::ending_signal_pending() }
+    /// The calling thread is inside `exit()` and has time for its closes (`sched::killunwind::in_exit`).
+    #[inline] pub fn in_exit() -> bool { sched::killunwind::in_exit() }
     #[inline] pub fn poll_prepare_until(ns: u64) { sched::block_on_poll_prepare_until(ns) }
     #[inline] pub fn poll_commit() { sched::block_on_poll_commit() }
     #[inline] pub fn poll_cancel() { sched::block_on_poll_cancel() }
@@ -113,9 +115,11 @@ mod imp {
     #[inline] pub fn realtime_ns() -> u64 { unsafe { ks::kapi_realtime_ns() } }
     #[inline] pub fn wake_poll() { unsafe { k::kapi_poll_wake() } }
     #[inline] pub fn wake_class(class: u32, index: u32) { unsafe { k::kapi_poll_wake_class(class, index) } }
-    #[inline] pub fn has_signal() -> bool { unsafe { k::kapi_has_signal() != 0 } }
+    #[inline] pub fn has_signal() -> bool { unsafe { k::kapi_has_signal() & 5 == 1 } }
     /// The calling process is ending (`sched::signal::ending_signal_pending`).
     #[inline] pub fn fatal() -> bool { unsafe { k::kapi_has_signal() & 2 != 0 } }
+    /// The calling thread is inside `exit()` and has time for its closes (`sched::killunwind::in_exit`).
+    #[inline] pub fn in_exit() -> bool { unsafe { k::kapi_has_signal() & 4 != 0 } }
     #[inline] pub fn poll_prepare_until(ns: u64) { unsafe { k::kapi_poll_prepare_until(ns) } }
     #[inline] pub fn poll_commit() { unsafe { k::kapi_poll_commit() } }
     #[inline] pub fn poll_cancel() { unsafe { k::kapi_poll_cancel() } }
@@ -193,6 +197,7 @@ mod imp {
     pub fn wake_class(_: u32, _: u32) {}
     pub fn has_signal() -> bool { false }
     pub fn fatal() -> bool { false }
+    pub fn in_exit() -> bool { false }
     pub fn poll_prepare_until(_: u64) {}
     pub fn poll_commit() { std::thread::sleep(std::time::Duration::from_micros(100)); }
     pub fn poll_cancel() {}

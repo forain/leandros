@@ -993,6 +993,8 @@ fn t_irqctx() -> T {
     // The task that waits for memory in a scope is itself the last victim: it is given up, another process is judged.
     let wrong = sched::oom::self_held_failures();
     t.check(wrong.is_empty(), &format!("oom: a victim that waits inside its own nofail scope is given up ({:?})", wrong));
+    let wrong = sched::oom::wb::next_failures();
+    t.check(wrong.is_empty(), &format!("oom: write-back goes on while it gets somewhere, before a process is ended ({:?})", wrong));
     t
 }
 

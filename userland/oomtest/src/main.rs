@@ -714,10 +714,10 @@ fn case_bounds() -> u32 {
     let (st, bad, _, secs) = supervised(|| {
         let mut bad = 0usize;
         unsafe { setgid(65534); setuid(65534); }
-        // One mapped page of 'x', followed by an unmapped hole.
+        // One mapped page of '.', followed by one that nothing can be read from. Not a hole: the allocator took it for the vectors below.
         let buf = unsafe { mmap(std::ptr::null_mut(), 8192, 3, 0x22, -1, 0) };
         if buf as isize == -1 { return (1, 0); }
-        unsafe { std::ptr::write_bytes(buf, b'.', 4096); munmap(buf.add(4096), 4096); }
+        unsafe { std::ptr::write_bytes(buf, b'.', 4096); if mprotect(buf.add(4096), 4096, 0) != 0 { return (1, 0); } }
         let mut chk = |what: &str, ok: bool, got: String| {
             if !ok { println!("bounds: FAIL {what}: {got}"); bad += 1; }
         };

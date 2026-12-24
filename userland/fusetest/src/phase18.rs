@@ -1,5 +1,6 @@
 //! Phase 18: the end of a process does not cut its closes short. The daemon answers a FLUSH after half a second and leaves
-//! the file `FLUSHED` just before; a process that ends with a file open must still be there until then.
+//! the file `FLUSHED` just before; a process that ends with a file open must still be there until then. A daemon that never
+//! answers (the file `SILENT` exists) does not keep the process. Then phase 11 again: its killed writers end in this mode, too.
 //!
 //! Run by `fusetest killunwind` only: it switches `sched.killunwind` on for itself, where a process that exits counts as killed for the waits of its threads.
 use super::*;
@@ -10,6 +11,7 @@ use super::*;
 #[cfg(target_arch = "aarch64")] const SYS_EXIT_GROUP: usize = 94;
 const M18: &[u8] = b"/tmp/fusemnt18\0";
 const FLUSHED: &[u8] = b"/tmp/fuse-flushed\0";
+const SILENT: &[u8] = b"/tmp/fuse-silent\0";
 const MODE: &[u8] = b"/proc/leandros_killunwind\0";
 
 /// A root with the file "f" (node 2). It takes every WRITE.
@@ -33,6 +35,7 @@ unsafe fn daemon16(fd: i32) -> ! {
             16 => { p32(&mut out[16..], 0, u32at(rq, 40 + 16)); blen = 8; }
             14 | 27 => { p64(&mut out[16..], 0, 1); blen = 16; }
             17 => { p32(&mut out[16..], 40, 4096); p32(&mut out[16..], 44, 255); blen = 80; }
+            25 if { let f = open(SILENT.as_ptr(), O_RDONLY, 0); if f >= 0 { close(f); } f >= 0 } => continue,
             25 => { usleep(500_000); let f = open(FLUSHED.as_ptr(), O_RDWR | O_CREAT, 0o644); if f >= 0 { close(f); } }
             18 | 28 | 29 | 38 => {}
             _ => err = -38,
@@ -60,8 +63,9 @@ unsafe fn mode_is_on() -> bool {
 }
 
 /// A process writes to the file and ends with it open: by system call `end` with status 0, or it sleeps (`end` = 0). SIGKILL
-/// after `kill_ms` (0 = none). Its wait status must be `want`, and the FLUSH must have been answered when it is gone.
-unsafe fn ends(what: &[u8], end: usize, kill_ms: u32, want: i32) -> bool {
+/// after `kill_ms` (0 = none). Its wait status must be `want`, and the FLUSH must have been answered when it is gone (`flushed`;
+/// else never).
+unsafe fn ends(what: &[u8], end: usize, kill_ms: u32, want: i32, flushed: bool) -> bool {
     unlink(FLUSHED.as_ptr());
     let p = fork();
     if p == 0 {
@@ -72,12 +76,12 @@ unsafe fn ends(what: &[u8], end: usize, kill_ms: u32, want: i32) -> bool {
     }
     if kill_ms != 0 { usleep(kill_ms * 1000); syscall2(SYS_KILL, p as usize, 9); }
     let (mut st, mut gone) = (-1i32, false);
-    for _ in 0..500 { if wait4(p, &mut st, 1, core::ptr::null_mut()) == p { gone = true; break; } usleep(10_000); }
+    for _ in 0..1500 { if wait4(p, &mut st, 1, core::ptr::null_mut()) == p { gone = true; break; } usleep(10_000); }
     let f = open(FLUSHED.as_ptr(), O_RDONLY, 0);
     if f >= 0 { close(f); }
     say(b"  "); say(what); say(b": gone="); num(gone as i64); say(b" status="); num(st as i64); say(b" flushed="); num((f >= 0) as i64); say(b"\n");
     if !gone { syscall2(SYS_KILL, p as usize, 9); }
-    gone && st == want && f >= 0
+    gone && st == want && (f >= 0) == flushed
 }
 
 pub unsafe fn phase18() {
@@ -92,12 +96,16 @@ pub unsafe fn phase18() {
     if m != 0 { say(b"  mount errno="); num(get_errno() as i64); say(b"\n"); }
     let was = mode_is_on();
     let on = set_mode(true);
-    verdict(b"exit_group_waits_for_flush", m == 0 && on && ends(b"exit_group", SYS_EXIT_GROUP, 0, 0));
-    verdict(b"sigkill_waits_for_flush", m == 0 && on && ends(b"SIGKILL", 0, 200, 9));
+    verdict(b"exit_group_waits_for_flush", m == 0 && on && ends(b"exit_group", SYS_EXIT_GROUP, 0, 0, true));
+    verdict(b"sigkill_waits_for_flush", m == 0 && on && ends(b"SIGKILL", 0, 200, 9, true));
     // The last thread is in exit() already when the signal comes: the process has ended with status 0.
-    verdict(b"sigkill_during_exit_keeps_status", m == 0 && on && ends(b"exit, then SIGKILL", SYS_EXIT, 200, 0));
-    if on { set_mode(was); }
+    verdict(b"sigkill_during_exit_keeps_status", m == 0 && on && ends(b"exit, then SIGKILL", SYS_EXIT, 200, 0, true));
+    let s = open(SILENT.as_ptr(), O_RDWR | O_CREAT, 0o644);
+    if s >= 0 { close(s); }
+    verdict(b"silent_daemon_does_not_keep_the_killed", m == 0 && on && s >= 0 && ends(b"SIGKILL, no answer", 0, 200, 9, false));
+    unlink(SILENT.as_ptr());
     unlink(FLUSHED.as_ptr());
     kill_child(dp);
     for _ in 0..40 { if umount2(M18.as_ptr(), 0) == 0 { break; } usleep(100_000); }
+    if on { phase11::phase11(); set_mode(was); }
 }

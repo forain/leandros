@@ -3547,9 +3547,9 @@ fn pcache_thread() -> ! {
     loop {
         if let Some(round) = sched::oom::wb::sleep(2, 100_000_000) {
             mm::failinj::bg_enter(sched::current_pid);
-            let n = flush_for_memory();
+            let (n, left_out) = flush_for_memory();
             mm::failinj::bg_leave();
-            sched::oom::wb::served(2, round, n);
+            sched::oom::wb::served(2, round, n, left_out);
             continue;
         }
         tick += 1;
@@ -3588,10 +3588,11 @@ fn bg_flush_all(mapped: bool, max: usize) {
 /// the others cannot be reclaimed when they are clean, either. Returns the pages written.
 ///
 /// Whoever waits for this round may hold the lock of a volume (a store to user memory under it found no page). Such a volume is
-/// left out when it is still locked 50 ms after the start of the round, and nobody waits for a round longer than a second. Left out
-/// are also volumes that take no writes: a pass over them would only report their pages as lost.
-fn flush_for_memory() -> usize {
-    let mut n = 0;
+/// left out when it is still locked 50 ms after the start of the round, and the judge gives up after two seconds without a result.
+/// Left out are also volumes that take no writes: a pass over them would only report their pages as lost. The second value: a
+/// locked volume was left out, so there may be more to write.
+fn flush_for_memory() -> (usize, bool) {
+    let (mut n, mut left_out) = (0, false);
     // One deadline for all volumes, so that many locked ones do not add up. Each is tried once in any case.
     let give_up = sched::monotonic_ns() + 50_000_000;
     for port in CP_SEQ.iter().map(|s| s.port.load(atomic::Ordering::Acquire)).filter(|&p| p != 0) {
@@ -3604,13 +3605,13 @@ fn flush_for_memory() -> usize {
                     if writable { n += fsimpl::flush_bg(port, false, 4096); }
                     break;
                 }
-                Err(()) if sched::monotonic_ns() >= give_up => break,
+                Err(()) if sched::monotonic_ns() >= give_up => { left_out = true; break; }
                 Err(()) => nap(1_000_000),
             }
         }
         sched::kthread::cond_resched();
     }
-    n
+    (n, left_out)
 }
 
 fn start_pcache_thread() {
