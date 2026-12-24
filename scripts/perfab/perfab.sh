@@ -144,14 +144,15 @@ INIT
 XFS_UUID=70666278-6673-4000-8000-000000000001   # fixed: LeandrOS writes only to volumes that its command line names
 fs_groups() { [[ " $GROUPS_ " =~ \ (fs|fsw|fsc)\  ]]; }
 do_fsimg() {  # the two Linux-mkfs'd images both guests mount (f2fs rw, xfs ro on LeandrOS): built once per ec2bench change
-    local f2="$W/fs-f2fs.img" xf="$W/fs-xfs.img" mnt
+    local f2="$W/fs-f2fs.img" xf="$W/fs-xfs-np.img" mnt
     [[ -f "$f2" && -f "$xf" && "$f2" -nt "$BIN" && "$xf" -nt "$BIN" ]] && return 0
     command -v mkfs.f2fs >/dev/null && command -v mkfs.xfs >/dev/null || die "fs group needs mkfs.f2fs and mkfs.xfs on the host"
     mnt="$(mktemp -d "$W/fsmnt.XXXXXX")"
     rm -f "$f2" "$xf"; truncate -s 2G "$f2"; truncate -s 2G "$xf"
     mkfs.f2fs -q -f -l pfbf2fs "$f2" || die "mkfs.f2fs failed"
-    # the xfs feature set of the real /data volume (tests/xfs/mkimg.sh)
-    mkfs.xfs -q -f -L pfbxfs -m uuid=$XFS_UUID,crc=1,finobt=1,rmapbt=1,reflink=1,bigtime=1,inobtcount=1,metadir=0 -i sparse=1,nrext64=1,exchange=1 -n parent=1,ftype=1 -d agcount=4 "$xf" || die "mkfs.xfs failed"
+    # the xfs feature set of the real /data volume (tests/xfs/mkimg.sh), but without parent pointers: LeandrOS mounts a volume with them
+    # read-only, and the fsc group writes (hence the image's name: an older fs-xfs.img has them)
+    mkfs.xfs -q -f -L pfbxfs -m uuid=$XFS_UUID,crc=1,finobt=1,rmapbt=1,reflink=1,bigtime=1,inobtcount=1,metadir=0 -i sparse=1,nrext64=1,exchange=1 -n parent=0,ftype=1 -d agcount=4 "$xf" || die "mkfs.xfs failed"
     # explicit fs type + our own loop device: `mount -o loop` autodetect (libblkid) sometimes fails on a fresh image and falls back to
     # probing f2fs first ("wrong fs type"), and a failed mount leaked the loop device. The device is always detached again.
     local img ty lo rc
@@ -189,7 +190,7 @@ common_args() {  # shape shared by A and L: machine, cpu, RAM, NVMe scratch, vir
           -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$sshfwd" -device "virtio-net-pci,netdev=net0$PCI"
           -device "virtio-rng-pci$PCI")
     if fs_groups; then   # same two images on both guests, as NVMe: f2fs (rw) and xfs
-        cp --reflink=auto "$W/fs-f2fs.img" "$RUN/$tag-fs-f2fs.img"; cp --reflink=auto "$W/fs-xfs.img" "$RUN/$tag-fs-xfs.img"
+        cp --reflink=auto "$W/fs-f2fs.img" "$RUN/$tag-fs-f2fs.img"; cp --reflink=auto "$W/fs-xfs-np.img" "$RUN/$tag-fs-xfs.img"
         ARGS+=(-drive "if=none,id=fsf,file=$RUN/$tag-fs-f2fs.img,format=raw,cache=none,aio=native" -device nvme,drive=fsf,serial=perfabf2
                -drive "if=none,id=fsx,file=$RUN/$tag-fs-xfs.img,format=raw,cache=none,aio=native" -device nvme,drive=fsx,serial=perfabxf)
     fi
@@ -201,7 +202,7 @@ start_l() {
     cp "$VARS" "$RUN/L-vars.fd"
     # NVMe is read-only by default in LeandrOS: nvme.rw=1 (as the EC2 images). PERFAB_L_CMDLINE adds more (e.g. nvme.msix=1).
     # The copies of the fsc group go to the xfs image, which LeandrOS mounts read-only without these words.
-    local more="${PERFAB_L_CMDLINE:-}"; [[ " $GROUPS_ " != *" fsc "* ]] || more="xfs.rw=1 xfs.rw_uuid=$XFS_UUID $more"
+    local more="${PERFAB_L_CMDLINE:-}"; [[ " $GROUPS_ " != *" fsc "* ]] || more="xfs.rw=1 xfs.rw_data=1 xfs.rw_uuid=$XFS_UUID $more"
     local conf="$RUN/limine.conf" off="$RUN/L-boot.img@@1M"
     mtype -i "$off" ::/limine.conf | sed "s|^\([ \t]*cmdline: .*\)\r\?\$|\1 nvme.rw=1 $more|" > "$conf"
     grep -q 'nvme.rw=1' "$conf" || die "could not set nvme.rw=1 in the L boot image limine.conf"
