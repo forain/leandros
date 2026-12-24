@@ -144,7 +144,8 @@ Options:
                              podsmoke host:podsmoketest.py alone (root podman run --rm alpine echo hi; skips without the alpine image)
                              podovl   host:podovltest.py alone (podman --storage-driver overlay, root and rootless: native mount, writes, commit, no leaks)
                              podovlsuite host:podovlsuitetest.py alone (podsmoke, podpause, podbridge and podpasta with overlay as podman's default storage)
-                             libfuse  host:libfusetest.py (fuse-overlayfs of the image) and host:libfusetest.py sshfs (needs the network)
+                             libfuse  host:libfusetest.py (fuse-overlayfs of the image)
+                             sshfs    host:libfusetest.py sshfs (installs sshfs from the package server: needs the network)
                              podbridge host:podbridgetest.py alone (root podman default bridge: echo, host/bridge wget, dns, 20x churn, no leaks)
                              podpause host:podpausetest.py alone (podman pause/unpause freezes and resumes a container)
                              drm      /bin/drmsmoke
@@ -1160,8 +1161,10 @@ SUITES = {
     "podovl": ["host:podovltest.py"],
     # The four podman tests with overlay as the default storage driver (needs LEANDROS_IMAGE_ARCHIVE image).
     "podovlsuite": ["host:podovlsuitetest.py"],
-    # File systems made with libfuse: fuse-overlayfs of the image, sshfs from the package server (needs the network).
-    "libfuse": ["host:libfusetest.py", "host:libfusetest.py sshfs"],
+    # File systems made with libfuse: fuse-overlayfs of the image; sshfs from the package server, a suite of its own because it needs
+    # the network.
+    "libfuse": ["host:libfusetest.py"],
+    "sshfs": ["host:libfusetest.py sshfs"],
     "memfd": ["/bin/memfdtest"],
     "memfdmemfs": ["/bin/memfdtest", "/bin/pcachetest quick", "/bin/scmtest"],  # memfd.memfs=1 (set below): memfds and their seals on memfs instead of the VMO pool
     "memfdbench": ["/bin/memfdbench"],
@@ -2947,7 +2950,7 @@ BY_HAND = {
     "dbreinstall": "needs the 60 GB disk image of a dual boot machine",
     "f2fslxmeasure": "a measurement without a verdict on speed, up to 100 minutes; run it before the default of f2fs.lxcp changes",
     "f2fslxage": "f2fslxmeasure with an hour of ageing",
-    "libfuse": "its second half installs sshfs from the package server, so it needs the network; the first, host:libfusetest.py with the image's fuse-overlayfs, is in alonenight",
+    "sshfs": "installs sshfs from the package server, so it needs the network",
 }
 # main() gives these an option that `regress` has as well, so there their commands are enough.
 SAME_BOOT = {"oomsig", "procseq", "ckbuf", "mntgrow", "vdec", "v4l2comp"}

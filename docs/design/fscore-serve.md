@@ -123,7 +123,7 @@ option `fscore=0|1` are ignored for FUSE.
 * **Measured** (`fusetest bench`, x86_64 KVM, noisy shared host, long-TTL file, daemon in a forked process): `stat`
   16.9 us -> 2.4 us per call (legacy path walker -> fscore::serve with cached dentry/attr); open+read+close 58.5 us ->
   53.7 us (bound by the daemon round trips OPEN/READ/FLUSH/RELEASE). Programs that use libfuse:
-  suite `libfuse` (`libfusetest.py`), fuse-overlayfs of the image and sshfs from the package server.
+  suites `libfuse` (fuse-overlayfs of the image) and `sshfs` (from the package server), both `libfusetest.py`.
 
 ## FUSE data path (lane fuse2, 2026-12-09)
 
