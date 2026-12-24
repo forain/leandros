@@ -19,12 +19,17 @@
  *   copy_edge      memfd pread/pwrite at every alignment/length, buffer ending at an unmapped page
  *   gfx_arg        graphics ioctls without their argument, or with one that is not mapped: EFAULT
  *                  (skipped without a graphics device)
+ *   untouched_*    small structs that a call reads or writes, in anonymous memory and in a mapped file that nobody has
+ *                  touched, across a page boundary: fcntl locks, interval and POSIX timers, mincore, setgroups,
+ *                  utimensat, execve's arrays, wait4, clone's pidfd, a signal frame, /dev/netctl
  *
  * Builds for the host too: cc uaccesstest.c
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
 #include <sys/utsname.h>
@@ -33,7 +38,11 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PG 4096
@@ -236,11 +245,202 @@ static void gfx_arg(void) {
     close(fd);
 }
 
+/* `n` bytes that nobody has touched, across a page boundary: zeros in anonymous memory, or (file) `init` in a private
+ * mapping of a file. Never unmapped, so that no later mapping gets pages with a history. */
+static int un_file;
+static void *untouched(const void *init, size_t n) {
+    size_t at = PG - (n / 2 + 7) / 8 * 8;
+    if (!un_file) {
+        char *m = mmap(NULL, 2 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        return m == MAP_FAILED ? NULL : m + at;
+    }
+    char name[] = "/tmp/uaccessXXXXXX";
+    int fd = mkstemp(name);
+    if (fd < 0) return NULL;
+    unlink(name);
+    char *m = MAP_FAILED;
+    if (ftruncate(fd, 2 * PG) == 0 && (!init || pwrite(fd, init, n, at) == (ssize_t)n))
+        m = mmap(NULL, 2 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    close(fd);
+    return m == MAP_FAILED ? NULL : m + at;
+}
+static void un_check(const char *what, int ok, long r) {
+    char name[64], why[64];
+    snprintf(name, sizeof name, "untouched_%s_%s", un_file ? "file" : "anon", what);
+    snprintf(why, sizeof why, "returned %ld errno %d", r, errno);
+    result(name, ok, ok ? NULL : why);
+}
+/* A call that answers 0; `also`: what else has to be true then. */
+#define UN0(what, call, also) do { errno = 0; long r_ = (call); un_check(what, r_ == 0 && (also), r_); } while (0)
+
+static void un_locks(void) {
+    static const struct { const char *what; int cmd; } c[] = {
+        { "getlk", F_GETLK }, { "setlk", F_SETLK }, { "setlkw", F_SETLKW },
+        { "ofd_getlk", F_OFD_GETLK }, { "ofd_setlk", F_OFD_SETLK }, { "ofd_setlkw", F_OFD_SETLKW },
+    };
+    struct flock l = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 3, .l_len = 4 };
+    for (unsigned i = 0; i < sizeof c / sizeof c[0]; i++) {
+        /* A file each: the two families of locks conflict with each other. */
+        char name[] = "/tmp/uaccessXXXXXX";
+        int fd = mkstemp(name);
+        unlink(name);
+        struct flock *p = untouched(&l, sizeof l);
+        int get = c[i].cmd == F_GETLK || c[i].cmd == F_OFD_GETLK;
+        UN0(c[i].what, syscall(SYS_fcntl, fd, c[i].cmd, p), !get || p->l_type == F_UNLCK);
+        close(fd);
+    }
+}
+
+static void un_timers(void) {
+    struct itimerval on = { { 0, 0 }, { 1000, 0 } }, off = { { 0, 0 }, { 0, 0 } };
+    struct itimerval *p = untouched(&on, sizeof on);
+    UN0("setitimer", syscall(SYS_setitimer, ITIMER_REAL, p, NULL), 1);
+    setitimer(ITIMER_REAL, &on, NULL);
+    p = untouched(NULL, sizeof *p);
+    UN0("getitimer", syscall(SYS_getitimer, ITIMER_REAL, p), p->it_value.tv_sec > 900);
+    p = untouched(NULL, sizeof *p);
+    UN0("setitimer_old", syscall(SYS_setitimer, ITIMER_REAL, &off, p), p->it_value.tv_sec > 900);
+
+    /* Zeros ask for signal 0, which is EINVAL. */
+    struct sigevent ev;
+    memset(&ev, 0, sizeof ev);
+    ev.sigev_notify = SIGEV_NONE;
+    int id = -1;
+    void *e = untouched(&ev, sizeof ev);
+    errno = 0;
+    long r = syscall(SYS_timer_create, CLOCK_MONOTONIC, e, &id);
+    un_check("timer_create_event", un_file ? r == 0 : r == -1 && errno == EINVAL, r);
+    if (r == 0) syscall(SYS_timer_delete, id);
+    int *ip = untouched(NULL, sizeof *ip);
+    UN0("timer_create_id", syscall(SYS_timer_create, CLOCK_MONOTONIC, &ev, ip), 1);
+    id = *ip;
+    struct itimerspec s = { { 0, 0 }, { 1000, 0 } };
+    struct itimerspec *q = untouched(&s, sizeof s);
+    UN0("timer_settime", syscall(SYS_timer_settime, id, 0, q, NULL), 1);
+    syscall(SYS_timer_settime, id, 0, &s, NULL);
+    q = untouched(NULL, sizeof *q);
+    UN0("timer_gettime", syscall(SYS_timer_gettime, id, q), q->it_value.tv_sec > 900);
+    q = untouched(NULL, sizeof *q);
+    UN0("timer_settime_old", syscall(SYS_timer_settime, id, 0, &s, q), q->it_value.tv_sec > 900);
+    syscall(SYS_timer_delete, id);
+}
+
+static void un_mincore(void) {
+    char *m = mmap(NULL, 16 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    for (int i = 0; i < 16; i++) m[i * PG] = 1;
+    unsigned char *v = untouched(NULL, 16);
+    UN0("mincore", syscall(SYS_mincore, m, 16 * PG, v), (v[0] & 1) && (v[15] & 1));
+    /* A hole: ENOMEM, and what lies before it is stored. */
+    munmap(m + 12 * PG, PG);
+    v = untouched(NULL, 16);
+    errno = 0;
+    long r = syscall(SYS_mincore, m, 16 * PG, v);
+    un_check("mincore_hole", r == -1 && errno == ENOMEM && (v[0] & 1) && (v[11] & 1) && v[12] == 0, r);
+    munmap(m, 16 * PG);
+}
+
+static void un_files(void) {
+    char name[] = "/tmp/uaccessXXXXXX";
+    int fd = mkstemp(name);
+    struct timespec t[2] = { { 1000, 0 }, { 2000, 0 } };
+    void *p = untouched(t, sizeof t);
+    struct stat st;
+    UN0("utimensat", syscall(SYS_utimensat, AT_FDCWD, name, p, 0), stat(name, &st) == 0 && st.st_mtime == (un_file ? 2000 : 0));
+#ifdef SYS_utimes
+    struct timeval u[2] = { { 1000, 0 }, { 3000, 0 } };
+    p = untouched(u, sizeof u);
+    UN0("utimes", syscall(SYS_utimes, name, p), stat(name, &st) == 0 && st.st_mtime == (un_file ? 3000 : 0));
+#endif
+    unlink(name);
+    close(fd);
+}
+
+static volatile sig_atomic_t un_got;
+static void un_handler(int s) { un_got = s; }
+
+static void un_tasks(void) {
+    /* wait4's status, and a child's exit code through it. */
+    pid_t c = fork();
+    if (c == 0) _exit(7);
+    int *st = untouched(NULL, sizeof *st);
+    long r = syscall(SYS_wait4, c, st, 0, NULL);
+    un_check("wait4", r == c && WIFEXITED(*st) && WEXITSTATUS(*st) == 7, r);
+
+    /* clone(CLONE_PIDFD): the parent's word. */
+    int *pf = untouched(NULL, sizeof *pf);
+    r = syscall(SYS_clone, 0x1000 | SIGCHLD, 0, pf, 0, 0);
+    if (r == 0) _exit(0);
+    un_check("clone_pidfd", r > 0 && *pf > 2 && fcntl(*pf, F_GETFD) >= 0, r);
+    if (r > 0) { waitpid(r, NULL, 0); close(*pf); }
+
+    /* setgroups needs the right to; in the child, whose groups nobody needs. */
+    c = fork();
+    if (c == 0) {
+        gid_t g[4] = { 0, 0, 0, 0 };
+        gid_t *p = untouched(g, sizeof g);
+        _exit(syscall(SYS_setgroups, 4, p) == 0 ? 0 : errno);
+    }
+    int s = 0;
+    waitpid(c, &s, 0);
+    if (WIFEXITED(s) && WEXITSTATUS(s) == EPERM) printf("untouched_setgroups: SKIP - not permitted\n");
+    else { errno = WEXITSTATUS(s); un_check("setgroups", s == 0, s); }
+
+    /* execve's argument array; zeros are an empty one. */
+    c = fork();
+    if (c == 0) {
+        static char a0[] = "uaccesstest", a1[] = "nothing";
+        char *a[] = { a0, a1, NULL };
+        char *env[] = { NULL };
+        syscall(SYS_execve, "/proc/self/exe", untouched(a, sizeof a), env);
+        _exit(errno);
+    }
+    waitpid(c, &s, 0);
+    errno = WEXITSTATUS(s);
+    un_check("execve_argv", WIFEXITED(s) && WEXITSTATUS(s) == (un_file ? 42 : 43), s);
+
+    /* A signal whose frame lies on a stack that nobody has touched. */
+    size_t n = 64 * 1024;
+    char *m = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    stack_t ss = { .ss_sp = m, .ss_size = n }, old;
+    struct sigaction sa = { .sa_handler = un_handler, .sa_flags = SA_ONSTACK };
+    un_got = 0;
+    sigaltstack(&ss, &old);
+    sigaction(SIGUSR1, &sa, NULL);
+    raise(SIGUSR1);
+    un_check("signal_stack", un_got == SIGUSR1, un_got);
+    signal(SIGUSR1, SIG_DFL);
+    sigaltstack(&old, NULL);
+}
+
+/* NETCTL_GET_VERSION reads the size of the struct and writes the struct. Zeros are a wrong size: EINVAL. */
+static void un_netctl(void) {
+    int fd = open("/dev/netctl", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { printf("untouched_netctl: SKIP - no /dev/netctl\n"); return; }
+    uint32_t v[8] = { sizeof v };
+    uint32_t *p = untouched(v, sizeof v);
+    errno = 0;
+    long r = ioctl(fd, 2ul << 30 | sizeof v << 16 | 'N' << 8, p);
+    un_check("netctl", un_file ? r == 0 && p[1] != 0 : r == -1 && errno == EINVAL, r);
+    int *n = untouched(NULL, sizeof *n);
+    UN0("netctl_fionread", ioctl(fd, FIONREAD, n), 1);
+    close(fd);
+}
+
+static void untouched_cases(void) {
+    for (un_file = 0; un_file < 2; un_file++) {
+        if (!untouched(NULL, 8)) { result("untouched_map", 0, "mmap"); return; }
+        un_locks(); un_timers(); un_mincore(); un_files(); un_tasks(); un_netctl();
+    }
+}
+
 int main(int argc, char **argv) {
+    /* The program that untouched_*_execve_argv starts. */
+    if (argc == 2 && strcmp(argv[1], "nothing") == 0) return 42;
+    if (argc == 0 || !argv[0] || !argv[0][0]) return 43;
     int only_console = argc > 1 && strcmp(argv[1], "console") == 0;
     console_read("console_read", b_console);
     console_read("console_read_data", d_console);
-    if (!only_console) { pipe_cases(); file_read(); sock_read(); pty_read(); anon_read(); copy_edge(); gfx_arg(); }
+    if (!only_console) { pipe_cases(); file_read(); sock_read(); pty_read(); anon_read(); copy_edge(); gfx_arg(); untouched_cases(); }
     printf("uaccesstest: %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;
 }
