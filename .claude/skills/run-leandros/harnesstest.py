@@ -575,6 +575,43 @@ check("mnt_modules_are_listed_or_have_an_alias", _mnt_ok(_M, "", "fs xfs xfs\nfs
       and not _mnt_ok(_M, "", "fs ext2 ext4\n"))
 check("mnt_an_unknown_type_is_not_listed", not _mnt_ok(_Y, "xfs ext2 nosuchfs"))
 
+# No suite is run by nobody: it is in regress, in alonenight, or in one of the tables KCFG and BY_HAND, which say why not.
+def _nowhere():
+    own = runtests.own_boot()
+    return [s for s in runtests.SUITES if not runtests.where(s, own)]
+
+
+def _with(suites, table=None):
+    """What _nowhere() says with these suites (and entries of BY_HAND) as well."""
+    runtests.SUITES.update(suites)
+    runtests.BY_HAND.update(table or {})
+    try:
+        return _nowhere()
+    finally:
+        for s in suites:
+            del runtests.SUITES[s]
+        for s in table or {}:
+            del runtests.BY_HAND[s]
+
+
+_left = _nowhere()
+check("every_suite_is_run_or_says_why_not" + ("" if not _left else ": " + " ".join(_left)), not _left)
+check("a_new_suite_in_no_list_is_noticed", _with({"new1": ["/bin/newtest"], "new2": ["/bin/newtest", "/bin/memtest"], "new3": ["/bin/memtest"]}) == _left + ["new1", "new2"]
+      and _with({"new1": ["/bin/newtest"]}, {"new1": "a reason"}) == _left)
+_own = runtests.own_boot()
+check("suites_with_boot_options_are_known", {"aio", "memcg", "tmplazy", "oomfail", "straysweep", "vrr", "sysfs", "el2boot", "oomtest", "kvmvhe", "uvc"} <= _own
+      and not {"regress", "mnt", "mountopt", "vt"} & _own)
+_std = set(runtests.SUITES["regress"]) | set(runtests.ALONENIGHT)
+_bad = [s for s in runtests.KCFG if "host:suitetest.py " + s in _std or set(runtests.SUITES[s]) & _std]
+check("no_list_of_the_standard_kernel_has_a_suite_for_another" + ("" if not _bad else ": " + " ".join(_bad)), not _bad)
+check("the_other_kernels_have_a_config", all(os.path.exists(os.path.join(HERE, f"../../../configs/{k}.config")) for k in runtests.KCFG.values()))
+_told = set(runtests.KCFG) | set(runtests.BY_HAND) | {c.split()[1] for c in _std if c.startswith("host:suitetest.py ")}
+check("the_tables_name_suites_that_exist", _told <= set(runtests.SUITES) and not set(runtests.KCFG) & set(runtests.BY_HAND) and all(runtests.BY_HAND.values()))
+_dup = [c[:60] for l in (runtests.SUITES["regress"], runtests.ALONENIGHT) for c in set(l) if l.count(c) > 1]
+check("no_command_is_in_regress_or_alonenight_twice", not _dup)
+# A program that only prints its usage without arguments (exit status 2) is no test.
+check("fpostest_has_a_directory", not [s for s, l in runtests.SUITES.items() if any(re.search(r"/bin/fpostest\s*($|[;&|])", c) for c in l)])
+
 # None of this may touch the files of a VM the caller has running.
 if caller:
     check("the_callers_vm_keeps_its_qmp_socket", os.path.exists(f"/tmp/leandros-{caller}-qmp-sockpath") == had_qmp)

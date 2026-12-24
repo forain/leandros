@@ -61,6 +61,7 @@ Options:
                              fastbuildfull host:fastbuildtest.py --full (the same with every program and the root image; build machines only)
                              stepaudit host:stepaudittest.py (Linux build machines: every build step under strace reads only what it declared as input)
                              regress2  second run beside regress: host:suitetest.py <suite> for the suites with a cmdline, RAM or devices of their own, timing suites
+                             (runtests.py --where says for every suite which run has it: regress, alonenight, one with other kernel settings, or nobody's and why)
                              harness   host:harnesstest.py (line-buffering, auto -D on host tracing, quoted-command survival)
                              nvmeebs  host:nvmeebstest.py alone (Amazon EBS NVMe quirks via nvme.quirks=amzn: by-id links, writable root, 300 s stall cap)
                              stdev    host:stdevtest.py alone (two cloned f2fs mounts: distinct st_dev, cp -a works)
@@ -606,8 +607,15 @@ ALONENEW = [
                 "host:v6injecttest.py",
 ]
 
-# Slow (100-950 s each; ~3150 s together without udiskstest): own suite for a nightly run, not in regress (lane alonesuites).
-ALONENIGHT = [
+OVLLOOP = ("( while [ ! -e /tmp/.ovlstop ]; do sync; sleep 0.2; done ) & bad=0; i=0; while [ $i -lt 8 ]; do i=$((i+1)); "
+           "/bin/ovltest > /tmp/.ovlout 2>&1 || { bad=$((bad+1)); grep 'FAIL\\|work_clean:' /tmp/.ovlout; }; done; "
+           "touch /tmp/.ovlstop; wait; rm -f /tmp/.ovlstop /tmp/.ovlout; echo \"ovlloop: $bad of $i passes failed\"; [ $bad = 0 ]")
+# (each < 60 s on aarch64 TCG)
+OVLLOOPS = [": pass set %d; " % i + OVLLOOP for i in range(5)]
+
+# Not in regress, for a nightly run: what is slow, and at the end (NIGHT_FIRST) what is fast but has no recorded pass on both
+# architectures yet.
+NIGHT_SLOW = [
                 "host:autologintest.py",
                 "host:f2fscrashtest.py",
                 "host:f2fscrashtest.py --loop --iters 2",  # fsync of a loop device reaches its file
@@ -622,19 +630,41 @@ ALONENIGHT = [
                 "host:pagecache-crashtest.py",
                 "host:udiskstest.py",  # two boots, not timed yet: limit 30 min
                 "host:xfsrecov.py",
-]
-
-# Failed in parallel runs (rootstrict read the console of the caller's guest too). Fixed; it moves to ALONENIGHT (up to 1 h)
-# after a parallel run has shown it.
-ALONEFLAKY = [
-                "host:rootstricttest.py",
+                "host:rootstricttest.py",  # up to 1 h
+                "host:podbridgetest.py",  # 300-600 s
+                "host:podovltest.py",
+                "host:podpastatest.py",
+                "host:podpausetest.py",
+                *OVLLOOPS,  # 5 x 55 s
+                "/bin/f2fstest stress /home 60 8",
+                "/bin/killmt 2000 cgroup",
+                "host:f2fscrashtest.py --beside --iters 4",
+                "host:f2fscrashtest.py --linux --iters 6",
+                "host:f2fscrashtest.py --linux --iters 4 --mkfs lxext",
+                "host:f2fscrashtest.py --linux --iters 4 --mkfs lx2g",
+                "host:f2fscrashtest.py --linux --iters 4 --mkfs lxdir",
+                "host:f2fsdamagetest.py",
+                "host:f2fsfulltest.py --large",
+                "host:f2fsnesttest.py",
+                "host:f2fsumlazytest.py",
+                *[f"host:f2fsownertest.py --{x}" for x in ("healthy", "ro", "refuse", "repair", "crash")],
+                "host:pagecache-crashtest.py --failinj 2",
+                "host:pagecache-crashtest.py --failinj 3",
+                "host:sshsmoke.py --full",
+                "host:inloadtest.py",
+                "host:wifimodtest.py",  # these three build a kernel of their own
+                "host:mt7921simtest.py",
+                "host:nvmodtest.py",
+                "host:fastbuildtest.py --full",
+                "host:stepaudittest.py",
+                "host:usbunplugtest.py many",
 ]
 
 # The second run beside regress: suites that need a kernel command line, RAM or devices of their own (regress has one VM
 # with one command line), timing suites, and programs that were in no suite. Not here: taskmax, whose guest has 16 GB.
+MNT_CHECK = "grep -q tmpfs /proc/filesystems && grep -q xfs /proc/filesystems && grep -q nodev /proc/filesystems && grep -qw ext2 /proc/filesystems && ! grep -qw nosuchfs /proc/filesystems"
+SHARES = ("offsets", "pipes", "ptys", "ports", "epoll", "locks", "socks", "tmpfs")
 REGRESS2 = [
-                "/bin/ptytest",
-                "/bin/permtest",
                 "/bin/uptrtest",
                 "/bin/idletest",
                 "/bin/racetest",
@@ -657,6 +687,36 @@ REGRESS2 = [
                 "host:suitetest.py x86exit --cmdline x86.sysret=0",
                 "host:suitetest.py wakelat",
                 "host:suitetest.py starve",
+]
+
+# Fast, but without a recorded pass on both architectures: a merge must not be what finds their faults. One that has passed on
+# both moves to regress (FULL_OWN, FULL_GUEST or FULL_HOST).
+NIGHT_FIRST = [
+                *[f"host:suitetest.py {x}" for x in (
+                    "aio", "cpuidlepoll", "cpuidleteo", "el2boot", "farun", "fuseoom", "keysel", "memfdmemfs", "memfsall", "oomfail",
+                    "oomfloor", "oomtables", "smbus", "tasktabinj", "tmplazy", "uvc")],
+                "/bin/cgtest cpu", "/bin/exectest ptrace off", "/bin/i801test", "/bin/inotifytest force", "/bin/mmapfixrace brk",
+                "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug",
+                "/bin/pthreadtest killunwind", "/bin/fusetest killunwind", "cat /proc/leandros_killunwind",
+                FFREQ_CHECK, SVC_CHECK, E2FS_CHECK, SYSTREE_CHECK,
+                "host:batlowtest.py", "host:f2fsmagtest.py", "host:hdmiaudtest.py", "host:s3gstest.py", "host:serialxfertest.py",
+                "host:virglsessiontest.py coreutils",
+]
+
+# Part of regress. FULL_OWN: suites that need boot options, RAM or devices of their own, each in its own VM.
+FULL_OWN = [f"host:suitetest.py {x}" for x in (
+    "drm", "memcg", "oomkfail", "oomkheap", "oomklog", "oomknofail", "oomkscatter", "oomkslow", "pidwrap", "sleepclocks", "socknomem", "sysfs")]
+FULL_GUEST = [
+                "/bin/ptytest", "/usr/libexec/leandros-sysbus seat-test", SYSBUS_CHECK, COSMICAPK_CHECK, MNT_CHECK, "/bin/mountopt",
+                "/bin/mnttest nsrun", "/bin/landlocktest", "/bin/sigtest faultvma", "/bin/scmtest udpmax",
+                "/bin/epolltest costbench", "/bin/epolltest pollbench", "/bin/pthreadtest churn 500", "/bin/pthreadtest killwait",
+                "/bin/syscalltest --sysret-edge", "/bin/syscalltest --null-bench 200000 5", "/bin/smpwaketest", "/bin/kexectest", "/bin/suspendtest",
+                *[f"/bin/oomtest shares {x}" for x in SHARES],
+                "/bin/sh /usr/bin/dbus-run-session -- /bin/nmtest --spawn", "/bin/sh /usr/bin/dbus-run-session -- /bin/nmtest --spawn --ro",
+]
+FULL_HOST = [
+                "host:oldgreetdtest.py", "host:ttyhanguptest.py", "host:blkeventtest.py", "host:usbisochtest.py", "host:nmrealtest.py",
+                "host:netflaptest.py",
 ]
 
 # An overlay workdir whose directory got a recycled inode number (lane ovlwork): the `work` directory the mount makes
@@ -683,9 +743,8 @@ OVLMODE = ("find() { /bin/busybox.static find \"$@\"; }; diff() { /bin/busybox.s
            "diff $B/P.txt $B/M.txt || bad=$((bad+1)); "
            "v=\"$(stat -c %a $B/M/f022) $(stat -c %a $B/M/low/d077) $(stat -c %a $B/M/a/f077) $(stat -c %a $B/M/b/f077)\"; [ \"$v\" = '644 700 660 664' ] || { echo \"modes: $v\"; bad=$((bad+1)); }; "
            "echo \"ovlmode: $B: $n lines, bad=$bad\"; umount $B/M || bad=$((bad+1)); rm -rf $B; done; [ $bad = 0 ]")
-OVLLOOP = ("( while [ ! -e /tmp/.ovlstop ]; do sync; sleep 0.2; done ) & bad=0; i=0; while [ $i -lt 8 ]; do i=$((i+1)); "
-           "/bin/ovltest > /tmp/.ovlout 2>&1 || { bad=$((bad+1)); grep 'FAIL\\|work_clean:' /tmp/.ovlout; }; done; "
-           "touch /tmp/.ovlstop; wait; rm -f /tmp/.ovlstop /tmp/.ovlout; echo \"ovlloop: $bad of $i passes failed\"; [ $bad = 0 ]")
+
+ALONENIGHT = NIGHT_SLOW + REGRESS2 + NIGHT_FIRST + [OVLMODE]
 
 SUITES = {
     "regress2": REGRESS2,
@@ -694,9 +753,8 @@ SUITES = {
     "gpuq": ["/bin/gpuqtest"],
     "venustest": ["/bin/venustest"],
     "alonefast": ALONENEW,  # = the alonesuites commands inside regress
-    "alonenew": ALONENEW + ALONENIGHT + ALONEFLAKY,
+    "alonenew": ALONENEW + NIGHT_SLOW,
     "alonenight": ALONENIGHT,
-    "aloneflaky": ALONEFLAKY,  # the commands regress gained in lane alonesuites, as a suite of their own (per-arch triage)
     "ffreq": [FFREQ_CHECK],
     "svc": [SVC_CHECK],
     "sysbus": [SYSBUS_CHECK],
@@ -765,7 +823,7 @@ SUITES = {
     "mountkill": ["/bin/f2fstest mountkill /home"],
     # lane fsquick: 8 processes open/close/stat/create/unlink on f2fs /home for 60 s, watchdog on a hang.
     "f2fsstress": ["/bin/f2fstest stress /home 60 8"],
-    "regress": ["/bin/vttest", "host:failevidtest.py", "host:oomsplittest.py", "host:speedcontroltest.py", "host:cosmiccachetest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/scmtest bind", "/bin/scmtest cred", "/bin/fusetest",
+    "regress": ["/bin/vttest early", "/bin/vttest", *FULL_GUEST, *FULL_HOST, *FULL_OWN, "host:failevidtest.py", "host:oomsplittest.py", "host:speedcontroltest.py", "host:cosmiccachetest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/scmtest bind", "/bin/scmtest cred", "/bin/fusetest",
                 "/bin/polltest", "/bin/fdmaxtest", "/bin/mqtest", "/bin/sysvtest", "/bin/pipebw", "/bin/forktest", "/bin/shmtest", "/bin/exectest", "/bin/exectest outdir", "/bin/exectest mvmount", "/bin/execdev", "/bin/memfdtest", "/bin/conmontest", "/bin/exitracetest", "/bin/pthreadtest", "/bin/futextest", "/bin/mmapfixrace", "/bin/tlbreuse 15",
                 "/bin/epolltest", "/bin/wakepolltest", "/bin/strtest", "/bin/floattest", "/bin/uinputtest", RAWLINE_CHECK, SYSFS_CHECK, "/bin/mnttest sysfsbind",
                 # Unlinked file held only by a mapping is reclaimed (lane f2fsfu).
@@ -1065,7 +1123,7 @@ SUITES = {
     "procdirfd": ["/bin/procdirfdtest"],
     "pidnszap": ["/bin/nstest --zaptmo"],
     "pidnszaphost": ["host:pidnszaptest.py"],
-    "mnt": ["/bin/mnttest", "grep -q tmpfs /proc/filesystems && grep -q xfs /proc/filesystems && grep -q nodev /proc/filesystems && grep -qw ext2 /proc/filesystems && ! grep -qw nosuchfs /proc/filesystems"],
+    "mnt": ["/bin/mnttest", MNT_CHECK],
     # mount(8): fstab options, mount -a, /sbin/mount.<type>, exit codes; per-mount flags shown and in force. Not run yet.
     "mountopt": ["/bin/mountopt"],
     # FUSE on fscore::serve (lane fuse1): hello daemon + the counting/hostile daemon.
@@ -1074,13 +1132,13 @@ SUITES = {
     # tmpfs on fscore (lane memfs): generic cases always, the memfs-only ones unless the kernel runs tmpfs.memfs=0 (memfs is the default; --cmdline tmpfs.memfs=0 exercises the pool path).
     "memfs": ["/bin/memfstest"],
     # Everything tmpfs on memfs: memfds and the built-in /tmp, /dev/shm and /run too (own boot: memfd.memfs=1 tmpfs.builtin=all, set below).
-    "memfsall": ["/bin/memfstest", "/bin/memfdtest", "/bin/shmtest", "/bin/scmtest", "/bin/fpostest", "/bin/mnttest"],
+    "memfsall": ["/bin/memfstest", "/bin/memfdtest", "/bin/shmtest", "/bin/scmtest", "mkdir -p /tmp/fpos && /bin/fpostest /tmp/fpos", "/bin/mnttest"],
     "nsrun": ["/bin/mnttest nsrun"],
     "ovl": ["/bin/ovltest", OVLREUSE],
     "ovlreuse": [OVLREUSE],
     "ovlmode": [OVLMODE],
     # 5 x 8 ovltest passes (each < 60 s on aarch64 TCG) while a sibling keeps committing checkpoints (f2fs recycles inode numbers only then).
-    "ovlloop": [": pass set %d; " % i + OVLLOOP for i in range(5)],
+    "ovlloop": OVLLOOPS,
     "ovlmknod": ["/bin/ovlmknodtest"],
     "bpf": ["/bin/bpftest"],
     "idmap": ["/bin/idmaptest"],
@@ -1562,6 +1620,9 @@ HOST_TIMEOUTS["ext4modtest.py"] = 7200
 HOST_TIMEOUTS["hostcratetest.py"] = 1800
 HOST_TIMEOUTS["hostunittest.py"] = 900  # compiles the *-tests crates; 150 to 230 s on an idle machine
 HOST_TIMEOUTS["suitetest.py"] = 1800
+HOST_TIMEOUTS["nvmodtest.py"] = 1800  # builds a kernel
+HOST_TIMEOUTS["hdmiaudtest.py"] = 900  # compiles
+HOST_TIMEOUTS["f2fsmagtest.py"] = 900
 HOST_TIMEOUTS["s3guesttest.py"] = 900
 HOST_TIMEOUTS["batlowtest.py"] = 2100  # own line: the table above conflicts in every merge
 
@@ -2665,21 +2726,75 @@ def needs_the_card_alone(gpu, cmdline, cmds):
     return bool(has_card) and any(CARD_ALONE.search(c) for c in cmds)
 
 
-def not_in_full_run():
-    """{command: [suites]}: what no `regress` and no nightly run contains, so only somebody who names the suite runs it."""
-    full = set(SUITES["regress"]) | set(ALONENIGHT)
-    out = {}
-    for name, cmds in SUITES.items():
-        for c in cmds:
-            if c not in full:
-                out.setdefault(c, []).append(name)
-    return out
+# Where every suite is run. One whose commands are all in `regress` or in `alonenight` needs no word here; harnesstest.py fails for a
+# suite that is in neither and has no entry in one of the two tables below. A suite that main() gives boot options, RAM or devices
+# counts only as "host:suitetest.py <suite>": its commands say nothing on another boot.
+#
+# Suites for a kernel with other settings (configs/<name>.config; `fleet run --kcfg <name>`): on the standard kernel they can only
+# fail, so neither list may have them. They need a nightly run of their own.
+KCFG = {
+    "kvmgate": "kvm", "kvm": "kvm", "kvmv2": "kvm", "kvmmte": "kvm", "kvmvhe": "kvm", "kvmx86": "kvm",
+    "kvmqemu": "kvm", "kvmqemuv2": "kvm", "kvmqemumig": "kvm", "kvmqemux86": "kvm",
+    "nfs": "nfs",
+    "usbfs": "usbfsmod",
+}
+_GL = "needs a QEMU with a host GPU (virgl or Venus)"
+_SPEED = "a speed test without a verdict: run it with `fleet perf`"
+_PLAIN = "also in plain memtest, which is in regress"
+BY_HAND = {
+    **dict.fromkeys(("gpuq", "venustest", "venusleak", "vkwlload", "straysweep", "memguard", "guiwalk", "virgl", "audio-session", "ffaudio",
+                     "video", "clickmove", "ccterm", "bttest", "udevhot", "gpuev", "gpuevneg", "minimize", "notifpanel", "flathub",
+                     "storeclick"), _GL),
+    **dict.fromkeys(("fposbench", "kallocab", "openbench", "procbench", "sockbench", "tablebench", "wrbench"), _SPEED),
+    **dict.fromkeys(("execsync", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
+    "taskmax": "needs a guest of 16 GB; run it after a change to the task tables",
+    "forkscale": "needs a guest of 16 GB; run it after a change to the task tables",
+    "deadtimer": "host:deadtimertest.py in regress boots it",
+    "s3guest": "host:s3guesttest.py in regress boots it",
+    "pidnszap": "host:pidnszaptest.py in regress boots it",
+    "harness": "part of host:hostunittest.py, which is in regress",
+    "oomkfrag": "the worker is often killed before it is done; no verdict to rely on",
+    "oomkfragrep": "ten times oomkfrag",
+    "oomkfailkill": "a search for sites without an error path, not a gate",
+    "vmnethealth": "a Mac with socket_vmnet; while it runs no other guest there has a network",
+    "kexecel2": "needs a build with BUILD_KVM_SIBLING=1",
+    "kexecblk": "needs a build with VIRTIO_BLK=m (scripts/kmod/kexecblktest.sh)",
+    "instsetup": "a whole installation, 25 minutes and more; has not passed on the farm's machines",
+    "dbreinstall": "needs the 60 GB disk image of a dual boot machine",
+}
+# main() gives these an option that `regress` has as well, so there their commands are enough.
+SAME_BOOT = {"oomsig", "procseq", "ckbuf", "mntgrow", "vdec", "v4l2comp"}
+
+
+def own_boot():
+    """The suites for which main() sets boot options, RAM or devices, read from its text."""
+    import inspect
+    text = inspect.getsource(main)
+    names = set(re.findall(r'"([\w-]+)"(?= in suites\b)', text)) | set(re.findall(r'\("([\w-]+)", "[\w.]+=[^"]*"\)', text))
+    for group in re.findall(r"\{([^{}]*)\} & set\(suites\)", text):
+        names |= set(re.findall(r'"([\w-]+)"', group))
+    return (names | set(SMALL_RAM) | KVM_KERNEL_SUITES) & set(SUITES) - {"regress"} - SAME_BOOT
+
+
+def where(suite, own=None):
+    """What runs the suite: "regress", "alonenight" (some of it only there), "kcfg <settings>", "by hand: <why>"; None: nothing does."""
+    if suite in KCFG:
+        return "kcfg " + KCFG[suite]
+    if suite in BY_HAND:
+        return "by hand: " + BY_HAND[suite]
+    night, full = set(ALONENIGHT), set(SUITES["regress"])
+    if (alone := "host:suitetest.py " + suite) in night | full or suite in (own_boot() if own is None else own):
+        need = {alone}
+    else:
+        need = {p for c in SUITES[suite] for p in ([c] if c in night | full else PARTS.get(c, [c]))}
+    return "regress" if need <= full else "alonenight" if need <= full | night else None
 
 
 def main(argv, _claimed=False):
-    if argv[:1] == ["--not-in-full-run"]:
-        for c, names in sorted(not_in_full_run().items(), key=lambda x: x[1]):
-            print(f"{','.join(names)}\t{c[:160]}")
+    if argv[:1] == ["--where"]:
+        own = own_boot()
+        for name in SUITES:
+            print(f"{name}\t{where(name, own) or 'NOWHERE'}")
         return 0
     if len(argv) < 2 or argv[0] in ("-h", "--help"):
         print(__doc__)
@@ -2812,6 +2927,7 @@ def main(argv, _claimed=False):
     if cmdline is None:
         cmdline = " ".join(dict.fromkeys(k for n, k in (("tmplazy", "mm.tmplazy=1"), ("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1"), ("memfdmemfs", "memfd.memfs=1")) if n in suites)) or None
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
+    if "smbus" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["i2c.stub=1"]))
     if "aio" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["aio=1"]))
     if "memcg" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["memcg=1"]))
     if "oomkfailkill" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1", "kalloc.kill=1", "kfail.noknown=1"]))
