@@ -28,6 +28,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -621,6 +622,48 @@ static int vec_cases(void)
     return nfail != 0;
 }
 
+/* Frames from and into memory that nobody has touched yet. pasta pads a short frame (a pure ACK) to 60 bytes with an
+ * iovec of an array it never wrote to. */
+static int untouched_cases(void)
+{
+    char name[IFNAMSIZ];
+    if (enter_ns() != 0) { printf("untouched: FAIL (unshare errno %d)\n", errno); return 1; }
+    int fd = tun_open("tap%d", F_TAP | F_NO_PI, name);
+    if (fd < 0 || set_addr(name, "10.9.0.1", "255.255.255.0") != 0) { printf("untouched: FAIL (tap setup errno %d)\n", errno); return 1; }
+    tap_settle(fd);
+    size_t pg = sysconf(_SC_PAGESIZE);
+    unsigned char *m = mmap(NULL, 6 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK("untouched_map", m != MAP_FAILED && mprotect(m + 5 * pg, pg, PROT_NONE) == 0);
+    unsigned char a[42];
+    memset(a, 0xff, 6); memcpy(a + 6, p_mac, 6);
+    a[12] = 0x08; a[13] = 0x06;
+    memcpy(a + 14, "\x00\x01\x08\x00\x06\x04\x00\x01", 8);
+    memcpy(a + 22, p_mac, 6); memcpy(a + 28, P_IP, 4);
+    memset(a + 32, 0, 6); memcpy(a + 38, T_IP, 4);
+    struct iovec v[3] = { { a, 14 }, { a + 14, 28 }, { m, 18 } };
+    ssize_t w = writev(fd, v, 3);
+    CHECK("untouched_writev_pad", w == 60);
+    if (w != 60) printf("  writev=%zd errno=%d\n", w, errno);
+    /* The answer goes into a second such page, and the rest of it into a third. */
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    struct iovec r[2] = { { m + pg, 14 }, { m + 2 * pg, 1000 } };
+    ssize_t n = -1;
+    for (int i = 0; i < 8 && poll(&p, 1, 1000) == 1; i++) {
+        n = readv(fd, r, 2);
+        if (n < 42 || (m[pg + 12] == 0x08 && m[pg + 13] == 0x06 && m[2 * pg + 7] == 2)) break;
+    }
+    CHECK("untouched_readv", n >= 42 && m[2 * pg + 7] == 2 && !memcmp(m + 2 * pg + 14, T_IP, 4));
+    CHECK("untouched_write", write(fd, m + 3 * pg, 60) == 60);
+    write(fd, a, sizeof a);
+    CHECK("untouched_read", poll(&p, 1, 1000) == 1 && read(fd, m + 4 * pg, 1500) >= 42);
+    /* Memory without access is still an error. */
+    v[2].iov_base = m + 5 * pg;
+    errno = 0;
+    CHECK("untouched_no_access", writev(fd, v, 3) == -1 && errno == EFAULT);
+    printf("untouched_cases: %d passed, %d failed\n", npass, nfail);
+    return nfail != 0;
+}
+
 /* A namespace connecting to its OWN interface address reaches its own listener
  * (Linux's local routing table); nothing may leave over the tap. pasta -t
  * forwards into the container this way (connect to the guest address). */
@@ -1183,6 +1226,11 @@ int main(void)
     if (c == 0) { npass = nfail = 0; _exit(vec_cases()); }
     waitpid(c, &st, 0);
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { nfail++; printf("vec_cases: FAIL (status %d)\n", st); }
+
+    c = fork();
+    if (c == 0) { npass = nfail = 0; _exit(untouched_cases()); }
+    waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { nfail++; printf("untouched_cases: FAIL (status %d)\n", st); }
 
     c = fork();
     if (c == 0) { npass = nfail = 0; _exit(selfconn_cases()); }
