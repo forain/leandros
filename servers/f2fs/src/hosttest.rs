@@ -74,6 +74,14 @@ impl Tmp {
         assert!(o.status.success(), "{o:?}");
         std::fs::read(p).unwrap()
     }
+    /// A volume that Linux's mkfs.f2fs makes, with these features. None: the tool is not here.
+    fn linux_mkfs(&self, features: &str, mb: u64) -> Option<Vec<u8>> {
+        let p = self.0.join("linux");
+        std::fs::File::create(&p).unwrap().set_len(mb << 20).unwrap();
+        let o = Command::new("mkfs.f2fs").args(["-f", "-O", features]).arg(&p).output().ok()?;
+        assert!(o.status.success(), "{o:?}");
+        Some(std::fs::read(p).unwrap())
+    }
     fn fsck(&self, img: &[u8], what: &str) {
         let p = self.0.join("img");
         std::fs::write(&p, img).unwrap();
@@ -117,6 +125,7 @@ fn on_the_host() {
     volumes_do_not_wait();
     overlay_replaces_a_whiteout_in_one_step();
     linux_reserve_is_that_of_mkfs();
+    extra_area();
     for reserve in [false, true] { linux_room(reserve); }
 }
 
@@ -167,6 +176,58 @@ fn linux_reserve_is_that_of_mkfs() {
     let cp: &[u8; BLOCK_SIZE] = img[sb.cp_blkaddr as usize * BLOCK_SIZE..][..BLOCK_SIZE].try_into().unwrap();
     let meta = (sb.main_blkaddr - sb.cp_blkaddr) / sb.blocks_per_seg;
     assert_eq!((r32(cp, 24), r32(cp, 28), r64(cp, CP_USER_BLOCK_CNT)), crate::linux_reserve(sb.seg_cnt_main, 512, meta, r64(cp, CP_VALID_BLOCK_CNT)));
+}
+
+/// On a volume with the feature for it, a new inode has the extra area. With `flexible_inline_xattr` Linux reads a field of that
+/// area in every inode: without the area the field is a part of the first block address, and Linux takes the addresses behind it wrong.
+fn extra_area() {
+    let tmp = Tmp::new();
+    let Some(img) = tmp.linux_mkfs("extra_attr,inode_checksum,flexible_inline_xattr,inode_crtime", 64) else { std::eprintln!("extra_area: no mkfs.f2fs here"); return };
+    sched::register_clock_ns(|| 1_700_000_000_000_000_000);
+    let (disk, f, port) = mount_image(img);
+    let b = vec![0x5Au8; 1000 * BLOCK_SIZE];
+    let d = mk(&f, f.root(), "dir", true);
+    let mut made = vec![d];
+    for (n, len) in [("reserved", 0), ("short", BLOCK_SIZE), ("long", b.len())] {
+        let i = mk(&f, d, n, false);
+        let h = f.open(i, 2, &cx()).unwrap().0;
+        if len == 0 { f.fallocate_fh(i, h, 0, 0, 64 * BLOCK_SIZE as u64, &cx()).unwrap(); }
+        else { assert_eq!(f.write_file(i, h, 0, b.as_ptr(), len, &cx()).unwrap(), len); }
+        f.fsync(i, h, false).unwrap();
+        f.release(i, h);
+        made.push(i);
+    }
+    made.push(f.create(d, b"link", NewNode::Symlink(b"short"), 0o777, &cx()).unwrap().ino);
+    // (more than 255: the number is in the second word)
+    let dev = |a: u64, b: u64| (a << 8) | (b & 0xFF) | ((b & !0xFF) << 12);
+    for (n, d2) in [("chr", dev(1, 3)), ("wide", dev(259, 70000))] {
+        let i = f.create(d, n.as_bytes(), NewNode::Chr(d2), 0o600, &cx()).unwrap().ino;
+        assert_eq!(f.getattr(i).unwrap().rdev, d2);
+        made.push(i);
+    }
+    f.sync_fs(true).unwrap();
+    let img = disk.image();
+    for i in made {
+        let at = { let mut m = lock_vol(port).unwrap(); crate::nat_lookup(&mut m, i.0 as u32) } as usize * BLOCK_SIZE;
+        let b: &[u8; BLOCK_SIZE] = img[at..at + BLOCK_SIZE].try_into().unwrap();
+        // i_inline, i_extra_isize, i_inline_xattr_size, i_crtime
+        assert_eq!((b[3], r16(b, 360), r16(b, 362)), (0x20, 36, 0), "inode {i:?}");
+        assert!(r64(b, 372) >= 1_700_000_000, "inode {i:?}: no creation time");
+    }
+    tmp.fsck(&img, "extra area");
+    let p = tmp.0.join("img");
+    let o = Command::new("fsck.f2fs").arg("--dry-run").arg(&p).output().unwrap();
+    let t = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success() && !t.contains("[Fail]") && !t.contains("ASSERT") && !t.contains("[FIX]"), "fsck.f2fs: {:?} {t}", o.status);
+    // ... and after a mount every address is found again
+    let r = after_crash(&img, |f| {
+        let d = lk(f, f.root(), "dir").unwrap();
+        let i = lk(f, d, "long").unwrap();
+        let mut got = vec![0u8; 1000 * BLOCK_SIZE];
+        let h = f.open(i, 0, &cx()).unwrap().0;
+        (f.read_file(i, h, 0, got.as_mut_ptr(), got.len(), &cx()).unwrap() != got.len() || got.iter().any(|&x| x != 0x5A)) as i32
+    });
+    assert_eq!(r, 0);
 }
 
 /// On a volume that is fuller than Linux fills it, everything that fsync promised since the last checkpoint fits when Linux recovers it.
