@@ -36,7 +36,7 @@ const RUNS: usize = 1024;
 /// The `discard` option: segments in the queue, and the shortest run that is sent (64 KiB, as Linux's f2fs in the background).
 const QUEUE_SEGS: usize = 4096;
 const ONLINE_MIN: u64 = 64 << 10;
-/// Runs per second and volume.
+/// Runs per second and volume. A segment has at most 30 of `ONLINE_MIN`.
 const ONLINE_RUNS: usize = 256;
 
 /// One per volume (`MountState::trim_lock`).

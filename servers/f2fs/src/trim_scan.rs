@@ -40,8 +40,9 @@ pub(crate) fn collect(a: Area, mut seg: u32, (lo, hi): (u64, u64), min: u32, tak
     runs.clear();
     hold.clear();
     let (mut taken, mut seen) = (0, 0);
-    // A segment of 512 blocks has at most 256 runs.
-    while seg < a.segs && taken < take && seen < look && runs.capacity() - runs.len() >= 256 {
+    // The most runs a segment can have: each is `min` blocks or more, with a busy one before the next.
+    let most = (a.bps as usize + 1) / (min.max(1) as usize + 1);
+    while seg < a.segs && taken < take && seen < look && runs.capacity() - runs.len() >= most {
         let s = seg;
         seg += 1;
         seen += 1;

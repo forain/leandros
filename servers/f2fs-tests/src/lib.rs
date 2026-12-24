@@ -23,6 +23,23 @@ mod trim_tests {
     const A: Area = Area { main: 1000, segs: 100, bps: 512 };
 
     #[test]
+    fn a_short_list_of_runs_takes_many_segments() {
+        // The `discard` mount option: room for 256 runs of 16 blocks or more. Every second 64 blocks of each segment are free.
+        let a = Area { main: 512, segs: 100, bps: 512 };
+        let (mut runs, mut hold) = (Vec::with_capacity(256), std::collections::BTreeMap::new());
+        let half = [0, u64::MAX, 0, u64::MAX, 0, u64::MAX, 0, u64::MAX];
+        let n = collect(a, 0, (0, u64::MAX), 16, 64, 1024, &mut runs, &mut hold, |_| Seg::Busy(half)).unwrap();
+        assert!(n.seg >= 56 && !n.end, "{} segments", n.seg);
+        assert_eq!((runs.len(), hold.len()), (n.seg as usize * 4, n.seg as usize));
+        // The most runs there can be: 16 free, 1 busy, and so on. The list never grows.
+        let full: [u64; 8] = core::array::from_fn(|w| (0..64).filter(|b| (w * 64 + b) % 17 == 16).map(|b| 1u64 << b).sum());
+        let (mut runs, cap) = (Vec::with_capacity(256), 256);
+        let n = collect(a, 0, (0, u64::MAX), 16, 64, 1024, &mut runs, &mut hold, |_| Seg::Busy(full)).unwrap();
+        assert_eq!((runs.len(), runs.capacity()), (n.seg as usize * 30, cap));
+        assert!(n.seg >= 7);
+    }
+
+    #[test]
     fn marked_blocks_are_counted_once() {
         let mut m = BTreeMap::new();
         mark(A, &mut m, 1000 + 500, 20); // over a segment's end
