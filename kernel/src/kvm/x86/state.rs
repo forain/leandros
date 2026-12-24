@@ -138,11 +138,11 @@ pub unsafe fn fp_load(buf: *const u8) {
 
 /// The CPU's MXCSR_MASK (0 on CPUs from before DAZ).
 pub fn mxcsr_mask() -> u32 {
-    #[repr(C, align(16))]
-    struct Fx([u32; 128]);
-    let mut b = Fx([0; 128]);
-    unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) b.0.as_mut_ptr(), options(nostack)); }
-    b.0[7]
+    // 512 bytes at a multiple of 16, found at run time: the kernel stack does not promise the alignment of a local variable.
+    let mut b = [0u32; 128 + 3];
+    let at = ((b.as_ptr() as usize).wrapping_neg() & 15) / 4;
+    unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) b.as_mut_ptr().add(at), options(nostack)); }
+    b[at + 7]
 }
 
 pub fn rdtsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }

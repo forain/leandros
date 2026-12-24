@@ -4,7 +4,7 @@
 //!
 //! Phases: open caps memslot regs reglist mmio psci wfi sysoff immexit sigkick smp
 //!         vgicv2 sigstress unmap forkvm
-//! Output: `KVMTEST <phase> PASS|FAIL|SKIP detail`, then
+//! Output: `KVMTEST <phase> START`, `KVMTEST <phase> PASS|FAIL|SKIP detail`, then
 //! `KVMTEST summary pass=N fail=N skip=N`. The exit status is the FAIL count.
 //! Without /dev/kvm (x86_64, hosts without EL2) it prints `SKIP no /dev/kvm`
 //! and exits 0. Guest code: blob.rs (hand-assembled A64, MMU off, GPA 0x4000_0000).
@@ -2676,6 +2676,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
         if !selected { continue; }
         ran = true;
         CUR = name;
+        // Named before it starts: a phase that takes the kernel down says which one it was.
+        Line::new().s(b"KVMTEST ").s(name).s(b" START").flush();
         alarm(PHASE_TIMEOUT_S);
         f();
         alarm(0);
