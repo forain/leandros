@@ -823,8 +823,9 @@ SUITES = {
     "x86exitnull": ["/bin/syscalltest --null-bench 200000 5"],
     # MAP_FIXED / MREMAP_FIXED over >8 MiB vs a sibling thread's mmap (lane mmapfixrace).
     "mmapfixrace": ["/bin/mmapfixrace", "/bin/mmapfixrace brk"],
-    # The NFS 4.2 client against a server inside the test (loopback TCP). Needs a --kconfig nfs build: other images do not have the program. Not run yet.
-    "nfs": ["/bin/nfstest"],
+    # The NFS 4.2 client against a server inside the test (loopback TCP). Needs a --kconfig nfs build: other images do not have the program.
+    # Then against Linux's own server, in a small VM beside this one.
+    "nfs": ["/bin/nfstest", "host:nfsservertest.py"],
     # lane tlbreuse: use-after-unmap / reused-frame detector for TLB shootdown. Negative controls: --cmdline mm.pendcheck=2 or 4
     # (the run then passes only when the bug is detected; self-skips on kernels without the knob).
     "tlbreuse": ["/bin/tlbreuse 15"],
@@ -1646,6 +1647,7 @@ HOST_TIMEOUTS["hostunittest.py"] = 900  # compiles the *-tests crates; 150 to 23
 HOST_TIMEOUTS.update(dict.fromkeys(("suitetest.py", "suitex86.py", "suitea64.py"), 1800))
 HOST_TIMEOUTS["nvmodtest.py"] = 1800  # builds a kernel
 HOST_TIMEOUTS["hdmiaudtest.py"] = 900  # compiles
+HOST_TIMEOUTS["nfsservertest.py"] = 1500
 HOST_TIMEOUTS["serialxfertest.py"] = 2400  # a kernel over the serial line, about 11 KiB/s
 HOST_TIMEOUTS["f2fsmagtest.py"] = 900
 HOST_TIMEOUTS["s3guesttest.py"] = 900

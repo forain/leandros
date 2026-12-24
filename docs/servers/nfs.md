@@ -2,7 +2,7 @@
 
 `mount -t nfs4 <address>:/path /mnt` (or `-t nfs`) mounts a directory of an NFS **version 4.2** server over TCP with AUTH_SYS credentials. The option is off by default: build with `CONFIG_NFS_FS=y`, for example `./scripts/build-all.sh --kconfig nfs`.
 
-**Status.** Tested on the host against an in-process server written for that purpose. No test against a real server (Linux, nfs-ganesha) and no run in a guest has been done yet; do not trust data to it.
+**Status.** Tested on the host against an in-process server written for that purpose. The two tests in a guest, one of them against Linux's server, exist and have not run yet; do not trust data to it.
 
 ## Parts
 
@@ -48,4 +48,5 @@ With an address nothing else is needed: `mount -t nfs4 192.0.2.1:/srv /mnt`. A s
 
 - `cargo test -p nfs4 --features mock --target x86_64-unknown-linux-gnu`
 - `cargo test -p nfs-client --no-default-features --features hosttest --target x86_64-unknown-linux-gnu`
-- `/bin/nfstest` in a guest (suite `nfs` of `runtests.py`): mounts a server of its own over loopback TCP. Only images built with `CONFIG_NFS_FS=y` have it. Not run yet.
+- `/bin/nfstest` in a guest (suite `nfs` of `runtests.py`): mounts a server of its own over loopback TCP. Only images built with `CONFIG_NFS_FS=y` have it.
+- `nfsservertest.py`, same suite: against Linux's server (nfsd on ext4) in a small VM, with Linux's client as the other machine: data both ways, directories, attributes, removed files, permissions, locks between the two, an interrupted network, unmounting. Not covered there: a restart of the server.
