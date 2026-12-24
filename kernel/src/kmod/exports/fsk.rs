@@ -129,7 +129,7 @@ pub extern "C" fn kapi_poll_commit() { sched::block_on_poll_commit() }
 pub extern "C" fn kapi_poll_cancel() { sched::block_on_poll_cancel() }
 #[no_mangle]
 pub extern "C" fn kapi_has_signal() -> u32 {
-    if sched::signal::ending_signal_pending() { if sched::killunwind::in_exit() { 7 } else { 3 } } else { sched::has_deliverable_signal() as u32 }
+    if sched::signal::ending_signal_pending() { match sched::killunwind::in_exit() { Some(true) => 15, Some(false) => 7, None => 3 } } else { sched::has_deliverable_signal() as u32 }
 }
 
 /// Where the sleeping locks of the module file systems wait. One queue for all: a wake makes each waiter look at its own flag.

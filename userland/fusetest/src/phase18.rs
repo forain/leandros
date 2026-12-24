@@ -1,6 +1,7 @@
 //! Phase 18: the end of a process does not cut its closes short. The daemon answers a FLUSH after half a second and leaves
 //! the file `FLUSHED` just before; a process that ends with a file open must still be there until then. A daemon that never
-//! answers (the file `SILENT` exists) does not keep the process. Then phase 11 again: its killed writers end in this mode, too.
+//! answers (the file `SILENT` exists) does not keep the process. Then phase 11 again: its killed writers end in this mode, too. And a process
+//! that ends by itself sends no FLUSH before its WRITEs are answered.
 //!
 //! Run by `fusetest killunwind` only: it switches `sched.killunwind` on for itself, where a process that exits counts as killed for the waits of its threads.
 use super::*;
@@ -107,5 +108,5 @@ pub unsafe fn phase18() {
     unlink(FLUSHED.as_ptr());
     kill_child(dp);
     for _ in 0..40 { if umount2(M18.as_ptr(), 0) == 0 { break; } usleep(100_000); }
-    if on { phase11::phase11(); set_mode(was); }
+    if on { phase11::phase11(); phase11::exit_keeps_order(); set_mode(was); }
 }
