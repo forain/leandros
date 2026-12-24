@@ -566,6 +566,18 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
                         if st.fatal() { return if cur > pos { tail(cur) } else { neg(Errno(4)) }; }
                         st.wait();
                     }
+                    // A file in memory has nothing to read elsewhere: a page that is not cached is a hole. Only this page: those
+                    // behind it may be cached.
+                    Err(FillErr::NoRoom) if fm.policy == WritePolicy::Memory => {
+                        if let Some(s) = st.file_size(key) { end = end.min(s); }
+                        if cur >= end { break; }
+                        let n = (end.min((pg + 1) * PAGE) - cur) as usize;
+                        // SAFETY: `n` <= PG < BOUNCE, the size of `bounce`.
+                        let zero = unsafe { core::ptr::write_bytes(bounce.as_mut_ptr() as *mut u8, 0, n); bounce.as_ptr() as *const u8 };
+                        let left = st.copy_to(unsafe { dst.add((cur - pos) as usize) }, zero, n);
+                        cur += (n - left) as u64;
+                        if left != 0 { return if cur > pos { tail(cur) } else { neg(EFAULT) }; }
+                    }
                     Err(FillErr::NoRoom) => return uncached_rest(fm, ino, size, pos, cur, end, dst),
                     Err(FillErr::Eof) => break,
                     Err(FillErr::Io(e)) => return if cur > pos { tail(cur) } else { neg(e) },
