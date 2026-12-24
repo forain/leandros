@@ -126,6 +126,8 @@ const SB_CP_PAYLOAD:       usize = 1664;
 const SB_FEATURE:          usize = 2180;
 const SB_UUID:             usize = 108;
 const SB_FEAT_INODE_CHKSUM: u32 = 0x20;
+const SB_FEAT_EXTRA_ATTR: u32 = 0x8;
+const SB_FEAT_INODE_CRTIME: u32 = 0x100;
 const SB_DEVS0_PATH:       usize = 2201;
 /// Superblock features of a Linux volume that we can write safely: ATOMIC_WRITE,
 /// EXTRA_ATTR, PRJQUOTA, FLEXIBLE_INLINE_XATTR, INODE_CRTIME, LOST_FOUND,
@@ -215,6 +217,9 @@ const NODE_FOOTER: usize = 4072;
 /// Addresses per direct node == nids per (double) indirect node.
 const ADDRS_PER_BLOCK: usize = NODE_FOOTER / 4;
 const I_ADDR:      usize = 360;
+/// `i_extra_isize` of an inode made here, up to `i_extra_end` (Linux F2FS_TOTAL_EXTRA_ATTR_SIZE); i_crtime and its nanoseconds in it.
+const EXTRA_ISIZE: u16 = 36;
+const I_CRTIME:    usize = 372;
 const I_NID:       usize = 4052;
 const I_XATTR_NID: usize = 76;
 const I_BLOCKS:    usize = 24;
@@ -6577,6 +6582,16 @@ fn create_inode(ms: &mut MountState, mode: u16, uid: u32, gid: u32,
     ms.igen = ms.igen.wrapping_add(1) & 0x00FF_FFFF;
     if ms.igen == 0 { ms.igen = 1; }
     w32(&mut buf, 68, ms.igen);
+    // As Linux: with the feature every new inode has the whole extra area. It must, with FLEXIBLE_INLINE_XATTR: Linux reads
+    // `i_inline_xattr_size` without looking whether the area is there. (No inline xattrs here: that size stays 0.)
+    if ms.sb.feat & SB_FEAT_EXTRA_ATTR != 0 {
+        buf[INO_INLINE] |= F2FS_EXTRA_ATTR;
+        w16(&mut buf, I_ADDR, EXTRA_ISIZE);
+        if ms.sb.feat & SB_FEAT_INODE_CRTIME != 0 {
+            w64(&mut buf, I_CRTIME, now.0 as u64);
+            w32(&mut buf, I_CRTIME + 8, now.1 as u32);
+        }
+    }
     let namelen = name.len().min(255) as u32;
     w32(&mut buf, INO_NAMELEN, namelen);
     buf[INO_NAME..INO_NAME + namelen as usize].copy_from_slice(&name[..namelen as usize]);
