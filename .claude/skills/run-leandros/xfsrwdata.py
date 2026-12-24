@@ -11,7 +11,7 @@
 
 Image FILES only. Usage: LEANDROS_RUN_ID=<lane> python3 xfsrwdata.py [aarch64|x86_64]
 """
-import os, re, shutil, subprocess, sys
+import hashlib, os, re, shutil, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -33,6 +33,66 @@ def stop():
         x.drv("stop", timeout=60)
     except subprocess.TimeoutExpired:
         pass
+
+
+NAMES = "big app cut prog again"
+
+
+def sums_cmd(tag, d):
+    """Guest: one line `TAG_name=sum` for each file."""
+    return f"for n in {NAMES}; do echo {tag}_$n=$(sha256sum < {d}/$n | cut -c1-64); done; "
+
+
+def sums(out, tag):
+    return {n: x.val(out, f"{tag}_{n}") for n in NAMES.split()}
+
+
+def other(a, b):
+    """The files whose sums are not the same, for the output. (A sum that is not there: see `unread`.)"""
+    return [f"{n}: {a[n]} / {b[n]}" for n in NAMES.split() if a[n] and b[n] and a[n] != b[n]]
+
+
+def unread(**by):
+    """The files without a sum: reading them failed, whatever the others say."""
+    return [f"{who}: {n}" for who, s in by.items() for n in NAMES.split() if not re.fullmatch("[0-9a-f]{64}", s[n] or "")]
+
+
+def on_disk(img, name):
+    """The blocks of a file as the image has them: [(offset, bytes or None for a hole, unwritten)] by xfs_db, no mount. All in 4096s."""
+    ag = int(re.search(r"agblocks = (\d+)", x.run(["xfs_db", "-r", "-c", "sb 0", "-c", "p agblocks", img]).stdout).group(1))
+    m = x.run(["xfs_db", "-r", "-c", f"path /{name}", "-c", "bmap", img]).stdout
+    blocks, unw = {}, set()
+    with open(img, "rb") as f:
+        for off, a, b, n, fl in re.findall(r"offset (\d+) startblock \d+ \((\d+)/(\d+)\) count (\d+) flag (\d)", m):
+            f.seek((int(a) * ag + int(b)) * 4096)
+            for i in range(int(n)):
+                blocks[int(off) + i] = f.read(4096)
+                if fl == "1":
+                    unw.add(int(off) + i)
+    return blocks, unw
+
+
+def what_differs(img, name, ref, size):
+    """The first bytes of `name` in the image that are not those of `ref` (up to `size`), how many blocks, and what is there."""
+    blocks, unw = on_disk(img, name)
+    at = {ref[i:i + 4096]: i // 4096 for i in range(0, len(ref), 4096)}
+    bad, kinds, first = [], {}, None
+    for b in range((size + 4095) // 4096):
+        n = min(4096, size - b * 4096)
+        w, d = ref[b * 4096:b * 4096 + n], blocks.get(b)
+        if d is not None and b not in unw and d[:n] == w:
+            continue
+        k = ("hole" if d is None else ("unwritten, " if b in unw else "") + (
+            "zeros" if not any(d) else "the right bytes" if d[:n] == w else f"block {at[d] - b:+d} of the file" if d in at else "other data"))
+        if first is None:
+            o = 0 if d is None or b in unw else next(i for i in range(n) if d[i] != w[i])
+            first = f"first other byte {b * 4096 + o}, there: {k}, {d[o:o + 16].hex() if d else '-'}, not {w[o:o + 16].hex()}"
+        kinds[k] = kinds.get(k, 0) + 1
+        if bad and bad[-1][1] == b:
+            bad[-1][1] = b + 1
+        else:
+            bad.append([b, b + 1])
+    return f"{name}: " + ("the image has the right bytes" if first is None else f"{first}; {sum(b - a for a, b in bad)} blocks in runs {bad[:12]}{'...' if len(bad) > 12 else ''}; {kinds}")
 
 
 def is_clean(img):
@@ -59,6 +119,8 @@ def main():
             "dd if=/dev/urandom of=/tmp/r bs=1M count=24 iflag=fullblock 2>/dev/null; echo RSIZE=$(wc -c < /tmp/r | tr -d ' '); cp /tmp/r $M/big; echo CP=$?; same /tmp/r $M/big; echo CMP=$?; same /tmp/r /bin/sh; echo CMPNOT=$?; "
             "sync; echo 3 > /proc/sys/vm/drop_caches; same /tmp/r $M/big; echo CMPCOLD=$?; "
             "echo one > $M/app; echo two >> $M/app; echo APP=$(cat $M/app | tr '\\n' ,); "
+            # files with less than a sector: two appends, one write, and one that Linux wrote; from the disk
+            "echo short > $M/tiny; sync; echo 3 > /proc/sys/vm/drop_caches; echo TINY=$(cat $M/app $M/tiny $M/f1 | tr '\\n' ,); "
             "cp $M/big $M/cut; truncate -s 5000001 $M/cut; truncate -s 9000000 $M/cut; "
             "head -c 5000001 $M/cut > /tmp/c1; head -c 5000001 /tmp/r > /tmp/c2; same /tmp/c1 /tmp/c2; "
             "echo CUT=$?,$(wc -c < /tmp/c1 | tr -d ' '),$(wc -c < $M/cut | tr -d ' '),$(tail -c 3999999 $M/cut | tr -d '\\0' | wc -c | tr -d ' '); "
@@ -83,6 +145,7 @@ def main():
         check("a copy reads back, also from the disk", (val(out, "CP"), val(out, "CMP"), val(out, "CMPCOLD")) == ("0", "0", "0"), out)
         check("control: a file with other contents is not taken for the copy", val(out, "CMPNOT") == "1", out)
         check("append", val(out, "APP") == "one,two,", out)
+        check("files of a few bytes are read from the disk", val(out, "TINY") == "one,two,short,one,", f"TINY={val(out, 'TINY')}")
         check("a file cut and made longer reads zeros behind the cut", val(out, "CUT") == "0,5000001,9000000,0",
               f"CUT={val(out, 'CUT')} (first other byte: file, its copy, the source's copy) CUTAT={val(out, 'CUTAT')}")
         check("the same bytes before the cut in the file and its copies", val(out, "CUTAT") == "same,same,same", f"CUTAT={val(out, 'CUTAT')}")
@@ -97,24 +160,33 @@ def main():
         out = x.guest(
             SAME + "M=/mnt/a; dd if=/dev/zero of=$M/fill bs=1M 2>/dev/null; echo FULL=$?; echo x > $M/s/late 2>/dev/null; sync; echo SYNC=$?; "
             "rm $M/fill; echo RM=$?; sync; cp /tmp/r $M/again; echo AGAIN=$?; same /tmp/r $M/again; echo CMP2=$?; "
-            "(cd $M && sha256sum big app cut prog again) > /tmp/sums; echo SUMS=$(sha256sum < /tmp/sums | cut -c1-64); umount $M; echo UMNT=$?; "
-            "mount -t xfs $(findl rda) $M && /bin/killmt 200 fsmark $M; echo KILLMT=$?; echo LEFT=$(grep -c ' /mnt/a ' /proc/mounts); "
+            + sums_cmd("W", "$M") + "umount $M; echo UMNT=$?; mount -t xfs $(findl rda) $M; echo REMNT=$?; " + sums_cmd("C", "$M") +
+            "/bin/killmt 200 fsmark $M; echo KILLMT=$?; echo LEFT=$(grep -c ' /mnt/a ' /proc/mounts); "
+            "mount -t xfs $(findl rda) $M; " + sums_cmd("K", "$M") + "umount $M; echo UMNT2=$?; "
             "N=/mnt/b; mkdir -p $N; mount -t xfs $(findl rdb) $N; echo BMNT=$?; cp /tmp/r $N/kept; sync $N/kept; echo KEPT=$?; "
             "echo RSUM=$(sha256sum < /tmp/r | cut -c1-64); echo KSUM=$(sha256sum < $N/kept | cut -c1-64); echo more > $N/lost; echo END2", timeout=1000)
-        print(out.strip()[-1000:])
+        print(out.strip()[-3500:])
         check("a full volume refuses the write, a sync works, the space comes back",
               val(out, "FULL") not in (None, "0") and val(out, "SYNC") == "0" and val(out, "RM") == "0" and val(out, "AGAIN") == "0" and val(out, "CMP2") == "0", out)
         check("umount", val(out, "UMNT") == "0", out)
         check("killmt: processes killed while they write and sync leave a volume that can be unmounted", val(out, "KILLMT") == "0" and val(out, "LEFT") == "0", out)
         check("B: a file is written and fsynced", val(out, "BMNT") == "0" and val(out, "KEPT") == "0" and len(val(out, "KSUM") or "") == 64 and val(out, "KSUM") == val(out, "RSUM"), out)
-        ksum, sums = val(out, "KSUM"), val(out, "SUMS")
+        ksum, written, cold, killed = val(out, "KSUM"), sums(out, "W"), sums(out, "C"), sums(out, "K")
+        check("every file can be read: warm, after a new mount, after the kills", not unread(written=written, cold=cold, killed=killed),
+              f"{unread(written=written, cold=cold, killed=killed)} {' '.join(re.findall(r'sha256sum: .*', out)[:3])}")
+        check("the copies are the source", written["big"] == written["again"] == ksum, f"{written} {ksum}")
+        check("after umount and mount the files are what was written", val(out, "REMNT") == "0" and not other(written, cold), f"{other(written, cold)}")
+        check("after the kills too", val(out, "UMNT2") == "0" and not other(cold, killed), f"{other(cold, killed)}")
         subprocess.run(["pkill", "-9", "-f", f"qemu.*{tmp}"])  # no umount: the machine dies
         stop()
         check("A: the log is clean", is_clean(a))
         r = x.run(["xfs_repair", "-n", a])
         check("A: xfs_repair -n clean", r.returncode == 0, r.stdout + r.stderr)
-        lx = x.linux_sh(a, tmp, "cd /mnt/t && echo L=$(sha256sum big app cut prog again | sha256sum | cut -c1-64) S=$(cat s/* | wc -l) X=$(getfattr -d attr 2>/dev/null | grep -c user.n)")
-        check("A: Linux reads the same", sums is not None and f"L={sums}" in lx and re.search(r"S=40[01]\b", lx) and "X=120" in lx, lx)
+        lx = x.linux_sh(a, tmp, "cd /mnt/t && " + sums_cmd("L", ".") + "echo S=$(cat s/* | wc -l) X=$(getfattr -d attr 2>/dev/null | grep -c user.n)")
+        linux = sums(lx, "L")
+        check("A: Linux can read every file", not unread(linux=linux), f"{unread(linux=linux)}")
+        check("A: Linux reads the same", not other(written, linux), f"{other(written, linux)}")
+        check("A: Linux sees the small files and the attributes", re.search(r"S=40[01]\b", lx) and "X=120" in lx, lx)
         check("control: the log of B is dirty", not is_clean(b))
         # ---------------- boot 2: no recovery without the knob ----------------
         subprocess.run(["cp", "--sparse=always", b, b + ".pre"], check=True)
@@ -138,6 +210,13 @@ def main():
         check("B: xfs_repair -n clean", r.returncode == 0, r.stdout + r.stderr)
         lx = x.linux_sh(b, tmp, "cd /mnt/t && echo K=$(sha256sum < kept | cut -c1-64) C=$(sha256sum < copy | cut -c1-64)")
         check("B: Linux reads the same", f"K={ksum} C={ksum}" in lx, lx)
+        if other(written, linux) or other(written, cold) or other(cold, killed):
+            # B/kept is the source of the copies: what stands in A in its place?
+            kept, _ = on_disk(b, "kept")
+            ref = b"".join(kept[i] for i in sorted(kept))[:25165824]
+            print("source from B is whole:", hashlib.sha256(ref).hexdigest() == ksum)
+            for n, size, src in (("big", 25165824, ref), ("again", 25165824, ref), ("cut", 9000000, ref[:5000001] + bytes(3999999))):
+                print("A on the disk,", what_differs(a, n, src, size))
     finally:
         stop()
         shutil.rmtree(tmp, ignore_errors=True)
