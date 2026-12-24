@@ -242,20 +242,25 @@ pub extern "C" fn kapi_serve_seed_fill_v(sb: usize, dir: u64, ents: *const kmod_
 }
 #[no_mangle]
 pub extern "C" fn kapi_serve_drop_inode(sb: usize, ino: u64) -> i32 { match serve_of(sb) { Some(s) => { s.drop_inode(ino); 0 } None => -19 } }
+/// An entry without the token that says when the filesystem was asked: a change since then could not be told from one before, so it is
+/// checked and not kept. `kapi_serve_seed_fill` keeps one.
 #[no_mangle]
 pub extern "C" fn kapi_serve_seed(sb: usize, dir: u64, name: *const u8, nlen: usize, ent: *const fscore::Entry) -> i32 {
     if ent.is_null() { return -22; }
-    let n: &[u8] = if nlen == 0 { &[] } else { unsafe { core::slice::from_raw_parts(name, nlen) } };
-    let mut e = unsafe { *ent };
-    kmod_fs::adapter::scrub_entry(sb, &mut e);
-    match serve_of(sb) { Some(s) => { s.seed(&vfs_server::FSCORE_HOST, dir, n, &e); 0 } None => -19 }
+    let _ = (dir, name, nlen);
+    if serve_of(sb).is_some() { 0 } else { -19 }
 }
+/// With `seed` the answer is the seed's (nothing is asked and nothing kept, see `kapi_serve_seed`).
 #[no_mangle]
 pub extern "C" fn kapi_serve_iview(sb: usize, ino: u64, seed: *const fscore::Entry, attr: *mut fscore::Attr, gen: *mut u32) -> i32 {
     let Some(s) = serve_of(sb) else { return -19 };
-    let mut scrubbed;
-    let seed = if seed.is_null() { None } else { scrubbed = unsafe { *seed }; kmod_fs::adapter::scrub_entry(sb, &mut scrubbed); Some(&scrubbed) };
-    match s.iview(&vfs_server::FSCORE_HOST, ino, seed, None) {
+    if !seed.is_null() {
+        let mut e = unsafe { *seed };
+        kmod_fs::adapter::scrub_entry(sb, &mut e);
+        unsafe { *attr = e.attr; *gen = e.attr.gen; }
+        return 0;
+    }
+    match s.iview(&vfs_server::FSCORE_HOST, ino) {
         Ok(v) => { unsafe { *attr = v.attr; *gen = v.gen; } 0 }
         Err(e) => eno(e),
     }

@@ -12395,6 +12395,8 @@ fn gen_pcache() -> Option<VnodeKind> {
     let (low, high) = mm::pagecache::watermarks();
     put("low_watermark_pages", low);
     put("high_watermark_pages", high);
+    // Lookups whose attributes a change of the mount overtook: answered, not cached.
+    put("attr_overtaken", fscore::serve::attr_overtaken() as usize);
     proc_snapshot(b"/tmp/.pcache", &out, false)
 }
 
@@ -23490,7 +23492,7 @@ fn handle_fstat_inner(kind: VnodeKind, ofd_id: u32, stat_ptr: usize, dev_out: &m
     // A device opened through a node of a served mount: the attributes that node has now. An unlinked one has no inode
     // any more: then what the kind of the device tells.
     if let Some(d) = ofd::dev_of(ofd_id) {
-        if let Some(v) = fscore::serve::get(d.port).and_then(|sv| sv.iview(&FSCORE_HOST, d.ino, None, None).ok()) {
+        if let Some(v) = fscore::serve::get(d.port).and_then(|sv| sv.iview(&FSCORE_HOST, d.ino).ok()) {
             if v.gen == d.gen && matches!(v.attr.mode & 0o170000, S_IFCHR | 0o060000) {
                 let mut a = v.attr;
                 // (Linux says 0. Programs of this system size a disk by it, see below.)
@@ -24220,7 +24222,7 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
             let n = ofd::name_of(id, &mut p).min(p.len());
             if n == 0 { return err_reply(-9); } // closed meanwhile
             p.truncate(n);
-            let there = ofd::dev_of(id).and_then(|d| fscore::serve::get(d.port)?.iview(&FSCORE_HOST, d.ino, None, None).ok().map(|v| v.gen == d.gen && v.attr.nlink != 0));
+            let there = ofd::dev_of(id).and_then(|d| fscore::serve::get(d.port)?.iview(&FSCORE_HOST, d.ino).ok().map(|v| v.gen == d.gen && v.attr.nlink != 0));
             if there != Some(true) && p.try_reserve(10).is_ok() { p.extend_from_slice(b" (deleted)"); }
             let c = p.len().min(buf_len);
             unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, p.as_ptr(), c); }

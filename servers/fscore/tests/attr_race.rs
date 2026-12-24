@@ -212,7 +212,7 @@ fn an_acl_drops_set_gid_from_the_mode_of_that_moment() {
 }
 
 /// A file system that lets something happen after it has answered a lookup and before the answer is used. Once.
-struct After { inner: Arc<RamFs>, then: Mutex<Option<Box<dyn FnOnce() + Send>>> }
+struct After { inner: Arc<RamFs>, then: Mutex<Option<Box<dyn FnOnce() + Send>>>, made: Mutex<Option<Box<dyn FnOnce() + Send>>> }
 impl SuperOps for After {
     fn info(&self) -> FsInfo { self.inner.info() }
     fn root(&self) -> Ino { self.inner.root() }
@@ -233,6 +233,12 @@ impl InodeOps for After {
     fn readdir(&self, d: Ino, c: u64, p: bool, s: &mut dyn DirSink) -> R<()> { self.inner.readdir(d, c, p, s) }
     fn readlink(&self, i: Ino, o: &mut Vec<u8>) -> R<()> { self.inner.readlink(i, o) }
     fn create(&self, d: Ino, n: &[u8], k: NewNode<'_>, m: u32, cx: &Cx) -> R<Entry> { self.inner.create(d, n, k, m, cx) }
+    fn create_x(&self, d: Ino, n: &[u8], k: NewNode<'_>, m: u32, cx: &Cx) -> R<(Entry, PostAttrs)> {
+        let e = self.inner.create_x(d, n, k, m, cx);
+        let made = self.made.lock().unwrap().take();
+        if let Some(f) = made { f(); }
+        e
+    }
     fn link(&self, i: Ino, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { self.inner.link(i, d, n, cx) }
     fn unlink(&self, d: Ino, n: &[u8], r: bool, cx: &Cx) -> R<()> { self.inner.unlink(d, n, r, cx) }
     fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> { self.inner.rename(od, on, nd, nn, f, cx) }
@@ -246,7 +252,7 @@ fn change_after_lookup(set_up: impl Fn(&mut Serve), tell: impl Fn(&Serve, u64) +
     let inner = RamFs::new();
     let cx = Cx::root();
     let ino = inner.create(inner.root(), b"f", NewNode::Reg, 0o644, &cx).unwrap().ino;
-    let fs = Arc::new(After { inner: inner.clone(), then: Mutex::new(None) });
+    let fs = Arc::new(After { inner: inner.clone(), then: Mutex::new(None), made: Mutex::new(None) });
     let mut sv = Serve::new(fs.clone(), "/");
     set_up(Arc::get_mut(&mut sv).unwrap());
     let weak = Arc::downgrade(&sv);
@@ -255,8 +261,10 @@ fn change_after_lookup(set_up: impl Fn(&mut Serve), tell: impl Fn(&Serve, u64) +
         tell(&weak.upgrade().unwrap(), ino.0);
     }));
     let walk = || sv.walk(&Users, b"/f", b"/f", true, &xattr::Cred::ROOT, &cx).unwrap_or_else(|_| panic!("walk"));
+    let n0 = fscore::serve::attr_overtaken();
     walk();
-    let by_number = sv.iview(&Users, ino.0, None, None).unwrap().attr.uid;
+    assert!(fscore::serve::attr_overtaken() > n0, "not counted");
+    let by_number = sv.iview(&Users, ino.0).unwrap().attr.uid;
     (by_number, walk().v.attr.uid)
 }
 
@@ -273,4 +281,23 @@ fn a_lookup_overtaken_by_the_epoch_is_not_remembered() {
 #[test]
 fn a_lookup_overtaken_by_a_chown_is_not_remembered() {
     assert_eq!(change_after_lookup(|_| (), |sv, ino| sv.drop_inode(ino)), (1000, 1000));
+}
+
+/// The attributes of the directory that a mkdir reports, when the epoch moved meanwhile and the cache has newer ones already.
+#[test]
+fn a_mkdir_overtaken_by_the_epoch_leaves_the_newer_owner() {
+    let inner = RamFs::new();
+    let root = inner.root();
+    let fs = Arc::new(After { inner: inner.clone(), then: Mutex::new(None), made: Mutex::new(None) });
+    let sv = Serve::new(fs.clone(), "/");
+    sv.iview(&Users, root.0).unwrap();
+    let weak = Arc::downgrade(&sv);
+    *fs.made.lock().unwrap() = Some(Box::new(move || {
+        inner.setattr(root, &owner(1000), &Cx::root()).unwrap();
+        let sv = weak.upgrade().unwrap();
+        sv.bump_ns_gen();
+        assert_eq!(sv.iview(&Users, root.0).unwrap().attr.uid, 1000);
+    }));
+    assert_eq!(call(&sv, 0, VFS_MKDIR, &[b"/d\0".as_ptr() as u64, 0o755]), 0);
+    assert_eq!(sv.iview(&Users, root.0).unwrap().attr.uid, 1000);
 }
