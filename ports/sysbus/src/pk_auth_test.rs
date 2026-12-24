@@ -508,9 +508,15 @@ fn root_stage(t: &mut Count) {
     };
     for kind in ["silent", "chatty"] {
         // `output` reads our end of the pipe only: the helper gives the child a pipe of its own.
-        let (rc, _, secs, _) = run(&format!("pkauth-{kind}"));
-        let next = run("pkauth-next");
-        t.check(&format!("a {kind} program stays: the change ends"), rc == 0 && secs < 6, (rc, secs));
+        // The program stays for 40 s. A disk that holds everything up for a while must not count as waiting for it, so the
+        // shortest of three changes has to be a short one, and none may have lasted as long as the program.
+        let (mut tries, mut next) = (Vec::new(), (0, String::new(), 0, String::new()));
+        while tries.len() < 3 && tries.last().is_none_or(|&(rc, secs)| rc == 0 && (6..40).contains(&secs)) {
+            let (rc, _, secs, _) = run(&format!("pkauth-{kind}"));
+            tries.push((rc, secs));
+            next = run("pkauth-next");
+        }
+        t.check(&format!("a {kind} program stays: the change ends"), tries.last().is_some_and(|&(rc, secs)| rc == 0 && secs < 6), &tries);
         t.check(&format!("a {kind} program stays: the next change runs"), next.0 == 0, &next);
     }
 

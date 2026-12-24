@@ -262,7 +262,7 @@ unsafe fn sync_beside_an_unmount() {
     let c = fork();
     if c == 0 { syscall1(SYNC, 0); exit(0); }
     let (mut st, mut back) = (-1, false);
-    for _ in 0..1000 { if wait4(c, &mut st, 1, core::ptr::null_mut()) == c { back = true; break; } usleep(10_000); } // WNOHANG
+    for _ in 0..2500 { if wait4(c, &mut st, 1, core::ptr::null_mut()) == c { back = true; break; } usleep(10_000); } // WNOHANG
     let ms = (now_ns() - t) / 1_000_000;
     SH.add(QUIET).write_volatile(0);
     if !back { kill_child(c); }

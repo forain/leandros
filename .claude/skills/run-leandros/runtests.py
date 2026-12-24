@@ -181,6 +181,7 @@ Exit status 0 iff every command returned 0 with a known status.
 LEANDROS_RUN_ID defaults to "runtests" (scopes driver.py's sockets/logs).
 """
 import ast
+import collections
 import contextlib
 import ctypes
 import functools
@@ -706,9 +707,10 @@ NIGHT_FIRST = [
                 "host:virglsessiontest.py coreutils",
 ]
 
-# Part of regress. FULL_OWN: suites that need boot options, RAM or devices of their own, each in its own VM.
+# Part of regress. FULL_OWN: suites that need boot options, RAM or devices of their own, each in its own VM; oldgreetd, because the
+# kernel remembers a graphical session (vttest begins some) and has another rule for input devices from then on.
 FULL_OWN = [f"host:suitetest.py {x}" for x in (
-    "memcg", "oomkfail", "oomkheap", "oomklog", "oomknofail", "oomkscatter", "oomkslow", "pidwrap", "sleepclocks", "socknomem", "sysfs")]
+    "memcg", "oldgreetd", "oomkfail", "oomkheap", "oomklog", "oomknofail", "oomkscatter", "oomkslow", "pidwrap", "sleepclocks", "socknomem", "sysfs")]
 FULL_GUEST = [
                 "/bin/ptytest", "/usr/libexec/leandros-sysbus seat-test", SYSBUS_CHECK, COSMICAPK_CHECK, MNT_CHECK, "/bin/mountopt",
                 "/bin/mnttest nsrun", "/bin/landlocktest", "/bin/sigtest faultvma", "/bin/scmtest udpmax",
@@ -718,7 +720,7 @@ FULL_GUEST = [
                 "/bin/sh /usr/bin/dbus-run-session -- /bin/nmtest --spawn", "/bin/sh /usr/bin/dbus-run-session -- /bin/nmtest --spawn --ro",
 ]
 FULL_HOST = [
-                "host:oldgreetdtest.py", "host:ttyhanguptest.py", "host:blkeventtest.py", "host:nmrealtest.py",
+                "host:ttyhanguptest.py", "host:blkeventtest.py", "host:nmrealtest.py",
                 "host:netflaptest.py",
 ]
 
@@ -784,8 +786,8 @@ SUITES = {
     # lane jobrepro: terminal job control alone (also part of regress).
     "job": ["/bin/jobtest"],
     # Console/VT writes and the syscall ABI, alone (lane kbound2 console write lock).
-    # Before vttest, whose graphical sessions end the state the first two are about.
-    "vt": ["host:oldgreetdtest.py", "/bin/vttest early", "/bin/vttest", "/usr/libexec/leandros-sysbus seat-test", "/bin/ptytest",
+    # `early` before vttest, whose graphical sessions end the state it is about; oldgreetd is a suite of its own for that reason.
+    "vt": ["/bin/vttest early", "/bin/vttest", "/usr/libexec/leandros-sysbus seat-test", "/bin/ptytest",
            "host:ttyhanguptest.py"],
     "syscall": ["/bin/syscalltest"],
     "aio": ["/bin/abitest aio"],  # Linux AIO; boots with aio=1
@@ -1702,6 +1704,7 @@ HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvm
 # host (the x86_64 desktop) a suite that cannot run is a failure, never a skip.
 SKIP_ALLOWED = platform.machine() == "aarch64"
 EXCLUSIVE_HOST = {"listentagtest.py", "uartgaptest.py", "usbisochtest.py"}
+EXCLUSIVE_GUEST = {"/bin/smpwaketest"}   # its limits are on a wakeup while every CPU of the guest is busy (FleetCI: tasks.exclusive_commands)
 HOST_NEEDS_GL = {"blanktest.py", "portalshottest.py", "powerctltest.py"}
 HOST_NEEDS_GICV3 = {"host:stoplocktest.py --only fiq"}   # KVM on a Pi 5 gives a guest the GICv2 of the host; the test sees it in the guest
 # One part of a test that needs something of QEMU which the builds for the Pi 5 and the Mac may lack. The x86_64 hosts have it:
@@ -2227,6 +2230,31 @@ def guest_run(c, timeout, arch, scale, lost):
     return r
 
 
+# What a command may leave behind for the next ones. Kept in a file of the guest, because the shell draws a typed line again
+# and again.
+STATE_SCRIPT = ('while read -r d m t o; do echo "+mount $m $t"; done </proc/mounts; '
+                'while read -r m o; do echo "+module $m"; done </proc/modules; '
+                'for d in /sys/fs/cgroup/*/; do echo "+cgroup $d"; done; '
+                'for f in kernel/pid_max kernel/threads-max kernel/core_pattern vm/overcommit_memory fs/file-max; do read -r v </proc/sys/$f; echo "+sysctl $f = $v"; done; '
+                'for p in /proc/[0-9]*/stat; do read -r n c o <$p && echo "+process $c"; done')
+# Read after each command: counters of the kernel for the guards, and the state.
+GUARD_QUERY = "grep -E '^# sigfast|link_bad' /proc/rqhold; grep '^kill_' /proc/leandros_asfree; . /tmp/.state 2>/dev/null"
+
+
+def guest_state(output):
+    """The mounts, modules, cgroups, settings and processes (by name) in what STATE_SCRIPT printed; None: it is not whole."""
+    found = collections.Counter(m[1].rstrip() for m in re.finditer(r"^\+((?:mount|module|cgroup|sysctl|process) .*?)\r?$", output, re.M))
+    return found if any(k.startswith("mount / ") for k in found) and any(k.startswith("process ") for k in found) else None
+
+
+def left_behind(before, now):
+    """What differs, one text each. Not a failure: the next command that fails may be the fault of this one."""
+    if before is None or now is None:
+        return []
+    return [k + (f" (x{n})" if n > 1 else "") for k, n in (now - before).items()] + \
+           ["gone: " + k for k in before - now if not k.startswith(("process ", "sysctl "))]
+
+
 def stop_panicked():
     """End a VM whose kernel stands still after a panic, once its report is out. The next command boots another."""
     end, size = time.time() + 10 * driver.LOGIN_QUIET, -1
@@ -2533,7 +2561,7 @@ def run_sharded(arch, tag, cmds, k, gpu, mode, base_timeout, cmdline, keep, repe
     dur = seed_durations(load_durations(arch), cmds)
     # Latency-limited suites (EXCLUSIVE_HOST) run alone, after every other shard has finished: their
     # limits are on wakeup latency, which a host with every core busy with sibling guests blows through.
-    excl = [c for c in cmds if c.startswith("host:") and c.split()[0][len("host:"):] in EXCLUSIVE_HOST]
+    excl = [c for c in cmds if c.startswith("host:") and c.split()[0][len("host:"):] in EXCLUSIVE_HOST or c in EXCLUSIVE_GUEST]
     cmds = [c for c in cmds if c not in excl]
     k = max(1, min(k, len(cmds)))
     bins, load = partition(cmds, k, dur)
@@ -3072,6 +3100,7 @@ def main(argv, _claimed=False):
                 if pid is not None and not ends_guest(after):
                     all_ok = False
                     vm_row(pid, after, entry, res, rdir)
+            state = {"vm": None, "was": None}
             for c in cmds:
                 def attempt(c, first=True):
                     nonlocal after
@@ -3098,7 +3127,11 @@ def main(argv, _claimed=False):
                         elif c.startswith("rawline:"):
                             r = rawline_run(c, timeout, arch)
                         else:
+                            if state["vm"] != driver._qemu_pid():
+                                state["vm"], state["was"] = driver._qemu_pid(), guest_state(guest_run(f"echo '{STATE_SCRIPT}' >/tmp/.state; " + GUARD_QUERY, 60, arch, scale, lost)["output"])
                             r = guest_run(c, timeout, arch, scale, lost)
+                            if r["status"] in HOW_LOST:
+                                state["vm"] = None   # another boot or login: compared again from there
                             if r["status"] == "timeout":
                                 # A hang leaves no other trace (nmtest flake, lane
                                 # nmflake): record every process left behind after
@@ -3213,9 +3246,16 @@ def main(argv, _claimed=False):
                 # command after which it is non-zero fails the run.
                 # The same for a group kill that freed the stack of a linked waiter or reaped a lock holder
                 # (sched/src/killcheck.rs).
-                if not (miss_seen and kill_seen and link_seen) and not self_boots(c) and driver._qemu_pid() is not None:
+                if not self_boots(c) and driver._qemu_pid() is not None:
                     try:
-                        q = guest_run("grep -E '^# sigfast|link_bad' /proc/rqhold; grep '^kill_' /proc/leandros_asfree", 60, arch, scale, lost)
+                        q = guest_run(GUARD_QUERY, 60, arch, scale, lost)
+                        now = guest_state(q["output"])
+                        if left := left_behind(state["was"], now) if state["vm"] == driver._qemu_pid() else []:
+                            print(f"--- left behind by {c}: {'; '.join(left)[:600]}", flush=True)
+                            res.write(f"--- left behind by {c}: {'; '.join(left)}\n")
+                        state["was"] = now
+                        if now is None:
+                            state["vm"] = None   # the command has taken the file away: written again before the next one
                         left = [f"{k}={v}" for k, v in re.findall(r"^kill_(stale_nodes|pinned_reaped) (\d+)", q["output"], re.M) if int(v)]
                         if left and not kill_seen:
                             kill_seen = True

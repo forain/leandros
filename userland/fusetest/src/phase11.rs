@@ -284,7 +284,10 @@ pub unsafe fn phase11() {
     let sent = until(5000, || sh(2) == 1);
     let s = fork();
     if s == 0 { syscall0(nr::SYNC); exit(0); }
-    let synced = phase8::wait_ms(s, 8000) == 0;
+    // It writes the disks too, and one can stall for many seconds. The WRITE is not answered before this has ended.
+    let t = now_ns();
+    let synced = phase8::wait_ms(s, 25_000) == 0;
+    say(b"  sync ms="); num((now_ns() - t) / 1_000_000); say(b"\n");
     if !synced { kill_child(s); }
     let waits = phase8::wait_ms(w, 35_000) == -1 && byte(10) == 0;
     set(0, 0);

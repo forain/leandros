@@ -127,6 +127,43 @@ fn provider_hotplug_and_cookies() {
     assert!(matches!(s.getattr(Ino(e1)), Err(e) if e == ESTALE));
 }
 
+/// `disk0` with a file in it; the disk is pulled while its folder is asked for the file.
+struct Disks { there: AtomicU64, pull: Arc<dyn Fn() + Send + Sync> }
+struct DiskDir(Arc<dyn Fn() + Send + Sync>);
+impl DirProvider for Disks {
+    fn lookup(&self, name: &[u8]) -> Option<Spec> {
+        (name == b"disk0" && self.there.load(Ordering::Relaxed) == 1).then(|| Spec::dir_with(Arc::new(DiskDir(self.pull.clone()))))
+    }
+    fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> { if idx == 0 { self.lookup(b"disk0").map(|s| (b"disk0".to_vec(), s)) } else { None } }
+}
+impl DirProvider for DiskDir {
+    fn lookup(&self, name: &[u8]) -> Option<Spec> { (name == b"size").then(|| { (self.0)(); Spec::text("1\n") }) }
+    fn entry(&self, _idx: usize) -> Option<(Vec<u8>, Spec)> { None }
+}
+
+#[test]
+fn a_folder_that_goes_away_during_a_lookup_in_it() {
+    let s = Synth::new("sysfs");
+    type Hook = Box<dyn Fn() + Send + Sync>;
+    let hook: Arc<Mutex<Option<Hook>>> = Arc::new(Mutex::new(None));
+    let h = hook.clone();
+    let disks = Arc::new(Disks { there: AtomicU64::new(1), pull: Arc::new(move || { if let Some(f) = h.lock().unwrap().take() { f() } }) });
+    let d = s.add_path("block", Spec::dir_with(disks.clone())).unwrap();
+    let cx = Cx::root();
+    let disk = s.lookup(Ino(d), b"disk0", &cx).unwrap().ino;
+    assert!(s.lookup(disk, b"size", &cx).is_ok());
+    let (s2, disks2) = (s.clone(), disks.clone());
+    *hook.lock().unwrap() = Some(Box::new(move || {
+        disks2.there.store(0, Ordering::Relaxed);
+        assert!(matches!(s2.getattr(disk), Err(e) if e == ESTALE)); // notices that the disk is gone and drops its folder
+    }));
+    assert!(matches!(s.lookup(disk, b"size", &cx), Err(e) if e == ENOENT));
+    assert!(hook.lock().unwrap().is_none());
+    disks.there.store(1, Ordering::Relaxed);
+    let again = s.lookup(Ino(d), b"disk0", &cx).unwrap().ino;
+    assert!(s.lookup(again, b"size", &cx).is_ok());
+}
+
 /// A name that only some callers see is remembered for nobody, found or not; an ordinary provider's names may be.
 struct Mine(AtomicU64);
 impl DirProvider for Mine {

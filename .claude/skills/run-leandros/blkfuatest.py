@@ -78,7 +78,10 @@ def main():
         for _ in range(60):
             time.sleep(5)
             log = serial_log(run_id)
-            if "[KTEST] summary:" in log: break
+            if "[KTEST] summary:" in log or "--- KERNEL PANIC ---" in log: break
+        if "--- KERNEL PANIC ---" in log:
+            print("FAIL kernel panic\n" + log[log.index("--- KERNEL PANIC ---"):][:1500])
+            return 1
         lines = [l for l in log.splitlines() if "[KTEST]" in l and ("blkfua" in l or "blkreuse" in l or "FAIL" in l or "summary" in l)]
         print("\n".join(lines[-30:]))
         # The real-disk half must have run too: without `ktest.blkdev` the kernel test passes on the mocks alone.

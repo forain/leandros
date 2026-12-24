@@ -691,7 +691,19 @@ fn close_vec(o: &mut Out, dir: &str, what: &str) {
 
 /// One thread is in a long writev or readv; a second one waits for the position with `what`; the descriptor is closed and
 /// its number goes to another file. Judged are the rounds in which the second thread was seen asleep before the close.
+/// Whether there are any is up to where the threads run: with both on one CPU the second one can't even begin before the
+/// first one is done. So a series without them is not measured, and new threads try again. Five in a row are no chance.
 fn close_wait(o: &mut Out, dir: &str, what: &str) {
+    for series in 1.. {
+        let (n, hit, bad, why) = close_wait_series(dir, what);
+        if hit * 100 >= n || bad.iter().any(|b| b.0 != 0) || series == 5 {
+            return close_say(o, format!("{dir} closewait {what}"), n, hit, &bad);
+        }
+        println!("{dir} closewait {what} threads: not measured, {n} rounds, {hit} with the call running at the close ({why}); once more");
+    }
+}
+
+fn close_wait_series(dir: &str, what: &str) -> (usize, usize, [(usize, &'static str); 3], String) {
     const N: u64 = 200;
     const BIG: usize = 4 << 20;
     const LEN: usize = 4096;
@@ -702,6 +714,7 @@ fn close_wait(o: &mut Out, dir: &str, what: &str) {
     std::fs::write(&ps, vec![b'a'; LEN]).unwrap();
     let (long, t, fdn, ret) = (Turn::new(), Turn::new(), AtomicU32::new(0), AtomicU64::new(0));
     let (mut hit, mut lost, mut wrong, mut moved) = (0, 0, 0, 0);
+    let (mut late, mut first) = (0, 0); // rounds without a sleeper, and why
     let mut buf = vec![b'a'; LEN];
     let bp = buf.as_mut_ptr() as usize;
     let mem = || unsafe { std::slice::from_raw_parts_mut(bp as *mut u8, LEN) };
@@ -741,7 +754,9 @@ fn close_wait(o: &mut Out, dir: &str, what: &str) {
             for _ in 0..200 { std::hint::spin_loop(); }
             t.start(i);
             let mut slept = false;
+            let begun_late = !long.running(i);
             while !slept && long.running(i) && t.running(i) { slept = t.asleep(); }
+            if begun_late { late += 1; } else if !slept && !t.running(i) { first += 1; }
             unsafe { close(fd); }
             let nfd = opn(&pb, O_RDWR);
             let held = long.running(i);
@@ -760,9 +775,9 @@ fn close_wait(o: &mut Out, dir: &str, what: &str) {
         long.finish();
         t.finish();
     });
-    close_say(o, format!("{dir} closewait {what}"), rnd.i as usize, hit,
-              &[(lost, "not done on the old file"), (wrong, "done on the new file"), (moved, "moved the new file's position")]);
     for p in [&pa, &pb, &ps] { let _ = std::fs::remove_file(p); }
+    (rnd.i as usize, hit, [(lost, "not done on the old file"), (wrong, "done on the new file"), (moved, "moved the new file's position")],
+     format!("the second call began after the long one in {late}, was done without a wait in {first}"))
 }
 
 /// A call waits on a pipe under a number that dup2 gives to something else meanwhile. Linux finishes on the old pipe,

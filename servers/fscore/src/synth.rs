@@ -633,7 +633,9 @@ impl Synth {
     }
 
     /// Intern provider child `name` of `dir` with `spec`: stable inode number, spec refreshed.
-    fn intern(st: &mut St, dir: u64, name: &[u8], spec: Spec, tok: u64, want: u64) -> u64 {
+    /// ESTALE when `dir` is gone: callers ask the provider without the tree lock, and the directory may be dropped meanwhile.
+    fn intern(st: &mut St, dir: u64, name: &[u8], spec: Spec, tok: u64, want: u64) -> R<u64> {
+        if st.nodes.get(&dir).map_or(true, |n| n.kids.is_none()) { return Err(ESTALE); }
         let is_dir = matches!(spec.kind, Kind::Dir(_));
         if let Some(ino) = st.nodes.get(&dir).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(name)).copied() {
             let renewed = is_dir && st.nodes.get(&ino).map_or(false, |n| n.tok != tok);
@@ -658,7 +660,7 @@ impl Synth {
                 n.dead = false;
                 if !same { n.gen += 1; if is_dir && n.kids.is_none() { n.kids = Some(Kids::new()); } }
                 n.spec = spec;
-                return ino;
+                return Ok(ino);
             }
         }
         let (ino, gen) = Self::alloc_ino(st, dir, name, want);
@@ -666,8 +668,8 @@ impl Synth {
         st.dyn_new += 1;
         st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, tok, dead: false, dynamic: true,
             kids: if is_dir { Some(Kids::new()) } else { None }, ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0 });
-        st.nodes.get_mut(&dir).unwrap().kids.as_mut().unwrap().dyn_ids.insert(name.to_vec(), ino);
-        ino
+        if let Some(k) = st.nodes.get_mut(&dir).and_then(|n| n.kids.as_mut()) { k.dyn_ids.insert(name.to_vec(), ino); }
+        Ok(ino)
     }
 
     /// Refresh a provider-made node from its provider (ESTALE when it vanished).
@@ -719,7 +721,7 @@ impl Synth {
             nb[..plain].to_vec()
         } else { name };
         match p.lookup_key(&name) {
-            Some(spec) => { let tok = p.token(&name); let want = 0; /* the node exists: its dyn_ids entry names it, the number is never recomputed */ let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec, tok, want); } Ok(false) }
+            Some(spec) => { let tok = p.token(&name); let want = 0; /* the node exists: its dyn_ids entry names it, the number is never recomputed */ let mut st = self.st.lock(); if st.nodes.contains_key(&ino) { Self::intern(&mut st, parent, &name, spec, tok, want)?; } Ok(false) }
             None => {
                 let mut st = self.st.lock();
                 Self::retire_dyn(&mut st, ino);
@@ -948,7 +950,10 @@ impl InodeOps for Synth {
         };
         let p = prov.ok_or(ENOENT)?;
         match p.lookup(name) {
-            Some(spec) => { let key = p.key(name); let key = key.as_deref().unwrap_or(name); let (tok, want) = (p.token(key), p.ino_of(key)); let mut st = self.st.lock(); let i = Self::intern(&mut st, dir.0, key, spec, tok, want); self.entry_of(&st, i) }
+            Some(spec) => { let key = p.key(name); let key = key.as_deref().unwrap_or(name); let (tok, want) = (p.token(key), p.ino_of(key)); let mut st = self.st.lock();
+                // The provider was asked without the lock: the directory may have been retired since, and then it has no names.
+                if st.nodes.get(&dir.0).map_or(true, |d| d.dead) { return Err(ENOENT); }
+                let i = Self::intern(&mut st, dir.0, key, spec, tok, want)?; self.entry_of(&st, i) }
             None => Err(ENOENT),
         }
     }
@@ -1053,7 +1058,7 @@ impl InodeOps for Synth {
                 let key = p.key(&name);
                 let key = key.as_deref().unwrap_or(&name);
                 let ino = match spec {
-                    Some(spec) => Self::intern(&mut st, dir.0, key, spec, tok, want),
+                    Some(spec) => Self::intern(&mut st, dir.0, key, spec, tok, want)?,
                     None => match st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(key)).copied() { Some(i) => i, None => { record = false; continue } },
                 };
                 let kind = Self::dirkind_of(&st, ino)?;

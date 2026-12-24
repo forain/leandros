@@ -425,7 +425,7 @@ def _whole_run(*cmds):
     """runtests.main() with this guest as its VM: the exit status, the rows of the summary, what it printed."""
     tmp = tempfile.mkdtemp(prefix="harness-lost-")
     env, saved = dict(os.environ), [(o, n, getattr(o, n)) for o, n in (
-        (runtests, "DRV"), (runtests, "set_cmdline"), (runtests, "record_durations"), (driver, "claim_run_id"))]
+        (runtests, "DRV"), (runtests, "set_cmdline"), (runtests, "record_durations"), (runtests, "STATE_SCRIPT"), (driver, "claim_run_id"))]
     img, drv = os.path.join(tmp, "no-image.img"), os.path.join(tmp, "drv.py")
     with open(img, "wb") as f:
         f.write(bytes(4096))
@@ -437,6 +437,7 @@ def _whole_run(*cmds):
         with contextlib.redirect_stdout(io.StringIO()) as said, _guest() as g:
             g.ask = "login"
             runtests.DRV = drv
+            runtests.STATE_SCRIPT = ":"   # (a long line goes through a file, which this guest has not)
             runtests.set_cmdline = lambda *a: None
             runtests.record_durations = lambda *a: None
             driver.claim_run_id = lambda *a: None
@@ -618,6 +619,13 @@ _left = _nowhere()
 check("every_suite_is_run_or_says_why_not" + ("" if not _left else ": " + " ".join(_left)), not _left)
 check("a_new_suite_in_no_list_is_noticed", _with({"new1": ["/bin/newtest"], "new2": ["/bin/newtest", "/bin/memtest"], "new3": ["/bin/memtest"]}) == _left + ["new1", "new2"]
       and _with({"new1": ["/bin/newtest"]}, {"new1": "a reason"}) == _left)
+# What a command leaves behind is named, by the script the guest runs (here with this machine's /proc).
+_sh = subprocess.run(["sh", "-c", runtests.STATE_SCRIPT], capture_output=True, text=True, errors="replace").stdout if os.path.exists("/proc/mounts") else "+mount / f2fs\n+process (init)\n"
+_was = runtests.guest_state(_sh)
+check("state_script_reads_mounts_and_processes", bool(_was) and "'" not in runtests.STATE_SCRIPT)
+_now = runtests.guest_state(_sh + "+mount /tmp/a/s\\040p tmpfs\r\n+process (sleep)\n")
+check("what_a_command_leaves_is_named", runtests.left_behind(_was, _was) == [] and {"mount /tmp/a/s\\040p tmpfs", "process (sleep)"} == {x.split(" (x")[0] for x in runtests.left_behind(_was, _now)}
+      and runtests.left_behind(_now, _was) == ["gone: mount /tmp/a/s\\040p tmpfs"] and runtests.left_behind(_was, None) == [] and runtests.guest_state("x\n") is None)
 _own = runtests.own_boot()
 check("suites_with_boot_options_are_known", {"aio", "memcg", "tmplazy", "oomfail", "straysweep", "vrr", "sysfs", "el2boot", "oomtest", "kvmvhe", "uvc"} <= _own
       and not {"regress", "mnt", "mountopt", "vt"} & _own)
