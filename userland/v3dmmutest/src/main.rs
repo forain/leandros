@@ -13,7 +13,8 @@
 //!   7 TFU_MIPS    a mipmap job (WebGL generateMipmap): a one-colour 256x256 image and its 8 levels;
 //!                 the levels land below level 0, every texel at its place, nothing outside the chain
 //!                 is written
-//!   8 CSD         (--csd) SUBMIT_CSD with a shader inside B's BO from A: EINVAL
+//!   8 QUEUE_DEPTH 200 jobs in a row: the submits come back while more than 64 of them are unfinished
+//!   9 CSD         (--csd) SUBMIT_CSD with a shader inside B's BO from A: EINVAL
 //!
 //! Prints "<name>: PASS|FAIL|SKIP"; exit code = failures. Options: --csd, --n N (alternate jobs, default 10000), --faults N (faulting repeats, default 20).
 #![no_std]
@@ -51,6 +52,9 @@ const IOCTL_V3D_SUBMIT_CSD: c_ulong = 0x40586447;
 const IOCTL_PRIME_HANDLE_TO_FD: c_ulong = 0xC00C642D;
 const IOCTL_PRIME_FD_TO_HANDLE: c_ulong = 0xC00C642E;
 const IOCTL_GEM_CLOSE: c_ulong = 0x40086409;
+const IOCTL_SYNCOBJ_CREATE: c_ulong = 0xC00864BF;
+const IOCTL_SYNCOBJ_DESTROY: c_ulong = 0xC00864C0;
+const IOCTL_SYNCOBJ_WAIT: c_ulong = 0xC02064C3;
 
 const PARAM_SUPPORTS_CSD: u32 = 8;
 /// Added by the per-client MMU lane: MMU fault count and the last faulting VA.
@@ -58,6 +62,7 @@ const PARAM_MMU_FAULTS: u32 = 17;
 const PARAM_MMU_LAST_VA: u32 = 18;
 
 const EINVAL: i32 = 22;
+const ETIME: i32 = 62;
 
 extern "C" {
     pub fn write(fd: c_int, buf: *const c_void, count: size_t) -> isize;
@@ -77,6 +82,8 @@ extern "C" {
 #[repr(C)] #[derive(Default, Clone, Copy)] struct MmapBo { handle: u32, flags: u32, offset: u64 }
 #[repr(C)] #[derive(Default, Clone, Copy)] struct GetBoOffset { handle: u32, offset: u32 }
 #[repr(C)] #[derive(Default, Clone, Copy)] struct WaitBo { handle: u32, pad: u32, timeout_ns: u64 }
+#[repr(C)] #[derive(Default, Clone, Copy)]
+struct SyncobjWait { handles: u64, timeout_ns: i64, count: u32, flags: u32, first: u32, pad: u32 }
 #[repr(C)] #[derive(Default, Clone, Copy)] struct Prime { handle: u32, flags: u32, fd: i32 }
 #[repr(C)] #[derive(Default, Clone, Copy)]
 struct SubmitCl {
@@ -210,6 +217,54 @@ unsafe fn run_cl(fd: c_int, cl: &Bo, handles: &[u32]) -> i32 {
 
 unsafe fn image_ok(bo: &Bo) -> bool { count_ne(bo, IMG_OFF, (STRIDE * H) as usize, CLEAR_COLOR) == 0 }
 
+/// Raster RGBA8 `src` -> UIF level 0 at `level0` in `dst`, the smaller levels below it.
+fn mips_job(src: &Bo, dst: &Bo, level0: u32) -> SubmitTfu {
+    let mut t = SubmitTfu::default();
+    t.icfg = 4 << 16; // RGBA8, raster input
+    t.iia = src.va;
+    t.iis = TFU_MIP_DIM;
+    t.ioa = dst.va + level0;
+    t.ios = TFU_MIP_DIM << 16 | TFU_MIP_DIM;
+    t.ioc = TFU_MIP_LEVELS << 4 | 6 << 12 | (TFU_MIP_DIM / 8) << 16; // UIF, 8-row blocks per column
+    t.bo_handles = [dst.handle, src.handle, 0, 0];
+    t
+}
+
+/// A submit queues, it does not wait for the jobs before it (Linux: drm_sched's queue has no end): when 200 jobs are
+/// submitted, the one 64 before the last is not done yet. With a submit that waits for a queue of 32 it always is.
+unsafe fn queue_depth(fd: c_int) -> bool {
+    const JOBS: usize = 200;
+    const BEHIND: usize = 64;
+    let img = (TFU_MIP_DIM * TFU_MIP_DIM * 4) as usize;
+    let (src, dst) = match (create_bo(fd, img), create_bo(fd, 1 << 20)) { (Some(a), Some(b)) => (a, b), _ => return false };
+    let mut sync = [0u32; 2]; // handle, flags
+    if ioctl(fd, IOCTL_SYNCOBJ_CREATE, sync.as_mut_ptr()) != 0 { return false; }
+    let mut t = mips_job(&src, &dst, 512 << 10);
+    let (mut queued, mut done) = (false, true);
+    // The scheduler may take the CPU away for long enough that the jobs are done: another try then.
+    for _ in 0..3 {
+        let t0 = now_ms();
+        for i in 0..JOBS {
+            t.out_sync = if i == JOBS - 1 - BEHIND { sync[0] } else { 0 };
+            if ioctl(fd, IOCTL_V3D_SUBMIT_TFU, &mut t as *mut _) != 0 { note(b"  queue depth: submit errno=", errno() as u64); done = false; break; }
+        }
+        note(b"  queue depth: ms to submit=", now_ms() - t0);
+        let mut w = SyncobjWait { handles: sync.as_ptr() as u64, count: 1, ..Default::default() };
+        queued = done && ioctl(fd, IOCTL_SYNCOBJ_WAIT, &mut w as *mut _) != 0 && errno() == ETIME;
+        let mut w = WaitBo { handle: dst.handle, pad: 0, timeout_ns: 5_000_000_000 };
+        done &= ioctl(fd, IOCTL_V3D_WAIT_BO, &mut w as *mut _) == 0;
+        note(b"  queue depth: ms until all are done=", now_ms() - t0);
+        if queued || !done { break; }
+    }
+    ioctl(fd, IOCTL_SYNCOBJ_DESTROY, sync.as_mut_ptr());
+    for b in [&src, &dst] {
+        munmap(b.map as *mut c_void, b.size);
+        let mut gc = [b.handle, 0u32];
+        ioctl(fd, IOCTL_GEM_CLOSE, gc.as_mut_ptr());
+    }
+    queued && done
+}
+
 /// generateMipmap as Mesa submits it: raster RGBA8 source -> UIF level 0 at IOA, levels 1..=8 below
 /// it. The image has one colour, so every level has it too, whatever the filter does.
 unsafe fn tfu_mips(fd: c_int) -> bool {
@@ -221,14 +276,7 @@ unsafe fn tfu_mips(fd: c_int) -> bool {
     let (src, dst) = match (create_bo(fd, img), create_bo(fd, DST)) { (Some(a), Some(b)) => (a, b), _ => return false };
     fill(&src, COLOR);
     fill(&dst, GUARD);
-    let mut t = SubmitTfu::default();
-    t.icfg = 4 << 16; // RGBA8, raster input
-    t.iia = src.va;
-    t.iis = TFU_MIP_DIM;
-    t.ioa = dst.va + LEVEL0 as u32;
-    t.ios = TFU_MIP_DIM << 16 | TFU_MIP_DIM;
-    t.ioc = TFU_MIP_LEVELS << 4 | 6 << 12 | (TFU_MIP_DIM / 8) << 16; // UIF, 8-row blocks per column
-    t.bo_handles = [dst.handle, src.handle, 0, 0];
+    let mut t = mips_job(&src, &dst, LEVEL0 as u32);
     let mut r = 0;
     if ioctl(fd, IOCTL_V3D_SUBMIT_TFU, &mut t as *mut _) != 0 { r = errno(); }
     if r == 0 {
@@ -469,7 +517,10 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     // 7 TFU_MIPS
     if !report(b"V3DMMU_TFU_MIPS", tfu_mips(fd_a)) { fails += 1; }
 
-    // 8 CSD
+    // 8 QUEUE_DEPTH
+    if !report(b"V3DMMU_QUEUE_DEPTH", queue_depth(fd_a)) { fails += 1; }
+
+    // 9 CSD
     if do_csd {
         let mut c = SubmitCsd::default();
         c.cfg[0] = 1 << 16; c.cfg[1] = 1 << 16; c.cfg[2] = 1 << 16;

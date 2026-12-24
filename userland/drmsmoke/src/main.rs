@@ -3440,6 +3440,7 @@ const MC_KNOB_C_QUEUE: u64 = 0x4B4D_5052_4543_4B01;
 const MC_KNOB_C_EVENT: u64 = 0x4B4D_5052_4543_4B02;
 const MC_KNOB_A_CHECK: u64 = 0x4B4D_5052_4543_4B03;
 const MC_KNOB_OV_SET: u64 = 0x4B4D_5052_4543_4B04;
+const MC_KNOB_APPLY: u64 = 0x4B4D_5052_4543_4B05;
 const MC_EXTOUT: u32 = 4;
 const MC_BOTH: u32 = 8;
 const MC_MIRROR: u32 = 16;
@@ -3632,6 +3633,23 @@ unsafe fn multi_mode(sel: u32) -> i32 {
         bnext.plane(32, 2, fb1, 1280, 720);
         let still_ok = bnext.go(fd, FL) == 0 && mc_events(fd, 1) == 0b010;
         if !report(b"ATOMIC_B_OK_C_REFUSED", r_big != 0 && e_big == EINVAL && quiet1 && r_dark != 0 && quiet2 && still_ok) { failures += 1; }
+
+        // Lighting C fails after the driver has done it (fault knob), in a commit that also flips B: the driver
+        // is brought back, so C is dark again (GETCRTC reads the pipe itself), no event comes, and B goes on.
+        let hw_mode = |crtc: u32| {
+            let mut c = core::mem::zeroed::<DrmModeCrtc>();
+            c.crtc_id = crtc;
+            if ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &mut c as *mut _) == 0 && c.mode_valid != 0 { c.mode.hdisplay } else { 0 }
+        };
+        let mut half = Ab::new();
+        half.plane(32, 2, fb0, 1280, 720).light(0x102, 3, blob).plane(34, 3, fb0, 1280, 720);
+        let r_half = half.go_ud(fd, MS | FL, MC_KNOB_APPLY);
+        let quiet3 = poll(&mut pfa as *mut _, 1, 150) == 0;
+        let back = hw_mode(2) == 1280 && hw_mode(3) == 0;
+        let mut bnext = Ab::new();
+        bnext.plane(32, 2, fb0, 1280, 720);
+        let goes_on = bnext.go(fd, FL) == 0 && mc_events(fd, 1) == 0b010;
+        if !report(b"ATOMIC_FAILED_MODESET_TAKEN_BACK", r_half != 0 && quiet3 && back && goes_on) { failures += 1; }
 
         // B + C in ONE commit, one event per CRTC.
         let mut c = Ab::new();
