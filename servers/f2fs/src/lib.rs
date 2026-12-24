@@ -1996,7 +1996,9 @@ struct MountState {
     /// checkpoint's) was too low. The mount, the remount rw and the next checkpoint walk the NAT
     /// then; until one did, checkpoints carry no mark.
     resv_bad: bool,
-    /// Every valid block has its owner in the SSA; checkpoints say so (`ssafix.rs`).
+    /// The mount has the option `ssafix`.
+    ssa_want: bool,
+    /// It found every owner entry in the SSA right, or made it so; checkpoints say so (`ssafix.rs`).
     ssa_ok: bool,
     /// Read-only for good: a block the mount needs is lost, or a checkpoint of ours would drop something of Linux's or of a newer
     /// kernel's (`mount_with_pinned`). No remount rw.
@@ -9320,14 +9322,31 @@ pub fn mount_with_opts(dev_idx: usize, mount_point: &'static str, owner_pid: u32
     if data.split(',').any(|o| o == "fscore=0" || o == "fscore=1") {
         dbg_str("[f2fs] mount option fscore=0|1 ignored: f2fs is always served by fscore\n");
     }
-    boot_mount(dev_idx, mount_point, owner_pid, read_only, lxcp_wanted(data))
+    boot_mount(dev_idx, mount_point, owner_pid, read_only, Opts::of(data))
 }
 
-/// Checkpoints in Linux's own form (`durable::lxcp`)? The last of the mount options `lxcp` and `nolxcp` says so, else the boot option
-/// `f2fs.lxcp=1`. It holds as long as the volume is mounted.
-fn lxcp_wanted(data: &str) -> bool {
-    data.split(',').rev().find_map(|o| match o { "lxcp" => Some(true), "nolxcp" => Some(false), _ => None })
-        .unwrap_or_else(|| drivers::nvidia_probe::cmdline_opt("f2fs.lxcp").map_or(false, |v| v != 0))
+/// What a mount can choose. The last mount option for it says so, else the boot option. It holds as long as the volume is mounted.
+#[derive(Clone, Copy)]
+struct Opts {
+    /// `lxcp`, `nolxcp`, `f2fs.lxcp=1`: checkpoints in Linux's own form (`durable::lxcp`).
+    lx: bool,
+    /// `ssafix`, `nossafix`, `f2fs.ssafix=1`: look for wrong owner entries and put them right (`ssafix.rs`).
+    ssa: bool,
+}
+impl Opts {
+    fn of(data: &str) -> Opts {
+        let on = |yes: &str, no: &str, boot: &str| data.split(',').rev().find_map(|o| if o == yes { Some(true) } else { (o == no).then_some(false) })
+            .unwrap_or_else(|| drivers::nvidia_probe::cmdline_opt(boot).map_or(false, |v| v != 0));
+        Opts { lx: on("lxcp", "nolxcp", "f2fs.lxcp"), ssa: on("ssafix", "nossafix", "f2fs.ssafix") }
+    }
+}
+
+/// The two for /proc/mounts. `lx`: `None` when that option was not asked for.
+fn show_opts(port: u32, lx: Option<bool>, ssa: bool) {
+    vfs_server::set_mount_fs_opts(port, match (lx, ssa) {
+        (None, false) => "", (Some(true), false) => ",lxcp", (Some(false), false) => ",nolxcp",
+        (None, true) => ",ssafix", (Some(true), true) => ",lxcp,ssafix", (Some(false), true) => ",nolxcp,ssafix",
+    });
 }
 
 /// [`mount`], read-only when `read_only` (`mount -o ro`, MS_RDONLY): the
@@ -9336,12 +9355,12 @@ fn lxcp_wanted(data: &str) -> bool {
 /// volume on a disk the block layer refuses to write (an NVMe disk without
 /// `nvme.rw=1`).
 pub fn mount_with(dev_idx: usize, mount_point: &'static str, owner_pid: u32, read_only: bool) -> Option<u32> {
-    boot_mount(dev_idx, mount_point, owner_pid, read_only, lxcp_wanted(""))
+    boot_mount(dev_idx, mount_point, owner_pid, read_only, Opts::of(""))
 }
 
-fn boot_mount(dev_idx: usize, mount_point: &'static str, owner_pid: u32, read_only: bool, lx: bool) -> Option<u32> {
+fn boot_mount(dev_idx: usize, mount_point: &'static str, owner_pid: u32, read_only: bool, opt: Opts) -> Option<u32> {
     // No sharing: a device that is already mounted is a failure here (boot-time callers never mount twice).
-    match mount_dev(dev_idx, mount_point, owner_pid, vfs_server::MountFlags { rdonly: read_only, ..Default::default() }, lx, None) { MountRes::New(p) => Some(p), _ => None }
+    match mount_dev(dev_idx, mount_point, owner_pid, vfs_server::MountFlags { rdonly: read_only, ..Default::default() }, opt, None) { MountRes::New(p) => Some(p), _ => None }
 }
 
 /// What `mount_shared` did.
@@ -9365,15 +9384,19 @@ pub fn mount_shared(dev_idx: usize, mount_point: &'static str, ns_mp: &[u8], fl:
     if data.split(',').any(|o| o == "fscore=0" || o == "fscore=1") {
         dbg_str("[f2fs] mount option fscore=0|1 ignored: f2fs is always served by fscore\n");
     }
-    let r = mount_dev(dev_idx, mount_point, 0, fl, lxcp_wanted(data), Some(ns_mp));
+    let opt = Opts::of(data);
+    let r = mount_dev(dev_idx, mount_point, 0, fl, opt, Some(ns_mp));
     if matches!(r, MountRes::Attached) && data.split(',').any(|o| o == "lxcp" || o == "nolxcp")
-        && lock_dev(dev_idx).is_some_and(|ms| ms.dur.lx.is_some() != lxcp_wanted(data)) {
+        && lock_dev(dev_idx).is_some_and(|ms| ms.dur.lx.is_some() != opt.lx) {
         dbg_str("[F2FS] lxcp/nolxcp ignored: the volume is mounted already, and keeps the form it has\n");
+    }
+    if matches!(r, MountRes::Attached) && data.split(',').any(|o| o == "ssafix") && lock_dev(dev_idx).is_some_and(|ms| !ms.ssa_want) {
+        dbg_str("[F2FS] ssafix ignored: the volume is mounted already without it\n");
     }
     r
 }
 
-fn mount_dev(dev_idx: usize, mount_point: &'static str, owner_pid: u32, fl: vfs_server::MountFlags, lx: bool, share: Option<&[u8]>) -> MountRes {
+fn mount_dev(dev_idx: usize, mount_point: &'static str, owner_pid: u32, fl: vfs_server::MountFlags, opt: Opts, share: Option<&[u8]>) -> MountRes {
     if !F2FS_SHRINKER_REG.swap(true, atomic::Ordering::Relaxed) { mm::shrink::register(&F2FS_SHRINKER); }
     // Pin the device from the first I/O (superblock) until the mount is registered: an rmmod of the
     // module that owns the disk sees the pin as busy.
@@ -9384,8 +9407,8 @@ fn mount_dev(dev_idx: usize, mount_point: &'static str, owner_pid: u32, fl: vfs_
     vfs_server::pin_mounting(dev);
     let mut shared = None;
     let mut again = false;
-    let mut r = mount_with_pinned(dev_idx, mount_point, owner_pid, fl, lx, false, share, &mut shared, &mut again);
-    if again { r = mount_with_pinned(dev_idx, mount_point, owner_pid, fl, lx, true, share, &mut shared, &mut again); }
+    let mut r = mount_with_pinned(dev_idx, mount_point, owner_pid, fl, opt, false, share, &mut shared, &mut again);
+    if again { r = mount_with_pinned(dev_idx, mount_point, owner_pid, fl, opt, true, share, &mut shared, &mut again); }
     vfs_server::unpin_mounting(dev);
     match (shared, r) { (Some(o), _) => o, (None, Some(p)) => MountRes::New(p), (None, None) => MountRes::Failed(-1) }
 }
@@ -9480,7 +9503,7 @@ const LOST_RO: &str = ": read-only with what is left, recent changes may be miss
 /// `salvage`: a read-write mount of this volume just failed on a lost block, and this read-only one shows what there is. It stays
 /// read-only, as does a mount that was asked to be read-only and finds a block lost: what could not be read is unknown, and the
 /// first checkpoint would drop it for good. Missing memory is no lost block: ENOMEM. `again`: the read-write mount wants that second try; nothing of it is left.
-fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, fl: vfs_server::MountFlags, lx: bool, salvage: bool,
+fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, fl: vfs_server::MountFlags, opt: Opts, salvage: bool,
                      share: Option<&[u8]>, shared_out: &mut Option<MountRes>, again: &mut bool) -> Option<u32> {
     let mut read_only = fl.rdonly || salvage;
     // Already mounted: share it (or refuse) before any further read of the volume.
@@ -9782,9 +9805,9 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     }
     // The version bitmaps, for a checkpoint in Linux's form (a new one, or the one that is there), as they are on the disk.
     let want_lx = match lx_fits {
-        Ok(()) => lx,
+        Ok(()) => opt.lx,
         Err(why) => {
-            if lx {
+            if opt.lx {
                 dbg_str("[F2FS] "); dbg_str(virtio_blk::dev_path(dev_idx));
                 dbg_str(": lxcp ignored: "); dbg_str(why); dbg_str("\n");
             }
@@ -9847,7 +9870,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     }
 
     let resv_mark = if own_lx.is_some() { None } else { resv::mark(pbuf) };
-    let ssa_ok = match own_lx { Some(known) => known.ssa, None => ssafix::known_good(pbuf, foreign) };
+    // (Without the option no checkpoint says anything about the owner entries.)
+    let ssa_ok = opt.ssa && match own_lx { Some(known) => known.ssa, None => ssafix::known_good(pbuf, foreign, sb.big_cp()) };
     // Linux and fsck.f2fs keep the count themselves. (With a private area moved to the pack footer, a Linux pack has none to
     // judge; after a roll-forward of Linux's fsync chain the count is worth a check: both walk.)
     let resv_linux = match own_lx {
@@ -9934,6 +9958,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).reserved_blocks).write(0);
         core::ptr::addr_of_mut!((*p).resv_bad).write(false);
         core::ptr::addr_of_mut!((*p).ssa_ok).write(ssa_ok);
+        core::ptr::addr_of_mut!((*p).ssa_want).write(opt.ssa);
         core::ptr::addr_of_mut!((*p).resv_unwalkable).write(false);
         core::ptr::addr_of_mut!((*p).resv_replay).write(false);
         core::ptr::addr_of_mut!((*p).valid_nodes).write(0);
@@ -10107,7 +10132,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     ownerfix::at_mount(port);
     if let Some(mut ms) = lock_vol(port) {
         ms.mounting = false;
-        if want_lx { vfs_server::set_mount_fs_opts(port, if ms.dur.lx.is_some() { ",lxcp" } else { ",nolxcp" }); }
+        if want_lx || opt.ssa { show_opts(port, want_lx.then_some(ms.dur.lx.is_some()), opt.ssa); }
     }
     ssafix::start(port);
 

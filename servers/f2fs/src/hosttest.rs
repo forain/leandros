@@ -964,127 +964,230 @@ fn linux_journals() {
     }
 }
 
-/// Owner entries that an earlier import left wrong are put right once, and a commit block says so from then on.
+/// Owner entries that an earlier import left wrong: the mount option `ssafix` puts them right. Without it nothing looks at them, and with
+/// it a volume is never worse off than without.
 fn wrong_owners() {
     const B: usize = BLOCK_SIZE;
+    use atomic::Ordering::Relaxed;
     let tmp = Tmp::new();
-    let (disk, f, port) = mount_image(tmp.mkfs());
+    let fill = |f: &F2fsFs, files: &[(String, usize)], data: &[u8]| for (n, len) in files {
+        let i = mk(f, f.root(), n, false);
+        let h = f.open(i, 2, &cx()).unwrap().0;
+        assert_eq!(f.write_file(i, h, 0, data.as_ptr(), *len, &cx()).unwrap(), *len);
+        f.release(i, h);
+    };
     let data: Vec<u8> = (0..9 << 20).map(|k: u32| (k / 4096 + k) as u8).collect();
     // One file with two nodes of its own for addresses, and some small ones.
-    for (n, len) in core::iter::once((format!("big"), data.len())).chain((0..40).map(|k| (format!("s{k}"), 5000 + k))) {
-        let i = mk(&f, f.root(), &n, false);
-        let h = f.open(i, 2, &cx()).unwrap().0;
-        assert_eq!(f.write_file(i, h, 0, data.as_ptr(), len, &cx()).unwrap(), len);
-        f.release(i, h);
-    }
+    let files: Vec<(String, usize)> = core::iter::once((format!("big"), data.len())).chain((0..40).map(|k| (format!("s{k}"), 5000 + k))).collect();
+    let (disk, f, port) = mount_image(tmp.mkfs());
+    fill(&f, &files, &data);
     f.sync_fs(true).unwrap();
-    assert_eq!(ssafix::run(port), Some(0), "what this kernel writes is right (a new volume has no mark)");
+    let nids: Vec<u32> = files.iter().map(|(n, _)| lk(&f, f.root(), n).unwrap().0 as u32).collect();
     assert!(crate::unmount("/m", port));
     let img = disk.image();
     let sb = SbInfo::parse(&img[..B].try_into().unwrap()).unwrap();
+    assert!(!sb.big_cp() && sb.feat & SB_FEAT_INODE_CHKSUM == 0);
     let (p0, len) = (sb.cp_blkaddr as usize, (sb.seg_cnt_ckpt / 2 * sb.blocks_per_seg) as usize);
-    let (new, old) = if r64(&img, p0 * B) > r64(&img, (p0 + len) * B) { (p0, p0 + len) } else { (p0 + len, p0) };
-    let ssa = |seg: u32| ((sb.main_blkaddr - sb.seg_cnt_ssa * sb.blocks_per_seg + seg) as usize) * B;
-    let owners = |img: &[u8]| -> Vec<u8> { (0..sb.seg_cnt_main).flat_map(|s| img[ssa(s)..][..512 * SSA_ENTRY].to_vec()).collect() };
-    // Its commit block changed, in the place `at`.
-    let commit = |img: &mut [u8], at: usize, f: &dyn Fn(&mut [u8; B])| {
-        let mut c: [u8; B] = img[new * B..][..B].try_into().unwrap();
-        f(&mut c);
-        durable::cp_seal(&mut c);
-        let total = r32(&c, CP_PACK_TOTAL) as usize;
-        img.copy_within(new * B..(new + total) * B, at * B);
-        for b in [at, at + total - 1] { img[b * B..][..B].copy_from_slice(&c); }
-    };
-    let known = |img: &[u8]| after_crash_on(img, |port| lock_vol(port).unwrap().ssa_ok as i32) == 1;
-    let unmark = |c: &mut [u8; B]| c[ssafix::CP_SSA_SIG..][..4].fill(0);
-    assert!(known(&img), "what this kernel wrote");
-    let mut l = img.clone();
-    commit(&mut l, new, &unmark);
-    assert!(!known(&l), "an older kernel");
-    let linux = |c: &mut [u8; B]| { let v = r64(c, CP_VER); w64(c, CP_VER, v + 1) };
-    let mut l = img.clone();
-    commit(&mut l, old, &linux);
-    assert!(known(&l), "Linux after this kernel");
-    let mut l = img.clone();
-    commit(&mut l, old, &|c| { unmark(c); linux(c) });
-    assert!(!known(&l), "Linux after an older kernel");
-    let mut l = img.clone();
-    commit(&mut l, old, &|c| { c[2048..3072].fill(0); linux(c) });
-    assert!(known(&l), "only ever Linux");
-
-    // Empty entries, other owners, another place in the owner, and another version, in every kind of segment.
-    let mut bad = img.clone();
-    commit(&mut bad, new, &unmark);
-    let mut broken = 0;
-    for s in 0..sb.seg_cnt_main {
-        for (k, e) in bad[ssa(s)..][..512 * SSA_ENTRY].chunks_mut(SSA_ENTRY).enumerate() {
-            let a = sb.main_blkaddr + s * sb.blocks_per_seg + k as u32;
-            let sit = sb.sit_addr(s / SIT_PER_BLK as u32) as usize * B + s as usize % SIT_PER_BLK * SIT_ENTRY_SIZE + SIT_VMAP_OFF;
-            if img[sit + k / 8] & sit_vbit(k) == 0 || a % 3 == 0 { continue; }
-            // (A node's version says nothing.)
-            if a % 4 == 3 && img[ssa(s) + SSA_FOOTER] != 0 { continue; }
-            match a % 4 { 0 => e.fill(0), 1 => e[..4].copy_from_slice(&77u32.to_le_bytes()), 2 => e[5] ^= 1, _ => e[4] ^= 1 }
-            broken += 1;
-        }
-    }
-    assert!(broken > 1000);
+    let newest = |img: &[u8]| if r64(img, p0 * B) > r64(img, (p0 + len) * B) { (p0, p0 + len) } else { (p0 + len, p0) };
+    let ssa0 = (sb.main_blkaddr - sb.seg_cnt_ssa * sb.blocks_per_seg) as usize;
+    let ssa = |seg: u32| (ssa0 + seg as usize) * B;
+    // Where the entry of block `a` is, and where node `nid` is.
+    let entry = |a: u32| { let r = a - sb.main_blkaddr; ssa(r / sb.blocks_per_seg) + (r % sb.blocks_per_seg) as usize * SSA_ENTRY };
+    let node = |img: &[u8], nid: u32| r32(img, sb.nat_addr(nid / NAT_ENTRY_PER_BLK as u32) as usize * B + nid as usize % NAT_ENTRY_PER_BLK * NAT_ENTRY_SIZE + 5);
+    let block = |img: &[u8], a: u32| -> [u8; B] { img[a as usize * B..][..B].try_into().unwrap() };
+    let marked = |img: &[u8]| [p0, p0 + len].map(|at| r32(img, at * B + ssafix::CP_SSA_SIG) != 0);
     let out = tmp.0.join("owners");
-    let repair = |img: &[u8], ro: bool| {
-        let n = tmp.0.join("n");
+    let n = tmp.0.join("n");
+    // A mount with these options, the walk, and a new file: what the walk says, and the volume afterwards. `lost`: a block that cannot be read
+    // from the walk on. The volume can always be written after it.
+    let walk = |img: &[u8], opts: &str, lost: usize| {
         assert_eq!(in_child(|| {
-            let (disk, f, port) = mount_image(img.to_vec());
-            if ro { assert_eq!(remount_by_port(port, true, None), 0); }
-            let n0 = ssafix::run(port);
-            std::fs::write(&n, format!("{n0:?}")).unwrap();
-            if !ro { assert!(read_all(&f, lk(&f, f.root(), "big").unwrap()) == data); }
+            let (disk, f, port) = mount_opts(img.to_vec(), opts);
+            let dev = { let mut g = lock_vol(port).unwrap(); g.cache.drop_clean(); g.dev };
+            UNREADABLE.store(lost, Relaxed);
+            let r = ssafix::run(port);
+            std::fs::write(&n, format!("{r:?}")).unwrap();
+            assert!(!io_err(dev) && !lock_vol(port).unwrap().read_only, "the walk made the volume unwritable");
+            let after = (0..).map(|k| format!("after{k}")).find(|n| lk(&f, f.root(), n).is_none()).unwrap();
+            fill(&f, &[(after.clone(), 20000)], &data);
+            f.sync_fs(true).unwrap();
+            assert!(!io_err(dev));
+            assert!(read_all(&f, lk(&f, f.root(), &after).unwrap()) == data[..20000]);
+            UNREADABLE.store(usize::MAX, Relaxed);
+            if let Some(i) = lk(&f, f.root(), "big") { assert!(read_all(&f, i) == data); }
             assert!(crate::unmount("/m", port));
             std::fs::write(&out, disk.image()).unwrap();
             0
         }), 0);
-        (std::fs::read_to_string(n).unwrap(), std::fs::read(&out).unwrap())
+        (std::fs::read_to_string(&n).unwrap(), std::fs::read(&out).unwrap())
     };
-    let (n, got) = repair(&bad, false);
-    assert_eq!(n, format!("Some({broken})"));
-    assert!(owners(&got) == owners(&img), "not every entry is right again");
-    assert!(known(&got));
-    tmp.fsck(&got, "after the repair");
-    let (n, again) = repair(&got, false);
-    assert!(n == "None" && owners(&again) == owners(&img), "{n}: only once");
-    let (n, ro) = repair(&bad, true);
-    assert!(n == "None" && owners(&ro) == owners(&bad), "{n}: read-only");
+    let none = usize::MAX;
+    let said = |fixed: usize, unread: usize, left: usize| format!("{:?}", Some(ssafix::Report { fixed: fixed as u32, unread: unread as u32, left: left as u32 }));
 
-    // The walk begins with a mount that may write, or when a read-only one gets to; not for a volume that has the mark.
-    let begun = |img: &[u8], ro: bool| in_child(|| {
-        let d: &'static Disk = Disk::new(img.to_vec());
-        let before = ssafix::STARTS.load(atomic::Ordering::Relaxed);
-        let n = || (ssafix::STARTS.load(atomic::Ordering::Relaxed) - before) as i32;
-        let port = crate::mount_with_opts(drivers::blkdev::register(d).unwrap(), "/m", 0, ro, "").expect("mount");
+    // Empty entries, other owners, and another place in the owner, in every kind of segment.
+    let mut bad = img.clone();
+    let mut at = Vec::new();
+    for s in 0..sb.seg_cnt_main {
+        for k in 0..512 {
+            let a = sb.main_blkaddr + s * sb.blocks_per_seg + k as u32;
+            let sit = sb.sit_addr(s / SIT_PER_BLK as u32) as usize * B + s as usize % SIT_PER_BLK * SIT_ENTRY_SIZE + SIT_VMAP_OFF;
+            if img[sit + k / 8] & sit_vbit(k) == 0 || a % 4 == 0 { continue; }
+            let e = &mut bad[entry(a)..][..SSA_ENTRY];
+            match a % 4 { 1 => e.fill(0), 2 => e[..4].copy_from_slice(&77u32.to_le_bytes()), _ => e[5] ^= 1 }
+            at.push(a);
+        }
+    }
+    let broken = at.len();
+    assert!(broken > 1000);
+    // The entries that were wrong or not, of blocks that the volume had before `walk` wrote its file.
+    let right = |got: &[u8]| at.iter().filter(|&&a| got[entry(a)..][..SSA_ENTRY] == img[entry(a)..][..SSA_ENTRY]).count();
+
+    // Off: no walk, no entry changed, no mark. The mark of an earlier walk does not outlive a mount without it either.
+    assert_eq!(marked(&img), [false, false]);
+    let (r, got) = walk(&bad, "", none);
+    assert!(r == "None" && right(&got) == 0 && marked(&got) == [false, false], "off: {r}");
+    let (r, good) = walk(&bad, "ssafix", none);
+    assert_eq!(r, said(broken, 0, 0));
+    assert!(right(&good) == broken && marked(&good)[(newest(&good).0 != p0) as usize]);
+    tmp.fsck(&good, "after the repair");
+    let (r, again) = walk(&good, "ssafix", none);
+    assert!(r == "None" && marked(&again)[(newest(&again).0 != p0) as usize], "{r}: only once");
+    let (_, off) = walk(&good, "nossafix", none);
+    assert!(!marked(&off)[(newest(&off).0 != p0) as usize]);
+    assert_eq!(walk(&off, "ssafix", none).0, said(0, 0, 0));
+
+    // Who may vouch for the entries.
+    let known = |img: &[u8]| in_child(|| lock_vol(mount_opts(img.to_vec(), "ssafix").2).unwrap().ssa_ok as i32) == 1;
+    let linux = |f: &dyn Fn(&mut [u8; B])| {
+        let (mut img, (new, old)) = (good.clone(), newest(&good));
+        let mut c = block(&img, new as u32);
+        f(&mut c);
+        let v = r64(&c, CP_VER);
+        w64(&mut c, CP_VER, v + 1);
+        durable::cp_seal(&mut c);
+        let total = r32(&c, CP_PACK_TOTAL) as usize;
+        img.copy_within(new * B..(new + total) * B, old * B);
+        for b in [old, old + total - 1] { img[b * B..][..B].copy_from_slice(&c); }
+        img
+    };
+    assert!(known(&good) && known(&linux(&|_| ())), "a walk, and Linux after it");
+    assert!(!known(&img) && !known(&linux(&|c| c[ssafix::CP_SSA_SIG..][..4].fill(0))), "no walk, and Linux after that");
+    // (resize.f2fs clears the private area, too)
+    assert!(!known(&linux(&|c| c[2048..3072].fill(0))), "nothing says so");
+    let c = block(&linux(&|_| ()), newest(&good).1 as u32);
+    assert!(ssafix::known_good(&c, true, false) && !ssafix::known_good(&c, true, true), "version bitmaps in the place of the mark");
+
+    // Something that cannot be read, and that only the walk wants: the inode of a file that nobody uses, a node of the large file, a
+    // block of the summaries, one of the file table. The rest is put right, there is no mark, and the volume works.
+    let (s9, big) = (node(&img, nids[10]), node(&img, nids[0]));
+    let dnode = node(&img, inode_get_nid(&block(&img, big), 0));
+    let full = (inode_get_blkaddr(&block(&img, big), 600) - sb.main_blkaddr) / sb.blocks_per_seg;
+    for (what, lost) in [("an inode", s9 as usize), ("a node", dnode as usize), ("a summary block", ssa(full) / B), ("the file table", sb.nat_addr(1) as usize)] {
+        let (r, got) = walk(&bad, "ssafix", lost);
+        let n = right(&got);
+        assert!(r.starts_with(&format!("Some(Report {{ fixed: {n}, unread: 1, left: ")), "{what}: {r}, {n} right");
+        assert!(n > broken / 3 && (n < broken || what == "the file table") && marked(&got) == [false, false], "{what}");
+    }
+
+    // Damage: it stays as it is, nothing right is lost to it, and there is no mark.
+    let damage = |what: &str, img: &[u8], entries: &[u32], fixed: usize, left: usize| {
+        let (r, got) = walk(img, "ssafix", none);
+        assert_eq!(r, said(fixed, 0, left), "{what}");
+        for &a in entries { assert_eq!(got[entry(a)..][..SSA_ENTRY], img[entry(a)..][..SSA_ENTRY], "{what}: the entry of {a}"); }
+        assert_eq!(marked(&got), [false, false], "{what}");
+    };
+    let (s5, s6) = (node(&img, nids[6]), node(&img, nids[7]));
+    let (own, other) = (inode_get_blkaddr(&block(&img, s5), 1), inode_get_blkaddr(&block(&img, s6), 0));
+    let set = |slot: u32| { let mut l = img.clone(); inode_set_blkaddr(&mut l[s5 as usize * B..][..B], 1, slot); l };
+    // (before and behind the file that has the block)
+    damage("a block of another file", &set(other), &[other, own], 0, 1);
+    damage("a block of a file before", &set(inode_get_blkaddr(&block(&img, node(&img, nids[2])), 0)), &[own], 0, 1);
+    damage("a node block as data", &set(s6), &[s6], 0, 1);
+    damage("no block at all", &set(sb.block_count as u32 + 5), &[own], 0, 1);
+    let mut l = img.clone();
+    w32(&mut l, s5 as usize * B + NODE_FOOTER, 4000);
+    damage("a node that is another one", &l, &[s5, own], 0, 1);
+    // The owner that is named has the block: whatever else is wrong with the entry, it is not touched.
+    let mut l = img.clone();
+    l[entry(own) + 4] ^= 1;
+    damage("another version", &l, &[own], 0, 1);
+    // Two entries of one node block.
+    let mut l = img.clone();
+    l.copy_within(s6 as usize * B..(s6 as usize + 1) * B, s5 as usize * B);
+    damage("a node twice", &l, &[s5, s6], 0, 1);
+
+    // An inode with a wrong checksum is passed over like one that cannot be read.
+    if let Some(v) = tmp.linux_mkfs("extra_attr,inode_checksum", 64) {
+        assert_eq!(in_child(|| {
+            let (disk, f, port) = mount_image(v.clone());
+            fill(&f, &files[1..], &data);
+            f.sync_fs(true).unwrap(); // (so that the journal of the unmount has no summaries, which would undo the damage below)
+            let nids: Vec<u8> = files[1..].iter().flat_map(|(n, _)| (lk(&f, f.root(), n).unwrap().0 as u32).to_le_bytes()).collect();
+            assert!(crate::unmount("/m", port));
+            std::fs::write(&out, disk.image()).unwrap();
+            std::fs::write(&n, nids).unwrap();
+            0
+        }), 0);
+        let (mut l, ids) = (std::fs::read(&out).unwrap(), std::fs::read(&n).unwrap());
+        let sb = SbInfo::parse(&l[..B].try_into().unwrap()).unwrap();
+        let at = |l: &[u8], k: usize| { let nid = r32(&ids, k * 4); r32(l, sb.nat_addr(nid / NAT_ENTRY_PER_BLK as u32) as usize * B + nid as usize % NAT_ENTRY_PER_BLK * NAT_ENTRY_SIZE + 5) as usize * B };
+        let entry = |a: u32| { let r = a - sb.main_blkaddr; (sb.main_blkaddr - sb.seg_cnt_ssa * sb.blocks_per_seg + r / sb.blocks_per_seg) as usize * B + (r % sb.blocks_per_seg) as usize * SSA_ENTRY };
+        let last = inode_get_blkaddr(&l[at(&l, 30)..][..B], 0);
+        assert!(r32(&l, entry(last)) == r32(&ids, 30 * 4));
+        let want = l[entry(last)..][..SSA_ENTRY].to_vec();
+        l[entry(last)..][..SSA_ENTRY].fill(0);
+        let x = at(&l, 3) + 70;
+        l[x] ^= 1; // (i_generation)
+        let (r, got) = walk(&l, "ssafix", none);
+        assert_eq!(r, said(1, 1, 0));
+        assert!(got[entry(last)..][..SSA_ENTRY] == want[..], "nothing behind the bad inode was put right");
+    }
+
+    // A volume that is right is walked without a block more in the cache.
+    assert_eq!(in_child(|| {
+        let (_, _, port) = mount_opts(img.clone(), "ssafix");
+        let cached = || lock_vol(port).unwrap().cache.meta.iter().filter(|m| m.blk_no != NULL_BLK).count();
+        lock_vol(port).unwrap().cache.drop_clean();
+        let before = cached();
+        assert_eq!(ssafix::run(port), Some(ssafix::Report::default()));
+        assert_eq!(cached(), before);
+        0
+    }), 0);
+
+    // The walk begins with a mount that may write, or when a read-only one gets to; not without the option, nor for a volume with the mark.
+    let begun = |img: &[u8], ro: bool, opts: &str| in_child(|| {
+        let before = ssafix::STARTS.load(Relaxed);
+        let n = || (ssafix::STARTS.load(Relaxed) - before) as i32;
+        let port = crate::mount_with_opts(drivers::blkdev::register(Disk::new(img.to_vec())).unwrap(), "/m", 0, ro, opts).expect("mount");
         let first = n();
+        assert!(!ro || ssafix::run(port).is_none());
         assert_eq!(remount_by_port(port, false, None), 0);
         10 * first + n()
     });
-    assert_eq!([begun(&bad, false), begun(&bad, true), begun(&img, false), begun(&img, true)], [11, 1, 0, 0]);
+    assert_eq!([(&bad, false), (&bad, true), (&good, false), (&good, true)].map(|(i, ro)| begun(i, ro, "ssafix")), [11, 1, 0, 0]);
+    assert_eq!([begun(&bad, false, ""), begun(&bad, true, "nossafix"), begun(&bad, false, "ssafix,nossafix")], [0, 0, 0]);
 
     // The same with checkpoints in Linux's form: their mark says it, too, before the walk and after it, to every kind of mount.
     for walk in [false, true] {
         assert_eq!(in_child(|| {
-            let (disk, f, port) = mount_opts(bad.clone(), "lxcp");
+            let (disk, f, port) = mount_opts(bad.clone(), "lxcp,ssafix");
             assert!(lock_vol(port).unwrap().dur.lx.is_some());
             mk(&f, f.root(), "new", false);
             f.sync_fs(true).unwrap();
-            if walk { assert!(ssafix::run(port).unwrap() > 1000); }
+            if walk { assert!(ssafix::run(port).is_some_and(|r| r.fixed > 1000 && r.unread + r.left == 0)); }
             mk(&f, f.root(), "newer", false);
             f.sync_fs(true).unwrap();
             std::fs::write(&out, disk.image()).unwrap();
             0
         }), 0);
         let img = std::fs::read(&out).unwrap();
-        for opts in ["lxcp", "nolxcp"] {
+        for (opts, know) in [("lxcp,ssafix", walk), ("nolxcp,ssafix", walk), ("lxcp", false)] {
             assert_eq!(in_child(|| {
                 let (_, _, port) = mount_opts(img.clone(), opts);
-                assert_eq!(lock_vol(port).unwrap().ssa_ok, walk, "{opts}");
+                assert_eq!(lock_vol(port).unwrap().ssa_ok, know, "{opts}");
                 lock_vol(port).unwrap().ssa_ok = false;
-                assert_eq!(ssafix::run(port).unwrap() == 0, walk, "{opts}");
+                let r = ssafix::run(port);
+                assert!(if opts == "lxcp" { r.is_none() } else { (r.unwrap().fixed == 0) == walk }, "{opts}: {r:?}");
                 0
             }), 0);
         }
@@ -1094,7 +1197,7 @@ fn wrong_owners() {
     let Ok(p) = std::env::var("F2FS_WRONG_OWNERS") else { return };
     let img = std::fs::read(&p).unwrap();
     assert_eq!(in_child(|| {
-        let (disk, _, port) = mount_image(img.clone());
+        let (disk, _, port) = mount_opts(img.clone(), "ssafix");
         println!("{p}: {:?}", ssafix::run(port));
         assert!(crate::unmount("/m", port));
         std::fs::write(format!("{p}.out"), disk.image()).unwrap();
