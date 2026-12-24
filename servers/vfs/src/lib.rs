@@ -90,6 +90,8 @@ mod procmem;
 pub mod sysctl;
 pub mod cwdref;
 mod taskdirs;
+#[cfg(test)]
+mod hoststubs;
 pub use fscore::text::Text;
 use procmem::MapsKind;
 
