@@ -129,7 +129,7 @@ def main():
 
     try:
         if one_mode(arch, run_id, "untimed", img, want, base, check) == "skip":
-            print("SKIP nvmedrop: this aarch64 guest has no GICv3 ITS, so no MSI-X (GICv2 host or HVF)")
+            print("nvmedroptest: SKIP (this aarch64 guest has no GICv3 ITS, so no MSI-X)")
             return 0
         one_mode(arch, run_id, "timed", img, want, base, check)
     finally:

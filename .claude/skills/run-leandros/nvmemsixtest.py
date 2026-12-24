@@ -142,7 +142,7 @@ def main():
     try:
         c1 = one_mode(arch, run_id, "1", img, want, base, check)
         if c1 == "skip":
-            print("SKIP nvmemsix: this aarch64 guest has no GICv3 ITS, so no MSI-X (GICv2 host or HVF)")
+            print("nvmemsixtest: SKIP (this aarch64 guest has no GICv3 ITS, so no MSI-X)")
             return 0
         c0 = one_mode(arch, run_id, "0", img, want, base, check)
         print(f"info: workload CPU ticks msix=1 {c1} vs polled {c0}")

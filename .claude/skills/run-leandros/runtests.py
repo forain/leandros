@@ -641,7 +641,8 @@ NIGHT_SLOW = [
                 "host:f2fsumdltest.py",  # 6 rounds of 40 s and a boot: about 5 min, limit 15
                 "host:kexecstealtest.py",
                 "host:netroamtest.py",
-                "host:nvmeqtest.py",
+                "host:nvmeqtest.py queued serial polled nodbbuf timeout",
+                "host:nvmeqtest.py irqaff",  # by itself: a skip of its own where the guest has no MSI-X
                 "host:pagecache-crashtest.py",
                 "host:udiskstest.py",  # two boots, not timed yet: limit 30 min
                 "host:xfsrecov.py",
@@ -1227,7 +1228,7 @@ SUITES = {
     "blksteal": ["host:blkstealtest.py"],
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
-    "nvmeq": ["host:nvmeqtest.py"],
+    "nvmeq": ["host:nvmeqtest.py queued serial polled nodbbuf timeout", "host:nvmeqtest.py irqaff"],
     "blkfua": ["host:blkfuatest.py --dev nvme", "host:blkfuatest.py --dev virtio"],  # lane xfsw2: raw_write_flags + owned fence
     "blkbatch": ["host:blkbatchtest.py"],  # lane blkbatch: ktest=blkbatch (merged/batched writes on a scratch NVMe)
     "blkzc": ["host:blkzctest.py"],
@@ -1627,6 +1628,7 @@ HOST_TIMEOUTS["wdttest.py"] = 2100  # wdtd on a full and a read-only disk, a han
 HOST_TIMEOUTS["a64itstest.py"] = 900  # three boots; about 6 minutes emulated
 HOST_TIMEOUTS["nvmemsixtest.py"] = 600
 HOST_TIMEOUTS["nvmedroptest.py"] = 600
+HOST_TIMEOUTS["nvmeqtest.py"] = 1200  # six boots: 270 s on a Mac, over 300 s on a Pi 5 with two other guests
 HOST_TIMEOUTS["droptest.py"] = 1800  # two boots, up to three runs of 600 s
 HOST_TIMEOUTS["fastbuildtest.py"] = 5400
 HOST_TIMEOUTS["stepaudittest.py"] = 7200
@@ -1732,7 +1734,8 @@ HOST_NEEDS_GL = {"blanktest.py", "portalshottest.py", "powerctltest.py"}
 HOST_NEEDS_GICV3 = {"host:stoplocktest.py --only fiq"}   # KVM on a Pi 5 gives a guest the GICv2 of the host; the test sees it in the guest
 # One part of a test that needs something of QEMU which the builds for the Pi 5 and the Mac may lack. The x86_64 hosts have it:
 # there a skip is a failure.
-HOST_NEEDS_QEMU = {"host:usbfstest.py --only altset": "usb-redir", "host:usbunplugtest.py emptyhot": "virgl"}
+HOST_NEEDS_QEMU = {"host:usbfstest.py --only altset": "usb-redir", "host:usbunplugtest.py emptyhot": "virgl",
+                   **dict.fromkeys(("host:nvmeqtest.py irqaff", "host:nvmedroptest.py", "host:nvmemsixtest.py"), "a GICv3 ITS")}
 # Guest commands that only pass on a hardware renderer (RC=2 = softpipe fallback): without --gpu
 # virgl|venus they are reported as skipped (not runnable here), with a GPU they run and are required.
 GPU_ONLY_CMDS = {"/bin/gpuprobe gl"}
@@ -1973,7 +1976,7 @@ def host_run(c, timeout, arch=None, scale=1.0):
         return {"rc": 0, "status": "skip", "secs": 0.0,
                 "output": f"SKIP {script}: needs a QEMU with virtio-gpu-gl-pci and egl-headless (this host's has none)\n"}
     timeout = max(timeout, HOST_TIMEOUTS.get(script, 0) * scale)
-    env = dict(os.environ)
+    env = dict(os.environ, PYTHONUNBUFFERED="1")  # what a test had printed when its time ran out is not lost
     if arch:
         env["LEANDROS_TEST_ARCH"] = arch
     own = self_boots(c)
