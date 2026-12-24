@@ -30,15 +30,18 @@ const MIRROR_RX_SLOTS: usize = 256;
 /// largest datagram both ways (a send leaves through the mirror on the
 /// destination's interface; with 32 KiB a 64 KiB datagram never fit).
 fn new_mirror_socket() -> Option<udp::Socket<'static>> {
-    let rxb = alloc_net_buf(128 * 1024, 16 * 1024)?;
-    let txb = alloc_net_buf(128 * 1024, 8 * 1024)?;
+    let rxb = alloc_net_buf(128 * 1024, 16 * 1024, 8 * 1024, For::Caller)?;
+    let txb = alloc_net_buf(128 * 1024, 8 * 1024, 0, For::Caller)?;
     // About what Linux's default receive buffer holds of small datagrams (212992 bytes, 768 each):
     // with 64 slots a sender on another CPU overran the reader before it was awake.
     let mut slots = alloc::vec::Vec::new();
     slots.try_reserve_exact(MIRROR_RX_SLOTS).ok()?;
     slots.resize(MIRROR_RX_SLOTS, udp::PacketMetadata::EMPTY);
-    let rx = udp::PacketBuffer::new(slots, rxb);
-    let tx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 32], txb);
+    let mut rx = udp::PacketBuffer::new(slots, rxb);
+    let mut tx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 32], txb);
+    let cg = mm::memcg::current();
+    rx.count_for(cg, sock_count);
+    tx.count_for(cg, sock_count);
     Some(udp::Socket::new(rx, tx))
 }
 

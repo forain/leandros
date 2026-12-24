@@ -459,6 +459,21 @@ pub fn refused_by_limit() -> Option<bool> {
     (v != 0).then(|| memcg_step(v as crate::cgroup::CgId, (v >> 16) as usize))
 }
 
+/// Charge `pages` pages of kernel memory to the running task's cgroup. At a limit the caller waits up to 5 s until page cache was
+/// given back or a process there has ended. None: there is no room, or the caller may not wait.
+pub fn kernel_charge(kind: usize, pages: usize) -> Option<mm::memcg::Owned> {
+    let cg = mm::memcg::current();
+    let mut end = 0;
+    loop {
+        let node = match mm::memcg::Owned::new(cg, kind, pages) { Ok(o) => return Some(o), Err(n) => n };
+        mm::memcg::count(node, mm::memcg::EV_MAX);
+        let now = crate::monotonic_ns();
+        if end == 0 { end = now + 5_000_000_000; }
+        if now > end || !crate::irqctx::can_sleep() || crate::signal::fatal_signal_pending() || !memcg_step(node, pages) { return None; }
+        crate::kthread::msleep(1);
+    }
+}
+
 /// One step towards `cg` having room for `need` pages: true when it has, or when its page cache gave pages back, is being written back,
 /// or when a victim is on its way out or was just chosen.
 pub fn memcg_step(cg: crate::cgroup::CgId, need: usize) -> bool {

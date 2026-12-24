@@ -1041,6 +1041,15 @@ pub fn alloc_kstack() -> Option<usize> {
     Some(va)
 }
 
+/// [`alloc_kstack`] for a thread that a program makes: it counts for the memory limit of its cgroup, which may first have to make
+/// room. Call without a lock.
+pub fn alloc_user_kstack() -> Option<usize> {
+    let by = oom::kernel_charge(mm::memcg::STACK, KERNEL_STACK_SIZE / mm::buddy::PAGE_SIZE)?;
+    let base = alloc_kstack()?;
+    mm::kstack::set_payer(base, by);
+    Some(base)
+}
+
 /// Release a stack from [`alloc_kstack`].
 pub fn free_kstack(base_virt: usize) {
     if base_virt == 0 { return; }

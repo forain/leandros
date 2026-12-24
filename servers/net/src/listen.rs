@@ -49,14 +49,24 @@ use crate::listenq::{maintain_one, ready_state};
 
 /// The backlog of each listener (`listenq::backlog`), for the stacks it is
 /// put on later. A leaf lock, taken under a stack lock.
-static BACKLOGS: Mutex<alloc::collections::BTreeMap<u32, usize>> = Mutex::new(alloc::collections::BTreeMap::new());
+///
+/// With it the page of memory that the listener counts for the cgroup that called listen(2): the sockets made for it later, by
+/// whoever runs the stack, count for the same one, and its number is not given to another cgroup meanwhile.
+static BACKLOGS: Mutex<alloc::collections::BTreeMap<u32, (usize, u16, mm::memcg::Owned)>> = Mutex::new(alloc::collections::BTreeMap::new());
 
 /// listen(2) with `asked` on listener `lid` of namespace `ns`, the first one
 /// (before `create_all`) or a repeated one.
 pub(crate) fn set_backlog(ns: u16, lid: u32, asked: i32) {
     let max = sched::ns::netctl_find(b"core/somaxconn").map_or(4096, |k| sched::ns::netctl_get(ns, k));
     let n = crate::listenq::backlog(asked, max);
-    if BACKLOGS.lock().insert(lid, n).is_none() { return; }
+    {
+        let cg = mm::memcg::current();
+        let mut b = BACKLOGS.lock();
+        match b.get_mut(&lid) {
+            Some(e) => e.0 = n,
+            None => { b.insert(lid, (n, cg, mm::memcg::Owned::force(cg, mm::memcg::SOCK, 1))); return; }
+        }
+    }
     for sid in sids_of(lid) {
         if let Some(l) = stack_for(sid).as_mut().and_then(|s| s.listens.iter_mut().find(|l| l.lid == lid)) { l.backlog = n; }
     }
@@ -67,7 +77,7 @@ pub(crate) fn set_backlog(ns: u16, lid: u32, asked: i32) {
 /// The server's side of `listenq`, for a stack of this network namespace.
 struct Srv(u16);
 impl crate::listenq::Host for Srv {
-    fn arm(&mut self, set: &mut SocketSet<'static>, l: &Listen) -> Option<SocketHandle> { new_arm(set, l.ep, l.fam, l.cap) }
+    fn arm(&mut self, set: &mut SocketSet<'static>, l: &Listen) -> Option<SocketHandle> { new_arm(set, l.lid, l.ep, l.fam, l.cap) }
     fn next_seq(&mut self) -> u64 { INET_SEQ_GEN.fetch_add(1, Ordering::Relaxed) }
     fn syncookies(&mut self) -> u32 {
         // The place in the sysctl table never changes, and this runs after every poll.
@@ -151,9 +161,10 @@ fn listen_ep(local: IpEndpoint) -> IpListenEndpoint {
 }
 
 /// A fresh LISTEN socket for `ep` in `set`.
-fn new_arm(set: &mut SocketSet<'static>, ep: IpListenEndpoint, fam: Option<IpVersion>, cap: usize) -> Option<SocketHandle> {
+fn new_arm(set: &mut SocketSet<'static>, lid: u32, ep: IpListenEndpoint, fam: Option<IpVersion>, cap: usize) -> Option<SocketHandle> {
     if !set.try_reserve_slot() { return None; }
-    let mut socket = new_tcp_socket(set, cap)?;
+    let cg = BACKLOGS.lock().get(&lid).map_or(0, |b| b.1);
+    let mut socket = new_tcp_socket(set, cap, For::Cgroup(cg))?;
     socket.set_family(fam);
     socket.listen(ep).ok()?;
     Some(set.add(socket))
@@ -182,9 +193,9 @@ fn try_create(sid: Sid, lid: u32, local: IpEndpoint, v6only: bool) -> Result<boo
     let fam = wildcard_family(local.addr, v6only);
     // Room for the entry first: an armed socket without one would take SYNs for nobody.
     if mm::failinj::fail(mm::failinj::NET_LISTEN) || s.listens.try_reserve(1).is_err() || !s.interface.add_listening(ep, fam) { return Err(()); }
-    let backlog = BACKLOGS.lock().get(&lid).copied().unwrap_or(crate::listenq::ACCEPT_MAX);
+    let backlog = BACKLOGS.lock().get(&lid).map(|b| b.0).unwrap_or(crate::listenq::ACCEPT_MAX);
     // A failed arm (no memory) leaves the entry without one, as a full queue does: `maintain_one` arms it later.
-    let arm = new_arm(&mut s.socket_set, ep, fam, crate::shard::big_cap(sid));
+    let arm = new_arm(&mut s.socket_set, lid, ep, fam, crate::shard::big_cap(sid));
     s.listens.push(Listen { lid, ep, fam, cap: crate::shard::big_cap(sid), backlog, arm, queue: alloc::vec::Vec::new(), seq: 0,
         cookies: sid as usize != LO as usize && (sid as usize) < iface::SHARD_BASE && s.loopback_dev.is_none(), cookies_until: 0 });
     if let Some(b) = shard_bit(sid) { *SHARD_MASK.lock().entry(lid).or_insert(0) |= b; }
