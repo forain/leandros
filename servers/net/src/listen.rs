@@ -99,7 +99,14 @@ pub(crate) fn new_lid() -> u32 {
 }
 
 /// The stacks a listener on `local` lives on.
-pub(crate) fn stacks_for(ns: u16, local: IpEndpoint) -> alloc::vec::Vec<Sid> {
+/// `dev`: of interface number `dev` only (`bounddev`), unless 0.
+pub(crate) fn stacks_for(ns: u16, local: IpEndpoint, dev: u32) -> alloc::vec::Vec<Sid> {
+    let mut v = stacks_of(ns, local);
+    if dev != 0 { v.retain(|&s| bounddev::allows(dev, s)); }
+    v
+}
+
+fn stacks_of(ns: u16, local: IpEndpoint) -> alloc::vec::Vec<Sid> {
     let mut v = alloc::vec::Vec::new();
     let dynamic = crate::vif::ns_sids_dyn(ns);
     if ns != 0 {
@@ -164,12 +171,29 @@ pub(crate) fn create(sid: Sid, lid: u32, local: IpEndpoint, v6only: bool) -> boo
 
 /// Put listener `lid` on every stack of `ns` that `local` covers. `Ok(n)`: it is on all `n` that exist. Err: one had no
 /// memory for it; it is on none then, as a listener that some interface does not reach must not pass for one.
-pub(crate) fn create_all(ns: u16, lid: u32, local: IpEndpoint, v6only: bool) -> Result<usize, ()> {
+pub(crate) fn create_all(ns: u16, lid: u32, local: IpEndpoint, v6only: bool, dev: u32) -> Result<usize, ()> {
     let mut n = 0;
-    for sid in stacks_for(ns, local) {
+    for sid in stacks_for(ns, local, dev) {
         match try_create(sid, lid, local, v6only) { Ok(there) => n += there as usize, Err(()) => { destroy_all(lid); return Err(()); } }
     }
     Ok(n)
+}
+
+/// The option value `dev` of a listener changed: it goes on the stacks that covers and off all others. ENOMEM: as before.
+pub(crate) fn rebind(ns: u16, lid: u32, local: IpEndpoint, v6only: bool, dev: u32) -> Result<(), i32> {
+    let has = |sid: Sid| stack_for(sid).as_ref().is_some_and(|s| s.listens.iter().any(|l| l.lid == lid));
+    let mut new = alloc::vec::Vec::new();
+    for sid in stacks_for(ns, local, dev).into_iter().filter(|&s| !has(s)) {
+        if new.try_reserve(1).is_err() || try_create(sid, lid, local, v6only).is_err() {
+            for s in new { destroy(s, lid); }
+            return Err(-12);
+        }
+        new.push(sid);
+    }
+    REGISTRY.lock().update(lid, (local, v6only, dev)); // for the stacks to come
+    for sid in sids_of(lid).filter(|&s| !bounddev::allows(dev, s)) { destroy(sid, lid); }
+    sched::wake_poll_key(wake_key(lid));
+    Ok(())
 }
 
 /// `Ok(false)`: no such stack; `Err`: no memory. Takes that stack's lock.
@@ -216,8 +240,8 @@ pub(crate) fn shard_sids_of(lid: u32) -> impl Iterator<Item = Sid> {
 /// The registered listeners a netns-0 loopback connect to `remote` would reach, as (lid, endpoint, v6only).
 pub(crate) fn covering(remote: IpEndpoint) -> alloc::vec::Vec<(u32, IpEndpoint, bool)> {
     let fam = match remote.addr { IpAddress::Ipv4(_) => IpVersion::Ipv4, _ => IpVersion::Ipv6 };
-    REGISTRY.lock().snapshot().into_iter().filter_map(|(lid, (local, v6only))| {
-        let ok = local.port == remote.port
+    REGISTRY.lock().snapshot().into_iter().filter_map(|(lid, (local, v6only, dev))| {
+        let ok = bounddev::allows(dev, LO) && local.port == remote.port
             && (local.addr.is_unspecified() || local.addr == remote.addr)
             && wildcard_family(local.addr, v6only).map_or(true, |f| f == fam);
         ok.then_some((lid, local, v6only))
@@ -233,18 +257,18 @@ pub(crate) fn recheck(sid: Sid, lid: u32) -> bool {
 }
 
 /// Every live listener, for stacks built after it (`latestack`).
-static REGISTRY: Mutex<crate::latestack::Registry<(IpEndpoint, bool)>> = Mutex::new(crate::latestack::Registry::new());
+static REGISTRY: Mutex<crate::latestack::Registry<(IpEndpoint, bool, u32)>> = Mutex::new(crate::latestack::Registry::new());
 
 /// Record listener `lid` before it is put on the existing stacks.
-pub(crate) fn register(lid: u32, local: IpEndpoint, v6only: bool) { REGISTRY.lock().register(lid, (local, v6only)); }
+pub(crate) fn register(lid: u32, local: IpEndpoint, v6only: bool, dev: u32) { REGISTRY.lock().register(lid, (local, v6only, dev)); }
 
 /// Stack `sid` was just built: put every registered listener that belongs
 /// on it there. Returns how many it carries. Caller holds no net lock.
 pub(crate) fn adopt(sid: Sid) -> usize {
     let snap = REGISTRY.lock().snapshot();
     let mut missed = (0usize, 0u16);
-    let n = crate::latestack::adopt(&snap, |(local, _)| stacks_for(0, *local).contains(&sid),
-        |lid, (local, v6only)| match try_create(sid, lid, *local, *v6only) {
+    let n = crate::latestack::adopt(&snap, |(local, _, dev)| stacks_for(0, *local, *dev).contains(&sid),
+        |lid, (local, v6only, _)| match try_create(sid, lid, *local, *v6only) {
             Ok(there) => there,
             Err(()) => { missed = (missed.0 + 1, local.port); false }
         },
@@ -402,8 +426,8 @@ pub(crate) fn proc_listen(w: &mut dyn core::fmt::Write, ns: u16) {
     }
     // (Only those of namespace 0 are registered.)
     if ns != 0 { return; }
-    for (lid, (local, _)) in REGISTRY.lock().snapshot() {
-        let want = stacks_for(0, local);
+    for (lid, (local, _, dev)) in REGISTRY.lock().snapshot() {
+        let want = stacks_for(0, local, dev);
         let on = want.iter().filter(|sid| have.contains(&(**sid, lid))).count();
         let _ = write!(w, "registered lid {} {} on {}/{}", lid, local, on, want.len());
         for sid in want.iter().filter(|sid| !have.contains(&(**sid, lid))) { let _ = write!(w, " missing {}", name(*sid)); }

@@ -70,7 +70,7 @@ const SOCK: &[Opt] = &[
     o(SOL_SOCKET, 22, "SO_SECURITY_AUTHENTICATION", Errno(ENOPROTOOPT)),
     o(SOL_SOCKET, 23, "SO_SECURITY_ENCRYPTION_TRANSPORT", Errno(ENOPROTOOPT)),
     o(SOL_SOCKET, 24, "SO_SECURITY_ENCRYPTION_NETWORK", Errno(ENOPROTOOPT)),
-    o(SOL_SOCKET, 25, "SO_BINDTODEVICE", Errno(ENOPROTOOPT)),
+    o(SOL_SOCKET, 25, "SO_BINDTODEVICE", Real),
     o(SOL_SOCKET, 26, "SO_ATTACH_FILTER", Errno(ENOPROTOOPT)),
     o(SOL_SOCKET, 27, "SO_DETACH_FILTER", Errno(ENOENT)), // no filter is ever attached
     o(SOL_SOCKET, 28, "SO_PEERNAME", Errno(ENOPROTOOPT)), // read only
@@ -107,7 +107,7 @@ const SOCK: &[Opt] = &[
     o(SOL_SOCKET, 59, "SO_PEERGROUPS", Errno(ENOPROTOOPT)), // read only
     o(SOL_SOCKET, 60, "SO_ZEROCOPY", Errno(ENOPROTOOPT)),
     o(SOL_SOCKET, 61, "SO_TXTIME", Errno(ENOPROTOOPT)),
-    o(SOL_SOCKET, 62, "SO_BINDTOIFINDEX", Errno(ENOPROTOOPT)),
+    o(SOL_SOCKET, 62, "SO_BINDTOIFINDEX", Real),
     o(SOL_SOCKET, 63, "SO_TIMESTAMP_NEW", Ignored("the control message is missing, which a reader sees")),
     o(SOL_SOCKET, 64, "SO_TIMESTAMPNS_NEW", Ignored("the control message is missing, which a reader sees")),
     o(SOL_SOCKET, 65, "SO_TIMESTAMPING_NEW", Errno(ENOPROTOOPT)),

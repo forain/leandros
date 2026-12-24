@@ -28,6 +28,14 @@ pub(crate) fn route_in_ns(ns: u16, dst: [u8; 4]) -> Option<Sid> {
     select(st, &v, dst)
 }
 
+/// Does namespace `ns` have a route to `dst` over `sid`?
+pub(crate) fn route_via(ns: u16, dst: [u8; 4], sid: Sid) -> bool {
+    let n = NETNS.lock();
+    let Some(st) = n.get(&ns) else { return false };
+    let v = VIFS.lock();
+    select_via(st, &v, dst, Some(sid)).is_some()
+}
+
 /// The dynamic sids of `ns` (empty until something creates one).
 pub(crate) fn ns_sids_dyn(ns: u16) -> Vec<Sid> {
     let n = NETNS.lock();

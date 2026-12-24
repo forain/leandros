@@ -1589,6 +1589,8 @@ struct SockOpts {
     recv6:     u8,
     /// ICMP6_FILTER of a raw ICMPv6 socket: a set bit blocks that type.
     icmp6f:    [u32; 8],
+    /// The interface it is bound to, by number (`bounddev`); 0 = none.
+    dev:       u32,
 }
 
 /// Linux's `net.core.wmem_default` / `rmem_default`: an AF_UNIX socket's
@@ -1656,7 +1658,7 @@ impl SockOpts {
     const DEFAULT: Self = Self { nodelay: false, keepalive: false, keepidle: 0, keepintvl: 0, keepcnt: 0,
                                  reuseport: false, broadcast: false, gso: 0, shut: 0,
                                  mc_noloop: false, mc_ttl: 1, mc_if: 0, mc_addr: [0; 4], ttl: 0, hops0: false, tos: 0, pmtud1: 0, dontfrag: false,
-                                 recv: 0, bind_lock: 0, rcvtimeo: 0, sndtimeo: 0, linger: false, linger_s: 0, rcvbuf: 0, cork: false, user_timeout: 0, sndbuf: 0, passcred: false, dg_peer: 0, dg_wait: 0, v6only: false, recv6: 0, icmp6f: [0; 8] };
+                                 recv: 0, bind_lock: 0, rcvtimeo: 0, sndtimeo: 0, linger: false, linger_s: 0, rcvbuf: 0, cork: false, user_timeout: 0, sndbuf: 0, passcred: false, dg_peer: 0, dg_wait: 0, v6only: false, recv6: 0, icmp6f: [0; 8], dev: 0 };
 }
 
 /// The rows of descriptions with a non-default `SockOpts`.
@@ -2383,6 +2385,9 @@ fn bind_conflict(tbls: &SockTables, pid: u32, me: &SockEntry, ip: IpAddress, por
                 }
                 _ => continue,
             };
+            // Two sockets on two interfaces do not meet (Linux: sk_bound_dev_if).
+            let dev = sock_opts(e.ofd).dev;
+            if dev != 0 && my_opts.dev != 0 && dev != my_opts.dev { continue; }
             if !bind_addrs_overlap(addr, sock_opts(e.ofd).v6only, ip, my_v6only) { continue; }
             if my_reuseport && sock_opts(e.ofd).reuseport && sched::euid_of(t.pid) == my_uid { continue; }
             if me.reuseaddr && e.reuseaddr && !(tcp && listening) { continue; }
@@ -4395,7 +4400,9 @@ fn mcast_if_sid(ns: impl FnOnce() -> u16, ofd: u32, dst: IpAddress) -> Option<Si
         IpAddress::Ipv4(d) => if !d.is_multicast() && d.0 != [255; 4] { return None; },
         IpAddress::Ipv6(d) => if !d.is_multicast() { return None; },
     }
-    let ifx = sock_opts(ofd).mc_if;
+    let o = sock_opts(ofd);
+    if o.dev != 0 { return bounddev::sid(ns(), ofd).ok().flatten(); }
+    let ifx = o.mc_if;
     if ifx == 0 { return None; }
     let sid = ifx - 1;
     // lo takes IPv6 multicast only (the local copy of `inject_frame`).
@@ -4419,6 +4426,7 @@ mod rxturn;
 mod udpany;
 mod icmpany;
 mod icmpconn;
+mod bounddev;
 mod syngate;
 mod sysnet;
 mod lotap;
@@ -5678,7 +5686,7 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<
             }
             // A link-local address needs its interface named (Linux inet6_bind: EINVAL without a scope id).
             if ip6::needs_scope(ip) {
-                if let Err(e) = ip6::scope_sid(sock_netns(pid, slot), parsed.scope) { return err_reply(e); }
+                if let Err(e) = bounddev::scope(sock_netns(pid, slot), sock_entry(pid, fd).map_or(0, |e| e.ofd), parsed.scope) { return err_reply(e); }
             }
             // The loopback of a fresh network namespace is DOWN and has no
             // address yet. Those of its other interfaces are looked up below.
@@ -5691,6 +5699,7 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<
             if !ip.is_unspecified() && !is_loopback_addr(ip) && stack_holding(sock_netns(pid, slot), ip).is_none() {
                 return err_reply(-99); // EADDRNOTAVAIL
             }
+            if let Err(e) = bounddev::check_addr(sock_netns(pid, slot), sock_entry(pid, fd).map_or(0, |e| e.ofd), ip) { return err_reply(e); }
 
             // TIME_WAIT is a leaf lock, so its snapshot is taken before
             // SOCK_TABLES and never underneath it.
@@ -5793,7 +5802,7 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<
                 // clients make: on one stack, a datagram arriving through
                 // another interface was refused with a port unreachable and
                 // its sends left by the first stack's route (lane udp2).
-                let server = ip.is_unspecified();
+                let server = ip.is_unspecified() && sock_opts(me.ofd).dev == 0;
                 // A non-initial netns with neither a loopback that is up nor a
                 // tun/tap: its UDP bind stays a pure table entry, no host-stack
                 // socket (unreachable). With a tun/tap it receives from the
@@ -5943,20 +5952,21 @@ fn handle_listen(pid: u32, fd: usize, backlog: usize) -> Message {
         // Registered first: a stack built after this point (wifi0, once
         // its MAC is known) adopts the listener (`listen::adopt`).
         let lns = tbl.socks[slot].netns();
-        let v6only = tbl.socks[slot].domain == AF_INET6 as u8 && sock_opts(tbl.socks[slot].ofd).v6only;
+        let lo = sock_opts(tbl.socks[slot].ofd);
+        let (v6only, dev) = (tbl.socks[slot].domain == AF_INET6 as u8 && lo.v6only, lo.dev);
         let lid = listen::new_lid();
         listen::set_backlog(lns, lid, backlog as i32);
         if lns != 0 {
             // A non-initial netns: the listener lives on its own lo stack, if
             // that exists. With lo never brought up it is a table entry only
             // (port space, nothing reachable), as on Linux.
-            if listen::create_all(lns, lid, local, v6only).is_err() { return err_reply(-12); }
+            if listen::create_all(lns, lid, local, v6only, dev).is_err() { return err_reply(-12); }
             tbl.socks[slot].state = SockState::InetListening { lid, local };
             share_state(&mut *tbls, pid, slot);
             return ok_reply();
         }
-        listen::register(lid, local, v6only);
-        match listen::create_all(lns, lid, local, v6only) {
+        listen::register(lid, local, v6only, dev);
+        match listen::create_all(lns, lid, local, v6only, dev) {
             Ok(0) => { listen::destroy_all(lid); return err_reply(-100); } // ENETDOWN
             Ok(_) => {}
             Err(()) => return err_reply(-12),
@@ -6425,7 +6435,18 @@ fn udp_materialize(pid: u32, slot: usize, dest: Option<IpAddress>, scope: u32, s
     } else {
         ephemeral.ok_or(-98i32)? // EADDRINUSE: range exhausted
     };
-    let sid = match udp_stack(tbl.socks[slot].netns(), local_addr, dest, scope) {
+    let (ns, ofd) = (tbl.socks[slot].netns(), tbl.socks[slot].ofd);
+    let bound = bounddev::sid(ns, ofd)?;
+    let server = server && bound.is_none();
+    let sid = match bound {
+        Some(s) => match dest {
+            Some(d) if ip6::needs_scope(d) => bounddev::scope(ns, ofd, scope),
+            Some(d) => bounddev::route(ns, ofd, d),
+            None => Ok(s),
+        },
+        None => udp_stack(ns, local_addr, dest, scope),
+    };
+    let sid = match sid {
         Ok(s) => s,
         Err(_) if server && tbl.socks[slot].netns() == 0 => LO,
         Err(e) => return Err(e),
@@ -6587,7 +6608,7 @@ fn nft_output_dnat(pid: u32, fd: usize, slot: usize, ip: IpAddress, ep: IpEndpoi
         _ => return (ip, ep),
     };
     let (mut m, v6) = if ns != 0 {
-        let oif = iface::route_select(ns, ip).and_then(vif::rule_if).map_or(nfnl::Ifc::NONE, |v| v.1);
+        let oif = bounddev::route(ns, fd_ofd(pid, fd).unwrap_or(0), ip).ok().and_then(vif::rule_if).map_or(nfnl::Ifc::NONE, |v| v.1);
         let m = nfnl::Pkt { l4, dport: ep.port, oif, local: vif::is_addr_in(ns, ip), ..nfnl::Pkt::BLANK };
         // The source is chosen with the route, after this: one of the interface, or the same address.
         match ip {
@@ -6665,7 +6686,7 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
         // holding a bound local address. Decided once, here, and recorded in
         // the socket state so every later send/recv/poll/close looks in the
         // same socket set: an established flow stays on its interface.
-        let (bound_addr, dgram_ofd) = {
+        let (bound_addr, dgram_ofd, ofd) = {
             let tbls = SOCK_TABLES.read();
             let e = tbls.of(pid)
                 .and_then(|t| t.socks.get(slot).filter(|e| e.in_use).cloned());
@@ -6673,7 +6694,8 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
                 SockState::InetBound { local_endpoint, .. } => Some(local_endpoint.addr),
                 _ => None,
             }),
-             e.filter(|e| is_inet(e.domain) && e.sock_type == SOCK_DGRAM as u8).map(|e| e.ofd))
+             e.as_ref().filter(|e| is_inet(e.domain) && e.sock_type == SOCK_DGRAM as u8).map(|e| e.ofd),
+             e.map_or(0, |e| e.ofd))
         };
         if let Some(ofd) = dgram_ofd {
             // A broadcast peer needs SO_BROADCAST (Linux ip4_datagram_connect).
@@ -6684,16 +6706,14 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
         let cns = sock_netns(pid, slot);
         // A link-local peer is reached through the interface its scope id names.
         let scoped = if ip6::needs_scope(remote_ip) {
-            match ip6::scope_sid(cns, parsed.scope) { Ok(s) => Some(s), Err(e) => return err_reply(e) }
+            match bounddev::scope(cns, ofd, parsed.scope) { Ok(s) => Some(s), Err(e) => return err_reply(e) }
         } else { None };
-        let sid = if let Some(s) = scoped { s } else { match bound_addr.filter(|a| cns == 0 && !a.is_unspecified() && !is_loopback_addr(*a))
+        let to_dev = sock_opts(ofd).dev != 0;
+        let sid = if let Some(s) = scoped { s } else { match bound_addr.filter(|a| cns == 0 && !to_dev && !a.is_unspecified() && !is_loopback_addr(*a))
             .and_then(iface::holder_of)
         {
             Some(sid) if !is_loopback_addr(remote_ip) => sid,
-            _ => match iface::route_select(cns, remote_ip) {
-                Some(sid) => sid,
-                None => return err_reply(if cns != 0 { -101 } else { no_route_err() }),
-            },
+            _ => match bounddev::route(cns, ofd, remote_ip) { Ok(sid) => sid, Err(e) => return err_reply(e) },
         } };
 
         // A TCP connect in netns 0 to a registered loopback listener is born in a loopback shard
@@ -7286,6 +7306,16 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     if iface::is_broadcast(ep.addr) && !opts.broadcast { return err_reply(-13); }
                 }
             }
+            // Bound to an interface, the socket is on its stack (`bounddev`): it sends there or not at all.
+            let to_dev = opts.dev != 0;
+            if to_dev {
+                let ns = sock_netns(pid, slot);
+                match dest.map_or_else(|| bounddev::sid(ns, ofd).map(|s| s.unwrap_or(sid)), |ep| bounddev::route(ns, ofd, ep.addr)) {
+                    Ok(s) if s == sid => {}
+                    Ok(_) => return err_reply(-101), // being moved by another thread
+                    Err(e) => return err_reply(e),
+                }
+            }
             // IP_MULTICAST_IF's interface for multicast and limited broadcast.
             let mc_sid = if sock_type == SOCK_DGRAM as u8 { dest.and_then(|ep| mcast_if_sid(|| sock_netns(pid, slot), ofd, ep.addr)) } else { None };
             // A wildcard UDP server answers from the stack the destination
@@ -7300,7 +7330,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             // its address or carrier) moves to the stack the route lookup
             // picks now, keeping its port — unless it is bound to an address.
             // So does one sending multicast through another IP_MULTICAST_IF.
-            if sock_type == SOCK_DGRAM as u8 && mirrors.is_none() {
+            if sock_type == SOCK_DGRAM as u8 && mirrors.is_none() && !to_dev {
                 if let Some(ep) = dest {
                     let to = match mc_sid {
                         Some(m) => Some(m).filter(|&m| m != sid),
@@ -7459,10 +7489,10 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             // The ping socket lives on the stack its first destination routes
             // through, and stays there.
             if ip6::needs_scope(dest_ip) {
-                if let Err(e) = ip6::scope_sid(sock_netns(pid, slot), dscope) { return err_reply(e); }
+                if let Err(e) = bounddev::scope(sock_netns(pid, slot), ofd, dscope) { return err_reply(e); }
             }
-            let scoped = if ip6::needs_scope(dest_ip) { ip6::scope_sid(sock_netns(pid, slot), dscope).ok() } else { None };
-            let sid = match scoped.or_else(|| iface::route_select(sock_netns(pid, slot), dest_ip)) { Some(s) => s, None => return err_reply(if sock_netns(pid, slot) != 0 { -101 } else { no_route_err() }) };
+            let scoped = if ip6::needs_scope(dest_ip) { bounddev::scope(sock_netns(pid, slot), ofd, dscope).ok() } else { None };
+            let sid = match scoped.map_or_else(|| bounddev::route(sock_netns(pid, slot), ofd, dest_ip), Ok) { Ok(s) => s, Err(e) => return err_reply(e) };
             let mut stack = stack_for(sid);
             if stack.is_none() { return err_reply(-100); }
             let s = stack.as_mut().unwrap();
@@ -7528,8 +7558,10 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             // A raw ICMPv6 socket was bound on the default route's stack at socket(); a destination on another
             // stack (::1, a scoped link-local) moves it there.
             let (mut sid, mut socket_handle) = (sid, socket_handle);
+            let way = bounddev::route(sock_netns(pid, slot), ofd, dest_ip);
+            if let (true, Err(e)) = (sock_opts(ofd).dev != 0, way) { return err_reply(e); }
             if sock_is_raw {
-                if let Some(sid2) = iface::route_select(sock_netns(pid, slot), dest_ip) {
+                if let Ok(sid2) = way {
                     // The socket already has a mirror on that stack (`icmpany`): it becomes the primary.
                     let mut promoted = false;
                     if sid2 != sid {
@@ -9977,14 +10009,13 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
                 if !sched::caps::ns_capable_in_of(pid, owner, sched::caps::CAP_NET_RAW)
                     && !sched::caps::ns_capable_in_of(pid, owner, 12 /* CAP_NET_ADMIN */) { return err_reply(-1); }
             }
-            // An empty name (or index 0) unbinds, which is how every socket is.
-            SO_BINDTODEVICE | SO_BINDTOIFINDEX => {
-                if optlen == 0 { return if optname == SO_BINDTODEVICE { ok_reply() } else { err_reply(-22) }; }
-                let first = if optname == SO_BINDTODEVICE { sched::uaccess::read_user::<u8>(optval_ptr).map(|b| b as u32) }
-                    else if optlen < 4 { return err_reply(-22) }
-                    else { sched::uaccess::read_user::<u32>(optval_ptr) };
-                match first { None => return err_reply(-14), Some(0) => return ok_reply(), Some(_) => {} }
+            SO_BINDTODEVICE if is_inet(e.domain) => return bounddev::set_name(pid, fd, &e, optval_ptr, optlen),
+            SO_BINDTOIFINDEX if is_inet(e.domain) => {
+                let Some(v) = sched::uaccess::read_user::<i32>(optval_ptr) else { return err_reply(-14) };
+                return bounddev::set_index(pid, fd, &e, v);
             }
+            // The other families have no interface to send over, or (AF_PACKET) choose it in bind().
+            SO_BINDTODEVICE | SO_BINDTOIFINDEX => return if optlen == 0 { ok_reply() } else { err_reply(-ENOPROTOOPT) },
             _ => {}
         }
     }
@@ -10556,7 +10587,16 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
             if slot < t.socks.len() && t.socks[slot].in_use { Some(t.socks[slot].clone()) } else { None }
         });
         let Some(e) = entry else { return err_reply(-9) };
+        if level == SOL_SOCKET as usize && optname == SO_BINDTODEVICE && is_inet(e.domain) {
+            return match bounddev::name(&e) {
+                Ok((_, 0)) => put_opt(optval_ptr, optlen_ptr, 0, &[]),
+                Ok(_) if cap < 16 => err_reply(-22), // Linux wants room for any name
+                Ok((n, len)) => put_opt(optval_ptr, optlen_ptr, cap, &n[..len]),
+                Err(x) => err_reply(x),
+            };
+        }
         let v: Option<u32> = match (level, optname) {
+            (l, SO_BINDTOIFINDEX) if l == SOL_SOCKET as usize && is_inet(e.domain) => Some(sock_opts(e.ofd).dev),
             (l, SO_TYPE) if l == SOL_SOCKET as usize => Some(e.sock_type as u32),
             (l, SO_DOMAIN) if l == SOL_SOCKET as usize => Some(e.domain as u32),
             // A ping socket (SOCK_DGRAM or SOCK_RAW) is IPPROTO_ICMP, not UDP.
