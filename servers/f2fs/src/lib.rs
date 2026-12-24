@@ -10237,6 +10237,8 @@ pub fn unmount_ex(mount_point: &str, port: u32) -> Option<isize> {
     MMAP_PINS.lock().retain(|&(p, _)| p != ms.port);
     ro_overlay_clear(ms.dev);
     trim::lost_keep(ms.dev, core::mem::take(&mut ms.trim_lost));
+    // (After a lazy unmount only a door still leads to the port, which another mount may get.)
+    vfs_server::close_doors(ms.port);
     // Close IPC port (implicitly unregisters handler)
     port::close(ms.port);
     // Unregister from VFS

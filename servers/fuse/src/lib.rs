@@ -907,6 +907,7 @@ impl Gone {
             send_destroy_wait(ci, Some(id));
         }
         fscore::fast::detach(p);
+        vfs_server::close_doors(p);
         port::close(p);
         let mut g = CONNS.lock();
         let Some(cn) = conn_g(&mut g, ci, Some(id)) else { return };

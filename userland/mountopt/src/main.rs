@@ -1136,6 +1136,27 @@ fn detached(t: &mut T) {
     um(&a);
 }
 
+/// Names below an open directory of a file system that nothing shows any more (MNT_DETACH of its only mount), and its device number,
+/// which the next mount does not get meanwhile.
+fn detached_whole(t: &mut T) {
+    use std::os::unix::fs::MetadataExt;
+    let a = d("a");
+    let s = format!("{a}/s");
+    let make = |x: &str| mnt(&["-t", "tmpfs", "none", &a]).0 == 0 && fs::create_dir(&s).is_ok() && fs::write(format!("{s}/f"), x).is_ok();
+    let ready = make("old");
+    let Ok(dir) = fs::File::open(&s) else { return t.check("mo_detached_whole", false, ready) };
+    let read = |n: &str| ofile(&dir, n, 0).ok().and_then(|f| std::io::read_to_string(f).ok()).unwrap_or_default();
+    let dev = || dir.metadata().map_or(0, |m| m.dev());
+    let before = (read("f"), dev());
+    let u = unsafe { umount2(cs(&a).as_ptr(), 2) };
+    let after = (read("f"), dev());
+    let new = make("new");
+    let other = fs::metadata(&s).map_or(0, |m| m.dev());
+    let last = (read("f"), dev());
+    let free = um(&a);
+    t.check("mo_detached_whole", ready && u == 0 && new && free && before.0 == "old" && after == before && last == before && other != before.1, (u, new, free, before, after, last, other));
+}
+
 /// The flags a mount had last count for its open files once it is gone, not those at the open; also while the last
 /// descriptor on it is closed.
 fn detached_flags(t: &mut T) {
@@ -1580,8 +1601,15 @@ fn cwd_held(t: &mut T) {
         let e = unsafe { umount2(cs(&a).as_ptr(), 0) };
         if e == 0 || errno_of(std::io::Error::last_os_error()) != 16 { return 2; }
         if unsafe { umount2(cs(&a).as_ptr(), 2) } != 0 || fs::metadata(&s).is_ok() { return 3; }
-        if text("f") != "below" || fs::write("h", "y").is_err() || text("h") != "y" { return 4; }
+        if text("f") != "below" { return 4; }
+        if fs::write("h", "y").is_err() { return 7; }
+        if text("h") != "y" { return 8; }
         if in_child(|| if text("h") == "y" { 0 } else { 1 }) != 0 { return 5; }
+        // Another mount in its place, with the same names, is not where the task is.
+        let new = mnt(&["-t", "tmpfs", "none", &a]).0 == 0 && fs::create_dir(&s).is_ok() && fs::write(format!("{s}/f"), "new").is_ok();
+        let still = text("f") == "below" && text("h") == "y" && text(&format!("{s}/f")) == "new";
+        if !um(&a) || !new { return 9; }
+        if !still { return 10; }
         if !go("/") || fs::metadata("h").is_ok() { return 6; }
         0
     });
@@ -2397,6 +2425,7 @@ fn main() {
     over_bind_flags(&mut t);
     covered_dirs(&mut t);
     bind_identity(&mut t);
+    detached_whole(&mut t);
     cwd_held(&mut t);
     umount_names(&mut t);
     proc_flags(&mut t);

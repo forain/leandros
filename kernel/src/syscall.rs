@@ -15155,6 +15155,12 @@ fn umount_force_begin(target: &KPath, other: bool) {
 }
 
 fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
+    let r = umount2_once(target_ptr, umount_flags);
+    // A tmpfs that went with its last mount and is in use: whoever closes the last file ends it.
+    if r == 0 && umount_flags & 2 != 0 && fscore::detach::count() != 0 { crate::fsdetach::start_reaper(); crate::fstype::reap_detached(); }
+    r
+}
+fn umount2_once(target_ptr: usize, umount_flags: usize) -> isize {
     vfs::cwdref::settle();
     let mns = sched::current_mntns();
     if mns != 0 { return sys_umount_ns(mns, target_ptr, umount_flags); }
