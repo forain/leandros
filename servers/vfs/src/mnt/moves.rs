@@ -63,19 +63,19 @@ fn pause() -> Result<(), i32> {
 
 /// The path a call noted. A noted buffer is a NUL-terminated path of the kernel that does not change and lives as long as the
 /// note, which goes first: read it with the shard locked.
-fn noted(c: &CallCtx) -> &[u8] {
-    if c.ptr < 4096 || c.parked { return b""; }
-    unsafe { core::ffi::CStr::from_ptr(c.ptr as *const _) }.to_bytes()
+fn noted(n: &Noted) -> &[u8] {
+    if n.c.ptr < 4096 || n.parked { return b""; }
+    unsafe { core::ffi::CStr::from_ptr(n.c.ptr as *const _) }.to_bytes()
 }
 /// Does thread `pid` have a note at the names, besides that of the buffer `fresh`? Then the rename still waits for it.
 fn holds(pid: u32, pairs: &[Pair], fresh: usize) -> bool {
-    CALLCTX[pid as usize % CC_SHARDS].m.lock().get(&pid).map_or(false, |v| v.iter().any(|c| c.ptr != fresh && pairs.iter().any(|q| q.has(noted(c)))))
+    CALLCTX[pid as usize % CC_SHARDS].m.lock().get(pid).map_or(false, |v| v.iter().any(|c| c.c.ptr != fresh && pairs.iter().any(|q| q.has(noted(c)))))
 }
 /// No rename waits for the paths that the calling thread noted so far: it is going to sleep, and does not use them any more, or
 /// translates them again.
 pub fn park() {
     let me = sched::current_pid();
-    if let Some(v) = CALLCTX[me as usize % CC_SHARDS].m.lock().get_mut(&me) { for c in v.iter_mut() { c.parked = true; } }
+    if let Some(v) = CALLCTX[me as usize % CC_SHARDS].m.lock().get_mut(me) { for c in v.iter_mut() { c.parked = true; } }
 }
 /// Does a rename of another thread than `me` have `p` for itself in `ns`?
 fn taken(me: u32, ns: NsId, p: &[u8], fresh: usize) -> bool {
@@ -115,7 +115,7 @@ pub fn pass(ns: NsId, p: &[u8]) -> Result<(), i32> {
 fn calls_at(pairs: &[Pair]) -> bool {
     let me = sched::current_pid();
     CALLCTX.iter().any(|sh| sh.n.load(Ordering::SeqCst) != 0
-        && sh.m.lock().iter().any(|(&pid, v)| pid != me && v.iter().any(|c| pairs.iter().any(|q| q.has(noted(c))))))
+        && sh.m.lock().iter().any(|(pid, v)| pid != me && v.iter().any(|c| pairs.iter().any(|q| q.has(noted(c))))))
 }
 
 // ── Paths ───────────────────────────────────────────────────────────────────

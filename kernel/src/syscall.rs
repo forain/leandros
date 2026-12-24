@@ -718,24 +718,24 @@ fn mmap_file_read(cap: usize, offset: u64, dst: *mut u8, len: usize) -> isize {
 // the mapping was made through, which is the same thing until a rename) and
 // dropped with it.
 
-static FILE_NAMES: spin::Mutex<alloc::collections::BTreeMap<usize, alloc::vec::Vec<u8>>> =
-    spin::Mutex::new(alloc::collections::BTreeMap::new());
+static FILE_NAMES: spin::Mutex<mm::hmap::HMap<usize, alloc::vec::Vec<u8>, 256>> = spin::Mutex::new(mm::hmap::HMap::new());
 
-fn file_name_known(cap: usize) -> bool { FILE_NAMES.lock().contains_key(&cap) }
+fn file_name_known(cap: usize) -> bool { FILE_NAMES.lock().contains(cap) }
 
-/// Record `name` for `cap` unless it has one.
+/// Record `name` for `cap` unless it has one. Without memory it stays unnamed until it is mapped again.
 fn file_name_note(cap: usize, name: &[u8]) {
-    if name.is_empty() { return; }
+    if name.is_empty() || file_name_known(cap) { return; }
+    let Some(n) = fscore::room::copy(name).ok().and_then(|v| mm::hmap::Node::try_new(cap, v)) else { return };
     let mut t = FILE_NAMES.lock();
-    if !t.contains_key(&cap) { t.insert(cap, name.to_vec()); }
+    if !t.contains(cap) { t.insert(n); }
 }
 
-fn file_name_forget(cap: usize) { FILE_NAMES.lock().remove(&cap); }
+fn file_name_forget(cap: usize) { FILE_NAMES.lock().remove(cap); }
 
 /// mm file-name hook: `cap`'s path into `out`, 0 if unknown.
 fn exec_file_name(cap: usize, out: &mut [u8]) -> usize {
     let t = FILE_NAMES.lock();
-    match t.get(&cap) {
+    match t.get(cap) {
         Some(n) => { let k = n.len().min(out.len()); out[..k].copy_from_slice(&n[..k]); k }
         None => 0,
     }
