@@ -628,6 +628,18 @@ OVLLOOP = ("( while [ ! -e /tmp/.ovlstop ]; do sync; sleep 0.2; done ) & bad=0; 
 # (each < 60 s on aarch64 TCG)
 OVLLOOPS = [": pass set %d; " % i + OVLLOOP for i in range(5)]
 
+# f2fs with the mount option `lxcp`: after a crash `fsck.f2fs` and Linux read the volume as it is, before LeandrOS recovered it
+# (through linuxtool: native tools and a Linux VM for the mount).
+LXCP = [
+                "host:f2fscrashtest.py --linux --lxcp --iters 6",
+                "host:f2fscrashtest.py --linux --lxcp --iters 4 --full",
+                "host:f2fscrashtest.py --linux --lxcp --iters 4 --mkfs lxext",
+                "host:f2fscrashtest.py --linux --lxcp --iters 4 --mkfs lx2g",
+                "host:f2fscrashtest.py --linux --lxcp --iters 4 --mkfs lxdir",
+                "host:f2fscrashtest.py --linux --lxcp --iters 4 --beside",
+                "host:f2fscrashtest.py --linux --lxcp --iters 2 --loop",
+]
+
 # Not in regress, for a nightly run: what is slow, and at the end (NIGHT_FIRST) what is fast but has no recorded pass on both
 # architectures yet.
 NIGHT_SLOW = [
@@ -644,6 +656,8 @@ NIGHT_SLOW = [
                 "host:nvmeqtest.py queued serial polled nodbbuf timeout",
                 "host:nvmeqtest.py irqaff",  # by itself: a skip of its own where the guest has no MSI-X
                 "host:pagecache-crashtest.py",
+                "host:suitetest.py f2fslxcp",
+                *LXCP,
                 "host:udiskstest.py",  # two boots, not timed yet: limit 30 min
                 "host:xfsrecov.py",
                 "host:rootstricttest.py",  # up to 1 h
@@ -842,6 +856,12 @@ SUITES = {
     "mountkill": ["/bin/f2fstest mountkill /home"],
     # lane fsquick: 8 processes open/close/stat/create/unlink on f2fs /home for 60 s, watchdog on a hang.
     "f2fsstress": ["/bin/f2fstest stress /home 60 8"],
+    # The root and home volume with checkpoints in Linux's own form (boot option f2fs.lxcp=1, set in main()).
+    # (the kernel log has the command lines, too: a pattern must not match itself)
+    "f2fslxcp": ["""test "$(dmesg | grep -c "[c]heckpoints in Linux's form (lxcp)")" -ge 2 && test "$(dmesg | grep -c '[l]xcp ignored')$(dmesg | grep -c '[(]lxcp off)')" = 00""",
+                 "/bin/f2fstest mmaporphan /root", "/bin/f2fstest trunc_cold /home", "/bin/f2fstest ostree /home/ostreetest 1 2 1500",
+                 "/bin/f2fstest orphanreuse /home/orphanreuse", "/bin/f2fstest odirect /home", "/bin/f2fstest umountbusy /home",
+                 "/bin/f2fstest romap /home", "/bin/f2fstest mountkill /home", "/bin/f2fstest stress /home 60 8"],
     "regress": ["/bin/vttest early", "/bin/vttest", *FULL_GUEST, *FULL_HOST, *FULL_OWN, "host:failevidtest.py", "host:oomsplittest.py", "host:speedcontroltest.py", "host:cosmiccachetest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/scmtest bind", "/bin/scmtest cred", "/bin/fusetest",
                 "/bin/polltest", "/bin/fdmaxtest", "/bin/mqtest", "/bin/sysvtest", "/bin/pipebw", "/bin/forktest", "/bin/shmtest", "/bin/exectest", "/bin/exectest outdir", "/bin/exectest mvmount", "/bin/execdev", "/bin/memfdtest", "/bin/conmontest", "/bin/exitracetest", "/bin/pthreadtest", "/bin/futextest", "/bin/mmapfixrace", "/bin/tlbreuse 15",
                 "/bin/epolltest", "/bin/wakepolltest", "/bin/strtest", "/bin/floattest", "/bin/uinputtest", RAWLINE_CHECK, SYSFS_CHECK, "/bin/mnttest sysfsbind",
@@ -1397,6 +1417,10 @@ SUITES = {
     "f2fscrashlxbig": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lx2g"],
     "f2fscrashlxh1": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lxdir"],  # h1 undefined in TODO; mapped to lxdir
     "f2fscrashlxv": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lxext", "host:f2fscrashtest.py --linux --iters 4 --mkfs lx2g", "host:f2fscrashtest.py --linux --iters 4 --mkfs lxdir"],
+    "f2fscrashlxcp": LXCP,
+    # Measurements, by hand only: the option `lxcp` against the form without it, both in one guest.
+    "f2fslxmeasure": ["host:f2fslxmeasure.py --rounds 21"],
+    "f2fslxage": ["host:f2fslxmeasure.py --minutes 60"],
     "f2fscrash2": ["host:f2fscrashtest.py --beside --iters 4"],  # the root volume fsyncs at the same time
     "f2fsfull": ["host:f2fsfulltest.py"],
     "f2fsfulllarge": ["host:f2fsfulltest.py --large"],  # a volume of 2.5 GiB reserved and written to the last block
@@ -1624,6 +1648,7 @@ HOST_TIMEOUTS = {"f2fsdamagetest.py": 900, "f2fstailtest.py": 2400, "f2fsreaderr
                  "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "f2fsumdltest.py": 900, "f2fsnesttest.py": 900, "f2fsumlazytest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "f2fsscantest.py": 900, "portalshottest.py": 900,
                  "f2fscptest.py": 900, "f2fsorphantest.py": 1800, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
 HOST_TIMEOUTS["stoplocktest.py"] = 5400
+HOST_TIMEOUTS["f2fslxmeasure.py"] = 6000  # --minutes 60, and the volumes before and after it
 HOST_TIMEOUTS["cadtest.py"] = 1500
 HOST_TIMEOUTS["wdttest.py"] = 2100  # wdtd on a full and a read-only disk, a hanging shutdown
 HOST_TIMEOUTS["a64itstest.py"] = 900  # three boots; about 6 minutes emulated
@@ -2835,6 +2860,8 @@ BY_HAND = {
     "kexecblk": "needs a build with VIRTIO_BLK=m (scripts/kmod/kexecblktest.sh)",
     "instsetup": "a whole installation, 25 minutes and more; has not passed on the farm's machines",
     "dbreinstall": "needs the 60 GB disk image of a dual boot machine",
+    "f2fslxmeasure": "a measurement without a verdict on speed, up to 100 minutes; run it before the default of f2fs.lxcp changes",
+    "f2fslxage": "f2fslxmeasure with an hour of ageing",
 }
 # main() gives these an option that `regress` has as well, so there their commands are enough.
 SAME_BOOT = {"oomsig", "procseq", "ckbuf", "mntgrow", "vdec", "v4l2comp"}
@@ -2996,7 +3023,7 @@ def main(argv, _claimed=False):
         cmdline = "pm.s3=1 nosmp"
     # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)
     if cmdline is None:
-        cmdline = " ".join(dict.fromkeys(k for n, k in (("tmplazy", "mm.tmplazy=1"), ("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("forkrestart", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1"), ("memfdmemfs", "memfd.memfs=1")) if n in suites)) or None
+        cmdline = " ".join(dict.fromkeys(k for n, k in (("tmplazy", "mm.tmplazy=1"), ("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("forkrestart", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1"), ("memfdmemfs", "memfd.memfs=1"), ("f2fslxcp", "f2fs.lxcp=1")) if n in suites)) or None
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "smbus" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["i2c.stub=1"]))
     if "aio" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["aio=1"]))

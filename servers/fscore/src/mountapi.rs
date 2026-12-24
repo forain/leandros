@@ -52,7 +52,7 @@ pub const F2FS: &[FsParam] = &[
     p("io_bits", U64), p("usrquota", Flag), p("grpquota", Flag), p("prjquota", Flag), p("quota", Flag),
     p("noquota", Flag), p("alloc_mode", Enum(&["default", "reuse"])),
     p("fsync_mode", Enum(&["posix", "strict", "nobarrier"])), p("checkpoint", Str),
-    p("checkpoint_merge", Flag), p("nocheckpoint_merge", Flag), p("atgc", Flag), p("memory", Enum(&["normal", "low"])),
+    p("checkpoint_merge", Flag), p("nocheckpoint_merge", Flag), p("lxcp", Flag), p("nolxcp", Flag), p("atgc", Flag), p("memory", Enum(&["normal", "low"])),
 ];
 pub const XFS: &[FsParam] = &[
     p("allocsize", Size), p("attr2", Flag), p("noattr2", Flag), p("barrier", Flag), p("nobarrier", Flag),

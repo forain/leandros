@@ -38,9 +38,16 @@ fn kernel_like() {
 /// A RAM disk that can record what is written, block by block.
 /// Block that cannot be read (of any disk).
 static UNREADABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
-struct Disk { data: Lock<Vec<u8>>, log: Lock<Option<Vec<(usize, Vec<u8>)>>> }
+struct Disk { data: Lock<Vec<u8>>, log: Lock<Option<Vec<(usize, Vec<u8>)>>>, flushes: Lock<Vec<usize>>, writes_left: core::sync::atomic::AtomicUsize }
 impl Disk {
+    fn new(img: Vec<u8>) -> &'static Disk {
+        Box::leak(Box::new(Disk { data: Lock::new(img), log: Lock::new(None), flushes: Lock::new(Vec::new()), writes_left: core::sync::atomic::AtomicUsize::new(usize::MAX) }))
+    }
     fn image(&self) -> Vec<u8> { self.data.lock().unwrap().clone() }
+    /// Record from now on: the blocks written, and how many there were at each flush.
+    fn record(&self) { *self.log.lock().unwrap() = Some(Vec::new()); self.flushes.lock().unwrap().clear(); }
+    fn recorded(&self) -> (Vec<(usize, Vec<u8>)>, Vec<usize>) { (self.log.lock().unwrap().take().unwrap(), core::mem::take(&mut *self.flushes.lock().unwrap())) }
+    fn written(&self) -> usize { self.log.lock().unwrap().as_ref().map_or(0, |l| l.len()) }
 }
 impl BlockDevice for Disk {
     fn sector_size(&self) -> u32 { 4096 }
@@ -53,14 +60,27 @@ impl BlockDevice for Disk {
     }
     fn write_sectors(&self, lba: u64, b: &[u8]) -> core::result::Result<(), BlkErr> {
         let o = lba as usize * 4096;
+        use core::sync::atomic::Ordering::Relaxed;
+        // (`writes_left`: from then on every write fails)
+        if self.writes_left.fetch_update(Relaxed, Relaxed, |n| if n == usize::MAX { Some(n) } else { n.checked_sub(1) }).is_err() { return Err(BlkErr::Io); }
         self.data.lock().unwrap()[o..o + b.len()].copy_from_slice(b);
         if let Some(v) = &mut *self.log.lock().unwrap() { v.extend(b.chunks(4096).enumerate().map(|(i, c)| (o + i * 4096, c.to_vec()))); }
         Ok(())
     }
-    fn flush(&self) -> core::result::Result<(), BlkErr> { Ok(()) }
+    fn flush(&self) -> core::result::Result<(), BlkErr> {
+        if let Some(v) = &*self.log.lock().unwrap() { self.flushes.lock().unwrap().push(v.len()); }
+        Ok(())
+    }
+    /// What was discarded reads as something else, and like a write it may or may not be on the disk before the next flush.
+    fn discard(&self, lba: u64, n: u32) -> core::result::Result<(), BlkErr> { self.write_sectors(lba, &vec![0xDD; n as usize * 4096]) }
+    fn discard_limits(&self) -> Option<drivers::blockdev::DiscardLimits> { Some(drivers::blockdev::DiscardLimits { granularity: 1, alignment: 0, max: 1024 }) }
+    fn has_volatile_cache(&self) -> bool { true }
     fn removable(&self) -> bool { false }
     fn name_class(&self) -> &'static str { "vd" }
 }
+
+#[path = "lxcptest.rs"]
+mod lxcptest;
 
 fn repo() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..") }
 /// Files of this run; removed with the value (not in a forked child, which leaves by `_exit`).
@@ -91,8 +111,11 @@ impl Tmp {
 }
 
 fn mount_image(img: Vec<u8>) -> (&'static Disk, F2fsFs, u32) {
-    let d: &'static Disk = Box::leak(Box::new(Disk { data: Lock::new(img), log: Lock::new(None) }));
-    let port = crate::mount(drivers::blkdev::register(d).unwrap(), "/m", 0).expect("mount");
+    mount_opts(img, "")
+}
+fn mount_opts(img: Vec<u8>, opts: &str) -> (&'static Disk, F2fsFs, u32) {
+    let d = Disk::new(img);
+    let port = crate::mount_with_opts(drivers::blkdev::register(d).unwrap(), "/m", 0, false, opts).expect("mount");
     (d, F2fsFs::new(port, false), port)
 }
 /// `f` in a child process that has mounted `img`.
@@ -120,8 +143,10 @@ fn links(f: &F2fsFs, i: Ino) -> u32 { f.getattr(i).unwrap().nlink }
 fn on_the_host() {
     kernel_like();
     rename_exchange();
-    full_volume();
-    full_reservation();
+    for opts in ["", "lxcp"] {
+        full_volume(opts);
+        full_reservation(opts);
+    }
     torn_linux_checkpoint();
     compact_summaries();
     linux_journals();
@@ -133,6 +158,7 @@ fn on_the_host() {
     without_extra_area();
     inline_sizes();
     for reserve in [false, true] { linux_room(reserve); }
+    lxcptest::run();
 }
 
 /// `user_block_count` of the newest finished checkpoint.
@@ -484,10 +510,10 @@ fn overlay_replaces_a_whiteout_in_one_step() {
 
 /// A write that finds no block answers ENOSPC, not 0, and leaves size and times alone; what fits is a short count first. Without
 /// the files as many blocks are free as before: a failed write loses none.
-fn full_volume() {
+fn full_volume(opts: &str) {
     const O_WRONLY: u32 = 1;
     let tmp = Tmp::new();
-    let (disk, f, _) = mount_image(tmp.mkfs());
+    let (disk, f, _) = mount_opts(tmp.mkfs(), opts);
     let r = f.root();
     let names = ["big", "small", "old", "rest"];
     let free = || { f.sync_fs(true).unwrap(); f.statfs().unwrap().bfree };
@@ -549,9 +575,9 @@ fn full_volume() {
 
 /// fallocate takes what statfs shows, and every block it reserved can be written: also when the free blocks between old inodes are
 /// no use to data, and new files take all the node blocks they can get in between.
-fn full_reservation() {
+fn full_reservation(opts: &str) {
     let tmp = Tmp::new();
-    let (disk, f, _) = mount_image(tmp.mkfs());
+    let (disk, f, _) = mount_opts(tmp.mkfs(), opts);
     let r = f.root();
     let big = mk(&f, r, "big", false);
     let h = f.open(big, 1, &cx()).unwrap().0;
@@ -595,7 +621,7 @@ fn torn_linux_checkpoint() {
     fn mounts(img: &[u8]) -> bool {
         match unsafe { fork() } {
             0 => {
-                let d: &'static Disk = Box::leak(Box::new(Disk { data: Lock::new(img.to_vec()), log: Lock::new(None) }));
+                let d = Disk::new(img.to_vec());
                 let r = std::panic::catch_unwind(|| crate::mount(drivers::blkdev::register(d).unwrap(), "/m", 0).is_some() as i32);
                 unsafe { _exit(r.unwrap_or(99)) }
             }
@@ -1008,6 +1034,31 @@ fn wrong_owners() {
     assert!(n == "None" && owners(&again) == owners(&img), "{n}: only once");
     let (n, ro) = repair(&bad, true);
     assert!(n == "None" && owners(&ro) == owners(&bad), "{n}: read-only");
+
+    // The same with checkpoints in Linux's form: their mark says it, too, before the walk and after it, to every kind of mount.
+    for walk in [false, true] {
+        assert_eq!(in_child(|| {
+            let (disk, f, port) = mount_opts(bad.clone(), "lxcp");
+            assert!(lock_vol(port).unwrap().dur.lx.is_some());
+            mk(&f, f.root(), "new", false);
+            f.sync_fs(true).unwrap();
+            if walk { assert!(ssafix::run(port).unwrap() > 1000); }
+            mk(&f, f.root(), "newer", false);
+            f.sync_fs(true).unwrap();
+            std::fs::write(&out, disk.image()).unwrap();
+            0
+        }), 0);
+        let img = std::fs::read(&out).unwrap();
+        for opts in ["lxcp", "nolxcp"] {
+            assert_eq!(in_child(|| {
+                let (_, _, port) = mount_opts(img.clone(), opts);
+                assert_eq!(lock_vol(port).unwrap().ssa_ok, walk, "{opts}");
+                lock_vol(port).unwrap().ssa_ok = false;
+                assert_eq!(ssafix::run(port).unwrap() == 0, walk, "{opts}");
+                0
+            }), 0);
+        }
+    }
 
     // A volume with such entries that a real Linux and an older kernel left.
     let Ok(p) = std::env::var("F2FS_WRONG_OWNERS") else { return };

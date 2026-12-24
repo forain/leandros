@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""f2fscrashtest.py [aarch64|x86_64] [--iters N] [--mode mix|kill|crashpt] [--seed S] [--crashpt N] [--wseed N] [--cmdline "k=v ..."] [--keep] [--keep-fail DIR] [--loop] [--linux] [--mkfs lxext|lx2g|lxdir]
+"""f2fscrashtest.py [aarch64|x86_64] [--iters N] [--mode mix|kill|crashpt] [--seed S] [--crashpt N] [--wseed N] [--cmdline "k=v ..."] [--keep] [--keep-fail DIR] [--loop] [--linux] [--mkfs lxext|lx2g|lxdir] [--beside] [--lxcp] [--full]
 
 Crash consistency of f2fs (lane f2fsync), on a fresh 64 MiB volume attached
 as an extra disk (run id `<caller>-f2fscr`). Every iteration:
@@ -54,12 +54,21 @@ outputs and a params.txt. The workload is deterministic in --wseed but the kill
 instant is wall-clock random, so a replay re-runs the same file mix, not the same cut.
 Re-run one failure with the params printed per iteration
 (`--wseed W --crashpt C --mode crashpt|kill --iters 1`).
+With --linux, when the guest has the architecture of the host, `f2fstest crashscan` (copied to the volume) also runs in that
+Linux after its recovery: the files have what fsync promised as Linux itself reads them.
+--lxcp: the volume is mounted with the option `lxcp`: checkpoints in Linux's own form. With --linux, `fsck.f2fs --dry-run` of
+the crashed image must then be clean too, before anything recovered it, and Linux writes on the recovered volume (new files,
+half of them deleted again, and until it is full) before LeandrOS gets it back. Linux must not stop the volume meanwhile, every other
+file must keep its contents, and LeandrOS must be able to write on it again.
+--full: the volume is filled up to 12 MiB first, with single free blocks between small files, so nodes and data go into those.
 --beside: during the workload another program writes and fsyncs on the root volume the whole time, so both volumes
 write fsync records and checkpoints at once.
 """
+import hashlib
 import imgclone
 import os
 import hostclean
+import platform
 import random
 import re
 import shutil
@@ -69,6 +78,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+HOST_ARCH = {"arm64": "aarch64"}.get(platform.machine(), platform.machine())
 LABEL = "f2fscr-test"
 
 caller = os.environ.get("LEANDROS_RUN_ID", "")
@@ -116,6 +126,52 @@ def keep_failed(out, img, tag, seed, params, arch):
     print(f"    kept {base}.img (+ .txt)", flush=True)
 
 
+# What Linux does on a recovered volume of --lxcp. (Nothing inline: fsck-f2fs.py cannot check such files.)
+# A volume that LeandrOS filled further than Linux does takes nothing new until something is deleted: `fill` gets smaller.
+LINUX_WRITES = """
+cd /mnt/t || exit 11
+sums() { find . -type f ! -path './lxw/*' ! -path ./fill -exec md5sum {} + | sort | md5sum; }
+rm -rf lxw; sync; sums > /tmp/before
+if [ -f fill ]; then s=$(stat -c %s fill); [ $s -gt 4194304 ] && truncate -s $((s-4194304)) fill; sync; fi
+mkdir lxw && cd lxw || exit 12
+i=0; while [ $i -lt 300 ]; do dd if=/dev/zero of=f$i bs=5000 count=1 2>/dev/null || break; i=$((i+1)); done
+[ $i -gt 2 ] || exit 13
+i=0; while [ $i -lt 300 ]; do rm -f f$i; i=$((i+2)); done
+sync
+dd if=/dev/zero of=fill bs=65536 2>/dev/null
+sync
+echo more > g 2>/dev/null
+rm -f fill g; sync
+mkdir d && mv f1 d/ && ln d/f1 f1b && echo last > last && sync && [ "$(cat last)" = last ] || exit 14
+cd ..; sums > /tmp/after; cmp /tmp/before /tmp/after || exit 15
+exit 0
+"""
+SCAN = """/mnt/t/f2fstest crashscan /mnt/t/{0} > /tmp/scan 2>&1; echo "SCAN_RC $? $(wc -c < /tmp/scan) $(md5sum < /tmp/scan)"
+cat /tmp/scan; echo SCAN_END
+"""
+
+
+def linux_reads(claims, out):
+    """What Linux has of the files after its own recovery, against what fsync promised."""
+    m = re.search(r"^SCAN_RC (\d+) (\d+) (\w+) .*\n", out, re.M)
+    text = out[m.end():].rsplit("SCAN_END", 1)[0] if m and "SCAN_END" in out else ""
+    if not m or (len(text.encode()), hashlib.md5(text.encode()).hexdigest()) != (int(m.group(2)), m.group(3)):
+        raise linuxtool.InfraError(f"the output of the scan in Linux came damaged: {len(out)} bytes, {out[:80]!r} .. {out[-80:]!r}")
+    if m.group(1) != "0" or "SCAN_DONE" not in text:
+        return [f"the scan itself failed (exit code {m.group(1)}), so the contents are not judged; its last lines: {text.splitlines()[-3:]}"]
+    out = text
+    errs = []
+    for e in claims.check(out):
+        # Of an fsync that has not returned Linux may show the new length before the data (`fsync_mode=posix`).
+        m = re.match(r"a(\d+): content wrong at byte (\d+) ", e)
+        if m and int(m.group(2)) >= claims.a.get(int(m.group(1)), 0):
+            continue
+        if re.match(r"a\d+: no scan line", e) and re.search(rf"^SA_BAD {e[1:e.index(':')]} ", out, re.M):
+            continue
+        errs.append(e)
+    return errs
+
+
 def journal_home(img):
     """Put the blocks of the newest checkpoint's journal home, as LeandrOS does at every mount; how many differed there."""
     import importlib.util
@@ -157,14 +213,15 @@ def linux_after_crash(img, out, it, recover, home=journal_home):
             os.unlink(again)
 
 
-def linux_recover(img, out, it):
+def linux_recover(img, out, it, lxcp=False, claims=None):
     """Hand the crashed image to real Linux (linuxtool: native tools, a Linux VM for the mount); returns (ok, detail).
     The image is replaced by Linux's recovered + unmounted result."""
     f0 = img + ".f0"
     try:
         subprocess.run(["cp", "--sparse=always", img, f0], check=True)
         r0 = linuxtool.run(["fsck.f2fs", "--dry-run", f0], [f0])
-        m = linuxtool.mount_run(img, "f2fs", "true", writable=True)
+        m = linuxtool.mount_run(img, "f2fs", (SCAN.format(f"w{it}") if claims else "") + (LINUX_WRITES if lxcp else "true"), writable=True,
+                                options="noinline_data,noinline_dentry,noinline_xattr" if lxcp else "")
         rec = [l for l in m.kernel_log.splitlines() if re.search(r"recover_|f2fs.*(error|corrupt|invalid|Failed)", l)][:6]
         r1 = linuxtool.run(["fsck.f2fs", "--dry-run", img], [img])
         fl = [l for l in (r1.stdout + r1.stderr).splitlines() if re.search(r"^\[FSCK\]|Fail|\[ASSERT\]", l)][:4]
@@ -178,6 +235,16 @@ def linux_recover(img, out, it):
             return False, "Linux mount/umount failed"
         if stop := re.findall(r"F2FS-fs.*(?:Stopped filesystem|Failed to allocate|Cannot recover all fsync data).*", m.kernel_log):
             return False, f"Linux had no room, or found an error: {stop[0][:200]}"
+        if lxcp and m.rc != 0:
+            return False, f"Linux could not write on the recovered volume (rc {m.rc}): {(m.stdout + m.stderr)[-200:]!r}"
+        if claims:
+            errs = linux_reads(claims, m.stdout)
+            print(f"iter {it}: files as Linux reads them after its recovery: {'PASS' if not errs else 'FAIL'}", flush=True)
+            if errs:
+                return False, "in Linux: " + "; ".join(errs[:6])
+        bad0 = [l for l in (r0.stdout + r0.stderr).splitlines() if re.search(r"\[Fail\]|\[ASSERT\]", l)]
+        if lxcp and (r0.rc != 0 or bad0):
+            return False, f"fsck.f2fs of the crashed image, before any recovery: rc {r0.rc} {bad0[:3]}"
         if r1.rc != 0:
             return False, "fsck.f2fs after Linux recovery rc != 0"
         return True, ""
@@ -452,7 +519,7 @@ def main(argv):
     known = 0
     keepfail = None
     fixed_cp = fixed_ws = None
-    beside = False
+    beside = lxcp = full = False
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -482,11 +549,16 @@ def main(argv):
             mkfs_v = argv[i + 1]; i += 1
         elif a == "--beside":
             beside = True
+        elif a == "--lxcp":
+            lxcp = True
+        elif a == "--full":
+            full = True
         else:
             sys.exit(__doc__)
         i += 1
     if linux:
         extra_cmd = (extra_cmd + " f2fs.lxchain=1").strip()
+    mnt = f"mount -t f2fs {'-o lxcp ' if lxcp else ''}LABEL={LABEL} /mnt/cr"
     seed = seed if seed is not None else int(time.time())
     rnd = random.Random(seed)
     print(f"f2fscrashtest: seed {seed}, {iters} iterations, mode {mode}", flush=True)
@@ -496,19 +568,21 @@ def main(argv):
     img = os.path.join(out, "cr.img")
     if os.path.exists(img):
         os.unlink(img)
+    # Of 64 MiB Linux gives files 20 only (its cleaner keeps the rest), and the workload takes more.
+    mib = 128 if lxcp and linux else 64
     if mkfs_v:
         sys.path.insert(0, os.path.join(REPO, "scripts", "f2fslx"))
         import interop
         mo, _mnt, *sz = interop.VARIANTS[mkfs_v]
         with open(img, "wb") as f:
-            f.truncate(int(sz[0][:-1]) << {"M": 20, "G": 30}[sz[0][-1]] if sz else 64 << 20)
+            f.truncate(int(sz[0][:-1]) << {"M": 20, "G": 30}[sz[0][-1]] if sz else mib << 20)
         r = linuxtool.run(["mkfs.f2fs", "-q", "-f", "-l", LABEL, *mo.split(), img], [img], writable=True)
         if r.rc != 0:
             sys.exit(f"mkfs variant {mkfs_v} failed: {(r.stdout + r.stderr).strip()[-200:]}")
         print(f"f2fscrashtest: volume from Linux mkfs.f2fs variant {mkfs_v} ({mo or 'defaults'})", flush=True)
     else:
         subprocess.run([sys.executable, os.path.join(REPO, "scripts", "mkfs-f2fs-home.py"), "create", img,
-                        "--size", "64M"], check=True, stdout=subprocess.DEVNULL)
+                        "--size", f"{mib}M"], check=True, stdout=subprocess.DEVNULL)
         relabel(img)
     pci = "virtio-blk-pci,drive=crdisk" + (",disable-legacy=on" if arch == "aarch64" else "")
     os.environ["LEANDROS_QEMU_EXTRA"] = (os.environ.get("LEANDROS_QEMU_EXTRA", "") +
@@ -556,11 +630,18 @@ def main(argv):
                            f"f2fs.crashpt_mount={2 if prev is not None else 1}")
         cmdline = " ".join(x for x in (cmdline, extra_cmd) if x) or None
         boot(cmdline)
-        r = run(f"mkdir -p /mnt/cr && mount -t f2fs LABEL={LABEL} /mnt/cr && echo MOUNT_OK", 120)
+        r = run(f"mkdir -p /mnt/cr && {mnt} && echo MOUNT_OK", 120)
         if "MOUNT_OK" not in r["output"]:
             fails.append(f"iter {it}: mount failed: {r['output'][-300:]}")
             hard_kill()
             break
+        if lxcp:
+            # (the kernel log has the command lines, too: a pattern must not match itself)
+            r = run("n=$(dmesg | grep -c \"[c]heckpoints in Linux's form (lxcp)\"); echo LXCP=$n.", 60)
+            if not re.search(r"LXCP=[1-9]\d*\.", r["output"]):
+                fails.append(f"iter {it}: the mount does not write its checkpoints in Linux's form: {r['output'][-200:]}")
+                hard_kill()
+                break
         if linux and it == 0:
             # A file that stays: Linux and this kernel both keep records of who owns its blocks, and fsck compares them.
             r = run("cp /bin/f2fstest /mnt/cr/f2fstest && sync && echo COPY_OK", 120)
@@ -568,6 +649,20 @@ def main(argv):
                 fails.append(f"iter {it}: f2fstest could not be copied to the volume")
                 hard_kill()
                 break
+        if full and it == 0:
+            r = run("cd /mnt/cr && mkdir small && i=0; while [ $i -lt 600 ]; do echo $i > small/$i; i=$((i+1)); done; sync; "
+                    "i=0; while [ $i -lt 600 ]; do rm small/$i; i=$((i+2)); done; sync; "
+                    "cd /; df -k /mnt/cr", 400)
+            free = re.search(r"\s(\d+)\s+\d+%\s+/mnt/cr", r["output"])
+            mb = int(free.group(1)) // 1024 - 12 if free else 0
+            if mb > 0:
+                r = run(f"dd if=/dev/zero of=/mnt/cr/fill bs=1M count={mb} 2>/dev/null && sync && echo FILL_OK", 400)
+            if mb <= 0 or "FILL_OK" not in r["output"]:
+                fails.append(f"iter {it}: the volume could not be filled: {r['output'][-200:]}")
+                hard_kill()
+                break
+        if lxcp and linux and not (full and it == 0):
+            run("[ -f /mnt/cr/fill ] && [ $(stat -c %s /mnt/cr/fill) -gt 8388608 ] || dd if=/dev/zero of=/mnt/cr/fill bs=1M count=8 2>/dev/null; sync", 120)
         lg = driver.serial_run("dmesg 2>/dev/null | grep -E 'F2FS.*(roll-forward|journal|packs|crashpoint|emergency|in place|refused)' | tail -5",
                                timeout=30, arch=arch)["output"]
         for l in lg.splitlines():
@@ -637,7 +732,7 @@ def main(argv):
             if last:
                 driver.cmd_stop()
                 break
-            r = run(f"mount -t f2fs LABEL={LABEL} /mnt/cr && echo MOUNT_OK", 120)
+            r = run(f"{mnt} && echo MOUNT_OK", 120)
             if "MOUNT_OK" not in r["output"]:
                 fails.append(f"iter {it}: remount failed")
                 hard_kill()
@@ -709,7 +804,8 @@ def main(argv):
             subprocess.run([*imgclone.CPC, img, pre], check=False, stderr=subprocess.DEVNULL)
             if not os.path.exists(pre):
                 shutil.copyfile(img, pre)
-            lok, ldet, lknown = linux_after_crash(img, out, it, lambda p: linux_recover(p, out, it))
+            lok, ldet, lknown = linux_after_crash(img, out, it, lambda p: linux_recover(p, out, it, lxcp, claims if HOST_ARCH == arch else None),
+                                                  (lambda _: 0) if lxcp else journal_home)
             known += lknown
             print(f"iter {it}: Linux recovery + fsck.f2fs: "
                   f"{'KNOWN (journal not at home; right with it there)' if lknown else 'PASS' if lok else 'FAIL ' + ldet}", flush=True)

@@ -3721,6 +3721,8 @@ pub struct MountEntry {
     pub untrusted: bool,
     /// Shown as `discard`: the file system tells the disk what was deleted.
     pub discard: bool,
+    /// More options of the file system itself, as /proc/mounts has them: "" or ",name...".
+    pub fs_opts: &'static str,
     /// The access-time mode: `MNT_NOATIME`, `MNT_NODIRATIME`, `MNT_STRICTATIME`; 0 is relatime.
     pub atime: u8,
     /// This mount alone is read-only (`remount,bind,ro`); the file system and its other mounts are not.
@@ -3755,7 +3757,7 @@ impl MountEntry {
     /// `fl` as this mount may have them.
     fn allowed(&self, fl: MountFlags) -> MountFlags { MountFlags { nosuid: fl.nosuid || self.untrusted, nodev: fl.nodev || self.untrusted, ..fl } }
     const fn empty() -> Self {
-        Self { prefix: "", port: 0, in_use: false, device: "", fstype: "", nosuid: false, noexec: false, untrusted: false, discard: false, atime: 0, mnt_ro: false, nosymfollow: false, rdonly: false, dev: 0, mnt_id: 0, made: 0, way: WAY_ANY }
+        Self { prefix: "", port: 0, in_use: false, device: "", fstype: "", nosuid: false, noexec: false, untrusted: false, discard: false, fs_opts: "", atime: 0, mnt_ro: false, nosymfollow: false, rdonly: false, dev: 0, mnt_id: 0, made: 0, way: WAY_ANY }
     }
 }
 
@@ -3988,7 +3990,7 @@ pub fn register_mount_dev(slot: MountSlot, prefix: &'static str, port: u32, devi
     serve_flags(port, fl);
     let mut m = MOUNTS.lock();
     if let Some(e) = m.get_mut(slot.0) {
-        *e = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: fl.nosuid, noexec: fl.noexec, untrusted: false, discard: false, atime: 0, mnt_ro: false, nosymfollow: false, rdonly: fl.rdonly, dev: r.dev, mnt_id: r.mnt_id, made: at, way: WAY_ANY };
+        *e = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: fl.nosuid, noexec: fl.noexec, untrusted: false, discard: false, fs_opts: "", atime: 0, mnt_ro: false, nosymfollow: false, rdonly: fl.rdonly, dev: r.dev, mnt_id: r.mnt_id, made: at, way: WAY_ANY };
         // The place is the mount's now. Were it dropped after the lock, an umount and the next reservation could come first, and it
         // would clear that one's place.
         core::mem::forget(slot);
@@ -5314,6 +5316,11 @@ fn mnt_to_st(f: u8) -> u64 {
 /// The `discard` option of the mount served on `port`, for /proc/mounts.
 pub fn set_mount_discard(port: u32, on: bool) {
     if let Some(e) = MOUNTS.lock().iter_mut().find(|e| e.in_use && e.port == port) { e.discard = on; }
+}
+
+/// The file system's own options of the mount served on `port`, for /proc/mounts: "" or ",name...".
+pub fn set_mount_fs_opts(port: u32, opts: &'static str) {
+    if let Some(e) = MOUNTS.lock().iter_mut().find(|e| e.in_use && e.port == port) { e.fs_opts = opts; }
 }
 
 /// The mount served on `port` was set up in another user namespace (see [`MountEntry::untrusted`]): nosuid and nodev
@@ -10584,6 +10591,7 @@ fn write_mtab_lines(w: &mut Text) {
         w.extend_from_slice(m.fstype.as_bytes());
         w.extend_from_slice(b" ");
         write_mnt_opts(w, mount_flags(&m), false);
+        w.extend_from_slice(m.fs_opts.as_bytes());
         w.extend_from_slice(if m.discard { b",discard 0 0\n" } else { b" 0 0\n" });
     }
     // The in-memory tmpfs roots are served by this server rather than a
@@ -10725,7 +10733,9 @@ fn write_mountinfo_lines(w: &mut Text) {
         w.extend_from_slice(m.fstype.as_bytes());
         w.extend_from_slice(b" ");
         mnt::push_esc(w, m.device.as_bytes());
-        w.extend_from_slice(if m.discard { b" rw,discard\n" } else { b" rw\n" });
+        w.extend_from_slice(b" rw");
+        w.extend_from_slice(m.fs_opts.as_bytes());
+        w.extend_from_slice(if m.discard { b",discard\n" } else { b"\n" });
     }
     // tmpfs roots — see write_mtab_lines. Each gets its own minor so `df`
     // (which de-duplicates mounts by device number) lists all of them.
