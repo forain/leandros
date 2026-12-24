@@ -28,7 +28,15 @@ pub struct Local { pub size: u64, pub mtime_ns: i64 }
 
 /// A writeback WRITE without its answer: bytes `off..end` of `ino`, through handle `fh`. Another WRITE or READ of the range
 /// waits for it.
-pub struct Late { ino: u64, fh: u64, off: u64, end: u64 }
+pub struct Late { ino: u64, fh: u64, off: u64, end: u64, kind: LateKind }
+#[derive(Clone, Copy, PartialEq)]
+enum LateKind {
+    Back,
+    /// Of a write(2), whose caller has the error or is gone.
+    Through,
+    /// No WRITE at all, see [`FuseFs::no_writes`]. A READ does not wait for it.
+    Stop,
+}
 
 pub struct Pc {
     pub maps: Mappings,
@@ -61,7 +69,9 @@ impl Pc {
 
 /// `AddressSpaceOps` of one connection for the duration of a cached call: fills READ through `fh`.
 /// `wait`: `writepages` returns with the daemon's answer, else when the WRITEs are sent.
-pub struct FuseAs<'a> { pub fs: &'a FuseFs, pub fh: Fh, pub cr: Cr, pub wait: bool, gave_up: AtomicBool }
+pub struct FuseAs<'a> { pub fs: &'a FuseFs, pub fh: Fh, pub cr: Cr, pub wait: bool, gave_up: AtomicBool,
+                        /// From the WRITEs of a write(2) until the cached pages have its bytes.
+                        through: Mutex<Option<(Claim<'a>, kenv::MustFinish)>> }
 
 impl AddressSpaceOps for FuseAs<'_> {
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
@@ -76,15 +86,22 @@ impl AddressSpaceOps for FuseAs<'_> {
         Ok(done)
     }
     fn write_through(&self, ino: Ino, off: u64, src: &[u8]) -> R<usize> {
+        let stay = kenv::MustFinish::new();
+        let c = self.fs.claim_with(ino, off, off.saturating_add(src.len() as u64), &|| Some((self.fh, self.cr)), true, Errno(4))?;
+        *self.through.lock() = Some((c, stay));
         let mut done = 0usize;
         while done < src.len() {
             let n = (src.len() - done).min(self.fs.max_io());
-            let w = match self.fs.wr(ino, self.fh, off + done as u64, &src[done..done + n], &self.cr) { Ok(w) => w, Err(e) => return if done > 0 { Ok(done) } else { Err(e) } };
+            let w = match self.fs.wr_claimed(ino, self.fh, off + done as u64, &src[done..done + n], &self.cr) {
+                Ok(w) => w,
+                Err(e) => { if done > 0 { break; } self.written_through(); return Err(e); }
+            };
             done += w;
             if w < n { break; }
         }
         Ok(done)
     }
+    fn written_through(&self) { let c = self.through.lock().take(); drop(c); }
     fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
         // EAGAIN: the pages stay dirty and are tried again later.
         if self.gave_up.load(Relaxed) { return Err(EAGAIN); }
@@ -107,10 +124,17 @@ impl AddressSpaceOps for FuseAs<'_> {
     fn cur_size(&self, ino: Ino) -> Option<R<u64>> { Some(self.fs.cur_size(ino)) }
 }
 
+/// The body of a WRITE before its data.
+fn write_in(fh: Fh, off: u64, len: usize, flags: u32) -> [u8; 40] {
+    let mut b = [0u8; 40];
+    p64(&mut b, 0, fh.0); p64(&mut b, 8, off); p32(&mut b, 16, len as u32); p32(&mut b, 20, flags);
+    b
+}
+
 /// Ids in `late` that are no request.
 const CLAIM: u64 = 1 << 63;
 /// See [`FuseFs::claim`]. `fh`: the handle to write through, which is not released before the claim is gone.
-struct Claim<'a> { fs: &'a FuseFs, id: u64, fh: Fh, cr: Cr }
+pub struct Claim<'a> { fs: &'a FuseFs, id: u64, fh: Fh, cr: Cr }
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
         self.fs.late_take(self.id);
@@ -133,15 +157,17 @@ fn wb_errno(e: i32) -> Errno { match eno(e) { Errno(4) | EAGAIN => EIO, e => e }
 
 impl FuseFs {
     /// Nobody else writes the bytes `off..end` of `ino` while the claim lives, and no READ of them begins.
-    fn claim(&self, ino: Ino, off: u64, end: u64, wait: bool) -> R<Claim<'_>> {
+    fn claim(&self, ino: Ino, off: u64, end: u64, wait: bool) -> R<Claim<'_>> { self.claim_with(ino, off, end, &|| self.writer_of(ino), wait, EAGAIN) }
+    /// [`claim`](Self::claim) for WRITEs through the handle that `with` names. `gone`: the error of a caller that is ending.
+    fn claim_with(&self, ino: Ino, off: u64, end: u64, with: &dyn Fn() -> Option<(Fh, Cr)>, wait: bool, gone: Errno) -> R<Claim<'_>> {
         loop {
             // (`do_release` looks for the handle in `late` while it holds `st`)
-            let (fh, cr) = self.writer_of(ino).ok_or(EIO)?;
+            let (fh, cr) = with().ok_or(EIO)?;
             let id = {
                 let mut l = self.pc.late.lock();
                 if l.values().any(|x| x.ino == ino.0 && x.off < end && off < x.end) { None } else {
                     let id = CLAIM | self.pc.claims.fetch_add(1, Relaxed);
-                    l.insert(id, Late { ino: ino.0, fh: fh.0, off, end });
+                    l.insert(id, Late { ino: ino.0, fh: fh.0, off, end, kind: LateKind::Back });
                     self.pc.nlate.store(l.len(), Relaxed);
                     Some(id)
                 }
@@ -153,8 +179,39 @@ impl FuseFs {
                 continue;
             }
             if !wait { return Err(EAGAIN); }
-            self.late_wait(ino, off, end, &kenv::fatal).map_err(|_| EAGAIN)?;
+            self.late_wait_for(|x| x.ino == ino.0 && x.off < end && off < x.end, &kenv::fatal).map_err(|_| gone)?;
         }
+    }
+    /// Until the end of this no WRITE of `ino` begins, and none is on its way when this returns: a truncate of the daemon's file
+    /// has no page written after it that it cut off. The caller has the gate; it must not wait for a write-back meanwhile.
+    pub(super) fn no_writes(&self, ino: Ino) -> R<Claim<'_>> {
+        let c = {
+            let mut l = self.pc.late.lock();
+            let id = CLAIM | self.pc.claims.fetch_add(1, Relaxed);
+            l.insert(id, Late { ino: ino.0, fh: 0, off: 0, end: u64::MAX, kind: LateKind::Stop });
+            self.pc.nlate.store(l.len(), Relaxed);
+            Claim { fs: self, id, fh: Fh(0), cr: Cr { uid: 0, gid: 0, pid: 0 } }
+        };
+        self.late_wait(ino, 0, u64::MAX, &kenv::fatal)?;
+        Ok(c)
+    }
+    /// One WRITE of a write(2) whose bytes are claimed. If the caller ends before the answer, `late` keeps it until then.
+    fn wr_claimed(&self, ino: Ino, fh: Fh, off: u64, data: &[u8], cr: &Cr) -> R<usize> {
+        let how = Wait::default();
+        // (the node may be forgotten already, the handle holds it)
+        let pin = self.pin(ino.0).ok();
+        let u = crate::message(WRITE, ino.0, cr, &[&write_in(fh, off, data.len(), 0), data]).and_then(|m| self.tr.push(m, [pin.as_ref().map_or(0, |p| p.id), 0], &how)).map_err(eno)?;
+        {
+            // Before the wait: `late_done` hears of this request only when its caller has left it there.
+            let mut l = self.pc.late.lock();
+            l.insert(u, Late { ino: ino.0, fh: fh.0, off, end: off + data.len() as u64, kind: LateKind::Through });
+            self.pc.nlate.store(l.len(), Relaxed);
+        }
+        let r = self.tr.wait(u, &how);
+        if matches!(&r, Err(f) if f.left) { core::mem::forget(pin); } else { self.late_take(u); }
+        let r = r.map_err(|f| eno(f.err))?;
+        if r.len() < 8 || u32_at(&r, 0) as usize > data.len() { return Err(EIO); }
+        Ok(u32_at(&r, 0) as usize)
     }
     /// One writeback WRITE of the first of `pages`, which are adjacent: how many of them are dealt with, and whether the daemon has
     /// written them. False: the WRITE is on its way, `late_done` gets the answer (`wait`: the caller is ending). EAGAIN: not sent.
@@ -185,9 +242,7 @@ impl FuseFs {
         }
         let later = |e: Errno| if e == Errno(12) { EAGAIN } else { e };
         let build = |data: &[u8]| {
-            let mut wi = [0u8; 40];
-            p64(&mut wi, 0, claim.fh.0); p64(&mut wi, 8, off); p32(&mut wi, 16, data.len() as u32); p32(&mut wi, 20, WRITE_CACHE);
-            crate::message(WRITE, ino.0, &claim.cr, &[&wi, data]).map_err(eno)
+            crate::message(WRITE, ino.0, &claim.cr, &[&write_in(claim.fh, off, data.len(), WRITE_CACHE), data]).map_err(eno)
         };
         // No memory for all of it: one page, if need be from its frame.
         let (msg, len) = match if n == 0 { Err(Errno(12)) } else { build(&data) } {
@@ -203,7 +258,7 @@ impl FuseFs {
             // Entered before the answer can come: `late_done` waits for this lock.
             let mut l = self.pc.late.lock();
             let u = self.tr.push(msg, [pin.as_ref().map_or(0, |p| p.id), 0], &how).map_err(|e| later(wb_errno(e)))?;
-            l.insert(u, Late { ino: ino.0, fh: claim.fh.0, off, end: off + len as u64 });
+            l.insert(u, Late { ino: ino.0, fh: claim.fh.0, off, end: off + len as u64, kind: LateKind::Back });
             u
         };
         drop(claim);
@@ -228,6 +283,13 @@ impl FuseFs {
     /// The answer of a request nobody waits for: a failed WRITE is an error for fsync and close.
     pub(super) fn late_done(&self, unique: u64, res: Result<u32, i32>) {
         let Some(l) = self.late_take(unique) else { return };
+        if l.kind == LateKind::Through {
+            // The cache never had these bytes.
+            if let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, l.ino)) {
+                KSTORE.invalidate_clean_range(key, l.off / PG as u64, l.end / PG as u64);
+            }
+            return;
+        }
         let e = match res {
             Ok(n) if n as u64 == l.end - l.off => return,
             Ok(_) => EIO,
@@ -236,12 +298,14 @@ impl FuseFs {
         self.pc.maps.get(Ino(l.ino)).err.set(e);
         self.pc.maps.sb.set(e);
     }
-    fn late_busy(&self, ino: Ino, off: u64, end: u64) -> bool {
-        self.pc.nlate.load(Relaxed) != 0 && self.pc.late.lock().values().any(|x| x.ino == ino.0 && x.off < end && off < x.end)
-    }
-    /// Wait until no writeback WRITE touches `off..end`; EINTR when `stop` says so.
+    fn late_any(&self, f: impl Fn(&Late) -> bool) -> bool { self.pc.nlate.load(Relaxed) != 0 && self.pc.late.lock().values().any(f) }
+    fn late_busy(&self, ino: Ino, off: u64, end: u64) -> bool { self.late_any(|x| x.kind != LateKind::Stop && x.ino == ino.0 && x.off < end && off < x.end) }
+    /// Wait until no WRITE touches `off..end`; EINTR when `stop` says so.
     pub(super) fn late_wait(&self, ino: Ino, off: u64, end: u64, stop: &dyn Fn() -> bool) -> R<()> {
-        while self.late_busy(ino, off, end) {
+        self.late_wait_for(|x| x.kind != LateKind::Stop && x.ino == ino.0 && x.off < end && off < x.end, stop)
+    }
+    fn late_wait_for(&self, busy: impl Fn(&Late) -> bool, stop: &dyn Fn() -> bool) -> R<()> {
+        while self.late_any(&busy) {
             if stop() { return Err(Errno(4)); }
             kenv::poll_prepare_until(kenv::monotonic_ns() + 2_000_000);
             kenv::poll_commit();
@@ -251,14 +315,14 @@ impl FuseFs {
     /// Do written pages still need the handle `fh` of `ino`? Its own WRITEs do, and dirty pages when it is the last writable one.
     fn handle_needed(&self, ino: Ino, fh: Fh) -> bool {
         if self.tr.dead() { return false; }
-        if self.pc.nlate.load(Relaxed) != 0 && self.pc.late.lock().values().any(|x| x.ino == ino.0 && x.fh == fh.0) { return true; }
+        if self.late_through(ino, fh) { return true; }
         let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) else { return false };
         if KSTORE.dirty_in(key, key) == 0 { return false; }
         let writers: usize = self.st.lock().handles.range((ino.0, 0)..=(ino.0, u64::MAX)).map(|(_, v)| v.iter().filter(|h| h.wr && !h.dir).count()).sum();
         writers <= 1 + self.pc.closing.lock().iter().filter(|c| c.0 == ino && c.1 != fh).count()
     }
     /// Is a WRITE through `fh` on its way or about to be?
-    pub(super) fn late_through(&self, ino: Ino, fh: Fh) -> bool { self.pc.late.lock().values().any(|x| x.ino == ino.0 && x.fh == fh.0) }
+    pub(super) fn late_through(&self, ino: Ino, fh: Fh) -> bool { self.late_any(|x| x.kind != LateKind::Stop && x.ino == ino.0 && x.fh == fh.0) }
     /// [`release_now`](Self::release_now) found one: the handle goes when it is answered.
     pub(super) fn close_after(&self, ino: Ino, fh: Fh) {
         self.pc.closing.lock().push((ino, fh));
@@ -331,7 +395,7 @@ impl FuseFs {
     fn with_fm_w<T>(&self, ino: Ino, fh: Fh, cr: Cr, policy: WritePolicy, wait: bool, f: impl FnOnce(&Fm, u64) -> T) -> Option<T> {
         let sb = self.pc_sb()?;
         let key = fscore::fast::key_of(sb, ino.0)?;
-        let aops = FuseAs { fs: self, fh, cr, wait, gave_up: AtomicBool::new(false) };
+        let aops = FuseAs { fs: self, fh, cr, wait, gave_up: AtomicBool::new(false), through: Mutex::new(None) };
         let fm = Fm { store: kenv::store(), aops: &aops, maps: &self.pc.maps, sb, policy };
         Some(f(&fm, key))
     }
