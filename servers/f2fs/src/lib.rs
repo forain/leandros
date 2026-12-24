@@ -6646,6 +6646,9 @@ fn slot_fill(ms: &mut MountState, nid: u32, ofs: usize, raw: u32, reserve: bool)
     if reserve {
         if !space_for_block(ms) { return None; }
         ms.reserved_blocks += 1;
+        // Linux's recovery of an fsync reserves it again and needs room for it (`Durable::lx_limit`). A write into it counts once more:
+        // then the next checkpoint comes earlier than it must.
+        ms.dur.allocs += 1;
         return Some((NEW_ADDR, true));
     }
     if raw == NEW_ADDR {

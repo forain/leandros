@@ -117,7 +117,7 @@ fn on_the_host() {
     volumes_do_not_wait();
     overlay_replaces_a_whiteout_in_one_step();
     linux_reserve_is_that_of_mkfs();
-    linux_room();
+    for reserve in [false, true] { linux_room(reserve); }
 }
 
 /// `user_block_count` of the newest finished checkpoint.
@@ -171,7 +171,8 @@ fn linux_reserve_is_that_of_mkfs() {
 
 /// On a volume that is fuller than Linux fills it, everything that fsync promised since the last checkpoint fits when Linux recovers it.
 /// Our own recovery applies the same records, so what is in use after it is what Linux would need.
-fn linux_room() {
+/// `reserve`: by fallocate. Linux reserves those blocks again in its recovery, and they count there like written ones.
+fn linux_room(reserve: bool) {
     let tmp = Tmp::new();
     let (disk, f, port) = mount_image(tmp.mkfs());
     let b = vec![0x5Au8; 1 << 20];
@@ -185,9 +186,10 @@ fn linux_room() {
     let h = f.open(log, 2, &cx()).unwrap().0;
     for k in 0..20u64 {
         let n = 70 * BLOCK_SIZE;
-        assert_eq!(f.write_file(log, h, k * n as u64, b.as_ptr(), n, &cx()).unwrap(), n);
+        if reserve { f.fallocate_fh(log, h, 0, k * n as u64, n as u64, &cx()).unwrap(); }
+        else { assert_eq!(f.write_file(log, h, k * n as u64, b.as_ptr(), n, &cx()).unwrap(), n); }
         f.fsync(log, h, false).unwrap();
-        fits(&disk.image(), &format!("write and fsync {k}"));
+        fits(&disk.image(), &format!("{} and fsync {k}", if reserve { "fallocate" } else { "write" }));
     }
 }
 

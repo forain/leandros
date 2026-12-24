@@ -799,7 +799,7 @@ pub(crate) struct Durable {
     /// Log heads of the checkpoint in flight, and whether it is an umount CP.
     pub inflight_logs: crate::LinuxLogs,
     pub inflight_umount: bool,
-    /// Blocks allocated since the mount.
+    /// Blocks allocated or reserved since the mount.
     pub allocs: u64,
     /// The value of `allocs` up to which Linux has room to recover the fsyncs after the last checkpoint: it counts their new blocks
     /// against the checkpoint's `user_block_count` (its own fsync asks `f2fs_space_for_roll_forward`). The same for the one in flight.
