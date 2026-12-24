@@ -111,6 +111,18 @@ def stopped(text):
     return m and m.group(1) == m.group(2) and int(m.group(1)) >= 1 and "[POWER] phase 6" in text[m.end():]
 
 
+def missing(text, hold, stop=False):
+    """What the kernel should have said and did not, in words; "" when all is there."""
+    out = []
+    if hold and not held(text, hold):
+        near = [l.strip() for l in text.splitlines() if "STOPT" in l or hold in l and "cmdline" not in l and "stop.test_hold=" not in l]
+        out.append(f"no whole line `[STOPTEST] cpuNN holds {hold}`" + (f", but {near[-1][:200]!r}" if near else ""))
+    if stop and not stopped(text):
+        near = [l.strip() for l in text.splitlines() if "CPUs stopped" in l or "[POWER] phase 6" in l]
+        out.append("not every other CPU stopped, or nothing after it: " + (" | ".join(near)[-300:] or "no line about it"))
+    return "; ".join(out)
+
+
 class Vm:
     def __init__(self, arch, cmdline):
         self.arch, self.tmp = arch, tempfile.mkdtemp(prefix="stoplock-")
@@ -163,9 +175,8 @@ def reboot(name, arch, hold, scale):
     ok = wait_for(lambda: "other CPUs stopped" in log(m) and "login:" in log(m).split("other CPUs stopped", 1)[1], 150 * scale)
     t = log(m)
     # The next cycle writes over the log: say here which line is missing.
-    why = tail(t) if not ok else "; lines: " + " | ".join(l.strip() for l in t.splitlines() if "[STOPTEST]" in l or "[POWER]" in l)[-600:]
-    good = bool(ok and held(t, hold) and stopped(t))
-    if not verdict(f"{name} reboot", good, "" if good else why):
+    why = missing(t, hold, True)
+    if not verdict(f"{name} reboot", ok and not why, why if ok else "no login after the reboot; " + why + tail(t)):
         return False
     # The caller goes on with the power-off only when this is true: a skipped case has to show.
     return login(scale) or verdict(f"{name} login after the reboot", False, "power-off not tried")
@@ -177,7 +188,8 @@ def poweroff(name, arch, hold, scale):
     wait_for(lambda: driver._qemu_pid() is None, 60 * scale)
     t = log(m)
     gone = driver._qemu_pid() is None
-    return verdict(f"{name} poweroff", gone and held(t, hold) and stopped(t), "" if gone else tail(t))
+    why = missing(t, hold, True)
+    return verdict(f"{name} poweroff", gone and not why, why if gone else "QEMU still runs; " + why + tail(t))
 
 
 def kexec(name, arch, hold):
@@ -191,9 +203,10 @@ def kexec(name, arch, hold):
     if rc != 0:
         return verdict(f"{name} kexec", False, "load: " + out.strip()[-200:])
     m = size()
-    rc, _ = push("--timeout", "240", "--kexec-exec", "kexec.gen=1")
+    rc, out = push("--timeout", "240", "--kexec-exec", "kexec.gen=1")
     t = log(m)
-    return verdict(f"{name} kexec", rc == 0 and held(t, hold), "" if rc == 0 else tail(t))
+    why = missing(t, hold)
+    return verdict(f"{name} kexec", rc == 0 and not why, why if rc == 0 else f"no answer from the new kernel (push: {out.strip()[-200:]}); " + why + tail(t))
 
 
 def stop_fiq(name, text):
@@ -266,7 +279,7 @@ def cross(name, arch):
         end = report_end("stop.test_hold=panic: deliberate panic during the stop")
         ok = wait_for(lambda: end.search(log(m)), 60 * scale)
         t = log(m)
-        verdict(f"{name} report complete", ok and held(t, "panic"), "" if ok else tail(t))
+        verdict(f"{name} report complete", ok and not missing(t, "panic"), missing(t, "panic") if ok else "report not complete" + tail(t))
 
 
 def panic(name, arch, hold):
@@ -276,7 +289,7 @@ def panic(name, arch, hold):
         end = report_end(text)
         ok = wait_for(lambda: end.search(log()), 240 * scale)
         t = log()
-        verdict(f"{name} report complete", ok and (not hold or held(t, hold)), "" if ok else tail(t))
+        verdict(f"{name} report complete", ok and not missing(t, hold), missing(t, hold) if ok else "report not complete" + tail(t))
         if ok and not hold:
             screen_check(name)
 
@@ -290,7 +303,7 @@ def fault(name, arch, hold, extra=""):
                          + r".*?bt:( [0-9a-f]{16})+\r?\n-{20}\r?\n", re.S)
         ok = wait_for(lambda: end.search(log()), 240 * scale)
         t = log()
-        verdict(f"{name} report complete", ok and (not hold or held(t, hold)), "" if ok else tail(t))
+        verdict(f"{name} report complete", ok and not missing(t, hold), missing(t, hold) if ok else "report not complete" + tail(t))
         if not ok:
             return
         named = "CPUs that did not stop" in t
@@ -312,8 +325,9 @@ def nested(name, arch, where, hold):
         m = wait_for(lambda: end.search(log()), 240 * scale)
         t = log()
         want = [a for w, a in (("begin", "fffffffffffff000"), ("begin", "ffffffffffffe000"), ("report", "ffffffffffffe000")) if where == w]
-        ok = m and (not hold or held(t, hold)) and all(a in m.group(1).lower() for a in want)
-        if not verdict(f"{name} reported", ok, "" if ok else tail(t)):
+        gone = [a for a in want if m and a not in m.group(1).lower()]
+        why = missing(t, hold) or (f"the report does not name {', '.join(gone)}" if gone else "")
+        if not verdict(f"{name} reported", m and not why, why if m else "report not complete; " + why + tail(t)):
             return
         verdict(f"{name} every CPU stopped", "CPUs that did not stop" not in t)
         time.sleep(15)
@@ -330,8 +344,8 @@ def restart(name, arch, what, secs, hold="", broken=False):
                            + r" s.*?\[PANIC\] restarting"
                            + (r".*?--- NESTED KERNEL PANIC ---" if broken else "") + r".*?login:", re.S)
         ok = wait_for(lambda: order.search(log()), 420 * scale)
-        ok = ok and (not hold or held(log(), hold))
-        verdict(f"{name} restarts after the report", ok, "" if ok else tail(log()))
+        t = log()
+        verdict(f"{name} restarts after the report", ok and not missing(t, hold), missing(t, hold) if ok else "no report, restart and login in this order" + tail(t))
 
 
 RAMLOG = {"x86_64": "0x0b000000", "aarch64": "0x4b000000"}
