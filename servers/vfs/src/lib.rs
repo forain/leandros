@@ -3535,6 +3535,12 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, kind: V
             Ok(VnodeKind::MountedFile { port, file_id: id as u32 })
         }
         VnodeKind::SockAlias { .. } | VnodeKind::EpollFd { .. } => Err(-6), // ENXIO
+        // A terminal: opened again like by its name in /dev/pts, whatever devpts that is in.
+        VnodeKind::Pty { pair, is_master: false, .. } => {
+            if exec_regular_only() || rec_nodev(rec) || !xattr::may_access(&pts_meta(pair), &cred_of(pid), None, open_mask(flags)) { return Err(-13); }
+            if !still_open(file, target, fd) { return Err(-2); }
+            Ok(VnodeKind::Pty { pair, is_master: false, gen: tty_server::pty::slave_open(pair)? })
+        }
         _ => Err(-2),
     }
 }
@@ -7597,11 +7603,11 @@ pub fn bindpin_set(ns: sched::ns::NsId, mid: u32) {
 /// nodev mount. fds opened read-write before a remount-ro keep working.
 fn mnt_flag_check(tag: u64, msg: &Message, backing: &[u8], flags: u8) -> Result<(), i32> {
     const S_IFMT: u32 = 0o170000;
-    let st = |b: &[u8]| -> Option<u32> {
+    let st = |b: &[u8], follow: bool| -> Option<u32> {
         let mut p = b.to_vec();
         p.push(0);
         let mut buf = [0u8; 256];
-        let r = handle_stat(p.as_ptr() as usize, buf.as_mut_ptr() as usize);
+        let r = stat_common(p.as_ptr() as usize, buf.as_mut_ptr() as usize, follow);
         if reply_val(&r) < 0 { None } else { Some(read_stat_mode(buf.as_ptr() as usize)) }
     };
     if tag == VFS_OPEN {
@@ -7610,9 +7616,9 @@ fn mnt_flag_check(tag: u64, msg: &Message, backing: &[u8], flags: u8) -> Result<
         // /proc/self/fd/0 is a terminal of /dev: `nodev` of the proc mount (every distribution's fstab) is not for it, and
         // reopening a file checks the mount of that file.
         if mnt::proc_link(backing) { return Ok(()); }
-        let mode = st(backing);
-        // Linux: O_CREAT|O_EXCL on an existing name is EEXIST before any write/ro-mount check
-        if flags & mnt::MNT_RDONLY != 0 && fl & O_CREAT != 0 && fl & O_EXCL != 0 && mode.is_some() { return Err(-17); }
+        let mode = st(backing, true);
+        // Linux: O_CREAT|O_EXCL on an existing name, a link that leads nowhere too, is EEXIST before any write/ro-mount check
+        if flags & mnt::MNT_RDONLY != 0 && fl & O_CREAT != 0 && fl & O_EXCL != 0 && st(backing, false).is_some() { return Err(-17); }
         let special = matches!(mode.map(|m| m & S_IFMT), Some(0o020000) | Some(0o060000) | Some(0o010000) | Some(0o140000));
         if flags & mnt::MNT_NODEV != 0 && matches!(mode.map(|m| m & S_IFMT), Some(0o020000) | Some(0o060000)) {
             return Err(-13);
@@ -7628,7 +7634,7 @@ fn mnt_flag_check(tag: u64, msg: &Message, backing: &[u8], flags: u8) -> Result<
         // Linux looks the name up before asking for write access to the mount,
         // so creating something that already exists is EEXIST, not EROFS
         // (bubblewrap's mkdir_with_parents under a ro-bound /usr depends on it).
-        if matches!(tag, VFS_MKDIR | VFS_MKNOD | VFS_SYMLINK) && st(backing).is_some() { return Err(-17); }
+        if matches!(tag, VFS_MKDIR | VFS_MKNOD | VFS_SYMLINK) && st(backing, false).is_some() { return Err(-17); }
         match tag {
             VFS_UNLINK | VFS_RMDIR | VFS_MKDIR | VFS_MKNOD | VFS_RENAME | VFS_LINK | VFS_SYMLINK
             | VFS_CHMOD | VFS_LCHMOD | VFS_CHOWN | VFS_LCHOWN | VFS_UTIMENS | VFS_LUTIMENS | VFS_TRUNCATE
