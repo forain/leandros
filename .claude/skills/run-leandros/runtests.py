@@ -2947,6 +2947,7 @@ BY_HAND = {
     "dbreinstall": "needs the 60 GB disk image of a dual boot machine",
     "f2fslxmeasure": "a measurement without a verdict on speed, up to 100 minutes; run it before the default of f2fs.lxcp changes",
     "f2fslxage": "f2fslxmeasure with an hour of ageing",
+    "libfuse": "its second half installs sshfs from the package server, so it needs the network; the first, host:libfusetest.py with the image's fuse-overlayfs, is in alonenight",
 }
 # main() gives these an option that `regress` has as well, so there their commands are enough.
 SAME_BOOT = {"oomsig", "procseq", "ckbuf", "mntgrow", "vdec", "v4l2comp"}

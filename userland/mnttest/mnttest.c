@@ -3301,6 +3301,38 @@ static int fr4_synth_xattr(int m) {
     }
     return 0;
 }
+/* Attributes by a path through /proc/self/fd/N of a directory, itself (`/.`, `/`) and a file in it, as fuse-overlayfs asks. */
+static int fr4_fd_xattr(int m) {
+    static const char *const base[] = { "/var/tmp", "/tmp" };
+    static const char *const tail[] = { "/.", "/", "/f", "/./f" };
+    (void)m;
+    for (int i = 0; i < 2; i++) {
+        char d[64], p[96], b[16]; int r = 0;
+        snprintf(d, sizeof d, "%s/fdx.%d", base[i], (int)getpid());
+        snprintf(p, sizeof p, "%s/f", d);
+        if (mkdir(d, 0755) != 0) return 1;
+        int f = open(p, O_CREAT | O_WRONLY, 0644), fd = open(d, O_RDONLY | O_DIRECTORY);
+        if (f < 0 || fd < 0 || setxattr(d, "user.a", "1", 1, 0) != 0 || fsetxattr(f, "user.a", "1", 1, 0) != 0) r = 2;
+        for (int k = 0; !r && k < 4; k++) {
+            snprintf(p, sizeof p, "/proc/self/fd/%d%s", fd, tail[k]);
+            errno = 0;
+            if (lgetxattr(p, "user.x", b, sizeof b) != -1 || errno != ENODATA) r = 3;
+            else if (lgetxattr(p, "user.a", b, sizeof b) != 1 || b[0] != '1') r = 4;
+            else if (getxattr(p, "user.a", b, sizeof b) != 1) r = 5;
+            else if (llistxattr(p, b, sizeof b) != 7) r = 6;
+            else if (lsetxattr(p, "user.b", "2", 1, 0) != 0 || lremovexattr(p, "user.b") != 0) r = 7;
+            if (r) printf("  %s step %d errno=%d\n", p, r, errno);
+        }
+        /* A file is no directory. */
+        snprintf(p, sizeof p, "/proc/self/fd/%d/.", f);
+        if (!r && (lgetxattr(p, "user.a", b, sizeof b) != -1 || errno != ENOTDIR)) { printf("  file/. errno=%d\n", errno); r = 8; }
+        if (f >= 0) close(f);
+        if (fd >= 0) close(fd);
+        snprintf(p, sizeof p, "%s/f", d); unlink(p); rmdir(d);
+        if (r) return 10 * i + r;
+    }
+    return 0;
+}
 static void flatrun4_suite(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     report("bwrap_dev_null_bind_opens_in_nodev_tmpfs", nn_in_child(fr4_devnull, 0) & nn_in_child(fr4_devnull, 2));
@@ -3308,6 +3340,7 @@ static void flatrun4_suite(void) {
     report("bwrap_dev_null_clear_nodev", nn_in_child(fr4_devnull_clear, 0) & nn_in_child(fr4_devnull_clear, 2));
     report("bwrap_dev_null_rbind_root", nn_in_child(fr4_devnull_rbind, 0) & nn_in_child(fr4_devnull_rbind, 2));
     report("synth_etc_xattr_enodata", nn_in_child(fr4_synth_xattr, 0));
+    report("proc_fd_dir_xattr", nn_in_child(fr4_fd_xattr, 0));
 }
 
 /* A file bind mount onto a regular file living on a tmpfs must stay visible (bwrap --ro-bind). */

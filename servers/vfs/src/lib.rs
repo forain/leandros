@@ -3703,6 +3703,39 @@ pub fn unregister_device(port: u32, dev_id: u32) -> bool {
 
 // ── Filesystem mount registry ─────────────────────────────────────────────────
 
+/// The options of a FUSE mount that /proc/mounts and mountinfo show, as Linux `fuse_show_options`. fusermount3 lets a user unmount
+/// only what `user_id` says is theirs. The ids are those of the user namespace that made the mount.
+#[derive(Clone, Copy)]
+pub struct FuseShown { user: u32, group: u32, default_permissions: bool, allow_other: bool, max_read: u32, blksize: u32 }
+impl FuseShown {
+    /// From the options of mount(2). `blk`: a `fuseblk` mount.
+    pub fn parse(data: &str, blk: bool) -> FuseShown {
+        let mut o = FuseShown { user: 0, group: 0, default_permissions: false, allow_other: false, max_read: u32::MAX, blksize: 512 };
+        for kv in data.split(',') {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            let n = v.parse().ok();
+            match k {
+                "user_id" => o.user = n.unwrap_or(o.user),
+                "group_id" => o.group = n.unwrap_or(o.group),
+                "max_read" => o.max_read = n.unwrap_or(o.max_read),
+                "blksize" if blk => o.blksize = n.unwrap_or(o.blksize),
+                "default_permissions" => o.default_permissions = true,
+                "allow_other" => o.allow_other = true,
+                _ => {}
+            }
+        }
+        o
+    }
+    fn write(&self, w: &mut Text) {
+        w.extend_from_slice(b",user_id="); w.push_u32(self.user);
+        w.extend_from_slice(b",group_id="); w.push_u32(self.group);
+        if self.default_permissions { w.extend_from_slice(b",default_permissions"); }
+        if self.allow_other { w.extend_from_slice(b",allow_other"); }
+        if self.max_read != u32::MAX { w.extend_from_slice(b",max_read="); w.push_u32(self.max_read); }
+        if self.blksize != 512 { w.extend_from_slice(b",blksize="); w.push_u32(self.blksize); }
+    }
+}
+
 
 #[derive(Clone, Copy)]
 pub struct MountEntry {
@@ -3744,6 +3777,8 @@ pub struct MountEntry {
     pub made: u64,
     /// The alias mount of namespace 0 that the name led through by which this was mounted; 0: through none, [`WAY_ANY`]: not known.
     pub way: u32,
+    /// What a FUSE mount shows of its options.
+    pub fuse: Option<FuseShown>,
 }
 /// See [`MountEntry::way`].
 const WAY_ANY: u32 = u32::MAX;
@@ -3757,7 +3792,7 @@ impl MountEntry {
     /// `fl` as this mount may have them.
     fn allowed(&self, fl: MountFlags) -> MountFlags { MountFlags { nosuid: fl.nosuid || self.untrusted, nodev: fl.nodev || self.untrusted, ..fl } }
     const fn empty() -> Self {
-        Self { prefix: "", port: 0, in_use: false, device: "", fstype: "", nosuid: false, noexec: false, untrusted: false, discard: false, fs_opts: "", atime: 0, mnt_ro: false, nosymfollow: false, rdonly: false, dev: 0, mnt_id: 0, made: 0, way: WAY_ANY }
+        Self { prefix: "", port: 0, in_use: false, device: "", fstype: "", nosuid: false, noexec: false, untrusted: false, discard: false, fs_opts: "", atime: 0, mnt_ro: false, nosymfollow: false, rdonly: false, dev: 0, mnt_id: 0, made: 0, way: WAY_ANY, fuse: None }
     }
 }
 
@@ -3990,7 +4025,7 @@ pub fn register_mount_dev(slot: MountSlot, prefix: &'static str, port: u32, devi
     serve_flags(port, fl);
     let mut m = MOUNTS.lock();
     if let Some(e) = m.get_mut(slot.0) {
-        *e = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: fl.nosuid, noexec: fl.noexec, untrusted: false, discard: false, fs_opts: "", atime: 0, mnt_ro: false, nosymfollow: false, rdonly: fl.rdonly, dev: r.dev, mnt_id: r.mnt_id, made: at, way: WAY_ANY };
+        *e = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: fl.nosuid, noexec: fl.noexec, untrusted: false, discard: false, fs_opts: "", atime: 0, mnt_ro: false, nosymfollow: false, rdonly: fl.rdonly, dev: r.dev, mnt_id: r.mnt_id, made: at, way: WAY_ANY, fuse: None };
         // The place is the mount's now. Were it dropped after the lock, an umount and the next reservation could come first, and it
         // would clear that one's place.
         core::mem::forget(slot);
@@ -5244,6 +5279,13 @@ pub fn set_mount_source_by_port(port: u32, source: &'static str) {
 pub fn set_mount_fstype_by_port(port: u32, fstype: &'static str) {
     for e in MOUNTS.lock().iter_mut().filter(|e| e.in_use && e.port == port) { e.fstype = fstype; }
 }
+
+/// Record what the FUSE mount on `port` shows of its options.
+pub fn set_mount_fuse_by_port(port: u32, shown: FuseShown) {
+    for e in MOUNTS.lock().iter_mut().filter(|e| e.in_use && e.port == port) { e.fuse = Some(shown); }
+}
+/// The ports of the FUSE mounts with what they show; for `mnt::render_tree`, which holds a lock under which that is not to be asked.
+pub(crate) fn fuse_shown() -> Vec<(u32, FuseShown)> { mounts().filter_map(|m| Some((m.port, m.fuse?))).collect() }
 
 /// The ST_* flags statfs reports for the mount served by `port`.
 fn mount_st_flags(port: u32) -> u64 {
@@ -10630,6 +10672,7 @@ fn write_mtab_lines(w: &mut Text) {
         w.extend_from_slice(b" ");
         write_mnt_opts(w, mount_flags(&m), false);
         w.extend_from_slice(m.fs_opts.as_bytes());
+        if let Some(f) = &m.fuse { f.write(w); }
         w.extend_from_slice(if m.discard { b",discard 0 0\n" } else { b" 0 0\n" });
     }
     // The in-memory tmpfs roots are served by this server rather than a
@@ -10773,6 +10816,7 @@ fn write_mountinfo_lines(w: &mut Text) {
         mnt::push_esc(w, m.device.as_bytes());
         w.extend_from_slice(b" rw");
         w.extend_from_slice(m.fs_opts.as_bytes());
+        if let Some(f) = &m.fuse { f.write(w); }
         w.extend_from_slice(if m.discard { b",discard\n" } else { b"\n" });
     }
     // tmpfs roots — see write_mtab_lines. Each gets its own minor so `df`
