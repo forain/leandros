@@ -300,10 +300,11 @@ def inode_addrs(ib, L=None):
     if ib[3] & (f2fslx.F2FS_INLINE_DATA | f2fslx.F2FS_INLINE_DENTRY):
         return None
     if ib[3] & f2fslx.F2FS_INLINE_XATTR:
-        end -= 4 * f2fslx.DEFAULT_INLINE_XATTR_ADDRS
+        size = r16(ib, L.union + 2) if ib[3] & 0x20 else 0      # i_inline_xattr_size, 0 without that feature
+        end -= 4 * (size or f2fslx.DEFAULT_INLINE_XATTR_ADDRS)
     if ib[3] & 0x20:
         base = L.union + min(r16(ib, L.union) // 4, 64) * 4
-    n = (end - base) // 4
+    n = max(0, end - base) // 4
     return [r32(ib, base + 4 * i) for i in range(n)]
 
 
@@ -315,6 +316,7 @@ class Fsck:
         self.v = v
         self.errors = []
         self.warnings = []
+        self.no_extra = []       # (ino, what Linux takes for i_inline_xattr_size, is it a directory)
         self.owner = {}          # blkaddr -> description
         self.valid = {}          # seg -> valid map bytes
         self.inodes = {}         # ino -> (mode, links, size, data block list)
@@ -486,9 +488,10 @@ class Fsck:
                 self.err(f"ino {ino}: i_blocks {r64(ib, f2fslx.I_BLOCKS)} != {want} "
                          f"(inode + node + data blocks)")
             # FLEXIBLE_INLINE_XATTR: Linux reads i_inline_xattr_size also of an inode without the extra area, where
-            # it is the upper half of the first address, and takes that many addresses off the end.
-            if r32(v.sb_raw, 2180) & 0x40 and not ib[3] & 0x20 and r16(ib, v.L.union + 2):
-                self.err(f"ino {ino}: no extra area, and Linux takes {r16(ib, v.L.union + 2)} as the size of its inline xattrs")
+            # it is the upper half of the first address, and takes that many addresses off the end. With 0 there it reads
+            # the file right, until the first block gets another address.
+            if r32(v.sb_raw, 2180) & 0x40 and not ib[3] & 0x20:
+                self.no_extra.append((ino, r16(ib, v.L.union + 2), is_dir))
             if ib[f2fslx.I_ADVISE] & 0x80:
                 self.warnings.append(f"ino {ino}: i_advise bit 0x80 (FADVISE_TRUNC on Linux)")
             if is_dir:
@@ -551,6 +554,18 @@ class Fsck:
                         self.leaked.append(a)
         self.valid_total = valid
         self.lx_ssa_checks()
+
+    def path(self, ino):
+        """One name of an inode, from the root of the volume."""
+        up = getattr(self, "parents", None)
+        if up is None:
+            up = self.parents = {c: (d, n) for d, kids in self.dir_children.items() for n, c, _ in kids if n not in (b".", b"..")}
+        out, seen = [], set()
+        while ino in up and ino not in seen:
+            seen.add(ino)
+            ino, n = up[ino]
+            out.append(n.decode(errors="backslashreplace"))
+        return "/" + "/".join(reversed(out)) if out else "(no name)"
 
     def lx_ssa_checks(self):
         """What fsck.f2fs checks of an lx volume beyond the tree walk: SIT
@@ -928,6 +943,16 @@ def main(argv):
         print(f"checkpoint journal: {v.journal_blocks} block(s) read over the home blocks")
     for w in f.warnings[:10]:
         print("warning:", w)
+    for ino, half, is_dir in f.no_extra:
+        # (all of them: the list says what is to be copied)
+        print(f"{'ERROR' if half else 'warning'}: ino {ino} {f.path(ino)}{'/' if is_dir else ''}: no extra area; Linux "
+              + (f"takes {half} as the size of its inline xattrs and reads it wrong" if half else "reads it right only until its next write"))
+    if f.no_extra:
+        print(f"{len(f.no_extra)} inodes are from a LeandrOS that made them without the extra area. LeandrOS reads them right. What to do, there: "
+              "copy each file (cp -a to a new name, then rename it over the old one) and make the directories anew. Do NOT let "
+              "fsck.f2fs repair the volume before that: it frees blocks that are still in use.")
+        if any(h for _, h, _ in f.no_extra):
+            f.errors.append("inodes without the extra area")
     for w in f.link_errors[:10]:
         print("ERROR:" if strict_links else "warning:", w)
     if f.unknown_links:
