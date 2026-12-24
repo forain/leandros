@@ -214,6 +214,20 @@ del os.environ["LEANDROS_DISK_CACHE"]
 os.environ.update({k: v for k, v in _env.items() if v is not None})
 check("disk_cache_mode_of_the_virtio_disks", len(_plain) == len(_cached) and "cache=unsafe" not in " ".join(_plain)
       and [b for a, b in zip(_plain, _cached) if a != b] == ["if=none,id=d0,format=raw,file=/a,cache=unsafe"])
+# The memory check of the module races: its control ends by itself, and one cut short neither passes for more nor hides a leak.
+import modrace
+_race = lambda kb, n=97718, fd=4: f"RACE_OK=81 RACE_BAD=19 BN={n}\n0\n0\nMEM_DELTA_KB={kb} FD0=4 FD1={fd}\n"
+_ctrl = lambda kb, n=97718: f"CTRL_DELTA_KB={kb} CTRL_N={n}\nCT_END\n"
+_j = lambda r, c: (lambda good, why: "ok" if good else "unmeasured" if "not measured" in why else "bad")(*modrace.judge(r, c))
+check("module_race_judged", [_j(_race(116), _ctrl(80, 9000)), _j(_race(12000), _ctrl(80)), _j(_race(12000), _ctrl(80, 9000)), _j(_race(116, fd=5), _ctrl(80)),
+                             _j(_race(6000), _ctrl(3000)), _j(_race(9000), _ctrl(700, 9000)), _j(_race(116), "RC=? status=timeout"), _j(_race(116), _ctrl(0, 0)),
+                             _j("no answer within 640 s", "")] == ["ok", "bad", "bad", "bad", "ok", "unmeasured", "unmeasured", "unmeasured", "unmeasured"])
+_loop = lambda n, secs: re.search(r"CTRL_DELTA_KB=-?\d+ CTRL_N=(\d+)\nCT_END", subprocess.run(
+    ["bash", "-c", "kmodctl() { sleep 0.01; }; grep() { echo MemFree: 5 kB; }; " + modrace.control("fuse", n, secs)], capture_output=True, text=True, errors="replace").stdout)
+check("module_race_control_ends_by_itself", int(_loop(120, 600)[1]) == 120 and 0 < int(_loop(10**9, 2)[1]) < 10**9)
+def _busy(*a, **k):
+    raise subprocess.TimeoutExpired("driver.py", 1)
+check("a_busy_shell_is_no_traceback", "busy" in modrace.run(_busy, "true", 5))
 # Which host tests start their own VM: declared, or found through imports. A test that starts one while the shared VM is
 # up fails, and a second try to start shows why the first one failed.
 check("own_vm_found_through_an_import", runtests.self_boots("host:kvalowtest.py aarch64"))
