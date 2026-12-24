@@ -18,7 +18,7 @@ extern "C" {
     fn sendto(fd: c_int, buf: *const u8, len: usize, flags: c_int, to: *const sockaddr_un, tolen: u32) -> isize;
     fn ioctl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn setsockopt(fd: c_int, level: c_int, name: c_int, val: *const c_int, len: u32) -> c_int;
-    fn poll(fds: *mut PollFd, n: usize, ms: c_int) -> c_int;
+    fn poll(fds: *mut PollFd, n: u64, ms: c_int) -> c_int;
 }
 
 #[repr(C)]
