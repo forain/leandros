@@ -3559,12 +3559,14 @@ fn bg_flush_all(mapped: bool, max: usize) {
 /// the others cannot be reclaimed when they are clean, either. Returns the pages written.
 ///
 /// Whoever waits for this round may hold the lock of a volume (a store to user memory under it found no page). Such a volume is
-/// left out after a short wait, and nobody waits for a round longer than a second. Left out are also volumes that take no
-/// writes: a pass over them would only report their pages as lost.
+/// left out when it is still locked 50 ms after the start of the round, and nobody waits for a round longer than a second. Left out
+/// are also volumes that take no writes: a pass over them would only report their pages as lost.
 fn flush_for_memory() -> usize {
     let mut n = 0;
+    // One deadline for all volumes, so that many locked ones do not add up. Each is tried once in any case.
+    let give_up = sched::monotonic_ns() + 50_000_000;
     for port in CP_SEQ.iter().map(|s| s.port.load(atomic::Ordering::Acquire)).filter(|&p| p != 0) {
-        for _ in 0..50 {
+        loop {
             match vol::try_lock_vol(port) {
                 Ok(None) => break, // no volume here
                 Ok(Some(ms)) => {
@@ -3573,6 +3575,7 @@ fn flush_for_memory() -> usize {
                     if writable { n += fsimpl::flush_bg(port, false, 4096); }
                     break;
                 }
+                Err(()) if sched::monotonic_ns() >= give_up => break,
                 Err(()) => nap(1_000_000),
             }
         }

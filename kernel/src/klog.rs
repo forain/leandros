@@ -205,7 +205,7 @@ pub fn byte_at(pos: usize) -> u8 { let mut b = [0u8; 1]; copy_at(pos, &mut b); b
 /// context: one atomic add for the reservation, then the copy.
 pub fn push_bytes(bytes: &[u8]) {
     if bytes.is_empty() { return; }
-    let i = POS.reserve(bytes.len());
+    let i = POS.reserve(bytes.len()); // bounded: takes no memory, a place in the ring
     let base = core::ptr::addr_of_mut!(RING_BUF) as *mut u8;
     for (k, &b) in bytes.iter().enumerate() {
         unsafe { *base.add((i + k) % RING) = b; }
