@@ -1573,12 +1573,13 @@ pub struct CallCtx { pub ptr: usize, pub ns_path: Vec<u8>, pub mnt_id: u32,
 /// pivot_root). Up to the root of its mount when that is known (`..` stays there), else to the descriptor's directory, and
 /// `..` above that is EXDEV. A path equal to `floor` is one object, already resolved. `covers`: where another mount begins;
 /// what is under it is not shown, and the mount itself is not reached this way (ENOENT, as on
-/// Linux for a mount that is gone). `nosymfollow`: that mount's flag, a link that would be followed is ELOOP.
+/// Linux for a mount that is gone). `nosymfollow`: that mount's flag, a link that would be followed is ELOOP. `mnt`: that mount,
+/// when it is known; `..` into a directory another mount is on leads into that one.
 #[derive(Clone)]
-pub struct Outside { pub floor: Vec<u8>, pub is_root: bool, pub covers: Arc<[Box<[u8]>]>, pub nosymfollow: bool }
+pub struct Outside { pub floor: Vec<u8>, pub is_root: bool, pub covers: Arc<[Box<[u8]>]>, pub nosymfollow: bool, pub mnt: Option<(u16, u32)> }
 impl Outside {
     /// One object, already resolved.
-    pub fn object(p: &[u8]) -> Outside { Outside { floor: p.to_vec(), is_root: false, covers: Arc::from([]), nosymfollow: false } }
+    pub fn object(p: &[u8]) -> Outside { Outside { floor: p.to_vec(), is_root: false, covers: Arc::from([]), nosymfollow: false, mnt: None } }
 }
 
 /// Does backing path `p` lead through one of the links in `/proc/<pid>` that name a file directly (`fd/N`, `exe`, `cwd`,
@@ -2202,13 +2203,15 @@ pub fn set_recursive(mountpoint: &[u8]) {
 /// The namespace path of backing path `backing` in the mount `id`, for a task with root `root`: None when the mount is
 /// gone, outside that root, or when the path leads to another place by now (something is mounted over it).
 pub fn name_in(id: u32, backing: &[u8], root: Option<&[u8]>) -> Option<Vec<u8>> {
-    let alias = ALIASES.lock().iter().find(|a| a.gen == id && under(backing, &a.source)).map(|a| rebase(backing, &a.source, &a.mountpoint));
-    let name = match alias {
-        Some(n) => n,
-        None => SELF_BINDS.lock().iter().find(|m| m.2 == id && under(backing, &m.0)).map(|_| backing.to_vec())?,
-    };
+    let name = mount_name(id, backing)?;
     if !under(&name, root.unwrap_or(b"/")) || mount_at(&name)?.0 != id { return None; }
     if translate(&name).as_deref().unwrap_or(&name) == backing { Some(name) } else { None }
+}
+
+/// The name that the backing path `backing` has below the mount point of `id`, whatever that name leads to now.
+pub fn mount_name(id: u32, backing: &[u8]) -> Option<Vec<u8>> {
+    let alias = ALIASES.lock().iter().find(|a| a.gen == id && under(backing, &a.source)).map(|a| rebase(backing, &a.source, &a.mountpoint));
+    alias.or_else(|| SELF_BINDS.lock().iter().find(|m| m.2 == id && under(backing, &m.0)).map(|_| backing.to_vec()))
 }
 
 /// fspick in namespace 0: `(fstype, flags)` of the alias/bind mount at exactly `path`.
