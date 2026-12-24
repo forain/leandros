@@ -4803,7 +4803,7 @@ fn teardown_nic(id: u8, track: &mut NicTrack) {
         let mut stack = stack_for(sid);
         if let Some(ref mut s) = *stack { dhcp6::reset(id as usize, s); }
     }
-    vif::free_vifs(&vif::above(&[sid]));
+    vif::free_taken(&vif::take_above(&[sid], |_| true));
     ip6::detach(id as usize);
     dhcp6::detach(id as usize);
     l2::forget(sid);
