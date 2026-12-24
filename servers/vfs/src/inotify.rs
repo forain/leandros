@@ -864,7 +864,8 @@ struct Note { path: Arc<Vec<u8>>, id: Id, hash: u64, phash: u64, writable: bool,
 static NOTES: Mutex<mm::hmap::HMap<u32, Note, 256>> = Mutex::new(mm::hmap::HMap::new());
 
 /// Without memory there is no note. The next read or write asks for the path again (`note_event` is false), but nothing can tell
-/// of the close, or of the removal at the last close: those events are lost.
+/// of the close, or of the removal at the last close: those events are lost, and
+/// the watches that would have heard of them get an IN_Q_OVERFLOW instead ([`lost`]).
 pub fn note_set(ofd: u32, path: &[u8], id: Id, writable: bool, isdir: bool) {
     let path = &*crate::own_path(path);
     let hash = fnv(path);
