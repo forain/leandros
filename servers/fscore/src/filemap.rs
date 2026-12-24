@@ -1047,23 +1047,34 @@ fn write_batch(fm: &Fm, batch: &[WbPage], pages: &mut [DirtyPage], killable: boo
             _ if killable => fm.aops.writepages_killable(ino, &pages[..np], &|| st.fatal()),
             _ => fm.aops.writepages(ino, &pages[..np]),
         };
+        // The error is of one of the pages, and the file system may not have tried those behind it: each one by itself, so that only
+        // a page that cannot be written is given up. (Some are written twice. A server that does not answer is not asked 64 times.)
+        let each = np > 1 && matches!(&res, Err(e) if *e != EAGAIN) && fm.aops.error_is_of_a_page();
+        let mut n = 0usize;
         for (k, d) in batch[i..j].iter().enumerate() {
-            let was_live = live & (1 << k) != 0;
-            match &res {
+            if live & (1 << k) == 0 { st.writeback_done(d, true); continue; }
+            let page = &pages[n..n + 1];
+            n += 1;
+            let one = if !each { res } else if killable && st.fatal() || !fm.aops.error_is_of_a_page() { Err(EAGAIN) }
+                // cut off meanwhile
+                else if !st.still_dirty(d.key, d.pgoff, d.phys) || d.pgoff * PAGE >= st.file_size(key).unwrap_or(0) { Ok(()) }
+                else if killable { fm.aops.writepages_killable(ino, page, &|| st.fatal()) }
+                else { fm.aops.writepages(ino, page) };
+            match one {
+                Ok(()) => { st.writeback_done(d, true); r.written += 1; }
                 // Linux: a failed page is marked clean with the error recorded (EAGAIN: retry later).
-                Err(e) if was_live && *e == EAGAIN => { st.writeback_done(d, false); r.deferred += 1; }
-                Err(e) if was_live => {
-                    r.err.get_or_insert(*e);
+                Err(e) if e == EAGAIN => { st.writeback_done(d, false); r.deferred += 1; }
+                Err(e) => {
+                    r.err.get_or_insert(e);
                     // Two passes (msync and the flusher) may have written the same page. The one that finished first has
                     // recorded the error and made the page clean: a second record would report one failure twice.
                     if st.still_dirty(d.key, d.pgoff, d.phys) {
-                        fm.maps.get(ino).err.set(*e);
-                        fm.maps.sb.set(*e);
+                        fm.maps.get(ino).err.set(e);
+                        fm.maps.sb.set(e);
                     }
                     st.writeback_done(d, true);
                     r.failed += 1;
                 }
-                _ => { st.writeback_done(d, true); if was_live { r.written += 1; } }
             }
         }
         i = j;

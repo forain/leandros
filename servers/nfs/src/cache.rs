@@ -4,6 +4,7 @@
 //! on stable storage, so there is no third state between dirty and clean.
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use fscore::filemap::{self, Fm, PG};
 use fscore::*;
 use nfs4::{Error, Open};
@@ -20,7 +21,7 @@ impl Drop for Gate<'_> {
 }
 
 /// The page cache's way to the server for one call; reads go through `open`.
-struct NfsAs<'a> { fs: &'a NfsFs, open: Option<Arc<Open>> }
+struct NfsAs<'a> { fs: &'a NfsFs, open: Option<Arc<Open>>, late: AtomicBool }
 
 impl AddressSpaceOps for NfsAs<'_> {
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
@@ -37,6 +38,7 @@ impl AddressSpaceOps for NfsAs<'_> {
         }
         Ok(done)
     }
+    fn error_is_of_a_page(&self) -> bool { !self.late.load(Relaxed) }
     fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
         // Another machine may have the lock by now that these were written under.
         if self.fs.locks_lost(ino) { return Err(EIO); }
@@ -53,7 +55,7 @@ impl AddressSpaceOps for NfsAs<'_> {
                 Ok(None) => self.fs.expire(ino, true),
                 // A signal or a shortage never loses data: the pages stay dirty and are written later.
                 Err(Error::Os(4 | 12)) => return Err(EAGAIN),
-                Err(e) => { self.fs.expire(ino, true); return Err(self.fs.failed(ino, e)); }
+                Err(e) => { self.late.store(e == Error::Os(110), Relaxed); self.fs.expire(ino, true); return Err(self.fs.failed(ino, e)); }
             }
         }
         Ok(())
@@ -66,7 +68,7 @@ impl NfsFs {
     fn with_fm<T>(&self, ino: Ino, open: Option<Arc<Open>>, policy: WritePolicy, f: impl FnOnce(&Fm, u64) -> T) -> Option<T> {
         let sb = self.sv.sb_id()?;
         let key = fast::key_of(sb, ino.0)?;
-        let aops = NfsAs { fs: self, open };
+        let aops = NfsAs { fs: self, open, late: AtomicBool::new(false) };
         Some(f(&Fm { store: kenv::store(), aops: &aops, maps: &self.maps, sb, policy }, key))
     }
 
