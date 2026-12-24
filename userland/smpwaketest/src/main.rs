@@ -100,11 +100,12 @@ const PASS_MAX_US: i64 = 100_000;
 // Per-subtest ping-pong duration. 7 subtests * 5s = 35s, under the ~45s budget.
 const DURATION_MS: i64 = 5000;
 
-// Bounded startup handshake: give a just-created peer thread a moment to
-// reach its first blocking wait before the initiator's first wake, so the
-// very first round of a ping-pong isn't a false "lost" from thread-start
-// scheduling lag. Never a hang risk — it's a bounded poll, not a wait.
-const STARTUP_WAIT_MS: i64 = 200;
+// Bounded startup handshake: the initiator's first wake waits until every
+// other thread has read its word. One that reads it later has missed its first
+// wake: everybody then sleeps the full 2 s, which looks like a lost wake but
+// is none. Threads can start late on a busy host, so the bound is generous;
+// the measured time begins after the handshake.
+const STARTUP_WAIT_MS: i64 = 10_000;
 
 // Load subtests: cap on background spin/yield threads and a settle delay
 // after spawning them, so the ping-pong doesn't start measuring before the
@@ -256,6 +257,38 @@ unsafe fn join_load(threads: &[pthread_t; MAX_LOAD_THREADS], n: usize) {
     for &t in threads.iter().take(n) { pthread_join(t, core::ptr::null_mut()); }
 }
 
+// What the waits that count as lost returned, for the report: thread, return value, ms since the start, and whether the
+// word had moved. A timeout with a word that moved is a wake the kernel lost; with a word that did not, nobody woke this
+// thread, because the one before it in the ring slept too.
+const LOSSES: usize = 8;
+static LOSS_N: AtomicU32 = AtomicU32::new(0);
+static mut LOSS: [(i64, i64, i64, bool); LOSSES] = [(0, 0, 0, false); LOSSES];
+
+unsafe fn note_loss(thread: usize, r: i64, start_ms: i64, moved: bool) {
+    let i = LOSS_N.fetch_add(1, Ordering::SeqCst) as usize;
+    if i < LOSSES { LOSS[i] = (thread as i64, r, now_ms() - start_ms, moved); }
+}
+
+unsafe fn report_losses() {
+    let n = LOSS_N.swap(0, Ordering::SeqCst) as usize;
+    for &(thread, r, at, moved) in LOSS.iter().take(n) {
+        let mut line = [0u8; 160];
+        let mut p = 0usize;
+        let mut text = |s: &[u8]| { for &b in s { line[p] = b; p += 1; } };
+        let num = |v: i64, text: &mut dyn FnMut(&[u8])| {
+            if v < 0 { text(b"-"); }
+            let (mut e, mut d, mut k) = (v.unsigned_abs(), [0u8; 20], 20);
+            loop { k -= 1; d[k] = b'0' + (e % 10) as u8; e /= 10; if e == 0 { break; } }
+            text(&d[k..]);
+        };
+        text(b"  wait of thread "); num(thread, &mut text);
+        text(b" returned "); num(r, &mut text);
+        text(b" at "); num(at, &mut text);
+        text(if moved { b" ms although its word had moved: a wake got lost\0" } else { b" ms, its word had not moved: nobody woke it\0" });
+        puts(line.as_ptr());
+    }
+}
+
 // "<name>: PASS/FAIL max=<ms>ms avg_us=<us>us iters=<n>[ lost=<n>]\n"
 fn report_stat(name: &[u8], ok: bool, max_ms: i64, avg_us: i64, iters: i64, lost: Option<i64>) -> bool {
     unsafe {
@@ -280,6 +313,7 @@ fn report_stat(name: &[u8], ok: bool, max_ms: i64, avg_us: i64, iters: i64, lost
         if let Some(l) = lost { put!(b" lost="); num!(l); }
         put!(b"\n\0");
         puts(line.as_ptr());
+        report_losses();
     }
     ok
 }
@@ -359,6 +393,7 @@ extern "C" fn pp2_a(_arg: *mut c_void) -> *mut c_void {
     unsafe {
         let wait_start = now_ms();
         while !STARTED_B2.load(Ordering::Acquire) && now_ms() - wait_start < STARTUP_WAIT_MS { usleep(200); }
+        END_MS_2 = now_ms() + DURATION_MS;
 
         // Snapshot our own word BEFORE releasing the peer for the first
         // time: if we snapshotted after bump_wake(&WORD_B), a fast B could
@@ -383,6 +418,7 @@ extern "C" fn pp2_a(_arg: *mut c_void) -> *mut c_void {
                 CNT_A += 1;
             } else {
                 LOST_A += 1;
+                note_loss(0, r, END_MS_2 - DURATION_MS, WORD_A.load(Ordering::SeqCst) != v);
             }
             if now_ms() >= END_MS_2 { break; }
             // Snapshot the NEXT round's expected value before releasing B
@@ -414,6 +450,7 @@ extern "C" fn pp2_b(_arg: *mut c_void) -> *mut c_void {
                 CNT_B += 1;
             } else {
                 LOST_B += 1;
+                note_loss(1, r, END_MS_2 - DURATION_MS, WORD_B.load(Ordering::SeqCst) != v);
             }
             if now_ms() >= END_MS_2 { break; }
             v = WORD_B.load(Ordering::SeqCst);
@@ -443,7 +480,7 @@ unsafe fn run_futex_pingpong_2(name: &[u8], require_no_lost: bool) -> bool {
     PP_DONE.store(false, Ordering::Release);
     PP_EXIT[0].store(false, Ordering::Release);
     PP_EXIT[1].store(false, Ordering::Release);
-    END_MS_2 = now_ms() + DURATION_MS;
+    END_MS_2 = now_ms() + STARTUP_WAIT_MS + DURATION_MS;   // the first thread sets the real end
 
     let mut tb: pthread_t = core::ptr::null_mut();
     let mut ta: pthread_t = core::ptr::null_mut();
@@ -517,7 +554,8 @@ extern "C" fn ring_thread(arg: *mut c_void) -> *mut c_void {
 
         if idx == 0 {
             let wait_start = now_ms();
-            while !RSTARTED[1].load(Ordering::Acquire) && now_ms() - wait_start < STARTUP_WAIT_MS { usleep(200); }
+            while !RSTARTED.iter().all(|s| s.load(Ordering::Acquire)) && now_ms() - wait_start < STARTUP_WAIT_MS { usleep(200); }
+            REND_MS = now_ms() + DURATION_MS;
             RWROTE_US[next] = now_us();
             bump_wake(&RWORD[next]);
         }
@@ -535,6 +573,7 @@ extern "C" fn ring_thread(arg: *mut c_void) -> *mut c_void {
                 RCNT[idx] += 1;
             } else {
                 RLOST[idx] += 1;
+                note_loss(idx, r, REND_MS - DURATION_MS, RWORD[idx].load(Ordering::SeqCst) != v);
             }
             if now_ms() >= REND_MS { break; }
             // Snapshot the NEXT round's expected value before releasing
@@ -560,7 +599,7 @@ unsafe fn test_futex_pingpong_4threads() -> bool {
         REXIT[i].store(false, Ordering::Release);
     }
     RDONE.store(false, Ordering::Release);
-    REND_MS = now_ms() + DURATION_MS;
+    REND_MS = now_ms() + STARTUP_WAIT_MS + DURATION_MS;
 
     let mut threads: [pthread_t; 4] = [core::ptr::null_mut(); 4];
     // Start the ring's tail (1,2,3) before its head (0), so index 0's
@@ -655,6 +694,7 @@ extern "C" fn epp_a(_arg: *mut c_void) -> *mut c_void {
 
         let wait_start = now_ms();
         while !ESTARTED_B.load(Ordering::Acquire) && now_ms() - wait_start < STARTUP_WAIT_MS { usleep(200); }
+        EEND_MS = now_ms() + DURATION_MS;
 
         let one: u64 = 1;
         EWROTE_B_US = now_us();
@@ -728,7 +768,7 @@ unsafe fn run_eventfd_pingpong_2(name: &[u8], require_no_lost: bool) -> bool {
     EPP_DONE.store(false, Ordering::Release);
     EPP_EXIT[0].store(false, Ordering::Release);
     EPP_EXIT[1].store(false, Ordering::Release);
-    EEND_MS = now_ms() + DURATION_MS;
+    EEND_MS = now_ms() + STARTUP_WAIT_MS + DURATION_MS;
 
     let mut tb: pthread_t = core::ptr::null_mut();
     let mut ta: pthread_t = core::ptr::null_mut();
