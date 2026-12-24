@@ -1531,6 +1531,31 @@ impl TkipKey {
     }
 }
 
+/// The receive state of a TKIP group key.
+pub struct TkipRx {
+    id: u8,
+    pub key: TkipKey,
+    /// Phase-1 key cache for the host decryption: (IV32, TTAK).
+    pub p1k: Option<(u32, [u16; 5])>,
+}
+
+/// The TKIP group keys in use, by the low bit of the key id as the key slots of the firmware: the
+/// old key stays valid while the AP changes to the next.
+#[derive(Default)]
+pub struct TkipGroupKeys([Option<TkipRx>; 2]);
+
+impl TkipGroupKeys {
+    pub fn install(&mut self, id: u8, key: TkipKey, p1k: Option<(u32, [u16; 5])>) {
+        self.0[(id & 1) as usize] = Some(TkipRx { id, key, p1k });
+    }
+
+    /// The key that a frame names in its TKIP header `iv`.
+    pub fn for_frame(&mut self, iv: &[u8]) -> Option<&mut TkipRx> {
+        let id = iv.get(3)? >> 6;
+        self.0[(id & 1) as usize].as_mut().filter(|k| k.id == id)
+    }
+}
+
 const TKIP_SBOX: [u16; 256] = [
     0xC6A5, 0xF884, 0xEE99, 0xF68D, 0xFF0D, 0xD6BD, 0xDEB1, 0x9154,
     0x6050, 0x0203, 0xCEA9, 0x567D, 0xE719, 0xB562, 0x4DE6, 0xEC9A,
