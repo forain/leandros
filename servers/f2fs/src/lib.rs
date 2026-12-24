@@ -3516,7 +3516,13 @@ pub fn pcache_msync(key: u64, sync: bool) -> isize {
 fn pcache_thread() -> ! {
     let mut tick = 0u64;
     loop {
-        nap(100_000_000);
+        if let Some(round) = sched::oom::wb::sleep(2, 100_000_000) {
+            mm::failinj::bg_enter(sched::current_pid);
+            let n = flush_for_memory();
+            mm::failinj::bg_leave();
+            sched::oom::wb::served(2, round, n);
+            continue;
+        }
         tick += 1;
         // Same context as a system call and as `wb_thread`: IRQs masked (kthread.rs) and preempted only where it
         // parks or calls `cond_resched`, so no spin lock is ever held across a switch (what the irq_save of commit
@@ -3547,6 +3553,32 @@ fn bg_flush_all(mapped: bool, max: usize) {
         sched::kthread::cond_resched();
         fsimpl::flush_bg(p, mapped, max);
     }
+}
+
+/// Memory is short: write changed pages now, before a program is ended for it (`sched::oom::wb`). Only pages no mapping holds:
+/// the others cannot be reclaimed when they are clean, either. Returns the pages written.
+///
+/// Whoever waits for this round may hold the lock of a volume (a store to user memory under it found no page). Such a volume is
+/// left out after a short wait, and nobody waits for a round longer than a second. Left out are also volumes that take no
+/// writes: a pass over them would only report their pages as lost.
+fn flush_for_memory() -> usize {
+    let mut n = 0;
+    for port in CP_SEQ.iter().map(|s| s.port.load(atomic::Ordering::Acquire)).filter(|&p| p != 0) {
+        for _ in 0..50 {
+            match vol::try_lock_vol(port) {
+                Ok(None) => break, // no volume here
+                Ok(Some(ms)) => {
+                    let writable = !ms.read_only && !io_err(ms.dev);
+                    drop(ms);
+                    if writable { n += fsimpl::flush_bg(port, false, 4096); }
+                    break;
+                }
+                Err(()) => nap(1_000_000),
+            }
+        }
+        sched::kthread::cond_resched();
+    }
+    n
 }
 
 fn start_pcache_thread() {

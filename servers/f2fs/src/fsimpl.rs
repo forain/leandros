@@ -1228,12 +1228,13 @@ static SB_SINCE_USED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 
 /// Background writeback of one mount (Linux's flusher): at most `max` pages, `mapped` also the pages a shared mapping
 /// holds. A failed page is marked clean with the error recorded in the mapping and superblock errseqs.
-pub(crate) fn flush_bg(port: u32, mapped: bool, max: usize) {
-    let Some((lo, hi)) = fscore::fast::key_range_of_port(port) else { return };
+/// Returns the pages written.
+pub(crate) fn flush_bg(port: u32, mapped: bool, max: usize) -> usize {
+    let Some((lo, hi)) = fscore::fast::key_range_of_port(port) else { return 0 };
     let aops = F2fsAs { port };
     let fm = fm_of(port, &aops, WritePolicy::Back);
     // One pass: what was dirty at entry, never a process that keeps dirtying a shared mapping.
-    let _ = fscore::filemap::writeback_pass(&fm, lo, hi, max, mapped);
+    fscore::filemap::writeback_pass(&fm, lo, hi, max, mapped).written
 }
 
 /// Write back every dirty page of the mount (mapped ones too) through `writepages`. Takes `run_mutating`, so it must
