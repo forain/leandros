@@ -47,7 +47,8 @@ It sits on a `PageStore` (the cache) and the filesystem's `AddressSpaceOps`; the
   for 10 ms.
   A piece that fails is tried page by page, so a bad page costs only itself. A device that keeps failing (3 errors in a
   row, or 1 s; not ENOSPC and the like) ends the pass and the untried pages stay dirty: fsync and the flusher leave them so,
-  while umount, the dirty throttle and reclaim go on with one attempt per piece and give up what fails, so they end.
+  while umount, the dirty throttle and reclaim go on, page by page as long as anything can be written; a device that writes
+  nothing in 3 passes is dead and gets one attempt per piece, whose pages are given up, so they end.
   Going read-only is EBUSY while a file of the mount is mapped shared and writable by any process
   (`sched::shared_writable_in`, a walk over the address spaces). `mount -o remount,ro,f2fs_ro=force` (f2fs; the installer and
   init's shutdown use it) switches anyway: the dirty pages are written and write-protected, and a store from then on is

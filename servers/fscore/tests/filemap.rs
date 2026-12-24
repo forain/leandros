@@ -1198,12 +1198,12 @@ fn one_bad_page_costs_only_itself() {
     assert_eq!((p.failed, fs.calls.load(Relaxed)), (60, 1));
 }
 
-/// A device whose calls take `ms` each and that cannot write the pages `bad` says. `cut`: the first failure comes with a truncate
+/// A device whose calls that fail take `ms`, the others `good_ms`, and that cannot write the pages `bad` says. `cut`: the first failure comes with a truncate
 /// to that size.
-struct SickFs<'a> { e: &'a Env, bad: fn(u64) -> bool, err: Errno, ms: u64, well: AtomicBool, calls: AtomicUsize, cut: AtomicUsize }
+struct SickFs<'a> { e: &'a Env, bad: fn(u64) -> bool, err: Errno, ms: u64, good_ms: u64, well: AtomicBool, calls: AtomicUsize, cut: AtomicUsize }
 impl<'a> SickFs<'a> {
     fn new(e: &'a Env, bad: fn(u64) -> bool, err: Errno, ms: u64) -> Self {
-        SickFs { e, bad, err, ms, well: AtomicBool::new(false), calls: AtomicUsize::new(0), cut: AtomicUsize::new(0) }
+        SickFs { e, bad, err, ms, good_ms: 0, well: AtomicBool::new(false), calls: AtomicUsize::new(0), cut: AtomicUsize::new(0) }
     }
 }
 impl AddressSpaceOps for SickFs<'_> {
@@ -1211,10 +1211,11 @@ impl AddressSpaceOps for SickFs<'_> {
     fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
         if self.well.load(Relaxed) { return self.e.fs.writepages(ino, pages); }
         self.calls.fetch_add(1, Relaxed);
-        self.e.st.tick_ns.store(self.ms * 1_000_000, Relaxed);
+        let bad = pages.iter().any(|p| (self.bad)(p.pgoff));
+        self.e.st.tick_ns.store(if bad { self.ms } else { self.good_ms } * 1_000_000, Relaxed);
         self.e.st.wait();
         self.e.st.tick_ns.store(0, Relaxed);
-        if !pages.iter().any(|p| (self.bad)(p.pgoff)) { return self.e.fs.writepages(ino, pages); }
+        if !bad { return self.e.fs.writepages(ino, pages); }
         let cut = self.cut.swap(0, Relaxed);
         if cut != 0 { self.e.st.set_size(self.e.fm(WritePolicy::Back).key(ino).unwrap(), cut as u64); }
         Err(self.err)
@@ -1257,7 +1258,7 @@ fn a_device_that_hangs_costs_few_waits() {
             let p = writeback_all_pass(&fm, 0, u64::MAX, false, true);
             assert_eq!((p.failed, p.deferred, p.err, p.ino), (N, 0, Some(EIO), INO.0));
         }
-        assert_eq!((fs.calls.load(Relaxed), e.st.dirty_pages()), (2 + N / 64, 0));
+        assert_eq!((fs.calls.load(Relaxed), e.st.dirty_pages()), (7 + N / 64, 0), "three passes of two, one more page, one per piece");
     }
 
     // Errors at once: fsync ends too, and umount gives everything up.
@@ -1292,6 +1293,75 @@ fn bad_pages_of_a_device_that_answers_cost_only_themselves() {
     let fs = SickFs::new(&e, |pg| pg < 200, ENOSPC, 1);
     let p = writeback_pass(&Fm { aops: &fs, ..e.fm(WritePolicy::Back) }, 0, u64::MAX, usize::MAX, true);
     assert_eq!((p.written, p.failed, p.deferred, p.stopped), (100, 200, 0, false));
+}
+
+/// Bad pages that take long to fail cost only themselves when somebody must finish (umount, reclaim), with quick and with slow
+/// writes of the others, far from each other and side by side; and a device that comes back is written page by page again.
+#[test]
+fn slow_bad_pages_cost_only_themselves() {
+    let _g = NOMEM.read().unwrap_or_else(|e| e.into_inner());
+    let d = pattern(300 * P);
+    let far: fn(u64) -> bool = |pg| pg == 60 || pg == 200;
+    let near: fn(u64) -> bool = |pg| (70..80).contains(&pg) || pg == 200 || pg == 299;
+    for (bad, n) in [(far, 2), (near, 12)] {
+        for good_ms in [0, 20] {
+            for now in [false, true] {
+                let e = env(4096);
+                assert_eq!(wr(&e.fm(WritePolicy::Back), 0, 0, &d), d.len() as isize);
+                let mut fs = SickFs::new(&e, bad, EIO, 2000);
+                fs.good_ms = good_ms;
+                let fm = Fm { aops: &fs, ..e.fm(WritePolicy::Back) };
+                let r = if now { writeback(&fm, 0, u64::MAX, usize::MAX, true, true) }
+                        else { let p = writeback_all_pass(&fm, 0, u64::MAX, false, true); assert_eq!(p.deferred, 0); (p.written, p.failed) };
+                assert_eq!(r, (300 - n, n), "good_ms {good_ms}, reclaim {now}");
+                let mut got = e.fs.data(INO);
+                got.resize(d.len(), 0);
+                for pg in 0..300 { assert_eq!(got[pg * P..][..P] == d[pg * P..][..P], !bad(pg as u64), "page {pg}"); }
+                assert!(fs.calls.load(Relaxed) <= 300 + 4 * n, "{}", fs.calls.load(Relaxed));
+            }
+        }
+    }
+    // Dead for eight calls (three passes, the page that is asked for once more, a piece), then well, with one bad page left.
+    struct Back<'a> { fs: SickFs<'a>, dead: AtomicUsize }
+    impl AddressSpaceOps for Back<'_> {
+        fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> { self.fs.read_run(ino, off, buf) }
+        fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
+            if self.dead.load(Relaxed) == 0 { return self.fs.writepages(ino, pages); }
+            self.dead.fetch_sub(1, Relaxed);
+            self.fs.e.st.tick_ns.store(2_000_000_000, Relaxed);
+            self.fs.e.st.wait();
+            self.fs.e.st.tick_ns.store(0, Relaxed);
+            Err(EIO)
+        }
+    }
+    let e = env(4096);
+    assert_eq!(wr(&e.fm(WritePolicy::Back), 0, 0, &d), d.len() as isize);
+    let fs = Back { fs: SickFs::new(&e, |pg| pg == 250, EIO, 2000), dead: AtomicUsize::new(8) };
+    let p = writeback_all_pass(&Fm { aops: &fs, ..e.fm(WritePolicy::Back) }, 0, u64::MAX, false, true);
+    assert_eq!((p.failed, p.deferred), (3 + 64 + 1, 0));
+}
+
+/// A writer that dirties a bad page again after each failure does not hold a caller that must finish.
+#[test]
+fn a_bad_page_dirtied_again_and_again_ends() {
+    let _g = NOMEM.read().unwrap_or_else(|e| e.into_inner());
+    struct Again<'a> { fs: SickFs<'a>, busy: BusyFs<'a> }
+    impl AddressSpaceOps for Again<'_> {
+        fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> { self.fs.read_run(ino, off, buf) }
+        fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
+            let r = self.fs.writepages(ino, pages);
+            let k = self.fs.e.fm(WritePolicy::Back).key(INO).unwrap();
+            // the pages before those of this call: they were given up or written
+            for pg in 0..pages[0].pgoff.min(8) { self.busy.dirty(k, pg); }
+            r
+        }
+    }
+    let e = env(4096);
+    let d = pattern(100 * P);
+    assert_eq!(wr(&e.fm(WritePolicy::Back), 0, 0, &d), d.len() as isize);
+    let fs = Again { fs: SickFs::new(&e, |pg| pg == 3, EIO, 2000), busy: BusyFs { e: &e, hot: 0, spawn: false, spawned: AtomicUsize::new(0) } };
+    let _ = writeback_all_pass(&Fm { aops: &fs, ..e.fm(WritePolicy::Back) }, 0, u64::MAX, false, true);
+    assert!(fs.fs.calls.load(Relaxed) < 20_000);
 }
 
 /// The file is cut in the middle of a page while its piece fails: the page tried by itself has the new length.
