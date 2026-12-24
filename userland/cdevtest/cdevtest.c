@@ -444,19 +444,14 @@ static int user_open(const char *p, int fl, unsigned uid, unsigned gid, const gi
     return r[0];
 }
 
-/* A graphical session with a login id begins and ends on VT 4. Until the first one since boot, a process without a login id may open
- * a keyboard by the mode of its node alone (servers/evdev open_node), and this test can be the first program of a boot. */
-static void graphical_session(void) {
-    pid_t c = fork();
-    if (c == 0) {
-        int l = open("/proc/self/loginuid", O_RDWR), t = open("/dev/tty4", O_RDWR | O_NOCTTY);
-        int ok = l >= 0 && write(l, "1000", 4) == 4 && t >= 0 && ioctl(t, 0x4B3A /* KDSETMODE */, 1L /* KD_GRAPHICS */) == 0
-            && ioctl(t, 0x4B3A, 0L /* KD_TEXT */) == 0;
-        _exit(ok ? 0 : 1);
-    }
-    int st = -1;
-    waitpid(c, &st, 0);
-    CHECK(st == 0);
+/* Puts VT `n` on screen and gives the one that was there before, 0 for an error. */
+static int show_vt(int n) {
+    struct { unsigned short active, signal, state; } v = { 0, 0, 0 };
+    int t = open("/dev/tty0", O_RDWR | O_NOCTTY);
+    int ok = t >= 0 && ioctl(t, 0x5603 /* VT_GETSTATE */, &v) == 0 && ioctl(t, 0x5606 /* VT_ACTIVATE */, (long)n) == 0
+        && ioctl(t, 0x5607 /* VT_WAITACTIVE */, (long)n) == 0;
+    if (t >= 0) close(t);
+    return ok ? v.active : 0;
 }
 
 static void open_cache_cases(void) {
@@ -487,8 +482,10 @@ static void open_cache_cases(void) {
             GIVES(user_open("/dev/input/hotplug", O_RDONLY, 65534, 65534, NULL, 0, NULL), 0);
             CHECK(chown("/dev/input/hotplug", ou, og) == 0 && chmod("/dev/input/hotplug", om) == 0);
         }
-        /* ... and a keyboard needs the login session on screen on top of the mode */
-        graphical_session();
+        /* ... and a keyboard needs the login session on screen on top of the mode. The console's login, which this test runs
+         * in, has VT 1, and that is on screen when no desktop runs: show another. */
+        int shown = show_vt(4);
+        CHECK(shown > 0);
         if (stat("/dev/input/event0", &ds) == 0) {
             mode_t om = ds.st_mode & 07777; uid_t ou = ds.st_uid; gid_t og = ds.st_gid;
             CHECK(chmod("/dev/input/event0", 0600) == 0);
@@ -498,6 +495,7 @@ static void open_cache_cases(void) {
             { int kfd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK); CHECK(kfd >= 0); if (kfd >= 0) close(kfd); }
             CHECK(chown("/dev/input/event0", ou, og) == 0 && chmod("/dev/input/event0", om) == 0);
         }
+        if (shown > 0) CHECK(show_vt(shown) == 4);
         /* dev_cred_change: setgroups drops the group that grants the open (cred is never cached) */
         unlink("/dev/cdt_g");
         CHECK(mknod("/dev/cdt_g", S_IFCHR | 0660, makedev(1, 3)) == 0);
