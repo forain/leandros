@@ -1168,7 +1168,8 @@ impl fscore::AddressSpaceOps for F2fsAs {
                 // Fail-stop, or stored through a mapping after the volume went read-only: the bytes cannot be kept, so
                 // the error is recorded (the next fsync reports it) instead of calling the page written.
                 if ms.read_only || crate::io_err(ms.dev) { return usize::MAX; }
-                if crate::durable::is_test_volume(ms.dev) && mm::failinj::fail(mm::failinj::F2FS_WBIO) { return usize::MAX; }
+                if crate::durable::is_test_volume(ms.dev)
+                    && (mm::failinj::fail(mm::failinj::F2FS_WBIO) || p.pgoff == 5 && mm::failinj::fail(mm::failinj::F2FS_WBPAGE)) { return usize::MAX; }
                 ms.req_ino = i;
                 write_file_data(ms, i, start, p.frame_va as *const u8, len).0
             });
