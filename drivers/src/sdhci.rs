@@ -622,7 +622,7 @@ fn dma_alloc() -> bool {
 impl SdhciDevice {
     /// Transfer Mode bits that end a request of `count` sectors.
     unsafe fn count_mode(&self, count: usize) -> u16 {
-        if !CMD23_ON.load(Ordering::Relaxed) { return TM_AUTO_CMD12; }
+        if cmd23_mode() != crate::rpi_misc_logic::sdcmd23::Mode::On { return TM_AUTO_CMD12; }
         self.w32(REG_ARGUMENT2, count as u32);
         TM_AUTO_CMD23
     }
@@ -2620,19 +2620,35 @@ unsafe fn probe_final_sb(dev: &SdhciDevice) -> Result<(bool, alloc::string::Stri
 
 /// `sdhci.cmd23=1`: tell the card how many blocks a multi-block request has (CMD23) instead of stopping it with CMD12.
 static CMD23_ASKED: AtomicBool = AtomicBool::new(false);
-/// Asked for, and the selected card has CMD23.
-static CMD23_ON: AtomicBool = AtomicBool::new(false);
+/// What the probe decided (`sdcmd23::Mode`). It holds until the next probe: no error at run time changes from CMD23 to CMD12, whose
+/// open-ended reads may be wrong without an error; the way out of errors is single sectors (`do_io_span`).
+static CMD23_MODE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+fn cmd23_mode() -> crate::rpi_misc_logic::sdcmd23::Mode {
+    crate::rpi_misc_logic::sdcmd23::Mode::from_u8(CMD23_MODE.load(Ordering::Relaxed))
+}
 
-/// Ask the selected card for CMD23 (SCR bit 33). Only with `sdhci.cmd23=1`.
-unsafe fn probe_cmd23(dev: &SdhciDevice, rca: u32) {
-    CMD23_ON.store(false, Ordering::Relaxed);
-    if !CMD23_ASKED.load(Ordering::Relaxed) { return; }
-    let mut scr = [0u8; 8];
-    let read = dev.app_cmd(rca) && dev.read_data_command(ACMD_SEND_SCR, 0, &mut scr);
-    if !read { dev.reset_cmd_dat(); }
-    let on = read && scr[3] & 2 != 0;
-    CMD23_ON.store(on, Ordering::Relaxed);
-    crate::kenv::pci::serial_debug(if on { "[sdhci] CMD23: on\n" } else { "[sdhci] CMD23: asked for, but the card does not have it\n" });
+/// Decide between CMD23 and CMD12 for the selected card, and say why. `cid`: its CID register.
+unsafe fn probe_cmd23(dev: &SdhciDevice, rca: u32, cid: u128) {
+    use crate::rpi_misc_logic::sdcmd23::{choose, Mode};
+    let mode = choose(CMD23_ASKED.load(Ordering::Relaxed), dev.r16(REG_HOST_VERSION), cid, || {
+        let mut scr = [0u8; 8];
+        if dev.app_cmd(rca) && dev.read_data_command(ACMD_SEND_SCR, 0, &mut scr) { return Some(scr); }
+        dev.reset_cmd_dat();
+        None
+    });
+    CMD23_MODE.store(mode as u8, Ordering::Relaxed);
+    let log = crate::kenv::pci::serial_debug;
+    log(match mode {
+        Mode::On => "[sdhci] CMD23: on\n",
+        Mode::Off => "[sdhci] CMD23: off\n",
+        Mode::NoCard => "[sdhci] CMD23: WARNING: not used, the card does not have it\n",
+        Mode::ScrError => "[sdhci] CMD23: WARNING: not used, the card's SCR register could not be read (3 tries)\n",
+        Mode::Quirk => "[sdhci] CMD23: WARNING: not used, this card is known to hang with it\n",
+        Mode::Host => "[sdhci] CMD23: WARNING: not used, the controller is older than version 3.00\n",
+    });
+    if !matches!(mode, Mode::On | Mode::Off) {
+        log("[sdhci] CMD23: reads are open-ended (CMD12) instead; one card answered such reads wrongly without an error. sdhci.verify=1 checks every request\n");
+    }
 }
 
 /// `sdhci.discard=1`: the card may be told about free blocks (default off: a discard destroys data, and this card holds the system).
@@ -2917,7 +2933,7 @@ unsafe fn probe_card_inner(base: usize, uhs: bool, cycle: bool) -> Option<SdhciD
         negotiate_bus(&dev, rca, tran_speed_khz);
     }
     probe_erase(&dev, rca, csd_read);
-    probe_cmd23(&dev, rca);
+    probe_cmd23(&dev, rca, r2_bits(&cid));
 
     // F2FS root: where, and is it ours? Every read is tri-state (yes / no /
     // read error, retried); an error fails the probe so `probe_card` re-runs
