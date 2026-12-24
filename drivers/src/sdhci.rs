@@ -461,7 +461,7 @@ pub fn proc_text() -> Option<alloc::string::String> {
             None => alloc::string::String::from("controller-wide"),
         }
     } else { alloc::string::String::from("none") };
-    Some(alloc::format!("state={} reason={} card={} grant_range={} writes_issued={} writes_refused={} irq={} irq_waits={} irqs={} irq_timeouts={} irq_misses={} irq_misses_total={} timeout_wait_max_us={} park_us={} sleeps={} sleep_us={} spin_hits={} wake_lat_us={},{} atomic_polls={} ph_spans={} ph_copy_us={} ph_setup_us={} ph_cmd_us={} ph_wait_us={} ph_spin_us={} ph_irq_us={} verify={} verify_spans={} verify_bad={} verify_skipped={}\n", st,
+    Some(alloc::format!("state={} reason={} card={} grant_range={} writes_issued={} writes_refused={} irq={} irq_waits={} irqs={} irq_timeouts={} irq_misses={} irq_misses_total={} timeout_wait_max_us={} park_us={} sleeps={} sleep_us={} spin_hits={} wake_lat_us={},{} atomic_polls={} ph_spans={} ph_copy_us={} ph_setup_us={} ph_cmd_us={} ph_wait_us={} ph_spin_us={} ph_irq_us={} verify={} verify_spans={} verify_bad={} verify_skipped={} cmd23={}\n", st,
         crate::rpi_misc_logic::sdgrant::reason_str(SD_REASON.load(Ordering::Relaxed)), card, range,
         SD_WR_ISSUED.load(Ordering::Relaxed), SD_WR_REFUSED.load(Ordering::Relaxed),
         if IRQ_DEAD.load(Ordering::Relaxed) { "dead" } else if IRQ_ARMED.load(Ordering::Relaxed) && IRQ_ON.load(Ordering::Relaxed) { "on" } else { "off" },
@@ -474,7 +474,8 @@ pub fn proc_text() -> Option<alloc::string::String> {
         PH_CMD_NS.load(Ordering::Relaxed) / 1000, PH_WAIT_NS.load(Ordering::Relaxed) / 1000, PH_SPIN_NS.load(Ordering::Relaxed) / 1000,
         PH_IRQ_NS.load(Ordering::Relaxed) / 1000,
         if VERIFY_BUF.load(Ordering::Relaxed) != 0 { "on" } else { "off" }, VERIFY_SPANS.load(Ordering::Relaxed),
-        VERIFY_BAD.load(Ordering::Relaxed), VERIFY_SKIPPED.load(Ordering::Relaxed)))
+        VERIFY_BAD.load(Ordering::Relaxed), VERIFY_SKIPPED.load(Ordering::Relaxed),
+        cmd23_mode().name()))
 }
 
 static SDTEST_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -3202,10 +3203,12 @@ pub fn init() {
             if MULTITEST.load(Ordering::Relaxed) {
                 if let Some(ref d) = devs[1] { unsafe { d.multitest(); } }
             }
-            crate::kenv::pci::serial_debug(if MULTI_ON.load(Ordering::Relaxed) {
-                "[sdhci] I/O mode: multi-block CMD18/CMD25 + auto-CMD12, PIO up to 64 KiB per command (ADMA2 per [sdhci] DMA line; single-sector fallback) (sdhci.multi=1)\n"
-            } else {
+            crate::kenv::pci::serial_debug(if !MULTI_ON.load(Ordering::Relaxed) {
                 "[sdhci] I/O mode: PIO single-sector CMD17/CMD24 (multi-block off; sdhci.multi=1 enables it)\n"
+            } else if cmd23_mode() == crate::rpi_misc_logic::sdcmd23::Mode::On {
+                "[sdhci] I/O mode: multi-block CMD18/CMD25 + auto-CMD23, PIO up to 64 KiB per command (ADMA2 per [sdhci] DMA line; single-sector fallback) (sdhci.multi=1)\n"
+            } else {
+                "[sdhci] I/O mode: multi-block CMD18/CMD25 + auto-CMD12, PIO up to 64 KiB per command (ADMA2 per [sdhci] DMA line; single-sector fallback) (sdhci.multi=1)\n"
             });
             *DEVICES.lock() = devs;
             n
