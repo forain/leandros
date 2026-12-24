@@ -6457,10 +6457,8 @@ fn udp_migrate(pid: u32, fd: usize, handle: SocketHandle, from: Sid, to: Sid) ->
         if !s.socket_set.try_reserve_slot() { return false; }
         s.socket_set.add(socket)
     };
-    {
-        let mut old = stack_for(from);
-        if let Some(s) = old.as_mut() { s.remove_socket(handle); }
-    }
+    let queued = stack_for(from).as_mut().and_then(|s| { let q = udpany::take_queued(s, handle); s.remove_socket(handle); q });
+    if let Some(q) = queued { udpany::append_queued(to, new_handle, q); }
     let old_keys = [inet_key(from, handle), sock_state_key(tbl.socks[slot].ofd)];
     tbl.socks[slot].state = SockState::InetConnected { socket_handle: new_handle, remote_endpoint: remote, sid: to };
     share_state(&mut *tbls, pid, slot);

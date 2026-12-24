@@ -355,6 +355,22 @@ impl<'a> Socket<'a> {
     /// LEANDROS: for whom the buffers count (`Held::counted_for`).
     pub fn counted_for(&self) -> u16 { self.rx_buffer.counted_for() }
 
+    /// LEANDROS: what is queued to be read, for `append_rx` of the socket that takes this one's place. Nothing is received
+    /// afterwards.
+    pub fn take_rx(&mut self) -> PacketBuffer<'a> {
+        core::mem::replace(&mut self.rx_buffer, PacketBuffer::new(alloc::vec::Vec::new(), alloc::vec::Vec::new()))
+    }
+
+    /// LEANDROS: queue the datagrams of `old` behind the ones here, as many as there is room for.
+    pub fn append_rx(&mut self, old: &mut PacketBuffer<'_>) {
+        while let Ok((meta, data)) = old.dequeue() {
+            let Ok(to) = self.rx_buffer.enqueue(data.len(), meta) else { break };
+            to.copy_from_slice(data);
+        }
+        #[cfg(feature = "async")]
+        self.rx_waker.wake();
+    }
+
     /// LEANDROS: owner token for the multicast source filter.
     pub fn set_owner(&mut self, owner: u32) {
         self.owner = Some(owner);
@@ -919,6 +935,25 @@ mod test {
                 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
             ]);
         }
+    }
+
+    /// LEANDROS: `take_rx` and `append_rx`: order and addresses stay, what has no room is left out, the old socket gets nothing more.
+    #[test]
+    fn queued_datagrams_move_to_another_socket() {
+        let meta = |port| UdpMetadata::from(IpEndpoint { port, ..REMOTE_END });
+        let mut old = socket(buffer(4), buffer(1));
+        let mut new = socket(buffer(3), buffer(1));
+        new.rx_buffer.enqueue(1, meta(1)).unwrap().copy_from_slice(b"a");
+        for (port, data) in [(2, b"bb"), (3, b"cc"), (4, b"dd")] {
+            old.rx_buffer.enqueue(2, meta(port)).unwrap().copy_from_slice(data);
+        }
+        let mut queued = old.take_rx();
+        assert!(!old.can_recv() && old.rx_buffer.enqueue(1, meta(5)).is_err());
+        new.append_rx(&mut queued);
+        for (port, data) in [(1, &b"a"[..]), (2, b"bb"), (3, b"cc")] {
+            assert_eq!(new.recv(), Ok((data, meta(port))));
+        }
+        assert!(!new.can_recv());
     }
 
     pub const LOCAL_END: IpEndpoint = IpEndpoint {

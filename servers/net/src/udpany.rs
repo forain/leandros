@@ -304,20 +304,30 @@ pub(crate) fn release(ofd: u32, primary_sid: Option<Sid>) {
 /// which reaches it through stack `keep` (the route's), so every socket but
 /// the one on `keep` goes and the description stops being a wildcard
 /// server. `None`: it was not one. `Some(h)`: its socket on `keep`, `None`
-/// when it had none there (then all of them are gone). Caller holds
+/// when it had none there (then all of them are gone). What the others have
+/// queued goes to the one that stays, as far as it has room. Caller holds
 /// SOCK_TABLES; the map is released before any stack is locked.
 pub(crate) fn collapse(ofd: u32, keep: Sid) -> Option<Option<SocketHandle>> {
     if ofd == 0 { return None; }
     let hs = mirrors_remove(ofd)?.hs;
     PORTS.lock().unregister(ofd);
-    let mut kept = None;
+    let kept = hs[keep as usize];
     for (sid, h) in hs.iter().enumerate() {
         let Some(h) = *h else { continue };
-        if sid as Sid == keep { kept = Some(h); continue; }
-        let mut stack = stack_for(sid as Sid);
-        if let Some(s) = stack.as_mut() { release_inet_socket(s, h); }
+        if sid as Sid == keep { continue; }
+        let queued = stack_for(sid as Sid).as_mut().and_then(|s| { let q = take_queued(s, h); release_inet_socket(s, h); q });
+        if let (Some(q), Some(k)) = (queued, kept) { append_queued(keep, k, q); }
     }
     Some(kept)
+}
+
+/// The datagrams waiting at UDP socket `h`, which is about to go, None when there are none.
+pub(crate) fn take_queued(s: &mut NetStack, h: SocketHandle) -> Option<udp::PacketBuffer<'static>> {
+    s.socket_set.try_get_mut::<udp::Socket>(h).filter(|u| u.can_recv()).map(|u| u.take_rx())
+}
+/// Hand them to `h` on stack `sid`. Takes that stack's lock; the old buffer goes after it.
+pub(crate) fn append_queued(sid: Sid, h: SocketHandle, mut q: udp::PacketBuffer<'static>) {
+    if let Some(u) = stack_for(sid).as_mut().and_then(|s| s.socket_set.try_get_mut::<udp::Socket>(h)) { u.append_rx(&mut q); }
 }
 
 /// The stack and socket a datagram to `dest` leaves from.

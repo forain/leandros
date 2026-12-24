@@ -465,6 +465,7 @@ A socket with a peer accepts messages from that address only (a connected raw so
 - `count_for(owner, count)` of the ring, the packet buffer and the TCP socket: the caller counts the bytes for an owner as well
   (the memory limit of a cgroup) and hears through `Held::on_release` when they go.
 - `counted_for()` of the ring, the packet buffer and the UDP socket: that owner, for a further socket of the same program.
+- `udp::Socket::take_rx()` and `append_rx()`: the datagrams waiting at a socket go to the one that takes its place.
 
 ## Counters and the neighbour list
 
