@@ -74,6 +74,7 @@ Options:
                              kvmvhe   host:kvmvhetest.py alone (aarch64 TCG, needs a CONFIG_KVM=y kernel: virtualization=on, Limine + direct, "[el] running at EL2 (VHE)")
                              kvmmte   kvmtest excmte and mteslots (aarch64 TCG, CONFIG_KVM=y kernel: virt,virtualization=on,mte=on + -cpu max: KVM_CAP_ARM_MTE guest tags, tag check fault, TCO)
                              kvmx86   kvmtest all on x86_64 (CONFIG_KVM=y, AMD SVM: nested `-cpu host,+svm` or TCG `-cpu max`; own VMM, userspace irqchip)
+                             kvmx86opt the same with kvm.irqchip, kvm.tsc_scaling, kvm.smm and kvm.large_pages on; what cannot be tested fails (AMD host only)
                              kvmgate  meta: kvm + kvmv2 + kvmmte + kvmvhe, each in its own runtests process (they set process-wide env), up to
                                       --shards at once; needs a CONFIG_KVM=y build (farm: RG_KCFG=kvm regress3.sh <ref> aarch64)
                              kexecsteal host:kexecstealtest.py alone (x86_64 KVM: pv steal/kvmclock records disarmed across a 3-hop kexec chain)
@@ -1216,6 +1217,8 @@ SUITES = {
     # lane svmrun: x86_64 /dev/kvm on AMD SVM (own VMM, userspace irqchip); needs CONFIG_KVM=y and an SVM-capable outer CPU
     # (nested: `-cpu host,+svm` under KVM, or TCG `-cpu max`). SKIPs without SVM.
     "kvmx86": ["/bin/kvmtest all"],
+    # The options that are off by default, all on: main() gives them to the kernel. The first command fails where something cannot be tested.
+    "kvmx86opt": ["/bin/kvmtest -s caps kvmclock tsc tscscale tscdeadline segcheck pic ioapic largepages smm", "/bin/kvmtest all"],
     "kvmgate": [],  # meta-suite, see KVMGATE / run_meta (kvmcfgq)
     "kvmv2": ["/bin/kvmtest all"],
     # lane el2drop: a NON-KVM kernel entered at EL2 with E2H=1 + MMU on (Limine + virtualization=on) must boot and drop to EL1.
@@ -2433,7 +2436,7 @@ def partition(cmds, k, dur):
 
 
 # kvmcfgq: suites that need a CONFIG_KVM=y kernel, and the merge-queue KVM gate (one runtests process each).
-KVM_KERNEL_SUITES = {"kvm", "kvmv2", "kvmmte", "kvmvhe", "kvmqemu", "kvmqemuv2", "kvmqemumig", "kvmx86", "kvmqemux86"}
+KVM_KERNEL_SUITES = {"kvm", "kvmv2", "kvmmte", "kvmvhe", "kvmqemu", "kvmqemuv2", "kvmqemumig", "kvmx86", "kvmx86opt", "kvmqemux86"}
 KVMGATE = ["kvm", "kvmv2", "kvmmte", "kvmvhe"]
 
 
@@ -2807,7 +2810,7 @@ def needs_the_card_alone(gpu, cmdline, cmds):
 # Suites for a kernel with other settings (configs/<name>.config; `fleet run --kcfg <name>`): on the standard kernel they can only
 # fail, so neither list may have them. They need a nightly run of their own.
 KCFG = {
-    "kvmgate": "kvm", "kvm": "kvm", "kvmv2": "kvm", "kvmmte": "kvm", "kvmvhe": "kvm", "kvmx86": "kvm",
+    "kvmgate": "kvm", "kvm": "kvm", "kvmv2": "kvm", "kvmmte": "kvm", "kvmvhe": "kvm", "kvmx86": "kvm", "kvmx86opt": "kvm",
     "kvmqemu": "kvm", "kvmqemuv2": "kvm", "kvmqemumig": "kvm", "kvmqemux86": "kvm",
     "nfs": "nfs",
     "usbfs": "usbfsmod",
@@ -2955,7 +2958,7 @@ def main(argv, _claimed=False):
             os.environ["LEANDROS_VIRT_MTE"] = "1"  # driver.py: ,mte=on and -cpu max (MTE) instead of cortex-a76
         if "kvmv2" in suites:
             os.environ["LEANDROS_GIC"] = "2"  # GICv2 virt machine (Pi 5 shape)
-    if "kvmx86" in suites or "kvmqemux86" in suites:
+    if {"kvmx86", "kvmx86opt", "kvmqemux86"} & set(suites):
         if arch != "x86_64":
             print("SKIP kvmx86/kvmqemux86: x86_64 only")
             return 0
@@ -3008,6 +3011,8 @@ def main(argv, _claimed=False):
         cmdline = "pidns.zaptest=1"
     if "memfsall" in suites and cmdline is None:
         cmdline = "memfd.memfs=1 tmpfs.builtin=all"
+    if "kvmx86opt" in suites:
+        cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kvm.irqchip=on", "kvm.tsc_scaling=on", "kvm.smm=on", "kvm.large_pages=on"]))
     if "vrr" in suites and cmdline is None:
         cmdline = "drm.vrrsim=1"
     if "drmfmts" in suites and cmdline is None:

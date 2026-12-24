@@ -7,7 +7,7 @@
 //! Output: `KVMTEST <phase> START`, `KVMTEST <phase> PASS|FAIL|SKIP detail`, then
 //! `KVMTEST summary pass=N fail=N skip=N`. The exit status is the FAIL count.
 //! Without /dev/kvm (x86_64, hosts without EL2) it prints `SKIP no /dev/kvm`
-//! and exits 0. Guest code: blob.rs (hand-assembled A64, MMU off, GPA 0x4000_0000).
+//! and exits 0. With `-s` before the phases every SKIP is a FAIL. Guest code: blob.rs (hand-assembled A64, MMU off, GPA 0x4000_0000).
 
 #![no_std]
 #![no_main]
@@ -141,6 +141,8 @@ const PHASE_TIMEOUT_S: u32 = 120; // TCG-in-TCG is slow
 static mut PASS: u32 = 0;
 static mut FAIL: u32 = 0;
 static mut SKIP: u32 = 0;
+/// `-s`: everything named has to be tested, so what cannot be tested here is a failure.
+static mut STRICT: bool = false;
 static mut CUR: &[u8] = b"?";
 
 struct Line { b: [u8; 240], n: usize }
@@ -174,6 +176,7 @@ unsafe fn fail(name: &[u8], what: &[u8], v: u64) -> bool {
     false
 }
 unsafe fn skip(name: &[u8], why: &[u8]) -> bool {
+    if STRICT { return fail(name, why, 0); }
     SKIP += 1;
     Line::new().s(b"KVMTEST ").s(name).s(b" SKIP ").s(why).flush();
     true
@@ -2662,17 +2665,19 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
         Line::new().s(b"KVMTEST summary pass=").d(PASS as u64).s(b" fail=").d(FAIL as u64).s(b" skip=").d(SKIP as u64).flush();
         code
     };
+    let first = if argc > 1 && cstr_eq(*argv.add(1), b"-s") { 2 } else { 1 };
+    STRICT = first == 2;
     let probe = open_kvm();
     if cfg!(not(any(target_arch = "aarch64", target_arch = "x86_64"))) || probe < 0 {
         skip(b"all", if probe < 0 { b"no /dev/kvm" } else { b"unsupported architecture" });
-        return summary(0);
+        return summary((FAIL != 0) as i32);
     }
     close(probe);
     signal(SIGALRM, on_alarm as *const () as usize);
-    let all = argc < 2 || cstr_eq(*argv.add(1), b"all");
+    let all = argc <= first || cstr_eq(*argv.add(first as usize), b"all");
     let mut ran = false;
     for (name, f) in phases().iter() {
-        let selected = all || (1..argc as usize).any(|i| cstr_eq(*argv.add(i), name));
+        let selected = all || (first as usize..argc as usize).any(|i| cstr_eq(*argv.add(i), name));
         if !selected { continue; }
         ran = true;
         CUR = name;

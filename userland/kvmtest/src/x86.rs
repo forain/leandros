@@ -1514,6 +1514,7 @@ unsafe fn ph_smm() -> bool {
         if spaces > 1 { return fail(n, b"address spaces without SMM", spaces as u64); }
         if ioctl(x.vcpu, KVM_SMI, 0usize) != -1 || errno() != 25 { return fail(n, b"KVM_SMI with SMM off (want ENOTTY), errno", errno() as u64); }
         if set_slot(x.vm, 1 << 16, 0, 0, RAM as u64, x.ram) != -1 { return fail(n, b"a slot in address space 1 with SMM off", 0); }
+        if STRICT { return fail(n, b"needs kvm.smm=on on the kernel command line", 0); }
         return pass(n, b"kvm.smm is off: no capability, KVM_SMI = ENOTTY, one address space");
     }
     if spaces != 2 { return fail(n, b"KVM_CAP_MULTI_ADDRESS_SPACE (want 2)", spaces as u64); }
@@ -1569,6 +1570,7 @@ unsafe fn ph_largepages() -> bool {
     };
     let word = mem as *const u16;
     let b0 = blocks();
+    if b0 == 0 && STRICT { return fail(n, b"needs kvm.large_pages=on on the kernel command line", 0); }
     if !step(0) || !step(1) { return false; }
     if b0 != 0 && blocks() == b0 { return fail(n, b"kvm.large_pages=on made no 2 MiB entry, entries", b0 as u64); }
     if word.read_volatile() != 1 { return fail(n, b"the VMM does not see the guest's count", word.read_volatile() as u64); }
