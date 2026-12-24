@@ -8417,6 +8417,22 @@ fn wdog_kl_num(mut v: u64, base: u64) {
     wdog_kl(&buf[i..]);
 }
 
+/// The watchdog has reported the CPU, which has not ticked since.
+static WD_TOLD: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+/// A CPU that the watchdog had reported ticks again: how long it was silent, and what the first interrupt found it doing. A loop
+/// that keeps interrupts masked is found where it opens them, the same place each time; a CPU that the host had paused, anywhere.
+fn watchdog_over(id: usize, pid: u32, (gap, pc, stolen): (u64, u64, u64)) {
+    extern "C" { fn arch_serial_putc(c: u8); }
+    let put = |b: u8| if wedge::enabled() { wedge::raw_str(core::str::from_utf8(&[b]).unwrap_or("?")) } else { unsafe { arch_serial_putc(b) } };
+    let s = |m: &str| { wdog_kl(m.as_bytes()); for &b in m.as_bytes() { put(b) } };
+    let n = |v: u64| { wdog_kl_num(v, 10); wedge::fmt_dec(v, &mut |b| put(b)) };
+    s("\n[WDOG] cpu"); n(id as u64); s(" ticks again after "); n(gap); s(" ms: pid="); n(pid as u64);
+    if pc != 0 { s(" interrupted at "); wdog_kl_num(pc, 16); wedge::fmt_hex(pc, &mut |b| put(b)); }   // aarch64 keeps it
+    if cfg!(target_arch = "x86_64") { s(", taken by the host for "); n(stolen); s(" ms"); }
+    s("\n");
+}
+
 fn watchdog_scan(me: usize) {
     if me == 0 {
         let h = HW_WDOG_HOOK.load(Ordering::Acquire);
@@ -8472,6 +8488,7 @@ fn watchdog_scan(me: usize) {
         // If it is spinning with IRQs masked the IPI just stays pending.
         unsafe { arch_send_resched_ipi(j); }
         if (age - WD_STALL_SCANS) % WD_REPEAT_SCANS != 0 { continue; }
+        WD_TOLD[j].store(true, Ordering::Relaxed);
         s("\n[WDOG] cpu"); pn(j as u32);
         s(" took no timer tick for ~"); pn(age * WD_SCAN_TICKS / 100);
         s(" s (IRQs masked or timer dead): pid="); pn(CURRENT_PID[j].load(Ordering::Relaxed));
@@ -8577,6 +8594,12 @@ pub fn timer_tick_irq(elapsed: u64) {
     // that long with IRQs masked (an idle CPU's timer may legitimately sleep).
     if elapsed > 1 && id < MAX_CPUS && IDLE_SINCE[id].load(Ordering::Relaxed) == 0 {
         LATE_TICK_MAX.fetch_max(elapsed, Ordering::Relaxed);
+    }
+    let (cpu, pid) = (id.min(MAX_CPUS - 1), CURRENT_PID[id.min(MAX_CPUS - 1)].load(Ordering::Relaxed));
+    let late = wedge::tick_note(cpu, monotonic_ns(), pid, cpu_idle(cpu), cpu_steal_ns(cpu));
+    if WD_TOLD[cpu].load(Ordering::Relaxed) {
+        WD_TOLD[cpu].store(false, Ordering::Relaxed);
+        if let Some(l) = late { watchdog_over(cpu, pid, l); }
     }
     // The watchdog counts INTERRUPTS taken (is this CPU alive?), not time.
     let mine = LOCAL_TICKS[id.min(MAX_CPUS - 1)].fetch_add(1, Ordering::Relaxed).wrapping_add(1);
