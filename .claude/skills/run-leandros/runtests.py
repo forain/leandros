@@ -517,7 +517,8 @@ SPLIT_PARTS = [
         ("host:espresettest.py --only hang", 0.6)]),
     ("host:usbunplugtest.py", [
         ("host:usbunplugtest.py unplug,notready,leak,hid,readers", 0.55),
-        ("host:usbunplugtest.py fastreplug,hub,emptyhot,sysfsinput", 0.5)]),
+        ("host:usbunplugtest.py fastreplug,hub,sysfsinput", 0.42),
+        ("host:usbunplugtest.py emptyhot", 0.08)]),  # by itself: a skip of its own where QEMU has no virgl
     ("host:hostcratetest.py", [
         ("host:hostcratetest.py --part 1/2", 0.55),
         ("host:hostcratetest.py --part 2/2", 0.55)]),
@@ -1258,7 +1259,7 @@ SUITES = {
     # lane ovlmod: overlay as a loadable module (private OVERLAY_FS=m variant): autoload on mount, copy-up through the module, EBUSY, ovltest, reload x3, race, blacklist.
     "ovlmod": ["host:ovlmodtest.py"],
     # lane fp-usbfs: /dev/bus/usb (USB_DEVIO=m, RG_KCFG=usbfsmod): storage/kbd via URBs, unplug, module reload.
-    "usbfs": ["host:usbfstest.py"],
+    "usbfs": ["host:usbfstest.py --only storage,kbd,module,unplug", "host:usbfstest.py --only altset"],  # altset by itself: a skip of its own where QEMU has no usb-redir
     # lane mtup: MT7921 op-mode bring-up against the in-kernel mock (private CONFIG_MT7921=m variant, mt7921.sim=1): /proc/net/wifi line, clean shutdown, re-probe.
     "mt7921sim": ["host:mt7921simtest.py"],
     "nvmod": ["host:nvmodtest.py"],
@@ -1693,12 +1694,16 @@ HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvm
 
 # Host scripts that drive a GPU session and refuse software rendering: they cannot run on a QEMU
 # without virgl + egl-headless (the Pi 5 KVM host's /opt/qemu).
-# Skips exist only for the Pi 5 KVM runner (an aarch64 host), and only for HOST_NEEDS_GL and HOST_NEEDS_GICV3. On any other
+# Skips exist only for the Pi 5 KVM runner (an aarch64 host), and only for HOST_NEEDS_GL and HOST_NEEDS_GICV3.
+# (HOST_NEEDS_QEMU below: also on a Mac.) On any other
 # host (the x86_64 desktop) a suite that cannot run is a failure, never a skip.
 SKIP_ALLOWED = platform.machine() == "aarch64"
 EXCLUSIVE_HOST = {"listentagtest.py", "uartgaptest.py"}
 HOST_NEEDS_GL = {"blanktest.py", "portalshottest.py", "powerctltest.py"}
 HOST_NEEDS_GICV3 = {"host:stoplocktest.py --only fiq"}   # KVM on a Pi 5 gives a guest the GICv2 of the host; the test sees it in the guest
+# One part of a test that needs something of QEMU which the builds for the Pi 5 and the Mac may lack. The x86_64 hosts have it:
+# there a skip is a failure.
+HOST_NEEDS_QEMU = {"host:usbfstest.py --only altset": "usb-redir", "host:usbunplugtest.py emptyhot": "virgl"}
 # Guest commands that only pass on a hardware renderer (RC=2 = softpipe fallback): without --gpu
 # virgl|venus they are reported as skipped (not runnable here), with a GPU they run and are required.
 GPU_ONLY_CMDS = {"/bin/gpuprobe gl"}
@@ -1978,6 +1983,12 @@ def host_run(c, timeout, arch=None, scale=1.0):
             return {"rc": r.returncode or 1, "status": "ok", "secs": round(time.time() - t0, 1), "output": out +
                     f"\nFAIL {script}: it starts its own VM, but runtests did not know and has its shared VM up. Put SELF_BOOTS = True into the script.\n"}
         st = "skip" if SKIP_ALLOWED and (script in HOST_NEEDS_GL or c in HOST_NEEDS_GICV3) and r.returncode == 0 and re.search(r"^\S+: SKIP \(", out, re.M) else "ok"
+        if c in HOST_NEEDS_QEMU and r.returncode == 0 and re.search(r"^\S+: SKIP \(", out, re.M):
+            if platform.machine() == "x86_64":
+                r.returncode = 1
+                out += f"\nFAIL {script}: skipped, but the QEMU of an x86_64 host has to have {HOST_NEEDS_QEMU[c]}\n"
+            else:
+                st = "skip"
         # A podman suite with no OCI image in the build (no LEANDROS_IMAGE_ARCHIVE) is a
         # visible skip on every arch, never a silent 4 s "ok" that proves nothing.
         if r.returncode == 0 and re.search(r"^pod\w*: SKIP no alpine image", out, re.M):

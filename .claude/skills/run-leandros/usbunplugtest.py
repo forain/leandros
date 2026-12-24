@@ -630,8 +630,9 @@ def phase_emptyhot(arch, run_id, env):
     if not gl_flags(arch):
         # The keyboard binds to the virgl GPU's id; without GL (the Pi 5 KVM host's QEMU has no virglrenderer)
         # there is no such head and the desktop is refused software rendering.
-        print("SKIP: (emptyhot) needs a QEMU with virgl")
-        return True
+        # main() makes a skip of it when it is the only case, and a failure otherwise: it would read as passed.
+        print("SKIP emptyhot: this QEMU has no virgl")
+        return None
     ok = True
     ia = os.path.join(REPO, f"usbunplug-e-{run_id}.img")
     ha = make_img(ia)
@@ -801,8 +802,12 @@ def main():
     for name, fn in (("leak", phase_leak), ("fastreplug", phase_fastreplug), ("hub", phase_hub), ("hid", phase_hid), ("emptyhot", phase_emptyhot),
                      ("readers", phase_readers), ("sysfsinput", phase_sysfsinput)):
         if name in which:
-            r = fn(arch, run_id, env); ok &= r
-            print(f"{name} phase: " + ("PASS" if r else "FAIL"))
+            r = fn(arch, run_id, env)
+            if r is None and which == [name]:
+                print(f"usbunplugtest: SKIP ({name} cannot run here)")
+                return 0
+            ok &= bool(r)
+            print(f"{name} phase: " + ("PASS" if r else "FAIL" if r is not None else "FAIL (cannot run here; ask for the other cases)"))
     if "many" in which:
         r = phase_many(arch, run_id, env); ok &= r
         print("many phase: " + ("PASS" if r else "FAIL"))
