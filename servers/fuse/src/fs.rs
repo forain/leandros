@@ -937,7 +937,7 @@ impl FileOps for FuseFs {
         p64(&mut b, 0, fh.0);
         // Nobody reads the result of a close at the end of a process, and the daemon may be that process.
         // Inside `exit()` with `sched.killunwind=1` there is time for the answer, but not for ever.
-        let exit = kenv::in_exit();
+        let exit = kenv::in_exit().is_some();
         if !exit && kenv::fatal() { return self.send(FLUSH, ino.0, &cr, &[&b]); }
         match self.request(FLUSH, ino.0, None, &cr, &[&b], &Wait { keep: true, exit, ..Wait::default() }) {
             Err(e) if e == ENOSYS => { self.no_flush.store(true, Relaxed); Ok(()) }

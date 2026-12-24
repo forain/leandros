@@ -85,6 +85,8 @@ pub(crate) struct Conn {
     /// `nreplies` when the write-back of an ending process gave up waiting (`u64::MAX`: never): until the daemon answers
     /// something again, others that end do not wait at all.
     pub stalled: u64,
+    /// How long the wait was that found it so: one that may last longer does not take its word for it, unless its process was killed.
+    pub stalled_for: u64,
     pub init: transport::InitInfo,
     pub default_perms: bool,
     /// What answers the mount's port, over `fsx`. None: not mounted.
@@ -300,7 +302,19 @@ pub(crate) fn push_g(ci: usize, gen: Option<u32>, msg: Vec<u8>, held: [u64; 2], 
 /// nobody else notices.
 const MAX_LEFT: usize = 2048;
 
+/// How long an ending process waits for its written pages. One that ends by itself has as long as for a FLUSH, which must not
+/// overtake them.
+pub(crate) fn page_grace(killed: bool) -> u64 { if killed { EXIT_GRACE_NS } else { SENT_NS } }
+
 impl Conn {
+    /// Has an ending process waited long enough: since `start` for `grace`, or did another one that long, without an answer since?
+    pub(crate) fn waited(&mut self, start: u64, grace: u64, killed: bool) -> bool {
+        if kenv::monotonic_ns().saturating_sub(start) >= grace {
+            self.stalled_for = if self.stalled == self.nreplies { self.stalled_for.max(grace) } else { grace };
+            self.stalled = self.nreplies;
+        }
+        self.stalled == self.nreplies && (killed || self.stalled_for >= grace)
+    }
     /// The connection is over. Nothing is answered any more; callers that still wait see `dead`. The rest is for `give_back`.
     fn end(&mut self) -> Vec<Req> {
         self.dead = true;
@@ -341,13 +355,11 @@ pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, how: &Wait) -> Re
         if let Some(r) = take_reply(ci, gen, unique) { return r.map_err(Fail::from); }
         // Written pages: no signal, only the end of the process, and that after a moment. The answer is awaited by others.
         // The FLUSH of an exit has longer, but not with a server that has let another ending process down since its last answer.
-        let grace = if how.exit { SENT_NS } else { EXIT_GRACE_NS };
+        let killed = kenv::in_exit().unwrap_or(true);
+        let grace = if how.exit { SENT_NS } else { page_grace(killed) };
         let end = kenv::fatal() && (!(how.nosig || how.exit) || {
             let mut g = CONNS.lock();
-            conn_g(&mut g, ci, gen).map_or(true, |cn| {
-                if kenv::monotonic_ns() - start >= grace { cn.stalled = cn.nreplies; }
-                cn.stalled == cn.nreplies
-            })
+            conn_g(&mut g, ci, gen).map_or(true, |cn| cn.waited(start, grace, killed))
         });
         if end && ending == 0 { ending = kenv::monotonic_ns(); }
         if end || !how.nosig && !how.quiet && !told && kenv::has_signal() {
@@ -420,7 +432,7 @@ pub fn dev_open(open_id: u32) {
         open_id, mounted: false, live: false, port: 0, prefix: "", dead: false, uid: 0, gid: 0,
         allow_other: false, rdonly: false, next_unique: 2, no_interrupt: false, pending: VecDeque::new(),
         inflight: Vec::new(), nleft: 0, replies: Vec::new(), init_done: false,
-        max_write: 4096, seq: 0, nreplies: 0, stalled: u64::MAX,
+        max_write: 4096, seq: 0, nreplies: 0, stalled: u64::MAX, stalled_for: 0,
         init: transport::InitInfo::default(), default_perms: false,
         #[cfg(feature = "kernel")] serve: None,
         fsx: None,

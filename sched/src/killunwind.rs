@@ -53,8 +53,15 @@ pub(crate) fn ever_on() -> bool { EVER.load(Relaxed) }
 #[inline]
 pub(crate) fn past_signals(t: &Task) -> bool { t.exiting && on() }
 
-/// With the option on: the running thread is inside `exit()`.
-pub fn in_exit() -> bool { on() && crate::RUN_QUEUE.lock().find_pid(crate::current_pid()).map_or(false, |t| t.exiting) }
+/// With the option on: the running thread is inside `exit()`. True: a signal ended its process, or SIGKILL has come since.
+pub fn in_exit() -> Option<bool> {
+    if !on() { return None; }
+    let rq = crate::RUN_QUEUE.lock();
+    let t = rq.find_pid(crate::current_pid()).filter(|t| t.exiting)?;
+    let kill = 1u64 << (crate::signal::SIGKILL - 1);
+    Some(t.term_signal != 0 || t.signal_pending & kill != 0
+        || rq.find_pid(t.tgid).map_or(false, |l| l.term_signal != 0 || l.shared_signal_pending & kill != 0))
+}
 
 /// [`in_exit`] of a process that ends, not of one thread among others that go on.
 pub(crate) fn process_leaves() -> bool {

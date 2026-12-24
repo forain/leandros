@@ -12,7 +12,7 @@ const M11: &[u8] = b"/tmp/fusemnt11\0";
 const F11: &[u8] = b"/tmp/fusemnt11/f\0";
 const FSZ: usize = 8192;
 /// Shared with the daemon. Words: 0 = keep WRITEs without an answer, 1 = the errno to answer them with, 2 = WRITEs that wait,
-/// 3 = RELEASEs. From byte 4096 on: the bytes of "f".
+/// 3 = RELEASEs, 4 = FLUSHes, 5 = FLUSHes that came while a WRITE waited. From byte 4096 on: the bytes of "f".
 static mut SH: *mut u32 = core::ptr::null_mut();
 unsafe fn sh(i: usize) -> u32 { SH.add(i).read_volatile() }
 unsafe fn set(i: usize, v: u32) { SH.add(i).write_volatile(v); }
@@ -85,7 +85,8 @@ unsafe fn daemon11(fd: i32) -> ! {
             }
             18 => set(3, sh(3) + 1),
             17 => { p32(&mut out[16..], 40, 4096); p32(&mut out[16..], 44, 255); blen = 80; }
-            25 | 20 | 28 | 29 | 38 => {}
+            25 => { set(4, sh(4) + 1); if kept != 0 { set(5, sh(5) + 1); } }
+            20 | 28 | 29 | 38 => {}
             _ => err = -38,
         }
         answer(out, uniq, err, blen);
@@ -384,6 +385,29 @@ pub unsafe fn phase11() {
     kill_child(dp);
     forced_busy();
     lazy_open_file();
+}
+
+/// `sched.killunwind=1` only: a process ends by itself while a WRITE that was sent for it (MS_ASYNC) has no answer for 2 s. It is
+/// there until then, and its FLUSH comes after that.
+pub unsafe fn exit_keeps_order() {
+    let what = b"fuse11_exit_flushes_after_its_writes";
+    let dp = if SH.is_null() { -1 } else { mount11() };
+    if dp <= 0 { verdict(what, false); return; }
+    set(1, 0); set(4, 0); set(5, 0);
+    set(0, 1);
+    let w = storer(80, b'I', |_, m| unsafe { syscall3(nr::MSYNC, m as usize, FSZ, 1) as i32 });
+    let sent = until(20_000, || sh(2) == 1);
+    let there = phase8::wait_ms(w, 2000) == -1;
+    let early = sh(5);
+    set(0, 0);
+    let r = if there { phase8::wait_ms(w, 15_000) } else { -2 };
+    if r == -1 { kill_child(w); }
+    let (came, flushes) = (byte(80) == b'I', sh(4));
+    say(b"  sent="); num(sent as i64); say(b" waits="); num(there as i64); say(b" early="); num(early as i64); say(b" status="); num(r as i64);
+    say(b" came="); num(came as i64); say(b" flushes="); num(flushes as i64); say(b"\n");
+    verdict(what, sent && there && early == 0 && r == 0 && came && flushes > 0);
+    umount2(M11.as_ptr(), 2);
+    kill_child(dp);
 }
 
 /// umount(2) of the test's mount: 0 or the errno.

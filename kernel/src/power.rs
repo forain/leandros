@@ -362,7 +362,7 @@ fn cpus_but(me: usize, n: usize) -> usize {
 }
 
 /// Stop every other CPU (no mask change in the caller). Bounded: gives up
-/// after 500 ms and names the CPUs that did not arrive. Call after all
+/// after 500 ms, with `stop.fiq=1` after 500 ms more for the FIQ, and names the CPUs that did not arrive. Call after all
 /// sync/flush work; never for kexec (it stops them itself).
 ///
 /// The stop lands anywhere (an NMI even inside an IRQ-off section), so a
@@ -414,7 +414,8 @@ fn stop_other_cpus() {
 }
 
 /// Panic-path variant of [`stop_other_cpus`]: no heap, no formatting, no
-/// console output; gives up after 50 ms. Stopping the other CPUs first keeps
+/// console output; gives up after 50 ms, with `stop.fiq=1` after 500 ms more
+/// for the FIQ. Stopping the other CPUs first keeps
 /// them from holding the slab/console locks the report needs. Returns the mask
 /// of the CPUs that did not stop. An x86 NMI reaches a CPU whatever it does. On
 /// aarch64 the stop is an SGI; a CPU that waits for a lock with interrupts
