@@ -1252,21 +1252,30 @@ pub(crate) fn flush_bg(port: u32, mapped: bool, max: usize) {
 /// sequences have the error, too), EIO for pages that are still dirty. Ok says nothing about pages dirtied since: a caller that is
 /// about to refuse writes asks [`has_dirty`].
 pub(crate) fn flush_all(port: u32) -> R<()> {
-    let Some((lo, hi)) = fscore::fast::key_range_of_port(port) else { return Ok(()) };
+    let p = write_out(port);
+    match p.err { Some(e) => Err(e), None if p.deferred != 0 => Err(X_EIO), None => Ok(()) }
+}
+
+/// [`flush_all`], with what became of the pages.
+pub(crate) fn write_out(port: u32) -> fscore::filemap::Pass {
+    let Some((lo, hi)) = fscore::fast::key_range_of_port(port) else { return Default::default() };
     let aops = F2fsAs { port };
-    fscore::syncer::write_back(&fm_of(port, &aops, WritePolicy::Back), lo, hi, false)
+    fscore::filemap::writeback_all_pass(&fm_of(port, &aops, WritePolicy::Back), lo, hi, false, true)
+}
+
+/// The log line for pages that `p` could not write.
+pub(crate) fn log_lost(what: &str, p: &fscore::filemap::Pass) {
+    let Some(e) = p.err else { return };
+    crate::dbg_str("[F2FS] "); crate::dbg_str(what); crate::dbg_str(": "); crate::dbg_dec(p.failed);
+    crate::dbg_str(" pages could not be written, their data is lost: errno "); crate::dbg_dec(e.0 as usize);
+    crate::dbg_str(", the first in inode "); crate::dbg_dec(p.ino as usize); crate::dbg_str("\n");
 }
 
 /// [`flush_all`] for a volume that goes away. False: pages are still dirty, the volume has to stay. Pages that could not be written
 /// do not keep it, as on Linux: they are lost either way, and nobody may be left whose fsync could say so. The log does.
 pub(crate) fn flush_to_unmount(port: u32) -> bool {
-    let Some((lo, hi)) = fscore::fast::key_range_of_port(port) else { return true };
-    let aops = F2fsAs { port };
-    let p = fscore::filemap::writeback_all_pass(&fm_of(port, &aops, WritePolicy::Back), lo, hi, false, true);
-    if let Some(e) = p.err {
-        crate::dbg_str("[F2FS] umount: "); crate::dbg_dec(p.failed);
-        crate::dbg_str(" pages could not be written, their data is lost: errno "); crate::dbg_dec(e.0 as usize); crate::dbg_str("\n");
-    }
+    let p = write_out(port);
+    log_lost("umount", &p);
     p.deferred == 0
 }
 
