@@ -144,23 +144,43 @@ impl PageStore for KStore {
 
 /// The wait of a tmpfs write that found no memory (memfs and the VFS pool behind /tmp, /dev/shm and memfds). Call
 /// [`again`](OomWait::again) with NO lock held after each ENOMEM: true = the OOM policy acted or memory is back, retry.
-/// False: ~5 s are over, this task is being killed, nothing can be killed, or the failure is not a shortage of frames
+/// False: ~5 s are over since the start, the last progress of the write-back or the last kill ([`sched::oom::hope`]), or
+/// [`MOST_NS`](OomWait::MOST_NS) in all; this task is being killed, nothing can be killed, or the failure is not a shortage of frames
 /// (memory is free and the write still fails: a page index the heap cannot hold).
-pub struct OomWait { end: u64, unshort: u32 }
+pub struct OomWait { end: u64, most: u64, hope: usize, unshort: u32 }
 impl OomWait {
-    pub const fn new() -> Self { OomWait { end: 0, unshort: 0 } }
+    pub const fn new() -> Self { OomWait { end: 0, most: 0, hope: 0, unshort: 0 } }
+    const EACH_NS: u64 = 5_000_000_000;
+    /// The rounds of the write-back, a victim after them, and time for its end.
+    pub const MOST_NS: u64 = sched::oom::wb::MOST_NS + 2 * Self::EACH_NS;
+    /// Is the time over? `hope`: `sched::oom::hope()` now.
+    fn over(&mut self, now: u64, hope: usize) -> bool {
+        if self.end == 0 { self.most = now + Self::MOST_NS; }
+        if self.end == 0 || hope != self.hope { self.end = now + Self::EACH_NS; self.hope = hope; }
+        now > self.end || now > self.most
+    }
+    /// Self test (kernel tests): the names of the wrong cases.
+    pub fn failures() -> alloc::vec::Vec<&'static str> {
+        let (e, m) = (Self::EACH_NS, Self::MOST_NS);
+        let (mut idle, mut slow, mut last) = (Self::new(), Self::new(), Self::new());
+        [
+            ("without progress", !idle.over(1, 7) && !idle.over(1 + e, 7) && idle.over(2 + e, 7)),
+            ("progress before the end", !slow.over(1, 7) && !slow.over(e, 8) && !slow.over(2 * e, 8) && slow.over(2 * e + 1, 8)),
+            ("progress for ever", (0..=m / e).all(|i| !last.over(1 + i * e, i as usize)) && last.over(2 + m, usize::MAX)),
+        ].iter().filter(|c| !c.1).map(|c| c.0).collect()
+    }
     pub fn again(&mut self) -> bool {
         let now = KSTORE.now_ns();
-        if self.end == 0 { self.end = now + 5_000_000_000; }
+        let over = self.over(now, sched::oom::hope());
         // The limit of the caller's cgroup, not the machine's memory: that cgroup has to make room.
         if let Some(more) = sched::oom::refused_by_limit() {
-            if !more || now > self.end { return false; }
+            if !more || over { return false; }
             KSTORE.wait();
             return true;
         }
         // Memory may come back between the refusal and this test, so a few such rounds are retried.
         if mm::buddy::below_reserve(64) { self.unshort = 0; } else { self.unshort += 1; }
-        if self.unshort > 16 || now > self.end || !KSTORE.oom_stall() { return false; }
+        if self.unshort > 16 || over || !KSTORE.oom_stall() { return false; }
         KSTORE.wait();
         true
     }

@@ -995,6 +995,8 @@ fn t_irqctx() -> T {
     t.check(wrong.is_empty(), &format!("oom: a victim that waits inside its own nofail scope is given up ({:?})", wrong));
     let wrong = sched::oom::wb::next_failures();
     t.check(wrong.is_empty(), &format!("oom: write-back goes on while it gets somewhere, before a process is ended ({:?})", wrong));
+    let wrong = fscore::kstore::OomWait::failures();
+    t.check(wrong.is_empty(), &format!("oom: a write that waits for memory goes on while write-back gets somewhere, not for ever ({:?})", wrong));
     t
 }
 
