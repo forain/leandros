@@ -255,6 +255,9 @@ Every item below is on by default and has a knob to turn it off:
   per-command overhead (CMD18/25, the auto command, card busy) is what caps 64 KiB spans. The engine is treated as non-coherent (`mm::dma_cache` clean and
   invalidate around each transfer). A probe-time read-only proof (the first 16 sectors through ADMA2 must match PIO) gates it, and any ADMA error resets
   the circuits and redoes the span through PIO; three failures turn ADMA off for the boot.
+  Whether a request failed is told by the interrupt status. The ADMA Error Status register counts only for what is new in it: it can keep the
+  value of an old error over the CMD/DAT reset, and requests that went well were then taken for failed ones until ADMA was off. `dma=`, `dma_fails=`
+  and `adma_left=` (that register after the last abort) in `/proc/leandros_sd` tell the state.
 - **Checking the data** (`sdhci.verify=1`, off by default, halves the speed or worse). Every multi-block read and write is read again and compared;
   if that differs, a read without DMA decides. A wrong read is put right, a wrong write is done again, and the log names the first sector, the
   sectors that differ and by how far they are shifted. `verify_spans` and `verify_bad` in `/proc/leandros_sd` count. `sdhci.verify=inject` also

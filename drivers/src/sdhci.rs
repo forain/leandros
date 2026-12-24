@@ -462,7 +462,7 @@ pub fn proc_text() -> Option<alloc::string::String> {
             None => alloc::string::String::from("controller-wide"),
         }
     } else { alloc::string::String::from("none") };
-    Some(alloc::format!("state={} reason={} card={} grant_range={} writes_issued={} writes_refused={} irq={} irq_waits={} irqs={} irq_timeouts={} irq_misses={} irq_misses_total={} timeout_wait_max_us={} park_us={} sleeps={} sleep_us={} spin_hits={} wake_lat_us={},{} atomic_polls={} ph_spans={} ph_copy_us={} ph_setup_us={} ph_cmd_us={} ph_wait_us={} ph_spin_us={} ph_irq_us={} verify={} verify_spans={} verify_bad={} verify_skipped={} cmd23={} flushes={} flush_fails={}\n", st,
+    Some(alloc::format!("state={} reason={} card={} grant_range={} writes_issued={} writes_refused={} irq={} irq_waits={} irqs={} irq_timeouts={} irq_misses={} irq_misses_total={} timeout_wait_max_us={} park_us={} sleeps={} sleep_us={} spin_hits={} wake_lat_us={},{} atomic_polls={} ph_spans={} ph_copy_us={} ph_setup_us={} ph_cmd_us={} ph_wait_us={} ph_spin_us={} ph_irq_us={} verify={} verify_spans={} verify_bad={} verify_skipped={} cmd23={} flushes={} flush_fails={} dma={} dma_fails={} adma_left={:#x}\n", st,
         crate::rpi_misc_logic::sdgrant::reason_str(SD_REASON.load(Ordering::Relaxed)), card, range,
         SD_WR_ISSUED.load(Ordering::Relaxed), SD_WR_REFUSED.load(Ordering::Relaxed),
         if IRQ_DEAD.load(Ordering::Relaxed) { "dead" } else if IRQ_ARMED.load(Ordering::Relaxed) && IRQ_ON.load(Ordering::Relaxed) { "on" } else { "off" },
@@ -476,7 +476,9 @@ pub fn proc_text() -> Option<alloc::string::String> {
         PH_IRQ_NS.load(Ordering::Relaxed) / 1000,
         if VERIFY_BUF.load(Ordering::Relaxed) != 0 { "on" } else { "off" }, VERIFY_SPANS.load(Ordering::Relaxed),
         VERIFY_BAD.load(Ordering::Relaxed), VERIFY_SKIPPED.load(Ordering::Relaxed),
-        cmd23_mode().name(), FLUSHES.load(Ordering::Relaxed), FLUSH_FAILS.load(Ordering::Relaxed)))
+        cmd23_mode().name(), FLUSHES.load(Ordering::Relaxed), FLUSH_FAILS.load(Ordering::Relaxed),
+        if DMA_ON.load(Ordering::Relaxed) && DMA_READY.load(Ordering::Relaxed) { "on" } else { "off" },
+        DMA_FAILS.load(Ordering::Relaxed), ADMA_LEFT.load(Ordering::Relaxed)))
 }
 
 static SDTEST_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -576,6 +578,9 @@ static DMA_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::
 static DMA_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static DMA_BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static DMA_FAILS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// The ADMA Error Status register after the last abort. It may keep its value over the CMD/DAT reset and over good transfers
+/// (`sdadma::completed`).
+static ADMA_LEFT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 static BOUNCE_PHYS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static TABLE_PHYS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
@@ -628,13 +633,16 @@ fn log_cut(is_write: bool, sector: u64, count: usize, how: &str) {
 
 /// A multi-block request failed (`fail` and `auto` as latched in `LAST_FAIL` and `LAST_AUTO`); `then`: what became of it. No allocation: also on
 /// the panic path.
-fn log_multi_fail(is_write: bool, sector: u64, count: usize, dma: bool, fail: u32, auto: u32, then: &str) {
+/// `adma`: the ADMA Error Status register, for a request with DMA.
+fn log_multi_fail(is_write: bool, sector: u64, count: usize, adma: Option<u8>, fail: u32, auto: u32, then: &str) {
     let mut t = [0u8; 240];
     let mut b = crate::rpi_misc_logic::Buf::new(&mut t);
     b.s("[sdhci] multi-block ").s(if is_write { "write" } else { "read" }).s(" of ").u(count as u64).s(" sectors from ").u(sector)
-        .s(" failed (").s(if dma { "DMA" } else { "PIO" })
+        .s(" failed (").s(if adma.is_some() { "DMA" } else { "PIO" })
         .s(if cmd23_mode() == crate::rpi_misc_logic::sdcmd23::Mode::On { ", CMD23" } else { ", CMD12" })
-        .s(", N<<16|E ").x(fail as u64).s(", auto-CMD error ").x(auto as u64).s("), ").s(then).s("\n");
+        .s(", N<<16|E ").x(fail as u64).s(", auto-CMD error ").x(auto as u64);
+    if let Some(a) = adma { b.s(", ADMA error ").x(a as u64); }
+    b.s("), ").s(then).s("\n");
     let n = b.n;
     crate::kenv::pci::serial_debug(core::str::from_utf8(&t[..n]).unwrap_or("[sdhci] multi-block request failed\n"));
 }
@@ -683,6 +691,9 @@ impl SdhciDevice {
         let tvirt = mm::phys_to_virt(tphys);
         let arg = if self.high_capacity { sector as u32 } else { (sector * SECTOR_SIZE as u64) as u32 };
         let cmd = if is_write { CMD_WRITE_MULTIPLE_BLOCK } else { CMD_READ_MULTIPLE_BLOCK };
+        // What an earlier request or its abort left there is not the reason of a failure of this one.
+        LAST_FAIL.store(0, Ordering::Relaxed);
+        LAST_AUTO.store(0, Ordering::Relaxed);
 
         let p0 = sched::monotonic_ns();
         if is_write {
@@ -697,11 +708,7 @@ impl SdhciDevice {
         let mut nd = (len + ADMA_DESC_BYTES - 1) / ADMA_DESC_BYTES;
         // Injected failure: the table ends after half of the data, the card is told the full number of blocks.
         let cut = take_cut(is_write, count);
-        if cut {
-            nd /= 2;
-            LAST_FAIL.store(0, Ordering::Relaxed);
-            LAST_AUTO.store(0, Ordering::Relaxed);
-        }
+        if cut { nd /= 2; }
         for i in 0..nd {
             let off = i * ADMA_DESC_BYTES;
             let l = (len - off).min(ADMA_DESC_BYTES);
@@ -729,7 +736,11 @@ impl SdhciDevice {
         ok = ok && self.wait_normal_int(NI_XFER_COMPLETE);
         LONG_WAIT.store(false, Ordering::Relaxed);
         let p4 = sched::monotonic_ns();
-        if ok && self.r8(REG_ADMA_ERROR) & 0b111 != 0 { ok = false; }
+        if ok {
+            let err = self.r16(REG_ERROR_INT_STATUS);
+            ok = crate::rpi_misc_logic::sdadma::completed(err, self.r8(REG_ADMA_ERROR), ADMA_LEFT.load(Ordering::Relaxed));
+            if !ok { LAST_FAIL.store((self.r16(REG_NORMAL_INT_STATUS) as u32) << 16 | err as u32, Ordering::Relaxed); }
+        }
         if cut {
             log_cut(is_write, sector, count, if ok { "DMA; the controller reports NO error" } else { "DMA" });
             ok = false;
@@ -764,7 +775,7 @@ impl SdhciDevice {
             let ok = self.do_io_multi_dma(is_write, sector, count, buf);
             DMA_BUSY.store(false, Ordering::Release);
             if ok { return true; }
-            log_multi_fail(is_write, sector, count, true, LAST_FAIL.load(Ordering::Relaxed), LAST_AUTO.load(Ordering::Relaxed), "is done again without DMA");
+            log_multi_fail(is_write, sector, count, Some(self.r8(REG_ADMA_ERROR)), LAST_FAIL.load(Ordering::Relaxed), LAST_AUTO.load(Ordering::Relaxed), "is done again without DMA");
             // A read that could not be stopped may still fill the bounce buffer, and a later write would
             // take that data to the card: the buffer is not used again.
             let stopped = self.abort_multi();
@@ -1400,6 +1411,9 @@ impl SdhciDevice {
     unsafe fn do_io_multi_pio(&self, is_write: bool, sector: u64, count: usize, buf: *mut u8) -> bool {
         let arg = if self.high_capacity { sector as u32 } else { (sector * SECTOR_SIZE as u64) as u32 };
         let cmd = if is_write { CMD_WRITE_MULTIPLE_BLOCK } else { CMD_READ_MULTIPLE_BLOCK };
+        // What an earlier request or its abort left there is not the reason of a failure of this one.
+        LAST_FAIL.store(0, Ordering::Relaxed);
+        LAST_AUTO.store(0, Ordering::Relaxed);
 
         self.w16(REG_BLOCK_SIZE, SECTOR_SIZE as u16);
         self.w16(REG_BLOCK_COUNT, count as u16);
@@ -1414,8 +1428,6 @@ impl SdhciDevice {
         let cut = take_cut(is_write, count);
         for b in 0..count {
             if cut && b == count / 2 {
-                LAST_FAIL.store(0, Ordering::Relaxed);
-                LAST_AUTO.store(0, Ordering::Relaxed);
                 log_cut(is_write, sector, count, "PIO");
                 return false;
             }
@@ -1528,6 +1540,8 @@ impl SdhciDevice {
         let answered = self.wait_normal_int(NI_CMD_COMPLETE);
         self.wait_cmd_inhibit_clear(true);
         let stopped = self.reset_cmd_dat();
+        let adma = self.r8(REG_ADMA_ERROR);
+        ADMA_LEFT.store(adma, Ordering::Relaxed);
         if CUT_DONE.swap(false, Ordering::Relaxed) {
             // R1 bits 12:9: 4 = tran, 5 = data, 6 = rcv, 7 = prg.
             let r = self.send_command(CMD_SEND_STATUS, CARD_RCA.load(Ordering::Relaxed) << 16, RESP_48, false, true, true);
@@ -1535,7 +1549,7 @@ impl SdhciDevice {
             let mut b = crate::rpi_misc_logic::Buf::new(&mut t);
             b.s("[sdhci] inject: after the abort: CMD12 ").s(if answered { "answered" } else { "NOT answered" }).s(", card state ");
             match r { Some(r) => b.u((r[0] >> 9 & 0xF) as u64), None => b.s("unknown (CMD13 not answered)") };
-            b.s(" (4 = tran, 7 = still writing)\n");
+            b.s(" (4 = tran, 7 = still writing), ADMA error register ").x(adma as u64).s("\n");
             let n = b.n;
             crate::kenv::pci::serial_debug(core::str::from_utf8(&t[..n]).unwrap_or("[sdhci] inject\n"));
         }
@@ -1672,7 +1686,7 @@ impl SdhciDevice {
             unsafe { self.abort_multi(); self.retune(); }
             let ok = (0..nblocks).all(|j| self.do_io(is_write, blk + j as u64,
                 unsafe { buf.add(j * BLOCK_SIZE) }));
-            log_multi_fail(is_write, sector, nblocks * SECTORS_PER_BLOCK, false, latched, auto,
+            log_multi_fail(is_write, sector, nblocks * SECTORS_PER_BLOCK, None, latched, auto,
                 if ok { "single-sector redo ok" } else { "single-sector redo failed too" });
             if ok && MULTI_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1 >= MULTI_FALLBACK_LIMIT
                 && MULTI_ON.swap(false, Ordering::Relaxed)

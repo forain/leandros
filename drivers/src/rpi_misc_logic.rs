@@ -1049,6 +1049,21 @@ pub mod sdverify {
     }
 }
 
+/// The end of an ADMA2 request.
+pub mod sdadma {
+    /// Error Interrupt Status bit 9: ADMA Error.
+    pub const EI_ADMA: u16 = 1 << 9;
+
+    /// Did a request that reported Transfer Complete and no error really end well?
+    /// `err`: Error Interrupt Status, which is cleared before each command, so its ADMA bit belongs to this request.
+    /// `adma`: the ADMA Error Status register. It explains an ADMA error interrupt and means little without one: it is not among
+    /// the registers that a CMD or DAT reset is documented to clear, so after one ADMA error it can stay set while transfers work.
+    /// `left` is its value after the last abort; only what is new in it counts.
+    pub fn completed(err: u16, adma: u8, left: u8) -> bool {
+        err & EI_ADMA == 0 && adma & 0b111 & !left == 0
+    }
+}
+
 /// Whether multi-block requests tell the card their length first (CMD23) or are open-ended and stopped by a CMD12. Decided once per probe.
 pub mod sdcmd23 {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1300,6 +1315,36 @@ mod tests {
         b[1..3].copy_from_slice(&oem.to_be_bytes());
         b[3..8].copy_from_slice(name);
         u128::from_be_bytes(b)
+    }
+
+    #[test]
+    fn an_old_adma_error_does_not_fail_later_requests() {
+        use sdadma::{completed, EI_ADMA};
+        /// A controller whose ADMA Error Status outlives the CMD/DAT reset, as `REG_ADMA_ERROR` may; `keeps`: it does.
+        struct Host { adma: u8, err: u16, keeps: bool }
+        impl Host {
+            fn request(&mut self, table_error: u8) { self.err = 0; if table_error != 0 { self.err = EI_ADMA; self.adma = table_error; } }
+            fn abort(&mut self) -> u8 { self.err = 0; if !self.keeps { self.adma = 0; } self.adma }
+        }
+        for keeps in [true, false] {
+            // Length mismatch in ST_STOP, and with the state that QEMU gives; an invalid descriptor.
+            for code in [0b100, 0b111, 0b001] {
+                let mut h = Host { adma: 0, err: 0, keeps };
+                h.request(0);
+                assert!(completed(h.err, h.adma, 0));
+                h.request(code);
+                assert!(!completed(h.err, h.adma, 0));
+                let left = h.abort();
+                for _ in 0..5 { h.request(0); assert!(completed(h.err, h.adma, left), "keeps={keeps} code={code:#b}"); }
+                // The same error again is still seen.
+                h.request(code);
+                assert!(!completed(h.err, h.adma, left));
+            }
+        }
+        // The register alone, without the interrupt: counts when it is new. A part of the old value is not new.
+        assert!(!completed(0, 0b100, 0) && !completed(0, 0b101, 0b100) && completed(0, 0b011, 0b111));
+        // Other bits are reserved; other errors are for the wait to judge.
+        assert!(completed(0, 0xF8, 0) && completed(1 << 4, 0, 0));
     }
 
     #[test]
