@@ -105,15 +105,34 @@ if failinj:
             fails.append(f"injection never fired: {k}")
 # Control: a mapped store nobody synced (may be lost; must not corrupt).
 run("(/bin/pcachetest mmaphold /root/pc_nosync N1 120 > /dev/null 2>&1 &); sleep 1; echo NOSYNC_STORED")
-# Pages that a running process keeps dirtying: going read-only would lose them, so it is refused (EBUSY) and the volume stays writable.
+# Pages that a running process keeps dirtying: a plain remount read-only is EBUSY. A forced one goes through, and loses nothing it
+# accepted: the pages are write-protected and written first, a later store is a SIGBUS. So what the page cache holds then is on
+# the disk (read with O_DIRECT, while the volume is read-only and nothing can be written late) and is there after a kill.
 r = run("(/bin/pcachetest mmaphot /root/pc_hot 15 > /tmp/hot.out 2>&1 &); sleep 3; cat /tmp/hot.out; "
-        "mount -o remount,ro / && echo RO_TAKEN || echo RO_$((1+0))_REFUSED; "
-        "mount -o remount,ro,f2fs_ro=force / && echo RO_TAKEN || echo RO_$((1+1))_REFUSED; echo RW > /root/pc_rw && echo STILL_$((1+0))_RW; "
-        "for i in $(seq 1 30); do grep -q MMAPHOT_DONE /tmp/hot.out && break; sleep 1; done; cat /tmp/hot.out; rm -f /root/pc_hot /root/pc_rw")
+        "mount -o remount,ro / && echo RO_TAKEN || echo RO_$((1+0))_REFUSED; echo RW > /root/pc_rw && echo STILL_$((1+0))_RW; "
+        "mount -o remount,ro,f2fs_ro=force / && echo RO_$((1+1))_FORCED; echo RW > /root/pc_rw2 || echo NOW_$((1+0))_RO; "
+        "for i in $(seq 1 30); do grep -q MMAPHOT_DONE /tmp/hot.out && break; sleep 1; done; cat /tmp/hot.out")
 expect(r, "RO_1_REFUSED", "remount read-only under a busy shared mapping is refused")
-expect(r, "RO_2_REFUSED", "a forced remount read-only is refused while pages keep getting dirty")
 expect(r, "STILL_1_RW", "the volume is still writable after the refused remount")
-expect(r, "MMAPHOT_DONE", "the busy writer ran to its end")
+expect(r, "RO_2_FORCED", "a forced remount read-only goes through while pages keep getting dirty")
+expect(r, "NOW_1_RO", "the volume is read-only after the forced remount")
+expect(r, "MMAPHOT_SIGBUS 2", "both busy writers get SIGBUS, no store is accepted and dropped")
+expect(r, "MMAPHOT_DONE", "the busy writers' parent ran to its end")
+
+
+def md5(cmd):
+    m = re.search(r"\b([0-9a-f]{32})\b", run(cmd)["output"])
+    return m.group(1) if m else None
+
+
+hot = md5("md5sum /root/pc_hot")
+disk = md5("dd if=/root/pc_hot bs=4096 iflag=direct 2>/dev/null | md5sum")
+ok = hot is not None and hot == disk
+print(f"{'ok  ' if ok else 'FAIL'} the busy pages are on the disk after the forced remount ({hot} {disk})", flush=True)
+if not ok:
+    fails.append(f"busy pages after the forced remount: cache {hot} disk {disk}")
+expect(run("mount -o remount,rw / && echo RW > /root/pc_rw && echo AGAIN_$((1+0))_RW; rm -f /root/pc_rw"), "AGAIN_1_RW",
+       "the volume is writable again after remount,rw")
 # Dirty through a live mapping: a plain remount is EBUSY (Linux), a forced one writes the page before the volume goes read-only.
 r = run("(/bin/pcachetest mmaphold /root/pc_r1 R1 120 > /tmp/r1.out 2>&1 &); sleep 2; "
         "cat /tmp/r1.out; mount -o remount,ro / || echo RO_$((0+1))_BUSY; mount -o remount,ro,f2fs_ro=force / && echo RO_$((1+1))")
@@ -124,6 +143,10 @@ boot()
 for tag in ("M1", "M2", "M3", "M4", "M5", "H1", "H2", "R1"):
     expect(run(f"tr -d '\\000' < /root/pc_{tag.lower()}"), tag, f"{tag} survived SIGKILL")
 expect(run("cat /root/pc_w"), "W1", "write + sync -d survived SIGKILL")
+again = md5("md5sum /root/pc_hot")
+print(f"{'ok  ' if hot and again == hot else 'FAIL'} the busy pages survived SIGKILL", flush=True)
+if not hot or again != hot:
+    fails.append(f"busy pages after SIGKILL: {again}, before {hot}")
 expect(run("/bin/pcachetest verify"), "verify_durable: PASS", "msync(MS_SYNC) data survived SIGKILL")
 run("ls -la /root/pc_nosync; tr -d '\\000' < /root/pc_nosync; echo")
 expect(run("echo POST > /root/pc_post && sync -d /root/pc_post && cat /root/pc_post"), "POST",
