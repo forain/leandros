@@ -916,11 +916,23 @@ pub mod sdgrant {
     /// register is written through its 32-bit-aligned window in the mock).
     pub const REG_ARGUMENT1: usize = 0x08;
     pub const REG_COMMAND: usize = 0x0E;
+    /// Transfer Mode (16 bits), its Auto CMD12 / Auto CMD23 bits, and "Data Present" of the Command register.
+    pub const REG_TRANSFER_MODE: usize = 0x0C;
+    pub const TM_AUTO: u32 = 1 << 2 | 1 << 3;
+    pub const DATA_PRESENT: u16 = 1 << 5;
 
     /// The command-issue step of the driver in seam form: refuse (no register
     /// access at all) or program Argument 1 then the Command register.
+    ///
+    /// Transfer Mode keeps its value between commands. A command without data must not go out with the Auto CMD bits of the
+    /// last transfer: the controller would send CMD23 first, which a card outside `tran` refuses, and then not send the
+    /// command itself (the CMD12 that ends a broken write, the CMD13 of a flush). Linux clears them too (`sdhci_set_transfer_mode`).
     pub fn issue(regs: &mut impl Regs32, granted: bool, index: u8, app: bool, arg: u32, word: u16) -> bool {
         if !allows(granted, index, app) { return false; }
+        if word & DATA_PRESENT == 0 {
+            let mode = regs.r(REG_TRANSFER_MODE) & 0xFFFF;
+            if mode & TM_AUTO != 0 { regs.w(REG_TRANSFER_MODE, mode & !TM_AUTO); }
+        }
         regs.w(REG_ARGUMENT1, arg);
         regs.w(REG_COMMAND, word as u32);
         true
@@ -1192,6 +1204,31 @@ mod tests {
         assert!(g.overlaps(1_003_520 * 512, 1));
         assert!(g.overlaps(0, u64::MAX / 4));
         assert!(!g.overlaps(1_003_520 * 512 - 4096, 4096)); // p1 end / gap
+    }
+
+    #[test]
+    fn a_command_without_data_goes_out_without_auto_cmd() {
+        use sdgrant::*;
+        /// Transfer Mode, with the Command register in the upper half of a 32-bit read, and the order of the writes.
+        struct Host { tm: u32, log: Vec<(usize, u32)> }
+        impl Regs32 for Host {
+            fn r(&mut self, off: usize) -> u32 { assert_eq!(off, REG_TRANSFER_MODE); self.tm | 0x193A << 16 }
+            fn w(&mut self, off: usize, v: u32) { if off == REG_TRANSFER_MODE { self.tm = v; } self.log.push((off, v)); }
+        }
+        // After a multi-block write (DMA, block count, multi, and one of the auto bits): CMD12 and CMD13.
+        for auto in [1 << 2, 1 << 3] {
+            for (index, word) in [(12u8, 0x0CDB_u16), (13, 0x0D1A)] {
+                let mut h = Host { tm: 0x23 | auto, log: Vec::new() };
+                assert!(issue(&mut h, true, index, false, 7, word));
+                assert_eq!(h.log, [(REG_TRANSFER_MODE, 0x23), (REG_ARGUMENT1, 7), (REG_COMMAND, word as u32)]);
+            }
+        }
+        // Data commands and tuning keep what the driver has set; without the bits nothing is written.
+        for (index, tm, word) in [(18u8, 0x3B, 0x123A_u16), (25, 0x27, 0x193A), (19, 0x10, 0x133A), (13, 0x33, 0x0D1A)] {
+            let mut h = Host { tm, log: Vec::new() };
+            assert!(issue(&mut h, true, index, false, 7, word));
+            assert_eq!((h.tm, h.log.len()), (tm, 2));
+        }
     }
 
     #[test]

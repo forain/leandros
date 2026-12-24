@@ -420,15 +420,18 @@ static SB_LABEL: Mutex<alloc::string::String> = Mutex::new(alloc::string::String
 
 // The tested command-issue seam must program the registers this driver uses.
 const _: () = assert!(crate::rpi_misc_logic::sdgrant::REG_ARGUMENT1 == REG_ARGUMENT1
-    && crate::rpi_misc_logic::sdgrant::REG_COMMAND == REG_COMMAND);
+    && crate::rpi_misc_logic::sdgrant::REG_COMMAND == REG_COMMAND
+    && crate::rpi_misc_logic::sdgrant::REG_TRANSFER_MODE == REG_TRANSFER_MODE
+    && crate::rpi_misc_logic::sdgrant::TM_AUTO == (TM_AUTO_CMD12 | TM_AUTO_CMD23) as u32
+    && crate::rpi_misc_logic::sdgrant::DATA_PRESENT == CMD_DATA_PRESENT);
 
 /// The controller as the `Regs32` the tested `sdgrant::issue` drives: the
-/// 16-bit Command register through `w16`, everything else 32-bit.
+/// 16-bit Transfer Mode and Command registers through `w16`, everything else 32-bit.
 struct CmdRegs<'a>(&'a SdhciDevice);
 impl crate::rpi_misc_logic::Regs32 for CmdRegs<'_> {
     fn r(&mut self, off: usize) -> u32 { unsafe { self.0.r32(off) } }
     fn w(&mut self, off: usize, v: u32) {
-        unsafe { if off == REG_COMMAND { self.0.w16(off, v as u16) } else { self.0.w32(off, v) } }
+        unsafe { if off == REG_COMMAND || off == REG_TRANSFER_MODE { self.0.w16(off, v as u16) } else { self.0.w32(off, v) } }
     }
 }
 
