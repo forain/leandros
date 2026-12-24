@@ -139,6 +139,8 @@ fn sound(tmp: &Tmp, img: &[u8], what: &str) {
     let o = Command::new("python3").arg(repo().join("scripts/fsck-f2fs.py")).arg(&p).args(["--strict-links", "--strict-leaks", "--linux"]).output().unwrap();
     if !o.status.success() { keep(img); std::panic!("{what}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)); }
 }
+/// `F2FS_SAVE=dir`: every volume a power cut left, to be mounted by Linux.
+fn save(img: &[u8], name: &str) { if let Ok(d) = std::env::var("F2FS_SAVE") { std::fs::write(format!("{d}/{}.img", name.replace(' ', "_")), img).unwrap(); } }
 /// `F2FS_KEEP=path`: the volume that failed.
 fn keep(img: &[u8]) { if let Ok(p) = std::env::var("F2FS_KEEP") { let _ = std::fs::write(p, img); } }
 
@@ -223,6 +225,7 @@ pub(super) fn run() {
     clean(&tmp, &new);
     broken_disk(&tmp, &new);
     many_files(&tmp, &new);
+    for opts in ["lxcp", "nolxcp"] { linux_room(&new, opts); }
     for seed in 0..env("F2FS_FULL_SEEDS", 2) as u64 { always_room(&tmp, &new, first + seed); }
     // Bitmaps over the place of the private area, and the SIT's in blocks of its own.
     let (big, mut payload) = (wide(&tmp), new.clone());
@@ -322,6 +325,39 @@ fn many_files(tmp: &Tmp, new: &[u8]) {
     }
 }
 
+/// Appends with fsync only, from about the limit on that Linux has for a volume. It counts what it recovers after the checkpoint
+/// against `user_block_count`, and what has no room there is lost.
+fn linux_room(new: &[u8], opts: &str) {
+    let (disk, f, port) = mount_opts(new.to_vec(), opts);
+    let append = |i: Ino, id: u64, at: usize, n: usize, sync: bool| {
+        let h = f.open(i, 2, &cx()).unwrap().0;
+        let b = text(id, at, n);
+        assert_eq!(f.write_file(i, h, at as u64, b.as_ptr(), n, &cx()).unwrap(), n);
+        if sync { f.fsync(i, h, false).unwrap(); }
+        f.release(i, h);
+    };
+    let main = lock_vol(port).unwrap().sb.seg_cnt_main;
+    let (limit, fill) = ((main as usize - 14) * 512, mk(&f, f.root(), "fill", false));
+    for k in 0..(limit - 300) / 256 { append(fill, 9, k << 20, 1 << 20, false); }
+    let log = mk(&f, f.root(), "log0", false);
+    f.sync_fs(true).unwrap();
+    for k in 0..20 {
+        append(log, 0, k * 70 * BLOCK_SIZE, 70 * BLOCK_SIZE, true);
+        let img = disk.image();
+        save(&img, &format!("room-{opts}-{}", k + 1));
+        AS_LINUX.store(true, core::sync::atomic::Ordering::Relaxed);
+        let r = in_child(|| {
+            let (_, f, port) = mount_opts(img.clone(), "nolxcp");
+            let (has, user) = { let m = lock_vol(port).unwrap(); (m.valid_blocks, user_blocks(&img)) };
+            if has > user { std::eprintln!("fsync {k}: {has} blocks after the recovery, but Linux may use {user}"); return 6; }
+            if log_size(&f, 0) != Ok((k + 1) * 70 * BLOCK_SIZE) { return 7; }
+            0
+        });
+        AS_LINUX.store(false, core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(r, 0, "\"{opts}\", fsync {k}");
+    }
+}
+
 /// Full to the last block again and again, by files, by data and by reservations, with all inodes and directories changed in between:
 /// every checkpoint finds places for what it moves, and what is deleted can be used again.
 fn always_room(tmp: &Tmp, new: &[u8], seed: u64) {
@@ -360,6 +396,7 @@ fn always_room(tmp: &Tmp, new: &[u8], seed: u64) {
     }
     assert!(lock_vol(port).unwrap().dur.lx.is_some(), "seed {seed}: fell back to the old form");
     sound(tmp, &disk.image(), "after it was full many times");
+    save(&disk.image(), &format!("full_many_times-{seed}"));
     for (d, n, _) in files { f.unlink(dirs[d], format!("f{n}").as_bytes(), false, &c).unwrap(); }
     for k in 0..40 { f.unlink(r, format!("d{k}").as_bytes(), true, &c).unwrap(); }
     // (the root directory keeps the blocks its names took)
@@ -527,6 +564,7 @@ fn cuts(tmp: &Tmp, c: &Case) {
         // The promise was given after the flush that ended at `at`.
         let held: Vec<Promise> = w.promises.iter().filter(|p| p.at <= n).copied().collect();
         let linux = for_linux(&img);
+        save(&img, &format!("{}-{}-{seed}-{k}{}", c.name, c.opts, if linux { "" } else { "-old" }));
         assert!(linux || c.early || c.no_room, "{what}: not in Linux's form");
         if linux && std::env::var("F2FS_WHY").is_ok() && linux_fsck(tmp, &img).is_some_and(|b| !b.is_empty()) { why(tmp, &base, &log, &flushes, n); }
         check(c, tmp, &img, &what);
@@ -539,7 +577,10 @@ fn cuts(tmp: &Tmp, c: &Case) {
         if share == 4 && linux {
             AS_LINUX.store(true, relaxed);
             let r = in_child(|| {
-                let (_, f, _) = mount_opts(img.clone(), "nolxcp");
+                let (_, f, port) = mount_opts(img.clone(), "nolxcp");
+                // What Linux recovers has room within the limit that the checkpoint gives.
+                let (has, user) = { let m = lock_vol(port).unwrap(); (m.valid_blocks + m.reserved_blocks, user_blocks(&img)) };
+                if has > user { std::eprintln!("{has} blocks after the recovery, but Linux may use {user}"); return 6; }
                 for p in &held { match log_size(&f, p.id) { Ok(n) if n >= p.size => {} r => { std::eprintln!("log{}: {r:?}, promised {}", p.id, p.size); return 3; } } }
                 0
             });
