@@ -1991,6 +1991,20 @@ fn f2fs_again(t: &mut T) {
         }
     } else { println!("mo_f2fs_second_mmap: SKIP (/home is not writable)"); }
     let _ = fs::remove_file(ph);
+    // Other file systems are mounted on a directory of the second mount.
+    let (m, at) = ("/home/.mountopt-dir", format!("{a}/.mountopt-dir"));
+    if info(&a).is_some() && fs::create_dir(m).is_ok() {
+        let r = (mnt(&["-t", "tmpfs", "none", &at]), fs::write(format!("{at}/t"), "T").is_ok());
+        let e = (um_err(&at), fs::metadata(format!("{at}/t")).is_ok(), um_err(&at));
+        t.check("mo_f2fs_second_tmpfs_on", r.0 .0 == 0 && r.1 && e == (0, false, 22), (&r, e));
+        let (l, u, w) = (d("l"), d("u"), d("w"));
+        let _ = fs::write(format!("{l}/f"), "over");
+        let r = mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={w}"), "overlay", &at]);
+        let e = (fs::read_to_string(format!("{at}/f")).is_ok_and(|s| s == "over"), um_err(&at), fs::metadata(format!("{at}/f")).is_ok(), um_err(&at));
+        t.check("mo_f2fs_second_overlay_on", r.0 == 0 && e == (true, 0, false, 22), (&r, e));
+        let _ = fs::remove_file(format!("{l}/f"));
+        let _ = fs::remove_dir(m);
+    } else { println!("mo_f2fs_second_tmpfs_on: SKIP (no second mount, or /home is not writable)"); }
     um(&a);
 }
 
@@ -2085,6 +2099,18 @@ fn umount_names(t: &mut T) {
             for _ in 0..3 { if info(&a).is_some() { um(&a); } }
         }
     }
+    // Mounted by that name.
+    let by = format!("/proc/self/root{a}");
+    if tmpfs(&by) {
+        let r = (info(&a).is_some(), read(&a, "t"));
+        t.check("mo_mount_by_root", r.0 && r.1 == "T", &r);
+        if over(&by) {
+            let r = (read(&a, "f"), um_err(&a), read(&a, "t"));
+            t.check("mo_mount_by_root_over", r.0 == "over" && r.1 == 0 && r.2 == "T", &r);
+        }
+        let r = (um_err(&a), read(&a, "f"));
+        t.check("mo_mount_by_root_gone", r.0 == 0 && r.1 == "below", &r);
+    } else { t.check("mo_mount_by_root", false, "mount"); }
     // Busy by that name as by its own.
     if tmpfs(&a) {
         let by = format!("/proc/self/root{a}");
@@ -2122,6 +2148,28 @@ fn umount_names(t: &mut T) {
         t.check("mo_umount_shown_after", r.0 == 0 && r.1 == 0 && r.2.is_none() && r.3 == "error 2", &r);
     } else { t.check("mo_umount_shown", false, "mount"); }
     um_all();
+    // The same for a file system with a place of its own in the kernel's table.
+    if mnt(&["-o", "bind", &b, &a]).0 == 0 && over(&m) {
+        let lazy = |p: &str| if unsafe { umount2(cs(p).as_ptr(), 2) } == 0 { 0 } else { errno_of(std::io::Error::last_os_error()) };
+        // (Linux shows it there only when it was mounted before the bind.)
+        um(&a);
+        let again = mnt(&["-o", "bind", &b, &a]).0;
+        let r = (again, um_err(&seen), lazy(&seen), read(&m, "f"));
+        t.check("mo_umount_shown_fs", r.0 == 0 && r.1 == 22 && r.2 == 22 && r.3 == "over", &r);
+        let r = unsafe { mount(cs("none").as_ptr(), cs(&seen).as_ptr(), cs("none").as_ptr(), MS_REMOUNT_BIND | 1, std::ptr::null()) };
+        t.check("mo_remount_shown_fs", r != 0 && has(&m, &["rw"], &["ro"]), (r, info(&m)));
+        let r = (um_err(&m), read(&m, "f"), over(&seen), read(&seen, "f"), um_err(&seen), um_err(&seen), um_err(&a));
+        t.check("mo_umount_own_name", (r.0, &r.1[..], r.2, &r.3[..], r.4, r.5, r.6) == (0, "error 2", true, "over", 0, 22, 0), &r);
+    } else { println!("mo_umount_shown_fs: SKIP (no overlay)"); }
+    um_all();
+    // By the descriptor of its root.
+    if tmpfs(&a) {
+        // (Not by `custom_flags`, which leaves O_PATH out on some C libraries.)
+        let f = match unsafe { openat(-100, cs(&a).as_ptr(), O_PATH | 0o2000000, 0) } { fd if fd >= 0 => Ok(unsafe { fs::File::from_raw_fd(fd) }), _ => Err(()) };
+        let r = f.as_ref().map_or(-1, |f| if unsafe { umount2(cs(&format!("/proc/self/fd/{}", f.as_raw_fd())).as_ptr(), 2) } == 0 { 0 } else { errno_of(std::io::Error::last_os_error()) });
+        t.check("mo_umount_by_fd", r == 0 && info(&a).is_none() && read(&a, "f") == "below", (r, info(&a), read(&a, "f")));
+    }
+    um_all();
     umount_other_ns(t, &a);
 
     // Two at once, of a file system on a tmpfs: whatever each of them gets, the tmpfs is there and works, or it is gone.
@@ -2141,6 +2189,25 @@ fn umount_names(t: &mut T) {
         for _ in 0..4 { if !um(&a) { break; } }
         if info(&a).is_some() { bad.push((i, r, true, (String::new(), String::new()))); break; }
     }
+    // A file system is mounted on a tmpfs while that is unmounted: no mount is lost, and each can be unmounted.
+    let (mut lost, mut done) = (Vec::new(), 0);
+    for i in 0..if rounds == 0 { 0 } else { 300 } {
+        if !tmpfs(&a) { break; }
+        done += 1;
+        let start = std::sync::Barrier::new(2);
+        let r = std::thread::scope(|s| {
+            let x = s.spawn(|| { start.wait(); over(&a) });
+            start.wait();
+            let y = um_err(&a);
+            (x.join().unwrap_or(false), y)
+        });
+        let want = 1 + r.0 as i32 - (r.1 == 0) as i32;
+        let mut got = 0;
+        while got < 4 && um(&a) { got += 1; }
+        let end = read(&a, "f");
+        if got != want || end != "below" || ![0, 16, 22].contains(&r.1) { lost.push((i, r, want, got, end)); if lost.len() > 3 { break; } }
+    }
+    if rounds != 0 { t.check("mo_umount_while_mounting", done == 300 && lost.is_empty(), (done, &lost)); }
     if rounds == 0 { println!("mo_umount_two: SKIP (no overlay)"); } else {
         bad.truncate(4);
         t.check("mo_umount_two", bad.is_empty() && some > 0 && rounds == 300, (rounds, some, &bad));
@@ -2148,6 +2215,8 @@ fn umount_names(t: &mut T) {
     um_all();
     for p in [&a, &b, &l] { let _ = fs::remove_file(format!("{p}/f")); }
 }
+/// The same number on every architecture.
+const O_PATH: c_int = 0o10000000;
 /// fspick(2), the same number on every architecture.
 const SYS_FSPICK: c_long = 433;
 

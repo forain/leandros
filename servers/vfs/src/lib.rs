@@ -3731,13 +3731,22 @@ pub struct MountEntry {
     pub mnt_id: u32,
     /// See `sched::cwd_or_root_in`.
     pub made: u64,
+    /// The alias mount of namespace 0 that the name led through by which this was mounted; 0: through none, [`WAY_ANY`]: not known.
+    pub way: u32,
 }
+/// See [`MountEntry::way`].
+const WAY_ANY: u32 = u32::MAX;
 
 impl MountEntry {
+    /// Is this mount only shown by the alias mount `way` (0: none) that a name leads through, because it was mounted by a name that
+    /// leads through another one or none? Not said of a mount whose own way is gone.
+    pub fn shown_by(&self, way: u32) -> bool {
+        way != 0 && self.way != WAY_ANY && self.way != way && (self.way == 0 || alias::is_live(self.way))
+    }
     /// `fl` as this mount may have them.
     fn allowed(&self, fl: MountFlags) -> MountFlags { MountFlags { nosuid: fl.nosuid || self.untrusted, nodev: fl.nodev || self.untrusted, ..fl } }
     const fn empty() -> Self {
-        Self { prefix: "", port: 0, in_use: false, device: "", fstype: "", nosuid: false, noexec: false, untrusted: false, discard: false, atime: 0, mnt_ro: false, nosymfollow: false, rdonly: false, dev: 0, mnt_id: 0, made: 0 }
+        Self { prefix: "", port: 0, in_use: false, device: "", fstype: "", nosuid: false, noexec: false, untrusted: false, discard: false, atime: 0, mnt_ro: false, nosymfollow: false, rdonly: false, dev: 0, mnt_id: 0, made: 0, way: WAY_ANY }
     }
 }
 
@@ -3970,7 +3979,7 @@ pub fn register_mount_dev(slot: MountSlot, prefix: &'static str, port: u32, devi
     serve_flags(port, fl);
     let mut m = MOUNTS.lock();
     if let Some(e) = m.get_mut(slot.0) {
-        *e = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: fl.nosuid, noexec: fl.noexec, untrusted: false, discard: false, atime: 0, mnt_ro: false, nosymfollow: false, rdonly: fl.rdonly, dev: r.dev, mnt_id: r.mnt_id, made: at };
+        *e = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: fl.nosuid, noexec: fl.noexec, untrusted: false, discard: false, atime: 0, mnt_ro: false, nosymfollow: false, rdonly: fl.rdonly, dev: r.dev, mnt_id: r.mnt_id, made: at, way: WAY_ANY };
         // The place is the mount's now. Were it dropped after the lock, an umount and the next reservation could come first, and it
         // would clear that one's place.
         core::mem::forget(slot);
@@ -4907,6 +4916,11 @@ pub fn top_mount_at(prefix: &str) -> Option<MountEntry> {
     MOUNTS.lock().iter().find(|e| e.in_use && e.port == port && e.prefix == prefix).copied()
 }
 
+/// The mount on `port` was made by a name that leads through the alias mount `way`, or through none (0).
+pub fn set_mount_way(port: u32, way: u32) {
+    if let Some(e) = MOUNTS.lock().iter_mut().find(|e| e.in_use && e.port == port) { e.way = way; }
+}
+
 /// Unregister the filesystem served on `port` and mounted at `prefix` (e.g. "/mnt"): another one may have been mounted there meanwhile.
 pub fn unregister_mount(prefix: &str, port: u32) -> bool { unregister_mount_impl(prefix, port, true) }
 
@@ -4960,7 +4974,7 @@ pub fn rename_mount(old: &str, port: u32, new: &'static str, fl: MountFlags) -> 
         serve_flags(port, MountFlags::from_ms(had as usize));
         return Err(-12);
     }
-    (e.prefix, e.nosuid, e.noexec) = (new, fl.nosuid, fl.noexec);
+    (e.prefix, e.nosuid, e.noexec, e.way) = (new, fl.nosuid, fl.noexec, WAY_ANY);
     if let Some(sv) = &sv { sv.move_prefix(new); }
     fuse_pc_clear();
     recount_tmp_nested(&*m);

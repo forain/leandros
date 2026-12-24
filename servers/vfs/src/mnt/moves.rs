@@ -918,6 +918,6 @@ pub(super) fn selftest(out: &mut Vec<(&'static str, bool)>) {
     let add = |p: &[u8]| ns0::add(p, b"/.mnttest-mv/s", "none", b"none").is_ok();
     let old = ns0::gen();
     let kept = add(r) && add(q) && ns0::remove(q) && ns0::remove_at(r, Some(old)).is_none() && ns0::id_at(r).is_some();
-    let gone = (0..1000).any(|_| ns0::remove_at(r, Some(ns0::gen())) == Some(true));
+    let gone = (0..1000).any(|_| ns0::remove_at(r, Some(ns0::gen())) == Some(Ok(true)));
     out.push(("umount_looks_again", kept && gone && ns0::id_at(r).is_none() && !ns0::remove(r)));
 }
