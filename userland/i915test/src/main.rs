@@ -1535,6 +1535,21 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 fn fill(p: *mut u32, words: usize, v: u32) { for i in 0..words { unsafe { p.add(i).write_volatile(v ^ i as u32); } } }
 fn check(p: *const u32, words: usize, v: u32) -> bool { (0..words).all(|i| unsafe { p.add(i).read_volatile() } == v ^ i as u32) }
 
+/// Write what was stored through the cached view `p` back to memory. A write-combined view of the same pages sees the caches
+/// on x86; on aarch64 it does not, and the two agree only after this.
+unsafe fn write_back(p: *const u32, words: usize) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ctr: usize;
+        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr);
+        let (mut a, end) = (p as usize, p as usize + words * 4);
+        while a < end { core::arch::asm!("dc civac, {}", in(reg) a); a += 4 << ((ctr >> 16) & 0xF); }
+        core::arch::asm!("dsb sy");
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (p, words);
+}
+
 unsafe fn gem_view(fd: c_int, h: u32, size: usize, wc: bool) -> *mut u32 {
     let mut m = MmapOffset { handle: h, flags: if wc { 1 } else { 2 }, ..Default::default() };
     if io(fd, I915_GEM_MMAP_OFFSET, &mut m).is_err() { return core::ptr::null_mut(); }
@@ -1578,11 +1593,13 @@ unsafe fn scanout_views(rfd: c_int, cfd: c_int, size: u64, tag: u32) -> bool {
         // GEM WB write -> dma-buf, WC, card, PREAD
         let v1 = 0x1122_0000 | tag;
         fill(wb, words, v1);
+        write_back(wb, words);
         let a = check(d, words, v1) && check(wc, words, v1) && (cw.is_null() || check(cw, words, v1)) && pread(v1);
         if !a { note(b"  gem-wb write not seen, size", size); }
         // dma-buf write -> GEM WB/WC/card, PREAD
         let v2 = 0x4455_0000 | tag;
         fill(d, words, v2);
+        write_back(d, words);
         let b = check(wb, words, v2) && check(wc, words, v2) && (cw.is_null() || check(cw, words, v2)) && pread(v2);
         if !b { note(b"  dma-buf write not seen, size", size); }
         // card-node GEM write -> render-node views
