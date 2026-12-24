@@ -2470,8 +2470,11 @@ impl Drop for Over { fn drop(&mut self) { over_keep(|e| *e != (self.id, self.mad
 pub fn stands_on(id: u32, made: Option<u64>) -> bool {
     OVER_N.load(Ordering::Acquire) != 0 && OVER.lock().iter().any(|e| e.0 == id && made.is_none_or(|m| e.1 == m))
 }
-/// Does the file system mounted at time `made` stand on the alias or bind mount at `mountpoint`?
-pub fn is_over(mountpoint: &[u8], made: u64) -> bool { id_at(mountpoint).is_some_and(|id| OVER.lock().contains(&(id, made))) }
+/// The alias or bind mount that a file system mounted at the name `path` stands on: the one of that name, or the one whose place
+/// another mount shows there.
+pub fn ground_of(path: &[u8]) -> Option<u32> { id_at(path).or_else(|| root_named(path)) }
+/// Does the file system mounted at time `made` stand on the alias or bind mount that the name `path` leads to?
+pub fn is_over(path: &[u8], made: u64) -> bool { ground_of(path).is_some_and(|id| OVER.lock().contains(&(id, made))) }
 
 /// The generations of the further mounts of the f2fs volume of `device`.
 pub fn f2fs_ids_of(device: &[u8]) -> Vec<u32> {

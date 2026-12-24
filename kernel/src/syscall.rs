@@ -12835,7 +12835,7 @@ fn ns0_remount_flags(mp: &[u8], flags: usize) -> u8 {
     vfs::ms_to_mnt(vfs::alias::shown_flags(mp), flags, true) & !vfs::mnt::MNT_NOSUID
 }
 
-/// The file system on top of the alias or bind mount at the name `ns` (`backing`: where that leads). None: the alias or bind mount
+/// The file system on top of the alias or bind mount that the name `ns` leads to (`backing`: where that leads). None: the alias or bind mount
 /// itself is on top, or there is none.
 fn ns0_over(ns: &[u8], backing: &[u8]) -> Option<vfs::MountEntry> {
     let cut = |p: &'_ [u8]| if p.len() > 1 && p.ends_with(b"/") { p.len() - 1 } else { p.len() };
@@ -12886,7 +12886,7 @@ fn remount_place(target_m: MStr) -> Result<(KPath, bool, Option<vfs::MountEntry>
         let ns = kp.ns_bytes();
         let ns = if ns.len() > 1 { ns.strip_suffix(b"/").unwrap_or(ns) } else { ns };
         let (over, mounted) = (ns0_over(ns, kp.bytes()), vfs::alias::is_mountpoint(ns));
-        let elsewhere = !mounted && vfs::alias::root_named(ns).is_some();
+        let elsewhere = !mounted && over.is_none() && vfs::alias::root_named(ns).is_some();
         if vfs::alias::gen() != at { continue; }
         if elsewhere { return Err(-22); }
         return Ok((kp, mounted && over.is_none(), over));
@@ -13310,12 +13310,12 @@ fn do_mount(
     let ty = match crate::fstype::get_or_load(fstype_str) { Some(t) => t, None => return -19 }; // ENODEV
     let mount = match ty.def().mount { Some(f) => f, None => return -22 }; // EINVAL: registered, not mountable
     let _loops = crate::loopdisk::Mounting;
-    let on = vfs::alias::id_at(target_path.ns_bytes());
+    let on = vfs::alias::ground_of(target_path.ns_bytes());
     let over = match on.map(vfs::alias::over).transpose() { Ok(o) => o, Err(e) => return e as isize };
     let r = mount(&MountCall { source: source_str, target: &target_path, target_str, fstype: fstype_str, flags, data: data_m, ex });
-    // (tmpfs takes the place of the alias mount instead: `id_at` has another answer then.)
+    // (tmpfs takes the place of the alias mount instead: `ground_of` has another answer then.)
     if let Some(o) = over.filter(|_| r == 0) {
-        if vfs::alias::id_at(target_path.ns_bytes()) == on {
+        if vfs::alias::ground_of(target_path.ns_bytes()) == on {
             if let Some(e) = vfs::top_mount_at(target_str) { o.made(e.made); }
         }
     }
