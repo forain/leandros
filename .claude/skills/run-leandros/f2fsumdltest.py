@@ -41,6 +41,9 @@ def main(argv):
     pci = "virtio-blk-pci,drive=uddisk" + (",disable-legacy=on" if arch == "aarch64" else "")
     os.environ["LEANDROS_QEMU_EXTRA"] = f" -drive if=none,id=uddisk,format=raw,file={img} -device {pci}".strip()
     sc = driver.wait_scale(arch)
+    # Every try is one look for a moment without an open file. With KVM a try takes 0.3 ms, emulated 6 to 8 ms: 3000 were over in
+    # a second there. Not longer than the programs run.
+    tries = 30000 if arch == "x86_64" else 4000
     fails = []
 
     def run(c, t=120):
@@ -60,12 +63,12 @@ def main(argv):
             if not mount():
                 check(f"mount{n}", False); break
             o = run("for i in 1 2 3; do /bin/f2fstest umspin /mnt/ud %d > /tmp/spin$i.log 2>&1 & done; sleep 3; "
-                    "UM=1; for t in $(seq 1 3000); do umount /mnt/ud 2>/dev/null && { UM=0; break; }; done; echo UMOUNT_RC=$UM; wait; cat /tmp/spin1.log /tmp/spin2.log /tmp/spin3.log" % secs, 300)
+                    f"UM=1; for t in $(seq 1 {tries}); do umount /mnt/ud 2>/dev/null && {{ UM=0; break; }}; done; echo UMOUNT_RC=$UM; wait; cat /tmp/spin1.log /tmp/spin2.log /tmp/spin3.log" % secs, 300)
             m = re.search(r"UMOUNT_RC=(\d+)", o)
             ok = bool(m) and m.group(1) == "0"
             check(f"umount-in-flight{n}", ok, f"rc={m.group(1) if m else 'HANG'}")
             if not ok: break
-            check(f"spinners-ended{n}", len(re.findall(r"umspin: done", o)) == 3)
+            check(f"spinners-ended{n}", len(re.findall(r"umspin: done opens \d+ fails 300", o)) == 3)
         else:
             # Pages dirtied through a mapping behind the unmount's first flush: whatever was closed when the unmount
             # succeeded must be on the volume.
@@ -73,7 +76,7 @@ def main(argv):
                 if not mount():
                     check(f"dirty-mount{n}", False); break
                 o = run("for i in 1 2 3; do /bin/f2fstest umdirty /mnt/ud $i %d > /tmp/dirt$i.log 2>&1 & done; sleep 2; "
-                        "UM=1; for t in $(seq 1 3000); do umount /mnt/ud 2>/dev/null && { UM=0; break; }; done; echo UMOUNT_RC=$UM; wait; cat /tmp/dirt1.log /tmp/dirt2.log /tmp/dirt3.log" % secs, 300)
+                        f"UM=1; for t in $(seq 1 {tries}); do umount /mnt/ud 2>/dev/null && {{ UM=0; break; }}; done; echo UMOUNT_RC=$UM; wait; cat /tmp/dirt1.log /tmp/dirt2.log /tmp/dirt3.log" % secs, 300)
                 last = dict(re.findall(r"umdirty: file (\d) last (\d+)", o))
                 ok = "UMOUNT_RC=0" in o and len(last) == 3 and all(int(v) > 0 for v in last.values())
                 check(f"umount-while-dirtied{n}", ok, str(last))

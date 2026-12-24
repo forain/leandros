@@ -63,7 +63,7 @@ pub unsafe fn umdirty(dir: &[u8], k: u64, secs: u64) -> i32 {
         munmap(m as _, DPAGES * DP);
         close(fd);
         round += 1;
-        if round % 16 == 0 { usleep(500); } // a gap for the unmount
+        if round % 4 == 0 { usleep(500); } // a gap for the unmount
     }
     out(b"umdirty: file "); out_dec(k); out(b" last "); out_dec(round); out(b"\n");
     0
