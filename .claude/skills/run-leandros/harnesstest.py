@@ -580,6 +580,36 @@ class _Port:
 _echo = b"\x1b[?2004h\x1b[0m\x1b[29;1H\x1b[J\x1b[39mbrush-0.5# grep -c x f; echo \"@DO\"\"NE$?.\""
 check("serial_push_output_has_no_escapes", [_push.shell(_Port(_echo + x + b"4\r\n@DONE0."), "") for x in (b"\r\n\x1b[?2004l", b"\x1b[?2004l\r\n")] == [(0, "4\r\n")] * 2)
 
+# A big file goes packed and is the same after it; without an unpacker over there, or with one that fails, no wrong file passes.
+def _push_big(size, gz=True, spoil=False):
+    sent = []
+    with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(io.StringIO()):
+        src, dst = os.path.join(d, "src"), os.path.join(d, "dst")
+        with open(src, "wb") as f:
+            f.write(b"kernel " * (size // 7))
+
+        def push(port, local, remote, rb):
+            sent.append(os.path.getsize(local))
+            shutil.copyfile(local, remote)
+
+        def shell(port, cmd, timeout=0):
+            cmd = cmd.replace("serrx -s ", "sum ")
+            if spoil:
+                cmd = cmd.replace(".part &&", ".part && echo x >> " + dst + ".part &&", 1)
+            r = subprocess.run(["bash", "-c", 'sum() { echo "@SHA$(sha256sum < $1 | cut -c1-64)."; }; ' + ("" if gz else "gzip() { false; }; ") + cmd],
+                               capture_output=True, text=True, errors="replace")
+            return r.returncode, r.stdout
+        with mock.patch.object(_push, "push", push), mock.patch.object(_push, "shell", shell):
+            try:
+                _push.push_file(None, src, dst, "serrx")
+            except SystemExit:
+                return "refused"
+        with open(src, "rb") as a, open(dst, "rb") as b:
+            return a.read() == b.read() and os.listdir(d).__len__() == 2 and sent[0] < size // 2
+
+
+check("serial_push_packs_a_big_file", [_push_big(700_000), _push_big(700), _push_big(700_000, gz=False), _push_big(700_000, spoil=True)] == [True, False, False, "refused"])
+
 # A long test in parts (SPLIT_PARTS): together the parts are the whole test, each case once, and no list has only some of them
 # (but for a suite that is one part and nothing else).
 def _cases(script, name="CASES"):
@@ -688,6 +718,17 @@ _bad = [s for s in runtests.KCFG if runtests.alone(s) in _std or set(runtests.SU
 check("no_list_of_the_standard_kernel_has_a_suite_for_another" + ("" if not _bad else ": " + " ".join(_bad)), not _bad)
 check("the_other_kernels_have_a_config", all(os.path.exists(os.path.join(HERE, f"../../../configs/{k}.config")) for k in runtests.KCFG.values()))
 _told = set(runtests.KCFG) | set(runtests.BY_HAND) | {c.split()[1] for c in _std if re.match(r"host:suite(test|x86|a64)\.py ", c)}
+_one = {"stepaudittest.py": "x86_64", "batlowtest.py": "x86_64", "s3gstest.py": "x86_64", "suitex86.py nitrox86": "x86_64", "suitex86.py nitrolevel": "x86_64",
+        "suitex86.py cpuidlepoll": "x86_64", "suitex86.py cpuidleteo": "x86_64", "suitea64.py el2boot": "aarch64"}
+check("tests_of_one_architecture_say_so", all("host:" + c in _std and runtests.HOST_ARCH_ONLY.get(c.split()[0]) == a and
+      f"{a} only" in runtests.host_run("host:" + c, 5, {"x86_64": "aarch64", "aarch64": "x86_64"}[a])["output"] for c, a in _one.items()))
+import suitetest
+_rcs, _skips = [], types.SimpleNamespace(stdout=["SKIP x: no\n"], wait=lambda: 0, poll=lambda: 0)
+for _s, _a in (("el2boot", "aarch64"), ("nitrolevel", "x86_64"), ("vrr", "x86_64")):
+    with contextlib.redirect_stdout(io.StringIO()), mock.patch.dict(os.environ, {"LEANDROS_TEST_ARCH": _a}), \
+            mock.patch.object(suitetest.signal, "signal"), mock.patch.object(suitetest.subprocess, "Popen", return_value=_skips):
+        _rcs.append(suitetest.main([_s]))
+check("on_the_right_architecture_they_cannot_skip", _rcs == [1, 1, 0])
 check("a_suite_of_one_architecture_is_left_out_of_the_other", not [c for c in _std if c.startswith("host:suite") and not c.startswith(runtests.alone(c.split()[1]))]
       and [runtests.HOST_ARCH_ONLY.get(runtests.alone(s).split()[0][5:]) for s in ("nitrox86", "el2boot", "cdev")] == ["x86_64", "aarch64", None])
 check("the_tables_name_suites_that_exist", _told <= set(runtests.SUITES) and not set(runtests.KCFG) & set(runtests.BY_HAND) and all(runtests.BY_HAND.values()))

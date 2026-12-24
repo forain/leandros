@@ -21,8 +21,8 @@ SRC = os.path.dirname(os.path.realpath(os.path.join(REPO, "scripts")))   # REPO 
 def main(argv):
     arch = argv[0] if argv else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
     if not sys.platform.startswith("linux"):
-        print("SKIP stepaudittest: strace is Linux only (the steps are the same on macOS)")
-        return 0
+        print("FAIL stepaudittest: not tested, strace is Linux only (the steps are the same on macOS)")
+        return 1
     if not shutil.which("strace"):
         print("FAIL strace is not installed")
         return 1
