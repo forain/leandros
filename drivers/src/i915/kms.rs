@@ -663,7 +663,7 @@ fn fb_create_inner(req: &KmsFbReq, bo: &uapi::KmsBo) -> Result<u32, i32> {
         Some(0) => hw::Tiling::Linear,
         Some(MOD_X_TILED) => hw::Tiling::X,
         Some(MOD_Y_TILED) => hw::Tiling::Y,
-        Some(MOD_Y_TILED_CCS) => hw::Tiling::YCcs,
+        Some(MOD_Y_TILED_CCS) if hw::ccs_offered(opt("i915.ccs")) => hw::Tiling::YCcs,
         None if bo.tiling == 0 => hw::Tiling::Linear,
         None if bo.tiling == 1 => hw::Tiling::X,
         _ => return Err(EINVAL), // IN_FORMATS offers LINEAR, X_TILED and Y_TILED; a Y GEM tiling needs the explicit modifier

@@ -11,7 +11,7 @@ Options:
   --virgl / --venus        same as --gpu virgl / --gpu venus
   --cmdline "ARGS"         boot a copy of the image with this kernel command line
                            (scripts/set-image-cmdline.sh; suite i915crtc2 = two-CRTC stub pipe; suite i915fake implies
-                           "i915.fake=2 i915.kms=1"; suite amdfake implies "amdgpu.fake=1")
+                           "i915.fake=2 i915.kms=1 i915.ccs=1"; suite amdfake implies "amdgpu.fake=1")
   --suite NAME             add a named list of commands (repeatable):
                              regress  the 13 regression suites + vfstest + nettest + udptest + pcachetest + procmax + syscalltest + uaccesstest + proctest + chroottest + netctltest + bttest + sudotest + nmtest --quick (mock) + blueztest (org.bluez shim) + evherdtest + pollnarrowtest + listentagtest + vfstagtest + nettag2test + kparkstest + sshsmoke
                                       + wifisimtest (last: it reboots into its own VM)
@@ -3021,7 +3021,7 @@ def main(argv, _claimed=False):
         cmdline = "idle=mwait cpuidle.force=1 cpuidle.governor=teo"
         os.environ.setdefault("LEANDROS_QEMU_EXTRA", "-overcommit cpu-pm=on")
     if "i915fake" in suites and cmdline is None:
-        cmdline = "i915.fake=2 i915.kms=1"
+        cmdline = "i915.fake=2 i915.kms=1 i915.ccs=1"  # i915fence has the same test without CCS
     if "amdfake" in suites and cmdline is None:
         cmdline = "amdgpu.fake=1"
     if "i915crtc2" in suites and cmdline is None:

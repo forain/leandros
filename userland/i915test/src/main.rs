@@ -948,7 +948,7 @@ unsafe fn kms_xtilescan(ext: bool, ytile: bool, ccs: bool) -> i32 {
         fc.handles[0] = h;
         fc.pitches[0] = pitch;
         if tiled { fc.modifier[0] = if ccs { 0x0100_0000_0000_0004 } else if ytile { 0x0100_0000_0000_0002 } else { 0x0100_0000_0000_0001 }; }
-        if ccs && tiled { fc.handles[1] = h; fc.pitches[1] = aux_pitch as u32; fc.offsets[1] = main_size as u32; }
+        if ccs && tiled { fc.modifier[1] = fc.modifier[0]; fc.handles[1] = h; fc.pitches[1] = aux_pitch as u32; fc.offsets[1] = main_size as u32; }
         let ok = io(cfd, DRM_IOCTL_MODE_ADDFB2, &mut fc).is_ok() && fc.fb_id != 0;
         report(if tiled { b"xtile_addfb_tiled" } else { b"xtile_addfb_linear" }, ok);
         if !ok { return 1; }
@@ -1441,7 +1441,11 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         ft.fb_id = 0;
         ft.pitches[0] = pitch + 64;
         report(b"kms_addfb2_ytiled_pitch_einval", io(fd, DRM_IOCTL_MODE_ADDFB2, &mut ft) == Err(EINVAL));
-        // Y_TILED_CCS: the aux plane (handle 1) after the main surface, at 128 B tile pitches.
+        // Y_TILED_CCS: the aux plane (handle 1) after the main surface, at 128 B tile pitches. Both planes name the modifier.
+        // Without i915.ccs=1 no plane offers it, and a framebuffer with it is refused.
+        let mut cl = [0u8; 4096];
+        let n = read_file(b"/proc/cmdline\0", &mut cl);
+        let ccs_on = cl[..n].split(|b| b.is_ascii_whitespace()).any(|w| w == b"i915.ccs=1");
         let main_sz = pitch * ((hgt + 31) & !31);
         let aux_sz = 384u32 * ((hgt / 16 + 31) & !31);
         let fbc = gem_create(fd, (main_sz + aux_sz) as u64);
@@ -1449,24 +1453,32 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         fcc.handles[0] = fbc;
         fcc.pitches[0] = pitch;
         fcc.modifier[0] = 0x0100_0000_0000_0004; // I915_FORMAT_MOD_Y_TILED_CCS
+        fcc.modifier[1] = fcc.modifier[0];
         fcc.handles[1] = fbc;
         fcc.pitches[1] = 384;
         fcc.offsets[1] = main_sz;
-        report(b"kms_addfb2_ytiled_ccs", io(fd, DRM_IOCTL_MODE_ADDFB2, &mut fcc).is_ok() && fcc.fb_id != 0);
-        let mut cid = fcc.fb_id;
-        report(b"kms_rmfb_ytiled_ccs", cid != 0 && io(fd, DRM_IOCTL_MODE_RMFB, &mut cid).is_ok());
-        fcc.fb_id = 0;
-        fcc.pitches[1] = 128; // 2560 / 8 = 320 bytes do not fit
-        report(b"kms_addfb2_ccs_aux_pitch_small_einval", io(fd, DRM_IOCTL_MODE_ADDFB2, &mut fcc) == Err(EINVAL));
-        fcc.pitches[1] = 384;
-        fcc.offsets[1] = main_sz - 4096; // overlaps the main surface
-        report(b"kms_addfb2_ccs_aux_overlap_einval", io(fd, DRM_IOCTL_MODE_ADDFB2, &mut fcc) == Err(EINVAL));
-        fcc.offsets[1] = main_sz + 64; // not 4 KiB aligned
-        report(b"kms_addfb2_ccs_aux_unaligned_einval", io(fd, DRM_IOCTL_MODE_ADDFB2, &mut fcc) == Err(EINVAL));
-        fcc.offsets[1] = main_sz;
-        fcc.handles[1] = 0; // no aux plane
-        fcc.pitches[1] = 0;
-        report(b"kms_addfb2_ccs_no_aux_einval", io(fd, DRM_IOCTL_MODE_ADDFB2, &mut fcc) == Err(EINVAL));
+        if !ccs_on {
+            report(b"kms_addfb2_ccs_not_offered_einval", io(fd, DRM_IOCTL_MODE_ADDFB2, &mut fcc) == Err(EINVAL));
+        } else {
+            report(b"kms_addfb2_ytiled_ccs", io(fd, DRM_IOCTL_MODE_ADDFB2, &mut fcc).is_ok() && fcc.fb_id != 0);
+            let mut cid = fcc.fb_id;
+            report(b"kms_rmfb_ytiled_ccs", cid != 0 && io(fd, DRM_IOCTL_MODE_RMFB, &mut cid).is_ok());
+            fcc.fb_id = 0;
+            fcc.modifier[1] = 0;
+            report(b"kms_addfb2_ccs_aux_modifier_einval", io(fd, DRM_IOCTL_MODE_ADDFB2, &mut fcc) == Err(EINVAL));
+            fcc.modifier[1] = fcc.modifier[0];
+            fcc.pitches[1] = 128; // 2560 / 8 = 320 bytes do not fit
+            report(b"kms_addfb2_ccs_aux_pitch_small_einval", io(fd, DRM_IOCTL_MODE_ADDFB2, &mut fcc) == Err(EINVAL));
+            fcc.pitches[1] = 384;
+            fcc.offsets[1] = main_sz - 4096; // overlaps the main surface
+            report(b"kms_addfb2_ccs_aux_overlap_einval", io(fd, DRM_IOCTL_MODE_ADDFB2, &mut fcc) == Err(EINVAL));
+            fcc.offsets[1] = main_sz + 64; // not 4 KiB aligned
+            report(b"kms_addfb2_ccs_aux_unaligned_einval", io(fd, DRM_IOCTL_MODE_ADDFB2, &mut fcc) == Err(EINVAL));
+            fcc.offsets[1] = main_sz;
+            fcc.handles[1] = 0; // no aux plane
+            fcc.pitches[1] = 0;
+            report(b"kms_addfb2_ccs_no_aux_einval", io(fd, DRM_IOCTL_MODE_ADDFB2, &mut fcc) == Err(EINVAL));
+        }
         let _ = gem_close(fd, fbc);
         let mut id = fc.fb_id;
         report(b"kms_rmfb", added && io(fd, DRM_IOCTL_MODE_RMFB, &mut id).is_ok());
