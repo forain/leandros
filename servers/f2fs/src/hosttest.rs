@@ -71,6 +71,9 @@ impl BlockDevice for Disk {
         if let Some(v) = &*self.log.lock().unwrap() { self.flushes.lock().unwrap().push(v.len()); }
         Ok(())
     }
+    /// What was discarded reads as something else, and like a write it may or may not be on the disk before the next flush.
+    fn discard(&self, lba: u64, n: u32) -> core::result::Result<(), BlkErr> { self.write_sectors(lba, &vec![0xDD; n as usize * 4096]) }
+    fn discard_limits(&self) -> Option<drivers::blockdev::DiscardLimits> { Some(drivers::blockdev::DiscardLimits { granularity: 1, alignment: 0, max: 1024 }) }
     fn has_volatile_cache(&self) -> bool { true }
     fn removable(&self) -> bool { false }
     fn name_class(&self) -> &'static str { "vd" }

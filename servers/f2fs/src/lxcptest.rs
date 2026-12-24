@@ -214,19 +214,24 @@ fn for_linux(img: &[u8]) -> bool {
 }
 
 /// One history of a volume, and power cuts in the second half of it.
-struct Case<'a> { name: &'a str, start: &'a [u8], opts: &'a str, seed: u64, /** Cuts from the first write of the mount on. */ early: bool, full: bool, faults: bool, /** From the 50th step on nothing can move. */ no_room: bool }
+struct Case<'a> { name: &'a str, start: &'a [u8], opts: &'a str, seed: u64, /** Cuts from the first write of the mount on. */ early: bool, full: bool, faults: bool, /** From the 50th step on nothing can move. */ no_room: bool, /** The disk is told about free blocks. */ trim: bool }
+
+fn case<'a>(name: &'a str, start: &'a [u8], opts: &'a str, seed: u64) -> Case<'a> { Case { name, start, opts, seed, early: false, full: false, faults: false, no_room: false, trim: false } }
 
 pub(super) fn run() {
     let tmp = Tmp::new();
     let new = tmp.mkfs();
     let first = env("F2FS_SEED0", 1) as u64;
-    fn case<'a>(name: &'a str, start: &'a [u8], opts: &'a str, seed: u64) -> Case<'a> { Case { name, start, opts, seed, early: false, full: false, faults: false, no_room: false } }
     costs(&new);
+    for opts in ["lxcp", "nolxcp"] { reservation(&tmp, &new, opts); }
+    stale_mark(&new);
+    emptied_segment(&new);
+    controls(&tmp, &new);
     clean(&tmp, &new);
     broken_disk(&tmp, &new);
     many_files(&tmp, &new);
-    for opts in ["lxcp", "nolxcp"] { linux_room(&new, opts); }
-    for seed in 0..env("F2FS_FULL_SEEDS", 2) as u64 { always_room(&tmp, &new, first + seed); }
+    for opts in ["lxcp", "nolxcp"] { for reserve in [false, true] { linux_room(&new, opts, reserve); } }
+    for seed in 0..env("F2FS_FULL_SEEDS", 2) as u64 { apart(|| always_room(&tmp, &new, first + seed), "full many times"); }
     // Bitmaps over the place of the private area, and the SIT's in blocks of its own.
     let (big, mut payload) = (wide(&tmp), new.clone());
     for at in [0, 1] { w32(&mut payload, at * BLOCK_SIZE + 1024 + 1664, 1); }
@@ -239,6 +244,8 @@ pub(super) fn run() {
         cuts(&tmp, &case("new volume", &new, "lxcp", seed));
         cuts(&tmp, &Case { full: true, ..case("full volume", &new, "lxcp", seed) });
         cuts(&tmp, &Case { faults: true, ..case("failed checkpoints", &new, "lxcp", seed) });
+        cuts(&tmp, &Case { trim: true, ..case("discard", &new, "lxcp", seed) });
+        cuts(&tmp, &Case { trim: true, full: true, ..case("discard on a full volume", &new, "lxcp", seed) });
         cuts(&tmp, &Case { no_room: true, ..case("no room", &new, "lxcp", seed) });
         cuts(&tmp, &Case { no_room: true, faults: true, ..case("no room after a commit that may have failed", &new, "lxcp", seed) });
         // From the old form to the new one after a crash, and back.
@@ -252,6 +259,89 @@ pub(super) fn run() {
             for opts in ["lxcp", "nolxcp"] { cuts(&tmp, &Case { early: true, ..case("Linux before", &linux, opts, seed) }); }
         }
     }
+}
+
+/// With one rule switched off ([`Break`]) these tests must fail, and without that the same case passes.
+fn controls(tmp: &Tmp, new: &[u8]) {
+    use durable::lxcp::{Break, BREAK};
+    let random = |s| cuts(tmp, &case("new volume", new, "lxcp", s));
+    let failed = |s| cuts(tmp, &Case { faults: true, ..case("failed checkpoints", new, "lxcp", s) });
+    let unknown = |s| cuts(tmp, &Case { no_room: true, faults: true, ..case("no room after a commit that may have failed", new, "lxcp", s) });
+    let cases: [(Break, &dyn Fn(u64)); 13] = [
+        (Break::Node, &random), (Break::Dir, &random), (Break::Copy, &random), (Break::Orphans, &random), (Break::Commit, &random),
+        (Break::Seal, &failed), (Break::Unknown, &failed), (Break::Fallback, &unknown),
+        (Break::Room, &|s| always_room(tmp, new, s)), (Break::Limit, &|_| linux_room(new, "lxcp", false)),
+        (Break::Kind, &|_| emptied_segment(new)), (Break::Mark, &|_| stale_mark(new)), (Break::Fallocate, &|_| reservation(tmp, new, "nolxcp")),
+    ];
+    let fails = |b: Break, f: &dyn Fn(u64), seed: u64| { let f = std::panic::AssertUnwindSafe(f); in_child(move || {
+        let f = &f;
+        std::panic::set_hook(std::boxed::Box::new(|_| {}));
+        std::env::remove_var("F2FS_KEEP");
+        std::env::remove_var("F2FS_SAVE");
+        std::env::set_var("F2FS_CUTS", "24");
+        BREAK.store(b as u32, core::sync::atomic::Ordering::Relaxed);
+        f.0(seed);
+        0
+    }) != 0 };
+    for (b, f) in cases {
+        assert!((1..4).any(|seed| fails(b, f, seed)), "{b:?} is off, and no test notices it");
+        assert!(!fails(Break::None, f, 1), "the case for {b:?} fails with every rule on");
+    }
+}
+
+/// `fallocate` changes nodes and tables only: whatever part of the next checkpoint is on the disk, the last one is whole.
+fn reservation(tmp: &Tmp, new: &[u8], opts: &str) {
+    let (disk, f, _) = mount_opts(new.to_vec(), opts);
+    let i = mk(&f, f.root(), "log0", false);
+    let h = f.open(i, 2, &cx()).unwrap().0;
+    let b = text(0, 0, 4096);
+    // (the second one past the addresses in the inode, so there is a node more)
+    for at in [0, 1000 * 4096] { f.write_file(i, h, at, b.as_ptr(), b.len(), &cx()).unwrap(); }
+    f.sync_fs(true).unwrap();
+    let base = disk.image();
+    disk.record();
+    f.fallocate_fh(i, h, 0, 0, 1000 * 4096, &cx()).unwrap();
+    f.sync_fs(true).unwrap();
+    let (log, flushes) = disk.recorded();
+    for n in 0..=log.len() {
+        let (img, what) = (cut(&base, &log, &flushes, n, || true), format!("\"{opts}\", fallocate, {n} of {} writes", log.len()));
+        if opts == "lxcp" { sound(tmp, &img, &what); } else { tmp.fsck(&img, &what); }
+    }
+    f.release(i, h);
+}
+
+/// A segment emptied since the last checkpoint still is what that one says: no log of the other class begins in it.
+fn emptied_segment(new: &[u8]) {
+    let (_, f, port) = mount_opts(new.to_vec(), "lxcp");
+    let i = mk(&f, f.root(), "log0", false);
+    let h = f.open(i, 2, &cx()).unwrap().0;
+    let b = text(0, 0, 8 << 20);
+    f.write_file(i, h, 0, b.as_ptr(), b.len(), &cx()).unwrap();
+    f.release(i, h);
+    f.sync_fs(true).unwrap();
+    f.unlink(f.root(), b"log0", false, &cx()).unwrap();
+    let mut m = lock_vol(port).unwrap();
+    let segs = m.sb.seg_cnt_main;
+    let seg = (0..segs).find(|&s| {
+        let (blk, o) = crate::sit_entry_loc(&m, s);
+        let dev = m.dev;
+        r16(m.cache.read(dev, blk), o) & crate::SIT_VBLOCKS_MASK == 0 && crate::prot_any(&m, s)
+    }).expect("an emptied segment");
+    let others: Vec<u32> = (0..segs).filter(|&s| s != seg).collect();
+    let none = [(u32::MAX, 0); 6];
+    assert_eq!(crate::lx_ssr_head(&mut m, &none, 4, &others), None);
+}
+
+/// A tool that changes a checkpoint of ours keeps the bytes it does not know, and gives the block a new checksum: the mark does not count.
+fn stale_mark(new: &[u8]) {
+    let img = crashed(new, "lxcp", 1);
+    let sb = SbInfo::parse(img[..BLOCK_SIZE].try_into().unwrap()).unwrap();
+    let mut b: [u8; BLOCK_SIZE] = img[sb.cp_blkaddr as usize * BLOCK_SIZE..][..BLOCK_SIZE].try_into().unwrap();
+    assert!(durable::lxcp::mark(&b).is_some());
+    let ver = r64(&b, CP_VER) + 1;
+    w64(&mut b, CP_VER, ver);
+    durable::cp_seal(&mut b);
+    assert!(durable::lxcp::mark(&b).is_none());
 }
 
 /// The volume after a history that ends in the middle of its writes.
@@ -326,8 +416,8 @@ fn many_files(tmp: &Tmp, new: &[u8]) {
 }
 
 /// Appends with fsync only, from about the limit on that Linux has for a volume. It counts what it recovers after the checkpoint
-/// against `user_block_count`, and what has no room there is lost.
-fn linux_room(new: &[u8], opts: &str) {
+/// against `user_block_count`, and what has no room there is lost. `reserve`: blocks of fallocate instead of written ones.
+fn linux_room(new: &[u8], opts: &str, reserve: bool) {
     let (disk, f, port) = mount_opts(new.to_vec(), opts);
     let append = |i: Ino, id: u64, at: usize, n: usize, sync: bool| {
         let h = f.open(i, 2, &cx()).unwrap().0;
@@ -342,19 +432,25 @@ fn linux_room(new: &[u8], opts: &str) {
     let log = mk(&f, f.root(), "log0", false);
     f.sync_fs(true).unwrap();
     for k in 0..20 {
-        append(log, 0, k * 70 * BLOCK_SIZE, 70 * BLOCK_SIZE, true);
+        if reserve {
+            let h = f.open(log, 2, &cx()).unwrap().0;
+            f.fallocate_fh(log, h, 0, (k * 70 * BLOCK_SIZE) as u64, (70 * BLOCK_SIZE) as u64, &cx()).unwrap();
+            f.fsync(log, h, false).unwrap();
+            f.release(log, h);
+        } else { append(log, 0, k * 70 * BLOCK_SIZE, 70 * BLOCK_SIZE, true); }
         let img = disk.image();
-        save(&img, &format!("room-{opts}-{}", k + 1));
+        save(&img, &format!("{}-{opts}-{}", if reserve { "reserved" } else { "room" }, k + 1));
         AS_LINUX.store(true, core::sync::atomic::Ordering::Relaxed);
         let r = in_child(|| {
             let (_, f, port) = mount_opts(img.clone(), "nolxcp");
-            let (has, user) = { let m = lock_vol(port).unwrap(); (m.valid_blocks, user_blocks(&img)) };
+            let (has, user) = { let m = lock_vol(port).unwrap(); (m.valid_blocks + m.reserved_blocks, user_blocks(&img)) };
             if has > user { std::eprintln!("fsync {k}: {has} blocks after the recovery, but Linux may use {user}"); return 6; }
-            if log_size(&f, 0) != Ok((k + 1) * 70 * BLOCK_SIZE) { return 7; }
+            let size = if reserve { Ok(f.getattr(lk(&f, f.root(), "log0").unwrap()).unwrap().size as usize) } else { log_size(&f, 0) };
+            if size != Ok((k + 1) * 70 * BLOCK_SIZE) { return 7; }
             0
         });
         AS_LINUX.store(false, core::sync::atomic::Ordering::Relaxed);
-        assert_eq!(r, 0, "\"{opts}\", fsync {k}");
+        assert_eq!(r, 0, "\"{opts}\", fallocate: {reserve}, fsync {k}");
     }
 }
 
@@ -498,7 +594,15 @@ fn costs(new: &[u8]) {
     }
 }
 
-fn cuts(tmp: &Tmp, c: &Case) {
+fn cuts(tmp: &Tmp, c: &Case) { apart(|| cut_all(tmp, c), c.name) }
+
+/// In a process of its own: a RAM disk stays in memory until the process ends.
+fn apart(f: impl Fn(), what: &str) {
+    let f = std::panic::AssertUnwindSafe(f);
+    assert_eq!(in_child(move || { let f = &f; f.0(); 0 }), 0, "{what} failed, see above");
+}
+
+fn cut_all(tmp: &Tmp, c: &Case) {
     let (seed, relaxed) = (c.seed, core::sync::atomic::Ordering::Relaxed);
     let (disk, f, port) = {
         let d = Disk::new(c.start.to_vec());
@@ -527,6 +631,9 @@ fn cuts(tmp: &Tmp, c: &Case) {
     }
     if !c.early { for _ in 0..150 { w.step(&f, disk); } }
     if c.faults && !c.no_room { durable::test_faults(dev, true, 3); }
+    // FITRIM, and the `discard` option without its thread. What was discarded reads as something else (`Disk::discard`).
+    let mut trimmed = 0;
+    if c.trim { lock_vol(port).unwrap().trim_queue = crate::trim_scan::Queue::new(4096); }
     let mut window = 0..0;
     let base = if c.early { c.start.to_vec() } else { disk.image() };
     for p in &mut w.promises { p.at = 0; }
@@ -547,7 +654,15 @@ fn cuts(tmp: &Tmp, c: &Case) {
         } else if c.faults && k % 20 == 19 { durable::test_faults(dev, true, 1 + k as u64 / 20 % 3); }
         if c.no_room && k == 50 { durable::lxcp::NO_ROOM.store(true, relaxed); }
         w.step_with(&f, disk, c.faults);
+        if c.trim {
+            assert!(crate::trim::online(port));
+            if k % 12 == 5 {
+                let (lock, end) = { let m = lock_vol(port).unwrap(); (m.trim_lock.clone(), m.sb.main_blkaddr as u64 + m.sb.seg_cnt_main as u64 * m.sb.blocks_per_seg as u64) };
+                trimmed += crate::trim::trim_volume(port, dev, &lock, (0, end), 1).unwrap();
+            }
+        }
     }
+    assert_eq!(trimmed > 0, c.trim);
     durable::lxcp::NO_ROOM.store(false, relaxed);
     durable::test_faults(dev, false, 0);
     assert_eq!(lock_vol(port).unwrap().dur.lx.is_some(), c.opts == "lxcp" && !c.no_room, "{}", c.name);
@@ -566,6 +681,7 @@ fn cuts(tmp: &Tmp, c: &Case) {
         let linux = for_linux(&img);
         save(&img, &format!("{}-{}-{seed}-{k}{}", c.name, c.opts, if linux { "" } else { "-old" }));
         assert!(linux || c.early || c.no_room, "{what}: not in Linux's form");
+        lxcp_mark(&img, &SbInfo::parse(img[..BLOCK_SIZE].try_into().unwrap()).unwrap());
         if linux && std::env::var("F2FS_WHY").is_ok() && linux_fsck(tmp, &img).is_some_and(|b| !b.is_empty()) { why(tmp, &base, &log, &flushes, n); }
         check(c, tmp, &img, &what);
         let back = k % 4 == 3;
@@ -605,5 +721,8 @@ fn check(c: &Case, tmp: &Tmp, img: &[u8], what: &str) {
 fn lxcp_mark(img: &[u8], sb: &SbInfo) -> bool {
     let at = |k: u32| -> [u8; BLOCK_SIZE] { img[(sb.cp_blkaddr + k * (sb.seg_cnt_ckpt / 2 * sb.blocks_per_seg)) as usize * BLOCK_SIZE..][..BLOCK_SIZE].try_into().unwrap() };
     let (a, b) = (at(0), at(1));
-    durable::lxcp::mark(if r64(&a, CP_VER) > r64(&b, CP_VER) { &a } else { &b }).is_some()
+    let has = [&a, &b].map(|b| durable::lxcp::mark(b).is_some());
+    // Linux tells the fsync chains of two checkpoints apart by this, too.
+    assert!(has != [true; 2] || r32(&a, BLOCK_SIZE - 4) != r32(&b, BLOCK_SIZE - 4), "two checkpoints with the same checksum");
+    has[(r64(&a, CP_VER) <= r64(&b, CP_VER)) as usize]
 }

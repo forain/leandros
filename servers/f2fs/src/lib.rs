@@ -5364,7 +5364,7 @@ fn lx_ssr_head(ms: &mut MountState, logs: &LinuxLogs, t: usize, avoid: &[u32]) -
                 0 => (v >> 10) as usize == t,
                 1 => sit_is_node(v) == node,
                 // (its summary block says which class it is of, and with `lxcp` that is not in a journal)
-                _ => v & SIT_VBLOCKS_MASK == 0 && !(ms.dur.lx.is_some() && prot_any(ms, seg)),
+                _ => v & SIT_VBLOCKS_MASK == 0 && !(ms.dur.lx.is_some() && !lxcp::broken(lxcp::Break::Kind) && prot_any(ms, seg)),
             };
             if !ok { continue; }
             let blk = ms.cache.read(ms.dev, blkno);
@@ -8533,6 +8533,8 @@ fn handle_fallocate(ms: &mut MountState, file_id: u64, mode: u64, offset: u64, l
         let mut new_size = new_size;
         for idx in offset / bs..=(end - 1) / bs {
             // (no `wctx`: only nodes and tables change here, which must not count as file data)
+            #[cfg(test)]
+            if lxcp::broken(lxcp::Break::Fallocate) { ms.cache.wctx = ino; }
             let phys = slot_for_write(ms, &mut iblk, ino, iblkaddr, idx, true);
             if phys == 0 {
                 ok = false;

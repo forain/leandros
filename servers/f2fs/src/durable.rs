@@ -1725,7 +1725,7 @@ fn lx_viol(ms: &mut MountState, id: &str) {
 fn lx_build_chain(ms: &mut MountState, ino: u32, dentry: bool, ia: u32, pino: u32,
                   node_idx: &[(usize, u32)]) -> Option<(Vec<u8>, u64, u32)> {
     use crate::lxchain::*;
-    if !ms.dur.lx_open || ms.dur.allocs > ms.dur.lx_limit { return None; }
+    if !ms.dur.lx_open || (ms.dur.allocs > ms.dur.lx_limit && !lxcp::broken(lxcp::Break::Limit)) { return None; }
     if ms.dur.lx_freed_pending.contains(&ino) || ms.dur.lx_freed_inflight.contains(&ino) { return None; }
     if dentry {
         if !is_fresh(ms, ia as u64) { return None; }

@@ -67,7 +67,7 @@ impl LxCp {
     /// Where the next checkpoint puts what is cached as `blk`.
     fn place(&mut self, blk: u64) -> u64 {
         let Some(t) = self.geo.tab(blk) else { return blk };
-        let one = !self.base.get(t);
+        let one = self.base.get(t) == broken(Break::Copy);
         self.next.set(t, one);
         self.geo.copy(blk, one)
     }
@@ -93,7 +93,7 @@ fn set_mark(b: &mut [u8; BLOCK_SIZE], magic: u32) {
 /// Does commit block `b` have the mark? Then whether its count of reserved blocks can be trusted.
 pub(crate) fn mark(b: &[u8; BLOCK_SIZE]) -> Option<bool> {
     let m = r32(b, MARK);
-    if (m != MAGIC && m != MAGIC_RESV) || cp_is_legacy(b) || linux_crc(&b[..MARK + 4]).swap_bytes() != r32(b, MARK + 4) { return None; }
+    if (m != MAGIC && m != MAGIC_RESV) || cp_is_legacy(b) || (linux_crc(&b[..MARK + 4]).swap_bytes() != r32(b, MARK + 4) && !broken(Break::Mark)) { return None; }
     Some(m == MAGIC)
 }
 
@@ -161,6 +161,48 @@ fn move_blocks(ms: &mut MountState, with_wb: bool) -> bool {
     !crate::io_err(ms.dev)
 }
 
+/// One rule that a host test switches off, to see that the tests notice (`lxcptest::controls`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(u32)]
+pub(crate) enum Break {
+    #[cfg_attr(not(test), allow(dead_code))]
+    None,
+    /// Changed nodes stay where they are.
+    Node,
+    /// Changed directory blocks stay where they are.
+    Dir,
+    /// A table block goes to the copy that the last checkpoint uses.
+    Copy,
+    /// File data goes in place over blocks of the last fsync record, without a seal.
+    Seal,
+    /// A commit that may have failed is not cleared.
+    Unknown,
+    /// Nor is it before the old form begins.
+    Fallback,
+    /// The commit block does not say that there are orphans.
+    Orphans,
+    /// No flush before the last block of the pack.
+    Commit,
+    /// Requests take every free block.
+    Room,
+    /// An fsync asks for no room in the limit that Linux has.
+    Limit,
+    /// A log head goes into a segment that the last checkpoint uses for the other class.
+    Kind,
+    /// The mark counts without its checksum.
+    Mark,
+    /// `fallocate` marks nodes and tables as file data.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Fallocate,
+}
+#[cfg(test)]
+pub(crate) static BREAK: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+#[cfg(test)]
+pub(crate) fn broken(b: Break) -> bool { BREAK.load(atomic::Ordering::Relaxed) == b as u32 }
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) const fn broken(_: Break) -> bool { false }
+
 /// Every changed block has a place for the next checkpoint. False: this mount writes the old form (now). `Err`: a block could not be read.
 pub(super) fn ready(ms: &mut MountState, with_wb: bool) -> Result<bool, ()> {
     if ms.dur.lx.is_none() { return Ok(false); }
@@ -175,7 +217,7 @@ pub(super) fn ready(ms: &mut MountState, with_wb: bool) -> Result<bool, ()> {
     // moved by now is as good as before.
     // One that was tried since may be on the disk, and does use it: that one goes first.
     let tried = (ms.sb.cp_blkaddr + (1 - ms.dur.durable_pack) as u32 * pack_blocks(ms)) as u64;
-    if ms.dur.commit_unknown && !ms.dur.lx.as_ref().is_some_and(|x| clear_pack(ms.dev, tried, x.end)) { return Err(()); }
+    if ms.dur.commit_unknown && !broken(Break::Fallback) && !ms.dur.lx.as_ref().is_some_and(|x| clear_pack(ms.dev, tried, x.end)) { return Err(()); }
     if !crate::tables_to_copy0(ms.dev) { return Err(()); }
     dbg_str("[F2FS] "); dbg_str(virtio_blk::dev_path(ms.dev));
     dbg_str(": no room left for checkpoints in Linux's form; until the next mount they have the old one (lxcp off)\n");
@@ -197,6 +239,7 @@ fn stays(blk: u32) -> bool {
 }
 
 fn move_node(ms: &mut MountState, i: usize) -> bool {
+    if broken(Break::Node) { return true; }
     let old = ms.cache.meta[i].blk_no as u32;
     let nid = footer_nid(ms.cache.data(i));
     if nid == 0 || nat_lookup(ms, nid) != old { return stays(old); }
@@ -209,6 +252,7 @@ fn move_node(ms: &mut MountState, i: usize) -> bool {
 }
 
 fn move_dir(ms: &mut MountState, i: usize) -> bool {
+    if broken(Break::Dir) { return true; }
     let old = ms.cache.meta[i].blk_no as u32;
     let Some((nid, ofs)) = crate::ssa_get(ms, old) else { return stays(old) };
     let na = nat_lookup(ms, nid) as u64;
@@ -279,7 +323,7 @@ pub(super) fn count_room(ms: &mut MountState) -> u32 {
 
 /// May a request take a block for `node` or for data? (`want`: for a checkpoint always.)
 pub(crate) fn may_take(ms: &mut MountState, node: bool, want: crate::Want) -> bool {
-    if ms.dur.lx.is_none() || want == crate::Want::Moved || ms.dur.room[node as usize] > KEEP { return true; }
+    if ms.dur.lx.is_none() || want == crate::Want::Moved || broken(Break::Room) || ms.dur.room[node as usize] > KEEP { return true; }
     ms.dur.ext_free >= FEW && !(node && promised(ms))
 }
 
@@ -314,7 +358,7 @@ fn layout(ms: &mut MountState, umount: bool) -> Layout {
 fn head(ms: &mut MountState, l: &Layout, pack: u8, logs: &crate::LinuxLogs) -> (u64, [u8; BLOCK_SIZE]) {
     let (at, mut b) = build_cp_block(ms, l.umount, pack, logs);
     b[crate::CP_OWN_VER..].fill(0);
-    if l.orphans > 0 { ms.cp.flags |= crate::CP_ORPHAN_PRESENT; }
+    if l.orphans > 0 && !broken(Break::Orphans) { ms.cp.flags |= crate::CP_ORPHAN_PRESENT; }
     w32(&mut b, crate::CP_CKPT_FLAGS, ms.cp.flags);
     w32(&mut b, crate::CP_PACK_TOTAL, l.total);
     w32(&mut b, crate::CP_START_SUM, 1 + ms.sb.cp_payload + l.oblks);
@@ -431,7 +475,7 @@ pub(super) fn prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Resul
         let m = ms.cache.meta[i];
         if !(m.dirty || (with_wb && m.wb)) || cp.contains(&m.blk_no) { continue; }
         if m.blk_no >= main && !sit_valid(ms, m.blk_no) { dead.push(i as u32); continue; }
-        unsealed |= is_unsealed(ms, m.blk_no);
+        unsealed |= is_unsealed(ms, m.blk_no) && !broken(Break::Seal);
         put.push((ms.dur.lx.as_mut().map_or(m.blk_no, |x| x.place(m.blk_no)), i as u32));
     }
     put.sort_unstable();
@@ -497,7 +541,7 @@ fn clear_pack(dev: usize, at: u64, end: u64) -> bool {
 }
 
 /// The last block of the try before this one, if that may have been committed.
-fn tried_end(ms: &MountState) -> Option<u64> { ms.dur.lx.as_ref().filter(|_| ms.dur.commit_unknown).map(|x| x.end) }
+fn tried_end(ms: &MountState) -> Option<u64> { ms.dur.lx.as_ref().filter(|_| ms.dur.commit_unknown && !broken(Break::Unknown)).map(|x| x.end) }
 
 /// The commit of the pack with the commit block at `at` was sent, and what became of it is not known.
 pub(super) fn unknown(ms: &mut MountState, at: u64, blocks: u64) { if let Some(x) = ms.dur.lx.as_mut() { x.end = at + blocks - 1; } }
@@ -532,7 +576,8 @@ pub(super) fn write(job: &CpJob, p: &Pack, port: u32) -> CpIo {
     if !ok { return bad(io); }
     io.commit_sent = true;
     // Durable by itself: nothing follows that another flush would have to cover.
-    let ok = dw_commit(dev, job.cp_blkno + (p.blocks.len() / BLOCK_SIZE) as u64, &job.cp_buf);
+    let end = job.cp_blkno + (p.blocks.len() / BLOCK_SIZE) as u64;
+    let ok = if broken(Break::Commit) { dw(dev, end, &job.cp_buf) } else { dw_commit(dev, end, &job.cp_buf) };
     io.flush_ns = sched::monotonic_ns().saturating_sub(tf);
     if !ok || cpunk_hit(dev) { return bad(io); }
     committed_lx_set(port, job.ver, &job.cp_buf, false);
@@ -560,7 +605,7 @@ pub(super) fn emergency(ms: &mut MountState, umount: bool) -> bool {
             if !crate::io_err(dev) { ms.cache.set_flags(i, false, false); }
             continue;
         }
-        unsealed |= is_unsealed(ms, m.blk_no);
+        unsealed |= is_unsealed(ms, m.blk_no) && !broken(Break::Seal);
         if let Some(x) = ms.dur.lx.as_mut() { x.place(m.blk_no); }
     }
     if crate::io_err(dev) { return false; }
