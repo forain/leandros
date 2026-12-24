@@ -3811,7 +3811,7 @@ pub(crate) fn anon_dev_free(dev: u64) { reg().anon_free(dev) }
 
 /// `st_dev` of the mount served on `port` (`VFS_ANON_DEV` if none).
 pub fn mount_dev_by_port(port: u32) -> u64 {
-    reg().by_port(port).map_or(VFS_ANON_DEV, |r| r.dev)
+    reg().dev_of_port(port).unwrap_or(VFS_ANON_DEV)
 }
 
 /// Mount id of the mount whose `st_dev` is `dev` (statx `stx_mnt_id`, mountinfo's first field).
@@ -4931,20 +4931,35 @@ pub fn set_mount_way(port: u32, way: u32) {
 }
 
 /// Unregister the filesystem served on `port` and mounted at `prefix` (e.g. "/mnt"): another one may have been mounted there meanwhile.
-pub fn unregister_mount(prefix: &str, port: u32) -> bool { unregister_mount_impl(prefix, port, true) }
+pub fn unregister_mount(prefix: &str, port: u32) -> bool { unregister_mount_impl(prefix, port, true, false) }
+
+/// The same for a lazy unmount (MNT_DETACH) of a mount in use, which serves its open files and directories on: paths below those lead
+/// to it by its own door, until [`close_doors`].
+pub fn unregister_mount_held(prefix: &str, port: u32) -> bool {
+    COVERS.store(true, atomic::Ordering::Release);
+    unregister_mount_impl(prefix, port, true, true)
+}
+/// The server on `port` is about to end, after a lazy unmount: nothing leads to it any more.
+pub fn close_doors(port: u32) { for d in doors_of(port) { close_door(&d); } }
 
 /// Like `unregister_mount`, but leaves the fast-path table alone: the lazily unmounted (MNT_DETACH) mount's open files
 /// and mappings keep their fast path (no window where a close is dropped) until its final teardown detaches it.
 pub fn unregister_mount_keep_fast(prefix: &str, port: u32) -> bool {
     // The paths of its open files lead elsewhere from here on.
     COVERS.store(true, atomic::Ordering::Release);
-    unregister_mount_impl(prefix, port, false)
+    unregister_mount_impl(prefix, port, false, true)
 }
 
-fn unregister_mount_impl(prefix: &str, port: u32, detach_fast: bool) -> bool {
+fn unregister_mount_impl(prefix: &str, port: u32, detach_fast: bool, held: bool) -> bool {
     if detach_fast { fscore::fast::detach(port); }
+    // (Only while the mount is in the table can a door to it be made. Without memory for one its directories lead nowhere.)
+    if held { let _ = own_door(port); }
     // First out of the routing table, and by one caller only.
-    if !reg().remove(prefix.as_bytes(), port) { return false; }
+    if !reg().remove(prefix.as_bytes(), port) {
+        // The end of a mount that was unmounted lazily.
+        if !held && reg().by_port(port).is_none() { close_doors(port); }
+        return false;
+    }
     let mut m = MOUNTS.lock();
     if let Some(slot) = m.iter_mut().find(|e| e.in_use && e.port == port && e.prefix == prefix) { *slot = MountEntry::empty(); }
     fuse_pc_clear();
@@ -4952,7 +4967,7 @@ fn unregister_mount_impl(prefix: &str, port: u32, detach_fast: bool) -> bool {
     recount_tmp_nested(&*m);
     if own_flags() & 3 != 0 { own_flags_recount(&m); }
     drop(m);
-    if detach_fast { for d in doors_of(port) { close_door(&d); } }
+    if detach_fast { for d in doors_of(port) { if !held || !is_own_door(&d) { close_door(&d); } } }
     true
 }
 
@@ -5062,7 +5077,7 @@ pub fn door_root(p: &[u8]) -> Option<&[u8]> {
 }
 /// The path of an open file of the volume on `port`, recorded as `p`: by the volume's own door when `p` leads to another mount now.
 pub fn uncovered(port: u32, p: Vec<u8>) -> Vec<u8> {
-    if !covers() || reg().route(&p).is_none_or(|r| r.port == port) { return p; }
+    if !covers() || reg().route(&p).is_some_and(|r| r.port == port) { return p; }
     let Some(sv) = fscore::serve::get(port) else { return p };
     match own_door(port) { Some(d) => sv.by_way(&d, &p), None => p }
 }
