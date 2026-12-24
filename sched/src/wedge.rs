@@ -164,6 +164,49 @@ pub fn irq_trail(c: usize, id: u32, elr: u64) {
     LAST_MS[c].store(now_ms().max(1), Relaxed);
 }
 
+// ── late timer ticks ────────────────────────────────────────────────────────
+
+/// A tick this long after the one before it is kept (the period is 10 ms).
+pub const LATE_TICK_MS: u64 = 50;
+const LATE_N: usize = 8;
+/// When this CPU took its last tick (0 = none yet), and its stolen time then. Only the CPU itself writes them.
+static TICK_NS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static TICK_STOLEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// The newest late ticks: number (written last), cpu, gap ms, at ms, pid, idle, interrupted PC, stolen ms.
+static LATE: [[AtomicU64; 8]; LATE_N] = [const { [const { AtomicU64::new(0) }; 8] }; LATE_N];
+static LATE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// At every timer tick, on the CPU itself with IRQs masked: the milliseconds since its last tick, when that is
+/// [`LATE_TICK_MS`] or more. Tells a late wakeup apart afterwards: a CPU that ticked in time was neither paused by the host nor
+/// running with interrupts masked, so the wakeup itself was late. `stolen_ns`: 0 where the host does not say.
+pub fn tick_note(cpu: usize, now_ns: u64, pid: u32, idle: bool, stolen_ns: u64) -> Option<(u64, u64, u64)> {
+    let c = cpu.min(MAX_CPUS - 1);
+    let last = TICK_NS[c].load(Relaxed);
+    let stolen0 = TICK_STOLEN[c].load(Relaxed);
+    TICK_NS[c].store(now_ns, Relaxed);
+    TICK_STOLEN[c].store(stolen_ns, Relaxed);
+    let gap = now_ns.saturating_sub(last) / 1_000_000;
+    if last == 0 || gap < LATE_TICK_MS { return None; }
+    let stolen = stolen_ns.saturating_sub(stolen0) / 1_000_000;
+    let pc = LAST_ELR[c].load(Relaxed);
+    let n = LATE_SEQ.fetch_add(1, Relaxed) + 1;
+    let e = &LATE[(n - 1) as usize % LATE_N];
+    e[0].store(0, Release);
+    for (i, v) in [c as u64, gap, now_ns / 1_000_000, pid as u64, idle as u64, pc, stolen].into_iter().enumerate() { e[i + 1].store(v, Release); }
+    e[0].store(n, Release);
+    Some((gap, pc, stolen))
+}
+
+/// The late ticks that are kept, oldest first: number, cpu, gap ms, at ms, pid, idle, interrupted PC, stolen ms.
+pub fn for_each_late_tick(mut f: impl FnMut([u64; 8])) {
+    let n = LATE_SEQ.load(Acquire);
+    for k in n.saturating_sub(LATE_N as u64) + 1..=n {
+        let e = &LATE[(k - 1) as usize % LATE_N];
+        let v: [u64; 8] = core::array::from_fn(|i| e[i].load(Acquire));
+        if v[0] == k && e[0].load(Acquire) == k { f(v); }
+    }
+}
+
 fn storm_step(c: usize, id: u32, now: u64, per_s: u64) -> bool {
     if RUN_ID[c].load(Relaxed) != id {
         RUN_ID[c].store(id, Relaxed);
@@ -378,6 +421,24 @@ pub static SPIN_REPORTS: AtomicU32 = AtomicU32::new(0);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_tick_is_kept_with_what_the_cpu_did() {
+        const MS: u64 = 1_000_000;
+        let kept = || { let mut v = std::vec::Vec::new(); for_each_late_tick(|e| v.push(e)); v };
+        assert_eq!(tick_note(5, 1000 * MS, 7, false, 0), None, "the first tick has none before it");
+        assert_eq!(tick_note(5, 1010 * MS, 7, false, 0), None);
+        assert_eq!(tick_note(5, 1059 * MS, 7, false, 0), None);
+        assert!(kept().is_empty());
+        irq_trail(5, 27, 0xabc);
+        assert_eq!(tick_note(5, 1456 * MS, 9, true, 300 * MS), Some((397, 0xabc, 300)));
+        assert_eq!(tick_note(5, 1466 * MS, 9, true, 300 * MS), None, "the gap counts from the late tick on");
+        assert_eq!(kept(), [[1, 5, 397, 1456, 9, 1, 0xabc, 300]]);
+        // Another CPU has its own last tick; the oldest entries make room.
+        for i in 0..10 { tick_note(6, (100 + i * 100) * MS, 1, false, 0); }
+        let v = kept();
+        assert_eq!((v.len(), v[0][0], v[7][0], v[7][3]), (8, 3, 10, 1000));
+    }
 
     #[test]
     fn storm_needs_back_to_back_within_a_second() {
