@@ -4695,11 +4695,70 @@ fn cp_check(dev: usize, sb: &SbInfo, base: u64, b: &mut [u8; BLOCK_SIZE]) -> Res
     Ok(true)
 }
 
-/// Where in its pack the summary block with the NAT journal of a Linux checkpoint is (`linux_import` has the layout).
-fn linux_nat_sum(cp: &[u8; BLOCK_SIZE]) -> Option<u64> {
-    let flags = r32(cp, CP_CKPT_FLAGS);
-    if flags & CP_COMPACT_SUM != 0 { return Some(r32(cp, CP_START_SUM) as u64); }
-    (r32(cp, CP_PACK_TOTAL) as u64).checked_sub(if flags & CP_UMOUNT_FLAG != 0 { 7 } else { 4 })
+const SUM_JSZ: usize = 507;       // SUM_JOURNAL_SIZE
+const SUM_JOFF: usize = 3584;     // ENTRIES_IN_SUM * SUMMARY_SIZE
+const NAT_J_MAX: usize = (SUM_JSZ - 2) / (4 + NAT_ENTRY_SIZE);
+const SIT_J_MAX: usize = (SUM_JSZ - 2) / (4 + SIT_ENTRY_SIZE);
+
+/// Where the journals and summaries are in the pack of a Linux checkpoint, counted from its commit block. Without the journals
+/// the newest addresses of some files are missing and nothing else tells, so a pack that does not fit is an error, never a guess.
+///
+/// Compacted (`CP_COMPACT_SUM`): NAT journal, SIT journal and data entries follow each other from `cp_pack_start_sum`. Otherwise a
+/// block per log, counted from the pack's end; the NAT journal is in the hot data block, the SIT journal in the cold data one. The
+/// three node blocks come last, and only an unmount or a volume mounted with `fastboot` writes them (`__exist_node_summaries`).
+struct LinuxPack {
+    compact: bool,
+    /// The first block of the data summaries.
+    data: u64,
+    /// The first of the three node summaries.
+    nodes: Option<u64>,
+    /// The six logs, data first: segment and next block.
+    logs: [(u32, usize); 6],
+}
+
+impl LinuxPack {
+    fn of(sb: &SbInfo, cp: &[u8; BLOCK_SIZE]) -> Result<LinuxPack, &'static str> {
+        let (flags, bps) = (r32(cp, CP_CKPT_FLAGS), sb.blocks_per_seg as usize);
+        let bits = |segs: u32| (segs / 2 * sb.blocks_per_seg / 8) as usize;
+        if r32(cp, CP_SIT_BM_SIZE) as usize != bits(sb.seg_cnt_sit) || r32(cp, CP_NAT_BM_SIZE) as usize != bits(sb.seg_cnt_nat) {
+            return Err("the size of its version bitmaps");
+        }
+        let mut logs = [(0, 0); 6];
+        for (t, l) in logs.iter_mut().enumerate() {
+            let (so, bo) = if t < 3 { (CP_CUR_DATA_SEGNO + 4 * t, CP_CUR_DATA_BLKOFF + 2 * t) }
+                           else     { (CP_CUR_NODE_SEGNO + 4 * (t - 3), CP_CUR_NODE_BLKOFF + 2 * (t - 3)) };
+            *l = (r32(cp, so), r16(cp, bo) as usize);
+            if l.0 >= sb.seg_cnt_main || l.1 > bps { return Err("the place of a log"); }
+        }
+        let compact = flags & CP_COMPACT_SUM != 0;
+        let nodes = if flags & (CP_UMOUNT_FLAG | cpflags::CP_FASTBOOT_FLAG) != 0 { 3 } else { 0 };
+        let blocks = if compact {
+            let ents: usize = (0..3).map(|t| Self::packed(cp, &logs, t, bps)).sum();
+            // Entries until the footer: in the first block behind the two journals, in the next ones from the start.
+            1 + ents.saturating_sub((SSA_FOOTER - 2 * SUM_JSZ) / SSA_ENTRY).div_ceil(SSA_FOOTER / SSA_ENTRY) as u64
+        } else { 3 };
+        let (total, start) = (r32(cp, CP_PACK_TOTAL) as u64, r32(cp, CP_START_SUM) as u64);
+        // Between the commit block with its payload and the copy of the commit block at the end.
+        let data = if compact { start } else { total.saturating_sub(1 + nodes + blocks) };
+        if total > (sb.seg_cnt_ckpt / 2 * sb.blocks_per_seg) as u64 || data < 1 + sb.cp_payload as u64 || data + blocks + nodes + 1 > total {
+            return Err("the place of its summaries");
+        }
+        Ok(LinuxPack { compact, data, nodes: (nodes != 0).then(|| total - 4), logs })
+    }
+
+    /// Entries of data log `t` in compacted summaries: of a log in a reused segment all are there, of another one those before its
+    /// next block (Linux read_compacted_summaries). Counted wrong, every log after it gets the entries of others.
+    fn packed(cp: &[u8; BLOCK_SIZE], logs: &[(u32, usize); 6], t: usize, bps: usize) -> usize {
+        if cp[CP_ALLOC_TYPE + t] == CP_ALLOC_SSR { bps } else { logs[t].1 }
+    }
+
+    /// The NAT journal in block `sum` (which is at `data`), when it is one.
+    fn nat_journal<'a>(&self, sb: &SbInfo, sum: &'a [u8]) -> Option<&'a [u8]> {
+        let j = &sum[if self.compact { 0 } else { SUM_JOFF }..][..SUM_JSZ];
+        let n = r16(j, 0) as usize;
+        let nids = sb.seg_cnt_nat as u64 / 2 * sb.blocks_per_seg as u64 * NAT_ENTRY_PER_BLK as u64;
+        (n <= NAT_J_MAX && (0..n).all(|k| (r32(j, 2 + k * (4 + NAT_ENTRY_SIZE)) as u64) < nids)).then_some(j)
+    }
 }
 
 /// `nat_sum`: a block the mount has read already, and its address; not read again, as that may fail now.
@@ -4718,6 +4777,10 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
     // cp_payload > 0: the NAT bitmap stays in the commit block, the SIT bitmap
     // moves to the payload blocks after it (Linux `__bitmap_ptr`).
     let payload = sb.cp_payload as usize;
+    let pack = match LinuxPack::of(sb, cp) {
+        Ok(p) => p,
+        Err(_) => bail!("pack-layout"),
+    };
     if cpflags::cp_large_nat_bitmap(flags) || sb.seg_cnt_nat < 2 { bail!("bitmap-layout"); }
     if payload > 0 {
         if CP_VER_BITMAP + nat_sz > durable::CP_CRC_OFF || sit_sz > payload * BLOCK_SIZE { bail!("bitmap-layout"); }
@@ -4768,37 +4831,28 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
         }
         n += 1;
     }
-    // Journals: compacted (NAT journal, SIT journal, data entries, from
-    // start_sum) or normal (NAT in the hot data summary, SIT in the cold
-    // one; Linux sum_blk_addr = cp + total - (base + 1) + type, base 6 on
-    // an unmount checkpoint, else 3).
-    const JSZ: usize = 507;           // SUM_JOURNAL_SIZE
-    const SUM_JOFF: usize = 3584;     // ENTRIES_IN_SUM * SUMMARY_SIZE
-    let total = r32(cp, CP_PACK_TOTAL) as u64;
     // (the mount read the NAT journal before, see `linux_nat_sum`: without it nothing tells which files it moved)
     let sum_read = |a: u64, b: &mut [u8; BLOCK_SIZE]| match nat_sum {
         Some((at, sum)) if *at == a => { b.copy_from_slice(sum); true }
         _ => mount_read(dev, a, b),
     };
-    let mut nat_j = [0u8; JSZ];
-    let mut sit_j = [0u8; JSZ];
-    if flags & CP_COMPACT_SUM != 0 {
-        if !sum_read(cp_addr + r32(cp, CP_START_SUM) as u64, &mut blk) { io!("compact-read"); }
-        nat_j.copy_from_slice(&blk[..JSZ]);
-        sit_j.copy_from_slice(&blk[JSZ..2 * JSZ]);
+    let mut nat_j = [0u8; SUM_JSZ];
+    let mut sit_j = [0u8; SUM_JSZ];
+    if !sum_read(cp_addr + pack.data, &mut blk) { io!("nat-journal-read"); }
+    let Some(j) = pack.nat_journal(sb, &blk[..]) else { bail!("nat-journal") };
+    nat_j.copy_from_slice(j);
+    if pack.compact {
+        sit_j.copy_from_slice(&blk[SUM_JSZ..2 * SUM_JSZ]);
     } else {
-        let base = if flags & CP_UMOUNT_FLAG != 0 { 7 } else { 4 };
-        if total < base { bail!("short-pack"); } // umount pack: cp + 6 sums + cp copy = 8; sums start at total - 7
-        if !sum_read(cp_addr + total - base, &mut blk) { io!("hot-sum-read"); }
-        nat_j.copy_from_slice(&blk[SUM_JOFF..SUM_JOFF + JSZ]);
-        if !mount_read(dev, cp_addr + total - base + 2, &mut blk) { miss!("cold-sum-read"); blk.fill(0); }
-        sit_j.copy_from_slice(&blk[SUM_JOFF..SUM_JOFF + JSZ]);
+        if !mount_read(dev, cp_addr + pack.data + 2, &mut blk) { miss!("cold-sum-read"); blk.fill(0); }
+        sit_j.copy_from_slice(&blk[SUM_JOFF..SUM_JOFF + SUM_JSZ]);
     }
-    let n_nats = (r16(&nat_j, 0) as usize).min((JSZ - 2) / 13);
+    let mut n_sits = r16(&sit_j, 0) as usize;
+    if n_sits > SIT_J_MAX || (0..n_sits).any(|k| r32(&sit_j, 2 + k * (4 + SIT_ENTRY_SIZE)) >= sb.seg_cnt_main) { miss!("sit-journal"); n_sits = 0; }
+    let n_nats = r16(&nat_j, 0) as usize;
     for k in 0..n_nats {
         let e = 2 + k * 13;
         let nid = r32(&nat_j, e);
-        if nid as u64 >= nat_half * NAT_ENTRY_PER_BLK as u64 { bail!("nat-nid-range"); }
         let a = sb.nat_addr(nid / NAT_ENTRY_PER_BLK as u32) as u64;
         let o = (nid % NAT_ENTRY_PER_BLK as u32) as usize * NAT_ENTRY_SIZE;
         if !rd(a, &mut blk) { miss!("nat-read"); blk.fill(0); }
@@ -4806,11 +4860,9 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
         if !wr(a, &blk) { io!("nat-write"); }
         n += 1;
     }
-    let n_sits = (r16(&sit_j, 0) as usize).min((JSZ - 2) / (4 + SIT_ENTRY_SIZE));
     for k in 0..n_sits {
         let e = 2 + k * (4 + SIT_ENTRY_SIZE);
         let seg = r32(&sit_j, e);
-        if seg >= sb.seg_cnt_main { bail!("sit-seg-range"); }
         let a = sb.sit_addr(seg / SIT_PER_BLK as u32) as u64;
         let o = (seg % SIT_PER_BLK as u32) as usize * SIT_ENTRY_SIZE;
         if !rd(a, &mut blk) { miss!("sit-read"); continue; }
@@ -4823,72 +4875,55 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
     // copy them there before our first checkpoint drops the pack (S4).
     if !ro && sb.seg_cnt_ssa as u64 * bps >= sb.seg_cnt_main as u64 {
         let ssa0 = sb.main_blkaddr as u64 - sb.seg_cnt_ssa as u64 * bps;
-        let umount = flags & CP_UMOUNT_FLAG != 0;
-        let sums = |t: usize| -> (u32, usize) {
-            if t < 3 { (r32(cp, CP_CUR_DATA_SEGNO + 4 * t), r16(cp, CP_CUR_DATA_BLKOFF + 2 * t) as usize) }
-            else { (r32(cp, CP_CUR_NODE_SEGNO + 4 * (t - 3)), r16(cp, CP_CUR_NODE_BLKOFF + 2 * (t - 3)) as usize) }
-        };
         let put = |t: usize, ents: &[u8], n_ent: usize| -> bool {
-            let (seg, _) = sums(t);
-            if seg >= sb.seg_cnt_main || n_ent == 0 { return true; }
+            let seg = pack.logs[t].0;
+            if n_ent == 0 { return true; }
             let mut sb_blk = [0u8; BLOCK_SIZE];
             if !rd(ssa0 + seg as u64, &mut sb_blk) { return false; }
             sb_blk[..n_ent * SSA_ENTRY].copy_from_slice(&ents[..n_ent * SSA_ENTRY]);
             sb_blk[SSA_FOOTER] = (t >= 3) as u8;
             wr(ssa0 + seg as u64, &sb_blk)
         };
-        if flags & CP_COMPACT_SUM != 0 {
-            let mut blkn = cp_addr + r32(cp, CP_START_SUM) as u64;
-            let mut off = 2 * JSZ;
+        if pack.compact {
+            let mut blkn = cp_addr + pack.data;
+            let mut off = 2 * SUM_JSZ;
             if !sum_read(blkn, &mut blk) { io!("compact-read"); }
             for t in 0..3 {
-                // Of a log in a reused segment all entries are there, of another one those before its next block
-                // (Linux read_compacted_summaries). Counted wrong, every log after it gets the entries of others.
-                let cnt = if cp[CP_ALLOC_TYPE + t] == CP_ALLOC_SSR { bps as usize } else { sums(t).1.min(bps as usize) };
+                let cnt = LinuxPack::packed(cp, &pack.logs, t, bps as usize);
                 ents.fill(0);
                 for j in 0..cnt {
-                    ents[j * SSA_ENTRY..(j + 1) * SSA_ENTRY].copy_from_slice(&blk[off..off + SSA_ENTRY]);
-                    off += SSA_ENTRY;
+                    // (read only when an entry is in it: behind an exactly full block another kind of block may follow)
                     if off + SSA_ENTRY > SSA_FOOTER {
                         blkn += 1; off = 0;
-                        if j + 1 < cnt || t < 2 {
-                            if !mount_read(dev, blkn, &mut blk) { io!("compact-read"); }
-                        }
+                        if !mount_read(dev, blkn, &mut blk) { io!("compact-read"); }
                     }
+                    ents[j * SSA_ENTRY..(j + 1) * SSA_ENTRY].copy_from_slice(&blk[off..off + SSA_ENTRY]);
+                    off += SSA_ENTRY;
                 }
                 if !put(t, &ents, cnt) { io!("ssa-write"); }
             }
-        } else if total >= if umount { 7 } else { 4 } {
-            // A sync checkpoint (no umount flag) holds the three data summaries only.
-            let sbase = if umount { 7 } else { 4 };
+        } else {
+            // The whole block, wherever the log is in its segment: a block that Linux moved there behind the log has its owner only here.
             for t in 0..3 {
-                if !mount_read(dev, cp_addr + total - sbase + t as u64, &mut blk) { io!("data-sum-read"); }
-                let cnt = sums(t).1.min(bps as usize);
-                if !put(t, &blk[..cnt * SSA_ENTRY], cnt) { io!("ssa-write"); }
+                if !mount_read(dev, cp_addr + pack.data + t as u64, &mut blk) { io!("data-sum-read"); }
+                if !put(t, &blk[..], bps as usize) { io!("ssa-write"); }
             }
         }
-        if !umount {
-            // Linux writes no node summaries in a sync checkpoint and rebuilds
-            // them from the node footers at mount (restore_node_summary).
-            for t in 3..6 {
-                let (seg, cnt) = sums(t);
-                let cnt = cnt.min(bps as usize);
-                if seg >= sb.seg_cnt_main || cnt == 0 { continue; }
-                ents.fill(0);
-                for j in 0..cnt {
-                    if !rd(sb.main_blkaddr as u64 + seg as u64 * bps + j as u64, &mut blk) { io!("node-scan"); }
-                    let nid = footer_nid(&blk);
-                    ents[j * SSA_ENTRY..j * SSA_ENTRY + 4].copy_from_slice(&nid.to_le_bytes());
-                }
-                if !put(t, &ents, cnt) { io!("ssa-write"); }
+        for t in 3..6 {
+            let (seg, cnt) = pack.logs[t];
+            if let Some(at) = pack.nodes {
+                if !mount_read(dev, cp_addr + at + t as u64 - 3, &mut blk) { io!("node-sum-read"); }
+                if !put(t, &blk[..], cnt) { io!("ssa-write"); }
+                continue;
             }
-        }
-        if umount && total >= 4 {
-            for t in 3..6 {
-                if !mount_read(dev, cp_addr + total - 4 + (t - 3) as u64, &mut blk) { io!("node-sum-read"); }
-                let cnt = sums(t).1.min(bps as usize);
-                if !put(t, &blk[..cnt * SSA_ENTRY], cnt) { io!("ssa-write"); }
+            // Without node summaries Linux rebuilds them from the node footers at mount (restore_node_summary).
+            ents.fill(0);
+            for j in 0..cnt {
+                if !rd(sb.main_blkaddr as u64 + seg as u64 * bps + j as u64, &mut blk) { io!("node-scan"); }
+                let nid = footer_nid(&blk);
+                ents[j * SSA_ENTRY..j * SSA_ENTRY + 4].copy_from_slice(&nid.to_le_bytes());
             }
+            if !put(t, &ents, cnt) { io!("ssa-write"); }
         }
     }
     if !ro && !virtio_blk::flush(dev) { io!("flush"); }
@@ -9497,10 +9532,17 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     let mut nat_sum: Option<(u64, alloc::vec::Vec<u8>)> = None;
     for last in [false, true] {
         let (b, base) = if pick1 { (&cp_buf1, sb.cp_blkaddr + pack_blks) } else { (&cp_buf0, sb.cp_blkaddr) };
-        let at = if if pick1 { foreign1 } else { foreign0 } { linux_nat_sum(b).filter(|&o| o < pack_blks as u64) } else { None };
-        let Some(o) = at else { break };
-        let Some(mut sum) = zeroed::<u8>(BLOCK_SIZE) else { *shared_out = Some(MountRes::Failed(-12)); return None; };
-        if mount_read(dev_idx, base as u64 + o, (&mut sum[..]).try_into().unwrap()) { nat_sum = Some((base as u64 + o, sum)); break; }
+        if !(if pick1 { foreign1 } else { foreign0 }) { break; }
+        // (its flags say so, and what follows makes the mount read-only)
+        if cpflags::cp_large_nat_bitmap(r32(b, CP_CKPT_FLAGS)) { break; }
+        match LinuxPack::of(&sb, b) {
+            Ok(p) => {
+                let Some(mut sum) = zeroed::<u8>(BLOCK_SIZE) else { *shared_out = Some(MountRes::Failed(-12)); return None; };
+                let at = base as u64 + p.data;
+                if mount_read(dev_idx, at, (&mut sum[..]).try_into().unwrap()) && p.nat_journal(&sb, &sum).is_some() { nat_sum = Some((at, sum)); break; }
+            }
+            Err(why) => { dbg_str("[F2FS] Linux checkpoint not understood: "); dbg_str(why); dbg_str("\n"); }
+        }
         if !read_only {
             mount_lost(dev_idx, "the newest entries of Linux's file table", LOST_RO);
             *again = true;
@@ -9599,6 +9641,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         let fl = cp.flags;
         let why = if cpflags::cp_needs_fsck(fl) {
             Some("checkpoint flags ask for fsck or report an error")
+        } else if cpflags::cp_unknown(fl) {
+            Some("checkpoint flags that are not known here, or a resize that did not end")
         } else if foreign && fl & CP_UMOUNT_FLAG == 0 && !{
             // Unclean Linux shutdown: fine when the fsync chain (if any) can
             // be rolled forward here, and an orphan checkpoint needs no chain.
@@ -9645,7 +9689,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         match linux_import(dev_idx, &sb, pbuf, cp_addr, read_only, nat_sum.as_ref(), &mut miss) {
             Ok(n) => { dbg_str("[F2FS] imported a Linux checkpoint: "); dbg_dec(n); dbg_str(" SIT/NAT block(s)/entries"); dbg_str(if read_only { " (read-only, in memory)\n" } else { "\n" }); }
             Err(durable::JErr::NoMem) => { *shared_out = Some(MountRes::Failed(-12)); return None; }
-            Err(durable::JErr::Io) if !read_only => {
+            Err(_) if !read_only => {
                 mount_lost(dev_idx, "a block of Linux's checkpoint", LOST_RO);
                 *again = true;
                 return None;
