@@ -316,6 +316,7 @@ fn sync_before_shutdown(sv: &fscore::serve::Serve) -> bool {
 fn serve_finalize(m: &ServeMnt, range: Option<(u64, u64)>) -> bool {
     fscore::fast::detach(m.port);
     fscore::serve::unregister(m.port);
+    vfs_server::close_doors(m.port);
     if !sync_before_shutdown(&m.serve) { return false; }
     m.serve.shutdown();
     if let Some((lo, hi)) = range { mm::pagecache::drop_range(lo, hi); }

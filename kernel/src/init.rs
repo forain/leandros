@@ -631,6 +631,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     crate::kmod::autoload::boot(); // modules.load= / kmod=0
     net_server::init();
     sched::spawn(net_server::net_daemon, 0).map(|p| sched::set_comm(p, b"netd"));
+    // Mounts in use are detached by umount2 and by the end of a mount namespace; without it the latter's would stay for good.
+    crate::fsdetach::start_reaper();
     crate::netwatch::init();
     crate::tryboot::init();
     crate::softdog::init();
