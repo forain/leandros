@@ -315,14 +315,9 @@ syscall_entry:
     mov   r11, rsp        // frame_ptr = current RSP (pointing to r15)
 
     // Stack args: [rsp+8]=a5, [rsp+16]=frame_ptr
-    // Initial RSP was 16-byte aligned.
-    // We pushed 21 words (gs[0] + 5-word iret + 15-regs) = 168 bytes.
-    // 168 is not 16-aligned. We need one padding word to make it 176,
-    // then the call will push 8 bytes to make it 184 (not aligned) or...
-    // Actually, System V says RSP+8 must be 16-aligned on entry.
-    // So RSP must be 16-aligned BEFORE the call.
-    // 168 + 24 (3 pushes) = 192 (16-aligned).
-    push  0               // padding (ensure 16-byte alignment for call)
+    // RSP must be a multiple of 16 before the call (System V), else no
+    // `align(16)` local of the kernel is aligned. The stack top is one, the
+    // frame is 5 + 15 words = 160 bytes, and the two arguments are 16.
     push  r11             // arg8 = frame_ptr
     push  r9              // arg7 = a5 (original value)
 
@@ -339,7 +334,7 @@ syscall_entry:
     // rax = return value
 
     // 7. Clean up stack args.
-    add   rsp, 24
+    add   rsp, 16
 
     // 7b. Publish syscall_dispatch's return value into the UserFrame's rax
     // slot ([rsp+96]; see the push order in step 4) BEFORE anything else can
