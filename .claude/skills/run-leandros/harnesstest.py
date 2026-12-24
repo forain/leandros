@@ -9,6 +9,7 @@
 Usage: harnesstest.py [arch]   (arch ignored)
 """
 import ast, contextlib, importlib.util, io, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 # A run id of its own, before driver is imported: this also runs beside a live VM of the caller (suite hostunit), and
@@ -511,6 +512,25 @@ for _whole, _parts in runtests.PARTS.items():
     check(f"no_list_loses_a_part_of_{_whole[5:-3]}", not _bad and any(_parts[0] in l for l in runtests.SUITES.values()))
 check("every_part_is_in_the_full_run", {p for w in ("stoplocktest", "espresettest", "usbunplugtest", "hostcratetest") for p in runtests.PARTS[f"host:{w}.py"]}
       <= set(runtests.SUITES["regress"]) | set(runtests.SUITES["alonenight"]))
+
+check("the_parts_of_usbfstest_are_all_its_cases", sorted(x for c in runtests.SUITES["usbfs"] for x in c.split()[-1].split(",")) == sorted(_cases("usbfstest.py", "PARTS")))
+
+
+# A part that QEMU cannot run here is a skip, no pass; on an x86_64 host, whose QEMU has everything, it is a failure.
+def _part(cmd, machine, text):
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, cmd.split()[0][len("host:"):]), "w") as f:
+            f.write(f"print({text!r})\n")
+        with mock.patch.object(runtests, "HERE", d), mock.patch.object(runtests.platform, "machine", lambda: machine):
+            r = runtests.host_run(cmd, 60, "aarch64")
+        return r["rc"], r["status"]
+
+
+for _c in runtests.HOST_NEEDS_QEMU:
+    _t = _c.split()[0][len("host:"):-3]
+    _s = f"{_t}: SKIP (not here)"
+    check(f"a_skipped_part_of_{_t}_is_no_pass", (_part(_c, "arm64", _s), _part(_c, "aarch64", _s), _part(_c, "x86_64", _s)[0]) == ((0, "skip"), (0, "skip"), 1)
+          and _part(_c, "aarch64", "PASS") == _part(_c, "x86_64", "PASS") == (0, "ok") and any(_c in l for l in runtests.SUITES.values()))
 
 # The suite mnt asks for the filesystem types the kernel was built with. The real command runs on made-up files.
 def _mnt_ok(config, listed, alias=""):
