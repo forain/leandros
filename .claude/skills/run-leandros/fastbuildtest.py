@@ -49,8 +49,7 @@ class Build:
     def __init__(self, var, arch, full, **env):
         Build.n += 1
         log = os.path.join(var, f"fastbuild-{Build.n}.log")
-        # The copy has no .git, and the root image carries the time of the commit: without one it would be the time of each build.
-        e = dict(os.environ, LEANDROS_APK_LOCKED="1", BUILD_JOBS="2", SOURCE_DATE_EPOCH="1700000000", **env)
+        e = dict(os.environ, LEANDROS_APK_LOCKED="1", BUILD_JOBS="2", **env)
         for k in ("KMOD_ONLY", "KMOD_TEST", "KMOD_EXTRA", "LEANDROS_STEP_CACHE"):
             e.pop(k, None)
         if not full:
@@ -368,6 +367,9 @@ def main(argv):
     r = subprocess.run([os.path.join(SRC, "scripts/test-build-guards.sh")], capture_output=True, text=True, errors="replace")
     check("build_script_guards", r.returncode == 0, r.stdout + r.stderr)
 
+    # The copy has no .git, and the root image carries the time of the commit: without one it would be the time of each build.
+    # In the environment, so that every build of this test has it: it is an input of the recorded steps.
+    os.environ["SOURCE_DATE_EPOCH"] = "1700000000"
     # beside the tree: on the same disk (reflink) and with the same siblings
     var = os.path.join(os.path.dirname(SRC), f".{os.path.basename(SRC)}-fastbuild-{os.environ.get('LEANDROS_RUN_ID', os.getpid())}")
     shutil.rmtree(var, ignore_errors=True)
