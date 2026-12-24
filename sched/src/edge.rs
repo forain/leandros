@@ -8,7 +8,7 @@
 //! counter and the state under one lock needs none of this.
 //!
 //! Only `core` is used here: `sched/edge-tests` runs this file on the host.
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub struct EdgeSeq(AtomicU64);
 
@@ -31,4 +31,39 @@ impl EdgeSeq {
 
     /// How many events there were, for statistics. Not for a poll answer: that is [`EdgeSeq::probe`].
     pub fn total(&self) -> u64 { self.0.load(Ordering::Relaxed) }
+}
+
+/// The counter of an instance that watches other sources (epoll in epoll): it differs whenever one of theirs does, or when
+/// another source is watched. Nobody has to count for it.
+pub struct EdgeFold { h: u64, level: bool }
+
+impl EdgeFold {
+    pub const fn new() -> Self { Self { h: 0xcbf2_9ce4_8422_2325, level: false } }
+
+    /// A source: the number of its registration, its counter, and whether it has something to report. One without a counter
+    /// that has something makes the whole answer one without: that is reported too often, and never too seldom.
+    pub fn add(&mut self, id: u64, seq: Option<u64>, ready: bool) {
+        self.level |= ready && seq.is_none();
+        for v in [id, seq.unwrap_or(0)] {
+            self.h = (self.h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            self.h ^= self.h >> 29;
+        }
+    }
+
+    /// The counter to answer with. Never `u64::MAX`, which stands for "nothing reported yet".
+    pub fn seq(&self) -> Option<u64> { (!self.level).then_some(self.h & (u64::MAX >> 1)) }
+}
+
+/// The end of a source that says at every look that it is gone: news only once.
+pub struct GoneOnce(AtomicBool);
+
+impl GoneOnce {
+    pub const fn new() -> Self { Self(AtomicBool::new(false)) }
+    /// The source is there (again).
+    pub fn back(&self) { self.0.store(false, Ordering::Release); }
+    /// Is there something to tell: `other` events, or that it is `gone` for the first time?
+    pub fn news(&self, other: bool, gone: bool) -> bool {
+        let first = gone && !self.0.swap(true, Ordering::AcqRel);
+        other || first
+    }
 }

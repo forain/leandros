@@ -2169,19 +2169,22 @@ pub fn has_events(dev_id: u32) -> bool {
 /// leaves `has_events()` true with nothing left that `read_input_byte`
 /// would ever actually return. Used for fd 0's poll/epoll readiness check,
 /// which must agree with what a following `read()` can really produce.
-pub fn has_key_event(dev_id: u32) -> bool {
-    if dev_id as usize >= MAX_DEVICES { return false; }
+pub fn has_key_event(dev_id: u32) -> bool { key_event_seq(dev_id).0 }
+
+/// [`has_key_event`] and the queue's edge counter, of one moment.
+pub fn key_event_seq(dev_id: u32) -> (bool, u64) {
+    if dev_id as usize >= MAX_DEVICES { return (false, 0); }
     let f = unsafe { arch_interrupt_save() };
     let st = STATE.lock();
     let found = match st.find(dev_id, CONSOLE_OPEN_ID, 0) {
         Some(i) => {
             let c = &st.clients[i];
-            (0..c.count).any(|k| {
+            ((0..c.count).any(|k| {
                 let ev = &c.events[(c.head + k) % CLIENT_EVENTS];
                 ev.type_ == EV_KEY && (ev.value == 1 || ev.value == 2)
-            })
+            }), c.seq)
         }
-        None => false,
+        None => (false, 0),
     };
     drop(st);
     unsafe { arch_interrupt_restore(f); }
