@@ -461,6 +461,8 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             // always another page, and whoever still uses the old one is found at once, not only when the page is not given out again.
             root = unsafe { super::arch_alloc_page_table_root() };
             drop(stale);
+            // Out of memory: what the child given up has just returned may do.
+            if root == 0 { root = unsafe { super::arch_alloc_page_table_root() }; }
             if root == 0 {
                 unsafe { super::unlock_address_space(as_raw_ptr); }
                 if quiesced { super::unquiesce_thread_group(); }
@@ -706,6 +708,22 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // clone_thread, which leaves it unregistered).
         child.rseq           = crate::rseq::current_registration();
         child.vfork_pending  = opts.vfork;
+
+        // On another table than its own the child would write to pages that belong to somebody else: no child is better.
+        let own = child.address_space.as_ref().map_or(0, |a| a.root());
+        #[cfg(target_arch = "aarch64")]
+        let framed = unsafe { (*child_frame_ptr).pt as usize };
+        #[cfg(not(target_arch = "aarch64"))]
+        let framed = own;
+        if child.page_table != own || framed != own {
+            crate::irqctx::raw_log("[FORK] the child's page table is not that of its address space; refused, parent ");
+            crate::irqctx::raw_dec(parent_pid as u64);
+            crate::irqctx::raw_log("\n");
+            assert!(!crate::irqctx::strict_boot(), "fork: a child on a wrong page table");
+            drop(child);
+            super::free_kstack(stack_base_virt);
+            return -12;
+        }
 
         // The child is a new process (its tgid == child_pid); inherit the
         // parent's /proc/self/exe path until it execs.
