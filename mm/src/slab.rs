@@ -503,6 +503,7 @@ unsafe impl core::alloc::GlobalAlloc for SlabAllocator {
             if let Some(p) = crate::atomic_pool::alloc(layout.size(), layout.align()) {
                 return p;
             }
+            IRQ_HEAP.fetch_add(1, Ordering::Relaxed);
         }
         // Test-only (mm.failinj=1): a large heap request fails like exhausted memory.
         if layout.size() >= 65536 && crate::failinj::fail(crate::failinj::HEAP) { return core::ptr::null_mut(); }
@@ -527,6 +528,10 @@ unsafe impl core::alloc::GlobalAlloc for SlabAllocator {
         free(ptr, layout.size())
     }
 }
+
+/// Heap requests of interrupt handlers that the atomic pool did not serve. Each takes locks the interrupted code may hold.
+static IRQ_HEAP: AtomicUsize = AtomicUsize::new(0);
+pub fn irq_heap_requests() -> usize { IRQ_HEAP.load(Ordering::Relaxed) }
 
 /// A request above the size classes: a contiguous block if there is one, else scattered pages (`vheap`). No reclaim and no wait
 /// for a contiguous block before that; then the slow path.

@@ -264,8 +264,27 @@ fn fmt_report(w: &mut impl Write, r: &Report) {
     let _ = w.write_str("\n");
 }
 
+/// Fills a slice with the return addresses of its caller's stack and says how many: the architecture's walk (`set_backtrace`).
+static BACKTRACE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub fn set_backtrace(f: fn(&mut [u64]) -> usize) { BACKTRACE.store(f as usize, Relaxed); }
+
+/// Who took the lock: the site alone may be in a function that everything calls. Raw addresses, for addr2line.
+fn print_callers() {
+    let f = BACKTRACE.load(Relaxed);
+    if f == 0 { return; }
+    // SAFETY: only `set_backtrace` stores here.
+    let f: fn(&mut [u64]) -> usize = unsafe { core::mem::transmute(f) };
+    let mut bt = [0u64; 24];
+    let n = f(&mut bt).min(bt.len());
+    // The spaces keep the line from being taken for a finding of its own (runtests.py).
+    let _ = Raw.write_str("[LOCKDEP]   bt:");
+    for a in &bt[..n] { let _ = write!(Raw, " {:016x}", a); }
+    let _ = Raw.write_str("\n");
+}
+
 fn report(o: &Out) {
     for r in &o.r[..o.n] { fmt_report(&mut Raw, r); }
+    if !SELFTEST.load(Relaxed) { print_callers(); }
     if MODE.load(Relaxed) == 2 && !SELFTEST.load(Relaxed) { panic!("[LOCKDEP] strict: finding above"); }
 }
 

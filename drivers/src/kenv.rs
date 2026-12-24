@@ -75,6 +75,11 @@ pub fn irq_request_spi_any(intid: u32, route_any: bool, h: crate::irq::IrqHandle
 pub fn dma_quiesce_register(name: &'static str, f: fn() -> bool) {
     crate::dma_shutdown::register(name, crate::dma_shutdown::Stage::Device, f)
 }
+/// Register a hook that refuses a kexec by answering false. False when the table is full.
+pub fn kexec_refuse_register(name: &'static str, f: fn() -> bool) -> bool {
+    crate::dma_shutdown::register(name, crate::dma_shutdown::Stage::Before, f);
+    crate::dma_shutdown::has(name)
+}
 
 pub use crate::nvidia_probe::{cmdline, cmdline_known, cmdline_opt, cmdline_word};
 

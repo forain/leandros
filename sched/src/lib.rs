@@ -1132,6 +1132,9 @@ static mut CURRENT_CTX:   [*mut CpuContext; MAX_CPUS] = [core::ptr::null_mut(); 
 /// PID running on each CPU (0 = idle / in scheduler).  Atomic because
 /// `wake_up_an_idle_cpu` reads other CPUs' slots to find an idle target.
 static CURRENT_PID: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
+/// The task that ran last on each CPU, set when it is switched out: a task that kept interrupts masked until it parked or ended
+/// gets its late tick after that, when `CURRENT_PID` is 0 already.
+static LAST_RAN_PID: [crate::Pad<AtomicU32>; MAX_CPUS] = [const { crate::Pad(AtomicU32::new(0)) }; MAX_CPUS];
 /// TGID of the task running on each CPU (0 = idle / in scheduler), published
 /// by the dispatch path alongside [`CURRENT_PID`].
 ///
@@ -1363,6 +1366,8 @@ extern "C" {
     /// `_self` form is called by the CPU itself and registers it on first use.
     fn arch_steal_ns_self(cpu: usize) -> u64;
     fn arch_steal_ns(cpu: usize) -> u64;
+    /// The host reports the stolen time of `cpu` (otherwise `arch_steal_ns` is always 0).
+    fn arch_steal_known(cpu: usize) -> bool;
     pub fn arch_alloc_page_table_root() -> usize;
     /// Send a reschedule IPI to `cpu` (x86-64: LAPIC vector 0x40; AArch64: SGI 1).
     fn arch_send_resched_ipi(cpu: usize);
@@ -3690,8 +3695,29 @@ pub fn kill_pgrp_in(pgid: Pid, sid: Pid, signo: u32, info: task::SigInfo) -> isi
 
 fn kill_pgrp_of(pgid: Pid, sid: Option<Pid>, signo: u32, info: task::SigInfo) -> isize {
     let member = |t: &Task| t.pgid == pgid && t.pid == t.tgid && sid.map_or(true, |s| t.sid == s);
-    // Collect targets first: deliver_signal takes the RUN_QUEUE lock itself.
-    // On the heap, reserved before the lock (16 KiB as a stack array).
+    // Collect targets first: deliver_signal takes the RUN_QUEUE lock itself. A usual group fits on the stack. ^C on the serial
+    // line comes here from an interrupt, and the interrupted code may hold the locks of the page allocator: no heap there.
+    let mut few = [0 as Pid; 64];
+    let mut n = 0;
+    {
+        let rq = RUN_QUEUE.lock();
+        for i in rq.pgrp_slots(pgid) {
+            let Some(t) = rq.get(i).filter(|t| member(t)) else { continue };
+            if n < few.len() { few[n] = t.pid; }
+            n += 1;
+            if n > few.len() { break; }
+        }
+    }
+    if n == 0 { return -3; } // ESRCH — no such process group
+    if signo == 0 { return 0; } // existence probe only
+    // Process-directed (killpg): route to an unmasked thread per process.
+    let send = |pid: Pid| { let _ = deliver_process_when(pid, signo, info, |rq| if rq.find_pid(pid).is_some_and(member) { 0 } else { -3 }); };
+    if n <= few.len() {
+        few[..n].iter().for_each(|&pid| send(pid));
+        return 0;
+    }
+    if irqctx::in_irq() { return late_kill(LateKill { pgid, sid, signo, info }); }
+    // Reserved before the lock.
     let mut targets: alloc::vec::Vec<Pid> = alloc::vec::Vec::new();
     if targets.try_reserve_exact(runqueue::MAX_TASKS).is_err() { return -12; } // ENOMEM
     {
@@ -3704,13 +3730,36 @@ fn kill_pgrp_of(pgid: Pid, sid: Option<Pid>, signo: u32, info: task::SigInfo) ->
             }
         }
     }
-    if targets.is_empty() { return -3; } // ESRCH — no such process group
-    if signo == 0 { return 0; } // existence probe only
-    for &pid in targets.iter() {
-        // Process-directed (killpg): route to an unmasked thread per process.
-        let _ = deliver_process_when(pid, signo, info, |rq| if rq.find_pid(pid).is_some_and(member) { 0 } else { -3 });
-    }
+    targets.iter().for_each(|&pid| send(pid));
     0
+}
+
+/// A signal for a group too large to be collected in an interrupt.
+#[derive(Clone, Copy)]
+struct LateKill { pgid: Pid, sid: Option<Pid>, signo: u32, info: task::SigInfo }
+static LATE_KILLS: ksync::KSpinLock<[Option<LateKill>; 4]> = ksync::KSpinLock::new([None; 4]);
+
+/// Have the system work queue send `k`. EAGAIN: too many are waiting already.
+fn late_kill(k: LateKill) -> isize {
+    static WORK: workqueue::Work = workqueue::Work::new(late_kills, 0);
+    {
+        let mut l = LATE_KILLS.lock();
+        let same = |o: &LateKill| o.pgid == k.pgid && o.sid == k.sid && o.signo == k.signo;
+        if !l.iter().flatten().any(same) {
+            let Some(e) = l.iter_mut().find(|e| e.is_none()) else { return -11 };
+            *e = Some(k);
+        }
+    }
+    workqueue::queue_work(&WORK);
+    0
+}
+
+extern "C" fn late_kills(_: usize) {
+    loop {
+        let next = LATE_KILLS.lock().iter_mut().find_map(|e| e.take());
+        let Some(k) = next else { return };
+        let _ = kill_pgrp_of(k.pgid, k.sid, k.signo, k.info);
+    }
 }
 
 /// kill(-1, sig) — see [`cred::kill_all_checked`], which owns the
@@ -8417,6 +8466,23 @@ fn wdog_kl_num(mut v: u64, base: u64) {
     wdog_kl(&buf[i..]);
 }
 
+/// The watchdog has reported the CPU, which has not ticked since.
+static WD_TOLD: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+/// A CPU that the watchdog had reported ticks again: how long it was silent, and what the first interrupt found it doing. A loop
+/// that keeps interrupts masked is found where it opens them, the same place each time; a CPU that the host had paused, anywhere.
+fn watchdog_over(id: usize, t: wedge::LateTick) {
+    extern "C" { fn arch_serial_putc(c: u8); }
+    let put = |b: u8| if wedge::enabled() { wedge::raw_str(core::str::from_utf8(&[b]).unwrap_or("?")) } else { unsafe { arch_serial_putc(b) } };
+    let s = |m: &str| { wdog_kl(m.as_bytes()); for &b in m.as_bytes() { put(b) } };
+    let n = |v: u64| { wdog_kl_num(v, 10); wedge::fmt_dec(v, &mut |b| put(b)) };
+    s("\n[WDOG] cpu"); n(id as u64); s(" ticks again after "); n(t.gap_ms); s(" ms: pid="); n(t.pid as u64);
+    if t.idle { s(" (idle)"); }
+    if t.pc != 0 { s(" interrupted at "); wdog_kl_num(t.pc, 16); wedge::fmt_hex(t.pc, &mut |b| put(b)); }   // aarch64 keeps it
+    if let Some(ms) = t.stolen_ms { s(", taken by the host for "); n(ms); s(" ms"); }
+    s("\n");
+}
+
 fn watchdog_scan(me: usize) {
     if me == 0 {
         let h = HW_WDOG_HOOK.load(Ordering::Acquire);
@@ -8472,6 +8538,7 @@ fn watchdog_scan(me: usize) {
         // If it is spinning with IRQs masked the IPI just stays pending.
         unsafe { arch_send_resched_ipi(j); }
         if (age - WD_STALL_SCANS) % WD_REPEAT_SCANS != 0 { continue; }
+        WD_TOLD[j].store(true, Ordering::Relaxed);
         s("\n[WDOG] cpu"); pn(j as u32);
         s(" took no timer tick for ~"); pn(age * WD_SCAN_TICKS / 100);
         s(" s (IRQs masked or timer dead): pid="); pn(CURRENT_PID[j].load(Ordering::Relaxed));
@@ -8577,6 +8644,15 @@ pub fn timer_tick_irq(elapsed: u64) {
     // that long with IRQs masked (an idle CPU's timer may legitimately sleep).
     if elapsed > 1 && id < MAX_CPUS && IDLE_SINCE[id].load(Ordering::Relaxed) == 0 {
         LATE_TICK_MAX.fetch_max(elapsed, Ordering::Relaxed);
+    }
+    let cpu = id.min(MAX_CPUS - 1);
+    let (idle, now) = (cpu_idle(cpu), CURRENT_PID[cpu].load(Ordering::Relaxed));
+    let pid = if now == 0 && !idle { LAST_RAN_PID[cpu].load(Ordering::Relaxed) } else { now };
+    let stolen = unsafe { arch_steal_known(cpu) }.then(|| cpu_steal_ns(cpu));
+    let late = wedge::tick_note(cpu, monotonic_ns(), pid, idle, stolen);
+    if WD_TOLD[cpu].load(Ordering::Relaxed) {
+        WD_TOLD[cpu].store(false, Ordering::Relaxed);
+        if let Some(l) = late { watchdog_over(cpu, l); }
     }
     // The watchdog counts INTERRUPTS taken (is this CPU alive?), not time.
     let mine = LOCAL_TICKS[id.min(MAX_CPUS - 1)].fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -10325,6 +10401,7 @@ fn scheduler_run_loop() -> ! {
                 pid = CURRENT_PID[id].load(Ordering::Relaxed);
                 CURRENT_CTX[id] = core::ptr::null_mut();
                 CURRENT_PID[id].store(0, Ordering::Relaxed);
+                LAST_RAN_PID[id].store(pid, Ordering::Relaxed);
                 CURRENT_TGID[id].store(0, Ordering::Relaxed);
                 CURRENT_PIDNS[id].store(0, Ordering::Relaxed);
                 CURRENT_AS[id].store(core::ptr::null_mut(), Ordering::Release);

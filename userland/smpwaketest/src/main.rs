@@ -166,6 +166,7 @@ extern "C" {
     pub fn puts(s: *const u8) -> i32;
     pub fn write(fd: c_int, buf: *const u8, count: size_t) -> ssize_t;
     pub fn read(fd: c_int, buf: *mut u8, count: size_t) -> ssize_t;
+    pub fn open(path: *const u8, flags: c_int, ...) -> c_int;
     pub fn close(fd: c_int) -> c_int;
     pub fn exit(status: c_int) -> !;
     pub fn usleep(usec: c_uint) -> c_int;
@@ -289,6 +290,57 @@ unsafe fn report_losses() {
     }
 }
 
+// The waits over the limit, for the report: how long (us) and when they ended (ms on CLOCK_MONOTONIC).
+static LATE_N: AtomicU32 = AtomicU32::new(0);
+static mut LATE: [(i64, i64); LOSSES] = [(0, 0); LOSSES];
+
+unsafe fn note_late(lat_us: i64) {
+    if lat_us < PASS_MAX_US { return; }
+    let i = LATE_N.fetch_add(1, Ordering::SeqCst) as usize;
+    if i < LOSSES { LATE[i] = (lat_us, now_ms()); }
+}
+
+// The late waits, then the CPUs that took their timer tick late (gap_ms before at_ms, same clock). A late tick that covers the
+// wait: that CPU did not run, or ran with interrupts masked. None: every CPU was alive and the wakeup itself was late.
+unsafe fn report_late() {
+    let n = LATE_N.swap(0, Ordering::SeqCst) as usize;
+    if n == 0 { return; }
+    for &(lat, at) in LATE.iter().take(n) {
+        let mut line = [0u8; 100];
+        let mut p = 0usize;
+        let mut text = |s: &[u8]| { for &b in s { line[p] = b; p += 1; } };
+        let num = |v: i64, text: &mut dyn FnMut(&[u8])| {
+            let (mut e, mut d, mut k) = (v.unsigned_abs(), [0u8; 20], 20);
+            loop { k -= 1; d[k] = b'0' + (e % 10) as u8; e /= 10; if e == 0 { break; } }
+            text(&d[k..]);
+        };
+        text(b"  a wait of "); num(lat / 1000, &mut text); text(b" ms ended at_ms "); num(at, &mut text); text(b"\0");
+        puts(line.as_ptr());
+    }
+    static mut BUF: [u8; 1 << 17] = [0; 1 << 17];
+    let buf = &mut *core::ptr::addr_of_mut!(BUF);
+    let fd = open(b"/proc/rqhold\0".as_ptr(), 0);
+    let mut len = 0usize;
+    while fd >= 0 && len < buf.len() - 1 {
+        let r = read(fd, buf.as_mut_ptr().add(len), buf.len() - 1 - len);
+        if r <= 0 { break; }
+        len += r as usize;
+    }
+    if fd >= 0 { close(fd); }
+    if len == 0 { puts(b"  /proc/rqhold could not be read\0".as_ptr()); return; }
+    let (mut from, mut found) = (0usize, false);
+    for i in 0..len {
+        if buf[i] != b'\n' { continue; }
+        if buf[from..i].starts_with(b"# late_tick") {
+            buf[i] = 0;
+            puts(buf.as_ptr().add(from));
+            found = true;
+        }
+        from = i + 1;
+    }
+    if !found { puts(b"  no cpu took a timer tick late since boot\0".as_ptr()); }
+}
+
 // "<name>: PASS/FAIL max=<ms>ms avg_us=<us>us iters=<n>[ lost=<n>]\n"
 fn report_stat(name: &[u8], ok: bool, max_ms: i64, avg_us: i64, iters: i64, lost: Option<i64>) -> bool {
     unsafe {
@@ -314,6 +366,7 @@ fn report_stat(name: &[u8], ok: bool, max_ms: i64, avg_us: i64, iters: i64, lost
         put!(b"\n\0");
         puts(line.as_ptr());
         report_losses();
+        report_late();
     }
     ok
 }
@@ -414,6 +467,7 @@ extern "C" fn pp2_a(_arg: *mut c_void) -> *mut c_void {
             if r == 0 || r == EAGAIN {
                 let lat = now - WROTE_A_US;
                 if lat > MAX_A_US { MAX_A_US = lat; }
+                note_late(lat);
                 SUM_A_US += lat;
                 CNT_A += 1;
             } else {
@@ -446,6 +500,7 @@ extern "C" fn pp2_b(_arg: *mut c_void) -> *mut c_void {
             if r == 0 || r == EAGAIN {
                 let lat = now - WROTE_B_US;
                 if lat > MAX_B_US { MAX_B_US = lat; }
+                note_late(lat);
                 SUM_B_US += lat;
                 CNT_B += 1;
             } else {
@@ -569,6 +624,7 @@ extern "C" fn ring_thread(arg: *mut c_void) -> *mut c_void {
             if r == 0 || r == EAGAIN {
                 let lat = now - RWROTE_US[idx];
                 if lat > RMAX_US[idx] { RMAX_US[idx] = lat; }
+                note_late(lat);
                 RSUM_US[idx] += lat;
                 RCNT[idx] += 1;
             } else {
@@ -709,6 +765,7 @@ extern "C" fn epp_a(_arg: *mut c_void) -> *mut c_void {
             if ok {
                 let lat = now - EWROTE_A_US;
                 if lat > EMAX_A_US { EMAX_A_US = lat; }
+                note_late(lat);
                 ESUM_A_US += lat;
                 ECNT_A += 1;
             } else {
@@ -738,6 +795,7 @@ extern "C" fn epp_b(_arg: *mut c_void) -> *mut c_void {
             if ok {
                 let lat = now - EWROTE_B_US;
                 if lat > EMAX_B_US { EMAX_B_US = lat; }
+                note_late(lat);
                 ESUM_B_US += lat;
                 ECNT_B += 1;
             } else {
@@ -854,6 +912,7 @@ extern "C" fn wfi_peer(_arg: *mut c_void) -> *mut c_void {
             if r == 0 || r == EAGAIN {
                 let lat = now - WWROTE_US;
                 if lat > WMAX_US { WMAX_US = lat; }
+                note_late(lat);
                 WSUM_US += lat;
                 WCNT += 1;
             } else {

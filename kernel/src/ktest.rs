@@ -610,6 +610,7 @@ fn t_msrcall() -> T {
                         let me = unsafe { arch_x86_64::smp::arch_cpu_id() } as u64;
                         arch_x86_64::cpufreq::wrmsr_safe(0xC000_0103, me);
                         sched::preempt_enable();
+                        kthread::cond_resched();
                         core::hint::spin_loop();
                     }
                 }) { tag.push(h); }
@@ -948,8 +949,25 @@ extern "C" fn irqctx_cb(_c: usize) {
     IRQCTX_SEEN.store(v, Ordering::Release);
 }
 
+static IRQ_KILL: AtomicUsize = AtomicUsize::new(0);
+
+/// What ^C on the serial line does in the interrupt that receives it, for a group that does not exist: 1 + the heap requests.
+extern "C" fn irq_kill_cb(_c: usize) {
+    let n0 = mm::slab::irq_heap_requests();
+    let r = sched::kill_pgrp(0x7fff_fff0, 0, sched::SigInfo::KERNEL);
+    IRQ_KILL.store(if r == -3 { 1 + mm::slab::irq_heap_requests() - n0 } else { usize::MAX }, Ordering::Release);
+}
+
 fn t_irqctx() -> T {
     let mut t = T::new("irqctx");
+    {
+        let tm = HrTimer::new(irq_kill_cb, 0, TimerMode::Irq);
+        tm.start(5_000_000, 0);
+        let t0 = now();
+        while IRQ_KILL.load(Ordering::Acquire) == 0 && now() - t0 < 1_000_000_000 { kthread::msleep(2); }
+        let v = IRQ_KILL.load(Ordering::Acquire);
+        t.check(v == 1, &format!("a signal to a process group from an interrupt takes nothing from the heap ({:#x})", v));
+    }
     t.check(!irqctx::in_irq() && !irqctx::in_interrupt() && irqctx::irq_depth() == 0, "thread context is not IRQ context");
     t.check(irqctx::can_sleep(), "thread context may sleep");
     let c0 = (0..sched::active_cpu_count()).map(irqctx::irq_count).sum::<u32>();
@@ -1267,12 +1285,21 @@ fn t_sync() -> T {
         }
         static LOOKS: KMutex<Vec<Look>> = KMutex::new(Vec::new());
         LOOKS.lock().clear();
+        static TICKS: AtomicU32 = AtomicU32::new(0);
+        TICKS.store(0, Ordering::Release);
         let watch = kthread::spawn("ktest-pause", move || {
             let (mut pauses, mut looks) = (Vec::with_capacity(2048), Vec::with_capacity(4096));
+            let mut ticked = (usize::MAX, 0);
             let look = || Look { at: now(), took: CNT.iter().map(|c| c.load(Ordering::Relaxed) as u64).sum(), withheld: core::array::from_fn(sched::cpu_steal_ns) };
             while DONE2.load(Ordering::Acquire) < 4 && now() - t0 < 20_000_000_000 {
                 if looks.last().is_none_or(|l: &Look| now() - l.at >= 1_000_000) && looks.len() + 1 < looks.capacity() { looks.push(look()); }
                 work_seeing_pauses(40_000, &mut pauses);
+                // A kernel thread starts with interrupts masked: without this its CPU takes no tick, and no sleeper that
+                // waits for that CPU wakes up, until the thread ends.
+                kthread::cond_resched();
+                let cpu = unsafe { sched::cpu_id() };
+                let t = sched::local_ticks(cpu);
+                if ticked != (cpu, t) { ticked = (cpu, t); TICKS.fetch_add(1, Ordering::Relaxed); }
             }
             looks.push(look());
             SPANS.lock().1.append(&mut pauses);
@@ -1285,6 +1312,9 @@ fn t_sync() -> T {
         let min = *c.iter().min().unwrap() as u64;
         let (wmax, hmax) = (IOM2.stats().2, IOM2.stats().3);
         if let Some(w) = watch { w.join(); }
+        // 200 are due in the 2 s; a paused machine gets fewer, a thread that keeps interrupts masked one.
+        let ticks = TICKS.load(Ordering::Acquire);
+        t.check(ticks >= 5, &format!("iolock: the thread that looks for pauses lets its CPU tick ({} times)", ticks));
         let (waits, pauses) = core::mem::take(&mut *SPANS.lock());
         let (seen, longest_pause) = (pauses.len(), pauses.iter().map(|p| p.1 - p.0).max().unwrap_or(0));
         // A long wait that no thread has noted (its list was full, or it never came back) counts in full.
@@ -1310,7 +1340,7 @@ fn t_sync() -> T {
             let d = done.clone();
             let watch = kthread::spawn("ktest-pause", move || {
                 let mut pauses = Vec::with_capacity(2048);
-                while !d.load(Ordering::Acquire) && now() - t1 < 20_000_000_000 { work_seeing_pauses(40_000, &mut pauses); }
+                while !d.load(Ordering::Acquire) && now() - t1 < 20_000_000_000 { work_seeing_pauses(40_000, &mut pauses); kthread::cond_resched(); }
                 SPANS.lock().1.append(&mut pauses);
             });
             let a = now();
@@ -1559,7 +1589,22 @@ fn t_workqueue() -> T {
         Some(pq) => {
             let n = Arc::new(AtomicU32::new(0));
             for _ in 0..10 { let n2 = n.clone(); pq.queue_fn(move || { n2.fetch_add(1, Ordering::AcqRel); }); }
+            pq.flush();
+            // Items that do not sleep, one after the other for 300 ms: 30 ticks are due, one or two show without a window between them.
+            let seen = Arc::new(KSpinLock::new(((usize::MAX, 0), 0u32)));
+            for _ in 0..60 {
+                let s = seen.clone();
+                pq.queue_fn(move || {
+                    kthread::udelay(5000);
+                    let cpu = unsafe { sched::cpu_id() };
+                    let at = (cpu, sched::local_ticks(cpu));
+                    let mut l = s.lock();
+                    if l.0 != at { *l = (at, l.1 + 1); }
+                });
+            }
             pq.destroy();
+            let ticks = seen.lock().1;
+            t.check(ticks >= 5, &format!("a busy queue lets its CPU tick ({} times)", ticks));
             t.check(n.load(Ordering::Acquire) == 10, "private queue ran its items and shut down");
             t.check(!pq.queue_fn(|| {}), "destroyed queue refuses work");
         }
@@ -2121,6 +2166,7 @@ extern "C" fn kp_probe(ctx: usize, dev: *const kmod_abi::KPlatDev) -> bool {
 }
 fn kp_hook(compat: &str) { if compat == "leandros,ktest-early2" { KP_HOOKED.fetch_add(1, Ordering::SeqCst); } }
 extern "C" fn kp_quiet(_ctx: usize) -> bool { true }
+extern "C" fn kp_busy(_ctx: usize) -> bool { false }
 
 /// kmodpi P0: platform registry (module probes, replay of early announcements), board services, vmap, DMA quiesce.
 fn kmodplat_checks(t: &mut T) {
@@ -2237,9 +2283,13 @@ fn kmodplat_checks(t: &mut T) {
     t.check(exports::kapi_dma_quiesce_register(qo, nm.as_ptr(), 7, 0, kp_quiet, 1) == 0 && drivers::dma_shutdown::has("ktest-q"), "dma_quiesce registered");
     t.check(exports::kapi_dma_quiesce_register(KmodId(60022), nm.as_ptr(), 7, 0, kp_quiet, 1) == -17, "dma_quiesce duplicate name -> -17");
     t.check(registry::registrations_of_kind(qo, RegKind::DMAQ) == 1, "dma_quiesce recorded in the registry");
+    // A hook that refuses a kexec: asked in its own stage only, gone with its owner.
+    let nb = b"ktest-before";
+    t.check(exports::kapi_dma_quiesce_register(qo, nb.as_ptr(), 12, 2, kp_busy, 1) == 0, "dma_quiesce stage 2 registered");
+    t.check(drivers::dma_shutdown::run(drivers::dma_shutdown::Stage::Before).1.contains(&"ktest-before"), "a hook of stage 2 refuses a kexec");
     let before = drivers::dma_shutdown::count();
     t.check(registry::release_all(qo), "release_all drops the dma_quiesce registration");
-    t.check(!drivers::dma_shutdown::has("ktest-q") && drivers::dma_shutdown::count() == before - 1, "quiesce entry removed after the failed init");
+    t.check(!drivers::dma_shutdown::has("ktest-q") && !drivers::dma_shutdown::has("ktest-before") && drivers::dma_shutdown::count() == before - 2, "quiesce entry removed after the failed init");
     // RP1 interrupt sources: bad arguments are refused everywhere; without an RP1 there is nothing to attach.
     extern "C" fn kp_irq(_c: usize) -> u32 { 0 }
     t.check(exports::kapi_rp1_irq_request(KmodId(0), 6, true, kp_irq, 0) == -22 && exports::kapi_rp1_irq_request(KmodId(60023), 64, true, kp_irq, 0) == -22, "rp1_irq_request bad args -> -22");
@@ -3574,6 +3624,7 @@ fn t_memperf() -> T {
     let b = mm::phys_to_virt(pb) as *mut u8;
     for i in 0..SZ { unsafe { a.add(i).write_volatile((i * 7 + 3) as u8); } }
     let bench = |what: &str, reps: usize, bytes: usize, f: &mut dyn FnMut()| {
+        kthread::cond_resched();   // not inside a measurement
         f();
         let t0 = now();
         for _ in 0..reps { f(); }
@@ -3599,6 +3650,7 @@ fn t_memperf() -> T {
         bench("memmove 1M down+5", 32, SZ - 8, &mut || {
             core::ptr::copy(black_box(a.add(5) as *const u8), black_box(a), black_box(SZ - 8));
         });
+        kthread::cond_resched();
         // Content check: misaligned copy, then compare byte by byte.
         for i in 0..SZ { a.add(i).write_volatile((i * 13 + 1) as u8); }
         core::ptr::copy_nonoverlapping(black_box(a.add(5) as *const u8), black_box(b.add(2)), black_box(SZ - 16));

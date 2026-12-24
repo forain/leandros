@@ -19,6 +19,11 @@ mod ctrl_tests;
 #[path = "../../src/rpi_hevc/front.rs"]
 pub mod front;
 
+/// What `dma_shutdown.rs` needs of the driver crate.
+pub mod pci { pub fn serial_debug(_: &str) {} }
+#[path = "../../src/dma_shutdown.rs"]
+pub mod dma_shutdown;
+
 #[cfg(test)]
 mod front_ts_tests;
 #[cfg(test)]
@@ -31,7 +36,7 @@ mod tests {
     use super::regs::*;
 
     #[test]
-    fn the_self_test_goes_on_only_after_a_reset() {
+    fn the_self_test_goes_on_only_after_a_late_end() {
         use super::sizing::test_goes_on;
         assert!(test_goes_on(0, false) && test_goes_on(1, true));
         assert!(!test_goes_on(1, false));
@@ -303,15 +308,36 @@ mod tests {
     }
 
     #[test]
-    fn reset_is_proven_by_cleared_registers_only() {
-        use super::sizing::reset_proven;
-        assert!(reset_proven(true, &[0x40, 0, 7], &[0, 0, 0]));
-        assert!(!reset_proven(false, &[0x40, 0, 7], &[0, 0, 0]), "the clock never went off");
-        assert!(!reset_proven(true, &[0x40, 0, 7], &[0x40, 0, 7]), "only paused");
-        assert!(!reset_proven(true, &[0x40, 0, 7], &[0, 0, 7]), "one register survived");
-        assert!(!reset_proven(true, &[0, 0, 0], &[0, 0, 0]), "nothing to tell by");
-        assert!(!reset_proven(true, &[1, 0], &[0]));
-        assert!(!reset_proven(true, &[1], &[0xffff_ffff]), "the block does not answer");
+    fn a_timed_out_job_ended_only_when_its_busy_bit_went_out_and_it_completed() {
+        use super::regs::*;
+        use super::sizing::job_ended;
+        let en = IC_ACTIVE1_EN | IC_ACTIVE2_EN; // what an idle block reads (0x44 on a Pi 5)
+        let one = |at, now| job_ended(IC_ACTIVE1_STATUS, IC_ACTIVE1_INT, at, now);
+        let run = en | IC_ACTIVE1_STATUS;
+        assert!(one(run, en | IC_ACTIVE1_INT), "0x4c -> 0x45");
+        assert!(!one(run, en), "went out without a completion");
+        assert!(!one(run, en | IC_ACTIVE2_INT), "the completion of the other phase");
+        assert!(!one(run, run), "still running");
+        assert!(!one(run, run | IC_ACTIVE1_INT), "completed and busy again");
+        assert!(!one(en, en | IC_ACTIVE1_INT), "never seen running: nothing to tell by");
+        assert!(!one(en | IC_ACTIVE2_STATUS, en | IC_ACTIVE1_INT), "the other phase");
+        assert!(!one(run, u32::MAX), "the block does not answer");
+        assert!(job_ended(IC_ACTIVE2_STATUS, IC_ACTIVE2_INT, en | IC_ACTIVE2_STATUS, en | IC_ACTIVE2_INT));
+        assert!(!job_ended(IC_ACTIVE2_STATUS, IC_ACTIVE2_INT, en | IC_ACTIVE2_STATUS, en | IC_ACTIVE1_INT));
+    }
+
+    /// The hooks of a job that was given up: the kexec is refused, and the stop hook of a restart is asked apart from that.
+    #[test]
+    fn a_given_up_job_refuses_a_kexec_but_only_there() {
+        use super::dma_shutdown::{has, register, run, Stage};
+        assert_eq!(run(Stage::Before), (vec![], vec![]), "nothing refuses a kexec");
+        register("hevc", Stage::Device, || false);
+        assert_eq!(run(Stage::Before), (vec![], vec![]), "a stop hook refuses nothing");
+        register("hevc-job", Stage::Before, || false);
+        assert!(has("hevc-job"));
+        assert_eq!(run(Stage::Before), (vec![], vec!["hevc-job"]));
+        assert_eq!(run(Stage::Device), (vec![], vec!["hevc"]), "a restart does not ask the other one");
+        assert_eq!(run(Stage::Bus), (vec![], vec![]));
     }
 
     #[test]

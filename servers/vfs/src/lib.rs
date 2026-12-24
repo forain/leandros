@@ -11697,6 +11697,11 @@ fn gen_rqhold() -> Option<VnodeKind> {
     let (rf, rs, i_f, is, miss) = sched::signal::sigfast_stats();
     let _ = writeln!(s, "# sigfast ret_fast {} ret_slow {} intr_fast {} intr_slow {} miss {} miss_pid {}",
         rf, rs, i_f, is, miss, sched::signal::SIGFAST_MISS_PID.load(core::sync::atomic::Ordering::Relaxed));
+    // For a wakeup that was late: which CPU did not tick in time then, and what it did (`sched::wedge::tick_note`).
+    sched::wedge::for_each_late_tick(|cpu, t| {
+        let _ = write!(s, "# late_tick {} cpu {} gap_ms {} at_ms {} pid {} idle {} pc {:#x}", t.n, cpu, t.gap_ms, t.at_ms, t.pid, t.idle as u8, t.pc);
+        let _ = match t.stolen_ms { Some(ms) => writeln!(s, " stolen_ms {}", ms), None => writeln!(s) };
+    });
     // Lane percpu: one row per scheduler lock (TASKS = RUN_QUEUE; RQ<c> once
     // the per-CPU queues have their own locks), then the scheduler's
     // always-on consistency counters (all must stay 0 but the *_fast/_skip).

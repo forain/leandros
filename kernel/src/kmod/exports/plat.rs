@@ -114,14 +114,19 @@ fn quiesce_tramp(ctx: usize) -> bool {
 
 static QUIESCE_OWNED: spin::Mutex<Vec<(KmodId, usize, usize)>> = spin::Mutex::new(Vec::new());
 
-/// Register a kexec stop hook for a bus master. `stage` 0 device, 1 bus. -22 bad args, -17 name taken, -12 table full.
+/// Register a kexec stop hook for a bus master. `stage` 0 device, 1 bus, 2 before (asked before the
+/// shutdown, false refuses the kexec). -22 bad args, -17 name taken, -12 table full.
 /// Runs on every kexec regardless of `KPmOps::quiesce`.
 #[no_mangle]
 pub extern "C" fn kapi_dma_quiesce_register(owner: KmodId, name: *const u8, len: usize, stage: u32, f: KDmaQuiesceFn, ctx: usize) -> i32 {
-    if name.is_null() || len == 0 || len > 31 || stage > 1 || owner.0 == 0 { return -22; }
+    if name.is_null() || len == 0 || len > 31 || stage > 2 || owner.0 == 0 { return -22; }
     let Ok(n) = core::str::from_utf8(unsafe { bytes(name, len) }) else { return -22 };
     if drivers::dma_shutdown::has(n) { return -17; }
-    let st = if stage == 0 { drivers::dma_shutdown::Stage::Device } else { drivers::dma_shutdown::Stage::Bus };
+    let st = match stage {
+        0 => drivers::dma_shutdown::Stage::Device,
+        1 => drivers::dma_shutdown::Stage::Bus,
+        _ => drivers::dma_shutdown::Stage::Before,
+    };
     let nm: &'static str = Box::leak(String::from(n).into_boxed_str());
     let q = Box::into_raw(Box::new((f, ctx))) as usize;
     if !drivers::dma_shutdown::register_ext(owner.0, nm, st, quiesce_tramp, q) {

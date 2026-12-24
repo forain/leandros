@@ -608,6 +608,11 @@ pub extern "C" fn arch_steal_ns_self(cpu: usize) -> u64 {
 #[no_mangle]
 pub extern "C" fn arch_steal_ns(cpu: usize) -> u64 { steal::steal_ns(cpu) }
 
+/// The host reports the stolen time of `cpu`.
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "C" fn arch_steal_known(cpu: usize) -> bool { steal::known(cpu) }
+
 /// The TSC frequency `timer::init` resolved, in kHz, for crates below this one
 /// (`/proc/cpuinfo` in the VFS server reports it as `cpu MHz`, which is how a
 /// userspace test checks that `clock_gettime` and a raw `rdtsc` agree). 0

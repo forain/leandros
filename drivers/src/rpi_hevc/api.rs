@@ -99,7 +99,7 @@ pub enum RunError {
     /// the buffer(s) with `sizing::next_size` and run again, as Linux does.
     Exhausted { pu: bool, coeff: bool },
     Phase2Timeout(u32),
-    /// Phase (1 or 2) and its status register: a timeout, after which the decoder was reset. The job failed, the hardware is
+    /// Phase (1 or 2) and its status register: a timeout, after which the job ended late. It counts as failed, the hardware is
     /// idle and its buffers can be used again.
     TimedOut(u8, u32),
     Serror(u64),
@@ -139,6 +139,8 @@ pub struct PicBufs<'a> {
     pub extra: &'a [&'a DmaBuf],
     /// Bytes at `out_y` that the hardware writes and no `DmaBuf` above covers (a CAPTURE buffer it decodes into); 0 = none.
     pub direct_len: usize,
+    /// Bytes of the guard pattern right behind them; 0 = none.
+    pub direct_guard: usize,
 }
 
 /// Copy the command list into a DMA buffer (cleaned for the hardware).

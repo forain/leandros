@@ -16,6 +16,9 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 pub const NCLASS: usize = 8192;
 pub const NEDGE: usize = 4096;
+/// Slots looked at for one key. A class is a lock's address, so the locks of files, tasks and pages that are gone fill the table in
+/// a long run. Each lock and unlock of any other object must not look through all of it then: it would take longer than the work.
+pub const PROBE: usize = 64;
 pub const MAX_CPUS: usize = 64;
 pub const HELD_DEPTH: usize = 16;
 pub const IRQ_NEST_MAX: usize = 8;
@@ -158,7 +161,20 @@ pub struct Core {
 
 #[inline]
 fn hash(key: usize) -> usize {
-    ((key >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15u64 as usize)) >> 7
+    // (the upper bits: the lower ones of objects at regular distances are all the same)
+    ((key >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15u64 as usize)) >> 32
+}
+
+#[cfg(test)]
+std::thread_local! { static STEPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) }; }
+
+/// The slots of a table of `n` where an entry with hash `h` may be. Nothing is ever removed, so a free slot ends the search.
+#[inline]
+fn slots(h: usize, n: usize) -> impl Iterator<Item = usize> {
+    (0..PROBE).map(move |d| {
+        #[cfg(test)] STEPS.with(|s| s.set(s.get() + 1));
+        (h % n + d) % n
+    })
 }
 
 impl Core {
@@ -181,10 +197,9 @@ impl Core {
 
     fn cpu(&self, c: usize) -> &PerCpu { &self.cpus[c.min(MAX_CPUS - 1)] }
 
-    /// Find or create the class of `key`. `None` on table overflow (counted).
+    /// Find or create the class of `key`. `None` when all its slots are taken (counted): that lock is not checked.
     fn class(&self, key: usize, kind: u32, site: usize) -> Option<usize> {
-        let mut i = hash(key) % NCLASS;
-        for _ in 0..NCLASS {
+        for i in slots(hash(key), NCLASS) {
             let c = &self.classes[i];
             let k = c.key.load(Relaxed);
             if k == key { return Some(i); }
@@ -197,7 +212,6 @@ impl Core {
                 }
                 if c.key.load(Relaxed) == key { return Some(i); }
             }
-            i = (i + 1) % NCLASS;
         }
         self.overflow.fetch_add(1, Relaxed);
         None
@@ -291,14 +305,12 @@ impl Core {
     fn edge(&self, a: usize, b: usize, out: &mut Out) {
         let fwd = ((a as u64 + 1) << 32) | (b as u64 + 1);
         let rev = ((b as u64 + 1) << 32) | (a as u64 + 1);
-        let mut i = (hash(fwd as usize) ^ hash(fwd as usize >> 17)) % NEDGE;
         let mut found_fwd = false;
         let mut slot = None;
-        for _ in 0..NEDGE {
+        for i in slots(hash(fwd as usize) ^ hash(fwd as usize >> 17), NEDGE) {
             let v = self.edges[i].load(Relaxed);
             if v == fwd { found_fwd = true; break; }
             if v == 0 { slot = Some(i); break; }
-            i = (i + 1) % NEDGE;
         }
         if !found_fwd {
             match slot {
@@ -318,12 +330,10 @@ impl Core {
     }
 
     fn has_edge(&self, e: u64) -> bool {
-        let mut i = (hash(e as usize) ^ hash(e as usize >> 17)) % NEDGE;
-        for _ in 0..NEDGE {
+        for i in slots(hash(e as usize) ^ hash(e as usize >> 17), NEDGE) {
             let v = self.edges[i].load(Relaxed);
             if v == e { return true; }
             if v == 0 { return false; }
-            i = (i + 1) % NEDGE;
         }
         false
     }
@@ -347,12 +357,10 @@ impl Core {
     }
 
     fn find(&self, key: usize) -> Option<usize> {
-        let mut i = hash(key) % NCLASS;
-        for _ in 0..NCLASS {
+        for i in slots(hash(key), NCLASS) {
             let k = self.classes[i].key.load(Relaxed);
             if k == key { return Some(i); }
             if k == 0 { return None; }
-            i = (i + 1) % NCLASS;
         }
         None
     }
@@ -823,7 +831,27 @@ mod tests {
     fn class_table_overflow_counted() {
         let c = core();
         for i in 0..(NCLASS + 5) { let _ = acq(&c, 0, 0x4000_0000 + i * 8, PLAIN, 130, TASK_OFF, false); c.release(0, 0x4000_0000 + i * 8); }
-        assert_eq!(c.nclasses() as usize, NCLASS);
-        assert_eq!(c.overflow(), 5);
+        // Each key has a class or is counted. A few find all their slots taken before the last slot of the table is.
+        assert_eq!((c.nclasses() + c.overflow()) as usize, NCLASS + 5);
+        assert!(c.overflow() >= 5 && c.nclasses() as usize > NCLASS * 9 / 10, "{} classes", c.nclasses());
+    }
+
+    /// The table is full after a long run: a lock without a class costs a few looks, not one at each slot.
+    #[test]
+    fn a_full_table_is_not_searched_through() {
+        // objects of 192 bytes, objects a page apart
+        for step in [192, 4096] {
+            let c = core();
+            for i in 0..4 * NCLASS { let k = 0x4000_0000 + i * step; let _ = acq(&c, 0, k, PLAIN, 130, TASK_OFF, false); c.release(0, k); }
+            assert!(c.nclasses() as usize > NCLASS * 99 / 100, "{} classes", c.nclasses());
+            // The first ones came when there was room: they are still found.
+            let _ = acq(&c, 0, 0x4000_0000, PLAIN, 130, TASK_OFF, false);
+            assert_eq!(c.held_depth(0), 1);
+            c.release(0, 0x4000_0000);
+            assert_eq!(c.held_depth(0), 0);
+            STEPS.with(|s| s.set(0));
+            for i in 0..100 { let _ = acq(&c, 0, 0x8000_0000 + i * step, PLAIN, 130, TASK_OFF, true); c.release(0, 0x8000_0000 + i * step); }
+            assert!(STEPS.with(|s| s.get()) <= 100 * 128);
+        }
     }
 }
