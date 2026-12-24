@@ -1009,6 +1009,14 @@ pub(crate) fn remounted(port: u32, ro: bool) {
     if let Some(sv) = fscore::serve::get(port) { sv.set_ro(ro); }
 }
 
+/// The volume is about to go read-only: from here on no page of it becomes dirty through a mapping. A write fault asks whether the
+/// mount is read-only and marks the page dirty in one hold of its address space, so one that asked before this call has dirtied its
+/// page once every address space was visited, and the write-back that follows finds it. No lock held.
+pub(crate) fn stop_stores(port: u32) {
+    remounted(port, true);
+    sched::shared_may_write_all(&[usize::MAX]); // (no mapping has this file: only the visit counts)
+}
+
 /// An inode changed behind `Serve`'s back (atime on read): its cached attributes are dropped.
 pub(crate) fn inode_changed(port: u32, ino: u32) {
     if let Some(sv) = fscore::serve::get(port) { sv.drop_inode(ino as u64); }
