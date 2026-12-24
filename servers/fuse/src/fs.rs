@@ -465,7 +465,7 @@ impl FuseFs {
     /// One WRITE request of a write(2) past the page cache. Nothing waits for it: on such a file a READ may be what lets the daemon
     /// answer it.
     pub(crate) fn wr(&self, ino: Ino, fh: Fh, off: u64, data: &[u8], cr: &Cr) -> R<usize> {
-        self.late_wait(ino, off, off.saturating_add(data.len() as u64), &kenv::fatal)?;
+        self.after_writes(ino, off, off.saturating_add(data.len() as u64))?;
         let mut wi = [0u8; 40];
         p64(&mut wi, 0, fh.0); p64(&mut wi, 8, off); p32(&mut wi, 16, data.len() as u32);
         let r = self.call(WRITE, ino.0, cr, &[&wi, data])?;
@@ -979,6 +979,7 @@ impl FileOps for FuseFs {
         // A store through a mapping that is written back before the answer may reach the daemon after the hole, as on Linux, which
         // stops write-back only for a truncate.
         self.flush_first(ino)?;
+        self.after_writes(ino, off, off.saturating_add(len))?;
         if let Err(e) = self.call(FALLOCATE, ino.0, &Self::cr(cx), &[&b]) {
             if e != ENOSYS { return Err(e); }
             self.no_falloc.store(true, Relaxed);
@@ -1040,6 +1041,7 @@ impl FileOps for FuseFs {
         self.flush_first(s)?;
         self.flush_first(d)?;
         let len = len.min(u32::MAX as u64 & !0xfff);
+        for (i, o) in [(s, so), (d, doff)] { self.after_writes(i, o, o.saturating_add(len))?; }
         let mut b = [0u8; 56];
         p64(&mut b, 0, sfh.0); p64(&mut b, 8, so); p64(&mut b, 16, d.0); p64(&mut b, 24, dfh.0); p64(&mut b, 32, doff); p64(&mut b, 40, len);
         match self.call2(COPY_FILE_RANGE, s.0, d, &Self::cr(cx), &[&b]) {
