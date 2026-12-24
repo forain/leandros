@@ -281,7 +281,7 @@ unsafe fn task_dirs() {
 }
 
 /// Mounts made on a directory while the one above it is renamed to and fro: each is found under one of the two names, and can
-/// be unmounted there.
+/// be unmounted there. An umount that succeeds has taken it away: a second one finds nothing.
 unsafe fn made_meanwhile(name: &[u8]) {
     mkdirs(&at(b"mx/m"));
     let mut fd = [0 as c_int; 2];
@@ -301,20 +301,22 @@ unsafe fn made_meanwhile(name: &[u8]) {
     }
     close(fd[0]);
     let names = [b"mx/m".as_slice(), b"my/m"];
-    let (mut made, mut lost) = (0i64, 0i64);
+    let (mut made, mut lost, mut left) = (0i64, 0i64, 0i64);
+    let off = || names.iter().any(|n| syscall(nr::UMOUNT2, at(n).p(), 0i64) == 0);
     for i in 0..400 {
         let n = names[i % 2];
         if mount(b"t\0".as_ptr(), at(n).p(), b"tmpfs\0".as_ptr(), 0, core::ptr::null()) != 0 { continue; }
         made += 1;
         let mut tries = 0;
-        while tries < 5000 && !names.iter().any(|n| syscall(nr::UMOUNT2, at(n).p(), 0i64) == 0) { tries += 1; }
-        if tries == 5000 { lost += 1; }
+        while tries < 5000 && !off() { tries += 1; }
+        if tries == 5000 { lost += 1; } else if off() { left += 1; }
     }
     close(fd[1]);
     let mut st = -1;
     waitpid(pid, &mut st, 0);
     check(&[name, b"_some"], made > 0, made);
     is(name, lost, 0);
+    is(b"mv_made_meanwhile_still_there", left, 0);
     is(b"mv_made_meanwhile_renames", st as i64, 0);
     is(b"mv_made_meanwhile_rest", head(b"mx/m/c"), b'U' as i64);
 }
