@@ -2110,6 +2110,14 @@ fn umount_names(t: &mut T) {
         let fd = unsafe { syscall(SYS_FSPICK, -100 as c_long, cs(&seen).as_ptr(), 0 as c_long) };
         let e = if fd >= 0 { unsafe { close(fd as c_int) }; 0 } else { errno_of(std::io::Error::last_os_error()) };
         t.check("mo_fspick_shown", e == 22, e);
+        // What is mounted by that name goes by it, and what it stands on stays.
+        if over(&seen) {
+            let r = unsafe { mount(cs("none").as_ptr(), cs(&seen).as_ptr(), cs("none").as_ptr(), MS_REMOUNT_BIND | 8, std::ptr::null()) };
+            let r = (read(&seen, "f"), r, um_err(&seen), read(&m, "t"), info(&m).is_some());
+            t.check("mo_umount_on_shown", r.0 == "over" && r.1 == 0 && r.2 == 0 && r.3 == "T" && r.4, &r);
+            let e = um_err(&seen);
+            t.check("mo_umount_on_shown_again", e == 22 && read(&m, "t") == "T", e);
+        } else { println!("mo_umount_on_shown: SKIP (no overlay)"); }
         let r = (um_err(&a), um_err(&m), info(&m), read(&m, "t"));
         t.check("mo_umount_shown_after", r.0 == 0 && r.1 == 0 && r.2.is_none() && r.3 == "error 2", &r);
     } else { t.check("mo_umount_shown", false, "mount"); }
