@@ -350,7 +350,8 @@ fn stop_masked(rest: usize) -> usize {
     if rest == 0 || !arch_aarch64::gic::stop_fiq() { return rest; }
     arch_aarch64::exception::FIQ_STOP.store(stop_park as fn() -> ! as usize, Ordering::Release);
     for i in 0..sched::MAX_CPUS { if rest & (1 << i) != 0 { arch_aarch64::gic::send_stop_fiq(i); } }
-    wait_parked(rest, 50_000_000)
+    // Long only for a CPU that is really lost: a virtual CPU of a busy host may not run at all for more than 50 ms.
+    wait_parked(rest, 500_000_000)
 }
 
 /// The mask of CPUs `0..n` without `me`.
