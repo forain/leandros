@@ -210,3 +210,67 @@ fn an_acl_drops_set_gid_from_the_mode_of_that_moment() {
     assert_eq!(race_in(1, 5, 0o2755, mode(0o2700), set), (0, 1, 5, 0o700));
     assert_eq!(race_in(1, 5, 0o2744, owner(2), set), (-1, 2, 2, 0o2744)); // given away; the chown leaves the bit without group execute
 }
+
+/// A file system that lets something happen after it has answered a lookup and before the answer is used. Once.
+struct After { inner: Arc<RamFs>, then: Mutex<Option<Box<dyn FnOnce() + Send>>> }
+impl SuperOps for After {
+    fn info(&self) -> FsInfo { self.inner.info() }
+    fn root(&self) -> Ino { self.inner.root() }
+    fn statfs(&self) -> R<StatFs> { self.inner.statfs() }
+    fn sync_fs(&self, w: bool) -> R<()> { self.inner.sync_fs(w) }
+    fn iget(&self, i: Ino, g: Gen) -> R<Attr> { self.inner.iget(i, g) }
+    fn trait_mutations(&self) -> bool { true }
+}
+impl InodeOps for After {
+    fn lookup(&self, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> {
+        let e = self.inner.lookup(d, n, cx);
+        let then = self.then.lock().unwrap().take();
+        if let Some(f) = then { f(); }
+        e
+    }
+    fn getattr(&self, i: Ino) -> R<Attr> { self.inner.getattr(i) }
+    fn setattr(&self, i: Ino, s: &SetAttr, cx: &Cx) -> R<Attr> { self.inner.setattr(i, s, cx) }
+    fn readdir(&self, d: Ino, c: u64, p: bool, s: &mut dyn DirSink) -> R<()> { self.inner.readdir(d, c, p, s) }
+    fn readlink(&self, i: Ino, o: &mut Vec<u8>) -> R<()> { self.inner.readlink(i, o) }
+    fn create(&self, d: Ino, n: &[u8], k: NewNode<'_>, m: u32, cx: &Cx) -> R<Entry> { self.inner.create(d, n, k, m, cx) }
+    fn link(&self, i: Ino, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { self.inner.link(i, d, n, cx) }
+    fn unlink(&self, d: Ino, n: &[u8], r: bool, cx: &Cx) -> R<()> { self.inner.unlink(d, n, r, cx) }
+    fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> { self.inner.rename(od, on, nd, nn, f, cx) }
+}
+impl FileOps for After { fn fsync(&self, i: Ino, f: Fh, d: bool) -> R<()> { self.inner.fsync(i, f, d) } }
+impl AddressSpaceOps for After {}
+
+/// What the attribute cache says of a file whose owner changed between the answer to a lookup and its use. `tell`: what the
+/// change moves. Returns (owner by number, owner by name).
+fn change_after_lookup(set_up: impl Fn(&mut Serve), tell: impl Fn(&Serve, u64) + Send + 'static) -> (u32, u32) {
+    let inner = RamFs::new();
+    let cx = Cx::root();
+    let ino = inner.create(inner.root(), b"f", NewNode::Reg, 0o644, &cx).unwrap().ino;
+    let fs = Arc::new(After { inner: inner.clone(), then: Mutex::new(None) });
+    let mut sv = Serve::new(fs.clone(), "/");
+    set_up(Arc::get_mut(&mut sv).unwrap());
+    let weak = Arc::downgrade(&sv);
+    *fs.then.lock().unwrap() = Some(Box::new(move || {
+        inner.setattr(ino, &owner(1000), &Cx::root()).unwrap();
+        tell(&weak.upgrade().unwrap(), ino.0);
+    }));
+    let walk = || sv.walk(&Users, b"/f", b"/f", true, &xattr::Cred::ROOT, &cx).unwrap_or_else(|_| panic!("walk"));
+    walk();
+    let by_number = sv.iview(&Users, ino.0, None, None).unwrap().attr.uid;
+    (by_number, walk().v.attr.uid)
+}
+
+/// /proc: the owner of a process directory follows the credentials of the process, which move the epoch and tell nobody.
+#[test]
+fn a_lookup_overtaken_by_the_epoch_is_not_remembered() {
+    static CRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    fn gen() -> u64 { CRED.load(std::sync::atomic::Ordering::SeqCst) }
+    let r = change_after_lookup(|sv| sv.set_ext_epoch(gen), |_, _| { CRED.fetch_add(1, std::sync::atomic::Ordering::SeqCst); });
+    assert_eq!(r, (1000, 1000));
+}
+
+/// A chown that ends between the answer and its use.
+#[test]
+fn a_lookup_overtaken_by_a_chown_is_not_remembered() {
+    assert_eq!(change_after_lookup(|_| (), |sv, ino| sv.drop_inode(ino)), (1000, 1000));
+}

@@ -1383,6 +1383,22 @@ impl Serve {
     pub fn iview(&self, host: &dyn Host, ino: u64, seed: Option<&Entry>, hint: Option<(u64, &[u8])>) -> R<IView> {
         self.iview_x(host, ino, seed, hint, &mut 0, None)
     }
+    /// `iview` of what `lookup2` answered. `at`: (`epoch`, `inval_seq`) from before that call. When either has moved, the attributes may be
+    /// older than a change that has already told the cache (a chmod; for /proc, the credentials of a process): they are the answer to this
+    /// caller and are not kept.
+    fn iview_found(&self, host: &dyn Host, ent: &Entry, hint: (u64, &[u8]), at: (u64, u64)) -> R<IView> {
+        let ino = ent.ino.0;
+        // The shard first: every change moves `inval_seq` before it, so one that comes after the check below ends the insert.
+        let sh = fillg();
+        let seq = if sh { self.igen[gi_ino(ino)].load(SeqCst) } else { at.1 };
+        if (self.epoch(), self.inval_seq.load(SeqCst)) != at {
+            return Ok(IView { attr: ent.attr, gen: ent.attr.gen, acl: self.load_acl(ino, &ent.attr)? });
+        }
+        self.stats.bump(Stat::IMiss);
+        let acl = self.load_acl(ino, &ent.attr)?;
+        self.iput_if(ino, ent.attr, acl.clone(), Self::exp(host, ent.attr_ttl_ns), at.0, Some(hint), Some((seq, host.now_ns(), true, sh)));
+        Ok(IView { attr: ent.attr, gen: ent.attr.gen, acl })
+    }
     /// `iview` for fstat through open handle `fh`.
     pub fn iview_fh(&self, host: &dyn Host, ino: u64, fh: Fh) -> R<IView> {
         self.iview_x(host, ino, None, None, &mut 0, Some(fh))
@@ -1475,8 +1491,9 @@ impl Serve {
         // (That most have no such name says nothing about this caller's.)
         if let Some(r) = self.lc_child(dir, name).filter(|r| r.is_ok() || !own()) { return r; }
         if own() && !self.dexp_forever(dir, name) {
+            let at = (self.epoch(), self.inval_seq.load(SeqCst));
             return match self.fs.lookup2(Ino(dir), name, cx)? {
-                Lookup::Pos(ent) => Ok(Node { ino: ent.ino.0, v: self.iview(host, ent.ino.0, Some(&ent), Some((dir, name)))? }),
+                Lookup::Pos(ent) => Ok(Node { ino: ent.ino.0, v: self.iview_found(host, &ent, (dir, name), at)? }),
                 Lookup::Neg(_) => Err(ENOENT),
             };
         }
@@ -1507,10 +1524,10 @@ impl Serve {
         }
         self.stats.bump(Stat::DMiss);
         let (seq, sh) = (self.seed_tk(dir, name), fillg());
-        let (ep, made) = (self.epoch(), self.made_tk(dir, name));
+        let (ep, iv, made) = (self.epoch(), self.inval_seq.load(SeqCst), self.made_tk(dir, name));
         match self.fs.lookup2(Ino(dir), name, cx) {
             Ok(Lookup::Pos(ent)) => {
-                let v = self.iview(host, ent.ino.0, Some(&ent), Some((dir, name)))?;
+                let v = self.iview_found(host, &ent, (dir, name), (ep, iv))?;
                 self.dput_if(dir, name, (ent.ino.0, ent.attr.gen), false, Self::exp(host, ent.entry_ttl_ns), ep, Some((seq, host.now_ns(), true, sh)));
                 Ok(Node { ino: ent.ino.0, v })
             }
@@ -1561,14 +1578,14 @@ impl Serve {
         canon.clear(); canon.extend_from_slice(&e.canon);
         Some(e.node.clone())
     }
-    fn memo_put(&self, host: &dyn Host, rel: &[u8], follow: bool, c: &xattr::Cred, pid: u32, node: &Node, canon: &[u8], cgen0: u64) {
+    fn memo_put(&self, host: &dyn Host, rel: &[u8], follow: bool, c: &xattr::Cred, pid: u32, node: &Node, canon: &[u8], (cgen0, ep0): (u64, u64)) {
         let ttl = self.walk_memo_ns.load(Relaxed);
         // A walk that filled a cache moved `cgen`: the next one (all hits) is remembered instead.
         if ttl == 0 || self.cgen.load(SeqCst) != cgen0 { return; }
         let mut g = [0u32; xattr::NGROUPS_MAX];
         g[..c.ngroups as usize].copy_from_slice(&c.groups[..c.ngroups as usize]);
         let e = WMemo { rel: rel.to_vec(), pid, follow, strict: host.strict_links(), euid: c.euid, egid: c.egid, ngroups: c.ngroups, groups: g, caps: c.caps,
-            host_root: c.host_root, vns: c.view.ns, cgen: cgen0, epoch: self.epoch(), expires: host.now_ns().saturating_add(ttl), node: node.clone(), canon: canon.to_vec() };
+            host_root: c.host_root, vns: c.view.ns, cgen: cgen0, epoch: ep0, expires: host.now_ns().saturating_add(ttl), node: node.clone(), canon: canon.to_vec() };
         let mut m = self.walk_memo.lock();
         if let Some(i) = m.iter().position(|x| x.pid == pid && x.follow == follow && x.rel == rel) { m[i] = e; }
         else { if m.len() >= WMEMO_MAX { m.remove(0); } m.push(e); }
@@ -1738,9 +1755,9 @@ impl Serve {
         if chain.is_none() {
             let memo = canon.is_some() && self.walk_memo_ns.load(Relaxed) != 0;
             if memo { if let Some(n) = self.memo_get(host, rel, follow, c, cx.pid, canon.as_deref_mut().unwrap()) { return Ok(n); } }
-            let cgen0 = self.cgen.load(SeqCst);
+            let at0 = (self.cgen.load(SeqCst), self.epoch());
             if let Some(r) = self.walk_fast(host, rel, follow, &LazyCred::built(host, cx.pid, c, cx), canon.as_deref_mut()) {
-                if memo { if let Ok(n) = &r { self.memo_put(host, rel, follow, c, cx.pid, n, canon.as_deref().unwrap(), cgen0); } }
+                if memo { if let Ok(n) = &r { self.memo_put(host, rel, follow, c, cx.pid, n, canon.as_deref().unwrap(), at0); } }
                 return r;
             }
         }
