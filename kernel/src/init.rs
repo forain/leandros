@@ -124,6 +124,10 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     sched::irqctx::parse_cmdline(crate::boot_cmdline().unwrap_or(""));
     sched::ptrace::init(crate::boot_cmdline().unwrap_or(""));
     sched::landlock::init(crate::boot_cmdline().unwrap_or(""));
+    #[cfg(target_arch = "x86_64")]
+    sched::lockdep::set_backtrace(arch_x86_64::idt::panic_backtrace);
+    #[cfg(target_arch = "aarch64")]
+    sched::lockdep::set_backtrace(arch_aarch64::exception::panic_backtrace);
     sched::lockdep::init(crate::boot_cmdline().unwrap_or(""));
     ipc::init();
     // ipc::init registered port::release_by_owner; the hook is a single slot,

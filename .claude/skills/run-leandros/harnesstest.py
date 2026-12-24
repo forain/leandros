@@ -855,7 +855,7 @@ check("lockdep_is_taken_out_of_the_cmdline", [runtests.split_lockdep(x) for x in
 _seen = set()
 _line = b"[    3.1] [LOCKDEP] lock order inverted: class 0x%x (irqsafe) at a.rs:1 vs b.rs:2\r\n"
 _quiet = (b"[LOCKDEP] on (log)\n[LOCKDEP-SELFTEST] lock order inverted: at a.rs:3\n[LOCKDEP] held at irq-exit on cpu 1:\n"
-          b"[LOCKDEP]   #0 class 0x10 (plain) acquired at c.rs:4\n")
+          b"[LOCKDEP]   #0 class 0x10 (plain) acquired at c.rs:4\n[LOCKDEP]   bt: ffffffff80001234 ffffffff80005678\n")
 check("lockdep_findings_are_found_once", [runtests.lockdep_findings(x, _seen) for x in (_quiet, _line % 16 + _quiet, _line % 32)] ==
       [[], ["lock order inverted: (irqsafe) at a.rs:1 vs b.rs:2"], []])
 _sum = "lockdep {} classes 9 edges 3 overflow {} edge_full 0 stack_overflow 0 nonnested 0 reports 0\r\n"
