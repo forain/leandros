@@ -11101,6 +11101,7 @@ fn gen_kmemstat() -> Option<VnodeKind> {
     w.s("\noom_wb_rounds "); w.i(sched::oom::wb::rounds() as isize);
     w.s("\noom_wb_pages "); w.i(sched::oom::wb::pages() as isize);
     w.s("\noom_kalloc_kills "); w.i(sched::oom::kalloc_kills() as isize);
+    w.s("\nkfail_locked "); w.i(mm::kfail::locked() as isize);
     w.s("\noom_user_refused "); w.i(mm::buddy::user_refused() as isize);
     w.s("\noom_fork_refused "); w.i(mm::buddy::admit_refused() as isize);
     for (n, v) in ["entered", "retries", "recovered", "null", "nowait", "dips"].iter().zip(mm::slab::slow_stats()) {

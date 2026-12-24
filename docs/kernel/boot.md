@@ -197,7 +197,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `kstack.trace=` | `0` | `1` records the deepest kernel stacks per syscall in `/proc/kstackstat` | [invariants](invariants.md) |
 | `pci.scan=` | (auto) | `flat` probes all 256 PCI buses also in a virtual machine with one root bus | [drivers](../hardware/drivers.md) |
 | `usb-storage.fua=` | `1` | `0` never sends SCSI FUA writes | [drivers](../hardware/drivers.md) |
-| `kalloc.kill=` | `0` | `1`: a kernel allocation that must not fail and finds no memory ends the program that asked, where its site is known to allow that, instead of stopping the machine | [memory](memory.md) |
+| `kalloc.kill=` | `0` | `1`: a kernel allocation that must not fail and finds no memory ends the program that asked, where its site is known to allow that, instead of stopping the machine; injected failures under a lock are only listed | [memory](memory.md) |
 | `usb-storage.discard=` | `0` | `1` asks USB disks for UNMAP and uses it for discard when they announce it with its limits | [filesystems](../servers/filesystems.md) |
 | `sdhci.discard=` | `0` | `1` lets `fstrim` and the mount option `discard` of the root file system erase free blocks on the Pi's SD card, when the card announces it | [filesystems](../servers/filesystems.md) |
 | `net.syndiag=` | `0` | `1` traces SYN handling (diagnostic) | [networking](../servers/networking.md) |

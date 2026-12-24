@@ -1956,6 +1956,7 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     }
     // `kalloc.kill=1` (default off): a failed allocation without an error path ends the process, not the machine, where that is safe.
     sched::oom::set_kalloc_kill(cmdline_knob("kalloc.kill").map_or(false, |v| v == "1"));
+    if sched::oom::kalloc_kill_on() { mm::kfail::set_locked_hook(kfail_under_lock); }
     mm::vmm::set_fault_around(
         cmdline_knob("mm.fawin").and_then(|v| v.parse().ok()).unwrap_or(16),
         cmdline_knob("mm.faalign").map_or(false, |v| v != "0"));
@@ -2624,6 +2625,24 @@ fn nomem_or_kill(info: &core::panic::PanicInfo) {
     if !sched::oom::kalloc_kill_on() { return; }
     klog_alloc_failure(info);
     sched::oom::kill_current_for_kalloc();
+}
+
+/// `kalloc.kill=1` with an injected failure (`mm::kfail`): true where the process could not be ended, after a line with the call
+/// path. Locks are held here, the console's perhaps too, so the line goes straight to the port.
+#[cold]
+#[inline(never)]
+fn kfail_under_lock(size: usize) -> bool {
+    use mm::buddy::{dbg_hex, dbg_str};
+    if sched::oom::endable().is_some() { return false; }
+    let mut bt = [0u64; 16];
+    #[cfg(target_arch = "x86_64")]
+    let n = arch_x86_64::idt::panic_backtrace(&mut bt);
+    #[cfg(target_arch = "aarch64")]
+    let n = arch_aarch64::exception::panic_backtrace(&mut bt);
+    dbg_str(b"\n[kfail] under a lock: heap size "); dbg_hex(size); dbg_str(b" bt:");
+    for a in &bt[..n] { dbg_str(b" "); dbg_hex(*a as usize); }
+    dbg_str(b"\n");
+    true
 }
 
 /// One line for a failed allocation: message and call path (addresses).
