@@ -2273,6 +2273,39 @@ STATE_SCRIPT = ('while read -r d m t o; do echo "+mount $m $t"; done </proc/moun
 GUARD_QUERY = "grep -E '^# sigfast|link_bad' /proc/rqhold; grep '^kill_' /proc/leandros_asfree; . /tmp/.state 2>/dev/null"
 
 
+LOCKDEP_FINDING = re.compile(rb"\[LOCKDEP\] (?!on \(|held at |strict:| )([^\r\n]+)")
+
+
+def split_lockdep(cmdline):
+    """--cmdline without its lockdep= option, and that option. It goes with every suite, and a suite that sets a command
+    line of its own only when none was given still does so."""
+    words = (cmdline or "").split()
+    own = [w for w in words if w.startswith("lockdep=")]
+    if not own:
+        return cmdline, None
+    return " ".join(w for w in words if w not in own) or None, own[-1]
+
+
+def lockdep_findings(log, seen):
+    """What the lock checker (lockdep=1) reported in this piece of the console log and is not in `seen` yet, which it joins.
+    The address of the lock differs from boot to boot; the two places in the source do not."""
+    new = []
+    for m in LOCKDEP_FINDING.finditer(log):
+        t = re.sub(r"class 0x[0-9a-f]+ ", "", m[1].decode(errors="replace")).strip()
+        if t not in seen:
+            seen.add(t)
+            new.append(t)
+    return new
+
+
+def lockdep_state(output):
+    """(the checker is on, its summary) from /proc/lockdep. Full tables mean that later locks went unchecked."""
+    m = re.search(r"^lockdep (\w+) classes \d+ edges \d+ overflow (\d+) edge_full (\d+)[^\r\n]*", output, re.M)
+    if not m:
+        return False, "no summary in /proc/lockdep"
+    return m[1] != "off", m[0] + (" (tables full: not every lock was checked)" if int(m[2]) or int(m[3]) else "")
+
+
 def guest_state(output):
     """The mounts, modules, cgroups, settings and processes (by name) in what STATE_SCRIPT printed; None: it is not whole."""
     found = collections.Counter(m[1].rstrip() for m in re.finditer(r"^\+((?:mount|module|cgroup|sysctl|process) .*?)\r?$", output, re.M))
@@ -2881,7 +2914,7 @@ def main(argv, _claimed=False):
     repeat, base_timeout, mode, keep = 1, 300.0, "uefi", False
     shards = int(os.environ.get("RUNTESTS_SHARDS", "1"))
     cmds, suites = [], []
-    cmdline = None
+    cmdline = lockdep = None
     list_only, only_f, skip_f = False, None, None
     i = 0
     while i < len(rest):
@@ -2911,7 +2944,7 @@ def main(argv, _claimed=False):
         elif a == "--paneltrace":
             os.environ["FFS_PANELTRACE"] = "1"; i += 1
         elif a == "--cmdline":
-            cmdline = rest[i + 1]; i += 2
+            cmdline, lockdep = split_lockdep(rest[i + 1]); i += 2
         else:
             cmds.append(a); i += 1
     if not cmds and not suites:
@@ -3059,6 +3092,8 @@ def main(argv, _claimed=False):
     if "ksync.atomic_sleep" not in (cmdline or "") and os.environ.get("LEANDROS_ATOMIC_SLEEP", "strict") != "warn":
         cmdline = " ".join(x for x in (cmdline, "ksync.atomic_sleep=strict") if x)
 
+    if lockdep:
+        cmdline = " ".join(x for x in (cmdline, lockdep) if x)
     # virglsessiontest boots its own desktop-session VMs and strips nvrm.desktop=0 from this line (the
     # drmsmoke-only knob above must not turn the graphical login off for them).
     if cmdline is not None:
@@ -3114,6 +3149,7 @@ def main(argv, _claimed=False):
             all_ok = False
             continue
         miss_seen = kill_seen = False
+        lock_seen, lock_log, lock_sum = set(), (None, 0), ""
         link_seen = False
         with open(os.path.join(rdir, "results.txt"), "w") as res:
             after = "the login"
@@ -3270,6 +3306,19 @@ def main(argv, _claimed=False):
                 entry["results"].append({"cmd": c, "rc": r["rc"], "status": r["status"],
                                          "secs": r["secs"], "fails": fails})
                 check_vm()
+                if lockdep and not self_boots(c):
+                    # Lock checker: its findings are only lines on the console, so without this a run with lockdep=1 passes.
+                    with contextlib.suppress(OSError), open(driver.SERIAL_FULL_LOG, "rb") as lf:
+                        boot = driver._qemu_pid() or lock_log[0]
+                        at = lf.seek(lock_log[1] if lock_log[0] == boot else 0)   # every boot begins the log anew
+                        part = lf.read()
+                        part = part[:part.rfind(b"\n") + 1]   # a line that is still being written: next time
+                        lock_log = (boot, at + len(part))
+                        if new := lockdep_findings(part, lock_seen):
+                            all_ok = False
+                            print(f"=== lockdep guard: FAIL {len(new)} new (at the boot or in {c})" + "".join("\n    | " + x[:400] for x in new), flush=True)
+                            res.write(f"=== lockdep guard: FAIL after {c}\n" + "\n".join(new) + "\n")
+                            entry["results"].append({"cmd": "lockdep-guard", "rc": 1, "status": "ok", "secs": 0, "fails": ["lockdep"]})
                 # sig_kick guard: any writer of signal state that forgot sig_kick
                 # shows up as `miss` > 0 in /proc/rqhold (cumulative since boot).
                 # Checked after each command that ran on this VM; the first
@@ -3278,7 +3327,7 @@ def main(argv, _claimed=False):
                 # (sched/src/killcheck.rs).
                 if not self_boots(c) and driver._qemu_pid() is not None:
                     try:
-                        q = guest_run(GUARD_QUERY, 60, arch, scale, lost)
+                        q = guest_run(GUARD_QUERY + ("; grep '^lockdep ' /proc/lockdep" if lockdep else ""), 60, arch, scale, lost)
                         now = guest_state(q["output"])
                         if left := left_behind(state["was"], now) if state["vm"] == driver._qemu_pid() else []:
                             print(f"--- left behind by {c}: {'; '.join(left)[:600]}", flush=True)
@@ -3312,6 +3361,13 @@ def main(argv, _claimed=False):
                             res.write(f"=== task list guard: FAIL after {c}\n{q['output']}\n")
                             entry["results"].append({"cmd": "link_bad-guard", "rc": 1, "status": "ok",
                                                      "secs": 0, "fails": ["link_bad"]})
+                        if lockdep and lockdep != "lockdep=0" and q["status"] == "ok":
+                            on, lock_sum = lockdep_state(q["output"])
+                            if not on and "off" not in lock_seen:
+                                lock_seen.add("off")
+                                all_ok = False
+                                print(f"=== lockdep guard: FAIL {lockdep} was asked for, but the checker is not on: {lock_sum}", flush=True)
+                                entry["results"].append({"cmd": "lockdep-guard", "rc": 1, "status": "ok", "secs": 0, "fails": ["lockdep_off"]})
                         if q["status"] in HOW_LOST:  # left behind by c, not by the query
                             lost(q["status"])
                             if q["status"] == "panic":
@@ -3319,6 +3375,8 @@ def main(argv, _claimed=False):
                     except Exception:  # noqa: BLE001
                         pass
             check_vm()
+            if lock_sum:
+                print(f"--- {lock_sum}", flush=True)
             how = lost_console() if driver._qemu_pid() is not None else None
             if how:  # no command follows that would notice
                 lost(how)
