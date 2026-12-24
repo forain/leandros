@@ -2167,7 +2167,7 @@ pub fn mounted_on(path: &[u8]) -> bool {
         let dir = crate::ns0_parent(&mp);
         // Covered, with the directory it is in, by a later mount.
         if mount_at(dir).is_some_and(|m| made(m.0) > at) { continue; }
-        let dir = translate(dir).unwrap_or_else(|| dir.to_vec());
+        let dir = translate(dir).unwrap_or_else(|| dir.to_vec()); // bounded: PATH_MAX
         if *crate::own_path(&crate::path_join(&dir, name)) == *own { return true; }
     }
 }
@@ -2227,7 +2227,7 @@ pub fn name_in(id: u32, backing: &[u8], root: Option<&[u8]>) -> Option<Vec<u8>> 
 /// The name that the backing path `backing` has below the mount point of `id`, whatever that name leads to now.
 pub fn mount_name(id: u32, backing: &[u8]) -> Option<Vec<u8>> {
     let alias = ALIASES.lock().iter().find(|a| a.gen == id && under(backing, &a.source)).map(|a| rebase(backing, &a.source, &a.mountpoint));
-    alias.or_else(|| SELF_BINDS.lock().iter().find(|m| m.2 == id && under(backing, &m.0)).map(|_| backing.to_vec()))
+    alias.or_else(|| SELF_BINDS.lock().iter().find(|m| m.2 == id && under(backing, &m.0)).map(|_| backing.to_vec())) // bounded: PATH_MAX, and None says that the mount is gone
 }
 
 /// fspick in namespace 0: `(fstype, flags)` of the alias/bind mount at exactly `path`.

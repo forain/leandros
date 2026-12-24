@@ -5382,7 +5382,7 @@ fn mounted_there(cur: &[u8], on: Option<(u16, u32)>) -> Option<Vec<u8>> {
         // (Nothing is on a mount that is gone.)
         if id.is_some_and(|m| !alias::is_live(m)) || is_own_door(cur) && mount_of_path(cur).is_none() { return None; }
         let name = id.and_then(|m| alias::mount_name(m, cur)).or_else(|| covered_name(cur)).or_else(|| alias::reverse(cur, None))
-            .or_else(|| (!mnt::is_sb_path(cur)).then(|| cur.to_vec()))?;
+            .or_else(|| (!mnt::is_sb_path(cur)).then(|| cur.to_vec()))?; // bounded: PATH_MAX, and None says that nothing is mounted there
         let port = if is_own_door(cur) { door_port(cur) } else { reg().route(cur).map(|r| r.port) };
         // A bind or alias mount, and not the one this is, if nothing stands on that; or a file system.
         let bound = alias::id_at(&name).is_some_and(|m| Some(m) != id || mnt::ns0::stands_on(m, None));
@@ -24315,7 +24315,7 @@ impl fscore::serve::Host for FscoreHost {
         // `..` does not climb above the caller's root.
         if !floor.is_empty() { return Some(if at == floor || !path_under(&at, floor) { floor.to_vec() } else { ns0_parent(&at).to_vec() }); }
         // Out of the mount, be it into the same directory: another mount's flags count there, and its names may be mount points.
-        if alias.is_some_and(|(m, _)| mnt::ns0::mount_at(ns0_parent(&at)).map(|a| a.0) != Some(m)) { return Some(ns0_parent(&at).to_vec()); }
+        if alias.is_some_and(|(m, _)| mnt::ns0::mount_at(ns0_parent(&at)).map(|a| a.0) != Some(m)) { return Some(ns0_parent(&at).to_vec()); } // bounded: PATH_MAX, and None would let the walk go on in the wrong mount
         if mnt::ns0::translate(ns0_parent(&at)).as_deref().unwrap_or(ns0_parent(&at)) == ns0_parent(dir) { None } else { Some(ns0_parent(&at).to_vec()) }
     }
     fn may_lead(&self, name: &[u8]) -> bool {
