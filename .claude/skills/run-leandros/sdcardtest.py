@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""sdcardtest - the build whose disk is an SD card (`drivers/src/blkdev_sdhci.rs`), on QEMU's emulated Raspberry Pi 4.
+
+The Pi 5 has the same block layer, but no emulator. A private `--raspi4b` variant of the tree is booted from a card with a partition
+table and the root file system in partition 2, as on a real one. The variant has sdhci.discard=1 built in, which is off by default.
+  loop     file systems are mounted from loop devices (`fpostest -M`; it was EOPNOTSUPP), and a loop device loses its file (`fpostest -L`)
+  discard  FITRIM under writes (`fpostest -t`), and the mount option `discard` on the root (`fpostest -T`). QEMU writes over what the card
+           is told to erase, so a wrong block shows in the files these read back
+  whole    no panic, no failed discard; the partition table and what is outside the partition are as they were
+Always emulated (TCG), so it takes long. Not in the default list.
+Usage: sdcardtest.py [aarch64]
+"""
+import glob
+import os
+import re
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+rid = os.environ.get("LEANDROS_RUN_ID", "x").replace("/", "_")
+VAR = f"{REPO}-sdvar-aarch64-{os.getpid()}"
+SELF_BOOTS = True
+START, MIB = 8192, 1 << 20   # first sector of the root partition
+CARD = 16 << 30              # QEMU takes only powers of two, and above 2 GiB the card is addressed by sector
+fails = []
+
+
+def check(name, ok, detail=""):
+    print(f"  {'ok  ' if ok else 'FAIL'} {name} {detail}", flush=True)
+    if not ok:
+        fails.append(name)
+
+
+def build():
+    # As kmodsuitetest: the real checkout (REPO is a view of links in a shard), and no old kernel in the copy.
+    src = os.path.dirname(os.path.realpath(os.path.join(REPO, "scripts")))
+    os.makedirs(VAR, exist_ok=True)
+    ents = [os.path.join(src, n) for n in sorted(os.listdir(src)) if n != "logs" and not n.startswith(".busy")]
+    r = subprocess.run(["cp", "-a", "--reflink=auto", *ents, VAR + "/"], capture_output=True, text=True, errors="replace")
+    if r.returncode:
+        print("FAIL: cp of tree: " + r.stderr[-300:])
+        return False
+    if os.path.realpath(os.path.join(VAR, "target")) != os.path.join(VAR, "target"):
+        print("FAIL: variant tree shares its target dir with another tree")
+        return False
+    for stale in glob.glob(os.path.join(VAR, "target", "final-aarch64", "kernel*")):
+        os.unlink(stale)
+    if os.path.exists(os.path.join(VAR, ".config")):
+        os.unlink(os.path.join(VAR, ".config"))
+    env = dict(os.environ, KMOD_ONLY="1", LEANDROS_SDHCI_KNOBS="sdhci.discard=1", LEANDROS_RUN_ID=f"{rid}-var")
+    for k in ("KMOD_TEST", "KMOD_EXTRA", "KMOD_BOARD", "LEANDROS_KCONFIG"):
+        env.pop(k, None)
+    log = os.path.join(VAR, "build.log")
+    with open(log, "w") as lg:
+        r = subprocess.run(["./scripts/build-all.sh", "--arch", "aarch64", "--raspi4b"], cwd=VAR, env=env, stdout=lg, stderr=subprocess.STDOUT)
+    if r.returncode:
+        with open(log, errors="replace") as f:
+            print(f"FAIL: variant build rc={r.returncode}\n" + "".join(f.readlines()[-25:]))
+        return False
+    return True
+
+
+def mbr():
+    t = bytearray(512)
+    t[440:444] = b"SDCT"
+    e = 446 + 16
+    t[e + 4] = 0x83
+    t[e + 8:e + 12] = START.to_bytes(4, "little")
+    t[e + 12:e + 16] = (CARD // 512 - 2 * START).to_bytes(4, "little")
+    t[510:512] = b"\x55\xaa"
+    return bytes(t)
+
+
+def make_card(root, card):
+    """`root`, an f2fs volume, as partition 2. A pattern before and after it, where nobody may write."""
+    if os.path.getsize(root) > CARD - 2 * START * 512:
+        sys.exit("FAIL: the root image does not fit on the card")
+    with open(root, "rb") as r, open(card, "wb") as c:
+        c.truncate(CARD)
+        c.write(mbr())
+        for at in (MIB, CARD - MIB):
+            c.seek(at)
+            c.write(b"\xa5" * 65536)
+        at, zero = START * 512, bytes(MIB)
+        while b := r.read(MIB):
+            if b != zero[:len(b)]:
+                c.seek(at)
+                c.write(b)
+            at += len(b)
+
+
+def outside_kept(card):
+    with open(card, "rb") as c:
+        head = c.read(512)
+        around = [c.seek(at) and c.read(65536) for at in (MIB, CARD - MIB)]
+    return head == mbr() and all(b == b"\xa5" * 65536 for b in around)
+
+
+def main():
+    if (sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "aarch64")) != "aarch64":
+        print("FAIL: only aarch64 has this machine")
+        return 1
+    q = subprocess.run(["qemu-system-aarch64", "-machine", "help"], capture_output=True, text=True, errors="replace")
+    if not re.search(r"^raspi4b\s", q.stdout, re.M):
+        print("sdcardtest: SKIP (this QEMU has no raspi4b)")
+        return 0
+    import vartree
+    vartree.guard(VAR, REPO, "aarch64", keep=False)
+    if not build():
+        return 1
+    card = os.path.join(VAR, "card.img")
+    make_card(os.path.realpath(os.path.join(VAR, "f2fs-data0-aarch64.img")) if not os.environ.get("LEANDROS_ROOT_IMAGE") else os.environ["LEANDROS_ROOT_IMAGE"], card)
+    env = dict(os.environ, LEANDROS_RUN_ID=f"{rid}-var", LEANDROS_ROOT_IMAGE=card)
+    env.pop("LEANDROS_QEMU_EXTRA", None)
+    drv = [sys.executable, os.path.join(VAR, ".claude/skills/run-leandros/driver.py")]
+
+    def d(*a, timeout):
+        p = subprocess.run(drv + list(a), capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=VAR)
+        return p.returncode, p.stdout + p.stderr
+
+    def run(cmd, to):
+        o = d("run", f"{cmd}; echo SDCT_RC=$?", str(to), timeout=to + 120)[1]
+        o = "\n".join(l for l in o.splitlines() if not re.match(r"^\[\s*\d+\.\d+\]", l))
+        print("    | " + o.strip().replace("\n", "\n    | ")[-3000:], flush=True)
+        return re.search(r"SDCT_RC=0\s*$", o, re.M) is not None, o
+
+    try:
+        # The start gives up on the prompt after some minutes and leaves the guest running; the login waits longer.
+        rc, out = d("start", "aarch64", "raspi4b", timeout=600)
+        rc, out2 = d("login", "root", "root", "900", timeout=1100)
+        if rc:
+            print("FAIL: boot or login\n" + out[-1500:] + out2[-600:])
+            return 1
+        ok, o = run("dmesg | grep -a 'sdhci. ' | while read -r l; do echo \"D: $l\"; done; grep ' / ' /proc/mounts", 120)
+        check("the root file system is in partition 2 of the card", "partition 2, labelled leandros-root" in o)
+        check("the card may be told about free blocks", "[sdhci] discard: on" in o)
+        run("mkdir -p /home/sdL /home/sdM /home/sdT /tmp/sdL /tmp/sdM", 60)
+        check("file systems on loop devices", run("/bin/fpostest -M /home/sdM /tmp/sdM", 1200)[0])
+        check("a loop device loses its file", run("/bin/fpostest -L /home/sdL /tmp/sdL", 1200)[0])
+        check("fstrim under writes", run("/bin/fpostest -t /home/sdT", 1200)[0])
+        check("mount option discard on the root", run("mount -o remount,discard / && /bin/fpostest -T /home/sdT", 1200)[0])
+        run("sync", 120)
+    finally:
+        log = ""
+        try:
+            log = d("log", timeout=60)[1]
+            with open(f"/tmp/leandros-{rid}-var-serial-full.log", errors="replace") as f:
+                log += f.read()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            d("stop", timeout=60)
+        except subprocess.TimeoutExpired:
+            pass
+    bad = [l for l in log.splitlines() if re.search(r"KERNEL PANIC|Data abort|discard failed|option discard: switched off", l)]
+    check("no panic and no failed discard in the console log", bool(log) and not bad, "; ".join(bad[:3])[:300])
+    check("nothing outside the partition was written", outside_kept(card))
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    rc = main()
+    if rc:
+        for n in fails:
+            print(f"FAIL sdcard: {n}")
+    elif not fails:
+        print("sdcardtest: done")
+    sys.exit(rc)

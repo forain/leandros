@@ -151,6 +151,7 @@ Added in the 2026-11-17 to 11-28 wave (suite names as in `SUITES`; `host:` scrip
 | `conloss` | `conlosstest.py` and `/bin/conloss`: console lines survive a flood, and `/proc/sysstat` carries the UART drop counters; it compares only its own run's lines, since a shared VM log holds earlier ones |
 | `failevid` | A failing suite saves its serial log, its full output and the host load (and, for a timeout, a CPU sample of the QEMU process) so the failure carries its own evidence |
 | `deadtimer` | `timertest deadtick` re-arms a stall inside one boot until the x86-64 LAPIC periodic tick really dies, so the fix is shown to be the thing that keeps it alive |
+| `sdcard` (opt-in, aarch64) | `sdcardtest.py` builds the `raspi4b` kernel with `sdhci.discard=1` and boots it from a card with a partition table on QEMU's emulated Pi 4: file systems mounted from loop devices, `fstrim` and the mount option `discard` through the SD card driver |
 | `sdlocktest.sh` (not in `runtests`) | [`scripts/sdlocktest.sh`](../../scripts/sdlocktest.sh): boots the QEMU `raspi4b` build with a given image as the SD card and checks the write-grant verdict (granted for an f2fs volume labelled `leandros-root`, locked with a stated reason for anything else) |
 | `usbprofile-test.sh`, `scripts/check-usbroot-nosdhci.sh` (not in `runtests`) | The Pi 5 USB-root profile builds without the SD driver and its stick image writer and tryboot staging tools work |
 
