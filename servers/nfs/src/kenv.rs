@@ -134,7 +134,8 @@ mod imp {
     use std::sync::{Mutex, OnceLock};
 
     static STORE: OnceLock<MemStore> = OnceLock::new();
-    pub fn store() -> &'static dyn PageStore { STORE.get_or_init(|| MemStore::new(16384)) }
+    pub fn heap_store() -> &'static MemStore { STORE.get_or_init(|| MemStore::new(16384)) }
+    pub fn store() -> &'static dyn PageStore { heap_store() }
     /// # Safety
     /// Both sides must be valid for `n` bytes.
     pub unsafe fn copy_raw(dst: *mut u8, src: *const u8, n: usize) -> usize { unsafe { core::ptr::copy_nonoverlapping(src, dst, n) }; 0 }
