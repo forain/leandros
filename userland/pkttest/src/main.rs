@@ -53,6 +53,8 @@ const IP: u16 = 0x0800;
 const ARP: u16 = 0x0806;
 /// "Local experimental": nothing but this test sends it.
 const TEST: u16 = 0x88b5;
+/// The second experimental one: only [`settle`] sends it.
+const LAST: u16 = 0x88b6;
 
 const EPERM: i64 = 1;
 const ENOENT: i64 = 2;
@@ -268,6 +270,23 @@ fn enter() -> Option<Net> {
 
 fn frame(dst: [u8; 6], src: [u8; 6], proto: u16, data: &[u8]) -> Vec<u8> { [&dst[..], &src, &proto.to_be_bytes(), data].concat() }
 
+/// Wait until every frame sent so far has arrived. The pair hands frames over later than send() returns, as a real link does:
+/// one that a test left on the way would come to a socket of the next test. An end's frames stay in order, so
+/// what was sent before the last one has arrived with it.
+fn settle(n: &Net) -> bool {
+    [(n.a, n.b, n.ma, n.mb), (n.b, n.a, n.mb, n.ma)].iter().all(|&(from, to, src, dst)| {
+        let (tx, rx) = (Sock::on(RAW, 0, from), Sock::on(RAW, LAST, to));
+        // Another one after a second: a full queue drops frames. Only the last of them ends the wait.
+        (0..10u8).any(|k| {
+            let f = frame(dst, src, LAST, &[k; 20]);
+            tx.send(&f, None);
+            loop {
+                match rx.recv_max(100, 0, 1000) { Ok(x) if x.0 == f => return true, Ok(_) => {}, Err(_) => return false }
+            }
+        })
+    })
+}
+
 // ── tests ────────────────────────────────────────────────────────────────────
 
 /// Without CAP_NET_RAW there is no such socket. Runs before the namespaces.
@@ -437,7 +456,9 @@ fn errors(n: &Net, c: &mut Check) {
     want.hatype = 1;
     c.eq("name", s.name(), (want, 18));
     c.eq("too long", s.send(&frame(n.mb, n.ma, TEST, &[0; 1501]), None), -EMSGSIZE);
-    c.eq("longest", s.send(&frame(n.mb, n.ma, TEST, &[0; 1500]), None), 1514);
+    let (rx, longest) = (Sock::on(RAW, TEST, n.b), frame(n.mb, n.ma, TEST, &[8; 1500]));
+    c.eq("longest", s.send(&longest, None), 1514);
+    c.ok("longest: not what was sent", rx.recv().is_ok_and(|x| x.0 == longest));
     c.eq("no header", s.send(&[0; 13], None), -EINVAL);
     c.eq("SO_TYPE", s.get::<1>(SOL_SOCKET, 3), Ok([RAW as u32]));
     c.eq("SO_DOMAIN", s.get::<1>(SOL_SOCKET, 39), Ok([AF_PACKET as u32]));
@@ -914,6 +935,7 @@ fn main() {
     for (name, f) in tests {
         if !want(name) { continue; }
         let mut c = Check(Vec::new());
+        c.ok("frames of the test before don't arrive", settle(&net));
         f(&net, &mut c);
         println!("{}: {}{}", name, if c.0.is_empty() { "PASS" } else { "FAIL " }, c.0.join("; "));
         failures += !c.0.is_empty() as i32;
