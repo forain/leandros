@@ -97,7 +97,9 @@ pub(crate) fn interrupted(rq: &RunQueue, tgid: Pid) -> bool {
 /// registers (Linux `coredump_task_exit`)?
 #[inline]
 pub(crate) fn holds(rq: &RunQueue, tgid: Pid, pid: Pid) -> bool {
-    rq.find_pid(tgid).is_some_and(|l| l.core_by != 0 && l.core_by != pid && l.group_dying != 0)
+    rq.find_pid(tgid).is_some_and(|l| l.core_by != 0 && l.core_by != pid && l.group_dying != 0
+        // Not for a writer that has left in some other way.
+        && rq.find_pid(l.core_by).is_some_and(|w| w.tgid == tgid && !w.exiting))
 }
 
 /// Sleep while [`holds`] is true for the calling thread.
