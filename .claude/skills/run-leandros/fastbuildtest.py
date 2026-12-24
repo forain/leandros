@@ -93,7 +93,7 @@ def changed_images(before, now):
 
 
 def commit_time():
-    """The time that build-all.sh gives the root image is the one of the commit: two builds of one commit are equal."""
+    """The time that build-all.sh gives the root image is the one of the commit, so that a second build of it has no step to run."""
     with open(os.path.join(SRC, "scripts/build-all.sh")) as f:
         lines = [l for l in f if l.startswith("KTAG_EPOCH=")]
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "SOURCE_DATE_EPOCH"}
