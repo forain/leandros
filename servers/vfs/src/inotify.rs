@@ -13,6 +13,8 @@
 //! (`sched::wake_poll_key`) and never takes another lock. The memory for an
 //! event is taken before it or, where that cannot be known, is asked for under
 //! it with an answer for a refusal: the event is lost, and the queue says so.
+//! Not so yet: adding a watch or a mark, and what a rename or an unmount does
+//! to the watches and notes, take small blocks under the lock without an answer.
 //!
 //! L1 scope: tmpfs directory-entry events (CREATE, DELETE, MOVED_FROM/TO),
 //! DELETE_SELF + IGNORED for a removed watched directory, IGNORED on rm_watch.
@@ -504,31 +506,48 @@ pub fn fan_take(inst: u32, e: &FanEv) -> bool {
 /// superblock.
 fn mnt_match(w: &Watch, _root: &[u8], dev: u64) -> bool { w.dev == dev }
 
+/// `f` for each instance, with `STATE` locked for one at a time, and a wake for those whose queue it changed (true). Takes no
+/// memory.
+fn each_inst(mut f: impl FnMut(&mut Instance) -> bool) {
+    let mut last = 0; // no instance has the number 0
+    while let Some(n) = { let mut st = STATE.lock(); let n = st.insts.range_mut(last + 1..).find_map(|(&n, i)| f(i).then_some(n)); n } {
+        sched::wake_poll_key(key(n));
+        last = n;
+    }
+}
+
+/// Events on `path` (inode `id`) out of `mask` are lost: the watches that ask for one of them hear of an overflow, as on Linux
+/// when there is no memory for an event.
+fn lost(path: &[u8], id: Id, mask: u32) {
+    let dev = if FANM.load(Relaxed) != 0 { Some(crate::fan_mount_of(path).1) } else { None };
+    let own = &*crate::own_path(path);
+    let parent = split(own).map(|(p, _)| p);
+    each_inst(|i| i.watches.iter().any(|w| w.mask & mask != 0 && hears(w, own, parent, id, dev)) && overflow(i));
+}
+/// Is the watch `w` on `path` (inode `id`), on its directory `parent`, or on its mount `dev`?
+fn hears(w: &Watch, path: &[u8], parent: Option<&[u8]>, id: Id, dev: Option<u64>) -> bool {
+    if w.mount { return dev == Some(w.dev); }
+    w.path == path || (id != (0, 0) && w.ino == id) || (w.isdir && parent == Some(&w.path[..]))
+}
+
 /// Mount marks: an event on `path` reaches every mark whose mount root is a
 /// prefix of it.
 fn fan_mount(path: &[u8], mask: u32, named: bool) {
     let (root, dev) = crate::fan_mount_of(path);
     let own = crate::own_path(path);
-    let mut keys: Vec<u64> = Vec::new();
-    {
-        let mut st = STATE.lock();
-        for (&inst, i) in st.insts.iter_mut() {
-            if !i.fan { continue; }
-            let mut hit = false;
-            let pid = sched::tgid_of(sched::current_pid());
-            let mut evs: Vec<Ev> = Vec::new();
-            if i.watches.iter().any(|w| !w.mount && w.path == *own && w.ignore & mask != 0) { continue; }
-            for w in i.watches.iter() {
-                if w.mount && w.ignore & mask != 0 && mnt_match(w, &root, dev) { break; }
-                if !w.mount || w.mask & mask & (FAN_EVENTS | FAN_FID_EVENTS) == 0 { continue; }
-                if mask & IN_ISDIR != 0 && w.mask & FAN_ONDIR == 0 { continue; }
-                if mnt_match(w, &root, dev) { evs.push(Ev { gen: 0, wd: w.wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS) | (mask & IN_ISDIR), cookie: pid as u32, name: path.to_vec(), ino: (0, 0), named }); break; }
-            }
-            for e in evs { hit |= push(i, e); }
-            if hit { keys.push(key(inst)); }
+    let pid = sched::tgid_of(sched::current_pid()) as u32;
+    each_inst(|i| {
+        if !i.fan || i.watches.iter().any(|w| !w.mount && w.path == *own && w.ignore & mask != 0) { return false; }
+        for w in i.watches.iter() {
+            if w.mount && w.ignore & mask != 0 && mnt_match(w, &root, dev) { return false; }
+            if !w.mount || w.mask & mask & (FAN_EVENTS | FAN_FID_EVENTS) == 0 { continue; }
+            if mask & IN_ISDIR != 0 && w.mask & FAN_ONDIR == 0 { continue; }
+            if !mnt_match(w, &root, dev) { continue; }
+            let ev = Ev { gen: 0, wd: w.wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS | IN_ISDIR), cookie: pid, name: Vec::new(), ino: (0, 0), named };
+            return push_named(i, path, b"", ev);
         }
-    }
-    wake(&keys);
+        false
+    });
 }
 
 /// A link to `id` was made: its watches now match by identity, and the open
@@ -844,14 +863,16 @@ pub fn unmounted(prefix: &[u8]) {
 struct Note { path: Arc<Vec<u8>>, id: Id, hash: u64, phash: u64, writable: bool, isdir: bool, unlinked: bool }
 static NOTES: Mutex<mm::hmap::HMap<u32, Note, 256>> = Mutex::new(mm::hmap::HMap::new());
 
-/// Without memory there is no note, and the next event on the file asks for its path again (`note_event` is false).
+/// Without memory there is no note. The next read or write asks for the path again (`note_event` is false), but nothing can tell
+/// of the close, or of the removal at the last close: those events are lost.
 pub fn note_set(ofd: u32, path: &[u8], id: Id, writable: bool, isdir: bool) {
     let path = &*crate::own_path(path);
     let hash = fnv(path);
     let phash = split(path).map_or(0, |(p, _)| fnv(p));
-    let Some(path) = fscore::room::copy(path).and_then(fscore::room::arc).ok() else { return };
     // An entry that is there is changed in place, a new one is made before the lock.
-    let _ = mm::hmap::try_put(&NOTES, ofd, Note { path, id, hash, phash, writable, isdir, unlinked: false });
+    let noted = fscore::room::copy(path).and_then(fscore::room::arc)
+        .is_ok_and(|path| mm::hmap::try_put(&NOTES, ofd, Note { path, id, hash, phash, writable, isdir, unlinked: false }).is_ok());
+    if !noted { lost(path, id, IN_DELETE_SELF | if writable { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE }); }
 }
 
 /// Emit `mask` for the description's file. False if it has no note yet.
@@ -1055,23 +1076,18 @@ pub fn fan_rename(old: &[u8], new: &[u8], isdir: bool) {
     name.push(0);
     name.extend_from_slice(new);
     let pid = sched::tgid_of(sched::current_pid()) as u32;
-    let mut keys: Vec<u64> = Vec::new();
-    {
-        let mut st = STATE.lock();
-        for (&inst, i) in st.insts.iter_mut() {
-            if !i.fan || i.fid & FAN_REPORT_NAME == 0 { continue; }
-            let hit = i.watches.iter().any(|w| {
-                if w.mask & FAN_RENAME == 0 || w.ignore & FAN_RENAME != 0 { return false; }
-                if isdir && w.mask & FAN_ONDIR == 0 { return false; }
-                if w.mount { return mnt_match(w, &ro, dno) || mnt_match(w, &rn, dnn); }
-                w.isdir && (Some(&w.path[..]) == po || Some(&w.path[..]) == pn)
-            });
-            if !hit { continue; }
-            let wd = i.watches.iter().find(|w| w.mask & FAN_RENAME != 0).map_or(0, |w| w.wd);
-            if push(i, Ev { gen: 0, wd, mask: FAN_RENAME | if isdir { IN_ISDIR } else { 0 }, cookie: pid, name: name.clone(), ino: (0, 0), named: true }) { keys.push(key(inst)); }
-        }
-    }
-    wake(&keys);
+    each_inst(|i| {
+        if !i.fan || i.fid & FAN_REPORT_NAME == 0 { return false; }
+        let hit = i.watches.iter().any(|w| {
+            if w.mask & FAN_RENAME == 0 || w.ignore & FAN_RENAME != 0 { return false; }
+            if isdir && w.mask & FAN_ONDIR == 0 { return false; }
+            if w.mount { return mnt_match(w, &ro, dno) || mnt_match(w, &rn, dnn); }
+            w.isdir && (Some(&w.path[..]) == po || Some(&w.path[..]) == pn)
+        });
+        if !hit { return false; }
+        let wd = i.watches.iter().find(|w| w.mask & FAN_RENAME != 0).map_or(0, |w| w.wd);
+        push_named(i, &name, b"", Ev { gen: 0, wd, mask: FAN_RENAME | if isdir { IN_ISDIR } else { 0 }, cookie: pid, name: Vec::new(), ino: (0, 0), named: true })
+    });
 }
 
 /// FAN_OPEN_EXEC (non-perm): execve of `path` reaches the marks that cover it.
@@ -1080,22 +1096,16 @@ pub fn fan_open_exec(path: &[u8]) {
     let parent = split(path).map(|(p, _)| p);
     let (root, dev) = crate::fan_mount_of(path);
     let pid = sched::tgid_of(sched::current_pid()) as u32;
-    let mut keys: Vec<u64> = Vec::new();
-    {
-        let mut st = STATE.lock();
-        for (&inst, i) in st.insts.iter_mut() {
-            if !i.fan { continue; }
-            if i.watches.iter().any(|w| !w.mount && w.path == path && w.ignore & FAN_OPEN_EXEC != 0) { continue; }
-            let wd = i.watches.iter().find(|w| {
-                if w.mask & FAN_OPEN_EXEC == 0 || w.ignore & FAN_OPEN_EXEC != 0 { return false; }
-                if w.mount { return mnt_match(w, &root, dev); }
-                w.path == path || (w.isdir && w.mask & FAN_ON_CHILD != 0 && parent == Some(&w.path[..]))
-            }).map(|w| w.wd);
-            let Some(wd) = wd else { continue };
-            if push(i, Ev { gen: 0, wd, mask: FAN_OPEN_EXEC, cookie: pid, name: path.to_vec(), ino: (0, 0), named: false }) { keys.push(key(inst)); }
-        }
-    }
-    wake(&keys);
+    each_inst(|i| {
+        if !i.fan || i.watches.iter().any(|w| !w.mount && w.path == path && w.ignore & FAN_OPEN_EXEC != 0) { return false; }
+        let wd = i.watches.iter().find(|w| {
+            if w.mask & FAN_OPEN_EXEC == 0 || w.ignore & FAN_OPEN_EXEC != 0 { return false; }
+            if w.mount { return mnt_match(w, &root, dev); }
+            w.path == path || (w.isdir && w.mask & FAN_ON_CHILD != 0 && parent == Some(&w.path[..]))
+        }).map(|w| w.wd);
+        let Some(wd) = wd else { return false };
+        push_named(i, path, b"", Ev { gen: 0, wd, mask: FAN_OPEN_EXEC, cookie: pid, name: Vec::new(), ino: (0, 0), named: false })
+    });
 }
 
 #[cfg(test)]
@@ -1109,6 +1119,21 @@ mod tests {
             assert!(is_joined(full, dir, name));
             assert!(!is_joined(b"/a/c", dir, name) && !is_joined(b"/ab", dir, name));
         }
+    }
+
+    /// The queues of the watches that an event would have reached say once that it is lost.
+    #[test]
+    fn lost_events() {
+        use super::*;
+        let watch = |path: &[u8], ino: Id, isdir: bool, mount: bool| Watch { gen: 0, wd: 1, mask: IN_CLOSE_WRITE, ignore: 0, surv: false, ino, isdir, multi: false, mount, fs: false, dev: 7, path: path.to_vec(), hash: 0 };
+        let hit = |w: &Watch| hears(w, b"/d/f", Some(b"/d"), (1, 2), Some(7));
+        assert!(hit(&watch(b"/d/f", (0, 0), false, false)) && hit(&watch(b"/d", (0, 0), true, false)));
+        assert!(hit(&watch(b"/other", (1, 2), false, false)) && hit(&watch(b"/", (0, 0), true, true)));
+        assert!(!hit(&watch(b"/d/g", (1, 3), false, false)) && !hit(&watch(b"/", (0, 0), true, false)));
+        assert!(!hears(&watch(b"/", (0, 0), true, true), b"/d/f", Some(b"/d"), (1, 2), Some(8)));
+        let mut i = Instance { over: false, heads: 0, fid: 0, fan: false, perm: false, owner: 0, pend: Vec::new(), evflags: 0, next_wd: 1, queue: VecDeque::with_capacity(2), bytes: 0, seq: 0, watches: Vec::new(), charge: Vec::new() };
+        assert!(overflow(&mut i) && !overflow(&mut i));
+        assert_eq!((i.queue.len(), i.queue[0].mask, i.queue[0].wd), (1, IN_Q_OVERFLOW, -1));
     }
 
     #[test]

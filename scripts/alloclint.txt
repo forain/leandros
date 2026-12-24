@@ -1,7 +1,7 @@
 kernel 71
 sched 2
 ipc 0
-servers/vfs 128
+servers/vfs 126
 servers/net 0
 servers/fscore 33
 servers/fuse 4

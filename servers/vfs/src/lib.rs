@@ -3109,7 +3109,7 @@ pub fn ofd_holder(pid: u32, id: u32) -> Option<(u32, usize)> {
     let find = |t: &mut ProcFdTable| t.fds.iter_used().find(|(_, f)| f.ofd == id).map(|(fd, _)| (t.pid, fd));
     if let Some(r) = with_tbl(pid, find).flatten() { return Some(r); }
     // One table at a time: a best-effort search (the caller re-checks).
-    all_tables().iter().find_map(|t| {
+    all_tables().into_iter().find_map(|t| {
         let mut g = t.lock();
         if g.pid == pid || g.dead { None } else { find(&mut g) }
     })
@@ -6588,8 +6588,8 @@ fn table_ref_or_create(who: u32, pid: u32) -> Option<FdTableRef> {
 
 /// Every table, for a scan: references taken under the map lock, each table
 /// locked by the caller in turn.
-fn all_tables() -> alloc::vec::Vec<FdTableRef> {
-    FD_TABLES.lock().map.values().cloned().collect()
+fn all_tables() -> fscore::room::Long<FdTableRef> {
+    fscore::room::gather(|| FD_TABLES.lock(), |m| m.map.len(), |m, l| for t in m.map.values() { l.push(t.clone()); })
 }
 
 /// The status flags of the description `id` changed (`ofd::set_status`): copy them to every descriptor of it. Of two
