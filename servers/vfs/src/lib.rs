@@ -20190,7 +20190,11 @@ fn bindpin_orphan_unlink(pid: u32, path: &[u8]) -> Option<Message> {
 /// anything else is retried a couple of times, then dropped.
 fn bindpin_orphan_gc() {
     const SELF_PID: u32 = u32::MAX;
-    for (p, tries) in mnt::orphan_take_unused() {
+    let gone = mnt::orphan_take_unused();
+    if gone.is_empty() { return; }
+    // A served file system asks for the rights of the calling thread, not of `SELF_PID`.
+    let _root = ovl::enter_root();
+    for (p, tries) in gone {
         let mut c = p.clone(); c.push(0);
         let e = reply_val(&handle_unlink(SELF_PID, c.as_ptr() as usize));
         if e >= 0 || e == -2 || e == -116 || e == -30 { continue; }
