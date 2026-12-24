@@ -241,6 +241,12 @@ sys.path.insert(0, HERE)
 os.chdir(REPO)
 import driver  # noqa: E402
 import imgclone  # noqa: E402
+import suitetest  # noqa: E402
+
+
+def alone(suite):
+    """The host test that runs `suite` in a VM of its own. Which script says whether only one architecture has it."""
+    return "host:" + {"x86_64": "suitex86.py", "aarch64": "suitea64.py"}.get(suitetest.ONLY.get(suite), "suitetest.py") + " " + suite
 
 LONGLINE_CHECK = (
     "__n=0; "
@@ -675,8 +681,8 @@ REGRESS2 = [
                 "/bin/memfdbench",
                 "host:rawwritetest.py",
                 "host:suitetest.py oomtest",
-                "host:suitetest.py nitrox86",
-                "host:suitetest.py nitrolevel",
+                alone("nitrox86"),
+                alone("nitrolevel"),
                 "host:suitetest.py cdev",
                 "host:suitetest.py vrr",
                 "host:suitetest.py drmfmts",
@@ -696,7 +702,7 @@ REGRESS2 = [
 # Fast, but without a recorded pass on both architectures: a merge must not be what finds their faults. One that has passed on
 # both moves to regress (FULL_OWN, FULL_GUEST or FULL_HOST).
 NIGHT_FIRST = [
-                *[f"host:suitetest.py {x}" for x in (
+                *[alone(x) for x in (
                     "aio", "cpuidlepoll", "cpuidleteo", "drm", "el2boot", "farun", "fuseoom", "keysel", "memfdmemfs", "memfsall", "oomfail",
                     "oomfloor", "oomtables", "smbus", "tasktabinj", "tmplazy", "uvc")],
                 "/bin/cgtest cpu", "/bin/exectest ptrace off", "/bin/i801test", "/bin/inotifytest force", "/bin/mmapfixrace brk",
@@ -709,7 +715,7 @@ NIGHT_FIRST = [
 
 # Part of regress. FULL_OWN: suites that need boot options, RAM or devices of their own, each in its own VM; oldgreetd, because the
 # kernel remembers a graphical session (vttest begins some) and has another rule for input devices from then on.
-FULL_OWN = [f"host:suitetest.py {x}" for x in (
+FULL_OWN = [alone(x) for x in (
     "memcg", "oldgreetd", "oomkfail", "oomkheap", "oomklog", "oomknofail", "oomkscatter", "oomkslow", "pidwrap", "sleepclocks", "socknomem", "sysfs")]
 FULL_GUEST = [
                 "/bin/ptytest", "/usr/libexec/leandros-sysbus seat-test", SYSBUS_CHECK, COSMICAPK_CHECK, MNT_CHECK, "/bin/mountopt",
@@ -1627,7 +1633,7 @@ HOST_TIMEOUTS["ext4rwtest.py"] = 3600
 HOST_TIMEOUTS["ext4modtest.py"] = 7200
 HOST_TIMEOUTS["hostcratetest.py"] = 1800
 HOST_TIMEOUTS["hostunittest.py"] = 900  # compiles the *-tests crates; 150 to 230 s on an idle machine
-HOST_TIMEOUTS["suitetest.py"] = 1800
+HOST_TIMEOUTS.update(dict.fromkeys(("suitetest.py", "suitex86.py", "suitea64.py"), 1800))
 HOST_TIMEOUTS["nvmodtest.py"] = 1800  # builds a kernel
 HOST_TIMEOUTS["hdmiaudtest.py"] = 900  # compiles
 HOST_TIMEOUTS["f2fsmagtest.py"] = 900
@@ -1696,7 +1702,14 @@ HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvm
                   "a64acpitest.py": "aarch64", "deadtimertest.py": "x86_64", "s3guesttest.py": "x86_64", "mcfgsegtest.py": "x86_64",
                   "hostcratetest.py": "x86_64",  # it tests the host build: once is enough, and Linux has mkfs.exfat, xfs_db, ...
                   # its 60 GiB fixture is only on the x86_64 desktop
-                  "dbreinstalltest.py": "x86_64"}
+                  "dbreinstalltest.py": "x86_64",
+                  "suitex86.py": "x86_64", "suitea64.py": "aarch64",
+                  "batlowtest.py": "x86_64",  # the fake battery is one of ACPI
+                  "s3gstest.py": "x86_64", "tlbacktest.py": "x86_64", "kexecdmitest.py": "x86_64",
+                  # It builds, under strace. The machine that builds aarch64 is a Mac, which has none; by hand on Linux it takes the
+                  # other architecture as its argument.
+                  "stepaudittest.py": "x86_64",
+                  "serialxfertest.py": "aarch64"}  # the Pi's way without a network
 
 
 # Host scripts that drive a GPU session and refuse software rendering: they cannot run on a QEMU
@@ -2773,7 +2786,7 @@ def needs_the_card_alone(gpu, cmdline, cmds):
 
 # Where every suite is run. One whose commands are all in `regress` or in `alonenight` needs no word here; harnesstest.py fails for a
 # suite that is in neither and has no entry in one of the two tables below. A suite that main() gives boot options, RAM or devices
-# counts only as "host:suitetest.py <suite>": its commands say nothing on another boot.
+# counts only as `alone(suite)`: its commands say nothing on another boot.
 #
 # Suites for a kernel with other settings (configs/<name>.config; `fleet run --kcfg <name>`): on the standard kernel they can only
 # fail, so neither list may have them. They need a nightly run of their own.
@@ -2828,8 +2841,8 @@ def where(suite, own=None):
     if suite in BY_HAND:
         return "by hand: " + BY_HAND[suite]
     night, full = set(ALONENIGHT), set(SUITES["regress"])
-    if (alone := "host:suitetest.py " + suite) in night | full or suite in (own_boot() if own is None else own):
-        need = {alone}
+    if alone(suite) in night | full or suite in (own_boot() if own is None else own):
+        need = {alone(suite)}
     else:
         need = {p for c in SUITES[suite] for p in ([c] if c in night | full else PARTS.get(c, [c]))}
     return "regress" if need <= full else "alonenight" if need <= full | night else None
