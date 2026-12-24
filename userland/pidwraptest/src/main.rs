@@ -566,34 +566,60 @@ fn case_nskill() -> u32 {
     else { fail("nskill", format!("init ended with {r}, all gone={eof}, process outside with {o}")) }
 }
 
+/// State, session and controlling terminal of process `pid`, of /proc/<pid>/stat.
+fn stat_of(pid: i32) -> Option<(char, i32, i32)> {
+    let t = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut f = t.rsplit_once(')')?.1.split_whitespace();
+    Some((f.next()?.chars().next()?, f.nth(2)?.parse().ok()?, f.next()?.parse().ok()?))
+}
+
 fn case_vtsession() -> u32 {
-    const VT: &[u8] = b"/dev/tty9\0";
+    // The last one there is. init keeps a login on it, which would take the terminal back as soon as it is hung up:
+    // it is stopped meanwhile.
+    const VT: &[u8] = b"/dev/tty6\0";
+    const VT_DEV: i32 = 4 << 8 | 6;
     const O_NOCTTY: i32 = 0o400;
-    // A session that takes the terminal, without force, and ends: its number and what it ended with.
-    let take = || {
+    let login = std::fs::read_dir("/proc").into_iter().flatten().flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        .find(|&p| matches!(stat_of(p), Some((_, sid, tty)) if sid == p && tty == VT_DEV));
+    if let Some(l) = login {
+        unsafe { kill(l, 19); }
+        let mut n = 0;
+        while stat_of(l).map(|s| s.0) != Some('T') {
+            n += 1;
+            if n > 100 { unsafe { kill(l, 18); } return fail("vtsession", format!("login {l} does not stop: {:?}", stat_of(l))); }
+            ms(20);
+        }
+    }
+    // A session that takes the terminal and ends: its number and what it ended with. `force`: also from another session.
+    let take = |force: i32| {
         let c = unsafe { fork() };
         if c == 0 {
             unsafe {
                 setsid();
                 let t = open(VT.as_ptr(), 0o2 | O_NOCTTY);
-                if t < 0 { _exit(50); }
-                if ioctl(t, 0x540E, 0i32) != 0 { _exit(errno()); }
+                if t < 0 { _exit(100 + errno()); }
+                if ioctl(t, 0x540E, force) != 0 { _exit(errno()); }
                 let mut s = 0i32;
-                if ioctl(t, 0x5429, &mut s as *mut i32) != 0 || s != getpid() { _exit(51); }
+                if ioctl(t, 0x5429, &mut s as *mut i32) != 0 || s != getpid() { _exit(99); }
                 _exit(0);
             }
         }
         (c, result(c))
     };
-    let (sid, a) = take();
+    // The login's, if there is one: with force. The second one without: the terminal has to be nobody's.
+    let (sid, a) = take(login.is_some() as i32);
     // TIOCGSID: no session, or at least not the one that ended.
     let t = unsafe { open(VT.as_ptr(), 0o2 | O_NOCTTY) };
     let mut s = 0i32;
-    let left = unsafe { ioctl(t, 0x5429, &mut s as *mut i32) } == 0 && s == sid;
+    let asked = unsafe { ioctl(t, 0x5429, &mut s as *mut i32) } == 0;
     unsafe { libc_close(t); }
-    let (_, b) = take();
-    if (a, b, left) == (0, 0, false) { pass("vtsession", "the next session gets the terminal".into()) }
-    else { fail("vtsession", format!("first session {a}, second {b} (0, 0 expected; an errno, 50: no such terminal), still of the first: {left}")) }
+    let (_, b) = take(0);
+    // It finds its terminal hung up and ends; init starts the next one.
+    if let Some(l) = login { unsafe { kill(l, 18); } }
+    if (a, b, asked, s == sid) == (0, 0, true, false) { pass("vtsession", "the next session gets the terminal".into()) }
+    else { fail("vtsession", format!("first session {a}, second {b} (0, 0 expected; an errno of TIOCSCTTY, 100 + that of open, 99: \
+                                      not its terminal), TIOCGSID worked: {asked}, session {s} after {sid}, login {login:?}")) }
 }
 
 fn case_kvmexec() -> u32 {
