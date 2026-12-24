@@ -773,6 +773,13 @@ SUITES = {
     "alonefast": ALONENEW,  # = the alonesuites commands inside regress
     "alonenew": ALONENEW + NIGHT_SLOW,
     "alonenight": ALONENIGHT,
+    # What else would be only in a collection: FleetCI's scheduled runs of main take the suites one by one (maintests.py).
+    "uptr": ["/bin/uptrtest"],
+    "idle": ["/bin/idletest"],
+    "race": ["/bin/racetest"],
+    "nosysret": ["host:suitetest.py x86exit --cmdline x86.sysret=0"],
+    "pinsserved": ["host:pinsservedtest.py"],
+    "memfsalone": ["host:suitetest.py memfsall"],  # by itself it has only commands of regress, and looks covered
     "ffreq": [FFREQ_CHECK],
     "svc": [SVC_CHECK],
     "sysbus": [SYSBUS_CHECK],
