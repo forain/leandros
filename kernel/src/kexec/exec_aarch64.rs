@@ -581,6 +581,7 @@ fn final_cpu0() -> ! {
         dec(read_stage(p.park, i));
     }
     log("\n");
+    crate::stoptest::report();
     // Bus-stage hooks (pcie-perst + bridge reset) only now: every other CPU
     // is on the park page, so none can be mid-access to RP1 when the bridge
     // goes into reset. No allocation, no timer, no locks that a parked CPU

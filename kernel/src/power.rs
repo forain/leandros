@@ -949,8 +949,7 @@ fn kernel_kexec() -> isize {
     serial_print_str(&kexec_quiesced_line(&ok, xhci, &bad));
     mm::vheap::disable(); // from here on no page table changes and no flushes: the other CPUs are about to stop
     sched::clock::CLOCK.others_stop();
-    crate::stoptest::go();
-    crate::stoptest::report();
+    crate::stoptest::go(); // `report` comes from the last CPU, once the others are off
     // `exec_jump` logs on the UART alone; this covers a line from anything it calls.
     drivers::framebuffer::console_nowait();
     crate::kexec::exec_jump()
