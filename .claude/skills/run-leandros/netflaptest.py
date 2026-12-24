@@ -69,11 +69,11 @@ def main(argv):
                     break
                 time.sleep(0.05)
             time.sleep(4)
-            marks["off"] = time.time()
             driver._monitor_send("set_link net0 off")
+            marks["off"] = driver.MONITOR_SENT_AT
             time.sleep(8)
-            marks["on"] = time.time()
             driver._monitor_send("set_link net0 on")
+            marks["on"] = driver.MONITOR_SENT_AT
 
         th = threading.Thread(target=flap)
 
