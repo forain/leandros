@@ -18,12 +18,12 @@ const MARK: usize = 4084;
 const MAGIC: u32 = 0x3043_584C; // "LXC0" to "LXC3": the digit is [`Known`]
 
 /// What is known to be right in a checkpoint: the count of reserved blocks (`MountState::resv_bad`), bit 0 of the digit, and the
-/// owner entries (`MountState::ssa_ok`), whose bit 1 says that they are not.
+/// owner entries (`MountState::ssa_ok`), bit 1.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct Known { pub resv: bool, pub ssa: bool }
 impl Known {
-    fn magic(self) -> u32 { MAGIC + ((self.resv as u32 | (!self.ssa as u32) << 1) << 24) }
-    fn of(m: u32) -> Option<Known> { (m & !(3 << 24) == MAGIC).then_some(Known { resv: m & 1 << 24 != 0, ssa: m & 2 << 24 == 0 }) }
+    fn magic(self) -> u32 { MAGIC + ((self.resv as u32 | (self.ssa as u32) << 1) << 24) }
+    fn of(m: u32) -> Option<Known> { (m & !(3 << 24) == MAGIC).then_some(Known { resv: m & 1 << 24 != 0, ssa: m & 2 << 24 != 0 }) }
 }
 /// Entries of an orphan block.
 const ORPHANS: usize = 1020;
@@ -232,7 +232,7 @@ pub(super) fn ready(ms: &mut MountState, with_wb: bool) -> Result<bool, ()> {
     ms.cache.lxcp = false;
     ms.dur.ext_free = count_ext_free(ms);
     // (/proc/mounts says so from now on)
-    vfs_server::set_mount_fs_opts(ms.port, ",nolxcp");
+    crate::show_opts(ms.port, Some(false), ms.ssa_want);
     Ok(false)
 }
 
@@ -369,10 +369,8 @@ fn head(ms: &mut MountState, l: &Layout, pack: u8, logs: &crate::LinuxLogs) -> (
     w32(&mut b, crate::CP_CKPT_FLAGS, ms.cp.flags);
     w32(&mut b, crate::CP_PACK_TOTAL, l.total);
     w32(&mut b, crate::CP_START_SUM, 1 + ms.sb.cp_payload + l.oblks);
-    // An older kernel takes the block count at its word when the private area is empty (`resv::linux_keeps_it`), and the owner entries, too
-    // (`ssafix::known_good`).
+    // An older kernel takes the block count at its word when the private area is empty (`resv::linux_keeps_it`).
     if ms.resv_bad && !ms.sb.big_cp() { w32(&mut b, crate::resv::CP_RESV_SIG, 1); }
-    if !ms.ssa_ok && !ms.sb.big_cp() { w32(&mut b, crate::ssafix::CP_SSA_SIG, 1); }
     if let Some(x) = ms.dur.lx.as_ref() {
         let mut o = crate::CP_VER_BITMAP;
         if ms.sb.cp_payload == 0 { b[o..o + x.next.sit.len()].copy_from_slice(&x.next.sit); o += x.next.sit.len(); }
