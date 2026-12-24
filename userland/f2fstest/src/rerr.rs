@@ -8,7 +8,8 @@
 //!   unmounted and mounted again, and then it must work.
 //! `rerrdata DIR`: a file with an unreadable data block: EIO for that read and that write, the volume stays writable.
 //! `rerrro DIR DEV`: a remount to read-only (`f2fs_ro=force`) whose write-back fails: the error, the volume stays read-write, fsync
-//!   and syncfs say it once per descriptor, the next remount goes through. A store that stands still between the permission and the
+//!   and syncfs say it once per descriptor, the next remount goes through. One page of a file that cannot be written: all its other
+//!   pages are on the disk. A store that stands still between the permission and the
 //!   dirty page while the volume goes read-only: the remount waits, and the store is on the disk. An unmount with a page that
 //!   cannot be written goes through.
 //! `rerrrecs DIR`: files in a checkpoint, then files that only an fsync made durable. The host kills the machine.
@@ -288,6 +289,9 @@ unsafe fn remnt(mp: &P, fl: usize) -> isize {
 }
 unsafe fn ms() -> i64 { let mut t = timespec { tv_sec: 0, tv_nsec: 0 }; clock_gettime(1, &mut t); t.tv_sec as i64 * 1000 + t.tv_nsec as i64 / 1_000_000 }
 
+#[repr(align(4096))]
+struct Block([u8; 4096]);
+
 pub unsafe fn ro(dir: &[u8], dev: &[u8]) -> i32 {
     if dir.len() > 200 || dev.len() > 200 { return 2; }
     let mut mp = P([0; 256]);
@@ -330,10 +334,50 @@ pub unsafe fn ro(dir: &[u8], dev: &[u8]) -> i32 {
     chk(b"the next remount", remnt(&mp, MS_RDONLY), 0);
     chk(b"read-write again", remnt(&mp, 0), 0);
 
-    // A store that has the permission of the read-write volume and dirties its page 200 ms later.
-    #[repr(align(4096))]
-    struct Block([u8; 4096]);
+    // One page of 40 cannot be written: all others are on the disk while the volume is read-only, and that one is reported.
+    const N: usize = 40;
     let mut b = Block([0; 4096]);
+    let q = P::new(dir, b'r', 2);
+    let qd = open(q.c(), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    let mut ok = qd >= 0;
+    for _ in 0..N { ok &= write(qd, b.0.as_ptr(), 4096) == 4096; }
+    ok &= syscall2(nr::FSYNC, qd as usize, 0) == 0;
+    let w = mmap(core::ptr::null_mut(), N * 4096, 3, 1, qd, 0);
+    ok &= !w.is_null() && w as isize != -1;
+    chk(b"file of many pages", ok as isize, 1);
+    if ok {
+        let mut hit = 0;
+        for round in 0..5u8 {
+            let before = fired();
+            if !arm(1, b"f2fswbpage") { break; }
+            for i in 0..N { core::ptr::write_volatile(w.add(i * 4096), 0x81 + round); }
+            let r = remnt(&mp, MS_RDONLY);
+            arm(0, b"");
+            hit = fired() - before;
+            if hit == 0 { chk(b"read-write", remnt(&mp, 0), 0); continue; }
+            chk(b"remount with one bad page", r, EIO);
+            chk(b"remount after the bad page", remnt(&mp, MS_RDONLY), 0);
+            let d = open(q.c(), O_RDONLY | O_DIRECT, 0);
+            let mut lost = 0;
+            for i in 0..N {
+                let n = syscall4(nr::PREAD, d as usize, b.0.as_mut_ptr() as usize, 4096, i * 4096);
+                if i == 5 { chk(b"the bad page is not on the disk", (b.0[0] != 0x81 + round) as isize, 1); }
+                else { lost += (n != 4096 || b.0[0] != 0x81 + round) as isize; }
+            }
+            close(d);
+            chk(b"good pages lost with the bad one", lost, 0);
+            chk(b"read-write after the bad page", remnt(&mp, 0), 0);
+            chk(b"fsync after the bad page", syscall2(nr::FSYNC, qd as usize, 0), EIO);
+            chk(b"fsync says that once", syscall2(nr::FSYNC, qd as usize, 0), 0);
+            break;
+        }
+        chk(b"no failure hit page 5", (hit != 0) as isize, 1);
+        munmap(w, N * 4096);
+    }
+    close(qd);
+    unlink(q.c());
+
+    // A store that has the permission of the read-write volume and dirties its page 200 ms later.
     let mut stalled = false;
     for round in 0..5u8 {
         let v = 0x70 + round;
