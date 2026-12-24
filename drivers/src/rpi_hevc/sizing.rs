@@ -42,9 +42,12 @@ pub const RESETS_MAX: u32 = 3;
 pub fn test_goes_on(bad: usize, ended_late: bool) -> bool { bad == 0 || ended_late }
 
 /// Did a job end after its timeout? `busy`: the status bit of its phase (the block's active line), `at` / `now`: the interrupt
-/// register at the timeout and later. Only a bit that was seen set and is clear now counts: a bit that never moves tells
-/// nothing, and the job may go on writing to its buffers.
-pub fn job_ended(busy: u32, at: u32, now: u32) -> bool { busy != 0 && at & busy != 0 && now & busy == 0 }
+/// register at the timeout and later. `done`: the completion bit of the phase, which `now` holds as well when the interrupt
+/// handler took it. Only a status bit that was seen set and is clear now counts, and only with the completion: a bit that never
+/// moves tells nothing, one that drops alone may be a pause, and the job may go on writing to its buffers.
+pub fn job_ended(busy: u32, done: u32, at: u32, now: u32) -> bool {
+    busy != 0 && at & busy != 0 && now & busy == 0 && done != 0 && now & done == done
+}
 
 pub const fn align_up(x: usize, a: usize) -> usize { (x + a - 1) / a * a }
 

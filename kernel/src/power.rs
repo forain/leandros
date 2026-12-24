@@ -51,6 +51,7 @@ const EPERM:  isize = -1;
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
 const EIO:    isize = -5;
 const EFAULT: isize = -14;
+const EBUSY:  isize = -16;
 #[cfg(not(all(target_arch = "aarch64", feature = "rpi5")))]
 const EOPNOTSUPP: isize = -95;
 const EINVAL: isize = -22;
@@ -899,14 +900,25 @@ fn emergency_down(why: &str) {
     }
 }
 
+/// A device may go on writing to memory that the next kernel would take as free: refuse the kexec while the system still runs.
+/// A restart through the firmware resets the device and is not asked, nor is a panic, which never comes here.
+fn kexec_refused() -> bool {
+    let (_, bad) = drivers::dma_shutdown::run(drivers::dma_shutdown::Stage::Before);
+    for n in &bad {
+        serial_print_str(&alloc::format!("[kexec] refused: {} may still write to memory; restart through the firmware (reboot) instead\n", n));
+    }
+    !bad.is_empty()
+}
+
 /// `kernel_kexec`: boot the image staged by `kexec_file_load`. EINVAL when
-/// none is loaded. Same shutdown as a restart (filesystems, NVMe CC.SHN,
+/// none is loaded, EBUSY when a device refuses it (`kexec_refused`). Same shutdown as a restart (filesystems, NVMe CC.SHN,
 /// audio, e1000e, xHCI halt + reset, but no USB VBUS off), with the HDA link
 /// held in reset (CRST), then the kexec-only driver hooks (`kexec_hooks`)
 /// and every PCI function stopped: virtio devices reset, bus mastering and
 /// MSI/MSI-X off. The arch code then stops the other CPUs and, on the last
 /// one, resets the PCI functions (kexec::devreset) and jumps.
 fn kernel_kexec() -> isize {
+    if crate::kexec::loaded().is_some() && kexec_refused() { return EBUSY; }
     if let Err(e) = crate::kexec::exec_prepare() { return e; }
     // The next kernel is not told that it follows a trial, so it would not clear
     // the firmware's flag before its own plain reset.

@@ -268,7 +268,7 @@ impl HevcBe {
                 cmds, pu, coeff, out_y: cur_y, out_c: cur_y.saturating_add(chroma_off),
                 luma_stride: cs as u32, chroma_stride: cs as u32, refs,
                 mv_base: if job.plan.mk_aux { cur.mv_phys() } else { 0 }, col_base: col, colmv_stride: align(g.w, 64),
-                extra: &extra, direct_len: 0,
+                extra: &extra, direct_len: 0, direct_guard: 0,
             };
             result = hevc_core::run(&sh.core, &job.plan, &bufs);
             drop(extra);

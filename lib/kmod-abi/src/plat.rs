@@ -30,7 +30,12 @@ pub type KDmaQuiesceFn = extern "C" fn(ctx: usize) -> bool;
 pub type KProcTextFn = extern "C" fn(ctx: usize, buf: *mut u8, cap: usize) -> isize;
 
 /// `kapi_dma_quiesce_register` stages.
-pub mod quiesce_stage { pub const DEVICE: u32 = 0; pub const BUS: u32 = 1; }
+pub mod quiesce_stage {
+    pub const DEVICE: u32 = 0;
+    pub const BUS: u32 = 1;
+    /// Asked before a kexec shuts anything down; false refuses it (-22 from a kernel that does not know it).
+    pub const BEFORE: u32 = 2;
+}
 /// `kapi_board_soc` answers: the SoC this kernel image is built for. An image with a Pi board feature runs on that board
 /// only (its console UART and GIC addresses are the board's), and unlike the device tree this also holds after a kexec,
 /// whose synthetic FDT (`linux,dummy-virt`) names no Pi hardware.

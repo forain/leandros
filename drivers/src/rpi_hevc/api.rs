@@ -139,6 +139,8 @@ pub struct PicBufs<'a> {
     pub extra: &'a [&'a DmaBuf],
     /// Bytes at `out_y` that the hardware writes and no `DmaBuf` above covers (a CAPTURE buffer it decodes into); 0 = none.
     pub direct_len: usize,
+    /// Bytes of the guard pattern right behind them; 0 = none.
+    pub direct_guard: usize,
 }
 
 /// Copy the command list into a DMA buffer (cleaned for the hardware).

@@ -2108,6 +2108,7 @@ extern "C" fn kp_probe(ctx: usize, dev: *const kmod_abi::KPlatDev) -> bool {
 }
 fn kp_hook(compat: &str) { if compat == "leandros,ktest-early2" { KP_HOOKED.fetch_add(1, Ordering::SeqCst); } }
 extern "C" fn kp_quiet(_ctx: usize) -> bool { true }
+extern "C" fn kp_busy(_ctx: usize) -> bool { false }
 
 /// kmodpi P0: platform registry (module probes, replay of early announcements), board services, vmap, DMA quiesce.
 fn kmodplat_checks(t: &mut T) {
@@ -2224,9 +2225,13 @@ fn kmodplat_checks(t: &mut T) {
     t.check(exports::kapi_dma_quiesce_register(qo, nm.as_ptr(), 7, 0, kp_quiet, 1) == 0 && drivers::dma_shutdown::has("ktest-q"), "dma_quiesce registered");
     t.check(exports::kapi_dma_quiesce_register(KmodId(60022), nm.as_ptr(), 7, 0, kp_quiet, 1) == -17, "dma_quiesce duplicate name -> -17");
     t.check(registry::registrations_of_kind(qo, RegKind::DMAQ) == 1, "dma_quiesce recorded in the registry");
+    // A hook that refuses a kexec: asked in its own stage only, gone with its owner.
+    let nb = b"ktest-before";
+    t.check(exports::kapi_dma_quiesce_register(qo, nb.as_ptr(), 12, 2, kp_busy, 1) == 0, "dma_quiesce stage 2 registered");
+    t.check(drivers::dma_shutdown::run(drivers::dma_shutdown::Stage::Before).1.contains(&"ktest-before"), "a hook of stage 2 refuses a kexec");
     let before = drivers::dma_shutdown::count();
     t.check(registry::release_all(qo), "release_all drops the dma_quiesce registration");
-    t.check(!drivers::dma_shutdown::has("ktest-q") && drivers::dma_shutdown::count() == before - 1, "quiesce entry removed after the failed init");
+    t.check(!drivers::dma_shutdown::has("ktest-q") && !drivers::dma_shutdown::has("ktest-before") && drivers::dma_shutdown::count() == before - 2, "quiesce entry removed after the failed init");
     // RP1 interrupt sources: bad arguments are refused everywhere; without an RP1 there is nothing to attach.
     extern "C" fn kp_irq(_c: usize) -> u32 { 0 }
     t.check(exports::kapi_rp1_irq_request(KmodId(0), 6, true, kp_irq, 0) == -22 && exports::kapi_rp1_irq_request(KmodId(60023), 64, true, kp_irq, 0) == -22, "rp1_irq_request bad args -> -22");

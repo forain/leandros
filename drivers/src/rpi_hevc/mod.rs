@@ -162,20 +162,23 @@ pub mod hw {
     /// wait a bounded time for the job in flight to finish: `run` holds `JOB` for both phases, so
     /// owning it means the core is idle. The wait is a counted MMIO read loop (the timer is off).
     /// False when a job never finished (the hardware may still be writing).
-    /// Nor can a job be ended that was given up after a timeout: false unless its status bit says that it is over.
+    /// Nor can a job be ended that was given up after a timeout: false for good, whatever its status bit says (it may
+    /// never have been set, or the buffers still changed after it went out).
     fn kexec_shutdown() -> bool {
         DISABLED.store(true, Ordering::SeqCst);
         let intc = INTC_VA.load(Ordering::Acquire);
         for _ in 0..4_000_000u32 {
             if JOB.try_lock().is_some() {
-                let busy = STUCK.load(Ordering::Acquire);
-                return busy == 0 || (intc != 0 && rd(intc, 0) & busy == 0);
+                return none_given_up();
             }
             if intc != 0 { let _ = rd(intc, 0); }
             core::hint::spin_loop();
         }
         false
     }
+
+    /// Asked before a kexec shuts anything down: no job was given up that may still be writing.
+    fn none_given_up() -> bool { !STUCK.load(Ordering::Acquire) }
 
     fn disable(msg: &str) {
         DISABLED.store(true, Ordering::SeqCst);
@@ -184,17 +187,20 @@ pub mod hw {
 
     fn pause_ms(ms: u64) { WQ.wait_event_timeout(|| false, ms * 1_000_000); }
 
-    /// The job of the phase with status bit `busy` ended after its timeout (`at`: the interrupt register then). Nothing can end it
+    /// The job of the phase with status bit `busy` and completion bit `done` ended after its timeout (`at`: the interrupt register then). Nothing can end it
     /// from outside: Linux's driver and device tree know no reset and no power domain for this block, and switching its
     /// firmware clock off and on only pauses it (tried on a Pi 5: every register kept its value).
-    fn ended_late(core: &Core, busy: u32, at: u32) -> bool {
+    fn ended_late(core: &Core, busy: u32, done: u32, at: u32) -> bool {
         let t0 = now_us();
         loop {
             let ic = rd(core.intc, 0);
-            let ended = sizing::job_ended(busy, at, ic);
+            // The interrupt handler clears the completion bit and keeps it in `PENDING`; polled, it stays in the register.
+            let seen = ic | PENDING.load(Ordering::Acquire) & done;
+            let ended = sizing::job_ended(busy, done, at, seen);
             if ended || now_us().wrapping_sub(t0) > 2_000_000 {
                 let regs = [RPI_CFSTATUS, RPI_CFNUM, RPI_STATUS, RPI_STATUS2].map(|r| core.r(r));
-                serial_debug(&format!("[hevc] timeout: interrupt register {:#x} -> {:#x} after {} us, at {:x?}: {}\n", at, ic, now_us().wrapping_sub(t0), regs,
+                serial_debug(&format!("[hevc] timeout: interrupt register {:#x} -> {:#x} after {} us, completion {}, at {:x?}: {}\n", at, ic, now_us().wrapping_sub(t0),
+                    if seen & done != 0 { "seen" } else { "NOT seen" }, regs,
                     if ended { "the job ended" } else { "the job did NOT end" }));
                 return ended;
             }
@@ -210,8 +216,9 @@ pub mod hw {
                 .map(|d| { d.flush(); sizing::checksum(d.bytes()) }).collect();
             if b.direct_len != 0 {
                 let va = mm::phys_to_virt(b.out_y as usize) as usize;
-                crate::kenv::hevc::dcache_clean_inval(va, b.direct_len);
-                v.push(sizing::checksum(unsafe { core::slice::from_raw_parts(va as *const u8, b.direct_len) }));
+                let len = b.direct_len + b.direct_guard;
+                crate::kenv::hevc::dcache_clean_inval(va, len);
+                v.push(sizing::checksum(unsafe { core::slice::from_raw_parts(va as *const u8, len) }));
             }
             v
         };
@@ -233,21 +240,27 @@ pub mod hw {
         true
     }
 
-    /// The status bit of a job that was given up: it may still be running.
-    static STUCK: AtomicU32 = AtomicU32::new(0);
+    /// A job was given up and may still be running.
+    static STUCK: AtomicBool = AtomicBool::new(false);
 
     /// Phase `phase` timed out with status `st`: go on if the job ends after all, or switch the decoder off for good.
     fn timed_out(core: &Core, b: &PicBufs, phase: u8, st: u32, serror: SerrorCheck) -> RunError {
-        let (off, busy) = if phase == 1 { (RunError::Phase1Timeout(st), IC_ACTIVE1_STATUS) } else { (RunError::Phase2Timeout(st), IC_ACTIVE2_STATUS) };
+        let (off, busy, done) = if phase == 1 { (RunError::Phase1Timeout(st), IC_ACTIVE1_STATUS, IC_ACTIVE1_INT) }
+            else { (RunError::Phase2Timeout(st), IC_ACTIVE2_STATUS, IC_ACTIVE2_INT) };
         let at = rd(core.intc, 0);
         if RESET.load(Ordering::Relaxed) != 0 && RESETS.fetch_add(1, Ordering::Relaxed) < sizing::RESETS_MAX
-            && ended_late(core, busy, at) && serror().is_none() && writes_ended(b) {
+            && ended_late(core, busy, done, at) && serror().is_none() && writes_ended(b) {
             core.reset_irq(); // its completion must not count for the next job
             PENDING.store(0, Ordering::Release);
             // What it wrote until then must have stayed inside its buffers.
-            return match check_guards(b) { Ok(()) => RunError::TimedOut(phase, st), Err(e) => e };
+            return match check_guards(b).and_then(|()| check_direct(b)) { Ok(()) => RunError::TimedOut(phase, st), Err(e) => e };
         }
-        STUCK.store(busy, Ordering::Release);
+        STUCK.store(true, Ordering::Release);
+        // Here too: a timeout in the boot self-test comes before any `bring_up`.
+        crate::kenv::dma_quiesce_register("hevc", kexec_shutdown);
+        if !crate::kenv::kexec_refuse_register("hevc-job", none_given_up) {
+            serial_debug("[hevc] a kexec cannot be refused: do not use one before a restart through the firmware\n");
+        }
         disable(&format!("[hevc] phase {} timeout: decoder disabled until reboot\n", phase));
         off
     }
@@ -261,6 +274,16 @@ pub mod hw {
             }
         }
         Ok(())
+    }
+
+    /// The guard behind a CAPTURE buffer that the hardware decodes into. After a late end only: the caller checks it after a success.
+    fn check_direct(b: &PicBufs) -> Result<(), RunError> {
+        if b.direct_guard == 0 { return Ok(()); }
+        let va = mm::phys_to_virt(b.out_y as usize) as usize + b.direct_len;
+        crate::kenv::hevc::dcache_clean_inval(va, b.direct_guard);
+        if sizing::guard_intact(unsafe { core::slice::from_raw_parts(va as *const u8, b.direct_guard) }) { return Ok(()); }
+        disable("[hevc] DMA overrun buffer=capture\n");
+        Err(RunError::Overrun("capture"))
     }
 
     /// Latched completion bits (`IC_ACTIVE1_INT` / `IC_ACTIVE2_INT`) set by the interrupt handler.

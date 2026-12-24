@@ -215,7 +215,7 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
         sizing::fill_guard(unsafe { core::slice::from_raw_parts_mut((va + fb) as *mut u8, g) });
         dcache_clean_inval(va, fb + g);
     }
-    let r = run(sess, hw, f, &jsps, &jpps, &dpb, &dpb_cap, need_mv, &chunks, &mut src, ns, col128, fb, direct.map_or(0, |_| cap.phys));
+    let r = run(sess, hw, f, &jsps, &jpps, &dpb, &dpb_cap, need_mv, &chunks, &mut src, ns, col128, fb, direct.map(|g| (cap.phys, g)));
     if hw.leak {
         if !f.cap_bufs.is_empty() { f.keep.store(true, core::sync::atomic::Ordering::Release); }
         sess.leak();
@@ -252,9 +252,9 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
 
 #[allow(clippy::too_many_arguments)]
 fn run(sess: &mut Session, hw: &mut Hw, f: &FrameIn, jsps: &Sps, jpps: &Pps, dpb: &[DpbEntry], dpb_cap: &[Option<usize>; 16],
-       need_mv: bool, chunks: &[(usize, usize, usize)], src: &mut DmaBuf, ns: usize, col128: bool, fb: usize, direct: usize) -> Result<(), &'static str> {
+       need_mv: bool, chunks: &[(usize, usize, usize)], src: &mut DmaBuf, ns: usize, col128: bool, fb: usize, direct: Option<(usize, usize)>) -> Result<(), &'static str> {
     let (w, h) = (jsps.width, jsps.height);
-    if !sess.ensure(f.cap_idx, w, h, fb, need_mv, direct) { return Err("out of DMA memory"); }
+    if !sess.ensure(f.cap_idx, w, h, fb, need_mv, direct.map_or(0, |d| d.0)) { return Err("out of DMA memory"); }
     let mut offs = Vec::new();
     let mut pos = 0usize;
     for c in chunks {
@@ -345,7 +345,7 @@ fn run(sess: &mut Session, hw: &mut Hw, f: &FrameIn, jsps: &Sps, jpps: &Pps, dpb
             cmds: hw.cmds.as_ref().ok_or("no cmd buffer")?, pu: hw.pu.as_ref().ok_or("no pu buffer")?, coeff: hw.coeff.as_ref().ok_or("no coeff buffer")?,
             out_y: cur_y, out_c: cur_y + hh * 128, luma_stride: cs, chroma_stride: cs,
             refs, mv_base: if plan.mk_aux { cur_mv } else { 0 }, col_base: col, colmv_stride: sizing::colmv_stride(w) as u32,
-            extra: &extra, direct_len: if direct != 0 { fb } else { 0 },
+            extra: &extra, direct_len: direct.map_or(0, |_| fb), direct_guard: direct.map_or(0, |d| d.1),
         };
         match hw.core.run(&plan, &bufs, hw.serror) {
             Ok(()) => return Ok(()),

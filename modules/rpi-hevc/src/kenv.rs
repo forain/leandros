@@ -93,3 +93,18 @@ pub fn dma_quiesce_register(name: &'static str, f: fn() -> bool) {
     QUIESCE.store(f as usize, core::sync::atomic::Ordering::Release);
     let _ = plat::dma_quiesce_register(name, plat::quiesce_stage::DEVICE, quiesce_tramp, 0);
 }
+
+static REFUSE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+extern "C" fn refuse_tramp(_ctx: usize) -> bool {
+    let f = REFUSE.load(core::sync::atomic::Ordering::Acquire);
+    if f == 0 { return true; }
+    // SAFETY: stored from a `fn() -> bool` below.
+    let f: fn() -> bool = unsafe { core::mem::transmute(f) };
+    f()
+}
+/// Register a hook that refuses a kexec by answering false. False when the kernel did not take it.
+pub fn kexec_refuse_register(name: &'static str, f: fn() -> bool) -> bool {
+    use kmod_kapi::plat;
+    REFUSE.store(f as usize, core::sync::atomic::Ordering::Release);
+    plat::dma_quiesce_register(name, plat::quiesce_stage::BEFORE, refuse_tramp, 0).is_ok()
+}

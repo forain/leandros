@@ -8,7 +8,11 @@
 //! registers one hook here at attach time; `kernel/src/power.rs` runs them
 //! with interrupts off, after the last disk write and before the jump.
 //!
-//! Two stages: `Device` hooks stop one engine each (rings, channels,
+//! A `Before` hook only answers: false refuses the kexec while the system still runs
+//! (a job that nothing can stop may go on writing to memory). A restart through the
+//! firmware does not ask it.
+//!
+//! Then two stages: `Device` hooks stop one engine each (rings, channels,
 //! controllers) while the bus still answers; `Bus` hooks then take the
 //! whole interconnect down (PCIe PERST# + bridge reset) so nothing behind
 //! it can master again. Hooks must be bounded, lock-free (or `try_lock`)
@@ -18,6 +22,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stage {
+    /// Asked before anything is shut down for a kexec, in task context: false = refuse it. Stops nothing.
+    Before,
     /// Stop one DMA engine; the bus it sits on still works.
     Device,
     /// Reset or isolate a bus; runs after every `Device` hook.
