@@ -369,6 +369,10 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
             drivers::blkdev::describe(x).map_or(false, |d| off < d.start_bytes.saturating_add(d.bytes) && d.start_bytes < off.saturating_add(len))
                 && (crate::f2fsfs::dev_mounted(x) || crate::fstype::dev_mounted(x))
         }),
+        fs_hits: |i, off, len| core::iter::once(i).chain(drivers::blkdev::part_indices(i)).any(|x| {
+            drivers::blkdev::describe(x).map_or(false, |d| off < d.start_bytes.saturating_add(d.bytes) && d.start_bytes < off.saturating_add(len))
+                && (crate::f2fsfs::dev_mounted(x) || crate::fstype::dev_mounted_here(x))
+        }),
         start_stop: |i, cdb| {
             let Some(op) = drivers::blockdev::start_stop_op(&cdb) else { return -25 };
             let _claim = if op & 1 == 0 { match drivers::blkdev::claim_eject(i) { Some(c) => Some(c), None => return -16 } } else { None };

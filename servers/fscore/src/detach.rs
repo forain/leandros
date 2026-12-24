@@ -38,10 +38,16 @@ pub trait Detached: Send + Sync {
 static LIST: Mutex<BTreeMap<u32, Arc<dyn Detached>>> = Mutex::new(BTreeMap::new());
 static N: AtomicUsize = AtomicUsize::new(0);
 /// What the unmount of a mount is known by while it is under way: the block device, or the port when there is none (a daemon's
-/// or a network server's files).
+/// or a network server's files), or both when a daemon writes the device (`fuseblk`): the device is taken until the daemon is through,
+/// but nobody waits for it as for a disk.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Who { Dev(usize), Port(u32) }
-impl Who { pub fn of(dev: Option<usize>, port: u32) -> Who { dev.map_or(Who::Port(port), Who::Dev) } }
+pub enum Who { Dev(usize), Port(u32), Served(usize, u32) }
+impl Who {
+    /// `served`: the end of the mount waits for a daemon.
+    pub fn of(dev: Option<usize>, port: u32, served: bool) -> Who {
+        match dev { None => Who::Port(port), Some(d) if served => Who::Served(d, port), Some(d) => Who::Dev(d) }
+    }
+}
 /// The mounts that left the registry (or their mount list) but whose server still syncs and holds the device's fence.
 /// Lock order: the filesystem's own mount list -> LIST -> FINALIZING.
 /// With the number of the entry, which only grows, and the port for [`settle`] ([`NO_PORT`]: not to be waited for).
@@ -76,7 +82,12 @@ pub fn register(e: Arc<dyn Detached>) {
 
 /// True when a detached mount or a finalizing teardown still holds block device `dev`.
 pub fn dev_busy(dev: usize) -> bool {
-    LIST.lock().values().any(|e| e.dev() == Some(dev)) || FINALIZING.lock().iter().any(|e| e.0 == Who::Dev(dev))
+    LIST.lock().values().any(|e| e.dev() == Some(dev))
+        || FINALIZING.lock().iter().any(|e| matches!(e.0, Who::Dev(d) | Who::Served(d, _) if d == dev))
+}
+/// [`dev_busy`] with a file system of the kernel, not with that of a daemon.
+pub fn dev_busy_here(dev: usize) -> bool {
+    LIST.lock().values().any(|e| e.dev() == Some(dev) && e.by_last_user()) || FINALIZING.lock().iter().any(|e| e.0 == Who::Dev(dev))
 }
 /// The block device of the detached mount on `port`.
 pub fn dev_of(port: u32) -> Option<usize> { LIST.lock().get(&port).and_then(|e| e.dev()) }
@@ -84,7 +95,7 @@ pub fn dev_of(port: u32) -> Option<usize> { LIST.lock().get(&port).and_then(|e| 
 /// meanwhile. Returns the number of the mark (not 0), for [`finalizing_end`].
 #[must_use]
 pub fn finalizing_begin(who: Who) -> u64 { push(&mut FINALIZING.lock(), who, NO_PORT) }
-/// Unmounts of block-device mounts under way (plain umount or reaper).
+/// Unmounts of block-device mounts under way (plain umount or reaper), without those that wait for a daemon.
 pub fn finalizing() -> bool { FINALIZING.lock().iter().any(|e| matches!(e.0, Who::Dev(_))) }
 /// The mark `nr` goes, and no other: one teardown may be marked twice (by the umount that was killed and by the reaper), in any
 /// order, and [`settle`] waits for the reaper's.
@@ -107,7 +118,7 @@ const QUIET_NS: u64 = 1_000_000_000;
 
 /// Wait for the unmounts under way now, not for those that begin later. sync(2) needs it: a mount that is being torn down is in
 /// no list any more and takes no sync, the teardown writes its data. `pause` sleeps for a moment; false: give up (a kill).
-/// A block device is waited for until it is through. The others depend on a server, which may be any user's process: for them the
+/// A block device of a file system in the kernel is waited for until it is through. The others depend on a server, which may be any user's process: for them the
 /// wait ends after a second (`now`, in ns) in which no unmount ended and no page was written, as that of sync(2) for a mounted one.
 /// `dirty`: the pages of the mount on a port that are still to be written.
 pub fn wait_begun(pause: &mut dyn FnMut() -> bool, now: &dyn Fn() -> u64, dirty: &dyn Fn(u32) -> usize) {
@@ -117,7 +128,7 @@ pub fn wait_begun(pause: &mut dyn FnMut() -> bool, now: &dyn Fn() -> u64, dirty:
     let left = || {
         let (mut from, mut n) = (0, 0);
         loop {
-            let next = FINALIZING.lock().iter().find_map(|e| match e.0 { Who::Port(p) if (from..end).contains(&e.1) => Some((p, e.1)), _ => None });
+            let next = FINALIZING.lock().iter().find_map(|e| match e.0 { Who::Port(p) | Who::Served(_, p) if (from..end).contains(&e.1) => Some((p, e.1)), _ => None });
             let Some((port, nr)) = next else { return n };
             n += 1 + dirty(port);
             from = nr + 1;
@@ -160,7 +171,7 @@ fn take(ports: core::ops::RangeInclusive<u32>, ok: impl Fn(&dyn Detached) -> boo
     let mut g = LIST.lock();
     let port = *g.range(ports).find(|(_, e)| ok(&***e) && !e.busy())?.0;
     let e = g.remove(&port)?;
-    let nr = push(&mut FINALIZING.lock(), Who::of(e.dev(), port), if e.by_last_user() { port } else { NO_PORT });
+    let nr = push(&mut FINALIZING.lock(), Who::of(e.dev(), port, !e.by_last_user()), if e.by_last_user() { port } else { NO_PORT });
     N.store(g.len(), Ordering::Release); // after the mark: `note` sees one of the two
     Some((e, nr))
 }
