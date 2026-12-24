@@ -148,6 +148,8 @@ pub trait PageStore: Sync {
     /// Let others run for a moment (sleeps where the context allows it). Never call it with a lock held, a `spin::RwLock`
     /// included: those are not counted as a context that must not sleep.
     fn wait(&self);
+    /// Let interrupts and other tasks in, in a long loop that does not wait for anything.
+    fn breathe(&self) {}
     /// A fill was refused for lack of memory and the caller has already throttled and written back:
     /// let the OOM policy act. True: retry; false: give up with ENOMEM (this task is being killed,
     /// or nothing can be killed).
@@ -470,6 +472,8 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
     let mut buffered = false;
     let lim = if pinrun { PIN_RUN } else { 16 };
     let mut retries = 0u32;
+    // There was no room for a page of a file in memory: no further fill in this call, each may look through the whole cache.
+    let mut dry = false;
     let tail = |cur: u64| (cur - pos) as isize;
     let mut bounce = core::mem::MaybeUninit::<[u8; BOUNCE]>::uninit();
     while cur < end {
@@ -548,7 +552,7 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
             }
             Run::Miss => {
                 let req = ((end - pg * PAGE + PAGE - 1) / PAGE) as usize;
-                match fill(fm, ino, key, size, pg, req, Mode::Read, false, fault) {
+                match if dry { Err(FillErr::NoRoom) } else { fill(fm, ino, key, size, pg, req, Mode::Read, false, fault) } {
                     Ok(_) => {}
                     Err(FillErr::Resize) => {
                         retries += 1;
@@ -569,6 +573,9 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
                     // A file in memory has nothing to read elsewhere: a page that is not cached is a hole. Only this page: those
                     // behind it may be cached.
                     Err(FillErr::NoRoom) if fm.policy == WritePolicy::Memory => {
+                        dry = true;
+                        if st.fatal() { return if cur > pos { tail(cur) } else { neg(Errno(4)) }; }
+                        st.breathe();
                         if let Some(s) = st.file_size(key) { end = end.min(s); }
                         if cur >= end { break; }
                         let n = (end.min((pg + 1) * PAGE) - cur) as usize;

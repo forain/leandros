@@ -63,6 +63,8 @@ pub struct MemStore {
     /// Test hook: runs once when the next fill has ended (its page is published, or given up), before the caller goes on.
     pub after_fill: Mutex<Option<alloc::boxed::Box<dyn FnOnce() + Send>>>,
     pub stat_fills: core::sync::atomic::AtomicUsize,
+    /// Calls of `make_room`, each of which may scan the whole cache in the kernel.
+    pub stat_rooms: core::sync::atomic::AtomicUsize,
     pub stat_fill_pages: core::sync::atomic::AtomicUsize,
 }
 
@@ -82,7 +84,7 @@ impl MemStore {
         MemStore { arena, base, inner: Mutex::new(Inner { files: BTreeMap::new(), used: alloc::vec![false; pages],
             refs: BTreeMap::new(), next_token: 1, epoch: 0, shrinks: 0 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
             fail_copy_from: Default::default(), cheap_pins: Default::default(), absent_dst: Default::default(), absent_src: Default::default(), bad_src: Default::default(), drop_in_copy_from: Default::default(), fail_copy_to: Default::default(), kill_in_copy_to: Default::default(), kill_in_copy_from: Default::default(),
-            truncate_at_pin: core::sync::atomic::AtomicU64::new(u64::MAX), late_store: Mutex::new(None), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), scan_refused: Default::default(), after_fill: Mutex::new(None), stat_fills: Default::default(), stat_fill_pages: Default::default() }
+            truncate_at_pin: core::sync::atomic::AtomicU64::new(u64::MAX), late_store: Mutex::new(None), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), scan_refused: Default::default(), after_fill: Mutex::new(None), stat_fills: Default::default(), stat_rooms: Default::default(), stat_fill_pages: Default::default() }
     }
     fn idx(&self, phys: usize) -> usize { (phys - self.base) / PG }
     /// The first dirty page of `key` from page `from` on (`mm::pagecache::first_dirty`).
@@ -179,7 +181,7 @@ impl PageStore for MemStore {
         f.ra_next = pg + n as u64;
         n
     }
-    fn make_room(&self, _n: usize, _over: bool) -> bool { true }
+    fn make_room(&self, _n: usize, _over: bool) -> bool { self.stat_rooms.fetch_add(1, core::sync::atomic::Ordering::Relaxed); true }
     fn begin_fill(&self, key: u64, pg: u64, want: usize) -> Option<(u32, usize)> {
         let mut g = self.inner.lock();
         let token = g.next_token; g.next_token += 1;
