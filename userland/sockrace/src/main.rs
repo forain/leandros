@@ -52,6 +52,8 @@ extern "C" {
     fn _exit(c: i32) -> !;
     fn kill(p: i32, s: i32) -> i32;
     fn alarm(s: u32) -> u32;
+    fn getrlimit(w: i32, l: *mut [u64; 2]) -> i32;
+    fn setrlimit(w: i32, l: *const [u64; 2]) -> i32;
     fn sigaction(s: i32, a: *const SigAct, o: *mut SigAct) -> i32;
     fn syscall(n: i64, ...) -> i64;
     fn memfd_create(n: *const u8, f: u32) -> i32;
@@ -77,6 +79,9 @@ const PASSCRED: i32 = 16;
 const EINTR: i32 = 4;
 const EBADF: i32 = 9;
 #[cfg(target_arch = "x86_64")] const SYS_TKILL: i64 = 200;
+#[cfg(target_arch = "x86_64")] const SYS_CLONE: i64 = 56;
+#[cfg(target_arch = "aarch64")] const SYS_CLONE: i64 = 220;
+const SYS_CLOSE_RANGE: i64 = 436;
 #[cfg(target_arch = "aarch64")] const SYS_TKILL: i64 = 130;
 #[cfg(target_arch = "x86_64")] const SYS_GETTID: i64 = 186;
 #[cfg(target_arch = "aarch64")] const SYS_GETTID: i64 = 178;
@@ -505,6 +510,77 @@ fn redirect_accept(o: &mut Out) {
     }
 }
 
+/// A blocked accept has the number of its descriptor from the start and keeps it: no other call gets it or can use it, and it is
+/// free again however the accept ends.
+fn accept_number(o: &mut Out) {
+    let free = |fd: i32| { let d = unsafe { dup(fd) }; if d >= 0 { shut(d); } d };
+    let status = |kid: i32| { let mut st = 0; unsafe { waitpid(kid, &mut st, 0); } if st & 0x7f == 0 { st >> 8 & 0xff } else { -(st & 0x7f) } };
+    let act = SigAct { f: nothing as *const () as usize, mask: [0; 16], flags: 0, rest: 0 };
+    unsafe { sigaction(10, &act, std::ptr::null_mut()); }
+    for (name, dom, ty) in KINDS {
+        if ty == DGRAM { continue; }
+        let (l, a) = sock(dom, ty);
+        let n = free(l);
+
+        let t = block(l, Do::Accept);
+        let next = free(l);
+        let onto = res(unsafe { dup2(l, n) } as isize);
+        let shut_it = res(unsafe { close(n) } as isize);
+        let range = res(unsafe { syscall(SYS_CLOSE_RANGE, n as i64, n as i64, 0i64) } as isize);
+        let still = free(l);
+        // A child has no such call: the number is free there.
+        let kid = unsafe { fork() };
+        if kid == 0 { unsafe { _exit(dup(l)) } }
+        let child = status(kid);
+        let c = conn(dom, ty, &a);
+        let r = t.wait().map(|x| x.0);
+        o.say(next == n + 1 && onto == Err(16) && shut_it == Err(EBADF) && range == Ok(0) && still == n + 1 && child == n && r == Some(Ok(n as usize)),
+              &format!("the number of a blocked accept, {name}"),
+              &format!("free before {n}, meanwhile {next}, dup2 to it {onto:?}, close {shut_it:?}, close_range {range:?}, free after them {still}, in a child {child}, accept {r:?}"));
+        if let Some(Ok(s)) = r { shut(s as i32); }
+        if let Ok(c) = c { shut(c); }
+
+        // A signal ends the call.
+        let t = block(l, Do::Accept);
+        unsafe { syscall(SYS_TKILL, t.tid.load(SeqCst), 10i64); }
+        let r = t.wait().map(|x| x.0);
+        let after = free(l);
+        o.say(r == Some(Err(EINTR)) && after == n, &format!("the number after a signal, {name}"), &format!("free before {n}, accept {r:?}, free after {after}"));
+
+        // Without a free number the call doesn't wait.
+        let mut lim = [0u64; 2];
+        unsafe { getrlimit(7, &mut lim); setrlimit(7, &[n as u64, lim[1]]); }
+        let t = block(l, Do::Accept);
+        let r = t.wait().map(|x| x.0);
+        unsafe { setrlimit(7, &lim); }
+        let after = free(l);
+        o.say(r == Some(Err(24)) && after == n, &format!("accept at the descriptor limit, {name}"), &format!("{r:?}, free after {after}, before {n}"));
+        if r.is_none() { return; } // it still waits
+
+        // An execve ends the call.
+        let kid = unsafe { fork() };
+        if kid == 0 {
+            let _t = block(l, Do::Accept);
+            let a = [b"/proc/self/exe\0".as_ptr(), b"-free\0".as_ptr(), std::ptr::null()];
+            unsafe { execv(a[0], a.as_ptr()); _exit(255) }
+        }
+        let after = status(kid);
+        o.say(after == n, &format!("the number after an execve, {name}"), &format!("free before {n}, in the new program {after}"));
+
+        // Another process with the same table is killed in the call.
+        let kid = unsafe { syscall(SYS_CLONE, 0x400i64 | 17, 0i64, 0i64, 0i64, 0i64) } as i32; // CLONE_FILES | SIGCHLD
+        if kid == 0 { unsafe { accept(l, std::ptr::null_mut(), std::ptr::null_mut()); _exit(0) } }
+        ms(100);
+        let next = free(l);
+        unsafe { kill(kid, 9); }
+        let st = status(kid);
+        let after = free(l);
+        o.say(next == n + 1 && st == -9 && after == n, &format!("the number after a kill of a process that shares the table, {name}"),
+              &format!("free before {n}, meanwhile {next}, afterwards {after}"));
+        shut(l);
+    }
+}
+
 fn redirect_send(o: &mut Out) {
     for (name, dom, ty) in KINDS {
         if ty == DGRAM { continue; }
@@ -847,7 +923,7 @@ fn build(shape: &str, w: i32) -> Vec<i32> {
 }
 
 fn nomem(o: &mut Out, inject: bool) {
-    extern "C" { fn setrlimit(r: i32, l: *const [u64; 2]) -> i32; fn pipe(p: *mut i32) -> i32; }
+    extern "C" { fn pipe(p: *mut i32) -> i32; }
     if inject && std::fs::metadata(KNOB).is_err() { return o.say(false, "nomem", &format!("{KNOB} missing (boot with kmem.failinj=1)")); }
     let mut lim = [4096u64, 4096];
     unsafe { if setrlimit(7, &lim) != 0 { lim[0] = 2048; setrlimit(7, &lim); } }
@@ -992,6 +1068,8 @@ fn main() {
         Some("-b") => return bench(),
         // The new image of `exec`.
         Some("-closed") if a.len() == 3 => { let f = |i: usize| a[i].parse().unwrap(); shut(f(1)); unsafe { write(f(2), b"c".as_ptr(), 1); } ms(60_000); return; }
+        // The new image of `accept_number`: the lowest free number.
+        Some("-free") => std::process::exit(unsafe { dup(0) }),
         Some("-sleep") => { ms(20_000); return; }
         Some("-c") if a.len() >= 2 => a[1].as_str(),
         None => "",
@@ -1003,7 +1081,7 @@ fn main() {
     if on("foreign") { for op in ["send", "send seqpacket", "sendmsg", "sendmsg seqpacket", "recv", "recv seqpacket", "recvmsg"] { foreign(&mut o, op, secs); } }
     if on("fresh") { fresh(&mut o, if only.is_empty() { 15 } else { secs.max(15) }); }
     if on("redirect") { redirect(&mut o); }
-    if on("accept") { redirect_accept(&mut o); }
+    if on("accept") { redirect_accept(&mut o); accept_number(&mut o); }
     if on("send") { redirect_send(&mut o); }
     if on("stop") { stop(&mut o); }
     if on("exec") { exec(&mut o); }
