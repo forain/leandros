@@ -5834,21 +5834,23 @@ impl TimerFdEntry {
                abs_realtime: false, might_cancel: false, canceled: false, edges: 0 }
     }
     /// Recompute the pending-expiration count against the monotonic clock, folding any missed periods into `expirations`
-    /// and rearming the deadline; a one-shot is disarmed. True if anything expired. Non-consuming. FIONREAD, poll and read all
+    /// and rearming the deadline; a one-shot is disarmed. True if it became readable: a period that ends while the one before is
+    /// not read is no edge and wakes nobody (Linux restarts the timer at the read). Non-consuming. FIONREAD, poll and read all
     /// use it, so none under-reports an expiry.
     fn fold(&mut self, now: u64) -> bool {
         if !self.armed || now < self.deadline_ns { return false; }
-        self.edges = self.edges.wrapping_add(1);
+        let first = self.expirations == 0;
+        if first { self.edges = self.edges.wrapping_add(1); }
         if self.interval_ns == 0 {
             self.expirations = self.expirations.saturating_add(1);
             self.armed = false;
-            return true;
+            return first;
         }
         let n = (now - self.deadline_ns) / self.interval_ns + 1;
         self.expirations = self.expirations.saturating_add(n);
         // The end of time, as in settime: no wrap into the past.
         self.deadline_ns = self.deadline_ns.saturating_add(n.saturating_mul(self.interval_ns)).min(TIMERFD_NEVER);
-        true
+        first
     }
 }
 
@@ -5863,7 +5865,8 @@ fn timerfd_with<T>(id: SlotId, f: impl FnOnce(&mut TimerFdEntry) -> T) -> Option
     let now = sched::monotonic_ns();
     let mut t = TIMERFDS.lock();
     let e = t.get(id)?;
-    e.fold(now);
+    // The tick finds nothing new any more: the others that wait for it are woken there.
+    if e.fold(now) { sched::request_poll_wake_key(timerfd_key(id)); }
     Some(f(e))
 }
 
