@@ -155,7 +155,7 @@ pub const BUILTIN: &[TypeEntry] = &[
     #[cfg(feature = "nfs")]
     TypeEntry { name: "nfs4", flags: FsTypeFlags::NET, params: NFS },
     TypeEntry { name: "fuse", flags: FsTypeFlags::USERNS_MOUNT, params: FUSE },
-    TypeEntry { name: "fuseblk", flags: FsTypeFlags::USERNS_MOUNT | FsTypeFlags::REQUIRES_DEV, params: FUSE },
+    TypeEntry { name: "fuseblk", flags: FsTypeFlags::REQUIRES_DEV, params: FUSE },
 ];
 
 /// Builtin type lookup (`fuse.<subtype>` is the `fuse` type).
@@ -382,7 +382,7 @@ mod tests {
         assert!(r.get("fuse.sshfs").is_some());
         assert_eq!(r.get("fuseblk.ntfs").map(|t| t.name()), Some("fuseblk"));
         assert!(r.get("fusey.x").is_none());
-        for t in ["ext2", "ext3", "ext4"] {
+        for t in ["ext2", "ext3", "ext4", "fuseblk"] {
             let f = r.get(t).unwrap().flags().0;
             assert!(f & FsTypeFlags::REQUIRES_DEV != 0 && f & FsTypeFlags::USERNS_MOUNT == 0, "{t}");
         }

@@ -1,8 +1,8 @@
 //! FUSE as a loadable module (`CONFIG_FUSE_FS=m`): the same server crate as the built-in `drv-fuse-fs`,
 //! built over the generic `kapi_*` file-system group instead of the kernel crates
 //! (`servers/fuse/src/kenv.rs` is the only file that differs). The module owns `/dev/fuse` (a
-//! `kapi_chrdev_*` device, char 10:229) and the `fuse` file-system type; the kernel owns the mount
-//! (`mount_module`), the dcache/icache (`fscore::serve`) and the page cache (`ModKStore`).
+//! `kapi_chrdev_*` device, char 10:229) and the `fuse` and `fuseblk` file-system types; the kernel owns the mount
+//! (`mount_module`, which claims the block device of a `fuseblk` mount), the dcache/icache (`fscore::serve`) and the page cache (`ModKStore`).
 //! `mount(2)` takes the daemon's descriptor as `fd=N` and turns it into the connection with
 //! `kapi_fd_chrdev`. docs/design/fs-module-abi.md.
 #![no_std]
@@ -16,19 +16,20 @@ use kmod_fs::abi::{sys_fsk, KChrFd, KChrOps};
 use kmod_fs::shim;
 use kmod_rt::{kerr, kinfo};
 
-// `fs fuse`: mount(2) of "fuse"/"fuse.<sub>" autoloads this module; `char 10 229`: so does opening /dev/fuse; `devnode`: boot creates the static /dev/fuse node (0666) so the open can happen before the first load.
-kmod_rt::module! { name: "fuse", init: init, exit: exit, alias: ["fs fuse", "char 10 229", "devnode fuse 10 229 0666"] }
+// `fs fuse`, `fs fuseblk`: mount(2) of "fuse"/"fuse.<sub>" and "fuseblk" autoloads this module; `char 10 229`: so does opening /dev/fuse; `devnode`: boot creates the static /dev/fuse node (0666) so the open can happen before the first load.
+kmod_rt::module! { name: "fuse", init: init, exit: exit, alias: ["fs fuse", "fs fuseblk", "char 10 229", "devnode fuse 10 229 0666"] }
 
 const CHR_CTX: usize = 0x4655_5345; // "FUSE"
 static CHR: AtomicI64 = AtomicI64::new(0);
 
-struct FuseType;
-static TYPE: FuseType = FuseType;
+/// `blk`: the source is a block device, which the kernel claims for the mount; the daemon does the I/O itself.
+struct FuseType { blk: bool }
+static TYPES: [FuseType; 2] = [FuseType { blk: false }, FuseType { blk: true }];
 
 impl FsType for FuseType {
-    fn name(&self) -> &'static str { "fuse" }
-    // No block device: the "source" is whatever the daemon calls it.
-    fn flags(&self) -> FsTypeFlags { FsTypeFlags(FsTypeFlags::USERNS_MOUNT) }
+    fn name(&self) -> &'static str { if self.blk { "fuseblk" } else { "fuse" } }
+    // Without a block device the "source" is whatever the daemon calls it.
+    fn flags(&self) -> FsTypeFlags { FsTypeFlags(if self.blk { FsTypeFlags::REQUIRES_DEV } else { FsTypeFlags::USERNS_MOUNT }) }
     fn params(&self) -> &'static [FsParam] { &[] }
     fn get_tree(&self, ctx: &FsContext) -> R<Arc<dyn Fs>> {
         // The kernel hands the data string over as words; the server parses the same string the built-in does.
@@ -43,7 +44,7 @@ impl FsType for FuseType {
         let mut cf = KChrFd::default();
         let r = unsafe { sys_fsk::kapi_fd_chrdev(o.fd, CHR.load(Ordering::SeqCst), &mut cf) };
         if r != 0 || cf.open_id == 0 || cf.ctx != CHR_CTX { return Err(Errno(if r < 0 { -r } else { 9 })); } // EBADF: not a /dev/fuse descriptor
-        let fs = fuse_server::mod_mount(cf.open_id, &o, ctx.rdonly).map_err(|e| Errno(-e))?;
+        let fs = fuse_server::mod_mount(cf.open_id, &o, ctx.rdonly, self.blk).map_err(|e| Errno(-e))?;
         Ok(fs)
     }
 }
@@ -62,30 +63,37 @@ static CHR_OPS: KChrOps = KChrOps {
     open: Some(c_open), read: Some(c_read), write: Some(c_write), poll: Some(c_poll), close: Some(c_close),
 };
 
-static REG: spin::Mutex<Option<shim::Registration>> = spin::Mutex::new(None);
+static REG: spin::Mutex<[Option<shim::Registration>; 2]> = spin::Mutex::new([None, None]);
 
 fn init() -> i32 {
     let name = b"fuse";
     let h = unsafe { sys_fsk::kapi_chrdev_register(kmod_rt::owner(), 10, 229, name.as_ptr(), name.len(), &CHR_OPS, CHR_CTX) };
     if h <= 0 { kerr!("fuse: /dev/fuse register failed {}", h); return if h < 0 { h as i32 } else { -5 }; }
     CHR.store(h, Ordering::SeqCst);
-    match shim::register(kmod_rt::owner(), &TYPE) {
-        Ok(r) => { *REG.lock() = Some(r); kinfo!("fuse: type registered, /dev/fuse handle {}", h); 0 }
-        Err(e) => {
-            kerr!("fuse: register failed {}", e);
-            let _ = unsafe { sys_fsk::kapi_chrdev_unregister(CHR.swap(0, Ordering::SeqCst)) };
-            e
+    for (i, ty) in TYPES.iter().enumerate() {
+        match shim::register(kmod_rt::owner(), ty) {
+            Ok(r) => REG.lock()[i] = Some(r),
+            Err(e) => {
+                kerr!("fuse: register of {} failed {}", ty.name(), e);
+                unregister_types();
+                let _ = unsafe { sys_fsk::kapi_chrdev_unregister(CHR.swap(0, Ordering::SeqCst)) };
+                return e;
+            }
         }
+    }
+    kinfo!("fuse: types registered, /dev/fuse handle {}", h);
+    0
+}
+
+fn unregister_types() {
+    let regs = core::mem::take(&mut *REG.lock());
+    for r in regs.into_iter().flatten() {
+        if let Err((e, _)) = shim::unregister(r) { kerr!("fuse: unregister failed {}", e); }
     }
 }
 
 fn exit() {
-    if let Some(r) = REG.lock().take() {
-        match shim::unregister(r) {
-            Ok(()) => kinfo!("fuse: type unregistered"),
-            Err((e, _)) => kerr!("fuse: unregister failed {}", e),
-        }
-    }
+    unregister_types();
     let h = CHR.swap(0, Ordering::SeqCst);
     if h > 0 { let r = unsafe { sys_fsk::kapi_chrdev_unregister(h) }; if r != 0 { kerr!("fuse: /dev/fuse unregister failed {}", r); } }
     fuse_server::mod_reset();

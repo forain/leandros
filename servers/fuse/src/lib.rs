@@ -58,6 +58,9 @@ pub(crate) struct Conn {
     /// The block device a `fuseblk` mount claims.
     #[cfg(feature = "kernel")]
     pub dev: Option<usize>,
+    /// It is a `fuseblk` mount; the kernel claims the device.
+    #[cfg(feature = "module")]
+    pub blk: bool,
     pub port: u32,
     pub prefix: &'static str,
     pub dead: bool,
@@ -420,6 +423,7 @@ pub fn dev_open(open_id: u32) {
         #[cfg(feature = "kernel")] serve: None,
         fsx: None,
         #[cfg(feature = "kernel")] dev: None,
+        #[cfg(feature = "module")] blk: false,
     };
     match g.iter().position(|c| c.is_none()) {
         Some(i) => g[i] = Some(cn),
@@ -698,7 +702,9 @@ fn attach(open_id: u32, prefix: &'static str, port: u32, o: &MountOpts, rdonly: 
 fn send_destroy_wait(ci: usize, open_id: Option<u32>) {
     #[cfg(feature = "kernel")]
     let blk = conn_g(&mut CONNS.lock(), ci, open_id).map_or(false, |cn| cn.dev.is_some());
-    #[cfg(not(feature = "kernel"))]
+    #[cfg(feature = "module")]
+    let blk = conn_g(&mut CONNS.lock(), ci, open_id).map_or(false, |cn| cn.blk);
+    #[cfg(not(any(feature = "kernel", feature = "module")))]
     let blk = false;
     // Without memory for the message the daemon sees only the end of the connection, as after an abort.
     let Some(m) = build(DESTROY, 0, 0, &Cr { uid: 0, gid: 0, pid: 0 }, &[]) else { return };
@@ -732,9 +738,9 @@ pub(crate) fn conn_destroy(ci: usize, open_id: u32) {
     }
 }
 
-/// Module build: attach device open `open_id` and build the file system the kernel serves.
+/// Module build: attach device open `open_id` and build the file system the kernel serves. `blk`: a `fuseblk` mount.
 #[cfg(feature = "module")]
-pub fn mod_mount(open_id: u32, o: &MountOpts, rdonly: bool) -> Result<Arc<fs::FuseFs>, i32> {
+pub fn mod_mount(open_id: u32, o: &MountOpts, rdonly: bool, blk: bool) -> Result<Arc<fs::FuseFs>, i32> {
     let ci = attach(open_id, "", 0, o, rdonly)?;
     let cfg = fs::FuseCfg {
         default_perms: o.default_permissions, readdirplus: true,
@@ -742,7 +748,7 @@ pub fn mod_mount(open_id: u32, o: &MountOpts, rdonly: bool) -> Result<Arc<fs::Fu
     };
     let fsx = Arc::new(fs::FuseFs::new(Arc::new(transport::DevTransport { ci, open_id }), cfg));
     let mut g = CONNS.lock();
-    if let Some(cn) = conn_mut(&mut g, ci) { cn.fsx = Some(fsx.clone()); }
+    if let Some(cn) = conn_mut(&mut g, ci) { cn.fsx = Some(fsx.clone()); cn.blk = blk; }
     Ok(fsx)
 }
 
