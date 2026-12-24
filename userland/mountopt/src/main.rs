@@ -1380,13 +1380,33 @@ fn copied_ns(f: impl FnOnce() -> bool) -> Option<bool> {
     match in_child(|| if unsafe { unshare(0x20000) } != 0 { 2 } else { !f() as i32 }) { 0 => Some(true), 1 => Some(false), _ => None }
 }
 
-/// The flags of the mount on top count, those of the one below it do not: by name, by a descriptor, and both again in a copy of the
-/// mount namespace.
+/// What `f` answers in a mount namespace whose root is an empty tmpfs: nothing that was open has a name there. Err: the step that failed.
+fn nameless(f: impl FnOnce() -> bool) -> Result<bool, i32> {
+    const PIVOT_ROOT: c_long = if cfg!(target_arch = "x86_64") { 155 } else { 41 };
+    let c = d("c");
+    let r = in_child(|| unsafe {
+        if unshare(0x20000) != 0 { return 2; }
+        if mount(cs("none").as_ptr(), cs("/").as_ptr(), cs("none").as_ptr(), 0x4000 | 0x40000, std::ptr::null()) != 0 { return 3; }
+        if mount(cs("none").as_ptr(), cs(&c).as_ptr(), cs("tmpfs").as_ptr(), 0, std::ptr::null()) != 0 || fs::create_dir(format!("{c}/old")).is_err() { return 4; }
+        if syscall(PIVOT_ROOT, cs(&c).as_ptr(), cs(&format!("{c}/old")).as_ptr()) != 0 { return 5; }
+        if std::env::set_current_dir("/").is_err() || umount2(cs("/old").as_ptr(), 2) != 0 || fs::metadata(BASE).is_ok() { return 6; }
+        !f() as i32
+    });
+    match r { 0 => Ok(true), 1 => Ok(false), e => Err(e) }
+}
+
+/// The flags of the mount on top count, those of the one below it do not: by name, by a descriptor, both again in a copy of the
+/// mount namespace, and by a descriptor where the directory has no name. The same for a file system on a plain directory.
 fn over_bind_flags(t: &mut T) {
     let (a, b, l, u, w) = (d("a"), d("b"), d("l"), d("u"), d("w"));
-    for (what, below, above) in [("top", 0, 1 | 4 | 256), ("covered", 1 | 4 | 256, 0)] {
+    const ALL: c_ulong = 1 | 4 | 256;
+    for (what, below, above) in [("top", Some(0), ALL), ("covered", Some(ALL), 0), ("own_overlay", None, ALL), ("own_tmpfs", None, ALL)] {
         let n = |x: &str| format!("mo_over_flags_{what}{x}");
-        let r = (mnt(&["-o", "bind", &a, &b]).0, remount_bind(&b, below), mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={w}"), "overlay", &b]).0);
+        let bind = below.map_or((0, 0), |fl| (mnt(&["-o", "bind", &a, &b]).0, remount_bind(&b, fl)));
+        let top = if what == "own_tmpfs" { mnt(&["-t", "tmpfs", "none", &b]).0 } else {
+            mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={w}"), "overlay", &b]).0
+        };
+        let r = (bind.0, bind.1, top);
         t.check(&n("_mount"), r == (0, 0, 0), r);
         let dev = unsafe { mknod(cs(&format!("{b}/mo-dev")).as_ptr(), 0o020666, 0x103) } == 0;
         let _ = (fs::write(format!("{b}/mo-file"), ""), std::os::unix::fs::symlink("mo-file", format!("{b}/mo-link")));
@@ -1404,10 +1424,12 @@ fn over_bind_flags(t: &mut T) {
             for (x, by_name) in [("_ns_name", true), ("_ns_fd", false)] {
                 match copied_ns(|| look(by_name, x)) { None => println!("{}: SKIP (no mount namespace)", n(x)), r => t.check(&n(x), r == Some(true), r) }
             }
+            let r = nameless(|| look(false, "_nameless"));
+            if r == Err(2) { println!("{}: SKIP (no mount namespace)", n("_nameless")); } else { t.check(&n("_nameless"), r == Ok(true), r); }
             let _ = remount_bind(&b, 0);
         } else { t.check(&n("_open"), false, ()); }
         for f in ["mo-dev", "mo-file", "mo-link"] { let _ = fs::remove_file(format!("{b}/{f}")); }
-        for _ in 0..2 { um(&b); }
+        for _ in 0..1 + below.is_some() as u32 { um(&b); }
     }
 }
 
@@ -1456,7 +1478,7 @@ fn over_bind(t: &mut T) {
 }
 
 /// A directory that was open before something was mounted over it, or over one above it: names below the descriptor are still
-/// looked up in the directory itself, `..` leads out of it, and the mount shows by its name only.
+/// looked up in the directory itself, and the mount shows by its name, or by `..` from a directory below.
 fn covered_dirs(t: &mut T) {
     use std::io::Read;
     let read = |f: &fs::File, n: &str| ofile(f, n, 0).map(|mut f| { let mut s = String::new(); let _ = f.read_to_string(&mut s); s }).unwrap_or_else(|e| format!("errno {e}"));
@@ -1475,12 +1497,23 @@ fn covered_dirs(t: &mut T) {
             let known = what == "tmp" && kind == "overlay";
             let (name, right) = (format!("mo_covered_{what}_{kind}"), ok && got == ("below".into(), "sub".into(), "sub".into(), "above".into()));
             if known { t.known(&name, "covered-tmp-overlay", right, &got) } else { t.check(&name, right, &got) }
-            // Linux goes up into the mount that is on the directory now ("above"). LeandrOS stays below it, which the others hold to.
-            let (up, name) = (read(&fs_, "../f"), format!("{name}_dotdot"));
-            if known { t.known(&name, "covered-tmp-overlay", up == "above", &up) } else { t.check(&name, up == "below", &up) }
+            // Up into a directory with a mount on it is up into that mount, and further up out of it again.
+            let up = (read(&fs_, "../f"), read(&fs_, "../../cd/f"));
+            t.check(&format!("{name}_dotdot"), up == ("above".into(), "above".into()), &up);
             let _ = fs::remove_file(format!("{dir}/f"));
             um(&dir);
             t.check(&format!("mo_covered_{what}_{kind}_again"), read(&fd, "f") == "below", read(&fd, "f"));
+            if kind == "tmpfs" {
+                // The same with a descriptor and a mount of another mount namespace.
+                let r = copied_ns(|| {
+                    let Ok(f) = fs::File::open(&sub) else { return false };
+                    let ok = mnt(&["-t", "tmpfs", "none", &dir]).0 == 0 && fs::write(format!("{dir}/f"), "above").is_ok();
+                    let r = (read(&f, "g"), read(&f, "../f"));
+                    if r.1 != "above" { println!("mo_covered_{what}_dotdot_ns: got {r:?}"); }
+                    ok && r == ("sub".into(), "above".into())
+                });
+                match r { None => println!("mo_covered_{what}_dotdot_ns: SKIP (no mount namespace)"), r => t.check(&format!("mo_covered_{what}_dotdot_ns"), r == Some(true), r) }
+            }
         }
         drop((fd, fs_));
         let _ = fs::remove_dir_all(&dir);

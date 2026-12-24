@@ -5340,6 +5340,42 @@ pub fn rec_flags_on(m: MntRec, path: &[u8]) -> u8 {
     let fl = mnt_rec_flags(m);
     if m.0 == u16::MAX { flags_on(m.1, path, fl) } else { fl }
 }
+/// [`rec_flags_on`] for a descriptor's mount `rec`. A file system's own mount in namespace 0 has no record: its flags are found by the
+/// backing path.
+pub fn flags_at(rec: Option<MntRec>, path: &[u8]) -> u8 {
+    match rec {
+        Some(m) if m.0 != u16::MAX || alias::is_gen(m.1) || m == MNT_GONE => rec_flags_on(m, path),
+        _ if tmpfs_path(path).is_some() => tmpfs_flags_of(path),
+        _ => mount_of_path(path).map_or(0, |e| mount_flags(&e)),
+    }
+}
+/// The name, in the caller's mount namespace, of the directory `cur` of the mount `on` when another mount is on it, and the name
+/// leads there. `on` None: a file system's own mount in namespace 0.
+fn mounted_there(cur: &[u8], on: Option<(u16, u32)>) -> Option<Vec<u8>> {
+    if cur.is_empty() { return None; }
+    let ns = sched::current_mntns();
+    let name = if ns != 0 {
+        let (_, id) = on.filter(|m| m.0 == ns)?;
+        let name = mnt::reverse_via(ns, cur, id)?;
+        mnt::translate(ns, &name).filter(|x| x.ns_prefix_len == name.len() && x.mnt_id != id)?;
+        name
+    } else {
+        let id = match on { None => None, Some((u16::MAX, m)) => Some(m).filter(|&m| alias::is_gen(m)), Some(_) => return None };
+        // (Nothing is on a mount that is gone.)
+        if id.is_some_and(|m| !alias::is_live(m)) || is_own_door(cur) && mount_of_path(cur).is_none() { return None; }
+        let name = id.and_then(|m| alias::mount_name(m, cur)).or_else(|| covered_name(cur)).or_else(|| alias::reverse(cur, None))
+            .or_else(|| (!mnt::is_sb_path(cur)).then(|| cur.to_vec()))?;
+        let port = if is_own_door(cur) { door_port(cur) } else { reg().route(cur).map(|r| r.port) };
+        // A bind or alias mount, and not the one this is, if nothing stands on that; or a file system.
+        let bound = alias::id_at(&name).is_some_and(|m| Some(m) != id || mnt::ns0::stands_on(m, None));
+        let own = reg().route(&name).is_some_and(|r| r.plen == name.len() && Some(r.port) != port);
+        if !bound && !own { return None; }
+        name
+    };
+    // Not above the caller's root.
+    if sched::current_root_arc().is_some_and(|r| r.len() > 1 && !alias::under(&name, &r)) { return None; }
+    Some(name)
+}
 /// The file system that the open file `kind` is on, when that stands on the mount `m` of namespace 0 the file was opened through.
 fn stands_on_mount(kind: &VnodeKind, m: MntRec) -> Option<MountEntry> {
     let VnodeKind::MountedFile { port, .. } = *kind else { return None };
@@ -7871,6 +7907,11 @@ fn walk_links_strict(start: &[u8], rel: &[u8], o: &mnt::Outside, follow: bool, h
             if cur.len() <= floor.len() { if o.is_root { continue; } else { return Err(-18); } }
             let i = cur.iter().rposition(|&b| b == b'/').unwrap_or(0);
             cur.truncate(i);
+            if let Some(mut p) = if host { None } else { mounted_there(&cur, o.mnt) } {
+                for c in todo.iter().rev() { p.push(b'/'); p.extend_from_slice(c); }
+                if p.len() >= HOST_PATH_MAX { return Err(-36); }
+                return Ok(OutPath::Own(p));
+            }
             continue;
         }
         if c.len() > 255 { return Err(-36); }

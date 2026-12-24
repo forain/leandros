@@ -17654,7 +17654,7 @@ impl KPath {
         let rec = at.and_then(|a| a.mnt);
         self.via = at.and_then(|a| a.via(sched::current_mntns(), None));
         vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: self.ptr(), ns_path: Vec::new(), mnt_id: rec.map_or(0, |x| x.1),
-            hidden_flags: Some(rec.map_or(0, |m| vfs::rec_flags_on(m, self.bytes()))), ns: rec.map(|x| x.0), via: self.via, out: Some(o), parked: false });
+            hidden_flags: Some(at.map_or(0, |a| vfs::flags_at(a.mnt, self.bytes()))), ns: rec.map(|x| x.0), via: self.via, out: Some(o), parked: false });
         self.ctx_pid = pid;
         self.outside = true;
     }
@@ -18249,8 +18249,8 @@ fn outside_below_once(host: &[u8], rel: &[u8], at: &FdPlace) -> Result<Next, isi
         let root = root.filter(|r| vfs::alias::under(&base, r));
         let is_root = root.is_some();
         let floor = root.unwrap_or_else(|| base.clone());
-        let nosymfollow = at.mnt.map_or(false, |m| vfs::rec_flags_on(m, &base) & vfs::mnt::MNT_NOSYMFOLLOW != 0);
-        (base, vfs::mnt::Outside { floor, is_root, covers, nosymfollow })
+        let nosymfollow = vfs::flags_at(at.mnt, &base) & vfs::mnt::MNT_NOSYMFOLLOW != 0;
+        (base, vfs::mnt::Outside { floor, is_root, covers, nosymfollow, mnt: at.mnt.map(|(n, m, _)| (n, m)) })
     };
     outside_next(vfs::outside_walk(&base, rel, &o, false).map_err(|e| e as isize)?, false, at.via(sched::current_mntns(), None), |kp| kp.set_outside(Some(at), o))
 }
