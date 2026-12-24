@@ -295,6 +295,8 @@ def inode_addrs(ib, L=None):
     dentries are inline (not implemented; never misread them as addresses)."""
     L = L or Layout(False)
     base, end = L.union, L.nids
+    if r16(ib, 0) & S_IFMT in (0o020000, 0o060000):     # a device node has its number there
+        return []
     if ib[3] & (f2fslx.F2FS_INLINE_DATA | f2fslx.F2FS_INLINE_DENTRY):
         return None
     if ib[3] & f2fslx.F2FS_INLINE_XATTR:
@@ -483,6 +485,10 @@ class Fsck:
             if r64(ib, f2fslx.I_BLOCKS) != want:
                 self.err(f"ino {ino}: i_blocks {r64(ib, f2fslx.I_BLOCKS)} != {want} "
                          f"(inode + node + data blocks)")
+            # FLEXIBLE_INLINE_XATTR: Linux reads i_inline_xattr_size also of an inode without the extra area, where
+            # it is the upper half of the first address, and takes that many addresses off the end.
+            if r32(v.sb_raw, 2180) & 0x40 and not ib[3] & 0x20 and r16(ib, v.L.union + 2):
+                self.err(f"ino {ino}: no extra area, and Linux takes {r16(ib, v.L.union + 2)} as the size of its inline xattrs")
             if ib[f2fslx.I_ADVISE] & 0x80:
                 self.warnings.append(f"ino {ino}: i_advise bit 0x80 (FADVISE_TRUNC on Linux)")
             if is_dir:
