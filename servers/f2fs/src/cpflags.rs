@@ -23,12 +23,16 @@ pub const CP_NOCRC_RECOVERY_FLAG: u32 = 0x0000_0200;
 pub const CP_LARGE_NAT_BITMAP_FLAG: u32 = 0x0000_0400;
 pub const CP_QUOTA_NEED_FSCK_FLAG: u32 = 0x0000_0800;
 pub const CP_DISABLED_FLAG: u32 = 0x0000_1000;
+pub const CP_DISABLED_QUICK_FLAG: u32 = 0x0000_2000;
 
 /// Flags that make a checkpoint untrustworthy for a read-write mount.
 pub const CP_NEEDS_FSCK_MASK: u32 =
     CP_FSCK_FLAG | CP_ERROR_FLAG | CP_DISABLED_FLAG | CP_QUOTA_NEED_FSCK_FLAG;
 
 pub fn cp_needs_fsck(flags: u32) -> bool { flags & CP_NEEDS_FSCK_MASK != 0 }
+
+/// A flag that nothing here knows (or `CP_RESIZEFS_FLAG`, a resize that was cut): it may say that something is elsewhere.
+pub fn cp_unknown(flags: u32) -> bool { flags >= CP_DISABLED_QUICK_FLAG << 1 }
 
 /// The SIT/NAT bitmaps are not in the layout `linux_import` reads.
 pub fn cp_large_nat_bitmap(flags: u32) -> bool { flags & CP_LARGE_NAT_BITMAP_FLAG != 0 }
