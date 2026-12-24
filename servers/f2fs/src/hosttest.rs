@@ -124,6 +124,7 @@ fn on_the_host() {
     full_reservation();
     torn_linux_checkpoint();
     compact_summaries();
+    linux_journals();
     volumes_do_not_wait();
     overlay_replaces_a_whiteout_in_one_step();
     linux_reserve_is_that_of_mkfs();
@@ -789,6 +790,132 @@ fn compact_summaries() {
             let n = if reused { ENTS } else { at as usize * SSA_ENTRY };
             assert!(got[ssa(seg)..][..n] == ents(seg)[..n], "summary of segment {seg}, logs {logs:?}");
         }
+    }
+}
+
+/// A checkpoint of Linux that is not from an unmount has its journals and summaries elsewhere in the pack than one that is, but on a
+/// volume mounted with `fastboot` in the same place. A pack that does not fit what it says is not used: read-only, with the one before.
+fn linux_journals() {
+    const B: usize = BLOCK_SIZE;
+    let tmp = Tmp::new();
+    let (disk, f, port) = mount_image(tmp.mkfs());
+    for n in ["one", "two"] {
+        let i = mk(&f, f.root(), n, false);
+        let h = f.open(i, 2, &cx()).unwrap().0;
+        assert_eq!(f.write_file(i, h, 0, n.repeat(3000).as_ptr(), 9000, &cx()).unwrap(), 9000);
+        f.release(i, h);
+        f.sync_fs(true).unwrap();
+    }
+    let nids = ["one", "two"].map(|n| lk(&f, f.root(), n).unwrap().0 as u32);
+    assert!(crate::unmount("/m", port));
+    let img = disk.image();
+    let sb = SbInfo::parse(&img[..B].try_into().unwrap()).unwrap();
+    let (p0, len) = (sb.cp_blkaddr as usize, (sb.seg_cnt_ckpt / 2 * sb.blocks_per_seg) as usize);
+    let ssa = |seg: u32| ((sb.main_blkaddr - sb.seg_cnt_ssa * sb.blocks_per_seg + seg) as usize) * B;
+    let (from, to) = if r64(&img, p0 * B) > r64(&img, (p0 + len) * B) { (p0, p0 + len) } else { (p0 + len, p0) };
+    let old: [u8; B] = img[from * B..][..B].try_into().unwrap();
+    let ver = r64(&old, CP_VER) + 1;
+    let nat = |nid: u32| sb.nat_addr(nid / NAT_ENTRY_PER_BLK as u32) as usize * B + nid as usize % NAT_ENTRY_PER_BLK * NAT_ENTRY_SIZE;
+    let logs: Vec<u32> = (0..6).map(|t| r32(&old, if t < 3 { CP_CUR_DATA_SEGNO + 4 * t } else { CP_CUR_NODE_SEGNO + 4 * (t - 3) })).collect();
+    // A pack as Linux writes it with these flags; the address of file "two" is in the NAT journal only, what the SIT has of the hot
+    // data log in the SIT journal only, and both tables have something older.
+    let pack = |flags: u32, change: &dyn Fn(&mut [u8; B], &mut Vec<u8>)| -> Vec<u8> {
+        let mut l = img.clone();
+        let mut c = old;
+        w64(&mut c, CP_VER, ver);
+        let mut sums: Vec<u8> = Vec::new();
+        for t in 0..if flags & (CP_UMOUNT_FLAG | cpflags::CP_FASTBOOT_FLAG) != 0 { 6 } else { 3 } { sums.extend_from_slice(&img[ssa(logs[t])..][..B]); }
+        for b in sums.chunks_mut(B) { b[SUM_JOFF..][..SUM_JSZ].fill(0); }
+        w16(&mut sums, SUM_JOFF, 1);
+        w32(&mut sums, SUM_JOFF + 2, nids[1]);
+        sums[SUM_JOFF + 6..][..NAT_ENTRY_SIZE].copy_from_slice(&img[nat(nids[1])..][..NAT_ENTRY_SIZE]);
+        l.copy_within(nat(nids[0])..nat(nids[0]) + NAT_ENTRY_SIZE, nat(nids[1]));
+        let sit = sb.sit_addr(logs[0] / SIT_PER_BLK as u32) as usize * B + logs[0] as usize % SIT_PER_BLK * SIT_ENTRY_SIZE;
+        w16(&mut sums, 2 * B + SUM_JOFF, 1);
+        w32(&mut sums, 2 * B + SUM_JOFF + 2, logs[0]);
+        sums[2 * B + SUM_JOFF + 6..][..SIT_ENTRY_SIZE].copy_from_slice(&img[sit..][..SIT_ENTRY_SIZE]);
+        l[sit..][..SIT_ENTRY_SIZE].fill(0);
+        // A new owner behind the place of the log is in the pack only.
+        sums[511 * SSA_ENTRY..][..SSA_ENTRY].copy_from_slice(&[7, 0, 0, 0, 0, 3, 0]);
+        let start = 1 + sb.cp_payload as usize;
+        w32(&mut c, CP_CKPT_FLAGS, flags | cpflags::CP_CRC_RECOVERY_FLAG);
+        w32(&mut c, CP_START_SUM, start as u32);
+        w32(&mut c, CP_PACK_TOTAL, (start + sums.len() / B + 1) as u32);
+        change(&mut c, &mut sums);
+        durable::cp_seal(&mut c);
+        l.copy_within((from + 1) * B..(from + start) * B, (to + 1) * B);
+        l[(to + start) * B..][..sums.len()].copy_from_slice(&sums);
+        for at in [to, to + start + sums.len() / B] { l[at * B..][..B].copy_from_slice(&c); }
+        l
+    };
+    let none = |_: &mut [u8; B], _: &mut Vec<u8>| ();
+    let out = tmp.0.join("journals");
+    // What a mount shows of file "two", and whether it is read-only. (0: another file's contents)
+    let look = |l: &[u8]| in_child(|| {
+        let (disk, f, port) = mount_image(l.to_vec());
+        let ro = lock_vol(port).unwrap().read_only as i32;
+        let got = lk(&f, f.root(), "two").map(|i| f.getattr(i).ok().filter(|a| a.size == 9000).map_or(Vec::new(), |_| read_all(&f, i)));
+        let right = got.is_some_and(|g| g == "two".repeat(3000).as_bytes()) as i32;
+        if ro == 0 { assert!(crate::unmount("/m", port)); }
+        std::fs::write(&out, disk.image()).unwrap();
+        2 * right + ro
+    });
+    // An unmount. A checkpoint after which the power went, with and without the node summaries: nothing tells that no fsync is lost
+    // there, so it is read-only, but it shows the newest state.
+    for (flags, want) in [(CP_UMOUNT_FLAG, 2), (CP_UMOUNT_FLAG | cpflags::CP_FASTBOOT_FLAG, 2), (cpflags::CP_FASTBOOT_FLAG, 3), (0, 3)] {
+        let l = pack(flags, &none);
+        assert_eq!(look(&l), want, "flags {flags:#x}");
+        if want == 2 {
+            let got = std::fs::read(&out).unwrap();
+            tmp.fsck(&got, "after journals of Linux");
+            assert_eq!(got[ssa(logs[0]) + 511 * SSA_ENTRY..][..SSA_ENTRY], [7, 0, 0, 0, 0, 3, 0], "an owner behind the log");
+        }
+    }
+    let up = CP_UMOUNT_FLAG;
+    let field = |at: usize, v: u32| move |c: &mut [u8; B], _: &mut Vec<u8>| w32(c, at, v);
+    // The checkpoint before has no journal of Linux: the volume as it was then.
+    let bad: [(&str, Vec<u8>); 9] = [
+        ("no node summaries in a pack with that flag", pack(up, &|c, s| { s.truncate(3 * B); let n = r32(c, CP_PACK_TOTAL) - 3; w32(c, CP_PACK_TOTAL, n); })),
+        ("compacted summaries behind the end", pack(up | CP_COMPACT_SUM, &field(CP_START_SUM, 9))),
+        ("compacted summaries in the commit block", pack(up | CP_COMPACT_SUM, &field(CP_START_SUM, 0))),
+        ("more entries in the NAT journal than fit", pack(up, &|_, s| w16(s, SUM_JOFF, 39))),
+        ("a node number that the table has not", pack(up, &|_, s| w32(s, SUM_JOFF + 2, u32::MAX))),
+        ("a short SIT bitmap", pack(up, &|c, _| { let n = r32(c, CP_SIT_BM_SIZE) / 2; w32(c, CP_SIT_BM_SIZE, n); })),
+        ("a short NAT bitmap", pack(up, &|c, _| { let n = r32(c, CP_NAT_BM_SIZE) / 2; w32(c, CP_NAT_BM_SIZE, n); })),
+        ("a log outside of the volume", pack(up, &field(CP_CUR_DATA_SEGNO + 4, sb.seg_cnt_main))),
+        ("a log behind its segment", pack(up, &|c, _| w16(c, CP_CUR_NODE_BLKOFF, 513))),
+    ];
+    for (what, l) in &bad {
+        let r = look(l);
+        assert_eq!(r & 1, 1, "{what}: writable");
+        assert!(std::fs::read(&out).unwrap() == *l, "{what}: written");
+    }
+    // A flag from the future, a resize that was cut, a SIT journal that is none: the files are right, but nothing is written.
+    for (what, l) in [("an unknown flag", pack(up | 0x8000, &none)), ("a resize", pack(up | 0x4000, &none)),
+                      ("a wrong SIT journal", pack(up, &|_, s| w16(s, 2 * B + SUM_JOFF, 7)))] {
+        assert_eq!(look(&l), 3, "{what}");
+        assert!(std::fs::read(&out).unwrap() == l, "{what}: written");
+    }
+
+    // Volumes that a real Linux left like that (scripts/f2fslx/fastboot.py).
+    let Ok(dir) = std::env::var("F2FS_LINUX_FASTBOOT") else { return };
+    for kind in ["normal", "compact"] {
+        let img = std::fs::read(format!("{dir}/{kind}.img")).unwrap();
+        let r = in_child(|| {
+            let (disk, f, port) = mount_image(img.clone());
+            assert!(!lock_vol(port).unwrap().read_only);
+            let d = lk(&f, f.root(), "d").unwrap();
+            for k in 1..=60 {
+                let (n, want) = (format!("f{k}"), if k % 3 == 0 { format!("changed {k}\n") } else { format!("file {k}\n") });
+                assert_eq!(lk(&f, d, &n).map(|i| String::from_utf8(read_all(&f, i)).unwrap()), Some(want), "{kind}: {n}");
+            }
+            assert!(read_all(&f, lk(&f, d, "after").unwrap()) == vec![b'x'; 12288], "{kind}: what fsync promised");
+            assert!(crate::unmount("/m", port));
+            std::fs::write(format!("{dir}/{kind}.out"), disk.image()).unwrap();
+            0
+        });
+        assert_eq!(r, 0, "{kind}");
+        tmp.fsck(&std::fs::read(format!("{dir}/{kind}.out")).unwrap(), kind);
     }
 }
 
