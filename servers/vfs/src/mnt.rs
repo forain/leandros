@@ -1525,6 +1525,10 @@ pub fn sb_get_of_path(p: &[u8]) -> Option<SbId> {
 }
 /// Does backing path `p` lie in the hidden superblock space?
 pub fn is_sb_path(p: &[u8]) -> bool { under(p, SB_ROOT) }
+/// `p` is the root of a hidden superblock (or no superblock's path at all, but in that space).
+pub fn is_sb_root(p: &[u8]) -> bool {
+    is_sb_path(p) && !SB.lock().iter().any(|e| p.len() > e.root.len() && p.starts_with(&e.root) && p[e.root.len()] == b'/')
+}
 
 // ── Symlink scan (LINKSCAN) ──────────────────────────────────────────────────
 

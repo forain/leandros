@@ -7579,7 +7579,9 @@ fn bindpin_verify(ns: sched::ns::NsId, mid: u32) -> Result<(), i32> {
     let g = mnt::name_gen();
     if vgen >= g { return Ok(()); }
     BINDPIN_STATS_CHECKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    match stat_id_of(&root) {
+    // It is the kernel that asks: the caller may be nobody who can search the directories the bind was made from.
+    let now = { let _root = ovl::enter_root(); stat_id_of(&root) };
+    match now {
         Some(id) if id == pin => { mnt::pin_verified(ns, mid, g); Ok(()) }
         _ => { BINDPIN_STATS_STALE.fetch_add(1, core::sync::atomic::Ordering::Relaxed); Err(-116) }
     }
@@ -7588,10 +7590,10 @@ static BINDPIN_STATS_CHECKS: core::sync::atomic::AtomicU64 = core::sync::atomic:
 static BINDPIN_STATS_STALE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Pin the root of bind mount `mid` of namespace `ns` to the object it names now.
-/// Only host-backed trees are pinned (not /proc, /sys, /dev or the hidden sb space).
+/// Not pinned: /proc, /sys, /dev, and the root of a superblock in the hidden space, which nothing can replace.
 pub fn bindpin_set(ns: sched::ns::NsId, mid: u32) {
     let Some(root) = mnt::root_of(ns, mid) else { return };
-    if root.starts_with(b"/proc") || root.starts_with(b"/sys") || root.starts_with(b"/dev") || mnt::is_sb_path(&root) { return; }
+    if root.starts_with(b"/proc") || root.starts_with(b"/sys") || root.starts_with(b"/dev") || mnt::is_sb_root(&root) { return; }
     let g = mnt::name_gen();
     if let Some(id) = stat_id_of(&root) { mnt::pin_set(ns, mid, id, g); }
 }
