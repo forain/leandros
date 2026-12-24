@@ -6654,6 +6654,8 @@ struct ExeRec {
     path: alloc::boxed::Box<[u8]>,
     /// Its path after a rename, or with " (deleted)" behind it ([`exe_moved`]).
     now: Option<alloc::boxed::Box<[u8]>>,
+    /// The [`exe_moved`] call that changed `now` last.
+    moved: u64,
     /// The mount it was run from (the VFS's `MntRec`).
     mnt: Option<ExeMnt>,
     /// The (st_dev, st_ino) of the file, when exec knew it.
@@ -6663,7 +6665,8 @@ struct ExeRec {
 }
 /// Per-process facts by tgid or tid, behind a spin lock each.
 type ByPid<V> = mm::hmap::HMap<Pid, V, 256>;
-struct ExePaths { map: ByPid<ExeRec> }
+/// `forks`: entries that were made from another one so far. `moves`: calls of [`exe_moved`].
+struct ExePaths { map: ByPid<ExeRec>, forks: u64, moves: u64 }
 impl ExePaths {
     #[inline]
     fn get(&self, tgid: Pid) -> Option<&[u8]> {
@@ -6674,7 +6677,7 @@ impl ExePaths {
 /// Diagnostics read this with `try_lock` from IRQ context. Path buffers are
 /// built before the lock is taken and replaced or removed ones are freed
 /// after it is dropped; nothing is allocated under it.
-static EXE_PATHS: Mutex<ExePaths> = Mutex::new(ExePaths { map: ByPid::new() });
+static EXE_PATHS: Mutex<ExePaths> = Mutex::new(ExePaths { map: ByPid::new(), forks: 0, moves: 0 });
 
 /// Record `tgid`'s executable path (bytes truncated to EXE_PATH_MAX). Replaces
 /// any existing entry for the tgid.
@@ -6689,7 +6692,7 @@ fn set_exe_path_as(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>, id: Option<(u64
     bump_exec_seq(tgid);
     clear_comm(tgid); // exec resets the thread name to the new image's basename
     let n = bytes.len().min(EXE_PATH_MAX);
-    let mut rec = mm::hmap::Node::new(tgid, ExeRec { path: bytes[..n].into(), now: None, mnt, id, _text: None });
+    let mut rec = mm::hmap::Node::new(tgid, ExeRec { path: bytes[..n].into(), now: None, moved: 0, mnt, id, _text: None });
     // Last, so that nothing sleeps while only this frame has it.
     rec.val._text = if exec { RUN_QUEUE.lock().find_pid_mut(current_pid()).and_then(|t| t.exec_text[EXEC_PROGRAM].take()) } else { None };
     let old = EXE_PATHS.lock().map.insert(rec);
@@ -6729,33 +6732,39 @@ pub fn exe_moved(old: &[u8], new: Option<&[u8]>, exchange: bool) {
         if out.capacity() >= n { out.clear(); out.extend(a.iter().chain(b).take(n)); }
         Some(n)
     };
-    let mut from = 0;
+    let (me, mut forks) = { let mut t = EXE_PATHS.lock(); t.moves += 1; (t.moves, t.forks) };
+    let mut at = (0, 0);
     let mut room = alloc::vec::Vec::new();
     loop {
-        // Memory is taken and given back with the table unlocked.
+        // Memory is taken and given back with the table unlocked, and each round goes on where the last one was.
         let mut spent = None;
-        let hit = {
+        let want = {
             let mut t = EXE_PATHS.lock();
-            let next = t.map.iter().filter(|(g, e)| *g >= from && both(e.now.as_ref().unwrap_or(&e.path), old, new, exchange).is_some()).map(|e| e.0).min();
-            next.and_then(|g| {
-                let e = t.map.get_mut(g)?;
-                let n = find(e.now.as_ref().unwrap_or(&e.path), &mut room)?;
-                if room.capacity() != n || n == 0 { return Some((g, n, false)); }
-                spent = e.now.replace(core::mem::take(&mut room).into_boxed_slice());
-                Some((g, n, true))
-            })
+            let now = t.forks;
+            let hit = t.map.next_from(&mut at, |e| e.moved != me && both(e.now.as_ref().unwrap_or(&e.path), old, new, exchange).is_some());
+            match hit {
+                Some((_, e)) => match find(e.now.as_ref().unwrap_or(&e.path), &mut room) {
+                    Some(n) if n != 0 && room.capacity() != n => n,
+                    Some(n) if n != 0 => {
+                        spent = e.now.replace(core::mem::take(&mut room).into_boxed_slice());
+                        e.moved = me;
+                        at.1 += 1;
+                        0
+                    }
+                    _ => { at.1 += 1; 0 }
+                },
+                // A process that was forked meanwhile may have the old name, in a part that is done.
+                None if now != forks => { (forks, at) = (now, (0, 0)); 0 }
+                None => return,
+            }
         };
         drop(spent);
-        match hit {
-            None => return,
-            Some((g, _, true)) | Some((g, 0, _)) => from = g + 1,
-            Some((g, n, false)) => {
-                from = g;
-                room = alloc::vec::Vec::new();
-                if room.try_reserve_exact(n).is_err() { return; }
-                if room.capacity() != n { from = g + 1; }
-            }
+        if want != 0 {
+            room = alloc::vec::Vec::new();
+            if room.try_reserve_exact(want).is_err() { return; }
+            if room.capacity() != want { at.1 += 1; }
         }
+        irq_window();
     }
 }
 
@@ -7164,7 +7173,7 @@ pub fn inherit_exe_path(parent_tgid: Pid, child_tgid: Pid) {
     // Copied on the heap: a PATH_MAX buffer is too much for a kernel stack. The memory is taken without the lock, and again
     // when the name has grown meanwhile.
     let (mut path, mut now) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
-    let (mnt, id, moved) = loop {
+    let (mnt, id, moved, by) = loop {
         let (a, b) = {
             let t = EXE_PATHS.lock();
             let Some(e) = t.map.get(parent_tgid) else { return };
@@ -7172,18 +7181,19 @@ pub fn inherit_exe_path(parent_tgid: Pid, child_tgid: Pid) {
             if path.capacity() >= a && now.capacity() >= b {
                 path.extend_from_slice(&e.path);
                 if let Some(n) = &e.now { now.extend_from_slice(n); }
-                break (e.mnt, e.id, e.now.is_some());
+                break (e.mnt, e.id, e.now.is_some(), e.moved);
             }
             (a, b)
         };
         path = alloc::vec::Vec::with_capacity(a); // bounded: EXE_PATH_MAX
         now = alloc::vec::Vec::with_capacity(b); // bounded: EXE_PATH_MAX
     };
-    let mut n = mm::hmap::Node::new(child_tgid, ExeRec { path: path.into_boxed_slice(), now: moved.then(|| now.into_boxed_slice()), mnt, id, _text: None });
+    let mut n = mm::hmap::Node::new(child_tgid, ExeRec { path: path.into_boxed_slice(), now: moved.then(|| now.into_boxed_slice()), moved: by, mnt, id, _text: None });
     // Last, so that nothing sleeps while only this frame has it.
     let old = {
         let mut t = EXE_PATHS.lock();
         n.val._text = t.map.get(parent_tgid).and_then(|e| e._text.clone());
+        t.forks += 1;
         t.map.insert(n)
     };
     drop(old);

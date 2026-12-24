@@ -49,6 +49,18 @@ impl<K: Key, V, const B: usize> HMap<K, V, B> {
         while let Some(e) = n { if e.key == k { return Some(&mut e.val); } n = e.next.as_deref_mut(); }
         None
     }
+    /// The next entry from `at` on that `f` takes, in the order of the chains and of the keys in a chain. `at` is then its place:
+    /// (chain, least key), so that a search that lets go of the lock in between goes on there. A key that is put in meanwhile may
+    /// lie before `at`.
+    pub fn next_from(&mut self, at: &mut (usize, usize), f: impl Fn(&V) -> bool) -> Option<(K, &mut V)> {
+        while at.0 < B {
+            let hit = core::iter::successors(self.heads[at.0].as_deref(), |n| n.next.as_deref())
+                .filter(|n| n.key.bits() >= at.1 && f(&n.val)).map(|n| n.key).min_by_key(|k| k.bits());
+            if let Some(k) = hit { at.1 = k.bits(); return self.get_mut(k).map(|v| (k, v)); }
+            *at = (at.0 + 1, 0);
+        }
+        None
+    }
     pub fn contains(&self, k: K) -> bool { self.get(k).is_some() }
     /// Link `n` in. An entry its key had comes back, to be freed without the lock.
     pub fn insert(&mut self, mut n: Box<Node<K, V>>) -> Option<Box<Node<K, V>>> {
@@ -111,6 +123,24 @@ mod tests {
         let mut a: Vec<_> = t.iter().map(|(k, v)| (k, *v)).collect();
         a.sort();
         assert!(!a.is_empty() && a.into_iter().eq(want.into_iter().map(|(k, v)| (k, v ^ k))));
+    }
+
+    /// A search that goes on from its last hit finds each entry once, also when entries go meanwhile.
+    #[test]
+    fn next_from_goes_on() {
+        let mut t = HMap::<u32, u32, 8>::new();
+        for i in (0..100).rev() { t.insert(Node::new(i, i)); }
+        let (mut at, mut seen) = ((0, 0), Vec::new());
+        while let Some((k, v)) = t.next_from(&mut at, |v| v % 3 == 0) {
+            assert_eq!(k, *v);
+            // Without a step the same entry is found again.
+            assert_eq!(t.next_from(&mut at, |v| v % 3 == 0).map(|e| e.0), Some(k));
+            at.1 += 1;
+            seen.push(k);
+            if k % 2 == 0 { t.remove(k); }
+        }
+        seen.sort();
+        assert!(seen.into_iter().eq((0..100).filter(|k| k % 3 == 0)));
     }
 
     /// An entry moves to another key in its own block, and a value that is there is replaced in place.
