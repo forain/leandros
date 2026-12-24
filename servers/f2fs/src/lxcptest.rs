@@ -439,7 +439,8 @@ fn linux_room(new: &[u8], opts: &str, reserve: bool) {
             f.release(log, h);
         } else { append(log, 0, k * 70 * BLOCK_SIZE, 70 * BLOCK_SIZE, true); }
         let img = disk.image();
-        save(&img, &format!("{}-{opts}-{}", if reserve { "reserved" } else { "room" }, k + 1));
+        // (some of them: all would be gigabytes)
+        if [0, 13, 14, 19].contains(&k) { save(&img, &format!("{}-{opts}-{}", if reserve { "reserved" } else { "room" }, k + 1)); }
         AS_LINUX.store(true, core::sync::atomic::Ordering::Relaxed);
         let r = in_child(|| {
             let (_, f, port) = mount_opts(img.clone(), "nolxcp");

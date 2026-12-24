@@ -64,6 +64,7 @@ file must keep its contents, and LeandrOS must be able to write on it again.
 --beside: during the workload another program writes and fsyncs on the root volume the whole time, so both volumes
 write fsync records and checkpoints at once.
 """
+import hashlib
 import imgclone
 import os
 import hostclean
@@ -145,13 +146,20 @@ mkdir d && mv f1 d/ && ln d/f1 f1b && echo last > last && sync && [ "$(cat last)
 cd ..; sums > /tmp/after; cmp /tmp/before /tmp/after || exit 15
 exit 0
 """
-SCAN = "test -x /mnt/t/f2fstest && /mnt/t/f2fstest crashscan /mnt/t/{0}; echo SCAN_END\n"
+SCAN = """/mnt/t/f2fstest crashscan /mnt/t/{0} > /tmp/scan 2>&1; echo "SCAN_RC $? $(wc -c < /tmp/scan) $(md5sum < /tmp/scan)"
+cat /tmp/scan; echo SCAN_END
+"""
 
 
 def linux_reads(claims, out):
     """What Linux has of the files after its own recovery, against what fsync promised."""
-    if "SCAN_DONE" not in out:
-        return ["the scan did not finish: " + out[-200:]]
+    m = re.search(r"^SCAN_RC (\d+) (\d+) (\w+) .*\n", out, re.M)
+    text = out[m.end():].rsplit("SCAN_END", 1)[0] if m and "SCAN_END" in out else ""
+    if not m or (len(text.encode()), hashlib.md5(text.encode()).hexdigest()) != (int(m.group(2)), m.group(3)):
+        raise linuxtool.InfraError(f"the output of the scan in Linux came damaged: {len(out)} bytes, {out[:80]!r} .. {out[-80:]!r}")
+    if m.group(1) != "0" or "SCAN_DONE" not in text:
+        return [f"the scan itself failed (exit code {m.group(1)}), so the contents are not judged; its last lines: {text.splitlines()[-3:]}"]
+    out = text
     errs = []
     for e in claims.check(out):
         # Of an fsync that has not returned Linux may show the new length before the data (`fsync_mode=posix`).
@@ -189,10 +197,10 @@ def linux_recover(img, out, it, lxcp=False, claims=None):
         if lxcp and m.rc != 0:
             return False, f"Linux could not write on the recovered volume (rc {m.rc}): {(m.stdout + m.stderr)[-200:]!r}"
         if claims:
-            errs = linux_reads(claims, m.stdout.split("SCAN_END")[0])
+            errs = linux_reads(claims, m.stdout)
             print(f"iter {it}: files as Linux reads them after its recovery: {'PASS' if not errs else 'FAIL'}", flush=True)
             if errs:
-                return False, "; ".join(errs[:6])
+                return False, "in Linux: " + "; ".join(errs[:6])
         bad0 = [l for l in (r0.stdout + r0.stderr).splitlines() if re.search(r"\[Fail\]|\[ASSERT\]", l)]
         if lxcp and (r0.rc != 0 or bad0):
             return False, f"fsck.f2fs of the crashed image, before any recovery: rc {r0.rc} {bad0[:3]}"
