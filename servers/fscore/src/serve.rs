@@ -383,6 +383,9 @@ const FSHARDS: usize = 8;
 pub const VFS_ESHUT: i32 = -4102;
 #[repr(align(64))]
 struct FShard(Mutex<FileTab>);
+/// Why [`Serve::end_when_flushed`] did not end the mount.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EndErr { Used, Flush }
 struct Files([FShard; FSHARDS + 1], /** How many open files have a path of this class (`npath`): an unlink of a file nobody has open looks at none. */ Box<[AtomicU32; NPATHS]>,
     /** `TAKES`, `ENDING`, `GONE` or `SHUT`: read with a shard locked before a file goes in. Who changes it looks at the shards
     afterwards: either that one sees the file, or the opener the change. */ AtomicU32);
@@ -1115,6 +1118,24 @@ impl Serve {
     /// happen) or `shutdown` (ENOENT). Between a look at `open_files` and the unmount a file could be opened that nothing served.
     pub fn end_opens(&self) -> bool { self.files.end() }
     pub fn opens_again(&self) { self.files.take_again() }
+    /// [`Self::end_opens`] and what comes before an unmount: one look for users, at one moment, then `flush` while nobody can come
+    /// any more. A file that is opened and closed again and again would else have to be closed at each of several looks. `used`:
+    /// a mapping whose file is closed. `dirty`: the write of a file that was closed meanwhile came behind the flush. On an
+    /// error the mount goes on as before.
+    pub fn end_when_flushed(&self, used: impl Fn() -> bool, mut flush: impl FnMut() -> bool, dirty: impl Fn() -> bool) -> Result<(), EndErr> {
+        if !self.end_opens() { return Err(EndErr::Used); }
+        let r = if used() { Err(EndErr::Used) } else {
+            let mut n = 0;
+            loop {
+                if !flush() { break Err(EndErr::Flush); }
+                if !dirty() { break Ok(()); }
+                n += 1;
+                if n == 4 { break Err(EndErr::Used); }
+            }
+        };
+        if r.is_err() { self.opens_again(); }
+        r
+    }
     /// Before the `shutdown` of a mount that goes with files open: every open is ENOENT from now on.
     pub fn no_more_opens(&self) { self.files.2.store(GONE, SeqCst); }
     pub fn shutdown(&self) { self.bump_ns_gen(); self.files.clear(); self.fs.shutdown(); }

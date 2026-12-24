@@ -210,7 +210,9 @@ pub unsafe fn fullfalloc(dir: &[u8]) -> i32 {
     if fd < 0 || other < 0 { return 1; }
     let (mut size, mut e) = (0u64, 0);
     while size / 4096 <= b0 {
-        if leandros_libc::syscall::syscall4(NR_FALLOCATE, fd as usize, 0, size as usize, GIB as usize) != 0 { e = errno(); break; }
+        // (the bare call: the error is its result)
+        let r = leandros_libc::syscall::syscall4(NR_FALLOCATE, fd as usize, 0, size as usize, GIB as usize);
+        if r != 0 { e = -r as _; break; }
         size += GIB;
     }
     check(b"the space ends with ENOSPC", e == ENOSPC && size >= GIB, e);

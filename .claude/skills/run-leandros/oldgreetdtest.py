@@ -7,7 +7,8 @@ open them again, when somebody logs in over ssh; the ssh login itself gets none.
 
 The VM must be running (same LEANDROS_RUN_ID) without a greeter, and nothing before may have
 begun a graphical session, /bin/vttest included: the kernel changes its rule then. The old
-greetd is the image's own with the two path names replaced by ones that do not exist. Its
+greetd is the image's own with the two path names replaced by ones that do not exist, with
+ripgrep and dd: the image has no sed. Its
 session is `vttest kbdhold` in place of a compositor, so no GPU is needed.
 Prints `oldgreetd_<step>: PASS|FAIL`; exit 0 iff all passed.
 """
@@ -40,6 +41,9 @@ user = "leandro"
 # Shell: what follows runs for each session process, as /proc/<pid> in $p.
 EACH = ("for p in /proc/[0-9]*; do [ \"$(tr '\\0' ' ' < $p/cmdline 2>/dev/null | cut -d' ' -f1,2)\" = "
         "'/bin/vttest kbdhold' ] && ")
+# Shell: the pids of what the test started: greetd with its workers, and both sessions.
+OURS = ("for p in /proc/[0-9]*; do echo \"${p#/proc/} $(readlink $p/exe 2>/dev/null) $(tr '\\0' ' ' < $p/cmdline 2>/dev/null)\"; done "
+        f"| /usr/bin/rg -N '^[0-9]+ ({D}/greetd|[^ ]* (/bin/vttest kbdhold|/bin/sleep 86400) )' | cut -d' ' -f1")
 FAILS = []
 
 
@@ -52,6 +56,11 @@ def step(name, ok, detail=""):
 
 def serial(cmd, timeout=60):
     return driver.serial_run(cmd, timeout=timeout)["output"] or ""
+
+
+def places(name, path):
+    """Shell: the offset of each `name` in the program `path`."""
+    return f"/usr/bin/rg -a -o -b -N -F {name} {path} | cut -d: -f1"
 
 
 def state():
@@ -76,19 +85,23 @@ def later(than, secs=30):
 
 def run():
     out = serial(f"rm -rf {D}; mkdir -p {D}/state; chmod 777 {D}/state; "
-                 f"LC_ALL=C sed -e 's/self.loginuid/self.loginuix/g' -e 's/dev.tty/dev.txy/g' /bin/greetd > {D}/greetd; "
-                 f"chmod 755 {D}/greetd; echo SIZES $(wc -c < /bin/greetd) $(wc -c < {D}/greetd) "
-                 f"IDS $(grep -a -c self.loginuid {D}/greetd)")
-    m = re.search(r"SIZES (\d+) (\d+) IDS (\d+)", out)
-    if not step("made", bool(m) and m[1] == m[2] != "0" and m[3] == "0", m[0] if m else out[-200:]):
+                 f"cp /bin/greetd {D}/greetd; chmod 755 {D}/greetd; echo SIZES $(wc -c < /bin/greetd) $(wc -c < {D}/greetd)")
+    m = re.search(r"SIZES (\d+) (\d+)", out)
+    if not step("made", bool(m) and m[1] == m[2] != "0", m[0] if m else out[-200:]):
         return
+    # The name, and which of its bytes becomes an x.
+    for name, at in (("self/loginuid", 12), ("dev/tty", 5)):
+        out = serial(f"n=0; for o in $({places(name, '/bin/greetd')}); do printf x | dd of={D}/greetd bs=1 seek=$((o + {at})) "
+                     f"conv=notrunc 2> {D}/dd || cat {D}/dd; n=$((n + 1)); done; "
+                     f"echo CHANGED $n LEFT $({places(name, f'{D}/greetd')} | wc -l) SIZE $(wc -c < {D}/greetd)", 120)
+        c = re.search(r"CHANGED (\d+) LEFT +(\d+) SIZE +(\d+)", out)
+        if not step(f"without_{name.split('/')[1]}", bool(c) and c[1] != "0" and c[2] == "0" and c[3] == m[1], c[0] if c else out[-300:]):
+            return
     for line in CONF.splitlines():
         serial(f"echo '{line}' >> {D}/conf")
-    # As init starts it: outside of any login.
-    serial(f"setsid sh -c 'echo 4294967295 > /proc/self/loginuid; echo $$ > {D}/pid; "
-           f"exec {D}/greetd -s {D}/sock -c {D}/conf' < /dev/null > {D}/log 2>&1 &")
+    serial(f"/bin/vttest nologin {D}/pid {D}/greetd -s {D}/sock -c {D}/conf < /dev/null > {D}/log 2>&1")
     s = later(0)
-    if not step("session_has_keyboard", works(s), f"{s or serial(f'cat {D}/log')[-300:]}"):
+    if not step("session_has_keyboard", works(s), str(s)):
         return
     ids = re.findall(r"^ID (\d+) (\d+)", serial(EACH + "echo ID $(cat $p/loginuid) $(cat $p/sessionid); done"), re.M)
     step("session_has_no_login_id", bool(ids) and all(i == ("4294967295",) * 2 for i in ids), str(ids))
@@ -104,11 +117,32 @@ def run():
     step("session_keeps_keyboard", works(s2), str(s2))
 
 
+def why():
+    """What a failed run has to say: greetd's log, its processes with their terminal, session and login, and what the
+    keyboard answers, to the session and to somebody of this login."""
+    for what, cmd in (("log", f"tail -n 40 {D}/log"), ("session", f"tail -n 2 {D}/state/kbd"),
+                      ("processes (pid, name, state, parent, group, sid, tty; login uid, session id)",
+                       f"for p in $({OURS}); do echo $(cut -d' ' -f1-7 /proc/$p/stat) LOGIN $(cat /proc/$p/loginuid) $(cat /proc/$p/sessionid); done"),
+                      ("keyboard", "ls -l /dev/input/event0; /bin/vttest kbd; cat /proc/self/sessionid"),
+                      ("kernel", "dmesg | /usr/bin/rg -i 'evdev|input:|login' | tail -n 15")):
+        print(f"--- {what}\n{serial(cmd).strip()[-3000:]}", flush=True)
+
+
+def clean_up():
+    """End what the test started, however far it came: greetd first, or it would begin its next session."""
+    out = serial(f"[ -s {D}/pid ] && kill $(cat {D}/pid); for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; l=$({OURS}); "
+                 f"[ -z \"$l\" ] && break; [ $i -gt 2 ] && kill -9 $l; done; echo LEFT $({OURS}) END; rm -rf {D}", 120)
+    m = re.search(r"LEFT ([\d ]*)END", out)
+    step("nothing_left", bool(m) and not m[1].strip(), m[0] if m else out[-200:])
+
+
 def main():
     try:
         run()
     finally:
-        serial(f"[ -s {D}/pid ] && kill $(cat {D}/pid); sleep 1; {EACH}kill -9 ${{p#/proc/}}; done; rm -rf {D}")
+        if FAILS:
+            why()
+        clean_up()
     print("oldgreetd", "FAIL" if FAILS else "PASS")
     return 1 if FAILS else 0
 

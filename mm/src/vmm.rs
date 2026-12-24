@@ -2451,7 +2451,11 @@ impl AddressSpace {
                     if exec { crate::pagecache::sync_icache(blk, 0, n * PAGE_SIZE); }
                     let done = unsafe { crate::paging::map_block(page_table_root, page_va, blk, n, region.flags) };
                     for k in done..n { buddy_free(blk + k * PAGE_SIZE, 0); }
-                    if done == 0 { return FaultPlan::Done(Fault::Oom); }
+                    if done == 0 {
+                        // No page table: one page below needs less room next to it, and reports it if that fails, too.
+                        crate::memcg::forget_refusal();
+                        break;
+                    }
                     region.lazy_pages.set_run(page_idx, blk, done);
                     region.lazy_count += done;
                     {

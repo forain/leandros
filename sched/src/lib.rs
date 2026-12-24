@@ -7817,7 +7817,7 @@ static KALLOC_SLOW_HOOKS: mm::slab::SlowHooks = mm::slab::SlowHooks {
 static MEMCG_HOOKS: mm::memcg::Hooks = mm::memcg::Hooks {
     current: cgroup::current,
     dying: killunwind::dying,
-    refused: |cg| { let _ = with_current_slot(|s| s.mem_refused.store(cg as u32, Ordering::Relaxed)); },
+    refused: |cg, pages| { let _ = with_current_slot(|s| s.mem_refused.store(cg as u32 | (pages as u32) << 16, Ordering::Relaxed)); },
 };
 /// `memcg=1`: memory accounting and limits per cgroup.
 pub fn memcg_init() -> bool { mm::memcg::init(&MEMCG_HOOKS) }
@@ -9252,7 +9252,7 @@ fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -
             if killunwind::on() && (quiet || uaccess::fixup(fault_pc).is_some()) && killunwind::leaving() { return false; }
             // A page the limit refused: that cgroup's own OOM killer.
             if over != 0 {
-                if oom::on_memcg_oom(over as u16) { return true; }
+                if oom::on_memcg_oom(over as u16, (over >> 16) as usize) { return true; }
             } else if !mm::buddy::below_reserve(64) {
                 if oom_heap_retry(pid, addr) { yield_now("oom: heap retry"); return true; }
             } else if oom::on_fault_oom() { return true; }

@@ -574,8 +574,8 @@ def main(argv):
             driver.cmd_stop()
             break
         if beside:
-            r = run("(/bin/fsbench dbwrite /root/f2fscr-beside 300 600 >/dev/null 2>&1 &); sleep 2; "
-                    "pidof fsbench >/dev/null && test -s /root/f2fscr-beside && echo BESIDE_OK", 60)
+            r = run("rm -f /root/f2fscr-beside; /bin/fsbench dbwrite /root/f2fscr-beside 300 600 >/dev/null 2>&1 & BP=$!; sleep 2; "
+                    "test -d /proc/$BP && test -s /root/f2fscr-beside && echo BESIDE_OK", 60)
             if "BESIDE_OK" not in r["output"]:
                 fails.append(f"iter {it}: the writer on the root volume did not start")
                 hard_kill()

@@ -8170,7 +8170,9 @@ fn held_mount(p: &ExecProbe, kp: &KPath) -> (bool, bool) {
     let nosuid = nosuid || own & vfs::mnt::MNT_NOSUID != 0;
     // A bind or alias mount of namespace 0 decides about noexec alone, a further mount of a volume about nosuid too: what the
     // flags of the volume say is its first mount's.
-    match kp.mnt0.filter(|m| rec.is_none() && open_host_path(p.key, p.fd).map_or(false, |h| vfs::alias::holds_landed(m.0, kp.bytes(), &h))) {
+    // (What the open recorded of such a mount is in `own`.)
+    let on = rec.filter(|m| m.0 == u16::MAX && vfs::alias::is_gen(m.1)).map(|m| (m.1, own));
+    match on.or_else(|| kp.mnt0.filter(|m| rec.is_none() && open_host_path(p.key, p.fd).map_or(false, |h| vfs::alias::holds_landed(m.0, kp.bytes(), &h)))) {
         Some((id, fl)) => (fl & vfs::mnt::MNT_NOEXEC != 0,
             !vfs::alias::suid_volume(id) && (nosuid || vfs::alias::is_gen(id) && !vfs::alias::honours_suid(id))),
         None => (noexec || own & vfs::mnt::MNT_NOEXEC != 0, nosuid),
@@ -11859,7 +11861,15 @@ fn pack_create_mode(mode: usize) -> u64 {
 /// pointer silently started getting `-EFAULT`.
 fn open_kernel_path(path: &str, flags: usize, mode: usize) -> isize {
     if path.len() >= HOST_PATH_MAX { return -36; } // ENAMETOOLONG
-    let kp = KPath::resolved(path.as_bytes());
+    let mut kp = KPath::resolved(path.as_bytes());
+    // The caller's path may be noted with a mount of namespace 0, which says where its links lead: the copy has the same note.
+    if sched::current_mntns() == 0 {
+        let pid = current_pid();
+        if let Some(cx) = vfs::mnt::callctx_of_path(pid, path.as_bytes()).filter(|c| c.out.is_none() && c.hidden_flags.is_some() && vfs::alias::is_gen(c.mnt_id)) {
+            vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), via: None, ..cx });
+            kp.ctx_pid = pid;
+        }
+    }
     vfs_open_resolved(kp.ptr(), flags, mode)
 }
 
@@ -12397,6 +12407,15 @@ fn sys_openat2(dirfd: usize, path_ptr: usize, how_ptr: usize, size: usize) -> is
     vfs_open_resolved(kp.ptr(), flags, mode as usize)
 }
 
+/// Which mount of the caller's tree a namespace path is on, as far as st_dev does not tell: in namespace 0 a bind or alias mount
+/// (0: none).
+fn mount_id_at(ns: &[u8]) -> u32 {
+    match sched::current_mntns() {
+        0 => vfs::alias::mount_at(ns).map_or(0, |m| m.0),
+        mns => vfs::mnt::translate(mns, ns).map_or(0, |x| x.mnt_id),
+    }
+}
+
 /// lstat a namespace path: `Ok(st_mode, st_dev)` or the errno. Synthetic
 /// trees that only answer stat (parts of /proc) are stat'ed instead: they
 /// hold no symlinks a walk could follow.
@@ -12499,8 +12518,9 @@ fn is_magic_link(ns: &[u8]) -> bool {
 ///   when it would be followed).
 /// * RESOLVE_NO_MAGICLINKS: the /proc magic links are ELOOP (EXDEV under a
 ///   scope, as Linux).
-/// * RESOLVE_NO_XDEV: every component must be on `dirfd`'s filesystem
-///   (same st_dev), else EXDEV.
+/// * RESOLVE_NO_XDEV: every component must be on the mount the walk starts on
+///   (`dirfd`'s, or that of the root for an absolute path), else EXDEV. A bind
+///   mount is another mount, though its files have the same st_dev.
 fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, follow_final: bool) -> Result<Vec<u8>, isize> {
     const S_IFMT: u32 = 0o170000;
     const S_IFDIR: u32 = 0o040000;
@@ -12526,8 +12546,6 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
     // The point `..` and absolute names are anchored at.
     let anchor: Vec<u8> = if scoped { base.clone() } else { jail_root.clone() };
 
-    let base_dev = if resolve & RESOLVE_NO_XDEV != 0 { Some(ns_lstat(&base)?.1) } else { None };
-
     // Remaining components, last one at the bottom of the stack.
     let mut todo: Vec<Vec<u8>> = Vec::new();
     let push_path = |todo: &mut Vec<Vec<u8>>, p: &[u8]| {
@@ -12541,6 +12559,7 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
     } else {
         cur = base.clone();
     }
+    let start = if resolve & RESOLVE_NO_XDEV != 0 { Some((ns_lstat(&cur)?.1, mount_id_at(&cur))) } else { None };
     push_path(&mut todo, raw);
     let (mut hops, mut swapped) = (0u32, 0u32);
 
@@ -12558,8 +12577,8 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
             let mut last = cur.len() - 1;
             while last > 0 && cur[last] != b'/' { last -= 1; }
             cur.truncate(if last == 0 { 1 } else { last });
-            if let Some(d) = base_dev {
-                if ns_lstat(&cur)?.1 != d { return Err(-18); }
+            if let Some(m) = start {
+                if (ns_lstat(&cur)?.1, mount_id_at(&cur)) != m { return Err(-18); }
             }
             continue;
         }
@@ -12584,7 +12603,7 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
             Err(-2) if is_last => { cur = next; break; }
             Err(e) => return Err(e),
         };
-        if let Some(d) = base_dev { if dev != d { return Err(-18); } }
+        if let Some(m) = start { if (dev, mount_id_at(&next)) != m { return Err(-18); } }
         if mode & S_IFMT == S_IFLNK && !(is_last && !follow_final) {
             if resolve & RESOLVE_NO_SYMLINKS != 0 { return Err(-40); } // ELOOP
             hops += 1;
@@ -12607,6 +12626,9 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
             if target.first() == Some(&b'/') {
                 if resolve & RESOLVE_BENEATH != 0 { return Err(-18); }
                 cur = anchor.clone();
+                if let Some(m) = start {
+                    if (ns_lstat(&cur)?.1, mount_id_at(&cur)) != m { return Err(-18); }
+                }
             }
             push_path(&mut todo, &target);
             continue;
@@ -13053,7 +13075,10 @@ fn do_mount(
         // The same on the mount point of a file system: read-only is then a matter of this mount.
         if flags & 4096 != 0 {
             let Some(e) = vfs::top_mount_at(t) else { return -22 };
-            let writers = || vfs::ofd::writer_on_first(e.port) || mapped_for_write(|m| m.via == MapVia { mnt: (0, 0), port: e.port });
+            // Opened by the name of the bind or alias mount that this one stands on, or by its own.
+            let on = vfs::alias::id_at(alias_mp).map_or((0, 0), |id| (u16::MAX, id));
+            let writers = || vfs::ofd::writer_on_first(e.port) || on.1 != 0 && vfs::ofd::writer_on(e.port, on.1)
+                || mapped_for_write(|m| m.via.port == e.port && (m.via.mnt == (0, 0) || m.via.mnt == on));
             if flags & MS_RDONLY != 0 && !e.mnt_ro && !mount_to_ro(&writers, &|ro| vfs::set_mount_ro(e.port, ro)) { return -16; }
             vfs::set_mount_flags(e.port, vfs::MountFlags::from_ms(flags));
             vfs::set_mount_atime(e.port, flags, true);
@@ -15198,7 +15223,6 @@ fn f2fs_holder(port: u32, target: &str) -> Option<MountHolder> {
     drain_map_holds();
     let t = target.trim_end_matches('/').as_bytes(); // "/" -> "": every cwd/root is below it
     let mns = sched::current_mntns();
-    if fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) { return Some(MountHolder::File); }
     if mmap_files_on_port(port) { return Some(MountHolder::Mapping); }
     if fscore::stack::pinned(port) { return Some(MountHolder::Overlay); }
     sched::cwd_or_root_holder(t, mns, vfs::mount_made(target, port)).map(|(p, root)| if root { MountHolder::Root(p) } else { MountHolder::Cwd(p) })
@@ -15274,8 +15298,8 @@ fn report_busy_umount(port: u32, target: &str, why: &MountHolder) {
 
 /// umount of an f2fs volume. Without MNT_DETACH an open file, a live mapping, a task's cwd or chroot root
 /// inside, or an overlay stacked on it is EBUSY (what xfs/serve do). Every dirty page, mapped ones included, is written
-/// back BEFORE the volume's lock is taken (writepages takes it). Between the last look for users and the teardown no file can be
-/// opened (`Serve::end_opens`): an open meanwhile waits for how the umount ends.
+/// back BEFORE the volume's lock is taken (writepages takes it). From the look for open files to the teardown no file can be
+/// opened (`Serve::end_when_flushed`): an open meanwhile waits for how the umount ends.
 /// MNT_FORCE does not skip the check (a deleted file that is still open would lose its blocks); it only lets a volume go whose
 /// dirty pages cannot be written any more.
 #[cfg(feature = "drv-f2fs-fs")]
@@ -15318,6 +15342,7 @@ fn umount_f2fs_once(target_str: &str, umount_flags: usize, last: bool) -> Option
         Some(why) => { report_busy_umount(port, target_str, &why); true }
         None => false,
     };
+    // (An open file is looked for once, below: the look that also ends the opens.)
     if plain && busy() { return Some(Some(-16)); }
     // MNT_DETACH with a holder (open file or mapping): the volume leaves the path tree now and stays fully live until
     // the last holder goes (fscore::detach); only then flush, checkpoint, unfence. "/" is torn down at once as before.
@@ -15338,31 +15363,22 @@ fn umount_f2fs_once(target_str: &str, umount_flags: usize, last: bool) -> Option
     }
     let range = fscore::fast::key_range_of_port(port);
     // Pages that could not be written back would be dropped with the volume: keep it mounted and say so.
-    // Again while a holder that is gone by now dirtied pages during the write-back: nobody is left to do so.
     let dirty = || range.map_or(false, |(lo, hi)| mm::pagecache::dirty_in(lo, hi) != 0);
     let sv = fscore::serve::get(port);
     let again = || if let Some(s) = &sv { s.opens_again(); };
-    let (mut ended, mut _run) = (false, None);
-    for _ in 0..4 {
-        if !crate::f2fsfs::flush_all(port) && !force { return Some(Some(-5)); }
-        // A holder that appeared during the (sleeping) flush: still EBUSY, nothing torn down.
-        if plain && busy() { return Some(Some(-16)); }
-        if dirty() { continue; }
-        // Not killed while opens wait for it.
-        _run = Some(sched::ksync::MustFinish::new());
-        ended = sv.as_ref().map_or(true, |s| s.end_opens());
-        // Opened, mapped or written, and closed, since that look: all of it is seen now.
-        if ended && !(plain && mmap_files_on_port(port)) && !dirty() { break; }
-        if ended { again(); ended = false; }
-        _run = None;
-    }
-    // Pages that cannot be written (MNT_FORCE), or somebody who comes and goes all the time.
-    if !ended {
-        _run = Some(sched::ksync::MustFinish::new());
-        ended = sv.as_ref().map_or(true, |s| s.end_opens());
-        if !ended && plain { return Some(Some(-16)); }
-        if !ended && target_str != "/" && !last { return None; }
-        if ended && plain && (mmap_files_on_port(port) || dirty() && !force) { again(); return Some(Some(-16)); }
+    // Not killed while opens wait for it.
+    let _run = sched::ksync::MustFinish::new();
+    let ended = match &sv {
+        Some(s) => s.end_when_flushed(|| mmap_files_on_port(port), || crate::f2fsfs::flush_all(port) || force, || dirty() && !force),
+        None => Ok(()),
+    };
+    match ended {
+        Ok(()) => {}
+        Err(fscore::serve::EndErr::Flush) => return Some(Some(-5)),
+        Err(_) if plain => { report_busy_umount(port, target_str, &MountHolder::File); return Some(Some(-16)); }
+        Err(_) if target_str != "/" && !last => return None,
+        // "/", or somebody who comes and goes all the time: it goes with him in it.
+        Err(_) => if !crate::f2fsfs::flush_all(port) && !force { return Some(Some(-5)); }
     }
     let r = crate::f2fsfs::unmount_ex(target_str, port);
     if r != Some(0) { again(); }
@@ -17739,7 +17755,7 @@ impl KPath {
             let p = at.as_deref().unwrap_or(&ns);
             let t = vfs::alias::translate(p);
             !vfs::mnt::proc_link(t.as_deref().unwrap_or(p)) && vfs::alias::holds(m.0, walked.as_deref().unwrap_or(&ns))
-        });
+        }).map(|(id, fl)| (id, vfs::flags_on(id, walked.as_deref().unwrap_or(&ns), fl)));
         let mut kp = match walked { Some(b) => {
             if b.len() >= HOST_PATH_MAX || ns.len() >= HOST_PATH_MAX { return Err(-36); }
             let mut kp = KPath::raw(&b);
@@ -17802,7 +17818,7 @@ impl KPath {
         let Some(mut m) = m else { return };
         if m.0 == u16::MAX && vfs::alias::is_gen(m.1) && sched::current_mntns() == 0 {
             if vfs::alias::holds(m.1, self.bytes()) {
-                let fl = vfs::mnt_rec_flags(m);
+                let fl = vfs::flags_on(m.1, self.bytes(), vfs::mnt_rec_flags(m));
                 (self.via, self.mnt0, self.ctx_pid) = (Some(m), Some((m.1, fl)), current_pid());
                 vfs::mnt::callctx_set(self.ctx_pid, vfs::mnt::CallCtx { ptr: self.ptr(), ns_path: Vec::new(), mnt_id: m.1, hidden_flags: Some(fl), ns: None, via: None, out: None, parked: false });
                 return;

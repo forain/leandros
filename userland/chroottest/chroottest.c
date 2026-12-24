@@ -20,6 +20,9 @@
  *   openat2_no_symlinks  RESOLVE_NO_SYMLINKS: ELOOP; O_PATH|O_NOFOLLOW opens
  *                        a final link itself
  *   openat2_no_magic     RESOLVE_NO_MAGICLINKS: /proc/self/exe is ELOOP
+ *   openat2_no_xdev      RESOLVE_NO_XDEV: a directory bind-mounted on itself is
+ *                        EXDEV, in the first mount namespace and in one of its
+ *                        own; an absolute path starts at the root's mount
  * vfork / clone:
  *   vfork_shared         vfork(): the parent is suspended until the child
  *                        exits, and sees the child's stores (CLONE_VM)
@@ -320,6 +323,62 @@ static void openat2_no_magic(void) {
     long fd = ct_openat2(AT_FDCWD, "/proc/self/exe", &h, sizeof h);
     EXPECT_OK(N, fd, "/proc/self/exe without the flag");
     close((int)fd);
+    pass(N);
+}
+
+/* One round of openat2_no_xdev in the caller's mount namespace: 0, or what went wrong. */
+static const char *no_xdev_round(const char *dir) {
+    struct how h = { O_PATH | O_CLOEXEC, 0, RESOLVE_NO_XDEV };
+    char bind[600];
+    const char *bad = NULL;
+    snprintf(bind, sizeof bind, "%s/b", dir);
+    int d = open(dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (d < 0) return "open the directory";
+    if (ct_openat2(d, "b", &h, sizeof h) < 0) { close(d); return "EXDEV before the mount"; }
+    if (mount(bind, bind, NULL, MS_BIND, NULL) < 0) { close(d); return "bind mount"; }
+    int in = open(bind, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    long r;
+    if (in < 0) bad = "open the mount";
+    else if ((r = ct_openat2(d, "b", &h, sizeof h)) != -1 || errno != EXDEV) bad = "into the mount is not EXDEV";
+    else if ((r = ct_openat2(d, "b/f", &h, sizeof h)) != -1 || errno != EXDEV) bad = "a file of the mount is not EXDEV";
+    else if ((r = ct_openat2(in, "..", &h, sizeof h)) != -1 || errno != EXDEV) bad = "out of the mount is not EXDEV";
+    else if ((r = ct_openat2(in, "root", &h, sizeof h)) != -1 || errno != EXDEV) bad = "an absolute link out of the mount is not EXDEV";
+    else if (ct_openat2(in, "f", &h, sizeof h) < 0) bad = "a file inside the mount";
+    else if (fchdir(in) < 0 || ct_openat2(AT_FDCWD, "/", &h, sizeof h) < 0) bad = "an absolute path is not measured from the root";
+    if (chdir("/") < 0 && !bad) bad = "chdir";
+    if (in >= 0) close(in);
+    if (umount2(bind, MNT_DETACH) < 0 && !bad) bad = "umount";
+    if (!bad && ct_openat2(d, "b", &h, sizeof h) < 0) bad = "EXDEV after the umount";
+    close(d);
+    return bad;
+}
+
+static void openat2_no_xdev(void) {
+    const char *N = "openat2_no_xdev";
+    char dir[560], p[600];
+    snprintf(dir, sizeof dir, "%s/xdev", work);
+    snprintf(p, sizeof p, "%s/b", dir);
+    if (mkdir(dir, 0755) < 0 || mkdir(p, 0755) < 0) { fail(N, "mkdir: errno %d", errno); return; }
+    snprintf(p, sizeof p, "%s/b/f", dir);
+    if (write_file(p, "x") < 0) { fail(N, "write: errno %d", errno); return; }
+    snprintf(p, sizeof p, "%s/b/root", dir);
+    if (symlink("/", p) < 0) { fail(N, "symlink: errno %d", errno); return; }
+    fflush(stdout);
+    /* Children: the descriptors and the working directory go with them. */
+    for (int own = 0; own < 2; own++) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            const char *bad = NULL;
+            if (own && (unshare(CLONE_NEWNS) < 0 || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0)) bad = "unshare";
+            if (!bad) bad = no_xdev_round(dir);
+            if (bad) printf("%s: %s namespace: %s (errno %d)\n", N, own ? "own" : "first", bad, errno);
+            fflush(stdout);
+            _exit(bad ? 1 : 0);
+        }
+        int st = -1;
+        if (pid < 0 || waitpid(pid, &st, 0) < 0 || st != 0) { fail(N, "%s mount namespace: status %#x", own ? "own" : "first", st); return; }
+    }
+    rm_rf(dir);
     pass(N);
 }
 
@@ -1291,6 +1350,7 @@ int main(int argc, char **argv) {
     openat2_in_root();
     openat2_no_symlinks();
     openat2_no_magic();
+    openat2_no_xdev();
     vfork_shared();
     vfork_exec();
     clone_vfork_novm();

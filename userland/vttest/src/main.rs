@@ -246,6 +246,7 @@ extern "C" {
     pub fn fork() -> c_int;
     pub fn setuid(uid: u32) -> c_int;
     pub fn setsid() -> c_int;
+    pub fn execv(path: *const u8, argv: *const *mut u8) -> c_int;
     pub fn getsid(pid: c_int) -> c_int;
     pub fn setpgid(pid: c_int, pgid: c_int) -> c_int;
     pub fn tcgetpgrp(fd: c_int) -> c_int;
@@ -3007,6 +3008,24 @@ unsafe fn no_login() -> bool {
     ok
 }
 
+/// `vttest nologin <file> <program> <argument>...`: start a program as init does, in
+/// a session of its own and outside of any login, and write its pid to `file`. The
+/// image has no setsid(1).
+unsafe fn cmd_nologin(argv: *mut *mut u8) -> i32 {
+    let c = fork();
+    if c != 0 { return (c < 0) as i32; }
+    let f = open(*argv.add(2), O_RDWR | 0o100 | 0o1000, 0o644 as c_int); // O_CREAT | O_TRUNC
+    if f < 0 || setsid() < 0 || !no_login() {
+        out(b"vttest nologin: errno="); out_int(errno()); out(b"\n");
+        exit(1);
+    }
+    write_int(f, getpid());
+    close(f);
+    execv(*argv.add(3), argv.add(3));
+    out(b"vttest nologin: exec errno="); out_int(errno()); out(b"\n");
+    exit(127)
+}
+
 /// `vttest kbdhold <file>`: open the keyboard and write to `file`, twice a
 /// second, a count and whether it is revoked and what a second open gets.
 unsafe fn cmd_kbdhold(path: *const u8) -> i32 {
@@ -3346,6 +3365,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     let argc = argc_c as isize;
     // Before tty0, which a user may not open.
     if argc > 2 && arg_eq(argv, 1, b"kbdhold") { return cmd_kbdhold(*argv.add(2)); }
+    if argc > 3 && arg_eq(argv, 1, b"nologin") { return cmd_nologin(argv); }
     if argc > 1 && arg_eq(argv, 1, b"kbd") {
         let e = if kbd() < 0 { errno() } else { 0 };
         out(b"vttest kbd: "); out_int(e); out(b"\n");
