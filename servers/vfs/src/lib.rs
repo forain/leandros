@@ -11199,6 +11199,20 @@ fn gen_mntselftest() -> Option<VnodeKind> {
             sched::set_strict_links(was);
             let ok = matches!(r, Err(e) if e == VFS_ELINKRACE) && rn.is_ok();
             let _ = writeln!(s, "strict_tmp_link_refused: {}", if ok { "PASS" } else { "FAIL" });
+        } else if let Some(b) = mnt::translate(sched::current_mntns(), b"/tmp/mntiso-strict-l").map(|x| x.backing).filter(|b| mnt::is_sb_path(b)) {
+            // /tmp is a memfs instance: the same of its own walk.
+            let st = |tail: &[u8], follow: bool| {
+                let (p, mut buf) = ([&b[..], tail, b"\0"].concat(), [0u8; 256]);
+                let r = reply_val(&stat_common(p.as_ptr() as usize, buf.as_mut_ptr() as usize, follow));
+                (r, read_stat_mode(buf.as_ptr() as usize) & 0o170000)
+            };
+            let was = sched::set_strict_links(true);
+            let (through, end, itself) = (st(b"/x", true), st(b"", true), st(b"", false));
+            sched::set_strict_links(was);
+            if itself == (0, 0o120000) {
+                let ok = through.0 == VFS_ELINKRACE as i64 && end.0 == VFS_ELINKRACE as i64;
+                let _ = writeln!(s, "strict_tmp_link_refused: {}", if ok { "PASS" } else { "FAIL" });
+            }
         }
     }
     let _ = writeln!(s, "bindpin_checks={} bindpin_stale={}", BINDPIN_STATS_CHECKS.load(core::sync::atomic::Ordering::Relaxed), BINDPIN_STATS_STALE.load(core::sync::atomic::Ordering::Relaxed));
