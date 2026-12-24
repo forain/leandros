@@ -1092,10 +1092,13 @@ pub fn may_umount(ns: NsId, target: &[u8]) -> bool {
     (off == target.len() || (target == b"/" && off == 0)) && t[i].parent != 0 && t[i].locked & LOCK_MNT == 0
 }
 
-/// umount2 of the mount at namespace path `target`. The mount must be the
+/// umount2 of the mount at namespace path `target`. With `id` only while that is the mount there ([`umountable_at`]; 0: none):
+/// [`UMOUNT_OTHER`] when another one is, whose users the caller has not asked for. The mount must be the
 /// final component's mountpoint (EINVAL otherwise), not the namespace root,
 /// not locked (EINVAL), and without submounts unless `detach` (EBUSY). A
 /// detach takes every descendant, locked or not, with it.
+/// See [`umount`].
+pub const UMOUNT_OTHER: i32 = -11;
 /// The superblock of the mount at `target` in namespace `ns` when every reference of that superblock is a
 /// mount of this namespace (no other namespace copy, no other holder): `(sb, mounts of it in `ns`)`.
 pub fn sole_sb_at(ns: NsId, target: &[u8]) -> Option<(SbId, usize)> {
@@ -1118,7 +1121,7 @@ fn take_tree(t: &mut Vec<Mnt>, id: u32, sbs: &mut Vec<SbId>, left: &mut Vec<Gone
     t.retain(|x| !gone.contains(&x.id));
 }
 
-pub fn umount(ns: NsId, target: &[u8], detach: bool) -> Result<(), i32> {
+pub fn umount(ns: NsId, target: &[u8], detach: bool, id: Option<u32>) -> Result<(), i32> {
     // (The sweep is not for under the lock; few go at a time.)
     if !gone_room(16) { return Err(-12); }
     let dead_sbs: Vec<SbId> = {
@@ -1130,6 +1133,7 @@ pub fn umount(ns: NsId, target: &[u8], detach: bool) -> Result<(), i32> {
         let m = &t[i];
         if m.parent == 0 { return Err(-22); }
         if m.locked & LOCK_MNT != 0 { return Err(-22); }
+        if id.is_some_and(|id| id != m.id) && off == target.len() { return Err(UMOUNT_OTHER); }
         let kids = descendants(t, m.id);
         if !kids.is_empty() && !detach { return Err(-16); }
         let mut gone: Vec<u32> = kids.iter().map(|&k| t[k].id).collect();
@@ -2122,6 +2126,12 @@ pub fn shown_flags(mountpoint: &[u8]) -> u8 {
     SELF_BINDS.lock().iter().find(|m| m.0.as_slice() == mountpoint).map_or(0, |m| m.1)
 }
 
+/// [`shown_flags`] of the mount `id`.
+pub fn shown_flags_of(id: u32) -> u8 {
+    if let Some(a) = ALIASES.lock().iter().find(|a| a.gen == id) { return a.flags; }
+    SELF_BINDS.lock().iter().find(|m| m.2 == id).map_or(0, |m| m.1)
+}
+
 /// `(identity, flags)` of the ns-0 mount whose mount point is the longest
 /// prefix of namespace path `p`; None when `p` lies in no alias/bind mount.
 pub fn mount_at(p: &[u8]) -> Option<(u32, u8)> {
@@ -2260,15 +2270,16 @@ pub fn set_ro(id: u32, ro: bool) {
 }
 
 /// Replace the flags of the mount at exactly `mountpoint`. False when none is.
-pub fn set_flags(mountpoint: &[u8], flags: u8) -> bool {
+pub fn set_flags(mountpoint: &[u8], flags: u8) -> bool { id_at(mountpoint).is_some_and(|id| set_flags_of(id, flags)) }
+/// [`set_flags`] of the mount `id`, whatever its name is now.
+pub fn set_flags_of(id: u32, flags: u8) -> bool {
     let mut hit = false;
-    if let Some(a) = ALIASES.lock().iter_mut().find(|a| a.mountpoint == mountpoint) {
-
+    if let Some(a) = ALIASES.lock().iter_mut().find(|a| a.gen == id) {
         a.flags = flags & !super::MNT_NOSUID;
         if flags & super::MNT_NOSUID != 0 { a.suid = false; }
         hit = true;
     }
-    else if let Some(m) = SELF_BINDS.lock().iter_mut().find(|m| m.0.as_slice() == mountpoint) { m.1 = flags; hit = true; }
+    else if let Some(m) = SELF_BINDS.lock().iter_mut().find(|m| m.2 == id) { m.1 = flags; hit = true; }
     changed();
     recount();
     hit
@@ -2421,6 +2432,9 @@ pub fn f2fs_source_at(mountpoint: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     ALIASES.lock().iter().find(|a| a.fstype == "f2fs" && a.mountpoint == mountpoint).map(|a| (a.source.clone(), a.device.clone()))
 }
 
+/// The device of the f2fs instance that the alias `id` shows.
+pub fn f2fs_device_of(id: u32) -> Option<Vec<u8>> { ALIASES.lock().iter().find(|a| a.gen == id && a.fstype == "f2fs").map(|a| a.device.clone()) }
+
 /// Open file descriptions opened through the alias with generation `gen`.
 pub fn open_refs(gen: u32) -> usize { MREFS.lock().get(gen).map_or(0, |d| d.0 as usize) }
 
@@ -2461,14 +2475,21 @@ impl Over {
     pub fn made(self, made: u64) {
         let mut t = OVER.lock();
         if let Some(e) = t.iter_mut().find(|e| **e == (self.id, self.made)) { e.1 = made; }
+        changed(); // under the lock: see `remove_at`
         drop(t); // the drop of `self` takes the lock
-        fscore::vfast::bump();
     }
 }
 impl Drop for Over { fn drop(&mut self) { over_keep(|e| *e != (self.id, self.made)); } }
 /// Does the file system mounted at time `made` stand on the alias or bind mount `id`? None: nothing does.
 pub fn stands_on(id: u32, made: Option<u64>) -> bool {
     OVER_N.load(Ordering::Acquire) != 0 && OVER.lock().iter().any(|e| e.0 == id && made.is_none_or(|m| e.1 == m))
+}
+/// Is a file system just being mounted on the mount `id`?
+fn over_soon(id: u32) -> bool { OVER_N.load(Ordering::SeqCst) != 0 && OVER.lock().iter().any(|e| e.0 == id && e.1 & OVER_NOT_YET != 0) }
+/// The alias mount that the name `path` leads through, or 0.
+pub fn way(path: &[u8]) -> u32 {
+    if ACTIVE.load(Ordering::Acquire) == 0 { return 0; }
+    ALIASES.lock().iter().filter(|a| under(path, &a.mountpoint)).max_by_key(|a| a.mountpoint.len()).map_or(0, |a| a.gen)
 }
 /// The alias or bind mount that a file system mounted at the name `path` stands on: the one of that name, or the one whose place
 /// another mount shows there.
@@ -2541,17 +2562,26 @@ pub fn promote(old: &[u8], device: &[u8], mp: &[u8], f: impl FnOnce(&[u8], u8, b
 }
 
 /// Remove the alias mounted exactly at `mountpoint`. False when none is.
-pub fn remove(mountpoint: &[u8]) -> bool { remove_at(mountpoint, None) == Some(true) }
+pub fn remove(mountpoint: &[u8]) -> bool { remove_at(mountpoint, None) == Some(Ok(true)) }
 /// The same, but only while [`gen`] is `at`, so that the mount goes away which the caller has looked at by this name. None: the
-/// tables have changed since (a rename may have moved the mount), and nothing is done.
-pub fn remove_at(mountpoint: &[u8], at: Option<u64>) -> Option<bool> {
+/// tables have changed since (a rename may have moved the mount), and nothing is done. EBUSY, with `at`: a file system is just
+/// being mounted on it.
+pub fn remove_at(mountpoint: &[u8], at: Option<u64>) -> Option<Result<bool, i32>> {
     let stale = || at.is_some_and(|at| gen() != at);
+    // Asked with the table locked: a mount that takes its place later sees that this one is gone. Then `stale` again, since the
+    // mount may have been completed in between.
+    let soon = |id: u32| at.is_some() && over_soon(id);
     {
         let mut sb = SELF_BINDS.lock();
         if stale() { return None; }
-        if let Some(i) = sb.iter().position(|m| m.0.as_slice() == mountpoint) { let m = sb.remove(i); NAMES.remove(&m.0); SELF_N.store(sb.len(), Ordering::Release); changed(); drop(sb); detach(m.2, m.1, &m.0); recount(); return Some(true); }
+        if let Some(i) = sb.iter().position(|m| m.0.as_slice() == mountpoint) {
+            if soon(sb[i].2) { return Some(Err(-16)); }
+            if stale() { return None; }
+            let m = sb.remove(i); NAMES.remove(&m.0); SELF_N.store(sb.len(), Ordering::Release); changed(); drop(sb); detach(m.2, m.1, &m.0); recount(); return Some(Ok(true)); }
     }
     let mut t = ALIASES.lock();
+    if stale() { return None; }
+    if t.iter().find(|a| a.mountpoint == mountpoint).is_some_and(|a| soon(a.gen)) { return Some(Err(-16)); }
     if stale() { return None; }
     let nsid = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| ns_src(&a.source));
     let before = t.len();
@@ -2571,7 +2601,7 @@ pub fn remove_at(mountpoint: &[u8], at: Option<u64>) -> Option<bool> {
     if let Some(n) = tmp_inst { super::sb_put(n); }
     crate::reap_doors();
     if removed { if let Some((_, id)) = nsid { crate::sched_ns_put(id); } }
-    Some(removed)
+    Some(Ok(removed))
 }
 
 /// Rewrite a namespace path to the backing path the VFS serves, following
@@ -2603,7 +2633,8 @@ pub fn root_named(path: &[u8]) -> Option<u32> {
     for _ in 0..8 {
         let p: &[u8] = cur.as_deref().unwrap_or(path);
         let Some(a) = t.iter().filter(|a| under(p, &a.mountpoint)).max_by_key(|a| a.mountpoint.len()) else { break };
-        at = (p == &a.mountpoint[..]).then_some(a.gen);
+        // (What it shows may lie in another alias mount again.)
+        at = at.or((p == &a.mountpoint[..]).then_some(a.gen));
         cur = Some(rebase(p, &a.mountpoint, &a.source)); // bounded: PATH_MAX
     }
     at
@@ -2670,6 +2701,12 @@ pub fn set_suid(mountpoint: &[u8], suid: bool) -> bool {
     if let Some(a) = ALIASES.lock().iter_mut().find(|a| a.mountpoint == mountpoint) { a.suid = suid; hit = true; }
     changed();
     hit
+}
+
+/// [`set_suid`] of the mount `id`.
+pub fn set_suid_of(id: u32, suid: bool) {
+    if let Some(a) = ALIASES.lock().iter_mut().find(|a| a.gen == id) { a.suid = suid; }
+    changed();
 }
 
 /// Is the alias mounted exactly at `mountpoint` one that honours set-ID bits?
