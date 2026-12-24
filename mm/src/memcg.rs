@@ -203,10 +203,12 @@ pub fn alloc_run(want: usize, get: impl FnOnce(usize) -> (usize, usize)) -> (usi
 /// Before the running task puts `n` more pages into the page cache: if they would pass a limit, take clean pages of that cgroup
 /// out. Normal context only, like `pagecache::make_room`. Looks at a bounded part of the cache, and after a look that found too
 /// little not again for the next [`DRY_SKIP`] pages: the limit still refuses what has no room, and who waits then looks everywhere.
-pub fn make_cache_room(n: usize) {
+pub fn make_cache_room(n: usize) { make_cache_room_of(current(), n) }
+
+/// [`make_cache_room`] for the cgroup `cg`, whoever runs.
+pub fn make_cache_room_of(cg: u16, n: usize) {
     if !on() { return; }
-    let Some(h) = hooks() else { return };
-    let mut a = (h.current)() as usize % NODES;
+    let mut a = cg as usize % NODES;
     while a != 0 {
         let (used, max) = (USED[a].load(Acquire), MAX[a].load(Acquire));
         if used.saturating_add(n) > max {

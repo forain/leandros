@@ -375,6 +375,8 @@ pub fn drain_deferred_pages(wait: bool) {
 /// Entries taken off the queue to be freed, and those of them whose memory is free.
 static TAKEN: AtomicUsize = AtomicUsize::new(0);
 static FREED: AtomicUsize = AtomicUsize::new(0);
+/// `FREED` + 1 at the end of the last wait that was in vain, 0 for none.
+static WAITED_FOR: AtomicUsize = AtomicUsize::new(0);
 /// Who waits in [`wait_taken`] now.
 static TAKEN_WAITERS: AtomicUsize = AtomicUsize::new(0);
 /// The longest wait there: a virtual CPU that the host stopped in the middle needs some milliseconds.
@@ -386,6 +388,8 @@ fn wait_taken() {
     let goal = TAKEN.load(Ordering::Acquire);
     let there = || FREED.load(Ordering::Acquire).wrapping_sub(goal) as isize >= 0;
     if there() || crate::atomic_pool::in_irq_context() { return; }
+    // Somebody waited the full time for the CPU that is away, and nothing was freed since: not again.
+    if WAITED_FOR.load(Ordering::Acquire) == FREED.load(Ordering::Acquire).wrapping_add(1) { return; }
     TAKEN_WAITERS.fetch_add(1, Ordering::AcqRel);
     let t0 = crate::paging::tlbstat::now_ns();
     while !there() && crate::paging::tlbstat::now_ns().saturating_sub(t0) < TAKEN_WAIT_NS {
@@ -393,6 +397,7 @@ fn wait_taken() {
         core::hint::spin_loop();
     }
     TAKEN_WAITERS.fetch_sub(1, Ordering::AcqRel);
+    if !there() { WAITED_FOR.store(FREED.load(Ordering::Acquire).wrapping_add(1), Ordering::Release); }
 }
 
 /// Unmaps whose memory still waits for a flush.
