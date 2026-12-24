@@ -73,7 +73,7 @@ exactly which entry to pick.
 
 ## DRM-master tests (stopping the compositor)
 
-`i915test yt|ytb|ytc|ytcb` and similar need DRM master, so the compositor must
+`i915test yt|ytb|ytc|ytcb` (ytc and ytcb also need `i915.ccs=1`) and similar need DRM master, so the compositor must
 be gone first. On the laptop (from lanes ytiled and ccs):
 
 - The shell's `kill` builtin does not work there: always use `/bin/kill`.
