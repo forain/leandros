@@ -6,7 +6,7 @@ guest shell over QEMU's serial socket, /bin/serrx receives. Cases:
   1. bootstrap: a fresh receiver path is typed in as base64 (head | base64 -d)
      and then used for a 64 KiB random file. The receiver is the one the build
      left, or in a tree that came without the build's programs the image's;
-  2. the 5.6 MB kernel + initrd pushed into /boot/pi/trial, kexec'd with
+  2. the kernel (29 MB, 5 MB packed: 8 minutes at 11 KiB/s, more on a faster line) + initrd pushed into /boot/pi/trial, kexec'd with
      --reuse-cmdline + extras, and the new kernel's /proc/cmdline checked.
 The VM ends up in the kexec'd kernel: run this test alone (runtests serialxfer).
 """
@@ -29,7 +29,11 @@ PUSH = [sys.executable, os.path.join(REPO, "scripts/pi-serial-push.py"), "--port
 
 def run(cmd, env=None, timeout=1800):
     t0 = time.time()
-    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", env=env, timeout=timeout)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", env=env, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        print(f"  no end within {timeout} s: {(e.stderr or b'').decode(errors='replace')[-300:]}", flush=True)
+        return 124
     tail = (r.stdout + r.stderr).replace("\r", "\n").strip().splitlines()[-4:]
     print(f"  [{time.time() - t0:.0f}s rc={r.returncode}] " + " | ".join(tail), flush=True)
     return r.returncode
