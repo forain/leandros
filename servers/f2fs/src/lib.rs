@@ -4842,8 +4842,9 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
             let mut off = 2 * JSZ;
             if !sum_read(blkn, &mut blk) { io!("compact-read"); }
             for t in 0..3 {
-                let (_, cnt) = sums(t);
-                let cnt = cnt.min(bps as usize);
+                // Of a log in a reused segment all entries are there, of another one those before its next block
+                // (Linux read_compacted_summaries). Counted wrong, every log after it gets the entries of others.
+                let cnt = if cp[CP_ALLOC_TYPE + t] == CP_ALLOC_SSR { bps as usize } else { sums(t).1.min(bps as usize) };
                 ents.fill(0);
                 for j in 0..cnt {
                     ents[j * SSA_ENTRY..(j + 1) * SSA_ENTRY].copy_from_slice(&blk[off..off + SSA_ENTRY]);
