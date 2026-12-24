@@ -10,6 +10,7 @@ macro_rules! check { ($c:expr, $($a:tt)*) => { if !$c { return Err(format!($($a)
 
 const HOST: [u8; 4] = [192, 0, 2, 1];
 const PEER: [u8; 4] = [192, 0, 2, 2];
+const FIN: u8 = 1;
 const SYN: u8 = 2;
 const RST: u8 = 4;
 const ACK: u8 = 16;
@@ -255,4 +256,48 @@ fn limits() -> Result<(), String> {
 pub fn retry_limits() {
     if euid() != 0 { return skip("tcp_retry_limits", "needs root"); }
     verdict("tcp_retry_limits", apart("tcp_retry_limits", limits));
+}
+
+/// A connection from port `from` of the peer to listener `l`, and the number of its first octet to come.
+fn open(w: &Wire, l: &Sock, port: u16, from: u16) -> Result<(Sock, u32), String> {
+    let next = w.syn(from, port)?.seq.wrapping_add(1);
+    w.send((from, port), 1001, next, ACK, 8192, &[])?;
+    Ok((accept(l)?, next))
+}
+
+/// The peer has closed its direction and says twice that only the first three of "abcdef" arrived.
+fn tail() -> Result<(), String> {
+    let w = Wire::new()?;
+    let (l, port) = listener(16)?;
+    for (from, closed) in [(7100, false), (7101, true)] {
+        let what = if closed { "with our side closed too" } else { "with our side open" };
+        let (s, first) = open(&w, &l, port, from)?;
+        check!(s.send(b"abcdef", 0) == 6, "send: {}", last());
+        let t0 = Instant::now();
+        while w.next(from, 3000 - ms_since(t0)).ok_or("the data didn't leave")?.data != b"abcdef" {}
+        let have = first.wrapping_add(3);
+        w.send((from, port), 1001, have, FIN | ACK, 8192, &[])?;
+        check!(s.poll(libc::POLLIN, 3000).0 == 1 && s.recv(&mut [0; 1], 0) == 0, "{what}: no end of the peer's data: {}", last());
+        if closed { check!(s.shutdown(libc::SHUT_WR) == 0, "shutdown: {}", last()); }
+        w.send((from, port), 1002, have, ACK, 8192, &[])?;
+        // The rest comes again, with our FIN when there is one (in the same segment or behind it).
+        let (t0, mut data, mut fin) = (Instant::now(), false, !closed);
+        while !(data && fin) {
+            let q = w.next(from, 10_000 - ms_since(t0)).ok_or_else(|| format!("{what}: what was lost isn't sent again (data {data}, FIN {fin})"))?;
+            data |= q.seq == have && q.data == b"def";
+            fin |= data && q.flags & FIN != 0 && q.seq.wrapping_add(q.data.len() as u32) == first.wrapping_add(6);
+        }
+        // Now it arrives, and nothing comes a third time.
+        w.send((from, port), 1002, first.wrapping_add(6 + closed as u32), ACK, 8192, &[])?;
+        while w.next(from, 100).is_some() {}
+        check!(w.next(from, 2500).is_none(), "{what}: still sending after everything arrived");
+        check!(s.geti(libc::SOL_SOCKET, libc::SO_ERROR).1 == 0, "{what}: the connection has an error");
+    }
+    Ok(())
+}
+
+/// Data (and a FIN) lost after the peer has closed its direction is sent again.
+pub fn lost_tail() {
+    if euid() != 0 { return skip("tcp_lost_tail", "needs root"); }
+    verdict("tcp_lost_tail", apart("tcp_lost_tail", tail));
 }
