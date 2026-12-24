@@ -33,25 +33,35 @@ impl EdgeSeq {
     pub fn total(&self) -> u64 { self.0.load(Ordering::Relaxed) }
 }
 
-/// The counter of an instance that watches other sources (epoll in epoll): it differs whenever one of theirs does, or when
-/// another source is watched. Nobody has to count for it.
-pub struct EdgeFold { h: u64, level: bool }
+/// A number made of others, in their order: it differs when one of them does.
+pub struct Mix(u64);
+
+impl Mix {
+    pub const fn new() -> Self { Self(0xcbf2_9ce4_8422_2325) }
+    pub fn add(&mut self, v: u64) {
+        self.0 = (self.0 ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 ^= self.0 >> 29;
+    }
+    pub fn get(&self) -> u64 { self.0 }
+}
+
+/// The counter of an instance that watches other sources (epoll in epoll). Nobody has to count for it.
+pub struct EdgeFold { of: Mix, level: bool }
 
 impl EdgeFold {
-    pub const fn new() -> Self { Self { h: 0xcbf2_9ce4_8422_2325, level: false } }
+    pub const fn new() -> Self { Self { of: Mix::new(), level: false } }
 
-    /// A source: the number of its registration, its counter, and whether it has something to report. One without a counter
-    /// that has something makes the whole answer one without: that is reported too often, and never too seldom.
-    pub fn add(&mut self, id: u64, seq: Option<u64>, ready: bool) {
-        self.level |= ready && seq.is_none();
-        for v in [id, seq.unwrap_or(0)] {
-            self.h = (self.h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            self.h ^= self.h >> 29;
-        }
+    /// A source that has something to report: the number of its registration and its counter. One without a counter makes
+    /// the whole answer one without: that is reported too often, and never too seldom. What has nothing to report is left
+    /// out, so it is no edge that somebody registers it, takes it away or counts for it.
+    pub fn add(&mut self, id: u64, seq: Option<u64>) {
+        self.level |= seq.is_none();
+        self.of.add(id);
+        self.of.add(seq.unwrap_or(0));
     }
 
     /// The counter to answer with. Never `u64::MAX`, which stands for "nothing reported yet".
-    pub fn seq(&self) -> Option<u64> { (!self.level).then_some(self.h & (u64::MAX >> 1)) }
+    pub fn seq(&self) -> Option<u64> { (!self.level).then_some(self.of.get() & (u64::MAX >> 1)) }
 }
 
 /// The end of a source that says at every look that it is gone: news only once.

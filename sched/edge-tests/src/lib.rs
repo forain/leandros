@@ -47,20 +47,25 @@ mod tests {
 
     fn fold(of: &[(u64, Option<u64>, bool)]) -> Option<u64> {
         let mut f = EdgeFold::new();
-        for &(id, seq, ready) in of { f.add(id, seq, ready); }
+        for &(id, seq, ready) in of { if ready { f.add(id, seq); } }
         f.seq()
     }
 
     /// An instance in another one: an edge of any source is one of the instance, a second look is none.
     #[test]
     fn an_instance_has_the_edges_of_its_sources() {
-        let was = [(7, Some(1), true), (9, Some(4), false)];
+        let was = [(7, Some(1), true), (9, Some(4), true)];
         let mut et = Et(None);
         let mut report = |of: &[(u64, Option<u64>, bool)]| et.take((IN, fold(of).unwrap())) == IN;
         assert!(report(&was) && !report(&was));
-        for now in [&[(7, Some(2), true), (9, Some(4), false)][..], &[(7, Some(2), true), (9, Some(5), true)],
+        for now in [&[(7, Some(2), true), (9, Some(4), true)][..], &[(7, Some(2), true), (9, Some(5), true)],
                     &[(8, Some(2), true), (9, Some(5), true)], &[(8, Some(2), true)], &[(8, Some(2), true), (3, Some(0), true)]] {
             assert!(report(now) && !report(now), "{now:?}");
+        }
+        // Another source stays ready. One with nothing to report comes, counts and goes: no edge.
+        for now in [&[(8, Some(2), true), (3, Some(0), true), (4, Some(1), false)][..], &[(8, Some(2), true), (3, Some(0), true), (4, Some(2), false)],
+                    &[(8, Some(2), true), (3, Some(0), true), (5, None, false)], &[(8, Some(2), true), (3, Some(0), true)]] {
+            assert!(!report(now), "{now:?}");
         }
         // Counters that change places or cancel out.
         assert_ne!(fold(&[(1, Some(2), true), (3, Some(4), true)]), fold(&[(1, Some(4), true), (3, Some(2), true)]));

@@ -23926,9 +23926,10 @@ fn reply_poll_tag(reply: &Message) -> sched::PollTag {
 const POLL_REPLY_KEYS: u8 = sched::POLL_REPLY_KEYS;
 
 /// What an epoll fd watched by another epoll or by poll/select answers: is
-/// anything of its own list ready, its edge counter (made of those of its
-/// list, `sched::edge::EdgeFold`, and of the registrations' numbers, so an
-/// `epoll_ctl` is an edge too), and the OR of the list's tags with its own.
+/// anything of its own list ready, its edge counter (made of those of what is
+/// ready in its list, `sched::edge::EdgeFold`, and of the registrations'
+/// numbers, so an `epoll_ctl` that finds something is an edge too), and the
+/// OR of the list's tags with its own.
 /// Recurses through nested epoll fds; at the nesting limit it cannot look, so
 /// it answers not ready (that only delays an event) and `POLL_TAG_ALL`
 /// (broadcast) rather than narrowing. The EPOLL_INSTANCES lock is dropped
@@ -23949,7 +23950,7 @@ fn epoll_nested(pid: u32, inst: u64, depth: u32) -> (bool, Option<u64>, u64) {
         mask |= tag.bits;
         let fire = ep_fires(&interest, cur, seq);
         ready |= fire;
-        edge.add(interest.mseq, seq, fire);
+        if fire { edge.add(interest.mseq, seq); }
     }
     (ready, edge.seq(), mask)
 }
