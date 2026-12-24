@@ -1,7 +1,7 @@
 //! nf_tables control plane and evaluation (`nfnl.rs`): what a commit refuses,
 //! that a refused one changes nothing, and the per-packet budget.
 
-use crate::nfnl::{dnat_ports, eval, follow, forget, forward, handle, has_tables, publish, routed, Ifc, Nat, Pkt, CT_EST, CT_REL, H_FWD, H_POST, H_PRE};
+use crate::nfnl::{self, dnat_ports, eval, follow, forget, forward, has_tables, publish, routed, Ifc, Nat, Pkt, CT_EST, CT_REL, H_FWD, H_POST, H_PRE};
 use std::time::Instant;
 
 const EPERM: i32 = 1;
@@ -64,6 +64,9 @@ fn elems(cmd: u16, set: &str, vals: &[Vec<u8>]) -> Vec<u8> {
 }
 /// `ct state` into a register: always succeeds.
 fn ct() -> Vec<u8> { expr("ct", &[n32(1, 8), n32(2, 0)]) }
+
+/// A request that finds the memory it needs.
+pub(crate) fn handle(ns: u16, pid: u32, admin: bool, d: &[u8]) -> Vec<Vec<u8>> { nfnl::handle(ns, pid, admin, d).unwrap() }
 
 fn send(ns: u16, msgs: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mut d = msg(0x10, 0, 0, &[]);
@@ -244,7 +247,7 @@ fn hooks_and_dnat_ports_follow_the_commit() {
     let cmp = expr("cmp", &[n32(1, 1), n32(2, 0), at(3 | NEST, &at(1, &8080u16.to_be_bytes()))]);
     let port = expr("payload", &[n32(1, 1), n32(2, 2), n32(3, 2), n32(4, 2)]);
     assert_eq!(batch(ns, &[table(), base("pre", H_PRE), rule("pre", &[port, cmp, val(2, &[10, 9, 8, 7]), val(3, &80u16.to_be_bytes()), nat])]), 0);
-    assert_eq!(dnat_ports(ns), [(8080, 8080)]);
+    assert_eq!(dnat_ports(ns)[..], [(8080, 8080)]);
     assert_eq!(eval(ns, H_PRE, &mut pkt(false, 8080)), (true, Nat::Dnat([10, 9, 8, 7], 80)));
     assert_eq!(eval(ns, H_PRE, &mut pkt(false, 8081)), (true, Nat::None));
     assert_eq!(batch(ns, &[flush("pre")]), 0);
@@ -662,5 +665,72 @@ fn translation_ranges() {
     for more in [n32(4, 1), n32(7, 4), n32(7, 24)] { assert_eq!(batch(ns, &[rule("pre", &[nat(more)])]), 0); }
     refused(ns, &[rule("post", &[expr("masq", &[n32(1, 2), n32(2, 1)])])], EOPNOTSUPP);
     assert_eq!(batch(ns, &[rule("post", &[expr("masq", &[n32(1, 16)])])]), 0);
+    forget(ns);
+}
+
+/// Without memory for one of its large lists a request answers ENOMEM and changes nothing, whichever list it is.
+#[test]
+fn large_lists_without_memory() {
+    let (ns, _alone) = (0, NS0.lock()); // its limit has room for them
+    let whole = |msgs: &[Vec<u8>]| [&msg(0x10, 0, 0, &[])[..], &msgs.concat(), &msg(0x11, 0, 0, &[])].concat();
+    let vals = |from: u16, n: u16| -> Vec<Vec<u8>> { (from..from + n).map(|i| i.to_be_bytes().to_vec()).collect() };
+    // Enough of everything that its list is above 32 KiB.
+    let chains = |tag: &str, n: usize| -> Vec<Vec<u8>> { (0..n).map(|i| chain(&format!("{tag}{i}"))).collect() };
+    let dnat = |port: u16| rule("pre", &[
+        expr("cmp", &[n32(1, 1), n32(2, 0), at(3 | NEST, &at(1, &port.to_be_bytes()))]),
+        expr("immediate", &[n32(1, 1), at(2 | NEST, &at(1, &[10, 0, 0, 9]))]),
+        expr("nat", &[n32(1, 1), n32(2, 2), n32(3, 1)]),
+    ]);
+    let mut first = vec![table(), base("in", H_FWD), nft(3, 0x400, &[st(1, "t"), st(3, "pre"),
+        at(4 | NEST, &[n32(1, H_PRE), n32(2, 0)].concat()), st(7, "nat")]), chain("many"), set("s", 0, 2)];
+    first.extend(chains("a", 4200));
+    first.extend((0..4200).map(|_| rule("many", &[ct()])));
+    for k in 0..8 { first.push(elems(12, "s", &vals(k * 1000, 1000))); }
+    let second = {
+        let mut v = chains("b", 1000);
+        v.extend((0..8200).map(|i| dnat(i as u16)));
+        v.extend((0..1000).map(|_| jump("in", "a1")));
+        v.extend((0..1000).map(|_| rule("many", &[ct()])));
+        v
+    };
+    let mut seen = 0;
+    for (what, data) in [("first", whole(&first)), ("second", whole(&second))] {
+        let before = dump(ns);
+        let mut n = 0;
+        loop {
+            let (r, hit) = super::nomem::without(n, || nfnl::handle(ns, 1, true, &data));
+            if !hit { assert_eq!(errno(&r.unwrap()), 0, "{what}"); break; }
+            match r { Ok(r) => assert_eq!(errno(&r), ENOMEM, "{what} {n}"), Err(e) => assert_eq!(e, ENOMEM) }
+            if n % 16 == 0 { assert_eq!(dump(ns), before, "{what} {n}"); }
+            n += 1;
+        }
+        seen += n;
+        assert_ne!(dump(ns), before);
+        // Reading it back: an error too, or all of it.
+        for get in [4, 7, 10] {
+            let q = msg(10 << 8 | get, 0x300, 0, &[]);
+            let all = handle(ns, 1, true, &q);
+            for n in 0.. {
+                let (r, hit) = super::nomem::without(n, || nfnl::handle(ns, 1, true, &q));
+                if !hit { assert_eq!(r.unwrap(), all); break; }
+                assert!(r.is_err() || errno(&r.unwrap()) == ENOMEM, "get {get} {n}");
+            }
+        }
+    }
+    assert!(seen > 20, "only {seen} large lists");
+    assert_eq!(dnat_ports(ns).len(), 8200);
+    forget(ns);
+}
+
+/// What is kept has bounded pieces, so that a copy of it needs small ones only.
+#[test]
+fn pieces_have_a_limit() {
+    let ns = 161;
+    assert_eq!(batch(ns, &[table(), set("s", 0, 2)]), 0);
+    let long = vec![7u8; 5000];
+    refused(ns, &[nft(0, 0x400, &[st(1, &"x".repeat(256))])], EINVAL);
+    refused(ns, &[nft(3, 0x400, &[st(1, "t"), st(3, "c"), at(12, &long)])], EINVAL);
+    refused(ns, &[nft(9, 0x400, &[st(1, "t"), st(2, "u"), n32(5, 2), at(13, &long)])], EINVAL);
+    refused(ns, &[elems(12, "s", &[long])], EINVAL);
     forget(ns);
 }

@@ -241,7 +241,7 @@ pub(crate) fn divert(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, again: b
                 (p.sport, p.src)
             } else {
             let mut pick = None;
-            let claimed = if nfnl::has_tables(0) { nfnl::dnat_ports(0) } else { Vec::new() };
+            let claimed = nfnl::dnat_ports(0);
             for _ in 0..16 {
                 let mut g = FWD.lock();
                 if !fwd::make_room(&mut g, Holder::Port(port)) { return None; }

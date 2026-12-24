@@ -41,7 +41,7 @@ enum Read {
 /// lies. The rules about links and owners (docs/servers/netctl.md) are those of the writers in userland.
 fn read_file(path: &str, max: usize) -> Read {
     match request_firmware(path, max) {
-        Ok(f) => match f.to_vec() { Some(v) => Read::Data(v), None => Read::Error },
+        Ok(f) => match f.to_vec() { Some(v) => Read::Data(v), None => Read::Error }, // bounded: `to_vec` of a file answers None
         Err(FwError::Fs(-2)) => Read::Missing,
         // No root filesystem (yet, or at all): nothing stored to read.
         Err(FwError::NoRoot) => Read::Missing,
@@ -54,7 +54,7 @@ fn read_file(path: &str, max: usize) -> Read {
 /// `%XX` escapes (so a cmdline value can carry spaces), as iwlwifi accepts.
 fn percent_decode(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
+    let mut out = Vec::with_capacity(b.len()); // bounded: a value of the command line
     let mut i = 0;
     let hex = |c: u8| match c {
         b'0'..=b'9' => Some(c - b'0'),
