@@ -10,6 +10,7 @@ pub mod netctl;
 mod procnet;
 mod procstat;
 pub(crate) mod shard;
+mod edgeseq;
 pub mod pollwake;
 pub mod rtnetlink;
 mod addrcheck;
@@ -3375,7 +3376,7 @@ pub struct Rdy {
     /// per edge instead of on every epoll_wait while the socket stays
     /// writable. A socket that never moved reports 0 (`seq_of`). Listeners
     /// keep theirs in `listen::Listen::seq`.
-    seqs: alloc::vec::Vec<(SocketHandle, u64)>,
+    seqs: edgeseq::Seqs,
     touched: alloc::vec::Vec<u32>,
     added: alloc::vec::Vec<u32>,
 }
@@ -5469,17 +5470,12 @@ fn readiness_moved(set: &mut SocketSet<'static>, rdy: &mut Rdy, sid: Sid, keys: 
     mask
 }
 
-/// The socket `h` has a new edge. Under the stack's lock: without memory for its slot the edge is not numbered, and the wake alone tells of it.
-fn new_seq(seqs: &mut alloc::vec::Vec<(SocketHandle, u64)>, h: SocketHandle) {
-    let (i, v) = (SocketSet::slot_of(h), (h, INET_SEQ_GEN.fetch_add(1, Ordering::Relaxed)));
-    if i >= seqs.len() {
-        if seqs.try_reserve(i + 1 - seqs.len()).is_err() { return; }
-        seqs.resize(i + 1, (SocketHandle::default(), 0));
-    }
-    seqs[i] = v;
+/// The socket `h` has a new edge. Under the stack's lock, so without waiting for memory.
+fn new_seq(seqs: &mut edgeseq::Seqs, h: SocketHandle) {
+    seqs.set(h, INET_SEQ_GEN.fetch_add(1, Ordering::Relaxed), |v, n| v.try_reserve(n).is_ok());
 }
-/// The edge sequence of the socket `h`, 0 before its first edge.
-fn seq_of(seqs: &[(SocketHandle, u64)], h: SocketHandle) -> u64 { seqs.get(SocketSet::slot_of(h)).filter(|e| e.0 == h).map_or(0, |e| e.1) }
+/// The edge sequence of the socket `h` ([`edgeseq::Seqs::get`]).
+fn seq_of(seqs: &edgeseq::Seqs, h: SocketHandle) -> u64 { seqs.get(h) }
 
 /// A new EPOLLET edge for the socket `h` of stack `s` that no daemon pass
 /// will see: a local event that changes what poll reports (shutdown).

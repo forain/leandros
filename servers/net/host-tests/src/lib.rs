@@ -32,6 +32,9 @@ pub(crate) mod listenq;
 #[path = "../../src/tcplimit.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod tcplimit;
+#[path = "../../src/edgeseq.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
+pub(crate) mod edgeseq;
 #[path = "../../src/pollwake.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod pollwake;
@@ -125,6 +128,8 @@ mod resetq_tests;
 mod lotap_tests;
 #[cfg(test)]
 mod loplace_tests;
+#[cfg(test)]
+mod edgeseq_tests;
 #[cfg(test)]
 mod pollwake_tests;
 #[cfg(test)]
