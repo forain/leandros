@@ -187,12 +187,12 @@ fn stopped(o: &mut Out, what: &str, kind: &str, p: &str, data: &[u8]) {
     let st = state(2); // WUNTRACED
     // What was sent before can be read, and then nothing comes.
     unsafe { fcntl(r, F_SETFL, O_NONBLOCK); }
-    let (mut got, mut quiet) = (Vec::new(), 0);
-    while quiet < 30 && got.len() < LEN {
+    // (The reader does not sleep: a sender that only looks for the stop when it finds no room would never look.)
+    let (mut got, mut quiet) = (Vec::new(), Instant::now());
+    while quiet.elapsed().as_millis() < 300 && got.len() < LEN {
         let v = take(r, LEN - got.len());
-        quiet = if v.is_empty() { quiet + 1 } else { 0 };
+        if v.is_empty() { std::thread::yield_now(); } else { quiet = Instant::now(); }
         got.extend(v);
-        nap(10);
     }
     let before = got.len();
     unsafe { kill(pid, 18); fcntl(r, F_SETFL, 0); alarm(20); }
