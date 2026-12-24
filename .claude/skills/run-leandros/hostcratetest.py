@@ -23,7 +23,7 @@ CRATES = {d: [] for d in (
     "arch/x86_64", "boot", "kvm", "lib/abi-noop", "lib/bt-host", "lib/cputopo",
     "lib/ebpf-cgdev", "lib/fat-core", "lib/fscrc", "lib/hevcparse",
     "lib/instsetup", "lib/kmod-abi", "lib/kmod-elf", "lib/kmod-fs", "lib/lockdep-core", "lib/mntopts", "lib/modconf", "lib/netctl-abi", "lib/nfs4",
-    "lib/seccomp-bpf", "lib/sockfilter", "mm", "ports/sysbus", "servers/f2fs", "servers/fscore",
+    "lib/seccomp-bpf", "lib/sockfilter", "mm", "ports/sysbus", "servers/f2fs", "servers/fscore", "servers/memfs",
     "servers/overlay", "servers/vfs", "userland/espctl", "userland/grep", "userland/leandros-install",
     "userland/shadowfix", "userland/sshd", "userland/sshd/unit")}
 CRATES["drivers"] = ["--lib"]   # not its examples in comments, they are no tests; drivers/*-tests have the drivers behind features

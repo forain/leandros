@@ -7588,7 +7588,9 @@ fn bindpin_verify(ns: sched::ns::NsId, mid: u32) -> Result<(), i32> {
     let g = mnt::name_gen();
     if vgen >= g { return Ok(()); }
     BINDPIN_STATS_CHECKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    match stat_id_of(&root) {
+    // It is the kernel that asks: the caller may be nobody who can search the directories the bind was made from.
+    let now = { let _root = ovl::enter_root(); stat_id_of(&root) };
+    match now {
         Some(id) if id == pin => { mnt::pin_verified(ns, mid, g); Ok(()) }
         _ => { BINDPIN_STATS_STALE.fetch_add(1, core::sync::atomic::Ordering::Relaxed); Err(-116) }
     }
@@ -7597,10 +7599,10 @@ static BINDPIN_STATS_CHECKS: core::sync::atomic::AtomicU64 = core::sync::atomic:
 static BINDPIN_STATS_STALE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Pin the root of bind mount `mid` of namespace `ns` to the object it names now.
-/// Only host-backed trees are pinned (not /proc, /sys, /dev or the hidden sb space).
+/// Not pinned: /proc, /sys, /dev, and the root of a superblock in the hidden space, which nothing can replace.
 pub fn bindpin_set(ns: sched::ns::NsId, mid: u32) {
     let Some(root) = mnt::root_of(ns, mid) else { return };
-    if root.starts_with(b"/proc") || root.starts_with(b"/sys") || root.starts_with(b"/dev") || mnt::is_sb_path(&root) { return; }
+    if root.starts_with(b"/proc") || root.starts_with(b"/sys") || root.starts_with(b"/dev") || mnt::is_sb_root(&root) { return; }
     let g = mnt::name_gen();
     if let Some(id) = stat_id_of(&root) { mnt::pin_set(ns, mid, id, g); }
 }
@@ -11206,6 +11208,20 @@ fn gen_mntselftest() -> Option<VnodeKind> {
             sched::set_strict_links(was);
             let ok = matches!(r, Err(e) if e == VFS_ELINKRACE) && rn.is_ok();
             let _ = writeln!(s, "strict_tmp_link_refused: {}", if ok { "PASS" } else { "FAIL" });
+        } else if let Some(b) = mnt::translate(sched::current_mntns(), b"/tmp/mntiso-strict-l").map(|x| x.backing).filter(|b| mnt::is_sb_path(b)) {
+            // /tmp is a memfs instance: the same of its own walk.
+            let st = |tail: &[u8], follow: bool| {
+                let (p, mut buf) = ([&b[..], tail, b"\0"].concat(), [0u8; 256]);
+                let r = reply_val(&stat_common(p.as_ptr() as usize, buf.as_mut_ptr() as usize, follow));
+                (r, read_stat_mode(buf.as_ptr() as usize) & 0o170000)
+            };
+            let was = sched::set_strict_links(true);
+            let (through, end, itself) = (st(b"/x", true), st(b"", true), st(b"", false));
+            sched::set_strict_links(was);
+            if itself == (0, 0o120000) {
+                let ok = through.0 == VFS_ELINKRACE as i64 && end.0 == VFS_ELINKRACE as i64;
+                let _ = writeln!(s, "strict_tmp_link_refused: {}", if ok { "PASS" } else { "FAIL" });
+            }
         }
     }
     let _ = writeln!(s, "bindpin_checks={} bindpin_stale={}", BINDPIN_STATS_CHECKS.load(core::sync::atomic::Ordering::Relaxed), BINDPIN_STATS_STALE.load(core::sync::atomic::Ordering::Relaxed));
@@ -20201,7 +20217,11 @@ fn bindpin_orphan_unlink(pid: u32, path: &[u8]) -> Option<Message> {
 /// anything else is retried a couple of times, then dropped.
 fn bindpin_orphan_gc() {
     const SELF_PID: u32 = u32::MAX;
-    for (p, tries) in mnt::orphan_take_unused() {
+    let gone = mnt::orphan_take_unused();
+    if gone.is_empty() { return; }
+    // A served file system asks for the rights of the calling thread, not of `SELF_PID`.
+    let _root = ovl::enter_root();
+    for (p, tries) in gone {
         let mut c = p.clone(); c.push(0);
         let e = reply_val(&handle_unlink(SELF_PID, c.as_ptr() as usize));
         if e >= 0 || e == -2 || e == -116 || e == -30 { continue; }

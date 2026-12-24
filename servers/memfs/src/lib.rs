@@ -213,6 +213,9 @@ const SEAL_FUTURE_WRITE: u32 = 0x10;
 const SEAL_EXEC: u32 = 0x20;
 const SEAL_KNOWN: u32 = 0x3f;
 
+/// Sequence number of a directory's first name: the listing has `.` at cookie 0 and `..` at 1.
+const FIRST_SEQ: u64 = 2;
+
 fn gen_of(ino: u64) -> u32 { ((ino as u32) ^ ((ino >> 32) as u32)) | 1 }
 
 impl St {
@@ -227,7 +230,7 @@ impl St {
         let t = now();
         let attr = Attr { mode, nlink: if mode & S_IFMT == S_IFDIR { 2 } else { 1 }, uid, gid, rdev, blksize: 4096,
                           atime_ns: t, mtime_ns: t, ctime_ns: t, btime_ns: t, gen: gen_of(ino), ..Attr::default() };
-        let dir = if mode & S_IFMT == S_IFDIR { Some(Box::new(Dir { next_seq: 1, ..Dir::default() })) } else { None };
+        let dir = if mode & S_IFMT == S_IFDIR { Some(Box::new(Dir { next_seq: FIRST_SEQ, ..Dir::default() })) } else { None };
         self.nodes.insert(ino, Node { attr, parent, link: Vec::new(), dir, xattrs: BTreeMap::new(), ubytes: 0,
                                       ext: Ext::default(), ibytes: 0, io: Arc::new(RwLock::new(())), opens: 0, pins: 0, seals: 0, mname: Vec::new(), kmade: false });
         ino
@@ -811,7 +814,9 @@ impl InodeOps for MemFs {
     fn readdir(&self, dir: Ino, cookie: u64, plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let s = self.st.lock();
         let d = s.dir(dir)?;
-        for (seq, (name, ino)) in d.order.range(cookie..) {
+        if cookie == 0 && !sink.push(b".", dir, DirKind::Dir, 1, None) { return Ok(()); }
+        if cookie <= 1 && !sink.push(b"..", Ino(s.nodes.get(&dir.0).map_or(dir.0, |n| n.parent)), DirKind::Dir, FIRST_SEQ, None) { return Ok(()); }
+        for (seq, (name, ino)) in d.order.range(cookie.max(FIRST_SEQ)..) {
             let ino = *ino;
             if plus {
                 let e = s.entry(ino);
@@ -1570,4 +1575,57 @@ pub fn devtmpfs_init() -> isize {
     DEV_FS.call_once(|| m);
     vfs_server::devtmpfs::start(dev_mknod, dev_remove);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // What the kernel's own crates ask the architecture for.
+    #[unsafe(no_mangle)] extern "C" fn arch_monotonic_ns() -> u64 { 1 }
+    #[unsafe(no_mangle)] extern "C" fn arch_cpu_id() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn serial_write_byte_direct(_: u8) {}
+
+    /// Takes `max` names a call, as a small buffer does.
+    struct Names { v: Vec<(Vec<u8>, u64)>, max: usize, next: u64 }
+    impl DirSink for Names {
+        fn push(&mut self, name: &[u8], ino: Ino, _: DirKind, next: u64, _: Option<Entry>) -> bool {
+            if self.max == 0 { return false; }
+            self.max -= 1;
+            self.v.push((name.to_vec(), ino.0));
+            self.next = next;
+            true
+        }
+    }
+    fn list(fs: &MemFs, dir: u64, step: usize, plus: bool) -> Vec<(Vec<u8>, u64)> {
+        let mut n = Names { v: Vec::new(), max: 0, next: 0 };
+        loop {
+            let had = n.v.len();
+            n.max = step;
+            fs.readdir(Ino(dir), n.next, plus, &mut n).unwrap();
+            if n.v.len() == had { return n.v; }
+        }
+    }
+
+    /// Every directory lists `.` and `..` first, whatever the size of the buffer, and the parent follows a rename.
+    #[test]
+    fn a_directory_lists_itself_and_its_parent() {
+        let o = MountOpts { size_pages: Some(64), nr_inodes: Some(64), ..Default::default() };
+        let fs = MemFs::new(&o, 0, 0);
+        let cx = Cx::root();
+        let mk = |dir: u64, name: &[u8]| fs.create(Ino(dir), name, NewNode::Dir, 0o755, &cx).unwrap().ino.0;
+        let (a, b) = (mk(1, b"a"), mk(1, b"b"));
+        let c = mk(a, b"c");
+        let n = |v: &[(&[u8], u64)]| v.iter().map(|(n, i)| (n.to_vec(), *i)).collect::<Vec<_>>();
+        for plus in [false, true] {
+            for step in 1..6 {
+                assert_eq!(list(&fs, 1, step, plus), n(&[(b".", 1), (b"..", 1), (b"a", a), (b"b", b)]));
+                assert_eq!(list(&fs, a, step, plus), n(&[(b".", a), (b"..", 1), (b"c", c)]));
+                assert_eq!(list(&fs, c, step, plus), n(&[(b".", c), (b"..", a)]));
+            }
+        }
+        fs.rename(Ino(a), b"c", Ino(b), b"c", RenameFlags(0), &cx).unwrap();
+        assert_eq!(list(&fs, c, 1, false), n(&[(b".", c), (b"..", b)]));
+        assert_eq!(list(&fs, a, 3, false), n(&[(b".", a), (b"..", 1)]));
+    }
 }
