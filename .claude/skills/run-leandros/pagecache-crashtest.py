@@ -126,13 +126,24 @@ def md5(cmd):
 
 
 hot = md5("md5sum /root/pc_hot")
-disk = md5("dd if=/root/pc_hot bs=4096 iflag=direct 2>/dev/null | md5sum")
-ok = hot is not None and hot == disk
-print(f"{'ok  ' if ok else 'FAIL'} the busy pages are on the disk after the forced remount ({hot} {disk})", flush=True)
+expect(run("/bin/pcachetest directcmp /root/pc_hot"), f"DIRECTCMP_SAME {200 * 4096}", "the busy pages are on the disk after the forced remount")
+# The volume stays read-only until the kill: a remount,rw could write out late what the forced remount had left in memory.
+hard_kill()
+boot()
+again = md5("md5sum /root/pc_hot")
+ok = hot is not None and again == hot
+print(f"{'ok  ' if ok else 'FAIL'} the busy pages survived SIGKILL right after the forced remount ({hot} {again})", flush=True)
 if not ok:
-    fails.append(f"busy pages after the forced remount: cache {hot} disk {disk}")
-expect(run("mount -o remount,rw / && echo RW > /root/pc_rw && echo AGAIN_$((1+0))_RW; rm -f /root/pc_rw"), "AGAIN_1_RW",
-       "the volume is writable again after remount,rw")
+    fails.append(f"busy pages after SIGKILL: {again}, before {hot}")
+for tag in ("M1", "M2", "M3", "M4", "M5", "H1", "H2"):
+    expect(run(f"tr -d '\\000' < /root/pc_{tag.lower()}"), tag, f"{tag} survived SIGKILL")
+expect(run("cat /root/pc_w"), "W1", "write + sync -d survived SIGKILL")
+expect(run("/bin/pcachetest verify"), "verify_durable: PASS", "msync(MS_SYNC) data survived SIGKILL")
+run("ls -la /root/pc_nosync; tr -d '\\000' < /root/pc_nosync; echo")
+expect(run("echo POST > /root/pc_post && sync -d /root/pc_post && cat /root/pc_post"), "POST",
+       "volume writable after crash")
+expect(run("mount -o remount,ro,f2fs_ro=force / && mount -o remount,rw / && echo RW > /root/pc_rw && echo AGAIN_$((1+0))_RW; rm -f /root/pc_rw"),
+       "AGAIN_1_RW", "the volume is writable again after a forced remount and remount,rw")
 # Dirty through a live mapping: a plain remount is EBUSY (Linux), a forced one writes the page before the volume goes read-only.
 r = run("(/bin/pcachetest mmaphold /root/pc_r1 R1 120 > /tmp/r1.out 2>&1 &); sleep 2; "
         "cat /tmp/r1.out; mount -o remount,ro / || echo RO_$((0+1))_BUSY; mount -o remount,ro,f2fs_ro=force / && echo RO_$((1+1))")
@@ -140,17 +151,7 @@ expect(r, "RO_1_BUSY", "remount read-only with a writable shared mapping is EBUS
 expect(r, "RO_2", "forced remount read-only with a dirty mapping")
 hard_kill()
 boot()
-for tag in ("M1", "M2", "M3", "M4", "M5", "H1", "H2", "R1"):
-    expect(run(f"tr -d '\\000' < /root/pc_{tag.lower()}"), tag, f"{tag} survived SIGKILL")
-expect(run("cat /root/pc_w"), "W1", "write + sync -d survived SIGKILL")
-again = md5("md5sum /root/pc_hot")
-print(f"{'ok  ' if hot and again == hot else 'FAIL'} the busy pages survived SIGKILL", flush=True)
-if not hot or again != hot:
-    fails.append(f"busy pages after SIGKILL: {again}, before {hot}")
-expect(run("/bin/pcachetest verify"), "verify_durable: PASS", "msync(MS_SYNC) data survived SIGKILL")
-run("ls -la /root/pc_nosync; tr -d '\\000' < /root/pc_nosync; echo")
-expect(run("echo POST > /root/pc_post && sync -d /root/pc_post && cat /root/pc_post"), "POST",
-       "volume writable after crash")
+expect(run("tr -d '\\000' < /root/pc_r1"), "R1", "R1 survived SIGKILL")
 run("rm -f /root/pc_w /root/pc_m* /root/pc_h* /root/pc_r1 /root/pc_nosync /root/pc_post /root/pc_dur.bin; sync")
 driver.cmd_stop()
 if failinj:

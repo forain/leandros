@@ -10200,7 +10200,7 @@ pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> 
     if busy() { return -16; }
     let counted = if ro { None } else { count_before_rw(port) };
     let _stay = sched::ksync::must_finish();
-    if ro && !was_ro { fsimpl::remounted(port, true); }
+    if ro && !was_ro { fsimpl::stop_stores(port); }
     let r = remount_locked(port, ro, &busy, counted);
     // Refused or failed: `Serve` follows what the volume is now.
     if r != 0 {
@@ -10305,7 +10305,7 @@ pub fn shutdown_on(dev: Option<usize>) -> usize {
         let (ports, n) = ports_of(on);
         for &p in &ports[..n] {
             // No page becomes writable any more: a store after the write-back is a SIGBUS.
-            fsimpl::remounted(p, true);
+            fsimpl::stop_stores(p);
             if !fsimpl::flush_all(p) { dbg_str("[F2FS] shutdown: dirty pages could not be written back\n"); }
         }
     }

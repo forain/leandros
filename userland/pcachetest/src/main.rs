@@ -1314,6 +1314,35 @@ unsafe fn hot_helper(argc: i32, argv: *const *const u8) -> i32 {
     0
 }
 
+/// `pcachetest directcmp <path>`: is what the page cache holds of `path` also on the disk? Each block is read through the cache
+/// and with O_DIRECT into an aligned buffer (dd's is not: EINVAL). Prints `DIRECTCMP_SAME <bytes>`, or what differs or fails.
+unsafe fn direct_cmp(path: *const u8) -> i32 {
+    #[cfg(target_arch = "aarch64")]
+    const O_DIRECT: i32 = 0o200000;
+    #[cfg(not(target_arch = "aarch64"))]
+    const O_DIRECT: i32 = 0o40000;
+    #[repr(align(4096))]
+    struct Block([u8; PS]);
+    let (mut c, mut d) = (Block([0; PS]), Block([0; PS]));
+    let (cfd, dfd) = (open(path, O_RDONLY, 0), open(path, O_RDONLY | O_DIRECT, 0));
+    if cfd < 0 || dfd < 0 { return !why(b"directcmp", b"open, errno", get_errno() as u64) as i32; }
+    let mut off = 0usize;
+    loop {
+        let n = pread(cfd, c.0.as_mut_ptr(), PS, off);
+        if n < 0 { return !why(b"directcmp", b"cached read, errno", get_errno() as u64) as i32; }
+        let k = pread(dfd, d.0.as_mut_ptr(), PS, off);
+        if k < 0 { return !why(b"directcmp", b"direct read, errno", get_errno() as u64) as i32; }
+        if k != n { return !why(b"directcmp", b"direct read is shorter or longer at", off as u64) as i32; }
+        let n = n as usize;
+        if let Some(i) = (0..n).find(|&i| c.0[i] != d.0[i]) { return !why(b"directcmp", b"the disk differs at", (off + i) as u64) as i32; }
+        off += n;
+        if n < PS { break; }
+    }
+    close(cfd); close(dfd);
+    say(b"DIRECTCMP_SAME "); say_num(off as u64); say(b"\n");
+    0
+}
+
 /// `pcachetest verify`: after a hard reset, the fsync'd/msync'd file of
 /// `fsync_durable` must hold exactly what was committed.
 unsafe fn verify_durable() -> i32 {
@@ -1400,6 +1429,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         if arg == b"verify" { return verify_durable(); }
         if arg == b"truncrace" { return if trunc::t_truncate_race() { 0 } else { 1 }; }
         if arg == b"mmapsync" { return mmap_helper(argc, argv, false); }
+        if arg == b"directcmp" && argc > 2 { return direct_cmp(*argv.add(2)); }
         if arg == b"mmaphot" { return hot_helper(argc, argv); }
         if arg == b"mmaphold" { return mmap_helper(argc, argv, true); }
         if arg == b"quick" {
