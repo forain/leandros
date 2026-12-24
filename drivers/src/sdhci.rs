@@ -748,7 +748,7 @@ struct SdhciDevice {
     high_capacity: bool,
     /// 4096-byte-block offset of the F2FS partition on real hardware (real
     /// SD cards carry an MBR partition table — see `find_f2fs_partition`).
-    /// Always 0 for the `raspi4b` QEMU test image, which has no partition
+    /// 0 for a `raspi4b` QEMU test image that has no partition
     /// table and starts F2FS directly at block 0.
     partition_offset: u64,
     /// Length in 4096-byte blocks; 0 = unbounded (the f2fs device). Non-zero
@@ -2451,7 +2451,8 @@ unsafe fn negotiate_uhs(dev: &SdhciDevice, rca: u32) -> bool {
 /// Linux system would label it), holds F2FS. Parsed at block 0 rather than
 /// assuming a fixed offset, which would silently corrupt data if a future
 /// partitioning-tool version changes the exact start sector.
-#[cfg(feature = "rpi5")]
+///
+/// The `raspi4b` build looks too, but a card without a table is an F2FS volume from its first block there.
 unsafe fn find_f2fs_partition(dev: &SdhciDevice) -> Result<Option<u64>, ()> {
     use crate::rpi_misc_logic::sdmbr;
     // Every read here is ABSOLUTE on the card: a raw copy with offset 0, so
@@ -2467,6 +2468,7 @@ unsafe fn find_f2fs_partition(dev: &SdhciDevice) -> Result<Option<u64>, ()> {
     let Some((g, pick)) = sdmbr::root_guard_t(&mbr[..512], |blk, buf| read_retry(&raw, blk, buf))? else { return Ok(None) };
     ROOT_FS_BYTES.store(g.bytes, Ordering::Relaxed);
     DISCARD_BYTES.store(sdmbr::discard_bytes(&mbr[..512], &g), Ordering::Relaxed);
+    ROOT_DEV_BYTES.store(sdmbr::root_bytes(&mbr[..512], &g), Ordering::Relaxed);
     PICK_PNO.store(pick.pno, Ordering::Relaxed);
     DISK_ID.store(sdmbr::disk_id(&mbr[..512]), Ordering::Relaxed);
     crate::kenv::pci::serial_debug(&alloc::format!(
@@ -2595,6 +2597,8 @@ static ERASE_WAIT: sched::ksync::KSemaphore = sched::ksync::KSemaphore::new(0);
 static CARD_BLOCKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Byte length of the F2FS root filesystem (superblock block_count), 0 = unknown.
 static ROOT_FS_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Size of the root device (`sdmbr::root_bytes`), 0 = unknown.
+static ROOT_DEV_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Device index of the whole card (`/dev/mmcblk0`, rpi5 only).
 pub const WHOLE_IDX: usize = 3;
 
@@ -2810,6 +2814,11 @@ unsafe fn probe_card_inner(base: usize, uhs: bool, cycle: bool) -> Option<SdhciD
             Ok(Some(o)) => dev.partition_offset = o,
             Ok(None) => return Some(dev),
         }
+    }
+    #[cfg(not(feature = "rpi5"))]
+    match find_f2fs_partition(&dev) {
+        Err(()) => { READ_ERR.store(true, Ordering::Relaxed); return None; }
+        Ok(o) => dev.partition_offset = o.unwrap_or(0),
     }
     // The magic (and label) again through the final offset, on every board.
     match probe_final_sb(&dev) {
@@ -3247,19 +3256,20 @@ pub fn has_f2fs(dev_idx: usize) -> bool {
     magic == F2FS_MAGIC
 }
 
-/// Metadata for `lsblk`. Capacity is still not tracked for SDHCI cards, so
-/// `total_blocks` is reported as 0 (unknown) rather than guessed. `probe_card`
-/// does now read the CSD (CMD9), but only keeps TRAN_SPEED out of it; wiring
-/// C_SIZE through would also have to decide whether `lsblk` should report the
-/// whole card or just the F2FS partition this device is offset into, and that
-/// is a separate question from bus speed.
+/// Size and file system of a device. The root device is as large as its partition, or as the card if that has no partition table;
+/// 0 = unknown. A device of unknown size has no line in `/proc/diskstats`, and no byte of it can be reached through its node.
 pub fn info(dev_idx: usize) -> Option<crate::BlkDevInfo> {
-    let (boot, lim) = { let d = dev_at(dev_idx)?; (d.boot_fat, d.limit_blocks) };
+    let d = dev_at(dev_idx)?;
+    let total_blocks = match (d.limit_blocks, ROOT_DEV_BYTES.load(Ordering::Relaxed)) {
+        (0, 0) if d.partition_offset == 0 => CARD_BLOCKS.load(Ordering::Relaxed),
+        (0, bytes) => bytes / BLOCK_SIZE as u64,
+        (n, _) => n,
+    };
     Some(crate::BlkDevInfo {
-        total_blocks: lim,
+        total_blocks,
         block_size: BLOCK_SIZE as u32,
         // Never fs-scan the boot FAT.
-        fstype: if !boot && has_f2fs(dev_idx) { Some("f2fs") } else { None },
+        fstype: if !d.boot_fat && has_f2fs(dev_idx) { Some("f2fs") } else { None },
     })
 }
 

@@ -94,7 +94,8 @@ An ESP without `/loader/entries` but with Windows' boot manager is accepted only
 menu to add LeandrOS to, so no `/loader/entries/leandros.conf` is written, Windows stays the default, and the run
 ends with an `info` event that says how to add a firmware entry from Windows (`bcdedit`). Secure Boot must be off
 (gate `SB`). The GUI offers `--windows` when G6 is
-the only gate that failed and its message names the flag, and shows the last `info` line (the `bcdedit` commands). Not run on a real Windows disk yet: do `--dry-run` first.
+the only gate that failed and its message names the flag, and shows the last `info` line (the `bcdedit` commands). Test: suite
+`dbwindows` (a made-up Windows disk in QEMU). Not run on a real Windows disk yet: do `--dry-run` first.
 
 Gate `SB` runs in every mode, before a whole disk is erased too. It reads the variable `SecureBoot` where the kernel shows
 the firmware's variables (LeandrOS does not yet). Otherwise the boot loader of the running system decides, which is the one

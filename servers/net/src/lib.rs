@@ -35,6 +35,8 @@ pub mod tundev;
 pub mod tunbe;
 mod framedev;
 mod l2;
+mod vxhdr;
+mod vxlan;
 mod fwd;
 mod fwd6;
 mod icmperr;
@@ -536,6 +538,10 @@ struct UnixRing {
     /// read this direction; the copier clears it in its commit.
     wbusy: bool,
     rbusy: bool,
+    /// A write found the ring too small and no memory to grow it: not writable until the reader has taken something.
+    short: bool,
+    /// Nobody will read it any more (`end`).
+    dead: bool,
 }
 
 /// A span of a ring handed to a copier that runs without UNIX_CONNS: `n`
@@ -588,7 +594,7 @@ const DGRAM_OVERHEAD: usize = 576;
 
 impl UnixRing {
     const fn new() -> Self {
-        Self { buf: alloc::vec::Vec::new(), _held: smoltcp::storage::Held::NONE, rpos: 0, wpos: 0, count: 0, wtotal: 0, rtotal: 0, nrec: 0, wbusy: false, rbusy: false }
+        Self { buf: alloc::vec::Vec::new(), _held: smoltcp::storage::Held::NONE, rpos: 0, wpos: 0, count: 0, wtotal: 0, rtotal: 0, nrec: 0, wbusy: false, rbusy: false, short: false, dead: false }
     }
 
     /// What the queued datagrams cost against SO_SNDBUF (see `DGRAM_OVERHEAD`).
@@ -600,10 +606,11 @@ impl UnixRing {
     /// instead of killing the caller with the lock held (every later unix
     /// socket operation would then spin on it forever). Only bytes actually
     /// copied are committed. `Err(EFAULT)` when a fault stopped the copy
-    /// before its first byte.
+    /// before its first byte, `Err(ENOMEM)` when an empty ring got no buffer.
     fn write(&mut self, data: *const u8, len: usize) -> Result<usize, i32> {
         if self.wbusy { return Ok(0); }
-        if !self.rbusy { self.grow(len, RING_MAX); }
+        if !self.rbusy { self.grow(len, RING_MAX, false); }
+        if len != 0 && self.buf.is_empty() { return Err(-12); }
         let cap = self.buf.len();
         let n = len.min(cap - self.count);
         let mut done = 0usize;
@@ -643,6 +650,7 @@ impl UnixRing {
             if left != 0 { faulted = true; break; }
         }
         self.count -= done;
+        self.short &= done == 0;
         self.rtotal += done as u64;
         self.shrink_if_drained();
         if faulted && done == 0 { Err(-14) } else { Ok(done) }
@@ -651,7 +659,8 @@ impl UnixRing {
     /// Drained: give a grown buffer back (the next write re-allocates) —
     /// unless a writer is copying into it right now.
     fn shrink_if_drained(&mut self) {
-        if self.count == 0 && self.buf.len() > RING_INIT && !self.wbusy && !self.rbusy {
+        if (self.dead || self.count == 0 && self.buf.len() > RING_INIT) && !self.wbusy && !self.rbusy {
+            self.count = 0;
             self.buf = alloc::vec::Vec::new();
             self._held = smoltcp::storage::Held::NONE;
             self.rpos = 0;
@@ -659,12 +668,19 @@ impl UnixRing {
         }
     }
 
+    /// The end that reads this direction is gone: the buffer goes now, or with the commit of who is copying.
+    fn end(&mut self) {
+        self.dead = true;
+        self.shrink_if_drained();
+    }
+
     /// Writer: claim room for up to `len` bytes to be copied with
     /// UNIX_CONNS released. `None` while another writer holds this
-    /// direction; a span with `n == 0` when the ring is full.
+    /// direction; a span with `n == 0` when the ring is full, and with `cap == 0`
+    /// when it is empty and there is no memory for it.
     fn reserve_write(&mut self, len: usize) -> Option<RingSpan> {
         if self.wbusy { return None; }
-        if !self.rbusy { self.grow(len, RING_MAX); }
+        if !self.rbusy { self.grow(len, RING_MAX, false); }
         let cap = self.buf.len();
         let n = len.min(cap - self.count);
         if n > 0 { self.wbusy = true; }
@@ -696,6 +712,7 @@ impl UnixRing {
         self.rbusy = false;
         self.rpos = (sp.pos + done) % sp.cap;
         self.count -= done;
+        self.short &= done == 0;
         self.rtotal += done as u64;
         self.shrink_if_drained();
     }
@@ -744,24 +761,37 @@ impl UnixRing {
 
     /// POLLOUT: a stream has space, a record socket three quarters of its send buffer (Linux unix_writable).
     fn writable(&self, stream: bool, sndbuf: usize) -> bool {
-        if stream { self.space() > 0 } else { self.nrec == 0 || self.dgram_charge() * 4 <= sndbuf.min(RING_MAX) }
+        if self.short { false } else if stream { self.space() > 0 } else { self.nrec == 0 || self.dgram_charge() * 4 <= sndbuf.min(RING_MAX) }
     }
 
     /// Make room for up to `want` more bytes (`max` in all), growing
     /// the buffer and linearising its contents. An allocation failure keeps
     /// the current buffer; the write then places what fits (or EAGAINs).
-    fn grow(&mut self, want: usize, max: usize) {
+    /// `whole`: less than all of it is of no use (a record).
+    fn grow(&mut self, want: usize, max: usize, whole: bool) {
         let need = (self.count + want).min(max);
         let cap = self.buf.len();
         if need <= cap { return; }
         let mut new_cap = cap.max(RING_INIT);
         while new_cap < need { new_cap = new_cap.saturating_mul(2); }
         let new_cap = new_cap.min(max);
-        // At the limit for all sockets a ring with data keeps its size: the writer waits until the reader has taken some. An empty
-        // one may grow, or a waiting writer would never be woken.
-        if self.count != 0 && sockmem_full(new_cap - cap) { return; }
+        let mut new_cap = new_cap;
+        let least = if whole { need.next_multiple_of(4096) } else { (cap * 2).max(RING_INIT) }.min(new_cap);
+        // At the limit for all sockets, or that of the writer's cgroup, it grows by less. A ring with data that cannot grow at all
+        // makes the writer wait until the reader has taken some. Nobody would wake the writer of an empty one: it may pass the limit
+        // for all sockets, and at that of the cgroup the write fails with ENOMEM, for which `handle` makes room.
+        let cg = mm::memcg::current();
+        self.short = self.count != 0;
+        while self.count != 0 && sockmem_full(new_cap - cap) || mm::memcg::room(cg, sock_pages(new_cap - cap)).is_err() {
+            if new_cap == least {
+                if let Err(node) = mm::memcg::room(cg, sock_pages(least - cap)) { mm::memcg::refuse(node, sock_pages(least - cap)); }
+                return;
+            }
+            new_cap = (new_cap / 2).max(least);
+        }
         let mut nb: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         if nb.try_reserve_exact(new_cap).is_err() { return; }
+        self.short = false;
         // No zero-fill (it was a memset of up to RING_MAX per grow, and every
         // drained ring re-grows): ring bytes are only ever read after a write
         // put them there. Copy the queued bytes out in stream order.
@@ -775,6 +805,7 @@ impl UnixRing {
         }
         self.buf = nb;
         self._held = smoltcp::storage::Held::new(new_cap);
+        self._held.count_for(cg, sock_count);
         self.rpos = 0;
         self.wpos = self.count % new_cap;
     }
@@ -799,9 +830,10 @@ impl UnixRing {
             return Err(-90);
         }
         if !self.dgram_open(sndbuf) { return Ok(None); }
-        self.grow(4 + len, RING_MAX + 4 + UNIX_DGRAM_MAX);
+        self.grow(4 + len, RING_MAX + 4 + UNIX_DGRAM_MAX, true);
         if self.buf.len() - self.count < 4 + len {
-            return Ok(None); // could not grow
+            // Could not grow. An empty ring has no reader who would wake the writer.
+            return if self.count == 0 { Err(-12) } else { Ok(None) };
         }
         let m = self.mark();
         let len_bytes = (len as u32).to_le_bytes();
@@ -1153,6 +1185,13 @@ impl UnixConn {
         }
     }
 
+    /// Nobody has either end any more: the slot is free, and the buffers go now, not when the slot is used again.
+    fn free(&mut self) {
+        self.in_use = false;
+        self.ring_ab.end();
+        self.ring_ba.end();
+    }
+
     /// The credentials of the byte at `at` of end `is_a`'s incoming stream if
     /// it was sent before the accept and this end wants credentials.
     fn pre_cred(&self, is_a: bool, at: u64) -> Option<Ucred> {
@@ -1228,9 +1267,11 @@ impl UnixConn {
         if is_a { self.closed_a = true; } else { self.closed_b = true; }
         self.seq = self.seq.wrapping_add(1);
         if self.closed_a && self.closed_b {
-            self.in_use = false;
+            self.free();
             return (true, self.take_fds());
         }
+        // Like the receive queue of a closed socket on Linux, what waits for this end goes with it.
+        if is_a { self.ring_ba.end(); } else { self.ring_ab.end(); }
         (true, Lifted([self.take_rx_fds(is_a), alloc::vec::Vec::new()]))
     }
 }
@@ -1589,6 +1630,10 @@ struct SockOpts {
     recv6:     u8,
     /// ICMP6_FILTER of a raw ICMPv6 socket: a set bit blocks that type.
     icmp6f:    [u32; 8],
+    /// The interface it is bound to, by number (`bounddev`); 0 = none.
+    dev:       u32,
+    /// The network namespace that number belongs to, the socket's; 0 without one. An accepted socket has both from its listener.
+    dev_ns:    u16,
 }
 
 /// Linux's `net.core.wmem_default` / `rmem_default`: an AF_UNIX socket's
@@ -1656,7 +1701,7 @@ impl SockOpts {
     const DEFAULT: Self = Self { nodelay: false, keepalive: false, keepidle: 0, keepintvl: 0, keepcnt: 0,
                                  reuseport: false, broadcast: false, gso: 0, shut: 0,
                                  mc_noloop: false, mc_ttl: 1, mc_if: 0, mc_addr: [0; 4], ttl: 0, hops0: false, tos: 0, pmtud1: 0, dontfrag: false,
-                                 recv: 0, bind_lock: 0, rcvtimeo: 0, sndtimeo: 0, linger: false, linger_s: 0, rcvbuf: 0, cork: false, user_timeout: 0, sndbuf: 0, passcred: false, dg_peer: 0, dg_wait: 0, v6only: false, recv6: 0, icmp6f: [0; 8] };
+                                 recv: 0, bind_lock: 0, rcvtimeo: 0, sndtimeo: 0, linger: false, linger_s: 0, rcvbuf: 0, cork: false, user_timeout: 0, sndbuf: 0, passcred: false, dg_peer: 0, dg_wait: 0, v6only: false, recv6: 0, icmp6f: [0; 8], dev: 0, dev_ns: 0 };
 }
 
 /// The rows of descriptions with a non-default `SockOpts`.
@@ -2359,6 +2404,8 @@ fn bind_conflict(tbls: &SockTables, pid: u32, me: &SockEntry, ip: IpAddress, por
     if me.netns() == 0 && is_inet(me.domain) && fwd::reserved(tcp, port) {
         if ip.is_unspecified() || matches!(ip, IpAddress::Ipv4(a) if iface::is_nic_addr(a.0)) { return true; }
     }
+    // So is the port of a VXLAN link; its socket is on every IPv4 address.
+    if !tcp && is_inet(me.domain) && bind_addrs_overlap(IpAddress::v4(0, 0, 0, 0), false, ip, sock_opts(me.ofd).v6only) && vxlan::holds(me.netns(), port) { return true; }
     let my_opts = sock_opts(me.ofd);
     let my_reuseport = my_opts.reuseport;
     let my_v6only = my_opts.v6only;
@@ -2383,6 +2430,9 @@ fn bind_conflict(tbls: &SockTables, pid: u32, me: &SockEntry, ip: IpAddress, por
                 }
                 _ => continue,
             };
+            // Two sockets on two interfaces do not meet (Linux: sk_bound_dev_if).
+            let dev = sock_opts(e.ofd).dev;
+            if dev != 0 && my_opts.dev != 0 && dev != my_opts.dev { continue; }
             if !bind_addrs_overlap(addr, sock_opts(e.ofd).v6only, ip, my_v6only) { continue; }
             if my_reuseport && sock_opts(e.ofd).reuseport && sched::euid_of(t.pid) == my_uid { continue; }
             if me.reuseaddr && e.reuseaddr && !(tcp && listening) { continue; }
@@ -2392,13 +2442,17 @@ fn bind_conflict(tbls: &SockTables, pid: u32, me: &SockEntry, ip: IpAddress, por
     false
 }
 
-/// True when a host (netns 0) socket of the given protocol is bound to `port`.
+/// True when a socket of namespace `ns` and the given protocol is bound to `port`.
+fn port_bound(tbls: &SockTables, ns: u16, tcp: bool, port: u16) -> bool {
+    let st = if tcp { SOCK_STREAM as u8 } else { SOCK_DGRAM as u8 };
+    tbls.iter().any(|t| t.in_use && t.socks.iter().any(|e| e.in_use && e.bound_port == port
+        && is_inet(e.domain) && e.sock_type == st && e.netns() == ns))
+}
+
+/// True when a host (netns 0) socket of the given protocol, or a VXLAN link, has `port`.
 /// Takes SOCK_TABLES; the caller holds no stack or FWD lock (fwd.rs NAT port pick).
 pub(crate) fn host_port_busy(tcp: bool, port: u16) -> bool {
-    let st = if tcp { SOCK_STREAM as u8 } else { SOCK_DGRAM as u8 };
-    let tbls = SOCK_TABLES.read();
-    tbls.iter().any(|t| t.in_use && t.socks.iter().any(|e| e.in_use && e.bound_port == port
-        && is_inet(e.domain) && e.sock_type == st && e.netns() == 0))
+    port_bound(&SOCK_TABLES.read(), 0, tcp, port) || !tcp && vxlan::holds(0, port)
 }
 
 /// Pick a free local port from Linux's ephemeral range for a `bind()` to port 0
@@ -2419,7 +2473,7 @@ fn alloc_ephemeral_port(tbls: &SockTables, reserved: &[u16]) -> Option<u16> {
     let start = EPH_CURSOR.fetch_add(1, Ordering::Relaxed) % EPH_SPAN;
     for i in 0..EPH_SPAN {
         let p = (EPH_LO + (start + i) % EPH_SPAN) as u16;
-        if reserved.contains(&p) { continue; }
+        if reserved.contains(&p) || vxlan::held(p) { continue; }
         let taken = tbls.iter().any(|t| t.in_use
             && t.socks.iter().any(|s| s.in_use && s.bound_port == p));
         if !taken {
@@ -2745,7 +2799,7 @@ fn unix_listener_gone(sock_id: u64) {
             if c.closed_a {
                 // The connector already closed: nobody can see the connection
                 // any more, so it just goes.
-                c.in_use = false;
+                c.free();
                 (ci, false, c.take_fds())
             } else {
                 // Also a connector end passed by SCM_RIGHTS, which is a plain
@@ -3425,13 +3479,44 @@ pub(crate) const TCP_BIG_SOCKETS: usize = 48;
 /// Initial advertised receive window of the autotuning (Linux starts near 64 KiB too).
 const TCP_RX_WIN_INIT: usize = 64 * 1024;
 
+/// Whose cgroup a socket's buffers count for (`mm::memcg`).
+#[derive(Clone, Copy)]
+enum For {
+    /// The running task's. A refusal is noted, and [`handle`] has the cgroup make room and tries again.
+    Caller,
+    /// This one's: a listener's sockets are made by whoever runs the stack. A refusal is not noted: nobody is ended for it.
+    Cgroup(u16),
+}
+impl For {
+    fn cgroup(self) -> u16 { match self { For::Caller => mm::memcg::current(), For::Cgroup(cg) => cg } }
+}
+
+fn sock_pages(bytes: usize) -> usize { bytes.div_ceil(4096) }
+fn sock_count(cg: u16, bytes: usize) {
+    smoltcp::storage::Held::on_release(sock_release);
+    let _ = mm::memcg::Owned::force(cg, mm::memcg::SOCK, sock_pages(bytes)).into_raw();
+}
+fn sock_release(cg: u16, bytes: usize) {
+    // SAFETY: `sock_count` charged the same bytes to `cg`, and `Held` says once that they are gone.
+    drop(unsafe { mm::memcg::Owned::from_raw(cg, mm::memcg::SOCK, sock_pages(bytes)) });
+}
+
 /// A zeroed buffer of `want` bytes, or the largest power-of-two fraction of
-/// it down to `min` that the allocator can give; None when not even `min` fits (the caller answers ENOMEM).
-fn alloc_net_buf(want: usize, min: usize) -> Option<alloc::vec::Vec<u8>> {
+/// it down to `min` that the allocator can give; None when not even `min` fits (the caller answers ENOMEM). `rest`: what the
+/// socket's other buffer needs at least, or has if it is there already, and its packet lists: the limits must have room for that as well.
+fn alloc_net_buf(want: usize, min: usize, rest: usize, by: For) -> Option<alloc::vec::Vec<u8>> {
     let mut size = want;
     loop {
+        if let Err(node) = mm::memcg::room(by.cgroup(), sock_pages(size + rest)) {
+            if size <= min {
+                if matches!(by, For::Caller) { mm::memcg::refuse(node, sock_pages(size + rest)); }
+                return None;
+            }
+            size /= 2;
+            continue;
+        }
         let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-        if !sockmem_full(size) && v.try_reserve_exact(size).is_ok() {
+        if !sockmem_full(size + rest) && v.try_reserve_exact(size).is_ok() {
             v.resize(size, 0);
             return Some(v);
         }
@@ -3486,13 +3571,14 @@ impl NetStack {
     }
 }
 
-fn new_tcp_socket(set: &SocketSet<'static>, big_cap: usize) -> Option<tcp::Socket<'static>> {
+fn new_tcp_socket(set: &SocketSet<'static>, big_cap: usize, by: For) -> Option<tcp::Socket<'static>> {
     let ntcp = set.iter().filter(|(_, sk)| matches!(sk, smoltcp::socket::Socket::Tcp(_))).count();
     let (rx, tx) = if ntcp < big_cap { (TCP_RX_BUF, tcp_tx_buf()) } else { (TCP_RX_BUF_SMALL, TCP_TX_BUF_SMALL) };
-    let rxb = alloc_net_buf(rx, TCP_BUF_MIN)?;
-    let txb = alloc_net_buf(tx, TCP_BUF_MIN / 4)?;
+    let rxb = alloc_net_buf(rx, TCP_BUF_MIN, TCP_BUF_MIN / 4, by)?;
+    let txb = alloc_net_buf(tx, TCP_BUF_MIN / 4, rxb.len(), by)?;
     procnet::TCP_RXBUF_LAST.store(rxb.len() as u64, Ordering::Relaxed);
     let mut s = tcp::Socket::new(tcp::SocketBuffer::new(rxb), tcp::SocketBuffer::new(txb));
+    s.count_for(by.cgroup(), sock_count);
     // Receive-window autotuning: advertise TCP_RX_WIN_INIT first and grow
     // toward the buffer only while the reader drains a window per RTT, so a
     // sender's slow start cannot overshoot a slow link's queue (a 256-frame
@@ -3501,15 +3587,24 @@ fn new_tcp_socket(set: &SocketSet<'static>, big_cap: usize) -> Option<tcp::Socke
     Some(s)
 }
 
+/// What the packet lists of a UDP socket take, in whole pages: room for `rx` and `tx` datagrams.
+fn udp_lists(rx: usize, tx: usize) -> usize {
+    [rx, tx].iter().map(|n| (n * core::mem::size_of::<udp::PacketMetadata>()).next_multiple_of(4096)).sum()
+}
+
 /// A new UDP socket. The receive side holds a burst: QUIC (YouTube over
 /// HTTP/3) arrives in trains of tens of datagrams, and the old 8/16-slot
 /// buffers dropped the rest of a train before the reader ran.
 fn new_udp_socket() -> Option<udp::Socket<'static>> {
     if mm::failinj::fail(mm::failinj::NET_UDP) { return None; }
-    let rxb = alloc_net_buf(UDP_RX_BUF, 64 * 1024)?;
-    let txb = alloc_net_buf(UDP_TX_BUF, 64 * 1024)?;
-    let rx = udp::PacketBuffer::new(try_filled(udp::PacketMetadata::EMPTY, 512)?, rxb);
-    let tx = udp::PacketBuffer::new(try_filled(udp::PacketMetadata::EMPTY, 128)?, txb);
+    let lists = udp_lists(512, 128);
+    let rxb = alloc_net_buf(UDP_RX_BUF, 64 * 1024, 64 * 1024 + lists, For::Caller)?;
+    let txb = alloc_net_buf(UDP_TX_BUF, 64 * 1024, rxb.len() + lists, For::Caller)?;
+    let mut rx = udp::PacketBuffer::new(try_filled(udp::PacketMetadata::EMPTY, 512)?, rxb);
+    let mut tx = udp::PacketBuffer::new(try_filled(udp::PacketMetadata::EMPTY, 128)?, txb);
+    let cg = mm::memcg::current();
+    rx.count_for(cg, sock_count);
+    tx.count_for(cg, sock_count);
     Some(udp::Socket::new(rx, tx))
 }
 
@@ -3987,10 +4082,10 @@ fn rx_one(netif: drivers::netdev::Netif, own: (&[[u8; 4]], &[[u8; 16]]), buf: &m
     let stats = &iface::STATS[netif.id as usize];
     stats.rx(len);
     if packet::on(0) { packet::tap_nic(&netif, &buf[..len], false); }
-    // Before anything looks at the packet: a priority tag comes off, and what belongs to a VLAN goes there (its own
+    // Before anything looks at the packet: a priority tag comes off, and what belongs to a VLAN or MACVLAN goes there (its own
     // stack checks it).
     let len = tunbe::untag(iface::sid_of(netif.id), &mut buf[..len]);
-    if tunbe::vlan_in(iface::sid_of(netif.id), &buf[..len]) { return Rx::Elsewhere; }
+    if tunbe::vlan_in(iface::sid_of(netif.id), &buf[..len]) || tunbe::macvlan_in(iface::sid_of(netif.id), &buf[..len]) { return Rx::Elsewhere; }
     // A source address of this host (`own`), or a loopback one, is not from the wire.
     if rxcheck::from_itself(&buf[..len], own.0, own.1) {
         stats.rx_drop.fetch_add(1, Ordering::Relaxed);
@@ -4395,7 +4490,9 @@ fn mcast_if_sid(ns: impl FnOnce() -> u16, ofd: u32, dst: IpAddress) -> Option<Si
         IpAddress::Ipv4(d) => if !d.is_multicast() && d.0 != [255; 4] { return None; },
         IpAddress::Ipv6(d) => if !d.is_multicast() { return None; },
     }
-    let ifx = sock_opts(ofd).mc_if;
+    let o = sock_opts(ofd);
+    if o.dev != 0 { return bounddev::sid(ns(), ofd).ok().flatten(); }
+    let ifx = o.mc_if;
     if ifx == 0 { return None; }
     let sid = ifx - 1;
     // lo takes IPv6 multicast only (the local copy of `inject_frame`).
@@ -4407,6 +4504,7 @@ mod listen;
 mod sockfree;
 mod resetq;
 mod tcplimit;
+mod devopt;
 mod optrows;
 mod unixdg;
 mod rxcheck;
@@ -4419,6 +4517,7 @@ mod rxturn;
 mod udpany;
 mod icmpany;
 mod icmpconn;
+mod bounddev;
 mod syngate;
 mod sysnet;
 mod lotap;
@@ -4707,7 +4806,7 @@ fn teardown_nic(id: u8, track: &mut NicTrack) {
         let mut stack = stack_for(sid);
         if let Some(ref mut s) = *stack { dhcp6::reset(id as usize, s); }
     }
-    vif::free_vifs(&vif::above(&[sid]));
+    vif::free_taken(&vif::take_above(&[sid], |_| true));
     ip6::detach(id as usize);
     dhcp6::detach(id as usize);
     l2::forget(sid);
@@ -4721,6 +4820,7 @@ fn teardown_nic(id: u8, track: &mut NicTrack) {
     bump_stack_gen();
     *stack_for(sid) = None;
     bump_stack_gen();
+    bounddev::nic_gone(sid);
     smoltcp::pmtu::clear_scope(sid as u16);
     iface::reset_nic(id);
     *track = NicTrack { gen: 0, carrier: true, down_since: 0, rebind_until: 0, admin_down: false, built_gen: 0 };
@@ -5124,6 +5224,8 @@ pub fn net_daemon() -> ! {
             }
         }
 
+        if listen::short() && listen::make_room() { drivers::netdev::kick(); }
+
         // Re-arm each NIC's receive interrupt now that its ring is drained;
         // a frame that arrived meanwhile means another pass right away.
         let mut again = false;
@@ -5399,6 +5501,41 @@ pub fn force_bind_unix(path_str: &str, _port: u32) {
 }
 
 pub fn handle(msg: &Message, caller_pid: u32) -> Message {
+    let makes = matches!(msg.tag, NET_BIND | NET_CONNECT | NET_LISTEN);
+    // A listener or UDP socket that is bound to an interface may need a socket there (`bounddev`).
+    let moves = msg.tag == NET_SETSOCKOPT && arg(msg,1) == SOL_SOCKET as u64 && matches!(arg(msg,2) as usize, SO_BINDTODEVICE | SO_BINDTOIFINDEX);
+    if !mm::memcg::on() || !(makes || moves || matches!(msg.tag, NET_SEND | NET_SENDMSG)) { return handle_once(msg, caller_pid); }
+    let inet = makes && sock_entry(sched::tgid_of(caller_pid), arg(msg,0) as usize).is_some_and(|e| is_inet(e.domain));
+    with_room(inet, || handle_once(msg, caller_pid))
+}
+
+/// Make a call that needs a socket's buffers, those of an inet socket when `inet`. At the limit of the caller's cgroup, page cache
+/// goes first; if there is still no room, the cgroup makes some as for any other memory, and the call, which has done nothing yet, is
+/// made again.
+pub(crate) fn with_room(inet: bool, mut call: impl FnMut() -> Message) -> Message {
+    if !mm::memcg::on() { return call(); }
+    if inet { mm::memcg::make_cache_room(sock_pages(TCP_RX_BUF + tcp_tx_buf())); }
+    let mut tried = false;
+    let end = sched::monotonic_ns().saturating_add(5_000_000_000);
+    loop {
+        mm::memcg::forget_refusal();
+        let reply = call();
+        let Some((cg, pages)) = sched::oom::take_refusal() else { return reply };
+        if sched::signal::fatal_signal_pending() || !sched::irqctx::can_sleep() || sched::monotonic_ns() > end { return reply; }
+        if net_val(&reply) == -12 {
+            if !sched::oom::memcg_step(cg, pages) { return reply; }
+            sched::kthread::msleep(1);
+            continue;
+        }
+        // The call did something, or an AF_UNIX buffer with data could not grow. Page cache makes room for the next one, and for a
+        // write that placed nothing one more try; nobody has to end for that.
+        mm::memcg::make_cache_room_of(cg, pages);
+        if net_val(&reply) != -11 || tried || mm::memcg::room(cg, pages).is_err() { return reply; }
+        tried = true;
+    }
+}
+
+fn handle_once(msg: &Message, caller_pid: u32) -> Message {
     // Socket tables are per-*process*: canonicalize the caller to its
     // thread-group id so CLONE_THREAD siblings share one fd table (a
     // socketpair created on brush's main thread is read by its tokio
@@ -5665,144 +5802,7 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<
             let sdom = sock_entry(pid, fd).map_or(AF_INET, |e| e.domain as usize);
             if !is_inet(sdom as u8) { return err_reply(-22); }
             let parsed = match any.map_or_else(|| sa::parse_for(sdom, addr_ptr, addrlen), Ok) { Ok(a) => a, Err(e) => return err_reply(e) };
-            let port = parsed.port;
-            let explicit_port = port != 0;
-            // Ports below 1024 need CAP_NET_BIND_SERVICE (root): Linux's
-            // net.ipv4.ip_unprivileged_port_start default, EACCES.
-            if port != 0 && !sched::ns::bind_port_allowed(pid, sock_netns(pid, slot), port) && !ksock::owns(pid) { return err_reply(-13); }
-            let ip = parsed.ip;
-            // A V6ONLY socket cannot take a v4-mapped address (Linux inet6_bind: EINVAL).
-            if sdom == AF_INET6 && matches!(ip, IpAddress::Ipv4(_)) {
-                let ofd = sock_entry(pid, fd).map_or(0, |e| e.ofd);
-                if sock_opts(ofd).v6only { return err_reply(-22); }
-            }
-            // A link-local address needs its interface named (Linux inet6_bind: EINVAL without a scope id).
-            if ip6::needs_scope(ip) {
-                if let Err(e) = ip6::scope_sid(sock_netns(pid, slot), parsed.scope) { return err_reply(e); }
-            }
-            // The loopback of a fresh network namespace is DOWN and has no
-            // address yet. Those of its other interfaces are looked up below.
-            if is_loopback_addr(ip) && sock_netns(pid, slot) != 0 && vif::lo_up_sid(sock_netns(pid, slot)).is_none() { return err_reply(-99); }
-
-            // An address no interface owns is EADDRNOTAVAIL on Linux. INADDR_ANY
-            // and 127.0.0.0/8 always bind; anything else must be an address the
-            // NIC currently holds. Without this a bind to a bogus address
-            // "succeeded" and then silently never received anything.
-            if !ip.is_unspecified() && !is_loopback_addr(ip) && stack_holding(sock_netns(pid, slot), ip).is_none() {
-                return err_reply(-99); // EADDRNOTAVAIL
-            }
-
-            // TIME_WAIT is a leaf lock, so its snapshot is taken before
-            // SOCK_TABLES and never underneath it.
-            let mut resv = [0u16; MAX_TIME_WAIT];
-            let nresv = time_wait_snapshot(&mut resv);
-
-            let mut tbls = SOCK_TABLES.lock();
-            // The entry (and its SO_REUSEADDR) is read through a shared
-            // borrow, before the mutable one below.
-            let me = match tbls.of(pid)
-                .and_then(|t| t.socks.get(slot).cloned()).filter(|e| e.in_use)
-            {
-                Some(e) => e,
-                None => return err_reply(-9),
-            };
-            // A UDP socket whose automatic port connect(AF_UNSPEC) gave up
-            // is unbound again (Linux: inet_sport 0) and may bind; its old
-            // smoltcp socket goes once the bind is certain.
-            let mut released: Option<(Sid, SocketHandle)> = None;
-            match me.state {
-                SockState::Unbound { .. } if is_inet(me.domain) => {}
-                SockState::InetConnected { socket_handle, sid, .. }
-                    if me.sock_type == SOCK_DGRAM as u8 && me.bound_port == 0
-                        && !udpany::is_server(me.ofd) => released = Some((sid, socket_handle)),
-                // A ping socket: Linux records a source address; this server
-                // picks the stack at the first send, so nothing is kept. It
-                // used to turn the socket into a UDP one.
-                SockState::IcmpUnbound | SockState::IcmpBound { .. } => return ok_reply(),
-                // Already bound (Linux inet_bind: EINVAL), or not AF_INET.
-                // Going on replaced the state of a bound UDP socket and
-                // leaked its smoltcp socket, port included.
-                _ => return err_reply(-22),
-            }
-            let reuseaddr = me.reuseaddr;
-            // A port another socket holds (Linux inet_csk_bind_conflict /
-            // udp_lib_lport_inuse). bind() used to succeed regardless, and
-            // the second socket then never received anything: smoltcp hands
-            // a datagram or a SYN to the first socket that matches the port.
-            if port != 0 && bind_conflict(&*tbls, pid, &me, ip, port) {
-                return err_reply(-98); // EADDRINUSE
-            }
-            // An explicit port whose last connection closed less than 2*MSL ago
-            // is EADDRINUSE unless the caller asked for SO_REUSEADDR — the
-            // Linux answer, and the reason every server sets that option.
-            // Live ports are `bind_conflict`'s, above.
-            if port != 0 && !reuseaddr && me.netns() == 0 && resv[..nresv].contains(&port) {
-                return err_reply(-98); // EADDRINUSE
-            }
-            // Port 0 means "any free port". Assigning it *here* rather than at
-            // listen() is what makes bind("127.0.0.1:0") — i.e. every
-            // mio/tokio TcpListener::bind — work: listen() rejects a still-zero
-            // bound_port with EINVAL, which surfaced to the caller as
-            // "bind failed: Invalid argument". Picking the port reads every
-            // table, so it happens before this process's is borrowed mutably.
-            let port = if port != 0 {
-                port
-            } else {
-                // An automatic port skips TIME_WAIT regardless of SO_REUSEADDR:
-                // the caller asked for "any free port", not for that one.
-                match alloc_ephemeral_port(&*tbls, &resv[..nresv]) {
-                    Some(p) => p,
-                    None    => return err_reply(-98), // EADDRINUSE: range exhausted
-                }
-            };
-            let tbl = match find_tbl(pid, &mut *tbls) {
-                Some(t) => t, None => return err_reply(-9),
-            };
-            if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return err_reply(-9); }
-
-            let local_endpoint = IpEndpoint::new(ip, port);
-
-            if let Some((sid, h)) = released {
-                let mut stack = stack_for(sid);
-                if let Some(s) = stack.as_mut() { s.remove_socket(h); }
-            }
-            tbl.socks[slot].state = SockState::InetBound {
-                domain: me.domain,
-                sock_type: tbl.socks[slot].sock_type,
-                local_endpoint,
-            };
-            tbl.socks[slot].bound_port = port;
-            // A bound UDP socket must be able to receive before it ever
-            // sends (a server, or a client that polls first), so it gets its
-            // smoltcp socket now.
-            let dgram = tbl.socks[slot].sock_type == SOCK_DGRAM as u8;
-            share_state(&mut *tbls, pid, slot);
-            drop(tbls);
-            // What this bind fixed, for connect(AF_UNSPEC) (Linux sets
-            // SOCK_BINDADDR_LOCK / SOCK_BINDPORT_LOCK only for what the
-            // caller named).
-            {
-                let mut o = sock_opts(me.ofd);
-                o.bind_lock = (if ip.is_unspecified() { 0 } else { BIND_ADDR_LOCK })
-                    | (if explicit_port { BIND_PORT_LOCK } else { 0 });
-                set_sock_opts(me.ofd, o);
-            }
-            if dgram {
-                // A wildcard bind receives on every interface (`udpany`), as
-                // on Linux — also bind(0.0.0.0:0), which quinn-udp and other
-                // clients make: on one stack, a datagram arriving through
-                // another interface was refused with a port unreachable and
-                // its sends left by the first stack's route (lane udp2).
-                let server = ip.is_unspecified();
-                // A non-initial netns with neither a loopback that is up nor a
-                // tun/tap: its UDP bind stays a pure table entry, no host-stack
-                // socket (unreachable). With a tun/tap it receives from the
-                // first datagram on, as on Linux (not only from the first read).
-                if me.netns() == 0 || vif::lo_up_sid(me.netns()).is_some() || tunbe::has_vifs(me.netns()) {
-                    if let Err(e) = udp_materialize(pid, slot, None, 0, server) { return err_reply(e); }
-                }
-            }
-            ok_reply()
+            bind_inet(pid, fd, slot, sdom, parsed)
         }
         _ => {
             // The family in the address must be the socket's.
@@ -5888,6 +5888,149 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<
     }
 }
 
+/// The part of bind() for an inet socket, after the address was read: also called for the kernel's own sockets (`ksock`).
+fn bind_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockAddr) -> Message {
+    let port = parsed.port;
+    let explicit_port = port != 0;
+    // Ports below 1024 need CAP_NET_BIND_SERVICE (root): Linux's
+    // net.ipv4.ip_unprivileged_port_start default, EACCES.
+    if port != 0 && !sched::ns::bind_port_allowed(pid, sock_netns(pid, slot), port) && !ksock::owns(pid) { return err_reply(-13); }
+    let ip = parsed.ip;
+    // A V6ONLY socket cannot take a v4-mapped address (Linux inet6_bind: EINVAL).
+    if sdom == AF_INET6 && matches!(ip, IpAddress::Ipv4(_)) {
+        let ofd = sock_entry(pid, fd).map_or(0, |e| e.ofd);
+        if sock_opts(ofd).v6only { return err_reply(-22); }
+    }
+    // A link-local address needs its interface named (Linux inet6_bind: EINVAL without a scope id).
+    if ip6::needs_scope(ip) {
+        if let Err(e) = bounddev::scope(sock_netns(pid, slot), sock_entry(pid, fd).map_or(0, |e| e.ofd), parsed.scope) { return err_reply(e); }
+    }
+    // The loopback of a fresh network namespace is DOWN and has no
+    // address yet. Those of its other interfaces are looked up below.
+    if is_loopback_addr(ip) && sock_netns(pid, slot) != 0 && vif::lo_up_sid(sock_netns(pid, slot)).is_none() { return err_reply(-99); }
+
+    // An address no interface owns is EADDRNOTAVAIL on Linux. INADDR_ANY
+    // and 127.0.0.0/8 always bind; anything else must be an address the
+    // NIC currently holds. Without this a bind to a bogus address
+    // "succeeded" and then silently never received anything.
+    if !ip.is_unspecified() && !is_loopback_addr(ip) && stack_holding(sock_netns(pid, slot), ip).is_none() {
+        return err_reply(-99); // EADDRNOTAVAIL
+    }
+    if let Err(e) = bounddev::check_addr(sock_netns(pid, slot), sock_entry(pid, fd).map_or(0, |e| e.ofd), ip) { return err_reply(e); }
+
+    // TIME_WAIT is a leaf lock, so its snapshot is taken before
+    // SOCK_TABLES and never underneath it.
+    let mut resv = [0u16; MAX_TIME_WAIT];
+    let nresv = time_wait_snapshot(&mut resv);
+
+    let mut tbls = SOCK_TABLES.lock();
+    // The entry (and its SO_REUSEADDR) is read through a shared
+    // borrow, before the mutable one below.
+    let me = match tbls.of(pid)
+        .and_then(|t| t.socks.get(slot).cloned()).filter(|e| e.in_use)
+    {
+        Some(e) => e,
+        None => return err_reply(-9),
+    };
+    // A UDP socket whose automatic port connect(AF_UNSPEC) gave up
+    // is unbound again (Linux: inet_sport 0) and may bind; its old
+    // smoltcp socket goes once the bind is certain.
+    let mut released: Option<(Sid, SocketHandle)> = None;
+    match me.state {
+        SockState::Unbound { .. } if is_inet(me.domain) => {}
+        SockState::InetConnected { socket_handle, sid, .. }
+            if me.sock_type == SOCK_DGRAM as u8 && me.bound_port == 0
+                && !udpany::is_server(me.ofd) => released = Some((sid, socket_handle)),
+        // A ping socket: Linux records a source address; this server
+        // picks the stack at the first send, so nothing is kept. It
+        // used to turn the socket into a UDP one.
+        SockState::IcmpUnbound | SockState::IcmpBound { .. } => return ok_reply(),
+        // Already bound (Linux inet_bind: EINVAL), or not AF_INET.
+        // Going on replaced the state of a bound UDP socket and
+        // leaked its smoltcp socket, port included.
+        _ => return err_reply(-22),
+    }
+    let reuseaddr = me.reuseaddr;
+    // A port another socket holds (Linux inet_csk_bind_conflict /
+    // udp_lib_lport_inuse). bind() used to succeed regardless, and
+    // the second socket then never received anything: smoltcp hands
+    // a datagram or a SYN to the first socket that matches the port.
+    if port != 0 && bind_conflict(&*tbls, pid, &me, ip, port) {
+        return err_reply(-98); // EADDRINUSE
+    }
+    // An explicit port whose last connection closed less than 2*MSL ago
+    // is EADDRINUSE unless the caller asked for SO_REUSEADDR — the
+    // Linux answer, and the reason every server sets that option.
+    // Live ports are `bind_conflict`'s, above.
+    if port != 0 && !reuseaddr && me.netns() == 0 && resv[..nresv].contains(&port) {
+        return err_reply(-98); // EADDRINUSE
+    }
+    // Port 0 means "any free port". Assigning it *here* rather than at
+    // listen() is what makes bind("127.0.0.1:0") — i.e. every
+    // mio/tokio TcpListener::bind — work: listen() rejects a still-zero
+    // bound_port with EINVAL, which surfaced to the caller as
+    // "bind failed: Invalid argument". Picking the port reads every
+    // table, so it happens before this process's is borrowed mutably.
+    let port = if port != 0 {
+        port
+    } else {
+        // An automatic port skips TIME_WAIT regardless of SO_REUSEADDR:
+        // the caller asked for "any free port", not for that one.
+        match alloc_ephemeral_port(&*tbls, &resv[..nresv]) {
+            Some(p) => p,
+            None    => return err_reply(-98), // EADDRINUSE: range exhausted
+        }
+    };
+    let tbl = match find_tbl(pid, &mut *tbls) {
+        Some(t) => t, None => return err_reply(-9),
+    };
+    if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return err_reply(-9); }
+
+    let local_endpoint = IpEndpoint::new(ip, port);
+
+    if let Some((sid, h)) = released {
+        let mut stack = stack_for(sid);
+        if let Some(s) = stack.as_mut() { s.remove_socket(h); }
+    }
+    tbl.socks[slot].state = SockState::InetBound {
+        domain: me.domain,
+        sock_type: tbl.socks[slot].sock_type,
+        local_endpoint,
+    };
+    tbl.socks[slot].bound_port = port;
+    // A bound UDP socket must be able to receive before it ever
+    // sends (a server, or a client that polls first), so it gets its
+    // smoltcp socket now.
+    let dgram = tbl.socks[slot].sock_type == SOCK_DGRAM as u8;
+    share_state(&mut *tbls, pid, slot);
+    drop(tbls);
+    // What this bind fixed, for connect(AF_UNSPEC) (Linux sets
+    // SOCK_BINDADDR_LOCK / SOCK_BINDPORT_LOCK only for what the
+    // caller named).
+    {
+        let mut o = sock_opts(me.ofd);
+        o.bind_lock = (if ip.is_unspecified() { 0 } else { BIND_ADDR_LOCK })
+            | (if explicit_port { BIND_PORT_LOCK } else { 0 });
+        set_sock_opts(me.ofd, o);
+    }
+    if dgram {
+        // A wildcard bind receives on every interface (`udpany`), as
+        // on Linux — also bind(0.0.0.0:0), which quinn-udp and other
+        // clients make: on one stack, a datagram arriving through
+        // another interface was refused with a port unreachable and
+        // its sends left by the first stack's route (lane udp2).
+        let server = ip.is_unspecified() && sock_opts(me.ofd).dev == 0;
+        // A non-initial netns with neither a loopback that is up nor a
+        // tun/tap: its UDP bind stays a pure table entry, no host-stack
+        // socket (unreachable). With a tun/tap it receives from the
+        // first datagram on, as on Linux (not only from the first read).
+        if me.netns() == 0 || vif::lo_up_sid(me.netns()).is_some() || tunbe::has_vifs(me.netns()) {
+            if let Err(e) = udp_materialize(pid, slot, None, 0, server) { bind_undo(pid, slot, me.ofd); return err_reply(e); }
+        }
+    }
+    ok_reply()
+}
+
 fn handle_listen(pid: u32, fd: usize, backlog: usize) -> Message {
     if packet::of(pid, fd).is_some() { return err_reply(-95); }
     let slot = match fd_to_slot(fd) { Some(s) => s, None => return err_reply(-9) };
@@ -5943,20 +6086,21 @@ fn handle_listen(pid: u32, fd: usize, backlog: usize) -> Message {
         // Registered first: a stack built after this point (wifi0, once
         // its MAC is known) adopts the listener (`listen::adopt`).
         let lns = tbl.socks[slot].netns();
-        let v6only = tbl.socks[slot].domain == AF_INET6 as u8 && sock_opts(tbl.socks[slot].ofd).v6only;
+        let lo = sock_opts(tbl.socks[slot].ofd);
+        let (v6only, dev) = (tbl.socks[slot].domain == AF_INET6 as u8 && lo.v6only, lo.dev);
         let lid = listen::new_lid();
         listen::set_backlog(lns, lid, backlog as i32);
         if lns != 0 {
             // A non-initial netns: the listener lives on its own lo stack, if
             // that exists. With lo never brought up it is a table entry only
             // (port space, nothing reachable), as on Linux.
-            if listen::create_all(lns, lid, local, v6only).is_err() { return err_reply(-12); }
+            if listen::create_all(lns, lid, local, v6only, dev).is_err() { return err_reply(-12); }
             tbl.socks[slot].state = SockState::InetListening { lid, local };
             share_state(&mut *tbls, pid, slot);
             return ok_reply();
         }
-        listen::register(lid, local, v6only);
-        match listen::create_all(lns, lid, local, v6only) {
+        listen::register(lid, local, v6only, dev);
+        match listen::create_all(lns, lid, local, v6only, dev) {
             Ok(0) => { listen::destroy_all(lid); return err_reply(-100); } // ENETDOWN
             Ok(_) => {}
             Err(()) => return err_reply(-12),
@@ -6327,10 +6471,8 @@ fn udp_migrate(pid: u32, fd: usize, handle: SocketHandle, from: Sid, to: Sid) ->
         if !s.socket_set.try_reserve_slot() { return false; }
         s.socket_set.add(socket)
     };
-    {
-        let mut old = stack_for(from);
-        if let Some(s) = old.as_mut() { s.remove_socket(handle); }
-    }
+    let queued = stack_for(from).as_mut().and_then(|s| { let q = udpany::take_queued(s, handle); s.remove_socket(handle); q });
+    if let Some(q) = queued { udpany::append_queued(to, new_handle, q); }
     let old_keys = [inet_key(from, handle), sock_state_key(tbl.socks[slot].ofd)];
     tbl.socks[slot].state = SockState::InetConnected { socket_handle: new_handle, remote_endpoint: remote, sid: to };
     share_state(&mut *tbls, pid, slot);
@@ -6425,7 +6567,18 @@ fn udp_materialize(pid: u32, slot: usize, dest: Option<IpAddress>, scope: u32, s
     } else {
         ephemeral.ok_or(-98i32)? // EADDRINUSE: range exhausted
     };
-    let sid = match udp_stack(tbl.socks[slot].netns(), local_addr, dest, scope) {
+    let (ns, ofd) = (tbl.socks[slot].netns(), tbl.socks[slot].ofd);
+    let bound = bounddev::sid(ns, ofd)?;
+    let server = server && bound.is_none();
+    let sid = match bound {
+        Some(s) => match dest {
+            Some(d) if ip6::needs_scope(d) => bounddev::scope(ns, ofd, scope),
+            Some(d) => bounddev::route(ns, ofd, d),
+            None => Ok(s),
+        },
+        None => udp_stack(ns, local_addr, dest, scope),
+    };
+    let sid = match sid {
         Ok(s) => s,
         Err(_) if server && tbl.socks[slot].netns() == 0 => LO,
         Err(e) => return Err(e),
@@ -6461,6 +6614,20 @@ fn udp_materialize(pid: u32, slot: usize, dest: Option<IpAddress>, scope: u32, s
     // has a socket to wait on: re-probe under its key.
     sock_state_moved(&old_keys);
     Ok(())
+}
+
+/// bind() found no memory for the buffers of the UDP socket `ofd`: it is unbound again, so that the call can be made once more
+/// (`handle` does, at the limit of a cgroup) and does not find a bound socket.
+fn bind_undo(pid: u32, slot: usize, ofd: u32) {
+    let mut tbls = SOCK_TABLES.lock();
+    let Some(e) = find_tbl(pid, &mut *tbls).and_then(|t| t.socks.get_mut(slot)) else { return };
+    // Another thread may have closed it, or given it its buffers meanwhile.
+    if !e.in_use || e.ofd != ofd || !matches!(e.state, SockState::InetBound { .. }) { return; }
+    e.state = SockState::Unbound { domain: e.domain, sock_type: e.sock_type };
+    e.bound_port = 0;
+    share_state(&mut *tbls, pid, slot);
+    // The interface (`dev`) stays: the program gave the socket that one before.
+    SOCK_OPTS.update(ofd, |o| SockOpts { bind_lock: 0, ..o });
 }
 
 /// connect(AF_UNSPEC) on an AF_INET socket; `None` when the slot is not one
@@ -6587,7 +6754,7 @@ fn nft_output_dnat(pid: u32, fd: usize, slot: usize, ip: IpAddress, ep: IpEndpoi
         _ => return (ip, ep),
     };
     let (mut m, v6) = if ns != 0 {
-        let oif = iface::route_select(ns, ip).and_then(vif::rule_if).map_or(nfnl::Ifc::NONE, |v| v.1);
+        let oif = bounddev::route(ns, fd_ofd(pid, fd).unwrap_or(0), ip).ok().and_then(vif::rule_if).map_or(nfnl::Ifc::NONE, |v| v.1);
         let m = nfnl::Pkt { l4, dport: ep.port, oif, local: vif::is_addr_in(ns, ip), ..nfnl::Pkt::BLANK };
         // The source is chosen with the route, after this: one of the interface, or the same address.
         match ip {
@@ -6652,191 +6819,7 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
             return icmpconn::connect(pid, fd, &me, addr_ptr, addrlen);
         }
         let parsed = match sa::parse_for(sdom, addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
-        let port = parsed.port;
-        let remote_ip = parsed.ip;
-        // A V6ONLY socket cannot reach a v4-mapped peer (Linux: ENETUNREACH).
-        if sdom == AF_INET6 && matches!(remote_ip, IpAddress::Ipv4(_)) {
-            if sock_entry(pid, fd).map_or(false, |e| sock_opts(e.ofd).v6only) { return err_reply(-101); }
-        }
-        let remote_endpoint = IpEndpoint::new(remote_ip, port);
-        let (remote_ip, remote_endpoint) = nft_output_dnat(pid, fd, slot, remote_ip, remote_endpoint);
-        // 127.0.0.0/8 is served by the loopback stack, everything else by the
-        // stack the route lookup picks (`iface::route_select`), or the one
-        // holding a bound local address. Decided once, here, and recorded in
-        // the socket state so every later send/recv/poll/close looks in the
-        // same socket set: an established flow stays on its interface.
-        let (bound_addr, dgram_ofd) = {
-            let tbls = SOCK_TABLES.read();
-            let e = tbls.of(pid)
-                .and_then(|t| t.socks.get(slot).filter(|e| e.in_use).cloned());
-            (e.clone().and_then(|e| match e.state {
-                SockState::InetBound { local_endpoint, .. } => Some(local_endpoint.addr),
-                _ => None,
-            }),
-             e.filter(|e| is_inet(e.domain) && e.sock_type == SOCK_DGRAM as u8).map(|e| e.ofd))
-        };
-        if let Some(ofd) = dgram_ofd {
-            // A broadcast peer needs SO_BROADCAST (Linux ip4_datagram_connect).
-            if iface::is_broadcast(remote_ip) && !sock_opts(ofd).broadcast { return err_reply(-13); }
-            // A port connect(AF_UNSPEC) gave up is replaced first.
-            if let Err(e) = udp_rebind_port(pid, slot) { return err_reply(e); }
-        }
-        let cns = sock_netns(pid, slot);
-        // A link-local peer is reached through the interface its scope id names.
-        let scoped = if ip6::needs_scope(remote_ip) {
-            match ip6::scope_sid(cns, parsed.scope) { Ok(s) => Some(s), Err(e) => return err_reply(e) }
-        } else { None };
-        let sid = if let Some(s) = scoped { s } else { match bound_addr.filter(|a| cns == 0 && !a.is_unspecified() && !is_loopback_addr(*a))
-            .and_then(iface::holder_of)
-        {
-            Some(sid) if !is_loopback_addr(remote_ip) => sid,
-            _ => match iface::route_select(cns, remote_ip) {
-                Some(sid) => sid,
-                None => return err_reply(if cns != 0 { -101 } else { no_route_err() }),
-            },
-        } };
-
-        // A TCP connect in netns 0 to a registered loopback listener is born in a loopback shard
-        // (`shard`, off while /proc/sys/net/core/loshard is 0). Before SOCK_TABLES: it takes stack locks.
-        let sid = if sid == LO && cns == 0 && shard::k() > 0 && sock_entry(pid, fd).map_or(false, |e| is_inet(e.domain) && e.sock_type == SOCK_STREAM as u8) {
-            shard::place(remote_endpoint).unwrap_or(sid)
-        } else { sid };
-
-        // TIME_WAIT snapshot before SOCK_TABLES — the leaf-lock rule again.
-        let mut resv = [0u16; MAX_TIME_WAIT];
-        let nresv = time_wait_snapshot(&mut resv);
-
-        let mut tbls = SOCK_TABLES.lock();
-        // Source port for a socket that never bound. Picked before this
-        // process's table is borrowed mutably, since it reads every table.
-        let ephemeral = alloc_ephemeral_port(&*tbls, &resv[..nresv]);
-        let tbl = match find_tbl(pid, &mut *tbls) {
-            Some(t) => t, None => return err_reply(-9),
-        };
-        if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return err_reply(-9); }
-
-        let sock_type = tbl.socks[slot].sock_type;
-        // A repeat connect() on a TCP socket: EALREADY while the first is
-        // still in flight, EISCONN after (Linux). Going on would add a second
-        // smoltcp socket and orphan the first.
-        if sock_type == SOCK_STREAM as u8 {
-            if let SockState::InetConnected { .. } = tbl.socks[slot].state {
-                return err_reply(if tbl.socks[slot].connecting { -114 } else { -106 });
-            }
-            // A listening one: EISCONN (inet_stream_connect), it keeps listening.
-            if let SockState::InetListening { .. } = tbl.socks[slot].state { return err_reply(-106); }
-        }
-        // A UDP socket that already sent or bound owns a smoltcp socket on
-        // its port: connect() only (re)sets the peer. Creating a second one,
-        // as the code below does for a fresh socket, would leak the first
-        // and fail to bind the port it still holds.
-        if sock_type == SOCK_DGRAM as u8 {
-            if let SockState::InetConnected { socket_handle, sid: was, .. } = tbl.socks[slot].state {
-                // A wildcard server (`udpany`) that connects talks to one
-                // peer from then on, which reaches it through one interface:
-                // it keeps its socket on that stack and the others go. Left
-                // as it was, the server kept receiving on every stack and a
-                // move of its primary left the mirror table naming a removed
-                // socket (a panic at the next recv or poll).
-                match udpany::collapse(tbl.socks[slot].ofd, sid) {
-                    Some(Some(h)) => {
-                        udp_set_peer(sid, h, Some(remote_endpoint));
-                        tbl.socks[slot].state = SockState::InetConnected {
-                            socket_handle: h, remote_endpoint: Some(remote_endpoint), sid };
-                        share_state(&mut *tbls, pid, slot);
-                        return ok_reply();
-                    }
-                    // None of its sockets was on that stack, and all are
-                    // gone now: one is made below.
-                    Some(None) => {
-                        // The old socket is gone: until a new one is made the socket is
-                        // bound but unmaterialized, so an ENOMEM below leaves no dead handle.
-                        { let e = &mut tbl.socks[slot]; let (d, t, bp) = (e.domain, e.sock_type, e.bound_port);
-                          e.state = SockState::InetBound { domain: d, sock_type: t, local_endpoint: IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), bp) };
-                          e.connecting = false; }
-                    }
-                    None => {
-                        if was == sid {
-                            udp_set_peer(sid, socket_handle, Some(remote_endpoint));
-                            tbl.socks[slot].state = SockState::InetConnected {
-                                socket_handle, remote_endpoint: Some(remote_endpoint), sid };
-                            share_state(&mut *tbls, pid, slot);
-                            return ok_reply();
-                        }
-                        // Moving between stacks: drop the old socket and fall
-                        // through to create one on the new stack.
-                        let mut old = stack_for(was);
-                        if let Some(ref mut s) = *old { s.remove_socket(socket_handle); }
-                        drop(old);
-                        // The old socket is gone: until a new one is made the socket is
-                        // bound but unmaterialized, so an ENOMEM below leaves no dead handle.
-                        { let e = &mut tbl.socks[slot]; let (d, t, bp) = (e.domain, e.sock_type, e.bound_port);
-                          e.state = SockState::InetBound { domain: d, sock_type: t, local_endpoint: IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), bp) };
-                          e.connecting = false; }
-                    }
-                }
-            }
-        }
-        let local_port = if tbl.socks[slot].bound_port != 0 {
-            tbl.socks[slot].bound_port
-        } else {
-            match ephemeral {
-                Some(p) => { tbl.socks[slot].bound_port = p; p }
-                None    => return err_reply(-98), // EADDRINUSE: range exhausted
-            }
-        };
-
-        // No plain return in here: the old socket may be gone already (above), and `share_state` below tells the other
-        // holders of the description, which would keep its handle.
-        let reply = 'r: {
-        let mut stack = stack_for(sid);
-        if let Some(ref mut s) = *stack {
-            if sock_type == SOCK_STREAM as u8 {
-                let Some(mut socket) = new_tcp_socket(&s.socket_set, shard::big_cap(sid)) else { break 'r err_reply(-12) };
-
-                // A caller-supplied address must never panic the kernel: an
-                // unroutable or malformed endpoint is EINVAL, not unwrap().
-                if socket.connect(s.interface.context(), remote_endpoint, local_port).is_err() {
-                    break 'r err_reply(-22);
-                }
-                // Options set before connect(); after it, because connect()
-                // resets the socket's timers. The keepalive timeout waits for
-                // the handshake (tcp_connect_status).
-                apply_tcp_opts(&mut socket, sock_opts(tbl.socks[slot].ofd), tbl.socks[slot].netns(), false);
-                if !s.socket_set.try_reserve_slot() { break 'r err_reply(-12); }
-                let handle = s.socket_set.add(socket);
-                tbl.socks[slot].state = SockState::InetConnected {
-                    socket_handle: handle, remote_endpoint: Some(remote_endpoint), sid };
-                tbl.socks[slot].connecting = true;
-                ok_reply()
-            } else {
-                // UDP connect: smoltcp hands this socket only its peer's
-                // datagrams from now on (`udp::Socket::set_peer`).
-                let Some(mut socket) = new_udp_socket() else { break 'r err_reply(-12) };
-                if socket.bind(local_port).is_err() { break 'r err_reply(-22); }
-                socket.set_peer(Some(remote_endpoint));
-                socket.set_reuseport(sock_opts(tbl.socks[slot].ofd).reuseport);
-                socket.set_owner(tbl.socks[slot].ofd);
-        { let so = sock_opts(tbl.socks[slot].ofd); socket.set_recverr(so.recv & RECV_ERR != 0 || so.recv6 & RECV6_ERR != 0); }
-                if !s.socket_set.try_reserve_slot() { break 'r err_reply(-12); }
-                let handle = s.socket_set.add(socket);
-                tbl.socks[slot].state = SockState::InetConnected {
-                    socket_handle: handle, remote_endpoint: Some(remote_endpoint), sid };
-                ok_reply()
-            }
-        } else {
-            err_reply(-100)
-        }
-        };
-        share_state(&mut *tbls, pid, slot);
-        // The SYN (or nothing, for UDP) leaves on the next daemon pass: kick
-        // it now. No broadcast: the pollers of the old state are woken by
-        // their keys (`with_state_wake`), a listener on the other end by its
-        // own (`listen::maintain`, in the pass that queues the connection),
-        // and this socket's by `readiness_moved` when the handshake moves it.
-        drop(tbls);
-        drivers::netdev::kick();
-        reply
+        connect_inet(pid, fd, slot, sdom, parsed)
     } else {
         // AF_UNIX Connect. The family in the address must be the socket's.
         let Some(me) = sock_entry(pid, fd) else { return err_reply(-9) };
@@ -6901,7 +6884,7 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
                     conns[conn_idx].pending_sid = sock_id;
                     conns[conn_idx].pending_ord = PENDING_ORD.fetch_add(1, Ordering::Relaxed);
                 }
-                _ => conns[conn_idx].in_use = false,
+                _ => conns[conn_idx].free(),
             }
             may
         };
@@ -6923,6 +6906,194 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
         sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::UNIX, sock_id as u32));
         ok_reply()
     }
+}
+
+/// The part of connect() for an inet socket, after the address was read: also called for the kernel's own sockets (`ksock`).
+fn connect_inet(pid: u32, fd: usize, slot: usize, sdom: usize, parsed: sa::SockAddr) -> Message {
+    let port = parsed.port;
+    let remote_ip = parsed.ip;
+    // A V6ONLY socket cannot reach a v4-mapped peer (Linux: ENETUNREACH).
+    if sdom == AF_INET6 && matches!(remote_ip, IpAddress::Ipv4(_)) {
+        if sock_entry(pid, fd).map_or(false, |e| sock_opts(e.ofd).v6only) { return err_reply(-101); }
+    }
+    let remote_endpoint = IpEndpoint::new(remote_ip, port);
+    let (remote_ip, remote_endpoint) = nft_output_dnat(pid, fd, slot, remote_ip, remote_endpoint);
+    // 127.0.0.0/8 is served by the loopback stack, everything else by the
+    // stack the route lookup picks (`iface::route_select`), or the one
+    // holding a bound local address. Decided once, here, and recorded in
+    // the socket state so every later send/recv/poll/close looks in the
+    // same socket set: an established flow stays on its interface.
+    let (bound_addr, dgram_ofd, ofd) = {
+        let tbls = SOCK_TABLES.read();
+        let e = tbls.of(pid)
+            .and_then(|t| t.socks.get(slot).filter(|e| e.in_use).cloned());
+        (e.clone().and_then(|e| match e.state {
+            SockState::InetBound { local_endpoint, .. } => Some(local_endpoint.addr),
+            _ => None,
+        }),
+         e.as_ref().filter(|e| is_inet(e.domain) && e.sock_type == SOCK_DGRAM as u8).map(|e| e.ofd),
+         e.map_or(0, |e| e.ofd))
+    };
+    if let Some(ofd) = dgram_ofd {
+        // A broadcast peer needs SO_BROADCAST (Linux ip4_datagram_connect).
+        if iface::is_broadcast(remote_ip) && !sock_opts(ofd).broadcast { return err_reply(-13); }
+        // A port connect(AF_UNSPEC) gave up is replaced first.
+        if let Err(e) = udp_rebind_port(pid, slot) { return err_reply(e); }
+    }
+    let cns = sock_netns(pid, slot);
+    // A link-local peer is reached through the interface its scope id names.
+    let scoped = if ip6::needs_scope(remote_ip) {
+        match bounddev::scope(cns, ofd, parsed.scope) { Ok(s) => Some(s), Err(e) => return err_reply(e) }
+    } else { None };
+    let to_dev = sock_opts(ofd).dev != 0;
+    let sid = if let Some(s) = scoped { s } else { match bound_addr.filter(|a| cns == 0 && !to_dev && !a.is_unspecified() && !is_loopback_addr(*a))
+        .and_then(iface::holder_of)
+    {
+        Some(sid) if !is_loopback_addr(remote_ip) => sid,
+        _ => match bounddev::route(cns, ofd, remote_ip) { Ok(sid) => sid, Err(e) => return err_reply(e) },
+    } };
+
+    // A TCP connect in netns 0 to a registered loopback listener is born in a loopback shard
+    // (`shard`, off while /proc/sys/net/core/loshard is 0). Before SOCK_TABLES: it takes stack locks.
+    let sid = if sid == LO && cns == 0 && shard::k() > 0 && sock_entry(pid, fd).map_or(false, |e| is_inet(e.domain) && e.sock_type == SOCK_STREAM as u8) {
+        shard::place(remote_endpoint).unwrap_or(sid)
+    } else { sid };
+
+    // TIME_WAIT snapshot before SOCK_TABLES — the leaf-lock rule again.
+    let mut resv = [0u16; MAX_TIME_WAIT];
+    let nresv = time_wait_snapshot(&mut resv);
+
+    let mut tbls = SOCK_TABLES.lock();
+    // Source port for a socket that never bound. Picked before this
+    // process's table is borrowed mutably, since it reads every table.
+    let ephemeral = alloc_ephemeral_port(&*tbls, &resv[..nresv]);
+    let tbl = match find_tbl(pid, &mut *tbls) {
+        Some(t) => t, None => return err_reply(-9),
+    };
+    if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return err_reply(-9); }
+
+    let sock_type = tbl.socks[slot].sock_type;
+    // A repeat connect() on a TCP socket: EALREADY while the first is
+    // still in flight, EISCONN after (Linux). Going on would add a second
+    // smoltcp socket and orphan the first.
+    if sock_type == SOCK_STREAM as u8 {
+        if let SockState::InetConnected { .. } = tbl.socks[slot].state {
+            return err_reply(if tbl.socks[slot].connecting { -114 } else { -106 });
+        }
+        // A listening one: EISCONN (inet_stream_connect), it keeps listening.
+        if let SockState::InetListening { .. } = tbl.socks[slot].state { return err_reply(-106); }
+    }
+    // A UDP socket that already sent or bound owns a smoltcp socket on
+    // its port: connect() only (re)sets the peer. Creating a second one,
+    // as the code below does for a fresh socket, would leak the first
+    // and fail to bind the port it still holds.
+    if sock_type == SOCK_DGRAM as u8 {
+        if let SockState::InetConnected { socket_handle, sid: was, .. } = tbl.socks[slot].state {
+            // A wildcard server (`udpany`) that connects talks to one
+            // peer from then on, which reaches it through one interface:
+            // it keeps its socket on that stack and the others go. Left
+            // as it was, the server kept receiving on every stack and a
+            // move of its primary left the mirror table naming a removed
+            // socket (a panic at the next recv or poll).
+            match udpany::collapse(tbl.socks[slot].ofd, sid) {
+                Some(Some(h)) => {
+                    udp_set_peer(sid, h, Some(remote_endpoint));
+                    tbl.socks[slot].state = SockState::InetConnected {
+                        socket_handle: h, remote_endpoint: Some(remote_endpoint), sid };
+                    share_state(&mut *tbls, pid, slot);
+                    return ok_reply();
+                }
+                // None of its sockets was on that stack, and all are
+                // gone now: one is made below.
+                Some(None) => {
+                    // The old socket is gone: until a new one is made the socket is
+                    // bound but unmaterialized, so an ENOMEM below leaves no dead handle.
+                    { let e = &mut tbl.socks[slot]; let (d, t, bp) = (e.domain, e.sock_type, e.bound_port);
+                      e.state = SockState::InetBound { domain: d, sock_type: t, local_endpoint: IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), bp) };
+                      e.connecting = false; }
+                }
+                None => {
+                    if was == sid {
+                        udp_set_peer(sid, socket_handle, Some(remote_endpoint));
+                        tbl.socks[slot].state = SockState::InetConnected {
+                            socket_handle, remote_endpoint: Some(remote_endpoint), sid };
+                        share_state(&mut *tbls, pid, slot);
+                        return ok_reply();
+                    }
+                    // Moving between stacks: drop the old socket and fall
+                    // through to create one on the new stack.
+                    let mut old = stack_for(was);
+                    if let Some(ref mut s) = *old { s.remove_socket(socket_handle); }
+                    drop(old);
+                    // The old socket is gone: until a new one is made the socket is
+                    // bound but unmaterialized, so an ENOMEM below leaves no dead handle.
+                    { let e = &mut tbl.socks[slot]; let (d, t, bp) = (e.domain, e.sock_type, e.bound_port);
+                      e.state = SockState::InetBound { domain: d, sock_type: t, local_endpoint: IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), bp) };
+                      e.connecting = false; }
+                }
+            }
+        }
+    }
+    let local_port = if tbl.socks[slot].bound_port != 0 {
+        tbl.socks[slot].bound_port
+    } else {
+        match ephemeral {
+            Some(p) => { tbl.socks[slot].bound_port = p; p }
+            None    => return err_reply(-98), // EADDRINUSE: range exhausted
+        }
+    };
+
+    // No plain return in here: the old socket may be gone already (above), and `share_state` below tells the other
+    // holders of the description, which would keep its handle.
+    let reply = 'r: {
+    let mut stack = stack_for(sid);
+    if let Some(ref mut s) = *stack {
+        if sock_type == SOCK_STREAM as u8 {
+            let Some(mut socket) = new_tcp_socket(&s.socket_set, shard::big_cap(sid), For::Caller) else { break 'r err_reply(-12) };
+
+            // A caller-supplied address must never panic the kernel: an
+            // unroutable or malformed endpoint is EINVAL, not unwrap().
+            if socket.connect(s.interface.context(), remote_endpoint, local_port).is_err() {
+                break 'r err_reply(-22);
+            }
+            // Options set before connect(); after it, because connect()
+            // resets the socket's timers. The keepalive timeout waits for
+            // the handshake (tcp_connect_status).
+            apply_tcp_opts(&mut socket, sock_opts(tbl.socks[slot].ofd), tbl.socks[slot].netns(), false);
+            if !s.socket_set.try_reserve_slot() { break 'r err_reply(-12); }
+            let handle = s.socket_set.add(socket);
+            tbl.socks[slot].state = SockState::InetConnected {
+                socket_handle: handle, remote_endpoint: Some(remote_endpoint), sid };
+            tbl.socks[slot].connecting = true;
+            ok_reply()
+        } else {
+            // UDP connect: smoltcp hands this socket only its peer's
+            // datagrams from now on (`udp::Socket::set_peer`).
+            let Some(mut socket) = new_udp_socket() else { break 'r err_reply(-12) };
+            if socket.bind(local_port).is_err() { break 'r err_reply(-22); }
+            socket.set_peer(Some(remote_endpoint));
+            socket.set_reuseport(sock_opts(tbl.socks[slot].ofd).reuseport);
+            socket.set_owner(tbl.socks[slot].ofd);
+    { let so = sock_opts(tbl.socks[slot].ofd); socket.set_recverr(so.recv & RECV_ERR != 0 || so.recv6 & RECV6_ERR != 0); }
+            if !s.socket_set.try_reserve_slot() { break 'r err_reply(-12); }
+            let handle = s.socket_set.add(socket);
+            tbl.socks[slot].state = SockState::InetConnected {
+                socket_handle: handle, remote_endpoint: Some(remote_endpoint), sid };
+            ok_reply()
+        }
+    } else {
+        err_reply(-100)
+    }
+    };
+    share_state(&mut *tbls, pid, slot);
+    // The SYN (or nothing, for UDP) leaves on the next daemon pass: kick
+    // it now. No broadcast: the pollers of the old state are woken by
+    // their keys (`with_state_wake`), a listener on the other end by its
+    // own (`listen::maintain`, in the pass that queues the connection),
+    // and this socket's by `readiness_moved` when the handshake moves it.
+    drop(tbls);
+    drivers::netdev::kick();
+    reply
 }
 
 /// Answers both handles in one value: the first in the low half, the second
@@ -6949,7 +7120,7 @@ fn handle_socketpair(pid: u32, domain: usize, sock_type: usize, protocol: usize)
     orphans.drop_all();
 
     // No descriptor for one of the ends: the connection goes too.
-    let free_conn = || UNIX_CONNS.lock()[conn_idx].in_use = false;
+    let free_conn = || UNIX_CONNS.lock()[conn_idx].free();
     let mut tbls = SOCK_TABLES.lock();
     let tbl = match get_or_create(pid, &mut *tbls) {
         Some(t) => t, None => { drop(tbls); free_conn(); return err_reply(-12) }
@@ -7286,6 +7457,16 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     if iface::is_broadcast(ep.addr) && !opts.broadcast { return err_reply(-13); }
                 }
             }
+            // Bound to an interface, the socket is on its stack (`bounddev`): it sends there or not at all.
+            let to_dev = opts.dev != 0;
+            if to_dev {
+                let ns = sock_netns(pid, slot);
+                match dest.map_or_else(|| bounddev::sid(ns, ofd).map(|s| s.unwrap_or(sid)), |ep| bounddev::route(ns, ofd, ep.addr)) {
+                    Ok(s) if s == sid => {}
+                    Ok(_) => return err_reply(-101), // being moved by another thread
+                    Err(e) => return err_reply(e),
+                }
+            }
             // IP_MULTICAST_IF's interface for multicast and limited broadcast.
             let mc_sid = if sock_type == SOCK_DGRAM as u8 { dest.and_then(|ep| mcast_if_sid(|| sock_netns(pid, slot), ofd, ep.addr)) } else { None };
             // A wildcard UDP server answers from the stack the destination
@@ -7300,7 +7481,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             // its address or carrier) moves to the stack the route lookup
             // picks now, keeping its port — unless it is bound to an address.
             // So does one sending multicast through another IP_MULTICAST_IF.
-            if sock_type == SOCK_DGRAM as u8 && mirrors.is_none() {
+            if sock_type == SOCK_DGRAM as u8 && mirrors.is_none() && !to_dev {
                 if let Some(ep) = dest {
                     let to = match mc_sid {
                         Some(m) => Some(m).filter(|&m| m != sid),
@@ -7459,10 +7640,10 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             // The ping socket lives on the stack its first destination routes
             // through, and stays there.
             if ip6::needs_scope(dest_ip) {
-                if let Err(e) = ip6::scope_sid(sock_netns(pid, slot), dscope) { return err_reply(e); }
+                if let Err(e) = bounddev::scope(sock_netns(pid, slot), ofd, dscope) { return err_reply(e); }
             }
-            let scoped = if ip6::needs_scope(dest_ip) { ip6::scope_sid(sock_netns(pid, slot), dscope).ok() } else { None };
-            let sid = match scoped.or_else(|| iface::route_select(sock_netns(pid, slot), dest_ip)) { Some(s) => s, None => return err_reply(if sock_netns(pid, slot) != 0 { -101 } else { no_route_err() }) };
+            let scoped = if ip6::needs_scope(dest_ip) { bounddev::scope(sock_netns(pid, slot), ofd, dscope).ok() } else { None };
+            let sid = match scoped.map_or_else(|| bounddev::route(sock_netns(pid, slot), ofd, dest_ip), Ok) { Ok(s) => s, Err(e) => return err_reply(e) };
             let mut stack = stack_for(sid);
             if stack.is_none() { return err_reply(-100); }
             let s = stack.as_mut().unwrap();
@@ -7528,8 +7709,10 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             // A raw ICMPv6 socket was bound on the default route's stack at socket(); a destination on another
             // stack (::1, a scoped link-local) moves it there.
             let (mut sid, mut socket_handle) = (sid, socket_handle);
+            let way = bounddev::route(sock_netns(pid, slot), ofd, dest_ip);
+            if let (true, Err(e)) = (sock_opts(ofd).dev != 0, way) { return err_reply(e); }
             if sock_is_raw {
-                if let Some(sid2) = iface::route_select(sock_netns(pid, slot), dest_ip) {
+                if let Ok(sid2) = way {
                     // The socket already has a mirror on that stack (`icmpany`): it becomes the primary.
                     let mut promoted = false;
                     if sid2 != sid {
@@ -7768,7 +7951,7 @@ fn unix_stream_write(conns: &mut sched::lockwatch::TrackedGuard<'static, alloc::
     let ring = if is_a { &mut c.ring_ab } else { &mut c.ring_ba };
     if len < UNIX_UNLOCKED_COPY_MIN { return ring.write(src as *const u8, len); }
     let sp = match ring.reserve_write(len) { Some(sp) => sp, None => return Ok(0) };
-    if sp.n == 0 { return Ok(0); }
+    if sp.n == 0 { return if sp.cap == 0 && len != 0 { Err(-12) } else { Ok(0) }; }
     let (done, fault) = conns.unlocked(|| sp.fill(&[(src, len)]));
     let c = &mut conns[conn_idx];
     let ring = if is_a { &mut c.ring_ab } else { &mut c.ring_ba };
@@ -8232,6 +8415,7 @@ fn lo_inline_finish_or_kick(p: Option<InlinePoll>) {
             None => { sched::prof::nadd(13, 1); sched::wake_poll_tagged(p.mask) },
         }
     }
+    if listen::short() { drivers::netdev::kick(); }
     if let Some(d) = p.delay {
         let due = sched::monotonic_ns() + d.total_micros() * 1000;
         if due < NETD_PLANNED_NS.load(Ordering::Acquire) || NETD_PLANNED_NS.load(Ordering::Acquire) == 0 { drivers::netdev::kick(); }
@@ -8778,7 +8962,7 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
         // Release the batch so the retry re-exports a fresh copy.
         drop(conns);
         fds_release(batch);
-        return err_reply(-11); // EAGAIN
+        return err_reply(if sp.cap == 0 { -12 } else { -11 }); // ENOMEM: an empty ring without a buffer; EAGAIN
     }
     let end = seq + total as u64;
     if is_a {
@@ -9977,14 +10161,13 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
                 if !sched::caps::ns_capable_in_of(pid, owner, sched::caps::CAP_NET_RAW)
                     && !sched::caps::ns_capable_in_of(pid, owner, 12 /* CAP_NET_ADMIN */) { return err_reply(-1); }
             }
-            // An empty name (or index 0) unbinds, which is how every socket is.
-            SO_BINDTODEVICE | SO_BINDTOIFINDEX => {
-                if optlen == 0 { return if optname == SO_BINDTODEVICE { ok_reply() } else { err_reply(-22) }; }
-                let first = if optname == SO_BINDTODEVICE { sched::uaccess::read_user::<u8>(optval_ptr).map(|b| b as u32) }
-                    else if optlen < 4 { return err_reply(-22) }
-                    else { sched::uaccess::read_user::<u32>(optval_ptr) };
-                match first { None => return err_reply(-14), Some(0) => return ok_reply(), Some(_) => {} }
+            SO_BINDTODEVICE if is_inet(e.domain) => return bounddev::set_name(pid, fd, &e, optval_ptr, optlen),
+            SO_BINDTOIFINDEX if is_inet(e.domain) => {
+                let Some(v) = sched::uaccess::read_user::<i32>(optval_ptr) else { return err_reply(-14) };
+                return bounddev::set_index(pid, fd, &e, v);
             }
+            // The other families have no interface to send over, or (AF_PACKET) choose it in bind().
+            SO_BINDTODEVICE | SO_BINDTOIFINDEX => return if optlen == 0 { ok_reply() } else { err_reply(-ENOPROTOOPT) },
             _ => {}
         }
     }
@@ -10556,7 +10739,16 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
             if slot < t.socks.len() && t.socks[slot].in_use { Some(t.socks[slot].clone()) } else { None }
         });
         let Some(e) = entry else { return err_reply(-9) };
+        if level == SOL_SOCKET as usize && optname == SO_BINDTODEVICE && is_inet(e.domain) {
+            return match bounddev::name(&e) {
+                Ok((_, 0)) => put_opt(optval_ptr, optlen_ptr, 0, &[]),
+                Ok(_) if cap < 16 => err_reply(-22), // Linux wants room for any name
+                Ok((n, len)) => put_opt(optval_ptr, optlen_ptr, cap, &n[..len]),
+                Err(x) => err_reply(x),
+            };
+        }
         let v: Option<u32> = match (level, optname) {
+            (l, SO_BINDTOIFINDEX) if l == SOL_SOCKET as usize && is_inet(e.domain) => Some(sock_opts(e.ofd).dev & !bounddev::GONE),
             (l, SO_TYPE) if l == SOL_SOCKET as usize => Some(e.sock_type as u32),
             (l, SO_DOMAIN) if l == SOL_SOCKET as usize => Some(e.domain as u32),
             // A ping socket (SOCK_DGRAM or SOCK_RAW) is IPPROTO_ICMP, not UDP.
@@ -11368,7 +11560,7 @@ fn close_entry(key: impl FnOnce() -> u32, sockfd: usize, why: Close) -> (Message
                         c.seq = c.seq.wrapping_add(1);
                     } else if c.refs_a == 0 {
                         orphans = c.take_fds();
-                        c.in_use = false;
+                        c.free();
                         c.seq = c.seq.wrapping_add(1);
                         died = true;
                     }

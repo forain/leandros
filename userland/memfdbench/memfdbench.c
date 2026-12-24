@@ -71,10 +71,13 @@ static double bench(int (*f)(void)) {
     return best;
 }
 int main(void) {
-    printf("memfdbench create+ftruncate+close:                  %.1f us/iter\n", bench(create_iter));
-    printf("memfdbench +mmap+munmap (no touch):                 %.1f us/iter\n", bench(map_iter));
-    printf("memfdbench +read-fault 256 pages:                   %.1f us/iter\n", bench(rfault_iter));
-    printf("memfdbench create+ftruncate+mmap+fault 1MiB: %.1f us/iter\n", bench(fault_iter));
-    printf("memfdbench wl_shm pattern 1MiB:               %.1f us/iter\n", bench(shm_iter));
+    double c = bench(create_iter), m = bench(map_iter), r = bench(rfault_iter), f = bench(fault_iter), w = bench(shm_iter);
+    printf("memfdbench create+ftruncate+close:                  %.1f us/iter\n", c);
+    printf("memfdbench +mmap+munmap (no touch):                 %.1f us/iter\n", m);
+    printf("memfdbench +read-fault 256 pages:                   %.1f us/iter\n", r);
+    printf("memfdbench create+ftruncate+mmap+fault 1MiB: %.1f us/iter\n", f);
+    printf("memfdbench wl_shm pattern 1MiB:               %.1f us/iter\n", w);
+    // The same in ns, for `fleet perf`.
+    printf("BENCH memfd_create=%.0f memfd_map=%.0f memfd_rfault=%.0f memfd_fault=%.0f memfd_shm=%.0f\n", c * 1000, m * 1000, r * 1000, f * 1000, w * 1000);
     return 0;
 }

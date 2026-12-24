@@ -99,6 +99,7 @@ mod nr {
 }
 
 const ENOENT: i64 = -2;
+const ENODEV: i64 = -19;
 const EBADF: i64 = -9;
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
@@ -162,9 +163,10 @@ unsafe fn sockets() {
     check(b"tcp_nodelay_fault\0", sc(nr::SETSOCKOPT, tcp, SOL_TCP, 1, 8, 4), EFAULT);
     check(b"ip_policy\0", set(tcp, SOL_IP, 17, b"", 168), ENOPROTOOPT);
     check(b"ipv6_policy\0", set(tcp6, SOL_IPV6, 35, b"", 168), ENOPROTOOPT);
+    // An interface with this name (the byte 1) does not exist.
+    check(b"so_bindtodevice\0", set(udp, SOL_SOCKET, 25, &[1, 0, 0, 0], 8), ENODEV);
     // Options with an effect that is not there.
     for (name, fd, level, opt, want) in [
-        (&b"so_bindtodevice\0"[..], udp, SOL_SOCKET, 25, ENOPROTOOPT),
         (&b"so_detach_filter\0"[..], udp, SOL_SOCKET, 27, ENOENT),
         (&b"so_peek_off\0"[..], tcp, SOL_SOCKET, 42, EOPNOTSUPP),
         (&b"so_attach_bpf\0"[..], udp, SOL_SOCKET, 50, ENOPROTOOPT),

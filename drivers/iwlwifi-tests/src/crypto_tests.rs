@@ -432,6 +432,23 @@ fn retransmitted_msg3_is_reacknowledged_without_reinstall() {
 }
 
 #[test]
+fn the_old_tkip_group_key_stays_valid_during_a_key_change() {
+    let key = |b: u8| TkipKey::from_gtk(&[b; TKIP_GTK_LEN]).unwrap();
+    let iv = |id: u8| [0, 0x20, 0, 0x20 | id << 6, 0, 0, 0, 0];
+    let mut k = TkipGroupKeys::default();
+    let tk = |k: &mut TkipGroupKeys, id| k.for_frame(&iv(id)).map(|r| r.key.tk[0]);
+    assert_eq!(tk(&mut k, 1), None);
+    k.install(1, key(0x11), None);
+    k.install(2, key(0x22), None);
+    assert_eq!((tk(&mut k, 1), tk(&mut k, 2)), (Some(0x11), Some(0x22)));
+    // The next change replaces the older of the two; other key ids have no key.
+    k.install(1, key(0x33), None);
+    assert_eq!((tk(&mut k, 1), tk(&mut k, 2)), (Some(0x33), Some(0x22)));
+    assert_eq!((tk(&mut k, 0), tk(&mut k, 3)), (None, None));
+    assert!(k.for_frame(&[0; 3]).is_none());
+}
+
+#[test]
 fn a_group_key_the_hardware_refused_is_installed_from_the_next_message() {
     let (mut sup, auth, _) = handshake_to_complete();
     let new = [0x33u8; 16];

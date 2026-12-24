@@ -58,9 +58,9 @@ pub(crate) fn connect(pid: u32, fd: usize, e: &SockEntry, addr_ptr: usize, addrl
     if e.domain as usize == AF_INET6 && matches!(ip, IpAddress::Ipv4(_)) { return err_reply(-101); }
     let ns = e.netns();
     let sid = if ip6::needs_scope(ip) {
-        match ip6::scope_sid(ns, a.scope) { Ok(s) => s, Err(x) => return err_reply(x) }
+        match bounddev::scope(ns, e.ofd, a.scope) { Ok(s) => s, Err(x) => return err_reply(x) }
     } else {
-        match iface::route_select(ns, ip) { Some(s) => s, None => return err_reply(if ns != 0 { -101 } else { no_route_err() }) }
+        match bounddev::route(ns, e.ofd, ip) { Ok(s) => s, Err(x) => return err_reply(x) }
     };
     if iface::is_broadcast(ip) && !sock_opts(e.ofd).broadcast { return err_reply(-13); }
     let src = {

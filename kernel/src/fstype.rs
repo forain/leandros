@@ -315,6 +315,7 @@ fn sync_before_shutdown(sv: &fscore::serve::Serve) -> bool {
 fn serve_finalize(m: &ServeMnt, range: Option<(u64, u64)>) -> bool {
     fscore::fast::detach(m.port);
     fscore::serve::unregister(m.port);
+    vfs_server::close_doors(m.port);
     if !sync_before_shutdown(&m.serve) { return false; }
     m.serve.shutdown();
     if let Some((lo, hi)) = range { mm::pagecache::drop_range(lo, hi); }
@@ -601,7 +602,7 @@ fn remote_flusher() -> ! {
             for sv in fscore::serve::all() {
                 if sv.info.features.has(fscore::FsFeatures::REMOTE) { let _ = sv.fs.sync_fs(false); }
             }
-            sched::oom::wb::served(1, round, before.saturating_sub(mm::pagecache::dirty_pages()));
+            sched::oom::wb::served(1, round, before.saturating_sub(mm::pagecache::dirty_pages()), false);
         }
         // Every 5 s; only dirty pages that were already dirty at the previous round (Linux writes pages older than
         // dirty_expire, not each one at once: a writeback-cache file's data waits for its close / fsync / this age).
@@ -639,7 +640,7 @@ fn local_flusher() -> ! {
             // Memory is short: write what is dirty now, before a process is ended for it.
             Some(round) => {
                 let n = masked(|| local_back().map(|sv| sv.flush_now(fscore::syncer::FLUSH_MAX_PAGES)).sum::<usize>());
-                sched::oom::wb::served(0, round, n);
+                sched::oom::wb::served(0, round, n, false);
             }
             None => masked(|| flush_local_back(&mut st, sched::monotonic_ns())),
         }
@@ -660,6 +661,12 @@ pub(crate) fn start_local_flusher() {
 fn live_serves() -> impl Iterator<Item = Arc<fscore::serve::Serve>> {
     fscore::room::gather(|| MOUNTS.lock(), |t| t.len(), |t, l| for m in t.iter() { l.push(m.serve.clone()); }).into_iter()
         .chain(fscore::detach::ports().filter_map(fscore::serve::get).filter(|sv| sv.info.name != "f2fs"))
+}
+
+/// sync(2) of the remote mounts that write back themselves (NFS): as on Linux it returns when the server has the data, or when the
+/// caller is killed. `syscall::sync_all` only starts them, because a suspend or a reboot must not wait for a server without a limit.
+pub fn sync_own() {
+    for sv in live_serves().filter(|sv| sv.info.features.has(fscore::FsFeatures::OWN_SYNC)) { let _ = sv.sync(); }
 }
 
 fn local_back() -> impl Iterator<Item = Arc<fscore::serve::Serve>> {

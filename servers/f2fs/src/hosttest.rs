@@ -38,9 +38,16 @@ fn kernel_like() {
 /// A RAM disk that can record what is written, block by block.
 /// Block that cannot be read (of any disk).
 static UNREADABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
-struct Disk { data: Lock<Vec<u8>>, log: Lock<Option<Vec<(usize, Vec<u8>)>>> }
+struct Disk { data: Lock<Vec<u8>>, log: Lock<Option<Vec<(usize, Vec<u8>)>>>, flushes: Lock<Vec<usize>>, writes_left: core::sync::atomic::AtomicUsize }
 impl Disk {
+    fn new(img: Vec<u8>) -> &'static Disk {
+        Box::leak(Box::new(Disk { data: Lock::new(img), log: Lock::new(None), flushes: Lock::new(Vec::new()), writes_left: core::sync::atomic::AtomicUsize::new(usize::MAX) }))
+    }
     fn image(&self) -> Vec<u8> { self.data.lock().unwrap().clone() }
+    /// Record from now on: the blocks written, and how many there were at each flush.
+    fn record(&self) { *self.log.lock().unwrap() = Some(Vec::new()); self.flushes.lock().unwrap().clear(); }
+    fn recorded(&self) -> (Vec<(usize, Vec<u8>)>, Vec<usize>) { (self.log.lock().unwrap().take().unwrap(), core::mem::take(&mut *self.flushes.lock().unwrap())) }
+    fn written(&self) -> usize { self.log.lock().unwrap().as_ref().map_or(0, |l| l.len()) }
 }
 impl BlockDevice for Disk {
     fn sector_size(&self) -> u32 { 4096 }
@@ -53,14 +60,27 @@ impl BlockDevice for Disk {
     }
     fn write_sectors(&self, lba: u64, b: &[u8]) -> core::result::Result<(), BlkErr> {
         let o = lba as usize * 4096;
+        use core::sync::atomic::Ordering::Relaxed;
+        // (`writes_left`: from then on every write fails)
+        if self.writes_left.fetch_update(Relaxed, Relaxed, |n| if n == usize::MAX { Some(n) } else { n.checked_sub(1) }).is_err() { return Err(BlkErr::Io); }
         self.data.lock().unwrap()[o..o + b.len()].copy_from_slice(b);
         if let Some(v) = &mut *self.log.lock().unwrap() { v.extend(b.chunks(4096).enumerate().map(|(i, c)| (o + i * 4096, c.to_vec()))); }
         Ok(())
     }
-    fn flush(&self) -> core::result::Result<(), BlkErr> { Ok(()) }
+    fn flush(&self) -> core::result::Result<(), BlkErr> {
+        if let Some(v) = &*self.log.lock().unwrap() { self.flushes.lock().unwrap().push(v.len()); }
+        Ok(())
+    }
+    /// What was discarded reads as something else, and like a write it may or may not be on the disk before the next flush.
+    fn discard(&self, lba: u64, n: u32) -> core::result::Result<(), BlkErr> { self.write_sectors(lba, &vec![0xDD; n as usize * 4096]) }
+    fn discard_limits(&self) -> Option<drivers::blockdev::DiscardLimits> { Some(drivers::blockdev::DiscardLimits { granularity: 1, alignment: 0, max: 1024 }) }
+    fn has_volatile_cache(&self) -> bool { true }
     fn removable(&self) -> bool { false }
     fn name_class(&self) -> &'static str { "vd" }
 }
+
+#[path = "lxcptest.rs"]
+mod lxcptest;
 
 fn repo() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..") }
 /// Files of this run; removed with the value (not in a forked child, which leaves by `_exit`).
@@ -91,8 +111,11 @@ impl Tmp {
 }
 
 fn mount_image(img: Vec<u8>) -> (&'static Disk, F2fsFs, u32) {
-    let d: &'static Disk = Box::leak(Box::new(Disk { data: Lock::new(img), log: Lock::new(None) }));
-    let port = crate::mount(drivers::blkdev::register(d).unwrap(), "/m", 0).expect("mount");
+    mount_opts(img, "")
+}
+fn mount_opts(img: Vec<u8>, opts: &str) -> (&'static Disk, F2fsFs, u32) {
+    let d = Disk::new(img);
+    let port = crate::mount_with_opts(drivers::blkdev::register(d).unwrap(), "/m", 0, false, opts).expect("mount");
     (d, F2fsFs::new(port, false), port)
 }
 /// `f` in a child process that has mounted `img`.
@@ -120,10 +143,14 @@ fn links(f: &F2fsFs, i: Ino) -> u32 { f.getattr(i).unwrap().nlink }
 fn on_the_host() {
     kernel_like();
     rename_exchange();
-    full_volume();
-    full_reservation();
+    for opts in ["", "lxcp"] {
+        full_volume(opts);
+        full_reservation(opts);
+    }
     torn_linux_checkpoint();
     compact_summaries();
+    linux_journals();
+    wrong_owners();
     volumes_do_not_wait();
     overlay_replaces_a_whiteout_in_one_step();
     linux_reserve_is_that_of_mkfs();
@@ -131,6 +158,7 @@ fn on_the_host() {
     without_extra_area();
     inline_sizes();
     for reserve in [false, true] { linux_room(reserve); }
+    lxcptest::run();
 }
 
 /// `user_block_count` of the newest finished checkpoint.
@@ -482,10 +510,10 @@ fn overlay_replaces_a_whiteout_in_one_step() {
 
 /// A write that finds no block answers ENOSPC, not 0, and leaves size and times alone; what fits is a short count first. Without
 /// the files as many blocks are free as before: a failed write loses none.
-fn full_volume() {
+fn full_volume(opts: &str) {
     const O_WRONLY: u32 = 1;
     let tmp = Tmp::new();
-    let (disk, f, _) = mount_image(tmp.mkfs());
+    let (disk, f, _) = mount_opts(tmp.mkfs(), opts);
     let r = f.root();
     let names = ["big", "small", "old", "rest"];
     let free = || { f.sync_fs(true).unwrap(); f.statfs().unwrap().bfree };
@@ -547,9 +575,9 @@ fn full_volume() {
 
 /// fallocate takes what statfs shows, and every block it reserved can be written: also when the free blocks between old inodes are
 /// no use to data, and new files take all the node blocks they can get in between.
-fn full_reservation() {
+fn full_reservation(opts: &str) {
     let tmp = Tmp::new();
-    let (disk, f, _) = mount_image(tmp.mkfs());
+    let (disk, f, _) = mount_opts(tmp.mkfs(), opts);
     let r = f.root();
     let big = mk(&f, r, "big", false);
     let h = f.open(big, 1, &cx()).unwrap().0;
@@ -593,7 +621,7 @@ fn torn_linux_checkpoint() {
     fn mounts(img: &[u8]) -> bool {
         match unsafe { fork() } {
             0 => {
-                let d: &'static Disk = Box::leak(Box::new(Disk { data: Lock::new(img.to_vec()), log: Lock::new(None) }));
+                let d = Disk::new(img.to_vec());
                 let r = std::panic::catch_unwind(|| crate::mount(drivers::blkdev::register(d).unwrap(), "/m", 0).is_some() as i32);
                 unsafe { _exit(r.unwrap_or(99)) }
             }
@@ -790,6 +818,288 @@ fn compact_summaries() {
             assert!(got[ssa(seg)..][..n] == ents(seg)[..n], "summary of segment {seg}, logs {logs:?}");
         }
     }
+}
+
+/// A checkpoint of Linux that is not from an unmount has its journals and summaries elsewhere in the pack than one that is, but on a
+/// volume mounted with `fastboot` in the same place. A pack that does not fit what it says is not used: read-only, with the one before.
+fn linux_journals() {
+    const B: usize = BLOCK_SIZE;
+    let tmp = Tmp::new();
+    let (disk, f, port) = mount_image(tmp.mkfs());
+    for n in ["one", "two"] {
+        let i = mk(&f, f.root(), n, false);
+        let h = f.open(i, 2, &cx()).unwrap().0;
+        assert_eq!(f.write_file(i, h, 0, n.repeat(3000).as_ptr(), 9000, &cx()).unwrap(), 9000);
+        f.release(i, h);
+        f.sync_fs(true).unwrap();
+    }
+    let nids = ["one", "two"].map(|n| lk(&f, f.root(), n).unwrap().0 as u32);
+    assert!(crate::unmount("/m", port));
+    let img = disk.image();
+    let sb = SbInfo::parse(&img[..B].try_into().unwrap()).unwrap();
+    let (p0, len) = (sb.cp_blkaddr as usize, (sb.seg_cnt_ckpt / 2 * sb.blocks_per_seg) as usize);
+    let ssa = |seg: u32| ((sb.main_blkaddr - sb.seg_cnt_ssa * sb.blocks_per_seg + seg) as usize) * B;
+    let (from, to) = if r64(&img, p0 * B) > r64(&img, (p0 + len) * B) { (p0, p0 + len) } else { (p0 + len, p0) };
+    let old: [u8; B] = img[from * B..][..B].try_into().unwrap();
+    let ver = r64(&old, CP_VER) + 1;
+    let nat = |nid: u32| sb.nat_addr(nid / NAT_ENTRY_PER_BLK as u32) as usize * B + nid as usize % NAT_ENTRY_PER_BLK * NAT_ENTRY_SIZE;
+    let logs: Vec<u32> = (0..6).map(|t| r32(&old, if t < 3 { CP_CUR_DATA_SEGNO + 4 * t } else { CP_CUR_NODE_SEGNO + 4 * (t - 3) })).collect();
+    // A pack as Linux writes it with these flags; the address of file "two" is in the NAT journal only, what the SIT has of the hot
+    // data log in the SIT journal only, and both tables have something older.
+    let pack = |flags: u32, change: &dyn Fn(&mut [u8; B], &mut Vec<u8>)| -> Vec<u8> {
+        let mut l = img.clone();
+        let mut c = old;
+        w64(&mut c, CP_VER, ver);
+        let mut sums: Vec<u8> = Vec::new();
+        for t in 0..if flags & (CP_UMOUNT_FLAG | cpflags::CP_FASTBOOT_FLAG) != 0 { 6 } else { 3 } { sums.extend_from_slice(&img[ssa(logs[t])..][..B]); }
+        for b in sums.chunks_mut(B) { b[SUM_JOFF..][..SUM_JSZ].fill(0); }
+        w16(&mut sums, SUM_JOFF, 1);
+        w32(&mut sums, SUM_JOFF + 2, nids[1]);
+        sums[SUM_JOFF + 6..][..NAT_ENTRY_SIZE].copy_from_slice(&img[nat(nids[1])..][..NAT_ENTRY_SIZE]);
+        l.copy_within(nat(nids[0])..nat(nids[0]) + NAT_ENTRY_SIZE, nat(nids[1]));
+        let sit = sb.sit_addr(logs[0] / SIT_PER_BLK as u32) as usize * B + logs[0] as usize % SIT_PER_BLK * SIT_ENTRY_SIZE;
+        w16(&mut sums, 2 * B + SUM_JOFF, 1);
+        w32(&mut sums, 2 * B + SUM_JOFF + 2, logs[0]);
+        sums[2 * B + SUM_JOFF + 6..][..SIT_ENTRY_SIZE].copy_from_slice(&img[sit..][..SIT_ENTRY_SIZE]);
+        l[sit..][..SIT_ENTRY_SIZE].fill(0);
+        // The NAT block of the two files and the SIT block of the log are in copy 1; copy 0 has what the checkpoint before needs.
+        let (na, sa) = (sb.nat_addr(nids[1] / NAT_ENTRY_PER_BLK as u32) as usize, sb.sit_addr(logs[0] / SIT_PER_BLK as u32) as usize);
+        let (nb, sit_bm) = (nids[1] as usize / NAT_ENTRY_PER_BLK, r32(&c, CP_SIT_BM_SIZE) as usize);
+        for (a, away, at, i) in [(na, sb.blocks_per_seg, CP_VER_BITMAP + sit_bm, nb),
+                                 (sa, sb.seg_cnt_sit / 2 * sb.blocks_per_seg, CP_VER_BITMAP, logs[0] as usize / SIT_PER_BLK)] {
+            l.copy_within(a * B..(a + 1) * B, (a + away as usize) * B);
+            l[a * B..][..B].copy_from_slice(&img[a * B..][..B]);
+            c[at + i / 8] |= 0x80 >> (i % 8);
+        }
+        // A new owner behind the place of the log is in the pack only.
+        sums[511 * SSA_ENTRY..][..SSA_ENTRY].copy_from_slice(&[7, 0, 0, 0, 0, 3, 0]);
+        let start = 1 + sb.cp_payload as usize;
+        w32(&mut c, CP_CKPT_FLAGS, flags | cpflags::CP_CRC_RECOVERY_FLAG);
+        w32(&mut c, CP_START_SUM, start as u32);
+        w32(&mut c, CP_PACK_TOTAL, (start + sums.len() / B + 1) as u32);
+        change(&mut c, &mut sums);
+        durable::cp_seal(&mut c);
+        l.copy_within((from + 1) * B..(from + start) * B, (to + 1) * B);
+        l[(to + start) * B..][..sums.len()].copy_from_slice(&sums);
+        for at in [to, to + start + sums.len() / B] { l[at * B..][..B].copy_from_slice(&c); }
+        l
+    };
+    let none = |_: &mut [u8; B], _: &mut Vec<u8>| ();
+    let out = tmp.0.join("journals");
+    // What a mount shows of file "two", and whether it is read-only. (0: another file's contents)
+    let look = |l: &[u8]| in_child(|| {
+        let (disk, f, port) = mount_image(l.to_vec());
+        let ro = lock_vol(port).unwrap().read_only as i32;
+        let got = lk(&f, f.root(), "two").map(|i| f.getattr(i).ok().filter(|a| a.size == 9000).map_or(Vec::new(), |_| read_all(&f, i)));
+        let right = got.is_some_and(|g| g == "two".repeat(3000).as_bytes()) as i32;
+        if ro == 0 { assert!(crate::unmount("/m", port)); }
+        std::fs::write(&out, disk.image()).unwrap();
+        2 * right + ro
+    });
+    // An unmount. A checkpoint after which the power went, with and without the node summaries: nothing tells that no fsync is lost
+    // there, so it is read-only, but it shows the newest state.
+    for (flags, want) in [(CP_UMOUNT_FLAG, 2), (CP_UMOUNT_FLAG | cpflags::CP_FASTBOOT_FLAG, 2), (cpflags::CP_FASTBOOT_FLAG, 3), (0, 3)] {
+        let l = pack(flags, &none);
+        assert_eq!(look(&l), want, "flags {flags:#x}");
+        if want == 2 {
+            let got = std::fs::read(&out).unwrap();
+            tmp.fsck(&got, "after journals of Linux");
+            assert_eq!(got[ssa(logs[0]) + 511 * SSA_ENTRY..][..SSA_ENTRY], [7, 0, 0, 0, 0, 3, 0], "an owner behind the log");
+        }
+    }
+    let up = CP_UMOUNT_FLAG;
+    let field = |at: usize, v: u32| move |c: &mut [u8; B], _: &mut Vec<u8>| w32(c, at, v);
+    // The checkpoint before has no journal of Linux: the volume as it was then.
+    let bad: [(&str, Vec<u8>); 10] = [
+        ("no node summaries in a pack with that flag", pack(up, &|c, s| { s.truncate(3 * B); let n = r32(c, CP_PACK_TOTAL) - 3; w32(c, CP_PACK_TOTAL, n); })),
+        ("compacted summaries behind the end", pack(up | CP_COMPACT_SUM, &field(CP_START_SUM, 9))),
+        ("compacted summaries in the commit block", pack(up | CP_COMPACT_SUM, &field(CP_START_SUM, 0))),
+        ("more entries in the NAT journal than fit", pack(up, &|_, s| w16(s, SUM_JOFF, 39))),
+        ("a node number that the table has not", pack(up, &|_, s| w32(s, SUM_JOFF + 2, u32::MAX))),
+        ("a short SIT bitmap", pack(up, &|c, _| { let n = r32(c, CP_SIT_BM_SIZE) / 2; w32(c, CP_SIT_BM_SIZE, n); })),
+        ("a short NAT bitmap", pack(up, &|c, _| { let n = r32(c, CP_NAT_BM_SIZE) / 2; w32(c, CP_NAT_BM_SIZE, n); })),
+        ("a log outside of the volume", pack(up, &field(CP_CUR_DATA_SEGNO + 4, sb.seg_cnt_main))),
+        ("a log behind its segment", pack(up, &|c, _| w16(c, CP_CUR_NODE_BLKOFF, 512))),
+        ("two logs in one segment", pack(up, &field(CP_CUR_DATA_SEGNO + 4, logs[4]))),
+    ];
+    for (what, l) in &bad {
+        let r = look(l);
+        assert_eq!(r & 1, 1, "{what}: writable");
+        assert!(std::fs::read(&out).unwrap() == *l, "{what}: written");
+    }
+    // A flag from the future, a resize that was cut, a SIT journal that is none: the files are right, but nothing is written.
+    for (what, l) in [("an unknown flag", pack(up | 0x8000, &none)), ("a resize", pack(up | 0x4000, &none)),
+                      ("a wrong SIT journal", pack(up, &|_, s| w16(s, 2 * B + SUM_JOFF, 7)))] {
+        assert_eq!(look(&l), 3, "{what}");
+        assert!(std::fs::read(&out).unwrap() == l, "{what}: written");
+    }
+
+    // Several logs of a volume that can only be read are in segment 0: mkfs.f2fs makes it so, and Linux takes it.
+    if let Some(v) = tmp.linux_mkfs("ro", 64) {
+        let sb = SbInfo::parse(&v[..B].try_into().unwrap()).unwrap();
+        let p = LinuxPack::of(&sb, &v[sb.cp_blkaddr as usize * B..][..B].try_into().unwrap());
+        assert!(p.is_ok_and(|p| (1..6).any(|t| p.logs[t].0 == p.logs[0].0)), "a volume of mkfs.f2fs -O ro");
+        // (The mount refuses it before that: it has no summary area.)
+    }
+
+    // Volumes that a real Linux left like that (scripts/f2fslx/fastboot.py).
+    let Ok(dir) = std::env::var("F2FS_LINUX_FASTBOOT") else { return };
+    for kind in ["normal", "compact"] {
+        let img = std::fs::read(format!("{dir}/{kind}.img")).unwrap();
+        let r = in_child(|| {
+            let (disk, f, port) = mount_image(img.clone());
+            assert!(!lock_vol(port).unwrap().read_only);
+            let d = lk(&f, f.root(), "d").unwrap();
+            for k in 1..=60 {
+                let (n, want) = (format!("f{k}"), if k % 3 == 0 { format!("changed {k}\n") } else { format!("file {k}\n") });
+                assert_eq!(lk(&f, d, &n).map(|i| String::from_utf8(read_all(&f, i)).unwrap()), Some(want), "{kind}: {n}");
+            }
+            assert!(read_all(&f, lk(&f, d, "after").unwrap()) == vec![b'x'; 12288], "{kind}: what fsync promised");
+            assert!(crate::unmount("/m", port));
+            std::fs::write(format!("{dir}/{kind}.out"), disk.image()).unwrap();
+            0
+        });
+        assert_eq!(r, 0, "{kind}");
+        tmp.fsck(&std::fs::read(format!("{dir}/{kind}.out")).unwrap(), kind);
+    }
+}
+
+/// Owner entries that an earlier import left wrong are put right once, and a commit block says so from then on.
+fn wrong_owners() {
+    const B: usize = BLOCK_SIZE;
+    let tmp = Tmp::new();
+    let (disk, f, port) = mount_image(tmp.mkfs());
+    let data: Vec<u8> = (0..9 << 20).map(|k: u32| (k / 4096 + k) as u8).collect();
+    // One file with two nodes of its own for addresses, and some small ones.
+    for (n, len) in core::iter::once((format!("big"), data.len())).chain((0..40).map(|k| (format!("s{k}"), 5000 + k))) {
+        let i = mk(&f, f.root(), &n, false);
+        let h = f.open(i, 2, &cx()).unwrap().0;
+        assert_eq!(f.write_file(i, h, 0, data.as_ptr(), len, &cx()).unwrap(), len);
+        f.release(i, h);
+    }
+    f.sync_fs(true).unwrap();
+    assert_eq!(ssafix::run(port), Some(0), "what this kernel writes is right (a new volume has no mark)");
+    assert!(crate::unmount("/m", port));
+    let img = disk.image();
+    let sb = SbInfo::parse(&img[..B].try_into().unwrap()).unwrap();
+    let (p0, len) = (sb.cp_blkaddr as usize, (sb.seg_cnt_ckpt / 2 * sb.blocks_per_seg) as usize);
+    let (new, old) = if r64(&img, p0 * B) > r64(&img, (p0 + len) * B) { (p0, p0 + len) } else { (p0 + len, p0) };
+    let ssa = |seg: u32| ((sb.main_blkaddr - sb.seg_cnt_ssa * sb.blocks_per_seg + seg) as usize) * B;
+    let owners = |img: &[u8]| -> Vec<u8> { (0..sb.seg_cnt_main).flat_map(|s| img[ssa(s)..][..512 * SSA_ENTRY].to_vec()).collect() };
+    // Its commit block changed, in the place `at`.
+    let commit = |img: &mut [u8], at: usize, f: &dyn Fn(&mut [u8; B])| {
+        let mut c: [u8; B] = img[new * B..][..B].try_into().unwrap();
+        f(&mut c);
+        durable::cp_seal(&mut c);
+        let total = r32(&c, CP_PACK_TOTAL) as usize;
+        img.copy_within(new * B..(new + total) * B, at * B);
+        for b in [at, at + total - 1] { img[b * B..][..B].copy_from_slice(&c); }
+    };
+    let known = |img: &[u8]| after_crash_on(img, |port| lock_vol(port).unwrap().ssa_ok as i32) == 1;
+    let unmark = |c: &mut [u8; B]| c[ssafix::CP_SSA_SIG..][..4].fill(0);
+    assert!(known(&img), "what this kernel wrote");
+    let mut l = img.clone();
+    commit(&mut l, new, &unmark);
+    assert!(!known(&l), "an older kernel");
+    let linux = |c: &mut [u8; B]| { let v = r64(c, CP_VER); w64(c, CP_VER, v + 1) };
+    let mut l = img.clone();
+    commit(&mut l, old, &linux);
+    assert!(known(&l), "Linux after this kernel");
+    let mut l = img.clone();
+    commit(&mut l, old, &|c| { unmark(c); linux(c) });
+    assert!(!known(&l), "Linux after an older kernel");
+    let mut l = img.clone();
+    commit(&mut l, old, &|c| { c[2048..3072].fill(0); linux(c) });
+    assert!(known(&l), "only ever Linux");
+
+    // Empty entries, other owners, another place in the owner, and another version, in every kind of segment.
+    let mut bad = img.clone();
+    commit(&mut bad, new, &unmark);
+    let mut broken = 0;
+    for s in 0..sb.seg_cnt_main {
+        for (k, e) in bad[ssa(s)..][..512 * SSA_ENTRY].chunks_mut(SSA_ENTRY).enumerate() {
+            let a = sb.main_blkaddr + s * sb.blocks_per_seg + k as u32;
+            let sit = sb.sit_addr(s / SIT_PER_BLK as u32) as usize * B + s as usize % SIT_PER_BLK * SIT_ENTRY_SIZE + SIT_VMAP_OFF;
+            if img[sit + k / 8] & sit_vbit(k) == 0 || a % 3 == 0 { continue; }
+            // (A node's version says nothing.)
+            if a % 4 == 3 && img[ssa(s) + SSA_FOOTER] != 0 { continue; }
+            match a % 4 { 0 => e.fill(0), 1 => e[..4].copy_from_slice(&77u32.to_le_bytes()), 2 => e[5] ^= 1, _ => e[4] ^= 1 }
+            broken += 1;
+        }
+    }
+    assert!(broken > 1000);
+    let out = tmp.0.join("owners");
+    let repair = |img: &[u8], ro: bool| {
+        let n = tmp.0.join("n");
+        assert_eq!(in_child(|| {
+            let (disk, f, port) = mount_image(img.to_vec());
+            if ro { assert_eq!(remount_by_port(port, true, None), 0); }
+            let n0 = ssafix::run(port);
+            std::fs::write(&n, format!("{n0:?}")).unwrap();
+            if !ro { assert!(read_all(&f, lk(&f, f.root(), "big").unwrap()) == data); }
+            assert!(crate::unmount("/m", port));
+            std::fs::write(&out, disk.image()).unwrap();
+            0
+        }), 0);
+        (std::fs::read_to_string(n).unwrap(), std::fs::read(&out).unwrap())
+    };
+    let (n, got) = repair(&bad, false);
+    assert_eq!(n, format!("Some({broken})"));
+    assert!(owners(&got) == owners(&img), "not every entry is right again");
+    assert!(known(&got));
+    tmp.fsck(&got, "after the repair");
+    let (n, again) = repair(&got, false);
+    assert!(n == "None" && owners(&again) == owners(&img), "{n}: only once");
+    let (n, ro) = repair(&bad, true);
+    assert!(n == "None" && owners(&ro) == owners(&bad), "{n}: read-only");
+
+    // The walk begins with a mount that may write, or when a read-only one gets to; not for a volume that has the mark.
+    let begun = |img: &[u8], ro: bool| in_child(|| {
+        let d: &'static Disk = Disk::new(img.to_vec());
+        let before = ssafix::STARTS.load(atomic::Ordering::Relaxed);
+        let n = || (ssafix::STARTS.load(atomic::Ordering::Relaxed) - before) as i32;
+        let port = crate::mount_with_opts(drivers::blkdev::register(d).unwrap(), "/m", 0, ro, "").expect("mount");
+        let first = n();
+        assert_eq!(remount_by_port(port, false, None), 0);
+        10 * first + n()
+    });
+    assert_eq!([begun(&bad, false), begun(&bad, true), begun(&img, false), begun(&img, true)], [11, 1, 0, 0]);
+
+    // The same with checkpoints in Linux's form: their mark says it, too, before the walk and after it, to every kind of mount.
+    for walk in [false, true] {
+        assert_eq!(in_child(|| {
+            let (disk, f, port) = mount_opts(bad.clone(), "lxcp");
+            assert!(lock_vol(port).unwrap().dur.lx.is_some());
+            mk(&f, f.root(), "new", false);
+            f.sync_fs(true).unwrap();
+            if walk { assert!(ssafix::run(port).unwrap() > 1000); }
+            mk(&f, f.root(), "newer", false);
+            f.sync_fs(true).unwrap();
+            std::fs::write(&out, disk.image()).unwrap();
+            0
+        }), 0);
+        let img = std::fs::read(&out).unwrap();
+        for opts in ["lxcp", "nolxcp"] {
+            assert_eq!(in_child(|| {
+                let (_, _, port) = mount_opts(img.clone(), opts);
+                assert_eq!(lock_vol(port).unwrap().ssa_ok, walk, "{opts}");
+                lock_vol(port).unwrap().ssa_ok = false;
+                assert_eq!(ssafix::run(port).unwrap() == 0, walk, "{opts}");
+                0
+            }), 0);
+        }
+    }
+
+    // A volume with such entries that a real Linux and an older kernel left.
+    let Ok(p) = std::env::var("F2FS_WRONG_OWNERS") else { return };
+    let img = std::fs::read(&p).unwrap();
+    assert_eq!(in_child(|| {
+        let (disk, _, port) = mount_image(img.clone());
+        println!("{p}: {:?}", ssafix::run(port));
+        assert!(crate::unmount("/m", port));
+        std::fs::write(format!("{p}.out"), disk.image()).unwrap();
+        0
+    }), 0);
 }
 
 /// Work on one volume goes on while another one's lock is held (this process cannot sleep: waiting for it would hang here).

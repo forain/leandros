@@ -28,6 +28,14 @@ pub(crate) fn route_in_ns(ns: u16, dst: [u8; 4]) -> Option<Sid> {
     select(st, &v, dst)
 }
 
+/// Does namespace `ns` have a route to `dst` over `sid`?
+pub(crate) fn route_via(ns: u16, dst: [u8; 4], sid: Sid) -> bool {
+    let n = NETNS.lock();
+    let Some(st) = n.get(&ns) else { return false };
+    let v = VIFS.lock();
+    select_via(st, &v, dst, Some(sid)).is_some()
+}
+
 /// The dynamic sids of `ns` (empty until something creates one).
 pub(crate) fn ns_sids_dyn(ns: u16) -> Vec<Sid> {
     let n = NETNS.lock();
@@ -224,23 +232,51 @@ pub(crate) fn daemon_pass() {
 }
 
 /// Free the given (netns, sid) vifs wherever they live: drop them from their
-/// namespace's sid list and routes, then the table slot, then the stack.
-pub(crate) fn free_vifs(list: &[(u16, Sid)]) {
-    if list.is_empty() { return; }
-    {
-        let mut n = NETNS.lock();
-        for &(ns, sid) in list {
-            if let Some(st) = n.get_mut(&ns) {
-                st.sids.retain(|&s| s != sid);
-                st.routes.retain(|r| r.oif != sid);
-            }
-        }
+/// Take link `sid` of `ns` out of its namespace: nobody finds it by name or index then. Only who gets true may free it
+/// ([`free_taken`]), so it is freed once.
+pub(crate) fn take(n: &mut BTreeMap<u16, NetNsState>, ns: u16, sid: Sid) -> bool {
+    let Some(st) = n.get_mut(&ns) else { return false };
+    let Some(i) = st.sids.iter().position(|&s| s == sid) else { return false };
+    st.sids.remove(i);
+    st.routes.retain(|r| r.oif != sid);
+    true
+}
+
+/// [`take`] the links of `kinds` on the interfaces `below`.
+pub(crate) fn take_above(below: &[Sid], kinds: impl Fn(VifKind) -> bool) -> Vec<(u16, Sid)> {
+    let mut n = NETNS.lock();
+    take_above_in(&mut n, &VIFS.lock(), below, kinds)
+}
+
+/// [`take_above`] for a caller that has the tables, because another thread could free `below`.
+pub(crate) fn take_above_in(n: &mut BTreeMap<u16, NetNsState>, v: &VifTable, below: &[Sid], kinds: impl Fn(VifKind) -> bool) -> Vec<(u16, Sid)> {
+    let mut up = Vec::new();
+    for (i, x) in v.iter().enumerate() {
+        let Some(x) = x.as_ref().filter(|x| x.kind.on_another() && kinds(x.kind) && below.contains(&x.peer)) else { continue };
+        if take(n, x.netns, i as Sid) { up.push((x.netns, i as Sid)); }
     }
+    up
+}
+
+/// Free link `sid`, if it still is number `ifindex` of `ns` and nobody else has taken it.
+pub(crate) fn free_vif(ns: u16, sid: Sid, ifindex: u32) {
+    let mine = {
+        let mut n = NETNS.lock();
+        let v = VIFS.lock();
+        v[sid as usize].as_ref().is_some_and(|x| x.netns == ns && x.ifindex == ifindex) && take(&mut n, ns, sid)
+    };
+    if mine { free_taken(&[(ns, sid)]); }
+}
+
+/// Free the (netns, sid) links that the caller has taken, and those on them: the stack, then the table slot.
+pub(crate) fn free_taken(list: &[(u16, Sid)]) {
+    if list.is_empty() { return; }
     // Nobody finds them by name or index now, so no VLAN can come to them any more: those there are go first.
     let mut on: Vec<Sid> = Vec::new();
     on.extend(list.iter().map(|x| x.1));
-    let up: Vec<(u16, Sid)> = above(&on).into_iter().filter(|u| !on.contains(&u.1)).collect();
-    free_vifs(&up);
+    free_taken(&take_above(&on, |_| true));
+    // Also one whose link another thread is freeing: its socket is on a stack that goes now.
+    for &sid in &on { crate::vxlan::forget_on(sid); }
     for &(_, sid) in list { crate::l2::forget(sid); }
     // No table lock is held: the stack locks are taken alone.
     for &(ns, sid) in list {
@@ -257,6 +293,8 @@ pub(crate) fn free_vifs(list: &[(u16, Sid)]) {
     {
         let mut v = VIFS.lock();
         for &(_, sid) in list { if let Some(x) = v[sid as usize].take() { gone.push((x.netns, x.name)); } }
+        // What still waits to be freed must not know them: a new link may get the slot.
+        for x in v.iter_mut().flatten() { if on.contains(&x.peer) { x.peer = NO_PEER; } }
         // A bridge may have lost its last port.
         crate::vifsel::sync_carriers(&mut v);
     }
@@ -308,8 +346,8 @@ fn reap(ns: u16) -> bool {
     {
         let mut v = VIFS.lock();
         for &sid in st.sids.iter() {
-            // A VLAN lets go of the interface below at once: its id there is free for a new one while this one's stack waits.
-            if let Some(x) = v[sid as usize].as_mut().filter(|x| matches!(x.kind, VifKind::Vlan(_))) { x.peer = NO_PEER; }
+            // A VLAN or the like lets go of the interface below at once: its id there is free for a new one while this one's stack waits.
+            if let Some(x) = v[sid as usize].as_mut().filter(|x| x.kind.on_another()) { x.peer = NO_PEER; }
             if let Some(x) = v[sid as usize].as_ref() {
                 if x.kind == VifKind::Veth && x.peer != NO_PEER {
                     if let Some(p) = v[x.peer as usize].as_ref() {
@@ -324,6 +362,7 @@ fn reap(ns: u16) -> bool {
         }
     }
     for name in names { forget_ifctl(ns, &name); }
+    for &sid in st.sids.iter() { crate::vxlan::forget(sid); }
     if let Some(l) = st.lo {
         if let Some(d) = crate::STACKS[l as usize].lock().as_mut().and_then(|s| s.loopback_dev.as_mut()) { d.set_ns(sched::ns::NETNS_DEAD); }
     }
@@ -332,12 +371,6 @@ fn reap(ns: u16) -> bool {
     // in DYING until their TCP traffic has drained (`finish_dying`).
     DYING.lock().push(Dying { sids: st.sids, peers, deadline: sched::ticks() + REAP_GRACE_TICKS, hard: sched::ticks() + REAP_HARD_TICKS, mark: usize::MAX });
     true
-}
-
-/// The VLANs on the interfaces `below`: they go with them (Linux vlan_device_event, NETDEV_UNREGISTER).
-pub(crate) fn above(below: &[Sid]) -> Vec<(u16, Sid)> {
-    VIFS.lock().iter().enumerate().filter_map(|(i, x)| x.as_ref().filter(|x| matches!(x.kind, VifKind::Vlan(_)) && below.contains(&x.peer))
-        .map(|x| (x.netns, i as Sid))).collect()
 }
 
 /// A dead namespace whose stacks are not freed yet.
@@ -456,17 +489,28 @@ fn finish_dying(force: bool) {
         out
     };
     for x in ready {
-        free_vifs(&x.peers);
+        // The other ends, unless they were deleted meanwhile: a slot may have a new link by now, and only an old one's peer
+        // is one of ours.
+        let peers: Vec<(u16, Sid)> = {
+            let mut n = NETNS.lock();
+            let v = VIFS.lock();
+            x.peers.iter().filter_map(|&(_, p)| {
+                let e = v[p as usize].as_ref().filter(|e| e.kind == VifKind::Veth && x.sids.contains(&e.peer))?;
+                take(&mut n, e.netns, p).then_some((e.netns, p))
+            }).collect()
+        };
+        free_taken(&peers);
         // VLANs on them, in this namespace or another.
-        let up: Vec<(u16, Sid)> = above(&x.sids).into_iter().filter(|u| !x.sids.contains(&u.1)).collect();
-        free_vifs(&up);
+        free_taken(&take_above(&x.sids, |_| true));
         for &sid in x.sids.iter() { crate::l2::forget(sid); }
         // No stack lock is held here (VIFS/NETNS are released).
         for &sid in x.sids.iter() { crate::bump_stack_gen(); *crate::STACKS[sid as usize].lock() = None; crate::bump_stack_gen(); }
         for &sid in x.sids.iter() { crate::mcast::forget_sid(sid, false); }
-        // Release the sids only now (see free_vifs): a reused sid must not lose its new stack.
+        // Release the sids only now (see free_taken): a reused sid must not lose its new stack.
         let gone: Vec<Option<Vif>> = {
             let mut v = VIFS.lock();
+            // As in free_taken: what waits with another dead namespace must not know them.
+            for y in v.iter_mut().flatten() { if x.sids.contains(&y.peer) { y.peer = NO_PEER; } }
             x.sids.iter().map(|&sid| v[sid as usize].take()).collect()
         };
         drop(gone); // with the table unlocked

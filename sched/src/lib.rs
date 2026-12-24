@@ -1041,6 +1041,15 @@ pub fn alloc_kstack() -> Option<usize> {
     Some(va)
 }
 
+/// [`alloc_kstack`] for a thread that a program makes: it counts for the memory limit of its cgroup, which may first have to make
+/// room. Call without a lock.
+pub fn alloc_user_kstack() -> Option<usize> {
+    let by = oom::kernel_charge(mm::memcg::STACK, KERNEL_STACK_SIZE / mm::buddy::PAGE_SIZE)?;
+    let base = alloc_kstack()?;
+    mm::kstack::set_payer(base, by);
+    Some(base)
+}
+
 /// Release a stack from [`alloc_kstack`].
 pub fn free_kstack(base_virt: usize) {
     if base_virt == 0 { return; }
@@ -5335,7 +5344,10 @@ pub struct PollTag {
     /// The instance (the kernel's `EpollInstance::id`) when this answer is a nested epoll instance's (its `bits`
     /// then OR its interests' bits, keyless): the park collector expands it
     /// into the inner interests' own tags instead (see the kernel's
-    /// `epoll_collect`). 0 = not an epoll fd.
+    /// `epoll_collect`). 0 = not an epoll fd. `keys[0]` is then, with `n` 0,
+    /// no key but a number made of the tags of its interests: a source whose
+    /// key changes without an epoll_ctl (connect() of a socket) changes the
+    /// answer, although its bits may be in `bits` already.
     pub nested: u64,
     /// The object's readiness is never published by a keyed wake
     /// (`wake_poll_key`): only bit-only wakes (`wake_poll_tagged`, the

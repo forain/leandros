@@ -77,13 +77,16 @@ fn prefix_match(a: &[u8; 16], p: &[u8; 16], len: u8) -> bool {
 /// prefix (ties to the lower metric), else the lowest-metric default router,
 /// on stacks with carrier. `None` is ENETUNREACH.
 pub(crate) fn route(dst: Ipv6Address) -> Option<Sid> {
-    best(&dst.0).filter(|b| b.2 >= 2).map(|b| (b.2 - 1) as Sid)
+    best(&dst.0, None).filter(|b| b.2 >= 2).map(|b| (b.2 - 1) as Sid)
 }
+
+/// Is there a route to `dst` over NIC stack `sid`, whatever the others have?
+pub(crate) fn route_via(dst: Ipv6Address, sid: Sid) -> bool { best(&dst.0, Some(sid)).is_some() }
 
 /// Longest-prefix match over the on-link prefixes, the static routes and the
 /// default routers of the NICs with carrier: `(prefix length, metric, oif, gateway)`.
-fn best(dst: &[u8; 16]) -> Option<(u8, u32, u32, Option<[u8; 16]>)> {
-    let up = |sid: Sid| sid >= 1 && sid < FIRST_DYN && iface::rt(sid - 1).carrier;
+fn best(dst: &[u8; 16], only: Option<Sid>) -> Option<(u8, u32, u32, Option<[u8; 16]>)> {
+    let up = |sid: Sid| sid >= 1 && sid < FIRST_DYN && iface::rt(sid - 1).carrier && only.map_or(true, |o| o == sid);
     let mut best: Option<(u8, u32, u32, Option<[u8; 16]>)> = None;
     let mut take = |len: u8, m: u32, oif: u32, gw: Option<[u8; 16]>| {
         if best.map_or(true, |(bl, bm, _, _)| len > bl || (len == bl && m < bm)) { best = Some((len, m, oif, gw)); }
@@ -782,7 +785,7 @@ pub(crate) fn lookup6(dst: [u8; 16]) -> Option<(u32, Option<[u8; 16]>)> {
     if is_link_local(&dst) {
         return netdev::iter().find(|n| ll_of(n.id).is_some()).map(|n| (n.id as u32 + 2, None));
     }
-    best(&dst).map(|b| (b.2, b.3))
+    best(&dst, None).map(|b| (b.2, b.3))
 }
 
 fn nic_name(id: usize) -> alloc::string::String { netdev::get(id).map(|n| alloc::string::String::from(n.name())).unwrap_or_default() }
@@ -853,7 +856,7 @@ pub(crate) fn apply(ns: u16, op: RtOp) -> i32 {
         RtOp::AddRoute6 { dst, plen, gw, oif, metric, excl, replace } => {
             let mut oif = oif;
             if oif == 0 {
-                match gw.and_then(|g| best(&g)) { Some(b) => oif = b.2, None => return 22 }
+                match gw.and_then(|g| best(&g, None)) { Some(b) => oif = b.2, None => return 22 }
             }
             if oif != 1 && nic_of(oif).is_none() { return 19; }
             {

@@ -31,6 +31,13 @@ mod tests {
     use super::regs::*;
 
     #[test]
+    fn the_self_test_goes_on_only_after_a_reset() {
+        use super::sizing::test_goes_on;
+        assert!(test_goes_on(0, false) && test_goes_on(1, true));
+        assert!(!test_goes_on(1, false));
+    }
+
+    #[test]
     fn frame_memory_is_counted_in_blocks_and_limited() {
         use super::sizing::{block_bytes, frame_limit, sand_frame_bytes, GUARD_MIN};
         assert_eq!(block_bytes(sand_frame_bytes(1920, 1080)), 4 << 20);

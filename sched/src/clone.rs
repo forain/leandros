@@ -337,7 +337,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         let child_pid = match opts.set_tid { Some(p) => p, None => match super::try_alloc_pid() { Some(p) => p, None => return -11 } };
 
         // ── Step 1: allocate child kernel stack ───────────────────────────────
-        let stack_base_virt = match super::alloc_kstack() {
+        let stack_base_virt = match super::alloc_user_kstack() {
             Some(a) => a,
             None    => return -12, // ENOMEM
         };
@@ -961,7 +961,7 @@ pub fn clone_thread(
         let child_pid = match set_tid { Some(p) => p, None => match super::try_alloc_pid() { Some(p) => p, None => return -11 } };
 
         // ── Allocate child kernel stack ───────────────────────────────────────
-        let stack_base_virt = match super::alloc_kstack() {
+        let stack_base_virt = match super::alloc_user_kstack() {
             Some(a) => a,
             None    => return -12, 
         };

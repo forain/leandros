@@ -116,7 +116,7 @@ impl fscore::synth::DirProvider for PidProv {
     // A pid that is free now, or free in this pid namespace only, may be somebody the next moment.
     fn per_caller(&self) -> bool { true }
     fn alive(&self, name: &[u8]) -> Option<bool> {
-        if name == b"task" || name == b"net" || !vfs_server::PROC_PID_SYNTH_FILES.iter().any(|f| *f == name) { return None; }
+        if name == b"task" || name == b"net" || vfs_server::proc_pid_synth(name).is_none() { return None; }
         Some(vfs_server::proc_family_live(&self.vname, self.tname.as_deref()))
     }
     fn lookup(&self, name: &[u8]) -> Option<Spec> {
@@ -130,7 +130,7 @@ impl fscore::synth::DirProvider for PidProv {
             let (u, g) = vfs_server::proc_tid_owner(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref())?);
             return Some(Spec::dir_with(Arc::new(NetProv { vname: self.vname.clone(), tname: self.tname.clone() })).with_mode(0o555).owned(u, g));
         }
-        let file: &'static [u8] = *vfs_server::PROC_PID_SYNTH_FILES.iter().find(|f| **f == name)?;
+        let file = vfs_server::proc_pid_synth(name)?;
         let tn = self.tname.as_deref();
         // One task resolution serves the liveness check and the owner; names are captured inline (no per-open String clones).
         let tid = vfs_server::proc_family_tid(&self.vname, tn)?;
@@ -156,6 +156,10 @@ impl fscore::synth::DirProvider for PidProv {
                 _ => Ok(0),
             });
             return Some(Spec::seq(next).gated(gate).with_mode(if file == b"environ" { 0o400 } else { 0o444 }).owned(ou, og).mute(EINVAL));
+        }
+        if file == b"cmdline" {
+            let next: SeqNext = Arc::new(move |c: &mut SeqCur, o: &mut Vec<u8>, _cx: &fscore::types::Cx, _tok: u64| vfs_server::proc_cmdline_next(v.s(), t.as_ref().map(Nm::s), c, o).map_err(errno));
+            return Some(Spec::seq(next).with_mode(0o444).owned(ou, og).mute(EINVAL));
         }
         let show: ShowCx = Arc::new(move |o: &mut Vec<u8>, cx: &fscore::types::Cx| { vfs_server::proc_pid_show(file, v.s(), t.as_ref().map(Nm::s), cx.pid, o); });
         if vfs_server::PROC_PID_SET_FILES.contains(&file) {
@@ -197,7 +201,7 @@ impl fscore::synth::DirProvider for PidProv {
     fn listing_key(&self) -> Option<u64> { Some(sched::task_gen() << 20) }
     fn fresh(&self, name: &[u8], _tok: u64, uid: u32, gid: u32) -> Option<bool> {
         // A synthesized file: still the same task and the owner a fresh lookup would give (the dump owner changes with setuid / exec).
-        if let Some(_) = vfs_server::PROC_PID_SYNTH_FILES.iter().find(|f| **f == name) {
+        if vfs_server::proc_pid_synth(name).is_some() {
             return Some(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref()).map_or(false, |t| sched::cred::proc_fresh(t, 0, uid, gid)));
         }
         if name == b"net" { return Some(vfs_server::proc_family_fresh(&self.vname, self.tname.as_deref(), 0, uid, gid)); }

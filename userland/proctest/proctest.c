@@ -44,6 +44,7 @@
  *   proc_write_files     the files of /proc that take a write: value, right, fstatfs
  *   kernel_log           /dev/kmsg records, /proc/kmsg, syslog(2)       [root]
  *   dmesg_restrict       who may read the log at 0 and at 1             [root]
+ *   cmdline_after_exec   an open /proc/<pid>/cmdline shows the arguments of the image that runs now
  *   exe_name             /proc/<pid>/exe after a rename, a removal and through a bind mount
  *   zombie_name          an ended process keeps its name until it is waited for
  *   login_session        /proc/<pid>/loginuid and sessionid: set once per login,
@@ -121,6 +122,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/sysmacros.h>
 #include <sys/mount.h>
 #include <sys/statfs.h>
@@ -3889,6 +3891,37 @@ static pid_t en_run(const char *path) {
     if (c > 0 && r) { waitpid(c, NULL, 0); return -1; }
     return c;
 }
+/* An open cmdline is of the image the process runs at the read, also after an exec. LeandrOS: with procfs.cmdline=1, else the open keeps the text. */
+static void cmdline_after_exec(void) {
+    const char *n = "cmdline_after_exec";
+    char b[4096], p[64];
+    int d = open("/proc/cmdline", O_RDONLY), go[2], up[2];
+    ssize_t k = d >= 0 ? read(d, b, sizeof b - 1) : 0;
+    if (d >= 0) close(d);
+    b[k > 0 ? k : 0] = 0;
+    struct utsname u;
+    if (uname(&u) == 0 && strstr(u.release, "leandros") && !strstr(b, "procfs.cmdline=1")) { skip(n, "needs procfs.cmdline=1"); return; }
+    if (pipe2(go, O_CLOEXEC) || pipe2(up, O_CLOEXEC)) { fail(n, "pipe2: %s", strerror(errno)); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        close(up[0]); close(go[1]);
+        if (read(go[0], p, 1) != 1) _exit(3);
+        execl("/proc/self/exe", "cmdline-new-image", "--sleep", (char *)0);
+        _exit(4);
+    }
+    close(go[0]); close(up[1]);
+    snprintf(p, sizeof p, "/proc/%d/cmdline", (int)c);
+    d = open(p, O_RDONLY);
+    int w = write(go[1], "x", 1) == 1;
+    k = read(up[0], p, 1);          /* the end of the pipe: the exec closed the child's end */
+    k = d >= 0 ? pread(d, b, sizeof b, 0) : -1;
+    static const char want[] = "cmdline-new-image\0--sleep";
+    if (c < 0 || !w || k != (ssize_t)sizeof want || memcmp(b, want, sizeof want)) fail(n, "read %zd: '%.40s'", k, k > 0 ? b : "");
+    else pass(n);
+    if (d >= 0) close(d);
+    close(go[1]); close(up[0]);
+    if (c > 0) { kill(c, SIGKILL); waitpid(c, NULL, 0); }
+}
 static void exe_name(const char *dir) {
     const char *n = "exe_name";
     char d[128], d2[140], a[160], b[160], want[200], got[4200], comm[32], p[64];
@@ -4218,6 +4251,7 @@ int main(int argc, char **argv) {
 
     task_dir();
     task_links();
+    cmdline_after_exec();
     dead_pid();
     pid_miss_then_live();
     zombie();

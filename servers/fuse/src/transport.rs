@@ -32,6 +32,8 @@ pub struct Wait {
     /// Once the server has read it (RENAME: the kernel's mounts go along), the end of the process doesn't end the wait for its
     /// answer either, for 10 s. EINTR before that: the server never sees it.
     pub sent: bool,
+    /// The caller is inside `exit()`: the answer is awaited for 10 s, whether the server has read the request or not.
+    pub exit: bool,
 }
 
 /// A request that failed with `err` (`-errno`). `left`: the caller went away, but the server has the request and works on it;
@@ -53,6 +55,8 @@ pub trait FuseTransport: Send + Sync {
     fn reply_notify(&self, _unique: u64, _nodeid: u64, _parts: &[&[u8]]) {}
     fn init(&self) -> InitInfo;
     fn dead(&self) -> bool;
+    /// The caller is inside `exit()` and has waited since `start` for written pages: is that long enough?
+    fn exit_waited(&self, _start: u64) -> bool { true }
     /// End the connection now (umount with MNT_FORCE): every waiting call and every later one fails, the daemon reads ENODEV.
     fn abort(&self) {}
     /// The mount is going away: DESTROY (bounded wait) and release the connection.
@@ -71,6 +75,11 @@ impl FuseTransport for DevTransport {
     fn init(&self) -> InitInfo {
         let mut g = crate::CONNS.lock();
         crate::conn_g(&mut g, self.ci, Some(self.open_id)).map_or(InitInfo::default(), |c| c.init)
+    }
+    fn exit_waited(&self, start: u64) -> bool {
+        let killed = crate::kenv::in_exit().unwrap_or(true);
+        let mut g = crate::CONNS.lock();
+        crate::conn_g(&mut g, self.ci, Some(self.open_id)).map_or(true, |c| c.dead || c.waited(start, crate::page_grace(killed), killed))
     }
     fn abort(&self) { crate::abort_g(self.ci, self.open_id) }
     #[cfg(feature = "module")]

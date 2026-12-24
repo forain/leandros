@@ -3,7 +3,7 @@
 
 use crate::nfeval::{Ifc, Pkt, CT_EST, CT_NEW, CT_REL, CT_UNTRACKED, H_FWD, H_IN, H_OUT, H_POST, H_PRE};
 use crate::nfhook::Gate;
-use crate::nfnl::{forget, forward, handle};
+use crate::nfnl::{forget, forward};
 use crate::nfnl_tests::*;
 use crate::nftrack_tests::{icmp, ip, l4, other, state, tcp, udp, ACK, SYN};
 

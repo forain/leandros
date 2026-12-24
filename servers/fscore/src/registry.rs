@@ -165,6 +165,8 @@ struct Writer {
     next_mnt: u32,
     /// Bit n = anonymous minor n in use.
     anon: Vec<u64>,
+    /// Bit n = its owner gave minor n back while a mount or door still has it: free once the last of those is gone.
+    left: Vec<u64>,
 }
 
 const RD_CPUS: usize = 64;
@@ -219,7 +221,7 @@ impl Registry {
             epoch: AtomicUsize::new(0),
             readers: [const { [const { Cnt(AtomicUsize::new(0)) }; RD_CPUS] }; 2],
             retired: Mutex::new(Vec::new()),
-            w: Mutex::new(Writer { ids: Ids::new(), next_mnt: MNT_ID_FIRST, anon: Vec::new() }),
+            w: Mutex::new(Writer { ids: Ids::new(), next_mnt: MNT_ID_FIRST, anon: Vec::new(), left: Vec::new() }),
         }
     }
 
@@ -263,6 +265,10 @@ impl Registry {
     }
     pub fn by_port(&self, port: u32) -> Option<Route> {
         self.read(|s| s.find(|m| m.port == port && port != 0 && !m.door).map(|m| m.route()))
+    }
+    /// The device number of the mount served on `port`, also when only a door is left of it (it was unmounted lazily).
+    pub fn dev_of_port(&self, port: u32) -> Option<u64> {
+        self.read(|s| s.find(|m| m.port == port && port != 0).map(|m| m.dev))
     }
     pub fn by_dev(&self, dev: u64) -> Option<Route> {
         self.read(|s| s.find(|m| m.dev == dev && m.claim.is_none() && !m.door).map(|m| m.route()))
@@ -379,22 +385,31 @@ impl Registry {
         let mut n = ANON_FIRST as usize;
         loop {
             let (i, b) = (n / 64, n % 64);
-            if i >= w.anon.len() { w.anon.resize(i + 1, 0); }
+            if i >= w.anon.len() { w.anon.resize(i + 1, 0); w.left.resize(i + 1, 0); }
             if w.anon[i] & (1 << b) == 0 { w.anon[i] |= 1 << b; return makedev(0, n as u32); }
             n += 1;
         }
     }
-    fn anon_release(w: &mut Writer, dev: u64) {
+    /// The owner of `dev` gives it back; `used`: a mount or door in the table has it still.
+    fn anon_release(w: &mut Writer, dev: u64, used: bool) {
+        let Some((i, bit)) = Self::anon_bit(dev) else { return };
+        if used { if let Some(x) = w.left.get_mut(i) { *x |= bit; } return; }
+        for v in [&mut w.anon, &mut w.left] { if let Some(x) = v.get_mut(i) { *x &= !bit; } }
+    }
+    fn anon_bit(dev: u64) -> Option<(usize, u64)> {
         let (maj, min) = dev_major_minor(dev);
-        if maj != 0 || min < ANON_FIRST { return; }
-        let (i, b) = (min as usize / 64, min as usize % 64);
-        if let Some(x) = w.anon.get_mut(i) { *x &= !(1 << b); }
+        (maj == 0 && min >= ANON_FIRST).then_some((min as usize / 64, 1 << (min % 64)))
     }
 
     /// Allocate an anonymous `0:N` device number outside any mount (superblocks that live in
     /// the mount-namespace layer); give it back with [`Registry::anon_free`].
     pub fn anon_dev(&self) -> u64 { Self::anon_alloc(&mut self.w.lock()) }
-    pub fn anon_free(&self, dev: u64) { Self::anon_release(&mut self.w.lock(), dev) }
+    /// It is handed out again when no mount or door in the table has it either (a lazily unmounted mount keeps its number).
+    pub fn anon_free(&self, dev: u64) {
+        let mut w = self.w.lock();
+        let used = self.read(|s| s.iter().any(|m| m.dev == dev));
+        Self::anon_release(&mut w, dev, used)
+    }
 
     /// Fresh mount id (monotonic, never reused).
     pub fn alloc_mnt_id(&self) -> u32 { let mut w = self.w.lock(); let i = w.next_mnt; w.next_mnt += 1; i }
@@ -435,8 +450,8 @@ impl Registry {
     }
 
     /// A further way into the mount served on `port`: paths below `prefix` lead to it too, with its numbers. What is mounted over or
-    /// below the mount's own prefix does not show there, nor the other way round. [`Registry::remove`] takes it away; it has to go
-    /// before the mount does.
+    /// below the mount's own prefix does not show there, nor the other way round. [`Registry::remove`] takes it away. One that is left
+    /// when the mount itself goes still leads to the server: the way to the files of a lazily unmounted one.
     pub fn add_door(&self, prefix: &[u8], port: u32) -> bool {
         loop {
             let Some(old) = self.read(|s| s.iter().find(|m| m.port == port && port != 0 && !m.door).cloned()) else { return false };
@@ -462,10 +477,10 @@ impl Registry {
     /// Drop the mount at `prefix` served on `port`, returning its anonymous minor to the pool.
     pub fn remove(&self, prefix: &[u8], port: u32) -> bool {
         let (mut w, cur, mut new) = self.begin(0);
-        let Some(i) = cur.iter().position(|m| m.prefix == prefix && m.port == port) else { return false };
-        for (k, m) in cur.iter().enumerate() {
-            if k != i { new.put(m.clone()); } else if m.anon { Self::anon_release(&mut w, m.dev); }
-        }
+        let Some((i, gone)) = cur.iter().enumerate().find(|(_, m)| m.prefix == prefix && m.port == port) else { return false };
+        for (k, m) in cur.iter().enumerate() { if k != i { new.put(m.clone()); } }
+        let given_back = Self::anon_bit(gone.dev).is_some_and(|(i, bit)| w.left.get(i).is_some_and(|x| x & bit != 0));
+        if gone.anon || given_back { Self::anon_release(&mut w, gone.dev, new.iter().any(|m| m.dev == gone.dev)); }
         self.publish(new);
         true
     }
@@ -656,6 +671,27 @@ mod tests {
         assert_eq!([b"/d/2/x".as_slice(), b"/b/x"].map(|p| r.route(p).map(|x| x.mnt_flags)), [Some(1); 2]);
         assert!(r.remove(b"/d/2", 2) && r.by_port(2).is_some());
         assert_eq!(port(b"/d/2/x"), Some((1, false)));
+    }
+
+    /// A door that outlives its mount leads to the server, with the device number, which nobody else gets before the door goes.
+    #[test]
+    fn a_door_outlives_its_mount() {
+        let r = Registry::new();
+        r.add(b"/", 1, "x", Some(makedev(8, 1)), 0);
+        // Once the number is its owner's (freed before the mount goes, as for a superblock), once the table's own.
+        for own in [false, true] {
+            let dev = if own { r.add(b"/a", 2, "x", None, 0).dev } else { let d = r.anon_dev(); r.add(b"/a", 2, "x", Some(d), 0); d };
+            assert!(r.add_door(b"/d/2", 2));
+            if !own { r.anon_free(dev); }
+            assert!(r.remove(b"/a", 2) && r.by_port(2).is_none());
+            assert_eq!(r.route(b"/d/2/x").map(|x| (x.port, x.dev, x.door)), Some((2, dev, true)));
+            assert_eq!((r.dev_of_port(2), r.route(b"/a/x").map(|x| x.port)), (Some(dev), Some(1)));
+            let next = r.add(b"/a", 3, "x", None, 0).dev;
+            assert_ne!(next, dev);
+            assert!(r.remove(b"/d/2", 2) && r.dev_of_port(2).is_none());
+            assert_eq!(r.add(b"/b", 4, "x", None, 0).dev, dev, "free once the door is gone");
+            assert!(r.remove(b"/a", 3) && r.remove(b"/b", 4));
+        }
     }
 
     /// A prepared mount has its numbers and is not found; inserted, it is the first of its name with the same numbers.

@@ -157,13 +157,10 @@ static STREAM: Mutex<Option<CamRef>> = Mutex::new(None);
 static SEQ: sched::edge::EdgeSeq = sched::edge::EdgeSeq::new(0);
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 /// The pollers of this stream know that the camera is gone.
-static GONE_TOLD: AtomicBool = AtomicBool::new(false);
+static GONE: sched::edge::GoneOnce = sched::edge::GoneOnce::new();
 
 /// `f` of `stream_poll` has something new: a frame is told once by the camera, that it is gone at every call.
-fn news(f: u32) -> bool {
-    let gone = f & KCAM_GONE != 0 && !GONE_TOLD.swap(true, Ordering::AcqRel);
-    f & !KCAM_GONE != 0 || gone
-}
+fn news(f: u32) -> bool { GONE.news(f & !KCAM_GONE != 0, f & KCAM_GONE != 0) }
 
 fn poll_key() -> u64 { sched::poll_key(sched::poll_class::VIDEO, 0) }
 
@@ -601,7 +598,7 @@ pub(super) fn ioctl(pid: u32, fd: usize, id: u32, cmd: usize, arg: usize) -> isi
                 if d.pending[i] && cam.ops.stream_qbuf(cam.ctx, i as u32) == 0 { d.queued[i] = true; }
             }
             d.pending = [false; MAX_BUFS];
-            GONE_TOLD.store(false, Ordering::Release);
+            GONE.back();
             *STREAM.lock() = Some(CamRef { ops: cam.ops.clone(), ctx: cam.ctx });
             d.streaming = true;
             0

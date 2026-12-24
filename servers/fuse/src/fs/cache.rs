@@ -115,7 +115,12 @@ impl AddressSpaceOps for FuseAs<'_> {
         while i < pages.len() {
             let mut j = i + 1;
             while j < pages.len() && j - i < most && pages[j].pgoff == pages[j - 1].pgoff + 1 { j += 1; }
-            let (n, done) = self.fs.wr_cached(ino, &pages[i..j], self.wait)?;
+            let t = kenv::monotonic_ns();
+            let (n, done) = match self.fs.wr_cached(ino, &pages[i..j], self.wait) {
+                // Waited in vain for the WRITE before it: not once more for every page.
+                Err(EAGAIN) if self.wait && kenv::in_exit().is_some() && self.fs.tr.exit_waited(t) => { self.gave_up.store(true, Relaxed); return Err(EAGAIN); }
+                r => r?,
+            };
             i += n;
             if !done && self.wait {
                 self.gave_up.store(true, Relaxed);
@@ -182,7 +187,7 @@ impl FuseFs {
             self.pc.nlate.store(l.len(), Relaxed);
             Claim { fs: self, id: CLAIM | turn, turn, fh, cr }
         };
-        if wait { self.late_wait_for(|x| before(x, c.turn), &kenv::fatal)?; }
+        if wait { self.late_wait_for(|x| before(x, c.turn), &self.ending())?; }
         Ok(c)
     }
     /// Until the end of this no WRITE of `ino` begins, and none is on its way when this returns: a truncate of the daemon's file
@@ -304,6 +309,12 @@ impl FuseFs {
     /// Wait until no write-back touches `off..end`; EINTR when `stop` says so.
     pub(super) fn late_wait(&self, ino: Ino, off: u64, end: u64, stop: &dyn Fn() -> bool) -> R<()> {
         self.late_wait_for(|x| x.kind == LateKind::Back && x.ino == ino.0 && x.off < end && off < x.end, stop)
+    }
+    /// The end of a wait for written pages: the process is ending. Inside `exit()` with `sched.killunwind=1` there is time for the
+    /// answers, as in `wait_g`: the FLUSH that follows must not overtake them.
+    fn ending(&self) -> impl Fn() -> bool + '_ {
+        let start = kenv::monotonic_ns();
+        move || kenv::fatal() && (kenv::in_exit().is_none() || self.tr.exit_waited(start))
     }
     fn late_wait_for(&self, busy: impl Fn(&Late) -> bool, stop: &dyn Fn() -> bool) -> R<()> {
         while self.late_any(&busy) {
@@ -484,7 +495,7 @@ impl FuseFs {
         // the handle still has to see it, so an idle inode only skips the write-back.
         if !idle { self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Back, |fm, k| { let p = filemap::writeback_all_pass(fm, k, k, kill, true); all = p.deferred == 0 && !p.killed; });
             // Those that others sent, before the errors are looked at.
-            if self.late_wait_for(|x| x.kind == LateKind::Back && x.ino == ino.0, &kenv::fatal).is_err() { all = false; }
+            if self.late_wait_for(|x| x.kind == LateKind::Back && x.ino == ino.0, &self.ending()).is_err() { all = false; }
         }
         let mut res = Ok(());
         if let Some(fh) = fh {

@@ -49,4 +49,9 @@ is "only unused variants without a tree go" "$(left)" "leandros-slot9 pid-kmodva
 is "LEANDROS_M5_SHIP wins" "$(LEANDROS_M5_SHIP=/x "$S" "$T/a/tree")" /x
 rm -rf "$HOME/code/leandros" "$SH"
 is "without main checkout and shared tree an empty one is made" "$(ls -A "$("$S" --create "$T/b/leandros")" | wc -l | tr -d ' ')" 0
+O="$(dirname "$S")/ship-outs.sh"; A="$T/ship/x86_64"; mkdir -p "$A/usr/bin" "$A/usr/share"; touch "$A/usr/bin/"{one,two,other} "$T/outside"
+"$O" "$A/.outs" "$A/usr/bin/one" "$A/usr/bin/two" "$A/usr/share" "$A/../../outside"
+is "the first call removes nothing" "$(ls "$A/usr/bin" | xargs)" "one other two"
+"$O" "$A/.outs" "$A/usr/bin/one" >/dev/null
+is "what this commit does not build goes, the rest stays" "$(ls "$A/usr/bin" | xargs) $(ls -d "$A/usr/share" "$T/outside" | wc -l | tr -d ' ')" "one other 2"
 [ "$fail" = 0 ] && echo "m5-ship-dir OK"; exit "$fail"

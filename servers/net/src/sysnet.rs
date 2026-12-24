@@ -50,6 +50,8 @@ pub(crate) fn links(ns: u16) -> Vec<Link> {
             VifKind::Bridge => Kind::Bridge,
             VifKind::Dummy  => Kind::Dummy,
             VifKind::Vlan(_) => Kind::Vlan,
+            VifKind::Macvlan(_) => Kind::Macvlan,
+            VifKind::Vxlan => Kind::Vxlan,
         };
         let ports_run = || t.iter().flatten().any(|p| p.master == sid && p.running());
         let n = x.name.iter().position(|&c| c == 0).unwrap_or(x.name.len());
@@ -59,8 +61,8 @@ pub(crate) fn links(ns: u16) -> Vec<Link> {
             mac: x.mac, mtu: x.mtu, up: x.admin_up, running: x.running(), oper: x.oper(),
             name_type: x.report.name_type, addr_type: x.report.addr_type, carrier_changes: x.report.changes, port_no: x.report.port_no,
             // What Linux reports for them. A bridge is as fast as its fastest port.
-            speed: if kind == Kind::Dummy || kind == Kind::Bridge && !ports_run() { 0 } else { 10000 }, full_duplex: true,
-            peer: crate::tunbe::link_below(&t, x),
+            speed: if matches!(kind, Kind::Dummy | Kind::Vxlan) || kind == Kind::Bridge && !ports_run() { 0 } else { 10000 }, full_duplex: true,
+            peer: if x.kind == VifKind::Vxlan { 0 } else { crate::tunbe::link_below(&t, x) },
             master: at(x.master).map_or(0, |m| m.ifindex),
             bridge: (x.kind == VifKind::Bridge).then(|| {
                 let c = crate::l2::cfg_get(sid);

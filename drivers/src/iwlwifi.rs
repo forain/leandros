@@ -577,9 +577,7 @@ struct Dev {
     /// Receive filtering of the current association (duplicates, replays).
     guard: Option<wf::RxGuard>,
     /// TKIP group key of a WPA/WPA2 mixed-mode network (receive only).
-    /// By the low bit of the key id, as the key slots of the firmware: the old
-    /// group key stays valid while the AP changes to the next.
-    tkip_group: [Option<TkipRx>; 2],
+    tkip_group: crate::wifi_crypto::TkipGroupKeys,
     /// Michael MIC failure times (ms) for the 60 s countermeasure window.
     mic_fail_ms: [u64; 2],
     rxs: RxStats,
@@ -720,14 +718,6 @@ impl RxStats {
         if self.tkip_sw != 0 || self.mic_fail != 0 { s.push_str(&format!(" tkip sw {} michael fail {}", self.tkip_sw, self.mic_fail)); }
         s
     }
-}
-
-/// The receive state of a TKIP group key.
-struct TkipRx {
-    id: u8,
-    key: crate::wifi_crypto::TkipKey,
-    /// Phase-1 key cache for the host decryption fallback: (IV32, TTAK).
-    p1k: Option<(u32, [u16; 5])>,
 }
 
 /// What `send_packet` needs to build frames for the AP.
@@ -1063,7 +1053,7 @@ impl Dev {
         HELD.clear();
         self.link = None;
         self.guard = None;
-        self.tkip_group = [None, None];
+        self.tkip_group = Default::default();
         self.mic_fail_ms = [0; 2];
         self.track = None;
         self.rc = None;
@@ -1293,8 +1283,7 @@ impl Dev {
     fn rx_tkip(&mut self, frame: &[u8], status: u32, sw: &mut Vec<u8>) -> Option<bool> {
         let fc = wf::frame_control(frame)?;
         let hl = wf::hdr_len(fc);
-        let id = frame.get(hl + 3).map_or(0, |b| b >> 6);
-        let Some(k) = self.tkip_group[(id & 1) as usize].as_mut().filter(|k| k.id == id) else { self.rxs.undecrypted += 1; wm::gk::note_rx(wm::gk::UNDECRYPTED); return None; };
+        let Some(k) = frame.get(hl..).and_then(|iv| self.tkip_group.for_frame(iv)) else { self.rxs.undecrypted += 1; wm::gk::note_rx(wm::gk::UNDECRYPTED); return None; };
         if frame.len() < hl + 8 + 8 + 4 || frame[4] & 1 == 0 { self.rxs.undecrypted += 1; wm::gk::note_rx(wm::gk::UNDECRYPTED); return None; }
         let ok = cmd::RX_MPDU_STATUS_ICV_OK | cmd::RX_MPDU_STATUS_TTAK_OK;
         let by_fw = status & ok == ok;
@@ -1619,7 +1608,7 @@ pub fn init(cmdline: &str) {
         scanning: false, scan_results: Vec::new(), rx_eth: VecDeque::new(), in_netd: false, quiet_mark: 0,
         rx_frames: 0, rx_dropped: 0, txs: TxStats::default(), txs_mark: TxStats::default(), rc: None,
         async_cmds: Vec::new(), reg: cmd::Regdom::default(), last_txrsp_ms: [0; 2], fail_logged: 0, erp: None, erp_changed: false, notif_dropped: 0,
-        guard: None, tkip_group: [None, None], mic_fail_ms: [0; 2], last_service_ms: 0, rxs: RxStats::default(), csumcheck: opts.csumcheck,
+        guard: None, tkip_group: Default::default(), mic_fail_ms: [0; 2], last_service_ms: 0, rxs: RxStats::default(), csumcheck: opts.csumcheck,
         link: None, track: None, bcn: None, bcn_rssi: None,
         htl: None, amsdu: agg::AmsduBuf::default(), ht_op_mode: None, agg: ht::RxAgg::default(), bas: BaStats::default(),
         tagg: TxAgg::new(true), bar_idx: None, agg_queue: false, te: asc::TeTrack::new(), agg_rate: 0, wmm_new: None, wmm_updates: 0,
@@ -3238,7 +3227,7 @@ fn handle_eapol(sup: &mut crate::wifi_crypto::Supplicant, eth: &[u8], sent: &mut
                     continue;
                 }
                 with_dev(|d| {
-                    d.tkip_group[(key_id & 1) as usize] = Some(TkipRx { id: key_id, key: tk, p1k: Some((iv32, p1k)) });
+                    d.tkip_group.install(key_id, tk, Some((iv32, p1k)));
                     if let Some(g) = d.guard.as_mut() { g.set_tkip_group(true); g.group_key(key_id, crate::wifi_crypto::rsc_pn(&rsc)); }
                 });
                 wm::gk::note_install(key_id, true);

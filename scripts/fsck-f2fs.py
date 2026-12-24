@@ -7,7 +7,8 @@ one-segment SSA, a single NAT/SIT copy, our own checkpoint journal).
 Picks the checkpoint the server mounts (lane f2fsync: the newest pack whose
 commit block passes its CRC, and in a pack Linux wrote also the last block, journal replayed on top of the home blocks, as
 servers/f2fs/src/durable.rs does; roll-forward fsync records are not applied,
-so this checks the committed checkpoint), walks the namespace from the root
+so this checks the committed checkpoint). A checkpoint in Linux's own form (mount option `lxcp`) has no journal: its version
+bitmaps say which copy of each NAT and SIT block counts. Then it walks the namespace from the root
 inode through its NAT and checks, for every inode, dnode,
 indirect node, xattr node and data block reachable from it:
 
@@ -85,6 +86,15 @@ def cp_by_linux(b):
     return r64(b, 2048) != r64(b, 0) or (sig != 0 and sig != linux_crc(b[132:140] + b[0:8]))
 
 
+LXCP_MARK = 4084    # a magic number, and the CRC of everything in front of that CRC, with its bytes swapped
+
+
+def cp_lxcp(b):
+    """A checkpoint of ours in Linux's own form (servers/f2fs/src/durable/lxcp.rs), unchanged since."""
+    return (r32(b, LXCP_MARK) & ~(3 << 24) == 0x3043584C and not cp_legacy(b)
+            and linux_crc(b[:LXCP_MARK + 4]).to_bytes(4, "big") == b[LXCP_MARK + 4:LXCP_MARK + 8])
+
+
 F2FS_MAGIC = 0xF2F52010
 LINUX_TAIL = 7      # 6 curseg summaries + the cp footer at the end of the pack
 LINUX_TAIL_V1 = 6   # lane f2fscrc packs with cp_pack_total_block_count 1
@@ -155,10 +165,12 @@ class Vol:
         self.main_blk = r32(sb, 92)
         self.root = r32(sb, 96)
         self.overlay = {}
+        self.payload = r32(sb, 1664)    # blocks behind the commit block with the SIT's version bitmap
         pack = (self.seg_cnt_ckpt // 2) * self.bps
         self.pack = pack
         c0, c1 = self.blk(self.cp_blk), self.blk(self.cp_blk + pack)
         ok0, ok1 = self.cp_ok(c0, self.cp_blk), self.cp_ok(c1, self.cp_blk + pack)
+        c0, c1 = self.with_private(c0, self.cp_blk, ok0), self.with_private(c1, self.cp_blk + pack, ok1)
         if ok0 and ok1:
             pick1 = r64(c1, 0) > r64(c0, 0)
         elif ok0 or ok1:
@@ -193,6 +205,25 @@ class Vol:
         n_orph = min(r32(cp, CPJ_ORPHAN_CNT_OFF), CPJ_ORPHAN_MAX) if r32(cp, CPJ_MAGIC_OFF) == CPJ_MAGIC else 0
         self.orphans = [r32(cp, CPJ_ORPHAN_OFF + 4 * i) for i in range(n_orph)]
         self.main_end = self.main_blk + self.seg_cnt_main * self.bps
+        self.sit_bits = self.nat_bits = b""
+        self.lxcp = cp_lxcp(cp)
+        if self.lxcp:
+            self.cur_data, self.cur_node = (r32(cp, 84), r16(cp, 116)), (r32(cp, 36), r16(cp, 68))
+            payload, ns, nn = self.payload, r32(cp, 156), r32(cp, 160)
+            at = 192
+            if payload:
+                self.sit_bits = b"".join(self.raw(self.cp_addr + 1 + k) for k in range(payload))[:ns]
+            else:
+                self.sit_bits, at = bytes(cp[at:at + ns]), at + ns
+            self.nat_bits = bytes(cp[at:at + nn])
+            for k in range(1 + payload, r32(cp, 140)) if self.flags & 2 else ():
+                b = self.raw(self.cp_addr + k)
+                self.orphans += [r32(b, 4 * i) for i in range(min(r32(b, 4088), 1020))]
+
+    @staticmethod
+    def second(bits, k):
+        """Does copy 1 of table block `k` count? The first block has the highest bit."""
+        return bool(k // 8 < len(bits) and bits[k // 8] & (0x80 >> (k % 8)))
 
     def journal(self, cpb, base):
         """{home: image} of the pack's journal, {} if it has none, None if
@@ -201,7 +232,7 @@ class Vol:
             return {}
         total, j, nx = r32(cpb, 3076), r32(cpb, 3080), r32(cpb, 3088)
         ext = [r32(cpb, 3092 + 4 * q) for q in range(min(nx, 64))]
-        cap = self.pack - 1 - cp_tail(cpb)
+        base, cap = base + self.payload, self.pack - self.payload - 1 - cp_tail(cpb)
         h = (j + 1019) // 1020
         if h + j != total or total > cap + 512 * len(ext):
             return None
@@ -238,15 +269,23 @@ class Vol:
         return b + bytes(BLOCK - len(b))
 
     def nat_home(self, nid):
-        """Block of `nid`'s NAT entry, copy 0: the two copies alternate every 512 blocks (kernel `meta_copy0_addr`)."""
+        """Block of `nid`'s NAT entry, the copy that counts: the two alternate every 512 blocks (kernel `meta_copy0_addr`)."""
         b = nid // NAT_PER_BLK
-        return self.nat_blk + ((b >> 9) << 10) + (b & 511)
+        return self.nat_blk + ((b >> 9) << 10) + (b & 511) + (512 if self.second(self.nat_bits, b) else 0)
 
     def nat(self, nid):
         return r32(self.blk(self.nat_home(nid)), (nid % NAT_PER_BLK) * NAT_ENTRY + 5)
 
     def nat_ino(self, nid):
         return r32(self.blk(self.nat_home(nid)), (nid % NAT_PER_BLK) * NAT_ENTRY + 1)
+
+    def with_private(self, c, at, ok):
+        """With version bitmaps that reach over our private area, that area is in the pack's last block only: take it from there
+        (kernel `cp_check`)."""
+        if not ok or 192 + r32(c, 156) + r32(c, 160) <= 2048 or cp_legacy(c):
+            return c
+        c = c[:2048] + self.blk(at + r32(c, 136) - 1)[2048:4092]
+        return c + struct.pack("<I", linux_crc(c))
 
     def cp_ok(self, c, at):
         """Is the pack at `at` with the commit block `c` a finished checkpoint (kernel `cp_check`)? Linux writes the
@@ -277,15 +316,18 @@ class Vol:
         cp = self.cp_raw
         if bytes(self.sb_raw[f2fslx.SB_INIT_VERSION_OFF:]).startswith(b"Linux version"):
             return True
-        return cp_by_linux(cp)
+        return cp_by_linux(cp) and not self.lxcp
+
+    def sit_block(self, k):
+        return self.blk(self.sit_blk + k + (self.seg_cnt_sit // 2 * self.bps if self.second(self.sit_bits, k) else 0))
 
     def sit_raw(self, seg):
-        b = self.blk(self.sit_blk + seg // SIT_PER_BLK)
+        b = self.sit_block(seg // SIT_PER_BLK)
         o = (seg % SIT_PER_BLK) * SIT_ENTRY
         return b[o:o + SIT_ENTRY]
 
     def sit(self, seg):
-        b = self.blk(self.sit_blk + seg // SIT_PER_BLK)
+        b = self.sit_block(seg // SIT_PER_BLK)
         o = (seg % SIT_PER_BLK) * SIT_ENTRY
         return r16(b, o) & 0x3FF, b[o + 2:o + 66]
 
@@ -647,7 +689,7 @@ class Fsck:
                                 ("valid_block_count", r64(cp, 16), self.valid_total + self.reserved)):
             if got != want:
                 e(f"{name} {got} != {want}")
-        mark = None if v.foreign() else f2fslx.resv_mark(cp)
+        mark = None if v.foreign() or v.lxcp else f2fslx.resv_mark(cp)
         if mark is not None and mark != self.reserved:
             e(f"reservation mark {mark} != {self.reserved}")
         nfree = sum(1 for s_ in range(v.seg_cnt_main) if s_ not in cur and (r16(v.sit_raw(s_), 0) & 0x3FF) == 0)
@@ -766,13 +808,13 @@ def linux_check(v):
     sit_blk_cnt = -(-main // 55)
     if r32(cp, 156) * 8 < sit_blk_cnt:
         bad.append(f"Wrong bitmap size: sit: {r32(cp, 156)}, sit_blk_cnt:{sit_blk_cnt}")
-    if 192 + r32(cp, 156) + r32(cp, 160) > 3072:
+    if not v.lxcp and 192 + r32(cp, 156) + r32(cp, 160) > 3072:
         bad.append("version bitmaps overlap the LPJ1 extension")
     ss = r32(cp, 140)
     if ss < 1 or ss > bps - 1 - 6:
         bad.append(f"Wrong cp_pack_start_sum: {ss}")
     flags = r32(cp, 132)
-    if flags & 0x16:
+    if flags & (0x14 if v.lxcp else 0x16):
         bad.append(f"unsupported ckpt_flags {flags:#x} (orphan/compact/error)")
     base = 6 if flags & 0x401 else 3
     if 0 < total <= bps:

@@ -167,7 +167,7 @@ The architecture-independent core and the x86 backend reach the rest of the kern
 
 ## Limitations and open work
 
-- **x86-64 hosts need AMD SVM with NPT** (no Intel VMX). The x86 backend is newer than the AArch64 one: see the section above; the suite is `kvmx86` (`kvmtest` x86 phases).
+- **x86-64 hosts need AMD SVM with NPT** (no Intel VMX). The x86 backend is newer than the AArch64 one: see the section above; the suites are `kvmx86` (`kvmtest` x86 phases) and `kvmx86opt` (the same with `kvm.irqchip`, `kvm.tsc_scaling`, `kvm.smm` and `kvm.large_pages` on; there a phase that cannot be tested fails).
 - **Host MTE is not used by the kernel**, and there is no real MTE hardware in the test set (the Pi 5's Cortex-A76 has none), so guest MTE is proven on TCG only.
 - **No GICv4/vLPI, one ITS, 8 vCPUs, 32 memslots.**
 - **Spectre-BHB:** only the loop path ran on real hardware (A76, k = 24); `CLRBHB`, the SMC variant and the k = 132 loop are unexercised, and no big.LITTLE machine has run the per-CPU choice.
