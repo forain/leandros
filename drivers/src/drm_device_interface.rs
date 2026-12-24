@@ -6466,6 +6466,8 @@ fn kms_knob(px: &crate::gpu_kms::KmsPipe, xi: usize, user_data: u64, knob: u64) 
 /// without `i915.fake` / `i915.extpipe`).
 const KMS_KNOB_A_CHECK: u64 = 0x4B4D_5052_4543_4B03;
 const KMS_KNOB_OV_SET: u64 = 0x4B4D_5052_4543_4B04;
+/// The modeset of the extra pipes reports a failure after the hardware has the new state.
+const KMS_KNOB_APPLY: u64 = 0x4B4D_5052_4543_4B05;
 fn kms_knob_a(nx: usize, user_data: u64, knob: u64) -> bool {
     nx == 2 && user_data == knob && crate::gpu_kms::pipe_x(2).map_or(false, |p| p.name == "stub")
 }
@@ -9741,7 +9743,8 @@ impl DrmDeviceInterface {
         if let (Some(m), Some(t)) = (crate::gpu_kms::modeset_a(), a_timing.as_ref()) { (m.modeset)(t)?; }
         if changes_x_any {
             if let Some(ps) = crate::gpu_kms::pipes() {
-                if let Err(e) = (ps.apply)(&pipe_cfg) {
+                let r = (ps.apply)(&pipe_cfg);
+                if let Err(e) = if kms_knob_a(nx, user_data, KMS_KNOB_APPLY) { r.and(Err(DriverError::Io)) } else { r } {
                     commit_fail_trace("apply", &e, &pipe_cfg);
                     // The core still holds the previous state: bring the hardware back to it.
                     if let Err(e2) = (ps.apply)(&old_cfg) { commit_fail_trace("restore", &e2, &old_cfg); }

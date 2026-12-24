@@ -191,6 +191,13 @@ pub fn populated(cg: CgId) -> bool { subtree_tasks(cg) != 0 }
 pub fn nr_children(cg: CgId) -> u32 { NR_CHILDREN[cg as usize % CG_MAX].load(Acquire) as u32 }
 /// Live descendants (`cgroup.stat nr_descendants`).
 pub fn nr_descendants(cg: CgId) -> u32 { NR_DESC[cg as usize % CG_MAX].load(Acquire) }
+/// Removed descendants whose kernel memory (`memcg::Owned`: a pipe or socket still open elsewhere) is not all freed: until then
+/// their numbers are taken. As on Linux `cgroup.stat` shows them; here they also count for `cgroup.max.descendants`, for there are
+/// only [`CG_MAX`] numbers for the whole machine.
+pub fn nr_dying(cg: CgId) -> u32 {
+    if !mm::memcg::on() { return 0; }
+    (1..CG_MAX as CgId).filter(|&i| ALIVE[i as usize].load(Acquire) == 0 && !mm::memcg::node_idle(i) && i != cg && in_subtree(i, cg)).count() as u32
+}
 /// `cgroup.subtree_control` bits of `cg`.
 pub fn subtree_control(cg: CgId) -> u8 { SUBTREE[cg as usize % CG_MAX].load(Acquire) }
 /// `cgroup.controllers` bits of `cg`: the parent's subtree_control (every
@@ -281,7 +288,8 @@ pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32, forget: fn(CgId))
     let mut a = parent_cg;
     loop {
         if nd - depth(a) > MAX_DEPTH_LIM[a as usize].load(Acquire).min(255) as u8 { return Err(E_AGAIN); }
-        if NR_DESC[a as usize].load(Acquire) >= MAX_DESC_LIM[a as usize].load(Acquire) { return Err(E_AGAIN); }
+        let most = MAX_DESC_LIM[a as usize].load(Acquire);
+        if most != UNLIMITED && NR_DESC[a as usize].load(Acquire).saturating_add(nr_dying(a)) >= most { return Err(E_AGAIN); }
         if a == 0 { break; }
         a = parent(a);
     }

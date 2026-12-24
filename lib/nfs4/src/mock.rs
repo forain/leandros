@@ -2,8 +2,9 @@
 //!
 //! It keeps what matters for a client: sessions with a reply cache, open state, a grace period, unstable data that a restart loses,
 //! and faults on demand. It checks the client as well: a request that breaks the protocol panics the test.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -53,6 +54,8 @@ pub struct Srv {
     pub done: BTreeMap<u32, u64>,
     pub slots: u32, pub delegate: bool, pub delegs: u64, pub unstable_only: bool, pub short_io: Option<usize>, pub refuse: bool, pub hangup: bool,
     pub max_io: u32, pub no_grace: bool, pub fileids: BTreeMap<u64, u64>,
+    /// READDIR: the cookies given out, by directory and name.
+    cookies: BTreeMap<(u64, Vec<u8>), u64>,
 }
 pub struct Server { m: Mutex<Srv>, conns: Mutex<Vec<Arc<MockConn>>> }
 
@@ -68,7 +71,7 @@ impl Server {
         files.insert(ROOT_INO, Inode { ftype: ft::DIR, mode: 0o755, nlink: 2, change: 1, ..Inode::default() });
         Arc::new(Server { m: Mutex::new(Srv { files, next: 100, sessions: BTreeMap::new(), clients: BTreeMap::new(), opens: BTreeMap::new(), known: BTreeSet::new(), lock_states: BTreeMap::new(), locks: Vec::new(),
             boot: 1, grace: false, ids: 1, faults: VecDeque::new(), done: BTreeMap::new(), slots: 16, delegate: false, delegs: 0, unstable_only: false,
-            short_io: None, refuse: false, hangup: false, max_io: 65536, no_grace: false, fileids: BTreeMap::new() }), conns: Mutex::new(Vec::new()) })
+            short_io: None, refuse: false, hangup: false, max_io: 65536, no_grace: false, fileids: BTreeMap::new(), cookies: BTreeMap::new() }), conns: Mutex::new(Vec::new()) })
     }
     pub fn lock(&self) -> MutexGuard<'_, Srv> { self.m.lock().unwrap_or_else(|e| e.into_inner()) }
     pub fn env(self: &Arc<Server>) -> Arc<HostEnv> { Arc::new(HostEnv { srv: self.clone(), t0: Instant::now(), m: Mutex::new(()), cv: Condvar::new(), logs: Mutex::new(Vec::new()) }) }
@@ -239,7 +242,14 @@ impl Srv {
         let f = self.files.get_mut(&ino).unwrap();
         f.nlink = f.nlink.saturating_sub(if f.ftype == ft::DIR { 2 } else { 1 });
         f.change += 1;
-        if f.nlink == 0 { self.files.remove(&ino); }
+        if f.nlink != 0 { return; }
+        // Open files do not keep it (OPEN says so: no OPEN4_RESULT_PRESERVE_UNLINKED). Its state goes with it: nobody could give that back
+        // by a file handle that is stale.
+        self.files.remove(&ino);
+        self.opens.retain(|_, o| o.ino != ino);
+        let opens = &self.opens;
+        self.lock_states.retain(|_, l| opens.contains_key(&l.open));
+        self.locks.retain(|l| l.ino != ino);
     }
 
     fn one(&mut self, o: u32, d: &mut Dec, e: &mut Enc, cx: &mut Cx) -> R {
@@ -281,12 +291,16 @@ impl Srv {
                 e.fixed(&[9; 8]);
                 let start = e.len();
                 let mut eof = true;
-                // Cookies follow the name's position; good enough while nobody removes entries during a listing.
-                for (k, (name, ino)) in self.files[&i].entries.iter().enumerate() {
-                    if (k as u64 + 3) <= cookie { continue; }
+                // A name keeps its cookie: `rm -r` removes what it has listed, and the rest must still come.
+                let next = self.cookies.len() as u64 + 3;
+                let new: Vec<_> = self.files[&i].entries.keys().map(|n| (i, n.clone())).filter(|k| !self.cookies.contains_key(k)).collect();
+                self.cookies.extend(new.into_iter().zip(next..));
+                let mut list: Vec<_> = self.files[&i].entries.iter().map(|(n, ino)| (self.cookies[&(i, n.clone())], n, ino)).filter(|x| x.0 > cookie).collect();
+                list.sort();
+                for (k, name, ino) in list {
                     if e.len() - start + name.len() + 300 > max { eof = false; break; }
                     e.bool(true);
-                    e.u64(k as u64 + 3);
+                    e.u64(k);
                     e.opaque(name);
                     self.attrs(*ino, &m, e);
                 }
@@ -787,9 +801,14 @@ impl Conn for MockConn {
     fn shutdown(&self) { self.out.q.lock().unwrap().1 = true; self.out.cv.notify_all(); }
 }
 
-thread_local! { static KILLED: Cell<bool> = const { Cell::new(false) }; }
+thread_local! {
+    static KILLED: Cell<bool> = const { Cell::new(false) };
+    static PROCESS: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
 /// Pretend that the calling thread's process was killed.
 pub fn set_killed(on: bool) { KILLED.with(|k| k.set(on)); }
+/// The calling thread belongs to a process that others kill by setting `killed`, also while the thread is in a call.
+pub fn in_process(killed: Arc<AtomicBool>) { PROCESS.with(|p| *p.borrow_mut() = Some(killed)); }
 
 pub struct HostEnv { srv: Arc<Server>, t0: Instant, m: Mutex<()>, cv: Condvar, pub logs: Mutex<Vec<String>> }
 impl Env for HostEnv {
@@ -809,7 +828,7 @@ impl Env for HostEnv {
         }
     }
     fn wake(&self, _ev: &Event) { drop(self.m.lock().unwrap()); self.cv.notify_all(); }
-    fn killed(&self) -> bool { KILLED.with(|k| k.get()) }
+    fn killed(&self) -> bool { KILLED.with(|k| k.get()) || PROCESS.with(|p| p.borrow().as_ref().is_some_and(|k| k.load(Ordering::Acquire))) }
     fn spawn(&self, name: &'static str, f: Box<dyn FnOnce() + Send>) -> bool { std::thread::Builder::new().name(name.into()).spawn(f).is_ok() }
     fn log(&self, msg: &str) { self.logs.lock().unwrap().push(msg.into()); }
 }

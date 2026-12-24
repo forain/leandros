@@ -52,7 +52,7 @@ pub const F2FS: &[FsParam] = &[
     p("io_bits", U64), p("usrquota", Flag), p("grpquota", Flag), p("prjquota", Flag), p("quota", Flag),
     p("noquota", Flag), p("alloc_mode", Enum(&["default", "reuse"])),
     p("fsync_mode", Enum(&["posix", "strict", "nobarrier"])), p("checkpoint", Str),
-    p("checkpoint_merge", Flag), p("nocheckpoint_merge", Flag), p("atgc", Flag), p("memory", Enum(&["normal", "low"])),
+    p("checkpoint_merge", Flag), p("nocheckpoint_merge", Flag), p("lxcp", Flag), p("nolxcp", Flag), p("ssafix", Flag), p("nossafix", Flag), p("atgc", Flag), p("memory", Enum(&["normal", "low"])),
 ];
 pub const XFS: &[FsParam] = &[
     p("allocsize", Size), p("attr2", Flag), p("noattr2", Flag), p("barrier", Flag), p("nobarrier", Flag),
@@ -155,7 +155,7 @@ pub const BUILTIN: &[TypeEntry] = &[
     #[cfg(feature = "nfs")]
     TypeEntry { name: "nfs4", flags: FsTypeFlags::NET, params: NFS },
     TypeEntry { name: "fuse", flags: FsTypeFlags::USERNS_MOUNT, params: FUSE },
-    TypeEntry { name: "fuseblk", flags: FsTypeFlags::USERNS_MOUNT | FsTypeFlags::REQUIRES_DEV, params: FUSE },
+    TypeEntry { name: "fuseblk", flags: FsTypeFlags::REQUIRES_DEV, params: FUSE },
 ];
 
 /// Builtin type lookup (`fuse.<subtype>` is the `fuse` type).
@@ -382,7 +382,7 @@ mod tests {
         assert!(r.get("fuse.sshfs").is_some());
         assert_eq!(r.get("fuseblk.ntfs").map(|t| t.name()), Some("fuseblk"));
         assert!(r.get("fusey.x").is_none());
-        for t in ["ext2", "ext3", "ext4"] {
+        for t in ["ext2", "ext3", "ext4", "fuseblk"] {
             let f = r.get(t).unwrap().flags().0;
             assert!(f & FsTypeFlags::REQUIRES_DEV != 0 && f & FsTypeFlags::USERNS_MOUNT == 0, "{t}");
         }

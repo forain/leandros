@@ -180,7 +180,7 @@ KWbPage.pgoff 8
 KWbPage.phys 16
 KWbPage.seq 24
 KWbPage.mapped 28
-KStoreOps size 352
+KStoreOps size 360
 KStoreOps.size 0
 KStoreOps._pad 4
 KStoreOps.read_cache_enabled 8
@@ -226,6 +226,7 @@ KStoreOps.note_grown_if 320
 KStoreOps.users 328
 KStoreOps.copy_raw_nofault 336
 KStoreOps.dirty_run 344
+KStoreOps.oom_hope 352
 KChrOps size 56
 KChrOps.size 0
 KChrOps.flags 4

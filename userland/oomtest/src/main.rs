@@ -52,6 +52,7 @@
 //! usage: oomtest [case]    (default: all cases)
 
 mod kfail;
+mod limits;
 mod memcg;
 mod procseq;
 mod ckbuf;
@@ -713,10 +714,10 @@ fn case_bounds() -> u32 {
     let (st, bad, _, secs) = supervised(|| {
         let mut bad = 0usize;
         unsafe { setgid(65534); setuid(65534); }
-        // One mapped page of 'x', followed by an unmapped hole.
+        // One mapped page of '.', followed by one that nothing can be read from. Not a hole: the allocator took it for the vectors below.
         let buf = unsafe { mmap(std::ptr::null_mut(), 8192, 3, 0x22, -1, 0) };
         if buf as isize == -1 { return (1, 0); }
-        unsafe { std::ptr::write_bytes(buf, b'.', 4096); munmap(buf.add(4096), 4096); }
+        unsafe { std::ptr::write_bytes(buf, b'.', 4096); if mprotect(buf.add(4096), 4096, 0) != 0 { return (1, 0); } }
         let mut chk = |what: &str, ok: bool, got: String| {
             if !ok { println!("bounds: FAIL {what}: {got}"); bad += 1; }
         };
@@ -2942,6 +2943,11 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("kfail-leaf") { kfail::leaf(&std::env::args().skip(2).collect::<Vec<_>>()); }
     if std::env::args().nth(1).as_deref() == Some("kfail") {
         let f = kfail::run(std::env::args().nth(2).as_deref());
+        println!("{}", if f == 0 { "OOMTEST: PASS" } else { "OOMTEST: FAIL" });
+        std::process::exit(f as i32);
+    }
+    if std::env::args().nth(1).as_deref() == Some("limits") {
+        let f = limits::run();
         println!("{}", if f == 0 { "OOMTEST: PASS" } else { "OOMTEST: FAIL" });
         std::process::exit(f as i32);
     }

@@ -1131,6 +1131,7 @@ fn idle(m: &Mnt) -> bool { m.serve.open_files() == 0 && m.fs.pins_total() == 0 }
 /// Tear a mount down for good: handles closed, pages dropped, port gone.
 fn finalize(m: &Mnt) {
     fscore::serve::unregister(m.port);
+    vfs_server::close_doors(m.port);
     m.serve.shutdown();
     let keys: Vec<u64> = { let s = m.fs.st.lock(); s.nodes.iter().filter(|(_, n)| n.attr.kind() == S_IFREG).map(|(i, _)| *i).collect() };
     m.fs.drop_keys(&keys);
@@ -1312,7 +1313,7 @@ pub fn unmount(prefix: &str, port: u32, detach: bool) -> isize {
         let Some(i) = g.iter().position(|x| Arc::ptr_eq(x, &m)) else { return -22 };
         g.remove(i);
     }
-    vfs_server::unregister_mount(prefix, m.port);
+    if detach && held { vfs_server::unregister_mount_held(prefix, m.port); } else { vfs_server::unregister_mount(prefix, m.port); }
     if detach && held {
         let mut g = DETACHED.lock();
         g.insert(m.port, m.clone());

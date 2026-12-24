@@ -4,7 +4,8 @@ use std::os::unix::fs::FileTypeExt;
 use std::sync::Barrier;
 
 use crate::small::{apart, ifreq};
-use crate::sys::{errno, euid, last, pid, skip, sleep_ms, strerror, verdict, Sock};
+use crate::sys::{errno, euid, last, pid, sin4, skip, sleep_ms, strerror, verdict, Sock};
+use crate::wire::{to_link, Wire};
 
 macro_rules! check { ($c:expr, $($a:tt)*) => { if !$c { return Err(format!($($a)*)); } } }
 
@@ -45,6 +46,36 @@ fn bind_twice(dir: &str) -> Result<(), String> {
 pub fn unix_bind_twice() {
     let dirs = ["/tmp", "/var/tmp", "/root"];
     verdict("unix_bind_twice", dirs.iter().filter(|d| std::fs::metadata(d).is_ok()).try_for_each(|d| bind_twice(d)));
+}
+
+/// A listener leaves its link while another thread ends it. Afterwards nobody listens on the port.
+fn end_and_unbind() -> Result<(), String> {
+    let _w = Wire::new()?;
+    let s = Sock::udp().map_err(strerror)?;
+    ifreq(s.fd(), 0x8914, "lo", &(libc::IFF_UP as u16).to_ne_bytes())?; // SIOCSIFFLAGS
+    for i in 0..200 {
+        let port = 720 + i as u16;
+        let l = Sock::tcp().map_err(strerror)?;
+        check!(to_link(&l, "ntwire") == 0 && l.bind(&sin4("0.0.0.0", port)) == 0 && l.listen(8) == 0, "listener: {}", last());
+        let (end, free) = meet(i % 41 - 20, || if l.shutdown(libc::SHUT_RD) == 0 { 0 } else { errno() }, || to_link(&l, ""));
+        check!((end, free) == (0, 0), "round {i}: shutdown {}, leaving the link {}", strerror(end), strerror(free));
+        // Without its option it can listen again, and is heard on lo then.
+        let again = i % 2 == 1;
+        if again { check!(l.listen(8) == 0, "round {i}: listen again: {}", last()); }
+        for open in [again, false] {
+            let c = Sock::tcp().map_err(strerror)?;
+            let r = if c.connect(&sin4("127.0.0.1", port)) == 0 { 0 } else { errno() };
+            check!(r == if open { 0 } else { libc::ECONNREFUSED }, "round {i}: connect with a listener {open}: {}", strerror(r));
+            if again && open { check!(l.shutdown(libc::SHUT_RD) == 0, "round {i}: shutdown: {}", last()); }
+        }
+    }
+    Ok(())
+}
+
+/// SO_BINDTODEVICE of a listener and its shutdown() at once: the port has no listener afterwards.
+pub fn listener_end_and_device() {
+    if euid() != 0 { return skip("listener_end_and_device", "needs root"); }
+    verdict("listener_end_and_device", apart("listener_end_and_device", end_and_unbind));
 }
 
 /// RTM_NEWLINK that moves link `index` to the namespace of `ns`; the errno of the answer.

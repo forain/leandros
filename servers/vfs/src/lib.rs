@@ -3703,6 +3703,39 @@ pub fn unregister_device(port: u32, dev_id: u32) -> bool {
 
 // ── Filesystem mount registry ─────────────────────────────────────────────────
 
+/// The options of a FUSE mount that /proc/mounts and mountinfo show, as Linux `fuse_show_options`. fusermount3 lets a user unmount
+/// only what `user_id` says is theirs. The ids are those of the user namespace that made the mount.
+#[derive(Clone, Copy)]
+pub struct FuseShown { user: u32, group: u32, default_permissions: bool, allow_other: bool, max_read: u32, blksize: u32 }
+impl FuseShown {
+    /// From the options of mount(2). `blk`: a `fuseblk` mount.
+    pub fn parse(data: &str, blk: bool) -> FuseShown {
+        let mut o = FuseShown { user: 0, group: 0, default_permissions: false, allow_other: false, max_read: u32::MAX, blksize: 512 };
+        for kv in data.split(',') {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            let n = v.parse().ok();
+            match k {
+                "user_id" => o.user = n.unwrap_or(o.user),
+                "group_id" => o.group = n.unwrap_or(o.group),
+                "max_read" => o.max_read = n.unwrap_or(o.max_read),
+                "blksize" if blk => o.blksize = n.unwrap_or(o.blksize),
+                "default_permissions" => o.default_permissions = true,
+                "allow_other" => o.allow_other = true,
+                _ => {}
+            }
+        }
+        o
+    }
+    fn write(&self, w: &mut Text) {
+        w.extend_from_slice(b",user_id="); w.push_u32(self.user);
+        w.extend_from_slice(b",group_id="); w.push_u32(self.group);
+        if self.default_permissions { w.extend_from_slice(b",default_permissions"); }
+        if self.allow_other { w.extend_from_slice(b",allow_other"); }
+        if self.max_read != u32::MAX { w.extend_from_slice(b",max_read="); w.push_u32(self.max_read); }
+        if self.blksize != 512 { w.extend_from_slice(b",blksize="); w.push_u32(self.blksize); }
+    }
+}
+
 
 #[derive(Clone, Copy)]
 pub struct MountEntry {
@@ -3721,6 +3754,8 @@ pub struct MountEntry {
     pub untrusted: bool,
     /// Shown as `discard`: the file system tells the disk what was deleted.
     pub discard: bool,
+    /// More options of the file system itself, as /proc/mounts has them: "" or ",name...".
+    pub fs_opts: &'static str,
     /// The access-time mode: `MNT_NOATIME`, `MNT_NODIRATIME`, `MNT_STRICTATIME`; 0 is relatime.
     pub atime: u8,
     /// This mount alone is read-only (`remount,bind,ro`); the file system and its other mounts are not.
@@ -3742,6 +3777,8 @@ pub struct MountEntry {
     pub made: u64,
     /// The alias mount of namespace 0 that the name led through by which this was mounted; 0: through none, [`WAY_ANY`]: not known.
     pub way: u32,
+    /// What a FUSE mount shows of its options.
+    pub fuse: Option<FuseShown>,
 }
 /// See [`MountEntry::way`].
 const WAY_ANY: u32 = u32::MAX;
@@ -3755,7 +3792,7 @@ impl MountEntry {
     /// `fl` as this mount may have them.
     fn allowed(&self, fl: MountFlags) -> MountFlags { MountFlags { nosuid: fl.nosuid || self.untrusted, nodev: fl.nodev || self.untrusted, ..fl } }
     const fn empty() -> Self {
-        Self { prefix: "", port: 0, in_use: false, device: "", fstype: "", nosuid: false, noexec: false, untrusted: false, discard: false, atime: 0, mnt_ro: false, nosymfollow: false, rdonly: false, dev: 0, mnt_id: 0, made: 0, way: WAY_ANY }
+        Self { prefix: "", port: 0, in_use: false, device: "", fstype: "", nosuid: false, noexec: false, untrusted: false, discard: false, fs_opts: "", atime: 0, mnt_ro: false, nosymfollow: false, rdonly: false, dev: 0, mnt_id: 0, made: 0, way: WAY_ANY, fuse: None }
     }
 }
 
@@ -3811,7 +3848,7 @@ pub(crate) fn anon_dev_free(dev: u64) { reg().anon_free(dev) }
 
 /// `st_dev` of the mount served on `port` (`VFS_ANON_DEV` if none).
 pub fn mount_dev_by_port(port: u32) -> u64 {
-    reg().by_port(port).map_or(VFS_ANON_DEV, |r| r.dev)
+    reg().dev_of_port(port).unwrap_or(VFS_ANON_DEV)
 }
 
 /// Mount id of the mount whose `st_dev` is `dev` (statx `stx_mnt_id`, mountinfo's first field).
@@ -3988,7 +4025,7 @@ pub fn register_mount_dev(slot: MountSlot, prefix: &'static str, port: u32, devi
     serve_flags(port, fl);
     let mut m = MOUNTS.lock();
     if let Some(e) = m.get_mut(slot.0) {
-        *e = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: fl.nosuid, noexec: fl.noexec, untrusted: false, discard: false, atime: 0, mnt_ro: false, nosymfollow: false, rdonly: fl.rdonly, dev: r.dev, mnt_id: r.mnt_id, made: at, way: WAY_ANY };
+        *e = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: fl.nosuid, noexec: fl.noexec, untrusted: false, discard: false, fs_opts: "", atime: 0, mnt_ro: false, nosymfollow: false, rdonly: fl.rdonly, dev: r.dev, mnt_id: r.mnt_id, made: at, way: WAY_ANY, fuse: None };
         // The place is the mount's now. Were it dropped after the lock, an umount and the next reservation could come first, and it
         // would clear that one's place.
         core::mem::forget(slot);
@@ -4160,15 +4197,23 @@ fn proc_root_legacy_at(idx: usize, skip: &dyn Fn(&[u8]) -> bool) -> Option<(&'st
     None
 }
 
-/// The `/proc/<pid>/` files the synth mount owns (names; each is also a [`PROC_PID_FILES`] entry). `cmdline` stays on the legacy
-/// path (the synth open/read overhead made it slower than the old one).
+/// The `/proc/<pid>/` files the synth mount owns (names; each is also a [`PROC_PID_FILES`] entry). Ask [`proc_pid_synth`]: `cmdline`
+/// is one of them with `procfs.cmdline=1`.
 pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"comm", b"environ", b"maps", b"smaps", b"smaps_rollup",
     b"limits", b"cgroup", b"mountinfo", b"mounts", b"wchan", b"syscall", b"uid_map", b"gid_map", b"setgroups", b"oom_score_adj", b"loginuid", b"sessionid"];
 /// Of those, the ones that are set with the rights of whoever opened them (see [`proc_id_open`]).
 pub const PROC_PID_SET_FILES: &[&[u8]] = &[b"uid_map", b"gid_map", b"setgroups", b"oom_score_adj", b"loginuid"];
 /// Of those, the ones behind an open-time `proc_ptrace_gate` (token = the target's address space).
 pub const PROC_PID_GATED_FILES: &[&[u8]] = &[b"environ", b"maps", b"smaps", b"smaps_rollup"];
-fn proc_moved_file(f: &[u8]) -> bool { PROC_PID_SYNTH_FILES.contains(&f) || proc_net_name(f) }
+/// `procfs.cmdline=1`: `cmdline` is on the synth tree too. Off by default: it was slower there when it was last measured.
+static PROC_CMDLINE_SYNTH: atomic::AtomicBool = atomic::AtomicBool::new(false);
+pub(crate) fn set_proc_cmdline(on: bool) { PROC_CMDLINE_SYNTH.store(on, atomic::Ordering::Relaxed); }
+/// The name of a file of a process directory that the synth mount owns.
+pub fn proc_pid_synth(f: &[u8]) -> Option<&'static [u8]> {
+    if f == b"cmdline" { return PROC_CMDLINE_SYNTH.load(atomic::Ordering::Relaxed).then_some(&b"cmdline"[..]); }
+    PROC_PID_SYNTH_FILES.iter().find(|n| **n == f).copied()
+}
+fn proc_moved_file(f: &[u8]) -> bool { proc_pid_synth(f).is_some() || proc_net_name(f) }
 /// `net` and everything below it.
 fn proc_net_name(f: &[u8]) -> bool { f.strip_prefix(b"net").is_some_and(|r| r.is_empty() || r[0] == b'/') }
 
@@ -4473,6 +4518,13 @@ pub fn proc_gated_next(file: &[u8], tok: u64, c: &mut fscore::synth::SeqCur, out
     // image, perhaps a set-user-ID one the gate never allowed. Nothing of it goes out.
     if sched::exec_seq(tg) != tok as u32 { out.clear(); return Ok(false); }
     r
+}
+
+/// Next piece of `cmdline` of `/proc/<vname>[/task/<tname>]`. Anyone may read it; every piece is of the image the process runs now, as
+/// on Linux. ENOMEM when a piece could not be built.
+pub fn proc_cmdline_next(vname: &[u8], tname: Option<&[u8]>, c: &mut fscore::synth::SeqCur, out: &mut alloc::vec::Vec<u8>) -> Result<bool, i32> {
+    let Some(t) = proc_family_tid(vname, tname) else { return Ok(false) };
+    procmem::args_next(t, false, c, out)
 }
 
 /// Owner a stat of a file of `/proc/<vname>[/task/<tname>]` reports (the task's dump owner).
@@ -4931,20 +4983,35 @@ pub fn set_mount_way(port: u32, way: u32) {
 }
 
 /// Unregister the filesystem served on `port` and mounted at `prefix` (e.g. "/mnt"): another one may have been mounted there meanwhile.
-pub fn unregister_mount(prefix: &str, port: u32) -> bool { unregister_mount_impl(prefix, port, true) }
+pub fn unregister_mount(prefix: &str, port: u32) -> bool { unregister_mount_impl(prefix, port, true, false) }
+
+/// The same for a lazy unmount (MNT_DETACH) of a mount in use, which serves its open files and directories on: paths below those lead
+/// to it by its own door, until [`close_doors`].
+pub fn unregister_mount_held(prefix: &str, port: u32) -> bool {
+    COVERS.store(true, atomic::Ordering::Release);
+    unregister_mount_impl(prefix, port, true, true)
+}
+/// The server on `port` is about to end, after a lazy unmount: nothing leads to it any more.
+pub fn close_doors(port: u32) { for d in doors_of(port) { close_door(&d); } }
 
 /// Like `unregister_mount`, but leaves the fast-path table alone: the lazily unmounted (MNT_DETACH) mount's open files
 /// and mappings keep their fast path (no window where a close is dropped) until its final teardown detaches it.
 pub fn unregister_mount_keep_fast(prefix: &str, port: u32) -> bool {
     // The paths of its open files lead elsewhere from here on.
     COVERS.store(true, atomic::Ordering::Release);
-    unregister_mount_impl(prefix, port, false)
+    unregister_mount_impl(prefix, port, false, true)
 }
 
-fn unregister_mount_impl(prefix: &str, port: u32, detach_fast: bool) -> bool {
+fn unregister_mount_impl(prefix: &str, port: u32, detach_fast: bool, held: bool) -> bool {
     if detach_fast { fscore::fast::detach(port); }
+    // (Only while the mount is in the table can a door to it be made. Without memory for one its directories lead nowhere.)
+    if held { let _ = own_door(port); }
     // First out of the routing table, and by one caller only.
-    if !reg().remove(prefix.as_bytes(), port) { return false; }
+    if !reg().remove(prefix.as_bytes(), port) {
+        // The end of a mount that was unmounted lazily.
+        if !held && reg().by_port(port).is_none() { close_doors(port); }
+        return false;
+    }
     let mut m = MOUNTS.lock();
     if let Some(slot) = m.iter_mut().find(|e| e.in_use && e.port == port && e.prefix == prefix) { *slot = MountEntry::empty(); }
     fuse_pc_clear();
@@ -4952,7 +5019,7 @@ fn unregister_mount_impl(prefix: &str, port: u32, detach_fast: bool) -> bool {
     recount_tmp_nested(&*m);
     if own_flags() & 3 != 0 { own_flags_recount(&m); }
     drop(m);
-    if detach_fast { for d in doors_of(port) { close_door(&d); } }
+    if detach_fast { for d in doors_of(port) { if !held || !is_own_door(&d) { close_door(&d); } } }
     true
 }
 
@@ -5062,7 +5129,7 @@ pub fn door_root(p: &[u8]) -> Option<&[u8]> {
 }
 /// The path of an open file of the volume on `port`, recorded as `p`: by the volume's own door when `p` leads to another mount now.
 pub fn uncovered(port: u32, p: Vec<u8>) -> Vec<u8> {
-    if !covers() || reg().route(&p).is_none_or(|r| r.port == port) { return p; }
+    if !covers() || reg().route(&p).is_some_and(|r| r.port == port) { return p; }
     let Some(sv) = fscore::serve::get(port) else { return p };
     match own_door(port) { Some(d) => sv.by_way(&d, &p), None => p }
 }
@@ -5208,6 +5275,18 @@ pub fn set_mount_source_by_port(port: u32, source: &'static str) {
     for e in MOUNTS.lock().iter_mut().filter(|e| e.in_use && e.port == port) { e.device = source; }
 }
 
+/// Name the type of a mount with its subtype (`fuse.sshfs`), for /proc/mounts and mountinfo.
+pub fn set_mount_fstype_by_port(port: u32, fstype: &'static str) {
+    for e in MOUNTS.lock().iter_mut().filter(|e| e.in_use && e.port == port) { e.fstype = fstype; }
+}
+
+/// Record what the FUSE mount on `port` shows of its options.
+pub fn set_mount_fuse_by_port(port: u32, shown: FuseShown) {
+    for e in MOUNTS.lock().iter_mut().filter(|e| e.in_use && e.port == port) { e.fuse = Some(shown); }
+}
+/// The ports of the FUSE mounts with what they show; for `mnt::render_tree`, which holds a lock under which that is not to be asked.
+pub(crate) fn fuse_shown() -> Vec<(u32, FuseShown)> { mounts().filter_map(|m| Some((m.port, m.fuse?))).collect() }
+
 /// The ST_* flags statfs reports for the mount served by `port`.
 fn mount_st_flags(port: u32) -> u64 {
     let e = MOUNTS.lock().iter().find(|e| e.in_use && e.port == port).copied();
@@ -5314,6 +5393,11 @@ fn mnt_to_st(f: u8) -> u64 {
 /// The `discard` option of the mount served on `port`, for /proc/mounts.
 pub fn set_mount_discard(port: u32, on: bool) {
     if let Some(e) = MOUNTS.lock().iter_mut().find(|e| e.in_use && e.port == port) { e.discard = on; }
+}
+
+/// The file system's own options of the mount served on `port`, for /proc/mounts: "" or ",name...".
+pub fn set_mount_fs_opts(port: u32, opts: &'static str) {
+    if let Some(e) = MOUNTS.lock().iter_mut().find(|e| e.in_use && e.port == port) { e.fs_opts = opts; }
 }
 
 /// The mount served on `port` was set up in another user namespace (see [`MountEntry::untrusted`]): nosuid and nodev
@@ -6826,6 +6910,9 @@ pub struct FramebufferInfo {
 pub fn set_initrd(base: usize, size: usize) {
     INITRD_BASE.store(base, atomic::Ordering::SeqCst);
     INITRD_SIZE.store(size, atomic::Ordering::SeqCst);
+    // The kernel starts init itself, without an exec that would hold its file (`exec_text_hold`), and it never ends.
+    static INIT_HELD: spin::Once<()> = spin::Once::new();
+    if let Some(data) = find_in_initrd(b"/bin/init") { INIT_HELD.call_once(|| { fscore::textbusy::hold(initrd_text_key(data)); }); }
     fscore::vfast::bump();
 }
 
@@ -10584,6 +10671,8 @@ fn write_mtab_lines(w: &mut Text) {
         w.extend_from_slice(m.fstype.as_bytes());
         w.extend_from_slice(b" ");
         write_mnt_opts(w, mount_flags(&m), false);
+        w.extend_from_slice(m.fs_opts.as_bytes());
+        if let Some(f) = &m.fuse { f.write(w); }
         w.extend_from_slice(if m.discard { b",discard 0 0\n" } else { b" 0 0\n" });
     }
     // The in-memory tmpfs roots are served by this server rather than a
@@ -10725,7 +10814,10 @@ fn write_mountinfo_lines(w: &mut Text) {
         w.extend_from_slice(m.fstype.as_bytes());
         w.extend_from_slice(b" ");
         mnt::push_esc(w, m.device.as_bytes());
-        w.extend_from_slice(if m.discard { b" rw,discard\n" } else { b" rw\n" });
+        w.extend_from_slice(b" rw");
+        w.extend_from_slice(m.fs_opts.as_bytes());
+        if let Some(f) = &m.fuse { f.write(w); }
+        w.extend_from_slice(if m.discard { b",discard\n" } else { b"\n" });
     }
     // tmpfs roots — see write_mtab_lines. Each gets its own minor so `df`
     // (which de-duplicates mounts by device number) lists all of them.
@@ -11312,6 +11404,7 @@ fn gen_mntselftest() -> Option<VnodeKind> {
     let _ = writeln!(s, "bindpin_checks={} bindpin_stale={}", BINDPIN_STATS_CHECKS.load(core::sync::atomic::Ordering::Relaxed), BINDPIN_STATS_STALE.load(core::sync::atomic::Ordering::Relaxed));
     { let (sc, sq, n) = mnt::orphan_stats(); let _ = writeln!(s, "orphan_scans={} orphan_seq={} orphans={}", sc, sq, n); }
     let _ = writeln!(s, "ns0_mrefs={}", mnt::ns0::mrefs_len());
+    let _ = writeln!(s, "doors={}", reg().doors(None).len());
     let _ = writeln!(s, "ns_live={} ns_dying={} sb_count={}", sched::ns::live_count(), sched::ns::dying_count(), mnt::sb_count());
     let _ = write!(s, "sb_devs=");
     for d in mnt::sb_devs() { let _ = write!(s, "{},", d); }
@@ -13209,7 +13302,7 @@ fn proc_ns_file(path: &[u8], caller: u32) -> Option<Option<(u32, usize)>> {
 /// Allocates a TmpFile slot, writes the content, and returns the vnode.
 fn gen_proc_self(pid: u32, path: &[u8]) -> Result<VnodeKind, i32> {
     // Files of any length that every process has: no snapshot means no memory.
-    gen_proc_self_file(pid, path).ok_or(if path.ends_with(b"/cmdline") { -12 } else { -2 })
+    gen_proc_self_file(pid, path).ok_or(if path.ends_with(b"/cmdline") && proc_pid_synth(b"cmdline").is_none() { -12 } else { -2 })
 }
 fn gen_proc_self_file(pid: u32, path: &[u8]) -> Option<VnodeKind> {
     // The synth tree answers these.
@@ -14537,6 +14630,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
             }
             if found.is_none() {
                 if let Some(data) = find_in_initrd(lookup_path) {
+                    if (flags & 3 != 0 || flags & O_TRUNC != 0) && flags & O_PATH == 0 && fscore::textbusy::busy(initrd_text_key(data)) { return err_reply(-26); } // ETXTBSY
                     found = Some(VnodeKind::RamFile { data, pos: 0, is_dir: false });
                 }
             }
@@ -19886,8 +19980,8 @@ fn handle_sync() -> Message {
     ok_reply()
 }
 
-/// sync(2) (also of a suspend or a shutdown) of a mount whose server is a process (FUSE). As on Linux it sends what is dirty and
-/// does not wait for the answers. It waits for room to send, but only for a second without progress.
+/// sync(2) (also of a suspend or a shutdown) of a mount whose server is a process (FUSE) or another machine (NFS). As on Linux it
+/// sends what is dirty and does not wait for the answers; for NFS, sync(2) itself waits afterwards (kernel `fstype::sync_own`). It waits for room to send, but only for a second without progress.
 fn sync_remote(sv: &fscore::serve::Serve) {
     use fscore::filemap::PageStore;
     let store = &fscore::kstore::KSTORE;
@@ -22104,6 +22198,7 @@ pub fn exec_text_hold(key: u32, fd: usize) -> Result<Option<sched::ExeText>, isi
             VnodeKind::MountedFile { port, file_id } =>
                 fscore::serve::get(port).and_then(|sv| sv.text_key(&FSCORE_HOST, file_id as u64).ok()),
             VnodeKind::TmpFile { idx, .. } if idx < MAX_TMP_FILES => Some(tmp_text_key(&TMP_FILES.lock()[idx])),
+            VnodeKind::RamFile { data, is_dir: false, .. } => Some(initrd_text_key(data)),
             _ => None,
         };
     }
@@ -22113,6 +22208,9 @@ pub fn exec_text_hold(key: u32, fd: usize) -> Result<Option<sched::ExeText>, isi
         text.get_or_insert_with(|| sched::ExeText::new(tb::clone_ref, tb::put)).add(slot);
     }
     Ok(text)
+}
+fn initrd_text_key(data: &[u8]) -> fscore::textbusy::Key {
+    fscore::textbusy::Key { fs: fscore::textbusy::INITRD, ino: data.as_ptr() as u64, gen: 0 }
 }
 fn tmp_text_key(e: &TmpFileEntry) -> fscore::textbusy::Key {
     fscore::textbusy::Key { fs: fscore::textbusy::POOL, ino: e.serial, gen: 0 }

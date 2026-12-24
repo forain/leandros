@@ -381,7 +381,7 @@ fn send(ofd: u32, data: Vec<u8>, (to, named): ((u32, u32), bool)) -> Message {
     // (Linux __netlink_ns_capable, NETLINK_SKB_DST).
     let admin = (named || opener_admin) && task_admin(ns);
     if proto == crate::nfnl::NETLINK_NETFILTER {
-        let replies = crate::nfnl::handle(ns, pid, admin, data);
+        let Ok(replies) = crate::nfnl::handle(ns, pid, admin, data) else { return err_reply(-105) };
         if nltrace() {
             use alloc::format;
             for (tag, d) in core::iter::once(("REQ", data)).chain(replies.iter().map(|r| ("REP", &r[..]))) {

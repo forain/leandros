@@ -60,6 +60,16 @@ fn a_row_goes_alone() {
     assert_eq!(rows.get(3), Opt { passcred: true, shut: 2, ..NONE });
 }
 
+/// `change` reaches every row that is wanted and no other one, up to the last id.
+#[test]
+fn change_reaches_the_wanted_rows() {
+    let rows = Rows::new(NONE);
+    let ids = [1, 2, 7, 4000, u32::MAX];
+    for i in ids { rows.update(i, |_| Opt { shut: (i % 2) as u8 + 1, ..NONE }); }
+    rows.change(|o| (o.shut == 2).then_some(Opt { shut: 3, ..*o }));
+    assert_eq!(ids.map(|i| rows.get(i).shut), [3, 1, 3, 1, 3]);
+}
+
 /// Readers without the lock meet a row whole or not at all, while it comes and goes and its neighbour in the bucket too.
 #[test]
 fn readers_see_whole_rows() {

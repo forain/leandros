@@ -46,6 +46,7 @@ pub(crate) fn forget(sid: Sid) {
     s.fdb.retain(|e| e.br != sid && e.port != sid);
     drop(s);
     crate::fwd::forget(sid);
+    crate::vxlan::forget(sid);
 }
 /// Number of learned entries on `br` (tests / diagnostics).
 pub(crate) fn fdb_len(br: Sid) -> usize { L2.lock().fdb.iter().filter(|e| e.br == br).count() }
@@ -132,7 +133,7 @@ pub(crate) fn forward_in(v: &mut crate::vifsel::VifTable, br: Sid, in_port: Sid,
         };
         if dst[0] & 1 != 0 {
             flood(v, true);
-        } else if dst == bmac {
+        } else if dst == bmac || crate::tunbe::macvlan_at(v, br, dst) {
             if in_port != br { push(v, br, &f, in_port); }
         } else {
             let hit = s.fdb.iter().find(|e| e.br == br && e.mac == dst && now.saturating_sub(e.t) < ageing)

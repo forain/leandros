@@ -260,6 +260,9 @@ impl Serve {
     /// fsync / umount / flusher / reboot / remount against the kernel page cache.
     #[cfg(feature = "kstore")]
     pub fn fsync_fid(&self, fid: u64, datasync: bool) -> R<()> { self.fsync_with(&crate::kstore::KSTORE, fid, datasync) }
+    /// sync(2) of this mount, waiting for the data. Err(EINTR): the caller was killed.
+    #[cfg(feature = "kstore")]
+    pub fn sync(&self) -> R<()> { self.sync_with(&crate::kstore::KSTORE, true) }
     #[cfg(feature = "kstore")]
     pub fn msync(&self, ino: u64) -> R<()> { self.msync_with(&crate::kstore::KSTORE, ino) }
     #[cfg(feature = "kstore")]

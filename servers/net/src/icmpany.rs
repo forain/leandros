@@ -48,9 +48,10 @@ pub(crate) fn forget_sid(sid: Sid) {
 pub(crate) fn of(ofd: u32) -> Option<[Option<SocketHandle>; MIRROR_STACKS]> {
     if ofd == 0 { return None; }
     let mut hs = MIRRORS.lock().get(&ofd).copied()?;
+    let dev = sock_opts(ofd).dev; // bound to an interface: the others' are not heard
     for (sid, h) in hs.iter_mut().enumerate() {
         let Some(x) = *h else { continue };
-        let live = stack_for(sid as Sid).as_ref().map_or(false, |s| s.socket_set.contains(x));
+        let live = bounddev::allows(dev, sid as Sid) && stack_for(sid as Sid).as_ref().map_or(false, |s| s.socket_set.contains(x));
         if !live { *h = None; }
     }
     Some(hs)

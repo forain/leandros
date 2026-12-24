@@ -181,7 +181,7 @@ marshals every slot through a hand-built table and checks that a v2-sized table 
 | `kapi_kstore_ops()` | `KStoreOps`, a size-prefixed table over `fscore::kstore::KSTORE` (the page cache: pin/fill/dirty/writeback/invalidate/truncate). `kmod_fs::kstore::ModKStore` is a `fscore::filemap::PageStore` over it, so `filemap::Fm` runs unchanged in a module. A cached read holds pins only over `copy_raw_nofault` (the last slot); where that ends short, the rest goes through a buffer with no pin held. A write to a cached page does the same the other way round. `fscore::filemap` now builds without the `kernel` feature (it never needed `ipc`) |
 | `kapi_copy_raw` | `sched::uaccess::copy_raw` (bytes NOT copied; user or kernel pointers) |
 | `kapi_fs_wait_killable(cond, ctx)`, `kapi_fs_wait_wake`, `kapi_fs_dying` | sleep until `cond` holds or a signal is pending that the thread will die of, for sleeping locks inside a module (the caller is in `KStoreOps::critical`); the overlay's `Waits` |
-| `kapi_poll_wake`, `kapi_poll_prepare_until(deadline)`, `kapi_poll_commit`, `kapi_poll_cancel`, `kapi_has_signal` | `wake_poll` and the `block_on_poll_*` triple; time comes from `kapi_monotonic_ns` |
+| `kapi_poll_wake`, `kapi_poll_prepare_until(deadline)`, `kapi_poll_commit`, `kapi_poll_cancel`, `kapi_has_signal` | `wake_poll` and the `block_on_poll_*` triple; time comes from `kapi_monotonic_ns`. `kapi_has_signal`: 1 a signal is there, 3 the process is ending, 7 the thread is inside `exit()` and may wait for its closes (`sched.killunwind=1`), 15 the same after a fatal signal |
 | `kapi_cred_of(pid, out, size)` | `vfs_server::cred_of` as is (`xattr::Cred`; -22 when `size` differs from the caller's build) |
 | `kapi_serve_{bump_ns_gen,inval_entry,inval_inode,drop_inode,seed,iview,append_write,kill_priv_at}(sb, ..)` | the `fscore::serve::Serve` of the mount whose superblock handle is `sb`; -19 when there is none (not mounted yet / unmounted) |
 | `kapi_chrdev_register(owner, major, minor, name, ops, ctx)` / `kapi_chrdev_unregister` | `/dev/<name>` served by `KChrOps` (`open read write poll close` on kernel `open_id`s); `RegKind::CHRDEV`; rmmod EBUSY ("device in use") while any open file description is live; unregister -16 |
@@ -230,8 +230,11 @@ no `fscore=0`). `kenv.rs` is the only file that names a kernel crate or a kapi; 
   Farm: `RG_KCFG=fusemod` with the suites `fusemod` and `fuse`.
 * `fusetest` and `fusemini` `mknod` the 10:229 node when it is missing (`EEXIST` under `=y`).
 * Not done: `/dev/fuse` is not created before the first load (a static `mknod` in the image or a udev-like rule would be needed for tools that
-  open it without `mknod`); FuseFast-vs-ServeFast perf A/B (perfab has no FUSE row); `fuseblk` (EINVAL under `=m`; the
-  built-in server has it).
+  open it without `mknod`); FuseFast-vs-ServeFast perf A/B (perfab has no FUSE row).
+* `fuseblk` is a second type of the same module (alias `fs fuseblk`), with `REQUIRES_DEV`: the kernel claims the block device for the mount, the
+  daemon does the I/O itself. umount waits for the daemon's answer to DESTROY, in a thread of its own (`unmount_apart`): the device stays
+  claimed until then, also after a lazy umount or when the umount is killed. sync(2) does not wait longer for it than for any daemon.
+
 ## Overlay as a module (lane ovlmod, step 8 of fskmod-plan)
 
 `OVERLAY_FS` is a tristate (default y). `=y` registers the `overlay` type in `fstype::init` (`drv-overlay-fs`); `=m` (`mod-overlay-fs`) builds

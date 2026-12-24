@@ -55,6 +55,8 @@ pub const F_ASYNC_READ: u32 = 1 << 0;
 pub const F_ATOMIC_O_TRUNC: u32 = 1 << 3;
 pub const F_EXPORT_SUPPORT: u32 = 1 << 4;
 pub const F_BIG_WRITES: u32 = 1 << 5;
+/// The daemon applies the umask that comes with MKDIR, MKNOD and CREATE; the mode is as the caller gave it.
+pub const F_DONT_MASK: u32 = 1 << 6;
 pub const F_AUTO_INVAL_DATA: u32 = 1 << 12;
 pub const F_DO_READDIRPLUS: u32 = 1 << 13;
 pub const F_READDIRPLUS_AUTO: u32 = 1 << 14;
@@ -70,7 +72,7 @@ pub const F2_DIRECT_IO_ALLOW_MMAP: u32 = 1 << 4;
 /// flags2 bits offered in INIT.
 pub const WANT_FLAGS2: u32 = F2_DIRECT_IO_ALLOW_MMAP;
 /// What this kernel side offers in INIT; the reply's flags are the intersection actually used.
-pub const WANT_FLAGS: u32 = F_ASYNC_READ | F_ATOMIC_O_TRUNC | F_EXPORT_SUPPORT | F_BIG_WRITES | F_AUTO_INVAL_DATA
+pub const WANT_FLAGS: u32 = F_ASYNC_READ | F_ATOMIC_O_TRUNC | F_EXPORT_SUPPORT | F_BIG_WRITES | F_DONT_MASK | F_AUTO_INVAL_DATA
     | F_DO_READDIRPLUS | F_READDIRPLUS_AUTO | F_PARALLEL_DIROPS | F_ABORT_ERROR | F_MAX_PAGES | F_SETXATTR_EXT | F_WRITEBACK_CACHE | F_INIT_EXT;
 // Notifications (reply with unique 0; `error` carries the code).
 pub const NOTIFY_INVAL_INODE: i32 = 2;

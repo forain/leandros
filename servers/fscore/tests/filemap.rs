@@ -261,6 +261,24 @@ fn write_waits_for_a_slow_reader() {
     assert_eq!(rd(&fm, 2 * P as u64, 0, 2 * P), want);
 }
 
+/// A cached write without memory goes on while pages of any mount are written or processes end, but not for ever.
+#[test]
+fn a_write_waits_for_memory_while_there_is_hope() {
+    const S: u64 = 1_000_000_000;
+    // (room at, `oom_hope` changes each, what the write answers, when: from, to), in seconds
+    for (room, hope, want, from, to) in [(1000, 0, -12, 5, 7), (1000, 4, -12, 40, 42), (20, 4, 3, 20, 22), (20, 6, -12, 5, 12), (3, 0, 3, 3, 5)] {
+        let e = env(64);
+        let fm = e.fm(WritePolicy::Back);
+        e.st.tick_ns.store(S / 10, Relaxed);
+        e.st.wait(); // the clock is not 0
+        e.st.room_at.store(room * S, Relaxed);
+        e.st.hope_ns.store(hope * S, Relaxed);
+        assert_eq!(wr(&fm, 0, 0, b"abc"), want, "room at {room} s, hope each {hope} s");
+        let t = e.st.now_ns();
+        assert!((from * S..to * S).contains(&t), "room at {room} s, hope each {hope} s: {t} ns");
+    }
+}
+
 #[test]
 fn memory_writes_make_new_pages_in_runs() {
     let e = env(4096);

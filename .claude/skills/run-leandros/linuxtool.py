@@ -224,15 +224,17 @@ def _kernel_bytes(path):
     return d
 
 
-def prepare(arch=None):
-    """Download + verify + build kernel and initramfs for ARCH into the cache; returns (kernel, initramfs, version info)."""
+def prepare(arch=None, modules=()):
+    """Download + verify + build kernel and initramfs for ARCH into the cache; returns (kernel, initramfs, version info).
+    modules: kernel modules besides MODULES (an initramfs of its own)."""
+    wanted = MODULES + [m for m in modules if m not in MODULES]
     arch = arch or host_arch()
     lock = _load_lock()
     files = lock["arch"].get(arch)
     if not files:
         raise InfraError(f"no lock entry for {arch}")
     key = hashlib.sha256(json.dumps(files, sort_keys=True).encode() + hashlib.sha256(INIT.encode()).digest()
-                         + ",".join(MODULES).encode() + b"v1").hexdigest()[:16]
+                         + ",".join(wanted).encode() + b"v1").hexdigest()[:16]
     d = os.path.join(CACHE, arch)
     os.makedirs(d, exist_ok=True)
     kern, ird, info = (os.path.join(d, f"vmlinuz-{key}"), os.path.join(d, f"initramfs-{key}.gz"),
@@ -280,7 +282,7 @@ def prepare(arch=None):
     if bb is None:
         raise InfraError("busybox-static missing from the lock")
     tree["bin/busybox"] = bb
-    mods, load = _modules(kdir_files)
+    mods, load = _modules(kdir_files, wanted)
     for n, data in mods.items():
         tree[f"lib/modules/{n}.ko"] = (stat.S_IFREG | 0o644, data)
     tree["lib/modules/load"] = (stat.S_IFREG | 0o644, ("\n".join(load) + "\n").encode())
@@ -307,7 +309,7 @@ def _kernel_bytes_from(data):
         os.unlink(tmp.name)
 
 
-def _modules(files):
+def _modules(files, wanted):
     """Needed modules (+ dependencies) from the kernel apk, decompressed, in load order."""
     dep, path = {}, {}
     depf = [v for k, v in files.items() if k.endswith("/modules.dep")]
@@ -327,9 +329,11 @@ def _modules(files):
         for x in dep.get(rel, []):
             visit(x)
         order.append(rel)
-    for m in MODULES:
+    for m in wanted:
         if m in path:
             visit(path[m])
+        elif m not in MODULES:
+            raise InfraError(f"linux-virt has no module {m}")
     mods, load = {}, []
     for rel in order:
         data = files.get(f"{root}/{rel}")
@@ -373,7 +377,9 @@ class Session:
     """One VM with the given images attached (read-only unless writable); run() any number of commands in it."""
     _announced = set()
 
-    def __init__(self, images=(), writable=False, timeout=None, tag=""):
+    def __init__(self, images=(), writable=False, timeout=None, tag="", modules=(), qemu_args=()):
+        """modules: more kernel modules to load; qemu_args: more of QEMU's arguments (a network card, ...)."""
+        self.modules, self.qemu_args = tuple(modules), list(qemu_args)
         self.images = [os.path.abspath(i) for i in images]
         self.writable = writable
         self.timeout = timeout or float(os.environ.get("LINUXTOOL_TIMEOUT", 600))
@@ -410,11 +416,12 @@ class Session:
             extra = ",discard=unmap,detect-zeroes=unmap" if self.writable else ""
             c += ["-drive", f"file={img},format=raw,if=none,id=d{n},readonly={ro}{extra}",
                   "-device", f"virtio-blk-pci,drive=d{n},serial=lt{n}"]
+        c += self.qemu_args
         c += ["-append", f"console={CONSOLE[arch]} loglevel=3 quiet panic=-1 lt.disks={len(self.images)}"]
         return c, accel
 
     def start(self):
-        kern, ird, info = prepare(self.arch)
+        kern, ird, info = prepare(self.arch, self.modules)
         cmd, accel = self._cmdline(kern, ird)
         self.info, self.accel = info, accel
         boot_to = 30 if accel != "tcg" else 240

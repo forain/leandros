@@ -22,17 +22,20 @@ use drivers::blkdev as virtio_blk;
 mod cpflags;
 mod evictflag;
 mod vol;
+mod vermap;
 mod lxchain;
 mod resv;
 mod slotmag;
 mod errdevs;
 mod sane;
 mod durable;
+use durable::lxcp;
 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
 extern crate std;
 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
 mod hosttest;
 mod ownerfix;
+mod ssafix;
 mod trim;
 mod trim_scan;
 pub use trim::set_discard;
@@ -135,6 +138,8 @@ const FEAT_RW_OK: u32 = 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x100 | 0x200 | 0x800;
 /// Flip once linux_import preserves Linux's current-segment summaries.
 const NATIVE_IMPORT_SAFE: bool = true;
 const FEAT_BLKZONED: u32 = 0x2;
+/// A volume for reading only (`mkfs.f2fs -O ro`): it has one log each for data and nodes.
+const FEAT_RO: u32 = 0x4000;
 const LX_TAG: &[u8] = b"LeandrOS lxnode";
 
 // Checkpoint offsets (within a checkpoint block)
@@ -741,6 +746,8 @@ struct BlockCache {
     corrupt: bool,
     /// The mount is read-only: what is dirty (the journal's blocks, a roll-forward) stays in memory and is never written.
     ro: bool,
+    /// Checkpoints in Linux's own form (`durable::lxcp`): a block of a table, a node or a directory is never written outside of one.
+    lxcp: bool,
     /// A block had no place in the cache (no memory, or nothing evictable): the mount tells that from a lost block.
     no_slot: bool,
     /// What the next read is for: `RD_META`, `RD_DATA` (a file's data, only read) or `RD_RMW` (a data block about to
@@ -890,6 +897,7 @@ impl BlockCache {
             run_bad: false,
             corrupt: false,
             no_slot: false,
+            lxcp: false,
             ro: false,
             rd_kind: RD_META,
             bad_sum: NULL_BLK,
@@ -1394,13 +1402,20 @@ impl BlockCache {
             return self.backstop_doom();
         }
         self.probe_abandon();
+        if self.lxcp && data_victim.is_none() && (self.grow() || self.grow_spare()) {
+            // Past every limit: the next checkpoint makes room.
+            self.cp_wanted = true;
+            let i = self.tail as usize;
+            self.meta[i].uep = 0;
+            return i;
+        }
         self.exhausted += 1;
         if self.exhausted % 1024 == 1 {
             dbg_str("[F2FS] block cache exhausted: synchronous write-back under the lock\n");
         }
         // Data blocks first (written in place by the checkpoint too); a
         // metadata victim is the last resort.
-        let i = match data_victim.or_else(|| pick(self, false)) {
+        let i = match data_victim.or_else(|| if self.lxcp { None } else { pick(self, false) }) {
             Some(i) => i,
             None => {
                 self.cp.wait_wb_idle();
@@ -1445,7 +1460,7 @@ impl BlockCache {
     /// anything but the last record, which stays valid. `forced`: the `f2fs.evictu` test hook.
     fn evict_unsealed(&mut self, dev: usize, forced: bool) -> usize {
         let victim = (0..self.meta.len())
-            .find(|&i| self.meta[i].dirty && !self.meta[i].wb && (!forced || self.is_unsealed_slot(i)));
+            .find(|&i| self.meta[i].dirty && !self.meta[i].wb && (!(forced || self.lxcp) || self.is_unsealed_slot(i)));
         let Some(i) = victim else {
             // Write-back finished meanwhile: a clean slot may be free again.
             if self.tail != NIL {
@@ -1492,6 +1507,19 @@ impl BlockCache {
         self.doom();
         self.cp_wanted = true;
         usize::MAX
+    }
+
+    /// The block in the pinned slot `i` is at `blk` from now on, a free block: what the cache still has of that is dropped.
+    fn rekey(&mut self, i: usize, blk: u64) {
+        if let Some(j) = self.find(blk) {
+            self.set_flags(j, false, false);
+            self.hash_remove(j);
+            self.meta[j].blk_no = NULL_BLK;
+            self.lru_unlink(j);
+            self.lru_push_back(j);
+        }
+        self.hash_remove(i);
+        self.install(i, blk);
     }
 
     /// Give the detached slot `i` to block `blk`.
@@ -1813,7 +1841,8 @@ struct CpInfo {
 }
 
 impl CpInfo {
-    fn parse_pack(blk: &[u8; BLOCK_SIZE]) -> (u64, Self) {
+    /// `foreign`: without a private area (`cp_is_foreign`). Linux's hot logs are this kernel's heads then.
+    fn parse_pack(blk: &[u8; BLOCK_SIZE], foreign: bool) -> (u64, Self) {
         let ver = r64(blk, CP_VER);
         let cp = CpInfo {
             ver,
@@ -1831,10 +1860,12 @@ impl CpInfo {
         };
         let mut cp = cp;
         if !durable::cp_is_legacy(blk) {
-            cp.cur_data_segno  = r32(blk, CP_OWN_HEADS);
-            cp.cur_node_segno  = r32(blk, CP_OWN_HEADS + 4);
-            cp.cur_data_blkoff = r16(blk, CP_OWN_HEADS + 8);
-            cp.cur_node_blkoff = r16(blk, CP_OWN_HEADS + 10);
+            if !foreign {
+                cp.cur_data_segno  = r32(blk, CP_OWN_HEADS);
+                cp.cur_node_segno  = r32(blk, CP_OWN_HEADS + 4);
+                cp.cur_data_blkoff = r16(blk, CP_OWN_HEADS + 8);
+                cp.cur_node_blkoff = r16(blk, CP_OWN_HEADS + 10);
+            }
             for t in 0..6 {
                 let (so, bo) = if t < 3 { (CP_CUR_DATA_SEGNO + 4 * t, CP_CUR_DATA_BLKOFF + 2 * t) }
                                else     { (CP_CUR_NODE_SEGNO + 4 * (t - 3), CP_CUR_NODE_BLKOFF + 2 * (t - 3)) };
@@ -1965,6 +1996,10 @@ struct MountState {
     /// checkpoint's) was too low. The mount, the remount rw and the next checkpoint walk the NAT
     /// then; until one did, checkpoints carry no mark.
     resv_bad: bool,
+    /// The mount has the option `ssafix`.
+    ssa_want: bool,
+    /// It found every owner entry in the SSA right, or made it so; checkpoints say so (`ssafix.rs`).
+    ssa_ok: bool,
     /// Read-only for good: a block the mount needs is lost, or a checkpoint of ours would drop something of Linux's or of a newer
     /// kernel's (`mount_with_pinned`). No remount rw.
     salvage: bool,
@@ -2135,7 +2170,7 @@ const MAX_MOUNTS: usize = 128; // lane taskmax (was 8)
 
 fn io_read_block(kind: usize, dev: usize, blk: u64, buf: &mut [u8; BLOCK_SIZE]) -> bool {
     let t0 = sched::monotonic_ns();
-    let r = virtio_blk::read_block(dev, blk, buf);
+    let r = virtio_blk::read_block(dev, vermap::phys(dev, blk), buf);
     if r { ro_overlay_patch(dev, blk, &mut buf[..]); }
     io_charge(dev, kind, t0);
     r
@@ -2143,7 +2178,7 @@ fn io_read_block(kind: usize, dev: usize, blk: u64, buf: &mut [u8; BLOCK_SIZE]) 
 
 fn io_read_blocks(kind: usize, dev: usize, blk: u64, buf: &mut [u8]) -> bool {
     let t0 = sched::monotonic_ns();
-    let r = virtio_blk::read_blocks(dev, blk, buf);
+    let r = vermap::read(dev, blk, buf, |at, b| virtio_blk::read_blocks(dev, at, b));
     io_charge(dev, kind, t0);
     r
 }
@@ -2305,6 +2340,8 @@ struct ProbeSnap {
     valid_nodes: u64,
     node_segs: u64,
     walk_err: i32,
+    /// `Durable::ext_free` and `Durable::room`.
+    room: (u32, [u32; 2]),
 }
 
 fn probe_begin(ms: &mut MountState) -> ProbeSnap {
@@ -2316,6 +2353,7 @@ fn probe_begin(ms: &mut MountState) -> ProbeSnap {
         cp: ms.cp, dirty_writes: ms.dirty_writes, last_cp_ns: ms.last_cp_ns,
         first_dirty_ns: ms.first_dirty_ns, last_cp_pos: ms.last_cp_pos,
         valid_blocks: ms.valid_blocks, reserved_blocks: ms.reserved_blocks, valid_nodes: ms.valid_nodes, node_segs: ms.node_segs, walk_err: ms.walk_err,
+        room: (ms.dur.ext_free, ms.dur.room),
     }
 }
 
@@ -2369,6 +2407,7 @@ fn probe_end(ms: &mut MountState, snap: &ProbeSnap) -> Option<MissList> {
         ms.valid_nodes = snap.valid_nodes;
         ms.node_segs = snap.node_segs;
         ms.walk_err = snap.walk_err;
+        (ms.dur.ext_free, ms.dur.room) = snap.room;
     }
     ms.of_undo_n = 0;
     miss
@@ -2514,9 +2553,9 @@ fn fetch_read(dev: usize, r: FetchRange) -> Option<(alloc::vec::Vec<u8>, bool)> 
     let ok = if meta_read_fails(dev) || data_read_fails(dev) {
         false
     } else if r.n == 1 {
-        virtio_blk::read_block(dev, r.blk, (&mut buf[..BLOCK_SIZE]).try_into().unwrap())
+        virtio_blk::read_block(dev, vermap::phys(dev, r.blk), (&mut buf[..BLOCK_SIZE]).try_into().unwrap())
     } else {
-        virtio_blk::read_blocks(dev, r.blk, &mut buf)
+        vermap::read(dev, r.blk, &mut buf, |at, b| virtio_blk::read_blocks(dev, at, b))
     };
     if ok { ro_overlay_patch(dev, r.blk, &mut buf); }
     NOIO_FETCHES.fetch_add(1, atomic::Ordering::Relaxed);
@@ -3547,9 +3586,9 @@ fn pcache_thread() -> ! {
     loop {
         if let Some(round) = sched::oom::wb::sleep(2, 100_000_000) {
             mm::failinj::bg_enter(sched::current_pid);
-            let n = flush_for_memory();
+            let (n, left_out) = flush_for_memory();
             mm::failinj::bg_leave();
-            sched::oom::wb::served(2, round, n);
+            sched::oom::wb::served(2, round, n, left_out);
             continue;
         }
         tick += 1;
@@ -3588,10 +3627,11 @@ fn bg_flush_all(mapped: bool, max: usize) {
 /// the others cannot be reclaimed when they are clean, either. Returns the pages written.
 ///
 /// Whoever waits for this round may hold the lock of a volume (a store to user memory under it found no page). Such a volume is
-/// left out when it is still locked 50 ms after the start of the round, and nobody waits for a round longer than a second. Left out
-/// are also volumes that take no writes: a pass over them would only report their pages as lost.
-fn flush_for_memory() -> usize {
-    let mut n = 0;
+/// left out when it is still locked 50 ms after the start of the round, and the judge gives up after two seconds without a result.
+/// Left out are also volumes that take no writes: a pass over them would only report their pages as lost. The second value: a
+/// locked volume was left out, so there may be more to write.
+fn flush_for_memory() -> (usize, bool) {
+    let (mut n, mut left_out) = (0, false);
     // One deadline for all volumes, so that many locked ones do not add up. Each is tried once in any case.
     let give_up = sched::monotonic_ns() + 50_000_000;
     for port in CP_SEQ.iter().map(|s| s.port.load(atomic::Ordering::Acquire)).filter(|&p| p != 0) {
@@ -3604,13 +3644,13 @@ fn flush_for_memory() -> usize {
                     if writable { n += fsimpl::flush_bg(port, false, 4096); }
                     break;
                 }
-                Err(()) if sched::monotonic_ns() >= give_up => break,
+                Err(()) if sched::monotonic_ns() >= give_up => { left_out = true; break; }
                 Err(()) => nap(1_000_000),
             }
         }
         sched::kthread::cond_resched();
     }
-    n
+    (n, left_out)
 }
 
 fn start_pcache_thread() {
@@ -4237,8 +4277,8 @@ fn free_block(ms: &mut MountState, phys: u32) -> bool {
 /// immediately afterwards replaces the same slot with no device I/O, and any
 /// stale *dirty* cache entry left over from the block's previous owner is
 /// dropped rather than being written back over the new contents.
-fn alloc_data_block(ms: &mut MountState) -> Option<u32> {
-    let phys = log_alloc(ms, false)?;
+fn alloc_data_block(ms: &mut MountState, want: Want) -> Option<u32> {
+    let phys = log_alloc_for(ms, false, want)?;
     let zeros = [0u8; BLOCK_SIZE];
     ms.cache.write(ms.dev, phys as u64, &zeros);
     Some(phys)
@@ -4340,21 +4380,23 @@ fn nat_version(ms: &mut MountState, nid: u32) -> u8 {
 
 /// Record the owner of main-area block `phys`: nid, offset in the owning
 /// node (0 for a node block) and the owner's NAT version (None: read it).
-pub(crate) fn ssa_set(ms: &mut MountState, phys: u32, nid: u32, ofs: u16, ver: Option<u8>) {
-    if phys < ms.sb.main_blkaddr { return; }
+/// True: the entry was another one.
+pub(crate) fn ssa_set(ms: &mut MountState, phys: u32, nid: u32, ofs: u16, ver: Option<u8>) -> bool {
+    if phys < ms.sb.main_blkaddr { return false; }
     let rel = phys - ms.sb.main_blkaddr;
     let (seg, b) = (rel / ms.sb.blocks_per_seg, (rel % ms.sb.blocks_per_seg) as usize);
-    let blkno = match ssa_blk(ms, seg) { Some(x) => x, None => return };
+    let blkno = match ssa_blk(ms, seg) { Some(x) => x, None => return false };
     let ver = match ver { Some(v) => v, None => nat_version(ms, nid) };
     let e = b * SSA_ENTRY;
     {
         let cur = ms.cache.read(ms.dev, blkno);
-        if r32(cur, e) == nid && cur[e + 4] == ver && r16(cur, e + 5) == ofs { return; }
+        if r32(cur, e) == nid && cur[e + 4] == ver && r16(cur, e + 5) == ofs { return false; }
     }
     let blk = ms.cache.get_mut(ms.dev, blkno);
     w32(blk, e, nid);
     blk[e + 4] = ver;
     w16(blk, e + 5, ofs);
+    true
 }
 
 /// Owner (nid, ofs_in_node) recorded in the SSA for main-area block `phys`.
@@ -4434,8 +4476,8 @@ pub(crate) fn lx_tail_block(ms: &mut MountState, logs: &LinuxLogs, umount: bool,
 }
 
 /// `alloc_data_block` for a block owned by node `nid` at slot `ofs`.
-fn alloc_data_owned(ms: &mut MountState, nid: u32, ofs: usize) -> Option<u32> {
-    let phys = alloc_data_block(ms)?;
+fn alloc_data_owned(ms: &mut MountState, nid: u32, ofs: usize, want: Want) -> Option<u32> {
+    let phys = alloc_data_block(ms, want)?;
     ssa_set(ms, phys, nid, ofs as u16, None);
     Some(phys)
 }
@@ -4490,7 +4532,23 @@ fn lx_empty_segs(ms: &mut MountState, limit: u32) -> u32 {
     n
 }
 
-fn log_alloc(ms: &mut MountState, node: bool) -> Option<u32> {
+fn log_alloc(ms: &mut MountState, node: bool) -> Option<u32> { log_alloc_for(ms, node, Want::New) }
+
+/// What a block is allocated for.
+#[derive(Clone, Copy, PartialEq)]
+enum Want {
+    New,
+    /// The place of a reservation. With `lxcp` nodes that move may have taken a segment since that was promised, so when nothing else
+    /// is left this takes one of the reserve instead (`LX_RESERVE_SEGS`).
+    Reserved,
+    /// A new place for a block that a checkpoint moves (`durable::lxcp`). The old one is free again after that checkpoint, so this counts
+    /// against no limit and may take the reserve.
+    Moved,
+}
+
+fn log_alloc_for(ms: &mut MountState, node: bool, want: Want) -> Option<u32> {
+    let moved = want == Want::Moved;
+    if !lxcp::may_take(ms, node, want) { space_exhausted(ms); return None; }
     let bps = ms.sb.blocks_per_seg;
     for _ in 0..4 {
         let (seg, off) = if node { (ms.cp.cur_node_segno, ms.cp.cur_node_blkoff as u32) }
@@ -4499,6 +4557,11 @@ fn log_alloc(ms: &mut MountState, node: bool) -> Option<u32> {
             if let Some(b) = seg_first_usable(ms, seg, off) {
                 if node { ms.cp.cur_node_blkoff = (b + 1) as u16; }
                 else    { ms.cp.cur_data_blkoff = (b + 1) as u16; }
+                if ms.dur.lx.is_some() {
+                    let (blkno, o) = sit_entry_loc(ms, seg);
+                    let empty = r16(ms.cache.read(ms.dev, blkno), o) & SIT_VBLOCKS_MASK == 0;
+                    lxcp::taken(ms, node, empty);
+                }
                 sit_mark_block_used(ms, seg, b);
                 durable::note_alloc(ms, seg, b);
                 return Some(ms.sb.main_blkaddr + seg * bps + b);
@@ -4513,10 +4576,10 @@ fn log_alloc(ms: &mut MountState, node: bool) -> Option<u32> {
         // below user_block_count. Dirty segments are still reused by SSR.
         let next = {
             let cap = (ms.sb.seg_cnt_main.saturating_sub(lx_ovp_segs(ms)) as u64) * bps as u64;
-            if ms.valid_blocks >= cap { None }
+            if ms.valid_blocks >= cap && !moved { None }
             else {
                 // (a new segment for nodes must leave the reservations of fallocate theirs)
-                let held = node && ms.reserved_blocks != 0 && !ms.resv_replay && data_room(ms) < bps as u64;
+                let held = node && !moved && ms.reserved_blocks != 0 && !ms.resv_replay && data_room(ms) < bps as u64;
                 let spare = !held && lx_empty_segs(ms, LX_RESERVE_SEGS + 1) > LX_RESERVE_SEGS;
                 match if spare { sit_find_free_seg(ms, seg, false) } else { None } {
                     Some(n) => Some(n),
@@ -4526,8 +4589,17 @@ fn log_alloc(ms: &mut MountState, node: bool) -> Option<u32> {
             }
         };
         let next = match next {
+            None if moved && seg < ms.sb.seg_cnt_main && off > 0 && seg_first_usable(ms, seg, 0).is_some() => {
+                // In the log's own segment, before the place it has reached.
+                if node { ms.cp.cur_node_blkoff = 0; } else { ms.cp.cur_data_blkoff = 0; }
+                continue;
+            }
+            None if moved || (want == Want::Reserved && ms.dur.lx.is_some() && lx_empty_segs(ms, lxcp::FEW + 1) > lxcp::FEW) => sit_find_free_seg(ms, seg, false),
+            n => n,
+        };
+        let next = match next {
             Some(n) => n,
-            None => { space_exhausted(ms); return None; }
+            None => { if !moved { space_exhausted(ms); } return None; }
         };
         sit_set_type(ms, next, if node { 3 } else { 0 });
         if node { ms.cp.cur_node_segno = next; ms.cp.cur_node_blkoff = 0; }
@@ -4728,8 +4800,10 @@ impl LinuxPack {
             let (so, bo) = if t < 3 { (CP_CUR_DATA_SEGNO + 4 * t, CP_CUR_DATA_BLKOFF + 2 * t) }
                            else     { (CP_CUR_NODE_SEGNO + 4 * (t - 3), CP_CUR_NODE_BLKOFF + 2 * (t - 3)) };
             *l = (r32(cp, so), r16(cp, bo) as usize);
-            if l.0 >= sb.seg_cnt_main || l.1 > bps { return Err("the place of a log"); }
+            if l.0 >= sb.seg_cnt_main || l.1 >= bps { return Err("the place of a log"); }
         }
+        // The summaries of the second would replace those of the first. (mkfs.f2fs -O ro does so with the logs that it does not use.)
+        if sb.feat & FEAT_RO == 0 && (1..6).any(|t| logs[..t].iter().any(|l| l.0 == logs[t].0)) { return Err("two logs in one segment"); }
         let compact = flags & CP_COMPACT_SUM != 0;
         let nodes = if flags & (CP_UMOUNT_FLAG | cpflags::CP_FASTBOOT_FLAG) != 0 { 3 } else { 0 };
         let blocks = if compact {
@@ -4807,6 +4881,25 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
     let sbit = |i: usize| sit_bm[i / 8] & (0x80u8 >> (i % 8)) != 0;
     let mut blk = [0u8; BLOCK_SIZE];
     let mut n = 0usize;
+    // Both journals first: when one is of no use, nothing may be written. The checkpoint before this one needs copy 0 as it is.
+    // (The mount read the NAT journal before, see `LinuxPack::nat_journal`: without it nothing tells which files it moved)
+    let sum_read = |a: u64, b: &mut [u8; BLOCK_SIZE]| match nat_sum {
+        Some((at, sum)) if *at == a => { b.copy_from_slice(sum); true }
+        _ => mount_read(dev, a, b),
+    };
+    let mut nat_j = [0u8; SUM_JSZ];
+    let mut sit_j = [0u8; SUM_JSZ];
+    if !sum_read(cp_addr + pack.data, &mut blk) { io!("nat-journal-read"); }
+    let Some(j) = pack.nat_journal(sb, &blk[..]) else { bail!("nat-journal") };
+    nat_j.copy_from_slice(j);
+    if pack.compact {
+        sit_j.copy_from_slice(&blk[SUM_JSZ..2 * SUM_JSZ]);
+    } else {
+        if !mount_read(dev, cp_addr + pack.data + 2, &mut blk) { miss!("cold-sum-read"); blk.fill(0); }
+        sit_j.copy_from_slice(&blk[SUM_JOFF..SUM_JOFF + SUM_JSZ]);
+    }
+    let mut n_sits = r16(&sit_j, 0) as usize;
+    if n_sits > SIT_J_MAX || (0..n_sits).any(|k| r32(&sit_j, 2 + k * (4 + SIT_ENTRY_SIZE)) >= sb.seg_cnt_main) { miss!("sit-journal"); n_sits = 0; }
     let copy = |from: u64, to: u64, blk: &mut [u8; BLOCK_SIZE]| -> bool {
         rd(from, blk) && wr(to, blk)
     };
@@ -4831,24 +4924,6 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
         }
         n += 1;
     }
-    // (the mount read the NAT journal before, see `linux_nat_sum`: without it nothing tells which files it moved)
-    let sum_read = |a: u64, b: &mut [u8; BLOCK_SIZE]| match nat_sum {
-        Some((at, sum)) if *at == a => { b.copy_from_slice(sum); true }
-        _ => mount_read(dev, a, b),
-    };
-    let mut nat_j = [0u8; SUM_JSZ];
-    let mut sit_j = [0u8; SUM_JSZ];
-    if !sum_read(cp_addr + pack.data, &mut blk) { io!("nat-journal-read"); }
-    let Some(j) = pack.nat_journal(sb, &blk[..]) else { bail!("nat-journal") };
-    nat_j.copy_from_slice(j);
-    if pack.compact {
-        sit_j.copy_from_slice(&blk[SUM_JSZ..2 * SUM_JSZ]);
-    } else {
-        if !mount_read(dev, cp_addr + pack.data + 2, &mut blk) { miss!("cold-sum-read"); blk.fill(0); }
-        sit_j.copy_from_slice(&blk[SUM_JOFF..SUM_JOFF + SUM_JSZ]);
-    }
-    let mut n_sits = r16(&sit_j, 0) as usize;
-    if n_sits > SIT_J_MAX || (0..n_sits).any(|k| r32(&sit_j, 2 + k * (4 + SIT_ENTRY_SIZE)) >= sb.seg_cnt_main) { miss!("sit-journal"); n_sits = 0; }
     let n_nats = r16(&nat_j, 0) as usize;
     for k in 0..n_nats {
         let e = 2 + k * 13;
@@ -5245,6 +5320,7 @@ fn build_cp_block(ms: &mut MountState, umount: bool, pack: u8, logs: &LinuxLogs)
     let sig = cp_own_sig(&buf);
     w32(&mut buf, CP_OWN_SIG,         sig);
     if !ms.resv_bad { resv::set_mark(&mut buf, ms.reserved_blocks); }
+    if ms.ssa_ok { ssafix::set_mark(&mut buf); }
     (cp_blkno as u64, buf)
 }
 
@@ -5366,7 +5442,8 @@ fn lx_ssr_head(ms: &mut MountState, logs: &LinuxLogs, t: usize, avoid: &[u32]) -
             let ok = match pass {
                 0 => (v >> 10) as usize == t,
                 1 => sit_is_node(v) == node,
-                _ => v & SIT_VBLOCKS_MASK == 0,
+                // (its summary block says which class it is of, and with `lxcp` that is not in a journal)
+                _ => v & SIT_VBLOCKS_MASK == 0 && !(ms.dur.lx.is_some() && !lxcp::broken(lxcp::Break::Kind) && prot_any(ms, seg)),
             };
             if !ok { continue; }
             let blk = ms.cache.read(ms.dev, blkno);
@@ -6727,12 +6804,12 @@ fn slot_fill(ms: &mut MountState, nid: u32, ofs: usize, raw: u32, reserve: bool)
         return Some((NEW_ADDR, true));
     }
     if raw == NEW_ADDR {
-        let p = alloc_data_owned(ms, nid, ofs)?;
+        let p = alloc_data_owned(ms, nid, ofs, Want::Reserved)?;
         if !ms.cache.poisoned() { resv_release(ms, 1); }
         return Some((p, false));
     }
     if ms.reserved_blocks != 0 && !ms.resv_replay && !space_for_block(ms) { return None; }
-    let p = alloc_data_owned(ms, nid, ofs)?;
+    let p = alloc_data_owned(ms, nid, ofs, Want::New)?;
     Some((p, true))
 }
 
@@ -7925,7 +8002,7 @@ fn lx_convert_inline(ms: &mut MountState, ino: u32) -> bool {
     let fl = iblk[INO_INLINE];
     if fl & (F2FS_INLINE_DATA | F2FS_INLINE_DENTRY) == 0 { return true; }
     let (st, en) = if lx_inline_dir(&iblk) { inline_dir_area(ms.sb.flex(), &iblk) } else { inline_area(&iblk) };
-    let p = match alloc_data_owned(ms, ino, 0) { Some(p) => p, None => return false };
+    let p = match alloc_data_owned(ms, ino, 0, Want::New) { Some(p) => p, None => return false };
     let mut dblk = [0u8; BLOCK_SIZE];
     if fl & F2FS_INLINE_DATA != 0 {
         if fl & 0x08 != 0 {
@@ -8545,6 +8622,8 @@ fn handle_fallocate(ms: &mut MountState, file_id: u64, mode: u64, offset: u64, l
         let mut new_size = new_size;
         for idx in offset / bs..=(end - 1) / bs {
             // (no `wctx`: only nodes and tables change here, which must not count as file data)
+            #[cfg(test)]
+            if lxcp::broken(lxcp::Break::Fallocate) { ms.cache.wctx = ino; }
             let phys = slot_for_write(ms, &mut iblk, ino, iblkaddr, idx, true);
             if phys == 0 {
                 ok = false;
@@ -9243,7 +9322,31 @@ pub fn mount_with_opts(dev_idx: usize, mount_point: &'static str, owner_pid: u32
     if data.split(',').any(|o| o == "fscore=0" || o == "fscore=1") {
         dbg_str("[f2fs] mount option fscore=0|1 ignored: f2fs is always served by fscore\n");
     }
-    mount_with(dev_idx, mount_point, owner_pid, read_only)
+    boot_mount(dev_idx, mount_point, owner_pid, read_only, Opts::of(data))
+}
+
+/// What a mount can choose. The last mount option for it says so, else the boot option. It holds as long as the volume is mounted.
+#[derive(Clone, Copy)]
+struct Opts {
+    /// `lxcp`, `nolxcp`, `f2fs.lxcp=1`: checkpoints in Linux's own form (`durable::lxcp`).
+    lx: bool,
+    /// `ssafix`, `nossafix`, `f2fs.ssafix=1`: look for wrong owner entries and put them right (`ssafix.rs`).
+    ssa: bool,
+}
+impl Opts {
+    fn of(data: &str) -> Opts {
+        let on = |yes: &str, no: &str, boot: &str| data.split(',').rev().find_map(|o| if o == yes { Some(true) } else { (o == no).then_some(false) })
+            .unwrap_or_else(|| drivers::nvidia_probe::cmdline_opt(boot).map_or(false, |v| v != 0));
+        Opts { lx: on("lxcp", "nolxcp", "f2fs.lxcp"), ssa: on("ssafix", "nossafix", "f2fs.ssafix") }
+    }
+}
+
+/// The two for /proc/mounts. `lx`: `None` when that option was not asked for.
+fn show_opts(port: u32, lx: Option<bool>, ssa: bool) {
+    vfs_server::set_mount_fs_opts(port, match (lx, ssa) {
+        (None, false) => "", (Some(true), false) => ",lxcp", (Some(false), false) => ",nolxcp",
+        (None, true) => ",ssafix", (Some(true), true) => ",lxcp,ssafix", (Some(false), true) => ",nolxcp,ssafix",
+    });
 }
 
 /// [`mount`], read-only when `read_only` (`mount -o ro`, MS_RDONLY): the
@@ -9252,8 +9355,12 @@ pub fn mount_with_opts(dev_idx: usize, mount_point: &'static str, owner_pid: u32
 /// volume on a disk the block layer refuses to write (an NVMe disk without
 /// `nvme.rw=1`).
 pub fn mount_with(dev_idx: usize, mount_point: &'static str, owner_pid: u32, read_only: bool) -> Option<u32> {
+    boot_mount(dev_idx, mount_point, owner_pid, read_only, Opts::of(""))
+}
+
+fn boot_mount(dev_idx: usize, mount_point: &'static str, owner_pid: u32, read_only: bool, opt: Opts) -> Option<u32> {
     // No sharing: a device that is already mounted is a failure here (boot-time callers never mount twice).
-    match mount_dev(dev_idx, mount_point, owner_pid, vfs_server::MountFlags { rdonly: read_only, ..Default::default() }, None) { MountRes::New(p) => Some(p), _ => None }
+    match mount_dev(dev_idx, mount_point, owner_pid, vfs_server::MountFlags { rdonly: read_only, ..Default::default() }, opt, None) { MountRes::New(p) => Some(p), _ => None }
 }
 
 /// What `mount_shared` did.
@@ -9277,10 +9384,19 @@ pub fn mount_shared(dev_idx: usize, mount_point: &'static str, ns_mp: &[u8], fl:
     if data.split(',').any(|o| o == "fscore=0" || o == "fscore=1") {
         dbg_str("[f2fs] mount option fscore=0|1 ignored: f2fs is always served by fscore\n");
     }
-    mount_dev(dev_idx, mount_point, 0, fl, Some(ns_mp))
+    let opt = Opts::of(data);
+    let r = mount_dev(dev_idx, mount_point, 0, fl, opt, Some(ns_mp));
+    if matches!(r, MountRes::Attached) && data.split(',').any(|o| o == "lxcp" || o == "nolxcp")
+        && lock_dev(dev_idx).is_some_and(|ms| ms.dur.lx.is_some() != opt.lx) {
+        dbg_str("[F2FS] lxcp/nolxcp ignored: the volume is mounted already, and keeps the form it has\n");
+    }
+    if matches!(r, MountRes::Attached) && data.split(',').any(|o| o == "ssafix") && lock_dev(dev_idx).is_some_and(|ms| !ms.ssa_want) {
+        dbg_str("[F2FS] ssafix ignored: the volume is mounted already without it\n");
+    }
+    r
 }
 
-fn mount_dev(dev_idx: usize, mount_point: &'static str, owner_pid: u32, fl: vfs_server::MountFlags, share: Option<&[u8]>) -> MountRes {
+fn mount_dev(dev_idx: usize, mount_point: &'static str, owner_pid: u32, fl: vfs_server::MountFlags, opt: Opts, share: Option<&[u8]>) -> MountRes {
     if !F2FS_SHRINKER_REG.swap(true, atomic::Ordering::Relaxed) { mm::shrink::register(&F2FS_SHRINKER); }
     // Pin the device from the first I/O (superblock) until the mount is registered: an rmmod of the
     // module that owns the disk sees the pin as busy.
@@ -9291,8 +9407,8 @@ fn mount_dev(dev_idx: usize, mount_point: &'static str, owner_pid: u32, fl: vfs_
     vfs_server::pin_mounting(dev);
     let mut shared = None;
     let mut again = false;
-    let mut r = mount_with_pinned(dev_idx, mount_point, owner_pid, fl, false, share, &mut shared, &mut again);
-    if again { r = mount_with_pinned(dev_idx, mount_point, owner_pid, fl, true, share, &mut shared, &mut again); }
+    let mut r = mount_with_pinned(dev_idx, mount_point, owner_pid, fl, opt, false, share, &mut shared, &mut again);
+    if again { r = mount_with_pinned(dev_idx, mount_point, owner_pid, fl, opt, true, share, &mut shared, &mut again); }
     vfs_server::unpin_mounting(dev);
     match (shared, r) { (Some(o), _) => o, (None, Some(p)) => MountRes::New(p), (None, None) => MountRes::Failed(-1) }
 }
@@ -9350,6 +9466,11 @@ impl Claim {
 impl Drop for Claim {
     fn drop(&mut self) { for d in MOUNTING.lock().iter_mut() { if *d == self.0 { *d = NO_DEV; } } }
 }
+/// The last checkpoint is in Linux's form and this mount writes the other one, which has every table block in copy 0.
+fn tables_to_copy0(dev: usize) -> bool {
+    vermap::to_copy0(dev, |a, b| mount_read(dev, a, b), |a, b| virtio_blk::write_block(dev, a, b), || durable::dflush(dev))
+}
+
 fn mounting(dev: usize) -> bool { MOUNTING.lock().contains(&dev) }
 
 /// The place in the mount table and the port of a mount that runs. Dropped before `done`: the mount failed, they are free again.
@@ -9363,6 +9484,7 @@ impl Drop for Place {
         CP_SEQ[self.idx].warm.store(false, atomic::Ordering::Relaxed);
         let _ = mag_teardown(self.idx);
         ro_overlay_clear(self.dev);
+        vermap::drop_dev(self.dev);
         port::close(self.port);
         vol::free_place(self.idx);
     }
@@ -9381,7 +9503,7 @@ const LOST_RO: &str = ": read-only with what is left, recent changes may be miss
 /// `salvage`: a read-write mount of this volume just failed on a lost block, and this read-only one shows what there is. It stays
 /// read-only, as does a mount that was asked to be read-only and finds a block lost: what could not be read is unknown, and the
 /// first checkpoint would drop it for good. Missing memory is no lost block: ENOMEM. `again`: the read-write mount wants that second try; nothing of it is left.
-fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, fl: vfs_server::MountFlags, salvage: bool,
+fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, fl: vfs_server::MountFlags, opt: Opts, salvage: bool,
                      share: Option<&[u8]>, shared_out: &mut Option<MountRes>, again: &mut bool) -> Option<u32> {
     let mut read_only = fl.rdonly || salvage;
     // Already mounted: share it (or refuse) before any further read of the volume.
@@ -9504,24 +9626,19 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         return None;
     }
 
-    // Lane f2fslayout: a checkpoint Linux's f2fs wrote. Its copy of our
-    // private area (journal header, own heads, orphans) is stale: drop the
-    // journal and take Linux's hot logs as this kernel's heads.
+    // Lane f2fslayout: a checkpoint without our private area. Linux's f2fs wrote it: its copy of that area (journal header, own
+    // heads, orphans) is stale, or the bytes are its version bitmaps. Or it is one of ours in Linux's form (`lxcp`).
     let foreign0 = rd0 && cp_is_foreign(&sb, &cp_buf0);
     let foreign1 = rd1 && cp_is_foreign(&sb, &cp_buf1);
-    for (f, b) in [(foreign0, &mut cp_buf0), (foreign1, &mut cp_buf1)] {
+    let lx_fits = lxcp::fits(&sb);
+    let mut own_lx = [None; 2];
+    for (k, f, b) in [(0, foreign0, &cp_buf0), (1, foreign1, &cp_buf1)] {
         if !f { continue; }
-        dbg_str("[F2FS] foreign checkpoint (Linux or fsck.f2fs wrote it); journal dropped\n");
-        w32(b, durable::CPJ_MAGIC_OFF, 0);
-        let (ds, ns) = (r32(b, CP_CUR_DATA_SEGNO), r32(b, CP_CUR_NODE_SEGNO));
-        let (db, nb) = (r16(b, CP_CUR_DATA_BLKOFF), r16(b, CP_CUR_NODE_BLKOFF));
-        w32(b, CP_OWN_HEADS, ds);
-        w32(b, CP_OWN_HEADS + 4, ns);
-        w16(b, CP_OWN_HEADS + 8, db);
-        w16(b, CP_OWN_HEADS + 10, nb);
+        if lx_fits.is_ok() { own_lx[k] = lxcp::ours(dev_idx, (sb.cp_blkaddr + k as u32 * pack_blks) as u64, b); }
+        if own_lx[k].is_none() { dbg_str("[F2FS] foreign checkpoint (Linux or fsck.f2fs wrote it); journal dropped\n"); }
     }
-    let (ver0, mut cp0) = CpInfo::parse_pack(&cp_buf0);
-    let (ver1, mut cp1) = CpInfo::parse_pack(&cp_buf1);
+    let (ver0, mut cp0) = CpInfo::parse_pack(&cp_buf0, foreign0);
+    let (ver1, mut cp1) = CpInfo::parse_pack(&cp_buf1, foreign1);
     cp0.active_pack = 0;
     cp1.active_pack = 1;
     // (one of them is a checkpoint, see above; a version 0 is none to go back to either)
@@ -9532,7 +9649,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     let mut nat_sum: Option<(u64, alloc::vec::Vec<u8>)> = None;
     for last in [false, true] {
         let (b, base) = if pick1 { (&cp_buf1, sb.cp_blkaddr + pack_blks) } else { (&cp_buf0, sb.cp_blkaddr) };
-        if !(if pick1 { foreign1 } else { foreign0 }) { break; }
+        if !(if pick1 { foreign1 } else { foreign0 }) || own_lx[pick1 as usize].is_some() { break; }
         // (its flags say so, and what follows makes the mount read-only)
         if cpflags::cp_large_nat_bitmap(r32(b, CP_CKPT_FLAGS)) { break; }
         match LinuxPack::of(&sb, b) {
@@ -9559,15 +9676,19 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     }
     // Its journal must read back whole, else the other pack, read-only: the journal was on the disk before the commit block was
     // written, so the disk damaged it since, and part of its blocks may be home already, which the older checkpoint does not fit.
-    let mut jnl = durable::read_journal(dev_idx, &sb, (sb.cp_blkaddr + if pick1 { pack_blks } else { 0 }) as u64,
-                                        if pick1 { &cp_buf1 } else { &cp_buf0 });
+    let journal = |one: bool| match (if one { foreign1 } else { foreign0 }, own_lx[one as usize], if one { &cp_buf1 } else { &cp_buf0 }) {
+        // Without a journal: only the place of the fsync records counts.
+        (true, Some(_), b) => Ok((alloc::vec::Vec::new(), alloc::vec::Vec::new(), lxcp::records_at(&sb, b))),
+        (true, None, _) => Ok((alloc::vec::Vec::new(), alloc::vec::Vec::new(), 1)),
+        (false, _, b) => durable::read_journal(dev_idx, &sb, (sb.cp_blkaddr + if one { pack_blks } else { 0 }) as u64, b),
+    };
+    let mut jnl = journal(pick1);
     if matches!(jnl, Err(durable::JErr::Bad)) && (if pick1 { ok0 } else { ok1 }) {
         mount_lost(dev_idx, "the newest checkpoint's journal, which is damaged", ": read-only with the checkpoint before it. Save the data, check the disk\n");
         if !read_only { *again = true; return None; }
         lost = true;
         pick1 = !pick1;
-        jnl = durable::read_journal(dev_idx, &sb, (sb.cp_blkaddr + if pick1 { pack_blks } else { 0 }) as u64,
-                                    if pick1 { &cp_buf1 } else { &cp_buf0 });
+        jnl = journal(pick1);
     }
     // Without its journal the newest checkpoint is the one before it, as far as the journal's blocks are not home yet.
     if matches!(jnl, Err(durable::JErr::Io | durable::JErr::Bad)) {
@@ -9584,7 +9705,11 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         }
     };
     let cp = if pick1 { cp1 } else { cp0 };
-    let mut cp_orphans = durable::orphans_of(if pick1 { &cp_buf1 } else { &cp_buf0 });
+    let foreign = if pick1 { foreign1 } else { foreign0 };
+    // One of ours in Linux's form? (Is its count of reserved blocks right?)
+    let own_lx = own_lx[pick1 as usize];
+    let linux = foreign && own_lx.is_none();
+    let mut cp_orphans = if foreign { alloc::vec::Vec::new() } else { durable::orphans_of(if pick1 { &cp_buf1 } else { &cp_buf0 }) };
     // Linux orphan blocks (design f2fslxrw S7): `f2fs_orphan_block` = ino[1020],
     // reserved, blk_addr u16, blk_count u16 @4086, entry_count u32 @4088,
     // check_sum; they sit at pack + 1 + cp_payload, `start_sum - 1 - cp_payload`
@@ -9592,7 +9717,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     // (which never sets CP_ORPHAN_PRESENT) clears the flag as Linux would.
     let mut orphan_unread = false;
     let mut unread = false; // a block of the orphan list or of Linux's fsync records
-    if (if pick1 { foreign1 } else { foreign0 }) && cp.flags & CP_ORPHAN_PRESENT != 0 {
+    if foreign && cp.flags & CP_ORPHAN_PRESENT != 0 {
         let pb = if pick1 { &cp_buf1 } else { &cp_buf0 };
         let base = (sb.cp_blkaddr + if pick1 { pack_blks } else { 0 }) as u64 + 1 + sb.cp_payload as u64;
         let nblk = (r32(pb, CP_START_SUM) as u64).saturating_sub(1 + sb.cp_payload as u64);
@@ -9606,13 +9731,13 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             for q in 0..ec { cp_orphans.push(r32(&ob, 4 * q)); }
         }
         if !orphan_unread {
-            dbg_str("[F2FS] Linux orphan inodes to reap: "); dbg_dec(cp_orphans.len()); dbg_str("\n");
+            dbg_str(if linux { "[F2FS] Linux orphan inodes to reap: " } else { "[F2FS] orphan inodes to reap: " }); dbg_dec(cp_orphans.len()); dbg_str("\n");
         }
     }
     // Unknown-feature mask (lane f2fsrf): a newer kernel wrote a feature this
     // one does not understand; do not modify the volume.
     let pbuf = if pick1 { &cp_buf1 } else { &cp_buf0 };
-    let cp_tail = durable::cp_tail(pbuf);
+    let cp_tail = if own_lx.is_some() { 0 } else { durable::cp_tail(pbuf) };
     // (without the journal's blocks there is nothing the records fit on: `rf_start` is 0 then, no records)
     let records = match durable::records_of(dev_idx, &sb, cp.active_pack, cp.ver, rf_start, cp_tail) {
         Ok(r) => r,
@@ -9624,9 +9749,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             (alloc::vec::Vec::new(), 0, 0)
         }
     };
-    let incompat = if durable::cp_block_has_journal(pbuf) { r32(pbuf, durable::CPJ_INCOMPAT_OFF) } else { 0 };
+    let incompat = if !foreign && durable::cp_block_has_journal(pbuf) { r32(pbuf, durable::CPJ_INCOMPAT_OFF) } else { 0 };
     let unknown = incompat & !durable::CPJ_INCOMPAT_KNOWN;
-    let foreign = if pick1 { foreign1 } else { foreign0 };
     let mut lx_chain: alloc::vec::Vec<durable::LxChain> = alloc::vec::Vec::new();
     // A large NAT bitmap lives outside the commit block's private area: this
     // server cannot read or write that layout, and such a checkpoint is never
@@ -9643,7 +9767,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             Some("checkpoint flags ask for fsck or report an error")
         } else if cpflags::cp_unknown(fl) {
             Some("checkpoint flags that are not known here, or a resize that did not end")
-        } else if foreign && fl & CP_UMOUNT_FLAG == 0 && !{
+        } else if linux && fl & CP_UMOUNT_FLAG == 0 && !{
             // Unclean Linux shutdown: fine when the fsync chain (if any) can
             // be rolled forward here, and an orphan checkpoint needs no chain.
             match linux_chain(dev_idx, &sb, pbuf, fl) {
@@ -9679,11 +9803,30 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         dbg_str(": Linux-made volume; read-write is not supported yet, mounting read-only\n");
         read_only = true;
     }
-    if foreign {
-        if unknown != 0 {
-            dbg_str("[F2FS] the newest checkpoint carries unknown features; not mounting\n");
-            return None;
+    // The version bitmaps, for a checkpoint in Linux's form (a new one, or the one that is there), as they are on the disk.
+    let want_lx = match lx_fits {
+        Ok(()) => opt.lx,
+        Err(why) => {
+            if opt.lx {
+                dbg_str("[F2FS] "); dbg_str(virtio_blk::dev_path(dev_idx));
+                dbg_str(": lxcp ignored: "); dbg_str(why); dbg_str("\n");
+            }
+            false
         }
+    };
+    let mut bits = None;
+    if foreign && lx_fits.is_ok() && !cpflags::cp_large_nat_bitmap(cp.flags) && (own_lx.is_some() || (want_lx && !read_only)) {
+        match lxcp::bits_of(dev_idx, &sb, (sb.cp_blkaddr + if pick1 { pack_blks } else { 0 }) as u64, pbuf) {
+            Ok(b) => bits = Some(b),
+            Err(durable::JErr::NoMem) => { *shared_out = Some(MountRes::Failed(-12)); return None; }
+            Err(_) => {
+                mount_lost(dev_idx, "the checkpoint's version bitmaps", if read_only { ": not mounting\n" } else { LOST_RO });
+                if !read_only { *again = true; } else { *shared_out = Some(MountRes::Failed(-5)); }
+                return None;
+            }
+        }
+    }
+    if linux {
         let cp_addr = (sb.cp_blkaddr + if pick1 { pack_blks } else { 0 }) as u64;
         let mut miss = false;
         match linux_import(dev_idx, &sb, pbuf, cp_addr, read_only, nat_sum.as_ref(), &mut miss) {
@@ -9726,10 +9869,15 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         dbg_str(" is NOT a clean unmount: the previous shutdown was unclean (writes after it were lost)\n");
     }
 
-    let resv_mark = resv::mark(pbuf);
+    let resv_mark = if own_lx.is_some() { None } else { resv::mark(pbuf) };
+    // (Without the option no checkpoint says anything about the owner entries.)
+    let ssa_ok = opt.ssa && match own_lx { Some(known) => known.ssa, None => ssafix::known_good(pbuf, foreign, sb.big_cp()) };
     // Linux and fsck.f2fs keep the count themselves. (With a private area moved to the pack footer, a Linux pack has none to
     // judge; after a roll-forward of Linux's fsync chain the count is worth a check: both walk.)
-    let resv_linux = foreign && !sb.big_cp() && lx_chain.is_empty() && resv::linux_keeps_it(pbuf);
+    let resv_linux = match own_lx {
+        Some(known) => known.resv,
+        None => foreign && !sb.big_cp() && lx_chain.is_empty() && resv::linux_keeps_it(pbuf),
+    };
 
     // A slot in the global mount table. The claim kept every other mount of the device out, so there is no instance of it.
     let mut place = {
@@ -9750,6 +9898,29 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         Place { idx, port, dev: dev_idx, done: false }
     };
     let port = place.port;
+
+    // Which copies of the NAT and SIT blocks count (`vermap`). After the import of a checkpoint of Linux that is copy 0 for all.
+    let geo = lxcp::geo(&sb);
+    let mut lx_state = None;
+    if want_lx && !(linux && read_only) {
+        let state = (|| {
+            let base = match bits { Some(b) => b, None => vermap::Bits::new(&geo)? };
+            let live = if own_lx.is_some() { base.dup()? } else { vermap::Bits::new(&geo)? };
+            let map = live.dup()?;
+            Some((lxcp::LxCp::new(geo, live, base)?, map))
+        })();
+        let Some((state, map)) = state else { *shared_out = Some(MountRes::Failed(-12)); return None; };
+        if !vermap::put(dev_idx, geo, map) { *shared_out = Some(MountRes::Failed(-12)); return None; }
+        lx_state = Some(state);
+        dbg_str("[F2FS] "); dbg_str(virtio_blk::dev_path(dev_idx)); dbg_str(": checkpoints in Linux's form (lxcp)\n");
+    } else if let (true, Some(b)) = (own_lx.is_some(), bits) {
+        if !vermap::put(dev_idx, geo, b) { *shared_out = Some(MountRes::Failed(-12)); return None; }
+        if !read_only && !tables_to_copy0(dev_idx) {
+            mount_lost(dev_idx, "a block of the volume's tables", LOST_RO);
+            *again = true;
+            return None;
+        }
+    }
 
     // Build the mount state directly in its heap allocation, field by field.
     //
@@ -9786,6 +9957,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).valid_blocks).write(0);
         core::ptr::addr_of_mut!((*p).reserved_blocks).write(0);
         core::ptr::addr_of_mut!((*p).resv_bad).write(false);
+        core::ptr::addr_of_mut!((*p).ssa_ok).write(ssa_ok);
+        core::ptr::addr_of_mut!((*p).ssa_want).write(opt.ssa);
         core::ptr::addr_of_mut!((*p).resv_unwalkable).write(false);
         core::ptr::addr_of_mut!((*p).resv_replay).write(false);
         core::ptr::addr_of_mut!((*p).valid_nodes).write(0);
@@ -9828,6 +10001,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         // The emergency checkpoint's index arrays (never allocated later).
         (*p).dur.emerg_a = emerg_a;
         (*p).dur.emerg_b = emerg_b;
+        (*p).cache.lxcp = lx_state.is_some();
+        (*p).dur.lx = lx_state;
         uninit.assume_init()
     };
     durable::crash_arm(dev_idx, mount_point);
@@ -9924,11 +10099,11 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         // that recovered nothing writes nothing: like Linux, a read-only
         // workload (mmap read faults) must not touch the medium at mount.
         let lx_mount_cp = !durable::lx_enabled()
-            && (!foreign && ms.cp.flags & cpflags::CP_CRC_RECOVERY_FLAG != 0);
+            && (!linux && ms.cp.flags & cpflags::CP_CRC_RECOVERY_FLAG != 0);
         // Not a word of what the reap could not read may be committed.
         let mut stuck = !ms.read_only && io_err(dev_idx);
         ms.cache.run_bad = false;
-        if !stuck && (recovered > 0 || reaped > 0 || foreign || lx_mount_cp) && !ms.read_only {
+        if !stuck && (recovered > 0 || reaped > 0 || linux || lx_mount_cp) && !ms.read_only {
             // A commit that could not read or write what it needs leaves the volume as it was; the next mount recovers again.
             let _cp = if sched::irqctx::can_sleep() && sched::current_pid() != 0 { Some(CP_SEQ[place.idx].lock.lock()) } else { None };
             stuck = !write_checkpoint(ms, false) && io_err(dev_idx);
@@ -9955,7 +10130,11 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     vfs_server::register_mount(slot, mount_point, port, device_str, "f2fs", vfs_server::MountFlags { rdonly: read_only, ..fl });
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, &F2FS_FAST); }
     ownerfix::at_mount(port);
-    if let Some(mut ms) = lock_vol(port) { ms.mounting = false; }
+    if let Some(mut ms) = lock_vol(port) {
+        ms.mounting = false;
+        if want_lx || opt.ssa { show_opts(port, want_lx.then_some(ms.dur.lx.is_some()), opt.ssa); }
+    }
+    ssafix::start(port);
 
     Some(port)
 }
@@ -10279,7 +10458,10 @@ pub fn unmount_ex(mount_point: &str, port: u32) -> Option<isize> {
     // us, so release its pins now.
     MMAP_PINS.lock().retain(|&(p, _)| p != ms.port);
     ro_overlay_clear(ms.dev);
+    vermap::drop_dev(ms.dev);
     trim::lost_keep(ms.dev, core::mem::take(&mut ms.trim_lost));
+    // (After a lazy unmount only a door still leads to the port, which another mount may get.)
+    vfs_server::close_doors(ms.port);
     // Close IPC port (implicitly unregisters handler)
     port::close(ms.port);
     // Unregister from VFS
@@ -10342,6 +10524,7 @@ pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> 
         let now = lock_vol(port).map(|m| m.read_only);
         if let Some(now) = now { fsimpl::remounted(port, now); }
     }
+    if r == 0 && was_ro && !ro { ssafix::start(port); }
     r
 }
 
@@ -10403,6 +10586,9 @@ fn remount_locked(port: u32, ro: bool, busy: &dyn Fn() -> bool, counted: Option<
         // Linux-made volume: stays read-only (design f2fslxrw).
     } else if !ro && ms.read_only && (ms.salvage || io_err(ms.dev)) {
         dbg_str("[F2FS] remount rw refused: a block could not be read, or the volume needs a new mount to be writable (see the mount's messages)\n");
+        rc = -30;
+    } else if !ro && ms.read_only && ms.dur.lx.is_none() && !tables_to_copy0(ms.dev) {
+        dbg_str("[F2FS] remount rw refused: a block of the volume's tables could not be read or written\n");
         rc = -30;
     } else if !ro && ms.read_only {
         ms.set_ro(false);

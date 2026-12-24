@@ -61,6 +61,14 @@ impl<'a, H> PacketBuffer<'a, H> {
         }
     }
 
+    /// LEANDROS: see `Held::count_for`.
+    pub fn count_for(&mut self, owner: u16, count: fn(u16, usize)) {
+        self.metadata_ring.count_for(owner, count);
+        self.payload_ring.count_for(owner, count);
+    }
+    /// LEANDROS: see `Held::counted_for`.
+    pub fn counted_for(&self) -> u16 { self.payload_ring.counted_for() }
+
     /// Query whether the buffer is empty.
     pub fn is_empty(&self) -> bool {
         self.metadata_ring.is_empty()

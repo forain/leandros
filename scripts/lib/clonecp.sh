@@ -3,10 +3,10 @@
 #                      (APFS clonefile on Darwin, reflink on Linux XFS/btrfs),
 #                      falling back to a plain copy.
 #   file_size FILE     size in bytes.
-if [ "$(uname -s)" = "Darwin" ]; then
-    clone_cp() { cp -c "$@"; }
-    file_size() { stat -f %z "$1"; }
-else
+# Asked of the tools and not of uname: on a Mac GNU's cp and stat may come first in PATH.
+if cp --version >/dev/null 2>&1; then
     clone_cp() { cp --reflink=auto -a "$@"; }
-    file_size() { stat -c %s "$1"; }
+else
+    clone_cp() { cp -c "$@" 2>/dev/null || cp "$@"; }
 fi
+file_size() { stat -c %s "$1" 2>/dev/null || stat -f %z "$1"; }

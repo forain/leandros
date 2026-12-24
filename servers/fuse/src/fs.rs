@@ -616,8 +616,7 @@ impl InodeOps for FuseFs {
         self.known(dir)?;
         if !valid_name(name) { return Err(if name.len() > NAME_MAX { ENAMETOOLONG } else { EINVAL }); }
         let cr = Self::cr(cx);
-        let (perm, umask) = (mode & 0o7777, (mode >> 16) & 0o777);
-        let pm = perm & !umask;
+        let (pm, umask) = self.new_mode(mode);
         let want = match n { NewNode::Dir => S_IFDIR, NewNode::Symlink(_) => S_IFLNK, NewNode::Reg => S_IFREG, NewNode::Chr(_) => S_IFCHR, NewNode::Blk(_) => S_IFBLK,
                              NewNode::Fifo => S_IFIFO, NewNode::Sock => S_IFSOCK, NewNode::Whiteout | NewNode::Tmpfile => return Err(EOPNOTSUPP) };
         let ent = match n {
@@ -654,8 +653,7 @@ impl InodeOps for FuseFs {
         self.known(dir)?;
         if !valid_name(name) { return Err(if name.len() > NAME_MAX { ENAMETOOLONG } else { EINVAL }); }
         let cr = Self::cr(cx);
-        let (perm, umask) = (mode & 0o7777, (mode >> 16) & 0o777);
-        let pm = perm & !umask;
+        let (pm, umask) = self.new_mode(mode);
         if self.st.lock().no_create { return self.mknod(dir, name, S_IFREG | pm, 0, umask, &cr).map(|e| (e, None)); }
         // The caller's open flags go to the server as they are (O_CREAT/O_EXCL/O_TRUNC/O_APPEND included).
         let mut h = [0u8; 16];
@@ -775,6 +773,11 @@ fn xname(ns: XattrNs, name: &[u8]) -> Vec<u8> {
 }
 
 impl FuseFs {
+    /// The permissions a request to make a file carries, and the umask: taken off already unless the daemon does that itself.
+    fn new_mode(&self, mode: u32) -> (u32, u32) {
+        let (perm, umask) = (mode & 0o7777, (mode >> 16) & 0o777);
+        (if self.init().flags & px::F_DONT_MASK != 0 { perm } else { perm & !umask }, umask)
+    }
     fn mknod(&self, dir: Ino, name: &[u8], mode: u32, dev: u64, umask: u32, cr: &Cr) -> R<Entry> {
         let mut h = [0u8; 16];
         let rd = (((dev >> 8) & 0xfff) as u32) << 8 | (dev & 0xff) as u32;
@@ -936,8 +939,10 @@ impl FileOps for FuseFs {
         let mut b = [0u8; 24];
         p64(&mut b, 0, fh.0);
         // Nobody reads the result of a close at the end of a process, and the daemon may be that process.
-        if kenv::fatal() { return self.send(FLUSH, ino.0, &cr, &[&b]); }
-        match self.call(FLUSH, ino.0, &cr, &[&b]) {
+        // Inside `exit()` with `sched.killunwind=1` there is time for the answer, but not for ever.
+        let exit = kenv::in_exit().is_some();
+        if !exit && kenv::fatal() { return self.send(FLUSH, ino.0, &cr, &[&b]); }
+        match self.request(FLUSH, ino.0, None, &cr, &[&b], &Wait { keep: true, exit, ..Wait::default() }) {
             Err(e) if e == ENOSYS => { self.no_flush.store(true, Relaxed); Ok(()) }
             r => r.map(|_| ()),
         }

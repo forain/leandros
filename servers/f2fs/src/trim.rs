@@ -36,7 +36,7 @@ const RUNS: usize = 1024;
 /// The `discard` option: segments in the queue, and the shortest run that is sent (64 KiB, as Linux's f2fs in the background).
 const QUEUE_SEGS: usize = 4096;
 const ONLINE_MIN: u64 = 64 << 10;
-/// Runs per second and volume.
+/// Runs per second and volume. A segment has at most 30 of `ONLINE_MIN`.
 const ONLINE_RUNS: usize = 256;
 
 /// One per volume (`MountState::trim_lock`).
@@ -198,7 +198,7 @@ fn worker() -> ! {
 }
 
 /// One batch of the queue of `port`. False: the option is not on (any more).
-fn online(port: u32) -> bool {
+pub(crate) fn online(port: u32) -> bool {
     let Some(Some((dev, lock, idle))) = with_mount(port, |ms| ms.trim_queue.as_ref().map(|q| (ms.dev, ms.trim_lock.clone(), q.is_empty() || ms.read_only))) else { return false };
     if idle { return true; }
     let bs = BLOCK_SIZE as u64;
@@ -238,8 +238,17 @@ pub(crate) fn fitrim(port: u32, pid: u32, user: usize) -> i64 {
     let range = (start.div_ceil(bs), (start.saturating_add(len) / bs).min(blocks));
     // Shorter runs than the disk's unit would do nothing.
     let min = minlen.max(unit).div_ceil(bs).max(1);
+    match trim_volume(port, dev, &lock, range, min) {
+        Err(e) => e,
+        Ok(done) => if sched::uaccess::write_user::<[u64; 3]>(user, [start, done, minlen]) { 0 } else { -14 },
+    }
+}
+
+/// FITRIM of the blocks in `range` that lie in runs of `min` and more: the bytes, or the errno.
+pub(crate) fn trim_volume(port: u32, dev: usize, lock: &Lock, range: (u64, u64), min: u64) -> Result<u64, i64> {
+    let bs = BLOCK_SIZE as u64;
     let mut runs = alloc::vec::Vec::new();
-    if runs.try_reserve_exact(RUNS).is_err() { return -12; }
+    if runs.try_reserve_exact(RUNS).is_err() { return Err(-12); }
 
     let _one = lock.lock();
     let mut rc = if checkpoint_unlocked(port, None, CpWhy::Sync).is_ok() { 0 } else { -5 };
@@ -255,7 +264,5 @@ pub(crate) fn fitrim(port: u32, pid: u32, user: usize) -> i64 {
         if n.end { break; }
         seg = n.seg;
     }
-    if rc != 0 { return rc; }
-    if !sched::uaccess::write_user::<[u64; 3]>(user, [start, done, minlen]) { return -14; }
-    0
+    if rc != 0 { Err(rc) } else { Ok(done) }
 }

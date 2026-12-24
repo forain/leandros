@@ -1722,6 +1722,12 @@ impl<'a> Socket<'a> {
         self.set_state(State::Closed);
     }
 
+    /// LEANDROS: see `Held::count_for`.
+    pub fn count_for(&mut self, owner: u16, count: fn(u16, usize)) {
+        self.rx_buffer.count_for(owner, count);
+        self.tx_buffer.count_for(owner, count);
+    }
+
     /// LEANDROS: `abort` for a socket that nobody reads or writes any more: its
     /// buffers are freed now, not when the RST has been sent. While a reservation
     /// points into them (`pins`), and with loans, they stay.

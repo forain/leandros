@@ -459,6 +459,7 @@ fn route_l3(sbr: Sid, sport: Sid, t: &Tgt, mut f: Vec<u8>, again: bool) {
         f.truncate(14 + len);
     }
     let dip = [f[30], f[31], f[32], f[33]];
+    let mut rules = nfnl::DnatPorts::NONE; // before the guard, so that it goes after it
     let mut st = FWD.lock();
     USED.store(true, Ordering::Relaxed);
     let Some((tmac, tport)) = st.lrn.iter().find(|l| l.br == t.br && l.ip == dip).map(|l| (l.mac, l.port)) else {
@@ -475,7 +476,7 @@ fn route_l3(sbr: Sid, sport: Sid, t: &Tgt, mut f: Vec<u8>, again: bool) {
     if let Some((addr, p, mark)) = from {
         let now = sched::monotonic_ns();
         if !make_room(&mut st, Holder::Port(sport)) { return; }
-        let Some(nat) = free_nat(&mut st, p.proto, &nfnl::dnat_ports(0)) else { return };
+        let Some(nat) = free_nat(&mut st, p.proto, rules.ask(0)) else { return };
         let (bmac, cmac): ([u8; 6], [u8; 6]) = (f[0..6].try_into().unwrap(), f[6..12].try_into().unwrap());
         // `hair` finds the rest of the flow, both ways.
         st.ct.push(Ct { proto: p.proto, nat, cip: p.src, cport: p.sport, cmac, br: sbr, port: sport, bmac, rip: p.dst, rport: p.dport,
@@ -555,7 +556,7 @@ fn ingress(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, p: Pkt, again: boo
                 (p.sport, p.src)
             } else {
             let mut pick = None;
-            let claimed = if nfnl::has_tables(0) { nfnl::dnat_ports(0) } else { Vec::new() };
+            let claimed = nfnl::dnat_ports(0);
             for _ in 0..16 {
                 let mut g = FWD.lock();
                 if !make_room(&mut g, Holder::Port(port)) { return; }
@@ -706,6 +707,7 @@ pub(crate) fn nic_rx(nic: u8, buf: &[u8], again: bool) -> bool {
     }
     if buf[12] != 0x08 || buf[13] != 0x00 || (buf[23] != PROTO_UDP && buf[23] != PROTO_ICMP && buf[23] != PROTO_TCP) { return false; }
     if buf[23] == PROTO_UDP { stat(S_NICRX_UDP); }
+    let mut rules = nfnl::DnatPorts::NONE; // before the guard, so that it goes after it
     let mut st = FWD.lock();
     let any_nft = st.ct.is_empty() && nfnl::has_tables(0);
     if st.ct.is_empty() && !any_nft { return false; }
@@ -717,7 +719,7 @@ pub(crate) fn nic_rx(nic: u8, buf: &[u8], again: bool) -> bool {
     reopen(&mut st.ct, p.proto, p.flags, key);
     let first = !st.ct.iter().any(|e| key(e));
     if first {
-        match new_in(&mut st, nic, &p, now, &f, again) { 0 => return false, 1 => return true, _ => {} }
+        match new_in(&mut st, nic, &p, now, &f, again, &mut rules) { 0 => return false, 1 => return true, _ => {} }
     }
     let Some(e) = st.ct.iter_mut().find(|e| key(e)) else { if p.proto == PROTO_UDP { stat(S_NICRX_MISS); } return false };
     if p.proto == PROTO_UDP { stat(S_NICRX_HIT); }
@@ -1149,7 +1151,7 @@ fn is_new_flow(p: &Pkt) -> bool { p.proto == PROTO_UDP || (p.proto == PROTO_TCP 
 
 /// A new packet from the NIC to an address of this host: PREROUTING DNAT, then FORWARD must accept.
 /// Creates an In entry. 0 = not ours (pass to the stack), 1 = dropped, 2 = entry created.
-fn new_in(st: &mut St, nic: u8, p: &Pkt, now: u64, frame: &[u8], again: bool) -> u8 {
+fn new_in(st: &mut St, nic: u8, p: &Pkt, now: u64, frame: &[u8], again: bool, rules: &mut nfnl::DnatPorts) -> u8 {
     if !is_new_flow(p) || !crate::iface::is_nic_addr(p.dst) { return 0; }
     let Some(mut m) = rule_pkt(frame, nic_if(nic), again) else { return 1 };
     m.local = true;
@@ -1174,7 +1176,7 @@ fn new_in(st: &mut St, nic: u8, p: &Pkt, now: u64, frame: &[u8], again: bool) ->
     if !make_room(st, Holder::Out4(p.src)) { return 1; }
     let via = match from {
         None => ([0; 4], 0),
-        Some(a) => match free_nat(st, p.proto, &nfnl::dnat_ports(0)) { Some(c) => (a, c), None => return 1 },
+        Some(a) => match free_nat(st, p.proto, rules.ask(0)) { Some(c) => (a, c), None => return 1 },
     };
     st.ct.push(Ct { proto: p.proto, nat: p.dport, cip, cport, cmac, br: t.br, port, bmac: t.mac, rip: p.src, rport: p.sport,
         nic, nicip: p.dst, last: now, replied: false, tcp: Track::NEW, talk: Talk::new(now),
@@ -1222,6 +1224,7 @@ fn reply_in(br: Sid, port: Sid, f: &mut Vec<u8>, p: &Pkt) -> bool {
 /// egress bridge's own address (masquerade, as netavark's SETMARK rules ask) and a NAT port.
 fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt, again: bool) -> bool {
     let now = sched::monotonic_ns();
+    let mut rules = nfnl::DnatPorts::NONE; // before the guard, so that it goes after it
     let mut st = FWD.lock();
     // An echo tells its direction itself: both sides use the same id.
     let (ask, answer) = if p.proto == PROTO_ICMP { (f[14 + p.ihl] == 8, f[14 + p.ihl] == 0) } else { (true, true) };
@@ -1267,7 +1270,7 @@ fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt, again: bool
             return true;
         };
         if !make_room(&mut st, Holder::Port(port)) { return true; }
-        let nat = if !masq { 0 } else { match free_nat(&mut st, p.proto, &nfnl::dnat_ports(0)) { Some(c) => c, None => return true } };
+        let nat = if !masq { 0 } else { match free_nat(&mut st, p.proto, rules.ask(0)) { Some(c) => c, None => return true } };
         let cmac: [u8; 6] = f[6..12].try_into().unwrap();
         st.ct.push(Ct { proto: p.proto, nat, cip: p.src, cport: p.sport, cmac, br, port, bmac, rip: p.dst, rport: p.dport,
             nic: 0, nicip: t.addr, last: now, replied: false, tcp: Track::NEW, talk: Talk::new(now),

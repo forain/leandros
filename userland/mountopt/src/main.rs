@@ -19,6 +19,7 @@ extern "C" {
     fn setuid(id: c_uint) -> c_int;
     fn fork() -> c_int;
     fn unshare(flags: c_int) -> c_int;
+    fn setns(fd: c_int, ty: c_int) -> c_int;
     fn chroot(p: *const c_char) -> c_int;
     fn pause() -> c_int;
     fn kill(pid: c_int, sig: c_int) -> c_int;
@@ -1136,6 +1137,74 @@ fn detached(t: &mut T) {
     um(&a);
 }
 
+/// Names below an open directory of a file system that nothing shows any more (MNT_DETACH of its only mount), and its device number,
+/// which the next mount does not get meanwhile.
+fn detached_whole(t: &mut T) {
+    use std::os::unix::fs::MetadataExt;
+    let a = d("a");
+    let s = format!("{a}/s");
+    let make = |x: &str| mnt(&["-t", "tmpfs", "none", &a]).0 == 0 && fs::create_dir(&s).is_ok() && fs::write(format!("{s}/f"), x).is_ok();
+    let ready = make("old");
+    let Ok(dir) = fs::File::open(&s) else { return t.check("mo_detached_whole", false, ready) };
+    let read = |n: &str| ofile(&dir, n, 0).ok().and_then(|f| std::io::read_to_string(f).ok()).unwrap_or_default();
+    let dev = || dir.metadata().map_or(0, |m| m.dev());
+    let before = (read("f"), dev());
+    let u = unsafe { umount2(cs(&a).as_ptr(), 2) };
+    let after = (read("f"), dev());
+    let new = make("new");
+    let other = fs::metadata(&s).map_or(0, |m| m.dev());
+    let last = (read("f"), dev());
+    let free = um(&a);
+    t.check("mo_detached_whole", ready && u == 0 && new && free && before.0 == "old" && after == before && last == before && other != before.1, (u, new, free, before, after, last, other));
+}
+
+/// Nothing is left of mounts that were unmounted lazily or went with their namespace, in use or not: neither a device number nor
+/// (LeandrOS only) a way into them.
+fn detached_ends(t: &mut T) {
+    use std::collections::BTreeSet;
+    const N: usize = 100;
+    let (a, l, u, w) = (d("a"), d("dl"), d("du"), d("dw"));
+    for x in [&l, &u, &w] { let _ = fs::create_dir_all(x); }
+    let _ = fs::write(format!("{l}/f"), "x");
+    let opts = cs(&format!("lowerdir={l},upperdir={u},workdir={w}"));
+    let on = |kind: &str| unsafe { mount(cs("none").as_ptr(), cs(&a).as_ptr(), cs(kind).as_ptr(), 0, if kind == "tmpfs" { std::ptr::null() } else { opts.as_ptr().cast() }) } == 0;
+    let off = || unsafe { umount2(cs(&a).as_ptr(), 2) } == 0;
+    let doors = || fs::read_to_string("/proc/mntselftest").ok().and_then(|s| s.lines().find_map(|l| l.strip_prefix("doors=")?.parse::<usize>().ok()));
+    let home = fs::File::open("/proc/self/ns/mnt");
+    for kind in ["overlay", "tmpfs"] {
+        if !on(kind) { println!("mo_ends_{kind}: SKIP ({})", std::io::Error::last_os_error()); continue; }
+        off();
+        for way in ["idle", "used", "ns"] {
+            let before = doors();
+            let (mut devs, mut bad) = (BTreeSet::new(), 0);
+            for _ in 0..N {
+                if way == "ns" {
+                    // The directory stays open while its namespace ends: the child goes back to this one.
+                    let Ok(home) = &home else { bad += 1; continue };
+                    let r = in_child(|| {
+                        if unsafe { unshare(0x20000) } != 0 || unsafe { mount(std::ptr::null(), c"/".as_ptr(), std::ptr::null(), 0x44000, std::ptr::null()) } != 0 || !on(kind) { return 1; }
+                        let Ok(f) = fs::File::open(&a) else { return 2 };
+                        if unsafe { setns(home.as_raw_fd(), 0x20000) } != 0 { return 3; }
+                        // (A namespace that ended is cleared away by the next call that looks at mounts.)
+                        let same = unsafe { umount2(c"/nowhere".as_ptr(), 0) } != 0 && f.metadata().is_ok();
+                        if same { 0 } else { 4 }
+                    });
+                    bad += (r != 0) as i32;
+                }
+                if !on(kind) { bad += 1; continue; }
+                devs.insert(fs::metadata(&a).map_or(0, |m| m.dev()));
+                let f = (way == "used").then(|| fs::File::open(&a));
+                bad += (!off() || f.as_ref().is_some_and(|f| f.is_err())) as i32;
+            }
+            // The end of a mount in use may be another thread's.
+            let mut after = doors();
+            for _ in 0..40 { if after <= before { break; } std::thread::sleep(std::time::Duration::from_millis(50)); after = doors(); }
+            t.check(&format!("mo_ends_{kind}_{way}"), bad == 0 && devs.len() < N / 4 && after <= before, (bad, devs.len(), before, after));
+        }
+    }
+    for x in [&l, &u, &w] { let _ = fs::remove_dir_all(x); }
+}
+
 /// The flags a mount had last count for its open files once it is gone, not those at the open; also while the last
 /// descriptor on it is closed.
 fn detached_flags(t: &mut T) {
@@ -1580,8 +1649,15 @@ fn cwd_held(t: &mut T) {
         let e = unsafe { umount2(cs(&a).as_ptr(), 0) };
         if e == 0 || errno_of(std::io::Error::last_os_error()) != 16 { return 2; }
         if unsafe { umount2(cs(&a).as_ptr(), 2) } != 0 || fs::metadata(&s).is_ok() { return 3; }
-        if text("f") != "below" || fs::write("h", "y").is_err() || text("h") != "y" { return 4; }
+        if text("f") != "below" { return 4; }
+        if fs::write("h", "y").is_err() { return 7; }
+        if text("h") != "y" { return 8; }
         if in_child(|| if text("h") == "y" { 0 } else { 1 }) != 0 { return 5; }
+        // Another mount in its place, with the same names, is not where the task is.
+        let new = mnt(&["-t", "tmpfs", "none", &a]).0 == 0 && fs::create_dir(&s).is_ok() && fs::write(format!("{s}/f"), "new").is_ok();
+        let still = text("f") == "below" && text("h") == "y" && text(&format!("{s}/f")) == "new";
+        if !um(&a) || !new { return 9; }
+        if !still { return 10; }
         if !go("/") || fs::metadata("h").is_ok() { return 6; }
         0
     });
@@ -2397,6 +2473,8 @@ fn main() {
     over_bind_flags(&mut t);
     covered_dirs(&mut t);
     bind_identity(&mut t);
+    detached_whole(&mut t);
+    detached_ends(&mut t);
     cwd_held(&mut t);
     umount_names(&mut t);
     proc_flags(&mut t);

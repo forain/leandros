@@ -369,6 +369,10 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
             drivers::blkdev::describe(x).map_or(false, |d| off < d.start_bytes.saturating_add(d.bytes) && d.start_bytes < off.saturating_add(len))
                 && (crate::f2fsfs::dev_mounted(x) || crate::fstype::dev_mounted(x))
         }),
+        fs_hits: |i, off, len| core::iter::once(i).chain(drivers::blkdev::part_indices(i)).any(|x| {
+            drivers::blkdev::describe(x).map_or(false, |d| off < d.start_bytes.saturating_add(d.bytes) && d.start_bytes < off.saturating_add(len))
+                && (crate::f2fsfs::dev_mounted(x) || crate::fstype::dev_mounted_here(x))
+        }),
         start_stop: |i, cdb| {
             let Some(op) = drivers::blockdev::start_stop_op(&cdb) else { return -25 };
             let _claim = if op & 1 == 0 { match drivers::blkdev::claim_eject(i) { Some(c) => Some(c), None => return -16 } } else { None };
@@ -465,6 +469,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // USB sticks become sdX block devices (and their partitions sdXN) before
     // userspace init runs, so its /dev/root lookup finds a USB root on the
     // first try; init still retries for 30 s for anything slower.
+    // Before the sticks are probed: usb-storage.discard, usb-storage.fua and usbms.wryield are looked up then.
+    drivers::nvidia_probe::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     drivers::usb_storage::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     drivers::usb_storage::init();
     // Read-only NVIDIA GPU probe (no-op unless an NVIDIA display function
@@ -472,7 +478,6 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // written out by the registration flush. Options: `nvprobe.*` on the
     // Limine cmdline.
     crate::warn_cmdline_truncated();
-    drivers::nvidia_probe::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     // PS/2 mouse / touchpad on the i8042 AUX port (needs the command line
     // for its psmouse.* knobs, and the xHCI handoff done).
     #[cfg(target_arch = "x86_64")]
@@ -631,6 +636,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     crate::kmod::autoload::boot(); // modules.load= / kmod=0
     net_server::init();
     sched::spawn(net_server::net_daemon, 0).map(|p| sched::set_comm(p, b"netd"));
+    // Mounts in use are detached by umount2 and by the end of a mount namespace; without it the latter's would stay for good.
+    crate::fsdetach::start_reaper();
     crate::netwatch::init();
     crate::tryboot::init();
     crate::softdog::init();

@@ -61,6 +61,8 @@ class Build:
         self.crates = sorted(set(re.findall(r"^ +Compiling (\S+) v", self.log, re.M)))
         self.steps = sorted(set(re.findall(rf"^  (\S+)-{arch}: runs \(", self.log, re.M)))
         print(f"  build {Build.n}: rc {self.rc}, {self.secs:.0f} s, compiled {self.crates}, steps {self.steps}", flush=True)
+        if Build.n > 1 and self.steps:   # why each ran: what a failed check has to say
+            print("\n".join("   " + x[:400] for x in re.findall(rf"^  \S+-{arch}: runs \(.*", self.log, re.M)), flush=True)
         if self.rc:
             print(self.log[-4000:])   # (a package that cannot be had is named well above the end)
 

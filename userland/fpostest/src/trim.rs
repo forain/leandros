@@ -151,36 +151,37 @@ pub fn online(o: &mut Out, dir: &str) {
     std::fs::create_dir_all(&d).expect("mkdir");
     let (mut p, mut w) = (Box::new(Page([0; 256 * 1024])), Box::new(Page([0; 256 * 1024])));
     // Of 128 files every second one goes, and new ones are written while the disk hears of it.
-    let mut round = |k: u64, bad: &mut String| -> u64 {
+    let mut round = |k: u64, bad: &mut String| -> (u64, u128) {
         for i in 0..128u64 { if !put(&format!("{d}/f{i}"), k * 1000 + i, &mut p) { *bad += &format!(" [write f{i}: errno {}]", errno()); } }
         unsafe { sync(); }
         let before = discarded(&dev);
         for i in (0..128).step_by(2) { let _ = std::fs::remove_file(format!("{d}/f{i}")); }
         unsafe { sync(); }
-        let mut n = 0;
+        let (mut n, t) = (0, std::time::Instant::now());
         for i in 0..40u64 {
             if !put(&format!("{d}/n{i}"), k * 1000 + 500 + i, &mut p) { *bad += " [write]"; }
             std::thread::sleep(std::time::Duration::from_millis(250));
             n = discarded(&dev) - before;
             if n >= 8 * MB as u64 / 512 && i >= 8 { break; }
         }
+        let took = t.elapsed().as_millis();
         for i in (1..128).step_by(2) { if !same(&format!("{d}/f{i}"), k * 1000 + i, &mut p, &mut w) { *bad += &format!(" [f{i} changed]"); } }
         for i in 0..8 { if !same(&format!("{d}/n{i}"), k * 1000 + 500 + i, &mut p, &mut w) { *bad += &format!(" [n{i}, written meanwhile, changed]"); } }
-        n * 512
+        (n * 512, took)
     };
     // 16 MiB were deleted.
-    let on = round(1, &mut bad);
-    if on < 8 * MB as u64 { bad += &format!(" [only {on} bytes were discarded in 10 s]"); }
+    let (on, ms) = round(1, &mut bad);
+    if on < 8 * MB as u64 { bad += &format!(" [only {on} bytes were discarded in {ms} ms]"); }
     let c = |s: &str| std::ffi::CString::new(s).unwrap();
     let remount = |opt: &str| unsafe { mount(c(&dev).as_ptr(), c(&at).as_ptr(), c("f2fs").as_ptr(), 32, c(opt).as_ptr().cast()) };
     if remount("nodiscard") != 0 { bad += &format!(" [remount: errno {}]", errno()); }
     if mount_of(dir).is_some_and(|m| m.2.split(',').any(|x| x == "discard")) { bad += " [still shown after nodiscard]"; }
     std::thread::sleep(std::time::Duration::from_secs(2)); // what was on its way
-    let off = round(2, &mut bad);
+    let off = round(2, &mut bad).0;
     if off != 0 { bad += &format!(" [{off} bytes were discarded with nodiscard]"); }
     if remount("discard") != 0 { bad += &format!(" [remount: errno {}]", errno()); }
     let _ = std::fs::remove_dir_all(&d);
-    o.say(bad.is_empty(), &name, "single", if bad.is_empty() { format!("{on} bytes discarded") } else { bad });
+    o.say(bad.is_empty(), &name, "single", if bad.is_empty() { format!("{on} bytes discarded in {ms} ms") } else { bad });
 }
 
 pub fn loop_discard(o: &mut Out, dir: &str) {

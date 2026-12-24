@@ -16,7 +16,7 @@ const F10: u64 = 2; const CTL10: u64 = 4; const D10: u64 = 5;
 /// Shared with the daemons: 0 = LOOKUPs of "d/wait", 1 = FORGETs of "d" while one waited, 2 = FALLOCATEs, 3 = RENAME2s,
 /// 4 = the events of the last POLL, 5 = what the device said to wrong writes (bits, see `wrong_writes`), 6 = FORGETs of "d"
 /// while no LOOKUP waited, 7 = answers to INTERRUPT that were taken: bit 0 EAGAIN, bit 1 ENOSYS to the one that came again,
-/// bit 2 one with a body was not.
+/// bit 2 one with a body was not, 8 = how long DESTROY takes, in 100 ms, 9 = answered DESTROYs, 10 = taken ones.
 static mut SH: *mut u32 = core::ptr::null_mut();
 unsafe fn sh(i: usize) -> u32 { SH.add(i).read_volatile() }
 unsafe fn add(i: usize) { SH.add(i).write_volatile(sh(i) + 1); }
@@ -97,7 +97,8 @@ unsafe fn daemon10(fd: i32, tag: u8) -> ! {
             43 => { add(2); err = -38; }
             45 => { add(3); err = -38; }
             17 => { p32(&mut out[16..], 40, 4096); p32(&mut out[16..], 44, 255); blen = 80; }
-            28 | 25 | 18 | 29 | 38 => {}
+            28 | 25 | 18 | 29 => {}
+            38 => { add(10); usleep(sh(8) * 100_000); add(9); }
             _ => err = -38,
         }
         p32(out, 0, (16 + blen) as u32); p32(out, 4, err as u32); p64(out, 8, uniq);
@@ -112,7 +113,8 @@ unsafe fn daemon10(fd: i32, tag: u8) -> ! {
 }
 
 /// Mount a daemon; (pid, result of mount(2)).
-unsafe fn mount10(at: &[u8], tag: u8, tail: &[u8], fstype: &[u8], src: &[u8]) -> (i32, i32) {
+unsafe fn mount10(at: &[u8], tag: u8, tail: &[u8], fstype: &[u8], src: &[u8]) -> (i32, i32) { mount10_flags(at, tag, tail, fstype, src, 0) }
+unsafe fn mount10_flags(at: &[u8], tag: u8, tail: &[u8], fstype: &[u8], src: &[u8], flags: u64) -> (i32, i32) {
     mkdir(at.as_ptr(), 0o755);
     let fd = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
     if fd < 0 { return (-1, -1); }
@@ -123,7 +125,7 @@ unsafe fn mount10(at: &[u8], tag: u8, tail: &[u8], fstype: &[u8], src: &[u8]) ->
     o[..head.len()].copy_from_slice(head);
     o[head.len()..head.len() + tail.len()].copy_from_slice(tail);
     o[3] = b'0' + (fd / 100 % 10) as u8; o[4] = b'0' + (fd / 10 % 10) as u8; o[5] = b'0' + (fd % 10) as u8;
-    let r = mount(src.as_ptr(), at.as_ptr(), fstype.as_ptr(), 0, o.as_ptr());
+    let r = mount(src.as_ptr(), at.as_ptr(), fstype.as_ptr(), flags as _, o.as_ptr());
     let r = if r == 0 { 0 } else { -get_errno() };
     close(fd);
     (pid, r)
@@ -135,13 +137,161 @@ unsafe fn umount10(at: &[u8]) -> bool {
 }
 unsafe fn stat_err(p: &[u8]) -> i32 { let f = open(p.as_ptr(), O_RDONLY, 0); if f >= 0 { close(f); 0 } else { get_errno() } }
 
+const ALL: &[u8] = b"user_id=0,group_id=0,allow_other\0";
+/// Mount the device `src` as soon as it is free, for at most 20 s. The last result, and whether `n` DESTROYs were answered then.
+unsafe fn free_again(src: &[u8], n: u32) -> (i32, bool) {
+    let mut last = (-16, false);
+    for _ in 0..200 {
+        let (dp, r) = mount10(M10B, b'L', ALL, b"fuseblk\0", src);
+        last = (r, sh(9) >= n);
+        if r == 0 { umount10(M10B); }
+        if dp > 0 { kill_child(dp); }
+        if r != -16 { break; }
+        usleep(100_000);
+    }
+    last
+}
+
+/// What a `fuseblk` mount holds, and for how long.
+unsafe fn fuseblk_device() {
+    const VDA: &[u8] = b"/dev/vda\0";
+    const BLK: &[u8] = b"fuseblk\0";
+    // an umount that is killed while the daemon handles DESTROY: the device stays taken
+    for (sig, name) in [(9, &b"fuse10_umount_killed_in_destroy_keeps_device"[..]), (15, b"fuse10_umount_ended_in_destroy_keeps_device")] {
+        let (dp, r) = mount10(M10, b'M', ALL, BLK, VDA);
+        SH.add(8).write_volatile(30);
+        let (taken, n) = (sh(10), sh(9));
+        let p = fork();
+        if p == 0 { umount2(M10.as_ptr(), 0); exit(0); }
+        for _ in 0..500 { if sh(10) != taken { break; } usleep(10_000); }
+        let begun = sh(10) != taken;
+        syscall2(SYS_KILL, p as usize, sig);
+        let ended = { let mut st = 0i32; let mut e = false; for _ in 0..200 { if wait4(p, &mut st, 1, core::ptr::null_mut()) == p { e = true; break; } usleep(10_000); } e };
+        let before = sh(9) == n;
+        let (dq, busy) = mount10(M10B, b'N', ALL, BLK, VDA);
+        let still = sh(9) == n;
+        if busy == 0 { umount10(M10B); }
+        if dq > 0 { kill_child(dq); }
+        if !ended { kill_child(p); }
+        let (again, answered) = free_again(VDA, n + 1);
+        if dp > 0 { kill_child(dp); }
+        say(b"  begun="); num(begun as i64); say(b" ended="); num(ended as i64); say(b" before the answer="); num(before as i64); say(b" mount meanwhile="); num(busy as i64); say(b" later="); num(again as i64); say(b"\n");
+        verdict(name, r == 0 && begun && ended && (busy == -16 || !still) && again == 0 && answered);
+    }
+
+    // sync(2) of others does not wait for a daemon that is silent in DESTROY, and its end frees the device
+    let (dp, r) = mount10(M10, b'O', ALL, BLK, VDA);
+    SH.add(8).write_volatile(600);
+    let (taken, n) = (sh(10), sh(9));
+    let um = umount2(M10.as_ptr(), 2);
+    for _ in 0..500 { if sh(10) != taken { break; } usleep(10_000); }
+    let begun = sh(10) != taken;
+    let p = fork();
+    if p == 0 { syscall3(phase11::nr::SYNC, 0, 0, 0); exit(0); }
+    let synced = phase8::wait_ms(p, 25_000); // (a disk that stalls takes long, too)
+    if synced == -1 { kill_child(p); }
+    let silent = sh(9) == n;
+    verdict(b"fuse10_sync_passes_silent_destroy", r == 0 && um == 0 && begun && synced == 0 && silent);
+    if dp > 0 { kill_child(dp); }
+    SH.add(8).write_volatile(0);
+    let (again, _) = free_again(VDA, 0);
+    say(b"  after the daemon's end="); num(again as i64); say(b"\n");
+    verdict(b"fuse10_dead_daemon_frees_device", again == 0);
+
+    // a disk and its partition are the same bytes
+    let (dp, r) = mount10(M10, b'P', ALL, BLK, VDA);
+    let (dq, part) = mount10(M10B, b'Q', ALL, BLK, b"/dev/vda1\0");
+    if part == 0 { umount10(M10B); }
+    if dq > 0 { kill_child(dq); }
+    umount10(M10);
+    if dp > 0 { kill_child(dp); }
+    if part == -6 { say(b"  no /dev/vda1 here\n"); } else {
+        let (dp, r1) = mount10(M10, b'R', ALL, BLK, b"/dev/vda1\0");
+        let (dq, whole) = mount10(M10B, b'S', ALL, BLK, VDA);
+        if whole == 0 { umount10(M10B); }
+        if dq > 0 { kill_child(dq); }
+        umount10(M10);
+        if dp > 0 { kill_child(dp); }
+        say(b"  partition="); num(part as i64); say(b" whole disk="); num(whole as i64); say(b"\n");
+        verdict(b"fuse10_fuseblk_disk_or_partition", r == 0 && part == -16 && r1 == 0 && whole == -16);
+    }
+
+    // a loop device and its file are let go when the lazily unmounted file system is through
+    use leandros_libc::loopdev::{attach, LoopOpts};
+    const IMG: &[u8] = b"/tmp/fuse10.img\0";
+    let f = open(IMG.as_ptr(), O_RDWR | O_CREAT, 0o600);
+    static ZERO: [u8; 65536] = [0; 65536];
+    let sized = (0..16).all(|_| write(f, ZERO.as_ptr(), 65536) == 65536);
+    close(f);
+    match attach(IMG.as_ptr(), &LoopOpts { wanted: true, ..LoopOpts::default() }, false) {
+        Err(e) => { say(b"  loop device: errno "); num(e as i64); say(b"\n"); verdict(b"fuse10_loop_released_after_lazy_umount", false); }
+        Ok(a) => {
+            let dev = a.dev;
+            let (dp, r) = mount10(M10, b'T', ALL, BLK, &dev);
+            drop(a);
+            SH.add(8).write_volatile(10);
+            let n = sh(9);
+            let um = umount2(M10.as_ptr(), 2);
+            for _ in 0..500 { if sh(9) != n { break; } usleep(10_000); }
+            let answered = sh(9) != n;
+            SH.add(8).write_volatile(0);
+            if dp > 0 { kill_child(dp); } // (it has the device open, too)
+            // ENXIO: no file any more. Nothing here mounts or unmounts meanwhile.
+            let mut errno = 0;
+            for _ in 0..50 {
+                let l = open(dev.as_ptr(), O_RDONLY, 0);
+                let mut info = [0u64; 29];
+                errno = if l < 0 || ioctl(l, 0x4C05, info.as_mut_ptr() as usize) != 0 { get_errno() } else { 0 };
+                if l >= 0 { close(l); }
+                if errno != 0 { break; }
+                usleep(100_000);
+            }
+            say(b"  loop mount="); num(r as i64); say(b" status later="); num(errno as i64); say(b"\n");
+            verdict(b"fuse10_loop_released_after_lazy_umount", sized && r == 0 && um == 0 && answered && errno == 6);
+        }
+    }
+
+    // a device that can only be read: EROFS, also for a remount
+    match attach(IMG.as_ptr(), &LoopOpts { wanted: true, ..LoopOpts::default() }, true) {
+        Err(e) => { say(b"  loop device: errno "); num(e as i64); say(b"\n"); verdict(b"fuse10_fuseblk_read_only_device", false); }
+        Ok(a) => {
+            let (dq, rw) = mount10(M10, b'U', ALL, BLK, &a.dev);
+            if rw == 0 { umount10(M10); }
+            if dq > 0 { kill_child(dq); }
+            let (dp, ro) = mount10_flags(M10, b'V', ALL, BLK, &a.dev, 1);
+            let nul = core::ptr::null();
+            let re = if mount(nul, M10.as_ptr(), nul, 32, nul) == 0 { 0 } else { -get_errno() };
+            let um = umount10(M10);
+            if dp > 0 { kill_child(dp); }
+            say(b"  read-write="); num(rw as i64); say(b" read-only="); num(ro as i64); say(b" remount="); num(re as i64); say(b"\n");
+            verdict(b"fuse10_fuseblk_read_only_device", a.ro && rw == -30 && ro == 0 && re == -30 && um);
+        }
+    }
+    unlink(IMG.as_ptr());
+}
+
 pub unsafe fn phase10() {
-    const ALL: &[u8] = b"user_id=0,group_id=0,allow_other\0";
     let p = mmap(core::ptr::null_mut(), 4096, 3, 0x21, -1, 0); // MAP_SHARED | MAP_ANONYMOUS
     if p as isize == -1 { verdict(b"fuse10_shared_page", false); return; }
     SH = p as *mut u32;
     let (dp, r) = mount10(M10, b'A', ALL, b"fuse.t10\0", b"t10\0");
     verdict(b"fuse10_mount", r == 0);
+    let mut mb = [0u8; 16384];
+    let n = slurp(b"/proc/mounts\0", &mut mb).max(0) as usize;
+    verdict(b"fuse10_mounts_show_subtype", mb[..n].windows(24).any(|w| w == b" /tmp/fusemnt10 fuse.t10"));
+    // The options Linux shows: fusermount3 looks for `user_id` in /etc/mtab before a user may unmount.
+    let mut shown = true;
+    for (f, want) in [(&b"/proc/mounts\0"[..], &b" /tmp/fusemnt10 fuse.t10 rw"[..]), (b"/etc/mtab\0", b" /tmp/fusemnt10 fuse.t10 rw"),
+                      (b"/proc/self/mountinfo\0", b" - fuse.t10 t10 rw,user_id=")] {
+        let n = slurp(f, &mut mb).max(0) as usize;
+        let ok = mb[..n].split(|&c| c == b'\n').any(|l| {
+            let has = |w: &[u8]| l.windows(w.len()).any(|x| x == w);
+            has(want) && has(b",user_id=0,group_id=0,allow_other")
+        });
+        if !ok { say(b"  not in "); say(&f[..f.len() - 1]); say(b"\n"); }
+        shown &= ok;
+    }
+    verdict(b"fuse10_mounts_show_options", shown);
     if r != 0 { if dp > 0 { kill_child(dp); } return; }
 
     // drop_caches forgets every node, but not the directory in which a LOOKUP waits
@@ -298,10 +448,10 @@ pub unsafe fn phase10() {
     close(held);
     umount2(M10.as_ptr(), 2);
 
-    // fuseblk: the source must be a block device that nobody has mounted. Only the built-in FUSE has the type.
+    // fuseblk: the source must be a block device that nobody has mounted.
     let mut fb = [0u8; 1024];
     let n = slurp(b"/proc/filesystems\0", &mut fb).max(0) as usize;
-    if !fb[..n].windows(9).any(|w| w == b"\tfuseblk\n") { say(b"  no fuseblk here (FUSE is a module)\n"); return; }
+    verdict(b"fuse10_fuseblk_listed", fb[..n].windows(9).any(|w| w == b"\tfuseblk\n"));
     let (dp, r) = mount10(M10, b'D', ALL, b"fuseblk\0", b"none\0");
     let not_dev = r;
     if dp > 0 { kill_child(dp); }
@@ -320,4 +470,40 @@ pub unsafe fn phase10() {
     say(b"  fuseblk mount="); num(r as i64); say(b" second="); num(r2 as i64); say(b" after umount="); num(r3 as i64); say(b"\n");
     verdict(b"fuse10_fuseblk_claims_device", r == 0 && got == 1 && r2 == -16 && um && r3 == 0 && umount10(M10B));
     for p in [dp, dq, ds] { if p > 0 { kill_child(p); } }
+
+    // read-only and back: the kernel has nothing to finish on the device
+    let (dp, r) = mount10(M10, b'I', ALL, b"fuseblk\0", b"/dev/vda\0");
+    let nul = core::ptr::null();
+    let ro = mount(nul, M10.as_ptr(), nul, 32 | 1, nul); // MS_REMOUNT | MS_RDONLY
+    let f = open(b"/tmp/fusemnt10/f\0".as_ptr(), O_WRONLY, 0);
+    let refused = f < 0 && get_errno() == 30;
+    if f >= 0 { close(f); }
+    let rw = mount(nul, M10.as_ptr(), nul, 32, nul);
+    let f = open(b"/tmp/fusemnt10/f\0".as_ptr(), O_WRONLY, 0);
+    if f >= 0 { close(f); }
+    verdict(b"fuse10_fuseblk_remount", r == 0 && ro == 0 && refused && rw == 0 && f >= 0);
+    // umount waits until the daemon has answered DESTROY, for it writes the device then
+    SH.add(8).write_volatile(15);
+    let n = sh(9);
+    let um = umount10(M10);
+    let waited = sh(9) == n + 1;
+    if dp > 0 { kill_child(dp); }
+    say(b"  umount="); num(um as i64); say(b" answered before="); num(waited as i64); say(b"\n");
+    verdict(b"fuse10_fuseblk_umount_waits_for_destroy", r == 0 && um && waited);
+    // a lazy one does not wait, and the device is taken until then
+    let (dp, r) = mount10(M10, b'J', ALL, b"fuseblk\0", b"/dev/vda\0");
+    let n = sh(9);
+    let um = umount2(M10.as_ptr(), 2);
+    let at_once = sh(9) == n;
+    let (dq, busy) = mount10(M10B, b'K', ALL, b"fuseblk\0", b"/dev/vda\0");
+    let still = sh(9) == n;
+    if busy == 0 { umount10(M10B); }
+    if dq > 0 { kill_child(dq); }
+    let (again, answered) = free_again(b"/dev/vda\0", n + 1);
+    if dp > 0 { kill_child(dp); }
+    SH.add(8).write_volatile(0);
+    say(b"  lazy umount="); num(um as i64); say(b" at once="); num(at_once as i64); say(b" mount meanwhile="); num(busy as i64); say(b" later="); num(again as i64); say(b"\n");
+    // (`still`: a machine that stalled for longer than the daemon takes says nothing about the device.)
+    verdict(b"fuse10_fuseblk_lazy_umount_keeps_device", r == 0 && um == 0 && at_once && (busy == -16 || !still) && again == 0 && answered);
+    fuseblk_device();
 }

@@ -14,6 +14,10 @@ by the kernel (several checkpoints), then edited on the host between boots:
   bothbad  both packs' CRCs are corrupted: the mount must be refused, as on
            Linux, with the log line "both checkpoint packs fail their
            checks", no panic, and the image must be unchanged.
+  badjournal  one byte of the newest pack's journal is changed, its commit
+           block stays right: the mount must succeed read-only and say so, a
+           write must fail, the files must read back, and the image must be
+           unchanged.
   legacy   a fresh volume whose superblock `init_version` (both copies) is
            blanked, i.e. a legacy LeandrOS-format volume: the mount must be
            refused with the "unsupported legacy LeandrOS f2fs format" log
@@ -194,6 +198,42 @@ def main(argv):
     check("onebad: earlier data present, volume writable", "alpha" in w and "WROTE" in w, w[-120:])
     run("umount /mnt/cp")
     driver.cmd_stop()
+
+    # ---- the journal of the newest pack damaged, on the medium ----
+    # The guest stops right after a sync: the checkpoint of an umount that finds nothing left to write has an empty journal.
+    boot()
+    r = mount()
+    assert "MOUNT_OK" in r, r[-300:]
+    w = run("echo alpha > /mnt/cp/a.txt && sync && echo beta > /mnt/cp/b.txt && sync && echo gamma > /mnt/cp/c.txt && sync && echo SYNC_OK")
+    driver.cmd_stop()
+    b0, p0, b1, p1, j, v0, v1 = newest(img)
+    nb, nbuf = (b1, p1) if v1 > v0 else (b0, p0)
+    blocks = struct.unpack_from("<I", nbuf, fsckmod.CPJ_MAGIC_OFF + 4)[0]
+    # (header and at least one image, in front of the blocks at the pack's end: the byte is one of the journal's, not the commit block's)
+    ok = "SYNC_OK" in w and all(j) and 2 <= blocks < 400 and fsckmod.cp_crc_ok(p0) and fsckmod.cp_crc_ok(p1)
+    check("badjournal: the newest pack has a journal, in the pack", ok, f"({blocks} blocks, ver {v0}/{v1})")
+    if ok:
+        at = (nb + blocks) * 4096 + 100     # (in the last image)
+        with open(img, "r+b") as f:
+            f.seek(at)
+            x = f.read(1)[0]
+            f.seek(at)
+            f.write(bytes([x ^ 0xFF]))
+        h0 = hashlib.sha256(open(img, "rb").read()).hexdigest()
+        boot()
+        r = mount()
+        lg = dmesg()
+        check("badjournal: mounts", "MOUNT_OK" in r, r[-100:])
+        check("badjournal: logged", "the newest checkpoint's journal, which is damaged: read-only with the checkpoint before it" in lg
+              and f"checkpoint ver {min(v0, v1)} (mounting read-only)" in lg, lg[-400:])
+        w = run("echo x > /mnt/cp/new.txt 2>&1; echo WRC=$?; cat /mnt/cp/a.txt /mnt/cp/b.txt")
+        check("badjournal: write refused", "WRC=" in w and "WRC=0" not in w, w[-120:])
+        check("badjournal: earlier data readable", "alpha" in w and "beta" in w, w[-120:])
+        w = run("mount -o remount,rw /mnt/cp; echo z > /mnt/cp/later.txt; echo LRC=$?; sync; umount /mnt/cp && echo UMOUNT_OK")
+        check("badjournal: remount rw refused", "LRC=" in w and "LRC=0" not in w and "UMOUNT_OK" in w, w[-160:])
+        driver.cmd_stop()
+        check("badjournal: image untouched, also after a remount rw", hashlib.sha256(open(img, "rb").read()).hexdigest() == h0)
+    mkfs()
 
     # ---- both bad ----
     seed_volume()

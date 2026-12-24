@@ -139,6 +139,9 @@ impl PageStore for ModKStore {
     fn drop_file(&self, key: u64) { (self.ops.drop_file)(key) }
     fn wait(&self) { (self.ops.wait)() }
     fn oom_stall(&self) -> bool { (self.ops.oom_stall)() != 0 }
+    fn oom_hope(&self) -> usize {
+        if self.ops.size as usize >= core::mem::offset_of!(KStoreOps, oom_hope) + 8 { (self.ops.oom_hope)() } else { 0 }
+    }
     fn fatal(&self) -> bool { (self.ops.fatal)() != 0 }
     fn now_ns(&self) -> u64 { unsafe { kmod_abi::sys::kapi_monotonic_ns() }.max(1) }
     fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize { (self.ops.copy_raw)(dst, src, len) }

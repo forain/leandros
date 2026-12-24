@@ -159,7 +159,7 @@ for g in $GROUPS_; do
         umount /mnt/pfb-fback 2>/dev/null
         ;;
     fsc)
-        # A row that a file system cannot do yet has its errno instead of a number (LeandrOS writes no file data to xfs so far).
+        # A row that a file system cannot do yet has its errno instead of a number (LeandrOS shares no blocks on xfs: reflink).
         if fsmount xfs "" /mnt/pfb-xfs; then
             for c in copy copy_cfr reflink; do run1 fs_xfs "$B" fs $c /mnt/pfb-xfs "$fsecs"; done; umount /mnt/pfb-xfs
         else echo "perfab-guest: xfs mount failed, copy rows skipped" >&2; fi

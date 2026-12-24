@@ -29,16 +29,21 @@ const MIRROR_RX_SLOTS: usize = 256;
 /// Mirrors: smaller receive buffers than a primary's, but room for the
 /// largest datagram both ways (a send leaves through the mirror on the
 /// destination's interface; with 32 KiB a 64 KiB datagram never fit).
-fn new_mirror_socket() -> Option<udp::Socket<'static>> {
-    let rxb = alloc_net_buf(128 * 1024, 16 * 1024)?;
-    let txb = alloc_net_buf(128 * 1024, 8 * 1024)?;
+///
+/// They count for `cg`, the cgroup of the server. At its limit there is no mirror; the server does without one, so nobody has to end for it.
+fn new_mirror_socket(cg: u16) -> Option<udp::Socket<'static>> {
+    let lists = udp_lists(MIRROR_RX_SLOTS, 32);
+    let rxb = alloc_net_buf(128 * 1024, 16 * 1024, 8 * 1024 + lists, For::Cgroup(cg))?;
+    let txb = alloc_net_buf(128 * 1024, 8 * 1024, rxb.len() + lists, For::Cgroup(cg))?;
     // About what Linux's default receive buffer holds of small datagrams (212992 bytes, 768 each):
     // with 64 slots a sender on another CPU overran the reader before it was awake.
     let mut slots = alloc::vec::Vec::new();
     slots.try_reserve_exact(MIRROR_RX_SLOTS).ok()?;
     slots.resize(MIRROR_RX_SLOTS, udp::PacketMetadata::EMPTY);
-    let rx = udp::PacketBuffer::new(slots, rxb);
-    let tx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 32], txb);
+    let mut rx = udp::PacketBuffer::new(slots, rxb);
+    let mut tx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 32], txb);
+    rx.count_for(cg, sock_count);
+    tx.count_for(cg, sock_count);
     Some(udp::Socket::new(rx, tx))
 }
 
@@ -108,7 +113,8 @@ static MIRRORS: Mutex<alloc::collections::BTreeMap<u32, Mirrors>> =
 /// (`adopt`). Leaf lock, taken after MIRRORS when both are needed.
 /// (port, family): an AF_INET server's mirrors never hear v6 datagrams, nor a V6ONLY
 /// AF_INET6 server's v4 ones.
-static PORTS: Mutex<crate::latestack::Registry<(u16, Option<smoltcp::wire::IpVersion>, u16)>> = Mutex::new(crate::latestack::Registry::new());
+/// Last: the cgroup its sockets count for. The first of them holds the number.
+static PORTS: Mutex<crate::latestack::Registry<(u16, Option<smoltcp::wire::IpVersion>, u16, u16)>> = Mutex::new(crate::latestack::Registry::new());
 
 /// Stack `sid` was just built (wifi0, once its MAC is known): give every
 /// wildcard server a mirror there. Returns how many it carries. Caller
@@ -124,34 +130,53 @@ pub(crate) fn adopt(sid: Sid) -> usize {
     // from then on `release`/`collapse` own the mirror like any other.
     let mut missed = (0usize, 0u16);
     let n = crate::latestack::adopt(&snap, |e| iface::ns_sids(e.2).contains(&sid),
-        |ofd, pf| {
-            let (port, fam, _) = *pf;
-            let h = {
-                let mut stack = stack_for(sid);
-                let Some(s) = stack.as_mut() else { return false };
-                let Some(mut socket) = new_mirror_socket() else { missed = (missed.0 + 1, port); return false };
-                if socket.bind(port).is_err() { return false; }
-                if fam.is_some() { socket.set_family(fam); }
-                socket.set_reuseport(sock_opts(ofd).reuseport);
-                socket.set_owner(ofd);
-                if !s.socket_set.try_reserve_slot() { missed = (missed.0 + 1, port); return false; }
-                s.socket_set.add(socket)
-            };
-            // Commit only into a server that is still a wildcard one and
-            // has no socket there yet; otherwise the new one goes again.
-            let kept = match MIRRORS.lock().get_mut(&ofd) {
-                Some(m) if m.hs[sid as usize].is_none() => { m.set(sid, Some(h)); true }
-                _ => false,
-            };
-            if !kept {
-                let mut stack = stack_for(sid);
-                if let Some(s) = stack.as_mut() { release_inet_socket(s, h); }
-            }
-            kept
+        |ofd, pf| match put_on(sid, ofd, *pf) {
+            Ok(kept) => kept,
+            Err(()) => { missed = (missed.0 + 1, pf.0); false }
         },
         |_| true, |_| {});
     if missed.0 != 0 { iface::missed_sockets(sid, b"udp server", missed); }
     n
+}
+
+/// Give server `ofd` a socket on stack `sid`. `Ok(false)`: it has one, is no server any more, or there is no such stack. Err: no memory.
+fn put_on(sid: Sid, ofd: u32, (port, fam, _, cg): (u16, Option<smoltcp::wire::IpVersion>, u16, u16)) -> Result<bool, ()> {
+    let h = {
+        let mut stack = stack_for(sid);
+        let Some(s) = stack.as_mut() else { return Ok(false) };
+        let mut socket = new_mirror_socket(cg).ok_or(())?;
+        if socket.bind(port).is_err() { return Ok(false); }
+        if fam.is_some() { socket.set_family(fam); }
+        socket.set_reuseport(sock_opts(ofd).reuseport);
+        socket.set_owner(ofd);
+        if !s.socket_set.try_reserve_slot() { return Err(()); }
+        s.socket_set.add(socket)
+    };
+    // Commit only into a server that is still a wildcard one and
+    // has no socket there yet; otherwise the new one goes again.
+    let kept = match MIRRORS.lock().get_mut(&ofd) {
+        Some(m) if m.hs[sid as usize].is_none() => { m.set(sid, Some(h)); true }
+        _ => false,
+    };
+    if !kept {
+        let mut stack = stack_for(sid);
+        if let Some(s) = stack.as_mut() { release_inet_socket(s, h); }
+    }
+    Ok(kept)
+}
+
+/// Before server `ofd` is left with its socket on `sid` alone (`bounddev`): it has one there. False: no memory.
+pub(crate) fn ensure(ofd: u32, sid: Sid) -> bool {
+    if of(ofd).is_some_and(|hs| hs[sid as usize].is_some()) { return true; }
+    let e = PORTS.lock().snapshot().into_iter().find(|x| x.0 == ofd).map(|x| x.1);
+    let Some(e) = e else { return false };
+    if put_on(sid, ofd, e).is_ok() { return of(ofd).is_some_and(|hs| hs[sid as usize].is_some()); }
+    // At the limit of the caller's own cgroup: `handle` makes room and calls again.
+    if e.3 == mm::memcg::current() {
+        let least = sock_pages(24 * 1024);
+        if let Err(node) = mm::memcg::room(e.3, least) { mm::memcg::refuse(node, least); }
+    }
+    false
 }
 
 /// The per-stack sockets of description `ofd` (`None` = not a wildcard
@@ -241,11 +266,13 @@ pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle, port: 
     if ofd == 0 { return; }
     let mut hs = Mirrors::new(psid);
     hs.set(psid, Some(primary));
+    // The primary's: whoever takes a server off its interface (`bounddev`) may be in another one.
+    let cg = stack_for(psid).as_ref().and_then(|s| s.socket_set.try_get::<udp::Socket>(primary)).map_or(0, |u| u.counted_for());
     for sid in iface::ns_sids(ns) {
         if sid == psid { continue; }
         let mut stack = stack_for(sid);
         let Some(s) = stack.as_mut() else { continue };
-        let Some(mut socket) = new_mirror_socket() else { continue };
+        let Some(mut socket) = new_mirror_socket(cg) else { continue };
         if socket.bind(port).is_err() { continue; }
         if fam.is_some() { socket.set_family(fam); }
         // SO_REUSEPORT: the group's unicast spreading (smoltcp's demux).
@@ -256,7 +283,7 @@ pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle, port: 
     }
     { let mut m = MIRRORS.lock(); m.insert(ofd, hs); MIRRORS_N.store(m.len(), core::sync::atomic::Ordering::Release); }
     // A stack built later in the namespace (wifi0, a veth) takes the server over (`adopt`).
-    PORTS.lock().register(ofd, (port, fam, ns));
+    PORTS.lock().register(ofd, (port, fam, ns, cg));
 }
 
 /// The socket is gone (its last holder let go): remove the mirrors (the
@@ -277,20 +304,30 @@ pub(crate) fn release(ofd: u32, primary_sid: Option<Sid>) {
 /// which reaches it through stack `keep` (the route's), so every socket but
 /// the one on `keep` goes and the description stops being a wildcard
 /// server. `None`: it was not one. `Some(h)`: its socket on `keep`, `None`
-/// when it had none there (then all of them are gone). Caller holds
+/// when it had none there (then all of them are gone). What the others have
+/// queued goes to the one that stays, as far as it has room. Caller holds
 /// SOCK_TABLES; the map is released before any stack is locked.
 pub(crate) fn collapse(ofd: u32, keep: Sid) -> Option<Option<SocketHandle>> {
     if ofd == 0 { return None; }
     let hs = mirrors_remove(ofd)?.hs;
     PORTS.lock().unregister(ofd);
-    let mut kept = None;
+    let kept = hs[keep as usize];
     for (sid, h) in hs.iter().enumerate() {
         let Some(h) = *h else { continue };
-        if sid as Sid == keep { kept = Some(h); continue; }
-        let mut stack = stack_for(sid as Sid);
-        if let Some(s) = stack.as_mut() { release_inet_socket(s, h); }
+        if sid as Sid == keep { continue; }
+        let queued = stack_for(sid as Sid).as_mut().and_then(|s| { let q = take_queued(s, h); release_inet_socket(s, h); q });
+        if let (Some(q), Some(k)) = (queued, kept) { append_queued(keep, k, q); }
     }
     Some(kept)
+}
+
+/// The datagrams waiting at UDP socket `h`, which is about to go, None when there are none.
+pub(crate) fn take_queued(s: &mut NetStack, h: SocketHandle) -> Option<udp::PacketBuffer<'static>> {
+    s.socket_set.try_get_mut::<udp::Socket>(h).filter(|u| u.can_recv()).map(|u| u.take_rx())
+}
+/// Hand them to `h` on stack `sid`. Takes that stack's lock; the old buffer goes after it.
+pub(crate) fn append_queued(sid: Sid, h: SocketHandle, mut q: udp::PacketBuffer<'static>) {
+    if let Some(u) = stack_for(sid).as_mut().and_then(|s| s.socket_set.try_get_mut::<udp::Socket>(h)) { u.append_rx(&mut q); }
 }
 
 /// The stack and socket a datagram to `dest` leaves from.

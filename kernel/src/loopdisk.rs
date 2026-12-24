@@ -9,7 +9,7 @@
 //!   file is on a volume of itself cannot be made (`LOOP_CHANGE_FD` checks), so workers never wait for each other in a circle;
 //! - memory: the allocator never writes pages back to get memory (it drops clean ones), and a writer above its dirty limit
 //!   writes only pages of its own mount. So a worker that needs memory never waits for a write of the volume above. A write
-//!   that finds no memory in the tmpfs below waits for the OOM killer for about 5 seconds (`OomWait`) before it is an error of the request, any other
+//!   that finds no memory in the tmpfs below waits for the OOM killer for about 5 seconds after the last progress (`OomWait`) before it is an error of the request, any other
 //!   refused allocation there is one at once. The request itself allocates nothing, except for a buffer in user memory: that goes
 //!   through a kernel buffer of up to 64 KiB, which the caller allocates before the worker is asked.
 //!

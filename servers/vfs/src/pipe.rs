@@ -55,7 +55,13 @@ pub(super) const MAX_PIPES:      usize = 1 << 17; // lane taskmax (was 16384)
 
 /// A ring's memory. It is not cleared when a pipe gets it (Linux doesn't either): only the `count` bytes from `read_pos` on
 /// were written by this pipe, and nothing else may be read ([`PipeRing::peek`]).
-pub(super) type RingBuf = alloc::vec::Vec<core::mem::MaybeUninit<u8>>;
+#[derive(Default)]
+pub(super) struct RingBuf {
+    mem: alloc::vec::Vec<core::mem::MaybeUninit<u8>>,
+    /// `mem` counts for the cgroup of whoever made the pipe.
+    _by: mm::memcg::Owned,
+}
+impl RingBuf { const NONE: RingBuf = RingBuf { mem: alloc::vec::Vec::new(), _by: mm::memcg::Owned::NONE }; }
 
 pub(super) struct PipeRing {
     /// PIPE_RING_SIZE bytes while the pipe has an end open; empty otherwise.
@@ -119,7 +125,7 @@ fn pipe_limits() -> sched::share::Limits {
 impl PipeRing {
     const fn new() -> Self {
         Self {
-            buf: alloc::vec::Vec::new(),
+            buf: RingBuf::NONE,
             read_pos: 0, write_pos: 0, count: 0,
             readers: 0, writers: 0,
             seq: 0,
@@ -163,8 +169,8 @@ impl PipeRing {
         // SAFETY: both pieces lie in `buf` (PIPE_RING_SIZE bytes while the ring has an end). The system call
         // checked that `dst` is user memory; the copy survives a fault in it.
         unsafe {
-            sched::uaccess::copy_raw_nofault(dst, self.buf.as_ptr().cast::<u8>().add(self.read_pos), first) == 0
-                && sched::uaccess::copy_raw_nofault(dst.wrapping_add(first), self.buf.as_ptr().cast(), n - first) == 0
+            sched::uaccess::copy_raw_nofault(dst, self.buf.mem.as_ptr().cast::<u8>().add(self.read_pos), first) == 0
+                && sched::uaccess::copy_raw_nofault(dst.wrapping_add(first), self.buf.mem.as_ptr().cast(), n - first) == 0
         }
     }
     /// Take `n` bytes from the front.
@@ -179,8 +185,8 @@ impl PipeRing {
         let first = n.min(PIPE_RING_SIZE - self.write_pos);
         // SAFETY: as in `peek`.
         unsafe {
-            sched::uaccess::copy_raw_nofault(self.buf.as_mut_ptr().cast::<u8>().add(self.write_pos), src, first) == 0
-                && sched::uaccess::copy_raw_nofault(self.buf.as_mut_ptr().cast(), src.wrapping_add(first), n - first) == 0
+            sched::uaccess::copy_raw_nofault(self.buf.mem.as_mut_ptr().cast::<u8>().add(self.write_pos), src, first) == 0
+                && sched::uaccess::copy_raw_nofault(self.buf.mem.as_mut_ptr().cast(), src.wrapping_add(first), n - first) == 0
         }
     }
     /// The `n` bytes [`fill`](Self::fill) copied are in the pipe now.
@@ -211,7 +217,7 @@ impl PipeRing {
         self.r_opens = 0;
         self.w_opens = 0;
         let (b, p) = (core::mem::take(&mut self.buf), core::mem::take(&mut self.fifo_path));
-        if b.capacity() != 0 { trash.0 = b; }
+        if b.mem.capacity() != 0 { trash.0 = b; }
         if p.capacity() != 0 { trash.1 = p; }
         if self.reserved != 0 { return None; }
         self.live = false;
@@ -464,11 +470,12 @@ pub(super) fn ring_may(pid: u32, who: &RingIdent, want: u8) -> bool {
 
 /// The buffer of a new ring; allocated with no lock held.
 pub(super) fn new_buf() -> Option<RingBuf> {
-    let mut buf = RingBuf::new();
-    buf.try_reserve_exact(PIPE_RING_SIZE).ok()?;
+    let _by = sched::oom::kernel_charge(mm::memcg::KMEM, PIPE_RING_SIZE / 4096)?;
+    let mut mem = alloc::vec::Vec::new();
+    mem.try_reserve_exact(PIPE_RING_SIZE).ok()?;
     // SAFETY: the memory is there, and `MaybeUninit` bytes need no value.
-    unsafe { buf.set_len(PIPE_RING_SIZE); }
-    Some(buf)
+    unsafe { mem.set_len(PIPE_RING_SIZE); }
+    Some(RingBuf { mem, _by })
 }
 
 /// Drop one reference to a pipe endpoint (a close, or a dup2 that overwrites an
@@ -862,10 +869,10 @@ pub fn pipe_to_pipe(src: RingId, dst: RingId, max: usize, peek: bool) -> Result<
         let dst_empty = d.count == 0;
         let src_full = s.free() < PIPE_BUF;
         let first = n.min(PIPE_RING_SIZE - s.read_pos);
-        if !d.fill(s.buf[s.read_pos..].as_ptr().cast(), first) { return Err(-11); }
+        if !d.fill(s.buf.mem[s.read_pos..].as_ptr().cast(), first) { return Err(-11); }
         d.append(first);
         if n > first {
-            if !d.fill(s.buf.as_ptr().cast(), n - first) { return Err(-11); }
+            if !d.fill(s.buf.mem.as_ptr().cast(), n - first) { return Err(-11); }
             d.append(n - first);
         }
         if !peek { s.consume(n); }

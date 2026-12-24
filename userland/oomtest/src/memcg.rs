@@ -199,6 +199,238 @@ fn tables_count() -> Result<(), String> {
     want(signaled(st) == Some(9), || format!("page tables over the limit: status {st:#x}, wanted SIGKILL"))
 }
 
+/// A UDP socket on a port of the kernel's choice, which gives it its buffers; -1 without.
+pub fn udp_socket() -> i32 { udp_socket_at([127, 0, 0, 1]) }
+fn udp_socket_at(ip: [u8; 4]) -> i32 {
+    extern "C" { fn socket(d: i32, t: i32, p: i32) -> i32; fn bind(fd: i32, a: *const u8, n: u32) -> i32; }
+    let at = [2u8, 0, 0, 0, ip[0], ip[1], ip[2], ip[3], 0, 0, 0, 0, 0, 0, 0, 0];
+    unsafe {
+        let fd = socket(2, 2, 0);
+        if fd >= 0 && bind(fd, at.as_ptr(), 16) != 0 { let e = errno(); crate::close(fd); *crate::__errno_location() = e; return -1; }
+        fd
+    }
+}
+
+/// The buffers of sockets count, as `sock`, until the socket is closed, and meet the limit.
+fn sockets_count() -> Result<(), String> {
+    use std::io::Write;
+    let g = Cg::new(ROOT, "oomt12")?;
+    let d = g.0.clone();
+    let st = reap(g.child(|| {
+        if stat(&d, "sock") != 0 { return 1; }
+        let fds: Vec<i32> = (0..8).map(|_| udp_socket()).collect();
+        if fds.iter().any(|&f| f < 0) { return 2; }
+        // The least that a socket gets is 64 KiB each way.
+        if stat(&d, "sock") < 8 * (128 << 10) { return 3; }
+        for f in fds { unsafe { crate::close(f); } }
+        if stat(&d, "sock") != 0 { return 4; }
+        let Ok((mut a, b)) = std::os::unix::net::UnixStream::pair() else { return 5 };
+        if a.write_all(&[1u8; 60000]).is_err() || stat(&d, "sock") < 60000 { return 6; }
+        drop((a, b));
+        if stat(&d, "sock") != 0 { return 7; }
+        // What waits for a closed end goes with it, although the other end stays.
+        let Ok((mut a, b)) = std::os::unix::net::UnixStream::pair() else { return 5 };
+        if a.write_all(&[1u8; 60000]).is_err() { return 6; }
+        drop(b);
+        if stat(&d, "sock") != 0 { 8 } else { 0 }
+    }));
+    want(st == 0, || format!("status {st:#x} (1: `sock` is missing or not 0, 2: no socket, 3: UDP buffers are not in it, 4: they stay after close, 5 to 7: the same for a pair of AF_UNIX sockets, 8: they stay while the other end is open)"))?;
+    put(&g.f("memory.max"), "16M")?;
+    let st = reap(g.child(|| { unsafe { crate::alarm(60) }; for _ in 0..400 { if udp_socket() < 0 { return errno(); } } 0 }));
+    want(signaled(st) == Some(9), || format!("400 sockets under a limit of 16 MiB: status {st:#x}, wanted SIGKILL (0xe: it hung, 0: no limit, 0xNN00: refused with errno 0xNN)"))?;
+    let peak = num(&g.f("memory.peak"));
+    want(peak <= 18 * M, || format!("memory.peak {peak} above the limit"))?;
+    let left = g.settled(0);
+    want(left == 0, || format!("{left} bytes charged after the end"))
+}
+
+/// memory.max of `dir`: what it holds now and `slack` bytes.
+fn close_in(dir: &str, slack: i64) -> bool {
+    let now = num(&format!("{dir}/memory.current"));
+    now >= 0 && put(&format!("{dir}/memory.max"), &(now + slack).to_string()).is_ok()
+}
+
+/// A listener of a cgroup that is full of page cache still gets connections: the cache goes for their sockets.
+fn listener_at_limit() -> Result<(), String> {
+    const FILE: &str = "/root/oommemcgl.bin";
+    let g = Cg::new(ROOT, "oomt14")?;
+    let (mut port, mut go) = ([0i32; 2], [0i32; 2]);
+    if unsafe { crate::pipe(port.as_mut_ptr()) != 0 || crate::pipe(go.as_mut_ptr()) != 0 } { return Err(format!("pipe: errno {}", errno())); }
+    let pid = g.child(|| {
+        use std::io::Read;
+        unsafe { crate::close(go[1]); crate::alarm(120); }
+        let mut buf = vec![5u8; MIB];
+        if fs::write(FILE, vec![5u8; 16 * MIB]).is_err() { return 1; }
+        let Ok(mut f) = fs::File::open(FILE) else { return 1 };
+        if f.sync_all().is_err() { return 1; }
+        // Reading the file is what brings it into the page cache.
+        for _ in 0..16 { if f.read_exact(&mut buf).is_err() { return 1; } }
+        let Ok(l) = std::net::TcpListener::bind("127.0.0.1:0") else { return 2 };
+        let p = l.local_addr().map_or(0, |a| a.port()).to_ne_bytes();
+        let mut b = 0u8;
+        unsafe { if crate::write(port[1], p.as_ptr(), 2) != 2 { return 3; } crate::read(go[0], &mut b, 1); }
+        0
+    });
+    unsafe { crate::close(port[1]); crate::close(go[0]); }
+    let mut p = [0u8; 2];
+    let told = unsafe { crate::read(port[0], p.as_mut_ptr(), 2) } == 2;
+    let cache = g.stat("file");
+    let full = told && close_in(&g.0, 64 << 10);
+    let at = std::net::SocketAddr::from(([127, 0, 0, 1], u16::from_ne_bytes(p)));
+    let mut open = Vec::new();
+    let mut err = String::new();
+    while full && open.len() < 8 {
+        match std::net::TcpStream::connect_timeout(&at, std::time::Duration::from_secs(10)) { Ok(s) => open.push(s), Err(e) => { err = e.to_string(); break } }
+    }
+    let killed = event(&g.0, "oom_kill");
+    unsafe { crate::close(go[1]); crate::close(port[0]); }
+    let st = reap(pid);
+    let _ = fs::remove_file(FILE);
+    want(st == 0 && full, || format!("status {st:#x} (1: no file, 2: no listener)"))?;
+    want(cache >= 8 * M, || format!("only {cache} bytes of page cache"))?;
+    want(open.len() == 8 && killed == 0, || format!("{} of 8 connections to a listener at the limit ({err}), oom_kill {killed}", open.len()))
+}
+
+/// AF_UNIX pairs at the limit: a buffer with data stops growing and poll says so, and empty ones do not pass the limit.
+fn unix_at_limit() -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    let g = Cg::new(ROOT, "oomt15")?;
+    let d = g.0.clone();
+    let pair = || std::os::unix::net::UnixStream::pair().ok().filter(|(a, b)| a.set_nonblocking(true).is_ok() && b.set_nonblocking(true).is_ok());
+    let fill = |mut a: &std::os::unix::net::UnixStream, buf: &[u8]| { let mut n = 0; while let Ok(k) = a.write(buf) { if k == 0 { break; } n += k; } n };
+    let writable = |a: &std::os::unix::net::UnixStream| {
+        #[repr(C)]
+        struct P(i32, i16, i16);
+        let mut p = P(a.as_raw_fd(), 4, 0);
+        unsafe { crate::poll((&mut p as *mut P).cast(), 1, 0) == 1 && p.2 & 4 != 0 }
+    };
+    let st = reap(g.child(|| {
+        unsafe { crate::alarm(60) };
+        let mut buf = vec![1u8; 64 << 10];
+        let Some((a, mut b)) = pair() else { return 1 };
+        let mut most = 0;
+        // Once without a limit: everything this program touches is there afterwards.
+        for round in 0..2 {
+            if !close_in(&d, if round == 0 { 64 * M } else { 48 << 10 }) { return 2; }
+            if !writable(&a) { return 3; }
+            let n = fill(&a, &buf);
+            if round == 0 { most = n; } else if n == 0 || n >= most { return 4; }
+            if writable(&a) { return 5; }
+            if b.read(&mut buf[..8192]).unwrap_or(0) == 0 || !writable(&a) { return 6; }
+            if fill(&a, &buf) == 0 { return 7; }
+            while b.read(&mut buf).unwrap_or(0) != 0 {}
+        }
+        0
+    }));
+    want(st == 0, || format!("status {st:#x} (3: an empty pair is not writable, 4: the limit does not stop the buffer, or nothing went in, 5: writable although a write fails with EAGAIN, 6, 7: not writable after a read)"))?;
+    let g = Cg::new(ROOT, "oomt16")?;
+    put(&g.f("memory.max"), "16M")?;
+    let st = reap(g.child(|| {
+        unsafe { crate::alarm(60) };
+        let buf = vec![1u8; 200_000];
+        let mut open = Vec::new();
+        for _ in 0..300 { let Some(p) = pair() else { return 1 }; if fill(&p.0, &buf) == 0 { return 2; } open.push(p); }
+        0
+    }));
+    want(signaled(st) == Some(9), || format!("300 pairs with 200 kB each under a limit of 16 MiB: status {st:#x}, wanted SIGKILL (0: no limit, 0xe: it hung)"))?;
+    let peak = num(&g.f("memory.peak"));
+    want(peak <= 18 * M, || format!("memory.peak {peak} above the limit"))
+}
+
+/// A UDP server on every address, bound with room for its first socket only: nobody ends for the others.
+fn udp_server_at_limit() -> Result<(), String> {
+    let g = Cg::new(ROOT, "oomt17")?;
+    let d = g.0.clone();
+    let st = reap(g.child(|| {
+        // Where the first socket takes all depends on how the buffers are halved: one of these leaves too little for the next.
+        for slack in std::iter::once(64 * M).chain((240 << 10..=640 << 10).step_by(16 << 10)) {
+            if !close_in(&d, slack) { return 1; }
+            let fd = udp_socket_at([0; 4]);
+            if fd < 0 { return 2; }
+            unsafe { crate::close(fd); }
+        }
+        0
+    }));
+    let killed = event(&g.0, "oom_kill");
+    want(st == 0 && killed == 0, || format!("status {st:#x} (2: bind failed), oom_kill {killed}"))
+}
+
+/// A removed cgroup whose pipe is still open elsewhere is counted, and its number with it.
+fn dying_counted() -> Result<(), String> {
+    let p = Cg::new(ROOT, "oomt18")?;
+    let c = Cg::new(&p.0, "sub")?;
+    let (mut ready, mut go) = ([0i32; 2], [0i32; 2]);
+    if unsafe { crate::pipe(ready.as_mut_ptr()) != 0 || crate::pipe(go.as_mut_ptr()) != 0 } { return Err(format!("pipe: errno {}", errno())); }
+    let pid = c.child(|| {
+        let (mut own, mut b) = ([0i32; 2], 0u8);
+        unsafe { crate::close(go[1]); if crate::pipe(own.as_mut_ptr()) != 0 { return 1; } }
+        if put(&format!("{ROOT}/cgroup.procs"), "0").is_err() { return 2; }
+        unsafe { crate::write(ready[1], &b, 1); crate::read(go[0], &mut b, 1); }
+        0
+    });
+    unsafe { crate::close(ready[1]); crate::close(go[0]); }
+    let mut b = 0u8;
+    let up = unsafe { crate::read(ready[0], &mut b, 1) } == 1;
+    let dying = || fs::read_to_string(p.f("cgroup.stat")).unwrap_or_default().lines().find_map(|l| l.strip_prefix("nr_dying_descendants ")?.parse::<i64>().ok()).unwrap_or(-1);
+    let d = c.0.clone();
+    let gone = fs::remove_dir(&d);
+    let n = dying();
+    let capped = put(&p.f("cgroup.max.descendants"), "1").is_ok();
+    let second = fs::create_dir(&d);
+    unsafe { crate::close(go[1]); crate::close(ready[0]); }
+    let st = reap(pid);
+    want(up && st == 0 && capped, || format!("status {st:#x} (1: no pipe, 2: it could not leave)"))?;
+    want(gone.is_ok() && n == 1, || format!("rmdir {gone:?}, nr_dying_descendants {n}, wanted 1"))?;
+    want(second.is_err(), || "mkdir past cgroup.max.descendants".into())?;
+    for _ in 0..200 { if dying() == 0 { break; } std::thread::sleep(std::time::Duration::from_millis(10)); }
+    want(dying() == 0, || format!("nr_dying_descendants {} after the pipe was closed", dying()))?;
+    fs::create_dir(&d).map_err(|e| format!("mkdir after the pipe was closed: {e}"))
+}
+
+/// `n` threads that wait until they are told to end; None: one could not be made.
+fn waiting_threads(n: usize, go: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Option<Vec<std::thread::JoinHandle<()>>> {
+    (0..n).map(|_| {
+        let go = go.clone();
+        std::thread::Builder::new().stack_size(64 << 10).spawn(move || while !go.load(std::sync::atomic::Ordering::Acquire) { std::thread::sleep(std::time::Duration::from_millis(5)); }).ok()
+    }).collect()
+}
+
+/// The kernel stacks of threads and the buffers of pipes count, and meet the limit.
+fn kernel_memory_counts() -> Result<(), String> {
+    let g = Cg::new(ROOT, "oomt13")?;
+    let d = g.0.clone();
+    let st = reap(g.child(|| {
+        let was = stat(&d, "kernel_stack");
+        if was < 0 { return 1; }
+        let go = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let Some(t) = waiting_threads(64, &go) else { return 2 };
+        if stat(&d, "kernel_stack") - was < 8 * M { return 3; }
+        go.store(true, std::sync::atomic::Ordering::Release);
+        for t in t { let _ = t.join(); }
+        // A stack goes a moment after its thread.
+        for _ in 0..200 { if stat(&d, "kernel_stack") <= was { break; } std::thread::sleep(std::time::Duration::from_millis(10)); }
+        if stat(&d, "kernel_stack") > was { return 4; }
+        let was = stat(&d, "kernel");
+        let mut fds = [[0i32; 2]; 256];
+        for f in fds.iter_mut() { if unsafe { crate::pipe(f.as_mut_ptr()) } != 0 { return 5; } }
+        let with = stat(&d, "kernel");
+        if with - was < 4 * M { return 6; }
+        for f in fds { unsafe { crate::close(f[0]); crate::close(f[1]); } }
+        if with - stat(&d, "kernel") < 4 * M { 7 } else { 0 }
+    }));
+    want(st == 0, || format!("status {st:#x} (1: no kernel_stack in memory.stat, 2: no thread, 3: the stacks of 64 threads are not in it, 4: they stay, 5: no pipe, 6: 256 pipes are not in `kernel`, 7: they stay)"))?;
+    put(&g.f("memory.max"), "16M")?;
+    let st = reap(g.child(|| {
+        unsafe { crate::alarm(60) };
+        let go = Default::default();
+        if waiting_threads(300, &go).is_none() { 1 } else { 0 }
+    }));
+    want(signaled(st) == Some(9), || format!("300 threads under a limit of 16 MiB: status {st:#x}, wanted SIGKILL (0xe: it hung, 0: no limit, 0x100: refused)"))?;
+    let left = g.settled(0);
+    want(left == 0, || format!("{left} bytes charged after the end"))
+}
+
 /// Whatever the last thing is that finds no room, a page or the page table for it: the process ends, it does not fault for ever.
 fn table_at_limit() -> Result<(), String> {
     let g = Cg::new(ROOT, "oomt11")?;
@@ -348,7 +580,7 @@ pub fn run() -> u32 {
     }
     let mut bad = 0;
     for (name, f) in [("memcg_counts", counts as fn() -> Result<(), String>), ("memcg_limit_kills", limit_kills), ("memcg_parent_limit", parent_limit),
-                      ("memcg_shared", shared_counts), ("memcg_cache", cache_makes_room), ("memcg_writer", writer_waits), ("memcg_tables", tables_count), ("memcg_table_edge", table_at_limit), ("memcg_moved", moved), ("memcg_group", group), ("memcg_removed", removed), ("memcg_removal_cut", removal_cut)] {
+                      ("memcg_shared", shared_counts), ("memcg_cache", cache_makes_room), ("memcg_writer", writer_waits), ("memcg_tables", tables_count), ("memcg_table_edge", table_at_limit), ("memcg_sockets", sockets_count), ("memcg_listener", listener_at_limit), ("memcg_unix", unix_at_limit), ("memcg_udp_server", udp_server_at_limit), ("memcg_dying", dying_counted), ("memcg_kernel", kernel_memory_counts), ("memcg_moved", moved), ("memcg_group", group), ("memcg_removed", removed), ("memcg_removal_cut", removal_cut)] {
         bad += match f() { Ok(()) => crate::pass(name, String::new()), Err(e) => crate::fail(name, e) };
     }
     bad

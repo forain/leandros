@@ -52,12 +52,13 @@ The image ships Alpine's container stack (`podman`, `crun`, `conmon`, `netavark`
 | `podbridge` | root `podman run` on the bridge: echo, host and bridge `wget`, DNS, 20x churn, no leaks (opt-in; needs a `LEANDROS_IMAGE_ARCHIVE` image) |
 | `podpasta` | rootless `podman` on pasta: echo, host `wget`, `-p` forward, IPv6 address/route and `ping -6`, DNS, churn, no leaked namespaces (opt-in, same image) |
 | `podovl` | root and rootless `podman --storage-driver overlay` with storage of its own: native mount, writes, `commit`, no mounts left (opt-in, same image) |
+| `podovlsuite` | `podsmoke`, `podpause`, `podbridge` and `podpasta` with `driver = "overlay"` in `storage.conf`, no container root left mounted (opt-in, same image) |
 
 `LEANDROS_IMAGE_ARCHIVE=<tar>` embeds a local OCI archive in the image so no registry is needed in-guest.
 
 ## Limitations and open work
 
-- **Storage stays on the `vfs` driver for now.** The kernel has a native overlayfs (`mount -t overlay`, writable with `upperdir`/`workdir`, layers on any mounted filesystem; see [../servers/filesystems.md](../servers/filesystems.md#overlayfs)) and the new mount API (`fsopen`/`fsconfig`/`fsmount`/`fspick`, `move_mount`, `mount_setattr`, crun's private procfs and sysfs). Podman's native overlay driver failed `podsmoke` and rootless podman when it was last tried. Two causes are fixed since (mount options longer than 256 bytes were refused, and overlay could not be mounted in a mount namespace); the opt-in suite `podovl` runs podman with `--storage-driver overlay`. Until it has passed on both architectures `storage.conf` keeps `vfs`. It sets no `graphroot`/`runroot` override for rootless users (an explicit graphroot overrides the rootless defaults). The vDSO exports Linux's symbol versions (`LINUX_2.6`, `LINUX_2.6.39` on arm64) because Go's runtime, which podman is built with, crashed without them.
+- **Storage stays on the `vfs` driver for now.** The kernel has a native overlayfs (`mount -t overlay`, writable with `upperdir`/`workdir`, layers on any mounted filesystem; see [../servers/filesystems.md](../servers/filesystems.md#overlayfs)) and the new mount API (`fsopen`/`fsconfig`/`fsmount`/`fspick`, `move_mount`, `mount_setattr`, crun's private procfs and sysfs). `podman --storage-driver overlay` works for root and rootless users (suite `podovl`, passed on both architectures). `storage.conf` keeps `vfs` as the default until the other podman suites have passed on overlay too (suite `podovlsuite`). It sets no `graphroot`/`runroot` override for rootless users (an explicit graphroot overrides the rootless defaults). The vDSO exports Linux's symbol versions (`LINUX_2.6`, `LINUX_2.6.39` on arm64) because Go's runtime, which podman is built with, crashed without them.
 - VLAN filtering and STP on the bridge are stored only; ICMP errors for NATed flows are not translated.
 - `keyctl` is `ENOSYS`.
 

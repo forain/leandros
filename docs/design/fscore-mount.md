@@ -86,8 +86,7 @@ remount paths (mount(2) and fsconfig reconfigure) and `fsopen`/`fspick`/`mount_d
 `fstype::get(name)` (`fuse.<sub>` is `fuse`, `fuseblk.<sub>` is `fuseblk`) and use the type's `mount` / `umount` / `remount` /
 `reconf` entry points and its `mountapi::TypeEntry` parameter table; no mount path names a
 file-system crate. An unknown type is ENODEV (Linux); a registered type without a `mount` entry
-(alias-served proc/sysfs/devtmpfs/devpts/mqueue/cgroup2 reach mount through the alias path; `fuseblk` when
-FUSE is a module) is EINVAL as before.
+(alias-served proc/sysfs/devtmpfs/devpts/mqueue/cgroup2 reach mount through the alias path) is EINVAL as before.
 
 - Pin: `get` returns a `TypeRef`; a Serve mount keeps one while mounted. `unregister` is EBUSY while a
   pin is held. Everything is built in today; a module registers at init and unregisters at exit, and
@@ -98,8 +97,7 @@ FUSE is a module) is EINVAL as before.
   drop over the mount's key range at unmount). Built-in xfs is the first user (`xfs_server::get_tree`);
   its old private request path and mount table are gone. `fstype::dev_mounted` replaces the per-fs
   "is this block device mounted" checks in init.
-- `/proc/filesystems` is generated from the registry in Linux format (`nodev\t<name>` / `\t<name>`;
-  parameter-only types are hidden). tmpfs, fuse, xfs, f2fs, proc, sysfs, devtmpfs, devpts, mqueue, cgroup2.
+- `/proc/filesystems` is generated from the registry in Linux format (`nodev\t<name>` / `\t<name>`). tmpfs, fuse, xfs, f2fs, proc, sysfs, devtmpfs, devpts, mqueue, cgroup2.
 
 ## fscore split and the xfs kenv seam (lane fscoresplit)
 

@@ -20,6 +20,54 @@ pub(crate) enum VifKind {
     Dummy,
     /// 802.1Q: frames with this VLAN id on the interface `peer`.
     Vlan(u16),
+    /// Another MAC address on the interface `peer`, in this mode (`MACVLAN_*`).
+    Macvlan(u32),
+    /// Frames in UDP datagrams, through the interface `peer` (`vxlan`).
+    Vxlan,
+}
+
+/// MACVLAN modes. Private: the links on one interface never hear each other. VEPA: only by way of a switch outside that
+/// sends their frames back. Bridge: directly.
+pub(crate) const MACVLAN_PRIVATE: u32 = 1;
+pub(crate) const MACVLAN_VEPA: u32 = 2;
+pub(crate) const MACVLAN_BRIDGE: u32 = 4;
+
+impl VifKind {
+    /// It lives on the interface `Vif::peer` and goes with it.
+    pub(crate) fn on_another(self) -> bool { matches!(self, VifKind::Vlan(_) | VifKind::Macvlan(_) | VifKind::Vxlan) }
+}
+
+/// The MACVLAN links on `low`: sid, mode, address.
+fn macvlans(v: &VifTable, low: Sid) -> impl Iterator<Item = (Sid, u32, [u8; 6])> + '_ {
+    v.iter().take(SHARD_BASE).enumerate().filter_map(move |(i, x)| {
+        let x = x.as_ref().filter(|x| x.peer == low)?;
+        if let VifKind::Macvlan(m) = x.kind { Some((i as Sid, m, x.mac)) } else { None }
+    })
+}
+
+/// Has a MACVLAN link on `low` this address?
+pub(crate) fn macvlan_has(v: &VifTable, low: Sid, mac: [u8; 6]) -> bool { macvlans(v, low).any(|x| x.2 == mac) }
+
+/// Frame `f` arrived on `low`: the MACVLAN links that get it (a bit for each sid), and whether it is theirs alone.
+pub(crate) fn macvlan_rx(v: &VifTable, low: Sid, f: &[u8]) -> (u64, bool) {
+    if f.len() < 14 { return (0, false); }
+    // One of them sent it and the switch outside gave it back.
+    let back = macvlans(v, low).find(|x| x.2[..] == f[6..12]);
+    // The bridge links have had what one of theirs sent, but not what a VEPA one did.
+    let ok = |x: &(Sid, u32, [u8; 6])| back.is_none_or(|b| b.0 != x.0 && b.1 != MACVLAN_PRIVATE && (x.1 == MACVLAN_VEPA || x.1 == MACVLAN_BRIDGE && b.1 == MACVLAN_VEPA));
+    if f[0] & 1 != 0 { return (macvlans(v, low).filter(ok).fold(0, |m, x| m | 1 << x.0), false); }
+    match macvlans(v, low).find(|x| x.2[..] == f[..6]) {
+        Some(x) => (if back.is_none_or(|b| b.0 != x.0 && b.1 != MACVLAN_PRIVATE && x.1 != MACVLAN_PRIVATE) { 1 << x.0 } else { 0 }, true),
+        None => (0, false),
+    }
+}
+
+/// MACVLAN link `sid` on `low` sends `f`: the links beside it that get it at once, and whether it stays there.
+pub(crate) fn macvlan_tx(v: &VifTable, sid: Sid, low: Sid, mode: u32, f: &[u8]) -> (u64, bool) {
+    if mode != MACVLAN_BRIDGE || f.len() < 14 { return (0, false); }
+    let others = || macvlans(v, low).filter(|x| x.0 != sid && x.1 == MACVLAN_BRIDGE);
+    if f[0] & 1 != 0 { return (others().fold(0, |m, x| m | 1 << x.0), false); }
+    others().find(|x| x.2[..] == f[..6]).map_or((0, false), |x| (1 << x.0, true))
 }
 
 pub(crate) struct Vif {
@@ -50,7 +98,7 @@ pub(crate) struct Vif {
     /// rxq non-empty or a timer is due: poll this pass.
     pub pending: bool,
     /// Veth: the other end's sid (`NO_PEER` = none). The ends may live in different netns.
-    /// Vlan: the interface below, also a NIC (which has no entry in the table).
+    /// Vlan, Macvlan, Vxlan: the interface below, also a NIC (which has no entry in the table).
     pub peer: Sid,
     /// Veth: the bridge this end is enslaved to (`NO_PEER` = none). A port owns no stack.
     pub master: Sid,
@@ -77,23 +125,23 @@ impl Report {
     pub(crate) const LO: Report = Report { name_type: 2, addr_type: 0, port_no: 0, settled: false, carrier: true, changes: [0; 2] };
     /// `named`, `mac`: the user gave a name, an address.
     pub(crate) fn new(kind: VifKind, named: bool, mac: bool) -> Report {
-        let bridge = kind == VifKind::Bridge;
+        let on = matches!(kind, VifKind::Bridge | VifKind::Dummy | VifKind::Vxlan);
         Report { name_type: if named { 3 } else { 1 }, addr_type: if mac { 3 } else { 1 }, port_no: 0, settled: mac,
-                 carrier: bridge || kind == VifKind::Dummy, changes: [0, !(bridge || kind == VifKind::Dummy) as u32] }
+                 carrier: on, changes: [0, !on as u32] }
     }
 }
 
 /// Bring every link's carrier up to date and count what changed. Called after each change that can move one.
 pub(crate) fn sync_carriers(v: &mut VifTable) {
-    // The bridges after their ports, and the VLANs after what is below them.
-    let rank = |k| match k { VifKind::Vlan(_) => 2, VifKind::Bridge => 1, _ => 0 };
+    // The bridges after their ports, and the links on another after that one.
+    let rank = |k| match k { VifKind::Vlan(_) | VifKind::Macvlan(_) => 2, VifKind::Bridge => 1, _ => 0 };
     for r in 0..3 {
         for i in 0..v.len() {
             let Some(x) = v[i].as_ref() else { continue };
             if rank(x.kind) != r { continue; }
             let on = match x.kind {
-                VifKind::Lo | VifKind::Dummy => true,
-                VifKind::Vlan(_) => x.peer != NO_PEER && v.get(x.peer as usize).and_then(|p| p.as_ref()).is_none_or(|p| p.running()),
+                VifKind::Lo | VifKind::Dummy | VifKind::Vxlan => true,
+                VifKind::Vlan(_) | VifKind::Macvlan(_) => x.peer != NO_PEER && v.get(x.peer as usize).and_then(|p| p.as_ref()).is_none_or(|p| p.running()),
                 VifKind::Tap | VifKind::Tun => x.tun != NO_TUN,
                 VifKind::Veth => x.admin_up && v.get(x.peer as usize).and_then(|p| p.as_ref()).is_some_and(|p| p.admin_up),
                 VifKind::Bridge => !x.report.settled || v.iter().flatten().any(|p| p.master as usize == i && p.report.carrier),
@@ -123,8 +171,8 @@ impl Vif {
     pub(crate) fn running(&self) -> bool { self.admin_up && self.report.carrier }
     pub(crate) fn oper(&self) -> u8 {
         if !self.admin_up { OPER_DOWN }
-        else if !self.report.carrier { if matches!(self.kind, VifKind::Veth | VifKind::Vlan(_)) && self.peer != NO_PEER { OPER_LOWER_DOWN } else { OPER_DOWN } }
-        else if matches!(self.kind, VifKind::Lo | VifKind::Dummy) || self.kind == VifKind::Bridge && !self.report.settled { OPER_UNKNOWN }
+        else if !self.report.carrier { if matches!(self.kind, VifKind::Veth | VifKind::Vlan(_) | VifKind::Macvlan(_)) && self.peer != NO_PEER { OPER_LOWER_DOWN } else { OPER_DOWN } }
+        else if matches!(self.kind, VifKind::Lo | VifKind::Dummy | VifKind::Vxlan) || self.kind == VifKind::Bridge && !self.report.settled { OPER_UNKNOWN }
         else { OPER_UP }
     }
 }
@@ -184,7 +232,10 @@ fn mask(a: [u8; 4], prefix: u8) -> u32 {
 /// Route lookup in one namespace's own table: 127/8 to its lo when that is
 /// up, else longest prefix over the explicit routes and the connected routes
 /// of up interfaces. `None` = no route. Pure over its inputs.
-pub(crate) fn select(st: &NetNsState, vifs: &VifTable, dst: [u8; 4]) -> Option<Sid> {
+pub(crate) fn select(st: &NetNsState, vifs: &VifTable, dst: [u8; 4]) -> Option<Sid> { select_via(st, vifs, dst, None) }
+
+/// `select` among the routes over interface `only` (a socket bound to it), when one is given.
+pub(crate) fn select_via(st: &NetNsState, vifs: &VifTable, dst: [u8; 4], only: Option<Sid>) -> Option<Sid> {
     let up = |sid: Sid| vifs.get(sid as usize).and_then(|v| v.as_ref()).map_or(false, |v| v.admin_up);
     if dst[0] == 127 {
         return st.lo.filter(|&l| up(l));
@@ -192,7 +243,7 @@ pub(crate) fn select(st: &NetNsState, vifs: &VifTable, dst: [u8; 4]) -> Option<S
     let mut best: Option<(u8, u32, Sid)> = None;
     let mut consider = |prefix: u8, metric: u32, sid: Sid| {
         let better = match best { None => true, Some((p, m, _)) => prefix > p || (prefix == p && metric < m) };
-        if better { best = Some((prefix, metric, sid)); }
+        if better && only.map_or(true, |o| o == sid) { best = Some((prefix, metric, sid)); }
     };
     for &sid in st.sids.iter().filter(|&&s| Some(s) != st.lo) {
         let Some(v) = vifs[sid as usize].as_ref() else { continue };
@@ -276,6 +327,35 @@ mod tests {
     }
 
     #[test]
+    fn macvlan_links() {
+        let mut v: VifTable = [const { None }; MAX_STACKS];
+        let mac = |n: u8| [2, 0, 0, 0, 0, n];
+        let mut add = |sid: Sid, low: Sid, mode| v[sid as usize] = Some(Vif { kind: VifKind::Macvlan(mode), peer: low, mac: mac(sid), ..vif(true, &[]) });
+        for (sid, low, mode) in [(10, 1, MACVLAN_BRIDGE), (11, 1, MACVLAN_BRIDGE), (12, 1, MACVLAN_VEPA), (13, 1, MACVLAN_PRIVATE), (14, 2, MACVLAN_BRIDGE)] { add(sid, low, mode); }
+        let f = |dst: [u8; 6], src: [u8; 6]| [&dst[..], &src, &[8, 0]].concat();
+        let (all, out) = ([0xff; 6], mac(99));
+        let bits = |l: &[u8]| l.iter().fold(0u64, |m, s| m | 1 << s);
+        // From outside.
+        assert_eq!(macvlan_rx(&v, 1, &f(mac(10), out)), (bits(&[10]), true));
+        assert_eq!(macvlan_rx(&v, 1, &f(mac(14), out)), (0, false));
+        assert_eq!(macvlan_rx(&v, 1, &f(all, out)), (bits(&[10, 11, 12, 13]), false));
+        assert_eq!(macvlan_rx(&v, 1, &[0xff; 13]), (0, false));
+        // Given back by the switch: the bridge ones had it already, the private one never gets it.
+        assert_eq!(macvlan_rx(&v, 1, &f(all, mac(10))), (bits(&[12]), false));
+        assert_eq!(macvlan_rx(&v, 1, &f(all, mac(12))), (bits(&[10, 11]), false));
+        assert_eq!(macvlan_rx(&v, 1, &f(all, mac(13))), (0, false));
+        assert_eq!(macvlan_rx(&v, 1, &f(mac(12), mac(10))), (bits(&[12]), true));
+        assert_eq!(macvlan_rx(&v, 1, &f(mac(13), mac(10))), (0, true));
+        assert_eq!(macvlan_rx(&v, 1, &f(mac(10), mac(13))), (0, true));
+        // Sent by one of them.
+        assert_eq!(macvlan_tx(&v, 10, 1, MACVLAN_BRIDGE, &f(mac(11), mac(10))), (bits(&[11]), true));
+        assert_eq!(macvlan_tx(&v, 10, 1, MACVLAN_BRIDGE, &f(mac(12), mac(10))), (0, false));
+        assert_eq!(macvlan_tx(&v, 10, 1, MACVLAN_BRIDGE, &f(all, mac(10))), (bits(&[11]), false));
+        assert_eq!(macvlan_tx(&v, 12, 1, MACVLAN_VEPA, &f(mac(10), mac(12))), (0, false));
+        assert!(macvlan_has(&v, 2, mac(14)) && !macvlan_has(&v, 2, mac(10)));
+    }
+
+    #[test]
     fn route_select_fake_table() {
         let mut vifs: VifTable = [const { None }; MAX_STACKS];
         let (lo, tap) = (FIRST, FIRST + 1);
@@ -292,6 +372,9 @@ mod tests {
         assert_eq!(select(&st, &vifs, [8, 8, 8, 8]), Some(tap));
         vifs[lo as usize].as_mut().unwrap().admin_up = true;
         assert_eq!(select(&st, &vifs, [127, 0, 0, 1]), Some(lo));
+        // A socket bound to an interface: its routes only.
+        assert_eq!(select_via(&st, &vifs, [10, 0, 2, 9], Some(tap)), Some(tap));
+        assert_eq!(select_via(&st, &vifs, [10, 0, 2, 9], Some(lo)), None);
         vifs[tap as usize].as_mut().unwrap().admin_up = false;
         assert_eq!(select(&st, &vifs, [8, 8, 8, 8]), None);
     }

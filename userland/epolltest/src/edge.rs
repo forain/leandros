@@ -5,6 +5,7 @@ use crate::*;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::SeqCst};
 
 const EPOLLOUT: c_uint = 4;
+const EPOLLERR: c_uint = 8;
 const EPOLLHUP: c_uint = 0x10;
 const PIDFD_OPEN: i64 = 434;
 const AF_UNIX: c_int = 1;
@@ -279,6 +280,154 @@ unsafe fn unix_listener() -> bool {
     ok
 }
 
+/// An instance in another one: what arrives at a source of the inner one is an edge of the outer one, also while the inner one
+/// was ready already; that it stays ready is none.
+unsafe fn nested(inner_events: c_uint) -> bool {
+    let e = [syscall(nr::EVENTFD2, 0i64, NONBLOCK as i64) as c_int, syscall(nr::EVENTFD2, 0i64, NONBLOCK as i64) as c_int];
+    let inner = epoll_create1(0);
+    let outer = et(inner, EPOLLIN);
+    if e[0] < 0 || e[1] < 0 || inner < 0 || outer < 0 { return false; }
+    let mut ev = epoll_event { events: inner_events, data: epoll_data { u64: 1 } };
+    let mut ok = next(outer, 0) == 0 && epoll_ctl(inner, EPOLL_CTL_ADD, e[0], &mut ev) == 0 && next(outer, 0) == 0;
+    for _ in 0..3 {
+        ok &= write(e[0], [1u64].as_ptr().cast(), 8) == 8 && next(outer, 2000) == EPOLLIN && next(outer, 50) == 0;
+    }
+    // A second source, ready already when it is added, while the first one still is.
+    ok &= write(e[1], [1u64].as_ptr().cast(), 8) == 8 && next(outer, 50) == 0;
+    ok &= epoll_ctl(inner, EPOLL_CTL_ADD, e[1], &mut ev) == 0 && next(outer, 2000) == EPOLLIN && next(outer, 50) == 0;
+    // Sources with nothing to report come, change and go.
+    let quiet = syscall(nr::EVENTFD2, 0i64, NONBLOCK as i64) as c_int;
+    for op in [EPOLL_CTL_ADD, EPOLL_CTL_MOD, 2 /* DEL */] { ok &= epoll_ctl(inner, op, quiet, &mut ev) == 0 && next(outer, 50) == 0; }
+    close(quiet);
+    // Everything read, and one more.
+    for fd in e { drain(fd); }
+    ok &= next(outer, 50) == 0 && next(inner, 0) == 0;
+    ok &= write(e[0], [1u64].as_ptr().cast(), 8) == 8 && next(outer, 2000) == EPOLLIN && next(inner, 0) == EPOLLIN;
+    ok &= next(outer, 50) == 0;
+    for fd in [outer, inner, e[0], e[1]] { close(fd); }
+    ok
+}
+
+/// A source of an inner instance may get another name while the outer one waits: a socket that is registered before connect().
+/// What arrives later must still wake the waiter. The many other sources hide the new name, so to speak. `deep`: one more
+/// instance in between.
+unsafe fn nested_connect(deep: bool) -> bool {
+    let (l, mut a) = (socket(AF_INET, 1, 0), sockaddr_in { sin_family: AF_INET as u16, sin_port: 0, sin_addr: LOCALHOST, sin_zero: [0; 8] });
+    let mut len = 16u32;
+    if bind(l, &a, 16) != 0 || listen(l, 8) != 0 || getsockname(l, &mut a, &mut len) != 0 { return false; }
+    let inner = epoll_create1(0);
+    let mut e = [-1; 60];
+    let mut ev = epoll_event { events: EPOLLIN, data: epoll_data { u64: 1 } };
+    let mut ok = true;
+    for e in &mut e {
+        *e = syscall(nr::EVENTFD2, 0i64, NONBLOCK as i64) as c_int;
+        ok &= epoll_ctl(inner, EPOLL_CTL_ADD, *e, &mut ev) == 0;
+    }
+    let mid = if deep { epoll_create1(0) } else { -1 };
+    if deep { ok &= epoll_ctl(mid, EPOLL_CTL_ADD, inner, &mut ev) == 0; }
+    let outer = et(if deep { mid } else { inner }, EPOLLIN);
+    for _ in 0..20 {
+        let s = socket(AF_INET, 1, 0);
+        ok &= epoll_ctl(inner, EPOLL_CTL_ADD, s, &mut ev) == 0;
+        let w = Waiter { outer, inner, got: AtomicBool::new(false) };
+        let mut t = core::mem::zeroed();
+        if pthread_create(&mut t, core::ptr::null(), waiter, &w as *const _ as *mut c_void) != 0 { return false; }
+        usleep(20_000);
+        ok &= connect(s, &a, 16) == 0;
+        let c = accept(l, core::ptr::null_mut(), core::ptr::null_mut());
+        usleep(20_000); // it sleeps again
+        ok &= write(c, b"x".as_ptr().cast(), 1) == 1;
+        pthread_join(t, core::ptr::null_mut());
+        ok &= w.got.load(SeqCst);
+        close(s); close(c);
+        if !ok { break; }
+    }
+    for fd in e { close(fd); }
+    for fd in [outer, mid, inner, l] { if fd >= 0 { close(fd); } }
+    ok
+}
+
+struct Waiter { outer: c_int, inner: c_int, got: AtomicBool }
+/// Wait for edges of the outer instance until the inner one has input. A socket that is not connected may say that it is hung up.
+extern "C" fn waiter(a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let w = &*(a as *const Waiter);
+        while next(w.outer, 2000) != 0 {
+            if next(w.inner, 0) & EPOLLIN != 0 { w.got.store(true, SeqCst); break; }
+        }
+    }
+    a
+}
+
+/// The console: input that nobody reads is one edge, more of it is the next one. It answers the question for the cursor's
+/// place with input, so nobody has to type. None: descriptor 0 is another terminal, or none.
+unsafe fn console() -> Option<bool> {
+    const TCGETS: c_int = 0x5401;
+    const TCSETS: c_int = 0x5402;
+    const ICANON_ECHO: u32 = 0o12;
+    let mut name = [0u8; 32];
+    let mut old = [0u32; 16]; // struct termios; the fourth is c_lflag
+    if ioctl(0, TCGETS, old.as_mut_ptr()) != 0 { return None; }
+    if readlink(b"/proc/self/fd/0\0".as_ptr().cast(), name.as_mut_ptr().cast(), 32) < 0 || name.starts_with(b"/dev/pts/") { return None; }
+    let mut raw = old;
+    raw[3] &= !ICANON_ECHO;
+    ioctl(0, TCSETS, raw.as_ptr());
+    let ep = et(0, EPOLLIN);
+    let mut b = [0u8; 64];
+    let mut ok = ep >= 0;
+    // What was typed before.
+    while ok && next(ep, 100) != 0 { read(0, b.as_mut_ptr(), b.len()); }
+    let ask = || write(1, b"\x1b[6n".as_ptr().cast(), 4) == 4;
+    for _ in 0..2 { ok &= ask() && next(ep, 2000) & EPOLLIN != 0 && next(ep, 50) == 0; }
+    let n = read(0, b.as_mut_ptr(), b.len());
+    ok &= n > 0 && b[0] == 0x1b && next(ep, 50) == 0;
+    ok &= ask() && next(ep, 2000) & EPOLLIN != 0 && read(0, b.as_mut_ptr(), b.len()) > 0;
+    ioctl(0, TCSETS, old.as_ptr());
+    close(ep);
+    Some(ok)
+}
+
+/// bind() of a packet socket to an interface that is down works, and its pollers hear of the error. The interface is a new
+/// one, which goes with its descriptor. None: this user may not make one.
+unsafe fn packet_bind() -> Option<bool> {
+    const AF_PACKET: c_int = 17;
+    const TUNSETIFF: c_int = 0x4004_54ca;
+    const SIOCGIFINDEX: c_int = 0x8933;
+    let tun = open(b"/dev/net/tun\0".as_ptr().cast(), 2);
+    let s = socket(AF_PACKET, SOCK_DGRAM | NONBLOCK, 0);
+    let mut ifr = [0u8; 40];
+    ifr[..6].copy_from_slice(b"edge%d");
+    ifr[16..18].copy_from_slice(&0x1001u16.to_ne_bytes()); // IFF_TUN | IFF_NO_PI
+    if tun < 0 || s < 0 || ioctl(tun, TUNSETIFF, ifr.as_mut_ptr()) != 0 {
+        for fd in [tun, s] { if fd >= 0 { close(fd); } }
+        return None;
+    }
+    let mut ok = ioctl(s, SIOCGIFINDEX, ifr.as_mut_ptr()) == 0;
+    // struct sockaddr_ll: family, protocol, interface.
+    let mut ll = [0u8; 20];
+    ll[..2].copy_from_slice(&(AF_PACKET as u16).to_ne_bytes());
+    ll[2..4].copy_from_slice(&0x0800u16.to_be_bytes());
+    ll[4..8].copy_from_slice(&ifr[16..20]);
+    let ep = et(s, EPOLLIN);
+    ok &= next(ep, 0) == 0;
+    let other = Sleeper { ep, got: AtomicU32::new(0) };
+    let mut t = core::mem::zeroed();
+    if pthread_create(&mut t, core::ptr::null(), sleeper, &other as *const _ as *mut c_void) != 0 { return Some(false); }
+    usleep(200_000);
+    ok &= bind(s, ll.as_ptr().cast(), 20) == 0;
+    pthread_join(t, core::ptr::null_mut());
+    ok &= other.got.load(SeqCst) & EPOLLERR != 0 && next(ep, 50) == 0;
+    for fd in [ep, s, tun] { close(fd); }
+    Some(ok)
+}
+
+struct Sleeper { ep: c_int, got: AtomicU32 }
+extern "C" fn sleeper(a: *mut c_void) -> *mut c_void {
+    let s = unsafe { &*(a as *const Sleeper) };
+    s.got.store(unsafe { next(s.ep, 3000) }, SeqCst);
+    a
+}
+
 /// Questions about a terminal are no edges: a program that asks for the size after every report would never sleep.
 unsafe fn pty_questions() -> bool {
     let m = open(b"/dev/ptmx\0".as_ptr(), 2 | NONBLOCK | 0o400);
@@ -468,6 +617,12 @@ pub unsafe fn edge_main() -> i32 {
     check(b"edge: a larger send buffer of a datagram pair\0", Some(pair_sndbuf(SOCK_DGRAM)));
     check(b"edge: a larger send buffer of a seqpacket pair\0", Some(pair_sndbuf(5)));
     check(b"edge: a unix listener that nobody accepts from\0", Some(unix_listener()));
+    check(b"edge: an instance in another one\0", Some(nested(EPOLLIN)));
+    check(b"edge: an instance in another one, both with EPOLLET\0", Some(nested(EPOLLIN | EPOLLET)));
+    check(b"edge: a socket in an inner instance that connects while the outer one waits\0", Some(nested_connect(false)));
+    check(b"edge: the same with one more instance in between\0", Some(nested_connect(true)));
+    check(b"edge: console input that nobody reads\0", console());
+    check(b"edge: a packet socket bound to an interface that is down\0", packet_bind());
     check(b"edge: questions to a pty\0", Some(pty_questions()));
     check(b"edge: a signalfd, read after every report\0", Some(signal()));
     check(b"edge: a pidfd at the exit and at the reaping\0", Some(pidfd()));

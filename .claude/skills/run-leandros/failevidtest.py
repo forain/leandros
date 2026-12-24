@@ -159,5 +159,14 @@ def strict_text_calls():
     return bad
 bad = strict_text_calls()
 check("host_scripts_decode_leniently" + (f" (no errors= in {', '.join(bad[:10])})" if bad else ""), not bad)
+# lockdep=1: a finding on the console fails the run although the command passed, and so does a checker that is off.
+_ask = runtests.GUARD_QUERY + "; grep '^lockdep ' /proc/lockdep"
+_say = lambda on: {_ask: {"rc": 0, "status": "ok", "secs": 0.1, "output": f"lockdep {on} classes 9 edges 3 overflow 0 edge_full 0 stack_overflow 0 nonnested 0 reports 0\n"}}
+_bad = "[LOCKDEP] lock order inversion (ABBA): class 0x10 (irqsafe) at a.rs:1 vs b.rs:2"
+_ok = {"rc": 0, "status": "ok", "secs": 0.1, "output": "fine\n"}
+_runs = [run_main("x86_64", ["--cmdline", o, "good", c, "last"], {**_say(on), _bad: _ok}) for o, c, on in
+         (("lockdep=1", "good2", "log"), ("lockdep=1", _bad, "log"), ("lockdep=1", "good2", "off"), ("a=1", _bad, "off"))]
+check("lockdep_findings_fail_the_run", [rc for rc, _ in _runs] == [0, 1, 1, 0] and [o.count("=== lockdep guard: FAIL") for _, o in _runs] == [0, 1, 1, 0]
+      and "--- lockdep log classes 9" in _runs[0][1])
 print(f"failevidtest: {'FAIL' if fails else 'PASS'} ({fails} failed)")
 sys.exit(1 if fails else 0)

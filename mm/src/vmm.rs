@@ -187,6 +187,17 @@ impl Deferred {
     fn new(owner: usize, ticket: crate::paging::FlushTicket) -> Deferred {
         Deferred { owner, ticket, frames: Vec::new(), more: Vec::new(), blocks: Vec::new(), dev: Vec::new(), tables: Default::default(), next: None }
     }
+
+    /// Free the memory; the device ranges stay. True: some of the pages still have an owner (`pageref::released`).
+    fn free_pages(&mut self) -> bool {
+        let mut shared = false;
+        for phys in core::mem::take(&mut self.frames) { shared |= !crate::pageref::unref_or_free(phys, 0); }
+        for v in core::mem::take(&mut self.more) { for phys in v { shared |= !crate::pageref::unref_or_free(phys, 0); } }
+        for (phys, order) in core::mem::take(&mut self.blocks) { buddy_free(phys, order); }
+        let tables = core::mem::take(&mut self.tables);
+        if !tables.is_empty() { PT_PAGES_PRUNED.fetch_add(tables.free(), Ordering::Relaxed); }
+        shared
+    }
 }
 
 static DEFERRED: spin::Mutex<Option<Box<Deferred>>> = spin::Mutex::new(None);
@@ -209,16 +220,9 @@ fn give_up(d: Deferred) {
     core::mem::forget(d);
 }
 
-fn release_deferred(d: Deferred) {
-    let mut shared = false;
-    for phys in d.frames { shared |= !crate::pageref::unref_or_free(phys, 0); }
-    for v in d.more { for phys in v { shared |= !crate::pageref::unref_or_free(phys, 0); } }
-    if shared { crate::pageref::released(); }
-    for (phys, order) in d.blocks { buddy_free(phys, order); }
+fn release_deferred(mut d: Deferred) {
+    if d.free_pages() { crate::pageref::released(); }
     for (phys, len) in d.dev { device_vma_release(phys, len); }
-    if !d.tables.is_empty() {
-        PT_PAGES_PRUNED.fetch_add(d.tables.free(), Ordering::Relaxed);
-    }
 }
 
 /// Wait for `t` right here, whoever wants the address space meanwhile: there is no memory to remember what it protects. False:
@@ -362,7 +366,39 @@ pub fn drain_deferred_own(owner: usize) {
 
 /// [`drain_deferred`] for the allocator, before it refuses memory: the caller may hold any lock but the queue's, the heap's
 /// and the reference table's. So entries with device ranges stay (their release calls a driver); their owner drains them.
-pub fn drain_deferred_pages(wait: bool) { drain_deferred_list(wait.then_some(None), false); }
+/// With `wait` it also waits for what another CPU has just taken off the queue and is freeing: that memory is in neither place.
+pub fn drain_deferred_pages(wait: bool) {
+    drain_deferred_list(wait.then_some(None), false);
+    if wait { wait_taken(); }
+}
+
+/// Entries taken off the queue to be freed, and those of them whose memory is free.
+static TAKEN: AtomicUsize = AtomicUsize::new(0);
+static FREED: AtomicUsize = AtomicUsize::new(0);
+/// `FREED` + 1 at the end of the last wait that was in vain, 0 for none.
+static WAITED_FOR: AtomicUsize = AtomicUsize::new(0);
+/// Who waits in [`wait_taken`] now.
+static TAKEN_WAITERS: AtomicUsize = AtomicUsize::new(0);
+/// The longest wait there: a virtual CPU that the host stopped in the middle needs some milliseconds.
+const TAKEN_WAIT_NS: u64 = 100_000_000;
+
+/// Wait until as many entries were freed as are on their way now. It spins, as the wait for a flush does, for the caller may hold a
+/// lock; the CPU that frees needs none but those `drain_deferred_pages` excludes. Not in an interrupt, which may have stopped it.
+fn wait_taken() {
+    let goal = TAKEN.load(Ordering::Acquire);
+    let there = || FREED.load(Ordering::Acquire).wrapping_sub(goal) as isize >= 0;
+    if there() || crate::atomic_pool::in_irq_context() { return; }
+    // Somebody waited the full time for the CPU that is away, and nothing was freed since: not again.
+    if WAITED_FOR.load(Ordering::Acquire) == FREED.load(Ordering::Acquire).wrapping_add(1) { return; }
+    TAKEN_WAITERS.fetch_add(1, Ordering::AcqRel);
+    let t0 = crate::paging::tlbstat::now_ns();
+    while !there() && crate::paging::tlbstat::now_ns().saturating_sub(t0) < TAKEN_WAIT_NS {
+        crate::paging::tlb_service_pending();
+        core::hint::spin_loop();
+    }
+    TAKEN_WAITERS.fetch_sub(1, Ordering::AcqRel);
+    if !there() { WAITED_FOR.store(FREED.load(Ordering::Acquire).wrapping_add(1), Ordering::Release); }
+}
 
 /// Unmaps whose memory still waits for a flush.
 pub fn deferred_len() -> usize { DEFERRED_LEN.load(Ordering::Relaxed) }
@@ -373,7 +409,30 @@ pub fn set_hold_deferred(on: bool) { HOLD_DEFERRED.store(on, Ordering::Relaxed);
 /// Tests: queue `frames` as an unmap whose flush is complete, but nobody looked yet.
 pub fn test_defer(frames: Vec<usize>) {
     DEFERRED_LEN.fetch_add(1, Ordering::Relaxed);
-    queue_deferred(Box::new(Deferred { frames, ..Deferred::new(0, crate::paging::FlushTicket::EMPTY) }));
+    queue_deferred(Box::new(Deferred { frames, ..Deferred::new(TEST_OWNER, crate::paging::FlushTicket::EMPTY) }));
+}
+/// No page-table root.
+const TEST_OWNER: usize = 1;
+/// Tests: is the entry of [`test_defer`] in the queue? Programs may queue others at any time.
+pub fn test_queued() -> bool {
+    let q = DEFERRED.lock();
+    let mut at = q.as_deref();
+    while let Some(d) = at {
+        if d.owner == TEST_OWNER { return true; }
+        at = d.next.as_deref();
+    }
+    false
+}
+/// Tests: while set, whoever has taken entries frees them only when somebody waits for that, or after a second.
+static SLOW_FREE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn set_slow_free(on: bool) { SLOW_FREE.store(on, Ordering::Release); }
+#[cold]
+fn slow_free() {
+    let t0 = crate::paging::tlbstat::now_ns();
+    while SLOW_FREE.load(Ordering::Acquire) && TAKEN_WAITERS.load(Ordering::Acquire) == 0 && crate::paging::tlbstat::now_ns().saturating_sub(t0) < 1_000_000_000 {
+        crate::paging::tlb_service_pending();
+        core::hint::spin_loop();
+    }
 }
 
 /// `None`: poll all. `Some(None)`: wait for all. `Some(Some(o))`: wait for owner `o`'s.
@@ -387,6 +446,15 @@ fn drain_deferred_list(wait: Option<Option<usize>>, dev: bool) {
     let mut waits = None;
     loop {
         let (mut done, n, ticket) = take_flushed(wait, dev);
+        if done.is_some() && SLOW_FREE.load(Ordering::Relaxed) { slow_free(); }
+        // All memory first: a CPU that waits for it must not wait for a driver as well.
+        let (mut shared, mut at) = (false, &mut done);
+        while let Some(d) = at {
+            shared |= d.free_pages();
+            FREED.fetch_add(1, Ordering::Release);
+            at = &mut d.next;
+        }
+        if shared { crate::pageref::released(); }
         while let Some(mut d) = done {
             done = d.next.take();
             release_deferred(*d);
@@ -415,6 +483,7 @@ fn take_flushed(wait: Option<Option<usize>>, dev: bool) -> (Option<Box<Deferred>
             *at = d.next.take();
             d.next = done;
             done = Some(d);
+            TAKEN.fetch_add(1, Ordering::Release); // under the lock: who finds the queue without it knows that it is on its way
             continue;
         }
         if !skip && match wait { None => false, Some(None) => true, Some(Some(o)) => d.owner == o } {

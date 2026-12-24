@@ -15,3 +15,8 @@ panic = "abort"
 opt-level = "s"
 lto = true
 strip = false
+
+# One unit: with several, link-time optimization joins them in the order in which they get ready, and a busy machine
+# now and then built another program from the same commit.
+[profile.release.package.exectest]
+codegen-units = 1

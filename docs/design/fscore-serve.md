@@ -65,7 +65,7 @@ option `fscore=0|1` are ignored for FUSE.
   memory for an answer its caller gets ENOMEM. `writev` is gathered into one message. `/dev/fuse` is `DevTransport`; a virtqueue transport (virtiofs) is the next
   implementation. Every request carries the caller's uid/gid/pid (`Cx`; getattr/readdir/readlink/xattr, which have
   no `Cx` in the trait, use the calling task).
-* **INIT 7.40**: offered flags `ASYNC_READ ATOMIC_O_TRUNC EXPORT_SUPPORT BIG_WRITES AUTO_INVAL_DATA
+* **INIT 7.40**: offered flags `ASYNC_READ ATOMIC_O_TRUNC EXPORT_SUPPORT BIG_WRITES DONT_MASK AUTO_INVAL_DATA
   DO_READDIRPLUS READDIRPLUS_AUTO PARALLEL_DIROPS ABORT_ERROR MAX_PAGES SETXATTR_EXT`; only the intersection with
   the reply is used (`InitInfo`). A server error outside -1..-511 is refused (EINVAL).
 * **Node table** (`FuseFs::st.nodes`): node id = `Ino`; per node `nlookup`, file type, generation. Every entry
@@ -115,15 +115,15 @@ option `fscore=0|1` are ignored for FUSE.
   filesystem today (the VFS strips them in `servers/vfs`), so the fscore handling is untested end to end.
 * **Open limits**: stat reports the node id as `st_ino`; `ftruncate`/`fstat` do not pass the file handle to the
   daemon. The data path is described in "FUSE data path" below.
-* **`fuseblk`** (built-in FUSE only): the source is a block device and the mount claims it, EBUSY both ways against every
-  other mount of the device (`fuse_server::dev_mounted`). The daemon does the I/O through its own descriptor.
+* **`fuseblk`**: the source is a block device and the mount claims it, EBUSY both ways against every
+  other mount of the device (`fstype::dev_mounted`). The daemon does the I/O through its own descriptor.
 * **Tests**: `/bin/fusetest` (runtests suite key `fuse`): hello daemon (8 original cases, allow_other off) and a
   counting/hostile daemon (`fuse2_*`: TTL 0 vs long, notify invalidation, negative TTL, READDIRPLUS, credentials per
   request, FORGET sum == lookups at umount via BATCH_FORGET, evil symlink/type/read/dirent/errno/attr/notify).
 * **Measured** (`fusetest bench`, x86_64 KVM, noisy shared host, long-TTL file, daemon in a forked process): `stat`
   16.9 us -> 2.4 us per call (legacy path walker -> fscore::serve with cached dentry/attr); open+read+close 58.5 us ->
-  53.7 us (bound by the daemon round trips OPEN/READ/FLUSH/RELEASE). libfuse `passthrough_hp` / sshfs were not run:
-  no fuse3 APK is installed in the image (not in leandros-apk); the raw-protocol daemons above are the coverage.
+  53.7 us (bound by the daemon round trips OPEN/READ/FLUSH/RELEASE). Programs that use libfuse:
+  suites `libfuse` (fuse-overlayfs of the image) and `sshfs` (from the package server), both `libfusetest.py`.
 
 ## FUSE data path (lane fuse2, 2026-12-09)
 

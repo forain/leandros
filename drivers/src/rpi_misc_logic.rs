@@ -710,6 +710,11 @@ pub mod sdmbr {
         if g.from_sb && g.bytes <= entry_bytes(mbr, g.start_lba) { g.bytes } else { 0 }
     }
 
+    /// Size of the root device: its partition, as on Linux; without a length in the table the file system's, if its superblock told it. 0: unknown.
+    pub fn root_bytes(mbr: &[u8], g: &RootGuard) -> u64 {
+        match entry_bytes(mbr, g.start_lba) { 0 if g.from_sb => g.bytes, n => n }
+    }
+
     /// Bytes of the Linux partition that starts at `start`, from its MBR entry (0: not told).
     fn entry_bytes(mbr: &[u8], start: u64) -> u64 {
         (0..4usize).map(|i| &mbr[446 + i * 16..462 + i * 16])
@@ -1164,6 +1169,11 @@ mod tests {
         assert_eq!(sdmbr::discard_bytes(&m, &sdmbr::RootGuard { bytes: 7_495_680 * 512 + 4096, ..g }), 0);
         let mut z = m; z[446 + 16 + 12..446 + 16 + 16].fill(0);
         assert_eq!(sdmbr::discard_bytes(&z, &g), 0);
+        // The size of the device is the partition's, whatever the file system says; the file system's only without a length.
+        assert_eq!(sdmbr::root_bytes(&m, &g), 7_495_680 * 512);
+        assert_eq!(sdmbr::root_bytes(&m, &sdmbr::RootGuard { bytes: u64::MAX / 2, from_sb: false, ..g }), 7_495_680 * 512);
+        assert_eq!(sdmbr::root_bytes(&z, &g), g.bytes);
+        assert_eq!(sdmbr::root_bytes(&z, &sdmbr::RootGuard { bytes: u64::MAX / 2, from_sb: false, ..g }), 0);
     }
 
     #[test]

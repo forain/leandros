@@ -9,6 +9,8 @@
 #![no_main]
 
 extern crate leandros_libc;
+mod teardown;
+use teardown::Teardown;
 use leandros_libc::*;
 use leandros_libc::syscall::{nr, syscall2, syscall3, syscall4, syscall5};
 
@@ -4929,14 +4931,35 @@ unsafe fn spinner(shared: *mut u64, slot: usize) -> ! {
 /// for 4 CPUs: whichever spinner shares the victim's CPU used to wait out
 /// the whole teardown; with reschedule points it gets its turn at the next
 /// tick.
+///
+/// A doubtful round ([`Teardown::doubtful`]) is shown and measured twice more, and both must be within the limits: a
+/// teardown that holds its CPU does so every time, a pause of the host does not.
 unsafe fn test_teardown_irq_latency() -> bool {
     let name = b"teardown_irq_latency\0";
     const CHUNK: usize = 256 << 20;
-    let free = free_ram();
-    let chunks = (free / 2 / CHUNK).min(40);
+    let chunks = (free_ram() / 2 / CHUNK).min(40);
     if chunks < 2 { puts(b"  not enough RAM: skipped\0".as_ptr()); return report(name, true); }
+    let mut why = [0u8; 101];
+    let Some(first) = teardown_round(chunks, CHUNK) else { return report_why(name, false, b"no shared page\0") };
+    let n = first.why(&mut why);
+    if !first.doubtful() { return report_why(name, first.passes(), &why[..n + 1]); }
+    write(STDOUT_FILENO, b"  note: over the limit in a stretch without ticks, measured again: ".as_ptr(), 67);
+    write(STDOUT_FILENO, why.as_ptr(), n);
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    for _ in 0..2 {
+        let Some(r) = teardown_round(chunks, CHUNK) else { return report_why(name, false, b"no shared page\0") };
+        if !r.passes() {
+            why = [0; 101];
+            let n = r.why(&mut why);
+            return report_why(name, false, &why[..n + 1]);
+        }
+    }
+    report(name, true)
+}
+
+unsafe fn teardown_round(chunks: usize, chunk: usize) -> Option<Teardown> {
     let shared = mmap(core::ptr::null_mut(), PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0) as *mut u64;
-    if shared as isize == -1 { return report(name, false); }
+    if shared as isize == -1 { return None; }
     const SPIN: usize = 8;
     let mut sp = [0i32; SPIN];
     for i in 0..SPIN { let p = fork(); if p == 0 { spinner(shared, i); } sp[i] = p; }
@@ -4945,9 +4968,9 @@ unsafe fn test_teardown_irq_latency() -> bool {
     let victim = fork();
     if victim == 0 {
         for _ in 0..chunks {
-            let p = mmap(core::ptr::null_mut(), CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            let p = mmap(core::ptr::null_mut(), chunk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if p as isize == -1 { exit(1); }
-            let mut o = 0; while o < CHUNK { core::ptr::write_volatile(p.add(o), 1); o += PAGE; }
+            let mut o = 0; while o < chunk { core::ptr::write_volatile(p.add(o), 1); o += PAGE; }
         }
         // Reading resets the kernel's counter. The seconds of page faults before this point are not the teardown under
         // test: on a loaded host a vCPU that is off its CPU for 260 ms at any time in them failed the test. The
@@ -4980,12 +5003,8 @@ unsafe fn test_teardown_irq_latency() -> bool {
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     let _ = cq_line(b"  cq");
     let victim_ok = (st & 0x7f) == 0 && ((st >> 8) & 0xff) == 0;
-    // The bars: no busy CPU went more than 250 ms without its tick (the
-    // kernel's own measure of an IRQ-masked stretch; host load on the vCPU
-    // reads as late ticks too, hence the margin), and no spinner waited
-    // out most of the teardown.
-    report(name, victim_ok && t_exit != 0 && late.map_or(true, |l| l <= 250)
-                 && worst < 100_000_000.max(teardown / 2))
+    Some(Teardown { ok: victim_ok && t_exit != 0, teardown: (teardown / 1_000_000) as usize, gap: (worst / 1_000_000) as usize,
+                    late, late_fill: late_fill as usize })
 }
 
 /// Best time in ns of `n` rounds of 64 one-page mmap+munmap pairs, per pair; 0 on failure.
