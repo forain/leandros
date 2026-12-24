@@ -948,8 +948,25 @@ extern "C" fn irqctx_cb(_c: usize) {
     IRQCTX_SEEN.store(v, Ordering::Release);
 }
 
+static IRQ_KILL: AtomicUsize = AtomicUsize::new(0);
+
+/// What ^C on the serial line does in the interrupt that receives it, for a group that does not exist: 1 + the heap requests.
+extern "C" fn irq_kill_cb(_c: usize) {
+    let n0 = mm::slab::irq_heap_requests();
+    let r = sched::kill_pgrp(0x7fff_fff0, 0, sched::SigInfo::KERNEL);
+    IRQ_KILL.store(if r == -3 { 1 + mm::slab::irq_heap_requests() - n0 } else { usize::MAX }, Ordering::Release);
+}
+
 fn t_irqctx() -> T {
     let mut t = T::new("irqctx");
+    {
+        let tm = HrTimer::new(irq_kill_cb, 0, TimerMode::Irq);
+        tm.start(5_000_000, 0);
+        let t0 = now();
+        while IRQ_KILL.load(Ordering::Acquire) == 0 && now() - t0 < 1_000_000_000 { kthread::msleep(2); }
+        let v = IRQ_KILL.load(Ordering::Acquire);
+        t.check(v == 1, &format!("a signal to a process group from an interrupt takes nothing from the heap ({:#x})", v));
+    }
     t.check(!irqctx::in_irq() && !irqctx::in_interrupt() && irqctx::irq_depth() == 0, "thread context is not IRQ context");
     t.check(irqctx::can_sleep(), "thread context may sleep");
     let c0 = (0..sched::active_cpu_count()).map(irqctx::irq_count).sum::<u32>();

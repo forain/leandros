@@ -3690,8 +3690,29 @@ pub fn kill_pgrp_in(pgid: Pid, sid: Pid, signo: u32, info: task::SigInfo) -> isi
 
 fn kill_pgrp_of(pgid: Pid, sid: Option<Pid>, signo: u32, info: task::SigInfo) -> isize {
     let member = |t: &Task| t.pgid == pgid && t.pid == t.tgid && sid.map_or(true, |s| t.sid == s);
-    // Collect targets first: deliver_signal takes the RUN_QUEUE lock itself.
-    // On the heap, reserved before the lock (16 KiB as a stack array).
+    // Collect targets first: deliver_signal takes the RUN_QUEUE lock itself. A usual group fits on the stack. ^C on the serial
+    // line comes here from an interrupt, and the interrupted code may hold the locks of the page allocator: no heap there.
+    let mut few = [0 as Pid; 64];
+    let mut n = 0;
+    {
+        let rq = RUN_QUEUE.lock();
+        for i in rq.pgrp_slots(pgid) {
+            let Some(t) = rq.get(i).filter(|t| member(t)) else { continue };
+            if n < few.len() { few[n] = t.pid; }
+            n += 1;
+            if n > few.len() { break; }
+        }
+    }
+    if n == 0 { return -3; } // ESRCH — no such process group
+    if signo == 0 { return 0; } // existence probe only
+    // Process-directed (killpg): route to an unmasked thread per process.
+    let send = |pid: Pid| { let _ = deliver_process_when(pid, signo, info, |rq| if rq.find_pid(pid).is_some_and(member) { 0 } else { -3 }); };
+    if n <= few.len() {
+        few[..n].iter().for_each(|&pid| send(pid));
+        return 0;
+    }
+    if irqctx::in_irq() { return late_kill(LateKill { pgid, sid, signo, info }); }
+    // Reserved before the lock.
     let mut targets: alloc::vec::Vec<Pid> = alloc::vec::Vec::new();
     if targets.try_reserve_exact(runqueue::MAX_TASKS).is_err() { return -12; } // ENOMEM
     {
@@ -3704,13 +3725,36 @@ fn kill_pgrp_of(pgid: Pid, sid: Option<Pid>, signo: u32, info: task::SigInfo) ->
             }
         }
     }
-    if targets.is_empty() { return -3; } // ESRCH — no such process group
-    if signo == 0 { return 0; } // existence probe only
-    for &pid in targets.iter() {
-        // Process-directed (killpg): route to an unmasked thread per process.
-        let _ = deliver_process_when(pid, signo, info, |rq| if rq.find_pid(pid).is_some_and(member) { 0 } else { -3 });
-    }
+    targets.iter().for_each(|&pid| send(pid));
     0
+}
+
+/// A signal for a group too large to be collected in an interrupt.
+#[derive(Clone, Copy)]
+struct LateKill { pgid: Pid, sid: Option<Pid>, signo: u32, info: task::SigInfo }
+static LATE_KILLS: ksync::KSpinLock<[Option<LateKill>; 4]> = ksync::KSpinLock::new([None; 4]);
+
+/// Have the system work queue send `k`. EAGAIN: too many are waiting already.
+fn late_kill(k: LateKill) -> isize {
+    static WORK: workqueue::Work = workqueue::Work::new(late_kills, 0);
+    {
+        let mut l = LATE_KILLS.lock();
+        let same = |o: &LateKill| o.pgid == k.pgid && o.sid == k.sid && o.signo == k.signo;
+        if !l.iter().flatten().any(same) {
+            let Some(e) = l.iter_mut().find(|e| e.is_none()) else { return -11 };
+            *e = Some(k);
+        }
+    }
+    workqueue::queue_work(&WORK);
+    0
+}
+
+extern "C" fn late_kills(_: usize) {
+    loop {
+        let next = LATE_KILLS.lock().iter_mut().find_map(|e| e.take());
+        let Some(k) = next else { return };
+        let _ = kill_pgrp_of(k.pgid, k.sid, k.signo, k.info);
+    }
 }
 
 /// kill(-1, sig) — see [`cred::kill_all_checked`], which owns the
