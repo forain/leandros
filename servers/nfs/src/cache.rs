@@ -105,7 +105,7 @@ impl NfsFs {
     fn write_out(&self, ino: Ino, fh: Option<Fh>) -> (R<()>, Option<Errno>) {
         let mut p = filemap::Pass::default();
         let dirty = self.dirty(ino);
-        if dirty { self.with_fm(ino, None, WritePolicy::Back, |fm, k| p = filemap::writeback_all_pass(fm, k, k, false)); }
+        if dirty { self.with_fm(ino, None, WritePolicy::Back, |fm, k| p = filemap::writeback_all_pass(fm, k, k, false, true)); }
         let mut res = Ok(());
         if let (Some(fh), Some(m)) = (fh, self.maps.peek(ino)) {
             let _ = self.node(ino.0, |n| if let Some(h) = n.handles.get_mut(&fh.0) { res = m.err.check(&mut h.since); });

@@ -7,8 +7,8 @@
 //!   file as it was. After a wrong inode checksum the volume goes on; after a failed read it writes nothing until it is
 //!   unmounted and mounted again, and then it must work.
 //! `rerrdata DIR`: a file with an unreadable data block: EIO for that read and that write, the volume stays writable.
-//! `rerrro DIR DEV`: a remount to read-only (`f2fs_ro=force`) whose write-back fails: the error, the volume stays read-write, fsync
-//!   and syncfs say it once per descriptor, the next remount goes through. One page of a file that cannot be written: all its other
+//! `rerrro DIR DEV`: a remount to read-only (`f2fs_ro=force`) whose write-back fails goes through all the same;
+//!   fsync and syncfs say the error once per descriptor. One page of a file that cannot be written: all its other
 //!   pages are on the disk. A store that stands still between the permission and the
 //!   dirty page while the volume goes read-only: the remount waits, and the store is on the disk. An unmount with a page that
 //!   cannot be written goes through.
@@ -318,9 +318,13 @@ pub unsafe fn ro(dir: &[u8], dev: &[u8]) -> i32 {
         let r = remnt(&mp, MS_RDONLY);
         arm(0, b"");
         hit = fired() - before;
-        if hit == 0 { chk(b"remount without a failure", r, 0); chk(b"read-write", remnt(&mp, 0), 0); continue; }
-        chk(b"remount that cannot write a page", r, EIO);
-        break;
+        // Forced, so it goes through, as on Linux, and really is read-only; fsync has the error.
+        chk(b"forced remount", r, 0);
+        let w = open(f.c(), O_RDWR, 0);
+        chk(b"open for writing on the read-only volume", (w >= 0) as isize, 0);
+        if w >= 0 { close(w); }
+        chk(b"read-write", remnt(&mp, 0), 0);
+        if hit != 0 { break; }
     }
     chk(b"no failure hit the write-back", (hit != 0) as isize, 1);
     chk(b"the volume takes another file", make(&g, 4) as isize, 1);
@@ -354,9 +358,8 @@ pub unsafe fn ro(dir: &[u8], dev: &[u8]) -> i32 {
             let r = remnt(&mp, MS_RDONLY);
             arm(0, b"");
             hit = fired() - before;
+            chk(b"remount with one bad page", r, 0);
             if hit == 0 { chk(b"read-write", remnt(&mp, 0), 0); continue; }
-            chk(b"remount with one bad page", r, EIO);
-            chk(b"remount after the bad page", remnt(&mp, MS_RDONLY), 0);
             let d = open(q.c(), O_RDONLY | O_DIRECT, 0);
             let mut lost = 0;
             for i in 0..N {

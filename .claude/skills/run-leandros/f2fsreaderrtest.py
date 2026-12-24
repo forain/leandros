@@ -237,8 +237,8 @@ def main():
             bad = []
         elif v == "data":
             bad = guest(v, run % "rerrdata", "RERR data") + guest(v, run % "rerrro", "RERR ro")
-            log = driver.serial_run("dmesg | grep -E 'F2FS. (umount|remount read-only refused)'", timeout=60 * scale, arch=arch)["output"]
-            for want in ("remount read-only refused, the volume stays read-write: dirty pages could not be written, errno 5",
+            log = driver.serial_run("dmesg | grep -E 'F2FS. (umount|remount read-only):'", timeout=60 * scale, arch=arch)["output"]
+            for want in ("remount read-only: 1 pages could not be written, their data is lost: errno 5, the first in inode ",
                          "umount: 1 pages could not be written, their data is lost: errno 5"):
                 if want not in log:
                     bad.append(f"not in the log: {want}")
