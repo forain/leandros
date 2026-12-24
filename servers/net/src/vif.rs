@@ -245,11 +245,15 @@ pub(crate) fn take(n: &mut BTreeMap<u16, NetNsState>, ns: u16, sid: Sid) -> bool
 /// [`take`] the links of `kinds` on the interfaces `below`.
 pub(crate) fn take_above(below: &[Sid], kinds: impl Fn(VifKind) -> bool) -> Vec<(u16, Sid)> {
     let mut n = NETNS.lock();
-    let v = VIFS.lock();
+    take_above_in(&mut n, &VIFS.lock(), below, kinds)
+}
+
+/// [`take_above`] for a caller that has the tables, because another thread could free `below`.
+pub(crate) fn take_above_in(n: &mut BTreeMap<u16, NetNsState>, v: &VifTable, below: &[Sid], kinds: impl Fn(VifKind) -> bool) -> Vec<(u16, Sid)> {
     let mut up = Vec::new();
     for (i, x) in v.iter().enumerate() {
         let Some(x) = x.as_ref().filter(|x| x.kind.on_another() && kinds(x.kind) && below.contains(&x.peer)) else { continue };
-        if take(&mut n, x.netns, i as Sid) { up.push((x.netns, i as Sid)); }
+        if take(n, x.netns, i as Sid) { up.push((x.netns, i as Sid)); }
     }
     up
 }
