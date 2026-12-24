@@ -278,6 +278,47 @@ unsafe fn task_dirs() {
     is(b"mv_cwd_itself_file", here(b"f"), b'W' as i64);
     named(b"mv_cwd_itself_name", b"cy");
     chdir(b"/\0".as_ptr());
+    for d in [b"cw".as_slice(), b"cx", b"cy"] { clean(&at(d)); }
+    root_dir();
+}
+
+/// The same for a task's root directory: absolute names of a task that has called chroot are looked for where the directory is now.
+unsafe fn root_dir() {
+    mkdirs(&at(b"rx/in"));
+    let (mut up, mut go) = ([0 as c_int; 2], [0 as c_int; 2]);
+    if !put(&at(b"rx/in/f"), b"R") || pipe(up.as_mut_ptr()) != 0 || pipe(go.as_mut_ptr()) != 0 { return check(&[b"mv_root_stage"], false, 0); }
+    let pid = fork();
+    if pid == 0 {
+        close(go[1]);
+        let f = || first(&Below { fd: AT_FDCWD, p: P::new(&[b"/f"]) }, false) == b'R' as i64;
+        let ok = syscall(nr::CHROOT, at(b"rx/in").p()) == 0 && chdir(b"/\0".as_ptr()) == 0 && f();
+        write(up[1], if ok { b"y" } else { b"n" }.as_ptr(), 1);
+        let mut c = 0u8;
+        // Once for the rename, once when another directory has the old name.
+        let mut bad = 0;
+        for i in 0..2 {
+            if read(go[0], &mut c, 1) != 1 { _exit(9); }
+            bad |= (!f() as c_int) << i;
+            write(up[1], b"y".as_ptr(), 1);
+        }
+        _exit(bad);
+    }
+    close(go[0]);
+    close(up[1]);
+    let mut c = 0u8;
+    check(&[b"mv_root_stage"], read(up[0], &mut c, 1) == 1 && c == b'y', c as i64);
+    is(b"mv_root", mv(b"rx", b"ry", 0), 0);
+    write(go[1], b"g".as_ptr(), 1);
+    read(up[0], &mut c, 1);
+    mkdirs(&at(b"rx/in"));
+    put(&at(b"rx/in/f"), b"X");
+    write(go[1], b"g".as_ptr(), 1);
+    let mut st = -1;
+    waitpid(pid, &mut st, 0);
+    is(b"mv_root_file", st as i64, 0);
+    close(up[0]);
+    close(go[1]);
+    for d in [b"rx".as_slice(), b"ry"] { clean(&at(d)); }
 }
 
 /// Mounts made on a directory while the one above it is renamed to and fro: each is found under one of the two names, and can
@@ -385,7 +426,7 @@ pub unsafe fn run_all(only: Option<&[u8]>) -> c_int {
         let st = in_child(CLONE_NEWNS, || { let ok = cases(); check(&[b"mv_files"], ok, 0); FAILS == 0 });
         f += (st != 0) as c_int;
         // The same in the namespace the test was started in.
-        let st = in_child(0, || { by_link(b"mv_link_here"); made_meanwhile(b"mv_made_here"); FAILS == 0 });
+        let st = in_child(0, || { by_link(b"mv_link_here"); made_meanwhile(b"mv_made_here"); task_dirs(); FAILS == 0 });
         f += (st != 0) as c_int;
         clean(&P::new(&[dir()]));
         if only.is_some() { break; }
