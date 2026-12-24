@@ -622,6 +622,9 @@ _own = runtests.own_boot()
 check("suites_with_boot_options_are_known", {"aio", "memcg", "tmplazy", "oomfail", "straysweep", "vrr", "sysfs", "el2boot", "oomtest", "kvmvhe", "uvc"} <= _own
       and not {"regress", "mnt", "mountopt", "vt"} & _own)
 _std = set(runtests.SUITES["regress"]) | set(runtests.ALONENIGHT)
+# FleetCI has no guest with a hardware renderer: such a command could only skip itself, and that ends a run without a verdict.
+_flat = {c for x in _std for c in (runtests.SUITES.get(x.split()[1], ()) if x.startswith("host:suitetest.py ") else (x,))}
+check("nothing_in_the_standard_runs_needs_a_hardware_renderer", "/bin/pidwraptest" in _flat and not _flat & runtests.GPU_ONLY_CMDS)
 _bad = [s for s in runtests.KCFG if "host:suitetest.py " + s in _std or set(runtests.SUITES[s]) & _std]
 check("no_list_of_the_standard_kernel_has_a_suite_for_another" + ("" if not _bad else ": " + " ".join(_bad)), not _bad)
 check("the_other_kernels_have_a_config", all(os.path.exists(os.path.join(HERE, f"../../../configs/{k}.config")) for k in runtests.KCFG.values()))
