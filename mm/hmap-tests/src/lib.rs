@@ -1,8 +1,11 @@
-//! Host tests of two kernel files, included verbatim; most of the tests are in those files.
+//! Host tests of kernel files, included verbatim; most of the tests are in those files.
 #![feature(allocator_api)] // Box::try_new
 
+extern crate self as mm; // the name exepath.rs knows it by
 #[path = "../../src/hmap.rs"]
 pub mod hmap;
+#[path = "../../../sched/src/exepath.rs"]
+pub mod exepath;
 #[path = "../../src/kfail.rs"]
 #[allow(dead_code)]
 pub mod kfail;
