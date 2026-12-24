@@ -148,6 +148,7 @@ fn on_the_host() {
         full_reservation(opts);
     }
     torn_linux_checkpoint();
+    compact_summaries();
     volumes_do_not_wait();
     overlay_replaces_a_whiteout_in_one_step();
     linux_reserve_is_that_of_mkfs();
@@ -737,6 +738,84 @@ fn torn_linux_checkpoint() {
     let mut none = two.clone();
     for at in [p0, p1] { none[at * B + 300] ^= 1; }
     assert!(mounts(&two) && !mounts(&none));
+}
+
+/// Linux packs the summaries of its three data logs into one or two blocks when they fit: of a new segment as many as it has used, of
+/// a reused one (`alloc_type` SSR) all, wherever the log is in it. After our mount the summary area has them, each where it belongs.
+fn compact_summaries() {
+    const B: usize = BLOCK_SIZE;
+    const ENTS: usize = 512 * SSA_ENTRY;
+    let tmp = Tmp::new();
+    let (disk, f, port) = mount_image(tmp.mkfs());
+    let i = mk(&f, f.root(), "file", false);
+    let h = f.open(i, 2, &cx()).unwrap().0;
+    let data: Vec<u8> = (0..5 << 20).map(|k: u32| (k / 4096 + k) as u8).collect();
+    assert_eq!(f.write_file(i, h, 0, data.as_ptr(), data.len(), &cx()).unwrap(), data.len());
+    f.release(i, h);
+    f.sync_fs(true).unwrap();
+    assert!(crate::unmount("/m", port));
+    let img = disk.image();
+    tmp.fsck(&img, "before Linux");
+    let sb = SbInfo::parse(&img[..B].try_into().unwrap()).unwrap();
+    let (p0, len) = (sb.cp_blkaddr as usize, (sb.seg_cnt_ckpt / 2 * sb.blocks_per_seg) as usize);
+    let ssa = |seg: u32| ((sb.main_blkaddr - sb.seg_cnt_ssa * sb.blocks_per_seg + seg) as usize) * B;
+    let (from, to) = if r64(&img, p0 * B) > r64(&img, (p0 + len) * B) { (p0, p0 + len) } else { (p0 + len, p0) };
+    let ents = |seg: u32| &img[ssa(seg)..][..ENTS];
+    // Two segments that the file fills, and one with nothing in it.
+    let full: Vec<u32> = (0..sb.seg_cnt_main).filter(|&s| img[ssa(s) + SSA_FOOTER] == 0 && ents(s).chunks(SSA_ENTRY).all(|e| r32(e, 0) != 0)).take(2).collect();
+    let none = (0..sb.seg_cnt_main).rev().find(|&s| ents(s).iter().all(|&b| b == 0)).unwrap();
+    assert_eq!(full.len(), 2);
+    let (a, b) = (full[0], full[1]);
+    // Per data log: segment, place in it, reused?
+    for logs in [[(a, 100, false), (b, 480, false), (none, 0, false)], [(a, 7, true), (b, 300, false), (none, 0, false)],
+                 [(a, 300, false), (b, 0, true), (none, 0, false)], [(none, 9, true), (a, 200, false), (b, 211, false)]] {
+        let mut l = img.clone();
+        let mut c: [u8; B] = img[from * B..][..B].try_into().unwrap();
+        w64(&mut c, CP_VER, r64(&img, from * B) + 1);
+        // The two journals, both empty, and the entries: as many as fit in front of the footer, the rest in the next block.
+        let mut packed = vec![0u8; 2 * 507];
+        for (t, &(seg, at, reused)) in logs.iter().enumerate() {
+            w32(&mut c, CP_CUR_DATA_SEGNO + 4 * t, seg);
+            w16(&mut c, CP_CUR_DATA_BLKOFF + 2 * t, at);
+            c[CP_ALLOC_TYPE + t] = reused as u8;
+            for e in ents(seg).chunks(SSA_ENTRY).take(if reused { 512 } else { at as usize }) {
+                if packed.len() % B + SSA_ENTRY > SSA_FOOTER { packed.resize(packed.len().next_multiple_of(B), 0); }
+                packed.extend_from_slice(e);
+            }
+            // The summary area still has what was there before the log came to this segment.
+            if !reused { l[ssa(seg)..][..ENTS].fill(0); }
+        }
+        packed.resize(packed.len().next_multiple_of(B), 0);
+        assert!(packed.len() <= 2 * B);
+        for t in 0..3 {
+            let seg = r32(&c, CP_CUR_NODE_SEGNO + 4 * t);
+            packed.extend_from_slice(&img[ssa(seg)..][..B]);
+        }
+        let start = 1 + sb.cp_payload as usize;
+        let total = start + packed.len() / B + 1;
+        w32(&mut c, CP_CKPT_FLAGS, CP_UMOUNT_FLAG | CP_COMPACT_SUM | cpflags::CP_CRC_RECOVERY_FLAG);
+        w32(&mut c, CP_START_SUM, start as u32);
+        w32(&mut c, CP_PACK_TOTAL, total as u32);
+        durable::cp_seal(&mut c);
+        l.copy_within((from + 1) * B..(from + start) * B, (to + 1) * B);
+        l[(to + start) * B..][..packed.len()].copy_from_slice(&packed);
+        for at in [to, to + total - 1] { l[at * B..][..B].copy_from_slice(&c); }
+
+        let out = tmp.0.join("compact");
+        assert_eq!(in_child(|| {
+            let (disk, f, port) = mount_image(l.clone());
+            assert!(!lock_vol(port).unwrap().read_only);
+            assert!(read_all(&f, lk(&f, f.root(), "file").unwrap()) == data);
+            assert!(crate::unmount("/m", port));
+            std::fs::write(&out, disk.image()).unwrap();
+            0
+        }), 0);
+        let got = std::fs::read(&out).unwrap();
+        for &(seg, at, reused) in &logs {
+            let n = if reused { ENTS } else { at as usize * SSA_ENTRY };
+            assert!(got[ssa(seg)..][..n] == ents(seg)[..n], "summary of segment {seg}, logs {logs:?}");
+        }
+    }
 }
 
 /// Work on one volume goes on while another one's lock is held (this process cannot sleep: waiting for it would hang here).

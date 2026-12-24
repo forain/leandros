@@ -579,7 +579,8 @@ def main(argv):
                 fails.append(f"iter {it}: the mount does not write its checkpoints in Linux's form: {r['output'][-200:]}")
                 hard_kill()
                 break
-        if linux and it == 0 and HOST_ARCH == arch:
+        if linux and it == 0:
+            # A file that stays: Linux and this kernel both keep records of who owns its blocks, and fsck compares them.
             r = run("cp /bin/f2fstest /mnt/cr/f2fstest && sync && echo COPY_OK", 120)
             if "COPY_OK" not in r["output"]:
                 fails.append(f"iter {it}: f2fstest could not be copied to the volume")
