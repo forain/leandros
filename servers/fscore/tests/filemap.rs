@@ -836,6 +836,43 @@ fn concurrent_readers_writer_truncate_and_worker_no_stale_no_leak() {
     assert_eq!(e.st.frames_in_use(), 0, "no frame leaked");
 }
 
+/// Several readers of one file with reads of any place and length, while another thread drops its pages all the time: every byte is
+/// the one of its place. Every eight bytes hold their own position.
+#[test]
+fn reads_beside_drops_and_other_readers_keep_their_place() {
+    const N: usize = 1239160;
+    let d: Arc<Vec<u8>> = Arc::new((0..N as u64 / 8).flat_map(|i| (i * 8 + 1).to_le_bytes()).collect());
+    for (cheap, absent) in [(false, false), (true, false), (true, true)] {
+        let e = Arc::new(env(2048));
+        e.fs.put(INO, d.to_vec());
+        if cheap { pinned_reads(&e); }
+        e.st.absent_dst.store(absent, Relaxed);
+        // (`pinned_reads` pins for files in memory only; their pages are filled here as those of others are)
+        let policy = if cheap { WritePolicy::Memory } else { WritePolicy::Through };
+        let stop = Arc::new(AtomicBool::new(false));
+        let dropper = std::thread::spawn({ let (e, stop) = (e.clone(), stop.clone()); move || {
+            let k = key(&e.fm(policy));
+            let mut n = 0u64;
+            while !stop.load(Relaxed) { n += 1; let p = n * 37 % 303; e.st.invalidate_clean_range(k, p, p + n % 90); std::thread::yield_now(); }
+        }});
+        let hs: Vec<_> = (0..4u64).map(|t| { let (e, d) = (e.clone(), d.clone()); std::thread::spawn(move || {
+            let fm = e.fm(policy);
+            let mut x = 88172645463325252u64 ^ t << 20;
+            let mut rnd = |n: usize| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % n as u64) as usize };
+            for _ in 0..1500 {
+                let (at, n) = (rnd(N), 1 + rnd(150_000));
+                let b = rd(&fm, N as u64, at as u64, n);
+                assert!(b == d[at..(at + n).min(N)], "{n} bytes at {at}, cheap {cheap}, absent {absent}");
+            }
+        })}).collect();
+        let r: Vec<_> = hs.into_iter().map(|h| h.join()).collect();
+        stop.store(true, Relaxed);
+        dropper.join().unwrap();
+        for r in r { r.unwrap(); }
+        assert!(e.fs.reads.load(Relaxed) > 100, "pages were dropped and read again");
+    }
+}
+
 /// A new page is clean until the writer has marked it. When it is dropped in that moment and a reader brings it back, into the same
 /// frame here, the writer's bytes must not disappear: the page from the filesystem does not have them.
 #[test]
