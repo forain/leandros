@@ -144,21 +144,39 @@ static int clocks_mode(void) {
     timer_t t; struct sigevent se = { .sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGUSR1 };
     struct itimerspec i5 = { .it_value = { 5, 0 } };
     int tok = timer_create(CLOCK_BOOTTIME, &se, &t) == 0 && timer_settime(t, 0, &i5, NULL) == 0;
+    // The sleeper says when it starts, and at the end how long it slept on both clocks and what the call gave.
+    int kp[2];
+    if (pipe(kp)) { perror("pipe"); return 1; }
     pid_t kid = fork();
-    if (kid == 0) { struct timespec d = { 5, 0 }; _exit(clock_nanosleep(CLOCK_BOOTTIME, 0, &d, NULL) ? 1 : 0); }
+    if (kid == 0) {
+        struct timespec d = { 5, 0 };
+        double v[3] = { now_of(CLOCK_BOOTTIME), now_of(CLOCK_MONOTONIC), 0 };
+        (void)!write(kp[1], v, sizeof v);
+        v[2] = clock_nanosleep(CLOCK_BOOTTIME, 0, &d, NULL);
+        v[0] = now_of(CLOCK_BOOTTIME) - v[0]; v[1] = now_of(CLOCK_MONOTONIC) - v[1];
+        (void)!write(kp[1], v, sizeof v);
+        _exit(0);
+    }
+    close(kp[1]);
+    double ks[3] = { 0 }, ke[3] = { 0 };
+    int kok = read(kp[0], ks, sizeof ks) == sizeof ks;
     long rc = syscall(SYS_reboot, 0xfee1deadu, 672274793u, CMD_PM_TEST, &r);
     snprintf(why, sizeof why, "rc=%ld", rc);
     result("cycle", rc == 0, why);
     struct timespec ms200 = { 0, 200000000 };
     int sig = sigtimedwait(&s, NULL, &ms200);
-    int st = -1, kr = waitpid(kid, &st, WNOHANG);
     int d_rel = due(rel), d_at = due(at), d_wall = due(wall), d_mono = due(mono), d_far = due(far);
     double m = now_of(CLOCK_MONOTONIC), o = now_of(CLOCK_BOOTTIME) - m, w = now_of(CLOCK_REALTIME);
     double os = now_sys(CLOCK_BOOTTIME) - now_sys(CLOCK_MONOTONIC);
     struct sysinfo si; sysinfo(&si);
     double up = rd("/proc/uptime", b, sizeof b) > 0 ? atof(b) : -1;
     long b1 = btime();
-    if (kr == 0) { kill(kid, SIGKILL); waitpid(kid, NULL, 0); }
+    // It was due during the hold, and a CPU has to run it first. On CLOCK_MONOTONIC it would sleep two seconds more.
+    struct pollfd kf = { kp[0], POLLIN, 0 };
+    kok = kok && poll(&kf, 1, 1000) == 1 && read(kp[0], ke, sizeof ke) == sizeof ke;
+    if (!kok) kill(kid, SIGKILL);
+    waitpid(kid, NULL, 0);
+    close(kp[0]);
     struct timespec back; clock_gettime(CLOCK_REALTIME, &back); back.tv_sec -= 3; clock_settime(CLOCK_REALTIME, &back);
     snprintf(why, sizeof why, "%.2f s, system call %.2f s ahead", o - o0, os - o0);
     result("boottime_counts", near_(o - o0, 3, 0.1) && near_(os - o0, 3, 0.1), why);
@@ -173,7 +191,9 @@ static int clocks_mode(void) {
     result("timerfd_realtime", d_wall, "");
     result("timerfd_monotonic", !d_mono, "");
     result("timer_boottime", tok && sig == SIGUSR1, "");
-    result("sleep_boottime", kr == kid && st == 0, "");
+    if (kok) snprintf(why, sizeof why, "slept %.2f s, %.2f s of CLOCK_MONOTONIC, error %.0f, began %.2f s before the cycle's end", ke[0], ke[1], ke[2], m - ks[1]);
+    else snprintf(why, sizeof why, "still asleep 1 s after the cycle, begun %.2f s before its end", m - ks[1]);
+    result("sleep_boottime", kok && ke[2] == 0 && ke[0] >= 5 && ke[1] < 4.5, why);
     printf("suspendtest --clocks: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

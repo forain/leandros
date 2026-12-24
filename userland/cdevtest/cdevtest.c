@@ -424,13 +424,15 @@ static void bench(void) {
 
 /* open `p` as uid/gid with supplementary `groups`, in a child; returns 0 or -errno. `again`: after the first
  * open, drop every supplementary group and try again (second result in *r2). */
+static const char *login_as; /* what the child writes to its loginuid first; NULL: it stays in the login session of this test */
 static int user_open(const char *p, int fl, unsigned uid, unsigned gid, const gid_t *groups, int ng, int *r2) {
     int pp[2]; if (pipe(pp) != 0) return -errno;
     pid_t c = fork();
     if (c == 0) {
         int r[2] = { 0, 0 };
         int bad = 0;
-        if (setgroups(ng, groups) != 0) bad = 1; else if (setresgid(gid, gid, gid) != 0) bad = 2; else if (setresuid(uid, uid, uid) != 0) bad = 3;
+        if (login_as) { int l = open("/proc/self/loginuid", O_WRONLY); if (l < 0 || write(l, login_as, strlen(login_as)) < 0) bad = 4; if (l >= 0) close(l); }
+        if (bad) ; else if (setgroups(ng, groups) != 0) bad = 1; else if (setresgid(gid, gid, gid) != 0) bad = 2; else if (setresuid(uid, uid, uid) != 0) bad = 3;
         if (bad) { r[0] = r[1] = -1000 * bad - errno; if (write(pp[1], r, sizeof r) != sizeof r) _exit(102); _exit(0); }
         int f = open(p, fl); r[0] = f < 0 ? -errno : 0; if (f >= 0) close(f);
         if (r2) { if (setgroups(0, NULL) != 0) _exit(101); f = open(p, fl); r[1] = f < 0 ? -errno : 0; if (f >= 0) close(f); }
@@ -494,7 +496,14 @@ static void open_cache_cases(void) {
             CHECK(chmod("/dev/input/event0", 0600) == 0);
             GIVES(user_open("/dev/input/event0", O_RDONLY, 65534, 65534, NULL, 0, NULL), -EACCES);
             CHECK(chmod("/dev/input/event0", 0666) == 0);
+            /* This test runs in the login session of the console, which is the one on screen when nobody has switched: a child of it
+             * may open the keyboard, whatever its uid. One without a login and one of a login without a VT (ssh) may not. */
+            printf("cdevtest: keyboard, a child in this test's own login session: %d\n", user_open("/dev/input/event0", O_RDONLY, 65534, 65534, NULL, 0, NULL));
+            login_as = "4294967295";
             GIVES(user_open("/dev/input/event0", O_RDONLY, 65534, 65534, NULL, 0, NULL), -EACCES);
+            login_as = "1000";
+            GIVES(user_open("/dev/input/event0", O_RDONLY, 65534, 65534, NULL, 0, NULL), -EACCES);
+            login_as = NULL;
             { int kfd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK); CHECK(kfd >= 0); if (kfd >= 0) close(kfd); }
             CHECK(chown("/dev/input/event0", ou, og) == 0 && chmod("/dev/input/event0", om) == 0);
         }
