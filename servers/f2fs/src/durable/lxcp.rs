@@ -40,6 +40,9 @@ pub(crate) struct LxCp {
 /// Host tests: read such a checkpoint as Linux does, by its bitmaps and its fsync chain.
 #[cfg(test)]
 pub(crate) static AS_LINUX: atomic::AtomicBool = atomic::AtomicBool::new(false);
+/// And: there is no room for moved blocks.
+#[cfg(test)]
+pub(crate) static NO_ROOM: atomic::AtomicBool = atomic::AtomicBool::new(false);
 
 pub(crate) fn geo(sb: &SbInfo) -> Geo {
     let bps = sb.blocks_per_seg as u64;
@@ -156,6 +159,27 @@ fn move_blocks(ms: &mut MountState, with_wb: bool) -> bool {
     !crate::io_err(ms.dev)
 }
 
+/// Every changed block has a place for the next checkpoint. False: this mount writes the old form (now). `Err`: a block could not be read.
+pub(super) fn ready(ms: &mut MountState, with_wb: bool) -> Result<bool, ()> {
+    if ms.dur.lx.is_none() { return Ok(false); }
+    #[cfg(test)]
+    let moved = !NO_ROOM.load(atomic::Ordering::Relaxed) && move_blocks(ms, with_wb);
+    #[cfg(not(test))]
+    let moved = move_blocks(ms, with_wb);
+    if moved { return Ok(true); }
+    if ms.cache.poisoned() || crate::io_err(ms.dev) { return Err(()); }
+    // Linux may fill a volume further than this server does. A volume that can never commit again could not even be emptied, so this
+    // mount goes on with the old form, which needs no room. The last checkpoint does not use what is written here, and what has
+    // moved by now is as good as before.
+    if !crate::tables_to_copy0(ms.dev) { return Err(()); }
+    dbg_str("[F2FS] "); dbg_str(virtio_blk::dev_path(ms.dev));
+    dbg_str(": no room left for checkpoints in Linux's form; until the next mount they have the old one (lxcp off)\n");
+    ms.dur.lx = None;
+    ms.cache.lxcp = false;
+    ms.dur.ext_free = count_ext_free(ms);
+    Ok(false)
+}
+
 /// A block that nothing leads to where it is: there is nothing to change, so it stays. Not a state that this server makes.
 fn stays(blk: u32) -> bool {
     static N: atomic::AtomicU32 = atomic::AtomicU32::new(0);
@@ -198,6 +222,66 @@ fn move_dir(ms: &mut MountState, i: usize) -> bool {
     crate::free_block(ms, old);
     ms.cache.rekey(i, new as u64);
     true
+}
+
+// ── Room to move ─────────────────────────────────────────────────────────────
+//
+// A checkpoint that finds no place for a changed block cannot be made, and on a full volume that would be for good: what is deleted
+// is free only after a checkpoint. The reserve (`LX_RESERVE_SEGS` empty segments) is for these blocks, but a segment that nodes take
+// from it stays theirs. So while segments are few, each class (data, nodes) also keeps `KEEP` free blocks that nothing but a checkpoint
+// takes, and a checkpoint starts before more than `KEEP / 2` blocks changed. What a checkpoint moves away from is free after it, so
+// the room comes back each time.
+
+/// Free blocks of a class that only a checkpoint may take, while fewer than `FEW` segments are empty.
+const KEEP: u32 = 512;
+pub(crate) const FEW: u32 = 4;
+
+/// Would reservations of fallocate lose blocks if nodes took another segment?
+fn promised(ms: &mut MountState) -> bool { ms.reserved_blocks != 0 && !ms.resv_replay && crate::data_room(ms) < ms.sb.blocks_per_seg as u64 }
+
+/// How many changed blocks may wait for a checkpoint. Both classes may need a new segment for less than 512 blocks.
+pub(super) fn room(ms: &MountState) -> usize {
+    let n = ms.dur.ext_free;
+    if n < FEW { return (KEEP / 2) as usize; }
+    512 * (n - 2).min((n / 2).max(4)) as usize
+}
+
+/// [`count_ext_free`], and the free blocks between others that data (0) and nodes (1) can take now, for `Durable::room`. Where
+/// segments are many nobody asks for those.
+pub(super) fn count_room(ms: &mut MountState) -> u32 {
+    let all = promised(ms);
+    let (mut cnt, mut free) = (0u32, [0u32; 2]);
+    for seg in (0..ms.sb.seg_cnt_main).rev() {
+        if cnt as usize >= CPJ_EXT_MAX && !all { free = [u32::MAX; 2]; break; }
+        let own = seg == ms.cp.cur_data_segno || seg == ms.cp.cur_node_segno;
+        let (blkno, off) = sit_entry_loc(ms, seg);
+        let v = r16(ms.cache.read(ms.dev, blkno), off);
+        if !own && v & SIT_VBLOCKS_MASK == 0 {
+            if !prot_any(ms, seg) && !crate::lx_reserved(ms, seg) { cnt += 1; }
+            continue;
+        }
+        // (as `ssr_pick`)
+        if !own && (crate::lx_reserved(ms, seg) || ms.cp.logs.iter().any(|l| l.0 == seg)) { continue; }
+        let node = if own { seg == ms.cp.cur_node_segno } else { crate::sit_is_node(v) };
+        let busy: u32 = crate::seg_busy_map(ms, seg).iter().map(|w| w.count_ones()).sum();
+        free[node as usize] += ms.sb.blocks_per_seg.saturating_sub(busy);
+    }
+    ms.dur.room = free;
+    cnt.min(CPJ_EXT_MAX as u32)
+}
+
+/// May a request take a block for `node` or for data? (`want`: for a checkpoint always.)
+pub(crate) fn may_take(ms: &mut MountState, node: bool, want: crate::Want) -> bool {
+    if ms.dur.lx.is_none() || want == crate::Want::Moved || ms.dur.room[node as usize] > KEEP { return true; }
+    ms.dur.ext_free >= FEW && !(node && promised(ms))
+}
+
+/// A block was taken; `empty`: the first one of an empty segment.
+pub(crate) fn taken(ms: &mut MountState, node: bool, empty: bool) {
+    let r = &mut ms.dur.room[node as usize];
+    if *r == u32::MAX { return; }
+    *r = if empty { *r + ms.sb.blocks_per_seg - 1 } else { r.saturating_sub(1) };
+    if empty { ms.dur.ext_free = ms.dur.ext_free.saturating_sub(1); }
 }
 
 // ── The pack ─────────────────────────────────────────────────────────────────
@@ -320,9 +404,8 @@ pub(crate) struct Pack {
 }
 impl Pack { pub(super) fn has_seal(&self) -> bool { self.seal.is_some() } }
 
-/// [`cp_prepare`] for this kind.
+/// [`cp_prepare`] for this kind, after [`ready`].
 pub(super) fn prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Result<CpJob, ()> {
-    if !move_blocks(ms, with_wb) { return Err(()); }
     crate::lx_cp_prep(ms);
     if cpfail_hit(ms) { return Err(()); }
     let logs = ms.cp.logs;
@@ -447,12 +530,9 @@ pub(super) fn write(job: &CpJob, p: &Pack, port: u32) -> CpIo {
     io
 }
 
-/// [`cp_emergency`] for this kind: the same, block by block straight from the cache.
+/// [`cp_emergency`] for this kind, after [`ready`]: the same, block by block straight from the cache.
 pub(super) fn emergency(ms: &mut MountState, umount: bool) -> bool {
-    if crate::io_err(ms.dev) || !move_blocks(ms, true) {
-        dbg_str("[F2FS] checkpoint refused: no room to move the changed blocks; volume left at the previous checkpoint\n");
-        return false;
-    }
+    if crate::io_err(ms.dev) { return false; }
     crate::lx_cp_prep(ms);
     let logs = ms.cp.logs;
     let dev = ms.dev;

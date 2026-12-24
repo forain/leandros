@@ -844,6 +844,8 @@ pub(crate) struct Durable {
     pub lx_freed_inflight: Vec<u32>,
     /// This mount writes its checkpoints in Linux's own form.
     pub lx: Option<lxcp::LxCp>,
+    /// `lxcp`: the free blocks that data and nodes can take besides those in empty segments (`lxcp::count_room`).
+    pub room: [u32; 2],
 }
 
 impl Durable {
@@ -860,7 +862,7 @@ impl Durable {
             ext_free: 0, emerg_a: Vec::new(), emerg_b: Vec::new(),
             inflight_logs: [(u32::MAX, 0); 6], inflight_umount: false, allocs: 0, lx_limit: 0, inflight_limit: 0, lx_heads: [(u32::MAX, 0); 6], lx_seg: u32::MAX,
             lx_stamp: 0, lx_next: 0, lx_open: false, lx_flushed: false,
-            lx_freed_pending: BTreeSet::new(), lx_freed_inflight: Vec::new(), lx: None,
+            lx_freed_pending: BTreeSet::new(), lx_freed_inflight: Vec::new(), lx: None, room: [u32::MAX; 2],
         }
     }
 }
@@ -1205,6 +1207,7 @@ pub(crate) fn settle(ms: &mut MountState) {
 /// CPJ_EXT_MAX. The scan stops at the cap, so it is short unless the volume is
 /// nearly full.
 pub(crate) fn count_ext_free(ms: &mut MountState) -> u32 {
+    if ms.dur.lx.is_some() { return lxcp::count_room(ms); }
     let mut cnt = 0u32;
     let mut seg = ms.sb.seg_cnt_main;
     while (cnt as usize) < CPJ_EXT_MAX && seg > 0 {
@@ -1235,11 +1238,7 @@ fn pick_ext(ms: &mut MountState, out: &mut [u32; CPJ_EXT_MAX], n: usize) -> bool
 /// Upper bound of the blocks a checkpoint journal can hold: the pack's spare
 /// blocks plus half the (stale-high) free whole segments, 512 blocks each.
 pub(crate) fn journal_room(ms: &MountState) -> usize {
-    if ms.dur.lx.is_some() {
-        // The free blocks that changed nodes and directory blocks can move to: the reserve is there for them alone.
-        let n = ms.dur.ext_free as usize;
-        return (512 * (n / 2).max(n.min(crate::LX_RESERVE_SEGS as usize))).max(256);
-    }
+    if ms.dur.lx.is_some() { return lxcp::room(ms); }
     (pack_room(ms) as usize).saturating_sub(1) + 512 * (ms.dur.ext_free as usize / 2)
 }
 
@@ -1256,7 +1255,7 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
     if crate::io_err(ms.dev) { return Err(()); }
     settle(ms);
     crate::resv_settle(ms);
-    if ms.dur.lx.is_some() { return lxcp::prepare(ms, umount, with_wb); }
+    if lxcp::ready(ms, with_wb)? { return lxcp::prepare(ms, umount, with_wb); }
     crate::lx_cp_prep(ms);
     if cpfail_hit(ms) { return Err(()); }
     let c = &ms.cache;
@@ -2566,8 +2565,9 @@ pub(crate) fn cp_emergency(ms: &mut MountState, umount: bool) -> bool {
         return false;
     }
     settle(ms);
-    if ms.dur.lx.is_some() {
-        let ok = lxcp::emergency(ms, umount);
+    let lx = lxcp::ready(ms, true);
+    if lx != Ok(false) {
+        let ok = lx.is_ok() && lxcp::emergency(ms, umount);
         if !ok { ms.dirty_writes = ms.dirty_writes.max(1); }
         return ok;
     }

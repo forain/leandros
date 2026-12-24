@@ -212,17 +212,18 @@ fn for_linux(img: &[u8]) -> bool {
 }
 
 /// One history of a volume, and power cuts in the second half of it.
-struct Case<'a> { name: &'a str, start: &'a [u8], opts: &'a str, seed: u64, /** Cuts from the first write of the mount on. */ early: bool, full: bool, faults: bool }
+struct Case<'a> { name: &'a str, start: &'a [u8], opts: &'a str, seed: u64, /** Cuts from the first write of the mount on. */ early: bool, full: bool, faults: bool, /** From the 50th step on nothing can move. */ no_room: bool }
 
 pub(super) fn run() {
     let tmp = Tmp::new();
     let new = tmp.mkfs();
     let first = env("F2FS_SEED0", 1) as u64;
-    fn case<'a>(name: &'a str, start: &'a [u8], opts: &'a str, seed: u64) -> Case<'a> { Case { name, start, opts, seed, early: false, full: false, faults: false } }
+    fn case<'a>(name: &'a str, start: &'a [u8], opts: &'a str, seed: u64) -> Case<'a> { Case { name, start, opts, seed, early: false, full: false, faults: false, no_room: false } }
     costs(&new);
     clean(&tmp, &new);
     broken_disk(&tmp, &new);
     many_files(&tmp, &new);
+    for seed in 0..env("F2FS_FULL_SEEDS", 2) as u64 { always_room(&tmp, &new, first + seed); }
     // Bitmaps over the place of the private area, and the SIT's in blocks of its own.
     let (big, mut payload) = (wide(&tmp), new.clone());
     for at in [0, 1] { w32(&mut payload, at * BLOCK_SIZE + 1024 + 1664, 1); }
@@ -235,6 +236,7 @@ pub(super) fn run() {
         cuts(&tmp, &case("new volume", &new, "lxcp", seed));
         cuts(&tmp, &Case { full: true, ..case("full volume", &new, "lxcp", seed) });
         cuts(&tmp, &Case { faults: true, ..case("failed checkpoints", &new, "lxcp", seed) });
+        cuts(&tmp, &Case { no_room: true, ..case("no room", &new, "lxcp", seed) });
         // From the old form to the new one after a crash, and back.
         let old = crashed(&new, "nolxcp", seed);
         cuts(&tmp, &Case { early: true, ..case("old form before", &old, "lxcp", seed) });
@@ -317,6 +319,52 @@ fn many_files(tmp: &Tmp, new: &[u8]) {
         let img = cut(&base, &log, &flushes, n, || rng.below(4) < share);
         sound(tmp, &img, &format!("many files, {n} of {} writes", log.len()));
     }
+}
+
+/// Full to the last block again and again, by files, by data and by reservations, with all inodes and directories changed in between:
+/// every checkpoint finds places for what it moves, and what is deleted can be used again.
+fn always_room(tmp: &Tmp, new: &[u8], seed: u64) {
+    let (disk, f, port) = mount_opts(new.to_vec(), "lxcp");
+    let (r, c) = (f.root(), cx());
+    let mut rng = Rng(seed * 2 + 1);
+    let free = || { f.sync_fs(true).unwrap(); f.sync_fs(true).unwrap(); f.statfs().unwrap().bfree };
+    let all = free();
+    let dirs: Vec<Ino> = (0..40).map(|k| mk(&f, r, &format!("d{k}"), true)).collect();
+    let buf = vec![0x77u8; 64 * BLOCK_SIZE];
+    let mut files: Vec<(usize, u32, Ino)> = Vec::new();
+    let mut n = 0;
+    let what = |port| { let m = lock_vol(port).unwrap(); format!("{} segments empty, {} blocks reserved, {} nodes in {} segments", m.dur.ext_free, m.reserved_blocks, m.valid_nodes, m.node_segs) };
+    for round in 0..60 {
+        for _ in 0..rng.below(4) {
+            match rng.below(6) {
+                0 => for _ in 0..rng.below(1500) {
+                    let d = rng.below(dirs.len());
+                    n += 1;
+                    match f.create(dirs[d], format!("f{n}").as_bytes(), NewNode::Reg, 0o644, &c) { Ok(e) => files.push((d, n, e.ino)), Err(e) => { assert_eq!(e, ENOSPC); break; } }
+                },
+                1 | 2 => if !files.is_empty() {
+                    let i = files[rng.below(files.len())].2;
+                    let h = f.open(i, 2, &c).unwrap().0;
+                    let mut at = f.getattr(i).unwrap().size;
+                    if rng.below(3) == 0 { let _ = f.fallocate_fh(i, h, 0, at, (rng.below(40) as u64) << 20, &c); }
+                    while let Ok(k) = f.write_file(i, h, at, buf.as_ptr(), buf.len(), &c) { at += k as u64; if k < buf.len() || rng.below(60) == 0 { break; } }
+                    f.release(i, h);
+                },
+                3 => for (k, (_, _, i)) in files.iter().enumerate() { let _ = f.setattr(*i, &SetAttr { mask: sa::MODE, mode: 0o600 | (k as u32 + round) & 0o77, ..SetAttr::default() }, &c); },
+                4 => for _ in 0..rng.below(files.len() + 1) { let k = rng.below(files.len()); let (d, n, _) = files.swap_remove(k); f.unlink(dirs[d], format!("f{n}").as_bytes(), false, &c).unwrap(); },
+                _ => for x in files.iter_mut() { if rng.below(4) == 0 { let to = rng.below(dirs.len()); if f.rename_x(dirs[x.0], format!("f{}", x.1).as_bytes(), dirs[to], format!("f{}", x.1).as_bytes(), RenameFlags(0), &c).is_ok() { x.0 = to; } } },
+            }
+        }
+        if let Err(e) = f.sync_fs(true) { std::panic!("round {round}, seed {seed}: a checkpoint found no room: {e:?}; {}", what(port)); }
+    }
+    assert!(lock_vol(port).unwrap().dur.lx.is_some(), "seed {seed}: fell back to the old form");
+    sound(tmp, &disk.image(), "after it was full many times");
+    for (d, n, _) in files { f.unlink(dirs[d], format!("f{n}").as_bytes(), false, &c).unwrap(); }
+    for k in 0..40 { f.unlink(r, format!("d{k}").as_bytes(), true, &c).unwrap(); }
+    // (the root directory keeps the blocks its names took)
+    let now = free();
+    assert!(now + 4 >= all, "{now} blocks free, {all} at first; {}", what(port));
+    sound(tmp, &disk.image(), "emptied");
 }
 
 /// Unmounted: clean, for Linux, for us, and for a server that does not know the form (it reads what Linux reads).
@@ -446,9 +494,12 @@ fn cuts(tmp: &Tmp, c: &Case) {
     if !c.early { disk.record(); }
     for k in 0..if c.early { 40 } else { 150 } {
         if c.faults && k % 20 == 19 { durable::test_faults(dev, true, 1 + k as u64 / 20 % 3); }
+        if c.no_room && k == 50 { durable::lxcp::NO_ROOM.store(true, relaxed); }
         w.step_with(&f, disk, c.faults);
     }
+    durable::lxcp::NO_ROOM.store(false, relaxed);
     durable::test_faults(dev, false, 0);
+    assert_eq!(lock_vol(port).unwrap().dur.lx.is_some(), c.opts == "lxcp" && !c.no_room, "{}", c.name);
     let (log, flushes) = disk.recorded();
     assert!(flushes.len() > 5, "{}: {}", c.name, flushes.len());
     let mut rng = Rng(seed ^ 0x5DEE_CE66_D1CE_4E5B);
@@ -461,7 +512,7 @@ fn cuts(tmp: &Tmp, c: &Case) {
         // The promise was given after the flush that ended at `at`.
         let held: Vec<Promise> = w.promises.iter().filter(|p| p.at <= n).copied().collect();
         let linux = for_linux(&img);
-        assert!(linux || c.early, "{what}: not in Linux's form");
+        assert!(linux || c.early || c.no_room, "{what}: not in Linux's form");
         if linux && std::env::var("F2FS_WHY").is_ok() && linux_fsck(tmp, &img).is_some_and(|b| !b.is_empty()) { why(tmp, &base, &log, &flushes, n); }
         check(c, tmp, &img, &what);
         let back = k % 4 == 3;

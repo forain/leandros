@@ -2304,6 +2304,8 @@ struct ProbeSnap {
     valid_nodes: u64,
     node_segs: u64,
     walk_err: i32,
+    /// `Durable::ext_free` and `Durable::room`.
+    room: (u32, [u32; 2]),
 }
 
 fn probe_begin(ms: &mut MountState) -> ProbeSnap {
@@ -2315,6 +2317,7 @@ fn probe_begin(ms: &mut MountState) -> ProbeSnap {
         cp: ms.cp, dirty_writes: ms.dirty_writes, last_cp_ns: ms.last_cp_ns,
         first_dirty_ns: ms.first_dirty_ns, last_cp_pos: ms.last_cp_pos,
         valid_blocks: ms.valid_blocks, reserved_blocks: ms.reserved_blocks, valid_nodes: ms.valid_nodes, node_segs: ms.node_segs, walk_err: ms.walk_err,
+        room: (ms.dur.ext_free, ms.dur.room),
     }
 }
 
@@ -2368,6 +2371,7 @@ fn probe_end(ms: &mut MountState, snap: &ProbeSnap) -> Option<MissList> {
         ms.valid_nodes = snap.valid_nodes;
         ms.node_segs = snap.node_segs;
         ms.walk_err = snap.walk_err;
+        (ms.dur.ext_free, ms.dur.room) = snap.room;
     }
     ms.of_undo_n = 0;
     miss
@@ -4505,6 +4509,7 @@ enum Want {
 
 fn log_alloc_for(ms: &mut MountState, node: bool, want: Want) -> Option<u32> {
     let moved = want == Want::Moved;
+    if !lxcp::may_take(ms, node, want) { space_exhausted(ms); return None; }
     let bps = ms.sb.blocks_per_seg;
     for _ in 0..4 {
         let (seg, off) = if node { (ms.cp.cur_node_segno, ms.cp.cur_node_blkoff as u32) }
@@ -4513,6 +4518,11 @@ fn log_alloc_for(ms: &mut MountState, node: bool, want: Want) -> Option<u32> {
             if let Some(b) = seg_first_usable(ms, seg, off) {
                 if node { ms.cp.cur_node_blkoff = (b + 1) as u16; }
                 else    { ms.cp.cur_data_blkoff = (b + 1) as u16; }
+                if ms.dur.lx.is_some() {
+                    let (blkno, o) = sit_entry_loc(ms, seg);
+                    let empty = r16(ms.cache.read(ms.dev, blkno), o) & SIT_VBLOCKS_MASK == 0;
+                    lxcp::taken(ms, node, empty);
+                }
                 sit_mark_block_used(ms, seg, b);
                 durable::note_alloc(ms, seg, b);
                 return Some(ms.sb.main_blkaddr + seg * bps + b);
@@ -4539,7 +4549,15 @@ fn log_alloc_for(ms: &mut MountState, node: bool, want: Want) -> Option<u32> {
                 }
             }
         };
-        let next = if (moved || (want == Want::Reserved && ms.dur.lx.is_some())) && next.is_none() { sit_find_free_seg(ms, seg, false) } else { next };
+        let next = match next {
+            None if moved && seg < ms.sb.seg_cnt_main && off > 0 && seg_first_usable(ms, seg, 0).is_some() => {
+                // In the log's own segment, before the place it has reached.
+                if node { ms.cp.cur_node_blkoff = 0; } else { ms.cp.cur_data_blkoff = 0; }
+                continue;
+            }
+            None if moved || (want == Want::Reserved && ms.dur.lx.is_some() && lx_empty_segs(ms, lxcp::FEW + 1) > lxcp::FEW) => sit_find_free_seg(ms, seg, false),
+            n => n,
+        };
         let next = match next {
             Some(n) => n,
             None => { if !moved { space_exhausted(ms); } return None; }
