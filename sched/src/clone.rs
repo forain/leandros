@@ -426,7 +426,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             drop(early_mark.take());
             if lenient { early_mark = Some(crate::aswalk::ForkMark::take(unsafe { &*as_raw_ptr })); }
             let mut cur = match unsafe { mm::cow::clone_as_begin(&*as_raw_ptr, root) } { Some(c) => c, None => break 'outer None };
-            loop {
+            let stale = loop {
                 match unsafe { mm::cow::clone_as_step(&mut *as_raw_ptr, &mut cur, CLONE_CHUNK_PAGES) } {
                     Ok(true) => {
                         holds += cur.steps;
@@ -436,7 +436,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                     // A pinned page had no frame to be copied into: fail the fork (ENOMEM);
                     // dropping the half-built child undoes its references and frees its root.
                     Err(mm::cow::CloneErr::Oom) => { drop(cur); break 'outer None; }
-                    Err(mm::cow::CloneErr::Shape) => { holds += cur.steps; drop(cur); restarts += 1; break; }
+                    Err(mm::cow::CloneErr::Shape) => { holds += cur.steps; restarts += 1; break cur; }
                 }
                 let epoch = unsafe { (*as_raw_ptr).lock_epoch.load(core::sync::atomic::Ordering::Relaxed) };
                 let shape = unsafe { (*as_raw_ptr).shape() };
@@ -451,11 +451,15 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                 let changed = if lenient { unsafe { (*as_raw_ptr).shape() != shape } }
                     else { unsafe { (*as_raw_ptr).lock_epoch.load(core::sync::atomic::Ordering::Relaxed) != epoch.wrapping_add(1) } };
                 if changed {
-                    holds += cur.steps; drop(cur); restarts += 1; break;
+                    holds += cur.steps; restarts += 1; break cur;
                 }
-            }
-            // Restart: the dropped child freed its root; take a fresh one.
+            };
+            // Restart: the child given up frees its root with everything else, so a fresh one is needed. It is taken first: then it is
+            // always another page, and whoever still uses the old one is found at once, not only when the page is not given out again.
             root = unsafe { super::arch_alloc_page_table_root() };
+            drop(stale);
+            // Out of memory: what the child given up has just returned may do.
+            if root == 0 { root = unsafe { super::arch_alloc_page_table_root() }; }
             if root == 0 {
                 unsafe { super::unlock_address_space(as_raw_ptr); }
                 if quiesced { super::unquiesce_thread_group(); }
@@ -490,6 +494,9 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                 return -12;
             }
         };
+
+        // The root the copy ended with: a copy that was begun anew has another one than the first.
+        let child_pt = child_as.root();
 
         crate::prof::stamp(47);
         if crate::prof::on() { crate::prof::CTR[13].fetch_add(mm::cow::LAST_SHARED_PAGES.load(core::sync::atomic::Ordering::Relaxed) as u64, core::sync::atomic::Ordering::Relaxed); crate::prof::CTR[14].fetch_add(holds as u64, core::sync::atomic::Ordering::Relaxed); }
@@ -693,6 +700,22 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // clone_thread, which leaves it unregistered).
         child.rseq           = crate::rseq::current_registration();
         child.vfork_pending  = opts.vfork;
+
+        // On another table than its own the child would write to pages that belong to somebody else: no child is better.
+        let own = child.address_space.as_ref().map_or(0, |a| a.root());
+        #[cfg(target_arch = "aarch64")]
+        let framed = unsafe { (*child_frame_ptr).pt as usize };
+        #[cfg(not(target_arch = "aarch64"))]
+        let framed = own;
+        if child.page_table != own || framed != own {
+            crate::irqctx::raw_log("[FORK] the child's page table is not that of its address space; refused, parent ");
+            crate::irqctx::raw_dec(parent_pid as u64);
+            crate::irqctx::raw_log("\n");
+            assert!(!crate::irqctx::strict_boot(), "fork: a child on a wrong page table");
+            drop(child);
+            super::free_kstack(stack_base_virt);
+            return -12;
+        }
 
         // The child is a new process (its tgid == child_pid); inherit the
         // parent's /proc/self/exe path until it execs.
