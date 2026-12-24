@@ -56,12 +56,19 @@ def main():
         out = x.guest(
             SAME + "A=$(findl rda); M=/mnt/a; mkdir -p $M; mount -t xfs $A $M; echo MNT=$?; "
             "/bin/f2fstest fsx $M 6000 7 >/tmp/fsx.out 2>&1; echo FSX=$?; tail -2 /tmp/fsx.out; "
-            "dd if=/dev/urandom of=/tmp/r bs=1M count=24 2>/dev/null; cp /tmp/r $M/big; echo CP=$?; same /tmp/r $M/big; echo CMP=$?; same /tmp/r /bin/sh; echo CMPNOT=$?; "
+            "dd if=/dev/urandom of=/tmp/r bs=1M count=24 iflag=fullblock 2>/dev/null; echo RSIZE=$(wc -c < /tmp/r | tr -d ' '); cp /tmp/r $M/big; echo CP=$?; same /tmp/r $M/big; echo CMP=$?; same /tmp/r /bin/sh; echo CMPNOT=$?; "
             "sync; echo 3 > /proc/sys/vm/drop_caches; same /tmp/r $M/big; echo CMPCOLD=$?; "
             "echo one > $M/app; echo two >> $M/app; echo APP=$(cat $M/app | tr '\\n' ,); "
             "cp $M/big $M/cut; truncate -s 5000001 $M/cut; truncate -s 9000000 $M/cut; "
             "head -c 5000001 $M/cut > /tmp/c1; head -c 5000001 /tmp/r > /tmp/c2; same /tmp/c1 /tmp/c2; "
             "echo CUT=$?,$(wc -c < /tmp/c1 | tr -d ' '),$(wc -c < $M/cut | tr -d ' '),$(tail -c 3999999 $M/cut | tr -d '\\0' | wc -c | tr -d ' '); "
+            # Which byte is the first other one, and from which step on: the copies in /tmp and the file itself against the source, then
+            # a second file looked at after each step, and from the disk.
+            "T='/bin/f2fstest cmpto'; echo CUTAT=$($T $M/cut /tmp/r 5000001),$($T /tmp/c1 /tmp/r 5000001),$($T /tmp/c2 /tmp/r 5000001); "
+            "cp $M/big $M/cut2; S0=$($T $M/cut2 /tmp/r 25165824); truncate -s 5000001 $M/cut2; S1=$($T $M/cut2 /tmp/r 5000001); "
+            "truncate -s 9000000 $M/cut2; S2=$($T $M/cut2 /tmp/r 5000001); sync; echo 3 > /proc/sys/vm/drop_caches; "
+            "echo CUTSTEPS=$S0,$S1,$S2,$($T $M/cut2 /tmp/r 5000001),$($T $M/cut /tmp/r 5000001); rm $M/cut2; "
+            "echo CUTNOT=$($T $M/cut /tmp/r 5000101); "
             "cp /bin/busybox $M/prog 2>/dev/null || cp /bin/sh $M/prog; chmod 755 $M/prog; $M/prog sh -c 'exit 7' 2>/dev/null; R=$?; "
             "[ $R = 7 ] || { $M/prog -c 'exit 7'; R=$?; }; echo PROG=$R; "
             "mkdir $M/s; i=0; while [ $i -lt 400 ]; do echo file $i > $M/s/$i; i=$((i+1)); done; echo SMALL=$(cat $M/s/* | wc -l); "
@@ -72,10 +79,16 @@ def main():
         print(out.strip()[-1500:])
         check("A mounts read-write", val(out, "MNT") == "0", out)
         check("fsx: write, truncate, mmap and fsync agree with a shadow buffer", val(out, "FSX") == "0", out)
+        check("the source of the copies is 24 MiB", val(out, "RSIZE") == "25165824", f"RSIZE={val(out, 'RSIZE')}")
         check("a copy reads back, also from the disk", (val(out, "CP"), val(out, "CMP"), val(out, "CMPCOLD")) == ("0", "0", "0"), out)
         check("control: a file with other contents is not taken for the copy", val(out, "CMPNOT") == "1", out)
         check("append", val(out, "APP") == "one,two,", out)
-        check("a file cut and made longer reads zeros behind the cut", val(out, "CUT") == "0,5000001,9000000,0", out)
+        check("a file cut and made longer reads zeros behind the cut", val(out, "CUT") == "0,5000001,9000000,0",
+              f"CUT={val(out, 'CUT')} (first other byte: file, its copy, the source's copy) CUTAT={val(out, 'CUTAT')}")
+        check("the same bytes before the cut in the file and its copies", val(out, "CUTAT") == "same,same,same", f"CUTAT={val(out, 'CUTAT')}")
+        check("a second file after the copy, the cut, the growth, and both from the disk", val(out, "CUTSTEPS") == "same,same,same,same,same",
+              f"CUTSTEPS={val(out, 'CUTSTEPS')}")
+        check("control: the byte behind the cut is noticed", re.match(r"at=50000\d\d:a=0:", val(out, "CUTNOT") or ""), f"CUTNOT={val(out, 'CUTNOT')}")
         check("a program copied there runs", val(out, "PROG") == "7", out)
         check("400 small files", val(out, "SMALL") == "400", out)
         check("120 attributes on one file", val(out, "ATTRS") == "120" and "ATTR77=0" in out, out)
