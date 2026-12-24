@@ -129,10 +129,16 @@ static MASK: AtomicUsize = AtomicUsize::new(ALL);
 static LEFT: AtomicUsize = AtomicUsize::new(0);
 static FIRED: [AtomicUsize; NSITES] = [const { AtomicUsize::new(0) }; NSITES];
 
+/// Host tests inject nothing (and have no address space to ask for).
+#[cfg(test)]
+pub fn fail(_site: usize) -> bool { false }
+
 /// Should the allocation at `site` fail now? Call right before it.
+#[cfg(not(test))]
 #[inline(always)]
 pub fn fail(site: usize) -> bool { ARMED.load(Relaxed) && hit(site) }
 
+#[cfg(not(test))]
 #[cold]
 #[inline(never)]
 fn hit(site: usize) -> bool {
