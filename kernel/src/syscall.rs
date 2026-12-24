@@ -13328,7 +13328,13 @@ fn do_mount(
     let on = vfs::alias::ground_of(target_path.ns_bytes());
     let over = match on.map(vfs::alias::over).transpose() { Ok(o) => o, Err(e) => return e as isize };
     // It may have been unmounted before its place was taken: then the path leads nowhere.
-    if on.is_some() && vfs::alias::ground_of(target_path.ns_bytes()) != on || on.is_none() && vfs::mnt::is_sb_root(target_path.bytes()) { return -16; }
+    let gone = match on {
+        Some(_) => vfs::alias::ground_of(target_path.ns_bytes()) != on,
+        // The root of a hidden instance has a mount that leads there. (Below a door lie the directories of the volume.)
+        None if vfs::mnt::is_door_path(target_path.bytes()) => vfs::mnt::is_door(target_path.bytes()),
+        None => vfs::mnt::is_sb_root(target_path.bytes()),
+    };
+    if gone { return -16; }
     let before = vfs::top_mount_at(target_str).map(|e| e.made);
     let way = ns0_way(target_path.ns_bytes(), target_path.via);
     let r = mount(&MountCall { source: source_str, target: &target_path, target_str, fstype: fstype_str, flags, data: data_m, ex });

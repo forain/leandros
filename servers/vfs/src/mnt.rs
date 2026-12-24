@@ -36,6 +36,8 @@ pub const SB_ROOT: &[u8] = b"/.leandros-sb";
 /// Doors to volumes that are mounted more than once, `<port>-<n>` ([`crate::open_door`]).
 pub const DOORS: &str = "/.leandros-sb/vol/";
 #[inline] pub fn is_door_path(p: &[u8]) -> bool { p.starts_with(DOORS.as_bytes()) }
+/// Is `p` a door itself, the root of the volume behind it?
+pub fn is_door(p: &[u8]) -> bool { p.strip_prefix(DOORS.as_bytes()).is_some_and(|r| !r.contains(&b'/')) }
 
 pub const MNT_RDONLY: u8 = 1;
 pub const MNT_NOSUID: u8 = 2;

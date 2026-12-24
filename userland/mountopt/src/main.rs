@@ -1991,6 +1991,20 @@ fn f2fs_again(t: &mut T) {
         }
     } else { println!("mo_f2fs_second_mmap: SKIP (/home is not writable)"); }
     let _ = fs::remove_file(ph);
+    // Other file systems are mounted on a directory of the second mount.
+    let (m, at) = ("/home/.mountopt-dir", format!("{a}/.mountopt-dir"));
+    if info(&a).is_some() && fs::create_dir(m).is_ok() {
+        let r = (mnt(&["-t", "tmpfs", "none", &at]), fs::write(format!("{at}/t"), "T").is_ok());
+        let e = (um_err(&at), fs::metadata(format!("{at}/t")).is_ok(), um_err(&at));
+        t.check("mo_f2fs_second_tmpfs_on", r.0 .0 == 0 && r.1 && e == (0, false, 22), (&r, e));
+        let (l, u, w) = (d("l"), d("u"), d("w"));
+        let _ = fs::write(format!("{l}/f"), "over");
+        let r = mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={w}"), "overlay", &at]);
+        let e = (fs::read_to_string(format!("{at}/f")).is_ok_and(|s| s == "over"), um_err(&at), fs::metadata(format!("{at}/f")).is_ok(), um_err(&at));
+        t.check("mo_f2fs_second_overlay_on", r.0 == 0 && e == (true, 0, false, 22), (&r, e));
+        let _ = fs::remove_file(format!("{l}/f"));
+        let _ = fs::remove_dir(m);
+    } else { println!("mo_f2fs_second_tmpfs_on: SKIP (no second mount, or /home is not writable)"); }
     um(&a);
 }
 
