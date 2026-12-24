@@ -152,19 +152,27 @@ fn start(mode: &str) -> R<(String, i32, R<()>)> {
     }
     let id = std::fs::read_to_string("/proc/self/sessionid").map_err(s)?;
     let path = format!("/run/leandros-seat/{}", id.trim());
+    let pid = broker(id.trim())?;
     let others = others(&path);
     // SAFETY: plain calls: the user's rights from here on.
     if unsafe { libc::setgroups(0, std::ptr::null()) != 0 || libc::setresgid(1000, 1000, 1000) != 0 || libc::setresuid(1000, 1000, 1000) != 0 } {
         return Err(s(io::Error::last_os_error()));
     }
-    let c = UnixStream::connect(&path).map_err(s)?;
-    let mut cred = [0i32; 3];
-    let mut len = 12;
-    // SAFETY: a buffer with its length.
-    if unsafe { libc::getsockopt(c.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, cred.as_mut_ptr().cast(), &mut len) } != 0 {
-        return Err(s(io::Error::last_os_error()));
+    Ok((path, pid, others))
+}
+
+/// The broker of login `session`. Not by SO_PEERCRED: that names the process that called listen(), and the broker
+/// goes on in a child of it.
+fn broker(session: &str) -> R<i32> {
+    let mut found = Vec::new();
+    for e in std::fs::read_dir("/proc").map_err(s)? {
+        let Some(pid) = e.map_err(s)?.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+        let of = |what| std::fs::read(format!("/proc/{pid}/{what}")).unwrap_or_default(); // it may have ended
+        if of("cmdline").starts_with(b"/usr/libexec/leandros-seat\0") && of("sessionid").trim_ascii() == session.as_bytes() {
+            found.push(pid);
+        }
     }
-    Ok((path, cred[0], others))
+    if let [pid] = found[..] { Ok(pid) } else { Err(format!("brokers of login {session}: {found:?}")) }
 }
 
 fn devices(path: &str) -> R<()> {
@@ -304,8 +312,10 @@ fn serve(what: &str) -> R<String> {
         "mode" => mode().map(|m| m.to_string()).map_err(s),
         "kill" => {
             // SAFETY: plain call; the login's own broker.
-            unsafe { libc::kill(arg.parse().map_err(s)?, libc::SIGKILL) };
-            Ok("done".into())
+            match unsafe { libc::kill(arg.parse().map_err(s)?, libc::SIGKILL) } {
+                0 => Ok("done".into()),
+                _ => Err(s(io::Error::last_os_error())),
+            }
         }
         "stranger" => {
             let mut c = Client::new(arg)?;
