@@ -1397,11 +1397,11 @@ impl AddressSpace {
                 return Some(Prefill::Block { phys, pages: size.div_ceil(PAGE_SIZE) });
             }
         }
-        let Some(pages) = Self::alloc_prefill_pages(size, go_on) else {
-            // Answered with ENOMEM here: the next page fault must not take it for its own.
-            crate::memcg::forget_refusal();
-            return None;
-        };
+        let pages = Self::alloc_prefill_pages(size, go_on);
+        // A cgroup's refusal was answered here, with ENOMEM or by a try that did get the memory: the next page fault must
+        // not take it for its own.
+        crate::memcg::forget_refusal();
+        let pages = pages?;
         PREFILL_PAGED.fetch_add(1, Ordering::Relaxed);
         Some(Prefill::Pages(pages))
     }
