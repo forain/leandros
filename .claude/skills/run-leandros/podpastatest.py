@@ -111,7 +111,7 @@ def main():
             # Where it stops: what reached the server, and pasta's own account of one more try.
             print(f"podpasta: requests the host's server got: {SEEN}")
             rc, out = run(f"rm -f /tmp/pp.log; podman run --rm --network=pasta:--trace,--log-file,/tmp/pp.log {IMG} "
-                          f"wget -T 5 -qO- http://{gw}:{port}/again 2>&1; grep -iE 'tcp|flow|SO_PEEK' /tmp/pp.log | tail -n 60")
+                          f"wget -T 5 -qO- http://{gw}:{port}/again 2>&1; grep -iE 'tcp|flow|SO_PEEK|error|exiting|tap write' /tmp/pp.log | tail -n 60")
             print(f"podpasta: with --trace rc={rc}, server got /again: {'/again' in SEEN}")
             for l in out.strip().splitlines():
                 print("  pasta| " + l[:200], flush=True)
