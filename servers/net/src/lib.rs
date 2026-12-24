@@ -4817,6 +4817,7 @@ fn teardown_nic(id: u8, track: &mut NicTrack) {
     bump_stack_gen();
     *stack_for(sid) = None;
     bump_stack_gen();
+    bounddev::nic_gone(sid);
     smoltcp::pmtu::clear_scope(sid as u16);
     iface::reset_nic(id);
     *track = NicTrack { gen: 0, carrier: true, down_since: 0, rebind_until: 0, admin_down: false, built_gen: 0 };
@@ -10715,7 +10716,7 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
             };
         }
         let v: Option<u32> = match (level, optname) {
-            (l, SO_BINDTOIFINDEX) if l == SOL_SOCKET as usize && is_inet(e.domain) => Some(sock_opts(e.ofd).dev),
+            (l, SO_BINDTOIFINDEX) if l == SOL_SOCKET as usize && is_inet(e.domain) => Some(sock_opts(e.ofd).dev & !bounddev::GONE),
             (l, SO_TYPE) if l == SOL_SOCKET as usize => Some(e.sock_type as u32),
             (l, SO_DOMAIN) if l == SOL_SOCKET as usize => Some(e.domain as u32),
             // A ping socket (SOCK_DGRAM or SOCK_RAW) is IPPROTO_ICMP, not UDP.

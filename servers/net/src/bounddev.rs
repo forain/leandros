@@ -1,18 +1,34 @@
 //! SO_BINDTODEVICE and SO_BINDTOIFINDEX: a socket that sends and receives over one interface only.
 //!
-//! `SockOpts::dev` holds the number of the interface in the socket's network namespace, which no later interface gets, so
-//! one that is gone is told from one made after it (ENODEV). Sockets live per stack: a bound one has its smoltcp socket, or
+//! `SockOpts::dev` holds the number of the interface in the socket's network namespace. No later link gets the number of one that
+//! is gone (ENODEV); a NIC's is that of its slot, so [`GONE`] is added when it is unplugged. Sockets live per stack: a bound one has its smoltcp socket, or
 //! its listener, on the stack of that interface and on no other, and that is what filters what it receives. Everything that
 //! picks a stack for a socket asks here ([`route`], [`scope`]), and a bound one gets its own or an error, never another.
 //!
 //! Not as on Linux: a packet that comes in on one interface for the address of another one is handled by the stack that
 //! has the address (`iface`, weak host), so it reaches the sockets bound to that interface. A TCP connection stays on its
-//! interface (EISCONN), and a listener loses what waited for accept() on the others.
+//! interface (EISCONN), and a listener loses what waited for accept() on the others. Without a route over its interface a socket
+//! cannot send (ENETUNREACH; Linux takes the destination to be on the link), and one that has the address of an interface cannot
+//! be bound to another one (EADDRNOTAVAIL).
 
 use super::*;
 
 const ENODEV: i32 = -19;
 const ENETUNREACH: i32 = -101;
+
+/// In `SockOpts::dev`: the interface was a NIC that is gone. No interface has such a number.
+pub(crate) const GONE: u32 = 1 << 31;
+
+/// NIC stack `sid` was taken down, and a later NIC may get its number: what is bound to it stays without an interface.
+pub(crate) fn nic_gone(sid: Sid) {
+    let dev = vif::ifindex(sid);
+    let mut id = 0;
+    while let Some(next) = SOCK_OPTS.next(id, |o| o.dev == dev) {
+        SOCK_OPTS.update(next, |o| if o.dev == dev { SockOpts { dev: dev | GONE, ..o } } else { o });
+        id = next;
+    }
+    listen::nic_gone(dev);
+}
 
 /// The stack description `ofd` of namespace `ns` is bound to, None when it is not. Takes that stack's lock.
 pub(crate) fn sid(ns: u16, ofd: u32) -> Result<Option<Sid>, i32> { sid_of(ns, sock_opts(ofd).dev) }
@@ -113,8 +129,24 @@ fn set(pid: u32, fd: usize, e: &SockEntry, dev: u32) -> Message {
     // there; when it cannot, the option is taken back.
     let put = |dev| { let mut o = sock_opts(e.ofd); o.dev = dev; set_sock_opts(e.ofd, o); };
     put(dev);
-    let r = match to { Some(s) => settle(pid, fd, slot, ns, dev, s), None => release(pid, slot, ns) };
-    match r { Ok(()) => ok_reply(), Err(x) => { put(was); err_reply(x) } }
+    // Still there: from now on `nic_gone` finds the option.
+    let r = sid_of(ns, dev).and_then(|_| match to { Some(s) => settle(pid, fd, slot, ns, s), None => release(pid, slot, ns) });
+    let Err(x) = r else { return ok_reply() };
+    put(if sid_of(ns, was).is_ok() { was } else { was | GONE });
+    // A listener that another thread made meanwhile has read the new value.
+    let _ = relisten(pid, slot, ns, None);
+    err_reply(x)
+}
+
+/// The socket is a listener: move it to the interface its option names now, `to` when that is one. None: it is no listener (any
+/// more). Under the lock of the tables, as in `handle_listen`: a listener belongs to its row, and another thread may end it.
+fn relisten(pid: u32, slot: usize, ns: u16, to: Option<Sid>) -> Option<Result<(), i32>> {
+    let tbls = SOCK_TABLES.lock();
+    let e = tbls.of(pid).and_then(|t| t.socks.get(slot)).filter(|e| e.in_use)?;
+    let SockState::InetListening { lid, local } = e.state else { return None };
+    if to.is_some_and(|to| !holds(to, local.addr)) { return Some(Err(-99)); }
+    let o = sock_opts(e.ofd);
+    Some(listen::rebind(ns, lid, local, e.domain as usize == AF_INET6 && o.v6only, o.dev))
 }
 
 fn entry(pid: u32, slot: usize) -> Result<SockEntry, i32> {
@@ -122,14 +154,11 @@ fn entry(pid: u32, slot: usize) -> Result<SockEntry, i32> {
 }
 
 /// Move what the socket has to stack `to` of interface `dev`.
-fn settle(pid: u32, fd: usize, slot: usize, ns: u16, dev: u32, to: Sid) -> Result<(), i32> {
+fn settle(pid: u32, fd: usize, slot: usize, ns: u16, to: Sid) -> Result<(), i32> {
+    if let Some(r) = relisten(pid, slot, ns, Some(to)) { return r; }
     let e = entry(pid, slot)?;
     match e.state {
         SockState::InetBound { local_endpoint, .. } => if holds(to, local_endpoint.addr) { Ok(()) } else { Err(-99) },
-        SockState::InetListening { lid, local } => {
-            if !holds(to, local.addr) { return Err(-99); }
-            listen::rebind(ns, lid, local, e.domain as usize == AF_INET6 && sock_opts(e.ofd).v6only, dev)
-        }
         SockState::InetConnected { sid, .. } if e.sock_type == SOCK_STREAM as u8 => if sid == to || (to == LO && iface::is_lo0(sid)) { Ok(()) } else { Err(-106) },
         SockState::InetConnected { socket_handle, sid, .. } => {
             if udpany::is_server(e.ofd) { return collapse(pid, slot, &e, to); }
@@ -182,10 +211,10 @@ fn collapse(pid: u32, slot: usize, e: &SockEntry, to: Sid) -> Result<(), i32> {
 
 /// The socket is bound to no interface any more: what it has goes on all of them again.
 fn release(pid: u32, slot: usize, ns: u16) -> Result<(), i32> {
+    if let Some(r) = relisten(pid, slot, ns, None) { return r; }
     let e = entry(pid, slot)?;
     let v6only = e.domain as usize == AF_INET6 && sock_opts(e.ofd).v6only;
     match e.state {
-        SockState::InetListening { lid, local } => listen::rebind(ns, lid, local, v6only, 0),
         SockState::InetConnected { .. } if e.sock_type == SOCK_DGRAM as u8 && !udpany::is_server(e.ofd) => {
             let tbls = SOCK_TABLES.lock();
             let now = tbls.of(pid).and_then(|t| t.socks.get(slot)).filter(|x| x.in_use && x.ofd == e.ofd).ok_or(-9)?;

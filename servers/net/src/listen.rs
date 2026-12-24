@@ -217,6 +217,9 @@ pub(crate) fn create_all(ns: u16, lid: u32, local: IpEndpoint, v6only: bool, dev
 ///
 /// The new sockets count for the listener's cgroup, as all of its. When that is the caller's, its limit is an answer (`handle`
 /// makes room and calls again); when another process set the option, a socket without room is made later, as for a new stack.
+///
+/// The caller holds SOCK_TABLES and has seen there that the listener is a socket's: whoever ends it changes the table first and
+/// calls `destroy_all` then, which finds what is made here.
 pub(crate) fn rebind(ns: u16, lid: u32, local: IpEndpoint, v6only: bool, dev: u32) -> Result<(), i32> {
     let has = |sid: Sid| stack_for(sid).as_ref().is_some_and(|s| s.listens.iter().any(|l| l.lid == lid));
     let own = BACKLOGS.lock().get(&lid).is_some_and(|b| b.1 == mm::memcg::current());
@@ -301,6 +304,9 @@ static REGISTRY: Mutex<crate::latestack::Registry<(IpEndpoint, bool, u32)>> = Mu
 
 /// Record listener `lid` before it is put on the existing stacks.
 pub(crate) fn register(lid: u32, local: IpEndpoint, v6only: bool, dev: u32) { REGISTRY.lock().register(lid, (local, v6only, dev)); }
+
+/// The NIC with interface number `dev` is gone: listeners bound to it wait for no later one with that number.
+pub(crate) fn nic_gone(dev: u32) { REGISTRY.lock().each(|e| if e.2 == dev { e.2 |= bounddev::GONE; }); }
 
 /// Stack `sid` was just built: put every registered listener that belongs
 /// on it there. Returns how many it carries. Caller holds no net lock.
