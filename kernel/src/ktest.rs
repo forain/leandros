@@ -1267,12 +1267,21 @@ fn t_sync() -> T {
         }
         static LOOKS: KMutex<Vec<Look>> = KMutex::new(Vec::new());
         LOOKS.lock().clear();
+        static TICKS: AtomicU32 = AtomicU32::new(0);
+        TICKS.store(0, Ordering::Release);
         let watch = kthread::spawn("ktest-pause", move || {
             let (mut pauses, mut looks) = (Vec::with_capacity(2048), Vec::with_capacity(4096));
+            let mut ticked = (usize::MAX, 0);
             let look = || Look { at: now(), took: CNT.iter().map(|c| c.load(Ordering::Relaxed) as u64).sum(), withheld: core::array::from_fn(sched::cpu_steal_ns) };
             while DONE2.load(Ordering::Acquire) < 4 && now() - t0 < 20_000_000_000 {
                 if looks.last().is_none_or(|l: &Look| now() - l.at >= 1_000_000) && looks.len() + 1 < looks.capacity() { looks.push(look()); }
                 work_seeing_pauses(40_000, &mut pauses);
+                // A kernel thread starts with interrupts masked: without this its CPU takes no tick, and no sleeper that
+                // waits for that CPU wakes up, until the thread ends.
+                kthread::cond_resched();
+                let cpu = unsafe { sched::cpu_id() };
+                let t = sched::local_ticks(cpu);
+                if ticked != (cpu, t) { ticked = (cpu, t); TICKS.fetch_add(1, Ordering::Relaxed); }
             }
             looks.push(look());
             SPANS.lock().1.append(&mut pauses);
@@ -1285,6 +1294,9 @@ fn t_sync() -> T {
         let min = *c.iter().min().unwrap() as u64;
         let (wmax, hmax) = (IOM2.stats().2, IOM2.stats().3);
         if let Some(w) = watch { w.join(); }
+        // 200 are due in the 2 s; a paused machine gets fewer, a thread that keeps interrupts masked one.
+        let ticks = TICKS.load(Ordering::Acquire);
+        t.check(ticks >= 5, &format!("iolock: the thread that looks for pauses lets its CPU tick ({} times)", ticks));
         let (waits, pauses) = core::mem::take(&mut *SPANS.lock());
         let (seen, longest_pause) = (pauses.len(), pauses.iter().map(|p| p.1 - p.0).max().unwrap_or(0));
         // A long wait that no thread has noted (its list was full, or it never came back) counts in full.
@@ -1310,7 +1322,7 @@ fn t_sync() -> T {
             let d = done.clone();
             let watch = kthread::spawn("ktest-pause", move || {
                 let mut pauses = Vec::with_capacity(2048);
-                while !d.load(Ordering::Acquire) && now() - t1 < 20_000_000_000 { work_seeing_pauses(40_000, &mut pauses); }
+                while !d.load(Ordering::Acquire) && now() - t1 < 20_000_000_000 { work_seeing_pauses(40_000, &mut pauses); kthread::cond_resched(); }
                 SPANS.lock().1.append(&mut pauses);
             });
             let a = now();
