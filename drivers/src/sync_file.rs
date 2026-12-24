@@ -44,6 +44,7 @@
 //! LOCKS. `PENDING` and `RESV` are leaves, never held across a user-memory
 //! access, a block or any other lock.
 
+use sched::slotid::SlotId;
 use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use spin::Mutex;
@@ -86,8 +87,8 @@ pub fn enabled() -> bool {
 
 struct Pending {
     fence: Fence,
-    /// The eventfd slot to signal (one slot reference is ours).
-    slot: u64,
+    /// The eventfd to signal (one reference is ours).
+    slot: SlotId,
 }
 
 static PENDING: Mutex<BTreeMap<u64, Pending>> = Mutex::new(BTreeMap::new());
@@ -103,7 +104,7 @@ static SIGNALLER: AtomicUsize = AtomicUsize::new(0);
 
 /// Install the eventfd signaller (`fn(slot) -> bool`, try-locking, drops the
 /// slot reference on success). Kernel, once, before the first `arm`.
-pub fn set_signaller(f: fn(u64) -> bool) {
+pub fn set_signaller(f: fn(SlotId) -> bool) {
     SIGNALLER.store(f as usize, Ordering::Release);
 }
 
@@ -114,7 +115,7 @@ pub fn new_token() -> u64 {
 /// Track `token`'s fence and signal eventfd `slot` when it is done. False if
 /// the fence is already done (or the table is full): the caller signals the
 /// eventfd itself and keeps its slot reference to drop.
-pub fn arm(token: u64, fence: Fence, slot: u64) -> bool {
+pub fn arm(token: u64, fence: Fence, slot: SlotId) -> bool {
     let fence = Fence::from_ids(fence.pending(&done));
     if fence == Fence::Signaled {
         return false;
@@ -161,8 +162,8 @@ pub fn tick() {
     if p == 0 {
         return;
     }
-    // SAFETY: only ever written by `set_signaller` from a `fn(u64) -> bool`.
-    let signal: fn(u64) -> bool = unsafe { core::mem::transmute::<usize, fn(u64) -> bool>(p) };
+    // SAFETY: only ever written by `set_signaller` from a `fn(SlotId) -> bool`.
+    let signal: fn(SlotId) -> bool = unsafe { core::mem::transmute::<usize, fn(SlotId) -> bool>(p) };
     let mut t = match PENDING.try_lock() {
         Some(g) => g,
         None => return,

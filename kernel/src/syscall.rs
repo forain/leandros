@@ -19714,22 +19714,21 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
             }
             if !test_only {
                 const EFD_CLOEXEC: u64 = 0x8_0000;
-                fn out_fence_signal(token: u64) -> bool { vfs::eventfd_slot_signal_unref(token as usize) }
-                drivers::drm_device_interface::set_out_fence_signaller(out_fence_signal);
+                drivers::drm_device_interface::set_out_fence_signaller(vfs::eventfd_slot_signal_unref);
                 // As Linux: the out fence's fd is only installed once the commit
                 // succeeded (no fd number is exposed to sibling threads before).
                 // Until then the commit holds the unattached slot.
-                let mut slots = [usize::MAX; 3];
+                let mut slots = [None; 3];
                 let mut fids = [0u64; 3];
                 let mut err = 0isize;
                 for c in 0..3 {
                     if out_ptrs[c] == 0 { continue; }
                     let slot = match vfs::eventfd_new_slot() { Ok(s) => s, Err(e) => { err = e; break; } };
-                    slots[c] = slot;
+                    slots[c] = Some(slot);
                     vfs::eventfd_slot_ref(slot);
                     // The fd is noted with the flip fence's id: until it signals, the fd
                     // is a PENDING fence as an IN_FENCE_FD / FENCE_FD_IN / SYNC_IOC_MERGE operand.
-                    let Some(fid) = drivers::drm_device_interface::stage_out_fence(c, slot as u64) else {
+                    let Some(fid) = drivers::drm_device_interface::stage_out_fence(c, slot) else {
                         // Pending-fence table full: refuse before committing (ENOMEM), never
                         // hand out a fence that reads as already signalled.
                         vfs::eventfd_slot_unref(slot);
@@ -19748,11 +19747,11 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
                 let mut efds = [-1isize; 3];
                 if !bad {
                     for c in 0..3 {
-                        if slots[c] == usize::MAX { continue; }
-                        let efd = vfs::eventfd_install(pid, slots[c], EFD_CLOEXEC as u32);
+                        let Some(slot) = slots[c] else { continue };
+                        let efd = vfs::eventfd_install(pid, slot, EFD_CLOEXEC as u32);
                         if efd < 0 { bad = true; continue; }
                         efds[c] = efd;
-                        slots[c] = usize::MAX; // the fd owns the slot reference now
+                        slots[c] = None; // the fd owns the slot reference now
                         vfs::eventfd_note(pid, efd as usize, vfs::EVFD_ORIGIN_FENCE, fids[c], user_backtrace(frame_ptr));
                         if !sched::uaccess::write_user(out_ptrs[c], efd as i32) { bad = true; }
                     }
@@ -19767,7 +19766,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
                     }
                 }
                 // Slots no fd took over: drop the commit's own reference.
-                for c in 0..3 { if slots[c] != usize::MAX { vfs::eventfd_slot_unref(slots[c]); } }
+                for slot in slots.into_iter().flatten() { vfs::eventfd_slot_unref(slot); }
                 if bad { return if rc < 0 { rc } else { -14 }; }
                 return rc;
             }
@@ -19876,15 +19875,13 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         // hand it the seam once, from the one path that arms anything.
         static OUT_FENCE_SIGNALLER_INSTALLED: AtomicBool = AtomicBool::new(false);
         if !OUT_FENCE_SIGNALLER_INSTALLED.swap(true, Ordering::AcqRel) {
-            fn out_fence_signal(token: u64) -> bool { vfs::eventfd_slot_signal_unref(token as usize) }
-            drivers::drm_device_interface::set_out_fence_signaller(out_fence_signal);
+            drivers::drm_device_interface::set_out_fence_signaller(vfs::eventfd_slot_signal_unref);
         }
         vfs::eventfd_note(pid, efd as usize, vfs::EVFD_ORIGIN_FENCE, fence, user_backtrace(frame_ptr));
         if let Some(vfs::VnodeKind::EventFd { slot }) = vfs::vfs_get_node_kind(pid, efd as usize) {
-            let slot = slot.to_bits() as usize;
             if fence != 0 {
                 vfs::eventfd_slot_ref(slot);
-                if !drivers::drm_device_interface::out_fence_register(fence, slot as u64) {
+                if !drivers::drm_device_interface::out_fence_register(fence, slot) {
                     // Already retired (or the table is full): signal now and
                     // give the reference back ourselves.
                     vfs::eventfd_slot_signal(slot);

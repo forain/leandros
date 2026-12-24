@@ -27,6 +27,11 @@ pub mod vgpu_replay;
 #[cfg(test)]
 mod vgpu_replay_tests;
 
+#[path = "../../src/flip_fence.rs"]
+pub mod flip_fence;
+#[cfg(test)]
+mod flip_fence_tests;
+
 #[path = "../../src/drm_quota.rs"]
 pub mod drm_quota;
 

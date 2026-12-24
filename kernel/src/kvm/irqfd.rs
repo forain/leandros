@@ -9,6 +9,9 @@ static COUNT: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn new_table() -> Mutex<IrqfdTable> { Mutex::new(IrqfdTable::new()) }
 
+/// The table keeps the eventfds as plain numbers, `SlotId::to_bits` whole.
+pub(super) fn name(slot: usize) -> vfs::SlotId { vfs::SlotId::from_bits(slot as u64) }
+
 fn fd_slot(pid: u32, fd: u32) -> Result<usize, isize> {
     match vfs::vfs_get_node_kind(pid, fd as usize) {
         Some(vfs::VnodeKind::EventFd { slot }) => Ok(slot.to_bits() as usize),
@@ -66,8 +69,8 @@ impl Vm {
         }
         let e = Irqfd { slot, gsi: a.gsi, resample };
         if let Err(err) = self.irqfds.lock().assign(e) { return -(err as isize); }
-        vfs::eventfd_slot_ref(slot);
-        if let Some(r) = resample { vfs::eventfd_slot_ref(r); }
+        vfs::eventfd_slot_ref(name(slot));
+        if let Some(r) = resample { vfs::eventfd_slot_ref(name(r)); }
         if COUNT.fetch_add(1, Ordering::AcqRel) == 0 { vfs::eventfd_set_hook(Some(on_eventfd_write)); }
         0
     }
@@ -82,27 +85,28 @@ impl Vm {
             let hits = { let r = self.routes.lock(); self.irqfds.lock().resample_routed(intid, &r) };
             for (gsi, rslot) in hits {
                 fire(self, gsi, false);
-                vfs::eventfd_slot_signal(rslot);
+                vfs::eventfd_slot_signal(name(rslot));
             }
         }
     }
 }
 
 fn release(e: Irqfd) {
-    vfs::eventfd_slot_unref(e.slot);
-    if let Some(r) = e.resample { vfs::eventfd_slot_unref(r); }
+    vfs::eventfd_slot_unref(name(e.slot));
+    if let Some(r) = e.resample { vfs::eventfd_slot_unref(name(r)); }
     if COUNT.fetch_sub(1, Ordering::AcqRel) == 1 { vfs::eventfd_set_hook(None); }
 }
 
 /// vfs eventfd-write hook: inject every GSI bound to `slot`. Like Linux, the eventfd is drained;
 /// a non-resample irqfd is an edge (line up then down), a resample one stays up until the EOI.
-fn on_eventfd_write(slot: usize) {
+fn on_eventfd_write(id: vfs::SlotId) {
+    let slot = id.to_bits() as usize;
     // x86: every GSI bound to the eventfd goes through its MSI route (level/edge is the route's data bit 15; the
     // resample eventfd is signalled when the guest EOIs the vector, `apic::eoi`).
     #[cfg(target_arch = "x86_64")]
     super::vm::for_each_vm(None, |vm| {
         let gsis = { let t = vm.irqfds.lock(); if !t.has_slot(slot) { return; } t.gsis_for(slot) };
-        vfs::eventfd_slot_drain(slot);
+        vfs::eventfd_slot_drain(id);
         for g in gsis { vm.irqfd_fire(g); }
     });
     #[cfg(not(target_arch = "x86_64"))]
@@ -116,7 +120,7 @@ fn on_eventfd_write(slot: usize) {
                 _ => false,
             })).collect()
         };
-        vfs::eventfd_slot_drain(slot);
+        vfs::eventfd_slot_drain(id);
         for (gsi, resampled) in hits {
             fire(vm, gsi, true);
             if !resampled { fire(vm, gsi, false); }

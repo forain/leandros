@@ -89,6 +89,7 @@ pub mod percpu;
 pub mod uidcount;
 pub mod share;
 pub mod slot;
+pub mod slotid;
 pub mod cpuq;
 pub use percpu::{SchedStatsLine, wake_up_an_idle_cpu_sync, flush_sync_kick};
 

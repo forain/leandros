@@ -226,6 +226,7 @@ mod imp {
     /// eventfd slot ops: 0 ref, 1 unref, 2 signal, 3 drain.
     #[no_mangle] pub extern "C" fn kapi_kvm_eventfd(owner: KmodId, op: u32, slot: usize) {
         if !ok(owner) { return; }
+        let slot = vfs::SlotId::from_bits(slot as u64);
         match op { 0 => vfs::eventfd_slot_ref(slot), 1 => vfs::eventfd_slot_unref(slot), 2 => vfs::eventfd_slot_signal(slot), 3 => vfs::eventfd_slot_drain(slot), _ => {} }
     }
 

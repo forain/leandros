@@ -17,12 +17,12 @@ impl Vm {
         let mut list = self.ioevents.lock();
         if dereg {
             match list.iter().position(|x| *x == ev) {
-                Some(i) => { list.remove(i); drop(list); vfs::eventfd_slot_unref(slot); 0 }
+                Some(i) => { list.remove(i); drop(list); vfs::eventfd_slot_unref(irqfd::name(slot)); 0 }
                 None => -2,
             }
         } else {
             if list.iter().any(|x| x.addr == ev.addr && x.target == slot && x.datamatch == ev.datamatch && x.pio == ev.pio && (x.len == ev.len)) { return -17; }
-            vfs::eventfd_slot_ref(slot);
+            vfs::eventfd_slot_ref(irqfd::name(slot));
             list.push(ev);
             0
         }
@@ -36,7 +36,7 @@ impl Vm {
     pub fn try_ioeventfd_bus(&self, pio: bool, addr: u64, len: u32, val: u64) -> bool {
         let mut hit = false;
         for e in self.ioevents.lock().iter().filter(|e| e.matches_bus(pio, addr, len, val)) {
-            vfs::eventfd_slot_signal(e.target);
+            vfs::eventfd_slot_signal(irqfd::name(e.target));
             hit = true;
         }
         hit
@@ -44,6 +44,6 @@ impl Vm {
 
     pub(super) fn drop_ioevents(&self) {
         let list = core::mem::take(&mut *self.ioevents.lock());
-        for e in list { vfs::eventfd_slot_unref(e.target); }
+        for e in list { vfs::eventfd_slot_unref(irqfd::name(e.target)); }
     }
 }

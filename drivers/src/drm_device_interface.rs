@@ -3,6 +3,7 @@
 //! This module provides the kernel-side interface that userspace applications
 //! like DOOM can use to communicate with the DRM subsystem.
 
+use sched::slotid::SlotId;
 use crate::fx16::Fx16;
 use ::core::slice;
 use ::core::ptr;
@@ -2678,7 +2679,7 @@ pub fn pollfds_text(s: &mut alloc::string::String) {
         OUT_FENCE_REARMS.load(Ordering::Relaxed));
     match OUT_FENCES.try_lock() {
         Some(q) => for &(f, tok) in q.iter() {
-            let _ = writeln!(s, "  out fence={} slot={} retired={}", f, tok, crate::vgpu::fence_done(f) as u8);
+            let _ = writeln!(s, "  out fence={} eventfd={:#x} retired={}", f, tok.to_bits(), crate::vgpu::fence_done(f) as u8);
         },
         None => { let _ = writeln!(s, "  out_fences busy"); }
     }
@@ -2701,10 +2702,10 @@ pub fn pollfds_text(s: &mut alloc::string::String) {
 // zero and signalled from here when the fence actually retires.
 //
 // WHO SIGNALS. The eventfd lives in the VFS, which this crate cannot reach, so
-// the kernel installs `OUT_FENCE_SIGNAL` (a `fn(token) -> bool` that adds one
-// to the eventfd `token` names and wakes its pollers). It runs from the tick,
+// the kernel installs `OUT_FENCE_SIGNAL` (a `fn(SlotId) -> bool` that adds one
+// to that eventfd and wakes its pollers). It runs from the tick,
 // so it must try-lock and may fail; a failure leaves the entry queued and the
-// next tick retries. The token also carries a reference on the eventfd slot,
+// next tick retries. The entry also carries a reference on the eventfd slot,
 // taken by the syscall layer before registering and dropped by the signaller,
 // so an fd closed before its fence retires cannot have its slot reused by a
 // stranger who then gets our signal.
@@ -2716,7 +2717,7 @@ pub fn pollfds_text(s: &mut alloc::string::String) {
 // of order ahead of an older one on ITS timeline signals when that timeline's
 // floor passes it, or at once if it is in the retired-ahead set; late by one
 // older submission of the same timeline at most, never early.
-static OUT_FENCES: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
+static OUT_FENCES: Mutex<VecDeque<(u64, SlotId)>> = Mutex::new(VecDeque::new());
 static OUT_FENCES_N: AtomicUsize = AtomicUsize::new(0);
 static OUT_FENCE_SIGNAL: AtomicUsize = AtomicUsize::new(0);
 /// Bound on armed-but-unretired out-fences; the ring can only hold this many
@@ -2724,22 +2725,22 @@ static OUT_FENCE_SIGNAL: AtomicUsize = AtomicUsize::new(0);
 const MAX_OUT_FENCES: usize = 512;
 
 /// Install the eventfd signaller. Kernel init, once.
-pub fn set_out_fence_signaller(f: fn(u64) -> bool) {
+pub fn set_out_fence_signaller(f: fn(SlotId) -> bool) {
     OUT_FENCE_SIGNAL.store(f as usize, Ordering::Release);
 }
 
-/// Arm `token`'s eventfd to signal when `fence` retires. Returns false if the
+/// Arm eventfd `slot` to signal when `fence` retires. Returns false if the
 /// fence had already retired (or the table is full) — the caller then signals
 /// the eventfd itself, immediately. The retirement re-check happens under the
 /// table lock so a retirement racing this registration is never lost: either
 /// this sees it, or `out_fence_service` — which takes the same lock after
 /// advancing the floor — does.
-pub fn out_fence_register(fence: u64, token: u64) -> bool {
+pub fn out_fence_register(fence: u64, slot: SlotId) -> bool {
     if fence == 0 { return false; }
     let mut q = OUT_FENCES.lock();
     if crate::vgpu::fence_done(fence) { return false; }
     if q.len() >= MAX_OUT_FENCES { return false; }
-    q.push_back((fence, token));
+    q.push_back((fence, slot));
     OUT_FENCES_N.store(q.len(), Ordering::SeqCst);
     drop(q);
     // Lost-wake guard (lane blanksess2). `out_fence_service` skips the queue
@@ -2773,8 +2774,8 @@ fn out_fence_service() -> bool {
     if OUT_FENCES_N.load(Ordering::SeqCst) == 0 { return true; }
     let p = OUT_FENCE_SIGNAL.load(Ordering::Acquire);
     if p == 0 { return true; }
-    // SAFETY: only ever written by `set_out_fence_signaller` from a `fn(u64) -> bool`.
-    let signal: fn(u64) -> bool = unsafe { ::core::mem::transmute::<usize, fn(u64) -> bool>(p) };
+    // SAFETY: only ever written by `set_out_fence_signaller` from a `fn(SlotId) -> bool`.
+    let signal: fn(SlotId) -> bool = unsafe { ::core::mem::transmute::<usize, fn(SlotId) -> bool>(p) };
     let mut q = match OUT_FENCES.try_lock() { Some(g) => g, None => return false };
     let mut complete = true;
     // Entries are in submission order but fences are per-open, so a retired
@@ -2782,9 +2783,9 @@ fn out_fence_service() -> bool {
     // not retired. `retain` in place; the queue is short.
     let mut i = 0;
     while i < q.len() {
-        let (fence, token) = q[i];
+        let (fence, slot) = q[i];
         if crate::vgpu::fence_done(fence) {
-            if signal(token) {
+            if signal(slot) {
                 q.remove(i);
                 continue;
             }
@@ -3624,53 +3625,36 @@ pub fn clear_in_fence() {
 // The syscall layer mints each out fence's eventfd (one per CRTC named with an
 // OUT_FENCE_PTR), takes one slot reference for the driver and stages a token
 // per CRTC index (0 = A, 1 = B, 2 = C) for the task's commit. The token is
-// `seq << 20 | slot + 1` (0 = none); `seq` also names the fence's flip-fence
-// id (`FLIP_FENCE | seq`), which is what the eventfd is noted with, so the
-// fd used later as an IN_FENCE_FD, FENCE_FD_IN or SYNC_IOC_MERGE operand is a
-// PENDING fence (`fence_is_done`) until it is signalled.
+// the fence's id (`FLIP_FENCE | seq`, 0 = none), which is also what the eventfd is
+// noted with, so the fd used later as an IN_FENCE_FD, FENCE_FD_IN or SYNC_IOC_MERGE
+// operand is a PENDING fence (`fence_is_done`) until it is signalled.
+// `FLIP_FENCES` has the eventfd's name.
 // Whoever takes a token owns it and gives it back by signalling
 // (`out_flip_signal`) exactly once: when the flip's event is delivered, or
 // when the commit is cancelled / its open closes. A commit that carried no
 // flip to hang it on leaves it staged; the syscall layer then signals it.
 static STAGED_OUT_FENCE: Mutex<Vec<(u32, [u64; 3])>> = Mutex::new(Vec::new());
-static OUT_RETRY: sched::ksync::KSpinLock<[u64; 32]> = sched::ksync::KSpinLock::new([0; 32]);
-// Overflow tier of OUT_RETRY (`out_flip_retry` drains both). Live tokens are
-// bounded by FLIP_PENDING (64) plus those already awaiting a retry; if both
-// tiers are still full the signaller spins on the signal instead of dropping.
-static OUT_RETRY2: sched::ksync::KSpinLock<[u64; 512]> = sched::ksync::KSpinLock::new([0; 512]);
-static OUT_RETRY_N: AtomicU32 = AtomicU32::new(0);
-/// Flip-fence ids (bit 62) are never reused; `FLIP_PENDING` holds the
-/// unsignalled ones (a full table lets a new fence read as signalled).
-pub const FLIP_FENCE: u64 = 1 << 62;
+pub use crate::flip_fence::FLIP_FENCE;
 static OUT_SEQ: AtomicU64 = AtomicU64::new(1);
-static FLIP_PENDING: sched::ksync::KSpinLock<[u64; 64]> = sched::ksync::KSpinLock::new([0; 64]);
-
-fn flip_fence_pending(f: u64) -> bool {
-    FLIP_PENDING.lock().iter().any(|&e| e == f)
-}
-
-fn flip_fence_clear(f: u64) {
-    let mut g = FLIP_PENDING.lock();
-    for e in g.iter_mut() { if *e == f { *e = 0; } }
-}
+/// The fences whose eventfd is not signalled yet.
+const MAX_FLIP_FENCES: usize = 64;
+static FLIP_FENCES: sched::ksync::KSpinLock<crate::flip_fence::FlipFences<SlotId, MAX_FLIP_FENCES>> = sched::ksync::KSpinLock::new(crate::flip_fence::FlipFences::new());
+/// How many of them wait for another try (`out_flip_retry`).
+static OUT_RETRY_N: AtomicU32 = AtomicU32::new(0);
 
 /// Stage eventfd `slot` as the current task's next commit's out fence for CRTC
 /// index `crtc` (0/1/2). Returns the fence id to note the eventfd with, None when
 /// the pending table is full (ENOMEM).
-pub fn stage_out_fence(crtc: usize, slot: u64) -> Option<u64> {
-    let seq = OUT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let fid = FLIP_FENCE | seq;
-    {
-        // A full table must never read as signalled (an early flip): the
-        // commit fails ENOMEM before it is committed. Ids retire when the
-        // flip's event is queued (`out_flip_signal`), never on read.
-        let mut g = FLIP_PENDING.lock();
-        match g.iter_mut().find(|e| **e == 0) { Some(e) => *e = fid, None => return None }
-    }
+pub fn stage_out_fence(crtc: usize, slot: SlotId) -> Option<u64> {
+    let fid = FLIP_FENCE | OUT_SEQ.fetch_add(1, Ordering::Relaxed);
+    // A full table must never read as signalled (an early flip): the
+    // commit fails ENOMEM before it is committed. Ids retire when the
+    // flip's event is queued (`out_flip_signal`), never on read.
+    if !FLIP_FENCES.lock().add(fid, slot) { return None; }
     let pid = sched::current_pid() as u32;
     let mut g = STAGED_OUT_FENCE.lock();
     let i = match g.iter().position(|e| e.0 == pid) { Some(i) => i, None => { g.push((pid, [0; 3])); g.len() - 1 } };
-    g[i].1[crtc.min(2)] = seq << 20 | (slot + 1);
+    g[i].1[crtc.min(2)] = fid;
     Some(fid)
 }
 
@@ -3694,48 +3678,32 @@ fn take_out_fence(crtc: usize) -> u64 {
 /// try-locks, so a contended one is retried by the tick.
 fn out_flip_signal(tok: u64) {
     if tok == 0 { return; }
-    flip_fence_clear(FLIP_FENCE | (tok >> 20));
+    let Some(fd) = FLIP_FENCES.lock().finish(tok) else { return };
     if let Some(v) = crate::v3d_class::ops() { (v.fence_kick)(); }
     if SYNCOBJ_WAITERS.load(Ordering::Relaxed) != 0 { syncobj_try_wake(); }
+    out_flip_eventfd(tok, fd);
+}
+
+/// Signal eventfd `fd` of fence `id`, which `FLIP_FENCES` handed out for that.
+fn out_flip_eventfd(id: u64, fd: SlotId) {
     let p = OUT_FENCE_SIGNAL.load(Ordering::Acquire);
-    if p == 0 { return; }
-    // SAFETY: only ever written by `set_out_fence_signaller` from a `fn(u64) -> bool`.
-    let signal: fn(u64) -> bool = unsafe { ::core::mem::transmute::<usize, fn(u64) -> bool>(p) };
-    if signal((tok & 0xF_FFFF) - 1) { return; }
-    {
-        let mut r = OUT_RETRY.lock();
-        if let Some(e) = r.iter_mut().find(|e| **e == 0) {
-            *e = tok;
-            OUT_RETRY_N.fetch_add(1, Ordering::Release);
-            return;
-        }
-    }
-    {
-        let mut r = OUT_RETRY2.lock();
-        if let Some(e) = r.iter_mut().find(|e| **e == 0) {
-            *e = tok;
-            OUT_RETRY_N.fetch_add(1, Ordering::Release);
-            return;
-        }
-    }
-    // Both tiers full: never lose the token, spin until the eventfd is free.
-    while !signal((tok & 0xF_FFFF) - 1) { ::core::hint::spin_loop(); }
+    // SAFETY: only ever written by `set_out_fence_signaller` from a `fn(SlotId) -> bool`.
+    let ok = p == 0 || unsafe { ::core::mem::transmute::<usize, fn(SlotId) -> bool>(p) }(fd);
+    let mut g = FLIP_FENCES.lock();
+    g.signalled(id, ok);
+    if !ok { OUT_RETRY_N.fetch_add(1, Ordering::Release); }
 }
 
 fn out_flip_retry() {
     if OUT_RETRY_N.load(Ordering::Acquire) == 0 { return; }
-    let p = OUT_FENCE_SIGNAL.load(Ordering::Acquire);
-    if p == 0 { return; }
-    let signal: fn(u64) -> bool = unsafe { ::core::mem::transmute::<usize, fn(u64) -> bool>(p) };
-    {
-        let mut r = OUT_RETRY.lock();
-        for e in r.iter_mut() {
-            if *e != 0 && signal((*e & 0xF_FFFF) - 1) { *e = 0; OUT_RETRY_N.fetch_sub(1, Ordering::Release); }
-        }
-    }
-    let mut r = OUT_RETRY2.lock();
-    for e in r.iter_mut() {
-        if *e != 0 && signal((*e & 0xF_FFFF) - 1) { *e = 0; OUT_RETRY_N.fetch_sub(1, Ordering::Release); }
+    for i in 0..MAX_FLIP_FENCES {
+        let again = {
+            let mut g = FLIP_FENCES.lock();
+            let r = g.retry(i);
+            if r.is_some() { OUT_RETRY_N.fetch_sub(1, Ordering::Release); }
+            r
+        };
+        if let Some((id, fd)) = again { out_flip_eventfd(id, fd); }
     }
 }
 
@@ -4933,7 +4901,7 @@ const SYNCOBJ_GC_LINKS: usize = 32;
 /// gone; every other id is a virtio/v3d fence (`SYNCOBJ_FENCES`).
 pub fn fence_is_done(f: FenceId) -> bool {
     if f == 0 { return true; }
-    if f & FLIP_FENCE != 0 && f & crate::gpu_uapi::EXT_FENCE == 0 { return !flip_fence_pending(f); }
+    if f & FLIP_FENCE != 0 && f & crate::gpu_uapi::EXT_FENCE == 0 { return !FLIP_FENCES.lock().pending(f); }
     if f & crate::gpu_uapi::EXT_FENCE != 0 {
         return match crate::gpu_uapi::backend() {
             Some(b) => (b.fence_done)(f),

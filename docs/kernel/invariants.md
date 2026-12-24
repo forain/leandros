@@ -189,7 +189,7 @@ A new `static mut` must fit one of those categories and say which in a comment; 
 
 ## What a descriptor names keeps its name for ever
 
-**Rule.** An object in a pool whose slots are used again (pipe rings, ptys, message queues, eventfds, timerfds, epoll instances, device opens) is named by an id that no later object gets: `SlotId`, `RingId`, `EpollInstance::id`. Whoever keeps the id beyond one hold of the pool's lock looks it up again and accepts that the object is gone. An id without that property (a namespace, a mounted file) is only used with a reference taken under the descriptor table's lock (`NsHold`, `FileRef`). From taking an entry out of a table until its references are dropped a task is not ended (`ksync::MustFinish`).
+**Rule.** An object in a pool whose slots are used again (pipe rings, ptys, message queues, eventfds, timerfds, epoll instances, device opens) is named by an id that no later object gets: `SlotId`, `RingId`, `EpollInstance::id`. All 64 bits of such an id count: never pack it into fewer or cast it (a flip fence that kept 20 bits of an eventfd never signalled); drivers hold an eventfd as `sched::slotid::SlotId`. Whoever keeps the id beyond one hold of the pool's lock looks it up again and accepts that the object is gone. An id without that property (a namespace, a mounted file) is only used with a reference taken under the descriptor table's lock (`NsHold`, `FileRef`). From taking an entry out of a table until its references are dropped a task is not ended (`ksync::MustFinish`).
 
 **Why.** Threads share a table, so any descriptor can be closed while a call works with it.
 

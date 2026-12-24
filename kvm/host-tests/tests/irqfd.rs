@@ -81,3 +81,19 @@ fn resample_follows_routes_and_index_first_entry_wins() {
     assert_eq!(r.resolve(6), Dest::Spi(20), "first entry per GSI wins");
     assert_eq!(r.get(6), Some(Dest::Spi(20)));
 }
+
+/// An eventfd's name has 64 bits: names with the same slot number, or the same low 32 bits, are two eventfds.
+#[test]
+fn eventfds_are_told_apart_by_their_whole_name() {
+    let (a, b, c) = (1usize << 18 | 7, 2usize << 18 | 7, 1usize << 50 | 1 << 18 | 7);
+    let mut t = IrqfdTable::new();
+    for (i, s) in [a, b, c].into_iter().enumerate() { t.assign(Irqfd { slot: s, gsi: i as u32, resample: Some(s + 1) }).unwrap(); }
+    for (i, s) in [a, b, c].into_iter().enumerate() {
+        assert_eq!(t.gsis_for(s), vec![i as u32]);
+        assert_eq!(t.resample_for(gsi_to_intid(i as u32)), vec![(i as u32, s + 1)]);
+        assert_eq!(t.next_resample(0, |g| g == i as u32), Some((i, s + 1)));
+    }
+    assert!(!t.has_slot(7));
+    assert_eq!(t.deassign(c, 2).map(|e| e.slot), Some(c));
+    assert!(t.has_slot(a) && !t.has_slot(c));
+}

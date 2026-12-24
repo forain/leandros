@@ -1,4 +1,4 @@
-//! KVM_IRQFD bookkeeping (pure). An irqfd binds an eventfd (by slot) to a GSI. On arm64 the
+//! KVM_IRQFD bookkeeping (pure). An irqfd binds an eventfd (by its name) to a GSI. On arm64 the
 //! default routing maps GSI n to SPI n (INTID n + 32). With `KVM_IRQFD_FLAG_RESAMPLE` the guest
 //! EOI of the (level) interrupt de-asserts the line and signals `resample`.
 use crate::abi::*;
@@ -12,7 +12,7 @@ pub const EBUSY: i32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Irqfd {
-    /// Eventfd slot that triggers the interrupt.
+    /// The eventfd that triggers the interrupt, by its whole 64-bit name (two names may differ in any bit).
     pub slot: usize,
     pub gsi: u32,
     /// Eventfd slot signalled after the guest EOI (level interrupts), if any.

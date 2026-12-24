@@ -248,7 +248,7 @@ fn signal_resample(vm: &Vm, fits: impl Fn(u32) -> bool) {
     loop {
         let hit = vm.irqfds.lock().next_resample(at, &fits);
         let Some((i, slot)) = hit else { return };
-        vfs::eventfd_slot_signal(slot);
+        vfs::eventfd_slot_signal(irqfd::name(slot));
         at = i + 1;
     }
 }

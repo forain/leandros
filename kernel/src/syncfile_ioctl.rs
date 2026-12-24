@@ -83,8 +83,7 @@ fn fence_of_fd(pid: u32, fd: i32) -> Option<Fence> {
 fn mint(pid: u32, fence: Fence) -> isize {
     static SIGNALLER_INSTALLED: AtomicBool = AtomicBool::new(false);
     if !SIGNALLER_INSTALLED.swap(true, Ordering::AcqRel) {
-        fn signal(slot: u64) -> bool { vfs::eventfd_slot_signal_unref(slot as usize) }
-        sync_file::set_signaller(signal);
+        sync_file::set_signaller(vfs::eventfd_slot_signal_unref);
     }
     const EFD_CLOEXEC: u64 = 0x8_0000;
     let efd_msg = make_vfs_msg(vfs::VFS_EVENTFD, &[0u64, EFD_CLOEXEC]);
@@ -93,14 +92,13 @@ fn mint(pid: u32, fence: Fence) -> isize {
     let token = sync_file::new_token();
     vfs::eventfd_note(pid, efd as usize, vfs::EVFD_ORIGIN_SYNC_FILE, token, [0; 16]);
     if let Some(vfs::VnodeKind::EventFd { slot }) = vfs::vfs_get_node_kind(pid, efd as usize) {
-        let slot = slot.to_bits() as usize;
         if sync_file::is_signaled(&fence) {
             vfs::eventfd_slot_signal(slot);
         } else {
             // The signaller drops this reference, so a close racing the
             // retirement cannot hand the slot to a stranger first.
             vfs::eventfd_slot_ref(slot);
-            if !sync_file::arm(token, fence, slot as u64) {
+            if !sync_file::arm(token, fence, slot) {
                 vfs::eventfd_slot_signal(slot);
                 vfs::eventfd_slot_unref(slot);
             }
