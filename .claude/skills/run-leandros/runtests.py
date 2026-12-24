@@ -1418,6 +1418,9 @@ SUITES = {
     "f2fscrashlxh1": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lxdir"],  # h1 undefined in TODO; mapped to lxdir
     "f2fscrashlxv": ["host:f2fscrashtest.py --linux --iters 4 --mkfs lxext", "host:f2fscrashtest.py --linux --iters 4 --mkfs lx2g", "host:f2fscrashtest.py --linux --iters 4 --mkfs lxdir"],
     "f2fscrashlxcp": LXCP,
+    # Measurements, by hand only: the option `lxcp` against the form without it, both in one guest.
+    "f2fslxmeasure": ["host:f2fslxmeasure.py --rounds 21"],
+    "f2fslxage": ["host:f2fslxmeasure.py --minutes 60"],
     "f2fscrash2": ["host:f2fscrashtest.py --beside --iters 4"],  # the root volume fsyncs at the same time
     "f2fsfull": ["host:f2fsfulltest.py"],
     "f2fsfulllarge": ["host:f2fsfulltest.py --large"],  # a volume of 2.5 GiB reserved and written to the last block
@@ -1645,6 +1648,7 @@ HOST_TIMEOUTS = {"f2fsdamagetest.py": 900, "f2fstailtest.py": 2400, "f2fsreaderr
                  "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "f2fsumdltest.py": 900, "f2fsnesttest.py": 900, "f2fsumlazytest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "f2fsscantest.py": 900, "portalshottest.py": 900,
                  "f2fscptest.py": 900, "f2fsorphantest.py": 1800, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
 HOST_TIMEOUTS["stoplocktest.py"] = 5400
+HOST_TIMEOUTS["f2fslxmeasure.py"] = 6000  # --minutes 60, and the volumes before and after it
 HOST_TIMEOUTS["cadtest.py"] = 1500
 HOST_TIMEOUTS["wdttest.py"] = 2100  # wdtd on a full and a read-only disk, a hanging shutdown
 HOST_TIMEOUTS["a64itstest.py"] = 900  # three boots; about 6 minutes emulated
@@ -2856,6 +2860,8 @@ BY_HAND = {
     "kexecblk": "needs a build with VIRTIO_BLK=m (scripts/kmod/kexecblktest.sh)",
     "instsetup": "a whole installation, 25 minutes and more; has not passed on the farm's machines",
     "dbreinstall": "needs the 60 GB disk image of a dual boot machine",
+    "f2fslxmeasure": "a measurement without a verdict on speed, up to 100 minutes; run it before the default of f2fs.lxcp changes",
+    "f2fslxage": "f2fslxmeasure with an hour of ageing",
 }
 # main() gives these an option that `regress` has as well, so there their commands are enough.
 SAME_BOOT = {"oomsig", "procseq", "ckbuf", "mntgrow", "vdec", "v4l2comp"}
