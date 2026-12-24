@@ -203,6 +203,8 @@ impl Serve {
         if self.is_ro() { return Ok(()); }
         self.set_ro(true);
         let drained = self.drain(store, false);
+        // No page becomes dirty through a mapping any more; one that is just about to is dirty before the write-back looks.
+        store.settle_faults();
         drained.and(self.sync_all_with(store, true, false))?; // a stuck change: the rest is written, no finish
         self.fs.finish()
     }

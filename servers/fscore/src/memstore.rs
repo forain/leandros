@@ -48,6 +48,8 @@ pub struct MemStore {
     /// Fault injection: the next `pin_run` that finds pages is followed by a truncate to this size (`u64::MAX`: none).
     pub truncate_at_pin: core::sync::atomic::AtomicU64,
     /// What `mapped_writable` answers.
+    /// `settle_faults` dirties this page (key, page): a store that had its permission before the mount went read-only.
+    pub late_store: Mutex<Option<(u64, u64)>>,
     pub mapped_rw: core::sync::atomic::AtomicBool,
     /// Fault injection: a fatal signal is pending.
     pub fatal: core::sync::atomic::AtomicBool,
@@ -80,7 +82,7 @@ impl MemStore {
         MemStore { arena, base, inner: Mutex::new(Inner { files: BTreeMap::new(), used: alloc::vec![false; pages],
             refs: BTreeMap::new(), next_token: 1, epoch: 0, shrinks: 0 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
             fail_copy_from: Default::default(), cheap_pins: Default::default(), absent_dst: Default::default(), absent_src: Default::default(), bad_src: Default::default(), drop_in_copy_from: Default::default(), fail_copy_to: Default::default(), kill_in_copy_to: Default::default(), kill_in_copy_from: Default::default(),
-            truncate_at_pin: core::sync::atomic::AtomicU64::new(u64::MAX), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), scan_refused: Default::default(), after_fill: Mutex::new(None), stat_fills: Default::default(), stat_fill_pages: Default::default() }
+            truncate_at_pin: core::sync::atomic::AtomicU64::new(u64::MAX), late_store: Mutex::new(None), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), scan_refused: Default::default(), after_fill: Mutex::new(None), stat_fills: Default::default(), stat_fill_pages: Default::default() }
     }
     fn idx(&self, phys: usize) -> usize { (phys - self.base) / PG }
     /// The first dirty page of `key` from page `from` on (`mm::pagecache::first_dirty`).
@@ -385,6 +387,13 @@ impl PageStore for MemStore {
             });
         }
         self.free_pages_of(&mut g, gone);
+    }
+    fn settle_faults(&self) {
+        let Some((key, pg)) = self.late_store.lock().take() else { return };
+        let mut f = [0usize; 1];
+        self.pin_run(key, pg, &mut f);
+        assert!(self.mark_dirty(key, pg, f[0]));
+        self.unpin(&f);
     }
     fn mapped_writable(&self, _: u64, _: u64) -> bool { self.mapped_rw.load(core::sync::atomic::Ordering::Relaxed) }
     fn dirty_limit(&self) -> usize { self.dirty_limit.load(core::sync::atomic::Ordering::Relaxed) }

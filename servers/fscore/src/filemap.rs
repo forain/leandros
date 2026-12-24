@@ -118,6 +118,9 @@ pub trait PageStore: Sync {
     }
     /// Is a file with a key in `[lo, hi]` mapped shared and writable by any process? (going read-only is EBUSY then)
     fn mapped_writable(&self, _lo: u64, _hi: u64) -> bool { false }
+    /// Wait for the write faults under way: one that asked its file system for the permission before this call has dirtied its page
+    /// when it returns. No lock held.
+    fn settle_faults(&self) {}
     /// A write-back pass begins: a number above every earlier one. Files that become dirty from now on are not the
     /// pass's: [`take_dirty_from`](Self::take_dirty_from) leaves them out.
     fn wb_epoch(&self) -> u64;

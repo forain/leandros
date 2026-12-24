@@ -310,6 +310,19 @@ fn dirty_f(ram: &Arc<RamFs>, st: &MemStore) {
     assert_eq!(filemap::write(&fm, Ino(2), &Cx::root(), 0, 0, buf.as_ptr(), P), P as isize);
 }
 
+/// A store that had its permission before the mount went read-only, and dirties its page only then, is written before the end.
+#[test]
+fn finalize_waits_for_the_faults_under_way() {
+    let (ram, sv, st) = serve_env();
+    dirty_f(&ram, &st);
+    assert_eq!(sv.sync_with(&st, true), Ok(()));
+    ram.probe.log.lock().clear();
+    *st.late_store.lock() = fscore::fast::key_of(SB, 2).map(|k| (k, 0));
+    assert_eq!(sv.finalize_with(&st), Ok(()));
+    assert!(st.late_store.lock().is_none());
+    assert_eq!(ram.probe.log.lock().clone(), vec!["wp", "sync(wait)", "finish"]);
+}
+
 #[test]
 fn a_page_that_cannot_be_written_fails_sync_finalize_and_remount_ro() {
     let e = env(256);
