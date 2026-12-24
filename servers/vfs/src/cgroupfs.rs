@@ -233,7 +233,8 @@ pub fn read(pid: u32, cg: CgId, f: F) -> Text {
         F::MaxDescendants => limit_text(cgroup::max_descendants(cg), &mut s),
         F::Stat => {
             s.push_str("nr_descendants "); push_u(&mut s, cgroup::nr_descendants(cg) as u64);
-            s.push_str("\nnr_dying_descendants 0\n");
+            s.push_str("\nnr_dying_descendants "); push_u(&mut s, cgroup::nr_dying(cg) as u64);
+            s.push_str("\n");
         }
         F::Type => s.push_str("domain\n"),
         F::Events => {
