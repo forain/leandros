@@ -32,8 +32,9 @@ const MIRROR_RX_SLOTS: usize = 256;
 ///
 /// They count for `cg`, the cgroup of the server. At its limit there is no mirror; the server does without one, so nobody has to end for it.
 fn new_mirror_socket(cg: u16) -> Option<udp::Socket<'static>> {
-    let rxb = alloc_net_buf(128 * 1024, 16 * 1024, 8 * 1024, For::Cgroup(cg))?;
-    let txb = alloc_net_buf(128 * 1024, 8 * 1024, rxb.len(), For::Cgroup(cg))?;
+    let lists = udp_lists(MIRROR_RX_SLOTS, 32);
+    let rxb = alloc_net_buf(128 * 1024, 16 * 1024, 8 * 1024 + lists, For::Cgroup(cg))?;
+    let txb = alloc_net_buf(128 * 1024, 8 * 1024, rxb.len() + lists, For::Cgroup(cg))?;
     // About what Linux's default receive buffer holds of small datagrams (212992 bytes, 768 each):
     // with 64 slots a sender on another CPU overran the reader before it was awake.
     let mut slots = alloc::vec::Vec::new();

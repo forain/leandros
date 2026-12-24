@@ -538,6 +538,8 @@ struct UnixRing {
     rbusy: bool,
     /// A write found the ring too small and no memory to grow it: not writable until the reader has taken something.
     short: bool,
+    /// Nobody will read it any more (`end`).
+    dead: bool,
 }
 
 /// A span of a ring handed to a copier that runs without UNIX_CONNS: `n`
@@ -590,7 +592,7 @@ const DGRAM_OVERHEAD: usize = 576;
 
 impl UnixRing {
     const fn new() -> Self {
-        Self { buf: alloc::vec::Vec::new(), _held: smoltcp::storage::Held::NONE, rpos: 0, wpos: 0, count: 0, wtotal: 0, rtotal: 0, nrec: 0, wbusy: false, rbusy: false, short: false }
+        Self { buf: alloc::vec::Vec::new(), _held: smoltcp::storage::Held::NONE, rpos: 0, wpos: 0, count: 0, wtotal: 0, rtotal: 0, nrec: 0, wbusy: false, rbusy: false, short: false, dead: false }
     }
 
     /// What the queued datagrams cost against SO_SNDBUF (see `DGRAM_OVERHEAD`).
@@ -655,12 +657,19 @@ impl UnixRing {
     /// Drained: give a grown buffer back (the next write re-allocates) —
     /// unless a writer is copying into it right now.
     fn shrink_if_drained(&mut self) {
-        if self.count == 0 && self.buf.len() > RING_INIT && !self.wbusy && !self.rbusy {
+        if (self.dead || self.count == 0 && self.buf.len() > RING_INIT) && !self.wbusy && !self.rbusy {
+            self.count = 0;
             self.buf = alloc::vec::Vec::new();
             self._held = smoltcp::storage::Held::NONE;
             self.rpos = 0;
             self.wpos = 0;
         }
+    }
+
+    /// The end that reads this direction is gone: the buffer goes now, or with the commit of who is copying.
+    fn end(&mut self) {
+        self.dead = true;
+        self.shrink_if_drained();
     }
 
     /// Writer: claim room for up to `len` bytes to be copied with
@@ -1174,6 +1183,13 @@ impl UnixConn {
         }
     }
 
+    /// Nobody has either end any more: the slot is free, and the buffers go now, not when the slot is used again.
+    fn free(&mut self) {
+        self.in_use = false;
+        self.ring_ab.end();
+        self.ring_ba.end();
+    }
+
     /// The credentials of the byte at `at` of end `is_a`'s incoming stream if
     /// it was sent before the accept and this end wants credentials.
     fn pre_cred(&self, is_a: bool, at: u64) -> Option<Ucred> {
@@ -1249,9 +1265,11 @@ impl UnixConn {
         if is_a { self.closed_a = true; } else { self.closed_b = true; }
         self.seq = self.seq.wrapping_add(1);
         if self.closed_a && self.closed_b {
-            self.in_use = false;
+            self.free();
             return (true, self.take_fds());
         }
+        // Like the receive queue of a closed socket on Linux, what waits for this end goes with it.
+        if is_a { self.ring_ba.end(); } else { self.ring_ab.end(); }
         (true, Lifted([self.take_rx_fds(is_a), alloc::vec::Vec::new()]))
     }
 }
@@ -2766,7 +2784,7 @@ fn unix_listener_gone(sock_id: u64) {
             if c.closed_a {
                 // The connector already closed: nobody can see the connection
                 // any more, so it just goes.
-                c.in_use = false;
+                c.free();
                 (ci, false, c.take_fds())
             } else {
                 // Also a connector end passed by SCM_RIGHTS, which is a plain
@@ -3470,7 +3488,7 @@ fn sock_release(cg: u16, bytes: usize) {
 
 /// A zeroed buffer of `want` bytes, or the largest power-of-two fraction of
 /// it down to `min` that the allocator can give; None when not even `min` fits (the caller answers ENOMEM). `rest`: what the
-/// socket's other buffer needs at least, or has if it is there already, for which the limit of the cgroup must have room as well.
+/// socket's other buffer needs at least, or has if it is there already, and its packet lists: the limits must have room for that as well.
 fn alloc_net_buf(want: usize, min: usize, rest: usize, by: For) -> Option<alloc::vec::Vec<u8>> {
     let mut size = want;
     loop {
@@ -3483,7 +3501,7 @@ fn alloc_net_buf(want: usize, min: usize, rest: usize, by: For) -> Option<alloc:
             continue;
         }
         let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-        if !sockmem_full(size) && v.try_reserve_exact(size).is_ok() {
+        if !sockmem_full(size + rest) && v.try_reserve_exact(size).is_ok() {
             v.resize(size, 0);
             return Some(v);
         }
@@ -3554,13 +3572,19 @@ fn new_tcp_socket(set: &SocketSet<'static>, big_cap: usize, by: For) -> Option<t
     Some(s)
 }
 
+/// What the packet lists of a UDP socket take, in whole pages: room for `rx` and `tx` datagrams.
+fn udp_lists(rx: usize, tx: usize) -> usize {
+    [rx, tx].iter().map(|n| (n * core::mem::size_of::<udp::PacketMetadata>()).next_multiple_of(4096)).sum()
+}
+
 /// A new UDP socket. The receive side holds a burst: QUIC (YouTube over
 /// HTTP/3) arrives in trains of tens of datagrams, and the old 8/16-slot
 /// buffers dropped the rest of a train before the reader ran.
 fn new_udp_socket() -> Option<udp::Socket<'static>> {
     if mm::failinj::fail(mm::failinj::NET_UDP) { return None; }
-    let rxb = alloc_net_buf(UDP_RX_BUF, 64 * 1024, 64 * 1024, For::Caller)?;
-    let txb = alloc_net_buf(UDP_TX_BUF, 64 * 1024, rxb.len(), For::Caller)?;
+    let lists = udp_lists(512, 128);
+    let rxb = alloc_net_buf(UDP_RX_BUF, 64 * 1024, 64 * 1024 + lists, For::Caller)?;
+    let txb = alloc_net_buf(UDP_TX_BUF, 64 * 1024, rxb.len() + lists, For::Caller)?;
     let mut rx = udp::PacketBuffer::new(try_filled(udp::PacketMetadata::EMPTY, 512)?, rxb);
     let mut tx = udp::PacketBuffer::new(try_filled(udp::PacketMetadata::EMPTY, 128)?, txb);
     let cg = mm::memcg::current();
@@ -6987,7 +7011,7 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
                     conns[conn_idx].pending_sid = sock_id;
                     conns[conn_idx].pending_ord = PENDING_ORD.fetch_add(1, Ordering::Relaxed);
                 }
-                _ => conns[conn_idx].in_use = false,
+                _ => conns[conn_idx].free(),
             }
             may
         };
@@ -7035,7 +7059,7 @@ fn handle_socketpair(pid: u32, domain: usize, sock_type: usize, protocol: usize)
     orphans.drop_all();
 
     // No descriptor for one of the ends: the connection goes too.
-    let free_conn = || UNIX_CONNS.lock()[conn_idx].in_use = false;
+    let free_conn = || UNIX_CONNS.lock()[conn_idx].free();
     let mut tbls = SOCK_TABLES.lock();
     let tbl = match get_or_create(pid, &mut *tbls) {
         Some(t) => t, None => { drop(tbls); free_conn(); return err_reply(-12) }
@@ -11455,7 +11479,7 @@ fn close_entry(key: impl FnOnce() -> u32, sockfd: usize, why: Close) -> (Message
                         c.seq = c.seq.wrapping_add(1);
                     } else if c.refs_a == 0 {
                         orphans = c.take_fds();
-                        c.in_use = false;
+                        c.free();
                         c.seq = c.seq.wrapping_add(1);
                         died = true;
                     }
