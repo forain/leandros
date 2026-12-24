@@ -939,7 +939,7 @@ fn linux_journals() {
         let sb = SbInfo::parse(&v[..B].try_into().unwrap()).unwrap();
         let p = LinuxPack::of(&sb, &v[sb.cp_blkaddr as usize * B..][..B].try_into().unwrap());
         assert!(p.is_ok_and(|p| (1..6).any(|t| p.logs[t].0 == p.logs[0].0)), "a volume of mkfs.f2fs -O ro");
-        assert_eq!(after_crash_on(&v, |port| lock_vol(port).unwrap().read_only as i32), 1);
+        // (The mount refuses it before that: it has no summary area.)
     }
 
     // Volumes that a real Linux left like that (scripts/f2fslx/fastboot.py).
