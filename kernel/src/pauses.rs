@@ -30,3 +30,16 @@ pub fn longest(waits: &[Span], pauses: Vec<Span>) -> u64 {
     let pauses = joined(pauses);
     waits.iter().map(|w| without(*w, &pauses)).max().unwrap_or(0)
 }
+
+/// What an observer sees every now and then: the time, how often all threads together have had the lock, and for how long the host has
+/// kept each of the first CPUs from running (steal time; 0 where the host does not tell).
+#[derive(Clone, Copy)]
+pub struct Look { pub at: u64, pub took: u64, pub withheld: [u64; 4] }
+
+/// What changed from the last look before `wait` to the first one after it. Nothing taken: the lock stood still, so its owner did not
+/// run. Much taken: the others went past the one that waited.
+pub fn meanwhile(wait: Span, looks: &[Look]) -> Option<(u64, [u64; 4])> {
+    let a = looks.iter().rev().find(|l| l.at <= wait.0)?;
+    let b = looks.iter().find(|l| l.at >= wait.1)?;
+    Some((b.took - a.took, core::array::from_fn(|c| b.withheld[c] - a.withheld[c])))
+}
