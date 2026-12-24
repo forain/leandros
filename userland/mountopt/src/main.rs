@@ -84,15 +84,27 @@ fn has(dir: &str, words: &[&str], not: &[&str]) -> bool {
     info(dir).is_some_and(|o| { let o: Vec<&str> = o.split(',').collect(); words.iter().all(|w| o.contains(w)) && !not.iter().any(|w| o.contains(w)) })
 }
 fn um(dir: &str) -> bool { unsafe { umount2(cs(dir).as_ptr(), 0) == 0 } }
-/// Everything mounted below the work directory, deepest first.
-fn um_all() {
+/// A path as mountinfo has it, with its octal escapes (space, tab, newline, backslash) undone.
+fn unescape(s: &str) -> String {
+    let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        let code = if b[i] == b'\\' { s.get(i + 1..i + 4).and_then(|o| u8::from_str_radix(o, 8).ok()) } else { None };
+        out.push(code.unwrap_or(b[i]));
+        i += if code.is_some() { 4 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+/// Unmount everything below the work directory, deepest first. What is still mounted then.
+fn um_all() -> Vec<String> {
     for _ in 0..4 {
         let t = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-        let mut v: Vec<String> = t.lines().filter_map(|l| l.split(' ').nth(4)).filter(|m| m.starts_with(BASE)).map(String::from).collect();
-        if v.is_empty() { return; }
+        let mut v: Vec<String> = t.lines().filter_map(|l| l.split(' ').nth(4)).map(unescape).filter(|m| m == BASE || m.starts_with(&format!("{BASE}/"))).collect();
+        if v.is_empty() { break; }
         v.sort_by_key(|m| std::cmp::Reverse(m.len()));
         for m in v { unsafe { umount2(cs(&m).as_ptr(), 2); } }
     }
+    let t = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    t.lines().filter_map(|l| l.split(' ').nth(4)).filter(|m| m.starts_with(BASE)).map(String::from).collect()
 }
 fn table(s: &str) { fs::write(TABLE, s).unwrap(); }
 fn errno_of(e: std::io::Error) -> i32 { e.raw_os_error().unwrap_or(-1) }
@@ -2160,6 +2172,10 @@ fn main() {
     if args.len() == 4 && args[1] == "child-ns" { exit(child_ns(&args[2], &args[3])); }
     if unsafe { geteuid() } != 0 { println!("mountopt: SKIP (not root)"); return; }
     um_all();
+    // A panic ends the program at once: its mounts must not stay for the programs after it.
+    let me = std::process::id();
+    let said = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |i| { said(i); if std::process::id() == me { um_all(); } }));
     let _ = fs::remove_dir_all(BASE);
     for n in ["a", "b", "c", "l", "u", "w", "m"] { fs::create_dir_all(d(n)).unwrap(); }
     let mut t = T { fails: 0 };
@@ -2203,7 +2219,8 @@ fn main() {
     all(&mut t);
     codes(&mut t);
     helper(&mut t);
-    um_all();
+    let left = um_all();
+    t.check("mo_nothing_left", left.is_empty(), &left);
     let _ = fs::remove_dir_all(BASE);
     println!("mountopt: {} ({} failures)", if t.fails == 0 { "PASS" } else { "FAIL" }, t.fails);
     exit((t.fails != 0) as i32);

@@ -112,6 +112,16 @@ static void ns0_invariants(void) {
 #ifndef MS_SHARED
 #define MS_SHARED (1 << 20)
 #endif
+/* Undoes the octal escapes of mountinfo (space, tab, newline, backslash) in place. */
+static void unescape(char *s) {
+    char *o = s;
+    while (*s) {
+        if (s[0] == '\\' && s[1] >= '0' && s[1] <= '3' && s[2] >= '0' && s[2] <= '7' && s[3] >= '0' && s[3] <= '7') {
+            *o++ = (char)((s[1] - '0') << 6 | (s[2] - '0') << 3 | (s[3] - '0')); s += 4;
+        } else *o++ = *s++;
+    }
+    *o = 0;
+}
 struct mi { int id, parent, maj, min; char root[256], mp[256], opts[128], fs[64], src[256], sopts[128], opt[8][32]; int nopt; };
 /* libmount-style parse: 6 fixed fields, optional fields up to a lone "-", then fstype source superopts. */
 static int parse_mi(char *line, struct mi *m) {
@@ -121,6 +131,7 @@ static int parse_mi(char *line, struct mi *m) {
     if (sscanf(f[2], "%d:%d", &m->maj, &m->min) != 2) return -1;
     m->id = atoi(f[0]); m->parent = atoi(f[1]);
     snprintf(m->root, sizeof m->root, "%s", f[3]); snprintf(m->mp, sizeof m->mp, "%s", f[4]); snprintf(m->opts, sizeof m->opts, "%s", f[5]);
+    unescape(m->root); unescape(m->mp);
     int i = 6; m->nopt = 0;
     while (i < n && strcmp(f[i], "-")) { if (m->nopt < 8) snprintf(m->opt[m->nopt++], 32, "%s", f[i]); i++; }
     if (i + 3 >= n + 0 && i + 3 > n) return -1;
@@ -751,6 +762,7 @@ static void hardening_suite(void) {
                   char mp[512]; size_t k = 0;
                   while (q[k] && q[k] != ' ' && q[k] != '\n' && k < sizeof mp - 1) { mp[k] = q[k]; k++; }
                   mp[k] = 0;
+                  unescape(mp);
                   if (mount_("none", mp, NULL, (1UL << 15) | M_BIND | 32 | 2 | 4 | 1) != 0 && errno != EACCES) { printf("  remount %s errno=%d\n", mp, errno); _exit(95); }
               }
               close(sfd); close(dfd); }
@@ -832,6 +844,7 @@ static void hardening_suite(void) {
                   while (x[k] && x[k] != ' ' && x[k] != '\n' && x[k] != '/' && k < sizeof xn - 1) { xn[k] = x[k]; k++; }
                   if (x[k] != ' ' || k == 0 || !strcmp(xn, "dev") || !strcmp(xn, "proc")) { xn[0] = 0; continue; }
                   xn[k] = 0;
+                  if (strchr(xn, '\\')) xn[0] = 0;   /* the counts below look for the name as it is written there */
               }
               if (!xn[0]) { printf("  no spare /oldroot/<x> mount\n"); _exit(134); }
               snprintf(op, sizeof op, "/oldroot/%s", xn); snprintf(np, sizeof np, "/newroot/%s", xn);
