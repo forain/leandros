@@ -469,6 +469,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // USB sticks become sdX block devices (and their partitions sdXN) before
     // userspace init runs, so its /dev/root lookup finds a USB root on the
     // first try; init still retries for 30 s for anything slower.
+    // Before the sticks are probed: usb-storage.discard, usb-storage.fua and usbms.wryield are looked up then.
+    drivers::nvidia_probe::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     drivers::usb_storage::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     drivers::usb_storage::init();
     // Read-only NVIDIA GPU probe (no-op unless an NVIDIA display function
@@ -476,7 +478,6 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // written out by the registration flush. Options: `nvprobe.*` on the
     // Limine cmdline.
     crate::warn_cmdline_truncated();
-    drivers::nvidia_probe::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     // PS/2 mouse / touchpad on the i8042 AUX port (needs the command line
     // for its psmouse.* knobs, and the xHCI handoff done).
     #[cfg(target_arch = "x86_64")]
