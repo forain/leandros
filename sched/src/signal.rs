@@ -1734,6 +1734,14 @@ fn arch_prepare_signal_frame(
     { let _ = (frame_ptr, sig, handler, restorer, old_mask, action_flags, info); false }
 }
 
+/// Store the signal frame `buf` at `sp` on the user's stack; false when the memory there is not writable.
+fn write_frame(sp: usize, buf: &[u8]) -> bool {
+    super::prefault_current_range(sp, buf.len(), false);
+    if super::with_address_space_mut(super::current_pid(), |a| a.write_user_buf(sp, buf)).unwrap_or(false) { return true; }
+    // Or there was no memory for a page of the stack. The program's own store would wait for the OOM killer then, and so does this.
+    super::uaccess::write_bytes(sp, buf)
+}
+
 /// The `siginfo_t` field offsets both architectures share.
 ///
 /// LP64 Linux uses one `siginfo_t` layout for x86-64 and AArch64 alike — a
@@ -1983,14 +1991,7 @@ mod aarch64 {
         // assumption is needed.  Goes through the per-address-space lock
         // (with_address_space_mut) so it serializes with faults and mm
         // syscalls on other CPUs without pinning the run-queue lock.
-        let ok = {
-            let pid = super::super::current_pid();
-            super::super::prefault_current_range(new_sp, SIGFRAME_SIZE, false);
-            super::super::with_address_space_mut(pid, |as_| {
-                as_.write_user_buf(new_sp, &buf)
-            }).unwrap_or(false)
-        };
-        if !ok { return false; }
+        if !super::write_frame(new_sp, &buf) { return false; }
 
         // Redirect UserFrame to the signal handler.
         // AArch64 signal calling convention (matches Linux):
@@ -2283,14 +2284,7 @@ mod x86_64 {
         // Prefault any lazy stack pages and write via TGID leader's address
         // space, exactly as the AArch64 path does — under the
         // per-address-space lock (see that path's comment).
-        let ok = {
-            let pid = super::super::current_pid();
-            super::super::prefault_current_range(new_sp, SIGFRAME_SIZE, false);
-            super::super::with_address_space_mut(pid, |as_| {
-                as_.write_user_buf(new_sp, &buf)
-            }).unwrap_or(false)
-        };
-        if !ok { return false; }
+        if !super::write_frame(new_sp, &buf) { return false; }
 
         if SIGFRAME_TRACE { trace_frame(sig, old_sp, new_sp, user_frame.rax); }
 
