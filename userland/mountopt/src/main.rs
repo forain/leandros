@@ -2134,7 +2134,8 @@ fn umount_names(t: &mut T) {
         let r = std::thread::scope(|s| { let x = s.spawn(one); let y = one(); (x.join().unwrap_or(-1), y) });
         let there = info(&a).is_some();
         let now = (read(&a, "t"), read(&a, "f"));
-        let good = if there { now.0 == "T" && now.1 == "error 2" } else { now.0 == "error 2" && now.1 == "below" };
+        // (Each may be what makes the mount busy for the other: then nothing has changed.)
+        let good = if r == (16, 16) { there && now.1 == "over" } else if there { now.0 == "T" && now.1 == "error 2" } else { now.0 == "error 2" && now.1 == "below" };
         some += (r.0 == 0 || r.1 == 0) as i32;
         if !good || [r.0, r.1].iter().any(|e| ![0, 16, 22].contains(e)) { bad.push((i, r, there, now)); }
         for _ in 0..4 { if !um(&a) { break; } }
@@ -2142,7 +2143,7 @@ fn umount_names(t: &mut T) {
     }
     if rounds == 0 { println!("mo_umount_two: SKIP (no overlay)"); } else {
         bad.truncate(4);
-        t.check("mo_umount_two", bad.is_empty() && some == rounds && rounds == 300, (rounds, some, &bad));
+        t.check("mo_umount_two", bad.is_empty() && some > 0 && rounds == 300, (rounds, some, &bad));
     }
     um_all();
     for p in [&a, &b, &l] { let _ = fs::remove_file(format!("{p}/f")); }
