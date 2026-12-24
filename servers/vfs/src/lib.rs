@@ -14678,12 +14678,18 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
         VnodeKind::DevUrandom => {
             // /dev/urandom and /dev/random: the kernel CSPRNG, the same one
             // getrandom(2) uses (sched::random). Never blocks — it is seeded
-            // before userspace starts.
+            // before userspace starts. Whole request in one read, as on
+            // Linux: `dd bs=1M count=N` counts a short read as a block. A
+            // killed task stops, and interrupts get in between.
             drop(tbls);
-            let n = count.min(4096);
+            let n = count.min(0x7fff_f000);
             let mut chunk = [0u8; sched::random::CHUNK];
             let mut done = 0;
             while done < n {
+                if done != 0 && done % 4096 < chunk.len() {
+                    if sched::irqs_masked() { sched::irq_window(); }
+                    if sched::signal::fatal_signal_pending_fast() { return val_reply(done as u64); }
+                }
                 let k = (n - done).min(chunk.len());
                 sched::random::fill(&mut chunk[..k]);
                 if unsafe { sched::uaccess::copy_raw(buf.add(done), chunk.as_ptr(), k) } != 0 {

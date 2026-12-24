@@ -174,6 +174,54 @@ fn random_changes_agree_with_a_model() {
     }
 }
 
+/// A file of many blocks is cut inside a block and made longer over block boundaries, each time by somebody who opens and closes it.
+/// Every byte has a value of its own place, so that a block in a wrong place is noticed too.
+#[test]
+fn cut_then_longer() {
+    let _g = alone();
+    set_data_break(0);
+    let Some(m) = mount() else { return };
+    let mut r = Rng(0x6375_7421);
+    let data: Vec<u8> = (0..3 << 20).flat_map(|_| r.below(1 << 53).to_le_bytes()).collect();
+    let mut want = BTreeMap::new();
+    let cuts = [(5_000_001u64, 9_000_000u64), (5_000_001, 5_003_000), (4096 * 1220, 9_000_000), (4096 * 1220 + 1, 4096 * 1221 + 1), (1, 9_000_000)];
+    // when pages are written back: never, before the cut, between the two, after both, all the time by another thread
+    for (k, (cut, to)) in cuts.into_iter().enumerate() {
+        for when in 0..5 {
+            let name = format!("cut{k}-{when}");
+            let i = m.create(&name);
+            let again = |i: Ino| { m.close(i); m.open(&m.fs.lookup(m.fs.root(), name.as_bytes(), &Cx::root()).unwrap()); };
+            let back = |w: usize| if w == when { m.cache.write_back(Some(i.0)).unwrap(); m.cache.drop_clean(i.0); };
+            let stop = AtomicBool::new(false);
+            struct End<'a>(&'a AtomicBool);
+            impl Drop for End<'_> { fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); } }
+            std::thread::scope(|s| {
+                let _end = End(&stop); // also when a check fails: the other thread must not go on for ever
+                if when == 4 { s.spawn(|| while !stop.load(Ordering::Relaxed) { m.cache.write_back(None).unwrap(); m.fs.sync_fs(false).unwrap(); }); }
+                for (n, d) in data.chunks(16384).enumerate() { assert_eq!(m.write(i, n as u64 * 16384, d), Ok(d.len()), "{name} chunk {n}"); }
+                again(i);
+                back(1);
+                m.truncate(i, cut).unwrap();
+                again(i);
+                back(2);
+                m.truncate(i, to).unwrap();
+                again(i);
+                back(3);
+            });
+            let mut w = data[..cut as usize].to_vec();
+            w.resize(to as usize, 0);
+            same(&name, &m.read(i), &w);
+            m.sync();
+            m.cache.drop_clean(i.0);
+            same(&format!("{name} from the disk"), &m.read(i), &w);
+            m.cache.drop_clean(i.0); // the cache of these tests makes no room by itself
+            m.close(i);
+            if when % 2 == 0 { m.fs.unlink(m.fs.root(), name.as_bytes(), false, &Cx::root()).unwrap(); } else { want.insert(name, w); }
+        }
+    }
+    m.end(&want);
+}
+
 /// Writers, truncates, holes, readers, write-back and sync at once. Every file has bytes of its own, so what a reader sees is right or not.
 #[test]
 fn many_at_once() {
