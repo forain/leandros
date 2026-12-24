@@ -4,6 +4,7 @@
 set -euo pipefail
 D="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$D/../.." && pwd)"
+sleep() { :; }; export -f sleep   # nothing is started that has to be waited for
 got="$(mktemp)"; trap 'rm -f "$got"' EXIT
 for a in x86_64 aarch64; do
     EC2_IMAGE=build/ec2-$a.img "$D/ec2-bench.sh" --dry-run --arch "$a" --reps 1 --out /nonexistent/out all 2>&1

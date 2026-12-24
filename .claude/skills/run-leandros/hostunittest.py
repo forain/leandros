@@ -20,10 +20,13 @@ CARGO = os.path.join(HERE, "../../../scripts/lib/deny-warnings/cargo")   # shows
 SCRIPT_TESTS = ["ports/apk/claude_code_install_test.py"]
 
 
-# Not here: stepcache_test.py and test-build-guards.sh (fastbuildtest.py runs them); the *-test.sh that boot or build images.
-SCRIPTS = ("alpine_dev_test.py", "alpine_pins_test.py", "imgmanifest_test.py", "m5-ship-dir-test.sh", "netretry-test.sh", "pi_card_test.py", "pi_sync_test.py",
+# Below scripts/, with arguments. Not here: stepcache_test.py and test-build-guards.sh (fastbuildtest.py runs them); the *-test.sh
+# that boot or build images; usbprofile-test.sh (needs sfdisk and tries the refusals on the disks of the machine);
+# test-smoltcp.sh (fetches crates).
+SCRIPTS = ("alloclint.py", "alpine_dev_test.py", "alpine_pins_test.py", "ec2-image-test.sh dryrun", "ec2bench/test-dryrun.sh", "imgmanifest_test.py",
+           "kernel_order_test.py", "m5-ship-dir-test.sh", "netretry-test.sh", "nvidia/seamcheck.sh selftest", "pi_card_test.py", "pi_sync_test.py",
            "pkgcache-test.sh", "remote_persist_test.py", "remote_via_linux_test.py", "sparseimg_gpt_test.py", "stale_check_test.py",
-           "test_pi_sync_gate.py")
+           "test_pi_sync_gate.py", "toolchain/tclock_test.py", "../.claude/skills/run-leandros/runtestsfiltertest.py")
 
 
 def crates():
@@ -59,9 +62,10 @@ def main():
             bad += 1
             print(r.stdout[-2500:] + r.stderr[-1500:])
         for t in SCRIPTS:
-            r = subprocess.run([sys.executable if t.endswith(".py") else "bash", os.path.join(REPO, "scripts", t)], cwd=REPO,
+            f, *more = t.split()
+            r = subprocess.run([sys.executable if f.endswith(".py") else "bash", os.path.join(REPO, "scripts", f), *more], cwd=REPO,
                                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
-            print(f"{'PASS' if r.returncode == 0 else 'FAIL'} hostunit_scripts_{re.sub('[-.]', '_', t)}", flush=True)
+            print(f"{'PASS' if r.returncode == 0 else 'FAIL'} hostunit_scripts_{re.sub('[^A-Za-z0-9_]', '_', t.rsplit('../', 1)[-1])}", flush=True)
             if r.returncode:
                 bad += 1
                 print(r.stdout[-2500:] + r.stderr[-1500:])
