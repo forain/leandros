@@ -15096,7 +15096,19 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     let mns = sched::current_mntns();
     if mns != 0 { return sys_umount_ns(mns, target_ptr, umount_flags); }
     if !may_mount() { return -1; } // EPERM (CAP_SYS_ADMIN over the mntns owner)
-    let target_path = match umount_path(target_ptr) { Ok(p) => p, Err(e) => return e };
+    for _ in 0..vfs::mnt::moves::TRIES {
+        if let Some(r) = umount_ns0(mns, target_ptr, umount_flags) { return r; }
+    }
+    -16
+}
+
+/// umount2(2) in the initial namespace. None: its mounts changed between the look at the name and the removal, so look again.
+/// The path and the mount must belong together: a rename above may take the mount to another name meanwhile. The path that was
+/// found then leads to what is mounted there (a tmpfs instance, the source of a bind mount), and that would go away instead.
+fn umount_ns0(mns: sched::ns::NsId, target_ptr: usize, umount_flags: usize) -> Option<isize> {
+    let at = vfs::alias::gen();
+    let target_path = match umount_path(target_ptr) { Ok(p) => p, Err(e) => return Some(e) };
+    if vfs::alias::gen() != at { return None; }
     // Only MNT_DETACH skips the checks. MNT_FORCE is for file systems that wait for a server (`umount_serve_port`, FUSE): there it
     // ends the waiting calls; a local file system in use stays EBUSY, as on Linux.
     let lazy = umount_flags & 2 != 0;
@@ -15106,19 +15118,19 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     // An alias mount (bind, tmpfs, devpts, a further f2fs mount) is busy while a file opened through it is open or mapped,
     // and while a task's cwd or root is inside.
     if let Some(e) = &over {
-        if !lazy && cwd_or_root_in(target_path.ns_bytes(), mns, e.made) { return -16; }
+        if !lazy && cwd_or_root_in(target_path.ns_bytes(), mns, e.made) { return Some(-16); }
     } else if !lazy {
         if let Some(id) = vfs::alias::id_at(target_path.ns_bytes()) {
-            if vfs::alias::open_refs(id) != 0 || mapped_through(u16::MAX, id) || cwd_or_root_in(target_path.ns_bytes(), mns, vfs::alias::made(id)) { return -16; }
+            if vfs::alias::open_refs(id) != 0 || mapped_through(u16::MAX, id) || cwd_or_root_in(target_path.ns_bytes(), mns, vfs::alias::made(id)) { return Some(-16); }
         }
     }
-    if !lazy && over.is_none() && vfs::alias::tmpfs_sb_at(target_path.ns_bytes()).map_or(false, |(sb, refs)| refs <= 1 && memfs_server::sb_busy(sb)) { return -16; }
+    if !lazy && over.is_none() && vfs::alias::tmpfs_sb_at(target_path.ns_bytes()).map_or(false, |(sb, refs)| refs <= 1 && memfs_server::sb_busy(sb)) { return Some(-16); }
     // A mount an overlay is stacked on is busy (Linux: the overlay holds a reference to it).
     if !lazy {
         if let Some((port, plen)) = vfs::route_port_of(target_path.bytes()) {
             if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) { ovl_prune_stale(); }
             if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) {
-                return -16;
+                return Some(-16);
             }
         }
     }
@@ -15126,22 +15138,25 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     // below it keeps it.
     if over.is_none() {
         if let Some((door, _)) = vfs::alias::f2fs_source_at(target_path.ns_bytes()) {
-            if vfs::door_in_use(&door) || vfs::alias::any_mountpoint_below(target_path.ns_bytes()) { return -16; }
+            if vfs::door_in_use(&door) || vfs::alias::any_mountpoint_below(target_path.ns_bytes()) { return Some(-16); }
         }
     }
     // An alias mount (a chroot's /proc, a bind mount) is named by where the
     // caller sees it, i.e. its namespace path.
-    if over.is_none() && vfs::alias::remove(target_path.ns_bytes()) { return 0; }
+    if over.is_none() {
+        if vfs::alias::remove_at(target_path.ns_bytes(), Some(at))? { return Some(0); }
+    } else if vfs::alias::gen() != at { return None; }
+    // (From here on the path names a file system of its own. No rename moves those.)
     let target_str = match core::str::from_utf8(target_path.bytes()) {
         Ok(s) => s,
-        Err(_) => return -22, // EINVAL
+        Err(_) => return Some(-22), // EINVAL
     };
     // A mount on a hidden path (on or below a further mount, or in a tmpfs): tasks know it by the name they see, which the
     // types' own checks do not have. (FUSE and overlay do not ask for a task's directory.)
     if !lazy && over.is_none() && target_path.ns_bytes() != target_path.bytes() {
         let t = if target_str.len() > 1 { target_str.trim_end_matches('/') } else { target_str };
         if let Some(e) = vfs::top_mount_at(t).filter(|e| !e.fstype.starts_with("fuse") && e.fstype != "overlay") {
-            if cwd_or_root_in(target_path.ns_bytes(), mns, e.made) { return -16; }
+            if cwd_or_root_in(target_path.ns_bytes(), mns, e.made) { return Some(-16); }
         }
     }
 
@@ -15155,7 +15170,7 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     crate::loopdisk::reap();
     // EINVAL: nothing mounted there -- unless the name does not exist at all (ENOENT, a dangling link).
     // Only asked on this failure path: a stat of a live mount point could call into its own server.
-    r.unwrap_or_else(|| if umount_flags & 8 == 0 { follow_exists(&target_path).err().unwrap_or(-22) } else { -22 })
+    Some(r.unwrap_or_else(|| if umount_flags & 8 == 0 { follow_exists(&target_path).err().unwrap_or(-22) } else { -22 }))
 }
 
 pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isize> {

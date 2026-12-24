@@ -438,8 +438,7 @@ pub fn seals(o: &mut Out) {
     let ro2 = reopen(fd, O_RDONLY);
     one("read-only descriptor", if add(ro2, 2) == EPERM && get(fd) == 0 { vec![] } else { vec![format!("the seals are {:#x}", get(fd))] });
     unsafe { close(ro); close(ro2); close(fd); }
-    seal_race(o, false);
-    seal_race(o, true);
+    for forks in [false, true] { super::repeated(o, |o| seal_race(o, forks)); }
     seal_vfork(o);
 }
 
@@ -493,7 +492,7 @@ fn seal_race(o: &mut Out, forks: bool) {
     });
     let n = rnd.i;
     let few = hit * 3 < n;
-    o.say(!few && changed == 0 && late == 0, if forks { "sealwrite against fork" } else { "sealwrite against mmap" }, "threads",
+    o.judge(few, changed == 0 && late == 0, if forks { "sealwrite against fork" } else { "sealwrite against mmap" }, "threads",
           format!("{n} files, {hit} with mappings before the seal{}: {changed} changed after it, {late} mapped writable after it", if few { " (TOO FEW)" } else { "" }));
 }
 

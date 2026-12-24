@@ -32,7 +32,7 @@
 //!   forkstall        clone() waits for a FUSE server to store the child's number; a seal asked for meanwhile gets an answer
 //!   seekneg          lseek to before the start or past the largest offset: EINVAL, and the position stays
 //!                    (the close cases print in how many rounds the call was really running at the close, and fail when
-//!                    that was hardly ever so)
+//!                    that was hardly ever so in five series)
 //!   dupclose         a descriptor is copied (dup, dup2, fork, recvmsg, open of /dev/stdin and /proc/self/fd/N) while another thread closes it and opens something
 //!                    else: the copy names the old file or pipe, whole, and shares nothing with the new one
 //!   closechange      a thread closes the descriptor and opens another file while a second one does ftruncate, fallocate,
@@ -284,8 +284,15 @@ fn write_all(fd: i32, mut b: &[u8]) {
 }
 fn slurp(p: &str) -> Vec<u8> { std::fs::read(p).unwrap_or_else(|e| panic!("read {p}: {e}")) }
 
-struct Out { bad: u32 }
+/// `once`: a race case is said as it is, however few rounds of it count. `again`: see [`Out::judge`].
+struct Out { bad: u32, once: bool, again: bool }
 impl Out {
+    /// The verdict of a race case. A series in which too `few` rounds had the overlap proves nothing, neither way: up to
+    /// [`repeated`] it is not measured and comes again. A wrong result is one at once, however few they were.
+    fn judge(&mut self, few: bool, sound: bool, what: &str, how: &str, m: String) {
+        if few && sound && !self.once { println!("{what} {how}: not measured, {m}; once more"); self.again = true; return; }
+        self.say(!few && sound, what, how, m);
+    }
     fn say(&mut self, ok: bool, what: &str, how: &str, m: String) {
         println!("{what} {how}: {} {m}", if ok { "PASS" } else { self.bad += 1; "FAIL" });
     }
@@ -297,6 +304,18 @@ impl Out {
         let m = format!("{n} records, {} calls: {missing} missing, {twice} more than once, {broken} broken, errno {err}", sh.ctl(4).load(SeqCst));
         if judge || err != 0 { self.say(ok, what, how, m); } else { println!("{what} {how}: INFO {m}"); }
     }
+}
+
+/// A race case, `case`, up to five times with new threads until enough of its rounds count ([`Out::judge`]). Whether they do is
+/// up to where the threads run and how fast the machine is. Five in a row are no chance, and after a minute there is no other.
+fn repeated(o: &mut Out, mut case: impl FnMut(&mut Out)) {
+    let t = std::time::Instant::now();
+    for series in 1..=5 {
+        (o.once, o.again) = (series == 5 || t.elapsed().as_secs() >= 60, false);
+        case(o);
+        if !o.again { break; }
+    }
+    o.once = true;
 }
 
 fn iovs(b: &mut [u8], parts: &[usize]) -> Vec<Iov> {
@@ -514,7 +533,7 @@ fn any_file(o: &mut Out, p: &str, procs: bool, how: &str) {
 fn close_say(o: &mut Out, what: String, n: usize, hit: usize, bad: &[(usize, &str)]) {
     let few = hit * 100 < n;
     let v: Vec<String> = bad.iter().map(|(c, t)| format!("{c} {t}")).collect();
-    o.say(!few && bad.iter().all(|b| b.0 == 0), &what, "threads",
+    o.judge(few, bad.iter().all(|b| b.0 == 0), &what, "threads",
           format!("{n} rounds, {hit} with the call running at the close{}: {}", if few { " (TOO FEW)" } else { "" }, v.join(", ")));
 }
 
@@ -692,15 +711,11 @@ fn close_vec(o: &mut Out, dir: &str, what: &str) {
 /// One thread is in a long writev or readv; a second one waits for the position with `what`; the descriptor is closed and
 /// its number goes to another file. Judged are the rounds in which the second thread was seen asleep before the close.
 /// Whether there are any is up to where the threads run: with both on one CPU the second one can't even begin before the
-/// first one is done. So a series without them is not measured, and new threads try again. Five in a row are no chance.
+/// first one is done.
 fn close_wait(o: &mut Out, dir: &str, what: &str) {
-    for series in 1.. {
-        let (n, hit, bad, why) = close_wait_series(dir, what);
-        if hit * 100 >= n || bad.iter().any(|b| b.0 != 0) || series == 5 {
-            return close_say(o, format!("{dir} closewait {what}"), n, hit, &bad);
-        }
-        println!("{dir} closewait {what} threads: not measured, {n} rounds, {hit} with the call running at the close ({why}); once more");
-    }
+    let (n, hit, bad, why) = close_wait_series(dir, what);
+    close_say(o, format!("{dir} closewait {what}"), n, hit, &bad);
+    if o.again { println!("  {why}"); }
 }
 
 fn close_wait_series(dir: &str, what: &str) -> (usize, usize, [(usize, &'static str); 3], String) {
@@ -953,7 +968,7 @@ fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
         std::thread::scope(|s| { for w in 0..2 { let work = &work; s.spawn(move || work(w)); } rounds(); });
     }
     let few = hit * 2 < rnd.i.min(N) as usize;
-    o.say(!few && lost == 0 && short == 0, &format!("{dir} setappend {what}"), how,
+    o.judge(few, lost == 0 && short == 0, &format!("{dir} setappend {what}"), how,
           format!("{} rounds, {hit} with the position held at the fcntl{}: {lost} with bytes lost or not appended, {short} short; up to {most} appends, {long_ones} rounds of more than 1 MiB, {cut} of them not whole in one read{first}", rnd.i, if few { " (TOO FEW)" } else { "" }));
     unsafe { close(fd); close(add); }
     let _ = std::fs::remove_file(&p);
@@ -1525,7 +1540,7 @@ const CASES: [&str; 53] = ["pipename", "sendwait", "lockwaits", "splicewait", "b
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    let mut o = Out { bad: 0 };
+    let mut o = Out { bad: 0, once: true, again: false };
     unsafe { alarm(600); }
     let (mode, rest) = match a.first().map(|s| s.as_str()) {
         Some(m @ ("-r" | "-d" | "-l" | "-t" | "-T" | "-L" | "-M" | "-b")) => (m, &a[1..]),
@@ -1575,14 +1590,14 @@ fn main() {
                     unsafe { close(fd); }
                     for c in CASES.iter().filter(|c| only.is_empty() || **c == only) {
                         match *c {
-                            "closerace" => if !procs { for wr in [false, true] { for plug in [true, false] { close_race(&mut o, d, wr, plug); } } },
+                            "closerace" => if !procs { for wr in [false, true] { for plug in [true, false] { repeated(&mut o, |o| close_race(o, d, wr, plug)); } } },
                             "dupclose" => if !procs {
-                                for how in ["dup", "dup2", "fork"] { for pipes in [false, true] { dup::dup_race(&mut o, d, how, pipes); } }
-                                for how in ["std", "procfd"] { dup::dup_race(&mut o, d, how, true); }
-                                dup::recv_race(&mut o, d);
-                                for listening in [false, true] { dup::sock_race(&mut o, listening); }
+                                for how in ["dup", "dup2", "fork"] { for pipes in [false, true] { repeated(&mut o, |o| dup::dup_race(o, d, how, pipes)); } }
+                                for how in ["std", "procfd"] { repeated(&mut o, |o| dup::dup_race(o, d, how, true)); }
+                                repeated(&mut o, |o| dup::recv_race(o, d));
+                                for listening in [false, true] { repeated(&mut o, |o| dup::sock_race(o, listening)); }
                             },
-                            "closechange" => if !procs { for w in ["ftruncate", "fallocate", "fchmod", "fchown", "futimens", "fsetxattr", "fremovexattr"] { dup::change_race(&mut o, d, w); } },
+                            "closechange" => if !procs { for w in ["ftruncate", "fallocate", "fchmod", "fchown", "futimens", "fsetxattr", "fremovexattr"] { repeated(&mut o, |o| dup::change_race(o, d, w)); } },
                             "bufgone" => if !procs { for wr in [false, true] { map::buffer_goes(&mut o, d, wr); } },
                             "mapswap" => if !procs { map::swaps(&mut o, d); },
                             "mapaccess" => if !procs { map::access(&mut o, d); },
@@ -1604,13 +1619,13 @@ fn main() {
                             "lockowner" => if !procs { lock::owner(&mut o, d); },
                             "locksignal" => if !procs { lock::signal(&mut o, d); },
                             "lockwait" => if !procs { lock::close_wait(&mut o, d); },
-                            "lockrace" => if !procs { for w in ["flock", "ofd", "posix", "fstat", "fgetxattr", "flistxattr"] { lock::close_race(&mut o, d, w); } },
-                            "splicewait" => if !procs { for w in ["out of", "into", "pipe to pipe", "tee"] { dup::splice_wait(&mut o, d, w); } },
+                            "lockrace" => if !procs { for w in ["flock", "ofd", "posix", "fstat", "fgetxattr", "flistxattr"] { repeated(&mut o, |o| lock::close_race(o, d, w)); } },
+                            "splicewait" => if !procs { for w in ["out of", "into", "pipe to pipe", "tee"] { repeated(&mut o, |o| dup::splice_wait(o, d, w)); } },
                             "pipefail" => if !procs { map::pipe_fail(&mut o); },
-                            "closevec" => if !procs { for w in ["writev", "readv", "pwritev", "preadv", "sendfile to", "sendfile from"] { close_vec(&mut o, d, w); } },
-                            "closewait" => if !procs { for w in ["write", "read", "writev", "readv", "sendfile to", "sendfile from"] { close_wait(&mut o, d, w); } },
-                            "moved" => if !procs { for (w, n) in [("write", 100), ("write", 100_000), ("writev", 100), ("writev", 20_000), ("pwritev2 dsync", 100), ("pwritev2 dsync", 20_000), ("read", 100)] { moved(&mut o, d, w, n); } },
-                            "setappend" => for w in ["write", "writev"] { set_append(&mut o, d, w, procs, how); },
+                            "closevec" => if !procs { for w in ["writev", "readv", "pwritev", "preadv", "sendfile to", "sendfile from"] { repeated(&mut o, |o| close_vec(o, d, w)); } },
+                            "closewait" => if !procs { for w in ["write", "read", "writev", "readv", "sendfile to", "sendfile from"] { repeated(&mut o, |o| close_wait(o, d, w)); } },
+                            "moved" => if !procs { for (w, n) in [("write", 100), ("write", 100_000), ("writev", 100), ("writev", 20_000), ("pwritev2 dsync", 100), ("pwritev2 dsync", 20_000), ("read", 100)] { repeated(&mut o, |o| moved(o, d, w, n)); } },
+                            "setappend" => for w in ["write", "writev"] { repeated(&mut o, |o| set_append(o, d, w, procs, how)); },
                             "killcopy" => if !procs { kill_copy(&mut o, d); },
                             "appendmix" => append_mix(&mut o, d, procs, how),
                             "appendrules" => if !procs { append_rules(&mut o, d); },

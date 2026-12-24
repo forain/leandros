@@ -242,6 +242,12 @@ pub fn sock_race(o: &mut Out, listening: bool) {
     let to = |fd: i32, f: unsafe extern "C" fn(i32, *const u8, u32) -> i32| unsafe { f(fd, addr.as_ptr(), addr.len() as u32) };
     let (t, fdn, ret) = (Turn::new(), AtomicU32::new(0), AtomicU64::new(0));
     let (mut hit, mut dead) = (0, 0);
+    // The close falls into the call however slow the machine is. (For a socket that is sent: into its sending and arriving.)
+    let ns = cost(|| {
+        if listening { unsafe { close(dup(sk[0])); } }
+        else { assert!(pass(sk[0], Some(sk[1])) == 0, "sendmsg: errno {}", errno()); unsafe { close(pass(sk[1], None)); } }
+        0
+    }).max(1500) + 1500;
     let mut rnd = Rounds::new(N);
     std::thread::scope(|s| {
         s.spawn(|| t.serve(N, || {
@@ -256,7 +262,7 @@ pub fn sock_race(o: &mut Out, listening: bool) {
             } else { assert!(unsafe { socketpair(1, 1, 0, p.as_mut_ptr()) } == 0, "socketpair: errno {}", errno()); }
             fdn.store(p[0] as u32, SeqCst);
             t.go.store(i, SeqCst);
-            stagger(i, 3000);
+            stagger(i, ns);
             let running = t.running(i);
             unsafe { close(p[0]); }
             t.wait(i);
@@ -465,7 +471,7 @@ pub fn splice_wait(o: &mut Out, dir: &str, what: &str) {
         t.finish();
     });
     let same = slurp(&pa).iter().all(|&c| c == b'a');
-    o.say(took == 0 && gave == 0 && odd == 0 && same && hit > 0, &format!("{dir} splicewait {what}"), "threads",
+    o.judge(hit == 0, took == 0 && gave == 0 && odd == 0 && same, &format!("{dir} splicewait {what}"), "threads",
           format!("{} rounds, {hit} waited: {took} took bytes of the new pipe, {gave} put some in, {odd} ended with another result{}", rnd.i, if same { "" } else { "; the file changed" }));
     unsafe { close(file); close(side[0]); close(side[1]); }
     let _ = std::fs::remove_file(&pa);
