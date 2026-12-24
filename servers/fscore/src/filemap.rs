@@ -981,38 +981,49 @@ impl Pass {
 
 /// Device errors in a row after which a pass stops.
 const TRY_ERRS: u32 = 3;
-/// Time after which a pass stops trying pages one by one, and that calls which fail may take before a caller gives up on the device.
+/// Time in calls that failed after which a pass stops, and a caller that need not finish gives up on the device.
 const TRY_NS: u64 = 1_000_000_000;
+/// Passes in a row that stopped without a page written after which a device counts as dead.
+const DEAD_PASSES: u32 = 3;
 
-/// The pages that one pass tried by themselves. A piece that fails is tried page by page, so that one bad page costs only itself;
-/// a device that is there but does not answer would make each of them wait for its timeout. So the pass ends after [`TRY_ERRS`]
-/// errors of the device in a row, or after [`TRY_NS`]: the pages it did not try stay dirty. At least one page was given up or
-/// written before that, so passes that follow each other come to an end. `whole`: no single tries after such an error, the piece is
-/// given up with one wait, and the pass goes on (for callers that must come to an end, see [`Retry`]).
-struct Tries { whole: bool, row: u32, took: u64, stop: bool }
+/// What becomes of a piece that fails with an error of the device. `Pages`: each page is tried alone. `Dead`: the piece is given up
+/// with one wait, until a call succeeds. `Last`: the same, whatever succeeds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fail { Pages, Dead, Last }
+
+/// The device errors of one pass. A piece that fails is tried page by page, so that one bad page costs only itself; a device that is
+/// there but does not answer would make each of them wait for its timeout. So the pass ends after [`TRY_ERRS`] errors of the device
+/// in a row, or after [`TRY_NS`] in calls that failed: the pages it did not try stay dirty. At least one page was given up before
+/// that, so passes that follow each other come to an end. A pass that is not in [`Fail::Pages`] does not stop (see [`Retry`]).
+struct Tries { mode: Fail, row: u32, took: u64, stop: bool, probed: bool }
 impl Tries {
-    /// After one call that took `ns`; `one`: it was a single try after its piece had failed.
-    fn after(&mut self, res: &R<()>, ns: u64, one: bool, r: &mut Pass) {
-        let bad = matches!(res, Err(e) if of_device(*e));
-        if bad { r.hung_ns += ns; self.row += 1; } else { self.row = 0; }
-        if bad || one { self.took += ns; }
-        self.stop = !self.whole && (self.row >= TRY_ERRS || self.took >= TRY_NS);
+    /// After one call that took `ns`.
+    fn after(&mut self, res: &R<()>, ns: u64, r: &mut Pass) {
+        if matches!(res, Err(e) if of_device(*e)) { r.hung_ns += ns; self.took += ns; self.row += 1; } else { self.row = 0; }
+        if res.is_ok() && self.mode == Fail::Dead { (self.mode, self.took) = (Fail::Pages, 0); }
+        self.stop = self.mode == Fail::Pages && (self.row >= TRY_ERRS || self.took >= TRY_NS);
     }
 }
 /// Not "no room for this page", which is answered at once and says nothing about the next page, nor "later".
 fn of_device(e: Errno) -> bool { !matches!(e, EAGAIN | ENOSPC | EDQUOT | EFBIG) }
 
-/// What a caller does after a pass that stopped: another one, until the failing calls took [`TRY_NS`] together; then `finish`:
-/// passes that give up a failed piece as a whole, which end after one wait per piece; else none, and the pages stay dirty.
-struct Retry { finish: bool, whole: bool, hung: u64, n: usize }
+/// What a caller does after a pass that stopped. With `finish` another one, page by page, as long as the device writes something in
+/// between: bad pages cost only themselves, however slow they are. After [`DEAD_PASSES`] without a page written, and [`TRY_NS`] in
+/// failed calls, the device is dead: one wait per piece. Without `finish`: until the failed calls took [`TRY_NS`] together, then the
+/// pages stay dirty. Each stopped pass gave up a page: more passes than there were dirty pages means that somebody dirties
+/// them all the time, and [`Fail::Last`] ends it.
+struct Retry { finish: bool, mode: Fail, hung: u64, idle: u32, n: usize, max: usize }
 impl Retry {
-    fn new(finish: bool) -> Self { Retry { finish, whole: false, hung: 0, n: 0 } }
-    fn again(&mut self, p: &Pass) -> bool {
-        self.hung += p.hung_ns;
+    fn new(finish: bool) -> Self { Retry { finish, mode: Fail::Pages, hung: 0, idle: 0, n: 0, max: 0 } }
+    fn again(&mut self, p: &Pass, dirty: impl FnOnce() -> usize) -> bool {
+        if self.n == 0 { self.max = if self.finish { dirty().max(MAX_PASSES) } else { MAX_PASSES }; }
         self.n += 1;
-        if self.hung < TRY_NS && self.n < MAX_PASSES { return true; }
-        self.whole = self.finish;
-        self.finish
+        if self.finish && p.written != 0 { (self.idle, self.hung) = (0, 0); } else { self.idle += 1; self.hung += p.hung_ns; }
+        let late = self.n >= self.max;
+        if !self.finish { return self.hung < TRY_NS && !late; }
+        let dead = self.idle >= DEAD_PASSES && self.hung >= TRY_NS || self.idle as usize >= MAX_PASSES;
+        self.mode = if late { Fail::Last } else if dead { Fail::Dead } else { Fail::Pages };
+        true
     }
 }
 
@@ -1025,9 +1036,9 @@ impl Retry {
 /// cannot keep it from the colder ones after them.
 ///
 /// Needs no memory: without any for the full batch it works in batches of [`WB_SMALL`].
-pub fn writeback_pass(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool) -> Pass { pass(fm, lo, hi, max, mapped, false, false) }
+pub fn writeback_pass(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool) -> Pass { pass(fm, lo, hi, max, mapped, false, Fail::Pages) }
 
-fn pass(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool, killable: bool, whole: bool) -> Pass {
+fn pass(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool, killable: bool, mode: Fail) -> Pass {
     if fm.policy != WritePolicy::Back || max == 0 { return Pass::default(); }
     // The common fsync: nothing, or a few pages, are dirty. Neither needs the 64-page heap buffers (two 2 KiB
     // allocations and their clearing for every call); the stack batch of WB_SMALL is the same code.
@@ -1039,10 +1050,10 @@ fn pass(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool, killable: bool, who
         if !wb_nomem() && hb.try_reserve_exact(WB_BATCH).is_ok() && hp.try_reserve_exact(WB_BATCH).is_ok() {
             hb.resize(WB_BATCH, WbPage::EMPTY);
             hp.resize(WB_BATCH, NO_PAGE);
-            return pass_in(fm, scan, max, killable, whole, &mut hb, &mut hp);
+            return pass_in(fm, scan, max, killable, mode, &mut hb, &mut hp);
         }
     }
-    pass_in(fm, scan, max, killable, whole, &mut [WbPage::EMPTY; WB_SMALL], &mut [NO_PAGE; WB_SMALL])
+    pass_in(fm, scan, max, killable, mode, &mut [WbPage::EMPTY; WB_SMALL], &mut [NO_PAGE; WB_SMALL])
 }
 
 const NO_PAGE: DirtyPage = DirtyPage { pgoff: 0, frame_va: 0, len: 0 };
@@ -1050,9 +1061,9 @@ const NO_PAGE: DirtyPage = DirtyPage { pgoff: 0, frame_va: 0, len: 0 };
 const _: () = assert!(WB_BATCH <= 64);
 
 /// [`writeback_pass`] with the caller's buffers (equally long, at most 64).
-fn pass_in(fm: &Fm, mut scan: WbScan, max: usize, killable: bool, whole: bool, buf: &mut [WbPage], pages: &mut [DirtyPage]) -> Pass {
+fn pass_in(fm: &Fm, mut scan: WbScan, max: usize, killable: bool, mode: Fail, buf: &mut [WbPage], pages: &mut [DirtyPage]) -> Pass {
     let mut r = Pass::default();
-    let mut t = Tries { whole, row: 0, took: 0, stop: false };
+    let mut t = Tries { mode, row: 0, took: 0, stop: false, probed: false };
     let cap = buf.len().min(max);
     // The file the position is in, once the pass has begun to write it.
     let mut cur = None;
@@ -1105,9 +1116,20 @@ fn write_batch(fm: &Fm, batch: &[WbPage], pages: &mut [DirtyPage], killable: boo
         // The error is of one of the pages, and the file system may not have tried those behind it: each one by itself, so that only
         // a page that cannot be written is given up. (Some are written twice. A server that does not answer is not asked 64 times,
         // nor a device: `Tries`.)
-        let each = np > 1 && matches!(&res, Err(e) if *e != EAGAIN && !(t.whole && of_device(*e))) && fm.aops.error_is_of_a_page();
+        let mut each = np > 1 && matches!(&res, Err(e) if *e != EAGAIN) && fm.aops.error_is_of_a_page();
+        if each && t.mode != Fail::Pages && matches!(&res, Err(e) if of_device(*e)) {
+            each = false;
+            // Dead, or did the last passes only meet bad pages side by side? One more page, from the other end of the piece, tells.
+            if t.mode == Fail::Dead && !t.probed {
+                t.probed = true;
+                let (t0, page) = (st.now_ns(), &pages[np - 1..np]);
+                let one = if killable { fm.aops.writepages_killable(ino, page, &|| st.fatal()) } else { fm.aops.writepages(ino, page) };
+                t.after(&one, st.now_ns().saturating_sub(t0), r);
+                each = t.mode == Fail::Pages;
+            }
+        }
         if each { if matches!(&res, Err(e) if of_device(*e)) { r.hung_ns += st.now_ns().saturating_sub(t0); } }
-        else if np != 0 && !t.stop { t.after(&res, st.now_ns().saturating_sub(t0), false, r); }
+        else if np != 0 && !t.stop { t.after(&res, st.now_ns().saturating_sub(t0), r); }
         let mut n = 0usize;
         for (k, d) in batch[i..j].iter().enumerate() {
             if live & (1 << k) == 0 { st.writeback_done(d, true); continue; }
@@ -1120,7 +1142,7 @@ fn write_batch(fm: &Fm, batch: &[WbPage], pages: &mut [DirtyPage], killable: boo
                     page[0].len = left.min(PAGE) as u32; // or cut in the middle
                     let t0 = st.now_ns();
                     let one = if killable { fm.aops.writepages_killable(ino, page, &|| st.fatal()) } else { fm.aops.writepages(ino, page) };
-                    t.after(&one, st.now_ns().saturating_sub(t0), true, r);
+                    t.after(&one, st.now_ns().saturating_sub(t0), r);
                     one
                 }
             };
@@ -1153,10 +1175,10 @@ pub fn writeback(fm: &Fm, lo: u64, hi: u64, max: usize, mapped: bool, finish: bo
     let (mut written, mut failed, mut idle, mut n) = (0usize, 0usize, 0u32, 0usize);
     let mut again = Retry::new(finish);
     while n < MAX_PASSES {
-        let p = pass(fm, lo, hi, max - (written + failed), mapped, false, again.whole);
+        let p = pass(fm, lo, hi, max - (written + failed), mapped, false, again.mode);
         written += p.written;
         failed += p.failed;
-        if p.stopped && written + failed < max { if again.again(&p) { continue; } break; }
+        if p.stopped && written + failed < max { if again.again(&p, || fm.store.dirty_in(lo, hi)) { continue; } break; }
         n += 1;
         idle = if p.written + p.failed == 0 { idle + 1 } else { 0 };
         if p.deferred == 0 || idle > 2 || written + failed >= max { break; }
@@ -1176,17 +1198,17 @@ pub fn writeback_all(fm: &Fm, lo: u64, hi: u64) -> bool { writeback_all_pass(fm,
 
 /// [`writeback_all`] with what became of the pages: `deferred` not 0: the filesystem kept deferring some; `err`: pages that could
 /// not be written; `killable`: a fatal signal of the caller ends it (`killed`). With a device that keeps failing ([`Tries`]) it
-/// ends soon and leaves pages dirty (`stopped`); with `finish` it does not: it tries all of them, a failed piece is one wait, and
-/// what cannot be written is given up. That is for whoever drops the pages next, or must not be stopped by them (umount).
+/// ends soon and leaves pages dirty (`stopped`); with `finish` it does not: it tries all of them and
+/// gives up what cannot be written, a failed piece with one wait once the device writes nothing at all. That is for whoever drops the pages next, or must not be stopped by them (umount).
 pub fn writeback_all_pass(fm: &Fm, lo: u64, hi: u64, killable: bool, finish: bool) -> Pass {
     let mut r = Pass::default();
     let (mut stuck, mut n) = (0u32, 0usize);
     let mut again = Retry::new(finish);
     while n < MAX_PASSES {
-        let p = pass(fm, lo, hi, usize::MAX, true, killable, again.whole);
+        let p = pass(fm, lo, hi, usize::MAX, true, killable, again.mode);
         r.add(&p);
         if p.deferred == 0 || p.killed { break; }
-        if p.stopped { if again.again(&p) { continue; } break; }
+        if p.stopped { if again.again(&p, || fm.store.dirty_in(lo, hi)) { continue; } break; }
         n += 1;
         stuck = if p.written + p.failed == 0 { stuck + 1 } else { 0 };
         if stuck >= 4 { break; }
