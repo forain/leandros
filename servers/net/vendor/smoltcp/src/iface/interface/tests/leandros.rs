@@ -402,3 +402,73 @@ fn test_tcp_dup_syn_prefers_connection_over_listener() {
 pub(super) fn deliver_to(iface: &mut Interface, sockets: &mut SocketSet, dport: u16, payload: &[u8]) {
     deliver(iface, sockets, PEER, 7, ME, dport, payload);
 }
+
+const ME6: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+const PEER6: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+
+/// An interface with ME6/64 and nothing in its neighbor cache.
+fn setup6<'a>() -> (Interface, SocketSet<'a>, crate::tests::TestingDevice) {
+    let (mut iface, sockets, device) = setup(Medium::Ethernet);
+    iface.update_ip_addrs(|v| {
+        v.clear();
+        v.push(IpCidr::new(ME6.into(), 64)).unwrap();
+    });
+    (iface, sockets, device)
+}
+
+fn know(iface: &mut Interface, a: Ipv6Address, now: Instant) {
+    let mac = HardwareAddress::Ethernet(EthernetAddress([2, 0, 0, 0, 0, a.0[15]]));
+    iface.inner.neighbor_cache.fill(a.into(), mac, now);
+}
+
+#[test]
+fn test_tcp_syn_sent_ends_on_icmpv6_error() {
+    let quoted = Ipv6Repr {
+        src_addr: ME6,
+        dst_addr: PEER6,
+        next_header: IpProtocol::Tcp,
+        payload_len: 1000,
+        hop_limit: 64,
+    };
+    type Make = for<'a> fn(Ipv6Repr, &'a [u8]) -> Icmpv6Repr<'a>;
+    let cases: [(Make, u8); 4] = [
+        (|header, data| Icmpv6Repr::DstUnreachable { reason: Icmpv6DstUnreachable::NoRoute, header, data }, 101),
+        (|header, data| Icmpv6Repr::DstUnreachable { reason: Icmpv6DstUnreachable::AddrUnreachable, header, data }, 113),
+        (|header, data| Icmpv6Repr::DstUnreachable { reason: Icmpv6DstUnreachable::PortUnreachable, header, data }, 111),
+        (|header, data| Icmpv6Repr::TimeExceeded { reason: Icmpv6TimeExceeded::HopLimitExceeded, header, data }, 113),
+    ];
+    for (make, errno) in cases {
+        let (mut iface, mut sockets, mut device) = setup6();
+        know(&mut iface, PEER6, Instant::ZERO);
+        let mut t = tcp_socket();
+        t.connect(iface.context(), (IpAddress::Ipv6(PEER6), 80), 49500).unwrap();
+        let h = sockets.add(t);
+        let _ = iface.socket_egress(&mut device, &mut sockets);
+        let (rx, _tx) = device.receive(Instant::ZERO).expect("a SYN");
+        let syn: std::vec::Vec<u8> = rx.consume(|f| f.to_vec());
+        let head = &syn[14 + 40..14 + 40 + 8];
+        let mut wrong = [0u8; 8];
+        wrong.copy_from_slice(head);
+        wrong[7] ^= 0x55;
+        for (data, state, error) in [(&wrong[..], tcp::State::SynSent, 0), (head, tcp::State::Closed, errno)] {
+            let repr = make(quoted, data);
+            let mut bytes = vec![0u8; repr.buffer_len()];
+            repr.emit(
+                &PEER6.into(),
+                &ME6.into(),
+                &mut Icmpv6Packet::new_unchecked(&mut bytes[..]),
+                &ChecksumCapabilities::default(),
+            );
+            let outer = IpRepr::Ipv6(Ipv6Repr {
+                src_addr: PEER6,
+                dst_addr: ME6,
+                next_header: IpProtocol::Icmpv6,
+                payload_len: bytes.len(),
+                hop_limit: 64,
+            });
+            let _ = iface.inner.process_icmpv6(&mut sockets, outer, &bytes);
+            let t = sockets.get::<tcp::Socket>(h);
+            assert_eq!((t.state(), t.error()), (state, error));
+        }
+    }
+}
