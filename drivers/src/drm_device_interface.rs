@@ -6037,14 +6037,20 @@ pub fn v3d_bo_hold(handle: u32, open_id: u32) -> i64 {
 }
 
 /// GPU virtual address range `(va, size)` of a v3d BO this open can reach, for the submit
-/// address checks. `None` for a handle that is unknown, unreachable, a dumb BO, or has no
-/// v3d mapping.
+/// address checks. An imported dumb buffer (a video decoder's CAPTURE buffer, a WSI image) has one
+/// from its first GET_BO_OFFSET or MMAP_BO on. `None` for a handle that is unknown, unreachable, or
+/// has no GPU address.
 pub fn v3d_bo_span(handle: u32, open_id: u32) -> Option<(u64, u64)> {
     let obj = {
         let blobs = BLOB_BUFFERS.lock();
         match blobs.get(&handle) {
             Some(h) if open_may_reach(open_id, h.owner) => h.obj,
-            _ => return None,
+            Some(_) => return None,
+            None => {
+                drop(blobs);
+                let b = dumb_lookup(handle, open_id)?;
+                return V3D_DUMB_VA.lock().get(&b.obj).copied();
+            }
         }
     };
     let objs = BLOB_OBJS.lock();
