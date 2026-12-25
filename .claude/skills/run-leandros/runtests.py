@@ -769,6 +769,8 @@ REGRESS2 = [
                 "host:suitetest.py i915hotplug",
                 "host:suitetest.py x86exit",
                 "host:suitetest.py x86exit --cmdline x86.sysret=0",
+                "host:suitetest.py mountopt --cmdline vfs.mnttree=1",
+                "host:suitetest.py mnt --cmdline vfs.mnttree=1",
                 "host:suitetest.py wakelat",
                 "host:suitetest.py starve",
 ]
@@ -1246,6 +1248,8 @@ SUITES = {
     "mnt": ["/bin/mnttest", "/bin/mnttest reapkill", MNT_CHECK],
     # mount(8): fstab options, mount -a, /sbin/mount.<type>, exit codes; per-mount flags shown and in force. Faults with a card are SKIP (known fault).
     "mountopt": ["/bin/mountopt"],
+    # The same and the mount namespaces with a mount tree for init (off by default): covered mounts, propagation.
+    "mnttree": ["host:suitetest.py mountopt --cmdline vfs.mnttree=1", "host:suitetest.py mnt --cmdline vfs.mnttree=1"],
     # FUSE on fscore::serve (lane fuse1): hello daemon + the counting/hostile daemon.
     "fuse": ["/bin/fusetest"],
     "fuseoom": ["/bin/fusetest oom"],  # writes to a FUSE write-back mount while another process holds all memory (1G guest)
