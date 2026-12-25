@@ -643,9 +643,9 @@ fn accept_number(o: &mut Out) {
         let st = status(kid);
         sh[1].store(1, SeqCst);
         until(8000, || sh[2].load(SeqCst) != 0);
-        let (next, after) = (sh[0].load(SeqCst) - 1, sh[2].load(SeqCst) - 1);
-        o.say(st >= 0 && st < 253 && next == n + 1 && after == n, &format!("the number after an execve by a thread with another table, {name}"),
-              &format!("free before {n}, meanwhile {next}, afterwards {after}, status {st}"));
+        let (took, after) = (sh[0].load(SeqCst) - 1, sh[2].load(SeqCst) - 1);
+        o.say(st >= 0 && st < 253 && (took == n || took == n + 1) && after == took, &format!("the number after an execve by a thread with another table, {name}"),
+              &format!("free before {n}, the accept took {took}, afterwards {after}, status {st}"));
         drop(limit);
         shut(l);
     }
@@ -653,7 +653,7 @@ fn accept_number(o: &mut Out) {
     // The process that made the table ends while one that waits in it dies; a third one goes on with the table.
     let (l, _a) = sock(UNIX, STREAM);
     let n = free(l);
-    let (mut runs, mut kept, mut odd) = (0, 0, 0);
+    let (mut runs, mut kept, mut odd, mut how) = (0, 0, 0, String::new());
     let start = Instant::now();
     while runs < 400 && kept + odd < 5 && start.elapsed() < Duration::from_secs(10) {
         let sh = shared::<[AtomicI32; 3]>();
@@ -671,31 +671,38 @@ fn accept_number(o: &mut Out) {
         status(kid);
         sh[1].store(1, SeqCst);
         until(8000, || sh[2].load(SeqCst) != 0);
-        if sh[0].load(SeqCst) - 1 != n + 1 || sh[2].load(SeqCst) == 0 { odd += 1; } else if sh[2].load(SeqCst) - 1 != n { kept += 1; }
+        let (took, after) = (sh[0].load(SeqCst) - 1, sh[2].load(SeqCst) - 1);
+        if (took != n && took != n + 1) || after == -1 {
+            odd += 1;
+            how = format!(", the last: free before {n}, the accept took {took}, afterwards {after}");
+        } else if after != took { kept += 1; }
         unmap(sh);
         runs += 1;
     }
     o.say(kept + odd == 0, "the number after a kill while the owner of the table ends",
-          &format!("{runs} rounds, {kept} times it stayed taken, {odd} times something else went wrong"));
+          &format!("{runs} rounds, {kept} times it stayed taken, {odd} times something else went wrong{how}"));
     shut(l);
 }
 
 /// Wait for `f`, at most `max` ms. No allocation: also for a child made by the bare clone.
-fn until(max: u32, f: impl Fn() -> bool) -> bool {
+fn until(max: u32, mut f: impl FnMut() -> bool) -> bool {
     for _ in 0..max * 5 { if f() { return true; } std::thread::sleep(Duration::from_micros(200)); }
     f()
 }
 
-/// A process that shares the caller's descriptor table. The lowest free number, plus 1, goes to `sh[0]` once it is not `n`; when
-/// `sh[1]` is set, to `sh[2]` once it is `n` again, or after 2 s.
+/// A process that shares the caller's descriptor table, in which an accept is about to take a number: `n`, or `n` + 1 if this
+/// process has `n` for a moment, to see whether it is free, just then (on Linux too). The number that it took, plus 1, goes to
+/// `sh[0]`, or -1 if it took none in 4 s; when `sh[1]` is set, the lowest free number from that one on, plus 1, goes to `sh[2]`
+/// once the taken one is free again, or after 2 s.
 fn watcher(l: i32, n: i32, sh: &'static [AtomicI32; 3]) {
     if unsafe { syscall(SYS_CLONE, 0x400i64 | 17, 0i64, 0i64, 0i64, 0i64) } != 0 { return; }
-    let free = || { let d = unsafe { dup(l) }; if d >= 0 { unsafe { close(d); } } d };
-    until(4000, || free() == n + 1);
-    sh[0].store(free() + 1, SeqCst);
+    let free = |from: i32| { let d = unsafe { fcntl(l, 0, from) }; if d >= 0 { unsafe { close(d); } } d }; // F_DUPFD
+    let mut taken = -2;
+    until(4000, || { taken = if free(n) != n { n } else if free(n + 1) != n + 1 { n + 1 } else { -2 }; taken != -2 });
+    sh[0].store(taken + 1, SeqCst);
     until(6000, || sh[1].load(SeqCst) != 0);
-    until(2000, || free() == n);
-    sh[2].store(free() + 1, SeqCst);
+    until(2000, || free(taken) == taken);
+    sh[2].store(free(taken) + 1, SeqCst);
     unsafe { _exit(0) }
 }
 
