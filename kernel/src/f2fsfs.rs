@@ -31,7 +31,4 @@ mod none {
     pub fn dev_detached(_dev: usize) -> bool { false }
     /// msync of a mapping whose file has no write-back through its mount: nothing to write.
     pub fn pcache_msync(_key: u64, _sync: bool) -> isize { 0 }
-    /// Firmware files are read from the f2fs root, and there is none (`firmware::root_port`).
-    pub fn pread_by_port(_port: u32, _id: u64, _dst: *mut u8, _len: usize, _pos: u64) -> isize { -19 }
-    pub fn close_by_port(_port: u32, _id: u64) {}
 }
