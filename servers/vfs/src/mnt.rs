@@ -890,7 +890,23 @@ pub fn open_tree_clone(ns: NsId, src: &[u8], rec: bool, anon: NsId, anon_owner: 
 /// Is the tmpfs mount `t[i]` one that is always nosuid: by its mount point ([`crate::tmpfs_always_nosuid`]), or as (part of) a
 /// built-in root?
 fn stays_nosuid(t: &[Mnt], i: usize) -> bool {
-    t[i].fstype == "tmpfs" && (crate::in_tmpfs_root(&t[i].root) || crate::tmpfs_always_nosuid(&ns_mountpoint(t, i)))
+    t[i].fstype == "tmpfs" && (crate::in_tmpfs_root(&t[i].root) || short_mountpoint(t, i, &mut [0; 272]).is_some_and(crate::tmpfs_always_nosuid))
+}
+/// [`ns_mountpoint`] without memory of its own, for use under the lock of the mount table, where an allocation cannot wait for memory.
+/// None when it does not fit in `buf`. (Room for `/run/user/` and a name of 255 bytes.)
+fn short_mountpoint<'a>(t: &[Mnt], mut i: usize, buf: &'a mut [u8]) -> Option<&'a [u8]> {
+    let mut at = buf.len();
+    for _ in 0..256 {
+        let m = &t[i];
+        if m.parent == 0 { break; }
+        if &*m.mp != b"/" {
+            at = at.checked_sub(m.mp.len())?;
+            buf[at..at + m.mp.len()].copy_from_slice(&m.mp);
+        }
+        match t.iter().position(|x| x.id == m.parent) { Some(p) => i = p, None => break }
+    }
+    if at == buf.len() { at -= 1; buf[at] = b'/'; }
+    Some(&buf[at..])
 }
 /// After mounts of `t` were made or moved: those that are always nosuid are.
 fn set_always_nosuid(t: &mut [Mnt]) {
