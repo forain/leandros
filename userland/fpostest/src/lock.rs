@@ -414,6 +414,71 @@ pub fn posix_close(o: &mut Out, dir: &str) {
     for x in [&p, &q, &h] { let _ = std::fs::remove_file(x); }
 }
 
+/// Several writers and a reader with the lock protocol of SQLite's rollback journal: PENDING, RESERVED and SHARED ranges at
+/// 1 GiB, shared -> reserved -> pending -> exclusive, never waiting in the kernel. The file holds a counter twice, with a
+/// pause between the two stores.
+pub fn database(o: &mut Out, dir: &str) {
+    const PENDING: i64 = 0x4000_0000;
+    const RESERVED: i64 = PENDING + 1;
+    const SHARED: i64 = PENDING + 2;
+    const SIZE: i64 = 510;
+    const WRITERS: u64 = 4;
+    const EACH: u64 = 100;
+    let p = format!("{dir}/fpos-db");
+    std::fs::write(&p, [0u8; 16]).unwrap();
+    // 0 or an errno that is no conflict; `busy`: another one has it.
+    fn lock(fd: i32, ty: i16, at: i64, len: i64) -> Result<bool, i32> {
+        match -set(fd, ty, 0, at, len) { 0 => Ok(true), EAGAIN | 13 => Ok(false), e => Err(e) }
+    }
+    fn shared(fd: i32) -> Result<bool, i32> {
+        if !lock(fd, F_RDLCK, PENDING, 1)? { return Ok(false); }
+        let r = lock(fd, F_RDLCK, SHARED, SIZE);
+        lock(fd, F_UNLCK, PENDING, 1)?;
+        r
+    }
+    let pause = || std::thread::sleep(std::time::Duration::from_micros(200));
+    let both = |fd: i32| -> Option<u64> {
+        let mut b = [[0u8; 8]; 2];
+        for (i, b) in b.iter_mut().enumerate() { if unsafe { pread(fd, b.as_mut_ptr(), 8, i as i64 * 8) } != 8 { return None; } pause(); }
+        (b[0] == b[1]).then_some(u64::from_le_bytes(b[0]))
+    };
+    // One transaction. Ok(false): busy, all locks are given back.
+    let change = |fd: i32| -> Result<bool, i32> {
+        if !shared(fd)? { return Ok(false); }
+        if !lock(fd, F_WRLCK, RESERVED, 1)? { lock(fd, F_UNLCK, 0, 0)?; return Ok(false); }
+        let Some(v) = both(fd) else { return Err(200) };
+        while !lock(fd, F_WRLCK, PENDING, 1)? { pause(); }
+        while !lock(fd, F_WRLCK, SHARED, SIZE)? { pause(); }
+        for i in 0..2 { if unsafe { pwrite(fd, (v + 1).to_le_bytes().as_ptr(), 8, i * 8) } != 8 { return Err(201); } pause(); }
+        lock(fd, F_UNLCK, 0, 0)
+    };
+    let kids: Vec<i32> = (0..WRITERS + 1).map(|w| {
+        let k = unsafe { fork() };
+        if k != 0 { return k; }
+        unsafe { alarm(120); }
+        let fd = opn(&p, O_RDWR);
+        let mut done = 0;
+        let r = loop {
+            if done == EACH { break 0; }
+            let r = if w < WRITERS { change(fd) } else {
+                shared(fd).and_then(|got| {
+                    if got && both(fd).is_none() { return Err(202); }
+                    lock(fd, F_UNLCK, 0, 0).map(|_| got)
+                })
+            };
+            match r { Ok(true) => done += 1, Ok(false) => pause(), Err(e) => break e }
+        };
+        unsafe { _exit(r) }
+    }).collect();
+    let mut ends = Vec::new();
+    for k in kids { let mut st = 0; unsafe { waitpid(k, &mut st, 0); } ends.push(if st & 0x7f == 0 { st >> 8 } else { 1000 + st }); }
+    let b = slurp(&p);
+    let v = u64::from_le_bytes(b[..8].try_into().unwrap());
+    o.say(ends.iter().all(|&e| e == 0) && v == WRITERS * EACH, &format!("{dir} lockdb"), "procs",
+          format!("counter {v} of {}, results {ends:?} (0 right, 200 and 202: a half change was seen, 201: write failed, else errno or signal)", WRITERS * EACH));
+    let _ = std::fs::remove_file(&p);
+}
+
 /// flock on what is no regular file: a directory, pipes, sockets, devices, terminals.
 pub fn any(o: &mut Out, dir: &str) {
     extern "C" { fn eventfd(v: u32, flags: i32) -> i32; fn epoll_create1(flags: i32) -> i32; }

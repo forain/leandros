@@ -65,6 +65,9 @@
 //!                    file that was opened later
 //!   splicewait       splice and tee wait on a pipe whose ends are closed meanwhile: the call ends, and a pipe made right
 //!                    after that is not touched
+//!   splicekill       processes killed while they wait in splice leave no buffer behind in the kernel; splice and tee into a
+//!                    FIFO opened O_RDWR
+//!   lockdb           processes change a counter in a file under the locks SQLite takes: no change is lost, no reader sees half
 //!   lockwaits        a thread waits in fcntl(F_SETLKW), F_OFD_SETLKW or flock: a signal ends the wait (EINTR, or it goes on with
 //!                    SA_RESTART), so does SIGKILL; when the descriptor is closed meanwhile, no lock stays behind
 //!   sendwait         sendfile to a terminal, a pipe and a stream socket that take no more: it waits, or says how much went and
@@ -1536,7 +1539,7 @@ fn bench(dir: &str) {
     println!("{line}");
 }
 
-const CASES: [&str; 53] = ["pipename", "sendwait", "lockwaits", "splicewait", "bufgone", "openmode", "appendmix", "appendrules", "lockrace", "sealexec", "flockany", "lockowner", "locksignal", "lockwait", "lockrange", "lockclose", "kstore", "tidwords", "forkstall", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendpv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 55] = ["pipename", "sendwait", "lockwaits", "splicewait", "splicekill", "lockdb", "bufgone", "openmode", "appendmix", "appendrules", "lockrace", "sealexec", "flockany", "lockowner", "locksignal", "lockwait", "lockrange", "lockclose", "kstore", "tidwords", "forkstall", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendpv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -1621,6 +1624,8 @@ fn main() {
                             "lockwait" => if !procs { lock::close_wait(&mut o, d); },
                             "lockrace" => if !procs { for w in ["flock", "ofd", "posix", "fstat", "fgetxattr", "flistxattr"] { repeated(&mut o, |o| lock::close_race(o, d, w)); } },
                             "splicewait" => if !procs { for w in ["out of", "into", "pipe to pipe", "tee"] { repeated(&mut o, |o| dup::splice_wait(o, d, w)); } },
+                            "splicekill" => if !procs { sendf::splice_kill(&mut o, d); sendf::splice_fifo(&mut o, d); },
+                            "lockdb" => if !procs { lock::database(&mut o, d); },
                             "pipefail" => if !procs { map::pipe_fail(&mut o); },
                             "closevec" => if !procs { for w in ["writev", "readv", "pwritev", "preadv", "sendfile to", "sendfile from"] { repeated(&mut o, |o| close_vec(o, d, w)); } },
                             "closewait" => if !procs { for w in ["write", "read", "writev", "readv", "sendfile to", "sendfile from"] { repeated(&mut o, |o| close_wait(o, d, w)); } },

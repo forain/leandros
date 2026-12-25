@@ -268,3 +268,105 @@ fn refused(o: &mut Out, dir: &str, p: &str) {
     o.say(take(r, 11) == b"in the pipe", &format!("{dir} sendrefused"), "pipe", "keeps what it had".into());
     for fd in [src, w, r, s, m] { unsafe { close(fd); } }
 }
+
+/// Live kernel heap objects of the size of splice's buffer (16 KiB).
+fn buffers() -> Option<i64> {
+    let s = std::fs::read_to_string("/proc/kmemstat").ok()?;
+    let mut sum = 0;
+    for l in s.lines().filter_map(|l| l.strip_prefix("heap ")) {
+        let mut f = l.split(' ').filter_map(|x| x.parse::<i64>().ok());
+        if let (Some(size), Some(n)) = (f.next(), f.next()) { if (16384..=20480).contains(&size) { sum += n; } }
+    }
+    Some(sum)
+}
+
+/// Processes killed while they sleep in splice, on the pipe and on a socket at the other end. The buffer of each must be
+/// free again, also with `sched.killunwind=0`, so that is set for the test where the kernel has it.
+pub fn splice_kill(o: &mut Out, dir: &str) {
+    const N: usize = 24;
+    const CTL: &str = "/proc/leandros_killunwind";
+    let Some(_) = buffers() else { o.say(true, &format!("{dir} splicekill"), "procs", "no /proc/kmemstat here".into()); return };
+    let on = std::fs::read_to_string(CTL).map_or(false, |s| s.contains("mode on"));
+    if on { let _ = std::fs::write(CTL, "off"); }
+    let p = format!("{dir}/fpos-splice");
+    std::fs::write(&p, vec![b's'; 65536]).unwrap();
+    let null = std::ptr::null_mut;
+    for what in ["out of an empty pipe", "into a full pipe", "from a socket", "to a full socket"] {
+        let round = || -> bool {
+            let mut asleep = true;
+            let file = opn(&p, O_RDWR);
+            let (pw, pr) = ends("pipe");
+            let (sa, sb) = ends("socket");
+            unsafe {
+                if what == "into a full pipe" { fcntl(pw, F_SETFL, O_NONBLOCK); while write(pw, [0u8; 4096].as_ptr(), 4096) > 0 {} fcntl(pw, F_SETFL, 0); }
+                if what == "to a full socket" { fcntl(sa, F_SETFL, O_NONBLOCK); while write(sa, [0u8; 4096].as_ptr(), 4096) > 0 {} while write(sa, [0u8; 1].as_ptr(), 1) > 0 {} fcntl(sa, F_SETFL, 0); write(pw, [0u8; 4096].as_ptr(), 4096); }
+            }
+            let kid = unsafe { fork() };
+            if kid == 0 {
+                unsafe {
+                    alarm(60);
+                    match what {
+                        "out of an empty pipe" => splice(pr, null(), file, null(), 65536, 0),
+                        "into a full pipe" => splice(file, null(), pw, null(), 65536, 0),
+                        "from a socket" => splice(sb, null(), pw, null(), 65536, 0),
+                        _ => splice(pr, null(), sa, null(), 65536, 0),
+                    };
+                    _exit(3)
+                }
+            }
+            // It sleeps, and the call is the splice: seen three times in a row.
+            let (mut seen, t) = (0, Instant::now());
+            while seen < 3 && t.elapsed() < Duration::from_secs(5) {
+                let s = std::fs::read_to_string(format!("/proc/{kid}/stat")).unwrap_or_default();
+                if s.rsplit(") ").next().map_or(false, |s| s.starts_with('S')) { seen += 1; } else { seen = 0; }
+                nap(3);
+            }
+            asleep &= seen == 3;
+            let mut st = 0;
+            unsafe { kill(kid, 9); waitpid(kid, &mut st, 0); for f in [file, pw, pr, sa, sb] { close(f); } }
+            asleep && st == 9
+        };
+        let mut ok = round(); // whatever is allocated once
+        nap(100);
+        let before = buffers().unwrap_or(0);
+        for _ in 0..N { ok &= round(); }
+        // Freed soon after the end of the process, not at once.
+        let t = Instant::now();
+        let mut left = buffers().unwrap_or(0) - before;
+        while left >= N as i64 / 3 && t.elapsed() < Duration::from_secs(3) { nap(50); left = buffers().unwrap_or(0) - before; }
+        o.say(ok && left < N as i64 / 3, &format!("{dir} splicekill {what}"), "procs",
+              format!("{N} killed{}, {left} more objects of 16 KiB in the kernel", if ok { "" } else { ", not all of them asleep in the call" }));
+    }
+    if on { let _ = std::fs::write(CTL, "on"); }
+    let _ = std::fs::remove_file(&p);
+}
+
+/// A FIFO opened O_RDWR takes a splice and a tee like a write end, and gives one like a read end.
+pub fn splice_fifo(o: &mut Out, dir: &str) {
+    extern "C" { fn tee(fd_in: i32, fd_out: i32, len: usize, flags: u32) -> isize; }
+    let (p, q) = (format!("{dir}/fpos-src2"), format!("{dir}/fpos-fifo"));
+    let what = format!("{dir} splicekill O_RDWR FIFO");
+    let _ = std::fs::remove_file(&q);
+    let c = std::ffi::CString::new(&q[..]).unwrap();
+    if unsafe { mkfifo(c.as_ptr(), 0o600) } != 0 { o.say(true, &what, "", format!("no FIFO here: errno {}", errno())); return; }
+    std::fs::write(&p, b"from the file").unwrap();
+    let null = std::ptr::null_mut;
+    let (file, fifo) = (opn(&p, O_RDWR), opn(&q, O_RDWR | O_NONBLOCK));
+    let (pw, pr) = ends("pipe");
+    let e = |r: isize| if r < 0 { -errno() as isize } else { r };
+    let r = unsafe { e(splice(file, null(), fifo, null(), 13, 0)) };
+    let b = if r == 13 { take(fifo, 13) } else { Vec::new() };
+    o.say(r == 13 && b == b"from the file", &what, "", format!("splice into it: {r}"));
+    unsafe { write(pw, b"pipe".as_ptr(), 4); }
+    let r = unsafe { e(tee(pr, fifo, 4, 0)) };
+    let b = if r == 4 { take(fifo, 4) } else { Vec::new() };
+    o.say(r == 4 && b == b"pipe", &what, "", format!("tee into it: {r}"));
+    let r = unsafe { e(splice(pr, null(), fifo, null(), 4, 0)) };
+    o.say(r == 4, &what, "", format!("splice from a pipe into it: {r}"));
+    let r = unsafe { e(splice(fifo, null(), pw, null(), 4, 0)) };
+    o.say(r == 4 && take(pr, 4) == b"pipe", &what, "", format!("splice out of it: {r}"));
+    let r = unsafe { e(splice(file, null(), pr, null(), 4, 0)) };
+    o.say(r == EBADF, &what, "", format!("splice into a read end: {r}"));
+    unsafe { for f in [file, fifo, pw, pr] { close(f); } }
+    let _ = (std::fs::remove_file(&p), std::fs::remove_file(&q));
+}
