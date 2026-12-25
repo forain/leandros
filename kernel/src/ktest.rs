@@ -1392,8 +1392,13 @@ fn t_sync() -> T {
         let known = waits.iter().any(|w| w.1 - w.0 >= wmax);
         let own = if wmax < 100_000_000 || !known { wmax } else { pauses::longest(&waits, pauses) };
         // For the report only: what else happened during the longest wait.
-        let during = match waits.iter().max_by_key(|w| w.1 - w.0).map(|w| pauses::meanwhile(*w, &LOOKS.lock())) {
-            Some(Some((took, cpus))) => format!("the others took it {} times during the longest wait, and the host kept cpu0-3 from running for {:?} us", took, cpus.map(|n| n / 1000)),
+        // The looks are due every millisecond: a long gap between two of them says that the observer did not run either.
+        let during = match waits.iter().max_by_key(|w| w.1 - w.0).map(|w| {
+            let l = LOOKS.lock();
+            let gap = l.windows(2).filter(|p| p[1].at > w.0 && p[0].at < w.1).map(|p| p[1].at - p[0].at).max().unwrap_or(0);
+            (pauses::meanwhile(*w, &l), l.iter().filter(|k| k.at > w.0 && k.at < w.1).count(), gap)
+        }) {
+            Some((Some((took, cpus)), looks, gap)) => format!("the others took it {} times during the longest wait, and the host kept cpu0-3 from running for {:?} us; the observer looked {} times in it, {} us apart at most", took, cpus.map(|n| n / 1000), looks, gap / 1000),
             _ => String::from("no wait of 10 ms was seen to its end"),
         };
         t.check(DONE2.load(Ordering::Acquire) == 4 && own < 100_000_000 && min * 10 >= mean && min > 0,
