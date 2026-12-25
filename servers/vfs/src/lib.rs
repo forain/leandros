@@ -4596,15 +4596,19 @@ pub fn proc_fdinfo_fds(vname: &[u8], tname: Option<&[u8]>, from: usize, out: &mu
         n
     }).unwrap_or(0)
 }
+/// The position of an open file of the VFS itself; 0 for what has none.
+fn entry_pos(e: &FdEntry) -> u64 { match e.kind { VnodeKind::TmpFile { ofd, .. } if ofd != 0 => tmp_pos_get(&e.kind) as u64, _ => desc_pos(e) as u64 } }
+/// That of a file on a mount, whose file system keeps it: no table lock may be held.
+fn mounted_pos(k: &VnodeKind) -> Option<u64> { match *k { VnodeKind::MountedFile { port, file_id } => fscore::serve::pos_of(port, file_id as u64), _ => None } }
 /// Text of `/proc/<vname>[/task/<tname>]/fdinfo/<fd>` for the token of [`proc_gated_open`]: position and flags at the time of the read.
 /// ENOENT when the descriptor is closed, or its process is gone or has executed another program since the open.
 pub fn proc_fdinfo_show(vname: &[u8], tname: Option<&[u8]>, fd: usize, tok: u64, out: &mut alloc::vec::Vec<u8>) -> Result<(), i32> {
-    let (kind, flags) = fdinfo_tbl(vname, tname, |t| match t.fds.get(fd) {
-        Some(e) => Some((Some(e.kind), e.flags)),
-        None => t.fds.implicit_console(fd).then_some((None, 2)),
+    let (kind, flags, pos) = fdinfo_tbl(vname, tname, |t| match t.fds.get(fd) {
+        Some(e) => Some((e.kind, e.flags, entry_pos(e))),
+        None => t.fds.implicit_console(fd).then_some((VnodeKind::None, 2, 0)),
     }).flatten().ok_or(-2)?;
     if !proc_token_live(tok) { return Err(-2); }
-    let pos = match kind { Some(VnodeKind::TmpFile { pos, .. } | VnodeKind::RamFile { pos, .. }) => pos as u64, _ => 0 };
+    let pos = mounted_pos(&kind).unwrap_or(pos);
     out.try_reserve(64).map_err(|_| -12)?; // the text is shorter: nothing below allocates
     let mut num = |lead: &[u8], mut v: u64, base: u64| {
         let mut d = [0u8; 22]; let mut k = d.len();
@@ -13622,13 +13626,9 @@ fn proc_fdinfo_file(path: &[u8], me: u32) -> Option<(u32, usize)> {
 fn gen_proc_fdinfo(path: &[u8], target: u32, fd: usize, still: &dyn Fn() -> bool) -> Result<VnodeKind, i32> {
     let kind = vfs_get_node_kind(target, fd);
     let flags = fd_flags(target, fd).unwrap_or(0);
+    let at = with_tbl(sched::tgid_of(target), |t| t.fds.get(fd).map(entry_pos)).flatten().unwrap_or(0);
     if !still() { return Err(PROC_STALE); }
-    let kind = kind.ok_or(-2)?;
-    let pos: u64 = match kind {
-        VnodeKind::TmpFile { pos, .. } => pos as u64,
-        VnodeKind::RamFile { pos, .. } => pos as u64,
-        _ => 0,
-    };
+    let pos = mounted_pos(&kind.ok_or(-2)?).unwrap_or(at);
     let mut buf = [0u8; TMP_BUF_SIZE];
     let mut p = write_lit(&mut buf, 0, b"pos:\t");
     p = write_u64(&mut buf, p, pos);

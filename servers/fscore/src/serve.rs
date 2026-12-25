@@ -3347,6 +3347,11 @@ pub fn with_direct<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
     let sv = find_if(port, |sv| sv.is_direct())?;
     Some(f(&sv))
 }
+/// The position of open file `fid` of the mount at `port`, from memory (`/proc/<pid>/fdinfo`).
+pub fn pos_of(port: u32, fid: u64) -> Option<u64> {
+    let g = SERVES.read();
+    g.get(port)?.file_info(fid).map(|f| f.3)
+}
 /// The mounts whose files report readiness through `Serve::poll_file` (sysfs, procfs); 0 = none. Every other mounted file
 /// stays "always ready" in the VFS poll probe, which only compares its port with these numbers.
 static POLL_PORTS: [core::sync::atomic::AtomicU32; 2] = [const { core::sync::atomic::AtomicU32::new(0) }; 2];
