@@ -237,6 +237,40 @@ fn a_port_without_a_mount() {
     assert_eq!((ask(VFS_OPEN), ask(VFS_CLOSE)), (fscore::serve::VFS_ESHUT as i64, -5));
 }
 
+/// The file system ends while an open is inside it, and answers EIO: the open is told to look its path up again.
+#[test]
+fn a_mount_that_ends_inside_an_open() {
+    const APPEND: u64 = 0o2000;
+    for (name, flags, direct) in [("/f", CREAT | APPEND, false), ("/new", CREAT | APPEND, false), ("/f", 0, false), ("/f", 0, true), ("/none", 0, true)] {
+        let fs = RamFs::new();
+        let t = T { sv: Serve::new(fs.clone(), "/"), h: H::default() };
+        let f = t.open("/f", CREAT);
+        assert_eq!(t.op(VFS_CLOSE, &[], &[f as u64]), 0);
+        t.sv.shrink_names();
+        let (sv, once, disk) = (t.sv.clone(), std::sync::atomic::AtomicBool::new(false), fs.clone());
+        *fs.probe.on_lookup.lock() = Some(Arc::new(move |_: &[u8]| {
+            if once.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
+            assert!(sv.shut_unless(|| false));
+            sv.shutdown();
+            disk.probe.ended.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let r = if direct { t.sv.open_direct(&t.h, name.as_bytes(), flags, 1).unwrap() } else { t.open(name, flags) };
+        *fs.probe.on_lookup.lock() = None; // (it holds the mount)
+        assert!(fs.probe.ended.load(std::sync::atomic::Ordering::SeqCst), "the open asked the file system");
+        assert_eq!((r, t.sv.open_files()), (fscore::serve::VFS_ESHUT as i64, 0), "{name} {flags:o} {direct}");
+    }
+}
+
+/// An error of a mount that goes on is the caller's, also while an unmount looks for users.
+#[test]
+fn an_error_of_a_live_mount_stays() {
+    let t = T::new();
+    assert_eq!(t.open("/none", 0), -2);
+    let mut r = 0;
+    assert!(t.sv.shut_unless(|| { r = t.open("/none", 0); false }));
+    assert_eq!((r, t.sv.open_direct(&t.h, b"/none", 0, 1)), (-2, Some(-2)));
+}
+
 /// An open while the mount is being ended: either the unmount sees the file, or the open is told to look the path up again.
 #[test]
 fn an_open_during_the_end_of_the_mount() {

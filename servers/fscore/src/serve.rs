@@ -403,6 +403,8 @@ const ENDING: u32 = 1;
 const GONE: u32 = 2;
 /// The mount ends and has left the path tree, or is about to (`Serve::shut_unless`): a new open is `VFS_ESHUT`.
 const SHUT: u32 = 3;
+/// `SHUT`, and the file system is being ended or has ended (`Serve::shutdown`): what it answers from now on means nothing.
+const DOWN: u32 = 4;
 const NPATHS: usize = 256;
 /// The class of an open file's path: its length and its last eight bytes.
 fn npath(p: &[u8]) -> usize {
@@ -454,7 +456,7 @@ impl Files {
             match self.0[s].insert(&mut f, &self.2) {
                 Ok(i) => return Ok(s << 16 | i),
                 Err(e) if e == EAGAIN => {
-                    match self.2.load(SeqCst) { GONE => { err = ENOENT; break; } SHUT => { err = Errno(-VFS_ESHUT); break; } _ => {} }
+                    match self.2.load(SeqCst) { GONE => { err = ENOENT; break; } SHUT | DOWN => { err = Errno(-VFS_ESHUT); break; } _ => {} }
                     if !moment() { err = Errno(4); break; }
                     continue;
                 }
@@ -495,6 +497,7 @@ impl Files {
     fn take_again(&self) { let _ = self.2.compare_exchange(ENDING, TAKES, SeqCst, SeqCst); }
     fn clear(&self) {
         let _ = self.2.compare_exchange(ENDING, GONE, SeqCst, SeqCst);
+        let _ = self.2.compare_exchange(SHUT, DOWN, SeqCst, SeqCst);
         for s in &self.0[..FSHARDS] {
             let mut g = s.0.lock_keyed(&FT);
             for f in g.iter().flatten() { self.1[npath(&f.path)].fetch_sub(1, SeqCst); }
@@ -2745,6 +2748,12 @@ impl Serve {
     /// See `direct_open`. Set once, before the mount is served.
     pub fn set_direct_open(&self, v: bool) { self.direct_open.store(v, Relaxed); crate::vfast::bump(); }
 
+    /// The answer `v` to an open that was on its way when the mount ended: an error is not about the file (the file system of a mount
+    /// that is gone says EIO to everything), so the path is looked up again.
+    fn open_answer(&self, v: i64) -> i64 {
+        if (-4095..0).contains(&v) && self.files.2.load(SeqCst) == DOWN { VFS_ESHUT as i64 } else { v }
+    }
+
     /// `open(2)` of `full` without the message round trip (`Serve::handle`'s prologue): the common case only. `None`
     /// means "take the message path" (create, O_TMPFILE, canon mounts, owner gate, symlinks, `..`, chroot): nothing
     /// observable happened. `Some(v)` is the value `handle(VFS_OPEN)` would put in the reply (fid, `-errno`, device/FIFO code).
@@ -2759,10 +2768,10 @@ impl Serve {
         let lc = LazyCred::new(host, pid);
         let node = match self.walk_fast(host, self.rl(full), flags & O_NOFOLLOW == 0, &lc, None)? {
             Ok(n) => n,
-            Err(Wr::E(e)) => return Some(e.neg()),
+            Err(Wr::E(e)) => return Some(self.open_answer(e.neg())),
             Err(Wr::Redirect) => return None,
         };
-        let v = self.open_finish_v(host, node, full, flags, &lc, false, &[]);
+        let v = self.open_answer(self.open_finish_v(host, node, full, flags, &lc, false, &[]));
         *dev = lc.node.get();
         // Generation mismatch (inode number reused since the lookup): nothing observable happened; the message path retries.
         if v == ESTALE.neg() { return None; }
@@ -2797,7 +2806,7 @@ impl Serve {
         let node = self.memo_get(host, rl, follow, lc.cred(), pid, &mut canon_path)?;
         // Another name than the caller's: the remembered walk followed a link.
         if host.links_checked() && canon_path.strip_prefix(b"/").unwrap_or(&canon_path) != rl.strip_prefix(b"/").unwrap_or(rl) { return None; }
-        let v = self.open_finish_v(host, node, full, flags, &lc, true, &canon_path);
+        let v = self.open_answer(self.open_finish_v(host, node, full, flags, &lc, true, &canon_path));
         if v == ESTALE.neg() { return None; }
         Some(v)
     }
@@ -2851,7 +2860,10 @@ impl Serve {
     }
 
     fn open(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Message {
-        self.open_x(host, msg, host.cstr(arg(msg, 0)), c, cx, 8)
+        let m = self.open_x(host, msg, host.cstr(arg(msg, 0)), c, cx, 8);
+        let v = arg(&m, 0) as i64;
+        let a = self.open_answer(v);
+        if a == v { m } else { reply(a) }
     }
 
     /// `open(2)` of `full`. `budget`: dangling-symlink hops / EEXIST retries still allowed.
