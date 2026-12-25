@@ -34,6 +34,10 @@ Signals 1–64 are tracked as bitmasks: a per-thread `signal_pending` and `signa
 - **AArch64**: from `exception_asm.s` on the EL0 paths only. The EL1 IRQ path deliberately skips it, since that path returns to interrupted kernel code.
 - **x86-64**: on the `syscall_entry` return path, and on every user-committable fault vector, each of which now goes through a full `UserFrame` path.
 
+The first return of a forked child or a new thread and the jump into an executed program run it too. The function goes on until nothing is due: every pending signal gets its frame before user code runs, and what the mask restored by a `sigsuspend` or `ppoll` lets through is taken in the same pass.
+
+A signal for a thread that runs in user mode on another CPU sends that CPU the reschedule IPI (`kick_user_mode`); a thread inside a system call, on its own CPU or with the signal blocked needs none. If the IPI is missed in the short window at the end of a system call, the tick delivers the signal.
+
 For each pending, unmasked signal:
 
 1. **Synchronous signals first.** `SIGILL`, `SIGTRAP`, `SIGBUS`, `SIGFPE`, `SIGSEGV` (`SYNCHRONOUS_MASK`) are dequeued ahead of anything else, as Linux's `dequeue_synchronous_signal` does — otherwise a handler for a queued `SIGCHLD` would return to the faulting instruction, re-fault, and only then see `SIGSEGV`.
@@ -168,6 +172,7 @@ Regression suites (see [../development/testing.md](../development/testing.md)):
 - `sigchldtest`, `waittest` — `SIGCHLD` payloads and wait-status encoding.
 - `jobtest` — job control on a pty: `^Z`/`SIGTSTP`, `SIGTTIN`, `SIGTTOU`, `TOSTOP`, orphaned groups.
 - `timertest` — `SIGALRM` delivery to `pause`/`sigsuspend`/`sigwaitinfo`, `SA_RESTART` on a blocked read, `si_value`, `SIGEV_THREAD_ID`.
+- `syscalltest` — `ret_*`: the time from `kill` to the handler of a computing thread, two signals at one return, the restored mask of `sigsuspend`.
 - `killmt` — `kill -9` of multithreaded processes.
 - `sigtest sigfast [N]` (the plain `sigtest` runs a subset) — reads `/proc/rqhold` around 200 000 raw `gettid` calls to check that the `signal.rs` `RUN_QUEUE` holds are really skipped (report-only for 50 000 `sched_yield` calls), and checks that no signal is lost when the hint is set from another CPU: a thread-directed post, a process-directed one parked on the leader, and an unblock that makes a remotely posted signal deliverable.
 
