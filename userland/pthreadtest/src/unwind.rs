@@ -11,8 +11,9 @@
 //! Then the wait status of processes that end in other ways, with threads that run in user mode, are stopped, or outlive the
 //! leader. Then kill -9 of a process that waits for its vfork child, which used to ignore it. This holds in either mode.
 //!
-//! Last, an execve that a SIGKILL beats while it waits for a thread inside its own `exit()` (held there by `exithold` of
-//! `/proc/leandros_asfree`): no descriptor of a thread that it had already removed stays open.
+//! Last, an execve that meets a thread inside its own `exit()` (held there by `exithold` of `/proc/leandros_asfree`): one
+//! that a SIGKILL beats meanwhile leaves no descriptor of a thread it had already removed, and one that takes over a leader
+//! lets that leader finish.
 
 use super::*;
 use super::killwait::{counter, lines, num, wait_ms};
@@ -333,7 +334,7 @@ unsafe fn test_vfork() -> bool {
     report(b"killunwind_vfork\0", t >= 0 && st == 9)
 }
 
-/// Words shared by a test and its processes: 1 = how far the process is.
+/// Words shared by a test and its processes: 0 = a TID word (`set_tid_address`), 1 = how far the process is.
 static mut SHARED: *mut u32 = core::ptr::null_mut();
 
 unsafe fn step(v: u32) { core::ptr::write_volatile(SHARED.add(1), v); }
@@ -349,11 +350,12 @@ unsafe fn new_shared() -> bool {
     let w = mmap(core::ptr::null_mut(), 4096, 3, 0x21, -1, 0) as *mut u32; // RW, SHARED|ANON
     if w as isize == -1 { return false; }
     SHARED = w;
+    core::ptr::write_volatile(w, 0x777);
     true
 }
 
-/// A thread of `pid` stays `us` inside its exit(): the first one that is not the leader.
-unsafe fn arm_hold(pid: i32, us: u32) -> bool {
+/// A thread of `pid` stays `us` inside its exit(): the first one that is not the leader, or the leader.
+unsafe fn arm_hold(pid: i32, us: u32, leader: bool) -> bool {
     let mut cmd = [0u8; 48];
     let mut p = 0;
     let mut put = |s: &[u8]| for &c in s { cmd[p] = c; p += 1; };
@@ -363,6 +365,7 @@ unsafe fn arm_hold(pid: i32, us: u32) -> bool {
     let k = dec(pid as u32, &mut b); put(&b[k..]);
     put(b" ");
     let k = dec(us, &mut b); put(&b[k..]);
+    if leader { put(b" l"); }
     let fd = open(b"/proc/leandros_asfree\0".as_ptr(), 1);
     if fd < 0 { return false; }
     let r = write(fd, cmd.as_ptr(), p);
@@ -410,7 +413,7 @@ unsafe fn test_exec_tables() -> bool {
         exec_self();
     }
     close(w);
-    ok &= wait_step(2) && arm_hold(child, 2_000_000);
+    ok &= wait_step(2) && arm_hold(child, 2_000_000, false);
     step(3);
     ok &= wait_step(5);
     usleep(300_000); // the execve waits for the thread in exit()
@@ -430,6 +433,42 @@ unsafe fn test_exec_tables() -> bool {
     report(b"killunwind_exec_tables\0", ok && t >= 0 && st == 9 && n == 1 && p.revents & 0x10 != 0)
 }
 
+extern "C" fn exec_after_leader(_arg: *mut c_void) -> *mut c_void {
+    unsafe {
+        if !wait_step(3) { exit(3); }
+        usleep(200_000); // the leader is inside exit() by now
+        exec_self();
+    }
+    core::ptr::null_mut()
+}
+
+/// A thread calls execve while the leader is inside its own `exit()`: the leader gets to its end first, and that clears its
+/// TID word, here in shared memory.
+unsafe fn test_exec_leader_exit() -> bool {
+    let was_on = mode_is_on();
+    let mut ok = set_mode(true) && new_shared();
+    let child = fork();
+    if child == 0 {
+        syscall(gknr::SET_TID_ADDRESS, SHARED as i64);
+        let mut t: pthread_t = core::ptr::null_mut();
+        if pthread_create(&mut t, core::ptr::null(), exec_after_leader, core::ptr::null_mut()) != 0 { exit(2); }
+        step(1);
+        if !wait_step(2) { exit(3); }
+        step(3);
+        syscall(nr::EXIT, 0i64);
+    }
+    ok &= wait_step(1) && arm_hold(child, 1_000_000, true);
+    step(2);
+    let mut st = -1;
+    let t = wait_ms(child, &mut st, 5_000);
+    if t < 0 { syscall(nr::KILL, child as i64, 9i64); waitpid(child, &mut st, 0); }
+    set_mode(was_on);
+    let word = core::ptr::read_volatile(SHARED);
+    ll_print(b"killunwind exec_leader_exit_status=", st as i64);
+    ll_print(b"killunwind exec_leader_exit_word=", word as i64);
+    report(b"killunwind_exec_leader_exit\0", ok && t >= 0 && st == EXEC_STATUS << 8 && word == 0)
+}
+
 pub unsafe fn test_killunwind() -> bool {
     let a = test_leak();
     let b = test_status();
@@ -437,7 +476,8 @@ pub unsafe fn test_killunwind() -> bool {
     let d = test_many();
     let e = test_exec_crash();
     let f = test_exec_tables();
-    a && b && c && d && e && f
+    let g = test_exec_leader_exit();
+    a && b && c && d && e && f && g
 }
 
 pub fn exec_status() -> i32 { EXEC_STATUS }

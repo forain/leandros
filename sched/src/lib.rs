@@ -11407,6 +11407,9 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
     // Lane loginhang: a leader inside kernel code holding (or queued for) a
     // sleeping lock is not taken over in place (see `GroupKillStep::Deferred`).
     if let Some(l) = rq.get(lidx) {
+        // Nor one in its own `exit()`, as in `kill_next_group_member`: it ends as a Zombie, with every step done. (`exiting` is
+        // set under this lock, so this holds below too.)
+        if l.exiting && l.state != TaskState::Zombie { return GroupKillStep::Deferred(l.pid); }
         if ksync::pinned(l) { return GroupKillStep::Deferred(l.pid); }
         // Nor one inside a system call that it is to leave by itself.
         if killunwind::must_unwind(l) { return GroupKillStep::Deferred(l.pid); }
