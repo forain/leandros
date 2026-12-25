@@ -63,16 +63,21 @@ test_cap() {
     [[ ! -e "$tmp/calls" ]] && ok "a refused cap launched nothing" || bad "a refused cap called aws: $(cat "$tmp/calls")"
     "${E[@]}" EC2_MAX_MINUTES=2 "$SCRIPT_DIR/ec2-ami.sh" run x86_64 >/dev/null 2>&1 && ok "run with a cap" || bad "run with a cap failed"
     local pid; pid="$(cat "$tmp/wd/i-stub1.pid" 2>/dev/null)"
-    [[ -n "$pid" ]] && grep -qF "ec2-watchdog.sh" "/proc/$pid/cmdline" 2>/dev/null && ok "a watchdog runs after the script ended" || bad "no watchdog after run"
+    running() { [[ "$(ps -ww -o command= -p "$1" 2>/dev/null)" == *ec2-watchdog.sh* ]]; }
+    [[ -n "$pid" ]] && running "$pid" && ok "a watchdog runs after the script ended" || bad "no watchdog after run"
     grep -q terminate-instances "$tmp/calls" && bad "the instance was ended before the cap" || ok "nothing is ended before the cap"
     local n=0; while ! grep -q "terminate-instances --instance-ids i-stub1" "$tmp/calls" && (( n++ < 60 )); do sleep 0.2; done
     grep -q "terminate-instances --instance-ids i-stub1" "$tmp/calls" && ok "the instance is ended at the cap" || bad "not ended at the cap: $(cat "$tmp/calls")"
     # teardown stops a watchdog that is still waiting
-    "${E[@]}" EC2_MAX_MINUTES=30 "$SCRIPT_DIR/ec2-ami.sh" run x86_64 >/dev/null 2>&1
-    pid="$(cat "$tmp/wd/i-stub1.pid" 2>/dev/null)"
-    "${E[@]}" EC2_INSTANCE_ID=i-stub1 "$SCRIPT_DIR/ec2-ami.sh" teardown x86_64 >/dev/null 2>&1
-    sleep 0.3
-    [[ -n "$pid" && ! -d "/proc/$pid" && ! -e "$tmp/wd/i-stub1.pid" ]] && ok "teardown ends the watchdog" || { bad "watchdog left after teardown (pid $pid)"; [[ -n "$pid" ]] && grep -qF ec2-watchdog.sh "/proc/$pid/cmdline" 2>/dev/null && kill -- "-$pid"; }
+    local how
+    for how in "" 1; do   # with setsid, and as where there is none
+        "${E[@]}" EC2_WATCHDOG_NO_SETSID="$how" EC2_MAX_MINUTES=30 "$SCRIPT_DIR/ec2-ami.sh" run x86_64 >/dev/null 2>&1
+        pid="$(cat "$tmp/wd/i-stub1.pid" 2>/dev/null)"
+        [[ -n "$pid" ]] && running "$pid" && ok "the watchdog waits (${how:+no }setsid)" || bad "no watchdog waits (${how:+no }setsid)"
+        "${E[@]}" EC2_INSTANCE_ID=i-stub1 "$SCRIPT_DIR/ec2-ami.sh" teardown x86_64 >/dev/null 2>&1
+        sleep 0.3
+        [[ -n "$pid" && ! -e "$tmp/wd/i-stub1.pid" ]] && ! running "$pid" && ok "teardown ends the watchdog (${how:+no }setsid)" || { bad "watchdog left after teardown (pid $pid)"; [[ -n "$pid" ]] && running "$pid" && kill -- "-$pid"; }
+    done
     rm -rf "$tmp"
 }
 

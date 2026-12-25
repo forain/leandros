@@ -5,11 +5,11 @@
 #   ec2-watchdog.sh run   <minutes> <region> <profile|-> <instance-id>...   in the foreground (what `start` runs)
 #   ec2-watchdog.sh stop  <instance-id>...                                  ends the watchdogs of these instances
 #
-# `start` puts a process of its own in a new session, so a killed or interrupted ec2-ami.sh / ec2-bench.sh does not take it
+# `start` puts a process of its own in a new session (where there is no setsid, as on macOS, in a process group of its own), so a killed or interrupted ec2-ami.sh / ec2-bench.sh does not take it
 # along. After the cap it calls `aws ec2 terminate-instances` (up to 6 times, 30 s apart, until one call succeeds). It does not
 # end an instance that was ended before: terminating twice is harmless. A watchdog dies with its machine or its login session
 # being shut down; that is why the instance of ec2-bench.sh also has `shutdown` in its user data where the OS reads it.
-# EC2_WATCHDOG_SECS_PER_MIN (60) and EC2_WATCHDOG_RETRY_SECS (30) are for the host test. State: EC2_WATCHDOG_DIR
+# EC2_WATCHDOG_SECS_PER_MIN (60), EC2_WATCHDOG_RETRY_SECS (30) and EC2_WATCHDOG_NO_SETSID are for the host test. State: EC2_WATCHDOG_DIR
 # (default ${XDG_RUNTIME_DIR:-/tmp}/leandros-ec2-watchdog), one pid file per instance.
 set -uo pipefail
 DIR="${EC2_WATCHDOG_DIR:-${XDG_RUNTIME_DIR:-/tmp}/leandros-ec2-watchdog}"
@@ -24,7 +24,9 @@ start|run)
     for i in "$@"; do [[ "$i" =~ ^i-[0-9a-zA-Z]+$ ]] || die "not an instance id: $i"; done
     if [[ "$cmd" == start ]]; then
         mkdir -p "$DIR" || die "cannot make $DIR"
-        setsid nohup "$self" run "$mins" "$region" "$profile" "$@" >>"$DIR/watchdog.log" 2>&1 </dev/null &
+        own=(setsid)
+        if [[ -n "${EC2_WATCHDOG_NO_SETSID:-}" ]] || ! command -v setsid >/dev/null; then own=(env); set -m; fi
+        "${own[@]}" nohup "$self" run "$mins" "$region" "$profile" "$@" >>"$DIR/watchdog.log" 2>&1 </dev/null &
         pid=$!
         for i in "$@"; do echo "$pid" > "$DIR/$i.pid"; done
         echo "$pid"
@@ -49,9 +51,9 @@ stop)
         f="$DIR/$i.pid"; [[ -f "$f" ]] || continue
         pid="$(<"$f")"
         # only a process that is this script, for this instance
-        if [[ "$pid" =~ ^[0-9]+$ ]] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF -- "ec2-watchdog.sh run" \
-           && tr '\0' ' ' < "/proc/$pid/cmdline" | grep -qF -- " $i"; then
-            kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null   # its own session: the sleep goes too
+        now=""; [[ "$pid" =~ ^[0-9]+$ ]] && now="$(ps -ww -o command= -p "$pid" 2>/dev/null)"
+        if [[ "$now" == *"ec2-watchdog.sh run "* && "$now " == *" $i "* ]]; then
+            kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null   # its own group: the sleep goes too
         fi
         rm -f "$f"
     done ;;
