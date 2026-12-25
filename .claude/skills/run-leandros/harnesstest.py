@@ -874,6 +874,37 @@ _quiet = (b"[LOCKDEP] on (log)\n[LOCKDEP-SELFTEST] lock order inverted: at a.rs:
           b"[LOCKDEP]   #0 class 0x10 (plain) acquired at c.rs:4\n[LOCKDEP]   bt: ffffffff80001234 ffffffff80005678\n")
 check("lockdep_findings_are_found_once", [runtests.lockdep_findings(x, _seen) for x in (_quiet, _line % 16 + _quiet, _line % 32)] ==
       [[], ["lock order inverted: (irqsafe) at a.rs:1 vs b.rs:2"], []])
+# A test that starts VMs of its own: what the checker printed on any of their boots fails it, when the run asked for lockdep.
+def _own_vms(body, asked=True, script="fakeownvmtest.py"):
+    """host_run of a made-up self-booting script. `body` runs in it with LOG (the console log of the VM) and note(), which is what
+    `driver.py start` and `stop` do between boots."""
+    with tempfile.TemporaryDirectory() as d:
+        _log, _note = os.path.join(d, "serial-full.log"), os.path.join(d, "lockdep.txt")
+        with open(os.path.join(d, script), "w") as f:
+            f.write("SELF_BOOTS = True\nimport os, sys\nsys.path.insert(0, %r)\nimport driver\n"
+                    "LOG = os.environ['FAKE_LOG']\ndriver.SERIAL_FULL_LOG = LOG\ndriver.LOCKDEP_NOTE = os.environ['FAKE_NOTE']\n"
+                    "def note(): driver.note_lockdep()\n%s\n" % (HERE, body))
+        with mock.patch.object(runtests, "HERE", d), mock.patch.object(runtests, "LOCKDEP_ASKED", asked), \
+                mock.patch.object(driver, "SERIAL_FULL_LOG", _log), mock.patch.object(driver, "LOCKDEP_NOTE", _note), \
+                mock.patch.dict(os.environ, {"FAKE_LOG": _log, "FAKE_NOTE": _note}):
+            return runtests.host_run("host:" + script, 60, None)
+_bad = "[  3.1] [LOCKDEP] lock order inverted: class 0x%x (irqsafe) at a.rs:1 vs b.rs:2\n"
+_one = f"open(LOG, 'w').write({_bad % 16!r}); note()"
+_two = (f"open(LOG, 'w').write({_bad % 16!r}); note()\nopen(LOG, 'w').write('[ 1.0] booted\\n'); note()\n"
+        f"open(LOG, 'w').write({_bad % 32!r}.replace('a.rs:1', 'c.rs:7')); note()")
+_r1, _r2, _r3, _r4 = _own_vms(_one), _own_vms(_one, asked=False), _own_vms("open(LOG, 'w').write('[ 1.0] booted\\n'); note()"), _own_vms(_two)
+check("a_finding_in_the_own_vm_of_a_test_fails_it", _r1["rc"] == 1 and "FAIL fakeownvmtest.py: the lock checker reported 1" in _r1["output"] and "a.rs:1 vs b.rs:2" in _r1["output"])
+check("no_finding_no_failure_and_no_ask_no_guard", (_r2["rc"], _r3["rc"]) == (0, 0) and "lock checker" not in _r2["output"] + _r3["output"])
+check("every_boot_of_the_test_is_looked_at", _r4["rc"] == 1 and "reported 2" in _r4["output"] and "c.rs:7" in _r4["output"])
+check("a_test_that_plants_faults_is_left_alone", _own_vms(_one, script="lockdeptest.py")["rc"] == 0)
+check("fpostest_gets_more_time_than_the_base_limit", runtests.guest_timeout("mkdir -p /tmp/fpos && /bin/fpostest /tmp/fpos", 300.0, 1.0) == 900.0
+      and runtests.guest_timeout("/bin/memtest", 300.0, 2.0) == 300.0 and runtests.guest_timeout("/bin/fpostest", 1000.0, 1.0) == 1000.0)
+# fatrotest: a kernel line in the middle of a checksum line does not break it.
+import fatrotest
+_sha = "0123456789abcdef" * 4
+_sp = _sha[:23] + "[   55.123456] fat: some kernel text\r\n" + _sha[23:] + "  ./a b.dat\r\n[   55.2] other\r\n" + _sha[::-1] + "  ./c\r\n"
+check("fatrotest_joins_a_line_a_kernel_line_cut_in_two",
+      fatrotest.console_text(_sp) == f"{_sha}  ./a b.dat\n{_sha[::-1]}  ./c\n" and fatrotest.console_text("x  [1.5]y\n") == "x  ")
 _sum = "lockdep {} classes 9 edges 3 overflow {} edge_full 0 stack_overflow 0 nonnested 0 reports 0\r\n"
 check("lockdep_off_and_full_tables_are_seen", [runtests.lockdep_state(x)[0] for x in (_sum.format("log", 0), _sum.format("off", 0), "")] == [True, False, False]
       and "tables full" in runtests.lockdep_state(_sum.format("log", 4))[1] and "tables full" not in runtests.lockdep_state(_sum.format("log", 0))[1])

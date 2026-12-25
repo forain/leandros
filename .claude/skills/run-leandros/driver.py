@@ -125,6 +125,49 @@ SERIAL_LOG   = f"/tmp/leandros{_TAG}-serial.log"
 SERIAL_FULL_LOG = f"/tmp/leandros{_TAG}-serial-full.log"
 QEMU_STDERR_LOG = f"/tmp/leandros{_TAG}-qemu-stderr.log"
 QEMU_TRACE_LOG = f"/tmp/leandros{_TAG}-qemu-trace.log"
+# What the lock checker (lockdep=1) printed on the console of the VMs a test started and stopped itself: only while
+# LEANDROS_LOCKDEP_GUARD is set (by runtests, to the time the test began), one text per line, read back by runtests after the test.
+LOCKDEP_NOTE = f"/tmp/leandros{_TAG}-lockdep.txt"
+LOCKDEP_FINDING = re.compile(rb"\[LOCKDEP\] (?!on \(|held at |strict:| )([^\r\n]+)")
+
+
+def lockdep_text(m):
+    """A finding without the address of its lock, which differs from boot to boot; the two places in the source do not."""
+    return re.sub(r"class 0x[0-9a-f]+ ", "", m[1].decode(errors="replace")).strip()
+
+
+def note_lockdep(since=None):
+    """Adds the findings of the console log of the VM that ran last to LOCKDEP_NOTE, each once. `start` calls it before the log is
+    begun anew, `stop` after the VM ended: every boot of a test is seen. A log older than `since` (default: the value of
+    LEANDROS_LOCKDEP_GUARD; without one, nothing is done) is an earlier test's."""
+    since = since if since is not None else os.environ.get("LEANDROS_LOCKDEP_GUARD")
+    if since is None:
+        return
+    try:
+        if os.path.getmtime(SERIAL_FULL_LOG) < float(since):
+            return
+        with open(LOCKDEP_NOTE, encoding="utf-8", errors="replace") as f:
+            seen = set(f.read().splitlines())
+    except FileNotFoundError:
+        seen = set()
+        if not os.path.exists(SERIAL_FULL_LOG):
+            return
+    except (OSError, ValueError):
+        return
+    new = []
+    with open(SERIAL_FULL_LOG, "rb") as f:
+        for line in f:
+            if b"[LOCKDEP]" in line:
+                for m in LOCKDEP_FINDING.finditer(line):
+                    t = lockdep_text(m)
+                    if t not in seen:
+                        seen.add(t)
+                        new.append(t)
+    if new:
+        with open(LOCKDEP_NOTE, "a", encoding="utf-8") as f:
+            f.write("".join(t + "\n" for t in new))
+
+
 START_ERROR = f"/tmp/leandros{_TAG}-start-error.log"   # why the last `start` failed, for the caller's second try
 SHARED_VM_NOTE = "LEANDROS_SHARED_VM_NOTE"   # set by runtests for a test that must not start a VM (see cmd_start)
 
@@ -1670,6 +1713,7 @@ def _emit(data: bytes):
 
 
 def cmd_start(arch="aarch64", mode="uefi", venus=False, virgl=False):
+    note_lockdep()   # the log of the boot before this one is begun anew below
     note = os.environ.get(SHARED_VM_NOTE)
     if note:
         with open(note, "w") as f:
@@ -2861,6 +2905,7 @@ def cmd_stop():
         except FileNotFoundError:
             pass
     _cleanup_socks()
+    note_lockdep()
     if not told:
         raise RuntimeError(_own_end(pid) + ", before it was told to quit")
     print("QEMU stopped.")
