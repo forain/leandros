@@ -2216,7 +2216,7 @@ impl FileRef {
         if !self.held { return None; }
         let k = KeptFile { e: self.e.take()?, desc: self.desc, pin: self.pin.take(), given: false };
         self.held = false;
-        sched::ksync::must_finish_end();
+        sched::ksync::must_finish_alone_end();
         Some(k)
     }
     /// The open file description, 0 without one.
@@ -2225,7 +2225,7 @@ impl FileRef {
 impl KeptFile {
     fn give(&mut self) -> FileRef {
         self.given = true;
-        sched::ksync::must_finish_begin();
+        sched::ksync::must_finish_alone_begin();
         FileRef { e: Some(self.e), held: true, desc: self.desc, pin: self.pin.take() }
     }
     /// For the call that does the work.
