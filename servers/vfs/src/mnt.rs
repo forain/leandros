@@ -137,6 +137,7 @@ impl Table {
 /// Counts the changes to the trees of the mount namespaces.
 pub fn trees_gen() -> u64 { NS.gen() }
 pub mod moves;
+pub mod prop;
 
 /// Lock the trees with room for `n` more mounts in the one of `ns`: ENOSPC at its limit, ENOMEM when the room cannot be had. The memory
 /// is taken without the lock. EBUSY: see [`moves::outdated`].
@@ -674,7 +675,8 @@ fn copy_once(src: NsId, dst: NsId, dst_owner: NsId, owner_changed: bool, first: 
         }
     }
     let mut g = NS.edit();
-    if moves::gen(src) != gen {
+    // (Or when something was mounted on a shared mount, which the copy has to get, too.)
+    if moves::gen(src) != gen || (src != 0 && prop::on() && g.get(&src).is_some_and(|s| s.seq != seq)) {
         drop(g);
         for m in mnts.iter() { sb_put(m.sb); }
         return Ok(false);
@@ -729,10 +731,11 @@ fn attach_point(t: &[Mnt], dst: &[u8]) -> Result<(u32, Box<[u8]>), i32> {
 const CARRIED: [&[u8]; 5] = [b"/dev", b"/proc", b"/sys", b"/run", b"/tmp"];
 /// The mounts of [`CARRIED`] on the mount `from` are on `to` from now on: their indices.
 fn carry(t: &mut [Mnt], from: u32, to: u32) -> Vec<usize> {
-    let v: Vec<usize> = (0..t.len()).filter(|&i| t[i].parent == from && CARRIED.iter().any(|c| under(&t[i].mp, c))).collect();
+    let v: Vec<usize> = (0..t.len()).filter(|&i| t[i].parent == from && carried(&t[i])).collect();
     for &i in &v { t[i].parent = to; }
     v
 }
+fn carried(m: &Mnt) -> bool { CARRIED.iter().any(|c| under(&m.mp, c)) }
 /// `/` of the first tree takes only the file system of a disk or a server.
 fn root_refuses(ns: NsId, dst: &[u8]) -> bool { ns != 0 && ns == sched::ns::first_mntns() && dst == b"/" }
 /// Does a walk to `path` that used `off` bytes of it end at a mount point? (`/` is that of the topmost root.)
@@ -748,6 +751,7 @@ fn new_mounts(n: usize) -> Result<(Vec<Mnt>, u32), i32> { let v = grown(n)?; let
 pub fn bind(ns: NsId, src: &[u8], dst: &[u8], rec: bool) -> Result<u32, i32> {
     if root_refuses(ns, dst) { return Err(-16); }
     let (mut add, mut n, mut base) = (Vec::new(), 1, 0);
+    let mut room = prop::Room::new();
     loop {
         let mut g = lock_tree(ns, n)?;
         let t = &mut g.get_mut(&ns).ok_or(-22)?.mnts;
@@ -758,6 +762,8 @@ pub fn bind(ns: NsId, src: &[u8], dst: &[u8], rec: bool) -> Result<u32, i32> {
         let (pid, mp) = attach_point(t, dst)?;
         add[0].parent = pid;
         add[0].mp = mp;
+        if prop::on() && !prop::attach(&mut g, ns, &mut add, 0, n, &mut room)? { drop(g); room.grow()?; continue; }
+        let t = &mut g.get_mut(&ns).ok_or(-22)?.mnts;
         for m in add.iter() { sb_get(m.sb); }
         t.append(&mut add);
         set_always_nosuid(t);
@@ -947,36 +953,43 @@ fn may_clear(t: &[Mnt], i: usize, clr: u8) -> u8 { if clr & MNT_NOSUID != 0 && s
 /// tree is consumed (a second attach is EINVAL).
 pub fn move_attach(ns: NsId, anon: NsId, dst: &[u8]) -> Result<(), i32> {
     if root_refuses(ns, dst) { return Err(-16); }
-    let mut g = loop {
-        let n = mount_count(anon);
-        if n == 0 { return Err(-22); }
-        let g = lock_tree(ns, n)?;
-        if g.get(&anon).map_or(0, |a| a.mnts.len()) <= n { break g; }
-    };
-    let mut mnts = match g.get_mut(&anon) { Some(a) => core::mem::take(&mut a.mnts), None => return Err(-22) };
-    if mnts.is_empty() { return Err(-22); }
-    let mut top = 0;
-    let res = (|| -> Result<(), i32> {
-        let t = &mut g.get_mut(&ns).ok_or(-22)?.mnts;
-        let (pid, mp) = attach_point(t, dst)?;
-        let ri = mnts.iter().position(|m| m.parent == 0).ok_or(-22)?;
-        mnts[ri].parent = pid;
-        mnts[ri].mp = mp;
-        top = mnts[ri].id;
-        t.append(&mut mnts);
-        set_always_nosuid(t);
-        Ok(())
-    })();
-    if res.is_ok() {
-        moves::also(anon, ns);
-        let mut a = ATTACHED.lock();
-        if a.len() >= 64 { a.remove(0); }
-        a.push((anon, ns, top));
-    }
-    if res.is_err() {
+    let mut room = prop::Room::new();
+    loop {
+        let mut g = loop {
+            let n = mount_count(anon);
+            if n == 0 { return Err(-22); }
+            let g = lock_tree(ns, n)?;
+            if g.get(&anon).map_or(0, |a| a.mnts.len()) <= n { break g; }
+        };
+        let mut mnts = match g.get_mut(&anon) { Some(a) => core::mem::take(&mut a.mnts), None => return Err(-22) };
+        if mnts.is_empty() { return Err(-22); }
+        let mut top = 0;
+        let res = (|| -> Result<bool, i32> {
+            let (pid, mp) = attach_point(&g.get(&ns).ok_or(-22)?.mnts, dst)?;
+            let ri = mnts.iter().position(|m| m.parent == 0).ok_or(-22)?;
+            let was = core::mem::replace(&mut mnts[ri].mp, mp);
+            mnts[ri].parent = pid;
+            top = mnts[ri].id;
+            let n = mnts.len();
+            let r = if prop::on() { prop::attach(&mut g, ns, &mut mnts, ri, n, &mut room) } else { Ok(true) };
+            if r != Ok(true) { (mnts[ri].parent, mnts[ri].mp) = (0, was); return r; }
+            let t = &mut g.get_mut(&ns).ok_or(-22)?.mnts;
+            t.append(&mut mnts);
+            set_always_nosuid(t);
+            Ok(true)
+        })();
+        if res == Ok(true) {
+            moves::also(anon, ns);
+            let mut a = ATTACHED.lock();
+            if a.len() >= 64 { a.remove(0); }
+            a.push((anon, ns, top));
+            return Ok(());
+        }
         if let Some(a) = g.get_mut(&anon) { a.mnts = mnts; }
+        drop(g);
+        res?;
+        room.grow()?;
     }
-    res
 }
 
 /// move_mount() of an existing mount: re-parent the mount whose root is
@@ -984,11 +997,12 @@ pub fn move_attach(ns: NsId, anon: NsId, dst: &[u8]) -> Result<(), i32> {
 /// destination inside the moved subtree are refused.
 pub fn move_mnt(ns: NsId, src: &[u8], dst: &[u8]) -> Result<(), i32> {
     if root_refuses(ns, dst) { return Err(-16); }
+    if prop::on() { return prop::move_mnt(ns, src, dst); }
     let mut g = NS.edit();
     let t = &mut g.get_mut(&ns).ok_or(-22)?.mnts;
     let (si, soff) = walk_idx(t, src).ok_or(-2)?;
     if soff != src.len() && !(src == b"/" && soff == 0) { return Err(-22); }
-    if t[si].parent == 0 || t[si].over_root || t[si].locked & LOCK_MNT != 0 { return Err(-22); }
+    if t[si].parent == 0 || t[si].locked & LOCK_MNT != 0 { return Err(-22); }
     let sid = t[si].id;
     let (di, _) = walk_idx(t, dst).ok_or(-2)?;
     if di == si || descendants(t, sid).contains(&di) { return Err(-40); }
@@ -1056,6 +1070,7 @@ pub fn setattr_id(ns: NsId, id: u32, set: u8, clr: u8, prop: usize, rec: bool) -
         for &k in idx.iter() { t[k].flags = (t[k].flags & !may_clear(t, k, clr)) | set; }
         ns_mountpoint(t, i)
     };
+    if prop != 0 && prop::on() { return prop::set(ns, Err(id), prop & !MS_REC, rec); }
     if prop != 0 {
         let r = set_propagation(ns, &mp, prop | if rec { MS_REC } else { 0 });
         if r != 0 { return Err(r); }
@@ -1118,9 +1133,15 @@ pub fn add_mount(ns: NsId, dst: &[u8], root: &[u8], sb: SbId, fstype: &'static s
     m.device = boxed(device)?;
     m.over_root = root_refuses(ns, dst);
     if m.over_root && !sb_on_volume(sb) && !fstype.starts_with("fuse") { return Err(-16); }
-    let mut g = lock_tree(ns, 1)?;
+    let mut room = prop::Room::new();
+    let mut g = loop {
+        let mut g = lock_tree(ns, 1)?;
+        (m.parent, m.mp) = attach_point(&g.get(&ns).ok_or(-22)?.mnts, dst)?;
+        if !prop::on() || prop::attach(&mut g, ns, core::slice::from_mut(&mut m), 0, 1, &mut room)? { break g; }
+        drop(g);
+        room.grow()?;
+    };
     let t = &mut g.get_mut(&ns).ok_or(-22)?.mnts;
-    (m.parent, m.mp) = attach_point(t, dst)?;
     let (id, below) = (m.id, m.parent);
     sb_get(sb);
     if m.over_root { carry(t, below, id); }
@@ -1203,17 +1224,13 @@ pub fn umount(ns: NsId, target: &[u8], detach: bool, id: Option<u32>) -> Result<
         let m = &t[i];
         if m.parent == 0 { return Err(-22); }
         if m.locked & LOCK_MNT != 0 { return Err(-22); }
-        if id.is_some_and(|id| id != m.id) && at_mount(target, off) { return Err(UMOUNT_OTHER); }
-        let (mid, below, over) = (m.id, m.parent, m.over_root);
-        // What came along onto `/` goes back; not when this one stays.
-        let back = if over { carry(t, mid, below) } else { Vec::new() };
-        let kids = descendants(t, mid);
+        if id.is_some_and(|id| id != m.id) && off == target.len() { return Err(UMOUNT_OTHER); }
+        let kids = descendants(t, m.id);
+        if !kids.is_empty() && !detach { return Err(-16); }
         let mut gone: Vec<u32> = kids.iter().map(|&k| t[k].id).collect();
-        gone.push(mid);
+        gone.push(m.id);
         let sbs: Vec<SbId> = t.iter().filter(|x| gone.contains(&x.id)).map(|x| x.sb).collect();
-        let r = if !kids.is_empty() && !detach { Err(-16) }
-            else if !note_gone(t.iter().filter(|x| gone.contains(&x.id)).map(|x| gone_of(t, x)).collect()) { Err(-12) } else { Ok(()) };
-        if r.is_err() { for k in back { t[k].parent = mid; } return r; }
+        if !note_gone(t.iter().filter(|x| gone.contains(&x.id)).map(|x| gone_of(t, x)).collect()) { return Err(-12); }
         t.retain(|x| !gone.contains(&x.id));
         sbs
     };
@@ -1311,7 +1328,9 @@ pub fn release(ns: NsId) {
     let t = {
         let mut g = NS.edit();
         if let Some(t) = g.get(&ns) { note_gone(t.mnts.iter().map(|m| gone_of(&t.mnts, m)).collect()); }
-        g.remove(&ns)
+        let t = g.remove(&ns);
+        if let Some(t) = t.as_ref().filter(|_| prop::on()) { prop::ended(&mut g, &t.mnts); }
+        t
     };
     if let Some(t) = t {
         let mut apart: Vec<SbId> = Vec::new();
@@ -1408,6 +1427,7 @@ pub fn set_propagation(ns: NsId, path: &[u8], flags: usize) -> i32 {
         }
         return 0;
     }
+    if prop::on() { return prop::set(ns, Ok(path), mode, rec).err().unwrap_or(0); }
     with_ns(ns, |n| {
         if !(0..n.mnts.len()).any(|i| ns_mountpoint(&n.mnts, i) == path) { return -22; }
         for i in 0..n.mnts.len() {
@@ -1899,6 +1919,7 @@ pub fn selftest() -> Vec<(&'static str, bool)> {
         t.pop();
         out.push(("carry_back", is(&t, b"/run/user/x", b"/u/x") && is(&t, b"/srv/a", b"/s/a") && is(&t, b"/", b"/")));
     }
+    prop::selftest(&mut out);
     // copy keeps shape, new ids, sb refs
     let dst: NsId = 0xFFF1;
     let before = sb_refs(sb1);

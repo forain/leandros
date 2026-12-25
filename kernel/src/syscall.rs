@@ -13143,8 +13143,8 @@ fn nsfd_bind_source(source_m: MStr) -> Option<Vec<u8>> {
     vfs::nsfd_bind_source(current_pid(), fd?)
 }
 
-/// Result `r` of a syscall that changes the caller's mount table (nothing propagates to other namespaces): success wakes whoever
-/// polls the `mountinfo` or `mounts` file of a process in it.
+/// Result `r` of a syscall that changes the caller's mount table: success wakes whoever polls the `mountinfo` or `mounts` file of a
+/// process in it. (Other namespaces that it propagated to are marked by then: `vfs::mnt::prop`.)
 fn mnt_event(r: isize) -> isize {
     if r == 0 { procfs_server::mounts_changed(sched::current_mntns()); }
     r
@@ -15471,7 +15471,29 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
     }
     for _ in 0..vfs::mnt::moves::TRIES {
         let mut asked = None;
-        if flags & MNT_DETACH == 0 {
+        let mut leaving = None;
+        if vfs::mnt::prop::on() {
+            // As below, for all mounts that go: the copies on shared mounts, too.
+            if flags & MNT_DETACH == 0 {
+                match vfs::mnt::prop::umount_asks(mns, target.ns_bytes()) {
+                    Ok(Some((all, last))) => {
+                        let used = |mapped: bool| all.iter().any(|m| vfs::ofd::opened_through(m.ns, m.id) || (mapped && mapped_through(m.ns, m.id)) || cwd_or_root_in(&m.at, m.ns, m.made));
+                        if used(true) { return -16; }
+                        if let Some(sb) = last {
+                            if memfs_server::sb_busy(sb) || ovl_sb_busy(sb) { return -16; }
+                            if let Some(e) = vfs::mnt::sb_root(sb).and_then(|r| served_on(&r)) {
+                                if served_busy(e.port) { return -16; }
+                                if !crate::fstype::sync_for_umount(e.port) { return -4; }
+                                if served_busy(e.port) || used(false) { return -16; }
+                            }
+                        }
+                        leaving = Some(all);
+                    }
+                    Ok(None) => leaving = Some(Vec::new()), // refused below
+                    Err(e) => return e as isize,
+                }
+            }
+        } else if flags & MNT_DETACH == 0 {
             let t = target.ns_bytes();
             let id = vfs::mnt::umountable_at(mns, t);
             asked = Some(id.unwrap_or(0));
@@ -15490,7 +15512,9 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
                 }
             }
         }
-        return match vfs::mnt::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0, asked) {
+        let r = if vfs::mnt::prop::on() { vfs::mnt::prop::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0, leaving.as_deref()) }
+            else { vfs::mnt::umount(mns, target.ns_bytes(), flags & MNT_DETACH != 0, asked) };
+        return match r {
             Ok(()) => 0,
             Err(vfs::mnt::UMOUNT_OTHER) => continue, // it has the name since the look above
             Err(e) if e as isize == -22 && flags & UMOUNT_NOFOLLOW == 0 && mns == sched::current_mntns() => follow_exists(&target).err().unwrap_or(-22),
