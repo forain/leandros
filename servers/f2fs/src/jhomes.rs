@@ -1,4 +1,4 @@
-//! Which main-area blocks a checkpoint journal holds an image of (`f2fs.diozc=1`, `f2fs.jguard=1`; off: empty and unused).
+//! Which main-area blocks a checkpoint journal holds an image of (`f2fs.jguard=0` without `f2fs.diozc=1`: empty and unused).
 //!
 //! After a crash the mount writes the images of the durable pack's journal over their homes (`durable::replay_journal`). A block that
 //! got new contents in place since that checkpoint would go back to the image. So what is in one of these lists may be written in

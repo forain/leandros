@@ -878,7 +878,9 @@ impl BlockCache {
             npinned: 0,
             unsealed: USet::new(unsealed),
             evicted: evictflag::EvictFlag::new(),
-            jh: jhomes::JHomes::new(["f2fs.diozc", "f2fs.jguard"].iter().any(|k| drivers::nvidia_probe::cmdline_opt(k).is_some_and(|v| v != 0))),
+            // (`f2fs.diozc=1` needs the lists)
+            jh: jhomes::JHomes::new(drivers::nvidia_probe::cmdline_opt("f2fs.jguard").map_or(true, |v| v != 0)
+                                    || drivers::nvidia_probe::cmdline_opt("f2fs.diozc").is_some_and(|v| v != 0)),
             eseal: durable::ESeal::new(eseal),
             eseal_on: drivers::nvidia_probe::cmdline_opt("f2fs.eseal").map_or(true, |v| v != 0),
             spare: None,

@@ -191,7 +191,6 @@ fn links(f: &F2fsFs, i: Ino) -> u32 { f.getattr(i).unwrap().nlink }
 fn on_the_host() {
     kernel_like();
     if std::env::var_os("DIOZC_ONLY").is_some() {
-        drivers::nvidia_probe::set_cmdline("f2fs.jguard=1");
         for evict in [false, true] { journal_keeps_later_fsync(evict); }
         dioztest::run();
         return;
@@ -217,7 +216,6 @@ fn on_the_host() {
     inline_sizes();
     for reserve in [false, true] { linux_room(reserve); }
     lxcptest::run();
-    drivers::nvidia_probe::set_cmdline("f2fs.jguard=1");
     for evict in [false, true] { journal_keeps_later_fsync(evict); }
     dioztest::run();
 }
@@ -252,8 +250,15 @@ fn journal_keeps_later_fsync(evict: bool) {
     }
     f.fsync(i, h, false).unwrap();
     assert!(!listed(), "the fsync left the journal in force");
-    let r = after_crash(&disk.image(), |f| read_all(f, lk(f, f.root(), "db").unwrap())[0] as i32);
-    assert_eq!(r as u8 as char, 'C', "fsynced data went back to an older state");
+    let last = |img: &[u8]| after_crash(img, |f| read_all(f, lk(f, f.root(), "db").unwrap())[0] as i32) as u8 as char;
+    assert_eq!(last(&disk.image()), 'C', "fsynced data went back to an older state");
+    // That was one checkpoint: the next fsync of the block is a record again.
+    let records = || crate::durable::RF_COUNT.load(core::sync::atomic::Ordering::Relaxed);
+    let n = records();
+    put(b'D');
+    f.fsync(i, h, false).unwrap();
+    assert_eq!(records(), n + 1, "the fsync after the checkpoint was no record");
+    assert_eq!(last(&disk.image()), 'D', "fsynced data went back to an older state");
 }
 
 /// write() from a shared mapping of the same file, some pages further on: the cached pages and the blocks end up the same, so the
