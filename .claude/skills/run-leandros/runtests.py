@@ -312,13 +312,17 @@ E2FS_CHECK = (
 # machine-id: created by the dbus service at boot, same copy under /var/lib/dbus; upgrade: `apk upgrade --simulate` against the
 # live repos leaves our packages alone; reinstall: every package owning a path the image keeps as its own (_ours_win in
 # mkfs-f2fs-populated.py) can be reinstalled (apk fix --reinstall) without "trying to overwrite ... owned by leandros-base";
+# audit: `apk audit` does not report hard links, files with capabilities and unix_chkpwd of the image as changed;
+# pam_reinstall: an upgrade of linux-pam-leandros leaves unix_chkpwd setuid root (nothing to check without that package);
 # setup: Initial Setup does not autostart, the geoclue user exists. Needs network (apk).
 # The image has no sed, awk, cmp or getent: only brush built-ins, grep, tr, head, tail and cat here.
 _CA_TESTS = (
     ("icons", r"""dirs=; for x in /usr/share/icons/*/index.theme; do th=${x%/index.theme}; for k in Directories ScaledDirectories; do l=$(grep -m 1 "^$k=" $x | tr -d '\r'); for sd in $(echo "${l#*=}" | tr , ' '); do [ -d $th/$sd ] && dirs="$dirs $th/$sd"; done; done; done; n=0; c=0; for d in /usr/share/applications/*.desktop; do grep -q '^NoDisplay=true' $d && continue; i=$(grep -m 1 '^Icon=' $d); i=${i#Icon=}; [ -n "$i" ] || continue; c=$((c+1)); case $i in /*) [ -e $i ] || { echo MISS $i; n=1; }; continue;; esac; f=0; for sd in $dirs /usr/share/pixmaps; do for e in svg png xpm; do [ -e $sd/$i.$e ] && { f=1; break 2; }; done; done; [ $f = 1 ] || { echo MISS $i; n=1; }; done; echo "$c icons checked"; test $n = 0 && test $c -ge 10"""),
     ("machine_id", r"""m=$(cat /etc/machine-id); echo "$m" | grep -Eq '^[0-9a-f]{32}$' && [ "$m" = "$(cat /var/lib/dbus/machine-id)" ]"""),
     ("hicolor_index", r"""test -s /usr/share/icons/hicolor/index.theme"""),
-    ("upgrade_sim", r"""apk update >/dev/null 2>&1; o=$(apk upgrade --simulate 2>&1); echo "$o" | tail -n 3; ! echo "$o" | grep -E '(Upgrading|Installing|Replacing|Purging) (xdg-desktop-portal-leandros|mesa-leandros|cosmic-[a-z-]+-leandros|e2fsprogs-leandros|rpi-ffmpeg|libfprint-validity)'"""),
+    ("upgrade_sim", r"""apk update >/dev/null 2>&1; o=$(apk upgrade --simulate 2>&1); echo "$o" | tail -n 3; ! echo "$o" | grep -E '(Upgrading|Installing|Replacing|Purging) (xdg-desktop-portal-leandros|mesa-leandros|cosmic-[a-z-]+-leandros|e2fsprogs-leandros|linux-pam-leandros|rpi-ffmpeg|libfprint-validity)'"""),
+    ("audit", r"""o=$(apk audit 2>&1); r=$?; echo "$o" | tail -n 3; test $r = 0 && ! echo "$o" | grep -E '^[A-Za-z+-]+ (usr/share/zoneinfo/|(usr/)?bin/new[ug]idmap|usr/sbin/unix_chkpwd)'"""),
+    ("pam_reinstall", r"""if apk info -e linux-pam-leandros >/dev/null; then apk fix --reinstall linux-pam-leandros && [ -u /usr/sbin/unix_chkpwd ] && [ -O /usr/sbin/unix_chkpwd ]; else echo "linux-pam-leandros is not in this image"; fi"""),
     ("portal_version", r"""grep -A1 '^P:xdg-desktop-portal-leandros$' /lib/apk/db/installed | grep -q '^V:1.22.1-'"""),
     ("reinstall", r"""n=0; for p in cosmic-session xdg-desktop-portal-leandros dbus cosmic-panel cosmic-initial-setup at-spi2-core iso-codes; do o=$(apk fix --reinstall $p 2>&1); r=$?; if [ $r != 0 ] || ! echo "$o" | grep -q "Reinstalling $p " || echo "$o" | grep -q 'trying to overwrite'; then echo "$p rc=$r: $(echo "$o" | tail -n 3)"; n=1; fi; done; test $n = 0"""),
     ("setup", r"""grep -q '^geoclue:' /etc/passwd && grep -q '^geoclue:' /etc/group"""),
