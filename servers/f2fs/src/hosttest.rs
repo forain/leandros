@@ -65,7 +65,9 @@ impl BlockDevice for Disk {
         if b.len() >= 8192 && first != 0 && SHIFTED.compare_exchange(first, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed).is_ok() {
             b.copy_within(4096..8192, 2048);
         }
-        if let Some(f) = &mut *IN_READ.lock().unwrap() { f(); }
+        // (it may read, too)
+        let f = IN_READ.lock().unwrap().take();
+        if let Some(mut f) = f { f(); IN_READ.lock().unwrap().get_or_insert(f); }
         Ok(())
     }
     fn write_sectors(&self, lba: u64, b: &[u8]) -> core::result::Result<(), BlkErr> {
@@ -1299,6 +1301,85 @@ fn wrong_owners() {
                 0
             }), 0);
         }
+    }
+
+    // Every file's inode moves just after the walk has read the file table, and its old block gets other contents: the entries of its
+    // blocks are looked at all the same.
+    assert_eq!(in_child(|| {
+        let (disk, f, port) = mount_opts(bad.clone(), "lxcp,ssafix");
+        mk(&f, f.root(), "new", false);
+        f.sync_fs(true).unwrap();
+        lock_vol(port).unwrap().cache.drop_clean();
+        let ids: Vec<Ino> = files.iter().map(|(n, _)| lk(&f, f.root(), n).unwrap()).collect();
+        let places = move || { let mut g = lock_vol(port).unwrap(); ids.iter().map(|&i| nat_lookup(&mut g, i.0 as u32)).collect::<Vec<u32>>() };
+        let first = places();
+        lock_vol(port).unwrap().cache.drop_clean();
+        let mut reads = 0;
+        let (old, p2) = (first.clone(), places.clone());
+        *IN_READ.lock().unwrap() = Some(Box::new(move || {
+            reads += 1;
+            if reads != 2 { return; }
+            for (n, _) in (0..41).map(|k| (if k == 0 { format!("big") } else { format!("s{}", k - 1) }, 0)) {
+                let i = lk(&f, f.root(), &n).unwrap();
+                f.setattr(i, &SetAttr { mask: sa::MODE, mode: 0o600, ..SetAttr::default() }, &cx()).unwrap();
+            }
+            f.sync_fs(true).unwrap();
+            let new = p2();
+            assert!(old.iter().zip(&new).all(|(o, n)| o != n), "the inodes did not move");
+            let mut d = disk.data.lock().unwrap();
+            for &a in &old { d[a as usize * B..][..B].fill(0xA5); }
+        }));
+        let r = ssafix::run(port);
+        *IN_READ.lock().unwrap() = None;
+        assert!(places() != first, "nothing moved");
+        assert!(r.is_some_and(|r| r.unread + r.left == 0) && lock_vol(port).unwrap().ssa_ok, "{r:?}");
+        lock_vol(port).unwrap().ssa_ok = false;
+        assert_eq!(ssafix::run(port), Some(ssafix::Report::default()), "the first walk said {r:?} and passed something over");
+        0
+    }), 0);
+
+    // A volume in pieces, with hardly any memory for the cache: files of single blocks of which every other one is gone again.
+    for opts in ["ssafix", "lxcp,ssafix"] {
+        assert_eq!(in_child(|| {
+            let (disk, f, port) = mount_image(tmp.mkfs());
+            let ids: Vec<(Ino, _)> = (0..12).map(|k| { let i = mk(&f, f.root(), &format!("p{k}"), false); (i, f.open(i, 2, &cx()).unwrap().0) }).collect();
+            for b in 0..400u64 {
+                for &(i, h) in &ids { assert_eq!(f.write_file(i, h, b * 4096, data.as_ptr(), 4096, &cx()).unwrap(), 4096); }
+                if b % 20 == 0 { f.sync_fs(true).unwrap(); }
+            }
+            for &(i, h) in &ids { f.release(i, h); }
+            f.sync_fs(true).unwrap();
+            for k in (0..12).step_by(2) { f.unlink(f.root(), format!("p{k}").as_bytes(), false, &cx()).unwrap(); }
+            f.sync_fs(true).unwrap();
+            assert!(crate::unmount("/m", port));
+            std::fs::write(&out, disk.image()).unwrap();
+            0
+        }), 0);
+        let mut img = std::fs::read(&out).unwrap();
+        let mut n = 0;
+        for a in sb.main_blkaddr..sb.main_blkaddr + sb.seg_cnt_main * sb.blocks_per_seg {
+            let (s, k) = ((a - sb.main_blkaddr) / sb.blocks_per_seg, ((a - sb.main_blkaddr) % sb.blocks_per_seg) as usize);
+            let sit = sb.sit_addr(s / SIT_PER_BLK as u32) as usize * B + s as usize % SIT_PER_BLK * SIT_ENTRY_SIZE + SIT_VMAP_OFF;
+            if img[sit + k / 8] & sit_vbit(k) != 0 { img[entry(a)..][..SSA_ENTRY].fill(0); n += 1; }
+        }
+        assert!(n > 2400);
+        assert_eq!(in_child(|| {
+            let (disk, f, port) = mount_opts(img.clone(), opts);
+            let slots = { let mut g = lock_vol(port).unwrap(); g.cache.drop_clean(); g.cache.growfail = true; g.cache.cap = 0; g.cache.meta.len() };
+            let r = ssafix::run(port).unwrap();
+            assert!(r.unread + r.left == 0 && r.fixed as usize >= n - 100, "{opts}: {r:?} of {n}");
+            assert_eq!(lock_vol(port).unwrap().cache.meta.len(), slots, "the cache grew");
+            lock_vol(port).unwrap().ssa_ok = false;
+            assert_eq!(ssafix::run(port), Some(ssafix::Report::default()), "{opts}");
+            for k in (1..12).step_by(2) {
+                let v = read_all(&f, lk(&f, f.root(), &format!("p{k}")).unwrap());
+                assert!(v.len() == 400 * 4096 && v.chunks(4096).all(|c| *c == data[..4096]), "{opts}");
+            }
+            assert!(crate::unmount("/m", port));
+            std::fs::write(&out, disk.image()).unwrap();
+            0
+        }), 0);
+        tmp.fsck(&std::fs::read(&out).unwrap(), opts);
     }
 
     // A volume with such entries that a real Linux and an older kernel left.
