@@ -40,8 +40,8 @@ pub(crate) struct Sched {
     in_dirty: bool,
     /// Listed in `SocketSet::touched`.
     in_touched: bool,
-    /// The entry this socket has in `SocketSet::timers` (microseconds).
-    timer: Option<i64>,
+    /// Where this socket's entry in `SocketSet::timers` is.
+    timer: Option<u32>,
     /// Listed in `SocketSet::stale` (its port index entry may be out of date).
     in_stale: bool,
     /// The port this socket is filed under in `SocketSet::ports` (0: none).
@@ -126,8 +126,10 @@ pub struct SocketSet<'a> {
     /// the only sockets whose state a poll can have changed. Drained by the
     /// owner (`swap_touched`).
     touched: alloc::vec::Vec<u32>,
-    /// Sockets with a future deadline: (poll_at in microseconds, slot).
-    timers: alloc::collections::BTreeSet<(i64, u32)>,
+    /// Sockets with a future deadline: (poll_at in microseconds, slot), a
+    /// binary heap with the earliest first and room for every slot
+    /// (`try_reserve_slot`): a timer that is set needs no memory.
+    timers: alloc::vec::Vec<(i64, u32)>,
     /// Slots added since the owner last drained them (`take_added`).
     added: alloc::vec::Vec<u32>,
     /// TCP and UDP sockets by local port, slots ascending: the unicast
@@ -165,7 +167,7 @@ impl<'a> SocketSet<'a> {
             tomb: Self::make_tombs(),
             dirty: alloc::vec::Vec::new(),
             touched: alloc::vec::Vec::new(),
-            timers: alloc::collections::BTreeSet::new(),
+            timers: alloc::vec::Vec::new(),
             added: alloc::vec::Vec::new(),
             ports: alloc::vec::Vec::new(),
             stale: alloc::vec::Vec::new(),
@@ -205,8 +207,8 @@ impl<'a> SocketSet<'a> {
     pub fn try_remove(&mut self, handle: SocketHandle) -> Option<Socket<'a>> {
         let i = self.live_index(handle)?;
         let it = self.sockets[i].inner.take()?;
-        if let Some(t) = it.sched.timer {
-            self.timers.remove(&(t, i as u32));
+        if let Some(p) = it.sched.timer {
+            self.timer_out(p as usize);
         }
         self.unfile_port(i as u32, it.sched.port);
         if let Some(k) = kind_of(&it.socket) {
@@ -242,6 +244,7 @@ impl<'a> SocketSet<'a> {
         for v in [&mut self.dirty, &mut self.stale, &mut self.touched] {
             if v.try_reserve(n.saturating_sub(v.len())).is_err() { return false; }
         }
+        if self.timers.try_reserve(n.saturating_sub(self.timers.len())).is_err() { return false; }
         if self.ports.try_reserve(n.saturating_sub(self.ports.len())).is_err() { return false; }
         if self.sockets.iter().any(|s| s.inner.is_none()) { return true; }
         match &mut self.sockets {
@@ -634,41 +637,74 @@ impl<'a> SocketSet<'a> {
         }
     }
 
+    /// Put `e` at place `p` of the timer heap.
+    fn timer_at(&mut self, p: usize, e: (i64, u32)) {
+        self.timers[p] = e;
+        if let Some(it) = self.sockets[e.1 as usize].inner.as_mut() {
+            it.sched.timer = Some(p as u32);
+        }
+    }
+
+    /// Move the entry at place `p`, which is new there, to where it belongs.
+    fn timer_sift(&mut self, mut p: usize) {
+        let e = self.timers[p];
+        while p > 0 && e < self.timers[(p - 1) / 2] {
+            self.timer_at(p, self.timers[(p - 1) / 2]);
+            p = (p - 1) / 2;
+        }
+        while let Some(c) = (2 * p + 1..self.timers.len().min(2 * p + 3)).min_by_key(|&c| self.timers[c]) {
+            if e < self.timers[c] {
+                break;
+            }
+            self.timer_at(p, self.timers[c]);
+            p = c;
+        }
+        self.timer_at(p, e);
+    }
+
+    /// Take the entry at place `p` out of the timer heap.
+    fn timer_out(&mut self, p: usize) {
+        let last = self.timers.len() - 1;
+        self.timers.swap_remove(p);
+        if p < last {
+            self.timer_sift(p);
+        }
+    }
+
     /// Give the socket in slot `i` the timer `at` (None: no timer).
     pub(crate) fn schedule(&mut self, i: usize, at: Option<crate::time::Instant>) {
-        let new = at.map(|t| t.total_micros());
-        if let Some(it) = self.sockets.get_mut(i).and_then(|x| x.inner.as_mut()) {
-            if it.sched.timer == new {
-                return;
+        let Some(it) = self.sockets.get_mut(i).and_then(|x| x.inner.as_mut()) else { return };
+        let old = it.sched.timer.map(|p| p as usize);
+        match (old, at.map(|t| (t.total_micros(), i as u32))) {
+            (Some(p), Some(e)) if self.timers[p] == e => {}
+            (Some(p), Some(e)) => {
+                self.timers[p] = e;
+                self.timer_sift(p);
             }
-            if let Some(t) = it.sched.timer {
-                self.timers.remove(&(t, i as u32));
+            (Some(p), None) => {
+                it.sched.timer = None;
+                self.timer_out(p);
             }
-            it.sched.timer = new;
-            if let Some(t) = new {
-                self.timers.insert((t, i as u32));
+            (None, Some(e)) => {
+                self.timers.push(e);
+                self.timer_sift(self.timers.len() - 1);
             }
+            (None, None) => {}
         }
     }
 
     /// The earliest timer.
     pub(crate) fn first_timer(&self) -> Option<crate::time::Instant> {
-        self.timers.iter().next().map(|&(t, _)| crate::time::Instant::from_micros(t))
+        self.timers.first().map(|&(t, _)| crate::time::Instant::from_micros(t))
     }
 
     /// Mark the sockets whose timer is due at `now` dirty.
     pub(crate) fn pop_due(&mut self, now: crate::time::Instant) {
-        let now = now.total_micros();
-        while let Some(&(t, i)) = self.timers.iter().next() {
-            if t > now {
+        while let Some(&(t, i)) = self.timers.first() {
+            if t > now.total_micros() {
                 break;
             }
-            self.timers.remove(&(t, i));
-            if let Some(it) = self.sockets.get_mut(i as usize).and_then(|x| x.inner.as_mut()) {
-                if it.sched.timer == Some(t) {
-                    it.sched.timer = None;
-                }
-            }
+            self.schedule(i as usize, None);
             self.mark_idx(i as usize);
         }
     }
@@ -676,5 +712,55 @@ impl<'a> SocketSet<'a> {
     /// Timers outstanding (tests).
     pub fn timer_count(&self) -> usize {
         self.timers.len()
+    }
+}
+
+#[cfg(all(test, feature = "alloc", feature = "socket-udp"))]
+mod timer_tests {
+    use super::*;
+    use crate::storage::PacketBuffer;
+    use crate::time::Instant;
+    use alloc::{collections::BTreeSet, vec, vec::Vec};
+
+    /// Random timers against a sorted set of them; the list never grows after the slots are reserved.
+    #[test]
+    fn timers_agree_with_a_sorted_set() {
+        let udp = || crate::socket::udp::Socket::new(PacketBuffer::new(vec![], vec![]), PacketBuffer::new(vec![], vec![]));
+        let mut set = SocketSet::new(Vec::new());
+        let mut handles: Vec<_> = (0..50).map(|_| { assert!(set.try_reserve_slot()); set.add(udp()) }).collect();
+        let room = set.timers.capacity();
+        assert!(room >= 50);
+        let mut model = BTreeSet::new();
+        let mut x = 0x5eed_f00d_u64;
+        for step in 0..20_000 {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            let (i, t) = ((x >> 8) as usize % 50, (x >> 20) as i64 % 1000);
+            match x >> 60 {
+                0 => {
+                    set.try_remove(handles[i]).unwrap();
+                    model.retain(|e: &(i64, u32)| e.1 != i as u32);
+                    handles[i] = set.add(udp());
+                }
+                1 => {
+                    set.pop_due(Instant::from_micros(t / 4));
+                    model.retain(|e| e.0 > t / 4);
+                }
+                2 | 3 => {
+                    set.schedule(i, None);
+                    model.retain(|e| e.1 != i as u32);
+                }
+                _ => {
+                    set.schedule(i, Some(Instant::from_micros(t)));
+                    model.retain(|e| e.1 != i as u32);
+                    model.insert((t, i as u32));
+                }
+            }
+            assert_eq!(set.timers.first(), model.first(), "step {step}");
+            assert_eq!(set.timers.iter().copied().collect::<BTreeSet<_>>(), model);
+            for (p, e) in set.timers.iter().enumerate() {
+                assert_eq!(set.sockets[e.1 as usize].inner.as_ref().unwrap().sched.timer, Some(p as u32));
+            }
+        }
+        assert_eq!(set.timers.capacity(), room);
     }
 }

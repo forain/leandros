@@ -248,7 +248,7 @@ sockets that changed (loopback round trips used to grow ~90 ns per idle socket).
 
 - `SocketSet` keeps a **dirty list** (slots that may have something to do:
   added, mutated through `get_mut` / `try_get_mut` / `socket_mut` / `iter_mut`,
-  handed a packet, or still `PollAt::Now`), a **timer index** (`BTreeSet` of
+  handed a packet, or still `PollAt::Now`), a **timer index** (binary heap of
   (poll_at in us, slot): the sockets with a future deadline, so TCP
   retransmit / keepalive / TIME_WAIT / delayed-ACK, DHCP and neighbor-silence
   timers still fire) and a **touched list** (sockets a poll processed or a
