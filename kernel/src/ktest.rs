@@ -1059,6 +1059,18 @@ fn t_irqctx() -> T {
     t.check(wrong.is_empty(), &format!("oom: write-back goes on while it gets somewhere, before a process is ended ({:?})", wrong));
     let wrong = sched::oom::for_kernel_failures();
     t.check(wrong.is_empty(), &format!("oom: who holds a lock others wait for does not wait for write-back as long as a program ({:?})", wrong));
+    // A call of a threaded program holds its file for itself: the shortage in it is judged as that of any program.
+    match vfs::test_file_ref() {
+        Some(f) => {
+            let k0 = sched::ksync::current_klocks();
+            let (soon, late) = (sched::oom::would_end_one(5_000), sched::oom::would_end_one(31_000));
+            let lock = { let _s = sched::ksync::must_finish(); sched::oom::would_end_one(5_000) };
+            drop(f);
+            let k1 = sched::ksync::current_klocks();
+            t.check(!soon && late && lock && k0 == k1 + 1, &format!("oom: with a file in use a program waits for write-back as long as without ({} {} {} {} {})", soon, late, lock, k0, k1));
+        }
+        None => t.check(false, "oom: no open file description for the test"),
+    }
     let wrong = fscore::kstore::OomWait::failures();
     t.check(wrong.is_empty(), &format!("oom: a write that waits for memory goes on while write-back gets somewhere, not for ever ({:?})", wrong));
     t

@@ -146,6 +146,8 @@ pub struct SchedSlot {
     pub w_base: AtomicU32,
     /// Sleeping locks the task holds or is queued for, and its `must_finish_begin` sections (`ksync::klocks_held`).
     pub klocks: AtomicU32,
+    /// Of `klocks`, the sections that nobody waits for (`ksync::must_finish_alone_begin`).
+    pub klocks_alone: AtomicU32,
     /// The task is in the part of a page fault that may sleep with something in hand (`killunwind::FaultMark`). Written by the
     /// task alone.
     pub in_fault: core::sync::atomic::AtomicBool,
@@ -602,6 +604,7 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     s.yl.store(0, Ordering::Relaxed);
     s.wait_node.store(false, Ordering::Relaxed);
     s.klocks.store(0, Ordering::Relaxed);
+    s.klocks_alone.store(0, Ordering::Relaxed);
     s.w_base.store(t.weight.max(1), Ordering::Relaxed);
     s.weight.store(crate::cgweight::effective(t.weight, t.cgroup), Ordering::Relaxed);
     s.in_fault.store(false, Ordering::Relaxed);

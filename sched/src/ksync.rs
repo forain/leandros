@@ -407,6 +407,11 @@ pub fn current_klocks() -> u32 {
     crate::with_current_slot(|s| s.klocks.load(Ordering::Relaxed)).unwrap_or(0)
 }
 
+/// [`current_klocks`] without the sections of [`must_finish_alone_begin`]: what other tasks may be waiting for.
+pub(crate) fn current_klocks_awaited() -> u32 {
+    crate::with_current_slot(|s| s.klocks.load(Ordering::Relaxed).saturating_sub(s.klocks_alone.load(Ordering::Relaxed))).unwrap_or(0)
+}
+
 /// Must `t` leave the kernel by itself before it is reaped, stopped or frozen?
 #[inline]
 pub(crate) fn pinned(t: &crate::task::Task) -> bool {
@@ -452,6 +457,28 @@ pub fn must_finish_begin() {
 pub fn must_finish_end() {
     let f = irq_save();
     klock_dec(holder_irqoff());
+    irq_restore(f);
+}
+
+/// [`must_finish_begin`] for a section that only keeps a reference of the task's own (a file in use by one call): a kill waits
+/// for it, but no other task does, so a shortage of memory inside it is judged as that of a program (`oom::for_kernel`). Pair
+/// with [`must_finish_alone_end`].
+pub fn must_finish_alone_begin() {
+    let f = irq_save();
+    let h = holder_irqoff();
+    klock_inc(h);
+    if h != 0 { crate::slot::SCHED[(h & 0xffff) as usize - 1].klocks_alone.fetch_add(1, Ordering::Relaxed); }
+    irq_restore(f);
+}
+
+/// End of a [`must_finish_alone_begin`] section.
+pub fn must_finish_alone_end() {
+    let f = irq_save();
+    let h = holder_irqoff();
+    if h != 0 {
+        let _ = crate::slot::SCHED[(h & 0xffff) as usize - 1].klocks_alone.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1));
+    }
+    klock_dec(h);
     irq_restore(f);
 }
 

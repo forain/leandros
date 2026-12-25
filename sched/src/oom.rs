@@ -354,6 +354,9 @@ pub mod wb {
         }
     }
 
+    /// `ns` into a shortage in which the disk made progress just now: is a process ended? `kernel`: as for [`first`].
+    pub(super) fn ends_while_writing(ns: u64, kernel: bool) -> bool { next(ns, kernel.then_some(ns), 0, false, None) == Next::End }
+
     /// Between two values of `pagecache::made_usable`.
     fn progress(from: usize, to: usize) -> bool { to.wrapping_sub(from) >= ENOUGH }
 
@@ -464,13 +467,20 @@ pub mod wb {
 /// must finish (the gates of FUSE and NFS files are held in one).
 fn for_kernel(order: Option<usize>, locks: u32) -> bool { order.is_some() || locks != 0 }
 
+/// [`for_kernel`] for the running task.
+fn asked_for_kernel(order: Option<usize>) -> bool { for_kernel(order, crate::ksync::current_klocks_awaited()) }
+
+/// Kernel tests: would the running task, short of memory for `ms` by now, have a process ended although the disk still writes?
+/// The answer of [`step`] for a page of a program, without the shortage.
+pub fn would_end_one(ms: u64) -> bool { wb::ends_while_writing(ms * 1_000_000, asked_for_kernel(None)) }
+
 /// Self test (kernel tests, task context): the names of the wrong cases.
 pub fn for_kernel_failures() -> alloc::vec::Vec<&'static str> {
     static LOCK: crate::ksync::KMutex<()> = crate::ksync::KMutex::new(());
     let now = || crate::ksync::current_klocks();
     let before = now();
-    let lock = { let _g = LOCK.lock(); (now(), for_kernel(None, now())) };
-    let section = { let _s = crate::ksync::must_finish(); (now(), for_kernel(None, now())) };
+    let lock = { let _g = LOCK.lock(); (now(), asked_for_kernel(None)) };
+    let section = { let _s = crate::ksync::must_finish(); (now(), asked_for_kernel(None)) };
     [
         ("a program without a lock", !for_kernel(None, 0)),
         ("an allocation of the kernel", for_kernel(Some(0), 0)),
@@ -489,7 +499,7 @@ fn step(order: Option<usize>, frag: bool) -> bool {
     let back = || !mm::buddy::below_reserve(64) && (!frag || recent());
     let me = crate::current_tgid();
     if back() || victim_pending(me) { return true; }
-    let kernel = for_kernel(order, crate::ksync::current_klocks()); // before the section below, which counts as a lock too
+    let kernel = asked_for_kernel(order); // before the section below, which counts as a lock too
     // The judge may park on a foreign address space: a group kill must not reap it with the flag set.
     crate::ksync::must_finish_begin();
     let r = if PICKING.swap(true, Ordering::Acquire) { true } else {

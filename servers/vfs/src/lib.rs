@@ -2128,10 +2128,10 @@ impl FileRef {
     #[inline(always)]
     pub const fn none() -> FileRef { FileRef { e: None, held: false, desc: false, pin: None } }
     /// For the entry `e` of a table with (`multi`) or without other users, whose lock is held. The task must run on until
-    /// the reference is dropped: `must_finish_begin`.
+    /// the reference is dropped: `must_finish_alone_begin` (nobody waits for the reference).
     fn new(e: FdEntry, multi: bool) -> FileRef {
         if !multi || e.ofd == 0 || !is_file(&e.kind) { return FileRef { e: Some(e), held: false, desc: false, pin: None }; }
-        sched::ksync::must_finish_begin();
+        sched::ksync::must_finish_alone_begin();
         tmp_fdref_inc(&e.kind);
         if let VnodeKind::TmpFile { ofd, .. } = e.kind { tmpofd::get(ofd); }
         // The offset of these lives in the description (`desc_pos`); a watch finds the file through it.
@@ -2201,7 +2201,7 @@ impl FileRef {
         put_file(&e.kind);
         if self.desc { ofd::put(e.ofd); }
         if let Some(p) = self.pin.take() { ofd::pos_unpin(p); }
-        sched::ksync::must_finish_end();
+        sched::ksync::must_finish_alone_end();
     }
 }
 
@@ -2312,6 +2312,15 @@ impl Drop for HeldFile {
 /// The open file behind `fd`, for a call that uses it more than once. A closed `fd`: [`FileRef::none`].
 #[inline]
 pub fn fd_ref(pid: u32, fd: usize) -> FileRef { tbl_ref(sched::tgid_of(pid), fd) }
+
+/// Kernel tests: the reference a call of a threaded program has on its file, here an empty one that no descriptor names.
+pub fn test_file_ref() -> Option<FileRef> {
+    let ofd = ofd::alloc();
+    if ofd == 0 { return None; }
+    let r = FileRef::new(FdEntry { kind: VnodeKind::RamFile { data: &[], pos: 0, is_dir: false }, flags: 0, in_use: true, ofd }, true);
+    ofd::put(ofd); // `r` has the description
+    Some(r)
+}
 
 /// [`fd_ref`] by the key of the descriptor table, as the message handlers have it.
 #[inline]
