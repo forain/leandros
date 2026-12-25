@@ -808,7 +808,7 @@ static void group_S(const char *tag)
     T("smap_msync", msync(m, 8192, MS_SYNC) == 0);
     /* the mapping holds the mount after its descriptor is closed */
     close(fd);
-    { int r = umount(MPT); T("smap_umount_ebusy", r != 0 && errno == EBUSY); if (r == 0) { munmap(m, 8192); return; } }
+    { int r = umount(MPT), e = errno; T("smap_umount_ebusy", r == -1 && e == EBUSY); if (r == 0) { munmap(m, 8192); return; } }
     T("smap_after_close", has_at("M/sm", 0, "SHARED"));
     /* a private mapping shows what was stored through the shared one */
     { P(p, sizeof p, "M/sm"); int pfd = open(p, O_RDONLY); char *pm = pfd >= 0 ? mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, pfd, 0) : MAP_FAILED;
