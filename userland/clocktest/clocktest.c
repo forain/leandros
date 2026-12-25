@@ -360,7 +360,15 @@ static int t_many(void)
             if (create(CLOCK_PROCESS_CPUTIME_ID, SIGUSR1, &t) || arm(t, 5000000, 0)) _exit(1);
             if (create(ID(getppid(), 2), 0, &u) || arm(u, 1000000000000LL, 0)) _exit(2);
             (void)!read(go[0], &c, 1);          /* until all are armed */
-            if (sig_within(SIGUSR1, 1)) _exit(3);
+            if (sig_within(SIGUSR1, 1)) {
+                /* Nothing was burnt yet, but this much CPU time may have been used all the same: forks, timers and
+                 * the wake-up of 100 processes take long on a slow or loaded machine, and the clock counts what the
+                 * process ran. The timer fired early only if the clock, read after the signal (so no lower than at the
+                 * expiry), is still short of the 5 ms. Status 3: the clock; the rest is the machine's speed. */
+                long long c = rd(CLOCK_PROCESS_CPUTIME_ID);
+                if (c < 5000000) { printf("  early: clock %lld ns at the signal\n", c); _exit(3); }
+                _exit(0);
+            }
             burn(15);
             _exit(sig_within(SIGUSR1, 5000) ? 0 : 4);
         }
