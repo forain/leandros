@@ -13080,6 +13080,11 @@ fn fd_mount_ns_path(fd: usize) -> Result<Vec<u8>, isize> {
     if vfs::cgroupfs::is_path(&host) { host.truncate(vfs::cgroupfs::ROOT.len()); }
     // The mount the descriptor was opened through names it (bwrap 0.12 mounts
     // onto O_PATH fds of /newroot/<x>, whose backing is also visible under /oldroot).
+    // As Linux, `vfs.mnttree=1`: not by a mount of another namespace, nor by a detached one.
+    if let Some((n, ..)) = at.mnt.filter(|_| sched::ns::first_mntns() != 0) {
+        let n = n as sched::ns::NsId;
+        if mns != 0 && n != 0 && n != mns && at.mnt.is_some_and(|m| m.0 != u16::MAX) && vfs::mnt::attached_at(n).is_none_or(|a| a.0 != mns) { return Err(-22); }
+    }
     let via = if mns != 0 {
         match at.mnt {
             Some((n, m, _)) if n as sched::ns::NsId == mns && m != 0 => vfs::mnt::reverse_via(mns, &host, m),
@@ -15365,6 +15370,7 @@ fn mount_served_ns(mns: sched::ns::NsId, tns: &[u8], ty: &crate::fstype::TypeRef
     // Made whole or not at all, also when the process is killed (as in `sys_mount`).
     let _stay = sched::ksync::must_finish();
     let _loops = crate::loopdisk::Mounting;
+    if let Some(r) = mount_again_ns(mns, tns, ty.def().entry.name, source, flags, mflags) { return r; }
     let (sb, root) = match vfs::mnt::sb_create(ty.def().entry.name, Some(served_sb_destroy)) { Ok(x) => x, Err(e) => return e as isize };
     let r = (|| {
         let Ok(at) = core::str::from_utf8(&root) else { return -22 };
@@ -15382,6 +15388,22 @@ fn mount_served_ns(mns: sched::ns::NsId, tns: &[u8], ty: &crate::fstype::TypeRef
     // Without a mount node the superblock has no reference: putting it takes the volume down again.
     if r != 0 { vfs::mnt::sb_put(sb); }
     r
+}
+
+/// `vfs.mnttree=1`: a further mount of a volume that is mounted already shows the same one, as Linux `get_tree_bdev`; EBUSY when only
+/// one of the two is to be read-only. None: `source` is no such volume of the type `ty`.
+fn mount_again_ns(mns: sched::ns::NsId, tns: &[u8], ty: &str, source: &str, flags: usize, mflags: u8) -> Option<isize> {
+    if !host_tree(mns) { return None; }
+    let dev = drivers::blkdev::dev_path(drivers::blkdev::resolve_source(source, crate::boot_cmdline(), crate::boot_disk())?.ok()?);
+    let e = vfs::mounts().find(|e| e.device == dev && e.fstype == ty && !e.prefix.starts_with("/.leandros-detached/"))?;
+    let root = e.prefix.as_bytes();
+    // Held until the mount has a reference of its own. A volume from boot has no superblock here, and stays.
+    let sb = if vfs::mnt::is_sb_path(root) { vfs::mnt::sb_get_of_path(root)? } else { 0 };
+    let r = if e.rdonly != (flags & 1 != 0) { -16 } else {
+        match vfs::mnt::add_mount(mns, tns, root, sb, e.fstype, e.device.as_bytes(), mflags) { Ok(_) => 0, Err(e) => e as isize }
+    };
+    if sb != 0 { vfs::mnt::sb_put(sb); }
+    Some(r)
 }
 
 /// The destroy hook of the superblocks [`mount_served_ns`] makes: the last mount node of the volume went. As MNT_DETACH: open files
@@ -15463,7 +15485,8 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
     if flags as u32 as usize & !(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW) != 0 { return -22; }
     if flags & MNT_EXPIRE != 0 && flags & (MNT_FORCE | MNT_DETACH) != 0 { return -22; }
     if flags & MNT_EXPIRE != 0 { return -22; }
-    let target = match umount_path(target_ptr).and_then(|p| ns_follow_links_ex(p, flags & UMOUNT_NOFOLLOW == 0)).and_then(in_tree) { Ok(p) => p, Err(e) => return e };
+    let target = match umount_path(target_ptr).and_then(|p| if flags & UMOUNT_NOFOLLOW == 0 && sched::ns::first_mntns() != 0 { umount_fd(p) } else { Ok(p) })
+        .and_then(|p| ns_follow_links_ex(p, flags & UMOUNT_NOFOLLOW == 0)).and_then(in_tree) { Ok(p) => p, Err(e) => return e };
     // Any mount is busy while a file opened through it is open or mapped, and while a task of this namespace has its cwd or
     // root inside.
     if flags & MNT_FORCE != 0 && sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) && vfs::mnt::may_umount(mns, target.ns_bytes()) {
@@ -19413,7 +19436,7 @@ fn umount_path(ptr: usize) -> Result<KPath, isize> {
     }
     resolve_user_path(ptr)
 }
-/// The path `kp` given to umount2(2) in namespace 0; for `/proc/self/fd/N` itself the name of the mount the descriptor is on, as
+/// The path `kp` given to umount2(2) in namespace 0 or, with `vfs.mnttree=1`, in a tree; for `/proc/self/fd/N` itself the name of the mount the descriptor is on, as
 /// mount(2) has it. EINVAL when something else has that name now.
 fn umount_fd(kp: KPath) -> Result<KPath, isize> {
     let Some((fd, b"")) = proc_own_fd(kp.bytes()) else { return Ok(kp) };

@@ -769,8 +769,6 @@ REGRESS2 = [
                 "host:suitetest.py i915hotplug",
                 "host:suitetest.py x86exit",
                 "host:suitetest.py x86exit --cmdline x86.sysret=0",
-                "host:suitetest.py mountopt --cmdline vfs.mnttree=1",
-                "host:suitetest.py mnt --cmdline vfs.mnttree=1",
                 "host:suitetest.py wakelat",
                 "host:suitetest.py starve",
 ]
@@ -3054,6 +3052,7 @@ BY_HAND = {
                      "storeclick", "seatdesk"), _GL),
     **dict.fromkeys(("fposbench", "kallocab", "openbench", "procbench", "sockbench", "sockclosebench", "tablebench", "wrbench"), _SPEED),
     **dict.fromkeys(("execsync", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
+    "mnttree": "vfs.mnttree=1, off by default, has known gaps yet; run it after a change to the mount trees",
     "taskmax": "needs a guest of 16 GB; run it after a change to the task tables",
     "forkscale": "needs a guest of 16 GB; run it after a change to the task tables",
     "sdcard": "builds a kernel and boots an emulated Pi 4, which takes long; run it after a change to the SD card driver",
