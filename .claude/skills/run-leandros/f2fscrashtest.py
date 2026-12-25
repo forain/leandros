@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""f2fscrashtest.py [aarch64|x86_64] [--iters N] [--mode mix|kill|crashpt] [--seed S] [--crashpt N] [--wseed N] [--cmdline "k=v ..."] [--keep] [--keep-fail DIR] [--loop] [--linux] [--mkfs lxext|lx2g|lxdir] [--beside] [--lxcp] [--full]
+"""f2fscrashtest.py [aarch64|x86_64] [--iters N] [--mode mix|kill|crashpt] [--seed S] [--crashpt N] [--wseed N] [--cmdline "k=v ..."] [--keep] [--keep-fail DIR] [--loop] [--linux] [--mkfs lxext|lx2g|lxdir] [--beside] [--lxcp] [--full] [--diozc]
 
 Crash consistency of f2fs (lane f2fsync), on a fresh 64 MiB volume attached
 as an extra disk (run id `<caller>-f2fscr`). Every iteration:
@@ -61,6 +61,8 @@ the crashed image must then be clean too, before anything recovered it, and Linu
 half of them deleted again, and until it is full) before LeandrOS gets it back. Linux must not stop the volume meanwhile, every other
 file must keep its contents, and LeandrOS must be able to write on it again.
 --full: the volume is filled up to 12 MiB first, with single free blocks between small files, so nodes and data go into those.
+--diozc: the volume is on an NVMe disk, the boots have `f2fs.diozc=1`, and most rewrites are O_DIRECT writes: in place, from the
+program's own pages, beside fsyncs of the same and of other files. Fails too when no byte went that way in any iteration.
 --beside: during the workload another program writes and fsyncs on the root volume the whole time, so both volumes
 write fsync records and checkpoints at once.
 """
@@ -519,7 +521,8 @@ def main(argv):
     known = 0
     keepfail = None
     fixed_cp = fixed_ws = None
-    beside = lxcp = full = False
+    beside = lxcp = full = diozc = False
+    zc = 0
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -553,11 +556,15 @@ def main(argv):
             lxcp = True
         elif a == "--full":
             full = True
+        elif a == "--diozc":
+            diozc = True
         else:
             sys.exit(__doc__)
         i += 1
     if linux:
         extra_cmd = (extra_cmd + " f2fs.lxchain=1").strip()
+    if diozc:
+        extra_cmd = (extra_cmd + " nvme.rw=1 f2fs.diozc=1").strip()  # NVMe disks are read-only without nvme.rw=1
     mnt = f"mount -t f2fs {'-o lxcp ' if lxcp else ''}LABEL={LABEL} /mnt/cr"
     seed = seed if seed is not None else int(time.time())
     rnd = random.Random(seed)
@@ -585,6 +592,8 @@ def main(argv):
                         "--size", f"{mib}M"], check=True, stdout=subprocess.DEVNULL)
         relabel(img)
     pci = "virtio-blk-pci,drive=crdisk" + (",disable-legacy=on" if arch == "aarch64" else "")
+    if diozc:
+        pci = "nvme,id=nvcr,serial=f2fscr -device nvme-ns,bus=nvcr,drive=crdisk,nsid=1"
     os.environ["LEANDROS_QEMU_EXTRA"] = (os.environ.get("LEANDROS_QEMU_EXTRA", "") +
                                          f" -drive if=none,id=crdisk,format=raw,file={img} -device {pci}").strip()
     src = os.path.join(REPO, f"leandros-limine-{arch}.img")
@@ -756,7 +765,7 @@ def main(argv):
         try:
             ser.pump(0.2)
             start = len(ser.buf)
-            driver._type_line(ser, f"/bin/f2fstest crash {d} {wseed}{' loop' if loop else ''}", 10.0 * driver.wait_scale(arch))
+            driver._type_line(ser, f"/bin/f2fstest crash {d} {wseed}{' loop' if loop else ' direct' if diozc else ''}", 10.0 * driver.wait_scale(arch))
             if how == "kill":
                 secs = rnd.uniform(4, 20)
                 ser.pump(secs)
@@ -791,6 +800,10 @@ def main(argv):
         print(f"iter {it}: {how}{(' ' + cmdline) if cmdline else ''}: workload printed {ops} lines "
               f"(setup {'done' if claims.setup else 'NOT done'}; {len(claims.a)} append files, "
               f"{len(claims.o_sync)} fsynced blocks, {len(claims.n)} new files)", flush=True)
+        if diozc:
+            n = max((int(x) for x in re.findall(r"^\s*ZC (\d+)\s*$", text, re.M)), default=0)
+            zc += n
+            print(f"iter {it}: {n >> 10} KiB written without a copy", flush=True)
         if how == "crashpt" and "FSYNC_FAIL" not in text and "WRITE_FAIL" not in text:
             print("    note: the crash point was not reached within 180 s", flush=True)
         ok, detail = fsck(img, strict_leaks=False)
@@ -829,6 +842,8 @@ def main(argv):
         prev = (d, claims, pre)
     if not keep and os.path.exists(boot_copy):
         os.unlink(boot_copy)
+    if diozc and not zc and not fails:
+        fails.append("no direct write went without a copy: nothing was tested")
     if known:
         print(f"f2fscrashtest: {known} time(s) Linux could not use the crashed volume because our journal was not at home yet (known; not with lxcp)")
     print(f"f2fscrashtest: {'PASS' if not fails else 'FAIL'} {fails}")

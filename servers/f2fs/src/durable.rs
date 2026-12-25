@@ -961,6 +961,12 @@ fn is_fresh(ms: &MountState, blk: u64) -> bool {
     ms.dur.fresh_pending.get(&seg).map_or(false, |m| m[b as usize / 64] & (1u64 << (b % 64)) != 0)
 }
 
+/// A crash after a write in place of data block `blk` leaves that write, or a part of it, and nothing else: no fsync record lists
+/// the block (only blocks allocated since the last checkpoint are listed), and no journal has an image of it.
+pub(crate) fn is_settled(ms: &MountState, blk: u64) -> bool {
+    !is_fresh(ms, blk) && !is_fresh_inflight(ms, blk) && !is_unsealed(ms, blk) && !ms.cache.jh.has(blk)
+}
+
 /// Namespace change of `ino` (`created`: its creation).
 pub(crate) fn ns_note(ms: &mut MountState, ino: u32, created: bool) {
     if ino == 0 { return; }

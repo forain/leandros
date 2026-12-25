@@ -35,6 +35,7 @@ pub(crate) struct JHomes {
 }
 impl JHomes {
     pub(crate) fn new(on: bool) -> Self { JHomes { on, cur: List::default(), next: List::default() } }
+    pub(crate) fn on(&self) -> bool { self.on }
     /// The mount found this journal in the durable pack (also what was home already: a crash replays it again).
     pub(crate) fn mounted(&mut self, homes: &[u32], main: u32) { if self.on { self.cur.fill(homes.iter().copied(), main); } }
     /// A checkpoint in flight journals these.

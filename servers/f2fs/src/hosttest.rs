@@ -41,6 +41,12 @@ fn kernel_like() {
 static SHIFTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Runs in the middle of each read command, as another CPU would.
 static IN_READ: Lock<Option<Box<dyn FnMut() + Send>>> = Lock::new(None);
+/// Runs once, while a direct write without a copy is under way.
+static IN_WRITE: Lock<Option<Box<dyn FnMut() + Send>>> = Lock::new(None);
+/// Such a write fails, or never completes; and how often the controller was stopped.
+static REFUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static HANG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static STOPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Block that cannot be read (of any disk).
 static UNREADABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 struct Disk { data: Lock<Vec<u8>>, log: Lock<Option<Vec<(usize, Vec<u8>)>>>, flushes: Lock<Vec<usize>>, writes_left: core::sync::atomic::AtomicUsize }
@@ -79,6 +85,21 @@ impl BlockDevice for Disk {
         if let Some(v) = &mut *self.log.lock().unwrap() { v.extend(b.chunks(4096).enumerate().map(|(i, c)| (o + i * 4096, c.to_vec()))); }
         Ok(())
     }
+    fn rw_pages(&self, write: bool, lba: u64, pages: &[u64]) -> Option<core::result::Result<(), BlkErr>> {
+        use core::sync::atomic::Ordering::Relaxed;
+        if !write { return None; }
+        if REFUSE.load(Relaxed) { return Some(Err(BlkErr::Io)); }
+        if HANG.load(Relaxed) { return Some(Err(BlkErr::Hung)); }
+        for (i, &p) in pages.iter().enumerate() {
+            // SAFETY: `dioztest` gives pages of its buffers.
+            let b = unsafe { core::slice::from_raw_parts(mm::phys_to_virt(p as usize) as *const u8, 4096) };
+            if let Err(e) = self.write_sectors(lba + i as u64, b) { return Some(Err(e)); }
+            let f = if i == pages.len() / 2 { IN_WRITE.lock().unwrap().take() } else { None };
+            if let Some(mut f) = f { f(); }
+        }
+        Some(Ok(()))
+    }
+    fn dma_epoch(&self) -> u64 { STOPS.load(core::sync::atomic::Ordering::Relaxed) }
     fn flush(&self) -> core::result::Result<(), BlkErr> {
         if let Some(v) = &*self.log.lock().unwrap() { self.flushes.lock().unwrap().push(v.len()); }
         Ok(())
@@ -93,6 +114,8 @@ impl BlockDevice for Disk {
 
 #[path = "lxcptest.rs"]
 mod lxcptest;
+#[path = "dioztest.rs"]
+mod dioztest;
 
 fn repo() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..") }
 /// Files of this run; removed with the value (not in a forked child, which leaves by `_exit`).
@@ -170,6 +193,7 @@ fn on_the_host() {
     if std::env::var_os("DIOZC_ONLY").is_some() {
         drivers::nvidia_probe::set_cmdline("f2fs.jguard=1");
         for evict in [false, true] { journal_keeps_later_fsync(evict); }
+        dioztest::run();
         return;
     }
     rename_exchange();
@@ -194,6 +218,7 @@ fn on_the_host() {
     lxcptest::run();
     drivers::nvidia_probe::set_cmdline("f2fs.jguard=1");
     for evict in [false, true] { journal_keeps_later_fsync(evict); }
+    dioztest::run();
 }
 
 /// A data block that a checkpoint wrote through its journal (it was bound by a record then), changed and fsynced again after

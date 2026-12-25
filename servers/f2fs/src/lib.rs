@@ -22,6 +22,7 @@ use spin::Mutex;
 mod cpflags;
 mod evictflag;
 mod jhomes;
+mod diozc;
 mod vol;
 mod vermap;
 mod lxchain;
@@ -970,6 +971,20 @@ impl BlockCache {
 
     /// Install generation of `blk` (see `gens`).
     fn blk_gen(&self, blk: u64) -> u32 { self.gens[Self::gen_idx(blk)] }
+
+    /// What was read of `blk` before now may not enter the cache.
+    fn bump_gen(&mut self, blk: u64) { let g = Self::gen_idx(blk); self.gens[g] = self.gens[g].wrapping_add(1); }
+
+    /// Drop the cached copy of `blk` if it is clean.
+    fn forget_clean(&mut self, blk: u64) {
+        let Some(i) = self.find(blk) else { return };
+        if self.pinned(i) { return; }
+        self.hash_remove(i);
+        self.meta[i].blk_no = NULL_BLK;
+        self.meta[i].uep = 0;
+        self.lru_unlink(i);
+        self.lru_push_back(i);
+    }
 
     /// A request starts in no-I/O mode.
     fn probe_start(&mut self) {
@@ -2086,6 +2101,9 @@ struct MountState {
     dio_ino:      Option<u32>,
     /// The wait for them was given up: `dio_quiesce` answers false.
     dio_refused:  bool,
+    /// Direct writes without a copy that are under way (`diozc`), and: no new ones, a remount to read-only waits for them.
+    dio_running:  diozc::Running,
+    dio_nowr:     bool,
     /// Atomic checkpoints, roll-forward fsync, node-id reuse (lane f2fsync).
     dur:          durable::Durable,
     /// The magazine slot the current run's open took (applied only when the run is kept: `mag_post`).
@@ -3945,6 +3963,9 @@ fn dio_write(port: u32, slot: usize, buf: u64, total: usize, at: WritePos, calle
         if ino != 0 && !dio_sync_cache(port, ino) { return (-5, pos); }
     }
     vfs_server::F2FS_DIO_WRITES.fetch_add(1, atomic::Ordering::Relaxed);
+    if let (true, WritePos::At(p), Some(s)) = (diozc::on(), at, slot_fast(port, slot)) {
+        return diozc::write(port, slot, s.ino.load(atomic::Ordering::Acquire), buf, total, p, caller_pid);
+    }
     write_at(port, slot, buf, total, at, caller_pid)
 }
 
@@ -9569,6 +9590,13 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     }
     // A block was lost, or writing would drop something: this mount is read-only and stays so.
     let mut lost = salvage;
+    diozc::read_knob();
+    if diozc::late(dev_idx) {
+        dbg_str("[F2FS] "); dbg_str(virtio_blk::dev_path(dev_idx));
+        dbg_str(": a write that timed out may still reach the disk: read-only until the controller was reset and the volume is mounted again\n");
+        read_only = true;
+        lost = true;
+    }
     let dev_blocks = virtio_blk::raw_geometry(dev_idx).map_or(0, |g| g.1 / BLOCK_SIZE as u64);
     let sb = loop {
         let sb = SbInfo::parse(&block0)?;
@@ -10027,6 +10055,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).space_short).write(false);
         core::ptr::addr_of_mut!((*p).dio_ino).write(None);
         core::ptr::addr_of_mut!((*p).dio_refused).write(false);
+        core::ptr::addr_of_mut!((*p).dio_running).write(diozc::Running::default());
+        core::ptr::addr_of_mut!((*p).dio_nowr).write(false);
         core::ptr::addr_of_mut!((*p).dur).write(durable::Durable::new(cp.ver, cp.active_pack));
         core::ptr::addr_of_mut!((*p).open_files).write(alloc::vec::Vec::new());
         core::ptr::addr_of_mut!((*p).cache).write(BlockCache::new(cache, &CP_SEQ[place.idx]));
@@ -10425,13 +10455,13 @@ pub fn unmount_ex(mount_point: &str, port: u32) -> Option<isize> {
                     if m.mounting || shown_elsewhere(m.dev) { return Some(-16); }
                     m.unmounting = true;
                     if _ends.is_none() { _ends = Some(fscore::detach::Finalizing::new(Some(m.dev))); }
-                    Some((m.port, m.trim_lock.clone()))
+                    Some((m.port, m.trim_lock.clone(), m.dio_running.clone()))
                 }
                 None => None,
             }
         };
         // Wait for the FITRIM batch on its way; `unmounting` ends that FITRIM and lets no other start.
-        let early_port = early_port.map(|(port, trim)| { drop(trim.lock()); port });
+        let early_port = early_port.map(|(port, trim, dio)| { drop(trim.lock()); diozc::drain(&dio); port });
         let early_sv = early_port.and_then(fsimpl::unregister_early);
         let g = lock_vol(port).filter(|m| m.mount_prefix == mount_point);
         if g.as_ref().map(|m| m.port) == early_port { break (g, early_sv); }
@@ -10554,7 +10584,10 @@ pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> 
     let Some(_one) = RO_SWITCH.lock_killable() else { fsimpl::log_lost("remount read-only", &lost); return -4 };
     let _stay = sched::ksync::must_finish();
     if ro && !done() { fsimpl::stop_stores(port); }
+    // The last checkpoint has to come after the end of every direct write: that one needs the lock.
+    if ro { if let Some(dio) = lock_vol(port).map(|mut m| { m.dio_nowr = true; m.dio_running.clone() }) { diozc::drain(&dio); } }
     let r = remount_locked(port, ro, &busy, counted, forced.then_some(&mut lost));
+    if ro { if let Some(mut m) = lock_vol(port) { m.dio_nowr = false; } }
     if forced { fsimpl::log_lost("remount read-only", &lost); }
     // Refused or failed: `Serve` follows what the volume is now.
     if r != 0 {

@@ -87,7 +87,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 let seed = if argc >= 4 {
                     arg(argv, 3).iter().fold(0u64, |a, &c| a * 10 + (c.wrapping_sub(b'0')) as u64)
                 } else { 1 };
-                return crash::crash(dir, seed, argc >= 5 && arg(argv, 4) == b"loop");
+                return crash::crash(dir, seed, argc >= 5 && arg(argv, 4) == b"loop", argc >= 5 && arg(argv, 4) == b"direct");
             }
             b"crashscan" => return crash::crashscan(dir),
             b"wberr" => return wberr::wberr(dir),
@@ -134,6 +134,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             b"rerrmount" if argc >= 6 => return rerr::mounts(dir, arg(argv, 3), arg(argv, 4), arg(argv, 5)),
             b"rerrcheck" => return rerr::check(dir),
             b"odirect" => return odirect::odirect(dir),
+            b"odwrite" => return odirect::odwrite(dir),
             b"odreuse" if argc >= 4 => return odreuse::odreuse(dir, arg(argv, 3)),
             b"renamedir" => return odreuse::renamedir(dir),
             b"ogen" => return ogen::ogen(dir),

@@ -910,7 +910,7 @@ SUITES = {
     "ostree": ["/bin/f2fstest ostree /home/ostreetest 1 2 1500"],
     "orphanreuse": ["/bin/f2fstest orphanreuse /home/orphanreuse"],
     # lane odirect: O_DIRECT on f2fs /home (alignment, holes, coherency, EFAULT, fork, statx DIOALIGN).
-    "odirect": ["/bin/f2fstest odirect /home"],
+    "odirect": ["/bin/f2fstest odirect /home", "/bin/f2fstest odwrite /home"],
     # lane f2fsbusy: f2fs plain umount is EBUSY with an open fd / live mapping / cwd inside; dirty mmap data survives umount+remount.
     "umountbusy": ["/bin/f2fstest umountbusy /home"],
     "umountbusyrep": ["/bin/exectest"] + ["/bin/f2fstest umountbusy /home"] * 30,  # is /home ever busy without a user? Opt-in.
@@ -1486,6 +1486,7 @@ SUITES = {
     "evbtn": ["host:evbtntest.py"],
     "evclock": ["host:evclocktest.py"],
     "f2fscp": ["host:f2fscptest.py"],
+    "f2fsdiozc": ["host:f2fscrashtest.py --diozc", "host:f2fscrashtest.py --diozc --linux --iters 4", "host:f2fsdiotest.py --dev nvme --zcwrite"],  # f2fs.diozc=1: direct writes from the program's pages
     "f2fscrash": ["host:f2fscrashtest.py", "host:f2fscrashtest.py --loop --iters 2"],
     "f2fsogen": ["host:f2fsogentest.py"],  # f2fs open must not return a nid-reused file (opendelay_us knob), nor may a change by path reach it (pindelay_us)
     "f2fsmag": ["host:f2fsmagtest.py"],  # open-slot magazine (f2fs.fastopen=3): parallel RO opens, unmount in flight, remount reuse

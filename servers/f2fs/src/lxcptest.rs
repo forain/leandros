@@ -168,7 +168,7 @@ fn mounted(tmp: &Tmp, img: &[u8], opts: &str, promises: &[Promise], what: &str) 
 }
 
 /// The states a power cut can leave: after `n` writes, those before the last flush and `pick` of the others.
-fn cut(base: &[u8], log: &[(usize, Vec<u8>)], flushes: &[usize], n: usize, mut pick: impl FnMut() -> bool) -> Vec<u8> {
+pub(super) fn cut(base: &[u8], log: &[(usize, Vec<u8>)], flushes: &[usize], n: usize, mut pick: impl FnMut() -> bool) -> Vec<u8> {
     let sure = flushes.iter().rev().find(|&&x| x <= n).copied().unwrap_or(0);
     let mut img = base.to_vec();
     for (k, (at, b)) in log[..n].iter().enumerate() { if k < sure || pick() { img[*at..*at + b.len()].copy_from_slice(b); } }
