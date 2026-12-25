@@ -15499,16 +15499,11 @@ fn fuse_sb_destroy(root: &[u8]) {
     let Ok(prefix) = core::str::from_utf8(root) else { return };
     let Some((port, plen)) = vfs::route_port_of(root) else { return };
     if plen != root.len() { return; }
-    let Ok((gone, later, _stay)) = fuse_server::unmount(prefix, port, true) else { return };
-    let d = FuseDetached(gone);
-    if later || fscore::detach::Detached::busy(&d) {
-        fscore::detach::register(alloc::sync::Arc::new(d));
-        crate::fsdetach::start_reaper();
-        crate::fstype::reap_detached();
-    } else {
-        let mark = gone.mark();
-        crate::fstype::unmount_apart(move || { gone.finish(); drop(mark); }, false);
-    }
+    let Ok((gone, _later, _stay)) = fuse_server::unmount(prefix, port, true) else { return };
+    // Its end waits for the last user, and for the daemon in a thread of its own.
+    fscore::detach::register(alloc::sync::Arc::new(FuseDetached(gone)));
+    crate::fsdetach::start_reaper();
+    crate::fstype::reap_detached();
 }
 
 /// mount(2) of a FUSE file system in a mount namespace of its own (Linux allows it to whoever may mount there): a hidden superblock
