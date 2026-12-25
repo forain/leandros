@@ -206,9 +206,41 @@ Before (3), an unresolvable kernel fault on a user address killed the task with 
 
 ## Design decisions
 
-### W^X is enforced, at both entry points
+<a id="wx-is-enforced-at-both-entry-points"></a>
+### W^X: no memory is writable and executable at once
 
-`sys_mmap` returns `EINVAL` for `PROT_WRITE|PROT_EXEC` ([kernel/src/syscall.rs](../../kernel/src/syscall.rs)), and `AddressSpace::mprotect` refuses the same combination. The RW → RX flip JITs use is supported: `mprotect` splits VMAs at the range boundaries and re-installs every already-faulted page with the new flags, then flushes. Firefox's JIT is configured W^X rather than the kernel relaxing the policy. *Cost:* a one-shot RWX `mmap` (an occasional LLVM RuntimeDyld pattern) gets `EINVAL`; nothing in the shipped software set uses it.
+This is a decision (2026-12-25), not a gap: there is no exception for a program, no boot argument and no `personality` that turns it off. Linux allows such memory, so a few programs need a setting. *Why:* a bug that writes to memory cannot place code that runs.
+
+| Request | Answer |
+|---|---|
+| `mmap` with `PROT_WRITE\|PROT_EXEC`, any kind of mapping | `EINVAL` (`sys_mmap`, [kernel/src/syscall.rs](../../kernel/src/syscall.rs)) |
+| `mprotect` to `PROT_WRITE\|PROT_EXEC` | `EINVAL`, the protection stays as it was (`mprotect_begin`, [mm/src/vmm.rs](../../mm/src/vmm.rs)) |
+| `shmat` with `SHM_EXEC` and without `SHM_RDONLY` | `EINVAL` ([kernel/src/sysvipc.rs](../../kernel/src/sysvipc.rs)) |
+| `PT_LOAD` segment with `PF_W` and `PF_X`, in a program or its loader | no error: it is mapped without write, so a store into it is `SIGSEGV` ([elf/src/lib.rs](../../elf/src/lib.rs)) |
+
+Errors that are found first (`EACCES` on a `noexec` mount, `ENOMEM` for a hole or a limit) are given instead. A shared library is mapped by the dynamic loader with `mmap`, so one with such a segment does not load, nor does one with text relocations (`DT_TEXTREL`).
+
+The rule is per mapping. A program that makes code at run time has two ways: write first, then `mprotect` to read and execute (and back); or map one memfd twice, once writable and once executable. Tests: `wx_*` in `memtest`, `wx_segment_*` in `exectest`.
+
+**Programs that need a setting.** "Run" means run on LeandrOS; the others are taken from the named source (read 2026-12-25) and were **not run here**.
+
+| Program | Setting | Source |
+|---|---|---|
+| QEMU with TCG | `-accel tcg,split-wx=on`; without it QEMU stops at the start. Run ([farmvm.md](../development/farmvm.md)) | QEMU manual, "split-wx" |
+| Firefox | `javascript.options.content_process_write_protect_code` = `true`; set in the shipped [policy](../../ports/firefox/leandros-policy.js). Run | `StaticPrefList.yaml` (off by default except on OpenBSD) |
+| Node.js, V8 | `--jitless`: no executable memory at run time. Much slower; V8's text says WebAssembly does not work with it. Not run | Node.js `cli.md`; v8.dev/blog/jitless |
+| WebKitGTK, JavaScriptCore | `JSC_useJIT=0` in the environment: no executable pages for the JIT. Slower. Not run | `OptionsList.h`, `Options.cpp` |
+| PHP, regular expressions | `pcre.jit=0`; PHP's own warning names it for this case. Not run | `ext/pcre/php_pcre.c` |
+| PHP, thread-safe build with the opcache JIT | `opcache.jit_buffer_size=0` (no JIT). A build without thread safety changes between writable and executable and needs nothing. Not run | `ext/opcache/jit/zend_jit.c` (`zend_jit_unprotect`), PHP manual |
+
+**Leave these at their default**, which already keeps the rule according to the source; not run here: .NET (`EnableWriteXorExecute` is 1, `clrconfigvalues.h`), LuaJIT (`LUAJIT_SECURITY_MCODE` is not 0, `lj_mcode.c`), Erlang/OTP 26 or later (no `+JMsingle true` and no `+JPperf true`, which ask for memory with all three rights, `erl` manual).
+
+**No setting known:**
+
+- OpenJDK (HotSpot): on Linux it takes the memory of its code cache with all three rights (`os_linux.cpp`, `commit_memory_impl`), and no option that changes this was found. Expect it not to start; not run.
+- Python `ctypes` callbacks (`CFUNCTYPE` around a Python function): `MemoryError`, run. CPython's own allocator asks for all three rights (`Modules/_ctypes/malloc_closure.c`); one built to use `ffi_closure_alloc` depends on libffi.
+- Libraries with text relocations or a writable and executable segment: they must be built again without.
+- Programs that map memory with all three rights once and never change it; none is known in the shipped software.
 
 <a id="smap-is-a-discipline-here-not-a-hardware-feature"></a>
 ### SMEP/SMAP and PAN are on; `uaccess` is the only way in

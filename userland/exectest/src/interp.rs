@@ -567,6 +567,32 @@ unsafe fn test_race(dir: &[u8], root: bool) -> c_int {
     f
 }
 
+/// A segment that asks for write and execute gets no write (W^X): the program starts, and a store into it is a fault.
+unsafe fn test_wx_segment(dir: &[u8]) -> c_int {
+    extern "C" { fn pwrite(fd: c_int, buf: *const u8, n: usize, off: i64) -> isize; }
+    const FLAGS: i64 = 64 + 4; // p_flags of the only program header
+    const ENTRY: i64 = 64 + 56;
+    // Store to the entry itself; what follows is the rest of `code`, which exits.
+    #[cfg(target_arch = "x86_64")]
+    const STORE: [u8; 8] = [0x88, 0x05, 0xfa, 0xff, 0xff, 0xff, 0x90, 0x85]; // mov [rip-6],al; nop; the old byte
+    #[cfg(target_arch = "aarch64")]
+    const STORE: [u8; 8] = [0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0xb9]; // adr x0,.; str w0,[x0]
+    let prog = Path::new(dir, b"/.interp-wx\0");
+    let patch = |off: i64, b: &[u8]| {
+        let d = open(prog.s().as_ptr(), O_WRONLY);
+        let ok = d >= 0 && pwrite(d, b.as_ptr(), b.len(), off) == b.len() as isize;
+        if d >= 0 { close(d); }
+        ok
+    };
+    let mut f = 0;
+    if !write_elf(prog.s(), 0o755, GOOD, false, None) || !patch(FLAGS, &7u32.to_le_bytes()) { return fail_at(b"wx_segment_stage\0", 1) as c_int ^ 1; }
+    if !expect(b"wx_segment_starts\0", run_as_user(prog.s(), b"x\0", nothing), GOOD as c_int) { f += 1; }
+    let faults = patch(ENTRY, &STORE) && run_as_user(prog.s(), b"x\0", nothing).is_none();
+    if !report(b"wx_segment_store_faults\0", faults) { f += 1; }
+    unlink(prog.s().as_ptr());
+    f
+}
+
 /// All cases in tmpfs and on the root file system, or only in `dir`.
 pub unsafe fn run_all(dir: Option<&[u8]>) -> c_int {
     let root = geteuid() == 0;
@@ -575,6 +601,7 @@ pub unsafe fn run_all(dir: Option<&[u8]>) -> c_int {
         let d = dir.unwrap_or(d);
         f += test_rules(d, root);
         f += test_special(d);
+        f += test_wx_segment(d);
         if root { f += test_noexec(d) + test_nosuid(d) + test_foreign_dir(d); }
         f += test_race(d, root);
         if dir.is_some() { break; }
