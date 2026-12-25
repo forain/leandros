@@ -111,11 +111,11 @@ def main(argv):
         if ok and zcwrite:
             ok, o = run(f"/bin/f2fstest odirect {MNT}", 300)
             verdict("odirect", ok and "PASS odirect" in o)
-            zc = "$(sed -n 's/^dio_zc_bytes[^0-9]*//p' /proc/f2fsstat)"
-            ok, o = run(f"a={zc}; /bin/f2fstest odwrite {MNT}; r=$?; b={zc}; echo ZC=$((b-a)).; [ $r = 0 ]", 600)
-            m = re.search(r"ZC=(\d+)\.", o)
+            ok, o = run(f"cat /proc/f2fsstat; /bin/f2fstest odwrite {MNT}; r=$?; cat /proc/f2fsstat; [ $r = 0 ]", 600)
+            zc = [int(n) for n in re.findall(r"^dio_zc_bytes\D*(\d+)", o, re.M)]
+            zc = zc[1] - zc[0] if len(zc) == 2 else -1
             # (the direct reads of the test are 2 MiB at most)
-            verdict("odwrite", ok and "PASS odwrite" in o and m is not None and int(m.group(1)) > 64 << 20, f"({m.group(1) if m else '?'} bytes without a copy)")
+            verdict("odwrite", ok and "PASS odwrite" in o and zc > 64 << 20, f"({zc} bytes without a copy)")
         for op in ("punch", "zero", "trunc") if ok and not zcwrite else ():
             ok, o = run(f"/bin/f2fstest odreuse {MNT} prep && umount {MNT} && {mount}", 300)
             if not (ok and "PASS odreuse prep" in o):
@@ -139,7 +139,7 @@ def main(argv):
         verdict("fsck", fk.returncode == 0)
         if boot_copy and os.path.exists(boot_copy):
             os.unlink(boot_copy)
-    allok = all(results.values()) and "renamedir" in results
+    allok = all(results.values()) and ("odwrite" if zcwrite else "renamedir") in results
     print(f"f2fsdiotest --dev {dev}: {'PASS' if allok else 'FAIL'}")
     return 0 if allok else 1
 
