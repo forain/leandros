@@ -408,10 +408,12 @@ fn copied_with_below(t: &mut T) {
                 if !fs::metadata(&top).is_ok() { return 5; }
                 if fs::metadata(&low).is_ok() {
                     // Known deviation (card ns0-covered-mounts): an overlay on another mount is served at its own path, which the walk
-                    // still finds below the parent. Only this step is let through, and only for a mount that is off the list.
+                    // still finds below the parent. Only this step is let through, and only for a mount that is off the list. With
+                    // vfs.mnttree=1 it is a failure.
                     let listed = info(&sub).is_some();
-                    println!("{name}: still seen after umount, in mountinfo: {listed}{}", if on == "overlay" && !listed { " (known: ns0-covered-mounts)" } else { "" });
-                    if on != "overlay" || listed { return 6; }
+                    let known = on == "overlay" && !listed && !tree_on();
+                    println!("{name}: still seen after umount, in mountinfo: {listed}{}", if known { " (known: ns0-covered-mounts)" } else { "" });
+                    if !known { return 6; }
                 }
                 if um_err(&m) != 0 || fs::metadata(&top).is_ok() { return 4; }
                 0
@@ -2370,10 +2372,13 @@ fn umount_below(t: &mut T) {
     let _ = fs::remove_dir(format!("{a}/sub"));
 }
 
+/// `vfs.mnttree=1`: the first mount namespace has a tree of mounts, like the others.
+fn tree_on() -> bool { fs::read_to_string("/proc/cmdline").unwrap_or_default().split_whitespace().any(|o| o == "vfs.mnttree=1") }
+
 /// A newer mount covers the older ones below it, and umount takes one copy of a mount that is there twice, or all of a shared one
 /// (`vfs.mnttree=1`).
 fn covered(t: &mut T) {
-    if !fs::read_to_string("/proc/cmdline").unwrap_or_default().split_whitespace().any(|o| o == "vfs.mnttree=1") { println!("mo_cover: SKIP (vfs.mnttree=1 is off)"); return; }
+    if !tree_on() { println!("mo_cover: SKIP (vfs.mnttree=1 is off)"); return; }
     let (a, b, c) = (d("a"), d("b"), d("c"));
     let tmpfs = |at: &str| mnt(&["-t", "tmpfs", "none", at]).0 == 0;
     let bind = |from: &str, at: &str| mnt(&["--bind", from, at]).0 == 0;
