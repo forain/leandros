@@ -506,7 +506,9 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
                 // derived: a block whose LSN field is all ones (remote attribute value blocks are
                 // written outside the log and carry no LSN) never wins the comparison: Linux replays
                 // over it (xd2-1: a leaf block replayed over a stale remote-value block).
-                if bl != u64::MAX && bl >= lsn {
+                // An equal one does not win either: two small checkpoints that begin in the same record have the same LSN, and
+                // the block may carry it from the first of them. Both are in the log, so replaying them in order is right.
+                if bl != u64::MAX && bl > lsn {
                     self.stats.bufs_skipped_lsn += 1;
                     return Ok(());
                 }
@@ -648,18 +650,20 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
         }
         let mut buf = self.read(it.blkno, it.len)?;
         let off = it.boff as usize;
-        {
+        let own = {
             let d = &buf[off..off + isz];
             if be16(d, 0) != DINODE_MAGIC {
                 return Err(LogError::Corrupt("inode magic on disk"));
             }
             // an inode of another volume or another place (old file data) has no say, as in `own_lsn`
             let own = d[4] == 3 && be64(d, 152) == it.ino && d[160..176] == sb.block_uuid()[..];
-            if own && be64(d, 112) >= lsn {
+            // (equal: as for buffers, the next checkpoint of the same record)
+            if own && be64(d, 112) > lsn {
                 self.stats.inodes_skipped_lsn += 1;
                 return Ok(());
             }
-        }
+            own
+        };
         let mut ri = it.regions.iter();
         let dip = &mut buf[off..off + isz];
         if it.fields & ILOG_CORE != 0 {
@@ -667,7 +671,13 @@ impl<'a, D: BlockDev> Ctx<'a, D> {
             if core.len() != DINODE_CORE_SIZE {
                 return Err(LogError::Unsupported("inode core size (only v3 inodes)"));
             }
+            // derived: the link of the unlinked list (96) travels only in the logged cluster buffer. Linux writes "none" into every
+            // item, also for an inode in the middle of a list: taken from there, those behind it would be lost.
+            let next: [u8; 4] = [dip[96], dip[97], dip[98], dip[99]];
             log_core_to_disk(core, &mut dip[..DINODE_CORE_SIZE], lsn);
+            if own {
+                dip[96..100].copy_from_slice(&next);
+            }
         }
         // forkoff comes from the (logged or on-disk) core: the attribute fork starts there, so it
         // must lie inside the inode, or every fork copy below would run off the buffer.
