@@ -31,27 +31,27 @@ fn name(n: &str) -> Vec<u8> {
 
 #[test]
 fn the_controller_names_families() {
-    let m = msgs(generic(&req(16, 5, 7, &name("nlctrl")), 99).unwrap());
+    let m = msgs(generic(&req(16, 5, 7, &name("nlctrl")), 99, &Two(false)).unwrap());
     assert_eq!(m.len(), 2);
     assert_eq!((at16(&m[0], 4), at16(&m[0], 6), at32(&m[0], 8), at32(&m[0], 12), m[0][16]), (16, 0, 7, 99, 1));
     assert_eq!(&m[0][20..32], &[11, 0, 2, 0, b'n', b'l', b'c', b't', b'r', b'l', 0, 0]);
     assert_eq!(&m[0][32..40], &[6, 0, 1, 0, 16, 0, 0, 0]);
     assert_eq!(err(&m[1]), 0);
-    for n in ["ethtool", "nl80211", "nlctr", "nlctrl2", ""] { assert_eq!(err(&msgs(generic(&req(16, 1, 1, &name(n)), 1).unwrap())[0]), 2); }
-    let m = msgs(generic(&req(16, 0x301, 3, &[3, 1, 0, 0]), 1).unwrap());
-    assert_eq!((m.len(), at16(&m[0], 6), at16(&m[1], 4)), (2, 2, 3));
+    for n in ["nl80211", "nlctr", "nlctrl2", ""] { assert_eq!(err(&msgs(generic(&req(16, 1, 1, &name(n)), 1, &Two(false)).unwrap())[0]), 2); }
+    let m = msgs(generic(&req(16, 0x301, 3, &[3, 1, 0, 0]), 1, &Two(false)).unwrap());
+    assert_eq!((m.len(), at16(&m[0], 6), at16(&m[2], 4)), (3, 2, 3));
     for (ty, body, e) in [(17, &[3u8, 1, 0, 0][..], 2), (16, &[], 22), (16, &[3, 1, 0, 0], 22), (16, &[9, 1, 0, 0], 95), (16, &[3, 1, 0, 0, 5, 0, 1, 0, 16], 22)] {
-        assert_eq!(err(&msgs(generic(&req(ty, 1, 1, body), 1).unwrap())[0]), e);
+        assert_eq!(err(&msgs(generic(&req(ty, 1, 1, body), 1, &Two(false)).unwrap())[0]), e);
     }
     // No request, a control message, and one that is longer than what was sent.
-    for r in [req(16, 0, 1, &name("nlctrl")), req(3, 1, 1, &[]), req(16, 1, 1, &name("nlctrl"))[..20].to_vec()] { assert!(generic(&r, 1).unwrap().is_empty()); }
+    for r in [req(16, 0, 1, &name("nlctrl")), req(3, 1, 1, &[]), req(16, 1, 1, &name("nlctrl"))[..20].to_vec()] { assert!(generic(&r, 1, &Two(false)).unwrap().is_empty()); }
 }
 
 fn v4(n: u8) -> [u8; 16] { let mut a = [0; 16]; a[10..12].fill(255); a[12..].copy_from_slice(&[10, 0, 0, n]); a }
 struct Some_(usize);
 impl Sockets for Some_ {
-    fn inet(&self, proto: Proto, v6: bool) -> Option<Vec<InetRow>> {
-        let row = |local, remote, st, inode| InetRow { local, remote, st, txq: 3, rxq: 5, uid: 1000, inode };
+    fn inet(&self, proto: Proto, v6: bool, info: bool) -> Option<Vec<InetRow>> {
+        let row = |local, remote, st, inode| InetRow { local, remote, st, txq: 3, rxq: 5, uid: 1000, inode, info: info.then(|| vec![7; 104]) };
         if v6 { return Some(vec![row(([1; 16], 80), ([2; 16], 9), 1, 70)]); }
         let mut any = [0; 16];
         any[10..12].fill(255);
@@ -63,7 +63,7 @@ impl Sockets for Some_ {
     }
     fn unix(&self) -> Option<Vec<UnixRow>> {
         if self.0 == 0 { return None; }
-        Some(vec![UnixRow { ty: 1, st: 10, inode: 80, uid: 5, name: b"/run/x".to_vec() }, UnixRow { ty: 2, st: 7, inode: 81, uid: 0, name: vec![b'a'; 300] }])
+        Some(vec![UnixRow { ty: 1, st: 10, inode: 80, uid: 5, name: b"/run/x".to_vec(), peer: 0 }, UnixRow { ty: 2, st: 7, inode: 81, uid: 0, name: vec![b'a'; 300], peer: 80 }])
     }
 }
 fn inet_req(flags: u16, fam: u8, proto: u8, states: u32, id: &[u8]) -> Vec<u8> {
@@ -102,7 +102,7 @@ fn sockets_are_listed_by_state() {
 fn one_send_is_little_more_than_one_list() {
     struct Counted(std::cell::Cell<u32>, bool);
     impl Sockets for Counted {
-        fn inet(&self, p: Proto, v6: bool) -> Option<Vec<InetRow>> { self.0.set(self.0.get() + 1); Some_(3).inet(p, v6) }
+        fn inet(&self, p: Proto, v6: bool, info: bool) -> Option<Vec<InetRow>> { self.0.set(self.0.get() + 1); Some_(3).inet(p, v6, info) }
         fn unix(&self) -> Option<Vec<UnixRow>> { self.0.set(self.0.get() + 1); Some_(3).unix() }
         fn stop(&self) -> bool { self.1 }
     }
@@ -164,4 +164,65 @@ fn unix_sockets_and_bad_requests() {
                    (req(21, 1, 1, &[2, 6, 0, 0]), 95), (req(18, 1, 1, &[2, 6, 0, 0]), 22), (req(20, 1, 1, &[1, 0, 0, 0]), 22)] {
         assert_eq!(err(&ask(&r)[0]), e);
     }
+}
+
+/// The details of a TCP connection and the other end of a unix socket come only when they are asked for.
+#[test]
+fn details_and_peers() {
+    let mut r = inet_req(0x301, 2, 6, 1 << 1, &[]);
+    r[18] = 2;
+    let m = ask(&r);
+    assert_eq!((m.len(), m[0].len()), (3, 16 + 72 + 108));
+    assert_eq!(m[0][88..96], [108, 0, 2, 0, 7, 7, 7, 7]);
+    // Without and with them in one send.
+    let m = ask(&[inet_req(0x301, 2, 6, 1 << 1, &[]), r].concat());
+    assert_eq!([m[0].len(), m[3].len()], [88, 196]);
+    let mut b = vec![1, 0, 0, 0];
+    for x in [!0u32, 0, 4, !0, !0] { b.extend_from_slice(&x.to_ne_bytes()); }
+    let m = ask(&req(20, 0x301, 1, &b));
+    assert_eq!((m[0].len(), &m[1][32..]), (32, &[8, 0, 2, 0, 80, 0, 0, 0][..]));
+}
+
+struct Two(bool);
+impl Links for Two {
+    fn eth(&self) -> Option<Vec<EthLink>> {
+        Some(vec![EthLink { index: 1, name: b"lo".to_vec(), up: true, speed: 0, full: false }, EthLink { index: 2, name: b"eth0".to_vec(), up: true, speed: 1000, full: true }])
+    }
+    fn has_wifi(&self) -> bool { self.0 }
+    fn wifi(&self) -> Option<Vec<WifiLink>> {
+        Some(vec![WifiLink { index: 3, name: b"wlan0".to_vec(), mac: [1; 6], bssid: Some([2; 6]), ssid: b"net".to_vec(), freq: 2437, dbm: -50, kbps: 65000 }])
+    }
+    fn seen(&self) -> Option<Vec<BssRow>> {
+        Some([2, 4].map(|n| BssRow { index: 3, bssid: [n; 6], ssid: vec![b'x'; 32], freq: 2437, dbm: -60 }).into())
+    }
+}
+fn has(m: &[u8], b: &[u8]) -> bool { m.windows(b.len()).any(|w| w == b) }
+
+#[test]
+fn ethtool_reads_a_link() {
+    let to = |cmd: u8, n: &str| [&[cmd, 1, 0, 0, 9 + n.len() as u8, 0, 1, 128, 5 + n.len() as u8, 0, 2, 0], n.as_bytes(), &[0]].concat();
+    let ask = |flags, b: &[u8]| msgs(generic(&req(20, flags, 1, b), 1, &Two(false)).unwrap());
+    let m = ask(1, &to(4, "eth0"));
+    assert_eq!((m.len(), at16(&m[0], 4), m[0][16]), (1, 20, 4));
+    assert!(has(&m[0], &[8, 0, 5, 0, 232, 3, 0, 0, 5, 0, 6, 0, 1]));
+    assert!(has(&ask(1, &to(4, "lo"))[0], &[8, 0, 5, 0, 255, 255, 255, 255, 5, 0, 6, 0, 255]));
+    assert!(has(&ask(1, &to(6, "eth0"))[0], &[5, 0, 2, 0, 1]));
+    assert_eq!([err(&ask(1, &to(6, "eth1"))[0]), err(&ask(1, &to(9, "eth0"))[0]), err(&ask(1, &[6, 1, 0, 0])[0])], [19, 95, 22]);
+    assert_eq!(ask(0x301, &[2, 1, 0, 0]).len(), 3);
+}
+
+#[test]
+fn nl80211_reads_the_station() {
+    let ask = |flags, b: &[u8]| msgs(generic(&req(21, flags, 1, b), 1, &Two(true)).unwrap());
+    let at = |cmd: u8, ix: u8| [cmd, 0, 0, 0, 8, 0, 3, 0, ix, 0, 0, 0];
+    let m = ask(0x301, &[5, 0, 0, 0]);
+    assert_eq!((m.len(), m[0][16]), (2, 7));
+    assert!(has(&m[0], b"wlan0\0") && has(&m[0], &[7, 0, 0x34, 0, b'n', b'e', b't']));
+    assert!(has(&ask(0x301, &at(17, 3))[0], &[5, 0, 7, 0, 206]));
+    let m = ask(0x301, &at(32, 3));
+    let used = |m: &[u8]| has(m, &[8, 0, 9, 0, 1, 0, 0, 0]);
+    assert_eq!((m.len(), used(&m[0]), used(&m[1])), (3, true, false));
+    assert_eq!([err(&ask(1, &at(5, 2))[0]), err(&ask(0x301, &at(33, 3))[0]), err(&ask(1, &at(17, 3))[0])], [19, 95, 2]);
+    // Not there without the option.
+    assert_eq!(err(&msgs(generic(&req(21, 1, 1, &at(5, 3)), 1, &Two(false)).unwrap())[0]), 2);
 }

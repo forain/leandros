@@ -92,7 +92,7 @@ fn table(w: &mut dyn Write, name: &str, cols: &[(&str, u64)]) {
 fn tcp_count(ns: u16, st: impl Fn(u8, u32) -> bool) -> Option<u64> {
     let of = procnet::SocketsOf(ns);
     let mut n = 0;
-    for v6 in [false, true] { n += of.inet(Proto::Tcp, v6)?.iter().filter(|r| st(r.st, r.inode)).count() as u64; }
+    for v6 in [false, true] { n += of.inet(Proto::Tcp, v6, false)?.iter().filter(|r| st(r.st, r.inode)).count() as u64; }
     Some(n)
 }
 
@@ -155,7 +155,7 @@ pub(crate) fn netstat(w: &mut dyn Write, ns: u16) {
 
 pub(crate) fn sockstat(w: &mut dyn Write, ns: u16, v6: bool) -> Option<()> {
     let of = procnet::SocketsOf(ns);
-    let (tcp, udp, raw) = (of.inet(Proto::Tcp, v6)?, of.inet(Proto::Udp, v6)?.len(), of.inet(Proto::Raw, v6)?.len());
+    let (tcp, udp, raw) = (of.inet(Proto::Tcp, v6, false)?, of.inet(Proto::Udp, v6, false)?.len(), of.inet(Proto::Raw, v6, false)?.len());
     // As on Linux an orphan is one nobody holds, and a connection in TIME-WAIT is neither that nor in use.
     let tw = tcp.iter().filter(|r| r.st == 6).count();
     let orphan = tcp.iter().filter(|r| r.st != 6 && r.inode == 0).count();
@@ -163,7 +163,7 @@ pub(crate) fn sockstat(w: &mut dyn Write, ns: u16, v6: bool) -> Option<()> {
         let _ = write!(w, "TCP6: inuse {}\nUDP6: inuse {}\nUDPLITE6: inuse 0\nRAW6: inuse {}\nFRAG6: inuse 0 memory 0\n", tcp.len() - tw, udp, raw);
         return Some(());
     }
-    let others = of.inet(Proto::Tcp, true)?.iter().filter(|r| r.inode != 0).count() + of.inet(Proto::Udp, true)?.len() + of.inet(Proto::Raw, true)?.len() + of.unix()?.len();
+    let others = of.inet(Proto::Tcp, true, false)?.iter().filter(|r| r.inode != 0).count() + of.inet(Proto::Udp, true, false)?.len() + of.inet(Proto::Raw, true, false)?.len() + of.unix()?.len();
     let held = tcp.iter().filter(|r| r.inode != 0).count();
     let _ = write!(w, "sockets: used {}\nTCP: inuse {} orphan {} tw {} alloc {} mem 0\nUDP: inuse {} mem 0\nUDPLITE: inuse 0\nRAW: inuse {}\nFRAG: inuse 0 memory 0\n",
                    held + udp + raw + others, tcp.len() - tw, orphan, tw, tcp.len() - tw, udp, raw);

@@ -396,7 +396,7 @@ fn send(ofd: u32, data: Vec<u8>, (to, named): ((u32, u32), bool)) -> Message {
     if matches!(proto, crate::nldiag::NETLINK_GENERIC | crate::nldiag::NETLINK_SOCK_DIAG) {
         // Read it before more is asked for: there is no room for an answer.
         if NL.lock().get(&ofd).is_some_and(|s| s.qbytes > s.rcvbuf) { return err_reply(-105); }
-        let replies = if proto == crate::nldiag::NETLINK_GENERIC { crate::nldiag::generic(data, pid) } else {
+        let replies = if proto == crate::nldiag::NETLINK_GENERIC { crate::nldiag::generic(data, pid, &crate::procnet::LinksOf(ns)) } else {
             crate::nldiag::sock_diag(data, pid, &crate::procnet::SocketsOf(ns))
         };
         let Ok(replies) = replies else { return err_reply(-105) };

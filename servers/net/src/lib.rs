@@ -10974,7 +10974,7 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         // total_retrans); passt's pasta reads it on every connection and sizes
         // its feature probes from the length we return.
         if level == IPPROTO_TCP && optname == TCP_INFO && is_tcp_entry(&e) {
-            let b = tcp_info(&e);
+            let b = tcp_info(&e.state);
             return put_opt(optval_ptr, optlen_ptr, cap, &b);
         }
     }
@@ -10985,10 +10985,10 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
     err_reply(-ENOPROTOOPT)
 }
 
-/// `struct tcp_info` of the TCP socket `e`. What isn't known is 0.
-fn tcp_info(e: &SockEntry) -> [u8; TCP_INFO_LEN] {
+/// `struct tcp_info` of the TCP socket in state `s`. What isn't known is 0.
+fn tcp_info(s: &SockState) -> [u8; TCP_INFO_LEN] {
     let mut b = [0u8; TCP_INFO_LEN];
-    let (sid, h, peer) = match e.state {
+    let (sid, h, peer) = match *s {
         // tcpi_unacked and tcpi_sacked of a listener are its queue and the most it takes.
         SockState::InetListening { lid, .. } => {
             b[0] = 10;
