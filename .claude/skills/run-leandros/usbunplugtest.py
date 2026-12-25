@@ -6,7 +6,8 @@ second qemu-xhci (root stays on virtio). A loop of reads runs on stick A;
 QMP `device_del` removes A while a read is in flight. Expected:
   - the reader fails (non-zero exit) within UNPLUG_EIO_S seconds of the guest's
     clock, plus the time one read of the root disk took meanwhile,
-  - A's /dev node disappears, the shell keeps answering (echo round trip),
+  - A's /dev node disappears, its removal is reported before that of the USB
+    device, the shell keeps answering (echo round trip),
   - stick B still reads correctly (the xHCI and the other port are fine),
   - after `blockdev-add` + `device_add` of the same image, a /dev/sd* node
     with A's contents comes back within REPLUG_S seconds.
@@ -105,6 +106,16 @@ def stall(yard, begin, end):
     return max([0.0] + [min(float(b), end) - max(float(a), begin) for a, b in reads])
 
 
+def removals(log):
+    """The disks (by name) and "usb_device"s that `uevtest log` saw leave, in order."""
+    out = []
+    for l in re.findall(r"^UEV (.*ACTION=remove.*?)\s*$", log, re.M):
+        kv = dict(x.split("=", 1) for x in l.split("|") if "=" in x)
+        if kv.get("SUBSYSTEM") == "block": out.append(os.path.basename(kv.get("DEVNAME", "")))
+        elif kv.get("DEVTYPE") == "usb_device": out.append("usb_device")
+    return out
+
+
 def phase_unplug(arch, run_id, env):
     ok = True
     ia, ib = (os.path.join(REPO, f"usbunplug-{x}-{run_id}.img") for x in "ab")
@@ -132,6 +143,7 @@ def phase_unplug(arch, run_id, env):
            f"dd if={ROOT_DISK} of=/dev/null bs=4k count=1 skip=$((N * 997)) 2>/dev/null && {{ read B R < /proc/uptime; echo $A $B; }}; "
            "N=$((N + 1)); sleep 0.2; done > /tmp/yard; echo end > /tmp/yard.end' </dev/null >/dev/null 2>&1 & true", 20)
         time.sleep(2)
+        sh("rm -f /tmp/uev.log; (uevtest log 300 >/tmp/uev.log 2>&1 &); I=0; while ! grep -q listening /tmp/uev.log && [ $I -lt 20 ]; do sleep 0.5; I=$((I + 1)); done", 30)
         ahead = guest_clock()
         t_del = time.time()
         rc, out = drv("qmp", "device_del", json.dumps({"id": "usba"}), timeout=60)
@@ -166,6 +178,11 @@ def phase_unplug(arch, run_id, env):
             ok = False; print(f"FAIL: {na} still present after unplug")
         if hb not in h.values():
             ok = False; print("FAIL: stick B no longer reads correctly")
+        gone = removals(sh("I=0; while ! grep ACTION=remove /tmp/uev.log | grep -q DEVTYPE=usb_device && [ $I -lt 20 ]; do sleep 0.5; I=$((I + 1)); done; "
+                           "grep ACTION=remove /tmp/uev.log", 30))
+        print(f"removals in the order of their events: {gone}")
+        if bna not in gone or "usb_device" not in gone or gone.index(bna) > gone.index("usb_device"):
+            ok = False; print(f"FAIL: the removal of {bna} is not reported before the removal of its USB device")
         print("err: " + sh("cat /tmp/sd.err | tail -n 2", 20).strip()[-160:])
         rc1, o1 = drv("qmp", "blockdev-add", json.dumps({"driver": "raw", "node-name": "sta2",
                      "file": {"driver": "file", "filename": ia}}), timeout=60)

@@ -244,12 +244,19 @@ fn adopt(bus: u8, e: xhci::Enumerated, hot: bool) -> Option<XhciBulk> {
 /// A change seen by [`hotplug_scan`].
 pub enum HotEvent {
     /// The mass-storage device on (bus, slot) is gone. Its slot is still
-    /// allocated (transfers on it already fail): the class driver retires
-    /// its disk, then calls [`release_slot`].
+    /// allocated (transfers on it already fail) and its disks are retired
+    /// ([`set_storage_gone`]): the class driver calls [`release_slot`].
     Gone { bus: u8, slot: u8 },
     /// A new device came up with a bulk-only mass-storage interface.
     Added(XhciBulk),
 }
+
+/// Called by the scan for a mass-storage device (bus, slot) that left, before its removal is announced.
+static STORAGE_GONE: Mutex<Option<fn(u8, u8)>> = Mutex::new(None);
+
+/// `f` retires the disks of the mass-storage device on (bus, slot). It runs in the thread of [`hotplug_scan`] with no
+/// lock held; the slot stays allocated until [`release_slot`].
+pub fn set_storage_gone(f: fn(u8, u8)) { *STORAGE_GONE.lock() = Some(f); }
 
 /// Configured hubs (bus, ports), polled by [`hotplug_scan`].
 static HUBS: Mutex<Vec<(u8, xhci::HubPorts)>> = Mutex::new(Vec::new());
@@ -274,7 +281,8 @@ fn under(route: u32, at: u32) -> bool {
 /// The device at (bus, root port, route) and everything behind it left: their
 /// slots are marked gone (transfers fail at once), HID pipes detached and
 /// their slots freed, hubs dropped from the scan, and mass storage reported
-/// to its driver.
+/// to its driver. A device's removal is announced after its drivers have let
+/// go, so after the removal of its disks and input devices, as on Linux.
 fn detach(bus: u8, hc: &Controller, port: u8, route: u32, ev: &mut Vec<HotEvent>) {
     let mut gone: Vec<UsbDeviceInfo> = {
         let mut d = DEVICES.lock();
@@ -290,9 +298,11 @@ fn detach(bus: u8, hc: &Controller, port: u8, route: u32, ev: &mut Vec<HotEvent>
     for i in &gone { xhci::mark_slot_gone(hc, i.slot); }
     gone.sort_unstable_by_key(|i| hubproto::removal_key(i.route));
     for i in &gone {
-        uevent("remove", i);
         usb_log!("[USB] Bus {:03} Device {:03}: disconnected from {}\n", bus, i.address, loc_name(port, i.route));
         if i.mass_storage {
+            let hook = *STORAGE_GONE.lock();
+            if let Some(f) = hook { f(bus, i.slot); }
+            uevent("remove", i);
             ev.push(HotEvent::Gone { bus, slot: i.slot });
         } else {
             if i.hid != 0 { hid::detach_where(|p| p.pipe.slot() == i.slot && p.pipe.on(hc)); }
@@ -300,6 +310,7 @@ fn detach(bus: u8, hc: &Controller, port: u8, route: u32, ev: &mut Vec<HotEvent>
             class::detach(hc, i.slot);
             xhci::release_slot(hc, i.slot);
             usb_log!("[USB] bus {} slot {}: released\n", bus, i.slot);
+            uevent("remove", i);
         }
     }
 }

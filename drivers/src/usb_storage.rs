@@ -1149,10 +1149,9 @@ fn forget_disk(d: &Arc<UsbDisk>) {
 }
 
 /// The device on (bus, slot) is gone: fail its disks, wait for the request
-/// on the wire (it sees the disconnect and fails), drop the block entries,
-/// then free the xHCI slot.
-fn unplug(bus: u8, slot: u8, waiting: &mut Vec<Waiting>) {
-    waiting.retain(|w| w.loc != (bus, slot));
+/// on the wire (it sees the disconnect and fails), drop the block entries.
+/// The scan calls this before it announces the removal of the USB device.
+fn retire_disks(bus: u8, slot: u8) {
     let disks: Vec<Arc<UsbDisk>> = DISKS.lock().iter()
         .filter(|d| d.bus == bus && d.slot == slot && !d.gone.load(Ordering::Acquire)).cloned().collect();
     for d in disks {
@@ -1167,6 +1166,13 @@ fn unplug(bus: u8, slot: u8, waiting: &mut Vec<Waiting>) {
         // The disk is freed with the last request that is still on its way out of it.
         forget_disk(&d);
     }
+}
+
+/// The device on (bus, slot) is gone: forget it and free the xHCI slot.
+fn unplug(bus: u8, slot: u8, waiting: &mut Vec<Waiting>) {
+    waiting.retain(|w| w.loc != (bus, slot));
+    // A device that came and left within one scan was published after the scan had retired its disks.
+    retire_disks(bus, slot);
     usb::release_slot(bus, slot);
 }
 
@@ -1192,6 +1198,7 @@ pub fn init() -> usize {
     // Every running controller is scanned, also one with nothing plugged
     // in at boot: its first device can only arrive by hot-plug.
     if usb::controller_count() > 0 || !waiting.is_empty() {
+        usb::set_storage_gone(retire_disks);
         if sched::kthread::spawn("usb-hotplug", move || hotplug_thread(waiting)).is_none() {
             serial_debug("[USB-MSC] could not start the hot-plug thread\n");
         }
