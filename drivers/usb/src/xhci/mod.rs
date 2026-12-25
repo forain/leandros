@@ -763,6 +763,12 @@ fn abort_command(x: &mut Xhci, ptr: u64) {
 /// Wait for `td` on (slot, dci). On timeout or disconnect the TD is
 /// cancelled before returning.
 fn wait_td(hc: &Hc, slot: u8, dci: usize, td: &Td, timeout_ms: u32) -> Result<usize, UsbErr> {
+    wait_td_or(hc, slot, dci, td, timeout_ms, &|| false)
+}
+
+/// [`wait_td`] that also takes `stop` for the end of the time: the TD is cancelled the same way, and the
+/// result is `Timeout`.
+fn wait_td_or(hc: &Hc, slot: u8, dci: usize, td: &Td, timeout_ms: u32, stop: &dyn Fn() -> bool) -> Result<usize, UsbErr> {
     let d = Deadline::after_ms(timeout_ms);
     loop {
         let gone = {
@@ -778,7 +784,7 @@ fn wait_td(hc: &Hc, slot: u8, dci: usize, td: &Td, timeout_ms: u32) -> Result<us
             if x.dead { return Err(UsbErr::Other(0xFF)); }
             !x.port_connected(slot)
         };
-        if gone || d.expired() {
+        if gone || d.expired() || stop() {
             // A TD that completed while the endpoint was being stopped is a result, not a timeout: its
             // data was already DMAed and the device saw it acknowledged, so dropping it would lose it.
             if !gone {
@@ -1071,8 +1077,14 @@ fn control_on(hc: &Hc, slot: u8, serial: u32, req_type: u8, req: u8, value: u16,
 /// 1 MiB, each one TD of chained ≤ 64 KiB TRBs. A short IN chunk ends the
 /// transfer. On STALL the endpoint is left halted (the class driver
 /// recovers with clear_halt_*); on any other error it is recovered.
-fn bulk(hc: &Hc, slot: u8, serial: u32, dci: usize, out: Option<&[u8]>, mut inb: Option<&mut [u8]>,
+fn bulk(hc: &Hc, slot: u8, serial: u32, dci: usize, out: Option<&[u8]>, inb: Option<&mut [u8]>,
         timeout_ms: u32) -> Result<usize, UsbErr> {
+    bulk_or(hc, slot, serial, dci, out, inb, timeout_ms, &|| false)
+}
+
+/// [`bulk`] that ends early, as with a timeout, once `stop` says so.
+fn bulk_or(hc: &Hc, slot: u8, serial: u32, dci: usize, out: Option<&[u8]>, mut inb: Option<&mut [u8]>,
+           timeout_ms: u32, stop: &dyn Fn() -> bool) -> Result<usize, UsbErr> {
     let total = match (&out, &inb) {
         (Some(b), _) => b.len(),
         (_, Some(b)) => b.len(),
@@ -1117,7 +1129,7 @@ fn bulk(hc: &Hc, slot: u8, serial: u32, dci: usize, out: Option<&[u8]>, mut inb:
             }
             x.start_td(slot, dci, &trbs[..ntrbs], false)?
         };
-        let got = match wait_td(hc, slot, dci, &td, timeout_ms) {
+        let got = match wait_td_or(hc, slot, dci, &td, timeout_ms, stop) {
             Ok(g) => g.min(chunk),
             Err(e) => {
                 if !matches!(e, UsbErr::Timeout | UsbErr::Disconnected | UsbErr::Stall) {

@@ -17,6 +17,7 @@ use super::kenv::{sched::kthread, sys_common as sc, sys_fsk, usb};
 const USB_MAJOR: u32 = 189;
 const ENOENT: i64 = -2;
 const ENODEV: i64 = -19;
+const EINTR: i64 = -4;
 const EINVAL: i64 = -22;
 const EBUSY: i64 = -16;
 const EAGAIN: i64 = -11;
@@ -145,6 +146,19 @@ fn ep_lock(d: &Dev, ep: u8) -> bool {
         kthread::msleep(1);
     }
 }
+/// [`ep_lock`] for a system call that may give up: a URB on the endpoint can hold it for ever, and only the
+/// close in the process's exit ends that one. `Err` = the errno.
+fn ep_lock_user(d: &Dev, ep: u8) -> Result<(), i64> {
+    let b = ep_bit(ep);
+    loop {
+        if d.gone.load(Ordering::Acquire) { return Err(ENODEV); }
+        { let mut m = d.ep_busy.lock(); if *m & b == 0 { *m |= b; return Ok(()); } }
+        if killed() { return Err(EINTR); }
+        kthread::msleep(1);
+    }
+}
+/// The calling process is ending.
+fn killed() -> bool { unsafe { sys_fsk::kapi_fs_dying() != 0 } }
 fn ep_unlock(d: &Dev, ep: u8) { *d.ep_busy.lock() &= !ep_bit(ep); }
 
 /// Whether `ep` belongs to an interface `o` claimed (in its current alternate setting).
@@ -399,7 +413,7 @@ extern "C" fn c_ioctl(ctx: usize, id: u32, cmd: u32, arg: usize, _pid: u32) -> i
             Ok(e) => {
                 let ep = e as u8;
                 if !ep_claimed(d, &o, ep) { return EINVAL; }
-                if !ep_lock(d, 0) { return ENODEV; }
+                if let Err(e) = ep_lock_user(d, 0) { return e; }
                 let r = usb::ep_clear_halt(d.handle, ep);
                 ep_unlock(d, 0);
                 match r { Ok(()) => 0, Err(e) => e as i64 }
@@ -515,7 +529,7 @@ fn ioctl_control(d: &Dev, _o: &Open, arg: usize) -> i64 {
     let mut buf = vec![0u8; len];
     if rt & 0x80 == 0 && len != 0 { if let Err(e) = sc::copy_from_user(&mut buf, data) { return e as i64; } }
     let setup = KUsbSetup { request_type: rt, request: rq, value: v, index: ix, length: len as u16 };
-    if !ep_lock(d, 0) { return ENODEV; }
+    if let Err(e) = ep_lock_user(d, 0) { return e; }
     let r = usb::ctrl(d.handle, &setup, &mut buf, if to == 0 { 5000 } else { to.min(PIECE_MS * 3) });
     ep_unlock(d, 0);
     match r {
@@ -533,7 +547,7 @@ fn ioctl_bulk(d: &Dev, o: &Open, arg: usize) -> i64 {
     if len > MAX_XFER || !ep_claimed(d, o, ep) { return EINVAL; }
     let mut buf = vec![0u8; len];
     if ep & 0x80 == 0 && len != 0 { if let Err(e) = sc::copy_from_user(&mut buf, data) { return e as i64; } }
-    if !ep_lock(d, ep) { return ENODEV; }
+    if let Err(e) = ep_lock_user(d, ep) { return e; }
     let r = run_xfer(d, ep, &mut buf, if to == 0 { u32::MAX } else { to }, None);
     ep_unlock(d, ep);
     match r {
@@ -567,6 +581,7 @@ fn ep_mps(d: &Dev, ep: u8) -> usize {
 
 fn xfer_stop(d: &Dev, ep: u8, stop: Option<&AtomicI32>) -> Option<i32> {
     if d.gone.load(Ordering::Acquire) { return Some(-19); }
+    if stop.is_none() && killed() { return Some(EINTR as i32); }
     let s = stop.map_or(0, |c| c.load(Ordering::Acquire));
     if s != 0 { return Some(s); }
     if d.ep_reset.load(Ordering::Acquire) & ep_bit(ep) != 0 { return Some(-108); }
@@ -574,8 +589,8 @@ fn xfer_stop(d: &Dev, ep: u8, stop: Option<&AtomicI32>) -> Option<i32> {
     None
 }
 
-/// One transfer with a total timeout in ms (`u32::MAX` = none). An unplug, a cancel or a module unload
-/// ends it promptly. IN: the controller code waits by spinning, so the wait for the first packet is
+/// One transfer with a total timeout in ms (`u32::MAX` = none). An unplug, a cancel, a module unload or the
+/// kill of the caller (`stop` = None: a system call) ends it promptly, with nothing left on the controller. IN: the controller code waits by spinning, so the wait for the first packet is
 /// 1 ms slices with a growing sleep between (a pending IN is NAKed by the device meanwhile; one packet
 /// is atomic, so nothing is lost across slices); once a packet arrives the rest is read in larger
 /// pieces into the same buffer, so partial data is kept. OUT goes in `OUT_CHUNK` pieces.

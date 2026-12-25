@@ -103,12 +103,13 @@ pub fn configured(f: &UsbFunction, ep: u8) -> bool {
     dci_of(ep) >= 2 && f.check().is_ok() && f.hc.lock().ep_of(f.slot, f.serial, dci_of(ep)).is_some()
 }
 
-/// One synchronous transfer (IN when bit 7 of `ep` is set). Ok(bytes). A short packet ends it.
-pub fn xfer(f: &UsbFunction, ep: u8, buf: &mut [u8], timeout_ms: u32) -> Result<usize, UsbErr> {
+/// One synchronous transfer (IN when bit 7 of `ep` is set). Ok(bytes). A short packet ends it. `stop` ends it
+/// early, as the timeout does: the controller has let go of the buffer when this returns.
+pub fn xfer(f: &UsbFunction, ep: u8, buf: &mut [u8], timeout_ms: u32, stop: &dyn Fn() -> bool) -> Result<usize, UsbErr> {
     let dci = dci_of(ep);
     if dci < 2 || f.check().is_err() { return Err(UsbErr::Disconnected); }
-    if ep & 0x80 != 0 { bulk(&f.hc, f.slot, f.serial, dci, None, Some(buf), timeout_ms) }
-    else { bulk(&f.hc, f.slot, f.serial, dci, Some(&*buf), None, timeout_ms) }
+    if ep & 0x80 != 0 { bulk_or(&f.hc, f.slot, f.serial, dci, None, Some(buf), timeout_ms, stop) }
+    else { bulk_or(&f.hc, f.slot, f.serial, dci, Some(&*buf), None, timeout_ms, stop) }
 }
 
 /// Reset the endpoint on the host side and CLEAR_FEATURE(ENDPOINT_HALT) on the device.

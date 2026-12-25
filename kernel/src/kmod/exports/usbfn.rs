@@ -520,14 +520,15 @@ pub extern "C" fn kapi_usb_ep_config(handle: u64, iface: u8, alt: u8, set_alt: b
 
 /// One synchronous bulk or interrupt transfer on a configured endpoint `ep` (direction = bit 7). Returns the
 /// byte count or -errno (-32 stall, -110 timeout, -75 babble, -19 gone, -2 endpoint not configured).
-/// The caller serialises transfers on one endpoint. Task context (sleeps).
+/// The caller serialises transfers on one endpoint. The kill of the calling process ends it as a timeout
+/// does. Task context (sleeps).
 #[no_mangle]
 pub extern "C" fn kapi_usb_xfer(handle: u64, ep: u8, buf: *mut u8, len: usize, timeout_ms: u32) -> isize {
     if buf.is_null() && len != 0 { return -22; }
     let Some(f) = func(handle) else { return -19 };
     if !usb::xhci::ep::configured(&f, ep) { return if f.connected() { -2 } else { -19 }; }
     let b: &mut [u8] = if len == 0 { &mut [] } else { unsafe { core::slice::from_raw_parts_mut(buf, len) } };
-    match usb::xhci::ep::xfer(&f, ep, b, timeout_ms.max(1)) { Ok(n) => n as isize, Err(e) => usb_errno(e) as isize }
+    match usb::xhci::ep::xfer(&f, ep, b, timeout_ms.max(1), &sched::signal::ending_signal_pending) { Ok(n) => n as isize, Err(e) => usb_errno(e) as isize }
 }
 
 /// Reset the host-side endpoint state and CLEAR_FEATURE(ENDPOINT_HALT). 0 or -errno.
