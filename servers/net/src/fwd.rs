@@ -731,7 +731,7 @@ fn sweep(st: &mut St, now: u64) {
 /// `again`: it waited for a neighbour, so the rules have seen it.
 pub(crate) fn nic_rx(nic: u8, buf: &[u8], again: bool) -> bool {
     if buf.len() >= 54 && buf[12] == 0x86 && buf[13] == 0xdd { return crate::fwd6::nic_rx(nic, buf, again); }
-    if !USED.load(Ordering::Relaxed) || buf.len() < 34 { return false; }
+    if !USED.load(Ordering::Relaxed) && !nfnl::has_tables(0) || buf.len() < 34 { return false; }
     if buf[12] == 0x08 && buf[13] == 0x06 { arp_learn(nic, buf); return false; }
     if buf[12] == 0x08 && buf[13] == 0x00 && buf[23] == PROTO_ICMP && icmp_error_type(buf) {
         stat(S_ICMPERR_RX);
@@ -1179,6 +1179,7 @@ fn new_in(st: &mut St, nic: u8, p: &Pkt, now: u64, frame: &[u8], again: bool, ru
     let Some(asked) = nfnl::publish(0, &mut m) else { return 0 };
     let (true, nfnl::Nat::Dnat(cip, _)) = asked else { return 1 };
     let cport = m.dport;
+    USED.store(true, Ordering::Relaxed); // the first packet forwarded may be this one, and `drain_in` has to replay it
     let Some(t) = bridge_for(cip) else { return 1 };
     if frame[22] <= 1 { return 1; }
     let from = match nfnl::routed(0, &mut m, t.ifc) {

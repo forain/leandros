@@ -666,6 +666,7 @@ def nichop(peer, sh, scale):
         for port, kind, info in ((8080, "udp", None), (8081, "icmp", (3, 3) if ver == 4 else (1, 4))):
             sport = 40000 + ver * 10 + port % 10
             good = (ver, kind, mac_s(PEER_MAC), gip, far, info or (port, sport))
+            peer.answers.clear()  # an ICMP error about the case before is no answer to this one
             for _ in range(3):  # the first datagrams may be lost to address resolution
                 if ver == 4:
                     peer.send_udp(far, gip, sport, port, b"nichop", GUEST_MAC0)
