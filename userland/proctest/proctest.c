@@ -54,6 +54,8 @@
  *   ns_rights            ... who may list, find and read them, a process in another network namespace [root]
  *   exe_link             /proc/<pid>/exe: mode, size, owner, inode of the link by all its names, an ended process
  *   exe_rights           ... who may read it, also after a set-user-ID exec [root]
+ *   cwd_link             /proc/<pid>/cwd: as exe_link, and its text after chdir and rename
+ *   cwd_rights, cwd_other_mntns  ... who may read it; of a process in another mount namespace [root]
  *   exe_name             /proc/<pid>/exe after a rename, a removal and through a bind mount
  *   zombie_name          an ended process keeps its name until it is waited for
  *   login_session        /proc/<pid>/loginuid and sessionid: set once per login,
@@ -4892,6 +4894,59 @@ static void link_right(const char *n, const char *what) {
     if (r) fail(n, "step %d: %s", r, strerror(errno)); else pass(n);
 }
 
+/* /proc/<pid>/cwd: the link itself, its text after a chdir and a rename, and in a short buffer. */
+static void cwd_link(void) {
+    const char *n = "cwd_link";
+    char here[PATH_MAX], a[PATH_MAX] = "", b[4], d[] = "/tmp/proctest-cwdXXXXXX", d2[64];
+    if (!getcwd(here, sizeof here)) { fail(n, "getcwd"); return; }
+    if (!mkdtemp(d) || chdir(d)) { fail(n, "%s: %s", d, strerror(errno)); return; }
+    snprintf(d2, sizeof d2, "%s-2", d);
+    ssize_t r = readlink("/proc/self/cwd", a, sizeof a - 1), k = readlink("/proc/self/cwd", b, sizeof b);
+    int ok = r > 0 && !strcmp(a, d) && k == 4 && !memcmp(b, d, 4);
+    if (!ok) fail(n, "'%s', want '%s'; in 4 bytes %zd", a, d, k);
+    else if (rename(d, d2)) { fail(n, "rename: %s", strerror(errno)); ok = 0; }
+    else {
+        memset(a, 0, sizeof a);
+        r = readlink("/proc/self/cwd", a, sizeof a - 1);
+        /* LeandrOS keeps the folder as a path, which follows a rename with an option only. */
+        if ((r <= 0 || strcmp(a, d2)) && proc_opt("vfs.cwdref=1")) { fail(n, "'%s' after a rename, want '%s'", a, d2); ok = 0; }
+    }
+    if (chdir(here)) {}
+    rmdir(d); rmdir(d2);
+    if (ok && link_free(n, "cwd", "procfs.cwd=1")) pass(n);
+}
+
+/* The text of the link `what` of a process in another mount namespace is a path of that one, and the link leads into its tree. */
+static void link_other_mntns(const char *n, const char *what) {
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    int rp[2], ap[2], root = !strcmp(what, "root");
+    const char *dir = "/tmp/proctest-lns";
+    if (pipe(rp) || pipe(ap)) { fail(n, "pipe"); return; }
+    mkdir(dir, 0755);
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+        char b = 1;
+        close(rp[0]); close(ap[1]);
+        if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) || mount("tmpfs", dir, "tmpfs", 0, NULL)) b = 2;
+        else if (mkdir("/tmp/proctest-lns/in", 0755) || (root ? chroot("/tmp/proctest-lns/in") || chdir("/") : chdir("/tmp/proctest-lns/in"))) b = 3;
+        if (write(rp[1], &b, 1) == 1 && read(ap[0], &b, 1)) {}
+        _exit(0);
+    }
+    close(rp[1]); close(ap[0]);
+    char b = 0, p[64], l[PATH_MAX] = "";
+    struct stat st;
+    snprintf(p, sizeof p, "/proc/%d/%s", (int)c, what);
+    if (read(rp[0], &b, 1) != 1 || b != 1) { if (b == 2) skip(n, "no mount namespace"); else fail(n, "child"); }
+    else if (readlink(p, l, sizeof l - 1) < 0 || strcmp(l, "/tmp/proctest-lns/in")) fail(n, "'%s': %s", l, strerror(errno));
+    else if (lstat(p, &st) || st.st_mode != (S_IFLNK | 0777) || st.st_size != 0) fail(n, "lstat: mode %o: %s", st.st_mode, strerror(errno));
+    else if (access(l, F_OK) == 0 || open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC) < 0) fail(n, "follow: %s", strerror(errno));
+    else pass(n);
+    close(ap[1]); close(rp[0]);
+    waitpid(c, NULL, 0);
+    rmdir(dir);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(argc > 2 ? atoi(argv[2]) : 20000); return 0; }
     if (argc == 2 && strcmp(argv[1], "--print-faults") == 0) {
@@ -4983,6 +5038,9 @@ int main(int argc, char **argv) {
     ns_rights();
     exe_link();
     link_right("exe_rights", "exe");
+    cwd_link();
+    link_right("cwd_rights", "cwd");
+    link_other_mntns("cwd_other_mntns", "cwd");
     dead_pid();
     pid_miss_then_live();
     zombie();

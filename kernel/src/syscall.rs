@@ -12125,7 +12125,7 @@ fn lstat_magic_link(path: &KPath, statbuf_ptr: usize) -> Option<isize> {
             (pid, mode, ino) = (p, 0o120000 | m, 0x7100_0000_0000u64 | ((p as u64) << 20) | fd as u64);
         } else {
             let (k, p) = [&b"exe"[..], b"cwd", b"root"].iter().enumerate().find_map(|(k, what)| Some((k, proc_magic(&b, what)?.0)))?;
-            if k == 0 { if let Some(r) = vfs_server::proc_link_stat(vfs_server::ProcLink::Exe, path.ptr(), statbuf_ptr) { return Some(r as isize); } }
+            if let Some(&what) = [vfs_server::ProcLink::Exe, vfs_server::ProcLink::Cwd].get(k) { if let Some(r) = vfs_server::proc_link_stat(what, path.ptr(), statbuf_ptr) { return Some(r as isize); } }
             (pid, mode, ino) = (p, 0o120777, 0x7000_0000_0000u64 | ((p as u64) << 8) | k as u64);
             if sched::exists_probe(pid) != 0 { return Some(-2); }
         }
@@ -17826,18 +17826,10 @@ fn readlinkat_once(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -
         if let Some(r) = vfs_server::proc_link_read(what, kpath.ptr(), buf_ptr, size) { return r as isize; }
         return match proc_link_text(pid, what) { Ok(t) => reply(&t), Err(e) => e };
     }
-    // /proc/<pid>/cwd and /proc/<pid>/root.
-    if let Some((pid, rest)) = proc_magic(path, b"cwd") {
-        if rest.is_empty() {
-            if sched::exists_probe(pid) == 0 {
-                if let Err(e) = allowed(pid) { return e; }
-                if !proc_same_mntns(pid) { return -13; }
-            }
-            return match sched::cwd_arc_of(pid) {
-                Some(c) => reply(&jail_relative(&c)),
-                None => -2,
-            };
-        }
+    if let Some((pid, b"")) = proc_magic(path, b"cwd") {
+        let what = vfs_server::ProcLink::Cwd;
+        if let Some(r) = vfs_server::proc_link_read(what, kpath.ptr(), buf_ptr, size) { return r as isize; }
+        return match proc_link_text(pid, what) { Ok(t) => reply(&t), Err(e) => e };
     }
     if let Some((pid, k)) = proc_ns_link(path) {
         let what = vfs_server::ProcLink::Ns(k);
@@ -18287,6 +18279,13 @@ fn proc_linked<T>(pid: u32, mut f: impl FnMut() -> Result<T, isize>) -> Result<T
     }
 }
 
+/// The path of the folder (`is_root`: of the root) of task `pid`. In another mount namespace it is a path of that one, as Linux gives it.
+fn proc_dir_text(pid: u32, is_root: bool) -> Result<Vec<u8>, isize> {
+    let (p, ns) = proc_hop(pid, is_root).ok_or(-2isize)??;
+    if proc_exited(pid) { return Err(-2); }
+    Ok(if ns == sched::current_mntns() { jail_relative(&p) } else { p.to_vec() })
+}
+
 /// Has task `pid` exited (and not been waited for, or its other threads still run)? It has no program, folder or root any more.
 fn proc_exited(pid: u32) -> bool { sched::proc_stat_of(pid).map_or(true, |s| s.3 == b'Z') }
 
@@ -18313,6 +18312,7 @@ pub(crate) fn proc_link_text(pid: u32, what: vfs_server::ProcLink) -> Result<Vec
             if proc_exited(pid) { return Err(-2); }
             Ok(match at { Some((len, m, id, moved)) => exe_name(&kb[..len], m, id, moved), None => b"/bin/init".to_vec() })
         }),
+        ProcLink::Cwd => proc_dir_text(pid, false),
     }
 }
 
