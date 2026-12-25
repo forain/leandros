@@ -1130,6 +1130,9 @@ fn mnt_by_port(p: u32) -> Option<Arc<Mnt>> {
 
 fn idle(m: &Mnt) -> bool { m.serve.open_files() == 0 && m.fs.pins_total() == 0 }
 
+/// [`idle`], and then no file is opened any more.
+fn shut(m: &Mnt) -> bool { m.serve.shut_unless(|| m.fs.pins_total() != 0) }
+
 /// Tear a mount down for good: handles closed, pages dropped, port gone.
 fn finalize(m: &Mnt) {
     fscore::serve::unregister(m.port);
@@ -1148,6 +1151,11 @@ impl fscore::detach::Detached for MemDetached {
     fn port(&self) -> u32 { self.0.port }
     fn busy(&self) -> bool { !idle(&self.0) }
     fn finalize(self: Arc<Self>) {
+        // A file opened just now (below a directory that a task still had) keeps the mount after all.
+        if !shut(&self.0) {
+            fscore::detach::register(self);
+            return fscore::detach::kick();
+        }
         {
             let mut g = DETACHED.lock();
             g.remove(&self.0.port);
@@ -1164,7 +1172,7 @@ fn reap_detached() { fscore::detach::kick(); }
 fn dispatch(msg: &Message, caller: u32, port: u32) -> Message {
     let r = match fscore::serve::get(port) {
         Some(sv) => sv.handle(&vfs_server::FSCORE_HOST, msg, caller),
-        None => { let mut m = Message::empty(); m.data[0..8].copy_from_slice(&(-5i64 as u64).to_le_bytes()); m }
+        None => fscore::serve::ended_reply(msg),
     };
     reap_detached();
     r
@@ -1308,7 +1316,8 @@ pub fn is_mounted(prefix: &str) -> bool { MOUNTS.lock().iter().any(|m| m.prefix 
 /// keeps the filesystem alive until its last handle and mapping are gone.
 pub fn unmount(prefix: &str, port: u32, detach: bool) -> isize {
     let Some(m) = MOUNTS.lock().iter().find(|m| m.port == port && m.prefix == prefix).cloned() else { return -22 };
-    let held = !idle(&m);
+    // One look, from which on every open looks its path up again: none gets into a file system that is taken down.
+    let held = !shut(&m);
     if !detach && held { return -16; }
     {
         let mut g = MOUNTS.lock();

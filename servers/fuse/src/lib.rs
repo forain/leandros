@@ -873,7 +873,8 @@ pub fn unmount(prefix: &str, port: u32, lazy: bool) -> Result<(Gone, bool, Stay)
     {
         let mut g = CONNS.lock();
         let Some(cn) = conn_g(&mut g, gone.ci, Some(gone.open_id)).filter(|c| c.live) else { return Err(-22) };
-        if !lazy && used(cn) { return Err(-16); } // opened while this waited
+        // Opened while this waited; if not, no file is opened from here on.
+        if !lazy && cn.serve.as_ref().is_some_and(|s| !s.shut_unless(|| false)) { return Err(-16); }
         cn.live = false;
     }
     vfs_server::unregister_mount_keep_fast(prefix, gone.port);
@@ -888,6 +889,11 @@ impl Gone {
     pub fn used(&self) -> bool {
         let mut g = CONNS.lock();
         conn_g(&mut g, self.ci, Some(self.open_id)).map_or(false, |cn| cn.serve.as_ref().map_or(false, |s| s.open_files() > 0))
+    }
+    /// True when no file is open and `mapped` finds no mapping: from then on none is opened.
+    pub fn shut(&self, mapped: impl FnOnce() -> bool) -> bool {
+        let sv = { let mut g = CONNS.lock(); conn_g(&mut g, self.ci, Some(self.open_id)).and_then(|cn| cn.serve.clone()) };
+        sv.is_none_or(|s| s.shut_unless(mapped))
     }
     /// Write back what is left, tell the daemon, free everything. An abort of the connection ends every wait here.
     pub fn finish(self) {

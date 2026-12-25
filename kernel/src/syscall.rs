@@ -15288,6 +15288,11 @@ impl fscore::detach::Detached for FuseDetached {
     fn dev(&self) -> Option<usize> { self.0.dev }
     fn busy(&self) -> bool { self.0.used() || mmap_files_on_port(self.0.port) }
     fn finalize(self: alloc::sync::Arc<Self>) {
+        // A file opened just now keeps the mount after all.
+        if !self.0.shut(|| mmap_files_on_port(self.0.port)) {
+            fscore::detach::register(self);
+            return crate::fsdetach::kick_reap();
+        }
         // What is written may wait for the daemon: not in the task that reaps for everybody.
         let (g, mark) = (self.0, self.0.mark());
         crate::fstype::unmount_apart(move || { g.finish(); drop(mark); }, false);
@@ -15306,7 +15311,7 @@ pub(crate) fn umount_fuse(target_str: &str, e: &vfs::MountEntry, umount_flags: u
     let (gone, later, _stay) = match fuse_server::unmount(target_str, e.port, umount_flags & 2 != 0) { Ok(g) => g, Err(e) => return Some(e as isize) };
     // Lazy: files and mappings keep the file system until the last one goes, and what is written may take the daemon a while.
     let d = FuseDetached(gone);
-    if umount_flags & 2 != 0 && (later || fscore::detach::Detached::busy(&d)) {
+    if umount_flags & 2 != 0 && (later || !gone.shut(|| mmap_files_on_port(gone.port))) {
         fscore::detach::register(alloc::sync::Arc::new(d));
         crate::fsdetach::start_reaper();
         crate::fstype::reap_detached(); // the last holder may have gone in the meantime

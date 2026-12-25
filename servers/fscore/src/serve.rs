@@ -387,6 +387,8 @@ const FSHARDS: usize = 8;
 /// Answer of an open that came when the mount was just ending ([`Serve::shut_unless`]), never seen by user space: the VFS
 /// translates the path again and no longer comes to this mount.
 pub const VFS_ESHUT: i32 = -4102;
+/// What the handler of a port answers once its mount has no `Serve` any more: an open looks its path up again, the rest is EIO.
+pub fn ended_reply(msg: &Message) -> Message { reply(if msg.tag == VFS_OPEN { VFS_ESHUT as i64 } else { -5 }) }
 #[repr(align(64))]
 struct FShard(Mutex<FileTab>);
 /// Why [`Serve::end_when_flushed`] did not end the mount.

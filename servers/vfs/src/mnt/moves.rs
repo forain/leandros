@@ -53,7 +53,7 @@ pub(crate) const VFS_EMOVED_FAR: i32 = -4103;
 /// How long a rename waits for the calls that are at its names.
 const WAIT_NS: u64 = 5_000_000_000;
 /// Sleep a moment. EINTR when the process is to die.
-fn pause() -> Result<(), i32> {
+pub fn pause() -> Result<(), i32> {
     if sched::signal::fatal_signal_pending() { return Err(-4); }
     sched::kthread::msleep(1);
     Ok(())

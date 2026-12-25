@@ -8441,7 +8441,12 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
             // entry would be found again when the allocator reuses the address).
             forget(&b0, &b1);
             // The mount ended while the file was being opened.
-            if reply_val(&r) == mnt::moves::VFS_EMOVED as i64 && m.tag == VFS_OPEN && again < mnt::moves::TRIES { again += 1; continue; }
+            if reply_val(&r) == mnt::moves::VFS_EMOVED as i64 && m.tag == VFS_OPEN && again < mnt::moves::TRIES {
+                // Its last data may still be on the way to the disk; the name is there until that is done.
+                if again >= 8 { if let Err(e) = mnt::moves::pause() { break err_reply(e); } }
+                again += 1;
+                continue;
+            }
             // Only the callers of rename translate their names again.
             if reply_val(&r) == mnt::moves::VFS_EMOVED as i64 && m.tag != VFS_RENAME { r = err_reply(-16); }
             // (Of two paths: the calls that have two do it.)
@@ -13823,7 +13828,10 @@ fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, fla
     proxy.data[16..24].copy_from_slice(&(mode as u64).to_le_bytes());
     let reply = call_port(port, proxy);
     *dev = DevNode::of_reply(&reply);
-    i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]))
+    let v = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
+    // The mount ended after the path was looked up, and its port with it: look again.
+    if v < 0 && v != -2 && v >= -4095 && port::send_target(port).is_none() { return mnt::moves::VFS_EMOVED as i64; }
+    v
 }
 
 /// Is a device node refused that an open of the path at `path_ptr` found, on a volume that is nodev or not (`volume`)? On an

@@ -199,6 +199,13 @@ fn truncate_by_path() {
     assert_eq!(t.sv.open_files(), n);
 }
 
+/// A port whose mount is gone: an open is told to look its path up again, the rest fails.
+#[test]
+fn a_port_without_a_mount() {
+    let ask = |tag| { let mut m = Message::empty(); m.tag = tag; i64::from_le_bytes(fscore::serve::ended_reply(&m).data[..8].try_into().unwrap()) };
+    assert_eq!((ask(VFS_OPEN), ask(VFS_CLOSE)), (fscore::serve::VFS_ESHUT as i64, -5));
+}
+
 /// An open while the mount is being ended: either the unmount sees the file, or the open is told to look the path up again.
 #[test]
 fn an_open_during_the_end_of_the_mount() {

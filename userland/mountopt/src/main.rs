@@ -1041,6 +1041,50 @@ fn beside(other: impl Fn() + Sync, mut run: impl FnMut()) {
     });
 }
 
+/// A file is opened over and over by its path while a tmpfs comes and goes there: each open gives a file that can be read, of the
+/// tmpfs or of the folder below, or ENOENT while the tmpfs has no such file yet. Never a file of a file system that is gone.
+fn opened_at_the_end(t: &mut T) {
+    use std::sync::{atomic::{AtomicU32, Ordering::Relaxed}, Mutex};
+    let a = d("a");
+    let f = format!("{a}/race");
+    for (name, flags) in [("mo_open_while_unmounted", 0), ("mo_open_while_unmounted_lazy", 2)] {
+        let _ = fs::write(&f, "base");
+        let (opens, inside, bad) = (AtomicU32::new(0), AtomicU32::new(0), Mutex::new(Vec::new()));
+        let mut ends = [0u32; 3]; // done, busy, other
+        beside(|| {
+            let say = |s: String| { let mut b = bad.lock().unwrap(); if b.len() < 4 { b.push(s); } };
+            match fs::File::open(&f) {
+                Ok(mut o) => {
+                    let mut s = String::new();
+                    opens.fetch_add(1, Relaxed);
+                    match std::io::Read::read_to_string(&mut o, &mut s) {
+                        Ok(_) if s == "tmpfs" => { inside.fetch_add(1, Relaxed); }
+                        Ok(_) if s == "base" || s.is_empty() => {}
+                        r => say(format!("read {r:?} {s:?}")),
+                    }
+                }
+                Err(e) if e.raw_os_error() == Some(2) => {}
+                Err(e) => say(format!("open {e}")),
+            }
+        }, || {
+            if mnt2("none", &a, "tmpfs", 0) != 0 { ends[2] += 1; return; }
+            let _ = fs::write(&f, "tmpfs");
+            for _ in 0..10000 {
+                if unsafe { umount2(cs(&a).as_ptr(), flags) } == 0 { ends[0] += 1; return; }
+                if errno_of(std::io::Error::last_os_error()) != 16 || flags != 0 { break; }
+                ends[1] += 1;
+            }
+            ends[2] += 1;
+            unsafe { umount2(cs(&a).as_ptr(), 2); }
+        });
+        let bad = bad.into_inner().unwrap();
+        println!("{name}: {} opens, {} in the tmpfs, {ends:?} umounts done/busy/failed", opens.load(Relaxed), inside.load(Relaxed));
+        t.check(name, bad.is_empty() && ends[0] > 0 && ends[2] == 0 && opens.load(Relaxed) > 0, &bad);
+        um_all();
+    }
+    let _ = fs::remove_file(&f);
+}
+
 /// The number of a descriptor goes to another file while /proc/self/fd/N of it is opened: the file that is opened, the mount
 /// whose flags count and the kind of file are those of one moment.
 fn switched(t: &mut T) {
@@ -2460,6 +2504,7 @@ fn main() {
     sockets(&mut t);
     busy_names(&mut t);
     switched(&mut t);
+    opened_at_the_end(&mut t);
     detached(&mut t);
     detached_flags(&mut t);
     bind_whose(&mut t);

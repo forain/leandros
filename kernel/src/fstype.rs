@@ -330,7 +330,7 @@ pub(crate) fn reap_detached() { fscore::detach::reap(); crate::loopdisk::reap();
 fn serve_dispatch(msg: &ipc::Message, caller: u32, port: u32) -> ipc::Message {
     let r = match fscore::serve::get(port) {
         Some(sv) => sv.handle(&vfs_server::FSCORE_HOST, msg, caller),
-        None => { let mut m = ipc::Message::empty(); m.data[0..8].copy_from_slice(&((-5i64) as u64).to_le_bytes()); m }
+        None => fscore::serve::ended_reply(msg),
     };
     fscore::detach::kick(); // never finalize inline: dispatch may sit under a lock
     r
@@ -825,11 +825,15 @@ fn serve_unmount_inner(mp: &str, port: u32) -> Result<bool, i32> {
     // kernel stays there until its last data is written.
     // (sync(2) looks there and in the list of the detached ones first, then for the unmounts under way.)
     let _mark = fscore::detach::Finalizing::of(m.who());
-    if is_remote(&m.serve) && !vfs_server::unregister_mount_keep_fast(mp, m.port) { return Ok(false); }
+    // No file is opened from here on; one opened since the caller looked keeps the mount.
+    if is_remote(&m.serve) {
+        if !m.serve.shut_unless(|| crate::syscall::mmap_files_on_port(port)) { return Err(-16); }
+        if !vfs_server::unregister_mount_keep_fast(mp, m.port) { return Ok(false); }
+    }
     {
         let mut g = MOUNTS.lock();
         let Some(i) = g.iter().position(|x| Arc::ptr_eq(x, &m)) else { return Ok(false) };
-        // Opened since the caller looked. (A server's mount has left the path tree already.)
+        // The same for the others.
         if !is_remote(&m.serve) && !m.serve.shut_unless(|| crate::syscall::mmap_files_on_port(port)) { return Err(-16); }
         m.ending();
         g.remove(i);
@@ -868,6 +872,15 @@ pub fn umount_serve(target: &str, e: &vfs::MountEntry, flags: usize) -> Option<i
 }
 /// [`umount_serve`] of the mount served on `port`.
 pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize> {
+    loop {
+        match umount_serve_once(target, port, flags) {
+            // MNT_DETACH knows no EBUSY: a file was opened after the look for users. Now it is seen.
+            Some(-16) if flags & 2 != 0 => {}
+            r => return r,
+        }
+    }
+}
+fn umount_serve_once(target: &str, port: u32, flags: usize) -> Option<isize> {
     let detach = flags & 2 != 0;
     // The handles unmapped files kept open count as open files. Closing them may wait for a daemon, so not for a lazy umount.
     if !detach { crate::syscall::drain_map_holds(); }
