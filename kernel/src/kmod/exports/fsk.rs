@@ -188,8 +188,12 @@ pub extern "C" fn kapi_shrinker_register(owner: KmodId, name: *const u8, nlen: u
         name: Box::leak(Box::<str>::from(nm)), ops: crate::kmod::gate::ModFn::new(gate, crate::kmod::gate::Class::Lower, o),
         levels: o.levels, order: o.order as u8, ctx,
     }));
+    let Some(sid) = mm::shrink::register(s) else {
+        // SAFETY: made above, and nobody else has seen it.
+        unsafe { drop(Box::from_raw(s.name as *const str as *mut str)); drop(Box::from_raw(s as *const ModShrinker as *mut ModShrinker)); }
+        return -28;
+    };
     let id = SHRINKER_IDS.fetch_add(1, Ordering::Relaxed);
-    let sid = mm::shrink::register(s);
     SHRINKERS.lock().push((id, owner, sid));
     crate::kmod::registry::note_registration(owner, RegKind::SHRINKER, id as u64);
     id

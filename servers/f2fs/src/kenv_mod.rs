@@ -346,12 +346,24 @@ pub mod mm {
                 *out = KShrinkStat { freed_pages: s.freed_pages, objs: s.objs, kept: s.kept };
             }
         }
-        pub fn register(s: &'static dyn Shrinker) {
+        /// False when the kernel has no place for one more.
+        fn register(s: &'static dyn Shrinker) -> bool {
             let ctx = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(s)) as usize;
             let ops = KShrinkOps { size: core::mem::size_of::<KShrinkOps>() as u32, levels: s.levels(), order: s.order() as _, _pad: 0, count: Some(count), scan: Some(scan) };
             let n = s.name();
             let id = unsafe { sys_fsk::kapi_shrinker_register(kmod_rt::owner(), n.as_ptr(), n.len(), &ops, ctx) };
-            if id > 0 { if let Some(p) = IDS.lock().iter_mut().find(|p| p.0 == 0) { *p = (id, ctx); return; } unsafe { sys_fsk::kapi_shrinker_unregister(id) }; }
+            if id <= 0 {
+                // SAFETY: the kernel did not take it.
+                drop(unsafe { alloc::boxed::Box::from_raw(ctx as *mut &'static dyn Shrinker) });
+                return false;
+            }
+            if let Some(p) = IDS.lock().iter_mut().find(|p| p.0 == 0) { *p = (id, ctx); return true; }
+            unsafe { sys_fsk::kapi_shrinker_unregister(id) };
+            false
+        }
+        pub fn register_once(done: &core::sync::atomic::AtomicBool, s: &'static dyn Shrinker) {
+            use core::sync::atomic::Ordering::Relaxed;
+            if !done.swap(true, Relaxed) && !register(s) { done.store(false, Relaxed); }
         }
         pub fn unregister_all() { for p in core::mem::take(&mut *IDS.lock()) { if p.0 != 0 { unsafe { sys_fsk::kapi_shrinker_unregister(p.0) }; } } }
     }

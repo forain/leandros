@@ -3139,6 +3139,16 @@ fn t_kmodload() -> T {
         run();
         t.check(SEEN.load(SeqCst) == n0 + 1, "and is not called again");
         t.check(exports::kapi_shrinker_register(kmod_abi::KmodId(0), b"x".as_ptr(), 1, &o, 0) == -19, "shrinker without a module is ENODEV");
+        let mut hs = [0i64; 32];
+        let mut n = 0;
+        let full = loop {
+            let h = exports::kapi_shrinker_register(id, b"kt_ok".as_ptr(), 5, &o, 78);
+            if h <= 0 || n == hs.len() { break h; }
+            hs[n] = h;
+            n += 1;
+        };
+        t.check(full == -28 && n > 0, "shrinker for a full table is ENOSPC");
+        t.check(hs[..n].iter().all(|&h| exports::kapi_shrinker_unregister(h) == 0), "and those before it are registered");
         o.levels = 4;
         t.check(exports::kapi_shrinker_register(id, b"x".as_ptr(), 1, &o, 0) == -22, "shrinker with an unknown level is EINVAL");
         t.check(registry::reg_count(id) == 0, "nothing stays registered");

@@ -9488,7 +9488,7 @@ pub fn mount_shared(dev_idx: usize, mount_point: &'static str, ns_mp: &[u8], fl:
 }
 
 fn mount_dev(dev_idx: usize, mount_point: &'static str, owner_pid: u32, fl: vfs_server::MountFlags, opt: Opts, share: Option<&[u8]>) -> MountRes {
-    if !F2FS_SHRINKER_REG.swap(true, atomic::Ordering::Relaxed) { mm::shrink::register(&F2FS_SHRINKER); }
+    mm::shrink::register_once(&F2FS_SHRINKER_REG, &F2FS_SHRINKER);
     // Pin the device from the first I/O (superblock) until the mount is registered: an rmmod of the
     // module that owns the disk sees the pin as busy.
     let dev = virtio_blk::dev_path(dev_idx);

@@ -66,7 +66,7 @@ kapi for file-system modules (`kernel/src/kmod/exports/fs.rs`):
 | `kapi_blk_path(dev, buf, cap)` | the `/dev/...` name of the device; its length |
 | `kapi_free_bytes()` | free physical memory |
 | `kapi_user_pages_pin(ptr, write, *pa, n)`, `kapi_user_pages_unpin(*pa, n)` | user pages for device DMA (direct I/O) |
-| `kapi_shrinker_register(owner, name, nlen, *KShrinkOps, ctx) -> handle`, `kapi_shrinker_unregister(handle)` | a cache that `drop_caches` and a memory shortage reach |
+| `kapi_shrinker_register(owner, name, nlen, *KShrinkOps, ctx) -> handle`, `kapi_shrinker_unregister(handle)` | a cache that `drop_caches` and a memory shortage reach; `-ENOSPC` when the table (12 places) is full |
 | `kapi_iolock_new/free/lock/unlock/stat` | the sleeping lock held across device I/O (`sched::iolock`), with its reports and counters |
 | `kapi_blk_fence_own(dev) -> id`, `kapi_blk_fence_release(id)` | the write fence of a type that writes; the calls below need its id |
 | `kapi_blk_write(dev, off, buf, len, id)`, `kapi_blk_flush(dev)` | write sectors, commit the device's cache |

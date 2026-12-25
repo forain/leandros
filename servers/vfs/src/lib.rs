@@ -12177,13 +12177,12 @@ impl mm::shrink::Shrinker for FsMetaShrinker {
 }
 static NAMES_SHRINKER: NamesShrinker = NamesShrinker;
 static FSMETA_SHRINKER: FsMetaShrinker = FsMetaShrinker;
-static SHRINK_INIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static NAMES_REG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static FSMETA_REG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 fn shrink_init() {
     mm::shrink::init();
-    if !SHRINK_INIT.swap(true, core::sync::atomic::Ordering::Relaxed) {
-        mm::shrink::register(&NAMES_SHRINKER);
-        mm::shrink::register(&FSMETA_SHRINKER);
-    }
+    mm::shrink::register_once(&NAMES_REG, &NAMES_SHRINKER);
+    mm::shrink::register_once(&FSMETA_REG, &FSMETA_SHRINKER);
 }
 /// With `mm.kshrink=1`; else nothing. Memory stays under the low watermark although the page cache gave back what it could: the names, inodes and metadata that the
 /// file systems keep go too, as with drop 2. At most every ten seconds, and on a thread of its own: the shrinkers take sleeping locks
