@@ -56,6 +56,9 @@ kernel::syscall::dispatch_inner
 sched::signal::has_deliverable_signal*
 sched::signal::sys_sigaction
 sched::signal::sys_sigprocmask
+vfs_server::handle
+vfs_server::handle_held
+vfs_server::handle_as
 vfs_server::dispatch
 vfs_server::dispatch_inner
 vfs_server::FdVec::*
@@ -136,6 +139,7 @@ kernel::syscall::sys_openat
 kernel::syscall::vfs_open_resolved
 kernel::syscall::sys_close
 kernel::syscall::*stat*
+vfs_server::handle_as::on_paths
 vfs_server::handle_open_m
 vfs_server::handle_close
 vfs_server::handle_fstat

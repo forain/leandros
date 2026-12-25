@@ -8415,7 +8415,14 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
     // trip, so they outlive every server that reads them (the same lifetime
     // argument `KPath` makes on the kernel side).
     let (p0, p1) = path_args(&msg);
-    if p0.is_some() || p1.is_some() {
+    if p0.is_some() || p1.is_some() { return on_paths(msg, caller_pid, p0, p1); }
+    let r = dispatch(msg, caller_pid);
+    if reply_val(&r) == sched::LINK_REDIRECT_ERR as i64 { let _ = sched::link_redirect_take(); return err_reply(-2); }
+    return r;
+
+    // Not inlined: read, write, close and pipe come through here too and must not pay for the frame of this loop.
+    #[inline(never)]
+    fn on_paths(msg: &Message, caller_pid: u32, p0: Option<(usize, bool)>, p1: Option<(usize, bool)>) -> Message {
         // mntiso-strict: a filesystem that meets a link in a ns-resolved call
         // answers VFS_ELINKRACE; redo the resolution, often enough for a name that is replaced all the time, then ELOOP.
         let was_strict = sched::strict_links();
@@ -8600,11 +8607,8 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
         let _ = walks::set(outer);
         sched::set_strict_links(was_strict);
         clear_redir(&redir, resting);
-        return out;
+        out
     }
-    let r = dispatch(msg, caller_pid);
-    if reply_val(&r) == sched::LINK_REDIRECT_ERR as i64 { let _ = sched::link_redirect_take(); return err_reply(-2); }
-    r
 }
 
 /// Redirects of one call. More than links: a walk is also redirected where it comes to another mount.
