@@ -359,3 +359,31 @@ fn random_input_does_not_panic() {
         let _ = (sdp_hid_descriptor(&s), sdp_pnp_ids(&s), sdp_response(&s, &mut Vec::new()));
     }
 }
+
+/// Report descriptor of an Apple Magic Keyboard with Numeric Keypad (004c:026c) over Bluetooth.
+fn magic_keyboard() -> HidDevice {
+    let h = concat!(
+        "05010906a101850105071500250119e029e77501950881029505750105081901290591029501750391039508750115002501",
+        "0600ff0903810395067508150026ff00050719002aff0081009501750115002501050c09b88102950175010601ff09038102",
+        "9501750681030602ff09558555150026ff0075089540b1a2c00600ff0914a101859005847501950315002501096105850944",
+        "094681029505810175089501150026ff0009658102c0",
+    );
+    let d: Vec<u8> = (0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap()).collect();
+    HidDevice::new(0x004c, 0x026c, &d)
+}
+
+#[test]
+fn magic_keyboard_026c() {
+    let mut k = magic_keyboard();
+    assert_eq!(k.roles, [false, true, false]);
+    let mut keys = |f: &[u8]| -> Vec<(u16, i32)> {
+        let e = k.input(hidp_input(f).unwrap());
+        assert!(e.iter().all(|e| e.role == Role::Keyboard));
+        e.iter().filter(|e| e.ty == EV_KEY).map(|e| (e.code, e.value)).collect()
+    };
+    // With and without the vendor byte at the end.
+    assert_eq!(keys(&[0xa1, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0]), [(30, 1)]);
+    assert_eq!(keys(&[0xa1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]), [(30, 0)]);
+    assert_eq!(keys(&[0xa1, 1, 2, 0, 5, 0, 0, 0, 0, 0]), [(42, 1), (48, 1)]);
+    assert_eq!(keys(&[0xa1, 1, 0, 0, 0, 0, 0, 0, 0, 0]), [(42, 0), (48, 0)]);
+}
