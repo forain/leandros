@@ -375,16 +375,22 @@ NETSVC_CHECK = (
     "t runsvdir \"w 'sv status $D/sshd | grep -q ^run:'\"; "
     + "".join(f"t {s}_installed 'test -x /usr/sbin/{s}'; t {s}_down_file 'test -f $D/{s}/down'; "
               f"t {s}_off 'sv status $D/{s} | grep -q ^down: && ! on {s}'; " for s, _ in _NETSVC) +
-    # 53, 67, 123 and 41641 in hex, as a local port
-    "t no_port '! grep -hE \"^ *[0-9]+: [0-9A-F]+:(0035|0043|007B|A0E9) \" /proc/net/udp /proc/net/udp6 /proc/net/tcp /proc/net/tcp6'; "
+    # 53, 67, 123 and 41641 in hex, as a local port. No grep -h here: the image's grep hands it to rg, where it means help.
+    "pl() { cat /proc/net/udp /proc/net/udp6 /proc/net/tcp /proc/net/tcp6 | grep -E '^ *[0-9]+: [0-9A-F]+:(0035|0043|007B|A0E9) '; }; "
+    "t no_port '! pl'; "
+    # on a failure: the lines (the tenth field is the socket's number) and who holds which socket
+    "L=$(pl); [ -z \"$L\" ] || { echo \"$L\"; for p in /proc/[0-9]*; do for f in $p/fd/*; do l=$(readlink $f); "
+    "case $l in socket:*) echo \"$(cat $p/comm) ${p#/proc/} $l\";; esac; done; done 2>/dev/null; }; "
     "t nothing_written 'test -z \"$(ls -A /var/lib/chrony /var/lib/tailscale | grep -v :)\" && ! test -e /run/tailscale && ! test -e /run/chrony'; "
     "t resolv_not_theirs '! grep -qiE \"tailscale|resolvconf|dnsmasq|chrony\" /etc/resolv.conf'; "
-    "cp /etc/resolv.conf /tmp/netsvc.resolv; cp -p /etc/chrony/chrony.conf /tmp/netsvc.chrony; "
+    "cat /etc/resolv.conf > /tmp/netsvc.resolv; cp -p /etc/chrony/chrony.conf /tmp/netsvc.chrony; "
     "printf 'port 0\\ncmdport 0\\ndriftfile /var/lib/chrony/chrony.drift\\n' > /etc/chrony/chrony.conf; "
     "printf 'port=5354\\nlisten-address=127.0.0.1\\nbind-interfaces\\nno-resolv\\n' > /etc/dnsmasq.d/svctest.conf; "
     + "".join(f"sv up $D/{s}; t {s}_starts \"w 'on {s}'\"; t {s}_answers {_shlex.quote('w ' + _shlex.quote(c))}; "
               f"sv -w 30 down $D/{s}; t {s}_stops 'sv status $D/{s} | grep -q ^down: && ! on {s}'; " for s, c in _NETSVC) +
-    "t resolv_unchanged 'cmp /etc/resolv.conf /tmp/netsvc.resolv'; "
+    # the image has no cmp
+    "R=$(cat /tmp/netsvc.resolv); t resolv_unchanged '[ -n \"$R\" ] && [ \"$(cat /etc/resolv.conf)\" = \"$R\" ]'; "
+    "[ \"$(cat /etc/resolv.conf)\" = \"$R\" ] || { echo resolv before:; echo \"$R\"; echo resolv after:; cat /etc/resolv.conf; }; "
     "cat /tmp/netsvc.chrony > /etc/chrony/chrony.conf; rm -rf /etc/dnsmasq.d/svctest.conf /tmp/netsvc.resolv /tmp/netsvc.chrony "
     "/var/lib/tailscale/* /var/lib/chrony/* /run/tailscale /run/chrony; "
     "test $__f = 0"
