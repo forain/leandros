@@ -1508,12 +1508,18 @@ pub fn ns_mnt_id_of_dev(ns: NsId, dev: u64) -> Option<u32> {
 
 pub fn render_tree(ns: NsId, info: bool, out: &mut Text) -> bool {
     let fuse = crate::fuse_shown();
+    // `vfs.mnttree=1`, as on Linux: whether the file system is read-only, which a mount of it alone does not say.
+    let tree = sched::ns::first_mntns() != 0;
+    let mut ro_vols = Vec::new();
+    if tree { for v in crate::mounts().filter(|v| v.rdonly) { if fscore::room::push(&mut ro_vols, (v.port, v.fstype)).is_err() { out.set_oom(); return true; } } }
     let g = NS.lock();
     let Some(t) = g.get(&ns).map(|n| &n.mnts) else { return false };
     for (i, m) in t.iter().enumerate() {
         // On a directory that was moved out of the mount it is in: no path to show.
         if out_of_tree(t, i) { continue; }
         let fuse = if m.fstype.starts_with("fuse") { crate::find_mount_port(&m.root).and_then(|p| fuse.iter().find(|f| f.0 == p)) } else { None };
+        let fs_ro = if !tree { m.flags & MNT_RDONLY != 0 }
+            else { sb_ro(m.sb) || !ro_vols.is_empty() && crate::find_mount_port(&m.root).is_some_and(|p| ro_vols.contains(&(p, m.fstype))) };
         let dev = m.dev();
         let (dmaj, dmin) = crate::dev_major_minor(dev);
         // Never print the hidden pool: the source of a pool-backed mount is its
@@ -1547,7 +1553,7 @@ pub fn render_tree(ns: NsId, info: bool, out: &mut Text) -> bool {
             out.extend_from_slice(m.fstype.as_bytes());
             out.push(b' ');
             push_esc(out, src);
-            out.extend_from_slice(if m.flags & MNT_RDONLY != 0 { b" ro" } else { b" rw" });
+            out.extend_from_slice(if fs_ro { b" ro" } else { b" rw" });
             if let Some((_, f)) = fuse { f.write(out); }
             out.push(b'\n');
         } else {
@@ -1557,7 +1563,7 @@ pub fn render_tree(ns: NsId, info: bool, out: &mut Text) -> bool {
             out.push(b' ');
             out.extend_from_slice(m.fstype.as_bytes());
             out.push(b' ');
-            push_flag_opts(out, m.flags);
+            push_flag_opts(out, m.flags | if fs_ro { MNT_RDONLY } else { 0 });
             if let Some((_, f)) = fuse { f.write(out); }
             out.extend_from_slice(b" 0 0\n");
         }
@@ -1575,6 +1581,8 @@ pub struct SbEntry {
     /// `st_dev`: an anonymous `0:N` from the fscore registry's allocator.
     pub dev: u64,
     pub refs: u32,
+    /// Shown as read-only: a tmpfs that was mounted or remounted so. (A volume has it in its entry of the mount table.)
+    pub ro: bool,
     /// Called (outside the registry lock) with the backing root when the last
     /// mount node goes.
     pub destroy: Option<fn(&[u8])>,
@@ -1610,7 +1618,7 @@ pub fn sb_path(kind: &str, id: u32) -> Vec<u8> {
     root
 }
 fn sb_add(id: SbId, kind: &'static str, root: &[u8], destroy: Option<fn(&[u8])>) -> Result<(), i32> {
-    let mut e = SbEntry { id, kind, root: copied(root)?, dev: 0, refs: 0, destroy };
+    let mut e = SbEntry { id, kind, root: copied(root)?, dev: 0, refs: 0, ro: false, destroy };
     let mut t = lock_room(&SB, 1)?;
     e.dev = crate::anon_dev_alloc();
     t.push(e);
@@ -1638,6 +1646,17 @@ pub fn sb_put(id: SbId) -> bool {
 
 pub fn sb_root(id: SbId) -> Option<Vec<u8>> { SB.lock().iter().find(|e| e.id == id).map(|e| e.root.clone()) }
 pub fn sb_dev(id: SbId) -> Option<u64> { SB.lock().iter().find(|e| e.id == id).map(|e| e.dev) }
+fn sb_ro(id: SbId) -> bool { id != 0 && SB.lock().iter().any(|e| e.id == id && e.ro) }
+pub fn sb_set_ro(id: SbId, ro: bool) { if let Some(e) = SB.lock().iter_mut().find(|e| e.id == id) { e.ro = ro; } }
+/// The tmpfs mounted at exactly `target` was remounted, read-only or not.
+pub fn tmpfs_remounted(ns: NsId, target: &[u8], ro: bool) {
+    let sb = {
+        let g = NS.lock();
+        let Some(t) = g.get(&ns).map(|n| &n.mnts) else { return };
+        match walk_idx(t, target) { Some((i, off)) if off == target.len() && t[i].fstype == "tmpfs" => t[i].sb, _ => return }
+    };
+    sb_set_ro(sb, ro);
+}
 pub fn sb_refs(id: SbId) -> Option<u32> { SB.lock().iter().find(|e| e.id == id).map(|e| e.refs) }
 /// The superblock is on the device `dev`: it has that number, and its own anonymous one is free again.
 pub fn sb_set_dev(id: SbId, dev: u64) {

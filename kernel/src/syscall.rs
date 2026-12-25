@@ -15251,7 +15251,9 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
                 return ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
             }
         }
-        return ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
+        let r = ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
+        if r == 0 && flags & MS_BIND == 0 { vfs::mnt::tmpfs_remounted(mns, &target, flags & 1 != 0); }
+        return r;
     }
     let moves = flags & (MS_REMOUNT | MS_MOVE | MS_BIND) == MS_MOVE && sched::ns::first_mntns() != 0;
     if (flags & (MS_REMOUNT | MS_MOVE) != 0 && !moves) || (flags & MS_PROPAGATION != 0 && flags & MS_BIND == 0) { return -22; }
@@ -15357,6 +15359,7 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
     let of_fs = if sched::ns::first_mntns() == 0 { flags } else { flags & 1 | if ex.userns != 0 { MS_NODEV } else { 0 } };
     let of_fs = if vfs::tmpfs_always_nosuid(&tns) { of_fs | 2 } else { of_fs }; // MS_NOSUID
     let (sb, root) = match tmpfs_new_instance(of_fs, data_m, ex) { Ok(x) => x, Err(e) => return e };
+    vfs::mnt::sb_set_ro(sb, flags & 1 != 0);
     let r = vfs::mnt::add_mount(mns, &tns, &root, sb, "tmpfs", b"tmpfs", mflags0);
     // The instance lives while a mount holds a reference; a failed attach
     // leaves it with none, so putting it destroys it.

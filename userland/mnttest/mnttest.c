@@ -4659,15 +4659,29 @@ static int e7x_ns0_view(int m) {
     char *l = n > 0 ? strstr(b, " /tmp/e7x/vw ") : NULL;
     if (!l) rc = 15;
     /* (Linux shows relatime here as well.) */
-    else if (!strstr(l, tree_on() ? " ro,nosuid,nodev,noexec,relatime " : " ro,nosuid,nodev,noexec ")) { printf("  mounts line: %.80s\n", l); rc = 16; }
+    else if (!strstr(l, tree_on() ? " ro,nosuid,nodev,noexec,relatime" : " ro,nosuid,nodev,noexec ")) { printf("  mounts line: %.80s\n", l); rc = 16; }
     if (!rc) {
         n = slurp("/proc/self/mountinfo", b, sizeof b);
         l = n > 0 ? strstr(b, " /tmp/e7x/vw ") : NULL;
         if (!l) rc = 17;
         else if (strncmp(l + 13, "ro,nosuid,nodev,noexec,relatime", 31) != 0) { printf("  mountinfo line: %.80s\n", l); rc = 18; }
+        else if (tree_on()) { char *e = strstr(l, " - tmpfs "); if (!e || !(e = strchr(e + 9, ' ')) || strncmp(e, " rw", 3)) { printf("  mountinfo line: %.120s\n", l); rc = 19; } }
         else { char *e = strchr(l, '\n'); if (e && !(e - l >= 3 && strncmp(e - 3, " rw", 3) == 0)) rc = 19; }
     }
     umount("/tmp/e7x/vw");
+    /* The last field tells about the file system, not about this mount of it. */
+    if (!rc && tree_on()) {
+        for (int ro = 0; !rc && ro < 2; ro++) {
+            if (mount("t", "/tmp/e7x/vw", "tmpfs", ro ? MS_RDONLY : 0, NULL) < 0) return 20;
+            if (!ro && mount(NULL, "/tmp/e7x/vw", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL) < 0) rc = 21;
+            n = slurp("/proc/self/mountinfo", b, sizeof b);
+            l = n > 0 ? strstr(b, " /tmp/e7x/vw ro,") : NULL;
+            char *e = l ? strchr(l, '\n') : NULL;
+            if (e) *e = 0;
+            if (!rc && (!l || !strstr(l, ro ? " - tmpfs t ro" : " - tmpfs t rw"))) { printf("  mountinfo line (ro=%d): %.120s\n", ro, l ? l : "none"); rc = 22 + ro; }
+            umount("/tmp/e7x/vw");
+        }
+    }
     return rc;
 }
 static int e7x_ns0_dirfd(int m) {
