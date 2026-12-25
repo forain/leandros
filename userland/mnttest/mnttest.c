@@ -5647,7 +5647,73 @@ static void mntpoll_suite(void) {
     close(ep); close(fd); rmdir("/tmp/mpoll");
 }
 
+/* `mnttest reapkill`: a process ends while one of its threads frees the mount namespace of a child it waited for. An overlay
+ * goes with that namespace, whose files have to be written first, so there is time for it. The namespace must be freed all the
+ * same, and the overlay must let go of its directories: the next round mounts them again. */
+#define RK "/home/mnttest-rk"
+static int rk_pipe[2];
+static int rk_overlay(void) {
+    return mountd_("overlay", RK "/m", "overlay", 0, "lowerdir=" RK "/l,upperdir=" RK "/u,workdir=" RK "/w");
+}
+static void *rk_waiter(void *arg) {
+    (void)arg;
+    pid_t c = fork();
+    if (c == 0) {
+        static char b[65536];
+        close(rk_pipe[0]);
+        if (unshare(CLONE_NEWNS) != 0 || mount_(NULL, "/", NULL, MS_PRIVATE | M_REC) != 0) _exit(1);
+        if (rk_overlay() != 0) _exit(2);
+        int f = open(RK "/m/data", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (f < 0) _exit(3);
+        for (int i = 0; i < 32; i++) if (write(f, b, sizeof b) != sizeof b) _exit(4);
+        close(f);
+        if (write(rk_pipe[1], "m", 1) != 1) _exit(5);
+        _exit(0);
+    }
+    close(rk_pipe[1]);
+    int st;
+    waitpid(c, &st, 0);
+    for (;;) pause();
+}
+static void reapkill_suite(void) {
+    static const char *dirs[] = { RK, RK "/l", RK "/u", RK "/w", RK "/m" };
+    for (int i = 0; i < 5; i++) mkdir(dirs[i], 0755);
+    int made = 1, freed = in_ns_dying0(), st, round = 0;
+    report("reapkill_none_before", freed);
+    for (; round < 60 && made && freed; round++) {
+        if (pipe(rk_pipe) != 0) { made = 0; break; }
+        pid_t a = fork();
+        if (a == 0) {
+            pthread_t t; char c;
+            if (pthread_create(&t, NULL, rk_waiter, NULL) != 0) _exit(1);
+            if (read(rk_pipe[0], &c, 1) != 1) _exit(2);
+            if (read(rk_pipe[0], &c, 1) != 0) _exit(3); /* the child is over */
+            usleep(round * 200 % 6000);
+            _exit(0); /* the thread is somewhere in its wait */
+        }
+        close(rk_pipe[0]); close(rk_pipe[1]);
+        waitpid(a, &st, 0);
+        made = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        freed = in_ns_dying0();
+        for (int k = 0; !freed && k < 100; k++) {
+            usleep(20000);
+            pid_t p = fork();
+            if (p == 0) _exit(0);
+            waitpid(p, &st, 0);
+            freed = in_ns_dying0();
+        }
+    }
+    printf("  reapkill: %d rounds\n", round);
+    report("reapkill_rounds_mount", made);
+    report("reapkill_namespace_freed", freed);
+    int again = rk_overlay() == 0;
+    report("reapkill_dirs_free_after", again && umount2(RK "/m", 0) == 0);
+    unlink(RK "/u/data"); rmdir(RK "/w/work"); rmdir(RK "/w/index");
+    for (int i = 4; i >= 0; i--) rmdir(dirs[i]);
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "reapkill")) { reapkill_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "mntpoll")) { mntpoll_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "nscd")) { nscd_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "nsrun")) { nsrun_suite(); return fails ? 1 : 0; }

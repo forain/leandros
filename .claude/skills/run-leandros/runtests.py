@@ -938,7 +938,7 @@ SUITES = {
                 "/bin/sigchldtest", "/bin/vfstest", "/bin/nettest", "/bin/ip6test", "/bin/netlinktest", "/bin/pkttest", "/bin/nfttest", "/bin/udpselftest", "/bin/udptest", "/bin/scmtest ping", "/bin/scmtest mcastns", "/bin/tcpresv", "/bin/pcachetest",
                 "/bin/oomtest failsites", "/bin/oomtest sigorder", "/bin/oomtest procseq", "/bin/oomtest ckbuf read", "/bin/oomtest ckbuf queue", "/bin/oomtest ckbuf mounts",
                 "/bin/oomtest mntgrow user", "/bin/oomtest mntgrow ns", "/bin/oomtest mntgrow host", "/bin/oomtest mntgrow perm", "/bin/oomtest mntgrow mid", "/bin/oomtest mntgrow caches", "/bin/oomtest mntgrow race", "/bin/oomtest mntgrow names", "/bin/oomtest mntgrow f2fs",
-                "/bin/procmax", "/bin/syscalltest", "/bin/abitest", "/bin/membartest", "/bin/uaccesstest", "/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/chroottest", "/bin/sh -c 'mkdir -p /mnt/ctmp && mount -t tmpfs none /mnt/ctmp; /bin/chroottest -d /mnt/ctmp; r=$?; umount /mnt/ctmp; exit $r'", "/bin/vfstest chrootsb", "/bin/mnttest", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", OVLREUSE, "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/devmemtest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
+                "/bin/procmax", "/bin/syscalltest", "/bin/abitest", "/bin/membartest", "/bin/uaccesstest", "/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/chroottest", "/bin/sh -c 'mkdir -p /mnt/ctmp && mount -t tmpfs none /mnt/ctmp; /bin/chroottest -d /mnt/ctmp; r=$?; umount /mnt/ctmp; exit $r'", "/bin/vfstest chrootsb", "/bin/mnttest", "/bin/mnttest reapkill", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", OVLREUSE, "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/devmemtest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
                 # A real GLib GFileMonitor (musl, ports/pipewire/gfilemon.c) over inotify on tmpfs + f2fs (lane filemon).
                 "/usr/bin/gfilemon /run /root",
                 # kexec tool: load + unload only (non-destructive).
@@ -1192,7 +1192,7 @@ SUITES = {
     "procdirfd": ["/bin/procdirfdtest"],
     "pidnszap": ["/bin/nstest --zaptmo"],
     "pidnszaphost": ["host:pidnszaptest.py"],
-    "mnt": ["/bin/mnttest", MNT_CHECK],
+    "mnt": ["/bin/mnttest", "/bin/mnttest reapkill", MNT_CHECK],
     # mount(8): fstab options, mount -a, /sbin/mount.<type>, exit codes; per-mount flags shown and in force. Faults with a card are SKIP (known fault).
     "mountopt": ["/bin/mountopt"],
     # FUSE on fscore::serve (lane fuse1): hello daemon + the counting/hostile daemon.

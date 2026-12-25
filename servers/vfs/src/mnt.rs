@@ -1128,6 +1128,7 @@ fn take_tree(t: &mut Vec<Mnt>, id: u32, sbs: &mut Vec<SbId>, left: &mut Vec<Gone
 pub fn umount(ns: NsId, target: &[u8], detach: bool, id: Option<u32>) -> Result<(), i32> {
     // (The sweep is not for under the lock; few go at a time.)
     if !gone_room(16) { return Err(-12); }
+    let _run = sched::ksync::must_finish(); // the mounts are gone before their superblocks are
     let dead_sbs: Vec<SbId> = {
         let mut g = NS.edit();
         let t = &mut g.get_mut(&ns).ok_or(-22)?.mnts;
@@ -1247,8 +1248,13 @@ pub fn release(ns: NsId) {
 }
 
 /// Free the trees of namespaces that died under the scheduler lock, then
-/// make their ids reusable.
-pub fn reap() { sched::ns::reap(|id| release(id)); }
+/// make their ids reusable. To the end also when the process is killed meanwhile: `ns::reap` has taken them all off its list, so
+/// nobody would find them again. No wait in there outlasts a kill (see `sb_put`'s users).
+pub fn reap() {
+    if !sched::ns::has_zombies() { return; }
+    let _run = sched::ksync::must_finish();
+    sched::ns::reap(|id| release(id));
+}
 
 /// Run `f` on `ns`'s table (leaf lock held: no sched or port calls inside).
 pub fn with_ns<R>(ns: NsId, f: impl FnOnce(&mut MntNs) -> R) -> Option<R> {
@@ -1512,6 +1518,8 @@ pub fn sb_put(id: SbId) -> bool {
         let Some(i) = t.iter().position(|e| e.id == id) else { return false };
         if t[i].refs > 1 { t[i].refs -= 1; None } else { Some(t.remove(i)) }
     };
+    // Nobody else knows it any more: when the process is killed while this waits (an overlay writes its files back), it goes on.
+    let _run = dead.is_some().then(sched::ksync::must_finish);
     match dead { Some(e) => { crate::anon_dev_free(e.dev); crate::inotify_unmounted(&e.root); if let Some(f) = e.destroy { f(&e.root); } true } None => false }
 }
 

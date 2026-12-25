@@ -13547,7 +13547,7 @@ struct OvlMnt {
     volatile_: bool,
     /// 1 + that of the deepest layer (Linux `s_stack_depth`; `vfs::ovl::MAX_DEPTH`).
     depth: u8,
-    /// Its superblock is gone, but there was no memory to take it down: [`ovl_retry_left`] does.
+    /// Its superblock is gone, but taking it down failed (no memory, or a kill): [`ovl_retry_left`] does.
     left: bool,
 }
 impl OvlMnt {
@@ -14059,12 +14059,13 @@ fn ovl_layer_port_ok(ovl_port: u32, rp: u32) -> bool {
 
 /// Take down the overlay on the hidden superblock root `root`, which nothing leads to any more.
 fn ovl_take_down(root: &str) {
-    if vfs::top_mount_at(root).and_then(|e| umount_overlay_at(root, e.port, 2)) != Some(-12) { return; } // MNT_DETACH
-    // ENOMEM: nothing happened. Nobody else will ask for it again, so it is noted for the next look at the overlays.
+    if vfs::top_mount_at(root).and_then(|e| umount_overlay_at(root, e.port, 2)).is_none_or(|r| r == 0) { return; } // MNT_DETACH
+    // Nothing happened: there was no memory, or this process is being killed and did not wait for the data to be written. Nobody
+    // else will ask for it again, so it is noted for the next look at the overlays.
     if let Some(m) = OVL_MOUNTS.lock().iter_mut().find(|m| m.mp == root) { m.left = true; }
 }
 
-/// Try again to take down the overlays that memory was missing for ([`OvlMnt::left`]).
+/// Try again to take down the overlays that are left ([`OvlMnt::left`]).
 fn ovl_retry_left() {
     // Each once: one that fails again is marked again, and waits for the next call.
     let mut n = OVL_MOUNTS.lock().iter().filter(|m| m.left).count();
