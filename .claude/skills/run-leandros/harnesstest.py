@@ -880,7 +880,7 @@ def _cmdlines(*lines):
         out = []
         for l in lines:
             subprocess.run([os.path.join(HERE, "..", "..", "..", "scripts", "set-image-cmdline.sh"), img, l], check=True, capture_output=True)
-            t = subprocess.run(["mtype", "-i", off, "::/limine.conf"], capture_output=True, text=True).stdout
+            t = subprocess.run(["mtype", "-i", off, "::/limine.conf"], capture_output=True, text=True, errors="replace").stdout
             out.append(next(x.split("cmdline:")[1].strip() for x in t.splitlines() if "cmdline:" in x))
         return out
 if shutil.which("mformat") and shutil.which("mcopy") and shutil.which("mtype"):
