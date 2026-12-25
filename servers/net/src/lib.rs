@@ -6828,7 +6828,13 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
         if matches!(me.state, SockState::IcmpUnbound | SockState::IcmpBound { .. }) {
             return icmpconn::connect(pid, fd, &me, addr_ptr, addrlen);
         }
-        let parsed = match sa::parse_for(sdom, addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
+        // An IPv6 datagram socket takes a sockaddr_in as well (Linux __ip6_datagram_connect), unless it is an IPv6 one only,
+        // by the option or by its address.
+        let v4 = sa_family == AF_INET && sdom == AF_INET6 && is_udp_entry(&me);
+        if v4 && (sock_opts(me.ofd).v6only || udp_bound_addr(&me).map_or(false, |a| matches!(a, IpAddress::Ipv6(x) if !x.is_unspecified()))) {
+            return err_reply(-97);
+        }
+        let parsed = match sa::parse_for(if v4 { AF_INET } else { sdom }, addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
         connect_inet(pid, fd, slot, sdom, parsed)
     } else {
         // AF_UNIX Connect. The family in the address must be the socket's.
@@ -6915,6 +6921,16 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
         listen_edge(sock_id).bump();
         sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::UNIX, sock_id as u32));
         ok_reply()
+    }
+}
+
+/// The address a UDP socket was bound to; None when it has none. Takes a stack lock.
+fn udp_bound_addr(e: &SockEntry) -> Option<IpAddress> {
+    match e.state {
+        SockState::InetBound { local_endpoint, .. } => Some(local_endpoint.addr),
+        SockState::InetConnected { socket_handle, sid, .. } =>
+            stack_for(sid).as_ref().and_then(|s| s.socket_set.try_get::<udp::Socket>(socket_handle)).and_then(|u| u.endpoint().addr),
+        _ => None,
     }
 }
 

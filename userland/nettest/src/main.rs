@@ -130,6 +130,7 @@ fn main() {
     if want("tcp_shutdown") { tcp::shutdown(); }
     if want("tcp_kill_closes") { tcp::kill_closes(); }
     if want("lo_slash8") { tcp::lo_slash8(); }
+    if want("udp6_connect_v4") { udp::v6_connect_v4(); }
     if want("udp_any_two_links") { udp::any_two_links(dns, name); }
     if want("raw_close_delivers") { icmp::raw_close_delivers(); }
     if want("icmp_sockopt") { icmp::sockopt(); }
