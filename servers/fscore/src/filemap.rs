@@ -186,6 +186,13 @@ pub trait PageStore: Sync {
     /// A write to a cached page copies straight into it, pinned, with [`copy_from_nofault`](Self::copy_from_nofault). False:
     /// it goes through a buffer, for a store with [`write_copy`](Self::write_copy) or one whose copy may sleep.
     fn write_pinned(&self) -> bool { true }
+    /// [`end_fill`](Self::end_fill) of pages with a writer's bytes, which become dirty as they are published. Returns how many
+    /// from the first on are cached and dirty. This version has a moment between the two in which a clean page can be dropped
+    /// (a module on an old kernel): the caller writes again what is missing.
+    fn end_fill_dirty(&self, key: u64, token: u32, pg: u64, frames: &[usize], valid: usize) -> usize {
+        self.end_fill(key, token, pg, frames, valid);
+        self.dirty_run(key, pg, frames.len(), token)
+    }
 }
 
 // ── errseq ────────────────────────────────────────────────────────────────────────────────────
@@ -706,12 +713,12 @@ fn user_in(fm: &Fm, dst: *mut u8, src: *const u8, n: usize) -> usize {
 }
 
 /// Fill page `pg` for a write: the user bytes land in the frame BEFORE it is published, so a lock-free
-/// reader or a mapping never sees the zero/old content first. Ok((copied, token)): the page is published (caller marks
-/// it dirty when copied > 0: until then it can leave the cache and be read in anew without the user's bytes, even into the same
-/// frame, so the caller names the token of the fill). A short copy into a page that was not read from the fs (Zero) aborts the fill:
+/// reader or a mapping never sees the zero/old content first. Ok((copied, kept)): the page is published, dirty when copied > 0.
+/// Not `kept`: it is not in the cache with these bytes (a truncate, or a drop on a store that cannot publish a dirty page in one
+/// step), the caller copies them again. A short copy into a page that was not read from the fs (Zero) aborts the fill:
 /// publishing zeros would clobber valid disk data, so nothing is cached and Ok(0) comes back.
 fn fill_write(fm: &Fm, ino: Ino, key: u64, pg: u64, mode: Mode, poff: usize, src: *const u8, n: usize)
-    -> Result<(usize, u32), FillErr>
+    -> Result<(usize, bool), FillErr>
 {
     let st = fm.store;
     // A write cannot be served uncached: it uses the fault policy (only a real shortage refuses).
@@ -731,12 +738,13 @@ fn fill_write(fm: &Fm, ino: Ino, key: u64, pg: u64, mode: Mode, poff: usize, src
     let left = user_in(fm, unsafe { ptr.add(poff) }, src, n);
     if left != 0 && mode == Mode::Zero {
         st.abort_fill(key, token, pg, 1); st.critical(false); st.free_run(base, 1);
-        return Ok((0, token));
+        return Ok((0, false));
     }
     st.flush(ptr, PG);
-    st.end_fill(key, token, pg, &[base], PG);
+    let copied = n - left;
+    let kept = if copied != 0 { st.end_fill_dirty(key, token, pg, &[base], PG) == 1 } else { st.end_fill(key, token, pg, &[base], PG) == 1 };
     st.critical(false);
-    Ok((n - left, token))
+    Ok((copied, kept))
 }
 
 /// New whole pages written as one run by a memory-backed file.
@@ -773,8 +781,7 @@ fn write_run(fm: &Fm, key: u64, pg: u64, src: *const u8, want: usize) -> usize {
         st.flush(ptr, whole * PG);
         let mut frames = [0usize; WRITE_RUN];
         for (i, f) in frames[..whole].iter_mut().enumerate() { *f = base + i * PG; }
-        st.end_fill(key, token, pg, &frames[..whole], whole * PG);
-        done = st.dirty_run(key, pg, whole, token);
+        done = st.end_fill_dirty(key, token, pg, &frames[..whole], whole * PG);
     }
     st.critical(false);
     done
@@ -861,8 +868,9 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
         let copied = loop {
             attempts += 1;
             if attempts > if mem { MEM_TRIES } else { 10_000 } { break Err(if mem { EAGAIN } else { EIO }); }
-            // Someone drops the clean pages of the file all the time (drop_caches, fadvise): each new page can go before it is
-            // dirty. That is no error; the next one stays, or the one after a pause.
+            // On a store that publishes a page before it is dirty (`end_fill_dirty`), each new page can go in between while
+            // someone drops the clean ones all the time (drop_caches, fadvise). That is no error; the next one stays, or the one
+            // after a pause.
             if !mem && attempts > 64 { if st.fatal() { break Err(EINTR); } st.wait(); }
             let mut one = [0usize; 1];
             match st.pin_run(key, pg, &mut one) {
@@ -873,8 +881,8 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
                     if landed != 0 { (have, landed) = (None, 0); } // the page went with what was in it: all of the part again
                     match fill_write(fm, ino, key, pg, mode, poff, unsafe { src.add((cur - pos) as usize) }, n) {
                         Ok((0, _)) => break Ok(0), // faulting source, nothing to dirty
-                        Ok((c, token)) if st.dirty_filled(key, pg, token) == Some(true) => break Ok(c),
-                        Ok(_) => continue, // it may have left the cache already: copy again, into whatever is there now
+                        Ok((c, true)) => break Ok(c),
+                        Ok(_) => continue, // it is not there any more: copy again, into whatever is there now
                         Err(FillErr::Retry) | Err(FillErr::Resize) | Err(FillErr::Eof) => { if mem { spin_a_moment(); } else { st.wait(); } continue; }
                         Err(FillErr::NoRoom) => {
                             // A real shortage (the reserve). tmpfs holds a spin lock around this write, so it

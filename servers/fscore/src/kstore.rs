@@ -67,6 +67,9 @@ impl PageStore for KStore {
     fn write_pinned(&self) -> bool { false }
     fn dirty_filled(&self, key: u64, pg: u64, token: u32) -> Option<bool> { Some(pc::dirty_run(key, pg, 1, token) == 1) }
     fn dirty_run(&self, key: u64, pg: u64, n: usize, token: u32) -> usize { pc::dirty_run(key, pg, n, token) }
+    fn end_fill_dirty(&self, key: u64, token: u32, pg: u64, frames: &[usize], valid: usize) -> usize {
+        pc::end_fill_dirty(key, token, pg, frames, valid)
+    }
     fn take_dirty(&self, lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<WbPage>) {
         let mut b = [WbPage::EMPTY; 8];
         let n = self.take_dirty_into(lo, hi, mapped, &mut b[..max.min(8)]);

@@ -37,6 +37,10 @@ extern "C" fn ks_end_fill(key: u64, tok: u32, pg: u64, f: *const usize, nf: usiz
     let fr: &[usize] = if nf == 0 { &[] } else { unsafe { core::slice::from_raw_parts(f, nf) } };
     KSTORE.end_fill(key, tok, pg, fr, valid)
 }
+extern "C" fn ks_end_fill_dirty(key: u64, tok: u32, pg: u64, f: *const usize, nf: usize, valid: usize) -> usize {
+    let fr: &[usize] = if nf == 0 { &[] } else { unsafe { core::slice::from_raw_parts(f, nf) } };
+    KSTORE.end_fill_dirty(key, tok, pg, fr, valid)
+}
 extern "C" fn ks_abort_fill(key: u64, tok: u32, pg: u64, n: usize) { KSTORE.abort_fill(key, tok, pg, n) }
 extern "C" fn ks_truncate(key: u64, size: u64) { KSTORE.truncate(key, size) }
 extern "C" fn ks_extend(key: u64, from: u64, upto: u64) { KSTORE.extend(key, from, upto) }
@@ -109,6 +113,7 @@ static KSTORE_OPS: KStoreOps = KStoreOps {
     wb_epoch: ks_wb_epoch, take_dirty_from: ks_take_dirty_from,
     shrink_seq: ks_shrink_seq, set_size_if: ks_set_size_if, note_grown_if: ks_note_grown_if,
     users: ks_users, copy_raw_nofault: ks_copy_raw_nofault, dirty_run: ks_dirty_run, oom_hope: ks_oom_hope,
+    end_fill_dirty: ks_end_fill_dirty,
 };
 
 #[no_mangle]

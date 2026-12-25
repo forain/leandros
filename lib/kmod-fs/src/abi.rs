@@ -537,6 +537,8 @@ pub struct KStoreOps {
     pub dirty_run: extern "C" fn(u64, u64, usize, u32) -> usize,
     /// `PageStore::oom_hope` (check `size`, older kernels end above).
     pub oom_hope: extern "C" fn() -> usize,
+    /// `PageStore::end_fill_dirty`, arguments as `end_fill` -> pages dirty from the first on (check `size`, older kernels end above).
+    pub end_fill_dirty: extern "C" fn(u64, u32, u64, *const usize, usize, usize) -> usize,
 }
 
 /// Character-device operations a module serves (`kapi_chrdev_register`). `open_id` is the kernel's

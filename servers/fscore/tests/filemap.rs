@@ -875,13 +875,63 @@ fn reads_beside_drops_and_other_readers_keep_their_place() {
     }
 }
 
-/// A new page is clean until the writer has marked it. When it is dropped in that moment and a reader brings it back, into the same
+/// A new page with a writer's bytes is dirty from the moment it is in the cache: who drops the clean pages does not get it, and the
+/// write needs one fill however often that happens.
+#[test]
+fn a_new_page_is_never_there_clean() {
+    for (off, len) in [(0, P), (100, 200)] {
+        let e = Arc::new(env(4));
+        e.fs.put(INO, vec![7; 2 * P]);
+        let fm = fm_of(&e);
+        let left = Arc::new(AtomicUsize::new(0));
+        let (e2, left2) = (e.clone(), left.clone());
+        *e.st.after_fill.lock() = Some(Box::new(move || {
+            let k = key(&fm_of(&e2));
+            e2.st.invalidate_clean_range(k, 0, 0);
+            left2.store(e2.st.dirty_of(k), Relaxed);
+        }));
+        let f0 = e.st.stat_fills.load(Relaxed);
+        assert_eq!(wr(&fm, 2 * P as u64, off as u64, &vec![9; len]), len as isize);
+        assert_eq!(left.load(Relaxed), 1, "the new page was dropped");
+        assert_eq!(e.st.stat_fills.load(Relaxed) - f0, 1, "the page was filled once");
+    }
+}
+
+/// Files in memory write new pages in runs. One page of a run goes before it is dirty: all of the data is there in the end.
+#[test]
+fn a_run_of_new_memory_pages_survives_a_dropped_page() {
+    for split in [true, false] {
+        for gone in [0, 5, 15] {
+            let e = Arc::new(env(64));
+            let fm = e.fm(WritePolicy::Memory);
+            e.st.split_dirty.store(split, Relaxed);
+            let k = key(&fm);
+            let hit = Arc::new(AtomicUsize::new(0));
+            let (e2, hit2) = (e.clone(), hit.clone());
+            *e.st.after_fill.lock() = Some(Box::new(move || {
+                let n = e2.st.cached_of(k);
+                e2.st.invalidate_clean_range(k, gone, gone);
+                hit2.store(1 + n - e2.st.cached_of(k), Relaxed);
+            }));
+            let d = pattern(20 * P);
+            assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
+            assert_eq!(hit.load(Relaxed), 1 + split as usize, "split {split}: pages dropped");
+            assert_eq!(e.st.dirty_of(k), 20, "every page is dirty: memory pages are the data");
+            assert!(rd(&fm, d.len() as u64, 0, d.len()) == d, "split {split}, page {gone}: data lost");
+            truncate(&fm, INO, 0);
+            assert_eq!(e.st.frames_in_use(), 0, "no frame leaked");
+        }
+    }
+}
+
+/// On a store that publishes a written page clean and marks it then (a module on an old kernel): when it is dropped in that moment and a reader brings it back, into the same
 /// frame here, the writer's bytes must not disappear: the page from the filesystem does not have them.
 #[test]
 fn a_new_page_dropped_before_it_is_dirty_is_written_again() {
     // a whole page and a piece of one: made without and with a read from the filesystem
     for (off, len) in [(0, P), (100, 200)] {
         let e = Arc::new(env(1));
+        e.st.split_dirty.store(true, Relaxed);
         e.fs.put(INO, vec![7; 2 * P]);
         let fm = fm_of(&e);
         let hit = Arc::new(AtomicUsize::new(0));
@@ -914,6 +964,7 @@ fn a_new_page_dropped_many_times_is_no_error() {
         }));
     }
     let e = Arc::new(env(4));
+    e.st.split_dirty.store(true, Relaxed);
     e.fs.put(INO, vec![7; P]);
     drop_again(e.clone(), 200);
     let fm = fm_of(&e);

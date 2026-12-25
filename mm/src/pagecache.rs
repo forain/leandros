@@ -724,7 +724,20 @@ pub fn begin_fill(key: u64, pgoff: u64, want: usize) -> Option<(u32, usize)> {
 /// Every frame passed in is either taken by the cache or freed. Returns how
 /// many were published.
 pub fn end_fill(key: u64, token: u32, pgoff: u64, frames: &[usize], valid: usize) -> usize {
+    publish_fill(key, token, pgoff, frames, valid, false).0
+}
+
+/// [`end_fill`] of pages that hold a writer's bytes: they are dirty from the moment they are published, so whoever drops clean
+/// pages cannot take them in between. Returns the pages from the first on that are published and dirty; those after a rejected
+/// one stay clean, the caller writes them again.
+pub fn end_fill_dirty(key: u64, token: u32, pgoff: u64, frames: &[usize], valid: usize) -> usize {
+    publish_fill(key, token, pgoff, frames, valid, true).1
+}
+
+/// (pages published, pages from the first on published dirty).
+fn publish_fill(key: u64, token: u32, pgoff: u64, frames: &[usize], valid: usize, dirty: bool) -> (usize, usize) {
     let mut published = 0usize;
+    let mut dirtied = 0usize;
     let mut stale = 0usize;
     // One lock hold per 64 frames, the rejected ones in a bit mask: nothing here needs memory.
     for (c64, chunk) in frames.chunks(64).enumerate() {
@@ -754,6 +767,12 @@ pub fn end_fill(key: u64, token: u32, pgoff: u64, frames: &[usize], valid: usize
                         published += 1;
                         // Counted under the lock: whoever drops the page next must find it counted.
                         CACHED.fetch_add(1, Ordering::Relaxed);
+                        if dirty && dirtied == i {
+                            p.seq = p.seq.wrapping_add(1);
+                            p.flags |= F_DIRTY;
+                            dirtied += 1;
+                            fe.note_dirty();
+                        }
                     }
                 }
             }
@@ -764,7 +783,7 @@ pub fn end_fill(key: u64, token: u32, pgoff: u64, frames: &[usize], valid: usize
     }
     bump(&COUNTERS.fills, published);
     bump(&COUNTERS.stale, stale);
-    published
+    (published, dirtied)
 }
 
 /// Remove the placeholders of fill `token` for `n` pages from `pgoff` (the
