@@ -12107,6 +12107,7 @@ fn lstat_magic_link(path: &KPath, statbuf_ptr: usize) -> Option<isize> {
     let (pid, mode, ino);
     let mut size = 0;
     if let Some((p, k)) = proc_ns_link(ns) {
+        if let Some(r) = vfs_server::proc_link_stat(vfs_server::ProcLink::Ns(k), path.ptr(), statbuf_ptr) { return Some(r as isize); }
         (pid, mode, ino) = (p, 0o120777, 0x7200_0000_0000u64 | ((p as u64) << 8) | k as u64);
         if sched::exists_probe(pid) != 0 { return Some(-2); }
     } else {
@@ -17852,19 +17853,9 @@ fn readlinkat_once(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -
         }
     }
     if let Some((pid, k)) = proc_ns_link(path) {
-        if sched::exists_probe(pid) != 0 { return -2; }
-        if let Err(e) = allowed(pid) { return e; }
-        let mut b = [0u8; 48];
-        let name = sched::ns::NS_NAMES[k];
-        let mut n = name.len();
-        b[..n].copy_from_slice(name);
-        b[n] = b':'; b[n + 1] = b'['; n += 2;
-        let mut d = [0u8; 20]; let mut j = 0;
-        let mut v = sched::ns::ns_ino(k, sched::ns::ns_id_of(pid, k));
-        loop { d[j] = b'0' + (v % 10) as u8; j += 1; v /= 10; if v == 0 { break; } }
-        while j > 0 { j -= 1; b[n] = d[j]; n += 1; }
-        b[n] = b']'; n += 1;
-        return reply(&b[..n]);
+        let what = vfs_server::ProcLink::Ns(k);
+        if let Some(r) = vfs_server::proc_link_read(what, kpath.ptr(), buf_ptr, size) { return r as isize; }
+        return match proc_link_text(pid, what) { Ok(t) => reply(&t), Err(e) => e };
     }
     if let Some((pid, rest)) = proc_magic(path, b"root") {
         if rest.is_empty() {
@@ -18320,6 +18311,11 @@ pub(crate) fn proc_link_text(pid: u32, what: vfs_server::ProcLink) -> Result<Vec
             if vfs_server::proc_fd_link_mode(pid, fd).is_none() { return Err(-2); }
             proc_linked(pid, || fd_link_text(pid, fd))
         }
+        // `net:[4026531840]`: the kind of namespace (that of pid_for_children is pid) and the number stat reports.
+        ProcLink::Ns(k) => proc_linked(pid, || {
+            let kind = sched::ns::NS_NAMES[if k == 7 { 1 } else { k }];
+            Ok(alloc::format!("{}:[{}]", core::str::from_utf8(kind).unwrap_or(""), sched::ns::ns_ino(k, sched::ns::ns_id_of(pid, k))).into_bytes())
+        }),
     }
 }
 

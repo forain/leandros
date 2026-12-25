@@ -231,6 +231,30 @@ impl fscore::synth::DirProvider for FdProv {
         vfs_server::proc_pid_ino(&self.vname, &p)
     }
 }
+/// `/proc/<pid>[/task/<tid>]/ns` with `procfs.ns=1`: a link per kind of namespace. The names are the same for every process, so whoever
+/// knows them finds them; the text needs the right to look into the process.
+struct NsProv { vname: Vec<u8>, tname: Option<Vec<u8>> }
+impl NsProv {
+    fn dir(vname: &[u8], tname: Option<&[u8]>) -> Option<Spec> {
+        let (u, g) = vfs_server::proc_tid_owner(vfs_server::proc_family_tid(vname, tname)?);
+        Some(Spec::dir_with(Arc::new(NsProv { vname: vname.to_vec(), tname: tname.map(<[u8]>::to_vec) })).with_mode(0o511).owned(u, g))
+    }
+    fn link(&self, k: usize) -> Option<Spec> {
+        let (u, g) = vfs_server::proc_tid_owner(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref())?);
+        Some(link_spec(&self.vname, self.tname.as_deref(), vfs_server::ProcLink::Ns(k))?.owned(u, g))
+    }
+}
+impl fscore::synth::DirProvider for NsProv {
+    fn lookup(&self, name: &[u8]) -> Option<Spec> { self.link(sched::ns::NS_NAMES.iter().position(|n| *n == name)?) }
+    fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> { Some((sched::ns::NS_NAMES.get(idx)?.to_vec(), self.link(idx)?)) }
+    fn fresh(&self, _name: &[u8], _tok: u64, uid: u32, gid: u32) -> Option<bool> { Some(vfs_server::proc_family_fresh(&self.vname, self.tname.as_deref(), 0, uid, gid)) }
+    fn ino_of(&self, name: &[u8]) -> u64 {
+        let mut p = Vec::with_capacity(48);
+        if let Some(t) = &self.tname { p.extend_from_slice(b"/task/"); p.extend_from_slice(t); }
+        p.extend_from_slice(b"/ns/"); p.extend_from_slice(name);
+        vfs_server::proc_pid_ino(&self.vname, &p)
+    }
+}
 impl fscore::synth::DirProvider for PidProv {
     // A pid that is free now, or free in this pid namespace only, may be somebody the next moment.
     fn per_caller(&self) -> bool { true }
@@ -251,6 +275,7 @@ impl fscore::synth::DirProvider for PidProv {
         }
         if name == b"fdinfo" && vfs_server::proc_fdinfo_synth() { return FdinfoProv::dir(&self.vname, self.tname.as_deref()); }
         if name == b"fd" && vfs_server::proc_links_synth(vfs_server::PROC_FD) { return FdProv::dir(&self.vname, self.tname.as_deref()); }
+        if name == b"ns" && vfs_server::proc_links_synth(vfs_server::PROC_NS) { return NsProv::dir(&self.vname, self.tname.as_deref()); }
         let file = vfs_server::proc_pid_synth(name)?;
         let tn = self.tname.as_deref();
         // One task resolution serves the liveness check and the owner; names are captured inline (no per-open String clones).
@@ -325,7 +350,8 @@ impl fscore::synth::DirProvider for PidProv {
         if vfs_server::proc_pid_synth(name).is_some() {
             return Some(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref()).map_or(false, |t| sched::cred::proc_fresh(t, 0, uid, gid)));
         }
-        if name == b"net" || (name == b"fdinfo" && vfs_server::proc_fdinfo_synth()) || (name == b"fd" && vfs_server::proc_links_synth(vfs_server::PROC_FD)) { return Some(vfs_server::proc_family_fresh(&self.vname, self.tname.as_deref(), 0, uid, gid)); }
+        if name == b"net" || (name == b"fdinfo" && vfs_server::proc_fdinfo_synth()) || (name == b"fd" && vfs_server::proc_links_synth(vfs_server::PROC_FD))
+            || (name == b"ns" && vfs_server::proc_links_synth(vfs_server::PROC_NS)) { return Some(vfs_server::proc_family_fresh(&self.vname, self.tname.as_deref(), 0, uid, gid)); }
         // The `task` directory of a process directory (token 0, as `net`).
         if name != b"task" || self.tname.is_some() { return None; }
         Some(vfs_server::proc_family_fresh(&self.vname, None, 0, uid, gid))

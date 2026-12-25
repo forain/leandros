@@ -50,6 +50,8 @@
  *   fd_rights            ... who may look: the user, no other one, not after a set-user-ID exec [root]
  *   fd_list_changes      a listing of fd while descriptors open and close, and while the process ends
  *   fd_other_mntns       fd/N leads to a file of another mount namespace [root]
+ *   ns_links             ns/<kind>: mode, size, owner and text of the link, names that are none, an ended process
+ *   ns_rights            ... who may list, find and read them, a process in another network namespace [root]
  *   exe_name             /proc/<pid>/exe after a rename, a removal and through a bind mount
  *   zombie_name          an ended process keeps its name until it is waited for
  *   login_session        /proc/<pid>/loginuid and sessionid: set once per login,
@@ -4016,6 +4018,8 @@ static void bench(int iters) {
     bench_one("readlink /proc/self/fd/0", 3, "/proc/self/fd/0", iters);
     bench_one("stat /proc/self/fd/0", 2, "/proc/self/fd/0", iters);
     bench_one("lstat /proc/self/fd/0", 7, "/proc/self/fd/0", iters);
+    bench_one("readlink /proc/self/ns/net", 3, "/proc/self/ns/net", iters);
+    bench_one("lstat /proc/self/ns/net", 7, "/proc/self/ns/net", iters);
     bench_one("stat /proc/self", 2, "/proc/self", iters);
     bench_one("open+read /proc/self/cmdline", 0, "/proc/self/cmdline", iters);
     bench_one("open+read /proc/self/fdinfo/0", 0, "/proc/self/fdinfo/0", iters);
@@ -4772,6 +4776,76 @@ static void fd_other_mntns(void) {
     rmdir(dir);
 }
 
+/* The links in /proc/<pid>/ns: 0777, size 0, the text names the kind and the number that stat through the link reports. */
+static void ns_links(void) {
+    const char *n = "ns_links";
+    static const char *const k[] = { "user", "pid", "net", "ipc", "mnt", "uts", "cgroup", "pid_for_children" };
+    char dirs[3][48] = { "/proc/self/ns", "/proc/thread-self/ns" }, p[128], l[128], want[128];
+    snprintf(dirs[2], sizeof dirs[2], "/proc/%d/ns", (int)getpid());
+    struct stat st, to;
+    for (int i = 0; i < 24; i++) {
+        const char *nm = k[i % 8];
+        snprintf(p, sizeof p, "%s/%s", dirs[i / 8], nm);
+        if (lstat(p, &st) || st.st_mode != (S_IFLNK | 0777) || st.st_size != 0 || st.st_uid != geteuid() || st.st_gid != getegid()) {
+            fail(n, "%s: mode %o, size %ld, owner %d: %s", p, st.st_mode, (long)st.st_size, (int)st.st_uid, strerror(errno));
+            return;
+        }
+        ssize_t r = readlink(p, l, sizeof l - 1);
+        l[r > 0 ? r : 0] = 0;
+        if (stat(p, &to)) { fail(n, "stat %s: %s", p, strerror(errno)); return; }
+        snprintf(want, sizeof want, "%s:[%lu]", i % 8 == 7 ? "pid" : nm, (unsigned long)to.st_ino);
+        if (strcmp(l, want)) { fail(n, "%s: '%s' want '%s'", p, l, want); return; }
+        if (proc_opt("procfs.ns=1") && !link_dirent(dirs[i / 8], nm)) { fail(n, "%s: not listed as a link with its inode", p); return; }
+    }
+    if (!link_errno("/proc/self/ns/none", ENOENT) || !link_errno("/proc/self/ns/ne", ENOENT) || !link_errno("/proc/self/ns/net0", ENOENT)) { fail(n, "a name that is none"); return; }
+    int r = link_ended("ns/net");
+    if (r) { fail(n, "ended process: step %d: %s", r, strerror(errno)); return; }
+    pass(n);
+}
+
+/* Any user finds the names in /proc/<pid>/ns, only the owner lists them, and only who may look into the process reads the text. */
+static void ns_rights(void) {
+    const char *n = "ns_rights";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    int r = link_rights("ns/net", 1);
+    if (r) { fail(n, "step %d: %s", r, strerror(errno)); return; }
+    int go[2], up[2], s = -1;
+    fflush(stdout);
+    if (pipe2(go, O_CLOEXEC) || pipe2(up, O_CLOEXEC)) { fail(n, "pipe"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        char b = unshare(CLONE_NEWNET) ? 'n' : 'y';
+        close(go[1]);
+        if (write(up[1], &b, 1) != 1 || read(go[0], &b, 1)) {}
+        _exit(0);
+    }
+    close(go[0]); close(up[1]);
+    char b = 0, p[96], a[64] = "", o[64] = "", want[64];
+    struct stat st;
+    snprintf(p, sizeof p, "/proc/%d/ns/net", (int)c);
+    if (read(up[0], &b, 1) != 1) fail(n, "child");
+    else if (b == 'y' && (readlink(p, a, sizeof a - 1) <= 0 || readlink("/proc/self/ns/net", o, sizeof o - 1) <= 0 || !strcmp(a, o) || stat(p, &st)
+             || (snprintf(want, sizeof want, "net:[%lu]", (unsigned long)st.st_ino), strcmp(a, want)))) fail(n, "other network: '%s', own '%s'", a, o);
+    else {
+        pid_t w = fork();
+        if (w == 0) {
+            if (setgid(1000) || setuid(1000)) _exit(1);
+            if (lstat(p, &st) || st.st_uid != 0 || st.st_mode != (S_IFLNK | 0777)) _exit(2);
+            if (readlink(p, a, sizeof a) >= 0 || errno != EACCES) _exit(3);
+            if (stat(p, &st) == 0 || errno != EACCES) _exit(4);
+            *strrchr(p, '/') = 0;
+            if (stat(p, &st) || st.st_mode != (S_IFDIR | 0511)) _exit(5);
+            if (open(p, O_RDONLY | O_DIRECTORY) >= 0 || errno != EACCES) _exit(6);
+            if (open(p, O_PATH | O_DIRECTORY) < 0) _exit(7);
+            _exit(0);
+        }
+        waitpid(w, &s, 0);
+        if (s) fail(n, "other user: step %d", WIFEXITED(s) ? WEXITSTATUS(s) : -1); else pass(n);
+    }
+    close(go[1]); close(up[0]);
+    waitpid(c, NULL, 0);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(argc > 2 ? atoi(argv[2]) : 20000); return 0; }
     if (argc == 2 && strcmp(argv[1], "--print-faults") == 0) {
@@ -4859,6 +4933,8 @@ int main(int argc, char **argv) {
     fd_rights();
     fd_list_changes();
     fd_other_mntns();
+    ns_links();
+    ns_rights();
     dead_pid();
     pid_miss_then_live();
     zombie();

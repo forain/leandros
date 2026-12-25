@@ -4304,12 +4304,14 @@ pub fn proc_pid_synth(f: &[u8]) -> Option<&'static [u8]> {
     PROC_PID_SYNTH_FILES.iter().find(|n| **n == f).copied()
 }
 fn proc_moved_file(f: &[u8]) -> bool {
-    proc_pid_synth(f).is_some() || proc_net_name(f) || (proc_fdinfo_synth() && proc_fdinfo_name(f)) || (f == b"fd" && proc_links_synth(PROC_FD))
+    proc_pid_synth(f).is_some() || proc_net_name(f) || (proc_fdinfo_synth() && proc_fdinfo_name(f)) || (f == b"fd" && proc_links_synth(PROC_FD)) || (f == b"ns" && proc_links_synth(PROC_NS))
 }
 /// `procfs.fd=1`: the list `/proc/<pid>/fd`, and what lstat and readlink say of the links in it, come from the synth tree. Off by default until
 /// its speed is measured. The mount claims only the list: whoever follows a link needs the open file itself (a deleted file, a pipe,
 /// a file of another mount namespace), which its text does not name, so that stays with the code that has the descriptor table.
 pub const PROC_FD: u32 = 1;
+/// `procfs.ns=1`: the same for `/proc/<pid>/ns`.
+pub const PROC_NS: u32 = 2;
 static PROC_LINKS_SYNTH: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 pub(crate) fn set_proc_links(bit: u32, on: bool) {
     if on { PROC_LINKS_SYNTH.fetch_or(bit, atomic::Ordering::Relaxed); } else { PROC_LINKS_SYNTH.fetch_and(!bit, atomic::Ordering::Relaxed); }
@@ -4318,12 +4320,12 @@ pub fn proc_links_synth(bit: u32) -> bool { PROC_LINKS_SYNTH.load(atomic::Orderi
 
 /// A link of a process directory.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ProcLink { Fd(usize) }
+pub enum ProcLink { Fd(usize), /** Index into `sched::ns::NS_NAMES`. */ Ns(usize) }
 impl ProcLink {
     /// The size that lstat reports, on Linux too.
-    pub fn size(self) -> u32 { match self { ProcLink::Fd(_) => 64 } }
+    pub fn size(self) -> u32 { match self { ProcLink::Fd(_) => 64, ProcLink::Ns(_) => 0 } }
     /// The option that moves it to the synth tree.
-    fn bit(self) -> u32 { match self { ProcLink::Fd(_) => PROC_FD } }
+    fn bit(self) -> u32 { match self { ProcLink::Fd(_) => PROC_FD, ProcLink::Ns(_) => PROC_NS } }
 }
 /// The port of the mount at /proc.
 static PROC_PORT: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
@@ -13444,6 +13446,13 @@ pub fn proc_fd_list_allowed(caller: u32, target: u32) -> bool {
         || sched::caps::host_capable_of(caller, sched::caps::CAP_DAC_OVERRIDE) || sched::caps::host_capable_of(caller, CAP_DAC_READ_SEARCH)
 }
 
+/// May `caller` list /proc/<target>/ns? Mode 0511: the owner that stat shows, or the capabilities for it. (Whoever knows a name in it finds it.)
+fn proc_ns_list_allowed(caller: u32, target: u32) -> bool {
+    const CAP_DAC_READ_SEARCH: u32 = 2;
+    sched::cred::proc_dump_owner(target).0 == sched::fsuid_of(caller)
+        || sched::caps::host_capable_of(caller, sched::caps::CAP_DAC_OVERRIDE) || sched::caps::host_capable_of(caller, CAP_DAC_READ_SEARCH)
+}
+
 /// The file's gate for `/proc/<tgid>/<file>` shows: the target the token names, or None when it is gone or exec'd since open.
 fn proc_tok_target(tok: u64) -> Option<u32> {
     let (tg, seq) = ((tok >> 32) as u32, tok as u32);
@@ -14550,6 +14559,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
             // /proc/<pid>/ns: the directory of namespace links.
             if sched::proc_stat_of(tpid).is_none() { return err_reply(-2); }
             if flags & 0o3 != 0 { return err_reply(-21); } // EISDIR for write opens
+            if flags as u32 & O_PATH == 0 && !proc_ns_list_allowed(pid, tpid) { return err_reply(-13); }
             match gen_proc_ns_dir(tpid) {
                 Some(v) => v,
                 None    => return err_reply(-23), // ENFILE: pool full
