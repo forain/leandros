@@ -174,6 +174,7 @@ fn on_the_host() {
     compact_summaries();
     linux_journals();
     large_nat_bitmap();
+    linux_ro_volume();
     wrong_owners();
     volumes_do_not_wait();
     reads_keep_their_place();
@@ -1060,6 +1061,15 @@ fn large_nat_bitmap() {
         l.copy_within(p * B..(p + 1) * B, end * B);
         assert_eq!(look_at(&l, &files), 3, "the newest NAT block in copy {}", one as u8);
     }
+}
+
+/// A volume of mkfs.f2fs -O ro has several logs in one segment, no summary area and no overprovision: read-only, as on Linux.
+fn linux_ro_volume() {
+    let tmp = Tmp::new();
+    let text = "a file\n".repeat(300_000);
+    let files: [(&str, &[u8]); 2] = [("one", text.as_bytes()), ("two", b"small")];
+    let Some(img) = tmp.linux_volume(&["-O", "ro"], 64, &files) else { return };
+    assert_eq!(look_at(&img, &files), 3);
 }
 
 /// Owner entries that an earlier import left wrong: the mount option `ssafix` puts them right. Without it nothing looks at them, and with
