@@ -1353,6 +1353,8 @@ pub fn send_sgi(cpu: usize, sgi_id: u32) {
     let mask = v2_iface_mask(cpu);
     if mask == 0 { return; }
     unsafe {
+        // What the target is to see (a flag, a request) is stored before the interrupt can reach it, as above for GICv3.
+        dsb_st();
         gicd_w32(GICD_SGIR, (mask << 16) | (sgi_id & 0xF));
         dsb_st();
     }
