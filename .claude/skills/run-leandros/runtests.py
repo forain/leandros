@@ -3052,7 +3052,7 @@ BY_HAND = {
                      "storeclick", "seatdesk"), _GL),
     **dict.fromkeys(("fposbench", "kallocab", "openbench", "procbench", "sockbench", "sockclosebench", "tablebench", "wrbench"), _SPEED),
     **dict.fromkeys(("execsync", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
-    "mnttree": "vfs.mnttree=1, off by default, has known gaps yet; run it after a change to the mount trees",
+    "mnttree": "the first namespace with a mount tree of its own (vfs.mnttree=1, off by default); run it after a change to the mount trees",
     "taskmax": "needs a guest of 16 GB; run it after a change to the task tables",
     "forkscale": "needs a guest of 16 GB; run it after a change to the task tables",
     "sdcard": "builds a kernel and boots an emulated Pi 4, which takes long; run it after a change to the SD card driver",

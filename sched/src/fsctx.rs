@@ -48,8 +48,12 @@ pub struct Data {
     borrowed: Option<Arc<xattr::Cred>>,
     /// File-system calls the task is in that were made by a stacking file system ([`Nested`]). Carried across publishes.
     nested: u8,
+    /// Every path of the current call is resolved ([`crate::strict_links`]). Carried across publishes.
+    strict: bool,
 }
 
+/// Tasks with [`Data::strict`] set (a cheap "anyone at all" gate).
+static STRICTS: AtomicU32 = AtomicU32::new(0);
 /// Tasks with a borrowed credential (a cheap "anyone at all" gate).
 static BORROWS: AtomicU32 = AtomicU32::new(0);
 
@@ -103,8 +107,8 @@ impl Data {
 
 fn build(t: &Task, old: Option<&mut Data>) -> Data {
     let cred = crate::cred_of_task(t);
-    let (slash, borrowed, nested) = old.map_or((None, None, 0), |o| (o.slash.take(), o.borrowed.take(), o.nested));
-    Data { root: t.root.clone(), cwd: t.cwd.clone(), slash, borrowed, nested, mntns: t.mntns.id(), netns: t.netns.id(), ipcns: t.ipcns.id(), umask: t.umask, cred }
+    let (slash, borrowed, nested, strict) = old.map_or((None, None, 0, false), |o| (o.slash.take(), o.borrowed.take(), o.nested, o.strict));
+    Data { root: t.root.clone(), cwd: t.cwd.clone(), slash, borrowed, nested, strict, mntns: t.mntns.id(), netns: t.netns.id(), ipcns: t.ipcns.id(), umask: t.umask, cred }
 }
 
 /// Re-publish `t`'s mirrored fields. Call next to every write of `root`,
@@ -134,6 +138,8 @@ pub(crate) fn on_remove(idx: usize) -> Option<Arc<xattr::Cred>> {
     let mut old = unsafe { (*c.d.get()).take() };
     let borrowed = old.as_mut().and_then(|d| d.borrowed.take());
     if borrowed.is_some() { BORROWS.fetch_sub(1, Ordering::Release); }
+    // (It may have been killed while it slept in such a call.)
+    if old.as_ref().is_some_and(|d| d.strict) { STRICTS.fetch_sub(1, Ordering::Release); }
     c.unlock();
     crate::ksync::irq_restore(fl);
     drop(old);
@@ -241,6 +247,23 @@ impl Nested {
     pub fn now() -> bool { with_own(|d| d.nested != 0).unwrap_or(false) }
 }
 impl Drop for Nested { fn drop(&mut self) { with_own(|d| d.nested = d.nested.saturating_sub(1)); } }
+
+/// [`crate::strict_links`]: one flag of the calling task's cell, and no lock while no task at all has it set.
+#[inline]
+pub(crate) fn strict() -> bool { STRICTS.load(Ordering::Acquire) != 0 && with_own(|d| d.strict).unwrap_or(false) }
+/// [`crate::set_strict_links`]. Without a current task (early boot) nothing is recorded.
+pub(crate) fn set_strict(v: bool) -> bool {
+    // (The task's own flag is counted, so with a count of zero it is clear.)
+    if !v && STRICTS.load(Ordering::Acquire) == 0 { return false; }
+    with_own(|d| {
+        match (d.strict, v) {
+            (false, true) => { STRICTS.fetch_add(1, Ordering::Release); }
+            (true, false) => { STRICTS.fetch_sub(1, Ordering::Release); }
+            _ => {}
+        }
+        core::mem::replace(&mut d.strict, v)
+    }).unwrap_or(false)
+}
 
 /// Run `f` on the calling task's cell. Not subject to `sched.fsctx=0`.
 fn with_own<R>(f: impl FnOnce(&mut Data) -> R) -> Option<R> {

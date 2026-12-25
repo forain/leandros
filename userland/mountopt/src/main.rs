@@ -1631,7 +1631,9 @@ fn links_in_ns(t: &mut T) {
 
 /// What `f` answers in a mount namespace of its own, a copy of this one; None: there is none.
 fn copied_ns(f: impl FnOnce() -> bool) -> Option<bool> {
-    match in_child(|| if unsafe { unshare(0x20000) } != 0 { 2 } else { !f() as i32 }) { 0 => Some(true), 1 => Some(false), _ => None }
+    // (Private: `/` is shared, and a mount made in the copy would stay in the namespace it was made from.)
+    let own = || unsafe { unshare(0x20000) == 0 && mount(cs("none").as_ptr(), cs("/").as_ptr(), cs("none").as_ptr(), 0x4000 | 0x40000, std::ptr::null()) == 0 };
+    match in_child(|| if !own() { 2 } else { !f() as i32 }) { 0 => Some(true), 1 => Some(false), _ => None }
 }
 
 /// What `f` answers in a mount namespace whose root is an empty tmpfs: nothing that was open has a name there. Err: the step that failed.
@@ -2038,11 +2040,20 @@ fn links_lead(t: &mut T) {
         && ln(&format!("{c}/old"), "shut/out") && fs::set_permissions(format!("{a}/shut"), fs::Permissions::from_mode(0o700)).is_ok() && fs::set_permissions(format!("{c}/old"), fs::Permissions::from_mode(0o666)).is_ok();
     let w = [no(fs::write(format!("{b}/turn"), "1")), no(fs::write(format!("{b}/again"), "1")), no(fs::write(format!("{b}/long"), "1"))];
     t.check("mo_lead_ro_loop", ok && w == [Some(40), Some(40), None] && fs::metadata(format!("{c}/long")).is_ok(), (ok, w));
+    let own = fs::write(format!("{a}/own"), "").is_ok();
     let e = in_child(|| {
         if unsafe { setgroups(0, std::ptr::null()) != 0 || setgid(1000) != 0 || setuid(1000) != 0 } { return 200; }
         fs::OpenOptions::new().write(true).open(format!("{b}/shut/out")).err().map_or(0, errno_of)
     });
     if e == 200 { println!("mo_lead_ro_search: SKIP (no other user)"); } else { t.check("mo_lead_ro_search", e == 13, e); }
+    // What is looked up before the mount is asked for write access.
+    if tree_on() {
+        let open = |p: &str, how: c_int| match unsafe { openat(-100, cs(&format!("{b}/{p}")).as_ptr(), how, 0o600) } { -1 => errno_of(std::io::Error::last_os_error()), h => { unsafe { close(h); } 0 } };
+        let w = [open("none", 1), open("none/x", 0o101), open("none", 0o101), open("own/x", 1), open("stay", 1), open("stay", 0o101),
+            en(unsafe { chmod(cs(&format!("{b}/none")).as_ptr(), 0o600) }), en(unsafe { linkat(-100, cs(&format!("{b}/none")).as_ptr(), -100, cs(&format!("{b}/x")).as_ptr(), 0) })];
+        let v = [no(fs::remove_file(format!("{b}/none"))), no(fs::remove_file(format!("{b}/none/x"))), no(fs::create_dir(format!("{b}/none/x"))), no(fs::rename(format!("{b}/none"), format!("{b}/x")))];
+        t.check("mo_lead_ro_order", own && w == [2, 2, 30, 20, 21, 21, 2, 2] && v == [Some(30), Some(2), Some(2), Some(30)], (own, w, v));
+    }
     // Another user's link in a sticky directory for everybody is not followed, on none of the mounts.
     let ok = ln(&format!("{c}/file"), "theirs") && fs::set_permissions(&a, fs::Permissions::from_mode(0o1777)).is_ok();
     if std::os::unix::fs::lchown(format!("{a}/theirs"), Some(1000), Some(1000)).is_err() { println!("mo_lead_sticky: SKIP (no other user)"); }

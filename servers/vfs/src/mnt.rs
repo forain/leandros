@@ -440,6 +440,15 @@ fn gone_room(n: usize) -> bool {
     r
 }
 
+/// How many mounts that are gone open files still refer to. None: no memory to find out.
+pub fn gone_used() -> Option<usize> {
+    let used = crate::ofd::MountsUsed::find()?;
+    let g = GONE.lock();
+    let mut n = 0;
+    used.with(|open| n = g.iter().filter(|e| open(e.id)).count());
+    Some(n)
+}
+
 /// With the lock of the tree held, before the mounts go: whoever looks for one finds it here or there ([`flags_left`]).
 /// Without room nothing is noted, and nothing opens below such a descriptor ([`bounds`]).
 fn note_gone(new: Vec<Gone>) -> bool {

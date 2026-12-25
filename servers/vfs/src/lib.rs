@@ -7760,6 +7760,34 @@ pub fn ns_resolve_links(ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
     }
     Err(-16)
 }
+/// What is known of the components between two paths: no link among them, no way through them, a link or something else to look at one
+/// by one, or not all of them in one mount of one file system.
+enum Run { Free, Ends, Look, Apart }
+/// The components of `to`, a path of the tree `ns`, after `cur`, which leads to them without links. A file system that is asked for
+/// `to` in a strict call looks at every component itself and says so when one is a link. That takes one walk from the root, not one for
+/// each component.
+fn ns_run(ns: sched::ns::NsId, cur: &[u8], to: &[u8]) -> Result<Run, i32> {
+    let (Some(a), Some(b)) = (mnt::translate(ns, if cur.is_empty() { b"/" } else { cur }), mnt::translate(ns, to)) else { return Ok(Run::Apart) };
+    if a.mnt_id != b.mnt_id { return Ok(Run::Apart); }
+    // (The built-in trees are not one file system, and the links of /proc are none that a strict call tells.)
+    if OWN_TREES[..3].contains(&first_comp(&b.backing)) || is_tmp_path(&a.backing) { return Ok(Run::Apart); }
+    let Some(port) = route_port_of(&b.backing).filter(|r| route_port_of(&a.backing) == Some(*r)) else { return Ok(Run::Apart) };
+    if fscore::serve::get(port.0).map_or(true, |s| s.strict_samedir.load(core::sync::atomic::Ordering::Relaxed)) { return Ok(Run::Apart); }
+    mnt::moves::pass(ns, &b.backing)?;
+    // A bind root swapped for a link must fail before that link is followed.
+    bindpin_verify(ns, b.mnt_id)?;
+    let mut p = b.backing;
+    p.push(0);
+    let mut st = [0u8; STAT_SIZE];
+    let was = sched::set_strict_links(true);
+    let r = reply_val(&stat_common(p.as_ptr() as usize, st.as_mut_ptr() as usize, false));
+    sched::set_strict_links(was);
+    Ok(match r {
+        0 if read_stat_mode(st.as_ptr() as usize) & 0o170000 != 0o120000 => Run::Free,
+        -2 | -13 | -20 => Run::Ends,
+        _ => Run::Look,
+    })
+}
 fn ns_resolve_once(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
     -> Result<Option<(sched::ns::NsId, Vec<u8>, Vec<u8>, u32)>, i32>
 {
@@ -7777,7 +7805,30 @@ fn ns_resolve_once(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
     let mut hops = 0u32;
     // `vfs.mnttree=1`: what namespace 0 did for all programs is done here.
     let first = sched::ns::first_mntns() != 0;
-    while let Some(c) = todo.pop() {
+    // So many components at most are looked at with one call.
+    let mut span = usize::MAX;
+    loop {
+        if first {
+            let dots = |c: &Vec<u8>| c == b"." || c == b"..";
+            // (Whether the last one is followed is decided below.)
+            let n = todo.iter().skip(1).rev().take_while(|c| !dots(c)).count().min(span);
+            if n < 2 { span = usize::MAX; } else {
+                let mut to = cur.clone(); // bounded: PATH_MAX and the links followed
+                for c in todo.iter().rev().take(n) { to.push(b'/'); to.extend_from_slice(c); }
+                let left = todo.len() - n;
+                match ns_run(ns, &cur, &to)? {
+                    // What is missing or shut on the way is so for the call, too; but `.` and `..` ask for each directory.
+                    Run::Free => {}
+                    Run::Ends if !todo[..left].iter().any(dots) => {}
+                    Run::Apart => { span = 1; to.clear(); }
+                    _ => { span = n / 2; to.clear(); }
+                }
+                if !to.is_empty() { cur = to; todo.truncate(left); continue; }
+                if span > 1 { continue; }
+                span = usize::MAX;
+            }
+        }
+        let Some(c) = todo.pop() else { break };
         if c == b"." || c == b".." {
             let at = mnt::translate(ns, if cur.is_empty() { b"/" } else { &cur }).ok_or(-2)?.backing;
             may_leave(&at)?;
@@ -8028,6 +8079,37 @@ pub fn bindpin_set(ns: sched::ns::NsId, mid: u32) {
 /// files stay writable, as on Linux); EACCES for opening a device node on a
 /// nodev mount. fds opened read-write before a remount-ro keep working.
 fn mnt_flag_check(tag: u64, msg: &Message, backing: &[u8], flags: u8) -> Result<(), i32> {
+    let r = mnt_flags_allow(tag, msg, backing, flags);
+    if r == Err(-30) && sched::ns::first_mntns() != 0 && sched::current_mntns() != 0 { before_ro(tag, msg, backing)?; }
+    r
+}
+/// `vfs.mnttree=1`: what Linux finds before it asks whether the mount can be written, while it looks up `backing`, a path without
+/// links: a directory that may not be searched, or that nothing is there.
+fn before_ro(tag: u64, msg: &Message, backing: &[u8]) -> Result<(), i32> {
+    let at = |p: &[u8]| {
+        let mut p = p.to_vec();
+        p.push(0);
+        let mut st = [0u8; STAT_SIZE];
+        match reply_val(&stat_common(p.as_ptr() as usize, st.as_mut_ptr() as usize, false)) { 0 => Ok(read_stat_mode(st.as_ptr() as usize) & 0o170000), e => Err(e as i32) }
+    };
+    let open = tag == VFS_OPEN;
+    const TMPFILE: u32 = 0o20000000; // it names the directory
+    if open && arg(msg, 1) as u32 & TMPFILE != 0 { return Ok(()); }
+    // (Not everything in /dev, /proc and /sys answers.)
+    let sure = !OWN_TREES[..3].contains(&first_comp(backing));
+    match at(backing) {
+        Ok(0o040000) if open => return Err(-21),
+        Err(-2) if sure => {}
+        Err(e @ (-13 | -20 | -36 | -40 | VFS_ELINKRACE)) => return Err(e),
+        _ => return Ok(()),
+    }
+    // Calls that make or take a name need the directory only.
+    let named = if open { arg(msg, 1) as u32 & O_CREAT != 0 }
+        else { matches!(tag, VFS_UNLINK | VFS_RMDIR | VFS_MKDIR | VFS_MKNOD | VFS_RENAME | VFS_LINK | VFS_SYMLINK) };
+    if !named { return Err(-2); }
+    match at(ns0_parent(backing)) { Ok(0o040000) => Ok(()), Ok(_) => Err(-20), Err(e) => Err(e) }
+}
+fn mnt_flags_allow(tag: u64, msg: &Message, backing: &[u8], flags: u8) -> Result<(), i32> {
     const S_IFMT: u32 = 0o170000;
     let st = |b: &[u8], follow: bool| -> Option<u32> {
         let mut p = b.to_vec();
@@ -8360,12 +8442,18 @@ pub fn outside_object(p: &[u8], id: Option<(u64, u64)>) -> Result<Vec<u8>, i32> 
 }
 
 /// The checks of a path resolved in the caller's mount namespace `ns`, before it replaces argument `idx`.
-fn ns_mnt_check(msg: &Message, ns: sched::ns::NsId, nsp: &[u8], backing: &[u8], mid: u32) -> Result<(), i32> {
+fn ns_mnt_check(msg: &Message, idx: usize, ns: sched::ns::NsId, nsp: &[u8], backing: &[u8], mid: u32) -> Result<(), i32> {
     // A mount root is busy for unlink/rmdir/rename (Linux: EBUSY); the
     // backing source must never be modified through the mount point.
     if matches!(msg.tag, VFS_UNLINK | VFS_RMDIR | VFS_RENAME) && mnt::is_mount_root(ns, nsp) { return Err(mount_root_errno(msg.tag, backing)); }
     let fl = mnt::flags_of(ns, mid);
-    if fl & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, backing, fl)?; }
+    if fl & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 {
+        let r = mnt_flag_check(msg.tag, msg, backing, fl);
+        // `vfs.mnttree=1`, as on Linux: the file that gets another name has to be there first.
+        let old = r == Err(-30) && msg.tag == VFS_LINK && idx == 0 && sched::ns::first_mntns() != 0;
+        if old && !OWN_TREES[..3].contains(&first_comp(backing)) && meta_at(backing).is_none() { return Err(-2); }
+        r?;
+    }
     Ok(())
 }
 
@@ -8403,7 +8491,7 @@ fn rewrite_outside(msg: &mut Message, idx: usize, path: &[u8], follow: bool, cx:
             if ns == 0 { return rewrite_ns0(msg, idx, buf, mid_out, follow, via, ns0_place(&np)); }
             let (_, nsp, backing, mid) = ns_resolve_links(ns, &np, follow)?.ok_or(-2)?;
             *mid_out = Some(mid);
-            ns_mnt_check(msg, ns, &nsp, &backing, mid)?;
+            ns_mnt_check(msg, idx, ns, &nsp, &backing, mid)?;
             rewrite_to(msg, idx, buf, backing, mnt::CallCtx { ptr: 0, ns_path: nsp, mnt_id: mid, hidden_flags: None, ns: None, via, out: None, parked: false });
         }
     }
@@ -8488,7 +8576,7 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
             let mid = if gone { cx.mnt_id } else { mid };
             if gone && mnt::flags_left(ns, mid).is_none() { return Err(-2); }
             *mid_out = Some(mid);
-            ns_mnt_check(msg, end, &nsp, &backing, mid)?;
+            ns_mnt_check(msg, idx, end, &nsp, &backing, mid)?;
             // The mount a /proc link led to counts until a symlink leaves it.
             let via = cx.via.and_then(|m| if end == ns && mid == cx.mnt_id { Some(m) } else { mnt_rec_left(m) });
             via_check(msg, &backing, via, path, follow)?;
@@ -11674,6 +11762,8 @@ fn gen_mntselftest() -> Option<VnodeKind> {
     let _ = writeln!(s, "bindpin_checks={} bindpin_stale={}", BINDPIN_STATS_CHECKS.load(core::sync::atomic::Ordering::Relaxed), BINDPIN_STATS_STALE.load(core::sync::atomic::Ordering::Relaxed));
     { let (sc, sq, n) = mnt::orphan_stats(); let _ = writeln!(s, "orphan_scans={} orphan_seq={} orphans={}", sc, sq, n); }
     let _ = writeln!(s, "ns0_mrefs={}", mnt::ns0::mrefs_len());
+    if let Some(n) = mnt::gone_used() { let _ = writeln!(s, "tree_mrefs={}", n); }
+    let _ = writeln!(s, "link_tries={}", LINK_TRIES.load(core::sync::atomic::Ordering::Relaxed));
     let _ = writeln!(s, "doors={}", reg().doors(None).len());
     let _ = writeln!(s, "ns_live={} ns_dying={} sb_count={}", sched::ns::live_count(), sched::ns::dying_count(), mnt::sb_count());
     let _ = write!(s, "sb_devs=");
@@ -23256,6 +23346,16 @@ pub const ST_MODE_OFF: usize = 16;
 pub fn read_stat_mode(stat_ptr: usize) -> u32 {
     unsafe { ((stat_ptr + ST_MODE_OFF) as *const u32).read_unaligned() }
 }
+
+/// The links of a file, from a kernel-resident `struct stat`.
+pub fn read_stat_nlink(stat_ptr: usize) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    return unsafe { ((stat_ptr + 16) as *const u64).read_unaligned() };
+    #[cfg(target_arch = "aarch64")]
+    return unsafe { ((stat_ptr + 20) as *const u32).read_unaligned() } as u64;
+}
+/// The most often that one linkat(2) of an open file had to look for the name the file has (for /proc/mntselftest).
+pub static LINK_TRIES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Byte offset of `st_uid` (`st_gid` follows it) for the target ABI.
 #[cfg(target_arch = "x86_64")]

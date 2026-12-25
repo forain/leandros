@@ -43,8 +43,16 @@ static int slurp(const char *path, char *buf, size_t n) {
     close(fd); buf[t] = 0; return (int)t;
 }
 
+/* vfs.mnttree=1: the first mount namespace has a tree of mounts, like the others */
+static int tree_on(void) {
+    static char b[4096];
+    if (slurp("/proc/cmdline", b, sizeof b) <= 0) return 0;
+    for (char *w = strtok(b, " \n"); w; w = strtok(NULL, " \n")) if (!strcmp(w, "vfs.mnttree=1")) return 1;
+    return 0;
+}
+
 static void kernel_selftest(void) {
-    static char buf[8192];
+    static char buf[16384];
     if (slurp("/proc/mntselftest", buf, sizeof buf) <= 0) { report("selftest_available", 0); return; }
     int rows = 0, bad = 0;
     for (char *l = strtok(buf, "\n"); l; l = strtok(NULL, "\n")) {
@@ -88,7 +96,7 @@ static void sb_hidden_ns0(void) {
  *  */
 /* Is no mount namespace waiting to be freed? The counters stand below all the rows of /proc/mntselftest. */
 static int in_ns_dying0(void) {
-    static char buf[8192];
+    static char buf[16384];
     int n = -1;
     char *q = slurp("/proc/mntselftest", buf, sizeof buf) > 0 ? strstr(buf, "ns_dying=") : NULL;
     if (!q || sscanf(q, "ns_dying=%d", &n) != 1) { printf("  /proc/mntselftest: no ns_dying in %zu bytes\n", strlen(buf)); return 0; }
@@ -269,7 +277,7 @@ static long clone3_(uint64_t flags) {
 
 /* ns_live / sb_count from the kernel selftest snapshot. */
 static int ns_counts(int *live, int *sbs) {
-    static char buf[8192];
+    static char buf[16384];
     if (slurp("/proc/mntselftest", buf, sizeof buf) <= 0) return -1;
     char *q = strstr(buf, "ns_live=");
     if (!q) return -1;
@@ -313,7 +321,7 @@ static unsigned long mount_dev_minor(const char *mp) {
 /* Is the superblock with this dev minor live? Identity, not a global count:
  * other tasks mount and unmount concurrently, so sb_count deltas flake. */
 static int sb_dev_live(unsigned long dev) {
-    static char buf[8192];
+    static char buf[16384];
     if (slurp("/proc/mntselftest", buf, sizeof buf) <= 0) return -1;
     char *q = strstr(buf, "sb_devs=");
     if (!q) return -1;
@@ -1058,17 +1066,29 @@ static void hardening_suite(void) {
       int xst = 0; waitpid(xp, &xst, 0);
       report("proc_root_cross_ns_other_euid_eacces", WIFEXITED(xst) && WEXITSTATUS(xst) == 0);
       if (WIFEXITED(xst) && WEXITSTATUS(xst)) printf("  other_euid rc=%d\n", WEXITSTATUS(xst)); }
-    /* a task in a new namespace opening the (ns 0) parent's root: tm == 0 stays EACCES */
+    /* a task in a new namespace opening the parent's root. Linux allows it (PTRACE_MODE_READ, by CAP_SYS_PTRACE) and shows the
+     * parent's mounts, so with vfs.mnttree=1; without a tree the first namespace has none to show: EACCES. */
     { pid_t zp = fork();
       if (zp == 0) {
           if (unshare(CLONE_NEWNS) != 0) _exit(2);
           char q[96]; snprintf(q, sizeof q, "/proc/%d/root", (int)getppid());
+          if (tree_on()) {
+              mkdir("/tmp/xtm0", 0755);
+              if (mount("", "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) _exit(5);
+              if (mount("none", "/tmp/xtm0", "tmpfs", 0, NULL) != 0) _exit(6);
+              put("/tmp/xtm0/mine", "x", 0644);
+              int g = open(q, O_RDONLY | O_DIRECTORY);
+              if (g < 0) { printf("  tm0 errno=%d\n", errno); _exit(7); }
+              int own = access("/tmp/xtm0/mine", F_OK) == 0, there = faccessat(g, "tmp/xtm0", F_OK, 0) == 0, none = faccessat(g, "tmp/xtm0/mine", F_OK, 0) != 0;
+              umount("/tmp/xtm0"); rmdir("/tmp/xtm0");
+              _exit(own && there && none ? 0 : 8);
+          }
           errno = 0; int g = open(q, O_RDONLY);
           if (g >= 0) _exit(3);
           _exit(errno == EACCES ? 0 : 4);
       }
       int zst = 0; waitpid(zp, &zst, 0);
-      report("proc_root_cross_ns_tm0_eacces", WIFEXITED(zst) && WEXITSTATUS(zst) == 0);
+      report(tree_on() ? "proc_root_cross_ns_tm0_parent" : "proc_root_cross_ns_tm0_eacces", WIFEXITED(zst) && WEXITSTATUS(zst) == 0);
       if (WIFEXITED(zst) && WEXITSTATUS(zst)) printf("  tm0 rc=%d\n", WEXITSTATUS(zst)); }
     /* a target chrooted inside its namespace: the root is the task's fs root */
     { int cp2[2], pc2[2];
@@ -1176,7 +1196,7 @@ static int pool_in_child(int mode, int (*fn)(void)) {
     pid_t pid = fork();
     if (pid == 0) {
         if (mode) {
-            if (unshare(CLONE_NEWNS) != 0) _exit(2);
+            if (unshare(CLONE_NEWNS) != 0 || mount("", "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) _exit(2);
             mkdir("/mnt", 0755);
             if (mount("t", "/mnt", "tmpfs", 0, NULL) != 0) _exit(3);
             { int mf = open("/mnt/marker", O_CREAT | O_WRONLY, 0666); if (mf >= 0) close(mf); }
@@ -1253,7 +1273,7 @@ static void pool_tests(void) {
     pid_t holder = -1;
     if (pipe(hp) == 0 && pipe(rp) == 0 && (holder = fork()) == 0) {
         char c = 'x';
-        if (unshare(CLONE_NEWNS) != 0) _exit(2);
+        if (unshare(CLONE_NEWNS) != 0 || mount("", "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) _exit(2);
         mkdir("/mnt", 0755);
         if (mount("h", "/mnt", "tmpfs", 0, NULL) != 0) _exit(3);
         int f = open("/mnt/marker", O_CREAT | O_WRONLY, 0666);
@@ -1596,7 +1616,8 @@ static void tmpfs_anywhere(void) {
             if (cp == 0) {
                 char c = 0, b2[64];
                 int res = 0;
-                if (unshare(CLONE_NEWNS) != 0) _exit(128);
+                /* (An umount goes on to a copy of a shared mount, on Linux too.) */
+                if (unshare(CLONE_NEWNS) != 0 || mount("", "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) _exit(128);
                 write(up[1], "r", 1);
                 read(dn[0], &c, 1);
                 int m = slurp(fa, b2, sizeof b2);
@@ -1621,6 +1642,37 @@ static void tmpfs_anywhere(void) {
             report("tfs_copy_keeps_instance", 0);
             report("tfs_no_reuse_after_umount", 0);
         }
+    }
+
+    /* the umount of a shared mount reaches the copy in another namespace */
+    if (tree_on()) {
+        int up[2], dn[2];
+        char fa[128];
+        snprintf(fa, sizeof fa, "%s/a", d);
+        int code = 255;
+        if (mount("shm", d, "tmpfs", 0, "") == 0 && mount(NULL, d, NULL, MS_SHARED, NULL) == 0 && pipe(up) == 0 && pipe(dn) == 0) {
+            put(fa, "old", 0644);
+            pid_t cp = fork();
+            if (cp == 0) {
+                char c = 0;
+                if (unshare(CLONE_NEWNS) != 0) _exit(2);
+                if (access(fa, F_OK) != 0) _exit(3);
+                write(up[1], "r", 1);
+                read(dn[0], &c, 1);
+                errno = 0;
+                _exit(access(fa, F_OK) != 0 && errno == ENOENT ? 0 : 4);
+            }
+            char c;
+            close(up[1]);
+            int ready = read(up[0], &c, 1) == 1, ur = umount(d), stt = 0;
+            write(dn[1], "g", 1);
+            waitpid(cp, &stt, 0);
+            code = WIFEXITED(stt) ? WEXITSTATUS(stt) : 254;
+            if (!ready || ur != 0) code = 253;
+            close(up[0]); close(dn[0]); close(dn[1]);
+        }
+        if (code) { printf("  shared umount rc=%d\n", code); umount(d); }
+        report("tfs_shared_umount_reaches_copy", code == 0);
     }
 
     /* options: mode/uid/gid/size */
@@ -2397,6 +2449,7 @@ static int ot_userns(void) {
     wr("/proc/self/setgroups", "deny"); wr("/proc/self/uid_map", "0 0 1"); wr("/proc/self/gid_map", "0 0 1");
     return 0;
 }
+static int ot_move_kinds(int m);
 static int ot_noclone(int m) {
     (void)m;
     int fd = otree(AT_FDCWD, "/tmp", OT_CLOEXEC);
@@ -2541,6 +2594,7 @@ static void opentree_suite(void) {
     report("opentree_eperm_without_cap", nn_in_child(ot_eperm, 0));
     report("opentree_detached_release", nn_in_child(ot_release, 0));
     report("opentree_move_existing", nn_in_child(ot_move, 0));
+    report("opentree_move_kinds_einval", nn_in_child(ot_move_kinds, 0));
     report("opentree_setattr_ro_and_locked", nn_in_child(ot_setattr, 0));
     report("opentree_nsfs_file_setattr_bwrap", nn_in_child(ot_nsfs_setattr, 0));
 }
@@ -2602,6 +2656,28 @@ static int fb_mv(int isdir) {
 static int fb_mvf(int m) { (void)m; return fb_mv(0); }
 static int fb_mvd(int m) { (void)m; return fb_mv(1); }
 static int fb_m(int m) { return fb_seq(m); }
+/* A directory is not moved onto a file, nor a file onto a directory (Linux: EINVAL), whatever names the source. */
+static int ot_move_kinds(int m) {
+    (void)m;
+    mkdir("/tmp/omk", 0755);
+    if (unshare(CLONE_NEWNS) < 0) return 91;
+    if (mount("", "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0 || mount("none", "/tmp/omk", "tmpfs", 0, NULL) < 0) return 92;
+    mkdir("/tmp/omk/d", 0755); mkdir("/tmp/omk/d2", 0755); put("/tmp/omk/f", "f", 0644); put("/tmp/omk/f2", "f2", 0644);
+    if (mount("/tmp/omk/d", "/tmp/omk/d", NULL, MS_BIND, NULL) < 0 || mount("/tmp/omk/f", "/tmp/omk/f", NULL, MS_BIND, NULL) < 0) return 93;
+    static const char *at[2][3] = { { "/tmp/omk/d", "/tmp/omk/f2", "/tmp/omk/d2" }, { "/tmp/omk/f", "/tmp/omk/d2", "/tmp/omk/f2" } };
+    for (int k = 0; k < 2; k++) {
+        const char *src = at[k][0], *bad = at[k][1], *good = at[k][2];
+        errno = 0; if (omove(AT_FDCWD, src, AT_FDCWD, bad, 0) == 0 || errno != EINVAL) { printf("  path %d errno=%d\n", k, errno); return 10 + k; }
+        int fd = otree(AT_FDCWD, src, OT_CLONE | OT_CLOEXEC);
+        if (fd < 0) return 20 + k;
+        errno = 0; if (omove(fd, "", AT_FDCWD, bad, 4) == 0 || errno != EINVAL) { printf("  tree %d errno=%d\n", k, errno); return 30 + k; }
+        close(fd);
+        errno = 0; if (mount(src, bad, NULL, MS_MOVE, NULL) == 0 || errno != EINVAL) { printf("  MS_MOVE %d errno=%d\n", k, errno); return 40 + k; }
+        if (omove(AT_FDCWD, src, AT_FDCWD, good, 0) < 0) { printf("  good %d errno=%d\n", k, errno); return 50 + k; }
+        if (umount(good) < 0) return 60 + k;
+    }
+    return 0;
+}
 static void fdbindprop_suite(void) {
     static const char *nm[] = { "file_tmp", "dir_tmp", "file_disk", "dir_disk", "file_tmp_pre", "dir_tmp_pre", "file_disk_pre", "dir_disk_pre", "file_tmp_rel", "dir_tmp_rel", "file_disk_rel", "dir_disk_rel", "file_tmp_pre_rel", "dir_tmp_pre_rel", "file_disk_pre_rel", "dir_disk_pre_rel" };
     report("fdbindprop_open_tree_move_file_then_setattr_private", nn_in_child(fb_mvf, 0));
@@ -4575,7 +4651,7 @@ static int e7x_ns0_view(int m) {
     int rc = 0;
     mkdir("/tmp/e7x/vw", 0755);
     if (mount("/tmp/e7x/src", "/tmp/e7x/vw", NULL, MS_BIND, NULL) < 0) return 13;
-    if (mount(NULL, "/tmp/e7x/vw", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NODEV | MS_NOEXEC, NULL) < 0) { umount("/tmp/e7x/vw"); return 14; }
+    if (mount(NULL, "/tmp/e7x/vw", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) < 0) { umount("/tmp/e7x/vw"); return 14; }
     int n = slurp("/proc/self/mounts", b, sizeof b);
     char *l = n > 0 ? strstr(b, " /tmp/e7x/vw ") : NULL;
     if (!l) rc = 15;
@@ -4626,10 +4702,11 @@ static int e7x_ns0_gen(int m) {
     return rc;
 }
 static int e7x_mrefs(void) {
-    char b[8192];
+    static char b[16384];
+    const char *k = tree_on() ? "tree_mrefs=" : "ns0_mrefs="; /* the first namespace keeps its records with the tree, if it has one */
     int n = slurp("/proc/mntselftest", b, sizeof b);
-    char *l = n > 0 ? strstr(b, "ns0_mrefs=") : NULL;
-    return l ? atoi(l + 10) : -1;
+    char *l = n > 0 ? strstr(b, k) : NULL;
+    return l ? atoi(l + strlen(k)) : -1;
 }
 /* lane mntref: a detached mount's record lives exactly until its last dirfd closes */
 static int e7x_ns0_many(int m) {
@@ -4965,7 +5042,7 @@ static void entry_ns_suite(void) {
 static int strict_case(int m) {
     (void)m;
     if (unshare(CLONE_NEWNS) < 0) return 91;
-    static char buf[8192];
+    static char buf[16384];
     if (slurp("/proc/mntselftest", buf, sizeof buf) <= 0) return 92;
     if (strstr(buf, "strict_tmp_link_refused: PASS")) return 0;
     return strstr(buf, "strict_tmp_link_refused: FAIL") ? 11 : 93;
@@ -5070,7 +5147,7 @@ static void bindbench(void) {
         printf("bindbench %d: quiet %lld ns/stat; churn via-bind %lld ns/(rename+stat); churn no-bind %lld ns/(rename+stat)\n",
                round, (t1 - t0) / N, (t2 - t1) / N, (t3 - t2) / N);
     }
-    static char buf[8192];
+    static char buf[16384];
     if (slurp("/proc/mntselftest", buf, sizeof buf) > 0) { char *q = strstr(buf, "bindpin_checks"); if (q) { char *e = strchr(q, '\n'); if (e) *e = 0; printf("%s\n", q); } }
 }
 

@@ -36,7 +36,24 @@ struct Level { group: u32, groups: Vec<u32>, masters: Vec<u32> }
 /// A mount that a change reaches, by its group (`slave`: as a slave of that one, without a group of its own).
 struct Recv { ns: NsId, id: u32, mp: Box<[u8]>, level: usize, slave: bool }
 
-fn new_group() -> u32 { NEXT_GROUP.fetch_add(1, Ordering::Relaxed) }
+/// Numbers for new peer groups in one step under the lock of the trees: as on Linux the lowest ones, from 1, that no mount has as its
+/// group or its master.
+struct Groups { used: Vec<u32>, i: usize, next: u32 }
+impl Groups {
+    const fn new() -> Self { Groups { used: Vec::new(), i: 0, next: 0 } }
+    /// `held`: the mounts that are not in their tree for the moment.
+    fn next(&mut self, g: &Trees, held: &[Mnt]) -> u32 {
+        if self.next == 0 {
+            let all = || g.values().flat_map(|t| t.mnts.iter()).chain(held).flat_map(|m| [m.group, m.master]).filter(|&n| n != 0);
+            self.next = 1;
+            // Without memory for the list: one above all of them.
+            if self.used.try_reserve_exact(all().count()).is_ok() { self.used.extend(all()); self.used.sort_unstable(); } else { self.next = all().max().unwrap_or(0).saturating_add(1); }
+        }
+        while let Some(&u) = self.used.get(self.i).filter(|&&u| u <= self.next) { self.next += (u == self.next) as u32; self.i += 1; }
+        self.next += 1;
+        self.next - 1
+    }
+}
 fn list<T>(it: impl ExactSizeIterator<Item = T>) -> Result<Vec<T>, i32> {
     let mut v = Vec::new();
     v.try_reserve_exact(it.len()).map_err(|_| -12)?;
@@ -58,7 +75,7 @@ fn shows<'a>(m: &Mnt, at: &'a [u8]) -> Option<&'a [u8]> {
 
 /// All mounts but `skip` that a change at the backing path `at` on a mount of `from`'s group reaches: its peers, and the slaves of
 /// every group reached with their peers. (A mount that does not show the place is left out, not what receives from it.)
-fn receivers(g: &Trees, from: Level, sb: SbId, at: &[u8], skip: &[u32]) -> Result<(Vec<Level>, Vec<Recv>), i32> {
+fn receivers(g: &Trees, from: Level, sb: SbId, at: &[u8], skip: &[u32], mut new: impl FnMut() -> u32) -> Result<(Vec<Level>, Vec<Recv>), i32> {
     let (mut levels, mut out) = (Vec::new(), Vec::new());
     push(&mut levels, from)?;
     let mut l = 0;
@@ -69,7 +86,7 @@ fn receivers(g: &Trees, from: Level, sb: SbId, at: &[u8], skip: &[u32]) -> Resul
                 let slave = m.group != gr;
                 if slave && m.group != 0 {
                     if !levels.iter().any(|x| x.group == m.group) {
-                        let groups = list(levels[l].groups.iter().map(|_| new_group()))?;
+                        let groups = list(levels[l].groups.iter().map(|_| new()))?;
                         let masters = list(levels[l].groups.iter().copied())?;
                         push(&mut levels, Level { group: m.group, groups, masters })?;
                     }
@@ -96,8 +113,10 @@ pub(super) fn attach(g: &mut Trees, ns: NsId, s: &mut [Mnt], top: usize, own: us
     if s.iter().any(|m| m.unbindable) { return Err(-22); }
     let mut skip = list(s.iter().map(|m| m.id))?;
     push(&mut skip, p.id)?;
-    let from = Level { group: p.group, groups: list(s.iter().map(|m| if m.group != 0 { m.group } else { new_group() }))?, masters: list(s.iter().map(|m| m.master))? };
-    let (levels, recv) = match place(p, &s[top].mp)? { Some(at) => receivers(g, from, p.sb, &at, &skip)?, None => return Err(-2) };
+    let (mut ids, all) = (Groups::new(), &*g);
+    let mut new = || ids.next(all, s);
+    let from = Level { group: p.group, groups: list(s.iter().map(|m| if m.group != 0 { m.group } else { new() }))?, masters: list(s.iter().map(|m| m.master))? };
+    let (levels, recv) = match place(p, &s[top].mp)? { Some(at) => receivers(all, from, p.sb, &at, &skip, new)?, None => return Err(-2) };
 
     // Room for everything.
     let n = recv.len() * s.len();
@@ -185,7 +204,7 @@ fn leaving(g: &Trees, ns: NsId, id: u32, all: bool) -> Result<Vec<(NsId, u32)>, 
         let Some(m) = t.iter().find(|m| m.id == set[i].1) else { continue };
         let Some(p) = t.iter().find(|p| p.id == m.parent && p.group != 0) else { continue };
         let Some(at) = place(p, &m.mp)? else { continue };
-        for r in receivers(g, Level { group: p.group, groups: Vec::new(), masters: Vec::new() }, p.sb, &at, &[p.id])?.1 {
+        for r in receivers(g, Level { group: p.group, groups: Vec::new(), masters: Vec::new() }, p.sb, &at, &[p.id], || 0)?.1 {
             // The lowest one: others stand on it.
             if let Some(c) = g[&r.ns].mnts.iter().find(|c| c.parent == r.id && c.mp == r.mp) {
                 if !set.contains(&(r.ns, c.id)) { push(&mut set, (r.ns, c.id))?; }
@@ -368,17 +387,18 @@ pub(super) fn set(ns: NsId, at: Result<&[u8], u32>, mode: usize, rec: bool) -> R
     Ok(())
 }
 fn change(g: &mut Trees, ns: NsId, ids: &[u32], mode: usize) {
+    let mut new = Groups::new();
     for &id in ids {
         let Some((gr, master)) = g.get(&ns).and_then(|t| t.mnts.iter().find(|m| m.id == id)).map(|m| (m.group, m.master)) else { continue };
         let alone = gr != 0 && !g.values().any(|t| t.mnts.iter().any(|m| m.group == gr && m.id != id));
-        let new = match mode {
-            MS_SHARED => (if gr != 0 { gr } else { new_group() }, master, false),
+        let to = match mode {
+            MS_SHARED => (if gr != 0 { gr } else { new.next(g, &[]) }, master, false),
             // The last one of its group has nobody to receive from but the master it had.
             MS_SLAVE => (0, if gr != 0 && !alone { gr } else { master }, false),
             _ => (0, 0, mode == MS_UNBINDABLE),
         };
-        if let Some(m) = g.get_mut(&ns).and_then(|t| t.mnts.iter_mut().find(|m| m.id == id)) { (m.group, m.master, m.unbindable) = new; }
-        if alone && new.0 == 0 { end_groups(g, &[(gr, master)]); }
+        if let Some(m) = g.get_mut(&ns).and_then(|t| t.mnts.iter_mut().find(|m| m.id == id)) { (m.group, m.master, m.unbindable) = to; }
+        if alone && to.0 == 0 { end_groups(g, &[(gr, master)]); }
     }
     if let Some(t) = g.get_mut(&ns) { t.seq += 1; }
 }
@@ -455,4 +475,13 @@ pub(super) fn selftest(out: &mut Vec<(&'static str, bool)>) {
     change(&mut g, B, &[5], MS_SLAVE);
     out.push(("prop_change", up && (g[&B].mnts[1].group, g[&B].mnts[1].master) == (0, 900) && put(&mut g, b"/y/m", b"/new").is_ok()
         && shows(&g, B, b"/u/m", b"/new") && shows(&g, B, b"/p/m", b"/new") && shows(&g, B, b"/t/m", b"/v/m")));
+    // The lowest numbers that nobody has, a master counts too, and what is not in a tree at the moment.
+    let mut g = Trees::new();
+    g.insert(A, MntNs { owner_user: 0, mnts: alloc::vec![mk(1, 0, b"/", b"/", 1, 0), mk(2, 1, b"/x", b"/v", 0, 3), mk(3, 1, b"/y", b"/v", 1, 0)], seq: 0 });
+    let mut ids = Groups::new();
+    let held = [mk(4, 1, b"/z", b"/v", 4, 0)];
+    out.push(("prop_lowest_group", [(); 3].map(|_| ids.next(&g, &held)) == [2, 5, 6]));
+    change(&mut g, A, &[1, 3], MS_PRIVATE);
+    change(&mut g, A, &[3, 1], MS_SHARED);
+    out.push(("prop_group_again", (g[&A].mnts[2].group, g[&A].mnts[0].group) == (1, 2)));
 }

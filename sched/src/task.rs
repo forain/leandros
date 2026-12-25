@@ -635,9 +635,6 @@ pub struct Task {
     pub root:     Option<alloc::sync::Arc<[u8]>>,
     /// `crate::mount_ids_next` when `cwd` and when `root` was set: they cannot lie in a mount made later, whatever their path says.
     pub fs_at:    (u64, u64),
-    /// Set by the VFS around a dispatch whose paths were resolved in mount-namespace
-    /// space: filesystems must not follow symlinks themselves (they fail closed).
-    pub strict_links: bool,
     /// Kernel exec open in progress on this task: 0 none, else 1 (active) | 2 (a filesystem consulted it) | 4 (that
     /// filesystem found the file unreadable for the caller: the image must not be dumpable, Linux `would_dump`).
     pub exec_open: u8,
@@ -1054,7 +1051,6 @@ impl Task {
             cwd: None,  // "/"
             root: None, // not chrooted
             fs_at: (0, 0),
-            strict_links: false,
             exec_open: 0,
             exec_open_key: 0,
             umask: 0o022,
@@ -1541,7 +1537,6 @@ impl Task {
             cwd: None,  // "/"
             root: None, // not chrooted
             fs_at: (0, 0),
-            strict_links: false,
             exec_open: 0,
             exec_open_key: 0,
             umask: 0o022,

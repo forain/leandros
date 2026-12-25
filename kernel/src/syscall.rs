@@ -14665,11 +14665,13 @@ fn sys_move_mount(from_dfd: usize, from_ptr: usize, to_dfd: usize, to_ptr: usize
     match tree_src(from_dfd, from_ptr, flags & F_EMPTY_PATH != 0) {
         Ok(TreeSrc::Anon(t)) => {
             let id = t.id();
-            if vfs::mnt::anon_is_dir(id) != tdir { return if tdir { -20 } else { -21 }; }
+            if vfs::mnt::anon_is_dir(id) != tdir { return -22; }
             match vfs::mnt::move_attach(mns, id, &to) { Ok(()) => 0, Err(e) => e as isize }
         }
         Ok(TreeSrc::Path(from)) => {
             if vfs::mnt::is_sb_path(&from) { return -2; }
+            // Linux: EINVAL for a directory on a file and for a file on a directory.
+            match KPath::from_ns(from.clone()).and_then(|k| kpath_is_dir(&k)) { Ok(d) if d == tdir => {} Ok(_) => return -22, Err(e) => return e }
             match vfs::mnt::move_mnt(mns, &from, &to) { Ok(()) => 0, Err(e) => e as isize }
         }
         Err(e) => e,
@@ -15243,7 +15245,7 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
                     core::str::from_utf8(&data[..end]).map(alloc::string::String::from).map_err(|_| -22isize)
                 };
                 let r = crate::fstype::get(e.fstype).and_then(|ty| ty.def().remount)
-                    .and_then(|f| f(e.prefix, e.port, flags & 1 != 0, Some(flags), &data)).unwrap_or(0);
+                    .and_then(|f| f(e.prefix, e.port, flags & 1 != 0, if sched::ns::first_mntns() != 0 { None } else { Some(flags) }, &data)).unwrap_or(0);
                 if r != 0 { return r; }
                 if own { return volume_remounted(mns, &e, &target, set, clr); }
                 return ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
@@ -15258,7 +15260,7 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
     let tdir = match kpath_is_dir(&target) { Ok(d) => d, Err(e) => return e };
     if moves {
         let src = match mount_target_kpath(source_m) { Ok(p) => p, Err(e) => return e };
-        match kpath_is_dir(&src) { Ok(d) if d == tdir => {} Ok(_) => return -20, Err(e) => return e } // ENOTDIR both ways, as for a bind
+        match kpath_is_dir(&src) { Ok(d) if d == tdir => {} Ok(_) => return -22, Err(e) => return e } // EINVAL both ways (a bind has ENOTDIR)
         if vfs::mnt::moves::moved_on(vfs::file_id) { return vfs::mnt::moves::VFS_EMOVED as isize; }
         return match vfs::mnt::move_mnt(mns, src.ns_bytes(), &tns) { Ok(()) => 0, Err(e) => e as isize };
     }
@@ -15348,9 +15350,13 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
         }
         _ => return mount_served_ns(mns, &tns, &ty, source_m, &fstype, flags, data_m, ex, mflags0),
     }
-    // The mount itself: `add_mount`.
-    let flags = if vfs::tmpfs_always_nosuid(&tns) { flags | 2 } else { flags }; // MS_NOSUID
-    let (sb, root) = match tmpfs_new_instance(flags, data_m, ex) { Ok(x) => x, Err(e) => return e };
+    // `vfs.mnttree=1`: read-only is the file system's, the other flags are those of this mount, and a bind of it may have others. But
+    // the devices on what another user namespace mounts are nobody's, and where a tmpfs is always nosuid (the mount itself: `add_mount`)
+    // its file system is so for every bind.
+    const MS_NODEV: usize = 4;
+    let of_fs = if sched::ns::first_mntns() == 0 { flags } else { flags & 1 | if ex.userns != 0 { MS_NODEV } else { 0 } };
+    let of_fs = if vfs::tmpfs_always_nosuid(&tns) { of_fs | 2 } else { of_fs }; // MS_NOSUID
+    let (sb, root) = match tmpfs_new_instance(of_fs, data_m, ex) { Ok(x) => x, Err(e) => return e };
     let r = vfs::mnt::add_mount(mns, &tns, &root, sb, "tmpfs", b"tmpfs", mflags0);
     // The instance lives while a mount holds a reference; a failed attach
     // leaves it with none, so putting it destroys it.
@@ -17684,9 +17690,10 @@ fn linkat_once(olddirfd: usize, oldpath_ptr: usize, newdirfd: usize, newpath_ptr
         },
         _ => None,
     };
+    let no_place = core::cell::Cell::new(false); // for the new name
     if sched::landlock::confined() { return landlock::link(olddirfd, oldpath_ptr, by_fd, of.is_some(), newdirfd, newpath_ptr, seen); }
     let new = |old: &KPath, src: u64, file: Option<&vfs::FileRef>| {
-        let new = match resolve_at_path_ex(newdirfd, newpath_ptr, PathMode::Create) { Ok(p) => p, Err(e) => return e };
+        let new = match resolve_at_path_ex(newdirfd, newpath_ptr, PathMode::Create) { Ok(p) => p, Err(e) => { no_place.set(true); return e } };
         if seen.moved(old, &new) { return vfs::mnt::moves::VFS_EMOVED as isize; }
         let msg = make_vfs_msg(vfs::VFS_LINK, &[old.ptr() as u64, new.ptr() as u64, src, bare as u64]);
         match file {
@@ -17698,9 +17705,9 @@ fn linkat_once(olddirfd: usize, oldpath_ptr: usize, newdirfd: usize, newpath_ptr
         return match resolve_at_path(olddirfd, oldpath_ptr) { Ok(old) => new(&old, 0, None), Err(e) => e };
     };
     // That file is linked, never another one that has its name by then. The name is for the mounts, and tmpfs needs the one it
-    // has now: it may be renamed meanwhile, so an answer that there is none is asked for again.
+    // has now: it may be renamed meanwhile, so an answer that there is none is asked for again as long as the file has one.
     let mut r = -2;
-    for _ in 0..8 {
+    for n in 1..=vfs::mnt::moves::TRIES {
         let (file, at) = match of {
             None => FdPlace::held(fd),
             Some(pid) if sched::exists_probe(pid) != 0 => return -2,
@@ -17708,7 +17715,12 @@ fn linkat_once(olddirfd: usize, oldpath_ptr: usize, newdirfd: usize, newpath_ptr
         };
         let own = matches!(at.kind, Some(vfs::VnodeKind::MountedFile { .. } | vfs::VnodeKind::TmpFile { .. }));
         r = match KPath::of_file(&at) { Ok(old) => new(&old, if own { fd as u64 + 1 } else { 0 }, Some(&file).filter(|_| own)), Err(e) => e };
-        if r != -2 || !own { break; }
+        vfs::LINK_TRIES.fetch_max(n, core::sync::atomic::Ordering::Relaxed);
+        if r != -2 || !own || no_place.get() { break; }
+        // (The first tries are for all: a file without a name may be about to get one.)
+        let mut st = [0u8; STAT_SIZE];
+        let m = make_vfs_msg(vfs::VFS_FSTAT, &[at.fd as u64, st.as_mut_ptr() as u64]);
+        if n >= 8 && (vfs_reply_val(&vfs::handle(&m, at.pid)) < 0 || vfs::read_stat_nlink(st.as_ptr() as usize) == 0) { break; }
     }
     r
 }
