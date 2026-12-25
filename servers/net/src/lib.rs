@@ -4545,6 +4545,7 @@ mod devopt;
 mod optrows;
 mod unixdg;
 mod rxcheck;
+mod nicdown;
 pub mod rxpolicy;
 pub mod latestack;
 mod mcast;
@@ -4771,9 +4772,9 @@ struct NicTrack {
 }
 
 /// Apply a netif's administrative state, once per pass. Down: the address
-/// and routes go at once (no carrier grace) and the stack is not polled, so
-/// the DHCP client sends nothing. Up: the DHCP client restarts as on a link
-/// change. Returns true while the netif is down (skip it this pass).
+/// and routes go at once (no carrier grace) and only the stack's timers run
+/// (`poll_down`), so nothing is sent. Up: the DHCP client restarts as on a link
+/// change. Returns true while the netif is down.
 fn track_admin(nif: drivers::netdev::Netif, t: &mut NicTrack) -> bool {
     let down = iface::admin_down(nif.id);
     if down != t.admin_down {
@@ -4975,6 +4976,27 @@ fn nf_gate(s: &NetStack, sid: Sid) -> Option<nfhook::Gate> {
     }, sched::monotonic_ns())
 }
 
+/// Give the stack the time limits of its namespace's `tcp_syn_retries` and `tcp_retries2`.
+fn apply_tcp_limits(s: &mut NetStack) {
+    let ns = s.interface.net_ns();
+    let of = |k, ms: fn(u32) -> u64| Some(smoltcp::time::Duration::from_millis(ms(sched::ns::netctl_get(ns, k))));
+    s.interface.set_tcp_limits(of(sched::ns::NETCTL_TCP_SYN_RETRIES, tcplimit::syn_ms), of(sched::ns::NETCTL_TCP_RETRIES2, tcplimit::data_ms));
+}
+
+/// The pass over the stack of a NIC that is set down (`nicdown`). Returns what `poll_stack` does.
+fn poll_down(s: &mut NetStack, timestamp: Instant, sid: Sid, keys: &mut sched::WakeKeys) -> (bool, u64) {
+    apply_tcp_limits(s);
+    // As in `poll_stack`: the hooks find the stack through a per-CPU slot.
+    sched::preempt_disable();
+    igmp3::set_poll_sid(sid);
+    readiness_sigs(&mut s.socket_set, &mut s.rdy, sid);
+    let changed = nicdown::pass(&mut s.interface, &mut s.socket_set, timestamp);
+    let mut mask = readiness_moved(&mut s.socket_set, &mut s.rdy, sid, keys);
+    mask |= listen::maintain(s, sched::monotonic_ns(), keys);
+    sched::preempt_enable_no_resched();
+    (changed, mask)
+}
+
 /// One stack's share of a daemon pass: poll, readiness edges, listener
 /// upkeep. The device goes through a `SynGate`, so a listener's second SYN in
 /// one poll is held until `listen::maintain` has re-armed it, and the stack
@@ -4984,9 +5006,7 @@ fn poll_stack<D: syngate::Frames>(s: &mut NetStack, dev: &mut D, timestamp: Inst
                                   sid: Sid,
                                   keys: &mut sched::WakeKeys) -> (bool, u64) {
     smoltcp::pmtu::set_expires_ms(sched::ns::mtu_expires_s() as u64 * 1000);
-    let ns = s.interface.net_ns();
-    let of = |k, ms: fn(u32) -> u64| Some(smoltcp::time::Duration::from_millis(ms(sched::ns::netctl_get(ns, k))));
-    s.interface.set_tcp_limits(of(sched::ns::NETCTL_TCP_SYN_RETRIES, tcplimit::syn_ms), of(sched::ns::NETCTL_TCP_RETRIES2, tcplimit::data_ms));
+    apply_tcp_limits(s);
     // The query hooks run inside the poll and find the stack through a per-CPU slot; keep the
     // task on this CPU for the poll (no lock is released by the _no_resched enable).
     // spin::Mutex does not disable preemption, so the stack lock held by the caller does not pin the
@@ -5086,6 +5106,19 @@ pub fn net_daemon() -> ! {
                     tr.built_gen = drivers::netdev::slot_state(nif.id as usize).0;
                 }
                 rxpolicy::NifAction::Discard => { discard_rx(nif); continue; }
+                rxpolicy::NifAction::Timers => {
+                    discard_rx(nif);
+                    if let Some(ref mut s) = *stack_for(sid) {
+                        let (changed, mask) = poll_down(s, timestamp, sid, &mut wake_keys);
+                        readiness_changed |= changed;
+                        wake_mask |= mask;
+                        reap_orphans(s);
+                        if let Some(d) = nicdown::next(&mut s.interface, &s.socket_set, stack_now()) {
+                            next_poll = Some(next_poll.map_or(d, |n| n.min(d)));
+                        }
+                    }
+                    continue;
+                }
             }
             for f in fwd::take_txq(nif.id) {
                 if packet::on(0) { packet::tap_nic(&nif, &f, true); }

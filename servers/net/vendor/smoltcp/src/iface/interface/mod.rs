@@ -804,6 +804,19 @@ impl Interface {
         }
     }
 
+    /// LEANDROS: only the sockets' own work and timers: no ingress, no multicast reports. For an interface that is
+    /// set down, with a device that loses what it is given.
+    pub fn poll_timers<D>(&mut self, timestamp: Instant, device: &mut D, sockets: &mut SocketSet<'_>) -> bool
+    where
+        D: Device + ?Sized,
+    {
+        self.inner.now = timestamp;
+        // The rest of a datagram that was being sent would hold up every socket.
+        #[cfg(feature = "proto-ipv4-fragmentation")]
+        self.ipv4_egress(device);
+        self.socket_egress(device, sockets)
+    }
+
     fn socket_ingress<D>(&mut self, device: &mut D, sockets: &mut SocketSet<'_>) -> bool
     where
         D: Device + ?Sized,

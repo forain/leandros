@@ -98,7 +98,7 @@ fn until_park(p: Policy, nif: &mut FakeNif, stack: &mut Option<Stack>, guard: &m
             Policy::Fixed => match rxpolicy::nif_action(stack.is_some(), nif.admin_down, stack.is_none() && nif.mac.is_some()) {
                 NifAction::Poll => true,
                 NifAction::InitStack => { *stack = Some(build_stack(nif)); true }
-                NifAction::Discard => {
+                NifAction::Discard | NifAction::Timers => {
                     let mut b = [0u8; 2048];
                     let mut n = 0;
                     while n < rxpolicy::DISCARD_MAX && nif.recv(&mut b).is_some() { n += 1; }
@@ -212,7 +212,8 @@ fn guard_basics() {
     g.parked();
     assert!(g.again(true));
     assert_eq!(rxpolicy::nif_action(true, false, false), NifAction::Poll);
-    assert_eq!(rxpolicy::nif_action(true, true, true), NifAction::Discard);
+    assert_eq!(rxpolicy::nif_action(true, true, true), NifAction::Timers);
+    assert_eq!(rxpolicy::nif_action(false, true, true), NifAction::Discard);
     assert_eq!(rxpolicy::nif_action(false, false, true), NifAction::InitStack);
     assert_eq!(rxpolicy::nif_action(false, false, false), NifAction::Discard);
 }
