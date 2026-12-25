@@ -1140,18 +1140,22 @@ pub fn ifreq_ioctl(cmd: u32, ifr: &mut [u8; IFREQ_LEN], links: &[Link]) -> i32 {
 }
 
 /// SIOCGIFCONF: one `ifreq` (name + AF_INET address) per configured IPv4
-/// address, at most `cap` bytes' worth (whole entries only).
+/// address, the link's first address and then its further ones under the same
+/// name (as Linux lists unlabelled addresses), at most `cap` bytes' worth
+/// (whole entries only).
 pub fn ifconf(links: &[Link], cap: usize) -> Vec<u8> {
     let mut out = Vec::new();
     for l in links {
-        let Some((a, _)) = l.addr else { continue };
-        if out.len() + IFREQ_LEN > cap { break; }
-        let mut ifr = [0u8; IFREQ_LEN];
-        let nb = l.name.as_bytes();
-        let n = nb.len().min(15);
-        ifr[..n].copy_from_slice(&nb[..n]);
-        sockaddr_in(&mut ifr, a);
-        out.extend_from_slice(&ifr);
+        let first = l.addr.into_iter().map(|(a, _)| a);
+        for a in first.chain(l.more.iter().map(|&(a, _)| a)) {
+            if out.len() + IFREQ_LEN > cap { return out; }
+            let mut ifr = [0u8; IFREQ_LEN];
+            let nb = l.name.as_bytes();
+            let n = nb.len().min(15);
+            ifr[..n].copy_from_slice(&nb[..n]);
+            sockaddr_in(&mut ifr, a);
+            out.extend_from_slice(&ifr);
+        }
     }
     out
 }
@@ -1508,6 +1512,13 @@ mod tests {
         assert_eq!(c.len(), 2 * IFREQ_LEN);
         assert_eq!(&c[..3], b"lo\0");
         assert_eq!(ifconf(&ls, 40).len(), 40);
+        // A second address of a link is listed under its name too.
+        let mut ls2 = links();
+        ls2[1].more.push(([10, 0, 3, 15], 24));
+        let c = ifconf(&ls2, 4096);
+        assert_eq!(c.len(), 3 * IFREQ_LEN);
+        assert_eq!(&c[2 * IFREQ_LEN..2 * IFREQ_LEN + 5], b"eth0\0");
+        assert_eq!(&c[2 * IFREQ_LEN + 20..2 * IFREQ_LEN + 24], &[10, 0, 3, 15]);
     }
     fn ifinfo_req(ty: u16, flags: u16, index: u32, ifflags: u32, change: u32) -> Vec<u8> {
         let mut v = Vec::new();
