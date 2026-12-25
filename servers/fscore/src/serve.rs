@@ -2476,7 +2476,7 @@ impl Serve {
         };
         if dir { return er(EISDIR); }
         if direct && crate::dio::is_user(buf as usize) { if let Err(e) = crate::dio::check_align(start, all as u64, buf as u64) { return er(e); } }
-        let piece = |pos: u64, buf: u64, count: usize| if self.pcread && direct && cfg!(feature = "kstore") && crate::dio::is_user(buf as usize) && count > 0 { self.read_at_direct(ino, pos, buf as *mut u8, count) } else if self.pcread { self.read_at(ino, pos, buf as *mut u8, count) } else { match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize } };
+        let piece = |pos: u64, buf: u64, count: usize| if self.pcread && direct && cfg!(feature = "kstore") && crate::dio::is_user(buf as usize) && count > 0 { self.read_at_direct(ino, pos, buf as *mut u8, count) } else if self.pcread { self.read_at(ino, pos, buf as *mut u8, count) } else { match if direct { self.fs.read_file_odirect(Ino(ino), fh, pos, buf as *mut u8, count, cx) } else { self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, cx) } { Ok(n) => n as isize, Err(e) => e.neg() as isize } };
         let mut r = piece(start, buf, all.min(PIECE));
         if r < 0 { return reply(r as i64); }
         let mut last = r as usize;
@@ -2674,7 +2674,8 @@ impl Serve {
         // the open-time O_APPEND, as `m_write` does.
         let gate_append = append || flags & 0o2000 != 0;
         if let Err(e) = self.kill_priv_at_w(ino, c, &cx, now_ns, gate_append, pos) { return Some(e.neg() as isize); }
-        let r = if append { self.append_write(ino, fh, src, len, &cx).map(|x| x.0) } else { self.fs.write_file(Ino(ino), fh, pos, src, len, &cx) };
+        let r = if append { self.append_write(ino, fh, src, len, &cx).map(|x| x.0) }
+            else if flags & 0o40000 != 0 { self.fs.write_file_odirect(Ino(ino), fh, pos, src, len, &cx) } else { self.fs.write_file(Ino(ino), fh, pos, src, len, &cx) };
         self.drop_inode(ino);
         Some(match r { Ok(n) => n as isize, Err(e) => e.neg() as isize })
     }

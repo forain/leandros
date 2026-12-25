@@ -689,7 +689,7 @@ impl FuseFs {
         let _g = self.gate(ino)?;
         let local = self.pc.local.lock().get(&ino.0).map(|l| l.size);
         let size = match local { Some(s) => s, None => self.getattr_ttl(ino)?.0.size };
-        let n = self.write_at(ino, fh, size, src, len, cx, size)?;
+        let n = self.write_at(ino, fh, size, src, len, cx, size, false)?;
         Ok((n, size))
     }
 

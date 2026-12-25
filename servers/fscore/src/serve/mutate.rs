@@ -728,7 +728,8 @@ impl Serve {
         let r = if append {
             self.append_write(ino, fh, a(1) as *const u8, count, cx)
         } else {
-            self.fs.write_file(Ino(ino), fh, pos, a(1) as *const u8, count, cx).map(|n| (n, pos))
+            let w = if flags & 0o40000 != 0 { self.fs.write_file_odirect(Ino(ino), fh, pos, a(1) as *const u8, count, cx) } else { self.fs.write_file(Ino(ino), fh, pos, a(1) as *const u8, count, cx) };
+            w.map(|n| (n, pos))
         };
         self.drop_inode(ino);
         match r {

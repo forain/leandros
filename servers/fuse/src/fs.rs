@@ -1074,7 +1074,19 @@ impl FileOps for FuseFs {
         if let Some(r) = self.cached_read_x(ino, fh, off, dst, len.min(1 << 20), cx, true) { return r; }
         self.read_direct(ino, fh, off, dst, len, cx, true)
     }
-    fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
+    fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> { self.write_file_x(ino, fh, off, src, len, cx, false) }
+    /// O_DIRECT (Linux `fuse_direct_IO`): what is dirty goes to the daemon first, then the read comes from it, neither using nor filling the page cache.
+    fn read_file_odirect(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
+        self.known(ino)?;
+        self.flush_inode(ino, None)?;
+        self.read_direct(ino, fh, off, dst, len.min(1 << 20), cx, false)
+    }
+    fn write_file_odirect(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> { self.write_file_x(ino, fh, off, src, len, cx, true) }
+}
+
+impl FuseFs {
+    /// `write_file`; `direct` (O_DIRECT): the write goes to the daemon past the page cache, which drops the range.
+    fn write_file_x(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx, direct: bool) -> R<usize> {
         self.known(ino)?;
         // Extending writers serialise like i_rwsem (size read + write are one step), with each other and with a truncate;
         // so does every writer of a writeback-cache file, whose size the kernel keeps.
@@ -1084,7 +1096,7 @@ impl FileOps for FuseFs {
             size = self.cur_size(ino)?;
             Some(g)
         } else { None };
-        self.write_at(ino, fh, off, src, len, cx, size)
+        self.write_at(ino, fh, off, src, len, cx, size, direct)
     }
 }
 
@@ -1142,8 +1154,8 @@ impl FuseFs {
     }
     /// Write at `off` of a file `size` bytes long: through the page cache when the handle allows it,
     /// else straight to the daemon (DIRECT_IO; the cached range is dropped).
-    fn write_at(&self, ino: Ino, fh: Fh, mut off: u64, src: *const u8, len: usize, cx: &Cx, size: u64) -> R<usize> {
-        if let Some(r) = self.cached_write(ino, fh, off, src, len, cx, size) { return r; }
+    fn write_at(&self, ino: Ino, fh: Fh, mut off: u64, src: *const u8, len: usize, cx: &Cx, size: u64, direct: bool) -> R<usize> {
+        if !direct { if let Some(r) = self.cached_write(ino, fh, off, src, len, cx, size) { return r; } }
         self.flush_first(ino)?;
         let cr = Self::cr(cx);
         let start = off;

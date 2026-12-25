@@ -8,6 +8,8 @@ use leandros_libc::syscall::syscall3;
 #[cfg(target_arch = "x86_64")] mod nr4 { pub const GETPID: usize = 39; pub const PWRITE64: usize = 18; pub const FSYNC: usize = 74; pub const FALLOCATE: usize = 285; pub const FSTAT: usize = 5; pub const PREAD64: usize = 17; }
 #[cfg(target_arch = "aarch64")] mod nr4 { pub const GETPID: usize = 172; pub const PWRITE64: usize = 68; pub const FSYNC: usize = 82; pub const FALLOCATE: usize = 47; pub const FSTAT: usize = 80; pub const PREAD64: usize = 67; }
 
+#[cfg(target_arch = "x86_64")] const ODIRECT4: i32 = 0o40000;
+#[cfg(target_arch = "aarch64")] const ODIRECT4: i32 = 0o200000;
 const MA: &[u8] = b"/tmp/fusemnt4a";
 const MB: &[u8] = b"/tmp/fusemnt4b";
 const SZ: u64 = 65536;
@@ -613,6 +615,21 @@ pub unsafe fn phase4() {
     verdict(b"fuse4_direct_io_bypasses_cache", st4(MA, b"reads=") - d0 == 3);
     close(f);
 
+    // O_DIRECT on a cached file (no FOPEN_DIRECT_IO): its reads reach the daemon although the pages are cached, and neither
+    // fill nor use the cache; its write drops the cached pages of the range, so a plain read asks the daemon again.
+    #[repr(align(4096))] struct Al([u8; 4096]);
+    static mut AL: Al = Al([0; 4096]);
+    let al = &mut *(&raw mut AL);
+    let (c, d) = (open_in(MA, b"keep", O_RDONLY), open_in(MA, b"keep", O_RDONLY | ODIRECT4));
+    let _ = rd_at(c, 0, &mut buf); // cached
+    let r0 = st4(MA, b"reads=");
+    let (a, b) = (rd_at(d, 0, &mut al.0), rd_at(d, 0, &mut al.0));
+    let got = pat_ok(&al.0, 0, 0);
+    let r1 = st4(MA, b"reads=");
+    let _ = rd_at(c, 0, &mut buf);
+    verdict(b"fuse4_odirect_read_bypasses_cache", c >= 0 && d >= 0 && a == 4096 && b == 4096 && got && r1 - r0 == 2 && st4(MA, b"reads=") == r1);
+    close(c); close(d);
+
     // write-through: the WRITE reaches the daemon at once, plain (no FUSE_WRITE_CACHE), and the cache stays coherent.
     let f = open_in(MA, b"wb", O_RDWR);
     let w0 = st4(MA, b"writes=");
@@ -621,6 +638,20 @@ pub unsafe fn phase4() {
     let rn = rd_at(f, 0, &mut rb[..11]);
     verdict(b"fuse4_write_through_immediate", ok && st4(MA, b"writes=") - w0 == 1 && st4(MA, b"wcache=") == 0 && rn == 11 && &rb[..11] == b"hello world");
     close(f);
+    // The same for a write: the cached pages of the range go.
+    #[repr(align(4096))] struct Al2([u8; 4096]);
+    static mut AL2: Al2 = Al2([0; 4096]);
+    let al = &mut *(&raw mut AL2);
+    let (c, d) = (open_in(MA, b"wb", O_RDWR), open_in(MA, b"wb", O_RDWR | ODIRECT4));
+    let _ = rd_at(c, 0, &mut buf[..11]); // cached (the file holds "hello world")
+    al.0 = [b'z'; 4096];
+    let (w0, r0) = (st4(MA, b"writes="), st4(MA, b"reads="));
+    let n = syscall4(nr4::PWRITE64, d as usize, al.0.as_ptr() as usize, 4096, 0);
+    let (w1, r1) = (st4(MA, b"writes="), st4(MA, b"reads="));
+    let m = rd_at(c, 0, &mut buf);
+    let fresh = m == 4096 && buf.iter().all(|&x| x == b'z');
+    verdict(b"fuse4_odirect_write_drops_cache", c >= 0 && d >= 0 && n == 4096 && w1 - w0 == 1 && r1 == r0 && fresh && st4(MA, b"reads=") > r1);
+    close(c); close(d);
 
     // notify STORE fills the cache: the next read is served without a READ, with the stored bytes.
     let ok = ctl4(MA, b"S 3 8192 4096");
