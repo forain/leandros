@@ -13616,7 +13616,7 @@ fn proc_fdinfo_file(path: &[u8], me: u32) -> Option<(u32, usize)> {
     let rest = path.strip_prefix(b"/proc/")?;
     let slash = rest.iter().rposition(|&c| c == b'/')?;
     let (who, digits) = (rest[..slash].strip_suffix(b"/fdinfo")?, &rest[slash + 1..]);
-    if digits.is_empty() || digits.len() > 7 || !digits.iter().all(|d| d.is_ascii_digit()) { return None; }
+    if digits.is_empty() || digits.len() > 7 || (digits.len() > 1 && digits[0] == b'0') || !digits.iter().all(|d| d.is_ascii_digit()) { return None; }
     let n = digits.iter().fold(0usize, |a, &d| a * 10 + (d - b'0') as usize);
     let pid = if who == b"self" || who == b"thread-self" { me } else { proc_parse_num(who).or_else(|| proc_thread_num(who, me))? };
     Some((pid, n))
