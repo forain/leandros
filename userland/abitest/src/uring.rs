@@ -10,19 +10,21 @@ use core::sync::atomic::{AtomicU32, Ordering};
 extern "C" {
     fn signal(sig: i32, f: usize) -> usize;
     fn alarm(s: u32) -> u32;
+    fn usleep(us: u32) -> i32;
 }
 
 const SETUP: i64 = 425;
 const ENTER: i64 = 426;
 const REGISTER: i64 = 427;
 #[cfg(target_arch = "x86_64")]
-mod n { pub const EVENTFD2: i64 = 290; pub const SOCKETPAIR: i64 = 53; pub const EXIT_THREAD: i64 = 60; }
+mod n { pub const EVENTFD2: i64 = 290; pub const SOCKETPAIR: i64 = 53; pub const EXIT_THREAD: i64 = 60; pub const SETUID: i64 = 105; pub const PRLIMIT64: i64 = 302; }
 #[cfg(target_arch = "aarch64")]
-mod n { pub const EVENTFD2: i64 = 19; pub const SOCKETPAIR: i64 = 199; pub const EXIT_THREAD: i64 = 93; }
+mod n { pub const EVENTFD2: i64 = 19; pub const SOCKETPAIR: i64 = 199; pub const EXIT_THREAD: i64 = 93; pub const SETUID: i64 = 146; pub const PRLIMIT64: i64 = 261; }
 
 const ENOENT: i64 = -2;
 const EINTR: i64 = -4;
 const EAGAIN: i64 = -11;
+const ENOMEM: i64 = -12;
 const EBUSY: i64 = -16;
 const EPIPE: i64 = -32;
 const ENOSYS: i64 = -38;
@@ -60,6 +62,11 @@ impl Ring {
         let sqes = raw_syscall(nr::MMAP, [0, p[0] as i64 * 64, 3, 1, fd, 0x1000_0000]);
         if at < 0 || sqes < 0 { return Err(at.min(sqes)); }
         Ok(Ring { fd, p, at: at as usize, sqes: sqes as *mut Sqe })
+    }
+    unsafe fn unmap(&self) {
+        let len = (self.p[25] + self.p[1] * 16).max(self.p[16] + self.p[0] * 4) as i64;
+        sc(super::aio::n::MUNMAP, self.at as i64, len, 0, 0, 0);
+        sc(super::aio::n::MUNMAP, self.sqes as i64, self.p[0] as i64 * 64, 0, 0, 0);
     }
     unsafe fn word(&self, off: u32) -> &AtomicU32 { &*((self.at + off as usize) as *const AtomicU32) }
     unsafe fn push(&self, e: Sqe) {
@@ -308,7 +315,91 @@ unsafe fn ends(name: &[u8], leave: unsafe fn(), want: i64) {
     }
     let mut st = 0;
     waitpid(p, &mut st, 0);
-    check(name, st as i64, want);
+    check(name, (st & !0x80) as i64, want); // without the core dump flag
+}
+
+/// The calling thread ends by a seccomp filter (SECCOMP_RET_KILL_THREAD).
+unsafe fn filtered() {
+    // Load the number; the one of sysinfo: kill; else allow.
+    let code = [[0x20u32, 0], [0x15 | 1 << 24, nr::SYSINFO as u32], [0x06, 0], [0x06, 0x7fff_0000]];
+    let prog = [code.len() as u64, code.as_ptr() as u64];
+    sc(nr::PRCTL, 38, 1, 0, 0, 0);
+    if sc(nr::PRCTL, 22, 2, prog.as_ptr() as i64, 0, 0) != 0 { _exit(98); }
+    sc(nr::SYSINFO, 0, 0, 0, 0, 0);
+}
+
+/// Rings closed while the thread that waits for their descriptors has a request in hand: none stays with it, so it ends.
+unsafe fn closed_rings() {
+    let mut p = [0i32; 2];
+    sc(nr::PIPE2, p.as_mut_ptr() as i64, 0o4000, 0, 0, 0);
+    let (rd, wr) = (p[0] as i64, p[1] as i64);
+    let mut b = [0u8; 8];
+    let bp = core::ptr::addr_of_mut!(b) as *mut u8;
+    let mut made = 0;
+    for _ in 0..300 {
+        let Ok(r) = Ring::new(4, 0, 0) else { break };
+        r.submit(sqe(READ, rd, bp, 1, 0, 1));
+        sc(nr::WRITE, wr, bp as i64, 1, 0, 0);
+        sc(nr::READ, rd, bp as i64, 1, 0, 0);
+        sc(nr::CLOSE, r.fd, 0, 0, 0, 0);
+        r.unmap();
+        made += 1;
+    }
+    check(b"rings closed with a request that waits\0", made, 300);
+    // They end after 5 s without work.
+    for _ in 0..200 { if super::aio::threads() == 1 { break; } usleep(100_000); }
+    check(b"idle threads end\0", super::aio::threads(), 1);
+    for f in [rd, wr] { sc(nr::CLOSE, f, 0, 0, 0, 0); }
+}
+
+/// The memory of requests that wait has a limit, and comes back.
+unsafe fn many() {
+    let Ok(r) = Ring::new(8192, 0, 0) else { check(b"a large ring\0", 0, 1); return };
+    let mut p = [0i32; 2];
+    sc(nr::PIPE2, p.as_mut_ptr() as i64, 0, 0, 0, 0);
+    let mut b = [0u8; 8];
+    let bp = core::ptr::addr_of_mut!(b) as *mut u8;
+    let v = [[bp as u64, 1]; 1024];
+    let rd = p[0] as i64;
+    for i in 0..8192 { r.push(sqe(READV, rd, v.as_ptr() as *const u8, 1024, 0, i)); }
+    check(b"8192 READV of 1024 buffers: taken\0", r.enter(8192, 0, 0), 8192);
+    let (mut refused, mut other) = (0, 0);
+    while let Some((_, res)) = r.pop() { if res == ENOMEM { refused += 1; } else { other += 1; } }
+    check(b"8192 READV of 1024 buffers: at most 64 MiB wait\0", (4096..8192).contains(&refused) as i64, 1);
+    check(b"8192 READV of 1024 buffers: no other result\0", other, 0);
+    sc(nr::CLOSE, r.fd, 0, 0, 0, 0);
+    r.unmap();
+    let Ok(r) = Ring::new(4, 0, 0) else { check(b"a ring after it\0", 0, 1); return };
+    r.submit(sqe(READV, rd, v.as_ptr() as *const u8, 1024, 0, 1));
+    check(b"ring closed: there is room again\0", r.wait(1, 50), ETIME);
+    sc(nr::WRITE, p[1] as i64, bp as i64, 3, 0, 0);
+    check(b"ring closed: READV completes\0", r.result(1), 3);
+    for f in [rd, p[1] as i64, r.fd] { sc(nr::CLOSE, f, 0, 0, 0, 0); }
+    r.unmap();
+}
+
+/// A user that may have no more threads: a transfer of a file is done in the call, a request that has to wait ends.
+unsafe fn no_threads() {
+    let p = fork();
+    if p == 0 {
+        signal(14, 0);
+        alarm(20);
+        let one = [1u64, 1];
+        let mut fds = [0i32; 2];
+        sc(nr::PIPE2, fds.as_mut_ptr() as i64, 0, 0, 0, 0);
+        let path = b"/tmp/abitest-uring2\0";
+        let fd = sc(nr::OPENAT, AT_FDCWD, path.as_ptr() as i64, 0o1102, 0o600, 0);
+        sc(nr::UNLINKAT, AT_FDCWD, path.as_ptr() as i64, 0, 0, 0);
+        if sc(n::PRLIMIT64, 0, 6, one.as_ptr() as i64, 0, 0) != 0 || sc(n::SETUID, 4321, 0, 0, 0, 0) != 0 { _exit(99); }
+        let Ok(r) = Ring::new(4, 0, 0) else { _exit(98) };
+        let mut b = [0u8; 8];
+        let w = r.one(sqe(WRITE, fd, b"abc".as_ptr(), 3, 0, 1));
+        let e = r.one(sqe(READ, fds[0] as i64, b.as_mut_ptr(), 8, 0, 2));
+        _exit((w == 3) as i32 | ((e == EAGAIN) as i32) << 1 | ((super::aio::threads() == 1) as i32) << 2);
+    }
+    let mut st = 0;
+    waitpid(p, &mut st, 0);
+    check(b"no thread to be had: WRITE done, READ of a pipe EAGAIN\0", st as i64, 7 << 8);
 }
 
 pub unsafe fn on() {
@@ -320,6 +411,11 @@ pub unsafe fn on() {
     queues();
     ends(b"exit_group with a request that waits\0", || { sc(nr::EXIT, 7, 0, 0, 0, 0); }, 7 << 8);
     ends(b"exit of the last thread with a request that waits\0", || { sc(n::EXIT_THREAD, 7, 0, 0, 0, 0); }, 7 << 8);
+    ends(b"seccomp kills the last thread with a request that waits\0", filtered, 31);
+    no_threads();
+    many();
+    closed_rings();
+    files(&r);
     ends(b"execve with a request that waits\0", || {
         let a = [b"abitest\0".as_ptr(), b"aionr\0".as_ptr(), core::ptr::null()];
         let env = [core::ptr::null::<u8>()];
