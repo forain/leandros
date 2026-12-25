@@ -21,6 +21,7 @@ use spin::Mutex;
 
 mod cpflags;
 mod evictflag;
+mod jhomes;
 mod vol;
 mod vermap;
 mod lxchain;
@@ -702,6 +703,8 @@ struct BlockCache {
     unsealed: USet,
     /// Blocks written in place that the next roll-forward record must not outrun.
     evicted: evictflag::EvictFlag,
+    /// What a checkpoint journal holds an image of.
+    jh: jhomes::JHomes,
     /// The emergency seal for the last record (see `durable::ESeal`); `f2fs.eseal=0` turns it off.
     eseal: durable::ESeal,
     eseal_on: bool,
@@ -874,6 +877,7 @@ impl BlockCache {
             npinned: 0,
             unsealed: USet::new(unsealed),
             evicted: evictflag::EvictFlag::new(),
+            jh: jhomes::JHomes::new(["f2fs.diozc", "f2fs.jguard"].iter().any(|k| drivers::nvidia_probe::cmdline_opt(k).is_some_and(|v| v != 0))),
             eseal: durable::ESeal::new(eseal),
             eseal_on: drivers::nvidia_probe::cmdline_opt("f2fs.eseal").map_or(true, |v| v != 0),
             spare: None,
@@ -1446,6 +1450,7 @@ impl BlockCache {
         }
         // A later roll-forward record must not outrun this write.
         self.evicted.note();
+        self.jh.written(blk);
         self.set_flags(i, false, false);
         self.hash_remove(i);
         self.meta[i].blk_no = NULL_BLK;
@@ -5277,7 +5282,7 @@ fn flush_checkpoint(ms: &mut MountState) -> bool {
     // the periodic tick): the volume is already committed, and on the PC's
     // stick the checkpoint block alone is a ~0.5 s write (lane fsio).
     if ms.dirty_writes == 0 && cp_pos(ms) == ms.last_cp_pos
-        && ms.cache.ndirty == 0 && !ms.cache.evicted.due() { return true; }
+        && ms.cache.ndirty == 0 && !durable::owes_cp(ms) { return true; }
     let ok = write_checkpoint(ms, false);
     if ok { CP_COUNT.fetch_add(1, atomic::Ordering::Relaxed); }
     ok
@@ -5861,7 +5866,7 @@ fn checkpoint_mutex_held(s: &CpSeq, port: u32, need: Option<u64>, why: CpWhy, ou
         if ms.read_only { return if io_err(ms.dev) { Err(()) } else { Ok(()) }; }
         if io_err(ms.dev) { return Err(()); }
         let seq = cp_seq_begin(port);
-        if ms.dirty_writes == 0 && cp_pos(ms) == ms.last_cp_pos && ms.cache.ndirty == 0 && !ms.cache.evicted.due() {
+        if ms.dirty_writes == 0 && cp_pos(ms) == ms.last_cp_pos && ms.cache.ndirty == 0 && !durable::owes_cp(ms) {
             // Nothing new since the last checkpoint: committed already.
             cp_seq_done(port, seq);
             return Ok(());
@@ -10036,6 +10041,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         (*p).dur.lx = lx_state;
         uninit.assume_init()
     };
+    state.cache.jh.mounted(&jhomes, sb.main_blkaddr);
     durable::crash_arm(dev_idx, mount_point);
     // Nobody else knows the state yet, so all this runs without the lock: it takes as long as the volume has nodes.
     {

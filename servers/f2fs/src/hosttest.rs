@@ -167,6 +167,11 @@ fn links(f: &F2fsFs, i: Ino) -> u32 { f.getattr(i).unwrap().nlink }
 #[test]
 fn on_the_host() {
     kernel_like();
+    if std::env::var_os("DIOZC_ONLY").is_some() {
+        drivers::nvidia_probe::set_cmdline("f2fs.jguard=1");
+        for evict in [false, true] { journal_keeps_later_fsync(evict); }
+        return;
+    }
     rename_exchange();
     for opts in ["", "lxcp"] {
         full_volume(opts);
@@ -187,6 +192,42 @@ fn on_the_host() {
     inline_sizes();
     for reserve in [false, true] { linux_room(reserve); }
     lxcptest::run();
+    drivers::nvidia_probe::set_cmdline("f2fs.jguard=1");
+    for evict in [false, true] { journal_keeps_later_fsync(evict); }
+}
+
+/// A data block that a checkpoint wrote through its journal (it was bound by a record then), changed and fsynced again after
+/// that checkpoint: a crash must not bring the journal's image back. `evict`: the cache wrote it in place before the fsync.
+fn journal_keeps_later_fsync(evict: bool) {
+    let tmp = Tmp::new();
+    let (disk, f, port) = mount_image(tmp.mkfs());
+    let i = mk(&f, f.root(), "db", false);
+    f.sync_fs(true).unwrap();
+    let (h, _) = f.open(i, 2, &cx()).unwrap();
+    let put = |b: u8| assert_eq!(f.write_through(i, 0, &[b; 4096]), Ok(4096));
+    let blk = || crate::run_mutating(port, |ms| crate::inode_logical_to_phys(ms, i.0 as u32, 0)).unwrap() as u64;
+    let listed = || { let b = blk(); lock_vol(port).unwrap().cache.jh.has(b) };
+    put(b'A');
+    f.fsync(i, h, false).unwrap();
+    assert!(!listed());
+    put(b'B');
+    f.sync_fs(true).unwrap();
+    assert!(listed(), "the checkpoint did not journal the block");
+    put(b'C');
+    if evict {
+        let b = blk();
+        let mut g = lock_vol(port).unwrap();
+        let (c, dev) = { let ms = &mut *g; (&mut ms.cache, ms.dev) };
+        let s = c.find(b).unwrap();
+        assert!(c.meta[s].dirty && c.write_victim(dev, s, "test") == s);
+        c.lru_unlink(s);
+        c.lru_push_back(s);
+        assert!(c.jh.stale());
+    }
+    f.fsync(i, h, false).unwrap();
+    assert!(!listed(), "the fsync left the journal in force");
+    let r = after_crash(&disk.image(), |f| read_all(f, lk(f, f.root(), "db").unwrap())[0] as i32);
+    assert_eq!(r as u8 as char, 'C', "fsynced data went back to an older state");
 }
 
 /// `user_block_count` of the newest finished checkpoint.
