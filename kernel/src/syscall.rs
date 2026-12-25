@@ -13177,7 +13177,7 @@ fn do_mount(
         mount_places(bind, || {
             let mut v = Vec::new();
             covered_place(&mut v, &mount_target_kpath(target_m)?);
-            if flags & 4096 != 0 { if let Ok(s) = mount_target_kpath(source_m) { v.push(s.bytes().to_vec()); } } // bounded: PATH_MAX
+            if flags & (4096 | 8192) != 0 { if let Ok(s) = mount_target_kpath(source_m) { v.push(s.bytes().to_vec()); } } // bounded: PATH_MAX
             Ok(v)
         })
     };
@@ -13500,6 +13500,12 @@ fn builtin_tmpfs_at(mp: &[u8]) -> bool {
     BUILTIN_TMPFS.get().map_or(false, |v| v.iter().any(|&(m, sb)| m == mp && vfs::alias::tmpfs_sb_at(mp).map_or(false, |x| x.0 == sb)))
 }
 
+/// The same in a mount namespace with a tree: is the mount at exactly `mp` one that was there at boot?
+fn builtin_tmpfs_in(mns: sched::ns::NsId, mp: &[u8]) -> bool {
+    let Some((sb, root, fs)) = vfs::mnt::shown_by(mns, mp) else { return false };
+    if sb == 0 { fs == "tmpfs" && root == mp } else { BUILTIN_TMPFS.get().map_or(false, |v| v.iter().any(|&(m, s)| m == mp && s == sb)) }
+}
+
 /// Put a memfs instance on each built-in tmpfs tree `tmpfs.builtin=` names, before any program runs. A tree whose instance
 /// cannot be made stays on the VFS pool. Returns the trees that were replaced.
 pub(crate) fn mount_builtin_tmpfs() -> usize {
@@ -13550,15 +13556,20 @@ pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
 
 }
 
+/// `fuseblk`: the source is a block device, and the mount claims it (Linux `get_tree_bdev`).
+#[cfg(feature = "drv-fuse-fs")]
+fn fuse_blk_dev(c: &MountCall<'_>) -> Result<(usize, BlkClaim), isize> {
+    fn any_dev(_: usize) -> bool { true }
+    let (d, _, _, claim) = blk_mount_args(c, any_dev)?;
+    if crate::f2fsfs::dev_mounted(d) || crate::f2fsfs::dev_detached(d) || crate::fstype::dev_mounted(d) { return Err(-16); } // EBUSY
+    Ok((d, claim))
+}
+
 #[cfg(feature = "drv-fuse-fs")]
 pub(crate) fn mount_fuse(c: &MountCall<'_>) -> isize {
-    fn any_dev(_: usize) -> bool { true }
-    // `fuseblk`: the source is a block device, and the mount claims it (Linux `get_tree_bdev`).
     let mut _claim = None;
     let dev = if c.fstype == "fuseblk" || c.fstype.starts_with("fuseblk.") {
-        let d = match blk_mount_args(c, any_dev) { Ok((d, _, _, c)) => { _claim = Some(c); d } Err(e) => return e };
-        if crate::f2fsfs::dev_mounted(d) || crate::f2fsfs::dev_detached(d) || crate::fstype::dev_mounted(d) { return -16; } // EBUSY
-        Some(d)
+        match fuse_blk_dev(c) { Ok((d, c)) => { _claim = Some(c); Some(d) } Err(e) => return e }
     } else { None };
     sys_mount_fuse(c.source, c.target.bytes(), c.fstype, c.flags, c.data, c.ex, dev, vfs::mnt::is_sb_path(c.target.bytes()))
 }
@@ -14523,6 +14534,19 @@ fn mnt_may_mount(mns: sched::ns::NsId) -> bool {
     match vfs::mnt::owner_of(mns) { Some(o) => sched::caps::ns_capable_in(o, 21), None => false }
 }
 
+/// `vfs.mnttree=1`: is `mns` a namespace with a tree that belongs to the machine's administrator, and the caller that one?
+fn host_tree(mns: sched::ns::NsId) -> bool {
+    mns != 0 && sched::ns::first_mntns() != 0 && vfs::mnt::owner_of(mns) == Some(0) && sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN)
+}
+
+/// For the `vfs::mnt::END_APART` hook: superblocks of a namespace that ended. Those of volumes, whose end waits for the disk, are given back in a
+/// thread, for the caller may be whoever waits for a child. Err: no thread, all are the caller's still.
+pub(crate) fn end_volumes_apart(sbs: Vec<vfs::mnt::SbId>) -> Result<(), Vec<vfs::mnt::SbId>> {
+    let Some(apart) = crate::fstype::Apart::new() else { return Err(sbs) };
+    apart.run(move || for sb in sbs { vfs::mnt::sb_put(sb); });
+    Ok(())
+}
+
 // ── New mount API: open_tree / move_mount / mount_setattr (lane opentree) ───
 
 /// What an open_tree/move_mount/mount_setattr operand names: a path in the
@@ -15207,10 +15231,17 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
         }
         return ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
     }
-    if flags & (MS_REMOUNT | MS_MOVE) != 0 || (flags & MS_PROPAGATION != 0 && flags & MS_BIND == 0) { return -22; }
+    let moves = flags & (MS_REMOUNT | MS_MOVE | MS_BIND) == MS_MOVE && sched::ns::first_mntns() != 0;
+    if (flags & (MS_REMOUNT | MS_MOVE) != 0 && !moves) || (flags & MS_PROPAGATION != 0 && flags & MS_BIND == 0) { return -22; }
     let target = match mount_target_kpath(target_m) { Ok(p) => p, Err(e) => return e };
     let tns = target.ns_bytes().to_vec();
     let tdir = match kpath_is_dir(&target) { Ok(d) => d, Err(e) => return e };
+    if moves {
+        let src = match mount_target_kpath(source_m) { Ok(p) => p, Err(e) => return e };
+        match kpath_is_dir(&src) { Ok(d) if d == tdir => {} Ok(_) => return -20, Err(e) => return e } // ENOTDIR both ways, as for a bind
+        if vfs::mnt::moves::moved_on(vfs::file_id) { return vfs::mnt::moves::VFS_EMOVED as isize; }
+        return match vfs::mnt::move_mnt(mns, src.ns_bytes(), &tns) { Ok(()) => 0, Err(e) => e as isize };
+    }
     if flags & MS_BIND != 0 {
         let mut src_opt = None;
         let nsb = match nsfd_bind_source(source_m) {
@@ -15261,6 +15292,11 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
         return mount_fuse_ns(mns, &tns, source_m, name, flags, data_m, ex, mflags0);
     }
     match &fstype[..] {
+        // As in `mount_tmpfs`: a line of /etc/fstab for /tmp gives the tree there its flags, its contents stay. (Not in a container.)
+        b"tmpfs" if mns == sched::ns::first_mntns() && builtin_tmpfs_in(mns, &tns) => {
+            const RO: u8 = vfs::mnt::MNT_RDONLY;
+            return ns_setattr(mns, Ok(&tns[..]), mflags0 & !RO, !mflags0 | RO, 0, false);
+        }
         b"tmpfs" => {}
         b"proc" | b"sysfs" => {
             let fs: &'static str = if &fstype[..] == b"proc" { "proc" } else { "sysfs" };
@@ -15715,13 +15751,23 @@ fn fuse_sb_destroy(root: &[u8]) {
 /// holds the instance and each copy of the namespace's tree its reference, as for tmpfs.
 #[cfg(any(feature = "drv-fuse-fs", feature = "mod-fuse-fs"))]
 fn mount_fuse_ns(mns: sched::ns::NsId, tns: &[u8], source_m: MStr, fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra, mflags: u8) -> isize {
-    if fstype.starts_with("fuseblk") { return -22; } // its device is claimed in the initial namespace only
+    let disk = fstype == "fuseblk" || fstype.starts_with("fuseblk.");
+    if disk && !host_tree(mns) { return -22; } // the device is claimed for the administrator of the machine only
     let source = if source_m.is_null() { Vec::new() } else { match source_m.short() { Ok(v) => v, Err(e) => return e } };
     let Ok(source) = core::str::from_utf8(&source) else { return -22 };
     if !crate::fsdetach::start_reaper() { return -12; } // the end of the mount needs it
     let (sb, root) = match vfs::mnt::sb_create("fuse", Some(fuse_sb_destroy)) { Ok(x) => x, Err(e) => return e as isize };
     #[cfg(feature = "drv-fuse-fs")]
-    let r = sys_mount_fuse(source, &root, fstype, flags, data_m, ex, None, true);
+    let mut _claim = None; // until the mount is in the table
+    #[cfg(feature = "drv-fuse-fs")]
+    let r = (|| {
+        let Some(at) = core::str::from_utf8(&root).ok().filter(|_| disk) else { return sys_mount_fuse(source, &root, fstype, flags, data_m, ex, None, true) };
+        let d = match fuse_blk_dev(&MountCall { source, target: &KPath::raw(&root), target_str: at, fstype, flags, data: data_m, ex }) {
+            Ok((d, c)) => { _claim = Some(c); d }
+            Err(e) => return e,
+        };
+        sys_mount_fuse(source, &root, fstype, flags, data_m, ex, Some(d), true)
+    })();
     // The module's mount: as in the initial namespace, on the hidden root.
     #[cfg(not(feature = "drv-fuse-fs"))]
     let r = match core::str::from_utf8(&root) {
@@ -15729,6 +15775,7 @@ fn mount_fuse_ns(mns: sched::ns::NsId, tns: &[u8], source_m: MStr, fstype: &str,
         Err(_) => -22,
     };
     if r != 0 { vfs::mnt::sb_put(sb); return r; }
+    if disk { if let Some(e) = core::str::from_utf8(&root).ok().and_then(vfs::top_mount_at) { vfs::mnt::sb_set_dev(sb, e.dev); } }
     crate::fstype::start_remote_flusher();
     let fst: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(fstype).into_boxed_str());
     let dev: &[u8] = if source.is_empty() { b"none" } else { source.as_bytes() };

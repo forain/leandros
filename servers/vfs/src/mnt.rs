@@ -1287,8 +1287,24 @@ pub fn release(ns: NsId) {
         if let Some(t) = g.get(&ns) { note_gone(t.mnts.iter().map(|m| gone_of(&t.mnts, m)).collect()); }
         g.remove(&ns)
     };
-    if let Some(t) = t { for m in t.mnts.iter() { sb_put(m.sb); } }
+    if let Some(t) = t {
+        let mut apart: Vec<SbId> = Vec::new();
+        for m in t.mnts.iter() {
+            if sched::ns::first_mntns() != 0 && sb_on_volume(m.sb) && push(&mut apart, m.sb).is_ok() { continue; }
+            sb_put(m.sb);
+        }
+        if !apart.is_empty() {
+            let r = match END_APART.get() { Some(f) => f(apart), None => Err(apart) };
+            if let Err(v) = r { for sb in v { sb_put(sb); } }
+        }
+    }
     orphan_mark_dirty();
+}
+/// Gives back superblocks of volumes in a thread of its own; Err when there is none. Set by the kernel.
+pub static END_APART: spin::Once<fn(Vec<SbId>) -> Result<(), Vec<SbId>>> = spin::Once::new();
+/// Is the superblock the one of a disk or of a server's file system, whose end may take long?
+fn sb_on_volume(id: SbId) -> bool {
+    id != 0 && SB.lock().iter().any(|e| e.id == id && !matches!(e.kind, "tmpfs" | "devpts" | "mqueue" | "cgroup2" | "nsfs" | "overlay" | "fuse"))
 }
 
 /// Free the trees of namespaces that died under the scheduler lock, then
@@ -1579,6 +1595,13 @@ pub fn sb_set_dev(id: SbId, dev: u64) {
 pub fn sb_root_at(ns: NsId, target: &[u8]) -> Option<Vec<u8>> {
     let sb = { let g = NS.lock(); let t = &g.get(&ns)?.mnts; match walk_idx(t, target)? { (i, off) if off == target.len() => t[i].sb, _ => return None } };
     sb_root(sb)
+}
+/// What the mount at exactly `target` shows: its superblock (0: none), its backing root and its type.
+pub fn shown_by(ns: NsId, target: &[u8]) -> Option<(SbId, Vec<u8>, &'static str)> {
+    let g = NS.lock();
+    let t = &g.get(&ns)?.mnts;
+    let (i, off) = walk_idx(t, target)?;
+    (off == target.len() || target == b"/").then(|| (t[i].sb, t[i].root.to_vec(), t[i].fstype))
 }
 /// Number of live superblock instances (baseline checks).
 pub fn sb_count() -> usize { SB.lock().len() }
