@@ -984,7 +984,17 @@ pub mod sderase {
         if e.max_sectors() == 0 { None } else { Some(e) }
     }
 
+    /// Cards that say they have DISCARD and do not do it right: all SD cards of SanDisk (Linux drivers/mmc/core/quirks.h,
+    /// `MMC_QUIRK_BROKEN_SD_DISCARD`: manufacturer 3, OEM id "SD"). `cid`: the 128-bit register, manufacturer in the top byte.
+    pub fn discard_broken(cid: u128) -> bool { cid >> 104 == 0x03_5344 }
+
     impl Erase {
+        /// The same card with ERASE instead of DISCARD, as Linux does it for [`discard_broken`]. None: it is too slow for that.
+        pub fn without_discard(self) -> Option<Erase> {
+            let e = Erase { arg: 0, ..self };
+            if e.max_sectors() == 0 { None } else { Some(e) }
+        }
+
         /// Sectors one command may name, wherever they are: the card must be done with them within [`LIMIT_MS`]. 0: it is too slow for any.
         pub fn max_sectors(&self) -> u32 {
             let mut n = MAX_SECTORS;
