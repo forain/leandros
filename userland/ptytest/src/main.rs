@@ -1121,6 +1121,61 @@ unsafe fn test_master_eio() -> bool {
     report(b"master_eof_is_eio", before && opened && after)
 }
 
+// ── 13b. a closed peer polls as a hangup, not as readable ───────────────────
+//
+// Linux reports EPOLLHUP alone for a terminal whose other side is closed (and
+// EPOLLIN only while input waits); a consumer that reads on EPOLLIN would
+// otherwise see a readability that the read refuses with EIO. Both directions.
+
+unsafe fn poll_mask(fd: c_int) -> u32 {
+    let ep = epoll_create1(0);
+    if ep < 0 { return u32::MAX; }
+    let mut ev = epoll_event { events: 1 | 4, data: 0 }; // EPOLLIN | EPOLLOUT
+    let mut r = u32::MAX;
+    if epoll_ctl(ep, 1, fd, &mut ev) == 0 {
+        let mut got = epoll_event { events: 0, data: 0 };
+        if epoll_wait(ep, &mut got, 1, 0) == 1 { r = got.events; }
+    }
+    close(ep);
+    r
+}
+
+unsafe fn test_closed_peer_poll() -> bool {
+    const IN: u32 = 1;
+    const HUP: u32 = 0x10;
+    // The master after its slave closed.
+    let (m, n) = match open_master(true) {
+        Some(x) => x,
+        None => return report(b"closed_peer_poll", false),
+    };
+    let mut path = [0u8; 16];
+    pts_path(n, &mut path);
+    let s = open(path.as_ptr(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    close(s);
+    let mm = poll_mask(m);
+    close(m);
+    // The slave after its master closed.
+    let (m2, n2) = match open_master(true) {
+        Some(x) => x,
+        None => return report(b"closed_peer_poll", false),
+    };
+    pts_path(n2, &mut path);
+    let s2 = open(path.as_ptr(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    close(m2);
+    let sm = if s2 >= 0 { poll_mask(s2) } else { u32::MAX };
+    close(s2);
+    let ok = s >= 0 && mm != u32::MAX && mm & HUP != 0 && mm & IN == 0
+        && sm != u32::MAX && sm & HUP != 0 && sm & IN == 0;
+    if !ok {
+        out(b"  closed_peer_poll: master ");
+        out_num(mm as usize);
+        out(b" slave ");
+        out_num(sm as usize);
+        out(b"\n");
+    }
+    report(b"closed_peer_poll", ok)
+}
+
 // ── 14. TIOCGPTPEER ──────────────────────────────────────────────────────────
 //
 // rustix (and therefore cosmic-term, which bypasses libc entirely) opens every
@@ -1362,7 +1417,7 @@ unsafe fn with_pair(name: &[u8], f: unsafe fn(c_int, usize) -> bool) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
-    const TOTAL: usize = 24;
+    const TOTAL: usize = 25;
     let mut passed = 0usize;
 
     let (m, s) = match open_pair() {
@@ -1418,6 +1473,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if with_pair(b"devtty_is_ctty", test_devtty) { passed += 1; }
     if with_pair(b"devtty_enxio_after_hangup", test_devtty_after_hangup) { passed += 1; }
     if test_master_eio() { passed += 1; }
+    if test_closed_peer_poll() { passed += 1; }
     if test_gptpeer() { passed += 1; }
     if test_devpts_instances() { passed += 1; }
     if with_pair(b"brush_on_pty", test_brush) { passed += 1; }
