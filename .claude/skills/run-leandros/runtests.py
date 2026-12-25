@@ -735,7 +735,7 @@ REGRESS2 = [
 # both moves to regress (FULL_OWN, FULL_GUEST or FULL_HOST).
 NIGHT_FIRST = [
                 *[alone(x) for x in (
-                    "aio", "cpuidlepoll", "cpuidleteo", "drm", "el2boot", "farun", "forkrestart", "fuseoom", "keysel", "memfdmemfs", "memfsall", "memlimits", "oomfail",
+                    "aio", "cpuidlepoll", "cpuidleteo", "el2boot", "farun", "forkrestart", "fuseoom", "keysel", "memfdmemfs", "memfsall", "memlimits", "oomfail",
                     "oomfloor", "oomtables", "smbus", "tasktabinj", "tmplazy", "uvc")],
                 "/bin/cgtest cpu", "/bin/exectest ptrace off", "/bin/i801test", "/bin/inotifytest force", "/bin/mmapfixrace brk",
                 "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug",
@@ -748,7 +748,7 @@ NIGHT_FIRST = [
 # Part of regress. FULL_OWN: suites that need boot options, RAM or devices of their own, each in its own VM; oldgreetd, because the
 # kernel remembers a graphical session (vttest begins some) and has another rule for input devices from then on.
 FULL_OWN = [alone(x) for x in (
-    "memcg", "oldgreetd", "oomkfail", "oomkheap", "oomklocked", "oomklog", "oomknofail", "oomkscatter", "oomkslow", "pidwrap", "sleepclocks", "socknomem", "sysfs")]
+    "drm", "memcg", "oldgreetd", "oomkfail", "oomkheap", "oomklocked", "oomklog", "oomknofail", "oomkscatter", "oomkslow", "pidwrap", "sleepclocks", "socknomem", "sysfs")]
 FULL_GUEST = [
                 "/bin/ptytest", "/usr/libexec/leandros-sysbus seat-test", SYSBUS_CHECK, COSMICAPK_CHECK, MNT_CHECK, "/bin/mountopt",
                 "/bin/mnttest nsrun", "/bin/landlocktest", "/bin/sigtest faultvma", "/bin/scmtest udpmax",
