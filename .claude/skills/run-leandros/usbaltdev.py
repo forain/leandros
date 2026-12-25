@@ -21,7 +21,8 @@ OK, CANCELLED, STALL = 0, 1, 4
 (HELLO, CONNECT, RESET, IFACE_INFO, EP_INFO, SET_CONFIG, GET_CONFIG, CONFIG_STATUS, SET_ALT, GET_ALT, ALT_STATUS, START_INTR,
  STOP_INTR, INTR_STATUS, CANCEL) = (0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15, 16, 17, 21)
 CONTROL_P, BULK_P, INTR_P = 100, 101, 103
-CAPS = 1 << 4  # ep_info has the packet sizes; no 64-bit ids, no 32-bit lengths
+IDS64 = 1 << 5  # QEMU's id of a transfer is the address of its TRB, which can be above 4 GiB: cut to 32 bits, the answer finds no transfer
+CAPS = 1 << 4 | IDS64  # ep_info has the packet sizes; no 32-bit lengths
 
 
 def descriptors():
@@ -47,11 +48,13 @@ class Conn:
         self.s, self.buf = sock, b""
         self.refused = self.lost = self.out = 0
         self.config = 1
+        self.header = "<3I"  # type, length, id; the id has 64 bits once both sides said hello and can do it
+        self.ids = self.high = 0  # transfers of QEMU, and those with an id above 32 bits
         self.select_alt(0)
         self.send(HELLO, 0, b"usbaltdev".ljust(64, b"\0") + struct.pack("<I", CAPS))
         self.connected = False
 
-    def send(self, ty, ident, data): self.s.sendall(struct.pack("<3I", ty, len(data), ident) + data)
+    def send(self, ty, ident, data): self.s.sendall(struct.pack(self.header, ty, len(data), ident) + data)
 
     def select_alt(self, alt):
         self.alt, self.seq, self.ready_at = alt, 0, time.monotonic()
@@ -113,6 +116,7 @@ class Conn:
         if ty == HELLO:
             if not self.connected:
                 self.connected = True
+                if len(b) >= 68 and struct.unpack_from("<I", b, 64)[0] & IDS64: self.header = "<2IQ"
                 self.send_info()
                 self.send(CONNECT, 0, struct.pack("<4B2H", 1, 0xFF, 0, 0, VID, PID))  # full speed
         elif ty == RESET: self.select_alt(0)
@@ -152,20 +156,24 @@ class Conn:
             d = self.s.recv(65536)
             if not d: return
             self.buf += d
-            while len(self.buf) >= 12:
-                ty, n, ident = struct.unpack("<3I", self.buf[:12])
-                if len(self.buf) < 12 + n: break
-                body, self.buf = self.buf[12:12 + n], self.buf[12 + n:]
+            while len(self.buf) >= (h := struct.calcsize(self.header)):
+                ty, n, ident = struct.unpack(self.header, self.buf[:h])
+                if len(self.buf) < h + n: break
+                body, self.buf = self.buf[h:h + n], self.buf[h + n:]
+                if ty in (CONTROL_P, BULK_P, SET_ALT): self.ids += 1; self.high += ident >> 32 != 0
                 self.handle(ty, ident, body)
 
 
+conns = []
+
+
 def serve(path):
-    """Listen on the unix socket `path`; every QEMU that connects gets a device of its own."""
+    """Listen on the unix socket `path`; every QEMU that connects gets a device of its own, listed in `conns`."""
     if os.path.exists(path): os.unlink(path)
     l = socket.socket(socket.AF_UNIX); l.bind(path); l.listen(2)
 
     def one(c):
-        try: Conn(c).run()
+        try: conns.append(Conn(c)); conns[-1].run()
         except OSError: pass  # the QEMU ended
         finally: c.close()
 
@@ -179,32 +187,39 @@ def serve(path):
 
 
 def qemu_args(path, bus, port):
-    """`port` must be one without SuperSpeed: on any other QEMU refuses a device without 64-bit ids and 32-bit lengths."""
+    """`port` must be one without SuperSpeed: on any other QEMU refuses a device without 32-bit lengths."""
     return f"-chardev socket,id=altc,path={path} -device usb-redir,bus={bus},port={port},chardev=altc,id=altdev "
 
 
-def selftest():
-    """The device alone, without QEMU: sequence, loss on a cancelled long read, refusal."""
+def selftest(ids64):
+    """The device alone, without QEMU: sequence, loss on a cancelled long read, refusal; ids of 64 or 32 bits."""
+    head, base = ("<2IQ", 0x1_3BD0_E000) if ids64 else ("<3I", 0x3BD0_E000)
     a, b = socket.socketpair()
     threading.Thread(target=lambda: Conn(b).run(), daemon=True).start()
     a.settimeout(5)
-    buf = b""
+    buf, asked = b"", {}  # asked: answer type -> id of the last request that gets one
 
     def get(want):
         nonlocal buf
         while True:
-            while len(buf) < 12 or len(buf) < 12 + struct.unpack("<I", buf[4:8])[0]: buf += a.recv(65536)
-            ty, n, i = struct.unpack("<3I", buf[:12]); body, buf = buf[12:12 + n], buf[12 + n:]
-            if ty == want: return i, body
+            f = "<3I" if want == HELLO else head
+            h = struct.calcsize(f)
+            while len(buf) < h or len(buf) < h + struct.unpack("<I", buf[4:8])[0]: buf += a.recv(65536)
+            ty, n, i = struct.unpack(f, buf[:h]); body, buf = buf[h:h + n], buf[h + n:]
+            if ty == want:
+                assert i == asked.get(ty, i), f"answer to id {i:#x}, asked with {asked[ty]:#x}"
+                return i, body
 
-    def put(ty, i, body=b""): a.sendall(struct.pack("<3I", ty, len(body), i) + body)
+    def put(ty, i, body=b""):
+        if ty in (CONTROL_P, BULK_P, SET_ALT): asked[ALT_STATUS if ty == SET_ALT else ty] = base + i
+        a.sendall(struct.pack("<3I" if ty == HELLO else head, ty, len(body), 0 if ty == HELLO else base + i) + body)
 
     def bulk(i, n): put(BULK_P, i, struct.pack("<2BHI", 0x81, 0, n, 0))
 
     def state():
         put(CONTROL_P, 99, struct.pack("<4B3H", 0x80, 1, 0xC0, 0, 0, 0, 8))
         return struct.unpack("<2BHI", get(CONTROL_P)[1][10:])
-    get(HELLO); put(HELLO, 0, bytes(68)); assert len(get(EP_INFO)[1]) == 160; assert len(get(CONNECT)[1]) == 8
+    get(HELLO); put(HELLO, 0, bytes(64) + struct.pack("<I", IDS64 if ids64 else 0)); assert len(get(EP_INFO)[1]) == 160; assert len(get(CONNECT)[1]) == 8
     put(SET_ALT, 1, b"\0\1"); assert get(ALT_STATUS)[1] == b"\0\0\1"
     bulk(2, 16); assert get(BULK_P)[1][8:] == packet(1, 0)
     bulk(3, 48); assert get(BULK_P)[1][8:] == b"".join(packet(1, k) for k in (1, 2, 3))
@@ -216,8 +231,9 @@ def selftest():
     put(BULK_P, 8, struct.pack("<2BHI", 2, 0, 5, 0) + b"hello"); assert get(BULK_P)[1] == struct.pack("<2BHI", 2, 0, 5, 0)
     put(SET_ALT, 9, b"\0\2"); get(ALT_STATUS); put(START_INTR, 0, b"\x81"); assert get(INTR_P)[1][4:] == packet(2, 0)
     assert state() == (2, 1, st[2], 5)
-    print("usbaltdev: self-test ok")
+    print(f"usbaltdev: self-test ok, ids of {64 if ids64 else 32} bits")
 
 
 if __name__ == "__main__":
-    selftest()
+    selftest(False)
+    selftest(True)
