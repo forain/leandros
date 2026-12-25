@@ -12592,16 +12592,49 @@ impl TraceeMem {
 
     /// Bytes within one page.
     pub(crate) fn read(&self, src: usize, dst: &mut [u8]) -> bool {
+        use mm::vmm::HiddenLoad;
         if dst.is_empty() { return true; }
         let n = dst.len();
-        self.each(src, |a| {
-            if !foreign_range_ok(a, src, n, false) { return MemStep::Done(false); }
+        let mut hidden = None;
+        let ok = self.each(src, |a| {
+            // Whatever the rights are: Linux reads with FOLL_FORCE.
+            if !uaccess::user_range_ok(src, n) || src == 0 || a.find(src).is_none() { return MemStep::Done(false); }
+            hidden = a.load_no_access(src, dst);
+            match &hidden {
+                None => {}
+                Some(HiddenLoad::File { cap, .. }) => { mm::vmm::file_retain(*cap); return MemStep::Done(false); }
+                Some(l) => return MemStep::Done(matches!(l, HiddenLoad::Done)),
+            }
             // A mapped device is not for reading by others (Linux: no access to VM_IO and VM_PFNMAP).
             if let Some(p) = a.virt_to_phys(src) {
                 return MemStep::Done(mm::buddy::is_ram(p, n) && a.read_user_buf(src, dst));
             }
             MemStep::plan(a.plan_user_page_fault(src, false))
-        }).unwrap_or_else(|()| unsafe { uaccess::copy_from_user(dst.as_mut_ptr(), src, n) == 0 })
+        }).unwrap_or_else(|()| unsafe { uaccess::copy_from_user(dst.as_mut_ptr(), src, n) == 0 });
+        // What is not in memory is fetched with the address space unlocked.
+        let at = src % mm::buddy::PAGE_SIZE;
+        match hidden {
+            Some(HiddenLoad::File { cap, pos, len, eof }) => {
+                let mut page = alloc::vec::Vec::new();
+                let got = if page.try_reserve_exact(mm::buddy::PAGE_SIZE).is_err() { -12 } else {
+                    page.resize(mm::buddy::PAGE_SIZE, 0u8);
+                    if len == 0 { 0 } else { mm::vmm::file_read(cap, pos, page.as_mut_ptr(), len) }
+                };
+                mm::vmm::file_release(cap);
+                if got < 0 || (got == 0 && eof) { return false; }
+                dst.copy_from_slice(&page[at..at + n]);
+                true
+            }
+            Some(HiddenLoad::Vmo { vmo, off }) => {
+                let mut frame = [0usize; 1];
+                if mm::vmm::vmo_pages(vmo, off, &mut frame).0 == 0 { return false; }
+                // SAFETY: the reference just taken holds the frame.
+                unsafe { core::ptr::copy_nonoverlapping((mm::phys_to_virt(frame[0]) as *const u8).add(at), dst.as_mut_ptr(), n); }
+                mm::pageref::unref_or_free(frame[0], 0);
+                true
+            }
+            _ => ok,
+        }
     }
 
     /// Bytes within one page, also into code (see `debug_store`).

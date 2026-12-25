@@ -16,6 +16,7 @@ extern "C" {
     fn uname(b: *mut u8) -> c_int;
     pub fn munmap(a: *mut c_void, len: usize) -> c_int;
     pub fn mmap(a: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+    fn mprotect(a: *mut c_void, len: usize, prot: c_int) -> c_int;
 }
 
 const EPERM: i64 = -1;
@@ -321,18 +322,30 @@ pub unsafe fn ours() -> bool {
 }
 
 unsafe fn peeks() -> c_int {
-    let fd = open(b"/bin/exectest\0".as_ptr(), O_RDONLY);
+    let fd = open(b"/proc/self/exe\0".as_ptr(), O_RDONLY);
     let anon = mmap(core::ptr::null_mut(), 8192, 1, 0x22, -1, 0) as i64;
     let file = mmap(core::ptr::null_mut(), 8192, 1, 2, fd, 0) as i64;
     let none = mmap(core::ptr::null_mut(), 4096, 0, 0x22, -1, 0) as i64;
+    let hfile = mmap(core::ptr::null_mut(), 8192, 0, 2, fd, 0) as i64;
+    let hid = mmap(core::ptr::null_mut(), 8192, 3, 0x22, -1, 0) as i64;
+    let hshm = mmap(core::ptr::null_mut(), 4096, 3, 0x21, -1, 0) as i64;
+    let wonly = mmap(core::ptr::null_mut(), 4096, 3, 0x22, -1, 0) as i64;
+    *(hid as *mut u64) = 0x1122_3344_5566_7788;
+    *(hshm as *mut u64) = 0x99;
+    *(wonly as *mut u64) = 0x55;
+    let cut = mprotect(hid as *mut _, 8192, 0) == 0 && mprotect(hshm as *mut _, 4096, 0) == 0 && mprotect(wonly as *mut _, 4096, 2) == 0;
     let c = traced_child(user, ask_twice);
-    step!(1, c > 0 && fd >= 0);
+    step!(1, c > 0 && fd >= 0 && cut);
     let get = |a: i64| { let mut w = 1u64; (pt(PEEKDATA, c, a, &mut w as *mut u64 as i64), w) };
     step!(2, get(anon) == (0, 0) && get(anon + 4092) == (0, 0));
     step!(3, get(file).0 == 0 && get(file).1 as u32 == u32::from_le_bytes(*b"\x7fELF"));
     step!(4, get(core::ptr::addr_of!(WORDS) as i64 + 4096) == (0, 7));
-    // (Linux reads a page without access rights for a tracer.)
-    if ours() { step!(6, get(none).0 == EIO); }
+    // Pages without access rights: never touched, written before the rights went, of a file, of shared memory; a page that may
+    // only be written.
+    step!(6, get(none) == (0, 0));
+    step!(7, get(hid) == (0, 0x1122_3344_5566_7788) && get(hid + 4096) == (0, 0));
+    step!(8, get(hfile).0 == 0 && get(hfile).1 as u32 == u32::from_le_bytes(*b"\x7fELF"));
+    step!(9, get(hshm) == (0, 0x99) && get(wonly) == (0, 0x55));
     step!(5, get(8).0 == EIO && get(-4096).0 == EIO && get(i64::MIN).0 == EIO);
     0
 }
