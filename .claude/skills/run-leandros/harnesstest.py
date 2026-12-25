@@ -899,7 +899,7 @@ _drop = ["[1.6] -> wl_keyboard#9.key(5, 1, 6, 1)", "[1.7] wl_surface#3.commit()"
 check("mamesession_keeps_the_focus_lines", mamesession.focus_trace("\n".join(_drop + _keep + _drop)) == _keep
       and "'" not in mamesession.COMP_WRAP + mamesession.GUEST_FILTER)
 check("mamesession_writes_its_wrapper_in_one_line", "\n" not in mamesession.WRITE_WRAP
-      and subprocess.run(["sh", "-c", mamesession.WRITE_WRAP], capture_output=True, text=True).stdout == mamesession.COMP_WRAP)
+      and subprocess.run(["sh", "-c", mamesession.WRITE_WRAP], capture_output=True, text=True, errors="replace").stdout == mamesession.COMP_WRAP)
 
 # None of this may touch the files of a VM the caller has running.
 if caller:
