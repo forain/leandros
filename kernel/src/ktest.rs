@@ -1920,8 +1920,13 @@ fn t_lateflush() -> T {
     }
     let th = kthread::spawn("ktest-lateflush", move || {
         g2.store(if move_to(1) { 1 } else { 3 }, Ordering::Release);
-        while g2.load(Ordering::Acquire) == 1 { kthread::msleep(1); }
-        if g2.load(Ordering::Acquire) == 2 { mm::vmm::drain_deferred_pages(false); }
+        // One drain for each round that asks (a round is repeated when the boot took the memory meanwhile).
+        loop {
+            while g2.load(Ordering::Acquire) == 1 { kthread::msleep(1); }
+            if g2.load(Ordering::Acquire) != 2 { break; }
+            mm::vmm::drain_deferred_pages(false);
+            if g2.compare_exchange(2, 1, Ordering::AcqRel, Ordering::Acquire).is_err() { break; }
+        }
     });
     let Some(th) = th else { t.check(false, "spawn"); return t };
     while go.load(Ordering::Acquire) == 0 { kthread::msleep(1); }
@@ -1930,18 +1935,53 @@ fn t_lateflush() -> T {
     if apart { lateflush_round(&mut t, Some(&go)); }
     let _ = sched::cred::sched_setaffinity(0, Some(u64::MAX));
     // Without a second round the thread still waits for the word.
-    let _ = go.compare_exchange(1, 3, Ordering::AcqRel, Ordering::Acquire);
+    let t0 = now();
+    while go.compare_exchange(1, 3, Ordering::AcqRel, Ordering::Acquire).is_err() && go.load(Ordering::Acquire) != 3 && now() - t0 < 5_000_000_000 { kthread::msleep(1); }
+    go.store(3, Ordering::Release);
     th.join();
     t
 }
 
+/// What one round of [`lateflush_once`] saw. `free` and `limit`: free pages and the reserve below which a user page is refused, when the last request was answered.
+struct LateRes { refused: bool, held: bool, taken: bool, got: bool, rest: bool, ms: u64, free: usize, limit: usize }
+
 /// `other`: the word for the thread that takes the pages, which frees them only when somebody waits for them.
+/// Kernel allocations of the boot (a driver that starts in the same milliseconds) can take the pages that come back, and then
+/// the last request is refused for a reason that is not the one tested. That is told apart by the numbers (nothing queued any
+/// more, free pages not above the limit) and the round is made again, up to three times; a refusal with free pages above the
+/// limit, or with pages still queued, is a failure at once.
 fn lateflush_round(t: &mut T, other: Option<&AtomicU32>) {
-    const N: usize = 1024;
+    // Let the boot settle first: free pages that change by more than 256 between two looks 20 ms apart are not quiet yet.
+    let t0 = now();
+    let mut last = mm::buddy::free_pages();
+    let mut quiet = 0;
+    while quiet < 5 && now() - t0 < 3_000_000_000 {
+        kthread::msleep(20);
+        let f = mm::buddy::free_pages();
+        quiet = if f.abs_diff(last) <= 256 { quiet + 1 } else { 0 };
+        last = f;
+    }
     let how = if other.is_some() { " (taken by another CPU)" } else { "" };
+    for attempt in 0..3 {
+        let Some(r) = lateflush_once(other) else { t.skip("no memory"); return };
+        if !r.got && !r.rest && r.free <= r.limit && attempt < 2 {
+            say!("lateflush: round {} lost the memory to other allocations (free {} pages, limit {}), again", attempt + 1, r.free, r.limit);
+            kthread::msleep(200);
+            continue;
+        }
+        t.check(r.refused && r.held, &format!("memory is refused while the flush is not complete, and the pages stay queued{how}"));
+        t.check(r.taken, &format!("somebody took the pages before the request{how}"));
+        t.check(r.got, &format!("the same request gets memory once the flush is complete{how}, {} ms, free {} pages, limit {}, round {}", r.ms, r.free, r.limit, attempt + 1));
+        t.check(!r.rest, &format!("the pages were taken off the queue for it{how}"));
+        return;
+    }
+}
+
+fn lateflush_once(other: Option<&AtomicU32>) -> Option<LateRes> {
+    const N: usize = 1024;
     let mut frames: Vec<usize> = Vec::new();
     for _ in 0..N { match mm::buddy::alloc(0) { Some(f) => frames.push(f), None => break } }
-    if frames.len() != N { for f in frames { mm::buddy::free(f, 0); } t.skip("no memory"); return; }
+    if frames.len() != N { for f in frames { mm::buddy::free(f, 0); } return None; }
     mm::vmm::set_hold_deferred(true);
     mm::vmm::test_defer(frames);
     let res = mm::buddy::reserve_pages();
@@ -1979,6 +2019,7 @@ fn lateflush_round(t: &mut T, other: Option<&AtomicU32>) {
     }
     let ms = (now() - t0) / 1_000_000; // 100 and refused: the other CPU was away for longer than the allocator waits
     let rest = mm::vmm::test_queued();
+    let free = mm::buddy::free_pages();
     mm::vmm::set_slow_free(false);
     if let Some(p) = got { mm::buddy::free(p, 0); }
     while head != 0 {
@@ -1987,10 +2028,7 @@ fn lateflush_round(t: &mut T, other: Option<&AtomicU32>) {
         mm::buddy::free(head, order);
         head = next;
     }
-    t.check(refused && held, &format!("memory is refused while the flush is not complete, and the pages stay queued{how}"));
-    t.check(taken, &format!("somebody took the pages before the request{how}"));
-    t.check(got.is_some(), &format!("the same request gets memory once the flush is complete{how}, {ms} ms"));
-    t.check(!rest, &format!("the pages were taken off the queue for it{how}"));
+    Some(LateRes { refused, held, taken, got: got.is_some(), rest, ms, free, limit: res })
 }
 
 // ── vheap: heap blocks made of scattered pages ─────────────────────────────
