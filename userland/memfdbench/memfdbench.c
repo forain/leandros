@@ -1,5 +1,6 @@
 // memfdbench: memfd create+ftruncate+mmap+fault of 1 MiB, and a wl_shm-like pattern (create, ftruncate,
 // mmap shared, write, second mapping reads). Prints microseconds per iteration; best of 5 rounds.
+// `memfdbench free`: what giving freed memory back costs an allocator (docs/kernel/memory.md, MADV_FREE).
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,7 +71,33 @@ static double bench(int (*f)(void)) {
     }
     return best;
 }
-int main(void) {
+// An allocator that keeps its address space: write an extent, give it back with `advice` (0: keep the pages), write it again.
+// 64 KiB is a small jemalloc extent, 4 MiB a chunk of the Go heap.
+static unsigned char *ext;
+static size_t ext_len;
+static int ext_advice;
+static int free_iter(void) {
+    if (ext_advice && madvise(ext, ext_len, ext_advice) != 0) return -1;
+    for (size_t o = 0; o < ext_len; o += 4096) ((volatile unsigned char *)ext)[o] = 1;
+    return 0;
+}
+static int free_main(void) {
+    static const struct { const char *name; size_t len; } S[] = { { "64k", 64u << 10 }, { "4m", 4u << 20 } };
+    static const struct { const char *name; int advice; } A[] = { { "keep", 0 }, { "free", 8 }, { "dontneed", 4 } };
+    printf("BENCH");
+    for (unsigned s = 0; s < 2; s++) for (unsigned a = 0; a < 3; a++) {
+        ext_len = S[s].len; ext_advice = A[a].advice;
+        ext = mmap(0, ext_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (ext == MAP_FAILED) { printf("\nmemfdbench: no memory\n"); return 1; }
+        memset(ext, 1, ext_len);
+        printf(" reuse_%s_%s=%.0f", S[s].name, A[a].name, bench(free_iter) * 1000);
+        munmap(ext, ext_len);
+    }
+    printf("\n");
+    return 0;
+}
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "free")) return free_main();
     double c = bench(create_iter), m = bench(map_iter), r = bench(rfault_iter), f = bench(fault_iter), w = bench(shm_iter);
     printf("memfdbench create+ftruncate+close:                  %.1f us/iter\n", c);
     printf("memfdbench +mmap+munmap (no touch):                 %.1f us/iter\n", m);
