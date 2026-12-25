@@ -3190,8 +3190,17 @@ fn can_take_signal(t: &task::Task) -> bool {
 /// The slot of the thread of `tgid` that signal `bit` should wake: a sleeping
 /// one with it unmasked, else any with it unmasked. A thread already inside
 /// `exit` only when there is no other: the whole group is leaving then.
+/// SIGKILL and SIGSTOP are queued on this one thread only: the running thread
+/// takes them itself if it is of the group. Its `kill` would return otherwise,
+/// and until the sleeper got a CPU it ran on, up to an `exit` of its own
+/// (`kill -KILL $$; exit 1` in a shell of several threads ended with code 1).
 fn pick_signal_thread(rq: &runqueue::RunQueue, tgid: Pid, bit: u64) -> Option<usize> {
     let unblockable = signal::UNBLOCKABLE & bit != 0;
+    if unblockable {
+        let me = rq.find_pid_idx(current_pid());
+        let takes = |t: &task::Task| t.tgid == tgid && can_take_signal(t) && !t.group_killed;
+        if let Some(i) = me.filter(|&i| rq.get(i).is_some_and(takes)) { return Some(i); }
+    }
     let mut chosen = None;
     let mut best = 0u8;
     for i in rq.thread_slots(tgid) {
