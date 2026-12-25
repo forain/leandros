@@ -870,6 +870,7 @@ SUITES = {
     "odirect": ["/bin/f2fstest odirect /home"],
     # lane f2fsbusy: f2fs plain umount is EBUSY with an open fd / live mapping / cwd inside; dirty mmap data survives umount+remount.
     "umountbusy": ["/bin/f2fstest umountbusy /home"],
+    "umountbusyrep": ["/bin/exectest"] + ["/bin/f2fstest umountbusy /home"] * 30,  # is /home ever busy without a user? Opt-in.
     # card remount-ro-writable-mapping-busy: remount read-only is EBUSY with a file mapped shared and writable; f2fs_ro=force makes later stores SIGBUS.
     "romap": ["/bin/f2fstest romap /home"],
     # a process with two threads is killed while it mounts f2fs: the volume can be mounted again at once.
@@ -2961,6 +2962,7 @@ BY_HAND = {
     "harness": "part of host:hostunittest.py, which is in regress",
     "oomkfrag": "the worker is often killed before it is done; no verdict to rely on",
     "oomkfragrep": "ten times oomkfrag",
+    "umountbusyrep": "thirty times umountbusy, which is in regress: look with it for a rare failure",
     "smpwakerep": "ten times /bin/smpwaketest, which is in regress; for a machine that is late now and then",
     "corerep": "five times /bin/proctest core, which is in regress; also with sched.killunwind=1",
     "selfkillrep": "many rounds of two modes of /bin/killmt proclife, which is in regress",
