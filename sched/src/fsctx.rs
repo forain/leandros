@@ -48,8 +48,9 @@ pub struct Data {
     borrowed: Option<Arc<xattr::Cred>>,
     /// File-system calls the task is in that were made by a stacking file system ([`Nested`]). Carried across publishes.
     nested: u8,
-    /// Every path of the current call is resolved ([`crate::strict_links`]). Carried across publishes.
-    strict: bool,
+    /// Every path of the current call is resolved ([`crate::strict_links`]): 0 or 1. Carried across publishes. Not a `bool`:
+    /// `None` of `Option<Data>` would be a third value of it, and has to be all zero ([`assert_zero_is_none`]).
+    strict: u8,
 }
 
 /// Tasks with [`Data::strict`] set (a cheap "anyone at all" gate).
@@ -107,7 +108,7 @@ impl Data {
 
 fn build(t: &Task, old: Option<&mut Data>) -> Data {
     let cred = crate::cred_of_task(t);
-    let (slash, borrowed, nested, strict) = old.map_or((None, None, 0, false), |o| (o.slash.take(), o.borrowed.take(), o.nested, o.strict));
+    let (slash, borrowed, nested, strict) = old.map_or((None, None, 0, 0), |o| (o.slash.take(), o.borrowed.take(), o.nested, o.strict));
     Data { root: t.root.clone(), cwd: t.cwd.clone(), slash, borrowed, nested, strict, mntns: t.mntns.id(), netns: t.netns.id(), ipcns: t.ipcns.id(), umask: t.umask, cred }
 }
 
@@ -139,7 +140,7 @@ pub(crate) fn on_remove(idx: usize) -> Option<Arc<xattr::Cred>> {
     let borrowed = old.as_mut().and_then(|d| d.borrowed.take());
     if borrowed.is_some() { BORROWS.fetch_sub(1, Ordering::Release); }
     // (It may have been killed while it slept in such a call.)
-    if old.as_ref().is_some_and(|d| d.strict) { STRICTS.fetch_sub(1, Ordering::Release); }
+    if old.as_ref().is_some_and(|d| d.strict != 0) { STRICTS.fetch_sub(1, Ordering::Release); }
     c.unlock();
     crate::ksync::irq_restore(fl);
     drop(old);
@@ -250,18 +251,18 @@ impl Drop for Nested { fn drop(&mut self) { with_own(|d| d.nested = d.nested.sat
 
 /// [`crate::strict_links`]: one flag of the calling task's cell, and no lock while no task at all has it set.
 #[inline]
-pub(crate) fn strict() -> bool { STRICTS.load(Ordering::Acquire) != 0 && with_own(|d| d.strict).unwrap_or(false) }
+pub(crate) fn strict() -> bool { STRICTS.load(Ordering::Acquire) != 0 && with_own(|d| d.strict != 0).unwrap_or(false) }
 /// [`crate::set_strict_links`]. Without a current task (early boot) nothing is recorded.
 pub(crate) fn set_strict(v: bool) -> bool {
     // (The task's own flag is counted, so with a count of zero it is clear.)
     if !v && STRICTS.load(Ordering::Acquire) == 0 { return false; }
     with_own(|d| {
-        match (d.strict, v) {
+        match (d.strict != 0, v) {
             (false, true) => { STRICTS.fetch_add(1, Ordering::Release); }
             (true, false) => { STRICTS.fetch_sub(1, Ordering::Release); }
             _ => {}
         }
-        core::mem::replace(&mut d.strict, v)
+        core::mem::replace(&mut d.strict, v as u8) != 0
     }).unwrap_or(false)
 }
 
