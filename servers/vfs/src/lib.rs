@@ -18538,7 +18538,8 @@ fn handle_inotify_add(pid: u32, fd: usize, path_ptr: usize, mask: u32) -> Messag
     if mask & inotify::IN_MASK_ADD != 0 && mask & inotify::IN_MASK_CREATE != 0 { return err_reply(-22); }
     let (pbuf, plen) = match read_cstr_raw(path_ptr) { Some(r) => r, None => return err_reply(-14) };
     let raw = &pbuf[..plen];
-    let path: Vec<u8>;
+    // Copied before the files are locked.
+    let path = match fscore::room::copy(tmpfs_path(raw).unwrap_or_else(|| strip_trailing_slash(raw))) { Ok(p) => p, Err(e) => return err_reply(e) };
     if let Some(tp) = tmpfs_path(raw) {
         let cred = cred_of(pid);
         let tmp = TMP_FILES.lock();
@@ -18549,7 +18550,6 @@ fn handle_inotify_add(pid: u32, fd: usize, path_ptr: usize, mask: u32) -> Messag
             if mask & inotify::IN_ONLYDIR != 0 && !tmp[idx].is_dir { return err_reply(-20); }
             if !tmp_may(&tmp, idx, &cred, xattr::MAY_READ) { return err_reply(-13); }
         }
-        path = tp.to_vec();
     } else {
         // Other filesystems: accepted (existence and read permission checked
         // by their own access path); no events until a later lane.
@@ -18561,7 +18561,6 @@ fn handle_inotify_add(pid: u32, fd: usize, path_ptr: usize, mask: u32) -> Messag
         } else if r < 0 {
             return err_reply(r as i32);
         }
-        path = strip_trailing_slash(raw).to_vec();
     }
     let ident = inotify_ident(&path);
     let (id, nlink, isdir) = ident.map_or(((0, 0), 1, false), |i| (i.id, i.nlink, i.isdir));
