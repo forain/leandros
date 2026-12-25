@@ -442,9 +442,7 @@ impl Watched for Waiting {
     fn ready(self: Box<Self>, _: u32) -> Option<Box<dyn Watched>> {
         self.cred.adopt();
         match at_once(&self.op, &self.iov, self.write, self.desc) {
-            // The end of the ring does not see what the poller has in hand.
-            Some(EAGAIN) if get(self.flight.ring.id).is_some() => Some(self),
-            Some(EAGAIN) => { self.flight.done(ECANCELED); None }
+            Some(EAGAIN) => Some(self),
             Some(r) => { self.flight.done(r); None }
             None => { self.flight.done(ECANCELED); None }
         }

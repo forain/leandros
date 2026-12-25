@@ -172,7 +172,8 @@ pub fn cancel(tag: (u32, u64), poll: bool) -> Found {
     Found::Cancelled
 }
 
-/// The last descriptor of ring `ring` is gone: nothing is watched for it any more.
+/// The last descriptor of ring `ring` is gone: nothing is watched for it any more. What the poller has in hand loses its place
+/// too, so that the poller drops it instead of putting it back.
 pub fn ring_gone(ring: u32) {
     if !USED.load(Ordering::Acquire) { return; }
     // From the last to the first: a pool that goes meanwhile has the last one put in its place, which was seen.
@@ -181,7 +182,7 @@ pub fn ring_gone(ring: u32) {
         i -= 1;
         let Some(p) = POOLS.lock().get(i).cloned() else { continue };
         loop {
-            let w = { let mut s = p.st.lock(); s.watched.iter().position(|w| w.tag.0 == ring && w.what.is_some()).map(|i| s.watched.remove(i)) };
+            let w = { let mut s = p.st.lock(); s.watched.iter().position(|w| w.tag.0 == ring).map(|i| s.watched.remove(i)) };
             if w.is_none() { break; }
         }
     }
@@ -263,6 +264,7 @@ impl Pool {
             let Some(what) = what else { continue };
             any = true;
             let back = match now { Some(ev) => what.ready(ev), None => { what.gone(-125); None } };
+            // No place any more: `back` goes, after the lock.
             let mut s = self.st.lock();
             if let Ok(i) = s.watched.binary_search_by_key(&id, |w| w.id) {
                 if back.is_some() { s.watched[i].what = back; } else { s.watched.remove(i); }
