@@ -12125,6 +12125,7 @@ fn lstat_magic_link(path: &KPath, statbuf_ptr: usize) -> Option<isize> {
             (pid, mode, ino) = (p, 0o120000 | m, 0x7100_0000_0000u64 | ((p as u64) << 20) | fd as u64);
         } else {
             let (k, p) = [&b"exe"[..], b"cwd", b"root"].iter().enumerate().find_map(|(k, what)| Some((k, proc_magic(&b, what)?.0)))?;
+            if k == 0 { if let Some(r) = vfs_server::proc_link_stat(vfs_server::ProcLink::Exe, path.ptr(), statbuf_ptr) { return Some(r as isize); } }
             (pid, mode, ino) = (p, 0o120777, 0x7000_0000_0000u64 | ((p as u64) << 8) | k as u64);
             if sched::exists_probe(pid) != 0 { return Some(-2); }
         }
@@ -17820,24 +17821,10 @@ fn readlinkat_once(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -
         n as isize
     };
 
-    // /proc/<pid>/exe → the real path that process was execve'd from (sched's
-    // tgid-keyed side table). A numeric pid is translated to its tgid so a
-    // thread named by any of its siblings' pids still hits the one shared
-    // entry. Falls back to "/bin/init" only when the pid is live but unset —
-    // correct for the boot-loaded PID1, which never goes through sys_execve.
-    // A pid naming no live task is -ENOENT.
-    if let Some((pid, rest)) = proc_magic(path, b"exe") {
-        if rest.is_empty() {
-            if sched::exists_probe(pid) != 0 { return -2; }
-            if let Err(e) = allowed(pid) { return e; }
-            // A leaderless group (leader pthread_exited) has no exe, as on Linux.
-            if sched::leaderless(sched::tgid_of(pid)) { return -2; }
-            let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return -12 };
-            return match sched::exe_path_of(sched::tgid_of(pid), &mut kb) {
-                Some((len, m, id, moved)) => reply(&exe_name(&kb[..len], m, id, moved)),
-                None => reply(b"/bin/init"),
-            };
-        }
+    if let Some((pid, b"")) = proc_magic(path, b"exe") {
+        let what = vfs_server::ProcLink::Exe;
+        if let Some(r) = vfs_server::proc_link_read(what, kpath.ptr(), buf_ptr, size) { return r as isize; }
+        return match proc_link_text(pid, what) { Ok(t) => reply(&t), Err(e) => e };
     }
     // /proc/<pid>/cwd and /proc/<pid>/root.
     if let Some((pid, rest)) = proc_magic(path, b"cwd") {
@@ -18300,6 +18287,9 @@ fn proc_linked<T>(pid: u32, mut f: impl FnMut() -> Result<T, isize>) -> Result<T
     }
 }
 
+/// Has task `pid` exited (and not been waited for, or its other threads still run)? It has no program, folder or root any more.
+fn proc_exited(pid: u32) -> bool { sched::proc_stat_of(pid).map_or(true, |s| s.3 == b'Z') }
+
 /// The text of the link `what` of task `pid`, as readlink gives it: with the rights of the calling task, and a path as it sees it (its
 /// chroot stripped, alias mounts mapped back), as Linux's d_path does relative to the reader's root.
 pub(crate) fn proc_link_text(pid: u32, what: vfs_server::ProcLink) -> Result<Vec<u8>, isize> {
@@ -18315,6 +18305,13 @@ pub(crate) fn proc_link_text(pid: u32, what: vfs_server::ProcLink) -> Result<Vec
         ProcLink::Ns(k) => proc_linked(pid, || {
             let kind = sched::ns::NS_NAMES[if k == 7 { 1 } else { k }];
             Ok(alloc::format!("{}:[{}]", core::str::from_utf8(kind).unwrap_or(""), sched::ns::ns_ino(k, sched::ns::ns_id_of(pid, k))).into_bytes())
+        }),
+        // The program of the process, by the name it has now. One that has exited runs none; the first one was not started by an exec.
+        ProcLink::Exe => proc_linked(pid, || {
+            let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return Err(-12) };
+            let at = sched::exe_path_of(sched::tgid_of(pid), &mut kb);
+            if proc_exited(pid) { return Err(-2); }
+            Ok(match at { Some((len, m, id, moved)) => exe_name(&kb[..len], m, id, moved), None => b"/bin/init".to_vec() })
         }),
     }
 }

@@ -4312,6 +4312,8 @@ fn proc_moved_file(f: &[u8]) -> bool {
 pub const PROC_FD: u32 = 1;
 /// `procfs.ns=1`: the same for `/proc/<pid>/ns`.
 pub const PROC_NS: u32 = 2;
+/// `procfs.exe=1`: lstat and readlink of `/proc/<pid>/exe`.
+pub const PROC_EXE: u32 = 4;
 static PROC_LINKS_SYNTH: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 pub(crate) fn set_proc_links(bit: u32, on: bool) {
     if on { PROC_LINKS_SYNTH.fetch_or(bit, atomic::Ordering::Relaxed); } else { PROC_LINKS_SYNTH.fetch_and(!bit, atomic::Ordering::Relaxed); }
@@ -4320,12 +4322,12 @@ pub fn proc_links_synth(bit: u32) -> bool { PROC_LINKS_SYNTH.load(atomic::Orderi
 
 /// A link of a process directory.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ProcLink { Fd(usize), /** Index into `sched::ns::NS_NAMES`. */ Ns(usize) }
+pub enum ProcLink { Fd(usize), /** Index into `sched::ns::NS_NAMES`. */ Ns(usize), Exe }
 impl ProcLink {
     /// The size that lstat reports, on Linux too.
-    pub fn size(self) -> u32 { match self { ProcLink::Fd(_) => 64, ProcLink::Ns(_) => 0 } }
+    pub fn size(self) -> u32 { match self { ProcLink::Fd(_) => 64, _ => 0 } }
     /// The option that moves it to the synth tree.
-    fn bit(self) -> u32 { match self { ProcLink::Fd(_) => PROC_FD, ProcLink::Ns(_) => PROC_NS } }
+    pub fn bit(self) -> u32 { match self { ProcLink::Fd(_) => PROC_FD, ProcLink::Ns(_) => PROC_NS, ProcLink::Exe => PROC_EXE } }
 }
 /// The port of the mount at /proc.
 static PROC_PORT: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);

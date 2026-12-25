@@ -394,10 +394,11 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
   for every name in it. Tests: proctest `fd_links`, `fd_rights`, `fd_list_changes`, `fd_other_mntns`.
 * `ns` is on the tree with `procfs.ns=1` (`NsProv`), in the same way: folder, lstat, readlink. Any user finds the names (0511), its owner lists
   them, and the text needs the right to look into the process. Tests: proctest `ns_links`, `ns_rights`.
+* `exe` is on the tree with `procfs.exe=1`: lstat and readlink. Tests: proctest `exe_link`, `exe_rights`.
 * Following such a link stays with the kernel and the VFS, with every option: it leads to an open file or to a mount and an inode (a deleted
   file, a pipe, a file of another mount namespace), which its text does not name, and the tree hands out only texts. The mount claims the
-  folder, not the links in it; `lstat_magic_link` and `readlinkat_once` ask the tree (`proc_link_stat`, `proc_link_read`).
-* Still on the intercepts: the links `exe`, `cwd`, `root`, and `fd`, `ns`, `fdinfo` without
+  folders, not the links; `lstat_magic_link` and `readlinkat_once` ask the tree (`proc_link_stat`, `proc_link_read`).
+* Still on the intercepts: the links `cwd`, `root`, and `fd`, `ns`, `exe`, `fdinfo` without
   their options, the LeandrOS diagnostic files (`PROC_DIAG_FILES`). All of them answer for one thread too (`task/<tid>/cwd`, proctest
   `task_links`).
 * Tests: proctest `proc_sys_tree`, `proc_sys_conf_netns`, `proc_sys_fd_netns`; fscore `one_name_two_callers_two_nodes`.

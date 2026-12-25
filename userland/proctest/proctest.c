@@ -52,6 +52,8 @@
  *   fd_other_mntns       fd/N leads to a file of another mount namespace [root]
  *   ns_links             ns/<kind>: mode, size, owner and text of the link, names that are none, an ended process
  *   ns_rights            ... who may list, find and read them, a process in another network namespace [root]
+ *   exe_link             /proc/<pid>/exe: mode, size, owner, inode of the link by all its names, an ended process
+ *   exe_rights           ... who may read it, also after a set-user-ID exec [root]
  *   exe_name             /proc/<pid>/exe after a rename, a removal and through a bind mount
  *   zombie_name          an ended process keeps its name until it is waited for
  *   login_session        /proc/<pid>/loginuid and sessionid: set once per login,
@@ -4019,6 +4021,8 @@ static void bench(int iters) {
     bench_one("stat /proc/self/fd/0", 2, "/proc/self/fd/0", iters);
     bench_one("lstat /proc/self/fd/0", 7, "/proc/self/fd/0", iters);
     bench_one("readlink /proc/self/ns/net", 3, "/proc/self/ns/net", iters);
+    bench_one("readlink /proc/self/exe", 3, "/proc/self/exe", iters);
+    bench_one("lstat /proc/self/exe", 7, "/proc/self/exe", iters);
     bench_one("lstat /proc/self/ns/net", 7, "/proc/self/ns/net", iters);
     bench_one("stat /proc/self", 2, "/proc/self", iters);
     bench_one("open+read /proc/self/cmdline", 0, "/proc/self/cmdline", iters);
@@ -4846,6 +4850,48 @@ static void ns_rights(void) {
     waitpid(c, NULL, 0);
 }
 
+/* lstat of the link `what` of this process, by every name it has: 0777, size 0, its owner, no name with something behind it. */
+static int link_free(const char *n, const char *what, const char *opt) {
+    char p[96], d[48];
+    struct stat st;
+    for (int i = 0; i < 4; i++) {
+        if (i < 2) strcpy(d, i ? "/proc/thread-self" : "/proc/self");
+        else snprintf(d, sizeof d, i == 2 ? "/proc/%d" : "/proc/self/task/%d", (int)getpid());
+        snprintf(p, sizeof p, "%s/%s", d, what);
+        if (lstat(p, &st) || st.st_mode != (S_IFLNK | 0777) || st.st_size != 0 || st.st_uid != geteuid() || st.st_gid != getegid()) {
+            fail(n, "%s: mode %o, size %ld, owner %d: %s", p, st.st_mode, (long)st.st_size, (int)st.st_uid, strerror(errno));
+            return 0;
+        }
+        if (proc_opt(opt) && !link_dirent(d, what)) { fail(n, "%s: not listed as a link with its inode", p); return 0; }
+    }
+    snprintf(p, sizeof p, "/proc/0%d/%s", (int)getpid(), what);
+    if (!link_errno(p, ENOENT)) { fail(n, "a number with a zero in front"); return 0; }
+    snprintf(p, sizeof p, "/proc/self/%s0", what);
+    if (!link_errno(p, ENOENT)) { fail(n, "%s", p); return 0; }
+    int r = link_ended(what);
+    if (r) { fail(n, "ended process: step %d: %s", r, strerror(errno)); return 0; }
+    return 1;
+}
+
+/* /proc/<pid>/exe: the link itself, and a short buffer. (What it says after a rename or a removal: exe_name.) */
+static void exe_link(void) {
+    const char *n = "exe_link";
+    char a[PATH_MAX], b[4];
+    struct stat st, to;
+    if (!link_free(n, "exe", "procfs.exe=1")) return;
+    ssize_t r = readlink("/proc/self/exe", a, sizeof a - 1), k = readlink("/proc/self/exe", b, sizeof b);
+    a[r > 0 ? r : 0] = 0;
+    if (r < 4 || a[0] != '/' || k != 4 || memcmp(a, b, 4)) { fail(n, "'%s', in 4 bytes %zd", a, k); return; }
+    if (stat(a, &st) || stat("/proc/self/exe", &to) || st.st_ino != to.st_ino || st.st_dev != to.st_dev) { fail(n, "'%s' is not the program: %s", a, strerror(errno)); return; }
+    pass(n);
+}
+
+static void link_right(const char *n, const char *what) {
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    int r = link_rights(what, 1);
+    if (r) fail(n, "step %d: %s", r, strerror(errno)); else pass(n);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(argc > 2 ? atoi(argv[2]) : 20000); return 0; }
     if (argc == 2 && strcmp(argv[1], "--print-faults") == 0) {
@@ -4935,6 +4981,8 @@ int main(int argc, char **argv) {
     fd_other_mntns();
     ns_links();
     ns_rights();
+    exe_link();
+    link_right("exe_rights", "exe");
     dead_pid();
     pid_miss_then_live();
     zombie();

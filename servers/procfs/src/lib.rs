@@ -182,6 +182,11 @@ fn link_spec(vname: &[u8], tname: Option<&[u8]>, what: vfs_server::ProcLink) -> 
     let f: LinkTry = Arc::new(move |o: &mut Vec<u8>, _cx: &fscore::types::Cx| vfs_server::proc_link_show(v.s(), t.as_ref().map(Nm::s), what, o).map_err(errno));
     Some(Spec::link_try(f, what.size()))
 }
+/// The link of a process directory called `name`, when it is on the tree.
+fn pid_link(name: &[u8]) -> Option<vfs_server::ProcLink> {
+    let what = match name { b"exe" => vfs_server::ProcLink::Exe, _ => return None };
+    if vfs_server::proc_links_synth(what.bit()) { Some(what) } else { None }
+}
 /// `/proc/<pid>[/task/<tid>]/fd` with `procfs.fd=1`: a link per open descriptor. Who may list it may look up the names in it.
 struct FdProv { vname: Vec<u8>, tname: Option<Vec<u8>> }
 impl FdProv {
@@ -276,6 +281,10 @@ impl fscore::synth::DirProvider for PidProv {
         if name == b"fdinfo" && vfs_server::proc_fdinfo_synth() { return FdinfoProv::dir(&self.vname, self.tname.as_deref()); }
         if name == b"fd" && vfs_server::proc_links_synth(vfs_server::PROC_FD) { return FdProv::dir(&self.vname, self.tname.as_deref()); }
         if name == b"ns" && vfs_server::proc_links_synth(vfs_server::PROC_NS) { return NsProv::dir(&self.vname, self.tname.as_deref()); }
+        if let Some(what) = pid_link(name) {
+            let (u, g) = vfs_server::proc_tid_owner(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref())?);
+            return Some(link_spec(&self.vname, self.tname.as_deref(), what)?.owned(u, g));
+        }
         let file = vfs_server::proc_pid_synth(name)?;
         let tn = self.tname.as_deref();
         // One task resolution serves the liveness check and the owner; names are captured inline (no per-open String clones).
@@ -351,7 +360,7 @@ impl fscore::synth::DirProvider for PidProv {
             return Some(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref()).map_or(false, |t| sched::cred::proc_fresh(t, 0, uid, gid)));
         }
         if name == b"net" || (name == b"fdinfo" && vfs_server::proc_fdinfo_synth()) || (name == b"fd" && vfs_server::proc_links_synth(vfs_server::PROC_FD))
-            || (name == b"ns" && vfs_server::proc_links_synth(vfs_server::PROC_NS)) { return Some(vfs_server::proc_family_fresh(&self.vname, self.tname.as_deref(), 0, uid, gid)); }
+            || (name == b"ns" && vfs_server::proc_links_synth(vfs_server::PROC_NS)) || pid_link(name).is_some() { return Some(vfs_server::proc_family_fresh(&self.vname, self.tname.as_deref(), 0, uid, gid)); }
         // The `task` directory of a process directory (token 0, as `net`).
         if name != b"task" || self.tname.is_some() { return None; }
         Some(vfs_server::proc_family_fresh(&self.vname, None, 0, uid, gid))
