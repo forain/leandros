@@ -157,6 +157,13 @@ impl TscSync {
     }
 }
 
+/// The guest may take the TSCs of its vCPUs (those with a rate, `khz` not 0) for one clock only while they have the same
+/// rate and the same offset: Linux's matched TSCs. Offsets of absent vCPUs do not count.
+pub fn one_clock(khz: &[u32], off: &[u64]) -> bool {
+    let mut it = khz.iter().zip(off.iter()).filter(|(k, _)| **k != 0);
+    match it.next() { None => true, Some(first) => it.all(|x| x == first) }
+}
+
 /// The ratio 1.0 of the TSC_RATIO MSR: 8 bits before and 32 after the binary point.
 pub const RATIO_ONE: u64 = 1 << 32;
 /// TSC_RATIO that makes a guest TSC of `want` kHz on a host of `host` kHz. None: not possible.

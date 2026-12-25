@@ -38,6 +38,8 @@ pub struct VmTime {
     born: u64,
     /// TSC rate of each vCPU, 0 = not there. The guest may take all TSCs for one clock only while they are the same.
     khz: [u32; KVM_MAX_VCPUS as usize],
+    /// TSC offset of each vCPU (valid where `khz` is not 0). The stable flag needs all of them equal: the guest reads one TSC.
+    off: [u64; KVM_MAX_VCPUS as usize],
 }
 
 impl VmTime {
@@ -46,12 +48,10 @@ impl VmTime {
         let khz = host_tsc_khz();
         let born = rdtsc();
         VmTime { master: Master { tsc0: born, ns0: 0, khz }, sync: TscSync::default(),
-                 stable: kenv::x86::tsc_coherent(), mono: MonoBase { mono0: kenv::monotonic_ns() }, born, khz: [0; KVM_MAX_VCPUS as usize] }
+                 stable: kenv::x86::tsc_coherent(), mono: MonoBase { mono0: kenv::monotonic_ns() }, born, khz: [0; KVM_MAX_VCPUS as usize], off: [0; KVM_MAX_VCPUS as usize] }
     }
     fn one_rate(&self) -> bool {
-        let mut k = self.khz.iter().filter(|k| **k != 0);
-        let first = k.next();
-        k.all(|x| Some(x) == first)
+        one_clock(&self.khz, &self.off)
     }
     /// The clock as a TSC line for this CPU, at host TSC `now`.
     fn line(&self, now: u64) -> Master {
@@ -69,15 +69,17 @@ pub fn init_vcpu(vm: &Vm, st: &mut XState) {
     let khz = host_tsc_khz();
     let mut t = vm.arch.time.lock();
     st.vmcb().control.tsc_offset = 0u64.wrapping_sub(t.born);
-    note_rate(vm, &mut t, st.id, khz);
+    note_rate(vm, &mut t, st.id, khz, st.vmcb().control.tsc_offset);
     st.tsc_adjust = 0;
     st.pv_gen = vm.arch.time_gen.load(Ordering::Relaxed);
 }
 
-/// vCPU `id` runs at `khz` now. When that changes whether the TSCs are one clock, every vCPU publishes its record again.
-fn note_rate(vm: &Vm, t: &mut VmTime, id: u32, khz: u32) {
+/// vCPU `id` runs at `khz` with TSC offset `off` now. When that changes whether the TSCs are one clock (same rate and same
+/// offset on every vCPU, as Linux's matched TSCs), every vCPU publishes its record again.
+fn note_rate(vm: &Vm, t: &mut VmTime, id: u32, khz: u32, off: u64) {
     let was = t.one_rate();
     if let Some(k) = t.khz.get_mut(id as usize) { *k = khz; }
+    if let Some(o) = t.off.get_mut(id as usize) { *o = off; }
     if t.one_rate() != was { vm.arch.time_gen.fetch_add(1, Ordering::AcqRel); }
 }
 
@@ -96,7 +98,7 @@ pub fn set_khz(vm: &Vm, st: &mut XState, want: u32) -> isize {
     st.hw.0.tsc_ratio = ratio;
     st.vmcb().control.tsc_offset = there.wrapping_sub(st.scaled_tsc(t.born));
     st.pv_dirty = true;
-    note_rate(vm, &mut t, st.id, st.rate_khz());
+    note_rate(vm, &mut t, st.id, st.rate_khz(), st.vmcb().control.tsc_offset);
     0
 }
 
@@ -105,9 +107,12 @@ pub fn tsc_write(vm: &Vm, st: &mut XState, val: u64, host: bool) {
     let now = kenv::monotonic_ns();
     let host_tsc = st.scaled_tsc(rdtsc());
     let khz = st.rate_khz();
-    let (off, _) = vm.arch.time.lock().sync.write(val, now, host_tsc, khz);
+    let mut t = vm.arch.time.lock();
+    let (off, _) = t.sync.write(val, now, host_tsc, khz);
     let old = st.vmcb().control.tsc_offset;
     st.vmcb().control.tsc_offset = off;
+    note_rate(vm, &mut t, st.id, khz, off);
+    drop(t);
     // A guest write moves TSC_ADJUST by the same amount; userspace restoring state sets TSC_ADJUST itself.
     if !host { st.tsc_adjust = st.tsc_adjust.wrapping_add(off.wrapping_sub(old)); }
     st.pv_dirty = true;
@@ -115,11 +120,14 @@ pub fn tsc_write(vm: &Vm, st: &mut XState, val: u64, host: bool) {
 
 /// WRMSR / KVM_SET_MSRS of IA32_TSC_ADJUST: a guest write adds the difference to the offset (the TSC moves), a host write
 /// only restores the value.
-pub fn tsc_adjust_write(st: &mut XState, val: u64, host: bool) {
+pub fn tsc_adjust_write(vm: &Vm, st: &mut XState, val: u64, host: bool) {
     if !host {
         let c = &mut st.vmcb().control;
         c.tsc_offset = c.tsc_offset.wrapping_add(val.wrapping_sub(st.tsc_adjust));
+        let off = c.tsc_offset;
         st.pv_dirty = true;
+        let mut t = vm.arch.time.lock();
+        note_rate(vm, &mut t, st.id, st.rate_khz(), off);
     }
     st.tsc_adjust = val;
 }
