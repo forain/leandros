@@ -13057,18 +13057,27 @@ fn do_mount(
     const MS_RDONLY:  usize = 1;
     const MS_REMOUNT: usize = 32;
     // Not for a call that makes no mount (MS_REMOUNT, and MS_SHARED to MS_UNBINDABLE without MS_BIND) or that is refused.
-    let _here = if flags & MS_REMOUNT != 0 || flags & 4096 == 0 && flags & (0xf << 17) != 0 && flags & 0xffff_0000 != 0xc0ed_0000 || !may_mount() { None } else {
-        match mount_places(flags & 4096 != 0, || {
+    let places = |bind: bool| if flags & MS_REMOUNT != 0 || flags & 4096 == 0 && flags & (0xf << 17) != 0 && flags & 0xffff_0000 != 0xc0ed_0000 || !may_mount() { Ok(None) } else {
+        mount_places(bind, || {
             let mut v = Vec::new();
             covered_place(&mut v, &mount_target_kpath(target_m)?);
             if flags & 4096 != 0 { if let Ok(s) = mount_target_kpath(source_m) { v.push(s.bytes().to_vec()); } } // bounded: PATH_MAX
             Ok(v)
-        }) { Ok(p) => p, Err(e) => return e }
+        })
     };
+    let _here = match places(flags & 4096 != 0) { Ok(p) => p, Err(e) => return e };
     // A task in a mount namespace of its own mounts into that namespace's
     // tree only (and needs CAP_SYS_ADMIN over the namespace's owner).
     let mns = sched::current_mntns();
-    if mns != 0 { return sys_mount_ns(mns, source_m, target_m, fstype_m, flags, data_m, ex); }
+    if mns != 0 {
+        let r = sys_mount_ns(mns, source_m, target_m, fstype_m, flags, data_m, ex);
+        if r != vfs::mnt::moves::VFS_EMOVED as isize { return r; }
+        // Another directory has the name of one that is being renamed: after that rename.
+        drop(_here);
+        let _here = match places(false) { Ok(p) => p, Err(e) => return e };
+        let r = sys_mount_ns(mns, source_m, target_m, fstype_m, flags, data_m, ex);
+        return if r == vfs::mnt::moves::VFS_EMOVED as isize { -16 } else { r };
+    }
     // Every form of mount(2) needs CAP_SYS_ADMIN (Linux `may_mount`).
     // A devpts mount is also allowed to a task holding CAP_SYS_ADMIN in its
     // own user namespace (a container's runtime mounts its /dev/pts there).
@@ -14997,6 +15006,7 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
         if sdir != tdir {
             return -20;
         } // ENOTDIR (both directions, as Linux graft_tree)
+        if vfs::mnt::moves::moved_on(vfs::file_id) { return vfs::mnt::moves::VFS_EMOVED as isize; }
         return match vfs::mnt::bind(mns, src.ns_bytes(), &tns, flags & MS_REC != 0) {
             Ok(id) => { vfs::bindpin_set(mns, id); 0 }
             Err(e) => e as isize,

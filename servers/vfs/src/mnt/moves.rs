@@ -425,8 +425,9 @@ pub(super) fn also(from: NsId, new: NsId) {
 
 /// The names of a rename that runs, whether or not a mount is concerned: slices of the renaming thread's stack or heap that live as
 /// long as the entry. `more`: those that do not fit (a volume that is mounted more than once). `loose`: see [`Names::Loose`].
-/// `open`: bind mounts may be made below the old name meanwhile ([`Renaming::open`]); `joined`: one was.
-struct Run { id: u32, pid: u32, loose: bool, open: bool, joined: bool, names: [(usize, usize); 4], more: Vec<(usize, usize)> }
+/// `open`: bind mounts may be made below the old name meanwhile ([`Renaming::open`]); `joined`: one was. `dir`: (device, inode) of
+/// what is renamed, if it was open.
+struct Run { id: u32, pid: u32, loose: bool, open: bool, joined: bool, dir: (u64, u64), names: [(usize, usize); 4], more: Vec<(usize, usize)> }
 impl Run {
     /// Is `p` at or below one of the names, or can it be? Call it with the shard locked.
     fn at(&self, p: &[u8]) -> bool { self.names().any(|n| meets(p, n, self.loose)) }
@@ -466,7 +467,8 @@ impl Renaming<'_> {
     /// namespace than the initial one, whose mount point is below the old name, is made at once from here on, as on Linux, and goes
     /// along by [`late`]. (The others wait: a volume keeps its place, what is at the names themselves may be either directory, and the
     /// source of a bind is looked at once more after the mount is made.)
-    pub fn open(&self) { self.edit(|r| r.open = !r.loose); }
+    /// `dir`: (device, inode) of what has the old name now ([`moved_on`]).
+    pub fn open(&self, dir: (u64, u64)) { self.edit(|r| { r.open = !r.loose; r.dir = dir; }); }
     /// The file system is through: mounts wait again, and those being made below the old name are in the tables when this returns.
     /// One that takes longer than 5 s fails with EBUSY. True: there were any, so the old name was that of a directory.
     pub fn close(&self) -> bool {
@@ -502,7 +504,7 @@ pub fn renaming<'a>(names: &[&'a [u8]], loose: bool) -> Result<Renaming<'a>, i32
     {
         let sh = &RUNS[me as usize % RUN_SHARDS];
         let mut t = fscore::room::lock_room(sh, 1)?;
-        t.push(Run { id, pid: me, loose, open: false, joined: false, names: n, more });
+        t.push(Run { id, pid: me, loose, open: false, joined: false, dir: (0, 0), names: n, more });
     }
     let run = Renaming(id, me, core::marker::PhantomData);
     fence(Ordering::SeqCst); // the place is seen here, or the rename is in `placing`
@@ -577,6 +579,23 @@ pub(super) fn outdated() -> bool {
     if PLACES_N.load(Ordering::SeqCst) == 0 { return false; }
     let me = sched::current_pid();
     PLACES.lock().iter().any(|p| p.1 == me && p.3 == State::Outdated)
+}
+
+/// The calling thread makes a bind mount below a name that is being renamed, and has looked its mount point up: does another
+/// directory have that name by now? The mount would go along with the one that was renamed. So it has to wait for the rename and
+/// look its names up again. (With the first directory still there, the mount point was found in it.) `id`: (device, inode) at a
+/// path.
+pub fn moved_on(id: impl Fn(&[u8]) -> Option<(u64, u64)>) -> bool {
+    if PLACES_N.load(Ordering::SeqCst) == 0 { return false; }
+    let me = sched::current_pid();
+    let Some(at) = PLACES.lock().iter().find(|p| p.1 == me).and_then(|p| p.2.first().cloned()) else { return false }; // bounded: PATH_MAX
+    let mut runs: Vec<(Vec<u8>, (u64, u64))> = Vec::new();
+    for sh in RUNS.iter() {
+        for r in sh.lock().iter().filter(|r| r.joined && r.pid != me) {
+            if let Some(old) = r.names().next().filter(|o| below(&at, o)) { runs.push((old.to_vec(), r.dir)); } // bounded: PATH_MAX, renames that run
+        }
+    }
+    runs.iter().any(|(old, dir)| id(old) != Some(*dir))
 }
 
 /// Thread `pid` is gone, and what it was mounting with it.
@@ -904,7 +923,7 @@ pub(super) fn selftest(out: &mut Vec<(&'static str, bool)>) {
     if let Ok(r) = &r {
         let stops = |p: &[u8], bind| r.edit(|r| r.stops(p, bind)).unwrap_or(false);
         let shut = stops(b"/mvt/p/d", true);
-        r.open();
+        r.open((1, 2));
         out.push(("move_place_open", shut && !stops(b"/mvt/p/d", true) && stops(b"/mvt/p/d", false) && stops(b"/mvt/p", true)
             && stops(b"/mvt/q", true) && stops(b"/mvt/q/d", true) && !stops(b"/mvt/pp", true)));
         // One that does not end in time is told.

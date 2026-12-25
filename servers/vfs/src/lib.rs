@@ -20097,12 +20097,7 @@ fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Mess
         if MOUNTS.lock().iter().any(|e| e.in_use && at(e.prefix.as_bytes())) { return err_reply(-16); }
     }
     let exchange = flags & 2 != 0;
-    let id = |p: &[u8]| -> Option<(u64, u64)> {
-        let mut z = p.to_vec(); // bounded: PATH_MAX
-        z.push(0);
-        let mut st = [0u8; STAT_SIZE];
-        (reply_val(&stat_common(z.as_ptr() as usize, st.as_mut_ptr() as usize, false)) >= 0).then(|| read_stat_id(st.as_ptr() as usize))
-    };
+    let id = file_id;
     let pairs = || {
         let mut v = Vec::new();
         v.push(mnt::moves::Pair { old: o.to_vec(), new: n.to_vec() }); // bounded: PATH_MAX
@@ -20116,9 +20111,8 @@ fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Mess
     let moved = |r: &Message| match reply_val(r) { v if v >= 0 => true, -4 | -110 => id(o).is_none() && id(n).is_some(), _ => false };
     let catch_up = |r: &Message, dir: bool| {
         let done = match reply_val(r) {
-            // (Two names of one file: it succeeds and does nothing. A directory has moved, whatever has its old name by now. Should
-            // somebody make a new one there before `close`, and bind a mount below it, that mount goes to the new name too: only its
-            // path is known.)
+            // (Two names of one file: it succeeds and does nothing. A directory has moved, whatever has its old name by now. A mount
+            // below a new one there waits: `moves::moved_on`.)
             v if v >= 0 => exchange || dir || id(o).is_none(),
             -4 | -110 => !exchange && id(o).is_none() && id(n).is_some(),
             _ => false,
@@ -20131,8 +20125,9 @@ fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Mess
     let dirs = || if task_dir(o) || (exchange && task_dir(n)) { taskdirs::before(&pairs(), exchange) } else { taskdirs::Dirs::none() };
     let plain = || {
         let dirs = dirs();
-        let open = sure && !exchange && !mnt::moves::mine();
-        if open { run.open(); }
+        let was = if sure && !exchange && !mnt::moves::mine() { id(o) } else { None };
+        let open = was.is_some();
+        if let Some(d) = was { run.open(d); }
         let r = rename_in_fs(pid, old_ptr, new_ptr, flags);
         let dir = open && run.close();
         if mnt::moves::tables() != mounts && !mnt::moves::mine() && names.iter().any(|p| mnt::moves::may_touch(p)) { catch_up(&r, dir); }
@@ -20161,6 +20156,14 @@ fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Mess
     mv.finish(done);
     if done && !dirs.is_empty() { dirs.renamed(); }
     r
+}
+
+/// (Device, inode) of what is at the backing path `p`; a symlink at its end is not followed.
+pub fn file_id(p: &[u8]) -> Option<(u64, u64)> {
+    let mut z = p.to_vec(); // bounded: PATH_MAX
+    z.push(0);
+    let mut st = [0u8; STAT_SIZE];
+    (reply_val(&stat_common(z.as_ptr() as usize, st.as_mut_ptr() as usize, false)) >= 0).then(|| read_stat_id(st.as_ptr() as usize))
 }
 
 /// What can be seen to be wrong with a rename from `o` to `n` before it is tried, in the order of Linux. The filesystem checks
