@@ -236,10 +236,9 @@ fn igmp3_run(n: &str, body: fn(c_int) -> Result<(), String>) {
     let c = unsafe { libc::fork() };
     if c == 0 {
         if let Some((tun, _)) = child_tun(p[1], "igm", "10.78.0.1") {
-            // The C program's {I3,M6}_WANT returns from the case body before the line that copies the reason out, so a
-            // failed expectation inside a body was never reported (the case printed PASS). Kept as it was; the Err is dropped.
-            let _ = body(tun);
-            let why = String::new();
+            // The C program's {I3,M6}_WANT returned from the case body before the line that copies the reason
+            // out, so a failed expectation was never reported. Here the Err text goes to the parent.
+            let why = body(tun).err().unwrap_or_default();
             let why = why.chars().take(199).collect::<String>();
             write_fd(p[1], format!("{why}\0").as_bytes());
         }

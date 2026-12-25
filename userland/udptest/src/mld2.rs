@@ -155,7 +155,10 @@ fn m6_reports_child(tun: c_int) -> Result<(), String> {
     want!(s1 >= 0, "join G1: {}", strerror(errno()));
     m6_collect(tun, &mut o, DRAIN + 500);
     want!(o.bad.is_empty(), "{}", o.bad);
-    want!(m6_count(&o, 4, g1, 0, None) == 2, "join: TO_EX({{}}) x{} (want 2), reports {}", m6_count(&o, 4, g1, 0, None), o.nrep);
+    // RFC 3810 9.1 / 3376 8.1: Robustness Variable 2; the state-change report is sent once and retransmitted RV-1 more
+    // times (RFC 3810 6.1), so 2. Linux sends one more (3 on 7.x, measured, also without other joins), so RV..=RV+1 is
+    // accepted: anything else (none, one, or a flood) is a fault.
+    want!((2..=3).contains(&m6_count(&o, 4, g1, 0, None)), "join: TO_EX({{}}) x{} (want 2 or 3), reports {}", m6_count(&o, 4, g1, 0, None), o.nrep);
     want!(m6_any(&o, gn) == 0 && m6_any(&o, ga) == 0, "a node-local group or ff02::1 was reported");
     want!(o.nv1 == 0, "{} MLDv1 messages on a v2 interface", o.nv1);
     // source join on a fresh group: ALLOW_NEW(S9)
@@ -259,10 +262,9 @@ fn mld2_run(n: &str, body: fn(c_int) -> Result<(), String>) {
     let c = unsafe { libc::fork() };
     if c == 0 {
         if let Some((tun, _)) = child_tun(p[1], "igm", "10.78.0.1") {
-            // The C program's {I3,M6}_WANT returns from the case body before the line that copies the reason out, so a
-            // failed expectation inside a body was never reported (the case printed PASS). Kept as it was; the Err is dropped.
-            let _ = body(tun);
-            let why = String::new();
+            // The C program's {I3,M6}_WANT returned from the case body before the line that copies the reason
+            // out, so a failed expectation was never reported. Here the Err text goes to the parent.
+            let why = body(tun).err().unwrap_or_default();
             let why = why.chars().take(199).collect::<String>();
             write_fd(p[1], format!("{why}\0").as_bytes());
         }
