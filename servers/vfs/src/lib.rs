@@ -10793,7 +10793,7 @@ fn alias_mounts_for_reader(w: &mut Text, line: &mut dyn FnMut(&mut Text, &alias:
     let root = sched::current_root_arc();
     let ok = alias::each(&mut |r| {
         let mp = &r.mountpoint[..];
-        // MNT_NOSUID (not an enforced alias flag) stands for "printed nosuid": every alias mount but a suid-honouring f2fs one.
+        // MNT_NOSUID (not an enforced alias flag) stands for "printed nosuid": every alias mount but a suid-honouring f2fs, tmpfs or overlay one.
         let fl = alias::shown_flags(mp) | if alias::suid_at(mp) { 0 } else { mnt::MNT_NOSUID }
             | r.sb.filter(|_| r.fstype == "overlay").and_then(mnt::sb_root).map_or(0, |p| MOUNTS.lock().iter().any(|e| e.in_use && e.rdonly && e.prefix.as_bytes() == &p[..]) as u8 * mnt::MNT_RDONLY);
         match root.as_deref() {
@@ -11701,7 +11701,7 @@ fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>) -> Result<Vec<mnt::Mn
         }
         let xf = shown(&mp, &src);
         // A door closes with the mount in this namespace: the copy goes by the volume's own path.
-        let nosuid = if fs == "overlay" && alias::suid_at(&mp) { 0 } else { mnt::MNT_NOSUID };
+        let nosuid = if matches!(fs, "overlay" | "tmpfs") && alias::suid_at(&mp) { 0 } else { mnt::MNT_NOSUID };
         add(&mp, &own_path(&src), fs, &dev, nosuid | xf, made)?;
     }
     // Self-binds (`mount --bind /run/netns /run/netns`) are mount points too.

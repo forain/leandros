@@ -2778,7 +2778,7 @@ pub fn shown_below(path: &[u8], id: u32) -> Option<Vec<u8>> {
 }
 
 /// Does namespace path `path` lie under some alias mount point, or a self bind made nosuid? Every alias
-/// mount is nosuid: they put the kernel's own trees (/proc, /dev, /sys) and
+/// mount but a tmpfs or overlay instance or a further mount of an f2fs volume is nosuid: they put the kernel's own trees (/proc, /dev, /sys) and
 /// bind-mounted host directories (/tmp, /home) into chroot jails, and no
 /// set-ID program should gain privileges from a path that only exists to
 /// make a jail work. /proc/mounts lists them `nosuid`.
@@ -2812,6 +2812,16 @@ pub fn suid_at(mountpoint: &[u8]) -> bool {
 pub fn honours_suid(id: u32) -> bool {
     if let Some(a) = ALIASES.lock().iter().find(|a| a.gen == id) { return a.suid && a.flags & super::MNT_NOSUID == 0; }
     SELF_BINDS.lock().iter().find(|m| m.2 == id).map_or(false, |m| m.1 & super::MNT_NOSUID == 0)
+}
+
+/// Has the mount `id` a nosuid of its own? A tmpfs or overlay instance and a further mount of an f2fs volume; every other alias is nosuid.
+pub fn has_suid_flag(id: u32) -> bool {
+    ALIASES.lock().iter().any(|a| a.gen == id && match a.fstype {
+        "f2fs" => true,
+        "tmpfs" => tmpfs_inst_of(&a.source).is_some(),
+        "overlay" => overlay_inst_of(&a.source).is_some(),
+        _ => false,
+    })
 }
 
 /// Is `id` a further mount of an f2fs volume or an overlay with a root of its own, and do set-ID bits count on it?

@@ -738,6 +738,8 @@ unsafe fn listed_nosuid(mp: &[u8]) -> bool {
     seen && all
 }
 
+pub unsafe fn new_mount_ns() -> bool { syscall(NR_UNSHARE, 0x20000 as c_long) == 0 } // CLONE_NEWNS
+
 const UID_DIR: &[u8] = b"/run/user/7777\0";
 /// The folders with a set-uid program in each, and that file.
 const SHARED: [(&[u8], &[u8]); 4] = [(b"/tmp\0", b"/tmp/.privexec-su\0"), (b"/dev/shm\0", b"/dev/shm/.privexec-su\0"),
@@ -782,14 +784,25 @@ unsafe fn shared_bind(name: &[u8]) -> c_int {
     (!expect(name, ran, 1)) as c_int
 }
 
+/// A folder below /tmp bound onto itself.
+unsafe fn shared_self_bind(name: &[u8]) -> c_int {
+    let (d, bin) = (b"/tmp/.privexec-self\0", b"/tmp/.privexec-self/x\0");
+    mkdir(d.as_ptr(), 0o755);
+    let ok = mount(d.as_ptr(), d.as_ptr(), core::ptr::null(), MS_BIND, core::ptr::null()) == 0 && stage_copy(bin, 0o4755, false);
+    let ran = if ok { run_as_user(bin, b"--euid0\0", nothing) } else { None };
+    unlink(bin.as_ptr());
+    umount(d.as_ptr());
+    rmdir(d.as_ptr());
+    (!expect(name, ran, 1)) as c_int
+}
+
 /// /tmp, /dev/shm, /run/user and /run/user/<uid> are nosuid from the start, whatever a mount or remount says, in namespace 0
 /// and in another one.
 unsafe fn test_shared_folders() -> c_int {
-    const CLONE_NEWNS: c_long = 0x20000;
     mkdir(UID_DIR.as_ptr(), 0o755);
     let mut f = shared_ignored(b"shared_folders_nosuid\0", false);
     f += if remount_all(0) { shared_ignored(b"shared_folders_remounted\0", false) } else { fail_at(b"shared_folders_remounted\0", 1); 1 };
-    f += shared_bind(b"shared_folder_bind\0");
+    f += shared_bind(b"shared_folder_bind\0") + shared_self_bind(b"shared_folder_self_bind\0");
     if fresh_tmpfs(UID_DIR) {
         f += shared_ignored(b"shared_folders_uid_mount\0", true);
         let r = mount(core::ptr::null(), UID_DIR.as_ptr(), core::ptr::null(), MS_REMOUNT, core::ptr::null()) == 0;
@@ -798,7 +811,7 @@ unsafe fn test_shared_folders() -> c_int {
     } else { fail_at(b"shared_folders_uid_mount\0", 1); f += 1; }
     let c = fork();
     if c == 0 {
-        if syscall(NR_UNSHARE, CLONE_NEWNS) != 0 { fail_at(b"shared_folders_ns\0", 1); _exit(1); }
+        if !new_mount_ns() { fail_at(b"shared_folders_ns\0", 1); _exit(1); }
         let mut f = shared_ignored(b"shared_folders_ns\0", false);
         f += if remount_all(0) && remount_all(MS_BIND) { shared_ignored(b"shared_folders_ns_remounted\0", false) }
              else { fail_at(b"shared_folders_ns_remounted\0", 1); 1 };
