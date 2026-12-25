@@ -584,11 +584,10 @@ pub(crate) fn nic_route_from(br: Sid, src: [u8; 4], d: [u8; 4]) -> Option<(u8, [
     Some((h.sid - 1, h.gw.unwrap_or(d), rt(h.sid - 1).cfg?.addr))
 }
 
-/// The next hop of an answer to `d` that leaves through `nic`, where the packet it answers came in.
-pub(crate) fn answer_hop(nic: u8, br: Sid, src: [u8; 4], d: [u8; 4]) -> Option<[u8; 4]> {
-    if !crate::vif::has_rules(0) { return nic_route(d).map(|(_, nh, _)| nh); }
-    match nic_route_from(br, src, d)? {
-        (n, nh, _) if n == nic => Some(nh),
-        _ => main_hop(d, Some(sid_of(nic))).map(|(_, h)| h.gw.unwrap_or(d)),
-    }
+/// The NIC and the next hop of an answer to `d`: `nic`, where the packet it answers came in, by a route of that NIC. When it has
+/// none (no gateway, and `d` is not in its network) the answer takes the route any packet to `d` would.
+pub(crate) fn answer_hop(nic: u8, br: Sid, src: [u8; 4], d: [u8; 4]) -> Option<(u8, [u8; 4])> {
+    let (n, nh, _) = nic_route_from(br, src, d)?;
+    if n == nic { return Some((n, nh)); }
+    Some(main_hop(d, Some(sid_of(nic))).map_or((n, nh), |(_, h)| (nic, h.gw.unwrap_or(d))))
 }

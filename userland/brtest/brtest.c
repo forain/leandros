@@ -2022,6 +2022,54 @@ static int nn_body(void) {
     if (!nn_poll(c, POLLIN, 8000) || read(c, b, 2) != 2) return 21;
     return !strcmp(b, "hi") ? 0 : 22;
 }
+/* `brtest nichop_serve`, the guest half of udppeertest.py --nichop: a namespace behind br0 whose UDP echo is published on port 8080
+ * of every NIC (8081 leads to a port nobody has), IPv4 and IPv6. It serves for three minutes and no case runs it. */
+static const char NH_RULES[] =
+ "table inet nichop {\n"
+ " chain FORWARD { type filter hook forward priority filter; policy accept;\n }\n"
+ " chain PREROUTING { type nat hook prerouting priority dstnat; policy accept;\n"
+ "  meta nfproto ipv4 udp dport 8080 dnat ip to 10.97.0.2:90\n  meta nfproto ipv4 udp dport 8081 dnat ip to 10.97.0.2:91\n"
+ "  meta nfproto ipv6 udp dport 8080 dnat ip6 to [fd97::2]:90\n  meta nfproto ipv6 udp dport 8081 dnat ip6 to [fd97::2]:91\n }\n"
+ "}\n";
+static int ip6_forward_set(int on);
+static int nichop_body(void) {
+    alarm(180);
+    int s = nl_sock(), idx = link_get(s, "eth0", NULL, NULL);
+    if (!idx || addr_add(s, idx, "10.97.0.2", 24) || link_set_up(s, idx) || addr6_add(s, idx, "fd97::2", 64)) return 1;
+    if (route_default(s, idx, "10.97.0.1") || route6_default(s, idx, "fd97::1")) return 2;
+    int u = socket(AF_INET6, SOCK_DGRAM, 0), off = 0;
+    struct sockaddr_in6 a = { .sin6_family = AF_INET6, .sin6_port = htons(90) };
+    setsockopt(u, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);
+    if (bind(u, (struct sockaddr *)&a, sizeof a)) return 3;
+    char ch = 'r'; write(done_[1], &ch, 1);
+    for (;;) {
+        char b[256]; struct sockaddr_in6 p; socklen_t pl = sizeof p;
+        ssize_t n = recvfrom(u, b, sizeof b, 0, (struct sockaddr *)&p, &pl);
+        if (n >= 0) sendto(u, b, n, 0, (struct sockaddr *)&p, pl);
+    }
+}
+static void nichop_serve(void) {
+    int s = nl_sock();
+    unsigned char brmac[6] = { 0x02, 0x00, 0x5e, 0x97, 0x00, 0x0a };
+    int ok = br_new(s, "br0", brmac) == 0, bidx = link_get(s, "br0", NULL, NULL);
+    ok = ok && bidx > 0 && addr_add(s, bidx, "10.97.0.1", 24) == 0 && link_set_up(s, bidx) == 0 && addr6_add(s, bidx, "fd97::1", 64) == 0
+        && ip_forward_set(1) == 0 && ip6_forward_set(1) == 0;
+    CHECK("nichop_serve: bridge", ok);
+    FILE *fp = fopen("/tmp/nh.nft", "w");
+    if (fp) { fputs(NH_RULES, fp); fclose(fp); }
+    CHECK("nichop_serve: rules", system("nft -f /tmp/nh.nft") == 0);
+    pid_t c = spawn_ns(nichop_body);
+    int fc = c > 0 ? netns_fd_of(c) : -1;
+    ok = fc >= 0 && veth_new_m(s, "vethN", "eth0", fc, bidx) == 0;
+    if (fc >= 0) close(fc);
+    int iv = link_get(s, "vethN", NULL, NULL);
+    char ch = 'g';
+    ok = ok && iv > 0 && link_set_up(s, iv) == 0 && write(ctl[1], &ch, 1) == 1 && rd_to(done_[0], &ch) == 1;
+    CHECK("nichop_serve: server", ok);
+    printf("nichop_serve: %s\n", nfail ? "FAILED" : "READY");
+    fflush(stdout);
+    if (c > 0) { if (nfail) kill(c, SIGKILL); wait_child(c); }
+}
 static void nn_case(const char *name, int mode) {
     char msg[120];
     int s = nl_sock();
@@ -3144,6 +3192,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "-h") && i + 1 < argc) g_http = argv[++i];
         else g_only = argv[i];
     }
+    if (g_only && !strcmp(g_only, "nichop_serve")) { nichop_serve(); return nfail ? 1 : 0; }
     if (want("veth_pair")) veth_pair();
     if (want("accept_ns")) accept_ns();
     if (want("veth_tcp_reap")) veth_tcp_reap();

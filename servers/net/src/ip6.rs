@@ -920,6 +920,13 @@ pub(crate) fn nic_route6(dst: [u8; 16]) -> Option<(u8, [u8; 16], [u8; 16])> {
     Some((id, gw.unwrap_or(dst), src))
 }
 
+/// [`iface::answer_hop`] for IPv6.
+pub(crate) fn answer_hop6(nic: u8, d: [u8; 16]) -> Option<(u8, [u8; 16])> {
+    if is_link_local(&d) { return Some((nic, d)); }
+    let (_, _, oif, gw) = best(&d, Some(iface::sid_of(nic))).or_else(|| best(&d, None))?;
+    Some((oif.checked_sub(2)? as u8, gw.unwrap_or(d)))
+}
+
 /// True when `a` is an address of this host's initial namespace (NIC, loopback, any ns-0 link).
 pub(crate) fn is_host6(a: &[u8; 16]) -> bool {
     if addrs6().iter().any(|x| &x.addr == a) { return true; }

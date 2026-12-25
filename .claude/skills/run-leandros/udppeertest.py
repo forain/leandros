@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""udppeertest.py [aarch64|x86_64] [--keep] -- the guest's IPv4/UDP/TCP edges
+"""udppeertest.py [aarch64|x86_64] [--keep] [--nichop] -- the guest's IPv4/UDP/TCP edges
 against a real wire: a host-side Python peer speaking raw Ethernet frames to a
 second guest NIC (lane udp2).
 
@@ -44,6 +44,11 @@ Every frame in and out is logged to <outdir>/peer-frames.log.
 Then, in the guest: `/bin/udptest peer 10.9.0.1 10.9.0.2` (userland/udptest/
 peer.c). Prints that output and the peer stats, then
 `udppeertest: PASS|FAIL` (PASS iff the run printed `0 failed` and exited 0).
+--nichop runs the two-NIC cases instead (nichop() below): the peer is also a
+router (DHCP option 3, router advertisements), while eth0 keeps the preferred
+default route. A sender beyond that router asks a port published into a network
+namespace (`brtest nichop_serve`); the answer and the ICMP error must leave by
+eth1 to the peer's MAC, not towards the gateway of eth0.
 Exit 0 iff PASS. UDPPEER_ARGS adds guest arguments (e.g. `-x peer_mdns`). Run id `<caller>-udppeer`; outputs under $UDPPEER_OUT
 (default /tmp/udppeer-<arch>).
 """
@@ -72,6 +77,11 @@ BCAST = b"\xff" * 6
 PEER_IP = "10.9.0.1"
 GUEST_IP0 = "10.9.0.2"
 BCAST_IP = "10.9.0.255"
+# nichop: the peer as a router, and the senders beyond it (documentation networks)
+PEER_LL6 = "fe80::50:45ff:fe45:5201"
+PFX6 = "2001:db8:90:0"
+GUEST_IP6 = "2001:db8:90:0:50:45ff:fe45:5202"
+FAR4, FAR6 = "198.51.100.7", "2001:db8:ffff::7"
 MTU = 1500
 
 
@@ -205,6 +215,9 @@ class Peer:
         self.reasm_done = set()
         self.igmp = {}
         self.thread = None
+        self.router = False
+        self.answers = []  # nichop: (what, dst MAC, src address, dst address, ports or type/code)
+        self.wrong_hops = set()  # nichop: addresses asked for on this wire that are not the peer's
 
     # logging / io
     def logline(self, d, msg):
@@ -293,6 +306,41 @@ class Peer:
                 self.on_fragment(ip, src_mac)
             else:
                 self.on_l4(ip, ip["payload"], src_mac)
+                self.note_answer(4, f[:6], ip["src"], ip["dst"], ip["proto"], ip["payload"])
+        elif et == 0x86dd and self.router and len(f) >= 62:
+            src, dst = (socket.inet_ntop(socket.AF_INET6, f[o:o + 16]) for o in (22, 38))
+            b = f[54:]
+            if f[20] == 58 and b[0] == 133:
+                self.send_ra()
+            elif f[20] == 58 and b[0] == 135 and len(b) >= 24 and f[22:38] != bytes(16):
+                tgt = socket.inet_ntop(socket.AF_INET6, b[8:24])
+                if tgt == PEER_LL6:
+                    na = struct.pack("!BBHI", 136, 0, 0, 0xe0000000) + b[8:24] + b"\x02\x01" + PEER_MAC
+                    self.send_ip6(PEER_LL6, src, 58, na, src_mac, hlim=255)
+                else:
+                    self.wrong_hops.add(tgt)
+            self.note_answer(6, f[:6], src, dst, f[20], b)
+
+    # nichop
+    def note_answer(self, ver, dmac, src, dst, proto, p):
+        if not self.router or dst not in (FAR4, FAR6) or len(p) < 8:
+            return
+        if proto == 17:
+            self.answers.append((ver, "udp", mac_s(dmac), src, dst, struct.unpack("!HH", p[:4])))
+        elif proto in (1, 58):
+            self.answers.append((ver, "icmp", mac_s(dmac), src, dst, (p[0], p[1])))
+
+    def send_ip6(self, src, dst, proto, p, dmac, hlim=64):
+        s, d = (socket.inet_pton(socket.AF_INET6, a) for a in (src, dst))
+        at = 6 if proto == 17 else 2
+        c = csum(s + d + struct.pack("!II", len(p), proto) + p) or 0xffff
+        p = p[:at] + struct.pack("!H", c) + p[at + 2:]
+        self.send_frame(eth(dmac, PEER_MAC, 0x86dd, struct.pack("!IHBB", 6 << 28, len(p), proto, hlim) + s + d + p))
+
+    def send_ra(self):
+        ra = (struct.pack("!BBHBBHII", 134, 0, 0, 64, 0, 1800, 0, 0) + b"\x01\x01" + PEER_MAC
+              + struct.pack("!BBBBIII", 3, 4, 64, 0xc0, 3600, 1800, 0) + socket.inet_pton(socket.AF_INET6, PFX6 + "::"))
+        self.send_ip6(PEER_LL6, "ff02::1", 58, ra, bytes.fromhex("333300000001"), hlim=255)
 
     def on_arp(self, b, src_mac):
         if len(b) < 28:
@@ -304,6 +352,8 @@ class Peer:
         if op == 1 and tpa == PEER_IP:
             rep = struct.pack("!HHBBH", 1, 0x0800, 6, 4, 2) + PEER_MAC + ip_a(PEER_IP) + sha + ip_a(spa)
             self.send_frame(eth(sha, PEER_MAC, 0x0806, rep))
+        elif op == 1 and self.router and tpa != spa and not tpa.startswith(("10.9.0.", "169.254.")):
+            self.wrong_hops.add(tpa)
 
     # reassembly of the guest's fragments
     def on_fragment(self, ip, src_mac):
@@ -449,7 +499,7 @@ class Peer:
             return
         rt = 2 if mt == 1 else 5
         opts = (bytes([53, 1, rt]) + bytes([54, 4]) + ip_a(PEER_IP) + bytes([51, 4]) + struct.pack("!I", 3600)
-                + bytes([1, 4]) + ip_a("255.255.255.0") + b"\xff")
+                + bytes([1, 4]) + ip_a("255.255.255.0") + (bytes([3, 4]) + ip_a(PEER_IP) if self.router else b"") + b"\xff")
         rep = (struct.pack("!BBBB4sHH", 2, 1, 6, 0, xid, 0, struct.unpack("!H", flags)[0])
                + b"\0\0\0\0" + ip_a(GUEST_IP0) + ip_a(PEER_IP) + b"\0\0\0\0" + chaddr + b"\0" * 192
                + b"\x63\x82\x53\x63" + opts)
@@ -575,13 +625,69 @@ def running_arch():
     return None
 
 
+def nichop(peer, sh, scale):
+    """The answer to a sender beyond eth1's router leaves by eth1 to that router, although eth0 has the preferred default route."""
+    def until(cond, secs):
+        t0 = time.time()
+        while time.time() - t0 < secs * scale:
+            if cond():
+                return True
+            time.sleep(0.2)
+        return cond()
+
+    res = []
+
+    def check(name, ok, detail=""):
+        res.append(bool(ok))
+        print(f"nichop {name}: {'PASS' if ok else 'FAIL'} {detail}".rstrip(), flush=True)
+
+    peer.send_ra()
+    want6 = socket.inet_pton(socket.AF_INET6, GUEST_IP6).hex()
+
+    def tentative_over():
+        m = re.search(rf"^{want6} \S+ \S+ \S+ (\S+)", sh("cat /proc/net/if_inet6", 30)[1], re.M)
+        return m is not None and not int(m.group(1), 16) & 0x40
+    check("address", until(tentative_over, 30), GUEST_IP6)
+    # Without this the cases below would pass with any choice of route.
+    r4 = [x.split() for x in sh("cat /proc/net/route", 30)[1].splitlines()]
+    d4 = sorted((int(x[6]), i, x[0]) for i, x in enumerate(r4) if len(x) > 7 and x[1] == "00000000")
+    r6 = [x.split() for x in sh("cat /proc/net/ipv6_route", 30)[1].splitlines()]
+    d6 = sorted((int(x[5], 16), i, x[9]) for i, x in enumerate(r6) if len(x) == 10 and x[0] == "0" * 32 and x[1] == "00" and x[9] != "lo")
+    check("eth0 is preferred", d4 and d6 and d4[0][2] == d6[0][2] == "eth0" and {x[2] for x in d4} == {x[2] for x in d6} == {"eth0", "eth1"}, f"v4 {d4} v6 {d6}")
+    sh("/bin/brtest nichop_serve > /tmp/nichop.log 2>&1 &", 30)
+    log = [""]
+
+    def served():
+        log[0] = sh("cat /tmp/nichop.log", 30)[1]
+        return "nichop_serve: READY" in log[0] or "nichop_serve: FAILED" in log[0]
+    until(served, 60)
+    check("server", "nichop_serve: READY" in log[0], "" if "nichop_serve: READY" in log[0] else log[0][-600:])
+    for ver, gip, far in ((4, GUEST_IP0, FAR4), (6, GUEST_IP6, FAR6)):
+        for port, kind, info in ((8080, "udp", None), (8081, "icmp", (3, 3) if ver == 4 else (1, 4))):
+            sport = 40000 + ver * 10 + port % 10
+            good = (ver, kind, mac_s(PEER_MAC), gip, far, info or (port, sport))
+            for _ in range(3):  # the first datagrams may be lost to address resolution
+                if ver == 4:
+                    peer.send_udp(far, gip, sport, port, b"nichop", GUEST_MAC0)
+                else:
+                    peer.send_ip6(far, gip, 17, struct.pack("!HHHH", sport, port, 14, 0) + b"nichop", GUEST_MAC0)
+                if until(lambda: good in peer.answers, 3):
+                    break
+            check(f"IPv{ver} {'answer' if kind == 'udp' else 'port unreachable'}", good in peer.answers,
+                  "" if good in peer.answers else f"no {good}; seen {peer.answers[-6:]}, next hops asked for on eth1 {sorted(peer.wrong_hops)}")
+    check("no foreign next hop on eth1", not peer.wrong_hops, " ".join(sorted(peer.wrong_hops)))
+    return all(res)
+
+
 def main(argv):
-    arch, keep = None, False
+    arch, keep, two_nics = None, False, False
     for a in argv:
         if a in ("aarch64", "x86_64"):
             arch = a
         elif a == "--keep":
             keep = True
+        elif a == "--nichop":
+            two_nics = True
         else:
             print(__doc__)
             return 2
@@ -613,7 +719,8 @@ def main(argv):
     psock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     psock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
     psock.bind(("127.0.0.1", pport))
-    peer = Peer(psock, qport, os.path.join(outdir, "peer-frames.log"))
+    peer = Peer(psock, qport, os.path.join(outdir, "nichop-frames.log" if two_nics else "peer-frames.log"))
+    peer.router = two_nics
     peer.start()
 
     virtio_extra = ",disable-legacy=on" if arch == "aarch64" else ""
@@ -670,6 +777,10 @@ def main(argv):
         _, rt = sh("cat /proc/net/route", 30)
         print("udppeertest: /proc/net/route\n" + rt.strip(), flush=True)
 
+        if two_nics:
+            ok = nichop(peer, sh, scale)
+            return 0 if ok else 1
+
         # Informational plumbing check (ARP + ICMP echo) when the image has ping.
         rc, pg = sh("command -v ping >/dev/null && ping -c 2 -W 2 10.9.0.1 || echo no-ping", 30)
         print(f"udppeertest: ping 10.9.0.1: {pg.strip()[-200:]}", flush=True)
@@ -687,7 +798,9 @@ def main(argv):
             shutil.copyfile(driver.SERIAL_FULL_LOG, os.path.join(outdir, "serial.log"))
         except Exception:  # noqa: BLE001
             pass
-        print(f"udppeertest: frame log {os.path.join(outdir, 'peer-frames.log')}", flush=True)
+        print(f"udppeertest: frame log {peer.log.name}", flush=True)
+        if two_nics:
+            print(f"udppeertest --nichop: {'PASS' if ok else 'FAIL'} ({arch})", flush=True)
         if not keep:
             subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)
             shutil.rmtree(tmp, ignore_errors=True)

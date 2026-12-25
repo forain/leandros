@@ -877,6 +877,7 @@ fn in_icmp_err(br: Sid, port: Sid, buf: &[u8]) -> bool {
         && e.seen_peer() == q.from && q.dst == q.from.0) else { return false };
     let (nic, nicip, nat, rip, rport) = (e.nic, e.nicip, e.nat, e.rip, e.rport);
     if buf[22] <= 1 { return true; }
+    let Some((nic, nh)) = crate::iface::answer_hop(nic, br, q.to.0, rip) else { return true };
     if nfnl::has_tables(0) {
         let Some(mut m) = rule_pkt(buf, br_if(br), false) else { return true };
         // An error goes the other way than the packet it is about.
@@ -885,7 +886,6 @@ fn in_icmp_err(br: Sid, port: Sid, buf: &[u8]) -> bool {
         e.mark = m.ctmark;
         if !ok { stat(S_ING_NFT); return true; }
     }
-    let Some(nh) = crate::iface::answer_hop(nic, br, q.to.0, rip) else { return true };
     let Some(nicmac) = drivers::netdev::get(nic as usize).and_then(|n| n.mac()) else { return true };
     let Some(mut f) = crate::try_copy(buf) else { return true };
     if !icmperr::write(&mut f, &icmperr::Error { src: nicip, dst: rip, proto: q.proto, from: (rip, rport), to: (nicip, nat) }) { return true; }
@@ -1219,6 +1219,7 @@ fn reply_in(br: Sid, port: Sid, f: &mut Vec<u8>, p: &Pkt) -> bool {
     let (nic, nicip, nat, peer) = (e.nic, e.nicip, e.nat, (e.rip, e.rport));
     let back = (e.via.1 != 0).then_some(nfnl::Nat::Dnat(peer.0, peer.1));
     if f[22] <= 1 { return true; }
+    let Some((nic, nh)) = crate::iface::answer_hop(nic, br, p.src, peer.0) else { return true };
     if nfnl::has_tables(0) {
         let Some(mut m) = rule_pkt(f, br_if(br), false) else { return true };
         (m.ct, m.reply, m.ctmark, m.local) = (nfnl::CT_EST, true, e.mark, back.is_some());
@@ -1226,7 +1227,6 @@ fn reply_in(br: Sid, port: Sid, f: &mut Vec<u8>, p: &Pkt) -> bool {
         e.mark = m.ctmark;
         if !ok { stat(S_ING_NFT); return true; }
     }
-    let Some(nh) = crate::iface::answer_hop(nic, br, p.src, peer.0) else { return true };
     let Some(nicmac) = drivers::netdev::get(nic as usize).and_then(|n| n.mac()) else { return true };
     f[22] -= 1;
     put_src(f, p, nicip, nat);

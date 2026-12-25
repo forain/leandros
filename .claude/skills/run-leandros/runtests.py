@@ -124,6 +124,7 @@ Options:
                              netroam  host:netroamtest.py alone
                              ec2init  host:ec2inittest.py alone (ec2init vs a fake IMDSv2 behind a slirp guestfwd)
                              a64its   host:a64itstest.py alone (aarch64 GICv3 ITS: virtio-net + NVMe on MSI-X LPIs, /proc/interrupts, gic.its=0 fallback)
+                             nichop   host:udppeertest.py --nichop alone (answers of a published port leave by the NIC they came in on)
                              udppeer  host:udppeertest.py alone (udptest peer vs a raw-frame host peer on a 2nd NIC)
                              v6inject host:v6injecttest.py alone (host-injected RA MTU option + DAD claims on a 2nd NIC)
                              svc      runit service tree: sshd under runsvdir restarts within 6 s of SIGKILL, a crash-looping service is rate-limited
@@ -625,6 +626,7 @@ ALONENEW = [
                 "host:stackoverflowtest.py",
                 "host:stdevtest.py",
                 "host:udppeertest.py",
+                "host:udppeertest.py --nichop",
                 "host:xfsnofailtest.py",
                 "host:xfsrotest.py",
                 "host:xfsrwmnt.py",
@@ -1616,6 +1618,7 @@ SUITES = {
                 # IP fragmentation, ICMP errors, IGMP, broadcast, cmsgs against
                 # a frame-level host peer on a second NIC: udppeertest.py.
                 "host:udppeertest.py",
+                "host:udppeertest.py --nichop",
                 # RA MTU option + NIC DADFAILED over a real wire: v6injecttest.py.
                 "host:v6injecttest.py"],
     # netroamtest.py alone.
@@ -1625,7 +1628,9 @@ SUITES = {
     # GICv3 ITS MSI/MSI-X on aarch64 (own boots, ~6 min TCG; aarch64 only, x86_64 skips).
     "a64its": ["host:a64itstest.py"],
     # udppeertest.py alone (udptest peer against the raw-Ethernet host peer).
-    "udppeer": ["host:udppeertest.py"],
+    "udppeer": ["host:udppeertest.py", "host:udppeertest.py --nichop"],
+    # Its two-NIC half alone: answers of a published port leave by the NIC the question came in on.
+    "nichop": ["host:udppeertest.py --nichop"],
     # v6injecttest.py alone (host-injected RA MTU option and DAD claims on a 2nd NIC).
     "v6inject": ["host:v6injecttest.py"],
     # linkmontest.py alone.
