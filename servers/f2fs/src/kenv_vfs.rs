@@ -22,6 +22,7 @@ pub mod mnt {
     pub const MNT_NOSUID: u8 = 2;
     pub const MNT_NODEV: u8 = 4;
     pub const MNT_NOEXEC: u8 = 8;
+    pub fn is_sb_path(_p: &[u8]) -> bool { false }
 }
 #[derive(Default, Clone, Copy)]
 pub struct MountFlags { pub rdonly: bool, pub nosuid: bool, pub nodev: bool, pub noexec: bool }

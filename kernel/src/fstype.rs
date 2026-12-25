@@ -319,6 +319,8 @@ pub(crate) fn mount_further(ty: &TypeRef, dev: usize, ns_mp: &[u8], fl: vfs_serv
     let m = MOUNTS.lock().iter().find(|m| m.dev == Some(dev)).cloned()?;
     let busy = Some(Err(-16));
     if is_remote(&m.serve) || m._ty.name() != ty.name() || !shares(ty.name()) || ns_mp == b"/" { return busy; }
+    // (A mount namespace of its own shows the instance it made, no other one.)
+    if vfs::mnt::is_sb_path(ns_mp) { return busy; }
     let Some(e) = vfs::mounts().find(|e| e.port == m.port) else { return busy };
     if e.rdonly != fl.rdonly || ns_mp == e.prefix.as_bytes() { return busy; }
     // By a door of its own, not by the path of the first mount: neither shows what is mounted on the other.

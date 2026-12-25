@@ -87,6 +87,9 @@ def main():
             check(f"{n}: two mounts, one volume", "A=0" in o and "B=0" in o and re.search(r"^new$", o, re.M) is not None and re.search(r"DEV (\d+) \1$", o, re.M) is not None, o)
             check(f"{n}: each has its line and its flags", re.search(rf"^{dev[n]} /mnt/a {ty} rw(?!.*noexec)", o, re.M) is not None and re.search(rf"^{dev[n]} /mnt/b {ty} rw.*noexec", o, re.M) is not None, o)
             check(f"{n}: refused read-only and on a file", re.search(r"RO=[1-9]", o) is not None and re.search(r"FILE=[1-9]", o) is not None, o)
+            # A mount namespace of its own shows the instance it made, no other one.
+            o = sh(f"/bin/busybox.static unshare -m {m} /mnt/c; echo NS=$?; grep -c '^{dev[n]} ' /proc/mounts")
+            check(f"{n}: refused in another mount namespace, nothing left behind", re.search(r"NS=[1-9]\d*\s+2$", o, re.M) is not None, o)
             o = sh("mount -o remount,ro /mnt/b; echo R=$?; echo n > /mnt/a/y 2>/dev/null && echo WROTE; grep -c ' /mnt/[ab] [a-z]* ro' /proc/mounts; umount /mnt/b; echo UB=$?; umount /mnt/a; echo UA=$?")
             check(f"{n}: umount of the second, then the first", "UB=0" in o and "UA=0" in o, o)
             o = sh(f"{m} /mnt/a; {m} /mnt/b; exec 7<>/mnt/a/x; umount /mnt/a; echo OWN=$?; exec 7>&-; exec 8<>/mnt/b/x; umount /mnt/a; echo FIRST=$?; ls /mnt/a | wc -l; echo late >&8; "
