@@ -1701,7 +1701,12 @@ unsafe fn handle_scope_cases(fd: c_int) -> i32 {
                 last = h;
                 sum += MIB as u64;
             }
-            if errno() != 12 || sum > limit + 1 || sum + 2 * (MIB as u64) < limit || before == 0 { _exit(3); }
+            let e = errno();
+            print_dec(b"  DUMB_PAGES_LIMIT mem_total_kib=", meminfo_kib(b"MemTotal:"));
+            print_dec(b"  DUMB_PAGES_LIMIT limit_mib=", limit);
+            print_dec(b"  DUMB_PAGES_LIMIT got_mib=", sum);
+            print_dec(b"  DUMB_PAGES_LIMIT errno=", e as u64);
+            if e != 12 || sum > limit + 1 || sum + 2 * (MIB as u64) < limit || before == 0 { _exit(3); }
             // Closed and not mapped: its pages can be had again.
             destroy_dumb(f, last);
             if buf(f, MIB) == 0 { _exit(4); }
@@ -1714,7 +1719,9 @@ unsafe fn handle_scope_cases(fd: c_int) -> i32 {
             if buf(f, MIB) == 0 { _exit(7); }
             _exit(0);
         }
-        check(b"DUMB_PAGES_LIMIT_PER_USER", status(child) == 0);
+        let rc = status(child);
+        if rc != 0 { print_dec(b"  DUMB_PAGES_LIMIT child_exit=", rc as u64); }
+        check(b"DUMB_PAGES_LIMIT_PER_USER", rc == 0);
     }
     for x in two { if x >= 0 { close(x); } }
 
