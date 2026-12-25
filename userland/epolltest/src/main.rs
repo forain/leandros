@@ -1794,23 +1794,36 @@ unsafe fn test_foreign_add_does_not_widen() -> bool {
     let quiet = epoll_wait(ep, out.as_mut_ptr(), 8, 400);
     let (_, q1) = epoll_sysstat();
     let p0 = epoll_parks();
-    let (_, n0) = epoll_sysstat();
-    let mut th: pthread_t = core::ptr::null_mut();
-    pthread_create(&mut th, core::ptr::null(), bench_noise, &mut a as *mut _ as *mut c_void);
-    let mut quit_seen = false;
+    // A host that stalls the guest inside one pass (a loaded Pi: load 10 on 4 cores) adds a millisecond to one run. A
+    // widened filter costs the same in every run, so the run is repeated up to three times, only when it is over the
+    // bound, and the least of them counts. Quiet 18 us, loaded 1.4 ms, widened 2 ms or more (HVF).
+    let bound = (10 * (q1 - q0)).max(400_000);
+    let mut quit_seen = true;
     let mut other = 0;
-    while !quit_seen {
-        let n = epoll_wait(ep, out.as_mut_ptr(), 8, 10_000);
-        if n <= 0 { break; }
-        for i in 0..(n as usize).min(8) {
-            if out[i].data.fd == quit { quit_seen = true; } else { other += 1; }
+    let mut busy_ns = i64::MAX;
+    let mut tries = 0;
+    while tries < 3 && busy_ns >= bound && quit_seen && other == 0 {
+        tries += 1;
+        quit_seen = false;
+        let (_, n0) = epoll_sysstat();
+        let mut th: pthread_t = core::ptr::null_mut();
+        pthread_create(&mut th, core::ptr::null(), bench_noise, &mut a as *mut _ as *mut c_void);
+        while !quit_seen {
+            let n = epoll_wait(ep, out.as_mut_ptr(), 8, 10_000);
+            if n <= 0 { break; }
+            for i in 0..(n as usize).min(8) {
+                if out[i].data.fd == quit { quit_seen = true; } else { other += 1; }
+            }
         }
+        pthread_join(th, core::ptr::null_mut());
+        let (_, n1) = epoll_sysstat();
+        busy_ns = busy_ns.min(n1 - n0);
+        if quit_seen { efd_drain(quit); }
     }
-    pthread_join(th, core::ptr::null_mut());
-    let (_, n1) = epoll_sysstat();
     let parks = epoll_parks() - p0; // system-wide: sshd-like broadcast waiters too
-    let (quiet_ns, busy_ns) = (q1 - q0, n1 - n0);
+    let quiet_ns = q1 - q0;
     write(1, b"  foreign_add_does_not_widen: pushes=400 kernel_ns=".as_ptr(), 51); write_i64(1, busy_ns);
+    write(1, b" tries=".as_ptr(), 7); write_i64(1, tries as i64);
     write(1, b" quiet_kernel_ns=".as_ptr(), 17); write_i64(1, quiet_ns);
     write(1, b" system_parks=".as_ptr(), 14); write_i64(1, parks);
     write(1, b" tcp_listener=".as_ptr(), 14); write_i64(1, listening as i64);
@@ -1822,7 +1835,7 @@ unsafe fn test_foreign_add_does_not_widen() -> bool {
     // passes (>= 2 ms on HVF, >= 20 ms on TCG). The floor absorbs one slow
     // pass under a loaded host.
     report(name, quiet == 0 && quit_seen && other == 0 && busy_ns >= 0
-                 && busy_ns < (10 * quiet_ns).max(400_000))
+                 && busy_ns < bound)
 }
 
 // ── 25. closing an AF_UNIX listener resets its pending connectors ──────────
