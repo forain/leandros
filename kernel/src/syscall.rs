@@ -17371,6 +17371,14 @@ fn own_proc_dir(kp: &KPath) -> Vec<u8> {
     v
 }
 
+/// The path without symbolic links of the directory that the user's path names and `kp` leads to: what getcwd shows, and what `..`
+/// goes up from. None: it is that of `kp`, or cannot be told, or the names lead somewhere else by now.
+fn linkless(path_ptr: usize, kp: &KPath) -> Option<Vec<u8>> {
+    let ns = resolve_scoped(AT_FDCWD, None, &copy_user_path(path_ptr).ok()?, 0, true).ok()?;
+    if ns == kp.ns_bytes() { return None; }
+    let there = KPath::from_ns(ns.clone()).and_then(|k| stat_id(&k)).ok()?;
+    (stat_id(kp) == Ok(there)).then_some(ns)
+}
 fn sys_chdir(path_ptr: usize) -> isize {
     let path = match resolve_user_path(path_ptr) { Ok(p) => p, Err(e) => return e };
     // chdir("/proc/self/fd/N") follows the magic link, as on Linux: it is
@@ -17404,7 +17412,7 @@ fn sys_chdir(path_ptr: usize) -> isize {
     let omsg = make_vfs_msg(vfs::VFS_OPEN, &[path.ptr() as u64, 0u64, 0]);
     let fd = vfs_reply_val(&vfs::handle(&omsg, pid));
     if fd < 0 { return fd; }
-    let named = match &raw { Some(r) => resolve_ns(r), None => Ok(own_proc_dir(&path)) };
+    let named = match &raw { Some(r) => resolve_ns(r), None => Ok(linkless(path_ptr, &path).unwrap_or_else(|| own_proc_dir(&path))) };
     let (ns, held) = match &named { Ok(n) => held_path(n, Some(fd as usize)), Err(_) => held_path(b"/", None) };
     close_opened(fd as usize);
     if let Err(e) = named { return e; }
@@ -17527,7 +17535,7 @@ fn sys_chroot(path_ptr: usize) -> isize {
     // by suffix, so a root joined as text under /proc would leak
     // /proc/self/status. Root into the empty read-only void directory instead
     // (Firefox's chroot("/proc/self/fdinfo") wants a root that holds nothing).
-    let ns = path.ns_bytes();
+    let ns = &linkless(path_ptr, &path).unwrap_or_else(|| path.ns_bytes().to_vec())[..]; // bounded: PATH_MAX
     let in_proc = ns == b"/proc" || ns.starts_with(b"/proc/");
     let new_root: &[u8] = if in_proc { vfs::VOID_ROOT } else { ns };
     // Decide whether the current cwd survives: keep it only if it is at or below
