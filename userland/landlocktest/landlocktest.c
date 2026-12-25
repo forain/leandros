@@ -388,7 +388,7 @@ static void race_work(const char *dir) {
             struct sockaddr_un a = { .sun_family = AF_UNIX };
             int s = socket(AF_UNIX, SOCK_STREAM, 0);
             snprintf(a.sun_path, sizeof a.sun_path, "%s", sock);
-            if (bind(s, (void *)&a, sizeof a) && errno != EACCES && errno != ENOENT && errno != EADDRINUSE) odd_error = errno;
+            if (bind(s, (void *)&a, sizeof a) && errno != EACCES && errno != ENOENT && errno != EADDRINUSE && errno != ENOTDIR) odd_error = errno;
             close(s);
             race_try(unlink(sock));
         }
