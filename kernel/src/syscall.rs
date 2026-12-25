@@ -13473,7 +13473,7 @@ pub(crate) fn mount_fuse(c: &MountCall<'_>) -> isize {
         if crate::f2fsfs::dev_mounted(d) || crate::f2fsfs::dev_detached(d) || crate::fstype::dev_mounted(d) { return -16; } // EBUSY
         Some(d)
     } else { None };
-    sys_mount_fuse(c.source, c.target.bytes(), c.fstype, c.flags, c.data, c.ex, dev)
+    sys_mount_fuse(c.source, c.target.bytes(), c.fstype, c.flags, c.data, c.ex, dev, false)
 }
 
 /// Resolve the block device of a block-backed mount (`probe` = the type's superblock test), apply
@@ -15147,6 +15147,11 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
     if sched::ns::current_userns() != 0 && ty.def().entry.flags & fscore::FsTypeFlags::USERNS_MOUNT == 0 { return -1; } // EPERM
     if let Err(e) = mount_data_check(&fstype, data_m) { return e; }
     let mflags0 = vfs::ms_to_mnt(0, flags, false);
+    #[cfg(feature = "drv-fuse-fs")]
+    if ty.name() == "fuse" {
+        let Ok(name) = core::str::from_utf8(&fstype) else { return -22 };
+        return mount_fuse_ns(mns, &tns, source_m, name, flags, data_m, ex, mflags0);
+    }
     match &fstype[..] {
         b"tmpfs" => {}
         b"proc" | b"sysfs" => {
@@ -15244,7 +15249,9 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
 
 /// mount(2) of a FUSE filesystem: `data` names the daemon's /dev/fuse fd.
 #[cfg(feature = "drv-fuse-fs")]
-fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra, dev: Option<usize>) -> isize {
+/// `hidden`: the root of a hidden superblock (a mount namespace of its own: the caller attaches it to that tree); `target` is then
+/// that root and is not looked at.
+fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra, dev: Option<usize>, hidden: bool) -> isize {
     let data = if data_m.is_null() { Vec::new() } else { match data_m.short() { Ok(v) => v, Err(e) => return e } };
     let mut opts = match core::str::from_utf8(&data).ok().and_then(fuse_server::parse_opts) { Some(o) => o, None => return -22 };
     let shown = vfs::FuseShown::parse(core::str::from_utf8(&data).unwrap_or(""), dev.is_some());
@@ -15257,13 +15264,15 @@ fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_
         Some(vfs::VnodeKind::DynamicDevice { port, dev_id, open_id }) if fuse_server::is_fuse_device(port, dev_id) => open_id,
         _ => return -9, // EBADF: not a /dev/fuse descriptor
     };
-    let mut st = [0u8; STAT_SIZE];
-    let mut tk = target.to_vec();
-    tk.push(0);
-    let m = make_vfs_msg(vfs::VFS_STAT, &[tk.as_ptr() as u64, st.as_mut_ptr() as u64]);
-    let r = vfs_reply_val(&vfs::handle(&m, pid));
-    if r < 0 { return r; }
-    if vfs::read_stat_mode(st.as_ptr() as usize) & 0o170000 != 0o040000 { return -20; }
+    if !hidden {
+        let mut st = [0u8; STAT_SIZE];
+        let mut tk = target.to_vec();
+        tk.push(0);
+        let m = make_vfs_msg(vfs::VFS_STAT, &[tk.as_ptr() as u64, st.as_mut_ptr() as u64]);
+        let r = vfs_reply_val(&vfs::handle(&m, pid));
+        if r < 0 { return r; }
+        if vfs::read_stat_mode(st.as_ptr() as usize) & 0o170000 != 0o040000 { return -20; }
+    }
     let prefix: &'static str = match core::str::from_utf8(target) {
         Ok(s) => alloc::boxed::Box::leak(alloc::string::String::from(s.trim_end_matches('/')).into_boxed_str()),
         Err(_) => return -22,
@@ -15461,6 +15470,60 @@ pub(crate) fn remount_fuse(_prefix: &str, port: u32, ro: bool, flags: Option<usi
     Some(fuse_server::remount(port, ro))
 }
 
+/// The rest of an unmount of the built-in FUSE server, `fuse_server::unmount` is through. `later`: what it said.
+#[cfg(feature = "drv-fuse-fs")]
+fn fuse_gone(gone: fuse_server::Gone, later: bool, lazy: bool) {
+    // Lazy: files and mappings keep the file system until the last one goes, and what is written may take the daemon a while.
+    let d = FuseDetached(gone);
+    if lazy && (later || !gone.shut(|| mmap_files_on_port(gone.port))) {
+        fscore::detach::register(alloc::sync::Arc::new(d));
+        crate::fsdetach::start_reaper();
+        crate::fstype::reap_detached(); // the last holder may have gone in the meantime
+    } else if gone.dev.is_some() {
+        // Until the daemon has answered DESTROY it writes the device, also when this process is killed.
+        let mark = gone.mark();
+        crate::fstype::unmount_apart(move || { gone.finish(); drop(mark); });
+    } else { gone.finish(); }
+}
+
+/// The destroy hook of the hidden superblock of a FUSE mount in a mount namespace of its own: the last mount node of it went.
+/// Lazy, as MNT_DETACH: open files keep the file system, and the daemon's answers are waited for in a thread of its own, not here
+/// (this may be a task that ends).
+#[cfg(feature = "drv-fuse-fs")]
+fn fuse_sb_destroy(root: &[u8]) {
+    let Ok(prefix) = core::str::from_utf8(root) else { return };
+    let Some((port, plen)) = vfs::route_port_of(root) else { return };
+    if plen != root.len() { return; }
+    let Ok((gone, later, _stay)) = fuse_server::unmount(prefix, port, true) else { return };
+    let d = FuseDetached(gone);
+    if later || fscore::detach::Detached::busy(&d) {
+        fscore::detach::register(alloc::sync::Arc::new(d));
+        crate::fsdetach::start_reaper();
+        crate::fstype::reap_detached();
+    } else {
+        let mark = gone.mark();
+        crate::fstype::unmount_apart(move || { gone.finish(); drop(mark); }, false);
+    }
+}
+
+/// mount(2) of a FUSE file system in a mount namespace of its own (Linux allows it to whoever may mount there): a hidden superblock
+/// holds the instance and each copy of the namespace's tree its reference, as for tmpfs.
+#[cfg(feature = "drv-fuse-fs")]
+fn mount_fuse_ns(mns: sched::ns::NsId, tns: &[u8], source_m: MStr, fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra, mflags: u8) -> isize {
+    if fstype.starts_with("fuseblk") { return -22; } // its device is claimed in the initial namespace only
+    let source = if source_m.is_null() { Vec::new() } else { match source_m.short() { Ok(v) => v, Err(e) => return e } };
+    let Ok(source) = core::str::from_utf8(&source) else { return -22 };
+    let (sb, root) = match vfs::mnt::sb_create("fuse", Some(fuse_sb_destroy)) { Ok(x) => x, Err(e) => return e as isize };
+    let r = sys_mount_fuse(source, &root, fstype, flags, data_m, ex, None, true);
+    if r != 0 { vfs::mnt::sb_put(sb); return r; }
+    crate::fstype::start_remote_flusher();
+    let fst: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(fstype).into_boxed_str());
+    let dev: &[u8] = if source.is_empty() { b"none" } else { source.as_bytes() };
+    let r = vfs::mnt::add_mount(mns, tns, &root, sb, fst, dev, mflags);
+    // The instance lives while a mount holds a reference; a failed attach leaves it with none, so putting it ends it.
+    match r { Ok(_) => 0, Err(e) => { vfs::mnt::sb_put(sb); e as isize } }
+}
+
 /// A lazily unmounted mount of the built-in FUSE server.
 #[cfg(feature = "drv-fuse-fs")]
 struct FuseDetached(fuse_server::Gone);
@@ -15496,17 +15559,7 @@ pub(crate) fn umount_fuse(target_str: &str, e: &vfs::MountEntry, umount_flags: u
     }
     // MNT_FORCE ended the connection already (`fuse_server::umount_begin`); it does not take away a mount in use.
     let (gone, later, _stay) = match fuse_server::unmount(target_str, e.port, umount_flags & 2 != 0) { Ok(g) => g, Err(e) => return Some(e as isize) };
-    // Lazy: files and mappings keep the file system until the last one goes, and what is written may take the daemon a while.
-    let d = FuseDetached(gone);
-    if umount_flags & 2 != 0 && (later || !gone.shut(|| mmap_files_on_port(gone.port))) {
-        fscore::detach::register(alloc::sync::Arc::new(d));
-        crate::fsdetach::start_reaper();
-        crate::fstype::reap_detached(); // the last holder may have gone in the meantime
-    } else if gone.dev.is_some() {
-        // Until the daemon has answered DESTROY it writes the device, also when this process is killed.
-        let mark = gone.mark();
-        crate::fstype::unmount_apart(move || { gone.finish(); drop(mark); });
-    } else { gone.finish(); }
+    fuse_gone(gone, later, umount_flags & 2 != 0);
     let r = 0;
     if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
     Some(r)

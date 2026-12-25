@@ -1,6 +1,7 @@
 //! Phase 17: a rename of a directory with a mount below it, which the daemon answers late. Meanwhile mounts and mount
 //! namespaces are made elsewhere, and when the renaming process is killed the mount still goes with the directory.
 //! So does one that is made while the rename runs, and one above which a rename is answered long after a signal.
+//! A FUSE file system is also mounted in a mount namespace of its own (Linux allows it): shown there only, gone with the mount or the namespace.
 use super::*;
 use super::phase8::wait_ms;
 
@@ -157,13 +158,49 @@ unsafe fn inside(m: i32) -> i32 {
     if FAILS != 0 { 1 } else { 0 }
 }
 
+const MN: &[u8] = b"/tmp/fusemnt10n\0";
+unsafe fn listed(w: &[u8]) -> bool {
+    let mut b = [0u8; 16384];
+    let n = slurp(b"/proc/self/mounts\0", &mut b).max(0) as usize;
+    b[..n].windows(w.len()).any(|x| x == w)
+}
+/// In a namespace of its own: mount a daemon at `MN`, see it listed and reachable. `leave`: end without umount(2).
+unsafe fn in_namespace(leave: bool) -> i32 {
+    if syscall1(SYS_UNSHARE10, NEWNS) != 0 { say(b"  unshare errno="); num(get_errno() as i64); say(b"\n"); return 1; }
+    let dev = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
+    let dp = fork();
+    if dp == 0 { daemon10(dev); }
+    let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
+    opts[3] = b'0' + (dev / 100 % 10) as u8; opts[4] = b'0' + (dev / 10 % 10) as u8; opts[5] = b'0' + (dev % 10) as u8;
+    let m = mount(b"ns10\0".as_ptr(), MN.as_ptr(), b"fuse.ns10\0".as_ptr(), 0, opts.as_ptr());
+    let e = get_errno();
+    close(dev);
+    let mut ok = m == 0;
+    if !ok { say(b"  mount errno="); num(e as i64); say(b"\n"); }
+    ok = ok && listed(b" /tmp/fusemnt10n fuse.ns10 rw,") && there(b"/tmp/fusemnt10n/d/m\0");
+    if ok && !leave { ok = umount2(MN.as_ptr(), 0) == 0 && !listed(b" /tmp/fusemnt10n "); }
+    kill_child(dp);
+    if ok { 0 } else { 1 }
+}
+unsafe fn mount_in_namespace() {
+    mkdir(MN.as_ptr(), 0o755);
+    for (leave, name) in [(false, &b"fuse10_mount_in_namespace\0"[..]), (true, b"fuse10_namespace_ends_mount\0")] {
+        let p = child(|| in_namespace(leave));
+        let r = wait_ms(p, 20_000);
+        if r == -1 { syscall2(SYS_KILL, p as usize, 9); }
+        // Nothing of it is in this namespace.
+        verdict(&name[..name.len() - 1], r == 0 && !listed(b" /tmp/fusemnt10n "));
+    }
+}
+
 pub unsafe fn phase17() {
+    mount_in_namespace();
     unlink(GO.as_ptr());
     unlink(NEW.as_ptr());
     for d in [M10, SRC, ELSE] { mkdir(d.as_ptr(), 0o755); }
     let f = open(b"/tmp/fuse10.src/t\0".as_ptr(), O_RDWR | O_CREAT, 0o644);
     if f >= 0 { close(f); }
-    // The daemon's mount is made in the initial namespace, the only one that FUSE can be mounted in; the other one has a copy.
+    // The daemon's mount is made in the initial namespace; the other one has a copy.
     let dev = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
     let dp = fork();
     if dp == 0 { daemon10(dev); }
