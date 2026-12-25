@@ -339,6 +339,52 @@ fn loopback_pair_connect_echo_fragmented_then_reconnect_with_stored_key() {
     assert!(vc2.commands.contains(&op::LINK_KEY_REPLY) && !vc2.commands.contains(&op::IO_CAP_REPLY));
 }
 
+/// What bthid does right after a pairing: SDP, its close, and then the HID
+/// channels at once. The device answers the close early or after everything.
+#[test]
+fn reports_arrive_on_channels_opened_right_after_pairing_and_sdp() {
+    for late in [false, true] {
+        let mut vc = Vc::new();
+        vc.peer_psms.push(1);
+        let mut h = ready(&mut vc, KeyStore::default());
+        let mut held = vec![];
+        let mut run = |vc: &mut Vc, h: &mut Host| loop {
+            let o = outs(h);
+            if o.is_empty() { return std::mem::take(&mut held); }
+            for r in o.iter().flat_map(|p| vc.handle(p)) {
+                // L2CAP disconnection response
+                if late && r[0] == hci::H4_ACL && le16(&r, 7) == 1 && r[9] == 0x07 { held.push(r); } else { h.on_packet(&r); }
+            }
+        };
+        let open = |h: &mut Host| match evs(h).pop() {
+            Some((3, Msg::ConnectResult { status: 0, cid, .. })) => cid,
+            e => panic!("{:?}", e),
+        };
+        h.request(3, Msg::Pair { addr: PAD });
+        run(&mut vc, &mut h);
+        h.request(3, Msg::Connect { req: 1, addr: PAD, psm: 1 });
+        run(&mut vc, &mut h);
+        let sdp = open(&mut h);
+        h.request(3, Msg::Close { cid: sdp });
+        h.request(3, Msg::Connect { req: 2, addr: PAD, psm: 0x11 });
+        let mut answers = run(&mut vc, &mut h);
+        let ctrl = open(&mut h);
+        h.request(3, Msg::Connect { req: 3, addr: PAD, psm: 0x13 });
+        answers.extend(run(&mut vc, &mut h));
+        let intr = open(&mut h);
+        assert_eq!(answers.len(), late as usize);
+        assert!(sdp != ctrl && ctrl != intr && intr != sdp);
+        let report = vec![0xa1, 1, 0];
+        let p = vc.l2(intr, &report);
+        h.on_packet(&p);
+        for a in answers { h.on_packet(&a); }
+        h.on_packet(&p);
+        let got: Vec<_> = evs(&mut h).into_iter().filter(|e| matches!(e.1, Msg::Recv { .. })).collect();
+        assert_eq!(got, vec![(3, Msg::Recv { cid: intr, data: report }); 2], "late {}", late);
+        assert_eq!(h.channel_count(), 2);
+    }
+}
+
 #[test]
 fn pair_request_renews_a_key_the_device_forgot() {
     let mut vc = Vc::new();
