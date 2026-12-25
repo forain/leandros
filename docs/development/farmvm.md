@@ -71,9 +71,11 @@ Findings (2026-12-08):
   script installs a wrapper prefix (`/opt/qemuprefix`, used through `LEANDROS_QEMU_PREFIX`) that
   rewrites `-accel tcg`. (Python `ctypes` also fails with `MemoryError` for the same reason, libffi
   closures; runtests does not need it.)
-- The prefix lives on the root fs because an absolute symlink on the non-root f2fs mount `/farm`
-  is re-rooted at that volume (documented limitation of `resolve_path_ex`; `ln -s /usr/share/qemu
-  /farm/x; ls /farm/x/` fails). Anything farm-side that keeps absolute symlinks on `/farm` will hit it.
+- The prefix lives on the root fs. Once an absolute symlink on the non-root f2fs mount `/farm` was
+  re-rooted at that volume by the old path walk (`ln -s /usr/share/qemu /farm/x; ls /farm/x/` failed).
+  That walk is gone: what a link names is looked up in the mount table again (see
+  [vfs.md](../servers/vfs.md)), so the limitation no longer holds. Not re-measured on the farm host;
+  the prefix was left where it is.
 - Copying images with `ssh ... 'cat > file'` is ~15 MB/s into the guest; two earlier attempts died
   after ~25-30 MB with "Connection closed by remote host" and then worked on retry (not reproduced).
 

@@ -1107,6 +1107,8 @@ SUITES = {
                 "host:uartgaptest.py", "host:conlosstest.py", "host:conlossnoisetest.py", "host:nvmemsixtest.py", "host:nvmedroptest.py", "host:a64itstest.py", "host:zen4boottest.py", "host:reboottest.py", "host:wdttest.py", "host:usbstalltest.py", *PARTS["host:espresettest.py"], "host:a64acpitest.py", "host:cmdlinetest.py", "host:kerneltagtest.py",
                 # Out-of-tree host suites that were solo-green 3x x86_64 KVM + aarch64 TCG (lane hostcov 2026-11-22): USB unplug, F2FS checkpoint, power control (~2-5 min each).
                 *PARTS["host:usbunplugtest.py"], "host:f2fscptest.py", "host:powerctltest.py",
+                # Uevent socket: MSG_CTRUNC and ENOBUFS after an overflow, with a USB keyboard hot-added over QMP (own boot with xhci; was in no suite).
+                "host:uevtesttest.py",
                 # Input event paths in the running VM (lane regresscov2; ~20 s total).
                 "host:evbtntest.py", "host:evclocktest.py", "host:hidkeytest.py",
                 # Root `podman run --rm alpine echo hi` (OCI masked /proc paths; lane procbind). Skips without the alpine image.

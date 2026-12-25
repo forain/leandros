@@ -252,6 +252,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_big_private_past_eof() { failures += 1; }
     if !test_prot_none_moves_nothing_behind() { failures += 1; }
     if !test_mprotect_hole() { failures += 1; }
+    if !test_wx_refused() { failures += 1; }
     if !test_proc_maps_names() { failures += 1; }
     if !test_evdev_copy_unfaulted() { failures += 1; }
     if !test_proc_reader_vs_busy() { failures += 1; }
@@ -1387,6 +1388,44 @@ unsafe fn test_mprotect_hole() -> bool {
     munmap(p.add(2 * PAGE) as _, PAGE);
     report(name, over == -12 && none == -12 && first & 0x7f == 11 && last == 0
         && ro && refused == -13 && behind == -12 && again == 0)
+}
+
+/// W^X: memory that is writable and executable at once is refused, by mmap (anonymous, file, shared) and by mprotect
+/// (from RW, from RX, over part of a mapping), with EINVAL; and a refused mprotect changes nothing: the old protection stays
+/// (an RX page still takes no store, an RW page still takes one).
+unsafe fn test_wx_refused() -> bool {
+    use leandros_libc::syscall::syscall6;
+    const PROT_EXEC: i32 = 4;
+    const MAP_SHARED: i32 = 0x01;
+    let name = b"wx_refused\0";
+    let map = |prot: i32, flags: i32, fd: i32| syscall6(nr::MMAP, 0, PAGE, prot as usize, flags as usize, fd as usize, 0);
+    let rwx = PROT_READ | PROT_WRITE | PROT_EXEC;
+    let mut ok = true;
+    let mut say = |bad: bool, m: &[u8]| if bad { ok = false; puts(m.as_ptr()); };
+    say(map(rwx, MAP_PRIVATE | MAP_ANONYMOUS, -1) != -22, b"  mmap RWX anonymous private: not EINVAL\0");
+    say(map(rwx, MAP_SHARED | MAP_ANONYMOUS, -1) != -22, b"  mmap RWX anonymous shared: not EINVAL\0");
+    say(map(PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1) != -22, b"  mmap WX: not EINVAL\0");
+    let fd = open(b"/bin/memtest\0".as_ptr(), 0 /* O_RDONLY */, 0);
+    if fd < 0 { puts(b"  open failed\0".as_ptr()); return report(name, false); }
+    say(map(rwx, MAP_PRIVATE, fd) != -22, b"  mmap RWX of a file, private: not EINVAL\0");
+    let good = map(PROT_READ | PROT_EXEC, MAP_PRIVATE, fd);
+    say(good < 0, b"  mmap RX of a file failed\0");
+    if good > 0 { munmap(good as usize as *mut u8, PAGE); }
+    close(fd);
+    let p = mmap(core::ptr::null_mut(), 3 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    if p as isize == -1 { return report(name, false); }
+    for i in 0..3 { core::ptr::write_volatile(p.add(i * PAGE), 1); }
+    say(mprotect_raw(p.add(PAGE), PAGE, rwx) != -22, b"  mprotect RW to RWX: not EINVAL\0");
+    say(mprotect_raw(p, 3 * PAGE, PROT_WRITE | PROT_EXEC) != -22, b"  mprotect RW to WX: not EINVAL\0");
+    static mut AT: *mut u8 = core::ptr::null_mut();
+    unsafe fn store() -> i32 { core::ptr::write_volatile(AT, 2); 0 }
+    for i in 0..3 { AT = p.add(i * PAGE); say(in_child(store) != 0, b"  a page is not writable after a refused mprotect\0"); }
+    say(mprotect_raw(p, 3 * PAGE, PROT_READ | PROT_EXEC) != 0, b"  mprotect RW to RX failed\0");
+    say(mprotect_raw(p.add(PAGE), PAGE, rwx) != -22, b"  mprotect RX to RWX: not EINVAL\0");
+    for i in 0..3 { AT = p.add(i * PAGE); say(in_child(store) & 0x7f != 11, b"  a page is writable after a refused mprotect\0"); }
+    say(mprotect_raw(p, 3 * PAGE, PROT_READ | PROT_WRITE) != 0, b"  mprotect RX to RW failed\0");
+    munmap(p, 3 * PAGE);
+    report(name, ok)
 }
 
 unsafe fn mprotect_raw(p: *mut u8, len: usize, prot: i32) -> isize {
