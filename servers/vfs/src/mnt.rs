@@ -1647,7 +1647,7 @@ pub fn shown_by(ns: NsId, target: &[u8]) -> Option<(SbId, Vec<u8>, &'static str)
     let g = NS.lock();
     let t = &g.get(&ns)?.mnts;
     let (i, off) = walk_idx(t, target)?;
-    (off == target.len() || target == b"/").then(|| (t[i].sb, t[i].root.to_vec(), t[i].fstype))
+    (off == target.len() || target == b"/").then(|| (t[i].sb, t[i].root.to_vec(), t[i].fstype)) // bounded: PATH_MAX
 }
 /// Where the tree of `ns` shows the whole volume with the backing root `root`: the first such mount that no other one covers.
 pub fn volume_name(ns: NsId, root: &[u8]) -> Option<Vec<u8>> {
