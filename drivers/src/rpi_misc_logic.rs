@@ -1286,6 +1286,8 @@ mod tests {
 
     #[test]
     fn a_command_without_data_goes_out_without_auto_cmd() {
+        extern crate std;
+        use std::vec::Vec;
         use sdgrant::*;
         /// Transfer Mode, with the Command register in the upper half of a 32-bit read, and the order of the writes.
         struct Host { tm: u32, log: Vec<(usize, u32)> }
