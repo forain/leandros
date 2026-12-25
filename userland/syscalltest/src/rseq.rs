@@ -248,6 +248,7 @@ pub fn rseq_cs_flags() {
 
 const CID_THREADS: usize = 3;
 static mut CID_AREA: [RseqArea; CID_THREADS] = [ZERO_AREA, ZERO_AREA, ZERO_AREA];
+static PARENT_CPU: AtomicI32 = AtomicI32::new(0);
 static CID_GO: AtomicI32 = AtomicI32::new(0);
 static CID_BAD: AtomicI32 = AtomicI32::new(0);
 static CID_READY: AtomicI32 = AtomicI32::new(0);
@@ -324,6 +325,107 @@ fn rseq_inherit_child(me: &str) -> c_int {
 pub fn rseq_inherit(me: &str) {
     let st = in_child(|| rseq_inherit_child(me), 20000);
     if exited_ok(st) { pass("rseq_inherit"); } else { fail!("rseq_inherit", "child status {}", hx(st as u32 as u64)); }
+}
+
+// u64 clone_look(area): clone(SIGCHLD), and cpu_id as the first instruction after it reads it, in the upper half.
+#[cfg(target_arch = "x86_64")]
+std::arch::global_asm!(
+    ".globl clone_look, clone_look_end",
+    "clone_look:",
+    "    mov r9, rdi",
+    "    mov eax, 56",
+    "    mov edi, 17",
+    "    xor esi, esi",
+    "    xor edx, edx",
+    "    xor r10d, r10d",
+    "    xor r8d, r8d",
+    "    syscall",
+    "    mov ecx, [r9 + 4]",
+    "    shl rcx, 32",
+    "    mov eax, eax",
+    "    or rax, rcx",
+    "    ret",
+    "clone_look_end:",
+);
+#[cfg(target_arch = "aarch64")]
+std::arch::global_asm!(
+    ".globl clone_look, clone_look_end",
+    "clone_look:",
+    "    mov x9, x0",
+    "    mov x8, #220",
+    "    mov x0, #17",
+    "    mov x1, xzr",
+    "    mov x2, xzr",
+    "    mov x3, xzr",
+    "    mov x4, xzr",
+    "    svc #0",
+    "    ldr w10, [x9, #4]",
+    "    mov w0, w0",
+    "    orr x0, x0, x10, lsl #32",
+    "    ret",
+    "clone_look_end:",
+);
+extern "C" { fn clone_look(); fn clone_look_end(); }
+
+/// clone_look in anonymous memory. A page of the program file may be missing in a new child: the fault for its first
+/// instruction would be a return to user mode of its own, and so would a write to the stack, as fork() of the library does.
+fn clone_look_copy() -> Option<extern "C" fn(*mut RseqArea) -> u64> {
+    unsafe {
+        let p = libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+        if p == libc::MAP_FAILED { return None; }
+        let from = clone_look as *const () as usize;
+        std::ptr::copy_nonoverlapping(from as *const u8, p as *mut u8, clone_look_end as *const () as usize - from);
+        #[cfg(target_arch = "aarch64")]
+        {
+            for a in (p as usize..p as usize + 64).step_by(4) { std::arch::asm!("dc cvau, {}", in(reg) a); }
+            std::arch::asm!("dsb ish");
+            for a in (p as usize..p as usize + 64).step_by(4) { std::arch::asm!("ic ivau, {}", in(reg) a); }
+            std::arch::asm!("dsb ish", "isb");
+        }
+        if libc::mprotect(p, 4096, libc::PROT_READ | libc::PROT_EXEC) != 0 { return None; }
+        Some(std::mem::transmute::<*mut c_void, extern "C" fn(*mut RseqArea) -> u64>(p))
+    }
+}
+
+/// Children that start on another CPU than their parent: how many, and how many of them found another CPU's number in
+/// the inherited area before their first system call.
+fn rseq_fork_cpu_child() -> c_int {
+    let a = main_area();
+    if rseq_call(a, SZ, 0, RSEQ_SIG) != 0 { return 10; }
+    let Some(look) = clone_look_copy() else { return 15 };
+    let (mut moved, mut wrong) = (0, 0);
+    for _ in 0..60 {
+        PARENT_CPU.store(cpu_id_of(a).0 as i32, SeqCst);
+        let r = look(a);
+        let (p, seen) = (r as u32 as pid_t, (r >> 32) as u32);
+        if p == 0 {
+            let (mut cpu, null) = (0u32, std::ptr::null_mut::<c_void>());
+            unsafe {
+                libc::syscall(libc::SYS_getcpu, &mut cpu as *mut u32, null, null);
+                libc::syscall(libc::SYS_exit_group, if seen == cpu { 0 } else { 1 } | if cpu == PARENT_CPU.load(SeqCst) as u32 { 0 } else { 2 });
+            }
+        }
+        if p < 0 { return 11; }
+        // Stay on this CPU, so that another one takes the child.
+        let end = now_ms() + 3;
+        while now_ms() < end { std::hint::spin_loop(); }
+        let mut st = 0;
+        if waitpid(p, Some(&mut st), 0) != p || !wifexited(st) { return 12; }
+        if wexitstatus(st) & 2 != 0 { moved += 1; wrong += wexitstatus(st) & 1; }
+    }
+    say!("  rseq_fork_cpu: {} of 60 children on another CPU, {} with a wrong cpu_id\n", moved, wrong);
+    // One may move between the look and the call.
+    if moved < 5 { 13 } else if wrong * 5 > moved { 14 } else { 0 }
+}
+
+pub fn rseq_fork_cpu() {
+    let n = "rseq_fork_cpu";
+    if ncpu() < 2 { skip(n, "(one CPU)"); return; }
+    let st = in_child(rseq_fork_cpu_child, 20000);
+    if exited_ok(st) { pass(n); }
+    else if wifexited(st) && wexitstatus(st) == 13 { skip(n, "(the children stayed on the CPU of the parent)"); }
+    else { fail!(n, "child status {}", hx(st as u32 as u64)); }
 }
 
 /// After execve: the registration is gone, so registering succeeds.
