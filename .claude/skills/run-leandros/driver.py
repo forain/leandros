@@ -869,6 +869,12 @@ def _nic_device(arch, virtio_extra=""):
         fwd3 += "".join(f",hostfwd={r}" for r in os.environ.get("LEANDROS_NIC3_HOSTFWD", "").split(",") if r)
         args += ["-netdev", f"user,id=net2,net=10.0.4.0/24{fwd3}",
                  "-device", f"virtio-net-pci,netdev=net2{virtio_extra},mac=02:57:53:00:00:02"]
+    # LEANDROS_NIC_DUMP=<dir>: the frames of the second and third card go to <dir>/net1.pcap, net2.pcap.
+    dump = os.environ.get("LEANDROS_NIC_DUMP")
+    if dump:
+        for a in [a for a in args if ",id=net" in a]:
+            nd = a.split(",id=", 1)[1].split(",", 1)[0]
+            args += ["-object", f"filter-dump,id=dump-{nd},netdev={nd},file={os.path.join(dump, nd)}.pcap"]
     return args
 
 

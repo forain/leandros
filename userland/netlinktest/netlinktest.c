@@ -1135,6 +1135,21 @@ static int nl_ask(int s, void *q, int len, int ty, char *first, int cap, int *er
     }
     return -1;
 }
+/* Does a line of what `cmd` prints have both `a` and `b`? The programs are those of the image (iproute2-ss, ethtool). */
+static int tool_says(const char *cmd, const char *a, const char *b) {
+    char line[1024], full[256], all[600] = "";
+    snprintf(full, sizeof full, "PATH=/usr/sbin:/sbin:/usr/bin:/bin; %s 2>&1", cmd);
+    fflush(stdout);
+    FILE *f = popen(full, "r");
+    int hit = 0;
+    while (f && fgets(line, sizeof line, f)) {
+        hit |= strstr(line, a) && strstr(line, b);
+        strncat(all, line, sizeof all - strlen(all) - 1);
+    }
+    int rc = f ? pclose(f) : -1;
+    if (!hit || rc) printf("# %s: rc %d: %s\n", cmd, rc, all);
+    return hit && rc == 0;
+}
 /* NETLINK_GENERIC (16): the number of a family by its name. */
 static void genl_tests(void) {
     struct { struct nlmsghdr h; unsigned char g[4]; unsigned short al, at; char name[12]; } q;
@@ -1170,6 +1185,7 @@ static void genl_tests(void) {
     CHECK("genl: ethtool says that lo is up", up == 1);
     strcpy(e.name, "zz");
     CHECK("genl: and that an unknown link is ENODEV", nl_ask(s, &e, sizeof e, id, got, sizeof got, &err) == 0 && err == ENODEV);
+    CHECK("genl: the ethtool program shows the link of lo", tool_says("ethtool lo", "Link detected", "yes"));
     close(s);
 }
 /* NETLINK_SOCK_DIAG (4): what ss reads. struct inet_diag_req_v2 and unix_diag_req by their bytes. */
@@ -1236,7 +1252,13 @@ static void sockdiag_tests(void) {
         memset(got, 0, sizeof got);
         CHECK("sock_diag: a unix socket has its peer", nl_ask(s, &q, sizeof q, 20, got, sizeof got, &err) == 1
               && *(unsigned short *)(got + 34) == 2 && *(unsigned *)(got + 36) == (unsigned)s1.st_ino);
+        char i0[24], i1[24];
+        snprintf(i0, sizeof i0, " %lu", (unsigned long)s0.st_ino); snprintf(i1, sizeof i1, " %lu", (unsigned long)s1.st_ino);
+        CHECK("sock_diag: ss shows both ends of a unix pair", tool_says("ss -Hxan", i0, i1));
     } else CHECK("sock_diag: socketpair", 0);
+    CHECK("sock_diag: ss shows the listener", tool_says("ss -Htln 'sport = :5093'", "LISTEN", "127.0.0.1:5093"));
+    CHECK("sock_diag: ss shows the details of the connection", tool_says("ss -Htin state established 'dport = :5093'", "mss:", "rtt:"));
+    CHECK("sock_diag: ss shows the UDP socket", tool_says("ss -Huan 'sport = :5093'", "UNCONN", "127.0.0.1:5093"));
     close(sp[0]); close(sp[1]);
     CHECK("sock_diag: UDP", diag_ask(s, AF_INET, 17, 1 << 7, 5093, got, sizeof got) == 1);
     int w = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);

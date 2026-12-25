@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pinned Alpine package set (latest-stable by default) for the LeandrOS image (stdlib only, no container).
 
-  alpine-lock.py refresh <arch> [--cached] [--generated]
+  alpine-lock.py refresh <arch> [--cached] [--generated] [--keep]   --keep: a package the lock has stays as it is, for a new line in world
   alpine-lock.py fetch   <arch>
   alpine-lock.py verify  <arch>
   alpine-lock.py generated <arch>   make the generated tar of the current lock again (container) and record its hash
@@ -648,7 +648,7 @@ def world_for(arch):
     return w
 
 
-def cmd_refresh(arch, cached, generated):
+def cmd_refresh(arch, cached, generated, keep_locked=False):
     global REL
     if not REL:
         old_rel = lock_release(arch)
@@ -657,6 +657,8 @@ def cmd_refresh(arch, cached, generated):
     world = world_for(arch)
     held = set(read_list(os.path.join(ADIR, "held")))
     idx = load_index(arch, cached)
+    if keep_locked:
+        idx.update({n: index_entry(arch, p) for n, p in read_lock(arch)[0].items()})
     chosen, heldrec = resolve(idx, world, held)
     _rel = REL
     old, _, gen = read_lock(arch) if os.path.exists(lock_path(arch)) else ({}, [], None)
@@ -1450,10 +1452,10 @@ def main(argv):
     if c == "_tar":
         return _tar(argv[2], argv[3])
     if len(argv) < 3 or argv[2] not in ARCHS:
-        die("usage: alpine-lock.py refresh|fetch|verify|generated|genlock|private|portlock|portpkgs|match|check|mirror <aarch64|x86_64> [--cached] [--generated]")
+        die("usage: alpine-lock.py refresh|fetch|verify|generated|genlock|private|portlock|portpkgs|match|check|mirror <aarch64|x86_64> [--cached] [--generated] [--keep]")
     arch, flags = argv[2], argv[3:]
     if c == "refresh":
-        cmd_refresh(arch, "--cached" in flags, "--generated" in flags)
+        cmd_refresh(arch, "--cached" in flags, "--generated" in flags, "--keep" in flags)
     elif c == "fetch":
         cmd_fetch(arch)
         private_files(arch)
