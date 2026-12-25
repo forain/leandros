@@ -4,7 +4,7 @@ The repository is one Cargo workspace for the kernel and its crates, a second wo
 
 ## Kernel workspace crates
 
-The root [`Cargo.toml`](../../Cargo.toml) lists these members. The release profile uses `lto = true`, `opt-level = "s"` and `panic = "abort"`.
+The root [`Cargo.toml`](../../Cargo.toml) lists these members. The release profile uses `lto = true`, `opt-level = 3` and `panic = "abort"`.
 
 | Crate | Purpose | Handbook |
 |---|---|---|
