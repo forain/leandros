@@ -1060,7 +1060,7 @@ fn t_irqctx() -> T {
     let wrong = sched::oom::for_kernel_failures();
     t.check(wrong.is_empty(), &format!("oom: who holds a lock others wait for does not wait for write-back as long as a program ({:?})", wrong));
     // A call of a threaded program holds its file for itself: the shortage in it is judged as that of any program.
-    match vfs::test_file_ref() {
+    match vfs_server::test_file_ref() {
         Some(f) => {
             let k0 = sched::ksync::current_klocks();
             let (soon, late) = (sched::oom::would_end_one(5_000), sched::oom::would_end_one(31_000));
