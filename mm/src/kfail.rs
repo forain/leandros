@@ -8,6 +8,8 @@
 //!   (with `kalloc.kill=1` one made under a lock is listed in the kernel log and served, see [`set_locked_hook`])
 //! * `size S [K]`: every heap allocation of at least S bytes from that tgid fails (simulated fragmentation), after the first K of
 //!   them (memory that runs out in the middle of a call)
+//! * `locked 1`: every heap allocation of that tgid at a place where the heap may not wait (under a spin lock) fails. A caller there
+//!   has to have its memory already or to cope
 //! * `order K`: every kernel-class buddy allocation of order >= K from that tgid fails
 //! * `pages`: every such allocation fails, single pages (user memory too) included (`order 0` disarms, like `0`).
 //!   A heap request of up to 32 KiB outside a nofail scope still gets its block when the caches have none: most such callers
@@ -61,7 +63,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, AtomicU32, Ordering::Relaxed};
 /// `kmem.failinj=1` at boot: the control file exists.
 pub static ENABLED: AtomicBool = AtomicBool::new(false);
 pub static ARMED: AtomicBool = AtomicBool::new(false);
-static MODE: AtomicU32 = AtomicU32::new(0); // 0 nth, 1 size, 2 order, 3 retry probe, 4 starve probe, 5 nofail force, 6 scatter
+static MODE: AtomicU32 = AtomicU32::new(0); // 0 nth, 1 size, 2 order, 3 retry probe, 4 starve probe, 5 nofail force, 6 scatter, 7 locked
 static TGID: AtomicU32 = AtomicU32::new(0);
 static LEFT: AtomicUsize = AtomicUsize::new(0);
 static SIZE: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -192,6 +194,7 @@ fn hit(size: usize, order: usize) -> bool {
         // Exactly the probe's order (>= 1), so a slab refill made by the OOM killer on the way is served.
         3 => return order != usize::MAX && (order == ORDER.load(Relaxed) || ORDER.load(Relaxed) == usize::MAX) && LEFT.fetch_update(Relaxed, Relaxed, |l| l.checked_sub(1)).is_ok(),
         4 => return order == ORDER.load(Relaxed) && crate::buddy::below_reserve(64),
+        7 => order == usize::MAX && !crate::slab::nofail::can_scope(), // where no scope serves it either
         5 => return false, // `nofail force`: see `injected_slow`
         _ => order != usize::MAX && order >= ORDER.load(Relaxed) && THROUGH.load(Relaxed) == 0,
     };
@@ -508,6 +511,7 @@ fn inject(tg: u32, cmd: &[u8]) -> Result<(), ()> {
         (b"size", Some(v)) => (1, parse_num(v).ok_or(())?),
         (b"scatterfail", Some(v)) => { SCATTER_LEFT.store(parse_num(v).ok_or(())?, Relaxed); return Ok(()); }
         (b"scatter", Some(v)) => (6, parse_num(v).ok_or(())?),
+        (b"locked", Some(v)) => (7, parse_num(v).ok_or(())?),
         (b"order", Some(v)) => (2, parse_num(v).ok_or(())?),
         (b"pages", Some(v)) => { arm_retry(tg, usize::MAX, parse_num(v).ok_or(())?); return Ok(()); }
         (b"pages", None) => {
@@ -565,5 +569,14 @@ mod tests {
         assert_eq!((try3(), fired(), locked()), ([false, true, false], 3, 1));
         inject(7, b"0").unwrap();
         assert_eq!(status()[3], 0); // it was reached
+        // `locked`: every request at a place that may not wait, and none elsewhere.
+        inject(7, b"locked 1").unwrap();
+        let may = &crate::slab::nofail::MAY_WAIT;
+        let before = may.swap(true, Relaxed);
+        assert_eq!([hit(12, usize::MAX), hit(5000, usize::MAX), hit(4096, 0)], [false; 3]);
+        may.store(false, Relaxed);
+        assert_eq!([hit(12, usize::MAX), hit(5000, usize::MAX), hit(4096, 0)], [true, true, false]);
+        may.store(before, Relaxed);
+        inject(7, b"0").unwrap();
     }
 }

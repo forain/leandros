@@ -510,16 +510,6 @@ impl TmpPool {
         self.fsck("release");
     }
 
-    /// Rename slot `idx` (named or not). Callers have length-checked.
-    pub(crate) fn set_path(&mut self, idx: usize, path: &[u8]) {
-        let named = self.e[idx].named();
-        if named { self.index_remove(idx); }
-        let n = path.len().min(MAX_TMP_PATH - 1);
-        self.e[idx].path = path[..n].to_vec();
-        if named { self.e[idx].on = crate::tmp_mnt_of(path); self.index_insert(idx); }
-        self.fsck("set_path");
-    }
-
     /// New paths for named slots, all at once: one may get the path that another one has. A directory comes before what is in it,
     /// and all of that is there too. Callers have length-checked.
     pub(crate) fn set_paths(&mut self, moves: alloc::vec::Vec<(usize, alloc::vec::Vec<u8>)>) {
@@ -535,19 +525,26 @@ impl TmpPool {
     /// Does named directory slot `dir` have any named child?
     #[inline] pub(crate) fn has_children(&self, dir: usize) -> bool { self.first[dir] != NIL }
 
-    /// Every named slot below directory slot `dir`, parents before their
-    /// children (a rename must re-path a directory before what it holds).
-    pub(crate) fn subtree(&self, dir: usize) -> alloc::vec::Vec<usize> {
-        let mut out = alloc::vec::Vec::new();
-        let mut c = self.first[dir];
-        while c != NIL { out.push(c as usize); c = self.next[c as usize]; }
-        let mut i = 0;
-        while i < out.len() {
-            let mut c = self.first[out[i]];
-            while c != NIL { out.push(c as usize); c = self.next[c as usize]; }
-            i += 1;
-        }
-        out
+    /// Every named slot below directory slot `dir`, parents before their children (a rename must re-path a directory before what it
+    /// holds). It allocates nothing: the pool's lock is held.
+    pub(crate) fn below(&self, dir: usize) -> impl Iterator<Item = usize> + '_ {
+        let mut at = dir;
+        core::iter::from_fn(move || {
+            let mut to = self.first[at];
+            while to == NIL {
+                if at == dir { return None; }
+                to = self.next[at];
+                if to == NIL { at = self.parent[at] as usize; if at == dir { return None; } }
+            }
+            at = to as usize;
+            Some(at)
+        })
+    }
+
+    /// The first named slot below `dir`, or `dir` itself, that has nothing below it: taken out one after the other, that is all.
+    pub(crate) fn leaf(&self, mut dir: usize) -> usize {
+        while self.first[dir] != NIL { dir = self.first[dir] as usize; }
+        dir
     }
 
     /// Named slot `idx` leaves the index and its user's count of names.
@@ -736,7 +733,7 @@ mod tests {
             let (pa, pb) = (t.e[a].path.clone(), t.e[b].path.clone());
             let mut m: Vec<(usize, Vec<u8>)> = Vec::new();
             for (top, from, to) in [(a, &pa, &pb), (b, &pb, &pa)] {
-                for i in core::iter::once(top).chain(t.subtree(top)) { m.push((i, [&to[..], &t.e[i].path[from.len()..]].concat())); }
+                for i in core::iter::once(top).chain(t.below(top)) { m.push((i, [&to[..], &t.e[i].path[from.len()..]].concat())); }
             }
             t.set_paths(m);
             assert_eq!(t.verify(), 0);
@@ -749,5 +746,23 @@ mod tests {
         }
         assert!(t.find(b"/tmp/b/s").is_none() && t.find(b"/tmp/q/x/s/d").is_none());
         assert_eq!((t.dir_nlink(7), t.dir_nlink(4), t.dir_nlink(1), t.root_nlink(0)), (3, 3, 2, 4));
+    }
+
+    /// The walk below a directory finds all of it, parents first, and nothing beside it; leaf by leaf it can be taken out.
+    #[test]
+    fn walk() {
+        let mut t = pool(&[(b"/tmp/a", true), (b"/tmp/a/s", true), (b"/tmp/a/s/f", false), (b"/tmp/a/s/e", true), (b"/tmp/a/g", false),
+                           (b"/tmp/b", true), (b"/tmp/b/x", false), (b"/tmp/a/s/e/z", false), (b"/tmp/a/t", true)]);
+        for (dir, n) in [(0, 6), (1, 3), (3, 1), (5, 1), (8, 0)] {
+            let got: Vec<usize> = t.below(dir).collect();
+            let want: Vec<usize> = (0..9).filter(|&i| i != dir && crate::path_under(&t.e[i].path, &t.e[dir].path)).collect();
+            let mut sorted = got.clone();
+            sorted.sort();
+            assert_eq!((sorted, got.len()), (want, n));
+            for (k, &i) in got.iter().enumerate() { let p = t.parent[i] as usize; assert!(p == dir || got[..k].contains(&p)); }
+        }
+        let mut out = 0;
+        loop { let l = t.leaf(0); t.index_remove(l); out += 1; if l == 0 { break; } }
+        assert_eq!((out, t.find(b"/tmp/b/x"), t.find(b"/tmp/a/s")), (7, Some(6), None));
     }
 }

@@ -735,7 +735,7 @@ REGRESS2 = [
 # both moves to regress (FULL_OWN, FULL_GUEST or FULL_HOST).
 NIGHT_FIRST = [
                 *[alone(x) for x in (
-                    "aio", "cpuidlepoll", "cpuidleteo", "drm", "el2boot", "farun", "forkrestart", "fuseoom", "keysel", "memfdmemfs", "memfsall", "memlimits", "oomfail",
+                    "aio", "cpuidlepoll", "cpuidleteo", "el2boot", "farun", "forkrestart", "fuseoom", "keysel", "memfdmemfs", "memfsall", "memlimits", "oomfail",
                     "oomfloor", "oomtables", "smbus", "tasktabinj", "tmplazy", "uvc")],
                 "/bin/cgtest cpu", "/bin/exectest ptrace off", "/bin/i801test", "/bin/inotifytest force", "/bin/mmapfixrace brk",
                 "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug",
@@ -748,7 +748,7 @@ NIGHT_FIRST = [
 # Part of regress. FULL_OWN: suites that need boot options, RAM or devices of their own, each in its own VM; oldgreetd, because the
 # kernel remembers a graphical session (vttest begins some) and has another rule for input devices from then on.
 FULL_OWN = [alone(x) for x in (
-    "memcg", "oldgreetd", "oomkfail", "oomkheap", "oomklog", "oomknofail", "oomkscatter", "oomkslow", "pidwrap", "sleepclocks", "socknomem", "sysfs")]
+    "drm", "memcg", "oldgreetd", "oomkfail", "oomkheap", "oomklocked", "oomklog", "oomknofail", "oomkscatter", "oomkslow", "pidwrap", "sleepclocks", "socknomem", "sysfs")]
 FULL_GUEST = [
                 "/bin/ptytest", "/usr/libexec/leandros-sysbus seat-test", SYSBUS_CHECK, COSMICAPK_CHECK, MNT_CHECK, "/bin/mountopt",
                 "/bin/mnttest nsrun", "/bin/landlocktest", "/bin/sigtest faultvma", "/bin/scmtest udpmax",
@@ -1384,6 +1384,7 @@ SUITES = {
     "killmt": ["/bin/killmt 40 proclife", "/bin/pthreadtest killwait", "/bin/pthreadtest churn 5000", "/bin/futextest", "/bin/sigtest", "/bin/sigtest2"],  # threads killed or exec'd while siblings are inside the kernel
     "sockrace": ["/bin/sockrace"],  # a socket closed by one thread while another is inside a call on it: no other socket is touched
     "socknomem": ["/bin/sockrace -c nomem"],  # sockets closed by close, exit and the collector while the heap refuses 1 KiB and more (kmem.failinj=1, set below)
+    "sockclosebench": ["/bin/sockrace -b close"],  # speed test: ns per close of a socket with 0 and 2000 others open, and per socket at the end of a process
     "sockbench": ["/bin/sockrace -b"],  # speed test: ns per send+recv, alone, with a second thread, and a round trip between two threads
     "fposbench": ["/bin/fpostest -b /home"],  # speed test: ns per read/write/lseek/dup/close/fork/mmap/pipe on f2fs, alone, with a dup, with a second thread
     "oomsig": ["/bin/oomtest sigorder"],  # signals while no two pages in a row can be allocated (kmem.failinj=1, set below); also in regress
@@ -1401,6 +1402,7 @@ SUITES = {
     "kallocab": ["/bin/oomtest abench"],  # lane kallocpol A/B microbench (pipe/epoll create+close, fork, fork+exec); timing: run it with `fleet perf`
     "kallocsmoke": ["/bin/forktest", "/bin/exectest", "/bin/pipebw", "/bin/epolltest", "/bin/mqtest"],  # lane kallocpol: fork/exec, pipe, epoll, mq without the whole regress
     "oomkfail": ["/bin/oomtest kfail"],   # kernel-heap fault injection over a syscall corpus (kmem.failinj=1, set below)
+    "oomklocked": ["/bin/oomtest kfail-locked"],  # the same corpus and inotify, with every allocation under a spin lock refused (kmem.failinj=1, set below)
     # Discovery, not a gate: every allocation of the corpus fails once, with no list of known sites; a site without an error path ends
     # its process (KFAIL-KILLED), one under a spin lock still stops the kernel. Alone in its boot (knobs set below).
     "oomkfailkill": ["/bin/oomtest kfail"],
@@ -2948,7 +2950,7 @@ BY_HAND = {
     **dict.fromkeys(("gpuq", "venustest", "venusleak", "vkwlload", "straysweep", "memguard", "guiwalk", "virgl", "audio-session", "ffaudio",
                      "video", "gpugl", "clickmove", "ccterm", "bttest", "udevhot", "gpuev", "gpuevneg", "minimize", "notifpanel", "flathub",
                      "storeclick", "seatdesk"), _GL),
-    **dict.fromkeys(("fposbench", "kallocab", "openbench", "procbench", "sockbench", "tablebench", "wrbench"), _SPEED),
+    **dict.fromkeys(("fposbench", "kallocab", "openbench", "procbench", "sockbench", "sockclosebench", "tablebench", "wrbench"), _SPEED),
     **dict.fromkeys(("execsync", "tmpgrow", "userlimit", "vmascale"), _PLAIN),
     "taskmax": "needs a guest of 16 GB; run it after a change to the task tables",
     "forkscale": "needs a guest of 16 GB; run it after a change to the task tables",
@@ -3136,7 +3138,7 @@ def main(argv, _claimed=False):
         cmdline = "pm.s3=1 nosmp"
     # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)
     if cmdline is None:
-        cmdline = " ".join(dict.fromkeys(k for n, k in (("tmplazy", "mm.tmplazy=1"), ("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("forkrestart", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1"), ("memfdmemfs", "memfd.memfs=1"), ("f2fslxcp", "f2fs.lxcp=1")) if n in suites)) or None
+        cmdline = " ".join(dict.fromkeys(k for n, k in (("tmplazy", "mm.tmplazy=1"), ("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("forkrestart", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomklocked", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1"), ("memfdmemfs", "memfd.memfs=1"), ("f2fslxcp", "f2fs.lxcp=1")) if n in suites)) or None
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "smbus" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["i2c.stub=1"]))
     if "aio" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["aio=1"]))

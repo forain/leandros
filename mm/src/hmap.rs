@@ -7,7 +7,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use spin::Mutex;
 
-/// What can be a key: a number.
+/// What can be a key: a number, or what has one (keys that differ may have the same).
 pub trait Key: Copy + Eq { fn bits(self) -> usize; }
 impl Key for u32 { fn bits(self) -> usize { self as usize } }
 impl Key for usize { fn bits(self) -> usize { self } }
@@ -30,6 +30,10 @@ impl<K: Key, V, const B: usize> HMap<K, V, B> {
     pub fn is_empty(&self) -> bool { self.len == 0 }
     pub fn iter(&self) -> impl Iterator<Item = (K, &V)> {
         self.heads.iter().flat_map(|h| core::iter::successors(h.as_deref(), |n| n.next.as_deref())).map(|n| (n.key, &n.val))
+    }
+    /// The entries whose keys have the same `bits` as `k`, for keys of which only a part is looked for.
+    pub fn like(&self, k: K) -> impl Iterator<Item = (K, &V)> {
+        core::iter::successors(self.heads[Self::at(k)].as_deref(), |n| n.next.as_deref()).filter(move |n| n.key.bits() == k.bits()).map(|n| (n.key, &n.val))
     }
     pub fn values(&self) -> impl Iterator<Item = &V> { self.iter().map(|e| e.1) }
     /// `f` for each entry.
@@ -141,6 +145,20 @@ mod tests {
         }
         seen.sort();
         assert!(seen.into_iter().eq((0..100).filter(|k| k % 3 == 0)));
+    }
+
+    /// All entries of one number, though others share the chain and the numbers.
+    #[test]
+    fn like_finds_a_part() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct K(usize, u32);
+        impl Key for K { fn bits(self) -> usize { self.0 } }
+        let mut t = HMap::<K, u32, 2>::new();
+        for i in 0..30 { t.insert(Node::new(K(i as usize % 5, i), i)); }
+        let mut v: Vec<u32> = t.like(K(3, 0)).map(|e| *e.1).collect();
+        v.sort();
+        assert_eq!(v, [3, 8, 13, 18, 23, 28]);
+        assert_eq!((t.take(K(3, 8)).map(|n| n.val), t.like(K(3, 0)).count(), t.get(K(3, 9)).is_none()), (Some(8), 5, true));
     }
 
     /// An entry moves to another key in its own block, and a value that is there is replaced in place.

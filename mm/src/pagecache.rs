@@ -145,9 +145,74 @@ struct Cache {
     /// Clock hand: (key, page index) where the next scan starts.
     hand: (u64, u64),
     next_token: u32,
+    holds: [HoldEnt; HOLDS],
 }
 
-static CACHE: Mutex<Cache> = Mutex::new(Cache { files: BTreeMap::new(), hand: (0, 0), next_token: 1 });
+static CACHE: Mutex<Cache> = Mutex::new(Cache { files: BTreeMap::new(), hand: (0, 0), next_token: 1, holds: [HoldEnt::FREE; HOLDS] });
+
+/// Pages that a fault waits for, see [`hold`].
+const HOLDS: usize = 32;
+/// A hold this old may be replaced: its thread was removed while it slept in the read.
+const HOLD_NS: u64 = 30_000_000_000;
+
+#[derive(Clone, Copy)]
+struct HoldEnt {
+    key: u64,
+    pg: u64,
+    /// `now_ns` when taken or last asked about.
+    at: u64,
+    /// 0: a free entry.
+    id: u32,
+    /// The page was in the cache since the hold began.
+    seen: bool,
+}
+
+impl HoldEnt { const FREE: HoldEnt = HoldEnt { key: 0, pg: 0, at: 0, id: 0, seen: false }; }
+
+/// Entries of `holds` in use, so that who finds none does not look at the table. Changed under the cache lock.
+static NHOLDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Does a fault wait for this page? (cache lock held)
+#[inline]
+fn is_held(holds: &[HoldEnt; HOLDS], key: u64, pg: u64) -> bool {
+    NHOLDS.load(Ordering::Relaxed) != 0 && holds.iter().any(|h| h.id != 0 && h.key == key && h.pg == pg)
+}
+
+/// A page that reclaim (`drop_caches`, a shortage) leaves in the cache, from the read that brings it in until the fault has mapped
+/// it. Truncate and invalidation take it all the same: its data is out of date then. Release it with [`unhold`].
+pub struct Hold { slot: usize, id: u32 }
+
+/// Hold page `pg` of `key`, cached or not yet. None: all entries are in use.
+pub fn hold(key: u64, pg: u64) -> Option<Hold> {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let now = crate::paging::tlbstat::now_ns();
+    let mut c = cache_lock();
+    let slot = c.holds.iter().position(|h| h.id == 0)
+        .or_else(|| c.holds.iter().position(|h| now.saturating_sub(h.at) > HOLD_NS))?;
+    let id = NEXT.fetch_add(1, Ordering::Relaxed).max(1);
+    if c.holds[slot].id == 0 { NHOLDS.fetch_add(1, Ordering::Relaxed); }
+    c.holds[slot] = HoldEnt { key, pg, at: now, id, seen: false };
+    Some(Hold { slot, id })
+}
+
+/// Has the page been in the cache since the hold began? Also says that the holder is alive.
+pub fn hold_seen(h: &Hold) -> bool {
+    let now = crate::paging::tlbstat::now_ns();
+    let mut c = cache_lock();
+    let e = &mut c.holds[h.slot];
+    // Someone else's meanwhile: this one was too old. Nothing is known then, which counts as seen.
+    if e.id != h.id { return true; }
+    e.at = now;
+    e.seen
+}
+
+pub fn unhold(h: Hold) {
+    let mut c = cache_lock();
+    if c.holds[h.slot].id == h.id {
+        c.holds[h.slot] = HoldEnt::FREE;
+        NHOLDS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Published frames the cache holds.
 /// CACHE lock acquisitions / those that found it held (/proc/pcache
@@ -724,16 +789,31 @@ pub fn begin_fill(key: u64, pgoff: u64, want: usize) -> Option<(u32, usize)> {
 /// Every frame passed in is either taken by the cache or freed. Returns how
 /// many were published.
 pub fn end_fill(key: u64, token: u32, pgoff: u64, frames: &[usize], valid: usize) -> usize {
+    publish_fill(key, token, pgoff, frames, valid, false).0
+}
+
+/// [`end_fill`] of pages that hold a writer's bytes: they are dirty from the moment they are published, so whoever drops clean
+/// pages cannot take them in between. Returns the pages from the first on that are published and dirty; those after a rejected
+/// one stay clean, the caller writes them again.
+pub fn end_fill_dirty(key: u64, token: u32, pgoff: u64, frames: &[usize], valid: usize) -> usize {
+    publish_fill(key, token, pgoff, frames, valid, true).1
+}
+
+/// (pages published, pages from the first on published dirty).
+fn publish_fill(key: u64, token: u32, pgoff: u64, frames: &[usize], valid: usize, dirty: bool) -> (usize, usize) {
     let mut published = 0usize;
+    let mut dirtied = 0usize;
     let mut stale = 0usize;
     // One lock hold per 64 frames, the rejected ones in a bit mask: nothing here needs memory.
     for (c64, chunk) in frames.chunks(64).enumerate() {
         let mut freed = 0u64;
         {
             let mut c = cache_lock();
+            let c = &mut *c;
             match c.files.get_mut(&key) {
                 None => freed = u64::MAX,
                 Some(fe) => {
+                    let held = NHOLDS.load(Ordering::Relaxed) != 0;
                     for (j, &phys) in chunk.iter().enumerate() {
                         let i = c64 * 64 + j;
                         let pg = pgoff + i as u64;
@@ -754,6 +834,15 @@ pub fn end_fill(key: u64, token: u32, pgoff: u64, frames: &[usize], valid: usize
                         published += 1;
                         // Counted under the lock: whoever drops the page next must find it counted.
                         CACHED.fetch_add(1, Ordering::Relaxed);
+                        if held {
+                            for h in c.holds.iter_mut().filter(|h| h.id != 0 && h.key == key && h.pg == pg) { h.seen = true; }
+                        }
+                        if dirty && dirtied == i {
+                            p.seq = p.seq.wrapping_add(1);
+                            p.flags |= F_DIRTY;
+                            dirtied += 1;
+                            fe.note_dirty();
+                        }
                     }
                 }
             }
@@ -764,7 +853,7 @@ pub fn end_fill(key: u64, token: u32, pgoff: u64, frames: &[usize], valid: usize
     }
     bump(&COUNTERS.fills, published);
     bump(&COUNTERS.stale, stale);
-    published
+    (published, dirtied)
 }
 
 /// Remove the placeholders of fill `token` for `n` pages from `pgoff` (the
@@ -876,6 +965,7 @@ pub fn mark_dirty_run(key: u64, pgoff: u64, frames: &[usize], may: u64) -> u64 {
         let i = (pg - pgoff) as usize;
         if may >> i & 1 == 0 || p.state != ST_UPTODATE || p.phys != frames[i] { continue; }
         p.seq = p.seq.wrapping_add(1);
+        p.flags &= !F_ICLEAN;
         if p.flags & F_DIRTY == 0 { p.flags |= F_DIRTY; fresh += 1; }
         done |= 1 << i;
     }
@@ -1368,6 +1458,7 @@ fn reclaim_where(want: usize, scan: usize, may: impl Fn(usize) -> bool) -> usize
         let mut scanned = 0usize;
         {
             let mut c = cache_lock();
+            let c = &mut *c;
             if c.files.is_empty() { break; }
             let (mut hk, mut hp) = c.hand;
             let need = (want - freed).min(BATCH);
@@ -1407,6 +1498,7 @@ fn reclaim_where(want: usize, scan: usize, may: impl Fn(usize) -> bool) -> usize
                         p.flags &= !F_REF;
                         continue;
                     }
+                    if is_held(&c.holds, k, pg) { continue; }
                     victims.push((k, pg));
                 }
                 if let Some(pg) = stopped { hp = pg; break; }
@@ -1470,6 +1562,7 @@ pub fn emergency_reclaim(want: usize) -> usize {
     let irq = unsafe { arch_interrupt_save() };
     let mut freed = 0usize;
     if let Some(mut c) = CACHE.try_lock() {
+        let c = &mut *c;
         // Start at a rotating file so repeated emergencies spread out.
         let skip = EMERGENCY_HAND.fetch_add(1, Ordering::Relaxed) as usize % c.files.len().max(1);
         let n_files = c.files.len();
@@ -1481,10 +1574,10 @@ pub fn emergency_reclaim(want: usize) -> usize {
         for pass in 0..4 {
             let spare_ref = pass < 2;
             let first_half = pass % 2 == 0;
-            for (_, fe) in c.files.iter_mut().skip(if first_half { skip } else { 0 })
+            for (&key, fe) in c.files.iter_mut().skip(if first_half { skip } else { 0 })
                 .take(if first_half { n_files } else { skip })
             {
-                for (_, p) in fe.pages.iter_mut() {
+                for (&pg, p) in fe.pages.iter_mut() {
                     if freed >= want || scanned >= 1 << 18 { break; }
                     scanned += 1;
                     if p.state != ST_UPTODATE || p.phys == 0 || p.flags & F_DIRTY != 0 { continue; }
@@ -1493,6 +1586,7 @@ pub fn emergency_reclaim(want: usize) -> usize {
                         Some(1) => {}
                         _ => continue,
                     }
+                    if is_held(&c.holds, key, pg) { continue; }
                     if p.flags & F_MAPPED != 0 {
                         p.flags &= !F_MAPPED;
                         MAPPED.fetch_sub(1, Ordering::Relaxed);

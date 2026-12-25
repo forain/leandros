@@ -17,12 +17,16 @@
 //! moment (mounts) is a [`Kind::Pages`]: a snapshot in page-sized pieces ([`crate::text::Text`]). Neither needs two pages in
 //! a row, and both answer ENOMEM when memory is short.
 //!
-//! Locking: one spin lock around the tables, never held across a callback.
-use alloc::collections::BTreeMap;
+//! Locking: one spin lock around the tables, never held across a callback. The heap cannot wait under it, so what is allocated
+//! there may be refused: the maps have [`crate::stock`], the rest says ENOMEM or does without.
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 use spin::Mutex;
+
+use crate::room;
+use crate::stock::{claim, map, Map, Need};
 
 use crate::errno::*;
 use crate::text::Text;
@@ -73,7 +77,7 @@ pub type LinkFn = Arc<dyn Fn(&mut Vec<u8>) + Send + Sync>;
 pub type LinkFnCx = Arc<dyn Fn(&mut Vec<u8>, &Cx) + Send + Sync>;
 
 #[derive(Clone)]
-pub enum LinkTarget { Fixed(Vec<u8>), Dyn(LinkFn), DynCx(LinkFnCx) }
+pub enum LinkTarget { Fixed(Arc<[u8]>), Dyn(LinkFn), DynCx(LinkFnCx) }
 
 #[derive(Clone)]
 pub enum Kind {
@@ -103,7 +107,7 @@ pub struct Spec { pub kind: Kind, pub mode: u32, pub uid: u32, pub gid: u32, pub
 impl Spec {
     pub fn dir(mode: u32) -> Spec { Spec { kind: Kind::Dir(None), mode, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
     pub fn dir_with(p: Arc<dyn DirProvider>) -> Spec { Spec { kind: Kind::Dir(Some(p)), mode: 0o755, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
-    pub fn link(target: &[u8]) -> Spec { Spec { kind: Kind::Link(LinkTarget::Fixed(target.to_vec())), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
+    pub fn link(target: &[u8]) -> Spec { Spec { kind: Kind::Link(LinkTarget::Fixed(Arc::from(target))), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
     pub fn link_fn(f: LinkFn) -> Spec { Spec { kind: Kind::Link(LinkTarget::Dyn(f)), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
     pub fn link_cx(f: LinkFnCx) -> Spec { Spec { kind: Kind::Link(LinkTarget::DynCx(f)), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
     pub fn bin(data: &[u8], mode: u32) -> Spec { Spec { kind: Kind::Bin(data.into()), mode, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
@@ -224,17 +228,17 @@ pub trait DirProvider: Send + Sync {
 }
 
 struct Kids {
-    by_name: BTreeMap<Vec<u8>, u64>,
-    by_seq: BTreeMap<u64, u64>,
+    by_name: Map<Vec<u8>, u64>,
+    by_seq: Map<u64, u64>,
     next_seq: u64,
     ndirs: u32,
-    dyn_ids: BTreeMap<Vec<u8>, u64>,
+    dyn_ids: Map<Vec<u8>, u64>,
     /// Full listing of a provider with a static child set ([`DirProvider::static_listing`]), cached after one complete pass:
     /// (name, inode, kind) in cursor order. Dropped when the directory is renewed or retired.
     listing: Option<Arc<(u64, Vec<(alloc::borrow::Cow<'static, [u8]>, u64, DirKind, u64)>, Vec<u8>)>>,
 }
 impl Kids {
-    fn new() -> Kids { Kids { by_name: BTreeMap::new(), by_seq: BTreeMap::new(), next_seq: 1, ndirs: 0, dyn_ids: BTreeMap::new(), listing: None } }
+    fn new() -> Kids { Kids { by_name: map(), by_seq: map(), next_seq: 1, ndirs: 0, dyn_ids: map(), listing: None } }
 }
 
 struct Node {
@@ -251,6 +255,8 @@ struct Node {
     kids: Option<Kids>,
     /// Bumped by `notify`.
     ver: u64,
+    /// The node after this one in a list made with [`St::chain`].
+    next: Cell<u64>,
     /// chmod/chown overrides.
     mode: Option<u32>,
     uid: Option<u32>,
@@ -319,6 +325,12 @@ struct Handle { by: Option<Arc<dyn core::any::Any + Send + Sync>>, seq: Option<a
 struct HTab { slots: Vec<(u32, Option<Handle>)>, free: Vec<u32> }
 impl HTab {
     fn new() -> HTab { HTab { slots: Vec::new(), free: Vec::new() } }
+    /// Room for one more [`insert`](Self::insert), and for every slot in the list of free ones.
+    fn room(&mut self) -> R<()> {
+        if !self.free.is_empty() { return Ok(()); }
+        self.slots.try_reserve(1).map_err(|_| ENOMEM)?;
+        self.free.try_reserve(self.slots.len() + 1).map_err(|_| ENOMEM)
+    }
     fn insert(&mut self, h: Handle) -> u64 {
         match self.free.pop() {
             Some(i) => { let e = &mut self.slots[i as usize]; e.1 = Some(h); ((e.0 as u64) << 32) | (i as u64 + 1) }
@@ -343,24 +355,31 @@ impl HTab {
 }
 
 struct St {
-    nodes: BTreeMap<u64, Node>,
+    nodes: Map<u64, Node>,
     next_ino: u64,
     handles: HTab,
     /// (parent, name) of removed nodes -> (inode number, generation): a re-added node keeps its number with a
     /// higher generation, so handles from before the removal stay ESTALE and a number is never given to another name.
-    tombs: BTreeMap<(u64, Vec<u8>), (u64, u32)>,
+    tombs: Map<(u64, Vec<u8>), (u64, u32)>,
     /// Highest generation of any reaped provider node: a node interned afterwards starts above it, so a number that comes back
     /// (a reused pid, an ino the provider wants again) never matches a handle or dentry of the reaped node.
     gen_floor: u32,
     /// Number and generation of recently reaped provider nodes by (parent, name): a name that comes back keeps its inode number
     /// (stable ids across a remove and re-add) with a higher generation. Bounded: cleared when it grows past `RTOMBS_MAX`.
-    rtombs: BTreeMap<(u64, Vec<u8>), (u64, u32)>,
+    rtombs: Map<(u64, Vec<u8>), (u64, u32)>,
     /// Provider nodes interned since the last sweep for vanished ones.
     dyn_new: u32,
     /// Next node number the incremental sweep looks at (0 = from the start).
     sweep_cursor: u64,
     /// Stamps of reaped nodes, recycled for the next published one (see the hit path of `revalidate_ev`).
     stamp_pool: Vec<&'static Stamp>,
+}
+
+impl St {
+    /// Put node `i` in front of the list that starts at node `head` (0: empty). A walk of the tree needs no memory this way.
+    fn chain(&self, head: &mut u64, i: u64) {
+        if let Some(n) = self.nodes.get(&i) { n.next.set(*head); *head = i; }
+    }
 }
 
 pub struct Synth {
@@ -396,10 +415,10 @@ impl Synth {
 
     pub fn with_copy(name: &'static str, copy_out: fn(*mut u8, *const u8, usize) -> usize,
                      copy_in: fn(*mut u8, *const u8, usize) -> usize) -> Arc<Synth> {
-        let mut nodes = BTreeMap::new();
+        let mut nodes = map();
         nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, tok: 0, dead: false, dynamic: false,
-            kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0 });
-        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: BTreeMap::new(), gen_floor: 0, rtombs: BTreeMap::new(), dyn_new: 0, sweep_cursor: 0, stamp_pool: Vec::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC), page_ver: spin::Once::new(),
+            kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0, next: Cell::new(0) });
+        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: map(), gen_floor: 0, rtombs: map(), dyn_new: 0, sweep_cursor: 0, stamp_pool: Vec::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC), page_ver: spin::Once::new(),
             memo: MemoTab { slot: [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; MEMO_SLOTS] }, memo_key: spin::Once::new(), waker: spin::Once::new() })
     }
 
@@ -452,19 +471,21 @@ impl Synth {
 
     // ── tree building ───────────────────────────────────────────────────────────────────────
 
-    /// Inode number and generation for a new node `name` in `dir`: a removed name comes back with its old number and
+    /// Inode number and generation for a new node, `key` = (directory, name): a removed name comes back with its old number and
     /// a bumped generation, a fresh name gets a fresh number. `want`: the wanted inode number (0 = any); a number
     /// already taken by another node is not honoured.
-    fn alloc_ino(st: &mut St, dir: u64, name: &[u8], want: u64) -> (u64, u32) {
+    fn alloc_ino(st: &mut St, key: &(u64, Vec<u8>), want: u64) -> (u64, u32) {
         if want != 0 {
-            let gen = st.tombs.remove(&(dir, name.to_vec())).map_or(1, |(_, g)| g + 1);
+            let gen = st.tombs.remove(key).map_or(1, |(_, g)| g + 1);
             if want >= 2 && !st.nodes.contains_key(&want) { return (want, gen); }
         }
-        if let Some((ino, gen)) = st.tombs.remove(&(dir, name.to_vec())) { return (ino, gen + 1); }
-        if let Some((ino, gen)) = st.rtombs.remove(&(dir, name.to_vec())) { if !st.nodes.contains_key(&ino) { return (ino, gen + 1); } }
+        if let Some((ino, gen)) = st.tombs.remove(key) { return (ino, gen + 1); }
+        if let Some((ino, gen)) = st.rtombs.remove(key) { if !st.nodes.contains_key(&ino) { return (ino, gen + 1); } }
         let ino = st.next_ino; st.next_ino += 1;
         (ino, 1)
     }
+    /// The next insert into the node table.
+    fn need(st: &St) -> Need { Need::default().insert::<u64, Node>(st.nodes.len()) }
 
     /// Add (or replace) the static child `name` of directory `dir`; returns its inode number.
     pub fn add(&self, dir: u64, name: &[u8], spec: Spec) -> R<u64> { self.add_ino(dir, name, spec, 0) }
@@ -481,12 +502,15 @@ impl Synth {
             n.spec = spec; n.ver += 1;
             return Ok(old);
         }
-        let (ino, gen) = Self::alloc_ino(&mut st, dir, name, want);
+        let kn = st.nodes[&dir].kids.as_ref().ok_or(ENOTDIR)?.by_seq.len();
+        let _c = claim(Self::need(&st).insert::<Vec<u8>, u64>(kn).insert::<u64, u64>(kn)).ok_or(ENOMEM)?;
+        let (name, key) = (room::copy(name).map_err(|_| ENOMEM)?, (dir, room::copy(name).map_err(|_| ENOMEM)?));
+        let (ino, gen) = Self::alloc_ino(&mut st, &key, want);
         let kids = if is_dir { Some(Kids::new()) } else { None };
-        st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, tok: 0, dead: false, dynamic: false, kids, ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0 });
+        st.nodes.insert(ino, Node { parent: dir, name, spec, gen, tok: 0, dead: false, dynamic: false, kids, ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0, next: Cell::new(0) });
         let k = st.nodes.get_mut(&dir).unwrap().kids.as_mut().unwrap();
         let seq = k.next_seq; k.next_seq += 1;
-        k.by_name.insert(name.to_vec(), ino);
+        k.by_name.insert(key.1, ino);
         k.by_seq.insert(seq, ino);
         if is_dir { k.ndirs += 1; }
         Ok(ino)
@@ -527,13 +551,16 @@ impl Synth {
         k.by_name.remove(name);
         k.by_seq.retain(|_, v| *v != ino);
         if was_dir { k.ndirs -= 1; }
-        let mut stack = alloc::vec![ino];
-        while let Some(i) = stack.pop() {
-            if let Some(n) = st.nodes.remove(&i) {
-                stamp_reset(&n);
-                st.tombs.insert((n.parent, n.name.clone()), (i, n.gen));
-                if let Some(k) = n.kids { stack.extend(k.by_name.values().copied()); stack.extend(k.dyn_ids.values().copied()); }
-            }
+        let mut todo = 0;
+        st.chain(&mut todo, ino);
+        while todo != 0 {
+            let i = todo;
+            let Some(n) = st.nodes.remove(&i) else { break };
+            todo = n.next.get();
+            stamp_reset(&n);
+            if let Some(k) = &n.kids { for &c in k.by_name.values().chain(k.dyn_ids.values()) { st.chain(&mut todo, c); } }
+            // Without memory for the entry the name gets a new number when it comes back; the old one is never used again.
+            if let Some(_c) = claim(Need::default().insert::<(u64, Vec<u8>), (u64, u32)>(st.tombs.len())) { st.tombs.insert((n.parent, n.name), (i, n.gen)); }
         }
         Ok(())
     }
@@ -585,17 +612,17 @@ impl Synth {
     /// `notify`'d, so pollers get `POLLPRI|POLLERR`. Unknown path: no-op.
     pub fn refresh(&self, path: &str) {
         let Some(root) = self.resolve(path) else { return };
-        let mut todo = alloc::vec![root];
-        let mut dynamic = Vec::new();
-        {
-            let st = self.st.lock();
-            while let Some(i) = todo.pop() {
-                if let Some(k) = st.nodes.get(&i).and_then(|n| n.kids.as_ref()) {
-                    for &c in k.dyn_ids.values() { dynamic.push(c); todo.push(c); }
-                    for &c in k.by_name.values() { todo.push(c); }
+        let dynamic = room::gather(|| self.st.lock(), |st| st.nodes.len(), |st, dynamic| {
+            let mut todo = 0;
+            st.chain(&mut todo, root);
+            while let Some(n) = st.nodes.get(&todo) {
+                todo = n.next.get();
+                if let Some(k) = &n.kids {
+                    for &c in k.dyn_ids.values() { dynamic.push(c); st.chain(&mut todo, c); }
+                    for &c in k.by_name.values() { st.chain(&mut todo, c); }
                 }
             }
-        }
+        });
         for ino in dynamic {
             if self.revalidate_ev(ino, true).is_err() { continue; }
             self.notify(ino);
@@ -624,6 +651,22 @@ impl Synth {
     }
 
     /// The directory-entry type of node `ino` without building its attributes (no link-target call, no caller lookup).
+    /// The entries of a complete listing in the form `ReadDirSink::blob` takes. None: no memory.
+    fn listing_blob(acc: &[(alloc::borrow::Cow<'static, [u8]>, u64, DirKind, u64)]) -> Option<Vec<u8>> {
+        let rl = |name: &[u8]| (19 + name.len() + 1 + 7) & !7;
+        let mut blob = Vec::new();
+        blob.try_reserve_exact(acc.iter().map(|e| rl(&e.0)).sum()).ok()?;
+        for (name, ino, kind, next) in acc {
+            let end = blob.len() + rl(name);
+            blob.extend_from_slice(&ino.to_le_bytes());
+            blob.extend_from_slice(&(DYN_COOKIE + *next).to_le_bytes());
+            blob.extend_from_slice(&(rl(name) as u16).to_le_bytes());
+            blob.push(*kind as u8);
+            blob.extend_from_slice(name);
+            blob.resize(end, 0);
+        }
+        Some(blob)
+    }
     fn dirkind_of(st: &St, ino: u64) -> R<DirKind> {
         let n = st.nodes.get(&ino).ok_or(ESTALE)?;
         Ok(match &n.spec.kind {
@@ -663,7 +706,7 @@ impl Synth {
                     // Still held (open handles or a child that is): it leaves the name map; the sweep and the last release drop it.
                     if let Some(n) = st.nodes.get_mut(&ino) { n.name = Vec::new(); n.parent = dir; }
                 }
-                st.rtombs.remove(&(dir, name.to_vec()));
+                if !st.rtombs.is_empty() { st.rtombs.remove(&(dir, room::copy(name).map_err(|_| ENOMEM)?)); }
                 return Self::intern(st, dir, name, spec, tok, 0);
             }
             if let Some(k) = st.nodes.get_mut(&ino).and_then(|n| n.kids.as_mut()) { if renewed || !is_dir { k.listing = None; } }
@@ -678,12 +721,15 @@ impl Synth {
                 return Ok(ino);
             }
         }
-        let (ino, gen) = Self::alloc_ino(st, dir, name, want);
+        let kn = st.nodes.get(&dir).and_then(|n| n.kids.as_ref()).map_or(0, |k| k.dyn_ids.len());
+        let _c = claim(Self::need(st).insert::<Vec<u8>, u64>(kn)).ok_or(ENOMEM)?;
+        let (name, key) = (room::copy(name).map_err(|_| ENOMEM)?, (dir, room::copy(name).map_err(|_| ENOMEM)?));
+        let (ino, gen) = Self::alloc_ino(st, &key, want);
         let gen = gen.max(st.gen_floor.wrapping_add(1).max(1));
         st.dyn_new += 1;
-        st.nodes.insert(ino, Node { parent: dir, name: name.to_vec(), spec, gen, tok, dead: false, dynamic: true,
-            kids: if is_dir { Some(Kids::new()) } else { None }, ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0 });
-        if let Some(k) = st.nodes.get_mut(&dir).and_then(|n| n.kids.as_mut()) { k.dyn_ids.insert(name.to_vec(), ino); }
+        st.nodes.insert(ino, Node { parent: dir, name, spec, gen, tok, dead: false, dynamic: true,
+            kids: if is_dir { Some(Kids::new()) } else { None }, ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0, next: Cell::new(0) });
+        if let Some(k) = st.nodes.get_mut(&dir).and_then(|n| n.kids.as_mut()) { k.dyn_ids.insert(key.1, ino); }
         Ok(ino)
     }
 
@@ -752,12 +798,13 @@ impl Synth {
         let mut st = self.st.lock();
         let st = &mut *st;
         let pool = if st.nodes.get(&ino).map_or(false, |n| n.stamp.is_none()) { st.stamp_pool.pop() } else { None };
-        let Some(n) = st.nodes.get_mut(&ino) else { if let Some(s) = pool { st.stamp_pool.push(s); } return };
+        let Some(n) = st.nodes.get_mut(&ino) else { if let Some(s) = pool { let _ = room::push(&mut st.stamp_pool, s); } return };
         if !n.dynamic || n.dead || n.tok != tok || n.spec.uid != uid || n.spec.gid != gid || n.spec.gate.is_some() { return; }
         let s: &'static Stamp = match n.stamp { Some(s) => s, None => {
             let s: &'static Stamp = match pool {
                 Some(s) => { s.v.store(0, core::sync::atomic::Ordering::Release); s.ino.store(ino, core::sync::atomic::Ordering::Release); s }
-                None => alloc::boxed::Box::leak(alloc::boxed::Box::new(Stamp { ino: core::sync::atomic::AtomicU64::new(ino), v: core::sync::atomic::AtomicU64::new(0) })),
+                // Without a stamp the next check asks the provider again.
+                None => match try_box(Stamp { ino: core::sync::atomic::AtomicU64::new(ino), v: core::sync::atomic::AtomicU64::new(0) }) { Some(b) => alloc::boxed::Box::leak(b), None => return },
             };
             n.stamp = Some(s); s } };
         s.v.store(k, core::sync::atomic::Ordering::Release);
@@ -768,14 +815,17 @@ impl Synth {
     /// of every provider child, so handles taken before the removal stay ESTALE after the node is re-added.
     fn retire_dyn(st: &mut St, ino: u64) {
         RETIRE_EPOCH.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        let mut stack = alloc::vec![ino];
-        while let Some(i) = stack.pop() {
+        let mut todo = 0;
+        st.chain(&mut todo, ino);
+        while todo != 0 {
+            let i = todo;
             if let Some(n) = st.nodes.get_mut(&i) {
+                todo = n.next.get();
                 stamp_reset(n);
                 if !n.dead { n.gen += 1; n.dead = true; n.opens = st.handles.slots.iter().filter(|e| e.1.as_ref().map_or(false, |h| h.ino == i)).count() as u32; }
                 if let Some(k) = n.kids.as_mut() { k.listing = None; }
-                if let Some(k) = &n.kids { stack.extend(k.dyn_ids.values().copied()); }
             }
+            if let Some(k) = st.nodes.get(&i).and_then(|n| n.kids.as_ref()) { for &c in k.dyn_ids.values() { st.chain(&mut todo, c); } }
         }
     }
 
@@ -783,27 +833,35 @@ impl Synth {
     /// never handed out twice (see `gen_floor`), so a handle or dentry that still names a dropped node gets ESTALE.
     /// Returns true when `ino` itself was dropped.
     fn reap_dead(st: &mut St, ino: u64, self_too: bool) -> bool {
-        let kids: Vec<(Vec<u8>, u64)> = match st.nodes.get(&ino).and_then(|n| n.kids.as_ref()) {
-            Some(k) => k.dyn_ids.iter().map(|(a, b)| (a.clone(), *b)).collect(),
-            None => Vec::new(),
-        };
-        for (name, c) in kids {
-            if Self::reap_dead(st, c, true) {
-                if let Some(k) = st.nodes.get_mut(&ino).and_then(|n| n.kids.as_mut()) { if k.dyn_ids.get(&name) == Some(&c) { k.dyn_ids.remove(&name); } k.listing = None; }
-            }
+        // The subtree, each node before the one above it: a node is on `todo` until it goes to `done`.
+        let (mut todo, mut done) = (0, 0);
+        st.chain(&mut todo, ino);
+        while let Some(n) = st.nodes.get(&todo) {
+            let i = todo;
+            todo = n.next.get();
+            st.chain(&mut done, i);
+            if let Some(k) = &n.kids { for &c in k.dyn_ids.values() { st.chain(&mut todo, c); } }
         }
-        if !self_too { return false; }
-        let Some(n) = st.nodes.get(&ino) else { return false };
-        if !n.dead || n.opens != 0 || !n.dynamic || n.kids.as_ref().map_or(false, |k| !k.dyn_ids.is_empty() || !k.by_name.is_empty()) { return false; }
-        stamp_reset(n);
-        let (parent, name, gen, stamp) = (n.parent, n.name.clone(), n.gen, n.stamp);
-        st.gen_floor = st.gen_floor.max(gen);
+        while let Some(n) = st.nodes.get(&done) {
+            let i = done;
+            done = n.next.get();
+            if i == ino && !self_too { return false; }
+            let free = n.dead && n.opens == 0 && n.dynamic && n.kids.as_ref().map_or(true, |k| k.dyn_ids.is_empty() && k.by_name.is_empty());
+            if free { Self::drop_dead(st, i); }
+            if i == ino { return free; }
+        }
+        false
+    }
+    /// Take the retired node `ino` out of the tables.
+    fn drop_dead(st: &mut St, ino: u64) {
+        let Some(n) = st.nodes.remove(&ino) else { return };
+        stamp_reset(&n);
+        st.gen_floor = st.gen_floor.max(n.gen);
+        if let Some(s) = n.stamp { let _ = room::push(&mut st.stamp_pool, s); }
+        if let Some(k) = st.nodes.get_mut(&n.parent).and_then(|p| p.kids.as_mut()) { if k.dyn_ids.get(&n.name) == Some(&ino) { k.dyn_ids.remove(&n.name); } k.listing = None; }
         if st.rtombs.len() >= RTOMBS_MAX { st.rtombs.clear(); }
-        st.rtombs.insert((parent, name.clone()), (ino, gen));
-        st.nodes.remove(&ino);
-        if let Some(s) = stamp { st.stamp_pool.push(s); }
-        if let Some(k) = st.nodes.get_mut(&parent).and_then(|n| n.kids.as_mut()) { if k.dyn_ids.get(&name) == Some(&ino) { k.dyn_ids.remove(&name); } k.listing = None; }
-        true
+        // Without memory for the entry the name gets a new number when it comes back.
+        if let Some(_c) = claim(Need::default().insert::<(u64, Vec<u8>), (u64, u32)>(st.rtombs.len())) { st.rtombs.insert((n.parent, n.name), (ino, n.gen)); }
     }
 
     /// Drop `ino` if it is a retired node nothing holds, then its parent while that one is retired and empty too (the last
@@ -821,6 +879,7 @@ impl Synth {
     /// the last step), revalidates the live provider directories among them (a vanished one is retired and, with no open handle,
     /// dropped with its subtree) and drops retired nodes nothing holds. The cost stays O(1) per created node; the cursor wraps.
     fn sweep_step(&self) {
+        // What finds no room in the lists is looked at again on the next round.
         let mut dirs: Vec<u64> = Vec::new();
         let mut dead: Vec<u64> = Vec::new();
         {
@@ -831,8 +890,8 @@ impl Synth {
             for (i, n) in st.nodes.range(last + 1..) {
                 seen += 1; last = *i;
                 if n.dynamic {
-                    if n.dead { if n.opens == 0 { dead.push(*i); } }
-                    else if matches!(n.spec.kind, Kind::Dir(_)) { dirs.push(*i); }
+                    if n.dead { if n.opens == 0 { let _ = room::push(&mut dead, *i); } }
+                    else if matches!(n.spec.kind, Kind::Dir(_)) { let _ = room::push(&mut dirs, *i); }
                 }
                 if seen >= budget { break; }
             }
@@ -1056,38 +1115,44 @@ impl InodeOps for Synth {
         loop {
             batch.clear();
             {
-                let st = self.st.lock();
-                let kids = st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref());
+                // The provider allocates, so the lock is taken for each name only.
                 let known = |name: &[u8]| -> Option<u64> {
-                    let ino = *kids?.dyn_ids.get(p.key(name).as_deref().unwrap_or(name))?;
+                    let key = p.key(name);
+                    let st = self.st.lock();
+                    let ino = *st.nodes.get(&dir.0)?.kids.as_ref()?.dyn_ids.get(key.as_deref().unwrap_or(name))?;
                     let n = st.nodes.get(&ino)?;
                     if n.dead { None } else { Some(n.tok) }
                 };
                 p.dir_ents(cur, 64, &known, &mut batch);
             }
             if batch.is_empty() { break; }
-            let mut st = self.st.lock();
-            if !st.nodes.contains_key(&dir.0) { return Err(ESTALE); }
             for DirEnt { next, name, spec, tok, ino: want } in batch.drain(..) {
                 cur = next;
                 let key = p.key(&name);
                 let key = key.as_deref().unwrap_or(&name);
+                let mut st = self.st.lock();
+                if !st.nodes.contains_key(&dir.0) { return Err(ESTALE); }
                 let ino = match spec {
                     Some(spec) => Self::intern(&mut st, dir.0, key, spec, tok, want)?,
                     None => match st.nodes.get(&dir.0).and_then(|n| n.kids.as_ref()).and_then(|k| k.dyn_ids.get(key)).copied() { Some(i) => i, None => { record = false; continue } },
                 };
                 let kind = Self::dirkind_of(&st, ino)?;
+                let e = if plus { Some(self.entry_of(&st, ino)?) } else { None };
+                drop(st);
+                if !sink.push(&name, Ino(ino), e.as_ref().map_or(kind, |e| DirKind::from_mode(e.attr.mode)), DYN_COOKIE + cur, e) { return Ok(()); }
                 if acc.len() >= LISTING_MAX { record = false; acc = Vec::new(); }
-                if record { acc.push((name.clone(), ino, kind, cur)); }
-                if plus {
-                    let e = self.entry_of(&st, ino)?;
-                    if !sink.push(&name, Ino(ino), DirKind::from_mode(e.attr.mode), DYN_COOKIE + cur, Some(e)) { return Ok(()); }
-                } else if !sink.push(&name, Ino(ino), kind, DYN_COOKIE + cur, None) { return Ok(()); }
+                if record { acc.push((name, ino, kind, cur)); }
             }
         }
         if record && !acc.is_empty() {
-            let mut st = self.st.lock();
-            if let (Some(key), Some(k)) = (lkey, st.nodes.get_mut(&dir.0).and_then(|n| n.kids.as_mut())) { { let mut blob = Vec::new(); for (name, ino, kind, next) in acc.iter() { let rl = (19 + name.len() + 1 + 7) & !7; blob.extend_from_slice(&ino.to_le_bytes()); blob.extend_from_slice(&(DYN_COOKIE + *next).to_le_bytes()); blob.extend_from_slice(&(rl as u16).to_le_bytes()); blob.push(*kind as u8); blob.extend_from_slice(name); blob.resize(blob.len() + (rl - 19 - name.len()), 0); } k.listing = Some(Arc::new((key, acc, blob))); } }
+            // Only a shortcut for the next reader: without memory for it, there is none. Made without the lock.
+            if let Some((key, l)) = lkey.and_then(|key| Some((key, Self::listing_blob(&acc)?))) {
+                let new = crate::room::arc((key, acc, l)).ok();
+                let mut st = self.st.lock();
+                let old = match st.nodes.get_mut(&dir.0).and_then(|n| n.kids.as_mut()) { Some(k) if new.is_some() => core::mem::replace(&mut k.listing, new), _ => None };
+                drop(st);
+                drop(old);
+            }
         }
         Ok(())
     }
@@ -1149,6 +1214,7 @@ impl FileOps for Synth {
             // live node whose epoch is still current at release needs no node lookup there. Epoch 0 = opened on a retired node (counted).
             let seen = self.ver_of(n, tok);
             let epoch = if n.dead { n.opens += 1; 0 } else { RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire) };
+            stm.handles.room()?;
             break stm.handles.insert(Handle { by: by.take(), seq: None, snap: empty_snap(), have: false, seen, wr, tok, ino: ino.0, gen: n.gen, parent: n.parent, epoch });
         };
         let due = st.dyn_new >= 16;

@@ -15,6 +15,10 @@ its log and checks it:
                  root runs `vttest chvt 2` and starts MAME while the desktop
                  runs on VT1 (mame-vt-audio).
 
+With --wltrace the compositor logs its focus decisions and the protocol, and a
+run whose window never got the keyboard saves them from MAME's start on to
+focus-trace.txt and names the last ones in the result. Opt-in: it adds load.
+
 Exit code != 0 when either fails. Output: $MAMESESSION_OUT
 (default /tmp/mamesession)/run-<tag>/{mame.log,analysis.json}.
 """
@@ -50,6 +54,31 @@ os.makedirs(OUT, exist_ok=True)
 
 
 FOCUS = "[mame] key src=wayland enter focused=1"
+
+
+# --wltrace: what the compositor (cosmic_comp::shell::focus, smithay) and its protocol log say about the keyboard's focus.
+WLTRACE = "--wltrace" in A
+COMP_LOG = "/tmp/cosmic-comp-1000.log"
+COMP_WRAP = ("#!/bin/sh\n"
+             "export RUST_LOG=info,cosmic_comp::shell::focus=trace,smithay::input::keyboard=trace WAYLAND_DEBUG=server\n"
+             "exec /usr/libexec/lrf/cosmic-comp \"$@\" >>/tmp/cosmic-comp-$(id -u).log 2>&1\n")
+WRITE_WRAP = "printf %b '" + COMP_WRAP.replace("\n", "\\n") + "'"  # one line: it is typed at the serial shell
+# One pattern for grep -E in the guest and for re.
+GUEST_FILTER = ("Focus set|Focusing window|focus fixup|Restoring focus|popup grab|No client|set_keyboard_interactivity|get_keyboard|set_app_id"
+                "|wl_keyboard[#@][0-9]+[.](enter|leave)|(xdg|zwlr_layer)_[a-z0-9_]+[#@][0-9]+[.]destroy")
+FOCUS_LINE = re.compile(GUEST_FILTER)
+
+
+def install_trace():
+    """Put a wrapper in front of the compositor (root shell, before the login). The real program keeps its name."""
+    ds.sh("mkdir -p /usr/libexec/lrf; [ -e /usr/libexec/lrf/cosmic-comp ] || mv /bin/cosmic-comp /usr/libexec/lrf/cosmic-comp")
+    ds.sh(WRITE_WRAP + " > /bin/cosmic-comp; chmod 755 /bin/cosmic-comp")
+    ds.log(ds.sh("ls -l /bin/cosmic-comp /usr/libexec/lrf/cosmic-comp"))
+
+
+def focus_trace(text):
+    """The lines of a compositor log that say who has the keyboard; the keys themselves are left out."""
+    return [l.strip()[:300] for l in text.splitlines() if FOCUS_LINE.search(l)]
 
 
 def check(text):
@@ -88,8 +117,11 @@ def main():
     if ds.drv("login", "root", "root", str(int(60 * ds.SCALE)), t=900) != 0:
         sys.exit("serial login failed")
     ds.SER = driver._Serial()
+    trace = None
     ds.log(ds.sh(f"ls -l /bin/mame /{ROM}.zip"))
     ds.wait_for("greeter", ds.have("cosmic-greeter"), 120 * ds.SCALE)
+    if WLTRACE:
+        install_trace()  # the greeter's compositor runs already; the session starts the wrapper
     ds.SER.pump(3 * ds.SCALE)
     ds.typ("leandro"); ds.key("ret")
     ds.wait_for("desktop", ds.have("cosmic-panel"), 120 * ds.SCALE)
@@ -97,6 +129,8 @@ def main():
     ds.key("meta_l-t")
     ds.wait_for("terminal", ds.have("cosmic-term"), 60 * ds.SCALE)
     ds.SER.pump(4 * ds.SCALE)
+    if WLTRACE:
+        ds.sh(f"wc -c < {COMP_LOG} > /tmp/comp-mark")
     a0 = ds.wav_mark()
     ds.typ(f"LEANDROS_MAME_KEYLOG=1 {os.environ.get("MAME_ENV", "")} mame {ROM} -rompath / -str {SECS}{' ' + EXTRA if EXTRA else ''} 2>&1 | tee /tmp/mame.log"); ds.key("ret")
     ds.wait_for("mame-start", lambda: ds.count("mame") >= 1, 60 * ds.SCALE)
@@ -104,6 +138,10 @@ def main():
     focus = ds.wait_for("mame-focus", lambda: FOCUS in ds.sh("cat /tmp/mame.log", 30), min(SECS, 20) * ds.SCALE, every=1)
     if not focus:
         ds.shot("mame-no-focus")  # which window is in front?
+        if WLTRACE:  # the filter runs in the guest too: the serial line is slow
+            raw = ds.sh(f"tail -c +$(($(cat /tmp/comp-mark) + 1)) {COMP_LOG} | grep -aE '{GUEST_FILTER}' | tail -n 200 | cut -c1-300", 120)
+            trace = focus_trace(raw)
+            open(f"{OUT}/focus-trace.txt", "w").write("\n".join(trace) + "\n")
     ds.SER.pump(1 * ds.SCALE)
     ds.key("5")
     ds.wait_for("mame-exit", lambda: ds.count("mame") == 0, (SECS + 120) * ds.SCALE, every=10)
@@ -111,6 +149,8 @@ def main():
     text = ds.sh("cat /tmp/mame.log", 30)
     open(f"{OUT}/mame.log", "w").write(text)
     res = check(text)
+    if trace is not None:
+        res["mame-wl-key"]["trace"] = trace[-8:]
     res["mame-audio"] = {"pass": ds.AUDIO["desktop-mame"]["loud_seconds"] >= 3, **ds.AUDIO["desktop-mame"]}
     if "--vt" in A:
         vt = ds.sh("cat /proc/vtstat", 30)

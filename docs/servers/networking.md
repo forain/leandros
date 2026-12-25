@@ -309,7 +309,7 @@ The connection pool (grows to 8192) and bound-address pool (512) are global; a C
 - `.claude/skills/run-leandros/netwatchtest.py` — the `netwatch=` knob without a NIC, with one, and `netwatch.loss=S` after `set_link net0 off`.
 - `userland/netlinktest`, `userland/udpselftest`, `.claude/skills/run-leandros/netmetrictest.py` (boot knob orders `wifi0` before `eth0`, flip, restore, on-link route kept).
 - `servers/net/vendor/smoltcp` — the patched smoltcp; its unit tests run on the host (`cargo test --lib socket::tcp`: 172 at last count).
-- `userland/sockrace` (`--suite sockrace`, in `regress`; `--suite socknomem`; `--suite sockbench`) — a socket closed by one thread while another is inside a call on it (foreign bytes and descriptors, blocked `recv`/`accept`/`send`, `shutdown`); close, exit and the collector while the heap refuses 1 KiB and more; ns per send+recv.
+- `userland/sockrace` (`--suite sockrace`, in `regress`; `--suite socknomem`; `--suite sockbench`; `--suite sockclosebench`) — a socket closed by one thread while another is inside a call on it (foreign bytes and descriptors, blocked `recv`/`accept`/`send`, `shutdown`); close, exit and the collector while the heap refuses 1 KiB and more; ns per send+recv and per close.
 - `userland/scmtest` — SCM_RIGHTS, `SO_PEERCRED`, full-ring `EAGAIN`, listen gates, TIME_WAIT, the GC cycles, `read_discards_fds`, `inet_msg_peek`, `send_on_epoll_enotsock`; `scmtest peerpidfd` alone for whom `SO_PEERCRED` and `SO_PEERPIDFD` name. Capture its output with `scripts/scmrun.py`: a harness heuristic once mistook a `->` in its diagnostic output for a prompt and reported a hang that did not exist.
 - `userland/wakepolltest`, `userland/polltest` — readiness of sockets in poll/epoll.
 

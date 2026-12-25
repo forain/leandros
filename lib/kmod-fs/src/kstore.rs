@@ -92,6 +92,13 @@ impl PageStore for ModKStore {
     fn dirty_run(&self, key: u64, pg: u64, n: usize, token: u32) -> usize {
         if self.has_dirty_run() { (self.ops.dirty_run)(key, pg, n, token) } else { 0 }
     }
+    fn end_fill_dirty(&self, key: u64, token: u32, pg: u64, frames: &[usize], valid: usize) -> usize {
+        if self.ops.size as usize >= core::mem::offset_of!(KStoreOps, end_fill_dirty) + 8 {
+            return (self.ops.end_fill_dirty)(key, token, pg, frames.as_ptr(), frames.len(), valid);
+        }
+        self.end_fill(key, token, pg, frames, valid);
+        self.dirty_run(key, pg, frames.len(), token)
+    }
     fn mark_dirty(&self, key: u64, pg: u64, phys: usize) -> bool { (self.ops.mark_dirty)(key, pg, phys) != 0 }
     fn take_dirty(&self, lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<WbPage>) {
         let mut b = [WbPage::EMPTY; 8];

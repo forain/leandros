@@ -64,6 +64,8 @@ pub struct MemStore {
     pub hope_ns: core::sync::atomic::AtomicU64,
     /// Test knob: `take_dirty_from` cannot tell (a module on an old kernel).
     pub scan_refused: core::sync::atomic::AtomicBool,
+    /// Test knob: a written page is published first and dirty after that (a module on an old kernel); `after_fill` runs in between.
+    pub split_dirty: core::sync::atomic::AtomicBool,
     /// Test hook: runs once when the next fill has ended (its page is published, or given up), before the caller goes on.
     pub after_fill: Mutex<Option<alloc::boxed::Box<dyn FnOnce() + Send>>>,
     /// Test hooks by file, the last one first: each runs once between a `still_dirty` of that file that says yes and its caller.
@@ -90,7 +92,39 @@ impl MemStore {
         MemStore { arena, base, inner: Mutex::new(Inner { files: BTreeMap::new(), used: alloc::vec![false; pages],
             refs: BTreeMap::new(), next_token: 1, epoch: 0, shrinks: 0 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
             fail_copy_from: Default::default(), cheap_pins: Default::default(), absent_dst: Default::default(), absent_src: Default::default(), bad_src: Default::default(), drop_in_copy_from: Default::default(), fail_copy_to: Default::default(), kill_in_copy_to: Default::default(), kill_in_copy_from: Default::default(),
-            truncate_at_pin: core::sync::atomic::AtomicU64::new(u64::MAX), late_store: Mutex::new(None), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), room_at: Default::default(), hope_ns: Default::default(), scan_refused: Default::default(), after_fill: Mutex::new(None), after_live: Mutex::new(Vec::new()), stat_fills: Default::default(), stat_rooms: Default::default(), stat_fill_pages: Default::default() }
+            truncate_at_pin: core::sync::atomic::AtomicU64::new(u64::MAX), late_store: Mutex::new(None), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), room_at: Default::default(), hope_ns: Default::default(), scan_refused: Default::default(), split_dirty: Default::default(), after_fill: Mutex::new(None), after_live: Mutex::new(Vec::new()), stat_fills: Default::default(), stat_rooms: Default::default(), stat_fill_pages: Default::default() }
+    }
+    /// `end_fill` (0: pages published) and `end_fill_dirty` (1: pages from the first on published dirty) under one lock.
+    fn publish(&self, key: u64, token: u32, pg: u64, frames: &[usize], valid: usize, dirty: bool) -> (usize, usize) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let mut g = self.inner.lock();
+        let epoch = g.epoch;
+        let mut freed = Vec::new();
+        let (mut published, mut dirtied) = (0usize, 0usize);
+        for (i, &ph) in frames.iter().enumerate() {
+            let k = pg + i as u64;
+            let ours = g.files.get(&key).and_then(|f| f.pages.get(&k)).map_or(false, |p| p.filling && p.token == token);
+            if !ours { freed.push(ph); continue; }
+            let f = g.files.get_mut(&key).unwrap();
+            let clean = !f.pages.values().any(|p| p.dirty);
+            let p = f.pages.get_mut(&k).unwrap();
+            if p.stale || i * PG >= valid { f.pages.remove(&k); freed.push(ph); continue; }
+            p.phys = ph; p.filling = false; published += 1;
+            if dirty && dirtied == i {
+                p.seq = p.seq.wrapping_add(1);
+                p.dirty = true;
+                dirtied += 1;
+                if clean { f.dirty_epoch = epoch; }
+            }
+        }
+        self.free_pages_of(&mut g, freed);
+        self.stat_fills.fetch_add(1, Relaxed);
+        self.stat_fill_pages.fetch_add(published, Relaxed);
+        (published, dirtied)
+    }
+    fn run_after_fill(&self) {
+        let hook = self.after_fill.lock().take();
+        if let Some(f) = hook { f(); }
     }
     fn idx(&self, phys: usize) -> usize { (phys - self.base) / PG }
     /// The first dirty page of `key` from page `from` on (`mm::pagecache::first_dirty`).
@@ -227,23 +261,13 @@ impl PageStore for MemStore {
         for i in 0..n { self.unref(&mut g, base + i * PG); }
     }
     fn end_fill(&self, key: u64, token: u32, pg: u64, frames: &[usize], valid: usize) -> usize {
-        use core::sync::atomic::Ordering::Relaxed;
-        let mut g = self.inner.lock();
-        let mut freed = Vec::new();
-        let mut published = 0usize;
-        for (i, &ph) in frames.iter().enumerate() {
-            let k = pg + i as u64;
-            let ours = g.files.get(&key).and_then(|f| f.pages.get(&k)).map_or(false, |p| p.filling && p.token == token);
-            if !ours { freed.push(ph); continue; }
-            let f = g.files.get_mut(&key).unwrap();
-            let p = f.pages.get_mut(&k).unwrap();
-            if p.stale || i * PG >= valid { f.pages.remove(&k); freed.push(ph); continue; }
-            p.phys = ph; p.filling = false; published += 1;
-        }
-        self.free_pages_of(&mut g, freed);
-        self.stat_fills.fetch_add(1, Relaxed);
-        self.stat_fill_pages.fetch_add(published, Relaxed);
-        published
+        self.publish(key, token, pg, frames, valid, false).0
+    }
+    fn end_fill_dirty(&self, key: u64, token: u32, pg: u64, frames: &[usize], valid: usize) -> usize {
+        if !self.split_dirty.load(core::sync::atomic::Ordering::Relaxed) { return self.publish(key, token, pg, frames, valid, true).1; }
+        self.end_fill(key, token, pg, frames, valid);
+        self.run_after_fill();
+        self.dirty_run(key, pg, frames.len(), token)
     }
     fn abort_fill(&self, key: u64, token: u32, pg: u64, n: usize) {
         let mut g = self.inner.lock();
@@ -425,8 +449,7 @@ impl PageStore for MemStore {
     fn oom_hope(&self) -> usize { self.now_ns().checked_div(self.hope_ns.load(core::sync::atomic::Ordering::Relaxed)).unwrap_or(0) as usize }
     fn critical(&self, enter: bool) {
         self.critical.fetch_add(if enter { 1 } else { -1 }, core::sync::atomic::Ordering::SeqCst);
-        let hook = if enter { None } else { self.after_fill.lock().take() };
-        if let Some(f) = hook { f(); }
+        if !enter { self.run_after_fill(); }
     }
     fn fatal(&self) -> bool { self.fatal.load(core::sync::atomic::Ordering::Relaxed) }
     fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {

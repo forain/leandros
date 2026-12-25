@@ -4287,7 +4287,7 @@ fn t_mkwrite() -> T {
 }
 
 /// `ktest=pctrunc`: a truncate against fills in flight and against a size read before it (`mm::pagecache`), on a file of
-/// several drop chunks (128 pages each) and several publish chunks (64).
+/// several drop chunks (128 pages each) and several publish chunks (64). Also a page held for a fault against reclaim.
 fn t_pctrunc() -> T {
     use mm::pagecache as pc;
     const P: usize = 4096;
@@ -4321,7 +4321,38 @@ fn t_pctrunc() -> T {
     } else { for f in more { mm::buddy::free(f, 0); } }
     pc::truncate(key, P as u64);
     t.check(present(1) == 0 && present(0) == 1, "a truncate over several chunks leaves nothing behind it");
+    // A page that a fault waits for (`pc::hold`): what makes room leaves it, a truncate does not.
+    let fill1 = || match (pc::begin_fill(key, 0, 1), mm::buddy::alloc(0)) {
+        (Some((tok, 1)), Some(f)) => pc::end_fill(key, tok, 0, &[f], P) == 1,
+        (f, m) => { if let Some((tok, n)) = f { pc::abort_fill(key, tok, 0, n); } if let Some(m) = m { mm::buddy::free(m, 0); } false }
+    };
+    let there = || pc::pin_page(key, 0).map(|f| pc::unpin(&[f])).is_some();
+    pc::reclaim_pages(usize::MAX);
+    t.check(!there(), "a clean page goes when room is made");
+    pc::set_size(key, P as u64);
+    match pc::hold(key, 0) {
+        Some(h) => {
+            t.check(!pc::hold_seen(&h), "held before it is read");
+            t.check(fill1() && pc::hold_seen(&h), "read in");
+            for _ in 0..3 { pc::reclaim_pages(usize::MAX); pc::emergency_reclaim(usize::MAX); }
+            t.check(there(), "a held page stays");
+            pc::truncate(key, 0);
+            t.check(!there() && pc::hold_seen(&h), "a truncate takes it");
+            pc::set_size(key, P as u64);
+            t.check(fill1(), "read in again");
+            pc::unhold(h);
+            pc::reclaim_pages(usize::MAX);
+            t.check(!there(), "released, it goes like any other");
+        }
+        None => t.check(false, "a hold"),
+    }
+    let mut hs: Vec<pc::Hold> = Vec::new();
+    while let Some(h) = pc::hold(key, 0) { hs.push(h); if hs.len() > 1000 { break; } }
+    let n = hs.len();
+    for h in hs { pc::unhold(h); }
+    t.check((1..=1000).contains(&n) && pc::hold(key, 0).map(pc::unhold).is_some(), "holds are limited, and free again after use");
     // An inode that is gone: its number may come back as another file.
+    pc::set_size(key, P as u64);
     let s = pc::shrink_seq(key);
     pc::drop_file(key);
     t.check(!pc::set_size_if(key, P as u64, s) && pc::file_size(key).is_none(), "a size of the dropped file is refused");

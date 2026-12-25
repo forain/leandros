@@ -3405,7 +3405,7 @@ unsafe fn hotplug_sim() -> i32 {
     o3.go(fd3, MS);
     close(fd3);
     hp_drain(hp);
-    fake(1, 0);
+    let _ = fake(1, 0) && hp_wait(hp); // or its late event ends the next wait
 
     // lane hpddp: a DP-to-HDMI dongle keeps HPD high and only reports the monitor behind it with
     // a short pulse (SINK_COUNT 1 -> 0 -> 1): each change is a full detect + uevent, and a branch

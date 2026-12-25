@@ -62,6 +62,7 @@ impl<T> Long<T> {
         }
     }
     pub fn iter(&self) -> impl Iterator<Item = &T> { self.0.iter().flatten() }
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> { self.0.iter_mut().flatten() }
 }
 impl<T> FromIterator<T> for Long<T> {
     fn from_iter<I: IntoIterator<Item = T>>(i: I) -> Self { let mut l = Long(Vec::new()); for x in i { l.push(x); } l }
@@ -92,7 +93,6 @@ pub fn push<T>(v: &mut Vec<T>, x: T) -> Result<(), i32> {
 }
 
 /// `Arc::new(x)`, or ENOMEM.
-#[cfg(feature = "kernel")]
 pub fn arc<T>(x: T) -> Result<alloc::sync::Arc<T>, i32> { alloc::sync::Arc::try_new(x).map_err(|_| ENOMEM) }
 
 /// A copy of `s`, or ENOMEM.

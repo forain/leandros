@@ -263,6 +263,25 @@ fn test_port_index_follows_bind_close_and_reuse() {
 }
 
 #[test]
+fn test_port_index_lists_the_sockets_of_a_port_in_order() {
+    let mut set = SocketSet::new(vec![]);
+    let hs: Vec<_> = (0..6).map(|_| { assert!(set.try_reserve_slot()); set.add(udp_sock()) }).collect();
+    let room = set.work_room();
+    for (i, p) in [(5, 80), (0, 80), (3, 81), (1, 79), (4, 80), (2, 65535)] {
+        set.get_mut::<udp::Socket>(hs[i]).bind(p).unwrap();
+        set.refresh_ports();
+    }
+    let of = |set: &SocketSet, p| (0..set.bucket_len(p)).map(|k| set.bucket_at(p, k).unwrap()).collect::<Vec<_>>();
+    assert_eq!([79, 80, 81, 82, 65535].map(|p| of(&set, p)), [vec![1], vec![0, 4, 5], vec![3], vec![], vec![2]]);
+    assert_eq!((set.bucket_at(80, 3), set.bucket_at(82, 0), set.bucket_at(65535, 1)), (None, None, None));
+    set.get_mut::<udp::Socket>(hs[4]).close();
+    set.remove(hs[0]);
+    set.refresh_ports();
+    assert_eq!(of(&set, 80), [5]);
+    assert_eq!(set.work_room(), room);
+}
+
+#[test]
 fn test_work_lists_keep_room_for_every_socket() {
     let (mut iface, mut dev) = iface_sink(Instant::from_millis(0));
     let mut set = SocketSet::new(vec![]);

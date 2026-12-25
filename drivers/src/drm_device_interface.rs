@@ -12367,8 +12367,10 @@ impl DrmDeviceInterface {
     /// from `DRM_COMMAND_BASE` and two of the structs happen to be the same
     /// size —
     ///
-    ///     0xC0106441 = V3D_WAIT_BO (16 B)  = VIRTGPU_MAP      (16 B)
-    ///     0xC0106443 = V3D_MMAP_BO (16 B)  = VIRTGPU_GETPARAM (16 B)
+    /// ```text
+    /// 0xC0106441 = V3D_WAIT_BO (16 B)  = VIRTGPU_MAP      (16 B)
+    /// 0xC0106443 = V3D_MMAP_BO (16 B)  = VIRTGPU_GETPARAM (16 B)
+    /// ```
     ///
     /// A flat `match` cannot hold both; the number alone does not identify the
     /// operation, and only the active backend does. Routing v3d first, and only

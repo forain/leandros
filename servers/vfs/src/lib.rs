@@ -8932,6 +8932,7 @@ pub fn fan_mount_of(path: &[u8]) -> (Vec<u8>, u64) {
     let p = tmpfs_path(path).unwrap_or(path);
     if let Some(r) = tmpfs_root_of(p) { return (r.to_vec(), tmpfs_dev_of(p).unwrap_or(VFS_ANON_DEV)); }
     if mnt::is_door_path(p) { if let Some(r) = reg().route(p) { return (p[..r.plen].to_vec(), r.dev); } } // bounded: PATH_MAX
+    let mut out = Vec::with_capacity(p.len().max(1)); // bounded: PATH_MAX; before the lock, and the mount point is no longer than `p`
     let m = MOUNTS.lock();
     let mut best: Option<(&[u8], u64)> = None;
     for e in m.iter() {
@@ -8939,7 +8940,9 @@ pub fn fan_mount_of(path: &[u8]) -> (Vec<u8>, u64) {
         let pb = e.prefix.as_bytes();
         if p.starts_with(pb) && (pb == b"/" || p.len() == pb.len() || p.get(pb.len()) == Some(&b'/')) && best.map_or(true, |(b, _)| pb.len() >= b.len()) { best = Some((pb, e.dev)); }
     }
-    match best { Some((b, d)) => (b.to_vec(), d), None => (b"/".to_vec(), VFS_ANON_DEV) }
+    let (b, d) = best.unwrap_or((b"/", VFS_ANON_DEV));
+    out.extend_from_slice(b);
+    (out, d)
 }
 
 /// FAN_OPEN_EXEC_PERM gate of execve(`path`): 0 to go ahead, else -errno.
@@ -11475,12 +11478,13 @@ fn tmpfs_inst_attr(n: u32) -> (u8, usize) {
     TMPFS_INST_ATTR.lock().iter().find(|e| e.0 == n).map_or((0, 0), |e| (e.1, e.2))
 }
 
-/// Record the mount flags (MS_* bits) and size limit of instance `n`.
-pub fn tmpfs_instance_set_attr(n: u32, ms_flags: usize, size_pages: usize) {
+/// Record the mount flags (MS_* bits) and size limit of instance `n`. ENOMEM: they are as before.
+pub fn tmpfs_instance_set_attr(n: u32, ms_flags: usize, size_pages: usize) -> Result<(), i32> {
     let f = (ms_flags & (TMPFS_MS_NOSUID | TMPFS_MS_NODEV | TMPFS_MS_NOEXEC) as usize) as u8;
-    let mut t = TMPFS_INST_ATTR.lock();
+    let mut t = fscore::room::lock_room(&TMPFS_INST_ATTR, 1)?;
     t.retain(|e| e.0 != n);
     if f != 0 || size_pages != 0 { t.push((n, f, size_pages)); }
+    Ok(())
 }
 
 /// Options of a tmpfs mount(2) data string.
@@ -11551,7 +11555,7 @@ fn tmpfs_inst_used_pages(tmp: &TmpPool, vmos: &[Option<TmpVmo>], n: u32) -> usiz
     let root = tmpfs_inst_root(n);
     let Some(top) = tmp_find(tmp, &root) else { return 0 };
     let mut used = 0;
-    for idx in tmp.subtree(top) {
+    for idx in tmp.below(top) {
         if let Some(v) = vmos[idx].as_ref() { if !v.borrowed { used += v.resident_pages(); } }
     }
     used
@@ -11566,16 +11570,14 @@ pub fn tmpfs_instance_destroy(sb_root: &[u8]) {
     let n: u32 = match core::str::from_utf8(name).ok().and_then(|x| x.parse().ok()) { Some(n) => n, None => return };
     let root_buf = tmpfs_inst_root(n);
     let root = &root_buf[..];
-    let mut objs: Vec<u32> = Vec::new();
     {
         let mut tmp = TMP_FILES.lock();
         let Some(top) = tmp_find(&tmp, root) else { TMPFS_INST_ATTR.lock().retain(|e| e.0 != n); return };
-        let mut all = tmp.subtree(top);
-        all.reverse(); // children before parents
-        all.push(top);
-        for idx in all {
-            if !tmp[idx].in_use() { continue; }
-            if let Some(o) = tmp_drop_name(&mut tmp, idx, TmpOpen) { objs.push(o); }
+        // Children before parents, without a list: the lock is held, and nobody could be told of a shortage.
+        loop {
+            let idx = tmp.leaf(top);
+            if let Some(o) = tmp_drop_name(&mut tmp, idx, TmpOpen) { drop(tmp); dmabuf_release(o); tmp = TMP_FILES.lock(); }
+            if idx == top { break; }
         }
         // Files still open, those unlinked before included, keep the flags of the mount they were on.
         let gone = TmpMnt::Gone(tmpfs_inst_attr(n).0);
@@ -11586,7 +11588,6 @@ pub fn tmpfs_instance_destroy(sb_root: &[u8]) {
         }
         TMPFS_INST_ATTR.lock().retain(|e| e.0 != n);
     }
-    for o in objs { dmabuf_release(o); }
 }
 
 /// The initial namespace's mount table as a tree, for copying into a new
@@ -18401,36 +18402,44 @@ fn handle_signalfd_create(pid: u32, existing_fd: usize, mask: u64, flags: u32) -
 /// (`inotify.rs`); otherwise it is the old silent stub (`inst == 0`: accepted
 /// watches, no events).
 fn handle_inotify_create(pid: u32, flags: u32) -> Message {
-    let real = inotify_enabled();
-    let mut tbls = TblSlot::new();
-    let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return err_reply(-23) };
-    let fd = match tbl.alloc_fd() { Some(f) => f, None => return err_reply(tbl.no_fd) };
-    let stored = flags & (O_CLOEXEC | O_NONBLOCK_FL);
+    // The instance comes first: the table's lock is a spin lock, where the heap cannot wait.
     let o = ofd::alloc();
     let mut inst = 0;
-    if real {
+    if inotify_enabled() {
         if o == 0 { return err_reply(-23); }
-        inst = match inotify::create(o, &inotify_chain(pid)) { Ok(i) => i, Err(e) => { ofd::put(o); return err_reply(e); } };
+        inst = match inotify_chain(pid).and_then(|c| inotify::create(o, &c)) { Ok(i) => i, Err(e) => { ofd::put(o); return err_reply(e); } };
         // The last put of this description must free the instance.
         ofd::mark_watched(o);
     }
-    tbl.fds.set(fd, FdEntry { kind: VnodeKind::Inotify { inst }, flags: stored, in_use: true, ofd: o });
-    val_reply(fd as u64)
+    let mut tbls = TblSlot::new();
+    let fd = match get_or_create(pid, &mut tbls) {
+        None => Err(-23),
+        Some(tbl) => match tbl.alloc_fd() {
+            None => Err(tbl.no_fd),
+            Some(fd) => {
+                let stored = flags & (O_CLOEXEC | O_NONBLOCK_FL);
+                tbl.fds.set(fd, FdEntry { kind: VnodeKind::Inotify { inst }, flags: stored, in_use: true, ofd: o });
+                Ok(fd)
+            }
+        },
+    };
+    drop(tbls);
+    match fd { Ok(fd) => val_reply(fd as u64), Err(e) => { ofd::put(o); err_reply(e) } }
 }
 
 /// ucounts chain of `pid`: its (userns, kuid), then each ancestor namespace
 /// under the kuid that created the child (Linux `inc_ucount`).
-fn inotify_chain(pid: u32) -> Vec<inotify::UKey> {
+fn inotify_chain(pid: u32) -> Result<Vec<inotify::UKey>, i32> {
     let mut ns = sched::ns::userns_of(pid);
     let mut k = sched::ruid_of(pid);
     let mut v = Vec::new();
     loop {
-        v.push((ns as u16, k));
+        fscore::room::push(&mut v, (ns as u16, k))?;
         if ns == 0 || v.len() > 33 { break; }
         k = sched::ns::owner(ns).0;
         ns = sched::ns::parent(ns);
     }
-    v
+    Ok(v)
 }
 
 /// `/proc/sys/user/max_<kind>_namespaces` -> ns slot class (sched::ns::limit_*).
@@ -18527,7 +18536,8 @@ fn handle_inotify_add(pid: u32, fd: usize, path_ptr: usize, mask: u32) -> Messag
     if mask & inotify::IN_MASK_ADD != 0 && mask & inotify::IN_MASK_CREATE != 0 { return err_reply(-22); }
     let (pbuf, plen) = match read_cstr_raw(path_ptr) { Some(r) => r, None => return err_reply(-14) };
     let raw = &pbuf[..plen];
-    let path: Vec<u8>;
+    // Copied before the files are locked.
+    let path = match fscore::room::copy(tmpfs_path(raw).unwrap_or_else(|| strip_trailing_slash(raw))) { Ok(p) => p, Err(e) => return err_reply(e) };
     if let Some(tp) = tmpfs_path(raw) {
         let cred = cred_of(pid);
         let tmp = TMP_FILES.lock();
@@ -18538,7 +18548,6 @@ fn handle_inotify_add(pid: u32, fd: usize, path_ptr: usize, mask: u32) -> Messag
             if mask & inotify::IN_ONLYDIR != 0 && !tmp[idx].is_dir { return err_reply(-20); }
             if !tmp_may(&tmp, idx, &cred, xattr::MAY_READ) { return err_reply(-13); }
         }
-        path = tp.to_vec();
     } else {
         // Other filesystems: accepted (existence and read permission checked
         // by their own access path); no events until a later lane.
@@ -18550,7 +18559,6 @@ fn handle_inotify_add(pid: u32, fd: usize, path_ptr: usize, mask: u32) -> Messag
         } else if r < 0 {
             return err_reply(r as i32);
         }
-        path = strip_trailing_slash(raw).to_vec();
     }
     let ident = inotify_ident(&path);
     let (id, nlink, isdir) = ident.map_or(((0, 0), 1, false), |i| (i.id, i.nlink, i.isdir));
@@ -20259,19 +20267,10 @@ fn tmpfs_rename(pid: u32, old: &[u8], new: &[u8], flags: usize) -> Message {
         return err_reply(-13);
     }
 
-    // Directory: check every descendant fits under the new prefix *before*
-    // mutating anything (the target's removal too), so a failure leaves the
-    // pool untouched.
-    let grow = new.len() as isize - old.len() as isize;
-    let under_old = |e: &TmpFileEntry| {
-        let p = e.path();
-        !e.ephemeral() && p.len() > old.len() && &p[..old.len()] == old && p[old.len()] == b'/'
-    };
-    // The pool's child index names exactly the subtree, parents first.
-    let subtree = if src_is_dir { tmp.subtree(idx) } else { Vec::new() };
-    if subtree.iter().any(|&i| under_old(&tmp[i]) && (tmp[i].path().len() as isize + grow) as usize > MAX_TMP_PATH - 1) {
-        return err_reply(-36); // ENAMETOOLONG
-    }
+    // The new paths, and whether they fit, *before* mutating anything (the target's removal too), so a failure leaves the pool
+    // untouched.
+    let mut moves = Vec::new();
+    if let Err(e) = tmp_moves(&tmp, &mut moves, idx, old, new) { return err_reply(e); }
 
     // Destination handling, POSIX order: type mismatches first, then the
     // implicit removal of an existing target.
@@ -20294,30 +20293,29 @@ fn tmpfs_rename(pid: u32, old: &[u8], new: &[u8], flags: usize) -> Message {
         clobbered = true;
     }
 
-    if !src_is_dir {
-        tmp.set_path(idx, new);
-        drop(tmp);
-        dmabuf_release(clobbered_obj.unwrap_or(0));
-        if clobbered { pool_exe_moved(new, None); }
-        pool_exe_moved(old, Some(new));
-        return ok_reply();
-    }
-
-    // The directory first, then its contents top-down: each re-pathed slot
-    // is re-linked under its (already re-pathed) parent.
-    tmp.set_path(idx, new);
-    let mut buf: Vec<u8> = Vec::with_capacity(MAX_TMP_PATH);
-    for i in subtree {
-        if !tmp[i].in_use() || !under_old(&tmp[i]) { continue; }
-        buf.clear();
-        buf.extend_from_slice(new);
-        buf.extend_from_slice(&tmp[i].path()[old.len()..]);
-        tmp.set_path(i, &buf);
-    }
+    tmp.set_paths(moves);
     drop(tmp);
     dmabuf_release(clobbered_obj.unwrap_or(0));
+    if clobbered && !src_is_dir { pool_exe_moved(new, None); }
     pool_exe_moved(old, Some(new));
     ok_reply()
+}
+
+/// Add to `moves` slot `top`, called `from`, and what is below it, parents first, with the paths they get when it is called `to`.
+/// The pool's lock is held: ENOMEM rather than to wait.
+fn tmp_moves(tmp: &TmpPool, moves: &mut Vec<(usize, Vec<u8>)>, top: usize, from: &[u8], to: &[u8]) -> Result<(), i32> {
+    let all = || core::iter::once(top).chain(tmp.below(top));
+    moves.try_reserve(all().count()).map_err(|_| -12)?;
+    for i in all() {
+        let rest = &tmp[i].path()[from.len()..];
+        if to.len() + rest.len() > MAX_TMP_PATH - 1 { return Err(-36); } // ENAMETOOLONG
+        let mut p = Vec::new();
+        p.try_reserve_exact(to.len() + rest.len()).map_err(|_| -12)?;
+        p.extend_from_slice(to);
+        p.extend_from_slice(rest);
+        moves.push((i, p));
+    }
+    Ok(())
 }
 
 /// RENAME_EXCHANGE in the pool: slot `a`, called `old` in the directory `old_dir`, and what is called `new` in `new_dir` get each
@@ -20335,19 +20333,7 @@ fn tmp_exchange(tmp: &mut TmpPool, (old, old_dir, a): (&[u8], &[u8], usize), (ne
     }
     // Everything that gets a new path, parents first.
     let mut moves: Vec<(usize, Vec<u8>)> = Vec::new();
-    for (top, from, to) in [(a, old, new), (b, new, old)] {
-        let below = if tmp[top].is_dir { tmp.subtree(top) } else { Vec::new() };
-        if moves.try_reserve(1 + below.len()).is_err() { return Err(-12); }
-        for i in core::iter::once(top).chain(below) {
-            let rest = &tmp[i].path()[from.len()..];
-            if to.len() + rest.len() > MAX_TMP_PATH - 1 { return Err(-36); }
-            let mut p = Vec::new();
-            if p.try_reserve_exact(to.len() + rest.len()).is_err() { return Err(-12); }
-            p.extend_from_slice(to);
-            p.extend_from_slice(rest);
-            moves.push((i, p));
-        }
-    }
+    for (top, from, to) in [(a, old, new), (b, new, old)] { tmp_moves(tmp, &mut moves, top, from, to)?; }
     tmp.set_paths(moves);
     Ok(())
 }

@@ -14,6 +14,7 @@
 //!   sockrace -c nomem [off] sockets closed while the kernel heap gives the process nothing of 1 KiB or more (boot with
 //!                           kmem.failinj=1; `off`: without that, on any system)
 //!   sockrace -b             speed: ns per send+recv
+//!   sockrace -b close       speed: ns per close of a socket, with few and with many others open, and per socket at the end of a process
 
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
@@ -1093,10 +1094,55 @@ fn bench() {
     println!("{line}");
 }
 
+/// ns per close of a socket: best and middle of 15 rounds of 200 connected sockets, with `idle` other ones open; `exit`: those 200
+/// by the end of a process, less that of one without them.
+fn bench_close() {
+    extern "C" { fn pipe(p: *mut i32) -> i32; }
+    const N: usize = 100;
+    let mut lim = [0u64; 2];
+    unsafe { getrlimit(7, &mut lim); assert!(lim[1] >= 2500 && setrlimit(7, &[2500, lim[1]]) == 0, "needs 2500 descriptors, limit {lim:?}"); }
+    let mut held = Vec::new();
+    for idle in [0usize, 2000] {
+        while held.len() < idle { held.extend(pair(STREAM)); }
+        let mut line = format!("BENCH close idle={idle}");
+        for (what, dom, ty) in [("stream", UNIX, STREAM), ("dgram", UNIX, DGRAM), ("tcp", INET, STREAM), ("udp", INET, DGRAM)] {
+            let mut t: Vec<f64> = (0..15).map(|_| {
+                let v: Vec<[i32; 2]> = (0..N).map(|_| link(dom, ty)).collect();
+                let t = Instant::now();
+                for s in &v { unsafe { close(s[0]); close(s[1]); } }
+                t.elapsed().as_nanos() as f64 / (2 * N) as f64
+            }).collect();
+            t.sort_by(f64::total_cmp);
+            line += &format!(" {what}={:.1}/{:.1}", t[0], t[7]);
+        }
+        let ends = |n: usize| {
+            let mut t: Vec<f64> = (0..15).map(|_| {
+                let (mut p, mut b) = ([0i32; 2], [0u8; 1]);
+                assert!(unsafe { pipe(p.as_mut_ptr()) } == 0);
+                let c = unsafe { fork() };
+                if c == 0 {
+                    for _ in 0..n { pair(STREAM); }
+                    unsafe { write(p[1], b.as_ptr(), 1); _exit(0); }
+                }
+                unsafe { read(p[0], b.as_mut_ptr(), 1); }
+                let t = Instant::now();
+                unsafe { waitpid(c, std::ptr::null_mut(), 0); close(p[0]); close(p[1]); }
+                t.elapsed().as_nanos() as f64
+            }).collect();
+            t.sort_by(f64::total_cmp);
+            t[7]
+        };
+        line += &format!(" exit={:.1}", (ends(N) - ends(0)) / (2 * N) as f64);
+        println!("{line}");
+    }
+    for fd in held { shut(fd); }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     unsafe { alarm(300); }
     let only = match a.first().map(|s| s.as_str()) {
+        Some("-b") if a.get(1).is_some_and(|s| s == "close") => return bench_close(),
         Some("-b") => return bench(),
         // The new image of `exec`.
         Some("-closed") if a.len() == 3 => { let f = |i: usize| a[i].parse().unwrap(); shut(f(1)); unsafe { write(f(2), b"c".as_ptr(), 1); } ms(60_000); return; }
@@ -1105,7 +1151,7 @@ fn main() {
         Some("-sleep") => { ms(20_000); return; }
         Some("-c") if a.len() >= 2 => a[1].as_str(),
         None => "",
-        _ => { eprintln!("usage: sockrace [-c foreign|fresh|redirect|accept|send|stop|exec|ends|twice|number|names|nomem [secs] | -b]"); std::process::exit(2); }
+        _ => { eprintln!("usage: sockrace [-c foreign|fresh|redirect|accept|send|stop|exec|ends|twice|number|names|nomem [secs] | -b [close]]"); std::process::exit(2); }
     };
     let secs = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
     let mut o = Out { bad: 0 };

@@ -9150,6 +9150,7 @@ fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -
             // Major only if the read reached a device: a page-cache hit (or
             // a memory-backed file) is a minor fault, as on Linux.
             let mut attempt = 0u32;
+            let mut held: Option<mm::pagecache::Hold> = None;
             let f = loop {
             let io0 = current_block_reads();
             let got = if p.len == 0 { 0 } else if inject {
@@ -9185,18 +9186,24 @@ fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -
                 // path above.
                 None => (mm::vmm::Fault::Handled, false),
             };
-            // A shared page that is not in the page cache after the read: read it again, and SIGBUS after so many times that nobody
-            // who only drops clean pages (drop_caches in a loop) can be the reason: the file system bypasses the cache.
+            // A shared page that is not in the page cache after the read: someone dropped the clean pages, so read it again and
+            // hold it from now on until it is mapped.
             if !miss { break f; }
+            if held.is_none() { held = mm::pagecache::hold(p.key, p.pos / mm::buddy::PAGE_SIZE as u64); }
             attempt += 1;
             // Or there is no memory to cache it with: that is for the OOM policy below, and the access is tried again after it.
             if attempt >= 3 && (mm::buddy::below_reserve(64)
                 || (mm::memcg::on() && with_current_slot(|s| s.mem_refused.load(Ordering::Relaxed)).unwrap_or(0) != 0)) { break mm::vmm::Fault::Oom; }
-            if attempt >= 200 { break mm::vmm::Fault::Bus; }
+            // Held, and never in the cache: the file system bypasses it, which is SIGBUS. Else it was invalidated each time (the
+            // file changes on its server), or there was no hold to be had: the access is tried again, after any signal.
+            if attempt >= 200 {
+                break if held.as_ref().map_or(true, mm::pagecache::hold_seen) { mm::vmm::Fault::Handled } else { mm::vmm::Fault::Bus };
+            }
             // A file in memory gets its page only this way, and memory may be back.
             if !inject { filled = mm::vmm::file_fill(&p); }
             yield_now("nocache_retry");
             };
+            if let Some(h) = held { mm::pagecache::unhold(h); }
             drop(bounce);
             mm::vmm::file_release(p.cap);
             f
@@ -9293,6 +9300,7 @@ fn page_fault_pages(addr: usize, is_write: bool, quiet: bool, pages: &mut u64) -
             if over != 0 {
                 if oom::on_memcg_oom(over as u16, (over >> 16) as usize) { return true; }
             } else if !mm::buddy::below_reserve(64) {
+                mm::spare::refill();
                 if oom_heap_retry(pid, addr) { yield_now("oom: heap retry"); return true; }
             } else if oom::on_fault_oom() { return true; }
             if current_tgid() == 1 { yield_now("oom: init waits"); return true; }

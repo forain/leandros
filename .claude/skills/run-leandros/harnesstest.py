@@ -888,6 +888,19 @@ _faults = ["[101] sshd[7]: 1.2.3.4:6: connection process ended abnormally (statu
            "[103] sshd[7]: net[8]: 1.2.3.4:6: direct-tcpip to 127.0.0.1:2222 failed: Connection refused", "[103] sshd[5]: accept: Bad file descriptor (os error 9)"]
 check("sshsmoke_knows_a_fault_of_the_guest", sshsmoke.sshd_faults(_log, 100) == [] and sshsmoke.sshd_faults(_log + "\n".join(_faults), 100) == _faults)
 
+# mamesession --wltrace: the lines about the keyboard's focus are kept, the many others (keys, frames) are not.
+with mock.patch.object(sys, "argv", ["mamesession.py", "x86_64", "t"]), tempfile.TemporaryDirectory() as _d, \
+        mock.patch.dict(os.environ, {"MAMESESSION_OUT": _d}):
+    import mamesession
+_keep = ["TRACE cosmic_comp::shell::focus: No previous window, focus fixup", "DEBUG cosmic_comp::shell::focus: Restoring focus to None",
+         "[1.2] wl_seat#7.get_keyboard(new id wl_keyboard#9)", "[1.3] -> wl_keyboard#9.enter(4, wl_surface#3, array)",
+         "[1.4] zwlr_layer_surface_v1#12.destroy()", "[1.5] xdg_toplevel#8.set_app_id(\"mame\")"]
+_drop = ["[1.6] -> wl_keyboard#9.key(5, 1, 6, 1)", "[1.7] wl_surface#3.commit()", "[1.8] wl_buffer#5.destroy()"]
+check("mamesession_keeps_the_focus_lines", mamesession.focus_trace("\n".join(_drop + _keep + _drop)) == _keep
+      and "'" not in mamesession.COMP_WRAP + mamesession.GUEST_FILTER)
+check("mamesession_writes_its_wrapper_in_one_line", "\n" not in mamesession.WRITE_WRAP
+      and subprocess.run(["sh", "-c", mamesession.WRITE_WRAP], capture_output=True, text=True, errors="replace").stdout == mamesession.COMP_WRAP)
+
 # None of this may touch the files of a VM the caller has running.
 if caller:
     check("the_callers_vm_keeps_its_qmp_socket", os.path.exists(f"/tmp/leandros-{caller}-qmp-sockpath") == had_qmp)

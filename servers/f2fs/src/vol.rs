@@ -19,6 +19,7 @@
 
 use super::*;
 use atomic::Ordering::{Acquire, Relaxed, Release};
+use alloc::vec::Vec;
 use core::panic::Location;
 
 /// The state is behind a pointer, and that is a correctness requirement: by value a slot of the table was a whole `MountState`,
@@ -50,7 +51,10 @@ pub(crate) struct Vol {
     act_t0: atomic::AtomicU64,
 }
 
-pub(crate) struct Closes { raw: alloc::vec::Vec<u64>, fast: alloc::vec::Vec<u64> }
+/// `raw` may be pushed to where nothing can wait for memory: both lists get room for `CLOSES_ROOM` slots at the mount, and
+/// `apply_closes` swaps them with the empty `spare` ones, so the room stays. Only more than that in one hold of the lock grows them.
+pub(crate) struct Closes { raw: Vec<u64>, fast: Vec<u64>, spare: [Vec<u64>; 2] }
+const CLOSES_ROOM: usize = 2 * CLOSES_MAX as usize;
 
 pub(crate) const CLOSES_MAX: u32 = 64;
 
@@ -59,7 +63,7 @@ pub(crate) static VOLS: [Vol; MAX_MOUNTS] = [const { Vol {
     used: atomic::AtomicBool::new(false),
     dev: atomic::AtomicUsize::new(NO_DEV),
     drop_clean: atomic::AtomicBool::new(false),
-    closes: Mutex::new(Closes { raw: alloc::vec::Vec::new(), fast: alloc::vec::Vec::new() }),
+    closes: Mutex::new(Closes { raw: Vec::new(), fast: Vec::new(), spare: [Vec::new(), Vec::new()] }),
     closes_n: atomic::AtomicU32::new(0),
     hold_t0: atomic::AtomicU64::new(0),
     hold_wait0: atomic::AtomicU64::new(0),
@@ -97,7 +101,14 @@ pub(crate) fn devs() -> impl Iterator<Item = usize> { used_vols().iter().map(|v|
 
 /// A new volume is there for everybody.
 pub(crate) fn put_state(_t: &TableGuard, i: usize, ms: Box<MountState>) {
+    let mut room = [const { Vec::new() }; 4];
+    for r in &mut room { r.reserve_exact(CLOSES_ROOM); } // bounded: 1 KiB, and the mount may wait for it
     let mut g = VOLS[i].lock.lock();
+    {
+        let mut q = VOLS[i].closes.lock();
+        let q = &mut *q;
+        for (v, r) in [&mut q.raw, &mut q.fast].into_iter().chain(&mut q.spare).zip(&mut room) { if v.capacity() < r.capacity() { r.append(v); core::mem::swap(v, r); } }
+    }
     VOLS[i].dev.store(ms.dev, Release);
     *g = Some(ms);
 }
@@ -169,14 +180,16 @@ impl VolGuard {
     #[cold]
     fn apply_closes(&mut self) {
         // Taken and counted under one guard: a push in between would be stranded (counter zeroed with an entry queued).
-        let (raw, fast) = {
+        let (mut raw, mut fast) = {
             let mut q = self.v.closes.lock();
             self.v.closes_n.store(0, Release);
-            (core::mem::take(&mut q.raw), core::mem::take(&mut q.fast))
+            let [a, b] = core::mem::take(&mut q.spare);
+            (core::mem::replace(&mut q.raw, a), core::mem::replace(&mut q.fast, b))
         };
         let ms = &mut **self;
-        for slot in raw { close_slot_in(ms, slot as usize); }
-        for slot in fast { ms.cache.run_bad = false; let _ = handle_close(ms, slot); }
+        for slot in raw.drain(..) { close_slot_in(ms, slot as usize); }
+        for slot in fast.drain(..) { ms.cache.run_bad = false; let _ = handle_close(ms, slot); }
+        self.v.closes.lock().spare = [raw, fast];
     }
 }
 
