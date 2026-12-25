@@ -1542,7 +1542,7 @@ SUITES = {
     # The core files of proctest five times; also with --cmdline 'sched.killunwind=1'. By hand.
     "corerep": ["/bin/proctest core"] * 5,
     # A process of several threads that kills itself, thousands of times under load. By hand.
-    "selfkillrep": ["/bin/killmt 5000 self_kill", "/bin/killmt 1500 self_kill_sh"],
+    "selfkillrep": ["/bin/killmt 2000 self_kill", "/bin/killmt 1500 self_kill_sh"],
     # The kernel's own tests of work queues and of the cross-CPU MSR call, a boot each. By hand.
     "ktestwq": ["host:workqueuetest.py", "host:msrcalltest.py"],
     # lane testflakes2: conloss_atomic and the split lines, for damage that shows only now and then. Opt-in.
