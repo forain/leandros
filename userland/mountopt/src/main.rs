@@ -1636,6 +1636,36 @@ fn over_bind(t: &mut T) {
     let _ = fs::remove_file(format!("{u}/mo-over"));
 }
 
+/// An overlay on a bind mount is busy while a file of it is mapped, one of the upper or the lower layer. A mapping of a file of the
+/// bind mount is no use of the overlay.
+fn over_bind_mapped(t: &mut T) {
+    let (a, b, l, u, w) = (d("a"), d("b"), d("l"), d("u"), d("w"));
+    for f in [format!("{a}/mo-bound"), format!("{l}/mo-lower"), format!("{u}/mo-upper")] { let _ = fs::write(f, [1u8; 4096]); }
+    let map = |n: &str| fs::File::open(format!("{b}/{n}")).map_or(-1isize as *mut c_void, |f| unsafe { mmap(std::ptr::null_mut(), 4096, 1, 1, f.as_raw_fd(), 0) });
+    let r = mnt(&["-o", "bind", &a, &b]).0;
+    let bound = map("mo-bound");
+    let o = || mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={w}"), "overlay", &b]);
+    let q = o();
+    if r != 0 || q.0 != 0 { println!("mo_over_bind_mapped: SKIP ({r} {})", q.1.trim()); um_all(); return; }
+    let e = um_err(&b);
+    t.check("mo_over_bind_mapped_below", bound as isize != -1 && e == 0, (bound, e));
+    if e != 0 { um_all(); return; }
+    for n in ["mo-lower", "mo-upper"] {
+        let q = o().0;
+        let p = map(n);
+        let e = um_err(&b);
+        if p as isize != -1 { unsafe { munmap(p, 4096) }; }
+        let last = if e == 0 { 0 } else { um_err(&b) };
+        t.check(&format!("mo_over_bind_mapped_{}", &n[3..]), q == 0 && p as isize != -1 && (e, last) == (16, 0), (q, p, e, last));
+        if e != 16 || last != 0 { break; }
+    }
+    let e = um_err(&b);
+    if bound as isize != -1 { unsafe { munmap(bound, 4096) }; }
+    t.check("mo_over_bind_mapped_bound", e == 16 && um_err(&b) == 0, e);
+    um_all();
+    for f in [format!("{a}/mo-bound"), format!("{l}/mo-lower"), format!("{u}/mo-upper")] { let _ = fs::remove_file(f); }
+}
+
 /// A directory that was open before something was mounted over it, or over one above it: names below the descriptor are still
 /// looked up in the directory itself, and the mount shows by its name, or by `..` from a directory below.
 fn covered_dirs(t: &mut T) {
@@ -2630,6 +2660,7 @@ fn main() {
     links_in_tmpfs(&mut t);
     links_in_ns(&mut t);
     over_bind(&mut t);
+    over_bind_mapped(&mut t);
     over_bind_flags(&mut t);
     bind_remounted(&mut t);
     covered_dirs(&mut t);

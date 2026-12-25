@@ -3764,7 +3764,13 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         if let Some(mut k) = layer_tmp_file(port, file_id as u64, flags & MAP_SHARED != 0) {
             // It counts for the overlay's mount, as it was opened there.
             if let vfs::VnodeKind::TmpFile { writable, .. } = &mut k { *writable = acc != 0; }
-            bars.via = match mapped_mnt(file.mnt().or_else(|| vfs::fd_mnt(pid, fd))) { (0, 0) => port_word(port), m => via_word(m) };
+            // (An overlay on top of a bind or alias mount has that one's id in its files, but it is not that mount.)
+            let over = |id| vfs::mount_prefix_by_port(port).is_some_and(|p| vfs::alias::stands_on(id, Some(vfs::mount_made(p, port))));
+            bars.via = match mapped_mnt(file.mnt().or_else(|| vfs::fd_mnt(pid, fd))) {
+                (0, 0) => port_word(port),
+                (u16::MAX, id) if over(id) => port_word(port),
+                m => via_word(m),
+            };
             kind = Some(k);
         }
     }
