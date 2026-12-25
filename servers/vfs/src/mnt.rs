@@ -2611,10 +2611,9 @@ pub fn any_mountpoint_below(prefix: &[u8]) -> bool {
         || SELF_BINDS.lock().iter().any(|m| m.0.as_slice() != prefix && under(&m.0, prefix))
 }
 
-/// The alias and bind mounts made at a name below `mp`, that of the mount `id`, after it: (mount point, id), deepest first. (An older
-/// one is covered by it.) An umount asks this: it must not need memory for the mounts that lie elsewhere.
-pub fn mounts_below(id: u32, mp: &[u8]) -> Result<Vec<(Vec<u8>, u32)>, i32> {
-    let since = made(id);
+/// The alias and bind mounts made at a name below `mp`, that of the mount made at time `since`, after it: (mount point, id), deepest
+/// first. (An older one is covered by it.) An umount asks this: it must not need memory for the mounts that lie elsewhere.
+pub fn mounts_below(since: u64, mp: &[u8]) -> Result<Vec<(Vec<u8>, u32)>, i32> {
     let hit = |p: &[u8], made: u64| made > since && p != mp && under(p, mp);
     let mut all = some_of(&ALIASES, |a| hit(&a.mountpoint, a.made), |a| Ok((copy(&a.mountpoint)?, a.gen)))?;
     for m in some_of(&SELF_BINDS, |m| hit(&m.0, m.4), |m| Ok((copy(&m.0)?, m.2)))? { push(&mut all, m)?; }

@@ -15413,17 +15413,29 @@ fn umount2_once(target_ptr: usize, umount_flags: usize) -> isize {
     -16
 }
 
-/// What is mounted below the alias mount at the name `ns`, when that shows a tmpfs or overlay with a hidden root: nothing leads to those
-/// directories once its last mount is gone. The file systems, the newest first, and the alias mounts, the deepest first.
-fn ns0_below(ns: &[u8]) -> Result<(Vec<vfs::MountEntry>, Vec<(Vec<u8>, u32)>), i32> {
+/// What is mounted below the mount at the name `ns`: below the file system `on`, or, when that is None, below the alias or bind mount of
+/// that name. The file systems, the newest first, and the alias mounts, the deepest first. What is older than the mount is covered by it
+/// and does not count, nor (for a bind mount) what was mounted by the name of its source. An rbind is one mount here, so what its
+/// source had below does not count either, other than on Linux. Not asked for "/".
+fn ns0_below(ns: &[u8], on: Option<&vfs::MountEntry>) -> Result<(Vec<vfs::MountEntry>, Vec<(Vec<u8>, u32)>), i32> {
     let none = (Vec::new(), Vec::new());
-    let Some((sb, refs)) = vfs::alias::overlay_sb_at(ns).or_else(|| vfs::alias::tmpfs_sb_at(ns)) else { return Ok(none) };
-    let (Some(id), Some(root)) = (vfs::alias::id_at(ns), vfs::mnt::sb_root(sb)) else { return Ok(none) };
-    let shown = vfs::alias::mounts_below(id, ns)?;
-    // While the root has another mount, only what was mounted through this one.
+    let inside = |p: &[u8], dir: &[u8]| p.len() > dir.len() && vfs::alias::under(p, dir);
+    let id = if on.is_some() { 0 } else { match vfs::alias::id_at(ns) { Some(id) => id, None => return Ok(none) } };
+    let since = on.map_or_else(|| vfs::alias::made(id), |e| e.made);
+    if ns == b"/" || since == 0 || on.is_some_and(|e| e.prefix == "/") { return Ok(none); }
+    let shown = vfs::alias::mounts_below(since, ns)?;
+    // Nothing leads to the directories of a tmpfs or overlay with a hidden root once its last mount is gone.
+    let own = if on.is_some() { None } else { vfs::alias::overlay_sb_at(ns).or_else(|| vfs::alias::tmpfs_sb_at(ns)) };
+    let own = own.and_then(|(sb, refs)| Some((vfs::mnt::sb_root(sb)?, refs)));
+    let onto_itself = on.is_none() && !vfs::alias::is_alias(id);
     let mut served: Vec<_> = vfs::mounts().filter(|e| {
         let p = e.prefix.as_bytes();
-        p.len() > root.len() && vfs::alias::under(p, &root) && (refs <= 1 || e.way == id) || shown.iter().any(|m| m.1 == e.way)
+        shown.iter().any(|m| m.1 == e.way) || match (on, &own) {
+            (Some(on), _) => e.made > since && inside(p, on.prefix.as_bytes()),
+            // While the root has another mount, only what was mounted through this one.
+            (None, Some((root, refs))) => inside(p, root) && (*refs <= 1 || e.way == id),
+            (None, None) => e.way == id || onto_itself && e.made > since && inside(p, ns),
+        }
     }).collect();
     served.sort_unstable_by_key(|e| core::cmp::Reverse(e.made));
     Ok((served, shown))
@@ -15489,12 +15501,12 @@ fn umount_ns0(mns: sched::ns::NsId, target_ptr: usize, umount_flags: usize) -> O
     // below it keeps it.
     if over.is_none() {
         if let Some((door, _)) = vfs::alias::f2fs_source_at(target_path.ns_bytes()) {
-            if vfs::door_in_use(&door) || vfs::alias::any_mountpoint_below(target_path.ns_bytes()) { return refused(-16); }
+            if vfs::door_in_use(&door) || !lazy && vfs::alias::any_mountpoint_below(target_path.ns_bytes()) { return refused(-16); }
         }
     }
-    // What is mounted below a tmpfs or overlay keeps it. With MNT_DETACH that goes first, and then the name is looked at again.
+    // What is mounted below a mount keeps it. With MNT_DETACH that goes first, and then the name is looked at again.
     if over.is_none() {
-        let (served, shown) = match ns0_below(target_path.ns_bytes()) { Ok(b) => b, Err(e) => return Some(e as isize) };
+        let (served, shown) = match ns0_below(target_path.ns_bytes(), None) { Ok(b) => b, Err(e) => return Some(e as isize) };
         if !served.is_empty() || !shown.is_empty() {
             if !lazy { return refused(-16); }
             if vfs::alias::gen() != at { return None; }
@@ -15515,6 +15527,14 @@ fn umount_ns0(mns: sched::ns::NsId, target_ptr: usize, umount_flags: usize) -> O
     let t = if target_str.len() > 1 { target_str.trim_end_matches('/') } else { target_str };
     // The one mount that this call may take away. Another umount may be faster, and what is there then is another one.
     let on = over.or_else(|| vfs::top_mount_at(t));
+    if on.is_some() {
+        let (served, shown) = match ns0_below(target_path.ns_bytes(), on.as_ref()) { Ok(b) => b, Err(e) => return Some(e as isize) };
+        if !served.is_empty() || !shown.is_empty() {
+            if !lazy { return refused(-16); }
+            if vfs::alias::gen() != at { return None; }
+            return ns0_detach(served, shown).err();
+        }
+    }
     // A mount on a hidden path (on or below a further mount, or in a tmpfs): tasks know it by the name they see, which the
     // types' own checks do not have. (FUSE and overlay do not ask for a task's directory.)
     if !lazy && over.is_none() && target_path.ns_bytes() != target_path.bytes() {

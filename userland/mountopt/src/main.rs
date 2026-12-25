@@ -372,6 +372,34 @@ fn volume_flags(t: &mut T, src: &str, dir: &str, ty: &str) {
         t.check(&format!("vf_{name}_taken_back"), r == 0 && has(dir, &["ro", "relatime"], &all[..6]) && look() == FREE, (r, info(dir), look()));
         um(dir);
     }
+    volume_below(t, src, dir, ty);
+}
+/// The volume with a mount in it, and the volume mounted in a bind mount: the outer mount is busy, MNT_DETACH takes both.
+fn volume_below(t: &mut T, src: &str, dir: &str, ty: &str) {
+    let lazy = |p: &str| en(unsafe { umount2(cs(p).as_ptr(), 2) });
+    let (file, at) = (format!("{dir}.below"), format!("{dir}/f1"));
+    let (from, to, sub) = (format!("{dir}.from"), format!("{dir}.to"), format!("{dir}.to/sub"));
+    let made = fs::write(&file, "B").and_then(|_| fs::create_dir_all(format!("{from}/sub"))).and_then(|_| fs::create_dir_all(&to));
+    if made.is_err() { println!("vf_below: SKIP ({made:?})"); return; }
+    let inner = || (mnt2(src, dir, ty, 1), mnt(&["--bind", &file, &at]).0);
+    let r = (inner(), um_err(dir), fs::read(&at).ok());
+    t.check("vf_below_busy", r == ((0, 0), 16, Some(b"B".to_vec())), &r);
+    let r = (um_err(&at), um_err(dir));
+    t.check("vf_below_in_order", r == (0, 0), r);
+    let r = (inner(), lazy(dir), info(&at), info(dir));
+    t.check("vf_below_lazy", r == ((0, 0), 0, None, None), &r);
+    let outer = || (mnt(&["--bind", &from, &to]).0, mnt2(src, &sub, ty, 1));
+    let r = (outer(), um_err(&to), fs::metadata(format!("{sub}/f1")).is_ok());
+    t.check("vf_in_bind_busy", r == ((0, 0), 16, true), r);
+    let r = (um_err(&sub), um_err(&to));
+    t.check("vf_in_bind_in_order", r == (0, 0), r);
+    let r = (outer(), lazy(&to), info(&sub), info(&to), info(&format!("{from}/sub")));
+    t.check("vf_in_bind_lazy", r == ((0, 0), 0, None, None, None), &r);
+    // The volume is free again. One that is mounted by the name of the source does not count.
+    let r = (mnt(&["--bind", &from, &to]).0, mnt2(src, &format!("{from}/sub"), ty, 1), um_err(&to), um_err(&format!("{from}/sub")));
+    t.check("vf_by_the_source", r == (0, 0, 0, 0), r);
+    for p in [&at, dir, &sub, &to, &format!("{from}/sub")] { if info(p).is_some() { lazy(p); } }
+    let _ = (fs::remove_file(&file), fs::remove_dir_all(&from), fs::remove_dir(&to));
 }
 fn remount_raw(dir: &str, flags: c_ulong) -> c_int {
     unsafe { mount(std::ptr::null(), cs(dir).as_ptr(), std::ptr::null(), MS_REMOUNT_BIND | flags, std::ptr::null()) }
@@ -2224,6 +2252,23 @@ fn umount_below(t: &mut T) {
         um_all();
         let _ = fs::remove_file(format!("{a}/f"));
     } }
+    // The same with a bind mount below, also one of a directory on itself. (What is mounted by the source's name is not in a bind mount.)
+    let _ = fs::create_dir_all(format!("{a}/sub"));
+    for (kind, on) in [("bind", &m), ("itself", &a)] { for inner in ["tmpfs", "bind"] {
+        let n = |x: &str| format!("mo_below_{kind}_{inner}_{x}");
+        let sub = format!("{on}/sub");
+        let make = || (mnt(&["--bind", &a, on]).0, if inner == "tmpfs" { mnt(&["-t", "tmpfs", "none", &sub]).0 } else { mnt(&["--bind", &b, &sub]).0 });
+        let r = (make(), um_err(on), info(&sub).is_some());
+        t.check(&n("busy"), r == ((0, 0), 16, true), r);
+        let r = (um_err(&sub), um_err(on));
+        t.check(&n("in_order"), r == (0, 0), r);
+        let r = (make(), en(unsafe { umount2(cs(on).as_ptr(), 2) }), info(&sub), info(on));
+        t.check(&n("lazy"), r == ((0, 0), 0, None, None), &r);
+        um_all();
+    } }
+    let r = (mnt(&["--bind", &a, &m]).0, mnt(&["-t", "tmpfs", "none", &format!("{a}/sub")]).0, um_err(&m), um_err(&format!("{a}/sub")));
+    t.check("mo_below_by_the_source", r == (0, 0, 0, 0), r);
+    um_all();
     // One that was there before is covered, and does not count.
     let _ = fs::create_dir_all(format!("{a}/sub"));
     let r = (mnt(&["-t", "tmpfs", "none", &format!("{a}/sub")]).0, mnt(&["-t", "tmpfs", "none", &a]).0);
