@@ -458,13 +458,12 @@ fn by_worker(flight: Flight, file: vfs::FileRef, fd: usize, frame: usize, f: imp
     if file.description() != desc { return flight.done(EBADF); }
     let (Some(cred), Some(kept)) = (IoCred::current(), file.keep()) else { return flight.done(EAGAIN) };
     let tag = flight.tag();
-    let run = Box::new(move |file: vfs::FileRef| {
-        let r = no_restart(f(&file));
+    let run = Box::new(move |file: Result<vfs::FileRef, isize>| {
         // Whoever has seen the completion finds the file closed if it has closed it.
-        drop(file);
+        let r = match file { Ok(file) => no_restart(f(&file)), Err(e) => e };
         flight.done(r);
     });
-    if let Err(w) = iowork::queue(Work { file: kept, cred, tag, run }, frame) { (w.run)(w.file.take()); }
+    if let Err(w) = iowork::queue(Work { file: kept, cred, tag, run }, frame) { (w.run)(Ok(w.file.take())); }
 }
 
 fn fsync(flight: Flight, fd: usize, kind: u64, frame: usize) {

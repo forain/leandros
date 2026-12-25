@@ -22,9 +22,11 @@ const MOST: usize = 32;
 /// The poller's place among the keys of a pool.
 const POLLER: usize = 63;
 const IDLE_NS: u64 = 5_000_000_000;
+const EAGAIN: isize = -11;
 
 /// Something to do with an open file.
-pub struct Work { pub file: vfs::KeptFile, pub cred: IoCred, /** whose, for `cancel` */ pub tag: (u32, u64), pub run: Box<dyn FnOnce(vfs::FileRef) + Send> }
+pub struct Work { pub file: vfs::KeptFile, pub cred: IoCred, /** whose, for `cancel` */ pub tag: (u32, u64),
+    /** Err: it can't be done any more, the result is this. */ pub run: Box<dyn FnOnce(Result<vfs::FileRef, isize>) + Send> }
 
 /// What the poller does when a descriptor is ready. `Some(self)` back: it was not, go on watching.
 pub trait Watched: Send {
@@ -34,12 +36,14 @@ pub trait Watched: Send {
 }
 struct Watch { id: u64, fd: usize, desc: u32, events: u32, tag: (u32, u64), poll: bool, what: Option<Box<dyn Watched>> }
 
+/// While there is `work`, `made` has a place for transfers, and while something is `watched`, the poller's: a thread gives its place
+/// back only when nothing is left for it, and whoever fails to start the last one ends what was given to it ([`Pool::start`]).
 struct State {
     work: VecDeque<Work>,
     /// Sorted by id. `what` is None while the poller has it in hand.
     watched: Vec<Watch>,
     next: u64,
-    /// Places of threads there are, and of those that sleep for work and have not been called.
+    /// Places of threads there are or that are being started, and of those that sleep for work and have not been called.
     made: u64,
     idle: u64,
     /// Only workers are left of the process.
@@ -103,9 +107,18 @@ impl Pool {
     fn start(&self, place: usize, frame: usize) -> bool {
         // From now on every use of a file has a reference of its own.
         vfs::fd_table_shared(current_pid());
-        let r = sched::spawn_io_worker(frame, worker, (self.serial as usize) << 6 | place);
-        if r < 0 { self.st.lock().made &= !(1 << place); }
-        r >= 0
+        if sched::spawn_io_worker(frame, worker, (self.serial as usize) << 6 | place) >= 0 { return true; }
+        let (mut work, mut watched) = (VecDeque::new(), Vec::new());
+        {
+            let mut s = self.st.lock();
+            s.made &= !(1 << place);
+            // Others may have counted on this thread.
+            if s.made & !(1 << POLLER) == 0 { core::mem::swap(&mut work, &mut s.work); }
+            if place == POLLER { core::mem::swap(&mut watched, &mut s.watched); }
+        }
+        for w in work { drop(w.file); (w.run)(Err(EAGAIN)); }
+        for w in watched { if let Some(w) = w.what { w.gone(EAGAIN); } }
+        false
     }
 }
 
@@ -113,15 +126,18 @@ impl Pool {
 pub fn queue(w: Work, frame: usize) -> Result<(), Work> {
     let Some(p) = mine(true) else { return Err(w) };
     let most = (4 * sched::active_cpu_count()).clamp(4, MOST);
-    let place = {
+    let mut started = None;
+    let mut s = loop {
         let mut s = p.st.lock();
         if s.work.try_reserve(1).is_err() { return Err(w); }
         let free = (!s.made).trailing_zeros() as usize;
-        if s.idle & !(1 << POLLER) == 0 && free < most { s.made |= 1 << free; Some(free) } else { None }
+        // Without any thread one has to be started, also if this call has done so before and that one has ended.
+        if s.made & !(1 << POLLER) != 0 { if started.is_some() || s.idle & !(1 << POLLER) != 0 || free >= most { break s; } }
+        else if started == Some(false) { return Err(w); }
+        s.made |= 1 << free;
+        drop(s);
+        started = Some(p.start(free, frame));
     };
-    let started = place.map_or(true, |i| p.start(i, frame));
-    let mut s = p.st.lock();
-    if !started && s.made & !(1 << POLLER) == 0 || s.work.try_reserve(1).is_err() { return Err(w); }
     s.work.push_back(w);
     let i = (s.idle & !(1 << POLLER)).trailing_zeros() as usize;
     if i < 64 { s.idle &= !(1 << i); }
@@ -133,16 +149,15 @@ pub fn queue(w: Work, frame: usize) -> Result<(), Work> {
 /// Watch `fd` while it is the open file description `desc`. Err: there can be no poller.
 pub fn watch(fd: usize, desc: u32, events: u32, tag: (u32, u64), poll: bool, what: Box<dyn Watched>, frame: usize) -> Result<(), Box<dyn Watched>> {
     let Some(p) = mine(true) else { return Err(what) };
-    let start = {
+    let mut s = loop {
         let mut s = p.st.lock();
-        let start = s.made >> POLLER & 1 == 0;
+        if s.made >> POLLER & 1 != 0 { break s; }
         s.made |= 1 << POLLER;
-        start
+        drop(s);
+        // It may end again before the next look, if this thread does not run for long.
+        if !p.start(POLLER, frame) { return Err(what); }
     };
-    if start && !p.start(POLLER, frame) { return Err(what); }
-    let mut s = p.st.lock();
-    // Another thread's attempt to start it failed meanwhile, or it has just ended.
-    if s.made >> POLLER & 1 == 0 || s.watched.try_reserve(1).is_err() { return Err(what); }
+    if s.watched.try_reserve(1).is_err() { return Err(what); }
     s.next += 1;
     let id = s.next;
     s.watched.push(Watch { id, fd, desc, events, tag, poll, what: Some(what) });
@@ -234,7 +249,7 @@ impl Pool {
             }
         };
         w.cred.adopt();
-        (w.run)(w.file.take());
+        (w.run)(Ok(w.file.take()));
         Some(true)
     }
 
