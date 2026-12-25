@@ -5622,7 +5622,7 @@ pub fn path_on_nosymfollow_mount(path: &[u8]) -> bool {
 }
 
 /// The mount `find_mount_port` routes backing path `path` to.
-fn mount_of_path(path: &[u8]) -> Option<MountEntry> {
+pub fn mount_of_path(path: &[u8]) -> Option<MountEntry> {
     let m = MOUNTS.lock();
     m.iter().filter(|e| e.in_use && {
         let pb = e.prefix.as_bytes();

@@ -14873,10 +14873,21 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
                 _ => 0,
             }
         }
+        None if !mdata.is_empty() && host_tree(mns) => {
+            let data = || Ok(mdata.clone());
+            volume_at(mns, &target).and_then(|(e, _)| crate::fstype::get(e.fstype).and_then(|ty| ty.def().reconf.and_then(|f| f(e.prefix, &data)))).unwrap_or(0)
+        }
         None => 0,
         Some(ro) if mns != 0 => {
             let (set, clr) = if ro { (vfs::mnt::MNT_RDONLY, 0) } else { (0, vfs::mnt::MNT_RDONLY) };
-            ns_setattr(mns, Ok(&target[..]), set, clr, 0, false)
+            if let Some((e, true)) = volume_at(mns, &target) {
+                let _stay = sched::ksync::must_finish();
+                let data = || Ok(mdata.clone());
+                let r = crate::fstype::get(e.fstype).and_then(|ty| ty.def().remount).and_then(|f| f(e.prefix, e.port, ro, None, &data)).unwrap_or(-95);
+                if r == 0 { vfs::mnt::setattr(mns, &target, set, clr, 0, false).map_or_else(|e| e as isize, |()| 0) } else { r }
+            } else {
+                ns_setattr(mns, Ok(&target[..]), set, clr, 0, false)
+            }
         }
         Some(ro) => {
             let Some((fs, id)) = ns0_picked(&target) else { return -22 };
@@ -15215,7 +15226,7 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
         let (set, clr) = vfs::ms_set_clear(flags);
         // Without MS_BIND the volume changes, too. (Linux asks for CAP_SYS_ADMIN over the user namespace that mounted it.)
         if flags & MS_BIND == 0 {
-            if let Some(e) = vfs::mnt::sb_root_at(mns, &target).and_then(|r| served_on(&r)) {
+            if let Some((e, own)) = volume_at(mns, &target) {
                 if !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) { return -1; }
                 let _stay = sched::ksync::must_finish();
                 let data = || -> Result<alloc::string::String, isize> {
@@ -15226,6 +15237,7 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
                 let r = crate::fstype::get(e.fstype).and_then(|ty| ty.def().remount)
                     .and_then(|f| f(e.prefix, e.port, flags & 1 != 0, Some(flags), &data)).unwrap_or(0);
                 if r != 0 { return r; }
+                if own { return volume_remounted(mns, &e, &target, set, clr); }
                 return ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
             }
         }
@@ -15396,6 +15408,26 @@ fn served_sb_destroy(root: &[u8]) {
 fn served_on(root: &[u8]) -> Option<vfs::MountEntry> {
     let e = vfs::top_mount_at(core::str::from_utf8(root).ok()?)?;
     (!e.fstype.starts_with("fuse") && e.fstype != "overlay" && e.fstype != "tmpfs").then_some(e)
+}
+
+/// The file system that a remount of the mount at exactly `target` changes, too. True: the caller is the administrator of the machine in
+/// the first mount tree or a copy of it (`vfs.mnttree=1`), where that is any one, also those from boot, `/` among them.
+fn volume_at(mns: sched::ns::NsId, target: &[u8]) -> Option<(vfs::MountEntry, bool)> {
+    if !host_tree(mns) { return vfs::mnt::sb_root_at(mns, target).and_then(|r| served_on(&r)).map(|e| (e, false)); }
+    let (sb, root, fs) = vfs::mnt::shown_by(mns, target)?;
+    let e = if sb != 0 { vfs::top_mount_at(core::str::from_utf8(&vfs::mnt::sb_root(sb)?).ok()?)? } else { vfs::mount_of_path(&root)? };
+    // Built-in trees (/proc, /tmp) are below the volume of `/` by path only.
+    (e.fstype == fs && !fs.starts_with("fuse")).then_some((e, true))
+}
+
+/// The volume `e` was remounted by the mount at `target`, which gets the flags. Whether files are open for writing was the volume's to ask
+/// (`f2fs_ro=force`). What a volume from boot had for itself is every mount's own since the tree was made.
+fn volume_remounted(mns: sched::ns::NsId, e: &vfs::MountEntry, target: &[u8], set: u8, clr: u8) -> isize {
+    const RELATIME: usize = 1 << 21;
+    vfs::set_mount_flags(e.port, vfs::MountFlags::from_ms(0));
+    vfs::set_mount_atime(e.port, RELATIME, true);
+    vfs::set_mount_own(e.port, Some(false), false);
+    match vfs::mnt::setattr(mns, target, set, clr, 0, false) { Ok(()) => 0, Err(e) => e as isize }
 }
 
 /// A file system that shows the caller's IPC or cgroup namespace: Linux asks for CAP_SYS_ADMIN over its owner.
@@ -16198,8 +16230,14 @@ fn sys_mounts_info(index: usize, out_ptr: usize) -> isize {
         None => return -19, // ENODEV
     };
     let mut mp = [0u8; 32];
-    let n = entry.prefix.len().min(32);
-    mp[..n].copy_from_slice(&entry.prefix.as_bytes()[..n]);
+    let mns = sched::current_mntns();
+    if mns != 0 && sched::ns::first_mntns() != 0 {
+        // The name in the caller's tree; empty when the volume has none there, or one that doesn't fit.
+        if let Some(at) = vfs::mnt::volume_name(mns, entry.prefix.as_bytes()).filter(|n| n.len() <= mp.len()) { mp[..at.len()].copy_from_slice(&at); }
+    } else {
+        let n = entry.prefix.len().min(32);
+        mp[..n].copy_from_slice(&entry.prefix.as_bytes()[..n]);
+    }
     if !sched::uaccess::write_user::<[u8; 32]>(out_ptr, mp) { return -14; }
 
     let mut dev = [0u8; 16];

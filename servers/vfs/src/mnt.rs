@@ -1603,6 +1603,14 @@ pub fn shown_by(ns: NsId, target: &[u8]) -> Option<(SbId, Vec<u8>, &'static str)
     let (i, off) = walk_idx(t, target)?;
     (off == target.len() || target == b"/").then(|| (t[i].sb, t[i].root.to_vec(), t[i].fstype))
 }
+/// Where the tree of `ns` shows the whole volume with the backing root `root`: the first such mount that no other one covers.
+pub fn volume_name(ns: NsId, root: &[u8]) -> Option<Vec<u8>> {
+    let g = NS.lock();
+    let t = &g.get(&ns)?.mnts;
+    // A built-in tree has a backing path of the same form, but no volume there.
+    (0..t.len()).filter(|&i| &t[i].root[..] == root).map(|i| (i, ns_mountpoint(t, i)))
+        .find(|(i, at)| walk_idx(t, at).is_some_and(|(k, off)| k == *i && (off == at.len() || &at[..] == b"/"))).map(|(_, at)| at)
+}
 /// Number of live superblock instances (baseline checks).
 pub fn sb_count() -> usize { SB.lock().len() }
 /// Anonymous `st_dev` minors of every live superblock (identity checks that
