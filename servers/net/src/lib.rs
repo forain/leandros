@@ -4946,6 +4946,7 @@ fn track_carrier(nif: drivers::netdev::Netif, t: &mut NicTrack, now: u64) {
         } else {
             drivers::netdev::LinkEvent::Down
         });
+        if up { mld2::link_up(iface::sid_of(nif.id)); }
         iface::notify(nif.id);
     }
     if !t.carrier && now.saturating_sub(t.down_since) >= CARRIER_GRACE_NS && iface::rt(nif.id).cfg.is_some() {
