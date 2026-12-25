@@ -809,8 +809,9 @@ fn finalize_now(mounts: Vec<Arc<fscore::serve::Serve>>, limit: u64) -> Vec<(allo
 
 /// `RemountFn` of the generic Serve types: going read-only writes everything back and has the server finish (the same steps
 /// as an unmount, the mount stays); EBUSY with a file open for writing or mapped shared and writable, and any error leaves the mount read-write. Back to
-/// read-write goes only a mount whose server can write and that had no medium to finish (an overlay with an upper layer, FUSE). Any other is EROFS, so that the caller is not told of a change that did not happen.
-pub(crate) fn remount_serve(_prefix: &str, port: u32, ro: bool, flags: Option<usize>, _data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
+/// read-write goes only a mount whose server can write and that had no medium to finish (an overlay with an upper layer, FUSE), or that
+/// can open its medium again (`SuperOps::reconfigure`). Any other is EROFS, so that the caller is not told of a change that did not happen.
+pub(crate) fn remount_serve(_prefix: &str, port: u32, ro: bool, flags: Option<usize>, data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
     let sv = fscore::serve::get(port)?;
     // remount,bind means the one mount, never the file system (container tools do that to their root).
     if flags.unwrap_or(0) & 4096 != 0 { return Some(0); }
@@ -818,6 +819,11 @@ pub(crate) fn remount_serve(_prefix: &str, port: u32, ro: bool, flags: Option<us
     let no_medium = MOUNTS.lock().iter().any(|m| m.port == port && (m.dev.is_none() || is_remote(&m.serve)));
     if !ro {
         if !sv.is_ro() { return Some(0); }
+        // A server that made its medium read-only with `finish` starts to write again itself, if it knows how (f2fs as a module).
+        // The write fence of its own mount does not count here.
+        if !no_medium && !sv.info.features.has(fscore::FsFeatures::RDONLY) && !dev_of_port(port).is_some_and(drivers::blkdev::read_only_disk) {
+            return Some(match sv.back_to_rw() { Ok(()) => { show_ro(port, false); 0 } Err(e) => e.neg() as isize });
+        }
         if !no_medium || sv.info.features.has(fscore::FsFeatures::RDONLY) || dev_of_port(port).is_some_and(drivers::blkdev::read_only) { return Some(-30); }
         sv.set_ro(false);
         show_ro(port, false);
@@ -826,6 +832,12 @@ pub(crate) fn remount_serve(_prefix: &str, port: u32, ro: bool, flags: Option<us
     // A server that can only read: the mount table may still say rw.
     if sv.is_ro() { show_ro(port, true); return Some(0); }
     crate::syscall::drain_map_holds(); // handles of files that are unmapped by now are no writers
+    // `f2fs_ro=force`, as `remount_f2fs`: writers lose their access, a store through a mapping is a SIGBUS.
+    if sv.info.name == "f2fs" && data().is_ok_and(|d| d.split(',').any(|o| o == "f2fs_ro=force")) {
+        let r = sv.finalize();
+        show_ro(port, sv.is_ro());
+        return Some(match r { Ok(()) => 0, Err(e) => e.neg() as isize });
+    }
     Some(match sv.prepare_ro() { Ok(()) => { show_ro(port, true); 0 } Err(e) => e.neg() as isize })
 }
 /// The state of the volume on `port` in the mount table, for all its mounts.

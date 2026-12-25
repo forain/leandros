@@ -2372,8 +2372,11 @@ impl Serve {
         // A HANDLE_READ filesystem (synth trees) reads through the open handle: what `open` decided (a gate token) and its
         // snapshot reach every read of the descriptor.
         if self.info.features.has(FsFeatures::HANDLE_READ) {
-            let fh = self.files.lock(fid).get(fid as usize).and_then(|f| f.as_ref()).map(|f| f.fh);
-            if let Some(fh) = fh { return match self.fs.read_file(Ino(ino), fh, off, dst, len, cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize }; }
+            let fh = self.files.lock(fid).get(fid as usize).and_then(|f| f.as_ref()).map(|f| (f.fh, f.flags & 0o40000 != 0));
+            if let Some((fh, direct)) = fh {
+                let r = if direct { self.fs.read_file_odirect(Ino(ino), fh, off, dst, len, cx) } else { self.fs.read_file(Ino(ino), fh, off, dst, len, cx) };
+                return match r { Ok(n) => n as isize, Err(e) => e.neg() as isize };
+            }
         }
         let direct = self.files.lock(fid).get(fid as usize).and_then(|f| f.as_ref()).map_or(false, |f| f.flags & 0o40000 != 0);
         if direct && crate::dio::is_user(dst as usize) { if let Err(e) = crate::dio::check_align(off, len as u64, dst as u64) { return e.neg() as isize; } }
