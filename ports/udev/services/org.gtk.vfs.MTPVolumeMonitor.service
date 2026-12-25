@@ -1,3 +1,0 @@
-[D-BUS Service]
-Name=org.gtk.vfs.MTPVolumeMonitor
-Exec=/usr/libexec/udev-env /usr/libexec/gvfs/gvfs-mtp-volume-monitor
