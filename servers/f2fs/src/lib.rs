@@ -704,6 +704,9 @@ struct BlockCache {
     unsealed: USet,
     /// Blocks written in place that the next roll-forward record must not outrun.
     evicted: evictflag::EvictFlag,
+    /// The checkpoint that has to be done before the next roll-forward record: a node was written in place (the last resort of
+    /// `take_slot`) and is not dirty any more, so a record would leave it out, though its new address may be in memory only.
+    meta_out: u64,
     /// What a checkpoint journal holds an image of.
     jh: jhomes::JHomes,
     /// The emergency seal for the last record (see `durable::ESeal`); `f2fs.eseal=0` turns it off.
@@ -878,6 +881,7 @@ impl BlockCache {
             npinned: 0,
             unsealed: USet::new(unsealed),
             evicted: evictflag::EvictFlag::new(),
+            meta_out: 0,
             // (`f2fs.diozc=1` needs the lists)
             jh: jhomes::JHomes::new(drivers::nvidia_probe::cmdline_opt("f2fs.jguard").map_or(true, |v| v != 0)
                                     || drivers::nvidia_probe::cmdline_opt("f2fs.diozc").is_some_and(|v| v != 0)),
@@ -1467,6 +1471,7 @@ impl BlockCache {
         }
         // A later roll-forward record must not outrun this write.
         self.evicted.note();
+        if !self.meta[i].udata { self.meta_out = self.cp.started.load(atomic::Ordering::SeqCst) + 1; }
         self.jh.written(blk);
         self.set_flags(i, false, false);
         self.hash_remove(i);
@@ -7519,10 +7524,12 @@ fn write_file_data(ms: &mut MountState, ino: u32, pos: u64, src: *const u8, coun
             // Partial block: read-modify-write
             ms.cache.rd_kind = RD_RMW;
             let dblk = ms.cache.get_mut(ms.dev, phys as u64);
-            let bad = unsafe { sched::uaccess::copy_raw(dblk[blk_off..].as_mut_ptr(), src.add(done), chunk) } != 0;
+            let left = unsafe { sched::uaccess::copy_raw(dblk[blk_off..].as_mut_ptr(), src.add(done), chunk) };
             ms.cache.rd_kind = RD_META;
-            if bad {
+            if left != 0 {
                 ms.cache.wctx = 0;
+                // The bytes in front of the bad address are in the block: they count.
+                done += chunk - left;
                 err = -14;
                 break;
             }

@@ -15,12 +15,17 @@ extern "C" {
     fn _exit(code: i32) -> !;
     fn fork() -> i32;
     fn waitpid(pid: i32, st: *mut i32, flags: i32) -> i32;
+    fn mprotect(at: *mut u8, len: usize, prot: i32) -> i32;
+    fn __uaccess_start();
+    fn __uaccess_end();
 }
 static PER_CPU: [u64; 1024] = [0; 1024];
 extern "C" fn on_segv(_sig: i32, _info: *const u8, uc: *mut u8) {
     unsafe {
         let rip = uc.add(168) as *mut u64; // ucontext_t.uc_mcontext.gregs[REG_RIP]
-        if matches!(*(*rip as *const u8), 0xFA | 0xFB) { *rip += 1; } else { _exit(139) }
+        // A copy from a bad address ends with the bytes left in rcx, as the kernel's fault handler has it.
+        if *rip == __uaccess_start as *const () as u64 { *rip = __uaccess_end as *const () as u64; }
+        else if matches!(*(*rip as *const u8), 0xFA | 0xFB) { *rip += 1; } else { _exit(139) }
     }
 }
 fn kernel_like() {
@@ -192,6 +197,8 @@ fn on_the_host() {
     kernel_like();
     if std::env::var_os("DIOZC_ONLY").is_some() {
         for evict in [false, true] { journal_keeps_later_fsync(evict); }
+        evicted_node_needs_a_checkpoint();
+        bad_address_in_a_block();
         dioztest::run();
         return;
     }
@@ -217,7 +224,69 @@ fn on_the_host() {
     for reserve in [false, true] { linux_room(reserve); }
     lxcptest::run();
     for evict in [false, true] { journal_keeps_later_fsync(evict); }
+    evicted_node_needs_a_checkpoint();
+    bad_address_in_a_block();
     dioztest::run();
+}
+
+/// The cache had to write a new node of a file in place, so it is not dirty when the file is fsynced: a record without it would
+/// lose the node, since only the memory knows where it is.
+fn evicted_node_needs_a_checkpoint() {
+    let tmp = Tmp::new();
+    let (disk, f, port) = mount_image(tmp.mkfs());
+    let i = mk(&f, f.root(), "db", false);
+    let (h, _) = f.open(i, 2, &cx()).unwrap();
+    f.write_through(i, 0, &[b'A'; 4096]).unwrap();
+    f.sync_fs(true).unwrap();
+    // (a block that the inode has no room for)
+    let at = 1500 * 4096u64;
+    f.write_through(i, at, &[b'B'; 4096]).unwrap();
+    {
+        let mut g = lock_vol(port).unwrap();
+        let ms = &mut *g;
+        let ia = nat_lookup(ms, i.0 as u32);
+        let nid = inode_get_nid(ms.cache.read(ms.dev, ia as u64), 0);
+        let na = nat_lookup(ms, nid);
+        let (c, dev) = (&mut ms.cache, ms.dev);
+        let s = c.find(na as u64).unwrap();
+        assert!(nid != 0 && c.meta[s].dirty && !c.meta[s].udata && c.write_victim(dev, s, "test") == s);
+        c.lru_unlink(s);
+        c.lru_push_back(s);
+    }
+    let last = |img: &[u8]| after_crash(img, |f| read_all(f, lk(f, f.root(), "db").unwrap()).get(1500 * 4096).map_or(1, |&b| b as i32)) as u8 as char;
+    f.fsync(i, h, false).unwrap();
+    assert_eq!(last(&disk.image()), 'B', "the fsynced block is gone");
+    // That was one checkpoint: the next fsync is a record again.
+    let records = || crate::durable::RF_COUNT.load(core::sync::atomic::Ordering::Relaxed);
+    let n = records();
+    f.write_through(i, at + 4096, &[b'C'; 4096]).unwrap();
+    f.fsync(i, h, false).unwrap();
+    assert_eq!(records(), n + 1, "the fsync after the checkpoint was no record");
+    f.release(i, h);
+    assert!(crate::unmount("/m", port));
+    tmp.fsck(&disk.image(), "a node written in place");
+}
+
+/// write() of a part of a block from a buffer that ends in the middle: the bytes that got into the block are counted, and the
+/// cached page has them, too.
+fn bad_address_in_a_block() {
+    let tmp = Tmp::new();
+    let (_, f, port) = mount_image(tmp.mkfs());
+    let i = mk(&f, f.root(), "part", false);
+    let (h, _) = f.open(i, 2, &cx()).unwrap();
+    f.write_through(i, 0, &[b'A'; 4096]).unwrap();
+    let mem: &'static mut [u8] = Box::leak(vec![b'B'; 3 * BLOCK_SIZE].into_boxed_slice());
+    let bad = unsafe { mem.as_mut_ptr().add(mem.as_ptr().align_offset(BLOCK_SIZE) + BLOCK_SIZE) };
+    unsafe { assert_eq!(mprotect(bad, BLOCK_SIZE, 0), 0); }
+    let r = f.write_file(i, h, 1000, unsafe { bad.sub(300) }, 700, &cx());
+    let none = f.write_file(i, h, 2000, bad, 700, &cx());
+    unsafe { assert_eq!(mprotect(bad, BLOCK_SIZE, 3), 0); }
+    let got = read_all(&f, i);
+    let n = got.iter().filter(|&&b| b == b'B').count();
+    assert_eq!((r, n), (Ok(300), 300), "bytes counted, bytes changed");
+    assert!(got[1000..1300].iter().all(|&b| b == b'B') && none.is_err());
+    f.release(i, h);
+    assert!(crate::unmount("/m", port));
 }
 
 /// A data block that a checkpoint wrote through its journal (it was bound by a record then), changed and fsynced again after
