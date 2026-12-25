@@ -72,7 +72,7 @@ MP4 and MKV files give each packet a timestamp in display order while the packet
 ## Code and tests
 
 - [`kernel/src/v4l2/`](../../kernel/src/v4l2/mod.rs) (framework and nodes), [`drivers/src/rpi_hevc/`](../../drivers/src/rpi_hevc/mod.rs) (core), `lib/hevcparse` (parser), host tests in [`drivers/hevc-tests`](../../drivers/hevc-tests).
-- [`userland/hevcstatelesstest`](../../userland/hevcstatelesstest/src/main.rs) — a v4l2-request client that decodes intra/P/B clips on `/dev/video19` in NV12 and NC12 and compares with FFmpeg's output (Pi only).
+- [`userland/hevcstatelesstest`](../../userland/hevcstatelesstest/src/main.rs) — a v4l2-request client that decodes intra/P/B clips on `/dev/video19` in NV12 and NC12 and compares with FFmpeg's output (Pi only). The V3D copies each frame right after its `DQBUF`, too: a frame that is still in the CPU caches fails as `the GPU sees stale lines in the frames`.
 - [`userland/vdectest`](../../userland/vdectest), [`userland/camtest`](../../userland/camtest) — the framework and camera paths (suite `vdec`); suite `v4l2comp`; suite `ffreq` checks the FFmpeg build has the V4L2 hwaccels.
 
 ## See also
