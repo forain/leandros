@@ -393,11 +393,17 @@ fn on_syscall_slow(s: &SeccompSlot, nr: usize, args: [usize; 6], ip: u64) -> Opt
         SECCOMP_RET_KILL_THREAD => {
             log_syscall(nr);
             if crate::thread_count(crate::current_tgid()) <= 1 {
+                crate::signal::note_sigsys_kill(nr as i32, AUDIT_ARCH_NATIVE, ip, data as u32);
                 crate::exit_group_signal(SIGSYS)
             }
             crate::exit(128 + SIGSYS as i32)
         }
-        _ => { log_syscall(nr); crate::exit_group_signal(SIGSYS) } // KILL_PROCESS + unknown
+        // KILL_PROCESS + unknown
+        _ => {
+            log_syscall(nr);
+            crate::signal::note_sigsys_kill(nr as i32, AUDIT_ARCH_NATIVE, ip, data as u32);
+            crate::exit_group_signal(SIGSYS)
+        }
     }
 }
 

@@ -1442,6 +1442,8 @@ pub fn force_sigsys_seccomp(syscall_nr: i32, arch: u32, call_addr: u64, errno_da
     let info = crate::task::SigInfo::sigsys(errno_data, arch, syscall_nr, call_addr);
     if forced && force_traced(&mut rq, pid, SIGSYS, handler, info) { return true; }
     if forced {
+        // For the core file.
+        if let Some(t) = rq.find_pid_mut(pid) { t.signal_info[(SIGSYS - 1) as usize] = info; }
         super::claim_fatal_signal_locked(&mut *rq, pid, SIGSYS);
         return false;
     }
@@ -1451,6 +1453,16 @@ pub fn force_sigsys_seccomp(syscall_nr: i32, arch: u32, call_addr: u64, errno_da
         t.sig_kick();
     }
     true
+}
+
+/// A seccomp filter ends the calling thread's process by SIGSYS, whatever its action for that is: the reason goes where the core
+/// file takes it from (Linux `force_sig_seccomp`). The caller exits next.
+pub(crate) fn note_sigsys_kill(syscall_nr: i32, arch: u32, call_addr: u64, errno_data: u32) {
+    const SIGSYS: usize = 31;
+    let mut rq = super::RUN_QUEUE.lock();
+    if let Some(t) = rq.find_pid_mut(super::current_pid()) {
+        t.signal_info[SIGSYS - 1] = crate::task::SigInfo::sigsys(errno_data, arch, syscall_nr, call_addr);
+    }
 }
 
 /// Restore user context from the saved signal frame on the user stack.
