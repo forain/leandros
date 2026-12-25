@@ -103,6 +103,8 @@ Options:
                              stackoverflow host:stackoverflowtest.py alone (ktest=stackoverflow: deliberate overflow must print the guard report; opt-in)
                              ktestwq  host:workqueuetest.py and, on x86_64, host:msrcalltest.py (ktest=workqueue, ktest=msrcall, a boot each; by hand)
                              epollracerep twenty times /bin/epolltest race in one boot (by hand)
+                             epolloncerep twenty times /bin/epolltest once in one boot (by hand)
+                             sockacceptrep ten times /bin/sockrace -c accept in one boot (by hand)
                              corerep  five times /bin/proctest core in one boot (by hand)
                              kmodkapi host:kmodkapitest.py alone (kernel ktest=kmodkapi module-API self test)
                              instsetup host:instsetuptest.py alone (installer-setup-test.sh on nvme: --user/--timezone/--keymap/--lock-root install, opt-in, slow)
@@ -1550,6 +1552,9 @@ SUITES = {
     "ktestrep": ["host:ksynctest.py", "host:pinmemtest.py", "host:kvalowtest.py", "host:blkbatchtest.py"] * 8,
     # An epoll wait that loses a wakeup now and then, twenty times in one boot; also with --cmdline 'sched.killunwind=1 lockdep=1'. By hand.
     "epollracerep": ["/bin/epolltest race"] * 20,
+    # One event that two threads report, and the number of a blocked accept, many times in one boot. By hand.
+    "epolloncerep": ["/bin/epolltest once"] * 20,
+    "sockacceptrep": ["/bin/sockrace -c accept"] * 10,
     # The core files of proctest five times; also with --cmdline 'sched.killunwind=1'. By hand.
     "corerep": ["/bin/proctest core"] * 5,
     # A process of several threads that kills itself, thousands of times under load. By hand.
@@ -2975,6 +2980,8 @@ BY_HAND = {
     "smpwakerep": "ten times /bin/smpwaketest, which is in regress; for a machine that is late now and then",
     "corerep": "five times /bin/proctest core, which is in regress; also with sched.killunwind=1",
     "selfkillrep": "many rounds of two modes of /bin/killmt proclife, which is in regress",
+    "epolloncerep": "twenty times two cases of /bin/epolltest, which is in regress; for an event that two threads report now and then",
+    "sockacceptrep": "ten times one part of /bin/sockrace, which is in regress",
     "epollracerep": "twenty times /bin/epolltest race, which is in regress; for a wakeup that is lost now and then",
     "ktestwq": "two boots for the kernel's work queues and the cross-CPU MSR call; run it after a change to one of them",
     "oomkfailkill": "a search for sites without an error path, not a gate",

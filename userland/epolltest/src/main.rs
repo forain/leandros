@@ -237,6 +237,11 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         if !arg.is_null() && *arg == b'e' { return edge::edge_main(); }
         // `race`: a descriptor that becomes ready while it is added (see race.rs).
         if !arg.is_null() && *arg == b'r' { return race::race_main(); }
+        // `once`: the two cases that count how many threads report one event.
+        if !arg.is_null() && *arg == b'o' {
+            return !test_one_thread_gets_event(b"oneshot_one_thread\0", EPOLLIN | EPOLLONESHOT) as i32
+                 + !test_one_thread_gets_event(b"et_one_thread\0", EPOLLIN | EPOLLET) as i32;
+        }
         // `nest`: nested-epoll lost-wakeup stress (lane nestep, see nest.rs).
         if !arg.is_null() && *arg == b'n' { return nest::nest_main(); }
         // `cost` / `costbench` (lane epollcost, see cost.rs).
@@ -1482,7 +1487,11 @@ unsafe fn test_one_thread_gets_event(name: &[u8], events: c_uint) -> bool {
     STOP.store(true, SeqCst);
     for t in &th[..made] { pthread_join(*t, core::ptr::null_mut()); }
     close(ep); close(e);
-    report(name, ok && HITS.load(SeqCst) == rounds)
+    let hits = HITS.load(SeqCst);
+    write(1, b"  one_thread: rounds=".as_ptr(), 21); write_i64(1, rounds as i64);
+    write(1, b" reports=".as_ptr(), 9); write_i64(1, hits as i64);
+    write(1, b" ms=".as_ptr(), 4); write_i64(1, ms()); write(1, b"\n".as_ptr(), 1);
+    report(name, ok && hits == rounds)
 }
 
 // 24. An epoll_ctl ADD on OTHER instances must not widen this thread's
