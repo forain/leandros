@@ -18404,36 +18404,44 @@ fn handle_signalfd_create(pid: u32, existing_fd: usize, mask: u64, flags: u32) -
 /// (`inotify.rs`); otherwise it is the old silent stub (`inst == 0`: accepted
 /// watches, no events).
 fn handle_inotify_create(pid: u32, flags: u32) -> Message {
-    let real = inotify_enabled();
-    let mut tbls = TblSlot::new();
-    let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return err_reply(-23) };
-    let fd = match tbl.alloc_fd() { Some(f) => f, None => return err_reply(tbl.no_fd) };
-    let stored = flags & (O_CLOEXEC | O_NONBLOCK_FL);
+    // The instance comes first: the table's lock is a spin lock, where the heap cannot wait.
     let o = ofd::alloc();
     let mut inst = 0;
-    if real {
+    if inotify_enabled() {
         if o == 0 { return err_reply(-23); }
-        inst = match inotify::create(o, &inotify_chain(pid)) { Ok(i) => i, Err(e) => { ofd::put(o); return err_reply(e); } };
+        inst = match inotify_chain(pid).and_then(|c| inotify::create(o, &c)) { Ok(i) => i, Err(e) => { ofd::put(o); return err_reply(e); } };
         // The last put of this description must free the instance.
         ofd::mark_watched(o);
     }
-    tbl.fds.set(fd, FdEntry { kind: VnodeKind::Inotify { inst }, flags: stored, in_use: true, ofd: o });
-    val_reply(fd as u64)
+    let mut tbls = TblSlot::new();
+    let fd = match get_or_create(pid, &mut tbls) {
+        None => Err(-23),
+        Some(tbl) => match tbl.alloc_fd() {
+            None => Err(tbl.no_fd),
+            Some(fd) => {
+                let stored = flags & (O_CLOEXEC | O_NONBLOCK_FL);
+                tbl.fds.set(fd, FdEntry { kind: VnodeKind::Inotify { inst }, flags: stored, in_use: true, ofd: o });
+                Ok(fd)
+            }
+        },
+    };
+    drop(tbls);
+    match fd { Ok(fd) => val_reply(fd as u64), Err(e) => { ofd::put(o); err_reply(e) } }
 }
 
 /// ucounts chain of `pid`: its (userns, kuid), then each ancestor namespace
 /// under the kuid that created the child (Linux `inc_ucount`).
-fn inotify_chain(pid: u32) -> Vec<inotify::UKey> {
+fn inotify_chain(pid: u32) -> Result<Vec<inotify::UKey>, i32> {
     let mut ns = sched::ns::userns_of(pid);
     let mut k = sched::ruid_of(pid);
     let mut v = Vec::new();
     loop {
-        v.push((ns as u16, k));
+        fscore::room::push(&mut v, (ns as u16, k))?;
         if ns == 0 || v.len() > 33 { break; }
         k = sched::ns::owner(ns).0;
         ns = sched::ns::parent(ns);
     }
-    v
+    Ok(v)
 }
 
 /// `/proc/sys/user/max_<kind>_namespaces` -> ns slot class (sched::ns::limit_*).

@@ -24,15 +24,12 @@ struct Shelf { head: [usize; N], n: [usize; N], claimed: [usize; N] }
 static SHELF: Mutex<Shelf> = Mutex::new(Shelf { head: [0; N], n: [0; N], claimed: [0; N] });
 
 impl Shelf {
-    /// The heap may refuse: this can run under a spin lock.
-    fn add(&mut self, c: usize) -> bool {
-        // SAFETY: a layout of non-zero size; the block is big enough and aligned for the word.
-        let p = unsafe { alloc::alloc::alloc(Layout::from_size_align_unchecked(SIZES[c], 16)) } as *mut usize;
-        if p.is_null() { return false; }
+    /// `p`: a new block of `SIZES[c]` bytes.
+    fn add(&mut self, c: usize, p: NonNull<usize>) {
+        // SAFETY: the block is big enough and aligned for the word.
         unsafe { p.write(self.head[c]); }
-        self.head[c] = p as usize;
+        self.head[c] = p.as_ptr() as usize;
         self.n[c] += 1;
-        true
     }
     fn take(&mut self, c: usize) -> Option<NonNull<u8>> {
         let p = NonNull::new(self.head[c] as *mut usize)?;
@@ -87,6 +84,10 @@ impl Need {
 
 /// While it lives, the inserts it was made for find memory.
 pub struct Claim([usize; N]);
+impl Claim {
+    /// Is it enough for `need` too?
+    pub fn covers(&self, need: &Need) -> bool { self.0.iter().zip(&need.0).all(|(have, n)| have >= n) }
+}
 impl Drop for Claim {
     fn drop(&mut self) {
         let mut s = SHELF.lock();
@@ -94,14 +95,20 @@ impl Drop for Claim {
     }
 }
 
-/// Set the memory for `need` aside; may be called under a spin lock. None: there is not enough (the stock keeps what it got).
+/// Set the memory for `need` aside. Without a lock held it waits for memory; under a spin lock the heap may refuse. None: there is
+/// not enough (the stock keeps what it got).
 pub fn claim(need: Need) -> Option<Claim> {
-    let mut s = SHELF.lock();
-    for c in 0..N {
-        while s.n[c] < s.claimed[c] + need.0[c] { if !s.add(c) { return None; } }
+    loop {
+        let mut s = SHELF.lock();
+        let Some(c) = (0..N).find(|&c| s.n[c] < s.claimed[c] + need.0[c]) else {
+            for c in 0..N { s.claimed[c] += need.0[c]; }
+            return Some(Claim(need.0));
+        };
+        drop(s);
+        // SAFETY: a layout of non-zero size.
+        let p = NonNull::new(unsafe { alloc::alloc::alloc(Layout::from_size_align_unchecked(SIZES[c], 16)) } as *mut usize)?;
+        SHELF.lock().add(c, p);
     }
-    for c in 0..N { s.claimed[c] += need.0[c]; }
-    Some(Claim(need.0))
 }
 
 /// An empty map.

@@ -13,8 +13,6 @@
 //! (`sched::wake_poll_key`) and never takes another lock. The memory for an
 //! event is taken before it or, where that cannot be known, is asked for under
 //! it with an answer for a refusal: the event is lost, and the queue says so.
-//! Not so yet: adding a watch or a mark, and what a rename or an unmount does
-//! to the watches and notes, take small blocks under the lock without an answer.
 //!
 //! L1 scope: tmpfs directory-entry events (CREATE, DELETE, MOVED_FROM/TO),
 //! DELETE_SELF + IGNORED for a removed watched directory, IGNORED on rm_watch.
@@ -350,12 +348,19 @@ pub fn create(ofd: u32, chain: &[UKey]) -> Result<u32, i32> {
     let mut charge = Vec::new();
     charge.try_reserve_exact(chain.len()).map_err(|_| -12)?;
     charge.extend_from_slice(chain);
-    let mut st = STATE.lock();
-    if st.insts.len() >= MAX_INSTANCES { return Err(-24); }
-    let max = MAX_USER_INST.load(Relaxed);
-    if chain.iter().any(|k| st.uc.get(k).map_or(0, |e| e.0) >= max) { return Err(-24); }
-    let need = Need::default().insert::<u32, u32>(st.by_ofd.len()).insert::<u32, Instance>(st.insts.len());
-    let _c = claim((0..chain.len()).fold(need, |n, k| n.insert::<UKey, (usize, usize)>(st.uc.len() + k))).ok_or(-12)?;
+    let mut c = None;
+    // The memory for the entries is claimed without the lock, again when the maps grew meanwhile.
+    let (mut st, _c) = loop {
+        let st = STATE.lock();
+        if st.insts.len() >= MAX_INSTANCES { return Err(-24); }
+        let max = MAX_USER_INST.load(Relaxed);
+        if chain.iter().any(|k| st.uc.get(k).map_or(0, |e| e.0) >= max) { return Err(-24); }
+        let need = Need::default().insert::<u32, u32>(st.by_ofd.len()).insert::<u32, Instance>(st.insts.len());
+        let need = (0..chain.len()).fold(need, |n, k| n.insert::<UKey, (usize, usize)>(st.uc.len() + k));
+        match c.take_if(|c: &mut fscore::stock::Claim| c.covers(&need)) { Some(c) => break (st, c), None => drop(st) }
+        drop(c.take()); // back into the stock first
+        c = Some(claim(need).ok_or(-12)?);
+    };
     uc_adj(&mut st.uc, chain, 1, 0);
     let inst = next_number(st.last, |n| st.insts.contains_key(&n));
     st.last = inst;
