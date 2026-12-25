@@ -805,6 +805,15 @@ fn mmap_zap(cap: usize, from: u64) {
     };
 }
 
+/// Punch `[off, off + len)` (page aligned) out of the file behind `cap`, to which the caller has a reference: 0 or a negative errno.
+fn mmap_file_punch(cap: usize, off: u64, len: u64) -> isize {
+    let Some(e) = cap.checked_sub(MMAP_CAP_BASE).filter(|&i| i < MAX_MMAP_FILES).and_then(|i| MMAP_FILES.lock()[i]) else { return -95 };
+    let r = fscore::fast::punch(e.port, e.ino, off, len);
+    // Also after a failure, which may have done a part (see `fallocate_on`).
+    if r != -95 { sched::zap_cached_key_all(e.key, off, off + len); }
+    r
+}
+
 /// The registry entries the mappings of open file `file_id` can be under, each with a reference: the file's own and, on a
 /// stacking file system, the real file's (what mmap maps there).
 fn mmap_caps_get(port: u32, file_id: u64) -> [Option<usize>; 2] {
@@ -7663,7 +7672,14 @@ fn madvise_remove(addr: usize, end: usize) -> isize {
     use mm::vmm::HoleOf;
     let (mut at, mut hole) = (addr, false);
     while at < end {
-        let h = match with_current_address_space(|as_| as_.hole_at(at, end)) {
+        // A kill waits until the reference below is given back.
+        let _end = MustFinish::new();
+        let h = match with_current_address_space(|as_| {
+            let h = as_.hole_at(at, end);
+            // The mapping may go once the address space is let go, and the file's entry with it.
+            if let Ok(Some(mm::vmm::Hole { of: HoleOf::File(cap, _), .. })) = &h { exec_file_retain(*cap); }
+            h
+        }) {
             None => return -22,
             Some(Err(e)) => return e,
             Some(Ok(None)) => { hole = true; break; }
@@ -7681,6 +7697,11 @@ fn madvise_remove(addr: usize, end: usize) -> isize {
             HoleOf::Vmo(id, off) => {
                 let r = vfs::vmo_punch_hole(id, off as usize, off as usize + len);
                 if r != 0 { return r as isize; }
+            }
+            HoleOf::File(cap, off) => {
+                let r = mmap_file_punch(cap, off, len as u64);
+                exec_file_release(cap);
+                if r != 0 { return r; }
             }
         }
         at = h.stop;
@@ -17922,7 +17943,9 @@ fn readlinkat_once(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -
             // Paths are made caller-relative; synthetic names ("pipe:[7]")
             // are returned as they are.
             let hint = match vfs::fd_mnt(me, fd) { Some((mn, m)) if mn == sched::current_mntns() => m, _ => 0 };
-            return if n > 0 && kb[0] == b'/' { reply(&host_to_view_hint(&kb[..n], hint)) } else { reply(&kb[..n]) };
+            // The name of a memfd is no path.
+            let path = n > 0 && kb[0] == b'/' && !(kb[..n].starts_with(b"/memfd:") && vfs::fd_is_memfd(me, fd));
+            return if path { reply(&host_to_view_hint(&kb[..n], hint)) } else { reply(&kb[..n]) };
         }
     }
 

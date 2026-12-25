@@ -674,6 +674,8 @@ impl MemFs {
         let (head, tail, size) = {
             let s = self.st.lock_keyed(&ST);
             let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
+            // Under the inode's lock, as no seal lands while it is held.
+            if n.seals & (SEAL_WRITE | SEAL_FUTURE_WRITE) != 0 { return Err(EPERM); }
             let size = n.attr.size;
             let end = end.min(size);
             let head = if off % PG != 0 && off < end && n.ext.contains(off / PG) {
@@ -701,6 +703,7 @@ impl MemFs {
             let mut s = self.st.lock_keyed(&ST);
             s.uncharge_ranges(ino.0, &[(first_full, last_full_excl - 1)]);
         }
+        if let Some(n) = self.st.lock_keyed(&ST).nodes.get_mut(&ino.0) { let t = now(); n.attr.mtime_ns = t; n.attr.ctime_ns = t; }
         Ok(())
     }
 }
@@ -1072,6 +1075,8 @@ impl FileOps for MemFs {
         let _io = io.write();
         {
             let mut s = self.st.lock_keyed(&ST);
+            // As on Linux: also with KEEP_SIZE.
+            if s.nodes.get(&ino.0).is_some_and(|n| n.seals & SEAL_GROW != 0 && end > n.attr.size) { return Err(EPERM); }
             s.charge_all(ino.0, off / PG, (end - 1) / PG)?;
             let n = s.nodes.get_mut(&ino.0).unwrap();
             let t = now();
@@ -1399,6 +1404,12 @@ impl fscore::fast::FastFs for MemFast {
         let ok = m.fs.page_mkwrite(ino, pgoff);
         if ok { m.serve.drop_inode(ino); } // st_blocks changed: the attr cache must refetch
         ok
+    }
+    fn punch(&self, port: u32, ino: u64, off: u64, len: u64) -> isize {
+        let Some(m) = mnt_by_port(port) else { return -9 };
+        let r = m.fs.rw().and_then(|_| m.fs.punch(Ino(ino), off, len));
+        m.serve.drop_inode(ino); // size on disk and times changed, also by a part
+        match r { Ok(()) => 0, Err(e) => e.neg() as isize }
     }
     fn wfault_around(&self, _port: u32) -> bool { true }
     /// A memfd is mapped to be filled: as many pages at once as a fault of the VFS pool's objects brings in

@@ -24330,7 +24330,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     err_reply(-2) // ENOENT
 }
 
-enum FdInfo { Static(&'static [u8]), Pipe(RingId), RamData(*const u8), TmpIdx(usize),
+enum FdInfo<'a> { Static(&'a [u8]), Pipe(RingId), RamData(*const u8), TmpIdx(usize),
               Mounted(u32, u32), PtsSlave(u16), Cg(sched::cgroup::CgKey), Dev(u32, u32), Node(u32), Bad }
 
 fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) -> Message {
@@ -24430,6 +24430,20 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
             VnodeKind::DynamicDevice { port, dev_id, .. } => FdInfo::Dev(*port, *dev_id),
             _ => FdInfo::Bad,
         }
+    };
+    // A memfd is known by the name it was made with; the inode behind it has none.
+    let mut named = [0u8; 7 + 32 + 10];
+    let info = match info {
+        FdInfo::Mounted(port, file_id) => match fscore::fast::memfd_name(port, file_id as u64) {
+            Some((name, n)) => {
+                named[..7].copy_from_slice(b"/memfd:");
+                named[7..7 + n].copy_from_slice(&name[..n]);
+                named[7 + n..17 + n].copy_from_slice(b" (deleted)");
+                FdInfo::Static(&named[..17 + n])
+            }
+            None => info,
+        },
+        i => i,
     };
     match info {
         FdInfo::Bad => err_reply(-9),

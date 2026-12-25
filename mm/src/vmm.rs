@@ -856,6 +856,9 @@ pub enum HoleOf {
     Shm(alloc::sync::Arc<crate::shmem::ShmObj>, usize),
     /// A tmpfs or memfd object, and the byte of it at `start`.
     Vmo(u64, u64),
+    /// A file of a mounted volume by its registry entry, and the byte of it at `start`. The caller takes a reference to the entry
+    /// before it lets go of the address space.
+    File(usize, u64),
 }
 
 /// What [`AddressSpace::futex_backing`] found at an address.
@@ -4956,7 +4959,8 @@ impl AddressSpace {
         if r.map_flags & MAP_SHARED == 0 || !may_write { return Err(-13); }
         let of = if let Some(m) = &r.shm { HoleOf::Shm((**m).clone(), r.shm_pgoff + skip / PAGE_SIZE) }
             else if r.vmo != 0 { HoleOf::Vmo(r.vmo, r.file_off + skip as u64) }
-            else { return Err(-95) }; // EOPNOTSUPP: a file of a mounted volume, which only a descriptor can punch
+            else if r.file_cap != 0 { HoleOf::File(r.file_cap, r.file_off + skip as u64) }
+            else { return Err(-95) }; // EOPNOTSUPP
         Ok(Some(Hole { start, stop, of }))
     }
 
