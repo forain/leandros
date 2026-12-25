@@ -93,7 +93,6 @@ pub fn push<T>(v: &mut Vec<T>, x: T) -> Result<(), i32> {
 }
 
 /// `Arc::new(x)`, or ENOMEM.
-#[cfg(feature = "kernel")]
 pub fn arc<T>(x: T) -> Result<alloc::sync::Arc<T>, i32> { alloc::sync::Arc::try_new(x).map_err(|_| ENOMEM) }
 
 /// A copy of `s`, or ENOMEM.

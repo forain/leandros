@@ -572,10 +572,11 @@ mod tests {
         // `locked`: every request at a place that may not wait, and none elsewhere.
         inject(7, b"locked 1").unwrap();
         let may = &crate::slab::nofail::MAY_WAIT;
+        let before = may.swap(true, Relaxed);
         assert_eq!([hit(12, usize::MAX), hit(5000, usize::MAX), hit(4096, 0)], [false; 3]);
         may.store(false, Relaxed);
         assert_eq!([hit(12, usize::MAX), hit(5000, usize::MAX), hit(4096, 0)], [true, true, false]);
-        may.store(true, Relaxed);
+        may.store(before, Relaxed);
         inject(7, b"0").unwrap();
     }
 }

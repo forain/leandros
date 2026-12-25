@@ -1157,7 +1157,14 @@ pub mod nofail {
 
     /// May the running task enter a scope (it may sleep)? `scope` panics otherwise.
     #[cold]
-    pub fn can_scope() -> bool { match hooks() { Some(h) => (h.can_wait)(), None => false } }
+    pub fn can_scope() -> bool {
+        #[cfg(test)]
+        if MAY_WAIT.load(Ordering::Relaxed) { return true; }
+        match hooks() { Some(h) => (h.can_wait)(), None => false }
+    }
+    /// Host tests have no hooks: `can_scope` says yes while this is set.
+    #[cfg(test)]
+    pub static MAY_WAIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
     /// The scoped task `id` starts or stops waiting for memory with its pool empty.
     #[cold]
