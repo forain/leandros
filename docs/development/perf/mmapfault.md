@@ -172,6 +172,10 @@ decision (an adaptive window that grows only on sequential faults, design D4 opt
 
 ## P2 farun (`mm.farun=0|1`, default 0): built, not measured
 
+Since 2026-12-25 it also covers the pages a fault has just read, and the writable neighbours of a store to a tmpfs file or a
+memfd (`written` bits of `install_cached_run`). `mm.faadapt` still acts on cached pages only: a page that is not in the cache is
+read with a window of `mm.fawin`, and readahead decides how much more goes into the cache.
+
 The cached neighbours of a file fault (forward and backward part of the window) are installed by
 `install_cached_run`: one `try_prepare`, one page-table walk per leaf table (`paging::map_run`), one copy into the
 frame table and, on aarch64, one `dsb ishst; isb` instead of one per page. The faulting page itself still goes

@@ -856,7 +856,7 @@ SUITES = {
     "memtest5": ["/bin/memtest"] * 5,
     "userlimit": ["/bin/memtest userlimit"],  # no mapping call reaches the end of the user address range (also in plain memtest)
     "memtest25": ["/bin/memtest"] * 25,
-    "farun": ["/bin/memtest farun", "/bin/memtest", "/bin/exectest"],  # mm.farun=1 mm.faadapt=1 (set below): file fault-around installed as one run
+    "farun": ["/bin/memtest farun", "/bin/memtest", "/bin/exectest"],  # mm.farun=1 mm.faadapt=1 memfd.memfs=1 (set below): file fault-around installed as one run
     "forkrestart": ["/bin/memtest forkrestart"],  # mm.failinj=1 (set below): fork begins every copy anew three times while others take and fill free pages (also in plain memtest)
     "tmpgrow": ["/bin/memtest tmpgrow"],  # private and shared maps of tmpfs files and memfds grown by mremap (also in memtest)
     "execsync": ["/bin/memtest execsync"],  # code written before mprotect(PROT_EXEC), an executable mmap, or a page copied on write and then made executable, runs as written (also in plain memtest); can fail only on real aarch64 caches (KVM/HVF or a board), never under TCG
@@ -3297,7 +3297,7 @@ def main(argv, _claimed=False):
     if "keysel" in suites and "sched.keyselftest" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "sched.keyselftest=1") if x)
     if "farun" in suites and "mm.farun" not in (cmdline or ""):
-        cmdline = " ".join(x for x in (cmdline, "mm.farun=1 mm.faadapt=1") if x)
+        cmdline = " ".join(x for x in (cmdline, "mm.farun=1 mm.faadapt=1 memfd.memfs=1") if x)
     if needs_the_card_alone(gpu, cmdline, cmds) and "nvrm.desktop" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "nvrm.desktop=0") if x)
     # venustest imports out-fence eventfds into syncobjs (phase 7f/7h): the sync-file gate is off on virtio by default.

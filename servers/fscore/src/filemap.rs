@@ -447,7 +447,9 @@ fn fill(fm: &Fm, ino: Ino, key: u64, size: u64, pg: u64, req: usize, mode: Mode,
         }
     };
     buf[got..].fill(0);
-    st.flush(ptr, n * PG);
+    // A page in memory only gets its bytes from stores through the CPU's caches all its life: cleaning the zeros helps nobody,
+    // and an executable mapping cleans the page itself.
+    if fm.policy != WritePolicy::Memory { st.flush(ptr, n * PG); }
     let frames: Vec<usize> = (0..n).map(|i| base + i * PG).collect();
     // Within the file's size every page exists: what the fs has not got (a hole, data still dirty
     // elsewhere) reads as zeros rather than ending the read short.

@@ -253,8 +253,12 @@ Not measured yet, so both knobs below stay off by default.
 * **Write faults.** The neighbours of a write fault are looked up, allowed (`FastFs::pages_wnear`, a bit per page) and dirtied as one
   run: three lock holds a window, not four a page.
 * **Memfds** (`memfd.memfs=1`): the whole window of a write fault is charged at once. Its pages are in the cache already, so one
-  fault serves 16 pages. `st_blocks` and SEEK_DATA of a memfd then show the window as data, as large folios do on Linux. Files
+  fault serves 32 pages (`FastFs::fault_window`), as many as one of the pool did. `st_blocks` and SEEK_DATA of a memfd then show the window as data, as large folios do on Linux. Files
   with a name are charged by the page, as before.
+* **Mapping the filled pages** (2026-12-25, not measured yet): the second half of the fault looks the neighbours up, asks for them
+  and dirties them as one run too, and with `mm.farun=1` writes their page-table entries as one run, writable ones included. New
+  zeros of a file in memory are no longer cleaned out of the data cache (aarch64); an executable mapping cleans its pages itself.
+  The first mapping of a file asks for its name with a small buffer first.
 * **Built-in trees** (`tmpfs.builtin=all`, or a list of `tmp`, `shm`, `run`): at boot, before any program, each named tree gets a
   memfs instance as an alias mount over the pool's root; `/run/user` is a directory of `/run` then. The mount tables show the
   instance only. `mount -t tmpfs` onto such a tree still only sets its flags. The kernel's own pool files are not affected: dma-bufs
@@ -268,7 +272,8 @@ Not measured yet, so both knobs below stay off by default.
   a program names is in the pool, so what users keep in /tmp does not limit it. A table of their own would be the same
   code again, so what goes away with the defaults is the name index of `tmppool.rs`, not the slots.
 * **To flip the defaults:** `runtests.py <arch> <tag> --suite memfsall`, then `/bin/memfdbench` with `memfd.memfs=0` and `=1` on
-  the same build (create+mmap+fault and the wl_shm pattern must not be slower), on both architectures.
+  the same build (create+mmap+fault and the wl_shm pattern must not be slower), on both architectures. Each cell also with
+  `mm.farun=1`: if only that one is level, both defaults change together.
 
 ## Less work per read, overwrite and fsync (2026-12-23)
 

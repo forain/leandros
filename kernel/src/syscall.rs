@@ -628,6 +628,15 @@ fn exec_file_fill(cap: usize, offset: u64, len: usize) -> isize {
     fscore::fast::fault_fill(e.port, e.ino, len, offset).unwrap_or(-1)
 }
 
+/// mm hook: the fault window the file system of an inode-backed cap wants (0: the default one).
+fn exec_file_fault_window(cap: usize) -> usize {
+    if cap < MMAP_CAP_BASE { return 0; }
+    let i = cap - MMAP_CAP_BASE;
+    if i >= MAX_MMAP_FILES { return 0; }
+    let e = match MMAP_FILES.lock()[i] { Some(e) => e, None => return 0 };
+    fscore::fast::fault_window(e.port)
+}
+
 /// mm hook: memory-backed (memfs) files map write-fault neighbours writable in one fault.
 fn exec_file_wfault_around(cap: usize) -> bool {
     if cap < MMAP_CAP_BASE { return false; }
@@ -765,9 +774,13 @@ fn exec_file_name(cap: usize, out: &mut [u8]) -> usize {
 /// Record the path of `fd` as the name of `cap` (first mapping of a file).
 fn file_name_from_fd(cap: usize, pid: u32, fd: usize, file: &vfs::FileRef) {
     if file_name_known(cap) { return; }
+    let ask = |b: &mut [u8]| vfs_reply_val(&vfs::handle_held(&make_vfs_msg(vfs::VFS_FD_PATH, &[fd as u64, b.as_mut_ptr() as u64, b.len() as u64]), pid, file));
+    // Most names are short: no two zeroed pages for them. One that fills the buffer may be cut.
+    let mut sb = [0u8; 256];
+    let n = ask(&mut sb);
+    if n > 0 && (n as usize) < sb.len() { return file_name_note(cap, &sb[..n as usize]); }
     let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return };
-    let msg = make_vfs_msg(vfs::VFS_FD_PATH, &[fd as u64, kb.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
-    let n = vfs_reply_val(&vfs::handle_held(&msg, pid, file));
+    let n = ask(&mut kb);
     if n > 0 { file_name_note(cap, &kb[..(n as usize).min(HOST_PATH_MAX)]); }
 }
 
@@ -816,6 +829,7 @@ pub fn init_exec_file_backing() {
     mm::vmm::set_file_mkwrite_hook(exec_file_mkwrite);
     mm::vmm::set_file_mkwrite_sleep_hooks(exec_file_mkwrite_gate, exec_file_mkwrite_sleep);
     mm::vmm::set_file_wfault_around_hook(exec_file_wfault_around);
+    mm::vmm::set_file_fault_window_hook(exec_file_fault_window);
     mm::vmm::set_file_wnear_hook(exec_file_wnear);
     mm::vmm::set_file_fill_hook(exec_file_fill);
     mm::vmm::set_vmo_page_hook(vfs::vmo_fault_frames);

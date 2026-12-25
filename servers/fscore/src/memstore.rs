@@ -75,6 +75,8 @@ pub struct MemStore {
     pub stat_fills: core::sync::atomic::AtomicUsize,
     /// Calls of `file_size`.
     pub stat_sizes: core::sync::atomic::AtomicUsize,
+    /// Bytes cleaned out of the CPU's caches.
+    pub stat_flushed: core::sync::atomic::AtomicUsize,
     /// Calls of `make_room`, each of which may scan the whole cache in the kernel.
     pub stat_rooms: core::sync::atomic::AtomicUsize,
     pub stat_fill_pages: core::sync::atomic::AtomicUsize,
@@ -96,7 +98,7 @@ impl MemStore {
         MemStore { arena, base, inner: Mutex::new(Inner { files: BTreeMap::new(), used: alloc::vec![false; pages],
             refs: BTreeMap::new(), next_token: 1, epoch: 0, shrinks: 0 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
             fail_copy_from: Default::default(), cheap_pins: Default::default(), absent_dst: Default::default(), absent_src: Default::default(), bad_src: Default::default(), drop_in_copy_from: Default::default(), fail_copy_to: Default::default(), kill_in_copy_to: Default::default(), kill_in_copy_from: Default::default(), locked_writes: Default::default(),
-            truncate_at_pin: core::sync::atomic::AtomicU64::new(u64::MAX), late_store: Mutex::new(None), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), room_at: Default::default(), hope_ns: Default::default(), scan_refused: Default::default(), split_dirty: Default::default(), after_fill: Mutex::new(None), after_live: Mutex::new(Vec::new()), stat_fills: Default::default(), stat_sizes: Default::default(), stat_rooms: Default::default(), stat_fill_pages: Default::default() }
+            truncate_at_pin: core::sync::atomic::AtomicU64::new(u64::MAX), late_store: Mutex::new(None), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), room_at: Default::default(), hope_ns: Default::default(), scan_refused: Default::default(), split_dirty: Default::default(), after_fill: Mutex::new(None), after_live: Mutex::new(Vec::new()), stat_fills: Default::default(), stat_flushed: Default::default(), stat_sizes: Default::default(), stat_rooms: Default::default(), stat_fill_pages: Default::default() }
     }
     /// `end_fill` (0: pages published) and `end_fill_dirty` (1: pages from the first on published dirty) under one lock.
     fn publish(&self, key: u64, token: u32, pg: u64, frames: &[usize], valid: usize, dirty: bool) -> (usize, usize) {
@@ -156,6 +158,7 @@ impl MemStore {
 }
 
 impl PageStore for MemStore {
+    fn flush(&self, _: *mut u8, len: usize) { self.stat_flushed.fetch_add(len, core::sync::atomic::Ordering::Relaxed); }
     fn file_size(&self, key: u64) -> Option<u64> { self.stat_sizes.fetch_add(1, core::sync::atomic::Ordering::Relaxed); self.inner.lock().files.get(&key).and_then(|f| f.size) }
     fn set_size(&self, key: u64, size: u64) {
         let mut g = self.inner.lock();

@@ -1401,6 +1401,9 @@ impl fscore::fast::FastFs for MemFast {
         ok
     }
     fn wfault_around(&self, _port: u32) -> bool { true }
+    /// A memfd is mapped to be filled: as many pages at once as a fault of the VFS pool's objects brings in
+    /// (`VMO_FAULT_AROUND`). A file with a name keeps the small window, its pages show in statfs.
+    fn fault_window(&self, port: u32) -> usize { if mnt_by_port(port).map_or(false, |m| m.fs.anon.load(Ordering::Relaxed)) { 32 } else { 0 } }
     fn pages_wnear(&self, port: u32, ino: u64, pgoff: u64, n: usize) -> u64 {
         let Some(m) = mnt_by_port(port) else { return 0 };
         let (may, charged) = m.fs.pages_wnear(ino, pgoff, n);

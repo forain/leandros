@@ -73,6 +73,8 @@ pub trait FastFs: Sync {
     fn page_mkwrite_sleep(&self, _port: u32, _ino: u64, _pgoff: u64) -> isize { 0 }
     /// Memory-backed (no write-back): a write fault may map the fault-around neighbours writable at once.
     fn wfault_around(&self, _port: u32) -> bool { false }
+    /// Pages a fault of a shared mapping may bring in at once if that is more than `mm.fawin` (0: no wish).
+    fn fault_window(&self, _port: u32) -> usize { 0 }
     /// Which of the `n` (at most 64) fault-around neighbours from page `pgoff` on may be mapped writable without a store of
     /// their own (bit 0: `pgoff`): pages that are already charged. A page of a file with a name is never charged here, SEEK_DATA,
     /// st_blocks and statfs would show a page nobody wrote.

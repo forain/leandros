@@ -782,6 +782,17 @@ fn fault_and_page_mkwrite() {
     assert_eq!(writeback_sb(&fm, 10), (1, 0));
 }
 
+/// Zeros of a file in memory need no way to memory, bytes read from a disk do (an executable mapping may follow).
+#[test]
+fn a_fault_cleans_no_caches_for_a_file_in_memory() {
+    for (policy, bytes) in [(WritePolicy::Memory, 0), (WritePolicy::Back, 4 * P)] {
+        let e = env(64);
+        e.fs.put(INO, vec![0; 4 * P]);
+        assert_eq!(populate(&e.fm(policy), INO, 4 * P as u64, 0, 4 * P), Some(4 * P));
+        assert_eq!(e.st.stat_flushed.load(Relaxed), bytes);
+    }
+}
+
 #[test]
 fn populate_fills_the_cache_and_copies_nothing() {
     let e = env(4096);
