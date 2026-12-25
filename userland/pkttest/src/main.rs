@@ -38,6 +38,7 @@ extern "C" {
     fn setresuid(r: u32, e: u32, s: u32) -> c_int;
     fn if_nametoindex(n: *const c_char) -> u32;
     fn _exit(c: c_int) -> !;
+    fn socketpair(d: c_int, t: c_int, p: c_int, v: *mut c_int) -> c_int;
 }
 
 const AF_PACKET: c_int = 17;
@@ -819,6 +820,32 @@ fn proc_file(n: &Net, c: &mut Check) {
     c.eq("lines", hit, 1);
 }
 
+/// A socket whose last holder is a message that nobody receives goes with the message, not some time later.
+fn in_message(n: &Net, c: &mut Check) {
+    let listed = |ino: &str| std::fs::read_to_string("/proc/net/packet").unwrap_or_default().lines().any(|l| l.split_whitespace().last() == Some(ino));
+    let (mut before, mut after) = (0, 0);
+    for _ in 0..20 {
+        let s = Sock::on(DGRAM, TEST, n.b);
+        let link = std::fs::read_link(format!("/proc/self/fd/{}", s.0)).unwrap_or_default().to_string_lossy().into_owned();
+        let ino = link.trim_start_matches("socket:[").trim_end_matches(']');
+        let mut v = [-1; 2];
+        c.eq("socketpair", ret(unsafe { socketpair(1, DGRAM, 0, v.as_mut_ptr()) } as isize), 0);
+        let pair = v.map(Sock);
+        // SOL_SOCKET, SCM_RIGHTS, one descriptor.
+        let mut ctl = [20u64, 1 | 1 << 32, s.0 as u64];
+        let mut b = [0u8; 1];
+        let mut iov = Iov { base: b.as_mut_ptr(), len: 1 };
+        let m = Msg { name: core::ptr::null_mut(), namelen: 0, iov: &mut iov, iovlen: 1, control: ctl.as_mut_ptr() as *mut c_void, controllen: 24, flags: 0 };
+        c.eq("sendmsg", ret(unsafe { sendmsg(pair[0].0, &m, 0) }), 1);
+        drop(s);
+        before += listed(ino) as i32;
+        drop(pair);
+        after += listed(ino) as i32;
+    }
+    c.eq("listed while the message waits", before, 20);
+    c.eq("listed after the message", after, 0);
+}
+
 /// Limits for each user are LeandrOS's own; everything else holds on Linux too.
 fn on_leandros() -> bool { let v = unsafe { getauxval(256) }; v != 0 && v != 0xffff_ffff }
 
@@ -928,7 +955,7 @@ fn main() {
     let tests: &[(&str, fn(&Net, &mut Check))] = &[
         ("raw", raw), ("dgram", dgram), ("directions", directions), ("lengths", lengths), ("filter", filter),
         ("statistics", statistics), ("errors", errors), ("membership", membership), ("control", control), ("ring_v2", ring_v2), ("ring_v3", ring_v3), ("wakes", wakes),
-        ("down", down), ("loopback", loopback), ("arp", arp), ("namespaces", namespaces), ("proc", proc_file), ("counters", counters), ("share", share), ("ring_mapped", ring_mapped),
+        ("down", down), ("loopback", loopback), ("arp", arp), ("namespaces", namespaces), ("proc", proc_file), ("in_message", in_message), ("counters", counters), ("share", share), ("ring_mapped", ring_mapped),
         ("churn", churn),
         ("removed", removed),
     ];

@@ -273,7 +273,7 @@ pub(crate) fn closed(ofd: u32) {
     remove(ofd);
 }
 
-/// Drop the sockets whose description went another way, e.g. in a message that nobody received. Called by the daemon.
+/// Drop the sockets whose description went without `closed`. Called by the daemon, and by `create` for a user at its share.
 pub(crate) fn prune() {
     if OPEN.load(Ordering::Acquire) == 0 { return; }
     let mut at = 0;

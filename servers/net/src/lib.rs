@@ -2125,6 +2125,8 @@ fn inet_put_finish(p: InetPut, park: bool) {
         release_inet_state(state, ty, park, p.reset);
     }
     if p.hook { vfs::ofd::release(p.ofd); }
+    // Its last holder was a message: a packet socket is `Unbound` there.
+    if p.last && p.domain as usize == AF_PACKET { packet::closed(p.ofd); }
 }
 
 /// The smoltcp handles an inet state holds, as (stack, handle).
