@@ -296,7 +296,7 @@ Written from reading the hot paths, not measured yet. What a call no longer does
 * **fsync of an open file** is answered before the credentials are fetched and the mutation dispatch runs (`Serve::handle`).
 
 Measure, both architectures, main against the branch, and `fscore.readpin=2` against the default on the same build:
-`FSROWS="seqread_cached seqread_cold randread_4k_cached write_fsync_4k copy_rw" scripts/perfab/perfab.sh --groups fs` (rows `fs_tmpfs/*`;
+`FSROWS="seqread_cached seqread_cold randread_cached write_fsync copy" scripts/perfab/perfab.sh --groups fs` (rows `fs_tmpfs/*`;
 `fs_f2fs/*` must stay within 2 %). For `fscore.onecopy=`, 0 against 1 against 2 through `PERFAB_L_CMDLINE`:
 `FSROWS="overwrite256 overwrite4k overwrite4k4 overwrite64k copy" scripts/perfab/perfab.sh --groups fs`; `overwrite_4k_t4` shows what
 the longer lock hold of `2` costs.
