@@ -332,13 +332,16 @@ fn new_node<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], spec
         return Err(inv("EMLINK"));
     }
     let bs = xl.sb.blocksize as usize;
-    let isz = xl.sb.inodesize as usize - DINODE_CORE_SIZE;
+    // (a parent pointer lives next to the target)
+    let isz = xl.sb.inodesize as usize - DINODE_CORE_SIZE - if has_parent(xl) { crate::attr::parent_fork(name) } else { 0 };
     let remote = matches!(spec, Spec::Symlink(t) if t.len() > isz);
     let rblocks = if let Spec::Symlink(t) = spec { if remote { symlink_blocks(bs, t.len()) } else { 0 } } else { 0 };
     let lv = xl.ag_levels()?;
     let blocks = if tmp { crate::resv::ialloc(xl, &lv) } else { crate::resv::create(xl, dp)? }
         + if remote { rblocks as u64 + crate::resv::bmbt_grow(xl, 0, rblocks as u64) + crate::resv::allocfree(xl, &lv, rblocks as u64) } else { 0 };
-    let res = res_for(xl, dp, 6)?.saturating_add(if remote { (rblocks * bs) as u32 } else { 0 });
+    let pn = if tmp { (0, 0) } else { crate::ns::parent_new_need(xl)? };
+    let blocks = blocks + pn.1;
+    let res = res_for(xl, dp, 6)?.saturating_add(if remote { (rblocks * bs) as u32 } else { 0 }).saturating_add(pn.0);
     // what the new inode inherits from the directory
     let (mut gid, mut mode) = (cr.gid, mode);
     if be16(&dip, 2) & S_ISGID != 0 {
@@ -451,6 +454,7 @@ fn new_node<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], spec
             dir_store(&mut a, &mut d, &empty, &empty)?;
             nlink_add(&mut a, dp, 1)?;
         }
+        crate::ns::parent_new(&mut a, &mut d, dp, name, ino, now)?;
         let mut nd = dir.try_clone()?;
         nd.add(&*a.xl, DEnt { name: name.to_vec(), ino, ftype: ft })?;
         dir_store(&mut a, &mut d, &dir, &nd)?;
@@ -666,12 +670,17 @@ fn link_impl<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], ino
     }
     let mut nd = dir.try_clone()?;
     nd.add(xl, DEnt { name: name.to_vec(), ino, ftype: ftype_of_mode(mode) }).map_err(add_err)?;
-    let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::link(xl, dp)?, Resv::Normal)?;
+    let v = parent_value(xl, dp)?;
+    let ps = [parent_prep(xl, ino, None, Some((name, &v)))?];
+    let pn = parents_need(xl, &ps)?;
+    let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?.saturating_add(pn.0), crate::resv::link(xl, dp)? + pn.1, Resv::Normal)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, dp)?;
     ags.push(xl.sb.ino_agno(ino));
+    ags.extend(pn.2);
     let mut a = Alloc::new(xl, &mut tp);
     lock_or_cancel!(xl, tp, a, ags);
+    parents_or_end!(xl, tp, a, d, ps, now);
     a.iunlink_remove(ino)?;
     dir_store(&mut a, &mut d, &dir, &nd)?;
     nlink_set(&mut a, ino, 1)?;

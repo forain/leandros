@@ -4,7 +4,8 @@
 //! in the attribute fork), converting short form <-> leaf in both directions and growing or removing
 //! the attribute fork (di_forkoff) as needed. A leaf that no longer fits one block goes over to the
 //! node form (`attrnode.rs`), and so does a short form whose entries need more than one block. A fork with more extents than fit
-//! the inode is written in the btree format (`bmap::store`). Not here: the logged-attribute intents (ATTRI/ATTRD).
+//! the inode is written in the btree format (`bmap::store`). Attribute intents (ATTRI) are never logged here;
+//! those that Linux left are finished by a recovery to the disk (`ParentWork`).
 //!
 //! Parent pointers (attributes flagged ATTR_PARENT: the name of a directory entry, and as the value the directory's inode number
 //! and generation) are changed only by the namespace operations, in the transaction of the directory entry (`parent_prep`).
@@ -28,6 +29,8 @@
 //! local, extents, device or uuid format and keeps at least `DMIN` bytes. With a btree format data
 //! fork the offset never changes (the root's pointers are spaced for its capacity): the attributes
 //! must fit what is there.
+use crate::defer::done_item;
+use crate::items::LI_ATTRD;
 use crate::ns::{stamp, Now};
 use crate::*;
 use alloc::vec;
@@ -399,6 +402,17 @@ impl Prep<'_> {
             Prep::Node(p) => (p.ino, &p.fk),
         }
     }
+    /// Bytes the change leaves for the data fork.
+    pub fn data_cap<D: LogDev>(&self, xl: &XLog<D>) -> Result<usize> {
+        let (ino, _) = self.fork();
+        let ip = xl.inode_view(ino)?;
+        let lit = ip.len() - DINODE_CORE_SIZE;
+        let fo = match self {
+            Prep::Flat(p) => p.p.forkoff,
+            Prep::Node(p) => p.forkoff(&ip),
+        } as usize * 8;
+        Ok(if fo == 0 { lit } else { fo })
+    }
     /// The AGs of the inode and of its attribute blocks, for a caller that locks those of a bigger operation.
     pub fn ags(&self, sb: &xfs_core::sb::Superblock, out: &mut Vec<u32>) -> Result<()> {
         let (ino, fk) = self.fork();
@@ -508,6 +522,92 @@ pub(crate) fn parent_prep<'v, D: LogDev>(xl: &XLog<D>, ino: u64, del: Option<(&'
         LogError::NotFound | LogError::Exists => LogError::Corrupt("parent pointers do not match the directory"),
         e => e,
     })
+}
+
+/// A change of a parent pointer that Linux logged as an intent and did not finish: the pointer that goes, and the one that comes.
+/// derived: the fields as `xfs_logprint` names them on logs that Linux left, all little endian. 2 regions, 4 generation, 8 id,
+/// 16 inode, 24 operation (4 set, 5 remove, 6 replace), 28 and 30 length of the name and the new name, 32 length of the values,
+/// 36 namespace. The other regions: name, new name, value, new value, each filled up to 4 bytes.
+pub(crate) struct ParentWork {
+    ino: u64,
+    gen: u32,
+    del: Option<(Vec<u8>, [u8; 12])>,
+    add: Option<(Vec<u8>, [u8; 12])>,
+}
+
+impl ParentWork {
+    pub(crate) fn parse(sb: &xfs_core::sb::Superblock, r: &[Vec<u8>]) -> Result<ParentWork> {
+        const BAD: LogError = LogError::Corrupt("attribute intent");
+        let h = r.first().filter(|h| h.len() == 40).ok_or(BAD)?;
+        let (op, n1, n2) = (rd32(h, 24), rd16(h, 28) as usize, rd16(h, 30) as usize);
+        // (the attributes of users are logged only with a debug option of Linux)
+        if !(4..=6).contains(&op) || rd32(h, 36) != ATTR_PARENT as u32 || sb.features_incompat & INCOMPAT_PARENT == 0 {
+            return Err(LogError::Unsupported("unfinished change of an attribute that is no parent pointer"));
+        }
+        if rd32(h, 32) != 12 || r.len() != if op == 6 { 5 } else { 3 } || (op != 6 && n2 != 0) {
+            return Err(BAD);
+        }
+        let name = |r: &[u8], n: usize| if n == 0 || n > 255 || r.len() != n.next_multiple_of(4) { Err(BAD) } else { tvec(&r[..n]) };
+        let val = |r: &[u8]| <[u8; 12]>::try_from(r).map_err(|_| BAD);
+        let one = (name(&r[1], n1)?, val(&r[if op == 6 { 3 } else { 2 }])?);
+        let (del, add) = match op {
+            4 => (None, Some(one)),
+            5 => (Some(one), None),
+            _ => (Some(one), Some((name(&r[2], n2)?, val(&r[4])?))),
+        };
+        Ok(ParentWork { ino: rd64(h, 16), gen: rd32(h, 4), del, add })
+    }
+
+    /// Do what is not done yet (Linux works in several transactions), and log that intent `id` is done, in one transaction.
+    pub(crate) fn finish<D: LogDev>(&self, xl: &mut XLog<D>, id: u64) -> Result<()> {
+        let ip = xl.inode_view(self.ino)?;
+        if be32(&ip, 92) != self.gen || be16(&ip, 2) == 0 {
+            return Err(LogError::Corrupt("attribute intent for another inode"));
+        }
+        let t = Timestamp::decode(be64(&ip, 48), xl.sb.features_incompat & INCOMPAT_BIGTIME != 0);
+        let now = (t.sec, t.nsec);
+        // In the forms with blocks Linux flags an entry as incomplete that is about to go, or that is not valid yet.
+        const HALF: u8 = ATTR_PARENT | ATTR_INCOMPLETE;
+        let same = self.del == self.add;
+        let mut edits: Vec<Edit> = try_with_cap(4)?;
+        for (w, set) in [(&self.del, false), (&self.add, true)] {
+            let Some((name, v)) = w.as_ref().filter(|_| set || !same) else { continue };
+            if crate::attrnode::has(xl, self.ino, HALF, name, v)? {
+                edits.push(Edit { flags: HALF, name, value: None, key: Some(v), mode: SetMode::Any });
+            }
+        }
+        let have = parents(xl, self.ino)?;
+        for (w, set) in [(&self.del, false), (&self.add, true)] {
+            let Some((name, v)) = w.as_ref().filter(|_| set || !same) else { continue };
+            if have.iter().any(|(n, p)| n == name && p.ino == be64(v, 0) && p.gen == be32(v, 8)) != set {
+                edits.push(Edit { flags: ATTR_PARENT, name, value: set.then_some(&v[..]), key: Some(v), mode: SetMode::Create });
+            }
+        }
+        let p = if edits.is_empty() { None } else { Some(prepare(xl, self.ino, &edits)?) };
+        let (res, blocks, kind) = p.as_ref().map_or((0, 0, Resv::Free), |p| p.need());
+        let mut tp = xl.trans_alloc_blocks(RES_BASE + res, blocks, kind)?;
+        let mut d = Dfops::new();
+        let mut a = Alloc::new(xl, &mut tp);
+        if let Some(p) = p {
+            let (ino, fk) = p.fork();
+            if let Err(e) = lock_fork_ags(&mut a, ino, fk, &[(0, u64::MAX)]) {
+                drop(a);
+                let _ = xl.trans_cancel(tp);
+                return Err(e);
+            }
+            if let Some(e) = p.exec(&mut a, &mut d, now)? {
+                // nothing changed: the intent stays open
+                a.finish(&mut d)?;
+                drop(a);
+                xl.trans_commit(tp)?;
+                return Err(e);
+            }
+        }
+        a.xl.log_raw(a.tp, Key::Done(id), done_item(LI_ATTRD, id)?)?;
+        a.finish(&mut d)?;
+        drop(a);
+        xl.trans_commit(tp)
+    }
 }
 
 /// Bytes the attribute fork of a new inode takes for its first parent pointer, at most, with its value in the inode.

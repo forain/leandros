@@ -191,6 +191,11 @@ impl Dir {
         Ok(Dir { ino, form: Form::Sf, parent, sf: Vec::new(), data: Vec::new(), node: None, g: geo(xl, &ip)?, brk: xl.dir_break })
     }
 
+    /// Bytes the inode will have for the directory when the change is stored (an attribute can take some first).
+    pub(crate) fn set_fork_cap(&mut self, n: usize) {
+        self.g.fork_cap = n;
+    }
+
     /// Read directory `ino` as the cache sees it.
     pub fn load<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<Dir> {
         let ip = xl.inode_view(ino)?;
@@ -836,8 +841,8 @@ fn geo<D: LogDev>(xl: &XLog<D>, ip: &[u8]) -> Result<Geo> {
     if sb.features_incompat & xfs_core::feature::INCOMPAT_FTYPE == 0 {
         return Err(LogError::Unsupported("directories without file types"));
     }
-    if sb.features_incompat & xfs_core::feature::INCOMPAT_PARENT != 0 {
-        return Err(LogError::Unsupported("parent pointers (lane xfsattr)"));
+    if crate::attr::has_parent(xl) && !xl.parent {
+        return Err(LogError::Unsupported("parent pointers"));
     }
     let bs = sb.blocksize as usize;
     Ok(Geo { bs, leafdb: DIR2_LEAF_OFFSET / bs as u64, fork_cap: fork_cap(ip) })

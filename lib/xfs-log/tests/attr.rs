@@ -434,3 +434,39 @@ fn hash_collisions_and_fork_minimum() {
     assert_eq!(attr_get(&xl, ino, NS_USER, &n2).unwrap().unwrap(), b"two");
     xl.unmount().unwrap();
 }
+
+/// Linux leaves an entry flagged as incomplete when it stops while it replaces a value, and never takes it away: the others in the
+/// leaf can still be read and changed.
+#[test]
+fn a_half_done_entry_does_not_lock_the_leaf() {
+    let Some((mut xl, f, _)) = setup() else { return };
+    let (ino, sb) = (f[3], xl.sb.clone());
+    if sb.blocksize < 4096 {
+        return; // no tree of attribute blocks below 4 KiB (attrnode::prepare)
+    }
+    for (n, l) in [(b"aa", 900usize), (b"bb", 100), (b"cc", 200)] {
+        attr_set(&mut xl, ino, NS_USER, n, &val(l, 5), SetMode::Any, NOW).unwrap();
+    }
+    assert_eq!(attr_load(&xl, ino).unwrap().form, AForm::Leaf);
+    let at = sb.fsb_daddr(attr_load(&xl, ino).unwrap().exts[0].fsb);
+    xl.unmount().unwrap();
+    let mut dev = xl.dev;
+    let mut b = vec![0u8; sb.blocksize as usize];
+    dev.read(at, &mut b).unwrap();
+    let e = (0..3).map(|i| 80 + 8 * i).find(|&o| b[o..o + 4] == xfs_core::dir::hashname(b"bb").to_be_bytes()).unwrap();
+    b[e + 6] |= 0x80;
+    xfs_core::crc::update_cksum(&mut b, 12);
+    dev.write(at, &b, false, false).unwrap();
+    let mut xl = XLog::open(dev, sb).unwrap();
+    let names = |xl: &XLog<SimDev>| attr_list(xl, ino).unwrap().into_iter().map(|a| a.name).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(names(&xl), [b"aa".to_vec(), b"cc".to_vec()].into());
+    assert_eq!(attr_get(&xl, ino, NS_USER, b"bb").unwrap(), None);
+    attr_set(&mut xl, ino, NS_USER, b"bb", b"new", SetMode::Create, NOW).unwrap();
+    attr_set(&mut xl, ino, NS_USER, b"cc", b"other", SetMode::Replace, NOW).unwrap();
+    attr_remove(&mut xl, ino, NS_USER, b"aa", NOW).unwrap();
+    assert_eq!(attr_get(&xl, ino, NS_USER, b"bb").unwrap().unwrap(), b"new");
+    assert_eq!(attr_get(&xl, ino, NS_USER, b"cc").unwrap().unwrap(), b"other");
+    assert_eq!(names(&xl), [b"bb".to_vec(), b"cc".to_vec()].into());
+    xl.unmount().unwrap();
+    repair_clean(&xl, &std::env::var("XFS_ATTR_IMG").unwrap(), "attrhalf");
+}

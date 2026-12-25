@@ -421,6 +421,8 @@ pub struct XLog<D: LogDev> {
     pub attr_brk: u32,
     /// Write volumes with parent pointers (`attr.rs`). Off: every change of a name or an attribute is refused there.
     pub parent: bool,
+    /// The recovery finishes what Linux began: a bigger attribute fork than this writer makes itself is no reason to refuse.
+    pub(crate) finishing: bool,
     /// An unlinked inode that a failed creation could not free again: whoever called takes it from here and frees it later.
     pub unfreed: Option<u64>,
 }
@@ -668,6 +670,7 @@ impl<D: LogDev> XLog<D> {
             wr_break: 0,
             attr_brk: 0,
             parent: false,
+            finishing: false,
             unfreed: None,
         })
     }

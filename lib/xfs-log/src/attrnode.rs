@@ -5,7 +5,8 @@
 //!
 //! As in the other forms a change is planned on copies, the new blocks are allocated first (a failure is undone before anything
 //! else changed), and all of it is one transaction. A leaf block that changes is written compactly, so it has one free region. An
-//! entry flagged as incomplete, which Linux can leave after a crash, stays as it is and is never found.
+//! entry flagged as incomplete, which Linux can leave after a crash, stays as it is and is never found
+//! (but the recovery removes the ones of the pointer change that it finishes, `attr::ParentWork`).
 //!
 //! A short form that would need more than one leaf becomes a tree at once: its entries go into a new one.
 //!
@@ -149,7 +150,7 @@ struct Hit {
 
 /// `key`: only an entry with this value (parent pointers).
 fn find<S: Src>(xl: &S, bl: &Blocks, ns: u8, name: &[u8], key: Option<&[u8]>) -> Result<Option<Hit>> {
-    let (t, h) = (da(0), attr_hash(ns, name, key.unwrap_or(&[])));
+    let (t, h) = (da(0), attr_hash(ns & !ATTR_INCOMPLETE, name, key.unwrap_or(&[])));
     let mut path = t.descend(xl, bl, h)?;
     loop {
         let b = bl.peek(xl, path.leaf)?;
@@ -195,7 +196,8 @@ fn insert<S: Src>(xl: &S, bl: &mut Blocks, t: &Da<ALeaf>, hash: u32, flags: u8, 
     t.fix_up(xl, bl, &p.nodes, h)
 }
 
-/// The tree of `ino` when its attributes are in the node form. Unwritten forms and damage are left to `attr_load`.
+/// The tree of `ino` when its attributes are in the node form, or in one leaf with an entry Linux left half done (it stays, as after
+/// a recovery by Linux: only this path steps over it). Unwritten forms and damage are left to `attr_load`.
 fn open<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<Option<(Blocks, Fork)>> {
     let ip = xl.inode_view(ino)?;
     if ip[82] == 0 || !matches!(ip[83], FMT_EXTENTS | FMT_BTREE) || anext(&ip) == 0 {
@@ -205,10 +207,21 @@ fn open<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<Option<(Blocks, Fork)>> {
     let Some(e) = fk.exts.first().filter(|e| e.off == 0) else { return Ok(None) };
     let mut b = try_zeroed(xl.sb.blocksize as usize)?;
     xl.read_cached(xl.sb.fsb_daddr(e.fsb), &mut b)?;
-    if be16(&b, 8) != DA3_NODE_MAGIC {
+    let half = || be16(&b, 8) == ATTR3_LEAF_MAGIC && ALeaf::check(&b) && (0..cnt(&b)).filter_map(|i| entry(&b, i)).any(|e| e.flags & ATTR_INCOMPLETE != 0);
+    if be16(&b, 8) != DA3_NODE_MAGIC && !half() {
         return Ok(None);
     }
     Ok(Some((Blocks::new(ino, b.len(), fk.try_clone_exts()?), fk)))
+}
+
+/// Is there an entry of these flags, name and value in the blocks of the attribute fork (`flags` with ATTR_INCOMPLETE: a flagged one)?
+pub(crate) fn has<D: LogDev>(xl: &XLog<D>, ino: u64, flags: u8, name: &[u8], key: &[u8]) -> Result<bool> {
+    let ip = xl.inode_view(ino)?;
+    if ip[82] == 0 || !matches!(ip[83], FMT_EXTENTS | FMT_BTREE) || anext(&ip) == 0 {
+        return Ok(false);
+    }
+    let fk = load_attr(xl, ino)?;
+    Ok(find(xl, &Blocks::new(ino, xl.sb.blocksize as usize, fk.exts), flags, name, Some(key))?.is_some())
 }
 
 /// Are the attributes of `ino` in the node form?
@@ -383,7 +396,7 @@ fn plan<'v, D: LogDev>(xl: &XLog<D>, mut fk: Fork, bl: Blocks, rmt: Option<(u64,
     }
     let new_blocks: u64 = come.iter().map(|r| r.1 as u64).sum();
     let have: u64 = fk.exts.iter().map(|e| e.len as u64).sum();
-    if have + new_blocks > MAX_BLOCKS && new_blocks != 0 {
+    if have + new_blocks > MAX_BLOCKS && new_blocks != 0 && !xl.finishing {
         return Err(TOO_BIG);
     }
     let gone_blocks: u64 = go.iter().map(|r| r.1).sum();
@@ -419,8 +432,18 @@ fn plan<'v, D: LogDev>(xl: &XLog<D>, mut fk: Fork, bl: Blocks, rmt: Option<(u64,
 }
 
 impl Node<'_> {
+    /// The fork offset after it.
+    pub(crate) fn forkoff(&self, ip: &[u8]) -> u8 {
+        match (self.last, self.come.is_empty() && self.go.is_empty()) {
+            (_, true) => ip[82],
+            (true, _) if dfork_used(ip).1 => 0,
+            _ => ((ip.len() - DINODE_CORE_SIZE - self.cap) / 8) as u8,
+        }
+    }
+
     /// Write it (see `Prep::exec`).
     pub(crate) fn exec<D: LogDev>(self, a: &mut Alloc<D>, d: &mut Dfops, now: Now) -> Result<Option<LogError>> {
+        let forkoff = self.forkoff(&a.xl.inode_view(self.ino)?);
         let Node { ino, mut fk, bl, rmt, old, come, go, last, cap, mut after, mut cut, mut made, .. } = self;
         let sb = a.xl.sb.clone();
         let (bs, bb) = (bl.bs, (bl.bs / BB) as u32);
@@ -483,7 +506,7 @@ impl Node<'_> {
             let old_start = DINODE_CORE_SIZE + ip[82] as usize * 8;
             ip[old_start.min(start)..].fill(0);
             // a data fork that cannot move keeps the offset, with an empty attribute fork behind it
-            ip[82] = if last && dfork_used(ip).1 { 0 } else { ((start - DINODE_CORE_SIZE) / 8) as u8 };
+            ip[82] = forkoff;
             let delta = made.iter().map(|x| x.len as i64).sum::<i64>() - freed;
             if last {
                 let nb = be64(ip, 64) as i64 + delta;
