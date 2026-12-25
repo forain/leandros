@@ -1054,6 +1054,7 @@ fn opened_at_the_end(t: &mut T) {
         let _ = fs::write(&f, "base");
         let (opens, inside, bad) = (AtomicU32::new(0), AtomicU32::new(0), Mutex::new(Vec::new()));
         let mut ends = [0u32; 3]; // done, busy, other
+        let (mut longest, mut why) = (0, 0); // ms that one file kept a mount busy; the last other errno
         beside(|| {
             let say = |s: String| { let mut b = bad.lock().unwrap(); if b.len() < 4 { b.push(s); } };
             match fs::File::open(&f) {
@@ -1070,18 +1071,21 @@ fn opened_at_the_end(t: &mut T) {
                 Err(e) => say(format!("open {e}")),
             }
         }, || {
-            if mnt2("none", &a, "tmpfs", 0) != 0 { ends[2] += 1; return; }
+            if mnt2("none", &a, "tmpfs", 0) != 0 { why = errno_of(std::io::Error::last_os_error()); ends[2] += 1; return; }
             let _ = fs::write(&f, "tmpfs");
-            for _ in 0..10000 {
-                if unsafe { umount2(cs(&a).as_ptr(), flags) } == 0 { ends[0] += 1; return; }
-                if errno_of(std::io::Error::last_os_error()) != 16 || flags != 0 { break; }
+            // By the clock: the other thread may hold its file while the host runs something else.
+            let t0 = std::time::Instant::now();
+            while t0.elapsed().as_secs() < 5 {
+                if unsafe { umount2(cs(&a).as_ptr(), flags) } == 0 { ends[0] += 1; longest = longest.max(t0.elapsed().as_millis()); return; }
+                why = errno_of(std::io::Error::last_os_error());
+                if why != 16 || flags != 0 { break; }
                 ends[1] += 1;
             }
             ends[2] += 1;
             unsafe { umount2(cs(&a).as_ptr(), 2); }
         });
         let bad = bad.into_inner().unwrap();
-        println!("{name}: {} opens, {} in the tmpfs, {ends:?} umounts done/busy/failed", opens.load(Relaxed), inside.load(Relaxed));
+        println!("{name}: {} opens, {} in the tmpfs, {ends:?} umounts done/busy/failed, longest {longest} ms, last errno {why}", opens.load(Relaxed), inside.load(Relaxed));
         t.check(name, bad.is_empty() && ends[0] > 0 && ends[2] == 0 && opens.load(Relaxed) > 0, &bad);
         um_all();
     }
