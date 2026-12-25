@@ -5317,14 +5317,16 @@ fn cp_pos(ms: &MountState) -> [u32; 6] {
 /// reports as a clean shutdown. Synchronous, with the lock held: unmount,
 /// remount-ro, shutdown and contexts that may not sleep only.
 fn write_checkpoint(ms: &mut MountState, umount: bool) -> bool {
+    // An unlocked checkpoint or a roll-forward fsync may still be writing:
+    // let it finish first (its commit decides which pack is durable, and an
+    // older copy of a block must not land on top of what is written here).
+    // After an I/O error too: the caller may be an unmount, and the next mount
+    // takes the mark away that refuses those writes.
+    ms.cache.cp.wait_wb_idle();
     if io_err(ms.dev) && !ms.read_only { return false; }
     act_code(ms, ACT_CHECKPOINT);
     vfs_server::F2FS_CP_TOTAL.fetch_add(1, atomic::Ordering::Relaxed);
     let seq = cp_seq_begin(ms.port);
-    // An unlocked checkpoint or a roll-forward fsync may still be writing:
-    // let it finish first (its commit decides which pack is durable, and an
-    // older copy of a block must not land on top of what is written here).
-    ms.cache.cp.wait_wb_idle();
     durable::settle(ms);
     // Atomic commit (lane f2fsync, see durable.rs); slots an unlocked
     // checkpoint pinned are written again too.
@@ -5917,7 +5919,10 @@ fn checkpoint_mutex_held(s: &CpSeq, port: u32, need: Option<u64>, why: CpWhy, ou
     let t_p2 = sched::monotonic_ns();
     let io = durable::cp_write(&mut job, port);
     let ok = io.ok;
+    durable::note_outcome(port, &job, &io);
     s.wb_inflight.store(false, atomic::Ordering::Release);
+    #[cfg(test)]
+    hosttest::in_gap();
     let t_end = sched::monotonic_ns();
     let dur = t_end.saturating_sub(t_p2);
     CP_COUNT.fetch_add(1, atomic::Ordering::Relaxed);

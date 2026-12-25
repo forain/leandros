@@ -43,6 +43,11 @@ static SHIFTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::n
 static IN_READ: Lock<Option<Box<dyn FnMut() + Send>>> = Lock::new(None);
 /// Runs once, while a direct write without a copy is under way.
 static IN_WRITE: Lock<Option<Box<dyn FnMut() + Send>>> = Lock::new(None);
+/// Runs once, before the write command that so many others come before.
+static AT_WRITE: Lock<Option<(usize, Box<dyn FnMut() + Send>)>> = Lock::new(None);
+/// Runs once, between the writes of an unlocked checkpoint and its last phase.
+static IN_GAP: Lock<Option<Box<dyn FnMut() + Send>>> = Lock::new(None);
+pub(crate) fn in_gap() { let f = IN_GAP.lock().unwrap().take(); if let Some(mut f) = f { f(); } }
 /// Such a write fails, or never completes; and how often the controller was stopped.
 static REFUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static HANG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -79,6 +84,8 @@ impl BlockDevice for Disk {
     fn write_sectors(&self, lba: u64, b: &[u8]) -> core::result::Result<(), BlkErr> {
         let o = lba as usize * 4096;
         use core::sync::atomic::Ordering::Relaxed;
+        let f = { let mut g = AT_WRITE.lock().unwrap(); match &mut *g { Some((0, _)) => g.take(), Some((n, _)) => { *n -= 1; None } None => None } };
+        if let Some((_, mut f)) = f { f(); }
         // (`writes_left`: from then on every write fails)
         if self.writes_left.fetch_update(Relaxed, Relaxed, |n| if n == usize::MAX { Some(n) } else { n.checked_sub(1) }).is_err() { return Err(BlkErr::Io); }
         self.data.lock().unwrap()[o..o + b.len()].copy_from_slice(b);
@@ -116,6 +123,8 @@ impl BlockDevice for Disk {
 mod lxcptest;
 #[path = "dioztest.rs"]
 mod dioztest;
+#[path = "cperrtest.rs"]
+mod cperrtest;
 
 fn repo() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..") }
 /// Files of this run; removed with the value (not in a forked child, which leaves by `_exit`).
@@ -195,6 +204,7 @@ fn on_the_host() {
         dioztest::run();
         return;
     }
+    if std::env::var_os("CPERR_ONLY").is_some() { cperrtest::run(); return; }
     rename_exchange();
     for opts in ["", "lxcp"] {
         full_volume(opts);
@@ -218,6 +228,7 @@ fn on_the_host() {
     lxcptest::run();
     for evict in [false, true] { journal_keeps_later_fsync(evict); }
     dioztest::run();
+    cperrtest::run();
 }
 
 /// A data block that a checkpoint wrote through its journal (it was bound by a record then), changed and fsynced again after
