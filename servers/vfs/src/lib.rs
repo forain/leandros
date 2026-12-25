@@ -7955,6 +7955,8 @@ fn link_walk(mid: u32, path: &[u8], follow: bool) -> Result<Option<Vec<u8>>, i32
         if todo.is_empty() && !follow { break; }
         let p = path_join(&cur, &c);
         match backing_link(&p) {
+            // (The caller has resolved the links: this one is new.)
+            Ok(_) if sched::landlock::watched() => return Err(VFS_ELINKRACE),
             Ok(mut t) => {
                 if is_tmp_path(&cur) && !may_search(&cur) { return Err(-13); }
                 if todo.is_empty() {
@@ -8478,7 +8480,7 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                 if moved { redirects += 1; continue; }
             }
             // The links were resolved here already: one that a filesystem would follow on its own appeared meanwhile.
-            if reply_val(&r) == sched::LINK_REDIRECT_ERR as i64 && sched::strict_links() {
+            if reply_val(&r) == sched::LINK_REDIRECT_ERR as i64 && (sched::strict_links() || sched::landlock::watched()) {
                 let _ = sched::link_redirect_take();
                 r = err_reply(VFS_ELINKRACE);
             }
@@ -20984,6 +20986,8 @@ fn unix_own_flags(tag: u64, path: &[u8], follow: bool, on: Option<(u32, u8)>) ->
 fn unix_walk(path: &[u8], step: impl Fn(&[u8], Option<(u32, u8)>) -> Result<i64, Vec<u8>>) -> i64 {
     unix_on_mount(path, |on| {
         let mut next = match step(path, on) { Ok(r) => return r, Err(n) => n };
+        // (A watched call does not go on at another path than the one that was judged.)
+        if sched::landlock::watched() { return VFS_ELINKRACE as i64; }
         for _ in 0..SYMLINK_MAX_HOPS {
             let (p, on) = match redirect_mount(next) { Ok(x) => x, Err(e) => return e as i64 };
             next = match step(&p, on) { Ok(r) => return r, Err(n) => n };

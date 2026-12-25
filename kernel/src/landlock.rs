@@ -497,6 +497,15 @@ pub(super) fn rename(olddir: usize, old_ptr: usize, newdir: usize, new_ptr: usiz
     })
 }
 
+/// Is `dir` the directory that the way to `file` leads through at its end?
+fn lies_in(file: &Option<Way>, dir: &Option<Way>) -> bool {
+    match (file, dir) {
+        (Some(f), Some(d)) => f.port == d.port && f.inos.split_last().map_or(false, |(_, up)| up == &d.inos[..]),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// link. `fd`: it is the open file of this descriptor of the caller that gets the name, not `old_ptr`; `foreign`: that of
 /// another process. Only within one directory, as for [`rename`].
 pub(super) fn link(olddir: usize, old_ptr: usize, fd: Option<usize>, foreign: bool, newdir: usize, new_ptr: usize,
@@ -522,7 +531,8 @@ pub(super) fn link(olddir: usize, old_ptr: usize, fd: Option<usize>, foreign: bo
         free_name(&n, EEXIST)?;
         if path_needs_walk(&new).1 { return Err(ENOENT.into()); }
         let held = Held { parent: may_make(d, &n, there.mode)?, object: there.way, ..Held::default() };
-        if parent(&o) != parent(&n) { return Err(EXDEV.into()); }
+        // Nothing was asked about the directory of the file, so it must be the one that was judged, by its inode too.
+        if parent(&o) != parent(&n) || !lies_in(&held.object, &held.parent) { return Err(EXDEV.into()); }
         let (o, n) = (KPath::from_ns(o)?, KPath::from_ns(n)?);
         if seen.moved(&o, &n) { return Ok(vfs::mnt::moves::VFS_EMOVED as isize); }
         act(&held, || vfs_reply_val(&vfs::handle(&make_vfs_msg(vfs::VFS_LINK, &[o.ptr() as u64, n.ptr() as u64, 0, 0]), current_pid())))
