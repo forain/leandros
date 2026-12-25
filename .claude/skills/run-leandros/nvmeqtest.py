@@ -10,6 +10,8 @@ The root file system is on NVMe (controller 0) and a scratch disk sits on a seco
   nodbbuf  `nvme.dbbuf=0`: plain register doorbells (what a bare-metal drive gets); no "shadow doorbells on"
   irqaff   `nvme.irqaff=1`: queue i's vector interrupts CPU i; more than one queue must see interrupts. An aarch64 guest
            without a GICv3 ITS (HVF, a GICv2 KVM host) has no MSI-X: a skip when asked for alone, a failure otherwise
+  fewkick  irqaff with `sched.kwakelocal=1 nvme.park=untimed`: an interrupt that wakes a task onto its own idle CPU kicks no
+           other CPU; /proc/nvme must count some kicks left out (`kept`). Skips like irqaff; not in the default list
   timeout  the disk throttled to 2 IOPS with `nvme.io_timeout=1`: commands time out, get aborted
            and the controller is reset with commands in flight; nothing hangs, data stays right
 
@@ -36,6 +38,7 @@ MODES = {
     "polled":  dict(cmdline="nvme.msix=0", throttle=""),
     "nodbbuf": dict(cmdline="nvme.dbbuf=0", throttle=""),
     "irqaff":  dict(cmdline="nvme.irqaff=1", throttle=""),
+    "fewkick": dict(cmdline="nvme.irqaff=1 sched.kwakelocal=1 nvme.park=untimed", throttle=""),
     "timeout": dict(cmdline="nvme.io_timeout=1", throttle=",throttling.iops-total=2"),
 }
 
@@ -90,7 +93,7 @@ def one_mode(arch, run_id, name, img, base, check, results):
         if rc != 0:
             check(False, f"{name}: login", out); return
         # The kernel says nothing about an ITS when there is none; one that did not start is no reason to skip.
-        if name == "irqaff" and arch == "aarch64" and "[ITS] " not in serial_log(run_id):
+        if name in ("irqaff", "fewkick") and arch == "aarch64" and "[ITS] " not in serial_log(run_id):
             return "skip"
         dev = "/dev/nvme1n1"
         vt = "4" if name == "timeout" else "8"
@@ -122,6 +125,11 @@ def one_mode(arch, run_id, name, img, base, check, results):
             rc, out = drv("run", f"nvmebench {dev} -t 4 -s 1 -m write -f", "90", timeout=200)
             check("fsync ok" in out, f"{name}: fsync (Flush) after parallel writes", out)
             results[name] = res
+            if name == "fewkick":
+                out = drv("run", "cat /proc/nvme", "30", timeout=90)[1]
+                mm = re.search(r"kwake calls (\d+) woke (\d+) .*kept (\d+)", out)
+                check(mm and int(mm.group(3)) > 0, "fewkick: kicks left out", out)
+                if mm: print(f"info: fewkick: {mm.group(0)}")
         drv("run", "poweroff", "10", timeout=60)
         time.sleep(10 if arch == "x86_64" else 20)
         log = serial_log(run_id)
@@ -133,7 +141,7 @@ def one_mode(arch, run_id, name, img, base, check, results):
         if name == "irqaff":
             irqs = [int(x) for x in re.findall(r"queue \d+ on vector \d+: (\d+) interrupts", log)]
             check(sum(1 for x in irqs if x > 0) >= 2, "irqaff: interrupts reached more than one queue", str(irqs))
-        if name in ("queued", "polled", "nodbbuf", "irqaff"):
+        if name in ("queued", "polled", "nodbbuf", "irqaff", "fewkick"):
             mq = re.findall(r"nvme\d+: (\d+) I/O queue pair\(s\) created", log)
             check(mq and max(int(x) for x in mq) >= 2, f"{name}: several I/O queue pairs", str(mq))
         if name == "queued":
@@ -142,7 +150,7 @@ def one_mode(arch, run_id, name, img, base, check, results):
             else:
                 print("info: queued: platform has no MSI-X here, polled")
         mf = re.findall(r"most commands in flight on a queue (\d+)", log)
-        if name in ("queued", "polled", "nodbbuf", "irqaff"):
+        if name in ("queued", "polled", "nodbbuf", "irqaff", "fewkick"):
             check(mf and max(int(x) for x in mf) > 1, f"{name}: more than one command in flight on a queue", str(mf))
         if name == "serial":
             r = results.get("serial", {})

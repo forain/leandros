@@ -1280,7 +1280,7 @@ SUITES = {
     "blksteal": ["host:blkstealtest.py"],
     # 12 extra virtio-blk data disks all appear in /dev and mount (own boot, openbugs #83).
     "blkmany": ["host:blkmanytest.py"],
-    "nvmeq": ["host:nvmeqtest.py queued serial polled nodbbuf timeout", "host:nvmeqtest.py irqaff"],
+    "nvmeq": ["host:nvmeqtest.py queued serial polled nodbbuf timeout", "host:nvmeqtest.py irqaff", "host:nvmeqtest.py fewkick"],
     "blkfua": ["host:blkfuatest.py --dev nvme", "host:blkfuatest.py --dev virtio"],  # lane xfsw2: raw_write_flags + owned fence
     "blkbatch": ["host:blkbatchtest.py"],  # lane blkbatch: ktest=blkbatch (merged/batched writes on a scratch NVMe)
     "blkzc": ["host:blkzctest.py"],
@@ -1822,7 +1822,7 @@ HOST_NEEDS_GICV3 = {"host:stoplocktest.py --only fiq"}   # KVM on a Pi 5 gives a
 # there a skip is a failure.
 HOST_NEEDS_QEMU = {"host:usbfstest.py --only altset": "usb-redir", "host:usbunplugtest.py emptyhot": "virgl",
                    "host:sdcardtest.py": "the machine raspi4b",
-                   **dict.fromkeys(("host:nvmeqtest.py irqaff", "host:nvmedroptest.py", "host:nvmemsixtest.py"), "a GICv3 ITS")}
+                   **dict.fromkeys(("host:nvmeqtest.py irqaff", "host:nvmeqtest.py fewkick", "host:nvmedroptest.py", "host:nvmemsixtest.py"), "a GICv3 ITS")}
 # Guest commands that only pass on a hardware renderer (RC=2 = softpipe fallback): without --gpu
 # virgl|venus they are reported as skipped (not runnable here), with a GPU they run and are required.
 GPU_ONLY_CMDS = {"/bin/gpuprobe gl"}

@@ -12184,7 +12184,7 @@ fn gen_nvme() -> Option<VnodeKind> {
     let f: fn() -> Option<alloc::string::String> = unsafe { core::mem::transmute(f) };
     let mut s = f()?;
     let (c, w, d, dw) = sched::kwake_stats();
-    s.push_str(&alloc::format!("kwake calls {} woke {} deferred {} deferred_woke {}\n", c, w, d, dw));
+    s.push_str(&alloc::format!("kwake calls {} woke {} deferred {} deferred_woke {} kept {}\n", c, w, d, dw, sched::kwake_kept()));
     proc_snapshot(b"/tmp/.nvme", s.as_bytes(), false)
 }
 

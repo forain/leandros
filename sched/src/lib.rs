@@ -9878,7 +9878,14 @@ pub fn kwake(pid: Pid) {
         Some(mut rq) => {
             let woke = rq.wake_kwaiter(pid);
             drop(rq);
-            if woke { KWAKE_STATS[1].fetch_add(1, Ordering::Relaxed); wake_up_an_idle_cpu(); }
+            if woke {
+                KWAKE_STATS[1].fetch_add(1, Ordering::Relaxed);
+                if KWAKE_LOCAL.load(Ordering::Relaxed) && cpuq::only_mine_waits(unsafe { cpu_id() }) {
+                    KWAKE_KEPT.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    wake_up_an_idle_cpu();
+                }
+            }
         }
         None => { KWAKE_STATS[2].fetch_add(1, Ordering::Relaxed); kwake_defer(pid) }
     }
@@ -9886,6 +9893,13 @@ pub fn kwake(pid: Pid) {
 
 /// kwake counters: calls, woke a parked task, deferred, deferred paid.
 static KWAKE_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `sched.kwakelocal=1` (default off): an interrupt that wakes a task onto its own idle CPU does not also kick another idle
+/// CPU to steal it. With `nvme.irqaff=1` that is every completion of a disk at queue depth 1.
+pub(crate) static KWAKE_LOCAL: AtomicBool = AtomicBool::new(false);
+static KWAKE_KEPT: AtomicU64 = AtomicU64::new(0);
+/// Kicks that `sched.kwakelocal=1` left out.
+pub fn kwake_kept() -> u64 { KWAKE_KEPT.load(Ordering::Relaxed) }
 
 /// `(calls, woke, deferred, deferred_woke)` since boot.
 pub fn kwake_stats() -> (u64, u64, u64, u64) {
