@@ -8086,8 +8086,10 @@ fn mnt_flag_check(tag: u64, msg: &Message, backing: &[u8], flags: u8) -> Result<
 /// `vfs.mnttree=1`: what Linux finds before it asks whether the mount can be written, while it looks up `backing`, a path without
 /// links: a directory that may not be searched, or that nothing is there.
 fn before_ro(tag: u64, msg: &Message, backing: &[u8]) -> Result<(), i32> {
-    let at = |p: &[u8]| {
-        let mut p = p.to_vec();
+    let at = |name: &[u8]| {
+        let mut p = Vec::new();
+        p.try_reserve_exact(name.len() + 1).map_err(|_| -12)?;
+        p.extend_from_slice(name);
         p.push(0);
         let mut st = [0u8; STAT_SIZE];
         match reply_val(&stat_common(p.as_ptr() as usize, st.as_mut_ptr() as usize, false)) { 0 => Ok(read_stat_mode(st.as_ptr() as usize) & 0o170000), e => Err(e as i32) }
@@ -8100,7 +8102,7 @@ fn before_ro(tag: u64, msg: &Message, backing: &[u8]) -> Result<(), i32> {
     match at(backing) {
         Ok(0o040000) if open => return Err(-21),
         Err(-2) if sure => {}
-        Err(e @ (-13 | -20 | -36 | -40 | VFS_ELINKRACE)) => return Err(e),
+        Err(e @ (-12 | -13 | -20 | -36 | -40 | VFS_ELINKRACE)) => return Err(e),
         _ => return Ok(()),
     }
     // Calls that make or take a name need the directory only.
@@ -23347,12 +23349,12 @@ pub fn read_stat_mode(stat_ptr: usize) -> u32 {
     unsafe { ((stat_ptr + ST_MODE_OFF) as *const u32).read_unaligned() }
 }
 
-/// The links of a file, from a kernel-resident `struct stat`.
-pub fn read_stat_nlink(stat_ptr: usize) -> u64 {
+/// The links of a file, from a filled `struct stat`.
+pub fn read_stat_nlink(st: &[u8; STAT_SIZE]) -> u64 {
     #[cfg(target_arch = "x86_64")]
-    return unsafe { ((stat_ptr + 16) as *const u64).read_unaligned() };
+    return u64::from_ne_bytes(core::array::from_fn(|i| st[16 + i]));
     #[cfg(target_arch = "aarch64")]
-    return unsafe { ((stat_ptr + 20) as *const u32).read_unaligned() } as u64;
+    return u32::from_ne_bytes(core::array::from_fn(|i| st[20 + i])) as u64;
 }
 /// The most often that one linkat(2) of an open file had to look for the name the file has (for /proc/mntselftest).
 pub static LINK_TRIES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);

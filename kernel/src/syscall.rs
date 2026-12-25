@@ -17720,7 +17720,7 @@ fn linkat_once(olddirfd: usize, oldpath_ptr: usize, newdirfd: usize, newpath_ptr
         // (The first tries are for all: a file without a name may be about to get one.)
         let mut st = [0u8; STAT_SIZE];
         let m = make_vfs_msg(vfs::VFS_FSTAT, &[at.fd as u64, st.as_mut_ptr() as u64]);
-        if n >= 8 && (vfs_reply_val(&vfs::handle(&m, at.pid)) < 0 || vfs::read_stat_nlink(st.as_ptr() as usize) == 0) { break; }
+        if n >= 8 && (vfs_reply_val(&vfs::handle(&m, at.pid)) < 0 || vfs::read_stat_nlink(&st) == 0) { break; }
     }
     r
 }
