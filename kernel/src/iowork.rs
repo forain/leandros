@@ -142,6 +142,12 @@ pub fn finish_owed() {
 }
 
 impl Pool {
+    /// Somebody else than the poller has taken away what it watched. It sleeps without end while there is something: with
+    /// nothing left it has to look, to end after its idle time.
+    fn taken(&self) {
+        let call = { let mut s = self.st.lock(); let none = s.watched.is_empty(); if none { s.idle &= !(1 << POLLER); } none };
+        if call { sched::wake_poll_key(key(self.serial, POLLER)); }
+    }
     fn is_over(&self, owed: bool) {
         if owed && self.owed.fetch_sub(1, Ordering::Release) == 1 { self.quiet.wake_all(); }
     }
@@ -223,6 +229,7 @@ pub fn cancel(tag: (u32, u64), poll: bool) -> Found {
         if s.watched[i].what.is_none() { return Found::Busy; }
         let w = s.watched.remove(i);
         drop(s);
+        p.taken();
         if let Some(w) = w.what { w.gone(-125); }
         return Found::Cancelled;
     }
@@ -245,6 +252,7 @@ pub fn ring_gone(ring: u32) {
         loop {
             let w = { let mut s = p.st.lock(); s.watched.iter().position(|w| w.tag.0 == ring).map(|i| s.watched.remove(i)) };
             if w.is_none() { break; }
+            p.taken();
         }
     }
 }
