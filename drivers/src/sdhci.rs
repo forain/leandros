@@ -277,6 +277,9 @@ const REG_HOST_VERSION:       usize = 0xFE; // u16, [7:0] = spec version
 // Present State bits
 const PSTATE_CMD_INHIBIT: u32 = 1 << 0;
 const PSTATE_DAT_INHIBIT: u32 = 1 << 1;
+/// Level of the buffer port: a block of a write fits in, a block of a read is there.
+const PSTATE_BUF_WRITE_EN: u32 = 1 << 10;
+const PSTATE_BUF_READ_EN:  u32 = 1 << 11;
 
 // Normal Interrupt Status bits
 const NI_CMD_COMPLETE:     u16 = 1 << 0;
@@ -462,7 +465,7 @@ pub fn proc_text() -> Option<alloc::string::String> {
             None => alloc::string::String::from("controller-wide"),
         }
     } else { alloc::string::String::from("none") };
-    Some(alloc::format!("state={} reason={} card={} grant_range={} writes_issued={} writes_refused={} irq={} irq_waits={} irqs={} irq_timeouts={} irq_misses={} irq_misses_total={} timeout_wait_max_us={} park_us={} sleeps={} sleep_us={} spin_hits={} wake_lat_us={},{} atomic_polls={} ph_spans={} ph_copy_us={} ph_setup_us={} ph_cmd_us={} ph_wait_us={} ph_spin_us={} ph_irq_us={} verify={} verify_spans={} verify_bad={} verify_skipped={} cmd23={} flushes={} flush_fails={} dma={} dma_fails={} adma_left={:#x}\n", st,
+    Some(alloc::format!("state={} reason={} card={} grant_range={} writes_issued={} writes_refused={} irq={} irq_waits={} irqs={} irq_timeouts={} irq_misses={} irq_misses_total={} timeout_wait_max_us={} park_us={} sleeps={} sleep_us={} spin_hits={} wake_lat_us={},{} atomic_polls={} ph_spans={} ph_copy_us={} ph_setup_us={} ph_cmd_us={} ph_wait_us={} ph_spin_us={} ph_irq_us={} verify={} verify_spans={} verify_bad={} verify_skipped={} cmd23={} flushes={} flush_fails={} dma={} dma_fails={} adma_left={:#x} pio_lost_ready={}\n", st,
         crate::rpi_misc_logic::sdgrant::reason_str(SD_REASON.load(Ordering::Relaxed)), card, range,
         SD_WR_ISSUED.load(Ordering::Relaxed), SD_WR_REFUSED.load(Ordering::Relaxed),
         if IRQ_DEAD.load(Ordering::Relaxed) { "dead" } else if IRQ_ARMED.load(Ordering::Relaxed) && IRQ_ON.load(Ordering::Relaxed) { "on" } else { "off" },
@@ -478,7 +481,7 @@ pub fn proc_text() -> Option<alloc::string::String> {
         VERIFY_BAD.load(Ordering::Relaxed), VERIFY_SKIPPED.load(Ordering::Relaxed),
         cmd23_mode().name(), FLUSHES.load(Ordering::Relaxed), FLUSH_FAILS.load(Ordering::Relaxed),
         if DMA_ON.load(Ordering::Relaxed) && DMA_READY.load(Ordering::Relaxed) { "on" } else { "off" },
-        DMA_FAILS.load(Ordering::Relaxed), ADMA_LEFT.load(Ordering::Relaxed)))
+        DMA_FAILS.load(Ordering::Relaxed), ADMA_LEFT.load(Ordering::Relaxed), PIO_LOST.load(Ordering::Relaxed)))
 }
 
 static SDTEST_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -523,7 +526,8 @@ pub fn configure_opt(cmdline_in: Option<&str>) {
             "sdhci.verify=0" => VERIFY.store(0, Ordering::Relaxed),
             "sdhci.fail=inject" => { for c in &CUTS_LEFT { c.store(1, Ordering::Relaxed); } }
             "sdhci.fail=inject2" => { for c in &CUTS_LEFT { c.store(2, Ordering::Relaxed); } }
-            "sdhci.fail=0" => { for c in &CUTS_LEFT { c.store(0, Ordering::Relaxed); } }
+            "sdhci.fail=ready" => READY_DROPS.store(1, Ordering::Relaxed),
+            "sdhci.fail=0" => { for c in &CUTS_LEFT { c.store(0, Ordering::Relaxed); } READY_DROPS.store(0, Ordering::Relaxed); }
             "sdhci.cmd23=1" => CMD23_ASKED.store(true, Ordering::Relaxed),
             "sdhci.cmd23=0" => CMD23_ASKED.store(false, Ordering::Relaxed),
             "sdhci.discard=1" => DISCARD_ASKED.store(true, Ordering::Relaxed),
@@ -611,6 +615,13 @@ fn verify_arm() {
 /// card still waiting for the other half (test of the recovery). `=inject2`: the next try as well, so with DMA the span also fails without DMA and
 /// goes to single sectors. How many tries are still to be cut: reads, writes.
 static CUTS_LEFT: [core::sync::atomic::AtomicU32; 2] = [const { core::sync::atomic::AtomicU32::new(0) }; 2];
+/// `sdhci.fail=ready`: the next Buffer Ready bit is thrown away, as if the controller had never set it.
+static READY_DROPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Blocks moved without DMA because the buffer level said so, the interrupt status bit never did.
+static PIO_LOST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Present State and the blocks left when a wait gave up without an error bit; 0: it did not.
+static LAST_PSTATE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static LAST_LEFT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// A try was cut: the next `abort_multi` tells in which state it left the card.
 static CUT_DONE: AtomicBool = AtomicBool::new(false);
 
@@ -635,13 +646,15 @@ fn log_cut(is_write: bool, sector: u64, count: usize, how: &str) {
 /// the panic path.
 /// `adma`: the ADMA Error Status register, for a request with DMA.
 fn log_multi_fail(is_write: bool, sector: u64, count: usize, adma: Option<u8>, fail: u32, auto: u32, then: &str) {
-    let mut t = [0u8; 240];
+    let mut t = [0u8; 320];
     let mut b = crate::rpi_misc_logic::Buf::new(&mut t);
     b.s("[sdhci] multi-block ").s(if is_write { "write" } else { "read" }).s(" of ").u(count as u64).s(" sectors from ").u(sector)
         .s(" failed (").s(if adma.is_some() { "DMA" } else { "PIO" })
         .s(if cmd23_mode() == crate::rpi_misc_logic::sdcmd23::Mode::On { ", CMD23" } else { ", CMD12" })
         .s(", N<<16|E ").x(fail as u64).s(", auto-CMD error ").x(auto as u64);
     if let Some(a) = adma { b.s(", ADMA error ").x(a as u64); }
+    let ps = LAST_PSTATE.swap(0, Ordering::Relaxed);
+    if ps != 0 { b.s(", timeout: present state ").x(ps as u64).s(" blocks left ").u(LAST_LEFT.load(Ordering::Relaxed) as u64); }
     b.s("), ").s(then).s("\n");
     let n = b.n;
     crate::kenv::pci::serial_debug(core::str::from_utf8(&t[..n]).unwrap_or("[sdhci] multi-block request failed\n"));
@@ -694,6 +707,7 @@ impl SdhciDevice {
         // What an earlier request or its abort left there is not the reason of a failure of this one.
         LAST_FAIL.store(0, Ordering::Relaxed);
         LAST_AUTO.store(0, Ordering::Relaxed);
+        LAST_PSTATE.store(0, Ordering::Relaxed);
 
         let p0 = sched::monotonic_ns();
         if is_write {
@@ -1004,6 +1018,9 @@ const LONG_XFER_BYTES: usize = 32 * 1024;
 static SD_IRQ_STAMP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Longest park sequence per wait before handing back to the poll loop.
 const IRQ_WAIT_NS: u64 = 250_000_000;
+/// The same for a wait for the buffer port, and how many of them: the same 2 s in all.
+const READY_WAIT_NS: u64 = 5_000_000;
+const READY_ROUNDS_MAX: u32 = 400;
 /// BCM2712 `mmc@fff000`: `interrupts = <GIC_SPI 273 level-high>`.
 #[cfg(feature = "rpi5")]
 const SDHCI_INTID: u32 = 32 + 0x111;
@@ -1099,7 +1116,19 @@ impl SdhciDevice {
     /// clearing whichever of (bits | error) actually fired. Returns false on
     /// a genuine controller-reported error (e.g. command timeout — the
     /// realistic "no card inserted" case), never hangs forever on that path.
-    unsafe fn wait_normal_int(&self, bits: u16) -> bool {
+    unsafe fn wait_normal_int(&self, bits: u16) -> bool { self.wait_int(bits, 0) }
+
+    /// Wait until one block can be moved through the buffer port.
+    unsafe fn wait_buffer(&self, is_write: bool) -> bool {
+        if is_write { self.wait_int(NI_BUF_WRITE_READY, PSTATE_BUF_WRITE_EN) } else { self.wait_int(NI_BUF_READ_READY, PSTATE_BUF_READ_EN) }
+    }
+
+    /// `level`: Present State bit that says the same as `bits`, for a status bit that is set once per block and can get lost (0: none). At
+    /// full speed the next block may be there before the status bit of this one is cleared. Linux goes by the level alone.
+    unsafe fn wait_int(&self, bits: u16, level: u32) -> bool {
+        let mut ready = crate::rpi_misc_logic::sdpio::Ready::new();
+        // Short sleeps where a bit may be lost: up to 128 blocks follow each other in one hold of the controller.
+        let (window, rounds_max) = if level != 0 { (READY_WAIT_NS, READY_ROUNDS_MAX) } else { (IRQ_WAIT_NS, IRQ_ROUNDS_MAX) };
         let mut spins: u32 = 0;
         let mut irq_rounds: u32 = 0;
         let use_irq = irq_usable();
@@ -1120,6 +1149,10 @@ impl SdhciDevice {
             }
             if status & bits == bits {
                 self.w16(REG_NORMAL_INT_STATUS, bits);
+                if level != 0 && READY_DROPS.load(Ordering::Relaxed) != 0 && READY_DROPS.swap(0, Ordering::Relaxed) != 0 {
+                    crate::kenv::pci::serial_debug("[sdhci] inject: a Buffer Ready bit is thrown away\n");
+                    continue;
+                }
                 if use_irq && irq_rounds == 0 {
                     SD_SPIN_HITS.fetch_add(1, Ordering::Relaxed);
                     PH_SPIN_NS.fetch_add(sched::monotonic_ns().saturating_sub(t_start), Ordering::Relaxed);
@@ -1129,8 +1162,16 @@ impl SdhciDevice {
                 }
                 return true;
             }
+            let up = level != 0 && self.r32(REG_PRESENT_STATE) & level != 0;
+            if level != 0 && ready.lost(up, sched::monotonic_ns) {
+                self.w16(REG_NORMAL_INT_STATUS, bits);
+                if PIO_LOST.fetch_add(1, Ordering::Relaxed) < 4 {
+                    crate::kenv::pci::serial_debug("[sdhci] the buffer is ready but its status bit is not set; going on\n");
+                }
+                return true;
+            }
             spins += 1;
-            if use_irq && irq_rounds < IRQ_ROUNDS_MAX && (irq_rounds > 0 || spin_ns == 0 || (spins & 7 == 0 && sched::monotonic_ns().saturating_sub(t_start) >= spin_ns)) {
+            if use_irq && !up && irq_rounds < rounds_max && (irq_rounds > 0 || spin_ns == 0 || (spins & 7 == 0 && sched::monotonic_ns().saturating_sub(t_start) >= spin_ns)) {
                 // Past the fast-completion window: park on the interrupt. The
                 // status register stays the only source of truth, so the loop
                 // simply re-reads it whatever ended the park (IRQ, tick, or
@@ -1139,7 +1180,7 @@ impl SdhciDevice {
                 // busy-polling with preemption off; the final SPIN_LIMIT poll below stays the fallback.
                 if irq_rounds == 0 { PH_SPIN_NS.fetch_add(sched::monotonic_ns().saturating_sub(t_start), Ordering::Relaxed); }
                 irq_rounds += 1;
-                self.irq_wait(bits);
+                self.irq_wait(bits, window);
                 continue;
             }
             if spins & 1023 == 0 { tick_window(); }
@@ -1147,6 +1188,8 @@ impl SdhciDevice {
                 let err = self.r16(REG_ERROR_INT_STATUS);
                 LAST_FAIL.store(((status as u32) << 16) | err as u32, Ordering::Relaxed);
                 LAST_AUTO.store(self.r16(REG_AUTO_CMD_ERROR) as u32, Ordering::Relaxed);
+                LAST_PSTATE.store(self.r32(REG_PRESENT_STATE), Ordering::Relaxed);
+                LAST_LEFT.store(self.r16(REG_BLOCK_COUNT) as u32, Ordering::Relaxed);
                 dbg(b'!');
                 return false;
             }
@@ -1158,7 +1201,7 @@ impl SdhciDevice {
     /// is the `HOST` holder with one `PreemptOff`; that one level is lifted
     /// for the sleep only. Returns false (nothing done, preemption as found)
     /// when the context may not sleep: the caller then parks or polls.
-    unsafe fn sleep_wait(&self, bits: u16) -> bool {
+    unsafe fn sleep_wait(&self, bits: u16, window: u64) -> bool {
         sched::preempt_enable_no_resched();
         if !sched::irqctx::can_sleep() {
             sched::preempt_disable();
@@ -1175,7 +1218,7 @@ impl SdhciDevice {
             self.w16(REG_NORMAL_SIGNAL_ENABLE, bits);
             if done() { break; }
             if !slept { slept = true; SD_SLEEPS.fetch_add(1, Ordering::Relaxed); }
-            let got = SD_DONE.down_deadline(t0 + IRQ_WAIT_NS);
+            let got = SD_DONE.down_deadline(t0 + window);
             let now = sched::monotonic_ns();
             if !got { SD_SLEEP_NS.fetch_add(now.saturating_sub(t0), Ordering::Relaxed); break; }
             // A unit from a late IRQ of an earlier wait wakes us early: the
@@ -1202,7 +1245,7 @@ impl SdhciDevice {
                     crate::kenv::pci::serial_debug("[sdhci] completions arrive without interrupts; back to polling\n");
                 }
             }
-        } else if slept && { WAIT_TIMED_OUT.store(true, Ordering::Relaxed); SD_IRQ_TIMEOUTS.fetch_add(1, Ordering::Relaxed) < 4 } {
+        } else if slept && window == IRQ_WAIT_NS && { WAIT_TIMED_OUT.store(true, Ordering::Relaxed); SD_IRQ_TIMEOUTS.fetch_add(1, Ordering::Relaxed) < 4 } {
             crate::kenv::pci::serial_debug("[sdhci] irq sleep timed out; polling the status register\n");
         }
         true
@@ -1215,8 +1258,8 @@ impl SdhciDevice {
     /// fire (or `done()` true) at once. The handler only masks the signal
     /// enables; this function clears them again and the caller reads the
     /// status. Bounded by `IRQ_WAIT_NS`; a timeout hands back to polling.
-    unsafe fn irq_wait(&self, bits: u16) {
-        if SLEEP_ON.load(Ordering::Relaxed) && self.sleep_wait(bits) { return; }
+    unsafe fn irq_wait(&self, bits: u16, window: u64) {
+        if SLEEP_ON.load(Ordering::Relaxed) && self.sleep_wait(bits, window) { return; }
         if SLEEP_ON.load(Ordering::Relaxed) { SD_ATOMIC_POLLS.fetch_add(1, Ordering::Relaxed); }
         let t0 = sched::monotonic_ns();
         let i0 = SD_IRQS.load(Ordering::Relaxed);
@@ -1245,7 +1288,8 @@ impl SdhciDevice {
                 }
                 return;
             }
-            if sched::monotonic_ns().saturating_sub(t0) >= IRQ_WAIT_NS {
+            if sched::monotonic_ns().saturating_sub(t0) >= window {
+                if window != IRQ_WAIT_NS { return; }
                 WAIT_TIMED_OUT.store(true, Ordering::Relaxed);
                 if SD_IRQ_TIMEOUTS.fetch_add(1, Ordering::Relaxed) < 4 {
                     crate::kenv::pci::serial_debug("[sdhci] irq wait timed out; polling the status register\n");
@@ -1385,8 +1429,7 @@ impl SdhciDevice {
             return false;
         }
 
-        let ready_bit = if is_write { NI_BUF_WRITE_READY } else { NI_BUF_READ_READY };
-        if !self.wait_normal_int(ready_bit) {
+        if !self.wait_buffer(is_write) {
             return false;
         }
 
@@ -1414,6 +1457,7 @@ impl SdhciDevice {
         // What an earlier request or its abort left there is not the reason of a failure of this one.
         LAST_FAIL.store(0, Ordering::Relaxed);
         LAST_AUTO.store(0, Ordering::Relaxed);
+        LAST_PSTATE.store(0, Ordering::Relaxed);
 
         self.w16(REG_BLOCK_SIZE, SECTOR_SIZE as u16);
         self.w16(REG_BLOCK_COUNT, count as u16);
@@ -1424,14 +1468,13 @@ impl SdhciDevice {
         if self.send_command(cmd, arg, RESP_48, true, true, true).is_none() {
             return false;
         }
-        let ready_bit = if is_write { NI_BUF_WRITE_READY } else { NI_BUF_READ_READY };
         let cut = take_cut(is_write, count);
         for b in 0..count {
             if cut && b == count / 2 {
                 log_cut(is_write, sector, count, "PIO");
                 return false;
             }
-            if !self.wait_normal_int(ready_bit) {
+            if !self.wait_buffer(is_write) {
                 return false;
             }
             let p = buf.add(b * SECTOR_SIZE);
@@ -1737,7 +1780,7 @@ impl SdhciDevice {
         if self.send_command(index, arg, RESP_48, true, true, true).is_none() {
             return false;
         }
-        if !self.wait_normal_int(NI_BUF_READ_READY) {
+        if !self.wait_buffer(false) {
             return false;
         }
         for i in 0..(len / 4) {
@@ -2391,9 +2434,16 @@ impl SdhciDevice {
         let mut done = false;
         let mut errs = 0u32;
         let mut iters = 0u32;
-        for _ in 0..40 {
+        let mut tries = crate::rpi_misc_logic::sdpio::TuneTries::new();
+        loop {
             iters += 1;
             self.wait_cmd_inhibit_clear(true);
+            if self.r32(REG_PRESENT_STATE) & (PSTATE_CMD_INHIBIT | PSTATE_DAT_INHIBIT) != 0 {
+                errs += 1;
+                self.reset_cmd_dat();
+                if !tries.again(false) { break; }
+                continue;
+            }
             self.w16(REG_NORMAL_INT_STATUS, NI_ALL);
             self.w16(REG_ERROR_INT_STATUS, EI_ALL);
             self.w16(REG_BLOCK_SIZE, 64);
@@ -2401,13 +2451,18 @@ impl SdhciDevice {
             self.w16(REG_TRANSFER_MODE, TM_DIR_READ);
             self.gated_cmd(CMD_SEND_TUNING as u8, 0, ((CMD_SEND_TUNING as u16) << 8) | RESP_48 | CMD_CRC_CHECK | CMD_IDX_CHECK | CMD_DATA_PRESENT);
             let mut got = false;
+            let mut answered = true;
             let mut spins: u32 = 0;
+            let end = sched::monotonic_ns() + crate::rpi_misc_logic::sdpio::TUNE_TRY_NS;
             loop {
                 let st = self.r16(REG_NORMAL_INT_STATUS);
                 if st & NI_ERROR != 0 { break; }
                 if st & NI_BUF_READ_READY != 0 { got = true; break; }
                 spins += 1;
-                if spins > 4_000_000 { break; }
+                if spins & 1023 == 0 {
+                    tick_window();
+                    if sched::monotonic_ns() >= end { answered = false; break; }
+                }
                 core::hint::spin_loop();
             }
             if got {
@@ -2420,6 +2475,7 @@ impl SdhciDevice {
                 self.reset_cmd_dat();
             }
             if self.r16(REG_HOST_CONTROL2) & HC2_EXEC_TUNING == 0 { done = true; break; }
+            if !tries.again(answered) { break; }
         }
         let hc2 = self.r16(REG_HOST_CONTROL2);
         let ok = done && hc2 & HC2_SAMPLING != 0;

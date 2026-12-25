@@ -1064,6 +1064,46 @@ pub mod sdadma {
     }
 }
 
+/// Waits of requests without DMA, and of the tuning.
+pub mod sdpio {
+    /// How long the buffer must have been ready before its status bit counts as lost.
+    pub const LOST_NS: u64 = 10_000;
+
+    /// The buffer level (Present State) next to the status bit that announces it. The bit comes first in all but broken cases, so
+    /// the level counts only after `LOST_NS`: a bit that is merely late would else be taken for the one of the next block.
+    pub struct Ready { since: Option<u64> }
+    impl Ready {
+        pub const fn new() -> Self { Ready { since: None } }
+        /// One look with the status bit not set. True: the buffer has been ready for so long that the bit will not come.
+        pub fn lost(&mut self, level: bool, now: impl FnOnce() -> u64) -> bool {
+            if !level { self.since = None; return false; }
+            let now = now();
+            match self.since {
+                None => { self.since = Some(now); false }
+                Some(t) => now.saturating_sub(t) >= LOST_NS,
+            }
+        }
+    }
+
+    /// Longest wait for one tuning block (Linux: 50 ms).
+    pub const TUNE_TRY_NS: u64 = 50_000_000;
+    pub const TUNE_TRIES: u32 = 40;
+    /// Tries without any answer, not even an error, after which a tuning is given up.
+    pub const TUNE_SILENT: u32 = 2;
+
+    /// The tries of one tuning. It runs with the controller held, so a card that stopped answering must not be asked 40 times.
+    pub struct TuneTries { left: u32, silent: u32 }
+    impl TuneTries {
+        pub const fn new() -> Self { TuneTries { left: TUNE_TRIES, silent: 0 } }
+        /// A try is over and the controller wants more. May there be another one?
+        pub fn again(&mut self, answered: bool) -> bool {
+            self.left -= 1;
+            if !answered { self.silent += 1; }
+            self.left != 0 && self.silent < TUNE_SILENT
+        }
+    }
+}
+
 /// Whether multi-block requests tell the card their length first (CMD23) or are open-ended and stopped by a CMD12. Decided once per probe.
 pub mod sdcmd23 {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1317,6 +1357,31 @@ mod tests {
         b[1..3].copy_from_slice(&oem.to_be_bytes());
         b[3..8].copy_from_slice(name);
         u128::from_be_bytes(b)
+    }
+
+    #[test]
+    fn a_lost_ready_bit_is_seen_by_the_level() {
+        use sdpio::{Ready, LOST_NS};
+        let mut r = Ready::new();
+        // Not ready for long: a slow card, nothing is lost.
+        for t in 0..100 { assert!(!r.lost(false, || t * LOST_NS)); }
+        // Just ready: the bit may still come.
+        assert!(!r.lost(true, || 1_000_000));
+        assert!(!r.lost(true, || 1_000_000 + LOST_NS - 1));
+        assert!(r.lost(true, || 1_000_000 + LOST_NS));
+        // The time counts from the last change.
+        let mut r = Ready::new();
+        assert!(!r.lost(true, || 0) && !r.lost(false, || LOST_NS) && !r.lost(true, || 5 * LOST_NS) && r.lost(true, || 6 * LOST_NS));
+    }
+
+    #[test]
+    fn a_silent_card_ends_the_tuning() {
+        use sdpio::{TuneTries, TUNE_SILENT, TUNE_TRIES};
+        let tries = |answers: fn(u32) -> bool| { let (mut t, mut n) = (TuneTries::new(), 0); loop { n += 1; if !t.again(answers(n)) { return n; } } };
+        assert_eq!(tries(|_| true), TUNE_TRIES);
+        assert_eq!(tries(|_| false), TUNE_SILENT);
+        // One lost answer is no reason to stop.
+        assert_eq!(tries(|n| n != 3), TUNE_TRIES);
     }
 
     #[test]

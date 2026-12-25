@@ -3,6 +3,7 @@
 
 The Pi 5 has the same block layer, but no emulator. A private `--raspi4b` variant of the tree is booted from a card with a partition
 table and the root file system in partition 2, as on a real one. The variant has sdhci.discard=1 built in, which is off by default.
+  ready    the controller loses one Buffer Ready bit (sdhci.fail=ready): the read without DMA goes on by the buffer level
   loop     file systems are mounted from loop devices (`fpostest -M`; it was EOPNOTSUPP), and a loop device loses its file (`fpostest -L`)
   discard  FITRIM under writes (`fpostest -t`), and the mount option `discard` on the root (`fpostest -T`). QEMU writes over what the card
            is told to erase, so a wrong block shows in the files these read back
@@ -48,7 +49,7 @@ def build():
         os.unlink(stale)
     if os.path.exists(os.path.join(VAR, ".config")):
         os.unlink(os.path.join(VAR, ".config"))
-    env = dict(os.environ, KMOD_ONLY="1", LEANDROS_SDHCI_KNOBS="sdhci.discard=1", LEANDROS_RUN_ID=f"{rid}-var")
+    env = dict(os.environ, KMOD_ONLY="1", LEANDROS_SDHCI_KNOBS="sdhci.discard=1 sdhci.fail=ready", LEANDROS_RUN_ID=f"{rid}-var")
     for k in ("KMOD_TEST", "KMOD_EXTRA", "KMOD_BOARD", "LEANDROS_KCONFIG"):
         env.pop(k, None)
     log = os.path.join(VAR, "build.log")
@@ -133,8 +134,11 @@ def main():
             print("FAIL: boot or login\n" + out[-1500:] + out2[-600:])
             return 1
         ok, o = run("dmesg | grep -a 'sdhci. ' | while read -r l; do echo \"D: $l\"; done; grep ' / ' /proc/mounts", 120)
+        dmesg = o
         check("the root file system is in partition 2 of the card", "partition 2, labelled leandros-root" in o)
         check("the card may be told about free blocks", "[sdhci] discard: on" in o)
+        o = run("cat /proc/leandros_sd", 60)[1]
+        check("a read without DMA survives a lost Buffer Ready bit", "a Buffer Ready bit is thrown away" in dmesg and " pio_lost_ready=1" in o)
         run("mkdir -p /home/sdL /home/sdM /home/sdT /tmp/sdL /tmp/sdM", 60)
         check("file systems on loop devices", run("/bin/fpostest -M /home/sdM /tmp/sdM", 1200)[0])
         check("a loop device loses its file", run("/bin/fpostest -L /home/sdL /tmp/sdL", 1200)[0])
