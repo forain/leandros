@@ -404,6 +404,11 @@ pub type FreeBytesFn = unsafe extern "C" fn() -> u64;
 pub type BlkFenceOwnFn = unsafe extern "C" fn(u64) -> i64;
 pub type BlkFenceReleaseFn = unsafe extern "C" fn(i64) -> i32;
 pub type BlkWriteFn = unsafe extern "C" fn(u64, u64, *const u8, usize, i64) -> i32;
+pub type BlkWriteFlagsFn = unsafe extern "C" fn(u64, u64, *const u8, usize, u32, i64) -> i32;
+pub type BlkWriteBatchFn = unsafe extern "C" fn(u64, *const KBlkReq, usize, i64, *mut usize) -> i32;
+pub type BlkCapsFn = unsafe extern "C" fn(u64) -> u32;
+pub type BlkDiscardInfoFn = unsafe extern "C" fn(u64, *mut KBlkDiscard) -> i32;
+pub type BlkDiscardFn = unsafe extern "C" fn(u64, u64, u64, i64, Option<KBlkDiscardAsk>, usize) -> i32;
 pub type BlkFlushFn = unsafe extern "C" fn(u64) -> i32;
 pub type NofailNewFn = unsafe extern "C" fn(usize) -> usize;
 pub type NofailFreeFn = unsafe extern "C" fn(usize);
@@ -423,6 +428,27 @@ pub const KNF_CAN: u32 = 2;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KBlkInfo { pub sector_size: u32, pub read_only: u32, pub removable: u32, pub _pad: u32, pub bytes: u64 }
 const _: () = assert!(core::mem::size_of::<KBlkInfo>() == 24);
+
+/// One write of `kapi_blk_write_batch`: whole blocks of 4096 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KBlkReq { pub off: u64, pub buf: *const u8, pub len: usize }
+
+/// `kapi_blk_write_flags`: the data is durable when it returns; every write completed before is durable before it starts.
+pub const KBW_FUA: u32 = 1;
+pub const KBW_PREFLUSH: u32 = 2;
+
+/// `kapi_blk_caps` bits: the writes of a batch overlap in time; the device takes discards.
+pub const KBC_QUEUES: u32 = 1;
+pub const KBC_DISCARD: u32 = 2;
+
+/// Discard units of a device, in bytes: the size of one, where the first whole one starts, the largest request.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KBlkDiscard { pub unit: u64, pub first: u64, pub max: u64 }
+
+/// Asked with (ctx, byte offset, bytes) before every discard command, with no lock held: 0 refuses it.
+pub type KBlkDiscardAsk = unsafe extern "C" fn(usize, u64, u64) -> i32;
 
 pub mod sys_fs {
     use super::*;
@@ -448,6 +474,19 @@ pub mod sys_fs {
         pub fn kapi_blk_fence_release(id: i64) -> i32;
         /// Write `len` bytes at byte offset `off` (sector multiples) as the owner `id`. 0, -EROFS (stale id), -EIO, -EINVAL.
         pub fn kapi_blk_write(dev: u64, off: u64, buf: *const u8, len: usize, id: i64) -> i32;
+        /// The same with `KBW_*`; -EINVAL for a bit it does not know.
+        pub fn kapi_blk_write_flags(dev: u64, off: u64, buf: *const u8, len: usize, flags: u32, id: i64) -> i32;
+        /// `n` writes that may overlap in time, in no order; two on the same blocks keep theirs. All have ended when it returns, and a
+        /// flush after it covers them. On an error `*failed` (may be null) is the index of the first write that is not done; later
+        /// ones may be. -EROFS, -EIO, -EINVAL (not whole blocks, off the device), -ENXIO.
+        pub fn kapi_blk_write_batch(dev: u64, reqs: *const KBlkReq, n: usize, id: i64, failed: *mut usize) -> i32;
+        /// `KBC_*` of the device; 0 also when there is none.
+        pub fn kapi_blk_caps(dev: u64) -> u32;
+        /// 0, or -EOPNOTSUPP: no discard.
+        pub fn kapi_blk_discard_info(dev: u64, out: *mut KBlkDiscard) -> i32;
+        /// Discard the whole units inside `len` bytes at `off` (sector multiples) as the owner `id`; none inside is 0. `ask` (may be
+        /// null) gets `ctx` back. -EROFS, -EACCES (`ask` refused), -EIO, -EINVAL, -EOPNOTSUPP, -ENXIO. May stop early after a fatal signal (0).
+        pub fn kapi_blk_discard(dev: u64, off: u64, len: u64, id: i64, ask: Option<KBlkDiscardAsk>, ctx: usize) -> i32;
         /// Commit the device's write cache: 0 or -EIO.
         pub fn kapi_blk_flush(dev: u64) -> i32;
 

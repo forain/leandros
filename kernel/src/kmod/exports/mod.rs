@@ -146,6 +146,11 @@ const _: kmod_fs::abi::FreeBytesFn = kapi_free_bytes;
 const _: kmod_fs::abi::BlkFenceOwnFn = kapi_blk_fence_own;
 const _: kmod_fs::abi::BlkFenceReleaseFn = kapi_blk_fence_release;
 const _: kmod_fs::abi::BlkWriteFn = kapi_blk_write;
+const _: kmod_fs::abi::BlkWriteFlagsFn = kapi_blk_write_flags;
+const _: kmod_fs::abi::BlkWriteBatchFn = kapi_blk_write_batch;
+const _: kmod_fs::abi::BlkCapsFn = kapi_blk_caps;
+const _: kmod_fs::abi::BlkDiscardInfoFn = kapi_blk_discard_info;
+const _: kmod_fs::abi::BlkDiscardFn = kapi_blk_discard;
 const _: kmod_fs::abi::BlkFlushFn = kapi_blk_flush;
 const _: kmod_fs::abi::NofailNewFn = kapi_nofail_new;
 const _: kmod_fs::abi::NofailFreeFn = kapi_nofail_free;
@@ -540,6 +545,11 @@ ksymtab! {
     sym!("kapi_blk_fence_own", kapi_blk_fence_own),
     sym!("kapi_blk_fence_release", kapi_blk_fence_release),
     sym!("kapi_blk_write", kapi_blk_write),
+    sym!("kapi_blk_write_flags", kapi_blk_write_flags),
+    sym!("kapi_blk_write_batch", kapi_blk_write_batch),
+    sym!("kapi_blk_caps", kapi_blk_caps),
+    sym!("kapi_blk_discard_info", kapi_blk_discard_info),
+    sym!("kapi_blk_discard", kapi_blk_discard),
     sym!("kapi_blk_flush", kapi_blk_flush),
     sym!("kapi_nofail_new", kapi_nofail_new),
     sym!("kapi_nofail_free", kapi_nofail_free),

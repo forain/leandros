@@ -1016,6 +1016,9 @@ pub struct Batch<'a> {
     accounted: crate::batch::Counts,
     t0: u64,
     done: bool,
+    /// The fence whose owner writes this batch (0: none).
+    skip: u64,
+    _own: Option<OwnerGuard>,
     _io: Option<IoGuard>,
 }
 
@@ -1029,7 +1032,7 @@ impl<'a> Batch<'a> {
         let mut core = crate::batch::Core::new(e.dev.clone(), limit_bytes);
         core.set_nomem(|| mm::failinj::fail(mm::failinj::BLK_BATCH));
         Some(Batch { idx: dev_idx, e, core, refused: 0,
-                     accounted: crate::batch::Counts::default(), t0: sched::monotonic_ns(), done: false, _io: io })
+                     accounted: crate::batch::Counts::default(), t0: sched::monotonic_ns(), done: false, skip: 0, _own: None, _io: io })
     }
     /// True when writes really overlap (else every `write` completes before it returns).
     pub fn is_queued(&self) -> bool { !self.core.is_serial() }
@@ -1037,12 +1040,16 @@ impl<'a> Batch<'a> {
     /// (read-only, out of range, bad length) and nothing was queued. A queued write that later
     /// fails shows up in `finish`.
     pub fn write(&mut self, blk: u64, buf: &'a [u8]) -> bool {
-        if buf.is_empty() || buf.len() % BLOCK != 0 || entry_ro(self.idx, &self.e)
-            || fence_hits(self.idx, blk.saturating_mul(BLOCK as u64), buf.len()) { self.refused += 1; return false; }
+        if buf.is_empty() || buf.len() % BLOCK != 0 || self.ro()
+            || fence_hits_except(self.idx, blk.saturating_mul(BLOCK as u64), buf.len(), self.skip) { self.refused += 1; return false; }
         match locate(&self.e, blk, buf.len()) {
             Some(lba) => { let ok = self.core.write(lba, buf).is_some(); self.account(); ok }
             None => { self.refused += 1; false }
         }
+    }
+    /// Does the entry refuse writes? A fence does not count for the owner of one: `write` asks for the others' fences.
+    fn ro(&self) -> bool {
+        if self.skip == 0 { entry_ro(self.idx, &self.e) } else { self.e.dev.read_only() || (self.e.parent.is_some() && policy_ro(self.idx)) }
     }
     fn account(&mut self) {
         let c = self.core.counts;
@@ -1355,13 +1362,7 @@ pub fn raw_write_flags(idx: usize, byte_off: u64, buf: &[u8], flags: u32, owner:
     // after the fence was removed.
     let (skip, _guard) = match owner {
         None => (0, None),
-        Some(o) => {
-            if o.id == 0 || o.idx != idx { return Err(RawWriteErr::BadOwner); }
-            let g = FENCED.lock();
-            let Some(f) = g.iter().find(|f| f.id == o.id && f.idx == idx) else { return Err(RawWriteErr::BadOwner) };
-            f.inflight.fetch_add(1, Ordering::Acquire);
-            (o.id, Some(OwnerGuard(f.inflight.clone())))
-        }
+        Some(o) => (o.id, Some(admit(idx, o)?)),
     };
     if fence_hits_except(idx, byte_off, buf.len(), skip) { return Err(RawWriteErr::Fenced); }
     let ss = e.ss as u64;
@@ -1377,6 +1378,42 @@ pub fn raw_write_flags(idx: usize, byte_off: u64, buf: &[u8], flags: u32, owner:
     });
     res.map_err(RawWriteErr::Io)
 }
+
+/// Count a write of the fence's owner in flight, until the guard is dropped. `BadOwner`: the fence is not up (any more).
+fn admit(idx: usize, o: &FenceOwner) -> Result<OwnerGuard, RawWriteErr> {
+    if o.id == 0 || o.idx != idx { return Err(RawWriteErr::BadOwner); }
+    let g = FENCED.lock();
+    let f = g.iter().find(|f| f.id == o.id && f.idx == idx).ok_or(RawWriteErr::BadOwner)?;
+    f.inflight.fetch_add(1, Ordering::Acquire);
+    Ok(OwnerGuard(f.inflight.clone()))
+}
+
+/// Writes of the fence's owner that may overlap in time, by [`Batch`]: `(block, data)`, whole blocks of 4096 bytes. All of them have
+/// ended when this returns, and a flush after it covers them. The error comes with the index of the first write that is not done;
+/// later ones may be.
+pub fn raw_write_batch<'a>(idx: usize, reqs: impl Iterator<Item = (u64, &'a [u8])>, owner: &FenceOwner) -> Result<(), (usize, RawWriteErr)> {
+    let own = admit(idx, owner).map_err(|e| (0, e))?;
+    let mut b = Batch::new(idx).ok_or((0, RawWriteErr::NoDevice))?;
+    (b.skip, b._own) = (owner.id, Some(own));
+    let mut refused = None;
+    for (i, (blk, data)) in reqs.enumerate() {
+        if !b.write(blk, data) {
+            // What it said no to, for the caller; an entry that changes meanwhile gives another reason, never success.
+            let e = if data.is_empty() || data.len() % BLOCK != 0 { RawWriteErr::Unaligned }
+                else if b.ro() { RawWriteErr::ReadOnly }
+                else if locate(&b.e, blk, data.len()).is_none() { RawWriteErr::OutOfRange }
+                else { RawWriteErr::Fenced };
+            refused = Some((i, e));
+            break;
+        }
+    }
+    // (every write before the refused one was accepted, so the indexes are those of `reqs`)
+    b.finish().map_err(|(first, _)| (first, RawWriteErr::Io(BlkErr::Io)))?;
+    refused.map_or(Ok(()), Err)
+}
+
+/// Do the writes of a [`Batch`] on entry `idx` really overlap?
+pub fn queues(idx: usize) -> bool { Batch::new(idx).is_some_and(|b| { let q = b.is_queued(); let _ = b.finish(); q }) }
 
 /// `[granularity, first whole unit, largest request]` of a discard on entry `idx`, in bytes; `None`: no discard. For
 /// a partition the first unit is counted from its own start.
@@ -1396,6 +1433,10 @@ pub fn discard_info(idx: usize) -> Option<[u64; 3]> {
 /// Stops after a fatal signal (`Ok`). `Io(Unsupported)`: the device has no discard.
 /// `allowed(byte offset, bytes)` is asked before every command, with no lock held: false is `Fenced`.
 pub fn raw_discard(idx: usize, byte_off: u64, len: u64, allowed: &dyn Fn(u64, u64) -> bool) -> Result<(), RawWriteErr> {
+    raw_discard_by(idx, byte_off, len, allowed, None)
+}
+/// The same by the owner of the fence on the entry.
+pub fn raw_discard_by(idx: usize, byte_off: u64, len: u64, allowed: &dyn Fn(u64, u64) -> bool, owner: Option<&FenceOwner>) -> Result<(), RawWriteErr> {
     if len == 0 { return Ok(()); }
     let e = get(idx).ok_or(RawWriteErr::NoDevice)?;
     let ss = e.ss as u64;
@@ -1415,7 +1456,8 @@ pub fn raw_discard(idx: usize, byte_off: u64, len: u64, allowed: &dyn Fn(u64, u6
         if e.start != start || at + n as u64 > e.start.saturating_add(e.nsectors) { return Err(RawWriteErr::OutOfRange); }
         if e.dev.read_only() || (e.parent.is_some() && policy_ro(idx)) { return Err(RawWriteErr::ReadOnly); }
         let bytes = n as usize * ss as usize;
-        if fence_hits(idx, (at - e.start) * ss, bytes) { return Err(RawWriteErr::Fenced); }
+        let _own = owner.map(|o| admit(idx, o)).transpose()?;
+        if fence_hits_except(idx, (at - e.start) * ss, bytes, owner.map_or(0, |o| o.id)) { return Err(RawWriteErr::Fenced); }
         let mut res = Ok(());
         IO_STATS.timed(st(idx), crate::iostats::Kind::Discard, bytes, || {
             res = e.dev.discard(at, n);

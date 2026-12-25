@@ -4785,6 +4785,45 @@ fn t_blkbatch() -> T {
     t.check(blkdev::write_blocks_flags(idx, 6001, &fu, drivers::blockdev::WRITE_PREFLUSH | drivers::blockdev::WRITE_FUA), "PREFLUSH|FUA lone write");
     { let mut b = blkdev::Batch::new(idx).unwrap(); b.write(6002, &e2); t.check(b.finish().is_ok(), "post-FUA batch"); }
     verify(&mut t, 6000, 3, 4, "flush/FUA pattern");
+    // 4b. the same as a file-system module has it: as the owner of the fence, which refuses everybody else.
+    {
+        use crate::kmod::exports as x;
+        use kmod_fs::abi::{KBlkDiscard, KBlkReq, KBC_DISCARD, KBC_QUEUES, KBW_FUA, KBW_PREFLUSH};
+        let dev = idx as u64;
+        let at = |b: u64| b * B as u64;
+        let id = x::kapi_blk_fence_own(dev);
+        t.check(id > 0, "kapi: fence");
+        let bufs: Vec<Vec<u8>> = (0..64u64).map(|i| fill(7000 + i, 6)).collect();
+        let mut reqs: Vec<KBlkReq> = bufs.iter().enumerate().map(|(i, b)| KBlkReq { off: at(7000 + i as u64), buf: b.as_ptr(), len: B }).collect();
+        let mut bad = usize::MAX;
+        t.check(x::kapi_blk_write_batch(dev, reqs.as_ptr(), reqs.len(), id, &mut bad) == 0 && bad == usize::MAX, "kapi: batch");
+        verify(&mut t, 7000, 64, 6, "kapi batch");
+        t.check(x::kapi_blk_write_batch(dev, reqs.as_ptr(), 1, id + 1, &mut bad) == -30 && bad == 0, "kapi: batch without the fence is EROFS");
+        t.check(!blkdev::write_blocks(idx, 7000, &a), "kapi: nobody else writes");
+        reqs[5].off = at(u64::MAX / 8192 / 512);
+        t.check(x::kapi_blk_write_batch(dev, reqs.as_ptr(), reqs.len(), id, &mut bad) == -22 && bad == 5, "kapi: a write off the device is named");
+        let one = fill(7100, 6);
+        t.check(x::kapi_blk_write_flags(dev, at(7100), one.as_ptr(), B, KBW_FUA | KBW_PREFLUSH, id) == 0, "kapi: PREFLUSH|FUA");
+        t.check(x::kapi_blk_write_flags(dev, at(7100), one.as_ptr(), B, 4, id) == -22, "kapi: unknown flag is EINVAL");
+        verify(&mut t, 7100, 1, 6, "kapi FUA");
+        let caps = x::kapi_blk_caps(dev);
+        t.check(caps & KBC_QUEUES != 0, "kapi: the device queues");
+        let mut d = KBlkDiscard::default();
+        let info = x::kapi_blk_discard_info(dev, &mut d);
+        t.check((info == 0) == (caps & KBC_DISCARD != 0), "kapi: discard is told the same way twice");
+        if info == 0 {
+            unsafe extern "C" fn no(_: usize, _: u64, _: u64) -> i32 { 0 }
+            t.check(d.unit != 0 && d.max >= d.unit, "kapi: discard units");
+            t.check(x::kapi_blk_discard(dev, at(7016), at(16), id, Some(no), 0) == -13, "kapi: discard refused by the module");
+            verify(&mut t, 7000, 64, 6, "kapi refused discard");
+            t.check(x::kapi_blk_discard(dev, at(7016), at(16), id + 1, None, 0) == -30, "kapi: discard without the fence is EROFS");
+            t.check(x::kapi_blk_discard(dev, at(7016), at(16), id, None, 0) == 0, "kapi: discard");
+            verify(&mut t, 7000, 16, 6, "kapi before the discard");
+            verify(&mut t, 7032, 32, 6, "kapi behind the discard");
+        } else { say!("blkbatch: no discard on this device"); }
+        t.check(x::kapi_blk_fence_release(id) == 0, "kapi: fence gone");
+        t.check(x::kapi_blk_write_batch(dev, reqs.as_ptr(), 1, id, core::ptr::null_mut()) == -30, "kapi: nor does the old owner write");
+    }
     // 5. speed: 16 MiB of 4 KiB writes, serial vs batch (info + not slower than 0.8x).
     let n = 4096u64;
     let big: Vec<Vec<u8>> = (0..n).map(|i| fill(20000 + i, 5)).collect();

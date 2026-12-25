@@ -64,6 +64,12 @@ kapi for file-system modules (`kernel/src/kmod/exports/fs.rs`):
 | `kapi_blk_raw_read(dev, off, buf, len)` | read a block device by registry index (sector aligned) |
 | `kapi_blk_info(dev, *KBlkInfo)` | sector size, bytes, read-only, removable |
 | `kapi_free_bytes()` | free physical memory |
+| `kapi_blk_fence_own(dev) -> id`, `kapi_blk_fence_release(id)` | the write fence of a type that writes; the calls below need its id |
+| `kapi_blk_write(dev, off, buf, len, id)`, `kapi_blk_flush(dev)` | write sectors, commit the device's cache |
+| `kapi_blk_write_flags(.., flags, id)` | the same with `KBW_FUA`, `KBW_PREFLUSH` |
+| `kapi_blk_write_batch(dev, *KBlkReq, n, id, *failed)` | writes of whole 4096-byte blocks that overlap in time, all ended on return |
+| `kapi_blk_caps(dev)` | `KBC_QUEUES`: a batch is worth it; `KBC_DISCARD` |
+| `kapi_blk_discard_info(dev, *KBlkDiscard)`, `kapi_blk_discard(dev, off, len, id, ask, ctx)` | discard; `ask` is called before every command |
 
 `RegKind::FSTYPE = 24` records the registration; `RegKind::BDEV = 25` is reserved for a block-device
 claim group (not used yet).
