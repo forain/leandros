@@ -435,6 +435,13 @@ name = "strtest"
 version = "0.1.0"
 
 [[package]]
+name = "syscalltest"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "sysvtest"
 version = "0.1.0"
 
@@ -447,6 +454,13 @@ name = "tput"
 version = "0.1.0"
 dependencies = [
  "leandros-libc",
+]
+
+[[package]]
+name = "udptest"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

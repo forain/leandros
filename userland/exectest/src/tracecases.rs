@@ -6,6 +6,7 @@
 //! Each case runs in a child of its own, starts as root and answers with the step that went wrong (0 = none).
 
 use super::*;
+use core::ptr::{null, null_mut};
 
 extern "C" {
     pub fn prctl(op: c_int, ...) -> c_int;
@@ -15,6 +16,7 @@ extern "C" {
     fn uname(b: *mut u8) -> c_int;
     pub fn munmap(a: *mut c_void, len: usize) -> c_int;
     pub fn mmap(a: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+    fn mprotect(a: *mut c_void, len: usize, prot: c_int) -> c_int;
 }
 
 const EPERM: i64 = -1;
@@ -320,18 +322,30 @@ pub unsafe fn ours() -> bool {
 }
 
 unsafe fn peeks() -> c_int {
-    let fd = open(b"/bin/exectest\0".as_ptr(), O_RDONLY);
+    let fd = open(b"/proc/self/exe\0".as_ptr(), O_RDONLY);
     let anon = mmap(core::ptr::null_mut(), 8192, 1, 0x22, -1, 0) as i64;
     let file = mmap(core::ptr::null_mut(), 8192, 1, 2, fd, 0) as i64;
     let none = mmap(core::ptr::null_mut(), 4096, 0, 0x22, -1, 0) as i64;
+    let hfile = mmap(core::ptr::null_mut(), 8192, 0, 2, fd, 0) as i64;
+    let hid = mmap(core::ptr::null_mut(), 8192, 3, 0x22, -1, 0) as i64;
+    let hshm = mmap(core::ptr::null_mut(), 4096, 3, 0x21, -1, 0) as i64;
+    let wonly = mmap(core::ptr::null_mut(), 4096, 3, 0x22, -1, 0) as i64;
+    *(hid as *mut u64) = 0x1122_3344_5566_7788;
+    *(hshm as *mut u64) = 0x99;
+    *(wonly as *mut u64) = 0x55;
+    let cut = mprotect(hid as *mut _, 8192, 0) == 0 && mprotect(hshm as *mut _, 4096, 0) == 0 && mprotect(wonly as *mut _, 4096, 2) == 0;
     let c = traced_child(user, ask_twice);
-    step!(1, c > 0 && fd >= 0);
+    step!(1, c > 0 && fd >= 0 && cut);
     let get = |a: i64| { let mut w = 1u64; (pt(PEEKDATA, c, a, &mut w as *mut u64 as i64), w) };
     step!(2, get(anon) == (0, 0) && get(anon + 4092) == (0, 0));
     step!(3, get(file).0 == 0 && get(file).1 as u32 == u32::from_le_bytes(*b"\x7fELF"));
     step!(4, get(core::ptr::addr_of!(WORDS) as i64 + 4096) == (0, 7));
-    // (Linux reads a page without access rights for a tracer.)
-    if ours() { step!(6, get(none).0 == EIO); }
+    // Pages without access rights: never touched, written before the rights went, of a file, of shared memory; a page that may
+    // only be written.
+    step!(6, get(none) == (0, 0));
+    step!(7, get(hid) == (0, 0x1122_3344_5566_7788) && get(hid + 4096) == (0, 0));
+    step!(8, get(hfile).0 == 0 && get(hfile).1 as u32 == u32::from_le_bytes(*b"\x7fELF"));
+    step!(9, get(hshm) == (0, 0x99) && get(wonly) == (0, 0x55));
     step!(5, get(8).0 == EIO && get(-4096).0 == EIO && get(i64::MIN).0 == EIO);
     0
 }
@@ -446,6 +460,74 @@ unsafe fn tracer_death() -> c_int {
     0
 }
 
+extern "C" fn sleeper(_: *mut c_void) -> *mut c_void { loop { unsafe { nap(); } } }
+unsafe fn two_threads() -> bool {
+    let mut t = 0usize;
+    pthread_create(&mut t, null(), sleeper, null_mut()) == 0
+}
+unsafe fn exits_in_two() -> ! {
+    if !two_threads() { _exit(1); }
+    _exit(5)
+}
+unsafe fn sleeps_in_two() -> ! {
+    if !two_threads() { _exit(1); }
+    loop { nap(); }
+}
+
+/// Each thread of a process that ends reports that, not only the one that ends it, and stays until its tracer lets it go.
+unsafe fn dying_threads() -> c_int {
+    let on = |p: pid_t| unsafe { pt(CONT, p, 0, 0) == 0 };
+    for (then, code, end) in [(exits_in_two as unsafe fn() -> !, 5 << 8, 5 << 8), (sleeps_in_two, SIGKILL, SIGKILL)] {
+        let c = traced_child(as_is, then);
+        step!(1, c > 0 && pt(SETOPTIONS, c, 0, O_CLONE | O_EXIT) == 0 && on(c) && status_of(c) == event(3));
+        let t = message(c);
+        step!(2, t > 0 && status_of(t) == stopped(SIGSTOP) && on(t) && on(c));
+        if end == SIGKILL { step!(3, kill(c, SIGKILL) == 0); }
+        step!(4, status_of(c) == event(6) && message(c) == code && on(c));
+        step!(5, status_of(t) == event(6) && message(t) == code);
+        for _ in 0..10 { nap(); }
+        let mut st = 0;
+        step!(6, waitpid(t, &mut st, WNOHANG | WALL) == 0 && waitpid(c, &mut st, WNOHANG) == 0);
+        step!(7, on(t) && status_of(t) == Some(end));
+        step!(8, status_of(c) == Some(end));
+    }
+    // The tracer of one thread takes the whole process with it.
+    let c = target(two_threads);
+    step!(9, c > 0);
+    let t = fork();
+    if t == 0 { _exit((pt(SEIZE, c, 0, O_EXITKILL) != 0) as c_int); }
+    step!(10, status_of(t) == exited(0) && status_of(c) == Some(SIGKILL));
+    0
+}
+
+/// The init of a pid namespace does not end before the last process there, which its tracer keeps for longer than 5 s.
+unsafe fn namespace_end() -> c_int {
+    let mut fds: [c_int; 2] = [0; 2];
+    step!(1, pipe(fds.as_mut_ptr()) == 0);
+    // CLONE_NEWPID | SIGCHLD.
+    let init = syscall(nr::CLONE, 0x2000_0011i64, 0i64, 0i64, 0i64, 0i64) as pid_t;
+    if init == 0 {
+        let mut b = 0u8;
+        read(fds[0], &mut b, 1);
+        fork();
+        loop { nap(); }
+    }
+    step!(2, init > 0 && pt(SEIZE, init, 0, O_FORK | O_EXIT) == 0 && write(fds[1], b"g".as_ptr(), 1) == 1);
+    step!(3, status_of(init) == event(1));
+    let c = message(init);
+    step!(4, c > 0 && status_of(c) == event(128) && pt(CONT, c, 0, 0) == 0);
+    step!(5, pt(DETACH, init, 0, 0) == 0 && kill(init, SIGKILL) == 0);
+    step!(6, status_of(c) == event(6) && message(c) == SIGKILL);
+    let mut st = 0;
+    for _ in 0..600 {
+        step!(7, waitpid(init, &mut st, WNOHANG) == 0);
+        nap();
+    }
+    step!(8, pt(CONT, c, 0, 0) == 0 && status_of(c) == Some(SIGKILL));
+    step!(9, status_of(init) == Some(SIGKILL));
+    0
+}
+
 pub unsafe fn case(name: &[u8], f: impl FnOnce() -> c_int) -> c_int {
     let c = fork();
     if c == 0 {
@@ -487,6 +569,8 @@ pub unsafe fn run_all(arg: *const u8) -> c_int {
     f += case(b"ptrace_events\0", || unsafe { events() });
     f += case(b"ptrace_kills\0", || unsafe { kills() });
     f += case(b"ptrace_tracer_death\0", || unsafe { tracer_death() });
+    f += case(b"ptrace_dying_threads\0", || unsafe { dying_threads() });
+    f += case(b"ptrace_namespace_end\0", || unsafe { namespace_end() });
     f += gdbcases::run_all();
     unlink(b"/tmp/.trace-suid\0".as_ptr());
     unlink(b"/tmp/.trace-xo\0".as_ptr());

@@ -2054,6 +2054,8 @@ pub enum VnodeKind {
     Seccomp { id: u32 },
     /// A Landlock ruleset (`sched::landlock`), one reference per fd copy.
     Landlock { id: u32 },
+    /// An io_uring, one reference per fd copy. The kernel's uring module owns it and is called through [`uring_hooks`].
+    IoUring { id: u32 },
 }
 
 // `VnodeKind` is embedded in `FdEntry`, one per open descriptor of every
@@ -2107,7 +2109,7 @@ fn no_access_mode(k: &VnodeKind) -> bool {
     matches!(k, VnodeKind::Pipe { .. } | VnodeKind::EventFd { .. } | VnodeKind::TimerFd { .. } | VnodeKind::SignalFd { .. }
         | VnodeKind::Inotify { .. } | VnodeKind::SockAlias { .. } | VnodeKind::EpollFd { .. } | VnodeKind::PidFd { .. }
         | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::NsFd { .. } | VnodeKind::FsCtx { .. }
-        | VnodeKind::Seccomp { .. } | VnodeKind::Landlock { .. } | VnodeKind::None)
+        | VnodeKind::Seccomp { .. } | VnodeKind::Landlock { .. } | VnodeKind::IoUring { .. } | VnodeKind::None)
 }
 
 /// May a call read (or, with `write`, change) the contents of what `kind` is through a descriptor with these flags? The one
@@ -2128,10 +2130,10 @@ impl FileRef {
     #[inline(always)]
     pub const fn none() -> FileRef { FileRef { e: None, held: false, desc: false, pin: None } }
     /// For the entry `e` of a table with (`multi`) or without other users, whose lock is held. The task must run on until
-    /// the reference is dropped: `must_finish_begin`.
+    /// the reference is dropped: `must_finish_alone_begin` (nobody waits for the reference).
     fn new(e: FdEntry, multi: bool) -> FileRef {
         if !multi || e.ofd == 0 || !is_file(&e.kind) { return FileRef { e: Some(e), held: false, desc: false, pin: None }; }
-        sched::ksync::must_finish_begin();
+        sched::ksync::must_finish_alone_begin();
         tmp_fdref_inc(&e.kind);
         if let VnodeKind::TmpFile { ofd, .. } = e.kind { tmpofd::get(ofd); }
         // The offset of these lives in the description (`desc_pos`); a watch finds the file through it.
@@ -2201,8 +2203,36 @@ impl FileRef {
         put_file(&e.kind);
         if self.desc { ofd::put(e.ofd); }
         if let Some(p) = self.pin.take() { ofd::pos_unpin(p); }
-        sched::ksync::must_finish_end();
+        sched::ksync::must_finish_alone_end();
     }
+}
+
+/// The reference of a [`FileRef`], for work that goes on after the call, in another thread. Dropping it may close the file, so
+/// that is for a thread that may sleep.
+pub struct KeptFile { e: FdEntry, desc: bool, pin: Option<&'static ofd::PosLock>, given: bool }
+impl FileRef {
+    /// None: this is no reference (`is_held`), and stays as it is.
+    pub fn keep(&mut self) -> Option<KeptFile> {
+        if !self.held { return None; }
+        let k = KeptFile { e: self.e.take()?, desc: self.desc, pin: self.pin.take(), given: false };
+        self.held = false;
+        sched::ksync::must_finish_alone_end();
+        Some(k)
+    }
+    /// The open file description, 0 without one.
+    pub fn description(&self) -> u32 { self.e.map_or(0, |e| e.ofd) }
+}
+impl KeptFile {
+    fn give(&mut self) -> FileRef {
+        self.given = true;
+        sched::ksync::must_finish_alone_begin();
+        FileRef { e: Some(self.e), held: true, desc: self.desc, pin: self.pin.take() }
+    }
+    /// For the call that does the work.
+    pub fn take(mut self) -> FileRef { self.give() }
+}
+impl Drop for KeptFile {
+    fn drop(&mut self) { if !self.given { drop(self.give()); } }
 }
 
 impl FileRef {
@@ -2312,6 +2342,15 @@ impl Drop for HeldFile {
 /// The open file behind `fd`, for a call that uses it more than once. A closed `fd`: [`FileRef::none`].
 #[inline]
 pub fn fd_ref(pid: u32, fd: usize) -> FileRef { tbl_ref(sched::tgid_of(pid), fd) }
+
+/// Kernel tests: the reference a call of a threaded program has on its file, here an empty one that no descriptor names.
+pub fn test_file_ref() -> Option<FileRef> {
+    let ofd = ofd::alloc();
+    if ofd == 0 { return None; }
+    let r = FileRef::new(FdEntry { kind: VnodeKind::RamFile { data: &[], pos: 0, is_dir: false }, flags: 0, in_use: true, ofd }, true);
+    ofd::put(ofd); // `r` has the description
+    Some(r)
+}
 
 /// [`fd_ref`] by the key of the descriptor table, as the message handlers have it.
 #[inline]
@@ -5660,6 +5699,7 @@ fn pipe_ref_inc(kind: &VnodeKind) {
         VnodeKind::Seccomp { id } => { sched::seccomp_notify::get(*id); }
         VnodeKind::Landlock { id } => { sched::landlock::get(*id); }
         VnodeKind::KvmObj { id } => kvm_obj_get(*id),
+        VnodeKind::IoUring { id } => uring_hold(*id, true),
         VnodeKind::Mq { slot } => { mqueue::ref_inc(*slot); }
         VnodeKind::TimerFd { slot } => TIMERFDS.lock().hold(*slot),
         // A dynamic-device open is shared by every duplicate of its fd, so the
@@ -5701,6 +5741,7 @@ fn pipe_ref_dec(kind: &VnodeKind) {
         VnodeKind::Seccomp { id } => sched::seccomp_notify::put(*id),
         VnodeKind::Landlock { id } => sched::landlock::put(*id),
         VnodeKind::KvmObj { id } => kvm_obj_put(*id),
+        VnodeKind::IoUring { id } => uring_hold(*id, false),
         VnodeKind::TimerFd { slot } => { TIMERFDS.lock().put(*slot); }
         VnodeKind::Mq { slot } => { mqueue::ref_dec(*slot, sched::current_pid()); }
         // Symmetric with pipe_ref_inc. This also closes a pre-existing leak:
@@ -15688,6 +15729,7 @@ fn handle_close(pid: u32, fd: usize, internal: bool) -> Message {
         VnodeKind::Seccomp { id } => sched::seccomp_notify::put(id),
         VnodeKind::Landlock { id } => sched::landlock::put(id),
         VnodeKind::KvmObj { id } => kvm_obj_put(id),
+        VnodeKind::IoUring { id } => uring_hold(id, false),
         VnodeKind::NsFd { id, .. } => sched::ns::put_raw(id),
         VnodeKind::EventFd { slot } => { EVENTFDS.lock().put(slot); }
         VnodeKind::TimerFd { slot } => { TIMERFDS.lock().put(slot); }
@@ -16359,6 +16401,7 @@ fn release_vnode(kind: VnodeKind, pid: u32, last_mount: bool) {
         VnodeKind::Seccomp { id } => sched::seccomp_notify::put(id),
         VnodeKind::Landlock { id } => sched::landlock::put(id),
         VnodeKind::KvmObj { id } => kvm_obj_put(id),
+        VnodeKind::IoUring { id } => uring_hold(id, false),
         VnodeKind::EventFd { slot } => { EVENTFDS.lock().put(slot); }
         VnodeKind::TimerFd { slot } => { TIMERFDS.lock().put(slot); }
         VnodeKind::DynamicDevice { port, dev_id, open_id } => {
@@ -16582,7 +16625,7 @@ fn lock_key(kind: &VnodeKind, ofd: u32) -> Option<LockKey> {
         | VnodeKind::DevFull | VnodeKind::DevMem { .. } | VnodeKind::DevWatchdog | VnodeKind::DevUrandom | VnodeKind::DevFb { .. } =>
             LockKey::Other(DEV, char_dev_rdev(kind)),
         VnodeKind::EventFd { .. } | VnodeKind::TimerFd { .. } | VnodeKind::SignalFd { .. } | VnodeKind::Inotify { .. } | VnodeKind::EpollFd { .. }
-        | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } | VnodeKind::Seccomp { .. } | VnodeKind::Landlock { .. } => LockKey::Other(ANON, 0),
+        | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } | VnodeKind::Seccomp { .. } | VnodeKind::Landlock { .. } | VnodeKind::IoUring { .. } => LockKey::Other(ANON, 0),
         // The start time too: a later process with the same number is another file.
         VnodeKind::PidFd { pid, start } => LockKey::Other(ANON, 1 << 63 | start ^ (pid as u64) << 40),
         // Nobody can open a socket a second time: its description is as good as its inode.
@@ -18292,6 +18335,28 @@ pub fn seccomp_of_fd(pid: u32, fd: usize) -> Option<alloc::sync::Arc<sched::secc
     with_tbl(pid, |t| match t.fds.get(fd)?.kind { VnodeKind::Seccomp { id } => sched::seccomp_notify::get(id), _ => None }).flatten()
 }
 
+/// One more (true) or one fewer descriptor of a ring; what poll says of it and its event count.
+type UringHooks = (fn(u32, bool), fn(u32) -> (u32, u64));
+static URING_HOOKS: spin::Once<UringHooks> = spin::Once::new();
+pub fn uring_hooks(hold: fn(u32, bool), poll: fn(u32) -> (u32, u64)) { URING_HOOKS.call_once(|| (hold, poll)); }
+fn uring_hold(id: u32, more: bool) { if let Some(h) = URING_HOOKS.get() { (h.0)(id, more); } }
+
+/// The ring behind `fd`. Some(None): something else. None: closed.
+pub fn uring_of_fd(pid: u32, fd: usize) -> Option<Option<u32>> {
+    if fd >= FD_NUMBER_CEIL { return None; }
+    with_tbl(sched::tgid_of(pid), |t| t.fds.get(fd).filter(|e| e.in_use).map(|e| match e.kind { VnodeKind::IoUring { id } => Some(id), _ => None })).flatten()
+}
+
+/// Install a descriptor of a ring, close-on-exec as on Linux (the caller's reference moves to it; on failure it stays).
+pub fn install_uring(pid: u32, id: u32) -> isize {
+    let pid = sched::tgid_of(pid);
+    let mut tbls = TblSlot::new();
+    let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
+    let fd = match tbl.alloc_fd() { Some(f) => f, None => return tbl.no_fd as isize };
+    tbl.fds.set(fd, FdEntry { kind: VnodeKind::IoUring { id }, flags: O_CLOEXEC | O_RDWR, in_use: true, ofd: ofd::alloc() });
+    fd as isize
+}
+
 /// Install a descriptor of a Landlock ruleset, close-on-exec as on Linux (the caller's reference moves to it; on failure it stays).
 pub fn install_landlock(pid: u32, id: u32) -> isize {
     let pid = sched::tgid_of(pid);
@@ -19468,6 +19533,7 @@ fn poll_vnode_key(kind: &VnodeKind) -> Option<u64> {
         VnodeKind::SignalFd { .. } => Some(sched::signal_wake_key(sched::current_tgid())),
         VnodeKind::Inotify { inst } => Some(inotify::key(*inst)),
         VnodeKind::Seccomp { id } => Some(sched::seccomp_notify::key(*id)),
+        VnodeKind::IoUring { id } => Some(sched::poll_key(sched::poll_class::URING, *id)),
         _ => None,
     }
 }
@@ -19615,6 +19681,10 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32, events: u32) -> (u32, u64, u64, Opti
         VnodeKind::Seccomp { id } => {
             let (ev, seq) = sched::seccomp_notify::poll(*id);
             (ev, seq, sched::poll_key_bit(sched::seccomp_notify::key(*id)))
+        }
+        VnodeKind::IoUring { id } => {
+            let (ev, seq) = URING_HOOKS.get().map_or((0, 0), |h| (h.1)(*id));
+            (ev, seq, sched::poll_key_bit(sched::poll_key(sched::poll_class::URING, *id)))
         }
         VnodeKind::NsFd { .. } | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } | VnodeKind::Landlock { .. } => (0, 0, sched::poll_tag(sched::poll_class::PIDFD, 0)),
         VnodeKind::Inotify { inst } => {
@@ -23670,7 +23740,7 @@ fn handle_fstat_inner(kind: VnodeKind, ofd_id: u32, stat_ptr: usize, dev_out: &m
         // eventfd/timerfd/signalfd/inotify are anon-inode files and report S_IFREG.
         VnodeKind::EventFd { .. } | VnodeKind::TimerFd { .. } | VnodeKind::Mq { .. }
         | VnodeKind::SignalFd { .. } | VnodeKind::Inotify { .. }
-        | VnodeKind::PidFd { .. } | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } | VnodeKind::Seccomp { .. } | VnodeKind::Landlock { .. } => (S_IFREG | 0o600, 0, 0),
+        | VnodeKind::PidFd { .. } | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } | VnodeKind::Seccomp { .. } | VnodeKind::Landlock { .. } | VnodeKind::IoUring { .. } => (S_IFREG | 0o600, 0, 0),
         // An open_tree(OPEN_TREE_CLONE) descriptor (kind 4) is the cloned
         // mount's root: Linux reports the type of that root, and crun decides
         // between creating a directory or a file mount point from it.
@@ -24208,6 +24278,7 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
             VnodeKind::FsCtx { .. } => FdInfo::Static(b"anon_inode:[fscontext]"),
             VnodeKind::Seccomp { .. } => FdInfo::Static(b"anon_inode:seccomp notify"),
             VnodeKind::Landlock { .. } => FdInfo::Static(b"anon_inode:[landlock-ruleset]"),
+            VnodeKind::IoUring { .. } => FdInfo::Static(b"anon_inode:[io_uring]"),
             VnodeKind::KvmObj { id } => FdInfo::Static(match id >> 28 { 1 => b"anon_inode:kvm-vm", 2 => b"anon_inode:kvm-vcpu", _ => b"anon_inode:kvm-device" }),
             VnodeKind::NsFd { .. } => FdInfo::Static(b"anon_inode:[nsfs]"),
             VnodeKind::DevUrandom => FdInfo::Static(b"/dev/urandom"),

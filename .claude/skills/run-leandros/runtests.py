@@ -103,6 +103,8 @@ Options:
                              stackoverflow host:stackoverflowtest.py alone (ktest=stackoverflow: deliberate overflow must print the guard report; opt-in)
                              ktestwq  host:workqueuetest.py and, on x86_64, host:msrcalltest.py (ktest=workqueue, ktest=msrcall, a boot each; by hand)
                              epollracerep twenty times /bin/epolltest race in one boot (by hand)
+                             epolloncerep twenty times /bin/epolltest once in one boot (by hand)
+                             sockacceptrep ten times /bin/sockrace -c accept in one boot (by hand)
                              corerep  five times /bin/proctest core in one boot (by hand)
                              kmodkapi host:kmodkapitest.py alone (kernel ktest=kmodkapi module-API self test)
                              instsetup host:instsetuptest.py alone (installer-setup-test.sh on nvme: --user/--timezone/--keymap/--lock-root install, opt-in, slow)
@@ -740,7 +742,7 @@ REGRESS2 = [
 # both moves to regress (FULL_OWN, FULL_GUEST or FULL_HOST).
 NIGHT_FIRST = [
                 *[alone(x) for x in (
-                    "aio", "cpuidlepoll", "cpuidleteo", "el2boot", "farun", "forkrestart", "fuseoom", "keysel", "memfdmemfs", "memfsall", "memlimits", "oomfail",
+                    "aio", "uring", "cpuidlepoll", "cpuidleteo", "el2boot", "farun", "forkrestart", "fuseoom", "keysel", "memfdmemfs", "memfsall", "memlimits", "oomfail",
                     "oomfloor", "oomtables", "smbus", "tasktabinj", "tmplazy", "uvc")],
                 "/bin/cgtest cpu", "/bin/exectest ptrace off", "/bin/i801test", "/bin/inotifytest force", "/bin/mmapfixrace brk",
                 "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug",
@@ -842,6 +844,7 @@ SUITES = {
            "host:ttyhanguptest.py"],
     "syscall": ["/bin/syscalltest"],
     "aio": ["/bin/abitest aio"],  # Linux AIO; boots with aio=1
+    "uring": ["/bin/abitest uring"],  # io_uring; boots with io_uring=1
     "abi": ["/bin/abitest"],  # calls with an option number: the answer for one this kernel does not have
     "membarrier": ["/bin/membartest"],  # membarrier(2): query, registration, store-buffer test
     "waitreap": ["/bin/sigchldtest", "/bin/waittest", "/bin/jobtest", "/bin/pthreadtest churn 500"],
@@ -1549,6 +1552,9 @@ SUITES = {
     "ktestrep": ["host:ksynctest.py", "host:pinmemtest.py", "host:kvalowtest.py", "host:blkbatchtest.py"] * 8,
     # An epoll wait that loses a wakeup now and then, twenty times in one boot; also with --cmdline 'sched.killunwind=1 lockdep=1'. By hand.
     "epollracerep": ["/bin/epolltest race"] * 20,
+    # One event that two threads report, and the number of a blocked accept, many times in one boot. By hand.
+    "epolloncerep": ["/bin/epolltest once"] * 20,
+    "sockacceptrep": ["/bin/sockrace -c accept"] * 10,
     # The core files of proctest five times; also with --cmdline 'sched.killunwind=1'. By hand.
     "corerep": ["/bin/proctest core"] * 5,
     # A process of several threads that kills itself, thousands of times under load. By hand.
@@ -2974,6 +2980,8 @@ BY_HAND = {
     "smpwakerep": "ten times /bin/smpwaketest, which is in regress; for a machine that is late now and then",
     "corerep": "five times /bin/proctest core, which is in regress; also with sched.killunwind=1",
     "selfkillrep": "many rounds of two modes of /bin/killmt proclife, which is in regress",
+    "epolloncerep": "twenty times two cases of /bin/epolltest, which is in regress; for an event that two threads report now and then",
+    "sockacceptrep": "ten times one part of /bin/sockrace, which is in regress",
     "epollracerep": "twenty times /bin/epolltest race, which is in regress; for a wakeup that is lost now and then",
     "ktestwq": "two boots for the kernel's work queues and the cross-CPU MSR call; run it after a change to one of them",
     "oomkfailkill": "a search for sites without an error path, not a gate",
@@ -3152,6 +3160,7 @@ def main(argv, _claimed=False):
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "smbus" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["i2c.stub=1"]))
     if "aio" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["aio=1"]))
+    if "uring" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["io_uring=1"]))
     if "memlimits" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["mm.shmmax_mb=64", "net.maxmem_mb=64"]))
     if "memcg" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["memcg=1"]))
     if "oomkfailkill" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1", "kalloc.kill=1", "kfail.noknown=1"]))

@@ -450,7 +450,7 @@ impl XState {
             Some(Route::Pat) => { if !msr::validate_pat(val) { return Err(()); } self.vmcb().save.g_pat = val; }
             Some(Route::ApicBase) => self.apic_base = val,
             Some(Route::Tsc) => time::tsc_write(vm, self, val, host),
-            Some(Route::TscAdjust) => time::tsc_adjust_write(self, val, host),
+            Some(Route::TscAdjust) => time::tsc_adjust_write(vm, self, val, host),
             Some(Route::PvClock) => time::pv_msr_write(self, idx, val),
             Some(Route::Vmcb) => {
                 let canon = |v: u64| ((v << 16) as i64 >> 16) as u64 == v;

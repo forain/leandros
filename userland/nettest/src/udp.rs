@@ -83,6 +83,49 @@ pub fn connect_unspec() {
     verdict("connect_unspec", run());
 }
 
+/// An IPv6 datagram socket connects to a sockaddr_in, sees the peer as ::ffff:a.b.c.d, and exchanges datagrams with it. Not
+/// with IPV6_V6ONLY, bound to an IPv6 address, or as a TCP socket. As measured on Linux 7.3.
+pub fn v6_connect_v4() {
+    use libc::{AF_INET6, EAFNOSUPPORT, EINVAL, IPPROTO_IPV6, IPV6_V6ONLY, SOCK_DGRAM, SOCK_STREAM};
+    fn name(s: &Sock, f: unsafe extern "C" fn(i32, *mut libc::sockaddr, *mut u32) -> i32) -> Option<(std::net::Ipv6Addr, u16)> {
+        let mut a: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+        let mut l = 28;
+        (unsafe { f(s.fd(), (&mut a as *mut libc::sockaddr_in6).cast(), &mut l) } == 0 && l == 28 && a.sin6_family as i32 == AF_INET6)
+            .then(|| (a.sin6_addr.s6_addr.into(), u16::from_be(a.sin6_port)))
+    }
+    fn run() -> Result<(), String> {
+        let new = |ty| Sock::new(AF_INET6, ty, 0).map_err(|e| format!("socket: {}", strerror(e)));
+        let srv = Sock::udp().map_err(strerror)?;
+        if srv.bind(&sin4("127.0.0.1", 0)) != 0 { return Err(format!("bind: {}", last())); }
+        let to = sin4("127.0.0.1", srv.local_port());
+        let mapped = "::ffff:127.0.0.1".parse().unwrap();
+        let s = new(SOCK_DGRAM)?;
+        if s.connect(&to) != 0 { return Err(format!("connect: {}", last())); }
+        let (peer, local) = (name(&s, libc::getpeername), name(&s, libc::getsockname));
+        if peer != Some((mapped, srv.local_port())) { return Err(format!("getpeername: {peer:?}")); }
+        let Some((addr, port)) = local.filter(|l| l.0 == mapped && l.1 != 0) else { return Err(format!("getsockname: {local:?}")) };
+        let mut b = [0u8; 8];
+        if s.send(b"there", 0) != 5 || srv.poll(libc::POLLIN, 3000).0 != 1 || srv.recv(&mut b, 0) != 5 { return Err(format!("sent to {addr}: {}", last())); }
+        if srv.sendto(b"back", &sin4("127.0.0.1", port)) != 4 || s.poll(libc::POLLIN, 3000).0 != 1 || s.recv(&mut b, 0) != 4 { return Err(format!("no answer: {}", last())); }
+        let refused = |what: &str, s: &Sock, len: u32, want: i32| match unsafe { libc::connect(s.fd(), (&to as *const libc::sockaddr_in).cast(), len) } {
+            -1 if errno() == want => Ok(()),
+            n => Err(format!("{what}: {n} ({}), want {}", last(), strerror(want))),
+        };
+        refused("8 bytes of address", &new(SOCK_DGRAM)?, 8, EINVAL)?;
+        refused("TCP", &new(SOCK_STREAM)?, 16, EINVAL)?;
+        let only = new(SOCK_DGRAM)?;
+        if only.seti(IPPROTO_IPV6, IPV6_V6ONLY, 1) != 0 { return Err(format!("IPV6_V6ONLY: {}", last())); }
+        refused("IPV6_V6ONLY", &only, 16, EAFNOSUPPORT)?;
+        let bound = new(SOCK_DGRAM)?;
+        let mut a: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+        a.sin6_family = AF_INET6 as _;
+        a.sin6_addr.s6_addr[15] = 1;
+        if unsafe { libc::bind(bound.fd(), (&a as *const libc::sockaddr_in6).cast(), 28) } != 0 { return Err(format!("bind to ::1: {}", last())); }
+        refused("bound to ::1", &bound, 16, EAFNOSUPPORT)
+    }
+    verdict("udp6_connect_v4", run());
+}
+
 /// A UDP server on INADDR_ANY with datagrams waiting on two interfaces: a burst over loopback that fits Linux's default
 /// receive buffer arrives whole, the datagram from the network gets its turn inside it, and recv() returns what MSG_PEEK showed.
 pub fn any_two_links(dns: &str, name: &str) {

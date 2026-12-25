@@ -125,12 +125,23 @@ pub fn unshare_pid() -> isize {
 }
 
 /// Called when process `tgid` is exiting (first thing in `reparent_children`).
-/// If it is a namespace init, further forks into that namespace fail ENOMEM.
+/// If it is a namespace init, further forks into that namespace fail ENOMEM and all processes there are killed. Nobody waits yet:
+/// the init still has its files, its tracees and its threads, and one of the others may wait for those ([`wait_empty`]).
 pub fn on_process_exit(tgid: u32) {
     let n = pidns_of(tgid);
     if n != 0 && ns::pid_init(n) == tgid {
         ns::set_pid_dead(n);
-        zap(n, tgid);
+        zap(n, tgid, false);
+    }
+}
+
+/// The last thread of process `tgid` is about to turn into a Zombie. The init of a namespace waits here until nobody else is left
+/// in it, however long that takes.
+pub(crate) fn wait_empty(tgid: u32) {
+    let n = pidns_of(tgid);
+    if n != 0 && ns::pid_init(n) == tgid {
+        ns::set_pid_dead(n);
+        zap(n, tgid, true);
     }
 }
 
@@ -266,8 +277,8 @@ pub fn subreaper_for(dead: u32, default: u32) -> u32 {
 }
 
 /// Init `tgid` of namespace `n` is dying: SIGKILL every other process in `n`
-/// and its descendants, then wait (bounded) until they are all zombies.
-pub fn zap(n: NsId, tgid: u32) {
+/// and its descendants, then, with `wait`, stay until they are all zombies.
+fn zap(n: NsId, tgid: u32, wait: bool) {
     let zaptest = ZAPTEST.load(core::sync::atomic::Ordering::Relaxed);
     // (tid, tgid) of every live task in the subtree: leaderless groups (main
     // thread exited, other threads running) have no live leader to find.
@@ -293,7 +304,13 @@ pub fn zap(n: NsId, tgid: u32) {
         k
     };
     // Asked again in the hold in which the signal is posted: the numbers were collected in another one.
-    let inside = |rq: &crate::runqueue::RunQueue, id: u32| if rq.find_pid(id).map_or(true, |t| is_ancestor_or_eq(n, t.pidns.id())) { 0 } else { -3 };
+    // A process that ends already is left alone, or its tracer would lose the stops at the end of its threads; one that still
+    // writes its core file is not.
+    let inside = |rq: &crate::runqueue::RunQueue, id: u32| {
+        let go = rq.find_pid(id).map_or(true, |t| is_ancestor_or_eq(n, t.pidns.id())
+            && (!rq.group_dying(t.tgid) || rq.find_pid(t.tgid).map_or(false, |l| l.core_by != 0)));
+        if go { 0 } else { -3 }
+    };
     let kill = |v: &[(u32, u32)]| {
         let mut last = 0u32;
         for &(tid, tg) in v.iter() {
@@ -311,20 +328,28 @@ pub fn zap(n: NsId, tgid: u32) {
     };
     let mut k = collect(victims);
     // Test hook (`pidns.zaptest=1`, off by default): a pid-ns child cannot
-    // survive SIGKILL, so skip the kill and use a 300 ms deadline; the
+    // survive SIGKILL, so skip the kill and give up after 300 ms; the
     // survivors then force the timeout path.
     if !zaptest { kill(&victims[..k]); }
-    let deadline = crate::monotonic_ns().saturating_add(if zaptest { 300_000_000 } else { 5_000_000_000 });
+    if !wait { return; }
+    let start = crate::monotonic_ns();
     loop {
         k = collect(victims);
         if k == 0 { return; }
-        if crate::monotonic_ns() > deadline {
+        let waited = crate::monotonic_ns().saturating_sub(start);
+        if zaptest && waited > 300_000_000 {
             warn_timeout(n, tgid, &victims[..k]);
             return;
         }
+        // No end to it, as on Linux: a tracer may look at one of them for hours.
+        if waited > 5_000_000_000 { warn_timeout(n, tgid, &victims[..k]); }
         if !zaptest { kill(&victims[..k]); }
-        crate::irq_window();
-        crate::yield_now("pidns_zap");
+        if waited < 20_000_000 {
+            crate::irq_window();
+            crate::yield_now("pidns_zap");
+        } else {
+            crate::kthread::sleep_ns(if waited < 1_000_000_000 { 1_000_000 } else { 20_000_000 });
+        }
     }
 }
 
@@ -336,7 +361,7 @@ pub fn set_zaptest() { ZAPTEST.store(true, core::sync::atomic::Ordering::Relaxed
 const ZAP_WARN_INTERVAL_NS: u64 = 10_000_000_000;
 static ZAP_WARN_LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// `zap` gave up with `victims` still alive: say so on the kernel log (rate
+/// `zap` waits for long with `victims` still alive (or gave up, `zaptest`): say so on the kernel log (rate
 /// limited to one line per 10 s) with the namespace id, the survivor count and
 /// the first few pids.
 fn warn_timeout(n: NsId, tgid: u32, victims: &[(u32, u32)]) {

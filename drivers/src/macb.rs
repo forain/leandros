@@ -597,6 +597,10 @@ fn driver_thread(mut m: Mmio, want: u8, mut mode: PhyMode, pinned: bool, polled:
             said_nolink = true;
         }
         tx_check(&mut m);
+        // Frames for every address (a MACVLAN link). Only this thread writes NCFGR.
+        let caf = if RX_ALL.load(Ordering::Relaxed) { hw::NCFGR_CAF } else { 0 };
+        let v = m.r32(hw::NCFGR);
+        if v & hw::NCFGR_CAF != caf { m.w32(hw::NCFGR, v & !hw::NCFGR_CAF | caf); }
         // TX doorbell retry: frames posted while the controller was halting.
         // A queue that stays idle on the same descriptor with frames posted
         // (TSR.TGO clear, TBQP not moving, TSTART rung every poll) is out of
@@ -985,6 +989,9 @@ fn tx_check(m: &mut Mmio) {
     }
 }
 
+/// Frames for every address are wanted; the link thread programs it within a second.
+static RX_ALL: AtomicBool = AtomicBool::new(false);
+
 /// The generic netif table of the GEM (registered by `netdev::init` once [`present`]).
 pub static MACB_OPS: crate::netdev::NetifOps = crate::netdev::NetifOps {
     driver: |_| "macb",
@@ -997,4 +1004,5 @@ pub static MACB_OPS: crate::netdev::NetifOps = crate::netdev::NetifOps {
     link: |_| link(),
     link_gen: |_| link_generation(),
     info: |_, out| info_lines(out),
+    rx_all: |_, on| { RX_ALL.store(on, Ordering::Relaxed); true },
 };

@@ -87,6 +87,7 @@ mod netdev {
         pub link: fn(u8) -> (bool, u32, bool),
         pub link_gen: fn(u8) -> u32,
         pub info: fn(u8, &mut alloc::string::String),
+        pub rx_all: fn(u8, bool) -> bool,
     }
 }
 
@@ -179,6 +180,7 @@ extern "C" fn info(_: usize, buf: *mut u8, cap: usize) -> usize {
     (macb::MACB_OPS.info)(0, &mut s);
     copy_out(&s, buf, cap)
 }
+extern "C" fn rx_all(_: usize, on: bool) -> bool { (macb::MACB_OPS.rx_all)(0, on) }
 extern "C" fn driver_name(_: usize, buf: *mut u8, cap: usize) -> usize { copy_out("macb", buf, cap) }
 
 static OPS: kmod_kapi::netdev::KNetifOps = kmod_kapi::netdev::KNetifOps {
@@ -195,7 +197,10 @@ fn init() -> i32 {
     macb::init(kmod_kapi::cmdline());
     if !macb::present() { return -19; }
     match kmod_kapi::netdev::register(kmod_kapi::netdev::Kind::Wired, "eth", &OPS, 0) {
-        Ok(id) => kmod_rt::kinfo!("registered netif {}", id),
+        Ok(id) => {
+            kmod_kapi::netdev::set_rx_all(id, rx_all);
+            kmod_rt::kinfo!("registered netif {}", id);
+        }
         Err(e) => { kmod_rt::kerr!("netdev_register failed: {}", e); return e; }
     }
     0

@@ -81,6 +81,7 @@
  *   core_dump_waits      the file has every thread, whatever each waits in
  *   core_dump_exits      a thread that ends at the same moment, 20 times
  *   core_dump_kill       a SIGKILL while the file is written ends the process
+ *   core_dump_seccomp    the file says why seccomp ended the program
  *   core_pattern         %p, %s, %e and %% in the name            [root]
  *   sched_policy         policy, priority and reset-on-fork are kept, inherited
  *                        and reported; sched_setattr / sched_getattr  [root]
@@ -2024,6 +2025,63 @@ static void core_dump_kill(void) {
     if (*why) fail(n, "%s", why); else pass(n);
 }
 
+static void core_no_op(int s) { (void)s; }
+
+/* A filter ends the program: the file has the reason, not that of the SIGSYS the program took before. */
+static void core_dump_seccomp(void) {
+    const char *n = "core_dump_seccomp";
+    char dir[] = "/tmp/corecXXXXXX", path[64], why[160] = "";
+    /* What the filter answers, and what is done with SIGSYS. KILL_THREAD in the only thread. */
+    static const struct { uint32_t act; int block; } how[] = {
+        { 0x30000 /* TRAP */, 0 }, { 0x30000, 1 }, { 0 /* KILL_THREAD */, 0 }, { 0x80000000u /* KILL_PROCESS */, 0 } };
+    if (!core_place(n, dir, path, sizeof path)) return;
+    for (int i = 0; i < 4 && !*why; i++) {
+        fflush(stdout);
+        pid_t p = fork();
+        if (p == 0) {
+            struct rlimit r;
+            if (chdir(dir) || getrlimit(RLIMIT_CORE, &r)) _exit(90);
+            r.rlim_cur = RLIM_INFINITY;
+            if (setrlimit(RLIMIT_CORE, &r)) _exit(91);
+            prctl(PR_SET_DUMPABLE, 1);
+            signal(SIGSYS, core_no_op);
+            raise(SIGSYS);
+            signal(SIGSYS, SIG_DFL);
+            sigset_t m;
+            sigemptyset(&m);
+            sigaddset(&m, SIGSYS);
+            if (how[i].block) sigprocmask(SIG_BLOCK, &m, NULL);
+            /* Load the number; getppid: `act` with 77; anything else is allowed. */
+            struct { uint16_t code; uint8_t jt, jf; uint32_t k; } f[] = {
+                { 0x20, 0, 0, 0 }, { 0x15, 0, 1, SYS_getppid }, { 0x06, 0, 0, how[i].act | 77 }, { 0x06, 0, 0, 0x7fff0000 } };
+            struct { uint16_t len; void *f; } g = { 4, f };
+            if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, 2, &g, 0, 0)) _exit(92);
+            syscall(SYS_getppid);
+            _exit(93);
+        }
+        int st = p < 0 ? -1 : core_reap(p, 60000), fd = open(path, O_RDONLY), seen = 0;
+        static char notes[1 << 16];
+        Elf64_Ehdr e;
+        Elf64_Phdr h;
+        siginfo_t si;
+        if (st == -1 || !WIFSIGNALED(st) || WTERMSIG(st) != SIGSYS || !WCOREDUMP(st)) snprintf(why, sizeof why, "case %d: status %#x", i, st);
+        else if (fd < 0 || pread(fd, &e, sizeof e, 0) != sizeof e || pread(fd, &h, sizeof h, e.e_phoff) != sizeof h || h.p_type != PT_NOTE
+                 || h.p_filesz > sizeof notes || pread(fd, notes, h.p_filesz, h.p_offset) != (ssize_t)h.p_filesz) snprintf(why, sizeof why, "case %d: no core file", i);
+        else for (size_t o = 0; o + 12 <= h.p_filesz;) {
+            Elf64_Nhdr *x = (void *)(notes + o);
+            size_t d = o + 12 + ((x->n_namesz + 3) & ~3u);
+            if (x->n_type == 0x53494749 && d + sizeof si <= sizeof notes) { memcpy(&si, notes + d, sizeof si); seen = 1; }
+            o = d + ((x->n_descsz + 3) & ~3u);
+        }
+        if (!*why && (!seen || si.si_signo != SIGSYS || si.si_code != 1 /* SYS_SECCOMP */ || si.si_errno != 77 || si.si_syscall != SYS_getppid || !si.si_call_addr))
+            snprintf(why, sizeof why, "case %d: found %d signal %d code %d errno %d call %d", i, seen, si.si_signo, si.si_code, si.si_errno, si.si_syscall);
+        if (fd >= 0) close(fd);
+        unlink(path);
+    }
+    rmdir(dir);
+    if (*why) fail(n, "%s", why); else pass(n);
+}
+
 static void core_pattern(void) {
     const char *n = "core_pattern", *f = "/proc/sys/kernel/core_pattern";
     if (geteuid() != 0) { skip(n, "needs root"); return; }
@@ -2049,6 +2107,7 @@ static void core_files(void) {
     core_dump_threads("core_dump_waits", 0, 5, 6, 6);
     core_dump_threads("core_dump_exits", 1, 20, 3, 4);
     core_dump_kill();
+    core_dump_seccomp();
     core_pattern();
 }
 

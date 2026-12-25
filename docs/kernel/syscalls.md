@@ -138,12 +138,32 @@ Kernel keyrings and `statmount`/`listmount` answer `ENOSYS` without a log line, 
 
 ### Linux AIO (`aio=1`)
 
-`io_setup`, `io_submit`, `io_getevents`, `io_pgetevents`, `io_cancel` and `io_destroy` exist with the boot option `aio=1`; without it they answer `ENOSYS` and programs use threads. An operation runs inside `io_submit`, in the caller, as on Linux for all but `O_DIRECT` files: it has the credentials, limits and address space of that call, exit and `execve` have nothing to cancel, and `io_cancel` answers `EINVAL`. So a program gains no parallel I/O yet. Files and block devices only; no `IOCB_CMD_POLL`. The ring lies in the process at the address that is the context's id and has Linux's layout, so libaio and QEMU read events from it without a call; the kernel believes nothing in it but the head. `/proc/sys/fs/aio-max-nr` limits all contexts together (one user: half of it), `/proc/sys/fs/aio-nr` is what is taken. A ring that the program unmaps, moves or maps over loses its events (`EINVAL`, as on Linux), and `io_destroy` leaves alone what is mapped there instead.
+`io_setup`, `io_submit`, `io_getevents`, `io_pgetevents`, `io_cancel` and `io_destroy` exist with the boot option `aio=1`; without it they answer `ENOSYS` and programs use threads. A read or write of a regular file opened with `O_DIRECT` is done by a worker thread of the process, so several run at once; everything else runs inside `io_submit`, in the caller, as on Linux. `io_cancel` answers `EINVAL`. Files and block devices only; no `IOCB_CMD_POLL`. The ring lies in the process at the address that is the context's id and has Linux's layout, so libaio and QEMU read events from it without a call; the kernel believes nothing in it but the head. `/proc/sys/fs/aio-max-nr` limits all contexts together (one user: half of it), `/proc/sys/fs/aio-nr` is what is taken. A ring that the program unmaps, moves or maps over loses its events (`EINVAL`, as on Linux), and `io_destroy` leaves alone what is mapped there instead.
+
+### Worker threads
+
+I/O that goes on after the call that asked for it is done by threads of the process itself, named `iou-wrk` ([kernel/src/iowork.rs](../../kernel/src/iowork.rs)). They never run user code, block every signal but `SIGKILL` and `SIGSTOP`, count as threads in `/proc` and against `RLIMIT_NPROC`, and act with the credentials of the thread that asked. A process has up to four per CPU (32 at most), and one more that watches descriptors; one without work for 5 s ends. A process that ends takes them along: `exit_group`, a kill and `execve` stop them where they wait; `exit_group` and `execve` first wait for the writes that `io_submit` has accepted, as on Linux, but a kill (Linux waits there too) loses those that no thread has begun. io_uring requests not begun are given up, as on Linux. After the `exit` of its last own thread they finish what is queued. The child of a `vfork` gets none: there its transfers run in the call. What is queued or waits for a descriptor takes at most 64 MiB of kernel memory, one user half of it: beyond that a transfer of a file runs in the call, and a request that would have to wait for a descriptor ends with `ENOMEM`.
+
+### io_uring (`io_uring=1`)
+
+`io_uring_setup`, `io_uring_enter` and `io_uring_register` exist with the boot option `io_uring=1`; without it they answer `ENOSYS`.
+
+| | There is |
+|---|---|
+| Operations | `NOP`, `READ`, `WRITE`, `READV`, `WRITEV`, `FSYNC` (with `DATASYNC`; always the whole file), `POLL_ADD` (once), `POLL_REMOVE`, `ASYNC_CANCEL` (by `user_data`) |
+| Setup flags | `CQSIZE`, `CLAMP` |
+| Request flags | `ASYNC` (without effect) |
+| Enter flags | `GETEVENTS`, `EXT_ARG`; `SQ_WAKEUP` and `SQ_WAIT` have no effect |
+| Register | `EVENTFD`, `UNREGISTER_EVENTFD`, `PROBE` |
+
+Anything else is `EINVAL`: no links, registered files or buffers, timeouts, socket operations, multishot or `SQPOLL`. Transfers of files at an offset and `FSYNC` are done by the workers. A pipe, socket or the like is tried in the call, and if it would block, again when it is ready; terminals and devices answer `EOPNOTSUPP`, and so do several buffers on a datagram socket. All rings together have 64 MiB, one user half of it (`ENOMEM`).
+
+Different from Linux: a request that waits for a descriptor is cancelled (`ECANCELED`) when that descriptor is closed, a write that waited and then finds no reader gets `EPIPE` without `SIGPIPE`, and `io_uring_enter` answers `EBUSY` while as many requests run or have completions without room as the completion queue has entries.
 
 ## Limitations and open work
 
 - The vDSO answers the clock calls without a system call where the counter allows it ([time.md](time.md)); on AArch64 a one-page `rt_sigreturn` trampoline is mapped at `0x7fff_ff00_0000` instead (musl installs handlers without `SA_RESTORER`).
-- Not implemented: `kexec_load`, kernel keyrings, `statmount`/`listmount`, io_uring, parallel Linux AIO, process accounting and swap. Open work is on the [project board](https://github.com/users/forain/projects/1).
+- Not implemented: `kexec_load`, kernel keyrings, `statmount`/`listmount`, process accounting and swap. Open work is on the [project board](https://github.com/users/forain/projects/1).
 
 ## Code and tests
 
@@ -151,6 +171,7 @@ Kernel keyrings and `statmount`/`listmount` answer `ENOSYS` without a log line, 
 |---|---|
 | Dispatcher, numbering, private calls, resolver, `mmap`, `execve` | [kernel/src/syscall.rs](../../kernel/src/syscall.rs) |
 | Linux AIO | [kernel/src/aio.rs](../../kernel/src/aio.rs), test `abitest aio` |
+| io_uring, worker threads | [kernel/src/uring.rs](../../kernel/src/uring.rs), [kernel/src/iowork.rs](../../kernel/src/iowork.rs), test `abitest uring` |
 | Entry stubs | [arch/x86_64/src/syscall.rs](../../arch/x86_64/src/syscall.rs), [arch/aarch64/src/exception_asm.s](../../arch/aarch64/src/exception_asm.s) |
 | Userspace wrappers for private calls | [userland/libc](../../userland/libc) |
 

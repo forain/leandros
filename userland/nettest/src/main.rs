@@ -31,6 +31,7 @@
 //!                           listener it ends the listening
 //!   udp_any_two_links       a server on every interface gets a loopback burst whole and the network's datagram in turn
 //!   icmp_sockopt            SO_TYPE/SO_PROTOCOL of a ping socket are SOCK_DGRAM/IPPROTO_ICMP
+//!   icmp_bind_dgram/raw     bind() on ping and raw sockets: the source address, the identifier, and what is heard; with IPv6
 //!   icmp_connect_dgram/raw  connect() on ping and raw sockets: send without an address, both names, AF_UNSPEC,
 //!                           a raw socket hears its peer only
 //!   tcp_nodelay             TCP_NODELAY reads back what was set (int, optlen 4) before and after connect, an accepted
@@ -50,6 +51,7 @@
 //!   empty_read              read() of 0 bytes takes no datagram and does not wait, recv() of 0 bytes takes one
 //!   pktinfo_index           IP_PKTINFO names lo and tun links of a new network namespace by their numbers there
 //!   new_netns_empty         a new network namespace has no link of one that just ended with something still to send
+//!   unix_names              getsockname, getpeername and accept name both ends of an AF_UNIX connection, also without the listener
 //!   unix_bind_twice         two binds of one AF_UNIX socket at once: one wins, the other is EINVAL and leaves no node
 //!   tun_close_and_move      a tun link closed while it moves to another network namespace is in neither afterwards
 //!   listener_end_and_device a listener that leaves its link while another thread ends it is on no link afterwards
@@ -130,10 +132,12 @@ fn main() {
     if want("tcp_shutdown") { tcp::shutdown(); }
     if want("tcp_kill_closes") { tcp::kill_closes(); }
     if want("lo_slash8") { tcp::lo_slash8(); }
+    if want("udp6_connect_v4") { udp::v6_connect_v4(); }
     if want("udp_any_two_links") { udp::any_two_links(dns, name); }
     if want("raw_close_delivers") { icmp::raw_close_delivers(); }
     if want("icmp_sockopt") { icmp::sockopt(); }
     if want("icmp_connect") { icmp::connected(); }
+    if want("icmp_bind") { icmp::bound(); }
     if want("tcp_nodelay") { tcp::nodelay(); }
     if want("tcp_nodelay_latency") { tcp::nodelay_latency(dns, ifn); }
     if want("tcp_keepalive") { tcp::keepalive(); }
@@ -143,6 +147,7 @@ fn main() {
     if want("empty_read") { small::empty_read(); }
     if want("pktinfo_index") { small::pktinfo_index(); }
     if want("new_netns_empty") { small::new_netns_empty(); }
+    if want("unix_names") { opts::unix_names(); }
     if want("unix_bind_twice") { races::unix_bind_twice(); }
     if want("tun_close_and_move") { races::tun_close_and_move(); }
     if want("listener_end_and_device") { races::listener_end_and_device(); }

@@ -185,8 +185,29 @@ fn macvlan_out(sid: Sid, low: Sid, mode: u32, f: Vec<u8>) {
     if !stays { low_out(low, f); }
 }
 
-/// Does NIC `n` hand over frames for other addresses than its own? The drivers of real ones have no switch for that yet.
-fn takes_all(n: &drivers::netdev::Netif) -> bool { n.driver() == "virtio-net" }
+/// The NICs that were asked for the frames of every address, one bit for each.
+static RX_ALL: AtomicU32 = AtomicU32::new(0);
+
+/// Make NIC `n` hand over frames for other addresses than its own. A real one only does with the boot option `net.rxall=1`,
+/// until that is tested on the hardware. The caller holds `VIFS`, as `rx_all_sync` does.
+fn takes_all(n: &drivers::netdev::Netif) -> bool {
+    if n.driver() != "virtio-net" && drivers::nvidia_probe::cmdline_opt("net.rxall") != Some(1) { return false; }
+    if !n.rx_all(true) { return false; }
+    RX_ALL.fetch_or(1 << n.id, Ordering::Relaxed);
+    true
+}
+
+/// The network thread: a NIC without a MACVLAN link takes its own frames only again.
+pub(crate) fn rx_all_sync() {
+    if RX_ALL.load(Ordering::Relaxed) == 0 { return; }
+    let v = VIFS.lock();
+    for id in 0..drivers::netdev::MAX_NETIF as u8 {
+        let low = crate::iface::sid_of(id);
+        if RX_ALL.load(Ordering::Relaxed) & 1 << id == 0 || v.iter().flatten().any(|x| matches!(x.kind, VifKind::Macvlan(_)) && x.peer == low) { continue; }
+        RX_ALL.fetch_and(!(1 << id), Ordering::Relaxed);
+        if let Some(n) = drivers::netdev::get(id as usize) { n.rx_all(false); }
+    }
+}
 
 // ── hooks ────────────────────────────────────────────────────────────────────
 
@@ -1011,10 +1032,14 @@ fn rtnl_addr6(ns: u16, op: RtOp) -> Option<i32> {
 
 /// Rebuild the stack's gateway routes from the namespace's route list.
 fn sync_routes(sid: Sid, routes: &[vifsel::Route]) {
+    if sid < FIRST_DYN { return; } // a NIC: its configuration sets them
     if let Some(s) = stack_for(sid).as_mut() {
         s.interface.routes_mut().update(|t| {
             t.clear();
-            for r in routes.iter().filter(|r| r.oif == sid) {
+            // Those of the main table first; one that is in two tables counts once (`vifsel::clash`: they have one gateway).
+            let main = |r: &&vifsel::Route| r.table == crate::rules::TABLE_MAIN;
+            let on = || routes.iter().filter(|r| r.oif == sid);
+            for r in on().filter(main).chain(on().filter(|r| !main(r) && !on().any(|q| main(&q) && (q.dst, q.prefix, q.gw) == (r.dst, r.prefix, r.gw)))) {
                 let Some(g) = r.gw else { continue };
                 let _ = t.push(smoltcp::iface::Route {
                     cidr: IpCidr::new(IpAddress::v4(r.dst[0], r.dst[1], r.dst[2], r.dst[3]), r.prefix),
@@ -1147,43 +1172,64 @@ pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
             sync_addrs(sid, &addrs);
             0
         }
-        RtOp::AddRoute { dst, prefix, gw, oif, metric, excl: _, replace } => {
+        RtOp::NewRule { rule, prio, excl } => {
+            crate::vif::claim(ns);
+            crate::vif::with_rules(ns, |v| crate::rules::add(v, rule, prio, excl))
+        }
+        RtOp::DelRule(s) => {
+            crate::vif::claim(ns);
+            crate::vif::with_rules(ns, |v| crate::rules::del(v, &s))
+        }
+        RtOp::AddRoute { dst, prefix, gw, oif, metric, table, excl: _, replace } => {
+            // A route of another table over a NIC. Its stack knows the gateway of the NIC's own configuration only.
+            let nic = nic_by_index(ns, oif).filter(|_| table != crate::rules::TABLE_MAIN);
+            if let Some(s) = nic {
+                let Some(c) = crate::iface::rt(s - 1).cfg else { return 100 }; // ENETDOWN
+                if gw.map_or_else(|| prefix < c.prefix || !c.on_link(dst), |g| c.gateway != Some(g)) { return 95; }
+                crate::vif::claim(ns);
+            }
             let (sid, routes);
             {
                 let mut nss = NETNS.lock();
                 let v = VIFS.lock();
+                if nic.is_some() { nss.entry(ns).or_insert_with(|| NetNsState::new(ns)); }
                 let Some(st) = nss.get_mut(&ns) else { return 3 }; // no tap here: ESRCH-like
                 let on_link = |s: Sid, g: [u8; 4]| v[s as usize].as_ref()
                     .map_or(false, |x| x.addrs.iter().any(|&(a, p)| net_of(a, p) == net_of(g, p)));
-                let sd = if oif != 0 {
+                let sd = if let Some(s) = nic { s } else if oif != 0 {
                     match sid_of_index(st, &v, oif) { Some(s) => s, None => return 19 }
                 } else if let Some(g) = gw {
                     match st.sids.iter().copied().find(|&s| Some(s) != st.lo && on_link(s, g)) { Some(s) => s, None => return 101 }
                 } else { return 22 };
-                if let Some(g) = gw { if !on_link(sd, g) { return 101; } }
+                if let Some(g) = gw { if nic.is_none() && !on_link(sd, g) { return 101; } }
                 sid = sd;
-                let same = |r: &vifsel::Route| r.dst == dst && r.prefix == prefix && r.metric == metric;
+                let new = vifsel::Route { dst, prefix, gw, oif: sid, metric, table };
+                let direct = |r: &vifsel::Route| r.gw.is_none() && v[r.oif as usize].as_ref()
+                    .is_some_and(|x| x.addrs.iter().any(|&(a, p)| p <= r.prefix && crate::rules::covers(a, p, r.dst)));
+                if nic.is_none() && vifsel::clash(&st.routes, &new, direct) { return 95; }
+                let same = |r: &vifsel::Route| r.table == table && r.dst == dst && r.prefix == prefix && r.metric == metric;
                 if st.routes.iter().any(same) {
                     if !replace { return 17; }
                     st.routes.retain(|r| !same(r));
                 }
                 if st.routes.len() >= 64 { return 105; }
-                st.routes.push(vifsel::Route { dst, prefix, gw, oif: sid, metric });
+                st.routes.push(new);
                 routes = st.routes.clone();
             }
             sync_routes(sid, &routes);
             drivers::netdev::kick();
             0
         }
-        RtOp::DelRoute { dst, prefix, gw, oif, metric } => {
+        RtOp::DelRoute { dst, prefix, gw, oif, metric, table } => {
+            let nic = nic_by_index(ns, oif).filter(|_| table != crate::rules::TABLE_MAIN);
             let (sid, routes);
             {
                 let mut nss = NETNS.lock();
                 let v = VIFS.lock();
                 let Some(st) = nss.get_mut(&ns) else { return 3 };
-                let want_oif = if oif != 0 { sid_of_index(st, &v, oif) } else { None };
+                let want_oif = if nic.is_some() { nic } else if oif != 0 { sid_of_index(st, &v, oif) } else { None };
                 if oif != 0 && want_oif.is_none() { return 19; }
-                let pos = st.routes.iter().position(|r| r.dst == dst && r.prefix == prefix
+                let pos = st.routes.iter().position(|r| r.table == table && r.dst == dst && r.prefix == prefix
                     && gw.map_or(true, |g| r.gw == Some(g)) && want_oif.map_or(true, |o| r.oif == o)
                     && metric.map_or(true, |m| r.metric == m));
                 let Some(i) = pos else { return 3 }; // ESRCH
@@ -1196,9 +1242,16 @@ pub(crate) fn rtnl_apply(ns: u16, op: RtOp) -> i32 {
     }
 }
 
+/// The NIC with interface index `index`; only netns 0 has any.
+fn nic_by_index(ns: u16, index: u32) -> Option<Sid> {
+    let sid = index.checked_sub(1).filter(|&s| ns == 0 && s >= 1 && s < FIRST_DYN as u32)? as Sid;
+    drivers::netdev::get(sid as usize - 1).map(|_| sid)
+}
+
 /// The routes `ns` exports from its tun/tap interfaces: connected routes of
 /// up ones plus the explicit routes.
 pub(crate) fn routes(ns: u16) -> Vec<rtnetlink::RouteEnt> {
+    let nics = if ns == 0 { crate::iface::nics_usable() } else { 0 };
     let nss = NETNS.lock();
     let v = VIFS.lock();
     let mut out = Vec::new();
@@ -1208,13 +1261,17 @@ pub(crate) fn routes(ns: u16) -> Vec<rtnetlink::RouteEnt> {
         if !is_tun_kind(x.kind) || !x.admin_up { continue; }
         for &(a, p) in x.addrs.iter() {
             let n = net_of(a, p).to_be_bytes();
-            out.push(rtnetlink::RouteEnt { dst: n, prefix: p, gw: None, oif: x.ifindex, prefsrc: Some(a) });
+            out.push(rtnetlink::RouteEnt { dst: n, prefix: p, gw: None, oif: x.ifindex, prefsrc: Some(a), table: crate::rules::TABLE_MAIN });
         }
     }
     for r in st.routes.iter() {
+        if r.oif < FIRST_DYN {
+            if nics >> r.oif & 1 != 0 { out.push(rtnetlink::RouteEnt { dst: r.dst, prefix: r.prefix, gw: r.gw, oif: r.oif as u32 + 1, prefsrc: None, table: r.table }); }
+            continue;
+        }
         let Some(x) = v[r.oif as usize].as_ref() else { continue };
         if !x.admin_up { continue; }
-        out.push(rtnetlink::RouteEnt { dst: r.dst, prefix: r.prefix, gw: r.gw, oif: x.ifindex, prefsrc: None });
+        out.push(rtnetlink::RouteEnt { dst: r.dst, prefix: r.prefix, gw: r.gw, oif: x.ifindex, prefsrc: None, table: r.table });
     }
     out
 }

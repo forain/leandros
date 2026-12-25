@@ -3,10 +3,12 @@
 //! NETLINK_SOCK_DIAG, which lists sockets for `ss`. What there is to list
 //! comes from the caller, so the host tests run this file as it is.
 //!
-//! The only generic family is the controller itself; a family is added by an
-//! entry in [`FAMILIES`] and an arm in [`generic`]. As on Linux, a tool that
-//! asks for one that is not there gets ENOENT and takes its other way
-//! (`ethtool` the ioctl).
+//! The generic families are the controller, `ethtool` (kind, speed and state
+//! of a link) and, when the caller has Wi-Fi to show, `nl80211` (interfaces,
+//! the access point in use and those seen). Both are for reading only and send
+//! no events. A family is added by an entry in [`FAMILIES`] and an arm in
+//! [`generic`]. As on Linux, a tool that asks for one that is not there gets
+//! ENOENT.
 //!
 //! Socket diagnosis: TCP, UDP, raw ICMP and AF_UNIX sockets of the namespace
 //! the netlink socket belongs to, as a dump or one by its addresses (AF_UNIX:
@@ -29,6 +31,7 @@ const NESTED: u16 = 0x8000;
 
 const ENOENT: i32 = 2;
 const EBUSY: i32 = 16;
+const ENODEV: i32 = 19;
 const EINVAL: i32 = 22;
 const EOPNOTSUPP: i32 = 95;
 const ESTALE: i32 = 116;
@@ -74,6 +77,15 @@ impl Reply {
         self.put(&(4 + b.len() as u16).to_ne_bytes());
         self.put(&ty.to_ne_bytes());
         self.put(b);
+        self.pad();
+    }
+    /// A name with the zero byte behind it.
+    fn attr_z(&mut self, ty: u16, b: &[u8]) {
+        let b = &b[..b.len().min(15)];
+        self.put(&(5 + b.len() as u16).to_ne_bytes());
+        self.put(&ty.to_ne_bytes());
+        self.put(b);
+        self.put(&[0]);
         self.pad();
     }
     /// An attribute that holds others, up to the `close` with its place.
@@ -169,10 +181,146 @@ struct Family {
 }
 
 /// Names end with a zero byte.
-static FAMILIES: [Family; 1] = [
+static FAMILIES: [Family; 3] = [
     Family { id: GENL_ID_CTRL, name: b"nlctrl\0", version: 2, hdrsize: 0, maxattr: 10,
              ops: &[(CTRL_CMD_GETFAMILY as u32, 0xe)], groups: &[(b"notify\0", 16)] },
+    // LINKINFO, LINKMODES, LINKSTATE. DEBUG and WOL are EOPNOTSUPP, but listed: without them `ethtool` does not ask at all.
+    Family { id: ETHTOOL_ID, name: b"ethtool\0", version: 1, hdrsize: 0, maxattr: 0,
+             ops: &[(2, 0xe), (4, 0xe), (6, 0xe), (7, 0xe), (9, 0xe)], groups: &[(b"monitor\0", 17)] },
+    // GET_INTERFACE, GET_STATION, GET_SCAN.
+    Family { id: NL80211_ID, name: b"nl80211\0", version: 1, hdrsize: 0, maxattr: 0x99, ops: &[(5, 0xe), (17, 0xe), (32, 0xe)], groups: &[] },
 ];
+const ETHTOOL_ID: u16 = 20;
+const NL80211_ID: u16 = 21;
+
+/// A link for `ethtool`. Speed in Mbit/s, 0 unknown.
+pub struct EthLink { pub index: u32, pub name: Vec<u8>, pub up: bool, pub speed: u32, pub full: bool }
+/// A Wi-Fi interface; `bssid` is None while it is not connected.
+pub struct WifiLink { pub index: u32, pub name: Vec<u8>, pub mac: [u8; 6], pub bssid: Option<[u8; 6]>, pub ssid: Vec<u8>, pub freq: u32, pub dbm: i16, pub kbps: u32 }
+/// An access point that interface `index` has seen.
+pub struct BssRow { pub index: u32, pub bssid: [u8; 6], pub ssid: Vec<u8>, pub freq: u32, pub dbm: i16 }
+
+/// Where the links come from; None without memory for the list.
+pub trait Links {
+    fn eth(&self) -> Option<Vec<EthLink>>;
+    /// There is an `nl80211` family.
+    fn has_wifi(&self) -> bool;
+    fn wifi(&self) -> Option<Vec<WifiLink>>;
+    fn seen(&self) -> Option<Vec<BssRow>>;
+}
+
+fn eth_msg(r: &mut Reply, l: &EthLink, cmd: u8, flags: u16, seq: u32) -> Res<()> {
+    let at = r.begin(ETHTOOL_ID, flags, seq)?;
+    r.put(&[cmd, 1, 0, 0]);
+    let head = r.open(1);
+    r.attr(1, &l.index.to_ne_bytes());
+    r.attr_z(2, &l.name);
+    r.close(head);
+    match cmd {
+        // Port "other", no PHY address, crossover unknown, internal transceiver.
+        2 => for (t, v) in [(2, 0xff), (3, 0), (4, 0), (5, 0), (6, 0)] { r.attr(t, &[v]); },
+        4 => {
+            r.attr(2, &[0]);
+            // Which modes the card can do is not known: an empty list.
+            let modes = r.open(3);
+            r.attr(2, &0u32.to_ne_bytes());
+            let bits = r.open(3);
+            r.close(bits);
+            r.close(modes);
+            let known = l.up && l.speed != 0;
+            r.attr(5, &if known { l.speed } else { u32::MAX }.to_ne_bytes());
+            r.attr(6, &[if known { l.full as u8 } else { 0xff }]);
+        }
+        _ => r.attr(2, &[l.up as u8]),
+    }
+    r.end(at);
+    Ok(())
+}
+
+fn ethtool(r: &mut Reply, msg: &[u8], dump: bool, from: &dyn Links) -> Res<Option<i32>> {
+    let (cmd, seq) = (msg[16], rd32(msg, 8));
+    if !matches!(cmd, 2 | 4 | 6) { return Ok(Some(EOPNOTSUPP)); }
+    let head = find(&msg[20..], 1).unwrap_or(&[]);
+    let index = find(head, 1).filter(|b| b.len() >= 4).map(|b| rd32(b, 0));
+    let name = find(head, 2).map(|n| &n[..n.iter().position(|&c| c == 0).unwrap_or(n.len())]);
+    if !dump && index.is_none() && name.is_none() { return Ok(Some(EINVAL)); }
+    let links = from.eth().ok_or(NoMem)?;
+    if dump {
+        for l in &links { eth_msg(r, l, cmd, NLM_F_MULTI, seq)?; }
+        return Ok(None);
+    }
+    match links.iter().find(|l| index.is_none_or(|i| i == l.index) && name.is_none_or(|n| n == l.name)) {
+        Some(l) => eth_msg(r, l, cmd, 0, seq).map(|_| None),
+        None => Ok(Some(ENODEV)),
+    }
+}
+
+fn nl80211(r: &mut Reply, msg: &[u8], dump: bool, from: &dyn Links) -> Res<Option<i32>> {
+    let (cmd, seq) = (msg[16], rd32(msg, 8));
+    if !matches!(cmd, 5 | 17 | 32) { return Ok(Some(EOPNOTSUPP)); }
+    let index = find(&msg[20..], 3).filter(|b| b.len() >= 4).map(|b| rd32(b, 0));
+    if index.is_none() && !(dump && cmd == 5) { return Ok(Some(EINVAL)); }
+    // The access points are a list; so is the one station, unless it is asked for by its address.
+    if !dump && cmd == 32 { return Ok(Some(EOPNOTSUPP)); }
+    let links = from.wifi().ok_or(NoMem)?;
+    let mine = |i: u32| index.is_none_or(|x| x == i);
+    if index.is_some() && !links.iter().any(|l| mine(l.index)) { return Ok(Some(ENODEV)); }
+    let flags = if dump { NLM_F_MULTI } else { 0 };
+    let mut told = false;
+    if cmd == 32 {
+        for b in from.seen().ok_or(NoMem)?.iter().filter(|b| mine(b.index)) {
+            let at = r.begin(NL80211_ID, flags, seq)?;
+            r.put(&[34, 1, 0, 0]);
+            r.attr(3, &b.index.to_ne_bytes());
+            let bss = r.open(47);
+            r.attr(1, &b.bssid);
+            r.attr(2, &b.freq.to_ne_bytes());
+            // The only information element kept is the name.
+            let n = b.ssid.len().min(32);
+            let mut ie = [0u8; 34];
+            ie[1] = n as u8;
+            ie[2..2 + n].copy_from_slice(&b.ssid[..n]);
+            r.attr(6, &ie[..2 + n]);
+            r.attr(7, &(b.dbm as i32 * 100).to_ne_bytes());
+            if links.iter().any(|l| l.index == b.index && l.bssid == Some(b.bssid)) { r.attr(9, &1u32.to_ne_bytes()); }
+            r.close(bss);
+            r.end(at);
+        }
+        return Ok(None);
+    }
+    let sta = find(&msg[20..], 6);
+    for l in links.iter().filter(|l| mine(l.index)) {
+        if cmd == 17 && (l.bssid.is_none() || !dump && sta != l.bssid.as_ref().map(|b| &b[..])) { continue; }
+        told = true;
+        let at = r.begin(NL80211_ID, flags, seq)?;
+        r.put(&[if cmd == 5 { 7 } else { 19 }, 1, 0, 0]);
+        r.attr(3, &l.index.to_ne_bytes());
+        if cmd == 5 {
+            r.attr_z(4, &l.name);
+            // One radio for each interface, numbered like it; a station.
+            r.attr(1, &l.index.to_ne_bytes());
+            r.attr(5, &2u32.to_ne_bytes());
+            r.attr(0x99, &((l.index as u64) << 32 | 1).to_ne_bytes());
+            r.attr(6, &l.mac);
+            if l.bssid.is_some() {
+                r.attr(0x34, &l.ssid[..l.ssid.len().min(32)]);
+                r.attr(0x26, &l.freq.to_ne_bytes());
+            }
+        } else {
+            r.attr(6, &l.bssid.unwrap_or([0; 6]));
+            let info = r.open(21);
+            if l.dbm != 0 { r.attr(7, &[l.dbm as i8 as u8]); }
+            if l.kbps != 0 {
+                let rate = r.open(8);
+                r.attr(5, &(l.kbps / 100).to_ne_bytes());
+                r.close(rate);
+            }
+            r.close(info);
+        }
+        r.end(at);
+    }
+    Ok(if told || dump { None } else { Some(ENOENT) })
+}
 
 fn family_msg(r: &mut Reply, f: &Family, flags: u16, seq: u32) -> Res<()> {
     let at = r.begin(GENL_ID_CTRL, flags, seq)?;
@@ -201,22 +349,29 @@ fn family_msg(r: &mut Reply, f: &Family, flags: u16, seq: u32) -> Res<()> {
 }
 
 /// Requests on a NETLINK_GENERIC socket with port `pid`: the reply datagrams.
-pub fn generic(data: &[u8], pid: u32) -> Res<Vec<Vec<u8>>> {
+pub fn generic(data: &[u8], pid: u32, from: &dyn Links) -> Res<Vec<Vec<u8>>> {
+    let wifi = from.has_wifi();
+    let there = move || FAMILIES.iter().filter(move |f| f.id != NL80211_ID || wifi);
     answer(data, pid, |r, msg, dump| {
-        if !FAMILIES.iter().any(|f| f.id == rd16(msg, 4)) { return Ok(Some(ENOENT)); }
+        if !there().any(|f| f.id == rd16(msg, 4)) { return Ok(Some(ENOENT)); }
         if msg.len() < 20 { return Ok(Some(EINVAL)); }
+        match rd16(msg, 4) {
+            ETHTOOL_ID => return ethtool(r, msg, dump, from),
+            NL80211_ID => return nl80211(r, msg, dump, from),
+            _ => {}
+        }
         if msg[16] != CTRL_CMD_GETFAMILY { return Ok(Some(EOPNOTSUPP)); }
         let seq = rd32(msg, 8);
         if dump {
-            for f in &FAMILIES { family_msg(r, f, NLM_F_MULTI, seq)?; }
+            for f in there() { family_msg(r, f, NLM_F_MULTI, seq)?; }
             return Ok(None);
         }
         let hit = if let Some(id) = find(&msg[20..], CTRL_ATTR_FAMILY_ID) {
             if id.len() < 2 { return Ok(Some(EINVAL)); }
-            FAMILIES.iter().find(|f| f.id == rd16(id, 0))
+            there().find(|f| f.id == rd16(id, 0))
         } else if let Some(name) = find(&msg[20..], CTRL_ATTR_FAMILY_NAME) {
             let n = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-            FAMILIES.iter().find(|f| f.name[..f.name.len() - 1] == name[..n])
+            there().find(|f| f.name[..f.name.len() - 1] == name[..n])
         } else { return Ok(Some(EINVAL)) };
         match hit { Some(f) => family_msg(r, f, 0, seq).map(|_| None), None => Ok(Some(ENOENT)) }
     })
@@ -235,25 +390,29 @@ const LISTEN: u8 = 10;
 pub enum Proto { Tcp, Udp, Raw }
 
 /// An IPv4 or IPv6 socket. IPv4 addresses are mapped into IPv6 ones; `st` is Linux's TCP_* number.
-#[derive(Clone, Copy)]
 pub struct InetRow {
     pub local: ([u8; 16], u16), pub remote: ([u8; 16], u16), pub st: u8,
     pub txq: usize, pub rxq: usize, pub uid: u32, pub inode: u32,
+    /// `struct tcp_info`, when it was asked for.
+    pub info: Option<Vec<u8>>,
 }
 
-/// An AF_UNIX socket. `ty`: SOCK_*; `name`: what it is bound to, a path or a zero byte and an abstract name.
-pub struct UnixRow { pub ty: u8, pub st: u8, pub inode: u32, pub uid: u32, pub name: Vec<u8> }
+/// An AF_UNIX socket. `ty`: SOCK_*; `name`: what it is bound to, a path or a zero byte and an abstract name;
+/// `peer`: the inode of the other end, 0 when there is none in this namespace.
+pub struct UnixRow { pub ty: u8, pub st: u8, pub inode: u32, pub uid: u32, pub name: Vec<u8>, pub peer: u32 }
 
 /// Where the sockets come from; None without memory for the list, or when the asking process is killed.
 pub trait Sockets {
-    fn inet(&self, proto: Proto, v6: bool) -> Option<Vec<InetRow>>;
+    /// `info`: with the details of the TCP connections.
+    fn inet(&self, proto: Proto, v6: bool, info: bool) -> Option<Vec<InetRow>>;
     fn unix(&self) -> Option<Vec<UnixRow>>;
     /// The asking process is killed: no use to go on.
     fn stop(&self) -> bool { false }
 }
 
-/// The sockets for the requests of one send: each list is made once, when it is first asked for.
-struct Lists<'a> { from: &'a dyn Sockets, inet: [[Option<Vec<InetRow>>; 2]; 3], unix: Option<Vec<UnixRow>>, looks: usize }
+/// The sockets for the requests of one send: each list is made once, when it is first asked for (that of the TCP sockets
+/// once more when the details are first asked for).
+struct Lists<'a> { from: &'a dyn Sockets, inet: [[Option<Vec<InetRow>>; 2]; 3], info: [bool; 2], unix: Option<Vec<UnixRow>>, looks: usize }
 
 impl Lists<'_> {
     /// One more request; false when there were enough.
@@ -262,9 +421,11 @@ impl Lists<'_> {
         self.looks += 1;
         Ok(self.looks <= MAX_LOOKS)
     }
-    fn inet(&mut self, proto: Proto, v6: bool) -> Res<&[InetRow]> {
+    fn inet(&mut self, proto: Proto, v6: bool, info: bool) -> Res<&[InetRow]> {
         let l = &mut self.inet[proto as usize][v6 as usize];
-        if l.is_none() { *l = Some(self.from.inet(proto, v6).ok_or(NoMem)?); }
+        let info = info && proto == Proto::Tcp;
+        if info && !self.info[v6 as usize] { self.info[v6 as usize] = true; *l = None; }
+        if l.is_none() { *l = Some(self.from.inet(proto, v6, info).ok_or(NoMem)?); }
         Ok(l.as_deref().unwrap_or(&[]))
     }
     fn unix(&mut self) -> Res<&[UnixRow]> {
@@ -282,7 +443,7 @@ pub fn once<T>(v: &mut Vec<T>, key: impl Fn(&T) -> (u32, u32)) {
 /// The cookie of a request fits the socket (both words set: it asks for none).
 fn cookie_ok(c: &[u8], inode: u32) -> bool { c[..8] == [0xff; 8] || (rd32(c, 0), rd32(c, 4)) == (inode, 0) }
 
-fn inet_msg(r: &mut Reply, s: &InetRow, v6: bool, flags: u16, seq: u32) -> Res<()> {
+fn inet_msg(r: &mut Reply, s: &InetRow, v6: bool, info: bool, flags: u16, seq: u32) -> Res<()> {
     let at = r.begin(SOCK_DIAG_BY_FAMILY, flags, seq)?;
     r.put(&[if v6 { AF_INET6 } else { AF_INET }, s.st, 0, 0]);
     r.put(&s.local.1.to_be_bytes());
@@ -292,6 +453,8 @@ fn inet_msg(r: &mut Reply, s: &InetRow, v6: bool, flags: u16, seq: u32) -> Res<(
     }
     // No interface; the cookie; no timer.
     for v in [0, s.inode, 0, 0, s.rxq as u32, s.txq as u32, s.uid, s.inode] { r.put(&v.to_ne_bytes()); }
+    // INET_DIAG_INFO
+    if let Some(i) = s.info.as_ref().filter(|_| info) { r.attr(2, i); }
     r.end(at);
     Ok(())
 }
@@ -304,13 +467,14 @@ fn inet(r: &mut Reply, msg: &[u8], dump: bool, from: &mut Lists) -> Res<Option<i
     let proto = match q[1] { 6 => Proto::Tcp, 17 => Proto::Udp, 255 => Proto::Raw, _ => return Ok(Some(ENOENT)) };
     let (states, id, seq) = (rd32(q, 4), &q[8..56], rd32(msg, 8));
     if !from.look()? { return Ok(Some(EBUSY)); }
-    let rows = from.inet(proto, v6)?;
+    let info = q[2] & 2 != 0;
+    let rows = from.inet(proto, v6, info)?;
     let port = |o: usize| u16::from_be_bytes([id[o], id[o + 1]]);
     if dump {
         // A port that is given is asked for.
         let (sport, dport) = (port(0), port(2));
         for s in rows.iter().filter(|s| states >> s.st & 1 != 0 && (sport == 0 || s.local.1 == sport) && (dport == 0 || s.remote.1 == dport)) {
-            inet_msg(r, s, v6, NLM_F_MULTI, seq)?;
+            inet_msg(r, s, v6, info, NLM_F_MULTI, seq)?;
         }
         return Ok(None);
     }
@@ -326,7 +490,7 @@ fn inet(r: &mut Reply, msg: &[u8], dump: bool, from: &mut Lists) -> Res<Option<i
     match hit {
         None => Ok(Some(ENOENT)),
         Some(s) if !cookie_ok(&id[40..], s.inode) => Ok(Some(ESTALE)),
-        Some(s) => inet_msg(r, s, v6, 0, seq).map(|_| None),
+        Some(s) => inet_msg(r, s, v6, info, 0, seq).map(|_| None),
     }
 }
 
@@ -334,8 +498,9 @@ fn unix_msg(r: &mut Reply, s: &UnixRow, show: u32, flags: u16, seq: u32) -> Res<
     let at = r.begin(SOCK_DIAG_BY_FAMILY, flags, seq)?;
     r.put(&[AF_UNIX, s.ty, s.st, 0]);
     for v in [s.inode, s.inode, 0] { r.put(&v.to_ne_bytes()); }
-    // UDIAG_SHOW_NAME, UDIAG_SHOW_UID. Who the peer is, is not recorded.
+    // UDIAG_SHOW_NAME, UDIAG_SHOW_PEER, UDIAG_SHOW_UID.
     if show & 1 != 0 && !s.name.is_empty() { r.attr(0, &s.name[..s.name.len().min(108)]); }
+    if show & 4 != 0 && s.peer != 0 { r.attr(2, &s.peer.to_ne_bytes()); }
     if show & 0x40 != 0 { r.attr(7, &s.uid.to_ne_bytes()); }
     r.end(at);
     Ok(())
@@ -362,7 +527,7 @@ fn unix(r: &mut Reply, msg: &[u8], dump: bool, from: &mut Lists) -> Res<Option<i
 
 /// Requests on a NETLINK_SOCK_DIAG socket with port `pid`: the reply datagrams.
 pub fn sock_diag(data: &[u8], pid: u32, from: &dyn Sockets) -> Res<Vec<Vec<u8>>> {
-    let mut from = Lists { from, inet: Default::default(), unix: None, looks: 0 };
+    let mut from = Lists { from, inet: Default::default(), info: [false; 2], unix: None, looks: 0 };
     answer(data, pid, |r, msg, dump| match rd16(msg, 4) {
         SOCK_DIAG_BY_FAMILY if msg.len() < 18 => Ok(Some(EINVAL)),
         SOCK_DIAG_BY_FAMILY => match msg[16] {

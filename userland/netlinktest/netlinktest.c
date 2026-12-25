@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int npass, nfail;
@@ -1148,15 +1149,37 @@ static void genl_tests(void) {
     CHECK("genl: an unknown family is ENOENT", nl_ask(s, &q, sizeof q, 16, got, sizeof got, &err) == 0 && err == ENOENT);
     q.h.nlmsg_flags |= NLM_F_DUMP;
     CHECK("genl: the families are listed", nl_ask(s, &q, sizeof q, 16, got, sizeof got, &err) >= 1 && err == -1);
+    q.h.nlmsg_flags = NLM_F_REQUEST;
+    q.al = 4 + 8; strcpy(q.name, "ethtool");
+    int id = nl_ask(s, &q, sizeof q, 16, got, sizeof got, &err) == 1 ? *(unsigned short *)(got + 36) : 0;
+    CHECK("genl: ethtool is a family", id > 16);
+    /* ETHTOOL_MSG_LINKSTATE_GET (6) with a header (1) that names (2) the link; the answer has the state in attribute 2. */
+    struct { struct nlmsghdr h; unsigned char g[4]; unsigned short hl, ht, nl, nt; char name[4]; } e;
+    memset(&e, 0, sizeof e);
+    e.h.nlmsg_len = sizeof e; e.h.nlmsg_type = id; e.h.nlmsg_flags = NLM_F_REQUEST; e.g[0] = 6; e.g[1] = 1;
+    e.hl = 4 + 8; e.ht = 0x8001; e.nl = 4 + 3; e.nt = 2; strcpy(e.name, "lo");
+    memset(got, 0, sizeof got);
+    int n = nl_ask(s, &e, sizeof e, id, got, sizeof got, &err), up = -1;
+    if (n == 1 && got[16] == 6) {
+        int o = 20, end = ((struct nlmsghdr *)got)->nlmsg_len;
+        while (o + 5 <= end && *(unsigned short *)(got + o) >= 4) {
+            if (*(unsigned short *)(got + o + 2) == 2) up = got[o + 4];
+            o += (*(unsigned short *)(got + o) + 3) & ~3;
+        }
+    }
+    CHECK("genl: ethtool says that lo is up", up == 1);
+    strcpy(e.name, "zz");
+    CHECK("genl: and that an unknown link is ENODEV", nl_ask(s, &e, sizeof e, id, got, sizeof got, &err) == 0 && err == ENODEV);
     close(s);
 }
 /* NETLINK_SOCK_DIAG (4): what ss reads. struct inet_diag_req_v2 and unix_diag_req by their bytes. */
+static unsigned char diag_ext; /* idiag_ext of the next requests */
 static int diag_ask(int s, int fam, int proto, unsigned states, unsigned short port, char *first, int cap) {
     struct { struct nlmsghdr h; unsigned char fam, proto, ext, pad; unsigned states; unsigned char id[48]; } q;
     int err;
     memset(&q, 0, sizeof q);
     q.h.nlmsg_len = sizeof q; q.h.nlmsg_type = 20; q.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
-    q.fam = fam; q.proto = proto; q.states = states;
+    q.fam = fam; q.proto = proto; q.ext = diag_ext; q.states = states;
     q.id[0] = port >> 8; q.id[1] = port & 255;
     int n = nl_ask(s, &q, sizeof q, 20, first, cap, &err);
     return err == -1 ? n : -err;
@@ -1197,6 +1220,24 @@ static void sockdiag_tests(void) {
     CHECK("sock_diag: one listener on the port", diag_ask(s, AF_INET, 6, 1 << 10, 5093, got, sizeof got) == 1
           && got[16] == AF_INET && got[17] == 10 && !memcmp(got + 24, "\x7f\0\0\1", 4) && *(unsigned *)(got + 80) == geteuid());
     CHECK("sock_diag: and its connection", diag_ask(s, AF_INET, 6, 1 << 1, 0, got, sizeof got) >= 1);
+    diag_ext = 2; /* INET_DIAG_INFO: struct tcp_info, which begins with the state */
+    memset(got, 0, sizeof got);
+    CHECK("sock_diag: with the details of the connection", diag_ask(s, AF_INET, 6, 1 << 1, 0, got, sizeof got) >= 1
+          && *(unsigned short *)(got + 88) >= 4 + 104 && *(unsigned short *)(got + 90) == 2 && got[92] == 1 && *(unsigned *)(got + 92 + 16) > 0);
+    diag_ext = 0;
+    int sp[2] = { -1, -1 };
+    struct stat s0, s1;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0 && fstat(sp[0], &s0) == 0 && fstat(sp[1], &s1) == 0) {
+        struct { struct nlmsghdr h; unsigned char fam, proto; unsigned short pad; unsigned states, ino, show, cookie[2]; } q;
+        int err;
+        memset(&q, 0, sizeof q);
+        q.h.nlmsg_len = sizeof q; q.h.nlmsg_type = 20; q.h.nlmsg_flags = NLM_F_REQUEST;
+        q.fam = AF_UNIX; q.states = ~0u; q.ino = s0.st_ino; q.show = 4 /* UDIAG_SHOW_PEER */; q.cookie[0] = q.cookie[1] = ~0u;
+        memset(got, 0, sizeof got);
+        CHECK("sock_diag: a unix socket has its peer", nl_ask(s, &q, sizeof q, 20, got, sizeof got, &err) == 1
+              && *(unsigned short *)(got + 34) == 2 && *(unsigned *)(got + 36) == (unsigned)s1.st_ino);
+    } else CHECK("sock_diag: socketpair", 0);
+    close(sp[0]); close(sp[1]);
     CHECK("sock_diag: UDP", diag_ask(s, AF_INET, 17, 1 << 7, 5093, got, sizeof got) == 1);
     int w = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
     if (w >= 0) {
@@ -1685,7 +1726,59 @@ static void in_child(int (*body)(void), const char *what) {
     snprintf(msg, sizeof msg, "%s (exit %d)", what, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
     CHECK(msg, WIFEXITED(st) && WEXITSTATUS(st) == 0);
 }
+/* ip rule add to 192.0.2.0/24 lookup 100 pref 50, or its deletion. */
+static int nl_rule(int s, int type, int action) {
+    unsigned char h[12] = { AF_INET, 24, 0, 0, 100, 0, 0, action };   /* struct fib_rule_hdr */
+    struct nlb m; nl_begin(&m, type, type == 32 ? NLM_F_CREATE | NLM_F_EXCL : 0, h, sizeof h);
+    int prio = 50;
+    struct in_addr in;
+    inet_pton(AF_INET, "192.0.2.0", &in);
+    nl_attr(&m, 1 /* FRA_DST */, &in, 4);
+    nl_attr(&m, 6 /* FRA_PRIORITY */, &prio, 4);
+    return nl_do(s, &m);
+}
+/* The address a new UDP socket gets towards `ip`, or the errno of connect as a small number. */
+static unsigned src_to(const char *ip) {
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(9) };
+    socklen_t l = sizeof a;
+    inet_pton(AF_INET, ip, &a.sin_addr);
+    unsigned r = connect(u, (void *)&a, sizeof a) ? (unsigned)errno : getsockname(u, (void *)&a, &l) ? 0 : ntohl(a.sin_addr.s_addr);
+    close(u);
+    return r;
+}
+static int rule_body(void) {
+    static char buf[16384];
+    const unsigned a0 = 0x0a610001, a1 = 0x0a620001;   /* 10.97.0.1, 10.98.0.1 */
+    if (unshare(CLONE_NEWNET) != 0) return 2;
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    if (nl_newplain(s, "d0", 0, 0) || nl_newplain(s, "d1", 0, 0) || up_with(s, "d0", "10.97.0.1") || up_with(s, "d1", "10.98.0.1")) return 3;
+    if (nl_route(s, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, NULL, 0, "10.97.0.2", if_nametoindex("d0"))) return 4;
+    /* default via 10.98.0.2 dev d1 table 100 */
+    struct rtmsg r; memset(&r, 0, sizeof r);
+    r.rtm_family = AF_INET; r.rtm_table = 100; r.rtm_protocol = RTPROT_BOOT; r.rtm_type = RTN_UNICAST;
+    struct nlb m; nl_begin(&m, RTM_NEWROUTE, NLM_F_CREATE | NLM_F_EXCL, &r, sizeof r);
+    struct in_addr in;
+    int oif = if_nametoindex("d1");
+    inet_pton(AF_INET, "10.98.0.2", &in);
+    nl_attr(&m, RTA_GATEWAY, &in, 4);
+    nl_attr(&m, RTA_OIF, &oif, 4);
+    if (nl_do(s, &m) != 0) return 5;
+    if (src_to("192.0.2.9") != a0) return 6;   /* no rule names the table yet */
+    if (nl_rule(s, 32 /* RTM_NEWRULE */, 1 /* FR_ACT_TO_TBL */) != 0) return 7;
+    if (nl_rule(s, 32, 1) != EEXIST) return 8;
+    if (src_to("192.0.2.9") != a1 || src_to("198.51.100.9") != a0) return 9;
+    int n = dump_fam(s, 34 /* RTM_GETRULE */, 78, AF_INET, buf, sizeof buf), rules = 0;
+    for (struct nlmsghdr *h = (void *)buf; n > 0 && NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) rules += h->nlmsg_type == 32;
+    if (rules != 4) return 10;   /* local, this one, main, default */
+    if (nl_rule(s, 33 /* RTM_DELRULE */, 1) != 0 || nl_rule(s, 33, 1) != ENOENT) return 11;
+    if (src_to("192.0.2.9") != a0) return 12;
+    if (nl_rule(s, 32, 7 /* FR_ACT_UNREACHABLE */) != 0) return 13;
+    if (src_to("192.0.2.9") != ENETUNREACH || src_to("198.51.100.9") != a0) return 14;
+    return 0;
+}
 static void over_tests(void) {
+    in_child(rule_body, "policy rules and a second routing table");
     in_child(over_body, "macvlan and vxlan links");
     in_child(vxport_body, "vxlan: its UDP port has one owner");
     in_child(twodel_body, "a link that two delete goes once");

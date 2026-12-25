@@ -276,6 +276,12 @@ fn prepare_entry(vm: &Vm, st: &mut XState, run: *mut KvmRun) {
             c.int_vector = pv as u32;
             c.intercepts[vmcb::W3] |= w3::VINTR;
         }
+    } else if let Some(pv) = if split { apic::with(vm, id, |l| l.tpr_held_vector()).flatten() } else { None } {
+        // Held back by the TPR only: a virtual interrupt of that priority exits when the guest's CR8 write lets it through.
+        let c = &mut st.vmcb().control;
+        c.int_ctl = (c.int_ctl & !int_ctl::V_INTR_PRIO_MASK) | int_ctl::V_IRQ | ((pv as u32 >> 4) << int_ctl::V_INTR_PRIO_SHIFT);
+        c.int_vector = pv as u32;
+        c.intercepts[vmcb::W3] |= w3::VINTR;
     } else if want_window {
         let c = &mut st.vmcb().control;
         c.int_ctl |= int_ctl::V_IRQ | int_ctl::V_IGN_TPR;

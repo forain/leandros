@@ -47,6 +47,10 @@ mod landlock;
 pub(crate) mod sysvipc;
 #[path = "aio.rs"]
 pub(crate) mod aio;
+#[path = "iowork.rs"]
+mod iowork;
+#[path = "uring.rs"]
+pub(crate) mod uring;
 #[path = "v4l2/mod.rs"]
 pub(crate) mod v4l2;
 #[cfg(feature = "drv-kvm")]
@@ -1257,6 +1261,9 @@ mod nr {
     pub const CLOSE_RANGE:         usize = 436;
     pub const UNSHARE:             usize = 97;
     pub const SETNS:               usize = 268;
+    pub const IO_URING_SETUP:      usize = 425;
+    pub const IO_URING_ENTER:      usize = 426;
+    pub const IO_URING_REGISTER:   usize = 427;
     pub const PIDFD_OPEN:          usize = 434;
     pub const OPEN_TREE: usize = 428;
     pub const MOVE_MOUNT: usize = 429;
@@ -1577,6 +1584,9 @@ mod nr {
     pub const CLOSE_RANGE:         usize = 436;
     pub const UNSHARE:             usize = 272;
     pub const SETNS:               usize = 308;
+    pub const IO_URING_SETUP:      usize = 425;
+    pub const IO_URING_ENTER:      usize = 426;
+    pub const IO_URING_REGISTER:   usize = 427;
     pub const PIDFD_OPEN:          usize = 434;
     pub const OPEN_TREE: usize = 428;
     pub const MOVE_MOUNT: usize = 429;
@@ -3204,7 +3214,7 @@ fn dispatch_inner(
         // owner, siblings reaped before the address space can go, fd
         // teardown through the registered hook); this used to be an inline
         // copy of its loop, which did not take part in the owner protocol.
-        EXIT_GROUP => sched::exit_group(a0 as i32),
+        EXIT_GROUP => { iowork::finish_owed(); sched::exit_group(a0 as i32) }
 
         // ── File advise / range operations (advisory — safe to no-op) ────────
         POSIX_FADVISE | READAHEAD => 0,
@@ -3232,10 +3242,14 @@ fn dispatch_inner(
         // Linux AIO, with `aio=1`.
         IO_SETUP      if aio::on() => aio::sys_io_setup(a0, a1),
         IO_DESTROY    if aio::on() => aio::sys_io_destroy(a0),
-        IO_SUBMIT     if aio::on() => aio::sys_io_submit(a0, a1, a2),
+        IO_SUBMIT     if aio::on() => aio::sys_io_submit(a0, a1, a2, frame_ptr),
         IO_CANCEL     if aio::on() => aio::sys_io_cancel(a0, a1, a2),
         IO_GETEVENTS  if aio::on() => aio::sys_io_getevents(a0, a1, a2, a3, a4),
         IO_PGETEVENTS if aio::on() => aio::sys_io_pgetevents(a0, a1, a2, a3, a4, a5),
+        // io_uring, with `io_uring=1`.
+        IO_URING_SETUP    if uring::on() => uring::sys_setup(a0, a1),
+        IO_URING_ENTER    if uring::on() => uring::sys_enter(int_arg(a0), a1 as u32, a2 as u32, a3 as u32, a4, a5, frame_ptr),
+        IO_URING_REGISTER if uring::on() => uring::sys_register(int_arg(a0), a1 as u32, a2, a3 as u32),
 
         // Kernel keyrings and statmount/listmount: Linux without CONFIG_KEYS
         // (or before 6.8) answers ENOSYS without a trace; podman/crun/systemd
@@ -3802,6 +3816,12 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
             Some(Ok(f)) => { phys_addr = f[0]; own_pins = Some(f); }
             Some(Err(e)) => return e,
             None => {}
+        }
+    }
+    if let Some(vfs::VnodeKind::IoUring { id }) = kind {
+        match uring::mmap(id, off, len) {
+            Ok(f) => { phys_addr = f[0]; own_pins = Some(f); }
+            Err(e) => return e,
         }
     }
     // /dev/video0: the V4L2 layer hands out its frame buffers directly.
@@ -5826,6 +5846,7 @@ fn sys_pwritev2(fd: usize, iov_ptr: usize, iovcnt: usize, pos: usize, flags: usi
 
 fn rw_vectored(fd: usize, iov_ptr: usize, iovcnt: usize, pos: usize, flags: usize,
                v2: bool, write: bool) -> isize {
+    let flags = flags as u32 as usize; // 32 bits wide: the caller may leave anything in the upper half
     let pid = current_pid();
     loop {
         // One open file for all pieces (and the sync), whatever becomes of the descriptor meanwhile.
@@ -6590,6 +6611,14 @@ fn sys_clock_nanosleep(clkid: usize, flags: usize, rqtp_ptr: usize, rmtp_ptr: us
         if let Err(e) = read_user_timespec(rqtp_ptr) { return e; }
         if !sched::caps::host_capable(sched::caps::CAP_WAKE_ALARM) { return -1; } // EPERM
     }
+    // MONOTONIC_RAW and the _COARSE clocks cannot be slept on, relative or absolute
+    // (Linux: EOPNOTSUPP once the time was read).
+    if matches!(clkid as i32, 4 | 5 | 6) {
+        if rqtp_ptr != 0 {
+            if let Err(e) = read_user_timespec(rqtp_ptr) { return e; }
+        }
+        return -95; // EOPNOTSUPP
+    }
     // CLOCK_REALTIME_ALARM runs on CLOCK_REALTIME.
     let clkid = if clkid as i32 == 8 { CLOCK_REALTIME } else { clkid };
     if matches!(clkid as i32, 7 | 9) { return boottime_nanosleep(flags & TIMER_ABSTIME == 0, rqtp_ptr, rmtp_ptr); }
@@ -6599,7 +6628,7 @@ fn sys_clock_nanosleep(clkid: usize, flags: usize, rqtp_ptr: usize, rmtp_ptr: us
     if rqtp_ptr == 0 { return 0; }
     let ns = match read_user_timespec(rqtp_ptr) { Ok(n) => n, Err(e) => return e };
     let target = match clkid {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => sched::realtime_to_monotonic_ns(ns),
+        CLOCK_REALTIME => sched::realtime_to_monotonic_ns(ns),
         CLOCK_TAI => sched::tai_to_monotonic_ns(ns),
         CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => return -22, // EINVAL, as Linux
         _ => ns,
@@ -6608,7 +6637,7 @@ fn sys_clock_nanosleep(clkid: usize, flags: usize, rqtp_ptr: usize, rmtp_ptr: us
     if target <= monotonic_ns() { return 0; }
     // A wall-clock deadline is re-translated whenever the clock is stepped
     // while this thread sleeps (`sleep_until_realtime_ns`).
-    if matches!(clkid, CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_TAI) {
+    if matches!(clkid, CLOCK_REALTIME | CLOCK_TAI) {
         return sleep_until_realtime_ns(ns, clkid == CLOCK_TAI);
     }
     // Absolute sleeps have nothing to report in rmtp on EINTR (the caller
@@ -9334,6 +9363,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // siblings' lists right after, both while the old address space is
     // still mapped (Linux: exec_mm_release).
     let parked = ExecParked::new(stay, new_as);
+    iowork::finish_owed();
     sched::robust::release_current();
     sched::prof::stamp(56);
     let old_tid = current_pid();
@@ -21047,6 +21077,7 @@ fn uxtrace(tag: &str, pid: u32, fd: usize, v: isize) {
 
 fn sys_sendto(sockfd: usize, buf_ptr: usize, len: usize,
               flags: usize, addr_ptr: usize, addrlen: usize) -> isize {
+    let addrlen = addrlen as i32 as usize; // an int: the caller may leave anything in the upper half
     let len = len.min(MAX_RW_COUNT);
     if len != 0 && !validate_user_buf(buf_ptr, len) { return -14; }
     let pid = current_pid();
@@ -21439,12 +21470,18 @@ fn ep_item(id: u64, i: usize) -> Option<EpollInterest> {
 /// An event of `it` is about to be reported at sequence `seq`: note it, and disarm a one-shot registration.
 /// False: `it`, copied before the probe, is no longer the registration (removed, added anew or changed by epoll_ctl meanwhile,
 /// `mseq`). The event must not be reported then: it carries the old data, and noting it would take the edge from the new
-/// registration, whose event would never come. EPOLL_CTL_GEN has moved, so the caller makes another pass before it sleeps.
+/// registration, whose event would never come.
+/// False too when another thread that waits on the instance has reported an event since `it` was copied: a one-shot event, and
+/// one edge of an EPOLLET registration, go to one thread. `seq` may then be that edge, an older one or a newer one, so the caller
+/// probes the registration again before it sleeps.
 #[must_use]
 fn ep_fired(id: u64, it: &EpollInterest, seq: Option<u64>) -> bool {
     let mut ep = EPOLL_INSTANCES.lock();
     let Some(x) = ep_at_mut(&mut ep, id).and_then(|e| e.interests.iter_mut().find(|x| x.is(it.fd, it.ofd) && x.mseq == it.mseq))
         else { return false };
+    if it.events & EPOLLONESHOT != 0 && !x.armed { return false; }
+    // Not `seq == x.last_seq`: a thread held up since its probe can hold an edge older than the one reported last.
+    if it.events & EPOLLET != 0 && x.last_seq != it.last_seq { return false; }
     if let Some(s) = seq { x.last_seq = s; }
     if it.events & EPOLLONESHOT != 0 { x.armed = false; }
     true
@@ -23136,7 +23173,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, inst: u64, events_ptr: usize, maxeven
                         // already delivered); the entry stays ready.
                         efault = true; c.ents[i].ready = true; break;
                     }
-                    if it.events & (EPOLLET | EPOLLONESHOT) != 0 && !ep_fired(inst, &it, seq) { stale = true; continue; }
+                    if !ep_fired(inst, &it, seq) { stale = true; changed.push(i as u32); continue; }
                     if gd_stats() { gd_fd(it.fd as usize, 0); }
                     if it.events & EPOLLONESHOT != 0 { c.ents[i].armed = false; }
                     n += 1;
@@ -23163,7 +23200,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, inst: u64, events_ptr: usize, maxeven
                     && ua::write_user::<u64>(events_ptr + off + EPOLL_EVENT_DATA_OFF, it.data)) {
                     efault = true; c.ents[i].ready = true; break;
                 }
-                if !ep_fired(inst, &it, seq) { stale = true; continue; }
+                if !ep_fired(inst, &it, seq) { stale = true; changed.push(i as u32); continue; }
                 if gd_stats() { gd_fd(it.fd as usize, 0); }
                 if it.events & EPOLLONESHOT != 0 { c.ents[i].armed = false; }
                 n += 1;
@@ -25016,7 +25053,7 @@ fn sys_copy_file_range(fd_in: usize, off_in_ptr: usize, fd_out: usize, off_out_p
                        len: usize, flags: usize) -> isize {
     use fscore::range as rg;
     let pid = current_pid();
-    if flags != 0 { return -22; }
+    if flags as u32 != 0 { return -22; }
     // Negative, or a raw handle number: no descriptor.
     if fd_in >= net_server::SOCK_FD_BASE || fd_out >= net_server::SOCK_FD_BASE { return -9; }
     let (fin, fout) = (vfs::fd_ref(pid, fd_in), vfs::fd_ref(pid, fd_out));
@@ -25403,6 +25440,7 @@ fn splice_park_until(deadline: u64, mask: u64, ready: impl Fn() -> bool) -> isiz
 /// select pread/pwrite semantics (the descriptor's position is untouched
 /// and `*off` advances by the count moved).
 fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: usize, flags: usize) -> isize {
+    let flags = flags as u32 as usize; // 32 bits wide: the caller may leave anything in the upper half
     if flags & !SPLICE_F_ALL != 0 { return -22; }
     let pid = current_pid();
     // Both ends arrive translated (`fd_handle_args`): a socket end is its
@@ -25519,6 +25557,7 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
 /// another without consuming them. Same short-count and blocking rules as a
 /// pipe -> pipe splice.
 fn sys_tee(fd_in: usize, fd_out: usize, len: usize, flags: usize) -> isize {
+    let flags = flags as u32 as usize; // 32 bits wide: the caller may leave anything in the upper half
     if flags & !SPLICE_F_ALL != 0 { return -22; }
     let pid = current_pid();
     let (rin, rout) = match (vfs::pipe_end_of(pid, fd_in), vfs::pipe_end_of(pid, fd_out)) {
@@ -25545,6 +25584,7 @@ fn sys_tee(fd_in: usize, fd_out: usize, len: usize, flags: usize) -> isize {
 /// Linux it waits only until it can move something, and moves what fits (or
 /// what is there).
 fn sys_vmsplice(fd: usize, iov: usize, nr_segs: usize, flags: usize) -> isize {
+    let flags = flags as u32 as usize; // 32 bits wide: the caller may leave anything in the upper half
     if flags & !SPLICE_F_ALL != 0 { return -22; }
     let pid = current_pid();
     let (ring, is_write, nonblock) = {
@@ -25983,7 +26023,7 @@ fn sys_clone3(uargs: usize, size: usize, frame_ptr: usize) -> isize {
         }
     };
     let cgroup = if flags & CLONE_INTO_CGROUP != 0 { Some(cgroup as usize) } else { None };
-    let start = sched::ChildStart { into: None, clear_sighand: flags & CLONE_CLEAR_SIGHAND != 0 };
+    let start = sched::ChildStart { into: None, clear_sighand: flags & CLONE_CLEAR_SIGHAND != 0, entry: None };
     // set_tid: one entry per pid-namespace level, and there is one level.
     let set_tid_pid = if set_tid_size != 0 {
         if set_tid_size > 1 { return -22; }

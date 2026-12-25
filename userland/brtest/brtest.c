@@ -1909,7 +1909,53 @@ static int nn_udp_serve(void) {
     }
     return 0;
 }
+/* Mode 8. A datagram in fragments goes to the published port and one comes back. Then the client closes its socket: its
+ * port-unreachable about the next answer has to reach the server as an error from 10.97.0.1. */
+#define NN_BIG 4000
+static void nn_fill(unsigned char *b) { for (int i = 0; i < NN_BIG; i++) b[i] = (unsigned char)(i ^ i >> 8); }
+static int nn_frag_serve(void) {
+    static unsigned char want_b[NN_BIG], b[NN_BIG + 1];
+    nn_fill(want_b);
+    int u = socket(AF_INET, SOCK_DGRAM, 0), on = 1;
+    setsockopt(u, IPPROTO_IP, IP_RECVERR, &on, sizeof on);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(90) }, p; socklen_t pl = sizeof p;
+    if (bind(u, (struct sockaddr *)&a, sizeof a)) return 10;
+    char r = 'r'; write(done_[1], &r, 1);
+    if (!nn_poll(u, POLLIN, 15000)) return 11;
+    if (recvfrom(u, b, sizeof b, 0, (struct sockaddr *)&p, &pl) != NN_BIG || memcmp(b, want_b, NN_BIG)) return 12;
+    char ip[32]; inet_ntop(AF_INET, &p.sin_addr, ip, sizeof ip);
+    if (strcmp(ip, "10.97.0.1")) return 13;
+    if (connect(u, (struct sockaddr *)&p, pl)) return 14;
+    struct timeval tv = { 2, 0 };
+    setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    int err = 0;
+    for (int k = 0; k < 6 && !err; k++) {
+        if (send(u, want_b, NN_BIG, 0) < 0) err = errno;
+        else if (recv(u, b, sizeof b, 0) < 0 && errno != EAGAIN && errno != EWOULDBLOCK) err = errno;
+    }
+    printf("DETAIL error of the client about an answer: errno=%d\n", err); fflush(stdout);
+    return err == ECONNREFUSED ? 0 : 15;
+}
+static int nn_frag_client(void) {
+    static unsigned char want_b[NN_BIG], b[NN_BIG + 1];
+    nn_fill(want_b);
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(8080) };
+    inet_pton(AF_INET, "10.97.0.1", &to.sin_addr);
+    if (connect(u, (struct sockaddr *)&to, sizeof to)) return 30;
+    ssize_t n = -1;
+    for (int k = 0; k < 4 && n < 0; k++) {
+        if (send(u, want_b, NN_BIG, 0) != NN_BIG) return 32;
+        if (nn_poll(u, POLLIN, 2000)) n = recv(u, b, sizeof b, 0);
+    }
+    close(u);
+    if (n != NN_BIG || memcmp(b, want_b, NN_BIG)) return 33;
+    char ch;
+    rd_to(ctl[0], &ch); /* keep the namespace, which has to send the error, until the server is done */
+    return 0;
+}
 static int nn_serve(const char *want_peer) {
+    if (g_nn_mode == 8) return nn_frag_serve();
     if (g_nn_mode == 6 || g_nn_mode == 7) { char r = 'r'; write(done_[1], &r, 1); sleep(5); return 0; } /* no UDP listener: the target answers port-unreachable */
     if (g_nn_mode == 3) return nn_udp_serve();
     int l = socket(AF_INET, SOCK_STREAM, 0);
@@ -1949,6 +1995,7 @@ static int nn_body(void) {
     char ch = 'c'; write(done_[1], &ch, 1);
     if (rd_to(ctl[0], &ch) != 1) return 3;
     if (!g_nn_role) return nn_serve(g_nn_mode == 0 ? NULL : "10.97.0.1");
+    if (g_nn_mode == 8) return nn_frag_client();
     if (g_nn_mode == 6 || g_nn_mode == 7) {
         /* hairpin UDP to the bridge address; the DNAT target has no listener, so its ICMP port-unreachable must come back un-NATed */
         int u = socket(AF_INET, SOCK_DGRAM, 0), on = 1;
@@ -1984,7 +2031,7 @@ static void nn_case(const char *name, int mode) {
     ok = ok && bidx > 0 && addr_add(s, bidx, "10.97.0.1", 24) == 0 && link_set_up(s, bidx) == 0 && ip_forward_set(1) == 0;
     snprintf(msg, sizeof msg, "%s: br0 10.97.0.1/24 up, ip_forward=1", name); CHECK(msg, ok);
     FILE *fp = fopen("/tmp/nn.nft", "w");
-    if (fp) { fputs(mode == 6 ? NN_RULES_HPI_ON : mode == 7 ? NN_RULES_HPI_OFF : mode == 3 ? NN_RULES_UDP : mode == 4 ? NN_RULES_RANGE : NN_RULES, fp); fclose(fp); }
+    if (fp) { fputs(mode == 6 || mode == 8 ? NN_RULES_HPI_ON : mode == 7 ? NN_RULES_HPI_OFF : mode == 3 ? NN_RULES_UDP : mode == 4 ? NN_RULES_RANGE : NN_RULES, fp); fclose(fp); }
     snprintf(msg, sizeof msg, "%s: nft -f loads the netavark-shaped ruleset", name);
     int nr = system("nft -f /tmp/nn.nft >/tmp/nn.err 2>&1");
     if (nr) { char eb[200] = ""; FILE *ef = fopen("/tmp/nn.err", "r"); if (ef) { size_t n = fread(eb, 1, 190, ef); eb[n] = 0; fclose(ef); }
@@ -2011,7 +2058,7 @@ static void nn_case(const char *name, int mode) {
         if (ok) write(cc[1], &ch, 1);
         ok = ok && rd_to(dd[0], &ch) == 1; /* listening */
     }
-    if (ok && (mode == 2 || mode == 6 || mode == 7)) {
+    if (ok && (mode == 2 || mode >= 6)) {
         g_nn_role = 1;
         c2 = spawn_ns(nn_body);
         cc2[0] = ctl[0]; cc2[1] = ctl[1]; dd2[0] = done_[0]; dd2[1] = done_[1];
@@ -2090,6 +2137,7 @@ static void nn_case(const char *name, int mode) {
         snprintf(msg, sizeof msg, "%s: server saw the connection%s (exit %d)", name, mode ? " from 10.97.0.1" : "", r); CHECK(msg, r == 0); }
     }
     if (c2 > 0) {
+        if (mode == 8) write(cc2[1], &ch, 1);
         int r = wait_child(c2);
         snprintf(msg, sizeof msg, "%s: client got the reply through the published port (exit %d)", name, r); CHECK(msg, r == 0);
     }
@@ -2114,6 +2162,7 @@ static void nn_case(const char *name, int mode) {
 }
 static void nftnat_hairpin_icmp_on(void) { nn_case("nftnat_hairpin_icmp_related", 6); }
 static void nftnat_hairpin_icmp_off(void) { nn_case("nftnat_hairpin_icmp_dropped", 7); }
+static void nftnat_fragments(void) { nn_case("nftnat_fragments", 8); }
 static void nftnat_hairpin_midflow(void) { nn_case("nftnat_hairpin_midflow", 5); }
 static void nftnat_local(void) { nn_case("nftnat_local_redirect", 0); }
 static void nftnat_hairpin(void) { nn_case("nftnat_hairpin", 1); }
@@ -3139,6 +3188,7 @@ int main(int argc, char **argv) {
     if (want("nftnat_hairpin_midflow")) nftnat_hairpin_midflow();
     if (want("nftnat_hairpin_icmp_related")) nftnat_hairpin_icmp_on();
     if (want("nftnat_hairpin_icmp_dropped")) nftnat_hairpin_icmp_off();
+    if (want("nftnat_fragments")) nftnat_fragments();
     if (want("routed6_l3")) routed6_on();
     if (want("routed6_l3_off")) routed6_off();
     if (want("routed6_l3_masq")) routed6_masq();

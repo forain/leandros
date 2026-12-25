@@ -257,6 +257,24 @@ fn hooks_and_dnat_ports_follow_the_commit() {
 
 /// A chain can drop at each hook of the IP families, whichever way it is reached;
 /// in a family that nothing is evaluated for it is refused.
+/// A packet that is evaluated while the rules are replaced does not free the old ones: they wait for the network thread.
+#[test]
+fn replaced_rules_are_freed_by_the_network_thread() {
+    let ns = 61;
+    send(ns, &[table(), chain("a")]);
+    let old = nfnl::state(ns).unwrap();
+    let gone = std::sync::Arc::downgrade(&old);
+    send(ns, &[chain("b")]);
+    drop(old);
+    assert_eq!(gone.strong_count(), 1);
+    nfnl::free_old();
+    assert_eq!(gone.strong_count(), 0);
+    // Without a reader they go at once, also when the namespace goes.
+    let now = std::sync::Arc::downgrade(&nfnl::state(ns).unwrap());
+    nfnl::forget(ns);
+    assert_eq!(now.strong_count(), 0);
+}
+
 #[test]
 fn drops_work_at_every_hook() {
     let ns = 110;

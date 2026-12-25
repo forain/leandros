@@ -956,6 +956,17 @@ pub enum DebugStore {
     Fault(FaultPlan),
 }
 
+/// Outcome of [`AddressSpace::load_no_access`].
+pub enum HiddenLoad {
+    Done,
+    Refused,
+    /// The page is not in memory. Its first `len` bytes are at `pos` of the file `cap`, the rest is 0; `eof`: there is no page
+    /// behind the end of the file.
+    File { cap: usize, pos: u64, len: usize, eof: bool },
+    /// The page is at `off` of the memory object `vmo`.
+    Vmo { vmo: u64, off: u64 },
+}
+
 /// The page a sleeping `page_mkwrite` is needed for.
 #[derive(Clone, Copy, Debug)]
 pub struct MkwriteFault {
@@ -4392,6 +4403,44 @@ impl AddressSpace {
         }
         if exec { crate::pagecache::invalidate_icache(); }
         true
+    }
+
+    /// A debugger's read inside one page of a mapping without any access right (Linux `FOLL_FORCE`). None: `va` is not in such
+    /// a mapping. Nothing is mapped or brought in for it: a page that nobody touched reads as what a touch would find. Guard
+    /// pages (`MADV_GUARD_INSTALL`) and devices are refused.
+    pub fn load_no_access(&self, va: usize, dst: &mut [u8]) -> Option<HiddenLoad> {
+        let r = self.find(va).filter(|r| r.prot & PROT_ACCESS == 0)?;
+        let (idx, at) = ((va - r.start) / PAGE_SIZE, va % PAGE_SIZE);
+        if r.file_cap == usize::MAX || r.map_flags & MAP_GUARD != 0 || dst.len() > PAGE_SIZE - at { return Some(HiddenLoad::Refused); }
+        // SAFETY: a frame that the mapping or a reference taken here holds, and `dst` fits behind `at`.
+        let mut copy = |page: usize| unsafe {
+            core::ptr::copy_nonoverlapping((crate::phys_to_virt(page) as *const u8).add(at), dst.as_mut_ptr(), dst.len())
+        };
+        if let Some(p) = self.virt_to_phys(va).map(|p| p - at) {
+            if !crate::buddy::is_ram(p, PAGE_SIZE) { return Some(HiddenLoad::Refused); }
+            copy(p);
+            return Some(HiddenLoad::Done);
+        }
+        let off = (idx * PAGE_SIZE) as u64;
+        if is_file_backed(r.file_cap) {
+            if let Some(p) = r.cache_pgoff(idx).and_then(|pg| crate::pagecache::lookup(file_key(r.file_cap), pg, false)) {
+                copy(p);
+                crate::pageref::unref_or_free(p, 0);
+                return Some(HiddenLoad::Done);
+            }
+            let len = r.file_len.saturating_sub(off).min(PAGE_SIZE as u64) as usize;
+            return Some(HiddenLoad::File { cap: r.file_cap, pos: r.file_off + off, len, eof: r.map_flags & MAP_EOF_SIGBUS != 0 });
+        }
+        if r.vmo != 0 { return Some(HiddenLoad::Vmo { vmo: r.vmo, off: r.file_off + off }); }
+        if let Some(obj) = r.shm.as_ref() {
+            let pg = r.shm_pgoff + idx;
+            let Some(p) = obj.covers(pg).then(|| obj.get_or_alloc(pg)).flatten() else { return Some(HiddenLoad::Refused) };
+            copy(p);
+            crate::pageref::unref_or_free(p, 0);
+            return Some(HiddenLoad::Done);
+        }
+        dst.fill(0);
+        Some(HiddenLoad::Done)
     }
 
     /// A debugger's store into one page: also where the user may read but not write, if the mapping is private. The page then

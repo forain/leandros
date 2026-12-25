@@ -461,6 +461,37 @@ fn state_in(g: &[(u16, Arc<NfState>)], ns: u16) -> Option<&Arc<NfState>> {
     g.binary_search_by_key(&ns, |x| x.0).ok().map(|i| &g[i].1)
 }
 
+/// Replaced states. A packet may still be evaluated on one, under a lock of the datapath; the reference here is the last,
+/// so that the state is not freed there but by [`free_old`].
+static OLD: Mutex<Vec<Arc<NfState>>> = Mutex::new(Vec::new());
+static OLD_ANY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// `old` is no longer the state of a namespace. Not under a lock: it is freed here when nobody reads it.
+fn retire(old: Arc<NfState>) {
+    {
+        let mut g = OLD.lock();
+        // No memory for the list: whoever reads it last frees it.
+        if g.try_reserve(1).is_ok() { g.push(old); OLD_ANY.store(true, core::sync::atomic::Ordering::Release); }
+    }
+    free_old();
+}
+
+/// Free the replaced states nobody reads any more. The network thread calls it on every pass, without a lock.
+pub fn free_old() {
+    if !OLD_ANY.load(core::sync::atomic::Ordering::Acquire) { return; }
+    loop {
+        let one = {
+            let mut g = OLD.lock();
+            // Nobody can get another reference to a state whose only one is here.
+            let i = g.iter().position(|s| Arc::strong_count(s) == 1);
+            if g.is_empty() { OLD_ANY.store(false, core::sync::atomic::Ordering::Release); }
+            i.map(|i| g.swap_remove(i))
+        };
+        let Some(one) = one else { return };
+        drop(one); // outside the lock
+    }
+}
+
 /// The committed state of `ns`; it does not change under the reader.
 pub(crate) fn state(ns: u16) -> Option<Arc<NfState>> { state_in(&NF.lock(), ns).cloned() }
 
@@ -498,7 +529,7 @@ pub fn forget(ns: u16) {
     let old = g.binary_search_by_key(&ns, |x| x.0).ok().map(|i| g.remove(i));
     refresh_any(&g);
     drop(g);
-    drop(old); // outside the lock
+    if let Some((_, old)) = old { retire(old); } // outside the lock
     crate::nftrack::forget(ns);
 }
 
@@ -748,7 +779,8 @@ pub fn handle(ns: u16, pid: u32, admin: bool, data: &[u8]) -> Result<Vec<Vec<u8>
         };
         refresh_any(&g);
         drop(g);
-        drop(old); // outside the lock
+        drop(base); // our own reference, or it would wait for the network thread
+        if let Some(old) = old { retire(old); } // outside the lock
         return Ok(replies);
     }
     msgs.first().map_or(Ok(Vec::new()), |m| pack(alloc::vec![nlerr(m.whole, pid, ERESTART)]))

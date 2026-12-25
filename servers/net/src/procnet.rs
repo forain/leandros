@@ -29,7 +29,7 @@ use smoltcp::wire::{IpAddress, IpEndpoint};
 
 use super::*;
 use super::iface;
-use super::nldiag::{once, InetRow, Proto, UnixRow};
+use super::nldiag::{once, BssRow, EthLink, InetRow, Proto, UnixRow, WifiLink};
 
 /// Net daemon counters (`netd:` line of /proc/net/nic): passes, the most
 /// frames one pass took from the NICs, targeted vs broadcast readiness wakes.
@@ -314,7 +314,7 @@ fn route(w: &mut Out, ns: u16) {
         w.pad_line(start, 127);
     }
     let links = crate::sysnet::links(ns);
-    for r in crate::tunbe::routes(ns) {
+    for r in crate::tunbe::routes(ns).into_iter().filter(|r| r.table == crate::rules::TABLE_MAIN) {
         let Some(l) = links.iter().find(|l| l.index == r.oif) else { continue };
         let start = w.0.len();
         let _ = write!(w, "{}\t{:08X}\t{:08X}\t{:04X}\t0\t0\t0\t{:08X}\t0\t0\t0",
@@ -467,7 +467,7 @@ fn inet_fam(w: &mut Out, tcp_wanted: bool, v6: bool, ns: u16) {
         let _ = w.write_str("   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops");
         w.pad_line(start, 127);
     }
-    let Some(rows) = inet_rows(tcp_wanted, v6, ns) else { w.0.set_oom(); return };
+    let Some(rows) = inet_rows(tcp_wanted, v6, ns, false) else { w.0.set_oom(); return };
     for (sl, r) in rows.iter().enumerate() {
         let start = w.0.len();
         if tcp_wanted {
@@ -484,8 +484,8 @@ fn inet_fam(w: &mut Out, tcp_wanted: bool, v6: bool, ns: u16) {
     }
 }
 
-/// The TCP or UDP sockets of network namespace `ns`, their owners as the reader sees them. None without memory for the list.
-fn inet_rows(tcp_wanted: bool, v6: bool, ns: u16) -> Option<Vec<InetRow>> {
+/// The TCP or UDP sockets of network namespace `ns`, their owners as the reader sees them; `info`: with `struct tcp_info`. None without memory for the list.
+fn inet_rows(tcp_wanted: bool, v6: bool, ns: u16, info: bool) -> Option<Vec<InetRow>> {
     let want_type = if tcp_wanted { SOCK_STREAM } else { SOCK_DGRAM } as u8;
     let mut rows: Vec<InetRow> = Vec::new();
     for (i, s) in snapshot(if v6 { AF_INET6 } else { AF_INET }, ns)?.into_iter().enumerate() {
@@ -497,23 +497,24 @@ fn inet_rows(tcp_wanted: bool, v6: bool, ns: u16) -> Option<Vec<InetRow>> {
             // on Linux.
             SockState::InetListening { lid, local } if tcp_wanted => Some(InetRow {
                 local: (a16(local.addr), local.port), remote: ([0; 16], 0), st: 0x0A,
-                txq: 0, rxq: crate::listen::backlog(lid).1, uid, inode: s.ofd }),
+                txq: 0, rxq: crate::listen::backlog(lid).1, uid, inode: s.ofd, info: None }),
             SockState::InetConnected { socket_handle, sid, .. } if tcp_wanted => {
                 tcp_info(sid, socket_handle).map(|(st, l, r, tx, rx)| InetRow {
-                    local: ep4(l), remote: ep4(r), st: tcp_st(st), txq: tx, rxq: rx, uid, inode: s.ofd })
+                    local: ep4(l), remote: ep4(r), st: tcp_st(st), txq: tx, rxq: rx, uid, inode: s.ofd, info: None })
             }
             SockState::InetBound { local_endpoint, .. } if !tcp_wanted => Some(InetRow {
                 local: (a16(local_endpoint.addr), local_endpoint.port), remote: ([0; 16], 0),
-                st: 0x07, txq: 0, rxq: 0, uid, inode: s.ofd }),
+                st: 0x07, txq: 0, rxq: 0, uid, inode: s.ofd, info: None }),
             SockState::InetConnected { socket_handle, remote_endpoint, sid } if !tcp_wanted => {
                 let local = udp_local(sid, socket_handle).unwrap_or(([0; 16], s.bound_port));
                 Some(InetRow { local, remote: ep4(remote_endpoint),
                                st: if remote_endpoint.is_some() { 0x01 } else { 0x07 },
-                               txq: 0, rxq: 0, uid, inode: s.ofd })
+                               txq: 0, rxq: 0, uid, inode: s.ofd, info: None })
             }
             _ => None,
         };
-        if let Some(r) = row {
+        if let Some(mut r) = row {
+            if info && tcp_wanted { r.info = Some(crate::try_copy(&crate::tcp_info(&s.state))?); }
             rows.try_reserve(1).ok()?;
             rows.push(r);
         }
@@ -537,7 +538,7 @@ fn inet_rows(tcp_wanted: bool, v6: bool, ns: u16) -> Option<Vec<InetRow>> {
                     if l.or(r).is_some_and(|e| matches!(e.addr, IpAddress::Ipv6(_))) != v6 { continue; }
                     rows.try_reserve(1).ok()?;
                     rows.push(InetRow { local: ep4(l), remote: ep4(r), st: tcp_st(st),
-                                        txq: tx, rxq: rx, uid: root, inode: 0 });
+                                        txq: tx, rxq: rx, uid: root, inode: 0, info: None });
                 }
             }
         }
@@ -549,8 +550,8 @@ fn inet_rows(tcp_wanted: bool, v6: bool, ns: u16) -> Option<Vec<InetRow>> {
 pub(crate) struct SocketsOf(pub(crate) u16);
 
 impl super::nldiag::Sockets for SocketsOf {
-    fn inet(&self, proto: Proto, v6: bool) -> Option<Vec<InetRow>> {
-        let mut rows = if proto == Proto::Raw { Vec::new() } else { inet_rows(proto == Proto::Tcp, v6, self.0)? };
+    fn inet(&self, proto: Proto, v6: bool, info: bool) -> Option<Vec<InetRow>> {
+        let mut rows = if proto == Proto::Raw { Vec::new() } else { inet_rows(proto == Proto::Tcp, v6, self.0, info)? };
         if proto == Proto::Raw {
             for s in snapshot(if v6 { AF_INET6 } else { AF_INET }, self.0)? {
                 let Some(r) = raw_row(&s, v6) else { continue };
@@ -565,13 +566,26 @@ impl super::nldiag::Sockets for SocketsOf {
 
     fn unix(&self) -> Option<Vec<UnixRow>> {
         let mut rows = Vec::new();
-        for (i, s) in snapshot(AF_UNIX, self.0)?.into_iter().enumerate() {
+        let socks = snapshot(AF_UNIX, self.0)?;
+        // The connected ends, to find the other one of each.
+        let mut ends: Vec<(usize, bool, u32)> = Vec::new();
+        ends.try_reserve_exact(socks.len()).ok()?;
+        ends.extend(socks.iter().filter_map(|s| match s.state { SockState::UnixConnected { conn_idx, is_a } => Some((conn_idx, is_a, s.ofd)), _ => None }));
+        ends.sort_unstable();
+        for (i, s) in socks.into_iter().enumerate() {
             if stopped(i) { return None; }
             let (st, at) = match s.state {
                 SockState::UnixListening { bound_idx } => (0x0A, Some(bound_idx)),
                 SockState::UnixConnected { .. } => (0x01, None),
                 SockState::UnixPendingAccept { .. } => (0x02, None),
                 _ => (0x07, None),
+            };
+            let peer = match s.state {
+                SockState::UnixConnected { conn_idx, is_a } => {
+                    let i = ends.partition_point(|e| (e.0, e.1) < (conn_idx, !is_a));
+                    ends.get(i).filter(|e| (e.0, e.1) == (conn_idx, !is_a)).map_or(0, |e| e.2)
+                }
+                _ => 0,
             };
             let mut name = Vec::new();
             if let Some(b) = at.and_then(|i| BOUND_PATHS.lock().get(i).filter(|b| b.in_use).map(|b| (b.path, b.path_len, b.is_abstract))) {
@@ -581,9 +595,54 @@ impl super::nldiag::Sockets for SocketsOf {
                 name.extend_from_slice(&b.0[..end]);
             }
             rows.try_reserve(1).ok()?;
-            rows.push(UnixRow { ty: s.sock_type, st, inode: s.ofd, uid: uid_of(s.pid), name });
+            rows.push(UnixRow { ty: s.sock_type, st, inode: s.ofd, uid: uid_of(s.pid), name, peer });
         }
         Some(rows)
+    }
+}
+
+/// The links of one network namespace, for the generic netlink families. Wi-Fi only in the initial one, and with `net.nl80211=1`.
+pub(crate) struct LinksOf(pub(crate) u16);
+
+fn vec_of<T>(n: usize) -> Option<Vec<T>> { let mut v = Vec::new(); v.try_reserve_exact(n).ok()?; Some(v) }
+
+impl super::nldiag::Links for LinksOf {
+    fn eth(&self) -> Option<Vec<EthLink>> {
+        let links = super::rtnetlink::current_links(self.0);
+        let mut v = vec_of(links.len())?;
+        for l in links {
+            // Only a NIC has a speed.
+            let nic = if self.0 == 0 { drivers::netdev::iter().find(|n| n.ifindex() == l.index) } else { None };
+            let (_, speed, full) = nic.map_or((false, 0, false), |n| n.link());
+            v.push(EthLink { index: l.index, name: crate::try_copy(l.name.as_bytes())?, up: l.running, speed, full });
+        }
+        Some(v)
+    }
+
+    fn has_wifi(&self) -> bool { self.0 == 0 && drivers::nvidia_probe::cmdline_opt("net.nl80211") == Some(1) }
+
+    fn wifi(&self) -> Option<Vec<WifiLink>> {
+        let mut v = vec_of(drivers::netdev::count())?;
+        for n in drivers::netdev::iter() {
+            let Some(b) = drivers::wifi_api::backend(n.ifindex()) else { continue };
+            let s = b.state();
+            let on = s.state == netctl_abi::wifi_state::CONNECTED;
+            v.push(WifiLink { index: n.ifindex(), name: crate::try_copy(n.name().as_bytes())?, mac: b.mac().unwrap_or([0; 6]), bssid: on.then_some(s.bssid),
+                              ssid: crate::try_copy(s.ssid())?, freq: s.freq_mhz as u32, dbm: s.signal_dbm, kbps: s.tx_rate_kbps });
+        }
+        Some(v)
+    }
+
+    fn seen(&self) -> Option<Vec<BssRow>> {
+        let mut v = Vec::new();
+        for n in drivers::netdev::iter() {
+            let Some(b) = drivers::wifi_api::backend(n.ifindex()) else { continue };
+            let mut l = Vec::new();
+            b.bss_snapshot(&mut l);
+            v.try_reserve(l.len()).ok()?;
+            for x in &l { v.push(BssRow { index: n.ifindex(), bssid: x.bssid, ssid: crate::try_copy(x.ssid())?, freq: x.freq_mhz as u32, dbm: x.signal_dbm as i16 }); }
+        }
+        Some(v)
     }
 }
 
@@ -591,8 +650,9 @@ impl super::nldiag::Sockets for SocketsOf {
 /// (TCP_CLOSE), or 1 with the peer after a connect.
 fn raw_row(s: &Snap, v6: bool) -> Option<InetRow> {
     if s.sock_type != SOCK_RAW as u8 || !matches!(s.state, SockState::IcmpUnbound | SockState::IcmpBound { .. }) { return None; }
-    let (src, remote, st) = icmpconn::of(s.ofd).map_or(([0; 16], ([0; 16], 0), 7), |p| (a16(p.src), (a16(p.ip), p.port), 1));
-    Some(InetRow { local: (src, if v6 { 58 } else { 1 }), remote, st, txq: 0, rxq: 0, uid: uid_of(s.pid), inode: s.ofd })
+    let src = icmpconn::src(s.ofd).map_or([0; 16], a16);
+    let (remote, st) = icmpconn::of(s.ofd).map_or((([0; 16], 0), 7), |p| ((a16(p.ip), p.port), 1));
+    Some(InetRow { local: (src, if v6 { 58 } else { 1 }), remote, st, txq: 0, rxq: 0, uid: uid_of(s.pid), inode: s.ofd, info: None })
 }
 
 /// /proc/net/raw: the AF_INET SOCK_RAW sockets.

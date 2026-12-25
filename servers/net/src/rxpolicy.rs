@@ -17,7 +17,10 @@ pub enum NifAction {
     /// No stack yet, but the driver now knows its MAC: build the stack,
     /// then poll it.
     InitStack,
-    /// No stack (no MAC yet) or administratively down: drop what the
+    /// Administratively down with a stack: drop what the driver received
+    /// as for `Discard`, and run the timers of the stack's sockets.
+    Timers,
+    /// No stack (no MAC yet): drop what the
     /// driver received, at most [`DISCARD_MAX`] frames per pass, so the
     /// ring never stays "pending" for a stack that will not read it.
     Discard,
@@ -35,7 +38,7 @@ pub const REARM_MAX: u32 = 64;
 pub const REARM_PARK_NS: u64 = 1_000_000;
 
 pub fn nif_action(has_stack: bool, admin_down: bool, has_mac: bool) -> NifAction {
-    if admin_down { return NifAction::Discard; }
+    if admin_down { return if has_stack { NifAction::Timers } else { NifAction::Discard }; }
     if has_stack { return NifAction::Poll; }
     if has_mac { NifAction::InitStack } else { NifAction::Discard }
 }

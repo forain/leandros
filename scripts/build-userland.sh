@@ -38,7 +38,7 @@ fi
 # ABI): no_std crates linked against static musl (<arch>-unknown-linux-musl)
 # through the clang/lld linker wrapper, the same path as spawnwedge/killmt. Their
 # start-up is musl's crt1 -> `main`; userland/muslrt holds the shared pieces.
-MUSL_LINKED=(polltest abitest membartest fdmaxtest mqtest sysvtest pipebw conloss ptytest forktest shmtest racetest mmapbench ping waittest sigchldtest jobtest exectest smpwaketest idletest drmsmoke v3dmmutest v3dcputest v3dbocnt gpuqtest evtest2 uinputtest evsplit vttest venustest uptrtest i915test amdfaketest strtest pthreadtest timertest vdsotest sigtest sigtest2 epolltest wakepolltest kvmtest hevcstatelesstest privtest usbfstest nettest)
+MUSL_LINKED=(polltest abitest membartest fdmaxtest mqtest sysvtest pipebw conloss ptytest forktest shmtest racetest mmapbench ping waittest sigchldtest jobtest exectest smpwaketest idletest drmsmoke v3dmmutest v3dcputest v3dbocnt gpuqtest evtest2 uinputtest evsplit vttest venustest uptrtest i915test amdfaketest strtest pthreadtest timertest vdsotest sigtest sigtest2 epolltest wakepolltest kvmtest hevcstatelesstest privtest usbfstest nettest udptest syscalltest)
 
 EXCLUDE_ARGS=()
 for prog in "${MUSL_LINKED[@]}"; do
@@ -123,9 +123,6 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     "$CCT" -O2 -s -Wall -o "${OUT}/ip6test" userland/ip6test/ip6test.c
     # udpselftest: UDP to our own interface IP is delivered locally; an unresolved next hop does not block the socket.
     "$CCT" -O2 -s -Wall -o "${OUT}/udpselftest" userland/udpselftest/udpselftest.c
-    # udptest: UDP semantics, EPOLLET edges of UDP/ICMP/listeners (checked against a host kernel).
-    echo "[userland] Building udptest (clang $ZT)..."
-    "$CCT" -O2 -s -Wall -o "${OUT}/udptest" userland/udptest/udptest.c
     # wakelat: wakeup latency of wait4/waitid/pipe/socket/poll/epoll/futex/signal/nanosleep, affinity.
     echo "[userland] Building wakelat (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/wakelat" userland/wakelat/wakelat.c -lpthread
@@ -163,9 +160,6 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     # vdectest (lane v4l2m2m): V4L2 m2m framework + media requests against the virtual vdec-test decoder.
     echo "[userland] Building vdectest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/vdectest" userland/vdectest/vdectest.c
-    # syscalltest: splice/tee/vmsplice, rseq and pidfd (checked against a host kernel).
-    echo "[userland] Building syscalltest (clang $ZT)..."
-    "$CCT" -O2 -s -Wall -o "${OUT}/syscalltest" userland/syscalltest/syscalltest.c
     # uaccesstest: read(2)/write(2) on never-touched user pages (console, pipe, file, socket, pty).
     echo "[userland] Building uaccesstest (clang $ZT)..."
     "$CCT" -O2 -s -Wall -o "${OUT}/uaccesstest" userland/uaccesstest/uaccesstest.c
@@ -279,7 +273,7 @@ if scripts/toolchain/ensure.sh "${ZT%%-*}"; then
     echo "[userland] Building serrx (clang $ZT)..."
     "$CCT" -Os -s -Wall -o "${OUT}/serrx" userland/serrx/serrx.c
 else
-    echo "[userland] WARNING: clang/musl toolchain unavailable — udptest/netcheck/sndtest/syscalltest/chroottest/kexectest/kexec not built"
+    echo "[userland] WARNING: clang/musl toolchain unavailable — netcheck/sndtest/chroottest/kexectest/kexec not built"
 fi
 
 echo ""

@@ -126,6 +126,8 @@ pub struct Socket<'a> {
     hop_limit: Option<u8>,
     /// LEANDROS: the only source heard (a connected raw socket).
     peer: Option<IpAddress>,
+    /// LEANDROS: the address of a bound socket: the only destination heard, and the source.
+    local: Option<IpAddress>,
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -141,6 +143,7 @@ impl<'a> Socket<'a> {
             endpoint: Default::default(),
             hop_limit: None,
             peer: None,
+            local: None,
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
@@ -156,6 +159,17 @@ impl<'a> Socket<'a> {
     /// LEANDROS: hear only `peer` from now on, or everyone again. What is queued stays.
     pub fn set_peer(&mut self, peer: Option<IpAddress>) {
         self.peer = peer;
+    }
+
+    /// LEANDROS: hear only what is sent to `local` from now on and send from it (unless it is a multicast or broadcast
+    /// address), or clear that. What is queued stays.
+    pub fn set_local(&mut self, local: Option<IpAddress>) {
+        self.local = local;
+    }
+
+    /// LEANDROS: see `set_local`.
+    pub fn local(&self) -> Option<IpAddress> {
+        self.local
     }
 
     /// Register a waker for receive operations.
@@ -435,7 +449,7 @@ impl<'a> Socket<'a> {
     /// Filter determining which packets received by the interface are appended to
     /// the given sockets received buffer.
     pub(crate) fn accepts(&self, _cx: &mut Context, ip_repr: &IpRepr, icmp_repr: &IcmpRepr) -> bool {
-        if self.peer.is_some_and(|p| p != ip_repr.src_addr()) {
+        if self.peer.is_some_and(|p| p != ip_repr.src_addr()) || self.local.is_some_and(|l| l != ip_repr.dst_addr()) {
             return false;
         }
         match (&self.endpoint, icmp_repr) {
@@ -564,6 +578,7 @@ impl<'a> Socket<'a> {
         F: FnOnce(&mut Context, (IpRepr, IcmpRepr)) -> Result<(), E>,
     {
         let hop_limit = self.hop_limit.unwrap_or(64);
+        let local = self.local.filter(|a| a.is_unicast());
         let res = self.tx_buffer.dequeue_with(|remote_endpoint, packet_buf| {
             net_trace!(
                 "icmp:{}: sending {} octets",
@@ -573,7 +588,8 @@ impl<'a> Socket<'a> {
             match *remote_endpoint {
                 #[cfg(feature = "proto-ipv4")]
                 IpAddress::Ipv4(dst_addr) => {
-                    let src_addr = match cx.get_source_address_ipv4(&dst_addr) {
+                    let bound = match local { Some(IpAddress::Ipv4(a)) => Some(a), _ => None };
+                    let src_addr = match bound.or_else(|| cx.get_source_address_ipv4(&dst_addr)) {
                         Some(addr) => addr,
                         None => {
                             net_trace!(
@@ -615,7 +631,8 @@ impl<'a> Socket<'a> {
                 }
                 #[cfg(feature = "proto-ipv6")]
                 IpAddress::Ipv6(dst_addr) => {
-                    let src_addr = match cx.get_source_address_ipv6(&dst_addr) {
+                    let bound = match local { Some(IpAddress::Ipv6(a)) => Some(a), _ => None };
+                    let src_addr = match bound.or_else(|| cx.get_source_address_ipv6(&dst_addr)) {
                         Some(addr) => addr,
                         None => {
                             net_trace!(
@@ -903,6 +920,33 @@ mod test_ipv4 {
         // Ensure that a packet with an identifier that isn't the bound
         // ID is not accepted
         assert!(!socket.accepts(cx, &REMOTE_IPV4_REPR, &icmp_repr.into()));
+    }
+
+    /// LEANDROS: `set_local`.
+    #[rstest]
+    #[case::ethernet(Medium::Ethernet)]
+    #[cfg(feature = "medium-ethernet")]
+    fn a_local_address_is_heard_and_sent_from(#[case] medium: Medium) {
+        let (mut iface, _, _) = setup(medium);
+        let cx = iface.context();
+        let mut bytes = [0xff; 24];
+        ECHOV4_REPR.emit(&mut Icmpv4Packet::new_unchecked(&mut bytes[..]), &ChecksumCapabilities::default());
+        let other = Ipv4Address([192, 168, 1, 77]);
+        let own = cx.get_source_address_ipv4(&REMOTE_IPV4).unwrap();
+        // The bound address, whether it is heard, and what a message is sent from.
+        for (local, heard, from) in [(None, true, own), (Some(LOCAL_IPV4), true, LOCAL_IPV4), (Some(other), false, other),
+                                     (Some(Ipv4Address([224, 0, 0, 1])), false, own)] {
+            for endpoint in [Endpoint::Raw, Endpoint::Ident(0x1234)] {
+                let mut socket = socket(buffer(1), buffer(1));
+                assert_eq!(socket.bind(endpoint), Ok(()));
+                socket.set_local(local.map(IpAddress::Ipv4));
+                assert_eq!(socket.accepts(cx, &REMOTE_IPV4_REPR, &ECHOV4_REPR.into()), heard, "{local:?}");
+                assert_eq!(socket.send_slice(&bytes, REMOTE_IPV4.into()), Ok(()));
+                let mut sent = None;
+                assert_eq!(socket.dispatch(cx, |_, (ip, _)| { sent = Some(ip.src_addr()); Ok::<_, ()>(()) }), Ok(()));
+                assert_eq!(sent, Some(IpAddress::Ipv4(from)), "{local:?}");
+            }
+        }
     }
 
     #[rstest]

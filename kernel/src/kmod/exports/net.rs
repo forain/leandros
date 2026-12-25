@@ -2,6 +2,7 @@
 use super::*;
 
 
+use kmod_abi::KRxAll;
 use crate::kmod::gate::{Class, Gate};
 use core::sync::atomic::AtomicU32;
 
@@ -10,6 +11,8 @@ pub(super) struct ModNetif {
     gate: Arc<Gate>,
     mac: Option<[u8; 6]>,
     last_gen: AtomicU32,
+    /// A `KRxAll`, 0 = the driver has none.
+    rx_all: AtomicUsize,
 }
 
 /// Write-once-per-load slots (leaked boxes); a netif's `dev` is its slot index. A slot is only
@@ -58,6 +61,13 @@ pub(super) static MOD_OPS: drivers::netdev::NetifOps = drivers::netdev::NetifOps
         let n = m.gate.call(Class::Upper, || (m.ops.info)(m.ctx, buf.as_mut_ptr(), buf.len())).unwrap_or(0).min(buf.len());
         out.push_str(&String::from_utf8_lossy(&buf[..n]));
     },
+    rx_all: |d, on| {
+        let m = mn(d);
+        let f = m.rx_all.load(Ordering::Acquire);
+        if f == 0 { return false; }
+        let f = unsafe { core::mem::transmute::<usize, KRxAll>(f) };
+        m.gate.call(Class::Upper, || f(m.ctx, on)).unwrap_or(false)
+    },
 };
 
 /// Unload step 2 (and failed init): remove the module's netif. The slot reads as absent at once, the
@@ -93,7 +103,7 @@ pub extern "C" fn kapi_netdev_register(owner: KmodId, kind: u32, prefix: *const 
     let mut mb = [0u8; 6];
     let mac = if (ops.mac)(ctx, mb.as_mut_ptr()) { Some(mb) } else { None };
     let k = if kind == KNET_WIFI { drivers::netdev::Kind::Wifi } else { drivers::netdev::Kind::Wired };
-    let mk = || Box::into_raw(Box::new(ModNetif { ops, ctx, name, gate: gate.clone(), mac, last_gen: AtomicU32::new(0) })) as usize;
+    let mk = || Box::into_raw(Box::new(ModNetif { ops, ctx, name, gate: gate.clone(), mac, last_gen: AtomicU32::new(0), rx_all: AtomicUsize::new(0) })) as usize;
     let slot = {
         let _g = MOD_NETIF_LOCK.lock();
         let Some(i) = MOD_NETIF.iter().position(|s| s.load(Ordering::Acquire) == 0) else { return -12 };
@@ -114,6 +124,15 @@ pub extern "C" fn kapi_netdev_register(owner: KmodId, kind: u32, prefix: *const 
     }
 }
 
+/// The netif `id` that module `owner` has registered can hand over the frames for every address. 0 or -errno.
+#[no_mangle]
+pub extern "C" fn kapi_netdev_set_rx_all(owner: KmodId, id: u32, f: KRxAll) -> i32 {
+    let Some(n) = drivers::netdev::get(id as usize) else { return -19 };
+    let Some(gate) = crate::kmod::gate::get(crate::kmod::gate::owner(owner)) else { return -19 };
+    if !core::ptr::eq(n.ops, &MOD_OPS) || !Arc::ptr_eq(&mn(n.dev).gate, &gate) { return -22; }
+    mn(n.dev).rx_all.store(f as usize, Ordering::Release);
+    0
+}
 #[no_mangle]
 pub extern "C" fn kapi_netdev_kick() { drivers::netdev::kick(); }
 #[no_mangle]

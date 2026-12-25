@@ -166,3 +166,14 @@ fn tsc_scaling() {
     assert!(s.write(5_000, 11, 1_000, host).1);
     assert!(!s.write(5_000, 12, 500, 1_500_000).1);
 }
+
+#[test]
+fn stable_flag_needs_one_rate_and_one_offset() {
+    // Same rate, same offset: one clock. Absent vCPUs (rate 0) do not count.
+    assert!(one_clock(&[2_000_000, 2_000_000, 0], &[5, 5, 99]));
+    // Same rate, different offsets (a guest wrote one vCPU's TSC or TSC_ADJUST): not one clock.
+    assert!(!one_clock(&[2_000_000, 2_000_000], &[5, 6]));
+    // Different rates.
+    assert!(!one_clock(&[2_000_000, 1_000_000], &[5, 5]));
+    assert!(one_clock(&[0, 0], &[1, 2]));
+}

@@ -396,7 +396,7 @@ fn send(ofd: u32, data: Vec<u8>, (to, named): ((u32, u32), bool)) -> Message {
     if matches!(proto, crate::nldiag::NETLINK_GENERIC | crate::nldiag::NETLINK_SOCK_DIAG) {
         // Read it before more is asked for: there is no room for an answer.
         if NL.lock().get(&ofd).is_some_and(|s| s.qbytes > s.rcvbuf) { return err_reply(-105); }
-        let replies = if proto == crate::nldiag::NETLINK_GENERIC { crate::nldiag::generic(data, pid) } else {
+        let replies = if proto == crate::nldiag::NETLINK_GENERIC { crate::nldiag::generic(data, pid, &crate::procnet::LinksOf(ns)) } else {
             crate::nldiag::sock_diag(data, pid, &crate::procnet::SocketsOf(ns))
         };
         let Ok(replies) = replies else { return err_reply(-105) };
@@ -410,7 +410,7 @@ fn send(ofd: u32, data: Vec<u8>, (to, named): ((u32, u32), bool)) -> Message {
     let (mut addrs6, mut routes6) = if ns == 0 { (crate::ip6::addrs6(), crate::ip6::routes6()) } else { (crate::ip6::lo_addrs6(ns), alloc::vec::Vec::new()) };
     addrs6.extend(crate::tunbe::addrs6(ns));
     routes6.extend(crate::tunbe::routes6(ns));
-    let env = rt::Env { addrs6: &addrs6, routes6: &routes6, route6: &|d| if ns == 0 { crate::ip6::lookup6(d) } else { None }, links: &links, routes: &routes, route: &|d| if ns == 0 { rt::route_lookup(d) } else { None }, lo_set: &lo_set, neighs: &|| crate::procstat::neighbours(ns),
+    let env = rt::Env { addrs6: &addrs6, routes6: &routes6, route6: &|d| if ns == 0 { crate::ip6::lookup6(d) } else { None }, links: &links, rules: &|| crate::vif::rules_of(ns), routes: &routes, route: &|d| if ns == 0 { rt::route_lookup(d) } else { None }, lo_set: &lo_set, neighs: &|| crate::procstat::neighbours(ns),
         apply: &|op| crate::tunbe::rtnl_apply(ns, op),
         admin };
     let tr = nltrace();

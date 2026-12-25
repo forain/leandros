@@ -4,6 +4,7 @@
 //!
 //!   abitest              all cases
 //!   abitest aio          Linux AIO, on a kernel booted with aio=1
+//!   abitest uring        io_uring, on a kernel booted with io_uring=1
 //!
 //! Each case prints "<name>: PASS" or "<name>: FAIL (got N, want M)"; the exit
 //! status is the number of failures. All values are the raw kernel's -errno.
@@ -15,6 +16,7 @@
 #[path = "../../muslrt/rt.rs"]
 mod rt;
 mod aio;
+mod uring;
 use rt::raw_syscall;
 
 extern "C" {
@@ -675,11 +677,13 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     if argc > 1 {
         match core::ffi::CStr::from_ptr((*argv.add(1)).cast()).to_bytes() {
             b"aio" => { aio::on(); return FAILED; }
+            b"uring" => { uring::on(); return FAILED; }
             b"aionr" => return aio::count(),
             _ => {}
         }
     }
     aio::off();
+    uring::off();
     sockets();
     linger();
     many_ends();

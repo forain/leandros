@@ -7,8 +7,12 @@ const TCP: u8 = 6;
 const UDP: u8 = 17;
 const ICMP6: u8 = 58;
 
+/// An IPv4 protocol without ports whose packets stay valid with another address: neither its checksum covers the addresses
+/// (UDP-Lite, DCCP), nor does it speak about them (ICMP, IGMP, AH).
+pub(crate) const fn plain(proto: u8) -> bool { !matches!(proto, 0 | ICMP | 2 | TCP | UDP | 33 | 51 | ICMP6 | 136) }
+
 /// Where an error goes from and to, and the packet it quotes: protocol, sender and receiver with their ports.
-/// An echo request has its id in place of both.
+/// An echo request has its id in place of both, a `plain` protocol 0.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Error<const N: usize> { pub src: [u8; N], pub dst: [u8; N], pub proto: u8, pub from: ([u8; N], u16), pub to: ([u8; N], u16) }
 
@@ -21,7 +25,8 @@ fn at<const N: usize>(f: &[u8]) -> Option<At> {
     if f.len() < if N == 4 { 34 } else { 54 } { return None; }
     let (icmp, end) = if N == 4 {
         let hl = (f[14] & 15) as usize * 4;
-        if hl < 20 || f[23] != ICMP { return None; }
+        // Of a fragmented error only the first part has headers, and the checksum covers all.
+        if hl < 20 || f[23] != ICMP || be16(f, 20) & 0x3fff != 0 { return None; }
         (14 + hl, 14 + be16(f, 16) as usize)
     } else {
         if f[20] != ICMP6 { return None; }
@@ -29,6 +34,8 @@ fn at<const N: usize>(f: &[u8]) -> Option<At> {
     };
     let ip = icmp + 8;
     if end > f.len() || end < ip + 20 || f[ip] >> 4 != if N == 4 { 4 } else { 6 } { return None; }
+    // The quoted packet may be a fragment, but has to be the first one.
+    if N == 4 && be16(f, ip + 6) & 0x1fff != 0 { return None; }
     let l4 = ip + if N == 4 { (f[ip] & 15) as usize * 4 } else { 40 };
     (l4 >= ip + 20 && end >= l4 + 8).then_some(At { icmp, ip, l4, end })
 }
@@ -46,6 +53,7 @@ pub(crate) fn read<const N: usize>(f: &[u8]) -> Option<Error<N>> {
         TCP | UDP => (be16(f, a.l4), be16(f, a.l4 + 2)),
         ICMP if N == 4 && f[a.l4] == 8 => (be16(f, a.l4 + 4), be16(f, a.l4 + 4)),
         ICMP6 if N == 16 && f[a.l4] == 128 => (be16(f, a.l4 + 4), be16(f, a.l4 + 4)),
+        _ if N == 4 && plain(proto) => (0, 0),
         _ => return None,
     };
     Some(Error { src: ip(14 + o), dst: ip(14 + o + N), proto, from: (ip(a.ip + o), sp), to: (ip(a.ip + o + N), dp) })
@@ -60,10 +68,11 @@ pub(crate) fn write<const N: usize>(f: &mut alloc::vec::Vec<u8>, e: &Error<N>) -
     let ttl = &mut f[if N == 4 { 22 } else { 21 }];
     *ttl = ttl.saturating_sub(1);
     for (o, ip) in [(14 + o, &e.src), (14 + o + N, &e.dst), (a.ip + o, &e.from.0), (a.ip + o + N, &e.to.0)] { f[o..o + N].copy_from_slice(ip); }
-    if matches!(f[a.ip + if N == 4 { 9 } else { 6 }], TCP | UDP) {
+    let proto = f[a.ip + if N == 4 { 9 } else { 6 }];
+    if matches!(proto, TCP | UDP) {
         f[a.l4..a.l4 + 2].copy_from_slice(&e.from.1.to_be_bytes());
         f[a.l4 + 2..a.l4 + 4].copy_from_slice(&e.to.1.to_be_bytes());
-    } else { f[a.l4 + 4..a.l4 + 6].copy_from_slice(&e.from.1.to_be_bytes()); }
+    } else if N == 16 || !plain(proto) { f[a.l4 + 4..a.l4 + 6].copy_from_slice(&e.from.1.to_be_bytes()); }
     // The quoted IP header, the ICMP message, which covers it, and the outer header.
     if N == 4 { put(f, a.ip + 10, a.ip..a.l4, 0); }
     let pseudo = if N == 4 { 0 } else { sum(&f[22..54]) + (a.end - 54) as u32 + ICMP6 as u32 };

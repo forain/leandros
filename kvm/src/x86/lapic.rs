@@ -316,6 +316,16 @@ impl Lapic {
         if v & 0xf0 > self.ppr() & 0xf0 { Some(v) } else { None }
     }
 
+    /// The pending vector that only the TPR holds back: lowering CR8 delivers it (no in-service vector of its class or
+    /// above). The hardware's virtual interrupt (V_IRQ with V_INTR_PRIO, V_IGN_TPR clear) is armed with it, so the guest
+    /// exits when it writes CR8 low enough, not at its next unrelated exit.
+    pub fn tpr_held_vector(&self) -> Option<u8> {
+        if !self.enabled() { return None; }
+        let v = self.highest_irr()?;
+        if v & 0xf0 > self.ppr() & 0xf0 { return None; }
+        if v & 0xf0 > self.highest_isr().unwrap_or(0) & 0xf0 { Some(v) } else { None }
+    }
+
     /// Interrupt acknowledge: IRR -> ISR for the deliverable vector.
     pub fn ack(&mut self) -> Option<u8> {
         let v = self.pending_vector()?;

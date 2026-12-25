@@ -12,13 +12,13 @@ extern "C" {
 }
 
 #[cfg(target_arch = "x86_64")]
-mod n {
+pub mod n {
     pub const SETUP: i64 = 206; pub const DESTROY: i64 = 207; pub const GETEVENTS: i64 = 208;
     pub const SUBMIT: i64 = 209; pub const CANCEL: i64 = 210; pub const PGETEVENTS: i64 = 333;
     pub const EVENTFD2: i64 = 290; pub const MUNMAP: i64 = 11;
 }
 #[cfg(target_arch = "aarch64")]
-mod n {
+pub mod n {
     pub const SETUP: i64 = 0; pub const DESTROY: i64 = 1; pub const GETEVENTS: i64 = 4;
     pub const SUBMIT: i64 = 2; pub const CANCEL: i64 = 3; pub const PGETEVENTS: i64 = 292;
     pub const EVENTFD2: i64 = 19; pub const MUNMAP: i64 = 215;
@@ -70,6 +70,16 @@ unsafe fn in_use() -> i64 {
     sc(nr::CLOSE, fd, 0, 0, 0, 0);
     b[..k.max(0) as usize].iter().take_while(|c| c.is_ascii_digit()).fold(0, |a, c| a * 10 + (c - b'0') as i64)
 }
+/// The threads of this process, from /proc/self/status.
+pub unsafe fn threads() -> i64 {
+    let fd = sc(nr::OPENAT, AT_FDCWD, b"/proc/self/status\0".as_ptr() as i64, 0, 0, 0);
+    if fd < 0 { return fd; }
+    let mut b = [0u8; 4096];
+    let k = sc(nr::READ, fd, b.as_mut_ptr() as i64, 4096, 0, 0).max(0) as usize;
+    sc(nr::CLOSE, fd, 0, 0, 0, 0);
+    let Some(i) = b[..k].windows(8).position(|w| w == b"Threads:") else { return -1 };
+    b[i + 8..k].iter().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).fold(0, |a, c| a * 10 + (c - b'0') as i64)
+}
 /// [`in_use`] once it is `want`, or after 2 s: an address space may go a little later than its last process is waited for.
 unsafe fn settled(want: i64) -> i64 {
     for _ in 0..200 { if in_use() == want { break; } usleep(10_000); }
@@ -86,6 +96,87 @@ pub unsafe fn off() {
 
 extern "C" fn waiter(p: *mut u8) -> *mut u8 { unsafe { let mut e = [NONE]; events(p as u64, 1, &mut e, 10_000) as *mut u8 } }
 extern "C" fn on_alarm(_: i32) {}
+
+/// Reads and writes with O_DIRECT are done by threads of the process, several at once.
+unsafe fn direct(ctx: u64) {
+    #[cfg(target_arch = "x86_64")]
+    const O_DIRECT: i64 = 0o40000;
+    #[cfg(target_arch = "aarch64")]
+    const O_DIRECT: i64 = 0o200000;
+    let path = b"/root/abitest-aio\0";
+    let fd = sc(nr::OPENAT, AT_FDCWD, path.as_ptr() as i64, 0o1102 | O_DIRECT, 0o600, 0);
+    check(b"O_DIRECT: open\0", (fd >= 0) as i64, 1);
+    if fd < 0 { return; }
+    let m = sc6(nr::MMAP, [0, 6 * 4096, 3, 0x22, -1, 0]) as *mut u8;
+    for i in 0..3 * 4096 { m.add(i).write_volatile((i / 4096) as u8 + 1); }
+    let mut c = [0, 1, 2].map(|i| cb(PWRITE, fd, m.add(i * 4096), 4096, i as i64 * 4096, i as u64));
+    let mut e = [NONE; 4];
+    let mut all = |c: &mut [Iocb; 3]| {
+        let l = [&mut c[0] as *mut Iocb, &mut c[1], &mut c[2]];
+        let r = sc(n::SUBMIT, ctx as i64, 3, l.as_ptr() as i64, 0, 0);
+        if r != 3 { return r; }
+        let mut got = 0;
+        while got < 3 { let r = events(ctx, 1, &mut e, 10_000); if r <= 0 { break; } for x in &e[..r as usize] { if x.res == 4096 { got += 1; } else { return x.res; } } }
+        got
+    };
+    check(b"O_DIRECT: three writes\0", all(&mut c), 3);
+    check(b"O_DIRECT: threads of the process do them\0", (threads() > 1) as i64, 1);
+    for (i, c) in c.iter_mut().enumerate() { *c = cb(PREAD, fd, m.add((3 + i) * 4096), 4096, i as i64 * 4096, i as u64); }
+    check(b"O_DIRECT: three reads\0", all(&mut c), 3);
+    check(b"O_DIRECT: the bytes\0", (0..3 * 4096).all(|i| m.add(3 * 4096 + i).read_volatile() == (i / 4096) as u8 + 1) as i64, 1);
+    // Closed at once after the call: the operation has a file of its own.
+    submit(ctx, &mut c[0]);
+    sc(nr::CLOSE, fd, 0, 0, 0, 0);
+    let r = events(ctx, 1, &mut e, 10_000);
+    check(b"O_DIRECT: close after the call\0", if r == 1 { e[0].res } else { r }, 4096);
+    sc(n::MUNMAP, m as i64, 6 * 4096, 0, 0, 0);
+    sc(nr::UNLINKAT, AT_FDCWD, path.as_ptr() as i64, 0, 0, 0);
+}
+
+/// Writes that io_submit has taken are done also if the process ends, or has another program, at once after it.
+unsafe fn owed(name: &[u8], leave: unsafe fn()) {
+    #[cfg(target_arch = "x86_64")]
+    const O_DIRECT: i64 = 0o40000;
+    #[cfg(target_arch = "aarch64")]
+    const O_DIRECT: i64 = 0o200000;
+    const N: usize = 32;
+    const LEN: usize = 128 << 10;
+    let path = b"/root/abitest-aio2\0";
+    let fd = sc(nr::OPENAT, AT_FDCWD, path.as_ptr() as i64, 0o1102 | O_DIRECT, 0o600, 0);
+    let m = sc6(nr::MMAP, [0, LEN as i64, 3, 0x22, -1, 0]) as *mut u8;
+    core::ptr::write_bytes(m, 0x5a, LEN);
+    let p = fork();
+    if p == 0 {
+        let (_, ctx) = setup(N as i64);
+        let mut c: [Iocb; N] = core::array::from_fn(|i| cb(PWRITE, fd, m, LEN, (i * LEN) as i64, i as u64));
+        let mut l = [core::ptr::null_mut::<Iocb>(); N];
+        for (l, c) in l.iter_mut().zip(&mut c) { *l = c; }
+        if sc(n::SUBMIT, ctx as i64, N as i64, l.as_ptr() as i64, 0, 0) != N as i64 { sc(nr::EXIT, 255, 0, 0, 0, 0); }
+        leave();
+        sc(nr::EXIT, 255, 0, 0, 0, 0);
+    }
+    let mut st = 0;
+    waitpid(p, &mut st, 0);
+    let mut good = 0;
+    if st & 0x7f == 0 && st >> 8 != 255 {
+        for i in 0..N {
+            core::ptr::write_bytes(m, 0, LEN);
+            let r = one_read(fd, m, LEN, (i * LEN) as i64);
+            if r == LEN as i64 && (0..LEN).all(|k| m.add(k).read_volatile() == 0x5a) { good += 1; }
+        }
+    }
+    check(name, good, N as i64);
+    sc(nr::CLOSE, fd, 0, 0, 0, 0);
+    sc(n::MUNMAP, m as i64, LEN as i64, 0, 0, 0);
+    sc(nr::UNLINKAT, AT_FDCWD, path.as_ptr() as i64, 0, 0, 0);
+}
+unsafe fn one_read(fd: i64, b: *mut u8, len: usize, off: i64) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    const PREAD64: i64 = 17;
+    #[cfg(target_arch = "aarch64")]
+    const PREAD64: i64 = 67;
+    sc(PREAD64, fd, b as i64, len as i64, off, 0)
+}
 
 pub unsafe fn on() {
     let before = in_use();
@@ -146,6 +237,8 @@ pub unsafe fn on() {
     let mut e = [NONE; 4];
     check(b"cancel: nothing runs\0", sc(n::CANCEL, ctx as i64, l[0] as i64, e.as_mut_ptr() as i64, 0, 0), EINVAL);
     check(b"getevents: what there is\0", events(ctx, 0, &mut e, 0), 1);
+
+    direct(ctx);
 
     let efd = sc(n::EVENTFD2, 0, 0o4000, 0, 0, 0);
     let mut c = cb(PREAD, fd, bp, 1, 0, 10); c.flags = 1; c.resfd = efd as u32;
@@ -248,5 +341,11 @@ pub unsafe fn on() {
     check(b"nothing is left at the end\0", in_use(), before);
     for f in [fd, ro, efd] { sc(nr::CLOSE, f, 0, 0, 0, 0); }
     sc(nr::UNLINKAT, AT_FDCWD, path.as_ptr() as i64, 0, 0, 0);
+    owed(b"O_DIRECT writes, then exit_group: all are done\0", || { sc(nr::EXIT, 0, 0, 0, 0, 0); });
+    owed(b"O_DIRECT writes, then execve: all are done\0", || {
+        let a = [b"abitest\0".as_ptr(), b"aionr\0".as_ptr(), core::ptr::null()];
+        let env = [core::ptr::null::<u8>()];
+        sc(nr::EXECVE, b"/bin/abitest\0".as_ptr() as i64, a.as_ptr() as i64, env.as_ptr() as i64, 0, 0);
+    });
     printf(b"abitest aio: done\n\0".as_ptr());
 }

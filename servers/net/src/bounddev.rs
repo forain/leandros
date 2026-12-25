@@ -23,6 +23,7 @@ pub(crate) fn nic_gone(sid: Sid) {
     let dev = vif::ifindex(sid);
     SOCK_OPTS.change(|o| crate::devopt::after_nic_gone(o.dev_ns, o.dev, dev).map(|dev| SockOpts { dev, ..*o }));
     listen::nic_gone(dev);
+    vif::forget_routes(sid);
 }
 
 /// The stack description `ofd` of namespace `ns` is bound to, None when it is not. Takes that stack's lock.
@@ -37,10 +38,14 @@ fn sid_of(ns: u16, dev: u32) -> Result<Option<Sid>, i32> {
 pub(crate) fn allows(dev: u32, sid: Sid) -> bool { dev == 0 || vif::ifindex(sid) == dev }
 
 /// The stack a packet of `ofd` to `dst` leaves through.
-pub(crate) fn route(ns: u16, ofd: u32, dst: IpAddress) -> Result<Sid, i32> {
+pub(crate) fn route(ns: u16, ofd: u32, dst: IpAddress) -> Result<Sid, i32> { route_from(ns, ofd, None, dst) }
+
+/// [`route`] for a socket with the address `src`.
+pub(crate) fn route_from(ns: u16, ofd: u32, src: Option<IpAddress>, dst: IpAddress) -> Result<Sid, i32> {
+    let src = match src { Some(IpAddress::Ipv4(a)) => a.0, _ => [0; 4] };
     match sid(ns, ofd)? {
-        Some(s) => if reaches(ns, s, dst) { Ok(s) } else { Err(ENETUNREACH) },
-        None => iface::route_select(ns, dst).ok_or_else(|| if ns != 0 { ENETUNREACH } else { no_route_err() }),
+        Some(s) => if reaches(ns, s, src, dst) { Ok(s) } else { Err(ENETUNREACH) },
+        None => iface::route_from(ns, src, dst).ok_or_else(|| if ns != 0 { ENETUNREACH } else { no_route_err() }),
     }
 }
 
@@ -52,8 +57,11 @@ pub(crate) fn scope(ns: u16, ofd: u32, scope: u32) -> Result<Sid, i32> {
     }
 }
 
-/// Has the interface of `sid` a way to `dst`, whatever the others have?
-pub(crate) fn reaches(ns: u16, sid: Sid, dst: IpAddress) -> bool {
+/// Has the interface of `sid` a way to `dst` for a packet from `src`, whatever the others have?
+fn reaches(ns: u16, sid: Sid, src: [u8; 4], dst: IpAddress) -> bool {
+    if let IpAddress::Ipv4(a) = dst {
+        if let Some(h) = iface::policy(ns, src, a.0, Some(sid)) { return h.is_some(); }
+    }
     let lo = iface::is_lo0(sid) || vif::lo_up_sid(ns) == Some(sid);
     if lo || is_loopback_addr(dst) { return lo && is_loopback_addr(dst); }
     match dst {

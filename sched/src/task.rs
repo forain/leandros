@@ -746,6 +746,10 @@ pub struct Task {
     /// so of two threads exiting at once exactly one sees itself last and
     /// tears the process fd table down).
     pub exiting: bool,
+    /// It is on its way to `exit` or in it ([`crate::leaves_io_workers`]).
+    pub leaving: bool,
+    /// Made by [`crate::spawn_io_worker`]: it runs in the kernel only.
+    pub io_worker: bool,
     /// Kernel thread (spawned by `spawn_with_arg`): never a process; on return it
     /// is born reaped and leaves no exit record (see `kthread_exit`).
     pub kthread: bool,
@@ -1077,6 +1081,8 @@ impl Task {
             delayed_leader: false,
             forced_exit: 0,
             exiting: false,
+            leaving: false,
+            io_worker: false,
             kthread: false,
             sig_hint: core::sync::atomic::AtomicU32::new(1),
             vcpu_mode: core::sync::atomic::AtomicU8::new(VCPU_OUTSIDE),
@@ -1562,6 +1568,8 @@ impl Task {
             delayed_leader: false,
             forced_exit: 0,
             exiting: false,
+            leaving: false,
+            io_worker: false,
             kthread: false,
             sig_hint: core::sync::atomic::AtomicU32::new(1),
             vcpu_mode: core::sync::atomic::AtomicU8::new(VCPU_OUTSIDE),

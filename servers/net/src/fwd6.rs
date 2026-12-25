@@ -168,7 +168,7 @@ pub(crate) fn divert(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, again: b
     }
     if f[20] == PROTO_ICMP6 && f.len() >= 62 && nfnl::has_tables(0) {
         // An echo of a flow whose source is translated, or an error about such a flow; others go on below.
-        if matches!(f[54], 1..=4) && (hair_icmp_err6(br, &f) || in_icmp_err6(br, port, &f)) { return None; }
+        if matches!(f[54], 1..=4) && (hair_icmp_err6(br, port, &f) || in_icmp_err6(br, port, &f)) { return None; }
         let answer = f[54] == 129;
         if let Some(p) = parse(&mut f, answer) { if hair6(br, port, bmac, &mut f, &p, again) { return None; } }
     }
@@ -757,17 +757,11 @@ fn icmp6_err(br: Sid, port: Sid, bmac: [u8; 6], ba: [u8; 16], f: &[u8], ty: u8, 
 /// An ICMPv6 error (1 unreachable, 2 too big, 3 time exceeded, 4 parameter) from the NIC about a forwarded flow:
 /// the embedded packet is rewritten back to the container's addresses and the error handed to the bridge.
 fn icmp6_err_rx(nic: u8, buf: &[u8]) -> bool {
-    if buf.len() < 54 + 8 + 40 + 8 { return false; }
-    let ip = 62;
-    let proto = buf[ip + 6];
-    if proto != PROTO_TCP && proto != PROTO_UDP { return false; }
-    let isrc: [u8; 16] = buf[ip + 8..ip + 24].try_into().unwrap();
-    let idst: [u8; 16] = buf[ip + 24..ip + 40].try_into().unwrap();
-    let isp = u16::from_be_bytes([buf[ip + 40], buf[ip + 41]]);
-    let idp = u16::from_be_bytes([buf[ip + 42], buf[ip + 43]]);
+    let Some(q) = icmperr::read::<16>(buf) else { return false };
+    let (proto, (isrc, isp), (idst, idp)) = (q.proto, q.from, q.to);
     let mut st = FWD.lock();
     let Some(e) = st.ct6.iter_mut().find(|e| e.kind < 2 && e.nic == nic && e.proto == proto && e.nicip == isrc && e.nat == isp
-        && e.rip == idst && e.rport == idp && buf[38..54] == e.nicip) else { return false };
+        && e.rip == idst && (proto == PROTO_ICMP6 || e.rport == idp) && q.dst == e.nicip) else { return false };
     let (cip, cport, cmac, bmac, br, port, via) = (e.cip, e.cport, e.cmac, e.bmac, e.br, e.port, e.via);
     if buf[21] <= 1 { return true; }
     if nfnl::has_tables(0) {
@@ -780,7 +774,7 @@ fn icmp6_err_rx(nic: u8, buf: &[u8]) -> bool {
     }
     let Some(mut f) = crate::try_copy(buf) else { return true };
     // Through a masquerade the container knows the peer by another address, and as Linux the error itself comes from there, too.
-    let (src, to) = if via.1 != 0 { (via.0, via) } else { (buf[22..38].try_into().unwrap(), (idst, idp)) };
+    let (src, to) = if via.1 != 0 { (via.0, via) } else { (q.src, (idst, idp)) };
     if !icmperr::write(&mut f, &icmperr::Error { src, dst: cip, proto, from: (cip, cport), to }) { return false; }
     f[0..6].copy_from_slice(&cmac);
     f[6..12].copy_from_slice(&bmac);
@@ -790,40 +784,38 @@ fn icmp6_err_rx(nic: u8, buf: &[u8]) -> bool {
     true
 }
 
-/// An ICMPv6 error from the target side of a flow of kind 2 or 3 (`fwd::hair_icmp_err` for IPv6): the packet it quotes
-/// gets the addresses its sender used, and the error goes there. True: taken (also when dropped).
-fn hair_icmp_err6(br: Sid, buf: &[u8]) -> bool {
-    let plen = u16::from_be_bytes([buf[18], buf[19]]) as usize;
-    if plen < 8 + 40 + 8 || buf.len() < 54 + plen { return false; }
-    let q = 62; // the quoted packet
-    let proto = buf[q + 6];
-    let two = |o: usize| u16::from_be_bytes([buf[o], buf[o + 1]]);
-    let (qsp, qdp) = match proto {
-        PROTO_TCP | PROTO_UDP => (two(q + 40), two(q + 42)),
-        // An echo by its id; only a request was translated.
-        PROTO_ICMP6 if buf[q + 40] == 128 => (two(q + 44), two(q + 44)),
-        _ => return false,
-    };
-    let at = |o: usize| -> [u8; 16] { buf[o..o + 16].try_into().unwrap() };
-    let (osrc, odst, qsrc, qdst) = (at(22), at(38), at(q + 8), at(q + 24));
+/// `fwd::hair_icmp_err` for IPv6.
+fn hair_icmp_err6(br: Sid, port: Sid, buf: &[u8]) -> bool {
+    let Some(q) = icmperr::read::<16>(buf) else { return false };
+    if q.dst != q.from.0 { return false; }
     let mut st = FWD.lock();
-    let Some(e) = st.ct6.iter_mut().find(|e| (e.kind == 2 || e.kind == 3) && e.proto == proto && e.tbr == br && e.tip == qdst && e.tport == qdp && odst == qsrc
-        && if e.kind == 2 { e.nicip == qsrc && e.nat == qsp } else { e.cip == qsrc && e.cport == qsp }) else { return false };
-    let (cip, cport, cmac, bmac, cbr, port, rip, rport, tip) = (e.cip, e.cport, e.cmac, e.bmac, e.br, e.port, e.rip, e.rport, e.tip);
+    let mut rev = false; // about an answer: the error comes from the one that opened the flow
+    let Some(e) = st.ct6.iter_mut().find(|e| {
+        if (e.kind != 2 && e.kind != 3) || e.proto != q.proto { return false; }
+        // The sender of the quoted packet as the one that complains knows it.
+        let opener = if e.kind == 2 { (e.nicip, e.nat) } else { (e.cip, e.cport) };
+        rev = q.proto != PROTO_ICMP6 && (e.br, e.port) == (br, port) && q.to == (e.cip, e.cport) && q.from == (e.rip, e.rport);
+        rev || ((e.tbr, e.tps) == (br, port) && q.to == (e.tip, e.tport) && q.from == opener)
+    }) else { return false };
     if buf[21] <= 1 { return true; }
+    let opener = if e.kind == 2 { (e.nicip, e.nat) } else { (e.cip, e.cport) };
+    let ((dst, dport), to, (dmac, smac), out, sid) = if rev { ((e.tip, e.tport), opener, (e.tmac, e.tbmac), e.tbr, e.tps) }
+        else { ((e.cip, e.cport), (e.rip, e.rport), (e.cmac, e.bmac), e.br, e.port) };
+    // The error of the container itself comes from the address its packets have on the other side.
+    let src = if q.src == q.to.0 { to.0 } else { q.src };
     if nfnl::has_tables(0) {
         let Some(mut m) = fwd::rule_pkt(buf, fwd::br_if(br), false) else { return true };
-        (m.ct, m.reply, m.ctmark, m.local) = (nfnl::CT_REL, true, e.mark, e.kind == 2);
-        let ok = nfnl::follow(0, &mut m, Some(nfnl::Nat::Dnat6(cip, 0)), fwd::br_if(cbr));
+        // An error goes the other way than the packet it is about.
+        (m.ct, m.reply, m.ctmark, m.local) = (nfnl::CT_REL, !rev, e.mark, if rev { e.tip != e.rip } else { e.kind == 2 });
+        let ok = nfnl::follow(0, &mut m, Some(nfnl::Nat::Dnat6(dst, 0)), fwd::br_if(out));
         e.mark = m.ctmark;
         if !ok { return true; }
     }
-    let Some(mut f) = crate::try_copy(&buf[..54 + plen]) else { return true };
-    let src = if osrc == tip { rip } else { osrc };
-    if !icmperr::write(&mut f, &icmperr::Error { src, dst: cip, proto, from: (cip, cport), to: (rip, rport) }) { return true; }
-    f[0..6].copy_from_slice(&cmac);
-    f[6..12].copy_from_slice(&bmac);
-    fwd::push_in(&mut st, cbr, port, f, 256);
+    let Some(mut f) = crate::try_copy(buf) else { return true };
+    if !icmperr::write(&mut f, &icmperr::Error { src, dst, proto: q.proto, from: (dst, dport), to }) { return true; }
+    f[0..6].copy_from_slice(&dmac);
+    f[6..12].copy_from_slice(&smac);
+    fwd::push_in(&mut st, out, sid, f, 256);
     drop(st);
     drivers::netdev::kick();
     true
@@ -834,13 +826,13 @@ fn in_icmp_err6(br: Sid, port: Sid, buf: &[u8]) -> bool {
     let Some(q) = icmperr::read::<16>(buf) else { return false };
     let now = sched::monotonic_ns();
     let mut st = FWD.lock();
-    let Some(e) = st.ct6.iter_mut().find(|e| e.kind == 1 && e.proto == q.proto && e.br == br && e.port == port && (e.cip, e.cport) == q.to
+    let Some(e) = st.ct6.iter_mut().find(|e| e.kind < 2 && q.proto != PROTO_ICMP6 && e.proto == q.proto && e.br == br && e.port == port && (e.cip, e.cport) == q.to
         && e.seen_peer() == q.from && q.dst == q.from.0) else { return false };
     let (nic, nicip, nat, rip, rport) = (e.nic, e.nicip, e.nat, e.rip, e.rport);
     if buf[21] <= 1 { return true; }
     if nfnl::has_tables(0) {
         let Some(mut m) = fwd::rule_pkt(buf, fwd::br_if(br), false) else { return true };
-        (m.ct, m.reply, m.ctmark, m.local) = (nfnl::CT_REL, true, e.mark, e.via.1 != 0);
+        (m.ct, m.reply, m.ctmark, m.local) = (nfnl::CT_REL, e.kind == 1, e.mark, e.via.1 != 0);
         let ok = nfnl::follow(0, &mut m, (e.via.1 != 0).then_some(nfnl::Nat::Dnat6(rip, 0)), fwd::nic_if(nic));
         e.mark = m.ctmark;
         if !ok { return true; }

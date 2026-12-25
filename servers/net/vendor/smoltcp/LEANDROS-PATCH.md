@@ -418,6 +418,9 @@ Tests: `servers/net/host-tests/src/input_tests.rs`, among them a seeded run of c
 
 A socket with a peer accepts messages from that address only (a connected raw socket).
 
+`set_local` (2026-12-25): a socket with a local address (bind) accepts only messages sent to it and sends from it. Test:
+`a_local_address_is_heard_and_sent_from`.
+
 ## tcp::Socket: options of a program (2026-12-23)
 
 - `set_user_timeout` (TCP_USER_TIMEOUT): the connection ends with ETIMEDOUT when what was sent, or waits for a closed
@@ -466,6 +469,8 @@ A socket with a peer accepts messages from that address only (a connected raw so
   (the memory limit of a cgroup) and hears through `Held::on_release` when they go.
 - `counted_for()` of the ring, the packet buffer and the UDP socket: that owner, for a further socket of the same program.
 - `udp::Socket::take_rx()` and `append_rx()`: the datagrams waiting at a socket go to the one that takes its place.
+- `udp::Socket::set_rx_limit()` (2026-12-25): SO_RCVBUF. Each waiting datagram counts about what its packet takes on Linux; one
+  that would go over the limit is dropped, unless nothing waits. Test: `the_receive_limit_counts_packets`.
 
 ## Counters and the neighbour list
 

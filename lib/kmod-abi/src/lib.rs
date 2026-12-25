@@ -237,6 +237,9 @@ pub struct KNetifOps {
     pub driver_name: extern "C" fn(ctx: usize, buf: *mut u8, cap: usize) -> usize,
 }
 
+/// Hand over the frames for every address, or stop that (`kapi_netdev_set_rx_all`). False: it cannot.
+pub type KRxAll = extern "C" fn(ctx: usize, on: bool) -> bool;
+
 /// `KSndOps::flags`: the capture entries and `jack_service` are live (HD Audio); the kernel then
 /// runs its `[audio]` service thread for the device.
 pub const KSND_CAPTURE: u32 = 1;
@@ -531,6 +534,7 @@ pub mod sys {
     pub type WaitNotifyFn = unsafe extern "C" fn(usize);
     pub type NetdevRegisterFn =
         unsafe extern "C" fn(KmodId, u32, *const u8, usize, *const super::KNetifOps, usize) -> i32;
+    pub type NetdevSetRxAllFn = unsafe extern "C" fn(KmodId, u32, super::KRxAll) -> i32;
     pub type NetdevKickFn = unsafe extern "C" fn();
     pub type SndRegisterFn = unsafe extern "C" fn(KmodId, *const super::KSndOps, usize) -> i32;
     pub type V4l2RegisterFn = unsafe extern "C" fn(KmodId, *const super::KCameraOps, usize) -> i32;
@@ -603,6 +607,7 @@ pub mod sys {
         pub fn kapi_netdev_register(owner: KmodId, kind: u32, prefix: *const u8, prefix_len: usize,
                                     ops: *const super::KNetifOps, ctx: usize) -> i32;
         pub fn kapi_snd_register(owner: KmodId, ops: *const super::KSndOps, ctx: usize) -> i32;
+        pub fn kapi_netdev_set_rx_all(owner: KmodId, id: u32, f: super::KRxAll) -> i32;
         pub fn kapi_netdev_kick();
         pub fn kapi_netdev_kick_from_irq();
         pub fn kapi_v4l2_register(owner: KmodId, ops: *const super::KCameraOps, ctx: usize) -> i32;

@@ -106,6 +106,24 @@ fn lvt_write_masks() {
 }
 
 #[test]
+fn tpr_held_vector_is_the_one_cr8_would_release() {
+    let mut l = xapic(0);
+    assert!(l.deliver(DM_FIXED, 0x51, false, true));
+    assert_eq!(l.tpr_held_vector(), None); // deliverable, not held
+    wr(&mut l, TPR, 0x50);
+    assert_eq!(l.pending_vector(), None);
+    assert_eq!(l.tpr_held_vector(), Some(0x51));
+    wr(&mut l, TPR, 0x40);
+    assert_eq!(l.tpr_held_vector(), None);
+    // Held by an in-service vector, not by the TPR: CR8 does not release it.
+    wr(&mut l, TPR, 0);
+    assert_eq!(l.ack(), Some(0x51));
+    l.deliver(DM_FIXED, 0x55, false, true);
+    wr(&mut l, TPR, 0x20);
+    assert_eq!(l.tpr_held_vector(), None);
+}
+
+#[test]
 fn irr_isr_priority_and_ppr() {
     let mut l = xapic(0);
     assert!(l.deliver(DM_FIXED, 0x31, false, true));

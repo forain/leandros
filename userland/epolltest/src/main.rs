@@ -237,6 +237,11 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         if !arg.is_null() && *arg == b'e' { return edge::edge_main(); }
         // `race`: a descriptor that becomes ready while it is added (see race.rs).
         if !arg.is_null() && *arg == b'r' { return race::race_main(); }
+        // `once`: the two cases that count how many threads report one event.
+        if !arg.is_null() && *arg == b'o' {
+            return !test_one_thread_gets_event(b"oneshot_one_thread\0", EPOLLIN | EPOLLONESHOT) as i32
+                 + !test_one_thread_gets_event(b"et_one_thread\0", EPOLLIN | EPOLLET) as i32;
+        }
         // `nest`: nested-epoll lost-wakeup stress (lane nestep, see nest.rs).
         if !arg.is_null() && *arg == b'n' { return nest::nest_main(); }
         // `cost` / `costbench` (lane epollcost, see cost.rs).
@@ -269,6 +274,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !test_nested_epoll_warm() { failures += 1; }
     if !test_ctl_del_while_parked() { failures += 1; }
     if !test_oneshot_rearm_warm() { failures += 1; }
+    if !test_one_thread_gets_event(b"oneshot_one_thread\0", EPOLLIN | EPOLLONESHOT) { failures += 1; }
+    if !test_one_thread_gets_event(b"et_one_thread\0", EPOLLIN | EPOLLET) { failures += 1; }
     if !test_foreign_add_does_not_widen() { failures += 1; }
     if !test_eventfd_semaphore() { failures += 1; }
     if !test_eventfd_full() { failures += 1; }
@@ -283,7 +290,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     failures += share::share_main();
 
-    write_summary(33 + share::SHARE_CHECKS, failures);
+    write_summary(35 + share::SHARE_CHECKS, failures);
     puts(b"--- epolltest done ---\n\0".as_ptr());
     failures
 }
@@ -1435,6 +1442,56 @@ unsafe fn test_oneshot_rearm_warm() -> bool {
     let r5 = ep_seen(ep, 100, &fds);   // fires
     close(ep); close(e); close(other);
     report(name, m1 && m2 && r1 == (1, 1) && r2.0 == 0 && r3 == (1, 1) && r4.0 == 0 && r5 == (1, 1))
+}
+
+/// Four threads wait on one instance. Each round makes one event, a one-shot registration armed again or one edge of an EPOLLET
+/// one: exactly one of them may report it (also on Linux).
+unsafe fn test_one_thread_gets_event(name: &[u8], events: c_uint) -> bool {
+    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
+    static EP: AtomicI32 = AtomicI32::new(-1);
+    static HITS: AtomicU32 = AtomicU32::new(0);
+    static STOP: AtomicBool = AtomicBool::new(false);
+    extern "C" fn wait(_: *mut c_void) -> *mut c_void {
+        let mut ev = [epoll_event { events: 0, data: epoll_data { u64: 0 } }; 1];
+        while !STOP.load(SeqCst) {
+            if unsafe { epoll_wait(EP.load(SeqCst), ev.as_mut_ptr(), 1, 50) } == 1 { HITS.fetch_add(1, SeqCst); }
+        }
+        core::ptr::null_mut()
+    }
+    let (ep, e) = (epoll_create1(0), efd_new());
+    let once = events & EPOLLONESHOT != 0;
+    // The one-shot descriptor stays readable and is not armed before the first round.
+    if ep < 0 || e < 0 || !ep_add(ep, e, if once { EPOLLONESHOT } else { events }) { return report(name, false); }
+    if once { efd_bump(e); }
+    EP.store(ep, SeqCst); HITS.store(0, SeqCst); STOP.store(false, SeqCst);
+    let mut th = [core::ptr::null_mut() as pthread_t; 4];
+    let mut made = 0;
+    for t in th.iter_mut() { if pthread_create(t, core::ptr::null(), wait, core::ptr::null_mut()) == 0 { made += 1; } }
+    let (mut ok, mut rounds) = (made == th.len(), 0u32);
+    let mut t0: timespec = core::mem::zeroed();
+    clock_gettime(CLOCK_MONOTONIC, &mut t0);
+    let ms = || { let mut t: timespec = core::mem::zeroed(); clock_gettime(CLOCK_MONOTONIC, &mut t);
+                  (t.tv_sec as i64 - t0.tv_sec as i64) * 1000 + (t.tv_nsec as i64 - t0.tv_nsec as i64) / 1_000_000 };
+    while ok && rounds < 5_000 && ms() < 10_000 {
+        rounds += 1;
+        if once {
+            let mut ev = epoll_event { events, data: epoll_data { fd: e } };
+            ok = epoll_ctl(ep, EPOLL_CTL_MOD, e, &mut ev) == 0;
+        } else { efd_bump(e); }
+        let end = ms() + 5_000;
+        while HITS.load(SeqCst) < rounds && ms() < end { core::hint::spin_loop(); }
+        // A second report may still be on its way: in some rounds the threads get time for it.
+        if rounds % 64 == 0 { usleep(1000); }
+        ok &= HITS.load(SeqCst) == rounds;
+    }
+    STOP.store(true, SeqCst);
+    for t in &th[..made] { pthread_join(*t, core::ptr::null_mut()); }
+    close(ep); close(e);
+    let hits = HITS.load(SeqCst);
+    write(1, b"  one_thread: rounds=".as_ptr(), 21); write_i64(1, rounds as i64);
+    write(1, b" reports=".as_ptr(), 9); write_i64(1, hits as i64);
+    write(1, b" ms=".as_ptr(), 4); write_i64(1, ms()); write(1, b"\n".as_ptr(), 1);
+    report(name, ok && hits == rounds)
 }
 
 // 24. An epoll_ctl ADD on OTHER instances must not widen this thread's

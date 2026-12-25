@@ -837,7 +837,7 @@ _now = runtests.guest_state(_sh + "+mount /tmp/a/s\\040p tmpfs\r\n+process (slee
 check("what_a_command_leaves_is_named", runtests.left_behind(_was, _was) == [] and {"mount /tmp/a/s\\040p tmpfs", "process (sleep)"} == {x.split(" (x")[0] for x in runtests.left_behind(_was, _now)}
       and runtests.left_behind(_now, _was) == ["gone: mount /tmp/a/s\\040p tmpfs"] and runtests.left_behind(_was, None) == [] and runtests.guest_state("x\n") is None)
 _own = runtests.own_boot()
-check("suites_with_boot_options_are_known", {"aio", "memcg", "tmplazy", "oomfail", "straysweep", "vrr", "sysfs", "el2boot", "oomtest", "kvmvhe", "uvc"} <= _own
+check("suites_with_boot_options_are_known", {"aio", "uring", "memcg", "tmplazy", "oomfail", "straysweep", "vrr", "sysfs", "el2boot", "oomtest", "kvmvhe", "uvc"} <= _own
       and not {"regress", "mnt", "mountopt", "vt"} & _own)
 _std = set(runtests.SUITES["regress"]) | set(runtests.ALONENIGHT)
 # FleetCI has no guest with a hardware renderer: such a command could only skip itself, and that ends a run without a verdict.

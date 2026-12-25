@@ -9,6 +9,8 @@ extern crate alloc;
 
 #[path = "../../src/vifsel.rs"]
 mod vifsel;
+#[path = "../../src/rules.rs"]
+pub mod rules; // its tests are in the file
 #[cfg(test)]
 #[path = "../../src/vxhdr.rs"]
 #[allow(dead_code)] // shared source: the kernel build checks it
@@ -107,6 +109,15 @@ mod msgvec_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+#[path = "../../src/nicdown.rs"]
+mod nicdown;
+#[cfg(test)]
+mod nicdown_tests;
+#[cfg(test)]
+mod framedev {
+    pub(crate) fn into_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R { f(&mut vec![0; len]) }
+}
+#[cfg(test)]
 mod seqno_tests;
 #[cfg(test)]
 mod rxcheck_tests;
@@ -153,6 +164,9 @@ mod held_tests;
 mod tcptrack_tests;
 #[cfg(test)]
 mod nftrack_tests;
+#[cfg(test)]
+#[path = "../../src/defrag.rs"]
+mod defrag;
 #[cfg(test)]
 #[path = "../../src/icmperr.rs"]
 mod icmperr;

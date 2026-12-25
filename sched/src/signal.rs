@@ -481,13 +481,16 @@ pub(crate) fn park_for_group_exit() -> ! {
 
 /// The caller comes out of a trace stop. If its process ended meanwhile it does not go back to user mode, as at the head of
 /// [`deliver_pending_signals`].
-fn leave_if_dying(pid: super::task::Pid) {
+fn leave_if_dying(frame_ptr: usize, pid: super::task::Pid) {
     let (dying, owner) = {
         let rq = super::RUN_QUEUE.lock();
         let Some(tgid) = rq.find_pid(pid).map(|t| t.tgid) else { return };
         (rq.group_dying(tgid), rq.find_pid(tgid).map_or(0, |l| l.group_exit_owner))
     };
-    if dying { super::exit(0); }
+    if dying {
+        super::ptrace::dying_event(frame_ptr);
+        super::exit(0);
+    }
     if owner != 0 && owner != pid { park_for_group_exit(); }
 }
 
@@ -527,6 +530,7 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
         if rq.group_dying(tgid) {
             // Every thread ends by itself (`killunwind`), with the code and the signal of the group.
             drop(rq);
+            super::ptrace::dying_event(frame_ptr);
             super::exit(0);
         }
         if owner != 0 && owner != pid {
@@ -691,7 +695,7 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
         let (mut sig, mut action, old_mask, mut info) = match step {
             Step::Trap => {
                 super::ptrace::trap(frame_ptr, restart);
-                leave_if_dying(pid);
+                leave_if_dying(frame_ptr, pid);
                 continue;
             }
             Step::Deliver(sig, action, mask, info) => (sig, action, mask, super::finish_dequeued(info)),
@@ -740,7 +744,7 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
                 drop(rq);
                 sig = super::ptrace::signal_stop(frame_ptr, sig, step, &mut info, restart);
                 if sig == 0 {
-                    leave_if_dying(pid);
+                    leave_if_dying(frame_ptr, pid);
                     continue;
                 }
                 rq = super::RUN_QUEUE.lock();
@@ -886,7 +890,7 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
                 if stepping {
                     // The step ends at the handler's first instruction.
                     super::ptrace::step_stop(frame_ptr);
-                    leave_if_dying(pid);
+                    leave_if_dying(frame_ptr, pid);
                     continue;
                 }
 
@@ -1438,6 +1442,8 @@ pub fn force_sigsys_seccomp(syscall_nr: i32, arch: u32, call_addr: u64, errno_da
     let info = crate::task::SigInfo::sigsys(errno_data, arch, syscall_nr, call_addr);
     if forced && force_traced(&mut rq, pid, SIGSYS, handler, info) { return true; }
     if forced {
+        // For the core file.
+        if let Some(t) = rq.find_pid_mut(pid) { t.signal_info[(SIGSYS - 1) as usize] = info; }
         super::claim_fatal_signal_locked(&mut *rq, pid, SIGSYS);
         return false;
     }
@@ -1447,6 +1453,16 @@ pub fn force_sigsys_seccomp(syscall_nr: i32, arch: u32, call_addr: u64, errno_da
         t.sig_kick();
     }
     true
+}
+
+/// A seccomp filter ends the calling thread's process by SIGSYS, whatever its action for that is: the reason goes where the core
+/// file takes it from (Linux `force_sig_seccomp`). The caller exits next.
+pub(crate) fn note_sigsys_kill(syscall_nr: i32, arch: u32, call_addr: u64, errno_data: u32) {
+    const SIGSYS: usize = 31;
+    let mut rq = super::RUN_QUEUE.lock();
+    if let Some(t) = rq.find_pid_mut(super::current_pid()) {
+        t.signal_info[SIGSYS - 1] = crate::task::SigInfo::sigsys(errno_data, arch, syscall_nr, call_addr);
+    }
 }
 
 /// Restore user context from the saved signal frame on the user stack.

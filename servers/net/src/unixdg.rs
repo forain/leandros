@@ -123,9 +123,7 @@ pub(super) fn sid_of(bound_idx: usize) -> u64 {
 }
 
 fn bound_name(bp: &BoundPath) -> Vec<u8> {
-    let len = if bp.is_abstract { bp.path_len }
-              else { bp.path[..bp.path_len].iter().position(|&b| b == 0).unwrap_or(bp.path_len) };
-    bp.path[..len].to_vec() // bounded: PATH_MAX of a socket address
+    UnixName::of(bp).get().to_vec() // bounded: PATH_MAX of a socket address
 }
 
 /// `(sock_id, name)` of this socket's own address; `(0, empty)` when unbound.
