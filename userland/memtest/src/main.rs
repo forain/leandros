@@ -209,7 +209,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_user_address_limit() { failures += 1; }
     if !test_el0_cache_maintenance() { failures += 1; }
     if !test_mprotect_exec_fresh_code() { failures += 1; }
-    if !test_wx_refused() { failures += 1; }
+    if !test_wx_steps() { failures += 1; }
     if !test_direction_flag_kernel_entry() { failures += 1; }
     if !test_madvise_dontneed() { failures += 1; }
     if !test_madvise_free() { failures += 1; }
@@ -1393,11 +1393,11 @@ unsafe fn test_mprotect_hole() -> bool {
 /// W^X: memory that is writable and executable at once is refused, by mmap (anonymous, file, shared) and by mprotect
 /// (from RW, from RX, over part of a mapping), with EINVAL; and a refused mprotect changes nothing: the old protection stays
 /// (an RX page still takes no store, an RW page still takes one).
-unsafe fn test_wx_refused() -> bool {
+unsafe fn test_wx_steps() -> bool {
     use leandros_libc::syscall::syscall6;
     const PROT_EXEC: i32 = 4;
     const MAP_SHARED: i32 = 0x01;
-    let name = b"wx_refused\0";
+    let name = b"wx_steps\0";
     let map = |prot: i32, flags: i32, fd: i32| syscall6(nr::MMAP, 0, PAGE, prot as usize, flags as usize, fd as usize, 0);
     let rwx = PROT_READ | PROT_WRITE | PROT_EXEC;
     let mut ok = true;
