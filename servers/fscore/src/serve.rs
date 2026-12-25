@@ -272,9 +272,10 @@ impl<T, const P: usize, const N: usize> core::ops::Index<usize> for Split<T, P, 
 struct Bucket<T> { v: Vec<T>, hand: usize }
 impl<T> Bucket<T> {
     const fn new() -> Self { Bucket { v: Vec::new(), hand: 0 } }
+    /// Runs under the bucket's spin lock, where the heap cannot wait: without memory a new entry is not kept.
     fn put(&mut self, e: T, same: impl Fn(&T) -> bool) {
         if let Some(i) = self.v.iter().position(|x| same(x)) { self.v[i] = e; return; }
-        if self.v.len() < WAYS { self.v.push(e); return; }
+        if self.v.len() < WAYS { let _ = crate::room::push(&mut self.v, e); return; }
         self.hand = (self.hand + 1) % WAYS;
         self.v[self.hand] = e;
     }
@@ -1315,14 +1316,17 @@ impl Serve {
     }
     /// `iput_if` inside the caller's own pair of `cgen` bumps (see `inval_entry_in`).
     fn iput_in(&self, ino: u64, attr: Attr, acl: Option<Arc<Vec<u8>>>, expires: u64, epoch: u64, hint: Option<(u64, &[u8])>, fill: Option<(u64, u64, bool, bool)>) {
+        // The name before the lock. Without memory for it nothing is kept, and an older entry goes.
+        let hint = hint.map(|(p, n)| crate::room::boxed(n).map(|n| (p, n)));
         let mut b = self.ic[fnv(ino, b"") % IBUCKETS].lock_keyed(&IC);
         if let Some((q, now, keep, sh)) = fill {
             if (if sh { self.igen[gi_ino(ino)].load(SeqCst) } else { self.inval_seq.load(SeqCst) }) != q { return; }
             if keep && b.v.iter().any(|e| e.ino == ino && e.epoch == epoch && (e.expires == TTL_FOREVER || now < e.expires)) { return; }
         }
         let (parent, name): (u64, Box<[u8]>) = match hint {
-            Some((p, n)) => (p, n.into()),
-            None => match b.v.iter().find(|e| e.ino == ino) { Some(o) => (o.parent, o.name.clone()), None => (0, Box::new([])) },
+            Some(Ok(h)) => h,
+            Some(Err(_)) => { b.v.retain(|e| e.ino != ino); return; }
+            None => match b.v.iter_mut().find(|e| e.ino == ino) { Some(o) => (o.parent, core::mem::take(&mut o.name)), None => (0, Box::default()) },
         };
         b.put(IEnt { ino, attr, acl, expires, epoch, parent, name }, |x| x.ino == ino);
     }

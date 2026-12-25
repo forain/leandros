@@ -62,6 +62,7 @@ impl<T> Long<T> {
         }
     }
     pub fn iter(&self) -> impl Iterator<Item = &T> { self.0.iter().flatten() }
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> { self.0.iter_mut().flatten() }
 }
 impl<T> FromIterator<T> for Long<T> {
     fn from_iter<I: IntoIterator<Item = T>>(i: I) -> Self { let mut l = Long(Vec::new()); for x in i { l.push(x); } l }

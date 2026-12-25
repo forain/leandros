@@ -8932,6 +8932,7 @@ pub fn fan_mount_of(path: &[u8]) -> (Vec<u8>, u64) {
     let p = tmpfs_path(path).unwrap_or(path);
     if let Some(r) = tmpfs_root_of(p) { return (r.to_vec(), tmpfs_dev_of(p).unwrap_or(VFS_ANON_DEV)); }
     if mnt::is_door_path(p) { if let Some(r) = reg().route(p) { return (p[..r.plen].to_vec(), r.dev); } } // bounded: PATH_MAX
+    let mut out = Vec::with_capacity(p.len().max(1)); // bounded: PATH_MAX; before the lock, and the mount point is no longer than `p`
     let m = MOUNTS.lock();
     let mut best: Option<(&[u8], u64)> = None;
     for e in m.iter() {
@@ -8939,7 +8940,9 @@ pub fn fan_mount_of(path: &[u8]) -> (Vec<u8>, u64) {
         let pb = e.prefix.as_bytes();
         if p.starts_with(pb) && (pb == b"/" || p.len() == pb.len() || p.get(pb.len()) == Some(&b'/')) && best.map_or(true, |(b, _)| pb.len() >= b.len()) { best = Some((pb, e.dev)); }
     }
-    match best { Some((b, d)) => (b.to_vec(), d), None => (b"/".to_vec(), VFS_ANON_DEV) }
+    let (b, d) = best.unwrap_or((b"/", VFS_ANON_DEV));
+    out.extend_from_slice(b);
+    (out, d)
 }
 
 /// FAN_OPEN_EXEC_PERM gate of execve(`path`): 0 to go ahead, else -errno.

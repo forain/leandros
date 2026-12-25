@@ -87,6 +87,11 @@ fn demux_port(s: &Socket<'_>) -> u16 {
     }
 }
 
+/// The entry of slot `i` in `SocketSet::ports`.
+fn port_key(port: u16, i: u32) -> u64 {
+    (port as u64) << 32 | i as u64
+}
+
 /// A handle, identifying a socket in an Interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Hash)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -127,7 +132,9 @@ pub struct SocketSet<'a> {
     added: alloc::vec::Vec<u32>,
     /// TCP and UDP sockets by local port, slots ascending: the unicast
     /// demultiplexer looks at the sockets of one port, not at every socket.
-    ports: alloc::collections::BTreeMap<u16, alloc::vec::Vec<u32>>,
+    /// LEANDROS: one sorted list of port << 32 | slot with room for every slot
+    /// (`try_reserve_slot`): a socket that gets a port needs no memory.
+    ports: alloc::vec::Vec<u64>,
     /// Slots a handler may have given a different port since `ports` was
     /// last brought up to date (`refresh_ports`).
     stale: alloc::vec::Vec<u32>,
@@ -160,7 +167,7 @@ impl<'a> SocketSet<'a> {
             touched: alloc::vec::Vec::new(),
             timers: alloc::collections::BTreeSet::new(),
             added: alloc::vec::Vec::new(),
-            ports: alloc::collections::BTreeMap::new(),
+            ports: alloc::vec::Vec::new(),
             stale: alloc::vec::Vec::new(),
             kinds: Default::default(),
         }
@@ -235,6 +242,7 @@ impl<'a> SocketSet<'a> {
         for v in [&mut self.dirty, &mut self.stale, &mut self.touched] {
             if v.try_reserve(n.saturating_sub(v.len())).is_err() { return false; }
         }
+        if self.ports.try_reserve(n.saturating_sub(self.ports.len())).is_err() { return false; }
         if self.sockets.iter().any(|s| s.inner.is_none()) { return true; }
         match &mut self.sockets {
             ManagedSlice::Borrowed(_) => false,
@@ -477,13 +485,8 @@ impl<'a> SocketSet<'a> {
         if port == 0 {
             return;
         }
-        if let Some(v) = self.ports.get_mut(&port) {
-            if let Ok(p) = v.binary_search(&i) {
-                v.remove(p);
-            }
-            if v.is_empty() {
-                self.ports.remove(&port);
-            }
+        if let Ok(p) = self.ports.binary_search(&port_key(port, i)) {
+            self.ports.remove(p);
         }
     }
 
@@ -507,9 +510,9 @@ impl<'a> SocketSet<'a> {
             if old != new {
                 self.unfile_port(i, old);
                 if new != 0 {
-                    let v = self.ports.entry(new).or_default();
-                    if let Err(p) = v.binary_search(&i) {
-                        v.insert(p, i);
+                    let k = port_key(new, i);
+                    if let Err(p) = self.ports.binary_search(&k) {
+                        self.ports.insert(p, k);
                     }
                 }
             }
@@ -518,14 +521,21 @@ impl<'a> SocketSet<'a> {
         self.stale = stale;
     }
 
+    /// Where the sockets of `port` start in `ports`.
+    fn bucket_start(&self, port: u16) -> usize {
+        self.ports.partition_point(|&k| k < port_key(port, 0))
+    }
+
     /// Number of TCP/UDP sockets filed under `port`.
     pub(crate) fn bucket_len(&self, port: u16) -> usize {
-        self.ports.get(&port).map_or(0, |v| v.len())
+        let from = self.bucket_start(port);
+        self.ports[from..].partition_point(|&k| k >> 32 == port as u64)
     }
 
     /// The `k`-th slot filed under `port` (ascending).
     pub(crate) fn bucket_at(&self, port: u16, k: usize) -> Option<u32> {
-        self.ports.get(&port)?.get(k).copied()
+        let e = *self.ports.get(self.bucket_start(port) + k)?;
+        (e >> 32 == port as u64).then_some(e as u32)
     }
 
     /// The `k`-th slot of a kind (raw, icmp, dns, dhcp).
@@ -581,7 +591,7 @@ impl<'a> SocketSet<'a> {
     /// The slots each of the lists has room for (tests).
     #[cfg(test)]
     pub(crate) fn work_room(&self) -> usize {
-        self.dirty.capacity().min(self.stale.capacity()).min(self.touched.capacity())
+        self.dirty.capacity().min(self.stale.capacity()).min(self.touched.capacity()).min(self.ports.capacity())
     }
 
     /// Swap the work list `list` for the emptied `out`, which must have room
