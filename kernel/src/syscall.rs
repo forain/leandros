@@ -12125,7 +12125,8 @@ fn lstat_magic_link(path: &KPath, statbuf_ptr: usize) -> Option<isize> {
             (pid, mode, ino) = (p, 0o120000 | m, 0x7100_0000_0000u64 | ((p as u64) << 20) | fd as u64);
         } else {
             let (k, p) = [&b"exe"[..], b"cwd", b"root"].iter().enumerate().find_map(|(k, what)| Some((k, proc_magic(&b, what)?.0)))?;
-            if let Some(&what) = [vfs_server::ProcLink::Exe, vfs_server::ProcLink::Cwd].get(k) { if let Some(r) = vfs_server::proc_link_stat(what, path.ptr(), statbuf_ptr) { return Some(r as isize); } }
+            let what = [vfs_server::ProcLink::Exe, vfs_server::ProcLink::Cwd, vfs_server::ProcLink::Root][k];
+            if let Some(r) = vfs_server::proc_link_stat(what, path.ptr(), statbuf_ptr) { return Some(r as isize); }
             (pid, mode, ino) = (p, 0o120777, 0x7000_0000_0000u64 | ((p as u64) << 8) | k as u64);
             if sched::exists_probe(pid) != 0 { return Some(-2); }
         }
@@ -12294,7 +12295,7 @@ fn follow_magic_final_x(kp: KPath, open: bool) -> Result<KPath, isize> {
     }
     // Of another process in a different mount namespace (a Flatpak sandbox, its xdg-dbus-proxy): the open lands in THAT
     // namespace's tree, as on Linux, so xdg-desktop-portal can read `<root>/.flatpak-info` for every caller. The link text
-    // (readlink) stays refused: it cannot be written in our view. A chrooted target's root is its root inside its namespace.
+    // (readlink) is a path of that namespace. A chrooted target's root is its root inside its namespace.
     for (what, is_root) in [(&b"cwd"[..], false), (b"root", true)] {
         if let Some((pid, b"")) = proc_magic(b, what) {
             let Some(h) = proc_hop(pid, is_root) else { return Err(-2) };
@@ -17778,18 +17779,7 @@ fn sys_faccessat_general(dirfd: usize, path_ptr: usize, mode: usize, flags: usiz
     0
 }
 
-/// A link of another process was read while it executed a new image: the caller asks for the rights again. No errno.
-const LINK_STALE: isize = isize::MIN;
-
 fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -> isize {
-    loop {
-        let r = readlinkat_once(dirfd, path_ptr, buf_ptr, size);
-        if r != LINK_STALE { return r; }
-        if sched::signal::fatal_signal_pending() { return -4; }
-    }
-}
-
-fn readlinkat_once(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -> isize {
     if size == 0 || !validate_user_buf(buf_ptr, size) { return -14; }
     prefault_user(buf_ptr, size);
 
@@ -17808,53 +17798,18 @@ fn readlinkat_once(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -
     let kpath = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     let path = kpath.bytes();
 
-    // The magic links. Each answers with a path as the CALLER sees it (its
-    // chroot stripped, alias mounts mapped back), as Linux's d_path does
-    // relative to the reader's root.
-    // The answer goes out only for the image that `allowed` was asked about.
-    let tok = core::cell::Cell::new(None::<u64>);
-    let allowed = |pid: u32| proc_link_token(pid).map(|t| tok.set(t));
-    let reply = |bytes: &[u8]| -> isize {
-        if tok.get().is_some_and(|t| !vfs_server::proc_token_live(t)) { return LINK_STALE; }
-        let n = bytes.len().min(size);
-        if unsafe { sched::uaccess::copy_to_user(buf_ptr, bytes.as_ptr(), n) } != 0 { return -14; }
-        n as isize
-    };
-
-    if let Some((pid, b"")) = proc_magic(path, b"exe") {
-        let what = vfs_server::ProcLink::Exe;
+    // The magic links of a process directory: by the synth tree with their option, else here.
+    if let Some((pid, what)) = proc_link_of(path) {
         if let Some(r) = vfs_server::proc_link_read(what, kpath.ptr(), buf_ptr, size) { return r as isize; }
-        return match proc_link_text(pid, what) { Ok(t) => reply(&t), Err(e) => e };
-    }
-    if let Some((pid, b"")) = proc_magic(path, b"cwd") {
-        let what = vfs_server::ProcLink::Cwd;
-        if let Some(r) = vfs_server::proc_link_read(what, kpath.ptr(), buf_ptr, size) { return r as isize; }
-        return match proc_link_text(pid, what) { Ok(t) => reply(&t), Err(e) => e };
-    }
-    if let Some((pid, k)) = proc_ns_link(path) {
-        let what = vfs_server::ProcLink::Ns(k);
-        if let Some(r) = vfs_server::proc_link_read(what, kpath.ptr(), buf_ptr, size) { return r as isize; }
-        return match proc_link_text(pid, what) { Ok(t) => reply(&t), Err(e) => e };
-    }
-    if let Some((pid, rest)) = proc_magic(path, b"root") {
-        if rest.is_empty() {
+        // Who may not search the folder fd (0500) learns nothing of what is in it.
+        if matches!(what, vfs_server::ProcLink::Fd(_)) {
             if sched::exists_probe(pid) != 0 { return -2; }
-            if let Err(e) = allowed(pid) { return e; }
-            if !proc_same_mntns(pid) { return -13; }
-            return match sched::root_arc_of(pid) {
-                Some(r) => reply(&jail_relative(&r)),
-                None => reply(&jail_relative(b"/")),
-            };
+            if !vfs_server::proc_fd_list_allowed(current_pid(), pid) { return -13; }
         }
-    }
-
-    // /proc/<pid>/fd/N: fd N in that process's table. Who may not search the directory (0500) learns nothing of it.
-    if let Some((pid, fd, b"")) = proc_any_fd(path) {
-        let what = vfs_server::ProcLink::Fd(fd);
-        if let Some(r) = vfs_server::proc_link_read(what, kpath.ptr(), buf_ptr, size) { return r as isize; }
-        if sched::exists_probe(pid) != 0 { return -2; }
-        if !vfs_server::proc_fd_list_allowed(current_pid(), pid) { return -13; }
-        return match proc_link_text(pid, what) { Ok(t) => reply(&t), Err(e) => e };
+        let t = match proc_link_text(pid, what) { Ok(t) => t, Err(e) => return e };
+        let n = t.len().min(size);
+        if unsafe { sched::uaccess::copy_to_user(buf_ptr, t.as_ptr(), n) } != 0 { return -14; }
+        return n as isize;
     }
 
     // Real symlinks. VFS_READLINK does not follow the final component (that
@@ -18279,6 +18234,17 @@ fn proc_linked<T>(pid: u32, mut f: impl FnMut() -> Result<T, isize>) -> Result<T
     }
 }
 
+/// The task and the link that a path below /proc names, with nothing behind it.
+fn proc_link_of(path: &[u8]) -> Option<(u32, vfs_server::ProcLink)> {
+    use vfs_server::ProcLink;
+    if !path.starts_with(b"/proc/") { return None; }
+    for (name, what) in [(&b"exe"[..], ProcLink::Exe), (b"cwd", ProcLink::Cwd), (b"root", ProcLink::Root)] {
+        if let Some((pid, b"")) = proc_magic(path, name) { return Some((pid, what)); }
+    }
+    if let Some((pid, k)) = proc_ns_link(path) { return Some((pid, ProcLink::Ns(k))); }
+    match proc_any_fd(path) { Some((pid, fd, b"")) => Some((pid, ProcLink::Fd(fd))), _ => None }
+}
+
 /// The path of the folder (`is_root`: of the root) of task `pid`. In another mount namespace it is a path of that one, as Linux gives it.
 fn proc_dir_text(pid: u32, is_root: bool) -> Result<Vec<u8>, isize> {
     let (p, ns) = proc_hop(pid, is_root).ok_or(-2isize)??;
@@ -18313,6 +18279,7 @@ pub(crate) fn proc_link_text(pid: u32, what: vfs_server::ProcLink) -> Result<Vec
             Ok(match at { Some((len, m, id, moved)) => exe_name(&kb[..len], m, id, moved), None => b"/bin/init".to_vec() })
         }),
         ProcLink::Cwd => proc_dir_text(pid, false),
+        ProcLink::Root => proc_dir_text(pid, true),
     }
 }
 
@@ -18343,9 +18310,6 @@ fn fd_link_text(pid: u32, fd: usize) -> Result<Vec<u8>, isize> {
 fn proc_hop(pid: u32, is_root: bool) -> Option<Result<(alloc::sync::Arc<[u8]>, sched::ns::NsId), isize>> {
     vfs_server::proc_hop(pid, is_root).map(|r| r.map_err(|e| e as isize))
 }
-
-/// Is the text of a link of `pid` a path of the caller's tree? In another namespace it would name another directory.
-fn proc_same_mntns(pid: u32) -> bool { sched::ns::mntns_of(pid) == sched::current_mntns() }
 
 fn proc_magic<'a>(p: &'a [u8], what: &[u8]) -> Option<(u32, &'a [u8])> {
     let rest = p.strip_prefix(b"/proc/")?;

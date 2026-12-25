@@ -4316,6 +4316,8 @@ pub const PROC_NS: u32 = 2;
 pub const PROC_EXE: u32 = 4;
 /// `procfs.cwd=1`: lstat and readlink of `/proc/<pid>/cwd`.
 pub const PROC_CWD: u32 = 8;
+/// `procfs.root=1`: lstat and readlink of `/proc/<pid>/root`.
+pub const PROC_ROOT: u32 = 16;
 static PROC_LINKS_SYNTH: atomic::AtomicU32 = atomic::AtomicU32::new(0);
 pub(crate) fn set_proc_links(bit: u32, on: bool) {
     if on { PROC_LINKS_SYNTH.fetch_or(bit, atomic::Ordering::Relaxed); } else { PROC_LINKS_SYNTH.fetch_and(!bit, atomic::Ordering::Relaxed); }
@@ -4324,12 +4326,12 @@ pub fn proc_links_synth(bit: u32) -> bool { PROC_LINKS_SYNTH.load(atomic::Orderi
 
 /// A link of a process directory.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ProcLink { Fd(usize), /** Index into `sched::ns::NS_NAMES`. */ Ns(usize), Exe, Cwd }
+pub enum ProcLink { Fd(usize), /** Index into `sched::ns::NS_NAMES`. */ Ns(usize), Exe, Cwd, Root }
 impl ProcLink {
     /// The size that lstat reports, on Linux too.
     pub fn size(self) -> u32 { match self { ProcLink::Fd(_) => 64, _ => 0 } }
     /// The option that moves it to the synth tree.
-    pub fn bit(self) -> u32 { match self { ProcLink::Fd(_) => PROC_FD, ProcLink::Ns(_) => PROC_NS, ProcLink::Exe => PROC_EXE, ProcLink::Cwd => PROC_CWD } }
+    pub fn bit(self) -> u32 { match self { ProcLink::Fd(_) => PROC_FD, ProcLink::Ns(_) => PROC_NS, ProcLink::Exe => PROC_EXE, ProcLink::Cwd => PROC_CWD, ProcLink::Root => PROC_ROOT } }
 }
 /// The port of the mount at /proc.
 static PROC_PORT: atomic::AtomicU32 = atomic::AtomicU32::new(u32::MAX);
@@ -13675,12 +13677,7 @@ fn proc_pid_root_split(path: &[u8]) -> Option<(bool, &[u8])> {
     if who == b"self" {
         return Some((root_is_host(sched::current_tgid()), tail));
     }
-    if who.is_empty() || who.len() > 9 || !who.iter().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let mut pid = 0u32;
-    for &d in who { pid = pid * 10 + (d - b'0') as u32; }
-    let pid = pv_in(pid)?;
+    let pid = proc_parse_num(who)?;
     Some((sched::proc_stat_of(pid).is_some() && root_is_host(pid), tail))
 }
 

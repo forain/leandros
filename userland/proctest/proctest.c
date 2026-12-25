@@ -56,6 +56,8 @@
  *   exe_rights           ... who may read it, also after a set-user-ID exec [root]
  *   cwd_link             /proc/<pid>/cwd: as exe_link, and its text after chdir and rename
  *   cwd_rights, cwd_other_mntns  ... who may read it; of a process in another mount namespace [root]
+ *   root_link            /proc/<pid>/root: as exe_link, and of a process in a chroot
+ *   root_rights, root_other_mntns  ... as for cwd [root]
  *   exe_name             /proc/<pid>/exe after a rename, a removal and through a bind mount
  *   zombie_name          an ended process keeps its name until it is waited for
  *   login_session        /proc/<pid>/loginuid and sessionid: set once per login,
@@ -4947,6 +4949,35 @@ static void link_other_mntns(const char *n, const char *what) {
     rmdir(dir);
 }
 
+/* /proc/<pid>/root: the link itself; of a process in a chroot its path as the reader sees it, and "/" as that process does. */
+static void root_link(void) {
+    const char *n = "root_link";
+    char l[PATH_MAX] = "", p[64], b = 0, top[] = "/tmp/proctest-rootXXXXXX";
+    if (!link_free(n, "root", "procfs.root=1")) return;
+    if (geteuid() == 0) {
+        int up[2], go[2];
+        if (!mkdtemp(top) || pipe2(up, O_CLOEXEC) || pipe2(go, O_CLOEXEC)) { fail(n, "setup: %s", strerror(errno)); return; }
+        fflush(stdout);
+        pid_t c = fork();
+        if (c == 0) {
+            close(go[1]);
+            b = chroot(top) || chdir("/") ? 'n' : 'y';
+            if (write(up[1], &b, 1) != 1 || read(go[0], &b, 1)) {}
+            _exit(0);
+        }
+        close(up[1]); close(go[0]);
+        snprintf(p, sizeof p, "/proc/%d/root", (int)c);
+        int bad = read(up[0], &b, 1) != 1 || b != 'y' || readlink(p, l, sizeof l - 1) <= 0 || strcmp(l, top);
+        close(go[1]); close(up[0]);
+        waitpid(c, NULL, 0);
+        rmdir(top);
+        if (bad) { fail(n, "chroot: '%s', want '%s'", l, top); return; }
+    }
+    memset(l, 0, sizeof l);
+    if (readlink("/proc/self/root", l, sizeof l - 1) != 1 || l[0] != '/') { fail(n, "own: '%s'", l); return; }
+    pass(n);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "bench")) { bench(argc > 2 ? atoi(argv[2]) : 20000); return 0; }
     if (argc == 2 && strcmp(argv[1], "--print-faults") == 0) {
@@ -5041,6 +5072,9 @@ int main(int argc, char **argv) {
     cwd_link();
     link_right("cwd_rights", "cwd");
     link_other_mntns("cwd_other_mntns", "cwd");
+    root_link();
+    link_right("root_rights", "root");
+    link_other_mntns("root_other_mntns", "root");
     dead_pid();
     pid_miss_then_live();
     zombie();

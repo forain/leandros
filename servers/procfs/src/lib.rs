@@ -184,7 +184,7 @@ fn link_spec(vname: &[u8], tname: Option<&[u8]>, what: vfs_server::ProcLink) -> 
 }
 /// The link of a process directory called `name`, when it is on the tree.
 fn pid_link(name: &[u8]) -> Option<vfs_server::ProcLink> {
-    let what = match name { b"exe" => vfs_server::ProcLink::Exe, b"cwd" => vfs_server::ProcLink::Cwd, _ => return None };
+    let what = match name { b"exe" => vfs_server::ProcLink::Exe, b"cwd" => vfs_server::ProcLink::Cwd, b"root" => vfs_server::ProcLink::Root, _ => return None };
     if vfs_server::proc_links_synth(what.bit()) { Some(what) } else { None }
 }
 /// `/proc/<pid>[/task/<tid>]/fd` with `procfs.fd=1`: a link per open descriptor. Who may list it may look up the names in it.
