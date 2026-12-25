@@ -1683,10 +1683,12 @@ unsafe fn handle_scope_cases(fd: c_int) -> i32 {
 
     // The limit is three quarters of the memory; a buffer that is closed but still mapped counts.
     // Only where that much is free with room to spare: running out of memory is another test.
+    // All in KiB, and the limit rounded as the kernel does it, in pages: MemTotal follows the
+    // size of the kernel image, and whole MiB put the limit up to 3 MiB too low.
     const MIB: u32 = 4;
-    let (total, free) = (meminfo_kib(b"MemTotal:") >> 10, meminfo_kib(b"MemFree:") >> 10);
-    let limit = total / 4 * 3;
-    if free < limit + 384 {
+    const BUF: u64 = MIB as u64 * 1024;
+    let limit = meminfo_kib(b"MemTotal:") / 4 / 4 * 3 * 4;
+    if meminfo_kib(b"MemFree:") < limit + 384 * 1024 {
         puts(b"DUMB_PAGES_LIMIT_PER_USER: SKIP (too little free memory)\n\0".as_ptr());
     } else {
         let child = if two[1] >= 0 { fork() } else { -1 };
@@ -1694,19 +1696,19 @@ unsafe fn handle_scope_cases(fd: c_int) -> i32 {
             if setuid(54321) != 0 { _exit(2); }
             let f = two[1];
             let (mut sum, mut last, mut before) = (0u64, 0u32, 0u32);
-            while sum <= limit + 64 {
+            while sum <= limit + 64 * 1024 {
                 let h = buf(f, MIB);
                 if h == 0 { break; }
                 before = last;
                 last = h;
-                sum += MIB as u64;
+                sum += BUF;
             }
             let e = errno();
             print_dec(b"  DUMB_PAGES_LIMIT mem_total_kib=", meminfo_kib(b"MemTotal:"));
-            print_dec(b"  DUMB_PAGES_LIMIT limit_mib=", limit);
-            print_dec(b"  DUMB_PAGES_LIMIT got_mib=", sum);
+            print_dec(b"  DUMB_PAGES_LIMIT limit_kib=", limit);
+            print_dec(b"  DUMB_PAGES_LIMIT got_kib=", sum);
             print_dec(b"  DUMB_PAGES_LIMIT errno=", e as u64);
-            if e != 12 || sum > limit + 1 || sum + 2 * (MIB as u64) < limit || before == 0 { _exit(3); }
+            if e != 12 || sum > limit || sum + 2 * BUF < limit || before == 0 { _exit(3); }
             // Closed and not mapped: its pages can be had again.
             destroy_dumb(f, last);
             if buf(f, MIB) == 0 { _exit(4); }
