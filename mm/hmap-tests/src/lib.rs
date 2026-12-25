@@ -44,6 +44,9 @@ pub mod slab {
         pub fn scope(_p: &Pool, _level: usize) -> Result<(), Low> { Ok(()) }
         pub fn scope_hi(_p: &Pool, _level: usize, _hi: usize) -> Result<(), Low> { Ok(()) }
         pub fn covers_heap(_size: usize) -> bool { false }
+        /// What `can_scope` answers.
+        pub static MAY_WAIT: AtomicBool = AtomicBool::new(true);
+        pub fn can_scope() -> bool { MAY_WAIT.load(std::sync::atomic::Ordering::Relaxed) }
         pub fn serve_forced(_size: usize) -> Option<*mut u8> { None }
         pub fn set_singles_ms(_ms: u64) {}
         pub fn pause_ms(_ms: u64) {}

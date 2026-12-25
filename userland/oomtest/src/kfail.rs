@@ -14,6 +14,9 @@
 //! boot then lists all of them (`KFAIL-KILLED <case> <N>`; the kernel log has the call path of each). An allocation made under a lock,
 //! where nobody can be ended, is not failed but listed (`KFAIL-LOCKED <case> <N>`, call path in the kernel log at `[kfail] under a lock`).
 //! That says only where such allocations are: one whose caller copes with a refusal is among them.
+//!
+//! `oomtest kfail-locked` tells the two apart: each case runs once with every allocation under a spin lock refused (`locked 1`). A place
+//! that does not cope stops the boot; its call path is in the panic report.
 
 use std::ffi::{c_char, c_void, CStr};
 use std::time::{Duration, Instant};
@@ -39,6 +42,15 @@ extern "C" {
     fn setxattr(p: *const c_char, n: *const c_char, v: *const u8, len: usize, fl: i32) -> i32;
     fn getxattr(p: *const c_char, n: *const c_char, v: *mut u8, len: usize) -> isize;
     fn listxattr(p: *const c_char, v: *mut u8, len: usize) -> isize;
+    fn inotify_init1(fl: i32) -> i32;
+    fn inotify_add_watch(fd: i32, p: *const c_char, m: u32) -> i32;
+    fn inotify_rm_watch(fd: i32, wd: i32) -> i32;
+    fn rename(a: *const c_char, b: *const c_char) -> i32;
+    fn link(a: *const c_char, b: *const c_char) -> i32;
+    fn mount(s: *const c_char, t: *const c_char, f: *const c_char, fl: u64, d: *const c_void) -> i32;
+    fn umount2(t: *const c_char, fl: i32) -> i32;
+    fn fanotify_init(fl: u32, ev: u32) -> i32;
+    fn fanotify_mark(fd: i32, fl: u32, m: u64, dir: i32, p: *const c_char) -> i32;
     fn epoll_create1(fl: i32) -> i32;
     fn epoll_ctl(ep: i32, op: i32, fd: i32, ev: *mut u8) -> i32;
     fn epoll_wait(ep: i32, ev: *mut u8, max: i32, to: i32) -> i32;
@@ -235,11 +247,62 @@ fn a_proc() -> i64 {
     0
 }
 
+/// Watches, and what moves or ends them: a rename (of the file and of its directory), a new and a removed file, a link, an unmount.
+fn a_inotify() -> i64 {
+    let fd = step!(unsafe { inotify_init1(0o4000) }) as i32;
+    let r = inotify_steps(fd);
+    unsafe {
+        close(fd);
+        // Undo what a failed step left; all of them may fail.
+        umount2(c"/tmp/kfail/m".as_ptr(), 2);
+        unlink(c"/tmp/kfail/l".as_ptr());
+        rename(c"/tmp/kfail/d2".as_ptr(), c"/tmp/kfail/d".as_ptr());
+        rename(c"/tmp/kfail/d/w2".as_ptr(), c"/tmp/kfail/d/w".as_ptr());
+    }
+    r
+}
+fn inotify_steps(fd: i32) -> i64 {
+    const ALL: u32 = 0xfff;
+    let w = c"/tmp/kfail/d/w";
+    step!(unsafe { inotify_add_watch(fd, c"/tmp/kfail/d".as_ptr(), ALL) });
+    let wd = step!(unsafe { inotify_add_watch(fd, w.as_ptr(), ALL) }) as i32;
+    let o = step!(unsafe { open(w.as_ptr(), 2, 0) }) as i32;
+    let r = rc_of(unsafe { rename(w.as_ptr(), c"/tmp/kfail/d/w2".as_ptr()) } as i64);
+    unsafe { write(o, b"x".as_ptr(), 1); close(o); }
+    if r < 0 { return r; }
+    step!(unsafe { rename(c"/tmp/kfail/d".as_ptr(), c"/tmp/kfail/d2".as_ptr()) });
+    let n = step!(unsafe { open(c"/tmp/kfail/d2/new".as_ptr(), 0o102, 0o600) }) as i32;
+    unsafe { close(n); }
+    step!(unsafe { unlink(c"/tmp/kfail/d2/new".as_ptr()) });
+    step!(unsafe { link(c"/tmp/kfail/d2/w2".as_ptr(), c"/tmp/kfail/l".as_ptr()) });
+    step!(unsafe { inotify_rm_watch(fd, wd) });
+    step!(unsafe { mount(c"none".as_ptr(), c"/tmp/kfail/m".as_ptr(), c"tmpfs".as_ptr(), 0, std::ptr::null()) });
+    step!(unsafe { inotify_add_watch(fd, c"/tmp/kfail/m".as_ptr(), ALL) });
+    step!(unsafe { umount2(c"/tmp/kfail/m".as_ptr(), 0) });
+    let mut b = [0u8; 4096];
+    step!(unsafe { read(fd, b.as_mut_ptr(), b.len()) });
+    0
+}
+/// A mark on a file and one on its mount.
+fn a_fanotify() -> i64 {
+    let fd = step!(unsafe { fanotify_init(2, 0) }) as i32; // FAN_NONBLOCK
+    let mut r = 0;
+    for (add, del) in [(1u32, 2u32), (0x11, 0x12)] { // FAN_MARK_ADD, FAN_MARK_REMOVE; with FAN_MARK_MOUNT
+        for fl in [add, del] { if r >= 0 { r = rc_of(unsafe { fanotify_mark(fd, fl, 0x20, -100, FILE.as_ptr()) } as i64); } }
+    }
+    unsafe { close(fd); }
+    r.min(0)
+}
+
+/// Cases without a list of known sites yet: they run in `kfail-locked`, with `kfail.noknown=1` and when `kfail.only` names them.
+const UNSWEPT: &[&str] = &["inotify", "fanotify"];
+
 /// (name, action, runs-as-exec-leaf)
 const CASES: &[(&str, Action)] = &[
     ("open", a_open), ("creat", a_creat), ("stat", a_stat), ("getdents", a_getdents), ("xattr", a_xattr),
     ("epoll", a_epoll), ("unixmsg", a_unixmsg), ("udp", a_udp), ("tcpsock", a_tcpsock), ("pipe", a_pipe),
     ("mmap", a_mmap), ("memfd", a_memfd), ("fork", a_fork), ("rw", a_rw), ("proc", a_proc),
+    ("inotify", a_inotify), ("fanotify", a_fanotify),
 ];
 
 fn acceptable(rc: i64, base: i64) -> bool {
@@ -342,9 +405,44 @@ fn cmdline_val(key: &str) -> Option<String> {
 }
 
 fn setup() {
-    unsafe { mkdir(c"/tmp".as_ptr(), 0o1777); mkdir(DIR.as_ptr(), 0o755); }
+    unsafe { mkdir(c"/tmp".as_ptr(), 0o1777); mkdir(DIR.as_ptr(), 0o755); mkdir(c"/tmp/kfail/d".as_ptr(), 0o755); mkdir(c"/tmp/kfail/m".as_ptr(), 0o755); }
+    let _ = std::fs::write("/tmp/kfail/d/w", b"w");
     let _ = std::fs::write("/tmp/kfail/f", vec![1u8; 8192]);
     let _ = std::fs::write("/tmp/kfail/g", b"g");
+}
+
+/// Each case once with every allocation under a spin lock refused; returns the number of MISBEHAVE results.
+pub fn run_locked(only: Option<&str>) -> u32 {
+    if std::fs::read_to_string("/proc/sys/vm/kfail").is_err() { println!("kfail-locked: FAIL /proc/sys/vm/kfail missing (boot with kmem.failinj=1)"); return 1; }
+    setup();
+    let (mut ran, mut bad, mut errs, mut fired) = (0u32, 0u32, 0u32, 0u64);
+    let cases = CASES.iter().map(|(n, a)| (*n, Some(*a))).chain([("exec", None)]);
+    for (name, act) in cases.filter(|c| only.is_none_or(|o| o.split(',').any(|x| x == c.0))) {
+        // Without the injection it must work, twice: a failed step of the round before must leave nothing behind.
+        for cmd in ["1000000000\n", "locked 1\n", "1000000000\n"] {
+            println!("KFAIL-ARM {name} {}", cmd.trim_end());
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            let f0 = fired_total();
+            let out = run_attempt(act, cmd, act.is_none());
+            let hits = match (f0, fired_total()) { (Some(a), Some(b)) => b.saturating_sub(a), _ => 0 };
+            let locked = cmd.starts_with('l');
+            match out {
+                Out::Done(rc, _) if rc == 0 || (locked && rc < 0 && acceptable(rc, 0)) => { println!("KFAIL {name} rc={rc} refused={hits} ok"); errs += (rc < 0) as u32; }
+                Out::Done(rc, _) => { println!("KFAIL-MISBEHAVE {name} rc={rc} refused={hits}"); bad += 1; }
+                Out::Signal(s) => { println!("KFAIL-MISBEHAVE {name} killed by signal {s}"); bad += 1; }
+                Out::Hang => { println!("KFAIL-MISBEHAVE {name} hang (> {HANG_SECS}s)"); bad += 1; }
+                Out::Bad => { println!("KFAIL-MISBEHAVE {name} attempt gave no result"); bad += 1; }
+            }
+            fired += hits;
+        }
+        ran += 1;
+    }
+    let _ = std::fs::write("/proc/sys/vm/kfail", "0\n");
+    // Growing a table under its lock and coping with a refusal is allowed, so some of them must have been seen.
+    if ran == 0 || (only.is_none() && fired == 0) { println!("KFAIL-MISBEHAVE nothing was refused"); bad += 1; }
+    println!("kfail-locked: {} cases={ran} refused={fired} errno_results={errs} misbehave={bad}", if bad == 0 { "PASS" } else { "FAIL" });
+    bad
 }
 
 /// Returns the number of MISBEHAVE results.
@@ -363,7 +461,7 @@ pub fn run(only_arg: Option<&str>) -> u32 {
     let mut cases: Vec<(&str, Option<Action>)> = CASES.iter().map(|(n, a)| (*n, Some(*a))).collect();
     cases.push(("exec", None));
     for (name, act) in cases {
-        if let Some(o) = &only { if !o.iter().any(|x| x == name) { continue; } }
+        if let Some(o) = &only { if !o.iter().any(|x| x == name) { continue; } } else if !noknown && UNSWEPT.contains(&name) { continue; }
         let leaf = act.is_none();
         ran += 1;
         // The baseline arms an N that is never reached, so `lastleft` must come back between 1 and N - 1 (the hook counted), and the case itself must work.

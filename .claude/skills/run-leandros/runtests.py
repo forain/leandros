@@ -1402,6 +1402,7 @@ SUITES = {
     "kallocab": ["/bin/oomtest abench"],  # lane kallocpol A/B microbench (pipe/epoll create+close, fork, fork+exec); timing: run it with `fleet perf`
     "kallocsmoke": ["/bin/forktest", "/bin/exectest", "/bin/pipebw", "/bin/epolltest", "/bin/mqtest"],  # lane kallocpol: fork/exec, pipe, epoll, mq without the whole regress
     "oomkfail": ["/bin/oomtest kfail"],   # kernel-heap fault injection over a syscall corpus (kmem.failinj=1, set below)
+    "oomklocked": ["/bin/oomtest kfail-locked"],  # the same corpus and inotify, with every allocation under a spin lock refused (kmem.failinj=1, set below)
     # Discovery, not a gate: every allocation of the corpus fails once, with no list of known sites; a site without an error path ends
     # its process (KFAIL-KILLED), one under a spin lock still stops the kernel. Alone in its boot (knobs set below).
     "oomkfailkill": ["/bin/oomtest kfail"],
@@ -2965,6 +2966,7 @@ BY_HAND = {
     "selfkillrep": "many rounds of two modes of /bin/killmt proclife, which is in regress",
     "epollracerep": "twenty times /bin/epolltest race, which is in regress; for a wakeup that is lost now and then",
     "ktestwq": "two boots for the kernel's work queues and the cross-CPU MSR call; run it after a change to one of them",
+    "oomklocked": "not run on a machine yet",
     "oomkfailkill": "a search for sites without an error path, not a gate",
     "vmnethealth": "a Mac with socket_vmnet; while it runs no other guest there has a network",
     "kexecel2": "needs a build with BUILD_KVM_SIBLING=1",
@@ -3137,7 +3139,7 @@ def main(argv, _claimed=False):
         cmdline = "pm.s3=1 nosmp"
     # oomfail/oomkfail knobs accumulate (a shared boot: the second `is None` test used to drop kmem.failinj=1, so `oomtest kfail` failed on a missing knob)
     if cmdline is None:
-        cmdline = " ".join(dict.fromkeys(k for n, k in (("tmplazy", "mm.tmplazy=1"), ("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("forkrestart", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1"), ("memfdmemfs", "memfd.memfs=1"), ("f2fslxcp", "f2fs.lxcp=1")) if n in suites)) or None
+        cmdline = " ".join(dict.fromkeys(k for n, k in (("tmplazy", "mm.tmplazy=1"), ("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("forkrestart", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomklocked", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1"), ("memfdmemfs", "memfd.memfs=1"), ("f2fslxcp", "f2fs.lxcp=1")) if n in suites)) or None
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "smbus" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["i2c.stub=1"]))
     if "aio" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["aio=1"]))
