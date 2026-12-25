@@ -387,3 +387,19 @@ fn magic_keyboard_026c() {
     assert_eq!(keys(&[0xa1, 1, 2, 0, 5, 0, 0, 0, 0, 0]), [(42, 1), (48, 1)]);
     assert_eq!(keys(&[0xa1, 1, 0, 0, 0, 0, 0, 0, 0, 0]), [(42, 0), (48, 0)]);
 }
+
+#[test]
+fn counts_say_where_reports_stop() {
+    let mut k = magic_keyboard();
+    let mut c = Counts::default();
+    let press = [0xa1, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0];
+    assert!(c.packet(None, true, &press).is_none());
+    assert!(c.packet(Some(&mut k), false, &[HIDP_HANDSHAKE]).is_none());
+    let e = c.packet(Some(&mut k), true, &press).unwrap();
+    assert_eq!(e.len(), 2);
+    c.wrote(e.len(), true);
+    assert_eq!(c.packet(Some(&mut k), true, &press), Some(vec![]), "the same report again");
+    let e = c.packet(Some(&mut k), true, &[0xa1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+    c.wrote(e.len(), false);
+    assert_eq!(c, Counts { interrupt: 4, control: 1, early: 1, other: 1, reports: 3, silent: 1, written: 2, failed: 2 });
+}

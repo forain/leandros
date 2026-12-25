@@ -15,6 +15,7 @@
 //! btctl remove ADDR               forget the link key
 //! btctl block|unblock ADDR        refuse every connection and pairing with ADDR
 //! btctl power on|off              radio on or off (both survive a restart)
+//! btctl stats                     packets and bytes per link and channel, never their contents (root only)
 //! ```
 //! Needs root (btd.sock is 0600). Exit status: 0 ok, 1 error, 2 usage.
 #![no_std]
@@ -28,7 +29,7 @@ use btd::client::{Bt, Error};
 use btd::{status, Addr, DeviceInfo, Msg};
 
 fn usage() -> i32 {
-    eprintln!("usage: btctl show|scan [SECS]|devices|list|paired-devices|pair ADDR|connect ADDR [PSM]|disconnect ADDR|remove ADDR|block ADDR|unblock ADDR|power on|off");
+    eprintln!("usage: btctl show|scan [SECS]|devices|list|paired-devices|pair ADDR|connect ADDR [PSM]|disconnect ADDR|remove ADDR|block ADDR|unblock ADDR|power on|off|stats");
     2
 }
 
@@ -54,6 +55,19 @@ fn print_dev(prefix: &str, d: &DeviceInfo) {
     if d.class != 0 { say!(" class 0x{:06x}", d.class); }
     if d.rssi != 0 { say!(" rssi {}", d.rssi); }
     sayln!("");
+}
+
+fn print_stats(m: &Msg) {
+    match m {
+        Msg::HciStats(s) => sayln!("Controller events {} acl-rx {} no-link {} acl-tx {}", s.events, s.acl_rx, s.no_link, s.acl_tx),
+        Msg::LinkStats(s) => sayln!("Link {}{}{} rx {} packets {} bytes, broken {}, no channel {}; tx {} packets {} bytes, waiting {} bytes",
+            s.addr, if s.le { " [LE]" } else { "" }, if s.secure { " [secure]" } else { "" },
+            s.rx_packets, s.rx_bytes, s.rx_broken, s.rx_no_chan, s.tx_packets, s.tx_bytes, s.waiting),
+        Msg::ChanStats(s) => sayln!("Channel {} psm 0x{:04x} cid 0x{:04x}{} rx {} packets {} bytes, dropped {}; tx {} packets {} bytes",
+            s.addr, s.psm, s.cid, if s.open { " [open]" } else { "" },
+            s.rx_packets, s.rx_bytes, s.rx_dropped, s.tx_packets, s.tx_bytes),
+        _ => {}
+    }
 }
 
 unsafe fn arg(argv: *const *const u8, i: i32) -> &'static str {
@@ -102,6 +116,10 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 Err(e) => fail(cmd, e),
             }
         }
+        "stats" => match bt.stats() {
+            Ok(v) => { for m in &v { print_stats(m); } 0 }
+            Err(e) => fail("stats", e),
+        },
         "pair" => match bt.pair(addr.unwrap()) {
             Ok(()) => { sayln!("Pairing successful"); 0 }
             Err(e) => fail("pair", e),

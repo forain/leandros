@@ -319,6 +319,18 @@ pub mod client {
             while let Some(m) = held.pop_back() { self.queue.push_front(m); }
             r
         }
+        /// Packet and byte counts (root only): one HciStats, then LinkStats and ChanStats.
+        pub fn stats(&mut self) -> Result<Vec<Msg>, Error> {
+            self.send_msg(&Msg::Stats)?;
+            let mut v = Vec::new();
+            let st = self.wait(|m| match m {
+                Msg::HciStats(_) | Msg::LinkStats(_) | Msg::ChanStats(_) => { v.push(m.clone()); None }
+                Msg::Result { op: op::STATS, status } => Some(*status),
+                _ => None,
+            });
+            self.queue.retain(|m| !matches!(m, Msg::HciStats(_) | Msg::LinkStats(_) | Msg::ChanStats(_)));
+            match st? { 0 => Ok(v), s => Err(Error::Status(s)) }
+        }
         pub fn info(&mut self) -> Result<Msg, Error> {
             self.send_msg(&Msg::Info)?;
             self.wait(|m| if matches!(m, Msg::InfoRsp { .. }) { Some(m.clone()) } else { None })

@@ -6,6 +6,8 @@
 //! bthid connect ADDR      remember ADDR and ask the daemon to connect it now
 //! bthid forget ADDR       stop connecting ADDR (does not unpair: btctl remove)
 //! bthid list              remembered devices
+//! bthid stats             per device: packets, reports decoded, events written
+//!                         (numbers only, up to 2 s old; root only)
 //! ```
 //!
 //! Each connected device gets one evdev node per role (gamepad / keyboard /
@@ -74,6 +76,10 @@ const EV_RESULT: u8 = 0x91;
 
 const LIST: &[u8] = b"/var/lib/bluetooth/hid-devices\0";
 const REQ: &[u8] = b"/run/bluetooth/bthid.connect\0";
+/// The counts of `bthid stats`, 0600: they tell when somebody types.
+const STATS: &[u8] = b"/run/bluetooth/bthid.stats\0";
+const STATS_TMP: &[u8] = b"/run/bluetooth/bthid.stats.tmp\0";
+const STATS_MS: u64 = 1000;
 const O_CREAT: i32 = 0o100;
 const O_APPEND: i32 = 0o2000;
 
@@ -185,7 +191,8 @@ fn uinput_create(role: Role, name: &str, vid: u16, pid: u16) -> Result<i32, i32>
     match r { Ok(()) => Ok(fd), Err(e) => { sys_close(fd); Err(e) } }
 }
 
-fn uinput_write(fd: i32, evs: &[Ev]) {
+/// False when evdev did not take all of it.
+fn uinput_write(fd: i32, evs: &[Ev]) -> bool {
     let mut b = Vec::with_capacity(evs.len() * 24);
     for e in evs {
         b.extend_from_slice(&[0u8; 16]);
@@ -193,7 +200,7 @@ fn uinput_write(fd: i32, evs: &[Ev]) {
         b.extend_from_slice(&e.code.to_le_bytes());
         b.extend_from_slice(&e.value.to_le_bytes());
     }
-    let _ = sys_write(fd, &b);
+    sys_write(fd, &b) == Ok(b.len())
 }
 
 fn uinput_destroy(fd: i32) {
@@ -302,6 +309,7 @@ struct Dev {
     retry_at: u64,
     /// ms deadline (0 = none) to connect over an ACL the device made but left silent.
     wait_until: u64,
+    counts: report::Counts,
 }
 
 impl Dev {
@@ -309,7 +317,7 @@ impl Dev {
         let (vid, pid, desc) = match load_cache(&addr) { Some((v, p, d)) => (v, p, Some(d)), None => (0, 0, None) };
         Dev { addr, ctrl: None, intr: None, sdp: None, stage: Sdp::Idle, acc: Vec::new(), vid, pid, desc,
               fresh: false, hid: None, nodes: [-1; 3], outgoing: false, busy: false,
-              retries: 0, retry_at: 0, wait_until: 0 }
+              retries: 0, retry_at: 0, wait_until: 0, counts: report::Counts::default() }
     }
 }
 
@@ -339,6 +347,13 @@ impl Host {
         let i = self.dev(&a);
         self.devs[i].busy = true;
         if self.bt.connect(req, &a, psm).is_err() { eprintln!("bthid: btd write failed"); }
+    }
+    fn stats(&self) -> String {
+        let mut t = String::from("bthid counts since its start\n");
+        for d in &self.devs {
+            t.push_str(&alloc::format!("{} {} {}\n", A(d.addr), if d.hid.is_some() { "connected" } else { "not-connected" }, d.counts));
+        }
+        t
     }
     fn name(&self, a: &[u8; 6]) -> String {
         self.names.iter().find(|n| &n.0 == a).map(|n| n.1.clone())
@@ -563,13 +578,13 @@ impl Host {
                     // Reports arrive on the interrupt channel; a GET_REPORT
                     // answer (DATA|Feature) on control is not input.
                     let d = &mut self.devs[i];
-                    let (Some(h), Some(r)) = (d.hid.as_mut(), report::hidp_input(data)) else { return };
-                    let evs = h.input(r);
+                    let Some(evs) = d.counts.packet(d.hid.as_mut(), d.intr == Some(cid), data) else { return };
                     for role in report::ROLES {
                         let fd = d.nodes[role as usize];
-                        if fd < 0 { continue; }
                         let mine: Vec<Ev> = evs.iter().copied().filter(|e| e.role == role).collect();
-                        if !mine.is_empty() { uinput_write(fd, &mine); }
+                        if mine.is_empty() { continue; }
+                        let ok = fd >= 0 && uinput_write(fd, &mine);
+                        d.counts.wrote(mine.len(), ok);
                     }
                     if data.first() == Some(&report::HIDP_VC_UNPLUG) { self.teardown(i, "virtual cable unplug"); }
                 }
@@ -630,6 +645,16 @@ impl Host {
     }
 }
 
+fn write_stats(text: &str) {
+    #[cfg(target_arch = "aarch64")] const SYS_RENAMEAT: usize = 38;
+    #[cfg(target_arch = "x86_64")] const SYS_RENAMEAT: usize = 264;
+    const CWD: usize = -100isize as usize;
+    let Ok(fd) = sys_openat(-100, STATS_TMP, O_WRONLY | O_CREAT | O_CLOEXEC | O_TRUNC, 0o600) else { return };
+    let ok = sys_write(fd, text.as_bytes()) == Ok(text.len());
+    sys_close(fd);
+    if ok { unsafe { syscall4(SYS_RENAMEAT, CWD, STATS_TMP.as_ptr() as usize, CWD, STATS.as_ptr() as usize); } }
+}
+
 fn daemon() -> i32 {
     let bt = loop {
         match Btd::open() {
@@ -658,6 +683,7 @@ fn daemon() -> i32 {
     sayln!("bthid: listening for HID devices");
     let mut h = Host { bt, devs: Vec::new(), names: Vec::new(), next_req: 0, reqs: Vec::new(), tid: 0 };
     for a in listed() { h.start(a); }
+    let (mut told, mut told_at) = (String::new(), 0);
     loop {
         let armed = h.devs.iter().any(|d| d.wait_until != 0 || d.retry_at != 0);
         match poll1(h.bt.fd, if armed { 500 } else { 2000 }) {
@@ -683,6 +709,11 @@ fn daemon() -> i32 {
                 if h.devs[i].ctrl.is_none() { sayln!("bthid: {}: connecting over the existing link", A(a)); }
                 h.start_try(a);
             }
+        }
+        let now = now_ms();
+        if told.is_empty() || now >= told_at + STATS_MS {
+            let t = h.stats();
+            if t != told { write_stats(&t); told = t; told_at = now; }
         }
         // `bthid connect ADDR` requests.
         if let Some(t) = read_file(REQ) {
@@ -728,7 +759,11 @@ fn cli(args: &[&[u8]]) -> i32 {
             }
             0
         }
-        _ => { eprintln!("usage: bthid [daemon] | connect ADDR | forget ADDR | list"); 2 }
+        [b"stats"] => match read_file(STATS) {
+            Some(t) => { sayln!("{}", String::from_utf8_lossy(&t).trim_end()); 0 }
+            None => { eprintln!("bthid: no counts (root needed, and the daemon running)"); 1 }
+        },
+        _ => { eprintln!("usage: bthid [daemon] | connect ADDR | forget ADDR | list | stats"); 2 }
     }
 }
 

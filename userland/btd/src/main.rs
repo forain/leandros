@@ -401,6 +401,10 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
                             Some(Msg::Listen { psm }) if psm < 0x1001 && c.uid != 0 => {
                                 if !c.out.push(&Msg::Result { op: op::LISTEN, status: status::REFUSED }) { c.dead = true; }
                             }
+                            // The counts of a keyboard's channel tell when somebody types.
+                            Some(Msg::Stats) if c.uid != 0 => {
+                                if !c.out.push(&Msg::Result { op: op::STATS, status: status::REFUSED }) { c.dead = true; }
+                            }
                             Some(m) => {
                                 if matches!(m, Msg::Pair { .. } | Msg::Remove { .. } | Msg::Block { .. } | Msg::Power { .. }) {
                                     reload(&mut host, &mut key_file, &mut settings_file, true);

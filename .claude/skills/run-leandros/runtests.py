@@ -16,6 +16,7 @@ Options:
                              regress  the 13 regression suites + vfstest + nettest + udptest + pcachetest + procmax + syscalltest + uaccesstest + proctest + chroottest + netctltest + bttest + sudotest + nmtest --quick (mock) + blueztest (org.bluez shim) + evherdtest + pollnarrowtest + listentagtest + vfstagtest + nettag2test + kparkstest + sshsmoke
                                       + wifisimtest (last: it reboots into its own VM)
                              wifisim  host:wifisimtest.py alone (simulated Wi-Fi self-test boot)
+                             bluetooth btd on a scripted controller (bttest), the org.bluez shim, bthid's counts, uinput
                              serialxfer host:serialxfertest.py alone (serial push + kexec, scripts/pi-serial-*)
                              psklog   host:psklogtest.py alone (a cmdline wifi.psk= never reaches serial/klog/root or non-root /proc/cmdline)
                              nitrox86 host:nitrotest.py alone (x86_64 without PIT/HPET/i8042/display, EC2 Nitro-like)
@@ -517,6 +518,15 @@ RAWLINE_CMD = (
     + "echo \"rawline: $__n steps\"; grep ^timerstat /proc/stat; test $__n = 85"
 )
 RAWLINE_CHECK = "rawline:" + RAWLINE_CMD
+
+# The bthid that init started meets a btd (on bttest's scripted controller) and writes its counts, for root only.
+BTHID_STATS_CHECK = (
+    "/bin/sh -c 'F=/run/bluetooth/bthid.stats; O=/tmp/bthidstats.out; rm -f $F; "
+    "{ __i=0; while [ ! -s $F ] && [ $__i -lt 40 ]; do sleep 1; __i=$((__i+1)); done; /bin/bthid stats >$O 2>&1; stat -c %a $F >>$O; } "
+    "| /bin/bttest serve /run/bluetooth/btd.sock /tmp/bthidstats.keys; "
+    "cat $O; grep -q \"^bthid counts\" $O && grep -qx 600 $O; __r=$?; rm -f $O /tmp/bthidstats.keys; exit $__r'"
+)
+BLUEZ_CHECK = "/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus bluez-test"
 # Minimum end-to-end serial input rate (bytes/s) on KVM/HVF; divided by
 # wait_scale on TCG. Fixed x86_64/KVM measures ~1 KB/s and up; the unfixed one
 # well under 400 B/s.
@@ -1028,7 +1038,7 @@ SUITES = {
                 "/bin/sh /usr/bin/dbus-run-session -- /bin/nmtest --spawn --quick",
                 # org.bluez shim (COSMIC Bluetooth applet/Settings) over btd on
                 # bttest's scripted controller: scan, pair, connect, remove.
-                "/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus bluez-test",
+                BLUEZ_CHECK, BTHID_STATS_CHECK,
                 # xdg-desktop-portal activation (Screenshot/FileChooser, cosmic
                 # backend), timedate1, SwitcherooControl and the a11y bus.
                 "/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus svc-test",
@@ -1737,6 +1747,8 @@ SUITES = {
     # repaints the whole line per burst; lane sysfshang). 120 checks of 30 chars.
     "longline": [LONGLINE_CHECK],
     "rawline": ["/bin/uinputtest", RAWLINE_CHECK],
+    # btd on a scripted controller, the org.bluez shim over it, bthid's counts, uinput.
+    "bluetooth": ["/bin/bttest", BLUEZ_CHECK, BTHID_STATS_CHECK, "/bin/uinputtest"],
     # The guest's sshd, driven from the host with the real OpenSSH client
     # (sshsmoke.py: banner, password exec, exit status, stdin EOF, pty).
     # sshfull adds key auth, root refusal, window change, sftp/scp, and git

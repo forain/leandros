@@ -1,6 +1,6 @@
 //! Host tests: recorded HCI traces (btmon order, exact bytes both ways) and a
 //! loopback virtual controller that also plays the remote device.
-use crate::api::{op as aop, status, DeviceInfo, FrameBuf, Msg};
+use crate::api::{op as aop, status, ChanStats, DeviceInfo, FrameBuf, HciStats, LinkStats, Msg};
 use crate::hci::{self, ev, op};
 use crate::host::{Host, Owner, State};
 use crate::keys::KeyStore;
@@ -461,6 +461,11 @@ fn api_frames_roundtrip_through_a_split_stream() {
         Msg::Device(DeviceInfo { addr: PAD, flags: 3, rssi: -40, class: 0x2508, name: "Pad".into() }),
         Msg::Result { op: aop::PAIR, status: 3 },
         Msg::InfoRsp { addr: CTRL, hci_ver: 9, lmp_subver: 0x6119, manufacturer: 15, state: 1, name: "LeandrOS".into() },
+        Msg::Stats, Msg::HciStats(HciStats { events: 1, acl_rx: 0x0203_0405, no_link: 6, acl_tx: 7 }),
+        Msg::LinkStats(LinkStats { addr: PAD, le: false, secure: true, rx_packets: 1, rx_bytes: 0x0203_0405_0607_0809, rx_broken: 10,
+            rx_no_chan: 11, tx_packets: 12, tx_bytes: 13, waiting: 14 }),
+        Msg::ChanStats(ChanStats { cid: 0x40, addr: PAD, psm: 0x13, open: true, rx_packets: 1, rx_bytes: 0x0203_0405_0607_0809,
+            rx_dropped: 10, tx_packets: 11, tx_bytes: 12 }),
     ];
     let mut wire = Vec::new();
     for m in &msgs { m.encode(&mut wire); }
@@ -1679,4 +1684,40 @@ fn pairing_again_right_after_a_cancel_pages_again() {
     vc.run(&mut h);
     assert_eq!(evs(&mut h), vec![(2, Msg::Result { op: aop::PAIR, status: 0 })]);
     assert!(vc.commands.contains(&op::CREATE_CONN));
+}
+
+fn stats(h: &mut Host) -> (HciStats, LinkStats, ChanStats) {
+    evs(h);
+    h.request(9, Msg::Stats);
+    match &evs(h)[..] {
+        [(9, Msg::HciStats(t)), (9, Msg::LinkStats(l)), (9, Msg::ChanStats(c)), (9, Msg::Result { op: aop::STATS, status: 0 })] => (*t, *l, *c),
+        e => panic!("{:?}", e),
+    }
+}
+
+#[test]
+fn stats_count_every_way_a_report_can_take() {
+    let mut h = open_and_full();
+    let (t0, l0, c) = stats(&mut h);
+    assert_eq!(c, ChanStats { cid: 0x40, addr: PAD, psm: 0x13, open: true, ..Default::default() }, "nothing left yet");
+    assert_eq!((l0.addr, l0.secure, l0.le, l0.waiting), (PAD, true, false, 18));
+    h.test_set_acl_avail(8);
+    h.on_packet(&completed(0x0b, 0));
+    assert_eq!(acl_out(&mut h, 0x0b).len(), 3);
+    feed(&mut h, "02 0b 20 07 00 03 00 40 00 a1 01 00"); // one report
+    feed(&mut h, "02 0b 20 06 00 03 00 40 00 a1 01"); // and one in two packets
+    feed(&mut h, "02 0b 10 01 00 00");
+    feed(&mut h, "02 0b 10 01 00 00"); // continues nothing
+    feed(&mut h, "02 0b 20 05 00 01 00 77 00 a1"); // no such channel
+    feed(&mut h, "02 3f 20 05 00 01 00 40 00 a1"); // no such link
+    let (t, l, c) = stats(&mut h);
+    assert_eq!((c.rx_packets, c.rx_bytes, c.rx_dropped, c.tx_packets, c.tx_bytes), (2, 6, 0, 3, 6));
+    assert_eq!((l.rx_packets - l0.rx_packets, l.rx_bytes - l0.rx_bytes, l.rx_broken, l.rx_no_chan), (5, 20, 1, 1));
+    assert_eq!((l.tx_packets - l0.tx_packets, l.tx_bytes - l0.tx_bytes, l.waiting), (3, 18, 0));
+    assert_eq!((t.events - t0.events, t.acl_rx - t0.acl_rx, t.no_link - t0.no_link, t.acl_tx - t0.acl_tx), (1, 6, 1, 3));
+    // Encryption off: the report is dropped, and counted as that.
+    feed(&mut h, "04 08 04 00 0b 00 00");
+    feed(&mut h, "02 0b 20 07 00 03 00 40 00 a1 01 00");
+    let (_, l, c) = stats(&mut h);
+    assert_eq!((l.secure, c.rx_packets, c.rx_dropped), (false, 2, 1));
 }

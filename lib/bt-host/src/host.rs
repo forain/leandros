@@ -14,7 +14,7 @@
 //! drain [`Host::take_out`] (H4 packets to write), [`Host::take_event`]
 //! (client messages, tagged with the owning client), [`Host::take_log`] and
 //! [`Host::take_keys_dirty`] (link-key file contents to persist).
-use crate::api::{dev_flags, op as aop, status, DeviceInfo, Msg};
+use crate::api::{dev_flags, op as aop, status, ChanStats, DeviceInfo, HciStats, LinkStats, Msg};
 use crate::hci::{self, ev, op};
 use crate::keys::{self, Key, KeyStore};
 use crate::settings::Settings;
@@ -133,6 +133,8 @@ enum LinkState { Connecting, Up }
 struct TxPdu {
     frags: VecDeque<Vec<u8>>,
     bytes: usize,
+    /// The peer's channel it goes to.
+    cid: u16,
     /// Its first packet is on the way: the rest has to follow.
     started: bool,
     kind: Pdu,
@@ -187,6 +189,8 @@ struct Link {
     used: bool,
     up_at: u64,
     expect_until: u64,
+    /// Its counts; the other fields are filled in when a client asks.
+    stats: LinkStats,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
@@ -203,6 +207,8 @@ struct Chan {
     peer_mtu: u16,
     deadline: u64,
     ident: u8,
+    /// Its counts; the other fields are filled in when a client asks.
+    stats: ChanStats,
 }
 
 struct Scan {
@@ -274,6 +280,13 @@ pub struct Host {
     /// ACCEPT_CONN role: true = become central (0x00, default), false = stay peripheral (0x01).
     pub accept_central: bool,
     tx_blocked_logged: bool,
+    stats: HciStats,
+}
+
+/// One more packet, of `n` bytes.
+fn count(packets: &mut u32, bytes: &mut u64, n: usize) {
+    *packets = packets.wrapping_add(1);
+    *bytes = bytes.wrapping_add(n as u64);
 }
 
 fn hex(b: &[u8]) -> String {
@@ -297,7 +310,7 @@ impl Host {
             listens: Vec::new(), keys_dirty: false, scan: None, pairs: Vec::new(), scan_mode: SCAN_OFF, next_cid: FIRST_DYN_CID,
             next_ident: 1, tx_turn: 0, acl_avail: 0, le_avail: 0,
             idle_ms: IDLE_DISCONNECT_MS, incoming_grace_ms: INCOMING_GRACE_MS,
-            trace: false, accept_central: true, tx_blocked_logged: false,
+            trace: false, accept_central: true, tx_blocked_logged: false, stats: HciStats::default(),
         };
         for k in h.keys.keys.clone() {
             h.devices.push(Device { addr: k.addr, name: k.name, psrm: 1, ..Default::default() });
@@ -547,6 +560,7 @@ impl Host {
         match pkt.first() {
             Some(&hci::H4_EVT) if pkt.len() >= 3 && pkt.len() >= 3 + pkt[2] as usize => {
                 let p = pkt[3..3 + pkt[2] as usize].to_vec();
+                self.stats.events = self.stats.events.wrapping_add(1);
                 self.on_event(pkt[1], &p);
             }
             Some(&hci::H4_ACL) if pkt.len() >= 5 => self.on_acl(pkt),
@@ -1031,7 +1045,7 @@ impl Host {
             key_ok: false, auth_pending: false, enc_pending: false, size_pending: false, size_again: false, auth_retried: false,
             repair: false, refused: false, leaving_at: 0, cancelled: false, sec_retry_at: 0, sec_tries: 0, unsecured_at: 0, rx: Vec::new(),
             last_activity: self.now, outstanding: 0, paging: false, accepting: false, incoming: false,
-            used: false, up_at: self.now, expect_until: 0,
+            used: false, up_at: self.now, expect_until: 0, stats: LinkStats::default(),
         });
         self.links.len() - 1
     }
@@ -1396,7 +1410,7 @@ impl Host {
         let frags = pdu.chunks(mtu).enumerate().map(|(n, chunk)| {
             hci::acl(handle, if n > 0 { 0b01 } else if le { 0b00 } else { 0b10 }, chunk)
         }).collect();
-        self.links[i].txq.push_back(TxPdu { frags, bytes, started: false, kind });
+        self.links[i].txq.push_back(TxPdu { frags, bytes, cid, started: false, kind });
         self.pump_acl();
     }
 
@@ -1442,10 +1456,19 @@ impl Host {
             let Some(p) = l.txq.front_mut() else { break };
             p.started = true;
             let pkt = p.frags.pop_front();
-            if p.frags.is_empty() { l.txq.pop_front(); }
+            let whole = p.frags.is_empty().then_some((p.cid, p.bytes - 4));
+            if whole.is_some() { l.txq.pop_front(); }
             l.outstanding += 1;
             self.tx_turn = h;
             let Some(pkt) = pkt else { break };
+            count(&mut l.stats.tx_packets, &mut l.stats.tx_bytes, pkt.len() - 5);
+            self.stats.acl_tx = self.stats.acl_tx.wrapping_add(1);
+            if let Some((rcid, n)) = whole.filter(|w| !l.le && w.0 >= FIRST_DYN_CID) {
+                let a = l.addr;
+                if let Some(c) = self.chans.iter_mut().find(|c| c.addr == a && c.rcid == rcid) {
+                    count(&mut c.stats.tx_packets, &mut c.stats.tx_bytes, n);
+                }
+            }
             if self.trace { self.logs.push_back(format!("acl> h=0x{:03x} avail={} {}", h, av, hex(&pkt))); }
             self.out.push_back(pkt);
         }
@@ -1475,18 +1498,23 @@ impl Host {
         let len = (le16(pkt, 3) as usize).min(pkt.len() - 5);
         let data = &pkt[5..5 + len];
         if self.trace { self.log(format!("acl< h=0x{:03x} pb={} {}", h, pb, hex(data))); }
+        self.stats.acl_rx = self.stats.acl_rx.wrapping_add(1);
         let Some(i) = self.link_by_handle(h) else {
+            self.stats.no_link = self.stats.no_link.wrapping_add(1);
             if self.trace { self.log(format!("acl< unknown handle 0x{:03x}", h)); }
             return;
         };
         let le = self.links[i].le;
         self.links[i].last_activity = self.now;
+        let st = &mut self.links[i].stats;
+        count(&mut st.rx_packets, &mut st.rx_bytes, len);
         let mut rx = core::mem::take(&mut self.links[i].rx);
         if pb == 0b01 {
             // Nothing to continue: the start was dropped or never came.
-            if rx.is_empty() { return; }
+            if rx.is_empty() { return self.broken(i); }
             rx.extend_from_slice(data);
         } else {
+            if !rx.is_empty() { self.broken(i); } // the last one never got its end
             rx.clear();
             rx.extend_from_slice(data);
         }
@@ -1494,6 +1522,7 @@ impl Host {
             let want = le16(&rx, 0) as usize + 4;
             if want > OUR_MTU as usize + 4 {
                 // Longer than we ever allowed: skip it and its continuations.
+                self.broken(i);
                 self.log(format!("{}: {}-byte PDU dropped", self.links[i].addr, want - 4));
                 if !le && le16(&rx, 2) == CID_SIG && rx.len() >= 6 {
                     let m = OUR_MTU.to_le_bytes();
@@ -1502,9 +1531,14 @@ impl Host {
                 return;
             }
             if rx.len() == want { return self.on_l2cap(h, le, le16(&rx, 2), &rx[4..]); }
-            if rx.len() > want { return; } // more than it announced
+            if rx.len() > want { return self.broken(i); } // more than it announced
         }
         self.links[i].rx = rx;
+    }
+
+    fn broken(&mut self, i: usize) {
+        let n = &mut self.links[i].stats.rx_broken;
+        *n = n.wrapping_add(1);
     }
 
     fn on_l2cap(&mut self, h: u16, le: bool, cid: u16, p: &[u8]) {
@@ -1535,11 +1569,20 @@ impl Host {
             c if c >= FIRST_DYN_CID && !le => {
                 let Some(li) = self.acl_by_handle(h) else { return };
                 let (a, secure) = (self.links[li].addr, self.secure(li));
-                if let Some(ch) = self.chans.iter().find(|ch| ch.cid == c && ch.addr == a && ch.state == ChanState::Open
-                    && (secure || !self.needs_secure(a, ch.psm))) {
-                    let (o, cid) = (ch.owner, ch.cid);
-                    self.emit(o, Msg::Recv { cid, data: p.to_vec() });
+                let Some(ci) = self.chans.iter().position(|ch| ch.cid == c && ch.addr == a) else {
+                    let n = &mut self.links[li].stats.rx_no_chan;
+                    *n = n.wrapping_add(1);
+                    return;
+                };
+                let take = self.chans[ci].state == ChanState::Open && (secure || !self.needs_secure(a, self.chans[ci].psm));
+                let ch = &mut self.chans[ci];
+                if !take {
+                    ch.stats.rx_dropped = ch.stats.rx_dropped.wrapping_add(1);
+                    return;
                 }
+                count(&mut ch.stats.rx_packets, &mut ch.stats.rx_bytes, p.len());
+                let o = ch.owner;
+                self.emit(o, Msg::Recv { cid: c, data: p.to_vec() });
             }
             _ => {}
         }
@@ -1650,7 +1693,7 @@ impl Host {
                     // Not secure yet: answer "pending, authentication" and secure the link first.
                     self.chans.push(Chan {
                         cid, rcid: scid, psm, addr: a, owner, req: None, state: ChanState::WaitSecurity,
-                        peer_mtu: OUR_MTU, deadline: now + 10_000, ident: id,
+                        peer_mtu: OUR_MTU, deadline: now + 10_000, ident: id, stats: ChanStats::default(),
                     });
                     let mut r = cid.to_le_bytes().to_vec();
                     r.extend_from_slice(&scid.to_le_bytes());
@@ -1662,7 +1705,7 @@ impl Host {
                 self.chans.push(Chan {
                     cid, rcid: scid, psm, addr: a, owner, req: None,
                     state: ChanState::Config { ours_ok: false, theirs_ok: false },
-                    peer_mtu: OUR_MTU, deadline: now + 10_000, ident: id,
+                    peer_mtu: OUR_MTU, deadline: now + 10_000, ident: id, stats: ChanStats::default(),
                 });
                 let mut r = cid.to_le_bytes().to_vec();
                 r.extend_from_slice(&scid.to_le_bytes());
@@ -1834,7 +1877,7 @@ impl Host {
                 let cid = self.alloc_cid();
                 self.chans.push(Chan {
                     cid, rcid: 0, psm, addr, owner, req: Some(req), state: ChanState::WaitLink,
-                    peer_mtu: OUR_MTU, deadline: self.now + 40_000, ident: 0,
+                    peer_mtu: OUR_MTU, deadline: self.now + 40_000, ident: 0, stats: ChanStats::default(),
                 });
                 self.advance(addr);
             }
@@ -1950,6 +1993,22 @@ impl Host {
             Msg::Power { on } => {
                 self.set_power(on);
                 self.result(owner, aop::POWER, status::OK);
+            }
+            Msg::Stats => {
+                self.emit(owner, Msg::HciStats(self.stats));
+                for i in 0..self.links.len() {
+                    let l = &self.links[i];
+                    if l.state != LinkState::Up { continue; }
+                    let waiting = l.txq.iter().map(|p| p.bytes as u32).sum();
+                    let s = LinkStats { addr: l.addr, le: l.le, secure: self.secure(i), waiting, ..l.stats };
+                    self.emit(owner, Msg::LinkStats(s));
+                }
+                for i in 0..self.chans.len() {
+                    let c = &self.chans[i];
+                    let s = ChanStats { cid: c.cid, addr: c.addr, psm: c.psm, open: c.state == ChanState::Open, ..c.stats };
+                    self.emit(owner, Msg::ChanStats(s));
+                }
+                self.result(owner, aop::STATS, status::OK);
             }
             Msg::Info => {
                 let i = &self.info;

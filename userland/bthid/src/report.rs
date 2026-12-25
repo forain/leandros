@@ -347,6 +347,51 @@ pub fn hidp_input(frame: &[u8]) -> Option<&[u8]> {
     }
 }
 
+// ── Counts ──────────────────────────────────────────────────────────────────
+/// What came in from one device and what went on to its evdev nodes. Numbers
+/// only: nothing here says which key was pressed.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Counts {
+    /// Packets on the interrupt and on the control channel.
+    pub interrupt: u32,
+    pub control: u32,
+    /// Of these: came before the device was set up; are no input report.
+    pub early: u32,
+    pub other: u32,
+    /// Input reports decoded, and those of them that changed nothing.
+    pub reports: u32,
+    pub silent: u32,
+    /// Events (SYN_REPORT included) that evdev took, and that it did not take.
+    pub written: u32,
+    pub failed: u32,
+}
+
+impl Counts {
+    /// Counts one packet of a HID channel and decodes it if it is an input report.
+    pub fn packet(&mut self, hid: Option<&mut HidDevice>, interrupt: bool, data: &[u8]) -> Option<Vec<Ev>> {
+        let add = |n: &mut u32| *n = n.wrapping_add(1);
+        add(if interrupt { &mut self.interrupt } else { &mut self.control });
+        let Some(h) = hid else { add(&mut self.early); return None };
+        let Some(r) = hidp_input(data) else { add(&mut self.other); return None };
+        let evs = h.input(r);
+        add(&mut self.reports);
+        if evs.is_empty() { add(&mut self.silent); }
+        Some(evs)
+    }
+
+    pub fn wrote(&mut self, events: usize, ok: bool) {
+        let n = if ok { &mut self.written } else { &mut self.failed };
+        *n = n.wrapping_add(events as u32);
+    }
+}
+
+impl core::fmt::Display for Counts {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(f, "interrupt {} control {} early {} other {} reports {} silent {} events-written {} events-failed {}",
+            self.interrupt, self.control, self.early, self.other, self.reports, self.silent, self.written, self.failed)
+    }
+}
+
 // ── Device state ────────────────────────────────────────────────────────────
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Axis { Lx, Ly, Rx, Ry, L2, R2 }
