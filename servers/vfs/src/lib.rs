@@ -18804,17 +18804,19 @@ fn handle_fanotify_mark(pid: u32, fd: usize, path_ptr: usize, flags: u32, mask: 
         else if gfid != 0 { inotify::IN_ATTRIB | inotify::IN_DELETE_SELF | inotify::IN_MOVE_SELF } else { 0 };
     let ok_mask = (inotify::FAN_EVENTS | inotify::FAN_OPEN_EXEC | fid_ev | inotify::FAN_ONDIR | inotify::FAN_ON_CHILD | if perm { inotify::FAN_PERM } else { 0 }) as u64;
     if mask & !ok_mask != 0 || mask & (inotify::FAN_EVENTS | inotify::FAN_OPEN_EXEC | fid_ev | inotify::FAN_PERM) as u64 == 0 { return err_reply(-22); }
-    let path: Vec<u8> = if path_ptr == 0 {
-        let mut buf = alloc::vec![0u8; 4096];
+    let path = match if path_ptr == 0 {
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(4096).is_err() { return err_reply(-12); }
+        buf.resize(4096, 0u8);
         let r = reply_val(&handle_fd_path(pid, dirfd, buf.as_mut_ptr() as usize, buf.len(), None));
         if r <= 0 { return err_reply(if r < 0 { r as i32 } else { -9 }); }
         buf.truncate(r as usize);
-        tmpfs_path(&buf).unwrap_or_else(|| strip_trailing_slash(&buf)).to_vec()
+        fscore::room::copy(tmpfs_path(&buf).unwrap_or_else(|| strip_trailing_slash(&buf)))
     } else {
         let (pbuf, plen) = match read_cstr_raw(path_ptr) { Some(r) => r, None => return err_reply(-14) };
         let raw = &pbuf[..plen];
-        tmpfs_path(raw).unwrap_or_else(|| strip_trailing_slash(raw)).to_vec()
-    };
+        fscore::room::copy(tmpfs_path(raw).unwrap_or_else(|| strip_trailing_slash(raw)))
+    } { Ok(p) => p, Err(e) => return err_reply(e) };
     let (id, nlink, isdir) = match inotify_ident(&path) {
         Some(i) => (i.id, i.nlink, i.isdir),
         None if tmpfs_path(&path).map_or(false, |t| is_tmpfs_root(t)) || is_tmpfs_root(&path) => (inotify::path_id(&path), 1, true),
@@ -18823,7 +18825,7 @@ fn handle_fanotify_mark(pid: u32, fd: usize, path_ptr: usize, flags: u32, mask: 
     if flags & 8 != 0 && !isdir { return err_reply(-20); }
     let remove = op == inotify::FAN_MARK_REMOVE;
     // A MOUNT / FILESYSTEM mark is on the mount (superblock) the path is on, not on the path.
-    let (mpath, mdev) = if mount { fan_mount_of(&path) } else { (path.clone(), 0) };
+    let (mpath, mdev) = if mount { fan_mount_of(&path) } else { match fscore::room::copy(&path) { Ok(p) => (p, 0), Err(e) => return err_reply(e) } };
     // Asked now: the last event of a deleted inode still carries its handle.
     let gen = if gfid != 0 && !mount && !remove { fh_gen(&path, id) } else { 0 };
     match inotify::fan_mark(inst, remove, &mpath, mask as u32, id, gen, nlink, isdir, mount, fs, mdev, ignore, surv) {
