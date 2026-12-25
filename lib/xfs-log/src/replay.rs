@@ -742,7 +742,8 @@ fn bmbt_root_to_disk(r: &[u8], fk: &mut [u8]) -> Result<()> {
     if nr > maxr_disk || nr > maxr_log {
         return Err(LogError::Corrupt("bmbt root record count"));
     }
-    fk.fill(0);
+    // only the header, the `nr` keys and the `nr` pointers are written: the rest of the fork keeps what the disk had, as Linux's
+    // xfs_bmbt_to_bmdr does (a byte comparison with its replay, tests/xfs/logcmp.sh, sees no difference).
     fk[0..4].copy_from_slice(&r[4..8]);
     fk[4..4 + nr * 8].copy_from_slice(&r[72..72 + nr * 8]);
     let (pd, pl) = (4 + maxr_disk * 8, 72 + maxr_log * 8);
@@ -809,4 +810,27 @@ pub fn log_core_to_disk(src: &[u8], dst: &mut [u8], lsn: u64) {
     sw(src, dst, 152, 8);
     dst[160..176].copy_from_slice(&src[160..176]);
     dst[112..120].copy_from_slice(&lsn.to_be_bytes());
+}
+
+#[cfg(test)]
+mod root_tests {
+    use super::bmbt_root_to_disk;
+
+    /// A logged root with one record (72 byte header, room for 2 records) into a fork of 4 + 11 * 16 bytes that holds old bytes in
+    /// its unused key and pointer slots: they stay (Linux does not clear them), the record and its pointer move to the fork's layout.
+    #[test]
+    fn root_keeps_unused_slots() {
+        let mut r = [0u8; 72 + 2 * 16];
+        r[4..8].copy_from_slice(&[0, 1, 0, 1]); // level 1, numrecs 1
+        r[72..80].copy_from_slice(&7u64.to_be_bytes()); // key 1
+        r[72 + 2 * 8..72 + 3 * 8].copy_from_slice(&9u64.to_be_bytes()); // pointer 1
+        let mut fk = [0xAAu8; 4 + 11 * 16];
+        bmbt_root_to_disk(&r, &mut fk).unwrap();
+        assert_eq!(&fk[0..4], &[0, 1, 0, 1]);
+        assert_eq!(&fk[4..12], &7u64.to_be_bytes());
+        let pd = 4 + 11 * 8;
+        assert_eq!(&fk[pd..pd + 8], &9u64.to_be_bytes());
+        assert!(fk[12..pd].iter().all(|&b| b == 0xAA), "unused keys cleared");
+        assert!(fk[pd + 8..].iter().all(|&b| b == 0xAA), "unused pointers cleared");
+    }
 }
