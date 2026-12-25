@@ -129,7 +129,8 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 lto = true
-opt-level = "s"
+# speed over size: 6-19 % less time for most system calls, about 8 MiB more kernel code
+opt-level = 3
 
 [patch.crates-io]
 # smoltcp 0.11.0 with TCP loss-recovery fixes (RTO restart on ACK, 200 ms RTO
