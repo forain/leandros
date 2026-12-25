@@ -2034,10 +2034,10 @@ impl<D: LogDev> XLog<D> {
                 let t = [Tree::Bno, Tree::Cnt, Tree::Rmap].into_iter().find(|t| t.magic() == m);
                 let t = match t {
                     Some(t) => t,
-                    None if m == Tree::Ino.magic() || m == Tree::Fino.magic() => {
+                    None if m == Tree::Ino.magic() || m == Tree::Fino.magic() || m == Tree::Refc.magic() => {
                         let bs = self.sb.blocksize as usize;
                         let (lvl, n) = (be16(d, H_LEVEL) as usize, be16(d, H_NUMRECS) as usize);
-                        let t = if m == Tree::Ino.magic() { Tree::Ino } else { Tree::Fino };
+                        let t = [Tree::Ino, Tree::Fino].into_iter().find(|t| t.magic() == m).unwrap_or(Tree::Refc);
                         let max = if lvl == 0 { t.max_leaf(bs) } else { t.max_node(bs) };
                         return lvl < 12 && n <= max && d.len() == bs && be64(d, H_BLKNO) == daddr && self.crc_ok(data);
                     }

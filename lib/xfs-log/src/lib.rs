@@ -27,6 +27,7 @@ pub mod attr;
 mod attrnode;
 pub mod resv;
 pub mod ops_data;
+pub mod reflink;
 pub mod rwgate;
 pub mod recover;
 

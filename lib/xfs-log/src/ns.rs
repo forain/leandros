@@ -560,7 +560,9 @@ pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
     let sb = xl.sb.clone();
     let (bb, bs) = ((sb.blocksize / 512) as u32, sb.blocksize as u64);
     if ip[5] == FMT_EXTENTS || ip[5] == FMT_BTREE {
-        if mode == S_IFREG {
+        if mode == S_IFREG && crate::reflink::is_reflink(xl, ino)? {
+            crate::reflink::release(xl, ino, 0, u64::MAX >> 1)?;
+        } else if mode == S_IFREG {
             shorten_fork(xl, ino)?;
         }
         let (fk0, _) = load_ro(xl, ino)?;

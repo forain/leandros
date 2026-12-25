@@ -5,6 +5,7 @@
 #      every file equal those of a version of the window (last fsynced .. last started), so never a stale or
 #      foreign block and never lost fsynced data; negative controls (convert before data, no tail zeroing, fsync
 #      without flush: each must be caught); full-disk cases; refusals.
+#      tests/reflink.rs: the same for files that share blocks (library only: the mount gate refuses such volumes).
 #   2. the Linux comparison on image FILES (like xfstrans-test.sh): for CUTS random cuts of each of SEEDS runs
 #      (examples/xfsdata crash) our replay and Linux's mount-time replay (mount -o loop on the copy, umount) must
 #      both show files that pass the same verdict, and `xfs_repair -n` must be clean afterwards. Four kinds of
@@ -21,8 +22,8 @@ base="$W/xg.base.img"; "$XFS_HERE/mkimg.sh" xg "$base" >/dev/null
 xfs_normalize_img "$base" "$W"
 fail=0
 echo "== host tests"
-( cd "$XFS_HERE/../.." && XFS_DATA_IMG="$base" XFS_DATA_SEEDS="$((SEEDS * 4))" cargo test -p xfs-log --release --target "$host" --test data --test data_big -- --nocapture --test-threads=2 2>&1 | grep -E '^crash matrix|^model|^negative|^full disk|test result|FAILED|panicked|^test ' ) | tee "$W/cargo-data.txt"
-[ "$(grep -c 'test result: ok' "$W/cargo-data.txt")" = 2 ] || { echo "FAIL: cargo test --test data"; fail=1; }
+( cd "$XFS_HERE/../.." && XFS_DATA_IMG="$base" XFS_DATA_SEEDS="$((SEEDS * 4))" cargo test -p xfs-log --release --target "$host" --test data --test data_big --test reflink -- --nocapture --test-threads=2 2>&1 | grep -E '^crash matrix|^reflink|^model|^negative|^full disk|test result|FAILED|panicked|^test ' ) | tee "$W/cargo-data.txt"
+[ "$(grep -c 'test result: ok' "$W/cargo-data.txt")" = 3 ] || { echo "FAIL: cargo test --test data"; fail=1; }
 
 echo "== Linux comparison"
 linux_replay() { # IMG DIRCHECK...: mount (replays), run the check with the mount point, unmount

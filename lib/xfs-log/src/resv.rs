@@ -132,7 +132,7 @@ impl<D: LogDev> XLog<D> {
                 floor += tree_max(self, Tree::Rmap, blocks).saturating_sub(be32(&agf, AGF_RMAPBLKS_OFF) as u64);
             }
             if sb.features_ro_compat & RO_COMPAT_REFLINK != 0 {
-                // records of 12 bytes, node entries of 4 + 4; we never share a block, but Linux
+                // records of 12 bytes, node entries of 4 + 4; Linux
                 // reserves for the tree on every mount of a filesystem with the feature
                 let room = (sb.blocksize as u64).saturating_sub(SBLOCK_HDR_SIZE as u64);
                 floor += calc_size(blocks, room / 12 / 2, room / 8 / 2).saturating_sub(be32(&agf, AGF_REFCBLKS_OFF) as u64);

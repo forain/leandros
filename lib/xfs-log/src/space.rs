@@ -44,6 +44,9 @@ pub(crate) const AGF_FREEBLKS: usize = 52;
 const AGF_LONGEST: usize = 56;
 const AGF_BTREEBLKS: usize = 60;
 const AGF_RMAPBLKS: usize = 80;
+pub(crate) const AGF_REFCBLKS: usize = 84;
+pub(crate) const AGF_REFC_ROOT: usize = 88;
+pub(crate) const AGF_REFC_LEVEL: usize = 92;
 
 /// Who an allocated extent belongs to, for the rmapbt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,13 +133,13 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         }
         Ok(be32(b, off))
     }
-    fn agf_set(&mut self, agno: u32, off: usize, v: u32) -> Result<()> {
+    pub(crate) fn agf_set(&mut self, agno: u32, off: usize, v: u32) -> Result<()> {
         let d = self.agf_d(agno);
         let b = self.xl.buf_get(self.tp, d, 1, BLFT_AGF)?;
         b[off..off + 4].copy_from_slice(&v.to_be_bytes());
         self.xl.log_buf(self.tp, d, off, 4)
     }
-    fn agf_add(&mut self, agno: u32, off: usize, delta: i64) -> Result<()> {
+    pub(crate) fn agf_add(&mut self, agno: u32, off: usize, delta: i64) -> Result<()> {
         let v = self.agf_get(agno, off)? as i64 + delta;
         if v < 0 || v > u32::MAX as i64 {
             return Err(LogError::Corrupt("agf counter range"));
@@ -206,12 +209,15 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         if matches!(t, Tree::Ino | Tree::Fino) {
             return self.agi_root_info(agno, t);
         }
+        if t == Tree::Refc {
+            return Ok((self.agf_get(agno, AGF_REFC_ROOT)?, self.agf_get(agno, AGF_REFC_LEVEL)?));
+        }
         let r = self.agf_get(agno, AGF_ROOT + 4 * t.idx())?;
         let l = self.agf_get(agno, AGF_LEVEL + 4 * t.idx())?;
         Ok((r, l))
     }
 
-    fn load(&mut self, agno: u32, t: Tree, agbno: u32) -> Result<Vec<u8>> {
+    pub(crate) fn load(&mut self, agno: u32, t: Tree, agbno: u32) -> Result<Vec<u8>> {
         if agbno < self.ag_hdr_blocks() || agbno >= self.xl.sb.ag_blocks(agno) {
             return Err(LogError::Corrupt("btree block outside the AG"));
         }
@@ -256,6 +262,9 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         if matches!(t, Tree::Ino | Tree::Fino) {
             return self.ino_get_block(agno, t);
         }
+        if t == Tree::Refc {
+            return self.refc_get_block(agno);
+        }
         let blk = self.agfl_pop(agno)?;
         self.agf_add(agno, AGF_BTREEBLKS, 1)?;
         if t == Tree::Rmap {
@@ -268,6 +277,9 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     fn free_block(&mut self, agno: u32, t: Tree, agbno: u32) -> Result<()> {
         if matches!(t, Tree::Ino | Tree::Fino) {
             return self.ino_free_block(agno, t, agbno);
+        }
+        if t == Tree::Refc {
+            return self.refc_free_block(agno, agbno);
         }
         self.agfl_push(agno, agbno)?;
         self.agf_add(agno, AGF_BTREEBLKS, -1)?;
@@ -340,6 +352,10 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     fn set_root(&mut self, agno: u32, t: Tree, root: u32, levels: u32) -> Result<()> {
         if matches!(t, Tree::Ino | Tree::Fino) {
             return self.agi_set_root(agno, t, root, levels);
+        }
+        if t == Tree::Refc {
+            self.agf_set(agno, AGF_REFC_ROOT, root)?;
+            return self.agf_set(agno, AGF_REFC_LEVEL, levels);
         }
         self.agf_set(agno, AGF_ROOT + 4 * t.idx(), root)?;
         self.agf_set(agno, AGF_LEVEL + 4 * t.idx(), levels)
@@ -985,7 +1001,8 @@ impl<'a, D: LogDev> Alloc<'a, D> {
                 match self.alloc_in_ag(agno, &capped) {
                     Ok(Some(e)) => {
                         if let Some((owner, off)) = req.owner.parts() {
-                            if off & RMAP_BMBT_BLOCK != 0 {
+                            // (a file with shared blocks: as in `free_extent`)
+                            if off & RMAP_BMBT_BLOCK != 0 || self.may_share(owner, off) {
                                 self.rmap_map(agno, e.agbno, e.len, owner, off)?;
                             } else {
                                 d.rmap(RmapOp::Map, e, owner, off)?;
@@ -1005,9 +1022,19 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     /// Free an extent through the deferred-operation queue: an EFI for the free-space change and
     /// an RUI for the rmap record, finished by `finish` in rolled transactions.
     pub fn free_extent(&mut self, d: &mut Dfops, e: Extent, owner: Owner) -> Result<()> {
+        let parts = owner.parts();
+        let share = parts.is_some_and(|(o, off)| self.may_share(o, off));
+        if share {
+            let (refs, n) = crate::reflink::refc_at(self.xl, e.agno, e.agbno)?;
+            if refs != 1 || n < e.len {
+                return Err(LogError::Corrupt("free of a shared block"));
+            }
+        }
         d.free(e)?;
-        if let Some((o, off)) = owner.parts() {
-            if off & RMAP_BMBT_BLOCK != 0 {
+        if let Some((o, off)) = parts {
+            // the record of a file with shared blocks cannot go through a plain RUI either: whoever finishes it
+            // looks for it as if no other file's record could lie between
+            if off & RMAP_BMBT_BLOCK != 0 || share {
                 // a bmbt-block mapping cannot be carried by an RUI (Linux's recovery drops the flag),
                 // so its record goes in the transaction that logs the EFI
                 self.xl.lock_ag(self.tp, e.agno)?;
@@ -1030,7 +1057,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         k
     }
 
-    fn mergeable(a: &[u8], b: &[u8]) -> bool {
+    pub(crate) fn mergeable(a: &[u8], b: &[u8]) -> bool {
         // a immediately before b, same owner and flags, contiguous in the file for inode owners
         let (ao, bo) = (be64(a, 8), be64(b, 8));
         let (af, bf) = (be64(a, 16), be64(b, 16));
@@ -1051,6 +1078,9 @@ impl<'a, D: LogDev> Alloc<'a, D> {
 
     /// Record that `len` blocks at `start` belong to (`owner`, packed offset `off`).
     pub fn rmap_map(&mut self, agno: u32, start: u32, len: u32, owner: u64, off: u64) -> Result<()> {
+        if self.may_share(owner, off) {
+            return self.rmap_map_shared(agno, start, len, owner, off);
+        }
         let mut nrec = rmap_rec(start, len, owner, off).to_vec();
         if start > 0 {
             if let Some(l) = self.rec_le(agno, Tree::Rmap, &Self::rmap_probe(start - 1, u64::MAX, u64::MAX))? {
@@ -1078,6 +1108,9 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     /// Remove the mapping of `len` blocks at `start` (a whole record, or part of one: the rest
     /// stays mapped).
     pub fn rmap_unmap(&mut self, agno: u32, start: u32, len: u32, owner: u64, off: u64) -> Result<()> {
+        if self.may_share(owner, off) {
+            return self.rmap_unmap_shared(agno, start, len, owner, off);
+        }
         let c = self
             .rec_le(agno, Tree::Rmap, &Self::rmap_probe(start, u64::MAX, u64::MAX))?
             .ok_or(LogError::Corrupt("rmap: unmap of an unmapped range"))?;
@@ -1142,6 +1175,8 @@ pub struct AgView {
     /// Blocks per tree (all of them, root included), bno cnt rmap.
     pub tree_blocks: [u32; 3],
     pub agfl: Vec<u32>,
+    /// refcount records (start, len, mappings), the staging extents (start has `REFC_COW`) last.
+    pub refc: Vec<(u32, u32, u32)>,
 }
 
 impl AgView {
@@ -1169,6 +1204,7 @@ impl AgView {
             rmap: Vec::new(),
             tree_blocks: [0; 3],
             agfl: Vec::new(),
+            refc: Vec::new(),
         };
         let roots = [be32(&s, AGF_ROOT), be32(&s, AGF_ROOT + 4), be32(&s, AGF_ROOT + 8)];
         let mut fl = vec![0u8; 512];
@@ -1186,8 +1222,17 @@ impl AgView {
                 Tree::Bno => v.bno = recs.iter().map(|r| (be32(r, 0), be32(r, 4))).collect(),
                 Tree::Cnt => v.cnt = recs.iter().map(|r| (be32(r, 0), be32(r, 4))).collect(),
                 Tree::Rmap => v.rmap = recs,
-                Tree::Ino | Tree::Fino => return Err("btree: not an AG free-space tree".into()),
+                Tree::Ino | Tree::Fino | Tree::Refc => return Err("btree: not an AG free-space tree".into()),
             }
+        }
+        if sb.features_ro_compat & xfs_core::feature::RO_COMPAT_REFLINK != 0 {
+            let mut recs: Vec<Vec<u8>> = Vec::new();
+            let mut nblocks = 0u32;
+            Self::walk(dev, sb, agno, Tree::Refc, be32(&s, AGF_REFC_ROOT), be32(&s, AGF_REFC_LEVEL), &mut recs, &mut nblocks)?;
+            if nblocks != be32(&s, AGF_REFCBLKS) {
+                return Err(alloc::format!("agf_refcount_blocks {} but {} blocks", be32(&s, AGF_REFCBLKS), nblocks));
+            }
+            v.refc = recs.iter().map(|r| (be32(r, 0), be32(r, 4), be32(r, 8))).collect();
         }
         Ok(v)
     }
@@ -1243,6 +1288,32 @@ impl AgView {
             return Err(alloc::format!("{:?}: rightmost block has a rightsib", t));
         }
         Ok(())
+    }
+
+    /// The ranges that more than one file mapping covers: (start, len, mappings).
+    fn shared_by_rmap(&self) -> Vec<(u32, u32, u32)> {
+        let mut ev: Vec<(u32, i32)> = Vec::new();
+        for r in &self.rmap {
+            if !special_owner(be64(r, 8)) && be64(r, 16) & (RMAP_ATTR_FORK | RMAP_BMBT_BLOCK) == 0 {
+                ev.push((rec_start(r), 1));
+                ev.push((rec_start(r) + rec_len(r), -1));
+            }
+        }
+        ev.sort_unstable();
+        let (mut out, mut n, mut i): (Vec<(u32, u32, u32)>, i32, usize) = (Vec::new(), 0, 0);
+        while i < ev.len() {
+            let at = ev[i].0;
+            while i < ev.len() && ev[i].0 == at {
+                n += ev[i].1;
+                i += 1;
+            }
+            let Some(next) = ev.get(i).filter(|_| n > 1) else { continue };
+            match out.last_mut() {
+                Some(l) if l.0 + l.1 == at && l.2 == n as u32 => l.1 += next.0 - at,
+                _ => out.push((at, next.0 - at, n as u32)),
+            }
+        }
+        out
     }
 
     /// Consistency of the trees with each other and with the AGF counters.
@@ -1305,6 +1376,15 @@ impl AgView {
             }
             if fi < self.bno.len() && (self.bno[fi].0 as u64) < e {
                 return Err(alloc::format!("block {} is both free and mapped", self.bno[fi].0.max(s as u32)));
+            }
+        }
+        // the refcount records are what the file mappings say (a volume without reverse mappings cannot tell)
+        if !self.rmap.is_empty() {
+            let have: Vec<_> = self.refc.iter().copied().filter(|r| r.0 & REFC_COW == 0).collect();
+            let want = self.shared_by_rmap();
+            if have != want {
+                let at = have.iter().zip(&want).position(|(a, b)| a != b).unwrap_or(have.len().min(want.len()));
+                return Err(alloc::format!("refcount record {}: {:?}, the mappings say {:?}", at, have.get(at), want.get(at)));
             }
         }
         // the AGFL blocks are mapped to the AG

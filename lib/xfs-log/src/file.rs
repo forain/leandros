@@ -342,6 +342,10 @@ impl Files {
     }
 
     fn unmap<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, off: u64, len: u64) -> Result<()> {
+        if crate::reflink::is_reflink(xl, ino)? {
+            crate::reflink::release(xl, ino, off, len)?;
+            return self.record(xl);
+        }
         // the intents of the chain carry one EFI and one RUI record per extent taken out
         let (f0, _) = load_ro(xl, ino)?;
         let gone = f0.exts.iter().filter(|e| e.end() > off && e.off < off.saturating_add(len)).count() as u32;

@@ -31,9 +31,10 @@ impl Refusal {
     }
 }
 
-/// Negative-control switch of the host tests (0 in production): bit 0 skips the rmapbt rule.
+/// Negative-control switch of the host tests (0 in production): bit 0 skips the rmapbt rule, bit 1 the reflink-shared rule.
 static GATE_BREAK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 pub const GATE_BREAK_NO_RMAPBT: u32 = 1;
+pub const GATE_BREAK_SHARED: u32 = 2;
 pub fn set_gate_break(v: u32) {
     GATE_BREAK.store(v, core::sync::atomic::Ordering::Relaxed);
 }
@@ -184,7 +185,7 @@ fn gate<D: BlockDev>(dev: &D, recovering: bool, parent: bool) -> Result<Superblo
                 let blk = rd(dev, sb.agb_daddr(ag, rb), 4096)?;
                 SBlock::parse(&sb, BtKind::Refc, ag, rb, &blk).map(|r| r.numrecs() == 0 && r.hdr.level == 0).unwrap_or(false)
             };
-            if !empty {
+            if !empty && GATE_BREAK.load(core::sync::atomic::Ordering::Relaxed) & GATE_BREAK_SHARED == 0 {
                 return Err(Refusal::new("reflink-shared", format!("AG {ag}: the refcount btree is not empty (shared blocks need copy-on-write)")));
             }
         }
