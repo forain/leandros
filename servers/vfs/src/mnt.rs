@@ -2973,10 +2973,9 @@ pub fn honours_suid(id: u32) -> bool {
 /// Has the mount `id` a nosuid of its own? A tmpfs or overlay instance and a further mount of an f2fs volume; every other alias is nosuid.
 pub fn has_suid_flag(id: u32) -> bool {
     ALIASES.lock().iter().any(|a| a.gen == id && match a.fstype {
-        "f2fs" => true,
         "tmpfs" => tmpfs_inst_of(&a.source).is_some(),
         "overlay" => overlay_inst_of(&a.source).is_some(),
-        _ => false,
+        _ => is_further(a),
     })
 }
 
