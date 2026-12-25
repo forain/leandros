@@ -123,28 +123,42 @@ fn hdr(ty: u16, n: u32, id: u64, body: usize) -> Result<Vec<u8>> {
     Ok(v)
 }
 
+/// The done item of intent `id`.
+pub(crate) fn done_item(ty: u16, id: u64) -> Result<Vec<Vec<u8>>> {
+    try_one(hdr(ty, 0, id, 0)?)
+}
+
 /// An operation that the log has begun and not finished (`recover.rs`).
 pub(crate) struct Intent {
     /// The item as it is in the log.
-    pub region: Vec<u8>,
+    pub regions: Vec<Vec<u8>>,
     work: Work,
 }
 enum Work {
     Free(Vec<Extent>),
     Rmap(Vec<RmapWork>),
     Bmap(BuiWork),
+    Parent(crate::attr::ParentWork),
 }
 
 impl Intent {
     /// The unfinished item `p`. What this writer never logs is refused, as is anything outside the volume.
     pub(crate) fn parse(sb: &xfs_core::sb::Superblock, p: &Pending) -> Result<Intent> {
         const BAD: LogError = LogError::Corrupt("intent");
+        if p.ty == LI_ATTRI {
+            let work = Work::Parent(crate::attr::ParentWork::parse(sb, &p.regions)?);
+            let mut regions = try_with_cap(p.regions.len())?;
+            for r in &p.regions {
+                regions.push(try_bytes(r)?);
+            }
+            return Ok(Intent { regions, work });
+        }
         let [r] = p.regions.as_slice() else { return Err(LogError::Unsupported("intent with several regions")) };
         let n = rd32(r, 4) as usize;
         let size = match p.ty {
             LI_EFI => 16,
             LI_RUI | LI_BUI => 32,
-            _ => return Err(LogError::Unsupported("unfinished refcount, attribute or exchange operation")),
+            _ => return Err(LogError::Unsupported("unfinished refcount or exchange operation")),
         };
         if n == 0 || n.checked_mul(size).and_then(|b| b.checked_add(16)) != Some(r.len()) {
             return Err(BAD);
@@ -202,17 +216,20 @@ impl Intent {
                 Work::Bmap(BuiWork { map, ino: rd64(r, 16), off: rd64(r, 32), e: ext(rd64(r, 24), rd32(r, 40))?, unw: fl & BUI_UNWRITTEN != 0 })
             }
         };
-        Ok(Intent { region: try_bytes(r)?, work })
+        Ok(Intent { regions: try_one(try_bytes(r)?)?, work })
     }
     pub(crate) fn bytes(&self) -> usize {
-        self.region.len()
+        self.regions.iter().map(|r| r.len()).sum()
     }
     /// Do what the intent, logged again as `id`, says. What is left over of it is logged as intents of its own.
     pub(crate) fn finish<D: LogDev>(self, xl: &mut XLog<D>, id: u64) -> Result<()> {
+        if let Work::Parent(w) = &self.work {
+            return w.finish(xl, id);
+        }
         let mut d = Dfops::new();
         d.roll_bytes = match &self.work {
             Work::Bmap(b) => crate::bmap::fork_res(xl, b.ino, 65536, 4)?,
-            _ => 65536u32.saturating_add(self.region.len() as u32 * 2),
+            _ => 65536u32.saturating_add(self.bytes() as u32 * 2),
         };
         d.carry = (crate::resv::convert_step_min(xl)?, Resv::Free);
         let mut tp = Txn::null();
@@ -225,6 +242,7 @@ impl Intent {
             }
             Work::Rmap(v) => a.work(&d, Vec::new(), v, Vec::new(), Some(id), Vec::new())?,
             Work::Bmap(b) => a.work(&d, try_one((id, b))?, Vec::new(), Vec::new(), None, Vec::new())?,
+            Work::Parent(_) => {}
         }
         drop(a);
         xl.trans_commit(tp)

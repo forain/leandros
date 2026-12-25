@@ -9,7 +9,7 @@
 use crate::key;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use fscore::*;
 
@@ -58,6 +58,40 @@ pub fn unmark_volatile(work: &fscore::stack::Layer, cx: &Cx) {
     }
 }
 
+/// Can the file system of `work`, whose server decides what it supports (FUSE), be the writable layer? An overlay needs whiteouts (0:0
+/// character devices), its own attributes and file types in directory listings there: tried in the workdir, EINVAL when one is missing.
+/// (Linux asks a remote upper layer for the same, and for RENAME_WHITEOUT, which this overlay does not use.)
+pub fn check_remote_upper(work: &fscore::stack::Layer, cx: &Cx, userxattr: bool) -> R<()> {
+    const NAME: &[u8] = b"#probe";
+    let missing = |e: Errno| if e == ENOSYS || e == EOPNOTSUPP || e == EPERM { EINVAL } else { e };
+    let told = || if let Some(n) = &work.notify { n(work.root.0, Some(NAME)); n(work.root.0, None); };
+    let remove = || work.changing(|fs| fs.unlink(work.root, NAME, false, cx));
+    let _ = remove(); // of a mount that was cut short
+    let e = work.changing(|fs| fs.create(work.root, NAME, NewNode::Chr(0), 0, cx)).map_err(missing)?;
+    let r = (|| {
+        if e.attr.kind() != S_IFCHR || e.attr.rdev != 0 { return Err(EINVAL); }
+        let (l, r) = Listing::read(work, work.root);
+        r.map_err(missing)?;
+        if !l.iter().any(|(n, _, k)| n == NAME && k == DirKind::Chr) { return Err(EINVAL); }
+        // On a directory: `user.` attributes are for files and directories only.
+        remove().map_err(missing)?;
+        let d = work.changing(|fs| fs.create(work.root, NAME, NewNode::Dir, 0o700, cx)).map_err(missing)?;
+        let ns = if userxattr { XattrNs::User } else { XattrNs::Trusted };
+        let r = work.changing(|fs| fs.xattr_set(d.ino, ns, b"overlay.opaque", b"0", 0)).map_err(missing);
+        let mut v = Vec::new();
+        let r = r.and_then(|_| work.reading(|fs| fs.xattr_get(d.ino, ns, b"overlay.opaque", &mut v)).map_err(missing));
+        work.changing(|fs| fs.unlink(work.root, NAME, true, cx)).map_err(missing)?;
+        r?;
+        if v == b"0" { Ok(()) } else { Err(EINVAL) }
+    })();
+    if r.is_err() { let _ = remove(); }
+    told();
+    r
+}
+
+/// Of `OvlFs::tmpname`.
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// See `OvlFs::changing`.
 struct Changing<'a>(&'a Node);
 impl Drop for Changing<'_> { fn drop(&mut self) { self.0.changes.fetch_add(1, Ordering::SeqCst); } }
@@ -78,7 +112,8 @@ impl OvlFs {
     /// ... and the cached attributes of `ino`.
     pub(crate) fn nt(&self, ino: Ino) { if let Some(n) = &self.layers[0].notify { n(ino.0, None); } }
 
-    fn tmpname(&self) -> Vec<u8> { alloc::format!("#{:x}", self.seq.fetch_add(1, Ordering::Relaxed)).into_bytes() }
+    /// Unique among all overlays: one that is unmounted lazily may still remove a name when the workdir is another's.
+    fn tmpname(&self) -> Vec<u8> { alloc::format!("#{:x}", SEQ.fetch_add(1, Ordering::Relaxed)).into_bytes() }
 
     fn hold_dir<'a>(&'a self, n: &'a Node) -> R<Held<'a>> { self.waits.lock(&n.dirl) }
     fn hold_copy<'a>(&'a self, n: &'a Node) -> R<Held<'a>> { self.waits.lock(&n.cpl) }
@@ -448,7 +483,10 @@ impl OvlFs {
             if a.is_dir() { st.copies.insert(0, (0, new)); } else { st.copies = file; }
             st.data = meta_only.then_some(src);
         }
-        if !named { n.nameless.store(true, Ordering::SeqCst); }
+        if !named {
+            n.nameless.store(true, Ordering::SeqCst);
+            *n.scrap.lock_keyed(&key::KEPT) = Some(t);
+        }
         // The other names keep the lower file: this one is another file now, and shows so.
         if n.shown.load(Ordering::Relaxed) != 0 { n.shown.store(self.tag(0, new), Ordering::Relaxed); }
         Ok(())
@@ -475,9 +513,20 @@ impl OvlFs {
     }
 
     /// `n` is about to lose its name. If somebody has it open by way of a lower layer, from before it was copied up, its upper
-    /// object would go with the name: it is kept open until they are done. The caller holds `Node::cpl`.
+    /// object would go with the name: it is kept open until they are done. An upper layer that finds its files by path needs a
+    /// name for it as long as anybody has it open: it gets one in the workdir. The caller holds `Node::cpl`.
     fn keep(&self, n: &Node) {
         let (li, up) = self.top(n);
+        if li == 0 && self.layers[0].by_path && n.opens.load(Ordering::SeqCst) != 0 {
+            if n.scrap.lock_keyed(&key::KEPT).is_some() { return; }
+            let t = self.tmpname();
+            // Where there are no hard links the open handle below has to do.
+            if self.layers[0].reading(|fs| fs.getattr(up)).is_ok_and(|a| a.kind() == S_IFREG) && self.ufs().link(up, self.workd, &t, &self.cx).is_ok() {
+                self.ne(self.workd, &t);
+                *n.scrap.lock_keyed(&key::KEPT) = Some(t);
+                return self.unscrap(n); // unless it is still open
+            }
+        }
         if li != 0 || n.below.load(Ordering::SeqCst) == 0 || n.kept.lock_keyed(&key::KEPT).is_some() { return; }
         if !self.layers[0].reading(|fs| fs.getattr(up)).is_ok_and(|a| a.kind() == S_IFREG) { return; }
         // Without memory for it the name goes all the same.
@@ -486,11 +535,28 @@ impl OvlFs {
         if n.below.load(Ordering::SeqCst) == 0 { self.unkeep(n); }
     }
     fn unkeep(&self, n: &Node) {
-        let k = n.kept.lock_keyed(&key::KEPT).take();
+        let k = {
+            let mut k = n.kept.lock_keyed(&key::KEPT);
+            // Opened again since the last one was closed: it is for that one now.
+            if n.below.load(Ordering::SeqCst) != 0 { return; }
+            k.take()
+        };
         if let Some((up, fh)) = k { self.layers[0].reading(|fs| fs.release(up, fh)); }
     }
     /// One less has, or is getting, `n` open by way of a lower layer (`Node::below`).
     pub(crate) fn below_done(&self, n: &Node) { if n.below.fetch_sub(1, Ordering::SeqCst) == 1 { self.unkeep(n); } }
+
+    /// Take the name in the workdir away from `n`, unless it is open.
+    fn unscrap(&self, n: &Node) {
+        let t = {
+            let mut t = n.scrap.lock_keyed(&key::KEPT);
+            if n.opens.load(Ordering::SeqCst) != 0 { return; }
+            t.take()
+        };
+        if let Some(t) = t { self.rm_rf(self.workd, &t); }
+    }
+    /// One less has, or is getting, `n` open (`Node::opens`).
+    pub(crate) fn open_done(&self, n: &Node) { if n.opens.fetch_sub(1, Ordering::SeqCst) == 1 { self.unscrap(n); } }
 
     /// The path (`/a/b`, root = empty) at which the lower layers hold directory `ino`: its own redirect when it has one,
     /// else the parent's lower path plus its name.
@@ -683,7 +749,8 @@ impl OvlFs {
     /// The part of `w_link` for which the file keeps its name: upper object `up` of node `sn` gets the name `pup/name` too.
     fn link_upper(&self, sn: &Node, up: Ino, ino: Ino, dn: &Node, dir: Ino, pup: Ino, name: &[u8]) -> R<Entry> {
         // Without a name left there is nothing to link (Linux `vfs_link`), also when a copy of it is in the workdir.
-        if sn.nameless.load(Ordering::SeqCst) || self.layers[0].reading(|fs| fs.getattr(up))?.nlink == 0 { return Err(ENOENT); }
+        let scrap = sn.scrap.lock_keyed(&key::KEPT).is_some() as u32;
+        if sn.nameless.load(Ordering::SeqCst) || self.layers[0].reading(|fs| fs.getattr(up))?.nlink <= scrap { return Err(ENOENT); }
         let fs = self.ufs();
         let t = self.tmpname();
         fs.link(up, self.workd, &t, &self.cx)?;
@@ -742,8 +809,12 @@ impl OvlFs {
         let spup = self.copy_up(od.0, Need::Meta)?;
         let dpup = self.copy_up(nd.0, Need::Meta)?;
         let up = if isdir { if redirect.is_some() { self.copy_up(se.ino.0, Need::Meta)? } else { self.top(&sn).1 } } else { self.copy_up(se.ino.0, Need::Data)? };
-        // From here on nobody copies the object up whose name is taken over: it would publish that name again.
+        // From here on nobody copies the object up whose name is taken over: it would publish that name again. Nor does anybody change
+        // the one that moves. (No other place holds two of these: the smaller number first.)
+        let source_first = de.as_ref().map_or(true, |d| se.ino.0 < d.ino.0);
+        let _moves = if source_first { Some(self.hold_copy(&sn)?) } else { None };
         let _no_copy = match &tn { Some(t) => Some(self.hold_copy(t)?), None => None };
+        let _moves = if source_first { _moves } else { Some(self.hold_copy(&sn)?) };
         if let (Some(t), false) = (&tn, isdir) { self.keep(t); }
         let src_lower = self.lower_has(od, on)?;
         let dst_lower = self.lower_has(nd, nn)?;

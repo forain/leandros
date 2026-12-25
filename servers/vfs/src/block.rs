@@ -1043,11 +1043,15 @@ fn loop_gen(n: u8) -> u64 { LOOPS.lock()[n as usize].gen }
 /// A bound loop device, or a partition of one, that a mount uses. It counts like an open descriptor of the node: LOOP_CLR_FD
 /// then waits for the last close, LOOP_CTL_REMOVE and a new partition table are EBUSY.
 #[derive(Clone, Copy)]
-pub struct LoopRef { dev: u16, seq: u32, n: u8, bind: u64, start: u64, pub size: u64, pub lbs: u32, pub ro: bool }
+pub struct LoopRef { dev: u16, seq: u32, n: u8, part: bool, bind: u64, start: u64, pub size: u64, pub lbs: u32, pub ro: bool }
 
 impl LoopRef {
     /// The same node with the same file: size and block size may have changed in between (LOOP_SET_CAPACITY).
     pub fn same_device(&self, o: &LoopRef) -> bool { (self.dev, self.seq, self.bind, self.start) == (o.dev, o.seq, o.bind, o.start) }
+    /// Is one of the two the whole loop device and the other a partition of it, with the same file?
+    pub fn shares_with(&self, o: &LoopRef) -> bool { (self.n, self.bind) == (o.n, o.bind) && self.part != o.part }
+    /// The number of the loop device, N in `loopN` and `loopNp1`.
+    pub fn number(&self) -> u8 { self.n }
 }
 
 /// Take the loop device node `name` for a mount. None: no loop device; EINVAL: no file is bound to it, or an empty one.
@@ -1060,7 +1064,7 @@ pub fn loop_take(name: &[u8]) -> Option<Result<LoopRef, isize>> {
         Backing::Part { parent, .. } => match b[parent as usize].backing { Backing::Loop(n) => n, _ => return None },
         Backing::Disk(_) => return None,
     };
-    let mut r = LoopRef { dev, seq: e.seq, n, bind: 0, start: e.start, size: e.size, lbs: e.lbs, ro: e.ro };
+    let mut r = LoopRef { dev, seq: e.seq, n, part: matches!(e.backing, Backing::Part { .. }), bind: 0, start: e.start, size: e.size, lbs: e.lbs, ro: e.ro };
     // Counted under BDEVS, like an open: from here on the node stays. Should the file go in this moment all the same, `bind`
     // makes every request fail.
     crate::tmp_fdref_inc(&VnodeKind::BlockDev { dev, seq: e.seq, pos: 0 });

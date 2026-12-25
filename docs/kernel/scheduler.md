@@ -115,7 +115,7 @@ APs initialise their per-CPU state and park in `sched::ap_entry` until the BSP c
 
 ### Idle states
 
-The idle branch waits for an interrupt: `sti; hlt; cli` on x86-64, `wfi` on AArch64. On bare-metal Intel CPUs `idle=mwait` selects the MWAIT C-states instead ([arch/x86_64/src/cpuidle.rs](../../arch/x86_64/src/cpuidle.rs)): a ladder governor takes the deepest state whose residency fits the time to the next timer, and states deeper than C1E are used only when the local timer keeps running in them. A guest always halts. `/proc/cpuidle` (x86-64) lists the states with their use and time per CPU. Knobs: `idle=hlt|mwait|poll`, `cpuidle.off=1`, `cpuidle.max=N`, `intel_idle.max_cstate=N`, `idle.max_latency_us=N`.
+The idle branch waits for an interrupt: `sti; hlt; cli` on x86-64, `wfi` on AArch64. On bare-metal Intel CPUs `idle=mwait` selects the MWAIT C-states instead ([arch/x86_64/src/cpuidle.rs](../../arch/x86_64/src/cpuidle.rs)): a ladder governor takes the deepest state whose residency fits the time to the next timer, and states deeper than C1E are used only when the local timer keeps running in them. A guest always halts. `/proc/cpuidle` (x86-64) lists the states with their use and time per CPU. Knobs: `idle=hlt|mwait|poll`, `cpuidle.off=1`, `cpuidle.max=N`, `intel_idle.max_cstate=N`, `idle.max_latency_us=N`, `cpuidle.governor=ladder|teo` (`teo` also learns from wake-ups that come before the timer). [scripts/idle-power.py](../../scripts/idle-power.py) measures one mode against another on a real machine: package power, the share of each state and the wake-up times.
 
 ### The `Stopped` state
 

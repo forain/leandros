@@ -33,6 +33,10 @@ generic layer adapter (section "Write side" at the end).
 * A layer that answers ESTALE for a file has forgotten it (the full table of a FUSE or NFS mount): the overlay looks the file and the
   directories above it up again by name, takes the new numbers if it is the same object (layers and generation), and asks once more
   (`OvlFs::again`). Host tests: `servers/overlay/tests/forgotten.rs`.
+* The overlay itself keeps at most 65,536 nodes (`MAX_NODES`): above that a lookup makes it forget the ones not used for longest
+  (`OvlFs::trim`), and the generic layer asks for every name again. What is open, mapped by its overlay number or above such a node
+  stays. A node that a new lookup would give another number (a copied-up file, a hard link of a lower file) and one that is neither a
+  file nor a directory go only when there are 131,072: `st_ino` of a copied-up file can change then, as it does at the next mount.
 * `st_dev` is the overlay's anonymous device; `st_ino` = the top copy's real ino, tagged `ino | (layer+1) << 56`
   when the layers are not on one fs (`Arc::ptr_eq` of the layer fs objects) so (dev, ino) stays unique; the
   readdir `d_ino` is computed the same way, so `d_ino == st_ino`.
@@ -74,8 +78,12 @@ generic layer adapter (section "Write side" at the end).
   `vfs_server::ovl::vfsfs::VfsFs`, a generic `fscore::Fs` over the VFS path operations run as a per-mount pseudo-pid
   with the mounter's credentials (no file-system-specific hook). `ovl/real.rs` stays: it is the path-op transport of
   `VfsFs` (and the `/proc/sys/fs/ovl_selftest` self-test).
-* The overlay mount point must be a path that is its own backing path (a directory of the root volume, not inside
-  a tmpfs instance): the mount table is keyed by backing path.
+* The mount table is keyed by backing path. An overlay mounted on a directory of the built-in tmpfs (`/tmp`), whose files are found by
+  their path, therefore gets a root of its own (`/.leandros-sb/overlay/<id>`) and is shown at the mount point by an alias mount, like a
+  tmpfs there and like the overlays of a mount namespace: descriptors opened below the directory before still have its files
+  (`mount_overlay_shown`, mountopt `mo_covered_*`). Such mounts count against the limit of alias mounts. On top of another alias mount
+  the overlay is a mount on that one's path, as is every other file system mounted over a directory of `/tmp`; there an older
+  descriptor sees the new mount.
 * Access ACL decoding uses the generic Linux-xattr codec; a layer with another codec (f2fs compact) is not
   translated.
 * xattr-form whiteouts (`overlay.whiteout` on a zero-size regular file inside a directory whose `overlay.opaque` is `x`,
@@ -92,8 +100,11 @@ generic layer adapter (section "Write side" at the end).
   `Ino{port, ino}` (FUSE layers: none); a VfsFs layer resolves its held VFS fd to `MountedFile` -> `ino_of` inside the
   closure while the OFile is held. The overlay `Serve` keeps a `nocache` set: an inode with a redirected shared map is
   read through `read_user` (the real key) instead of the overlay's own `pc_read` copy, and its overlay-key pages are
-  dropped. A shared map with no target (legacy-tmpfs layer) is ENODEV on `=y` and `=m` alike,
-  never a silent copy; other errors never fall through to the eager private copy. Counters `ovl_map_redirect` /
+  dropped. A file of a layer in the built-in /tmp is no inode of a `Serve`: `layer_tmp_file` finds its object through
+  `backing_fd` (also through stacked overlays) and the mapping is one of that object, as if the file had been opened in /tmp; it
+  holds the overlay's mount by `VmaRegion::via` (`port_word` for a mount without an id), and the counters below do not count it.
+  A shared map with neither is ENODEV on `=y` and `=m` alike, never a silent copy (an old module without the `backing_fd` slot);
+  other errors never fall through to the eager private copy. Counters `ovl_map_redirect` /
   `ovl_map_fallback` in `/proc/pcache`. Known limit (Linux documents the same): a read-only mapping made before a
   copy-up keeps the LOWER frames and does not see later upper writes. A program and its ELF interpreter are mapped the
   same way (`image_inode`): all containers over one image run the same pages. Without a target that can be mapped they use the
@@ -123,6 +134,9 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
 
 ## Write side (lane ovl2)
 
+* An upper layer on FUSE is tried at mount (`check_remote_upper`): its server must support 0:0 character devices, `trusted.overlay.*`
+  (`user.` with `userxattr`) and file types in listings, else EINVAL. Linux asks for the same and for RENAME_WHITEOUT, which this
+  overlay does not use. Tests: ovltest `*_fuse_upper_refused`, host test `a_remote_upper_layer_needs_attributes_and_whiteouts`.
 * A layer call may sleep, on a FUSE layer for as long as the daemon likes, so no spin lock is held across one (`OvlFs::st` and the
   spin locks in a `Node` are for the tables only). The locks of the write side are flags a thread waits for asleep
   (`lock.rs`), one per object as in Linux: `Node::dirl` of a directory while its names change, `Node::cpl` of an object while
@@ -139,7 +153,15 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
 * Lookups take none of these locks. `Node::changes` is odd while a directory's names change in the layers and moves on after it;
   what a lookup found meanwhile does not count, and after a few attempts it asks with the directory's lock held. An object
   whose name is gone (`Node::gone`) is still copied up when a descriptor changes it, but the copy gets no name: it stays in the
-  workdir and is removed at the next mount. No other name shows the change.
+  workdir (`Node::scrap`, not counted in `st_nlink`) and is removed when the last open file of it is closed, or at the next mount when only
+  an O_PATH descriptor led to it. No other name shows the change.
+* An upper layer that finds its files by path (`VfsFs`: a mounter who is not root, the built-in tmpfs; FUSE) loses a file with its last
+  name. When a file that is open is removed or replaced, `OvlFs::keep` gives it a hard link in the workdir until it is closed, so that
+  fstat, fchmod and reads through the descriptor go on (`T::links` lets the adapter find it there). Without hard links in the upper file
+  system (some FUSE servers), and for an O_PATH descriptor or a mapping alone, they fail with ESTALE as before.
+* A rename holds `Node::cpl` of what it moves and of what it replaces, the smaller inode number first.
+* A change holds `Node::cpl` of its file while a layer works on it. A FUSE daemon that changes the same file through the overlay before it
+  answers waits for itself, until one of the two threads is killed; other files go on (ovltest `_W_`).
 * A directory takes the place of a whiteout or an empty directory with RENAME_EXCHANGE, in one step as on Linux. Where the upper
   file system refuses it (path-based layers, `VfsFs`; memfs and f2fs have it) what is replaced waits in the workdir until the change is done, and is put back when it
   fails; a crash between the two steps shows the lower directory again.

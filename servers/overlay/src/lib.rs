@@ -15,7 +15,7 @@ mod write;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use alloc::vec::Vec;
 use spin::Mutex;
 
@@ -35,7 +35,7 @@ use fscore::*;
 
 pub use lock::Waits;
 use write::Need;
-pub use write::unmark_volatile;
+pub use write::{check_remote_upper, unmark_volatile};
 pub use opts::{parse as parse_opts, OvlOpts};
 
 /// `OVERLAYFS_SUPER_MAGIC`.
@@ -92,18 +92,33 @@ pub(crate) struct Node {
     pub(crate) below: AtomicU32,
     /// Its upper object, held open for those of `below` since its name is gone: (upper ino, handle).
     pub(crate) kept: Mutex<Option<(Ino, Fh)>>,
+    /// Open files of it in any layer, and opens under way.
+    pub(crate) opens: AtomicU32,
+    /// The name in the workdir that its upper object has as long as it is open, when it has lost its last one here or never had one.
+    /// Not counted as a link.
+    pub(crate) scrap: Mutex<Option<Vec<u8>>>,
+    /// `St::clock` when it was last asked for.
+    used: AtomicU64,
+    /// A regular file or a directory: an open one is in `St::files`.
+    plain: bool,
+    /// Mapped by its number here: the mapping needs that also when the file is closed.
+    mapped: AtomicBool,
 }
 impl Node {
-    fn new(stack: Vec<(u16, Ino)>, data: Option<Data>, gen: u32, shown: u64, parent: (u64, Vec<u8>)) -> Arc<Node> {
-        Arc::new(Node { stack: Mutex::new(Stack { copies: stack, data }), gen, shown: AtomicU64::new(shown), parent: Mutex::new(parent), gone: AtomicBool::new(false), changes: AtomicU32::new(0),
-            dirl: AtomicBool::new(false), cpl: AtomicBool::new(false), nameless: AtomicBool::new(false), below: AtomicU32::new(0), kept: Mutex::new(None) })
+    fn new(stack: Vec<(u16, Ino)>, data: Option<Data>, gen: u32, shown: u64, parent: (u64, Vec<u8>), kind: u32) -> Arc<Node> {
+        Arc::new(Node { used: AtomicU64::new(0), plain: kind == S_IFREG || kind == S_IFDIR, mapped: AtomicBool::new(false),
+             stack: Mutex::new(Stack { copies: stack, data }), gen, shown: AtomicU64::new(shown), parent: Mutex::new(parent), gone: AtomicBool::new(false), changes: AtomicU32::new(0),
+            dirl: AtomicBool::new(false), cpl: AtomicBool::new(false), nameless: AtomicBool::new(false), below: AtomicU32::new(0), kept: Mutex::new(None),
+            opens: AtomicU32::new(0), scrap: Mutex::new(None) })
     }
     fn is_root(&self) -> bool { self.parent.lock_keyed(&key::PARENT).1.is_empty() }
     fn shows(&self, ino: u64) -> u64 { match self.shown.load(Ordering::Relaxed) { 0 => ino, s => s } }
 }
 
-/// `below`: the node, for a file of a lower layer (`Node::below` counts it).
-struct OFile { li: u16, rino: Ino, fh: Fh, /** `late_sample` of the layer */ late: u32, below: Option<Arc<Node>>,
+/// `OFile::li` of an open directory, which has no handle in a layer.
+const DIR: u16 = u16::MAX;
+/// `node`: an open file's node is not forgotten (`OvlFs::trim`). `below`: a file of a lower layer (`Node::below` counts it).
+struct OFile { li: u16, rino: Ino, fh: Fh, /** `late_sample` of the layer */ late: u32, node: Arc<Node>, below: bool,
     /// Reads of others that go through this handle now ([`Lent`]). `gone`: closed meanwhile, the last of them ends it.
     lent: u32, gone: bool }
 
@@ -131,11 +146,22 @@ pub(crate) struct St {
     next_fh: u64,
     /// Numbers of the form `OWN` given out so far.
     own: u64,
+    clock: u64,
+    /// So many nodes are the next reason to `trim`; 0: the limit.
+    trim_at: usize,
     /// (dir, name) -> overlay ino of the node already handed out (keeps the inode number across copy-up).
     pub(crate) dents: BTreeMap<(u64, Vec<u8>), u64>,
 }
 
+/// The limit for the nodes of one overlay (`set_max_nodes`).
+const MAX_NODES: usize = 1 << 16;
+
 pub struct OvlFs {
+    max_nodes: AtomicUsize,
+    /// Tells the generic layer that nodes were forgotten, whose numbers its caches may hold.
+    forgot: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Module build: the same with the kernel's superblock handle, armed by `bind_kernel_serve`.
+    forgot_sb: Mutex<Option<Arc<dyn Fn(usize) + Send + Sync>>>,
     /// Top first: the upper layer (if any), then the lowers.
     pub(crate) layers: Vec<Layer>,
     pub(crate) has_upper: bool,
@@ -158,7 +184,6 @@ pub struct OvlFs {
     /// The mounter's credentials: every layer access runs as them.
     pub(crate) cx: Cx,
     pub(crate) st: Mutex<St>,
-    pub(crate) seq: AtomicU64,
     /// Who waits for the locks in the nodes and for `ren`. The spin locks here and in the nodes are for the tables only: a
     /// layer call may sleep, so none of them is held across one.
     pub(crate) waits: lock::Waiting,
@@ -226,6 +251,15 @@ impl OvlFs {
     /// The kernel's sleep and wake-up for the write side's locks; without it (host tests) a thread that must wait spins.
     pub fn set_waits(&self, w: Arc<dyn Waits>) { self.waits.set(w); }
 
+    /// `f` makes every name and attribute cached above the overlay be asked for again. It is called when nodes were forgotten.
+    pub fn set_forgot(&self, f: Arc<dyn Fn() + Send + Sync>) { *self.forgot.lock_keyed(&key::INVAL) = Some(f); }
+    /// Module glue, as `set_inval_sb`.
+    pub fn set_forgot_sb(&self, f: Arc<dyn Fn(usize) + Send + Sync>) { *self.forgot_sb.lock_keyed(&key::INVAL_SB) = Some(f); }
+    /// Another limit for the nodes than `MAX_NODES`.
+    pub fn set_max_nodes(&self, n: usize) { self.max_nodes.store(n, Ordering::Relaxed); self.st.lock_keyed(&key::ST).trim_at = 0; }
+    /// Nodes known now.
+    pub fn nodes(&self) -> usize { self.st.lock_keyed(&key::ST).nodes.len() }
+
     pub(crate) fn do_inval(&self, ino: u64, off: u64, len: u64) {
         let f = self.inval.lock_keyed(&key::INVAL).clone();
         if let Some(f) = f { f(ino, off, len); }
@@ -261,8 +295,8 @@ impl OvlFs {
                 Err(e) => return Err(e),
             };
         }
-        let fs = Arc::new(OvlFs { layers, has_upper, rw, workd, userxattr, redirect_on: AtomicBool::new(false), redirect_follow: AtomicBool::new(!userxattr), metacopy: AtomicBool::new(false), volatile_: AtomicBool::new(false), layer_read: AtomicBool::new(false), samefs, cx: mounter, st: Mutex::new(St::default()),
-            seq: AtomicU64::new(1), waits: Default::default(), ren: AtomicBool::new(false), inval: Mutex::new(None), inval_sb: Mutex::new(None) });
+        let fs = Arc::new(OvlFs { max_nodes: AtomicUsize::new(MAX_NODES), forgot: Mutex::new(None), forgot_sb: Mutex::new(None), layers, has_upper, rw, workd, userxattr, redirect_on: AtomicBool::new(false), redirect_follow: AtomicBool::new(!userxattr), metacopy: AtomicBool::new(false), volatile_: AtomicBool::new(false), layer_read: AtomicBool::new(false), samefs, cx: mounter, st: Mutex::new(St::default()),
+            waits: Default::default(), ren: AtomicBool::new(false), inval: Mutex::new(None), inval_sb: Mutex::new(None) });
         if let (true, Some(w)) = (rw, &work) {
             // `work` was made behind the upper fs's dentry cache, which may hold a negative `(workdir, work)`: one left by
             // an earlier directory with the same (recycled) inode number, or by a lookup before this mount.
@@ -274,14 +308,73 @@ impl OvlFs {
         let top = fs.layers[0].root;
         let rino = fs.tag(0, top);
         let stack: Vec<(u16, Ino)> = fs.layers.iter().enumerate().map(|(i, l)| (i as u16, l.root)).collect();
-        fs.st.lock_keyed(&key::ST).nodes.insert(rino, Node::new(stack, None, 0, 0, (rino, Vec::new())));
+        fs.st.lock_keyed(&key::ST).nodes.insert(rino, Node::new(stack, None, 0, 0, (rino, Vec::new()), S_IFDIR));
         Ok(fs)
     }
 
     /// The overlay inode number of real inode `real` of layer `li` (stable, equal in stat and readdir).
     pub(crate) fn tag(&self, li: u16, real: Ino) -> u64 { if self.samefs { real.0 } else { real.0 | ((li as u64 + 1) << 56) } }
 
-    pub(crate) fn node(&self, ino: u64) -> R<Arc<Node>> { self.st.lock_keyed(&key::ST).nodes.get(&ino).cloned().ok_or(ESTALE) }
+    pub(crate) fn node(&self, ino: u64) -> R<Arc<Node>> {
+        let mut st = self.st.lock_keyed(&key::ST);
+        st.clock += 1;
+        let n = st.nodes.get(&ino).ok_or(ESTALE)?;
+        n.used.store(st.clock, Ordering::Relaxed);
+        Ok(n.clone())
+    }
+
+    /// Over the limit: forget the nodes not used for longest. A node stays while anybody has it (its `Arc` is only ever taken out of the
+    /// table under `st`, and an open file has one), while it is mapped, and while a node below it stays. One that would come back with
+    /// another number (copied up, a hard link of a lower file) or that may be open unnoticed (`Node::plain`) goes only when there are
+    /// twice as many as the limit. The caller holds no lock.
+    fn trim(&self) {
+        let max = self.max_nodes.load(Ordering::Relaxed);
+        let (n, names) = {
+            let st = self.st.lock_keyed(&key::ST);
+            if st.nodes.len() <= st.trim_at.max(max) { return; }
+            (st.nodes.len(), st.dents.len())
+        };
+        let (mut above, mut may, mut ids, mut old) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        // Without memory the next lookup tries again; so it does when there are many more by now.
+        if above.try_reserve_exact(n + names + 512).is_err() || may.try_reserve_exact(n + 256).is_err() || ids.try_reserve_exact(n + 256).is_err()
+            || old.try_reserve_exact(n + 256).is_err() { return; }
+        {
+            let mut st = self.st.lock_keyed(&key::ST);
+            let st = &mut *st;
+            let have = st.nodes.len();
+            if have <= st.trim_at.max(max) || have > n + 256 || st.dents.len() > names + 256 { return; }
+            above.extend(st.nodes.values().map(|n| n.parent.lock_keyed(&key::PARENT).0));
+            above.extend(st.dents.iter().filter(|(_, i)| st.nodes.contains_key(i)).map(|(k, _)| k.0));
+            above.sort_unstable();
+            for (&i, n) in &st.nodes {
+                if Arc::strong_count(n) > 1 || n.mapped.load(Ordering::Relaxed) || above.binary_search(&i).is_ok() { continue; }
+                // Just looked up: whoever did so is about to use it.
+                let used = n.used.load(Ordering::Relaxed);
+                if st.clock - used < max as u64 / 4 { continue; }
+                let (li, r) = self.top(n);
+                let hard = !n.plain || n.shown.load(Ordering::Relaxed) != 0 || self.tag(li as u16, r) != i;
+                may.push((hard, used, i));
+            }
+            may.sort_unstable();
+            let easy = may.partition_point(|m| !m.0);
+            let first = easy.min(have - max / 4 * 3);
+            let left = have - first;
+            let then = if left > 2 * max { (left - max).min(may.len() - easy) } else { 0 };
+            ids.extend(may[..first].iter().chain(&may[easy..easy + then]).map(|m| m.2));
+            ids.sort_unstable();
+            st.trim_at = (have - ids.len() + max / 4).max(max);
+            if ids.is_empty() { return; }
+            for i in &ids {
+                old.extend(st.nodes.remove(i).map(|n| (n, st.snaps.remove(*i))));
+            }
+            st.dents.retain(|k, v| ids.binary_search(v).is_err() && ids.binary_search(&k.0).is_err());
+        }
+        drop(old); // without the lock
+        // The number may come back for a file that was put in the place of this one, and nobody could tell then.
+        for i in &ids { self.do_inval(*i, 0, 1 << 50); }
+        let f = self.forgot.lock_keyed(&key::INVAL).clone();
+        if let Some(f) = f { f(); }
+    }
 
     /// `f`, which uses node `ino`, and once more when a layer does not know an object of it any more. A file system whose table of
     /// files is full (FUSE, NFS) forgets those not used for long, and nothing tells it that the overlay still has their numbers.
@@ -389,6 +482,7 @@ impl OvlFs {
         let ((li, r), d) = { let s = n.stack.lock_keyed(&key::STACK); (s.copies[0], s.data) };
         let mut a = self.layers[li as usize].reading(|fs| fs.getattr(r))?;
         if check { Self::same(n, li as usize, &a)?; }
+        if li == 0 && n.scrap.lock_keyed(&key::KEPT).is_some() { a.nlink = a.nlink.saturating_sub(1); }
         if let Some(d) = d {
             match self.layers[d.li as usize].reading(|fs| fs.getattr(d.ino)).and_then(|b| d.check(&b).map(|_| b)) {
                 Ok(b) => a.blocks = b.blocks,
@@ -417,6 +511,8 @@ impl SuperOps for OvlFs {
     fn bind_kernel_serve(&self, sb: usize) {
         let f = self.inval_sb.lock_keyed(&key::INVAL_SB).clone();
         if let Some(f) = f { self.set_inval(Arc::new(move |ino, off, len| f(sb, ino, off, len))); }
+        let f = self.forgot_sb.lock_keyed(&key::INVAL_SB).clone();
+        if let Some(f) = f { self.set_forgot(Arc::new(move || f(sb))); }
     }
     fn info(&self) -> FsInfo {
         FsInfo { magic: OVL_MAGIC, name: "overlay", features: FsFeatures(FsFeatures::XATTR | FsFeatures::ACL | if self.rw { 0 } else { FsFeatures::RDONLY }
@@ -442,7 +538,11 @@ impl SuperOps for OvlFs {
 }
 
 impl InodeOps for OvlFs {
-    fn lookup(&self, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> { self.again(dir.0, || self.lookup_in(dir, name)) }
+    fn lookup(&self, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
+        let r = self.again(dir.0, || self.lookup_in(dir, name));
+        if r.is_ok() { self.trim(); }
+        r
+    }
     fn getattr(&self, ino: Ino) -> R<Attr> { self.again(ino.0, || self.attrs(&*self.node(ino.0)?, false)) }
     fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> { self.w_setattr(ino, sa, cx) }
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
@@ -552,7 +652,7 @@ impl OvlFs {
         // file. So every name of a lower file is a node of its own. They show one inode number until then.
         let mut shown = 0;
         if e.ino.0 >= INO_ALIAS || (!single && e.attr.nlink > 1) { shown = self.tag(li, Ino(self.layers[li as usize].fs.stat_ino(e.ino))); }
-        let new = Node::new(hit, data, e.attr.gen, shown, (dir.0, name.to_vec()));
+        let new = Node::new(hit, data, e.attr.gen, shown, (dir.0, name.to_vec()), e.attr.kind());
         let key = (dir.0, name.to_vec());
         let known = {
             let mut st = self.st.lock_keyed(&key::ST);
@@ -579,6 +679,8 @@ impl OvlFs {
                     (st.nodes.remove(&ino), st.snaps.remove(ino))
                 } else { (None, None) };
                 if self.rw || ino >= INO_ALIAS { st.dents.insert(key, ino); }
+                st.clock += 1;
+                new.used.store(st.clock, Ordering::Relaxed);
                 st.nodes.entry(ino).or_insert(new);
                 drop(st);
                 drop(old);
@@ -863,6 +965,9 @@ impl FileOps for OvlFs {
         // The held file's layer handle only when it is on the current top.
         let lfh = match self.ofile(fh) { Some((l, ri, h)) if l as usize == li && ri == r => h, _ => Fh(0) };
         let t = self.layers[li].real.as_ref().and_then(|f| f(r, lfh));
+        // Such a one maps this file itself, by its number (also a program on a remote layer).
+        let l = &self.layers[li];
+        if !shared && (t.is_none() || l.by_path || l.fs.info().features.has(FsFeatures::REMOTE)) { n.mapped.store(true, Ordering::Relaxed); }
         match t { Some(t) => Ok(Some(t)), None if shared => Err(ENODEV), None => Ok(None) }
     }
     fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
@@ -910,17 +1015,19 @@ impl OvlFs {
         let _counted = self.waits.finishing();
         // Counted before it is known which layer it will be: who takes the name away meanwhile keeps the upper object.
         n.below.fetch_add(1, Ordering::SeqCst);
+        n.opens.fetch_add(1, Ordering::SeqCst);
         let r = self.open_layer(ino, &n, flags);
         let lower = matches!(&r, Ok(Some((li, ..))) if *li != 0);
         if !lower { self.below_done(&n); }
-        let Some((li, rino, fh, of)) = r? else { return Ok((Fh(0), OpenFlags(0))) };
-        let l = &self.layers[li as usize];
-        let late = l.fs.late_sample(rino);
+        if r.is_err() { self.open_done(&n); }
+        let (li, rino, fh, of) = r?.unwrap_or((DIR, Ino(0), Fh(0), OpenFlags(0)));
+        let l = self.layers.get(li as usize);
+        let late = l.map_or(0, |l| l.fs.late_sample(rino));
         let mut st = self.st.lock_keyed(&key::ST);
         st.next_fh += 1;
         let id = st.next_fh;
-        if l.by_path && flags & 3 != 1 { st.readers.insert((li, rino.0, id)); }
-        st.files.insert(id, OFile { li, rino, fh, late, below: lower.then_some(n), lent: 0, gone: false });
+        if l.is_some_and(|l| l.by_path) && flags & 3 != 1 { st.readers.insert((li, rino.0, id)); }
+        st.files.insert(id, OFile { li, rino, fh, late, node: n, below: lower, lent: 0, gone: false });
         Ok((Fh(id), of))
     }
     /// Open the file of a layer that an open of node `n` (`ino`) is for: (layer, its ino there, handle, flags). None: a directory.
@@ -942,8 +1049,11 @@ impl OvlFs {
     }
 
     fn end_file(&self, f: OFile) {
+        if f.li == DIR { f.node.opens.fetch_sub(1, Ordering::SeqCst); return; }
+        let _counted = self.waits.finishing();
         self.layers[f.li as usize].reading(|fs| fs.release(f.rino, f.fh));
-        if let Some(n) = f.below { self.below_done(&n); }
+        if f.below { self.below_done(&f.node); }
+        self.open_done(&f.node);
     }
 
     /// Read file `r` of layer `li`. A layer that reads by handle does so by one that is open already, whoever opened it: FUSE
@@ -965,8 +1075,8 @@ impl OvlFs {
         match got { Some((id, fh)) => Some(Lent { o: self, id, fh }), None => { self.waits.critical(false); None } }
     }
 
-    /// (layer, real ino, layer fh) of open file `fh`.
-    fn ofile(&self, fh: Fh) -> Option<(u16, Ino, Fh)> { self.st.lock_keyed(&key::ST).files.get(&fh.0).map(|f| (f.li, f.rino, f.fh)) }
+    /// (layer, real ino, layer fh) of open file `fh`; None for a directory.
+    fn ofile(&self, fh: Fh) -> Option<(u16, Ino, Fh)> { self.st.lock_keyed(&key::ST).files.get(&fh.0).filter(|f| f.li != DIR).map(|f| (f.li, f.rino, f.fh)) }
 }
 
 impl AddressSpaceOps for OvlFs {

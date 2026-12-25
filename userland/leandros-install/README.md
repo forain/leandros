@@ -88,7 +88,8 @@ that Windows would not start any more: the gate names it and fails. It also fail
 (a Windows that starts through the BIOS keeps its boot partition there), NTFS or BitLocker without a partition table, or it
 cannot be read. `--erase-windows-boot` accepts that; at a terminal the installer asks, and the GUI, which does a dry run in
 this mode too, shows a check box.
-`shrink` has no such gate: it changes only a Linux ext4 file system and not the partition table.
+`shrink` has no such gate: it changes only a Linux ext4 file system and not the partition table. A Windows volume (NTFS or
+BitLocker) is refused by `shrink`, `shrink --recover` and `--after-shrink`: only Windows makes its own volume smaller.
 
 An ESP without `/loader/entries` but with Windows' boot manager is accepted only with `--windows`: there is no boot
 menu to add LeandrOS to, so no `/loader/entries/leandros.conf` is written, Windows stays the default, and the run

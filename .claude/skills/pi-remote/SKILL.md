@@ -87,6 +87,9 @@ LeandrOS root.
   it says 3 and a plain reboot still starts LeandrOS, look at
   `[pifw] PM_RSTS=... boot-partition=` in that boot's dmesg: 1 = the request of
   the last `reboot 1` was still in the register.
+  `[pifw] firmware boot: partition= tryboot= pm_rsts=` (not after a kexec) is
+  the bootloader's own account; Raspberry Pi OS has the same values in
+  `/proc/device-tree/chosen/bootloader/`.
 - Linux -> LeandrOS: `sudo reboot 1` (one-shot boot partition request).
   Trial slot from Linux: `sudo reboot "1 tryboot"` (Linux needs the space form).
 - LeandrOS -> Linux: `reboot 3`; LeandrOS -> itself: `reboot 1`.

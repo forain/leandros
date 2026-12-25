@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! modprobe [-rnqvfibDRc] [-C CONF] [-a] NAME|ALIAS|PATH [params]   load (soft dependencies first) or remove (-r)
-//! rmmod [-fwsv] NAME...                             delete_module (-w: retry while busy)
+//! rmmod [-fwsv] NAME...                             delete_module (-w: retry while in use)
 //! insmod PATH [params]                              finit_module of one file
 //! lsmod                                             /proc/modules in the Linux lsmod layout
 //! modinfo [-F FIELD] [-0] NAME|PATH...              header fields, aliases and soft dependencies
@@ -15,8 +15,8 @@
 //! initrd copy init stages). `-` and `_` in names are equal. An argument that is not a module name is
 //! resolved through `modules.alias` as a Linux modalias (`pci:v...d...`, `usb:v...p...`, `of:N*T*C<compat>`,
 //! `fs-<type>`, `char-major-<M>-<m>`). Soft dependencies come from `modules.softdep`. modprobe reads the
-//! modprobe.d directories (`lib/modconf`): alias, options, install, remove, blacklist and softdep lines. Module parameters are
-//! not supported by the kernel and are ignored with a notice under -v.
+//! modprobe.d directories (`lib/modconf`): alias, options, install, remove, blacklist and softdep lines. Module parameters go to
+//! the kernel with the module (`/sys/module/<name>/parameters`).
 //! Exit status: 0 ok, 1 error, 2 usage.
 
 #![no_std]
@@ -38,7 +38,8 @@ use leandros_libc::syscall::{nr, syscall1, syscall2, syscall3, syscall4};
 const O_NONBLOCK: usize = 0o4000;
 const O_TRUNC: usize = 0o1000;
 const ENOENT: i32 = 2;
-const EBUSY: i32 = 16;
+/// The module is in use (Linux EWOULDBLOCK).
+const EAGAIN: i32 = 11;
 const EEXIST: i32 = 17;
 const AT_FDCWD: usize = -100isize as usize;
 
@@ -82,9 +83,10 @@ fn read_text(path: &str) -> Option<String> {
     read_file(path, 4 << 20).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
-fn finit(path: &str) -> Result<(), i32> {
+fn finit(path: &str, params: &str) -> Result<(), i32> {
+    let p = cstr(params);
     let fd = open_ro(path)?;
-    let r = unsafe { syscall3(SYS_FINIT_MODULE, fd, b"\0".as_ptr() as usize, 0) };
+    let r = unsafe { syscall3(SYS_FINIT_MODULE, fd, p.as_ptr() as usize, 0) };
     close(fd);
     if r < 0 { Err(-r as i32) } else { Ok(()) }
 }
@@ -102,6 +104,7 @@ fn strerror(e: i32) -> &'static str {
         5 => "Input/output error",
         8 => "Exec format error",
         9 => "Bad file descriptor",
+        11 => "Resource temporarily unavailable",
         12 => "Cannot allocate memory",
         13 => "Permission denied",
         14 => "Bad address",
@@ -397,8 +400,7 @@ fn insert(o: &Opts, name: &str, path: &str, args: &str, depth: usize, there: boo
     if path.is_empty() { return Err(ENOENT); }
     if o.verbose || o.dry { out(&format!("insmod {}{}{}\n", path, if opts.is_empty() { "" } else { " " }, opts)); }
     if o.dry { return Ok(()); }
-    if o.verbose && !opts.is_empty() { err("modprobe: module parameters are not supported and are ignored\n"); }
-    match finit(path) {
+    match finit(path, opts) {
         Ok(()) => Ok(()),
         Err(EEXIST) => Ok(()),
         Err(e) => {
@@ -422,7 +424,7 @@ fn remove_one(o: &Opts, name: &str, depth: usize) -> Result<(), i32> {
     if !o.dry {
         if let Err(e) = delete(name, O_NONBLOCK) {
             if depth > 0 { return Err(e); }
-            if e == EBUSY { err(&format!("modprobe: ERROR: could not remove '{}': {}\nmodprobe: ERROR: could not remove module {}: Device or resource busy\n", name, strerror(e), name)); }
+            if e == EAGAIN { err(&format!("modprobe: FATAL: Module {} is in use.\n", name)); }
             else { err(&format!("modprobe: ERROR: could not remove '{}': {}\n", name, strerror(e))); }
             return Err(e);
         }
@@ -432,7 +434,7 @@ fn remove_one(o: &Opts, name: &str, depth: usize) -> Result<(), i32> {
 }
 
 /// Remove those of `deps` that no loaded module other than `gone` has as a soft dependency. `/proc/modules` counts registrations,
-/// not users, so whether one is in use is for the kernel to say (EBUSY).
+/// not users, so whether one is in use is for the kernel to say (EAGAIN).
 fn remove_unused(o: &Opts, deps: &[String], gone: &str, depth: usize) {
     for d in deps {
         let mods = loaded();
@@ -511,7 +513,7 @@ fn modprobe(args: &[String], env: *const *const u8) -> i32 {
     if names.is_empty() { err(USAGE_PROBE); return 2; }
     let many = o.all || o.remove;
     let targets: Vec<&str> = if many { names.clone() } else { names[..1].to_vec() };
-    let params = if many { String::new() } else { names[1..].join(" ") };
+    let params = if many { String::new() } else { names[1..].iter().map(|a| quoted(a)).collect::<Vec<_>>().join(" ") };
     let mut rc = 0;
     for t in targets {
         // path
@@ -599,11 +601,11 @@ fn rmmod(args: &[String]) -> i32 {
         loop {
             match delete(&n, flags) {
                 Ok(()) => break,
-                Err(EBUSY) if wait => sleep_ms(100),
+                Err(EAGAIN) if wait => sleep_ms(100),
                 Err(e) => {
                     let m = match e {
                         ENOENT => format!("rmmod: ERROR: Module {} is not currently loaded\n", n),
-                        EBUSY => format!("rmmod: ERROR: Module {} is in use\n", n),
+                        EAGAIN => format!("rmmod: ERROR: Module {} is in use\n", n),
                         _ => format!("rmmod: ERROR: could not remove module {}: {}\n", n, strerror(e)),
                     };
                     err(&m);
@@ -616,18 +618,29 @@ fn rmmod(args: &[String]) -> i32 {
     rc
 }
 
+/// An argument as one word of the parameter string: a value with white space goes in quotes, as Linux' modprobe does it.
+fn quoted(arg: &str) -> String {
+    match arg.split_once('=') {
+        Some((k, v)) if v.contains(|c: char| c.is_ascii_whitespace()) && !v.contains('"') => format!("{}=\"{}\"", k, v),
+        _ => arg.into(),
+    }
+}
+
 fn insmod(args: &[String]) -> i32 {
     let mut path: Option<&str> = None;
+    let mut params = String::new();
     for a in args {
         match a.as_str() {
+            // what follows the file is for the module
+            s if path.is_some() => { if !params.is_empty() { params.push(' '); } params.push_str(s); }
             "-h" | "--help" => { out("Usage: insmod filename [args]\n"); return 0; }
             "-V" | "--version" => { out("kmod version 1 (LeandrOS)\n"); return 0; }
             "-f" | "--force" | "-s" | "--syslog" | "-v" | "--verbose" => {}
-            s => if path.is_none() { path = Some(s) },
+            s => path = Some(s),
         }
     }
     let Some(p) = path else { err("Usage: insmod filename [args]\n"); return 2 };
-    match finit(p) {
+    match finit(p, &params) {
         Ok(()) => 0,
         Err(e) => { err(&format!("insmod: ERROR: could not insert module {}: {}\n", p, strerror(e))); 1 }
     }

@@ -94,6 +94,7 @@ use crate::kenv::{mm, sched};
 use crate::kenv::sched::ksync::KMutex;
 use crate::kenv::irq::{IrqHandler, IrqReturn, MsixTable};
 use crate::kenv::IrqWait;
+use crate::kenv::pm;
 
 use crate::blkdev::{self, BlkBuf, BlkErr, BlkReq, BlockDevice};
 use crate::partscan;
@@ -1033,6 +1034,8 @@ struct CtrlState {
     dbbuf: Option<(usize, usize)>,
     /// The controller accepted them (the I/O queues use shadow doorbells).
     dbbuf_on: bool,
+    /// Shut down by the suspend hook, not yet set up again.
+    asleep: bool,
 }
 
 unsafe impl Send for CtrlState {}
@@ -1152,7 +1155,7 @@ impl CtrlState {
         let mut attempt = 0u32;
         loop {
             let r = self.submit(cmd, timeout_ns);
-            if !matches!(r, Err(CmdErr::Timeout) | Err(CmdErr::Dead)) || !self.can_reset { return r; }
+            if !matches!(r, Err(CmdErr::Timeout) | Err(CmdErr::Dead)) || !self.can_reset || self.asleep { return r; }
             // `submit` marked the controller dead; a reset may revive it.
             if attempt >= MAX_RESETS {
                 nlog!("nvme{}: command opcode {:#04x} failed after {} controller resets; controller marked dead",
@@ -1248,6 +1251,25 @@ impl CtrlState {
         }
         self.setup_dbbuf();
         Ok(())
+    }
+
+    /// Orderly shutdown: delete the I/O queues, CC.SHN = normal, wait for CSTS.SHST = complete (bounded by RTD3E, at
+    /// least 5 s and at most 20 s, like Linux's `shutdown_timeout`). Returns the last CSTS. `sleep`: the wait may block.
+    fn shut(&mut self, rtd3e_us: u32, sleep: bool) -> u32 {
+        let t = sched::monotonic_ns();
+        for q in self.ioqs.iter().rev() {
+            let _ = self.submit(Cmd::new(ADM_DELETE_SQ, 0).dw(10, q.qid as u32), ADMIN_TIMEOUT_NS);
+            let _ = self.submit(Cmd::new(ADM_DELETE_CQ, 0).dw(10, q.qid as u32), ADMIN_TIMEOUT_NS);
+        }
+        let cc = self.r32(REG_CC);
+        self.w32(REG_CC, (cc & !CC_SHN_MASK) | CC_SHN_NORMAL);
+        let limit_ms = (rtd3e_us as u64 / 1000).clamp(5_000, 20_000);
+        loop {
+            let csts = self.r32(REG_CSTS);
+            if csts & CSTS_SHST_MASK == CSTS_SHST_DONE || csts == 0xFFFF_FFFF { return csts; }
+            if sched::monotonic_ns().saturating_sub(t) > limit_ms * 1_000_000 { return csts; }
+            if sleep { crate::kenv::sleep_until(sched::monotonic_ns() + 1_000_000); } else { core::hint::spin_loop(); }
+        }
     }
 
     /// Create the CQ then the SQ of `q` (interrupts on the CQ when the queue runs on MSI-X).
@@ -1730,7 +1752,7 @@ impl Ctrl {
                             // a couple of seconds is reset right away.
                             let mut st = self.st.lock();
                             let r = st.submit(Cmd::new(ADM_ABORT, 0).dw(10, (s as u32) << 16 | q.qid as u32), ABORT_CMD_NS);
-                            if matches!(r, Err(CmdErr::Timeout) | Err(CmdErr::Dead)) { st.dead = false; self.recover_locked(&mut st, c.gen); }
+                            if matches!(r, Err(CmdErr::Timeout) | Err(CmdErr::Dead)) && !st.asleep { st.dead = false; self.recover_locked(&mut st, c.gen); }
                         } else {
                             self.recover(c.gen);
                         }
@@ -2072,6 +2094,7 @@ fn probe(dev: &PciDevice, index: usize) {
         irq: None,
         dbbuf: None,
         dbbuf_on: false,
+        asleep: false,
     };
 
     // Mask every vector (pin-based / single MSI): we poll.
@@ -2564,7 +2587,86 @@ pub fn init(cmdline: &str) -> usize {
     for (i, d) in devs.iter().enumerate().take(MAX_CTRLS) {
         probe(d, i);
     }
-    CTRLS.lock().len()
+    let n = CTRLS.lock().len();
+    if n != 0 { pm::register_sleep(&SLEEP); }
+    n
+}
+
+// ── Sleep ─────────────────────────────────────────────────────────────────────
+//
+// The block layer's gate is closed around both hooks and the write caches are flushed. The controller is shut down before
+// the sleep, as the drive may lose its power, and reset after it: a sleep, or only the shutdown, made it forget its queues.
+// In between `Core::resetting` stays set: a request that got past the gate waits for the resume.
+
+/// How long commands that are still in flight may take before the suspend is refused.
+const SLEEP_DRAIN_NS: u64 = 5_000_000_000;
+
+static SLEEP: pm::SleepOps = pm::SleepOps { name: "nvme", phase: pm::pm_phase::BLOCK, suspend, resume };
+
+impl Ctrl {
+    /// False: commands are still in flight, and the controller runs on.
+    fn sleep(&self) -> bool {
+        let mut st = self.st.lock();
+        if st.asleep || self.core.dead.load(Ordering::SeqCst) || self.core.shut_down.load(Ordering::SeqCst) { return true; }
+        self.core.resetting.store(true, Ordering::SeqCst);
+        // `IoQ::queue` checks the flag under this lock: after it nobody queues any more.
+        for q in self.ioqs { drop(q.sqs.lock()); }
+        let busy = |q: &IoQ| { q.reap(); q.slots.iter().any(|s| s.state.load(Ordering::Acquire) == SLOT_INFLIGHT) };
+        let t = sched::monotonic_ns();
+        while self.ioqs.iter().any(busy) {
+            if sched::monotonic_ns().saturating_sub(t) > SLEEP_DRAIN_NS {
+                self.core.resetting.store(false, Ordering::SeqCst);
+                for q in self.ioqs { q.freewait.notify(); }
+                return false;
+            }
+            crate::kenv::sleep_until(sched::monotonic_ns() + 1_000_000);
+        }
+        let t = sched::monotonic_ns();
+        if SHUTDOWN_ON.load(Ordering::Relaxed) {
+            let csts = st.shut(self.rtd3e_us, true);
+            nlog!("nvme{}: shutdown for the sleep {} after {} us (CSTS {:#x})", self.index,
+                if csts != 0xFFFF_FFFF && csts & CSTS_SHST_MASK == CSTS_SHST_DONE { "complete" } else { "NOT confirmed" }, us_since(t), csts);
+        } else {
+            disable(&st, self.timeout_ms);
+        }
+        // A waiter that timed out before its command was collected above must not reset the sleeping controller.
+        self.core.gen.fetch_add(1, Ordering::SeqCst);
+        st.dead = true;
+        st.asleep = true;
+        true
+    }
+
+    /// Set the controller up again. `None`: it was not asleep; false: it is given up, and its requests fail at once.
+    fn wake(&self) -> Option<bool> {
+        let mut st = self.st.lock();
+        if !core::mem::take(&mut st.asleep) { return None; }
+        let t = sched::monotonic_ns();
+        let r = st.reset();
+        match r {
+            Ok(()) => nlog!("nvme{}: set up again after the sleep in {} us", self.index, us_since(t)),
+            Err(why) => nlog!("nvme{}: not usable after the sleep: {}; controller marked dead", self.index, why),
+        }
+        Some(r.is_ok())
+    }
+}
+
+fn suspend() -> Result<&'static str, &'static str> {
+    let ctrls: Vec<&'static Ctrl> = CTRLS.lock().clone();
+    for c in &ctrls {
+        if c.sleep() { continue; }
+        // The caller does not run the resume hook of a driver that refused.
+        for c in &ctrls { let _ = c.wake(); }
+        return Err("commands still in flight");
+    }
+    Ok("shut down")
+}
+
+fn resume() -> Result<&'static str, &'static str> {
+    let ctrls: Vec<&'static Ctrl> = CTRLS.lock().clone();
+    let (mut woken, mut bad) = (false, false);
+    for c in ctrls { if let Some(ok) = c.wake() { woken = true; bad |= !ok; } }
+    if bad { Err("a controller does not start again; it is out of use") }
+    else if woken { Ok("set up again") } else { Ok("nothing was asleep") }
 }
 
 /// kexec only, after `shutdown_all` and the last disk write: clear CC.EN
@@ -2676,23 +2778,7 @@ pub fn shutdown_all() {
         if c.core.shut_down.load(Ordering::Acquire) { continue; }
         st.can_reset = false;
         let t = sched::monotonic_ns();
-        if !st.ioqs.is_empty() && !st.dead {
-            let qs = st.ioqs;
-            for q in qs.iter().rev() {
-                let _ = st.admin(Cmd::new(ADM_DELETE_SQ, 0).dw(10, q.qid as u32));
-                let _ = st.admin(Cmd::new(ADM_DELETE_CQ, 0).dw(10, q.qid as u32));
-            }
-        }
-        let cc = st.r32(REG_CC);
-        st.w32(REG_CC, (cc & !CC_SHN_MASK) | CC_SHN_NORMAL);
-        let limit_ms = (c.rtd3e_us as u64 / 1000).clamp(5_000, 20_000);
-        let mut csts;
-        loop {
-            csts = st.r32(REG_CSTS);
-            if csts & CSTS_SHST_MASK == CSTS_SHST_DONE || csts == 0xFFFF_FFFF { break; }
-            if sched::monotonic_ns().saturating_sub(t) > limit_ms * 1_000_000 { break; }
-            core::hint::spin_loop();
-        }
+        let csts = st.shut(c.rtd3e_us, false);
         c.core.shut_down.store(true, Ordering::SeqCst);
         if csts & CSTS_SHST_MASK == CSTS_SHST_DONE {
             nlog!("nvme{}: shutdown complete in {} us (CC.SHN normal, CSTS {:#x})", c.index, us_since(t), csts);

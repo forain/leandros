@@ -60,10 +60,6 @@ fn d(n: &str) -> String { format!("{BASE}/{n}") }
 
 struct T { fails: u32 }
 impl T {
-    /// A fault that has the card `card`: said, but not a failure of this program.
-    fn known(&mut self, name: &str, card: &str, ok: bool, more: impl std::fmt::Debug) {
-        if ok { println!("{name}: PASS"); } else { println!("{name}: SKIP (known fault, card {card}) {more:?}"); }
-    }
     fn check(&mut self, name: &str, ok: bool, more: impl std::fmt::Debug) {
         if ok { println!("{name}: PASS"); } else { self.fails += 1; println!("{name}: FAIL {more:?}"); }
     }
@@ -248,34 +244,41 @@ fn ro_with_writer(a: &str, b: &str) -> i32 {
 }
 
 /// `remount,bind,ro` at the mount point of a file system: that mount is read-only, a bind mount of it is not.
+/// With the layers on a disk, and in the kernel's own /tmp.
 fn own_ro(t: &mut T) {
-    // (The layers are on a disk: a file that a layer in the kernel's own /tmp has cannot be mapped shared.)
-    let (a, b, base) = (d("a"), d("b"), "/home/mo-own-ro");
+    own_ro_on(t, "/home/mo-own-ro", "mo_own_ro");
+    let base = d("own-ro");
+    own_ro_on(t, &base, "mo_own_ro_tmp");
+}
+
+fn own_ro_on(t: &mut T, base: &str, name: &str) {
+    let (a, b) = (d("a"), d("b"));
+    let n = |x: &str| format!("{name}_{x}");
     for x in ["l", "u", "w"] { let _ = fs::create_dir_all(format!("{base}/{x}")); }
     let r = mnt(&["-t", "overlay", "-o", &format!("lowerdir={base}/l,upperdir={base}/u,workdir={base}/w"), "overlay", &a]);
-    if r.0 != 0 { println!("mo_own_ro: SKIP ({})", r.1.trim()); let _ = fs::remove_dir_all(base); return; }
+    if r.0 != 0 { println!("{name}: SKIP ({})", r.1.trim()); let _ = fs::remove_dir_all(base); return; }
     let r = mnt(&["-o", "bind", &a, &b]);
     let _ = fs::write(format!("{a}/x"), "x");
     let q = remount_bind(&a, 1);
-    t.check("mo_own_ro_shown", r.0 == 0 && q == 0 && has(&a, &["ro"], &["rw"]) && has(&b, &["rw"], &["ro"]), (info(&a), info(&b)));
+    t.check(&n("shown"), r.0 == 0 && q == 0 && has(&a, &["ro"], &["rw"]) && has(&b, &["rw"], &["ro"]), (info(&a), info(&b)));
     let e = |p: String| fs::write(p, "y").err().map(errno_of);
     let r = (e(format!("{a}/x")), e(format!("{a}/new")), fs::remove_file(format!("{a}/x")).err().map(errno_of));
-    t.check("mo_own_ro_enforced", r == (Some(30), Some(30), Some(30)), r);
+    t.check(&n("enforced"), r == (Some(30), Some(30), Some(30)), r);
     let r = std::os::unix::net::UnixListener::bind(format!("{a}/sock")).err().map(errno_of);
-    t.check("mo_own_ro_bind_socket", r == Some(30), r);
-    t.check("mo_own_ro_reads", fs::read(format!("{a}/x")).is_ok_and(|x| x == b"x"), "read through the read-only mount");
+    t.check(&n("bind_socket"), r == Some(30), r);
+    t.check(&n("reads"), fs::read(format!("{a}/x")).is_ok_and(|x| x == b"x"), "read through the read-only mount");
     // Opened again by its descriptor, a file is still on that mount.
     let r = fs::File::open(format!("{a}/x")).map(|f| {
         let p = format!("/proc/self/fd/{}", f.as_raw_fd());
         let again = |w: bool| fs::OpenOptions::new().read(true).write(w).open(&p).err().map(errno_of);
         (again(true), again(false))
     }).map_err(errno_of);
-    t.check("mo_own_ro_reopened", r == Ok((Some(30), None)), r);
-    t.check("mo_own_ro_bind_writes", e(format!("{b}/x")).is_none(), e(format!("{b}/x")));
-    t.check("mo_own_ro_undone", remount_bind(&a, 0) == 0 && has(&a, &["rw"], &["ro"]) && e(format!("{a}/x")).is_none(), info(&a));
+    t.check(&n("reopened"), r == Ok((Some(30), None)), r);
+    t.check(&n("bind_writes"), e(format!("{b}/x")).is_none(), e(format!("{b}/x")));
+    t.check(&n("undone"), remount_bind(&a, 0) == 0 && has(&a, &["rw"], &["ro"]) && e(format!("{a}/x")).is_none(), info(&a));
     // EBUSY while a file is open for writing on that mount, and nothing changes; a writer on the other mount does not matter.
     let r = (ro_with_writer(&a, &b), ro_with_writer(&b, &a));
-    t.check("mo_bind_ro_writer_ebusy", r == (0, 0), r);
+    t.check(&if name == "mo_own_ro" { "mo_bind_ro_writer_ebusy".to_string() } else { n("writer_ebusy") }, r == (0, 0), r);
     um(&b);
     um(&a);
     let _ = fs::remove_dir_all(base);
@@ -1041,6 +1044,54 @@ fn beside(other: impl Fn() + Sync, mut run: impl FnMut()) {
     });
 }
 
+/// A file is opened over and over by its path while a tmpfs comes and goes there: each open gives a file that can be read, of the
+/// tmpfs or of the folder below, or ENOENT while the tmpfs has no such file yet. Never a file of a file system that is gone.
+fn opened_at_the_end(t: &mut T) {
+    use std::sync::{atomic::{AtomicU32, Ordering::Relaxed}, Mutex};
+    let a = d("a");
+    let f = format!("{a}/race");
+    for (name, flags) in [("mo_open_while_unmounted", 0), ("mo_open_while_unmounted_lazy", 2)] {
+        let _ = fs::write(&f, "base");
+        let (opens, inside, bad) = (AtomicU32::new(0), AtomicU32::new(0), Mutex::new(Vec::new()));
+        let mut ends = [0u32; 3]; // done, busy, other
+        let (mut longest, mut why) = (0, 0); // ms that one file kept a mount busy; the last other errno
+        beside(|| {
+            let say = |s: String| { let mut b = bad.lock().unwrap(); if b.len() < 4 { b.push(s); } };
+            match fs::File::open(&f) {
+                Ok(mut o) => {
+                    let mut s = String::new();
+                    opens.fetch_add(1, Relaxed);
+                    match std::io::Read::read_to_string(&mut o, &mut s) {
+                        Ok(_) if s == "tmpfs" => { inside.fetch_add(1, Relaxed); }
+                        Ok(_) if s == "base" || s.is_empty() => {}
+                        r => say(format!("read {r:?} {s:?}")),
+                    }
+                }
+                Err(e) if e.raw_os_error() == Some(2) => {}
+                Err(e) => say(format!("open {e}")),
+            }
+        }, || {
+            if mnt2("none", &a, "tmpfs", 0) != 0 { why = errno_of(std::io::Error::last_os_error()); ends[2] += 1; return; }
+            let _ = fs::write(&f, "tmpfs");
+            // By the clock: the other thread may hold its file while the host runs something else.
+            let t0 = std::time::Instant::now();
+            while t0.elapsed().as_secs() < 5 {
+                if unsafe { umount2(cs(&a).as_ptr(), flags) } == 0 { ends[0] += 1; longest = longest.max(t0.elapsed().as_millis()); return; }
+                why = errno_of(std::io::Error::last_os_error());
+                if why != 16 || flags != 0 { break; }
+                ends[1] += 1;
+            }
+            ends[2] += 1;
+            unsafe { umount2(cs(&a).as_ptr(), 2); }
+        });
+        let bad = bad.into_inner().unwrap();
+        println!("{name}: {} opens, {} in the tmpfs, {ends:?} umounts done/busy/failed, longest {longest} ms, last errno {why}", opens.load(Relaxed), inside.load(Relaxed));
+        t.check(name, bad.is_empty() && ends[0] > 0 && ends[2] == 0 && opens.load(Relaxed) > 0, &bad);
+        um_all();
+    }
+    let _ = fs::remove_file(&f);
+}
+
 /// The number of a descriptor goes to another file while /proc/self/fd/N of it is opened: the file that is opened, the mount
 /// whose flags count and the kind of file are those of one moment.
 fn switched(t: &mut T) {
@@ -1514,6 +1565,37 @@ fn over_bind_flags(t: &mut T) {
     }
 }
 
+/// A remount of a bind mount changes the flags of that one, not those of the file system's own mount.
+fn bind_remounted(t: &mut T) {
+    let (a, b, l, u, w) = (d("a"), d("b"), d("l"), d("u"), d("w"));
+    // Does a set-user-ID program at `p` run as root for another user? (0 yes, 1 no)
+    let suid = |p: &str| Command::new("/proc/self/exe").args(["as-user", p]).status().ok().and_then(|s| s.code());
+    for kind in ["overlay", "tmpfs"] {
+        let r = if kind == "tmpfs" { mnt(&["-t", "tmpfs", "none", &a]) }
+                else { mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={w}"), "overlay", &a]) };
+        if r.0 != 0 { println!("mo_bind_remounted_{kind}: SKIP ({})", r.1.trim()); continue; }
+        let s = format!("{a}/s");
+        put_prog(&s);
+        let _ = fs::set_permissions(&s, fs::Permissions::from_mode(0o4755));
+        let (flags, id) = (info(&a), suid(&s));
+        for (how, fl) in [("bind", MS_REMOUNT_BIND), ("plain", 32)] {
+            let m = mnt(&["-o", "bind", &a, &b]);
+            // nosuid, nodev, noexec
+            let r = unsafe { mount(cs("none").as_ptr(), cs(&b).as_ptr(), cs("none").as_ptr(), fl | 2 | 4 | 8, std::ptr::null()) };
+            let n = |x: &str| format!("mo_bind_remounted_{kind}_{how}{x}");
+            let e = (run_in(&b), dev_in(&b));
+            t.check(&n(""), m.0 == 0 && r == 0 && e == (-13, 13) && has(&b, &["noexec", "nodev"], &[]), (&m, r, e, info(&b)));
+            let e = (run_in(&a), dev_in(&a), suid(&s));
+            t.check(&n("_source"), e == (42, 0, id) && info(&a) == flags, (e, id, info(&a), &flags));
+            // A copy of the mounts asks the file system, too.
+            match copied_ns(|| run_in(&a) == 42) { None => println!("{}: SKIP (no mount namespace)", n("_copied")), r => t.check(&n("_copied"), r == Some(true), r) }
+            um(&b);
+        }
+        let _ = fs::remove_file(&s);
+        um(&a);
+    }
+}
+
 /// A file system mounted on a bind mount: a remount and an umount of the name mean the one on top.
 fn over_bind(t: &mut T) {
     let (a, b, l, u, w) = (d("a"), d("b"), d("l"), d("u"), d("w"));
@@ -1558,6 +1640,36 @@ fn over_bind(t: &mut T) {
     let _ = fs::remove_file(format!("{u}/mo-over"));
 }
 
+/// An overlay on a bind mount is busy while a file of it is mapped, one of the upper or the lower layer. A mapping of a file of the
+/// bind mount is no use of the overlay.
+fn over_bind_mapped(t: &mut T) {
+    let (a, b, l, u, w) = (d("a"), d("b"), d("l"), d("u"), d("w"));
+    for f in [format!("{a}/mo-bound"), format!("{l}/mo-lower"), format!("{u}/mo-upper")] { let _ = fs::write(f, [1u8; 4096]); }
+    let map = |n: &str| fs::File::open(format!("{b}/{n}")).map_or(-1isize as *mut c_void, |f| unsafe { mmap(std::ptr::null_mut(), 4096, 1, 1, f.as_raw_fd(), 0) });
+    let r = mnt(&["-o", "bind", &a, &b]).0;
+    let bound = map("mo-bound");
+    let o = || mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={w}"), "overlay", &b]);
+    let q = o();
+    if r != 0 || q.0 != 0 { println!("mo_over_bind_mapped: SKIP ({r} {})", q.1.trim()); um_all(); return; }
+    let e = um_err(&b);
+    t.check("mo_over_bind_mapped_below", bound as isize != -1 && e == 0, (bound, e));
+    if e != 0 { um_all(); return; }
+    for n in ["mo-lower", "mo-upper"] {
+        let q = o().0;
+        let p = map(n);
+        let e = um_err(&b);
+        if p as isize != -1 { unsafe { munmap(p, 4096) }; }
+        let last = if e == 0 { 0 } else { um_err(&b) };
+        t.check(&format!("mo_over_bind_mapped_{}", &n[3..]), q == 0 && p as isize != -1 && (e, last) == (16, 0), (q, p, e, last));
+        if e != 16 || last != 0 { break; }
+    }
+    let e = um_err(&b);
+    if bound as isize != -1 { unsafe { munmap(bound, 4096) }; }
+    t.check("mo_over_bind_mapped_bound", e == 16 && um_err(&b) == 0, e);
+    um_all();
+    for f in [format!("{a}/mo-bound"), format!("{l}/mo-lower"), format!("{u}/mo-upper")] { let _ = fs::remove_file(f); }
+}
+
 /// A directory that was open before something was mounted over it, or over one above it: names below the descriptor are still
 /// looked up in the directory itself, and the mount shows by its name, or by `..` from a directory below.
 fn covered_dirs(t: &mut T) {
@@ -1574,10 +1686,8 @@ fn covered_dirs(t: &mut T) {
             if r.0 != 0 { println!("mo_covered_{what}_{kind}: SKIP ({})", r.1.trim()); continue; }
             let _ = fs::write(format!("{dir}/f"), "above");
             let got = (read(&fd, "f"), read(&fd, "sub/g"), read(&fs_, "g"), fs::read_to_string(format!("{dir}/f")).unwrap_or_default());
-            // (The kernel's own /tmp looks names up by their path.)
-            let known = what == "tmp" && kind == "overlay";
             let (name, right) = (format!("mo_covered_{what}_{kind}"), ok && got == ("below".into(), "sub".into(), "sub".into(), "above".into()));
-            if known { t.known(&name, "covered-tmp-overlay", right, &got) } else { t.check(&name, right, &got) }
+            t.check(&name, right, &got);
             // Up into a directory with a mount on it is up into that mount, and further up out of it again.
             let up = (read(&fs_, "../f"), read(&fs_, "../../cd/f"));
             t.check(&format!("{name}_dotdot"), up == ("above".into(), "above".into()), &up);
@@ -1600,6 +1710,39 @@ fn covered_dirs(t: &mut T) {
         let _ = fs::remove_dir_all(&dir);
         if what == "home" { let _ = fs::remove_dir(&base); }
     }
+}
+
+/// The major:minor in mountinfo of the newest mount at `dir`, and what stat gives for it.
+fn dev_of_mount(dir: &str) -> (Option<String>, String) {
+    let shown = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default().lines().rev()
+        .find(|l| l.split(' ').nth(4) == Some(dir)).and_then(|l| l.split(' ').nth(2)).map(String::from);
+    let dev = fs::metadata(dir).map_or(0, |m| m.dev());
+    (shown, format!("{}:{}", (dev >> 8) & 0xfff, (dev & 0xff) | ((dev >> 12) & !0xff)))
+}
+
+/// mountinfo has the device number that stat gives for the files of a mount: for bind mounts too, and in every mount namespace.
+fn device_numbers(t: &mut T) {
+    let (home, b) = ("/home/mo-devnum", d("b"));
+    let _ = fs::create_dir_all(home);
+    let all = || {
+        let mut bad = Vec::new();
+        let mut look = |what: &str, dir: &str| { let (shown, real) = dev_of_mount(dir); if shown.as_deref() != Some(&real) { bad.push(format!("{what}: {shown:?}, stat {real}")); } };
+        look("/", "/");
+        look("/tmp", "/tmp");
+        for src in [home, "/usr", &d("a"), "/proc", "/dev"] {
+            let m = mnt2(src, &b, "", 4096);
+            if m != 0 { println!("  bind of {src}: errno {m}"); }
+            look(src, &b);
+            unsafe { umount2(cs(&b).as_ptr(), 2); }
+        }
+        if !bad.is_empty() { println!("  {bad:?}"); }
+        bad.len() as i32
+    };
+    let first = all();
+    t.check("mo_mountinfo_device", first == 0, first);
+    let ns = in_child(|| if unsafe { unshare(0x20000) } != 0 { 100 } else { all() });
+    t.check("mo_mountinfo_device_ns", ns == 0, ns);
+    let _ = fs::remove_dir(home);
 }
 
 /// A bind mount names the directory it was made of: what is mounted over its source later does not show in it.
@@ -2040,6 +2183,56 @@ fn overlay(t: &mut T) {
     um(&m);
 }
 
+/// A mount on a directory of an overlay or tmpfs keeps that one mounted. MNT_DETACH takes both, and releases what the lower one used.
+fn umount_below(t: &mut T) {
+    let (a, b, c, m) = (d("a"), d("b"), d("c"), d("m"));
+    for kind in ["overlay", "tmpfs"] { for on in ["overlay", "tmpfs", "bind"] {
+        let n = |x: &str| format!("mo_below_{kind}_{on}{x}");
+        // The layers of the overlays are on file systems of their own, whose umount tells whether they are released.
+        let r = [&b, &c].map(|x| mnt(&["-t", "tmpfs", "none", x]).0);
+        for x in [&b, &c] { for n in ["l", "u", "w"] { let _ = fs::create_dir(format!("{x}/{n}")); } }
+        let put = |ty: &str, at: &str, dir: &str| match ty {
+            "overlay" => mnt(&["-t", "overlay", "-o", &format!("lowerdir={at}/l,upperdir={at}/u,workdir={at}/w"), "overlay", dir]),
+            "bind" => mnt(&["--bind", &a, dir]),
+            _ => mnt(&["-t", "tmpfs", "none", dir]),
+        };
+        let sub = format!("{m}/sub");
+        let make = || { let x = put(kind, &b, &m); let _ = fs::create_dir(&sub); (x.0, put(on, &c, &sub)) };
+        let q = make();
+        if r != [0; 2] || q.0 != 0 || q.1.0 != 0 { println!("{}: SKIP ({r:?} {q:?})", n("")); um_all(); continue; }
+        let file = format!("{sub}/f");
+        let w = fs::write(&file, "x").is_ok();
+        let e = um_err(&m);
+        t.check(&n("_busy"), w && e == 16 && fs::read(&file).ok().as_deref() == Some(b"x") && info(&sub).is_some(), (w, e, info(&sub)));
+        let e = (um_err(&sub), um_err(&m), um_err(&c), um_err(&b));
+        t.check(&n("_in_order"), e == (0, 0, 0, 0), e);
+        um_all();
+        let r = [&b, &c].map(|x| mnt(&["-t", "tmpfs", "none", x]).0);
+        for x in [&b, &c] { for n in ["l", "u", "w"] { let _ = fs::create_dir(format!("{x}/{n}")); } }
+        let q = make();
+        // A file that is open below goes on, and holds the file system it is on until it is closed.
+        let w = fs::write(&file, "y").is_ok();
+        let f = fs::File::open(&file);
+        let e = if unsafe { umount2(cs(&m).as_ptr(), 2) } == 0 { 0 } else { errno_of(std::io::Error::last_os_error()) };
+        let read = f.as_ref().ok().and_then(|mut f| { let mut s = String::new(); std::io::Read::read_to_string(&mut f, &mut s).ok().map(|_| s) });
+        t.check(&n("_lazy"), r == [0; 2] && q.0 == 0 && q.1.0 == 0 && w && e == 0 && info(&m).is_none() && info(&sub).is_none() && read.as_deref() == Some("y"), (&q, w, e, info(&m), info(&sub), read));
+        // (Linux lets the mount of a layer go at any time, here an overlay keeps it.)
+        let held = um_err(&c);
+        drop(f);
+        let e = (if on == "overlay" && held == 16 { um_err(&c) } else { held }, um_err(&b));
+        t.check(&n("_lazy_released"), e == (0, 0), (held, e));
+        um_all();
+        let _ = fs::remove_file(format!("{a}/f"));
+    } }
+    // One that was there before is covered, and does not count.
+    let _ = fs::create_dir_all(format!("{a}/sub"));
+    let r = (mnt(&["-t", "tmpfs", "none", &format!("{a}/sub")]).0, mnt(&["-t", "tmpfs", "none", &a]).0);
+    let e = um_err(&a);
+    t.check("mo_below_covered", r == (0, 0) && e == 0 && um(&format!("{a}/sub")), (r, e));
+    um_all();
+    let _ = fs::remove_dir(format!("{a}/sub"));
+}
+
 /// The home volume a second time: a further mount of a mounted f2fs volume has flags of its own.
 fn f2fs_again(t: &mut T) {
     let dev = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default().lines()
@@ -2460,6 +2653,7 @@ fn main() {
     sockets(&mut t);
     busy_names(&mut t);
     switched(&mut t);
+    opened_at_the_end(&mut t);
     detached(&mut t);
     detached_flags(&mut t);
     bind_whose(&mut t);
@@ -2470,15 +2664,19 @@ fn main() {
     links_in_tmpfs(&mut t);
     links_in_ns(&mut t);
     over_bind(&mut t);
+    over_bind_mapped(&mut t);
     over_bind_flags(&mut t);
+    bind_remounted(&mut t);
     covered_dirs(&mut t);
     bind_identity(&mut t);
+    device_numbers(&mut t);
     detached_whole(&mut t);
     detached_ends(&mut t);
     cwd_held(&mut t);
     umount_names(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
+    umount_below(&mut t);
     f2fs_again(&mut t);
     all(&mut t);
     codes(&mut t);

@@ -530,3 +530,84 @@ fn stale_inode_of_another_volume_does_not_stop_replay() {
         assert_eq!(r.stats.inodes_skipped_lsn, newer as u32);
     }
 }
+
+/// Two checkpoints that begin in the same record have the same LSN. The replay of the first one stamps it into the
+/// blocks and inodes: the changes of the second one must still get there.
+#[test]
+fn two_checkpoints_of_one_record_are_both_replayed() {
+    let Some((mut dev, sb)) = setup() else { return };
+    let d = some_free_daddr(&sb);
+    let mut old = vec![0u8; 4096];
+    old[0..4].copy_from_slice(b"XDB3");
+    old[8..16].copy_from_slice(&d.to_be_bytes());
+    old[24..40].copy_from_slice(&sb.block_uuid());
+    put_disk(&mut dev, d, &old);
+    let (isz, ino, di) = (sb.inodesize as usize, 0x1234u64, d + 16);
+    let mut disk = vec![0u8; 8192];
+    for i in disk.chunks_mut(isz) {
+        i[0..2].copy_from_slice(&0x494eu16.to_be_bytes());
+        i[4] = 3;
+        i[152..160].copy_from_slice(&ino.to_be_bytes());
+        i[160..176].copy_from_slice(&sb.block_uuid());
+    }
+    put_disk(&mut dev, di, &disk);
+    let inode = |tid: u32, nlink: u32| {
+        let mut img = disk[..176].to_vec();
+        img[16..20].copy_from_slice(&nlink.to_be_bytes());
+        let mut core = vec![0u8; 176];
+        disk_core_to_log(&img, &mut core);
+        let mut f = vec![0u8; 56];
+        f[0..2].copy_from_slice(&LI_INODE.to_le_bytes());
+        f[2..4].copy_from_slice(&2u16.to_le_bytes());
+        f[4..8].copy_from_slice(&ILOG_CORE.to_le_bytes());
+        f[16..24].copy_from_slice(&ino.to_le_bytes());
+        f[40..48].copy_from_slice(&di.to_le_bytes());
+        f[48..52].copy_from_slice(&16u32.to_le_bytes());
+        vec![op(tid, 0, &f), op(tid, 0, &core)]
+    };
+    let mut ops = txn(0xa1, vec![buf_item(0xa1, d, 8, 0, 8, 0xAB, 1), inode(0xa1, 7)]);
+    ops.extend(txn(0xa2, vec![buf_item(0xa2, d, 8, 0, 9, 0xCD, 1), inode(0xa2, 9)]));
+    let mut b = Builder::new(&dev, &sb);
+    b.record(&mut dev, &ops, 32768);
+    let r = recover(&dev, &sb).unwrap();
+    assert_eq!(r.stats.transactions, 2);
+    let mut got = vec![0u8; 4096];
+    r.read(&dev, d, &mut got).unwrap();
+    assert_eq!((got[1024], got[1152]), (0xAB, 0xCD));
+    r.read(&dev, di, &mut got).unwrap();
+    assert_eq!(got[16..20], 9u32.to_be_bytes());
+}
+
+/// The link of the unlinked list is not taken from an inode item: Linux writes "none" there also for an inode in the
+/// middle of a list, and the logged cluster buffer has the true one.
+#[test]
+fn an_inode_item_does_not_cut_the_unlinked_list() {
+    let Some((mut dev, sb)) = setup() else { return };
+    let (isz, ino, d) = (sb.inodesize as usize, 0x1234u64, some_free_daddr(&sb));
+    let mut disk = vec![0u8; 8192];
+    for i in disk.chunks_mut(isz) {
+        i[0..2].copy_from_slice(&0x494eu16.to_be_bytes());
+        i[4] = 3;
+        i[96..100].copy_from_slice(&0x77u32.to_be_bytes());
+        i[152..160].copy_from_slice(&ino.to_be_bytes());
+        i[160..176].copy_from_slice(&sb.block_uuid());
+    }
+    put_disk(&mut dev, d, &disk);
+    let mut img = disk[..176].to_vec();
+    img[96..100].fill(0xff);
+    let mut core = vec![0u8; 176];
+    disk_core_to_log(&img, &mut core);
+    let mut f = vec![0u8; 56];
+    f[0..2].copy_from_slice(&LI_INODE.to_le_bytes());
+    f[2..4].copy_from_slice(&2u16.to_le_bytes());
+    f[4..8].copy_from_slice(&ILOG_CORE.to_le_bytes());
+    f[16..24].copy_from_slice(&ino.to_le_bytes());
+    f[40..48].copy_from_slice(&d.to_le_bytes());
+    f[48..52].copy_from_slice(&16u32.to_le_bytes());
+    let mut b = Builder::new(&dev, &sb);
+    b.record(&mut dev, &txn(0xb1, vec![vec![op(0xb1, 0, &f), op(0xb1, 0, &core)]]), 32768);
+    let r = recover(&dev, &sb).unwrap();
+    let mut got = vec![0u8; 512];
+    r.read(&dev, d, &mut got).unwrap();
+    assert_eq!(got[96..100], 0x77u32.to_be_bytes());
+}

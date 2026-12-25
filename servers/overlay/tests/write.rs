@@ -675,3 +675,50 @@ fn a_user_creates_a_set_id_file() {
         assert_eq!(up.lookup(up.root(), n.as_bytes(), &cx()).unwrap().attr.mode & 0o7777, mode, "{n}");
     }
 }
+
+/// A file that loses its name while it is open. An upper layer that finds files by path gives it a name in the workdir until the last
+/// descriptor is closed, and no layer keeps the copy of a file without a name longer than that.
+#[test]
+fn an_open_file_without_a_name_is_in_the_workdir_until_it_is_closed() {
+    let scraps = |up: &Arc<RamFs>, w: Ino| {
+        let work = up.lookup(w, b"work", &cx()).unwrap().ino;
+        let mut c = Names(vec![]);
+        up.readdir(work, 0, false, &mut c).unwrap();
+        c.0.iter().filter(|n| n.starts_with("#")).count()
+    };
+    for by_path in [false, true] {
+        for replace in [false, true] {
+            let (up, lo) = (RamFs::new(), RamFs::new());
+            let w = mk(&up, up.root(), "w", NewNode::Dir);
+            for n in ["low", "other"] { mk(&lo, lo.root(), n, NewNode::Reg); }
+            mk(&up, up.root(), "new", NewNode::Reg);
+            let mut ul = Layer::new(up.clone(), up.root()); ul.by_path = by_path;
+            let mut wl = Layer::new(up.clone(), w); wl.by_path = by_path;
+            let o = OvlFs::new_rw(vec![ul, Layer::new(lo.clone(), lo.root())], false, cx(), wl).unwrap();
+            let r = o.root();
+            let chmod = |i: Ino, m: u32| o.setattr(i, &SetAttr { mask: sa::MODE, mode: m, ..SetAttr::default() }, &cx());
+            let remove = |n: &[u8]| if replace { o.rename(r, b"other", r, n, RenameFlags(0), &cx()) } else { o.unlink(r, n, false, &cx()) };
+            // a file of the upper layer
+            let i = o.lookup(r, b"new", &cx()).unwrap().ino;
+            let (a, b) = (o.open(i, 0, &cx()).unwrap().0, o.open(i, 1, &cx()).unwrap().0);
+            remove(b"new").unwrap();
+            assert_eq!(scraps(&up, w), by_path as usize);
+            if by_path { chmod(i, 0o600).unwrap(); assert_eq!((o.getattr(i).unwrap().nlink, o.getattr(i).unwrap().mode & 0o777), (0, 0o600)); }
+            assert_eq!(o.link(i, r, b"again", &cx()).err(), Some(ENOENT));
+            o.release(i, a);
+            assert_eq!(scraps(&up, w), by_path as usize, "still open");
+            o.release(i, b);
+            assert_eq!(scraps(&up, w), 0);
+            // a file of the lower layer, changed when it has no name any more
+            let i = o.lookup(r, b"low", &cx()).unwrap().ino;
+            let a = o.open(i, 0, &cx()).unwrap().0;
+            o.unlink(r, b"low", false, &cx()).unwrap();
+            assert_eq!(scraps(&up, w), 0);
+            assert_eq!(chmod(i, 0o640).unwrap().mode & 0o777, 0o640);
+            assert_eq!((scraps(&up, w), o.getattr(i).unwrap().nlink), (1, 0));
+            assert_eq!(o.link(i, r, b"again", &cx()).err(), Some(ENOENT));
+            o.release(i, a);
+            assert_eq!(scraps(&up, w), 0);
+        }
+    }
+}

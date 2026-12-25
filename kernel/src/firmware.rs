@@ -1,15 +1,16 @@
 //! Backend for `drivers::firmware` (`request_firmware`): read a file by
 //! absolute path from the real root filesystem, from kernel context.
 //!
-//! It talks to the f2fs mount that `pivot_root` made "/" directly, the way
-//! demand-paged exec does: open through the mount's port (`vfs::call_port`,
-//! a synchronous in-kernel call), `pread_by_port` into a 1 MiB kernel bounce
-//! buffer, `close_by_port`. No fd table is touched (a kernel thread would
+//! It talks to the mount that `pivot_root` made "/" directly, the way
+//! demand-paged exec does and for every file system that can run programs:
+//! open through the mount's port (`vfs::call_port`, a synchronous in-kernel
+//! call), `fast::exec_read` into a 1 MiB kernel bounce buffer, `fast::close`. No fd table is touched (a kernel thread would
 //! otherwise claim an FD_TABLES slot for good, and a user ioctl would see a
 //! stray fd), no user memory is involved, and paths are not resolved against
 //! the caller's cwd/chroot. Credentials are the current task's (root in a
-//! kernel thread). `F2FS_MOUNTS` is held per chunk only; between chunks a
-//! kernel thread gives the CPU a chance (`cond_resched`).
+//! kernel thread). A mount lock is held per chunk only; between chunks a
+//! kernel thread gives the CPU a chance (`cond_resched`). Only f2fs may be
+//! asked where sleeping is not allowed (a driver under a spin lock).
 
 use ipc::Message;
 use vfs_server as vfs;
@@ -22,17 +23,18 @@ const CHUNK: usize = 1 << 20;
 
 fn reply_val(m: &Message) -> i64 { i64::from_le_bytes(m.data[0..8].try_into().unwrap_or([0; 8])) }
 
-/// The f2fs port mounted at "/" (after init's pivot_root), if any.
+/// The port of the real root (after init's pivot_root), if any: the boot root is a tmpfs, whose files are the initrd's.
 fn root_port() -> Option<u32> {
-    vfs::mounts()
-        .find(|m| m.prefix == "/" && m.fstype == "f2fs")
+    vfs::top_mount_at("/")
+        .filter(|m| !matches!(m.fstype, "rootfs" | "tmpfs" | "ramfs") && fscore::fast::can_exec(m.port)
+            && (m.fstype == "f2fs" || sched::irqctx::can_sleep()))
         .map(|m| m.port)
 }
 
 struct FwFile { port: u32, id: u64 }
 
 impl Drop for FwFile {
-    fn drop(&mut self) { crate::f2fsfs::close_by_port(self.port, self.id) }
+    fn drop(&mut self) { fscore::fast::close(self.port, self.id) }
 }
 
 fn open(path: &str) -> Result<FwFile, i32> {
@@ -71,7 +73,7 @@ fn read(path: &str, sink: &mut dyn FnMut(u64, &[u8]) -> bool) -> Result<u64, i32
     let mut off = 0u64;
     while off < total {
         let want = ((total - off) as usize).min(buf.len());
-        let n = crate::f2fsfs::pread_by_port(fh.port, fh.id, buf.as_mut_ptr(), want, off);
+        let n = fscore::fast::exec_read(fh.port, fh.id, buf.as_mut_ptr(), want, off);
         if n < 0 { return Err(n as i32); }
         if n == 0 { return Err(EIO); }
         if !sink(off, &buf[..n as usize]) { return Ok(off + n as u64); }

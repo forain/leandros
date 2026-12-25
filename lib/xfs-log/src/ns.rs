@@ -9,10 +9,10 @@
 //! Link counts follow Linux: a directory has 2 + its subdirectories, an unlinked inode goes onto the
 //! AGI unlinked list in the transaction that drops its last link. Not done here (lane xfsattr): parent
 //! pointers, so the operations refuse a filesystem that has the feature.
+use crate::attr::{has_parent, parent_prep, parent_value, Prep};
 use crate::dir::*;
 use crate::*;
 use alloc::vec::Vec;
-use xfs_core::btree::BmbtRec;
 use xfs_core::dir::*;
 use xfs_core::feature::*;
 use xfs_core::inode::*;
@@ -125,14 +125,74 @@ pub(crate) fn nlink_set<D: LogDev>(a: &mut Alloc<D>, ino: u64, n: u32) -> Result
 }
 
 pub(crate) fn refuse_parent<D: LogDev>(xl: &XLog<D>) -> Result<()> {
-    if xl.sb.features_incompat & INCOMPAT_PARENT != 0 {
-        return Err(LogError::Unsupported("parent pointers (lane xfsattr)"));
+    if crate::attr::has_parent(xl) && !xl.parent {
+        return Err(LogError::Unsupported("parent pointers"));
     }
     // XFS_SB_VERSION_BORGBIT: ASCII case-insensitive names (the hashes and lookups differ)
     if xl.sb.versionnum & 0x4000 != 0 {
         return Err(LogError::Unsupported("ASCII case-insensitive filesystem"));
     }
     Ok(())
+}
+
+/// Changes of parent pointers that go into the transaction of a name (`attr::parent_prep`): the first may take blocks, those after it only
+/// give some back. None on a volume without parent pointers.
+type Parents<'v> = [Option<Prep<'v>>];
+
+/// What they add to the reservation of the operation, and to the AGs it locks.
+pub(crate) fn parents_need<D: LogDev>(xl: &XLog<D>, ps: &Parents) -> Result<(u32, u64, Vec<u32>)> {
+    let (mut res, mut blocks, mut ags) = (0u32, 0, Vec::new());
+    for p in ps.iter().flatten() {
+        let n = p.need();
+        res = res.saturating_add(n.0);
+        blocks += n.1;
+        p.ags(&xl.sb, &mut ags)?;
+    }
+    Ok((res, blocks, ags))
+}
+
+/// Do them, before anything else of the operation. An error in Some: nothing changed (see `parents_or_end!`).
+pub(crate) fn parents_exec<D: LogDev, const N: usize>(a: &mut Alloc<D>, d: &mut Dfops, ps: [Option<Prep>; N], now: Now) -> Result<Option<LogError>> {
+    for (i, p) in ps.into_iter().enumerate() {
+        let Some(p) = p else { continue };
+        if let Some(e) = p.exec(a, d, now)? {
+            return if i == 0 { Ok(Some(e)) } else { Err(a.xl.shutdown("parent pointer: the promised space was not there")) };
+        }
+    }
+    Ok(None)
+}
+
+/// Do the parent pointers `$ps`; when the space was not there after all, end the transaction, which changed nothing, and return that.
+macro_rules! parents_or_end {
+    ($xl:ident, $tp:ident, $a:ident, $d:ident, $ps:expr, $now:expr) => {
+        if let Some(e) = parents_exec(&mut $a, &mut $d, $ps, $now)? {
+            $a.finish(&mut $d)?;
+            drop($a);
+            $xl.trans_commit($tp)?;
+            return Err(e);
+        }
+    };
+}
+
+pub(crate) use parents_or_end;
+
+/// The first parent pointer of the new inode `ino`, whose data fork is in place: `name` in `dp`. (It stays in the inode; `parent_new_need`.)
+pub(crate) fn parent_new<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, dp: u64, name: &[u8], ino: u64, now: Now) -> Result<()> {
+    let v = parent_value(a.xl, dp)?;
+    if let Some(p) = parent_prep(a.xl, ino, None, Some((name, &v)))? {
+        if p.exec(a, d, now)?.is_some() {
+            return Err(a.xl.shutdown("parent pointer: the promised space was not there"));
+        }
+    }
+    Ok(())
+}
+
+/// Log bytes and blocks for `parent_new`.
+pub(crate) fn parent_new_need<D: LogDev>(xl: &XLog<D>) -> Result<(u32, u64)> {
+    if !has_parent(xl) {
+        return Ok((0, 0));
+    }
+    Ok((32768 + 2 * xl.sb.blocksize, 1 + crate::resv::allocfree(xl, &xl.ag_levels()?, 1)))
 }
 
 /// A wide inode number: the planning of a new entry assumes the largest short-form entry.
@@ -155,7 +215,8 @@ pub fn create<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], mode: u16, uid:
     let dir = Dir::load(xl, dp)?;
     let ft = ftype_of_mode(mode);
     dir.try_clone()?.add(xl, DEnt { name: name.to_vec(), ino: WIDE, ftype: ft })?;
-    let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::create(xl, dp)?, Resv::Normal)?;
+    let pn = parent_new_need(xl)?;
+    let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?.saturating_add(pn.0), crate::resv::create(xl, dp)? + pn.1, Resv::Normal)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, dp)?;
     let agno = agpref.map_or(xl.sb.ino_agno(dp), |p| p % xl.sb.agcount);
@@ -191,6 +252,7 @@ pub fn create<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], mode: u16, uid:
             nlink_add(&mut a, dp, 1)?;
         }
     }
+    parent_new(&mut a, &mut d, dp, name, ino, now)?;
     dir_store(&mut a, &mut d, &dir, &nd)?;
     stamp(&mut a, dp, now, &[40, 48])?;
     a.finish(&mut d)?;
@@ -214,12 +276,17 @@ pub fn link<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], ino: u64, now: No
     let dir = Dir::load(xl, dp)?;
     let mut nd = dir.try_clone()?;
     nd.add(xl, DEnt { name: name.to_vec(), ino, ftype: ftype_of_mode(mode) })?;
-    let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::link(xl, dp)?, Resv::Normal)?;
+    let v = parent_value(xl, dp)?;
+    let ps = [parent_prep(xl, ino, None, Some((name, &v)))?];
+    let pn = parents_need(xl, &ps)?;
+    let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?.saturating_add(pn.0), crate::resv::link(xl, dp)? + pn.1, Resv::Normal)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, dp)?;
     ags.push(xl.sb.ino_agno(ino));
+    ags.extend(pn.2);
     let mut a = Alloc::new(xl, &mut tp);
     lock_or_cancel!(xl, tp, a, ags);
+    parents_or_end!(xl, tp, a, d, ps, now);
     dir_store(&mut a, &mut d, &dir, &nd)?;
     nlink_add(&mut a, ino, 1)?;
     stamp(&mut a, ino, now, &[48])?;
@@ -241,12 +308,17 @@ pub fn unlink<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], now: Now) -> Re
     }
     let mut nd = dir.try_clone()?;
     nd.remove(xl, name)?;
-    let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::unlink(xl, dp)?, Resv::Free)?;
+    let v = parent_value(xl, dp)?;
+    let ps = [parent_prep(xl, e.ino, Some((name, &v)), None)?];
+    let pn = parents_need(xl, &ps)?;
+    let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?.saturating_add(pn.0), crate::resv::unlink(xl, dp)? + pn.1, Resv::Free)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, dp)?;
     ags.push(xl.sb.ino_agno(e.ino));
+    ags.extend(pn.2);
     let mut a = Alloc::new(xl, &mut tp);
     lock_or_cancel!(xl, tp, a, ags);
+    parents_or_end!(xl, tp, a, d, ps, now);
     dir_store(&mut a, &mut d, &dir, &nd)?;
     let left = nlink_add(&mut a, e.ino, -1)?;
     stamp(&mut a, e.ino, now, &[48])?;
@@ -273,12 +345,17 @@ pub fn rmdir<D: LogDev>(xl: &mut XLog<D>, dp: u64, name: &[u8], now: Now) -> Res
     }
     let mut nd = dir.try_clone()?;
     nd.remove(xl, name)?;
-    let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::unlink(xl, dp)?, Resv::Free)?;
+    let v = parent_value(xl, dp)?;
+    let ps = [parent_prep(xl, e.ino, Some((name, &v)), None)?];
+    let pn = parents_need(xl, &ps)?;
+    let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?.saturating_add(pn.0), crate::resv::unlink(xl, dp)? + pn.1, Resv::Free)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, dp)?;
     ags.push(xl.sb.ino_agno(e.ino));
+    ags.extend(pn.2);
     let mut a = Alloc::new(xl, &mut tp);
     lock_or_cancel!(xl, tp, a, ags);
+    parents_or_end!(xl, tp, a, d, ps, now);
     dir_store(&mut a, &mut d, &dir, &nd)?;
     nlink_add(&mut a, dp, -1)?;
     nlink_set(&mut a, e.ino, 0)?;
@@ -354,9 +431,21 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, odp: u64, oname: &[u8], ndp: u64, nna
         nd1.remove(xl, nname)?;
     }
     nd1.add(xl, DEnt { name: nname.to_vec(), ino: src.ino, ftype: src.ftype })?;
+    let (ov, nv) = (parent_value(xl, odp)?, parent_value(xl, ndp)?);
+    let ps = [
+        parent_prep(xl, src.ino, Some((oname, &ov)), Some((nname, &nv)))?,
+        match &dst {
+            Some(t) => parent_prep(xl, t.ino, Some((nname, &nv)), None)?,
+            None => None,
+        },
+    ];
     let moved = if src_dir && !same {
         let s0 = Dir::load(xl, src.ino)?;
         let mut s1 = s0.try_clone()?;
+        if let Some(p) = &ps[0] {
+            // the parent pointer goes first and can take room of the inode
+            s1.set_fork_cap(p.data_cap(xl)?);
+        }
         if xl.dir_break != 5 {
             s1.set_parent(xl, ndp)?;
         }
@@ -364,7 +453,8 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, odp: u64, oname: &[u8], ndp: u64, nna
     } else {
         None
     };
-    let mut tp = xl.trans_alloc_blocks(res_for(xl, odp, 12)?.max(res_for(xl, ndp, 12)?), crate::resv::rename(xl, odp, ndp)?, Resv::Normal)?;
+    let pn = parents_need(xl, &ps)?;
+    let mut tp = xl.trans_alloc_blocks(res_for(xl, odp, 12)?.max(res_for(xl, ndp, 12)?).saturating_add(pn.0), crate::resv::rename(xl, odp, ndp)? + pn.1, Resv::Normal)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, odp)?;
     ags.extend(ags_of(xl, ndp)?);
@@ -375,8 +465,10 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, odp: u64, oname: &[u8], ndp: u64, nna
     if moved.is_some() {
         ags.extend(ags_of(xl, src.ino)?);
     }
+    ags.extend(pn.2);
     let mut a = Alloc::new(xl, &mut tp);
     lock_or_cancel!(xl, tp, a, ags);
+    parents_or_end!(xl, tp, a, d, ps, now);
     if same {
         dir_store(&mut a, &mut d, &od, &nd1)?;
     } else {
@@ -468,7 +560,9 @@ pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
     let sb = xl.sb.clone();
     let (bb, bs) = ((sb.blocksize / 512) as u32, sb.blocksize as u64);
     if ip[5] == FMT_EXTENTS || ip[5] == FMT_BTREE {
-        if mode == S_IFREG {
+        if mode == S_IFREG && crate::reflink::is_reflink(xl, ino)? {
+            crate::reflink::release(xl, ino, 0, u64::MAX >> 1)?;
+        } else if mode == S_IFREG {
             shorten_fork(xl, ino)?;
         }
         let (fk0, _) = load_ro(xl, ino)?;
@@ -516,34 +610,26 @@ pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
     }
     // the attribute fork's blocks, in a transaction of their own
     let ip = xl.inode_view(ino)?;
-    if ip[82] != 0 && ip[83] == FMT_EXTENTS {
-        let nr64 = be64(&ip, 120) & DIFLAG2_NREXT64 != 0;
-        let n = if nr64 { be32(&ip, 76) as usize } else { be16(&ip, 80) as usize };
-        let fo = DINODE_CORE_SIZE + ip[82] as usize * 8;
-        if n * 16 > ip.len() - fo {
-            return Err(LogError::Corrupt("inactivate: attribute extent count exceeds the fork"));
-        }
-        if n > 0 {
-            let exts: Vec<Ext> = (0..n)
-                .map(|i| {
-                    let r = BmbtRec::parse(&ip[fo + i * 16..fo + i * 16 + 16]);
-                    Ext { off: r.startoff, fsb: r.startblock, len: r.blockcount, unw: false }
-                })
-                .collect();
-            // (every block is logged as cancelled)
-            let blocks = exts.iter().fold(0u32, |n, e| n.saturating_add(e.len));
-            let res = res_for(xl, ino, 8)?.saturating_add(blocks.saturating_mul(128));
-            let mut tp = xl.trans_alloc_blocks(res, crate::resv::inactivate_blocks(xl, ino, exts.len() as u64)?, Resv::Free)?;
-            let mut d = Dfops::new();
-            let mut a = Alloc::new(xl, &mut tp);
-            lock_fork_ags(&mut a, ino, &Fork { exts: exts.clone(), ..Default::default() }, &[(0, u64::MAX)])?;
-            free_attr_fork(&mut a, &mut d, ino, &exts)?;
-            a.finish(&mut d)?;
+    if ip[82] != 0 && (ip[83] == FMT_BTREE || (ip[83] == FMT_EXTENTS && crate::attr::anext(&ip) != 0)) {
+        let fk = load_attr(xl, ino)?;
+        // (every block is logged as cancelled)
+        let blocks = fk.exts.iter().fold(fk.bmbt.len() as u32, |n, e| n.saturating_add(e.len));
+        let res = res_for(xl, ino, 8)?.saturating_add(blocks.saturating_mul(128)).saturating_add((fk.exts.len() as u32).saturating_mul(96));
+        let mut tp = xl.trans_alloc_blocks(res, crate::resv::inactivate_blocks(xl, ino, (fk.exts.len() + fk.bmbt.len()) as u64)?, Resv::Free)?;
+        let mut d = Dfops::new();
+        d.roll_bytes = 65536u32.saturating_add((fk.exts.len() as u32).saturating_mul(96));
+        let mut a = Alloc::new(xl, &mut tp);
+        if let Err(e) = lock_fork_ags(&mut a, ino, &fk, &[(0, u64::MAX)]) {
             drop(a);
-            xl.trans_commit(tp)?;
+            let _ = xl.trans_cancel(tp);
+            return Err(e);
         }
+        free_attr_fork(&mut a, &mut d, ino, &fk)?;
+        a.finish(&mut d)?;
+        drop(a);
+        xl.trans_commit(tp)?;
     }
-    // Safety net (a btree-format attribute fork): the inode stays on the unlinked list, which Linux
+    // Safety net (a fork this code does not know): the inode stays on the unlinked list, which Linux
     // frees at its next log recovery; freeing it here would leak its blocks.
     if be64(&xl.inode_view(ino)?, 64) != 0 {
         return Err(LogError::Unsupported("inactivate: the inode still owns blocks"));

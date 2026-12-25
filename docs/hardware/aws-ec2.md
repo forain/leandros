@@ -250,6 +250,22 @@ LEANDROS_EC2_REAL=1 EC2_KEY_NAME=... EC2_KEY_FILE=... EC2_SG_ID=... EC2_MAX_MINU
   EC2_IMAGE=build/ec2-x86_64.img scripts/ec2bench/ec2-bench.sh --no-peer --type t3a.micro --reps 5 --arch x86_64 all
 ```
 
+### Next measurement: disks, interrupts and network on the current main
+
+Not run yet: it needs the account owner's consent. The code since the baseline (I/O queue pairs, MSI-X completion, shadow
+doorbells, ENA fixes) has numbers from virtual machines only.
+
+1. Images from the main under test: `scripts/ec2-image.sh x86_64`, `scripts/ec2-image.sh aarch64`; `scripts/ec2bench/test-dryrun.sh` must pass.
+2. The command above for `t3a.micro` (x86_64) and `t4g.micro` (aarch64), then `c6id.large` and `c7gd.large` (instance store
+   and an LLQ-capable network card; the network of these two did not come up on 2026-12-06). `all` also takes everything down.
+3. During `run`, on each LeandrOS instance, before and after the disk rows: `cat /proc/interrupts /proc/nvme`. Expected:
+   the `irq` count of the NVMe queues rises on both architectures. A count that stays 0 means polling.
+4. Compare `report` with the tables below (same types only).
+5. `ec2-bench.sh down`, then check that its list of leftovers is empty.
+
+`EC2_MAX_MINUTES` ends only the AL2023 instances by itself (a `shutdown` in their user data). Nothing ends a LeandrOS
+instance when the script is killed: watch it, and run `down` by hand then.
+
 Method: same instance type, same AZ, same session; LeandrOS (the `lane/ec2real` f038d67af images: x86_64
 build 15:03, aarch64 build 15:37 that day) and the latest AL2023 AMI (kernel 6.18.65-130.183.amzn2023,
 clocksource `tsc` on x86_64 and `arch_sys_counter` on aarch64, ENA driver 2.17.4g) booted side by side;

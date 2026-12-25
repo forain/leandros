@@ -53,6 +53,8 @@ pub enum Tree {
     Ino,
     /// Chunks with free inodes only (root in the AGI).
     Fino,
+    /// Blocks that more than one mapping shares, by start block.
+    Refc,
 }
 
 /// Block header offsets of a short format block (book: "Short Format Btree Block").
@@ -75,6 +77,7 @@ impl Tree {
             Tree::Rmap => BtKind::Rmap,
             Tree::Ino => BtKind::Ino,
             Tree::Fino => BtKind::Fino,
+            Tree::Refc => BtKind::Refc,
         }
     }
     /// Index into the AGF root and level arrays.
@@ -86,6 +89,8 @@ impl Tree {
             // not in the AGF: the AGI holds these roots
             Tree::Ino => 3,
             Tree::Fino => 4,
+            // in the AGF, but not in its arrays: `AGF_REFC_ROOT`
+            Tree::Refc => 5,
         }
     }
     pub fn magic(self) -> u32 {
@@ -117,7 +122,7 @@ impl Tree {
         let mut k = [0u8; 20];
         match self {
             Tree::Bno | Tree::Cnt => k[..8].copy_from_slice(&rec[..8]),
-            Tree::Ino | Tree::Fino => k[..4].copy_from_slice(&rec[..4]),
+            Tree::Ino | Tree::Fino | Tree::Refc => k[..4].copy_from_slice(&rec[..4]),
             Tree::Rmap => {
                 k[0..4].copy_from_slice(&rec[0..4]);
                 k[4..12].copy_from_slice(&rec[8..16]);
@@ -130,7 +135,7 @@ impl Tree {
     pub fn lowkey(self, rec: &[u8]) -> Vec<u8> {
         match self {
             Tree::Bno | Tree::Cnt => rec[..8].to_vec(),
-            Tree::Ino | Tree::Fino => rec[..4].to_vec(),
+            Tree::Ino | Tree::Fino | Tree::Refc => rec[..4].to_vec(),
             Tree::Rmap => {
                 let mut k = Vec::with_capacity(20);
                 k.extend_from_slice(&rec[0..4]);
@@ -147,7 +152,7 @@ impl Tree {
     pub fn highkey(self, rec: &[u8]) -> Vec<u8> {
         match self {
             Tree::Bno | Tree::Cnt => rec[..8].to_vec(),
-            Tree::Ino | Tree::Fino => rec[..4].to_vec(),
+            Tree::Ino | Tree::Fino | Tree::Refc => rec[..4].to_vec(),
             Tree::Rmap => {
                 let start = be32(rec, 0);
                 let len = be32(rec, 4);
@@ -169,7 +174,7 @@ impl Tree {
     /// Order of two low keys (also of two records, through `lowkey`).
     pub fn cmp_low(self, a: &[u8], b: &[u8]) -> Ordering {
         match self {
-            Tree::Bno | Tree::Ino | Tree::Fino => a[0..4].cmp(&b[0..4]),
+            Tree::Bno | Tree::Ino | Tree::Fino | Tree::Refc => a[0..4].cmp(&b[0..4]),
             Tree::Cnt => a[4..8].cmp(&b[4..8]).then_with(|| a[0..4].cmp(&b[0..4])),
             Tree::Rmap => a[..20].cmp(&b[..20]),
         }
@@ -183,6 +188,20 @@ pub fn alloc_rec(start: u32, len: u32) -> [u8; 8] {
     let mut r = [0u8; 8];
     r[0..4].copy_from_slice(&start.to_be_bytes());
     r[4..8].copy_from_slice(&len.to_be_bytes());
+    r
+}
+
+/// Start blocks with this bit are staging extents of a copy-on-write (book: refcount record).
+pub const REFC_COW: u32 = 1 << 31;
+/// Highest count this writer gives a block (the field has 32 bits; the book sets no lower limit).
+pub const REFC_MAX: u32 = 1 << 21;
+
+/// One refcount record: start(4) len(4) mappings(4).
+pub fn refc_rec(start: u32, len: u32, refs: u32) -> [u8; 12] {
+    let mut r = [0u8; 12];
+    r[0..4].copy_from_slice(&start.to_be_bytes());
+    r[4..8].copy_from_slice(&len.to_be_bytes());
+    r[8..12].copy_from_slice(&refs.to_be_bytes());
     r
 }
 
@@ -320,7 +339,7 @@ pub fn node_entry_for(t: Tree, b: &[u8]) -> Vec<u8> {
                 key_at(t, b, 0).to_vec()
             }
         }
-        Tree::Ino | Tree::Fino => {
+        Tree::Ino | Tree::Fino | Tree::Refc => {
             if level(b) == 0 {
                 rec_at(t, b, 0)[..4].to_vec()
             } else {

@@ -724,6 +724,11 @@ mod sane_tests {
                 assert!(check_super(&b, 0).is_err(), "field at {o} = {v}");
             }
         }
+        // only a volume that is never written may be without summaries
+        let mut b = sb(2, 2, 2, 0, 100);
+        assert!(check_super(&b, 0).is_err());
+        w32(&mut b, 2180, 0x4000);
+        assert_eq!(check_super(&b, 0), Ok(Fit::Whole));
         // the SIT has an entry for every main segment
         let b = sb(2, 2, 2, 60, 512 * 55 + 1);
         assert!(check_super(&b, 0).is_err());

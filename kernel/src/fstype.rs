@@ -261,19 +261,21 @@ impl fscore::detach::Detached for ServeDetached {
     }
     fn by_last_user(&self) -> bool { !is_remote(&self.0.serve) }
     fn finalize(self: Arc<Self>) {
+        let apart = if is_remote(&self.0.serve) { Apart::new() } else { None };
+        if is_remote(&self.0.serve) && apart.is_none() { fscore::detach::register(self); return crate::fsdetach::retry_reap(); }
         // A file opened just now keeps the mount after all.
         if self.0.ending.load(Ordering::Acquire) == 0 && !self.0.serve.shut_unless(|| crate::syscall::mmap_files_on_port(self.0.port)) {
             fscore::detach::register(self);
             return crate::fsdetach::kick_reap();
         }
-        if !is_remote(&self.0.serve) { return self.finish(); }
         // What is written may wait for the daemon: not in the task that reaps for everybody.
+        let Some(apart) = apart else { return self.finish() };
         self.0.ending();
-        self.finish_apart(false);
+        apart.run(move || { self.finish(); kmod_fs::adapter::reap_deferred(); });
     }
 }
 impl ServeDetached {
-    fn finish_apart(self: Arc<Self>, wait: bool) { unmount_apart(move || { self.finish(); kmod_fs::adapter::reap_deferred(); }, wait); }
+    fn finish_apart(self: Arc<Self>) { unmount_apart(move || { self.finish(); kmod_fs::adapter::reap_deferred(); }); }
     fn finish(self: Arc<Self>) { if !serve_finalize(&self.0, self.1) { self.hand_over(); } }
     /// The caller is being killed while others are still inside the mount: the rest is the reaper's, as after MNT_DETACH.
     /// The device stays fenced and marked until it is through. Allocates nothing of its own.
@@ -330,7 +332,7 @@ pub(crate) fn reap_detached() { fscore::detach::reap(); crate::loopdisk::reap();
 fn serve_dispatch(msg: &ipc::Message, caller: u32, port: u32) -> ipc::Message {
     let r = match fscore::serve::get(port) {
         Some(sv) => sv.handle(&vfs_server::FSCORE_HOST, msg, caller),
-        None => { let mut m = ipc::Message::empty(); m.data[0..8].copy_from_slice(&((-5i64) as u64).to_le_bytes()); m }
+        None => fscore::serve::ended_reply(msg),
     };
     fscore::detach::kick(); // never finalize inline: dispatch may sit under a lock
     r
@@ -444,9 +446,11 @@ impl ServeFast {
     /// pread(2) on a REMOTE file system: `read_file` (its own page cache and readahead) on the open handle.
     fn remote_pread(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64, pid: u32) -> isize {
         let Some(sv) = fscore::serve::get(port) else { return -9 };
-        let Some((ino, dir, fh, ..)) = sv.file_info(file_id) else { return -9 };
+        let Some((ino, dir, fh, _, flags)) = sv.file_info(file_id) else { return -9 };
         if dir { return -21; }
-        match sv.fs.read_file(fscore::Ino(ino), fh, pos, dst, len, &remote_cx(pid)) { Ok(n) => n as isize, Err(e) => e.neg() as isize }
+        let r = if flags & 0o40000 != 0 { sv.fs.read_file_odirect(fscore::Ino(ino), fh, pos, dst, len, &remote_cx(pid)) }
+                else { sv.fs.read_file(fscore::Ino(ino), fh, pos, dst, len, &remote_cx(pid)) };
+        match r { Ok(n) => n as isize, Err(e) => e.neg() as isize }
     }
 
     /// pwrite(2) on a REMOTE file system: set-id bits dropped first, O_APPEND through `append_write`, then `write_file`.
@@ -461,6 +465,7 @@ impl ServeFast {
             if let Err(e) = sv.kill_priv_at_w(ino, &vfs_server::cred_of(pid), &cx, sched::monotonic_ns(), append || flags & 0o2000 != 0, pos) { return e.neg() as isize; }
         }
         let r = if append { sv.append_write(ino, fh, src, len, &cx).map(|x| x.0) }
+                else if flags & 0o40000 != 0 { sv.fs.write_file_odirect(fscore::Ino(ino), fh, pos, src, len, &cx) }
                 else { sv.fs.write_file(fscore::Ino(ino), fh, pos, src, len, &cx) };
         sv.drop_inode(ino);
         match r { Ok(n) => n as isize, Err(e) => e.neg() as isize }
@@ -774,9 +779,34 @@ pub fn serve_port_live(port: u32) -> bool {
     MOUNTS.lock().iter().any(|m| m.port == port) || fscore::detach::has(port)
 }
 
+/// A thread for the rest of a lazy unmount, which may have to wait for a daemon. Taken before the unmount goes past the point
+/// where it can still be tried again later. Dropped without a job it ends.
+pub(crate) struct Apart<F: FnOnce() + Send + 'static>(Arc<(sched::ksync::KCompletion, Mutex<Option<F>>)>);
+impl<F: FnOnce() + Send + 'static> Apart<F> {
+    /// None: no memory, or no room for a thread.
+    pub(crate) fn new() -> Option<Self> {
+        let job = fscore::room::arc((sched::ksync::KCompletion::new(), Mutex::new(None::<F>))).ok()?;
+        let j = job.clone();
+        sched::kthread::spawn("fs-umount", move || {
+            j.0.wait();
+            let rest = j.1.lock().take();
+            if let Some(f) = rest {
+                masked(f);
+                crate::fsdetach::request_reap(); // a loop device that the mount was the last user of
+            }
+        })?;
+        Some(Apart(job))
+    }
+    pub(crate) fn run(self, rest: F) { *self.0.1.lock() = Some(rest); }
+}
+impl<F: FnOnce() + Send + 'static> Drop for Apart<F> {
+    fn drop(&mut self) { self.0.0.complete_all(); }
+}
+
 /// Run the rest of an unmount, which may have to wait for a daemon, in a thread of its own; in this one when there is none.
-/// `wait`: until it is through. A signal that ends the caller ends only its wait: what the mount holds stays taken.
-pub(crate) fn unmount_apart(rest: impl FnOnce() + Send + 'static, wait: bool) {
+/// Waits until it is through. A signal that ends the caller ends only its wait: what the mount holds stays taken.
+/// For umount(2), which waits for nobody but itself; the reaper takes an [`Apart`].
+pub(crate) fn unmount_apart(rest: impl FnOnce() + Send + 'static) {
     use sched::ksync::KCompletion;
     // Whoever takes it runs it.
     let Ok(job) = fscore::room::arc((KCompletion::new(), Mutex::new(None))) else {
@@ -796,7 +826,7 @@ pub(crate) fn unmount_apart(rest: impl FnOnce() + Send + 'static, wait: bool) {
         if let Some(f) = rest { f(); }
         return crate::fsdetach::request_reap();
     }
-    while wait && !job.0.wait_timeout(20_000_000) && !sched::signal::ending_signal_pending() {}
+    while !job.0.wait_timeout(20_000_000) && !sched::signal::ending_signal_pending() {}
 }
 
 /// Does the Serve mount served on `port` have an open file or a mapping?
@@ -825,17 +855,21 @@ fn serve_unmount_inner(mp: &str, port: u32) -> Result<bool, i32> {
     // kernel stays there until its last data is written.
     // (sync(2) looks there and in the list of the detached ones first, then for the unmounts under way.)
     let _mark = fscore::detach::Finalizing::of(m.who());
-    if is_remote(&m.serve) && !vfs_server::unregister_mount_keep_fast(mp, m.port) { return Ok(false); }
+    // No file is opened from here on; one opened since the caller looked keeps the mount.
+    if is_remote(&m.serve) {
+        if !m.serve.shut_unless(|| crate::syscall::mmap_files_on_port(port)) { return Err(-16); }
+        if !vfs_server::unregister_mount_keep_fast(mp, m.port) { return Ok(false); }
+    }
     {
         let mut g = MOUNTS.lock();
         let Some(i) = g.iter().position(|x| Arc::ptr_eq(x, &m)) else { return Ok(false) };
-        // Opened since the caller looked. (A server's mount has left the path tree already.)
+        // The same for the others.
         if !is_remote(&m.serve) && !m.serve.shut_unless(|| crate::syscall::mmap_files_on_port(port)) { return Err(-16); }
         m.ending();
         g.remove(i);
     }
     // Until the daemon has answered DESTROY it writes the device, also when this process is killed.
-    if is_remote(&m.serve) && m.dev.is_some() { later.finish_apart(true); return Ok(true); }
+    if is_remote(&m.serve) && m.dev.is_some() { later.finish_apart(); return Ok(true); }
     fscore::serve::unregister(m.port);
     let synced = sync_before_shutdown(&m.serve);
     if synced {
@@ -868,6 +902,20 @@ pub fn umount_serve(target: &str, e: &vfs::MountEntry, flags: usize) -> Option<i
 }
 /// [`umount_serve`] of the mount served on `port`.
 pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize> {
+    loop {
+        match umount_serve_once(target, port, flags, false) {
+            // MNT_DETACH knows no EBUSY: a file was opened after the look for users. Now it is seen.
+            Some(-16) if flags & 2 != 0 => {}
+            r => return r,
+        }
+    }
+}
+/// MNT_DETACH of a REMOTE mount on a hidden superblock root, whose last mount node went. Nothing is waited for here (this may be a task that
+/// ends): its end waits for the last user, and for the daemon in a thread of its own. The mount started the reaper.
+#[cfg(feature = "mod-fuse-fs")]
+pub(crate) fn detach_remote_port(root: &str, port: u32) { umount_serve_once(root, port, 2, true); }
+/// `later`: the end is never this caller's, and nobody asks again, so there is no failure for want of memory.
+fn umount_serve_once(target: &str, port: u32, flags: usize, later: bool) -> Option<isize> {
     let detach = flags & 2 != 0;
     // The handles unmapped files kept open count as open files. Closing them may wait for a daemon, so not for a lazy umount.
     if !detach { crate::syscall::drain_map_holds(); }
@@ -888,11 +936,12 @@ pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize>
     // Lazy: until the last file or mapping goes, or the daemon has what was written, and with a block device (`fuseblk`) has
     // answered DESTROY. A mount with a medium of its own goes this
     // way in any case: it leaves the path tree first, and a file that was opened before that keeps it.
-    let held = detach && (keeps || used() || remote && (sv.fs.sync_fs(false) == Err(fscore::EAGAIN) || dev.is_some()));
+    let held = detach && (keeps || used() || remote && (sv.fs.sync_fs(false) == Err(fscore::EAGAIN) || dev.is_some()) || later);
     if held || detach && !remote {
-        if !crate::fsdetach::start_reaper() { return Some(-12); }
+        if !crate::fsdetach::start_reaper() && !later { return Some(-12); }
         let m = MOUNTS.lock().iter().find(|m| m.port == port).cloned()?;
-        let d = match fscore::room::arc(ServeDetached(m.clone(), fscore::fast::key_range_of_port(port))) { Ok(d) => d, Err(e) => return Some(e as isize) };
+        let d = ServeDetached(m.clone(), fscore::fast::key_range_of_port(port));
+        let d = if later { Arc::new(d) } else { match fscore::room::arc(d) { Ok(d) => d, Err(e) => return Some(e as isize) } };
         let mark = {
             // Move MOUNTS -> DETACHED under one MOUNTS lock (dev_mounted takes MOUNTS then DETACHED): the device never looks free.
             let mut g = MOUNTS.lock();

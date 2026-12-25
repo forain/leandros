@@ -1,11 +1,13 @@
 //! Phase 17: a rename of a directory with a mount below it, which the daemon answers late. Meanwhile mounts and mount
 //! namespaces are made elsewhere, and when the renaming process is killed the mount still goes with the directory.
 //! So does one that is made while the rename runs, and one above which a rename is answered long after a signal.
+//! A FUSE file system is also mounted in a mount namespace of its own (Linux allows it): shown there only, gone with the mount or the namespace.
 use super::*;
 use super::phase8::wait_ms;
 
 const M10: &[u8] = b"/tmp/fusemnt10\0";
 const GO: &[u8] = b"/tmp/fuse10.go\0";
+const NEW: &[u8] = b"/tmp/fuse10.new\0";
 const SRC: &[u8] = b"/tmp/fuse10.src\0";
 const ELSE: &[u8] = b"/tmp/fuse10.else\0";
 #[cfg(target_arch = "x86_64")] const SYS_UNSHARE10: usize = 272;
@@ -24,12 +26,14 @@ unsafe fn go() {
 unsafe fn there(p: &[u8]) -> bool { stat_mode_size(p).is_some() }
 
 /// Its root holds a directory (node 2) with the name "d", or "e" after a rename; "m" (3) is in it. A RENAME is answered when
-/// the file `GO` is there: with the next request that comes.
+/// the file `GO` is there: with the next request that comes. With the file `NEW` there meanwhile, it has renamed already, and
+/// another directory (4, with "m" = 5) has the old name.
 unsafe fn daemon10(fd: i32) -> ! {
     static mut REQ: [u8; 70000] = [0; 70000];
     static mut OUT: [u8; 256] = [0; 256];
     let at = |b: &mut [u8], n: u64| { p64(b, 0, n); p32(b, 60, 0o040755); p32(b, 64, 2); p32(b, 80, 4096); };
     let (mut name, mut held) = (b'd', None::<(u64, u8)>);
+    let mut twin = 0u8;
     loop {
         let n = read(fd, (&raw mut REQ).cast::<u8>(), 70000);
         if n < 40 { exit(0); }
@@ -49,13 +53,15 @@ unsafe fn daemon10(fd: i32) -> ! {
             for x in out.iter_mut() { *x = 0; }
             held = None;
         }
+        if let (Some((_, to)), true) = (held, twin == 0 && there(NEW)) { if to != 0 { (twin, name) = (name, to); } }
         let (mut err, mut blen) = (0i32, 0usize);
         match op {
             26 => { p32(&mut out[16..], 0, 7); p32(&mut out[16..], 4, 31); p32(&mut out[16..], 8, 65536); p32(&mut out[16..], 20, 65536); blen = 64; }
             2 | 12 | 36 | 42 | 45 => continue,
             1 => {
                 let s = &rq[40..];
-                let to = if node == 1 && s == &[name, 0][..] { 2 } else if node == 2 && s == &b"m\0"[..] { 3 } else { 0 };
+                let to = if node == 1 && s == &[name, 0][..] { 2 } else if node == 2 && s == &b"m\0"[..] { 3 }
+                    else if twin != 0 && node == 1 && s == &[twin, 0][..] { 4 } else if node == 4 && s == &b"m\0"[..] { 5 } else { 0 };
                 if to != 0 { p64(&mut out[16..], 0, to); at(&mut out[56..], to); blen = 128; } else { err = -2; }
             }
             3 => { at(&mut out[32..], node); blen = 104; }
@@ -131,15 +137,70 @@ unsafe fn inside(m: i32) -> i32 {
     go();
     verdict(b"rename10_signal", wait_ms(mv, 5000) == 0);
     verdict(b"rename10_signal_mount_went_along", there(b"/tmp/fusemnt10/d/m/t\0") && !there(b"/tmp/fusemnt10/e/m\0"));
+
+    // Another directory has the old name before the rename is answered: what is mounted in that one stays there.
+    unlink(GO.as_ptr());
+    let bare = umount2(b"/tmp/fusemnt10/d/m\0".as_ptr(), 0) == 0;
+    let mv = child(|| if rename(b"/tmp/fusemnt10/d\0".as_ptr(), b"/tmp/fusemnt10/e\0".as_ptr()) == 0 { 0 } else { 1 });
+    let held = wait_ms(mv, 500) == -1;
+    let f = open(NEW.as_ptr(), O_RDWR | O_CREAT, 0o644);
+    if f >= 0 { close(f); }
+    let p = child(|| if bind(SRC, b"/tmp/fusemnt10/d/m\0") { 0 } else { 1 });
+    // (It may wait for the rename.)
+    let early = wait_ms(p, 1000);
+    go();
+    let renamed = wait_ms(mv, 5000);
+    let bound = if early == -1 { wait_ms(p, 5000) } else { early };
+    if bound == -1 { syscall2(SYS_KILL, p as usize, 9); }
+    say(b"  rename="); num(renamed as i64); say(b" bind="); num(bound as i64); say(b"\n");
+    verdict(b"rename10_mount_in_new_directory", bare && held && f >= 0 && renamed == 0 && bound == 0);
+    verdict(b"rename10_mount_stayed", there(b"/tmp/fusemnt10/d/m/t\0") && there(b"/tmp/fusemnt10/e/m\0") && !there(b"/tmp/fusemnt10/e/m/t\0"));
     if FAILS != 0 { 1 } else { 0 }
 }
 
+const MN: &[u8] = b"/tmp/fusemnt10n\0";
+unsafe fn listed(w: &[u8]) -> bool {
+    let mut b = [0u8; 16384];
+    let n = slurp(b"/proc/self/mounts\0", &mut b).max(0) as usize;
+    b[..n].windows(w.len()).any(|x| x == w)
+}
+/// In a namespace of its own: mount a daemon at `MN`, see it listed and reachable. `leave`: end without umount(2).
+unsafe fn in_namespace(leave: bool) -> i32 {
+    if syscall1(SYS_UNSHARE10, NEWNS) != 0 { say(b"  unshare errno="); num(get_errno() as i64); say(b"\n"); return 1; }
+    let dev = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
+    let dp = fork();
+    if dp == 0 { daemon10(dev); }
+    let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
+    opts[3] = b'0' + (dev / 100 % 10) as u8; opts[4] = b'0' + (dev / 10 % 10) as u8; opts[5] = b'0' + (dev % 10) as u8;
+    let m = mount(b"ns10\0".as_ptr(), MN.as_ptr(), b"fuse.ns10\0".as_ptr(), 0, opts.as_ptr());
+    let e = get_errno();
+    close(dev);
+    let mut ok = m == 0;
+    if !ok { say(b"  mount errno="); num(e as i64); say(b"\n"); }
+    ok = ok && listed(b" /tmp/fusemnt10n fuse.ns10 rw,") && there(b"/tmp/fusemnt10n/d/m\0");
+    if ok && !leave { ok = umount2(MN.as_ptr(), 0) == 0 && !listed(b" /tmp/fusemnt10n "); }
+    kill_child(dp);
+    if ok { 0 } else { 1 }
+}
+unsafe fn mount_in_namespace() {
+    mkdir(MN.as_ptr(), 0o755);
+    for (leave, name) in [(false, &b"fuse10_mount_in_namespace\0"[..]), (true, b"fuse10_namespace_ends_mount\0")] {
+        let p = child(|| in_namespace(leave));
+        let r = wait_ms(p, 20_000);
+        if r == -1 { syscall2(SYS_KILL, p as usize, 9); }
+        // Nothing of it is in this namespace.
+        verdict(&name[..name.len() - 1], r == 0 && !listed(b" /tmp/fusemnt10n "));
+    }
+}
+
 pub unsafe fn phase17() {
+    mount_in_namespace();
     unlink(GO.as_ptr());
+    unlink(NEW.as_ptr());
     for d in [M10, SRC, ELSE] { mkdir(d.as_ptr(), 0o755); }
     let f = open(b"/tmp/fuse10.src/t\0".as_ptr(), O_RDWR | O_CREAT, 0o644);
     if f >= 0 { close(f); }
-    // The daemon's mount is made in the initial namespace, the only one that FUSE can be mounted in; the other one has a copy.
+    // The daemon's mount is made in the initial namespace; the other one has a copy.
     let dev = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
     let dp = fork();
     if dp == 0 { daemon10(dev); }
@@ -154,4 +215,5 @@ pub unsafe fn phase17() {
     umount2(M10.as_ptr(), 2); // MNT_DETACH
     kill_child(dp);
     unlink(GO.as_ptr());
+    unlink(NEW.as_ptr());
 }

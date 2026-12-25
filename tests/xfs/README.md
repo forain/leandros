@@ -471,8 +471,8 @@ fork are written too.
 
 ## Attribute writer (lane xfsattr1, `lib/xfs-log/src/attr.rs`)
 
-`attr_set` (any/create/replace), `attr_remove`, `attr_load`/`attr_list`/`attr_get` on the plain path (no ATTRI/ATTRD, no parent
-pointers: the feature is refused, lane xfsattr2). Forms: short form in the inode's attribute fork, one leaf block (attribute
+`attr_set` (any/create/replace), `attr_remove`, `attr_load`/`attr_list`/`attr_get` on the plain path (no ATTRI/ATTRD). Parent
+pointers belong to the name operations (`xfsparent-test.sh` below). Forms: short form in the inode's attribute fork, one leaf block (attribute
 fork in extents format, leaf at file block 0, entries by hash, names packed from the block end, one free region) and remote
 values (XARM blocks, 56 byte header, first-fit file blocks after the leaf), with short form <-> leaf conversion both ways and
 the fork offset (`di_forkoff`) moved to fit: the attribute fork is as small as its content but at least 40 bytes (a two-record
@@ -480,13 +480,18 @@ btree root: Linux converts a fork that outgrows its extent list in place and rel
 bytes; a btree format data fork never moves its offset (root pointers are spaced for the capacity), device/uuid inodes have the
 fixed offsets Linux demands (1 / 2). Removing the last attribute removes the fork (a fixed-offset inode keeps an empty one).
 A leaf that outgrows one block goes over to the node form (`attrnode.rs`, the tree is `da.rs`; images with 4 KiB blocks), which keeps
-values outside the leaves from 512 bytes on and has at most 512 blocks. A btree format attribute fork and attribute forks with
-incomplete / parent entries (short form, leaf) are refused before anything is changed. One transaction per call; new blocks are allocated first (a failure there is
+values outside the leaves from 512 bytes on and has at most 512 blocks. Attribute forks with incomplete entries (short form,
+leaf) are refused before anything is changed. One transaction per call; new blocks are allocated first (a failure there is
 undone before anything else changes), then frees + cancel items, the inode (core + short form bytes or extent list logged as
 ILOG_ADATA / ILOG_AEXT; our replay already restored both), the leaf and value block images. Format facts that cost a Linux
 refusal until found: a remote leaf entry takes round4(11 + namelen) bytes (not 9 + namelen); the logged image of a remote
 value block must carry LSN -1 in its header (Linux's write verifier refuses 0 at recovery).
 
+- `xfsparent-test.sh [--linux]` (`lib/xfs-log/tests/parents.rs`): volumes with parent pointers. Off unless `XLog::parent`
+  (`xfs.rw_parent=1`). Every name operation writes, moves or removes the pointer (an attribute in the PARENT namespace: the name,
+  and as value the directory's inode number and generation) in its own transaction; names and pointers are compared after each
+  step and after crashes. `--linux` also makes volumes that Linux left with an unfinished pointer change (ATTRI) in the log, and
+  lets Linux recover ours.
 - `attrimg.sh OUT [xf|xg|xi]`: base image (1 KiB blocks / 4 KiB / 4 KiB with 2 KiB inodes, no parent pointers) with Linux-made
   attributes in all forms: short form in three namespaces, a leaf, remote values, a node-form tree (left alone with blocks below 4 KiB), files
   with extents and with a btree format data fork, directories, a symlink, a fifo, a fork Linux removed again.

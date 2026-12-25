@@ -270,6 +270,13 @@ struct Part {
     dev: String,
 }
 
+/// Refuse a Windows volume, before anything else is read from the partition that starts at byte `at` of `disk`.
+fn not_windows<F: Read + Seek>(disk: &mut F, at: u64, dev: &str) -> Result<(), String> {
+    let mut b = [0u8; 512];
+    disk.seek(SeekFrom::Start(at)).and_then(|_| disk.read_exact(&mut b)).map_err(|e| format!("{}: {}", dev, e))?;
+    crate::windows::refuse_to_change(dev, &b)
+}
+
 fn open_part(dev: &str) -> Result<Part, String> {
     let (disk_path, n) = split_part(dev).ok_or_else(|| format!("{}: not a partition node", dev))?;
     let mut disk = OpenOptions::new().read(true).write(true).open(&disk_path).map_err(|e| format!("{}: {}", disk_path, e))?;
@@ -278,6 +285,7 @@ fn open_part(dev: &str) -> Result<Part, String> {
     let g = Gpt::read(&mut disk, ss, total)?;
     let e = g.entry(n - 1).ok_or_else(|| format!("{} is not in the GPT", dev))?;
     let (first, len) = (e.first * ss / 512, (e.last - e.first + 1) * ss / 512);
+    not_windows(&mut disk, e.first * ss, dev)?;
     Ok(Part { disk, g, n, first, len, ss, dev: dev.to_string() })
 }
 
@@ -1372,6 +1380,8 @@ pub fn session_b(g: &Gpt, target: &str, root: Option<&str>) -> Result<SessB, Str
     if mounted(&dev) {
         return Err(format!("{} is mounted", dev));
     }
+    // This session cuts the partition's entry in the table.
+    not_windows(&mut File::open(&dev).map_err(|e| format!("{}: {}", dev, e))?, 0, &dev)?;
     let sb = read_sb_path(&dev)?;
     if sb.incompat & sbguard::GUARD != 0 {
         return Err("the Linux filesystem still carries the LeandrOS shrink guard: the shrink did not finish; run `shrink --recover --yes`".into());
@@ -1414,6 +1424,17 @@ pub fn finish_b(dir: &str) {
 #[cfg(test)]
 mod sessb_tests {
     use super::*;
+    #[test]
+    fn a_windows_volume_is_refused_although_it_looks_like_ext4() {
+        // An old superblock can be left behind the first sector.
+        let mut d = vec![0u8; 8192];
+        d[4096 + 1024 + 0x38..4096 + 1024 + 0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+        let mut c = std::io::Cursor::new(d);
+        assert!(not_windows(&mut c, 4096, "/dev/sda3").is_ok());
+        c.get_mut()[4096 + 3..4096 + 11].copy_from_slice(b"NTFS    ");
+        assert!(not_windows(&mut c, 4096, "/dev/sda3").unwrap_err().contains("Windows volume"));
+        assert!(not_windows(&mut c, 8000, "/dev/sda3").is_err());
+    }
     #[test]
     fn last_is_aligned_and_covers_fs() {
         // 2048 start, fs of exactly 10 GiB: ends at 2048 + 20971520 - 1, boundary already aligned.

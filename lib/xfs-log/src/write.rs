@@ -419,6 +419,10 @@ pub struct XLog<D: LogDev> {
     pub wr_break: u32,
     /// Tests: deliberately broken variants of the attribute writer (`ATTR_BREAK_*` bits), see `attr.rs`.
     pub attr_brk: u32,
+    /// Write volumes with parent pointers (`attr.rs`). Off: every change of a name or an attribute is refused there.
+    pub parent: bool,
+    /// The recovery finishes what Linux began: a bigger attribute fork than this writer makes itself is no reason to refuse.
+    pub(crate) finishing: bool,
     /// An unlinked inode that a failed creation could not free again: whoever called takes it from here and frees it later.
     pub unfreed: Option<u64>,
 }
@@ -560,6 +564,27 @@ pub fn disk_core_to_log(src: &[u8], dst: &mut [u8]) {
     dst[160..176].copy_from_slice(&src[160..176]);
 }
 
+/// The btree root of an inode fork `fk` as an inode item carries it: an in-core block (long-format header with null sibling and
+/// block fields, then keys and pointers packed for the record count). None: the fork does not hold what it says.
+fn bmbt_root_to_log(fk: &[u8], ino: u64, uuid: &[u8; 16]) -> Result<Option<Vec<u8>>> {
+    if fk.len() < 4 {
+        return Ok(None);
+    }
+    let (nr, maxr) = (be16(fk, 2) as usize, (fk.len() - 4) / 16);
+    if nr > maxr {
+        return Ok(None);
+    }
+    let mut fb = try_zeroed(72 + nr * 16)?;
+    fb[0..4].copy_from_slice(&xfs_core::btree::MAGIC_BMBT.to_be_bytes());
+    fb[4..8].copy_from_slice(&fk[..4]);
+    fb[8..32].fill(0xff);
+    fb[40..56].copy_from_slice(uuid);
+    fb[56..64].copy_from_slice(&ino.to_be_bytes());
+    fb[72..72 + nr * 8].copy_from_slice(&fk[4..4 + nr * 8]);
+    fb[72 + nr * 8..].copy_from_slice(&fk[4 + maxr * 8..4 + maxr * 8 + nr * 8]);
+    Ok(Some(fb))
+}
+
 impl<D: LogDev> XLog<D> {
     /// Open the log of a filesystem whose log is clean (unmounted or empty). A dirty log must be
     /// replayed to the device first (recovery is the mount path's job, not this crate's).
@@ -644,6 +669,8 @@ impl<D: LogDev> XLog<D> {
             dir_break: 0,
             wr_break: 0,
             attr_brk: 0,
+            parent: false,
+            finishing: false,
             unfreed: None,
         })
     }
@@ -1572,28 +1599,10 @@ impl<D: LogDev> XLog<D> {
         let mut dreg: Option<Vec<u8>> = None;
         let mut devno: Option<u32> = None;
         if fork && ip[5] == 3 {
-            // btree format: the root is logged as an in-core block (long-format header with null
-            // sibling/block fields, then the keys and pointers packed for the record count)
             let forkoff = ip[82] as usize;
             let dsize = if forkoff != 0 { forkoff * 8 } else { ip.len() - DINODE_CORE_SIZE };
             let fk = ip.get(DINODE_CORE_SIZE..DINODE_CORE_SIZE + dsize).ok_or(bad.clone())?;
-            if dsize < 4 {
-                return Err(bad);
-            }
-            let (lvl, nr) = (be16(fk, 0), be16(fk, 2) as usize);
-            let maxr = (dsize - 4) / 16;
-            if nr > maxr {
-                return Err(bad);
-            }
-            let mut fb = try_zeroed(72 + nr * 16)?;
-            fb[0..4].copy_from_slice(&xfs_core::btree::MAGIC_BMBT.to_be_bytes());
-            fb[4..6].copy_from_slice(&lvl.to_be_bytes());
-            fb[6..8].copy_from_slice(&(nr as u16).to_be_bytes());
-            fb[8..32].fill(0xff);
-            fb[40..56].copy_from_slice(&self.sb.block_uuid());
-            fb[56..64].copy_from_slice(&ino.to_be_bytes());
-            fb[72..72 + nr * 8].copy_from_slice(&fk[4..4 + nr * 8]);
-            fb[72 + nr * 8..].copy_from_slice(&fk[4 + maxr * 8..4 + maxr * 8 + nr * 8]);
+            let fb = bmbt_root_to_log(fk, ino, &self.sb.block_uuid())?.ok_or(bad.clone())?;
             fields |= ILOG_DBROOT;
             dreg = Some(fb);
         } else if fork && ip[5] == 1 {
@@ -1631,6 +1640,10 @@ impl<D: LogDev> XLog<D> {
                 2 if an > 0 && an * 16 <= acap => {
                     areg = Some(try_bytes(ip.get(a0..a0 + 16 * an).ok_or(bad.clone())?)?);
                     fields |= ILOG_AEXT;
+                }
+                3 => {
+                    areg = Some(bmbt_root_to_log(&ip[a0..], ino, &self.sb.block_uuid())?.ok_or(bad)?);
+                    fields |= ILOG_ABROOT;
                 }
                 _ => {}
             }
@@ -2021,10 +2034,10 @@ impl<D: LogDev> XLog<D> {
                 let t = [Tree::Bno, Tree::Cnt, Tree::Rmap].into_iter().find(|t| t.magic() == m);
                 let t = match t {
                     Some(t) => t,
-                    None if m == Tree::Ino.magic() || m == Tree::Fino.magic() => {
+                    None if m == Tree::Ino.magic() || m == Tree::Fino.magic() || m == Tree::Refc.magic() => {
                         let bs = self.sb.blocksize as usize;
                         let (lvl, n) = (be16(d, H_LEVEL) as usize, be16(d, H_NUMRECS) as usize);
-                        let t = if m == Tree::Ino.magic() { Tree::Ino } else { Tree::Fino };
+                        let t = [Tree::Ino, Tree::Fino].into_iter().find(|t| t.magic() == m).unwrap_or(Tree::Refc);
                         let max = if lvl == 0 { t.max_leaf(bs) } else { t.max_node(bs) };
                         return lvl < 12 && n <= max && d.len() == bs && be64(d, H_BLKNO) == daddr && self.crc_ok(data);
                     }

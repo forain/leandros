@@ -205,11 +205,13 @@ fn cmp(p: &str, r: &str, verbose: bool, lenient: bool) -> i32 {
         return 4;
     }
     let (mut bad, mut ok, mut exempt, mut omit) = (0, 0, 0, 0);
+    // sectors per block: the block of a sector starts at a multiple of it (not always 8: 1 KiB blocks have 2)
+    let bpb = sb.blocksize as u64 / 512;
     let sb_sector = |sec: u64| (0..sb.agcount).any(|ag| sb.agb_daddr(ag, 0) == sec);
     let class = |sec: u64| -> bool {
         // Block-start magic of the sector's block in Linux's result (best effort).
         let mut blk = [0u8; 8];
-        let _ = rf.read(sec & !7, &mut blk);
+        let _ = rf.read(sec - sec % bpb, &mut blk);
         let m = u32::from_be_bytes([blk[0], blk[1], blk[2], blk[3]]);
         // the AGF, AGI and AGFL sectors sit behind the superblock sector of each AG, whatever block
         // magic the block starts with
@@ -234,8 +236,8 @@ fn cmp(p: &str, r: &str, verbose: bool, lenient: bool) -> i32 {
             if verbose || bad <= 3 {
                 let mut hdr = [0u8; 4096];
                 // report sector, magic of the block start (best effort) and first differing offsets
-                let _ = rf.read(*sec & !7, &mut hdr);
-                println!("DIFF sector {sec:#x} (block {:#x}) magic {:02x?} ndiff {} first {:?}", sec / 8, &hdr[..4], diffs.len(), &diffs[..diffs.len().min(12)]);
+                let _ = rf.read(*sec - *sec % bpb, &mut hdr);
+                println!("DIFF sector {sec:#x} (block {:#x}) magic {:02x?} ndiff {} first {:?}", sec / bpb, &hdr[..4], diffs.len(), &diffs[..diffs.len().min(12)]);
                 if verbose {
                     for i in diffs.iter().take(6) {
                         println!("    +{i}: ours {:02x} theirs {:02x}", ours[*i], theirs[*i]);
@@ -275,7 +277,7 @@ fn cmp(p: &str, r: &str, verbose: bool, lenient: bool) -> i32 {
                     omit += 1;
                     bad += 1;
                     if verbose || omit <= 3 {
-                        println!("OMIT sector {sec:#x} (block {:#x}) magic {:02x?} changed by Linux, not replayed by us", sec / 8, &b[i * 512..i * 512 + 4]);
+                        println!("OMIT sector {sec:#x} (block {:#x}) magic {:02x?} changed by Linux, not replayed by us", sec / bpb, &b[i * 512..i * 512 + 4]);
                     }
                 }
             }

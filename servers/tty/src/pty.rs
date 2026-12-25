@@ -1183,7 +1183,7 @@ pub fn poll_state(pair: PairId, is_master: bool, gen: u32) -> (u32, u64) {
             mask |= POLLIN;
         }
         if p.slave_refs == 0 && p.slave_ever_opened {
-            mask |= POLLIN | POLLHUP;
+            mask |= POLLHUP; // Linux: the hangup alone (a read still fails with EIO)
         }
         if p.to_slave.space() > 0 {
             mask |= POLLOUT;
@@ -1193,7 +1193,8 @@ pub fn poll_state(pair: PairId, is_master: bool, gen: u32) -> (u32, u64) {
             mask |= POLLIN;
         }
         if p.hungup || p.master_refs == 0 {
-            mask |= POLLIN | POLLHUP;
+            // Linux hangs the slave up: hung_up_tty_poll, and a read is EOF.
+            mask |= POLLIN | POLLOUT | POLLERR | POLLHUP;
         }
         if p.to_master.space() > 1 {
             mask |= POLLOUT;

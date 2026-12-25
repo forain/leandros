@@ -72,7 +72,7 @@ claim group (not used yet).
 
 Invariant: module code is reachable from the kernel only (a) through a gated entry (`get_tree`, under the
 Upper gate of the module generation) or (b) through the ops of a superblock that is counted in the
-type's `live` count. `rmmod` refuses (EBUSY, "filesystem in use") while `live > 0` or the registry holds a
+type's `live` count. `rmmod` refuses (EAGAIN, "filesystem in use") while `live > 0` or the registry holds a
 pin on the type.
 
 - `ModType::get_tree` raises `live` before the gated call and the count is released by the `Pin` that the
@@ -122,7 +122,7 @@ later open reloads the module. `modules/fuse` declares `devnode fuse 10 229 0666
 ## Test
 
 `host:fsabitest.py` (suite key `fsabi`): private `CONFIG_MODULES=y` variant with `KMOD_EXTRA=hellofs`;
-load, `/proc/filesystems`, mount, read/list/readlink, EROFS on a read-write mount, EBUSY while mounted,
+load, `/proc/filesystems`, mount, read/list/readlink, EROFS on a read-write mount, EAGAIN while mounted,
 device sector read through `kapi_blk_raw_read`, unload, reload x3. Host: `cargo test -p kmod-fs --target
 x86_64-unknown-linux-gnu` (adapter over shim over `RamFs`).
 
@@ -130,7 +130,7 @@ x86_64-unknown-linux-gnu` (adapter over shim over `RamFs`).
 
 `CONFIG_XFS_FS` is a tristate (default `y` in every defconfig). `=m` needs `CONFIG_MODULES=y`; `to-cargo.py` leaves the
 kernel feature `drv-xfs-fs` out (so no xfs code is linked), sets `mod-xfs-fs` and puts `xfs` on the module list
-(`modules/xfs`, slots 448-455, alias `fs xfs xfs`). `mount -t xfs` then autoloads `xfs.ko`; `rmmod xfs` is EBUSY while a volume is mounted.
+(`modules/xfs`, slots 448-455, alias `fs xfs xfs`). `mount -t xfs` then autoloads `xfs.ko`; `rmmod xfs` is EAGAIN while a volume is mounted.
 
 - One source, two builds. `servers/xfs` (the server crate) has features `kernel` (default: `kenv.rs` calls `drivers::blkdev`,
   `mm`) and `module` (`kenv.rs` calls `kapi_blk_raw_read`, `kapi_free_bytes` and the module log). `kenv.rs` is still the
@@ -141,9 +141,9 @@ kernel feature `drv-xfs-fs` out (so no xfs code is linked), sets `mod-xfs-fs` an
   write fence for `RDONLY_ONLY` types), so no mutation slot and no block-device claim (`kapi_bdev_claim`, `RegKind::BDEV`)
   was needed and none was added; the first read-write module (f2fs) adds them as appended slots.
 - Differences from `=y`: the legacy `fscore.fs=` path does not exist (the `xfs.mountro=`, `xfs.dirty=` and `xfs.cache_mb=` knobs are read from the kernel command line at `get_tree`, as for `=y`).
-- Unmount semantics are the kernel's, not the module's (`fstype::umount_serve`): a plain host-namespace `umount(2)` of a busy Serve mount (open file, mapping, a task's cwd inside) is EBUSY; MNT_DETACH removes the mount from the path tree and `/proc/mounts` at once and keeps the server, block fence and the type (module) pin until the last open file closes, then tears it down (`reap_detached`); so rmmod is EBUSY until then.
+- Unmount semantics are the kernel's, not the module's (`fstype::umount_serve`): a plain host-namespace `umount(2)` of a busy Serve mount (open file, mapping, a task's cwd inside) is EBUSY; MNT_DETACH removes the mount from the path tree and `/proc/mounts` at once and keeps the server, block fence and the type (module) pin until the last open file closes, then tears it down (`reap_detached`); so rmmod is EAGAIN until then.
   Known gap (differs from Linux): a task whose only reference is its cwd does not keep a lazily detached mount alive; the mount is torn down once the last open file or mapping is gone, and that cwd then sees errors. Plain umount still returns EBUSY for a cwd inside (host namespace tasks only; other mount namespaces are not compared).
-- Test: suite `fsmod` (`host:fsmodtest.py`): private `XFS_FS=m` variant; autoload, rw refused, rmmod EBUSY while mounted and
+- Test: suite `fsmod` (`host:fsmodtest.py`): private `XFS_FS=m` variant; autoload, rw refused, rmmod EAGAIN while mounted and
   with an fd / mapping held, unmount under the holders and touch before and after rmmod, reload x3 with tree hash, 200x
   mount/umount memory check, 50x load/rmmod memory check, 200x mount/umount against a concurrent rmmod loop (twice), blacklist,
   then `xfsrotest.py` and `xfsrecov.py` on the same variant tree.
@@ -184,7 +184,7 @@ marshals every slot through a hand-built table and checks that a v2-sized table 
 | `kapi_poll_wake`, `kapi_poll_prepare_until(deadline)`, `kapi_poll_commit`, `kapi_poll_cancel`, `kapi_has_signal` | `wake_poll` and the `block_on_poll_*` triple; time comes from `kapi_monotonic_ns`. `kapi_has_signal`: 1 a signal is there, 3 the process is ending, 7 the thread is inside `exit()` and may wait for its closes (`sched.killunwind=1`), 15 the same after a fatal signal |
 | `kapi_cred_of(pid, out, size)` | `vfs_server::cred_of` as is (`xattr::Cred`; -22 when `size` differs from the caller's build) |
 | `kapi_serve_{bump_ns_gen,inval_entry,inval_inode,drop_inode,seed,iview,append_write,kill_priv_at}(sb, ..)` | the `fscore::serve::Serve` of the mount whose superblock handle is `sb`; -19 when there is none (not mounted yet / unmounted) |
-| `kapi_chrdev_register(owner, major, minor, name, ops, ctx)` / `kapi_chrdev_unregister` | `/dev/<name>` served by `KChrOps` (`open read write poll close` on kernel `open_id`s); `RegKind::CHRDEV`; rmmod EBUSY ("device in use") while any open file description is live; unregister -16 |
+| `kapi_chrdev_register(owner, major, minor, name, ops, ctx)` / `kapi_chrdev_unregister` | `/dev/<name>` served by `KChrOps` (`open read write poll close` on kernel `open_id`s); `RegKind::CHRDEV`; rmmod EAGAIN ("device in use") while any open file description is live; unregister -16 |
 | `kapi_fd_chrdev(fd, handle, out)` | descriptor `fd` of the calling task -> `KChrFd { open_id, ctx }` if it is an open file description of that device (-9 not a device fd, -22 foreign device): what `mount(fd=N)` needs |
 
 **Serve binding.** `fstype::serve_mount_pinned` calls `Fs::bind_serve(Weak<dyn Any>)` after `Serve::new`; `ModFs` records
@@ -196,7 +196,7 @@ marshals every slot through a hand-built table and checks that a v2-sized table 
 
 **Test.** `hellofs` registers `/dev/hellochr` (10:232) and exercises the whole set: writing `selftest` runs kstore fill/pin/update/
 dirty/writeback/invalidate/drop, `copy_raw`, `cred_of`, a poll-wait with deadline, and (when mounted) every Serve callback; the result is read back
-from the device. `mount -o ro,fd=3` goes through `kapi_fd_chrdev`; `rmmod` while `/dev/hellochr` is open and nothing is mounted is EBUSY. Suite `fsabi`.
+from the device. `mount -o ro,fd=3` goes through `kapi_fd_chrdev`; `rmmod` while `/dev/hellochr` is open and nothing is mounted is EAGAIN. Suite `fsabi`.
 `mount(8)` now passes other `-o` words to mount(2) as the data string.
 
 ## FUSE as a module (lane fusemod6b)
@@ -209,7 +209,7 @@ no `fscore=0`). `kenv.rs` is the only file that names a kernel crate or a kapi; 
 
 * **/dev/fuse**: `kapi_chrdev_register(10, 229)`; the module's `KChrOps` call `dev_open/read/write/poll/close` of `servers/fuse/src/lib.rs`, the same
   functions the kernel build's ipc handler calls. Opening an `mknod`ed 10:229 node autoloads the module (the node must exist before the first
-  load; the built-in server creates it itself). rmmod is EBUSY while any open file description of the device lives.
+  load; the built-in server creates it itself). rmmod is EAGAIN while any open file description of the device lives.
 * **mount**: `mount_module` (no block device); `fd=N` -> `kapi_fd_chrdev` -> the connection; `FuseFs` is the `Fs` the shim wraps. The type pin
   keeps the module while mounted. `umount` is EBUSY with open files (like the built-in), the kernel calls `Fs::shutdown` which FORGETs every node
   and sends DESTROY (bounded 300 ms) before the connection is released. It first writes back what is dirty and waits for the daemon; `umount -f` calls the optional slot `umount_begin` before that, which aborts the connection. Mount flags `nosuid`/`noexec` now apply to every module mount.
@@ -223,9 +223,11 @@ no `fscore=0`). `kenv.rs` is the only file that names a kernel crate or a kapi; 
 * **Kernel side for REMOTE types**: a mount whose `FsFeatures::REMOTE` is set gets the non-mappable `ServeFast` (`can_map() == false`: a fault cannot
   wait for a daemon) whose `pread`/`pwrite` go to `read_file`/`write_file` with the caller's credentials (set-id kill, O_APPEND through
   `append_write`), exactly what the built-in `FuseFast` did; other writable module types fall back to the message path.
+* **Mount namespaces**: `mount_fuse_ns` puts the module's mount on a hidden superblock root, as the built-in server's. When its last mount node goes it
+  is detached (`detach_remote_port`): open files keep it and the module, and DESTROY is waited for in a thread of its own.
 * **FUSE_FALLOCATE** needs a handle but the `fallocate` slot has none: the module uses a writable open handle of the inode.
 * **Suite** `fusemod` (`fusemodtest.py`, private `FUSE_FS=m` kernel, `configs/fusemod.config`): `/bin/fusemini` (a 150-line real daemon,
-  `userland/fusemini`), whole `/bin/fusetest` (88 checks), autoload by char node and by `mount -t fuse`, EBUSY (open fd, mounted, open file at
+  `userland/fusemini`), whole `/bin/fusetest` (88 checks), autoload by char node and by `mount -t fuse`, EAGAIN (open fd, mounted, open file at
   umount), reload x3, 100x mount/umount against a background rmmod loop (memory <= control + 4 MiB, no fd leak), `modules.blacklist=fuse`.
   Farm: `fleet run --kcfg fusemod` with the suites `fusemod` and `fuse`.
 * `fusetest` and `fusemini` `mknod` the 10:229 node when it is missing (`EEXIST` under `=y`).
@@ -258,9 +260,9 @@ adapter, and pins the layer ports. For `=m` it then **stages** the resolved laye
   (`fscore::stack::RunAs`). An older module does not see them and leaves only its calls without a `Cx` with the caller's credential.
 * `kapi_serve_pc_inval(sb, ino, off, len)`: the overlay's own page-cache invalidation (`OvlFs::set_inval_sb`, armed in `bind_kernel_serve`).
 
-`umount_overlay` and the `OVL_MOUNTS` port pins stay in the kernel; `rmmod overlay` is EBUSY while any overlay is mounted (the module's
+`umount_overlay` and the `OVL_MOUNTS` port pins stay in the kernel; `rmmod overlay` is EAGAIN while any overlay is mounted (the module's
 superblock count, like xfs/fuse). Suite `ovlmod` (`ovlmodtest.py`, private `OVERLAY_FS=m` kernel): no overlay at boot, autoload on mount,
-copy-up/create/whiteout through the module, EBUSY while mounted, whole `/bin/ovltest`, reload x3, 100x mount/umount against an rmmod loop,
+copy-up/create/whiteout through the module, EAGAIN while mounted, whole `/bin/ovltest`, reload x3, 100x mount/umount against an rmmod loop,
 `modules.blacklist=overlay`. Farm: `fleet run --kcfg ovlmod` with the suites `ovlmod` and `ovl`.
 
 **mmap redirects to the real layer; rmmod with live redirected mappings works (lane ovlmmap3, ABI v5).** `KFsOps` gained the slot
@@ -273,7 +275,7 @@ The module's `OvlFs::map_target` picks the top layer file, its `real` closure as
 overlay's own cached pages are dropped at Serve level (the module adapter has no `invalidate` slot). The mapping is registered under the REAL
 `(port, sb, ino)` and pinned on the real fs, so it holds no reference to the overlay module: `umount` of the overlay and `rmmod overlay` succeed
 while a redirected mapping lives (ovlmodtest `maphold`). Residual, as `=y`: after the overlay umount the layer ports are unpinned, so a later umount
-of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers) keep the overlay key and hold the overlay `Serve`, so rmmod stays EBUSY for them.
+of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers) keep the overlay key and hold the overlay `Serve`, so rmmod stays EAGAIN for them.
 
 **Mapping fault read (lane fusemmap2, same ABI v5).** `read_fault(sb, ino, fh, off, dst, len, cx)` is appended after `map_target` and is `FileOps::read_fault`: the read a mapping's page fault issues. A file system whose plain `read_file` bypasses the page cache (FUSE DIRECT_IO) must fill the cache here, or a shared mapping never gets its frame. An empty slot (older module) falls back to `read_file` in the adapter.
 
@@ -290,6 +292,10 @@ of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers)
 **Private mappings of direct-I/O files (appended after `xattr_change`).** `map_direct(sb, ino)` is `FileOps::map_direct`: such a file is about to be mapped privately, so its cached pages go (dirty ones are written first) and the faults read it anew. An empty slot has nothing cached.
 
 **Write-back errors by open file (appended after `map_direct`).** `late_sample(sb, ino) -> sample` and `late_error(sb, ino, sample in/out) -> 0 | -errno` are `FileOps::late_sample` and `late_error`: `Serve` keeps the sample with each open file of a REMOTE mount and asks after `fsync`, because a server may give several open files the same handle. Empty slots: `fsync` reports every error itself.
+
+**Descriptor behind an open file (appended after `late_error`).** `backing_fd(sb, fh, pid out, fd out) -> 1 | 0` is `FileOps::backing_fd`: the layer's descriptor that an open file of a stacking file system stands for, for mapping files of the built-in /tmp and for ETXTBSY. Memory only. An empty slot has none: a shared mapping of such a file is ENODEV.
+
+**O_DIRECT (appended after `backing_fd`).** `read_file_odirect` and `write_file_odirect`, with the arguments of `read_file` and `write_file`, are the `FileOps` methods of the same names: I/O of an open file with O_DIRECT, past the page cache of the file system. Empty slots: `read_file` and `write_file`, through that cache.
 
 ## ABI v6 (lane fsabi6)
 

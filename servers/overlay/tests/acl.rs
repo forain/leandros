@@ -187,3 +187,22 @@ fn copy_up_keeps_what_guards_a_file_or_fails() {
     // gone between the list and the read
     assert_eq!(copy_up_with(XattrNs::System, b"posix_acl_access", true, ENODATA), (Ok(()), true));
 }
+
+/// The checks of a writable layer on a file system whose server decides what it supports.
+#[test]
+fn a_remote_upper_layer_needs_attributes_and_whiteouts() {
+    let check = |name: &'static [u8], get: bool, err: Errno, user: bool| {
+        let ram = RamFs::new();
+        let w = mk(&ram, ram.root(), "w", NewNode::Dir);
+        mk(&ram, w, "#probe", NewNode::Reg); // of a mount that was cut short
+        let fs = Arc::new(Refusing { ram: ram.clone(), name, get, err });
+        let r = overlay_server::check_remote_upper(&Layer::new(fs, w), &cx(), user);
+        assert_eq!(ram.lookup(w, b"#probe", &cx()).err(), Some(ENOENT), "nothing is left");
+        r
+    };
+    assert_eq!(check(b"none", false, EIO, false), Ok(()));
+    assert_eq!(check(b"none", false, EIO, true), Ok(()));
+    for e in [ENOSYS, EOPNOTSUPP, EPERM] { assert_eq!(check(b"overlay.opaque", false, e, false), Err(EINVAL)); }
+    assert_eq!(check(b"overlay.opaque", true, EOPNOTSUPP, false), Err(EINVAL));
+    assert_eq!(check(b"overlay.opaque", false, ENOSPC, false), Err(ENOSPC));
+}

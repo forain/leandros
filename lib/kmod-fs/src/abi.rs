@@ -330,6 +330,13 @@ kfs_ops! {
     /// errors of a REMOTE file system by open file. Empty: `fsync` reports them all.
     late_sample: fn(usize, u64) -> u32;
     late_error: fn(usize, u64, *mut u32) -> i32;
+    /// (sb, fh, pid out, fd out) -> 1, or 0 for none: `FileOps::backing_fd`, the descriptor in table `pid` that a stacking file
+    /// system's open file stands for. Memory only. Empty: none.
+    backing_fd: fn(usize, u64, *mut u32, *mut u64) -> i32;
+    /// As `read_file` and `write_file`, of an open file with O_DIRECT: `FileOps::read_file_odirect` and `write_file_odirect`, past
+    /// the file system's own page cache. Empty: `read_file`, `write_file`.
+    read_file_odirect: fn(usize, u64, u64, u64, *mut u8, usize, *const Cx) -> i64;
+    write_file_odirect: fn(usize, u64, u64, u64, *const u8, usize, *const Cx) -> i64;
 }
 
 /// `xattr_change` flag beside XATTR_CREATE and XATTR_REPLACE: remove the attribute.

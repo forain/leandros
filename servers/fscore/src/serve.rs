@@ -387,6 +387,8 @@ const FSHARDS: usize = 8;
 /// Answer of an open that came when the mount was just ending ([`Serve::shut_unless`]), never seen by user space: the VFS
 /// translates the path again and no longer comes to this mount.
 pub const VFS_ESHUT: i32 = -4102;
+/// What the handler of a port answers once its mount has no `Serve` any more: an open looks its path up again, the rest is EIO.
+pub fn ended_reply(msg: &Message) -> Message { reply(if msg.tag == VFS_OPEN { VFS_ESHUT as i64 } else { -5 }) }
 #[repr(align(64))]
 struct FShard(Mutex<FileTab>);
 /// Why [`Serve::end_when_flushed`] did not end the mount.
@@ -401,6 +403,8 @@ const ENDING: u32 = 1;
 const GONE: u32 = 2;
 /// The mount ends and has left the path tree, or is about to (`Serve::shut_unless`): a new open is `VFS_ESHUT`.
 const SHUT: u32 = 3;
+/// `SHUT`, and the file system is being ended or has ended (`Serve::shutdown`): what it answers from now on means nothing.
+const DOWN: u32 = 4;
 const NPATHS: usize = 256;
 /// The class of an open file's path: its length and its last eight bytes.
 fn npath(p: &[u8]) -> usize {
@@ -452,7 +456,7 @@ impl Files {
             match self.0[s].insert(&mut f, &self.2) {
                 Ok(i) => return Ok(s << 16 | i),
                 Err(e) if e == EAGAIN => {
-                    match self.2.load(SeqCst) { GONE => { err = ENOENT; break; } SHUT => { err = Errno(-VFS_ESHUT); break; } _ => {} }
+                    match self.2.load(SeqCst) { GONE => { err = ENOENT; break; } SHUT | DOWN => { err = Errno(-VFS_ESHUT); break; } _ => {} }
                     if !moment() { err = Errno(4); break; }
                     continue;
                 }
@@ -493,6 +497,7 @@ impl Files {
     fn take_again(&self) { let _ = self.2.compare_exchange(ENDING, TAKES, SeqCst, SeqCst); }
     fn clear(&self) {
         let _ = self.2.compare_exchange(ENDING, GONE, SeqCst, SeqCst);
+        let _ = self.2.compare_exchange(SHUT, DOWN, SeqCst, SeqCst);
         for s in &self.0[..FSHARDS] {
             let mut g = s.0.lock_keyed(&FT);
             for f in g.iter().flatten() { self.1[npath(&f.path)].fetch_sub(1, SeqCst); }
@@ -2059,18 +2064,28 @@ impl Serve {
         let (ino, dir, fh, ..) = self.file_info(fid).ok_or(EBADF)?;
         if dir { return Err(EBADF); }
         let t = self.fs.map_target(Ino(ino), fh, shared)?;
-        if shared && t.is_some() {
-            self.nocache.lock().insert(ino);
-            self.nocache_any.store(true, SeqCst);
-            // The overlay-key pages must go for `=y` and `=m` alike (the module adapter has no `invalidate` slot), so drop
-            // them here; the type's own bookkeeping (`=y` OvlFs) still runs.
-            #[cfg(feature = "kstore")]
-            if let Some(sb) = self.sb_id() {
-                if let Some(k) = crate::fast::key_of(SbId(sb), ino) { mm::pagecache::invalidate_range(k, 0, u64::MAX >> 12); }
-            }
-            self.fs.invalidate(Ino(ino), 0, 1 << 50);
-        }
+        if shared && t.is_some() { self.uncache(ino); }
         Ok(t)
+    }
+    /// The bytes of `ino` change without this mount: from now on it keeps none of its pages.
+    fn uncache(&self, ino: u64) {
+        self.nocache.lock().insert(ino);
+        self.nocache_any.store(true, SeqCst);
+        // The overlay-key pages must go for `=y` and `=m` alike (the module adapter has no `invalidate` slot), so drop
+        // them here; the type's own bookkeeping (`=y` OvlFs) still runs.
+        #[cfg(feature = "kstore")]
+        if let Some(sb) = self.sb_id() {
+            if let Some(k) = crate::fast::key_of(SbId(sb), ino) { mm::pagecache::invalidate_range(k, 0, u64::MAX >> 12); }
+        }
+        self.fs.invalidate(Ino(ino), 0, 1 << 50);
+    }
+    /// A mapping of open file `fid` is about to map the object behind it (`backing_fd`) that no `map_target` can name. False: it need
+    /// not, as it is private and nobody has mapped the file shared so far: then the pages of this mount are right.
+    pub fn map_behind(&self, fid: u64, shared: bool) -> bool {
+        let Some((ino, dir, ..)) = self.file_info(fid) else { return false };
+        if dir { return false; }
+        if shared { self.uncache(ino); return true; }
+        self.nocache_any.load(Relaxed) && self.nocache.lock().contains(&ino)
     }
     /// The `OpenFlags` (DIRECT_IO, KEEP_CACHE, ...) the file system answered when open file `fid` was opened.
     pub fn file_oflags(&self, fid: u64) -> u32 {
@@ -2453,6 +2468,24 @@ impl Serve {
     }
 
     // ── handlers ────────────────────────────────────────────────────────────────────────────
+    /// Write `len` bytes at `pos`, or at the end of the file: the file system is given a piece at a time, the writer gets all of
+    /// it written. Short only where the file system stops, or for a killed process. How much, and the position after it; an
+    /// error only when nothing was written. `direct`: opened with O_DIRECT.
+    fn write_pieces(&self, ino: u64, fh: Fh, src: *const u8, len: usize, pos: u64, append: bool, direct: bool, cx: &Cx) -> R<(usize, u64)> {
+        const PIECE: usize = 1 << 24;
+        let (mut done, mut end) = (0, pos);
+        loop {
+            let (from, want) = (src.wrapping_add(done), (len - done).min(PIECE));
+            let r = if append { self.append_write(ino, fh, from, want, cx) }
+                else if direct { self.fs.write_file_odirect(Ino(ino), fh, end, from, want, cx).map(|n| (n, end)) }
+                else { self.fs.write_file(Ino(ino), fh, end, from, want, cx).map(|n| (n, end)) };
+            let (n, at) = match r { Err(e) if done == 0 => return Err(e), Err(_) => break, Ok(x) => x };
+            done += n;
+            end = at + n as u64;
+            if n < want || done == len || self.stopped() { break; }
+        }
+        Ok((done, end))
+    }
     /// Answer one VFS message. `caller` is the calling pid.
     /// `VFS_READ`: a read through the open descriptor at its position.
     fn read_arm(&self, msg: &Message, cx: &Cx) -> Message {
@@ -2464,7 +2497,7 @@ impl Serve {
         };
         if dir { return er(EISDIR); }
         if direct && crate::dio::is_user(buf as usize) { if let Err(e) = crate::dio::check_align(start, all as u64, buf as u64) { return er(e); } }
-        let piece = |pos: u64, buf: u64, count: usize| if self.pcread && direct && cfg!(feature = "kstore") && crate::dio::is_user(buf as usize) && count > 0 { self.read_at_direct(ino, pos, buf as *mut u8, count) } else if self.pcread { self.read_at(ino, pos, buf as *mut u8, count) } else { match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize } };
+        let piece = |pos: u64, buf: u64, count: usize| if self.pcread && direct && cfg!(feature = "kstore") && crate::dio::is_user(buf as usize) && count > 0 { self.read_at_direct(ino, pos, buf as *mut u8, count) } else if self.pcread { self.read_at(ino, pos, buf as *mut u8, count) } else { match if direct { self.fs.read_file_odirect(Ino(ino), fh, pos, buf as *mut u8, count, cx) } else { self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, cx) } { Ok(n) => n as isize, Err(e) => e.neg() as isize } };
         let mut r = piece(start, buf, all.min(PIECE));
         if r < 0 { return reply(r as i64); }
         let mut last = r as usize;
@@ -2656,13 +2689,12 @@ impl Serve {
         if dir { return Some(EISDIR.neg() as isize); }
         if !can_write(flags) { return Some(EBADF.neg() as isize); }
         if flags & 0o10000 != 0 { return None; }
-        let len = len.min(1 << 24);
         let cx = mkcx(pid, c);
         // `append` is the caller's decision (O_APPEND at the time of the call, or RWF_APPEND/NOAPPEND); only the chattr +a gate also honours
         // the open-time O_APPEND, as `m_write` does.
         let gate_append = append || flags & 0o2000 != 0;
         if let Err(e) = self.kill_priv_at_w(ino, c, &cx, now_ns, gate_append, pos) { return Some(e.neg() as isize); }
-        let r = if append { self.append_write(ino, fh, src, len, &cx).map(|x| x.0) } else { self.fs.write_file(Ino(ino), fh, pos, src, len, &cx) };
+        let r = self.write_pieces(ino, fh, src, len, pos, append, flags & 0o40000 != 0, &cx).map(|x| x.0);
         self.drop_inode(ino);
         Some(match r { Ok(n) => n as isize, Err(e) => e.neg() as isize })
     }
@@ -2716,6 +2748,12 @@ impl Serve {
     /// See `direct_open`. Set once, before the mount is served.
     pub fn set_direct_open(&self, v: bool) { self.direct_open.store(v, Relaxed); crate::vfast::bump(); }
 
+    /// The answer `v` to an open that was on its way when the mount ended: an error is not about the file (the file system of a mount
+    /// that is gone says EIO to everything), so the path is looked up again.
+    fn open_answer(&self, v: i64) -> i64 {
+        if (-4095..0).contains(&v) && self.files.2.load(SeqCst) == DOWN { VFS_ESHUT as i64 } else { v }
+    }
+
     /// `open(2)` of `full` without the message round trip (`Serve::handle`'s prologue): the common case only. `None`
     /// means "take the message path" (create, O_TMPFILE, canon mounts, owner gate, symlinks, `..`, chroot): nothing
     /// observable happened. `Some(v)` is the value `handle(VFS_OPEN)` would put in the reply (fid, `-errno`, device/FIFO code).
@@ -2730,10 +2768,10 @@ impl Serve {
         let lc = LazyCred::new(host, pid);
         let node = match self.walk_fast(host, self.rl(full), flags & O_NOFOLLOW == 0, &lc, None)? {
             Ok(n) => n,
-            Err(Wr::E(e)) => return Some(e.neg()),
+            Err(Wr::E(e)) => return Some(self.open_answer(e.neg())),
             Err(Wr::Redirect) => return None,
         };
-        let v = self.open_finish_v(host, node, full, flags, &lc, false, &[]);
+        let v = self.open_answer(self.open_finish_v(host, node, full, flags, &lc, false, &[]));
         *dev = lc.node.get();
         // Generation mismatch (inode number reused since the lookup): nothing observable happened; the message path retries.
         if v == ESTALE.neg() { return None; }
@@ -2768,7 +2806,7 @@ impl Serve {
         let node = self.memo_get(host, rl, follow, lc.cred(), pid, &mut canon_path)?;
         // Another name than the caller's: the remembered walk followed a link.
         if host.links_checked() && canon_path.strip_prefix(b"/").unwrap_or(&canon_path) != rl.strip_prefix(b"/").unwrap_or(rl) { return None; }
-        let v = self.open_finish_v(host, node, full, flags, &lc, true, &canon_path);
+        let v = self.open_answer(self.open_finish_v(host, node, full, flags, &lc, true, &canon_path));
         if v == ESTALE.neg() { return None; }
         Some(v)
     }
@@ -2822,7 +2860,10 @@ impl Serve {
     }
 
     fn open(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Message {
-        self.open_x(host, msg, host.cstr(arg(msg, 0)), c, cx, 8)
+        let m = self.open_x(host, msg, host.cstr(arg(msg, 0)), c, cx, 8);
+        let v = arg(&m, 0) as i64;
+        let a = self.open_answer(v);
+        if a == v { m } else { reply(a) }
     }
 
     /// `open(2)` of `full`. `budget`: dangling-symlink hops / EEXIST retries still allowed.

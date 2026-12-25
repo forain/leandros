@@ -132,7 +132,7 @@ impl<D: LogDev> XLog<D> {
                 floor += tree_max(self, Tree::Rmap, blocks).saturating_sub(be32(&agf, AGF_RMAPBLKS_OFF) as u64);
             }
             if sb.features_ro_compat & RO_COMPAT_REFLINK != 0 {
-                // records of 12 bytes, node entries of 4 + 4; we never share a block, but Linux
+                // records of 12 bytes, node entries of 4 + 4; Linux
                 // reserves for the tree on every mount of a filesystem with the feature
                 let room = (sb.blocksize as u64).saturating_sub(SBLOCK_HDR_SIZE as u64);
                 floor += calc_size(blocks, room / 12 / 2, room / 8 / 2).saturating_sub(be32(&agf, AGF_REFCBLKS_OFF) as u64);
@@ -239,18 +239,23 @@ pub fn bmbt_grow<D: LogDev>(xl: &XLog<D>, h: u32, k: u64) -> u64 {
 pub fn bmbt_need<D: LogDev>(xl: &XLog<D>, ino: u64, k: u64) -> Result<u64> {
     let ip = xl.inode_view(ino)?;
     let cap = if ip[82] != 0 { ip[82] as usize * 8 } else { ip.len() - DINODE_CORE_SIZE };
-    let maxb = ((xl.sb.blocksize as u64).saturating_sub(BM_HDR as u64) / 16).max(2);
     let fk = if ip[5] == FMT_EXTENTS || ip[5] == FMT_BTREE { load_ro(xl, ino)?.0 } else { Fork::default() };
+    Ok(fork_need(xl, &fk, cap, k))
+}
+
+/// `bmbt_need` for the fork `fk`, which has `cap` bytes in its inode.
+pub(crate) fn fork_need<D: LogDev>(xl: &XLog<D>, fk: &Fork, cap: usize, k: u64) -> u64 {
+    let maxb = ((xl.sb.blocksize as u64).saturating_sub(BM_HDR as u64) / 16).max(2);
     let n = fk.exts.len() as u64 + k;
     if n * 16 <= cap as u64 {
-        return Ok(0);
+        return 0;
     }
     if fk.shape.is_empty() {
         // the tree is built from the sorted list, its blocks full
-        return Ok(calc_size(n, maxb, maxb));
+        return calc_size(n, maxb, maxb);
     }
     let first: u64 = fk.shape.iter().map(|l| k.min(l.len() as u64)).sum();
-    Ok(first + calc_size(k, maxb / 2, maxb / 2) + 1)
+    first + calc_size(k, maxb / 2, maxb / 2) + 1
 }
 
 /// Blocks the free-space trees (by block number and by size), the reverse-map tree and the AGFL

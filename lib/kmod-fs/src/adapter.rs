@@ -487,6 +487,18 @@ impl FileOps for ModFs {
         let f = self.ops.read_file.ok_or(EOPNOTSUPP)?;
         match f(self.sb, ino.0, fh.0, off, dst, len, cx) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
     }
+    fn read_file_odirect(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
+        match self.ops.read_file_odirect {
+            None => self.read_file(ino, fh, off, dst, len, cx),
+            Some(f) => match f(self.sb, ino.0, fh.0, off, dst, len, cx) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) },
+        }
+    }
+    fn write_file_odirect(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
+        match self.ops.write_file_odirect {
+            None => self.write_file(ino, fh, off, src, len, cx),
+            Some(f) => match f(self.sb, ino.0, fh.0, off, src, len, cx) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) },
+        }
+    }
     fn read_fault(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         match self.ops.read_fault {
             None => self.read_file(ino, fh, off, dst, len, cx),
@@ -523,6 +535,10 @@ impl FileOps for ModFs {
     fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
         let f = self.ops.read_run.ok_or(EOPNOTSUPP)?;
         match f(self.sb, ino.0, off, dst, len) { r if r >= 0 => Ok(r as usize), r => Err(Errno((-r) as i32)) }
+    }
+    fn backing_fd(&self, fh: Fh) -> Option<(u32, usize)> {
+        let (mut pid, mut fd) = (0, 0);
+        (self.ops.backing_fd?(self.sb, fh.0, &mut pid, &mut fd) == 1).then_some((pid, fd as usize))
     }
     fn map_target(&self, ino: Ino, fh: Fh, shared: bool) -> R<Option<stack::RealTarget>> {
         // A v4 module has no slot: no target, and the kernel keeps its old answer (ENODEV for a shared map).

@@ -21,7 +21,7 @@
 //! logs its rule and gives what the volume got before: EROFS to the caller that asked for read-write. Operations: setattr
 //! (mode, owner, times), names, extended attributes and ACLs (`names.rs`); `fsync`, `syncfs` and `sync(2)` force the log.
 //! File data (`data.rs`) can be written with `xfs.rw_data=1` in addition; without it, opening a file for writing, O_TMPFILE,
-//! truncate and fallocate answer EROFS.
+//! truncate and fallocate answer EROFS. `xfs.rw_parent=1` also admits volumes with parent pointers; without it the gate refuses them.
 #![no_std]
 
 extern crate alloc;
@@ -78,7 +78,7 @@ const S_IFMT: u16 = 0o170000;
 /// `xfs.rw=1` (default 0) allows read-write mounts of the volumes named by `xfs.rw_uuid=<uuid>[,<uuid>...]` (up to 4) that
 /// pass the gate; with 0 nothing changes: every mount is read-only exactly as before. `xfs.rw_data=1` (default 0) lets such a
 /// mount write file data too. `xfs.rw_recover=1` (default 0) lets it recover a dirty log to the disk first; without it such a
-/// volume is refused for writing.
+/// volume is refused for writing. `xfs.rw_parent=1` (default 0) lets a volume with parent pointers pass the gate.
 #[derive(Clone, Copy, Debug)]
 pub struct Knobs {
     pub mountro: bool,
@@ -95,10 +95,12 @@ pub struct Knobs {
     pub rw_data: bool,
     /// `xfs.rw_recover=1`: a read-write mount recovers a dirty log.
     pub rw_recover: bool,
+    /// `xfs.rw_parent=1`: a volume with parent pointers can be mounted read-write.
+    pub rw_parent: bool,
 }
 
 impl Knobs {
-    pub const DEFAULT: Knobs = Knobs { mountro: false, norecovery: false, refuse_dirty: false, cache_mb: 8, fscore: true, rw: false, rw_uuid: [[0; 16]; 4], n_rw_uuid: 0, rw_data: false, rw_recover: false };
+    pub const DEFAULT: Knobs = Knobs { mountro: false, norecovery: false, refuse_dirty: false, cache_mb: 8, fscore: true, rw: false, rw_uuid: [[0; 16]; 4], n_rw_uuid: 0, rw_data: false, rw_recover: false, rw_parent: false };
 
     /// Parse the `xfs.*` tokens of a kernel command line.
     pub fn from_cmdline(cmdline: &str) -> Knobs {
@@ -112,6 +114,7 @@ impl Knobs {
                 }
             }
             else if let Some(v) = t.strip_prefix("xfs.rw_recover=") { k.rw_recover = v == "1"; }
+            else if let Some(v) = t.strip_prefix("xfs.rw_parent=") { k.rw_parent = v == "1"; }
             else if let Some(v) = t.strip_prefix("xfs.rw_data=") { k.rw_data = v == "1"; }
             else if let Some(v) = t.strip_prefix("xfs.rw=") { k.rw = v == "1"; }
             else if let Some(v) = t.strip_prefix("fscore.fs=") { k.fscore = !v.split(',').any(|x| x == "none" || x == "-xfs"); }
@@ -466,12 +469,12 @@ fn get_tree_rw(dev_idx: usize, knobs: Knobs) -> core::result::Result<Mounted, i3
     let blk = SharedBlk::new(dev_idx, knobs.cache_mb, BTreeMap::new());
     // A dirty log is only looked at here. It is recovered when nothing speaks against the mount any more.
     let gate = if knobs.rw_recover {
-        match xfs_log::recover::plan(&blk, &xfs_log::Limits::for_free_memory(kenv::free_bytes())) {
+        match xfs_log::recover::plan_with(&blk, &xfs_log::Limits::for_free_memory(kenv::free_bytes()), knobs.rw_parent) {
             Ok(Some(p)) => Ok((p.sb.clone(), Some(p))),
-            Ok(None) => xfs_log::rwgate::rw_gate(&blk).map(|sb| (sb, None)),
+            Ok(None) => xfs_log::rwgate::rw_gate_with(&blk, knobs.rw_parent).map(|sb| (sb, None)),
             Err(r) => Err(r),
         }
-    } else { xfs_log::rwgate::rw_gate(&blk).map(|sb| (sb, None)) };
+    } else { xfs_log::rwgate::rw_gate_with(&blk, knobs.rw_parent).map(|sb| (sb, None)) };
     let (sb, plan) = match gate {
         Ok(g) => g,
         Err(r) => { kenv::log(&r.message()); kenv::log("\n"); kenv::fence_release(&owner); return Err(EROFS); }
@@ -508,6 +511,7 @@ fn get_tree_rw(dev_idx: usize, knobs: Knobs) -> core::result::Result<Mounted, i3
             }
         }
     };
+    xl.parent = knobs.rw_parent;
     let fs = match Fs::open(blk) {
         Ok(f) => f,
         Err(e) => { kenv::log("[XFS] read-write mount refused: superblock/feature gate\n"); return Err(errno_of(e)); }

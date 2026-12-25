@@ -807,13 +807,15 @@ mod hw {
             16 => 0,
             // Per-client MMU diagnostics (v3dmmutest): fault count, last faulting VA, switches,
             // refused switches, live contexts, jobs failed on a dependency that never signalled, jobs
-            // started before an older one that still waited for a dependency.
+            // started before an older one that still waited for a dependency, jobs taken in, render jobs done.
             17 => irq::MMU_FAULTS.load(Ordering::Relaxed),
             18 => irq::LAST_FAULT_VA.load(Ordering::Relaxed),
             19 => QUEUE.lock().stats.switches,
             20 => QUEUE.lock().stats.switch_fail,
             22 => QUEUE.lock().stats.dep_timeouts,
             23 => QUEUE.lock().stats.overtakes,
+            24 => QUEUE.lock().stats.submitted,
+            25 => QUEUE.lock().stats.render_done,
             21 => mmu::ctx_stats().map_or(0, |s| s.0 as u64),
             _ => return None,
         })

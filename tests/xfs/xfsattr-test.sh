@@ -106,9 +106,9 @@ seq "$BASE" $((BASE + 3)) | xargs -P 2 -I{} bash -c 'cleanone {}'
 SC="$W/scen.txt"; : > "$SC"
 # tiny: a small log; full: NoSpace refusals on a full filesystem (each must change nothing); repl: replace-heavy (old
 # value freed and the new one written in one transaction: a crash shows the old or the new value, never a mix)
-# node: several leaves under a node block (images with 4 KiB blocks: XFSATTR_KIND=xg)
+# node: several leaves under a node block; btree: more extents than the inode can list (images with 4 KiB blocks: XFSATTR_KIND=xg)
 specs=("tiny 5" "tiny 6" "full 7" "full 8" "repl 9" "repl 10")
-[ "$KIND" = xg ] && specs+=("node 11" "node 12" "node 13")
+[ "$KIND" = xg ] && specs+=("node 11" "node 12" "node 13" "btree 14" "btree 15" "btree 16")
 for spec in "${specs[@]}"; do
   read -r vt sd <<< "$spec"
   export XFSATTR_SCEN="$vt"

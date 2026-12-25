@@ -228,6 +228,7 @@ pub fn parse_cmdline(cmd: &str) {
             "ksync.atomic_sleep=strict" => set_atomic_sleep_mode(ATOMIC_SLEEP_STRICT),
             "ksync.atomic_sleep=warn" => set_atomic_sleep_mode(ATOMIC_SLEEP_WARN),
             "sched.strandpull=0" => crate::cpuq::STRAND_OFF.store(true, Ordering::Relaxed),
+            "sched.kwakelocal=1" => crate::KWAKE_LOCAL.store(true, Ordering::Relaxed),
             "sched.strandinj=1" => crate::cpuq::STRAND_INJ.store(true, Ordering::Relaxed),
             _ => {}
         }

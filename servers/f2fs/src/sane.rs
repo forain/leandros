@@ -31,6 +31,9 @@ fn r64(b: &[u8], o: usize) -> u64 { r32(b, o) as u64 | (r32(b, o + 4) as u64) <<
 const MAX_CKPT_SEGS: u64 = 16;
 /// Bytes for the version bitmaps in a commit block.
 const BITMAP_ROOM: u64 = 4092 - 192;
+/// The features of the volume, and the one of `mkfs.f2fs -O ro`: it is never written, so it has no segment summaries.
+const FEATURE: usize = 2180;
+const FEAT_RO: u64 = 0x4000;
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Fit {
@@ -49,7 +52,7 @@ pub fn check_super(sb: &[u8], dev_blocks: u64) -> Result<Fit, &'static str> {
     let blocks = r64(sb, 36);
     let (ckpt, sit, nat, ssa, main) = (f(52), f(56), f(60), f(64), f(68));
     let (cp_at, sit_at, nat_at, ssa_at, main_at, root) = (f(76), f(80), f(84), f(88), f(92), f(96));
-    if !(2..=MAX_CKPT_SEGS).contains(&ckpt) || sit == 0 || nat < 2 || ssa == 0 || main == 0 { return Err("segment counts"); }
+    if !(2..=MAX_CKPT_SEGS).contains(&ckpt) || sit == 0 || nat < 2 || (ssa == 0 && f(FEATURE) & FEAT_RO == 0) || main == 0 { return Err("segment counts"); }
     if cp_at < 2 || cp_at + ckpt * seg > sit_at || sit_at + sit * seg > nat_at
         || nat_at + nat * seg > ssa_at || ssa_at + ssa * seg > main_at {
         return Err("areas overlap");

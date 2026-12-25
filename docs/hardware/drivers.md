@@ -121,7 +121,7 @@ Drivers that do need interrupts use [irq.rs](../../drivers/src/irq.rs):
   function's requester ID to a DeviceID through the ACPI IORT, and delivers each vector as an LPI.
   virtio-net and NVMe (`nvme.msix=1`) use it, `/proc/interrupts` lists the LPI counts, and
   `gic.its=0` turns it off. The device table is two-level when a flat one would be too large, and a vector can be aimed
-  at any CPU (`request_msi` with a CPU; `nvme.irqaff=1` uses it), the boot CPU by default. Limits: DeviceIDs below 65536, IORT SMMU chains are not followed, and HVF refuses an ITS so the Mac stays on INTx. Real
+  at any CPU (`request_msi` with a CPU; `nvme.irqaff=1` uses it, and `sched.kwakelocal=1` then keeps the woken task on that CPU without a kick to another one), the boot CPU by default. Limits: DeviceIDs below 65536, IORT SMMU chains are not followed, and HVF refuses an ITS so the Mac stays on INTx. Real
   Graviton is unverified. Without an ITS `request_msi` returns `Unsupported` and drivers poll.
 - **Handler contract**: handlers run in hard-IRQ context with interrupts masked on whatever task was
   interrupted. They must not sleep; they may take `KSpinLock`s, wake waiters, queue work items, and
@@ -208,8 +208,8 @@ a physical page list, or through a `vmap`. The filesystem lives above this crate
 depends on `drivers`), so the reader is a backend the kernel registers at init
 ([kernel/src/firmware.rs](../../kernel/src/firmware.rs)): open, `pread` and close by port, with no fd
 table or user memory. It works only after userspace init's `pivot_root` (`root_ready()`), must be
-called from task context, and never while holding a spinlock, because the read takes the f2fs mount
-lock and does block I/O.
+called from task context, and never while holding a spinlock, because the read takes a mount lock and
+does block I/O. The root may be of any file system that can run programs, except the tmpfs of the initrd.
 
 Every load logs one line, `[FW] <path>: <n> bytes crc32=0x…` (zlib's CRC-32 over the loaded pages), added after two PC boots lost KMS and the cause had to be excluded: the GSP preload reuses the value, and `nv_put_firmware` recomputes it after RM has consumed the image, so corruption of the in-memory copy between load and use (stray DMA, a use-after-free) prints `CHANGED SINCE LOAD`. `scripts/nvidia-test-stick.sh` prints the host-side CRC of every staged file for comparison.
 

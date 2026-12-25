@@ -65,7 +65,9 @@ impl BlockDevice for Disk {
         if b.len() >= 8192 && first != 0 && SHIFTED.compare_exchange(first, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed).is_ok() {
             b.copy_within(4096..8192, 2048);
         }
-        if let Some(f) = &mut *IN_READ.lock().unwrap() { f(); }
+        // (it may read, too)
+        let f = IN_READ.lock().unwrap().take();
+        if let Some(mut f) = f { f(); IN_READ.lock().unwrap().get_or_insert(f); }
         Ok(())
     }
     fn write_sectors(&self, lba: u64, b: &[u8]) -> core::result::Result<(), BlkErr> {
@@ -110,6 +112,19 @@ impl Tmp {
         std::fs::File::create(&p).unwrap().set_len(mb << 20).unwrap();
         let o = Command::new("mkfs.f2fs").args(["-f", "-O", features]).arg(&p).output().ok()?;
         assert!(o.status.success(), "{o:?}");
+        Some(std::fs::read(p).unwrap())
+    }
+    /// A volume of mkfs.f2fs with these arguments, into which sload.f2fs put `files` (name, contents). None: the tools are not here.
+    fn linux_volume(&self, args: &[&str], mb: u64, files: &[(&str, &[u8])]) -> Option<Vec<u8>> {
+        let (p, dir) = (self.0.join("linux"), self.0.join("files"));
+        std::fs::File::create(&p).unwrap().set_len(mb << 20).unwrap();
+        let o = Command::new("mkfs.f2fs").arg("-f").args(args).arg(&p).output().ok()?;
+        assert!(o.status.success(), "{o:?}");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (n, b) in files { std::fs::write(dir.join(n), b).unwrap(); }
+        let o = Command::new("sload.f2fs").arg("-f").arg(&dir).arg(&p).output().ok()?;
+        assert!(o.status.success(), "{o:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
         Some(std::fs::read(p).unwrap())
     }
     fn fsck(&self, img: &[u8], what: &str) {
@@ -160,6 +175,8 @@ fn on_the_host() {
     torn_linux_checkpoint();
     compact_summaries();
     linux_journals();
+    large_nat_bitmap();
+    linux_ro_volume();
     wrong_owners();
     volumes_do_not_wait();
     reads_keep_their_place();
@@ -950,7 +967,6 @@ fn linux_journals() {
         let sb = SbInfo::parse(&v[..B].try_into().unwrap()).unwrap();
         let p = LinuxPack::of(&sb, &v[sb.cp_blkaddr as usize * B..][..B].try_into().unwrap());
         assert!(p.is_ok_and(|p| (1..6).any(|t| p.logs[t].0 == p.logs[0].0)), "a volume of mkfs.f2fs -O ro");
-        // (The mount refuses it before that: it has no summary area.)
     }
 
     // Volumes that a real Linux left like that (scripts/f2fslx/fastboot.py).
@@ -973,6 +989,89 @@ fn linux_journals() {
         assert_eq!(r, 0, "{kind}");
         tmp.fsck(&std::fs::read(format!("{dir}/{kind}.out")).unwrap(), kind);
     }
+}
+
+/// What a mount shows of `files`, and whether it is read-only; it must not write. (2: all are right, 1: read-only)
+fn look_at(img: &[u8], files: &[(&str, &[u8])]) -> i32 {
+    in_child(|| {
+        let (disk, f, port) = mount_image(img.to_vec());
+        let ro = lock_vol(port).unwrap().read_only;
+        let right = files.iter().all(|(n, want)| lk(&f, f.root(), n).is_some_and(|i| f.getattr(i).is_ok_and(|a| a.size == want.len() as u64) && read_all(&f, i) == *want));
+        if ro {
+            assert_eq!(f.create(f.root(), b"new", NewNode::Reg, 0o644, &cx()).err(), Some(EROFS));
+            assert!(crate::remount_by_port(port, false, Some(&|| false)) != 0, "writable after a remount");
+            assert!(crate::unmount("/m", port));
+            assert!(disk.image() == img, "a read-only mount wrote");
+        }
+        2 * right as i32 + ro as i32
+    })
+}
+
+/// A volume of mkfs.f2fs -i has its version bitmaps the other way round, behind the checksum. Read-only, it shows the newest copy of
+/// each table block.
+fn large_nat_bitmap() {
+    const B: usize = BLOCK_SIZE;
+    // Where the bitmaps are, for each layout that Linux has: with the NAT's bits 1 and the SIT's 2.
+    let mut sb = SbInfo::parse(&Tmp::new().mkfs()[..B].try_into().unwrap()).unwrap();
+    let at = CP_VER_BITMAP;
+    for (large, crc_at, payload, nat_len, nat, sit) in [
+        (false, durable::CP_CRC_OFF, 0, 128, at + 64, at), (false, durable::CP_CRC_OFF, 1, 128, at, B),
+        (true, at, 0, 128, at + 4, at + 4 + 128), (true, durable::CP_CRC_OFF, 0, 128, at, at + 128),
+        (true, at, 2, 3840, at + 4, at + 4 + 3840), (true, at, 2, 4032, at + 4, at + 4 + 4032),
+    ] {
+        let mut img = vec![0u8; 8 * B];
+        img[nat..][..nat_len].fill(1);
+        img[sit..][..64].fill(2);
+        w32(&mut img, CP_CKPT_FLAGS, if large { cpflags::CP_LARGE_NAT_BITMAP_FLAG } else { 0 });
+        w32(&mut img, durable::CP_CHKSUM_FIELD, crc_at as u32);
+        w32(&mut img, CP_SIT_BM_SIZE, 64);
+        w32(&mut img, CP_NAT_BM_SIZE, nat_len as u32);
+        sb.cp_payload = payload;
+        let c: [u8; B] = img[..B].try_into().unwrap();
+        let dev = drivers::blkdev::register(Disk::new(img)).unwrap();
+        let mut lost = false;
+        let got = linux_bitmaps(dev, &sb, &c, 0, true, &mut lost);
+        assert!(got.is_ok_and(|(s, n)| s == [2; 64] && n == vec![1; nat_len]) && !lost, "large {large}, checksum at {crc_at}, payload {payload}");
+        let mut c = c;
+        w32(&mut c, CP_NAT_BM_SIZE, 3 * B as u32);
+        assert!(linux_bitmaps(dev, &sb, &c, 0, true, &mut lost).is_err(), "bitmaps behind the end");
+    }
+
+    let tmp = Tmp::new();
+    let text = "a file\n".repeat(3000);
+    let files: [(&str, &[u8]); 2] = [("one", text.as_bytes()), ("two", b"small")];
+    let Some(img) = tmp.linux_volume(&["-i"], 64, &files) else { return };
+    let sb = SbInfo::parse(&img[..B].try_into().unwrap()).unwrap();
+    let p = [0, 1].map(|k| (sb.cp_blkaddr + k * (sb.seg_cnt_ckpt / 2 * sb.blocks_per_seg)) as usize).into_iter().max_by_key(|&p| r64(&img, p * B)).unwrap();
+    assert!(cp_crc_in_front(&img[p * B..][..B].try_into().unwrap()), "mkfs.f2fs -i");
+    assert_eq!(look_at(&img, &files), 3, "as sload.f2fs left it");
+    // As Linux leaves it: the newest NAT block 0 is in one copy, the bit names it, and the other copy is older.
+    let (a0, a1) = (sb.nat_addr(0) as usize, (sb.nat_addr(0) + sb.blocks_per_seg) as usize);
+    let bit = p * B + CP_VER_BITMAP + 4;
+    let newest = if img[bit] & 0x80 == 0 { a0 } else { a1 };
+    let end = p + r32(&img, p * B + CP_PACK_TOTAL) as usize - 1;
+    for one in [false, true] {
+        let mut l = img.clone();
+        l[a0 * B..][..B].fill(0);
+        l[a1 * B..][..B].fill(0);
+        l[if one { a1 } else { a0 } * B..][..B].copy_from_slice(&img[newest * B..][..B]);
+        l[bit] = l[bit] & 0x7F | (one as u8) << 7;
+        // (sload.f2fs leaves the same checkpoint in both packs)
+        w64(&mut l, p * B + CP_VER, r64(&img, p * B + CP_VER) + 1);
+        let crc = durable::large_nat_crc(&l[p * B..][..B].try_into().unwrap());
+        w32(&mut l, p * B + CP_VER_BITMAP, crc);
+        l.copy_within(p * B..(p + 1) * B, end * B);
+        assert_eq!(look_at(&l, &files), 3, "the newest NAT block in copy {}", one as u8);
+    }
+}
+
+/// A volume of mkfs.f2fs -O ro has several logs in one segment, no summary area and no overprovision: read-only, as on Linux.
+fn linux_ro_volume() {
+    let tmp = Tmp::new();
+    let text = "a file\n".repeat(300_000);
+    let files: [(&str, &[u8]); 2] = [("one", text.as_bytes()), ("two", b"small")];
+    let Some(img) = tmp.linux_volume(&["-O", "ro"], 64, &files) else { return };
+    assert_eq!(look_at(&img, &files), 3);
 }
 
 /// Owner entries that an earlier import left wrong: the mount option `ssafix` puts them right. Without it nothing looks at them, and with
@@ -1202,6 +1301,85 @@ fn wrong_owners() {
                 0
             }), 0);
         }
+    }
+
+    // Every file's inode moves just after the walk has read the file table, and its old block gets other contents: the entries of its
+    // blocks are looked at all the same.
+    assert_eq!(in_child(|| {
+        let (disk, f, port) = mount_opts(bad.clone(), "lxcp,ssafix");
+        mk(&f, f.root(), "new", false);
+        f.sync_fs(true).unwrap();
+        lock_vol(port).unwrap().cache.drop_clean();
+        let ids: Vec<Ino> = files.iter().map(|(n, _)| lk(&f, f.root(), n).unwrap()).collect();
+        let places = move || { let mut g = lock_vol(port).unwrap(); ids.iter().map(|&i| nat_lookup(&mut g, i.0 as u32)).collect::<Vec<u32>>() };
+        let first = places();
+        lock_vol(port).unwrap().cache.drop_clean();
+        let mut reads = 0;
+        let (old, p2) = (first.clone(), places.clone());
+        *IN_READ.lock().unwrap() = Some(Box::new(move || {
+            reads += 1;
+            if reads != 2 { return; }
+            for (n, _) in (0..41).map(|k| (if k == 0 { format!("big") } else { format!("s{}", k - 1) }, 0)) {
+                let i = lk(&f, f.root(), &n).unwrap();
+                f.setattr(i, &SetAttr { mask: sa::MODE, mode: 0o600, ..SetAttr::default() }, &cx()).unwrap();
+            }
+            f.sync_fs(true).unwrap();
+            let new = p2();
+            assert!(old.iter().zip(&new).all(|(o, n)| o != n), "the inodes did not move");
+            let mut d = disk.data.lock().unwrap();
+            for &a in &old { d[a as usize * B..][..B].fill(0xA5); }
+        }));
+        let r = ssafix::run(port);
+        *IN_READ.lock().unwrap() = None;
+        assert!(places() != first, "nothing moved");
+        assert!(r.is_some_and(|r| r.unread + r.left == 0) && lock_vol(port).unwrap().ssa_ok, "{r:?}");
+        lock_vol(port).unwrap().ssa_ok = false;
+        assert_eq!(ssafix::run(port), Some(ssafix::Report::default()), "the first walk said {r:?} and passed something over");
+        0
+    }), 0);
+
+    // A volume in pieces, with hardly any memory for the cache: files of single blocks of which every other one is gone again.
+    for opts in ["ssafix", "lxcp,ssafix"] {
+        assert_eq!(in_child(|| {
+            let (disk, f, port) = mount_image(tmp.mkfs());
+            let ids: Vec<(Ino, _)> = (0..12).map(|k| { let i = mk(&f, f.root(), &format!("p{k}"), false); (i, f.open(i, 2, &cx()).unwrap().0) }).collect();
+            for b in 0..400u64 {
+                for &(i, h) in &ids { assert_eq!(f.write_file(i, h, b * 4096, data.as_ptr(), 4096, &cx()).unwrap(), 4096); }
+                if b % 20 == 0 { f.sync_fs(true).unwrap(); }
+            }
+            for &(i, h) in &ids { f.release(i, h); }
+            f.sync_fs(true).unwrap();
+            for k in (0..12).step_by(2) { f.unlink(f.root(), format!("p{k}").as_bytes(), false, &cx()).unwrap(); }
+            f.sync_fs(true).unwrap();
+            assert!(crate::unmount("/m", port));
+            std::fs::write(&out, disk.image()).unwrap();
+            0
+        }), 0);
+        let mut img = std::fs::read(&out).unwrap();
+        let mut n = 0;
+        for a in sb.main_blkaddr..sb.main_blkaddr + sb.seg_cnt_main * sb.blocks_per_seg {
+            let (s, k) = ((a - sb.main_blkaddr) / sb.blocks_per_seg, ((a - sb.main_blkaddr) % sb.blocks_per_seg) as usize);
+            let sit = sb.sit_addr(s / SIT_PER_BLK as u32) as usize * B + s as usize % SIT_PER_BLK * SIT_ENTRY_SIZE + SIT_VMAP_OFF;
+            if img[sit + k / 8] & sit_vbit(k) != 0 { img[entry(a)..][..SSA_ENTRY].fill(0); n += 1; }
+        }
+        assert!(n > 2400);
+        assert_eq!(in_child(|| {
+            let (disk, f, port) = mount_opts(img.clone(), opts);
+            let slots = { let mut g = lock_vol(port).unwrap(); g.cache.drop_clean(); g.cache.growfail = true; g.cache.cap = 0; g.cache.meta.len() };
+            let r = ssafix::run(port).unwrap();
+            assert!(r.unread + r.left == 0 && r.fixed as usize >= n - 100, "{opts}: {r:?} of {n}");
+            assert_eq!(lock_vol(port).unwrap().cache.meta.len(), slots, "the cache grew");
+            lock_vol(port).unwrap().ssa_ok = false;
+            assert_eq!(ssafix::run(port), Some(ssafix::Report::default()), "{opts}");
+            for k in (1..12).step_by(2) {
+                let v = read_all(&f, lk(&f, f.root(), &format!("p{k}")).unwrap());
+                assert!(v.len() == 400 * 4096 && v.chunks(4096).all(|c| *c == data[..4096]), "{opts}");
+            }
+            assert!(crate::unmount("/m", port));
+            std::fs::write(&out, disk.image()).unwrap();
+            0
+        }), 0);
+        tmp.fsck(&std::fs::read(&out).unwrap(), opts);
     }
 
     // A volume with such entries that a real Linux and an older kernel left.

@@ -29,9 +29,10 @@ fn gate(port: u32, write: bool) -> Result<Arc<fscore::serve::Serve>, isize> {
 
 pub fn fast_pread(port: u32, fid: u64, buf: *mut u8, count: usize, pos: u64, pid: u32) -> isize {
     let sv = match gate(port, false) { Ok(s) => s, Err(x) => return x };
-    let Some((ino, dir, fh, ..)) = sv.file_info(fid) else { return -9 };
+    let Some((ino, dir, fh, _, flags)) = sv.file_info(fid) else { return -9 };
     if dir { return -21; }
-    match sv.fs.read_file(fscore::Ino(ino), fh, pos, buf, count, &remote_cx(pid)) { Ok(n) => n as isize, Err(e) => e.neg() as isize }
+    let r = if flags & 0o40000 != 0 { sv.fs.read_file_odirect(fscore::Ino(ino), fh, pos, buf, count, &remote_cx(pid)) } else { sv.fs.read_file(fscore::Ino(ino), fh, pos, buf, count, &remote_cx(pid)) };
+    match r { Ok(n) => n as isize, Err(e) => e.neg() as isize }
 }
 
 /// pwrite(2): at `pos` (EOF with `append`); the descriptor's offset is never touched.
@@ -46,6 +47,7 @@ pub fn fast_pwrite(port: u32, fid: u64, buf: *const u8, count: usize, pos: u64, 
         if let Err(e) = sv.kill_priv_at_w(ino, &cred_of(pid), &cx, sched::monotonic_ns(), append || flags & 0o2000 != 0, pos) { return e.neg() as isize; }
     }
     let r = if append { sv.append_write(ino, fh, buf, count, &cx).map(|x| x.0) }
+            else if flags & 0o40000 != 0 { sv.fs.write_file_odirect(fscore::Ino(ino), fh, pos, buf, count, &cx) }
             else { sv.fs.write_file(fscore::Ino(ino), fh, pos, buf, count, &cx) };
     sv.drop_inode(ino);
     match r { Ok(n) => n as isize, Err(e) => e.neg() as isize }

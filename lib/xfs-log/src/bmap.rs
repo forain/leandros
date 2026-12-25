@@ -60,6 +60,8 @@ pub struct Fork {
     /// The tree as it is on disk, level 0 (leaves) first, each level left to right (empty in
     /// extents format): `store` edits it locally instead of rebuilding every block.
     pub shape: Vec<Vec<Nd>>,
+    /// The attribute fork of the inode, not its data fork.
+    pub attr: bool,
     /// Memory set aside for `store` (see `Room`).
     pub room: Room,
 }
@@ -427,12 +429,14 @@ impl Fork {
     }
 }
 
-fn fork_size(ip: &[u8]) -> usize {
-    let fo = ip[82] as usize;
-    if fo != 0 {
-        fo * 8
-    } else {
-        ip.len() - DINODE_CORE_SIZE
+/// Where the data fork, or the attribute fork, lies in the inode: first byte and size. (A fork offset behind the end: empty.)
+fn fork_at(ip: &[u8], attr: bool) -> (usize, usize) {
+    let fo = DINODE_CORE_SIZE + ip[82] as usize * 8;
+    match (attr, ip[82]) {
+        (false, 0) => (DINODE_CORE_SIZE, ip.len() - DINODE_CORE_SIZE),
+        (false, _) => (DINODE_CORE_SIZE, fo - DINODE_CORE_SIZE),
+        (true, 0) => (ip.len(), 0),
+        (true, _) => (fo.min(ip.len()), ip.len().saturating_sub(fo)),
     }
 }
 
@@ -480,13 +484,47 @@ pub(crate) fn check_exts(sb: &xfs_core::sb::Superblock, v: &[Ext]) -> Result<()>
     v.iter().try_fold(0, |prev, e| check_ext(sb, e, prev)).map(|_| ())
 }
 
+/// The attribute fork of `ino` (extents or btree format), with room for the edits of one transaction and its `store_fork`.
+pub(crate) fn load_attr<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<Fork> {
+    let ip = xl.inode_view(ino)?;
+    let mut fk = parse_fork(xl, ino, &ip, true)?;
+    let bs = xl.sb.blocksize as usize;
+    fk.room.maxb = (bs - BM_HDR) / 16;
+    fk.room.dirty = Some((0, 0));
+    cap(&mut fk.room.block, bs)?;
+    cap(&mut fk.room.root, ip.len())?;
+    Ok(fk)
+}
+
+/// An attribute fork that has nothing yet, as `load_attr` returns one.
+pub(crate) fn new_attr_fork<D: LogDev>(xl: &XLog<D>) -> Result<Fork> {
+    let bs = xl.sb.blocksize as usize;
+    let mut fk = Fork { attr: true, ..Default::default() };
+    fk.room.maxb = (bs - BM_HDR) / 16;
+    fk.room.dirty = Some((0, 0));
+    cap(&mut fk.room.block, bs)?;
+    cap(&mut fk.room.root, xl.sb.inodesize as usize)?;
+    Ok(fk)
+}
+
 fn parse<D: LogDev>(xl: &XLog<D>, ino: u64, ip: &[u8]) -> Result<Fork> {
+    parse_fork(xl, ino, ip, false)
+}
+
+fn parse_fork<D: LogDev>(xl: &XLog<D>, ino: u64, ip: &[u8], attr: bool) -> Result<Fork> {
     let (fmt, n, fk) = {
-        let dsz = fork_size(ip);
-        let n = if nr64(ip) { be64(ip, 24) } else { be32(ip, 76) as u64 };
-        (ip[5], n as usize, try_bytes(&ip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + dsz])?)
+        let (at, sz) = fork_at(ip, attr);
+        let n = match (attr, nr64(ip)) {
+            (false, true) => be64(ip, 24),
+            (false, false) | (true, true) => be32(ip, 76) as u64,
+            (true, false) => be16(ip, 80) as u64,
+        };
+        (ip[if attr { 83 } else { 5 }], n as usize, try_bytes(ip.get(at..at + sz).ok_or(LogError::Corrupt("bmap: fork offset"))?)?)
     };
-    let mut f = Fork::default();
+    let mut f = Fork { attr, ..Default::default() };
+    if fmt == 3 && fk.len() < 20 {
+        return Err(LogError::Corrupt("bmap: no room for a btree root"));
+    }
     match fmt {
         2 => {
             if n > fk.len() / 16 {
@@ -516,7 +554,7 @@ fn parse<D: LogDev>(xl: &XLog<D>, ino: u64, ip: &[u8]) -> Result<Fork> {
             f.exts.try_reserve(FORK_SLACK).map_err(|_| LogError::NoMemory)?;
             return Ok(f); // `walk` checked every extent
         }
-        _ => return Err(LogError::Unsupported("bmap: data fork format")),
+        _ => return Err(LogError::Unsupported("bmap: fork format")),
     }
     check_exts(&xl.sb, &f.exts)?;
     Ok(f)
@@ -590,7 +628,7 @@ fn lock_ags<D: LogDev>(a: &mut Alloc<D>, blocks: impl Iterator<Item = u64> + Clo
     Ok(())
 }
 
-fn free_bmbt<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fsb: u64) -> Result<()> {
+fn free_bmbt<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fsb: u64, attr: bool) -> Result<()> {
     let bb = a.xl.sb.blocksize / 512;
     let daddr = a.xl.sb.fsb_daddr(fsb);
     a.xl.buf_inval(a.tp, daddr, bb, BLFT_BTREE)?;
@@ -598,12 +636,17 @@ fn free_bmbt<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fsb: u64) -> 
     if BROKEN_NO_BMBT_RMAP.load(core::sync::atomic::Ordering::Relaxed) {
         return a.free_extent(d, e, Owner::None);
     }
-    a.free_extent(d, e, Owner::File { ino, off: 0, flags: RMAP_BMBT_BLOCK })
+    a.free_extent(d, e, bmbt_owner(ino, attr))
 }
 
-fn alloc_bmbt<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64) -> Result<u64> {
+/// The rmap owner of a block map block.
+fn bmbt_owner(ino: u64, attr: bool) -> Owner {
+    Owner::File { ino, off: 0, flags: RMAP_BMBT_BLOCK | if attr { RMAP_ATTR_FORK } else { 0 } }
+}
+
+fn alloc_bmbt<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, attr: bool) -> Result<u64> {
     let sb = a.xl.sb.clone();
-    let owner = if BROKEN_NO_BMBT_RMAP.load(core::sync::atomic::Ordering::Relaxed) { Owner::None } else { Owner::File { ino, off: 0, flags: RMAP_BMBT_BLOCK } };
+    let owner = if BROKEN_NO_BMBT_RMAP.load(core::sync::atomic::Ordering::Relaxed) { Owner::None } else { bmbt_owner(ino, attr) };
     let req = Req { minlen: 1, maxlen: 1, near: None, exact: false, owner };
     let e = a.alloc_vextent(d, sb.ino_agno(ino), &req)?.ok_or(LogError::NoSpace)?;
     Ok(((e.agno as u64) << sb.agblklog) | e.agbno as u64)
@@ -814,6 +857,8 @@ fn tree_log_blocks(shape: &[Vec<Nd>], maxb: usize, extra: usize) -> usize {
 /// the list in memory, not every leaf of the file. Only the first conversion from extents format builds the tree from the sorted
 /// list (evenly filled).
 ///
+/// For an attribute fork (`Fork::attr`) the caller has set the fork offset in the inode and cleared the fork.
+///
 /// Takes no memory of its own when the fork came from `load` and its edits were within the room reserved.
 pub fn store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork, data_delta: i64) -> Result<()> {
     let merged = norm(&mut fk.exts);
@@ -824,14 +869,14 @@ pub fn store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork
     let sb = a.xl.sb.clone();
     let bs = sb.blocksize as usize;
     let bb = sb.blocksize / 512;
-    let dsz = fork_size(a.xl.inode_mut(a.tp, ino)?);
+    let (at, dsz) = fork_at(a.xl.inode_mut(a.tp, ino)?, fk.attr);
     let n = fk.exts.len();
     let old_cnt = fk.bmbt.len() as i64;
-    let rootmax = (dsz - 4) / 16;
+    let rootmax = dsz.saturating_sub(4) / 16;
     let maxb = (bs - BM_HDR) / 16;
     let as_extents = n * 16 <= dsz;
     if !as_extents && rootmax == 0 {
-        return Err(LogError::Corrupt("bmap: the data fork has no room for a tree root"));
+        return Err(LogError::Corrupt("bmap: the fork has no room for a tree root"));
     }
     if fk.room.maxb == 0 {
         // a fork that was not loaded (a new inode's)
@@ -867,14 +912,14 @@ pub fn store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork
                 used += 1;
                 b
             }
-            None => alloc_bmbt(a, d, ino)?,
+            None => alloc_bmbt(a, d, ino, fk.attr)?,
         };
     }
     // the rest of the pool is no longer needed (their AG locks are taken in order)
     let spare = &pool[used..];
     lock_ags(a, spare.iter().copied())?;
     for &b in spare {
-        free_bmbt(a, d, ino, b)?;
+        free_bmbt(a, d, ino, b, fk.attr)?;
     }
     // build the blocks, leaves first
     root.clear();
@@ -982,12 +1027,12 @@ pub fn store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork
     fk.shape.truncate(levels);
     let new_cnt = fk.bmbt.len() as i64;
     let ip = a.xl.inode_mut(a.tp, ino)?;
-    ip[DINODE_CORE_SIZE..DINODE_CORE_SIZE + dsz].copy_from_slice(root);
-    ip[5] = if as_extents { 2 } else { 3 };
-    if nr64(ip) {
-        ip[24..32].copy_from_slice(&(n as u64).to_be_bytes());
-    } else {
-        ip[76..80].copy_from_slice(&(n as u32).to_be_bytes());
+    ip[at..at + dsz].copy_from_slice(root);
+    ip[if fk.attr { 83 } else { 5 }] = if as_extents { 2 } else { 3 };
+    match (fk.attr, nr64(ip)) {
+        (false, true) => ip[24..32].copy_from_slice(&(n as u64).to_be_bytes()),
+        (false, false) | (true, true) => ip[76..80].copy_from_slice(&(n as u32).to_be_bytes()),
+        (true, false) => ip[80..82].copy_from_slice(&u16::try_from(n).map_err(|_| LogError::Corrupt("bmap: too many attribute extents"))?.to_be_bytes()),
     }
     let nblocks = be64(ip, 64) as i64 + data_delta + (new_cnt - old_cnt);
     ip[64..72].copy_from_slice(&(nblocks as u64).to_be_bytes());
@@ -998,6 +1043,9 @@ pub fn store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mut Fork
     if !as_extents && BROKEN_NO_ROOT.load(core::sync::atomic::Ordering::Relaxed) {
         // broken on purpose: the root change is never logged (only the core)
         return a.xl.log_inode(a.tp, ino);
+    }
+    if fk.attr {
+        return a.xl.log_inode_afork(a.tp, ino);
     }
     a.xl.log_inode_fork(a.tp, ino)
 }
@@ -1099,21 +1147,30 @@ pub fn unmap_range<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &mu
     Ok(removed)
 }
 
-/// Free every block of the attribute fork of `ino` (extents format): each block's buffer is invalidated
+/// Free the tree blocks of an attribute fork that loses all its extents; their number. The caller resets the fork in the inode.
+pub(crate) fn free_tree<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &Fork) -> Result<i64> {
+    for &b in &fk.bmbt {
+        free_bmbt(a, d, ino, b, true)?;
+    }
+    Ok(fk.bmbt.len() as i64)
+}
+
+/// Free every block of the attribute fork `fk` of `ino`, and those of its tree: each block's buffer is invalidated
 /// (leaf, node and remote value blocks are metadata) and its extent freed through `d` with the
 /// attribute-fork owner flag, di_nblocks drops, and the fork is removed from the inode (forkoff 0,
 /// no extents), as xfs_attr_inactive does. The AGs must be locked (`lock_fork_ags`).
-pub fn free_attr_fork<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, exts: &[Ext]) -> Result<()> {
+pub fn free_attr_fork<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, ino: u64, fk: &Fork) -> Result<()> {
     let sb = a.xl.sb.clone();
     let bb = (sb.blocksize / 512) as u32;
     let mut freed = 0u64;
-    for e in exts {
+    for e in &fk.exts {
         for i in 0..e.len as u64 {
             a.xl.buf_inval(a.tp, sb.fsb_daddr(e.fsb + i), bb, BLFT_ATTR_LEAF)?;
         }
         a.free_extent(d, ext_of(a, e.fsb, e.len), Owner::File { ino, off: e.off, flags: RMAP_ATTR_FORK })?;
         freed += e.len as u64;
     }
+    freed += free_tree(a, d, ino, fk)? as u64;
     let nr64 = be64(a.xl.inode_view(ino)?.as_slice(), 120) & DIFLAG2_NREXT64 != 0;
     let ip = a.xl.inode_mut(a.tp, ino)?;
     let nb = be64(ip, 64);

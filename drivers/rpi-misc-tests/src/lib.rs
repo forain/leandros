@@ -693,6 +693,26 @@ mod sderase_tests {
     }
 
     #[test]
+    fn sandisk_cards_get_erase_instead_of_discard() {
+        let cid = |man: u128, oem: &[u8; 2], name: &[u8; 5]| {
+            man << 120 | (u16::from_be_bytes(*oem) as u128) << 104 | name.iter().fold(0u128, |a, &c| a << 8 | c as u128) << 64
+        };
+        assert!(discard_broken(cid(3, b"SD", b"SR128")) && discard_broken(cid(3, b"SD", b"SC16G")));
+        assert!(!discard_broken(cid(0x1B, b"SM", b"EB1QT")) && !discard_broken(cid(3, b"TM", b"SA16G")) && !discard_broken(0));
+        let mut ssr = [0u8; 64];
+        (ssr[0], ssr[10], ssr[24]) = (0x80, 9 << 4, 2);
+        let e = parse(&csd(1, 0x5B5), &ssr).unwrap();
+        let f = e.without_discard().unwrap();
+        assert_eq!((e.arg, f.arg), (1, 0));
+        // The limits are those of an erase, as for a card without DISCARD.
+        ssr[24] = 0;
+        assert_eq!(Some(f), parse(&csd(1, 0x5B5), &ssr));
+        // One unit in 63 s: no discard at all.
+        (ssr[12], ssr[13], ssr[24]) = (1, 63 << 2, 2);
+        assert!(parse(&csd(1, 0x5B5), &ssr).unwrap().without_discard().is_none());
+    }
+
+    #[test]
     fn the_time_limit_follows_the_card() {
         let mut ssr = [0u8; 64];
         (ssr[0], ssr[10]) = (0x80, 9 << 4);

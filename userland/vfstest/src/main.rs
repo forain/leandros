@@ -3263,6 +3263,8 @@ unsafe fn fmt_fd_path(b: &mut [u8; 40], fd: i32) -> usize {
 
 #[cfg(target_arch = "aarch64")] const SYS_CHDIR_: usize = 49;
 #[cfg(target_arch = "x86_64")]  const SYS_CHDIR_: usize = 80;
+#[cfg(target_arch = "aarch64")] const SYS_GETCWD_: usize = 17;
+#[cfg(target_arch = "x86_64")]  const SYS_GETCWD_: usize = 79;
 #[cfg(target_arch = "aarch64")] const SYS_TRUNCATE_: usize = 45;
 #[cfg(target_arch = "x86_64")]  const SYS_TRUNCATE_: usize = 76;
 const O_PATH_X: i32 = 0o10000000;
@@ -5835,6 +5837,26 @@ unsafe fn test_pathsem_on(root: &[u8], name: &[u8]) -> bool {
         // callers that resolved with the old textual rule: chdir / truncate (and so mount, chroot, statfs, setxattr)
         chk!(b"chdir f/", syscall1(SYS_CHDIR_, ps_p(&mut b[1], base, b"/f/")) as isize, -20);
         chk!(b"chdir lf/", syscall1(SYS_CHDIR_, ps_p(&mut b[1], base, b"/lf/")) as isize, -20);
+        // The working directory is the directory a link leads to, by its own name; `..` goes up from there.
+        {
+            let (mut was, mut now) = ([0u8; 256], [0u8; 256]);
+            syscall2(SYS_GETCWD_, was.as_mut_ptr() as usize, 256);
+            let mut at = |tail: &[u8]| { // 1: getcwd says `base` + `tail`
+                let n = syscall2(SYS_GETCWD_, now.as_mut_ptr() as usize, 256) as isize;
+                (n == (base.len() + tail.len() + 1) as isize && now.starts_with(base) && now[base.len()..].starts_with(tail)) as isize
+            };
+            chk!(b"chdir ls", syscall1(SYS_CHDIR_, ps_p(&mut b[1], base, b"/ls")) as isize, 0);
+            chk!(b"getcwd after chdir ls", at(b"/d"), 1);
+            chk!(b"chdir sub", syscall1(SYS_CHDIR_, b"sub\0".as_ptr() as usize) as isize, 0);
+            chk!(b"getcwd after chdir sub", at(b"/d/sub"), 1);
+            chk!(b"chdir ls/sub", syscall1(SYS_CHDIR_, ps_p(&mut b[1], base, b"/ls/sub")) as isize, 0);
+            chk!(b"getcwd after chdir ls/sub", at(b"/d/sub"), 1);
+            chk!(b"chdir ls2", syscall1(SYS_CHDIR_, ps_p(&mut b[1], base, b"/ls2")) as isize, 0);
+            chk!(b"getcwd after chdir ls2", at(b"/d/sub"), 1);
+            chk!(b"chdir .. from ls2", syscall1(SYS_CHDIR_, b"..\0".as_ptr() as usize) as isize, 0);
+            chk!(b"getcwd after ..", at(b"/d"), 1);
+            chk!(b"chdir back", syscall1(SYS_CHDIR_, was.as_ptr() as usize) as isize, 0);
+        }
         chk!(b"truncate f/", syscall2(SYS_TRUNCATE_, ps_p(&mut b[1], base, b"/f/"), 0) as isize, -20);
         chk!(b"truncate lf/", syscall2(SYS_TRUNCATE_, ps_p(&mut b[1], base, b"/lf/"), 0) as isize, -20);
         chk!(b"truncate missing/", syscall2(SYS_TRUNCATE_, ps_p(&mut b[1], base, b"/missing/"), 0) as isize, -2);

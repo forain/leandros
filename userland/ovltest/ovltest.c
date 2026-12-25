@@ -775,33 +775,15 @@ static void group_S(const char *tag)
     char c[NAME_N], p[256], q[256], b[64];
     OPQ = UX ? "user.overlay.opaque" : "trusted.overlay.opaque";
     const char *t = UX ? "ux" : "tx";
-    int tmpl = !strcmp(tag, "tmproot");   /* a legacy-tmpfs layer has no redirect target: a shared write is ENODEV */
+    int tmpl = !strcmp(tag, "tmproot");   /* files of the built-in /tmp: mapped as its objects, which the two counters do not count */
 #define T(what, expr) do { snprintf(c, sizeof c, "%s_S%s_%s", tag, t, what); errno = 0; check(c, (expr)); } while (0)
     build_rw_tree();
     T("mount", rw_mount(0) == 0);
-    if (tmpl) {
-        P(p, sizeof p, "M/sm"); int fd = open(p, O_RDWR); T("enodev_open", fd >= 0);
-        if (fd >= 0) {
-            char *m = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); int e1 = errno;
-            T("enodev_shared_rw", m == MAP_FAILED && e1 == ENODEV);
-            if (m != MAP_FAILED) munmap(m, 8192);
-            m = mmap(NULL, 8192, PROT_READ, MAP_SHARED, fd, 0); int e2 = errno;
-            T("enodev_shared_ro_on_rdwr", m == MAP_FAILED && e2 == ENODEV);   /* mprotect-upgradable: refused too */
-            if (m != MAP_FAILED) munmap(m, 8192);
-            close(fd);
-            fd = open(p, O_RDONLY);
-            m = fd >= 0 ? mmap(NULL, 8192, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
-            T("enodev_shared_ro_fallback_ok", m != MAP_FAILED && m[0] == 'a');
-            if (m != MAP_FAILED) munmap(m, 8192);
-            if (fd >= 0) close(fd);
-        }
-        um(); return;
-    }
     /* 0: a program is run from the layer's pages, also after the file was replaced by a copy in the upper layer */
     copy_prog("L1/prog");
     { long r0 = pcnt("ovl_map_redirect "); P(p, sizeof p, "M/prog");
       T("exec", run_prog(p) == 0);
-      T("exec_layer_pages", r0 >= 0 && pcnt("ovl_map_redirect ") > r0);
+      T("exec_layer_pages", tmpl || (r0 >= 0 && pcnt("ovl_map_redirect ") > r0));
       T("exec_copied_up", chmod(p, 0700) == 0 && exists("U/prog") && run_prog(p) == 0);
       P(p, sizeof p, "U/prog"); T("exec_upper_path", run_prog(p) == 0); }
     long red0 = pcnt("ovl_map_redirect ");
@@ -824,12 +806,19 @@ static void group_S(const char *tag)
     memcpy(m, "SHARED", 6);
     /* 4: msync, remount: persisted, lower intact */
     T("smap_msync", msync(m, 8192, MS_SYNC) == 0);
-    munmap(m, 8192); close(fd);
+    /* the mapping holds the mount after its descriptor is closed */
+    close(fd);
+    { int r = umount(MPT), e = errno; T("smap_umount_ebusy", r == -1 && e == EBUSY); if (r == 0) { munmap(m, 8192); return; } }
+    T("smap_after_close", has_at("M/sm", 0, "SHARED"));
+    /* a private mapping shows what was stored through the shared one */
+    { P(p, sizeof p, "M/sm"); int pfd = open(p, O_RDONLY); char *pm = pfd >= 0 ? mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, pfd, 0) : MAP_FAILED;
+      T("smap_private_sees", pm != MAP_FAILED && !memcmp(pm, "SHARED", 6)); if (pm != MAP_FAILED) munmap(pm, 4096); if (pfd >= 0) close(pfd); }
+    munmap(m, 8192);
     um();
     T("smap_remount", rw_mount(0) == 0);
     T("smap_persisted", has_at("M/sm", 0, "SHARED") && has_at("M/sm", 4096, "PAGE2") && has_at("U/sm", 0, "SHARED") && has_at("U/sm", 100, "UPPERX"));
     T("smap_lower_intact", has_at("L1/sm", 0, "aaaaaaaa") && has_at("L1/sm", 100, "aaaaaa"));
-    T("smap_counter_redirect", red0 >= 0 && pcnt("ovl_map_redirect ") > red0);
+    T("smap_counter_redirect", tmpl || (red0 >= 0 && pcnt("ovl_map_redirect ") > red0));
     /* 5: munmap with no msync: write-back through the real fs */
     P(p, sizeof p, "M/sm5"); fd = open(p, O_RDWR); m = fd >= 0 ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     T("smap_munmap_map", m != MAP_FAILED);
@@ -1235,17 +1224,18 @@ static void group_K(const char *tag)
 static volatile int *f_sh;
 /* "other" has the marks of a metadata-only copy (trusted.overlay.*); set before the fork. */
 static int f_marks;
-static const char *const f_names[] = { "who", "hang", "slow", "slow2", "other" };     /* nodes 2.. */
+static const char *const f_names[] = { "who", "hang", "slow", "slow2", "other", "updir", "wkdir" };     /* nodes 2.. */
 /* Root: "who" (a read answers "<uid> <pid> <requests so far with a uid other than 0>"; LOOKUPs do not
  * count, Linux revalidates a name as the caller), "hang" (reads are never answered), "slow" and "slow2" (reads are answered
- * when f_sh[0] is set; other requests meanwhile) and "other". */
+ * when f_sh[0] is set; other requests meanwhile), "other" and two empty directories. */
 static void f_daemon(int fd)
 {
     static uint8_t rq[1 << 17]; unsigned bad = 0; uint64_t held[16]; int nheld = 0;
     struct in { uint32_t len, op; uint64_t unique, node; uint32_t uid, gid, pid, pad; } *h = (void *)rq;
 #define P4(o, v) do { uint32_t v_ = (v); memcpy(b + (o), &v_, 4); } while (0)
 #define P8(o, v) do { uint64_t v_ = (v); memcpy(b + (o), &v_, 8); } while (0)
-#define AT(o, n) do { P8(o, n); P8((o) + 8, (n) == 1 ? 0 : FD_SZ); P4((o) + 60, (n) == 1 ? 040755 : 0100644); P4((o) + 64, 1); P4((o) + 80, 4096); } while (0)
+#define F_DIR(n) ((n) == 1 || (n) >= 7)
+#define AT(o, n) do { P8(o, n); P8((o) + 8, F_DIR(n) ? 0 : FD_SZ); P4((o) + 60, F_DIR(n) ? 040755 : 0100644); P4((o) + 64, 1); P4((o) + 80, 4096); } while (0)
     for (;;) {
         if (f_sh && nheld) {
             struct pollfd pf = { fd, POLLIN, 0 };
@@ -1264,7 +1254,7 @@ static void f_daemon(int fd)
         if (h->uid && (h->op == 3 || h->op == 14 || h->op == 15 || h->op == 27 || h->op == 28)) bad++;
         switch (h->op) {
         case 26: P4(0, 7); P4(4, 31); P4(8, 65536); P4(20, 65536); P4(24, 1); len = 64; break;  /* INIT */
-        case 1: { uint64_t i = 0; for (unsigned k = 0; k < 5; k++) if (!strcmp((char *)(h + 1), f_names[k])) i = k + 2;   /* LOOKUP */
+        case 1: { uint64_t i = 0; for (unsigned k = 0; k < 7; k++) if (!strcmp((char *)(h + 1), f_names[k])) i = k + 2;   /* LOOKUP */
             if (h->node != 1 || !i) { err = -ENOENT; break; }
             P8(0, i); AT(40, i); len = 128; break; }
         case 3: AT(16, h->node); len = 104; break;                    /* GETATTR */
@@ -1297,6 +1287,7 @@ static void f_daemon(int fd)
         write(fd, out, l);
     }
 #undef AT
+#undef F_DIR
 #undef P4
 #undef P8
 }
@@ -1602,6 +1593,18 @@ static int ns_child(uid_t uid)
       if (umount(MPT) == 0 || errno != EBUSY) return 15;
       close(fd); }
     P(p, sizeof p, "U/nf"); if (stat(p, &sb) || sb.st_uid != geteuid()) return 16;
+    /* Open files of the writable layer, one removed and one replaced: the descriptors go on, and nothing stays in the workdir. */
+    { char q[256], b[4]; int fd[2]; P(q, sizeof q, "M/nf2");
+      for (int i = 0; i < 2; i++) {
+          P(p, sizeof p, "M/nf"); fd[i] = open(p, O_RDWR | O_CREAT | O_TRUNC, 0644);
+          if (fd[i] < 0 || write(fd[i], "abc", 3) != 3) return 20;
+          if (i) { int n = open(q, O_WRONLY | O_CREAT, 0644); if (n < 0 || close(n) || rename(q, p)) return 21; } else if (unlink(p)) return 21;
+          if (fstat(fd[i], &sb) || sb.st_nlink != 0 || sb.st_size != 3) { printf("# after the removal: errno=%d nlink=%d\n", errno, (int)sb.st_nlink); return 22; }
+          if (fchmod(fd[i], 0600) || fstat(fd[i], &sb) || (sb.st_mode & 0777) != 0600 || pread(fd[i], b, 3, 0) != 3 || memcmp(b, "abc", 3)) return 23;
+      }
+      if (stat(p, &sb) || sb.st_size != 0 || sb.st_nlink != 1) return 24;
+      close(fd[0]); close(fd[1]);
+      if (uid == 0 && w_scrap() != 0) return 25; }
     if (umount(MPT)) return 17;
     if (!absent("M/f")) return 18;
     /* Mounted when the namespace goes away: nothing may keep it. */
@@ -1850,6 +1853,11 @@ static void marks(const char *tag)
     snprintf(o, sizeof o, "fd=%d,rootmode=40000,user_id=0,group_id=0,allow_other", fd);
     P(p, sizeof p, "F"); T("marks_mount_fuse", mount("ovlf", p, "fuse.ovlf", 0, o) == 0);
     close(fd);
+    /* its server knows no whiteouts and no attributes: not a writable layer */
+    snprintf(o, sizeof o, "lowerdir=%s/L1,upperdir=%s/F/who,workdir=%s/F/slow", B, B, B);
+    T("fuse_upper_file", mnt(o) == -1 && errno == ENOTDIR);
+    snprintf(o, sizeof o, "lowerdir=%s/L1,upperdir=%s/F/updir,workdir=%s/F/wkdir", B, B, B);
+    T("fuse_upper_refused", mnt(o) == -1 && errno == EINVAL);
     snprintf(o, sizeof o, "lowerdir=%s/F:%s/L1", B, B);
     T("marks_fuse_root_mount", mnt(o) == 0);
     { struct stat sb; P(p, sizeof p, "M/other"); T("marks_fuse_root_metacopy", lstat(p, &sb) == -1 && errno == EPERM); }

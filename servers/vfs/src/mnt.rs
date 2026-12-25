@@ -90,6 +90,8 @@ pub struct Mnt {
 }
 
 impl Mnt {
+    /// The `st_dev` of its root, for mountinfo.
+    fn dev(&self) -> u64 { sb_dev(self.sb).or_else(|| crate::dev_of_backing(&self.root)).unwrap_or(self.id as u64) }
     /// A copy, or ENOMEM (this runs under the namespace lock, where the heap cannot wait).
     fn try_clone(&self) -> Result<Mnt, i32> {
         Ok(Mnt { id: self.id, made: self.made, parent: self.parent, mp: boxed(&self.mp)?, root: boxed(&self.root)?, sb: self.sb,
@@ -1126,6 +1128,7 @@ fn take_tree(t: &mut Vec<Mnt>, id: u32, sbs: &mut Vec<SbId>, left: &mut Vec<Gone
 pub fn umount(ns: NsId, target: &[u8], detach: bool, id: Option<u32>) -> Result<(), i32> {
     // (The sweep is not for under the lock; few go at a time.)
     if !gone_room(16) { return Err(-12); }
+    let _run = sched::ksync::must_finish(); // the mounts are gone before their superblocks are
     let dead_sbs: Vec<SbId> = {
         let mut g = NS.edit();
         let t = &mut g.get_mut(&ns).ok_or(-22)?.mnts;
@@ -1245,8 +1248,13 @@ pub fn release(ns: NsId) {
 }
 
 /// Free the trees of namespaces that died under the scheduler lock, then
-/// make their ids reusable.
-pub fn reap() { sched::ns::reap(|id| release(id)); }
+/// make their ids reusable. To the end also when the process is killed meanwhile: `ns::reap` has taken them all off its list, so
+/// nobody would find them again. No wait in there outlasts a kill (see `sb_put`'s users).
+pub fn reap() {
+    if !sched::ns::has_zombies() { return; }
+    let _run = sched::ksync::must_finish();
+    sched::ns::reap(|id| release(id));
+}
 
 /// Run `f` on `ns`'s table (leaf lock held: no sched or port calls inside).
 pub fn with_ns<R>(ns: NsId, f: impl FnOnce(&mut MntNs) -> R) -> Option<R> {
@@ -1382,7 +1390,7 @@ fn push_mountpoint(v: &mut Text, t: &[Mnt], mut i: usize) {
 pub fn ns_mnt_id_of_dev(ns: NsId, dev: u64) -> Option<u32> {
     let g = NS.lock();
     let t = &g.get(&ns)?.mnts;
-    t.iter().find(|m| sb_dev(m.sb).unwrap_or(m.id as u64) == dev).map(|m| m.id)
+    t.iter().find(|m| m.dev() == dev).map(|m| m.id)
 }
 
 pub fn render_tree(ns: NsId, info: bool, out: &mut Text) -> bool {
@@ -1393,7 +1401,7 @@ pub fn render_tree(ns: NsId, info: bool, out: &mut Text) -> bool {
         // On a directory that was moved out of the mount it is in: no path to show.
         if out_of_tree(t, i) { continue; }
         let fuse = if m.fstype.starts_with("fuse") { crate::find_mount_port(&m.root).and_then(|p| fuse.iter().find(|f| f.0 == p)) } else { None };
-        let dev = sb_dev(m.sb).unwrap_or(m.id as u64);
+        let dev = m.dev();
         let (dmaj, dmin) = crate::dev_major_minor(dev);
         // Never print the hidden pool: the source of a pool-backed mount is its
         // fstype, and its root is relative to the instance directory.
@@ -1510,6 +1518,8 @@ pub fn sb_put(id: SbId) -> bool {
         let Some(i) = t.iter().position(|e| e.id == id) else { return false };
         if t[i].refs > 1 { t[i].refs -= 1; None } else { Some(t.remove(i)) }
     };
+    // Nobody else knows it any more: when the process is killed while this waits (an overlay writes its files back), it goes on.
+    let _run = dead.is_some().then(sched::ksync::must_finish);
     match dead { Some(e) => { crate::anon_dev_free(e.dev); crate::inotify_unmounted(&e.root); if let Some(f) = e.destroy { f(&e.root); } true } None => false }
 }
 
@@ -2264,6 +2274,9 @@ pub fn mount_info(path: &[u8]) -> Option<(&'static str, u8)> {
     ALIASES.lock().iter().find(|a| a.mountpoint == path).map(|a| (a.fstype, a.flags & ENFORCED))
 }
 
+/// Is the mount `id` a bind mount, and not one that a file system got when it was mounted?
+pub fn is_bind(id: u32) -> bool { !ALIASES.lock().iter().any(|a| a.gen == id && a.fstype != "none") }
+
 /// The mount point of the ns-0 mount with identity `id` when it shows just `source`.
 pub fn mountpoint_of(id: u32, source: &[u8]) -> Option<Vec<u8>> {
     if let Some(a) = ALIASES.lock().iter().find(|a| a.gen == id && a.source == source) { return Some(a.mountpoint.clone()); }
@@ -2333,15 +2346,17 @@ pub fn ns_src(p: &[u8]) -> Option<(u8, u16)> {
 /// Mount points made by self-binds (for `ns0_mountpoints`).
 pub fn self_binds() -> Result<Vec<(Vec<u8>, u64)>, i32> { copy_of(&SELF_BINDS, |m| Ok((copy(&m.0)?, m.4))) }
 /// `f` of every entry of a table, whose copy is allocated without the lock.
-fn copy_of<T, R>(t: &Mutex<Vec<T>>, f: impl Fn(&T) -> Result<R, i32>) -> Result<Vec<R>, i32> {
+fn copy_of<T, R>(t: &Mutex<Vec<T>>, f: impl Fn(&T) -> Result<R, i32>) -> Result<Vec<R>, i32> { some_of(t, |_| true, f) }
+/// The same of the entries that `pick` takes: no memory is asked for when there are none.
+fn some_of<T, R>(t: &Mutex<Vec<T>>, pick: impl Fn(&T) -> bool, f: impl Fn(&T) -> Result<R, i32>) -> Result<Vec<R>, i32> {
     let mut v = Vec::new();
     loop {
         let g = t.lock();
-        if v.capacity() >= g.len() {
-            for e in g.iter() { push(&mut v, f(e)?)?; }
+        let want = g.iter().filter(|e| pick(e)).count();
+        if v.capacity() >= want {
+            for e in g.iter().filter(|e| pick(e)) { push(&mut v, f(e)?)?; }
             return Ok(v);
         }
-        let want = g.len();
         drop(g);
         v = grown(want)?;
     }
@@ -2426,15 +2441,24 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
 }
 
 /// The superblock id when `p` names a devpts instance, or names or lies below the queues of an IPC namespace.
-fn own_inst(p: &[u8]) -> Option<u32> { crate::devpts::inst_of_backing(p).or_else(|| crate::mqueue::inst_of(p)) }
+fn own_inst(p: &[u8]) -> Option<u32> { crate::devpts::inst_of_backing(p).or_else(|| crate::mqueue::inst_of(p)).or_else(|| overlay_inst_of(p)) }
 
-/// The superblock id when `p` names (or lies below) a tmpfs instance root
-/// `/.leandros-sb/tmpfs/<id>`.
-pub fn tmpfs_inst_of(p: &[u8]) -> Option<u32> {
-    let r = p.strip_prefix(b"/.leandros-sb/tmpfs/".as_slice())?;
+/// The superblock id when `p` names or lies below an overlay's own root `/.leandros-sb/overlay/<id>`.
+pub fn overlay_inst_of(p: &[u8]) -> Option<u32> { inst_below(p, b"/.leandros-sb/overlay/") }
+fn inst_below(p: &[u8], dir: &[u8]) -> Option<u32> {
+    let r = p.strip_prefix(dir)?;
     let end = r.iter().position(|&c| c == b'/').unwrap_or(r.len());
     core::str::from_utf8(&r[..end]).ok()?.parse().ok()
 }
+/// [`tmpfs_sb_at`] for an overlay with a root of its own.
+pub fn overlay_sb_at(mountpoint: &[u8]) -> Option<(u32, u32)> {
+    let sb = { let t = ALIASES.lock(); t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| overlay_inst_of(&a.source))? };
+    Some((sb, super::sb_refs(sb)?))
+}
+
+/// The superblock id when `p` names (or lies below) a tmpfs instance root
+/// `/.leandros-sb/tmpfs/<id>`.
+pub fn tmpfs_inst_of(p: &[u8]) -> Option<u32> { inst_below(p, b"/.leandros-sb/tmpfs/") }
 
 /// The tmpfs instance exposed by the alias mounted exactly at `mountpoint`, with its reference count
 /// (1 = this is the instance's last mount).
@@ -2553,6 +2577,19 @@ pub fn any_mountpoint_below(prefix: &[u8]) -> bool {
     ALIASES.lock().iter().any(|a| a.mountpoint != prefix && under(&a.mountpoint, prefix))
         || SELF_BINDS.lock().iter().any(|m| m.0.as_slice() != prefix && under(&m.0, prefix))
 }
+
+/// The alias and bind mounts made at a name below `mp`, that of the mount `id`, after it: (mount point, id), deepest first. (An older
+/// one is covered by it.) An umount asks this: it must not need memory for the mounts that lie elsewhere.
+pub fn mounts_below(id: u32, mp: &[u8]) -> Result<Vec<(Vec<u8>, u32)>, i32> {
+    let since = made(id);
+    let hit = |p: &[u8], made: u64| made > since && p != mp && under(p, mp);
+    let mut all = some_of(&ALIASES, |a| hit(&a.mountpoint, a.made), |a| Ok((copy(&a.mountpoint)?, a.gen)))?;
+    for m in some_of(&SELF_BINDS, |m| hit(&m.0, m.4), |m| Ok((copy(&m.0)?, m.2)))? { push(&mut all, m)?; }
+    all.sort_unstable_by_key(|m| core::cmp::Reverse(m.0.len()));
+    Ok(all)
+}
+/// A file system was mounted by a name that leads through an alias mount: an umount of that one which has not seen it looks again.
+pub fn mounted_through() { changed(); }
 
 /// The instance of `device` served at prefix `old` leaves it (its primary mount is being unmounted while the f2fs alias mounted at `mp`
 /// keeps it alive): the alias at `mp` becomes the instance's place, `new` = the backing path of the directory `mp` stands on.
@@ -2714,6 +2751,15 @@ pub fn reverse(path: &[u8], root: Option<&[u8]>) -> Option<Vec<u8>> {
         .map(|a| rebase(path, &a.source, &a.mountpoint))
 }
 
+/// The name of the hidden path `path` below the mount of a superblock that shows it, the mount `id` if that one does. None for the root
+/// of a superblock: its mounts are listed themselves.
+pub fn shown_below(path: &[u8], id: u32) -> Option<Vec<u8>> {
+    let t = ALIASES.lock();
+    t.iter().filter(|a| crate::mnt::is_sb_path(&a.source) && path.len() > a.source.len() && under(path, &a.source))
+        .max_by_key(|a| (a.gen == id, a.source.len()))
+        .map(|a| rebase(path, &a.source, &a.mountpoint))
+}
+
 /// Does namespace path `path` lie under some alias mount point, or a self bind made nosuid? Every alias
 /// mount is nosuid: they put the kernel's own trees (/proc, /dev, /sys) and
 /// bind-mounted host directories (/tmp, /home) into chroot jails, and no
@@ -2751,9 +2797,9 @@ pub fn honours_suid(id: u32) -> bool {
     SELF_BINDS.lock().iter().find(|m| m.2 == id).map_or(false, |m| m.1 & super::MNT_NOSUID == 0)
 }
 
-/// Is `id` a further mount of an f2fs volume, and do set-ID bits count on it?
+/// Is `id` a further mount of an f2fs volume or an overlay with a root of its own, and do set-ID bits count on it?
 pub fn suid_volume(id: u32) -> bool {
-    ALIASES.lock().iter().any(|a| a.gen == id && a.fstype == "f2fs" && a.suid && a.flags & super::MNT_NOSUID == 0)
+    ALIASES.lock().iter().any(|a| a.gen == id && matches!(a.fstype, "f2fs" | "overlay") && a.suid && a.flags & super::MNT_NOSUID == 0)
 }
 
 /// The mount point of the alias whose mount point is exactly `path`.
@@ -2769,16 +2815,17 @@ pub fn entries() -> Result<Vec<(Vec<u8>, Vec<u8>, &'static str, Vec<u8>, u64)>, 
 }
 
 /// One alias or self-bind mount, for /proc/mounts.
-pub struct Row { pub device: Vec<u8>, pub mountpoint: Vec<u8>, pub fstype: &'static str, pub sb: Option<u32> }
+pub struct Row { pub device: Vec<u8>, pub mountpoint: Vec<u8>, pub fstype: &'static str, pub sb: Option<u32>,
+    /** The `st_dev` of what is mounted. */ pub dev: Option<u64> }
 
 /// `f` for every alias, then every self-bind, that is mounted now and still is when its turn comes. No lock is held in `f`, and
 /// memory is only taken while no lock is held: the ids first, then one mount at a time. False: no memory.
 pub fn each(f: &mut dyn FnMut(&Row)) -> bool {
-    let mut row = Row { device: Vec::new(), mountpoint: Vec::new(), fstype: "none", sb: None };
-    each_of(&ALIASES, |a| a.gen, |a| (&a.device, &a.mountpoint, a.fstype, tmpfs_inst_of(&a.source)), &mut row, f)
-        && each_of(&SELF_BINDS, |m| m.2, |m| (b"none", &m.0, "none", None), &mut row, f)
+    let mut row = Row { device: Vec::new(), mountpoint: Vec::new(), fstype: "none", sb: None, dev: None };
+    each_of(&ALIASES, |a| a.gen, |a| (&a.device, &a.mountpoint, a.fstype, tmpfs_inst_of(&a.source).or_else(|| overlay_inst_of(&a.source)), &a.source), &mut row, f)
+        && each_of(&SELF_BINDS, |m| m.2, |m| (b"none", &m.0, "none", None, &m.0), &mut row, f)
 }
-fn each_of<T>(tab: &Mutex<Vec<T>>, id: fn(&T) -> u32, get: for<'a> fn(&'a T) -> (&'a [u8], &'a [u8], &'static str, Option<u32>),
+fn each_of<T>(tab: &Mutex<Vec<T>>, id: fn(&T) -> u32, get: for<'a> fn(&'a T) -> (&'a [u8], &'a [u8], &'static str, Option<u32>, &'a [u8]),
               row: &mut Row, f: &mut dyn FnMut(&Row)) -> bool {
     let mut ids: Vec<u32> = Vec::new();
     loop {
@@ -2796,12 +2843,12 @@ fn each_of<T>(tab: &Mutex<Vec<T>>, id: fn(&T) -> u32, get: for<'a> fn(&'a T) -> 
                 let t = tab.lock();
                 // Entries only move towards the front (removals): look from where it was.
                 let Some(e) = t.iter().take(i + 1).rev().find(|e| id(e) == want) else { break };
-                let (d, m, fs, sb) = get(e);
+                let (d, m, fs, sb, root) = get(e);
                 if super::moves::is_out(m) { break; }
                 if d.len() <= row.device.capacity() && m.len() <= row.mountpoint.capacity() {
                     row.device.clear(); row.device.extend_from_slice(d);
                     row.mountpoint.clear(); row.mountpoint.extend_from_slice(m);
-                    (row.fstype, row.sb) = (fs, sb);
+                    (row.fstype, row.sb, row.dev) = (fs, sb, crate::dev_of_backing(root));
                     drop(t);
                     f(row);
                     break;

@@ -331,6 +331,21 @@ pub fn serial_reset_hook() -> Option<fn(u8, bool, u64)> {
 /// The PM block exists and is mapped (the restart path may write PM_RSTS).
 pub fn pm_ok() -> bool { PM_OK.load(Ordering::Acquire) }
 
+/// Log how the firmware says it started this kernel: the partition it chose, the
+/// PM_RSTS it found and whether the tryboot flag was set. Nothing after a kexec.
+fn note_firmware_boot() {
+    let Some(f) = crate::kenv::dtb_blob().and_then(crate::rpi_misc_logic::fwboot::parse) else { return };
+    line(|b| {
+        b.s("[pifw] firmware boot:");
+        for (n, v) in [(" partition=", f.partition), (" tryboot=", f.tryboot)] {
+            b.s(n);
+            match v { Some(v) => b.u(v as u64), None => b.s("?") };
+        }
+        b.s(" pm_rsts=");
+        match f.pm_rsts { Some(v) => b.x(v as u64), None => b.s("?") };
+    });
+}
+
 /// Log the one-shot boot-partition request this boot came from (PM_RSTS
 /// partition field, set by `reboot N` on Linux or LeandrOS) and clear it, so
 /// a later watchdog/panic reset boots the firmware default (autoboot.txt's
@@ -448,6 +463,7 @@ fn wdt_init(cmdline: &str) {
         _ => {}
     }
     PM_OK.store(true, Ordering::Release);
+    note_firmware_boot();
     note_boot_partition();
     let was = crate::rpi_pm::with(|r| crate::rpi_misc_logic::pm::is_running(r)).unwrap_or(false);
     line(|b| { b.s("[pifw] PM watchdog already running at boot: ").s(if was { "yes" } else { "no" }); });

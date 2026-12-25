@@ -119,6 +119,7 @@ def run(arch, which, run_id):
     alt = "altset" in which
     sockdir = tempfile.TemporaryDirectory(prefix="usbalt-") if alt else None
     if alt:
+        usbaltdev.selftest(False); usbaltdev.selftest(True)
         path = os.path.join(sockdir.name, "s")
         listener = usbaltdev.serve(path)
         extra += usbaltdev.qemu_args(path, "xhs.0", 5)
@@ -145,6 +146,7 @@ def run(arch, which, run_id):
             an = next((p for p, v in n.items() if v == f"{usbaltdev.VID:04x}:{usbaltdev.PID:04x}"), None)
             if an is None: ok = False; print("FAIL: no usbfs node for the device with alternate settings")
             else: ok &= verdict("altset", sh(f"usbfstest altset {an}", 120), [r"ALTSET_DONE fails=0"])
+            print(f"altset: {sum(c.high for c in usbaltdev.conns)} of {sum(c.ids for c in usbaltdev.conns)} transfers had an id above 32 bits")
         if "kbd" in which:
             sh(f"sh -c 'usbfstest kbd {kb} > /tmp/kbd.out 2>&1 &' ; true", 20)
             t0 = time.time()

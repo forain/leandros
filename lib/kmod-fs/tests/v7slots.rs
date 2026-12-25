@@ -114,6 +114,47 @@ fn map_direct_slot_and_fallback() {
     assert_eq!(MAPPED.load(std::sync::atomic::Ordering::SeqCst), 0x7705);
 }
 
+extern "C" fn behind(sb: usize, fh: u64, pid: *mut u32, fd: *mut u64) -> i32 {
+    if fh == 0 { return 0; }
+    unsafe { *pid = sb as u32; *fd = fh + 1; }
+    1
+}
+
+#[test]
+fn backing_fd_slot_and_fallback() {
+    let mut t = table(info);
+    t.backing_fd = Some(behind);
+    let ops = Box::leak(Box::new(t));
+    let fs = ModFs::new("v7bf", KSb { ops, sb: 0x7b00 }, None).unwrap();
+    assert_eq!((fs.backing_fd(Fh(6)), fs.backing_fd(Fh(0))), (Some((0x7b00, 7)), None));
+    let ops = Box::leak(Box::new(table(info)));
+    assert_eq!(ModFs::new("v7bf0", KSb { ops, sb: 0x7c00 }, None).unwrap().backing_fd(Fh(6)), None);
+}
+
+extern "C" fn rd(_sb: usize, _ino: u64, _fh: u64, _off: u64, _dst: *mut u8, _len: usize, _cx: *const Cx) -> i64 { 1 }
+extern "C" fn wr(_sb: usize, _ino: u64, _fh: u64, _off: u64, _src: *const u8, _len: usize, _cx: *const Cx) -> i64 { 2 }
+extern "C" fn rd_od(sb: usize, ino: u64, fh: u64, off: u64, _dst: *mut u8, len: usize, _cx: *const Cx) -> i64 { if off == 9 { return -5; } (sb as u64 + ino + fh + off + len as u64) as i64 }
+extern "C" fn wr_od(sb: usize, ino: u64, fh: u64, off: u64, _src: *const u8, len: usize, _cx: *const Cx) -> i64 { if off == 9 { return -28; } 1 + (sb as u64 + ino + fh + off + len as u64) as i64 }
+
+#[test]
+fn odirect_slots_and_fallback() {
+    let mut t = table(info);
+    t.read_file = Some(rd); t.write_file = Some(wr);
+    t.read_file_odirect = Some(rd_od); t.write_file_odirect = Some(wr_od);
+    let fs = ModFs::new("v7od", KSb { ops: Box::leak(Box::new(t)), sb: 0x7000 }, None).unwrap();
+    let (mut b, cx) = ([0u8; 4], Cx::root());
+    let p = b.as_mut_ptr();
+    assert_eq!(fs.read_file_odirect(Ino(0x100), Fh(0x20), 8, p, 4, &cx), Ok(0x712c));
+    assert_eq!(fs.write_file_odirect(Ino(0x100), Fh(0x20), 8, p, 4, &cx), Ok(0x712d));
+    assert_eq!(fs.read_file_odirect(Ino(1), Fh(1), 9, p, 4, &cx), Err(Errno(5)));
+    assert_eq!(fs.write_file_odirect(Ino(1), Fh(1), 9, p, 4, &cx), Err(Errno(28)));
+    assert_eq!((fs.read_file(Ino(1), Fh(1), 9, p, 4, &cx), fs.write_file(Ino(1), Fh(1), 9, p, 4, &cx)), (Ok(1), Ok(2)));
+    let mut t = table(info);
+    t.read_file = Some(rd); t.write_file = Some(wr);
+    let fs = ModFs::new("v7od0", KSb { ops: Box::leak(Box::new(t)), sb: 0x7100 }, None).unwrap();
+    assert_eq!((fs.read_file_odirect(Ino(1), Fh(1), 9, p, 4, &cx), fs.write_file_odirect(Ino(1), Fh(1), 9, p, 4, &cx)), (Ok(1), Ok(2)));
+}
+
 extern "C" fn sample(sb: usize, ino: u64) -> u32 { sb as u32 + ino as u32 }
 extern "C" fn late(_sb: usize, _ino: u64, since: *mut u32) -> i32 { unsafe { if *since == 4 { return 0; } *since = 4; } -28 }
 

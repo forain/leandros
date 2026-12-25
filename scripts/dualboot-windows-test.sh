@@ -3,7 +3,10 @@
 # (scripts/dualboot-fixture/windows-disk.py): no Windows, but its partitions, boot manager file and an NTFS volume.
 #
 #  1. a hibernated Windows: check-windows and the install refuse, the disk stays the same byte for byte;
-#  2. a Windows that is shut down: without --windows the install refuses and names the option; a dry run with it passes the
+#     Then the same for a disk with a volume that Windows wants to check, one of a hibernated Windows elsewhere and one
+#     encrypted with BitLocker; each is named with its reason;
+#  2. `shrink` refuses the Windows volume and says how Windows makes room: LeandrOS never changes a Windows volume.
+#     A Windows that is shut down: without --windows the install refuses and names the option; a dry run with it passes the
 #     gates for Windows and Secure Boot, prints the plan and writes nothing;
 #  3. the install into the free space: Windows' partitions, their bytes and its files on the ESP are the same afterwards, and
 #     the last lines say how to add the boot entry in Windows;
@@ -24,7 +27,7 @@ STATE="/tmp/leandros-$RUN_ID-ssh"
 export LEANDROS_REMOTE="qemu:$RUN_ID"
 REMOTE="python3 $ROOT/scripts/remote.py"
 DISK="python3 $ROOT/scripts/dualboot-fixture/windows-disk.py"
-IMAGES="stick hibernated hibernated-before windows windows-before scratch"
+IMAGES="stick hibernated hibernated-before refused refused-before windows windows-before scratch"
 QPID=""
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "ok: $*"; }
@@ -68,6 +71,7 @@ no_images
 STICK="$WORK/stick.img"
 "$ROOT/scripts/write-usb.sh" "$ARCH" --image "$STICK" --gpt >"$WORK/write-usb.log" 2>&1 || { tail -5 "$WORK/write-usb.log"; fail "write-usb.sh"; }
 $DISK make "$WORK/hibernated.img" hibernated; clone_cp "$WORK/hibernated.img" "$WORK/hibernated-before.img"
+$DISK make "$WORK/refused.img" refused; clone_cp "$WORK/refused.img" "$WORK/refused-before.img"
 $DISK make "$WORK/windows.img" clean; clone_cp "$WORK/windows.img" "$WORK/windows-before.img"
 
 echo "== a hibernated Windows"
@@ -83,9 +87,30 @@ stop_vm
 cmp "$WORK/hibernated.img" "$WORK/hibernated-before.img" || fail "the disk of the hibernated Windows changed"
 ok "refused, disk unchanged"
 
+echo "== volumes that Windows has to look after first"
+LEANDROS_USB_IMAGE="$STICK" boot_vm stick-refused --usb-stick=gpt --install-target="$WORK/refused.img,nvme"
+new_bin
+li ref-check "check-windows --target /dev/nvme0n1 --json"
+gate ref-check W1 fail
+for want in 'p3 [^;]*needs a check' 'p4 [^;]*another volume' 'p5[^;]*BitLocker'; do
+    grep '"id":"W1"' "$WORK/ref-check.log" | grep -q "$want" || { grep '"W1"' "$WORK/ref-check.log"; fail "check-windows does not say: $want"; }
+done
+li ref-install "$IN --windows --yes"
+gate ref-install W1 fail
+if grep -q '^rc=0\|"ev":"done"' "$WORK/ref-install.log"; then fail "installed next to volumes that Windows has to look after"; fi
+stop_vm
+cmp "$WORK/refused.img" "$WORK/refused-before.img" || fail "the disk with the refused volumes changed"
+ok "each volume named with its reason, disk unchanged"
+
 echo "== a Windows that is shut down"
 LEANDROS_USB_IMAGE="$STICK" boot_vm stick --usb-stick=gpt --install-target="$WORK/windows.img,nvme"
 new_bin
+for how in "--to 512M --yes" "--to 512M --dry-run" ; do
+    li shrink "shrink --part /dev/nvme0n1p3 $how --json"
+    grep -q 'Windows volume' "$WORK/shrink.log" && grep -q 'Shrink Volume' "$WORK/shrink.log" && ! grep -q '^rc=0' "$WORK/shrink.log" \
+        || { tail -3 "$WORK/shrink.log"; fail "shrink ($how) does not refuse the Windows volume"; }
+done
+ok "shrink refuses the Windows volume"
 li no-option "$IN --dry-run"
 gate no-option W1 pass; gate no-option G6 fail
 grep -q -e '--windows' "$WORK/no-option.log" || fail "the refusal does not name --windows"
@@ -96,7 +121,7 @@ gate dry SB pass
 grep -q '"ev":"done","dry_run":true' "$WORK/dry.log" && grep -q '^rc=0' "$WORK/dry.log" || { tail -3 "$WORK/dry.log"; fail "dry run"; }
 stop_vm
 cmp "$WORK/windows.img" "$WORK/windows-before.img" || fail "the dry run wrote to the disk"
-ok "dry run: plan printed, disk unchanged"
+ok "refused shrink and dry run: plan printed, disk unchanged"
 
 LEANDROS_USB_IMAGE="$STICK" boot_vm stick-install --usb-stick=gpt --install-target="$WORK/windows.img,nvme"
 new_bin

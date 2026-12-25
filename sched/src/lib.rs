@@ -3709,71 +3709,39 @@ pub fn kill_pgrp_in(pgid: Pid, sid: Pid, signo: u32, info: task::SigInfo) -> isi
 
 fn kill_pgrp_of(pgid: Pid, sid: Option<Pid>, signo: u32, info: task::SigInfo) -> isize {
     let member = |t: &Task| t.pgid == pgid && t.pid == t.tgid && sid.map_or(true, |s| t.sid == s);
-    // Collect targets first: deliver_signal takes the RUN_QUEUE lock itself. A usual group fits on the stack. ^C on the serial
-    // line comes here from an interrupt, and the interrupted code may hold the locks of the page allocator: no heap there.
-    let mut few = [0 as Pid; 64];
-    let mut n = 0;
-    {
-        let rq = RUN_QUEUE.lock();
-        for i in rq.pgrp_slots(pgid) {
-            let Some(t) = rq.get(i).filter(|t| member(t)) else { continue };
-            if n < few.len() { few[n] = t.pid; }
-            n += 1;
-            if n > few.len() { break; }
-        }
-    }
-    if n == 0 { return -3; } // ESRCH — no such process group
-    if signo == 0 { return 0; } // existence probe only
+    // Collect targets first: deliver_signal takes the RUN_QUEUE lock itself. ^C on the serial line comes here from an interrupt, and
+    // the interrupted code may hold the locks of the page allocator: no heap, so the members are taken 64 at a time, the next
+    // batch being the 64 lowest pids above the last one sent. A group of any size is signalled in the caller, before it returns.
     // Process-directed (killpg): route to an unmasked thread per process.
     let send = |pid: Pid| { let _ = deliver_process_when(pid, signo, info, |rq| if rq.find_pid(pid).is_some_and(member) { 0 } else { -3 }); };
-    if n <= few.len() {
-        few[..n].iter().for_each(|&pid| send(pid));
-        return 0;
-    }
-    if irqctx::in_irq() { return late_kill(LateKill { pgid, sid, signo, info }); }
-    // Reserved before the lock.
-    let mut targets: alloc::vec::Vec<Pid> = alloc::vec::Vec::new();
-    if targets.try_reserve_exact(runqueue::MAX_TASKS).is_err() { return -12; } // ENOMEM
-    {
-        let rq = RUN_QUEUE.lock();
-        for i in rq.pgrp_slots(pgid) {
-            if let Some(t) = rq.get(i) {
-                if member(t) && targets.len() < targets.capacity() {
-                    targets.push(t.pid);
-                }
+    let mut few = [0 as Pid; 64];
+    let mut after: Option<Pid> = None;
+    let mut any = false;
+    loop {
+        let mut n = 0;
+        {
+            let rq = RUN_QUEUE.lock();
+            for i in rq.pgrp_slots(pgid) {
+                let Some(t) = rq.get(i).filter(|t| member(t)) else { continue };
+                let pid = t.pid;
+                if after.is_some_and(|a| pid <= a) { continue; }
+                // Insert into the sorted batch; the highest one falls out when it is full.
+                let at = few[..n].partition_point(|&p| p < pid);
+                if at >= few.len() { continue; }
+                let end = n.min(few.len() - 1);
+                few.copy_within(at..end, at + 1);
+                few[at] = pid;
+                if n < few.len() { n += 1; }
             }
         }
+        if n == 0 { break; }
+        any = true;
+        if signo == 0 { return 0; } // existence probe only
+        few[..n].iter().for_each(|&pid| send(pid));
+        if n < few.len() { break; }
+        after = Some(few[n - 1]);
     }
-    targets.iter().for_each(|&pid| send(pid));
-    0
-}
-
-/// A signal for a group too large to be collected in an interrupt.
-#[derive(Clone, Copy)]
-struct LateKill { pgid: Pid, sid: Option<Pid>, signo: u32, info: task::SigInfo }
-static LATE_KILLS: ksync::KSpinLock<[Option<LateKill>; 4]> = ksync::KSpinLock::new([None; 4]);
-
-/// Have the system work queue send `k`. EAGAIN: too many are waiting already.
-fn late_kill(k: LateKill) -> isize {
-    static WORK: workqueue::Work = workqueue::Work::new(late_kills, 0);
-    {
-        let mut l = LATE_KILLS.lock();
-        let same = |o: &LateKill| o.pgid == k.pgid && o.sid == k.sid && o.signo == k.signo;
-        if !l.iter().flatten().any(same) {
-            let Some(e) = l.iter_mut().find(|e| e.is_none()) else { return -11 };
-            *e = Some(k);
-        }
-    }
-    workqueue::queue_work(&WORK);
-    0
-}
-
-extern "C" fn late_kills(_: usize) {
-    loop {
-        let next = LATE_KILLS.lock().iter_mut().find_map(|e| e.take());
-        let Some(k) = next else { return };
-        let _ = kill_pgrp_of(k.pgid, k.sid, k.signo, k.info);
-    }
+    if any { 0 } else { -3 } // ESRCH — no such process group
 }
 
 /// kill(-1, sig) — see [`cred::kill_all_checked`], which owns the
@@ -9878,7 +9846,14 @@ pub fn kwake(pid: Pid) {
         Some(mut rq) => {
             let woke = rq.wake_kwaiter(pid);
             drop(rq);
-            if woke { KWAKE_STATS[1].fetch_add(1, Ordering::Relaxed); wake_up_an_idle_cpu(); }
+            if woke {
+                KWAKE_STATS[1].fetch_add(1, Ordering::Relaxed);
+                if KWAKE_LOCAL.load(Ordering::Relaxed) && cpuq::only_mine_waits(unsafe { cpu_id() }) {
+                    KWAKE_KEPT.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    wake_up_an_idle_cpu();
+                }
+            }
         }
         None => { KWAKE_STATS[2].fetch_add(1, Ordering::Relaxed); kwake_defer(pid) }
     }
@@ -9886,6 +9861,13 @@ pub fn kwake(pid: Pid) {
 
 /// kwake counters: calls, woke a parked task, deferred, deferred paid.
 static KWAKE_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `sched.kwakelocal=1` (default off): an interrupt that wakes a task onto its own idle CPU does not also kick another idle
+/// CPU to steal it. With `nvme.irqaff=1` that is every completion of a disk at queue depth 1.
+pub(crate) static KWAKE_LOCAL: AtomicBool = AtomicBool::new(false);
+static KWAKE_KEPT: AtomicU64 = AtomicU64::new(0);
+/// Kicks that `sched.kwakelocal=1` left out.
+pub fn kwake_kept() -> u64 { KWAKE_KEPT.load(Ordering::Relaxed) }
 
 /// `(calls, woke, deferred, deferred_woke)` since boot.
 pub fn kwake_stats() -> (u64, u64, u64, u64) {

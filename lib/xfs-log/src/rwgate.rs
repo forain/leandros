@@ -31,9 +31,10 @@ impl Refusal {
     }
 }
 
-/// Negative-control switch of the host tests (0 in production): bit 0 skips the rmapbt rule.
+/// Negative-control switch of the host tests (0 in production): bit 0 skips the rmapbt rule, bit 1 the reflink-shared rule.
 static GATE_BREAK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 pub const GATE_BREAK_NO_RMAPBT: u32 = 1;
+pub const GATE_BREAK_SHARED: u32 = 2;
 pub fn set_gate_break(v: u32) {
     GATE_BREAK.store(v, core::sync::atomic::Ordering::Relaxed);
 }
@@ -53,16 +54,21 @@ fn rd<D: BlockDev>(dev: &D, daddr: u64, len: usize) -> Result<alloc::vec::Vec<u8
 
 /// Check the volume on `dev` for a read-write mount. On success the parsed superblock. Reads only.
 pub fn rw_gate<D: BlockDev>(dev: &D) -> Result<Superblock, Refusal> {
-    gate(dev, false)
+    gate(dev, false, false)
+}
+
+/// `rw_gate`; with `parent` it also passes a volume with parent pointers (the caller sets `XLog::parent`).
+pub fn rw_gate_with<D: BlockDev>(dev: &D, parent: bool) -> Result<Superblock, Refusal> {
+    gate(dev, false, parent)
 }
 
 /// `rw_gate` for a volume as the replay of its log leaves it (`recover.rs`): the log is dirty, and inodes may wait on the unlinked
 /// lists. Everything else holds as for a clean one.
-pub(crate) fn rw_gate_recovering<D: BlockDev>(dev: &D) -> Result<Superblock, Refusal> {
-    gate(dev, true)
+pub(crate) fn rw_gate_recovering<D: BlockDev>(dev: &D, parent: bool) -> Result<Superblock, Refusal> {
+    gate(dev, true, parent)
 }
 
-fn gate<D: BlockDev>(dev: &D, recovering: bool) -> Result<Superblock, Refusal> {
+fn gate<D: BlockDev>(dev: &D, recovering: bool, parent: bool) -> Result<Superblock, Refusal> {
     let mut b = vec![0u8; 4096];
     dev.read(0, &mut b).map_err(|_| Refusal::new("superblock", "read error"))?;
     if b.get(0..4) == Some(b"XFSB") && b[101] & 0xf != 5 {
@@ -123,7 +129,7 @@ fn gate<D: BlockDev>(dev: &D, recovering: bool) -> Result<Superblock, Refusal> {
     if f2 & VERSION2_LAZYSBCOUNTBIT == 0 {
         return Err(Refusal::new("lazycount", "the superblock keeps exact counters (no lazy counters)"));
     }
-    if inc & INCOMPAT_PARENT != 0 || f2 & VERSION2_PARENTBIT != 0 {
+    if (inc & INCOMPAT_PARENT != 0 && !parent) || f2 & VERSION2_PARENTBIT != 0 {
         return Err(Refusal::new("parent", "parent pointers (mkfs.xfs -n parent=0 makes a volume without them)"));
     }
     if sb.versionnum & 0x4000 != 0 {
@@ -179,7 +185,7 @@ fn gate<D: BlockDev>(dev: &D, recovering: bool) -> Result<Superblock, Refusal> {
                 let blk = rd(dev, sb.agb_daddr(ag, rb), 4096)?;
                 SBlock::parse(&sb, BtKind::Refc, ag, rb, &blk).map(|r| r.numrecs() == 0 && r.hdr.level == 0).unwrap_or(false)
             };
-            if !empty {
+            if !empty && GATE_BREAK.load(core::sync::atomic::Ordering::Relaxed) & GATE_BREAK_SHARED == 0 {
                 return Err(Refusal::new("reflink-shared", format!("AG {ag}: the refcount btree is not empty (shared blocks need copy-on-write)")));
             }
         }

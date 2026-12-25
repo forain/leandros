@@ -61,6 +61,34 @@ mod tests {
         assert_eq!(sd_prog_state((4 << 9) | (1 << 8) | (1 << 19)), SdProg::Error);
     }
 
+    #[test]
+    fn sd_answers_to_requests() {
+        const TRAN: u32 = 4 << 9 | 1 << 8;
+        // Each kind of error fails the request; what is told about an earlier command, the state and an app command do not.
+        for bit in [31, 30, 29, 26, 21, 20, 19] {
+            assert!(sd_io_error(TRAN | 1 << bit), "bit {bit}");
+            assert_eq!(sd_write_state(TRAN | 1 << bit), SdProg::Error, "bit {bit}");
+        }
+        for bit in [23, 22, 25, 5] {
+            assert!(!sd_io_error(TRAN | 1 << bit), "bit {bit}");
+            assert_eq!(sd_write_state(TRAN | 1 << bit), SdProg::Done, "bit {bit}");
+        }
+        assert_eq!(sd_write_state(4 << 9), SdProg::Busy);
+        assert_eq!(sd_write_state(7 << 9), SdProg::Busy);
+        // The card waits for more data: the write did not end.
+        assert_eq!(sd_write_state(6 << 9 | 1 << 8), SdProg::Error);
+    }
+
+    #[test]
+    fn sd_answer_to_the_controllers_own_stop() {
+        assert!(sd_stop_error(true, 6 << 9 | 1 << 19) && sd_stop_error(false, 5 << 9 | 1 << 21));
+        assert!(!sd_stop_error(true, 6 << 9 | 1 << 8) && !sd_stop_error(false, 5 << 9));
+        // Read ahead over the end of the card.
+        assert!(!sd_stop_error(false, 5 << 9 | 1 << 31));
+        // Not an answer to this stop.
+        assert!(!sd_stop_error(true, u32::MAX) && !sd_stop_error(false, 6 << 9 | 1 << 19) && !sd_stop_error(true, 0));
+    }
+
     // ---- BlockDevice durability contract (default write_sectors_flags) ----
     use super::blockdev::*;
     use std::cell::RefCell;

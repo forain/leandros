@@ -58,6 +58,8 @@ pub(crate) struct Report {
 struct Stop;
 /// More unreadable blocks than this: such a disk is not to be read from end to end now.
 const UNREAD_MAX: usize = 64;
+/// A node that moved this often while the walk looked for it counts as left.
+const MOVES_MAX: usize = 8;
 
 struct Walk {
     port: u32,
@@ -223,11 +225,7 @@ impl Walk {
             let first = block * NAT_ENTRY_PER_BLK as u32;
             let Some(nat) = self.look(sb.nat_addr(block) as u64, false)? else { continue };
             for (nid, e) in (first..).zip(nat.chunks_exact(NAT_ENTRY_SIZE)).skip(if block == 0 { sb.root_ino.min(3) as usize } else { 0 }) {
-                let (ver, at) = (e[0], r32(e, 5));
-                if at == 0 || at == NEW_ADDR { continue; }
-                if place(&sb, at).is_none() { self.settle_odd(nid, at)?; continue; }
-                let Some(b) = self.look(at as u64, true)? else { continue };
-                let Some(n) = slots(&b, nid) else { self.settle_odd(nid, at)?; continue };
+                let Some((ver, at, b, n)) = self.node(&sb, nid, e[0], r32(e, 5))? else { continue };
                 if self.suspect(&sb, ssa0, nid, ver, None, at)? { self.settle(nid, None, at)?; }
                 for i in 0..n {
                     let a = slot(&b, nid, i);
@@ -240,11 +238,25 @@ impl Walk {
         Ok(())
     }
 
-    /// The entry of `nid` in the file table leads to `at`, which is not that node: damage, unless it has changed since.
-    fn settle_odd(&mut self, nid: u32, at: u32) -> Result<(), Stop> {
-        let (nb, no) = { let g = lock_vol(self.port).ok_or(Stop)?; nat_at(&g.sb, nid) };
-        if self.look(nb, false)?.is_some_and(|b| r32(&b, no + 5) == at) { self.rep.left += 1; }
-        Ok(())
+    /// Node `nid`, which the file table had at `at` with version `ver`: both as they are now, its block, and how many addresses it has.
+    /// A write or a checkpoint may move it at any time, and its old block may have another owner then. None: there is nothing to look
+    /// at, or it counts as unread or left.
+    fn node(&mut self, sb: &SbInfo, nid: u32, mut ver: u8, mut at: u32) -> Result<Option<(u8, u32, Vec<u8>, usize)>, Stop> {
+        for _ in 0..MOVES_MAX {
+            if at == 0 || at == NEW_ADDR { return Ok(None); }
+            if place(sb, at).is_some() {
+                let Some(b) = self.look(at as u64, true)? else { return Ok(None) };
+                if let Some(n) = slots(&b, nid) { return Ok(Some((ver, at, b, n))); }
+            }
+            let (nb, no) = nat_at(sb, nid);
+            let Some(t) = self.look(nb, false)? else { return Ok(None) };
+            let now = r32(&t, no + 5);
+            // Not moved: damage.
+            if now == at { break; }
+            (ver, at) = (t[no], now);
+        }
+        self.rep.left += 1;
+        Ok(None)
     }
 }
 

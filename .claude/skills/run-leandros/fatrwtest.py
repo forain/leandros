@@ -89,6 +89,19 @@ exec 7> "$2/late.bin"; umount -l "$2" || echo "ERR umount -l"
 yes lazy | head -c 8000000 >&7
 sleep 0.3; kill -9 $p; exec 7>&-; sync; echo SYNCED
 '''
+# Volume $1 is mounted at $2 and lazily unmounted 60 times while another process appends to a file there. (For busybox sh.)
+RACE = r'''
+end=/tmp/race.end; f=$2/race; rm -f $end
+up() { j=0; until mount -t vfat -o rw $1 $2 2>/dev/null; do j=$((j+1)); [ $j -lt 100 ] || return 1; sleep 0.1; done; }
+( n=0; bad=0
+  while [ ! -e $end ]; do if echo line >> $f; then n=$((n+1)); else bad=$((bad+1)); fi; done 2>/dev/null
+  echo OPENS=$n; echo BAD=$bad ) & q=$!
+i=0; k=0
+while [ $i -lt 60 ]; do up $1 $2 && umount -l $2 >/dev/null && k=$((k+1)); i=$((i+1)); done
+touch $end; wait $q; rm -f $end; echo ENDS=$k
+echo BELOW=$(grep -c '^line$' $f); rm -f $f
+up $1 $2; echo ABOVE=$(grep -c '^line$' $f); rm -f $f; umount $2 >/dev/null; echo UM=$?
+'''
 HASH = TOOLS + r'''cd "$1" || exit 1; find . -type f -exec sha256sum {} + | sort -k 2; echo ==HASHED=='''
 FULL = TOOLS + r'''
 cd "$1" || exit 1
@@ -205,6 +218,15 @@ def main():
             print("  SKIP w32: umount -l was done before the file was opened")
         else:
             check("w32: a file opened during umount -l is written", all(x in o for x in ("UM=0", "WR=0", "first", "second", "SIZE 20971520", "UM2=0")), o[-300:])
+        # The same moment over and over: a file is opened for appending without a pause while the volume comes and goes. Each open is
+        # one on the volume or in the directory below, never an error, and what was written is there.
+        script("race", RACE)
+        o = run(f"/bin/busybox.static sh /tmp/race.sh {dev['w32']} /mnt/x", 300)
+        said = dict(re.findall(r"(OPENS|ENDS|BELOW|ABOVE|BAD|UM)=(\d+)", o))
+        print(f"  w32: files opened during umount -l: {said}")
+        n = {k: int(said.get(k, -1)) for k in ("OPENS", "ENDS", "BELOW", "ABOVE", "BAD", "UM")}
+        check("w32: no open fails while the volume is unmounted", n["BAD"] == 0 and n["ENDS"] == 60 and n["UM"] == 0
+              and n["BELOW"] > 0 and n["ABOVE"] > 0 and n["BELOW"] + n["ABOVE"] == n["OPENS"], o[-400:])
         # What sync(2) promised is on the disk when it returns, though both volumes had left the mount table. The copy of the images
         # is the power cut: without the wait most of the 8 MB would still be on their way.
         run("mkdir -p /mnt/k /mnt/l; mount -t vfat -o rw %s /mnt/k; mount -t vfat -o rw %s /mnt/l" % (dev["latek"], dev["latel"]))

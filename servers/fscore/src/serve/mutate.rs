@@ -720,19 +720,15 @@ impl Serve {
         if !can_write(flags) { return er(EBADF); }
         let at = (msg.tag == VFS_PWRITE).then(|| a(3));
         let (pos, append) = (at.unwrap_or(pos), a(if at.is_some() { 4 } else { 3 }) != 0);
-        let count = (a(2) as usize).min(1 << 24);
+        let count = a(2) as usize;
         if count > 0 {
             let g = ModGate::Write { append: append || flags & 0o2000 != 0, pos };
             if let Err(e) = self.kill_priv_g(host, ino, c, cx, g) { return er(e); }
         }
-        let r = if append {
-            self.append_write(ino, fh, a(1) as *const u8, count, cx)
-        } else {
-            self.fs.write_file(Ino(ino), fh, pos, a(1) as *const u8, count, cx).map(|n| (n, pos))
-        };
+        let r = self.write_pieces(ino, fh, a(1) as *const u8, count, pos, append, flags & 0o40000 != 0, cx);
         self.drop_inode(ino);
         match r {
-            Ok((n, end)) => { if at.is_none() { self.set_pos(a(0), end + n as u64); } reply(n as i64) }
+            Ok((n, end)) => { if at.is_none() { self.set_pos(a(0), end); } reply(n as i64) }
             Err(e) => er(e),
         }
     }

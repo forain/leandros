@@ -632,7 +632,13 @@ mod tests {
     #[test]
     fn guest_test_volumes() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/test/");
-        for (name, spec) in [("clean", Spec::default()), ("hibernated", Spec { hiber: header(b"hibr"), ..Default::default() })] {
+        for (name, spec) in [
+            ("clean", Spec::default()),
+            ("hibernated", Spec { hiber: header(b"hibr"), ..Default::default() }),
+            ("dirty", Spec { vol_flags: 1, ..Default::default() }),
+            // A volume of a hibernated Windows that is on another one.
+            ("other", Spec { hiber: Some(vec![0; 64]), data: true, ..Default::default() }),
+        ] {
             // One line for each 64 bytes that are not all zero.
             let rows = build(&spec).chunks(64).enumerate().filter(|(_, c)| c.iter().any(|&b| b != 0))
                 .map(|(i, c)| format!("{:x} {}\n", i * 64, c.iter().map(|b| format!("{b:02x}")).collect::<String>())).collect::<String>();

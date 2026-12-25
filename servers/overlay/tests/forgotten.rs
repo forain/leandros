@@ -174,3 +174,95 @@ fn only_the_same_file_counts() {
     assert_eq!(o.getattr(files[0]).err(), Some(ESTALE));
     assert_eq!(read(&o, files[1]).unwrap(), name(1));
 }
+
+/// `d/e/f00`... `dirs` directories with FILES files each, on layers without a table of their own.
+fn wide(dirs: usize, rw: bool) -> (Arc<RamFs>, Arc<OvlFs>) {
+    let ram = RamFs::new();
+    for d in 0..dirs {
+        let d = ram.create(ram.root(), format!("d{d}").as_bytes(), NewNode::Dir, 0o755, &cx()).unwrap().ino;
+        for i in 0..FILES {
+            let n = name(i);
+            let f = ram.create(d, n.as_bytes(), NewNode::Reg, 0o644, &cx()).unwrap().ino;
+            ram.write_file(f, Fh(0), 0, n.as_ptr(), n.len(), &cx()).unwrap();
+        }
+    }
+    let up = RamFs::new();
+    let o = if rw {
+        let w = up.create(up.root(), b"w", NewNode::Dir, 0o755, &cx()).unwrap().ino;
+        OvlFs::new_rw(vec![Layer::new(up.clone(), up.root()), Layer::new(ram.clone(), ram.root())], false, cx(), Layer::new(up, w)).unwrap()
+    } else { OvlFs::new_for(vec![Layer::new(ram.clone(), ram.root()), Layer::new(up.clone(), up.root())], false, false, cx(), None, false).unwrap() };
+    (ram, o)
+}
+const LIMIT: usize = 64;
+const DIRS: usize = 20;
+/// Look at every file of the directories from `from` on; the most nodes there were.
+fn see(o: &OvlFs, from: usize) -> usize {
+    let mut most = 0;
+    for d in from..DIRS { for i in 0..FILES { at(o, &format!("d{d}/{}", name(i))).unwrap(); most = most.max(o.nodes()); } }
+    most
+}
+
+#[test]
+fn unused_nodes_are_given_up_above_the_limit() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    for rw in [false, true] {
+        let (_ram, o) = wide(DIRS, rw);
+        o.set_max_nodes(LIMIT);
+        let (told, dropped) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(std::collections::BTreeSet::new())));
+        let t = told.clone();
+        o.set_forgot(Arc::new(move || { t.fetch_add(1, SeqCst); }));
+        let p = dropped.clone();
+        o.set_inval(Arc::new(move |i, _, _| { p.lock().unwrap().insert(i); }));
+        let (dir, open, idle) = (at(&o, "d0").unwrap(), at(&o, "d0/f00").unwrap(), at(&o, "d1/f01").unwrap());
+        let (dfh, _) = o.open(dir, 0, &cx()).unwrap();
+        let (fh, _) = o.open(open, 0, &cx()).unwrap();
+        let d2 = at(&o, "d2").unwrap();
+        let (d2fh, _) = o.open(d2, 0, &cx()).unwrap();
+        let mapped = at(&o, "d3/f03").unwrap();
+        assert!(o.map_target(mapped, Fh(0), false).unwrap().is_none());
+        let most = see(&o, 4);
+        assert!(most <= LIMIT + LIMIT / 4 + 2, "{most} nodes");
+        assert!((1..100).contains(&told.load(SeqCst)), "{told:?}");
+        // What is open or mapped stays, with the directories above it.
+        assert_eq!(read(&o, open).unwrap(), "f00");
+        assert_eq!(read(&o, mapped).unwrap(), "f03");
+        let mut n = Count(0);
+        o.readdir(d2, 0, false, &mut n).unwrap();
+        assert_eq!(n.0, FILES + 2);
+        assert_eq!(o.fsync(d2, d2fh, false), Ok(()));
+        // The others come back with the number they had.
+        assert_eq!(o.getattr(idle).err(), Some(ESTALE));
+        assert!(dropped.lock().unwrap().contains(&idle.0));
+        assert_eq!(at(&o, "d1/f01").unwrap(), idle);
+        assert_eq!(read(&o, idle).unwrap(), "f01");
+        o.release(open, fh);
+        o.release(dir, dfh);
+        o.release(d2, d2fh);
+        see(&o, 4);
+        assert_eq!(o.getattr(open).err(), Some(ESTALE));
+        assert_eq!(o.getattr(d2).err(), Some(ESTALE));
+    }
+}
+
+/// A file that was copied up has the number of the lower one, which a new lookup would not give it: it goes later than the others.
+#[test]
+fn changed_files_keep_their_number_longer() {
+    let (_ram, o) = wide(DIRS, true);
+    o.set_max_nodes(LIMIT);
+    let f = at(&o, "d0/f00").unwrap();
+    o.setattr(f, &SetAttr { mask: sa::MODE, mode: 0o600, ..SetAttr::default() }, &cx()).unwrap();
+    see(&o, 1);
+    assert_eq!(at(&o, "d0/f00").unwrap(), f);
+    // With nothing but such files the table still ends, at twice the limit.
+    let mut most = 0;
+    for d in 0..DIRS {
+        for i in 0..FILES {
+            let f = at(&o, &format!("d{d}/{}", name(i))).unwrap();
+            o.setattr(f, &SetAttr { mask: sa::MODE, mode: 0o600, ..SetAttr::default() }, &cx()).unwrap();
+            most = most.max(o.nodes());
+        }
+    }
+    assert!(most <= 2 * LIMIT + LIMIT / 4 + 2, "{most} nodes");
+    let f = at(&o, "d0/f00").unwrap();
+    assert_eq!((o.getattr(f).unwrap().mode & 0o777, read(&o, f).unwrap()), (0o600, name(0)));
+}

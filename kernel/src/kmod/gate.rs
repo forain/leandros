@@ -3,6 +3,7 @@
 //! so a registration left over from generation N can never reach the code of generation N+1
 //! even though both live at the same virtual address.
 
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
@@ -19,11 +20,20 @@ pub struct Gate {
     upper: AtomicU32,
     lower: AtomicU32,
     pub stopping: AtomicBool,
+    /// Set before `init` when the module was loaded with parameters.
+    params: spin::Once<Params>,
 }
+
+/// The parameters of a load, and the command line with them that the module sees. The module holds pointers to it: it lives as
+/// long as the gate, which goes after the module's code.
+pub struct Params { pub cmdline: String, pub list: Vec<(String, String)>, pub text: String }
 
 // In a hard IRQ, GEN belongs to the interrupted task unless a gate was entered inside this very
 // IRQ (sched::kmodgen::entered_depth() == irq_depth()).
 static IRQ_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Some module was loaded with parameters (else `cmdline_of` takes no lock).
+static ANY_PARAMS: AtomicBool = AtomicBool::new(false);
 
 static GATES: Mutex<Vec<Arc<Gate>>> = Mutex::new(Vec::new());
 
@@ -61,6 +71,8 @@ impl Gate {
 
     /// Undo a `close_and_drain` (an unload that found the module busy).
     pub fn reopen(&self, c: Class) { self.ctr(c).fetch_and(!CLOSED, SeqCst); }
+    pub fn set_params(&self, p: Params) { self.params.call_once(|| p); ANY_PARAMS.store(true, SeqCst); }
+    pub fn params(&self) -> Option<&Params> { self.params.get() }
     pub fn is_stopping(&self) -> bool { self.stopping.load(SeqCst) }
 }
 
@@ -74,12 +86,32 @@ impl<T: Copy> ModFn<T> {
 
 /// Create the gate for a new load.
 pub fn create(id: KmodId) -> Arc<Gate> {
-    let g = Arc::new(Gate { id, upper: AtomicU32::new(0), lower: AtomicU32::new(0), stopping: AtomicBool::new(false) });
+    let g = Arc::new(Gate { id, upper: AtomicU32::new(0), lower: AtomicU32::new(0), stopping: AtomicBool::new(false), params: spin::Once::new() });
     GATES.lock().push(g.clone());
     g
 }
 
 pub fn get(id: KmodId) -> Option<Arc<Gate>> { GATES.lock().iter().find(|g| g.id == id).cloned() }
+
+/// The command line that generation `id` sees: address and length, valid while the module is loaded.
+pub fn cmdline_of(id: KmodId) -> (*const u8, usize) {
+    if id.0 != 0 && ANY_PARAMS.load(SeqCst) {
+        if let Some(g) = get(id) {
+            if let Some(p) = g.params() { return (p.cmdline.as_ptr(), p.cmdline.len()); }
+        }
+    }
+    let c = crate::boot_cmdline().unwrap_or("");
+    (c.as_ptr(), c.len())
+}
+
+/// `f(module id, name, value)` for every parameter that a loaded module was given.
+pub fn each_param(f: &mut dyn FnMut(KmodId, &str, &str)) {
+    if !ANY_PARAMS.load(SeqCst) { return; }
+    let gates: Vec<Arc<Gate>> = GATES.lock().iter().filter(|g| g.params().is_some()).cloned().collect();
+    for g in &gates {
+        for (n, v) in g.params().map_or(&[][..], |p| &p.list[..]) { f(g.id, n, v); }
+    }
+}
 
 /// Forget the table entry (leaked `ModFn`s keep the Arc alive; their gate stays closed).
 pub fn remove(id: KmodId) { GATES.lock().retain(|g| g.id != id); }

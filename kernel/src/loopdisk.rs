@@ -260,6 +260,20 @@ fn reap_one() -> bool {
     true
 }
 
+/// Which loop device entry `idx` is, or is a partition of. None: it is no loop device.
+pub(crate) fn number(idx: usize) -> Option<u8> {
+    if COUNT.load(Ordering::SeqCst) == 0 { return None; }
+    DISKS.lock().iter().find(|d| d.idx == idx).map(|d| d.sh.at.number())
+}
+
+/// The disks in use with the same bytes as `idx`: the partitions of a whole loop device, the whole device of a partition.
+pub(crate) fn relatives(idx: usize) -> Vec<usize> {
+    if COUNT.load(Ordering::SeqCst) == 0 { return Vec::new(); }
+    let l = DISKS.lock();
+    let Some(at) = l.iter().find(|d| d.idx == idx).map(|d| d.sh.at) else { return Vec::new() };
+    l.iter().filter(|d| d.sh.at.shares_with(&at)).map(|d| d.idx).collect()
+}
+
 /// Registry indices, the newest first.
 pub(crate) fn newest_first() -> Vec<usize> {
     if COUNT.load(Ordering::SeqCst) == 0 { return Vec::new(); }

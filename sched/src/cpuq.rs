@@ -947,6 +947,13 @@ pub fn stealable_work(me: usize) -> bool {
         && (c == me || !crate::cpu_is_idle(c)))
 }
 
+/// The only queued task is one on the queue of `me`, and `me` is idle: it runs the task itself when it leaves the interrupt.
+/// A snapshot, as in `stealable_work`: a wrong answer costs the task a wait until the next steal or tick.
+pub fn only_mine_waits(me: usize) -> bool {
+    !ANY_MISPLACED.load(Ordering::Relaxed) && crate::cpu_is_idle(me)
+        && (0..crate::active_cpus()).all(|c| NR_QUEUED[c].load(Ordering::Relaxed) == (c == me) as u32)
+}
+
 pub fn fmt_stats(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     let l = |c: &AtomicU64| c.load(Ordering::Relaxed);
     write!(f, " weight_swaps {}", l(&WEIGHT_SWAPS))?;

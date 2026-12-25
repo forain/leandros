@@ -12,6 +12,9 @@ Amazon quirks forced (`nvme.quirks=amzn`, so the root is writable):
   * `nvme.msix=0`: the probe says polled and no interrupt line is printed
     (polled mode is the fallback and must keep working).
 
+Each boot also runs a suspend cycle without the sleep (`/bin/suspendtest`): the driver shuts the controllers down and sets them
+up again, a program that writes during it loses nothing, and the second controller still returns the right data.
+
 Also prints the guest CPU ticks (/proc/stat) of the same read workload in both
 modes (informational, not gated). An aarch64 guest without an ITS has no MSI-X:
 skipped.
@@ -100,6 +103,11 @@ def one_mode(arch, run_id, mode, img, want_hash, base, check):
         t1 = drv("run", "head -1 /proc/stat", "30", timeout=90)[1]
         a, b = cpu_ticks(t0), cpu_ticks(t1)
         if a is not None and b is not None: cpu = b - a
+        out = drv("run", "/bin/suspendtest", str(int(120 * SCALE)), timeout=200 * SCALE)[1]
+        check("suspend nvme: ok" in out and re.search(r"resume nvme: ok.*set up again", out), f"msix={mode}: suspend and resume hooks ran", out)
+        check("io_during: PASS" in out and "disk_after: PASS" in out, f"msix={mode}: the root works after the suspend cycle", out)
+        out = drv("run", "echo 3 > /proc/sys/vm/drop_caches; " + WORKLOAD, str(int(120 * SCALE)), timeout=200 * SCALE)[1]
+        check(want_hash in out, f"msix={mode}: data is correct after the suspend cycle", out)
         drv("run", "poweroff", "10", timeout=60)
         t_off = time.time()
         while True:  # the statistics line comes at power-off; with msix=0 there is none to wait for

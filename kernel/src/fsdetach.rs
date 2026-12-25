@@ -12,6 +12,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 /// Set by the paths that cannot sleep (munmap / exec teardown under the address-space spin, fast-path close); the
 /// reaper task, the caller on its way out (`settle`) or the next sleepable `fscore::detach::reap` does the actual teardown.
 static REAP_PENDING: AtomicBool = AtomicBool::new(false);
+/// A mount could not be finished now, without anything that will wake the reaper when it can.
+static RETRY: AtomicBool = AtomicBool::new(false);
 static REAP_WQ: sched::ksync::KWaitQueue = sched::ksync::KWaitQueue::new();
 static REAPER_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -49,14 +51,23 @@ pub(crate) fn request_reap() {
     REAP_WQ.wake_one();
 }
 
+/// Reap again in a moment: there was no memory or no thread for the mount.
+pub(crate) fn retry_reap() {
+    RETRY.store(true, Ordering::Release);
+    REAP_WQ.wake_one();
+}
+
 fn reaper() -> ! {
     extern "C" {
         fn arch_interrupt_save() -> usize;
         fn arch_interrupt_restore(flags: usize);
     }
     loop {
-        REAP_WQ.wait_event(|| REAP_PENDING.load(Ordering::Acquire));
-        if REAP_PENDING.swap(false, Ordering::AcqRel) {
+        REAP_WQ.wait_event(|| REAP_PENDING.load(Ordering::Acquire) || RETRY.load(Ordering::Acquire));
+        // Others may ask meanwhile and are not kept waiting.
+        if RETRY.load(Ordering::Acquire) { REAP_WQ.wait_event_timeout(|| REAP_PENDING.load(Ordering::Acquire), 200_000_000); }
+        // (Both, not one or the other: the round does for both.)
+        if REAP_PENDING.swap(false, Ordering::AcqRel) | RETRY.swap(false, Ordering::AcqRel) {
             let f = unsafe { arch_interrupt_save() };
             // Kernel threads settle nothing.
             fscore::detach::forget(sched::is_kernel_only);

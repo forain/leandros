@@ -352,6 +352,10 @@ second flow built on the firmware's **tryboot** feature:
   `tryboot.txt` lives. On a dual-boot card (`autoboot.txt` pointing at another partition) this lets Linux run
   `reboot 1` to enter LeandrOS and LeandrOS run `reboot 3` to enter Linux; the SD root is chosen as the
   partition with the F2FS magic, not the first `0x83`. Verified on the real Pi 2026-11-21.
+- **What the firmware did** is one line at boot, `[pifw] firmware boot: partition=N tryboot=0|1 pm_rsts=0x..`, read from the
+  `/chosen/bootloader` node the bootloader adds to the device tree (Linux shows it as `/proc/device-tree/chosen/bootloader/`). A kernel
+  started by kexec has no such node and no line. `partition` is the choice after `autoboot.txt`, `pm_rsts` the register before any kernel
+  changed it.
 - **The deadline belongs to the LeandrOS kernel, not to the flag.** The trial is one firmware flag plus the persistent `tryboot.txt`; the 900 s deadline is a LeandrOS
   kthread and never runs while Linux is up. An armed, uncommitted trial whose deadline passes while the Pi sits in Raspberry Pi OS needs no special handling: the
   next `reboot 1` from Pi OS boots the card's good slot (verified on the real Pi 2026-12-05). `/proc/tryboot` shows `state=off|armed|held|confirmed` with `deadline_s`, `left_s` and `holds`.

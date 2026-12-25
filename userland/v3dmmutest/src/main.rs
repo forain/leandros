@@ -355,6 +355,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         note(b"resets=", param(fd_a, 15).unwrap_or(0));
         note(b"dep_timeouts=", param(fd_a, 22).unwrap_or(0));
         note(b"overtakes=", param(fd_a, 23).unwrap_or(0));
+        note(b"submitted=", param(fd_a, 24).unwrap_or(0));
+        note(b"render_done=", param(fd_a, 25).unwrap_or(0));
         return 0;
     }
     if param(fd_a, PARAM_SUPPORTS_CSD) != Some(1) {

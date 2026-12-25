@@ -93,6 +93,8 @@ pub struct DBrk {
     /// (every raise of the size zeroes it again, Linux's too), but a mapping of the last page does:
     /// Linux maps the block as it is on disk.
     pub size_first: bool,
+    /// Write in place although another file maps the block.
+    pub write_shared: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -454,6 +456,12 @@ impl DataIo {
             return Err(LogError::Shutdown("data write after a shutdown"));
         }
         let isz = self.size(xl, ino)?;
+        // a write in place must not reach a block that another file maps
+        if crate::reflink::is_reflink(xl, ino)? && !self.brk.write_shared {
+            for (s, n) in runs(fbs)? {
+                crate::reflink::unshare(xl, ino, s, n)?;
+            }
+        }
         let (fk, _) = load_ro(xl, ino)?;
         let mut i = 0;
         let mut buf = Vec::new();
@@ -691,6 +699,10 @@ impl DataIo {
             let page = if whole { zbuf(self.bs)? } else { self.make_page(xl, &fk, fb, isz)?.0 };
             fresh.push((fb, page));
         }
+        // private copies now, so that a full disk refuses the write and not the writeback
+        if crate::reflink::is_reflink(xl, ino)? && !self.brk.write_shared {
+            crate::reflink::unshare(xl, ino, b0, b1 - b0)?;
+        }
         let (mapped, err) = self.map_prefix(xl, ino, b0, b1 - b0, false);
         if mapped == 0 {
             return Err(err.unwrap_or(LogError::NoSpace));
@@ -824,6 +836,9 @@ impl DataIo {
     /// Free the blocks of [off, off + len) in batches from the end; each batch is a chain of its own
     /// (`Resv::Free`: also on a disk with less free than the AG floors). A crash between batches leaves blocks past the size, never visible.
     pub fn unmap_blocks<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, off: u64, len: u64) -> Result<()> {
+        if crate::reflink::is_reflink(xl, ino)? {
+            return crate::reflink::release(xl, ino, off, len);
+        }
         let end = off.saturating_add(len);
         loop {
             let (f0, _) = load_ro(xl, ino)?;
@@ -921,7 +936,12 @@ impl DataIo {
 
     /// Make the written parts of [b0, b1) unwritten, `STEP_EXTS` extents per transaction. Uses the
     /// reserve pool: no block is taken for data.
+    ///
+    /// Of a file with shared blocks they become holes: the blocks may be another file's data.
     pub fn unwrite<D: LogDev>(&mut self, xl: &mut XLog<D>, ino: u64, b0: u64, b1: u64) -> Result<()> {
+        if crate::reflink::is_reflink(xl, ino)? {
+            return crate::reflink::release(xl, ino, b0, b1.saturating_sub(b0));
+        }
         loop {
             let (f0, _) = load_ro(xl, ino)?;
             let w: Vec<Ext> = f0.exts.iter().filter(|e| !e.unw && e.off < b1 && e.end() > b0).take(STEP_EXTS).copied().collect();
@@ -975,12 +995,18 @@ impl DataIo {
             // holes become unwritten blocks (those under a partial edge too, like Linux), written blocks
             // unwritten: reads give zeros
             let (m0, m1) = (off / bs, cdiv(end, bs));
+            // (shared blocks go first, so that the range is mapped again below)
+            let shared = b1 > b0 && crate::reflink::is_reflink(xl, ino)?;
+            if shared {
+                self.unmap_blocks(xl, ino, b0, b1 - b0)?;
+                self.drop_pages(ino, b0, b1);
+            }
             let (m, e) = self.map_prefix(xl, ino, m0, m1 - m0, false);
             self.partial_blocks = m;
             if m < m1 - m0 {
                 return Err(e.unwrap_or(LogError::NoSpace));
             }
-            if b1 > b0 {
+            if b1 > b0 && !shared {
                 self.unwrite(xl, ino, b0, b1)?;
                 self.drop_pages(ino, b0, b1);
             }
@@ -996,6 +1022,61 @@ impl DataIo {
         if !keep {
             self.extend_to(xl, ino, end)?;
         }
+        Ok(())
+    }
+
+    // ---- shared blocks ----------------------------------------------------------------------------
+
+    /// FICLONERANGE: [doff, doff + len) of `dst` becomes the data at `soff` of `src`, on the same blocks (`len`
+    /// 0: to the end of `src`). Offsets on block boundaries; the length too, unless it ends at the end of
+    /// `src` and at or past the end of `dst`. An error leaves a part from the start done, each piece whole.
+    pub fn clone_range<D: LogDev>(&mut self, xl: &mut XLog<D>, src: u64, soff: u64, dst: u64, doff: u64, len: u64) -> Result<()> {
+        if xl.sb.features_ro_compat & xfs_core::feature::RO_COMPAT_REFLINK == 0 {
+            return Err(LogError::Unsupported("clone on a volume without the reflink feature"));
+        }
+        for ino in [src, dst] {
+            let ip = xl.inode_view(ino)?;
+            if be16(&ip, 2) & 0o170000 != 0o100000 {
+                return Err(LogError::Invalid("clone: not a regular file"));
+            }
+            if be16(&ip, 90) & 1 != 0 {
+                return Err(LogError::Unsupported("clone of a realtime file"));
+            }
+        }
+        let bs = self.bsz();
+        let (ssz, dsz) = (self.size(xl, src)?, self.size(xl, dst)?);
+        let len = if len == 0 { ssz.saturating_sub(soff) } else { len };
+        let (Some(send), Some(dend)) = (soff.checked_add(len), doff.checked_add(len).filter(|&e| e <= MAX_FILE_SIZE)) else {
+            return Err(LogError::Invalid("clone range"));
+        };
+        if soff % bs != 0 || doff % bs != 0 || send > ssz || (len % bs != 0 && (send != ssz || dend < dsz)) {
+            return Err(LogError::Invalid("clone: range not on block boundaries or past the end"));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let (sfb, dfb, n) = (soff / bs, doff / bs, cdiv(len, bs));
+        if src == dst && sfb < dfb + n && dfb < sfb + n {
+            return Err(LogError::Invalid("clone: the ranges overlap"));
+        }
+        // what is shared is what is on the disk
+        self.writeback(xl, src)?;
+        self.writeback(xl, dst)?;
+        self.extend_to(xl, dst, doff)?;
+        let mut done = 0;
+        while done < n {
+            // never more than the source's piece: a refusal then costs no data of `dst` past it
+            let take = (n - done).min(STEP_BLOCKS);
+            self.unmap_blocks(xl, dst, dfb + done, take)?;
+            self.drop_pages(dst, dfb + done, dfb + done + take);
+            let mut k = 0;
+            while k < take {
+                k += crate::reflink::clone_step(xl, src, sfb + done + k, dst, dfb + done + k, take - k)?;
+            }
+            done += take;
+        }
+        self.convert_size(xl, dst, &[], dend, true)?;
+        self.isize.insert(dst, dsz.max(dend));
         Ok(())
     }
 
