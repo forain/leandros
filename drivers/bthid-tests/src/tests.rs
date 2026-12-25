@@ -403,3 +403,43 @@ fn counts_say_where_reports_stop() {
     c.wrote(e.len(), false);
     assert_eq!(c, Counts { interrupt: 4, control: 1, early: 1, other: 1, reports: 3, silent: 1, written: 2, failed: 2 });
 }
+
+fn input_event(ty: u16, code: u16, value: i32) -> Vec<u8> {
+    let mut e = vec![0u8; 16];
+    e.extend(ty.to_le_bytes()); e.extend(code.to_le_bytes()); e.extend(value.to_le_bytes());
+    e
+}
+
+#[test]
+fn keyboard_leds_make_output_reports() {
+    let mut k = magic_keyboard();
+    assert_eq!(k.desc.leds.iter().map(|l| (l.report_id, l.bit, l.code)).collect::<Vec<_>>(),
+        [(1, 0, 0), (1, 1, 1), (1, 2, 2), (1, 3, 3), (1, 4, 4)]);
+    assert_eq!(k.led_reports(&input_event(EV_LED, 1, 1)), [vec![0xa2, 1, 0x02]], "Caps Lock on");
+    assert_eq!(k.led_reports(&input_event(EV_LED, 0, 1)), [vec![0xa2, 1, 0x03]], "Num Lock too");
+    let two = [input_event(EV_LED, 1, 0), input_event(EV_SYN, 0, 0), input_event(EV_LED, 0, 0)].concat();
+    assert_eq!(k.led_reports(&two), [vec![0xa2, 1, 0]], "one report for one read");
+    for e in [input_event(EV_SYN, 0, 0), input_event(EV_LED, 9, 1), input_event(0x15, 1, 1), vec![0; 7]] {
+        assert!(k.led_reports(&e).is_empty());
+    }
+}
+
+#[test]
+fn leds_of_other_descriptors() {
+    // Boot keyboard: no report ids.
+    let boot = [0x05, 1, 0x09, 6, 0xa1, 1, 0x05, 8, 0x19, 1, 0x29, 3, 0x75, 1, 0x95, 3, 0x91, 2, 0x95, 5, 0x91, 1, 0xc0];
+    let mut k = HidDevice::new(1, 1, &boot);
+    assert_eq!(k.led_reports(&input_event(EV_LED, 2, 1)), [vec![0xa2, 0x04]]);
+    // Other bits first, usages one by one, Caps Lock before Num Lock.
+    let odd = [0x05, 1, 0x09, 6, 0xa1, 1, 0x85, 7, 0x75, 8, 0x95, 1, 0x91, 1, 0x05, 8, 0x09, 2, 0x09, 1, 0x75, 1, 0x95, 8, 0x91, 2, 0xc0];
+    let mut k = HidDevice::new(1, 1, &odd);
+    assert_eq!(k.desc.leds.len(), 2);
+    assert_eq!(k.led_reports(&input_event(EV_LED, 1, 1)), [vec![0xa2, 7, 0, 0x01]]);
+    // A gamepad's LEDs are not a keyboard's; an endless report is not made.
+    let mut pad = boot; pad[3] = 5;
+    assert!(HidDevice::new(1, 1, &pad).desc.leds.is_empty());
+    let mut long = boot.to_vec();
+    long.truncate(18);
+    long.extend([0x75, 32, 0x96, 0, 4, 0x91, 1, 0xc0]);
+    assert!(HidDevice::new(1, 1, &long).desc.outputs.is_empty());
+}

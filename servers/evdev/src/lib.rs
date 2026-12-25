@@ -1842,7 +1842,7 @@ pub fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
                 note_led_writes(pid, buf_ptr, count as usize);
             }
             if dev_id >= FIXED_DEVICES && uinput::is_kind(dev_kind(dev_id)) {
-                uinput::ff_write(dev_id, pid, buf_ptr, count as usize);
+                uinput::node_write(dev_id, pid, buf_ptr, count as usize);
             }
             val_reply(count)
         }
@@ -1959,6 +1959,8 @@ pub fn handle(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message {
                     let mut buf = [0u8; 8];
                     if dev_id == DEV_KEYBOARD || dev_kind(dev_id) == DEVKIND_KEYBOARD {
                         buf[0] = client_leds().unwrap_or(0);
+                    } else if dev_id >= FIXED_DEVICES && uinput::is_kind(dev_kind(dev_id)) {
+                        buf[..2].copy_from_slice(&uinput::leds(dev_id).to_le_bytes());
                     }
                     let n = core::cmp::min(size, buf.len());
                     copy_out(pid, arg_ptr, &buf[..n])

@@ -256,7 +256,11 @@ bthid stats      # per device since bthid started; up to 2 s old
 | `events-failed` | `/dev/uinput` |
 | `events-written` | after evdev: compositor or its configuration |
 
-btd's trace mode is no substitute: it logs packet contents, and so what is typed.
+**Keyboard LEDs.** The LEDs of a keyboard's descriptor (Num, Caps, Scroll Lock, Compose, Kana) are LEDs of its evdev
+node. What the desktop writes to them, `bthid` reads back from its uinput fd and sends as an output report
+(`DATA|Output`, `0xa2`) on the interrupt channel, as Linux and BlueZ do.
+
+btd's trace mode is no substitute for the counts: it logs packet contents, and so what is typed.
 
 ## G. Incoming links, page crossing and reconnect
 
