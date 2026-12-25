@@ -64,6 +64,9 @@ kapi for file-system modules (`kernel/src/kmod/exports/fs.rs`):
 | `kapi_blk_raw_read(dev, off, buf, len)` | read a block device by registry index (sector aligned) |
 | `kapi_blk_info(dev, *KBlkInfo)` | sector size, bytes, read-only, removable |
 | `kapi_free_bytes()` | free physical memory |
+| `kapi_user_pages_pin(ptr, write, *pa, n)`, `kapi_user_pages_unpin(*pa, n)` | user pages for device DMA (direct I/O) |
+| `kapi_shrinker_register(owner, name, nlen, *KShrinkOps, ctx) -> handle`, `kapi_shrinker_unregister(handle)` | a cache that `drop_caches` and a memory shortage reach |
+| `kapi_iolock_new/free/lock/unlock/stat` | the sleeping lock held across device I/O (`sched::iolock`), with its reports and counters |
 | `kapi_blk_fence_own(dev) -> id`, `kapi_blk_fence_release(id)` | the write fence of a type that writes; the calls below need its id |
 | `kapi_blk_write(dev, off, buf, len, id)`, `kapi_blk_flush(dev)` | write sectors, commit the device's cache |
 | `kapi_blk_write_flags(.., flags, id)` | the same with `KBW_FUA`, `KBW_PREFLUSH` |

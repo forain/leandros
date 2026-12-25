@@ -132,6 +132,8 @@ impl RegKind {
     pub const POWERCAP: RegKind = RegKind(36);
     /// A setting under `/sys/module/<module>/parameters` (`kapi_param_register`); dropped on unload.
     pub const PARAM: RegKind = RegKind(37);
+    /// A shrinker (`kapi_shrinker_register`, handle = its id); dropped on unload.
+    pub const SHRINKER: RegKind = RegKind(38);
 }
 
 /// `ctx` -> the value in force.

@@ -2590,6 +2590,26 @@ fn t_kmodkapi() -> T {
         // What a file-system module that writes uses: a stale fence id reaches no device, and a scope ends with its token.
         use crate::kmod::exports as x;
         t.check(x::kapi_blk_write(0, 0, [0u8; 512].as_ptr(), 512, 0) == -30 && x::kapi_blk_fence_release(0) == -2, "a write without a fence is EROFS");
+        let l = x::kapi_iolock_new(b"kt_io".as_ptr(), 5, 1);
+        let tok = x::kapi_iolock_lock(l, 0);
+        let mut st = kmod_fs::abi::KIoLockStat::default();
+        x::kapi_iolock_stat(l, 1, &mut st);
+        t.check(l != 0 && tok == 0 && st.owner == sched::current_pid() && st.waiters == 0 && st.win_acquires == 1, &format!("I/O lock held: token {} {:?}", tok, st));
+        t.check(x::kapi_iolock_lock(l, kmod_fs::abi::KIOL_NOWAIT) == -11 && x::kapi_iolock_lock(l, 9) == -22, "a held I/O lock is EAGAIN without a wait");
+        x::kapi_iolock_unlock(l, tok);
+        x::kapi_iolock_stat(l, 1, &mut st);
+        t.check(st.owner == 0 && st.win_acquires == 0, "I/O lock free, window started again");
+        let tok = x::kapi_iolock_lock(l, kmod_fs::abi::KIOL_NOWAIT);
+        x::kapi_iolock_unlock(l, tok);
+        t.check(tok == 0, "a free I/O lock is taken without a wait");
+        x::kapi_iolock_free(l);
+        let mut pa = [0u64; 2];
+        t.check(x::kapi_user_pages_pin(0x1001, 0, pa.as_mut_ptr(), 2) == -14 && x::kapi_user_pages_pin(0x1000, 0, pa.as_mut_ptr(), 0) == -22, "bad user pages are not pinned");
+        let ks = unsafe { &*x::kapi_kstore_ops() };
+        let (key, mut from) = (u64::MAX - 1, 0u64);
+        let mut fr = [0usize; 2];
+        t.check((ks.atime_due)(key, 5, 1) == 1 && (ks.is_orphan)(key) == 0 && (ks.frames_from)(key, &mut from, fr.as_mut_ptr(), 2) == 0
+            && (ks.orphans)(key, key, pa.as_mut_ptr(), 2) == 0, "the page cache knows nothing of an unknown file");
         let pool = x::kapi_nofail_new(2);
         t.check(pool != 0 && x::kapi_nofail_refill(pool) == 0, "no-fail pool made and filled");
         let tok = x::kapi_nofail_enter(pool, 1, 0);
@@ -3098,6 +3118,31 @@ fn t_kmodload() -> T {
     let mut live = false;
     kmod::for_each(&mut |m| { if kmod::name_str(&m.name) == "kt_ok" && m.id == id && m.state == kmod::State::Live { live = true; } });
     t.check(live, "registry: kt_ok Live");
+    {
+        // A shrinker of a module: called through its gate, gone after its unregister.
+        use core::sync::atomic::Ordering::SeqCst;
+        use kmod_fs::abi::{KShrinkCtl, KShrinkOps, KShrinkStat, KSHRINK_SLAB};
+        static SEEN: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn count(_: usize) -> usize { 0 }
+        extern "C" fn scan(ctx: usize, c: *const KShrinkCtl, out: *mut KShrinkStat) {
+            let c = unsafe { &*c };
+            if ctx == 77 && c.level == KSHRINK_SLAB && c.pressure == 0 { SEEN.fetch_add(1, SeqCst); }
+            unsafe { (*out).objs = 5; }
+        }
+        let mut o = KShrinkOps { size: core::mem::size_of::<KShrinkOps>() as u32, levels: KSHRINK_SLAB, order: 2, _pad: 0, count: Some(count), scan: Some(scan) };
+        let n0 = SEEN.load(SeqCst);
+        let run = || mm::shrink::shrink_all(mm::shrink::DROP_SLAB, mm::shrink::Reason::DropCaches, 0).objs;
+        let h = exports::kapi_shrinker_register(id, b"kt_ok".as_ptr(), 5, &o, 77);
+        let objs = run();
+        t.check(h > 0 && SEEN.load(SeqCst) == n0 + 1 && objs >= 5, "shrinker of a module runs");
+        t.check(exports::kapi_shrinker_unregister(h) == 0 && exports::kapi_shrinker_unregister(h) == -2, "shrinker unregisters once");
+        run();
+        t.check(SEEN.load(SeqCst) == n0 + 1, "and is not called again");
+        t.check(exports::kapi_shrinker_register(kmod_abi::KmodId(0), b"x".as_ptr(), 1, &o, 0) == -19, "shrinker without a module is ENODEV");
+        o.levels = 4;
+        t.check(exports::kapi_shrinker_register(id, b"x".as_ptr(), 1, &o, 0) == -22, "shrinker with an unknown level is EINVAL");
+        t.check(registry::reg_count(id) == 0, "nothing stays registered");
+    }
     let hdr_init = kmod_abi::KmodHeader::from_bytes(unsafe { core::slice::from_raw_parts(slot_a as *const u8, 128) });
     let init_va = hdr_init.map_or(0, |h| h.init as usize);
     let f: extern "C" fn(*const kmod_abi::KmodCtx) -> i32 = unsafe { core::mem::transmute(init_va) };
