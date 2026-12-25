@@ -4662,9 +4662,10 @@ static int e7x_ns0_many(int m) {
     return rc;
 }
 /* lane mntrace: open() racing umount2(MNT_DETACH) must still record the mount the fd was opened through.
+ * m = 1: the same in a mount namespace of its own.
  * Every failure prints one "DIAG e7race:" line carrying everything needed to diagnose it from the log. */
 static int e7x_race(int m) {
-    (void)m;
+    if (m && (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL))) { printf("DIAG e7race: rc=11 unshare errno=%d\n", errno); return 11; }
     volatile int *stop = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     long long t0 = now_ns();
 #define E7R_DIAG(rc, fmt, ...) printf("DIAG e7race: rc=%d " fmt " ms=%lld\n", rc, ##__VA_ARGS__, (now_ns() - t0) / 1000000)
@@ -4755,6 +4756,7 @@ static void e7x_suite(void) {
     report("e7_ns0_dirfd_detached_keeps_flags", nn_in_child(e7x_ns0_gen, 0));
     report("e7_ns0_mount_refcount_no_cap_no_leak", nn_in_child(e7x_ns0_many, 0));
     report("e7_ns0_open_vs_detach_race", nn_in_child(e7x_race, 0));
+    report("e7_ns_open_vs_detach_race", nn_in_child(e7x_race, 1));
     system("rm -rf /tmp/e7 /tmp/e7x");
 }
 

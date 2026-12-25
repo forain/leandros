@@ -18427,7 +18427,8 @@ impl KPath {
     fn from_next(mut next: Next) -> Result<KPath, isize> {
         let cur = sched::current_mntns();
         let mut via = None;
-        let mut dir: Option<(FdPlace, Option<u32>)> = None;
+        // (With the path that named the descriptor.)
+        let mut dir: Option<(FdPlace, Option<u32>, Vec<u8>)> = None;
         // The path in the caller's namespace, once a link has led into another one: that is what chdir records.
         let mut own: Option<Vec<u8>> = None;
         let mut links = 0;
@@ -18442,14 +18443,22 @@ impl KPath {
                     links += proc_links(&ns);
                     if links > MAX_LINKS { return Err(-40); }
                     // What is left of the mount of the descriptor before this one.
-                    if let Some((at, _)) = dir.take() { via = via.or(at.via(cur, None).and_then(vfs::mnt_rec_left)); }
-                    if let Next::At(_, to, _) = &n { if *to == cur { own = None; } else if mns == cur { own = Some(ns); } }
-                    (next, dir) = (n, d);
+                    if let Some((at, ..)) = dir.take() { via = via.or(at.via(cur, None).and_then(vfs::mnt_rec_left)); }
+                    if let Next::At(_, to, _) = &n { if *to == cur { own = None; } else if mns == cur { own = Some(ns.clone()); } }
+                    (next, dir) = (n, d.map(|(at, base)| (at, base, ns)));
                 }
                 None => {
-                    let mut kp = if mns == 0 { KPath::from_ns0(ns)? } else { KPath::from_tree(ns, mns)? };
+                    let kp = if mns == 0 { KPath::from_ns0(ns) } else { KPath::from_tree(ns, mns) };
+                    // The descriptor's mount was taken away meanwhile: the name led through it, so it says nothing now. The next
+                    // look finds the directory without the mount.
+                    if let Some((_, _, p)) = dir.take_if(|(at, ..)| !kp.as_ref().is_ok_and(|k| k.mnt_id == at.hint(mns)) && at.mnt_gone(mns)) {
+                        drop(kp);
+                        next = Next::At(p, mns, None);
+                        continue;
+                    }
+                    let mut kp = kp?;
                     if own.is_some() { kp.ns = own; }
-                    let below = dir.and_then(|(at, base)| at.via_below(mns, base, kp.mnt_id));
+                    let below = dir.and_then(|(at, base, _)| at.via_below(mns, base, kp.mnt_id));
                     return Ok(kp.on_mnt(below.or(via)));
                 }
             }
@@ -19708,7 +19717,9 @@ fn resolve_at_path_ex(dirfd: usize, path_ptr: usize, mode: PathMode) -> Result<K
 fn resolve_at_path_once(dirfd: usize, raw: &[u8], mode: PathMode) -> Option<Result<KPath, isize>> {
     let (mut dir, mut in_mount) = (None, false);
     let r = resolve_at_path_in(dirfd, raw, mode, &mut dir, &mut in_mount);
-    if in_mount && dir.is_some_and(|at| at.name_in_mount().is_none()) { return None; }
+    let mns = sched::current_mntns();
+    // (Where the path ends on the directory's mount, that one was there.)
+    if in_mount && dir.is_some_and(|at| if mns == 0 { at.name_in_mount().is_none() } else { !r.as_ref().is_ok_and(|k| k.mnt_id == at.hint(mns)) && at.mnt_gone(mns) }) { return None; }
     Some(r)
 }
 
@@ -19731,7 +19742,9 @@ fn resolve_at_path_in(dirfd: usize, raw: &[u8], mode: PathMode, dir: &mut Option
             if let Some(b) = base { return KPath::from_next(hidden_below(b.to_vec(), raw, at)?); }
         }
         if let Some(n) = tree_below(raw, at) { return KPath::from_next(n?); }
-        if let Some(h) = fd_hidden_host(sched::current_mntns(), at) { return KPath::from_next(hidden_below(h, raw, at)?); }
+        let mns = sched::current_mntns();
+        if let Some(h) = fd_hidden_host(mns, at) { return KPath::from_next(hidden_below(h, raw, at)?); }
+        if mns != 0 { *in_mount = at.hint(mns) != 0; }
     }
     let mut kp = KPath::from_ns(resolve_at_ns_in(dirfd, raw, mode, dir.as_ref())?)?;
     if let Some(at) = &*dir {

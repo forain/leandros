@@ -8482,6 +8482,11 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
         if let Some((end, nsp, backing, mid)) = rr {
             if end == 0 && sched::landlock::watched() && ns != 0 { return Err(VFS_ELINKRACE); }
             if end == 0 { return rewrite_ns0(msg, idx, buf, mid_out, follow, cx.via.and_then(mnt_rec_left), (nsp, backing, mid)); }
+            // The mount the path was on when it was looked up was taken away since. The file is still the one found there, so that
+            // mount's flags count, not those of what it covered.
+            let gone = mid != cx.mnt_id && cx.mnt_id != 0 && end == ns && nsp == cx.ns_path && mnt::flags_opt(ns, cx.mnt_id).is_none();
+            let mid = if gone { cx.mnt_id } else { mid };
+            if gone && mnt::flags_left(ns, mid).is_none() { return Err(-2); }
             *mid_out = Some(mid);
             ns_mnt_check(msg, end, &nsp, &backing, mid)?;
             // The mount a /proc link led to counts until a symlink leaves it.

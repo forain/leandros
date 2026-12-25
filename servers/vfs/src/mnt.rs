@@ -479,10 +479,8 @@ pub fn flags_left(ns: NsId, id: u32) -> Option<u8> {
     flags_opt(ns, id).or_else(|| GONE.lock().iter().find(|e| e.id == id).map(|e| e.flags))
 }
 
-/// Flags of mount `id` in namespace `ns` (0 when unknown).
-pub fn flags_of(ns: NsId, id: u32) -> u8 {
-    NS.lock().get(&ns).and_then(|n| n.mnts.iter().find(|m| m.id == id)).map_or(0, |m| m.flags)
-}
+/// Flags of mount `id` in namespace `ns`, or those it had when it went away while the caller was at a path on it (0 when unknown).
+pub fn flags_of(ns: NsId, id: u32) -> u8 { flags_left(ns, id).unwrap_or(0) }
 
 /// Mount point of mount `id` in `ns` when it is a bound nsfs file (a
 /// descriptor opened on one is an anon_inode with no backing path of its own,
