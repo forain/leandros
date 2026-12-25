@@ -3100,6 +3100,27 @@ fn kvm_kick_cpu(cpu: usize) {
     }
 }
 
+/// The thread in slot `i` has just got signal `signo`: if it runs in user mode on another CPU, interrupt it there, so
+/// that it takes the signal now and not at its next tick (Linux `kick_process`). The interrupt alone does it: its
+/// return to user mode looks at the hint. RUN_QUEUE is held and the hint is set.
+///
+/// Inside a system call the thread looks by itself on its way out, so no interrupt is sent. That way out has no barrier
+/// between the end of the call and the look at the hint (it is the fast path): a signal that arrives within the few ns
+/// in which the CPU may swap the two waits for the tick, as all did before.
+#[track_caller]
+fn kick_user_mode(rq: &runqueue::RunQueue, i: usize, signo: u32) {
+    let Some(t) = rq.get(i) else { return };
+    let Some(cpu) = t.on_cpu() else { return };
+    if cpu >= MAX_CPUS || cpu == unsafe { cpu_id() } || t.blocked_signals() & (1u64 << (signo - 1)) != 0 { return; }
+    // The hint before the look at the call.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if CUR_SYSCALL[cpu].load(Ordering::Relaxed) != NO_SYSCALL { return; }
+    // A signal that is thrown away changes nothing in user mode.
+    if group_discards(rq, t.tgid, signo) && !ptrace::linked(t) { return; }
+    ipi_note(core::panic::Location::caller());
+    unsafe { arch_send_resched_ipi(cpu); }
+}
+
 /// The RUN_QUEUE-held half of `deliver_signal`/`try_deliver_signal`: returns
 /// `(ret, woke, resumed)` for the caller to act on after unlocking. Split out
 /// exactly as `post_signal_process` is split from `deliver_signal_process`,
@@ -3168,6 +3189,7 @@ fn post_signal_thread(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32, info: t
     } else {
         -3 // ESRCH
     };
+    if ret == 0 { if let Some(i) = rq.find_pid_idx(pid) { kick_user_mode(rq, i, signo); } }
     (ret, woke, resumed)
 }
 
@@ -3579,6 +3601,7 @@ fn post_signal_process(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32, info:
     // target. Belt and braces on the one pair of signals that must never fail.
     let unblockable = signal::UNBLOCKABLE & bit != 0;
     let resumed;
+    let mut chosen;
     let ret = {
         // SIGCONT/SIGKILL: resume a stopped group first, so the thread chosen
         // below is runnable and can actually take the signal.
@@ -3587,7 +3610,7 @@ fn post_signal_process(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32, info:
         woke |= made_ready;
         // Prefer a Blocked thread with the signal unmasked; otherwise any
         // unmasked thread; otherwise the leader. A thread inside `exit` last.
-        let mut chosen = pick_signal_thread(rq, tgid, bit);
+        chosen = pick_signal_thread(rq, tgid, bit);
         // The signal is queued at the PROCESS level — on the leader's
         // `shared_signal_pending` — whichever thread is chosen, as Linux keeps
         // it on `signal->shared_pending` and only picks a thread to wake
@@ -3689,6 +3712,7 @@ fn post_signal_process(rq: &mut runqueue::RunQueue, tgid: Pid, signo: u32, info:
             },
         }
     };
+    if ret == 0 { if let Some(i) = chosen { kick_user_mode(rq, i, signo); } }
     (ret, woke, resumed)
 }
 
