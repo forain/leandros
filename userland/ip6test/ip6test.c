@@ -1694,6 +1694,18 @@ static int wait_addr(const char *hex, int want, int secs) {
     return 0;
 }
 
+/* The source address a new flow to `dst` gets. */
+static int tcp6_source(const unsigned char *dst, unsigned char *src) {
+    struct sockaddr_in6 a = { .sin6_family = AF_INET6, .sin6_port = htons(9) };
+    socklen_t l = sizeof a;
+    memcpy(&a.sin6_addr, dst, 16);
+    int s = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int ok = s >= 0 && (connect(s, (struct sockaddr *)&a, sizeof a) == 0 || errno == EINPROGRESS) && getsockname(s, (struct sockaddr *)&a, &l) == 0;
+    if (s >= 0) close(s);
+    memcpy(src, &a.sin6_addr, 16);
+    return ok;
+}
+
 /* An RA with two PIOs: both prefixes on-link and a SLAAC address for each; one expiring with
  * valid lifetime 0 takes away only its own address and route, with RTM_DELADDR / RTM_DELROUTE. */
 static void test_ra_two_pios(void) {
@@ -1725,12 +1737,20 @@ static void test_ra_two_pios(void) {
     unsigned v0b[1] = { 0 };
     inject_ra_pio(pf + 1, v0b, 1);
     wait_addr(h2, 0, 10);
-    /* Independent timed expiry: prefix 1 valid 6 s, prefix 2 valid 600 s. */
-    unsigned vt[2] = { 6, 600 };
+    /* Independent timed expiry: prefix 1 valid 12 s, prefix 2 valid 600 s. */
+    unsigned vt[2] = { 12, 600 };
     dr1 = 0; da1 = 0;
     if (nl >= 0) nl_drain(nl, NULL, NULL, &da1, &dr1);
     r = inject_ra_pio(pf, vt, 2);
     int up = wait_addr(h1, 1, 10) && wait_addr(h2, 1, 10);
+    /* Its preferred lifetime (6 s) ends first: listed as deprecated, and no longer the source even for its own prefix. */
+    unsigned char d1[16], src[16]; memcpy(d1, a1, 16); d1[15] ^= 0x55;
+    for (int i = 0; i < 30 && up && (inet6_flags(h1) & 0x40 || inet6_flags(h2) & 0x40); i++) usleep(100000);
+    int before = tcp6_source(d1, src) && !memcmp(src, a1, 16), fl = -1;
+    for (int i = 0; i < 80 && up && !(fl > 0 && fl & 0x20); i++) { usleep(100000); fl = inet6_flags(h1); if (fl < 0) break; }
+    int after = tcp6_source(d1, src) && memcmp(src, a1, 16) != 0;
+    CHECK("ra_pio_deprecated_flag", fl > 0 && fl & 0x20 && !(inet6_flags(h2) & 0x20));
+    CHECK("ra_pio_deprecated_not_the_source", before && after);
     int t1gone = wait_addr(h1, 0, 25);
     usleep(500000);
     CHECK("ra_pio_timed_expiry_only_one", r == 0 && up && t1gone && inet6_flags(h2) >= 0 && route6_onlink(pf[1]) && !route6_onlink(pf[0]));

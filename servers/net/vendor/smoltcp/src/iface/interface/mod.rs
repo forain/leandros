@@ -173,6 +173,9 @@ pub struct InterfaceInner {
     #[cfg(feature = "proto-sixlowpan-fragmentation")]
     tag: u16,
     ip_addrs: Vec<IpCidr, IFACE_MAX_ADDR_COUNT>,
+    /// LEANDROS: those of `ip_addrs` whose preferred lifetime is over (`Interface::set_deprecated`).
+    #[cfg(feature = "proto-ipv6")]
+    deprecated: alloc::vec::Vec<Ipv6Address>,
     #[cfg(feature = "proto-ipv4")]
     any_ip: bool,
     /// LEANDROS: the path-MTU cache scope (the stack / network namespace).
@@ -314,6 +317,8 @@ impl Interface {
                 caps,
                 hardware_addr: config.hardware_addr,
                 ip_addrs: Vec::new(),
+                #[cfg(feature = "proto-ipv6")]
+                deprecated: alloc::vec::Vec::new(),
                 #[cfg(feature = "proto-ipv4")]
                 any_ip: false,
                 pmtu_scope: 0,
@@ -497,6 +502,13 @@ impl Interface {
         self.inner.ip_addrs = addrs;
         InterfaceInner::flush_cache(&mut self.inner);
         true
+    }
+
+    /// LEANDROS: the addresses whose preferred lifetime is over (RFC 4862
+    /// 5.5.4): still ours, but a new flow takes another one if it can.
+    #[cfg(feature = "proto-ipv6")]
+    pub fn set_deprecated(&mut self, addrs: alloc::vec::Vec<Ipv6Address>) {
+        self.inner.deprecated = addrs;
     }
 
     /// Check whether the interface has the given IP address assigned.
@@ -1365,6 +1377,22 @@ impl InterfaceInner {
                 candidate = addr;
             }
 
+            // Rule 3: avoid deprecated addresses (LEANDROS). Checked here for
+            // two addresses of one scope, which rule 2 does not tell apart.
+            if candidate.address() != *dst_addr
+                && candidate.address().scope() as u8 == addr.address().scope() as u8
+            {
+                let old = |a: &Ipv6Cidr| self.deprecated.contains(&a.address());
+                match (old(candidate), old(addr)) {
+                    (true, false) => {
+                        candidate = addr;
+                        continue;
+                    }
+                    (false, true) => continue,
+                    _ => {}
+                }
+            }
+
             // Rule 2: prefer appropriate scope.
             if (candidate.address().scope() as u8) < (addr.address().scope() as u8) {
                 if (candidate.address().scope() as u8) < (dst_addr.scope() as u8) {
@@ -1374,7 +1402,6 @@ impl InterfaceInner {
                 candidate = addr;
             }
 
-            // Rule 3: avoid deprecated addresses (TODO)
             // Rule 4: prefer home addresses (TODO)
             // Rule 5: prefer outgoing interfaces (TODO)
             // Rule 5.5: prefer addresses in a prefix advertises by the next-hop (TODO).

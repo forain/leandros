@@ -162,13 +162,13 @@ pub(crate) fn proc_if_inet6(out: &mut impl Write, ns: u16) {
         for b in a { let _ = write!(out, "{:02x}", b); }
         let _ = writeln!(out, " {:02x} 40 20 {:02x} {:>8}", nif.id as u32 + 2, 0x80 | dad_flags(nif.id, &a), nif.name());
         let sl = SLAAC.lock()[nif.id as usize].addrs;
-        for (g, _) in sl.iter().flatten() {
+        for (g, ..) in sl.iter().flatten() {
             for b in g { let _ = write!(out, "{:02x}", b); }
-            let _ = writeln!(out, " {:02x} 40 00 {:02x} {:>8}", nif.id as u32 + 2, 0x80 | dad_flags(nif.id, g), nif.name());
+            let _ = writeln!(out, " {:02x} 40 00 {:02x} {:>8}", nif.id as u32 + 2, 0x80 | dad_flags(nif.id, g) | depr_flag(nif.id, g), nif.name());
         }
         for g in crate::dhcp6::addrs_of(nif.id) {
             for b in g { let _ = write!(out, "{:02x}", b); }
-            let _ = writeln!(out, " {:02x} 80 00 80 {:>8}", nif.id as u32 + 2, nif.name());
+            let _ = writeln!(out, " {:02x} 80 00 {:02x} {:>8}", nif.id as u32 + 2, 0x80 | depr_flag(nif.id, &g), nif.name());
         }
     }
     for &(idx, a, p) in STATIC_A.lock().iter() {
@@ -202,6 +202,7 @@ pub(crate) fn detach(id: usize) {
     let ifx = id as u32 + 2;
     LL.lock()[id] = None;
     NDAD.lock().retain(|d| d.id as usize != id);
+    DEPRECATED.lock().retain(|e| e.0 as usize != id);
     PREFIXES.lock().retain(|e| e.0 != sid);
     ROUTERS.lock().retain(|e| e.0 != sid);
     STATIC_A.lock().retain(|e| e.0 != ifx);
@@ -330,8 +331,8 @@ const PFX_MAX: usize = 8;
 /// What router advertisements told one netif.
 #[derive(Clone, Copy)]
 struct Slaac {
-    /// SLAAC addresses (one per advertised prefix, like Linux) and when their valid lifetimes end.
-    addrs: [Option<([u8; 16], u64)>; SLAAC_MAX],
+    /// SLAAC addresses (one per advertised prefix, like Linux) and when their valid and preferred lifetimes end.
+    addrs: [Option<([u8; 16], u64, u64)>; SLAAC_MAX],
     /// On-link prefixes learned (with L flag): prefix, length, expiry; each expires on its own.
     pfx: [Option<([u8; 16], u8, u64)>; PFX_MAX],
     /// The default routers heard, and the one in use (its link-local address).
@@ -488,7 +489,7 @@ fn withdraw(id: usize, s: &mut crate::NetStack) {
     crate::dhcp6::reset(id, s);
     if dns_expire(id, 0, true) { dns_publish(); }
     let sid = iface::sid_of(id as u8);
-    for (a, _) in st.addrs.iter().flatten().copied() {
+    for (a, ..) in st.addrs.iter().flatten().copied() {
         dad_forget(id as u8, &a);
         s.interface.update_ip_addrs(|v| {
             let keep: Vec<IpCidr> = v.iter().copied().filter(|c| c.address() != IpAddress::Ipv6(Ipv6Address(a))).collect();
@@ -562,13 +563,13 @@ fn handle_ra(id: usize, s: &mut crate::NetStack, ip: &[u8], now: u64, autoconf: 
                     if valid == 0 {
                         if have.is_some() { drop(t); withdraw_addr(id, s, &a); changed = true; }
                     } else if let Some(i) = have {
-                        t[id].addrs[i] = Some((a, life(valid, now)));
+                        t[id].addrs[i] = Some((a, life(valid, now), life(pref, now)));
                     } else if let Some(i) = t[id].addrs.iter().position(|x| x.is_none()) {
                         if dad_register(id as u8, nic_name(id).as_bytes(), a, 64, false) {
                             s.interface.update_ip_addrs(|v| { let _ = v.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address(a)), 64)); });
                         }
                         changed = true;
-                        t[id].addrs[i] = Some((a, life(valid, now)));
+                        t[id].addrs[i] = Some((a, life(valid, now), life(pref, now)));
                     }
                 }
             }
@@ -623,6 +624,40 @@ fn withdraw_addr(id: usize, s: &mut crate::NetStack, a: &[u8; 16]) {
     }
 }
 
+/// The addresses whose preferred lifetime is over, with their netif: kept while valid, but a new flow takes another one
+/// (RFC 4862 5.5.4, RFC 6724 rule 3).
+static DEPRECATED: Mutex<Vec<(u8, [u8; 16])>> = Mutex::new(Vec::new());
+const IFA_F_DEPRECATED: u32 = 0x20;
+fn depr_flag(id: u8, a: &[u8; 16]) -> u32 {
+    if DEPRECATED.lock().iter().any(|e| e.0 == id && e.1 == *a) { IFA_F_DEPRECATED } else { 0 }
+}
+
+/// Bring the list up to date for netif `id`, for the listings and its stack. Returns the ns until the next address joins it.
+fn deprecate(id: u8, s: &mut crate::NetStack, now: u64) -> Option<u64> {
+    let slaac = SLAAC.lock()[id as usize].addrs;
+    let mut all = [([0u8; 16], 0u64); SLAAC_MAX + crate::dhcp6::ADDR_MAX]; // no allocation: runs on every pass
+    let mut n = 0;
+    let mut add = |a, end| if n < all.len() { all[n] = (a, end); n += 1; };
+    slaac.iter().flatten().for_each(|a| add(a.0, a.2));
+    crate::dhcp6::each_preferred(id, &mut add);
+    let all = &all[..n];
+    let old = || all.iter().filter(|a| a.1 <= now).map(|a| a.0);
+    let changed = {
+        let mut t = DEPRECATED.lock();
+        let same = t.iter().filter(|e| e.0 == id).map(|e| e.1).eq(old());
+        if !same {
+            t.retain(|e| e.0 != id);
+            t.extend(old().map(|a| (id, a)));
+        }
+        !same
+    };
+    if changed {
+        s.interface.set_deprecated(old().map(Ipv6Address).collect());
+        iface::notify(id);
+    }
+    all.iter().map(|a| a.1).filter(|e| *e > now && *e != ONE_SHOT).min().map(|e| (e - now).max(1_000_000))
+}
+
 /// One daemon pass of router discovery for a NIC stack (its lock held by the
 /// caller): receive RAs, expire what ran out, send RS. Returns the ns until
 /// the next timed event, if any.
@@ -640,7 +675,8 @@ pub(crate) fn slaac_pass(nif: netdev::Netif, s: &mut crate::NetStack, admin_down
     let dad = dad_pass(nif, s, h, now);
     let rs = slaac_inner(nif, s, admin_down, now, h, &pkts);
     let d6 = crate::dhcp6::pass(nif, s, now);
-    [dad, rs, d6].into_iter().flatten().min()
+    let old = deprecate(nif.id, s, now);
+    [dad, rs, d6, old].into_iter().flatten().min()
 }
 
 fn slaac_inner(nif: netdev::Netif, s: &mut crate::NetStack, admin_down: bool, now: u64, h: SocketHandle, pkts: &[Vec<u8>]) -> Option<u64> {
@@ -655,7 +691,7 @@ fn slaac_inner(nif: netdev::Netif, s: &mut crate::NetStack, admin_down: bool, no
     for p in pkts { handle_ra(id, s, p, now, autoconf); }
     if dns_expire(id, now, false) { dns_publish(); }
     let st = SLAAC.lock()[id];
-    for (a, _) in st.addrs.iter().flatten().filter(|a| a.1 <= now) { withdraw_addr(id, s, a); iface::notify(nif.id); }
+    for (a, ..) in st.addrs.iter().flatten().filter(|a| a.1 <= now) { withdraw_addr(id, s, a); iface::notify(nif.id); }
     if use_router(id, s, now) { iface::notify(nif.id); }
     for (i, p) in st.pfx.iter().enumerate() {
         let Some((pfx, _, e)) = *p else { continue };
@@ -768,8 +804,8 @@ pub(crate) fn addrs6() -> Vec<A6> {
         let idx = nif.id as u32 + 2;
         if let Some(a) = ll_cfg(nif.id) { v.push(A6 { index: idx, addr: a, prefix: 64, scope: 253, flags: 0x80 | dad_flags(nif.id, &a) }); }
         let sl = SLAAC.lock()[nif.id as usize].addrs;
-        for (g, _) in sl.iter().flatten().copied() { v.push(A6 { index: idx, addr: g, prefix: 64, scope: 0, flags: 0x80 | dad_flags(nif.id, &g) }); }
-        for g in crate::dhcp6::addrs_of(nif.id) { v.push(A6 { index: idx, addr: g, prefix: 128, scope: 0, flags: 0x80 }); }
+        for (g, ..) in sl.iter().flatten().copied() { v.push(A6 { index: idx, addr: g, prefix: 64, scope: 0, flags: 0x80 | dad_flags(nif.id, &g) | depr_flag(nif.id, &g) }); }
+        for g in crate::dhcp6::addrs_of(nif.id) { v.push(A6 { index: idx, addr: g, prefix: 128, scope: 0, flags: 0x80 | depr_flag(nif.id, &g) }); }
     }
     for &(idx, a, p) in STATIC_A.lock().iter() { v.push(A6 { index: idx, addr: a, prefix: p, scope: scope_of(&a), flags: 0x80 | nic_of(idx).map_or(0, |n| dad_flags(n.id, &a)) }); }
     v
@@ -916,7 +952,8 @@ fn sync_static_routes(oif: u32) {
 /// The NIC's global v6 address (SLAAC, else a static one with scope global).
 pub(crate) fn nic_global(id: u8) -> Option<[u8; 16]> {
     let sl = SLAAC.lock()[id as usize].addrs;
-    if let Some((g, _)) = sl.iter().flatten().copied().find(|(g, _)| dad_ok(id, g)) { return Some(g); }
+    let ok = || sl.iter().flatten().map(|e| e.0).filter(|g| dad_ok(id, g));
+    if let Some(g) = ok().find(|g| depr_flag(id, g) == 0).or_else(|| ok().next()) { return Some(g); }
     let idx = id as u32 + 2;
     STATIC_A.lock().iter().find(|&&(i, a, _)| i == idx && !is_link_local(&a) && a[0] != 0xff && dad_ok(id, &a)).map(|&(_, a, _)| a)
 }
