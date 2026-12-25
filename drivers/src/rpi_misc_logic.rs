@@ -1259,6 +1259,8 @@ pub mod sdhost {
 
 #[cfg(test)]
 mod tests {
+    extern crate alloc; // this file is also compiled alone, with std
+    use alloc::vec::Vec;
     #[test]
     fn card_detect_revokes_only_on_change() {
         use sdgrant::card_revoked;
