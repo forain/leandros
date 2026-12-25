@@ -5560,24 +5560,33 @@ pub fn path_on_rdonly_mount(path: &[u8]) -> bool { tmpfs_path(path).is_none() &&
 
 // Mount flags of the built-in tmpfs roots (TMPFS_ROOTS order), as the
 // mount(2) MS_* bits. The roots exist from boot, so `mount -t tmpfs -o ...`
-// onto one, or a remount of it, only sets these (the contents stay).
+// onto one, or a remount of it, only sets these (the contents stay). Every
+// user writes there: nosuid from the start, and it stays.
 const TMPFS_MS_NOSUID: u8 = 2;
 const TMPFS_MS_NODEV:  u8 = 4;
 const TMPFS_MS_NOEXEC: u8 = 8;
-static TMPFS_ROOT_FLAGS: [atomic::AtomicU8; 8] = [const { atomic::AtomicU8::new(0) }; 8];
+static TMPFS_ROOT_FLAGS: [atomic::AtomicU8; 8] = [const { atomic::AtomicU8::new(mnt::MNT_NOSUID) }; 8];
 
 fn tmpfs_root_index(path: &[u8]) -> Option<usize> {
     let r = tmpfs_root_of(path)?;
     TMPFS_ROOTS.iter().position(|&x| x == r).filter(|&i| i < TMPFS_ROOT_FLAGS.len())
 }
 
-/// mount(2) / remount on a tmpfs root: replace its nosuid/nodev/noexec and
-/// access-time flags. False when `path` is not exactly a tmpfs root.
+/// Is `mp` a mount point where a tmpfs is always nosuid: a built-in root, or `/run/user/<uid>`?
+pub fn tmpfs_always_nosuid(mp: &[u8]) -> bool {
+    let mp = strip_trailing_slash(mp);
+    is_tmpfs_root(mp) || mp.strip_prefix(b"/run/user/").is_some_and(|u| !u.is_empty() && !u.contains(&b'/'))
+}
+/// Is backing path `path` in the pool tree of a built-in root (not in an instance)?
+pub(crate) fn in_tmpfs_root(path: &[u8]) -> bool { tmpfs_root_index(path).is_some() }
+
+/// mount(2) / remount on a tmpfs root: replace its nodev/noexec and
+/// access-time flags (it stays nosuid). False when `path` is not exactly a tmpfs root.
 pub fn set_tmpfs_root_flags(path: &[u8], ms_flags: usize) -> bool {
     if !is_tmpfs_root(path) { return false; }
     let Some(i) = tmpfs_root_index(path) else { return false };
     // A tmpfs root is never read-only.
-    let f = ms_to_mnt(TMPFS_ROOT_FLAGS[i].load(atomic::Ordering::Relaxed), ms_flags, ms_flags & 32 != 0) & !mnt::MNT_RDONLY;
+    let f = ms_to_mnt(TMPFS_ROOT_FLAGS[i].load(atomic::Ordering::Relaxed), ms_flags, ms_flags & 32 != 0) & !mnt::MNT_RDONLY | mnt::MNT_NOSUID;
     TMPFS_ROOT_FLAGS[i].store(f, atomic::Ordering::Relaxed);
     true
 }
@@ -10784,7 +10793,7 @@ fn alias_mounts_for_reader(w: &mut Text, line: &mut dyn FnMut(&mut Text, &alias:
     let root = sched::current_root_arc();
     let ok = alias::each(&mut |r| {
         let mp = &r.mountpoint[..];
-        // MNT_NOSUID (not an enforced alias flag) stands for "printed nosuid": every alias mount but a suid-honouring f2fs one.
+        // MNT_NOSUID (not an enforced alias flag) stands for "printed nosuid": every alias mount but a suid-honouring f2fs, tmpfs or overlay one.
         let fl = alias::shown_flags(mp) | if alias::suid_at(mp) { 0 } else { mnt::MNT_NOSUID }
             | r.sb.filter(|_| r.fstype == "overlay").and_then(mnt::sb_root).map_or(0, |p| MOUNTS.lock().iter().any(|e| e.in_use && e.rdonly && e.prefix.as_bytes() == &p[..]) as u8 * mnt::MNT_RDONLY);
         match root.as_deref() {
@@ -11674,7 +11683,7 @@ fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>) -> Result<Vec<mnt::Mn
         add(&at, m.prefix.as_bytes(), m.fstype, m.device.as_bytes(), fl, m.made)?;
     }
     if !have_root { add(b"/", b"/", "rootfs", b"rootfs", 0, 0)?; } // the shortest one, so first after the sort
-    for r in TMPFS_ROOTS.iter().filter(|r| !tmpfs_root_replaced(r)) { add(r, r, "tmpfs", b"tmpfs", 0, 0)?; }
+    for r in TMPFS_ROOTS.iter().filter(|r| !tmpfs_root_replaced(r)) { add(r, r, "tmpfs", b"tmpfs", tmpfs_flags_of(r), 0)?; }
     for (p, fs) in [(&b"/proc"[..], "proc"), (b"/dev", "devtmpfs"), (b"/dev/pts", "devpts")] {
         if p == b"/dev" { continue; }
         add(p, p, fs, fs.as_bytes(), 0, 0)?;
@@ -11692,7 +11701,7 @@ fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>) -> Result<Vec<mnt::Mn
         }
         let xf = shown(&mp, &src);
         // A door closes with the mount in this namespace: the copy goes by the volume's own path.
-        let nosuid = if fs == "overlay" && alias::suid_at(&mp) { 0 } else { mnt::MNT_NOSUID };
+        let nosuid = if matches!(fs, "overlay" | "tmpfs") && alias::suid_at(&mp) { 0 } else { mnt::MNT_NOSUID };
         add(&mp, &own_path(&src), fs, &dev, nosuid | xf, made)?;
     }
     // Self-binds (`mount --bind /run/netns /run/netns`) are mount points too.

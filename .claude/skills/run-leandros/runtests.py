@@ -124,9 +124,10 @@ Options:
                              netroam  host:netroamtest.py alone
                              ec2init  host:ec2inittest.py alone (ec2init vs a fake IMDSv2 behind a slirp guestfwd)
                              a64its   host:a64itstest.py alone (aarch64 GICv3 ITS: virtio-net + NVMe on MSI-X LPIs, /proc/interrupts, gic.its=0 fallback)
+                             nichop   host:udppeertest.py --nichop alone (answers of a published port leave by the NIC they came in on)
                              udppeer  host:udppeertest.py alone (udptest peer vs a raw-frame host peer on a 2nd NIC)
                              v6inject host:v6injecttest.py alone (host-injected RA MTU option + DAD claims on a 2nd NIC)
-                             svc      runit service tree: sshd under runsvdir restarts within 6 s of SIGKILL, a crash-looping service is rate-limited
+                             svc      runit service tree: sshd under runsvdir restarts within 6 s of SIGKILL, a crash-looping service is rate-limited; dnsmasq, chronyd and tailscaled are off after a boot and start and stop through sv
                              sysbus   system D-Bus (dbus-daemon under runit): dbus-send round-trips, activation as a non-root user, policy denials
                              ssh      host:sshsmoke.py (the guest sshd from the host's ssh client)
                              sshfull  host:sshsmoke.py --full (keys, sftp/scp, git over ssh/https)
@@ -359,6 +360,39 @@ SVC_CHECK = (
     "t flap_started 'test -s $D/svctest-flap/starts'; sleep 10; n=$(wc -l < $D/svctest-flap/starts 2>/dev/null); echo \"svc: crash loop: $n starts in ~10 s\"; "
     "t flap_restarted 'test ${n:-0} -ge 3'; t flap_rate_limited 'test ${n:-0} -le 14'; "
     "sv force-exit $D/svctest-flap >/dev/null 2>&1; rm -rf $D/svctest-flap $D/svctest-flap/starts; "
+    "test $__f = 0"
+)
+# dnsmasq, chrony and tailscale are in every image and off: after a boot no process, no port, nothing written, resolv.conf not
+# theirs. Then each starts and stops through sv, with a configuration that reaches nobody: chronyd without a time source (the
+# clock stays), dnsmasq on 127.0.0.1:5354, tailscaled without a login. Run it before anything else has started them.
+_NETSVC = (("chronyd", "chronyc -n tracking"),
+           ("dnsmasq", "grep -q ' 0100007F:14EA ' /proc/net/udp"),
+           ("tailscaled", "tailscale status --json | grep -q NeedsLogin"))
+NETSVC_CHECK = (
+    "__f=0; D=/etc/service; t() { eval \"$2\" >/dev/null 2>&1 && echo \"netsvc: $1: PASS\" || { echo \"netsvc: $1: FAIL\"; __f=1; }; }; "
+    "w() { __i=0; while [ $__i -lt 30 ]; do eval \"$1\" >/dev/null 2>&1 && return 0; sleep 1; __i=$((__i+1)); done; return 1; }; "
+    "on() { grep -qx $1 /proc/[0-9]*/comm; }; "
+    "t runsvdir \"w 'sv status $D/sshd | grep -q ^run:'\"; "
+    + "".join(f"t {s}_installed 'test -x /usr/sbin/{s}'; t {s}_down_file 'test -f $D/{s}/down'; "
+              f"t {s}_off 'sv status $D/{s} | grep -q ^down: && ! on {s}'; " for s, _ in _NETSVC) +
+    # 53, 67, 123 and 41641 in hex, as a local port. No grep -h here: the image's grep hands it to rg, where it means help.
+    "pl() { cat /proc/net/udp /proc/net/udp6 /proc/net/tcp /proc/net/tcp6 | grep -E '^ *[0-9]+: [0-9A-F]+:(0035|0043|007B|A0E9) '; }; "
+    "t no_port '! pl'; "
+    # on a failure: the lines (the tenth field is the socket's number) and who holds which socket
+    "L=$(pl); [ -z \"$L\" ] || { echo \"$L\"; for p in /proc/[0-9]*; do for f in $p/fd/*; do l=$(readlink $f); "
+    "case $l in socket:*) echo \"$(cat $p/comm) ${p#/proc/} $l\";; esac; done; done 2>/dev/null; }; "
+    "t nothing_written 'test -z \"$(ls -A /var/lib/chrony /var/lib/tailscale | grep -v :)\" && ! test -e /run/tailscale && ! test -e /run/chrony'; "
+    "t resolv_not_theirs '! grep -qiE \"tailscale|resolvconf|dnsmasq|chrony\" /etc/resolv.conf'; "
+    "cat /etc/resolv.conf > /tmp/netsvc.resolv; cp -p /etc/chrony/chrony.conf /tmp/netsvc.chrony; "
+    "printf 'port 0\\ncmdport 0\\ndriftfile /var/lib/chrony/chrony.drift\\n' > /etc/chrony/chrony.conf; "
+    "printf 'port=5354\\nlisten-address=127.0.0.1\\nbind-interfaces\\nno-resolv\\n' > /etc/dnsmasq.d/svctest.conf; "
+    + "".join(f"sv up $D/{s}; t {s}_starts \"w 'on {s}'\"; t {s}_answers {_shlex.quote('w ' + _shlex.quote(c))}; "
+              f"sv -w 30 down $D/{s}; t {s}_stops 'sv status $D/{s} | grep -q ^down: && ! on {s}'; " for s, c in _NETSVC) +
+    # the image has no cmp
+    "R=$(cat /tmp/netsvc.resolv); t resolv_unchanged '[ -n \"$R\" ] && [ \"$(cat /etc/resolv.conf)\" = \"$R\" ]'; "
+    "[ \"$(cat /etc/resolv.conf)\" = \"$R\" ] || { echo resolv before:; echo \"$R\"; echo resolv after:; cat /etc/resolv.conf; }; "
+    "cat /tmp/netsvc.chrony > /etc/chrony/chrony.conf; rm -rf /etc/dnsmasq.d/svctest.conf /tmp/netsvc.resolv /tmp/netsvc.chrony "
+    "/var/lib/tailscale/* /var/lib/chrony/* /run/tailscale /run/chrony; "
     "test $__f = 0"
 )
 
@@ -625,6 +659,7 @@ ALONENEW = [
                 "host:stackoverflowtest.py",
                 "host:stdevtest.py",
                 "host:udppeertest.py",
+                "host:udppeertest.py --nichop",
                 "host:xfsnofailtest.py",
                 "host:xfsrotest.py",
                 "host:xfsrwmnt.py",
@@ -747,7 +782,7 @@ NIGHT_FIRST = [
                 "/bin/cgtest cpu", "/bin/exectest ptrace off", "/bin/i801test", "/bin/inotifytest force", "/bin/mmapfixrace brk",
                 "/bin/mnttest sysfsmount", "/bin/mnttest sysfshotplug",
                 "/bin/pthreadtest killunwind", "/bin/fusetest killunwind", "cat /proc/leandros_killunwind",
-                FFREQ_CHECK, SVC_CHECK, E2FS_CHECK, SYSTREE_CHECK,
+                FFREQ_CHECK, NETSVC_CHECK, SVC_CHECK, E2FS_CHECK, SYSTREE_CHECK,
                 "host:batlowtest.py", "host:f2fsmagtest.py", "host:hdmiaudtest.py", "host:libfusetest.py", "host:pinsservedtest.py", "host:s3gstest.py", "host:serialxfertest.py",
                 "host:virglsessiontest.py coreutils",
 ]
@@ -813,7 +848,7 @@ SUITES = {
     "pinsserved": ["host:pinsservedtest.py"],
     "memfsalone": ["host:suitetest.py memfsall"],  # by itself it has only commands of regress, and looks covered
     "ffreq": [FFREQ_CHECK],
-    "svc": [SVC_CHECK],
+    "svc": [NETSVC_CHECK, SVC_CHECK],
     "sysbus": [SYSBUS_CHECK],
     "e2fs": [E2FS_CHECK],
     "cosmicapk": [COSMICAPK_CHECK],
@@ -875,7 +910,7 @@ SUITES = {
     "ostree": ["/bin/f2fstest ostree /home/ostreetest 1 2 1500"],
     "orphanreuse": ["/bin/f2fstest orphanreuse /home/orphanreuse"],
     # lane odirect: O_DIRECT on f2fs /home (alignment, holes, coherency, EFAULT, fork, statx DIOALIGN).
-    "odirect": ["/bin/f2fstest odirect /home"],
+    "odirect": ["/bin/f2fstest odirect /home", "/bin/f2fstest odwrite /home"],
     # lane f2fsbusy: f2fs plain umount is EBUSY with an open fd / live mapping / cwd inside; dirty mmap data survives umount+remount.
     "umountbusy": ["/bin/f2fstest umountbusy /home"],
     "umountbusyrep": ["/bin/exectest"] + ["/bin/f2fstest umountbusy /home"] * 30,  # is /home ever busy without a user? Opt-in.
@@ -901,7 +936,7 @@ SUITES = {
                 # ostree-pull-shaped churn on f2fs /home (lane homenotdir)
                 "/bin/f2fstest ostree /home/ostreetest 1 2 1500",
                 "/bin/f2fstest orphanreuse /home/orphanreuse",
-                "/bin/f2fstest odirect /home",
+                "/bin/f2fstest odirect /home", "/bin/f2fstest odwrite /home",
                 "/bin/f2fstest umountbusy /home",
                 "/bin/f2fstest romap /home",
                 "/bin/f2fstest mountkill /home",
@@ -1072,6 +1107,8 @@ SUITES = {
                 "host:uartgaptest.py", "host:conlosstest.py", "host:conlossnoisetest.py", "host:nvmemsixtest.py", "host:nvmedroptest.py", "host:a64itstest.py", "host:zen4boottest.py", "host:reboottest.py", "host:wdttest.py", "host:usbstalltest.py", *PARTS["host:espresettest.py"], "host:a64acpitest.py", "host:cmdlinetest.py", "host:kerneltagtest.py",
                 # Out-of-tree host suites that were solo-green 3x x86_64 KVM + aarch64 TCG (lane hostcov 2026-11-22): USB unplug, F2FS checkpoint, power control (~2-5 min each).
                 *PARTS["host:usbunplugtest.py"], "host:f2fscptest.py", "host:powerctltest.py",
+                # Uevent socket: MSG_CTRUNC and ENOBUFS after an overflow, with a USB keyboard hot-added over QMP (own boot with xhci; was in no suite).
+                "host:uevtesttest.py",
                 # Input event paths in the running VM (lane regresscov2; ~20 s total).
                 "host:evbtntest.py", "host:evclocktest.py", "host:hidkeytest.py",
                 # Root `podman run --rm alpine echo hi` (OCI masked /proc paths; lane procbind). Skips without the alpine image.
@@ -1449,6 +1486,7 @@ SUITES = {
     "evbtn": ["host:evbtntest.py"],
     "evclock": ["host:evclocktest.py"],
     "f2fscp": ["host:f2fscptest.py"],
+    "f2fsdiozc": ["host:f2fscrashtest.py --diozc", "host:f2fscrashtest.py --diozc --linux --iters 4", "host:f2fsdiotest.py --dev nvme --zcwrite"],  # f2fs.diozc=1: direct writes from the program's pages
     "f2fscrash": ["host:f2fscrashtest.py", "host:f2fscrashtest.py --loop --iters 2"],
     "f2fsogen": ["host:f2fsogentest.py"],  # f2fs open must not return a nid-reused file (opendelay_us knob), nor may a change by path reach it (pindelay_us)
     "f2fsmag": ["host:f2fsmagtest.py"],  # open-slot magazine (f2fs.fastopen=3): parallel RO opens, unmount in flight, remount reuse
@@ -1616,6 +1654,7 @@ SUITES = {
                 # IP fragmentation, ICMP errors, IGMP, broadcast, cmsgs against
                 # a frame-level host peer on a second NIC: udppeertest.py.
                 "host:udppeertest.py",
+                "host:udppeertest.py --nichop",
                 # RA MTU option + NIC DADFAILED over a real wire: v6injecttest.py.
                 "host:v6injecttest.py"],
     # netroamtest.py alone.
@@ -1625,7 +1664,9 @@ SUITES = {
     # GICv3 ITS MSI/MSI-X on aarch64 (own boots, ~6 min TCG; aarch64 only, x86_64 skips).
     "a64its": ["host:a64itstest.py"],
     # udppeertest.py alone (udptest peer against the raw-Ethernet host peer).
-    "udppeer": ["host:udppeertest.py"],
+    "udppeer": ["host:udppeertest.py", "host:udppeertest.py --nichop"],
+    # Its two-NIC half alone: answers of a published port leave by the NIC the question came in on.
+    "nichop": ["host:udppeertest.py --nichop"],
     # v6injecttest.py alone (host-injected RA MTU option and DAD claims on a 2nd NIC).
     "v6inject": ["host:v6injecttest.py"],
     # linkmontest.py alone.
@@ -1709,6 +1750,16 @@ SUITES = {
 
 # Host scripts that boot their own VM and take longer than one command:
 # their timeout (seconds, before scaling) when it exceeds --timeout.
+# Guest commands that take longer than the base limit on a slow host: command text -> seconds before the factor of the machine.
+# fpostest: 70 s on a desktop, 270 to 290 s on a Pi that shares its 4 cores with two more guests, base limit 300 s.
+GUEST_TIMEOUTS = {"/bin/fpostest": 900}
+
+
+def guest_timeout(c, timeout, scale):
+    """The limit of a guest command: the base limit, or more where GUEST_TIMEOUTS says so."""
+    return max([timeout] + [t * scale for k, t in GUEST_TIMEOUTS.items() if k in c])
+
+
 HOST_TIMEOUTS = {"f2fsdamagetest.py": 900, "f2fstailtest.py": 2400, "f2fsreaderrtest.py": 3000, "usbfstest.py": 1800, "xfsrwmnt.py": 1800, "xfsrwdata.py": 3000, "xfsnofailtest.py": 1800, "xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "f2fsownertest.py": 3600, "wdttest.py": 900,
                  "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "f2fsumdltest.py": 900, "f2fsnesttest.py": 900, "f2fsumlazytest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "f2fsscantest.py": 900, "portalshottest.py": 900,
                  "f2fscptest.py": 900, "f2fsorphantest.py": 1800, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "dbwindowstest.py": 5400, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
@@ -2085,6 +2136,14 @@ def host_run(c, timeout, arch=None, scale=1.0):
         for v in AUTO_HOSTFWD:
             env.pop(v, None)
     priv = private_images(env, arch) if own else None
+    # A test that starts its own VMs is not seen by the guard of the shared one: with lockdep asked for, the driver notes what the
+    # checker printed on every boot of the test and the test fails on it (the image's lockdep= option is kept by set-image-cmdline.sh).
+    guard = own and LOCKDEP_ASKED and script not in LOCKDEP_PLANTS
+    if guard:
+        env["LEANDROS_LOCKDEP_GUARD"] = repr(time.time())
+        env["LEANDROS_LOCKDEP_NOTE"] = driver.LOCKDEP_NOTE
+        with contextlib.suppress(OSError):
+            os.unlink(driver.LOCKDEP_NOTE)
     # The test gets this file's name while the shared VM is up. driver.py start writes to it instead of starting a second VM.
     env.pop(driver.SHARED_VM_NOTE, None)
     note = None
@@ -2118,6 +2177,12 @@ def host_run(c, timeout, arch=None, scale=1.0):
         if note and os.path.exists(note):
             return {"rc": r.returncode or 1, "status": "ok", "secs": round(time.time() - t0, 1), "output": out +
                     f"\nFAIL {script}: it starts its own VM, but runtests did not know and has its shared VM up. Put SELF_BOOTS = True into the script.\n"}
+        if guard:
+            driver.note_lockdep(env["LEANDROS_LOCKDEP_GUARD"])   # a VM that was not stopped by the driver
+            with contextlib.suppress(OSError), open(driver.LOCKDEP_NOTE, encoding="utf-8", errors="replace") as nf:
+                if found := [l for l in nf.read().splitlines() if l]:
+                    r.returncode = r.returncode or 1
+                    out += f"\nFAIL {script}: the lock checker reported {len(found)} on its VM(s):" + "".join("\n    | " + x[:400] for x in found) + "\n"
         st = "skip" if SKIP_ALLOWED and (script in HOST_NEEDS_GL or c in HOST_NEEDS_GICV3) and r.returncode == 0 and re.search(r"^\S+: SKIP \(", out, re.M) else "ok"
         if c in HOST_NEEDS_QEMU and r.returncode == 0 and re.search(r"^\S+: SKIP \(", out, re.M):
             if platform.machine() == "x86_64":
@@ -2375,7 +2440,10 @@ STATE_SCRIPT = ('while read -r d m t o; do echo "+mount $m $t"; done </proc/moun
 GUARD_QUERY = "grep -E '^# sigfast|link_bad' /proc/rqhold; grep '^kill_' /proc/leandros_asfree; . /tmp/.state 2>/dev/null"
 
 
-LOCKDEP_FINDING = re.compile(rb"\[LOCKDEP\] (?!on \(|held at |strict:| )([^\r\n]+)")
+LOCKDEP_FINDING = driver.LOCKDEP_FINDING
+LOCKDEP_ASKED = False   # this run was given lockdep=1 (or log, strict): see host_run
+# Host scripts that plant faults for the checker on purpose: their findings are no failure.
+LOCKDEP_PLANTS = {"lockdeptest.py"}
 
 
 def split_lockdep(cmdline):
@@ -2393,7 +2461,7 @@ def lockdep_findings(log, seen):
     The address of the lock differs from boot to boot; the two places in the source do not."""
     new = []
     for m in LOCKDEP_FINDING.finditer(log):
-        t = re.sub(r"class 0x[0-9a-f]+ ", "", m[1].decode(errors="replace")).strip()
+        t = driver.lockdep_text(m)
         if t not in seen:
             seen.add(t)
             new.append(t)
@@ -2993,6 +3061,7 @@ BY_HAND = {
     "dbreinstall": "needs the 60 GB disk image of a dual boot machine",
     "f2fslxmeasure": "a measurement without a verdict on speed, up to 100 minutes; run it before the default of f2fs.lxcp changes",
     "f2fslxage": "f2fslxmeasure with an hour of ageing",
+    "f2fsdiozc": "boots with f2fs.diozc=1, which is off by default, and cuts the power many times; run it after a change to servers/f2fs/src/diozc.rs",
     "sshfs": "installs sshfs from the package server, so it needs the network",
     "lockdep": "boots with lockdep=1 and plants faults for the lock checker; run it after a change to the checker",
 }
@@ -3223,6 +3292,8 @@ def main(argv, _claimed=False):
     if "ksync.atomic_sleep" not in (cmdline or "") and os.environ.get("LEANDROS_ATOMIC_SLEEP", "strict") != "warn":
         cmdline = " ".join(x for x in (cmdline, "ksync.atomic_sleep=strict") if x)
 
+    global LOCKDEP_ASKED
+    LOCKDEP_ASKED = bool(lockdep) and lockdep != "lockdep=0"
     if lockdep:
         cmdline = " ".join(x for x in (cmdline, lockdep) if x)
     # virglsessiontest boots its own desktop-session VMs and strips nvrm.desktop=0 from this line (the
@@ -3328,7 +3399,7 @@ def main(argv, _claimed=False):
                         else:
                             if state["vm"] != driver._qemu_pid():
                                 state["vm"], state["was"] = driver._qemu_pid(), guest_state(guest_run(f"echo '{STATE_SCRIPT}' >/tmp/.state; " + GUARD_QUERY, 60, arch, scale, lost)["output"])
-                            r = guest_run(c, timeout, arch, scale, lost)
+                            r = guest_run(c, guest_timeout(c, timeout, scale), arch, scale, lost)
                             if r["status"] in HOW_LOST:
                                 state["vm"] = None   # another boot or login: compared again from there
                             if r["status"] == "timeout":

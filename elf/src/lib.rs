@@ -180,6 +180,14 @@ pub struct ElfInfo {
     pub interp:    Option<(usize, usize)>,
 }
 
+/// Protection of a segment mapped with `flags`. `map_lazy` records read and write; a segment without the write bit must say
+/// so, or a store into it is taken for one that may be repeated and faults for ever instead of ending in SIGSEGV.
+fn segment_prot(flags: PageFlags) -> u32 {
+    mm::vmm::PROT_READ
+        | if flags.contains(PageFlags::WRITABLE) { mm::vmm::PROT_WRITE } else { 0 }
+        | if flags.contains(PageFlags::EXECUTE) { mm::vmm::PROT_EXEC } else { 0 }
+}
+
 /// Load an ELF64 executable from `bytes` into `as_`.
 ///
 /// Maps all `PT_LOAD` segments into `as_` with the correct POSIX protection
@@ -265,6 +273,7 @@ pub fn load(bytes: &[u8], as_: &mut AddressSpace, bias: usize) -> Result<ElfInfo
         if !as_.map_lazy(page_vaddr, map_size, flags, false) {
             return Err(ElfError::MappingFailed);
         }
+        as_.set_prot(page_vaddr, segment_prot(flags));
 
         // Fault in and copy the file-image data page by page.
         if filesz > 0 {
@@ -490,6 +499,7 @@ pub fn load_lazy_vmo(
             if !as_.map_private_vmo_lazy(page_vaddr, map_size, flags, vmo, file_off) { return Err(ElfError::MappingFailed); }
         } else {
             if !as_.map_lazy(page_vaddr, map_size, flags, false) { return Err(ElfError::MappingFailed); }
+            as_.set_prot(page_vaddr, segment_prot(flags));
             let (mut src, mut dst_va, mut remaining) = (foffset, vaddr, filesz);
             while remaining > 0 {
                 if !as_.handle_user_page_fault(dst_va, false) { return Err(ElfError::MappingFailed); }

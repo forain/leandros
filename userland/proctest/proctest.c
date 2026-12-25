@@ -3477,7 +3477,7 @@ static void proc_write_files(void) {
 /* Read records until one contains `mark`; its text in `b`. Numbers must grow by one from record to record. */
 static int kmsg_find(int fd, const char *mark, char *b, size_t cap, char *why, size_t wl) {
     unsigned long long last = 0, seq; int have = 0;
-    for (int k = 0; k < 20000; k++) {
+    for (int k = 0; k < 2000000; k++) { /* the log may hold far more than 20000 records; its end is EAGAIN */
         ssize_t r = read(fd, b, cap - 1);
         if (r < 0 && errno == EPIPE) { have = 0; continue; }
         if (r < 0) { snprintf(why, wl, "read: %s before '%s'", strerror(errno), mark); return -1; }
@@ -4202,7 +4202,7 @@ out:
 static void cred_dirfd_exec(void) {
     const char *n = "cred_dirfd_exec";
     if (geteuid() != 0) { skip(n, "needs root"); return; }
-    const char *su = "/tmp/credgen-su";
+    const char *su = "/credgen-su";
     int in = open("/proc/self/exe", O_RDONLY), out = open(su, O_WRONLY | O_CREAT | O_TRUNC, 0755);
     if (in < 0 || out < 0) { fail(n, "copy: %s", strerror(errno)); return; }
     char buf[8192]; ssize_t r;

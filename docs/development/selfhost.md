@@ -72,6 +72,16 @@ umount /sk/dev; umount /sk/proc
   `build-all.sh`'s standard (Limine) kernel command plus `--remap-path-prefix`
   for the three absolute paths that end up in panic locations.
 
+In a [farmvm](farmvm.md) guest (x86_64) one script does the guest side. The chroot
+lives on the data disk, so a new, empty disk only needs `setup` again:
+
+```sh
+scripts/selfhost/stage.sh x86_64
+scripts/farmvm.sh start --smp 8 --mem 24
+scripts/selfhost/farmvm-build.sh setup
+scripts/selfhost/farmvm-build.sh kernel 8 smp8-a   # clean build; times in selfhost-out/smp8-a/summary.txt
+```
+
 To boot a guest-built kernel, swap it into the boot image's FAT partition:
 `mcopy -o -i leandros-limine-aarch64.img@@1M kernel-aarch64-guest ::/kernel.elf`.
 `build-all.sh` (or `m7z2-kernel-only.sh`) puts the host kernel back.

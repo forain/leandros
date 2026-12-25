@@ -38,6 +38,10 @@ slirp4netns
 shadow-subids
 container-libs
 nftables
+# Sockets, link settings and Wi-Fi as the Linux tools show them (netlink: sock_diag, ethtool, nl80211); netlinktest runs them.
+iproute2-ss
+ethtool
+iw
 tzdata
 # Desktop input/GL userland that used to be cross-built (ports/input-stack, ports/gl-stack/build-kmscube.sh):
 # libinput's libevdev/mtdev/pixman/libxkbcommon/libdisplay-info (+ XKB data, libinput quirks) and kmscube.
@@ -93,3 +97,9 @@ gvfs
 libfprint-validity
 fprintd
 fprintd-pam
+
+# Network services of the farm machines, in every image and off: /etc/service/{dnsmasq,chronyd,tailscaled} have a `down` file
+# (docs/userland/programs.md, "Service supervision").
+chrony
+dnsmasq
+tailscale

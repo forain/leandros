@@ -209,6 +209,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_user_address_limit() { failures += 1; }
     if !test_el0_cache_maintenance() { failures += 1; }
     if !test_mprotect_exec_fresh_code() { failures += 1; }
+    if !test_wx_steps() { failures += 1; }
     if !test_direction_flag_kernel_entry() { failures += 1; }
     if !test_madvise_dontneed() { failures += 1; }
     if !test_madvise_free() { failures += 1; }
@@ -251,6 +252,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_big_private_past_eof() { failures += 1; }
     if !test_prot_none_moves_nothing_behind() { failures += 1; }
     if !test_mprotect_hole() { failures += 1; }
+    if !test_wx_refused() { failures += 1; }
     if !test_proc_maps_names() { failures += 1; }
     if !test_evdev_copy_unfaulted() { failures += 1; }
     if !test_proc_reader_vs_busy() { failures += 1; }
@@ -1388,6 +1390,44 @@ unsafe fn test_mprotect_hole() -> bool {
         && ro && refused == -13 && behind == -12 && again == 0)
 }
 
+/// W^X: memory that is writable and executable at once is refused, by mmap (anonymous, file, shared) and by mprotect
+/// (from RW, from RX, over part of a mapping), with EINVAL; and a refused mprotect changes nothing: the old protection stays
+/// (an RX page still takes no store, an RW page still takes one).
+unsafe fn test_wx_steps() -> bool {
+    use leandros_libc::syscall::syscall6;
+    const PROT_EXEC: i32 = 4;
+    const MAP_SHARED: i32 = 0x01;
+    let name = b"wx_steps\0";
+    let map = |prot: i32, flags: i32, fd: i32| syscall6(nr::MMAP, 0, PAGE, prot as usize, flags as usize, fd as usize, 0);
+    let rwx = PROT_READ | PROT_WRITE | PROT_EXEC;
+    let mut ok = true;
+    let mut say = |bad: bool, m: &[u8]| if bad { ok = false; puts(m.as_ptr()); };
+    say(map(rwx, MAP_PRIVATE | MAP_ANONYMOUS, -1) != -22, b"  mmap RWX anonymous private: not EINVAL\0");
+    say(map(rwx, MAP_SHARED | MAP_ANONYMOUS, -1) != -22, b"  mmap RWX anonymous shared: not EINVAL\0");
+    say(map(PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1) != -22, b"  mmap WX: not EINVAL\0");
+    let fd = open(b"/bin/memtest\0".as_ptr(), 0 /* O_RDONLY */, 0);
+    if fd < 0 { puts(b"  open failed\0".as_ptr()); return report(name, false); }
+    say(map(rwx, MAP_PRIVATE, fd) != -22, b"  mmap RWX of a file, private: not EINVAL\0");
+    let good = map(PROT_READ | PROT_EXEC, MAP_PRIVATE, fd);
+    say(good < 0, b"  mmap RX of a file failed\0");
+    if good > 0 { munmap(good as usize as *mut u8, PAGE); }
+    close(fd);
+    let p = mmap(core::ptr::null_mut(), 3 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    if p as isize == -1 { return report(name, false); }
+    for i in 0..3 { core::ptr::write_volatile(p.add(i * PAGE), 1); }
+    say(mprotect_raw(p.add(PAGE), PAGE, rwx) != -22, b"  mprotect RW to RWX: not EINVAL\0");
+    say(mprotect_raw(p, 3 * PAGE, PROT_WRITE | PROT_EXEC) != -22, b"  mprotect RW to WX: not EINVAL\0");
+    static mut AT: *mut u8 = core::ptr::null_mut();
+    unsafe fn store() -> i32 { core::ptr::write_volatile(AT, 2); 0 }
+    for i in 0..3 { AT = p.add(i * PAGE); say(in_child(store) != 0, b"  a page is not writable after a refused mprotect\0"); }
+    say(mprotect_raw(p, 3 * PAGE, PROT_READ | PROT_EXEC) != 0, b"  mprotect RW to RX failed\0");
+    say(mprotect_raw(p.add(PAGE), PAGE, rwx) != -22, b"  mprotect RX to RWX: not EINVAL\0");
+    for i in 0..3 { AT = p.add(i * PAGE); say(in_child(store) & 0x7f != 11, b"  a page is writable after a refused mprotect\0"); }
+    say(mprotect_raw(p, 3 * PAGE, PROT_READ | PROT_WRITE) != 0, b"  mprotect RX to RW failed\0");
+    munmap(p, 3 * PAGE);
+    report(name, ok)
+}
+
 unsafe fn mprotect_raw(p: *mut u8, len: usize, prot: i32) -> isize {
     syscall3(nr::MPROTECT, p as usize, len, prot as usize)
 }
@@ -1824,6 +1864,85 @@ unsafe fn exec_fresh_code(how: usize, name: &[u8]) -> bool {
     }
     munmap(buf, PAGES * PAGE);
     report(name, ok)
+}
+
+/// No memory is writable and executable at once (docs/kernel/memory.md, "W^X"): `mmap`, `mprotect` and `shmat` answer
+/// EINVAL, a refused `mprotect` leaves the protection as it was, and the two ways that programs have instead work:
+/// writable first and executable later, and two mappings of one memfd.
+unsafe fn test_wx_refused() -> bool {
+    const PROT_EXEC: i32 = 4;
+    const RW: i32 = PROT_READ | PROT_WRITE;
+    const RX: i32 = PROT_READ | PROT_EXEC;
+    const EINVAL: isize = -22;
+    const SHM_RDONLY: usize = 0o10000;
+    const SHM_EXEC: usize = 0o100000;
+    #[cfg(target_arch = "x86_64")]
+    const SHM: [usize; 4] = [29, 30, 31, 67]; // shmget, shmat, shmctl, shmdt
+    #[cfg(target_arch = "aarch64")]
+    const SHM: [usize; 4] = [194, 196, 195, 197];
+    unsafe fn map(prot: i32, flags: i32, fd: i32) -> isize {
+        leandros_libc::syscall::syscall6(nr::MMAP, 0, PAGE, prot as usize, flags as usize, fd as usize, 0)
+    }
+    unsafe fn put(p: *mut u8) { // return 42
+        #[cfg(target_arch = "x86_64")]
+        core::ptr::copy_nonoverlapping([0xb8u8, 42, 0, 0, 0, 0xc3].as_ptr(), p, 6);
+        #[cfg(target_arch = "aarch64")]
+        {
+            *(p as *mut u32) = 0x5280_0540;
+            *(p as *mut u32).add(1) = 0xd65f_03c0;
+        }
+    }
+    unsafe fn call(p: *mut u8) -> bool {
+        let f: extern "C" fn() -> i32 = core::mem::transmute(p);
+        f() == 42
+    }
+    // Both run in a child: SIGSEGV is the expected end of the first, and a wrong one of the second.
+    unsafe fn store() -> i32 { core::ptr::write_volatile(PN, 1); 100 }
+    unsafe fn run() -> i32 { if call(PN) { 100 } else { 1 } }
+
+    let fd = syscall2(SYS_MEMFD_CREATE_NR, b"memtest-wx\0".as_ptr() as usize, 0) as i32;
+    if fd < 0 || ftruncate(fd, PAGE) != 0 { return report(b"wx_stage\0", false); }
+    let mut ok = true;
+    for (flags, f, name) in [(MAP_PRIVATE | MAP_ANONYMOUS, -1, &b"wx_mmap_anon_einval\0"[..]), (MAP_SHARED | MAP_ANONYMOUS, -1, &b"wx_mmap_shared_einval\0"[..]),
+                             (MAP_PRIVATE, fd, &b"wx_mmap_file_einval\0"[..]), (MAP_SHARED, fd, &b"wx_mmap_shared_file_einval\0"[..])] {
+        ok &= report(name, map(RW | PROT_EXEC, flags, f) == EINVAL && map(PROT_WRITE | PROT_EXEC, flags, f) == EINVAL);
+    }
+
+    let p = map(RW, MAP_PRIVATE | MAP_ANONYMOUS, -1);
+    if p < 0 { close(fd); return report(b"wx_stage\0", false); }
+    let p = p as *mut u8;
+    put(p);
+    let refused = mprotect_raw(p, PAGE, RW | PROT_EXEC) == EINVAL;
+    put(p); // still writable
+    ok &= report(b"wx_mprotect_rw_einval\0", refused);
+    PN = p;
+    let flip = mprotect_raw(p, PAGE, RX) == 0;
+    ok &= report(b"wx_rw_then_rx_runs\0", flip && in_child(run) == 100 << 8);
+    let refused = mprotect_raw(p, PAGE, RW | PROT_EXEC) == EINVAL;
+    ok &= report(b"wx_mprotect_rx_einval\0", refused && in_child(run) == 100 << 8 && in_child(store) & 0x7f == 11);
+    munmap(p, PAGE);
+
+    let (w, x) = (map(RW, MAP_SHARED, fd), map(RX, MAP_SHARED, fd));
+    let mut two = w > 0 && x > 0;
+    if two {
+        put(w as *mut u8);
+        PN = x as *mut u8;
+        // The kernel does the cache maintenance only for a mapping that becomes executable, so the code is new to the CPU here.
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("dc cvau, {0}", "dsb ish", "ic ivau, {1}", "dsb ish", "isb", in(reg) w, in(reg) x);
+        two = in_child(run) == 100 << 8;
+    }
+    if w > 0 { munmap(w as *mut u8, PAGE); }
+    if x > 0 { munmap(x as *mut u8, PAGE); }
+    close(fd);
+    ok &= report(b"wx_two_mappings_run\0", two);
+
+    let id = syscall3(SHM[0], 0, PAGE, 0o1700); // IPC_PRIVATE, IPC_CREAT
+    let refused = id >= 0 && syscall3(SHM[1], id as usize, 0, SHM_EXEC) == EINVAL;
+    let rx = if id >= 0 { syscall3(SHM[1], id as usize, 0, SHM_EXEC | SHM_RDONLY) } else { -1 };
+    if rx > 0 { syscall2(SHM[3], rx as usize, 0); }
+    if id >= 0 { syscall3(SHM[2], id as usize, 0, 0); } // IPC_RMID
+    ok & report(b"wx_shmat_einval\0", refused && rx > 0)
 }
 
 // ── x86-64 RFLAGS.DF on kernel entry (2026-10-02) ───────────────────────────

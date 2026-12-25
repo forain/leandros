@@ -12881,7 +12881,16 @@ fn may_mount() -> bool {
 /// the namespace (the hidden superblock space) never leaks out: EINVAL.
 /// ro, nodev, noexec and the atime mode of a mount(2) flags word as ns-0 mount flags.
 fn ns0_mnt_flags(flags: usize) -> u8 {
-    vfs::ms_to_mnt(0, flags, false) & !vfs::mnt::MNT_NOSUID // every alias mount is nosuid by itself
+    vfs::ms_to_mnt(0, flags, false) & !vfs::mnt::MNT_NOSUID // nosuid is not among them: `alias::set_suid`
+}
+
+/// The MS_NOSUID of a remount of the ns-0 mount `id`. Every alias is nosuid by itself, but for a tmpfs, an overlay and a
+/// further mount of an f2fs volume. A tmpfs instance that is nosuid itself keeps that (a remount with MS_BIND does not reach the instance);
+/// so the caller sets the flags of an overlay's file system first.
+fn set_own_suid(id: u32, flags: usize) {
+    if !vfs::alias::has_suid_flag(id) { return; }
+    let sb = vfs::alias::source_by_id(id).is_some_and(|s| vfs::mnt::is_sb_path(&s) && vfs::path_on_nosuid_mount(&s));
+    vfs::alias::set_suid_of(id, flags & 2 == 0 && !sb);
 }
 
 /// The flags of an MS_REMOUNT of the ns-0 alias/bind mount `id`: replaced, but for an atime mode the call
@@ -13166,6 +13175,8 @@ fn do_mount(
         // Another file system may be mounted on the alias or bind mount: then that one is meant everywhere below.
         let (target_path, own, over) = match remount_place(target_m) { Ok(x) => x, Err(e) => return e };
         let alias = own.is_some();
+        // (`own` is none when another file system is mounted on it.)
+        let flags = if own.is_some_and(vfs::alias::always_nosuid) { flags | 2 } else { flags };
         let t = match core::str::from_utf8(target_path.bytes()) { Ok(s) => s, Err(_) => return -22 };
         let t = if t.len() > 1 { t.trim_end_matches('/') } else { t };
         // MS_REMOUNT|MS_BIND changes the flags of that one mount and never the file system below it, which a bind of a
@@ -13174,7 +13185,7 @@ fn do_mount(
             let n = target_path.ns_bytes();
             if n.len() > 1 && n.ends_with(b"/") { &n[..n.len() - 1] } else { n }
         };
-        // A tmpfs root (/tmp, /dev/shm, /run/user): nosuid/nodev/noexec.
+        // A tmpfs root (/tmp, /dev/shm, /run/user): nodev/noexec; nosuid stays.
         if !alias && vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
         if let (true, Some(id)) = (flags & 4096 != 0, own) {
             let fl = ns0_remount_flags(id, flags);
@@ -13182,13 +13193,11 @@ fn do_mount(
                 if !mount_to_ro(&|| mnt_has_writers(u16::MAX, id), &|ro| vfs::alias::set_ro(id, ro)) { return -16; }
             }
             vfs::alias::set_flags_of(id, fl);
-            // Every other alias is nosuid by itself; a further mount of an f2fs volume has the flag of its own.
-            if vfs::alias::f2fs_device_of(id).is_some() { vfs::alias::set_suid_of(id, flags & 2 == 0); } // MS_NOSUID
             // An overlay with a root of its own: exec asks the file system there. (A bind mount of it has only its own flags.)
             if vfs::alias::overlay_sb_at(alias_mp).is_some() && !vfs::alias::is_bind(id) {
-                vfs::alias::set_suid_of(id, flags & 2 == 0);
                 if let Some(e) = vfs::top_mount_at(t) { vfs::set_mount_flags(e.port, vfs::MountFlags::from_ms(flags)); }
             }
+            set_own_suid(id, flags);
             return 0;
         }
         // The same on the mount point of a file system: read-only is then a matter of this mount.
@@ -13236,6 +13245,7 @@ fn do_mount(
                 let Some(id) = own else { return -22 }; // EINVAL: not a mount point
                 // Per-mount flags of an ns-0 alias/bind mount (replaced, as a Linux remount does).
                 vfs::alias::set_flags_of(id, ns0_remount_flags(id, flags));
+                set_own_suid(id, flags);
                 return 0;
             }
         };
@@ -13256,7 +13266,7 @@ fn do_mount(
             }
             if let Some(id) = own {
                 vfs::alias::set_flags_of(id, ns0_remount_flags(id, flags));
-                if entry.fstype == "overlay" && shown { vfs::alias::set_suid_of(id, flags & 2 == 0); } // MS_NOSUID
+                set_own_suid(id, flags);
             }
         }
         return r;
@@ -13466,7 +13476,7 @@ pub(crate) fn mount_builtin_tmpfs() -> usize {
         let o = memfs_server::MountOpts { mode: Some(mode), ..Default::default() };
         let Ok((sb, root)) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy)) else { continue };
         vfs::mnt::sb_get(sb); // dropped below: a tree that is not mounted goes with it
-        if memfs_server::mount_hidden(sb, &root, &o, 0, 0, vfs::MountFlags::from_ms(0)) == 0
+        if memfs_server::mount_hidden(sb, &root, &o, 0, 0, vfs::MountFlags::from_ms(2)) == 0 // MS_NOSUID
             && memfs_server::seed_dirs(sb, dirs).is_ok() && vfs::alias::add(mp, &root, "tmpfs", b"tmpfs").is_ok()
         { done.push((mp, sb)); }
         vfs::mnt::sb_put(sb);
@@ -13477,10 +13487,11 @@ pub(crate) fn mount_builtin_tmpfs() -> usize {
     n
 }
 
-/// tmpfs. The tmpfs roots are built in: mounting tmpfs onto one sets its nosuid/nodev/noexec
-/// flags (its contents stay). Elsewhere: a fresh instance, exposed as an alias mount.
+/// tmpfs. The tmpfs roots are built in: mounting tmpfs onto one sets its nodev/noexec
+/// flags (its contents stay, and it stays nosuid). Elsewhere: a fresh instance, exposed as an alias mount.
 pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
     let (target_path, flags, data_m, ex) = (c.target, c.flags, c.data, c.ex);
+    let flags = if [target_path.ns_bytes(), target_path.bytes()].into_iter().any(vfs::tmpfs_always_nosuid) { flags | 2 } else { flags }; // MS_NOSUID
     // (Not where one is bound.)
     if target_path.ns_bytes() == target_path.bytes() && vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
     // Anywhere else: a fresh instance, exposed as an alias mount. The
@@ -13493,6 +13504,7 @@ pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
     vfs::mnt::sb_get(sb); // creator's reference, dropped below
     let r = vfs::alias::add(mp, &root, "tmpfs", b"tmpfs");
     if r.is_ok() && ns0_mnt_flags(flags) != 0 { vfs::alias::set_flags(mp, ns0_mnt_flags(flags)); }
+    if r.is_ok() && flags & 2 == 0 { vfs::alias::set_suid(mp, true); } // MS_NOSUID
     vfs::mnt::sb_put(sb);
     return match r { Ok(()) => 0, Err(e) => e as isize };
 
@@ -15219,6 +15231,8 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
         }
         _ => return -22, // EINVAL
     }
+    // The mount itself: `add_mount`.
+    let flags = if vfs::tmpfs_always_nosuid(&tns) { flags | 2 } else { flags }; // MS_NOSUID
     let (sb, root) = match tmpfs_new_instance(flags, data_m, ex) { Ok(x) => x, Err(e) => return e };
     let r = vfs::mnt::add_mount(mns, &tns, &root, sb, "tmpfs", b"tmpfs", mflags0);
     // The instance lives while a mount holds a reference; a failed attach

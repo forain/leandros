@@ -47,6 +47,15 @@ fn the_controller_names_families() {
     for r in [req(16, 0, 1, &name("nlctrl")), req(3, 1, 1, &[]), req(16, 1, 1, &name("nlctrl"))[..20].to_vec()] { assert!(generic(&r, 1, &Two(false)).unwrap().is_empty()); }
 }
 
+/// Linux sends an acknowledgement on its own. libnl reads the answer, then waits for one more datagram: `iw` hung.
+#[test]
+fn an_acknowledgement_is_a_datagram_of_its_own() {
+    let d = generic(&req(16, 5, 7, &name("nl80211")), 99, &Two(true)).unwrap();
+    assert_eq!(d.len(), 2);
+    assert_eq!(at32(&d[0], 0) as usize, d[0].len());
+    assert_eq!(err(&d[1]), 0);
+}
+
 fn v4(n: u8) -> [u8; 16] { let mut a = [0; 16]; a[10..12].fill(255); a[12..].copy_from_slice(&[10, 0, 0, n]); a }
 struct Some_(usize);
 impl Sockets for Some_ {

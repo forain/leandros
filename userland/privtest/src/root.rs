@@ -536,13 +536,12 @@ unsafe fn root_tmpfs_flag_cases() {
     let (uu, gg) = (u(), g());
     let mp = b"/dev/shm\0";
     let mps = &mp[..mp.len() - 1];
-    let w = want_suid(uu, gg);
     let plain = want_plain(uu, gg);
     let bin = bf!(96, "/dev/shm/privtest-tf.{}", getpid());
     if !copy_self(bin.p(), 0o4755) { skip("tmpfs_flags", "cannot copy the binary to /dev/shm"); unlink(bin.p()); return; }
     let tm = b"tmpfs\0".as_ptr();
     let z = core::ptr::null();
-    check("tmpfs_suid_honoured", exec_ids(bin.p(), true, false, false, w.s()) == 0, "set-user-ID ignored on a plain tmpfs");
+    check("tmpfs_shm_ignores_setuid", exec_ids(bin.p(), true, false, false, plain.s()) == 0, "set-user-ID honoured on /dev/shm");
     check("tmpfs_remount_nosuid_nodev", mount(tm, mp.as_ptr(), tm, MS_REMOUNT | MS_NOSUID | MS_NODEV, z) == 0,
           "remount,nosuid,nodev failed");
     check("tmpfs_nosuid_exec_ignores_setuid", exec_ids(bin.p(), true, false, false, plain.s()) == 0, "set-user-ID honoured on a nosuid tmpfs");
@@ -560,8 +559,8 @@ unsafe fn root_tmpfs_flag_cases() {
     check("tmpfs_noexec_exec_eacces", exec_errno(bin.p()) == 42, "execve on a noexec tmpfs was not EACCES");
     {
         let mut sf = Statfs::new(); let fd = open(bin.p(), O_RDONLY);
-        check("tmpfs_statfs_noexec", statfs(mp.as_ptr(), &mut sf) == 0 && sf.f_flags & 8 != 0 && sf.f_flags & 2 == 0,
-              "statfs f_flags lacks ST_NOEXEC");
+        check("tmpfs_statfs_noexec", statfs(mp.as_ptr(), &mut sf) == 0 && sf.f_flags & 8 != 0 && sf.f_flags & 2 != 0,
+              "statfs f_flags lacks ST_NOEXEC or ST_NOSUID");
         check("tmpfs_fstatfs_noexec", fd >= 0 && fstatfs(fd, &mut sf) == 0 && sf.f_flags & 8 != 0,
               "fstatfs f_flags lacks ST_NOEXEC");
         let np = core::ptr::null_mut();
@@ -583,7 +582,7 @@ unsafe fn root_tmpfs_flag_cases() {
         if a != MAP_FAILED { munmap(a, 4096); }
         if fd >= 0 { close(fd); }
     }
-    check("tmpfs_noexec_listed", mounts_has_opt(mps, b"noexec") && !mounts_has_opt(mps, b"nosuid"),
+    check("tmpfs_noexec_listed", mounts_has_opt(mps, b"noexec") && mounts_has_opt(mps, b"nosuid"),
           "/proc/mounts options wrong after mount -o noexec");
     {   // Linux: tmpfs mounts on any directory (an old LeandrOS limit made it EINVAL off the usual roots).
         let elsewhere = bf!(96, "/var/tmp/privtest-tm.{}", getpid());
@@ -596,8 +595,8 @@ unsafe fn root_tmpfs_flag_cases() {
         if mo == 0 { umount(elsewhere.p()); }
         if mk == 0 { rmdir(elsewhere.p()); }
     }
-    check("tmpfs_remount_clears_flags", mount(core::ptr::null(), mp.as_ptr(), core::ptr::null(), MS_REMOUNT, z) == 0 && !mounts_has_opt(mps, b"noexec"),
-          "remount without flags kept noexec");
+    check("tmpfs_remount_clears_flags", mount(core::ptr::null(), mp.as_ptr(), core::ptr::null(), MS_REMOUNT, z) == 0 && !mounts_has_opt(mps, b"noexec")
+          && mounts_has_opt(mps, b"nosuid"), "remount without flags kept noexec, or cleared nosuid");
     {
         let fd = open(bin.p(), O_RDONLY);
         let m = mmap(core::ptr::null_mut(), 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
@@ -605,7 +604,7 @@ unsafe fn root_tmpfs_flag_cases() {
         if m != MAP_FAILED { munmap(m, 4096); }
         if fd >= 0 { close(fd); }
     }
-    check("tmpfs_exec_after_clear", exec_ids(bin.p(), true, false, false, w.s()) == 0, "set-user-ID not honoured after the flags were cleared");
+    check("tmpfs_exec_after_clear", exec_ids(bin.p(), true, false, false, plain.s()) == 0, "not run, or set-user-ID honoured, after the flags were cleared");
     unlink(bin.p());
 }
 

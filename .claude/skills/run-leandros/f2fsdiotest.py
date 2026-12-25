@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""f2fsdiotest.py [aarch64|x86_64] [--dev virtio|nvme] [--bps N] [--keep]
+"""f2fsdiotest.py [aarch64|x86_64] [--dev virtio|nvme] [--bps N] [--zcwrite] [--keep]
 
 Blocks freed under a running O_DIRECT read, in its own boot (run id `<caller>-f2fsdio-<dev>`).
 
@@ -12,10 +12,14 @@ runs for 48 s if nothing ends it). virtio reads through a bounce buffer, nvme by
   renamedir  `f2fstest renamedir /mnt/dio`: a directory replaced by rename while open gives its blocks back
   fsck       after QEMU exits: scripts/fsck-f2fs.py --strict-leaks on the image
 
+--zcwrite: instead, `f2fstest odirect` and `odwrite` with `f2fs.diozc=1` and no throttle, and bytes must have gone to the
+           disk without a copy (`dio_zc_bytes` of /proc/f2fsstat over `odwrite`).
+
 Without the wait in the f2fs server, punch and zero fail with "foreign data in the buffer of a running direct read".
 Exit 0 iff all PASS.
 """
 import os
+import re
 import subprocess
 import sys
 
@@ -28,6 +32,7 @@ MNT = "/mnt/dio"
 
 def main(argv):
     arch, dev, bps, keep = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), "virtio", 512 * 1024, False
+    zcwrite = False
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -37,6 +42,8 @@ def main(argv):
             dev = argv[i + 1]; i += 1
         elif a == "--bps":
             bps = int(argv[i + 1]); i += 1
+        elif a == "--zcwrite":
+            zcwrite, dev = True, "nvme"
         elif a == "--keep":
             keep = True
         else:
@@ -64,12 +71,12 @@ def main(argv):
         if os.path.exists(boot_copy):
             os.unlink(boot_copy)
         gc.imgclone.clone_file(os.path.join(gc.REPO, f"leandros-limine-{arch}.img"), boot_copy)
-        subprocess.run([os.path.join(gc.REPO, "scripts", "set-image-cmdline.sh"), boot_copy, "nvme.rw=1"],
+        subprocess.run([os.path.join(gc.REPO, "scripts", "set-image-cmdline.sh"), boot_copy, "nvme.rw=1" + (" f2fs.diozc=1" if zcwrite else "")],
                        check=True, stdout=subprocess.DEVNULL)
         env["LEANDROS_DISK_IMAGE"] = boot_copy
     else:
         dv = "-device virtio-blk-pci,drive=diodisk" + (",disable-legacy=on" if arch == "aarch64" else "")
-    extra = f"-drive if=none,id=diodisk,format=raw,file={img},throttling.bps-read={bps} {dv}"
+    extra = f"-drive if=none,id=diodisk,format=raw,file={img},throttling.bps-read={0 if zcwrite else bps} {dv}"
     env["LEANDROS_QEMU_EXTRA"] = (env.get("LEANDROS_QEMU_EXTRA", "") + " " + extra).strip()
 
     results = {}
@@ -101,7 +108,15 @@ def main(argv):
             return 1
         ok, _ = run(f"mkdir -p {MNT} && {mount}", 120)
         verdict("mount", ok)
-        for op in ("punch", "zero", "trunc") if ok else ():
+        if ok and zcwrite:
+            ok, o = run(f"/bin/f2fstest odirect {MNT}", 300)
+            verdict("odirect", ok and "PASS odirect" in o)
+            ok, o = run(f"cat /proc/f2fsstat; /bin/f2fstest odwrite {MNT}; r=$?; cat /proc/f2fsstat; [ $r = 0 ]", 600)
+            zc = [int(n) for n in re.findall(r"^dio_zc_bytes\D*(\d+)", o, re.M)]
+            zc = zc[1] - zc[0] if len(zc) == 2 else -1
+            # (the direct reads of the test are 2 MiB at most)
+            verdict("odwrite", ok and "PASS odwrite" in o and zc > 64 << 20, f"({zc} bytes without a copy)")
+        for op in ("punch", "zero", "trunc") if ok and not zcwrite else ():
             ok, o = run(f"/bin/f2fstest odreuse {MNT} prep && umount {MNT} && {mount}", 300)
             if not (ok and "PASS odreuse prep" in o):
                 verdict(op, False, "(prep)")
@@ -124,7 +139,7 @@ def main(argv):
         verdict("fsck", fk.returncode == 0)
         if boot_copy and os.path.exists(boot_copy):
             os.unlink(boot_copy)
-    allok = all(results.values()) and "renamedir" in results
+    allok = all(results.values()) and ("odwrite" if zcwrite else "renamedir") in results
     print(f"f2fsdiotest --dev {dev}: {'PASS' if allok else 'FAIL'}")
     return 0 if allok else 1
 

@@ -26,6 +26,8 @@ pkg cairo 1.18.4-r1 main Q1/lsQjdLlDVRlAKw0iiWXnk/SWd4= c334e3c9bc67777ca6956a9f
 pkg cairo-gobject 1.18.4-r1 main Q1Z4YI3CUmWXYcR/ESemaRCF9RbkE= 4a0702f574a94d8abc74fc49939817974df2da5b4233fc0b6491cc6e44b3a54e -
 pkg catatonit 0.2.1-r0 community Q1+zvWi8LGd+DBVJn9LswVW44l/Hs= 859a3e89521d2e77bdc4d2cf50f7cf61a154d0cb348a4ef7e6886cd494418762 -
 pkg cdparanoia-libs 10.2-r14 main Q1cVurN3AqMdvUcOmG1J3BoCXiBAI= 0491e8e4a955d7bba926d414da69fd968eb8a813637f2d6502847faf140ea00c -
+pkg chrony 4.9-r0 main Q1gQ6sTLmzzl1wkWDiJot71UFDFM0= 610a488dda5e6914b0fd3d62890ed5a2273e0c144e46ff71397fa4574b7a1079 post-upgrade
+pkg chrony-common 4.9-r0 main Q1SFvNyRh0j6vL64BnZyV/WbNjtQE= 1f3b7de3b194c3a4f650d5ce3d438da74f84a29eea552441df5aa5262791f1d2 pre-install,pre-upgrade
 pkg cjson 1.7.19-r1 main Q1DTslcWVbbm+2AdHs1BszURlAfLU= 683a8dc3551c01d514671f6433baab965b14282b219eaabaae4a2c7843270ca0 -
 pkg conmon 2.2.1-r0 community Q1iLNmlUrVd2i/z3i1dBmwQM9dosM= d891a465c023d986145af05e52cb001ccba571bd8d1d92cf84a53388d0ec7154 -
 pkg container-libs 0.70.0-r0 community Q1ohlM1ofZdz4wOn39gaEE4a1M5Bc= 4731b344fbd02cc5c2b070ab26c55dc5e0124179878d8e42decbd3401df5e99b -
@@ -65,12 +67,15 @@ pkg dconf 51.0-r0 community Q1v1fmDuibchZGAhzNToDkIwswri4= a15ba4d31b36705488bbc
 pkg device-mapper-libs 2.03.44-r1 main Q1slUuhpNDdHEEarmiK6KTpNQLR+A= b9b2145778221fadbb14dd1a5f0a05e1d53d3243974829dd6623d3a7055c7d62 -
 pkg dialog 1.3.20260721-r0 main Q1oWjO7Er5Z7um3OX36ZwBlJKQ7hM= 8363dda88ad42c2b87c1e0aa8cff5b98be5d9d7584986f241aadfec3538dc309 -
 pkg directfb 1.7.7-r8 community Q16dH9jzb0NzWSHT4Mmh2Ew2Mlaf0= de5fc931616b1d987ceeacbfb13b10e54a57d78547baa4f145026ec2f51051b4 -
+pkg dnsmasq 2.93-r0 main Q1NF0fX5x1FSWTXez8agUphIFk5z4= df6cff9a6fcca37fe2b98e328be5cfae9df06f4f59edeb1f8b1593abeb96828d pre-install,pre-upgrade
+pkg dnsmasq-common 2.93-r0 main Q1bQW2FRtrrM/LXPyD8POK8ZK+PGU= 122466c8a23f662a351752fdc0a8a7e31a550a2c37de32b7a6372301e30d0594 -
 pkg dosfstools 4.2-r2 main Q1RJHRNMwbf53rhYx6w+OVMDiN/ik= 99ac6187eb868feb7750ab569c94bd2c610b090361f401b109e16f542e53a9e1 -
 pkg duktape-libs 2.7.0-r4 community Q1POcj+rsilf1BuAOLjn63uZH3VMk= e5316d453575896c96d1c4514ce252e566b2d61f1422d353bf17ebace9161191 -
 pkg e2fsprogs-leandros 1.47.4-r0 leandros Q1OIErzhl27g5Yw1fyqazpntQC9V4= 9018970f5a43f81151ff1352f08183eb67f71f658c70e9ca200cb67e4440f782 -
 pkg e2fsprogs-leandros-extra 1.47.4-r0 leandros Q1Oq8luAeJZdwkmR4Th1GB6FOEs9U= c7e35cad0994955d6d97a408908d6d07973681820a675e3118776c65739c2ca5 -
 pkg e2fsprogs-leandros-libs 1.47.4-r0 leandros Q1GZAVntc5go5PwPDcIiykj0mMySQ= 7e3f8f036bda4bf8cfe123ab872a19cab9a3f7ce84049c96fe81f213c78c6734 -
 pkg encodings 1.1.0-r1 main Q1RI8CYT9hrJQhu3r46XKoDBunNKg= c6789d5383fe6cd2b43d3c6cc0145fe18b53d9b525ceca974a104aa9491abdd4 -
+pkg ethtool 7.2-r0 main Q1da6OPaP4V0N29weqLrlzEMLQr58= fe3d1fe5b9d97a471dd102ed74885d6e83a111921289ad186c4508eeceb8487d -
 pkg eudev 3.2.15-r1 main Q1BbMBvmOJtPMGJFofRpcR+w0Ubos= 191d1b22bed3e478f3d68eea7f5a1e722267310b8db79255f412fb55d57582f9 trigger
 pkg faac 1.31.1-r0 community Q1ZzFaoJGmY84RIPUEm/kxIvRafUg= aed71ea165fd44056140706d1347eed80656c021ba1109611231004ca5b42fd6 -
 pkg faad2-libs 2.11.2-r0 community Q1bU9l1/I/qyiD9y5B5H6NG9msIxM= b6d77280b34a58e4bc458cdee14c8a55e655ba1035a02e1c5c53536b6d6507fa -
@@ -139,7 +144,9 @@ pkg icu-data-en 78.3-r0 main Q1MbDZNZ9KCCPYhinhK0/6fIrc3bc= 078cfbb95f95a8b16251
 pkg icu-libs 78.3-r0 main Q19y25UU/nqqpnMtRg3JwLhxaTIjs= f28a47b7d5655f421b4e3bd6a4509addd99227bf3bf1b1278438ca448954f71d -
 pkg imath 3.2.2-r1 community Q1N0Axagb8Q84lReS4nUTy7QuBrJg= c4d04e986034ad6984f27c3311b89b2546dcfe102e64930f2392137a15320568 -
 pkg inih 62-r0 main Q1/aBsu6WDNNiKrPfEcBz6/ZEoPpo= 89e00eb20149d42647d010c3866f7c8c265c9fa95a22039d46d48ee6d6aeaa4e -
+pkg iproute2-ss 7.3.0-r0 main Q1LlKrsnL+PdWN0FldTrXEJjKvbQc= a10d670c4ebfd4a799e9b1c9f6b1db1fb8eef950f29bdcdddfa3c3f987c46c39 -
 pkg iso-codes 4.20.1-r0 main Q1UdB8OJYuqu04k1HHMkIxcHG2+lM= 77255a546a66b3b3a4d3bd1191a72c0757970e15aad23b9f165d04b08c16d4cd -
+pkg iw 6.17-r0 main Q1RoDKgXQP/I7Lk0/5alYcDEV3Yi0= 28b12964ec10553bb853cc93fea0b6add20b29fb11573ee4e44e1392837241ce -
 pkg jansson 2.15.1-r0 main Q1QrS/poWe+MMVNK9py0Kd41rgRew= 03d5e71d05a1ecd83f94d4bd3adb161a680381e01b9c7d37f799d15a18b06af6 -
 pkg jemalloc 5.3.0-r6 main Q10EdAkwrUHuqwkPlIv30ENtRI76Y= 905ad01aca3f156c740f8d654e7ed45e14a170c5a98834218a3d75a043019d37 -
 pkg json-c 0.19-r1 main Q1pkr5mGmdo6YHquywe9WKgE3tAYY= d491ca36963cf0128aec34516508e94bd989b79c6038f9c697424c0ca7faf0ee -
@@ -225,6 +232,7 @@ pkg libmodplug 0.8.9.0-r3 community Q1GatGBoW1r4zUTQfcFBtc+hgwyxQ= f3d023eb89dcb
 pkg libmount 2.42.4-r4 main Q1/anC48Lkdv/WlFhIoAEBrO0X9r8= 3c9c7bc6f3c6f5fcab05ec226d34916442109e4300a5308b34c57cbc99d17521 -
 pkg libncursesw 6.6_p20261212-r0 main Q1P/13LCsqRY+UnjqNXRw+herbSL0= 7e3ec2f17ab163a38cde0096ce87bcc99eb8b1097eb2d2bd89b6b60d228cbff2 -
 pkg libnftnl 1.3.2-r0 main Q1yjmc2o89wGS9xS1SZ+w7GuW0TfA= dd230b8f94d740d0f6d38d1793920f1af75c2561fd853d3d503be293e98c9a68 -
+pkg libnl3 3.12.0-r0 main Q1ZzLhO+TpSkUwm0TlCG6WrgwPBYk= 462da328a92f1f5bd9089b8055e542afba3d91015a820191e36ad3a1fb2011a9 -
 pkg libnotify 0.8.9-r0 community Q102UEhQCcOaA07aiUeKvpUGHGaa4= f189ceef49e6de245ef9b9663fe59e5826e4e532137521183f0473f36f5680c4 -
 pkg libnvme 1.16.2-r0 main Q1xHpmBFCkJ7Z2w/6EA/5XjsTkxTU= 439f5a05bf14d9ca0443b60ace798f2742b4f893c650c1c7e43f7546b47fef2d -
 pkg libogg 1.3.6-r0 main Q1tG8qUl68sa8GiWPehsstdPUdUPY= abe3c029ae29f49a47518fa7290bc5cd9a600b841ade9acba64751d1461b2fa1 -
@@ -336,6 +344,7 @@ pkg openexr-libopenexr 3.4.19-r0 community Q1d/Xff5aKPvI1cyf9iFHj3P5PFyM= 1ab75e
 pkg openexr-libopenexrcore 3.4.19-r0 community Q1p92IhPyWcEuB6g0pANJ9VtwrqjM= 9906748da1ddea7197099eaa0c45eac644275f4e9af9a298eee36ac0ec031631 -
 pkg openh264 2.6.0-r0 community Q1KF+6uxdwfZWFqSgV9qXPXnofQ3k= 0e2336f730df2549658096c6aa16cd789a8ff348d1eef1d01bc3e716be9aafd1 -
 pkg openjpeg 2.5.4-r2 main Q119iSQP/xaIdQaOlCmmAubNvQAhA= 5d93fe219296d8c6f05feb480104abd58be3485be73c529679b155edc133542c -
+pkg openresolv 3.17.4-r0 main Q17MlMYxunqoQzIp9CaVBBnO7CCRU= aa3d9370e48176c727c58d918d7d9df3ae4516c2e7205331d4814834378ad176 -
 pkg openssh-sftp-server 10.6_p2-r1 main Q1keDBWYS8bbZ3qnMrfbF6ElBvRCE= 337923c89b6ed6ef96e45335c8d35a7ff7cb26c6578c9229d4872d9c8a84e3e6 -
 pkg opus 1.6.1-r0 main Q14U1ZcA+tcNrQ12Ey/oUFfOepk0g= 3cd0ee5c9a800e1a3bb4d7c8f2d394863808099db01d3d87e23d06a2a3c15e00 -
 pkg orc 0.4.42-r1 main Q1ggD+YhaiJmSyKlw2ns4naqQqIeM= dc50adba57b086f83de4603fa01bf9a50a74fdabd39c5a7cacc61d3276b78cd2 -
@@ -379,6 +388,7 @@ pkg speexdsp 1.2.1-r2 main Q1vbC0iyMHtOin1Ml7H5rniK/Tq2E= 98ba500eb1e9239222d430
 pkg spirv-tools 1.4.372.0-r0 main Q1Dohw8+67/KxN5Ew6g/ZHB41k8gw= d3ce25f87630795d0a09f3f61c5a33f8dd37ddd5ec3dea76fad5d84195f8fadb -
 pkg sqlite-libs 3.55.0-r0 main Q15fFky6QNB1nO/Ggy+6iRuewopGU= 47956ca05a5c48405bfc65f12f7354ccc13e2eebc0410c350cc92ffc10fd1ba1 -
 pkg sratom 0.6.22-r0 community Q104OaKLFsIip6vqtd/eXDp3OOcfk= 5d623df8e88caf05b564c708458972cdf5e7d6557818bfeb9e525add05c3e908 -
+pkg tailscale 1.106.7-r0 community Q1K0BZPXWhQT//byOBWFuoBnSEeZw= 0b368da6e9259b4609465a62bedb068b45dcd25bf0eb3995e0e48461d2e7552b post-install,post-upgrade,pre-install,pre-upgrade
 pkg tdb-libs 1.4.15-r1 main Q13WI7L3TcK1dJjOYoBo72Gfv1TwI= aedc39799d5f80de660f090e340ac194383ce3f6905c5ecf502326c1a2087aa9 -
 pkg tiff 4.7.2-r0 main Q1p+F0lqpnUiNimc7nDpLgz1V+0Is= 4b17ed8ea8a838c58a4cacab7dcb4db754b750f9976a8b4a003207bc13ac688e -
 pkg tslib 1.24-r0 community Q11Q8PTxWMFeTlbjGUJEgQmAhelI4= 9f6e7490d48a9ffd55f0d6599603073b0b2981d78404cd689773ad021e7f16eb -
@@ -420,7 +430,10 @@ pkg zix-libs 0.8.2-r0 community Q1lKigJbAO1KwhveAVM7kD6V9uJk0= e85778f71db69957e
 pkg zlib 1.4-r0 main Q1KmB8FOHCIgq7jAwzCHL0QKj96Ik= 64c790260fc28ba0296d78550908f19cf11eabbd3e2f6ec9c7109a166912d216 -
 pkg zstd-libs 1.6.0-r1 main Q1mi859i1Vu3HCyMG3myTJEBWLd20= de0cec0533363bb53f3b225de8aeb31466c107e993490b1fc3ad0a7dcd84e416 -
 held /bin/sh ca-certificates
+held /bin/sh chrony
+held /bin/sh chrony-common
 held /bin/sh dbus
+held /bin/sh dnsmasq
 held /bin/sh eudev
 held /bin/sh fontconfig
 held /bin/sh fuse-overlayfs
@@ -440,6 +453,7 @@ held /bin/sh pinentry
 held /bin/sh podman
 held /bin/sh shared-mime-info
 held /bin/sh slirp4netns
+held /bin/sh tailscale
 held so:libGL.so.1 firefox
 held so:libGL.so.1 gst-plugins-base
 held so:libGL.so.1 xwayland

@@ -41,6 +41,12 @@ fn kernel_like() {
 static SHIFTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Runs in the middle of each read command, as another CPU would.
 static IN_READ: Lock<Option<Box<dyn FnMut() + Send>>> = Lock::new(None);
+/// Runs once, while a direct write without a copy is under way.
+static IN_WRITE: Lock<Option<Box<dyn FnMut() + Send>>> = Lock::new(None);
+/// Such a write fails, or never completes; and how often the controller was stopped.
+static REFUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static HANG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static STOPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Block that cannot be read (of any disk).
 static UNREADABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 struct Disk { data: Lock<Vec<u8>>, log: Lock<Option<Vec<(usize, Vec<u8>)>>>, flushes: Lock<Vec<usize>>, writes_left: core::sync::atomic::AtomicUsize }
@@ -79,6 +85,21 @@ impl BlockDevice for Disk {
         if let Some(v) = &mut *self.log.lock().unwrap() { v.extend(b.chunks(4096).enumerate().map(|(i, c)| (o + i * 4096, c.to_vec()))); }
         Ok(())
     }
+    fn rw_pages(&self, write: bool, lba: u64, pages: &[u64]) -> Option<core::result::Result<(), BlkErr>> {
+        use core::sync::atomic::Ordering::Relaxed;
+        if !write { return None; }
+        if REFUSE.load(Relaxed) { return Some(Err(BlkErr::Io)); }
+        if HANG.load(Relaxed) { return Some(Err(BlkErr::Hung)); }
+        for (i, &p) in pages.iter().enumerate() {
+            // SAFETY: `dioztest` gives pages of its buffers.
+            let b = unsafe { core::slice::from_raw_parts(mm::phys_to_virt(p as usize) as *const u8, 4096) };
+            if let Err(e) = self.write_sectors(lba + i as u64, b) { return Some(Err(e)); }
+            let f = if i == pages.len() / 2 { IN_WRITE.lock().unwrap().take() } else { None };
+            if let Some(mut f) = f { f(); }
+        }
+        Some(Ok(()))
+    }
+    fn dma_epoch(&self) -> u64 { STOPS.load(core::sync::atomic::Ordering::Relaxed) }
     fn flush(&self) -> core::result::Result<(), BlkErr> {
         if let Some(v) = &*self.log.lock().unwrap() { self.flushes.lock().unwrap().push(v.len()); }
         Ok(())
@@ -93,6 +114,8 @@ impl BlockDevice for Disk {
 
 #[path = "lxcptest.rs"]
 mod lxcptest;
+#[path = "dioztest.rs"]
+mod dioztest;
 
 fn repo() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..") }
 /// Files of this run; removed with the value (not in a forked child, which leaves by `_exit`).
@@ -167,6 +190,11 @@ fn links(f: &F2fsFs, i: Ino) -> u32 { f.getattr(i).unwrap().nlink }
 #[test]
 fn on_the_host() {
     kernel_like();
+    if std::env::var_os("DIOZC_ONLY").is_some() {
+        for evict in [false, true] { journal_keeps_later_fsync(evict); }
+        dioztest::run();
+        return;
+    }
     rename_exchange();
     for opts in ["", "lxcp"] {
         full_volume(opts);
@@ -180,6 +208,7 @@ fn on_the_host() {
     wrong_owners();
     volumes_do_not_wait();
     reads_keep_their_place();
+    write_from_own_mapping();
     overlay_replaces_a_whiteout_in_one_step();
     linux_reserve_is_that_of_mkfs();
     extra_area();
@@ -187,6 +216,89 @@ fn on_the_host() {
     inline_sizes();
     for reserve in [false, true] { linux_room(reserve); }
     lxcptest::run();
+    for evict in [false, true] { journal_keeps_later_fsync(evict); }
+    dioztest::run();
+}
+
+/// A data block that a checkpoint wrote through its journal (it was bound by a record then), changed and fsynced again after
+/// that checkpoint: a crash must not bring the journal's image back. `evict`: the cache wrote it in place before the fsync.
+fn journal_keeps_later_fsync(evict: bool) {
+    let tmp = Tmp::new();
+    let (disk, f, port) = mount_image(tmp.mkfs());
+    let i = mk(&f, f.root(), "db", false);
+    f.sync_fs(true).unwrap();
+    let (h, _) = f.open(i, 2, &cx()).unwrap();
+    let put = |b: u8| assert_eq!(f.write_through(i, 0, &[b; 4096]), Ok(4096));
+    let blk = || crate::run_mutating(port, |ms| crate::inode_logical_to_phys(ms, i.0 as u32, 0)).unwrap() as u64;
+    let listed = || { let b = blk(); lock_vol(port).unwrap().cache.jh.has(b) };
+    put(b'A');
+    f.fsync(i, h, false).unwrap();
+    assert!(!listed());
+    put(b'B');
+    f.sync_fs(true).unwrap();
+    assert!(listed(), "the checkpoint did not journal the block");
+    put(b'C');
+    if evict {
+        let b = blk();
+        let mut g = lock_vol(port).unwrap();
+        let (c, dev) = { let ms = &mut *g; (&mut ms.cache, ms.dev) };
+        let s = c.find(b).unwrap();
+        assert!(c.meta[s].dirty && c.write_victim(dev, s, "test") == s);
+        c.lru_unlink(s);
+        c.lru_push_back(s);
+        assert!(c.jh.stale());
+    }
+    f.fsync(i, h, false).unwrap();
+    assert!(!listed(), "the fsync left the journal in force");
+    let last = |img: &[u8]| after_crash(img, |f| read_all(f, lk(f, f.root(), "db").unwrap())[0] as i32) as u8 as char;
+    assert_eq!(last(&disk.image()), 'C', "fsynced data went back to an older state");
+    // That was one checkpoint: the next fsync of the block is a record again.
+    let records = || crate::durable::RF_COUNT.load(core::sync::atomic::Ordering::Relaxed);
+    let n = records();
+    put(b'D');
+    f.fsync(i, h, false).unwrap();
+    assert_eq!(records(), n + 1, "the fsync after the checkpoint was no record");
+    assert_eq!(last(&disk.image()), 'D', "fsynced data went back to an older state");
+}
+
+/// write() from a shared mapping of the same file, some pages further on: the cached pages and the blocks end up the same, so the
+/// file does not change when its pages leave the cache.
+fn write_from_own_mapping() {
+    const N: usize = 64;
+    let tmp = Tmp::new();
+    let (disk, f, port) = mount_image(tmp.mkfs());
+    let i = mk(&f, f.root(), "own", false);
+    let (h, _) = f.open(i, 2, &cx()).unwrap();
+    // The file's cached pages, one behind the other in memory, as the mapping shows them. (The direct map starts at 0 here.)
+    let mem: &'static mut [u8] = Box::leak(vec![0u8; (N + 1) * BLOCK_SIZE].into_boxed_slice());
+    let at = mem.as_ptr().align_offset(BLOCK_SIZE);
+    let map = mem[at..].as_mut_ptr();
+    for p in 0..N { unsafe { map.add(p * BLOCK_SIZE).write_bytes(p as u8 + 1, BLOCK_SIZE) }; }
+    let cached = || unsafe { core::slice::from_raw_parts(map, N * BLOCK_SIZE) }.to_vec();
+    assert_eq!(f.write_file(i, h, 0, map, N * BLOCK_SIZE, &cx()), Ok(N * BLOCK_SIZE));
+    let key = crate::page_cache_key(port, i.0 as u32);
+    mm::pagecache::key_get(key);
+    mm::pagecache::set_size(key, (N * BLOCK_SIZE) as u64);
+    let frames: Vec<usize> = (0..N).map(|p| map as usize + p * BLOCK_SIZE - mm::phys_to_virt(0)).collect();
+    // (a reference of our own: the cache never frees them)
+    mm::pageref::inc_many(&frames);
+    let (token, n) = mm::pagecache::begin_fill(key, 0, N).unwrap();
+    assert_eq!((n, mm::pagecache::end_fill(key, token, 0, &frames, N * BLOCK_SIZE)), (N, N));
+    // From page, to byte, bytes: whole pages up and down, and parts of pages.
+    for (from, to, len) in [(0, 4 * BLOCK_SIZE, 40 * BLOCK_SIZE), (9, 2 * BLOCK_SIZE, 30 * BLOCK_SIZE), (1, 3 * BLOCK_SIZE + 700, 20 * BLOCK_SIZE + 99)] {
+        let mut want = cached();
+        want.copy_within(from * BLOCK_SIZE..from * BLOCK_SIZE + len, to);
+        assert_eq!(f.write_file(i, h, to as u64, unsafe { map.add(from * BLOCK_SIZE) }, len, &cx()), Ok(len));
+        f.sync_fs(true).unwrap();
+        let (img, cache) = (disk.image(), cached());
+        let bad = (0..N).filter(|&p| {
+            let b = with_mount(port, |ms| crate::inode_logical_to_phys(ms, i.0 as u32, p as u64)).unwrap() as usize;
+            img[b * BLOCK_SIZE..][..BLOCK_SIZE] != cache[p * BLOCK_SIZE..][..BLOCK_SIZE]
+        }).count();
+        assert_eq!(bad, 0, "pages {from}.. to byte {to}: cached pages that are not what the disk has");
+        assert!(cache == want, "pages {from}.. to byte {to}: not what the pages had before the call");
+    }
+    mm::pagecache::drop_file(key);
 }
 
 /// `user_block_count` of the newest finished checkpoint.

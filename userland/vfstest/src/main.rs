@@ -4943,13 +4943,13 @@ unsafe fn test_fsctx_fd_pinned() -> bool {
 unsafe fn test_mount_table_tmpfs() -> bool {
     let name = b"mount_table_tmpfs\0";
     let n = slurp_b(b"/proc/self/mountinfo\0");
-    let mut ok = buf_b_contains(n, b" / /tmp rw,relatime - tmpfs tmpfs rw\n");
-    ok = ok && buf_b_contains(n, b" / /dev/shm rw,relatime - tmpfs tmpfs rw\n");
+    let mut ok = buf_b_contains(n, b" / /tmp rw,nosuid,relatime - tmpfs tmpfs rw\n");
+    ok = ok && buf_b_contains(n, b" / /dev/shm rw,nosuid,relatime - tmpfs tmpfs rw\n");
     let n = slurp_b(b"/proc/mounts\0");
-    ok = ok && buf_b_contains(n, b"tmpfs /tmp tmpfs rw 0 0\n");
-    ok = ok && buf_b_contains(n, b"tmpfs /run/user tmpfs rw 0 0\n");
+    ok = ok && buf_b_contains(n, b"tmpfs /tmp tmpfs rw,nosuid 0 0\n");
+    ok = ok && buf_b_contains(n, b"tmpfs /run/user tmpfs rw,nosuid 0 0\n");
     let n = slurp_b(b"/etc/mtab\0");
-    ok = ok && buf_b_contains(n, b"tmpfs /tmp tmpfs rw 0 0\n");
+    ok = ok && buf_b_contains(n, b"tmpfs /tmp tmpfs rw,nosuid 0 0\n");
     report(name, ok)
 }
 

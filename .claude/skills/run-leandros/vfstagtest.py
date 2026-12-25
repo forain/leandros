@@ -47,7 +47,7 @@ def main():
             if b"VT_WANT_INPUT" in tail and b"VT_INPUT_DONE" not in tail:
                 if session is None:
                     time.sleep(0.3)
-                    session = driver._qmp_open()
+                    session = driver._qmp_open(timeout=60)   # a Pi that has 3 VMs on 4 cores greeted after more than 10 s
                 x = 4000 + (moves % 2) * 8000
                 ev = [{"type": "abs", "data": {"axis": "x", "value": x}},
                       {"type": "abs", "data": {"axis": "y", "value": x}}]

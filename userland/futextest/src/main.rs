@@ -948,17 +948,29 @@ fn kwake_scan_indexed() -> bool {
     })).collect();
     while PARKED.load(SeqCst) < T as u32 { thread::yield_now(); }
     thread::sleep(Duration::from_millis(100));
-    let m = measure();
+    // Other processes of a busy host park and wake meanwhile and add slots of their own to these system-wide counters, for a
+    // moment only; a walk over every parker adds 30 to every wake, always. So: three measurements 50 ms apart, the slots of the
+    // one with the fewest count, and the background is the larger of those before and after the parkers. What no background
+    // explains (too few wakes, an unindexed wake or widen) fails in any of the three.
+    let mut ms = Vec::new();
+    for i in 0..3 { if i > 0 { thread::sleep(Duration::from_millis(50)); } ms.push(measure()); }
+    let m = ms.iter().min_by(|a, b| {
+        let w = |m: &_| rates(m).map_or(f64::MAX, |r| r.1 + r.4);
+        w(a).total_cmp(&w(b))
+    }).unwrap().clone();
+    let every = ms.iter().all(|m| rates(m).is_some_and(|r| r.0 >= N && r.3 == 0 && r.6 == 0));
     unsafe { c_write(stop, one.as_ptr(), 8); }
     for h in hs { let _ = h.join(); }
+    let after = rates(&measure());
     for &e in &es { unsafe { close(e); } }
     for &e in &eps { unsafe { close(e); } }
     unsafe { close(stop); }
-    let (bkp, bwp) = base.map(|b| (b.1, b.4)).unwrap_or((0.0, 0.0));
-    let (bkp, bwp) = (if bkp == f64::MAX { 0.0 } else { bkp }, bwp);
+    let bg = |r: Option<(u64, f64, u64, u64, f64, u64, u64)>| r.map(|b| (if b.1 == f64::MAX { 0.0 } else { b.1 }, b.4)).unwrap_or((0.0, 0.0));
+    let ((k0, w0), (k1, w1)) = (bg(base), bg(after));
+    let (bkp, bwp) = (k0.max(k1), w0.max(w1));
     let (ok, detail) = match rates(&m) {
         Some((c, kp, d, f, wp, wc, wf)) => {
-            (c >= N && kp - bkp <= 2.0 && f == 0 && wp - bwp <= 2.0 && wf == 0,
+            (every && c >= N && kp - bkp <= 2.0 && f == 0 && wp - bwp <= 2.0 && wf == 0,
              format!("{} keyed wakes, {:.2} slots/wake (background {:.2}; {} deref, {} unindexed); {} widens, {:.2} slots/widen (background {:.2}; {} unindexed; {:.2} of the instance that shares the most); {}x{} parked",
                      c, kp, bkp, d, f, wc, wp, bwp, wf, most_of_one.get(), T, K))
         }

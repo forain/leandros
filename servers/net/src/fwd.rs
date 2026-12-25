@@ -731,7 +731,7 @@ fn sweep(st: &mut St, now: u64) {
 /// `again`: it waited for a neighbour, so the rules have seen it.
 pub(crate) fn nic_rx(nic: u8, buf: &[u8], again: bool) -> bool {
     if buf.len() >= 54 && buf[12] == 0x86 && buf[13] == 0xdd { return crate::fwd6::nic_rx(nic, buf, again); }
-    if !USED.load(Ordering::Relaxed) || buf.len() < 34 { return false; }
+    if !USED.load(Ordering::Relaxed) && !nfnl::has_tables(0) || buf.len() < 34 { return false; }
     if buf[12] == 0x08 && buf[13] == 0x06 { arp_learn(nic, buf); return false; }
     if buf[12] == 0x08 && buf[13] == 0x00 && buf[23] == PROTO_ICMP && icmp_error_type(buf) {
         stat(S_ICMPERR_RX);
@@ -877,6 +877,7 @@ fn in_icmp_err(br: Sid, port: Sid, buf: &[u8]) -> bool {
         && e.seen_peer() == q.from && q.dst == q.from.0) else { return false };
     let (nic, nicip, nat, rip, rport) = (e.nic, e.nicip, e.nat, e.rip, e.rport);
     if buf[22] <= 1 { return true; }
+    let Some((nic, nh)) = crate::iface::answer_hop(nic, br, q.to.0, rip) else { return true };
     if nfnl::has_tables(0) {
         let Some(mut m) = rule_pkt(buf, br_if(br), false) else { return true };
         // An error goes the other way than the packet it is about.
@@ -885,7 +886,6 @@ fn in_icmp_err(br: Sid, port: Sid, buf: &[u8]) -> bool {
         e.mark = m.ctmark;
         if !ok { stat(S_ING_NFT); return true; }
     }
-    let Some(nh) = crate::iface::answer_hop(nic, br, q.to.0, rip) else { return true };
     let Some(nicmac) = drivers::netdev::get(nic as usize).and_then(|n| n.mac()) else { return true };
     let Some(mut f) = crate::try_copy(buf) else { return true };
     if !icmperr::write(&mut f, &icmperr::Error { src: nicip, dst: rip, proto: q.proto, from: (rip, rport), to: (nicip, nat) }) { return true; }
@@ -1179,6 +1179,7 @@ fn new_in(st: &mut St, nic: u8, p: &Pkt, now: u64, frame: &[u8], again: bool, ru
     let Some(asked) = nfnl::publish(0, &mut m) else { return 0 };
     let (true, nfnl::Nat::Dnat(cip, _)) = asked else { return 1 };
     let cport = m.dport;
+    USED.store(true, Ordering::Relaxed); // the first packet forwarded may be this one, and `drain_in` has to replay it
     let Some(t) = bridge_for(cip) else { return 1 };
     if frame[22] <= 1 { return 1; }
     let from = match nfnl::routed(0, &mut m, t.ifc) {
@@ -1219,6 +1220,7 @@ fn reply_in(br: Sid, port: Sid, f: &mut Vec<u8>, p: &Pkt) -> bool {
     let (nic, nicip, nat, peer) = (e.nic, e.nicip, e.nat, (e.rip, e.rport));
     let back = (e.via.1 != 0).then_some(nfnl::Nat::Dnat(peer.0, peer.1));
     if f[22] <= 1 { return true; }
+    let Some((nic, nh)) = crate::iface::answer_hop(nic, br, p.src, peer.0) else { return true };
     if nfnl::has_tables(0) {
         let Some(mut m) = rule_pkt(f, br_if(br), false) else { return true };
         (m.ct, m.reply, m.ctmark, m.local) = (nfnl::CT_EST, true, e.mark, back.is_some());
@@ -1226,7 +1228,6 @@ fn reply_in(br: Sid, port: Sid, f: &mut Vec<u8>, p: &Pkt) -> bool {
         e.mark = m.ctmark;
         if !ok { stat(S_ING_NFT); return true; }
     }
-    let Some(nh) = crate::iface::answer_hop(nic, br, p.src, peer.0) else { return true };
     let Some(nicmac) = drivers::netdev::get(nic as usize).and_then(|n| n.mac()) else { return true };
     f[22] -= 1;
     put_src(f, p, nicip, nat);

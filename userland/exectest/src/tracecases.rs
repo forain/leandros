@@ -228,7 +228,7 @@ pub unsafe fn traced_child(prepare: unsafe fn() -> bool, then: unsafe fn() -> !)
     if status_of(c) == stopped(SIGSTOP) { c } else { -1 }
 }
 
-unsafe fn exec_suid() -> ! { exec(b"/tmp/.trace-suid\0", b"--euid0\0") }
+unsafe fn exec_suid() -> ! { exec(b"/home/.trace-suid\0", b"--euid0\0") }
 unsafe fn exec_unreadable() -> ! { exec(b"/tmp/.trace-xo\0", b"--exit0\0") }
 unsafe fn exec_plain() -> ! { exec(b"/bin/exectest\0", b"--exit0\0") }
 unsafe fn exec(path: &[u8], arg: &[u8]) -> ! {
@@ -253,7 +253,7 @@ unsafe fn poke_stack(pid: pid_t) -> i64 {
 
 /// execve of a traced uid-1000 process: set-ID bits give nothing, an image it may not read stays unreadable to its tracer.
 unsafe fn exec_limits() -> c_int {
-    step!(1, privexec::stage_copy(b"/tmp/.trace-suid\0", 0o4755, false) && privexec::stage_copy(b"/tmp/.trace-xo\0", 0o711, false));
+    step!(1, privexec::stage_copy(b"/home/.trace-suid\0", 0o4755, false) && privexec::stage_copy(b"/tmp/.trace-xo\0", 0o711, false));
     let suid = fork();
     if suid == 0 { if user() { exec_suid(); } _exit(96); }
     // Without a tracer the file does what its mode says.
@@ -572,7 +572,7 @@ pub unsafe fn run_all(arg: *const u8) -> c_int {
     f += case(b"ptrace_dying_threads\0", || unsafe { dying_threads() });
     f += case(b"ptrace_namespace_end\0", || unsafe { namespace_end() });
     f += gdbcases::run_all();
-    unlink(b"/tmp/.trace-suid\0".as_ptr());
+    unlink(b"/home/.trace-suid\0".as_ptr());
     unlink(b"/tmp/.trace-xo\0".as_ptr());
     f
 }

@@ -312,6 +312,27 @@ fn tfu_whole_buffer_as_rows() {
     }
 }
 
+/// The two jobs a Pi 5 refused in `hevcstatelesstest` (icfg, iia, ioa, ios, ioc from its kernel log). They are right: the
+/// source is an imported decoder buffer, for which the caller of `check` had no span. With the span they pass, and only then.
+#[test]
+fn tfu_imported_decoder_frame_from_the_pi_log() {
+    for (ioa, ios, ioc, len) in [(0x34ce000u32, 0x1800020u32, 0x306000u32, 0xc000u64), (0x3497000, 0x1380020, 0x276000, 0x9c00)] {
+        let iia = 0x3438000u32;
+        let mut b = [0u8; SUBMIT_TFU_SIZE];
+        for (o, v) in [(0, 0x40000), (4, iia), (8, 32), (20, ioa), (24, ios), (44, 1), (48, 2), (80, ioc)] { le(&mut b, o, v); }
+        let a = TfuArgs::parse(&b);
+        let (d, s) = (ioa as u64, iia as u64);
+        assert_eq!(tfu_src_extent(&a.regs), Some((len, 4)));
+        assert_eq!(tfu_dst_extent(&a.regs), Some((0, len)));
+        assert_eq!(a.check(Some((d, len)), None), Err(SubmitError::Inval), "no span for the source");
+        assert_eq!(a.check(Some((d, len)), Some((s, 0x10000))), Ok(()), "a 64 KiB decoder buffer");
+        assert_eq!(a.check(Some((d, len)), Some((s, len))), Ok(()));
+        assert_eq!(a.check(Some((d, len)), Some((s, len - 1))), Err(SubmitError::Inval), "reads past the source");
+        assert_eq!(a.check(Some((d, len)), Some((s + 0x1000, 0x10000))), Err(SubmitError::Inval), "reads before the source");
+        assert_eq!(a.check(Some((d, len - 1)), Some((s, 0x10000))), Err(SubmitError::Inval), "writes past the destination");
+    }
+}
+
 #[test]
 fn tfu_source_in_other_bo_or_nowhere() {
     let j = J { iis: 16, ostride: 2, ..J::new(4, 0, 6, 16, 16) };

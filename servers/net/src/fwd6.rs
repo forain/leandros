@@ -584,6 +584,7 @@ fn reply_in6(br: Sid, port: Sid, f: &mut Vec<u8>, p: &P6) -> bool {
     let (nic, nicip, nat, peer) = (e.nic, e.nicip, e.nat, (e.rip, e.rport));
     let back = (e.via.1 != 0).then_some(nfnl::Nat::Dnat6(peer.0, peer.1));
     if f[21] <= 1 { return true; }
+    let Some((nic, nh)) = crate::ip6::answer_hop6(nic, peer.0) else { return true };
     if nfnl::has_tables(0) {
         let Some(mut m) = fwd::rule_pkt(f, fwd::br_if(br), false) else { return true };
         (m.ct, m.reply, m.ctmark, m.local) = (nfnl::CT_EST, true, e.mark, back.is_some());
@@ -591,7 +592,6 @@ fn reply_in6(br: Sid, port: Sid, f: &mut Vec<u8>, p: &P6) -> bool {
         e.mark = m.ctmark;
         if !ok { return true; }
     }
-    let Some((_, nh, _)) = crate::ip6::nic_route6(peer.0) else { return true };
     let Some(nicmac) = drivers::netdev::get(nic as usize).and_then(|n| n.mac()) else { return true };
     f[21] -= 1;
     put_src(f, p.proto, nicip, nat);
@@ -830,6 +830,7 @@ fn in_icmp_err6(br: Sid, port: Sid, buf: &[u8]) -> bool {
         && e.seen_peer() == q.from && q.dst == q.from.0) else { return false };
     let (nic, nicip, nat, rip, rport) = (e.nic, e.nicip, e.nat, e.rip, e.rport);
     if buf[21] <= 1 { return true; }
+    let Some((nic, nh)) = crate::ip6::answer_hop6(nic, rip) else { return true };
     if nfnl::has_tables(0) {
         let Some(mut m) = fwd::rule_pkt(buf, fwd::br_if(br), false) else { return true };
         (m.ct, m.reply, m.ctmark, m.local) = (nfnl::CT_REL, e.kind == 1, e.mark, e.via.1 != 0);
@@ -837,7 +838,6 @@ fn in_icmp_err6(br: Sid, port: Sid, buf: &[u8]) -> bool {
         e.mark = m.ctmark;
         if !ok { return true; }
     }
-    let Some((_, nh, _)) = crate::ip6::nic_route6(rip) else { return true };
     let Some(nicmac) = drivers::netdev::get(nic as usize).and_then(|n| n.mac()) else { return true };
     let Some(mut f) = crate::try_copy(buf) else { return true };
     if !icmperr::write(&mut f, &icmperr::Error { src: nicip, dst: rip, proto: q.proto, from: (rip, rport), to: (nicip, nat) }) { return true; }

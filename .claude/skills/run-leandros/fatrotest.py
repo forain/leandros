@@ -89,6 +89,13 @@ def sha_file(p):
     return h.hexdigest()
 
 
+def console_text(o):
+    """What a command printed, without the kernel's own lines. A kernel line is written whole, also in the middle of a line of
+    the command (the head of a checksum line, the kernel text, then its tail): taking the kernel text out, from its `[seconds]` to
+    the end of its line, joins the two pieces again."""
+    return re.sub(r"\[\s*\d+\.\d+\][^\r\n]*(?:\r?\n)?", "", o).replace("\r", "")
+
+
 def main():
     arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
     rid = os.environ.get("LEANDROS_RUN_ID", "x").replace("/", "_")
@@ -204,7 +211,7 @@ def main():
                 d("run", f"printf %s '{b[i:i + 900]}' >> /tmp/c.b64", "30", timeout=90)
             cmd = "base64 -d /tmp/c.b64 > /tmp/c.sh; brush /tmp/c.sh"
         o = d("run", cmd, str(to), timeout=to + 60)[1]
-        o = "\n".join(l for l in o.splitlines() if not re.match(r"^\[\s*\d+\.\d+\]", l)).replace("\r", "")
+        o = console_text(o)
         if not quiet:
             print(f"    [{time.time() - t1:.1f}s] | " + o.strip().replace("\n", " / ")[-300:], flush=True)
         return o

@@ -18,16 +18,16 @@ def qmp(op, **kw): return drv("qmp", op, json.dumps(kw), timeout=60)[1]
 def plug(i): qmp("device_add", driver="usb-kbd", bus="xhs.0", id=f"hk{i}"); time.sleep(1.5)
 def unplug(i): qmp("device_del", id=f"hk{i}"); time.sleep(1.5)
 
-arch = sys.argv[1] if len(sys.argv) > 1 else "x86_64"
+arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
 env = dict(os.environ)
 env["LEANDROS_QEMU_EXTRA"] = "-device qemu-xhci,id=xhs -device usb-mouse,bus=xhs.0,id=m0"
 ok = True
 try:
     drv("stop", timeout=60)
     rc, out = drv("start", arch, timeout=300, env=env)
-    if rc: print("FAIL boot", out[-500:]); sys.exit(1)
+    if rc: ok = False; print("FAIL boot", out[-500:]); sys.exit(1)
     rc, out = drv("login", "root", "root", "240", timeout=400, env=env)
-    if rc: print("FAIL login", out[-500:]); sys.exit(1)
+    if rc: ok = False; print("FAIL login", out[-500:]); sys.exit(1)
     r = sh("uevtest user", 30)
     print(r.strip()[-400:])
     if "uevtest user: PASS" not in r: ok = False; print("FAIL user")

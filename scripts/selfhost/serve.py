@@ -5,8 +5,8 @@ GET /<name>  serves DIR/<name> (flat: no subdirectories, no listing)
 PUT /<name>  writes the body to OUTDIR/<name> (basename only, atomically)
 
 The guest reaches the host at its default gateway: 10.0.2.2 under SLIRP,
-192.168.105.1 under socket_vmnet. Binds 0.0.0.0 so both work; nothing here is
-meant for a shared network. See docs/development/selfhost.md.
+192.168.105.1 under socket_vmnet. Binds 0.0.0.0 so both work; --bind 127.0.0.1
+is enough for SLIRP. Nothing here is meant for a shared network. See docs/development/selfhost.md.
 """
 import argparse
 import http.server
@@ -19,6 +19,7 @@ def main():
     ap.add_argument("dir")
     ap.add_argument("outdir")
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--bind", default="0.0.0.0")
     a = ap.parse_args()
     src = os.path.realpath(a.dir)
     out = os.path.realpath(a.outdir)
@@ -75,8 +76,8 @@ def main():
             self.end_headers()
             print(f"received {n} ({os.path.getsize(os.path.join(out, n))} bytes)", file=sys.stderr, flush=True)
 
-    s = http.server.ThreadingHTTPServer(("0.0.0.0", a.port), H)
-    print(f"serving {src} on :{a.port}, uploads -> {out}", file=sys.stderr, flush=True)
+    s = http.server.ThreadingHTTPServer((a.bind, a.port), H)
+    print(f"serving {src} on {a.bind}:{a.port}, uploads -> {out}", file=sys.stderr, flush=True)
     s.serve_forever()
 
 

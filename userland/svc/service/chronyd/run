@@ -1,5 +1,5 @@
 #!/bin/sh
-# NTP client/server. The program is not in the image: `apk add chrony`.
+# NTP client/server. In every image (ports/alpine/world), off.
 # Disabled by default (`down` file): remove it to enable. Missing binary: stay down instead of looping.
 exec 2>&1
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin

@@ -107,8 +107,9 @@ impl Reply {
         self.done.push(core::mem::take(&mut self.cur));
         Ok(())
     }
-    /// NLMSG_ERROR about the request `req`; 0 is an acknowledgement.
+    /// NLMSG_ERROR about the request `req`; 0 is an acknowledgement. It is a datagram of its own, as in Linux: libnl waits for one.
     fn error(&mut self, errno: i32, req: &[u8]) -> Res<()> {
+        self.cut()?;
         let at = self.begin(NLMSG_ERROR, 0, rd32(req, 8))?;
         self.put(&(-errno).to_ne_bytes());
         self.put(&req[..16]);

@@ -2,7 +2,7 @@
 //!
 //! Aligned read/write round trip, misaligned EINVAL (offset, length, buffer), hole reads as zeros,
 //! write into a hole, short read at EOF, O_APPEND, buffered/direct coherency both ways, direct write
-//! then mmap read, a PROT_READ buffer is EFAULT, concurrent fork + direct read of a buffer both
+//! then mmap read, a write from a mapping of the same file, a PROT_READ buffer is EFAULT, concurrent fork + direct read of a buffer both
 //! processes touch, a truncate racing direct reads, a large (zero-copy size) direct read, statx STATX_DIOALIGN.
 
 use leandros_libc::*;
@@ -15,9 +15,21 @@ mod nr { pub const PREAD: usize = 67; pub const PWRITE: usize = 68; pub const MP
 #[cfg(target_arch = "x86_64")]
 mod nr { pub const PREAD: usize = 17; pub const PWRITE: usize = 18; pub const MPROTECT: usize = 10; pub const STATX: usize = 332; pub const FSYNC: usize = 74; pub const FTRUNC: usize = 77; pub const FCNTL: usize = 72; }
 #[cfg(target_arch = "aarch64")]
-const O_DIRECT: i32 = 0o200000;
+pub(crate) const O_DIRECT: i32 = 0o200000;
 #[cfg(target_arch = "x86_64")]
-const O_DIRECT: i32 = 0o40000;
+pub(crate) const O_DIRECT: i32 = 0o40000;
+#[cfg(target_arch = "aarch64")]
+const SYS_SYNC: usize = 81;
+#[cfg(target_arch = "x86_64")]
+const SYS_SYNC: usize = 162;
+#[cfg(target_arch = "aarch64")]
+const SYS_FADVISE: usize = 223;
+#[cfg(target_arch = "x86_64")]
+const SYS_FADVISE: usize = 221;
+#[cfg(target_arch = "aarch64")]
+const SYS_FALLOCATE: usize = 47;
+#[cfg(target_arch = "x86_64")]
+const SYS_FALLOCATE: usize = 285;
 const EINVAL: isize = -22;
 const EFAULT: isize = -14;
 const AT_FDCWD: usize = (-100isize) as usize;
@@ -143,6 +155,24 @@ pub unsafe fn odirect(dir: &[u8]) -> i32 {
         for i in 0..P { if *r.add(i) != (i as u8).wrapping_add(5) { g = false; break; } }
         if !g { ok &= fail(b"direct read sees dirty mmap", n); }
         munmap(m, P);
+    }
+
+    // 6b. buffered write from a mapping of the file itself, 4 pages further on: what the cache has is on the disk.
+    const OWN: usize = 36 * P;
+    for i in 0..OWN { *w.add(i) = (i / P) as u8 + 1; }
+    let n = pwrite(bfd, w, OWN, 0);
+    if n != OWN as isize { ok &= fail(b"numbered pages", n); }
+    let m = mmap(core::ptr::null_mut(), OWN, 1, 1, bfd, 0);
+    if m as isize == -1 { ok &= fail(b"mmap own", -1); } else {
+        let mut touched = 0u64;
+        for i in 0..36 { touched += core::ptr::read_volatile(m.add(i * P)) as u64; }
+        let n = pwrite(bfd, m, 32 * P, 4 * P as u64);
+        if n != (32 * P) as isize || touched != 666 { ok &= fail(b"write from own mapping", n); }
+        let n = pread(fd, r, OWN, 0);
+        let mut differ = 0;
+        for i in 0..36 { if *r.add(i * P) != *m.add(i * P) { differ += 1; } }
+        if n != OWN as isize || differ != 0 { ok &= fail(b"write from own mapping: pages where cache and disk differ", differ); }
+        munmap(m, OWN);
     }
 
     // 7. PROT_READ destination buffer: EFAULT.
@@ -312,4 +342,141 @@ pub unsafe fn odirect(dir: &[u8]) -> i32 {
     close(fd); close(bfd);
     unlink(p);
     if ok { out(b"PASS odirect\n"); 0 } else { 1 }
+}
+
+/// `f2fstest odwrite DIR`: direct writes in place beside other users of the file. With `f2fs.diozc=1` on a device that takes the
+/// caller's pages (NVMe) most go without a copy, and `/proc/f2fsstat` tells; the rules are the same without.
+///
+/// 1. A buffered and a mapped reader beside it: never an older version than the last write that returned; then
+///    both see what was written, also with the cache dropped.
+/// 2. Truncate, punch and unlink while the writes run: what was cut off reads as zeros or as later data, and another file that
+///    takes the freed blocks keeps its own.
+/// 3. The buffer is a mapping of the same file, shifted by one block.
+/// 4. Four writers on parts of their own.
+pub unsafe fn odwrite(dir: &[u8]) -> i32 {
+    const N: usize = 256 * 1024;
+    let (mut pb, mut qb) = ([0u8; 256], [0u8; 256]);
+    let (p, q) = (path(&mut pb, dir, b"odw", None), path(&mut qb, dir, b"odw2", None));
+    unlink(p); unlink(q);
+    let (w, r) = (abuf(N), abuf(N));
+    let sh = mmap(core::ptr::null_mut(), P, 3, 0x21, -1, 0) as *mut u32; // shared with the children
+    if w.is_null() || r.is_null() || sh as isize == -1 { out(b"FAIL odwrite mmap\n"); return 1; }
+    let mut ok = true;
+    let fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0o644);
+    let dfd = open(p, O_RDWR | O_DIRECT, 0);
+    if fd < 0 || dfd < 0 { out(b"FAIL odwrite open\n"); return 1; }
+    // Each block holds one number.
+    let put = |b: *mut u8, n: usize, v: u32| for i in 0..n / 4 { *(b as *mut u32).add(i) = v; };
+    let all = |b: *const u8, n: usize, v: u32| (0..n / 4).all(|i| *(b as *const u32).add(i) == v);
+    let sync = || { syscall3(SYS_SYNC, 0, 0, 0); };
+    let reap = |pid: i32| { let mut st = 0i32; wait4(pid, &mut st, 0, core::ptr::null_mut()); st };
+    put(w, N, 1);
+    if pwrite(fd, w, N, 0) != N as isize { ok &= fail(b"odwrite setup", 0); }
+    sync();
+
+    // 1. (sh[0]: the newest version whose write returned; sh[1]: end)
+    let m = mmap(core::ptr::null_mut(), N, 1, 1, fd, 0);
+    *sh = 1; *sh.add(1) = 0;
+    let pid = fork();
+    if pid == 0 {
+        let mut n = 0usize;
+        while core::ptr::read_volatile(sh.add(1)) == 0 {
+            let from = core::ptr::read_volatile(sh);
+            let at = (n * 7 % (N / P)) * P;
+            n += 1;
+            let b = if n % 2 == 0 { m.add(at) as *const u8 } else { if pread(fd, r, P, at as u64) != P as isize { exit(2); } r as *const u8 };
+            if core::ptr::read_volatile(b as *const u32) < from { exit(3); }
+        }
+        exit(0);
+    }
+    for v in 2..400u32 {
+        put(w, N, v);
+        let n = pwrite(dfd, w, N, 0);
+        if n != N as isize { ok &= fail(b"odwrite write", n); break; }
+        core::ptr::write_volatile(sh, v);
+        if !all(m, N, v) { ok &= fail(b"odwrite mapping after the write", v as isize); break; }
+        if pread(fd, r, N, 0) != N as isize || !all(r, N, v) { ok &= fail(b"odwrite read after the write", v as isize); break; }
+        if v % 50 == 0 {
+            if v % 100 == 0 { sync(); } else { fsync(fd); }
+            syscall4(SYS_FADVISE, dfd as usize, 0, 0, 4); // POSIX_FADV_DONTNEED
+            if pread(dfd, r, N, 0) != N as isize || !all(r, N, v) { ok &= fail(b"odwrite direct read", v as isize); break; }
+        }
+    }
+    *sh.add(1) = 1;
+    let st = reap(pid);
+    if st != 0 { ok &= fail(b"odwrite reader saw an old version, status", st as isize); }
+    munmap(m, N);
+
+    // 2.
+    put(r, N, 7_000_000);
+    for round in 0..60u32 {
+        put(w, N, 1000 + round);
+        if pwrite(fd, w, N, 0) != N as isize { ok &= fail(b"odwrite refill", round as isize); break; }
+        sync();
+        let pid = fork();
+        if pid == 0 {
+            for _ in 0..4 { let n = pwrite(dfd, w, N, 0); if n != N as isize { exit(2); } }
+            exit(0);
+        }
+        let zfd = match round % 3 {
+            0 => { syscall3(nr::FTRUNC, fd as usize, 0, 0); open(q, O_CREAT | O_RDWR | O_TRUNC, 0o644) }
+            1 => { syscall4(SYS_FALLOCATE, fd as usize, 3, 0, N); open(q, O_CREAT | O_RDWR | O_TRUNC, 0o644) }
+            _ => { unlink(p); open(q, O_CREAT | O_RDWR | O_TRUNC, 0o644) }
+        };
+        let n = pwrite(zfd, r, N, 0);
+        fsync(zfd);
+        let st = reap(pid);
+        sync();
+        if n != N as isize || st != 0 { ok &= fail(b"odwrite round, status", st as isize); }
+        syscall4(SYS_FADVISE, zfd as usize, 0, 0, 4);
+        let o = abuf(N);
+        if pread(zfd, o, N, 0) != N as isize || !all(o, N, 7_000_000) { ok &= fail(b"odwrite wrote into another file, round", round as isize); }
+        let n = pread(fd, o, N, 0);
+        for k in 0..(n.max(0) as usize) / P {
+            let b = o.add(k * P);
+            if !all(b, P, 0) && !all(b, P, 1000 + round) { ok &= fail(b"odwrite block after truncate, punch or unlink", k as isize); break; }
+        }
+        munmap(o, N);
+        close(zfd);
+        unlink(q);
+        if !ok { break; }
+    }
+
+    // 3. Block k + 1 goes to block k.
+    for k in 0..N / P { put(w.add(k * P), P, k as u32); }
+    pwrite(fd, w, N, 0);
+    sync();
+    let m = mmap(core::ptr::null_mut(), N, 3, 1, fd, 0);
+    let n = pwrite(dfd, m.add(P), N - P, 0);
+    if n != (N - P) as isize { ok &= fail(b"odwrite shifted mapping", n); }
+    pread(fd, r, N, 0);
+    for k in 0..N / P - 1 {
+        // (which of the two versions a block gets when the write runs over its own source is open; both are whole)
+        let v = *(r.add(k * P) as *const u32);
+        if (v as usize) <= k || !all(r.add(k * P), P, v) { ok &= fail(b"odwrite shifted mapping, block", k as isize); break; }
+    }
+    munmap(m, N);
+
+    // 4.
+    let part = N / 4;
+    for v in 0..2u32 {
+        let mut pids = [0i32; 4];
+        for (t, pid) in pids.iter_mut().enumerate() {
+            *pid = fork();
+            if *pid == 0 {
+                for i in 0..100 {
+                    put(w, part, (v * 1000 + i) * 4 + t as u32);
+                    if pwrite(dfd, w, part, (t * part) as u64) != part as isize { exit(2); }
+                }
+                exit(0);
+            }
+        }
+        for pid in pids { let st = reap(pid); if st != 0 { ok &= fail(b"odwrite parallel writer", st as isize); } }
+        pread(fd, r, N, 0);
+        for t in 0..4 { if !all(r.add(t * part), part, (v * 1000 + 99) * 4 + t as u32) { ok &= fail(b"odwrite parallel result", t as isize); } }
+        sync();
+    }
+    close(fd); close(dfd);
+    unlink(p);
+    if ok { out(b"PASS odwrite\n"); 0 } else { 1 }
 }

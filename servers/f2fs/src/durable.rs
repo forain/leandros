@@ -329,7 +329,9 @@ fn p1_bail(ms: &mut MountState) -> Option<Result<(), ()>> { p1_settle_used(ms); 
 fn p1_ok(ms: &mut MountState) -> Option<Result<(), ()>> { p1_settle_used(ms); eseal_arm(ms); Some(Ok(())) }
 /// Nothing of the file is dirty. That is not "on the medium" when an eviction wrote blocks in place since the last flush
 /// (they may be this file's): then a checkpoint, which flushes.
-fn p1_clean(ms: &mut MountState) -> Option<Result<(), ()>> { if ms.cache.evicted.due() { p1_bail(ms) } else { p1_ok(ms) } }
+/// With nothing dirty the volume may still need a flush, or a checkpoint that retires the journal: something was written in place.
+pub(crate) fn owes_cp(ms: &MountState) -> bool { ms.cache.evicted.due() || ms.cache.jh.stale() }
+fn p1_clean(ms: &mut MountState) -> Option<Result<(), ()>> { if owes_cp(ms) { p1_bail(ms) } else { p1_ok(ms) } }
 
 /// Arm the emergency seal for the last record (needs its tail image and room for 2 more blocks).
 fn eseal_arm(ms: &mut MountState) {
@@ -959,6 +961,12 @@ fn is_fresh(ms: &MountState, blk: u64) -> bool {
     ms.dur.fresh_pending.get(&seg).map_or(false, |m| m[b as usize / 64] & (1u64 << (b % 64)) != 0)
 }
 
+/// A crash after a write in place of data block `blk` leaves that write, or a part of it, and nothing else: no fsync record lists
+/// the block (only blocks allocated since the last checkpoint are listed), and no journal has an image of it.
+pub(crate) fn is_settled(ms: &MountState, blk: u64) -> bool {
+    !is_fresh(ms, blk) && !is_fresh_inflight(ms, blk) && !is_unsealed(ms, blk) && !ms.cache.jh.has(blk)
+}
+
 /// Namespace change of `ino` (`created`: its creation).
 pub(crate) fn ns_note(ms: &mut MountState, ino: u32, created: bool) {
     if ino == 0 { return; }
@@ -1167,6 +1175,7 @@ pub(crate) fn settle(ms: &mut MountState) {
         ms.dur.rf_bound.clear();
         ms.dur.rf_tail = None;
         ms.cache.unsealed.clear();
+        ms.cache.jh.committed();
         ms.cache.eseal.armed = false;
         ms.cache.eseal.used = false;
         ms.cache.eseal.at = 0;
@@ -1178,6 +1187,7 @@ pub(crate) fn settle(ms: &mut MountState) {
         ms.dur.ns.retain(|_, e| e.0 > done);
         ms.dur.ext_free = count_ext_free(ms);
     } else {
+        ms.cache.jh.failed(ms.dur.commit_unknown);
         if ms.dur.commit_unknown {
             // The commit may be on the medium although we were told it failed:
             // pack B can hold era N+1 while pack A is the one we know. A record
@@ -1382,6 +1392,7 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
     ms.dur.inflight_rf_start = rf_start;
     ms.dur.inflight_logs = logs;
     ms.dur.inflight_umount = umount;
+    ms.cache.jh.prepared(&jhome, main as u32);
     let fr = core::mem::take(&mut ms.dur.lx_freed_pending);
     ms.dur.lx_freed_inflight.extend(fr);
     let ext = ext_segs.iter().map(|&s| ms.sb.main_blkaddr as u64 + s as u64 * ms.sb.blocks_per_seg as u64).collect();
@@ -1805,6 +1816,8 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         // now and account a seal already consumed only after the last such read (p1_settle_used).
         ms.cache.eseal.armed = false;
         if ms.dur.rf_end == 0 { rf_full_note(); return p1_bail(ms); }
+        // A block of the durable checkpoint's journal was written in place: no record keeps the journal from undoing that.
+        if ms.cache.jh.stale() { return p1_bail(ms); }
         let done = s.done.load(atomic::Ordering::SeqCst);
         let dentry = match ms.dur.ns.get(&ino) {
             Some(&(seq, created)) if seq > done => { if created { true } else { return p1_bail(ms); } }
@@ -1919,6 +1932,8 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         }
         if ms.cache.evict_gen != evict_gen0 || io_err(ms.dev) { p1_settle_used(ms); return if io_err(ms.dev) { Some(Err(())) } else { p1_bail(ms) }; }
         p1_settle_used(ms);
+        // This would write them in place.
+        if data_idx.iter().any(|&i| ms.cache.jh.has(ms.cache.meta[i].blk_no)) { return p1_bail(ms); }
         // V3: an in-place write of a block the last record left unsealed needs a seal first.
         let seal = !ms.cache.unsealed.is_empty()
             && data_idx.iter().any(|&i| ms.cache.unsealed.contains(&(ms.cache.meta[i].blk_no as u32)));
@@ -2665,6 +2680,7 @@ fn cp_emergency_in(ms: &mut MountState, umount: bool, a: &mut Vec<u32>, b: &mut 
     ms.dur.inflight_rf_start = rf_start;
     ms.dur.inflight_logs = logs;
     ms.dur.inflight_umount = umount;
+    ms.cache.jh.prepared_unknown();
     let fr = core::mem::take(&mut ms.dur.lx_freed_pending);
     ms.dur.lx_freed_inflight.extend(fr);
     let pbase = pack_base(ms, pack);

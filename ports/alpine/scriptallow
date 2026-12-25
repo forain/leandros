@@ -10,3 +10,7 @@ geoclue pre-install   # only adds the geoclue system user/group; not run at mkfs
 greetd pre-install   # only adds the greetd system user/group and puts it in video; not run at mkfs time (greeter runs as root here)
 dbus pre-install   # addgroup/adduser messagebus: mkfs writes messagebus (uid/gid 106) into /etc/passwd, group and shadow itself
 dbus post-install   # dbus-uuidgen --ensure=/etc/machine-id: the runit dbus service creates it at start
+chrony-common pre-install   # only adds the chrony system user/group: mkfs writes it (uid/gid 113) itself
+dnsmasq pre-install   # only adds the dnsmasq system user/group: mkfs writes it (uid/gid 114) itself
+tailscale pre-install   # only adds the tailscale system user/group: mkfs writes it (uid/gid 115) itself
+tailscale post-install   # only prints a hint about running it as another user

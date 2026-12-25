@@ -94,6 +94,7 @@ do_register() {
 do_run() {
     [[ -n "$AMI" ]] || die "no AMI: pass --ami or set EC2_AMI_ID"
     : "${EC2_MAX_MINUTES:?EC2_MAX_MINUTES is required (hard cap; the instance is terminated at the cap)}"
+    [[ "$EC2_MAX_MINUTES" =~ ^[1-9][0-9]*$ ]] || die "EC2_MAX_MINUTES must be a positive whole number of minutes, not '$EC2_MAX_MINUTES'"
     : "${EC2_KEY_NAME:?EC2_KEY_NAME is required}"; : "${EC2_SG_ID:?EC2_SG_ID is required}"
     INST="$(cap i-DRYRUN aws ec2 run-instances --region "$REGION" --image-id "$AMI" \
         --instance-type "$ITYPE" --count 1 --instance-market-options MarketType=spot \
@@ -104,6 +105,10 @@ do_run() {
         "ResourceType=volume,Tags=[$TAGSPEC]" "ResourceType=spot-instances-request,Tags=[$TAGSPEC]" \
         --query 'Instances[0].InstanceId' --output text)"
     echo "instance: $INST"
+    # The cap is kept by a process of its own that outlives this script: nothing in the instance ends it.
+    if (( DRY )); then echo "+ ec2-watchdog.sh start $EC2_MAX_MINUTES $REGION - $INST" >&3
+    else "$SCRIPT_DIR/ec2-watchdog.sh" start "$EC2_MAX_MINUTES" "$REGION" "${AWS_PROFILE:--}" "$INST" >/dev/null \
+        || { aws ec2 terminate-instances --region "$REGION" --instance-ids "$INST" >/dev/null; die "the watchdog did not start: $INST was ended"; }; fi
 }
 do_console() {
     [[ -n "$INST" ]] || die "no instance: set EC2_INSTANCE_ID"
@@ -120,7 +125,9 @@ tagged() {
 }
 do_teardown() {
     if [[ -n "$INST" ]]; then
-        if tagged "$INST"; then run aws ec2 terminate-instances --region "$REGION" --instance-ids "$INST"
+        if tagged "$INST"; then
+            run aws ec2 terminate-instances --region "$REGION" --instance-ids "$INST"
+            if (( DRY )); then echo "+ ec2-watchdog.sh stop $INST" >&3; else "$SCRIPT_DIR/ec2-watchdog.sh" stop "$INST"; fi
         else echo "ec2-ami: $INST is not tagged $TAGKEY=$TAGVAL, left alone" >&2; fi
     fi
     if [[ -n "$AMI" ]]; then

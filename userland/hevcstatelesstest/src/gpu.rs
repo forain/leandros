@@ -17,6 +17,8 @@ const GEM_CLOSE: usize = 0x4008_6409;
 /// The image the TFU gets: RGBA8, 32 texels (128 bytes) in a row, so rows of 128 bytes cover the buffer without a gap.
 const ROW: usize = 128;
 const MAX_ROWS: usize = 4096;
+/// The TFU reads up to 64 bytes past its source (Mesa's V3D_TFU_READAHEAD_SIZE); they must be mapped for the GPU, too.
+const READAHEAD: usize = 64;
 
 #[derive(Clone, Copy)]
 struct Bo { handle: u32, va: u32, map: *mut u8 }
@@ -26,7 +28,7 @@ pub struct Gpu { fd: c_int, caps: [(u32, u32); NCAP], reference: Bo, seen: Bo, w
 unsafe fn close_handle(fd: c_int, h: u32) { if h != 0 { let mut a = [h, 0u32]; ioc(fd, GEM_CLOSE, &mut a); } }
 
 unsafe fn create(fd: c_int, len: usize) -> Option<Bo> {
-    let mut c = [len as u32, 0, 0, 0]; // size, flags, handle, offset
+    let mut c = [(len + READAHEAD) as u32, 0, 0, 0]; // size, flags, handle, offset
     if ioc(fd, CREATE_BO, &mut c) < 0 { return None; }
     let mut m = [c[2] as u64, 0u64]; // handle and flags, offset
     if ioc(fd, MMAP_BO, &mut m) < 0 { close_handle(fd, c[2]); return None; }

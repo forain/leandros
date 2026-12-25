@@ -1,0 +1,17 @@
+# Host tests of the table of program paths (sched/src/exepath.rs). Own workspace:
+#
+#   cd sched/exepath-tests && cargo test
+[package]
+name = "exepath-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+mm = { path = "../../mm" }
+spin = "0.9"

@@ -17,11 +17,18 @@ The simulated Wi-Fi gets two data paths (LEANDROS_NIC2=wifisim on SLIRP
 
 sshd listens on 0.0.0.0:22 from boot; a UDP echo server
 (`netcheck --udp-echo 7777`) is started before any churn. Host forwards:
-eth0 ssh (driver), path 1 ssh + udp, path 2 ssh + udp.
+eth0 ssh (driver), path 1 ssh + udp, path 2 ssh + udp. QEMU's user network on
+macOS forwards only the first client of a UDP port, so a further client whose
+datagrams never reached the guest's card (QEMU's packet dump) is no failure
+while the first still gets its echo. When an echo is missing otherwise, the test
+prints the last frames of that path and the server's log.
 
 Steps (`netroam_<step>: PASS|FAIL detail`):
   legacy_auto   the legacy NetA autoconnects with priority 0
   a_listen      sshd banner and UDP echo through wifi0 on NetA (10.0.3.15)
+  udp_again     three more UDP clients, one after the other, before any switch
+  iw            Alpine's `iw` names wifi0 and the network in use, on NetA and after
+                the switch (`net.nl80211=1`)
   b_listen      user connect NetB: banner + UDP echo through wifi0 (10.0.4.15)
   a2_listen     back to NetA: banner + UDP echo again (address churn twice)
   churn         four more A/B switches, banner after each
@@ -49,6 +56,7 @@ import imgclone
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -67,7 +75,7 @@ APS = ",".join([
     "MfpNet:psk:mfp-pass-1234:-62:44::m",
     "FtNet:psk:ft-pass-12345:-63:48::x",
 ])
-CMDLINE = f"wifisim.aps={APS} wifi.ssid=NetA wifi.psk=neta-pass-123"
+CMDLINE = f"wifisim.aps={APS} wifi.ssid=NetA wifi.psk=neta-pass-123 net.nl80211=1"
 
 
 def free_port(kind=socket.SOCK_STREAM):
@@ -100,8 +108,38 @@ def banner(port, timeout):
         return f"error {e}"
 
 
-def udp_echo(port, timeout, payload=b"netroam-ping"):
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+def last_frames(path, n=12):
+    """The last `n` ARP, ICMP and test-port UDP frames of a packet dump, one line each."""
+    try:
+        with open(path, "rb") as f:
+            d = f.read()
+    except OSError as e:
+        return [f"no packet dump: {e}"]
+    ip = lambda b: ".".join(map(str, b))  # noqa: E731
+    out, o = [], 24
+    while o + 16 <= len(d):
+        sec, us, n_cap, _ = struct.unpack_from("<4I", d, o)
+        f = d[o + 16:o + 16 + n_cap]
+        o += 16 + n_cap
+        t = f"{sec % 1000}.{us:06d}"
+        if len(f) >= 42 and f[12:14] == b"\x08\x06":
+            out.append(f"{t} arp {'request' if f[21] == 1 else 'reply'} {ip(f[28:32])} -> {ip(f[38:42])}")
+        elif len(f) >= 42 and f[12:14] == b"\x08\x00":
+            h = 14 + (f[14] & 15) * 4
+            way = f"{ip(f[26:30])} -> {ip(f[30:34])}"
+            if f[23] == 1:
+                out.append(f"{t} icmp type {f[h]} code {f[h + 1]} {way}")
+            elif f[23] == 17:
+                a, b, ln = struct.unpack_from(">3H", f, h)
+                if 7777 in (a, b):
+                    out.append(f"{t} udp {way} ports {a} -> {b}, {ln - 8} bytes")
+    return out[-n:]
+
+
+def udp_echo(port, timeout, payload=b"netroam-ping", s=None):
+    """One client: a new socket, or the open one `s`, which stays open."""
+    own = s is None
+    s = s or socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(1.0)
     t0 = time.time()
     try:
@@ -115,7 +153,8 @@ def udp_echo(port, timeout, payload=b"netroam-ping"):
                 pass
         return False
     finally:
-        s.close()
+        if own:
+            s.close()
 
 
 def main(argv):
@@ -158,7 +197,7 @@ def main(argv):
     run_id = f"{caller}-netroam" if caller else "netroam"
     env = dict(os.environ)
     env.update({
-        "LEANDROS_RUN_ID": run_id, "LEANDROS_DISK_IMAGE": img, "LEANDROS_ROOT_IMAGE": root, "LEANDROS_NET": "user",
+        "LEANDROS_RUN_ID": run_id, "LEANDROS_DISK_IMAGE": img, "LEANDROS_ROOT_IMAGE": root, "LEANDROS_NET": "user", "LEANDROS_NIC_DUMP": tmp,
         "LEANDROS_NIC2": "wifisim", "LEANDROS_NIC2_SSH_PORT": str(p1), "LEANDROS_NIC2_HOSTFWD": f"udp:127.0.0.1:{u1}-:7777",
         "LEANDROS_NIC3": "wifisim", "LEANDROS_NIC3_SSH_PORT": str(p2), "LEANDROS_NIC3_HOSTFWD": f"udp:127.0.0.1:{u2}-:7777",
     })
@@ -231,9 +270,50 @@ def main(argv):
         rc, out = sh(f"netctl connect --uuid {uuids[ssid]}", 60)
         return wait_addr(prefix, secs) if prefix else (rc, out)
 
+    first = {}      # UDP port of a path -> its first client, kept open
+    n_new = [0]     # further clients so far, for a payload of their own
+
+    def udp_check(uport, tag):
+        """A UDP echo over the path. QEMU's user network on macOS forwards only the first client of a
+        UDP port: when nothing of a further client has reached the guest's card, the first one decides."""
+        if uport not in first:
+            first[uport] = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            return udp_echo(uport, 10 * scale, s=first[uport])
+        n_new[0] += 1
+        payload = b"netroam-new-%d." % n_new[0]
+        if udp_echo(uport, 10 * scale, payload=payload):
+            return True
+        dump = os.path.join(tmp, "net1.pcap" if uport == u1 else "net2.pcap")
+        try:
+            with open(dump, "rb") as f:
+                arrived = payload in f.read()
+        except OSError:
+            arrived = True
+        old = udp_echo(uport, 10 * scale, payload=b"netroam-first", s=first[uport])
+        if old and not arrived:
+            print(f"netroamtest: {tag}: the host forwarded nothing of a further UDP client; the path's first client gets its echo", flush=True)
+            return True
+        print(f"netroamtest: {tag}: no UDP echo for a further client, whose datagrams {'reached' if arrived else 'did not reach'} "
+              f"the guest's card; the path's first client gets {'one' if old else 'none'}", flush=True)
+        for ln in last_frames(dump):
+            print(f"netroamtest:   {ln}", flush=True)
+        _, out = sh("tail -n 5 /tmp/udpecho.log; cat /proc/net/udp", 30)
+        print("netroamtest:   server: " + out.strip().replace("\n", "\nnetroamtest:   "), flush=True)
+        return False
+
+    def iw_shows(ssid):
+        """What is wrong with what `iw` says while wifi0 is on `ssid`, '' if nothing."""
+        rc, out = sh("iw dev", 30)
+        if rc != 0 or "Interface wifi0" not in out:
+            return f"iw dev: rc {rc} {out.strip()[-200:]!r}"
+        rc, out = sh("iw dev wifi0 link", 30)
+        if rc != 0 or "Connected to" not in out or not re.search(rf"SSID: {ssid}\s", out + "\n"):
+            return f"{ssid}: iw link: rc {rc} {out.strip()[-200:]!r}"
+        return ""
+
     def listen_ok(port, uport, tag):
         b = banner(port, 10 * scale)
-        u = udp_echo(uport, 10 * scale) if udp else None
+        u = udp_check(uport, tag) if udp else None
         ok = b.startswith("SSH-") and (u is None or u)
         return ok, f"{tag}: banner '{b}'" + ("" if u is None else f", udp echo {'ok' if u else 'NONE'}")
 
@@ -270,10 +350,16 @@ def main(argv):
         if only in (None, "tcp"):
             ok, d = listen_ok(p1, u1, "NetA")
             verdict("a_listen", ok, d)
+            if udp:
+                got = [udp_check(u1, f"client {n + 2}") for n in range(3)]
+                verdict("udp_again", all(got), f"{sum(got)} of 3 checks with a further client passed")
+            iw_bad = iw_shows("NetA")
             sh("netctl save NetB netb-pass-123", 60)
             b = connect("NetB", "10.0.4.", 60)
             ok, d = listen_ok(p2, u2, f"NetB {b}")
             verdict("b_listen", b is not None and ok, d)
+            iw_bad = iw_bad or iw_shows("NetB")
+            verdict("iw", not iw_bad, iw_bad or "wifi0 on NetA, then on NetB")
             a = connect("NetA", "10.0.3.", 60)
             ok, d = listen_ok(p1, u1, f"NetA {a}")
             verdict("a2_listen", a is not None and ok, d)

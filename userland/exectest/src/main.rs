@@ -206,7 +206,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !test_tmpfs_image() { failures += 1; }
     if !test_fifo_eacces() { failures += 1; }
     if !test_setuid_unexec_eacces() { failures += 1; }
-    for (i, p) in [b"/tmp/.exectest-suidtmp\0".as_slice(), b"/home/.exectest-suidhome\0".as_slice()].iter().enumerate() {
+    for (i, p) in [b"/.exectest-suidroot\0".as_slice(), b"/home/.exectest-suidhome\0".as_slice()].iter().enumerate() {
         if !test_setuid_runs(p, b"setuid_euid0\0", i as i32 + 1, false, 0o4755) { failures += 1; }
         // Execute-only set-id (04711, caller cannot read it): still runs as the owner, as on Linux.
         if !test_setuid_runs(p, b"setuid_execonly_euid0\0", i as i32 + 1, false, 0o4711) { failures += 1; }
@@ -215,6 +215,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         if !test_acl_exec(p, b"acl_rx_runs\0", i as i32, 5, true) { failures += 1; }
         if !test_acl_exec(p, b"acl_r_eacces\0", i as i32, 4, false) { failures += 1; }
     }
+    failures += test_setuid_mounts(false) + test_setuid_mounts(true);
     failures += privexec::run_all();
     failures += interp::run_all(None);
     if !test_setuid_runs(b"/mnt/ovlm/suid\0", b"setuid_overlay_euid0\0", 0, true, 0o4755) { failures += 1; }
@@ -526,6 +527,72 @@ unsafe fn test_acl_exec(path: &[u8], name: &[u8], _n: i32, perm: u16, ok: bool) 
     let code = wexitstatus(st);
     if ok { if code != 0 { return fail_at(name, 7); } } else if code != EACCES { return fail_at(name, 8); }
     report(name, true)
+}
+
+/// A set-user-ID program on a tmpfs, or on an overlay whose layer is on a tmpfs, runs as its owner unless the mount is nosuid; a
+/// remount changes that both ways, and a new mount namespace has it as it is.
+unsafe fn test_setuid_mounts(overlay: bool) -> i32 {
+    const NOSUID: u64 = 2;
+    const REMOUNT: u64 = 32;
+    const BIND: u64 = 4096;
+    let (dir, prog) = (b"/mnt/.exectest-tmpfs\0".as_slice(), b"/mnt/.exectest-tmpfs/suid\0".as_slice());
+    let (layer, lprog) = (b"/tmp/.exectest-lay\0".as_slice(), b"/tmp/.exectest-lay/suid\0".as_slice());
+    // Exit code of `prog --euid0` started by user 1000: 0 as root, 1 not. `ns`: in a new mount namespace.
+    let run = |ns: bool| {
+        let child = fork();
+        if child == 0 {
+            if ns && !privexec::new_mount_ns() { _exit(249); }
+            if setgid(1000) != 0 || setuid(1000) != 0 { _exit(250); }
+            let argv: [*const u8; 3] = [prog.as_ptr(), b"--euid0\0".as_ptr(), core::ptr::null()];
+            execve(prog.as_ptr(), argv.as_ptr(), ENVP.as_ptr());
+            _exit(251);
+        }
+        let mut st: c_int = 0;
+        if child < 0 || waitpid(child, &mut st, 0) != child || !wifexited(st) { -1 } else { wexitstatus(st) }
+    };
+    let on = |flags: u64| {
+        let (ty, data): (&[u8], *const u8) = if !overlay { (b"tmpfs\0", core::ptr::null()) }
+            else { (b"overlay\0", if flags & REMOUNT != 0 { core::ptr::null() } else { b"lowerdir=/tmp/.exectest-lay\0".as_ptr() }) };
+        // An overlay without an upper layer is read-only: a remount must ask for that too (EROFS).
+        let ro = if overlay && flags & REMOUNT != 0 && flags & BIND == 0 { 1 } else { 0 };
+        mount(ty.as_ptr(), dir.as_ptr(), ty.as_ptr(), flags | ro, data) == 0
+    };
+    let mut failures = 0;
+    mkdir(dir.as_ptr(), 0o755);
+    if overlay {
+        mkdir(layer.as_ptr(), 0o755);
+        if !privexec::stage_copy(lprog, 0o4755, false) { fail_at(b"setuid_overlay\0", 2); return 1; }
+    }
+    type Step = (&'static [u8], &'static [u8], u64, i32);
+    let steps: [Step; 8] = [
+        (b"setuid_tmpfs\0", b"setuid_overlay\0", 0, 0),
+        (b"setuid_tmpfs_bind_remount_nosuid\0", b"setuid_overlay_bind_remount_nosuid\0", REMOUNT | BIND | NOSUID, 1),
+        (b"setuid_tmpfs_bind_remount_suid\0", b"setuid_overlay_bind_remount_suid\0", REMOUNT | BIND, 0),
+        (b"", b"", 0, 0),
+        (b"setuid_tmpfs_nosuid\0", b"setuid_overlay_nosuid\0", NOSUID, 1),
+        (b"setuid_tmpfs_nosuid_remounted\0", b"setuid_overlay_nosuid_remounted\0", REMOUNT | NOSUID, 1),
+        (b"setuid_tmpfs_remount_suid\0", b"setuid_overlay_remount_suid\0", REMOUNT, 0),
+        (b"setuid_tmpfs_remount_nosuid\0", b"setuid_overlay_remount_nosuid\0", REMOUNT | NOSUID, 1),
+    ];
+    let mut mounted = false;
+    for (tname, oname, flags, want) in steps {
+        let name = if overlay { oname } else { tname };
+        if name.is_empty() { if mounted { umount(dir.as_ptr()); mounted = false; } continue; }
+        if flags & REMOUNT != 0 && !mounted { continue; } // said already
+        if !on(flags) { fail_at(name, 1); failures += 1; continue; }
+        // The directory of a new tmpfs is 1777: user 1000 reaches the program.
+        if flags & REMOUNT == 0 {
+            mounted = true;
+            if !overlay && !privexec::stage_copy(prog, 0o4755, false) { fail_at(name, 2); failures += 1; continue; }
+        }
+        if run(false) != want { fail_at(name, 3); failures += 1; }
+        else if run(true) != want { fail_at(name, 4); failures += 1; }
+        else { report(name, true); }
+    }
+    if mounted { umount(dir.as_ptr()); }
+    rmdir(dir.as_ptr());
+    if overlay { rmdir_layer(layer, lprog); }
+    failures
 }
 
 /// A 04755 root copy of this binary at `path` (or, for `overlay`, in a lower layer mounted at /mnt/ovlm), run by

@@ -1,1 +1,1 @@
-# NTP client/server (lane netsvc)
+# NTP client/server: off in every image; remove this file to have it started at boot

@@ -733,6 +733,7 @@ pub fn bind(ns: NsId, src: &[u8], dst: &[u8], rec: bool) -> Result<u32, i32> {
         add[0].mp = mp;
         for m in add.iter() { sb_get(m.sb); }
         t.append(&mut add);
+        set_always_nosuid(t);
         return Ok(t[t.len() - n].id);
     }
 }
@@ -886,6 +887,34 @@ pub fn open_tree_clone(ns: NsId, src: &[u8], rec: bool, anon: NsId, anon_owner: 
     Ok(())
 }
 
+/// Is the tmpfs mount `t[i]` one that is always nosuid: by its mount point ([`crate::tmpfs_always_nosuid`]), or as (part of) a
+/// built-in root?
+fn stays_nosuid(t: &[Mnt], i: usize) -> bool {
+    t[i].fstype == "tmpfs" && (crate::in_tmpfs_root(&t[i].root) || short_mountpoint(t, i, &mut [0; 272]).is_some_and(crate::tmpfs_always_nosuid))
+}
+/// [`ns_mountpoint`] without memory of its own, for use under the lock of the mount table, where an allocation cannot wait for memory.
+/// None when it does not fit in `buf`. (Room for `/run/user/` and a name of 255 bytes.)
+fn short_mountpoint<'a>(t: &[Mnt], mut i: usize, buf: &'a mut [u8]) -> Option<&'a [u8]> {
+    let mut at = buf.len();
+    for _ in 0..256 {
+        let m = &t[i];
+        if m.parent == 0 { break; }
+        if &*m.mp != b"/" {
+            at = at.checked_sub(m.mp.len())?;
+            buf[at..at + m.mp.len()].copy_from_slice(&m.mp);
+        }
+        match t.iter().position(|x| x.id == m.parent) { Some(p) => i = p, None => break }
+    }
+    if at == buf.len() { at -= 1; buf[at] = b'/'; }
+    Some(&buf[at..])
+}
+/// After mounts of `t` were made or moved: those that are always nosuid are.
+fn set_always_nosuid(t: &mut [Mnt]) {
+    for i in 0..t.len() { if t[i].flags & MNT_NOSUID == 0 && stays_nosuid(t, i) { t[i].flags |= MNT_NOSUID; } }
+}
+/// `clr` without the flag that mount `t[i]` always has.
+fn may_clear(t: &[Mnt], i: usize, clr: u8) -> u8 { if clr & MNT_NOSUID != 0 && stays_nosuid(t, i) { clr & !MNT_NOSUID } else { clr } }
+
 /// move_mount() of a detached tree: graft it at `dst` in `ns`. The detached
 /// tree is consumed (a second attach is EINVAL).
 pub fn move_attach(ns: NsId, anon: NsId, dst: &[u8]) -> Result<(), i32> {
@@ -906,6 +935,7 @@ pub fn move_attach(ns: NsId, anon: NsId, dst: &[u8]) -> Result<(), i32> {
         mnts[ri].mp = mp;
         top = mnts[ri].id;
         t.append(&mut mnts);
+        set_always_nosuid(t);
         Ok(())
     })();
     if res.is_ok() {
@@ -935,6 +965,7 @@ pub fn move_mnt(ns: NsId, src: &[u8], dst: &[u8]) -> Result<(), i32> {
     let (pid, mp) = attach_point(t, dst)?;
     t[si].parent = pid;
     t[si].mp = mp;
+    set_always_nosuid(t);
     Ok(())
 }
 
@@ -949,8 +980,8 @@ pub fn setattr(ns: NsId, path: &[u8], set: u8, clr: u8, prop: usize, rec: bool) 
         if off != path.len() && !(path == b"/" && off == 0) { return Err(-22); }
         let mut idx: Vec<usize> = alloc::vec![i];
         if rec { idx.extend(descendants(t, t[i].id)); }
-        if idx.iter().any(|&k| !t[k].may_get((t[k].flags & !clr) | set)) { return Err(-1); }
-        for &k in idx.iter() { t[k].flags = (t[k].flags & !clr) | set; }
+        if idx.iter().any(|&k| !t[k].may_get((t[k].flags & !may_clear(t, k, clr)) | set)) { return Err(-1); }
+        for &k in idx.iter() { t[k].flags = (t[k].flags & !may_clear(t, k, clr)) | set; }
     }
     if prop != 0 {
         let r = set_propagation(ns, path, prop | if rec { MS_REC } else { 0 });
@@ -991,8 +1022,8 @@ pub fn setattr_id(ns: NsId, id: u32, set: u8, clr: u8, prop: usize, rec: bool) -
         let i = t.iter().position(|m| m.id == id).ok_or(-22)?;
         let mut idx: Vec<usize> = alloc::vec![i];
         if rec { idx.extend(descendants(t, id)); }
-        if idx.iter().any(|&k| !t[k].may_get((t[k].flags & !clr) | set)) { return Err(-1); }
-        for &k in idx.iter() { t[k].flags = (t[k].flags & !clr) | set; }
+        if idx.iter().any(|&k| !t[k].may_get((t[k].flags & !may_clear(t, k, clr)) | set)) { return Err(-1); }
+        for &k in idx.iter() { t[k].flags = (t[k].flags & !may_clear(t, k, clr)) | set; }
         ns_mountpoint(t, i)
     };
     if prop != 0 {
@@ -1061,6 +1092,7 @@ pub fn add_mount(ns: NsId, dst: &[u8], root: &[u8], sb: SbId, fstype: &'static s
     let id = m.id;
     sb_get(sb);
     t.push(m);
+    set_always_nosuid(t);
     Ok(id)
 }
 
@@ -1224,6 +1256,7 @@ pub fn pivot_root(ns: NsId, new_path: &[u8], put_old: &[u8]) -> Result<PivotMap,
     t[ni].parent = 0;
     t[ni].mp = b"/".to_vec().into_boxed_slice();
     if t[ri].locked & LOCK_MNT != 0 { t[ri].locked &= !LOCK_MNT; t[ni].locked |= LOCK_MNT; }
+    set_always_nosuid(t);
     Ok(PivotMap { new_root, old_at })
 }
 
@@ -2761,7 +2794,7 @@ pub fn shown_below(path: &[u8], id: u32) -> Option<Vec<u8>> {
 }
 
 /// Does namespace path `path` lie under some alias mount point, or a self bind made nosuid? Every alias
-/// mount is nosuid: they put the kernel's own trees (/proc, /dev, /sys) and
+/// mount but a tmpfs or overlay instance or a further mount of an f2fs volume is nosuid: they put the kernel's own trees (/proc, /dev, /sys) and
 /// bind-mounted host directories (/tmp, /home) into chroot jails, and no
 /// set-ID program should gain privileges from a path that only exists to
 /// make a jail work. /proc/mounts lists them `nosuid`.
@@ -2797,9 +2830,24 @@ pub fn honours_suid(id: u32) -> bool {
     SELF_BINDS.lock().iter().find(|m| m.2 == id).map_or(false, |m| m.1 & super::MNT_NOSUID == 0)
 }
 
+/// Has the mount `id` a nosuid of its own? A tmpfs or overlay instance and a further mount of an f2fs volume; every other alias is nosuid.
+pub fn has_suid_flag(id: u32) -> bool {
+    ALIASES.lock().iter().any(|a| a.gen == id && match a.fstype {
+        "f2fs" => true,
+        "tmpfs" => tmpfs_inst_of(&a.source).is_some(),
+        "overlay" => overlay_inst_of(&a.source).is_some(),
+        _ => false,
+    })
+}
+
 /// Is `id` a further mount of an f2fs volume or an overlay with a root of its own, and do set-ID bits count on it?
 pub fn suid_volume(id: u32) -> bool {
     ALIASES.lock().iter().any(|a| a.gen == id && matches!(a.fstype, "f2fs" | "overlay") && a.suid && a.flags & super::MNT_NOSUID == 0)
+}
+
+/// Is the mount `id` a tmpfs that is always nosuid ([`crate::tmpfs_always_nosuid`])?
+pub fn always_nosuid(id: u32) -> bool {
+    ALIASES.lock().iter().any(|a| a.gen == id && a.fstype == "tmpfs" && crate::tmpfs_always_nosuid(&a.mountpoint))
 }
 
 /// The mount point of the alias whose mount point is exactly `path`.

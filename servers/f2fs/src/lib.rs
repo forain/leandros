@@ -11,16 +11,18 @@
 #![no_std]
 
 extern crate alloc;
-extern crate mm;
 
 use core::sync::atomic;
 use alloc::boxed::Box;
+mod kenv;
+use kenv::{drivers, ipc, mm, sched, vfs_server, virtio_blk};
 use ipc::{Message, port};
 use spin::Mutex;
-use drivers::blkdev as virtio_blk;
 
 mod cpflags;
 mod evictflag;
+mod jhomes;
+mod diozc;
 mod vol;
 mod vermap;
 mod lxchain;
@@ -702,6 +704,8 @@ struct BlockCache {
     unsealed: USet,
     /// Blocks written in place that the next roll-forward record must not outrun.
     evicted: evictflag::EvictFlag,
+    /// What a checkpoint journal holds an image of.
+    jh: jhomes::JHomes,
     /// The emergency seal for the last record (see `durable::ESeal`); `f2fs.eseal=0` turns it off.
     eseal: durable::ESeal,
     eseal_on: bool,
@@ -874,6 +878,9 @@ impl BlockCache {
             npinned: 0,
             unsealed: USet::new(unsealed),
             evicted: evictflag::EvictFlag::new(),
+            // (`f2fs.diozc=1` needs the lists)
+            jh: jhomes::JHomes::new(drivers::nvidia_probe::cmdline_opt("f2fs.jguard").map_or(true, |v| v != 0)
+                                    || drivers::nvidia_probe::cmdline_opt("f2fs.diozc").is_some_and(|v| v != 0)),
             eseal: durable::ESeal::new(eseal),
             eseal_on: drivers::nvidia_probe::cmdline_opt("f2fs.eseal").map_or(true, |v| v != 0),
             spare: None,
@@ -966,6 +973,20 @@ impl BlockCache {
 
     /// Install generation of `blk` (see `gens`).
     fn blk_gen(&self, blk: u64) -> u32 { self.gens[Self::gen_idx(blk)] }
+
+    /// What was read of `blk` before now may not enter the cache.
+    fn bump_gen(&mut self, blk: u64) { let g = Self::gen_idx(blk); self.gens[g] = self.gens[g].wrapping_add(1); }
+
+    /// Drop the cached copy of `blk` if it is clean.
+    fn forget_clean(&mut self, blk: u64) {
+        let Some(i) = self.find(blk) else { return };
+        if self.pinned(i) { return; }
+        self.hash_remove(i);
+        self.meta[i].blk_no = NULL_BLK;
+        self.meta[i].uep = 0;
+        self.lru_unlink(i);
+        self.lru_push_back(i);
+    }
 
     /// A request starts in no-I/O mode.
     fn probe_start(&mut self) {
@@ -1446,6 +1467,7 @@ impl BlockCache {
         }
         // A later roll-forward record must not outrun this write.
         self.evicted.note();
+        self.jh.written(blk);
         self.set_flags(i, false, false);
         self.hash_remove(i);
         self.meta[i].blk_no = NULL_BLK;
@@ -2081,6 +2103,9 @@ struct MountState {
     dio_ino:      Option<u32>,
     /// The wait for them was given up: `dio_quiesce` answers false.
     dio_refused:  bool,
+    /// Direct writes without a copy that are under way (`diozc`), and: no new ones, a remount to read-only waits for them.
+    dio_running:  diozc::Running,
+    dio_nowr:     bool,
     /// Atomic checkpoints, roll-forward fsync, node-id reuse (lane f2fsync).
     dur:          durable::Durable,
     /// The magazine slot the current run's open took (applied only when the run is kept: `mag_post`).
@@ -3451,22 +3476,16 @@ fn fd_atime(port: u32, slot: usize, ino: u32) {
     pc_atime(port, ino);
 }
 
-/// End of a write of `done` bytes at `pos` from `src` (final round, lock
-/// held): the cached pages of the range get the new bytes, the gap a write
-/// past EOF leaves in the old last page is zeroed, the size follows.
-fn pc_write_through(port: u32, ino: u32, pos: u64, src: *const u8, done: usize,
-                    old_size: u64, new_size: u64) {
+/// End of a write of `done` bytes at `pos` (final round, lock held): the
+/// cached pages of the range get the new bytes from `copy` (as
+/// `pagecache::wt_update`), the gap a write past EOF leaves in the old last
+/// page is zeroed, the size follows.
+fn pc_write_through(port: u32, ino: u32, pos: u64, done: usize, old_size: u64, new_size: u64,
+                    copy: impl FnMut(usize, *mut u8, usize)) {
     if done == 0 { return; }
     let key = page_cache_key(port, ino);
     if pos > old_size { mm::pagecache::extend(key, old_size, pos); }
-    mm::pagecache::wt_update(key, pos, done, |at, d, n| {
-        let s = unsafe { src.add(at) };
-        // A write-back of this very frame (`pc_writeback_page`): nothing to copy.
-        if s as usize == d as usize { return; }
-        // The filesystem copied the same bytes from `src` a moment ago; a
-        // fault now leaves the page as it was (the caller gets its count).
-        let _ = unsafe { sched::uaccess::copy_raw(d, s, n) };
-    });
+    mm::pagecache::wt_update(key, pos, done, copy);
     if new_size != old_size { mm::pagecache::note_size(key, new_size); }
 }
 
@@ -3940,6 +3959,9 @@ fn dio_write(port: u32, slot: usize, buf: u64, total: usize, at: WritePos, calle
         if ino != 0 && !dio_sync_cache(port, ino) { return (-5, pos); }
     }
     vfs_server::F2FS_DIO_WRITES.fetch_add(1, atomic::Ordering::Relaxed);
+    if let (true, WritePos::At(p), Some(s)) = (diozc::on(), at, slot_fast(port, slot)) {
+        return diozc::write(port, slot, s.ino.load(atomic::Ordering::Acquire), buf, total, p, caller_pid);
+    }
     write_at(port, slot, buf, total, at, caller_pid)
 }
 
@@ -5277,7 +5299,7 @@ fn flush_checkpoint(ms: &mut MountState) -> bool {
     // the periodic tick): the volume is already committed, and on the PC's
     // stick the checkpoint block alone is a ~0.5 s write (lane fsio).
     if ms.dirty_writes == 0 && cp_pos(ms) == ms.last_cp_pos
-        && ms.cache.ndirty == 0 && !ms.cache.evicted.due() { return true; }
+        && ms.cache.ndirty == 0 && !durable::owes_cp(ms) { return true; }
     let ok = write_checkpoint(ms, false);
     if ok { CP_COUNT.fetch_add(1, atomic::Ordering::Relaxed); }
     ok
@@ -5861,7 +5883,7 @@ fn checkpoint_mutex_held(s: &CpSeq, port: u32, need: Option<u64>, why: CpWhy, ou
         if ms.read_only { return if io_err(ms.dev) { Err(()) } else { Ok(()) }; }
         if io_err(ms.dev) { return Err(()); }
         let seq = cp_seq_begin(port);
-        if ms.dirty_writes == 0 && cp_pos(ms) == ms.last_cp_pos && ms.cache.ndirty == 0 && !ms.cache.evicted.due() {
+        if ms.dirty_writes == 0 && cp_pos(ms) == ms.last_cp_pos && ms.cache.ndirty == 0 && !durable::owes_cp(ms) {
             // Nothing new since the last checkpoint: committed already.
             cp_seq_done(port, seq);
             return Ok(());
@@ -7463,6 +7485,10 @@ fn write_file_data(ms: &mut MountState, ino: u32, pos: u64, src: *const u8, coun
     };
     let old_size = inode_size(&iblk_copy);
 
+    // Where each block of a `WRITE_CHUNK` is, for the cached pages below. Filled as far as `done` gets.
+    let mut at = [const { core::mem::MaybeUninit::<u32>::uninit() }; WRITE_CHUNK / BLOCK_SIZE + 1];
+    let first = pos / BLOCK_SIZE as u64;
+    let count = count.min(WRITE_CHUNK);
     let mut done = 0usize;
     let mut err = 0;
     while done < count {
@@ -7473,6 +7499,8 @@ fn write_file_data(ms: &mut MountState, ino: u32, pos: u64, src: *const u8, coun
 
         let phys = inode_logical_to_phys_for_write(ms, &mut iblk_copy, ino, iblkaddr, blk_idx);
         if phys == 0 { err = if blk_idx >= max_file_blocks(&iblk_copy) { -27 } else { -28 }; break; } // EFBIG, ENOSPC
+
+        at[(blk_idx - first) as usize].write(phys);
 
         // File data, tagged with its inode (lane f2fsync): written in place
         // by a checkpoint (not journaled), and by this file's fsync.
@@ -7515,9 +7543,25 @@ fn write_file_data(ms: &mut MountState, ino: u32, pos: u64, src: *const u8, coun
 
     maybe_flush(ms);
     // The kernel page cache gets the same bytes, from the round that
-    // completes (still under the lock, so writes reach it in order).
+    // completes (still under the lock, so writes reach it in order). They
+    // come from the blocks, not from `src` again: that can be a mapping of
+    // these very pages, or change, or be gone by now, and then the pages
+    // would differ from the file until they leave the cache.
     if !ms.cache.poisoned() {
-        pc_write_through(ms.port, ino, pos, src, done, old_size, new_size);
+        pc_write_through(ms.port, ino, pos, done, old_size, new_size, |off, d, n| {
+            let s = unsafe { src.add(off) };
+            // A write-back of this very frame (`pc_writeback_page`): nothing to copy.
+            if s as usize == d as usize { return; }
+            let p = pos + off as u64;
+            // SAFETY: `off < done`, so the loop has been at this block.
+            let blk = unsafe { at[(p / BLOCK_SIZE as u64 - first) as usize].assume_init() };
+            match ms.cache.load(ms.dev, blk as u64) {
+                // SAFETY: the bytes are of one page, so of one block; `d` is a pinned frame.
+                Some(i) => unsafe { core::ptr::copy_nonoverlapping(ms.cache.data(i)[(p % BLOCK_SIZE as u64) as usize..][..n].as_ptr(), d, n) },
+                // Evicted (the backstop) and unreadable now.
+                None => { let _ = unsafe { sched::uaccess::copy_raw(d, s, n) }; }
+            }
+        });
     }
     (done, err)
 }
@@ -8716,12 +8760,11 @@ fn handle_fallocate(ms: &mut MountState, file_id: u64, mode: u64, offset: u64, l
         if last_full > first_full {
             mm::pagecache::invalidate_range(key, first_full, last_full - 1);
         }
-        let zeros = [0u8; BLOCK_SIZE];
         for &(a, b) in edges.iter() {
             let b = b.min(old_size);
             if b <= a { continue; }
             // The cached bytes of the edge pages (`wt_update` skips pages not cached).
-            pc_write_through(ms.port, ino, a, zeros.as_ptr(), (b - a) as usize, old_size, old_size);
+            pc_write_through(ms.port, ino, a, (b - a) as usize, old_size, old_size, |_, d, n| unsafe { d.write_bytes(0, n) });
         }
         if new_size != old_size {
             mm::pagecache::extend(key, old_size, new_size);
@@ -9564,6 +9607,13 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     }
     // A block was lost, or writing would drop something: this mount is read-only and stays so.
     let mut lost = salvage;
+    diozc::read_knob();
+    if diozc::late(dev_idx) {
+        dbg_str("[F2FS] "); dbg_str(virtio_blk::dev_path(dev_idx));
+        dbg_str(": a write that timed out may still reach the disk: read-only until the controller was reset and the volume is mounted again\n");
+        read_only = true;
+        lost = true;
+    }
     let dev_blocks = virtio_blk::raw_geometry(dev_idx).map_or(0, |g| g.1 / BLOCK_SIZE as u64);
     let sb = loop {
         let sb = SbInfo::parse(&block0)?;
@@ -10022,6 +10072,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).space_short).write(false);
         core::ptr::addr_of_mut!((*p).dio_ino).write(None);
         core::ptr::addr_of_mut!((*p).dio_refused).write(false);
+        core::ptr::addr_of_mut!((*p).dio_running).write(diozc::Running::default());
+        core::ptr::addr_of_mut!((*p).dio_nowr).write(false);
         core::ptr::addr_of_mut!((*p).dur).write(durable::Durable::new(cp.ver, cp.active_pack));
         core::ptr::addr_of_mut!((*p).open_files).write(alloc::vec::Vec::new());
         core::ptr::addr_of_mut!((*p).cache).write(BlockCache::new(cache, &CP_SEQ[place.idx]));
@@ -10036,6 +10088,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         (*p).dur.lx = lx_state;
         uninit.assume_init()
     };
+    state.cache.jh.mounted(&jhomes, sb.main_blkaddr);
     durable::crash_arm(dev_idx, mount_point);
     // Nobody else knows the state yet, so all this runs without the lock: it takes as long as the volume has nodes.
     {
@@ -10419,13 +10472,13 @@ pub fn unmount_ex(mount_point: &str, port: u32) -> Option<isize> {
                     if m.mounting || shown_elsewhere(m.dev) { return Some(-16); }
                     m.unmounting = true;
                     if _ends.is_none() { _ends = Some(fscore::detach::Finalizing::new(Some(m.dev))); }
-                    Some((m.port, m.trim_lock.clone()))
+                    Some((m.port, m.trim_lock.clone(), m.dio_running.clone()))
                 }
                 None => None,
             }
         };
         // Wait for the FITRIM batch on its way; `unmounting` ends that FITRIM and lets no other start.
-        let early_port = early_port.map(|(port, trim)| { drop(trim.lock()); port });
+        let early_port = early_port.map(|(port, trim, dio)| { drop(trim.lock()); diozc::drain(&dio); port });
         let early_sv = early_port.and_then(fsimpl::unregister_early);
         let g = lock_vol(port).filter(|m| m.mount_prefix == mount_point);
         if g.as_ref().map(|m| m.port) == early_port { break (g, early_sv); }
@@ -10548,7 +10601,10 @@ pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> 
     let Some(_one) = RO_SWITCH.lock_killable() else { fsimpl::log_lost("remount read-only", &lost); return -4 };
     let _stay = sched::ksync::must_finish();
     if ro && !done() { fsimpl::stop_stores(port); }
+    // The last checkpoint has to come after the end of every direct write: that one needs the lock.
+    if ro { if let Some(dio) = lock_vol(port).map(|mut m| { m.dio_nowr = true; m.dio_running.clone() }) { diozc::drain(&dio); } }
     let r = remount_locked(port, ro, &busy, counted, forced.then_some(&mut lost));
+    if ro { if let Some(mut m) = lock_vol(port) { m.dio_nowr = false; } }
     if forced { fsimpl::log_lost("remount read-only", &lost); }
     // Refused or failed: `Serve` follows what the volume is now.
     if r != 0 {

@@ -48,6 +48,9 @@ const ZGEN: u64 = 1 << 40;
 #[cfg(target_arch = "aarch64")] const SYS_FALLOCATE: usize = 47;
 #[cfg(target_arch = "x86_64")]  const SYS_FALLOCATE: usize = 285;
 
+#[cfg(target_arch = "aarch64")] const SYS_SYNC: usize = 81;
+#[cfg(target_arch = "x86_64")]  const SYS_SYNC: usize = 162;
+
 #[cfg(target_arch = "aarch64")] const SYS_RENAMEAT2: usize = 276;
 #[cfg(target_arch = "x86_64")]  const SYS_RENAMEAT2: usize = 316;
 
@@ -106,6 +109,19 @@ fn marked(buf: &mut [u8], key: u64, gen: u64, off: u64) {
     buf[..8].copy_from_slice(&(MARK | gen).to_le_bytes());
 }
 
+/// `dio_zc_bytes` of /proc/f2fsstat: what direct I/O moved without a copy.
+unsafe fn zc_bytes() -> u64 {
+    let fd = open(b"/proc/f2fsstat\0".as_ptr(), O_RDONLY, 0);
+    if fd < 0 { return 0; }
+    let mut b = [0u8; 4096];
+    let n = read(fd, b.as_mut_ptr(), b.len());
+    close(fd);
+    let b = &b[..n.max(0) as usize];
+    let key = b"dio_zc_bytes";
+    let Some(i) = b.windows(key.len()).position(|w| w == key) else { return 0 };
+    b[i + key.len()..].iter().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).fold(0, |v, &c| v * 10 + (c - b'0') as u64)
+}
+
 unsafe fn write_all(fd: i32, b: &[u8]) -> bool {
     write(fd, b.as_ptr(), b.len()) == b.len() as isize
 }
@@ -135,7 +151,10 @@ unsafe fn loop_write(dev: *const u8, p: *const u8, buf: &[u8], at: u64, sync: u6
 
 /// `looped`: only the rewrites of o<k>, through a loop device on the file, so that nothing but the flush of that device
 /// makes them durable.
-pub unsafe fn crash(dir: &[u8], seed: u64, looped: bool) -> i32 {
+/// `direct`: most rewrites of o<k> are O_DIRECT writes of up to 32 blocks from a page-aligned buffer, and now and then
+/// everything is synced, because only blocks that a checkpoint has can be written without a copy (`f2fs.diozc=1`). `ZC n`
+/// lines say how many bytes went that way so far.
+pub unsafe fn crash(dir: &[u8], seed: u64, looped: bool, direct: bool) -> i32 {
     let mut pb = [0u8; 256];
     let mut pc = [0u8; 256];
     let buf = &mut *core::ptr::addr_of_mut!(CBUF);
@@ -184,6 +203,8 @@ pub unsafe fn crash(dir: &[u8], seed: u64, looped: bool) -> i32 {
         let i = if n > 9 { dev[9] = b'0' + (n / 10) as u8; 10 } else { 9 };
         dev[i] = b'0' + (n % 10) as u8;
     }
+    let dbuf = if direct { mmap(core::ptr::null_mut(), 32 * 4096, 3, 0x22, -1, 0) } else { core::ptr::null_mut() };
+    if dbuf as isize == -1 { return fail(b"CRASH mmap"); }
     out(b"SETUP\n");
     let mut rng = Rng(0x5EED_C0DE_0000_0000 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut gen = 0u64;
@@ -193,7 +214,11 @@ pub unsafe fn crash(dir: &[u8], seed: u64, looped: bool) -> i32 {
     let mut op = 0u64;
     loop {
         op += 1;
-        let r = if looped { 40 } else { rng.below(106) };
+        if direct && op % 16 == 0 {
+            leandros_libc::syscall::syscall3(SYS_SYNC, 0, 0, 0);
+            if op % 64 == 0 { line(b"ZC", &[zc_bytes()]); }
+        }
+        let r = if looped || direct && rng.below(2) == 0 { 40 } else { rng.below(106) };
         if r < 40 {
             // Append.
             let k = rng.below(NA as u64) as usize;
@@ -214,6 +239,25 @@ pub unsafe fn crash(dir: &[u8], seed: u64, looped: bool) -> i32 {
             let b = rng.below(OBLK);
             let n = 1 + rng.below(16.min(OBLK - b));
             gen += 1;
+            if direct && rng.below(4) != 0 {
+                let n = 8 + rng.below(25);
+                let b = rng.below(OBLK - n + 1);
+                line(b"W", &[k as u64, gen, b, n]);
+                let d = core::slice::from_raw_parts_mut(dbuf, n as usize * 4096);
+                for (q, c) in d.chunks_mut(4096).enumerate() { marked(c, okey(k, gen), gen, (b + q as u64) * 4096); }
+                let dsync = rng.below(5) == 0;
+                let fd = open(path(&mut pb, dir, b"o", Some(k as u64)), O_RDWR | crate::odirect::O_DIRECT | if dsync { 0o10000 } else { 0 }, 0);
+                if fd < 0 { return fail(b"CRASH open"); }
+                let at = ((obase(k) + b) * 4096) as off_t;
+                if lseek(fd, at, SEEK_SET) != at || !write_all(fd, d) { return fail(b"WRITE_FAIL"); }
+                if dsync || rng.below(10) < 5 {
+                    if !dsync && !fsync(fd) { out(b"FSYNC_FAIL\n"); return 3; }
+                    line(b"O", &[k as u64, gen, b, n]);
+                }
+                close(fd);
+                if op % 64 == 0 { line(b"TICK", &[op]); }
+                continue;
+            }
             if !looped && rng.below(4) == 0 {
                 // Punch a hole or zero the blocks (KEEP_SIZE: the file stays OBLK blocks long).
                 let mode = if rng.below(2) == 0 { 0x02 | 0x01 } else { 0x10 | 0x01 };

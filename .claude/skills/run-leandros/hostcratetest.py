@@ -34,7 +34,7 @@ CRATES["drivers/usb"] = ["--features", "uvc"]   # its test is in the camera driv
 SLOW = {"lib/ext4-core": [], "lib/xfs-core": [], "lib/xfs-log": []}
 # Not run here, and why.
 NOT_HERE = {
-    "sched": "does not link on the host; sched/wedge-tests runs the tests of wedge.rs",
+    "sched": "does not link on the host; sched/wedge-tests and sched/exepath-tests run the tests of wedge.rs and exepath.rs",
     "servers/xfs": "needs an XFS image; tests/xfs/xfsnames-test.sh makes it and runs the tests",
     "userland/login": "built without std; userland/session-tests runs the tests of acct.rs",
     "userland/init": "built without std; userland/init/rootspec-tests runs the tests of rootspec.rs",
