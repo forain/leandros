@@ -1,0 +1,12 @@
+[package]
+name = "syscalltest"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "syscalltest"
+path = "src/main.rs"
+
+[dependencies]
+# std + static musl in the guest; the same program runs on a Linux host.
+libc = "0.2"

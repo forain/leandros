@@ -275,11 +275,11 @@ The rest of `userland/` is test crates, each named for what it guards and run in
 architectures: `vfstest`, `f2fstest`, `permtest`, `privtest`, `memtest`, `uptrtest`, `forktest`,
 `exectest`, `waittest`, `jobtest`, `killmt`, `spawnwedge`, `sigtest`, `sigtest2`, `sigchldtest`,
 `timertest`, `pthreadtest`, `racetest`, `polltest`, `epolltest`, `wakepolltest`, `smpwaketest`,
-`idletest`, `scmtest`, `nettest`, `udptest`, `pstest`, `sudotest`, `ptytest`, `vttest`, `drmsmoke`, `venustest`, `evtest2`,
+`idletest`, `scmtest`, `nettest`, `udptest`, `syscalltest`, `pstest`, `sudotest`, `ptytest`, `vttest`, `drmsmoke`, `venustest`, `evtest2`,
 `evsplit`. The table of what each covers, how to run them, and the rules for trusting a result
 are in [../development/testing.md](../development/testing.md).
 
-`nettest` and `udptest` (Rust) are built both for the guest (static musl) and
+`nettest`, `udptest` and `syscalltest` (Rust) are built both for the guest (static musl) and
 for a Linux host, so the two runs' result lines can be diffed — Linux is the oracle.
 
 ## Limitations & open work
