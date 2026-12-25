@@ -45,6 +45,8 @@ pub struct MemStore {
     /// Fault injection: the writer is killed at the n-th `copy_from` (a panic; 0: never). In a `critical` section a kill waits,
     /// so the calls there do not count.
     pub kill_in_copy_from: core::sync::atomic::AtomicUsize,
+    /// Writes to cached pages copy under the store's lock (`write_from`), as in the kernel's store with `fscore.onecopy=2`.
+    pub locked_writes: core::sync::atomic::AtomicBool,
     /// Fault injection: the next `pin_run` that finds pages is followed by a truncate to this size (`u64::MAX`: none).
     pub truncate_at_pin: core::sync::atomic::AtomicU64,
     /// What `mapped_writable` answers.
@@ -93,7 +95,7 @@ impl MemStore {
         let base = (arena.as_ptr() as usize + PG - 1) & !(PG - 1);
         MemStore { arena, base, inner: Mutex::new(Inner { files: BTreeMap::new(), used: alloc::vec![false; pages],
             refs: BTreeMap::new(), next_token: 1, epoch: 0, shrinks: 0 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
-            fail_copy_from: Default::default(), cheap_pins: Default::default(), absent_dst: Default::default(), absent_src: Default::default(), bad_src: Default::default(), drop_in_copy_from: Default::default(), fail_copy_to: Default::default(), kill_in_copy_to: Default::default(), kill_in_copy_from: Default::default(),
+            fail_copy_from: Default::default(), cheap_pins: Default::default(), absent_dst: Default::default(), absent_src: Default::default(), bad_src: Default::default(), drop_in_copy_from: Default::default(), fail_copy_to: Default::default(), kill_in_copy_to: Default::default(), kill_in_copy_from: Default::default(), locked_writes: Default::default(),
             truncate_at_pin: core::sync::atomic::AtomicU64::new(u64::MAX), late_store: Mutex::new(None), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), room_at: Default::default(), hope_ns: Default::default(), scan_refused: Default::default(), split_dirty: Default::default(), after_fill: Mutex::new(None), after_live: Mutex::new(Vec::new()), stat_fills: Default::default(), stat_sizes: Default::default(), stat_rooms: Default::default(), stat_fill_pages: Default::default() }
     }
     /// `end_fill` (0: pages published) and `end_fill_dirty` (1: pages from the first on published dirty) under one lock.
@@ -343,6 +345,21 @@ impl PageStore for MemStore {
         p.seq = p.seq.wrapping_add(1);
         p.dirty = true;
         true
+    }
+    fn write_pinned(&self) -> bool { !self.locked_writes.load(core::sync::atomic::Ordering::Relaxed) }
+    fn write_from(&self, key: u64, pg: u64, poff: usize, src: *const u8, len: usize) -> Option<Option<usize>> {
+        if self.write_pinned() { return None; }
+        let mut g = self.inner.lock();
+        let epoch = g.epoch;
+        let Some(f) = g.files.get_mut(&key) else { return Some(None) };
+        let clean = !f.pages.values().any(|p| p.dirty);
+        let Some(p) = f.pages.get_mut(&pg).filter(|p| !p.filling) else { return Some(None) };
+        // SAFETY: the frame is the cache's while the lock is held.
+        let n = len - self.copy_from_nofault(unsafe { (p.phys as *mut u8).add(poff) }, src, len).min(len);
+        p.seq = p.seq.wrapping_add(1);
+        p.dirty = true;
+        if clean { f.dirty_epoch = epoch; }
+        Some(Some(n))
     }
     fn take_dirty(&self, lo: u64, hi: u64, mapped: bool, max: usize, out: &mut Vec<WbPage>) {
         let mut g = self.inner.lock();

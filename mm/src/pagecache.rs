@@ -1032,6 +1032,25 @@ pub fn write_copy(key: u64, pgoff: u64, poff: usize, src: &[u8]) -> bool {
     true
 }
 
+/// [`write_copy`] whose bytes `copy` brings: it gets the address in the page, writes at most `len` bytes there and returns how many.
+/// It runs under the cache lock: no page fault may be resolved in it. The page is dirty after it at a count of 0 too, as a few more
+/// bytes than counted may be there. None: the page is not cached (or not up to date).
+pub fn write_with(key: u64, pgoff: u64, poff: usize, len: usize, copy: impl FnOnce(*mut u8) -> usize) -> Option<usize> {
+    if poff + len > PAGE_SIZE { return None; }
+    let mut c = cache_lock();
+    let fe = c.files.get_mut(&key)?;
+    let p = match fe.pages.get_mut(&pgoff) { Some(p) if p.state == ST_UPTODATE && p.phys != 0 => p, _ => return None };
+    let n = copy((crate::phys_to_virt(p.phys) + poff) as *mut u8);
+    p.seq = p.seq.wrapping_add(1);
+    p.flags &= !F_ICLEAN;
+    p.flags |= F_REF;
+    if p.flags & F_DIRTY == 0 {
+        p.flags |= F_DIRTY;
+        fe.note_dirty();
+    }
+    Some(n)
+}
+
 /// Mark the cached page (`key`, `pgoff`) dirty whatever frame it is. False: not cached.
 pub fn dirty_at(key: u64, pgoff: u64) -> bool {
     let mut c = cache_lock();

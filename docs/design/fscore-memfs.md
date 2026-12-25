@@ -287,8 +287,16 @@ Written from reading the hot paths, not measured yet. What a call no longer does
   first: one lock hold less per call, two become one for a 4 KiB read (`filemap::read_ex`). Every policy.
 * **`drop_caches` leaves the names and attributes of a tmpfs in the cache**, as Linux does (it holds every dentry of a tmpfs), so
   `stat_cold` finds them there. A shortage of memory still frees them.
+* **Overwrites of cached pages, with `fscore.onecopy=1` or `=2`** (off by default until it is measured). Built-in file systems
+  copy each part to a 4 KiB buffer and from there to the page, under the page-cache lock (`write_copy`). `1` pins the page and copies
+  once with no lock held, for two lock holds (pin, dirty); modules always do this. Files in memory stay with the buffer.
+  `2` copies once under that lock (`pagecache::write_with`), files in memory too: least work, but the lock of the whole cache is held
+  while the program's memory is read. No fault is resolved in either copy: when a page of the source is absent, the part goes
+  through the buffer.
 * **fsync of an open file** is answered before the credentials are fetched and the mutation dispatch runs (`Serve::handle`).
 
 Measure, both architectures, main against the branch, and `fscore.readpin=2` against the default on the same build:
 `FSROWS="seqread_cached seqread_cold randread_4k_cached write_fsync_4k copy_rw" scripts/perfab/perfab.sh --groups fs` (rows `fs_tmpfs/*`;
-`fs_f2fs/*` must stay within 2 %).
+`fs_f2fs/*` must stay within 2 %). For `fscore.onecopy=`, 0 against 1 against 2 through `PERFAB_L_CMDLINE`:
+`FSROWS="overwrite256 overwrite4k overwrite4k4 overwrite64k copy" scripts/perfab/perfab.sh --groups fs`; `overwrite_4k_t4` shows what
+the longer lock hold of `2` costs.

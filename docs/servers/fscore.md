@@ -78,6 +78,7 @@ A filesystem can be a loadable module (`XFS_FS`, `FAT_FS`, `FUSE_FS`, `OVERLAY_F
 | `xfs.direct=` | `1` | `0` takes xfs open/stat/close through the message path again (default: the VFS calls `Serve` directly, like f2fs and memfs) |
 | `f2fs.mra=` | `8` | metadata read-ahead batch |
 | `fscore.fillg=` | `1` | `0` turns off the per-shard fill guards (generation counters that stop a racing lookup from caching a stale dentry or inode) |
+| `fscore.onecopy=` | `0` | overwriting cached pages: `0` copies to a buffer and then to the page, `1` straight into the pinned page (as modules do; not files in memory), `2` straight into it under the page-cache lock |
 | `fscore.pattr=` | `1` | namespace mutators return the parent's post-operation attributes, which replace the cached ones in place; `0` drops and re-fetches, `2` compares |
 | `vfs.fastopen=` | `1` | typed kernel open and cheaper close; `0` turns it off ([vfastopen](../development/perf/vfastopen.md)) |
 | `vfs.fast=` | `0` | `1` and `2` enable the per-CPU stat and open routing memos and negative-lookup shortcuts |

@@ -193,6 +193,10 @@ pub trait PageStore: Sync {
         self.end_fill(key, token, pg, frames, valid);
         self.dirty_run(key, pg, frames.len(), token)
     }
+    /// Copy the writer's `len` bytes straight into a cached page under the store's lock, with
+    /// [`copy_from_nofault`](Self::copy_from_nofault), and dirty it. Returns the bytes copied: fewer than `len` when a page of the
+    /// source is absent. `Some(None)`: the page is not cached. None: the store does not do this.
+    fn write_from(&self, _key: u64, _pg: u64, _poff: usize, _src: *const u8, _len: usize) -> Option<Option<usize>> { None }
 }
 
 // ── errseq ────────────────────────────────────────────────────────────────────────────────────
@@ -466,6 +470,13 @@ pub fn set_readpin(mode: u8) { READPIN.store(mode, core::sync::atomic::Ordering:
 fn readpin(p: WritePolicy) -> bool {
     match READPIN.load(core::sync::atomic::Ordering::Relaxed) { 0 => false, 2 => p == WritePolicy::Memory, _ => true }
 }
+
+/// How the kernel's own store overwrites a cached page, `fscore.onecopy=`: `0` (default until it is measured) copies to a buffer and
+/// from there to the page, `1` straight into the pinned page (as modules do; not files in memory), `2` straight into it under the
+/// page cache's lock.
+static ONECOPY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+pub fn set_onecopy(mode: u8) { ONECOPY.store(mode, core::sync::atomic::Ordering::Relaxed); }
+pub fn onecopy() -> u8 { ONECOPY.load(core::sync::atomic::Ordering::Relaxed) }
 
 /// Teach the cache the file's size, and return it. A size sampled without a lock that keeps the file from shrinking may
 /// be older than a truncate, and the cache must not grow back past that truncate: the size is read from the filesystem
@@ -828,7 +839,16 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
     let mut landed = 0usize;
     let mut held = 0usize;
     let direct = !mem && st.write_pinned();
+    // The store said that the page for `cur` is not cached: no detour through `bounce` then.
+    let mut absent = false;
     if !direct && len <= PG - at && pos + len as u64 <= old_size {
+        match st.write_from(key, pos / PAGE, at, src, len) {
+            Some(Some(c)) if c == len => return len as isize,
+            Some(None) => absent = true,
+            _ => {}
+        }
+    }
+    if !direct && !absent && len <= PG - at && pos + len as u64 <= old_size {
         let got = len - user_in(fm, bp, src, len);
         if got == len {
             // SAFETY: `len` bytes were written just now.
@@ -860,7 +880,11 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
         let mode = if mem || (poff == 0 && n == PG) || pg * PAGE >= old_size { Mode::Zero } else { Mode::Read };
         // A cached page: bounce the user bytes, then copy + dirty under one lock hold (no pin).
         // Pages wholly past the old end are new: they go straight to the fill.
-        if !direct && have.is_none() && !(poff == 0 && pg * PAGE >= old_size) {
+        let cached = !direct && !absent && have.is_none() && !(poff == 0 && pg * PAGE >= old_size);
+        // A short copy (a page of the source is absent): what landed is the writer's, and the whole part is copied once more.
+        let part = if cached { st.write_from(key, pg, poff, unsafe { src.add((cur - pos) as usize) }, n) } else { None };
+        if part == Some(Some(n)) { cur += n as u64; continue; }
+        if cached && part != Some(None) {
             let got = n - user_in(fm, bp, unsafe { src.add((cur - pos) as usize) }, n);
             if got == n {
                 // SAFETY: `n` bytes were written just now.
@@ -951,7 +975,7 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
             if !ok { continue; } // the page left the cache under us: redo it
             break Ok(c);
         };
-        (have, landed) = (None, 0); // the next page has other bytes
+        (have, landed, absent) = (None, 0, false); // the next page has other bytes
         match copied {
             Ok(c) if c == n => cur += n as u64,
             Ok(c) => { // faulting source: roll the cache's size back to what really landed
