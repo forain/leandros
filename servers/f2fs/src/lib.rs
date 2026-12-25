@@ -4614,8 +4614,15 @@ fn log_alloc_for(ms: &mut MountState, node: bool, want: Want) -> Option<u32> {
 /// f2fslayout) can be mounted by Linux at all; the older one-copy volumes
 /// never take this path.
 fn cp_is_foreign(sb: &SbInfo, b: &[u8; BLOCK_SIZE]) -> bool {
+    // (nothing of ours ever has a large NAT bitmap; it may cover the private area, so that says nothing)
+    if cpflags::cp_large_nat_bitmap(r32(b, CP_CKPT_FLAGS)) { return true; }
     sb.seg_cnt_sit >= 2 && !durable::cp_is_legacy(b)
         && (r64(b, CP_OWN_VER) != r64(b, CP_VER) || cp_sig_foreign(b))
+}
+
+/// A commit block with a large NAT bitmap and, as Linux wants it then, its checksum in front of the bitmaps.
+fn cp_crc_in_front(b: &[u8; BLOCK_SIZE]) -> bool {
+    cpflags::cp_large_nat_bitmap(r32(b, CP_CKPT_FLAGS)) && r32(b, durable::CP_CHKSUM_FIELD) as usize == CP_VER_BITMAP
 }
 
 /// CRC of the fields an external fixer rewrites (see `CP_OWN_SIG`).
@@ -4744,10 +4751,10 @@ enum CpLost {
 /// A pack without the CRC format (an old mkfs, a pre-f2fsync kernel, e.g. a fallback boot entry that mounted this volume
 /// after us) is taken as it is: a newer one must win, or everything that kernel wrote would be dropped.
 /// With a large NAT bitmap Linux keeps the CRC in front of the bitmaps; such a pack is Linux's too, and never merged or
-/// sealed here, as its bitmaps reach to the end of the block.
+/// sealed here, as its bitmaps may reach to the end of the block.
 #[inline(never)]
 fn cp_check(dev: usize, sb: &SbInfo, base: u64, b: &mut [u8; BLOCK_SIZE]) -> Result<bool, CpLost> {
-    let large = cpflags::cp_large_nat_bitmap(r32(b, CP_CKPT_FLAGS)) && r32(b, durable::CP_CHKSUM_FIELD) as usize == CP_VER_BITMAP;
+    let large = cp_crc_in_front(b);
     let big = sb.big_cp() && !large;
     if !big && !large && durable::cp_is_legacy(b) { return Ok(!durable::cp_block_has_journal(b) || durable::cp_block_valid(b)); }
     let crc_ok = |b: &[u8; BLOCK_SIZE]| if large { durable::large_nat_crc(b) == r32(b, CP_VER_BITMAP) }
@@ -4835,6 +4842,42 @@ impl LinuxPack {
     }
 }
 
+/// The SIT and NAT version bitmaps of the Linux checkpoint `cp` at `cp_addr`, where Linux's `__bitmap_ptr` has them:
+/// - SIT, then NAT in the commit block;
+/// - with payload blocks, the NAT's in the commit block and the SIT's in the payload;
+/// - with `CP_LARGE_NAT_BITMAP_FLAG`, NAT, then SIT, behind the checksum in front of them, on into the payload when they are
+///   that long. (Before f2fs-tools 1.13 the checksum was at the block's end; Linux refuses that, its tools read it.)
+///
+/// `Bad`: they do not fit there. `Io`: a payload block cannot be read; with `ro` one of the SIT's counts as zeros and `lost` is set.
+fn linux_bitmaps(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro: bool, lost: &mut bool) -> Result<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>), durable::JErr> {
+    let (sit_sz, nat_sz) = (r32(cp, CP_SIT_BM_SIZE) as usize, r32(cp, CP_NAT_BM_SIZE) as usize);
+    let (large, payload) = (cpflags::cp_large_nat_bitmap(r32(cp, CP_CKPT_FLAGS)), sb.cp_payload as usize);
+    let front = cp_crc_in_front(cp);
+    // Offsets from the start of the commit block; the payload follows it.
+    let first = CP_VER_BITMAP + if front { 4 } else { 0 };
+    let (nat_at, sit_at) = if large { (first, first + nat_sz) } else if payload > 0 { (first, BLOCK_SIZE) } else { (first + sit_sz, first) };
+    // Without a checksum in front, the one at the end of the commit block is in the way.
+    let end = |at: usize| if at >= BLOCK_SIZE || (front && payload > 0) { (1 + payload) * BLOCK_SIZE } else if front { BLOCK_SIZE } else { durable::CP_CRC_OFF };
+    if nat_at + nat_sz > end(nat_at) || sit_at + sit_sz > end(sit_at) { return Err(durable::JErr::Bad); }
+    let need = (nat_at + nat_sz).max(sit_at + sit_sz).div_ceil(BLOCK_SIZE);
+    let (Some(mut all), Some(mut sit), Some(mut nat)) = (zeroed::<u8>(need * BLOCK_SIZE), zeroed::<u8>(sit_sz), zeroed::<u8>(nat_sz)) else {
+        return Err(durable::JErr::NoMem);
+    };
+    all[..BLOCK_SIZE].copy_from_slice(cp);
+    for k in 1..need {
+        let b: &mut [u8; BLOCK_SIZE] = (&mut all[k * BLOCK_SIZE..][..BLOCK_SIZE]).try_into().unwrap();
+        if !mount_read(dev, cp_addr + k as u64, b) {
+            // (without the NAT's nothing tells which addresses are old)
+            if !ro || k * BLOCK_SIZE < nat_at + nat_sz { return Err(durable::JErr::Io); }
+            b.fill(0);
+            *lost = true;
+        }
+    }
+    sit.copy_from_slice(&all[sit_at..][..sit_sz]);
+    nat.copy_from_slice(&all[nat_at..][..nat_sz]);
+    Ok((sit, nat))
+}
+
 /// `nat_sum`: a block the mount has read already, and its address; not read again, as that may fail now.
 fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro: bool, nat_sum: Option<&(u64, alloc::vec::Vec<u8>)>, lost: &mut bool) -> Result<usize, durable::JErr> {
     // ro: the patched SIT/NAT blocks go to the RO_OVERLAY (read back by every
@@ -4848,37 +4891,26 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
     let flags = r32(cp, CP_CKPT_FLAGS);
     let sit_sz = r32(cp, CP_SIT_BM_SIZE) as usize;
     let nat_sz = r32(cp, CP_NAT_BM_SIZE) as usize;
-    // cp_payload > 0: the NAT bitmap stays in the commit block, the SIT bitmap
-    // moves to the payload blocks after it (Linux `__bitmap_ptr`).
-    let payload = sb.cp_payload as usize;
     let pack = match LinuxPack::of(sb, cp) {
         Ok(p) => p,
         Err(_) => bail!("pack-layout"),
     };
-    if cpflags::cp_large_nat_bitmap(flags) || sb.seg_cnt_nat < 2 { bail!("bitmap-layout"); }
-    if payload > 0 {
-        if CP_VER_BITMAP + nat_sz > durable::CP_CRC_OFF || sit_sz > payload * BLOCK_SIZE { bail!("bitmap-layout"); }
-    } else if CP_VER_BITMAP + sit_sz + nat_sz > durable::CP_CRC_OFF { bail!("bitmap-layout"); }
-    // All the memory before the first write: the bitmap, the payload it comes from, the summary of one segment.
-    let (Some(mut sit_bm), Some(mut pb), Some(mut ents)) = (zeroed::<u8>(sit_sz), zeroed::<u8>(payload * BLOCK_SIZE), zeroed::<u8>(bps as usize * SSA_ENTRY)) else {
-        return Err(durable::JErr::NoMem);
+    // (volumes with a large NAT bitmap are only read)
+    if (cpflags::cp_large_nat_bitmap(flags) && !ro) || sb.seg_cnt_nat < 2 { bail!("bitmap-layout"); }
+    // All the memory before the first write: the bitmaps, the summary of one segment.
+    let had = *lost;
+    let (sit_bm, nat_bm) = match linux_bitmaps(dev, sb, cp, cp_addr, ro, lost) {
+        Ok(b) => b,
+        Err(durable::JErr::Bad) => bail!("bitmap-layout"),
+        Err(durable::JErr::Io) => io!("payload-read"),
+        Err(e) => return Err(e),
     };
-    if payload > 0 {
-        for k in 0..payload {
-            let mut one = [0u8; BLOCK_SIZE];
-            if !mount_read(dev, cp_addr + 1 + k as u64, &mut one) { miss!("payload-read"); one.fill(0); }
-            pb[k * BLOCK_SIZE..(k + 1) * BLOCK_SIZE].copy_from_slice(&one);
-        }
-        sit_bm.copy_from_slice(&pb[..sit_sz]);
-    } else {
-        sit_bm.copy_from_slice(&cp[CP_VER_BITMAP..CP_VER_BITMAP + sit_sz]);
-    }
-    let nat_off = if payload > 0 { CP_VER_BITMAP } else { CP_VER_BITMAP + sit_sz };
+    if *lost && !had { dbg_str("[F2FS] linux_import: lost payload-read\n"); }
+    let Some(mut ents) = zeroed::<u8>(bps as usize * SSA_ENTRY) else { return Err(durable::JErr::NoMem) };
     if flags & CP_ORPHAN_PRESENT != 0 {
         dbg_str("[F2FS] Linux checkpoint carries orphan blocks; the mount reaps them\n");
     }
-    let bit = |off: usize, i: usize| cp[off + i / 8] & (0x80u8 >> (i % 8)) != 0;
-    let sbit = |i: usize| sit_bm[i / 8] & (0x80u8 >> (i % 8)) != 0;
+    let bit = |bm: &[u8], i: usize| bm[i / 8] & (0x80u8 >> (i % 8)) != 0;
     let mut blk = [0u8; BLOCK_SIZE];
     let mut n = 0usize;
     // Both journals first: when one is of no use, nothing may be written. The checkpoint before this one needs copy 0 as it is.
@@ -4907,14 +4939,14 @@ fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro
     // alternate segment by segment instead, `meta_copy0_addr`).
     let sit_half = (sb.seg_cnt_sit / 2) as u64 * bps;
     for i in 0..(sit_sz * 8).min(sit_half as usize) {
-        if !sbit(i) { continue; }
+        if !bit(&sit_bm, i) { continue; }
         let a = sb.sit_addr(i as u32) as u64;
         if !copy(a + sit_half, a, &mut blk) { miss!("sit-copy"); continue; }
         n += 1;
     }
     let nat_half = (sb.seg_cnt_nat / 2) as u64 * bps;
     for i in 0..(nat_sz * 8).min(nat_half as usize) {
-        if !bit(nat_off, i) { continue; }
+        if !bit(&nat_bm, i) { continue; }
         let a = sb.nat_addr(i as u32) as u64;
         if !copy(a + bps, a, &mut blk) {
             // Read-only: the other copy is older, and its addresses may hold other files' blocks by now. These files are not found.
@@ -9598,7 +9630,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     let (mut rd0, mut rd1) = (pack(sb.cp_blkaddr as u64, &mut cp_buf0), pack((sb.cp_blkaddr + pack_blks) as u64, &mut cp_buf1));
     // The pack that cannot be read may be the newest. Linux takes the other one then, also to write. Here the newest
     // checkpoint's journal may already be home in part, which the older one does not fit: good enough to look at the files.
-    let whole = [&cp_buf0, &cp_buf1].map(|b| r64(b, CP_VER) != 0 && durable::linux_crc(&b[..durable::CP_CRC_OFF]) == r32(b, durable::CP_CRC_OFF));
+    let whole = [&cp_buf0, &cp_buf1].map(|b| r64(b, CP_VER) != 0 && if cp_crc_in_front(b) { durable::large_nat_crc(b) == r32(b, CP_VER_BITMAP) }
+        else { durable::linux_crc(&b[..durable::CP_CRC_OFF]) == r32(b, durable::CP_CRC_OFF) });
     if rd0.is_err() || rd1.is_err() {
         // (mkfs writes the second pack as version 0, only a commit block without anything behind it)
         let none = (rd0 != Ok(true) || r64(&cp_buf0, CP_VER) == 0) && (rd1 != Ok(true) || r64(&cp_buf1, CP_VER) == 0);
@@ -9650,8 +9683,6 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     for last in [false, true] {
         let (b, base) = if pick1 { (&cp_buf1, sb.cp_blkaddr + pack_blks) } else { (&cp_buf0, sb.cp_blkaddr) };
         if !(if pick1 { foreign1 } else { foreign0 }) || own_lx[pick1 as usize].is_some() { break; }
-        // (its flags say so, and what follows makes the mount read-only)
-        if cpflags::cp_large_nat_bitmap(r32(b, CP_CKPT_FLAGS)) { break; }
         match LinuxPack::of(&sb, b) {
             Ok(p) => {
                 let Some(mut sum) = zeroed::<u8>(BLOCK_SIZE) else { *shared_out = Some(MountRes::Failed(-12)); return None; };
@@ -9752,10 +9783,9 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     let incompat = if !foreign && durable::cp_block_has_journal(pbuf) { r32(pbuf, durable::CPJ_INCOMPAT_OFF) } else { 0 };
     let unknown = incompat & !durable::CPJ_INCOMPAT_KNOWN;
     let mut lx_chain: alloc::vec::Vec<durable::LxChain> = alloc::vec::Vec::new();
-    // A large NAT bitmap lives outside the commit block's private area: this
-    // server cannot read or write that layout, and such a checkpoint is never
-    // "foreign" (its checksum_offset is the legacy one), so refuse rw here.
-    // Also with -o ro, or a later remount could write it.
+    // A large NAT bitmap covers the commit block's private area: this server
+    // reads that layout (`linux_bitmaps`) but does not write it. Also with
+    // -o ro, or a later remount could write it.
     if cpflags::cp_large_nat_bitmap(cp.flags) {
         dbg_str("[F2FS] checkpoint uses a large NAT bitmap; mounting read-only\n");
         read_only = true;
@@ -9780,6 +9810,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             Some("unclean Linux shutdown; mount it on Linux once to recover")
         } else if orphan_unread {
             Some("orphan blocks unreadable")
+        } else if cpflags::cp_large_nat_bitmap(fl) { None // (read-only already; the import looks at its layout)
         } else if sb.seg_cnt_nat < 2 || (sb.cp_payload > 0
             && (CP_VER_BITMAP + r32(pbuf, CP_NAT_BM_SIZE) as usize > durable::CP_CRC_OFF
                 || r32(pbuf, CP_SIT_BM_SIZE) as usize > sb.cp_payload as usize * BLOCK_SIZE))
@@ -9871,7 +9902,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
 
     let resv_mark = if own_lx.is_some() { None } else { resv::mark(pbuf) };
     // (Without the option no checkpoint says anything about the owner entries.)
-    let ssa_ok = opt.ssa && match own_lx { Some(known) => known.ssa, None => ssafix::known_good(pbuf, foreign, sb.big_cp()) };
+    let ssa_ok = opt.ssa && match own_lx { Some(known) => known.ssa, None => ssafix::known_good(pbuf, foreign, sb.big_cp() || cpflags::cp_large_nat_bitmap(cp.flags)) };
     // Linux and fsck.f2fs keep the count themselves. (With a private area moved to the pack footer, a Linux pack has none to
     // judge; after a roll-forward of Linux's fsync chain the count is worth a check: both walk.)
     let resv_linux = match own_lx {

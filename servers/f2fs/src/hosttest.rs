@@ -112,6 +112,19 @@ impl Tmp {
         assert!(o.status.success(), "{o:?}");
         Some(std::fs::read(p).unwrap())
     }
+    /// A volume of mkfs.f2fs with these arguments, into which sload.f2fs put `files` (name, contents). None: the tools are not here.
+    fn linux_volume(&self, args: &[&str], mb: u64, files: &[(&str, &[u8])]) -> Option<Vec<u8>> {
+        let (p, dir) = (self.0.join("linux"), self.0.join("files"));
+        std::fs::File::create(&p).unwrap().set_len(mb << 20).unwrap();
+        let o = Command::new("mkfs.f2fs").arg("-f").args(args).arg(&p).output().ok()?;
+        assert!(o.status.success(), "{o:?}");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (n, b) in files { std::fs::write(dir.join(n), b).unwrap(); }
+        let o = Command::new("sload.f2fs").arg("-f").arg(&dir).arg(&p).output().ok()?;
+        assert!(o.status.success(), "{o:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+        Some(std::fs::read(p).unwrap())
+    }
     fn fsck(&self, img: &[u8], what: &str) {
         let p = self.0.join("img");
         std::fs::write(&p, img).unwrap();
@@ -160,6 +173,7 @@ fn on_the_host() {
     torn_linux_checkpoint();
     compact_summaries();
     linux_journals();
+    large_nat_bitmap();
     wrong_owners();
     volumes_do_not_wait();
     reads_keep_their_place();
@@ -950,7 +964,6 @@ fn linux_journals() {
         let sb = SbInfo::parse(&v[..B].try_into().unwrap()).unwrap();
         let p = LinuxPack::of(&sb, &v[sb.cp_blkaddr as usize * B..][..B].try_into().unwrap());
         assert!(p.is_ok_and(|p| (1..6).any(|t| p.logs[t].0 == p.logs[0].0)), "a volume of mkfs.f2fs -O ro");
-        // (The mount refuses it before that: it has no summary area.)
     }
 
     // Volumes that a real Linux left like that (scripts/f2fslx/fastboot.py).
@@ -972,6 +985,80 @@ fn linux_journals() {
         });
         assert_eq!(r, 0, "{kind}");
         tmp.fsck(&std::fs::read(format!("{dir}/{kind}.out")).unwrap(), kind);
+    }
+}
+
+/// What a mount shows of `files`, and whether it is read-only; it must not write. (2: all are right, 1: read-only)
+fn look_at(img: &[u8], files: &[(&str, &[u8])]) -> i32 {
+    in_child(|| {
+        let (disk, f, port) = mount_image(img.to_vec());
+        let ro = lock_vol(port).unwrap().read_only;
+        let right = files.iter().all(|(n, want)| lk(&f, f.root(), n).is_some_and(|i| f.getattr(i).is_ok_and(|a| a.size == want.len() as u64) && read_all(&f, i) == *want));
+        if ro {
+            assert_eq!(f.create(f.root(), b"new", NewNode::Reg, 0o644, &cx()).err(), Some(EROFS));
+            assert!(crate::remount_by_port(port, false, Some(&|| false)) != 0, "writable after a remount");
+            assert!(crate::unmount("/m", port));
+            assert!(disk.image() == img, "a read-only mount wrote");
+        }
+        2 * right as i32 + ro as i32
+    })
+}
+
+/// A volume of mkfs.f2fs -i has its version bitmaps the other way round, behind the checksum. Read-only, it shows the newest copy of
+/// each table block.
+fn large_nat_bitmap() {
+    const B: usize = BLOCK_SIZE;
+    // Where the bitmaps are, for each layout that Linux has: with the NAT's bits 1 and the SIT's 2.
+    let mut sb = SbInfo::parse(&Tmp::new().mkfs()[..B].try_into().unwrap()).unwrap();
+    let at = CP_VER_BITMAP;
+    for (large, crc_at, payload, nat_len, nat, sit) in [
+        (false, durable::CP_CRC_OFF, 0, 128, at + 64, at), (false, durable::CP_CRC_OFF, 1, 128, at, B),
+        (true, at, 0, 128, at + 4, at + 4 + 128), (true, durable::CP_CRC_OFF, 0, 128, at, at + 128),
+        (true, at, 2, 3840, at + 4, at + 4 + 3840), (true, at, 2, 4032, at + 4, at + 4 + 4032),
+    ] {
+        let mut img = vec![0u8; 8 * B];
+        img[nat..][..nat_len].fill(1);
+        img[sit..][..64].fill(2);
+        w32(&mut img, CP_CKPT_FLAGS, if large { cpflags::CP_LARGE_NAT_BITMAP_FLAG } else { 0 });
+        w32(&mut img, durable::CP_CHKSUM_FIELD, crc_at as u32);
+        w32(&mut img, CP_SIT_BM_SIZE, 64);
+        w32(&mut img, CP_NAT_BM_SIZE, nat_len as u32);
+        sb.cp_payload = payload;
+        let c: [u8; B] = img[..B].try_into().unwrap();
+        let dev = drivers::blkdev::register(Disk::new(img)).unwrap();
+        let mut lost = false;
+        let got = linux_bitmaps(dev, &sb, &c, 0, true, &mut lost);
+        assert!(got.is_ok_and(|(s, n)| s == [2; 64] && n == vec![1; nat_len]) && !lost, "large {large}, checksum at {crc_at}, payload {payload}");
+        let mut c = c;
+        w32(&mut c, CP_NAT_BM_SIZE, 3 * B as u32);
+        assert!(linux_bitmaps(dev, &sb, &c, 0, true, &mut lost).is_err(), "bitmaps behind the end");
+    }
+
+    let tmp = Tmp::new();
+    let text = "a file\n".repeat(3000);
+    let files: [(&str, &[u8]); 2] = [("one", text.as_bytes()), ("two", b"small")];
+    let Some(img) = tmp.linux_volume(&["-i"], 64, &files) else { return };
+    let sb = SbInfo::parse(&img[..B].try_into().unwrap()).unwrap();
+    let p = [0, 1].map(|k| (sb.cp_blkaddr + k * (sb.seg_cnt_ckpt / 2 * sb.blocks_per_seg)) as usize).into_iter().max_by_key(|&p| r64(&img, p * B)).unwrap();
+    assert!(cp_crc_in_front(&img[p * B..][..B].try_into().unwrap()), "mkfs.f2fs -i");
+    assert_eq!(look_at(&img, &files), 3, "as sload.f2fs left it");
+    // As Linux leaves it: the newest NAT block 0 is in one copy, the bit names it, and the other copy is older.
+    let (a0, a1) = (sb.nat_addr(0) as usize, (sb.nat_addr(0) + sb.blocks_per_seg) as usize);
+    let bit = p * B + CP_VER_BITMAP + 4;
+    let newest = if img[bit] & 0x80 == 0 { a0 } else { a1 };
+    let end = p + r32(&img, p * B + CP_PACK_TOTAL) as usize - 1;
+    for one in [false, true] {
+        let mut l = img.clone();
+        l[a0 * B..][..B].fill(0);
+        l[a1 * B..][..B].fill(0);
+        l[if one { a1 } else { a0 } * B..][..B].copy_from_slice(&img[newest * B..][..B]);
+        l[bit] = l[bit] & 0x7F | (one as u8) << 7;
+        // (sload.f2fs leaves the same checkpoint in both packs)
+        w64(&mut l, p * B + CP_VER, r64(&img, p * B + CP_VER) + 1);
+        let crc = durable::large_nat_crc(&l[p * B..][..B].try_into().unwrap());
+        w32(&mut l, p * B + CP_VER_BITMAP, crc);
+        l.copy_within(p * B..(p + 1) * B, end * B);
+        assert_eq!(look_at(&l, &files), 3, "the newest NAT block in copy {}", one as u8);
     }
 }
 
