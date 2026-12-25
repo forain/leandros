@@ -748,7 +748,7 @@ NIGHT_FIRST = [
 # Part of regress. FULL_OWN: suites that need boot options, RAM or devices of their own, each in its own VM; oldgreetd, because the
 # kernel remembers a graphical session (vttest begins some) and has another rule for input devices from then on.
 FULL_OWN = [alone(x) for x in (
-    "memcg", "oldgreetd", "oomkfail", "oomkheap", "oomklog", "oomknofail", "oomkscatter", "oomkslow", "pidwrap", "sleepclocks", "socknomem", "sysfs")]
+    "memcg", "oldgreetd", "oomkfail", "oomkheap", "oomklocked", "oomklog", "oomknofail", "oomkscatter", "oomkslow", "pidwrap", "sleepclocks", "socknomem", "sysfs")]
 FULL_GUEST = [
                 "/bin/ptytest", "/usr/libexec/leandros-sysbus seat-test", SYSBUS_CHECK, COSMICAPK_CHECK, MNT_CHECK, "/bin/mountopt",
                 "/bin/mnttest nsrun", "/bin/landlocktest", "/bin/sigtest faultvma", "/bin/scmtest udpmax",
@@ -2966,7 +2966,6 @@ BY_HAND = {
     "selfkillrep": "many rounds of two modes of /bin/killmt proclife, which is in regress",
     "epollracerep": "twenty times /bin/epolltest race, which is in regress; for a wakeup that is lost now and then",
     "ktestwq": "two boots for the kernel's work queues and the cross-CPU MSR call; run it after a change to one of them",
-    "oomklocked": "not run on a machine yet",
     "oomkfailkill": "a search for sites without an error path, not a gate",
     "vmnethealth": "a Mac with socket_vmnet; while it runs no other guest there has a network",
     "kexecel2": "needs a build with BUILD_KVM_SIBLING=1",
